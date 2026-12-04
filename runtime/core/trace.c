@@ -231,6 +231,7 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 59:  name = "execve"; cat = TRACE_CAT_PROC; break;
         case 60:  name = "exit"; cat = TRACE_CAT_PROC; break;
         case 61:  name = "wait4"; cat = TRACE_CAT_PROC; break;
+        case 62:  name = "kill"; cat = TRACE_CAT_SIG; break;
         case 63:  name = "uname"; cat = TRACE_CAT_SYS; break;
         case 72:  name = "fcntl"; cat = TRACE_CAT_FS; break;
         case 73:  name = "flock"; cat = TRACE_CAT_FS; break;
@@ -278,6 +279,7 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 186: name = "gettid"; cat = TRACE_CAT_PROC; break;
         case 132: name = "utime"; cat = TRACE_CAT_FS; break;
         case 201: name = "time"; cat = TRACE_CAT_SYS; break;
+        case 200: name = "tkill"; cat = TRACE_CAT_SIG; break;
         case 202: name = "futex"; cat = TRACE_CAT_SYNC; break;
         case 213: name = "epoll_create"; cat = TRACE_CAT_SYNC; break;
         case 217: name = "getdents64"; cat = TRACE_CAT_FS; break;
@@ -286,6 +288,7 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 229: name = "clock_getres"; cat = TRACE_CAT_SYS; break;
         case 230: name = "clock_nanosleep"; cat = TRACE_CAT_SYNC; break;
         case 231: name = "exit_group"; cat = TRACE_CAT_PROC; break;
+        case 234: name = "tgkill"; cat = TRACE_CAT_SIG; break;
         case 232: name = "epoll_wait"; cat = TRACE_CAT_SYNC; break;
         case 233: name = "epoll_ctl"; cat = TRACE_CAT_SYNC; break;
         case 235: name = "utimes"; cat = TRACE_CAT_FS; break;

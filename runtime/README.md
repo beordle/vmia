@@ -42,11 +42,11 @@ sh runtime/macos/build_cli.sh ./vmia
 
 The CLI gives each run a writable copy of the rootfs. With `elfrun run`, use `--rootfs ROOT /path/in/guest` for a read-only root or `--rootfs-rw ROOT /path/in/guest` for a writable one. The x86-64 worker runs trusted guests with the invoking user's permissions. Its Wine coverage is for x86-64 console programs. A process that switches to 32-bit x86 compatibility mode exits with a diagnostic.
 
-Run the native smoke test with `sh tests/elf-runtime/rosetta_smoke.sh`. It checks that thread-directed real-time signals reach running code and interrupt a futex wait. Set `ELFRUN_ELF_LD` to the path of an ELF-capable LLD if `ld.lld` is outside `PATH`. Pass an x86-64 static PIE build of `tests/elf-runtime/fixtures/rosetta_libc.c` as an argument to also test libc startup, file-backed mmap and the read-only root.
+Run the native smoke test with `sh tests/elf-runtime/rosetta_smoke.sh`. It checks that thread-directed real-time signals reach running code and interrupt a futex wait, including delivery to a specific thread in a forked worker. Set `ELFRUN_ELF_LD` to the path of an ELF-capable LLD if `ld.lld` is outside `PATH`. Pass an x86-64 static PIE build of `tests/elf-runtime/fixtures/rosetta_libc.c` as an argument to also test libc startup, file-backed mmap and the read-only root.
 
 Run `python3 tests/elf-runtime/macos_x64_wine.py /path/to/elfrun ~/.vmia/images/alpine-x64` to check dynamic ELF startup, `/proc/self/exe`, `execve`, local hostname lookup and 64-bit Wine. The worker supplies its generated `/etc/hosts` if the image has a missing or empty hosts file. Use `--check hosts` for the hostname cases. The Wine cold-start case fails if Wine reports a boot or service response timeout.
 
-Add `--vmia /path/to/vmia` to time the foreground CLI with a clean image and its default Wine prefix. This measurement includes creating and removing the writable rootfs layer. Use `--check cmd` to run just the cold-start case.
+Add `--vmia /path/to/vmia` to time the foreground CLI with a clean image and its default Wine prefix. This measurement includes creating and removing the writable rootfs layer. Use `--check cmd` for the plain cold-start command or `--check eventlog` to verify EventLog answers during cold startup and reports running.
 
 Run `sh tests/elf-runtime/macos_arch_smoke.sh` to test both Linux guest architectures on Apple Silicon in one run.
 

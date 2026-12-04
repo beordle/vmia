@@ -42,7 +42,7 @@ check_guest 23 'external arguments' "$out/package/elfrun" run "$out/static_entry
 "$out/package/elfrun" run "$out/red_zone_x86_64.elf"
 "$out/package/elfrun" run "$out/generated_code_x86_64.elf"
 check_guest 0 'vDSO versioned clocks and syscall parity OK' "$out/package/elfrun" run "$out/vdso.elf"
-check_guest 0 'real-time signals reached running and waiting guest threads' \
+check_guest 0 'real-time signals reached local and peer guest threads' \
     "$out/package/elfrun" run "$out/thread_signals_x86_64.elf"
 if ! ELFRUN_SHADOW_BANKS=2:16480 ELFRUN_SHADOW_TRACE=1 \
     "$out/package/elfrun" run "$out/red_zone_x86_64.elf" 2>"$out/recycle.log"; then

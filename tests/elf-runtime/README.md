@@ -38,6 +38,8 @@ python3 tests/elf-runtime/baseline.py work/platform-results \
 
 `sh tests/elf-runtime/macos_arch_smoke.sh` 在同一台 Mac 上运行 Linux arm64 和 amd64 ELF 用例。arm64 使用原生 Darwin worker，amd64 通过 Rosetta 执行 Darwin x86-64 worker。两组测试分别报告结果。需要 Xcode、Rosetta 和 ELF LLD。脚本会尝试使用 Rust 工具链里的 LLD，也可通过 `ELFRUN_ELF_LD` 指定。
 
+`signal.cross-process-thread` 检查同进程和跨进程的线程定向信号、无效目标以及回收后的线程 ID。Rosetta 的基线可用 `--wine-rootfs ~/.vmia/images/alpine-x64 --vmia ./vmia` 加跑 `wine.eventlog`。该用例用空 Wine 前缀启动，校验 EventLog 的服务启动应答和 `RUNNING` 状态。
+
 ## 共享 Go 回归
 
 `app.go-preempt` 检查默认异步抢占和 GC 回溯。`app.go-stress` 直接构建应用矩阵里的 `tests/apps/guest/stress.go`，保留对线程、定时器、GC 和 1,600 次 HTTP 回环请求的验证。两个用例共用静态 PIE 构建、`GOMAXPROCS=2` 和预期输出。结果记录 ELF 的 SHA-256，方便用同一份产物做 Linux 对照。

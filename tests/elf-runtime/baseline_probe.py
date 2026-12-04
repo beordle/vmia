@@ -9,6 +9,7 @@ from pathlib import Path
 import platform as host
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from baseline import atomic_write, record_report, render
@@ -20,6 +21,7 @@ from suite import check_x86_static, clean_environment, clean_instances, expect, 
 
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
+WINE_EVENTLOG = 'wine.eventlog'
 TARGETS = {
     'linux-native-x86_64': ('Linux', 'x86_64', 'x86_64'),
     'linux-native-aarch64': ('Linux', 'aarch64', 'aarch64'),
@@ -81,6 +83,8 @@ def cases_for(architecture):
         cases.update({
             'memory.red-zone-x86-64': Case(FIXTURES / 'red_zone_x86_64.S'),
             'rewrite.generated-code': Case(FIXTURES / 'generated_code_x86_64.S'),
+            'signal.cross-process-thread': Case(FIXTURES / 'thread_signals_x86_64.c',
+                                               stdout=b'real-time signals reached local and peer guest threads\n'),
         })
     else:
         cases.update({
@@ -224,12 +228,22 @@ def run_probes(args):
 
     isolated = args.platform in ('windows-x64', 'windows-arm64')
     # The Rosetta worker has its own, smaller syscall surface. Report the unprobed cases as unknown.
-    selected = ('loader.static-pie', 'loader.vdso', 'memory.red-zone-x86-64', 'rewrite.generated-code') \
+    selected = ('loader.static-pie', 'loader.vdso', 'memory.red-zone-x86-64', 'rewrite.generated-code',
+                'signal.cross-process-thread') \
         if args.platform == 'macos-rosetta' else tuple(cases)
     if isolated:
         selected += ('isolation.host-boundary',)
+    if args.wine_rootfs:
+        if args.platform != 'macos-rosetta' or not args.vmia:
+            raise ValueError('--wine-rootfs requires --platform macos-rosetta and --vmia')
+        selected += (WINE_EVENTLOG,)
     selected = tuple(dict.fromkeys(args.case or selected))
-    unsupported = set(selected) - (cases.keys() | ({'isolation.host-boundary'} if isolated else set()))
+    available = set(cases)
+    if isolated:
+        available.add('isolation.host-boundary')
+    if args.wine_rootfs:
+        available.add(WINE_EVENTLOG)
+    unsupported = set(selected) - available
     if unsupported:
         raise ValueError(f'{args.platform}: no probe for {", ".join(sorted(unsupported))}')
     missing = {binary_for(name) for name in selected if name in cases and not binary_for(name).is_file()}
@@ -243,6 +257,11 @@ def run_probes(args):
             if name == 'isolation.host-boundary':
                 with tempfile.TemporaryDirectory() as temporary:
                     check_windows_isolation(args.worker, temporary)
+            elif name == WINE_EVENTLOG:
+                result = run([sys.executable, FIXTURES.parent / 'macos_x64_wine.py', args.worker,
+                              args.wine_rootfs, '--vmia', args.vmia, '--check', 'eventlog'], timeout=185)
+                expect(result, 0)
+                row['detail'] = result.stdout.decode(errors='replace').strip()
             else:
                 case = cases[name]
                 binary = binary_for(name)
@@ -314,6 +333,8 @@ def main():
     probe.add_argument('--out', type=Path, required=True)
     probe.add_argument('--markdown', type=Path)
     probe.add_argument('--worker', type=lambda p: Path(p).resolve())
+    probe.add_argument('--wine-rootfs', type=lambda p: Path(p).resolve(), help='clean Rosetta Alpine image with Wine')
+    probe.add_argument('--vmia', type=lambda p: Path(p).resolve(), help='native macOS CLI for the Wine probe')
     probe.add_argument('--crossover-wine', type=lambda p: Path(p).resolve())
     probe.add_argument('--crossover-bottle')
     probe.add_argument('--crossover-serial-prefix', type=lambda p: Path(p).resolve(),

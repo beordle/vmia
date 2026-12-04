@@ -199,6 +199,7 @@ worker/darwin_x86_64.c
 host/darwin/program_x86_64.c
 host/darwin/memory_x86_64.c
 host/darwin/shadow_x86_64.c
+host/darwin/signal_mailbox.c
 host/darwin/unix_message.c
 host/posix/host_file.c
 host/posix/host_events.c

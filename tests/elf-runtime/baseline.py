@@ -30,6 +30,8 @@ CAPABILITIES = {
     'rewrite.generated-code': '生成代码与内存权限',
     'thread.pthread-tls-join': '线程与 TLS',
     'signal.targeted-handler': '定向信号',
+    'signal.cross-process-thread': '跨进程线程信号',
+    'wine.eventlog': 'Wine EventLog 冷启动',
     'core.fd-table': '文件描述符表',
     'fd.epoll-eventfd': 'eventfd 与 epoll',
     'net.tcp-http': 'TCP 回环',
