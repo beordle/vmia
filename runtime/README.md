@@ -3,7 +3,7 @@
 The Apple Silicon macOS worker runs AArch64 Linux code through its shadow translation engine inside an App Sandbox. It can start freestanding static PIEs and the original BusyBox and musl from the Alpine 3.21.3 AArch64 minirootfs. The launcher holds the selected root directory and serves read-only file operations over an inherited channel. The worker receives read-only file descriptors and serialized directory listings. The signed worker uses ordinary macOS process and memory APIs.
 
 - `core/elf.c` validates the ELF and builds a load plan in guest addresses.
-- `core/linux.c` builds the guest stack and auxiliary vector and dispatches Linux AArch64 and x86-64 syscalls.
+- `core/syscall.c` dispatches Linux AArch64 and x86-64 syscalls; `core/program.c` builds the guest stack and auxiliary vector.
 - `core/fd_table.c` owns guest descriptor numbers, close-on-exec flags and reference-counted open file descriptions. Each resource provider supplies the operation that releases its backing resource.
 - `macos/` provides the launcher and rootfs broker, worker sandbox, native mapping and code publication, ARM64 trap and resume paths, and the Darwin implementation of guest file and process operations.
 - `windows/` provides the Windows launcher, AppContainer worker, and x86-64 execution backend.

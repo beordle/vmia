@@ -146,7 +146,7 @@ static int quote_handle(CommandLine *line, HANDLE handle) {
     return quote(line, value);
 }
 
-// The worker's own Windows environment: the settings core/ reads from it (core/linux.c), as this
+// The worker's own Windows environment: the settings core/ reads from it (core/syscall.c), as this
 // process has them, and nothing else.
 enum { WORKER_ENVIRONMENT_CHARS = 1024 };
 static void worker_environment(wchar_t block[WORKER_ENVIRONMENT_CHARS]) {

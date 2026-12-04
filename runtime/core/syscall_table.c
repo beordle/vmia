@@ -1,6 +1,6 @@
 #include "syscall_table.h"
 
-// Every system call core/linux.c dispatches, once, by name:
+// Every system call core/syscall.c dispatches, once, by name:
 //   BOTH(name, x86-64 number, aarch64 number, lock class, flags)
 //   X86(name, x86-64 number, lock class, flags)    dispatched only for x86-64 guests
 //   A64(name, aarch64 number, lock class, flags)   dispatched only for aarch64 guests
