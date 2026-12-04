@@ -31,6 +31,7 @@
 #include "host/darwin/guest_services.h"
 #include "host/darwin/program_x86_64.h"
 #include "host/darwin/shadow_x86_64.h"
+#include "host/darwin/signal_mailbox.h"
 #include "host/darwin/unix_message.h"
 #include "host/posix/dir_fs.h"
 #include "host/posix/host_events.h"
@@ -51,7 +52,6 @@ static _Thread_local GuestAddress exec_entry, exec_stack;
 static _Thread_local uint64_t clear_child_tid;
 static _Thread_local X86ThreadState *active_state;
 static KernelFutexTable futexes;
-static int32_t next_tid = 1 << 20;
 static int thread_polling;
 static pid_t guest_session, guest_group;
 static KernelProcess process = {.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &memory};
@@ -82,30 +82,38 @@ void darwin_x86_interrupt_thread(KernelTask *thread) {
     if (thread != kernel_current) pthread_kill(*native_thread(thread), SIGURG);
 }
 
-int64_t darwin_x86_send_signal(KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
-                              const LinuxSignalfdSiginfo *info) {
-    if ((kind == HOST_SIGNAL_PROCESS && target != process.pid) ||
-        (kind != HOST_SIGNAL_PROCESS && kind != HOST_SIGNAL_THREAD)) return -LINUX_ENOSYS;
-    if (kind == HOST_SIGNAL_THREAD && group && group != process.pid) return -LINUX_ESRCH;
-
-    kernel_lock_acquire(sender, KSYS_LOCK_SIGNAL);
-    KernelTask *receiver = sender;
+int darwin_x86_post_local_signal(KernelProcess *target_process, HostSignalTarget kind, int32_t target,
+                                 const LinuxSignalfdSiginfo *info) {
+    KernelTask *receiver = target_process->tasks;
     if (kind == HOST_SIGNAL_THREAD) {
-        receiver = process.tasks;
         while (receiver && receiver->tid != target) receiver = receiver->next_task;
-        if (!receiver) return -LINUX_ESRCH;
     } else if (info->ssi_signo) {
         uint64_t bit = UINT64_C(1) << (info->ssi_signo - 1);
-        for (KernelTask *thread = process.tasks; thread; thread = thread->next_task) {
+        for (KernelTask *thread = receiver; thread; thread = thread->next_task) {
             if (thread->signal_mask & bit) continue;
             receiver = thread;
             break;
         }
     }
+    if (!receiver) return -LINUX_ESRCH;
     if (!info->ssi_signo) return 0;
-    int error = kernel_signal_post(&process, receiver, kind, info);
+    int error = kernel_signal_post(target_process, receiver, kind, info);
     if (!error && kernel_signal_deliverable(receiver)) kernel_task_interrupt(receiver);
     return error;
+}
+
+int64_t darwin_x86_send_signal(KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
+                              const LinuxSignalfdSiginfo *info) {
+    if (kind != HOST_SIGNAL_PROCESS && kind != HOST_SIGNAL_THREAD) return -LINUX_ENOSYS;
+    kernel_lock_acquire(sender, KSYS_LOCK_SIGNAL);
+    if ((kind == HOST_SIGNAL_PROCESS && target == process.pid) ||
+        (kind == HOST_SIGNAL_THREAD && group == process.pid))
+        return darwin_x86_post_local_signal(&process, kind, target, info);
+    if (kind == HOST_SIGNAL_THREAD && !group) {
+        int status = darwin_x86_post_local_signal(&process, kind, target, info);
+        if (status != -LINUX_ESRCH) return status;
+    }
+    return darwin_signal_mailbox_post(sender, guest_session, kind, target, group, info);
 }
 
 void darwin_x86_lock_memory(void) {
@@ -159,6 +167,7 @@ static void end_guest_thread(KernelTask *current) {
     uint32_t zero = 0;
     if (clear_child_tid && !guest_copy_out(&memory, clear_child_tid, &zero, sizeof(zero)))
         kernel_futex_wake_word(&futexes, &memory, clear_child_tid, 1);
+    darwin_signal_mailbox_remove(process.pid, current->tid);
     kernel_task_unlink(current);
 }
 
@@ -183,17 +192,24 @@ static void *start_thread(void *argument) {
 static int64_t clone_thread(KernelTask *current, const uint64_t args[6]) {
     if (!active_state || !args[1] || (args[0] & KERNEL_CLONE_SETTLS && args[4] >= (UINT64_C(1) << 47)))
         return -LINUX_EINVAL;
+    int32_t tid = darwin_signal_mailbox_tid();
+    if (tid < 0) return tid;
     DarwinGuestThread *thread = calloc(1, sizeof(*thread));
     if (!thread) return -LINUX_ENOMEM;
     kernel_task_clone(&thread->task, current);
-    int32_t tid = next_tid++;
     thread->task.tid = tid;
     thread->clear_tid = args[0] & KERNEL_CLONE_CHILD_CLEARTID ? args[3] : 0;
     x86_shadow_thread_clone(&thread->state, active_state, NULL, args[1]);
     if (args[0] & KERNEL_CLONE_SETTLS) thread->state.fs_base = args[4];
-    kernel_task_link(&thread->task);
-    int error = pthread_create(&thread->native, NULL, start_thread, thread);
+    int error = darwin_signal_mailbox_add(&thread->task, guest_session);
     if (error) {
+        free(thread);
+        return error;
+    }
+    kernel_task_link(&thread->task);
+    error = pthread_create(&thread->native, NULL, start_thread, thread);
+    if (error) {
+        darwin_signal_mailbox_remove(process.pid, tid);
         kernel_task_unlink(&thread->task);
         free(thread);
         return -linux_errno_from_posix(error);
@@ -301,7 +317,7 @@ static int64_t exec_program(KernelTask *current, const uint64_t args[6]) {
     kernel_signal_on_exec(current);
     kernel_program_show(&builtin, &next);
     kernel_program_release(&next);
-    reset_shadow(0);
+    reset_shadow(thread_polling);
     darwin_x86_memory_destroy(&address_space);
     memory = next_memory;
     address_space = next_space;
@@ -320,24 +336,22 @@ static int64_t exec_program(KernelTask *current, const uint64_t args[6]) {
 static int64_t fork_guest(KernelTask *current, const uint64_t args[6]) {
     if (!current->regs || (args[0] & KERNEL_CSIGNAL) != 17) return -LINUX_ENOSYS;
     int wait_exec = (args[0] & KERNEL_CLONE_VFORK) != 0;
-    int ready[2] = {-1, -1};
-    if (wait_exec && pipe(ready)) return -linux_errno_from_posix(errno);
+    int ready[2];
+    if (pipe(ready)) return -linux_errno_from_posix(errno);
     x86_shadow_lock();
     pid_t child = fork();
     int fork_error = errno;
     if (!child) x86_shadow_thread_alone(active_state);
     x86_shadow_unlock();
     if (child < 0) {
-        if (wait_exec) {
-            close(ready[0]);
-            close(ready[1]);
-        }
+        close(ready[0]);
+        close(ready[1]);
         return -linux_errno_from_posix(fork_error);
     }
     if (!child) {
         if (vfork_done >= 0) close(vfork_done);
-        if (wait_exec) close(ready[0]);
-        vfork_done = ready[1];
+        close(ready[0]);
+        vfork_done = wait_exec ? ready[1] : -1;
         process.pid = current->tid = getpid();
         *native_thread(current) = pthread_self();
         process.tasks = current;
@@ -347,21 +361,28 @@ static int64_t fork_guest(KernelTask *current, const uint64_t args[6]) {
         kernel_futex_reset_after_fork(&futexes);
         kernel_signal_on_fork(current);
         kernel_files_after_fork(&files, 1);
-        reset_shadow(0);
+        reset_shadow(1);
+        if (darwin_signal_mailbox_start(current, guest_session)) _exit(126);
+        // A child is visible to peer signal senders before fork returns in the parent.
+        char ready_byte = 1;
+        while (write(ready[1], &ready_byte, 1) < 0 && errno == EINTR) {}
+        if (!wait_exec) close(ready[1]);
         clear_child_tid = args[0] & KERNEL_CLONE_CHILD_CLEARTID ? args[3] : 0;
         if (args[1]) process.abi->set_stack_pointer(current->regs, args[1]);
         if (args[0] & KERNEL_CLONE_SETTLS) darwin_x86_arch_prctl(&memory, 0x1002, args[4]);
         return 0;
     }
     kernel_files_after_fork(&files, 0);
-    if (wait_exec) {
-        close(ready[1]);
-        char byte;
-        kernel_block_begin(current);
+    if (!thread_polling) reset_shadow(1);
+    close(ready[1]);
+    char byte;
+    ssize_t count;
+    kernel_block_begin(current);
+    do count = read(ready[0], &byte, 1); while (count < 0 && errno == EINTR);
+    if (count > 0 && wait_exec)
         while (read(ready[0], &byte, 1) < 0 && errno == EINTR) {}
-        kernel_block_end(current);
-        close(ready[0]);
-    }
+    kernel_block_end(current);
+    close(ready[0]);
     return child;
 }
 
@@ -382,6 +403,10 @@ static int64_t wait_guest(const uint64_t args[6]) {
     kernel_block_end_current();
     if (child < 0) return -linux_errno_from_posix(error);
     if (!child) return 0;
+    if (WIFEXITED(status) || WIFSIGNALED(status)) {
+        kernel_lock_acquire(kernel_current, KSYS_LOCK_SIGNAL);
+        darwin_signal_mailbox_remove(child, 0);
+    }
     if (WIFCONTINUED(status)) status = 0xffff;
     else if (WIFSIGNALED(status)) status = darwin_darwin_to_linux_sig(WTERMSIG(status)) | (WCOREDUMP(status) ? 128 : 0);
     else if (WIFSTOPPED(status)) status = (darwin_darwin_to_linux_sig(WSTOPSIG(status)) << 8) | 0x7f;
@@ -441,7 +466,9 @@ static int64_t operation(KernelTask *current, GuestOperation op, const uint64_t 
         return kernel_futex_op_tid(&futexes, &memory, args, &hooks, current->tid);
     }
     case GUEST_SETSID:
+        kernel_lock_acquire(current, KSYS_LOCK_SIGNAL);
         if (guest_group == process.pid) return -LINUX_EPERM;
+        darwin_signal_mailbox_session(process.pid, process.pid);
         return guest_session = guest_group = process.pid;
     case GUEST_GETSID: case GUEST_GETPGID:
         if (args[0] && (int32_t)args[0] != process.pid) return -LINUX_ESRCH;
@@ -476,6 +503,10 @@ uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip)
         .regs = &regs,
     };
     GuestSyscallResult result = linux_x86_64_syscall(current, &host, &call);
+    if (!result.value && (call.number == 59 || call.number == 105 || call.number == 113 || call.number == 117)) {
+        kernel_lock_acquire(current, KSYS_LOCK_SIGNAL);
+        darwin_signal_mailbox_update(current);
+    }
     if (!result.exited) kernel_syscall_exit(current, call.number, result.value);
     if (result.exited) {
         if (result.exited == GUEST_EXIT_THREAD) {
@@ -516,6 +547,8 @@ static const char *init_files(const char *root_path, int writable) {
     if (kernel_identity_setup(getenv("ELFRUN_USER"), getenv("ELFRUN_ALLOW_SETUID")))
         return "invalid Linux identity";
     kernel_cred_start(&task);
+    if (darwin_signal_mailbox_init() || darwin_signal_mailbox_start(&task, guest_session))
+        return "cannot initialize cross-process Linux signals";
     guest_fd_table_init(&descriptors);
     host_events_init(&descriptors, &kernel_block_hooks);
     kernel_files_init(&files, &descriptors, GUEST_X86_64, &kernel_block_hooks);

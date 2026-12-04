@@ -5,6 +5,7 @@ import argparse
 from contextlib import ExitStack
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import struct
@@ -48,7 +49,8 @@ def check_cmd_architecture(rootfs):
     raise AssertionError(f'{CMD} must be an x86-64 PE32+ executable')
 
 
-def run_guest(base_command, environment, *arguments, timeout=30, forbidden_stderr=(), cli=False):
+def run_guest(base_command, environment, *arguments, timeout=30, forbidden_stderr=(), cli=False,
+              check_stderr=None):
     # Wine's background processes can keep output descriptors open after cmd exits.
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
         process = subprocess.Popen([*base_command, *arguments], stdin=subprocess.DEVNULL,
@@ -80,18 +82,34 @@ def run_guest(base_command, environment, *arguments, timeout=30, forbidden_stder
     for message in forbidden_stderr:
         if message in errors:
             raise AssertionError(f'{arguments!r} reported {message!r}\n{errors}')
+    if check_stderr:
+        check_stderr(errors)
     return output
+
+
+def check_eventlog_start(errors):
+    start_pattern = re.compile(
+        r'^([\d.]+):([0-9a-f]+):trace:service:process_send_start_message .* L"EventLog"', re.M)
+    start = start_pattern.search(errors)
+    if not start:
+        raise AssertionError(f'cold boot did not report starting EventLog\n{errors}')
+    reply_pattern = re.compile(rf'^([\d.]+):{start[2]}:trace:service:service_start returning (\d+)', re.M)
+    reply = reply_pattern.search(errors, start.end())
+    if not reply or reply[2] != '0':
+        raise AssertionError(f'EventLog did not finish startup successfully\n{errors}')
+    print(f'Wine EventLog startup responded in {float(reply[1]) - float(start[1]):.3f}s', flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('elfrun', type=Path, help='VMIA universal Mach-O from build_rosetta_macos.sh')
     parser.add_argument('rootfs', type=Path, help='Alpine x86-64 rootfs with Wine installed')
-    parser.add_argument('--check', choices=('elf', 'proc', 'exec', 'hosts', 'wine', 'cmd', 'all'), default='all')
+    parser.add_argument('--check', choices=('elf', 'proc', 'exec', 'hosts', 'wine', 'cmd', 'eventlog', 'all'),
+                        default='all')
     parser.add_argument('--vmia', type=Path, help='Run the Wine cold-start check through this VMIA CLI')
     args = parser.parse_args()
     rootfs = args.rootfs.resolve(strict=True)
-    if args.check in ('cmd', 'all'):
+    if args.check in ('cmd', 'eventlog', 'all'):
         check_cmd_architecture(rootfs)
     runner = str(args.elfrun.resolve(strict=True))
     command = [runner, 'run', '--rootfs', str(rootfs)]
@@ -142,7 +160,8 @@ def main():
         if not version.startswith('wine-'):
             raise AssertionError(f'unexpected Wine version {version!r}')
         print(f'Rosetta 2 loaded Alpine Wine ({version})', flush=True)
-    if args.check in ('cmd', 'all'):
+    if args.check in ('cmd', 'eventlog', 'all'):
+        check_eventlog = args.check != 'cmd'
         with ExitStack() as cleanup:
             if args.vmia:
                 home = rootfs / 'root'
@@ -150,7 +169,10 @@ def main():
                 if home.is_symlink() or prefix.exists() or prefix.is_symlink():
                     raise AssertionError('use a clean Alpine image with an uninitialized /root/.wine')
                 cli = str(args.vmia.resolve(strict=True))
-                writable_command = [cli, 'run', '--platform', 'linux/amd64', str(rootfs)]
+                writable_command = [cli, 'run', '--platform', 'linux/amd64']
+                if check_eventlog:
+                    writable_command += ['-e', 'WINEDEBUG=+timestamp,+service']
+                writable_command.append(str(rootfs))
                 wine_environment = {**os.environ, 'VMIA_ROSETTA_WORKER': runner,
                                     'VMIA_REPO': str(Path(__file__).resolve().parents[2])}
                 wine = 'wine64'
@@ -163,15 +185,23 @@ def main():
                 prefix = '/' + (prefix_parent / 'prefix').relative_to(image).as_posix()
                 writable_command = [runner, 'run', '--rootfs-rw', str(image)]
                 wine_environment = {**environment, 'WINEPREFIX': prefix}
+                if check_eventlog:
+                    wine_environment['WINEDEBUG'] = '+timestamp,+service'
                 wine = '/usr/bin/wine64'
+            arguments = (wine, 'cmd.exe', '/c', 'ver')
+            if check_eventlog:
+                arguments = ('/bin/sh', '-ec', '"$1" cmd.exe /c ver; "$1" sc.exe query EventLog', 'sh', wine)
             start = time.monotonic()
-            version = run_guest(writable_command, wine_environment, wine, 'cmd.exe',
-                                '/c', 'ver', timeout=150, cli=bool(args.vmia),
-                                forbidden_stderr=('boot event wait timed out',
-                                                  'receiving command result timed out'))
+            output = run_guest(writable_command, wine_environment, *arguments, timeout=150,
+                               cli=bool(args.vmia), check_stderr=check_eventlog_start if check_eventlog else None,
+                               forbidden_stderr=('boot event wait timed out',
+                                                 'receiving command result timed out'))
             elapsed = time.monotonic() - start
-            if 'Microsoft Windows' not in version:
-                raise AssertionError(f'cmd.exe /c ver returned {version!r}')
+            version = next((line for line in output.splitlines() if 'Microsoft Windows' in line), None)
+            if not version:
+                raise AssertionError(f'cmd.exe /c ver returned {output!r}')
+            if check_eventlog and not re.search(r'^\s*STATE\s*:\s*4\s+RUNNING\b', output, re.M):
+                raise AssertionError(f'EventLog is not running\n{output}')
             entry = 'vmia run' if args.vmia else 'elfrun'
             print(f'{entry}: {version} from an empty prefix in {elapsed:.1f}s')
 

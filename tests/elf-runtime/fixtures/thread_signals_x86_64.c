@@ -1,10 +1,11 @@
 #include <stdint.h>
 
 enum {
-    SYS_WRITE = 1, SYS_MMAP = 9, SYS_RT_SIGACTION = 13, SYS_EXIT = 60, SYS_GETTID = 186,
-    SYS_TKILL = 200, SYS_FUTEX = 202, SYS_CLOCK_GETTIME = 228, SYS_EXIT_GROUP = 231,
+    SYS_READ = 0, SYS_WRITE = 1, SYS_CLOSE = 3, SYS_MMAP = 9, SYS_RT_SIGACTION = 13, SYS_PIPE = 22,
+    SYS_GETPID = 39, SYS_FORK = 57, SYS_EXIT = 60, SYS_WAIT4 = 61, SYS_GETTID = 186,
+    SYS_TKILL = 200, SYS_FUTEX = 202, SYS_CLOCK_GETTIME = 228, SYS_EXIT_GROUP = 231, SYS_TGKILL = 234,
     REALTIME_SIGNAL = 34, SA_RESTORER = 0x04000000, FUTEX_WAIT_PRIVATE = 128, FUTEX_CMP_REQUEUE_PRIVATE = 132,
-    EINTR = 4, STACK_SIZE = 65536,
+    ESRCH = 3, EINTR = 4, STACK_SIZE = 65536,
 };
 
 typedef struct {
@@ -107,6 +108,34 @@ static int start_thread(Thread *thread) {
     return (int)tid;
 }
 
+static void check_peer_thread(void) {
+    int pipe[2];
+    CHECK(syscall6(SYS_PIPE, PTR(pipe), 0, 0, 0, 0, 0) == 0, 30);
+    long pid = syscall6(SYS_FORK, 0, 0, 0, 0, 0, 0);
+    CHECK(pid >= 0, 31);
+    if (!pid) {
+        syscall6(SYS_CLOSE, pipe[0], 0, 0, 0, 0, 0);
+        spin_thread = (Thread){0};
+        int tid = start_thread(&spin_thread);
+        uint64_t deadline = monotonic_ns() + UINT64_C(5000000000);
+        wait_for(&spin_thread.ready, tid, deadline, 32);
+        CHECK(syscall6(SYS_WRITE, pipe[1], PTR(&tid), sizeof(tid), 0, 0, 0) == sizeof(tid), 33);
+        wait_for(&spin_thread.done, 1, deadline, 34);
+        finish(0);
+    }
+    syscall6(SYS_CLOSE, pipe[1], 0, 0, 0, 0, 0);
+    int tid, status;
+    CHECK(syscall6(SYS_READ, pipe[0], PTR(&tid), sizeof(tid), 0, 0, 0) == sizeof(tid), 35);
+    syscall6(SYS_CLOSE, pipe[0], 0, 0, 0, 0, 0);
+    CHECK(tid > 0 && tid != pid, 36);
+    long self = syscall6(SYS_GETPID, 0, 0, 0, 0, 0, 0);
+    CHECK(syscall6(SYS_TGKILL, self, tid, 0, 0, 0, 0) == -ESRCH, 37);
+    CHECK(syscall6(SYS_TGKILL, pid, tid, 0, 0, 0, 0) == 0, 38);
+    CHECK(syscall6(SYS_TGKILL, pid, tid, REALTIME_SIGNAL, 0, 0, 0) == 0, 39);
+    CHECK(syscall6(SYS_WAIT4, pid, PTR(&status), 0, 0, 0, 0) == pid && !status, 40);
+    CHECK(syscall6(SYS_TGKILL, pid, tid, 0, 0, 0, 0) == -ESRCH, 41);
+}
+
 __attribute__((used)) static _Noreturn void run_tests(void) {
     SignalAction action = {.flags = SA_RESTORER};
     // The freestanding PIE has no dynamic linker to relocate constant function pointers.
@@ -141,7 +170,8 @@ __attribute__((used)) static _Noreturn void run_tests(void) {
     wait_for(&wait_thread.done, 1, deadline, 25);
     code[1] = 2;
     CHECK(generated() == 2, 19);
-    static const char message[] = "real-time signals reached running and waiting guest threads\n";
+    check_peer_thread();
+    static const char message[] = "real-time signals reached local and peer guest threads\n";
     CHECK(syscall6(SYS_WRITE, 1, PTR(message), sizeof(message) - 1, 0, 0, 0) == sizeof(message) - 1, 26);
     finish(0);
 }
