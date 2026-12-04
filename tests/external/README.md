@@ -700,8 +700,14 @@ What the implementation settled:
   `[ RUN ]` and end markers into each case's own `Completed`, and every case a batch leaves
   undecided (it crashed, hung or ran out of time) runs again alone. Without batches a wine cell of
   14,000 gVisor cases takes hours. LTP cases always run alone.
-- **Native cache.** `WORK/native/<suite>-<arch>.json`, keyed per case by the binary's digest, the
-  invocation in a fixed layout, the kernel release and the uid.
+- **Native cache.** `WORK/native/<suite>-<arch>.jsonl`, keyed per case by the binary's digest, the
+  invocation in a fixed layout, the kernel release and the uid (`matrix.CaseKeys`).
+- **Resuming.** Every batch's records are written through as it finishes (`matrix.RecordLog`): to
+  the native cache, and for any other cell to its journal, `WORK/journal/<suite>/<cell>.jsonl`,
+  removed when the cell finishes. A run of a cell that was stopped (killed, its machine restarted:
+  a full gVisor cell under wine takes hours) takes the journal's records and runs only the rest.
+  A journal record is keyed like the native cache plus the cell, `--repeat` and the runtime (its
+  commit and any change to `runtime/` on top of it), so a changed runtime or case runs again.
 - **Committed oracle.** `<suite>/oracle/<arch>.txt` holds the native results of the last full
   baseline: a line `<status> <seconds> <case id>` per case that does not pass natively or takes 2 s
   or more; every other case passed quickly. `--update-expectations` on a full run rewrites it

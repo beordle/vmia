@@ -8,7 +8,8 @@ tests/elf-runtime/suite.py --suite SUITE runs this (README.md, section 4):
 
 The linux-native cell of each architecture is the oracle and runs first, whether or not it is
 named: a case that does not pass natively is invalid in that run. Its results are cached in the
-work directory, keyed by the case's binary, its arguments, the kernel release and the uid.
+work directory, keyed by the case's binary, its arguments, the kernel release and the uid. A
+cell's results so far are journaled there too, so a stopped run resumes (README.md, Phase 2 notes).
 
     python3 tests/external/matrix.py summary RESULTS_DIR OUT_DIR
 
@@ -144,31 +145,74 @@ class Stage:
         shutil.rmtree(self.root, ignore_errors=True)
 
 
-class NativeCache:
-    """Native results by case, valid while the binary, its invocation, the kernel and the user are."""
+def runtime_digest():
+    """What the runtime under test is: the commit and any change to runtime/ on top of it."""
+    def git(*args):
+        return subprocess.run(['git', '-C', REPOSITORY, *args], capture_output=True).stdout
+    return hashlib.sha256(git('rev-parse', 'HEAD') + git('diff', 'HEAD', '--', 'runtime')
+                          + git('status', '--porcelain', '--untracked-files=all', '--', 'runtime')).hexdigest()
+
+
+class CaseKeys:
+    """A case's key: what it runs (the binary's digest and the invocation the bridge gives it, in a
+    fixed layout), where (the kernel release, the uid), and whatever context the caller adds."""
+
+    def __init__(self, bridge, out, *context):
+        self.bridge = bridge
+        self.out = out
+        self.context = [platform.release(), backends.drop_privileges() or os.geteuid(), *context]
+        self.digests = {}
+
+    def __call__(self, case):
+        binary = self.bridge.binary(case, self.out)
+        if binary not in self.digests:
+            self.digests[binary] = hashlib.sha256(binary.read_bytes()).hexdigest() if binary.is_file() else ''
+        invocation = self.bridge.invocation(case, common.GuestLayout('/R/build', '/R/case'), 1)
+        return hashlib.sha256(json.dumps([self.digests[binary], invocation.argv, invocation.env,
+                                          *self.context]).encode()).hexdigest()
+
+
+class RecordLog:
+    """Case records by key, appended a line at a time as cases finish, so a run that is stopped
+    (killed, its machine restarted) loses at most the cases it was running. The native cache is
+    one, kept across runs; each cell's run has one (its journal), removed when the cell finishes,
+    so a run of the same cell resumes where the stopped one was. A key covers what makes a record
+    stale (CaseKeys), so a record that is found is one this run would have made."""
 
     def __init__(self, path):
         self.path = path
-        self.entries = json.loads(path.read_text()) if path.is_file() else {}
-        self.digests = {}
-
-    def key(self, bridge, case, out):
-        binary = bridge.binary(case, out)
-        if binary not in self.digests:
-            self.digests[binary] = hashlib.sha256(binary.read_bytes()).hexdigest() if binary.is_file() else ''
-        # The invocation in a fixed layout stands for everything the bridge passes the case.
-        invocation = bridge.invocation(case, common.GuestLayout('/R/build', '/R/case'), 1)
-        return hashlib.sha256(json.dumps([self.digests[binary], invocation.argv, invocation.env, platform.release(),
-                                          backends.drop_privileges() or os.geteuid()]).encode()).hexdigest()
+        self.entries = {}
+        self.lock = threading.Lock()
+        if path.is_file():
+            for line in path.read_text().splitlines():
+                try:
+                    key, record = json.loads(line)
+                except ValueError:
+                    continue  # the line being written when the run stopped
+                self.entries[key] = record
+        # Rewritten without the lines that are gone or superseded, then appended to.
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(path.suffix + '.tmp')
+        temporary.write_text(''.join(json.dumps([key, record]) + '\n' for key, record in self.entries.items()))
+        temporary.replace(path)
+        self.handle = path.open('a')
 
     def get(self, key):
         return self.entries.get(key)
 
-    def put(self, key, record):
-        self.entries[key] = record
+    def add(self, items):
+        """Records [(key, record)], written through before this returns."""
+        with self.lock:
+            for key, record in items:
+                self.entries[key] = record
+                self.handle.write(json.dumps([key, record]) + '\n')
+            self.handle.flush()
+            os.fsync(self.handle.fileno())
 
-    def save(self):
-        common.write_json(self.path, self.entries)
+    def close(self, remove=False):
+        self.handle.close()
+        if remove:
+            self.path.unlink(missing_ok=True)
 
 
 def layout(backend, stage, scratch):
@@ -390,22 +434,11 @@ class Run:
             self.log(f'{error}; the native results are the committed ones ({committed.relative_to(REPOSITORY)})')
             return read_oracle(committed, cases)
         backend.prepare(stage.root)
-        cache = NativeCache(self.work / 'native' / f'{self.bridge.name}-{arch}.json')
-        records, pending = {}, []
-        for case in cases:
-            key = cache.key(self.bridge, case, out)
-            cached = cache.get(key)
-            if cached:
-                records[case.id] = cached
-            else:
-                pending.append((case, key))
-        if pending:
-            self.log(f'{cell.id}: running {len(pending)} cases ({len(cases) - len(pending)} cached)')
-        fresh = self.run_cases(backend, stage, out, [case for case, _ in pending])
-        for case, key in pending:
-            records[case.id] = fresh[case.id]
-            cache.put(key, fresh[case.id])
-        cache.save()
+        cache = RecordLog(self.work / 'native' / f'{self.bridge.name}-{arch}.jsonl')
+        try:
+            records = self.run_logged(backend, stage, out, cases, cache, CaseKeys(self.bridge, out), 'cached')
+        finally:
+            cache.close()
         for record in records.values():
             record['native'] = record['status']
             record['verdict'] = 'pass' if record['status'] == 'pass' else 'invalid'
@@ -415,9 +448,28 @@ class Run:
             self.log(f'{cell.id}: {committed.relative_to(REPOSITORY)} rewritten')
         return records
 
-    def run_cases(self, backend, stage, out, cases, natives=None):
+    def run_logged(self, backend, stage, out, cases, records_log, keys, found, natives=None):
+        """The records of cases {case id: record}: those records_log has under their keys, and
+        the rest run (run_cases), each batch added to records_log as it finishes."""
+        records, pending = {}, {}
+        for case in cases:
+            key = keys(case)
+            record = records_log.get(key)
+            if record:
+                records[case.id] = record
+            else:
+                pending[case.id] = key
+        if pending and records:
+            self.log(f'{backend.cell.id}: running {len(pending)} cases ({len(records)} {found})')
+        records.update(self.run_cases(
+            backend, stage, out, [case for case in cases if case.id in pending], natives,
+            lambda group: records_log.add([(pending[record['id']], record) for record in group])))
+        return records
+
+    def run_cases(self, backend, stage, out, cases, natives=None, finished=None):
         """Runs cases on a backend, judging nothing. natives maps case ids to their native
-        durations, which bound how long they may run (time_limit). Returns {case id: record}."""
+        durations, which bound how long they may run (time_limit); finished, if given, is called
+        with the records of each batch as it finishes. Returns {case id: record}."""
         natives = natives or {}
         multiplier = backend.timeout_multiplier
         records = {}
@@ -455,6 +507,8 @@ class Run:
                                          attempts[case.id][-1])
                 records.append(record_of(case, completed, [outcome[1].status for outcome in attempts[case.id]],
                                          result))
+            if finished:
+                finished(records)
             before = done[0] // 200
             done[0] += len(group)
             if done[0] // 200 != before:
@@ -492,8 +546,11 @@ class Run:
                     and not ((entry := lookup(case.id)) and entry.status == 'skip')]
         self.log(f'{cell.id}: running {len(runnable)} of {len(cases)} cases')
         started = time.monotonic()
-        ran = self.run_cases(backend, stage, out, runnable,
-                             {case.id: native[case.id].get('duration', 0.0) for case in runnable})
+        journal = RecordLog(self.work / 'journal' / self.bridge.name / f'{cell.id}.jsonl')
+        ran = self.run_logged(backend, stage, out, runnable, journal,
+                              CaseKeys(self.bridge, out, cell.id, self.args.repeat, runtime_digest()),
+                              'from the stopped run',
+                              {case.id: native[case.id].get('duration', 0.0) for case in runnable})
         records = []
         for case in cases:
             entry = lookup(case.id)
@@ -510,7 +567,8 @@ class Run:
         if expected and not self.filtered:
             stale = expected.unmatched([case.id for case in all_cases])
         self.write(cell, backend, records, time.monotonic() - started, stale)
-        problems = [record for record in records if record['verdict'] in ERRORS]
+        journal.close(remove=True)
+        problems =[record for record in records if record['verdict'] in ERRORS]
         if self.args.update_expectations:
             verdicts = {record['id']: record['verdict'] for record in records}
             signatures = {record['id']: record.get('signature', '') or record['status'] for record in records}
