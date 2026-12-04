@@ -166,10 +166,12 @@
     A64(getrlimit, 163, MMR, 0)                                                    \
     A64(setrlimit, 164, MMR, 0)                                                    \
     BOTH(prlimit64, 302, 261, MMR, 0)                                              \
-    A64(getrusage, 165, MMR, 0)                                                    \
+    BOTH(getrusage, 98, 165, MMR, 0)                                               \
     X86(prctl, 157, MMR, 0)                                                        \
     A64(prctl, 167, MMR, 0)                                                        \
-    A64(sysinfo, 179, MMR, 0)                                                      \
+    BOTH(sysinfo, 99, 179, MMR, 0)                                                 \
+    BOTH(splice, 275, 76, FD, 0)                                                   \
+    BOTH(tee, 276, 77, FD, 0)                                                      \
     X86(arch_prctl, 158, MMR, 0)                                                   \
     BOTH(set_tid_address, 218, 96, MMR, 0)                                         \
     BOTH(set_robust_list, 273, 99, MMR, 0)                                         \
@@ -200,17 +202,18 @@
     BOTH(getresuid, 118, 148, MMR, 0)                                              \
     BOTH(setresgid, 119, 149, NONE, 0)                                             \
     BOTH(getresgid, 120, 150, MMR, 0)                                              \
-    A64(sched_setparam, 118, NONE, 0)                                              \
-    A64(sched_setscheduler, 119, NONE, 0)                                          \
-    A64(sched_getscheduler, 120, NONE, 0)                                          \
-    A64(sched_getparam, 121, MMR, 0)                                               \
-    A64(sched_setaffinity, 122, NONE, 0)                                           \
-    A64(sched_getaffinity, 123, MMR, 0)                                            \
+    BOTH(sched_setparam, 142, 118, NONE, 0)                                        \
+    BOTH(sched_setscheduler, 144, 119, NONE, 0)                                    \
+    BOTH(sched_getscheduler, 145, 120, NONE, 0)                                    \
+    BOTH(sched_getparam, 143, 121, MMR, 0)                                         \
+    BOTH(sched_setaffinity, 203, 122, NONE, 0)                                     \
+    BOTH(sched_getaffinity, 204, 123, MMR, 0)                                      \
     BOTH(sched_yield, 24, 124, NONE, 0)                                            \
-    A64(sched_get_priority_max, 125, NONE, 0)                                      \
-    A64(sched_get_priority_min, 126, NONE, 0)                                      \
-    A64(setpriority, 140, NONE, 0)                                                 \
-    A64(getpriority, 141, NONE, 0)                                                 \
+    BOTH(getcpu, 309, 168, MMR, 0)                                                 \
+    BOTH(sched_get_priority_max, 146, 125, NONE, 0)                                \
+    BOTH(sched_get_priority_min, 147, 126, NONE, 0)                                \
+    BOTH(setpriority, 141, 140, NONE, 0)                                           \
+    BOTH(getpriority, 140, 141, NONE, 0)                                           \
     A64(msgget, 186, MMR, 0)                                                       \
     A64(msgctl, 187, MMR, 0)                                                       \
     A64(msgrcv, 188, MMR, BLOCK)                                                   \

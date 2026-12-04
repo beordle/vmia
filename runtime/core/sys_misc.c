@@ -1,8 +1,9 @@
 // System calls small enough to need no subsystem of their own: uname, sysinfo, prctl and the
-// process's name, sched_getaffinity, chroot, signalfd's arguments, and inotify's stand-in
-// (sys_misc.h).
+// process's name, sched_getaffinity, sched_getparam, getcpu, splice's answer, chroot, signalfd's
+// arguments, and inotify's stand-in (sys_misc.h).
 #include "sys_misc.h"
 #include "errno_map.h"
+#include "fs/kernfs.h"
 #include "net/identity.h"
 #include "process_table.h"
 #include "signalfd.h"
@@ -128,16 +129,48 @@ int64_t prctl_task(KernelTask *task, const uint64_t args[6]) {
     return result;
 }
 
+// sched_getaffinity (pid, len, mask): every CPU the guest is shown (kernel_online_cpus), in a mask
+// of one 64-bit word, as a kernel with 64 CPU ids would write it.
 int64_t sched_getaffinity_guest(const GuestMemory *memory, const uint64_t args[6]) {
     size_t len = (size_t)args[1];
-    if (len < 8) return -LINUX_EINVAL;
-    size_t write_len = len > 128 ? 128 : (len & ~(size_t)7);
-    if (guest_memory_prefix(memory, (GuestAddress){args[2]}, write_len, GUEST_WRITE) != write_len)
+    if (len < sizeof(uint64_t) || len % sizeof(uint64_t)) return -LINUX_EINVAL;
+    if (guest_memory_prefix(memory, (GuestAddress){args[2]}, sizeof(uint64_t), GUEST_WRITE) != sizeof(uint64_t))
         return -LINUX_EFAULT;
-    unsigned char buf[128] = {0};
-    buf[0] = 0xff; // 8 online CPUs
-    memcpy(guest_memory_data(memory, args[2]), buf, write_len);
+    int cpus = kernel_online_cpus();
+    uint64_t mask = cpus >= 64 ? UINT64_MAX : (UINT64_C(1) << cpus) - 1;
+    memcpy(guest_memory_data(memory, args[2]), &mask, sizeof(mask));
     return (int64_t)sizeof(uint64_t);
+}
+
+// sched_getparam (pid, param): priority 0, SCHED_OTHER's.
+int64_t sched_getparam_guest(const GuestMemory *memory, uint64_t address) {
+    int32_t zero = 0;
+    if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(zero), GUEST_WRITE) != sizeof(zero))
+        return -LINUX_EFAULT;
+    memcpy(guest_memory_data(memory, address), &zero, sizeof(zero));
+    return 0;
+}
+
+// getcpu (cpu, node, cache): CPU 0 of node 0. The guest's threads are not tied to a CPU it could
+// name, and callers (the JVM, allocators with per-CPU caches) want any valid id.
+int64_t getcpu_guest(const GuestMemory *memory, const uint64_t args[6]) {
+    uint32_t zero = 0;
+    for (int i = 0; i < 2; ++i) {
+        if (!args[i]) continue;
+        if (guest_memory_prefix(memory, (GuestAddress){args[i]}, sizeof(zero), GUEST_WRITE) != sizeof(zero))
+            return -LINUX_EFAULT;
+        memcpy(guest_memory_data(memory, args[i]), &zero, sizeof(zero));
+    }
+    return 0;
+}
+
+// splice and tee: Linux's answer for descriptors it cannot splice (EINVAL), for every pair, after
+// EBADF. Callers then copy by read and write: Go's io.Copy between sockets tries splice first and
+// takes any error but EINVAL as the copy's own (ENOSYS broke every TCP proxy written in Go).
+int64_t splice_guest(const GuestHost *host, uint64_t fd_in, uint64_t fd_out) {
+    if (!guest_fd_get(host->files, (int)(uint32_t)fd_in) || !guest_fd_get(host->files, (int)(uint32_t)fd_out))
+        return -LINUX_EBADF;
+    return -LINUX_EINVAL;
 }
 
 int64_t chroot_guest(const GuestMemory *memory, uint64_t path_addr) {

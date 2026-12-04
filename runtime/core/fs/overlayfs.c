@@ -748,11 +748,18 @@ static int copy_data(const KernelOverlayFs *fs, unsigned layer, KernelFsNode fro
 }
 
 // Gives `name` of upper directory `dir` the owner, mode and times of `status`. An upper layer that
-// cannot record an owner leaves the copy the standard user's (refactor/15-credentials.md).
+// cannot record an owner leaves the copy the standard user's (refactor/15-credentials.md), and one
+// that cannot keep the set-id and sticky bits (a Windows directory without extended attributes,
+// as under wine: EPERM) the copy's permission bits without them: /var/tmp's 01777 must not make
+// the first file made in it fail.
 static int copy_attributes(const KernelOverlayFs *fs, KernelFsNode dir, const char *name, const KernelStat *status) {
     const KernelFsLayer *at = upper(fs);
     int error = 0;
-    if (!is_type(status, MODE_LINK) && at->ops->chmod) error = at->ops->chmod(at->fs, dir, name, status->mode & 07777, 1);
+    if (!is_type(status, MODE_LINK) && at->ops->chmod) {
+        error = at->ops->chmod(at->fs, dir, name, status->mode & 07777, 1);
+        if (error == -LINUX_EPERM && (status->mode & 07000))
+            error = at->ops->chmod(at->fs, dir, name, status->mode & 0777, 1);
+    }
     KernelStat copy;
     if (!error && at->ops->chown && !at->ops->stat(at->fs, dir, name, 1, &copy) &&
         (copy.uid != status->uid || copy.gid != status->gid || (copy.mode & 07777) != (status->mode & 07777)))

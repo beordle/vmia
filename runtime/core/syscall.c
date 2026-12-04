@@ -749,13 +749,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 115: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_NANOSLEEP, args)};
     case 118: case 119: return (GuestSyscallResult){.value = 0}; // sched_setparam / sched_setscheduler
     case 120: return (GuestSyscallResult){.value = 0}; // sched_getscheduler (SCHED_OTHER)
-    case 121: { // sched_getparam
-        int32_t zero = 0;
-        if (guest_memory_prefix(memory, (GuestAddress){args[1]}, sizeof(zero), GUEST_WRITE) != sizeof(zero))
-            return (GuestSyscallResult){.value = -LINUX_EFAULT};
-        memcpy(guest_memory_data(memory, args[1]), &zero, sizeof(zero));
-        return (GuestSyscallResult){.value = 0};
-    }
+    case 121: return (GuestSyscallResult){.value = sched_getparam_guest(memory, args[1])};
     case 122: return (GuestSyscallResult){.value = 0}; // sched_setaffinity
     case 123: return (GuestSyscallResult){.value = sched_getaffinity_guest(memory, args)};
     case 124: return (GuestSyscallResult){.value = operate(task, host, GUEST_YIELD, args)};
@@ -806,6 +800,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 165: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETRUSAGE, args)};
     case 166: return (GuestSyscallResult){.value = operate(task, host, GUEST_UMASK, args)};
     case 167: return (GuestSyscallResult){.value = prctl_task(task, args)};
+    case 168: return (GuestSyscallResult){.value = getcpu_guest(memory, args)};
     case 169: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETTIMEOFDAY, args)};
     case 172: return (GuestSyscallResult){.value = identity(task, host, GUEST_GETPID, args)};
     case 173: return (GuestSyscallResult){.value = identity(task, host, GUEST_GETPPID, args)};
@@ -815,6 +810,8 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 177: return (GuestSyscallResult){.value = kernel_sys_getid(task, KERNEL_GETEGID)};
     case 178: return (GuestSyscallResult){.value = identity(task, host, GUEST_GETTID, args)};
     case 179: return (GuestSyscallResult){.value = sysinfo_guest(memory, args[0])};
+    case 76: return (GuestSyscallResult){.value = splice_guest(host, args[0], args[2])}; // splice
+    case 77: return (GuestSyscallResult){.value = splice_guest(host, args[0], args[1])}; // tee
     case 186: case 187: case 188: case 189: // msgget, msgctl, msgrcv, msgsnd
     case 190: case 191: case 192: case 193: // semget, semctl, semtimedop, semop
     case 194: case 195: case 196: case 197: // shmget, shmctl, shmat, shmdt
@@ -988,6 +985,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
         int64_t r = (uint32_t)args[0] == LINUX_RLIMIT_CORE ? core_limit(task, 0, args[1]) : -LINUX_ENOSYS;
         return (GuestSyscallResult){.value = r == -LINUX_ENOSYS ? get_limit(memory, (uint32_t)args[0], args[1]) : r};
     }
+    case 98: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETRUSAGE, args)};
     case 160: { // setrlimit: RLIMIT_CORE is kept, the others ignored (prlimit_guest)
         const uint64_t limits[6] = {0, args[0], args[1], 0};
         return (GuestSyscallResult){.value = prlimit_guest(task, host, limits)};
@@ -1028,6 +1026,21 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 137: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATFS, args)};
     case 138: return (GuestSyscallResult){.value = operate(task, host, GUEST_FSTATFS, args)};
     case 157: return (GuestSyscallResult){.value = prctl_task(task, args)};
+    // Scheduling, as on aarch64: one policy (SCHED_OTHER, nice 0), which the guest cannot change,
+    // and every CPU it is shown.
+    case 140: return (GuestSyscallResult){.value = 20}; // getpriority (nice 0)
+    case 141: return (GuestSyscallResult){.value = 0}; // setpriority
+    case 142: case 144: return (GuestSyscallResult){.value = 0}; // sched_setparam / sched_setscheduler
+    case 143: return (GuestSyscallResult){.value = sched_getparam_guest(memory, args[1])};
+    case 145: return (GuestSyscallResult){.value = 0}; // sched_getscheduler (SCHED_OTHER)
+    case 146: return (GuestSyscallResult){.value = (args[0] == 1 || args[0] == 2) ? 99 : 0}; // sched_get_priority_max
+    case 147: return (GuestSyscallResult){.value = (args[0] == 1 || args[0] == 2) ? 1 : 0};  // sched_get_priority_min
+    case 203: return (GuestSyscallResult){.value = 0}; // sched_setaffinity
+    case 204: return (GuestSyscallResult){.value = sched_getaffinity_guest(memory, args)};
+    case 309: return (GuestSyscallResult){.value = getcpu_guest(memory, args)};
+    case 99: return (GuestSyscallResult){.value = sysinfo_guest(memory, args[0])};
+    case 275: return (GuestSyscallResult){.value = splice_guest(host, args[0], args[2])}; // splice
+    case 276: return (GuestSyscallResult){.value = splice_guest(host, args[0], args[1])}; // tee
     case 158: return (GuestSyscallResult){.value = operate(task, host, GUEST_ARCH_PRCTL, args)};
     case 165: return (GuestSyscallResult){.value = operate(task, host, GUEST_MOUNT, args)};
     case 166: return (GuestSyscallResult){.value = operate(task, host, GUEST_UMOUNT, args)};
@@ -1125,6 +1138,24 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
 
 typedef GuestSyscallResult (*Dispatch)(KernelTask *task, const GuestHost *host, const GuestSyscall *call);
 
+// A transfer on a descriptor that found it not ready (EAGAIN, or a connect under way): the file's
+// readiness ended, which epoll's edge-triggered watches of host files count on
+// (guest_file_note_drained).
+static void note_drained(const GuestHost *host, GuestMachine machine, const GuestSyscall *call) {
+    static const char *const reading[] = {"read", "readv", "recvfrom", "recvmsg", "recvmmsg", "accept", "accept4"};
+    static const char *const writing[] = {"write", "writev", "sendto", "sendmsg", "sendmmsg", "connect"};
+    if (!host->files) return;
+    const char *name = linux_syscall_name(machine, call->number, NULL);
+    int direction = -1;
+    for (size_t i = 0; direction < 0 && i < sizeof(reading) / sizeof(reading[0]); ++i)
+        if (!strcmp(name, reading[i])) direction = 0;
+    for (size_t i = 0; direction < 0 && i < sizeof(writing) / sizeof(writing[0]); ++i)
+        if (!strcmp(name, writing[i])) direction = 1;
+    if (direction < 0) return;
+    GuestFileDescription *file = guest_fd_file(host->files, (int)(uint32_t)call->args[0]);
+    if (file) guest_file_note_drained(file, direction);
+}
+
 // Runs a system call under the locks its entry in core/syscall_table.c names, and returns with
 // them held: the host ends the call (kernel_syscall_exit) and then lets go of them
 // (kernel_lock_release). A number the table does not list fails with ENOSYS under no lock. A
@@ -1143,6 +1174,7 @@ static GuestSyscallResult run_syscall(KernelTask *task, const GuestHost *host, c
     GuestSyscallResult result = task->exiting ? (GuestSyscallResult){0} : dispatch(task, host, call);
     if (task->exiting && result.exited != GUEST_EXIT_PROCESS)
         result = (GuestSyscallResult){.value = 0, .exited = GUEST_EXIT_THREAD};
+    if (result.value == -LINUX_EAGAIN || result.value == -LINUX_EINPROGRESS) note_drained(host, machine, call);
     // exit_group: the robust futexes of all its threads go before the host ends them together.
     if (result.exited == GUEST_EXIT_PROCESS) kernel_process_robust_exit(process);
     return result;

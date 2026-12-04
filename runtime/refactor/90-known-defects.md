@@ -130,21 +130,23 @@
 
 | 类别 | 只缺 x86-64 | 两个架构都缺 |
 | --- | --- | --- |
-| 资源和计时 | `getrusage`、`setrlimit`、`sysinfo`、`getitimer`、`setitimer`、`alarm`、`getpriority`、`setpriority` | `times`、`timer_create` 一族、`clock_settime`、`clock_adjtime`、`settimeofday`、`adjtimex` |
-| 调度和内存 | `sched_setparam`、`sched_getparam`、`sched_setscheduler`、`sched_getscheduler`、`sched_get_priority_max`、`sched_get_priority_min`、`sched_setaffinity`、`sched_getaffinity`、`mlock`、`munlock`、`mlockall`、`munlockall`、`modify_ldt`、`set_thread_area`、`get_thread_area` | `sched_rr_get_interval`、`sched_setattr`、`sched_getattr`、`mlock2`、`mbind`、`set_mempolicy`、`get_mempolicy`、`migrate_pages`、`move_pages`、`remap_file_pages`、`pkey_*`、`mseal`、`map_shadow_stack` |
+| 资源和计时 | `setrlimit`、`getitimer`、`setitimer`、`alarm`（`getrusage`、`sysinfo`、`getpriority`、`setpriority` 已路由，见"应用矩阵"） | `times`、`timer_create` 一族、`clock_settime`、`clock_adjtime`、`settimeofday`、`adjtimex` |
+| 调度和内存 | `mlock`、`munlock`、`mlockall`、`munlockall`、`modify_ldt`、`set_thread_area`、`get_thread_area` | `sched_rr_get_interval`、`sched_setattr`、`sched_getattr`、`mlock2`、`mbind`、`set_mempolicy`、`get_mempolicy`、`migrate_pages`、`move_pages`、`remap_file_pages`、`pkey_*`、`mseal`、`map_shadow_stack` |
 | 线程和进程 | `set_robust_list`、`get_robust_list`、`capget`、`capset` | `execveat`、`pidfd_open`、`pidfd_send_signal`、`pidfd_getfd`、`process_vm_readv`、`process_vm_writev`、`kcmp`、`unshare`、`setns`、`futex_waitv`、`futex_wait`、`futex_wake`、`futex_requeue`、`restart_syscall`、`ptrace`、`seccomp`、`setfsuid`、`setfsgid`、`personality`；aarch64 另缺 `setregid` |
-| 文件 | — | `sendfile`、`splice`、`tee`、`vmsplice`、`copy_file_range`、`close_range`、`sync`、`syncfs`、`sync_file_range`、`readahead`、`fadvise64`、`name_to_handle_at`、`open_by_handle_at`、`fanotify_*`、`*xattrat`、`cachestat` |
+| 文件 | — | `sendfile`、`vmsplice`、`copy_file_range`、`close_range`、`sync`、`syncfs`、`sync_file_range`、`readahead`、`fadvise64`、`name_to_handle_at`、`open_by_handle_at`、`fanotify_*`、`*xattrat`、`cachestat` |
 | I/O 和事件 | — | `epoll_pwait2`、`recvmmsg`、`sendmmsg`、`io_setup` 一族、`io_uring_*` |
 | IPC | SysV 的 `shm*`、`sem*`、`msg*` | `mq_*` |
 | 挂载、模块和系统管理 | `ustat`、`sysfs`、`_sysctl`、`iopl`、`ioperm` 和已废弃的号码 | `mount`、`umount2`、`pivot_root`、`open_tree`、`move_mount`、`fs*`、`mount_setattr`、`statmount`、`listmount`、`swapon`、`swapoff`、`reboot`、`sethostname`、`setdomainname`、`syslog`、`acct`、`quotactl`、`*_module`、`kexec_*`、`bpf`、`perf_event_open`、`userfaultfd`、`landlock_*`、`lsm_*`、`keyctl` 一族 |
 
 `preadv2`、`pwritev2` 接受 `RWF_HIPRI`、`RWF_DSYNC`、`RWF_SYNC`（后两者写完后 `fsync`），其余标志（`RWF_NOWAIT`、`RWF_APPEND`、`RWF_NOAPPEND`）返回 `EOPNOTSUPP`。
 
+`splice`、`tee` 有表项，对任何一对有效的描述符都回答 `EINVAL`（Linux 对不能 splice 的描述符的回答），调用方于是改用 read/write 复制（见"应用矩阵"）。
+
 处理：只缺 x86-64 的调用多数已有 aarch64 的处理函数，补一行号表即可；两个架构都缺的按需要逐个立项。
 
 其他不一致：
 
-- `sched_getaffinity` 和 `sysinfo` 有三套不同的假数据。
+- `sysinfo` 是固定的假数据（16 GiB 内存）。`sched_getaffinity` 的掩码与 /proc/cpuinfo、/sys 一致（`kernel_online_cpus`）。
 - `prlimit_guest` 调用 `GUEST_GETPID`（`linux.c:651`），是对宿主的隐含依赖。阶段 4a 消除。
 
 ## 无用代码
@@ -342,3 +344,60 @@ Objects whose state Linux shares between processes but a worker keeps per proces
 | No memfd, SysV IPC or POSIX message queues on the Linux and Windows workers (G7, G8) | `ENOSYS` | memfd as an unnamed tmpfs node; `core/sysvipc.c` in the instance |
 | Other processes' attributes and per-process limits (G9) | `prlimit` of another pid `EPERM`, `setpriority` and `setitimer` `ENOSYS`, `setrlimit` keeps only `RLIMIT_CORE`, no pidfd, `/proc/PID/fd` of another process `EACCES` | rlimits and priorities in the process table |
 | inotify never fires (G10) | `core/sys_misc.c` `inotify_init_guest` | A watch table by object identity beside the dcache journal |
+
+## 应用矩阵（tests/apps）
+
+`tests/apps/apps.py` 在 Alpine 3.21 x86-64 的 rootfs 里运行真实应用（Go、Java、sqlite、redis、nginx、pip、apk、gcc、postgres、node），原生一遍、vmia 一遍，比较结果（`tests/apps/README.md`；`check_build.sh --only T`）。以下是它找到的问题。
+
+### 已修
+
+每一项都有 `tests/linux` 里的用例（括号里是 smoke 或 cred 的检查名）。
+
+| 应用 | 现象 | 根因 | 修在 |
+| --- | --- | --- | --- |
+| Java | `java -version` 让 worker 死于宿主 SIGBUS | HotSpot 用 POPF 置 RFLAGS.AC 来检测 486，引擎自己的非对齐访问随即触发 #AC（`code-alignment-flag`） | `host/linux/shadow_x86_64.c` 的 `on_fault`：AC 置位时的 `BUS_ADRALN` 清掉 AC 后返回 |
+| Java | "Too small maximum heap" | musl 的 `sysconf(_SC_PHYS_PAGES)` 调 `sysinfo`，x86-64 没有路由（`sysinfo`） | 路由 `sysinfo`，以及 `sched_*`、`getcpu`、`getpriority`/`setpriority`（`sched`） |
+| Java | JVM 退出时 SIGSEGV | musl 的 `__unmapself` 先 munmap 自己的栈再 `exit`；两者之间落下的安全点（信号或 kick）让引擎的恢复路径写已解除映射的栈（`thread-detached-exit`） | `worker/linux_x86_64.c` 的 `unmap_exits_thread`：munmap 当前栈且后面紧跟 `exit` 时，按线程退出处理（`worker/win32_x86_64.c` 已如此） |
+| Go | `net/http` 测试挂住（`TestInterruptWithPanic/h2`） | 边沿触发的宿主 TCP socket 在两次等待之间被读到 `EAGAIN` 后又变可读，边沿丢失（`epoll-edge-tcp`） | `core/epoll.c`：描述上记"读到 EAGAIN"的计数（`guest_file_note_drained`），订阅后再查一次 |
+| Go | `os/exec` 的 `TestConcurrentExec` 挂住 | 其他线程正在进行的 vfork 子进程的 fd 表被宿主 fork 复制进新进程，其中 `O_CLOEXEC` 的管道端不会关闭（`vfork-exec-cloexec`） | `worker/linux_x86_64.c` 的 `running_vforks`：新进程关闭别的线程的 vfork 子进程的表 |
+| Go | `os/exec` 的并行测试（`TestContextCancel`、`TestCatStdin`）挂住 | 睡在 `epoll_wait`/`poll` 里的线程持有被监视描述的引用；此时宿主 fork（execve、fork）把引用复制进子进程，子进程里没有线程归还它们，管道写端永不关闭，读端读不到 EOF（`epoll-sleep-fork`） | `core/epoll.c` 的 `kernel_epoll_forked`：睡眠期间的引用登记在表上，新进程归还它们 |
+| Go | `net/http` 的 `TestTransportProxy` 挂住（经 CONNECT 隧道的 HTTPS） | Go 的 `io.Copy` 在两个 TCP 连接之间先试 `splice`，只把 `EINVAL` 当作"不支持"，`ENOSYS` 当作复制失败，隧道断开（`splice-answer`） | `splice`、`tee` 回答 `EINVAL` |
+| nginx | worker 起不来，`ioctl(FIOASYNC)` 得 `ENOTTY` | `FIOASYNC` 没有实现（`async-fioasync`） | `core/sys_file.c`：与 `F_SETFL O_ASYNC` 相同 |
+| nginx | 监听 socket 的 `epoll_ctl` 得 `EINVAL` | `EPOLLEXCLUSIVE`、`EPOLLWAKEUP`、`EPOLLPRI` 等标志被拒绝（`epoll-flags`） | `core/epoll.c` 按 Linux 的规则接受它们 |
+| postgres | 非 root 用户 `mkdir -p /tmp/...` 得 `EACCES` | 权限检查先于存在检查，已存在的目录也报 `EACCES`（cred `child_eacces`） | `core/sys_file.c` 的 `check_create`：已存在时报 `EEXIST` |
+| pip | 证书文件被截断，"PEM lib" | 普通文件的单次 read/write 最多 64 KiB，importlib 只调用一次 `os.write`（`file-large-transfer`） | `core/sys_file.c` 的 `kernel_files_transfer`：普通文件循环到传完 |
+| 通用 | `getrusage` 得 `ENOSYS`；`chdir(".")` 失败 | 没有路由；"." 的解析（`getrusage`、`chdir-dot`） | Linux 和 Windows worker 的 `getrusage`；`core/fs.c` |
+
+### 未修的缺口（按需要它的应用数排列）
+
+| 缺口 | 需要的应用 | 现象 | 处理 |
+| --- | --- | --- | --- |
+| 多线程 JIT/GC 程序时有时无的 SIGSEGV（Linux worker，多 CPU） | go.build（`compile` 进程 `signal: segmentation fault`，约三次两次）、java.stress（HotSpot 的 `SIGSEGV`，`si_code` 为 `SEGV_ACCERR`，C1 编译线程或 Java 线程，约三次一到两次） | 原生从不失败；合并 integ 之前构建的 worker 同样失败，不是本分支的改动带来的，早先两轮矩阵都过是碰巧。`taskset -c 0` 把 worker 绑到一个 CPU 后 go.build 三次全过（java.stress 仍有一次 `SEGV_ACCERR`）；`GODEBUG=asyncpreemptoff=1` 不改善 go.build | 引擎在多 CPU 下的竞争（翻译块的失效、页保护的元数据与并发的线程，或把 `SEGV_ACCERR` 报给了可访问的页）；先在 go 的 `compile` 上取 core 定位。单独立项，优先：它让 Go 工具链和 JVM 不可靠 |
+| `sendfile` | nginx（默认配置 `sendfile on`）；任何用 sendfile 发文件的服务器 | nginx 的响应体为空，日志 `sendfile() failed (38: Function not implemented)`；`sendfile off` 时 nginx 全部通过（含 reload） | 在 core 里以 pread + write 实现（in_fd 限普通文件，按写出的字节推进偏移）；单独立项 |
+| SysV IPC（`shm*`、`sem*`、`msg*`）和 itimer | postgres（`initdb` 的 `shmget`） | `could not create shared memory segment: Function not implemented` | 目前只有 macOS worker 有（`GUEST_SYSV_IPC`、`GUEST_ITIMER`）；挪进 core 后 Linux、Windows 共用；单独立项 |
+| `io_setup` 一族（Linux AIO） | nginx（只记日志） | `io_setup() failed (38)`，nginx 照常工作 | 不需要 |
+| tmpfs 挂载 | Go 的 `os/exec` 测试 `TestFindExecutableVsNoexec`（矩阵里跳过） | `mount("tmpfs")` 失败 | 随挂载的工作 |
+| 真正的 `splice`/`tee`/`vmsplice` | 无（调用方在 `EINVAL` 后自己复制） | — | 需要时再做 |
+| 阻塞读写在睡眠时持有的描述引用 | 尚未遇到 | 与 `epoll-sleep-fork` 同类：`host/posix/host_file.c` 阻塞的 read/write 睡眠时持有描述，宿主 fork 后子进程里不会归还 | 若出现，用同样的登记表 |
+| AF_UNIX socketpair 的边沿触发 `EPOLLOUT` | 无 | 偶有多余的 `EPOLLOUT` | 小问题 |
+
+`membarrier` 故意返回 `ENOSYS`（没有应用因此失败）。其余 x86-64 路由缺口见上文"syscall 表的缺口"。
+
+### Windows x64 worker（wine 下，`apps.py --wine-worker`）
+
+go、sqlite、redis 在 wine 下另跑一遍（rootfs 打成 pack，改动写进 `--rootfs-upper` 的宿主目录）。已修：
+
+| 应用 | 现象 | 根因 | 修在 |
+| --- | --- | --- | --- |
+| sqlite.wal | 读者的 shell 循环（busybox sh）在第一、二个命令后永远睡着 | 子进程结束时先给父进程发 SIGCHLD，再变得可等（`KERNEL_PID_NOTICE_PENDING`）；两者之间的 `WNOHANG` 等待回答 0，ash 在 SIGCHLD 处理里这样收割后进 `sigsuspend`，等一个已经来过的信号。Windows 的信箱线程立刻转交信号，窗口几乎每次都碰上（`sigchld-wnohang`） | `core/process_table.c` 的 `kernel_ptable_wait`：`WNOHANG` 遇到通知在途的僵尸时让出再看，直到它可等 |
+| sqlite.tx | `CREATE INDEX` 得 "unable to open database file" | sqlite 的临时文件在 `/var/tmp`（01777）；overlay 上拷目录时 chmod 01777，没有扩展属性的 Windows 目录（wine）保存不了粘滞位，`EPERM`，目录已建好但这次创建失败（`overlay-sticky-copy-up`；wine_smoke 的 overlay 检查用 `--rootfs-upper` 再跑一遍） | `core/fs/overlayfs.c` 的 `copy_attributes`：特殊位被拒时只设权限位 |
+| python（输出重定向到文件时） | "init_sys_streams: can't initialize sys standard streams"，`EBADF` | wine 把重定向到宿主文件的标准流给成句柄，查卷信息失败（`ERROR_INVALID_HANDLE`），`nt_stat` 因而失败，guest 对标准输出的 `fstat` 得 `EBADF`（`smoke stdio`） | `host/win32/nt.c` 的 `query_stat`：查不到卷时序列号为 0 |
+
+未修：
+
+| 缺口 | 需要的应用 | 现象 | 处理 |
+| --- | --- | --- | --- |
+| Go 的异步抢占（SIGURG）后运行时状态损坏 | go.stress、go.build、go.test-sync、go.test-nethttp（go.test-time 时过时不过） | `SIGSEGV ... runtime.(*unwinder).next`（`addr=0x118`，在 GC 的 `scanstack` 里）、`fatal error: G waiting list is corrupted`、`fatal error: fault`，时有时无；`GODEBUG=asyncpreemptoff=1` 时 go.stress 三次全过，默认三次失败两次；绑到一个 CPU（`taskset -c 0 wine ...`）不改善，四次全失败，与下面 Linux worker 的多 CPU 竞争不是一回事 | Go 把信号上下文里的 PC 压到 goroutine 栈上、改 PC 为 `asyncPreempt`；kick（`worker/win32_x86_64.c` 的 `kick_thread`：SuspendThread、`x86_shadow_steer` 到安全点）之后交给处理函数的上下文，Go 由它恢复或回溯时走进了不该走的帧。需要在 Windows worker 上对照 Linux worker 的安全点取上下文的方式查：处理函数看到的 RIP/RSP 是否就是被打断的那条 guest 指令的。单独立项 |
+| Windows `fork` 的描述符不共享 tmpfs 偏移 | sqlite.wal（`reads.N` 在 `/tmp`） | 子进程的写从偏移 0 开始，互相覆盖：读者的输出只剩 80 行（Linux 2000 行）；RESULT 不受影响，矩阵判为通过 | 见上文"tmpfs：Windows `fork` 的描述符不共享偏移" |
+| Windows `fork` 不继承 socket | go.test-osexec 的 `TestExtraFilesRace`（`ExtraFiles` 传监听 socket） | 子进程的 fd 3 是 `EBADF` | 见上文"Windows `fork` 的限制" |
+| `SO_DOMAIN`、`SO_ACCEPTCONN` | 尚未遇到（两个 worker 都是 `ENOPROTOOPT`） | — | 小问题 |
