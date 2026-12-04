@@ -29,9 +29,9 @@ static void lock_process_lock(void *ctx) {
     exec_host_unblock();
 }
 
-int darwin_futex_wake(uint64_t address, int count, unsigned private_key, uint32_t mask) {
+int darwin_futex_wake(uint64_t address, int count, uint32_t mask) {
     ensure_initialized();
-    return kernel_futex_wake(&darwin_futex_table, address, count, private_key, mask);
+    return kernel_futex_wake(&darwin_futex_table, address, count, mask);
 }
 
 void darwin_futex_interrupt_all(void) {

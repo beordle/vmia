@@ -2,6 +2,7 @@
 #define ELF_RUNTIME_MM_H
 
 #include "guest.h"
+#include "object.h"
 
 enum {
     LINUX_MREMAP_MAYMOVE   = 1u,
@@ -44,10 +45,12 @@ void mm_copy_readable(const GuestMemory *memory, void *dst_host, uint64_t src_gu
 // mm_record_map: [start, start + size) now holds one mapping with `permissions`; whatever the
 // list had there is replaced.
 int mm_record_map(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions);
-// The same for a shared mapping of memory object `object` (GuestRegion.object) from `offset` on.
-int mm_record_map_object(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions, uint64_t object,
-                         uint64_t offset);
+// The same for a shared mapping of object `object` (GuestRegion.object) from `offset` on, which
+// this process holds (kernel_object_get): the list keeps the hold.
+int mm_record_map_object(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions,
+                         KernelObjectId object, uint64_t offset);
 // mm_record_unmap: nothing is mapped in [start, start + size) any more.
+// Each call lets go of the objects (core/object.h) that no region names any more.
 int mm_record_unmap(GuestMemory *memory, uint64_t start, uint64_t size);
 // mm_record_protect: the tracked bytes of [start, start + size) now have the access bits
 // `access` (GUEST_READ | GUEST_WRITE | GUEST_EXEC); each region keeps its other flags.
@@ -130,11 +133,12 @@ typedef struct {
     // Whether the guest's open file may write the file, for a host whose handle does not say
     // (Windows): a shared mapping may only ever be writable when it may (else -LINUX_EACCES).
     int writable;
-    // The file's bytes are a memory object (KernelFileOps.memory_object), whose handle is
-    // `host_file` and whose size is `length`: a section on Windows, which a host maps as itself
-    // rather than as a file's. The mapping's GuestRegion.object is `object`, the file's identity.
-    // 0 for any other file.
-    uint64_t object;
+    // What the file is (core/object.h), for a shared mapping: a tmpfs file, whose bytes are a
+    // memory object (KernelFileOps.memory_object), whose handle is `host_file` and whose size is
+    // `length` (a section on Windows, which a host maps as itself rather than as a file's), or a
+    // host file. A shared mapping's GuestRegion.object is the object of that key. Kind
+    // KERNEL_OBJECT_NONE for a file no other process can share (a copy of its bytes).
+    KernelObjectKey object;
 } MmSource;
 
 enum {

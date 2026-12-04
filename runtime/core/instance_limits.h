@@ -54,6 +54,17 @@ enum {
     KERNEL_UNIX_USERS = 16,
     // The index of bound names.
     KERNEL_UNIX_NAME_BUCKETS = 256,
+    // Objects with an identity across processes (core/object.h), one less (record 0 is "none"):
+    // shared anonymous mappings, and the tmpfs files and host files mapped shared. A shared mmap
+    // fails with ENFILE beyond, as Linux's when its file table is full.
+    KERNEL_OBJECTS = 1024,
+    // (object, process) pairs: a process that maps an object holds it once. A shared mmap fails
+    // with ENOMEM beyond, and so does a fork whose child would hold one more.
+    KERNEL_OBJECT_HOLDS = 8192,
+    // Threads waiting on futexes of shared memory at once, across the instance (core/futex.h).
+    // Beyond, a waiter wakes up every millisecond to look at its word again: a spurious wake-up,
+    // which callers of FUTEX_WAIT handle.
+    KERNEL_SHARED_FUTEX_WAITERS = 1024,
 };
 
 #endif

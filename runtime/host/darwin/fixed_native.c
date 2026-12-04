@@ -672,7 +672,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
             darwin_futex_exit_robust_list(engine.memory, state->robust_list_head, (uint32_t)state->thread.tid);
         if (state->clear_tid && writable_tid(engine.memory, state->clear_tid)) {
             publish_tid(engine.memory, state->clear_tid, 0);
-            darwin_futex_wake(state->clear_tid, 1, 0, UINT32_MAX);
+            darwin_futex_wake(state->clear_tid, 1, UINT32_MAX);
         }
         darwin_guest_thread_detach(&state->thread);
         if (--engine.threads == 0) {

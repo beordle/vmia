@@ -20,14 +20,20 @@ typedef struct {
     GuestAddress start;
     uint64_t size;
     unsigned permissions;
-    // A shared mapping of a file whose bytes are a memory object (KernelFileOps.memory_object, a
-    // tmpfs file): the file's identity, and the offset in it of `start`, which a snapshot records.
-    // 0 for every other mapping.
-    uint64_t object;
+    // A shared mapping (GUEST_SHARED) of an object of the instance (core/object.h): shared
+    // anonymous memory, a tmpfs file, a host file; and the offset in it of `start`. What a shared
+    // futex's key is (core/futex.h), and what a snapshot records of a tmpfs file's mapping. None,
+    // and 0, for every other mapping, and where the memory has no objects (GuestMemory.objects).
+    KernelObjectId object;
     uint64_t offset;
 } GuestRegion;
 
+struct KernelObjects;
+
 typedef struct {
+    // The instance's objects (core/object.h), which the shared mappings of this memory hold; NULL
+    // where the instance keeps none: its mappings then name no object.
+    struct KernelObjects *objects;
     GuestRegion *regions;
     size_t region_count;
     GuestRegion stack;
