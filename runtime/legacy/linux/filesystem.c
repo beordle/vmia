@@ -385,7 +385,7 @@ static int64_t stat_fd(LinuxFiles *fs, int fd, KernelStat *out) {
     const GuestFdResource *file = guest_fd_get(&fs->table, fd);
     if (!file) return -EBADF;
     if (file->ops && file->ops->stat) return file->ops->stat(file->metadata, out);
-    int native = linux_native_fd(file);
+    int native = guest_socket_resource(*file) ? (int)guest_socket_handle(*file) : linux_native_fd(file);
     if (native < 0) return -EBADF;
     int64_t result = stat_native(native, out);
     if (!result && file->metadata) { out->uid = guest_effective_uid(); out->gid = guest_effective_gid(); }

@@ -72,19 +72,21 @@ The shell starts in `/root`. Files there persist under `%LOCALAPPDATA%\VMIA\home
 
 The shell supports pipelines such as `ls | wc -l`. Child workers start from the same executable path and pass guest memory through an anonymous Windows mapping. BusyBox `top` lists processes in the current desktop session.
 
-## Strict guest DNS
+## Instance SOCKS5 egress
 
-Set `VMIA_DNS_PROXY` when starting an instance to send its DNS queries through an existing HTTP CONNECT or SOCKS5 proxy. Use a numeric proxy address and an explicit port.
+Set `VMIA_PROXY` at launch to route outbound TCP and DNS over HTTPS through the same SOCKS5 proxy. Use a numeric proxy address and an explicit port. The proxy must accept unauthenticated SOCKS5 connections.
 
 ```sh
-VMIA_DNS_PROXY=http://127.0.0.1:7890 ./vmia shell apk update
+VMIA_PROXY=socks5h://127.0.0.1:1080 ./vmia shell apk update
 ```
 
-On Windows PowerShell, set `$env:VMIA_DNS_PROXY = 'http://127.0.0.1:7890'` before running `./vmia.exe shell apk update`. For a SOCKS5 port, use `socks5h://127.0.0.1:1080`.
+On Windows PowerShell, set `$env:VMIA_PROXY = 'socks5h://127.0.0.1:1080'` before running `./vmia.exe shell apk update`.
 
-The guest resolver uses UDP or TCP at `127.0.0.53:53`. VMIA sends the queries as certificate-verified HTTPS requests to `https://1.1.1.1/dns-query` through the selected proxy. Guest connections to other DNS destinations on port 53 or 853 are denied. If DNS over HTTPS fails, the guest receives `SERVFAIL`. The setting governs DNS and standard DNS ports. Applications making their own HTTPS requests still follow the instance's normal socket behavior.
+The guest resolver uses UDP or TCP at `127.0.0.53:53`. VMIA sends queries as certificate-verified HTTPS requests to `https://1.1.1.1/dns-query`. The instance denies direct DNS on ports 53 and 853 and denies non-loopback UDP. Loopback connections stay local. If the proxy is unavailable, DNS returns `SERVFAIL` and outbound TCP fails. There is no fallback to direct connections or the host resolver.
 
 For a private DoH resolver or interoperability testing, set `VMIA_DOH_URL` to a numeric HTTPS URL and optionally set `VMIA_DOH_CA_FILE` to a trusted PEM CA file on the host. The proxy itself must already be reachable using the configured IP address.
+
+When `VMIA_PROXY` is unset, `VMIA_DNS_PROXY` remains available for DNS-only routing through an HTTP CONNECT or SOCKS5 proxy.
 
 The macOS build uses the system libcurl. On Linux, build with `VMIA_DOH=1` and a target static libcurl and dependencies available through `pkg-config --static`. For the Windows desktop template, use `--curl-prefix` and `--openssl-prefix` with target static libcurl built against OpenSSL and target static OpenSSL. DNS runs inside the VMIA distribution on all three platforms.
 

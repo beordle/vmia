@@ -708,6 +708,42 @@ static int64_t transfer_guest(const GuestSockets *sockets, GuestFdResource resou
     return guest_stream_rw(sockets->memory, resource, address, size, writing, transfer, &context);
 }
 
+static int64_t stream_message(const GuestSockets *sockets, GuestFdResource resource,
+                              const uint64_t args[6], int writing) {
+    enum { MAX_VECTORS = 1024, LINUX_MSG_CMSG_CLOEXEC = 0x40000000u };
+    unsigned allowed = LINUX_MSG_DONTWAIT | (writing ? LINUX_MSG_NOSIGNAL : LINUX_MSG_PEEK | LINUX_MSG_CMSG_CLOEXEC);
+    if (args[2] & ~(uint64_t)allowed) return -LINUX_EOPNOTSUPP;
+    GuestSocketMessage message;
+    int error = read_value(sockets, args[1], &message, sizeof(message));
+    if (error) return error;
+    if (!writing && !writable(sockets, args[1], sizeof(message))) return -LINUX_EFAULT;
+    if (writing && message.control_length) return -LINUX_EOPNOTSUPP;
+    if (message.vector_count > MAX_VECTORS) return -LINUX_EMSGSIZE;
+    GuestIOVec vectors[MAX_VECTORS];
+    size_t count = (size_t)message.vector_count;
+    error = read_value(sockets, message.vectors, vectors, count * sizeof(*vectors));
+    if (error) return error;
+    size_t remaining = GUEST_STREAM_CHUNK;
+    for (size_t index = 0; index < count && remaining; ++index) {
+        size_t length = vectors[index].length < remaining ? (size_t)vectors[index].length : remaining;
+        unsigned perms = writing ? GUEST_READ : GUEST_WRITE;
+        if (guest_memory_prefix(sockets->memory, vectors[index].base, length, perms) != length)
+            return -LINUX_EFAULT;
+        remaining -= length;
+    }
+    SocketTransfer context = {sockets, (unsigned)args[2]};
+    if (writing) return guest_stream_writev(sockets->memory, resource, vectors, count, transfer, &context);
+    int64_t result = guest_stream_readv(sockets->memory, resource, vectors, count, transfer, &context);
+    if (result >= 0) {
+        if (!writable(sockets, args[1], sizeof(message))) return -LINUX_EFAULT;
+        message.name_length = 0;
+        message.control_length = 0;
+        message.flags = 0;
+        memcpy(guest_memory_data(sockets->memory, args[1]), &message, sizeof(message));
+    }
+    return result;
+}
+
 int64_t guest_socket_rw(const GuestSockets *sockets, GuestFdResource resource, GuestAddress address,
                         size_t size, int writing) {
     return transfer_guest(sockets, resource, address, size, writing, 0);
@@ -997,8 +1033,9 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
     case GUEST_SETSOCKOPT: case GUEST_GETSOCKOPT:
         return socket_option(sockets, object, args, op == GUEST_GETSOCKOPT);
     case GUEST_SENDMSG: case GUEST_RECVMSG:
-        if (object->type != LINUX_DGRAM) return -95;
-        return datagram_message(sockets, object, args, op == GUEST_SENDMSG);
+        if (object->type == LINUX_DGRAM) return datagram_message(sockets, object, args, op == GUEST_SENDMSG);
+        if (object->family == LINUX_AF_UNIX) return -LINUX_EOPNOTSUPP;
+        return stream_message(sockets, resource, args, op == GUEST_SENDMSG);
     case GUEST_SENDTO: case GUEST_RECVFROM: {
         int writing = op == GUEST_SENDTO;
         if (object->type == LINUX_DGRAM) return datagram(sockets, object, args, writing);
