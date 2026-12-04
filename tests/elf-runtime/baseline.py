@@ -30,6 +30,7 @@ CAPABILITIES = {
     'rewrite.generated-code': '生成代码与内存权限',
     'thread.pthread-tls-join': '线程与 TLS',
     'signal.targeted-handler': '定向信号',
+    'core.fd-table': '文件描述符表',
     'fd.epoll-eventfd': 'eventfd 与 epoll',
     'net.tcp-http': 'TCP 回环',
     'net.udp': 'UDP 回环',
@@ -58,7 +59,8 @@ ALIASES = {
     'isolation.inherited-fd': 'isolation.host-boundary',
     'net.udp-arm64': 'net.udp',
 }
-OUTCOMES = {'PASS': '通过', 'FAIL': '失败', 'SKIP': '跳过'}
+OUTCOMES = {'PASS': '✅', 'FAIL': '失败', 'SKIP': '跳过'}
+OUTCOME_ORDER = {'SKIP': 0, 'PASS': 1, 'FAIL': 2}
 
 
 def atomic_write(path, content):
@@ -79,9 +81,54 @@ def read_lane(directory, platform):
     return {'checks': {}, 'last_pass': None}
 
 
+def write_lane(directory, platform, lane):
+    atomic_write(directory / f'{platform}.json', json.dumps(lane, indent=2) + '\n')
+
+
+def check_order(check):
+    # A skip supplies an initial status but cannot replace an observed outcome.
+    time = check.get('time')
+    return (check['result'] != 'SKIP', float('-inf') if time is None else time, OUTCOME_ORDER[check['result']])
+
+
+def pass_order(batch):
+    return (batch['time'], batch['checks'], batch['commit'] != '-') if batch else (float('-inf'), 0, False)
+
+
+def seed_history(directory, seed):
+    for platform, original in seed.items():
+        if platform not in PLATFORMS:
+            raise ValueError(f'unknown seed platform {platform}')
+        lane = read_lane(directory, platform)
+        for case, check in original['checks'].items():
+            previous = lane['checks'].get(case)
+            if case in CAPABILITIES and (not previous or check_order(check) > check_order(previous)):
+                lane['checks'][case] = check
+        if pass_order(original['last_pass']) > pass_order(lane['last_pass']):
+            lane['last_pass'] = original['last_pass']
+        write_lane(directory, platform, lane)
+
+
+def report_platform(report):
+    if 'platform' in report:
+        return report['platform']
+    # Older suite reports identify the backend and guest architecture separately.
+    backend = report.get('backend')
+    if backend == 'linux-native':
+        return f'linux-native-{report.get("guest_arch")}'
+    if backend == 'macos-runtime':
+        return 'macos-arm64'
+    if report.get('windows_runner', '').startswith('CrossOver'):
+        return 'windows-crossover'
+    return None
+
+
 def record_report(directory, platform, report):
-    if report.get('platform', platform) != platform:
-        raise ValueError(f'{platform}: report belongs to {report["platform"]}')
+    if platform in ('windows-x64', 'windows-arm64') and report.get('windows_runner', '').startswith('CrossOver'):
+        raise ValueError(f'{platform}: CrossOver reports belong to windows-crossover')
+    actual = report_platform(report)
+    if actual and actual != platform:
+        raise ValueError(f'{platform}: report belongs to {actual}')
     outcomes = {}
     for row in report['results']:
         case = ALIASES.get(row['case'], row['case'])
@@ -108,19 +155,16 @@ def record_report(directory, platform, report):
 
     lane = read_lane(directory, platform)
     for case, trials in outcomes.items():
-        previous = lane['checks'].get(case, {})
-        recorded = previous.get('time')
-        if recorded is not None and (finished is None or recorded > finished):
-            continue
-        status = 'FAIL' if 'FAIL' in trials else 'SKIP' if 'SKIP' in trials else 'PASS'
-        lane['checks'][case] = {'result': status, 'time': finished}
+        previous = lane['checks'].get(case)
+        check = {'result': max(trials, key=OUTCOME_ORDER.__getitem__), 'time': finished}
+        if not previous or check_order(check) > check_order(previous):
+            lane['checks'][case] = check
 
-    last = lane['last_pass']
-    if (finished is not None and all(row['result'] == 'PASS' for row in report['results'])
-            and (last is None or finished >= last['time'])):
-        lane['last_pass'] = {'time': finished, 'finished_at': finished_at,
-                             'commit': commit, 'checks': len(outcomes)}
-    atomic_write(directory / f'{platform}.json', json.dumps(lane, indent=2) + '\n')
+    if finished is not None and all(row['result'] == 'PASS' for row in report['results']):
+        batch = {'time': finished, 'finished_at': finished_at, 'commit': commit, 'checks': len(outcomes)}
+        if pass_order(batch) > pass_order(lane['last_pass']):
+            lane['last_pass'] = batch
+    write_lane(directory, platform, lane)
 
 
 def render(directory):
@@ -132,7 +176,7 @@ def render(directory):
     ]
     for platform, label in PLATFORMS.items():
         lane = lanes[platform]
-        counts = Counter(row['result'] for row in lane['checks'].values())
+        counts = Counter(row['result'] for case, row in lane['checks'].items() if case in CAPABILITIES)
         last = lane['last_pass'] or {}
         revision = last.get('commit', '-')
         if revision != '-':
@@ -142,7 +186,7 @@ def render(directory):
                      f"{last.get('checks', '-')} |")
 
     lines += ['', '上次通过时间为最近一个全部通过的采集批次时间。统计列使用各用例最近一次结果。',
-              '时间使用 UTC。工作区不干净或缺少运行记录时，提交号为 `-`。能力表中的 `-` 表示尚无结果。', '',
+              '时间使用 UTC。工作区不干净或缺少运行记录时，提交号为 `-`。能力表中的 ✅ 表示通过，`-` 表示尚无结果。', '',
               '| 能力 | ' + ' | '.join(PLATFORMS.values()) + ' |',
               '| --- | ' + ' | '.join('---' for _ in PLATFORMS) + ' |']
     for case, label in CAPABILITIES.items():
@@ -154,10 +198,21 @@ def render(directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path, help='directory containing saved platform statistics')
+    parser.add_argument('--seed', type=Path, help='merge a checked-in snapshot of earlier platform results')
+    parser.add_argument('--reports', type=Path, help='recursively merge JSON reports with platform metadata')
     parser.add_argument('--record', nargs=2, action='append', default=[], metavar=('PLATFORM', 'REPORT'),
                         help='merge a suite or probe JSON report for the named platform')
     parser.add_argument('--markdown', type=Path, help='default: BASELINE.md in the statistics directory')
     args = parser.parse_args()
+    if args.seed:
+        seed_history(args.directory, json.loads(args.seed.read_text(encoding='utf-8')))
+    if args.reports:
+        for path in sorted(args.reports.rglob('*.json')):
+            report = json.loads(path.read_text(encoding='utf-8'))
+            platform = report_platform(report)
+            if platform not in PLATFORMS:
+                parser.error(f'{path}: missing or unknown platform {platform!r}')
+            record_report(args.directory, platform, report)
     for platform, report in args.record:
         if platform not in PLATFORMS:
             parser.error(f'unknown platform {platform}; choose from {", ".join(PLATFORMS)}')

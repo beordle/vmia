@@ -96,6 +96,12 @@ jobs:
           echo "ZIG=$RUNNER_TEMP/zigpkg/ziglang/zig" >> "$GITHUB_ENV"
       - name: Go preemption and stress
         run: sh runtime/tools/check_build.sh --only U "$RUNNER_TEMP/go-regression"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: platform-results-go-${{ matrix.host }}
+          path: ${{ runner.temp }}/go-regression/U/*.json
+          overwrite: true
 
   go-crossover:
     if: github.event_name == 'workflow_dispatch' && vars.VMIA_CROSSOVER_BOTTLE != ''
@@ -117,3 +123,51 @@ jobs:
           echo "ZIG=$RUNNER_TEMP/zigpkg/ziglang/zig" >> "$GITHUB_ENV"
       - name: Go preemption and stress in macOS and CrossOver
         run: sh runtime/tools/check_build.sh --only U "$RUNNER_TEMP/go-crossover"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: platform-results-go-crossover
+          path: ${{ runner.temp }}/go-crossover/U/*.json
+          overwrite: true
+
+  platform-probes:
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/platform-baseline.yml
+
+  platform-baseline:
+    if: ${{ !cancelled() }}
+    needs: [check, wine-smoke, platform-probes, go-regression, go-crossover]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: platform-baseline-${{ github.ref }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/platform-history
+          key: platform-baseline-v1-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            platform-baseline-v1-${{ github.ref_name }}-
+            platform-baseline-v1-main-
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: platform-results-*
+          path: ${{ runner.temp }}/platform-inputs
+      - name: Merge results and update the platform baseline
+        run: |
+          history="$RUNNER_TEMP/platform-history"
+          python tests/elf-runtime/baseline.py "$history" \
+            --seed tests/elf-runtime/baseline-history.json --reports "$RUNNER_TEMP/platform-inputs"
+          cat "$history/BASELINE.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/platform-history
+          key: platform-baseline-v1-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: platform-baseline-markdown
+          path: ${{ runner.temp }}/platform-history/BASELINE.md
+          overwrite: true

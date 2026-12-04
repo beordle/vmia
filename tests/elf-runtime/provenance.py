@@ -23,6 +23,6 @@ def clean_revision():
 def finished_run(starting_revision):
     ending_revision = clean_revision()
     return {
-        'finished_at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+        'finished_at': datetime.now(timezone.utc).isoformat(timespec='microseconds'),
         'commit': ending_revision if starting_revision == ending_revision else '-',
     }

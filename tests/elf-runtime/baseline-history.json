@@ -1,0 +1,404 @@
+{
+  "linux-native-x86_64": {
+    "checks": {
+      "loader.static-pie": {
+        "result": "FAIL",
+        "time": 1796397618.0
+      },
+      "memory.red-zone-x86-64": {
+        "result": "PASS",
+        "time": 1796397618.0
+      },
+      "rewrite.generated-code": {
+        "result": "PASS",
+        "time": 1796397618.0
+      },
+      "loader.vdso": {
+        "result": "FAIL",
+        "time": 1796397618.0
+      },
+      "fd.epoll-eventfd": {
+        "result": "FAIL",
+        "time": 1796397618.0
+      },
+      "net.tcp-http": {
+        "result": "PASS",
+        "time": 1796397618.0
+      },
+      "thread.pthread-tls-join": {
+        "result": "PASS",
+        "time": 1796397618.0
+      },
+      "signal.targeted-handler": {
+        "result": "PASS",
+        "time": 1796397618.0
+      },
+      "process.fork-exec": {
+        "result": "PASS",
+        "time": 1796397730.0
+      },
+      "objects.scm-tmpfs": {
+        "result": "PASS",
+        "time": 1796397618.0
+      },
+      "objects.scm-event": {
+        "result": "PASS",
+        "time": 1796397618.0
+      },
+      "objects.scm-epoll": {
+        "result": "PASS",
+        "time": 1796397618.0
+      },
+      "app.go-preempt": {
+        "result": "PASS",
+        "time": 1796397618.0
+      },
+      "app.go-stress": {
+        "result": "PASS",
+        "time": 1796397618.0
+      }
+    },
+    "last_pass": {
+      "time": 1796397730.0,
+      "finished_at": "2026-12-04T15:22:10+00:00",
+      "commit": "-",
+      "checks": 1
+    }
+  },
+  "linux-native-aarch64": {
+    "checks": {
+      "loader.static-pie": {
+        "result": "PASS",
+        "time": 1796414558.0
+      },
+      "net.udp": {
+        "result": "PASS",
+        "time": 1796414558.0
+      },
+      "loader.vdso": {
+        "result": "PASS",
+        "time": 1796414558.0
+      },
+      "fd.epoll-eventfd": {
+        "result": "PASS",
+        "time": 1796414558.0
+      },
+      "net.tcp-http": {
+        "result": "PASS",
+        "time": 1796414558.0
+      },
+      "thread.pthread-tls-join": {
+        "result": "PASS",
+        "time": 1796414558.0
+      },
+      "signal.targeted-handler": {
+        "result": "PASS",
+        "time": 1796414558.0
+      },
+      "process.fork-exec": {
+        "result": "PASS",
+        "time": 1796414558.0
+      },
+      "objects.scm-tmpfs": {
+        "result": "PASS",
+        "time": 1796414558.0
+      },
+      "objects.scm-event": {
+        "result": "PASS",
+        "time": 1796414558.0
+      },
+      "objects.scm-epoll": {
+        "result": "PASS",
+        "time": 1796414558.0
+      },
+      "app.go-preempt": {
+        "result": "PASS",
+        "time": 1796414558.0
+      },
+      "app.go-stress": {
+        "result": "PASS",
+        "time": 1796414558.0
+      },
+      "loader.musl": {
+        "result": "PASS",
+        "time": 1796397694.0
+      },
+      "core.fd-table": {
+        "result": "PASS",
+        "time": 1796410512.0
+      },
+      "devices.serial-pty": {
+        "result": "PASS",
+        "time": 1796414558.0
+      }
+    },
+    "last_pass": {
+      "time": 1796414558.0,
+      "finished_at": "2026-12-04T20:02:38+00:00",
+      "commit": "009e5a44bef518b23979e82efd086acbf75aedd8",
+      "checks": 14
+    }
+  },
+  "linux-worker-x86_64": {
+    "checks": {
+      "loader.static-pie": {
+        "result": "PASS",
+        "time": 1796397524.0
+      },
+      "memory.red-zone-x86-64": {
+        "result": "PASS",
+        "time": 1796397524.0
+      },
+      "rewrite.generated-code": {
+        "result": "PASS",
+        "time": 1796397524.0
+      },
+      "loader.vdso": {
+        "result": "PASS",
+        "time": 1796398075.0
+      },
+      "fd.epoll-eventfd": {
+        "result": "PASS",
+        "time": 1796398075.0
+      },
+      "net.tcp-http": {
+        "result": "PASS",
+        "time": 1796397524.0
+      },
+      "thread.pthread-tls-join": {
+        "result": "PASS",
+        "time": 1796397524.0
+      },
+      "signal.targeted-handler": {
+        "result": "PASS",
+        "time": 1796397524.0
+      },
+      "process.fork-exec": {
+        "result": "PASS",
+        "time": 1796397731.0
+      },
+      "objects.scm-tmpfs": {
+        "result": "PASS",
+        "time": 1796397524.0
+      },
+      "objects.scm-event": {
+        "result": "PASS",
+        "time": 1796397524.0
+      },
+      "objects.scm-epoll": {
+        "result": "PASS",
+        "time": 1796397524.0
+      },
+      "snapshot.restore": {
+        "result": "PASS",
+        "time": 1796397526.0
+      }
+    },
+    "last_pass": {
+      "time": 1796398075.0,
+      "finished_at": "2026-12-04T15:27:55+00:00",
+      "commit": "-",
+      "checks": 2
+    }
+  },
+  "linux-worker-aarch64": {
+    "checks": {
+      "net.dns-cache": {
+        "result": "PASS",
+        "time": 1796410021.0
+      }
+    },
+    "last_pass": {
+      "time": 1796410021.0,
+      "finished_at": "2026-12-04T18:47:01+00:00",
+      "commit": "-",
+      "checks": 1
+    }
+  },
+  "macos-arm64": {
+    "checks": {
+      "loader.static-pie": {
+        "result": "PASS",
+        "time": 1796414561.0
+      },
+      "net.udp": {
+        "result": "PASS",
+        "time": 1796414561.0
+      },
+      "loader.vdso": {
+        "result": "PASS",
+        "time": 1796414561.0
+      },
+      "fd.epoll-eventfd": {
+        "result": "PASS",
+        "time": 1796414561.0
+      },
+      "net.tcp-http": {
+        "result": "PASS",
+        "time": 1796414561.0
+      },
+      "thread.pthread-tls-join": {
+        "result": "PASS",
+        "time": 1796414561.0
+      },
+      "signal.targeted-handler": {
+        "result": "PASS",
+        "time": 1796414561.0
+      },
+      "process.fork-exec": {
+        "result": "PASS",
+        "time": 1796414561.0
+      },
+      "objects.scm-tmpfs": {
+        "result": "PASS",
+        "time": 1796414561.0
+      },
+      "objects.scm-event": {
+        "result": "PASS",
+        "time": 1796414561.0
+      },
+      "objects.scm-epoll": {
+        "result": "PASS",
+        "time": 1796414561.0
+      },
+      "isolation.host-boundary": {
+        "result": "PASS",
+        "time": 1796414536.0
+      },
+      "app.go-preempt": {
+        "result": "PASS",
+        "time": 1796414561.0
+      },
+      "app.go-stress": {
+        "result": "PASS",
+        "time": 1796414561.0
+      },
+      "loader.musl": {
+        "result": "PASS",
+        "time": 1796404479.0
+      },
+      "net.dns-cache": {
+        "result": "PASS",
+        "time": 1796410021.0
+      },
+      "core.fd-table": {
+        "result": "PASS",
+        "time": 1796410631.0
+      },
+      "devices.serial-pty": {
+        "result": "PASS",
+        "time": 1796414561.0
+      }
+    },
+    "last_pass": {
+      "time": 1796414561.0,
+      "finished_at": "2026-12-04T20:02:41+00:00",
+      "commit": "009e5a44bef518b23979e82efd086acbf75aedd8",
+      "checks": 14
+    }
+  },
+  "macos-rosetta": {
+    "checks": {
+      "loader.static-pie": {
+        "result": "PASS",
+        "time": 1796409415.0
+      },
+      "loader.vdso": {
+        "result": "PASS",
+        "time": 1796409415.0
+      },
+      "memory.red-zone-x86-64": {
+        "result": "PASS",
+        "time": 1796409415.0
+      },
+      "rewrite.generated-code": {
+        "result": "PASS",
+        "time": 1796409415.0
+      }
+    },
+    "last_pass": {
+      "time": 1796409415.0,
+      "finished_at": "2026-12-04T18:36:55+00:00",
+      "commit": "6dd41907ad49c4d60035689d37d09b2d143084ba",
+      "checks": 4
+    }
+  },
+  "windows-crossover": {
+    "checks": {
+      "loader.static-pie": {
+        "result": "PASS",
+        "time": 1796410074.0
+      },
+      "memory.red-zone-x86-64": {
+        "result": "PASS",
+        "time": 1796410074.0
+      },
+      "rewrite.generated-code": {
+        "result": "PASS",
+        "time": 1796410074.0
+      },
+      "loader.vdso": {
+        "result": "PASS",
+        "time": 1796410074.0
+      },
+      "fd.epoll-eventfd": {
+        "result": "PASS",
+        "time": 1796411151.0
+      },
+      "net.tcp-http": {
+        "result": "PASS",
+        "time": 1796410074.0
+      },
+      "thread.pthread-tls-join": {
+        "result": "PASS",
+        "time": 1796410074.0
+      },
+      "signal.targeted-handler": {
+        "result": "PASS",
+        "time": 1796410074.0
+      },
+      "process.fork-exec": {
+        "result": "PASS",
+        "time": 1796410074.0
+      },
+      "objects.scm-tmpfs": {
+        "result": "PASS",
+        "time": 1796411151.0
+      },
+      "objects.scm-event": {
+        "result": "PASS",
+        "time": 1796411151.0
+      },
+      "objects.scm-epoll": {
+        "result": "PASS",
+        "time": 1796411151.0
+      },
+      "app.go-preempt": {
+        "result": "PASS",
+        "time": 1796410074.0
+      },
+      "app.go-stress": {
+        "result": "PASS",
+        "time": 1796410074.0
+      },
+      "net.dns-cache": {
+        "result": "PASS",
+        "time": 1796410063.0
+      }
+    },
+    "last_pass": {
+      "time": 1796411151.0,
+      "finished_at": "2026-12-04T19:05:51+00:00",
+      "commit": "2e3537f8be9fbfa2a7277bc40928bd1303f5d231",
+      "checks": 4
+    }
+  },
+  "windows-x64": {
+    "checks": {},
+    "last_pass": null
+  },
+  "windows-arm64": {
+    "checks": {},
+    "last_pass": null
+  }
+}
