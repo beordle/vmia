@@ -6,6 +6,7 @@
 #include "nt.h"
 #include "threads.h"
 #include "../../core/errno_map.h"
+#include "../../core/exec_record.h"
 #include "../../core/fd_events.h"
 #include "../../core/fs/kernfs.h"
 #include "../../core/fs/listing.h"
@@ -616,3 +617,25 @@ int windows_file_adopt(const WindowsFileRecord *record, const KernelBlockHooks *
     if (!error) windows_file_set_pipe(out, record->pipe);
     return error;
 }
+
+static int handoff_put(const KernelFiles *files, const GuestFdResource *resource, int64_t *handle, SnapshotWriter *out) {
+    (void)files;
+    WindowsFileRecord record;
+    int inherited = windows_file_inherit(resource, &record);
+    if (inherited <= 0) return inherited;
+    *handle = (int64_t)record.handle;
+    snapshot_put_bytes(out, &record, sizeof(record)); // read by the same build
+    return 1;
+}
+
+static int handoff_get(KernelFiles *files, int64_t handle, SnapshotReader *in, GuestFdResource *out) {
+    WindowsFileRecord record;
+    snapshot_get_bytes(in, &record, sizeof(record));
+    if (in->error) return in->error;
+    record.handle = (uint64_t)handle;
+    return windows_file_adopt(&record, files->block, out);
+}
+
+static void handoff_drop(int64_t handle) { CloseHandle((HANDLE)(uintptr_t)handle); }
+
+const KernelHandoffFiles windows_file_handoff = {.put = handoff_put, .get = handoff_get, .drop = handoff_drop};

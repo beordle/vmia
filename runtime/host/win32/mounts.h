@@ -70,8 +70,6 @@ const char *windows_mounts_from_options(WindowsMounts *mounts, const WindowsWork
 // the overlay's tmpfs upper layer, named "/") become the instance's, which every process of it
 // shares (kernel_builtin_join). 0 or a negative Linux errno.
 int windows_mounts_join(WindowsMounts *mounts, struct Instance *instance);
-// The process's tmpfs attached by `name` (kernel_tmpfs_attach), or NULL.
-KernelTmpFs *windows_mounts_tmpfs(WindowsMounts *mounts, const char *name);
 
 // Initializes `files` over `table` and mounts every source on it. The kernel's file systems show
 // `memory` and `table`, and the process with `get_pid` and `get_ppid`. NULL, or what failed.

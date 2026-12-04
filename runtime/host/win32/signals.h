@@ -13,13 +13,17 @@
 #include "../../core/task.h"
 #include "../../core/waiter.h"
 
+struct KernelHandoff;
+
 // Gives `process` the Windows host (process->host) and opens its mailbox, named after the
 // worker's Windows process id. With the instance's process table (host/win32/children.h), kill and
 // its kin come here with host identities: Windows process ids, and guest tids for threads.
 // Signals sent to a thread find it in the registry (host/win32/threads.h); `block` releases and
 // retakes what the worker holds during a system call, around a wait for signals. 0, or -1 when
-// the mailbox cannot be made.
-int windows_signals_init(KernelProcess *process, const KernelBlockHooks *block);
+// the mailbox cannot be made. `start_exec` is HostProc.start_exec, the worker's clean workers
+// (core/exec_record.h), or NULL for a worker without fork.
+int windows_signals_init(KernelProcess *process, const KernelBlockHooks *block,
+                         int64_t (*start_exec)(KernelTask *task, int32_t pid, const struct KernelHandoff *record));
 
 // A vfork child (core/vfork.h) runs on the calling thread, registered as `thread`
 // (host/win32/threads.h), from windows_signals_vfork_begin to windows_signals_vfork_end: what this

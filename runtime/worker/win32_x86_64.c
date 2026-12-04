@@ -19,6 +19,7 @@
 #include "../core/clock.h"
 #include "../core/cred.h"
 #include "../core/epoll.h"
+#include "../core/exec_record.h"
 #include "../core/errno_map.h"
 #include "../core/exec_hooks.h"
 #include "../core/file_io.h"
@@ -474,7 +475,7 @@ static void shadow_kick(X86ThreadState *state) {
     kick_thread(&((WindowsThread *)((char *)state - offsetof(WindowsThread, shadow)))->guest);
 }
 
-static int64_t exec_vfork_child(KernelTask *task);
+static int64_t finish_vfork(KernelTask *task, int64_t result);
 
 // The vDSO's clocks (core/vdso.h) read what the guest's RDTSC reads under the policy: the host's
 // TSC where it is invariant (Windows then keeps QueryPerformanceCounter on it, the same on every
@@ -504,9 +505,10 @@ static int64_t exec_guest(KernelTask *task, const uint64_t args[6]) {
     int error = kernel_exec_copy(files, memory, args[0], args[1], args[2], &program.exec);
     if (!error) error = kernel_program_prepare(files, GUEST_X86_64, &program);
     if (!error && kernel_vfork_active(task->process)) {
-        // The vfork child becomes a process of its own, which makes this call again.
+        // The vfork child becomes a clean worker of its own, which runs the program.
+        int64_t started = kernel_exec_record_start(task, &program, &windows_file_handoff, 0);
         kernel_program_release(&program);
-        return exec_vfork_child(task);
+        return started < 0 ? started : finish_vfork(task, started);
     }
     // The new image takes the old one's stack, which the other threads must be done with.
     if (!error) error = kernel_exec_end_threads(task);
@@ -690,11 +692,17 @@ static const char *configure_engine(const WindowsWorkerOptions *options) {
 //
 // A child process is a new worker started from a snapshot of this one (host/win32/fork.h): the
 // guest's memory, the calling thread's registers, the file descriptors that can live in another
-// process, the signal dispositions, and what the worker keeps about them. The calling thread is
-// the child's only one.
+// process (PART_HANDOFF and its handles, core/exec_record.h), the signal dispositions, and what the
+// worker keeps about them. The calling thread is the child's only one.
+//
+// A vfork child's execve starts a clean worker from its exec record instead (HostProc.start_exec,
+// core/exec_record.h): the snapshot has the worker's settings and the instance (PART_PROCESS,
+// PART_BROKER, PART_EGRESS, PART_DNS) and the record (PART_HANDOFF), but no memory and no thread.
+// The new worker runs the record's program as a first program (start_record).
 
 enum {
-    PART_PROCESS = 1, PART_THREAD, PART_FILES, PART_ALLOCATIONS, PART_ARGV, PART_EGRESS, PART_BROKER, PART_DNS, PART_SOCKETS, PART_TMPFS_FILES
+    PART_PROCESS = 1, PART_THREAD, PART_HANDOFF, PART_ALLOCATIONS, PART_ARGV, PART_EGRESS, PART_BROKER, PART_DNS,
+    PART_HANDLES
 };
 
 typedef struct {
@@ -703,9 +711,10 @@ typedef struct {
     GuestCpuModel cpu;
     X86InsnPolicy policy;
     uint64_t processes; // the process table's section, inherited (host/win32/children.h)
-    uint64_t brk_start, brk, vdso, vdso_sigreturn;
     int64_t clock_offset; // the instance's (core/clock.h), which a restore may have set
     WindowsMountsRecord mounts;
+    // A fork child's alone, from here on.
+    uint64_t brk_start, brk, vdso, vdso_sigreturn;
     char cwd[KERNEL_PATH_MAX];
     uint32_t umask;
     // The program: its paths, and its file when that is a host file (else opened again by path).
@@ -728,147 +737,51 @@ typedef struct {
     LinuxStackT altstack;
 } ForkThread;
 
-typedef struct {
-    int32_t fd;
-    uint32_t flags; // GUEST_FD_CLOEXEC
-    WindowsFileRecord file;
-} ForkFile;
-
-// The descriptors that can live in another process, each with an inheritable copy of its handle
-// listed in `snapshot`; their copies are closed with `copies` after the child starts.
-static int snapshot_files(GuestFdTable *table, WindowsSnapshot *snapshot, ForkFile **files, size_t *count) {
-    *files = calloc(GUEST_FD_LIMIT, sizeof(**files));
-    *count = 0;
-    if (!*files) return -LINUX_ENOMEM;
-    for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd) {
-        const GuestFdResource *resource = guest_fd_get(table, fd);
-        ForkFile *file = &(*files)[*count];
-        int inherited = resource ? windows_file_inherit(resource, &file->file) : 0;
-        if (inherited <= 0) {
-            if (inherited < 0) return inherited;
-            continue;
-        }
-        file->fd = fd;
-        file->flags = (uint32_t)guest_fd_get_flags(table, fd);
-        ++*count;
-        int error = windows_snapshot_inherit(snapshot, (HANDLE)(uintptr_t)file->file.handle);
-        if (error) return error;
-    }
-    return 0;
+// What every child worker takes: the worker's settings, in `process` for guest process `pid`, and
+// the instance it joins.
+static int snapshot_worker(WindowsSnapshot *snapshot, ForkProcess *process, int32_t pid) {
+    *process = (ForkProcess){
+        .pid = pid, .processes = (uintptr_t)windows_process_table_section(), .trace = (uint32_t)worker.trace,
+        .stats = (uint32_t)worker.stats, .cpu = worker.cpu, .policy = worker.policy,
+        .trace_mask = linux_trace_mask(), .clock_offset = kernel_clock_offset_ns(),
+    };
+    int error = windows_mounts_inherit(&worker.mounts, snapshot, &process->mounts);
+    if (!error) error = windows_snapshot_inherit(snapshot, windows_process_table_section());
+    const char *broker = windows_broker_joined();
+    if (!error) error = windows_snapshot_add(snapshot, PART_BROKER, broker, strlen(broker) + 1);
+    if (!error && worker.egress_setting)
+        error = windows_snapshot_add(snapshot, PART_EGRESS, worker.egress_setting, strlen(worker.egress_setting) + 1);
+    if (!error && worker.dns_setting)
+        error = windows_snapshot_add(snapshot, PART_DNS, worker.dns_setting, strlen(worker.dns_setting) + 1);
+    return error;
 }
 
-// A descriptor of a tmpfs file: the child opens the same inode of the instance's tmpfs of that
-// name again (an open file of its own, at the parent's offset), once per open file description:
-// the descriptors after the first of one (`first` != `fd`) share the child's again.
-typedef struct {
-    int32_t fd, first;
-    uint32_t flags; // GUEST_FD_CLOEXEC
-    char mount[KERNEL_TMPFS_MOUNT_NAME];
-    uint64_t ino;
-    int64_t offset;
-    uint32_t open_flags;
-} ForkTmpFile;
-
-static int snapshot_tmpfs_files(GuestFdTable *table, ForkTmpFile **files, size_t *count) {
-    const GuestFileDescription *descriptions[GUEST_FD_LIMIT];
-    *files = calloc(GUEST_FD_LIMIT, sizeof(**files));
-    *count = 0;
-    if (!*files) return -LINUX_ENOMEM;
-    for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd) {
-        const GuestFileDescription *description = guest_fd_file(table, fd);
-        ForkTmpFile *file = &(*files)[*count];
-        unsigned open_flags;
-        if (!description || kernel_tmpfs_file_identity(guest_file_resource(description), file->mount,
-                                                       sizeof(file->mount), &file->ino, &file->offset, &open_flags))
-            continue;
-        file->fd = file->first = fd;
-        file->flags = (uint32_t)guest_fd_get_flags(table, fd);
-        file->open_flags = open_flags;
-        for (size_t other = 0; other < *count; ++other)
-            if (descriptions[other] == description) {
-                file->first = (*files)[other].first;
-                break;
-            }
-        descriptions[(*count)++] = description;
-    }
-    return 0;
+// A finished stream (core/exec_record.h) and its handles, which the child inherits.
+static int snapshot_handoff(WindowsSnapshot *snapshot, const KernelHandoff *handoff) {
+    int error = 0;
+    for (size_t index = 0; !error && index < handoff->handle_count; ++index)
+        error = windows_snapshot_inherit(snapshot, (HANDLE)(uintptr_t)handoff->handles[index]);
+    if (!error) error = windows_snapshot_add(snapshot, PART_HANDOFF, handoff->data, handoff->size);
+    if (!error && handoff->handle_count)
+        error = windows_snapshot_add(snapshot, PART_HANDLES, handoff->handles,
+                                     handoff->handle_count * sizeof(*handoff->handles));
+    return error;
 }
 
-// An AF_UNIX socket the child inherits (core/net/unix_socket.h): its endpoint, which the parent
-// holds for the child before it runs (kernel_files_fork_prepare), and the first descriptor of the
-// same open file description (`first` == `fd` for that one), which the others share again.
-typedef struct {
-    int32_t fd, first;
-    uint32_t flags; // GUEST_FD_CLOEXEC
-    uint32_t ref, open_flags;
-} ForkSocket;
-
-static ForkSocket *snapshot_sockets(GuestFdTable *table, size_t *count) {
-    ForkSocket *list = calloc(GUEST_FD_LIMIT, sizeof(*list));
-    const GuestFileDescription *descriptions[GUEST_FD_LIMIT];
-    *count = 0;
-    if (!list) return NULL;
-    for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd) {
-        const GuestFileDescription *description = guest_fd_file(table, fd);
-        uint32_t ref;
-        unsigned open_flags;
-        if (!description || !kernel_unix_file(guest_file_resource(description), &ref, &open_flags)) continue;
-        ForkSocket *entry = &list[*count];
-        *entry = (ForkSocket){.fd = fd, .first = fd, .flags = (uint32_t)guest_fd_get_flags(table, fd),
-                               .ref = ref, .open_flags = open_flags};
-        for (size_t other = 0; other < *count; ++other)
-            if (descriptions[other] == description) {
-                entry->first = list[other].first;
-                break;
-            }
-        descriptions[(*count)++] = description;
-    }
-    return list;
-}
-
-// In the child, once it is the instance's guest process.
-static int adopt_sockets(const ForkSocket *list, size_t count) {
-    for (size_t index = 0; index < count; ++index) {
-        const ForkSocket *entry = &list[index];
-        if (entry->first != entry->fd) {
-            if (guest_fd_dup_exact(&worker.files, entry->first, entry->fd, entry->flags) < 0) return -LINUX_EMFILE;
-            continue;
-        }
-        GuestFdResource resource;
-        int error = kernel_unix_file_adopt(worker.instance.instance.unix_sockets, entry->ref, entry->open_flags,
-                                           &resource);
-        if (!error && guest_fd_install(&worker.files, entry->fd, resource, entry->flags) < 0) error = -LINUX_EMFILE;
-        if (error) return error;
-    }
-    return 0;
-}
-
-// The child's tmpfs descriptors, once its tmpfs mounts are the instance's.
-static const char *adopt_tmpfs_files(const WindowsSnapshotView *view) {
-    size_t size;
-    const ForkTmpFile *files = windows_snapshot_find(view, PART_TMPFS_FILES, &size);
-    for (size_t index = 0; files && index < size / sizeof(*files); ++index) {
-        const ForkTmpFile *file = &files[index];
-        if (file->first != file->fd) {
-            if (guest_fd_dup_exact(&worker.files, file->first, file->fd, file->flags) < 0)
-                return "cannot adopt a tmpfs file descriptor";
-            continue;
-        }
-        char mount[KERNEL_TMPFS_MOUNT_NAME];
-        memcpy(mount, file->mount, sizeof(mount));
-        mount[sizeof(mount) - 1] = 0;
-        KernelTmpFs *fs = windows_mounts_tmpfs(&worker.mounts, mount);
-        GuestFdResource resource;
-        if (!fs || kernel_tmpfs_open_node(fs, file->ino, file->open_flags, file->offset, &resource) ||
-            guest_fd_install(&worker.files, file->fd, resource, file->flags) < 0)
-            return "cannot adopt a tmpfs file descriptor";
-    }
-    return NULL;
-}
-
-static void close_file_copies(ForkFile *files, size_t count) {
-    for (size_t index = 0; index < count; ++index) CloseHandle((HANDLE)(uintptr_t)files[index].file.handle);
-    free(files);
+// Starts the worker `snapshot` describes, as guest process `pid`. It starts suspended, and runs
+// once the table knows its host process: whatever ends it, the broker, which the job tells,
+// reports it (host/win32/children.h). Returns its Windows process id, its host identity, or a
+// negative errno.
+static int64_t spawn_worker(WindowsSnapshot *snapshot, int32_t pid) {
+    HANDLE child = NULL, child_thread = NULL;
+    int32_t host = 0;
+    int error = windows_snapshot_spawn(snapshot, &child, &child_thread, &host);
+    if (error) return error;
+    kernel_ptable_set_host(&worker.instance.processes, pid, host, 0);
+    ResumeThread(child_thread);
+    CloseHandle(child_thread);
+    CloseHandle(child);
+    return host;
 }
 
 // Starts guest process `pid`, a process that is the one `task` runs for (this one, or the vfork
@@ -877,18 +790,16 @@ static void close_file_copies(ForkFile *files, size_t count) {
 static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *regs, uint64_t fs_base,
                            uint64_t clear_tid, uint64_t set_tid) {
     if (regs->xsave_size > FORK_XSAVE_BYTES) return -LINUX_ENOSYS;
-    GuestFdTable *table = files_of(task);
     KernelFiles *kernel_files = kernel_files_of(task);
+    WindowsSnapshot *snapshot = windows_snapshot_new();
     static ForkProcess process; // big, and only the forking thread writes it, under KSYS_LOCK_ALL
-    process = (ForkProcess){
-        .pid = pid, .processes = (uintptr_t)windows_process_table_section(), .trace = (uint32_t)worker.trace,
-        .stats = (uint32_t)worker.stats, .cpu = worker.cpu,
-        .policy = worker.policy,
-        .trace_mask = linux_trace_mask(),
-        .brk_start = worker.image.brk_start, .brk = worker.image.brk, .vdso = worker.image.vdso.value,
-        .vdso_sigreturn = worker.process.vdso_sigreturn, .clock_offset = kernel_clock_offset_ns(),
-        .umask = kernel_files->umask, .mapped_count = worker.image.mapped_count,
-    };
+    int error = snapshot ? snapshot_worker(snapshot, &process, pid) : -LINUX_ENOMEM;
+    process.brk_start = worker.image.brk_start;
+    process.brk = worker.image.brk;
+    process.vdso = worker.image.vdso.value;
+    process.vdso_sigreturn = worker.process.vdso_sigreturn;
+    process.umask = kernel_files->umask;
+    process.mapped_count = worker.image.mapped_count;
     const KernelExec *exec = &worker.program.exec;
     strcpy(process.exec_path, exec->path);
     strcpy(process.program_path, exec->program);
@@ -909,18 +820,14 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
 
     size_t allocation_count = windows_allocations_list(worker.image.allocations, NULL, 0);
     WindowsAllocationRecord *allocations = malloc((allocation_count ? allocation_count : 1) * sizeof(*allocations));
-    WindowsSnapshot *snapshot = windows_snapshot_new();
-    ForkFile *files = NULL;
-    size_t file_count = 0, socket_count = 0;
-    ForkSocket *fork_sockets = snapshot_sockets(table, &socket_count);
     // The instance counts the child among the holders of the sockets it inherits from now on.
-    int prepared = fork_sockets ? kernel_files_fork_prepare(kernel_files, pid, 0) : -LINUX_ENOMEM;
-    ForkTmpFile *tmpfs_files = NULL;
-    size_t tmpfs_file_count = 0;
+    int prepared = error ? error : kernel_files_fork_prepare(kernel_files, pid, 0);
+    KernelHandoff handoff;
+    kernel_handoff_init(&handoff, &windows_file_handoff);
     size_t argv_size = 0;
     for (size_t index = 0; index < exec->argc; ++index) argv_size += strlen(exec->argv[index]) + 1;
     char *argv = malloc(argv_size ? argv_size : 1);
-    int error = prepared ? prepared : !allocations || !snapshot || !argv ? -LINUX_ENOMEM : 0;
+    if (!error) error = prepared ? prepared : !allocations || !argv ? -LINUX_ENOMEM : 0;
     for (size_t index = 0, at = 0; argv && index < exec->argc; ++index) {
         size_t length = strlen(exec->argv[index]) + 1;
         memcpy(argv + at, exec->argv[index], length);
@@ -928,8 +835,8 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     }
     if (!error) {
         windows_allocations_list(worker.image.allocations, allocations, allocation_count);
-        error = snapshot_files(table, snapshot, &files, &file_count);
-        if (!error) error = snapshot_tmpfs_files(table, &tmpfs_files, &tmpfs_file_count);
+        error = kernel_handoff_put_files(&handoff, kernel_files, 0);
+        if (!error) error = kernel_handoff_finish(&handoff);
     }
     // Shared mappings: the child maps their sections again.
     for (size_t index = 0; !error && index < allocation_count; ++index) {
@@ -944,52 +851,41 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
         else if ((process.executable_inherited = (uint32_t)inherited))
             error = windows_snapshot_inherit(snapshot, (HANDLE)(uintptr_t)process.executable.handle);
     }
-    if (!error) error = windows_mounts_inherit(&worker.mounts, snapshot, &process.mounts);
-    if (!error) error = windows_snapshot_inherit(snapshot, windows_process_table_section());
     if (!error) error = windows_snapshot_add(snapshot, PART_ARGV, argv, argv_size);
-    const char *broker = windows_broker_joined();
-    if (!error) error = windows_snapshot_add(snapshot, PART_BROKER, broker, strlen(broker) + 1);
-    if (!error && worker.egress_setting)
-        error = windows_snapshot_add(snapshot, PART_EGRESS, worker.egress_setting, strlen(worker.egress_setting) + 1);
-    if (!error && worker.dns_setting)
-        error = windows_snapshot_add(snapshot, PART_DNS, worker.dns_setting, strlen(worker.dns_setting) + 1);
     if (!error) error = windows_snapshot_add(snapshot, PART_PROCESS, &process, sizeof(process));
     if (!error) error = windows_snapshot_add(snapshot, PART_THREAD, &thread, sizeof(thread));
-    if (!error) error = windows_snapshot_add(snapshot, PART_FILES, files, file_count * sizeof(*files));
-    if (!error && socket_count)
-        error = windows_snapshot_add(snapshot, PART_SOCKETS, fork_sockets, socket_count * sizeof(*fork_sockets));
-    if (!error && tmpfs_file_count)
-        error = windows_snapshot_add(snapshot, PART_TMPFS_FILES, tmpfs_files, tmpfs_file_count * sizeof(*tmpfs_files));
+    if (!error) error = snapshot_handoff(snapshot, &handoff);
     if (!error) error = windows_snapshot_add(snapshot, PART_ALLOCATIONS, allocations,
                                              allocation_count * sizeof(*allocations));
     if (!error) error = windows_snapshot_add_memory(snapshot, &worker.image.memory);
-    HANDLE child = NULL, child_thread = NULL;
-    int32_t host = 0;
-    if (!error) error = windows_snapshot_spawn(snapshot, &child, &child_thread, &host);
-    // The child starts suspended, and runs once the table knows its host process: whatever ends
-    // it, the broker, which the job tells, reports it (host/win32/children.h).
-    if (!error) {
-        kernel_ptable_set_host(&worker.instance.processes, pid, host, 0);
-        ResumeThread(child_thread);
-        CloseHandle(child_thread);
-        CloseHandle(child);
-    }
-    if (!error) kernel_files_after_fork(kernel_files, 0);
+    int64_t host = error ? error : spawn_worker(snapshot, pid);
+    if (host > 0) kernel_files_after_fork(kernel_files, 0);
     else if (!prepared) kernel_files_fork_prepare(kernel_files, pid, 1);
-    free(fork_sockets);
-    if (files) close_file_copies(files, file_count);
-    free(tmpfs_files);
+    kernel_handoff_release(&handoff);
     if (process.executable_inherited) CloseHandle((HANDLE)(uintptr_t)process.executable.handle);
     windows_snapshot_free(snapshot);
     free(argv);
     free(allocations);
-    return error ? error : host;
+    return host;
+}
+
+// HostProc.start_exec: a clean worker that runs exec record `record` as guest process `pid`.
+static int64_t start_exec(KernelTask *task, int32_t pid, const KernelHandoff *record) {
+    (void)task;
+    WindowsSnapshot *snapshot = windows_snapshot_new();
+    static ForkProcess process; // as spawn_child's
+    int error = snapshot ? snapshot_worker(snapshot, &process, pid) : -LINUX_ENOMEM;
+    if (!error) error = windows_snapshot_add(snapshot, PART_PROCESS, &process, sizeof(process));
+    if (!error) error = snapshot_handoff(snapshot, record);
+    int64_t host = error ? error : spawn_worker(snapshot, pid);
+    windows_snapshot_free(snapshot);
+    return host;
 }
 
 // vfork (core/vfork.h): the child runs on the calling thread, as a process of its own
 // (WindowsVfork: its KernelProcess, descriptor table and file state), until it calls execve,
-// exits or a signal ends it. Its execve starts a worker of its own from a snapshot of the child
-// (spawn_child), which makes the call again (exec_vfork_child); its exit, and a signal's default
+// exits or a signal ends it. Its execve starts a clean worker of its own from its exec record
+// (kernel_exec_record_start, start_exec), which runs the program; its exit, and a signal's default
 // action, end it in the process table alone (end_vfork), a host process being of no use to it.
 // Then the thread is the parent's again (finish_vfork). The parent's other threads go on as the
 // parent meanwhile. The thread holds the thread registry while it moves between the two
@@ -1051,25 +947,6 @@ static void end_killed_vfork(KernelTask *task, GuestContext *regs) {
     worker.process.abi->syscall_return(regs, result);
     task->regs = regs;
     kernel_signal_deliver(task);
-}
-
-// The vfork child's execve: a worker of its own, started from a snapshot of the child, makes the
-// call again, with what is pending for the child, as Linux keeps it across execve. Returns what the
-// parent's clone returns: the child's pid, or a negative errno.
-static int64_t exec_vfork_child(KernelTask *task) {
-    GuestContext *again = worker.process.abi->context_save(task->regs);
-    int64_t host = -LINUX_ENOMEM;
-    if (again) {
-        worker.process.abi->syscall_restart(again, 59);
-        host = spawn_child(task, task->process->pid, again, active->fs_base, active->guest.clear_tid, 0);
-        free(again);
-    }
-    LinuxSignalfdSiginfo info;
-    while (host > 0 && kernel_signal_queue_take(&task->pending, ~UINT64_C(0), &info))
-        windows_signal_post_to(host, &info);
-    while (host > 0 && kernel_signal_queue_take(&task->process->shared_pending, ~UINT64_C(0), &info))
-        windows_signal_post_to(host, &info);
-    return finish_vfork(task, host);
 }
 
 // fork (GUEST_FORK): args are KernelCloneArgs and the child's guest pid. Returns the child's host
@@ -1148,6 +1025,44 @@ static const char *configure_egress(const char *setting, const char *dns) {
     return message;
 }
 
+// What every child worker starts with (snapshot_worker): its settings, its mounts, and the instance
+// it joins as guest process process->pid. Returns NULL or what failed.
+static const char *restore_worker(const WindowsSnapshotView *view, const ForkProcess *process) {
+    size_t size;
+    worker.trace = (int)process->trace;
+    worker.stats = (int)process->stats;
+    linux_trace_set_mask(process->trace_mask);
+    worker.cpu = process->cpu;
+    worker.policy = process->policy;
+    kernel_clock_set_offset_ns(process->clock_offset);
+    open_descriptor_table();
+    windows_mounts_adopt(&worker.mounts, &process->mounts);
+    const char *failure = mount_file_systems();
+    if (failure) return failure;
+
+    worker.process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &worker.image.memory,
+                                     .vdso_sigreturn = process->vdso_sigreturn};
+    if (kernel_signal_set_cpu(&worker.process, &worker.cpu)) return "the fork snapshot's CPU has no signal frame layout";
+    const char *egress = windows_snapshot_find(view, PART_EGRESS, &size);
+    if (egress && (!size || egress[size - 1])) return "fork snapshot with a malformed egress setting";
+    const char *dns = windows_snapshot_find(view, PART_DNS, &size);
+    if (dns && (!size || dns[size - 1])) return "fork snapshot with malformed DNS rules";
+    if ((failure = configure_egress(egress, dns))) return failure;
+    const char *broker = windows_snapshot_find(view, PART_BROKER, &size);
+    if (!broker || !size || broker[size - 1]) return "fork snapshot without its broker";
+    if (join_instance((HANDLE)(uintptr_t)process->processes, broker, process->pid))
+        return "cannot set up the process's instance";
+    return NULL;
+}
+
+// The handles of the snapshot's stream (PART_HANDLES), as the child inherited them.
+static const int64_t *handoff_handles(const WindowsSnapshotView *view, size_t *count) {
+    size_t size = 0;
+    const int64_t *handles = windows_snapshot_find(view, PART_HANDLES, &size);
+    *count = handles ? size / sizeof(*handles) : 0;
+    return handles;
+}
+
 // The fork child's start: everything the snapshot says, put back where it was. Returns only on
 // failure, with a message.
 static const char *restore_fork(const WindowsSnapshotView *view, const ForkThread **thread) {
@@ -1159,15 +1074,9 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
     if (windows_snapshot_restore_memory(view, &worker.image.memory, windows_image_data_protection))
         return "an address of the parent is taken in the child";
 
-    worker.trace = (int)process->trace;
-    worker.stats = (int)process->stats;
-    linux_trace_set_mask(process->trace_mask);
-    worker.cpu = process->cpu;
-    worker.policy = process->policy;
     worker.image.brk_start = process->brk_start;
     worker.image.brk = process->brk;
     worker.image.vdso = (GuestAddress){process->vdso};
-    kernel_clock_set_offset_ns(process->clock_offset);
     worker.image.mapped_count = process->mapped_count;
     for (size_t index = 0; index < process->mapped_count; ++index)
         worker.image.mapped[index] = (WindowsMappedElf){.base = (unsigned char *)(uintptr_t)process->mapped[index].base,
@@ -1177,35 +1086,17 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
     if (allocations && windows_allocations_adopt(allocations, size / sizeof(*allocations), &worker.image.memory,
                                                  windows_image_data_protection, &worker.image.allocations))
         return "a shared mapping of the parent cannot be mapped in the child";
-
-    open_descriptor_table();
-    const ForkFile *files = windows_snapshot_find(view, PART_FILES, &size);
-    for (size_t index = 0; files && index < size / sizeof(*files); ++index) {
-        GuestFdResource resource;
-        if (windows_file_adopt(&files[index].file, &kernel_block_hooks, &resource) ||
-            guest_fd_install(&worker.files, files[index].fd, resource, files[index].flags) < 0)
-            return "cannot adopt a file descriptor";
-    }
-    windows_mounts_adopt(&worker.mounts, &process->mounts);
-    const char *failure = mount_file_systems();
+    const char *failure = restore_worker(view, process);
     if (failure) return failure;
-
-    worker.process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &worker.image.memory,
-                                     .vdso_sigreturn = process->vdso_sigreturn};
-    if (kernel_signal_set_cpu(&worker.process, &worker.cpu)) return "the fork snapshot's CPU has no signal frame layout";
     memcpy(worker.process.actions, process->actions, sizeof(process->actions));
-    const char *egress = windows_snapshot_find(view, PART_EGRESS, &size);
-    if (egress && (!size || egress[size - 1])) return "fork snapshot with a malformed egress setting";
-    const char *dns = windows_snapshot_find(view, PART_DNS, &size);
-    if (dns && (!size || dns[size - 1])) return "fork snapshot with malformed DNS rules";
-    if ((failure = configure_egress(egress, dns))) return failure;
-    const char *broker = windows_snapshot_find(view, PART_BROKER, &size);
-    if (!broker || !size || broker[size - 1]) return "fork snapshot without its broker";
-    if (join_instance((HANDLE)(uintptr_t)process->processes, broker, process->pid))
-        return "cannot set up the process's instance";
-    // The working directory, the tmpfs files and the program once the tmpfs mounts are the
+    // The descriptors, the working directory and the program once the tmpfs mounts are the
     // instance's (open_instance).
-    if ((failure = adopt_tmpfs_files(view))) return failure;
+    size_t handle_count;
+    const int64_t *handles = handoff_handles(view, &handle_count);
+    const void *handoff = windows_snapshot_find(view, PART_HANDOFF, &size);
+    if (!handoff || kernel_handoff_get_files(handoff, size, &worker.kernel_files, &worker.instance.instance,
+                                             &windows_file_handoff, handles, handle_count))
+        return "cannot adopt the file descriptors";
     kernel_files_chdir(&worker.kernel_files, process->cwd);
     worker.kernel_files.umask = process->umask;
 
@@ -1227,9 +1118,6 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
     for (size_t at = 0; exec->argc < argc; at += strlen(argv + at) + 1)
         if (!(exec->argv[exec->argc++] = _strdup(argv + at))) return "cannot allocate the arguments";
     kernel_program_show(&worker.mounts.vfs, &worker.program);
-    const ForkSocket *fork_sockets = windows_snapshot_find(view, PART_SOCKETS, &size);
-    if (fork_sockets && adopt_sockets(fork_sockets, size / sizeof(*fork_sockets)))
-        return "cannot adopt an AF_UNIX socket";
     // The open files learn of the fork once the process is guest process `pid`.
     kernel_files_after_fork(&worker.kernel_files, 1);
     return NULL;
@@ -1432,7 +1320,7 @@ uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip)
 // the caller's frame, which never returns.
 static int open_process(unsigned char *dispatch_end) {
     kernel_locks_init(&worker.process.locks, KERNEL_LOCKS_FINE);
-    if (windows_signals_init(&worker.process, &kernel_block_hooks)) return reject("cannot set up signals");
+    if (windows_signals_init(&worker.process, &kernel_block_hooks, start_exec)) return reject("cannot set up signals");
     SetUnhandledExceptionFilter(unhandled_exception);
     active = &main_thread;
     windows_threads_start(&active->guest, &worker.process);
@@ -1563,7 +1451,7 @@ static int restore_guest(const WindowsWorkerOptions *options) {
     // The process table comes from the snapshot: the process keeps its pid, its threads their tids.
     if (open_instance(options->instance, options->broker)) return reject("cannot set up the process's instance");
     kernel_locks_init(&worker.process.locks, KERNEL_LOCKS_FINE);
-    if (windows_signals_init(&worker.process, &kernel_block_hooks)) return reject("cannot set up signals");
+    if (windows_signals_init(&worker.process, &kernel_block_hooks, start_exec)) return reject("cannot set up signals");
     char message[320];
     GuestIsaPolicy isa;
     setup_vdso_clock(); // the restore keeps the snapshot's page again (core/snapshot.c)
@@ -1604,32 +1492,75 @@ static int restore_guest(const WindowsWorkerOptions *options) {
     return enter_guest();
 }
 
+// Builds worker.program, prepared, as the process's first program: the guest's stack, and the
+// program's image on it. The stack is memory of its own, which a fork child can have at the same
+// address: the Windows thread's stack is where the child's own thread stack is. It is the first
+// guest memory, which the layout (core/mm.h) puts at the top of the arena. 0 or a negative errno.
+static int build_first_program(GuestAddress *entry, GuestAddress *sp) {
+    unsigned char *guest_stack = windows_guest_alloc(&worker.image.memory, 0, GUEST_STACK_BYTES,
+                                                     MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!guest_stack) return -LINUX_ENOMEM;
+    GuestMemory *memory = &worker.image.memory;
+    memory->stack = (GuestRegion){.start = {(uintptr_t)guest_stack}, .size = GUEST_STACK_BYTES, .permissions = GUEST_READ | GUEST_WRITE};
+    return windows_image_build(&loader, &worker.program, &worker.image, guest_stack, entry, sp);
+}
+
+// Runs the first thread from the program's entry, once the process is open (open_process).
+// Returns only if it cannot.
+static int run_first_program(GuestAddress entry, GuestAddress sp, HANDLE control) {
+    setup_vdso_clock();
+    keep_vdso_clock();
+    int error = start_engine();
+    if (!error) error = start_control(control);
+    if (error) return error;
+    set_entry_state(&active->shadow, entry, sp);
+    return enter_guest();
+}
+
 // Runs worker.program, prepared, as the first program of the first process of the instance
 // `options` name. Returns only if it cannot.
 static int start_guest(const WindowsWorkerOptions *options) {
     _Alignas(16) unsigned char dispatch_stack[DISPATCH_STACK_BYTES];
-    // The guest's stack is memory of its own, which a fork child can have at the same address:
-    // the Windows thread's stack is where the child's own thread stack is.
-    // It is the first guest memory, which the layout (core/mm.h) puts at the top of the arena.
-    unsigned char *guest_stack = windows_guest_alloc(&worker.image.memory, 0, GUEST_STACK_BYTES,
-                                                     MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!guest_stack) return reject("cannot allocate the guest stack");
-    GuestMemory *memory = &worker.image.memory;
-    memory->stack = (GuestRegion){.start = {(uintptr_t)guest_stack}, .size = GUEST_STACK_BYTES, .permissions = GUEST_READ | GUEST_WRITE};
     GuestAddress entry, sp;
-    int error = windows_image_build(&loader, &worker.program, &worker.image, guest_stack, &entry, &sp);
+    int error = build_first_program(&entry, &sp);
+    if (error == -LINUX_ENOMEM) return reject("cannot allocate the guest stack");
     if (error == -LINUX_E2BIG) return reject("guest arguments exceed stack capacity");
     if (error) return reject("cannot load the program into the x86-64 guest");
     worker.process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &worker.image.memory};
     if (kernel_signal_set_cpu(&worker.process, &worker.cpu)) return reject("the guest's CPU has no signal frame layout");
     if (join_instance(options->instance, options->broker, 0)) return reject("cannot set up the process's instance");
     if ((error = open_process(dispatch_stack + sizeof(dispatch_stack)))) return error;
-    setup_vdso_clock();
-    keep_vdso_clock();
-    if ((error = start_engine())) return error;
-    if ((error = start_control(options->control))) return error;
-    set_entry_state(&active->shadow, entry, sp);
-    return enter_guest();
+    return run_first_program(entry, sp, options->control);
+}
+
+// A clean worker that HostProc.start_exec started: the vfork child of the exec record, which this
+// process is, runs the record's program as its first. Past the point of no return, a failure ends
+// it with SIGSEGV, as Linux's execve. Returns only if it cannot start.
+static int start_record(WindowsSnapshotView *view, unsigned char *dispatch_end) {
+    size_t size;
+    const ForkProcess *process = windows_snapshot_find(view, PART_PROCESS, &size);
+    if (!process || size != sizeof(*process)) return reject("exec record without its process");
+    const char *failure = restore_worker(view, process);
+    if (failure) return reject(failure);
+    int error = open_process(dispatch_end);
+    if (error) return error;
+    KernelTask *task = &active->guest.task;
+    size_t handle_count;
+    const int64_t *handles = handoff_handles(view, &handle_count);
+    const void *record = windows_snapshot_find(view, PART_HANDOFF, &size);
+    error = record ? kernel_exec_record_adopt(record, size, task, &worker.kernel_files, &windows_file_handoff, handles,
+                                              handle_count, &worker.program.exec)
+                   : -LINUX_EINVAL;
+    kernel_files_after_fork(&worker.kernel_files, 1);
+    if (!error) error = kernel_program_prepare(&worker.kernel_files, GUEST_X86_64, &worker.program);
+    GuestAddress entry, sp;
+    kernel_current = task; // the credentials and AT_SECURE the auxiliary vector shows
+    if (!error) error = build_first_program(&entry, &sp);
+    kernel_current = NULL;
+    if (error) crash(windows_signal_exit_code(KERNEL_SIGSEGV));
+    kernel_program_show(&worker.mounts.vfs, &worker.program);
+    windows_snapshot_close(view);
+    return run_first_program(entry, sp, INVALID_HANDLE_VALUE);
 }
 
 int windows_run_fork(HANDLE section) {
@@ -1639,7 +1570,10 @@ int windows_run_fork(HANDLE section) {
     kernel_futex_init(&worker.futex);
     const ForkThread *thread;
     const char *failure = windows_image_set_page_size(&worker.image, &guest_abi_x86_64);
-    if (!failure) failure = restore_fork(&view, &thread);
+    if (failure) return reject(failure);
+    size_t size;
+    if (!windows_snapshot_find(&view, PART_THREAD, &size)) return start_record(&view, dispatch_stack + sizeof(dispatch_stack));
+    failure = restore_fork(&view, &thread);
     if (failure) return reject(failure);
     int error = open_process(dispatch_stack + sizeof(dispatch_stack));
     if (error) return error;

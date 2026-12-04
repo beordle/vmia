@@ -99,13 +99,6 @@ int windows_mounts_join(WindowsMounts *mounts, struct Instance *instance) {
     return error;
 }
 
-KernelTmpFs *windows_mounts_tmpfs(WindowsMounts *mounts, const char *name) {
-    KernelTmpFs *candidates[] = {&mounts->vfs.shm, &mounts->vfs.tmp, &mounts->empty_root};
-    for (size_t index = 0; index < sizeof(candidates) / sizeof(candidates[0]); ++index)
-        if (candidates[index]->store && !strcmp(kernel_tmpfs_name(candidates[index]), name)) return candidates[index];
-    return NULL;
-}
-
 const char *windows_mounts_mount(WindowsMounts *mounts, KernelFiles *files, GuestFdTable *table, GuestMachine machine,
                                  const GuestMemory *memory, int64_t (*get_pid)(void), int64_t (*get_ppid)(void),
                                  const KernelBlockHooks *block) {
