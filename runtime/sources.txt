@@ -249,4 +249,5 @@ worker/linux_x86_64.c
 host/linux/memory.c
 host/linux/program.c
 host/linux/thread.c
+host/linux/signals.c
 host/linux/shadow_x86_64.c
