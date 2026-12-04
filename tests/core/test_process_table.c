@@ -1,10 +1,10 @@
-// The process table (core/process_table.h): id allocation, fork, exit and wait, reparenting,
+// The process table (core/instance/process_table.h): id allocation, fork, exit and wait, reparenting,
 // process groups, sessions and terminals, signal routing, the host's part (notices, waits, a lock
 // whose holder died), and the table as bytes: copied away and back, and shared by real processes.
 
 #include "check.h"
 #include "errno_map.h"
-#include "process_table.h"
+#include "instance/process_table.h"
 
 #include <linux/futex.h>
 #include <pthread.h>

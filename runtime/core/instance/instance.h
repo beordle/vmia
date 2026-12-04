@@ -3,31 +3,31 @@
 
 // The kernel state every process of one instance shares (refactor/07-instance.md, 7.2;
 // refactor/ARCHITECTURE.md, "Instance"): the process table, which holds pids and tids, parents,
-// process groups, sessions and controlling terminals (core/process_table.h), its AF_UNIX sockets
+// process groups, sessions and controlling terminals (core/instance/process_table.h), its AF_UNIX sockets
 // (core/net/unix.h, refactor/14-unix-sockets.md), the names of TCP and UDP sockets on the guest's own addresses (its loopback
 // network, core/net/loopback.h), and where other network traffic goes (refactor/10-network.md). A process reaches it only through
 // KernelProcess.instance, whatever holds it: memory every process of the instance maps
-// (core/instance_local.c, with the table in memory the host shares between its processes), or a
+// (core/instance/instance_local.c, with the table in memory the host shares between its processes), or a
 // supervisor over IPC (macOS).
 //
 // Operations return what the system call returns: a value, or a negative Linux errno.
 
-#include "../abi/cpu_model.h"
+#include "../../abi/cpu_model.h"
 #include "channel.h"
-#include "dcache.h"
-#include "fd_table.h"
-#include "fs/fuse/conn.h"
-#include "fs/tmpfs.h"
-#include "futex.h"
-#include "host_sync.h"
+#include "../dcache.h"
+#include "../fd/fd_table.h"
+#include "../fs/fuse/conn.h"
+#include "../fs/tmpfs.h"
+#include "../event/futex.h"
+#include "../host_sync.h"
 #include "lease.h"
-#include "mount_space.h"
-#include "net/dns_map.h"
-#include "net/loopback.h"
-#include "net/unix.h"
+#include "../mount_space.h"
+#include "../net/dns_map.h"
+#include "../net/loopback.h"
+#include "../net/unix.h"
 #include "object.h"
 #include "process_table.h"
-#include "wake.h"
+#include "../event/wake.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -59,7 +59,7 @@ typedef struct {
 
 typedef struct Instance Instance;
 struct Instance {
-    // The process table (core/process_table.h, core/sys_process.h). NULL where the worker keeps
+    // The process table (core/instance/process_table.h, core/sys_process.h). NULL where the worker keeps
     // ids itself: the macOS worker, whose guest pids are host pids and whose supervisor holds the
     // table (host/darwin/instance_jobs.c).
     KernelProcessTable *processes;
@@ -76,7 +76,7 @@ struct Instance {
     // none. The egress handler reaches it through what it was given (kernel_egress_attach), and a
     // snapshot saves it.
     const KernelDnsMapAccess *dns_map;
-    // The instance's message channels (core/channel.h), its mount namespace (core/mount_space.h)
+    // The instance's message channels (core/instance/channel.h), its mount namespace (core/mount_space.h)
     // and the open files of its FUSE mounts (core/fs/fuse/conn.h): state its processes share, in
     // memory they all map. NULL where the instance has no such memory (macOS, Windows ARM64):
     // /dev/fuse then answers ENODEV and mount(2) adds nothing.
@@ -86,7 +86,7 @@ struct Instance {
     // The keepers of the instance's host processes (above). NULL where the instance has no shared
     // memory: nothing keeps a process's memory then.
     KernelKeepers *keepers;
-    // The instance's file leases (core/lease.h), under the lock word in the table. NULL where the
+    // The instance's file leases (core/instance/lease.h), under the lock word in the table. NULL where the
     // instance has no shared memory: each process then keeps its own.
     KernelLeaseTable *leases;
     // Served by the instance broker (refactor/13-broker.md): makes the host handle `handle`, open
@@ -114,7 +114,7 @@ struct Instance {
     // `handle` in every case. 0 or a negative Linux errno. Set with import_handle.
     int (*open_handle)(Instance *instance, int64_t handle, uint64_t kflags, GuestFdResource *out);
     // This process's view of the instance's AF_UNIX sockets (core/net/unix.h) and of its wake-ups
-    // (core/wake.h). NULL where the instance has no shared memory: AF_UNIX is then the host's
+    // (core/event/wake.h). NULL where the instance has no shared memory: AF_UNIX is then the host's
     // (macOS) or none.
     KernelUnix *unix_sockets;
     KernelWake *wake;
@@ -126,8 +126,8 @@ struct Instance {
     // which a process hears of what the others changed. NULL where the instance has no shared
     // memory: core/ then trusts no file system's names but an immutable one's.
     KernelDcacheJournal *dcache;
-    // The instance's objects (core/object.h), which its processes' shared mappings hold, and the
-    // table where the futexes of those mappings wait (core/futex.h). NULL where the instance has
+    // The instance's objects (core/instance/object.h), which its processes' shared mappings hold, and the
+    // table where the futexes of those mappings wait (core/event/futex.h). NULL where the instance has
     // no shared memory: no mapping then names an object, and every futex is its process's.
     KernelObjects *objects;
     KernelFutexShared *futexes;
@@ -135,7 +135,7 @@ struct Instance {
     // macOS worker's signals with its remote implementation, SysV IPC with 7.3.
 };
 
-// ---- The instance in memory its processes map (core/instance_local.c) ---------------------------
+// ---- The instance in memory its processes map (core/instance/instance_local.c) ---------------------------
 
 // What every process of the instance maps: its process table, and its loopback network's table and
 // DNS name table, each with the lock word that guards it (kernel_ptable_lock_word). Fixed-size
@@ -177,7 +177,7 @@ typedef struct {
     KernelDcacheJournal dcache; // host state too: what the directory entry caches forget
     GuestHostCpu host_cpu;      // host state too: the host's CPU, read once (abi/cpu_model.h)
     KernelObjectTable objects;      // host state too: a snapshot records what a mapping maps
-    KernelSharedFutexTable futexes; // transient: waiters (core/futex.h)
+    KernelSharedFutexTable futexes; // transient: waiters (core/event/futex.h)
     // Transient, and last: see above.
     KernelChannelPayloads payloads;
 } KernelInstanceShared;
@@ -201,7 +201,7 @@ typedef struct {
 // instance, whose memory the host gives zeroed: see "Zeroed is empty" above, and whose host CPU it
 // reads), else the one another process of the instance formatted (a fork child's). Either way the
 // process takes the instance's host CPU as its own (guest_host_cpu_adopt). `host` and `context`
-// are the host's part of the process table, `wake` its wake-ups (core/wake.h; NULL: none but
+// are the host's part of the process table, `wake` its wake-ups (core/event/wake.h; NULL: none but
 // within a process). 0 or a negative Linux errno.
 int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared *shared, int format,
                                const KernelProcessTableHost *host, const KernelWakeHost *wake, void *context);
@@ -214,9 +214,9 @@ void kernel_local_instance_forked(KernelLocalInstance *local);
 // saw it: the worker that reaped it, or the instance's broker (refactor/13-broker.md, section 7).
 // The one place a dead process is reported. The process table learns it first
 // (kernel_ptable_host_exited), then the instance's channels let go of what the process held (its
-// holds and messages, core/channel.h), then the channels' users (the FUSE open files it held,
+// holds and messages, core/instance/channel.h), then the channels' users (the FUSE open files it held,
 // core/fs/fuse/conn.h), then its AF_UNIX sockets (core/net/unix.h), its futex waiters
-// (core/futex.h), its holds on objects (core/object.h) and its doorbell (core/wake.h). Workers call this, never the table alone. A host process that was not one
+// (core/event/futex.h), its holds on objects (core/instance/object.h) and its doorbell (core/event/wake.h). Workers call this, never the table alone. A host process that was not one
 // of the instance's is ignored, but for its part as a keeper: a keeper that is gone keeps nothing.
 void kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
                                   uint64_t system_ns);

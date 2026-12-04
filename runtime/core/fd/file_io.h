@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_FILE_IO_H
 #define ELF_RUNTIME_FILE_IO_H
 
-#include "guest.h"
+#include "../guest.h"
 
 // The caller holds an open-file reference. The transfer may drop the host's
 // process locks while using the staged buffer, then must restore them. One call moves at most

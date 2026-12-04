@@ -2,7 +2,7 @@
 // the handles the broker holds.
 
 #include "broker.h"
-#include "errno_map.h"
+#include "../errno_map.h"
 
 #include <string.h>
 

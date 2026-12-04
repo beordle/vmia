@@ -19,15 +19,15 @@
 // The leases of an instance live in its shared memory (KernelInstanceShared), so they hold
 // between its processes; where the instance has none (macOS), a process keeps its own, which
 // its other processes do not see. The signal goes through the process table as kill's do
-// (core/fasync.h, kernel_fasync_send).
+// (core/fd/fasync.h, kernel_fasync_send).
 //
 // Not covered: when a write lease is set, only the caller's own process is searched for other
 // open descriptions of the file; another process's opens that predate the lease do not refuse
 // it. A lease is kept by the process that set it: a description that a fork child inherited
 // does not hold it there.
 
-#include "fd_table.h"
-#include "task.h"
+#include "../fd/fd_table.h"
+#include "../task.h"
 
 #include <stdatomic.h>
 #include <stdint.h>
@@ -67,7 +67,7 @@ typedef struct {
     KernelLeaseRecord records[KERNEL_LEASES];
 } KernelLeaseTable;
 
-// Formats zeroed memory as an empty table: writes its break time only (core/instance.h, "Zeroed
+// Formats zeroed memory as an empty table: writes its break time only (core/instance/instance.h, "Zeroed
 // is empty").
 void kernel_lease_format(KernelLeaseTable *table);
 

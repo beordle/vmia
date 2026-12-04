@@ -1,8 +1,8 @@
 #include "futex.h"
-#include "errno_map.h"
-#include "mm.h"
-#include "process_table.h"
-#include "task.h"
+#include "../errno_map.h"
+#include "../mm.h"
+#include "../instance/process_table.h"
+#include "../task.h"
 
 #include <limits.h>
 #include <string.h>
@@ -366,7 +366,7 @@ static int private_wait(KernelFutexTable *table, const uint32_t *word, uint64_t 
 
 // ---- The instance's table: shared keys ----------------------------------------------------------
 //
-// A waiter claims a free record, watches its wake point (core/wake.h) and arms it, and only then
+// A waiter claims a free record, watches its wake point (core/event/wake.h) and arms it, and only then
 // looks at its word and queues the record, under the bucket's lock: a waker takes it off the queue
 // and marks it woken under that lock, and notifies its wake point once it let go of the lock (a
 // lock word is held across no host call), so that either the waiter sees the mark or the

@@ -8,8 +8,8 @@
 // A host sets GuestHost.kernel_files to have core/syscall.c route these calls here instead of to
 // GuestHost.operation. Arguments are as core/syscall.c normalizes them (guest.h, GuestOperation).
 
-#include "fs.h"
-#include "guest.h"
+#include "files.h"
+#include "../guest.h"
 
 // Whether `op` is one kernel_files_operation answers.
 int kernel_files_handles(GuestOperation op);

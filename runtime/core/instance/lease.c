@@ -1,13 +1,13 @@
 #include "lease.h"
-#include "clock.h"
-#include "cred.h"
-#include "errno_map.h"
-#include "fasync.h"
-#include "file_lock.h"
+#include "../clock.h"
+#include "../cred.h"
+#include "../errno_map.h"
+#include "../fd/fasync.h"
+#include "../fd/file_lock.h"
 #include "instance.h"
-#include "kernel_lock.h"
-#include "sys_cred.h"
-#include "waiter.h"
+#include "../event/kernel_lock.h"
+#include "../sys_cred.h"
+#include "../event/waiter.h"
 
 
 enum {

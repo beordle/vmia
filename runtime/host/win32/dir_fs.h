@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_WINDOWS_DIR_FS_H
 #define ELF_RUNTIME_WINDOWS_DIR_FS_H
 
-// A Windows directory as a guest file system (KernelFsOps, core/fs.h): a host directory mounted
+// A Windows directory as a guest file system (KernelFsOps, core/fs/fs.h): a host directory mounted
 // into the guest (ELFRUN_MOUNT), or its root file system. What host/posix/dir_fs.h is on a POSIX
 // host.
 //
@@ -18,8 +18,8 @@
 // Not yet: symbolic links (symlink is EPERM, readlink EINVAL), mknod, and ownership: every file
 // belongs to the guest's default user.
 
-#include "../../core/fs.h"
-#include "../../core/waiter.h"
+#include "../../core/fd/files.h"
+#include "../../core/event/waiter.h"
 
 typedef struct {
     void *root; // HANDLE of the directory

@@ -1,8 +1,8 @@
 #include "fd_events.h"
 #include "host_file.h"
 #include "win_hal.h"
-#include "../../core/epoll.h"
-#include "../../core/pipe.h"
+#include "../../core/event/epoll.h"
+#include "../../core/event/pipe.h"
 #include "../../core/socket.h"
 
 // The locks windows_events_init releases around a wait: the ARM64 worker's own process lock, until

@@ -1,12 +1,12 @@
 #include "sys_process.h"
 #include "sys_cred.h"
 #include "errno_map.h"
-#include "futex.h"
-#include "instance.h"
+#include "event/futex.h"
+#include "instance/instance.h"
 #include "signal.h"
 #include "sys_signal.h"
 #include "sys_exec.h"
-#include "sys_file.h"
+#include "fd/sys_file.h"
 
 #include <stdlib.h>
 #include <string.h>

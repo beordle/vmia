@@ -14,13 +14,13 @@
 #include "../host/win32/win_hal.h"
 #include "../abi/guest_abi.h"
 #include "../core/cred.h"
-#include "../core/epoll.h"
+#include "../core/event/epoll.h"
 #include "../core/errno_map.h"
 #include "../core/exec_hooks.h"
-#include "../core/futex.h"
+#include "../core/event/futex.h"
 #include "../core/guest.h"
 #include "../core/net/unix_socket.h"
-#include "../core/pipe.h"
+#include "../core/event/pipe.h"
 #include "../core/program.h"
 #include "../core/sha256.h"
 #include "../core/sys_signal.h"
@@ -432,7 +432,7 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
     }
 }
 
-// The process's files are on core's mount table (core/sys_file.h): core answers every file system
+// The process's files are on core's mount table (core/fd/sys_file.h): core answers every file system
 // call, and the worker only says what is mounted where (host/win32/mounts.h).
 static const GuestHost win_guest_host = {
     .files = &win_engine.files,

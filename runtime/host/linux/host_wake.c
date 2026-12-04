@@ -1,8 +1,8 @@
-// The Linux host's part of cross-process wake-ups (core/wake.h): a doorbell is a futex in memory
+// The Linux host's part of cross-process wake-ups (core/event/wake.h): a doorbell is a futex in memory
 // the instance's processes share (MAP_SHARED), so the wake needs no handle of the other process,
 // and a relay is a pthread that blocks every signal, so the guest's signals stay with its threads.
 
-#include "../../core/wake.h"
+#include "../../core/event/wake.h"
 
 #include <limits.h>
 #include <stdint.h>

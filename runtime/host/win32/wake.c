@@ -1,9 +1,9 @@
-// The Windows host's part of cross-process wake-ups (core/wake.h): each process that waits has a
+// The Windows host's part of cross-process wake-ups (core/event/wake.h): each process that waits has a
 // named auto-reset event, elfrun-wake-<host process id>, which only its relay thread waits on;
 // a notifier opens another process's event once and keeps the handle. A set event stays set until
 // the relay waits, so a wake between the relay's look and its sleep is never lost.
 
-#include "../../core/wake.h"
+#include "../../core/event/wake.h"
 #include "signals.h"
 
 #define WIN32_LEAN_AND_MEAN

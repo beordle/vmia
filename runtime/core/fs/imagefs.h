@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_CORE_IMAGEFS_H
 #define ELF_RUNTIME_CORE_IMAGEFS_H
 
-// imagefs: a read-only root file system image ("ELFROOT" pack) as a KernelFsOps (core/fs.h).
+// imagefs: a read-only root file system image ("ELFROOT" pack) as a KernelFsOps (core/fs/fs.h).
 //
 // The host maps the image file and gives imagefs its bytes; imagefs reads them in place, never
 // copies or changes them and does no I/O of its own. The bytes must stay mapped, unchanged,
@@ -52,7 +52,7 @@
 //
 // ---- Behavior ---------------------------------------------------------------------------------
 //
-// core/ follows the symbolic links of the paths it resolves, across mounts (core/fs.h). A link
+// core/ follows the symbolic links of the paths it resolves, across mounts (core/fs/fs.h). A link
 // imagefs follows itself (a path given straight to it) stays inside the image: a relative target
 // from the directory holding the link, an absolute one from the image's root, and ".." in a target
 // climbs the directories the walk went through, stopping at the root. More than 40 links in one

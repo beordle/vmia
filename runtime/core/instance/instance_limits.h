@@ -1,13 +1,13 @@
 #ifndef ELF_RUNTIME_CORE_INSTANCE_LIMITS_H
 #define ELF_RUNTIME_CORE_INSTANCE_LIMITS_H
 
-// The fixed capacities of the instance's shared state (core/instance.h, KernelInstanceShared):
+// The fixed capacities of the instance's shared state (core/instance/instance.h, KernelInstanceShared):
 // every table in it is a fixed array, so that the struct holds no pointers and maps at any
 // address in any process. Each limit, when reached, fails with the errno Linux gives when the
 // matching resource of its own runs out (refactor/12-fuse.md, "Capacities").
 
 enum {
-    // Message channels (core/channel.h), one per FUSE connection: opening /dev/fuse beyond this
+    // Message channels (core/instance/channel.h), one per FUSE connection: opening /dev/fuse beyond this
     // fails with ENFILE (the system's table of open files is full).
     KERNEL_CHANNELS = 16,
     // Messages in flight across all channels. A caller waits for a free one (Linux's requests
@@ -34,7 +34,7 @@ enum {
     // Mounts made at run time (mount(2)) in the instance's mount namespace: ENOSPC beyond, as
     // Linux's fs.mount-max.
     KERNEL_RUNTIME_MOUNTS = 8,
-    // Processes that may wait for another's wake-up at once (core/wake.h): one doorbell each, as
+    // Processes that may wait for another's wake-up at once (core/event/wake.h): one doorbell each, as
     // many as the process table has records. Beyond, a process is woken only by its own.
     KERNEL_WAKE_DOORBELLS = 1024,
     // AF_UNIX sockets (core/net/unix.h, refactor/14-unix-sockets.md): socket, socketpair and
@@ -54,14 +54,14 @@ enum {
     KERNEL_UNIX_USERS = 16,
     // The index of bound names.
     KERNEL_UNIX_NAME_BUCKETS = 256,
-    // Objects with an identity across processes (core/object.h), one less (record 0 is "none"):
+    // Objects with an identity across processes (core/instance/object.h), one less (record 0 is "none"):
     // shared anonymous mappings, and the tmpfs files and host files mapped shared. A shared mmap
     // fails with ENFILE beyond, as Linux's when its file table is full.
     KERNEL_OBJECTS = 1024,
     // (object, process) pairs: a process that maps an object holds it once. A shared mmap fails
     // with ENOMEM beyond, and so does a fork whose child would hold one more.
     KERNEL_OBJECT_HOLDS = 8192,
-    // Threads waiting on futexes of shared memory at once, across the instance (core/futex.h).
+    // Threads waiting on futexes of shared memory at once, across the instance (core/event/futex.h).
     // Beyond, a waiter wakes up every millisecond to look at its word again: a spurious wake-up,
     // which callers of FUTEX_WAIT handle.
     KERNEL_SHARED_FUTEX_WAITERS = 1024,

@@ -17,7 +17,7 @@
 // leases are not done.
 
 #include "fd_table.h"
-#include "waiter.h"
+#include "../event/waiter.h"
 
 #include <stddef.h>
 #include <stdint.h>

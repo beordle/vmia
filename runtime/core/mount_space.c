@@ -3,7 +3,7 @@
 #include "mount_space.h"
 #include "errno_map.h"
 #include "fs/fuse/fusefs.h"
-#include "instance.h"
+#include "instance/instance.h"
 
 #include <stdatomic.h>
 #include <string.h>

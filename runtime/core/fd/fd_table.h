@@ -3,8 +3,8 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include "scope.h"
-#include "types.h"
+#include "../scope.h"
+#include "../types.h"
 
 enum {
     GUEST_FD_LIMIT = 4096,
@@ -39,7 +39,7 @@ typedef struct KernelFileOps {
     // instance counts the holders of (an AF_UNIX socket), so that the child's references exist
     // before it can run. With `undo`, the fork failed: the references go again. Optional.
     int (*fork_prepare)(void *obj, int32_t child, int undo);
-    // The most one read(2) or write(2) of the file moves (core/file_io.h); 0 is GUEST_STREAM_CHUNK.
+    // The most one read(2) or write(2) of the file moves (core/fd/file_io.h); 0 is GUEST_STREAM_CHUNK.
     // A file whose messages must arrive whole and may be larger, such as /dev/fuse's, sets it.
     uint32_t transfer_limit;
     // Nonzero: read and write wait themselves where the open file is blocking (an AF_UNIX
@@ -80,9 +80,9 @@ typedef struct KernelFileOps {
     int (*utimens)(void *obj, const KernelTimespec times[2]);
     // Advisory locks that the file takes in the host, so that other processes see them: flock(2)
     // with LINUX_LOCK_* `operation`, and the fcntl lock commands LINUX_F_GETLK .. LINUX_F_OFD_SETLKW
-    // with a Linux struct flock (core/file_lock.h), which a GETLK command fills in. A wait drops
+    // with a Linux struct flock (core/fd/file_lock.h), which a GETLK command fills in. A wait drops
     // the process locks and ends with EINTR for a signal. -LINUX_ENOSYS means core/ keeps the
-    // lock itself (core/file_lock.h), as it does for files without these slots.
+    // lock itself (core/fd/file_lock.h), as it does for files without these slots.
     int (*flock)(void *obj, int operation);
     int (*lock)(void *obj, int command, void *flock);
     // An fcntl command that core/ does not answer itself, such as F_ADD_SEALS, with its argument
@@ -138,7 +138,7 @@ struct GuestFdResource {
 
 typedef struct GuestFileDescription GuestFileDescription;
 
-// What fcntl's signal-driven I/O commands keep with an open file description (core/fasync.h).
+// What fcntl's signal-driven I/O commands keep with an open file description (core/fd/fasync.h).
 typedef struct {
     int32_t owner_type; // LINUX_F_OWNER_TID, _PID or _PGRP
     int32_t owner;      // its id, 0 for no owner
@@ -172,7 +172,7 @@ const GuestFdResource *guest_file_resource(const GuestFileDescription *file);
 GuestFileAsync *guest_file_async(GuestFileDescription *file);
 // A read (`writing` 0) or write of the file that found it not ready (EAGAIN): the end of a
 // readiness that epoll's edge-triggered watches of a host file cannot see in the host's level
-// readiness (core/epoll.c). guest_file_drained counts them. Atomic: under no lock.
+// readiness (core/event/epoll.c). guest_file_drained counts them. Atomic: under no lock.
 void guest_file_note_drained(GuestFileDescription *file, int writing);
 uint32_t guest_file_drained(const GuestFileDescription *file, int writing);
 // An open file that is in no descriptor yet, with one reference; takes over `resource` even on

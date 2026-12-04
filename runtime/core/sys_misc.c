@@ -5,10 +5,10 @@
 #include "errno_map.h"
 #include "fs/kernfs.h"
 #include "net/identity.h"
-#include "process_table.h"
+#include "instance/process_table.h"
 #include "signalfd.h"
 #include "sys_cred.h"
-#include "sys_file.h"
+#include "fd/sys_file.h"
 #include "sys_process.h"
 
 #include <stdatomic.h>

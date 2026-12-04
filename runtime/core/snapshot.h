@@ -34,7 +34,7 @@
 // a version of its own beside its kind id (KERNEL_SNAPSHOT_KIND).
 
 #include "../abi/isa_policy.h"
-#include "fs.h"
+#include "fd/files.h"
 #include "mm.h"
 #include "task.h"
 
@@ -165,7 +165,7 @@ enum {
     KERNEL_SNAPSHOT_FILE_TIMERFD = 4,
     KERNEL_SNAPSHOT_FILE_EPOLL = 5,
     KERNEL_SNAPSHOT_FILE_SIGNALFD = 6,
-    KERNEL_SNAPSHOT_FILE_PIPE = 7,       // core/pipe.c, unless recorded otherwise
+    KERNEL_SNAPSHOT_FILE_PIPE = 7,       // core/event/pipe.c, unless recorded otherwise
     KERNEL_SNAPSHOT_FILE_GENERATED = 8,  // a generated file (core/fs/kernfs.c): its text and offset
     KERNEL_SNAPSHOT_FILE_TMPFS = 9,      // a tmpfs file (core/fs/tmpfs.h): mount name, ino, offset, flags
     KERNEL_SNAPSHOT_FILE_HOST = 64,      // host kinds from here on

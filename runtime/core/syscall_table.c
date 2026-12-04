@@ -4,7 +4,7 @@
 //   BOTH(name, x86-64 number, aarch64 number, lock class, flags)
 //   X86(name, x86-64 number, lock class, flags)    dispatched only for x86-64 guests
 //   A64(name, aarch64 number, lock class, flags)   dispatched only for aarch64 guests
-// The lock class is what the call touches (core/kernel_lock.h): FD for anything that looks up
+// The lock class is what the call touches (core/event/kernel_lock.h): FD for anything that looks up
 // or changes the descriptor table, resolves a path (mount table, cwd) or reads the umask; MMR
 // for guest memory alone; MMW for a change to the address space; ALL for a call that copies or
 // replaces the process. BLOCK marks the calls that may sleep, VFORK the ones that may end a

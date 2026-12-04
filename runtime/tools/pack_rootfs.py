@@ -12,11 +12,11 @@ import stat
 import struct
 
 
-OWNER_XATTR = 'user.vmia.owner'  # runtime/core/owner.h
+OWNER_XATTR = 'user.vmia.owner'  # runtime/core/fd/owner.h
 
 
 def host_owner(path, status):
-    """The guest owner of a host file: what the guest recorded (runtime/core/owner.h), else root.
+    """The guest owner of a host file: what the guest recorded (runtime/core/fd/owner.h), else root.
 
     Returns (mode, uid, gid), the mode with the record's permission bits.
     """

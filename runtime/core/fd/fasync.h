@@ -15,8 +15,8 @@
 // sends nothing, as Linux does for a file without a fasync operation (an eventfd, a timerfd).
 
 #include "fd_table.h"
-#include "guest.h"
-#include "task.h"
+#include "../guest.h"
+#include "../task.h"
 
 enum {
     LINUX_F_SETOWN = 8,
@@ -53,7 +53,7 @@ void kernel_fasync_ready(KernelTask *task, GuestFdTable *table, KernelFasyncMatc
                          int32_t code, int64_t band);
 // Sends `info` to an owner as F_SETOWN names one (LINUX_F_OWNER_* `owner_type`, its `owner`), from
 // `task`, with the locks it holds let go of meanwhile: what a lease break sends its holder
-// (core/lease.h). An owner of 0 gets nothing.
+// (core/instance/lease.h). An owner of 0 gets nothing.
 void kernel_fasync_send(KernelTask *task, int32_t owner_type, int32_t owner, const LinuxSignalfdSiginfo *info);
 // F_SETLEASE makes the caller's process the owner of `file` when it has none (Linux's lease_setup,
 // __f_setown without force); removing the lease clears the owner and the F_SETSIG signal.

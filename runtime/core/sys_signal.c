@@ -3,7 +3,7 @@
 #include "sys_process.h"
 #include "sys_cred.h"
 #include "vfork.h"
-#include "waiter.h"
+#include "event/waiter.h"
 #include "../abi/guest_abi.h"
 
 #include <stdatomic.h>

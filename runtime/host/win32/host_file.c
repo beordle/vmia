@@ -7,7 +7,7 @@
 #include "threads.h"
 #include "../../core/errno_map.h"
 #include "../../core/exec_record.h"
-#include "../../core/fd_events.h"
+#include "../../core/fd/fd_events.h"
 #include "../../core/fs/kernfs.h"
 #include "../../core/fs/listing.h"
 #include "../../core/snapshot.h"

@@ -1,7 +1,7 @@
 #include "mm.h"
 #include "errno_map.h"
 #include "exec_hooks.h"
-#include "object.h"
+#include "instance/object.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -146,7 +146,7 @@ static GuestRegion piece(GuestRegion r, uint64_t at, uint64_t size, unsigned per
 // unmapped, or with the bits in `mask` of each region there replaced by those of `bits`
 // (RECORD_FLAGS). A region that straddles a bound splits in two, so the new list has at most two
 // more entries than the old one. An object that no region names any more is let go of
-// (core/object.h).
+// (core/instance/object.h).
 static int record(GuestMemory *memory, uint64_t start, uint64_t size, int mode, unsigned bits, unsigned mask,
                   KernelObjectId object, uint64_t offset) {
     if (!size || size > UINT64_MAX - start) return -LINUX_EINVAL;
@@ -436,9 +436,9 @@ int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *sou
         if (!in_window(space, start, size) || stack_overlap(memory, start, size)) return -LINUX_ENOMEM;
         if ((flags & MAP_FIXED_NOREPLACE) && !mm_range_free(memory, start, size)) return -LINUX_EEXIST;
     }
-    // A shared mapping is of an object of the instance (core/object.h), which this process holds
+    // A shared mapping is of an object of the instance (core/instance/object.h), which this process holds
     // while a region names it: a futex in it is one futex in every process that maps it
-    // (core/futex.h), and a snapshot finds the tmpfs file it maps.
+    // (core/event/futex.h), and a snapshot finds the tmpfs file it maps.
     KernelObjectId object = no_object;
     KernelObjectKey key = anonymous ? (KernelObjectKey){.kind = KERNEL_OBJECT_ANONYMOUS} : source->object;
     if (type != MAP_PRIVATE && memory->objects && key.kind != KERNEL_OBJECT_NONE) {

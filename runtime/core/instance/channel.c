@@ -1,8 +1,8 @@
-// Message channels between the processes of one instance (core/channel.h).
+// Message channels between the processes of one instance (core/instance/channel.h).
 
 #include "channel.h"
-#include "errno_map.h"
-#include "task.h"
+#include "../errno_map.h"
+#include "../task.h"
 
 #include <string.h>
 

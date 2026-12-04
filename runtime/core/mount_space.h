@@ -4,7 +4,7 @@
 // The instance's mount namespace (refactor/12-fuse.md, section 5).
 //
 // Linux shares one mount table among every process of a namespace: a mount one process makes
-// is seen by all, also by those that existed before it. A process's KernelFiles (core/fs.h)
+// is seen by all, also by those that existed before it. A process's KernelFiles (core/fd/files.h)
 // holds the mounts the worker made at start, which every process of an instance has alike, and
 // the mounts made at run time come from this table, which belongs to the instance
 // (KSCOPE_INSTANCE, in KernelInstanceShared). It is plain memory without pointers; a snapshot
@@ -15,8 +15,8 @@
 //
 // Every operation returns 0 or a negative Linux errno.
 
-#include "fs.h"
-#include "instance_limits.h"
+#include "fd/files.h"
+#include "instance/instance_limits.h"
 
 #include <stdint.h>
 
@@ -27,7 +27,7 @@ enum { KERNEL_MOUNT_OPTIONS = 192 };
 typedef struct {
     uint32_t id;        // 0: a free record
     uint32_t type;      // index of its type in the registry (kernel_fs_type_named)
-    uint32_t flags;     // KERNEL_MOUNT_* (core/fs.h)
+    uint32_t flags;     // KERNEL_MOUNT_* (core/fs/fs.h)
     uint32_t key;       // the type's own: the FUSE connection's channel
     int32_t owner_uid;  // who mounted it (umount by a user other than root)
     uint32_t reserved;
@@ -63,7 +63,7 @@ typedef struct KernelFsType {
     void (*detach)(void *fs);
 } KernelFsType;
 
-// Formats zeroed memory as an empty table: writes its generation only (core/instance.h, "Zeroed is
+// Formats zeroed memory as an empty table: writes its generation only (core/instance/instance.h, "Zeroed is
 // empty").
 void kernel_mount_space_format(KernelMountSpace *space);
 

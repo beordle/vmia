@@ -1,7 +1,7 @@
 #include "fd_table.h"
-#include "errno_map.h"
+#include "../errno_map.h"
 #include "file_lock.h"
-#include "lease.h"
+#include "../instance/lease.h"
 
 #include <stdio.h>
 #include <stdlib.h>

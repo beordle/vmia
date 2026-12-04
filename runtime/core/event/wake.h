@@ -17,9 +17,9 @@
 // first, and then notifies: either the waiter's arm comes first and the notification reaches it,
 // or its look comes after the change.
 
-#include "instance_limits.h"
-#include "host_sync.h"
-#include "process_table.h"
+#include "../instance/instance_limits.h"
+#include "../host_sync.h"
+#include "../instance/process_table.h"
 #include "waiter.h"
 
 #include <stdatomic.h>
@@ -38,7 +38,7 @@ typedef struct {
     _Atomic uint32_t sleeping;
 } KernelWakeDoorbell;
 
-// In the instance's shared memory (core/instance.h). Pointer-free; zeroed is formatted.
+// In the instance's shared memory (core/instance/instance.h). Pointer-free; zeroed is formatted.
 typedef struct {
     KernelWakeDoorbell doorbells[KERNEL_WAKE_DOORBELLS];
 } KernelWakeArea;

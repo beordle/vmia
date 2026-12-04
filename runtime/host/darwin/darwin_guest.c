@@ -1,7 +1,7 @@
 // The macOS worker's guest process (darwin_guest.h): its signals, threads, memory and processes.
 //
-// Its files are on the mount table (core/fs.h), and core/ answers their system calls
-// (core/sys_file.h): the launcher's host directories are proxy file systems (proxy_fs.h), the
+// Its files are on the mount table (core/fd/files.h), and core/ answers their system calls
+// (core/fd/sys_file.h): the launcher's host directories are proxy file systems (proxy_fs.h), the
 // kernel's /proc, /dev and /sys are mounted over them, and the host's files are guest open files
 // (darwin_file.h).
 
@@ -16,7 +16,7 @@
 #include "../../core/errno_map.h"
 #include "../../core/sys_cred.h"
 #include "../../core/exec_hooks.h"
-#include "../../core/futex.h"
+#include "../../core/event/futex.h"
 #include "../../core/host_sync.h"
 #include "../../core/mm.h"
 #include "../../core/signalfd.h"

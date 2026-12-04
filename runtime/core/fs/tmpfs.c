@@ -22,10 +22,10 @@
 #include "../abi_wire.h"
 #include "../dcache.h"
 #include "../errno_map.h"
-#include "../fd_events.h"
+#include "../fd/fd_events.h"
 #include "../host_memory.h"
-#include "../instance.h"
-#include "../pipe.h"
+#include "../instance/instance.h"
+#include "../event/pipe.h"
 #include "../snapshot.h"
 #include "../sys_cred.h"
 
@@ -314,7 +314,7 @@ static void touch_atime(Node *node) {
 
 static void changed(Node *node) { node->mtime = node->ctime = now(); }
 
-// Who may do what to a node is core/'s to decide, from what stat says (core/sys_file.c,
+// Who may do what to a node is core/'s to decide, from what stat says (core/fd/sys_file.c,
 // "Permissions"): a tmpfs checks nothing itself.
 
 static uint32_t node_alloc(KernelTmpStore *store) {

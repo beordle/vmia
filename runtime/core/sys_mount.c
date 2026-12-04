@@ -2,7 +2,7 @@
 
 #include "sys_mount.h"
 #include "errno_map.h"
-#include "instance.h"
+#include "instance/instance.h"
 #include "mount_space.h"
 #include "sys_cred.h"
 #include "task.h"

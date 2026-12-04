@@ -1,7 +1,7 @@
 #include "waiter.h"
-#include "errno_map.h"
-#include "sys_signal.h"
-#include "task.h"
+#include "../errno_map.h"
+#include "../sys_signal.h"
+#include "../task.h"
 
 #include <string.h>
 

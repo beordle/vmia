@@ -13,11 +13,16 @@
 # What breaks a rule today is listed in tools/layout_known.txt, which only shrinks.
 
 from core: core abi/guest_abi.h abi/signal_layout.h abi/isa_policy.h abi/cpu_model.h
+# core's groups (refactor/24-core-layout.md, section 1.1): instance/ at the bottom, then event/,
+# then fd/; each may use core's own headers (core/*.h) and the groups below it.
+from core/instance: core/instance core/*.h abi/cpu_model.h
+from core/event: core/event core/instance core/*.h
+from core/fd: core/fd core/event core/instance core/fs core/net core/*.h
 from abi: abi core/guest.h core/signal.h core/errno_map.h core/types.h
 from arch: arch/*.h abi
 from arch/x86_64: arch/x86_64 arch/*.h abi
 from arch/aarch64: arch/aarch64 arch/*.h abi
-from engine: engine arch abi core/task.h core/sys_signal.h core/kernel_lock.h core/guest.h core/clock.h core/host_sync.h core/exec_hooks.h core/sha256.h
+from engine: engine arch abi core/task.h core/sys_signal.h core/event/kernel_lock.h core/guest.h core/clock.h core/host_sync.h core/exec_hooks.h core/sha256.h
 from host/posix: host/posix core abi
 from host/linux: host/linux host/posix core abi arch engine
 from host/darwin: host/darwin host/posix core abi arch engine

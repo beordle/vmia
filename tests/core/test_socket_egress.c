@@ -7,7 +7,7 @@
 
 #include "errno_map.h"
 #include "host_events.h"
-#include "instance.h"
+#include "instance/instance.h"
 #include "net/egress.h"
 #include "socket.h"
 #include "task.h"

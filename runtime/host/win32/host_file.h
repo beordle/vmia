@@ -1,9 +1,9 @@
 #ifndef ELF_RUNTIME_WINDOWS_HOST_FILE_H
 #define ELF_RUNTIME_WINDOWS_HOST_FILE_H
 
-// A Windows handle as a guest open file (core/fd_table.h), what host/posix/host_file.h is on a
+// A Windows handle as a guest open file (core/fd/fd_table.h), what host/posix/host_file.h is on a
 // POSIX host: a disk file, a directory, a pipe or a console. Its KernelFileOps answer everything
-// core/ asks of an open file (core/sys_file.c), so a worker on the mount table has no file code
+// core/ asks of an open file (core/fd/sys_file.c), so a worker on the mount table has no file code
 // of its own.
 //
 // The GuestFdResource is of kind GUEST_FILE_NATIVE, its handle the host handle. The guest's open
@@ -21,9 +21,9 @@
 // processes that use the file, with Linux's semantics (host/win32/file_locks.h); the locks of other
 // files are core's, for the process.
 
-#include "../../core/fd_table.h"
+#include "../../core/fd/fd_table.h"
 #include "../../core/snapshot.h"
-#include "../../core/waiter.h"
+#include "../../core/event/waiter.h"
 
 #include <stdint.h>
 

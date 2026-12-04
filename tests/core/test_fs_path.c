@@ -1,9 +1,9 @@
-// The mount table and path resolution (core/fs.c), against fake file systems whose directory
+// The mount table and path resolution (core/fd/files.c), against fake file systems whose directory
 // nodes are their paths.
 
 #include "check.h"
 #include "errno_map.h"
-#include "fs.h"
+#include "fd/files.h"
 
 #include <stdlib.h>
 #include <string.h>

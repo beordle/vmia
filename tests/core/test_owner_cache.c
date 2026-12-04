@@ -1,11 +1,11 @@
-// The owner cache (core/owner.h): a file's owner record is read once while its change time stays
+// The owner cache (core/fd/owner.h): a file's owner record is read once while its change time stays
 // the same and is old enough to trust, again when the change time moves or is too recent, and
 // again after a change the instance reports (core/dcache.h's INODE and FLUSH events).
 
 #include "check.h"
 #include "clock.h"
 #include "dcache.h"
-#include "owner.h"
+#include "fd/owner.h"
 
 #include <string.h>
 

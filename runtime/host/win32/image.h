@@ -15,7 +15,7 @@
 #include "worker.h"
 #include "../../abi/guest_abi.h"
 #include "../../abi/cpu_model.h"
-#include "../../core/fs.h"
+#include "../../core/fd/files.h"
 #include "../../core/guest.h"
 #include "../../core/program.h"
 #include "../../core/task.h"

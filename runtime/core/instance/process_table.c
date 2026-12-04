@@ -2,8 +2,8 @@
 // fork, exit, wait, reparenting, process groups, sessions and controlling terminals.
 
 #include "process_table.h"
-#include "errno_map.h"
-#include "host_sync.h"
+#include "../errno_map.h"
+#include "../host_sync.h"
 
 #include <string.h>
 
@@ -55,7 +55,7 @@ static KernelPidRecord *find(KernelPidTable *records, int32_t id);
 
 // The slots that ever held a record are those below `used`, which only grows: the ones above it
 // are free, and a scan does not touch them, so that the pages of a table in fresh shared memory
-// are faulted in as records fill them (core/instance.h, "Zeroed is empty").
+// are faulted in as records fill them (core/instance/instance.h, "Zeroed is empty").
 static unsigned used_slots(const KernelPidTable *records) { return __atomic_load_n(&records->used, __ATOMIC_ACQUIRE); }
 
 // The slot the `index`th look for `id` reads, of `used`: from the id's own slot on, wrapping, as

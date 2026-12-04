@@ -1,7 +1,7 @@
-// Waking a thread of another process of the instance (core/wake.h).
+// Waking a thread of another process of the instance (core/event/wake.h).
 
 #include "wake.h"
-#include "fd_events.h"
+#include "../fd/fd_events.h"
 
 #include <string.h>
 

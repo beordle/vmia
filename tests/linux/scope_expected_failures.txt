@@ -10,12 +10,12 @@ ofd-flags-fork-tmpfs
 ofd-offset-scm-tmpfs
 # G3: a tmpfs FIFO's pipe is each process's (core/fs/tmpfs.c fifo_of): the child writes into its copy.
 fifo-fork-tmpfs
-# G4: flock, POSIX and OFD locks of files without host locks (tmpfs) are kept per process (core/file_lock.c).
+# G4: flock, POSIX and OFD locks of files without host locks (tmpfs) are kept per process (core/fd/file_lock.c).
 flock-fork-tmpfs
 flock-inherited-tmpfs
 fcntl-lock-fork-tmpfs
 ofd-lock-fork-tmpfs
-# G2: eventfd, timerfd and epoll are process objects (core/epoll.c, KSCOPE_PROCESS): fork copies them.
+# G2: eventfd, timerfd and epoll are process objects (core/event/epoll.c, KSCOPE_PROCESS): fork copies them.
 eventfd-fork
 timerfd-fork
 epoll-fork

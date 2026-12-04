@@ -1,9 +1,9 @@
-// eventfd and epoll on kernel objects only (core/epoll.c), no host descriptors involved.
+// eventfd and epoll on kernel objects only (core/event/epoll.c), no host descriptors involved.
 
 #include "check.h"
-#include "epoll.h"
+#include "event/epoll.h"
 #include "errno_map.h"
-#include "pipe.h"
+#include "event/pipe.h"
 
 #include <pthread.h>
 #include <string.h>

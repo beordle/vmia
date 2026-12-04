@@ -14,7 +14,7 @@
 //
 // The table is plain memory without pointers, like the loopback table (core/net/loopback.h): an
 // instance whose processes are host processes keeps it beside its process table, in the memory
-// they all share (core/instance.h, KernelInstanceShared). Its operations are not locked here; the
+// they all share (core/instance/instance.h, KernelInstanceShared). Its operations are not locked here; the
 // instance serializes them (KernelDnsMapAccess).
 //
 // Pure: no host calls.
@@ -78,13 +78,13 @@ typedef enum {
     KERNEL_DNS_MAP_INSERT,
 } KernelDnsMapOperation;
 
-// Makes zeroed memory an empty table: writes its counter only (core/instance.h, "Zeroed is empty").
+// Makes zeroed memory an empty table: writes its counter only (core/instance/instance.h, "Zeroed is empty").
 void kernel_dns_map_init(KernelDnsMap *map);
 // One operation; the caller serializes them. 0 or a negative Linux errno.
 int64_t kernel_dns_map_apply(KernelDnsMap *map, KernelDnsMapOperation operation, KernelDnsMapping *mapping);
 
 // The instance's table as its holder offers it: one operation at a time under the instance's
-// lock (core/instance_local.c), or on a table of one process's own (kernel_dns_map_private).
+// lock (core/instance/instance_local.c), or on a table of one process's own (kernel_dns_map_private).
 typedef struct KernelDnsMapAccess KernelDnsMapAccess;
 struct KernelDnsMapAccess {
     int64_t (*apply)(const KernelDnsMapAccess *access, KernelDnsMapOperation operation, KernelDnsMapping *mapping);

@@ -1,18 +1,18 @@
 // File system calls of a process on the mount table (sys_file.h).
 
 #include "sys_file.h"
-#include "sys_process.h"
-#include "abi_wire.h"
-#include "errno_map.h"
+#include "../sys_process.h"
+#include "../abi_wire.h"
+#include "../errno_map.h"
 #include "file_io.h"
 #include "fasync.h"
 #include "file_lock.h"
-#include "lease.h"
-#include "net/identity.h"
-#include "pipe.h"
-#include "sys_mount.h"
+#include "../instance/lease.h"
+#include "../net/identity.h"
+#include "../event/pipe.h"
+#include "../sys_mount.h"
 #include "owner.h"
-#include "sys_cred.h"
+#include "../sys_cred.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -1170,7 +1170,7 @@ static int64_t sys_fcntl(KernelFiles *files, const GuestMemory *memory, const ui
         int current = get_open_flags(resource);
         if (current < 0) return current;
         unsigned changeable = KOPEN_APPEND | KOPEN_NONBLOCK | KOPEN_FASYNC | KOPEN_DIRECT | KOPEN_NOATIME;
-        // O_ASYNC: signal-driven I/O (core/fasync.h), which the file's own flags need not keep.
+        // O_ASYNC: signal-driven I/O (core/fd/fasync.h), which the file's own flags need not keep.
         int async = (args[2] & KOPEN_FASYNC) != 0;
         if (kernel_current && async != kernel_fasync_on(files->table, fd)) {
             int error = kernel_fasync_set(kernel_current, files->table, fd, async);
@@ -1338,7 +1338,7 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, GuestOpe
         free(buffer);
         return -LINUX_EFAULT;
     }
-    // The attribute that records a host file's owner is the kernel's, not the guest's (core/owner.h).
+    // The attribute that records a host file's owner is the kernel's, not the guest's (core/fd/owner.h).
     if (!strcmp(name, KERNEL_OWNER_XATTR)) {
         free(buffer);
         return op == GUEST_GETXATTR ? -LINUX_ENODATA : -LINUX_EPERM;
