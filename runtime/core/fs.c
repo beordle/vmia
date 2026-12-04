@@ -696,6 +696,11 @@ int kernel_files_set_cwd(KernelFiles *files, const KernelMount *mount, KernelFsN
 int kernel_files_set_cwd_path(KernelFiles *files, KernelPath *path) {
     KernelDentry *dentry = path->dentry;
     int owned = path->node_owned && !dentry;
+    // The working directory itself (chdir(".")): the path borrows the node the working directory
+    // holds, which replacing the working directory would give back.
+    if (!path->node_owned && path->mount == files->cwd.mount && path->node.handle == files->cwd.node.handle &&
+        path->node.aux == files->cwd.node.aux)
+        return 0;
     path->node_owned = 0;
     path->dentry = NULL;
     int error = kernel_files_set_cwd(files, path->mount, path->node, owned);
