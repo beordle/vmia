@@ -23,6 +23,16 @@
 //                    over the lower layer "smoke overlay-lower" makes; they change the overlay
 //   smoke overlay-lower DIR
 //                    make that lower layer in DIR, which must not exist (run on the host)
+//   smoke statwalk DIR
+//                    print every entry below DIR (DIR's mount only) in name order: what lstat
+//                    says of it but its access time, a link's target and what stat says through
+//                    it, whether a regular file opens, a directory's listing; for comparing a
+//                    root with and without the index of an immutable root (core/fs/indexfs.h)
+//   smoke immutable  run the checks of an immutable root that is the overlay lower layer
+//                    ("smoke overlay-lower") with nothing above it: read-only, names from memory
+//   smoke immutable-changed
+//                    with that layer below an overlay: write /ready, then expect /etc/issue,
+//                    which the host changes once /ready appears, to fail to open with ESTALE
 
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -324,6 +334,148 @@ static int make_overlay_lower(const char *top) {
         if (!write_file(path, O_CREAT | O_EXCL, files[i][1])) return 1;
     }
     return 0;
+}
+
+// statwalk: entry `name` of directory `dir`, at `path`, and everything below it in mount `device`.
+// The ".." of the top is not shown: of a root it is the host's directory above it, except where the
+// root's names come from an index, which shows the root itself, as Linux does for its own "/".
+static int by_name(const void *left, const void *right) {
+    return strcmp(*(char *const *)left, *(char *const *)right);
+}
+
+static void walk_entry(int dir, const char *name, const char *path, dev_t device, int top) {
+    struct stat status;
+    if (fstatat(dir, name, &status, AT_SYMLINK_NOFOLLOW)) {
+        printf("%s lstat errno %d\n", path, errno);
+        return;
+    }
+    if (status.st_dev != device) {
+        printf("%s another mount\n", path);
+        return;
+    }
+    printf("%s dev=%llx ino=%llu mode=%o nlink=%llu uid=%u gid=%u rdev=%llx size=%lld blksize=%lld blocks=%lld "
+           "mtime=%lld.%09ld ctime=%lld.%09ld\n",
+           path, (unsigned long long)status.st_dev, (unsigned long long)status.st_ino, (unsigned)status.st_mode,
+           (unsigned long long)status.st_nlink, (unsigned)status.st_uid, (unsigned)status.st_gid,
+           (unsigned long long)status.st_rdev, (long long)status.st_size, (long long)status.st_blksize,
+           (long long)status.st_blocks, (long long)status.st_mtim.tv_sec, status.st_mtim.tv_nsec,
+           (long long)status.st_ctim.tv_sec, status.st_ctim.tv_nsec);
+    if (S_ISLNK(status.st_mode)) {
+        char target[4096];
+        ssize_t length = readlinkat(dir, name, target, sizeof(target) - 1);
+        target[length > 0 ? length : 0] = 0;
+        struct stat through;
+        int error = fstatat(dir, name, &through, 0) ? errno : 0;
+        printf("  -> %s (%zd) => %s mode=%o ino=%llu\n", target, length, error ? strerror(error) : "ok",
+               error ? 0 : (unsigned)through.st_mode, error ? 0 : (unsigned long long)through.st_ino);
+    } else if (S_ISREG(status.st_mode)) {
+        int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        struct stat opened;
+        int same = fd >= 0 && !fstat(fd, &opened) && opened.st_ino == status.st_ino && opened.st_size == status.st_size;
+        printf("  open %s\n", fd < 0 ? strerror(errno) : same ? "same" : "different");
+        if (fd >= 0) close(fd);
+    } else if (S_ISDIR(status.st_mode)) {
+        int fd = openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        DIR *listing = fd >= 0 ? fdopendir(fd) : NULL;
+        if (!listing) {
+            printf("  opendir errno %d\n", errno);
+            if (fd >= 0) close(fd);
+            return;
+        }
+        char **names = NULL;
+        size_t count = 0;
+        struct dirent *entry;
+        while ((entry = readdir(listing))) {
+            char line[600];
+            if (top && !strcmp(entry->d_name, "..")) continue;
+            snprintf(line, sizeof(line), "%s ino=%llu type=%u", entry->d_name, (unsigned long long)entry->d_ino,
+                     (unsigned)entry->d_type);
+            names = realloc(names, (count + 1) * sizeof(*names));
+            names[count++] = strdup(line);
+        }
+        qsort(names, count, sizeof(*names), by_name);
+        for (size_t i = 0; i < count; ++i) printf("  entry %s\n", names[i]);
+        for (size_t i = 0; i < count; ++i) {
+            char *child = names[i];
+            *strchr(child, ' ') = 0;
+            if (strcmp(child, ".") && strcmp(child, "..")) {
+                char below[4096];
+                snprintf(below, sizeof(below), "%s/%s", strcmp(path, "/") ? path : "", child);
+                walk_entry(dirfd(listing), child, below, device, 0);
+            }
+            free(child);
+        }
+        free(names);
+        closedir(listing);
+    }
+}
+
+static int statwalk(const char *top) {
+    struct stat status;
+    if (lstat(top, &status)) return 1;
+    walk_entry(AT_FDCWD, top, top, status.st_dev, 1);
+    return 0;
+}
+
+static int exists(const char *path);
+
+// An immutable root with nothing above it (core/fs/indexfs.h): it cannot change, names that do not
+// exist are known not to, and directories open, list and serve as working directories.
+static void check_immutable(void) {
+    report("immutable-write", open("/etc/issue", O_WRONLY) < 0 && errno == EROFS, "open /etc/issue for writing");
+    report("immutable-create", open("/etc/new", O_WRONLY | O_CREAT, 0644) < 0 && errno == EROFS, "creating /etc/new");
+    report("immutable-mkdir", mkdir("/new", 0755) && errno == EROFS, "mkdir /new");
+    report("immutable-unlink", unlink("/etc/issue") && errno == EROFS, "unlink /etc/issue");
+    report("immutable-missing", open("/etc/nope", O_RDONLY) < 0 && errno == ENOENT, "open of a missing name");
+    report("immutable-missing-dir", !exists("/nope/x") && errno == ENOENT, "stat below a missing directory");
+    report("immutable-notdir", !exists("/etc/issue/x") && errno == ENOTDIR, "stat below a file");
+    report("immutable-read", !strcmp(contents("/etc/issue"), "lower\n"), "cat /etc/issue");
+    report("immutable-link", !strcmp(contents("/etc/lib/a"), "a"), "cat through a link to a directory");
+    char target[64];
+    ssize_t length = readlink("/bin/sh", target, sizeof(target));
+    report("immutable-readlink", length == 2 && !memcmp(target, "ls", 2), "readlink /bin/sh");
+    report("immutable-dangling", !exists("/etc/dangling") && errno == ENOENT, "stat of a dangling link");
+    report("immutable-access", !access("/bin/ls", R_OK) && access("/bin/ls", W_OK) && errno == EROFS,
+           "access(R_OK) and access(W_OK) of /bin/ls");
+    struct statfs info;
+    report("immutable-statfs", !statfs("/", &info) && (info.f_flags & 1 /* ST_RDONLY */), "statfs / says read-only");
+    report("immutable-listing", lists("/etc/dir", "x") == 1 && lists("/etc", "issue") == 1 && lists("/", "opt") == 1,
+           "listing /etc/dir, /etc and /");
+    int etc = open("/etc", O_RDONLY | O_DIRECTORY);
+    int fd = etc >= 0 ? openat(etc, "dir/x", O_RDONLY) : -1;
+    report("immutable-openat", fd >= 0, "openat(/etc, dir/x)");
+    if (fd >= 0) close(fd);
+    char link[64], where[256];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", etc);
+    length = etc >= 0 ? readlink(link, where, sizeof(where) - 1) : -1;
+    where[length > 0 ? length : 0] = 0;
+    report("immutable-describe", !strcmp(where, "/etc"), "readlink /proc/self/fd of /etc");
+    report("immutable-fchdir", etc >= 0 && !fchdir(etc) && !strcmp(contents("dir/x"), "x") &&
+                                   getcwd(where, sizeof(where)) && !strcmp(where, "/etc"),
+           "fchdir to /etc, then a relative path and getcwd");
+    report("immutable-dotdot", !chdir("dir/../../opt") && exists("deep/f") && exists("../etc/issue"),
+           "chdir through .. and relative paths");
+    if (etc >= 0) close(etc);
+    // A child sees the same, and a program of the layer runs (its pages mapped from the host file).
+    pid_t child = fork();
+    if (child == 0) _exit(!exists("/opt/deep/f") || exists("/opt/nope"));
+    int status = 0;
+    report("immutable-child", child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+                                  WEXITSTATUS(status) == 0, "the same names in a child");
+}
+
+// The contract broken: a file of the immutable layer changes on the host after the index has it.
+static void check_immutable_changed(void) {
+    report("changed-before", !strcmp(contents("/etc/issue"), "lower\n"), "cat /etc/issue");
+    report("changed-ready", write_file("/ready", O_CREAT, "1"), "echo 1 > /ready (the upper layer)");
+    int refused = 0;
+    for (int i = 0; i < 2000 && !refused; ++i) {
+        int fd = open("/etc/issue", O_RDONLY);
+        refused = fd < 0 && errno == ESTALE;
+        if (fd >= 0) close(fd);
+        if (!refused) usleep(5000);
+    }
+    report("changed-refused", refused, "open of /etc/issue after the host changed it: ESTALE");
 }
 
 // Path resolution through the directory entry cache (runtime/refactor/18-path-resolution.md): what
@@ -3235,6 +3387,17 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "overlay-lower")) return make_overlay_lower(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "overlay")) {
         check_overlay();
+        return failures != 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "statwalk")) return statwalk(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "immutable")) {
+        check_immutable();
+        printf("%s\n", failures ? "FAILED" : "PASSED");
+        return failures != 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "immutable-changed")) {
+        check_immutable_changed();
+        printf("%s\n", failures ? "FAILED" : "PASSED");
         return failures != 0;
     }
     if (argc == 2 && !strcmp(argv[1], "paths")) {
