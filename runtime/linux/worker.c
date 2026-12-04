@@ -246,12 +246,21 @@ static const GuestSockets sockets = {.memory = &worker.space.memory,
 // (KernelVforkChild: its KernelProcess, descriptor table and file state), until it calls execve or
 // exits; the host process's own (worker.process, worker.files, worker.kernel_files) stay the
 // parent's, whose other threads go on meanwhile.
-typedef struct {
+typedef struct WorkerVfork {
     KernelVforkChild child; // first: what core/vfork.h hands back is this
     // The parent thread's own, which it gets back (finish_vfork).
     uint64_t guest_fs;
     uint32_t *clear_child_tid;
+    pid_t thread; // the host thread it runs on
+    struct WorkerVfork *next_running;
 } WorkerVfork;
+
+// The vfork children running on this worker's threads, changed and read under the locks of
+// KSYS_LOCK_ALL (which clone, execve and the exit of a vfork child take): a host fork copies
+// their descriptor tables with the rest of the worker, and the new process lets go of those
+// that are not its own (become_child_process). Otherwise their references would keep the host
+// files open there: another thread's O_CLOEXEC pipe, which its parent waits to see closed.
+static struct WorkerVfork *running_vforks;
 
 static WorkerVfork *vfork_child(KernelProcess *process) { return (WorkerVfork *)kernel_vfork_child(process); }
 
@@ -1144,6 +1153,11 @@ static _Noreturn void exit_thread(LinuxGuestThread *thread, int status) {
 
 // Gives back what a vfork child's process holds.
 static void release_vfork_child(WorkerVfork *child) {
+    for (WorkerVfork **link = &running_vforks; *link; link = &(*link)->next_running)
+        if (*link == child) {
+            *link = child->next_running;
+            break;
+        }
     if (kernel_vfork_release(&child->child)) free(child); // else a signalfd still names it
 }
 
@@ -1162,6 +1176,9 @@ static int64_t start_vfork(KernelTask *task, const KernelCloneArgs *request) {
         free(child);
         return error;
     }
+    child->thread = gettid();
+    child->next_running = running_vforks;
+    running_vforks = child;
     if (request->flags & KERNEL_CLONE_SETTLS) thread->guest_fs = request->tls;
     thread->clear_child_tid = request->flags & KERNEL_CLONE_CHILD_CLEARTID ?
         (uint32_t *)(uintptr_t)request->child_tid : NULL;
@@ -1217,6 +1234,18 @@ static void release_vfork_chain(void *saved, KernelVforkChild *child) {
 static void become_child_process(KernelTask *task, int32_t pid) {
     kernel_locks_after_fork(task);
     guest_vdso_clock_forked();
+    // The vfork children of the other threads are not in this process: their descriptors go.
+    // This thread's own (the chain it runs) become this process (kernel_vfork_become).
+    pid_t parent_thread = (pid_t)task_thread(task)->guest.tid;
+    for (WorkerVfork **link = &running_vforks; *link;) {
+        WorkerVfork *other = *link;
+        if (other->thread == parent_thread) {
+            link = &other->next_running;
+            continue;
+        }
+        *link = other->next_running;
+        guest_fd_table_close_all(&other->child.files);
+    }
     task_thread(task)->guest.tid = (uint32_t)gettid();
     worker.live_threads = 1;
     KernelVforkChild *child = kernel_vfork_child(task->process);
