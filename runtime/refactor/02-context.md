@@ -58,7 +58,7 @@
 
 ## 目标结构
 
-新增 `core/task.h`：
+新增 `core/task/task.h`：
 
 ```c
 typedef struct { uint64_t handler, flags, restorer, mask; } LinuxSigAction;  // 从 macos/darwin_guest.h:9 移来
@@ -118,7 +118,7 @@ typedef struct KernelTask {
 - **线程计数和 tid 分配**留在各执行后端，阶段 4d 收回线程创建时再处理。
 - `DarwinThread` 的首个成员必须是 `AArch64ThreadState`（`fixed_native.c:51` 的注释），所以 `KernelTask` 作为 `DarwinThread` 的一个成员嵌入，不能放在最前面。
 
-**进展。** 2.1 和 2.6 已完成：`core/task.h` 定义 `KernelProcess` 和 `KernelTask`，`linux_*_syscall` 和 `GuestHost.operation` 收 `KernelTask *`，各 worker 在自己的线程对象里内嵌 `KernelTask`。与上面的目标结构不同的两点：`KernelProcess.memory` 是指针，映射归宿主的地址空间对象所有（`linux/memory.h` 等），它同时改映射和区域表；成员随用到它们的 syscall 收回时加入，不预先放空字段。2.3 的掩码合并随 4b 完成。
+**进展。** 2.1 和 2.6 已完成：`core/task/task.h` 定义 `KernelProcess` 和 `KernelTask`，`linux_*_syscall` 和 `GuestHost.operation` 收 `KernelTask *`，各 worker 在自己的线程对象里内嵌 `KernelTask`。与上面的目标结构不同的两点：`KernelProcess.memory` 是指针，映射归宿主的地址空间对象所有（`linux/memory.h` 等），它同时改映射和区域表；成员随用到它们的 syscall 收回时加入，不预先放空字段。2.3 的掩码合并随 4b 完成。
 
 ## 步骤
 
@@ -126,8 +126,8 @@ typedef struct KernelTask {
 
 ### 2.1 新增类型
 
-- 新增 `core/task.h`，内容如上。
-- `LinuxSigAction` 的定义从 `macos/darwin_guest.h:9` 移到 `core/task.h`，`darwin_guest.h` 改为包含它。
+- 新增 `core/task/task.h`，内容如上。
+- `LinuxSigAction` 的定义从 `macos/darwin_guest.h:9` 移到 `core/task/task.h`，`darwin_guest.h` 改为包含它。
 - 新增 `core/host.h`，定义 [ARCHITECTURE.md](ARCHITECTURE.md) 里的 `Host` 和它的各张子表。子表此时大多是空结构，成员在用到它们的阶段加入。原来的 `core/host_hal.h` 没有调用方，已经删除；`Host` 的成员（时钟、随机数、睡眠、pid）在用到它们的阶段从各宿主的现有代码（`windows/win_hal.c`、`darwin_guest.c`）加入。
 - 这一步不使用新类型，只确保三个目标都能编译。
 
@@ -217,7 +217,7 @@ GuestSyscallResult linux_x86_64_syscall(KernelTask *task, const GuestHost *host,
 
 **做什么。**
 
-1. `core/task.h` 增加：
+1. `core/task/task.h` 增加：
 
 ```c
 typedef enum {

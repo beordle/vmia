@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_CORE_NET_EGRESS_H
 
 // Where the guest's network traffic goes (refactor/10-network.md). There is no network stack of
-// the guest's own: a guest AF_INET or AF_INET6 socket is a host socket (core/socket.c), and the
+// the guest's own: a guest AF_INET or AF_INET6 socket is a host socket (core/net/socket.c), and the
 // instance's egress handler is asked at the system calls that pick a destination: connect of a
 // TCP socket, and sendto, sendmsg and connect of a UDP socket. For each destination it answers
 // direct (the plain host socket, as without a handler), through a proxy (a SOCKS5 server,
@@ -10,11 +10,11 @@
 // also sees every DNS query on its way to a name server first (dns_query), which the configured
 // handler gives its DNS strategies (core/net/dns.h).
 //
-// The handler belongs to the instance (core/instance.h, Instance.egress): every process of an
+// The handler belongs to the instance (core/instance/instance.h, Instance.egress): every process of an
 // instance sees the same one, and the launcher configures it. What it holds (a proxy's
 // credentials) never reaches the guest: it is not in the guest's environment, files or memory.
 //
-// Pure: no host calls. The host socket calls stay in core/socket.c.
+// Pure: no host calls. The host socket calls stay in core/net/socket.c.
 
 #include "identity.h"
 
@@ -108,7 +108,7 @@ struct KernelEgress {
                   KernelEgressRoute *route);
     // The DNS hook: every query the guest sends to port 53 comes here first, before it is routed:
     // each UDP datagram (also one to a loopback name server), and each message of a TCP connection
-    // to a name server outside, which the socket frames (core/socket.c). Returns a
+    // to a name server outside, which the socket frames (core/net/socket.c). Returns a
     // KernelEgressDnsVerdict, or a negative Linux errno that the send fails with. NULL: no DNS
     // interception, and port 53 is routed like any other.
     int (*dns_query)(const KernelEgress *egress, const uint8_t *query, size_t size, KernelEgressDns *dns);

@@ -1,13 +1,13 @@
 // A Windows directory mounted as the guest's root file system (host/win32/dir_fs.c) and the open
 // files it makes (host/win32/host_file.c), driven through core's file system calls
-// (core/sys_file.h) as a guest would. Runs on Windows, or under Wine (tests/windows/run.sh).
+// (core/fd/sys_file.h) as a guest would. Runs on Windows, or under Wine (tests/windows/run.sh).
 
 #include "../core/check.h"
 #include "abi_wire.h"
 #include "errno_map.h"
-#include "file_lock.h"
-#include "sys_file.h"
-#include "sys_signal.h"
+#include "core/fd/file_lock.h"
+#include "core/fd/sys_file.h"
+#include "core/task/sys_signal.h"
 #include "host/win32/dir_fs.h"
 #include "host/win32/host_file.h"
 #include "host/win32/host_pipe.h"

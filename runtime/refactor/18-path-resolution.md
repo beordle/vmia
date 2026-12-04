@@ -18,7 +18,7 @@
 
 实现了 `lookup` 的：`host/posix/dir_fs.c`、`windows/dir_fs.c`、`core/fs/indexfs.c`（rootfs 镜像和声明为不可变的 host 目录，第 9 节）、`core/fs/tmpfs.c`、`core/fs/overlayfs.c`（第 4 节之后的“overlay”）。
 
-## 2. 目录项缓存（`core/dcache.h`、`core/dcache.c`）
+## 2. 目录项缓存（`core/fs/dcache.h`、`core/fs/dcache.c`）
 
 - 键：（文件系统指针，父目录的 `KernelNodeId`，名字）。按目录身份而不是路径做键：从不同 cwd 走到同一目录共用条目；目录改名后它下面的条目仍然正确。
 - 值：lookup 的 stat、链接目标（读过一次后）、目录的节点。负条目表示名字不存在。

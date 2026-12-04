@@ -3,10 +3,10 @@
 
 // AF_UNIX sockets as the guest sees them (refactor/14-unix-sockets.md): open files over the
 // instance's endpoints (core/net/unix.h), the socket calls with their guest memory, control
-// messages (SCM_RIGHTS, SCM_CREDENTIALS), blocking, poll and epoll, SIGPIPE. core/socket.c sends
+// messages (SCM_RIGHTS, SCM_CREDENTIALS), blocking, poll and epoll, SIGPIPE. core/net/socket.c sends
 // every AF_UNIX call here when the process has an instance's AF_UNIX sockets (Instance.unix_sockets).
 
-#include "../fd_table.h"
+#include "core/fd/fd_table.h"
 #include "unix.h"
 
 struct GuestSockets;

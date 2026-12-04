@@ -3,7 +3,7 @@
 #include "broker.h"
 #include "host_process.h"
 #include "syscall_filter.h"
-#include "../../core/broker.h"
+#include "core/instance/broker.h"
 #include "../../core/errno_map.h"
 #include "../posix/ipc.h"
 
@@ -101,14 +101,13 @@ void linux_broker_watch(void) {
 }
 
 // One request with at most one descriptor each way: 0, or a negative Linux errno.
-static int call(unsigned operation, int64_t handle, uint64_t reserved, int send, int64_t *value, int *file) {
+static int call(unsigned operation, int64_t handle, uint64_t reserved, int send_fd, int64_t *value, int *file) {
     KernelBrokerRequest request = kernel_broker_request(operation, getpid(), handle);
     request.reserved = reserved;
     KernelBrokerReply reply;
-    int argument = (int)handle;
     *file = -1;
     if (channel < 0 ||
-        ipc_call_fds(channel, &request, sizeof(request), &argument, send ? 1 : 0, &reply, sizeof(reply), file))
+        ipc_call_fds(channel, &request, sizeof(request), &send_fd, send_fd >= 0 ? 1 : 0, &reply, sizeof(reply), file))
         return -LINUX_EIO;
     if (reply.error && *file >= 0) {
         close(*file);
@@ -122,7 +121,7 @@ static int call(unsigned operation, int64_t handle, uint64_t reserved, int send,
 int linux_broker_hold(Instance *instance, int64_t handle, int64_t *id) {
     (void)instance;
     int file;
-    int error = call(KERNEL_BROKER_HOLD, handle, 0, 1, id, &file);
+    int error = call(KERNEL_BROKER_HOLD, handle, 0, (int)handle, id, &file);
     if (file >= 0) close(file);
     return error;
 }
@@ -130,7 +129,7 @@ int linux_broker_hold(Instance *instance, int64_t handle, int64_t *id) {
 int linux_broker_fetch(Instance *instance, int64_t id, int release, int64_t *out) {
     (void)instance;
     int file;
-    int error = call(KERNEL_BROKER_FETCH, id, release ? KERNEL_BROKER_FETCH_RELEASE : 0, 0, NULL, &file);
+    int error = call(KERNEL_BROKER_FETCH, id, release ? KERNEL_BROKER_FETCH_RELEASE : 0, -1, NULL, &file);
     if (!error && file < 0) error = -LINUX_EIO;
     *out = error ? -1 : file;
     return error;
@@ -139,9 +138,24 @@ int linux_broker_fetch(Instance *instance, int64_t id, int release, int64_t *out
 int linux_broker_release(Instance *instance, int64_t id) {
     (void)instance;
     int file;
-    int error = call(KERNEL_BROKER_RELEASE, id, 0, 0, NULL, &file);
+    int error = call(KERNEL_BROKER_RELEASE, id, 0, -1, NULL, &file);
     if (file >= 0) close(file);
     return error;
+}
+
+int linux_broker_pin_socket(Instance *instance, KernelObjectId description, uintptr_t socket) {
+    (void)instance;
+    int file;
+    int error = call(KERNEL_BROKER_PIN_SOCKET, kernel_broker_socket_key(description), 0, (int)socket, NULL, &file);
+    if (file >= 0) close(file);
+    return error;
+}
+
+void linux_broker_reap_sockets(Instance *instance) {
+    (void)instance;
+    int file;
+    call(KERNEL_BROKER_REAP_SOCKETS, 0, 0, -1, NULL, &file);
+    if (file >= 0) close(file);
 }
 
 int linux_broker_import(Instance *instance, int32_t from, int64_t handle, int64_t *out) {
@@ -169,6 +183,7 @@ static struct {
     KernelLocalInstance instance; // the shared memory, which the broker reports deaths into
     pid_t first;                  // guest pid 1's host process
     KernelBrokerHolds holds;      // HOLD's descriptors
+    KernelBrokerSockets sockets;
 } broker;
 
 // A member is a descendant: the broker is every member's nearest subreaper, so a member's parent
@@ -269,6 +284,12 @@ static int release_own(Instance *instance, int64_t id) {
     return kernel_broker_hold_release(&broker.holds, &broker_host, NULL, id);
 }
 
+static void drop_socket(uintptr_t socket) { close((int)socket); }
+
+static void reap_sockets(Instance *instance) {
+    kernel_broker_socket_reap(&broker.sockets, instance->objects, drop_socket);
+}
+
 // One request from the channel: answered on the reply socket that came with it.
 static void serve_request(void) {
     unsigned char message[2 * sizeof(KernelBrokerRequest)];
@@ -278,9 +299,28 @@ static void serve_request(void) {
     ssize_t size = ipc_receive_from(channel, message, sizeof(message), fds, 2, &count, MSG_DONTWAIT, &sender);
     if (size < 0 || !count) return;
     KernelBrokerReply reply;
-    int64_t handle;
-    kernel_broker_serve(&broker_host, NULL, &broker.holds, sender, message, (size_t)size, count > 1 ? fds[1] : -1,
-                        &reply, &handle);
+    int64_t handle = -1;
+    KernelBrokerRequest request;
+    int sockets = kernel_broker_socket_request(message, (size_t)size, sender, &request);
+    if (sockets) {
+        int error = sockets < 0 ? sockets : member(NULL, sender);
+        if (!error && size != sizeof(request)) error = -LINUX_EINVAL;
+        if (!error && request.operation == KERNEL_BROKER_PIN_SOCKET) {
+            int32_t pid = kernel_ptable_pid_of_host(&broker.instance.processes, sender);
+            error = count != 2 ? -LINUX_EBADF : kernel_broker_socket_pin(
+                &broker.sockets, &broker.instance.objects, request.handle, pid, KERNEL_BROKER_SOCKET_CONTROL,
+                (uintptr_t)fds[1], drop_socket);
+            if (!error) count = 1; // the pin owns the received descriptor
+        } else if (!error && request.operation == KERNEL_BROKER_REAP_SOCKETS) {
+            reap_sockets(&broker.instance.instance);
+        } else if (!error) {
+            error = -LINUX_EOPNOTSUPP;
+        }
+        reply = (KernelBrokerReply){.error = error, .handle = -1};
+    } else {
+        kernel_broker_serve(&broker_host, NULL, &broker.holds, sender, message, (size_t)size, count > 1 ? fds[1] : -1,
+                            &reply, &handle);
+    }
     if (count > 1) close(fds[1]);
     if (handle >= 0) reply.handle = -1; // the descriptor itself travels with the reply
     int fd = (int)handle;
@@ -414,6 +454,7 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
         fail("cannot make the process table");
     }
     broker.instance.instance.release_handle = release_own;
+    broker.instance.instance.reap_sockets = reap_sockets;
     // Every held descriptor is open here: as many as the host lets the broker have.
     struct rlimit files;
     if (!getrlimit(RLIMIT_NOFILE, &files) && files.rlim_cur < files.rlim_max) {

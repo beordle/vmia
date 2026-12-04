@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_WINDOWS_DIR_FS_H
 #define ELF_RUNTIME_WINDOWS_DIR_FS_H
 
-// A Windows directory as a guest file system (KernelFsOps, core/fs.h): a host directory mounted
+// A Windows directory as a guest file system (KernelFsOps, core/fs/fs.h): a host directory mounted
 // into the guest (ELFRUN_MOUNT), or its root file system. What host/posix/dir_fs.h is on a POSIX
 // host.
 //
@@ -9,7 +9,7 @@
 // neither MAX_PATH nor the host's current directory matters, and every component is opened
 // without following reparse points (FILE_OPEN_REPARSE_POINT): the guest cannot leave the
 // directory through a host link. core/ resolves "." and ".." before a path gets here. Names are
-// stored with core/namecodec.h, so case-sensitive Linux names, and names Windows forbids, survive
+// stored with core/fs/namecodec.h, so case-sensitive Linux names, and names Windows forbids, survive
 // on NTFS.
 //
 // Files opened here are Windows files (host/win32/host_file.h) owned by the DirFs. A directory node
@@ -18,13 +18,13 @@
 // Not yet: symbolic links (symlink is EPERM, readlink EINVAL), mknod, and ownership: every file
 // belongs to the guest's default user.
 
-#include "../../core/fs.h"
-#include "../../core/waiter.h"
+#include "core/fs/fs.h"
+#include "core/event/waiter.h"
 
 typedef struct {
     void *root; // HANDLE of the directory
     const KernelBlockHooks *block;
-    // What the directory entry cache keeps of its names (KernelFsCachePolicy, core/dcache.h).
+    // What the directory entry cache keeps of its names (KernelFsCachePolicy, core/fs/dcache.h).
     // KERNEL_FS_CACHE_NONE unless the worker chooses KERNEL_FS_CACHE_REVALIDATE (an entry is checked
     // by its file id and change time, fs_revalidate): the cache keeps up to 256 directory handles
     // open, and a directory below which a handle is open may refuse to be renamed on NTFS, which

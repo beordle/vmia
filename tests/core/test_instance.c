@@ -1,10 +1,10 @@
-// The instance in memory its processes map (core/instance.h, core/instance_local.c): its process
+// The instance in memory its processes map (core/instance/instance.h, core/instance/instance_local.c): its process
 // table (tests/core/test_process_table.c has the table's own rules), its loopback network, the
 // fake-ip table across processes, and its AF_UNIX sockets.
 
 #include "check.h"
 #include "errno_map.h"
-#include "instance.h"
+#include "core/instance/instance.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -14,7 +14,7 @@
 
 static KernelInstanceShared shared;
 
-// A new instance over `shared`, zeroed first as the host gives fresh memory (core/instance.h,
+// A new instance over `shared`, zeroed first as the host gives fresh memory (core/instance/instance.h,
 // "Zeroed is empty").
 static int new_instance(KernelLocalInstance *local) {
     memset(&shared, 0, sizeof(shared));

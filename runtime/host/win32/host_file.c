@@ -6,11 +6,12 @@
 #include "nt.h"
 #include "threads.h"
 #include "../../core/errno_map.h"
-#include "../../core/exec_record.h"
-#include "../../core/fd_events.h"
+#include "core/instance/instance.h"
+#include "core/task/exec_record.h"
+#include "core/fd/fd_events.h"
 #include "../../core/fs/kernfs.h"
 #include "../../core/fs/listing.h"
-#include "../../core/snapshot.h"
+#include "core/snapshot/snapshot.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -38,6 +39,10 @@ typedef struct {
     const void *owner;
     const KernelBlockHooks *block;
     volatile LONG flags; // the open flags, KOPEN_*
+    _Atomic(KernelDescriptionStatus *) shared_status;
+    Instance *status_instance;
+    KernelObjectId status_id;
+    KernelHostReadySource readiness;
     unsigned properties; // WINDOWS_FILE_*
     DWORD type;          // FILE_TYPE_DISK, FILE_TYPE_PIPE or FILE_TYPE_CHAR
     // A directory's listing (core/fs/listing.h), whose source reads the host a batch at a time.
@@ -57,7 +62,45 @@ typedef struct {
     uint64_t pipe;          // the host pipe it is an end of (windows_file_set_pipe), or 0
 } WindowsFile;
 
-static int flags_of(WindowsFile *file) { return InterlockedCompareExchange(&file->flags, 0, 0); }
+static int flags_of(WindowsFile *file) {
+    KernelDescriptionStatus *status = atomic_load(&file->shared_status);
+    return status ? (int)atomic_load(&status->flags) : InterlockedCompareExchange(&file->flags, 0, 0);
+}
+
+// The shared record is published after its owner and ID. Each process has one wrapper for the
+// inherited description, including all its dup'd descriptors.
+static void bind_status(WindowsFile *file, Instance *instance, KernelObjectId id,
+                        KernelDescriptionStatus *status) {
+    file->status_instance = instance;
+    file->status_id = id;
+    atomic_store(&file->shared_status, status);
+    if (file->type == FILE_TYPE_PIPE) {
+        unsigned kind = (flags_of(file) & KOPEN_ACCMODE) == KOPEN_WRONLY ?
+                        KERNEL_HOST_READY_PIPE_WRITER : KERNEL_HOST_READY_FILE;
+        kernel_host_ready_register(instance, &file->readiness, id, (uintptr_t)file->handle, kind);
+    }
+}
+
+static int promote_status(WindowsFile *file) {
+    if (atomic_load(&file->shared_status)) return 0;
+    KernelTask *task = kernel_current;
+    Instance *instance = task && task->process ? task->process->instance : NULL;
+    KernelObjects *objects = instance ? instance->objects : NULL;
+    if (!objects) return 0;
+    KernelObjectId id;
+    KernelDescriptionStatus *status;
+    int error = kernel_description_status_create(objects, (uint32_t)flags_of(file), &id, &status);
+    if (!error) bind_status(file, instance, id, status);
+    return error;
+}
+
+static int file_fork_prepare(void *object, int32_t child, int undo) {
+    WindowsFile *file = object;
+    int error = undo ? 0 : promote_status(file);
+    if (!error && file->status_instance)
+        error = kernel_object_hold(file->status_instance->objects, file->status_id, child, undo);
+    return error;
+}
 
 static int readable(int flags) { return !(flags & KOPEN_PATH) && (flags & KOPEN_ACCMODE) != KOPEN_WRONLY; }
 static int writable(int flags) { return !(flags & KOPEN_PATH) && (flags & KOPEN_ACCMODE) != KOPEN_RDONLY; }
@@ -164,12 +207,18 @@ static int64_t transfer(WindowsFile *file, void *buffer, size_t size, int writin
 
 static int64_t file_read(void *object, void *buffer, size_t length, unsigned open_flags) {
     (void)open_flags;
-    return transfer(object, buffer, length, 0);
+    WindowsFile *file = object;
+    int64_t result = transfer(file, buffer, length, 0);
+    if (result > 0) kernel_host_ready_refresh(&file->readiness);
+    return result;
 }
 
 static int64_t file_write(void *object, const void *buffer, size_t length, unsigned open_flags) {
     (void)open_flags;
-    return transfer(object, (void *)buffer, length, 1);
+    WindowsFile *file = object;
+    int64_t result = transfer(file, (void *)buffer, length, 1);
+    if (result > 0) kernel_host_ready_refresh(&file->readiness);
+    return result;
 }
 
 // pread and pwrite. On a synchronous handle a transfer at an offset moves the file pointer as
@@ -375,17 +424,20 @@ static int64_t file_ioctl(void *object, uint32_t request, void *argument) {
     return 0;
 }
 
-static uint32_t file_poll_mask(void *object) {
-    WindowsFile *file = object;
-    if (file->type != FILE_TYPE_PIPE) return GUEST_EVENT_IN | GUEST_EVENT_OUT;
-    int writer = (flags_of(file) & KOPEN_ACCMODE) == KOPEN_WRONLY;
+uint32_t windows_pipe_ready(void *handle, int writer) {
     DWORD available = 0;
-    if (PeekNamedPipe(file->handle, NULL, 0, NULL, &available, NULL))
+    if (PeekNamedPipe(handle, NULL, 0, NULL, &available, NULL))
         return writer ? GUEST_EVENT_OUT : available ? GUEST_EVENT_IN : 0;
     DWORD error = GetLastError();
     if (error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED) return writer ? GUEST_EVENT_ERR : GUEST_EVENT_HUP;
     // A write end usually lacks the read access peeking needs.
     return writer || error == ERROR_ACCESS_DENIED ? GUEST_EVENT_OUT : GUEST_EVENT_ERR;
+}
+
+static uint32_t file_poll_mask(void *object) {
+    WindowsFile *file = object;
+    if (file->type != FILE_TYPE_PIPE) return GUEST_EVENT_IN | GUEST_EVENT_OUT;
+    return windows_pipe_ready(file->handle, (flags_of(file) & KOPEN_ACCMODE) == KOPEN_WRONLY);
 }
 
 // An overlapped pipe is nonblocking by how its transfers wait; another pipe's write end by the
@@ -406,10 +458,16 @@ static int file_get_flags(void *object) { return flags_of(object); }
 static int file_set_flags(void *object, unsigned open_flags) {
     WindowsFile *file = object;
     enum { CHANGEABLE = KOPEN_APPEND | KOPEN_NONBLOCK };
+    KernelDescriptionStatus *status = atomic_load(&file->shared_status);
+    if (status) kernel_ptable_lock_word(file->status_instance->processes, &status->lock);
     int before = flags_of(file);
     int after = (before & ~CHANGEABLE) | (int)(open_flags & CHANGEABLE);
     int error = set_wait_mode(file, before, after);
-    if (!error) InterlockedExchange(&file->flags, after);
+    if (!error) {
+        if (status) atomic_store(&status->flags, (uint32_t)after);
+        else InterlockedExchange(&file->flags, after);
+    }
+    if (status) kernel_ptable_unlock_word(&status->lock);
     return error;
 }
 
@@ -417,6 +475,29 @@ static int file_set_flags(void *object, unsigned open_flags) {
 //
 // A disk file's locks hold between all the processes that use the file (file_locks.h); other
 // files leave their locks to core/, which keeps them for the process (-LINUX_ENOSYS).
+
+static int file_lock_description(void *object, KernelObjectId *id) {
+    WindowsFile *file = object;
+    if (file->type != FILE_TYPE_DISK) return 0;
+    if (flags_of(file) & KOPEN_PATH) return -LINUX_EBADF;
+    if (!id) return 1;
+    int error = promote_status(file);
+    if (error) return error;
+    if (!kernel_object_valid(file->status_id)) return 0;
+    *id = file->status_id;
+    return 1;
+}
+
+static int file_poll_description(void *object, int create, KernelObjectId *id) {
+    WindowsFile *file = object;
+    if (file->type != FILE_TYPE_PIPE) return 0;
+    if (create) {
+        int error = promote_status(file);
+        if (error) return error;
+    }
+    *id = file->status_id;
+    return kernel_object_valid(*id);
+}
 
 static int file_flock(void *object, int operation) {
     WindowsFile *file = object;
@@ -456,10 +537,16 @@ static int file_lock(void *object, int command, void *argument) {
 
 static void file_close(void *object) {
     WindowsFile *file = object;
+    Instance *poll_instance = kernel_host_ready_unregister(&file->readiness);
     windows_file_locks_close(&file->locks);
     CloseHandle(file->handle);
     kernel_listing_release(&file->listing);
     free(file->batch);
+    if (file->status_instance) {
+        kernel_object_put(file->status_instance->objects, file->status_id);
+        kernel_shared_epoll_host_closed(poll_instance, file->status_id);
+        kernel_instance_file_locks_reap(file->status_instance, 0);
+    }
     free(file);
 }
 
@@ -467,7 +554,7 @@ static int file_describe(void *obj, char *out, size_t cap) {
     return kernel_file_inode_name(file_stat, obj, out, cap);
 }
 
-// ---- Snapshots (core/snapshot.h) ----------------------------------------------------------------
+// ---- Snapshots (core/snapshot/snapshot.h) ----------------------------------------------------------------
 
 static int file_snapshot(void *obj, SnapshotWriter *out) {
     WindowsFile *file = obj;
@@ -521,6 +608,7 @@ const KernelSnapshotFileKind windows_file_snapshot_kinds[2] = {
 
 const KernelFileOps windows_file_ops = {
     .scope = KSCOPE_DESCRIPTION,
+    .fork_prepare = file_fork_prepare,
     .snapshot = file_snapshot,
     .read = file_read,
     .write = file_write,
@@ -542,6 +630,8 @@ const KernelFileOps windows_file_ops = {
     .describe = file_describe,
     .flock = file_flock,
     .lock = file_lock,
+    .lock_description = file_lock_description,
+    .poll_description = file_poll_description,
     .close = file_close,
 };
 
@@ -564,6 +654,7 @@ int windows_file_open(void *handle, uint64_t kflags, unsigned properties, const 
     int flags = (int)(kflags & kept) | (directory ? KOPEN_DIRECTORY : 0);
     *file = (WindowsFile){.handle = handle, .owner = owner, .block = block, .flags = flags,
                           .properties = properties, .type = type, .restart = 1};
+    atomic_init(&file->shared_status, NULL);
     int error = set_wait_mode(file, flags & ~KOPEN_NONBLOCK, flags);
     if (error) {
         file_close(file);
@@ -618,22 +709,47 @@ int windows_file_adopt(const WindowsFileRecord *record, const KernelBlockHooks *
     return error;
 }
 
-static int handoff_put(const KernelFiles *files, const GuestFdResource *resource, int64_t *handle, SnapshotWriter *out) {
+static int handoff_put(const KernelFiles *files, const GuestFdResource *resource, int share_description,
+                       int64_t *handle, SnapshotWriter *out) {
     (void)files;
+    if (resource->ops != &windows_file_ops) return 0;
+    WindowsFile *file = resource->metadata;
+    // vfork+exec writes its handoff before reserving the child's hold. Publish the description ID
+    // for the stream here, then file_fork_prepare reserves the hold before starting the child.
+    if (share_description) {
+        int error = promote_status(file);
+        if (error) return error;
+    }
     WindowsFileRecord record;
     int inherited = windows_file_inherit(resource, &record);
     if (inherited <= 0) return inherited;
+    if (share_description) record.status = file->status_id;
     *handle = (int64_t)record.handle;
     snapshot_put_bytes(out, &record, sizeof(record)); // read by the same build
     return 1;
 }
 
-static int handoff_get(KernelFiles *files, int64_t handle, SnapshotReader *in, GuestFdResource *out) {
+static int handoff_get(KernelFiles *files, Instance *instance, int64_t handle, SnapshotReader *in,
+                       GuestFdResource *out) {
     WindowsFileRecord record;
     snapshot_get_bytes(in, &record, sizeof(record));
     if (in->error) return in->error;
     record.handle = (uint64_t)handle;
-    return windows_file_adopt(&record, files->block, out);
+    if (!kernel_object_valid(record.status)) return windows_file_adopt(&record, files->block, out);
+    KernelObjects *objects = instance ? instance->objects : NULL;
+    KernelDescriptionStatus *status = kernel_description_status(objects, record.status);
+    if (!status) {
+        CloseHandle((HANDLE)(uintptr_t)record.handle);
+        return -LINUX_ESTALE;
+    }
+    // A parent may change the flags while the child starts. Use the live flags when opening its
+    // wrapper, including for a pipe handle whose wait mode Windows configures from those flags.
+    kernel_ptable_lock_word(objects->processes, &status->lock);
+    record.flags = atomic_load(&status->flags);
+    int error = windows_file_adopt(&record, files->block, out);
+    if (!error) bind_status(out->metadata, instance, record.status, status);
+    kernel_ptable_unlock_word(&status->lock);
+    return error;
 }
 
 static void handoff_drop(int64_t handle) { CloseHandle((HANDLE)(uintptr_t)handle); }

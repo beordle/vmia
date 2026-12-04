@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_WINDOWS_SNAPSHOT_H
 #define ELF_RUNTIME_WINDOWS_SNAPSHOT_H
 
-// Snapshots on Windows (core/snapshot.h, refactor/11-snapshot.md): what both Windows workers, the
+// Snapshots on Windows (core/snapshot/snapshot.h, refactor/11-snapshot.md): what both Windows workers, the
 // x64 shadow worker (worker/win32_x86_64.c) and the ARM64 worker (worker/win32_aarch64.c), do alike.
 // Taking one goes through the control channel (host/win32/control.h): the channel's thread freezes
 // the process (kernel_snapshot_take) and the snapshot goes back to the client through the pipe.
@@ -15,8 +15,8 @@
 
 #include "image.h"
 #include "../../abi/isa_policy.h"
-#include "../../core/program.h"
-#include "../../core/snapshot.h"
+#include "core/task/program.h"
+#include "core/snapshot/snapshot.h"
 
 struct KernelProcFs;
 

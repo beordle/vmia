@@ -1,0 +1,104 @@
+#ifndef ELF_RUNTIME_CORE_OWNER_H
+#define ELF_RUNTIME_CORE_OWNER_H
+
+// The owner of a host file (refactor/15-credentials.md, section 4): a guest file's owner, group
+// and the mode bits its host cannot hold, kept in an extended attribute of the host file. This is
+// the one codec every host uses; a host only reads, writes and removes the attribute's bytes:
+// user.vmia.owner on Linux and macOS (host/posix/host_file.h, host_owner_*), the NTFS extended
+// attribute VMIA.OWNER on Windows (host/win32/nt.h).
+//
+//   0  uint8   version (1)
+//   1  uint8   flags: KERNEL_OWNER_FULL_MODE when `mode` holds every permission bit (07777);
+//              otherwise only 07000, the host file holds 0777
+//   2  uint16  0
+//   4  uint32  uid
+//   8  uint32  gid
+//   12 uint32  mode bits
+//
+// little-endian. A file without the attribute, or with one this code does not read, belongs to
+// the instance's standard user (core/task/cred.h, kernel_identity).
+
+#include "core/types.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define KERNEL_OWNER_XATTR "user.vmia.owner" // Linux and macOS
+#define KERNEL_OWNER_EA "VMIA.OWNER"         // Windows (EA names are upper case)
+
+enum {
+    KERNEL_OWNER_SIZE = 16,
+    KERNEL_OWNER_VERSION = 1,
+    KERNEL_OWNER_FULL_MODE = 1,
+    KERNEL_OWNER_SPECIAL_BITS = 07000, // set-user-ID, set-group-ID, sticky
+};
+
+typedef struct {
+    uint32_t uid, gid;
+    uint32_t mode;  // 07000, or 07777 with KERNEL_OWNER_FULL_MODE
+    uint32_t flags; // KERNEL_OWNER_FULL_MODE
+} KernelOwner;
+
+void kernel_owner_encode(const KernelOwner *owner, unsigned char out[KERNEL_OWNER_SIZE]);
+// 0, or -LINUX_EINVAL for bytes that are not an owner this code reads.
+int kernel_owner_decode(const void *bytes, size_t size, KernelOwner *out);
+
+// The guest's view of a host file: `status` is what the host reports (its mode, type included,
+// and any owner); `owner` the file's attribute, or NULL when it has none. Sets the owner, group
+// and permission bits.
+void kernel_owner_apply(KernelStat *status, const KernelOwner *owner);
+
+// The attribute a host file needs for the guest owner `uid`, group `gid` and permission bits `mode`
+// (07777): returns 1 with *out, or 0 when the file needs none (the standard user and group,
+// without special bits, on a host that keeps the permission bits). `full_mode` for a host that
+// keeps no mode (Windows).
+int kernel_owner_record(uint32_t uid, uint32_t gid, uint32_t mode, int full_mode, KernelOwner *out);
+
+// ---- The owner cache ----------------------------------------------------------------------------
+//
+// Reading a file's owner record costs a host call after every stat (getxattr on Linux and macOS,
+// NtQueryEaFile on Windows), and almost no file has one. The cache remembers, by the host's file
+// identity (KernelStat dev and ino: st_dev and st_ino, or the volume serial number and FileId),
+// whether the file has a record and what it holds, valid while the file's change time (ctime,
+// ChangeTime: to the nanosecond, or the 100 ns tick) is the one it had when the record was read.
+// Every host moves the change time when the record is written (setxattr, NtSetEaFile) and when
+// the mode or owner changes, whoever writes it: another process of the instance, our own chown,
+// or a writer outside the instance. So a stat that gives the same change time as the cached one
+// needs no read, and any other change time reads the record again.
+//
+// The racy-clean rule (as git's index treats a file modified in the second it was indexed): a
+// change time is a tick of a clock coarser than a host call (Linux's coarse clock, one jiffy;
+// Windows' system time tick), so a write right after the read may leave the same change time. A
+// record is trusted only when the change time was at least KERNEL_OWNER_RACY_NS older than the
+// host's realtime clock when the read began; a younger one is read again each time, until a read
+// happens late enough. This assumes the file system's change times come from the host's clock (a
+// network file system whose server clock lags by more than that could defeat it).
+//
+// The cache is host state of the process (a host fork copies it, a snapshot saves none of it).
+// The instance's dcache journal (core/fs/dcache.h) also drops a file's entry when another process
+// reports a change of it (an INODE event), and everything at a FLUSH; that is a second line, not
+// what correctness rests on.
+
+enum { KERNEL_OWNER_RACY_NS = 50 * 1000 * 1000 };
+
+// Reads the owner record of the file the host stat came from: 1 with *out, 0 when it has none,
+// or a negative Linux errno (nothing is cached then).
+typedef int (*KernelOwnerReader)(void *context, KernelOwner *out);
+
+// Applies the owner of the file `status` describes (what the host's stat said: its identity,
+// change time and mode) to `status`: from the cache when it can, else through `read`, whose
+// answer the cache keeps. A file without a record is left as the host made it. With
+// `change_time_reliable` 0 (a host file system that keeps no change time) the cache is not used.
+void kernel_owner_resolve(KernelStat *status, int change_time_reliable, KernelOwnerReader read, void *context);
+// Forgets what the cache knows of one file, or of every file.
+void kernel_owner_forget(uint64_t dev, uint64_t ino);
+void kernel_owner_forget_all(void);
+// In the child of a host fork: the cache's lock may have been held by a thread it does not have.
+void kernel_owner_forked(void);
+// Hits, misses (reads), and reads of records too young to trust (tests, statistics).
+typedef struct {
+    uint64_t hits, reads, racy;
+} KernelOwnerCacheStats;
+void kernel_owner_cache_stats(KernelOwnerCacheStats *out);
+
+#endif

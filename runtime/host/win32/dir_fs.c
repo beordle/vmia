@@ -217,7 +217,7 @@ static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelSta
     return 0;
 }
 
-// What core/ may keep of the directory's names (core/dcache.h): what the worker set.
+// What core/ may keep of the directory's names (core/fs/dcache.h): what the worker set.
 static int fs_cache_policy(void *opaque) { return ((const WindowsDirFs *)opaque)->cache; }
 
 // For KERNEL_FS_CACHE_REVALIDATE: entry `name` of `dir` is still the file `cached` describes,

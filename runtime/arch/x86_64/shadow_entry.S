@@ -3,7 +3,22 @@
 .intel_syntax noprefix
 .text
 
-// Macro: save guest GPRs and vector state (XSAVEOPT) into X86ThreadState pointed to by rdx.
+// The guest's RFLAGS are already saved in both paths that use this macro.
+.macro x86_save_vector state
+    lea r8, [\state + X86_XSAVE_BUFFER + 63]
+    and r8, -64
+    mov eax, [\state + X86_XSAVE_MASK]
+    mov edx, [\state + X86_XSAVE_MASK + 4]
+    cmp dword ptr [\state + X86_USE_XSAVEOPT], 0
+    jne .Lxsaveopt\@
+    xsave64 [r8]
+    jmp .Lxsave_done\@
+.Lxsaveopt\@:
+    xsaveopt64 [r8]
+.Lxsave_done\@:
+.endm
+
+// Macro: save guest GPRs and vector state into X86ThreadState pointed to by rdx.
 // Assumes:
 //   [rdx + X86_SCRATCH0] holds guest rax
 //   [rdx + X86_SCRATCH1] holds guest rdx
@@ -31,11 +46,7 @@
     mov [rdx + X86_SAVED_R14], r14
     mov [rdx + X86_SAVED_R15], r15
     mov rcx, rdx
-    lea r8, [rcx + X86_XSAVE_BUFFER + 63]
-    and r8, -64
-    mov eax, [rcx + X86_XSAVE_MASK]
-    mov edx, [rcx + X86_XSAVE_MASK + 4]
-    xsaveopt64 [r8]
+    x86_save_vector rcx
     mov rdx, rcx
 .endm
 
@@ -101,11 +112,7 @@ X86_SYM(x86_64_shadow_restore_end):
 .p2align 4
 .globl X86_SYM(x86_64_shadow_interrupt_trampoline)
 X86_SYM(x86_64_shadow_interrupt_trampoline):
-    lea r8, [rbx + X86_XSAVE_BUFFER + 63]
-    and r8, -64
-    mov eax, [rbx + X86_XSAVE_MASK]
-    mov edx, [rbx + X86_XSAVE_MASK + 4]
-    xsaveopt64 [r8]
+    x86_save_vector rbx
 // A safe point with every guest register in the state (rbx), on the dispatch stack.
 L_x86_safe_point:
     mov dword ptr [rbx + X86_RUNNING], 0 // out of translated code
@@ -120,8 +127,10 @@ L_x86_safe_point:
 .p2align 4
 .globl X86_SYM(x86_64_shadow_enter_asm)
 X86_SYM(x86_64_shadow_enter_asm):
+#ifndef __APPLE__
     mov rax, gs:[X86_THREAD_BLOCK_SELF]
     mov [rax + X86_THREAD_BLOCK_STATE], X86_ARG1
+#endif
     mov rbx, X86_ARG1
     mov rax, X86_ARG2
     jmp L_x86_restore_and_go
@@ -213,8 +222,13 @@ X86_SYM(x86_64_shadow_trap_trampoline):
 .p2align 4
 .globl X86_SYM(x86_64_shadow_syscall_trampoline)
 X86_SYM(x86_64_shadow_syscall_trampoline):
+#ifdef __APPLE__
+    mov r11d, dword ptr [rip + X86_SYM(x86_darwin_state_offset)]
+    mov r11, gs:[r11]                   // Darwin pthread TSD
+#else
     mov r11, gs:[X86_THREAD_BLOCK_SELF]
     mov r11, [r11 + X86_THREAD_BLOCK_STATE] // X86ThreadState *state
+#endif
     mov [r11 + X86_SCRATCH0], rax
     mov [r11 + X86_SCRATCH1], rdx
     mov [r11 + X86_SCRATCH2], rsp

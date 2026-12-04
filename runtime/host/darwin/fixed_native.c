@@ -1,11 +1,11 @@
 #include "fixed_native.h"
 #include "../../arch/aarch64/insn_isa.h"
 #include "../../engine/shadow/aarch64.h"
-#include "../../core/exec_hooks.h"
+#include "core/task/exec_hooks.h"
 #include "../../core/errno_map.h"
-#include "../../core/sys_signal.h"
-#include "../../core/sys_task.h"
-#include "../../core/vdso.h"
+#include "core/task/sys_signal.h"
+#include "core/task/sys_task.h"
+#include "core/task/vdso.h"
 #include "darwin_guest.h"
 #include "guest_futex.h"
 #include "jit_publish.h"
@@ -519,7 +519,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         return shadow;
     }
 
-    // The registers as the call found them, for what it changes (core/sys_signal.h).
+    // The registers as the call found them, for what it changes (core/task/sys_signal.h).
     GuestContext regs;
     aarch64_shadow_save_context(&regs, arch_state, next_pc);
     call.regs = &regs;
@@ -665,6 +665,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     if (result.exited) {
         int status = (int)result.value;
         if (call.number == 94) {
+            darwin_guest_on_exit(status);
             report_stats();
             _exit(status);
         }
@@ -672,10 +673,11 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
             darwin_futex_exit_robust_list(engine.memory, state->robust_list_head, (uint32_t)state->thread.tid);
         if (state->clear_tid && writable_tid(engine.memory, state->clear_tid)) {
             publish_tid(engine.memory, state->clear_tid, 0);
-            darwin_futex_wake(state->clear_tid, 1, UINT32_MAX);
+            darwin_futex_wake_word(engine.memory, state->clear_tid, 1);
         }
         darwin_guest_thread_detach(&state->thread);
         if (--engine.threads == 0) {
+            darwin_guest_on_exit(status);
             report_stats();
             _exit(status);
         }

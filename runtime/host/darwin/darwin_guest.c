@@ -1,7 +1,7 @@
 // The macOS worker's guest process (darwin_guest.h): its signals, threads, memory and processes.
 //
-// Its files are on the mount table (core/fs.h), and core/ answers their system calls
-// (core/sys_file.h): the launcher's host directories are proxy file systems (proxy_fs.h), the
+// Its files are on the mount table (core/fd/files.h), and core/ answers their system calls
+// (core/fd/sys_file.h): the launcher's host directories are proxy file systems (proxy_fs.h), the
 // kernel's /proc, /dev and /sys are mounted over them, and the host's files are guest open files
 // (darwin_file.h).
 
@@ -9,24 +9,27 @@
 #include "darwin_file.h"
 #include "fd_events.h"
 #include "guest_futex.h"
+#include "guest_services.h"
 #include "instance_jobs.h"
+#include "instance_shared.h"
 #include "proxy_fs.h"
 #include "unix_message.h"
 #include "../../abi/guest_abi.h"
 #include "../../core/errno_map.h"
-#include "../../core/sys_cred.h"
-#include "../../core/exec_hooks.h"
-#include "../../core/futex.h"
+#include "core/task/sys_cred.h"
+#include "core/task/exec_hooks.h"
+#include "core/event/futex.h"
 #include "../../core/host_sync.h"
-#include "../../core/mm.h"
-#include "../../core/signalfd.h"
-#include "../../core/sys_signal.h"
-#include "../../core/socket.h"
-#include "../../core/sysvipc.h"
+#include "core/mm/mm.h"
+#include "core/task/signalfd.h"
+#include "core/task/sys_signal.h"
+#include "core/net/socket.h"
+#include "core/ipc/sysvipc.h"
 #include "../../core/fs/builtin.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <sys/resource.h>
@@ -69,6 +72,33 @@ static struct {
 } task;
 static GuestSockets sockets;
 static KernelBuiltinMounts vfs;
+static KernelLocalInstance shared_instance;
+
+static int64_t unix_host_handle(const GuestFdResource *resource) {
+    switch (resource->kind) {
+    case GUEST_FILE_SOCKET: return (int64_t)guest_socket_handle(*resource);
+    case GUEST_FILE_NATIVE: case GUEST_FILE_STREAM: case GUEST_FILE_PTY_SLAVE:
+        return (int64_t)resource->handle;
+    default: return -1;
+    }
+}
+
+static int open_held_handle(Instance *instance, int64_t handle, uint64_t flags, GuestFdResource *out) {
+    (void)instance;
+    int fd = (int)handle;
+    struct stat info;
+    if (fstat(fd, &info)) {
+        int error = errno;
+        close(fd);
+        return -darwin_linux_errno(error);
+    }
+    if (S_ISSOCK(info.st_mode)) return guest_socket_wrap_native(&sockets, (uintptr_t)fd, (unsigned)flags, out);
+    if (S_ISREG(info.st_mode)) return darwin_native_file(fd, out);
+    if (S_ISFIFO(info.st_mode)) return darwin_stream_file(fd, out);
+    if (S_ISCHR(info.st_mode)) return darwin_character_file(fd, out);
+    close(fd);
+    return -LINUX_EOPNOTSUPP;
+}
 
 // Darwin's signal of each Linux signal below the real-time ones; SIGSTKFLT and SIGPWR have none.
 static const int darwin_signals[32] = {
@@ -510,7 +540,7 @@ static int memfd_create_guest(uint64_t name_addr, uint64_t flags) {
     return err ? err : guest_fd_add(&task.files, resource, (flags & 1u) ? GUEST_FD_CLOEXEC : 0);
 }
 
-// execve: the program read through the mount table, with its interpreter (core/program.h), and
+// execve: the program read through the mount table, with its interpreter (core/task/program.h), and
 // loaded by the engine's exec, which replaces the old program only once everything else is done.
 static int exec_guest(const uint64_t args[6]) {
     KernelProgram program = {0};
@@ -548,6 +578,12 @@ static int mount_file_systems(void) {
     if (proxy_fs_mount(task.mounts, task.broker, files)) return -1;
     kernel_builtin_init(&vfs, GUEST_AARCH64, KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS,
                         task.memory, &task.files, darwin_vfs_random, darwin_vfs_pid, darwin_vfs_ppid);
+    if (process.instance) {
+        if (kernel_builtin_join(&vfs, process.instance)) return -1;
+        // Fork inherits these wrappers before the host assigns a child pid. Keeping the
+        // description from open also lets the instance reap it after an abrupt exit.
+        vfs.shm.track_regular_opens = 1;
+    }
     vfs.proc.describe_host_fd = darwin_file_describe;
     if (kernel_builtin_mount(&vfs, files)) return -1;
     // The table is complete, so its entries stay where they are.
@@ -575,7 +611,7 @@ static int install_standard_streams(void) {
 int darwin_guest_init(GuestMemory *memory, int broker, int in_instance, DarwinGuestExec exec,
                       pthread_mutex_t *process_lock) {
     process = (KernelProcess){.machine = GUEST_AARCH64, .pid = getpid(), .abi = &guest_abi_aarch64,
-                              .host = &host_system, .memory = memory};
+                              .host = &host_system, .memory = memory, .host_process_control = 1};
     task.memory = memory;
     task.broker = broker;
     task.in_instance = in_instance;
@@ -587,6 +623,20 @@ int darwin_guest_init(GuestMemory *memory, int broker, int in_instance, DarwinGu
     task.rlimits[3][0] = memory->stack.size;
     task.rlimits[7][0] = task.rlimits[7][1] = GUEST_FD_LIMIT;
     guest_fd_table_init(&task.files);
+    if (in_instance) {
+        if (darwin_instance_shared_attach(&shared_instance, broker)) return -1;
+        shared_instance.unix_sockets.block = &darwin_io_hooks;
+        process.instance = &shared_instance.instance;
+        process.instance->unix_host_handle = unix_host_handle;
+        process.instance->open_handle = open_held_handle;
+        // Keep existing Darwin implementations until these services opt into the instance.
+        process.instance->loopback = NULL;
+        process.instance->dns_map = NULL;
+        process.instance->inet_sockets = NULL;
+        process.instance->events = NULL;
+        process.instance->fifos = NULL;
+        kernel_wake_service_arm(&shared_instance.wake, 1);
+    }
     inherit_ignored_signals();
     kernel_signal_route_all(&process);
     if (start_relay()) return -1;
@@ -630,6 +680,8 @@ static int wait_guest(int pid, uint64_t address, uint64_t options, uint64_t usag
         error = errno;
     }
     if (result < 0) return -darwin_linux_errno(error);
+    if (result && (WIFEXITED(status) || WIFSIGNALED(status)))
+        darwin_instance_shared_reaped(&shared_instance, result, status);
     if (result && address) {
         int guest_status = 0;
         if (WIFEXITED(status)) guest_status = WEXITSTATUS(status) << 8;
@@ -1028,37 +1080,6 @@ static int64_t guest_mincore(uint64_t start, uint64_t length, uint64_t vec_addr)
     return 0;
 }
 
-static int64_t guest_random(const uint64_t args[6]) {
-    if ((args[2] & ~UINT64_C(7)) || (args[2] & 6) == 6) return -22;
-    if (!args[1]) return 0;
-    size_t limit = INT32_MAX & ~(task.memory->page_size - 1);
-    size_t request = args[1] < limit ? (size_t)args[1] : limit;
-    size_t size = guest_memory_prefix(task.memory, (GuestAddress){args[0]}, request, GUEST_WRITE);
-    if (!size) return -14;
-    arc4random_buf(guest_memory_data(task.memory, args[0]), size);
-    return (int64_t)size;
-}
-
-static int sample_clock(uint32_t id, int resolution, int64_t output[2]) {
-    static const clockid_t clocks[] = {
-        CLOCK_REALTIME, CLOCK_UPTIME_RAW, CLOCK_PROCESS_CPUTIME_ID, CLOCK_THREAD_CPUTIME_ID,
-        CLOCK_UPTIME_RAW, CLOCK_REALTIME, CLOCK_UPTIME_RAW, CLOCK_MONOTONIC,
-    };
-    if (id >= sizeof(clocks) / sizeof(clocks[0])) return -22;
-    int coarse = id == 5 || id == 6;
-    struct timespec value;
-    if (coarse && resolution) {
-        value = (struct timespec){.tv_nsec = 1000000};
-    } else {
-        int error = resolution ? clock_getres(clocks[id], &value) : clock_gettime(clocks[id], &value);
-        if (error) return -darwin_linux_errno(errno);
-        if (coarse) value.tv_nsec -= value.tv_nsec % 1000000;
-    }
-    output[0] = value.tv_sec;
-    output[1] = value.tv_nsec;
-    return 0;
-}
-
 static int64_t guest_nanosleep(uint64_t request, uint64_t remainder) {
     int64_t time[2];
     if (copy_guest_value(request, time, sizeof(time), 0)) return -14;
@@ -1104,9 +1125,13 @@ static int64_t fork_guest(void) {
         do { result = read(ready[0], &byte, sizeof(byte)); } while (result < 0 && errno == EINTR);
         close(ready[0]);
         if (result != sizeof(byte)) _exit(125);
+        shared_instance.processes.self = getpid();
+        kernel_local_instance_forked(&shared_instance);
+        darwin_fd_events_after_fork();
+        kernel_files_after_fork(&task.kernel_files, 1);
+        kernel_wake_service_arm(&shared_instance.wake, 1);
         darwin_futex_reset_after_fork();
         signals_after_fork();
-        darwin_fd_events_after_fork();
         kernel_sysvipc_after_fork();
         return 0;
     }
@@ -1114,6 +1139,15 @@ static int64_t fork_guest(void) {
     close(ready[0]);
     int64_t result = child < 0 ? -darwin_linux_errno(error) :
         job_call((JobRequest){.operation = JOB_FORK, .target = child}, -1, NULL);
+    int registered = 0;
+    if (!result) {
+        int added = kernel_ptable_add_process(&shared_instance.processes, child, process.pid, 17, child, 0, NULL);
+        if (added < 0) result = added;
+        else {
+            registered = 1;
+            result = kernel_files_fork_prepare(&task.kernel_files, child, 0);
+        }
+    }
     if (!result) {
         char byte = 0;
         ssize_t written;
@@ -1121,9 +1155,18 @@ static int64_t fork_guest(void) {
         if (written != sizeof(byte)) result = -darwin_linux_errno(errno);
     }
     close(ready[1]);
-    if (child > 0 && result < 0)
+    if (child > 0 && result < 0) {
         while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
+        if (registered) darwin_instance_shared_reaped(&shared_instance, child, 0);
+    }
     return result < 0 ? result : child;
+}
+
+void darwin_guest_on_exit(int status) {
+    if (!process.instance) return;
+    kernel_builtin_exit(&vfs);
+    kernel_tmpfs_rights_exit(process.instance);
+    darwin_instance_shared_reaped(&shared_instance, process.pid, (status & 255) << 8);
 }
 
 // The backing file of the System V objects. In an instance it is shared by the instance's
@@ -1225,7 +1268,7 @@ static int64_t guest_clock_nanosleep(uint64_t clk, uint64_t flags, uint64_t requ
     if (copy_guest_value(request, req, sizeof(req), 0)) return -LINUX_EFAULT;
     if (req[0] < 0 || req[1] < 0 || req[1] >= 1000000000) return -LINUX_EINVAL;
     int64_t now[2];
-    int err = sample_clock((uint32_t)clk, 0, now);
+    int err = darwin_sample_clock((uint32_t)clk, 0, now);
     if (err) return err;
     int64_t ds = req[0] - now[0];
     int64_t dn = req[1] - now[1];
@@ -1286,9 +1329,9 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     case GUEST_TIMERFD_CREATE: return darwin_timerfd_create(args[0], args[1]);
     case GUEST_TIMERFD_SET: return darwin_timerfd_set(fd, args[1], args[2], args[3]);
     case GUEST_TIMERFD_GET: return darwin_timerfd_get(fd, args[1]);
-    case GUEST_GETRANDOM: return guest_random(args);
+    case GUEST_GETRANDOM: return darwin_guest_random(task.memory, args);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY:
-        return linux_clock_operation(task.memory, op, args, sample_clock);
+        return linux_clock_operation(task.memory, op, args, darwin_sample_clock);
     case GUEST_NANOSLEEP: return guest_nanosleep(args[0], args[1]);
     case GUEST_CLOCK_NANOSLEEP: return guest_clock_nanosleep(args[0], args[1], args[2], args[3]);
     case GUEST_MSYNC: return guest_msync(args[0], args[1], args[2]);
@@ -1398,4 +1441,5 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
 
 const GuestHost darwin_guest_host = {
     .files = &task.files, .kernel_files = &task.kernel_files, .operation = operation, .events = &darwin_fd_events,
+    .native_memfd = 1,
 };

@@ -10,14 +10,15 @@
 // that a reused slot does not answer to, and every other record by its index plus one (0 is
 // none). One lock word guards it all (kernel_ptable_lock_word), held while records change and
 // while bytes move between a queue and the caller's memory, never across a sleep or a host call;
-// waking the waiters of a change (core/wake.h) comes after it is released.
+// waking the waiters of a change (core/event/wake.h) comes after it is released.
 //
 // Every operation returns 0, a count, or a negative Linux errno. -EAGAIN asks the caller to wait
 // (or to fail, when it does not block) for the wake point the operation names.
 
-#include "../instance_limits.h"
-#include "../process_table.h"
-#include "../wake.h"
+#include "core/instance/instance_limits.h"
+#include "core/instance/process_table.h"
+#include "core/event/wake.h"
+#include "core/types.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -61,14 +62,24 @@ typedef struct {
 } KernelUnixName;
 
 // A file in flight.
-enum { KERNEL_UNIX_RIGHT_ENDPOINT = 1, KERNEL_UNIX_RIGHT_HANDLE = 2 };
+enum {
+    KERNEL_UNIX_RIGHT_ENDPOINT = 1,
+    KERNEL_UNIX_RIGHT_HANDLE = 2,
+    KERNEL_UNIX_RIGHT_SOCKET = 3,
+    KERNEL_UNIX_RIGHT_TMPFS = 4,
+    KERNEL_UNIX_RIGHT_EVENT = 5,
+    KERNEL_UNIX_RIGHT_FIFO = 6,
+};
 typedef struct {
     uint8_t kind;
     uint8_t reserved[3];
     uint32_t open_flags; // the open file's status flags (O_ACCMODE, O_APPEND, O_NONBLOCK)
     uint32_t endpoint;   // ENDPOINT: the socket
     uint32_t reserved2;
-    int64_t hold;        // HANDLE: the broker's hold (core/broker.h)
+    union {
+        int64_t hold;               // HANDLE: the broker's hold (core/instance/broker.h)
+        KernelObjectId description; // instance-backed objects: their open description
+    };
 } KernelUnixRight;
 
 // ---- The shared records -----------------------------------------------------------------------
@@ -166,6 +177,10 @@ typedef struct KernelUnix {
     KernelUnixData *data;
     KernelProcessTable *table; // who holds the lock (its `self`), and who is alive
     KernelWake *wake;
+    const KernelBlockHooks *block; // optional host-owned syscall lock
+    KernelWakePoint *epoll_wake;
+    struct KernelObjects *objects;
+    void (*reap_descriptions)(void *context, unsigned retired_rights);
     // Lets go of a broker hold whose right is dropped (a queue emptied unread, a dead process's
     // sockets); NULL where no host file travels.
     int (*release_hold)(void *context, int64_t hold);
@@ -182,7 +197,7 @@ typedef struct {
     size_t length;
 } KernelUnixIovec;
 
-// Formats zeroed memory (zeroed is already empty but for its magic; core/instance.h, "Zeroed is
+// Formats zeroed memory (zeroed is already empty but for its magic; core/instance/instance.h, "Zeroed is
 // empty"), and checks another's.
 void kernel_unix_format(KernelUnixArea *area);
 int kernel_unix_check(const KernelUnixArea *area);
@@ -230,6 +245,8 @@ int kernel_unix_name(KernelUnix *unix_view, uint32_t ref, int peer, KernelUnixNa
 
 // Readiness (GUEST_EVENT_*), as Linux's unix_poll and unix_dgram_poll.
 uint32_t kernel_unix_poll(KernelUnix *unix_view, uint32_t ref);
+int kernel_unix_poll_state(KernelUnix *unix_view, uint32_t ref, uint32_t *ready,
+                           uint32_t *read_generation, uint32_t *write_generation);
 
 // Socket options kept in the endpoint.
 enum {

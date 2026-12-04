@@ -1,9 +1,9 @@
 #ifndef ELF_RUNTIME_WINDOWS_HOST_FILE_H
 #define ELF_RUNTIME_WINDOWS_HOST_FILE_H
 
-// A Windows handle as a guest open file (core/fd_table.h), what host/posix/host_file.h is on a
+// A Windows handle as a guest open file (core/fd/fd_table.h), what host/posix/host_file.h is on a
 // POSIX host: a disk file, a directory, a pipe or a console. Its KernelFileOps answer everything
-// core/ asks of an open file (core/sys_file.c), so a worker on the mount table has no file code
+// core/ asks of an open file (core/fd/sys_file.c), so a worker on the mount table has no file code
 // of its own.
 //
 // The GuestFdResource is of kind GUEST_FILE_NATIVE, its handle the host handle. The guest's open
@@ -21,9 +21,9 @@
 // processes that use the file, with Linux's semantics (host/win32/file_locks.h); the locks of other
 // files are core's, for the process.
 
-#include "../../core/fd_table.h"
-#include "../../core/snapshot.h"
-#include "../../core/waiter.h"
+#include "core/fd/fd_table.h"
+#include "core/snapshot/snapshot.h"
+#include "core/event/waiter.h"
 
 #include <stdint.h>
 
@@ -48,6 +48,7 @@ int windows_file_open(void *handle, uint64_t kflags, unsigned properties, const 
 // The owner and host handle of a Windows file; NULL when `resource` is not one.
 const void *windows_file_owner(const GuestFdResource *resource);
 void *windows_file_handle(const GuestFdResource *resource);
+uint32_t windows_pipe_ready(void *handle, int writer);
 
 // Duplicates the worker's standard handles into guest fds 0, 1 and 2.
 int windows_files_install_standard(GuestFdTable *files, const KernelBlockHooks *block);
@@ -56,7 +57,7 @@ int windows_files_install_standard(GuestFdTable *files, const KernelBlockHooks *
 // the pipes of the instance's processes, which a snapshot records to pair them.
 void windows_file_set_pipe(const GuestFdResource *resource, uint64_t pipe);
 
-// ---- Snapshots (core/snapshot.h) ------------------------------------------------------------------
+// ---- Snapshots (core/snapshot/snapshot.h) ------------------------------------------------------------------
 //
 // A file a mount opened is recorded by its path; the worker's standard streams and the guest's
 // host pipes record themselves as the host kinds every host knows. This table restores them.
@@ -72,6 +73,7 @@ typedef struct {
     uint32_t reserved;
     uint64_t description; // the open file description, to locks (host/win32/file_locks.h); 0: one of its own
     uint64_t pipe;        // windows_file_set_pipe's key, or 0
+    KernelObjectId status; // the instance's shared status flags, in a descriptor handoff
 } WindowsFileRecord;
 
 // Fills `record` for a Windows file: returns 1 with an inheritable duplicate of its handle, which
@@ -85,7 +87,7 @@ int windows_file_inherit(const GuestFdResource *resource, WindowsFileRecord *rec
 // In the child: the open file for a record (its handle is valid there). 0 or a negative Linux errno.
 int windows_file_adopt(const WindowsFileRecord *record, const KernelBlockHooks *block, GuestFdResource *out);
 
-// The two together, as what a fork snapshot's or exec record's descriptors (core/exec_record.h)
+// The two together, as what a fork snapshot's or exec record's descriptors (core/task/exec_record.h)
 // need of Windows files: the handle the child inherits, and the rest of the record.
 struct KernelHandoffFiles;
 extern const struct KernelHandoffFiles windows_file_handoff;

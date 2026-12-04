@@ -56,6 +56,9 @@
 #    PyPI, npm), and takes about half an hour: in no level, not even --full, and never chosen by
 #    the changes; run it with --only T. APPS_CACHE keeps its rootfs (default ~/.cache/vmia-apps).
 #    tests/apps/README.md says what each workload does.
+# U  shared Go preemption and stress ELFs (tests/elf-runtime): Linux native reference or the
+#    macOS worker, plus the Windows engine-test build when a CrossOver bottle is configured.
+#    Run with --only U. Needs Go, Zig and Python on supported hosts.
 #
 # Environment:
 #   ZIG        zig executable (default: zig on PATH). Version 0.15.2 is known to work:
@@ -65,6 +68,8 @@
 #   MACOS_SDK  path to a macOS SDK; when unset, check B uses the declaration stubs in
 #              tools/macos-sdk-stubs for the few SDK headers zig does not ship
 #   WINE       wine executable for checks S, N, M and R (default: wine on PATH); WINEPREFIX as for wine
+#   VMIA_CROSSOVER_BOTTLE  CrossOver bottle name or absolute path for check U on macOS
+#   VMIA_CROSSOVER_WINE    CrossOver Wine executable (default: the executable in /Applications/CrossOver.app)
 #   MIGRATE_ROOTFS  an Alpine root directory: check M also moves a busybox shell (tests/migrate/run.sh)
 #   CHECK_BASE the branch the default level compares with (default: origin/claude/wonderful-gates-ph48lt)
 #   VMIA_OBJECT_CACHE  the cache of objects (default: ~/.cache/vmia/objects; off turns it off)
@@ -96,7 +101,7 @@ runtime/tools/macos-sdk-stubs/*     BG
 runtime/tools/wine_smoke.sh         S
 runtime/tools/check_layout.sh       A
 runtime/tools/layout_*              A
-runtime/core/snapshot*              *M
+runtime/core/snapshot/*             *M
 runtime/core/*                      *
 runtime/abi/*                       *
 runtime/arch/*.h                    *
@@ -254,7 +259,7 @@ check_A() {
         fail A "source layout (tools/check_layout.sh)"
         return
     fi
-    files="$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c) $(runtime_sources "$runtime" host-linux)"
+    files="$(find "$runtime/core" -type f -name '*.c' | LC_ALL=C sort) $(runtime_sources "$runtime" host-linux)"
     # shellcheck disable=SC2046 # "-I DIR" pairs; paths contain no spaces
     if compile_each A "$out/A" "$cc" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
             $(runtime_cflags "$runtime" host-linux); then
@@ -266,8 +271,16 @@ check_A() {
 
 check_B() {
     need_zig B || return 0
-    files=$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c "$runtime"/display/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c "$runtime"/engine/shadow/aarch64.c "$runtime"/abi/aarch64/*.c "$runtime"/abi/*.c \
-               "$runtime"/arch/aarch64/*.S "$runtime"/worker/darwin_*.c)
+    # Select the AArch64 host programs so the x86_64 Darwin worker stays out of this compile.
+    darwin_files=$(runtime_target_sources "$runtime" darwin-worker darwin-launcher) || {
+        fail B "macOS source manifest"
+        return
+    }
+    files=$(
+        printf '%s\n' "$darwin_files"
+        find "$runtime/core" "$runtime/display" -type f -name '*.c'
+    )
+    files=$(printf '%s\n' "$files" | LC_ALL=C sort -u)
     # shellcheck disable=SC2046
     set -- "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" \
         $(runtime_cflags "$runtime" host-darwin)
@@ -481,6 +494,53 @@ check_T() {
     fi
 }
 
+run_go_suite() {
+    python3 "$go_tests/suite.py" --go-fixtures "$out/U/fixtures" \
+        --case app.go-preempt --case app.go-stress "$@"
+}
+
+check_U() {
+    go_tests=$runtime/../tests/elf-runtime
+    go_host=$(uname -s)-$(uname -m)
+    case $go_host in
+        Linux-x86_64) go_backend=linux-native go_arch=x86_64 ;;
+        Linux-aarch64|Linux-arm64) go_backend=linux-native go_arch=aarch64 ;;
+        Darwin-arm64) go_backend=macos-runtime go_arch=aarch64 ;;
+        *) skip U 'needs x86-64 or AArch64 Linux or Apple Silicon macOS'; return ;;
+    esac
+    if ! command -v go >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+        fail U 'Go and Python 3 are required'
+        return
+    fi
+    need_zig U || return
+    go_failed=0
+    if ! python3 "$go_tests/go_fixtures.py" "$out/U/fixtures" --arch "$go_arch" --zig "$zig" ||
+       ! run_go_suite --backend "$go_backend" --json "$out/U/$go_backend.json"; then
+        go_failed=1
+    fi
+    if [ "$go_backend" = macos-runtime ]; then
+        if [ -n "${VMIA_CROSSOVER_BOTTLE:-}" ]; then
+            go_wine_command=${VMIA_CROSSOVER_WINE:-/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wine}
+            if ! go_wine=$(command -v "$go_wine_command"); then
+                printf '  CrossOver Wine executable was not found: %s\n' "$go_wine_command"
+                go_failed=1
+            elif ! python3 "$go_tests/go_fixtures.py" "$out/U/fixtures" --arch x86_64 --zig "$zig" ||
+                 ! sh "$runtime/tools/build_windows.sh" "$out/U/windows" --zig "$zig" --engine-test ||
+                 ! run_go_suite --backend windows-runtime --windows-dir "$out/U/windows" \
+                       --crossover-wine "$go_wine" --crossover-bottle "$VMIA_CROSSOVER_BOTTLE" \
+                       --json "$out/U/windows-crossover.json"; then
+                go_failed=1
+            fi
+        elif [ -n "${VMIA_CROSSOVER_WINE:-}" ]; then
+            printf '  Set VMIA_CROSSOVER_BOTTLE to run the Windows regression\n'
+            go_failed=1
+        else
+            printf '  Windows CrossOver skipped (VMIA_CROSSOVER_BOTTLE is unset)\n'
+        fi
+    fi
+    if [ "$go_failed" -eq 0 ]; then pass U; else fail U 'shared Go workloads'; fi
+}
+
 # The checks run in stages, each check of a stage in parallel: first those that only build or
 # run unit tests, then those that run guest programs (L, S, N, M), so that the guests' timeouts do
 # not compete with the builds for the CPU, then R, which restores with M's workers, then the
@@ -541,6 +601,8 @@ run_stage P
 report_stage P
 run_stage T
 report_stage T
+run_stage U
+report_stage U
 if [ -n "$failed" ]; then
     printf 'failed checks:%s [%ss]\n' "$failed" "$(( $(now) - started ))"
     exit 1

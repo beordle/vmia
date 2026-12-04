@@ -5,7 +5,7 @@
 // (syscall.c) call.
 
 #include "guest.h"
-#include "task.h"
+#include "core/task/task.h"
 
 int64_t uname_guest(const GuestMemory *memory, GuestAddress address, const char *machine);
 int64_t sysinfo_guest(const GuestMemory *memory, uint64_t address);

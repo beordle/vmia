@@ -25,6 +25,9 @@ void windows_snapshot_free(WindowsSnapshot *snapshot);
 
 // A part, tag below 0x10000 (the memory's are above). `data` is read when the child starts.
 int windows_snapshot_add(WindowsSnapshot *snapshot, uint32_t tag, const void *data, size_t size);
+// A part whose bytes need the child PID. Runs in the parent before the child resumes.
+int windows_snapshot_add_prepared(WindowsSnapshot *snapshot, uint32_t tag, const void *context, size_t size,
+                                  int (*prepare)(void *out, const void *context, size_t size, uint32_t pid));
 
 // The guest's memory: its host reservations, its regions and their stack, and what the readable
 // private ones hold. Shared regions are views of sections the child inherits and maps again

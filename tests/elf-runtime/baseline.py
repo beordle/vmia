@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Collect platform test results and refresh their Markdown statistics."""
+
+import argparse
+from collections import Counter
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import re
+import tempfile
+
+
+PLATFORMS = {
+    'linux-native-x86_64': 'Linux x86-64 对照',
+    'linux-native-aarch64': 'Linux ARM64 对照',
+    'linux-worker-x86_64': 'Linux x86-64 worker',
+    'macos-arm64': 'macOS ARM64',
+    'macos-rosetta': 'macOS Rosetta amd64',
+    'windows-crossover': 'Windows x64 · CrossOver',
+    'windows-x64': 'Windows x64 · AppContainer',
+    'windows-arm64': 'Windows ARM64 · AppContainer',
+}
+
+CAPABILITIES = {
+    'loader.static-pie': '静态 ELF',
+    'loader.musl': '动态链接',
+    'loader.vdso': 'vDSO 时钟',
+    'memory.red-zone-x86-64': 'x86-64 红区',
+    'rewrite.generated-code': '生成代码与内存权限',
+    'thread.pthread-tls-join': '线程与 TLS',
+    'signal.targeted-handler': '定向信号',
+    'fd.epoll-eventfd': 'eventfd 与 epoll',
+    'net.tcp-http': 'TCP 回环',
+    'net.udp': 'UDP 回环',
+    'process.fork-exec': 'fork / exec',
+    'objects.scm-tmpfs': 'SCM_RIGHTS · tmpfs',
+    'objects.scm-event': 'SCM_RIGHTS · 事件对象',
+    'objects.scm-epoll': 'SCM_RIGHTS · epoll',
+    'snapshot.restore': '快照恢复',
+    'isolation.host-boundary': '宿主隔离',
+    'app.go-preempt': 'Go 抢占与 GC',
+    'app.go-stress': '完整 Go 压测',
+}
+
+ALIASES = {
+    'app.go-preempt-x86-64': 'app.go-preempt',
+    'thread.clone-set-clear-tid': 'thread.pthread-tls-join',
+    'loader.static-pie-x86-64': 'loader.static-pie',
+    'fd.epoll-eventfd-x86-64': 'fd.epoll-eventfd',
+    'fd.epoll-eventfd-aarch64': 'fd.epoll-eventfd',
+    'rewrite.generated-code-x86-64': 'rewrite.generated-code',
+    'isolation.windows-appcontainer': 'isolation.host-boundary',
+    'isolation.raw-open': 'isolation.host-boundary',
+    'isolation.inherited-fd': 'isolation.host-boundary',
+    'net.udp-arm64': 'net.udp',
+}
+OUTCOMES = {'PASS': '通过', 'FAIL': '失败', 'SKIP': '跳过'}
+
+
+def atomic_write(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        stream.write(content)
+    try:
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def read_lane(directory, platform):
+    path = directory / f'{platform}.json'
+    if path.is_file():
+        return json.loads(path.read_text(encoding='utf-8'))
+    return {'checks': {}, 'last_pass': None}
+
+
+def record_report(directory, platform, report):
+    if report.get('platform', platform) != platform:
+        raise ValueError(f'{platform}: report belongs to {report["platform"]}')
+    outcomes = {}
+    for row in report['results']:
+        case = ALIASES.get(row['case'], row['case'])
+        status = row['result']
+        if status not in OUTCOMES:
+            raise ValueError(f'{case}: unknown result {status}')
+        if case in CAPABILITIES:
+            outcomes.setdefault(case, []).append(status)
+    if not outcomes:
+        raise ValueError('the report contains no shared baseline cases')
+
+    finished_at = report.get('finished_at')
+    finished = None
+    if finished_at:
+        # Both built-in runners write ISO 8601 UTC times. Ignore unverified provenance on imports.
+        parsed = datetime.fromisoformat(finished_at)
+        if parsed.utcoffset() is None:
+            raise ValueError('finished_at must include a timezone')
+        finished = parsed.timestamp()
+        finished_at = parsed.astimezone(timezone.utc).isoformat(timespec='seconds')
+    commit = report.get('commit', '-')
+    if not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}|-', commit):
+        raise ValueError('commit must be a full Git object ID or -')
+
+    lane = read_lane(directory, platform)
+    for case, trials in outcomes.items():
+        previous = lane['checks'].get(case, {})
+        recorded = previous.get('time')
+        if recorded is not None and (finished is None or recorded > finished):
+            continue
+        status = 'FAIL' if 'FAIL' in trials else 'SKIP' if 'SKIP' in trials else 'PASS'
+        lane['checks'][case] = {'result': status, 'time': finished}
+
+    last = lane['last_pass']
+    if (finished is not None and all(row['result'] == 'PASS' for row in report['results'])
+            and (last is None or finished >= last['time'])):
+        lane['last_pass'] = {'time': finished, 'finished_at': finished_at,
+                             'commit': commit, 'checks': len(outcomes)}
+    atomic_write(directory / f'{platform}.json', json.dumps(lane, indent=2) + '\n')
+
+
+def render(directory):
+    lanes = {platform: read_lane(directory, platform) for platform in PLATFORMS}
+    lines = [
+        '# 平台能力基线', '',
+        '| 上次通过时间 | 提交号 | 平台 | 通过 | 失败 | 跳过 | 未测 | 上次通过批次用例数 |',
+        '| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |',
+    ]
+    for platform, label in PLATFORMS.items():
+        lane = lanes[platform]
+        counts = Counter(row['result'] for row in lane['checks'].values())
+        last = lane['last_pass'] or {}
+        revision = last.get('commit', '-')
+        if revision != '-':
+            revision = f'`{revision}`'
+        lines.append(f"| {last.get('finished_at', '-')} | {revision} | {label} | {counts['PASS']} | "
+                     f"{counts['FAIL']} | {counts['SKIP']} | {len(CAPABILITIES) - sum(counts.values())} | "
+                     f"{last.get('checks', '-')} |")
+
+    lines += ['', '上次通过时间为最近一个全部通过的采集批次时间。统计列使用各用例最近一次结果。',
+              '时间使用 UTC。工作区不干净或缺少运行记录时，提交号为 `-`。能力表中的 `-` 表示尚无结果。', '',
+              '| 能力 | ' + ' | '.join(PLATFORMS.values()) + ' |',
+              '| --- | ' + ' | '.join('---' for _ in PLATFORMS) + ' |']
+    for case, label in CAPABILITIES.items():
+        cells = [OUTCOMES.get(lane['checks'].get(case, {}).get('result'), '-') for lane in lanes.values()]
+        lines.append(f'| {label} | ' + ' | '.join(cells) + ' |')
+    return '\n'.join(lines) + '\n'
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('directory', type=Path, help='directory containing saved platform statistics')
+    parser.add_argument('--record', nargs=2, action='append', default=[], metavar=('PLATFORM', 'REPORT'),
+                        help='merge a suite or probe JSON report for the named platform')
+    parser.add_argument('--markdown', type=Path, help='default: BASELINE.md in the statistics directory')
+    args = parser.parse_args()
+    for platform, report in args.record:
+        if platform not in PLATFORMS:
+            parser.error(f'unknown platform {platform}; choose from {", ".join(PLATFORMS)}')
+        record_report(args.directory, platform, json.loads(Path(report).read_text(encoding='utf-8')))
+    markdown = args.markdown or args.directory / 'BASELINE.md'
+    atomic_write(markdown, render(args.directory))
+    print(markdown)
+
+
+if __name__ == '__main__':
+    main()

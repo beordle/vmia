@@ -2,12 +2,50 @@
 
 测试覆盖普通用户权限下的 Linux ELF 加载、Linux ABI、同架构指令改写和宿主进程隔离。用例放在这里，临时编译产物和测试报告放在工作目录里。
 
+## 平台基线统计
+
+[平台基线表](BASELINE.md)由实际运行结果生成。首两列是最近一次全部通过的采集批次时间和提交号，批次大小单独列出。统计列使用各用例最近一次结果。有失败时仍保留上次通过记录，工作区不干净时提交号为 `-`。能力表中的 `-` 表示尚无结果，`跳过` 表示运行时记录了缺少的前提。
+
+`platform baseline report` 工作流在 `main` 更新和手动触发时刷新统计，把表格写进运行摘要并发布 Markdown。Linux、macOS 和原生 Windows 各走自己的入口，配置了 `VMIA_CROSSOVER_BOTTLE` 的自托管 Mac 可以在手动运行里补 CrossOver 结果。测试失败仍会进入报告。
+
+```sh
+python3 tests/elf-runtime/baseline_probe.py build work/platform-fixtures --arch aarch64 --arch x86_64
+ELFRUN_BUILD_NETWORK=1 sh runtime/build.sh work/macos-worker
+python3 tests/elf-runtime/baseline_probe.py run --platform macos-arm64 \
+  --worker work/macos-worker/elfrun --fixtures work/platform-fixtures --out work/platform-results \
+  --markdown tests/elf-runtime/BASELINE.md
+```
+
+用 `baseline_probe.py run --help` 查看其它路径和可选的 `--go-fixtures`。已有 `suite.py --json` 的结果可用 `python3 tests/elf-runtime/baseline.py work/platform-results --record 平台 结果.json --markdown tests/elf-runtime/BASELINE.md` 合并；同一个命令可传多个 `--record`。动态链接使用已有的 Alpine `loader.musl` 用例报告。`baseline_probe.py linux-snapshots` 把现有的黄金快照套件结果收进 Linux worker 的同一张表。
+
+`objects.scm-tmpfs` 在 Linux ARM64 和 macOS ARM64 上执行同一份 `scope.elf --tmpfs-rights`。macOS 的临时实例提供可写的 `/tmp`，AF_UNIX socketpair 通过 core 传递 `/dev/shm` 普通文件的打开描述。用例检查共享偏移和状态标志、发送方退出后的文件寿命，以及控制消息截断或关闭未读队列后的回收。
+
+## Apple Silicon 双架构回归
+
+`sh tests/elf-runtime/macos_arch_smoke.sh` 在同一台 Mac 上运行 Linux arm64 和 amd64 ELF 用例。arm64 使用原生 Darwin worker，amd64 通过 Rosetta 执行 Darwin x86-64 worker。两组测试分别报告结果。需要 Xcode、Rosetta 和 ELF LLD。脚本会尝试使用 Rust 工具链里的 LLD，也可通过 `ELFRUN_ELF_LD` 指定。
+
+## 共享 Go 回归
+
+`app.go-preempt` 检查默认异步抢占和 GC 回溯。`app.go-stress` 直接构建应用矩阵里的 `tests/apps/guest/stress.go`，保留对线程、定时器、GC 和 1,600 次 HTTP 回环请求的验证。两个用例共用静态 PIE 构建、`GOMAXPROCS=2` 和预期输出。结果记录 ELF 的 SHA-256，方便用同一份产物做 Linux 对照。
+
+```sh
+# Linux 跑同架构的原生 ELF，Apple Silicon 跑 macOS ARM64 worker。
+sh runtime/tools/check_build.sh --only U work/go-regression
+
+# 配置 CrossOver 后，Mac 再用 Windows x64 engine-test 跑共享用例。
+VMIA_CROSSOVER_BOTTLE="$bottle" sh runtime/tools/check_build.sh --only U work/go-regression
+```
+
+需要 Go、Zig 和 Python 3。`ZIG` 和 `VMIA_CROSSOVER_WINE` 可指定工具路径。每个后端在输出目录的 `U/` 下生成 JSON。需要在另一台机器重放完全相同的 ELF 时，复制 `U/fixtures`，然后传入 `suite.py --go-fixtures DIR --case app.go-preempt --case app.go-stress` 和相应的 `--backend` 参数。
+
+`runtime` 工作流自动跑 Linux 和 Apple Silicon macOS。配置了仓库变量 `VMIA_CROSSOVER_BOTTLE` 和带 `vmia-crossover` 标签的自托管 Apple Silicon runner 后，手动触发同一工作流会增加 CrossOver 的 Windows 验证。
+
 ## 从 gVisor 和 LiteBox 借什么
 
 - **gVisor 的 Linux ABI 对照。** 同一个用例先在同架构的原生 Linux 上运行，再在各宿主的运行时上执行。比较退出码、输出字节、返回值和 `errno`，也检查失败调用有没有改变状态。页大小和内核版本跟测试结果一起记录。优先借鉴 `mmap`、`execve`、信号和 `futex` 的用例语义，再选取项目当前能跑的小用例。 [gVisor syscall suite](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/test/syscalls/README.md) · [gVisor mmap 用例](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/test/syscalls/linux/mmap.cc)
 - **LiteBox 的小 ELF 和真实 rootfs。** 用小程序精确覆盖 loader、动态链接、线程和 `execve`。另外跑 rootfs 里的现成二进制，抓住实际 libc 和工具链才有的行为。改写器可以用反汇编或结构断言检查跳转和重定位，但最终仍要执行，用测试值和输出判正确。 [LiteBox Linux runner 用例](https://github.com/microsoft/litebox/tree/c6be2d66b53ea89e12b596cff4f09a1cdd5633bd/litebox_runner_linux_userland/tests) · [LiteBox 改写器测试](https://github.com/microsoft/litebox/blob/c6be2d66b53ea89e12b596cff4f09a1cdd5633bd/litebox_syscall_rewriter/tests/snapshot_tests.rs)
 
-宿主隔离用单独的正反对照。正常进程必须能打开测试刚建的文件，受限进程执行同一个未改写的宿主调用必须得到明确的拒绝。崩溃、找不到文件或 Linux 兼容层自己返回错误都不能让这个用例通过。
+macOS ARM64 的宿主隔离有两组对照。原生探针能打开测试刚建的宿主文件，以 worker 的同一组 entitlement 签名后，打开同一文件必须得到 App Sandbox 的权限错误。来宾 ELF 执行同一条 Darwin 指令时，必须收到 ARM64 翻译器拒绝指令的明确诊断和 `SIGILL`。FD 对照先确认宿主可读，再由运行时的 `worker_spawn` 启动同一个原生探针，确认未列入继承清单的 FD 在子进程中返回 `EBADF`。正常运行的来宾也必须通过 Linux `read` 得到 `EBADF`。两组结果归入基线的「宿主隔离」。
 
 ## 运行 gVisor 上游测试
 
@@ -93,7 +131,7 @@ python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$rootfs" \
 | ID | 通过条件 | 运行环境 |
 | --- | --- | --- |
 | `loader.static-entry`、`loader.static-pie` | 无解释器的静态 ELF 直接进入 `_start`。检查初始栈、`AT_ENTRY`、`AT_PAGESZ`、BSS、`EFAULT` 和 `ENOSYS`。参数 `ok` 时检查输出和退出码 23，错误参数返回 71 | ARM64 Linux 原生对照。PIE 同时接入新版 macOS worker |
-| `loader.vdso` | 从 `AT_SYSINFO_EHDR` 定位 ELF，按 Linux 符号版本解析 vDSO，校验时钟、分辨率、非法 clock ID，以及与原始 syscall 的时间范围一致性。x86-64 额外检查 `__vdso_time` | macOS ARM64 worker、Windows x86-64 worker（含 CrossOver）和 Linux 原生对照 |
+| `loader.vdso` | 从 `AT_SYSINFO_EHDR` 定位 ELF，按 Linux 符号版本解析 vDSO，校验时钟、分辨率、非法 clock ID，以及与原始 syscall 的时间范围一致性。x86-64 额外检查 `__vdso_time` | macOS ARM64 worker、macOS Rosetta smoke、Windows x86-64 worker（含 CrossOver）和 Linux 原生对照 |
 | `net.tcp-http` | 在 IPv4 和 IPv6 回环上交换 HTTP，检查阻塞与非阻塞连接、拒绝连接、`SO_ERROR` 读取后清除、FD 标志、`epoll` 和双向半关闭 | macOS、CrossOver Windows 执行引擎和 Linux 原生对照 |
 | `node.http-aarch64`、`node.http-x86-64` | 原版 Alpine Node 监听回环地址的临时端口，使用自身 HTTP 客户端校验状态码、头和正文 `42`，再关闭服务器并以状态 0 退出 | ARM64 macOS 与 Linux，x86-64 CrossOver Windows 执行引擎 |
 | `python.eval`、`python.script`、`python.stdlib` | 原版 Alpine CPython 求值、按文件路径执行、从 stdin 执行并检查标准库、原生扩展和线程 | macOS、CrossOver Windows 执行引擎和 Linux 对照 |
@@ -119,22 +157,23 @@ python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$rootfs" \
 | `io.wc` | 从标准输入读取两行，输出字节精确为 `2\n` | 同上 |
 | `io.sha256` | 对 `abc` 的摘要与独立实现一致 | 同上 |
 | `io.sha256-large` | 对固定的 16 MiB 输入，退出码为零且摘要逐字节匹配。覆盖进程静默算错的回归 | 同上 |
-| `isolation.raw-open` | 对同一个新建文件，正常进程能用原始 Darwin 调用打开，worker 内的同一调用返回 `EPERM` 或 `EACCES` | 新版 App Sandbox worker |
-| `isolation.inherited-fd` | 正常进程能用原始 Darwin 调用读测试传入的 FD 9，worker 内同一 FD 返回 `EBADF` | 新版 macOS worker |
+| `isolation.raw-open` | 原生探针能打开宿主文件，App Sandbox 对照返回 `EPERM` 或 `EACCES`，ARM64 翻译器拦截来宾中的宿主调用 | macOS ARM64 worker |
+| `isolation.inherited-fd` | 原生进程能读取传入的 FD 9，经 `worker_spawn` 启动的原生对照和执行 Linux `read` 的来宾均返回 `EBADF` | macOS ARM64 worker |
 | `isolation.windows-appcontainer` | 同一个 Win32 文件打开调用在普通进程成功，在 AppContainer worker 返回拒绝。直接启动 worker 时检查 AppContainer 令牌 | Windows worker |
 | `rootfs.release`、`rootfs.shell`、`rootfs.pipe` | 使用原版 Alpine BusyBox 读取发行号、从 shell 的 stdin 运行脚本和外部命令，验证管道的输出 | 新版 macOS worker 和 Linux chroot 对照 |
 | `rootfs.fd-exec` | shell 打开 FD 3，两次启动原版 `cat` 并从同一个 FD 重定向。第一个子进程读到发行号，第二个读到 EOF | 同上 |
 | `rootfs.directory`、`rootfs.exit-status` | 在子目录读取相对路径，两次列根目录结果一致，子进程和嵌套 shell 的退出码正确 | 同上 |
-| `rootfs.broker-boundary`、`rootfs.missing-interpreter` | 根内绝对软链能解析，越界软链和 `..` 读不到宿主标记，写入失败且原文件未变，缺失 `PT_INTERP` 时启动失败 | 新版 macOS worker |
+| `rootfs.broker-boundary`、`rootfs.missing-interpreter` | 根内绝对软链能解析，越界软链和 `..` 读不到宿主标记，写入失败且原文件未变。BusyBox 能启动，移除 `PT_INTERP` 指定的解释器文件后启动失败 | macOS ARM64 worker |
 | `loader.dlopen`、`memory.shared-alias` | 晚加载的 `.so` 返回 `41`、`42`，共享映射互相可见、私有写入彼此隔离 | Linux 原生对照 |
 | `memory.subpage-protection` | 同一条写指令能写普通页和 16 KiB 范围内可写的 4 KiB 子页，写相邻只读子页时得到 `SIGSEGV`、`SEGV_ACCERR` 和准确的 `si_addr` | Linux 原生对照，要求 4 KiB 客机页 |
 | `memory.revoke-across-threads`、`memory.remap-across-threads` | 写线程继续执行客机代码，另一线程撤销写权限或在原地址换一份映射。写线程随后观测到新权限或新内存内容 | Linux 原生对照 |
 | `thread.pthread-tls-join` | 四个 pthread 各自保持 TLS 和虚拟 `x18`，共享计数正确，四个线程均可 `join` | Linux 对照和 macOS App Sandbox |
-| `thread.clone-set-clear-tid` | 观测父子双方的 TID 写入，以非私有 `FUTEX_WAIT` 等待子线程退出并清零 | 同上 |
+| `thread.clone-set-clear-tid` | 校验父子双方的 TID 写入，确认非私有 futex 等待者已进入 TID 字的队列，再验证子线程退出会清零并唤醒等待者 | 同上。ARM64 两条基线路径还会运行同一份静态 ELF |
 | `thread.futex-value-mismatch`、`thread.futex-timeout` | 值不匹配时得到 `EAGAIN`，无唤醒的等待得到 `ETIMEDOUT` | 同上 |
 | `thread.futex-wake-blocked`、`thread.futex-wait-wake-race` | 观测到一次 `WAKE` 返回 1，再以 128 轮竞争检查等待和唤醒是否丢事件 | 同上 |
 | `signal.targeted-pending` | 只在目标 TID 排队。同一普通信号合并，`sigtimedwait` 返回正确的发送者信息。不存在的 TID 或错误线程组返回 `ESRCH` | 同上 |
-| `signal.targeted-handler` | 目标线程停留在纯计算循环时进入处理器，返回后恢复被打断的 `x18` | 同上 |
+| `signal.targeted-handler` | 定向信号打断纯计算循环。ARM64 校验 `x18` 恢复，x86-64 用备用信号栈校验原栈下方的哨兵 | Linux 对照、Windows x86-64 |
+| `app.go-preempt`、`app.go-stress` | Go 异步抢占、协程栈回溯和完整的并发 HTTP 回环负载 | Linux 对照、macOS ARM64、Windows x86-64（CrossOver） |
 | `signal.futex-eintr` | 普通定向处理器中断私有 futex 等待，并向客机返回 `EINTR` | 同上 |
 
 ### 运行
@@ -147,6 +186,8 @@ python tests/elf-runtime/suite.py --backend windows-runtime --windows-dir work/w
 ```
 
 在 macOS 上给测试入口传入 `--crossover-wine` 和 `--crossover-bottle`，即可运行同一批 Windows 执行引擎用例。构建时加 `--engine-test`，bottle 保留映射到宿主根目录的 `Z:` 盘。AppContainer 隔离用例由普通 launcher 在 Windows 上执行。
+
+现有的 Windows `--go-preempt` 构建选项和 `app.go-preempt-x86-64` 用例名仍可用于运行同一个抢占用例。
 
 `--case loader.vdso` 可以单独跑 vDSO。`--vdso-elf` 可将同一个预编译的 ELF 用于 macOS worker 和 Linux 对照，报告会记录其 SHA-256。
 

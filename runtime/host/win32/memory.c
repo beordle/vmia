@@ -1,6 +1,6 @@
 #include "memory.h"
 #include "../../core/errno_map.h"
-#include "../../core/mm.h"
+#include "core/mm/mm.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -239,7 +239,7 @@ static DWORD host_protection(unsigned access) {
 // A shared mapping is a view of a section: of the file's for a host file, of the paging file for
 // anonymous memory and for the bytes of a file that never changes (an image file). A view starts
 // on a granule at a file offset that is a multiple of one, so it covers the whole granules the
-// mapping touches; core/mm.h's layout keeps those granules to the mapping. The view's pages that
+// mapping touches; core/mm/mm.h's layout keeps those granules to the mapping. The view's pages that
 // are not the guest's (before the mapping's first page; pages it no longer has) have no access.
 // Pages past the end of the file (the section ends there) have no view at all.
 //
@@ -599,7 +599,7 @@ static int map_shared(const MmSpace *space, uint64_t start, uint64_t size, unsig
     return 0;
 }
 
-// ---- The host's side of core/mm.h -----------------------------------------------------------------
+// ---- The host's side of core/mm/mm.h -----------------------------------------------------------------
 
 static int host_unmap(const MmSpace *space, uint64_t start, uint64_t size) {
     uint64_t end = start + size;

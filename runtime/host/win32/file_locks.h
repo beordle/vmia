@@ -7,7 +7,7 @@
 // Windows's own byte-range locks (LockFileEx) are no model for them: they are mandatory, so they
 // would block reads and writes; a range is unlocked only as it was locked, without merging,
 // splitting or converting; and nothing reports who holds a lock, which F_GETLK must. So the locks
-// are kept with Linux's rules by core (a lock set, core/file_lock.h) in a table that every
+// are kept with Linux's rules by core (a lock set, core/fd/file_lock.h) in a table that every
 // process using the file maps: a named section per file identity, the volume serial number and
 // file index that fstat reports as st_dev and st_ino, with a named mutex that guards it and a
 // named semaphore that wakes the threads waiting for a change. The objects are named in the
@@ -41,8 +41,8 @@
 // description that a fork child inherits counts as open in the child from when the child starts,
 // so its locks can be taken as released when the parent closes it before then.
 
-#include "../../core/file_lock.h"
-#include "../../core/waiter.h"
+#include "core/fd/file_lock.h"
+#include "core/event/waiter.h"
 
 #include <stdint.h>
 

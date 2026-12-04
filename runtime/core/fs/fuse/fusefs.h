@@ -3,11 +3,11 @@
 
 // A FUSE mount, as one more KernelFsOps (refactor/12-fuse.md, sections 3 and 6): every operation
 // is a request to the daemon over the mount's connection (core/fs/fuse/conn.h). The mount itself
-// is a record of the instance's mount namespace (core/mount_space.h) whose key is the
+// is a record of the instance's mount namespace (core/fs/mount_space.h) whose key is the
 // connection's channel; each process builds its own file system object from it, with its own
 // caches, and the open files live in the instance (KernelFuseShared) so that fork shares them.
 
-#include "../../mount_space.h"
+#include "core/fs/mount_space.h"
 
 #include <stdint.h>
 

@@ -1,0 +1,166 @@
+#include "host/linux/process_table.h"
+#include "host/linux/host_process.h"
+#include "host/linux/signals.h"
+#include "core/errno_map.h"
+#include "core/event/kernel_lock.h"
+#include "core/fd/files.h"
+#include "core/instance/instance.h"
+#include "core/task/sys_signal.h"
+#include "core/task/task.h"
+
+#include <errno.h>
+#include <limits.h>
+#include <linux/futex.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static void yield_host(void) { sched_yield(); }
+
+// A wait sleeps on the counter in shared memory: a futex that other workers wake. A kick or a
+// signal ends it as any blocking call (blocking_syscall).
+static int wait_children(void *context, KernelTask *task, _Atomic uint32_t *events, uint32_t seen) {
+    LinuxProcessHost *host = context;
+    if (!task) { // a sleep signals do not end: a kick or a host signal only returns early
+        kernel_block_begin(kernel_current);
+        syscall(SYS_futex, (uint32_t *)events, FUTEX_WAIT, seen, NULL, NULL, 0);
+        kernel_block_end(kernel_current);
+        return 0;
+    }
+    const uint64_t args[6] = {(uintptr_t)events, FUTEX_WAIT, seen};
+    return host->blocking_syscall(task, SYS_futex, args) == -LINUX_EINTR ? -LINUX_EINTR : 0;
+}
+
+// Wakes the parent's waits, and sends it the notice's SIGCHLD unless the host has: the host sends
+// it to a process's host parent, which is the one reporting the change when it is the guest
+// parent too. Otherwise (an orphan the broker reaped, whose guest parent is pid 1 or a subreaper)
+// the table's siginfo goes as it is, but for its code, which travels in si_errno: the host queues
+// a signal for another process only with a negative si_code (linux_signals_catch undoes it). Called by
+// the workers and the broker alike.
+static void notify_parent(void *context, const KernelPidNotice *notice) {
+    (void)context;
+    syscall(SYS_futex, (uint32_t *)notice->events, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+    if (!notice->signal || notice->host == getpid() || notice->host <= 0) return;
+    LinuxSignalfdSiginfo info = notice->info;
+    info.ssi_signo = (uint32_t)notice->signal;
+    linux_signals_queue(HOST_SIGNAL_PROCESS, (pid_t)notice->host, 0, &info);
+}
+
+// This worker's host children, reaped as they end, stop or continue: what the table learns from
+// the host. A guest process ends in the table when its host process is gone (and with it its
+// files and locks), with the host's wait status, which is the guest's.
+static struct {
+    pthread_mutex_t lock; // reaping
+    pthread_cond_t forked;
+    int running, forked_since;
+} reaper = {.lock = PTHREAD_MUTEX_INITIALIZER, .forked = PTHREAD_COND_INITIALIZER};
+
+static uint64_t time_ns(struct timeval time) {
+    return (uint64_t)time.tv_sec * 1000000000 + (uint64_t)time.tv_usec * 1000;
+}
+
+static void reap_host_children(void *context) {
+    LinuxProcessHost *host = context;
+    if (!host) return; // the broker reaps its own children
+    Instance *instance = host->instance;
+    KernelProcessTable *table = instance->processes;
+    pthread_mutex_lock(&reaper.lock);
+    for (;;) {
+        int status;
+        struct rusage usage;
+        pid_t pid = linux_reap_child(instance, &status, &usage);
+        if (pid <= 0) break;
+        if (WIFSTOPPED(status) || WIFCONTINUED(status))
+            kernel_ptable_stopped(table, kernel_ptable_pid_of_host(table, pid),
+                                  WIFSTOPPED(status) ? WSTOPSIG(status) : 0);
+        else
+            kernel_instance_process_gone(instance, pid, status, time_ns(usage.ru_utime),
+                                         time_ns(usage.ru_stime));
+    }
+    pthread_mutex_unlock(&reaper.lock);
+}
+
+// Waits for a host child to change, without reaping it, then reaps under the lock that a guest's
+// wait also takes (KernelProcessTableHost.collect): neither misses what the other reaped.
+static void *reaper_main(void *argument) {
+    for (;;) {
+        siginfo_t info;
+        if (!waitid(P_ALL, 0, &info, WEXITED | WSTOPPED | WCONTINUED | WNOWAIT | __WALL)) {
+            reap_host_children(argument);
+            continue;
+        }
+        if (errno == EINTR) continue;
+        // No children: until the next fork.
+        pthread_mutex_lock(&reaper.lock);
+        while (!reaper.forked_since) pthread_cond_wait(&reaper.forked, &reaper.lock);
+        reaper.forked_since = 0;
+        pthread_mutex_unlock(&reaper.lock);
+    }
+    return NULL;
+}
+
+// fork in the host, with the worker's own output flushed first so that it is not written twice.
+// The parent tells the open files (kernel_files_after_fork); the child does once it knows its
+// guest pid (become_child_process).
+static pid_t fork_host(KernelFiles *files) {
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid > 0 && files) kernel_files_after_fork(files, 0);
+    return pid;
+}
+
+// fork_host for guest process `pid`, with the reaper: in the parent, the table learns the child's
+// host pid before the reaper can see it end, and the reaper watches it, started at the first
+// child; it takes no signals. The child has no reaper until it forks in turn. The child starts
+// with no signals pending for `task` (the zygote's: its first thread's), as on Linux, and keeps
+// one sent to it as soon as the parent has its pid: the host's signals stay blocked until the
+// child's queues are cleared (kernel_signal_on_fork), so such a signal reaches the child's after
+// that. `files` are the open files the child inherits, which hear of the fork, or NULL.
+pid_t linux_process_fork(LinuxProcessHost *process_host, KernelFiles *files, KernelTask *task, int32_t pid) {
+    sigset_t all, previous;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &previous);
+    pthread_mutex_lock(&reaper.lock);
+    pid_t host = fork_host(files);
+    int error = errno;
+    if (!host) {
+        pthread_mutex_init(&reaper.lock, NULL);
+        pthread_cond_init(&reaper.forked, NULL);
+        reaper.running = reaper.forked_since = 0;
+        kernel_signal_on_fork(task);
+    } else if (host > 0) {
+        kernel_ptable_set_host(process_host->instance->processes, pid, host, 0);
+        reaper.forked_since = 1;
+        pthread_cond_signal(&reaper.forked);
+        if (!reaper.running) { // with every signal blocked, as the thread starts
+            pthread_t thread;
+            pthread_attr_t attributes;
+            pthread_attr_init(&attributes);
+            pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+            reaper.running = !pthread_create(&thread, &attributes, reaper_main, process_host);
+            pthread_attr_destroy(&attributes);
+        }
+    }
+    if (host) pthread_mutex_unlock(&reaper.lock);
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    errno = error;
+    return host;
+}
+
+// The table's own signals (a terminal's, a hangup's), as the kernel sends them: SI_KERNEL, from
+// nobody. Called by the workers and the broker alike.
+static void send_kernel_signal(void *context, int64_t host, int64_t vfork_thread, int signal) {
+    (void)context;
+    LinuxSignalfdSiginfo info = {.ssi_signo = (uint32_t)signal, .ssi_code = SI_KERNEL};
+    if (vfork_thread) linux_signals_queue(HOST_SIGNAL_VFORK, (pid_t)vfork_thread, (pid_t)host, &info);
+    else linux_signals_queue(HOST_SIGNAL_PROCESS, (pid_t)host, 0, &info);
+}
+
+const KernelProcessTableHost linux_process_table_host = {
+    .yield = yield_host, .alive = linux_host_alive, .wait = wait_children, .collect = reap_host_children,
+    .notify = notify_parent, .signal = send_kernel_signal};

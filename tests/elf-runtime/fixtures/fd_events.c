@@ -168,7 +168,9 @@ __attribute__((used)) static _Noreturn void run_tests(void) {
     CHECK(wait_events(queue, output, 2, 25) == 0 && monotonic_ns() - start >= 20000000, 25);
     uint64_t value;
     CHECK(call(SYS_READ, counter, ADDRESS(&value), sizeof(value)) == -11, 26);
-    CHECK(call(SYS_READ, counter, ADDRESS(&value), 0) == -22 && send_count(counter, UINT64_MAX) == -22, 27);
+    CHECK(call(SYS_READ, counter, ADDRESS(&value), 0) == -22 &&
+          call(SYS_WRITE, counter, ADDRESS(&value), 0) == -22 &&
+          send_count(counter, UINT64_MAX) == -22, 27);
 
     long stack = syscall6(SYS_MMAP, 0, 65536, 3, 0x22, -1, 0);
     CHECK(stack > 0, 28);

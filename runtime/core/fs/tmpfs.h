@@ -23,10 +23,11 @@
 // One lock word guards every record of a store (kernel_ptable_lock_word, so that a process that
 // died holding it does not wedge the instance); the store of a process of its own has a mutex.
 
-#include "../fs.h"
+#include "core/fs/fs.h"
 #include "../host_sync.h"
+#include "core/instance/instance_limits.h"
 #include "../types.h"
-#include "../waiter.h"
+#include "core/event/waiter.h"
 
 #include <stdint.h>
 
@@ -34,6 +35,7 @@ struct Instance;
 struct KernelProcessTable;
 struct SnapshotWriter;
 struct SnapshotReader;
+struct GuestMemory;
 
 enum {
     // Nodes and names of every tmpfs of one instance together: ENOSPC beyond, as Linux's
@@ -45,7 +47,7 @@ enum {
     KERNEL_TMPFS_MOUNTS = 8,
     KERNEL_TMPFS_MOUNT_NAME = 32,
     KERNEL_TMPFS_MAGIC = 0x53504d54, // "TMPS"
-    KERNEL_TMPFS_VERSION = 1,
+    KERNEL_TMPFS_VERSION = 3,
 };
 
 // A node. Free when `mount` is 0. Indices of other records are index + 1, 0 for none.
@@ -57,9 +59,12 @@ typedef struct {
     uint32_t mount;          // its mount (index + 1)
     uint32_t generation;     // moves when the record is freed: a directory handle of the old node is stale
     uint32_t first, last;    // a directory's entries, in the order of their cookies
-    uint32_t entry;          // the entry a directory other than a root has, linked or not
+    uint32_t entry;          // a directory's entry, or a memfd's detached label
     uint32_t subdirectories;
-    uint32_t next_free;
+    uint32_t next_free;      // free list, or the list of memfds held only by a mapping
+    uint32_t seals;
+    uint8_t memfd;
+    KernelObjectId mapping;  // a memfd's shared memory object
     uint64_t ino;            // unique in the store, never reused
     int64_t next_cookie;     // a directory's next getdents position
     KernelTimespec atime, mtime, ctime;
@@ -91,6 +96,19 @@ typedef struct {
     uint64_t bytes;                     // what the objects of its files hold, for statfs
 } KernelTmpMount;
 
+typedef struct {
+    int64_t offset;
+    unsigned flags;
+} KernelTmpFileState;
+
+// A regular file's promoted open description. Its ID and process holds are in the instance
+// object table. The description owns one reference to the inode and to its original name.
+typedef struct {
+    KernelObjectId id;
+    uint32_t node, entry;
+    KernelTmpFileState state;
+} KernelTmpDescription;
+
 typedef struct KernelTmpStore {
     uint32_t magic, version, size, reserved;
     _Atomic uint32_t lock;
@@ -98,11 +116,13 @@ typedef struct KernelTmpStore {
     _Atomic uint32_t dropped;
     uint32_t free_nodes, free_entries; // the free lists
     uint32_t used_nodes, used_entries; // records above these were never used
-    uint32_t reserved2[2];
+    uint32_t mapped_only;    // memfd nodes retained after the last FD reference
+    uint32_t reserved2;
     uint64_t next_ino, next_object;
     KernelTmpMount mounts[KERNEL_TMPFS_MOUNTS];
     KernelTmpNodeRecord nodes[KERNEL_TMPFS_NODES];
     KernelTmpEntryRecord entries[KERNEL_TMPFS_ENTRIES];
+    KernelTmpDescription descriptions[KERNEL_OBJECTS]; // by object ID index
 } KernelTmpStore;
 
 // Formats zeroed memory as an empty store: it touches only the header, so that the records cost
@@ -123,6 +143,7 @@ typedef struct KernelTmpFs {
     KernelMutex lock;                 // a store of its own
     uint32_t mount;                   // its index in store->mounts
     int owns_store;
+    int track_regular_opens; // give regular files a process-owned instance description on open
     // How a blocking open of a FIFO drops and retakes the process's locks; optional.
     const KernelBlockHooks *block;
     KernelTmpCache *cache;   // by node index; made on first use
@@ -133,7 +154,7 @@ typedef struct KernelTmpFs {
     uint32_t restored_count;
 } KernelTmpFs;
 
-// core/ follows the symbolic links of paths it resolves (core/fs.h). A link tmpfs follows itself
+// core/ follows the symbolic links of paths it resolves (core/fd/files.h). A link tmpfs follows itself
 // (the last component of a path given straight to it) stays inside it: an absolute target starts
 // from its root, and ".." stops there.
 extern const KernelFsOps kernel_tmpfs_ops;
@@ -149,11 +170,22 @@ int kernel_tmpfs_attach(KernelTmpFs *fs, struct Instance *instance, const char *
 // The process ends: its open files of `fs` let go of the store's records now, as Linux closes a
 // process's files before its parent can reap it. Its views and handles go with the process.
 void kernel_tmpfs_process_exit(KernelTmpFs *fs);
+void kernel_tmpfs_rights_exit(struct Instance *instance);
+void kernel_tmpfs_rights_destroy(struct Instance *instance);
+
+int kernel_tmpfs_memfd_create(struct Instance *instance, GuestFdTable *files, const struct GuestMemory *memory,
+                              uint64_t name, uint32_t flags);
+int kernel_tmpfs_is_memfd(const GuestFdResource *resource);
+struct MmSource;
+typedef int64_t (*KernelTmpfsMap)(void *context, const uint64_t args[6], const struct MmSource *source);
+int64_t kernel_tmpfs_memfd_map(const GuestFdResource *resource, const uint64_t args[6],
+                               KernelTmpfsMap map, void *context);
+void kernel_tmpfs_note_mapping(KernelTmpFs *fs, uint64_t ino, KernelObjectId mapping);
 
 // ---- Snapshots ------------------------------------------------------------------------------------
 //
 // A tmpfs is saved whole: its tree (names, types, modes, owners, times, link targets) and its files'
-// bytes, in one SNAPSHOT_TMPFS section per mount (core/snapshot.c), and restored into the restoring
+// bytes, in one SNAPSHOT_TMPFS section per mount (core/snapshot/snapshot.c), and restored into the restoring
 // instance's tmpfs of the same name, which must be empty, with the same inode numbers, so that open
 // files and shared mappings of its files find them again (kernel_tmpfs_snapshot_node).
 
@@ -175,6 +207,15 @@ int kernel_tmpfs_file_identity(const GuestFdResource *resource, char *mount, siz
 // Opens node `ino` of `fs`, linked or not, as an open file with `open_flags` at `offset`: what a
 // restore makes of a file kernel_tmpfs_file_identity described. 0 or a negative Linux errno.
 int kernel_tmpfs_open_node(KernelTmpFs *fs, uint64_t ino, unsigned open_flags, int64_t offset, GuestFdResource *out);
+// For a descriptor crossing to a new worker: promote a regular file of the instance's tmpfs,
+// and return 1 with its ID and optionally its mount name. 0 for another resource, or a negative errno.
+int kernel_tmpfs_share_file(const GuestFdResource *resource, char *mount, size_t capacity, KernelObjectId *id);
+// Builds the worker's wrapper for a description whose hold was reserved by fork_prepare.
+int kernel_tmpfs_adopt_file(KernelTmpFs *fs, KernelObjectId id, GuestFdResource *out);
+// Adopt directly from the instance store when the process has no view of the original mount.
+int kernel_tmpfs_adopt_description(struct Instance *instance, KernelObjectId id, const char *mount, GuestFdResource *out);
+// Install under the receiving process's FD lock and an outstanding SCM_RIGHTS receipt.
+int kernel_tmpfs_install_right(struct Instance *instance, GuestFdTable *files, KernelObjectId id, unsigned fd_flags);
 // The name `fs` was attached by ("/dev/shm"), which a snapshot records it by.
 const char *kernel_tmpfs_name(const KernelTmpFs *fs);
 // Whether a mapping's identity (GuestRegion.object, KernelFileOps.memory_object) names a file of

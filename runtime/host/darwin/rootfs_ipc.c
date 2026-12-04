@@ -232,7 +232,7 @@ static int received(const Rootfs *fs, const RootfsMessage *message, size_t bytes
 }
 
 void rootfs_serve(const Rootfs *fs, int channel, LocalNamespace *local, InstanceJobs *jobs) {
-    union { RootfsMessage fs; JobRequest job; uint32_t magic; } packet;
+    union { RootfsMessage fs; JobRequest job; KernelBrokerRequest broker; uint32_t magic; } packet;
     int fds[5];
     size_t count;
     ssize_t size = ipc_receive(channel, &packet, sizeof(packet), fds, 5, &count, MSG_DONTWAIT);
@@ -240,6 +240,8 @@ void rootfs_serve(const Rootfs *fs, int channel, LocalNamespace *local, Instance
     if (size == sizeof(JobRequest) && packet.magic == INSTANCE_JOB_MAGIC && count <= 2 &&
         (jobs || packet.job.operation == JOB_TTY_SET_STREAM_MODE)) {
         instance_jobs_serve(jobs, &packet.job, fds[0], count == 2 ? fds[1] : -1);
+    } else if (jobs && size == sizeof(KernelBrokerRequest) && packet.magic == KERNEL_BROKER_MAGIC && count <= 2) {
+        instance_jobs_broker(jobs, &packet.broker, fds[0], count == 2 ? fds[1] : -1);
     } else {
         RootfsReply reply = {0};
         int file = -1;

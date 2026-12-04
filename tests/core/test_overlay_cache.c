@@ -1,5 +1,5 @@
 // overlayfs (core/fs/overlayfs.h) walked node by node under the directory entry cache
-// (core/dcache.h), as the Windows worker's root is: an upper tmpfs whose store the instance shares
+// (core/fs/dcache.h), as the Windows worker's root is: an upper tmpfs whose store the instance shares
 // over an image (imagefs), with the instance's journal in shared memory. The overlay is TRUST
 // (the image is IMMUTABLE, the tmpfs TRUST): a walk the cache knows asks no layer anything, and
 // what one process changes (copy-ups, whiteouts, opaque directories, renames across layers,
@@ -7,11 +7,11 @@
 // came through in its cache, as its working directory and as open directories. A tmpfs of the
 // instance's on its own, at /tmp, is TRUST as well.
 
-#include "cred.h"
-#include "dcache.h"
+#include "core/task/cred.h"
+#include "core/fs/dcache.h"
 #include "guest_calls.h"
-#include "instance.h"
-#include "task.h"
+#include "core/instance/instance.h"
+#include "core/task/task.h"
 #include "fs/imagefs.h"
 #include "fs/kernfs.h"
 #include "fs/overlayfs.h"

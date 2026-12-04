@@ -2,10 +2,10 @@
 #define ELF_RUNTIME_CORE_FS_BUILTIN_H
 
 // The kernel's own file systems of one process (core/fs/kernfs.h), which a host mounts on its
-// mount table (core/fs.h) with kernel_builtin_mount.
+// mount table (core/fd/files.h) with kernel_builtin_mount.
 
-#include "../fd_table.h"
-#include "../fs.h"
+#include "core/fd/fd_table.h"
+#include "core/fd/files.h"
 #include "../guest.h"
 #include "filemount.h"
 #include "kernfs.h"

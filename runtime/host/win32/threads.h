@@ -5,8 +5,8 @@
 // that hands out tids, counts the threads and visits them (for the signals sent to them,
 // host/win32/signals.c). Each worker embeds a WindowsGuestThread in its own thread object.
 
-#include "../../core/futex.h"
-#include "../../core/task.h"
+#include "core/event/futex.h"
+#include "core/task/task.h"
 
 #include <stddef.h>
 
@@ -28,7 +28,7 @@ typedef struct WindowsGuestThread {
 // The process's first thread, whose tid is the pid: the registry's only one.
 void windows_threads_start(WindowsGuestThread *main, KernelProcess *process);
 
-// A thread `parent` creates (core/sys_task.h, kernel_task_clone): registered under `tid`, the
+// A thread `parent` creates (core/task/sys_task.h, kernel_task_clone): registered under `tid`, the
 // process table's, or with 0 a new tid of the registry's own, which it returns. Its clear_tid is
 // the caller's to set.
 uint32_t windows_thread_add(WindowsGuestThread *child, const WindowsGuestThread *parent, uint32_t tid);
@@ -50,12 +50,12 @@ void windows_threads_for_each(void (*visit)(KernelTask *task, void *context), vo
 
 // Holds the registry exclusively, which keeps every poster of signals out (host/win32/signals.c posts
 // with it held shared): the calling thread's vfork moves its task between processes meanwhile
-// (core/vfork.h, the host's part).
+// (core/task/vfork.h, the host's part).
 void windows_threads_lock(void);
 void windows_threads_unlock(void);
 
 // A signal was posted that `task` may take, or it is to end (HostThread.interrupt): its
-// interruptible wait, kernel (core/waiter.h) or host (windows_wait_interruptible), ends, and guest
+// interruptible wait, kernel (core/event/waiter.h) or host (windows_wait_interruptible), ends, and guest
 // code it runs stops at a safe point where the engine can deliver signals
 // (windows_threads_set_kick). Called with the registry locked, or with the thread in its
 // process's thread list (KernelProcess.tasks) under that list's locks, so that the thread stays.

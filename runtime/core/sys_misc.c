@@ -5,11 +5,11 @@
 #include "errno_map.h"
 #include "fs/kernfs.h"
 #include "net/identity.h"
-#include "process_table.h"
-#include "signalfd.h"
-#include "sys_cred.h"
-#include "sys_file.h"
-#include "sys_process.h"
+#include "core/instance/process_table.h"
+#include "core/task/signalfd.h"
+#include "core/task/sys_cred.h"
+#include "core/fd/sys_file.h"
+#include "core/task/sys_process.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -105,7 +105,7 @@ int64_t prctl_guest(const GuestMemory *memory, const uint64_t args[6]) {
     }
 }
 
-// prctl: the credential options are core/sys_cred.h's, the subreaper the process table's, the rest
+// prctl: the credential options are core/task/sys_cred.h's, the subreaper the process table's, the rest
 // prctl_guest's.
 int64_t prctl_task(KernelTask *task, const uint64_t args[6]) {
     enum { PR_GET_DUMPABLE = 3, PR_SET_DUMPABLE = 4, PR_SET_NAME = 15, PR_SET_CHILD_SUBREAPER = 36,

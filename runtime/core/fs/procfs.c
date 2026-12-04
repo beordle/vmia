@@ -3,10 +3,11 @@
 #include "kernfs.h"
 #include "../abi_wire.h"
 #include "../errno_map.h"
-#include "../instance.h"
+#include "core/fd/files.h"
+#include "core/instance/instance.h"
 #include "../net/identity.h"
 #include "../net/loopback.h"
-#include "../sys_cred.h"
+#include "core/task/sys_cred.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -206,7 +207,7 @@ static int64_t next_socket(void *context, KernelLoopbackName *cursor, KernelLoop
 // ---- Processes ----------------------------------------------------------------------------------
 //
 // /proc/PID for every process of the instance, and /proc/PID/task/TID for its threads, from the
-// process table (core/process_table.h): ids, parents, groups, sessions, states, names, and the
+// process table (core/instance/process_table.h): ids, parents, groups, sessions, states, names, and the
 // program each published (KernelPidProgram). What lives only in a process's own memory (its
 // address space, environment, descriptors, working directory) is shown to that process alone;
 // another process gets EACCES, as Linux gives for a process that is not dumpable. Without a

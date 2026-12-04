@@ -20,7 +20,7 @@ Two things never change:
 
 ## 1. Credentials
 
-`KernelCredentials` (`core/cred.h`) is Linux's `struct cred` without user namespaces:
+`KernelCredentials` (`core/task/cred.h`) is Linux's `struct cred` without user namespaces:
 
 | Field | Meaning |
 | --- | --- |
@@ -33,7 +33,7 @@ Two things never change:
 
 **Credentials are values.** No code changes a field in place. Every call that changes them
 (`setuid`, `setresgid`, `capset`, `prctl`, `execve`, ...) copies the thread's credentials, computes
-the new value with the pure functions of `core/cred.c`, and stores the whole value
+the new value with the pure functions of `core/task/cred.c`, and stores the whole value
 (`kernel_cred_commit`). The pure functions take the old value and the arguments and return the new
 value or an errno, so the unit tests (`tests/core/test_cred.c`) run every rule without a process.
 
@@ -41,7 +41,7 @@ value or an errno, so the unit tests (`tests/core/test_cred.c`) run every rule w
 `__nptl_setxid`, musl's `__synccall`) makes every thread of a process call the system call itself,
 so per-thread storage gives the process-wide result the program expects. `clone` (a thread),
 `fork`, `vfork` and the Windows fork snapshot inherit the creating thread's credentials. A vfork
-child that changes its credentials (before `execve`) does not change its parent's: `core/vfork.c`
+child that changes its credentials (before `execve`) does not change its parent's: `core/task/vfork.c`
 keeps the parent's and puts them back.
 
 **The default identity.** Root: every id 0, `groups` empty, permitted, effective and bounding sets
@@ -97,7 +97,7 @@ code that only wants "who is asking" (and for the in-kernel `AF_UNIX` work, whic
 
 ## 3. The system calls
 
-All in `core/sys_cred.c`, the same handler for x86-64 and aarch64, registered in both dispatch
+All in `core/task/sys_cred.c`, the same handler for x86-64 and aarch64, registered in both dispatch
 tables of `core/linux.c`:
 
 | Call | x86-64 | aarch64 | Rule (Linux, capabilities(7)) |
@@ -198,8 +198,8 @@ set-group-ID, when they get the directory's group (and a new directory the bit t
 
 ## 5. Permission checks
 
-All decisions are core's: `core/cred.c` holds Linux's rules as pure functions of credentials and
-the file's `KernelStat`; `core/sys_file.c`, `core/fs.c` and `core/sys_exec.c` call them before they
+All decisions are core's: `core/task/cred.c` holds Linux's rules as pure functions of credentials and
+the file's `KernelStat`; `core/sys_file.c`, `core/fs.c` and `core/task/sys_exec.c` call them before they
 ask a file system to do anything; and the file systems no longer check (tmpfs, overlayfs and FUSE
 lose their own checks). `kernel_fs_permitted(mode, uid, gid, access)` stays, as the current thread's
 `kernel_cred_permission`.

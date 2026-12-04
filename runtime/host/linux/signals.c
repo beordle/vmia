@@ -5,13 +5,13 @@
 #include "signals.h"
 #include "zygote.h"
 #include "../../core/errno_map.h"
-#include "../../core/fasync.h"
-#include "../../core/process_table.h"
-#include "../../core/socket.h"
-#include "../../core/sys_process.h"
-#include "../../core/sys_signal.h"
-#include "../../core/sys_task.h"
-#include "../../core/task.h"
+#include "core/fd/fasync.h"
+#include "core/instance/process_table.h"
+#include "core/net/socket.h"
+#include "core/task/sys_process.h"
+#include "core/task/sys_signal.h"
+#include "core/task/sys_task.h"
+#include "core/task/task.h"
 #include "../posix/host_file.h"
 
 #include <errno.h>
@@ -40,7 +40,7 @@ enum {
     // Job control's signals (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, SIGCONT) go as
     // LINUX_KICK_SIGNAL, which every worker catches, with the guest's signal in GUEST_SIGINFO_JOB
     // (job_signals): a host SIGSTOP would stop the receiver wherever it is, its locks held
-    // (core/sys_signal.c, "Stops"), and the host delivers the standard signals lowest first, a
+    // (core/task/sys_signal.c, "Stops"), and the host delivers the standard signals lowest first, a
     // SIGCONT before the stop sent ahead of it; one real-time signal keeps them in order.
     GUEST_SIGINFO_TAG = 0x4b43,
     // The same for a signal of a vfork child, which goes to the host thread it runs on
@@ -77,7 +77,7 @@ static int names_sender(int signal, int code) {
 }
 
 // What a terminal sends its foreground group: the host's line discipline sends it to the host's,
-// which holds every worker of the instance (core/sys_process.h, "Terminals").
+// which holds every worker of the instance (core/task/sys_process.h, "Terminals").
 static int terminal_signal(int signal) {
     return signal == SIGINT || signal == SIGQUIT || signal == SIGTSTP || signal == SIGWINCH;
 }
@@ -93,7 +93,7 @@ static uint32_t job_signal_index(int signal) {
 
 // Who a host signal is for: the host process's own (worker.process) or its receiving thread as one
 // of its threads; the process the receiving thread runs (one that thread caused itself); or the
-// vfork child that thread runs (core/vfork.h), or its one thread.
+// vfork child that thread runs (core/task/vfork.h), or its one thread.
 typedef enum { FOR_PROCESS, FOR_THREAD, FOR_RUNNING, FOR_VFORK, FOR_VFORK_THREAD } SignalFor;
 
 // The guest's siginfo of host signal `signal` with `info`, and who it is for.
@@ -160,7 +160,7 @@ void linux_signals_catch(int signal, siginfo_t *info, void *context) {
     KernelProcess *running = task ? task->process : host->process;
     switch (to) {
     case FOR_PROCESS:
-        // At the thread a vfork child runs on (core/vfork.h): the parent's, whose other threads
+        // At the thread a vfork child runs on (core/task/vfork.h): the parent's, whose other threads
         // take it. This thread passes it on as it next delivers.
         kernel_signal_post(host->process, running == host->process ? task : NULL, HOST_SIGNAL_PROCESS, &record);
         if (running != host->process) interrupt_task(task);
@@ -224,7 +224,7 @@ static void route_signal(int signal, HostSignalRoute route) {
 
 // The host's default action, which is Linux's: the signal is raised on this thread with it. Never
 // a stop: the kernel parks a stopped process itself (job_stopped). The guest's core dump is the
-// kernel's to report (core/process_table.h, kernel_ptable_exit): the host dumps none of the worker.
+// kernel's to report (core/instance/process_table.h, kernel_ptable_exit): the host dumps none of the worker.
 static void default_action(int signal) {
     static const struct rlimit no_core = {0, 0};
     syscall(SYS_prlimit64, 0, RLIMIT_CORE, &no_core, NULL);
@@ -314,7 +314,7 @@ static int64_t send_signal(KernelTask *sender, HostSignalTarget kind, int32_t ta
     return result < 0 ? -(int64_t)errno : result;
 }
 
-// The process stopped by `signal`, or continued (0), in the kernel (core/sys_signal.c, "Stops"):
+// The process stopped by `signal`, or continued (0), in the kernel (core/task/sys_signal.c, "Stops"):
 // guest pid 1's tells the broker, its host parent, which follows a stop of the terminal's (^Z) so
 // that the caller's shell sees its job stop (host/linux/broker.c, follow_first).
 static void job_stopped(int signal) {
@@ -328,7 +328,7 @@ static const HostProc host_proc = {.route_signal = route_signal,
                                    .job_stopped = job_stopped,
                                    .start_exec = linux_zygote_exec};
 
-// ---- Signal-driven I/O (core/fasync.h) ---------------------------------------------------------
+// ---- Signal-driven I/O (core/fd/fasync.h) ---------------------------------------------------------
 //
 // The host kernel watches the files: a file with an owner or O_ASYNC is owned in the host by the
 // worker's watch thread (F_SETOWN_EX, F_OWNER_TID), which gets ASYNC_SIGNAL with the host

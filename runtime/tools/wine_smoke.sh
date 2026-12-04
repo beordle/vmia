@@ -333,9 +333,20 @@ tr -d '\r' <"$out/scope.raw" >"$out/scope.out"
 known_failures "$out/scope.out" "$repository/tests/windows/scope_expected_failures.txt" "wine smoke: scope" ||
     problems=1
 
+# TCP/UDP sockets transferred to a process that did not inherit the description.
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$scope_command --inet-rights") >"$out/inet-rights.raw" 2>&1 </dev/null ||
+    status=$?
+tr -d '\r' <"$out/inet-rights.raw" >"$out/inet-rights.out"
+if [ "$status" -ne 0 ] || ! grep -qx DONE "$out/inet-rights.out"; then
+    printf 'wine smoke: internet socket rights failed (status %s)\n' "$status"
+    tail -n 20 "$out/inet-rights.out"
+    problems=1
+fi
+
 # Process creation (tests/linux/spawn.c): fork, fork+exec, vfork+exec and posix_spawn, from a
 # process with threads too, and a vfork child that is a process of its own on its parent's thread
-# (core/vfork.h): beside a sibling thread, killed by a signal alone, and with nothing pending.
+# (core/task/vfork.h): beside a sibling thread, killed by a signal alone, and with nothing pending.
 # Fewer rounds than tests/linux/run.sh: each child is a new worker. The program execs itself by its
 # guest path, /t/spawn. It runs twice: position-independent (8 rounds), and with a fixed address
 # (2 rounds), as tests/linux/run.sh builds it, where each execve needs the very addresses the

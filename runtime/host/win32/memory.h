@@ -5,7 +5,7 @@
 // address space (the arena), which holds guest memory only: a fork child (host/win32/fork.h), whose
 // own start allocates as its parent's did, finds the guest's addresses free there.
 //
-// The memory system calls are core/mm.h's, with the arena as the window; this file gives them
+// The memory system calls are core/mm/mm.h's, with the arena as the window; this file gives them
 // the host's primitives. Windows reserves address space in units of its allocation granularity
 // (64 KiB), coarser than a guest page: a range the guest maps privately may lie in reservations
 // that already exist, which it commits, and in free address space, which it reserves first. Those
@@ -19,7 +19,7 @@
 // process and what the file holds; of a paging-file section for anonymous memory and for an image
 // file, which never changes. The section's handle is inheritable, and a fork child maps it again
 // at the same address (windows_allocations_list). A view starts on a granule at a file offset that
-// is a multiple of one and owns every granule it touches, which core/mm.h's layout leaves to it:
+// is a multiple of one and owns every granule it touches, which core/mm/mm.h's layout leaves to it:
 // - The kernel places a shared file mapping as far into a granule as its offset is into one, so
 //   any page-aligned offset works. MAP_FIXED at an address that is not (offset - address a
 //   multiple of 64 KiB) is EINVAL, as is a shared MAP_FIXED whose granules hold other guest
@@ -39,11 +39,11 @@
 // Callers serialize the calls that change the memory and keep readers of GuestMemory out meanwhile.
 
 #include "../../core/guest.h"
-#include "../../core/mm.h"
+#include "core/mm/mm.h"
 
 typedef struct WindowsAllocation WindowsAllocation;
 
-// The guest's address space as core/mm.h's memory system calls see it, with the arena as its
+// The guest's address space as core/mm/mm.h's memory system calls see it, with the arena as its
 // window, for what maps memory at addresses it chooses itself (a snapshot's restore).
 MmSpace windows_memory_space(GuestMemory *memory, WindowsAllocation **allocations);
 // Marks in `map`, one byte per 4 KiB page, the pages of [start, start + size) that were never
@@ -51,7 +51,7 @@ MmSpace windows_memory_space(GuestMemory *memory, WindowsAllocation **allocation
 // Linux errno.
 int windows_memory_untouched(uint64_t start, uint64_t size, unsigned char *map);
 
-// New guest memory for the loader, where core/mm.h's layout puts it given what `memory` holds
+// New guest memory for the loader, where core/mm/mm.h's layout puts it given what `memory` holds
 // (mm_place_with; `hint`: MM_ARENA_PROGRAMS for the program, 0 for the rest), skipping address
 // space that is not free. VirtualAlloc's `type` and `protection`, and its result; the
 // reservation spans whole units of the allocation granularity.
@@ -75,7 +75,7 @@ int windows_msync(GuestMemory *memory, WindowsAllocation **allocations, uint64_t
                   uint64_t flags);
 int windows_munmap(GuestMemory *memory, WindowsAllocation **allocations, uint64_t start, uint64_t size);
 int windows_mincore(GuestMemory *memory, uint64_t start, uint64_t size, uint64_t vector);
-// brk(2) (core/mm.h's mm_brk): the heap is [start, *brk).
+// brk(2) (core/mm/mm.h's mm_brk): the heap is [start, *brk).
 uint64_t windows_brk(GuestMemory *memory, WindowsAllocation **allocations, uint64_t start, uint64_t *brk,
                      uint64_t request);
 void windows_release_allocations(WindowsAllocation *allocations);

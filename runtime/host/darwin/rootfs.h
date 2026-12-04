@@ -18,7 +18,7 @@
 
 #define ROOTFS_PATH_MAX KERNEL_PATH_MAX
 
-// What a request asks. The file system queries are KernelFsOps calls (core/fs.h) and the calls on
+// What a request asks. The file system queries are KernelFsOps calls (core/fs/fs.h) and the calls on
 // an open file that the sandbox keeps from the worker; the socket queries serve the guest's Unix
 // socket names (local_namespace.h).
 enum RootfsQuery {

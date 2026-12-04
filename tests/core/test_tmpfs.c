@@ -1,11 +1,11 @@
 // tmpfs (core/fs/tmpfs.c) as a guest sees it: mounted at /tmp, next to /proc, in a mount table
-// whose root is another tmpfs, and driven through core's file system calls (core/sys_file.h).
+// whose root is another tmpfs, and driven through core's file system calls (core/fd/sys_file.h).
 // The first case is the guest smoke test's check_filesystem (tests/linux/smoke.c), call for call.
 
-#include "cred.h"
+#include "core/task/cred.h"
 #include "guest_calls.h"
-#include "pipe.h"
-#include "sys_file.h"
+#include "core/event/pipe.h"
+#include "core/fd/sys_file.h"
 #include "fs/builtin.h"
 
 #include <pthread.h>
@@ -517,7 +517,7 @@ static void test_tmpfile_and_fifo(void) {
 
 int main(void) {
     // An ordinary user, as --user 1000 makes the instance's first process: core/ checks its
-    // permissions (core/sys_file.c), whatever the file system.
+    // permissions (core/fd/sys_file.c), whatever the file system.
     kernel_identity_configure(&(KernelIdentity){.uid = 1000, .gid = 1000});
     setup();
     test_smoke_sequence();

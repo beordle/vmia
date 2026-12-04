@@ -3,7 +3,7 @@
 
 #include "worker.h"
 #include "../../core/guest.h"
-#include "../../core/waiter.h"
+#include "core/event/waiter.h"
 
 extern const GuestFdEventOps windows_fd_events;
 // Sets up epoll, poll and select over `files`; their waits sleep through `hooks` (the x64
@@ -14,6 +14,7 @@ void windows_events_init_hooks(GuestFdTable *files, KernelBlockHooks hooks);
 void windows_events_init(GuestFdTable *files, SRWLOCK *fd_lock, SRWLOCK *memory_lock);
 // The process's epoll instances, for a restore to make them again (KernelSnapshotRestore.epolls).
 struct KernelEpollRegistry *windows_events_registry(void);
+uint32_t windows_events_poll_ready(uintptr_t handle, unsigned kind);
 void windows_events_notify(void);
 
 #endif

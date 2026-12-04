@@ -41,7 +41,7 @@
 
 ## 8.5 目录归位
 
-由 [19-layout.md](19-layout.md) 取代并完成：`runtime/` 顶层是 `abi/`、`arch/`、`cli/`、`core/`、`display/`、`engine/`、`host/`、`tools/`、`worker/`（另有文档目录 `refactor/`），`linux/`、`macos/`、`windows/` 不再存在。与本节原来的设想不同，没有 `launcher/<os>/`：launcher、broker、supervisor 这些宿主进程和宿主原语一起在 `host/<os>/`，免得出现第二条按宿主分的目录轴（19-layout.md 第 1 节）。`core/linux.c` 拆成 `core/trace.c`、`core/sys_misc.c`、`core/syscall.c`，`guest_initial_stack` 进了 `core/program.c`。
+由 [19-layout.md](19-layout.md) 取代并完成：`runtime/` 顶层是 `abi/`、`arch/`、`cli/`、`core/`、`display/`、`engine/`、`host/`、`tools/`、`worker/`（另有文档目录 `refactor/`），`linux/`、`macos/`、`windows/` 不再存在。与本节原来的设想不同，没有 `launcher/<os>/`：launcher、broker、supervisor 这些宿主进程和宿主原语一起在 `host/<os>/`，免得出现第二条按宿主分的目录轴（19-layout.md 第 1 节）。`core/linux.c` 拆成 `core/trace.c`、`core/sys_misc.c`、`core/syscall.c`，`guest_initial_stack` 进了 `core/task/program.c`。
 
 ## 8.6 启动预算
 
@@ -49,7 +49,7 @@ Linux worker 跑一个静态 hello 的测法是 `perf stat -r 200`，在 4 核�
 
 - **新实例的共享内存是零，零就是空**（`core/instance.h`）。
   - `KernelInstanceShared` 来自新的匿名共享映射（Windows 上是新 section），本来就是零。各表的 `*_format` 只写不为零的头部和计数，不再清整张表，所以只碰到用到的页。
-  - 复用内存的路径自己清零：快照恢复（`core/snapshot.c`）用 `calloc`，macOS 的 `instance_jobs.c` 也一样。
+  - 复用内存的路径自己清零：快照恢复（`core/snapshot/snapshot.c`）用 `calloc`，macOS 的 `instance_jobs.c` 也一样。
   - 进程表记下用过的槽数（`KernelPidTable.used`），查找和遍历只走用过的槽。所以 4096 个槽的表在启动时只碰头一页。
 - **宿主的 CPU 每个实例只读一次**（`abi/cpu_model.h` 的 `GuestHostCpu`）。
   - 记录的内容是模型、XSAVE 布局、`xstate_aligned` 和不变 TSC。

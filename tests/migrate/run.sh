@@ -43,7 +43,7 @@ sh "$runtime/tools/build_windows.sh" "$out/windows" --zig "$zig" --engine-test >
 # fixed-address program's are not.
 # The guest reaches the program and the files that tell it to go on by their paths, on both
 # workers. The Windows worker's host directories encode names a Windows file system cannot hold
-# as they are (core/namecodec.h: uppercase letters among them), so a path with such a name, such as
+# as they are (core/fs/namecodec.h: uppercase letters among them), so a path with such a name, such as
 # check_build's OUT_DIR/M, is another file there: these files are in a directory whose path is the
 # same to both.
 guest_dir=/tmp/vmia-migrate-$$

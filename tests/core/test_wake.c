@@ -1,13 +1,13 @@
-// Waking another process's thread (core/wake.h): the notifier's own waiters, a real second
+// Waking another process's thread (core/event/wake.h): the notifier's own waiters, a real second
 // process woken through its doorbell and relay over MAP_SHARED memory, and a dead process's
 // doorbell going free.
 
 #include "check.h"
 #include "errno_map.h"
-#include "fd_events.h"
+#include "core/fd/fd_events.h"
 #include "host_sync.h"
-#include "process_table.h"
-#include "wake.h"
+#include "core/instance/process_table.h"
+#include "core/event/wake.h"
 
 #include <sched.h>
 #include <string.h>

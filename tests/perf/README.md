@@ -74,7 +74,7 @@ warmup batch, and prints `ns/op`. The loop is in the guest, so the comparators' 
 | `sys.getpid` | the bare round trip: guest `syscall` to the kernel layer and back |
 | `sys.pipe-rw` | `write` then `read` of 1 byte on a pipe in one process: a round trip that reaches a host fd |
 | `sys.pipe-pingpong` | 1 byte back and forth between two processes: two round trips plus two host context switches |
-| `sys.clock-gettime` | `clock_gettime(CLOCK_MONOTONIC)` through the vDSO: should not enter the kernel at all; shows what the guest vDSO (`core/vdso.c`) and the engine's RDTSC handling cost |
+| `sys.clock-gettime` | `clock_gettime(CLOCK_MONOTONIC)` through the vDSO: should not enter the kernel at all; shows what the guest vDSO (`core/task/vdso.c`) and the engine's RDTSC handling cost |
 | `sys.futex` | wake/wait ping-pong between two threads: the futex path and a thread switch |
 
 ### Processes (`proc.*`), from `micro.c`

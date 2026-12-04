@@ -3,9 +3,9 @@
 #include "host_events.h"
 #include "host_file.h"
 #include "../../core/errno_map.h"
-#include "../../core/socket.h"
-#include "../../core/sys_signal.h"
-#include "../../core/task.h"
+#include "core/net/socket.h"
+#include "core/task/sys_signal.h"
+#include "core/task/task.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -25,9 +25,24 @@ _Static_assert(POLLIN == GUEST_EVENT_IN && POLLPRI == 0x002 && POLLOUT == GUEST_
 
 static KernelEpollRegistry registry;
 
-// ---- What core/epoll.c asks of host files (KernelHostPollOps) -----------------------------------
+uint32_t host_events_poll_ready(uintptr_t handle, unsigned kind) {
+    (void)kind;
+    struct pollfd entry = {.fd = (int)handle, .events = POLLIN | POLLPRI | POLLOUT};
+#ifdef POLLRDHUP
+    entry.events |= POLLRDHUP;
+#endif
+    if (poll(&entry, 1, 0) <= 0) return 0;
+    uint32_t ready = (uint32_t)entry.revents & POLL_SHARED;
+    if (entry.revents & POLLNVAL) ready |= GUEST_EVENT_ERR;
+#ifdef POLLRDHUP
+    if (entry.revents & POLLRDHUP) ready |= GUEST_EVENT_RDHUP;
+#endif
+    return ready;
+}
 
-// The host descriptor behind a host file or a guest socket (core/socket.h); -1 for anything else.
+// ---- What core/event/epoll.c asks of host files (KernelHostPollOps) -----------------------------------
+
+// The host descriptor behind a host file or a guest socket (core/net/socket.h); -1 for anything else.
 static int host_fd(const GuestFdResource *resource) {
     if (guest_socket_resource(*resource)) return (int)guest_socket_handle(*resource);
     return host_file_fd(resource);

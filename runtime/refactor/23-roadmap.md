@@ -23,18 +23,18 @@
 
 | 步骤 | 缺口 | 结构改动 | 目录 | 状态 |
 | --- | --- | --- | --- | --- |
-| 1 | G1 共享 futex | `KernelObjectTable`、`KernelSharedFutexTable` 进实例；`GuestRegion.object` 改成对象号加偏移 | `core/object.*`、`core/futex.*` | **已做**（Windows x64；macOS 等 G11） |
-| 2 | G3、G5 打开文件描述 | 新的 `KernelDescriptionRecord` 进实例；`GuestFileDescription` 在第一次被第二个进程持有时提升成记录 | `core/fd/`（见 24） | 未做 |
-| 3 | G2 Windows fork 继承 | 可交接的种类多一种 socket；broker 保管句柄 | `host/win32/`、`core/` 少量 | 未做 |
-| 4 | G2 事件对象 | `KernelEventRecord`（eventfd、timerfd）、实例级 epoll 关注表、tmpfs FIFO 的环形缓冲进实例 | `core/event/`（见 24） | 未做 |
-| 5 | G4 锁 | 实例级锁表，按对象号找；`host/win32/file_locks.c` 并进 core | `core/fd/` | 未做 |
-| 6 | G6、G8 | `SCM_RIGHTS` 传描述号；memfd 是无名 tmpfs 节点 | `core/net/`、`core/fs/tmpfs.c` | 未做 |
-| 7 | G7、G9、G10 | SysV 定长区进实例；rlimit、itimer 进进程表记录；pidfd；inotify 监视表 | `core/ipc/`、`core/process/` | 未做 |
-| 8 | G11 macOS 实例 | macOS 第一个 worker 建实例共享内存；`instance_jobs.c`、`local_namespace.c`、`unix_message.c` 退役 | `host/darwin/` 删文件 | 未做，**真机** |
+| 1 | G1 共享 futex | `KernelObjectTable`、`KernelSharedFutexTable` 进实例；`GuestRegion.object` 改成对象号加偏移 | `core/instance/object.*`、`core/event/futex.*` | **已做**（Windows x64；macOS 等 G11） |
+| 2 | G3、G5 打开文件描述 | 实例对象号标识跨进程的打开文件描述，第二个进程取得引用前提升 | `core/fs/tmpfs.*`、`core/instance/object.*`、`core/fd/`（见 24） | Linux x86-64 和 Windows x64 的 tmpfs 普通文件已接入 fork、vfork + exec 和 SCM_RIGHTS。Windows x64 继承的宿主文件及管道已共享状态标志。tmpfs FIFO 已接入共享管道 |
+| 3 | G2 Windows fork 继承 | core 以打开描述保存 TCP 和 UDP 的 guest 状态，Windows 在子进程启动前生成 Winsock 交接数据 | `core/net/socket_state.h`、`core/task/exec_record.c`、`host/win32/socket_handoff.c` | Windows x64 的 TCP listener、已连接 TCP 和 UDP 已接入 fork 和 vfork + exec。UDP 共享 SOCKS5 关联和 DNS 合成队列 |
+| 4 | G2 事件对象 | `KernelEventRecord`（eventfd、timerfd）、实例级 epoll 关注表、tmpfs FIFO 的环形缓冲进实例 | `core/event/` | Linux x86-64 和 Windows x64 已接入。共享 epoll 支持 eventfd、timerfd、AF_UNIX、tmpfs FIFO、继承的宿主管道和已接入交接的 TCP/UDP，等待者可关闭目标 fd。Windows signalfd 可交接 |
+| 5 | G4 锁 | 实例级锁表，按文件身份查找，按 guest pid 或描述号记属主 | `core/fd/file_lock.*` | Linux x86-64 的 tmpfs 和 Windows x64 的 tmpfs、宿主磁盘文件已接入。Linux 宿主文件走原生锁。无共享实例的 Windows worker 走宿主后备实现 |
+| 6 | G6、G8 | `SCM_RIGHTS` 传描述号；memfd 是无名 tmpfs 节点 | `core/net/`、`core/instance/object.c`、`core/fs/tmpfs.c` | Linux x86-64 和 Windows x64 已通过 AF_UNIX 传递 tmpfs 普通文件、eventfd、tmpfs FIFO、timerfd、memfd 和实例级 epoll。Windows x64 还支持 TCP listener、已连接 TCP 和 UDP（含 SOCKS5 关联及 DNS 合成队列） |
+| 7 | G7、G9、G10 | SysV 定长区进实例；rlimit、itimer 进进程表记录；pidfd；inotify 监视表 | `core/ipc/`、`core/instance/`、`core/task/` | 未做 |
+| 8 | G11 macOS 实例 | sandbox 内的 worker 映射同一个 `KernelInstanceShared`。supervisor 保管 backing FD 并保有可信的宿主进程表 | `host/darwin/`、`core/instance/` | ARM64 的 `/dev/shm` 普通文件和 AF_UNIX socketpair 已接入。具名套接字、实例级事件对象和进程控制的迁移待做 |
 
 ### 1.2 并发：拆进程大锁
 
-今天 `KernelLocks`（`core/kernel_lock.h`）有三种模式：Linux worker 是 `COARSE`，每个 syscall 全程持有 `big`；Windows x64 是 `FINE`，但文件类调用全程持有 `files`；macOS 和 Windows ARM64 是 `HOST`，用宿主自己的锁。量出来的后果：4 个线程同时遍历目录，每项 7042 ns，单线程 1562 ns，原生 1034 ns（[18-path-resolution.md](18-path-resolution.md) 第 10 节）。
+今天 `KernelLocks`（`core/event/kernel_lock.h`）有三种模式：Linux worker 是 `COARSE`，每个 syscall 全程持有 `big`；Windows x64 是 `FINE`，但文件类调用全程持有 `files`；macOS 和 Windows ARM64 是 `HOST`，用宿主自己的锁。量出来的后果：4 个线程同时遍历目录，每项 7042 ns，单线程 1562 ns，原生 1034 ns（[18-path-resolution.md](18-path-resolution.md) 第 10 节）。
 
 目标：分发器不再按类别持有整段锁，改成各对象自己加锁：
 
@@ -47,13 +47,13 @@
 | 地址空间 | `mm` 读写锁 | 保留 |
 | 描述的偏移和标志 | 随 fd 表 | 描述自己的锁（和 1.1 步骤 2 的记录一起做） |
 
-结构改动在 `KernelLocks`、`KernelProcess`、`KernelFiles`（`core/fs.h`）、`core/syscall_table.c` 的 `lock` 列。和 1.1 的步骤 2 改的是同一批结构，应当一起做。
+结构改动在 `KernelLocks`、`KernelProcess`、`KernelFiles`（`core/fd/files.h`）、`core/syscall_table.c` 的 `lock` 列。和 1.1 的步骤 2 改的是同一批结构，应当一起做。
 
 ### 1.3 worker 瘦身
 
 | 步骤 | 内容 | 结构改动 | 状态 |
 | --- | --- | --- | --- |
-| 17–19 | 宿主服务从 worker 移进 `host/<os>/`：Linux 进程表的宿主部分；Windows x64 引擎胶水进 `host/win32/shadow_x86_64.c`；aarch64 引擎胶水进 `host/<os>/shadow_aarch64.c`；macOS 的信号和内存操作进 `host/darwin/signals.c`、`memory.c` | 每个宿主一个"worker 交给宿主服务的东西"的结构，样板是 `LinuxSignalsHost` | 只做了 Linux 的信号 |
+| 17–19 | 宿主服务从 worker 移进 `host/<os>/`：Linux 进程表的宿主部分；Windows x64 引擎胶水进 `host/win32/shadow_x86_64.c`；aarch64 引擎胶水进 `host/<os>/shadow_aarch64.c`；macOS 的信号和内存操作进 `host/darwin/signals.c`、`memory.c` | 每个宿主一个"worker 交给宿主服务的东西"的结构，样板是 `LinuxSignalsHost` | 已迁出 Linux 的信号和宿主进程表服务 |
 | 20 | 快照恢复的线程循环收进 `worker/common.c` | — | 未做，**真机** |
 | 21 | 实例接入和 egress | — | 推迟，见 19-layout 5.4 |
 | 22 | core 直接回答 timerfd、时钟、socket 区间、内核 socketpair | `GuestOperation` 的成员变少 | 未做，**真机** |
@@ -68,7 +68,7 @@
 | 改动 | 结构 | 目录 |
 | --- | --- | --- |
 | engine 状态每个地址空间一份 | `engine/shadow/x86_64.c` 的 `static struct {...} engine` 改成 `ShadowSpace`，线程状态持有指向它的指针 | `engine/shadow/` |
-| `MmSpace` 带基址和上限 | `core/mm.h` | `core/mm/`（见 24） |
+| `MmSpace` 带基址和上限 | `core/mm/mm.h` | `core/mm/`（见 24） |
 | `HostProc` 的"结束进程"和信号路由按地址空间 | `core/host.h` | — |
 | fork 能力挂在地址空间提供者上 | `cow_fork`、`copy_fork`、`spec_fork`、`in_process_exec`、`confined`、`max_window` | `core/host.h` |
 | hypervisor 提供者原型（KVM，先测 VM exit） | 新的提供者实现 | `host/hv/`（见 24），**有 `/dev/kvm` 的机器** |
@@ -79,7 +79,7 @@
 
 格式设计在 [11-snapshot.md](11-snapshot.md)"格式 1"：128 字节前言，节目录，256 KiB 的块，可以按区间读（对象存储），惰性恢复。多进程需要的增补在 [21-object-scope.md](21-object-scope.md) 第 7.3 节：OBJECTS 节、每进程的节带 pid、REGIONS 按对象号、DESCRIPTORS 引用 OBJECTS、LOCKS 节、DATA 的空间按对象分。
 
-结构改动：`core/snapshot.*` 拆成格式层和各对象的记录（见 24）；每种共享对象一个记录编码。依赖 1.1 的步骤 2 和 5。
+结构改动：`core/snapshot/` 内拆出格式层和各对象的记录（见 24）；每种共享对象一个记录编码。依赖 1.1 的步骤 2 和 5。
 
 ### 1.6 安全边界（待定）
 
@@ -89,10 +89,10 @@
 
 ```mermaid
 flowchart LR
-    O1["1.1-1 对象号、共享 futex（已做）"] --> O2["1.1-2 打开文件描述进实例"]
+    O1["1.1-1 对象号、共享 futex（已做）"] --> O2["1.1-2 打开文件描述进实例（部分完成）"]
     O2 --> L["1.2 拆进程大锁"]
-    O2 --> O5["1.1-5 锁表"]
-    O2 --> O4["1.1-4 事件对象"]
+    O2 --> O5["1.1-5 实例锁表（Linux x86-64、Windows x64）"]
+    O2 --> O4["1.1-4 共享事件对象（Linux x86-64、Windows x64）"]
     O2 --> O6["1.1-6 SCM_RIGHTS、memfd"]
     O2 --> S["1.5 快照格式 1"]
     O5 --> S

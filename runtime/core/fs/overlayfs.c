@@ -24,9 +24,9 @@
 #include "kernfs.h"
 #include "listing.h"
 #include "../abi_wire.h"
-#include "../dcache.h"
+#include "core/fs/dcache.h"
 #include "../errno_map.h"
-#include "../fd_events.h"
+#include "core/fd/fd_events.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -1144,7 +1144,7 @@ static int overlay_open(void *instance, KernelFsNode node, const char *path, uin
     } else if (create && (kflags & KOPEN_EXCL)) {
         error = -LINUX_EEXIST;
     } else if (is_directory(status)) {
-        // core/ checked that the caller may (core/sys_file.c, "Permissions").
+        // core/ checked that the caller may (core/fd/sys_file.c, "Permissions").
         if (!path_only && (access != KOPEN_RDONLY || create)) error = -LINUX_EISDIR;
         else error = open_directory(fs, &at, &found, kflags, out);
     } else if (kflags & KOPEN_DIRECTORY) {
@@ -1184,7 +1184,7 @@ static int overlay_tmpfile(void *instance, KernelFsNode node, const char *path, 
 }
 
 static int overlay_stat(void *instance, KernelFsNode node, const char *path, int nofollow, KernelStat *out) {
-    (void)nofollow; // core/ follows links (core/fs.h); the overlay has no magic ones
+    (void)nofollow; // core/ follows links (core/fd/files.h); the overlay has no magic ones
     KernelOverlayFs *fs = instance;
     Where at;
     Found found;
@@ -1213,7 +1213,7 @@ static int overlay_lookup(void *instance, KernelFsNode dir, const char *name, Ke
     return error;
 }
 
-// What the directory entry cache may keep (core/dcache.h): what every layer allows. The lower
+// What the directory entry cache may keep (core/fs/dcache.h): what every layer allows. The lower
 // layers are never changed through the overlay; every change to the upper one is made by a call
 // that core/ reports, or by a copy-up that the overlay reports (kernel_files_node_changed).
 static int overlay_cache_policy(void *instance) {

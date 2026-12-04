@@ -81,7 +81,19 @@ check() {
 # net NAME SETTING ARG...: the guest program, run with ARG, must print PASSED.
 net() { net_name=$1 net_setting=$2; shift 2; check "$net_name" PASSED 0 "$net_setting" "$out/net" "$@"; }
 
-for test in tcp nonblock refused udp environment; do net "$test" "$proxy" "$test"; done
+association_count() { awk '/^ASSOCIATE$/ { ++count } END { print count + 0 }' "$out/socks.log"; }
+one_association() {
+    before=$(association_count)
+    net "$1" "$proxy" "$1"
+    if [ "$(association_count)" -ne "$((before + 1))" ]; then
+        printf 'net-%s: FAILED (expected one SOCKS5 association across both processes)\n' "$1"
+        failed="$failed $1-association"
+    fi
+}
+
+for test in tcp tcp-fork nonblock refused udp environment; do net "$test" "$proxy" "$test"; done
+one_association udp-fork
+one_association udp-fork-late
 # IPv6 destinations, where the host has IPv6.
 if python3 -c 'import socket; socket.socket(socket.AF_INET6).bind(("::1", 0))' 2>/dev/null; then
     net tcp6 "$proxy" tcp6
@@ -110,6 +122,9 @@ logged() {
 # fake-ip: the proxy is asked for the name; a blocked name does not exist, over UDP and TCP.
 dns='blocked.test nxdomain; .test fake-ip'
 net fake-ip "$proxy" fake-ip
+net dns-fork "$proxy" dns-fork
+one_association udp-exec
+if [ "$kind" = wine ]; then one_association udp-scm; fi
 logged fake-ip 'CONNECT example.test:80'
 # remote: the queries go through the proxy to the name server named, by UDP ASSOCIATE or by a
 # TCP connection; the proxy maps 192.0.2.53:53 to the fixture name server.

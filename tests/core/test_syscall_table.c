@@ -1,13 +1,13 @@
-// The system call table (core/syscall_table.h) and the process's locks (core/kernel_lock.h):
+// The system call table (core/syscall_table.h) and the process's locks (core/event/kernel_lock.h):
 // every number the dispatcher's switches handle has an explicit lock class, the calls that sleep
 // say so, and the dispatcher takes, and a sleep lets go of, exactly the locks of the class.
 
 #include "check.h"
 #include "errno_map.h"
 #include "guest.h"
-#include "kernel_lock.h"
+#include "core/event/kernel_lock.h"
 #include "syscall_table.h"
-#include "task.h"
+#include "core/task/task.h"
 
 #include <pthread.h>
 #include <stdlib.h>

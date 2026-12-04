@@ -15,9 +15,9 @@
 #include "indexfs.h"
 #include "kernfs.h"
 #include "listing.h"
-#include "../dcache.h"
+#include "core/fs/dcache.h"
 #include "../errno_map.h"
-#include "../fd_events.h"
+#include "core/fd/fd_events.h"
 #include "../host_sync.h"
 
 #include <stdio.h>

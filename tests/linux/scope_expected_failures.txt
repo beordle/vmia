@@ -3,28 +3,8 @@
 # runtime/refactor/21-object-scope.md (section 3 names them G1, G2, ...); take a check off the list
 # in the commit that closes it: run.sh names the listed checks that pass.
 #
-# G3: a tmpfs file's open file description (offset, status flags) is in the memory of each process,
-# which fork copies; it does not travel in SCM_RIGHTS (EOPNOTSUPP).
-ofd-offset-fork-tmpfs
-ofd-flags-fork-tmpfs
-ofd-offset-scm-tmpfs
-# G3: a tmpfs FIFO's pipe is each process's (core/fs/tmpfs.c fifo_of): the child writes into its copy.
-fifo-fork-tmpfs
-# G4: flock, POSIX and OFD locks of files without host locks (tmpfs) are kept per process (core/file_lock.c).
-flock-fork-tmpfs
-flock-inherited-tmpfs
-fcntl-lock-fork-tmpfs
-ofd-lock-fork-tmpfs
-# G2: eventfd, timerfd and epoll are process objects (core/epoll.c, KSCOPE_PROCESS): fork copies them.
-eventfd-fork
-timerfd-fork
-epoll-fork
 # G6: process objects and internet sockets do not travel in SCM_RIGHTS (EOPNOTSUPP).
-eventfd-scm
 tcp-listener-scm
-# G8: no memfd_create (ENOSYS).
-memfd-fork
-memfd-scm
 # G7: no SysV IPC and no POSIX message queues (ENOSYS).
 sysv-shm-fork
 sysv-sem-fork

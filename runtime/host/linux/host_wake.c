@@ -1,8 +1,8 @@
-// The Linux host's part of cross-process wake-ups (core/wake.h): a doorbell is a futex in memory
+// The Linux host's part of cross-process wake-ups (core/event/wake.h): a doorbell is a futex in memory
 // the instance's processes share (MAP_SHARED), so the wake needs no handle of the other process,
 // and a relay is a pthread that blocks every signal, so the guest's signals stay with its threads.
 
-#include "../../core/wake.h"
+#include "core/event/wake.h"
 
 #include <limits.h>
 #include <stdint.h>
@@ -10,11 +10,17 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
-static void futex_wait(void *context, _Atomic uint32_t *word, uint32_t seen) {
+static void futex_wait(void *context, _Atomic uint32_t *word, uint32_t seen, int timeout_ms) {
     (void)context;
-    syscall(SYS_futex, (uint32_t *)word, FUTEX_WAIT, seen, NULL, NULL, 0);
+    struct timespec timeout = {0};
+    if (timeout_ms >= 0) {
+        timeout.tv_sec = timeout_ms / 1000;
+        timeout.tv_nsec = (timeout_ms % 1000) * 1000000L;
+    }
+    syscall(SYS_futex, (uint32_t *)word, FUTEX_WAIT, seen, timeout_ms < 0 ? NULL : &timeout, NULL, 0);
 }
 
 static void futex_wake(void *context, int64_t host, _Atomic uint32_t *word) {

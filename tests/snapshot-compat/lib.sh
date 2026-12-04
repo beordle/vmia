@@ -6,7 +6,7 @@
 # elfrun-engine-test.exe, or empty), wine (the wine executable) and prefix (WINEPREFIX).
 
 # The files the guests reach by path: the same guest path on both workers, which a Windows host
-# directory can only give with lowercase names (core/namecodec.h).
+# directory can only give with lowercase names (core/fs/namecodec.h).
 compat_guest_dir=/tmp/vmia-snapshot-compat
 
 # The value of KEY in manifest FILE: what follows "KEY " on its line.

@@ -25,15 +25,14 @@
 // the processor's exception rather than Linux's signal): the engine finds the guest instruction
 // that faulted.
 //
-// Each guest thread has an X86ThreadState. Translated code finds it through the GS segment: the
-// GS base is a thread block with a pointer to itself at X86_THREAD_BLOCK_SELF and the state at
-// X86_THREAD_BLOCK_STATE (arch/x86_64/shadow_abi.h). Windows' TEB has this shape; other hosts
-// give each guest thread such a block.
+// Each guest thread has an X86ThreadState, found by translated code through the GS segment.
+// Darwin uses a pthread TSD slot. Linux uses a thread block with the same layout as Windows'
+// TEB (arch/x86_64/shadow_abi.h).
 
 #include "../../arch/x86_64/insn_policy.h"
 #include "../../arch/x86_64/shadow_emit.h"
 #include "../../abi/x86_64/context.h"
-#include "../../core/clock.h"
+#include "core/task/clock.h"
 #include "../../core/guest.h"
 
 #include <stddef.h>
@@ -113,6 +112,10 @@ typedef struct {
     // Gives back [address, address + size), all of what one allocate_code returned, with its
     // writable view, without writing to it.
     void (*release_code)(void *address, size_t size);
+    // For hosts that cache execution across writes through the writable view. Disables live
+    // direct branch patching. Refreshes the committed executable part of a retired bank after
+    // all threads have left it, before that space is reused. Must preserve the mapping and contents.
+    void (*refresh_code)(void *address, size_t size);
     // `size` bytes of read-write memory, zero and page aligned, for the engine's tables; NULL
     // when there is none.
     void *(*allocate_tables)(size_t size);
@@ -142,22 +145,25 @@ typedef struct {
     // Non-zero when the host builds exception frames on the thread's own stack, below the guest's
     // RSP (Windows): X86TranslateRequest.frames_on_stack.
     int frames_on_stack;
+    int poll_safe_points; // X86TranslateRequest.poll_safe_points
+    // The host probe validated the basic XSAVE instruction for the engine's save area.
+    int plain_xsave;
     // The instruction policy, and what emulating it needs; all-zero runs every instruction.
     // Without insn.read_tsc, emulated RDTSC and RDTSCP read the guest's monotonic clock in
-    // nanoseconds (core/clock.h).
+    // nanoseconds (core/task/clock.h).
     X86InsnPolicy policy;
     X86InsnHost insn;
     int trace;
 } X86ShadowHost;
 
 // Once per process, before any other call. Also registers this engine's ExecHooks
-// (core/exec_hooks.h); invalidation goes through them.
+// (core/task/exec_hooks.h); invalidation goes through them.
 // Fails when the host lacks what the instruction policy needs, or XSAVE (the guest's vector
 // state is kept with it). Once per process, which the engine's state starts in as static storage
 // does: zero, and untouched until used (a new worker's pages are faulted in as it runs).
 int x86_shadow_init(const X86ShadowHost *host);
 // What the guest's RDTSC reads in translated code under `policy`, as the counter of the vDSO's
-// fast clocks (core/vdso.h), which read it with RDTSC: the host's TSC (`lfence; rdtsc`, its rate
+// fast clocks (core/task/vdso.h), which read it with RDTSC: the host's TSC (`lfence; rdtsc`, its rate
 // measured) when RDTSC runs as the host does it, the CPU's TSC is invariant and the host keeps its
 // own clock on it (`host_tsc_trusted`: the host found it synchronized between CPUs); the
 // emulation's counter when emulated (`read_tsc`, the X86ShadowHost's, measured; or, when NULL, the
@@ -194,7 +200,7 @@ int x86_shadow_write_fault(uint64_t address);
 // Sets up a thread's state to start at `rip` with stack `rsp`. dispatch_sp is the host stack the
 // engine's own code runs on for this thread; it must be 16-byte aligned.
 void x86_shadow_thread_init(X86ThreadState *state, void *dispatch_sp, uint64_t rip, uint64_t rsp);
-// Sets up a thread of a snapshot (core/snapshot.h) to go on where `record`, the registers
+// Sets up a thread of a snapshot (core/snapshot/snapshot.h) to go on where `record`, the registers
 // GuestAbi.context_encode recorded, says, with FS base `fs_base`. 0, or a negative Linux errno
 // for a record this CPU cannot hold.
 int x86_shadow_thread_restore(X86ThreadState *state, void *dispatch_sp, const unsigned char *record, size_t size,

@@ -1,7 +1,7 @@
 #include "host_pipe.h"
 #include "host_file.h"
 #include "../../core/errno_map.h"
-#include "../../core/fd_events.h"
+#include "core/fd/fd_events.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -90,7 +90,7 @@ int windows_pipe_create(GuestFdTable *files, uint64_t flags, const KernelBlockHo
     return 0;
 }
 
-// ---- Snapshots (core/snapshot.h) ----------------------------------------------------------------
+// ---- Snapshots (core/snapshot/snapshot.h) ----------------------------------------------------------------
 
 // A pipe of the restore: its two ends, each until the snapshot's record of it takes it. An end the
 // snapshot has no record of (the guest had closed it) closes as the restore ends

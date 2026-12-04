@@ -20,14 +20,15 @@
 
 #include "kernfs.h"
 #include "../abi_wire.h"
-#include "../dcache.h"
+#include "core/fs/dcache.h"
 #include "../errno_map.h"
-#include "../fd_events.h"
+#include "core/fd/fd_events.h"
 #include "../host_memory.h"
-#include "../instance.h"
-#include "../pipe.h"
-#include "../snapshot.h"
-#include "../sys_cred.h"
+#include "core/instance/instance.h"
+#include "core/mm/mm.h"
+#include "core/event/pipe.h"
+#include "core/snapshot/snapshot.h"
+#include "core/task/sys_cred.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,6 +50,16 @@ enum {
     CAPACITY_MIN = 1 << 20,
     // A mount's identity in an inode identity (GuestRegion.object): above any inode number.
     IDENTITY_SHIFT = 48,
+};
+
+enum {
+    MEMFD_CLOEXEC = 1, MEMFD_ALLOW_SEALING = 2, MEMFD_NOEXEC_SEAL = 8, MEMFD_EXEC = 16,
+    ADD_SEALS = 1033, GET_SEALS = 1034,
+    SEAL_SEAL = 1, SEAL_SHRINK = 2, SEAL_GROW = 4, SEAL_WRITE = 8,
+    SEAL_FUTURE_WRITE = 16, SEAL_EXEC = 32,
+    ALL_SEALS = SEAL_SEAL | SEAL_SHRINK | SEAL_GROW | SEAL_WRITE | SEAL_FUTURE_WRITE | SEAL_EXEC,
+    MEMFD_NAME_CAPACITY = 250,
+    SNAPSHOT_MEMFD = 1u << 31, // extension marker in the tmpfs node's serialized mode
 };
 
 typedef KernelTmpNodeRecord Node;
@@ -74,8 +85,10 @@ struct TmpFile {
     KernelTmpFs *fs;
     uint32_t node;
     uint32_t entry;  // the name it was opened by; 0 for the root
-    int64_t offset;  // a byte offset, or a directory's getdents position
-    unsigned open_flags;
+    unsigned access_flags; // immutable access, O_PATH and directory bits
+    KernelObjectId description; // set when the regular file's state moves into the store
+    GuestFileDescription *wrapper;
+    KernelTmpFileState state; // local state until promotion, including the getdents position
     int released;    // its references went with the process (kernel_tmpfs_process_exit)
     TmpFile *previous, *next; // fs->files
 };
@@ -136,10 +149,16 @@ static void sweep(KernelTmpFs *fs) {
     }
 }
 
+static void reap_descriptions(KernelTmpFs *fs);
+static void reap_mapped_nodes(KernelTmpFs *fs);
+static int node_mapped(const KernelTmpFs *fs, const Node *node);
+
 static void lock(KernelTmpFs *fs) {
     if (fs->table) kernel_ptable_lock_word(fs->table, &fs->store->lock);
     else kernel_mutex_lock(&fs->lock);
     sweep(fs);
+    reap_descriptions(fs);
+    reap_mapped_nodes(fs);
 }
 
 static void unlock(KernelTmpFs *fs) {
@@ -264,7 +283,11 @@ static int reserve(KernelTmpFs *fs, uint32_t index, uint64_t size) {
     if (target > UINT64_MAX - (PAGE - 1)) return -LINUX_EFBIG;
     target = (target + PAGE - 1) & ~(uint64_t)(PAGE - 1);
     if (target > node->capacity && size <= node->capacity) target = node->capacity;
-    if (!node->object || target > node->capacity) return new_object(fs, index, target);
+    if (!node->object || target > node->capacity) {
+        // A fixed-size host section cannot be replaced while shared views still use it.
+        if (node->memfd && node_mapped(fs, node)) return -LINUX_EBUSY;
+        return new_object(fs, index, target);
+    }
     unsigned char *view;
     TmpCached *slot;
     int error = view_of(fs, index, target, &view);
@@ -314,7 +337,7 @@ static void touch_atime(Node *node) {
 
 static void changed(Node *node) { node->mtime = node->ctime = now(); }
 
-// Who may do what to a node is core/'s to decide, from what stat says (core/sys_file.c,
+// Who may do what to a node is core/'s to decide, from what stat says (core/fd/sys_file.c,
 // "Permissions"): a tmpfs checks nothing itself.
 
 static uint32_t node_alloc(KernelTmpStore *store) {
@@ -375,10 +398,19 @@ static uint32_t node_new(KernelTmpFs *fs, uint32_t mount, uint32_t mode, uint32_
 
 static void entry_unref(KernelTmpFs *fs, uint32_t entry);
 
+static int node_mapped(const KernelTmpFs *fs, const Node *node) {
+    return kernel_object_valid(node->mapping) && kernel_object_live(fs->instance->objects, node->mapping);
+}
+
 static void node_unref(KernelTmpFs *fs, uint32_t index) {
     if (!index) return;
     Node *node = node_at(fs, index);
     if (--node->refcount > 0) return;
+    if (node_mapped(fs, node)) {
+        node->next_free = fs->store->mapped_only;
+        fs->store->mapped_only = index;
+        return;
+    }
     uint32_t own = node->entry;
     KernelTmpMount *mount = node_mount(fs, node);
     mount->bytes -= node->allocated;
@@ -402,6 +434,34 @@ static void entry_unref(KernelTmpFs *fs, uint32_t index) {
     entry->next_free = fs->store->free_entries;
     fs->store->free_entries = index;
     node_unref(fs, dir);
+}
+
+// A mapping can outlive every FD. The next store operation reaps orphaned memfds
+// after their last shared mapping goes away.
+static void reap_mapped_nodes(KernelTmpFs *fs) {
+    for (uint32_t *link = &fs->store->mapped_only; *link;) {
+        uint32_t index = *link;
+        Node *node = node_at(fs, index);
+        if (node_mapped(fs, node)) {
+            link = &node->next_free;
+        } else {
+            *link = node->next_free;
+            node->refcount = 1;
+            node_unref(fs, index);
+        }
+    }
+}
+
+static void reap_descriptions(KernelTmpFs *fs) {
+    if (!fs->instance || !fs->instance->objects) return;
+    KernelObjectId id;
+    while (kernel_object_valid(id = kernel_object_take_retired_description(fs->instance->objects))) {
+        KernelTmpDescription *description = &fs->store->descriptions[id.index];
+        uint32_t node = description->node, entry = description->entry;
+        *description = (KernelTmpDescription){0};
+        if (entry) entry_unref(fs, entry);
+        node_unref(fs, node);
+    }
 }
 
 // An entry in `dir` that is not linked yet, with the caller's reference; 0 when the store is full.
@@ -663,6 +723,7 @@ static void fill_statfs(const KernelTmpFs *fs, KernelStatfs *out) {
 }
 
 static int set_mode(Node *node, uint32_t mode) {
+    if ((node->seals & SEAL_EXEC) && ((node->mode ^ mode) & 0111)) return -LINUX_EPERM;
     node->mode = (node->mode & MODE_TYPE) | (mode & 07777);
     node->ctime = now();
     return 0;
@@ -685,7 +746,13 @@ static void set_owner(Node *node, uint32_t uid, uint32_t gid, uint32_t mode) {
 
 static const KernelFileOps file_ops;
 
-static int is_path_only(const TmpFile *file) { return (file->open_flags & KOPEN_PATH) != 0; }
+static int is_path_only(const TmpFile *file) { return (file->access_flags & KOPEN_PATH) != 0; }
+
+// Under the store lock, which also serializes promotion with updates to the old local state.
+static KernelTmpFileState *file_state(TmpFile *file) {
+    return kernel_object_valid(file->description) ? &file->fs->store->descriptions[file->description.index].state
+                                                  : &file->state;
+}
 
 static int64_t file_pread_locked(TmpFile *file, void *buffer, size_t length, int64_t offset) {
     KernelTmpFs *fs = file->fs;
@@ -712,6 +779,8 @@ static int64_t file_pwrite_locked(TmpFile *file, const void *buffer, size_t leng
     if (!length) return 0;
     if ((uint64_t)offset > (uint64_t)INT64_MAX - length) return -LINUX_EFBIG;
     uint64_t end = (uint64_t)offset + length;
+    if ((node->seals & (SEAL_WRITE | SEAL_FUTURE_WRITE)) ||
+        ((node->seals & SEAL_GROW) && end > node->size)) return -LINUX_EPERM;
     unsigned char *view;
     int error = end > node->size ? reserve(fs, file->node, end) : 0;
     if (!error) error = view_of(fs, file->node, end, &view);
@@ -725,11 +794,11 @@ static int64_t file_pwrite_locked(TmpFile *file, const void *buffer, size_t leng
 }
 
 static int readable(const TmpFile *file) {
-    return !is_path_only(file) && (file->open_flags & KOPEN_ACCMODE) != KOPEN_WRONLY;
+    return !is_path_only(file) && (file->access_flags & KOPEN_ACCMODE) != KOPEN_WRONLY;
 }
 
 static int writable(const TmpFile *file) {
-    return !is_path_only(file) && (file->open_flags & KOPEN_ACCMODE) != KOPEN_RDONLY;
+    return !is_path_only(file) && (file->access_flags & KOPEN_ACCMODE) != KOPEN_RDONLY;
 }
 
 static int64_t file_pread(void *object, void *buffer, size_t length, int64_t offset) {
@@ -757,8 +826,9 @@ static int64_t file_read(void *object, void *buffer, size_t length, unsigned ope
     TmpFile *file = object;
     if (!readable(file)) return -LINUX_EBADF;
     lock(file->fs);
-    int64_t count = file_pread_locked(file, buffer, length, file->offset);
-    if (count > 0) file->offset += count;
+    KernelTmpFileState *state = file_state(file);
+    int64_t count = file_pread_locked(file, buffer, length, state->offset);
+    if (count > 0) state->offset += count;
     unlock(file->fs);
     return count;
 }
@@ -769,9 +839,10 @@ static int64_t file_write(void *object, const void *buffer, size_t length, unsig
     if (!writable(file)) return -LINUX_EBADF;
     // Appending takes the size and writes under one lock, so concurrent appends do not overlap.
     lock(file->fs);
-    int64_t position = (file->open_flags & KOPEN_APPEND) ? (int64_t)node_at(file->fs, file->node)->size : file->offset;
+    KernelTmpFileState *state = file_state(file);
+    int64_t position = (state->flags & KOPEN_APPEND) ? (int64_t)node_at(file->fs, file->node)->size : state->offset;
     int64_t count = file_pwrite_locked(file, buffer, length, position);
-    if (count > 0) file->offset = position + count;
+    if (count > 0) state->offset = position + count;
     unlock(file->fs);
     return count;
 }
@@ -781,6 +852,7 @@ static int64_t file_lseek(void *object, int64_t offset, int whence) {
     TmpFile *file = object;
     if (is_path_only(file)) return -LINUX_EBADF;
     lock(file->fs);
+    KernelTmpFileState *state = file_state(file);
     const Node *node = node_at(file->fs, file->node);
     int64_t size = (int64_t)node->size, next = -1;
     int64_t result = -LINUX_EINVAL;
@@ -792,10 +864,10 @@ static int64_t file_lseek(void *object, int64_t offset, int whence) {
         else if (offset >= size) result = -LINUX_ENXIO;
         else result = next = whence == DATA ? offset : size;
     } else if (whence >= SET && whence <= END) {
-        int64_t base = whence == SET ? 0 : whence == CURRENT ? file->offset : size;
+        int64_t base = whence == SET ? 0 : whence == CURRENT ? state->offset : size;
         if (!__builtin_add_overflow(base, offset, &next) && next >= 0) result = next;
     }
-    if (result >= 0) file->offset = result;
+    if (result >= 0) state->offset = result;
     unlock(file->fs);
     return result;
 }
@@ -817,23 +889,23 @@ static int64_t file_getdents(void *object, void *buffer, size_t capacity) {
         return -LINUX_ENOENT;
     }
     size_t written = 0, record = 1;
-    if (file->offset == 0) {
+    if (file->state.offset == 0) {
         record = kernel_dirent64(buffer, capacity, node->ino, 1, KERNEL_DT_DIR, ".");
-        if (record) written += record, file->offset = 1;
+        if (record) written += record, file->state.offset = 1;
     }
-    if (record && file->offset == 1) {
+    if (record && file->state.offset == 1) {
         uint32_t parent = dir == root_of(fs) ? dir : entry_at(fs, node->entry)->dir;
         record = kernel_dirent64((uint8_t *)buffer + written, capacity - written, node_at(fs, parent)->ino, 2,
                                  KERNEL_DT_DIR, "..");
-        if (record) written += record, file->offset = 2;
+        if (record) written += record, file->state.offset = 2;
     }
     for (uint32_t at = node->first; record && at; at = entry_at(fs, at)->next) {
         const Entry *entry = entry_at(fs, at);
-        if (entry->cookie < file->offset) continue;
+        if (entry->cookie < file->state.offset) continue;
         const Node *named = node_at(fs, entry->node);
         record = kernel_dirent64((uint8_t *)buffer + written, capacity - written, named->ino, entry->cookie + 1,
                                  kernel_dirent_type(named->mode), entry->name);
-        if (record) written += record, file->offset = entry->cookie + 1;
+        if (record) written += record, file->state.offset = entry->cookie + 1;
     }
     touch_atime(node);
     unlock(fs);
@@ -849,7 +921,9 @@ static int file_ftruncate(void *object, int64_t length) {
     Node *node = node_at(file->fs, file->node);
     int error = is_directory(node)                ? -LINUX_EISDIR
                 : !is_type(node, MODE_REGULAR) ? -LINUX_EINVAL
-                                                : resize(file->fs, file->node, (uint64_t)length);
+                : (((uint64_t)length < node->size && (node->seals & SEAL_SHRINK)) ||
+                   ((uint64_t)length > node->size && (node->seals & SEAL_GROW))) ? -LINUX_EPERM
+                : resize(file->fs, file->node, (uint64_t)length);
     if (!error) changed(node);
     unlock(file->fs);
     return error;
@@ -906,12 +980,19 @@ static int file_utimens(void *object, const KernelTimespec times[2]) {
     return 0;
 }
 
-static int file_get_flags(void *object) { return (int)((TmpFile *)object)->open_flags; }
+static int file_get_flags(void *object) {
+    TmpFile *file = object;
+    lock(file->fs);
+    unsigned flags = file_state(file)->flags;
+    unlock(file->fs);
+    return (int)flags;
+}
 
 static int file_set_flags(void *object, unsigned flags) {
     TmpFile *file = object;
-    file->open_flags = (file->open_flags & (KOPEN_ACCMODE | KOPEN_DIRECTORY | KOPEN_PATH)) |
-                       (flags & (KOPEN_NONBLOCK | KOPEN_APPEND));
+    lock(file->fs);
+    file_state(file)->flags = file->access_flags | (flags & (KOPEN_NONBLOCK | KOPEN_APPEND));
+    unlock(file->fs);
     return 0;
 }
 
@@ -948,8 +1029,127 @@ static int file_memory_object(void *object, uint64_t end, int64_t *handle, uint6
     return error;
 }
 
-// A fork child's open files hold references of their own: the first of them to hear of the fork
-// takes one for each of the process's open files of the store (the child has copies of them all).
+int kernel_tmpfs_is_memfd(const GuestFdResource *resource) {
+    if (resource->ops != &file_ops) return 0;
+    const TmpFile *file = resource->metadata;
+    return node_at(file->fs, file->node)->memfd;
+}
+
+int64_t kernel_tmpfs_memfd_map(const GuestFdResource *resource, const uint64_t args[6],
+                               KernelTmpfsMap map, void *context) {
+    TmpFile *file = resource->metadata;
+    if (is_path_only(file)) return -LINUX_EBADF;
+    if (!readable(file)) return -LINUX_EACCES;
+    KernelTmpFs *fs = file->fs;
+    int shared = (args[3] & 0x0f) != 2;
+    uint64_t end = args[5] > UINT64_MAX - args[1] ? UINT64_MAX : args[5] + args[1];
+    lock(fs);
+    Node *node = node_at(fs, file->node);
+    uint64_t identity;
+    MmSource source = {.writable = writable(file)};
+    source.shared_no_write = shared && (node->seals & (SEAL_WRITE | SEAL_FUTURE_WRITE));
+    int64_t result = source.shared_no_write && (args[2] & 2u) ? -LINUX_EPERM :
+                     memory_object_locked(fs, file->node, end, &source.host_file, &source.length, &identity);
+    if (!result) {
+        source.object = kernel_object_tmpfs_key(identity);
+        if (source.shared_no_write) source.writable = 0;
+        result = map(context, args, &source);
+        if (result >= 0 && shared) node->mapping = kernel_object_lookup(fs->instance->objects, &source.object);
+    }
+    unlock(fs);
+    return result;
+}
+
+static int64_t file_fcntl(void *object, uint32_t command, uint64_t argument) {
+    TmpFile *file = object;
+    if (is_path_only(file)) return -LINUX_EBADF;
+    if (command != GET_SEALS && (command != ADD_SEALS || (argument & ~(uint64_t)ALL_SEALS))) return -LINUX_EINVAL;
+    lock(file->fs);
+    Node *node = node_at(file->fs, file->node);
+    int64_t result = -LINUX_EINVAL;
+    if (node->memfd && command == GET_SEALS) result = node->seals;
+    else if (node->memfd) {
+        unsigned add = (unsigned)argument;
+        if ((add & SEAL_EXEC) && (node->mode & 0111)) add |= SEAL_SHRINK | SEAL_GROW | SEAL_WRITE | SEAL_FUTURE_WRITE;
+        if (!writable(file) || (node->seals & SEAL_SEAL)) result = -LINUX_EPERM;
+        else if ((add & ~node->seals & SEAL_WRITE) && kernel_object_valid(node->mapping) &&
+                 kernel_object_has_writable_mapping(file->fs->instance->objects, node->mapping)) result = -LINUX_EBUSY;
+        else {
+            node->seals |= add;
+            result = 0;
+        }
+    }
+    unlock(file->fs);
+    return result;
+}
+
+static int file_describe(void *object, char *out, size_t capacity) {
+    const TmpFile *file = object;
+    KernelTmpFs *fs = file->fs;
+    lock(fs);
+    const Node *node = node_at(fs, file->node);
+    int length = node->memfd ? snprintf(out, capacity, "/memfd:%s (deleted)", entry_at(fs, node->entry)->name) : -1;
+    unlock(fs);
+    return length < 0 ? -LINUX_ENOENT : (size_t)length >= capacity ? -LINUX_ENAMETOOLONG : 0;
+}
+
+static int can_share_file(TmpFile *file) {
+    return file->fs->table && file->fs->instance->objects &&
+           is_type(node_at(file->fs, file->node), MODE_REGULAR);
+}
+
+static void file_description_created(void *object, GuestFileDescription *wrapper) {
+    TmpFile *file = object;
+    file->wrapper = wrapper;
+    Instance *instance = file->fs->instance;
+    if (instance && instance->description_files && kernel_object_valid(file->description))
+        instance->description_files[file->description.index] = wrapper;
+}
+
+// The description takes over the wrapper's existing inode and name references. The wrapper
+// stays alive under a hold for this host process, including any vfork children that use it.
+static int promote_file(TmpFile *file) {
+    if (kernel_object_valid(file->description)) return 0;
+    const KernelObjectKey key = {.kind = KERNEL_OBJECT_TMPFS_DESCRIPTION};
+    KernelObjectId id;
+    int error = kernel_object_get(file->fs->instance->objects, &key, &id);
+    if (error) return error;
+    file->fs->store->descriptions[id.index] =
+        (KernelTmpDescription){.id = id, .node = file->node, .entry = file->entry, .state = file->state};
+    file->description = id;
+    if (file->wrapper) file_description_created(file, file->wrapper);
+    return 0;
+}
+
+static int file_fork_prepare(void *object, int32_t child, int undo) {
+    TmpFile *file = object;
+    KernelTmpFs *fs = file->fs;
+    if (!fs->table || !fs->instance->objects) return 0;
+    lock(fs);
+    int error = !undo && can_share_file(file) ? promote_file(file) : 0;
+    if (!error && kernel_object_valid(file->description))
+        error = kernel_object_hold(fs->instance->objects, file->description, child, undo);
+    unlock(fs);
+    return error;
+}
+
+static int file_lock_description(void *object, KernelObjectId *id) {
+    TmpFile *file = object;
+    KernelTmpFs *fs = file->fs;
+    if (!fs->table || !fs->instance->objects) return 0;
+    lock(fs);
+    int result = can_share_file(file);
+    if (result && id) {
+        int error = promote_file(file);
+        if (error) result = error;
+        else *id = file->description;
+    }
+    unlock(fs);
+    return result;
+}
+
+// The parent already reserved holds on promoted files. For local files, the first wrapper to
+// hear of the fork takes a reference for each of the wrappers the host copied into the child.
 static int file_after_fork(void *object, int in_child) {
     TmpFile *file = object;
     KernelTmpFs *fs = file->fs;
@@ -957,14 +1157,16 @@ static int file_after_fork(void *object, int in_child) {
     lock(fs);
     if (fs->holder != fs->table->self) {
         for (TmpFile *at = fs->files; at; at = at->next) {
-            if (at->released) continue;
+            if (at->released || kernel_object_valid(at->description)) continue;
             ++node_at(fs, at->node)->refcount;
             if (at->entry) ++entry_at(fs, at->entry)->refcount;
         }
         fs->holder = fs->table->self;
     }
+    int valid = !kernel_object_valid(file->description) ||
+                kernel_object_held(fs->instance->objects, file->description, fs->table->self);
     unlock(fs);
-    return 0;
+    return valid ? 0 : -LINUX_ESTALE;
 }
 
 static int file_snapshot(void *object, SnapshotWriter *out) {
@@ -974,8 +1176,9 @@ static int file_snapshot(void *object, SnapshotWriter *out) {
     snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_TMPFS);
     snapshot_put_string(out, mount_of(fs)->name);
     snapshot_put_u64(out, node_at(fs, file->node)->ino);
-    snapshot_put_u64(out, (uint64_t)file->offset);
-    snapshot_put_u32(out, file->open_flags);
+    const KernelTmpFileState *state = file_state(file);
+    snapshot_put_u64(out, (uint64_t)state->offset);
+    snapshot_put_u32(out, state->flags);
     unlock(fs);
     return 0;
 }
@@ -983,25 +1186,42 @@ static int file_snapshot(void *object, SnapshotWriter *out) {
 static void file_release_locked(TmpFile *file) {
     if (file->released) return;
     file->released = 1;
-    if (file->entry) entry_unref(file->fs, file->entry);
-    node_unref(file->fs, file->node);
+    KernelTmpFs *fs = file->fs;
+    if (kernel_object_valid(file->description)) {
+        GuestFileDescription **wrappers = fs->instance->description_files;
+        if (wrappers && wrappers[file->description.index] == file->wrapper) wrappers[file->description.index] = NULL;
+        kernel_object_put(fs->instance->objects, file->description);
+        reap_descriptions(fs);
+    } else if (!fs->table || fs->holder == fs->table->self) {
+        if (file->entry) entry_unref(fs, file->entry);
+        node_unref(fs, file->node);
+    }
+}
+
+static void forget_file_locked(TmpFile *file) {
+    KernelTmpFs *fs = file->fs;
+    file_release_locked(file);
+    if (file->previous) file->previous->next = file->next;
+    else fs->files = file->next;
+    if (file->next) file->next->previous = file->previous;
 }
 
 static void file_close(void *object) {
     TmpFile *file = object;
     KernelTmpFs *fs = file->fs;
+    int shared = kernel_object_valid(file->description);
     lock(fs);
-    file_release_locked(file);
-    if (file->previous) file->previous->next = file->next;
-    else fs->files = file->next;
-    if (file->next) file->next->previous = file->previous;
+    forget_file_locked(file);
     unlock(fs);
+    if (shared) kernel_instance_file_locks_reap(fs->instance, 0);
     free(file);
 }
 
 static const KernelFileOps file_ops = {
     .scope = KSCOPE_INSTANCE,
+    .description_created = file_description_created,
     .after_fork = file_after_fork,
+    .fork_prepare = file_fork_prepare,
     .snapshot = file_snapshot,
     .read = file_read,
     .write = file_write,
@@ -1016,39 +1236,63 @@ static const KernelFileOps file_ops = {
     .stat = file_stat,
     .statfs = file_statfs,
     .fsync = file_fsync,
+    .fcntl = file_fcntl,
+    .describe = file_describe,
     .chmod = file_chmod,
     .chown = file_chown,
     .utimens = file_utimens,
+    .lock_description = file_lock_description,
     .memory_object = file_memory_object,
     .close = file_close,
 };
 
-// An open file of `node` by `entry`, taking a reference to each.
-static int file_new(KernelTmpFs *fs, uint32_t node, uint32_t entry, uint64_t kflags, KernelOpened *out) {
+// This worker's wrapper for an open file. The caller accounts for its backing references.
+static TmpFile *file_wrap(KernelTmpFs *fs, uint32_t node, uint32_t entry, unsigned flags) {
     TmpFile *file = calloc(1, sizeof(*file));
-    if (!file) return -LINUX_ENOMEM;
+    if (!file) return NULL;
     *file = (TmpFile){
         .fs = fs,
         .node = node,
         .entry = entry,
-        .open_flags = (unsigned)(kflags & (KOPEN_ACCMODE | KOPEN_NONBLOCK | KOPEN_APPEND | KOPEN_PATH)) |
-                      (is_directory(node_at(fs, node)) ? KOPEN_DIRECTORY : 0),
+        .access_flags = flags & (KOPEN_ACCMODE | KOPEN_DIRECTORY | KOPEN_PATH),
+        .state.flags = flags,
         .next = fs->files,
     };
     // The references of the process's files are its own (a fork child takes them in file_after_fork).
     if (!fs->files && fs->table) fs->holder = fs->table->self;
     if (fs->files) fs->files->previous = file;
     fs->files = file;
+    return file;
+}
+
+static GuestFdResource file_resource(TmpFile *file) {
+    return (GuestFdResource){.metadata = file, .kind = GUEST_FILE_KERNEL, .ops = &file_ops};
+}
+
+// An open file of `node` by `entry`, taking a reference to each.
+static int file_new(KernelTmpFs *fs, uint32_t node, uint32_t entry, uint64_t kflags, KernelOpened *out) {
+    unsigned flags = (unsigned)(kflags & (KOPEN_ACCMODE | KOPEN_NONBLOCK | KOPEN_APPEND | KOPEN_PATH)) |
+                     (is_directory(node_at(fs, node)) ? KOPEN_DIRECTORY : 0);
+    TmpFile *file = file_wrap(fs, node, entry, flags);
+    if (!file) return -LINUX_ENOMEM;
     ++node_at(fs, node)->refcount;
     if (entry) ++entry_at(fs, entry)->refcount;
-    *out = (KernelOpened){.resource = {.metadata = file, .kind = GUEST_FILE_KERNEL, .ops = &file_ops}};
+    if (fs->track_regular_opens && can_share_file(file)) {
+        int error = promote_file(file);
+        if (error) {
+            forget_file_locked(file);
+            free(file);
+            return error;
+        }
+    }
+    *out = (KernelOpened){.resource = file_resource(file)};
     return 0;
 }
 
 static TmpFile *own_file(const KernelTmpFs *fs, const GuestFdResource *resource) {
     if (resource->kind != GUEST_FILE_KERNEL || resource->ops != &file_ops) return NULL;
     TmpFile *file = resource->metadata;
-    return file->fs == fs ? file : NULL;
+    return file->fs->store == fs->store && file->fs->mount == fs->mount ? file : NULL;
 }
 
 // ---- KernelFsOps ------------------------------------------------------------------------------
@@ -1095,7 +1339,7 @@ static int open_locked(KernelTmpFs *fs, KernelFsNode dir, const char *path, uint
         if (is_directory(node) && (access != KOPEN_RDONLY || create)) return -LINUX_EISDIR;
         if (is_type(node, MODE_SOCKET)) return -LINUX_ENXIO;
         if (is_type(node, MODE_FIFO)) {
-            if (!(*fifo = fifo_of(fs, index))) return -LINUX_ENOMEM;
+            if (!(fs->instance && fs->instance->fifos) && !(*fifo = fifo_of(fs, index))) return -LINUX_ENOMEM;
             ++node->refcount;
             *held = index;
             return 0;
@@ -1114,10 +1358,17 @@ static int tmpfs_open(void *instance, KernelFsNode dir, const char *path, uint64
     *out = (KernelOpened){0};
     lock(fs);
     int error = open_locked(fs, dir, path, kflags, mode, out, &fifo, &held);
+    uint64_t device = 0, inode = 0;
+    if (held && !fifo) {
+        const Node *node = node_at(fs, held);
+        device = node_mount(fs, node)->device;
+        inode = node->ino;
+    }
     unlock(fs);
-    if (fifo) {
+    if (held) {
         // Opening a FIFO waits for its other end, so without the lock.
-        error = kernel_fifo_open(fifo, (unsigned)kflags, fs->block, &out->resource);
+        error = fifo ? kernel_fifo_open(fifo, (unsigned)kflags, fs->block, &out->resource) :
+                kernel_shared_fifo_open(fs->instance, device, inode, (unsigned)kflags, fs->block, &out->resource);
         lock(fs);
         node_unref(fs, held);
         unlock(fs);
@@ -1178,7 +1429,7 @@ static int tmpfs_lookup(void *instance, KernelFsNode dir, const char *name, Kern
     return error;
 }
 
-// What the directory entry cache keeps of its names (core/dcache.h): everything, until a change
+// What the directory entry cache keeps of its names (core/fs/dcache.h): everything, until a change
 // says otherwise (TRUST). Nothing outside the instance reaches a tmpfs, and every change to its
 // names and modes is a call of core/, which reports it: in this process, and through the
 // instance's journal in the others that share its store. A store of the process's own is copied
@@ -1401,7 +1652,7 @@ static int tmpfs_describe(void *instance, KernelFsNode node, char *out, size_t c
 static int tmpfs_describe_file(void *instance, const GuestFdResource *resource, char *out, size_t cap) {
     KernelTmpFs *fs = instance;
     TmpFile *file = own_file(fs, resource);
-    if (!file) return -LINUX_ENOENT;
+    if (!file || node_at(fs, file->node)->memfd) return -LINUX_ENOENT; // the anonymous file describes itself
     lock(fs);
     uint32_t entry = file->entry;
     int deleted = entry ? !entry_at(fs, entry)->linked : file->node != root_of(fs);
@@ -1465,7 +1716,7 @@ void kernel_tmpfs_store_format(KernelTmpStore *store) {
     store->size = (uint32_t)(sizeof(*store) > UINT32_MAX ? UINT32_MAX : sizeof(*store));
     atomic_store(&store->lock, 0);
     atomic_store(&store->dropped, 0);
-    store->free_nodes = store->free_entries = store->used_nodes = store->used_entries = 0;
+    store->free_nodes = store->free_entries = store->used_nodes = store->used_entries = store->mapped_only = 0;
     store->next_ino = store->next_object = 0;
     memset(store->mounts, 0, sizeof(store->mounts));
 }
@@ -1562,6 +1813,43 @@ int kernel_tmpfs_attach(KernelTmpFs *fs, Instance *instance, const char *name) {
     return 0;
 }
 
+int kernel_tmpfs_memfd_create(Instance *instance, GuestFdTable *files, const GuestMemory *memory,
+                              uint64_t address, uint32_t flags) {
+    if (flags & ~(MEMFD_CLOEXEC | MEMFD_ALLOW_SEALING | MEMFD_NOEXEC_SEAL | MEMFD_EXEC) ||
+        ((flags & MEMFD_NOEXEC_SEAL) && (flags & MEMFD_EXEC))) return -LINUX_EINVAL;
+    char name[MEMFD_NAME_CAPACITY];
+    int error = guest_copy_string(memory, address, name, sizeof(name));
+    if (error) return error == -LINUX_ENAMETOOLONG ? -LINUX_EINVAL : error;
+
+    KernelTmpFs view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance};
+    lock(&view);
+    int mount = find_mount(&view, "/dev/shm", 1, 0);
+    GuestFdResource resource = {0};
+    if (mount < 0) error = mount;
+    else {
+        KernelTmpFs *fs = &instance->tmpfs_rights_views[mount];
+        if (!fs->store) {
+            *fs = view;
+            fs->mount = (uint32_t)mount;
+        }
+        uint32_t index = node_new(fs, (uint32_t)mount + 1,
+                                  MODE_REGULAR | (flags & MEMFD_NOEXEC_SEAL ? 0666 : 0777), 0);
+        if (!index) error = -LINUX_ENOSPC;
+        else {
+            Node *node = node_at(fs, index);
+            node->memfd = 1;
+            node->seals = flags & MEMFD_NOEXEC_SEAL ? SEAL_EXEC : flags & MEMFD_ALLOW_SEALING ? 0 : SEAL_SEAL;
+            node->entry = entry_new(fs, root_of(fs), name);
+            KernelOpened opened;
+            error = node->entry ? file_new(fs, index, 0, KOPEN_RDWR, &opened) : -LINUX_ENOSPC;
+            if (!error) resource = opened.resource;
+            node_unref(fs, index); // the descriptor owns its own reference
+        }
+    }
+    unlock(&view);
+    return error ? error : guest_fd_add(files, resource, flags & MEMFD_CLOEXEC ? GUEST_FD_CLOEXEC : 0);
+}
+
 void kernel_tmpfs_process_exit(KernelTmpFs *fs) {
     if (!fs->store) return;
     lock(fs);
@@ -1569,6 +1857,17 @@ void kernel_tmpfs_process_exit(KernelTmpFs *fs) {
     if (!fs->table || fs->holder == fs->table->self)
         for (TmpFile *file = fs->files; file; file = file->next) file_release_locked(file);
     unlock(fs);
+}
+
+void kernel_tmpfs_rights_exit(Instance *instance) {
+    if (!instance || !instance->tmpfs_rights_views) return;
+    for (unsigned index = 0; index < KERNEL_TMPFS_MOUNTS; ++index)
+        kernel_tmpfs_process_exit(&instance->tmpfs_rights_views[index]);
+}
+
+void kernel_tmpfs_rights_destroy(Instance *instance) {
+    for (unsigned index = 0; index < KERNEL_TMPFS_MOUNTS; ++index)
+        leave(&instance->tmpfs_rights_views[index]);
 }
 
 // ---- Snapshots ------------------------------------------------------------------------------------
@@ -1602,13 +1901,17 @@ static int all_zero(const unsigned char *bytes, size_t size) {
 static int put_node(KernelTmpFs *fs, SnapshotWriter *out, uint32_t index) {
     const Node *node = node_at(fs, index);
     snapshot_put_u64(out, node->ino);
-    snapshot_put_u32(out, node->mode);
+    snapshot_put_u32(out, node->mode | (node->memfd ? SNAPSHOT_MEMFD : 0));
     snapshot_put_u32(out, node->uid);
     snapshot_put_u32(out, node->gid);
     put_time(out, node->atime);
     put_time(out, node->mtime);
     put_time(out, node->ctime);
     snapshot_put_u64(out, is_type(node, MODE_REGULAR) || is_type(node, MODE_LINK) ? node->size : 0);
+    if (node->memfd) {
+        snapshot_put_u32(out, node->seals);
+        snapshot_put_string(out, entry_at(fs, node->entry)->name);
+    }
     if (!is_type(node, MODE_REGULAR) && !is_type(node, MODE_LINK)) return 0;
     unsigned char *view = NULL;
     int error = node->size ? view_of(fs, index, node->size, &view) : 0;
@@ -1727,8 +2030,18 @@ static int restore_locked(KernelTmpFs *fs, SnapshotReader *in) {
         if (in->error) return in->error;
         if (!ino) break;
         uint32_t mode = snapshot_get_u32(in), uid = snapshot_get_u32(in), gid = snapshot_get_u32(in);
+        int memfd = (mode & SNAPSHOT_MEMFD) != 0;
+        mode &= ~SNAPSHOT_MEMFD;
         KernelTimespec atime = get_time(in), mtime = get_time(in), ctime = get_time(in);
         uint64_t size = snapshot_get_u64(in);
+        uint32_t seals = 0;
+        char label[MEMFD_NAME_CAPACITY];
+        if (memfd) {
+            if (first || (mode & MODE_TYPE) != MODE_REGULAR) return -LINUX_EINVAL;
+            seals = snapshot_get_u32(in);
+            snapshot_get_string(in, label, sizeof(label));
+            if (seals & ~ALL_SEALS) return -LINUX_EINVAL;
+        }
         if (in->error) return in->error;
         if (!first && node_of_ino(fs, ino)) return -LINUX_EINVAL;
         uint32_t index = first ? root : node_new(fs, fs->mount + 1, mode, 0);
@@ -1745,6 +2058,15 @@ static int restore_locked(KernelTmpFs *fs, SnapshotReader *in) {
         node->atime = atime;
         node->mtime = mtime;
         node->ctime = ctime;
+        if (memfd) {
+            node->entry = entry_new(fs, root, label);
+            if (!node->entry) {
+                node_unref(fs, index);
+                return -LINUX_ENOSPC;
+            }
+            node->memfd = 1;
+            node->seals = seals;
+        }
         // Its reference stays until the restore is over (kernel_tmpfs_snapshot_finish).
         if (!first) {
             uint32_t *grown = realloc(fs->restored, (fs->restored_count + 1) * sizeof(*grown));
@@ -1766,7 +2088,7 @@ static int restore_locked(KernelTmpFs *fs, SnapshotReader *in) {
         if (in->error) return in->error;
         uint32_t dir = dir_ino == node_at(fs, root)->ino ? root : node_of_ino(fs, dir_ino), index = node_of_ino(fs, ino);
         if (!dir || !index || index == root || !is_directory(node_at(fs, dir)) || find(fs, dir, name) ||
-            (is_directory(node_at(fs, index)) && node_at(fs, index)->links))
+            node_at(fs, index)->memfd || (is_directory(node_at(fs, index)) && node_at(fs, index)->links))
             return -LINUX_EINVAL;
         KernelTimespec times[3] = {node_at(fs, dir)->atime, node_at(fs, dir)->mtime, node_at(fs, dir)->ctime};
         KernelTimespec ctime = node_at(fs, index)->ctime;
@@ -1802,8 +2124,9 @@ int kernel_tmpfs_file_identity(const GuestFdResource *resource, char *mount, siz
     lock(fs);
     snprintf(mount, capacity, "%s", mount_of(fs)->name);
     *ino = node_at(fs, file->node)->ino;
-    *offset = file->offset;
-    *open_flags = file->open_flags;
+    const KernelTmpFileState *state = file_state(file);
+    *offset = state->offset;
+    *open_flags = state->flags;
     unlock(fs);
     return 0;
 }
@@ -1813,7 +2136,7 @@ int kernel_tmpfs_open_node(KernelTmpFs *fs, uint64_t ino, unsigned open_flags, i
     uint32_t index = ino == node_at(fs, root_of(fs))->ino ? root_of(fs) : node_of_ino(fs, ino);
     int error = index ? 0 : -LINUX_ENOENT;
     uint32_t entry = 0;
-    if (!error && index != root_of(fs)) {
+    if (!error && index != root_of(fs) && !node_at(fs, index)->memfd) {
         // The name it is open by: one it has, else a name of no directory's, as Linux's "#inode".
         for (uint32_t at = 1; !entry && at <= fs->store->used_entries; ++at)
             if (entry_at(fs, at)->dir && entry_at(fs, at)->linked && entry_at(fs, at)->node == index) entry = at;
@@ -1830,12 +2153,91 @@ int kernel_tmpfs_open_node(KernelTmpFs *fs, uint64_t ino, unsigned open_flags, i
     if (entry) entry_unref(fs, entry);
     if (!error) {
         TmpFile *file = opened.resource.metadata;
-        file->open_flags = open_flags;
-        file->offset = offset;
+        file->access_flags = open_flags & (KOPEN_ACCMODE | KOPEN_DIRECTORY | KOPEN_PATH);
+        file->state = (KernelTmpFileState){.offset = offset, .flags = open_flags};
         *out = opened.resource;
     }
     unlock(fs);
     return error;
+}
+
+int kernel_tmpfs_share_file(const GuestFdResource *resource, char *mount, size_t capacity, KernelObjectId *id) {
+    if (resource->ops != &file_ops) return 0;
+    TmpFile *file = resource->metadata;
+    KernelTmpFs *fs = file->fs;
+    lock(fs);
+    int result = 0;
+    if (can_share_file(file)) {
+        result = promote_file(file);
+        if (!result) {
+            if (mount) snprintf(mount, capacity, "%s", mount_of(fs)->name);
+            *id = file->description;
+            result = 1;
+        }
+    }
+    unlock(fs);
+    return result;
+}
+
+// The caller holds the store lock and has checked the description's generation and mount.
+static int adopt_description_locked(KernelTmpFs *fs, const KernelTmpDescription *description, GuestFdResource *out) {
+    if (!kernel_object_held(fs->instance->objects, description->id, fs->table->self)) return -LINUX_ESTALE;
+    TmpFile *file = file_wrap(fs, description->node, description->entry, description->state.flags);
+    if (!file) return -LINUX_ENOMEM;
+    file->description = description->id;
+    *out = file_resource(file);
+    return 0;
+}
+
+int kernel_tmpfs_adopt_file(KernelTmpFs *fs, KernelObjectId id, GuestFdResource *out) {
+    if (!fs->table || !fs->instance->objects || !id.index || id.index >= KERNEL_OBJECTS) return -LINUX_EINVAL;
+    lock(fs);
+    const KernelTmpDescription *description = &fs->store->descriptions[id.index];
+    int error = -LINUX_ESTALE;
+    if (kernel_object_same(description->id, id) && node_at(fs, description->node)->mount == fs->mount + 1)
+        error = adopt_description_locked(fs, description, out);
+    unlock(fs);
+    return error;
+}
+
+int kernel_tmpfs_adopt_description(Instance *instance, KernelObjectId id, const char *mount, GuestFdResource *out) {
+    if (!instance || !instance->tmpfs_rights_views || !id.index || id.index >= KERNEL_OBJECTS) return -LINUX_EINVAL;
+    KernelTmpFs store_view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance};
+    lock(&store_view);
+    const KernelTmpDescription *description = &store_view.store->descriptions[id.index];
+    int error = -LINUX_ESTALE;
+    if (kernel_object_same(description->id, id)) {
+        unsigned index = node_at(&store_view, description->node)->mount - 1;
+        if (!mount || !strcmp(store_view.store->mounts[index].name, mount)) {
+            // The receiving process need not have the original mount in its namespace.
+            KernelTmpFs *fs = &instance->tmpfs_rights_views[index];
+            if (!fs->store) {
+                *fs = store_view;
+                fs->mount = index;
+            }
+            error = adopt_description_locked(fs, description, out);
+        }
+    }
+    unlock(&store_view);
+    return error;
+}
+
+int kernel_tmpfs_install_right(Instance *instance, GuestFdTable *files, KernelObjectId id, unsigned fd_flags) {
+    if (!instance || !instance->description_files || !id.index || id.index >= KERNEL_OBJECTS) return -LINUX_EINVAL;
+    // The receiver's receipt keeps this generation live. Use one local wrapper and one process hold.
+    GuestFileDescription *wrapper = instance->description_files[id.index];
+    if (wrapper) return guest_fd_add_file(files, guest_file_retain(wrapper), fd_flags);
+
+    KernelObjects *objects = instance->objects;
+    int error = kernel_object_hold(objects, id, objects->processes->self, 0);
+    if (error) return error;
+    GuestFdResource resource;
+    error = kernel_tmpfs_adopt_description(instance, id, NULL, &resource);
+    if (error) {
+        kernel_object_put(objects, id);
+        return error;
+    }
+    return guest_fd_add(files, resource, fd_flags);
 }
 
 const char *kernel_tmpfs_name(const KernelTmpFs *fs) { return mount_of(fs)->name; }
@@ -1844,6 +2246,14 @@ int kernel_tmpfs_identity_ino(const KernelTmpFs *fs, uint64_t identity, uint64_t
     if (!fs->store || identity >> IDENTITY_SHIFT != mount_of(fs)->device) return -LINUX_ENOENT;
     *ino = identity & ((UINT64_C(1) << IDENTITY_SHIFT) - 1);
     return 0;
+}
+
+void kernel_tmpfs_note_mapping(KernelTmpFs *fs, uint64_t ino, KernelObjectId mapping) {
+    if (!kernel_object_valid(mapping)) return;
+    lock(fs);
+    uint32_t index = node_of_ino(fs, ino);
+    if (index && node_at(fs, index)->memfd) node_at(fs, index)->mapping = mapping;
+    unlock(fs);
 }
 
 int kernel_tmpfs_node_object(KernelTmpFs *fs, uint64_t ino, uint64_t end, int64_t *handle, uint64_t *capacity,

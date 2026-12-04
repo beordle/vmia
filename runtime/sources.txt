@@ -10,9 +10,11 @@
 target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 shadow-x86_64 linux-x86_64
 target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-x86_64 windows-common windows-x64
 target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 shadow-aarch64 windows-common windows-arm64
-target darwin-worker: core abi core-macos host-darwin abi-aarch64 arch-aarch64 shadow-aarch64 macos-worker
+target darwin-worker: core abi core-macos host-darwin darwin-guest-services abi-aarch64 arch-aarch64 shadow-aarch64 macos-worker
 target darwin-launcher: core abi host-darwin macos-launcher
 target darwin-cli: macos-cli
+target darwin-rosetta-launcher: macos-rosetta-launcher
+target darwin-x86_64-worker: core abi core-macos host-darwin darwin-guest-services abi-x86_64 arch-x86_64 shadow-x86_64 macos-x86_64-worker
 
 # Tests: tests/linux (the instance broker, the system call filter), tests/windows (the Windows host
 # layer), tests/arch (each translator with the CPU model it shows the guest).
@@ -22,33 +24,35 @@ target arch-x86_64-tests: arch-x86_64 abi test-support
 target arch-aarch64-tests: arch-aarch64 abi test-support
 
 [core]
-core/elf.c
-core/guest_memory.c
-core/exec_hooks.c
+core/task/elf.c
+core/mm/guest_memory.c
+core/task/exec_hooks.c
 core/syscall.c
 core/trace.c
 core/sys_misc.c
-core/clock.c
-core/snapshot.c
-core/snapshot_process_table.c
-core/kernel_lock.c
+core/task/clock.c
+core/snapshot/snapshot.c
+core/snapshot/snapshot_process_table.c
+core/event/kernel_lock.c
 core/syscall_table.c
-core/vdso.c
-core/futex.c
-core/waiter.c
-core/wake.c
-core/pipe.c
-core/epoll.c
-core/mm.c
-core/object.c
-core/signal.c
-core/signalfd.c
-core/vfork.c
-core/exec_record.c
-core/program.c
+core/task/vdso.c
+core/event/futex.c
+core/event/waiter.c
+core/event/wake.c
+core/event/host_ready.c
+core/event/pipe.c
+core/event/shared_pipe.c
+core/event/epoll.c
+core/mm/mm.c
+core/instance/object.c
+core/task/signal.c
+core/task/signalfd.c
+core/task/vfork.c
+core/task/exec_record.c
+core/task/program.c
 core/fs/filemount.c
-core/namecodec.c
-core/sha256.c
+core/fs/namecodec.c
+core/util/sha256.c
 core/fs/builtin.c
 core/fs/kernfs.c
 core/fs/listing.c
@@ -62,39 +66,41 @@ core/fs/fuse/conn.c
 core/fs/fuse/dev.c
 core/fs/fuse/fusefs.c
 core/fs/overlayfs.c
-core/netlink.c
+core/net/netlink.c
 core/net/identity.c
 core/net/loopback.c
 core/net/unix.c
 core/net/unix_socket.c
-core/fd_table.c
-core/file_lock.c
-core/fs.c
-core/dcache.c
-core/sys_file.c
-core/sys_task.c
-core/sys_exec.c
-core/sys_signal.c
-core/fasync.c
-core/lease.c
-core/file_io.c
-core/fd_events.c
-core/socket.c
-core/process_table.c
-core/cred.c
-core/sys_cred.c
-core/owner.c
-core/channel.c
-core/mount_space.c
-core/sys_mount.c
-core/sys_process.c
+core/fd/fd_table.c
+core/fd/file_lock.c
+core/fd/files.c
+core/fs/fs.c
+core/fs/dcache.c
+core/fd/sys_file.c
+core/task/sys_task.c
+core/task/sys_exec.c
+core/task/sys_signal.c
+core/fd/fasync.c
+core/instance/lease.c
+core/fd/file_io.c
+core/fd/fd_events.c
+core/net/socket.c
+core/net/socket_state.c
+core/instance/process_table.c
+core/task/cred.c
+core/task/sys_cred.c
+core/fd/owner.c
+core/instance/channel.c
+core/fs/mount_space.c
+core/fs/sys_mount.c
+core/task/sys_process.c
 core/net/egress.c
 core/net/socks5.c
 core/net/dns_wire.c
 core/net/dns_map.c
 core/net/dns.c
-core/instance_local.c
-core/broker.c
+core/instance/instance_local.c
+core/instance/broker.c
 
 # The guest ABI's architecture-independent part (abi/), the same layer as core/: every target with
 # core has it.
@@ -105,11 +111,11 @@ abi/signal_layout.c
 
 # What tests need beyond the sections they test.
 [test-support]
-core/sha256.c
+core/util/sha256.c
 
 # Core files that only the macOS worker builds today.
 [core-macos]
-core/sysvipc.c
+core/ipc/sysvipc.c
 
 # Exactly one host section goes into every build that compiles core/: the host's primitives for
 # core/.
@@ -167,6 +173,20 @@ abi/x86_64/signal_frame.c
 [abi-aarch64]
 abi/aarch64/signal_frame.c
 
+[macos-rosetta-launcher]
+host/darwin/rosetta_launcher.c
+
+[darwin-guest-services]
+host/darwin/guest_services.c
+
+[macos-x86_64-worker]
+worker/darwin_x86_64.c
+host/darwin/program_x86_64.c
+host/darwin/memory_x86_64.c
+host/darwin/shadow_x86_64.c
+host/posix/host_file.c
+host/posix/dir_fs.c
+
 [arch-x86_64]
 arch/x86_64/shadow_emit.c
 arch/x86_64/shadow_entry.S
@@ -177,6 +197,7 @@ arch/x86_64/decode.c
 [macos-worker]
 worker/darwin_aarch64.c
 host/darwin/darwin_guest.c
+host/darwin/instance_shared.c
 host/darwin/darwin_file.c
 host/darwin/proxy_fs.c
 host/darwin/fd_events.c
@@ -224,6 +245,7 @@ host/win32/mounts.c
 host/win32/image.c
 host/win32/win_hal.c
 host/win32/fork.c
+host/win32/socket_handoff.c
 host/win32/memory.c
 host/win32/fd_events.c
 host/win32/control.c
@@ -252,6 +274,7 @@ worker/win32_aarch64.c
 [linux-x86_64]
 worker/linux_x86_64.c
 host/linux/memory.c
+host/linux/process_table.c
 host/linux/program.c
 host/linux/thread.c
 host/linux/signals.c

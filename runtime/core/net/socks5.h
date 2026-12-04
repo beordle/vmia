@@ -3,7 +3,7 @@
 
 // The client side of SOCKS5 (RFC 1928) with username and password authentication (RFC 1929), as
 // a state machine over bytes: the caller moves the bytes between it and a connection to the
-// server (core/socket.c), and the machine says what it waits for. It asks for exactly the bytes
+// server (core/net/socket.c), and the machine says what it waits for. It asks for exactly the bytes
 // of the reply it is reading, so nothing after the reply (the first bytes of a CONNECT's data) is
 // read by it.
 //

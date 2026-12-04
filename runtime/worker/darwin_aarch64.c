@@ -6,7 +6,7 @@
 #include "../host/darwin/process.h"
 #include "../host/darwin/rootfs.h"
 #include "../abi/guest_abi.h"
-#include "../core/cred.h"
+#include "core/task/cred.h"
 #include "../core/errno_map.h"
 
 #include <errno.h>
@@ -34,7 +34,7 @@ static int report(const char *what) {
     return 125;
 }
 
-// Checks a program core/ prepared (core/program.h). Returns NULL, or what keeps it from running.
+// Checks a program core/ prepared (core/task/program.h). Returns NULL, or what keeps it from running.
 static const char *check_program(const KernelProgram *program) {
     if (program->image.interpreter && (program->interpreter.fixed || program->interpreter.interpreter))
         return "dynamic ELF requires an ET_DYN interpreter without PT_INTERP";

@@ -3,12 +3,13 @@
 #include "memory.h"
 #include "../../abi/cpu_model.h"
 #include "../../core/errno_map.h"
-#include "../../core/exec_hooks.h"
+#include "core/task/exec_hooks.h"
 #include "../../core/fs/imagefs.h"
-#include "../../core/mm.h"
-#include "../../core/sys_exec.h"
-#include "../../core/sys_signal.h"
-#include "../../core/vdso.h"
+#include "core/fs/tmpfs.h"
+#include "core/mm/mm.h"
+#include "core/task/sys_exec.h"
+#include "core/task/sys_signal.h"
+#include "core/task/vdso.h"
 
 #include <bcrypt.h>
 #include <stdlib.h>
@@ -30,7 +31,7 @@ DWORD windows_image_data_protection(unsigned permissions) {
 }
 
 // Reserves the pages of `plan`, [low, low + size) in the file's terms: a fixed-address image at its
-// own guest address, anything else where core/mm.h's layout puts it (`hint`: MM_ARENA_PROGRAMS
+// own guest address, anything else where core/mm/mm.h's layout puts it (`hint`: MM_ARENA_PROGRAMS
 // for the program, 0 for the rest). *placed is set when the host
 // address is not the guest address (WindowsLoader.place_fixed).
 static unsigned char *reserve_image(const WindowsLoader *loader, const WindowsImage *image, const ElfImage *plan,
@@ -140,7 +141,7 @@ static int install_vdso(const WindowsLoader *loader, WindowsImage *image) {
 int windows_image_build(const WindowsLoader *loader, KernelProgram *program, WindowsImage *image,
                         unsigned char *stack, GuestAddress *entry, GuestAddress *sp) {
     const KernelExec *exec = &program->exec;
-    // The program goes where the layout puts programs (core/mm.h), its interpreter anywhere.
+    // The program goes where the layout puts programs (core/mm/mm.h), its interpreter anywhere.
     int error = map_elf(loader, exec->contents.data, &program->image, image, MM_ARENA_PROGRAMS, NULL);
     GuestAddress interpreter_base = {0};
     *entry = program->image.entry;
@@ -371,9 +372,15 @@ static int64_t map_file(const WindowsLoader *loader, WindowsImage *image, const 
 // open's or the one that does its I/O (guest_resource_host_file: a FUSE passthrough's); the
 // bytes of an image file, which never changes; nothing else (ENODEV), since a copy of a file that
 // changes would not see the changes, nor make its own.
+static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *source) {
+    WindowsImage *image = context;
+    return windows_mmap_file(&image->memory, &image->allocations, args, source);
+}
+
 static int64_t map_shared_file(WindowsImage *image, GuestFdTable *files, int fd, const uint64_t args[6]) {
     const GuestFdResource *file = guest_fd_get(files, fd);
     if (!file) return -LINUX_EBADF;
+    if (kernel_tmpfs_is_memfd(file)) return kernel_tmpfs_memfd_map(file, args, map_memfd, image);
     const void *bytes;
     size_t size;
     if (!kernel_imagefs_contents(file, &bytes, &size)) {

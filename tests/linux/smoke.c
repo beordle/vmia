@@ -2660,7 +2660,7 @@ static int open_read_refused_now(const char *path) {
     return fd == -1 && errno == EWOULDBLOCK;
 }
 
-// F_SETLEASE and F_GETLEASE (core/lease.h): which opens a lease allows, and how another process's
+// F_SETLEASE and F_GETLEASE (core/instance/lease.h): which opens a lease allows, and how another process's
 // open breaks it: the holder gets SIGIO, or the F_SETSIG signal with si_code POLL_MSG and the
 // descriptor, and the opener waits until the holder lets go (or fails at once with O_NONBLOCK).
 static void check_leases(void) {

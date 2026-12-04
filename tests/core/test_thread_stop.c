@@ -1,17 +1,17 @@
-// Stopping a process's other threads (kernel_signal_stop_others, core/sys_signal.h) when two stops
+// Stopping a process's other threads (kernel_signal_stop_others, core/task/sys_signal.h) when two stops
 // overlap: an execve that ends the other threads while a snapshot's freeze waits for them. Real
 // host threads play the guest's; each goes where a worker goes when it reaches the kernel: it
 // ends if it is exiting, and otherwise parks (kernel_signal_park). Neither stopper may spin while
 // it waits: the CPU time they take stays far below the time they wait.
 
 #include "check.h"
-#include "clock.h"
+#include "core/task/clock.h"
 #include "errno_map.h"
-#include "kernel_lock.h"
-#include "sys_process.h"
-#include "sys_signal.h"
-#include "sys_task.h"
-#include "waiter.h"
+#include "core/event/kernel_lock.h"
+#include "core/task/sys_process.h"
+#include "core/task/sys_signal.h"
+#include "core/task/sys_task.h"
+#include "core/event/waiter.h"
 #include "abi/guest_abi.h"
 #include "abi/x86_64/context.h"
 

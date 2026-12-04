@@ -1,0 +1,190 @@
+name: platform baseline report
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: platform-baseline-${{ github.ref }}
+
+jobs:
+  fixtures:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.0'
+          cache: false
+      - run: |
+          python -m pip install --target "$RUNNER_TEMP/zigpkg" ziglang==0.15.2
+          export ZIG="$RUNNER_TEMP/zigpkg/ziglang/zig"
+          out="$RUNNER_TEMP/platform-binaries"
+          python tests/elf-runtime/baseline_probe.py build "$out/fixtures" --arch x86_64 --arch aarch64
+          python tests/elf-runtime/go_fixtures.py "$out/go-fixtures" --arch x86_64 --arch aarch64
+          sh runtime/tools/build_windows.sh "$out/windows-x64" --engine-test
+          sh runtime/tools/build_windows.sh "$out/windows-arm64" --arch aarch64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: platform-binaries
+          path: |
+            ${{ runner.temp }}/platform-binaries/fixtures/**/*.elf
+            ${{ runner.temp }}/platform-binaries/go-fixtures/*.elf
+            ${{ runner.temp }}/platform-binaries/windows-*/*.exe
+          if-no-files-found: error
+
+  probes:
+    needs: fixtures
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: ubuntu-latest
+            lane: linux-native-x86_64
+          - host: ubuntu-24.04-arm
+            lane: linux-native-aarch64
+          - host: macos-15
+            lane: macos-arm64
+          - host: windows-2025
+            lane: windows-x64
+          - host: windows-11-arm
+            lane: windows-arm64
+    runs-on: ${{ matrix.host }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: platform-binaries
+          path: ${{ runner.temp }}/platform-binaries
+      - name: Collect platform results
+        shell: bash
+        env:
+          LANE: ${{ matrix.lane }}
+        run: |
+          out="$RUNNER_TEMP/platform-results"
+          binaries="$RUNNER_TEMP/platform-binaries"
+          if [ "$RUNNER_OS" != Windows ]; then
+            chmod +x "$binaries"/fixtures/*/*.elf "$binaries"/go-fixtures/*.elf
+          fi
+          probe() {
+            python tests/elf-runtime/baseline_probe.py run --out "$out" --fixtures "$binaries/fixtures" \
+              --go-fixtures "$binaries/go-fixtures" "$@"
+          }
+          case "$LANE" in
+            linux-native-x86_64)
+              probe --platform "$LANE"
+              sh runtime/tools/build_linux.sh "$RUNNER_TEMP/linux-worker"
+              probe --platform linux-worker-x86_64 --worker "$RUNNER_TEMP/linux-worker/elfrun-linux"
+              python tests/elf-runtime/baseline_probe.py linux-snapshots \
+                --worker "$RUNNER_TEMP/linux-worker/elfrun-linux" --out "$out"
+              ;;
+            linux-native-aarch64)
+              probe --platform "$LANE"
+              ;;
+            macos-arm64)
+              ELFRUN_BUILD_NETWORK=1 sh runtime/build.sh "$RUNNER_TEMP/darwin-worker"
+              probe --platform "$LANE" --worker "$RUNNER_TEMP/darwin-worker/elfrun"
+              mkdir -p "$RUNNER_TEMP/baseline-control"
+              python tests/elf-runtime/suite.py --backend macos-runtime --case isolation.raw-open \
+                --case isolation.inherited-fd \
+                --control-dir "$RUNNER_TEMP/baseline-control" --json "$out/raw/macos-arm64-isolation.json" || test -s "$out/raw/macos-arm64-isolation.json"
+              if arch -x86_64 /usr/bin/true; then
+                sh runtime/build_rosetta_macos.sh "$RUNNER_TEMP/rosetta/elfrun"
+                probe --platform macos-rosetta --worker "$RUNNER_TEMP/rosetta/elfrun"
+              fi
+              ;;
+            windows-x64)
+              probe --platform "$LANE" --worker "$binaries/windows-x64/elfrun.exe"
+              ;;
+            windows-arm64)
+              probe --platform "$LANE" --worker "$binaries/windows-arm64/elfrun-arm64.exe"
+              ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: platform-results-${{ matrix.lane }}
+          path: ${{ runner.temp }}/platform-results/raw/*.json
+
+  crossover:
+    if: github.event_name == 'workflow_dispatch' && vars.VMIA_CROSSOVER_BOTTLE != ''
+    needs: fixtures
+    runs-on: [self-hosted, macOS, ARM64, vmia-crossover]
+    env:
+      VMIA_CROSSOVER_BOTTLE: ${{ vars.VMIA_CROSSOVER_BOTTLE }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: platform-binaries
+          path: ${{ runner.temp }}/platform-binaries
+      - name: Collect CrossOver results
+        run: |
+          binaries="$RUNNER_TEMP/platform-binaries"
+          python tests/elf-runtime/baseline_probe.py run --platform windows-crossover \
+            --worker "$binaries/windows-x64/elfrun-engine-test.exe" \
+            --crossover-wine '/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wine' \
+            --crossover-bottle "$VMIA_CROSSOVER_BOTTLE" --fixtures "$binaries/fixtures" \
+            --go-fixtures "$binaries/go-fixtures" --out "$RUNNER_TEMP/platform-results"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: platform-results-windows-crossover
+          path: ${{ runner.temp }}/platform-results/raw/*.json
+
+  markdown:
+    if: always()
+    needs: [probes, crossover]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/platform-history
+          key: platform-baseline-v1-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: platform-baseline-v1-${{ github.ref_name }}-
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: platform-results-*
+          path: ${{ runner.temp }}/platform-inputs
+          merge-multiple: true
+      - name: Update Markdown
+        shell: bash
+        run: |
+          history="$RUNNER_TEMP/platform-history"
+          set --
+          for lane in linux-native-x86_64 linux-native-aarch64 linux-worker-x86_64 macos-arm64 macos-rosetta windows-crossover windows-x64 windows-arm64; do
+            report="$RUNNER_TEMP/platform-inputs/$lane.json"
+            if [ -f "$report" ]; then set -- "$@" --record "$lane" "$report"; fi
+          done
+          report="$RUNNER_TEMP/platform-inputs/macos-arm64-isolation.json"
+          if [ -f "$report" ]; then set -- "$@" --record macos-arm64 "$report"; fi
+          report="$RUNNER_TEMP/platform-inputs/linux-worker-x86_64-snapshots.json"
+          if [ -f "$report" ]; then set -- "$@" --record linux-worker-x86_64 "$report"; fi
+          python tests/elf-runtime/baseline.py "$history" "$@"
+          cat "$history/BASELINE.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/platform-history
+          key: platform-baseline-v1-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: platform-baseline-markdown
+          path: ${{ runner.temp }}/platform-history/BASELINE.md

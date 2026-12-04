@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_HOST_POSIX_DIR_FS_H
 #define ELF_RUNTIME_HOST_POSIX_DIR_FS_H
 
-// A directory of a POSIX host as a guest file system (KernelFsOps, core/fs.h): the root file
+// A directory of a POSIX host as a guest file system (KernelFsOps, core/fs/fs.h): the root file
 // system of a guest, or a host directory mounted into it.
 //
 // The guest cannot leave the directory. Paths are walked one component at a time from directory
@@ -13,12 +13,12 @@
 // Files opened here are host files (host_file.h) owned by the DirFs. The host process's umask
 // must be 0: core/ applies the guest's.
 //
-// core/ follows the links of the paths it resolves, through the guest's mount table (core/fs.h);
+// core/ follows the links of the paths it resolves, through the guest's mount table (core/fd/files.h);
 // this walk is what keeps a path inside the directory whatever the host changes under it.
 
-#include "../../core/dcache.h"
-#include "../../core/fs.h"
-#include "../../core/waiter.h"
+#include "core/fs/dcache.h"
+#include "core/fs/fs.h"
+#include "core/event/waiter.h"
 
 #include <sys/types.h>
 
@@ -29,7 +29,7 @@ typedef struct {
     ino_t root_ino;
     char host_path[KERNEL_PATH_MAX]; // where the directory is on the host, for describe
     const KernelBlockHooks *block;
-    // What the directory entry cache keeps of its names (KernelFsCachePolicy, core/dcache.h):
+    // What the directory entry cache keeps of its names (KernelFsCachePolicy, core/fs/dcache.h):
     // KERNEL_FS_CACHE_REVALIDATE unless the worker says the instance owns the directory, and
     // nothing outside it changes it (KERNEL_FS_CACHE_TRUST).
     int cache;

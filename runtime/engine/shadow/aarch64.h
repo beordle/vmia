@@ -27,9 +27,9 @@
 #include "../../abi/aarch64/context.h"
 #include "../../abi/guest_abi.h"
 #include "../../arch/aarch64/shadow_emit.h"
-#include "../../core/kernel_lock.h"
-#include "../../core/sys_signal.h"
-#include "../../core/task.h"
+#include "core/event/kernel_lock.h"
+#include "core/task/sys_signal.h"
+#include "core/task/task.h"
 
 // ---- The engine (aarch64.c) and what its host provides ---------------------------------------
 //
@@ -100,7 +100,7 @@ uintptr_t aarch64_shadow_table(void);
 // The translation of guest pc `guest_pc`, translating its page if need be, with the host's lock
 // held; 0 when it is not guest code. With `state`, the thread has seen every translation so far.
 uintptr_t aarch64_shadow_enter_locked(AArch64ThreadState *state, uint64_t guest_pc);
-// Guest memory [start, start + size) changes (core/exec_hooks.h): its translations, watches and
+// Guest memory [start, start + size) changes (core/task/exec_hooks.h): its translations, watches and
 // patched branches to it go, and with them all of shared code.
 void aarch64_shadow_invalidate(uint64_t start, size_t size);
 // A write fault at guest address `guest_addr`: 1 when it was a watched page's or a shared
@@ -108,7 +108,7 @@ void aarch64_shadow_invalidate(uint64_t start, size_t size);
 int aarch64_shadow_write_fault(uint64_t guest_addr);
 // Ends the watch of guest page `guest_page` if it is protected: 1, or 0 when there is none.
 int aarch64_shadow_unwatch(uint64_t guest_page);
-// Host write scopes (core/exec_hooks.h, host_block and host_unblock): while a host thread writes
+// Host write scopes (core/task/exec_hooks.h, host_block and host_unblock): while a host thread writes
 // guest memory itself, no page is watched.
 void aarch64_shadow_host_enter(void);
 void aarch64_shadow_host_leave(void);
@@ -156,7 +156,7 @@ static inline uint64_t aarch64_shadow_load_context(AArch64ThreadState *state, co
     return regs->pc;
 }
 
-// A thread of a snapshot (core/snapshot.h): its registers from `record`, GuestAbi.context_encode's
+// A thread of a snapshot (core/snapshot/snapshot.h): its registers from `record`, GuestAbi.context_encode's
 // record of them, and its thread pointer (TPIDR_EL0) `tls`. The rest of the state (dispatch stack,
 // table, fixed_bias) is the worker's, set before. Returns 0 and the guest pc to start at in *pc, or
 // a negative Linux errno for a damaged record.

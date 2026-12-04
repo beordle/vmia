@@ -1,15 +1,15 @@
-// The instance's objects (core/object.c) and the futexes of shared mappings (core/futex.c): object
+// The instance's objects (core/instance/object.c) and the futexes of shared mappings (core/event/futex.c): object
 // identity and holds, the keys of futex words, and the shared table between real processes over
-// MAP_SHARED memory, woken through their doorbells (core/wake.h), with the word mapped at a
+// MAP_SHARED memory, woken through their doorbells (core/event/wake.h), with the word mapped at a
 // different address in each view.
 
 #include "check.h"
 #include "errno_map.h"
-#include "futex.h"
+#include "core/event/futex.h"
 #include "host_sync.h"
-#include "object.h"
-#include "process_table.h"
-#include "wake.h"
+#include "core/instance/object.h"
+#include "core/instance/process_table.h"
+#include "core/event/wake.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -19,7 +19,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-enum { MS = 1000000, PAGE = 4096, PARENT = 1, SIGKILL_ = 9 }; // core/signal.h hides the host's <signal.h>
+enum { MS = 1000000, PAGE = 4096, PARENT = 1, SIGKILL_ = 9 }; // core/task/signal.h hides the host's <signal.h>
 
 typedef struct {
     KernelPidTable records;
@@ -58,7 +58,7 @@ static void process_open(Process *process, int32_t self, uint32_t *view, KernelO
     GuestRegion mine = {.start = {(uintptr_t)private_words}, .size = PAGE, .permissions = GUEST_READ | GUEST_WRITE};
     GuestRegion theirs = {.start = {(uintptr_t)view}, .size = PAGE,
                           .permissions = GUEST_READ | GUEST_WRITE | GUEST_SHARED, .object = object, .offset = 0};
-    // Sorted by address, as core/mm.c keeps them.
+    // Sorted by address, as core/mm/mm.c keeps them.
     int first = (uintptr_t)private_words < (uintptr_t)view;
     process->regions[0] = first ? mine : theirs;
     process->regions[1] = first ? theirs : mine;
@@ -163,6 +163,77 @@ static void check_objects(void) {
     process_close(&process);
 }
 
+// A queue reference outlives the sender. Receipts are counted under the receiver and
+// can coexist with its single open-description hold.
+static void check_inflight_descriptions(void) {
+    Process sender, receiver;
+    process_open(&sender, PARENT, view_a, (KernelObjectId){0});
+    process_open(&receiver, 2, view_b, (KernelObjectId){0});
+    KernelObjectId id, next;
+    KernelDescriptionStatus *status;
+    CHECK_EQ(kernel_description_status_create(&sender.objects, 0, &id, &status), 0);
+    CHECK_EQ(kernel_object_inflight_take(&sender.objects, id), 0);
+    CHECK_EQ(kernel_object_inflight_take(&sender.objects, id), 0);
+    kernel_objects_process_gone(&sender.objects, PARENT);
+    CHECK(!kernel_object_held(&sender.objects, id, PARENT));
+    CHECK(kernel_object_live(&sender.objects, id));
+
+    CHECK_EQ(kernel_object_receipt_take(&receiver.objects, id), 0);
+    CHECK_EQ(kernel_object_receipt_take(&receiver.objects, id), 0);
+    CHECK_EQ(kernel_object_inflight_drop(&receiver.objects, id), 0);
+    CHECK_EQ(kernel_object_receipt_drop(&receiver.objects, id), 0);
+    CHECK(kernel_object_held(&receiver.objects, id, 2));
+    CHECK_EQ(kernel_object_hold(&receiver.objects, id, 2, 0), 0);
+    CHECK_EQ(kernel_object_inflight_drop(&receiver.objects, id), 0);
+    CHECK_EQ(kernel_object_receipt_drop(&receiver.objects, id), 0);
+    CHECK(kernel_description_status(&receiver.objects, id) == status);
+    kernel_object_put(&receiver.objects, id);
+    CHECK(!kernel_object_live(&sender.objects, id));
+
+    // Dequeue then die before installing the FD. The reaper owns the pending receipt.
+    CHECK_EQ(kernel_description_status_create(&sender.objects, 0, &next, &status), 0);
+    CHECK_EQ(next.index, id.index);
+    CHECK_EQ(kernel_object_inflight_take(&sender.objects, id), -LINUX_ESTALE);
+    CHECK_EQ(kernel_object_inflight_take(&sender.objects, next), 0);
+    kernel_object_put(&sender.objects, next);
+    CHECK_EQ(kernel_object_receipt_take(&receiver.objects, next), 0);
+    CHECK_EQ(kernel_object_inflight_drop(&receiver.objects, next), 0);
+    kernel_objects_process_gone(&sender.objects, 2);
+    CHECK(!kernel_object_live(&sender.objects, next));
+
+    process_close(&receiver);
+    process_close(&sender);
+}
+
+// A fork child may keep a tmpfs mapping writable after its parent unmaps its own view.
+static void check_writable_mapping_holds(void) {
+    Process process;
+    process_open(&process, PARENT, view_a, (KernelObjectId){0});
+    KernelObjects *objects = &process.objects;
+    KernelObjectKey file = kernel_object_tmpfs_key(81);
+    KernelObjectId id;
+    CHECK_EQ(kernel_object_get(objects, &file, &id), 0);
+    GuestRegion regions[2] = {
+        {.object = id, .permissions = GUEST_SHARED | GUEST_READ | GUEST_WRITE},
+        {.object = id, .permissions = GUEST_SHARED | GUEST_READ | GUEST_SHARED_NO_WRITE},
+    };
+    GuestMemory memory = {.objects = objects, .regions = regions, .region_count = 2};
+    kernel_object_mapping_added(&memory, id, regions[0].permissions);
+    CHECK(kernel_object_has_writable_mapping(objects, id));
+    CHECK_EQ(kernel_objects_fork(&memory, 2, 0), 0);
+
+    memory.regions = &regions[1];
+    memory.region_count = 1;
+    kernel_objects_unlisted(&memory, id);
+    CHECK(kernel_object_has_writable_mapping(objects, id));
+    kernel_objects_process_gone(objects, 2);
+    CHECK(kernel_object_live(objects, id));
+    CHECK(!kernel_object_has_writable_mapping(objects, id));
+    kernel_objects_forget(&memory);
+    CHECK(!kernel_object_live(objects, id));
+    process_close(&process);
+}
+
 // ---- Keys ---------------------------------------------------------------------------------------
 
 static void check_keys(KernelObjectId object) {
@@ -172,14 +243,14 @@ static void check_keys(KernelObjectId object) {
     KernelFutexKey key = kernel_futex_key(&process.memory, word, 0);
     CHECK(kernel_futex_key_shared(key) && kernel_object_same(key.object, object));
     CHECK_EQ(key.offset, 12);
-    // With FUTEX_PRIVATE_FLAG, in private memory, or without objects: the address.
+    // A flagged operation uses the raw address. An unflagged fallback uses a distinct local key.
     key = kernel_futex_key(&process.memory, word, 1);
     CHECK(!kernel_futex_key_shared(key) && key.offset == word);
     key = kernel_futex_key(&process.memory, (uintptr_t)&private_words[1], 0);
-    CHECK(!kernel_futex_key_shared(key) && key.offset == (uintptr_t)&private_words[1]);
+    CHECK(!kernel_futex_key_shared(key) && key.offset == ((uintptr_t)&private_words[1] | 1));
     process.memory.objects = NULL;
     key = kernel_futex_key(&process.memory, word, 0);
-    CHECK(!kernel_futex_key_shared(key) && key.offset == word);
+    CHECK(!kernel_futex_key_shared(key) && key.offset == (word | 1));
     process_close(&process);
 }
 
@@ -299,6 +370,8 @@ int main(void) {
     kernel_ptable_format(&shared->records);
     kernel_object_table_format(&shared->objects);
     check_objects();
+    check_inflight_descriptions();
+    check_writable_mapping_holds();
     Process process;
     process_open(&process, PARENT, view_b, (KernelObjectId){0, 0});
     KernelObjectKey key = kernel_object_tmpfs_key(42);

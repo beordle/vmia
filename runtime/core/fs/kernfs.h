@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_CORE_KERNFS_H
 #define ELF_RUNTIME_CORE_KERNFS_H
 
-// The file systems the kernel itself provides, as KernelFsOps (core/fs.h): procfs, devfs, sysfs,
+// The file systems the kernel itself provides, as KernelFsOps (core/fs/fs.h): procfs, devfs, sysfs,
 // tmpfs and the default /etc files. Each instance is plain state that a process mounts into its
 // KernelFiles; none of them touches the host file system.
 //
@@ -10,9 +10,9 @@
 // string), so one set of node operations serves all of them. tmpfs keeps a tree of nodes in
 // memory and its directory nodes are those nodes.
 
-#include "../fs.h"
+#include "core/fs/fs.h"
 #include "../guest.h"
-#include "../waiter.h"
+#include "core/event/waiter.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -34,7 +34,7 @@ int kernel_online_cpus(void);
 // A read-only file whose contents were generated at open. Takes `data` (malloc'd) in every case.
 int kernel_blob_open(char *data, size_t size, uint64_t ino, int64_t fs_magic, uint64_t kflags,
                      KernelOpened *out);
-// Its snapshot kind (core/snapshot.h): the text as it was opened, read as far as it was.
+// Its snapshot kind (core/snapshot/snapshot.h): the text as it was opened, read as far as it was.
 extern const struct KernelSnapshotFileKind kernel_generated_snapshot_kind;
 
 typedef struct {
@@ -65,7 +65,7 @@ typedef struct KernelProcFs {
     int64_t (*get_ppid)(void);
     // The mount table the process's files are opened from: readlink("/proc/self/fd/N") of a file
     // a mount's file system describes (KernelFsOps.describe_file). kernel_builtin_mount sets it.
-    const KernelFiles *mounts;
+    const struct KernelFiles *mounts;
     // The path an open host file has, for readlink("/proc/self/fd/N") of the files that neither
     // a mount (KernelFsOps.describe_file) nor the file itself (KernelFileOps.describe) names.
     // Only the macOS worker, whose files are not on the mount table yet, sets it; it goes away

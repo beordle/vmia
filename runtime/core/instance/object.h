@@ -1,0 +1,171 @@
+#ifndef ELF_RUNTIME_CORE_OBJECT_H
+#define ELF_RUNTIME_CORE_OBJECT_H
+
+// Kernel objects with an identity across the processes of an instance (refactor/21-object-scope.md,
+// section 4): the object table, in the memory every process of the instance maps
+// (KernelInstanceShared), which gives each object a number, KernelObjectId (core/types.h), the same
+// in every process. Two processes that hold the same number hold the same object: what a shared
+// futex is keyed by (core/event/futex.h), and what open file descriptions, locks and a multi-process
+// snapshot's OBJECTS section (21-object-scope.md, section 7.3) are to be keyed by next.
+//
+// Kinds. An object either has a key of its own, by which every process that meets it finds the
+// same record (a tmpfs node, a host file), or is the record itself (shared anonymous memory and
+// open file descriptions). The host only says what it has: a host file's identity is what its stat
+// reports (dev and ino: st_dev and st_ino on Linux and macOS, the volume serial number and the file
+// index on Windows, host/win32/nt.c), a tmpfs node's is the tmpfs's (KernelFileOps.memory_object).
+//
+// Lifetime. A process holds an object while its memory maps it (GuestRegion.object, core/guest.h):
+// at most one hold each, under the guest pid of the host process whose address space it is
+// (KernelProcessTable.self), so that a vfork child's mappings, which are its parent's, are held
+// by the parent. core/mm/mm.c takes a hold as a mapping is made and lets go once no region of the
+// memory names the object; a fork's parent takes its child's holds before the child exists
+// (kernel_objects_fork); a dead process's go with it (kernel_objects_process_gone). An object no
+// process or message holds is gone, and its number with it: the record's generation changes when it is used
+// again, so that a number kept past its object's end names nothing.
+//
+// Plain data without pointers, under one lock word (kernel_ptable_lock_word). A snapshot saves
+// none of it: numbers are this run's, and what a snapshot records of a mapping is the object's key
+// (core/snapshot/snapshot.c).
+
+#include "core/guest.h"
+#include "core/instance/instance_limits.h"
+#include "core/instance/process_table.h"
+#include "core/types.h"
+
+#include <stdatomic.h>
+#include <stdint.h>
+
+// What an object is, which says what its key holds. Recorded nowhere outside this run: numbers
+// may change.
+enum {
+    KERNEL_OBJECT_NONE = 0,
+    KERNEL_OBJECT_TMPFS_NODE = 1, // a tmpfs file, whose bytes are a host memory object: key[0] is
+                                  // its identity (core/fs/tmpfs.h, kernel_tmpfs_identity_ino)
+    KERNEL_OBJECT_ANONYMOUS = 2,  // shared anonymous memory (MAP_SHARED | MAP_ANONYMOUS): no key
+    KERNEL_OBJECT_HOST_FILE = 3,  // a host file: key[0] and key[1] are its dev and ino (KernelStat)
+    KERNEL_OBJECT_TMPFS_DESCRIPTION = 4, // a unique open file description, with state in tmpfs
+    KERNEL_OBJECT_HOST_DESCRIPTION = 5,  // a unique open file description, with flags in the object record
+    KERNEL_OBJECT_EVENT = 6, // an eventfd, timerfd or epoll description, indexed in KernelSharedEvents
+    KERNEL_OBJECT_FIFO_END = 7, // a named pipe's open description, indexed in KernelSharedFifos
+};
+
+typedef struct {
+    uint32_t kind; // KERNEL_OBJECT_*
+    uint32_t reserved;
+    uint64_t key[2];
+} KernelObjectKey;
+
+typedef struct {
+    _Atomic uint32_t lock;
+    _Atomic uint32_t flags;
+} KernelDescriptionStatus;
+
+typedef struct {
+    uint32_t kind;       // KERNEL_OBJECT_*; KERNEL_OBJECT_NONE in a free record
+    uint32_t generation; // bumped each time the record is used again
+    uint32_t holds;      // the first of its holds (index + 1), 0 for none
+    uint32_t next_free;  // in a free record, the next free one (index + 1)
+    uint32_t inflight;   // references owned by queued messages
+    uint16_t local_holders; // holders with state that is private to their process
+    uint8_t right_installed; // an SCM_RIGHTS receiver has installed this description
+    union {
+        uint64_t key[2];
+        KernelDescriptionStatus status;
+    };
+} KernelObjectRecord;
+
+typedef struct {
+    uint32_t object; // the record's index; 0 in a free hold
+    int32_t pid;     // the process that holds it
+    uint32_t next;   // the record's next hold, or the next free hold (index + 1)
+    uint32_t receipts; // rights dequeued by this process, awaiting installation
+    uint8_t opened;    // the process owns this object independently of its receipts
+    uint8_t writable_mapping; // at least one view of this tmpfs inode may be writable
+    uint8_t local_only;       // this process has private state for the object
+} KernelObjectHold;
+
+// In the instance's shared memory (core/instance/instance.h). Formatted by kernel_object_table_format.
+typedef struct {
+    _Atomic uint32_t lock;
+    uint32_t records_used, holds_used; // never used beyond
+    uint32_t free_record, free_hold;   // index + 1
+    _Atomic uint32_t retired_descriptions; // index + 1, awaiting tmpfs's release of their backing refs
+    KernelObjectRecord records[KERNEL_OBJECTS]; // record 0 is never used: index 0 is "none"
+    KernelObjectHold holds[KERNEL_OBJECT_HOLDS];
+} KernelObjectTable;
+
+// A process's view of the table: which process it is and whose lock words it takes.
+typedef struct KernelObjects {
+    KernelObjectTable *table;
+    KernelProcessTable *processes;
+} KernelObjects;
+
+void kernel_object_table_format(KernelObjectTable *table);
+void kernel_objects_attach(KernelObjects *view, KernelObjectTable *table, KernelProcessTable *processes);
+
+static inline int kernel_object_valid(KernelObjectId id) { return id.index != 0; }
+static inline int kernel_object_same(KernelObjectId a, KernelObjectId b) {
+    return a.index == b.index && a.generation == b.generation;
+}
+
+// The object `key` names, which this process now holds: the one every process finds by that key,
+// made when there is none; a new one for an unkeyed kind. 0 with *out, -ENFILE (the table
+// is full, as Linux's file table) or -ENOMEM (no hold left).
+int kernel_object_get(KernelObjects *view, const KernelObjectKey *key, KernelObjectId *out);
+// Resolves a keyed object without adding a hold. Its generation protects against reuse.
+KernelObjectId kernel_object_lookup(KernelObjects *view, const KernelObjectKey *key);
+// Creates an unkeyed open description, or borrows its flags under this process's existing hold.
+// The returned state is valid while the process retains that hold.
+int kernel_description_status_create(KernelObjects *view, uint32_t flags, KernelObjectId *id,
+                                     KernelDescriptionStatus **status);
+KernelDescriptionStatus *kernel_description_status(KernelObjects *view, KernelObjectId id);
+// This process holds `id` no more (nothing when it did not); the object goes once nobody does.
+void kernel_object_put(KernelObjects *view, KernelObjectId id);
+// Process `pid` (a fork child, before it exists) holds `id` too, or no more (`release`). 0,
+// -ESTALE (the object is gone) or -ENOMEM.
+int kernel_object_hold(KernelObjects *view, KernelObjectId id, int32_t pid, int release);
+int kernel_object_held(KernelObjects *view, KernelObjectId id, int32_t pid);
+int kernel_object_live(KernelObjects *view, KernelObjectId id);
+int kernel_object_has_writable_mapping(KernelObjects *view, KernelObjectId id);
+// Queued references are independent of the sending process. Dequeue takes a receipt under
+// the receiver's PID before releasing the queue reference. A process exit releases its receipts.
+int kernel_object_inflight_take(KernelObjects *view, KernelObjectId id);
+int kernel_object_inflight_drop(KernelObjects *view, KernelObjectId id); // true if retired
+int kernel_object_receipt_take(KernelObjects *view, KernelObjectId id);
+int kernel_object_receipt_drop(KernelObjects *view, KernelObjectId id); // true if retired
+// Private state can coexist with normal holds only. Queued rights and receipts
+// exclude it, as does a completed SCM_RIGHTS installation.
+int kernel_object_local_only(KernelObjects *view, KernelObjectId id, int32_t pid, int local);
+void kernel_object_right_installed(KernelObjects *view, KernelObjectId id);
+// Removes one unheld description's ID from the table, or returns {0, 0}. Only tmpfs calls
+// this, under its store lock, before releasing the inode and name held by the ID's record.
+KernelObjectId kernel_object_take_retired_description(KernelObjects *view);
+// The key of `id`: 0, or -ESTALE.
+int kernel_object_key(KernelObjects *view, KernelObjectId id, KernelObjectKey *out);
+// Process `pid` is gone: its holds go, and the objects only it held.
+void kernel_objects_process_gone(KernelObjects *view, int32_t pid);
+
+// The keys of a tmpfs file, by its identity (KernelFileOps.memory_object), and of a host file, by
+// its stat.
+static inline KernelObjectKey kernel_object_tmpfs_key(uint64_t identity) {
+    return (KernelObjectKey){.kind = KERNEL_OBJECT_TMPFS_NODE, .key = {identity, 0}};
+}
+static inline KernelObjectKey kernel_object_host_file_key(const KernelStat *status) {
+    return (KernelObjectKey){.kind = KERNEL_OBJECT_HOST_FILE, .key = {status->dev, status->ino}};
+}
+
+// ---- The objects a memory maps ------------------------------------------------------------------
+
+// Before a fork, in the parent: fork child `child` holds every object `memory` maps (but in
+// MADV_DONTFORK regions, which it does not have), or, with `undo`, holds them no more (the fork
+// failed). 0 or -ENOMEM, with nothing held then.
+int kernel_objects_fork(const GuestMemory *memory, int32_t child, int undo);
+// `memory`'s region list goes whole (an execve that replaces it, not through core/mm/mm.h): the
+// objects it maps are held no more.
+void kernel_objects_forget(GuestMemory *memory);
+// Records the access capability of a newly installed shared view.
+void kernel_object_mapping_added(const GuestMemory *memory, KernelObjectId id, unsigned permissions);
+// Refreshes the mapping's capabilities after an unmap, or drops the process hold when no region names it.
+void kernel_objects_unlisted(GuestMemory *memory, KernelObjectId id);
+
+#endif

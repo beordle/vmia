@@ -7,8 +7,8 @@
 // snapshot of one, finds the network it was set up with wherever it runs.
 //
 // Everything that shows the guest an address of its own answers from here: netlink
-// (core/netlink.c), the interface ioctls (kernel_net_ioctl), /proc/net, /sys/class/net, the
-// identity files below /etc, uname's node name, and the names core/socket.c reports for sockets.
+// (core/net/netlink.c), the interface ioctls (kernel_net_ioctl), /proc/net, /sys/class/net, the
+// identity files below /etc, uname's node name, and the names core/net/socket.c reports for sockets.
 //
 // It also says which addresses are the guest's own (kernel_net_classify): those are the instance's
 // loopback network (core/net/loopback.h); every other address is outside, where egress goes.

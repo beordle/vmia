@@ -2,7 +2,7 @@
 // tmpfs over an image (imagefs), mounted at "/". The layers are also mounted on their own, at
 // /upper and /middle, to look at what the overlay leaves in them.
 
-#include "cred.h"
+#include "core/task/cred.h"
 #include "guest_calls.h"
 #include "fs/imagefs.h"
 #include "fs/kernfs.h"

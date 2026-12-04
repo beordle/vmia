@@ -65,6 +65,7 @@ typedef struct X86ThreadState {
     // The guest's PKRU, which RDPKRU and WRPKRU read and write when the guest's CPU has PKU
     // (engine/shadow/x86_64_system.c): the host's is never the guest's.
     uint32_t pkru;
+    uint32_t use_xsaveopt; // the host's save instruction, selected at engine initialization
 } X86ThreadState;
 
 _Static_assert(offsetof(X86ThreadState, fs_base) == X86_FS_BASE, "X86_FS_BASE");
@@ -79,6 +80,7 @@ _Static_assert(offsetof(X86ThreadState, xsave_buffer) == X86_XSAVE_BUFFER, "X86_
 _Static_assert(offsetof(X86ThreadState, safe_point) == X86_SAFE_POINT, "X86_SAFE_POINT");
 _Static_assert(offsetof(X86ThreadState, running) == X86_RUNNING, "X86_RUNNING");
 _Static_assert(offsetof(X86ThreadState, stage) == X86_STAGE, "X86_STAGE");
+_Static_assert(offsetof(X86ThreadState, use_xsaveopt) == X86_USE_XSAVEOPT, "X86_USE_XSAVEOPT");
 
 // Where in its buffer a thread's XSAVE area is: XSAVE needs 64-byte alignment, which the thread
 // state itself need not have.
@@ -114,6 +116,8 @@ typedef struct {
     // code then keeps nothing it still needs below RSP (x86_64_staging_jump). Elsewhere it keeps
     // guest registers below the red zone while it needs them, which costs less.
     int frames_on_stack;
+    // Check for a safe point in translated code without a host single-step exception.
+    int poll_safe_points;
     // Optional, X86_MAX_BLOCK_INSNS + 1 entries: where each guest instruction's translation
     // starts, then where the last one ends (X86TranslateResult.boundary_count of them).
     struct X86InsnBoundary *boundaries;

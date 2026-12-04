@@ -18,7 +18,7 @@
 // d_off of a record is the cookie of the position after it: seeking there continues with the
 // next record, as on Linux. Cookie 0 is the start.
 
-#include "../fs.h"
+#include "core/fs/fs.h"
 
 #include <stddef.h>
 #include <stdint.h>

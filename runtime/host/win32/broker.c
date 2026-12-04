@@ -2,12 +2,14 @@
 #include "children.h"
 #include "signals.h"
 #include "worker_options.h"
-#include "../../core/broker.h"
+#include "socket_handoff.h"
+#include "core/instance/broker.h"
 #include "../../core/errno_map.h"
 
 #include <bcrypt.h>
 #include <sddl.h>
 #include <securityappcontainer.h>
+#include <winsock2.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +42,7 @@ static struct {
     Member *members;
     size_t count, capacity;
     KernelBrokerHolds holds;           // HOLD's handles, the broker's own copies
+    KernelBrokerSockets sockets;
 } broker = {.lock = SRWLOCK_INIT};
 
 // One member's connection: the process at its other end.
@@ -235,6 +238,33 @@ static int release_own(Instance *instance, int64_t id) {
     return kernel_broker_hold_release(&broker.holds, &host, NULL, id);
 }
 
+typedef struct {
+    KernelBrokerRequest request;
+    WSAPROTOCOL_INFOW packet;
+} SocketPinRequest;
+
+typedef struct {
+    KernelBrokerReply reply;
+    WSAPROTOCOL_INFOW packet;
+} SocketFetchReply;
+
+typedef struct {
+    DWORD pid;
+    WSAPROTOCOL_INFOW *packet;
+} SocketRecipient;
+
+static int copy_socket(uintptr_t socket, void *context) {
+    SocketRecipient *recipient = context;
+    return WSADuplicateSocketW((SOCKET)socket, recipient->pid, recipient->packet)
+               ? -linux_errno_from_wsa(WSAGetLastError()) : 0;
+}
+
+static void drop_socket(uintptr_t socket) { closesocket((SOCKET)socket); }
+
+static void reap_sockets(Instance *instance) {
+    kernel_broker_socket_reap(&broker.sockets, instance->objects, drop_socket);
+}
+
 // Serves one connection until its member closes it.
 static DWORD WINAPI serve_connection(void *argument) {
     Connection connection = {.pipe = argument};
@@ -244,7 +274,7 @@ static DWORD WINAPI serve_connection(void *argument) {
     if (GetNamedPipeClientProcessId(connection.pipe, &pid)) connection.requester = open_member(pid);
     if (!connection.requester) pid = 0; // refused: kernel_broker_serve answers -EPERM
     for (;;) {
-        unsigned char message[2 * sizeof(KernelBrokerRequest)];
+        unsigned char message[sizeof(SocketPinRequest) + 1];
         DWORD size = 0;
         if (!ReadFile(connection.pipe, message, sizeof(message), &size, NULL)) {
             if (GetLastError() != ERROR_MORE_DATA) break;
@@ -253,11 +283,44 @@ static DWORD WINAPI serve_connection(void *argument) {
             DWORD more;
             while (!ReadFile(connection.pipe, rest, sizeof(rest), &more, NULL) && GetLastError() == ERROR_MORE_DATA) {}
         }
-        KernelBrokerReply reply;
-        int64_t handle;
-        kernel_broker_serve(&host, &connection, &broker.holds, pid, message, size, -1, &reply, &handle);
+        SocketFetchReply response = {0};
+        DWORD response_size = sizeof(response.reply);
+        KernelBrokerRequest request;
+        int sockets = kernel_broker_socket_request(message, size, pid, &request);
+        if (sockets) {
+            int error = sockets < 0 ? sockets : member(&connection, pid);
+            if (request.operation == KERNEL_BROKER_FETCH_SOCKET) {
+                response_size = sizeof(response);
+                if (!error && size != sizeof(request)) error = -LINUX_EINVAL;
+                if (!error) {
+                    int32_t guest = kernel_ptable_pid_of_host(&broker.instance.processes, pid);
+                    SocketRecipient recipient = {.pid = pid, .packet = &response.packet};
+                    error = kernel_broker_socket_copy(&broker.sockets, &broker.instance.objects, request.handle,
+                                                      guest, copy_socket, &recipient);
+                }
+            } else if (!error && request.operation == KERNEL_BROKER_REAP_SOCKETS) {
+                if (size == sizeof(request)) reap_sockets(&broker.instance.instance);
+                else error = -LINUX_EINVAL;
+            } else if (!error) {
+                uintptr_t socket;
+                error = size != sizeof(SocketPinRequest) ? -LINUX_EINVAL : windows_socket_handoff_open(
+                    message + offsetof(SocketPinRequest, packet), sizeof(WSAPROTOCOL_INFOW), 0, &socket);
+                if (!error) {
+                    int32_t guest = kernel_ptable_pid_of_host(&broker.instance.processes, pid);
+                    KernelBrokerSocketRole role = request.operation == KERNEL_BROKER_PIN_SOCKET
+                                                      ? KERNEL_BROKER_SOCKET_CONTROL : KERNEL_BROKER_SOCKET_DATA;
+                    error = kernel_broker_socket_pin(&broker.sockets, &broker.instance.objects, request.handle,
+                                                     guest, role, socket, drop_socket);
+                    if (error) drop_socket(socket);
+                }
+            }
+            response.reply = (KernelBrokerReply){.error = error, .handle = -1};
+        } else {
+            int64_t handle;
+            kernel_broker_serve(&host, &connection, &broker.holds, pid, message, size, -1, &response.reply, &handle);
+        }
         DWORD written;
-        if (!WriteFile(connection.pipe, &reply, sizeof(reply), &written, NULL)) break;
+        if (!WriteFile(connection.pipe, &response, response_size, &written, NULL)) break;
     }
     if (connection.requester) CloseHandle(connection.requester);
     CloseHandle(connection.pipe);
@@ -267,7 +330,7 @@ static DWORD WINAPI serve_connection(void *argument) {
 static HANDLE new_pipe(DWORD first) {
     return CreateNamedPipeW(broker.pipe, PIPE_ACCESS_DUPLEX | first,
                             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                            PIPE_UNLIMITED_INSTANCES, sizeof(KernelBrokerReply), sizeof(KernelBrokerRequest), 0,
+                            PIPE_UNLIMITED_INSTANCES, sizeof(SocketFetchReply), sizeof(SocketPinRequest), 0,
                             &broker.security);
 }
 
@@ -355,6 +418,7 @@ DWORD windows_broker_open(PSID sandbox) {
     if (kernel_local_instance_init(&broker.instance, shared, 1, windows_process_table_host(), kernel_wake_host(), NULL))
         return ERROR_INVALID_DATA;
     broker.instance.instance.release_handle = release_own;
+    broker.instance.instance.reap_sockets = reap_sockets;
 
     unsigned char random[16];
     if (BCryptGenRandom(NULL, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG)) return ERROR_GEN_FAILURE;
@@ -418,21 +482,78 @@ static HANDLE connect_broker(void) {
     return NULL;
 }
 
-// Sends `request` and reads the reply: 0, or -EIO when the broker does not answer.
-static int call(const KernelBrokerRequest *request, KernelBrokerReply *reply) {
-    if (!member_state.pipe) return -LINUX_EIO;
-    AcquireSRWLockExclusive(&member_state.lock);
-    if (!member_state.connection) member_state.connection = connect_broker();
+// Sends the request over the locked pipe. A failed exchange discards the connection.
+static int call_locked(const void *request, DWORD length, void *reply, DWORD reply_size) {
     DWORD size = 0;
     int ok = member_state.connection &&
-             WriteFile(member_state.connection, request, sizeof(*request), &size, NULL) && size == sizeof(*request) &&
-             ReadFile(member_state.connection, reply, sizeof(*reply), &size, NULL) && size == sizeof(*reply);
+             WriteFile(member_state.connection, request, length, &size, NULL) && size == length &&
+             ReadFile(member_state.connection, reply, reply_size, &size, NULL) && size == reply_size;
     if (!ok && member_state.connection) {
         CloseHandle(member_state.connection);
         member_state.connection = NULL;
     }
-    ReleaseSRWLockExclusive(&member_state.lock);
     return ok ? 0 : -LINUX_EIO;
+}
+
+static int call(const KernelBrokerRequest *request, KernelBrokerReply *reply) {
+    if (!member_state.pipe) return -LINUX_EIO;
+    AcquireSRWLockExclusive(&member_state.lock);
+    if (!member_state.connection) member_state.connection = connect_broker();
+    int error = call_locked(request, sizeof(*request), reply, sizeof(*reply));
+    ReleaseSRWLockExclusive(&member_state.lock);
+    return error;
+}
+
+static int publish_socket(unsigned operation, KernelObjectId description, uintptr_t socket) {
+    if (!member_state.pipe) return -LINUX_EIO;
+    SocketPinRequest message = {.request = kernel_broker_request(operation, GetCurrentProcessId(),
+                                                               kernel_broker_socket_key(description))};
+    AcquireSRWLockExclusive(&member_state.lock);
+    if (!member_state.connection) member_state.connection = connect_broker();
+    ULONG server;
+    int error = -LINUX_EIO;
+    if (member_state.connection && GetNamedPipeServerProcessId(member_state.connection, &server)) {
+        if (WSADuplicateSocketW((SOCKET)socket, server, &message.packet)) error = -linux_errno_from_wsa(WSAGetLastError());
+        else {
+            KernelBrokerReply reply;
+            error = call_locked(&message, sizeof(message), &reply, sizeof(reply));
+            if (!error) error = reply.error;
+        }
+    }
+    ReleaseSRWLockExclusive(&member_state.lock);
+    return error;
+}
+
+int windows_broker_pin_socket(Instance *instance, KernelObjectId description, uintptr_t socket) {
+    (void)instance;
+    return publish_socket(KERNEL_BROKER_PIN_SOCKET, description, socket);
+}
+
+int windows_broker_export_socket(Instance *instance, KernelObjectId description, uintptr_t socket) {
+    (void)instance;
+    return publish_socket(KERNEL_BROKER_EXPORT_SOCKET, description, socket);
+}
+
+int windows_broker_fetch_socket(Instance *instance, KernelObjectId description, uintptr_t *socket) {
+    (void)instance;
+    if (!member_state.pipe) return -LINUX_EIO;
+    KernelBrokerRequest request = kernel_broker_request(KERNEL_BROKER_FETCH_SOCKET, GetCurrentProcessId(),
+                                                       kernel_broker_socket_key(description));
+    SocketFetchReply response;
+    AcquireSRWLockExclusive(&member_state.lock);
+    if (!member_state.connection) member_state.connection = connect_broker();
+    int error = call_locked(&request, sizeof(request), &response, sizeof(response));
+    ReleaseSRWLockExclusive(&member_state.lock);
+    if (error) return error;
+    if (response.reply.error) return response.reply.error;
+    return windows_socket_handoff_open(&response.packet, sizeof(response.packet), 0, socket);
+}
+
+void windows_broker_reap_sockets(Instance *instance) {
+    (void)instance;
+    KernelBrokerRequest request = kernel_broker_request(KERNEL_BROKER_REAP_SOCKETS, GetCurrentProcessId(), 0);
+    KernelBrokerReply reply;
+    call(&request, &reply);
 }
 
 int windows_broker_hold(Instance *instance, int64_t handle, int64_t *id) {

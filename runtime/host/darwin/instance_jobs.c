@@ -1,5 +1,8 @@
 #include "instance_jobs.h"
 #include "../posix/ipc.h"
+#include "core/errno_map.h"
+#include "core/host_memory.h"
+#include "core/instance/instance.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -21,7 +24,7 @@ struct InstancePty {
     char path[PATH_MAX];
 };
 
-enum { LINUX_SIGCHLD = 17, LINUX_EAGAIN = 11 };
+enum { LINUX_SIGCHLD = 17 };
 
 // The table's errors are Linux's; the reply carries Darwin's, which are the same numbers for all
 // it returns but EAGAIN (a full table).
@@ -39,6 +42,7 @@ static int jobs_apply(InstanceJobs *instance, int32_t caller, enum GuestJobOpera
 static void jobs_exit(InstanceJobs *instance, int32_t pid) {
     kernel_ptable_exit(&instance->table, pid, 0);
     kernel_ptable_discard(&instance->table, pid);
+    ++instance->death_epoch;
 }
 
 int instance_job_call(int broker, JobRequest request, int argument, JobReply *reply, int *file) {
@@ -48,21 +52,39 @@ int instance_job_call(int broker, JobRequest request, int argument, JobReply *re
     return reply->error;
 }
 
+// Format on the trusted side before the descriptor is offered to any worker.
+static int create_shared(int *fd) {
+    int64_t handle;
+    int error = host_memory_create(sizeof(KernelInstanceShared), &handle);
+    if (error) return error;
+    error = host_memory_grow(handle, NULL, 0, sizeof(KernelInstanceShared));
+    KernelInstanceShared *shared = error ? NULL : host_memory_map(handle, sizeof(*shared));
+    KernelLocalInstance *format = shared ? calloc(1, sizeof(*format)) : NULL;
+    if (format) {
+        error = kernel_local_instance_init(format, shared, 1, NULL, NULL, NULL);
+        if (!error) kernel_local_instance_destroy(format);
+        free(format);
+    } else if (!error) error = -LINUX_ENOMEM;
+    if (shared) host_memory_unmap(shared, sizeof(*shared));
+    if (error) host_memory_close(handle);
+    else *fd = (int)handle;
+    return error;
+}
+
 int instance_jobs_init(InstanceJobs *instance) {
-    *instance = (InstanceJobs){.events = kqueue(), .next_terminal = 1, .records = calloc(1, sizeof(KernelPidTable))};
-    if (!instance->records) {
-        if (instance->events >= 0) close(instance->events);
-        instance->events = -1;
-        return ENOMEM;
+    *instance = (InstanceJobs){.events = kqueue(), .next_terminal = 1, .shared_fd = -1};
+    if (instance->events < 0) return errno;
+    if (fcntl(instance->events, F_SETFD, FD_CLOEXEC)) return errno;
+    instance->records = calloc(1, sizeof(*instance->records));
+    instance->holds = calloc(1, sizeof(*instance->holds));
+    if (!instance->records || !instance->holds) return ENOMEM;
+    int error = create_shared(&instance->shared_fd);
+    if (error) {
+        return error == -LINUX_ENOMEM ? ENOMEM : EIO;
     }
     kernel_ptable_format(instance->records);
     kernel_ptable_attach(&instance->table, instance->records, NULL, NULL);
-    if (instance->events < 0) return errno;
-    if (!fcntl(instance->events, F_SETFD, FD_CLOEXEC)) return 0;
-    int error = errno;
-    close(instance->events);
-    instance->events = -1;
-    return error;
+    return 0;
 }
 
 static void close_pty(InstanceJobs *instance, InstancePty **entry) {
@@ -77,7 +99,57 @@ void instance_jobs_destroy(InstanceJobs *instance) {
     while (instance->terminals) close_pty(instance, &instance->terminals);
     free(instance->records);
     instance->records = NULL;
+    if (instance->holds) {
+        for (unsigned i = 0; i < KERNEL_BROKER_HOLDS; ++i)
+            if (instance->holds->slots[i].id) close((int)instance->holds->slots[i].own);
+        free(instance->holds);
+    }
+    if (instance->shared_fd >= 0) close(instance->shared_fd);
     if (instance->events >= 0) close(instance->events);
+}
+
+static int broker_member(void *context, int64_t pid) {
+    InstanceJobs *jobs = context;
+    KernelPidRecord record;
+    return pid <= 0 || pid > INT32_MAX || kernel_ptable_get(&jobs->table, (int32_t)pid, &record) ? -LINUX_ESRCH : 0;
+}
+
+static int broker_take(void *context, int64_t requester, int64_t handle, int64_t received, int64_t *own) {
+    (void)context;
+    (void)requester;
+    (void)handle;
+    if (received < 0) return -LINUX_EBADF;
+    int copy = fcntl((int)received, F_DUPFD_CLOEXEC, 0);
+    if (copy < 0) return -linux_errno_from_posix(errno);
+    *own = copy;
+    return 0;
+}
+
+static int broker_give(void *context, int64_t requester, int64_t own, int64_t *out) {
+    return broker_take(context, requester, -1, own, out);
+}
+
+static void broker_drop(void *context, int64_t own) {
+    (void)context;
+    close((int)own);
+}
+
+void instance_jobs_broker(InstanceJobs *jobs, const KernelBrokerRequest *request, int reply, int argument) {
+    static const KernelBrokerHost host = {
+        .member = broker_member, .take = broker_take, .give = broker_give, .drop = broker_drop,
+    };
+    KernelBrokerReply response = {.error = -LINUX_ENOSYS, .handle = -1};
+    int64_t handle = -1;
+    pid_t sender;
+    socklen_t size = sizeof(sender);
+    if (getsockopt(reply, SOL_LOCAL, LOCAL_PEERPID, &sender, &size)) response.error = -LINUX_EPERM;
+    else if (request->operation != KERNEL_BROKER_IMPORT)
+        kernel_broker_serve(&host, jobs, jobs->holds, sender, request, sizeof(*request), argument, &response, &handle);
+    int fd = (int)handle;
+    int sent = ipc_send(reply, &response, sizeof(response), &fd, fd >= 0 ? 1 : 0, MSG_DONTWAIT);
+    if (fd >= 0) close(fd);
+    if (sent && !response.error && request->operation == KERNEL_BROKER_HOLD)
+        kernel_broker_hold_release(jobs->holds, &host, jobs, response.handle);
 }
 
 void instance_jobs_reap(InstanceJobs *instance) {
@@ -180,6 +252,16 @@ static int operate(InstanceJobs *instance, pid_t sender, const JobRequest *reque
     int32_t ignored;
     int error = jobs_apply(instance, sender, JOB_GET_PARENT, 0, 0, 0, &ignored);
     if (error) return error;
+    if (request->operation == JOB_INSTANCE_SHARE) {
+        *file = fcntl(instance->shared_fd, F_DUPFD_CLOEXEC, 0);
+        return *file < 0 ? errno : 0;
+    }
+    if (request->operation == JOB_INSTANCE_MEMBER)
+        return broker_member(instance, request->target) ? ESRCH : 0;
+    if (request->operation == JOB_INSTANCE_DEATH_EPOCH) {
+        reply->value = (int32_t)instance->death_epoch;
+        return 0;
+    }
     if (operation == JOB_TTY_OPEN) return open_master(instance, argument, &reply->value, file);
     if (operation < JOB_TTY_OPEN || operation == JOB_TTY_CURRENT)
         return jobs_apply(instance, sender, operation, request->target, 0, request->argument, &reply->value);
@@ -224,7 +306,7 @@ void instance_jobs_serve(InstanceJobs *instance, const JobRequest *request, int 
         static const int actions[] = {TCSANOW, TCSADRAIN, TCSAFLUSH};
         if (argument >= 0 && request->argument >= 0 && request->argument < 3)
             response.error = darwin_tty_set_mode(argument, &request->mode, actions[request->argument]);
-    } else if (instance && request->operation <= JOB_TTY_IDENTIFY) {
+    } else if (instance && request->operation <= JOB_INSTANCE_DEATH_EPOCH) {
         pid_t sender;
         socklen_t size = sizeof(sender);
         if (getsockopt(reply, SOL_LOCAL, LOCAL_PEERPID, &sender, &size)) response.error = errno;

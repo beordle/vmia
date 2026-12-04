@@ -58,7 +58,7 @@ counters, and host wait/notify. FUSE follows the same pattern, through one gener
 ## 2. Module map
 
 ```
- syscalls (core/sys_mount.c: mount, umount2)        /dev/fuse (core/fs/devfs.c table entry)
+ syscalls (core/fs/sys_mount.c: mount, umount2)        /dev/fuse (core/fs/devfs.c table entry)
         |                                                    |
         v                                                    v
  core/mount_space.{c,h}  <------------------  core/fs/fuse/dev.c   (daemon side: read, write,
@@ -99,7 +99,7 @@ paths, `KernelFsOps`, devfs or the descriptor table.
 | `core/fs/fuse/dev.c` | `KernelFileOps` of a `/dev/fuse` description: a connection reference plus the daemon-side calls of `conn` | paths |
 | `core/fs/devfs.c` | one more device row: `fuse`, char 10:229, open = `kernel_fuse_dev_open` (the row gains a major number; today every row is major 1) | FUSE |
 | `core/mount_space.{c,h}` | The instance's mount namespace (section 5) and the file-system type registry | FUSE |
-| `core/sys_mount.c` | `mount(2)`, `umount2(2)`: flags, option strings, mountpoint checks, the fusermount policy (section 7) | protocol |
+| `core/fs/sys_mount.c` | `mount(2)`, `umount2(2)`: flags, option strings, mountpoint checks, the fusermount policy (section 7) | protocol |
 
 ## 3. Ownership and lifetimes
 
@@ -539,7 +539,7 @@ BACKING_OPEN, as Linux allows.
 
 ## 10. Snapshot
 
-Implemented: `core/snapshot.c` refuses while the instance's mount space holds a record ("a fuse
+Implemented: `core/snapshot/snapshot.c` refuses while the instance's mount space holds a record ("a fuse
 file system is mounted at PATH: mounts made at run time, and the daemons that serve them, are not
 saved; unmount it first"), and a FUSE file system's `KernelFsOps.snapshot` refuses as tmpfs's
 does; a `/dev/fuse` descriptor has no snapshot either. `tests/linux/run.sh` checks the refusal.

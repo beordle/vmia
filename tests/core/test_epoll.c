@@ -1,9 +1,11 @@
-// eventfd and epoll on kernel objects only (core/epoll.c), no host descriptors involved.
+// eventfd and epoll on kernel objects only (core/event/epoll.c), no host descriptors involved.
 
 #include "check.h"
-#include "epoll.h"
+#include "core/event/epoll.h"
 #include "errno_map.h"
-#include "pipe.h"
+#include "core/event/pipe.h"
+#include "core/instance/instance.h"
+#include "core/task/task.h"
 
 #include <pthread.h>
 #include <string.h>
@@ -27,6 +29,71 @@ static void *add_later(void *arg) {
     nanosleep(&ts, NULL);
     add(7, (int)(intptr_t)arg);
     return NULL;
+}
+
+static void check_epoll_queue_lifetime(void) {
+    static KernelInstanceShared shared;
+    static GuestFdTable table;
+    KernelLocalInstance local;
+    CHECK_EQ(kernel_local_instance_init(&local, &shared, 1, NULL, NULL, NULL), 0);
+    local.processes.self = 1;
+    KernelProcess process = {.pid = 1, .instance = &local.instance};
+    KernelTask task = {.process = &process};
+    kernel_current = &task;
+
+    guest_fd_table_init(&table);
+    KernelEpollRegistry reg;
+    kernel_epoll_registry_init(&reg, &table, (KernelBlockHooks){0}, (KernelHostPollOps){0});
+    int target = (int)kernel_eventfd_create(&table, 1, GUEST_EVENT_NONBLOCK);
+    int ep = (int)kernel_epoll_create(&reg, 0);
+    int pipe[2];
+    CHECK_EQ(kernel_pipe_create(&table, KOPEN_NONBLOCK, pipe), 0);
+    CHECK(target >= 0 && ep >= 0);
+    GuestFdEvent interest = {.flags = GUEST_EVENT_IN, .data = 63};
+    CHECK_EQ(kernel_epoll_ctl(&reg, ep, GUEST_EVENT_ADD, target, interest), 0);
+    CHECK_EQ(kernel_epoll_ctl(&reg, ep, GUEST_EVENT_ADD, pipe[0], interest), 0);
+
+    const GuestFdResource *resource = guest_fd_get(&table, ep);
+    KernelObjectId id = {0};
+    CHECK(kernel_event_file_id(resource, &id));
+    KernelUnixCredentials credentials = {.pid = 1};
+    KernelUnix *unix_view = local.instance.unix_sockets;
+    uint32_t pair[2], wait;
+    CHECK_EQ(kernel_unix_pair(unix_view, KERNEL_UNIX_SEQPACKET, &credentials, pair), 0);
+    KernelUnixRight right = {.kind = KERNEL_UNIX_RIGHT_EVENT, .description = id};
+    char byte = 'e';
+    const KernelUnixIovec data = {&byte, 1};
+
+    // A native fork inherits the sender's local-only watch. Removing it from the
+    // parent is insufficient until its prospective child reference also goes away.
+    CHECK_EQ(resource->ops->fork_prepare(resource->metadata, 2, 0), 0);
+    CHECK_EQ(kernel_epoll_ctl(&reg, ep, GUEST_EVENT_DEL, pipe[0], interest), 0);
+    CHECK_EQ(kernel_unix_send(unix_view, pair[0], NULL, &data, 1, 1, &right, 1, &credentials, 1024, &wait),
+             -LINUX_EOPNOTSUPP);
+    CHECK_EQ(resource->ops->fork_prepare(resource->metadata, 2, 1), 0);
+    CHECK_EQ(kernel_unix_send(unix_view, pair[0], NULL, &data, 1, 1, &right, 1, &credentials, 1024, &wait), 1);
+    CHECK_EQ(kernel_epoll_ctl(&reg, ep, GUEST_EVENT_ADD, pipe[0], interest), -LINUX_EOPNOTSUPP);
+    kernel_unix_drop(unix_view, pair[1], 1);
+    kernel_unix_drop(unix_view, pair[0], 1);
+    CHECK_EQ(kernel_epoll_ctl(&reg, ep, GUEST_EVENT_ADD, pipe[0], interest), 0);
+    CHECK_EQ(kernel_epoll_ctl(&reg, ep, GUEST_EVENT_DEL, pipe[0], interest), 0);
+
+    CHECK_EQ(kernel_unix_pair(unix_view, KERNEL_UNIX_SEQPACKET, &credentials, pair), 0);
+    CHECK_EQ(kernel_unix_send(unix_view, pair[0], NULL, &data, 1, 1, &right, 1, &credentials, 1024, &wait), 1);
+    uint32_t watch = shared.events.records[id.index].watch_head;
+    CHECK(watch != 0);
+    CHECK_EQ(guest_fd_close(&table, ep), 0);
+    CHECK(kernel_object_live(&local.objects, id));
+    CHECK_EQ(shared.events.records[id.index].watch_head, watch);
+    kernel_unix_drop(unix_view, pair[1], 1);
+    CHECK(!kernel_object_live(&local.objects, id));
+    CHECK_EQ(shared.events.records[id.index].watch_head, 0);
+    CHECK_EQ(shared.events.watches_free, watch);
+    CHECK_EQ(kernel_unix_count(unix_view), 1);
+    kernel_unix_drop(unix_view, pair[0], 1);
+    guest_fd_table_close_all(&table);
+    kernel_current = NULL;
+    kernel_local_instance_destroy(&local);
 }
 
 int main(void) {
@@ -94,5 +161,7 @@ int main(void) {
     CHECK_EQ(kernel_poll_fds(&reg, pfd, 2, &remaining), 1);
     CHECK_EQ(pfd[0].revents, 0);
     CHECK_EQ(pfd[1].revents, GUEST_EVENT_OUT);
+    guest_fd_table_close_all(&files);
+    check_epoll_queue_lifetime();
     return check_result();
 }

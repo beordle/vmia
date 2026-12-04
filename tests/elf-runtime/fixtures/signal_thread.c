@@ -42,6 +42,41 @@ __asm__(".pushsection .text\n"
         "ret\n"
         ".size spin_with_x18, . - spin_with_x18\n"
         ".popsection\n");
+#elif defined(__x86_64__)
+static _Thread_local unsigned char alternate_stack[32768];
+
+// An asynchronous kick must not write a host exception frame over memory below this stack.
+// Keep the canary below the translator's temporary slots and use a separate guest signal stack.
+extern int spin_with_stack_guard(const volatile sig_atomic_t *flag, atomic_int *ready, int tid);
+__asm__(".pushsection .text\n"
+        ".global spin_with_stack_guard\n"
+        ".type spin_with_stack_guard,@function\n"
+        "spin_with_stack_guard:\n"
+        "movabs $0x2c847d63a519f0eb, %r8\n"
+        "lea -4096(%rsp), %rax\n"
+        "lea -256(%rsp), %r9\n"
+        "1: mov %r8, (%rax)\n"
+        "add $8, %rax\n"
+        "cmp %r9, %rax\n"
+        "jne 1b\n"
+        "mov %edx, (%rsi)\n"
+        "2: .rept 16\n"
+        "nop\n"
+        ".endr\n"
+        "cmpl $0, (%rdi)\n"
+        "je 2b\n"
+        "lea -4096(%rsp), %rax\n"
+        "3: cmp %r8, (%rax)\n"
+        "jne 4f\n"
+        "add $8, %rax\n"
+        "cmp %r9, %rax\n"
+        "jne 3b\n"
+        "mov $1, %eax\n"
+        "ret\n"
+        "4: xor %eax, %eax\n"
+        "ret\n"
+        ".size spin_with_stack_guard, . - spin_with_stack_guard\n"
+        ".popsection\n");
 #endif
 
 static void *wait_for_pending(void *argument) {
@@ -99,7 +134,17 @@ static int pending_test(void) {
 
 static void *wait_for_handler(void *argument) {
     struct target *target = argument;
-    atomic_store(&target->tid, (int)syscall(SYS_gettid));
+    int tid = (int)syscall(SYS_gettid);
+#ifdef __x86_64__
+    if (!target->receives) {
+        stack_t alternate = { .ss_sp = alternate_stack, .ss_size = sizeof(alternate_stack) };
+        if (sigaltstack(&alternate, NULL)) atomic_store(&target->tid, tid);
+        else target->passed = spin_with_stack_guard(&caught, &target->tid, tid);
+        atomic_store(&finished, 1);
+        return NULL;
+    }
+#endif
+    atomic_store(&target->tid, tid);
     if (target->receives) {
         const struct timespec timeout = { .tv_nsec = 20000000 };
         for (unsigned i = 0; i < 100; i++) {
@@ -120,7 +165,7 @@ static void *wait_for_handler(void *argument) {
 }
 
 static int handler_test(int futex_mode) {
-    struct sigaction action = { .sa_handler = receive };
+    struct sigaction action = { .sa_handler = receive, .sa_flags = SA_ONSTACK };
     sigemptyset(&action.sa_mask);
     if (sigaction(SIGUSR1, &action, NULL)) { perror("sigaction"); return 1; }
     struct target target = { .receives = futex_mode };

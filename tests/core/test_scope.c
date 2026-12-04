@@ -8,7 +8,7 @@
 
 #include "check.h"
 #include "errno_map.h"
-#include "fs.h"
+#include "core/fd/files.h"
 
 #include <dirent.h>
 #include <stdio.h>
@@ -23,13 +23,7 @@ static const char *const skipped_directories[][2] = {
 
 // Tables of scope KSCOPE_PROCESS without after_fork, as "path:table", with the reason.
 static const char *const exemptions[][2] = {
-    {"core/epoll.c:eventfd_ops", "an in-process counter; Linux shares it after fork. 7.3 backs it with host "
-                                 "shared memory where the host can fork"},
-    {"core/epoll.c:timerfd_ops", "an in-process timer; Linux shares it after fork, which programs rarely use. "
-                                 "Deferred in 7.3"},
-    {"core/epoll.c:epoll_ops", "the interest list is the process's and holds no host object, so the child's "
-                               "copy works on its own; Linux shares one epoll instance (7.3)"},
-    {"core/signalfd.c:signalfd_ops", "it takes the signals of the process that reads it; the child's copy is on "
+    {"core/task/signalfd.c:signalfd_ops", "it takes the signals of the process that reads it; the child's copy is on "
                                      "the child's KernelProcess, which is what Linux does"},
     {"core/fs/kernfs.c:blob_ops", "contents generated at open and never changed: a copy reads the same bytes; "
                                   "only the offset is no longer shared"},
@@ -40,8 +34,8 @@ static const char *const exemptions[][2] = {
                                         "copy lists the same entries; only the offset is not shared"},
     {"core/fs/overlayfs.c:directory_ops", "an open directory of an overlay is its path and a listing taken at the "
                                           "first read: a copy lists the same tree; only the offset is not shared"},
-    {"core/netlink.c:netlink_ops", "replies are made per request from the host's state, so a copy answers alike"},
-    {"core/pipe.c:pipe_ops", "the in-memory pipe (tmpfs FIFOs, socketpair-less hosts); guest pipes of forking "
+    {"core/net/netlink.c:netlink_ops", "replies are made per request from the host's state, so a copy answers alike"},
+    {"core/event/pipe.c:pipe_ops", "the in-memory pipe (tmpfs FIFOs, socketpair-less hosts); guest pipes of forking "
                              "workers are host pipes (decision D2, 7.3)"},
 };
 

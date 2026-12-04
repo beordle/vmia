@@ -13,20 +13,20 @@
 #include "../host/win32/threads.h"
 #include "../host/win32/win_hal.h"
 #include "../abi/guest_abi.h"
-#include "../core/cred.h"
-#include "../core/epoll.h"
+#include "core/task/cred.h"
+#include "core/event/epoll.h"
 #include "../core/errno_map.h"
-#include "../core/exec_hooks.h"
-#include "../core/futex.h"
+#include "core/task/exec_hooks.h"
+#include "core/event/futex.h"
 #include "../core/guest.h"
 #include "../core/net/unix_socket.h"
-#include "../core/pipe.h"
-#include "../core/program.h"
-#include "../core/sha256.h"
-#include "../core/sys_signal.h"
-#include "../core/sys_task.h"
-#include "../core/task.h"
-#include "../core/vdso.h"
+#include "core/event/pipe.h"
+#include "core/task/program.h"
+#include "core/util/sha256.h"
+#include "core/task/sys_signal.h"
+#include "core/task/sys_task.h"
+#include "core/task/task.h"
+#include "core/task/vdso.h"
 #include "../arch/aarch64/insn_isa.h"
 #include "../engine/shadow/aarch64.h"
 
@@ -205,7 +205,7 @@ static const KernelBlockHooks win_arm64_hooks = {
     .ctx                 = NULL,
 };
 
-// The engine's side of the kernel's memory calls (core/exec_hooks.h): guest code is data to the
+// The engine's side of the kernel's memory calls (core/task/exec_hooks.h): guest code is data to the
 // host, and a change to guest memory drops the translations of its pages. Called with
 // win_engine.lock held, as every system call is.
 static void exec_no_op(void) {}
@@ -432,7 +432,7 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
     }
 }
 
-// The process's files are on core's mount table (core/sys_file.h): core answers every file system
+// The process's files are on core's mount table (core/fd/sys_file.h): core answers every file system
 // call, and the worker only says what is mounted where (host/win32/mounts.h).
 static const GuestHost win_guest_host = {
     .files = &win_engine.files,
@@ -467,7 +467,7 @@ static DWORD WINAPI win_thread_entry(LPVOID param) {
     aarch64_shadow_enter_asm(&st->arch, shadow);
 }
 
-// GUEST_CLONE_THREAD: core/ checked the flags and writes the tid words (core/sys_task.h); args
+// GUEST_CLONE_THREAD: core/ checked the flags and writes the tid words (core/task/sys_task.h); args
 // are KernelCloneArgs. The child starts with the parent's registers at the call, which
 // win_engine.lock keeps it from running before the call returns.
 static int64_t clone_thread(WinThread *parent, const uint64_t args[6]) {
@@ -623,7 +623,7 @@ static int run_main_thread(WinThread *main_thread, const WindowsWorkerOptions *o
     aarch64_shadow_enter_asm(&main_thread->arch, shadow_entry);
 }
 
-// ---- Snapshots (core/snapshot.h, refactor/11-snapshot.md) ----------------------------------------
+// ---- Snapshots (core/snapshot/snapshot.h, refactor/11-snapshot.md) ----------------------------------------
 //
 // As the x64 shadow worker's (worker/win32_x86_64.c), through the same shared code (host/win32/snapshot.h):
 // the control channel freezes every thread where it reaches the kernel (handle_syscall) or at its

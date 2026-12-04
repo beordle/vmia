@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_PROXY_FS_H
 
 // A host directory that the launcher holds for the sandboxed worker (rootfs.h), as a file system of
-// the worker's mount table (KernelFsOps, core/fs.h).
+// the worker's mount table (KernelFsOps, core/fs/fs.h).
 //
 // Every operation is a request on the broker channel; the launcher's DirFs walks the path. A
 // directory node is a host descriptor the worker holds for that directory, which the request
@@ -10,7 +10,7 @@
 // are darwin_proxy_file (darwin_file.h) open files owned by the ProxyFs.
 
 #include "rootfs.h"
-#include "../../core/fs.h"
+#include "core/fd/files.h"
 #include "../../core/fs/indexfs.h"
 
 typedef struct {

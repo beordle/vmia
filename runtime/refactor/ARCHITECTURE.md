@@ -31,6 +31,21 @@ flowchart TB
 | host | `host/darwin/`、`host/win32/`、`host/linux/`、`host/posix/` | 一个宿主系统的原语 | Linux 的任何常量和结构体 |
 | worker | `worker/` | 怎么把上面四层装起来 | 具体语义 |
 
+## Apple Silicon 的两条执行路径
+
+```mermaid
+flowchart LR
+    ARM["Linux arm64 ELF"] --> Native["Darwin arm64 worker"]
+    Native --> AEngine["AArch64 shadow engine"]
+    Launch["通用 Mach-O 的 arm64 启动切片"] -->|重新执行同一文件的 x86_64 切片| Rosetta["Rosetta 中的 Darwin x86_64 worker"]
+    X86["Linux amd64 ELF：外部文件或 Mach-O 的 __guest_elf 节"] --> Rosetta
+    Rosetta --> XEngine["x86-64 shadow engine"]
+    AEngine --> Core["core：Linux syscall 语义"]
+    XEngine --> Core
+```
+
+`darwin-x86_64` 是宿主平台，使用同一套 x86-64 Linux ABI 和 shadow engine。Rosetta 翻译的是整个 x86-64 Mach-O worker。内嵌 ELF 由 linker 原样写入 Mach-O，worker 从映射好的节读取字节，再按 ELF 的 `PT_LOAD` 建立 guest 映射。两条路径可以在同一台 Mac 上测。[构建和验证](../README.md#native-macos-x86-64-worker)
+
 ## 扩展方向和它们落在哪一层
 
 这张表是衡量设计是否到位的标准。任何一项如果需要改两层以上，说明接口划错了。
@@ -253,7 +268,7 @@ typedef struct Engine {
 } Engine;
 ```
 
-`Engine` 只有一种实现：影子翻译引擎（按需翻译；AOT 模式已退役，05-engine.md"AOT 退役"）。代码页对宿主只是数据，按页或按块翻译到影子区执行；同架构、跨架构都一样（guest 的可执行映射在宿主上只是可读，`core/mm.c` 的 `host_access`）。
+`Engine` 只有一种实现：影子翻译引擎（按需翻译；AOT 模式已退役，05-engine.md"AOT 退役"）。代码页对宿主只是数据，按页或按块翻译到影子区执行；同架构、跨架构都一样（guest 的可执行映射在宿主上只是可读，`core/mm/mm.c` 的 `host_access`）。
 
 不再有原地执行引擎。原地执行没有安全点（快照、迁移做不到），执行不了指令策略和 guest CPU 模型，也让进程内沙箱（控制流完整性、内存限制、危险指令过滤）无从实现；它唯一的好处是速度，而翻译器已接近原生。决定、能力盘点和退役结果见 [01-engines.md](01-engines.md)：macOS 和 Windows 上的原地路径都已删除。
 
@@ -285,7 +300,7 @@ struct Instance {
 instance (`core/process_table.h`, scope `KSCOPE_INSTANCE`): pids and tids, parents, process
 groups, sessions, controlling terminals, states (running, stopped, zombie), wait statuses and
 CPU times, `comm`, and each one's host identity (a host pid, a Windows process id, a host tid).
-`core/sys_process.c` answers getpid, getppid, gettid, set_tid_address, clone's tid words,
+`core/task/sys_process.c` answers getpid, getppid, gettid, set_tid_address, clone's tid words,
 wait4, waitid, setpgid and its kin, `PR_SET_CHILD_SUBREAPER` and the kill family from it; host
 ids never reach the guest. The records are fixed-size and hold no pointers, so the table lives
 in memory every process of the instance maps (`MAP_SHARED` on Linux, an inherited section on
@@ -300,11 +315,11 @@ groups and sessions in a table of its own (`macos/instance_jobs.c`). Refactor/07
 
 ### 快照
 
-快照由 kernel 负责（`core/snapshot.h`，细节见 [11-snapshot.md](11-snapshot.md)）：一个与宿主无关的流，按节组织，向前兼容。保存和恢复的逻辑都在 core，各层只提供自己的那一份：
+快照由 kernel 负责（`core/snapshot/snapshot.h`，细节见 [11-snapshot.md](11-snapshot.md)）：一个与宿主无关的流，按节组织，向前兼容。保存和恢复的逻辑都在 core，各层只提供自己的那一份：
 
 | 层 | 提供什么 |
 | --- | --- |
-| kernel | 流格式；进程状态、信号、进程表、挂载表和 fd 表的保存与恢复；文件对象的 `KernelFileOps.snapshot` 和文件系统的 `KernelFsOps.snapshot`；冻结和拍摄（`kernel_signal_freeze`，`kernel_snapshot_take`）；跨宿主的映射规则（`restore_mount`、`KernelSnapshotRestore.remap`）；宿主文件种类的记录格式；guest 时钟的实例级偏移（`core/clock.h`） |
+| kernel | 流格式；进程状态、信号、进程表、挂载表和 fd 表的保存与恢复；文件对象的 `KernelFileOps.snapshot` 和文件系统的 `KernelFsOps.snapshot`；冻结和拍摄（`kernel_signal_freeze`，`kernel_snapshot_take`）；跨宿主的映射规则（`restore_mount`、`KernelSnapshotRestore.remap`）；宿主文件种类的记录格式；guest 时钟的实例级偏移（`core/task/clock.h`） |
 | abi | 寄存器记录的编码（`GuestAbi.context_encode`、`context_decode`），按 guest 架构的布局，与宿主的上下文结构无关 |
 | engine | 把记录装回线程（`x86_shadow_thread_restore`，Linux 经 `LinuxEngine.restore`，Windows 直接调用）；翻译不保存 |
 | host | 哪些页从未碰过、按地址映射内存（`MmSpace`）、宿主文件种类（标准流、宿主管道）的保存和恢复 |

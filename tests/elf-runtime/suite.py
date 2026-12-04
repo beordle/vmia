@@ -4,6 +4,7 @@
 import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
+import errno
 import hashlib
 import json
 import mmap
@@ -14,6 +15,7 @@ import plistlib
 import re
 import select
 import shutil
+import signal
 import statistics
 import struct
 import subprocess
@@ -21,6 +23,9 @@ import sys
 import tempfile
 import time
 import uuid
+
+from go_fixtures import GO_ENV, GO_PREEMPT, GO_STRESS, GO_WORKLOADS, fixture_path as go_fixture_path
+from provenance import clean_revision, finished_run
 
 
 ARCHITECTURES = {62: 'x86_64', 183: 'aarch64'}
@@ -65,7 +70,10 @@ X86_SHARED_CASES = ('loader.static-pie-x86-64', 'process.exec-x86-64', 'memory.r
                     'rewrite.generated-code-x86-64', X86_FD_EVENTS_CASE) + tuple(X86_TLS_CASES)
 X86_LINUX_CASES = X86_SHARED_CASES + ('process.fork-x86-64',)
 WINDOWS_ISOLATION_CASE = 'isolation.windows-appcontainer'
-WINDOWS_CASES = X86_SHARED_CASES + (VDSO_CASE, WINDOWS_ISOLATION_CASE)
+WINDOWS_SIGNAL_CASE = 'signal.targeted-handler'
+WINDOWS_GO_PREEMPT_CASE = 'app.go-preempt-x86-64'
+WINDOWS_ENGINE_CASES = X86_SHARED_CASES + (VDSO_CASE, WINDOWS_SIGNAL_CASE)
+WINDOWS_CASES = WINDOWS_ENGINE_CASES + (WINDOWS_ISOLATION_CASE,)
 WINDOWS_ALPINE_CASES = ABI_CASES + ('loader.interpreter-handle-x86-64', 'thread.pthread-tls-join')
 X86_MUSL_PATH = '/lib/ld-musl-x86_64.so.1'
 ALPINE_CASES = ('rootfs.release', 'rootfs.shell', 'rootfs.pipe', 'rootfs.fd-exec',
@@ -98,6 +106,7 @@ class Fixture:
     binary: Path
     interpreter: Path
     architecture: str
+    guest_interpreter: PurePosixPath
 
 
 @dataclass(frozen=True)
@@ -146,7 +155,7 @@ def find_fixture(rootfs):
             f'unsupported interpreter path {guest_path!r}')
     interpreter = (rootfs / guest_path.lstrip('/')).resolve(strict=True)
     require(interpreter.is_relative_to(rootfs), 'interpreter resolves outside rootfs')
-    return Fixture(binary, interpreter, ARCHITECTURES[machine])
+    return Fixture(binary, interpreter, ARCHITECTURES[machine], PurePosixPath(guest_path))
 
 
 def clean_environment(**overrides):
@@ -157,12 +166,13 @@ def clean_environment(**overrides):
     return environment | overrides
 
 
-def run(command, payload=b'', environment=None, cwd=None, timeout=30):
+def run(command, payload=b'', environment=None, cwd=None, timeout=30, start_new_session=False):
     if isinstance(command[0], CrossOver):
         command = command[0].command(command[1:])
         environment = (environment if environment is not None else clean_environment()) | {'WINEDEBUG': '-all'}
         timeout = max(timeout, 90)
     return subprocess.run(command, capture_output=True, input=payload, timeout=timeout,
+                          start_new_session=start_new_session,
                           cwd=cwd, env=environment if environment is not None else clean_environment())
 
 
@@ -191,19 +201,27 @@ def check_abi(case, guest, arch):
         expect(guest(['sha256sum'], payload), 0, expected)
 
 
-def check_runtime_isolation(case, launcher, control, probe, control_dir):
+def check_runtime_isolation(case, launcher, control, probe, control_dir, spawn_control):
     with tempfile.TemporaryDirectory(prefix='elf-runtime-marker-', dir=control_dir) as temporary:
         marker = Path(temporary) / 'host-only.txt'
         marker.write_bytes(b'ELF runtime sandbox regression fixture\n')
         if case == 'isolation.raw-open':
             expect(run([control, marker]), 0, b'')
-            expect(run([launcher, 'run', probe, marker]), 77, b'')
+            confined = sandbox_isolation_control(launcher, control, marker.parent)
+            expect(run([confined, marker]), 77, b'')
+
+            result = run([launcher, 'run', probe, marker])
+            expect(result, 128 + signal.SIGILL, b'')
+            require(re.fullmatch(rb'elfrun: translated ARM64 stopped at 0x[0-9a-f]+ '
+                                 rb'\(address 0\): expected Linux SVC\n', result.stderr),
+                    f'expected the ARM64 translator to reject the host SVC: {result.stderr!r}')
         else:
             def with_extra_fd(command):
                 return ['/bin/sh', '-c', 'exec 9<"$1"; shift; exec "$@"', 'elf-test', marker,
                         *command, 'check', 'fd']
 
             expect(run(with_extra_fd([control])), 0, b'')
+            expect(run(with_extra_fd([spawn_control, control])), 77, b'')
             expect(run(with_extra_fd([launcher, 'run', probe])), 77, b'')
 
 
@@ -402,13 +420,18 @@ def check_rootfs_boundary(case, launcher, fixture, control_dir):
         (root / 'bin/cat').symlink_to('/bin/busybox')
         (root / 'bin/sh').symlink_to('/bin/busybox')
         command = [launcher, 'run', '--rootfs', root]
+        interpreter = root / fixture.guest_interpreter.relative_to('/')
+        interpreter.parent.mkdir(parents=True)
+        shutil.copy2(fixture.interpreter, interpreter)
         if case == 'rootfs.missing-interpreter':
-            result = run([*command, '/bin/busybox', 'true'])
+            busybox = [*command, '/bin/busybox', 'true']
+            expect(run(busybox), 0, b'')
+            interpreter.unlink()
+            result = run(busybox)
             expect(result, 125, b'')
-            require(b'cannot open PT_INTERP in rootfs' in result.stderr, result.stderr)
+            diagnostic = f'elfrun: cannot run /bin/busybox: {os.strerror(errno.ENOENT)}\n'
+            require(result.stderr == diagnostic.encode(), result.stderr)
             return
-        (root / 'lib').mkdir()
-        shutil.copy2(fixture.interpreter, root / 'lib' / fixture.interpreter.name)
         contents = b'rootfs contents\n'
         (root / 'inside').write_bytes(contents)
         (root / 'inside-link').symlink_to('/inside')
@@ -540,6 +563,10 @@ def check_instance(binary, launcher):
             if macos:
                 require(all(not (path / socket_path.lstrip('/')).exists() for path in (first_root, second_root)),
                         'instance modified the rootfs with a host socket')
+                shared_file = '/dev/shm/instance-file'
+                expect(run([*first, 'mw', shared_file]), 0, b'')
+                expect(run([*first, 'mr', shared_file]), 0, b'')
+                expect(run([*second, 'ma', shared_file]), 0, b'')
             expect(run([*first, 'client', socket_path]), 0, b'first root\n')
             expect(run([*second, 'client', socket_path]), 0, b'second root\n')
             require(server.wait(timeout=10) == 0 and other.wait(timeout=10) == 0, 'guest server failed')
@@ -677,6 +704,27 @@ def check_worker_sandbox(launcher):
     require(not entitlements.get('com.apple.security.cs.disable-executable-page-protection') and
             not entitlements.get('com.apple.security.cs.disable-library-validation'),
             'worker changed hardened runtime protections')
+    return signature.stdout
+
+
+def sandbox_isolation_control(launcher, control, directory):
+    entitlements = directory / 'entitlements.plist'
+    entitlements.write_bytes(check_worker_sandbox(launcher))
+
+    # Launch a native control with the same App Sandbox entitlements as the worker.
+    name = 'IsolationControl'
+    bundle = directory / f'{name}.app'
+    executable = bundle / 'Contents' / 'MacOS' / name
+    executable.parent.mkdir(parents=True)
+    worker_info = launcher.parent / 'ELFRuntimeWorker.app' / 'Contents' / 'Info.plist'
+    info = plistlib.loads(worker_info.read_bytes())
+    info.update(CFBundleIdentifier=info['CFBundleIdentifier'] + '.isolation-control',
+                CFBundleExecutable=name, CFBundleName=name)
+    (bundle / 'Contents' / 'Info.plist').write_bytes(plistlib.dumps(info))
+    shutil.copy2(control, executable)
+    expect(run(['/usr/bin/codesign', '--force', '--sign', '-', '--options', 'runtime',
+                '--entitlements', entitlements, bundle]), 0)
+    return executable
 
 
 def check_claude_version(binary, interpreter, launcher):
@@ -1188,10 +1236,33 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         expect(run(command), 46, stdout)
                     elif case == 'isolation.windows-appcontainer':
                         check_windows_isolation(args.windows_dir / 'elfrun.exe', args.control_dir or Path.home())
+                    elif case in GO_WORKLOADS or case == WINDOWS_GO_PREEMPT_CASE:
+                        go_case = GO_PREEMPT if case == WINDOWS_GO_PREEMPT_CASE else case
+                        architecture = 'x86_64' if windows else host_arch
+                        binary = go_fixture_path(args.go_fixtures or args.windows_dir, go_case, architecture)
+                        workload = GO_WORKLOADS[go_case]
+                        record['fixture_sha256'] = file_sha256(binary)
+                        if windows:
+                            command = [*windows, 'run']
+                            if go_case == GO_STRESS:
+                                command.append('--network')
+                            for name, value in GO_ENV.items():
+                                command += ['--env', f'{name}={value}']
+                            command.append(binary)
+                        else:
+                            command = [worker, 'run', binary] if worker else [binary]
+                        started = time.monotonic()
+                        result = run(command, environment=clean_environment(**GO_ENV), timeout=workload.timeout)
+                        record['elapsed_seconds'] = round(time.monotonic() - started, 3)
+                        expect(result, 0, workload.stdout)
                     elif case in THREAD_CASES:
                         source, mode, stdout = THREAD_CASES[case]
                         arguments = [] if mode is None else [mode]
-                        if args.thread_fixtures:
+                        if windows and case == WINDOWS_SIGNAL_CASE:
+                            binary = args.windows_dir / 'signal_thread_x86_64.elf'
+                            record['fixture_sha256'] = file_sha256(binary)
+                            expect(run([*windows, 'run', binary, *arguments]), 0, stdout)
+                        elif args.thread_fixtures:
                             name = Path(source).stem
                             binary = args.thread_fixtures / f'{name}.elf'
                             record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
@@ -1241,7 +1312,12 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         source = 'raw_darwin_aarch64.S'
                         probe = cross_compile_pie(source)
                         control = compile_fixture(source, output='raw-darwin-control')
-                        check_runtime_isolation(case, worker, control, probe, args.control_dir)
+                        spawn_control = None
+                        if case == 'isolation.inherited-fd':
+                            darwin_host = args.runtime_dir / 'host/darwin'
+                            spawn_control = compile_fixture('darwin_spawn_control.c', '-I', darwin_host,
+                                                            darwin_host / 'process.c')
+                        check_runtime_isolation(case, worker, control, probe, args.control_dir, spawn_control)
                     else:
                         raise AssertionError(f'{case} has no runner on {args.backend}')
                 except (AssertionError, OSError, json.JSONDecodeError, subprocess.TimeoutExpired) as error:
@@ -1287,6 +1363,8 @@ def main():
                         help='prebuilt gVisor common-suite ELF for the selected backend')
     parser.add_argument('--windows-dir', type=lambda path: Path(path).resolve(),
                         help='directory with elfrun.exe and its matching x86-64 smoke ELF')
+    parser.add_argument('--go-fixtures', type=lambda path: Path(path).resolve(),
+                        help='static PIE Go ELFs from go_fixtures.py, shared by all backends')
     parser.add_argument('--crossover-wine', type=lambda path: Path(path).resolve(),
                         help='run the Windows engine test executable with this CrossOver Wine binary')
     parser.add_argument('--crossover-bottle', help='CrossOver bottle name or absolute path')
@@ -1299,6 +1377,7 @@ def main():
                                  + (ELF_JIT_SHADOW, ELF_JIT_BATCH, FIXED_ELF_CASE, CLAUDE_VERSION_CASE)
                                  + NODE_CASES + WINDOWS_NODE_CASES + PYTHON_CASES + CLI_CASES
                                  + (FD_EVENTS_CASE, TCP_HTTP_CASE, UDP_CASE, INSTANCE_CASE, VFS_INSTALL_CASE, GVISOR_COMMON_CASE, WINDOWS_ISOLATION_CASE,
+                                    *GO_WORKLOADS, WINDOWS_GO_PREEMPT_CASE,
                                     CLAUDE_INSTALL_CASE,
                                     'loader.interpreter-handle-x86-64')))
     parser.add_argument('--cc', default='cc', help='native compiler executable')
@@ -1340,7 +1419,11 @@ def main():
         for case in CLI_CASES:
             print(f'{case}\tmacos-runtime, windows-runtime, linux-native (opt-in, Alpine CLI rootfs)')
         for case in THREAD_CASES:
-            windows = ', windows-runtime (with rootfs)' if case == 'thread.pthread-tls-join' else ''
+            windows = ''
+            if case == 'thread.pthread-tls-join':
+                windows = ', windows-runtime (with rootfs)'
+            elif case == WINDOWS_SIGNAL_CASE:
+                windows = ', windows-runtime (x86-64)'
             macos = ', macos-runtime (prebuilt musl fixtures)' if case in MUSL_THREAD_CASES else ''
             print(f'{case}\tlinux-native{macos}{windows}')
         for case in ALPINE_CASES:
@@ -1351,6 +1434,9 @@ def main():
             print(f'{case}\twindows-runtime, linux-native (x86-64)')
         print('process.fork-x86-64\tlinux-native (x86-64)')
         print('isolation.windows-appcontainer\twindows-runtime')
+        for case in GO_WORKLOADS:
+            print(f'{case}\tlinux-native, macos-runtime, windows-runtime (with --go-fixtures)')
+        print(f'{WINDOWS_GO_PREEMPT_CASE}\twindows-runtime (alias for {GO_PREEMPT})')
         print('loader.interpreter-handle-x86-64\twindows-runtime (with rootfs)')
         for case in WINDOWS_NODE_CASES:
             print(f'{case}\twindows-runtime (with --nodejs build and x86-64 rootfs)')
@@ -1367,6 +1453,11 @@ def main():
     if args.linux_chroot and (args.backend != 'linux-native' or not args.rootfs):
         parser.error('--linux-chroot requires linux-native and --rootfs')
     host_arch = MACHINE_ALIASES.get(platform.machine(), platform.machine())
+    go_selected = set(args.case or ()) & GO_WORKLOADS.keys()
+    if go_selected and not args.go_fixtures and args.backend != 'windows-runtime':
+        parser.error('the selected Go cases require --go-fixtures')
+    if go_selected and args.backend == 'linux-native' and host_arch not in ('aarch64', 'x86_64'):
+        parser.error('the selected Go cases require AArch64 or x86-64 Linux')
     install_selected = CLAUDE_INSTALL_CASE in (args.case or ())
     if install_selected and (args.backend != 'macos-runtime' or not args.rootfs):
         parser.error('app.claude-install-arm64 requires macos-runtime with --rootfs')
@@ -1402,7 +1493,7 @@ def main():
         alpine = ABI_CASES + ALPINE_CASES + ALPINE_MAC_ONLY if args.rootfs else ()
         available = RUNTIME_MAC_CASES + alpine + (MUSL_THREAD_CASES if args.thread_fixtures else ())
         cases = args.case or available
-        choices = (available + NODE_CASES + PYTHON_CASES + CLI_CASES
+        choices = (available + NODE_CASES + PYTHON_CASES + CLI_CASES + tuple(GO_WORKLOADS)
                    + (GVISOR_COMMON_CASE, TCP_HTTP_CASE, INSTANCE_CASE, VFS_INSTALL_CASE,
                       FIXED_ELF_CASE, CLAUDE_VERSION_CASE, CLAUDE_INSTALL_CASE, UDP_CASE))
         if set(cases) - set(choices):
@@ -1410,16 +1501,17 @@ def main():
         if set(cases) & set(('isolation.raw-open', 'isolation.inherited-fd') + ALPINE_MAC_ONLY) and not args.control_dir:
             parser.error('macos-runtime isolation tests require --control-dir')
     elif args.backend == 'windows-runtime':
-        available = (X86_SHARED_CASES + (VDSO_CASE,) if crossover else WINDOWS_CASES) + (
+        available = (WINDOWS_ENGINE_CASES if crossover else WINDOWS_CASES) + (
             WINDOWS_ALPINE_CASES if args.rootfs else ())
         cases = args.case or available
-        if (set(cases) - set(available + WINDOWS_NODE_CASES + PYTHON_CASES + CLI_CASES + (GVISOR_COMMON_CASE, TCP_HTTP_CASE))
+        if (set(cases) - set(available + WINDOWS_NODE_CASES + PYTHON_CASES + CLI_CASES
+                            + (GVISOR_COMMON_CASE, TCP_HTTP_CASE, WINDOWS_GO_PREEMPT_CASE, *GO_WORKLOADS))
                 or not args.windows_dir):
             parser.error('select Windows cases and supply --windows-dir')
     else:
         runtime_only = (ALPINE_MAC_ONLY
                         + ('isolation.raw-open', 'isolation.inherited-fd', WINDOWS_ISOLATION_CASE, 'loader.interpreter-handle-x86-64',
-                           ELF_JIT_THREADS))
+                           ELF_JIT_THREADS, WINDOWS_GO_PREEMPT_CASE))
         if set(args.case or ()) & set(runtime_only):
             parser.error('the selected tests require a macOS or Windows runtime backend')
         if set(X86_LINUX_CASES) & set(args.case or ()) and host_arch != 'x86_64':
@@ -1443,10 +1535,12 @@ def main():
             require(sys.platform.startswith('linux'), 'linux-native requires a Linux host')
             if args.linux_chroot or INSTANCE_CASE in cases:
                 require(os.geteuid() == 0, '--linux-chroot requires root in the Linux test environment')
+        starting_revision = clean_revision() if args.json else '-'
         fixture = find_fixture(args.rootfs) if args.rootfs else None
         if args.backend == 'macos-runtime':
             with runtime_launcher(args.runtime_dir,
-                                  network=bool(set(cases) & {TCP_HTTP_CASE, NODE_HTTP_CASE, UDP_CASE, CLAUDE_INSTALL_CASE})) as launcher:
+                                  network=bool(set(cases) & {TCP_HTTP_CASE, NODE_HTTP_CASE, UDP_CASE,
+                                                             CLAUDE_INSTALL_CASE, GO_STRESS})) as launcher:
                 if fixed_selected:
                     check_worker_sandbox(launcher)
                 results = execute(args, cases, fixture, host_arch, launcher)
@@ -1464,6 +1558,7 @@ def main():
         if crossover:
             report['windows_runner'] = 'CrossOver engine test'
         if args.json:
+            report.update(finished_run(starting_revision))
             args.json.write_text(json.dumps(report, indent=2) + '\n')
     except (AssertionError, OSError, ValueError, subprocess.TimeoutExpired) as error:
         print(f'SETUP FAILED: {error}', file=sys.stderr)

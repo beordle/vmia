@@ -1,13 +1,13 @@
 # 内核对象的作用域：谁和谁共享什么
 
-本文是调查和设计。行号和函数名对应提交 `5cc73cc`（`layout` 合入 `integ` 之后）；之后修好的缺口在原处标明"已修"并改写成建成的样子（目前是 G1：第 4.2、4.3、5.1 节）。"探针"指 `tests/linux/scope.c` 里的检查（第 6 节），在宿主内核上全部通过，在 Linux worker（`tests/linux/run.sh` 的 `shadow-scope`）和 wine 下的 Windows x64 worker（`runtime/tools/wine_smoke.sh`）上不通过的那些列在 `tests/linux/scope_expected_failures.txt` 和 `tests/windows/scope_expected_failures.txt` 里。macOS worker 在这台机器上跑不了，它的一列全部"读代码得出"。
+本文是调查和设计。行号和函数名对应提交 `5cc73cc`（`layout` 合入 `integ` 之后）；之后修好的缺口在原处标明"已修"并改写成建成的样子（G1 见第 4.2、4.3、5.1 节，G3 的普通文件见第 5.2 节）。"探针"指 `tests/linux/scope.c` 里的检查（第 6 节），在宿主内核上全部通过，在 Linux worker（`tests/linux/run.sh` 的 `shadow-scope`）和 wine 下的 Windows x64 worker（`runtime/tools/wine_smoke.sh`）上不通过的那些列在 `tests/linux/scope_expected_failures.txt` 和 `tests/windows/scope_expected_failures.txt` 里。macOS worker 在这台机器上跑不了，它的一列全部"读代码得出"。
 
 参照物是 gVisor 的 Sentry（用户态的 Linux 内核，带检查点和恢复），引用的文件在 `github.com/google/gvisor` 的 `pkg/` 下。它和我们最大的差别是：Sentry 的所有 guest 进程在**同一个**宿主地址空间里，所以"共享"就是两个指针指向同一个 Go 对象；我们的每个 guest 进程是一个宿主进程，共享必须经实例的共享内存或者本身就跨进程共享的宿主对象。下面每一处"照 gVisor 做"都只取它的**模型**（谁拥有、按什么身份找到、快照里存几次），不取它的实现手段。
 
 ## 0. 结论
 
 - **原则（第 1 节）。** 每个内核对象声明作用域（线程、进程、打开文件描述、inode、实例）。作用域比进程宽的对象，它的**规范状态在 core 手里**，放在实例共享内存里，或者放在本身就被这些进程共享的宿主对象里且 core 能把它重建出来；宿主对象只是加速器。每个共享对象有一个**跨宿主稳定的身份**（实例内的对象号），按身份找到、按身份存进快照、各进程只存引用。
-- **最严重的缺口（第 3 节，按危害排序）。** G1（Windows x64 上已修，macOS 等 G11）：Windows 和 macOS 上进程共享的 futex 不跨进程唤醒（`PTHREAD_PROCESS_SHARED` 的互斥锁、条件变量、`sem_t`、robust 锁），探针确认（Windows）。G2：Windows 的 `fork` 子进程丢掉 internet socket、eventfd、timerfd、epoll、signalfd（预派生的服务器在 Windows 上不能工作），Linux worker 上 eventfd、timerfd、epoll 在 `fork` 后变成两份，探针确认。G3：tmpfs 文件的打开文件描述（偏移、状态标志）和 tmpfs 的 FIFO 是每个进程自己的，所有宿主都是；Windows 的根是 pack 时 `/tmp` 就是 tmpfs（`host/win32/mounts.c`），所以 shell 里 `{ a; b; } >/tmp/log` 这样父子共写一个描述的写法会互相覆盖，探针确认。G4：tmpfs 上的 `flock`、POSIX 锁、OFD 锁只在进程内有效，探针确认。
+- **已接入共享实例的对象。** Linux x86-64 和 Windows x64 共享 eventfd、timerfd、epoll 关注项、tmpfs 普通文件描述和 FIFO。实例锁表支持 POSIX、OFD 和 flock。Windows x64 已继承 TCP listener、已连接的 TCP 和 UDP socket，包括 SOCKS5 关联和 DNS 合成应答。macOS ARM64 的 G11 已接入 tmpfs 普通文件和 AF_UNIX socketpair。
 - **共同的抽象（第 4 节）。** 三类缺口（futex 键、文件锁、共享映射的一致性和双映射代码的失效）要的是同一个东西：**共享内存对象的身份**，`(对象号, 偏移)`。已建：`KernelObjectId` 和实例共享内存里的对象表（`core/object.h`），共享 futex 按它配对；文件锁、打开文件描述和快照的 OBJECTS 接着用它。
 - **修复的顺序（第 5 节）。** 先建对象身份和共享的 futex 表（修 G1，Windows 收益最大），再把打开文件描述提成实例级记录（修 G3、G5，并给快照提供"每个描述只存一次"的跨进程身份），再修 Windows `fork` 的继承（G2 的 Windows 部分），再把 eventfd、timerfd、epoll 搬进实例共享内存（G2 的其余部分），然后是锁（G4）、`SCM_RIGHTS`（G6）、memfd（G8）、SysV（G7）。macOS 先要有 `KernelInstanceShared`（G11），否则这些修复在 macOS 上都没有落点。
 - **快照（第 7 节）。** 今天的快照只存一个进程，有子进程就拒绝。多进程快照需要的正是第 4 节的对象身份：格式 1 要加一个实例级的对象表（OBJECTS），每个共享对象（打开文件描述、共享内存对象、eventfd 之类）存一次，各进程的节按对象号引用。第 7.3 节列出对 [11-snapshot.md](11-snapshot.md)"格式 1"需要的增补，不改写那一节。
@@ -54,7 +54,7 @@
 几个共同事实，表里不再重复：
 
 - Linux worker 和 macOS worker 的 `fork` 是宿主的 `fork`，进程内存（包括 core 的每个对象）被复制；Windows x64 worker 的 `fork` 是从快照重建一个新 worker（`worker/win32_x86_64.c` 的 `spawn_child`），只有被明确交接的东西（宿主句柄、tmpfs 文件、`AF_UNIX` 端点、共享映射的 section、挂载、进程表）到达子进程。
-- `vfork` 在三个 worker 上都在父进程的线程上、父进程的内存里运行子进程（`core/vfork.c`），子进程有自己的 `KernelProcess` 和 fd 表副本，但描述对象就是父进程的那些，所以 `vfork` 的共享语义总是成立（探针 `ofd-offset-vfork-*` 都通过）。
+- `vfork` 在三个 worker 上都在父进程的线程上、父进程的内存里运行子进程（`core/task/vfork.c`），子进程有自己的 `KernelProcess` 和 fd 表副本，但描述对象就是父进程的那些，所以 `vfork` 的共享语义总是成立（探针 `ofd-offset-vfork-*` 都通过）。
 - `execve` 换程序不换进程：Linux 和 macOS 在同一宿主进程里，Windows 起一个新 worker 并交接，和 `fork` 走同样的继承路径。
 - Windows ARM64 worker 是实例里唯一的进程（没有进程表，没有 `fork`），不在表里。
 - 快照今天只存一个进程（[11-snapshot.md](11-snapshot.md)"尚缺"：有子进程时拒绝），"只存一次"指同一进程里多个 fd 共享的描述；跨进程的共享对象今天根本不在快照的模型里，这一列说的是"多进程快照需要什么"。
@@ -78,10 +78,10 @@
 | 宿主文件的偏移 | 描述 | 宿主 fd 的描述，`fork` 和 `SCM_RIGHTS`（经 broker）共享，是（`ofd-offset-fork-host`、`ofd-offset-scm-host`） | `DuplicateHandle` 的同一个文件对象，文件指针共享，是（同两个探针）；但 `pread`/`pwrite` 先移动共享的指针再放回（`host/win32/host_file.c:174-190`），另一个进程在这中间读写会用错偏移（码，未探） | 宿主 fd，是（码） | PATH 记录里有偏移（core 经 `lseek` 读出），按路径重新打开再 seek，跨宿主可以；但规范状态在宿主内核里，core 自己不知道它，只在拍摄时问 | `FileDescription` 自己的偏移 |
 | 宿主文件、宿主管道的状态标志 | 描述 | 宿主 `fcntl(F_SETFL)`，是（`ofd-flags-fork-host`、`ofd-flags-fork-pipe`） | 否：`WindowsFile.flags` 是每个进程的一份（`host/win32/host_file.c:58`），`fork` 时复制（`ofd-flags-fork-host`、`ofd-flags-fork-pipe` 失败） | 宿主，是（码） | 打开标志存在每条 FILES 记录里 | `FileDescription.statusFlags` |
 | `O_APPEND` 写 | 描述加 inode | 宿主，是 | `FILE_WRITE_TO_END_OF_FILE`，原子，是（码） | 宿主，是 | — | — |
-| tmpfs 文件的偏移和状态标志 | 描述 | 否：`TmpFile` 在进程内存里（`core/fs/tmpfs.c`），`fork` 复制（`ofd-offset-fork-tmpfs`、`ofd-flags-fork-tmpfs`）；`SCM_RIGHTS` 拒绝（`EOPNOTSUPP`，`ofd-offset-scm-tmpfs`） | 否：子进程按 inode 重新打开（`PART_TMPFS_FILES`，`worker/win32_x86_64.c:760`），各有一个描述（同三个探针；90-known-defects.md 已列 Windows 的一条） | 码：macOS 的 tmpfs 是进程自己的整棵树，问题更大（2.6） | TMPFS 记录（挂载名、inode、偏移、打开标志），每个描述一次；跨宿主可以（`/dev/shm` 同名）。多进程时同一描述会在两个进程里各存一次，恢复成两个描述 | `tmpfs.regularFileFD` 是 `FileDescription` |
+| tmpfs 普通文件的偏移和状态标志 | 描述 | fork、vfork + exec 和 SCM_RIGHTS 均共享实例描述的偏移及状态标志 | 同左，接收进程按描述号接入 | macOS 的 tmpfs 是进程自己的整棵树（2.6） | TMPFS 记录含挂载名、inode、偏移、打开标志；快照仍按单进程格式保存 | `tmpfs.regularFileFD` 是 `FileDescription` |
 | `F_SETOWN`/`O_ASYNC` | 描述 | 描述对象里（`core/fasync.h`），宿主 fd 的描述共享，但 core 的 `GuestFileAsync` 在每个进程的内存里：`fork` 后父子各一份（码，未探） | 同左；Windows 还没有 `HostAsync`（smoke 的 `async-*` 已列） | 码 | 不存 | `FileDescription.asyncHandler` |
 | `AF_UNIX` socket（含 `socketpair`） | 描述（端点） | 实例共享内存，是（`tests/linux/unix.c`） | 同左，是 | 宿主 socket，是（码） | 拍摄拒绝（"AF_UNIX sockets are not saved"） | `unix.EndpointFD` |
-| 宿主 TCP/UDP socket | 描述 | 宿主 fd，`fork` 共享，是（`tcp-listener-fork`）；`SCM_RIGHTS` 拒绝（`tcp-listener-scm`） | 否：`fork` 子进程里这个 fd 不存在（`tcp-listener-fork`）；`SCM_RIGHTS` 拒绝 | 宿主 fd，是（码） | CLOSED：连接不跨恢复（设计如此） | netstack 端点，`state` 里存连接 |
+| 宿主 TCP/UDP socket | 描述 | 宿主 fd，`fork` 共享，是（`tcp-listener-fork`）；`SCM_RIGHTS` 拒绝（`tcp-listener-scm`） | TCP listener、已连接的 TCP 和 UDP 随 fork 和 vfork + exec 继承，含 UDP 代理关联和 DNS 合成应答；这些 socket 也可经 `AF_UNIX SCM_RIGHTS` 按实例描述号传递 | 宿主 fd，是（码） | CLOSED：连接不跨恢复（设计如此） | netstack 端点，`state` 里存连接 |
 
 ### 2.3 管道和事件对象
 
@@ -92,7 +92,7 @@
 | tmpfs 里的 FIFO | inode | 否：每个进程一个 `core/pipe.c` 管道（`core/fs/tmpfs.c:1057` `fifo_of`），`fork` 后子进程写进自己的副本（`fifo-fork-tmpfs`） | 否：子进程找不到读端（`ENXIO`，`fifo-fork-tmpfs`） | 码：同左 | 管道内容不存（11-snapshot.md"尚缺"） | 同普通管道 |
 | eventfd | 描述 | 否：`core/epoll.c` 的进程内计数器（`KSCOPE_PROCESS`，`tests/core/test_scope.c` 的豁免），`fork` 复制（`eventfd-fork`）；`SCM_RIGHTS` 拒绝（`eventfd-scm`） | 否：子进程里不存在（`eventfd-fork`） | 码：`host/darwin/fd_events.c` 的计数器，进程内 | EVENTFD 记录，每个描述一次；跨宿主可以 | `eventfd.EventFileDescription` |
 | timerfd | 描述 | 否（`timerfd-fork`） | 否，子进程里不存在 | 码：进程内 | TIMERFD 记录，到期时间在 guest 时钟上，跨宿主可以 | `timerfd.TimerFileDescription` |
-| epoll | 描述（关注项挂在被关注的描述上） | 否：关注表在进程内，`fork` 后各改各的（`epoll-fork`） | 否，子进程里不存在 | 码：kqueue 在 `fork` 后重建（`darwin_fd_events_after_fork`），关注表复制 | EPOLL 记录，关注项按 FILES 序号在全部文件建好后关联 | `vfs.EpollInstance`，`epollInterest` 按 (文件, fd) |
+| epoll | 描述（关注项按被关注的描述和 FD 标识） | 实例关注表随 fork、exec 和 SCM_RIGHTS 共享。接收方可在只持有 epoll FD 时等待远端目标 | 同左，由持有宿主目标句柄的进程发布就绪 | 码：kqueue 在 `fork` 后重建（`darwin_fd_events_after_fork`），关注表复制 | EPOLL 记录，关注项按 FILES 序号在全部文件建好后关联 | `vfs.EpollInstance`，`epollInterest` 按 (文件, fd) |
 | signalfd | 进程（读的是读者的信号）、描述（掩码） | 子进程的副本读子进程的信号，语义对（`signalfd-fork`） | 否：子进程里不存在（`signalfd-fork`） | 码：同 Linux worker | SIGNALFD 记录 | `signalfd.SignalFileDescription` |
 | inotify | inode（监视）加描述（队列） | 否：一个永远不触发的 eventfd（`core/sys_misc.c:160`），同一进程里也不触发（`inotify-other-process`） | 同左 | 同左 | 当作 eventfd 存 | `vfs.Inotify`，监视挂在 inode 上 |
 
@@ -114,7 +114,7 @@
 | tmpfs 文件、`shm_open` 对象的映射 | inode | 节点在实例共享内存，字节在 broker 保管的 memfd，是（`mmap-coherent-tmpfs`、`tests/linux/shm.c`） | section，是 | 否（码，见 2.6） | REGION 种类 1（挂载名、inode、偏移），字节在 TMPFS 节，每个对象一次，跨宿主可以 | `tmpfs` 的 `Mappable` |
 | 宿主文件的共享映射，和 `write()` 一致 | inode（页缓存） | 宿主，是 | section 视图和 `WriteFile` 走同一缓存，是（smoke 的 `mmap-shared-coherent`）；文件变长后旧映射看不到新部分（90-known-defects.md） | 宿主，是（码） | 拍摄拒绝 | `Mappable` 是文件的 |
 | memfd | inode | 否：`memfd_create` 是 `ENOSYS`（`memfd-fork`、`memfd-scm`） | 否，`ENOSYS` | 宿主临时文件（`host/darwin/darwin_guest.c:485`），`fork` 共享（码） | — | `memfd` 是一个 tmpfs 文件 |
-| SysV 共享内存、信号量、消息队列 | 实例（IPC 命名空间） | 否：`ENOSYS`（`sysv-shm-fork`、`sysv-sem-fork`、`sysv-msg-fork`） | 否：`ENOSYS`（`core/sysvipc.c` 只在 `[core-macos]`） | 部分（码）：一个实例共享的宿主文件 `/tmp/.vmia-sysvipc`（`host/darwin/darwin_guest.c:1131`）上的定长区，跨进程可见；阻塞的 `semop`/`msgrcv` 每毫秒轮询（`core/sysvipc.c:333`），`SEM_UNDO` 不做 | 不存 | `pkg/sentry/kernel/shm`、`semaphore`（`SEM_UNDO` 没做，`semaphore.go:686` 的 TODO） |
+| SysV 共享内存、信号量、消息队列 | 实例（IPC 命名空间） | 否：`ENOSYS`（`sysv-shm-fork`、`sysv-sem-fork`、`sysv-msg-fork`） | 否：`ENOSYS`（`core/ipc/sysvipc.c` 只在 `[core-macos]`） | 部分（码）：一个实例共享的宿主文件 `/tmp/.vmia-sysvipc`（`host/darwin/darwin_guest.c:1131`）上的定长区，跨进程可见；阻塞的 `semop`/`msgrcv` 每毫秒轮询（`core/ipc/sysvipc.c:333`），`SEM_UNDO` 不做 | 不存 | `pkg/sentry/kernel/shm`、`semaphore`（`SEM_UNDO` 没做，`semaphore.go:686` 的 TODO） |
 | `SEM_UNDO` | 进程（undo 记录），作用在实例对象上 | 否（`sysv-sem-undo`） | 否 | 否（码） | — | 没做 |
 | POSIX 消息队列 | 实例 | 否：`ENOSYS`（`mqueue`） | 否 | 否（码） | — | `pkg/sentry/kernel/mq` |
 
@@ -147,20 +147,20 @@
 | # | 缺口 | 宿主 | 后果 | 依据 |
 | --- | --- | --- | --- | --- |
 | G1 | ~~共享 futex 不跨进程唤醒~~ Windows x64 已修（4.3）；macOS 等 G11 | Windows x64、macOS | 进程共享的互斥锁、条件变量、`sem_t`（Python `multiprocessing` 的锁和信号量、PostgreSQL、LMDB、Chromium 的共享内存同步）里的等待者睡到超时或者永远睡下去；只有自旋或者带超时的程序侥幸能用 | 探针（Windows 8 项）；macOS 码 |
-| G2 | `fork` 后的进程级对象 | Windows x64：internet socket、eventfd、timerfd、epoll、signalfd 在子进程里不存在；Linux：eventfd、timerfd、epoll 变成两份 | Windows 上预派生的服务器（nginx、gunicorn、Apache prefork、PHP-FPM）不能 `accept`；Linux 和 Windows 上用 eventfd 在父子间通知、`fork` 后共用 epoll 的程序悄悄错 | 探针 |
-| G3 | tmpfs 的打开文件描述和 FIFO 是每个进程的 | 全部（macOS 更甚，见 G11） | 父子共写同一个重定向文件时互相覆盖（根是 pack 的 Windows worker 上 `/tmp` 是 tmpfs：`{ a; b; } >/tmp/log`、`make` 的日志）；`mkfifo /tmp/x` 在 Windows、`/dev/shm` 里在 Linux 上不通 | 探针 |
-| G4 | core 自己记的锁只在进程内 | 全部（tmpfs）；macOS 另有 OFD 锁 | `/tmp` 下的锁文件（`flock(1)`、SQLite 的 `-journal` 锁、包管理器的锁）在 Windows 上不互斥；数据损坏 | 探针；macOS 码 |
+| G2 | fork 后的事件对象 | Linux x86-64 和 Windows x64 的共享事件对象、宿主管道和已接入的 TCP/UDP 可向无目标 fd 的 epoll 等待者报告就绪。Windows x64 已交接 signalfd、TCP listener、已连接的 TCP 和 UDP 描述（含代理关联和 DNS 合成队列） | 共享描述生命周期与并发收发 | 探针 |
+| G3 | tmpfs 打开文件描述和 FIFO | Linux x86-64 和 Windows x64 已共享普通文件的偏移、标志和 FIFO 的缓冲。macOS 等 G11 | 跨进程 I/O | 探针 |
+| G4 | core 自己记的锁 | Linux x86-64 的 tmpfs 和 Windows x64 的 tmpfs、宿主磁盘文件接入实例表。macOS OFD 锁等 G11 | 跨进程互斥 | 探针 |
 | G5 | 宿主描述的状态标志是每个进程的 | Windows x64 | 子进程对继承的管道或文件设 `O_NONBLOCK`/`O_APPEND`，父进程看不到（或者反过来）；少见但难查 | 探针 |
-| G6 | `SCM_RIGHTS` 传不了进程级对象 | Linux、Windows | eventfd、internet socket、tmpfs 文件等整条 `sendmsg` 是 `EOPNOTSUPP`（systemd 风格的 socket 激活、把监听 socket 交给工作进程） | 探针；90-known-defects.md 已列 |
+| G6 | `SCM_RIGHTS` 传不了进程级对象 | Linux、Windows | Linux x86-64 和 Windows x64 已支持 tmpfs 普通文件、eventfd、tmpfs FIFO、timerfd、memfd 和使用实例关注表的 epoll。Windows x64 已能传递 TCP listener、已连接 TCP 和 UDP。含进程内关注项的 epoll 返回 `EOPNOTSUPP` | 探针；90-known-defects.md 已列 |
 | G7 | 没有 SysV IPC 和 POSIX 消息队列 | Linux、Windows（macOS 有实例共享的一份，无 `SEM_UNDO`，轮询） | 明确失败（`ENOSYS`），多数程序有退路；macOS 上进程死后信号量不复原 | 探针；macOS 码 |
 | G8 | 没有 memfd | Linux、Windows | 明确失败（`ENOSYS`）；Chromium、Wayland、systemd 有退路但走慢路径 | 探针 |
 | G9 | 别的进程的属性、rlimit、间隔定时器、pidfd | 全部 | `setrlimit` 悄悄不生效（`ulimit -n` 无效）；`setitimer` `ENOSYS`；`prlimit -p` 失败 | 探针 |
 | G10 | inotify 永不触发 | 全部 | 文件监视的程序（编辑器、构建监视）不刷新，悄悄 | 探针 |
-| G11 | macOS 没有 `KernelInstanceShared` | macOS | 上面 G3、G4 之外：`/dev/shm` 是每个进程的整棵树、租约每个进程一份、`AF_UNIX` 和挂载另走一套、没有 keeper | 码；90-known-defects.md 已列多条 |
+| G11 | macOS 接入 `KernelInstanceShared` | macOS ARM64 | 已共享 `/dev/shm` 和 socketpair 队列，普通文件可通过 SCM_RIGHTS 跨进程传递。具名 AF_UNIX、事件对象、共享 futex 和进程控制仍分阶段接入 | 探针 |
 | R1 | Windows `pread`/`pwrite` 临时移动共享的文件指针 | Windows x64 | 另一个进程同时 `read` 用错偏移 | 码（注释自己说了） |
 | R2 | Linux worker 上 POSIX 记录锁的属主是宿主进程 | Linux | `vfork` 子进程的锁记在父进程名下；worker 内部打开再关闭同一文件会放掉锁 | 码，待确认 |
 
-和 [90-known-defects.md](90-known-defects.md) 的对照：已列的有 G1 的 Windows robust 等待者（`robust-mutex-process-waiter`，经 smoke 的已知失败）、G3 的 Windows tmpfs 偏移（"tmpfs：Windows `fork` 的描述符不共享偏移"）、G6（"Files that cannot travel"）、G11 的大部分（"macOS keeps host sockets"、FUSE 和挂载、`SO_PEERCRED`、孤儿的 `getppid`、Import on macOS）、`/proc/<pid>` 缺的字段，以及 [07-instance.md](07-instance.md) 7.3 里 eventfd、timerfd 的计划。**没有列的**：G1 本身（共享 futex 对所有共享内存都不跨进程，不只是 robust 锁）、G1 在 macOS、G2 的 Windows 部分（`fork` 丢掉 internet socket 等；只有很旧的一行说"子进程只继承管道、宿主文件和标准流"，已过时）和 Linux 部分（eventfd、epoll 变两份）、G3 在 Linux 上（`/dev/shm` 的描述）和 tmpfs FIFO、G4、G5、G7 和 G8 在 Linux 和 Windows 上（缺口表里 SysV 只当作"IPC"未实现）、G9、G10、R1、R2。
+当前实现状态见 [23-roadmap.md](23-roadmap.md) 和 [90-known-defects.md](90-known-defects.md)。
 
 ## 4. 共享内存对象的身份
 
@@ -197,7 +197,7 @@ typedef struct {                  // KernelInstanceShared.objects，没有指针
 ```
 
 - **表在 `KernelInstanceShared` 里**，一个锁字（`kernel_ptable_lock_word`，持有者死了可以接管），和 tmpfs 的记录同样的做法。记录重用时 `generation` 加一（永远不是 0），旧号认不出新对象（`kernel_object_key` 回 `ESTALE`）。种类和号都只在这一次运行里有意义：快照存的是键（REGION 种类 1 的挂载名和 inode），不存号。
-- **谁给号。** `mm_map`（`core/mm.c`）在建共享映射时：匿名的每次一个新对象；文件的按 `MmSource.object` 这个键查找或登记（tmpfs 文件的身份，宿主文件 `stat` 的 dev 和 ino）。宿主只报告它有的：Linux 和 macOS 是 `st_dev`、`st_ino`，Windows 是卷序列号和文件索引（`host/win32/nt.c` 的 `nt_stat`），由 worker 填进 `MmSource`（`worker/linux_x86_64.c` 的 `map_file`、`host/win32/image.c` 的 `map_shared_file`）。快照恢复的共享映射同样登记（`core/snapshot.c`：tmpfs 文件按键，共享匿名内存每段一个新对象）。
+- **谁给号。** `mm_map`（`core/mm/mm.c`）在建共享映射时：匿名的每次一个新对象；文件的按 `MmSource.object` 这个键查找或登记（tmpfs 文件的身份，宿主文件 `stat` 的 dev 和 ino）。宿主只报告它有的：Linux 和 macOS 是 `st_dev`、`st_ino`，Windows 是卷序列号和文件索引（`host/win32/nt.c` 的 `nt_stat`），由 worker 填进 `MmSource`（`worker/linux_x86_64.c` 的 `map_file`、`host/win32/image.c` 的 `map_shared_file`）。快照恢复的共享映射同样登记（`core/snapshot/snapshot.c`：tmpfs 文件按键，共享匿名内存每段一个新对象）。
 - **映射记住号。** `GuestRegion.object` 是 `KernelObjectId`，`offset` 是区域起点在对象里的偏移；`mremap`、拆分和合并都带着它们（`piece`、`coalesce`）。共享 futex 的键是 `(region.object, region.offset + (address - region.start))`。
 - **持有。** 一个进程的内存映射着一个对象时持有它，每个（对象，进程）一条，记在**地址空间的主人**（`KernelProcessTable.self`）名下，所以 vfork 子进程的映射算父进程的。`mm.c` 的 `record` 每改一次区域表就放掉没有区域再提到的对象（`kernel_objects_unlisted`）；`fork` 的父进程在子进程存在之前替它持有（`kernel_objects_fork`，跳过 `MADV_DONTFORK` 的区域；失败时撤销），放在 `kernel_files_fork_prepare` 旁边（两个 worker 的 `fork` 路径）；整张区域表被换掉时（Windows 进程内的 `execve`，`windows_image_release`）用 `kernel_objects_forget`；进程死了由 `kernel_instance_process_gone` 一起放掉（`kernel_objects_process_gone`）。没人持有的对象就没了。
 - **`GuestMemory.objects`** 指向本进程的视图；为 NULL（macOS、Windows ARM64：没有实例共享内存）时映射不登记，所有 futex 都是私有键。
@@ -229,20 +229,42 @@ typedef struct {                  // KernelInstanceShared.objects，没有指针
 
 ### 5.2 G3、G5 打开文件描述提成实例级记录
 
+Windows x64 继承的宿主文件及管道在首次跨进程交接时取得实例对象号。父子进程通过同一条记录读写状态标志，`F_SETFL` 在描述自己的锁下更新。宿主偏移仍由 Windows 句柄共享。fork 和 vfork + exec 的交接复用同一条记录。
+
+```mermaid
+flowchart LR
+    Parent["父进程的 fd"] --> ParentFile["父进程的文件包装"]
+    Child["子进程继承的 fd"] --> ChildFile["子进程的文件包装"]
+    ParentFile --> Shared["实例记录：对象号、状态标志、锁"]
+    ChildFile --> Shared
+    ParentFile --> Host["Windows 打开对象：共享偏移"]
+    ChildFile --> Host
+    Separate["同一路径独立 open 的 fd"] --> Local["独立的打开描述及标志"]
+```
+
+第一步已接到 Linux x86-64 和 Windows x64 的 tmpfs 普通文件。实例对象表为描述分配带代数的对象号并按 pid 记引用，偏移、状态标志、inode 和原打开名称放在 tmpfs 共享记录里。Windows 的 fork 和新 worker 的 exec 交接通过对象号接入同一描述。最后一个持有者被回收后，由下一次 tmpfs 操作释放 inode 和名称，broker 可以继续处理宿主句柄请求。
+
 照 gVisor 的 `FileDescription`：描述是一个有引用计数的对象，fd 表只持有引用。差别是我们的描述必须在实例共享内存里才能被两个宿主进程看到。
 
 - **记录。** `KernelDescriptionRecord`（实例共享内存）：对象号、种类、偏移、状态标志、`F_SETOWN` 的属主、进程引用计数（按 pid 记，进程死时由 `kernel_instance_process_gone` 放掉）、底层对象的号（tmpfs 节点、宿主文件、eventfd……）。
 - **什么时候提升。** 只在描述第一次被第二个进程持有时（`fork`、`SCM_RIGHTS`；`vfork` 不需要），由 `kernel_files_fork_prepare` 一类的钩子提升，之前留在进程内，单进程的程序没有额外开销。这就是 `AF_UNIX` 端点今天的做法（`kernel_files_fork_prepare`、`kernel_unix_file_adopt`），推广到所有描述。
-- **偏移归谁。** core 的文件（tmpfs、生成文件）：偏移就在记录里，读写在锁下更新。宿主文件：宿主共享的描述已经共享偏移（Linux、macOS 的宿主 `fork`，Windows 的 `DuplicateHandle`），宿主是加速器；记录只存身份，快照时仍问宿主。状态标志一律以记录为准（修 G5：Windows 的 `WindowsFile.flags` 改为读记录）。
-- **Windows `fork`。** `PART_TMPFS_FILES` 不再按 inode 重开，而是带描述号，子进程按号接上同一条记录（`adopt_sockets` 的样子）。
-- **tmpfs FIFO（G3 的另一半）。** FIFO 的管道放进实例共享内存：环形缓冲在 broker 保管的内存对象里，读写两端的计数和等待经门铃，就是 `AF_UNIX` 流 socket 已有的东西（`core/net/unix_socket.c`）；`core/pipe.c` 只留给不会 `fork` 的场合。宿主目录的 FIFO 在 Windows 上同样可以落到这个实现（宿主目录里放一个占位节点，或者在挂载上记 FIFO 节点）。
+- **偏移归谁。** core 的文件（tmpfs、生成文件）：偏移就在记录里，读写在锁下更新。宿主文件：宿主共享的描述已经共享偏移（Linux、macOS 的宿主 `fork`，Windows 的 `DuplicateHandle`），宿主是加速器；记录只存身份，快照时仍问宿主。共享描述的状态标志以记录为准。
+- **Windows `fork`。** 普通文件在 `PART_HANDOFF` 中携带描述号，子进程按号接到同一条记录（`core/task/exec_record.c`）。
+- **tmpfs FIFO（G3 的另一半）。** Linux x86-64 和 Windows x64 按设备号和 inode 在实例共享区找到同一个环形缓冲。读写端分别持有带代数的描述号，最后一个描述关闭后释放缓冲。阻塞打开和 I/O 经门铃等待。Windows 的宿主目录还缺 FIFO 节点。
 
 ### 5.3 G2 Windows `fork` 的继承
 
-- internet socket：父进程 `WSADuplicateSocketW` 给子进程（子进程的进程 id 在 `windows_snapshot_spawn` 之后才知道，所以要么先挂起创建再复制，要么经 broker 保管：`Instance.hold_handle` 已经有，加一种 socket 的保管）。宿主适配在 `host/win32/`，core 只多一种可交接的种类。Linux 和 macOS 不需要（宿主 fd 随 `fork`）。
-- eventfd、timerfd、epoll、signalfd：随 5.4 搬进实例共享内存后，按描述号交接（同 5.2）。在那之前的过渡：按值复制进子进程（快照的 EVENTFD、TIMERFD、EPOLL、SIGNALFD 记录已经能做，`spawn_child` 可以用同一套记录），这至少让 fd 存在，语义和 Linux worker 今天一样（两份）。
+- TCP listener、已连接的 TCP 和 UDP：`core/net/socket_state.h` 保管实例级打开描述的 guest 地址、UDP 对端和选项。通用描述记录持有身份、状态标志和锁，`core/task/exec_record.c` 按描述号交接，dup 出来的 FD 共用同一个描述。Windows 在子进程挂起时由 `host/win32/socket_handoff.c` 用 `WSADuplicateSocketW` 生成针对目标 PID 的数据。子进程接入同一个宿主 socket，承接既有收发队列。各进程独立关闭自己的句柄。Linux 原生 fork 复用同一个状态记录。已完成 SOCKS CONNECT 的 TCP 连接也保留 guest 对端。
+- UDP egress：relay 地址、DNS 应答 FIFO 和转发地址映射归 `core/net/socket_state.*`，按打开描述编号和代次共享。首次使用代理的持有者协商关联，broker 保管它的宿主 TCP 控制连接，最后一个持有者关闭或退出后回收。Windows 用 Winsock 将控制连接交给 broker，fork 和 vfork + exec 沿原有路径交接 UDP 数据 socket。DNS 合成队列和原生 UDP 的可读性一起送进共享 epoll。
+- eventfd、timerfd 和 epoll 随 fork 和 vfork + exec 按描述号交接。signalfd 交接掩码和非阻塞标志，新 worker 用自己的信号队列重建监听。交接流由同一个 build 读写，历史快照仍使用各自已有的段。
 
 ### 5.4 G2 eventfd、timerfd、epoll 进实例
+
+Linux x86-64 和 Windows x64 在共享实例中使用 `core/event/shared_events.h` 和 `core/event/shared_pipe.*`。进程内的描述包装持有对象号和本地等待队列。后台门铃把共享状态变更送到订阅的进程，timerfd 的到期时间仍由等待者按时钟计算。
+
+共享 epoll 可以查看 eventfd、timerfd、AF_UNIX、tmpfs FIFO、继承的宿主管道和已接入交接的 TCP/UDP 的就绪状态，即使等待者已经关闭目标 fd。关注项用描述身份和注册时的 fd 号匹配，跨进程共用 edge-triggered 和 one-shot 状态。TCP 进入监听或已连接状态后可以注册共享关注项，先前注册的本地关注项继续由注册进程维护。
+
+宿主对象的就绪状态归 `core/event/host_ready.*`，以实例内打开描述的编号和代次为键。持有者通过本地门铃转发线程探测有关注项的原生管道和 socket，再将观测结果写入实例并唤醒等待者。`host/posix/host_events.c` 和 `host/win32/fd_events.c` 提供原始就绪查询。关注项不保留宿主句柄，最后一个持有者关闭或退出后清理。当前转发线程以 5 ms 为间隔重查宿主状态，读写管道、收发 socket 数据和接受连接也会触发重查。仅发生于两次观测之间的宿主状态变化可能被合并。
 
 - **eventfd**：一个 64 位计数加一个门铃点，放在 `KernelEventRecord` 里；读写在锁下，等待和 poll 走门铃。这正是 [07-instance.md](07-instance.md) 7.3 原来的计划，只是把"宿主共享内存加宿主管道"换成实例共享内存加门铃（与 `AF_UNIX` 一致，三个宿主一份代码）。
 - **timerfd**：状态是 (时钟, 下次到期, 间隔, 已读的到期次数)，到期次数是时间的函数，不需要有人"触发"：读的人现算；poll 的人睡到到期时间（或被 `settime` 的门铃叫醒）。所以它可以放进实例共享内存而不需要后台线程。
@@ -252,18 +274,22 @@ typedef struct {                  // KernelInstanceShared.objects，没有指针
 
 ### 5.5 G4 锁
 
+Linux x86-64 的 tmpfs 和 Windows x64 的 tmpfs、宿主磁盘文件用实例锁表。核心锁集按设备号和 inode 匹配。POSIX 锁按 guest pid 记账，关闭该 inode 的任一描述符就释放进程的锁。OFD 和 flock 按带代数的对象号记账，fork 后继承的描述可以解除同一把锁。最后一个跨进程引用消失或属主退出时，回收记录并响门铃。
+
+Linux 宿主文件继续通过宿主内核加锁。Windows x64 的磁盘锁在本实例内协调。缺少实例的 Windows worker 保留原有宿主锁实现。持久化锁记录归入快照格式 1。
+
 照 gVisor 的 `vfs.FileLocks`：每个 inode 一份锁集（`flock` 一份、记录锁一份），`flock` 和 OFD 锁的属主是描述号（5.2 的号，不是进程内的指针），POSIX 锁的属主是 pid。`core/file_lock.h` 的锁集（`kernel_lock_set_try`）已经是"可以放进共享内存的锁集"，Windows 的 `host/win32/file_locks.c` 就是这样用的；把它变成 core 里按对象号找到的实例级锁表，Windows 的那份并进来（它不再是宿主层的东西），tmpfs 和 macOS 的 OFD 锁就有了跨进程的落点。宿主文件在 Linux 和 macOS 上仍用宿主锁（加速器），但要在锁表里记一笔（只是为了快照，见 7.2）。等待经门铃。
 
 ### 5.6 G6、G7、G8、G9
 
-- **G6**：有了 5.2 的描述号，`SCM_RIGHTS` 传的就是号（加上宿主句柄经 broker 的那部分），任何描述都能传。
-- **G8 memfd**：一个没有名字的 tmpfs 节点（`KOBJ_TMPFS_NODE`，不在任何目录里，`/memfd:NAME (deleted)`），和 gVisor 一样；封印（`F_ADD_SEALS`）是节点上的位。三个宿主一份代码，macOS 现有的临时文件实现退役。
-- **G7 SysV**：把 `core/sysvipc.c` 的定长区搬进 `KernelInstanceShared`（它已经没有指针，只是今天放在 macOS 的宿主文件里），段的内存是 `KOBJ_ANON_SHARED` 对象；`semop`/`msgrcv` 的等待换成门铃（去掉 1 ms 轮询）；`SEM_UNDO` 记录是进程级的，存在进程表的记录旁（进程死时 `kernel_instance_process_gone` 回放），这一点 gVisor 也没做。POSIX 消息队列同理，作为 `mqueue` 文件系统的节点。
+- **G6**：Linux x86-64 和 Windows x64 的 tmpfs 普通文件、eventfd、tmpfs FIFO、timerfd、memfd 和实例级 epoll，以及 Windows x64 的 TCP listener、已连接 TCP 和 UDP，已按 5.2 的描述号传递。AF_UNIX 队列持有在途引用，取出时先为接收 PID 建立临时引用。FD 表复用本进程已有的描述。epoll 的关注项和边沿、单次通知状态保存在共享表中，接收进程可单独持有 epoll FD。tmpfs 描述持有 inode 和原目录项，broker 保管对应的 Winsock 副本。其他对象逐类接入。
+- **G8 memfd**：Linux x86-64 和 Windows x64 从实例 tmpfs 创建无名节点，描述关联的标签显示为 `/memfd:NAME (deleted)`。封印位属于 inode，fork 和 SCM_RIGHTS 持有同一描述，最后一个 FD 关闭后共享映射保留节点。macOS 的实例接入见 G11。
+- **G7 SysV**：把 `core/ipc/sysvipc.c` 的定长区搬进 `KernelInstanceShared`（它已经没有指针，只是今天放在 macOS 的宿主文件里），段的内存是 `KOBJ_ANON_SHARED` 对象；`semop`/`msgrcv` 的等待换成门铃（去掉 1 ms 轮询）；`SEM_UNDO` 记录是进程级的，存在进程表的记录旁（进程死时 `kernel_instance_process_gone` 回放），这一点 gVisor 也没做。POSIX 消息队列同理，作为 `mqueue` 文件系统的节点。
 - **G9**：rlimit 放进进程表的记录（今天只有 `RLIMIT_CORE` 在那里，`kernel_ptable_core_limit`），`prlimit` 别的 pid 就是查表加权限检查；`setpriority` 同样；间隔定时器是进程级的，Windows 和 Linux 共用 core 的定时线程或者 timerfd 的同一套"到期是时间的函数"；pidfd 是一个引用进程表记录（pid 加记录的代数）的描述。
 
 ### 5.7 G11 macOS 的实例
 
-所有修复的前提。macOS 已经有 supervisor 和 rootfs 代理，缺的是一块所有 worker 映射的内存。做法和 Linux 一样：第一个 worker 建一个共享的匿名内存对象（`host_memory_create`），`fork` 继承；`execve` 不换宿主进程所以不需要重新连接；supervisor 只管创建和回收，不再中转作业控制。之后 `core/instance_local.c` 在 macOS 上原样可用，进程表、`AF_UNIX`、tmpfs、租约、dcache 日志、共享 futex 表一次到位，`host/darwin/instance_jobs.c`、`local_namespace.c`、`unix_message.c` 退役。
+ARM64 的第一段闭环复用 `KernelInstanceShared`、实例对象号和 core 的 AF_UNIX 队列。supervisor 创建并保管 backing FD，格式化完成后撤掉自己的映射。sandbox 内的 worker 映射同一份状态，`fork` 继承，`execve` 继续使用本进程的视图。Darwin 的 `/dev/shm` 普通文件从打开起就拥有实例描述，父进程在释放 fork 子进程的启动屏障前为它登记持有关系。supervisor 用自己的进程表和 kqueue 确认宿主退出，sandbox 内的 worker 回收共享对象。具名 AF_UNIX 仍由现有宿主 namespace 处理，实例级事件对象、共享 futex 和进程控制迁移是后续步骤。
 
 ## 6. 探针
 
