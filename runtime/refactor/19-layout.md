@@ -1,6 +1,6 @@
 # 源码布局和组件归属
 
-本文是设计，不是执行记录：这里的提交一个都还没有做，等评审之后再动手。行号和行数对应提交 `004c3c7`（AOT 引擎退役之后，只剩影子引擎）。
+本文是设计，第 5 节是执行记录：第 3 节的 1-11、13-16 已经做完，17-19 做了 Linux 的一部分，12、20-22 没有做，原因和与设计不同的地方都在第 5 节。第 0-2 节的行号和行数对应提交 `004c3c7`（AOT 引擎退役之后，只剩影子引擎），路径是搬家之前的，映射见第 2.3 节和第 5.3 节。
 
 本文取代 [08-periphery.md](08-periphery.md) 8.5 和 [ARCHITECTURE.md](ARCHITECTURE.md)"对现状的映射"里关于目录的部分：那里设想的 `launcher/<os>/` 和单个 `worker/main.c` 会留下第二条按宿主分的目录轴，本文改为只有 `host/<os>/` 一条（第 3 节）。分层（kernel、abi、engine、host、worker）不变。
 
@@ -287,11 +287,11 @@ target win32-host-tests:     core host-win32 abi-x86_64
 
 `tests/snapshot-compat/*/snapshot.gz` 是黄金快照数据，不是产物，保留。
 
-[00-baseline.md](00-baseline.md) 0.5 已经提出删除前两个，等仓库所有者确认。建议：三个都从版本库删除；`.gitignore` 加 `/vmia`、`/dist/`、`a.out`；根 `README.md` 说明用 `runtime/build_standalone_macos.sh` 产出 `dist/vmia`；`check_layout.sh` 第 5 条防止再次提交可执行文件。不重写历史（两个文件内容相同，历史里只多一个约 690 KB 的对象，代价小于改写所有分支）。**删除等用户决定。**
+[00-baseline.md](00-baseline.md) 0.5 已经提出删除前两个，等仓库所有者确认。建议：三个都从版本库删除；`.gitignore` 加 `/vmia`、`/dist/`、`a.out`；根 `README.md` 说明用 `runtime/build_standalone_macos.sh` 产出 `dist/vmia`；`check_layout.sh` 第 5 条防止再次提交可执行文件。不重写历史（两个文件内容相同，历史里只多一个约 690 KB 的对象，代价小于改写所有分支）。**已做**（用户确认，第 5 节）。
 
 ### 2.7 其他发现
 
-- **`outputs/`。** 顶层的 `outputs/cross-platform-linux-android-runtime.md`（27,933 字节）和指向 `../tests/elf-runtime` 的符号链接 `outputs/elf-runtime-tests`，看起来是某次会话的输出。建议文档移到 `runtime/refactor/` 或 `archive/`，链接删除。等用户决定。
+- **`outputs/`。** 顶层的 `outputs/cross-platform-linux-android-runtime.md`（27,933 字节）和指向 `../tests/elf-runtime` 的符号链接 `outputs/elf-runtime-tests`，看起来是某次会话的输出。**已做**（用户确认）：文档移到 `archive/cross-platform-linux-android-runtime.md`（根 `README.md` 的链接随之改），链接删除，`.gitignore` 加 `/outputs/`。
 - **`linux/engine.h` 的 `LinuxEngine`。** AOT 退役后只剩一个实现 `linux_shadow_engine`（`linux/shadow.c:506`），函数表成了多余的间接层。搬到 `host/linux/` 之后可以去掉，属于逻辑改动，单独做，不急。
 - **两份 ELFROOT3 打包器。** `windows/build.py` 的 `pack_rootfs`（Python）和 `cli/images.c` 的 `pack_rootfs_c`（C）各写一份 `core/fs/imagefs.h` 的格式。本文只把 Python 版移到 `tools/pack_rootfs.py`；以后加一个用例让两者对同一目录产出相同的字节。
 - **过期注释。** `tests/core/run.sh:28-29` 说 `wayland.c` 要排除、"moves out in stage 8.1"，8.1 早已完成，`excluded` 变量已无作用。
@@ -343,3 +343,79 @@ target win32-host-tests:     core host-win32 abi-x86_64
 - 两个 Windows worker 合成一个、按 ELF 头选 guest 架构（ARCHITECTURE.md"一个 `worker/main.c`"）。布局上 `worker/win32_x86_64.c` 和 `worker/win32_aarch64.c` 并列，合并时不需要再搬目录。
 - `core/` 和 `abi/` 的互相引用；`core/` 里剩下的 `_WIN32`、`__APPLE__`（06-hosts.md 6.1、6.2）。检查只防止它们变多。
 - `tests/` 下 `linux/`、`windows/` 这类按宿主分的测试目录：它们测的就是各宿主，保持不变。
+
+## 5. 执行记录
+
+基于 `fc2b6fe`（`origin/claude/wonderful-gates-ph48lt`）。每个提交之后按 `check_build.sh` 的默认级别检查（由改动的路径选字母），涉及构建清单和搬家的提交跑过 `--full`（A B G C D E W X L S N M R）。
+
+### 5.1 提交
+
+| 第 3 节 | 提交 | 说明 |
+| --- | --- | --- |
+| 1 | Remove the committed binaries vmia, dist/vmia and runtime/a.out | 已做（用户确认） |
+| — | Remove the top-level outputs/ directory | 第 2.7 节，已做（用户确认） |
+| 2 | tools: check the source layout in check A | 已做 |
+| 3 | sources.txt: targets, and runtime_target_sources/runtime_target_cflags | 已做 |
+| 4 | Build every program and test from a target of sources.txt | 已做 |
+| 5 | cli: tell an out-of-date macOS runtime by the targets of sources.txt | 已做（zig 交叉编译 aarch64-macos 确认，另在 Linux 上测过清单解析） |
+| 6 | core: split trace.c, sys_misc.c and guest_initial_stack out of linux.c | 已做 |
+| 7 | core: rename linux.c to syscall.c | 已做 |
+| 8 | core: move vfs.{c,h} to fs/builtin.{c,h} | 已做 |
+| 9 | core: name the built-in mounts KernelBuiltinMounts, kernel_builtin_* | 已做（可选项） |
+| 10 | engine: the AArch64 shadow engine in engine/shadow/aarch64.c; Windows ARM64 uses it | 已做，**待真机** |
+| 11 | macos: run on the AArch64 shadow engine in engine/shadow/aarch64.c | 已做，**待真机** |
+| 12 | Windows ARM64 启用共享代码失效 | **没做**：行为改动，等 Windows ARM64 真机 |
+| 13 | layout: linux/ moves to host/linux/ and worker/linux_x86_64.c | 已做 |
+| 14 | layout: windows/ moves to host/win32/ and worker/win32_*.c | 已做 |
+| 15 | layout: macos/ moves to host/darwin/ and worker/darwin_aarch64.c | 已做 |
+| 16 | Add .git-blame-ignore-revs | 已做；列 6-9、13-15 |
+| 17 | host/linux: the worker's signals and signal-driven I/O move to signals.c | 部分：见 5.4 |
+| 18、19 | Windows、macOS 的宿主服务 | **没做**：见 5.4 |
+| — | check_layout: no table of the host's interfaces in worker/ | 第 2.2 节的文本规则 |
+| 20-22 | `worker/common.c`、core 回答 timerfd 等 | **没做**：见 5.4 |
+| 23 | 本节、ARCHITECTURE.md、08-periphery.md、README | 已做 |
+
+10、11 只在 CI 上编译链接（B、D、G），aarch64 翻译器的用例（X，qemu-aarch64）通过；按第 2.1 节，合并前要在 Apple Silicon 和 Windows ARM64 上各跑一遍 aarch64 回归用例。
+
+### 5.2 与设计不同的地方
+
+- **已知违例清单不带行号**（第 1 节检查第 3 条）。`tools/layout_known.txt` 每行 `文件 目标`：带行号的话，那个文件的任何改动都要改清单。
+- **宿主系统头文件的规则写成白名单。** `layout_rules.txt` 的 `standard-only core abi arch engine` 加 `standard` 列出的 C 标准头和编译器头（`cpuid.h`、`immintrin.h`）：这四个目录只许用它们。`cli/`、`display/` 是宿主程序，不在限制之内。`refactor/` 是文档目录，也在 `top` 里。
+- **检查第 4 条的"手写路径"规则**查 `runtime/` 和 `tests/` 下的 `*.sh`、`*.py`；读源文件当数据的行（`tools/syscall_gaps.sh` 读 `core/syscall_table.c`）用 `# data` 注释豁免。
+- **新增第 6 条**：`worker/` 里不许出现 `Host`、`HostThread`、`HostProc`、`HostAsync`、`KernelFsOps`、`KernelFileOps`、`KernelBrokerHost` 的表（第 2.2 节的规则），现在没有违例。
+- **段的划分。** 新增 `[abi]`（`abi/*.c`，原在 `[core]`）和 `[test-support]`（`core/sha256.c`，`tests/arch` 用）。宿主服务没有并进 `[host-linux]`、`[host-win32]`，而是单独的 `[host-linux-services]`、`[host-win32-services]`：`tests/core` 用 `-I core` 编译 `[host-*]`，`core/signal.h` 会遮住 `<signal.h>`，服务文件在那里编不过。目标里多了 `linux-host-tests`、`arch-x86_64-tests`、`arch-aarch64-tests`；`darwin-cli` 只有 `macos-cli`。
+- **`core/sys_misc.c` 不含 poll、select、epoll**：它们用 `syscall.c` 里静态的 `operate()`，留在分发器旁边。
+- **aarch64 引擎的回调表。** 共享代码的机制以 `AArch64ShadowHost.protect_shared` 是否提供来开关（设计里叫 `protect_page`）。两个宿主的行为差别用两个字段表达：`restore_on_invalidate`（Windows 失效时把受监视的页改回可写，macOS 由改内存的那次调用自己设保护）和两个写故障入口（macOS 的 `aarch64_shadow_write_fault`，Windows VEH 的 `aarch64_shadow_unwatch`）。引擎在第 10 步就是两份的并集，第 11 步只是 macOS 改用。Windows 改用了按页的桶查找已翻译的页，结果与原来逐个扫描相同。`engine/` 可以引用 `core/sha256.h`（引擎按内容识别不可变的页）。
+- **构建脚本。** `windows/build.py` 拆成 `tools/pack_rootfs.py`（打包器）和 `tests/windows/fixtures.py`（构建测试 ELF、打包 rootfs、再调用 `tools/build_windows.sh`），命令行参数不变。`tools/build_windows.sh` 的 `--arch` 默认 `x86_64`，输出文件名不变（`elfrun.exe`、`elfrun-engine-test.exe`、`elfrun-arm64.exe`）。
+- **macOS 的搬家先整体进 `host/darwin/`。** `darwin_guest.c`、`fixed_native.c` 被 `host/darwin/` 里的文件引用（`fd_events.c`、`unix_message.c` 引用 `darwin_guest.h`），放进 `worker/` 会出现 host 到 worker 的引用，所以第 15 步把它们和其余文件一起放进 `host/darwin/`，`worker/darwin_aarch64.c` 只有原来的 `macos/worker.c`。按第 2.3 节拆开它们属于第 19 步。
+- **`.git-blame-ignore-revs` 也列了第 9 步**（机械改名）。
+
+### 5.3 现在的位置
+
+| 原来 | 现在 |
+| --- | --- |
+| `linux/worker.c` | `worker/linux_x86_64.c` |
+| `linux/shadow.c` | `host/linux/shadow_x86_64.c` |
+| `linux/` 其余 | `host/linux/`，文件名不变；`linux/worker.c` 的信号和信号驱动 I/O 在 `host/linux/signals.c` |
+| `linux/build.sh` | `tools/build_linux.sh` |
+| `windows/worker.c`、`windows/aarch64_worker.c` | `worker/win32_x86_64.c`、`worker/win32_aarch64.c` |
+| `windows/` 其余 | `host/win32/`，文件名不变 |
+| `windows/build_x86_64.sh`、`build_aarch64.sh` | `tools/build_windows.sh [--arch x86_64\|aarch64]` |
+| `windows/build.py` | `tools/pack_rootfs.py`、`tests/windows/fixtures.py` |
+| `macos/worker.c` | `worker/darwin_aarch64.c` |
+| `macos/` 其余（含 `darwin_guest.c`、`fixed_native.c`、两个 plist） | `host/darwin/`，文件名不变 |
+| `macos/fixed_native.c`、`windows/aarch64_worker.c` 的引擎部分 | `engine/shadow/aarch64.c` |
+| `core/linux.c` | `core/trace.c`、`core/sys_misc.c`、`core/program.c`（`guest_initial_stack`）、`core/syscall.c` |
+| `core/vfs.{c,h}`（`KernelVfs`、`kernel_vfs_*`） | `core/fs/builtin.{c,h}`（`KernelBuiltinMounts`、`kernel_builtin_*`） |
+
+### 5.4 没做的和原因
+
+- **第 12 步（Windows ARM64 的共享代码失效）。** 按要求不做：它改变 Windows ARM64 的行为，而仓库里没有能跑 Windows ARM64 的机器。做法不变：Windows 的宿主表提供 `protect_shared`（`VirtualProtect`），引擎就会启用；做之前先在真机上写复现用例。
+- **第 17-19 步只做了 Linux 的信号。** 设计说"函数体不变，只去掉 `static`"，这不成立：这些服务读写 worker 的全局状态（Linux 的 `worker.process`、`worker.engine`、`worker.files`、进程表、宿主终端；Windows 的引擎胶水读 worker 的线程和 fork 状态；macOS 的信号和内存操作在 `darwin_guest.c` 里和编排交织）。搬出去要给每个宿主设计一个"worker 交给宿主服务的东西"的接口。Linux 的信号和信号驱动 I/O 按这个做法搬进了 `host/linux/signals.c`（`LinuxSignalsHost`：进程、描述符表、进程表、宿主终端、引擎、线程和任务的互换），L、S、N、M、R 都通过，可以作为另外两个宿主的样板。没做的：Linux 进程表的宿主部分（`table_host`、reaper、`fork_host`）；Windows x64 的引擎胶水（约 320 行）进 `host/win32/shadow_x86_64.c`；Windows ARM64 和 macOS 的引擎胶水进 `host/<os>/shadow_aarch64.c`；macOS 的信号和内存操作进 `host/darwin/signals.c`、`memory.c`，`fixed_native.c` 的其余部分并进 `worker/darwin_aarch64.c`；`kick_thread` 进 `host/win32/threads.c`。后两个宿主只能编译，不能运行，接口改动在这里验证不了。
+- **第 20-22 步。** 第 3 节的表要求 20、22 在真机上验证（它们改 macOS 和 Windows ARM64 的快照恢复和 `operation`），这里没有真机，按本文的规则不能合并，所以没做。21（实例接入和 egress）只涉及 Linux 和 Windows x64，可以在这里验证，但两边的流程不同（Windows 要把 egress 设置存进 fork 快照，attach 的时机和报错方式也不同），真正相同的只有十几行，单独抽一个 `worker/common.c` 得不偿失；等 18、19 把 worker 里的宿主部分搬走以后再看。
+
+### 5.5 发现的问题
+
+- **Windows ARM64 的写监视有一个竞争。** 两个线程同时写同一个受监视的页时，第二个线程的异常到 VEH 时监视已经被第一个解除，`aarch64_shadow_unwatch` 返回 0，VEH 把它当作 guest 的故障，进程结束；macOS 的 `aarch64_shadow_write_fault` 在这种情况下返回 1，让写重试。合并引擎时保持了两边各自的行为（第 10、11 步只搬不改），修正（Windows 也走 `aarch64_shadow_write_fault`）要在真机上验证，和第 12 步一起做。
+- **检查 N 偶发失败。** wine 下 `net-refused` 的 `refused-einprogress` 用例在一次运行里失败（`Connection refused`），重跑两次都通过，和本文的改动无关（那次提交只改了名字）。
+- **`claude/ext-suites` 分支的 `tests/external/README.md`** 提到旧路径 `runtime/linux/`、`windows/build_x86_64_shadow.sh`，只是说明文字；那个分支合并时改成 `worker/linux_x86_64.c`、`tools/build_windows.sh`。

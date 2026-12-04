@@ -4,18 +4,22 @@
 #
 #   sh runtime/tools/wine_smoke.sh [OUT_DIR]
 #
-# The worker is the engine-test build (windows/build_x86_64.sh --engine-test), which runs
+# The worker is the engine-test build (tools/build_windows.sh --engine-test), which runs
 # the guest without an AppContainer, since wine has none. The run fails when a check fails that
 # is not in tests/windows/smoke_expected_failures.txt, or when the guest does not finish, and it
 # names the listed checks that pass now so that they can be taken off the list. A glibc program
-# then loads a library with dlopen, in its own process and in a fork child, and --engine aot, the
+# then loads a library with dlopen, in its own process and in a fork child, from a root mounted as is
+# and declared immutable; every entry of an immutable root must look as without it (smoke
+# statwalk); and --engine aot, the
 # retired engine's name, must still run the guest, with a warning. It then runs the smoke test's
 # instruction set checks (smoke isa) on an x86-64-v2 guest CPU, as tests/linux/run.sh does with the Linux worker, and its overlay checks
-# with the root an overlay over a rootfs pack (--rootfs-writable), when python3 is there to pack
+# with the root an overlay over a rootfs pack (--rootfs-writable, then --rootfs-upper, a host
+# directory), when python3 is there to pack
 # it, the FUSE test (tests/linux/fuse.c): a daemon and its clients in separate guest processes,
 # the AF_UNIX test (tests/linux/unix.c), the POSIX shared memory test (tests/linux/shm.c), the
 # process creation test (tests/linux/spawn.c, vfork among it), and the credential checks
-# (tests/linux/cred.c) that need no fork.
+# (tests/linux/cred.c) that need no fork, and the object scope checks (tests/linux/scope.c), with
+# their own list of known failures.
 # The signal frame checks (smoke xstate) run on x86-64-v2, x86-64-v3 when the host has AVX, and the
 # host's own CPU, which must give what the host kernel gives.
 #
@@ -43,7 +47,7 @@ out=$(CDPATH= cd -- "$out" && pwd)
 prefix=${WINEPREFIX:-$out/wineprefix}
 wine=$(command -v "$wine") || { printf 'wine_smoke: wine not found; set WINE\n' >&2; exit 2; }
 
-sh "$runtime/windows/build_x86_64.sh" "$out/build" --zig "$zig" --engine-test >"$out/build.log" 2>&1 || {
+sh "$runtime/tools/build_windows.sh" "$out/build" --zig "$zig" --engine-test >"$out/build.log" 2>&1 || {
     tail -n 30 "$out/build.log" >&2
     exit 1
 }
@@ -123,6 +127,17 @@ if [ "$status" -ne 0 ] || ! grep -qx 'elfrun: --engine aot: the AOT engine is re
     problems=1
 fi
 
+# The worker's standard output and error host files, as when its output is redirected (tests/apps
+# logs): the guest can fstat them (Python's start does), though wine's volume query fails on them.
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
+    "$wine" "$worker" run "$guest" stdio) >"$out/stdio.out" 2>"$out/stdio.err" </dev/null || status=$?
+if [ "$status" -ne 0 ] || ! grep -qx 'stdio ok' "$out/stdio.out"; then
+    printf 'wine smoke: fstat of the standard streams failed (status %s):\n' "$status"
+    tail -n 5 "$out/stdio.err" | sed 's/^/    /'
+    problems=1
+fi
+
 # A library a glibc program loads with dlopen (tests/linux/dlopen.c), in its own process and in a
 # fork child, which is a new worker. The guest's root is a directory with the program, the library,
 # and the host's dynamic linker and libc at their own paths.
@@ -136,23 +151,58 @@ if command -v "${CC:-cc}" >/dev/null 2>&1 && command -v ldd >/dev/null 2>&1; the
         mkdir -p "$root$(dirname "$file")"
         cp -L "$file" "$root$file"
     done
-    dlopen_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
-    dlopen_command="$dlopen_command '$wine' '$worker' run --mount '/=$(windows_path "$root")'"
-    dlopen_command="$dlopen_command '$(windows_path "$root/t/dlopen")' /t/libdlopen.so"
-    for mode in '' fork; do
-        status=0
-        (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$dlopen_command $mode") >"$out/dlopen.raw" 2>&1 </dev/null ||
-            status=$?
-        tr -d '\r' <"$out/dlopen.raw" >"$out/dlopen.out"
-        expected="${mode:+child }value 1"
-        if [ "$status" -ne 0 ] || ! grep -qx "$expected" "$out/dlopen.out"; then
-            printf 'wine smoke: dlopen %s did not print "%s" (status %s):\n' "${mode:-library}" "$expected" "$status"
-            tail -n 20 "$out/dlopen.out" | sed 's/^/    /'
-            problems=1
-        fi
+    # Again with the root declared immutable (--mount /=DIR:immutable, core/fs/indexfs.h): the
+    # fork child, a new worker, indexes it anew.
+    for suffix in '' :immutable; do
+        dlopen_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+        dlopen_command="$dlopen_command '$wine' '$worker' run --mount '/=$(windows_path "$root")$suffix'"
+        dlopen_command="$dlopen_command '$(windows_path "$root/t/dlopen")' /t/libdlopen.so"
+        for mode in '' fork; do
+            status=0
+            (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$dlopen_command $mode") >"$out/dlopen.raw" 2>&1 </dev/null ||
+                status=$?
+            tr -d '\r' <"$out/dlopen.raw" >"$out/dlopen.out"
+            expected="${mode:+child }value 1"
+            if [ "$status" -ne 0 ] || ! grep -qx "$expected" "$out/dlopen.out"; then
+                printf 'wine smoke: dlopen %s%s did not print "%s" (status %s):\n' "${mode:-library}" "$suffix" \
+                    "$expected" "$status"
+                tail -n 20 "$out/dlopen.out" | sed 's/^/    /'
+                problems=1
+            fi
+        done
     done
 else
     printf 'wine smoke: dlopen checks skipped (no host C compiler)\n'
+fi
+
+# An immutable root (--mount /=DIR:immutable, core/fs/indexfs.h) shows every entry as the same
+# directory mounted without the promise does (smoke statwalk: lstat, listings, files that open).
+root=$out/immutable-root
+rm -rf "$root"
+"$out/smoke_pie" overlay-lower "$root"
+cp "$out/smoke_pie" "$root/bin/smoke"
+for suffix in '' :immutable; do
+    walk_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+    walk_command="$walk_command '$wine' '$worker' run --mount '/=$(windows_path "$root")$suffix'"
+    walk_command="$walk_command '$(windows_path "$root/bin/smoke")' statwalk /"
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$walk_command") >"$out/statwalk$suffix.raw" 2>&1 </dev/null ||
+        status=$?
+    tr -d '\r' <"$out/statwalk$suffix.raw" >"$out/statwalk$suffix.out"
+    if [ "$status" -ne 0 ] || ! grep -q '^/etc/issue ' "$out/statwalk$suffix.out"; then
+        printf 'wine smoke: statwalk%s did not walk the root (status %s):\n' "$suffix" "$status"
+        tail -n 20 "$out/statwalk$suffix.out" | sed 's/^/    /'
+        problems=1
+    fi
+done
+# Except "..": a listing of the host directory gives it the directory's own inode number (Windows
+# does not list it); the index gives it its parent's, as Linux does.
+grep -v '^  entry \.\. ' "$out/statwalk.out" >"$out/statwalk.compared"
+grep -v '^  entry \.\. ' "$out/statwalk:immutable.out" >"$out/statwalk:immutable.compared"
+if ! cmp -s "$out/statwalk.compared" "$out/statwalk:immutable.compared"; then
+    printf 'wine smoke: the immutable root does not look as the directory does:\n'
+    diff "$out/statwalk.compared" "$out/statwalk:immutable.compared" | head -n 20 | sed 's/^/    /'
+    problems=1
 fi
 
 # The instruction set (arch/x86_64/insn_isa.h): what x86-64-v2 lacks raises SIGILL at the
@@ -267,25 +317,51 @@ if ! grep -qx PASSED "$out/shm.out"; then
     problems=1
 fi
 
+# Objects that Linux shares between processes (tests/linux/scope.c, runtime/refactor/21-object-scope.md):
+# the checks that fail must be the known gaps (tests/windows/scope_expected_failures.txt), which stay
+# visible there. Its host directory is a host directory mounted at /scope.
+. "$repository/tests/linux/known_failures.sh"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/scope.c" -o "$out/scope"
+rm -rf "$out/scope-host"
+mkdir -p "$out/scope-host"
+scope_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all SCOPE_HOST_DIR=/scope"
+scope_command="$scope_command '$wine' '$worker' run --mount '/scope=$(windows_path "$out/scope-host")'"
+scope_command="$scope_command '$(windows_path "$out/scope")'"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$scope_command") >"$out/scope.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/scope.raw" >"$out/scope.out"
+known_failures "$out/scope.out" "$repository/tests/windows/scope_expected_failures.txt" "wine smoke: scope" ||
+    problems=1
+
 # Process creation (tests/linux/spawn.c): fork, fork+exec, vfork+exec and posix_spawn, from a
 # process with threads too, and a vfork child that is a process of its own on its parent's thread
 # (core/vfork.h): beside a sibling thread, killed by a signal alone, and with nothing pending.
 # Fewer rounds than tests/linux/run.sh: each child is a new worker. The program execs itself by its
-# guest path, /t/spawn.
-rm -rf "$out/spawn-root"
-mkdir -p "$out/spawn-root"
-"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/spawn.c" -o "$out/spawn-root/spawn"
-spawn_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
-spawn_command="$spawn_command '$wine' '$worker' run --mount '/t=$(windows_path "$out/spawn-root")' --argv0 /t/spawn"
-spawn_command="$spawn_command '$(windows_path "$out/spawn-root/spawn")' 8"
-status=0
-(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$spawn_command") >"$out/spawn.raw" 2>&1 </dev/null || status=$?
-tr -d '\r' <"$out/spawn.raw" >"$out/spawn.out"
-if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/spawn.out"; then
-    printf 'wine smoke: spawn failed (status %s):\n' "$status"
-    tail -n 20 "$out/spawn.out" | sed 's/^/    /'
-    problems=1
-fi
+# guest path, /t/spawn. It runs twice: position-independent (8 rounds), and with a fixed address
+# (2 rounds), as tests/linux/run.sh builds it, where each execve needs the very addresses the
+# program that calls it holds (windows_image_exec_overlaps).
+for spawn_build in pie:8 fixed:2; do
+    spawn_kind=${spawn_build%%:*}
+    spawn_rounds=${spawn_build#*:}
+    spawn_name=spawn-$spawn_kind
+    rm -rf "$out/$spawn_name-root"
+    mkdir -p "$out/$spawn_name-root"
+    if [ "$spawn_kind" = pie ]; then spawn_flags="-fPIE -pie"; else spawn_flags="-fno-PIE -no-pie"; fi
+    "$zig" cc -target x86_64-linux-musl -O1 -static $spawn_flags "$repository/tests/linux/spawn.c" \
+        -o "$out/$spawn_name-root/spawn"
+    spawn_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+    spawn_command="$spawn_command '$wine' '$worker' run --mount '/t=$(windows_path "$out/$spawn_name-root")'"
+    spawn_command="$spawn_command --argv0 /t/spawn '$(windows_path "$out/$spawn_name-root/spawn")' $spawn_rounds"
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$spawn_command") >"$out/$spawn_name.raw" 2>&1 </dev/null ||
+        status=$?
+    tr -d '\r' <"$out/$spawn_name.raw" >"$out/$spawn_name.out"
+    if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/$spawn_name.out"; then
+        printf 'wine smoke: %s failed (status %s):\n' "$spawn_name" "$status"
+        tail -n 20 "$out/$spawn_name.out" | sed 's/^/    /'
+        problems=1
+    fi
+done
 
 # Credentials (tests/linux/cred.c, refactor/15-credentials.md): root by default, --user's ids and
 # a plain user's limits, and a chown to another owner refused on a host directory, where Wine keeps
@@ -343,9 +419,11 @@ if [ "$status" -ne 0 ] || ! grep -qx 'ok churn 20000' "$out/jit.out" ||
     problems=1
 fi
 # A storm of guest signals, each a kick of the thread (SuspendThread, SetThreadContext) anywhere
-# in its translations, and code another thread rewrites while three run it. Fewer kicks than
-# tests/linux/run.sh: each takes wine milliseconds.
-for mode in 'kicks 1000' 'smc 20000'; do
+# in its translations, code another thread rewrites while three run it, jumps the engine links
+# and unlinks while three threads run them, and writes into a page the engine watches only while
+# it translates the code before it. Fewer kicks and relinks than tests/linux/run.sh: each takes
+# wine milliseconds.
+for mode in 'kicks 1000' 'smc 20000' 'relink 5000' 'neighbour 20000'; do
     jit_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
     jit_command="$jit_command '$wine' '$worker' run '$(windows_path "$out/jit")' $mode"
     status=0
@@ -359,13 +437,13 @@ for mode in 'kicks 1000' 'smc 20000'; do
 done
 
 # The root as an overlay of a tmpfs on a pack of the lower layer "smoke overlay" expects, which
-# runtime/windows/build.py packs. The checks run in one process: a fork child would start from an
+# runtime/tools/pack_rootfs.py packs. The checks run in one process: a fork child would start from an
 # empty tmpfs. The pack's files belong to root (ELFROOT3 records), as the guest is by default.
 if command -v python3 >/dev/null 2>&1; then
     rm -rf "$out/lower" "$out/rootfs.bin"
     "$out/smoke_pie" overlay-lower "$out/lower"
-    python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from build import pack_rootfs
-pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/windows" "$out/lower" "$out/rootfs.bin"
+    python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
+pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$out/lower" "$out/rootfs.bin"
     rootfs=$(windows_path "$out/rootfs.bin")
     status=0
     (cd "$out" && timeout "${TIMEOUT:-300}" env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
@@ -378,6 +456,24 @@ pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/w
         problems=1
     else
         printf 'wine smoke: %d overlay checks passed\n' "$(grep -c '^ok ' "$out/overlay.out")"
+    fi
+    # Again with the upper layer a host directory (--rootfs-upper), as tests/apps runs. Wine keeps
+    # no extended attributes, so a Windows directory keeps no guest mode: overlay-chmod fails
+    # there, and only there.
+    rm -rf "$out/overlay-upper"
+    mkdir -p "$out/overlay-upper"
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
+        "$wine" "$worker" run --rootfs "$rootfs" --rootfs-upper "$(windows_path "$out/overlay-upper")" "$guest" \
+        overlay) >"$out/overlay-upper.raw" 2>&1 </dev/null || status=$?
+    tr -d '\r' <"$out/overlay-upper.raw" >"$out/overlay-upper.out"
+    unexpected=$(grep -E '^FAIL ' "$out/overlay-upper.out" | grep -v '^FAIL overlay-chmod:' || true)
+    if ! grep -qE '^(PASSED|FAILED)$' "$out/overlay-upper.out" || [ -n "$unexpected" ]; then
+        printf 'wine smoke: the overlay checks on a host directory failed (status %s):\n' "$status"
+        grep -v '^ok ' "$out/overlay-upper.out" | tail -n 20 | sed 's/^/    /'
+        problems=1
+    else
+        printf 'wine smoke: %d overlay checks on a host directory passed\n' "$(grep -c '^ok ' "$out/overlay-upper.out")"
     fi
 else
     printf 'wine smoke: overlay checks skipped (no python3 to pack a rootfs)\n'

@@ -38,6 +38,10 @@ int64_t kernel_clock_realtime_ns(void);
 // monotonic clock does not advance while the host is asleep.
 int64_t host_clock_monotonic_ns(void);
 int64_t host_clock_realtime_ns(void);
+// The host's cheapest monotonic clock, as of its last tick (Linux CLOCK_MONOTONIC_COARSE, macOS
+// CLOCK_UPTIME_RAW_APPROX, Windows' tick count): for deadlines checked often that may be late by
+// a tick, such as whether the vDSO's page is due for a refresh at every system call.
+int64_t host_clock_coarse_ns(void);
 
 // The offset of the guest's monotonic clocks from the host's, and setting it (a restore does).
 int64_t kernel_clock_offset_ns(void);

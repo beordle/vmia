@@ -1,0 +1,41 @@
+#!/bin/sh
+# Builds the Linux x86-64 worker, which runs x86-64 Linux programs with its shadow engine
+# (host/linux/engine.h).
+#
+#   sh runtime/tools/build_linux.sh BUILD_DIR
+#
+# CC selects the compiler (default: cc). The worker must be a position-independent executable:
+# every host mapping stays above the guest's address range. It is linked static-pie against the
+# C library: a process's start then maps one file and runs no dynamic linker (its loading and
+# relocations were about a twentieth of a start, refactor/08-periphery.md "启动预算"), and a fork
+# copies fewer dirty pages. Linking against musl instead would also drop glibc's CPU feature
+# probing, which costs dozens of CPUID instructions in a virtual machine, but it costs more than
+# it saves: threads, mmap and pipes were 5-40% slower measured.
+set -eu
+
+if [ "$#" -ne 1 ]; then
+    printf '%s\n' 'usage: sh runtime/tools/build_linux.sh BUILD_DIR' >&2
+    exit 2
+fi
+mkdir -p "$1"
+build_dir=$(CDPATH= cd -- "$1" && pwd)
+runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cc=${CC:-cc}
+
+. "$runtime/tools/sources.sh"
+sources=$(runtime_target_sources "$runtime" linux-x86_64-worker)
+cflags=$(runtime_target_cflags "$runtime" linux-x86_64-worker)
+
+# Each source compiles on its own, many at once, through the shared cache of objects
+# (tools/objects.sh), into BUILD_DIR/obj.
+. "$runtime/tools/objects.sh"
+objects_init "$runtime"
+# shellcheck disable=SC2086 # one path per word; paths contain no spaces
+if ! objects=$(objects_compile "$build_dir/obj" "$cc" -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -fPIE \
+        -I "$runtime" $cflags -- $sources); then
+    # shellcheck disable=SC2086
+    objects_failed "$build_dir/obj" $sources >&2
+    exit 1
+fi
+# shellcheck disable=SC2086
+"$cc" -static-pie $objects -lpthread -o "$build_dir/elfrun-linux"

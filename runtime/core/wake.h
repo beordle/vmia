@@ -63,7 +63,7 @@ typedef struct KernelWakeWatch {
     KernelWaiterQueue queue;
 } KernelWakeWatch;
 
-// The host's, where it has one (host/linux/host_wake.c, windows/wake.c; macOS has none).
+// The host's, where it has one (host/linux/host_wake.c, host/win32/wake.c; macOS has none).
 const KernelWakeHost *kernel_wake_host(void);
 
 // A process's view.

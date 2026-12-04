@@ -14,7 +14,7 @@
 // (core/snapshot_process_table.h), so its layout may change from one build to the next. The host
 // provides the memory: Linux maps
 // it MAP_SHARED before the first fork, Windows creates a section that each fork child inherits
-// (windows/fork.c), a supervisor keeps it in its own memory (macOS); in a process that is its
+// (host/win32/fork.c), a supervisor keeps it in its own memory (macOS); in a process that is its
 // instance's only one, any memory will do.
 //
 // Locking. One lock word in the records guards all of them; it is taken by an atomic exchange
@@ -146,6 +146,7 @@ typedef struct {
     uint32_t flags;        // KERNEL_PID_TABLE_SETUID
     _Atomic uint32_t lock; // 0, or the guest pid of the process that holds it
     int32_t last;          // the last id handed out
+    uint32_t used;         // records[used..] have never held a record (process_table.c, used_slots)
     // The instance's standard user (core/cred.h, KernelIdentity): the owner of host files that
     // record none, and the identity its first process started with.
     uint32_t standard_uid, standard_gid;
@@ -209,7 +210,8 @@ typedef struct KernelProcessTable {
 
 // ---- Setting up ---------------------------------------------------------------------------------
 
-// Formats fresh memory as an empty table.
+// Formats zeroed memory as an empty table: writes the header only (core/instance.h, "Zeroed is
+// empty"). Memory that held a table is zeroed first.
 void kernel_ptable_format(KernelPidTable *records);
 // Whether `records` (another process's of the instance) is a table this code reads. 0 or -EINVAL.
 int kernel_ptable_check(const KernelPidTable *records);
@@ -398,8 +400,9 @@ typedef struct {
 int32_t kernel_ptable_wait_once(KernelProcessTable *table, int32_t caller, int32_t pid, int options,
                                 KernelWaitResult *out, uint32_t *events);
 // The same, sleeping until a child is ready unless KERNEL_WNOHANG: -EINTR when a signal `task`
-// can take arrives first. Before it returns a child, the host hands over the signals it holds for
-// this process (KernelProcessTableHost.receive).
+// can take arrives first. With KERNEL_WNOHANG it still waits for a zombie whose notice is going
+// out, since its SIGCHLD may already have arrived. Before it returns a child, the host hands over
+// the signals it holds for this process (KernelProcessTableHost.receive).
 int32_t kernel_ptable_wait(KernelProcessTable *table, struct KernelTask *task, int32_t caller, int32_t pid,
                            int options, KernelWaitResult *out);
 
@@ -407,7 +410,7 @@ int32_t kernel_ptable_wait(KernelProcessTable *table, struct KernelTask *task, i
 
 // The job control operations, with the arguments of guest_jobs_apply: setpgid (target, argument
 // = pgid), getpgid and getsid (target, 0 for the caller), setsid; and, for terminal `terminal`,
-// what its ioctls and opens ask (macOS's supervisor: macos/instance_jobs.c).
+// what its ioctls and opens ask (macOS's supervisor: host/darwin/instance_jobs.c).
 enum GuestJobOperation {
     JOB_FORK, JOB_EXEC, JOB_GET_PARENT, JOB_GET_GROUP, JOB_GET_SESSION, JOB_SET_GROUP, JOB_SET_SESSION,
     JOB_TTY_OPEN, JOB_TTY_PEER, JOB_TTY_LOCK, JOB_TTY_ATTACH, JOB_TTY_DETACH,

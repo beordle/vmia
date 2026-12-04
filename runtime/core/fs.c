@@ -9,6 +9,7 @@
 #include "sys_file.h"
 #include "task.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -91,8 +92,9 @@ KernelMount *kernel_files_mount(KernelFiles *files, const char *prefix, const Ke
     if (old_cwd >= &files->mounts[index] && old_cwd < &files->mounts[files->mount_count - 1])
         files->cwd.mount = old_cwd + 1;
     KernelMount *mount = &files->mounts[index];
-    *mount = (KernelMount){.ops = ops, .fs = fs, .root = root, .flags = flags};
+    *mount = (KernelMount){.ops = ops, .fs = fs, .root = root, .flags = flags, .prefix_length = (uint32_t)strlen(prefix)};
     strcpy(mount->prefix, prefix);
+    files->prefix_lengths |= (uint64_t)1 << (mount->prefix_length % 64);
     if (!strcmp(prefix, "/") && !files->cwd.mount) {
         files->cwd = (KernelCwd){.mount = mount, .node = root};
         strcpy(files->cwd.path, "/");
@@ -188,11 +190,14 @@ typedef struct {
     // Past RESOLVE_LEVELS the oldest are let go of; ".." above what is left asks describe.
     unsigned depth;
     ResolveLevel levels[RESOLVE_LEVELS];
-    char sub[KERNEL_PATH_MAX];      // relative to node, "" for node itself
-    char absolute[KERNEL_PATH_MAX]; // the guest path of node and sub
-    char scratch[KERNEL_PATH_MAX];  // sub and one more component, to ask the file system about
-    char candidate[KERNEL_PATH_MAX]; // the guest path of the component the walk is at
-    char target[KERNEL_PATH_MAX];   // a link's target
+    char sub[KERNEL_PATH_MAX]; // relative to node, "" for node itself
+    // The guest path of node and sub, `absolute_length` bytes. While the walk looks at a
+    // component, the component is appended (extend): absolute is then that component's path,
+    // `candidate_length` bytes, until the walk goes into it (commit) or not (retract).
+    char absolute[KERNEL_PATH_MAX];
+    size_t absolute_length, candidate_length;
+    char scratch[KERNEL_PATH_MAX]; // sub and one more component, to ask the file system about
+    char target[KERNEL_PATH_MAX];  // a link's target
     KernelWalk walk;                // what is left of the path
 } Resolve;
 
@@ -212,8 +217,35 @@ static void drop_last(char *path);
 
 static int walks_nodes(const Resolve *at) { return at->mount->ops->lookup != NULL; }
 
-// Goes down into directory `child`, entry `name` of where the walk is, whose guest path is
-// at->candidate; the walk takes what `child` holds.
+// ---- The guest path the walk is at (Resolve.absolute) --------------------------------------------
+
+static void set_absolute(Resolve *at, const char *path) {
+    size_t length = strlen(path);
+    memmove(at->absolute, path, length + 1);
+    at->absolute_length = length;
+}
+
+// Appends component `name` (`length` bytes) to the path: the component's own guest path.
+static int extend(Resolve *at, const char *name, size_t length) {
+    size_t base = at->absolute_length, slash = base && !(base == 1 && at->absolute[0] == '/');
+    if (base + slash + length >= KERNEL_PATH_MAX) return -LINUX_ENAMETOOLONG;
+    if (slash) at->absolute[base] = '/';
+    memcpy(at->absolute + base + slash, name, length + 1);
+    at->candidate_length = base + slash + length;
+    return 0;
+}
+
+// The walk went into the component extend appended, or did not.
+static void commit(Resolve *at) { at->absolute_length = at->candidate_length; }
+static void retract(Resolve *at) { at->absolute[at->absolute_length] = 0; }
+
+static void absolute_up(Resolve *at) {
+    drop_last(at->absolute);
+    at->absolute_length = strlen(at->absolute);
+}
+
+// Goes down into directory `child`, the entry of where the walk is that extend appended; the walk
+// takes what `child` holds.
 static void descend(Resolve *at, const ResolveLevel *child) {
     if (at->depth == RESOLVE_LEVELS) {
         release_level(at->mount, &at->levels[0]);
@@ -222,14 +254,14 @@ static void descend(Resolve *at, const ResolveLevel *child) {
     }
     at->levels[at->depth++] = at->here;
     at->here = *child;
-    strcpy(at->absolute, at->candidate);
+    commit(at);
 }
 
 // Back up to the directory the walk came down from (at->depth > 0).
 static void ascend(Resolve *at) {
     release_level(at->mount, &at->here);
     at->here = at->levels[--at->depth];
-    drop_last(at->absolute);
+    absolute_up(at);
 }
 
 // Where the walk starts in `mount`: `node`, owned or borrowed, not yet known by identity.
@@ -249,21 +281,35 @@ static void enter_mount(Resolve *at, const KernelMount *mount) {
         at->here.has_id = 1;
     }
     at->sub[0] = 0;
-    strcpy(at->absolute, mount->prefix);
+    memcpy(at->absolute, mount->prefix, mount->prefix_length + 1);
+    at->absolute_length = mount->prefix_length;
+}
+
+// The root mount, as kernel_files_find_mount(files, "/") finds it: the last attached "/".
+static const KernelMount *root_mount(const KernelFiles *files) {
+    const KernelMount *found = NULL;
+    for (unsigned i = 0; i < files->mount_count; ++i) {
+        const KernelMount *mount = &files->mounts[i];
+        if (mount->prefix_length == 1 && !mount->detached) found = mount;
+    }
+    return found;
 }
 
 static int enter_root(Resolve *at) {
-    const char *rest;
-    const KernelMount *root = kernel_files_find_mount(at->files, "/", &rest);
+    const KernelMount *root = root_mount(at->files);
     if (!root) return -LINUX_ENOENT;
     enter_mount(at, root);
     return 0;
 }
 
-// The mount whose prefix is `path`, or NULL.
-static const KernelMount *mount_at(const KernelFiles *files, const char *path) {
-    for (unsigned i = 0; i < files->mount_count; ++i)
-        if (!strcmp(files->mounts[i].prefix, path)) return &files->mounts[i];
+// The mount whose prefix is `path` (`length` bytes), or NULL. Only a path as long as some prefix
+// is compared (KernelFiles.prefix_lengths): most components cost one bit test.
+static const KernelMount *mount_at(const KernelFiles *files, const char *path, size_t length) {
+    if (!(files->prefix_lengths >> (length % 64) & 1)) return NULL;
+    for (unsigned i = 0; i < files->mount_count; ++i) {
+        const KernelMount *mount = &files->mounts[i];
+        if (mount->prefix_length == length && !memcmp(mount->prefix, path, length)) return mount;
+    }
     return NULL;
 }
 
@@ -296,11 +342,10 @@ static void drop_last(char *path) {
     else *slash = 0;
 }
 
-// Goes down into component `name`, whose guest path is at->candidate.
+// Goes down into component `name`, the one extend appended.
 static int push(Resolve *at, const char *name) {
-    if (join(at->scratch, at->sub, name)) return -LINUX_ENAMETOOLONG;
-    strcpy(at->sub, at->scratch);
-    strcpy(at->absolute, at->candidate);
+    if (join(at->sub, at->sub, name)) return -LINUX_ENAMETOOLONG;
+    commit(at);
     return 0;
 }
 
@@ -404,10 +449,13 @@ static int descend_path(Resolve *at, const char *path) {
         path += length + (path[length] == '/');
         KernelStat status;
         ResolveLevel child;
-        int error = join(at->candidate, at->absolute, name);
+        int error = extend(at, name, length);
         if (!error) error = lookup_entry(at, name, &status, &child);
-        if (error) return error;
-        if (!is_dir(&status)) return -LINUX_ENOTDIR;
+        if (!error && !is_dir(&status)) error = -LINUX_ENOTDIR; // no child then
+        if (error) {
+            retract(at);
+            return error;
+        }
         descend(at, &child);
     }
     return 0;
@@ -417,7 +465,7 @@ static int descend_path(Resolve *at, const char *path) {
 static int go_up(Resolve *at) {
     if (at->sub[0]) {
         drop_last(at->sub);
-        drop_last(at->absolute);
+        absolute_up(at);
         return 0;
     }
     if (at->depth) {
@@ -436,7 +484,9 @@ static int go_up(Resolve *at) {
             drop_last(inside);
             if (!walks_nodes(at)) {
                 strcpy(at->sub, inside + 1);
-                return join(at->absolute, mount->prefix, at->sub);
+                int error = join(at->absolute, mount->prefix, at->sub);
+                at->absolute_length = strlen(at->absolute);
+                return error;
             }
             return descend_path(at, inside + 1);
         }
@@ -461,7 +511,7 @@ static int go_up(Resolve *at) {
         enter_mount(at, mount);
     }
     strcpy(at->sub, rest);
-    strcpy(at->absolute, parent);
+    set_absolute(at, parent);
     return 0;
 }
 
@@ -514,11 +564,11 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
             continue;
         }
         char name[KERNEL_NAME_MAX + 1];
-        strcpy(name, at->walk.name);
+        memcpy(name, at->walk.name, at->walk.length + 1);
         int last = at->walk.last, slash = last && *at->walk.cursor == '/';
         if (last) *trailing = slash;
-        if (join(at->candidate, at->absolute, name)) return -LINUX_ENAMETOOLONG;
-        const KernelMount *mount = mount_at(at->files, at->candidate);
+        if (extend(at, name, at->walk.length)) return -LINUX_ENAMETOOLONG;
+        const KernelMount *mount = mount_at(at->files, at->absolute, at->candidate_length);
         if (mount) {
             // A mount covers whatever its directory holds, or does not hold.
             enter_mount(at, mount);
@@ -550,12 +600,13 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
                 if ((error = push(at, name))) return error;
                 continue;
             }
+            retract(at); // the target goes on from the directory that holds the link
             if ((error = follow_link(at, name, by_node))) return error;
             continue;
         }
         if (error && !last) {
             // Only a lower layer or a deeper mount can still make sense of the rest.
-            if (!at->mount->fallback && !leads_to_mount(at->files, at->candidate)) return error;
+            if (!at->mount->fallback && !leads_to_mount(at->files, at->absolute)) return error;
             at->lexical = 1;
         } else if (!error && !last && type != 0040000) {
             return -LINUX_ENOTDIR;
@@ -566,6 +617,31 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
         // The last component, missing or not, is the call's to deal with.
         if ((error = push(at, name))) return error;
     }
+}
+
+// A walk's state is large (tens of KiB: a stack of levels, several paths), too large for the
+// stacks it runs on, and resolving a path is frequent: a few are kept for reuse, in slots any
+// thread takes one from with an exchange, instead of a malloc and free per resolution.
+enum { RESOLVE_SPARES = 8 };
+static _Atomic(Resolve *) resolve_spares[RESOLVE_SPARES];
+
+static Resolve *resolve_take(void) {
+    for (unsigned i = 0; i < RESOLVE_SPARES; ++i) {
+        if (!atomic_load_explicit(&resolve_spares[i], memory_order_relaxed)) continue;
+        Resolve *spare = atomic_exchange_explicit(&resolve_spares[i], NULL, memory_order_acquire);
+        if (spare) return spare;
+    }
+    return malloc(sizeof(Resolve));
+}
+
+static void resolve_give(Resolve *at) {
+    for (unsigned i = 0; i < RESOLVE_SPARES; ++i) {
+        Resolve *empty = NULL;
+        if (atomic_compare_exchange_strong_explicit(&resolve_spares[i], &empty, at, memory_order_release,
+                                                    memory_order_relaxed))
+            return;
+    }
+    free(at);
 }
 
 // The instance's journal of changes to cached entries (core/dcache.h), or NULL.
@@ -590,7 +666,7 @@ int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigne
     if (!*path && !(flags & KERNEL_PATH_EMPTY_OK)) return -LINUX_ENOENT;
     if (strlen(path) >= KERNEL_PATH_MAX) return -LINUX_ENAMETOOLONG;
     // Not zeroed: it is large, and every field is set before it is read.
-    Resolve *at = malloc(sizeof(*at));
+    Resolve *at = resolve_take();
     if (!at) return -LINUX_ENOMEM;
     at->files = files;
     at->journal = journal;
@@ -598,6 +674,7 @@ int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigne
     at->here = (ResolveLevel){0};
     at->depth = 0;
     at->sub[0] = at->absolute[0] = 0;
+    at->absolute_length = 0;
     int error = 0;
     if (path[0] == '/') {
         error = enter_root(at);
@@ -607,7 +684,7 @@ int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigne
             start_at(at, files->cwd.mount, files->cwd.node, 0);
             at->here.id = files->cwd.id;
             at->here.has_id = files->cwd.has_id;
-            strcpy(at->absolute, files->cwd.path);
+            set_absolute(at, files->cwd.path);
         }
     } else {
         const KernelMount *mount;
@@ -615,6 +692,7 @@ int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigne
         if (!(error = directory_of(files, dirfd, &mount, &node))) {
             start_at(at, mount, node, 1);
             error = absolute_path(at->mount, node, at->absolute, sizeof(at->absolute));
+            at->absolute_length = error ? 0 : strlen(at->absolute);
         }
     }
     if (!error) {
@@ -639,7 +717,7 @@ int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigne
     } else if (at->mount) {
         leave_node(at);
     }
-    free(at);
+    resolve_give(at);
     return error;
 }
 
@@ -696,6 +774,11 @@ int kernel_files_set_cwd(KernelFiles *files, const KernelMount *mount, KernelFsN
 int kernel_files_set_cwd_path(KernelFiles *files, KernelPath *path) {
     KernelDentry *dentry = path->dentry;
     int owned = path->node_owned && !dentry;
+    // The working directory itself (chdir(".")): the path borrows the node the working directory
+    // holds, which replacing the working directory would give back.
+    if (!path->node_owned && path->mount == files->cwd.mount && path->node.handle == files->cwd.node.handle &&
+        path->node.aux == files->cwd.node.aux)
+        return 0;
     path->node_owned = 0;
     path->dentry = NULL;
     int error = kernel_files_set_cwd(files, path->mount, path->node, owned);

@@ -2,13 +2,16 @@
 
 #include "host_file.h"
 #include "../../core/errno_map.h"
+#include "../../core/exec_record.h"
 #include "../../core/file_lock.h"
 #include "../../core/fs/kernfs.h"
+#include "../../core/fs/listing.h"
 #include "../../core/guest.h"
 #include "../../core/owner.h"
 #include "../../core/snapshot.h"
 #include "../../core/sys_signal.h"
 #include "../../core/task.h"
+#include "ipc.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -32,12 +35,17 @@ typedef struct {
     int fd;
     const void *owner;
     const KernelBlockHooks *block;
-    // A directory's listing, opened at the first getdents; positions are telldir cookies. An
-    // entry read but not yet returned (it did not fit) waits in `pending`.
-    DIR *listing;
+    // A directory's listing (core/fs/listing.h), from the first getdents on. Its positions are
+    // the host's: getdents64's d_off on Linux, telldir cookies elsewhere.
+    KernelListing listing;
+    int listing_started;
+#ifndef __linux__
+    // The host's stream of entries, and one read but not yet given out (it did not fit).
+    DIR *entries;
     struct dirent pending;
     long pending_next;
     int has_pending;
+#endif
     // Linux: which terminal it is (file_terminal), once looked at.
     int terminal_known, master;
     uint32_t terminal;
@@ -124,59 +132,95 @@ static int64_t file_pwrite(void *object, const void *buffer, size_t length, int6
     return result_of(pwrite(((HostFile *)object)->fd, buffer, length, (off_t)offset));
 }
 
-static int64_t file_lseek(void *object, int64_t offset, int whence) {
-    HostFile *file = object;
-    if (file->listing) {
-        // A directory: positions are those getdents gave out.
-        if (whence != SEEK_SET || offset < 0) return -LINUX_EINVAL;
-        file->has_pending = 0;
-        if (offset == 0) rewinddir(file->listing);
-        else seekdir(file->listing, (long)offset);
-        return offset;
-    }
-    if (whence > SEEK_END) return -LINUX_EINVAL; // SEEK_DATA and SEEK_HOLE
-    return result_of(lseek(file->fd, (off_t)offset, whence));
+// ---- Directories: the host's side of core/fs/listing.h ------------------------------------------
+
+#ifdef __linux__
+// getdents64 as it is: its records are Linux's, its d_off the file system's own cookies, which
+// lseek on the descriptor takes.
+static int64_t listing_read(void *object, void *buffer, size_t cap) {
+    return result_of(syscall(SYS_getdents64, ((HostFile *)object)->fd, buffer, cap));
 }
 
-static int64_t file_getdents(void *object, void *buffer, size_t capacity) {
+static int listing_seek(void *object, int64_t cookie) {
+    return lseek(((HostFile *)object)->fd, (off_t)cookie, SEEK_SET) < 0 ? (int)result_of(-1) : 0;
+}
+#else
+// readdir's entries, with the telldir cookie after each as d_off.
+static int64_t listing_read_entries(void *object, void *buffer, size_t cap) {
     HostFile *file = object;
-    if (!file->listing) {
-        struct stat status;
-        if (fstat(file->fd, &status)) return result_of(-1);
-        if (!S_ISDIR(status.st_mode)) return -LINUX_ENOTDIR;
+    if (!file->entries) {
         int copy = dup(file->fd);
         if (copy < 0) return result_of(-1);
-        file->listing = fdopendir(copy);
-        if (!file->listing) {
+        if (!(file->entries = fdopendir(copy))) {
             int error = errno;
             close(copy);
             return -linux_errno_from_posix(error);
         }
-        rewinddir(file->listing);
+        rewinddir(file->entries);
     }
     size_t used = 0;
     for (;;) {
         if (!file->has_pending) {
             errno = 0;
-            struct dirent *entry = readdir(file->listing);
+            struct dirent *entry = readdir(file->entries);
             if (!entry) {
                 if (errno) return used ? (int64_t)used : result_of(-1);
                 break;
             }
             file->pending = *entry;
-            file->pending_next = telldir(file->listing);
+            file->pending_next = telldir(file->entries);
             file->has_pending = 1;
         }
-        size_t size = kernel_dirent64((unsigned char *)buffer + used, capacity - used, (uint64_t)file->pending.d_ino,
+        size_t size = kernel_dirent64((unsigned char *)buffer + used, cap - used, (uint64_t)file->pending.d_ino,
                                       file->pending_next, file->pending.d_type, file->pending.d_name);
         if (!size) {
-            if (!used) return -LINUX_EINVAL; // the buffer cannot hold one record
+            if (!used) return -LINUX_EINVAL;
             break;
         }
         used += size;
         file->has_pending = 0;
     }
     return (int64_t)used;
+}
+
+static int listing_seek(void *object, int64_t cookie) {
+    HostFile *file = object;
+    file->has_pending = 0;
+    if (!file->entries) return 0; // the first read starts at the beginning
+    if (cookie == 0) rewinddir(file->entries);
+    else seekdir(file->entries, (long)cookie);
+    return 0;
+}
+#endif
+
+static const KernelListingSource listing_source = {
+#ifdef __linux__
+    .read = listing_read,
+#else
+    .read = listing_read_entries,
+#endif
+    .seek = listing_seek,
+};
+
+static int64_t file_lseek(void *object, int64_t offset, int whence) {
+    HostFile *file = object;
+    // A directory: positions are those getdents gave out.
+    if (file->listing_started) return kernel_listing_seek(&file->listing, &listing_source, file, offset, whence);
+    if (whence > SEEK_END) return -LINUX_EINVAL; // SEEK_DATA and SEEK_HOLE
+    int64_t result = result_of(lseek(file->fd, (off_t)offset, whence));
+#ifdef __linux__
+    // Where a listing that starts later starts: the host's position, which is its cookie.
+    if (result >= 0) file->listing.position = result;
+#endif
+    return result;
+}
+
+static int64_t file_getdents(void *object, void *buffer, size_t capacity) {
+    HostFile *file = object;
+    int64_t result = kernel_listing_read(&file->listing, &listing_source, file, buffer, capacity);
+    // Not a directory (ENOTDIR, EBADF): lseek stays the host's.
+    if (result >= 0 || result == -LINUX_EINVAL) file->listing_started = 1;
+    return result;
 }
 
 static int file_ftruncate(void *object, int64_t length) {
@@ -439,23 +483,34 @@ static ssize_t getxattr_at(int dir, const char *name, int nofollow, void *value,
 }
 #endif
 
-void host_owner_apply_at(int dir, const char *name, int nofollow, KernelStat *status) {
-    OwnerName file;
-    KernelOwner owner;
-    if (!keeps_owner((mode_t)status->mode)) return;
+// The owner record of the file named by `dir` and `name` (KernelOwnerReader): what the cache
+// in core/owner.h reads when it cannot answer from the change time.
+typedef struct {
+    int dir;
+    const char *name;
+    int nofollow;
+} OwnerAt;
+
+static int read_owner_at(void *context, KernelOwner *out) {
+    const OwnerAt *at = context;
 #if defined(__linux__) && defined(__x86_64__)
     if (!owner_unsupported()) {
         unsigned char bytes[KERNEL_OWNER_SIZE];
-        ssize_t size = getxattr_at(dir, name, nofollow, bytes, sizeof(bytes));
-        if (size >= 0) {
-            if (!kernel_owner_decode(bytes, (size_t)size, &owner)) kernel_owner_apply(status, &owner);
-            return;
-        }
-        if (errno != ENOSYS && errno != EACCES) return; // none, or none to be had
+        ssize_t size = getxattr_at(at->dir, at->name, at->nofollow, bytes, sizeof(bytes));
+        if (size >= 0) return kernel_owner_decode(bytes, (size_t)size, out) ? 0 : 1;
+        if (errno != ENOSYS && errno != EACCES) return no_attribute(errno) ? 0 : -linux_errno_from_posix(errno);
         // Otherwise (EACCES, which lends a permission, or no such call) the path way below.
     }
 #endif
-    if (!owner_name(dir, name, nofollow, &file) && read_owner(&file, &owner) > 0) kernel_owner_apply(status, &owner);
+    OwnerName file;
+    int error = owner_name(at->dir, at->name, at->nofollow, &file);
+    return error ? error : read_owner(&file, out);
+}
+
+void host_owner_apply_at(int dir, const char *name, int nofollow, KernelStat *status) {
+    if (!keeps_owner((mode_t)status->mode)) return;
+    OwnerAt at = {dir, name, nofollow};
+    kernel_owner_resolve(status, 1, read_owner_at, &at);
 }
 
 int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, uint32_t gid, uint32_t mode) {
@@ -472,6 +527,7 @@ int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, u
     OwnerName file;
     int error = owner_name(dir, name, nofollow, &file);
     if (!error) error = write_owner(&file, needed ? &owner : NULL);
+    kernel_owner_forget((uint64_t)status.st_dev, (uint64_t)status.st_ino);
     if (!error && (status.st_mode & 07777) != (mode & 07777) &&
         (itself ? fchmod(dir, (mode_t)(mode & 07777)) : fchmodat(dir, name, (mode_t)(mode & 07777), 0)))
         error = -linux_errno_from_posix(errno);
@@ -615,7 +671,10 @@ static int file_lock(void *object, int command, void *argument) {
 
 static void file_close(void *object) {
     HostFile *file = object;
-    if (file->listing) closedir(file->listing);
+    kernel_listing_release(&file->listing);
+#ifndef __linux__
+    if (file->entries) closedir(file->entries);
+#endif
     close(file->fd);
     free(file);
 }
@@ -817,6 +876,33 @@ const void *host_file_owner(const GuestFdResource *resource) {
 int host_file_fd(const GuestFdResource *resource) {
     return resource->ops == &host_file_ops ? ((const HostFile *)resource->metadata)->fd : -1;
 }
+
+static int handoff_put(const KernelFiles *files, const GuestFdResource *resource, int64_t *handle, SnapshotWriter *out) {
+    if (resource->ops != &host_file_ops) return 0;
+    const HostFile *file = resource->metadata;
+    const char *mount = "";
+    for (unsigned index = 0; file->owner && !*mount && index < files->mount_count; ++index)
+        if (files->mounts[index].fs == file->owner) mount = files->mounts[index].prefix;
+    if (file->owner && !*mount) return 0;
+    *handle = file->fd;
+    snapshot_put_string(out, mount);
+    return 1;
+}
+
+static int handoff_get(KernelFiles *files, int64_t handle, SnapshotReader *in, GuestFdResource *out) {
+    char prefix[sizeof(files->mounts[0].prefix)];
+    snapshot_get_string(in, prefix, sizeof(prefix));
+    const void *owner = NULL;
+    for (unsigned index = 0; *prefix && !owner && index < files->mount_count; ++index)
+        if (!strcmp(files->mounts[index].prefix, prefix)) owner = files->mounts[index].fs;
+    if (in->error || (*prefix && !owner)) {
+        close((int)handle);
+        return in->error ? in->error : -LINUX_ENOENT;
+    }
+    return host_file_open((int)handle, owner, files->block, out);
+}
+
+const KernelHandoffFiles host_file_handoff = {.put = handoff_put, .get = handoff_get, .handle_limit = IPC_FD_LIMIT - 1};
 
 int host_open_flags(uint64_t kflags) {
     if ((kflags & KOPEN_TMPFILE) == KOPEN_TMPFILE) return -1;

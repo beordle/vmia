@@ -1,0 +1,311 @@
+// The instance's objects (core/object.c) and the futexes of shared mappings (core/futex.c): object
+// identity and holds, the keys of futex words, and the shared table between real processes over
+// MAP_SHARED memory, woken through their doorbells (core/wake.h), with the word mapped at a
+// different address in each view.
+
+#include "check.h"
+#include "errno_map.h"
+#include "futex.h"
+#include "host_sync.h"
+#include "object.h"
+#include "process_table.h"
+#include "wake.h"
+
+#include <pthread.h>
+#include <stdatomic.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+enum { MS = 1000000, PAGE = 4096, PARENT = 1, SIGKILL_ = 9 }; // core/signal.h hides the host's <signal.h>
+
+typedef struct {
+    KernelPidTable records;
+    KernelWakeArea area;
+    KernelObjectTable objects;
+    KernelSharedFutexTable futexes;
+    _Atomic uint32_t ready;
+} Shared;
+
+static Shared *shared;
+// Two views of one page of a memory file, the "guest" shared mapping: a futex word is the same
+// futex at the same offset in either.
+static uint32_t *view_a, *view_b;
+static uint32_t private_words[16] __attribute__((aligned(PAGE)));
+
+// One process of the instance: its views, and its memory, which maps view_a or view_b (`view`)
+// as object `object`, and private_words privately.
+typedef struct {
+    KernelProcessTable table;
+    KernelWake wake;
+    KernelObjects objects;
+    KernelFutexShared futexes;
+    KernelFutexTable futex;
+    GuestRegion regions[2];
+    GuestMemory memory;
+} Process;
+
+static void process_open(Process *process, int32_t self, uint32_t *view, KernelObjectId object) {
+    kernel_ptable_attach(&process->table, &shared->records, NULL, NULL);
+    process->table.self = self;
+    kernel_wake_init(&process->wake, &shared->area, &process->table, kernel_wake_host(), NULL);
+    kernel_objects_attach(&process->objects, &shared->objects, &process->table);
+    kernel_futex_shared_attach(&process->futexes, &shared->futexes, &process->table, &process->wake);
+    kernel_futex_init(&process->futex);
+    kernel_futex_share(&process->futex, &process->futexes);
+    GuestRegion mine = {.start = {(uintptr_t)private_words}, .size = PAGE, .permissions = GUEST_READ | GUEST_WRITE};
+    GuestRegion theirs = {.start = {(uintptr_t)view}, .size = PAGE,
+                          .permissions = GUEST_READ | GUEST_WRITE | GUEST_SHARED, .object = object, .offset = 0};
+    // Sorted by address, as core/mm.c keeps them.
+    int first = (uintptr_t)private_words < (uintptr_t)view;
+    process->regions[0] = first ? mine : theirs;
+    process->regions[1] = first ? theirs : mine;
+    process->memory = (GuestMemory){.objects = &process->objects, .regions = process->regions, .region_count = 2,
+                                    .page_size = PAGE};
+}
+
+static void process_close(Process *process) { kernel_wake_destroy(&process->wake); }
+
+static int64_t futex_call(Process *process, uint32_t *word, int op, uint32_t value, uint64_t timeout,
+                          uint32_t *target, uint32_t value3) {
+    uint64_t args[6] = {(uintptr_t)word, (uint64_t)op, value, timeout, (uintptr_t)target, value3};
+    return kernel_futex_op_tid(&process->futex, &process->memory, args, NULL, 1);
+}
+
+static int64_t wait_on(Process *process, uint32_t *word, uint32_t value) {
+    return futex_call(process, word, KERNEL_FUTEX_WAIT, value, 0, NULL, 0);
+}
+
+static int64_t wake_on(Process *process, uint32_t *word, int count) {
+    return futex_call(process, word, KERNEL_FUTEX_WAKE, (uint32_t)count, 0, NULL, 0);
+}
+
+// Whether a waiter of process `pid` is queued in the shared table.
+static int queued(int32_t pid) {
+    for (int index = 0; index < KERNEL_SHARED_FUTEX_WAITERS; ++index) {
+        KernelSharedFutexWaiter *waiter = &shared->futexes.waiters[index];
+        if (atomic_load(&waiter->pid) == pid && atomic_load(&waiter->state) == 1) return 1;
+    }
+    return 0;
+}
+
+static void wait_until_queued(int32_t pid) {
+    for (int tries = 0; !queued(pid) && tries < 5000; ++tries) usleep(1000);
+    CHECK(queued(pid));
+    usleep(20000); // asleep: the wake must cross processes
+}
+
+static int child_status(pid_t child) {
+    int status;
+    return waitpid(child, &status, 0) == child && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+// ---- Objects ------------------------------------------------------------------------------------
+
+static void check_objects(void) {
+    Process process;
+    process_open(&process, PARENT, view_a, (KernelObjectId){0, 0});
+    KernelObjects *objects = &process.objects;
+    KernelObjectKey tmpfs = kernel_object_tmpfs_key(7), anonymous = {.kind = KERNEL_OBJECT_ANONYMOUS};
+    KernelObjectId a, b, c, d;
+    // A key names one object, which every process finds; anonymous memory is a new one each time.
+    CHECK_EQ(kernel_object_get(objects, &tmpfs, &a), 0);
+    CHECK_EQ(kernel_object_get(objects, &tmpfs, &b), 0);
+    CHECK(kernel_object_valid(a) && kernel_object_same(a, b));
+    CHECK_EQ(kernel_object_get(objects, &anonymous, &c), 0);
+    CHECK_EQ(kernel_object_get(objects, &anonymous, &d), 0);
+    CHECK(!kernel_object_same(c, d) && !kernel_object_same(a, c));
+    KernelObjectKey key;
+    CHECK_EQ(kernel_object_key(objects, a, &key), 0);
+    CHECK(key.kind == KERNEL_OBJECT_TMPFS_NODE && key.key[0] == 7);
+    // An object stays while a process holds it, and goes with its last hold; its number then
+    // names nothing, also once its record is used again.
+    CHECK_EQ(kernel_object_hold(objects, a, 2, 0), 0);
+    kernel_object_put(objects, a);
+    CHECK_EQ(kernel_object_key(objects, a, &key), 0);
+    kernel_objects_process_gone(objects, 2);
+    CHECK_EQ(kernel_object_key(objects, a, &key), -LINUX_ESTALE);
+    CHECK_EQ(kernel_object_hold(objects, a, 2, 0), -LINUX_ESTALE);
+    KernelObjectKey other = kernel_object_tmpfs_key(8);
+    KernelObjectId e;
+    CHECK_EQ(kernel_object_get(objects, &other, &e), 0);
+    CHECK(!kernel_object_same(a, e));
+    CHECK_EQ(kernel_object_key(objects, a, &key), -LINUX_ESTALE);
+    // The table is bounded: ENFILE past it, and a gone process's objects free their records.
+    KernelObjectId f;
+    int made = 0, error;
+    while (!(error = kernel_object_get(objects, &anonymous, &f))) ++made;
+    CHECK_EQ(error, -LINUX_ENFILE);
+    CHECK_EQ(made, KERNEL_OBJECTS - 1 - 3); // record 0, and c, d and e
+    kernel_objects_process_gone(objects, PARENT);
+    CHECK_EQ(kernel_object_get(objects, &anonymous, &f), 0);
+    kernel_objects_process_gone(objects, PARENT);
+
+    // A memory's objects: a fork child holds those it maps but in MADV_DONTFORK regions; a region
+    // list that goes lets go of them.
+    KernelObjectId kept, dropped;
+    CHECK_EQ(kernel_object_get(objects, &tmpfs, &kept), 0);
+    CHECK_EQ(kernel_object_get(objects, &anonymous, &dropped), 0);
+    GuestRegion regions[3] = {
+        {.start = {0x10000}, .size = PAGE, .permissions = GUEST_READ | GUEST_SHARED, .object = kept},
+        {.start = {0x20000}, .size = PAGE, .permissions = GUEST_READ | GUEST_SHARED | GUEST_DONTFORK, .object = dropped},
+        {.start = {0x30000}, .size = PAGE, .permissions = GUEST_READ | GUEST_SHARED, .object = kept, .offset = PAGE},
+    };
+    GuestMemory memory = {.objects = objects, .regions = regions, .region_count = 3, .page_size = PAGE};
+    CHECK_EQ(kernel_objects_fork(&memory, 9, 0), 0);
+    kernel_objects_forget(&memory);
+    CHECK_EQ(kernel_object_key(objects, kept, &key), 0);       // the child's
+    CHECK_EQ(kernel_object_key(objects, dropped, &key), -LINUX_ESTALE);
+    kernel_objects_process_gone(objects, 9);
+    CHECK_EQ(kernel_object_key(objects, kept, &key), -LINUX_ESTALE);
+    process_close(&process);
+}
+
+// ---- Keys ---------------------------------------------------------------------------------------
+
+static void check_keys(KernelObjectId object) {
+    Process process;
+    process_open(&process, PARENT, view_b, object);
+    uintptr_t word = (uintptr_t)&view_b[3];
+    KernelFutexKey key = kernel_futex_key(&process.memory, word, 0);
+    CHECK(kernel_futex_key_shared(key) && kernel_object_same(key.object, object));
+    CHECK_EQ(key.offset, 12);
+    // With FUTEX_PRIVATE_FLAG, in private memory, or without objects: the address.
+    key = kernel_futex_key(&process.memory, word, 1);
+    CHECK(!kernel_futex_key_shared(key) && key.offset == word);
+    key = kernel_futex_key(&process.memory, (uintptr_t)&private_words[1], 0);
+    CHECK(!kernel_futex_key_shared(key) && key.offset == (uintptr_t)&private_words[1]);
+    process.memory.objects = NULL;
+    key = kernel_futex_key(&process.memory, word, 0);
+    CHECK(!kernel_futex_key_shared(key) && key.offset == word);
+    process_close(&process);
+}
+
+// ---- Two processes ------------------------------------------------------------------------------
+
+// The child's part, as guest process `pid` over view_a: what it waits for. Exits 0 when it was
+// woken as expected.
+static void child_waits(int32_t pid, KernelObjectId object, uint32_t *word, uint32_t value) {
+    Process process;
+    process_open(&process, pid, view_a, object);
+    kernel_ptable_set_host(&process.table, pid, getpid(), 0);
+    atomic_store(&shared->ready, 1);
+    int64_t result;
+    // As libc does: a return without the word's change is spurious.
+    while ((result = wait_on(&process, word, 0)) == 0 && __atomic_load_n(word, __ATOMIC_SEQ_CST) != value) {}
+    _exit(result == 0 ? 0 : 1);
+}
+
+static pid_t start_child(int32_t pid, KernelObjectId object, uint32_t *word, uint32_t value) {
+    atomic_store(&shared->ready, 0);
+    pid_t child = fork();
+    if (!child) child_waits(pid, object, word, value);
+    for (int tries = 0; !atomic_load(&shared->ready) && tries < 5000; ++tries) usleep(1000);
+    return child;
+}
+
+static void *private_waiter(void *argument) {
+    Process *process = argument;
+    return (void *)(intptr_t)wait_on(process, &private_words[0], 0);
+}
+
+static void check_processes(KernelObjectId object) {
+    memset(&shared->futexes, 0, sizeof(shared->futexes));
+    memset(&shared->area, 0, sizeof(shared->area));
+    kernel_ptable_format(&shared->records);
+    Process parent;
+    process_open(&parent, PARENT, view_b, object);
+    CHECK_EQ(kernel_ptable_add_process(&parent.table, 0, 0, 17, getpid(), 0, "parent"), PARENT);
+    for (int child = 2; child <= 4; ++child)
+        CHECK_EQ(kernel_ptable_add_process(&parent.table, 0, PARENT, 17, 0, 0, "child"), child);
+
+    // A wake in one process reaches a waiter in another, by object and offset: the child waits
+    // at view_a, the parent wakes at view_b.
+    memset(view_b, 0, PAGE);
+    pid_t child = start_child(2, object, &view_a[0], 1);
+    wait_until_queued(2);
+    __atomic_store_n(&view_b[0], 1, __ATOMIC_SEQ_CST);
+    CHECK_EQ(wake_on(&parent, &view_b[0], 1), 1);
+    CHECK_EQ(child_status(child), 0);
+    CHECK(!queued(2));
+
+    // FUTEX_CMP_REQUEUE between two shared keys moves the waiter, which the target's wake finds.
+    child = start_child(2, object, &view_a[1], 0);
+    wait_until_queued(2);
+    CHECK_EQ(futex_call(&parent, &view_b[1], KERNEL_FUTEX_CMP_REQUEUE, 0, 1, &view_b[2], 1), -LINUX_EAGAIN);
+    CHECK_EQ(futex_call(&parent, &view_b[1], KERNEL_FUTEX_CMP_REQUEUE, 0, 1, &view_b[2], 0), 1);
+    CHECK_EQ(wake_on(&parent, &view_b[1], 1), 0);
+    CHECK_EQ(wake_on(&parent, &view_b[2], 1), 1);
+    CHECK_EQ(child_status(child), 0);
+
+    // FUTEX_WAKE_OP: the operation on the second word, then each key's wake.
+    child = start_child(2, object, &view_a[3], 1);
+    wait_until_queued(2);
+    uint32_t op = (1u << 28) | (1u << 12); // FUTEX_OP_ADD 1; FUTEX_OP_CMP_EQ 0
+    CHECK_EQ(futex_call(&parent, &view_b[4], KERNEL_FUTEX_WAKE_OP, 1, 1, &view_b[3], op), 1);
+    CHECK_EQ(view_b[3], 1);
+    CHECK_EQ(child_status(child), 0);
+
+    // A requeue from a private key to a shared one wakes the waiter it would have moved.
+    pthread_t thread;
+    private_words[0] = 0;
+    pthread_create(&thread, NULL, private_waiter, &parent);
+    while (!kernel_futex_has_waiter_in_range(&parent.futex, (uintptr_t)&private_words[0], 4)) usleep(1000);
+    CHECK_EQ(futex_call(&parent, &private_words[0], KERNEL_FUTEX_CMP_REQUEUE, 0, 1, &view_b[5], 0), 1);
+    void *result;
+    pthread_join(thread, &result);
+    CHECK_EQ((intptr_t)result, 0);
+
+    // A timed wait on a shared key times out, and leaves its record free.
+    int64_t timeout[2] = {0, 20 * MS};
+    memcpy(&private_words[8], timeout, sizeof(timeout));
+    CHECK_EQ(futex_call(&parent, &view_b[6], KERNEL_FUTEX_WAIT, 0, (uintptr_t)&private_words[8], NULL, 0),
+             -LINUX_ETIMEDOUT);
+    CHECK(!queued(PARENT));
+
+    // A process that dies waiting: its records go free once it is gone, and a wake finds nobody.
+    child = start_child(3, object, &view_a[7], 1);
+    wait_until_queued(3);
+    syscall(SYS_kill, child, SIGKILL_);
+    CHECK_EQ(child_status(child), -1);
+    kernel_futex_shared_process_gone(&parent.futexes, 3);
+    int left = 0;
+    for (int index = 0; index < KERNEL_SHARED_FUTEX_WAITERS; ++index)
+        left += atomic_load(&shared->futexes.waiters[index].pid) == 3;
+    CHECK_EQ(left, 0);
+    CHECK_EQ(wake_on(&parent, &view_b[7], 1), 0);
+
+    // Without a free record a waiter returns as if woken within a millisecond or so; the caller
+    // looks at its word and waits again.
+    for (int index = 0; index < KERNEL_SHARED_FUTEX_WAITERS; ++index) atomic_store(&shared->futexes.waiters[index].pid, 4);
+    int64_t started = kernel_clock_monotonic_ns();
+    CHECK_EQ(wait_on(&parent, &view_b[8], 0), 0);
+    CHECK(kernel_clock_monotonic_ns() - started < 500 * MS);
+    kernel_futex_shared_process_gone(&parent.futexes, 4);
+    CHECK_EQ(atomic_load(&shared->futexes.waiters[0].pid), 0);
+    process_close(&parent);
+}
+
+int main(void) {
+    shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    int fd = memfd_create("shared-futex", 0);
+    if (shared == MAP_FAILED || fd < 0 || ftruncate(fd, PAGE)) return 1;
+    view_a = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    view_b = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (view_a == MAP_FAILED || view_b == MAP_FAILED) return 1;
+    memset(shared, 0, sizeof(*shared));
+    kernel_ptable_format(&shared->records);
+    kernel_object_table_format(&shared->objects);
+    check_objects();
+    Process process;
+    process_open(&process, PARENT, view_b, (KernelObjectId){0, 0});
+    KernelObjectKey key = kernel_object_tmpfs_key(42);
+    KernelObjectId object;
+    CHECK_EQ(kernel_object_get(&process.objects, &key, &object), 0);
+    process_close(&process);
+    check_keys(object);
+    check_processes(object);
+    return check_result();
+}

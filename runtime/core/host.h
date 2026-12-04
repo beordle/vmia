@@ -13,6 +13,7 @@
 struct KernelProcess;
 struct KernelTask;
 struct GuestFdResource;
+struct KernelHandoff;
 
 typedef struct HostThread {
     // Sleeps until process->signal_events is no longer `seen` (a signal was posted to the
@@ -78,6 +79,12 @@ typedef struct HostProc {
     // workers as a signal the receiver catches (HostProc.send_signal), and SIGCONT is caught
     // whatever the guest's disposition (HostProc.route_signal is told to catch it).
     void (*job_stopped)(int signal);
+    // Optional. Starts a clean worker of the instance, one that has run no guest code, as guest
+    // process `pid`, which the vfork child `task` runs is: it runs the program of exec record
+    // `record` (core/exec_record.h), with the record's handles. Called with the locks of
+    // KSYS_LOCK_ALL held. Returns the new worker's host identity, which the process table has for
+    // `pid` by then, or a negative errno.
+    int64_t (*start_exec)(struct KernelTask *task, int32_t pid, const struct KernelHandoff *record);
 } HostProc;
 
 // Signal-driven I/O (core/fasync.h).

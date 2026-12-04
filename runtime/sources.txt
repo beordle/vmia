@@ -3,18 +3,34 @@
 #
 # A line "include DIR" adds DIR to the include path of every build that uses
 # the section. Host sections use it to select host_sync_host.h (core/host_sync.h).
+#
+# A line "target NAME: SECTION..." names what one program (or one set of tests) builds: build
+# scripts ask for targets (runtime_target_sources), and say how to compile, the manifest what.
+
+target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 shadow-x86_64 linux-x86_64
+target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-x86_64 windows-common windows-x64
+target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 shadow-aarch64 windows-common windows-arm64
+target darwin-worker: core abi core-macos host-darwin abi-aarch64 arch-aarch64 shadow-aarch64 macos-worker
+target darwin-launcher: core abi host-darwin macos-launcher
+target darwin-cli: macos-cli
+
+# Tests: tests/linux (the instance broker, the system call filter), tests/windows (the Windows host
+# layer), tests/arch (each translator with the CPU model it shows the guest).
+target linux-host-tests: core abi host-linux host-linux-services abi-x86_64
+target win32-host-tests: core abi host-win32 host-win32-services abi-x86_64
+target arch-x86_64-tests: arch-x86_64 abi test-support
+target arch-aarch64-tests: arch-aarch64 abi test-support
 
 [core]
 core/elf.c
 core/guest_memory.c
 core/exec_hooks.c
-core/linux.c
+core/syscall.c
+core/trace.c
+core/sys_misc.c
 core/clock.c
 core/snapshot.c
 core/snapshot_process_table.c
-abi/cpu_model.c
-abi/isa_policy.c
-abi/signal_layout.c
 core/kernel_lock.c
 core/syscall_table.c
 core/vdso.c
@@ -24,20 +40,24 @@ core/wake.c
 core/pipe.c
 core/epoll.c
 core/mm.c
+core/object.c
 core/signal.c
 core/signalfd.c
 core/vfork.c
+core/exec_record.c
 core/program.c
 core/fs/filemount.c
 core/namecodec.c
 core/sha256.c
-core/vfs.c
+core/fs/builtin.c
 core/fs/kernfs.c
+core/fs/listing.c
 core/fs/procfs.c
 core/fs/devfs.c
 core/fs/sysfs.c
 core/fs/tmpfs.c
 core/fs/imagefs.c
+core/fs/indexfs.c
 core/fs/fuse/conn.c
 core/fs/fuse/dev.c
 core/fs/fuse/fusefs.c
@@ -76,11 +96,23 @@ core/net/dns.c
 core/instance_local.c
 core/broker.c
 
+# The guest ABI's architecture-independent part (abi/), the same layer as core/: every target with
+# core has it.
+[abi]
+abi/cpu_model.c
+abi/isa_policy.c
+abi/signal_layout.c
+
+# What tests need beyond the sections they test.
+[test-support]
+core/sha256.c
+
 # Core files that only the macOS worker builds today.
 [core-macos]
 core/sysvipc.c
 
-# Exactly one host section goes into every build that compiles core/.
+# Exactly one host section goes into every build that compiles core/: the host's primitives for
+# core/.
 [host-darwin]
 include host/posix
 host/darwin/host_sync.c
@@ -100,6 +132,27 @@ host/posix/ipc.c
 include host/win32
 host/win32/host_sync.c
 host/win32/host_memory.c
+
+# A host's services that need no engine, which its tests (tests/linux, tests/windows) build with
+# core/ alone: the instance broker, host processes, files, pipes, threads and signals.
+[host-linux-services]
+host/linux/broker.c
+host/linux/host_process.c
+host/linux/syscall_filter.c
+host/linux/zygote.c
+
+[host-win32-services]
+host/win32/nt.c
+host/win32/host_file.c
+host/win32/file_locks.c
+host/win32/dir_fs.c
+host/win32/host_pipe.c
+host/win32/threads.c
+host/win32/signals.c
+host/win32/children.c
+host/win32/wake.c
+host/win32/broker.c
+host/win32/worker_options.c
 
 [arch-aarch64]
 arch/aarch64/shadow_emit.c
@@ -122,34 +175,34 @@ arch/x86_64/insn_isa.c
 arch/x86_64/decode.c
 
 [macos-worker]
-macos/worker.c
-macos/darwin_guest.c
-macos/darwin_file.c
-macos/proxy_fs.c
-macos/fd_events.c
-macos/unix_message.c
-macos/guest_futex.c
-macos/fixed_native.c
-macos/rootfs.c
-macos/rootfs_ipc.c
-macos/local_namespace.c
+worker/darwin_aarch64.c
+host/darwin/darwin_guest.c
+host/darwin/darwin_file.c
+host/darwin/proxy_fs.c
+host/darwin/fd_events.c
+host/darwin/unix_message.c
+host/darwin/guest_futex.c
+host/darwin/fixed_native.c
+host/darwin/rootfs.c
+host/darwin/rootfs_ipc.c
+host/darwin/local_namespace.c
 host/posix/ipc.c
-macos/instance_jobs.c
-macos/tty_mode.c
+host/darwin/instance_jobs.c
+host/darwin/tty_mode.c
 host/posix/host_file.c
 host/posix/dir_fs.c
 
-# The launcher holds the guest's host directories as DirFs (macos/rootfs.h), and is built with the
+# The launcher holds the guest's host directories as DirFs (host/darwin/rootfs.h), and is built with the
 # core section for them.
 [macos-launcher]
-macos/launcher.c
-macos/instance.c
-macos/process.c
-macos/rootfs.c
-macos/rootfs_ipc.c
-macos/local_namespace.c
-macos/instance_jobs.c
-macos/tty_mode.c
+host/darwin/launcher.c
+host/darwin/instance.c
+host/darwin/process.c
+host/darwin/rootfs.c
+host/darwin/rootfs_ipc.c
+host/darwin/local_namespace.c
+host/darwin/instance_jobs.c
+host/darwin/tty_mode.c
 host/posix/ipc.c
 host/posix/host_file.c
 host/posix/dir_fs.c
@@ -163,33 +216,22 @@ cli/gui.c
 display/wayland.c
 display/display_cocoa.m
 
-# Both Windows workers: the launcher (windows/worker.h, which a worker build's own windows_run_worker
-# and windows_run_fork serve), the mounts and program images, and the Windows host layer.
+# Both Windows workers: the launcher (host/win32/worker.h, which a worker build's own windows_run_worker
+# and windows_run_fork serve), the mounts and program images, memory, fork and snapshots.
 [windows-common]
-windows/launcher.c
-windows/broker.c
-windows/worker_options.c
-windows/mounts.c
-windows/image.c
-windows/win_hal.c
-windows/signals.c
-windows/threads.c
-windows/children.c
-windows/wake.c
-windows/fork.c
-windows/nt.c
-windows/host_file.c
-windows/file_locks.c
-windows/dir_fs.c
-windows/memory.c
-windows/fd_events.c
-windows/host_pipe.c
-windows/control.c
-windows/snapshot.c
+host/win32/launcher.c
+host/win32/mounts.c
+host/win32/image.c
+host/win32/win_hal.c
+host/win32/fork.c
+host/win32/memory.c
+host/win32/fd_events.c
+host/win32/control.c
+host/win32/snapshot.c
 
-# x86-64 worker on the x86-64 shadow engine (windows/build_x86_64.sh).
+# x86-64 worker on the x86-64 shadow engine (tools/build_windows.sh).
 [windows-x64]
-windows/worker.c
+worker/win32_x86_64.c
 
 # The x86-64 shadow engine's host-independent part (Windows x64 worker, Linux worker).
 [shadow-x86_64]
@@ -197,18 +239,20 @@ engine/shadow/x86_64.c
 engine/shadow/x86_64_system.c
 engine/shadow/x86_64_config.c
 
-# AArch64 worker on the AArch64 shadow engine (windows/build_aarch64.sh).
-[windows-arm64]
-windows/aarch64_worker.c
+# The AArch64 shadow engine's host-independent part (the macOS and Windows ARM64 workers).
+[shadow-aarch64]
+engine/shadow/aarch64.c
 
-# Linux x86-64 worker on the x86-64 shadow engine (linux/build.sh), built together with
-# arch-x86_64 and shadow-x86_64.
+# AArch64 worker on the AArch64 shadow engine (tools/build_windows.sh --arch aarch64).
+[windows-arm64]
+worker/win32_aarch64.c
+
+# Linux x86-64 worker on the x86-64 shadow engine (tools/build_linux.sh), built together with
+# arch-x86_64 and shadow-x86_64: the worker and the host parts only it uses.
 [linux-x86_64]
-linux/worker.c
-linux/broker.c
-linux/host_process.c
-linux/memory.c
-linux/program.c
-linux/thread.c
-linux/shadow.c
-linux/syscall_filter.c
+worker/linux_x86_64.c
+host/linux/memory.c
+host/linux/program.c
+host/linux/thread.c
+host/linux/signals.c
+host/linux/shadow_x86_64.c

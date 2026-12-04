@@ -1,4 +1,4 @@
-// The Linux worker's system call filter (runtime/linux/syscall_filter.h) in a host process: after
+// The Linux worker's system call filter (runtime/host/linux/syscall_filter.h) in a host process: after
 // linux_syscall_filter_install, a 32-bit system call (int 0x80) or an x32 one ends the process with
 // SIGSYS, on the thread that installed it and on one that was already running, while x86-64
 // system calls go on. With ELFRUN_UNSAFE_NO_SECCOMP=1 nothing is filtered.
@@ -6,7 +6,7 @@
 //   syscall_filter          prints PASSED
 //   syscall_filter unsafe   checks that ELFRUN_UNSAFE_NO_SECCOMP=1 leaves the filter out; prints PASSED
 
-#include "linux/syscall_filter.h"
+#include "host/linux/syscall_filter.h"
 
 #include <pthread.h>
 #include <signal.h>

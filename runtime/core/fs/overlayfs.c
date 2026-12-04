@@ -22,6 +22,7 @@
 
 #include "overlayfs.h"
 #include "kernfs.h"
+#include "listing.h"
 #include "../abi_wire.h"
 #include "../dcache.h"
 #include "../errno_map.h"
@@ -40,7 +41,6 @@ enum {
     MODE_CHARACTER = 0020000,
     OVERLAY_MAGIC = 0x794c7630, // OVERLAYFS_SUPER_MAGIC
     COPY_CHUNK = 64 * 1024,
-    LISTING_CHUNK = 8192,
     // In OverlayNode.merge, beside the layers: a layer below its top one has its name too.
     MERGE_BELOW = 1u << 31,
 };
@@ -608,37 +608,21 @@ static int listing_add(Listing *listing, const char *name, uint64_t ino, uint8_t
     return 0;
 }
 
+typedef struct {
+    Listing *listing;
+    unsigned layer;
+} LayerListing;
+
+static int add_layer_name(void *context, const char *name, uint64_t ino, uint8_t type) {
+    LayerListing *at = context;
+    return listing_add(at->listing, name, ino, type, at->layer, 0);
+}
+
 // Every name in directory `dir` of `layer`, raw: reserved names too, and no "." or "..".
 static int read_layer(const KernelOverlayFs *fs, unsigned layer, KernelFsNode dir, Listing *out) {
-    KernelOpened opened;
-    int error = open_in(fs, layer, dir, "", KOPEN_RDONLY | KOPEN_DIRECTORY, 0, &opened);
-    if (error) return error;
-    const GuestFdResource *resource = kernel_opened_resource(&opened);
-    unsigned char *buffer = malloc(LISTING_CHUNK);
-    if (!buffer) error = -LINUX_ENOMEM;
-    else if (!resource->ops || !resource->ops->getdents) error = -LINUX_ENOTDIR;
-    while (!error) {
-        int64_t length = resource->ops->getdents(resource->metadata, buffer, LISTING_CHUNK);
-        if (length <= 0) {
-            error = (int)length;
-            break;
-        }
-        for (int64_t offset = 0; !error && offset < length;) {
-            const unsigned char *record = buffer + offset;
-            uint64_t ino;
-            uint16_t size;
-            memcpy(&ino, record, sizeof(ino));
-            memcpy(&size, record + 16, sizeof(size));
-            const char *name = (const char *)record + 19;
-            offset += size;
-            if (!size) error = -LINUX_EIO;
-            else if (strcmp(name, ".") && strcmp(name, ".."))
-                error = listing_add(out, name, ino, record[18], layer, 0);
-        }
-    }
-    free(buffer);
-    kernel_opened_release(&opened);
-    return error;
+    const KernelFsLayer *at = layer_of(fs, layer);
+    LayerListing context = {out, layer};
+    return kernel_fs_list(at->ops, at->fs, dir, add_layer_name, &context);
 }
 
 static int by_name_then_layer(const void *left, const void *right) {
@@ -764,11 +748,18 @@ static int copy_data(const KernelOverlayFs *fs, unsigned layer, KernelFsNode fro
 }
 
 // Gives `name` of upper directory `dir` the owner, mode and times of `status`. An upper layer that
-// cannot record an owner leaves the copy the standard user's (refactor/15-credentials.md).
+// cannot record an owner leaves the copy the standard user's (refactor/15-credentials.md), and one
+// that cannot keep the set-id and sticky bits (a Windows directory without extended attributes,
+// as under wine: EPERM) the copy's permission bits without them: /var/tmp's 01777 must not make
+// the first file made in it fail.
 static int copy_attributes(const KernelOverlayFs *fs, KernelFsNode dir, const char *name, const KernelStat *status) {
     const KernelFsLayer *at = upper(fs);
     int error = 0;
-    if (!is_type(status, MODE_LINK) && at->ops->chmod) error = at->ops->chmod(at->fs, dir, name, status->mode & 07777, 1);
+    if (!is_type(status, MODE_LINK) && at->ops->chmod) {
+        error = at->ops->chmod(at->fs, dir, name, status->mode & 07777, 1);
+        if (error == -LINUX_EPERM && (status->mode & 07000))
+            error = at->ops->chmod(at->fs, dir, name, status->mode & 0777, 1);
+    }
     KernelStat copy;
     if (!error && at->ops->chown && !at->ops->stat(at->fs, dir, name, 1, &copy) &&
         (copy.uid != status->uid || copy.gid != status->gid || (copy.mode & 07777) != (status->mode & 07777)))

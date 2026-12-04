@@ -6,7 +6,7 @@
 #   sh tests/net/run.sh linux WORKER OUT_DIR       the Linux worker, configured by ELFRUN_EGRESS
 #   sh tests/net/run.sh wine WORKER_EXE OUT_DIR    the Windows x64 worker under wine, by --egress
 #
-# For wine, WORKER_EXE is the engine-test build (windows/build_x86_64.sh --engine-test),
+# For wine, WORKER_EXE is the engine-test build (tools/build_windows.sh --engine-test),
 # which runs the guest without an AppContainer: wine has none. Needs python3, and zig (ZIG,
 # default: zig on PATH) for the guest program. Prints a line for each case; exits 0 when all pass.
 set -eu

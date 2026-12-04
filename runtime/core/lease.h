@@ -67,7 +67,8 @@ typedef struct {
     KernelLeaseRecord records[KERNEL_LEASES];
 } KernelLeaseTable;
 
-// Formats fresh memory as an empty table.
+// Formats zeroed memory as an empty table: writes its break time only (core/instance.h, "Zeroed
+// is empty").
 void kernel_lease_format(KernelLeaseTable *table);
 
 // F_SETLEASE and F_GETLEASE on descriptor `fd`: what fcntl returns.

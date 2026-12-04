@@ -28,7 +28,7 @@ QEMU_NO_EXEC = 'n/a: QEMU user mode does not follow execve (the new program woul
 @dataclass
 class Case:
     name: str
-    root: str               # 'bench', 'alpine', 'host' or 'overlay'
+    root: str               # 'bench', 'alpine', 'host', 'overlay' or 'image'
     argv: list
     timing: str
     unit: str
@@ -80,8 +80,8 @@ CASES = [
     micro('sys.futex', pin='pair', wine=True),
     # Processes
     micro('proc.fork-exit-wait', wine=True),
-    micro('proc.fork-exec', na={'qemu': QEMU_NO_EXEC}),
-    micro('proc.posix-spawn', na={'qemu': QEMU_NO_EXEC}),
+    micro('proc.fork-exec', na={'qemu': QEMU_NO_EXEC}, wine=True),
+    micro('proc.posix-spawn', na={'qemu': QEMU_NO_EXEC}, wine=True),
     micro('proc.thread', pin='pair'),
     # Memory
     micro('mem.mmap-munmap'),
@@ -102,9 +102,14 @@ CASES = [
     micro('io.read', throughput=True),
     micro('io.small-files', unit='ns/file'),
     micro('io.walk', unit='ns/entry'),
+    # Four threads walk the same tree at once: whether the lookups of one process serialize.
+    micro('io.walk-mt', unit='ns/entry', pin='all'),
     # The same walk with an overlay as the root: path resolution through its layers.
     Case('io.walk-overlay', 'overlay', [f'{RUN}/micro', '-b', '{budget}', '-d', WORK, '-x', f'{RUN}/hello', 'io.walk'],
          'self', 'ns/entry', key='io.walk'),
+    # The same walk of a tree that is part of an immutable root: its names and stats from memory.
+    Case('io.walk-image', 'image', [f'{RUN}/micro', '-b', '{budget}', '-d', WORK, '-x', f'{RUN}/hello', 'io.walk-image'],
+         'self', 'ns/entry', key='io.walk-image'),
     # Network
     micro('net.tcp-connect', pin='pair'),
     micro('net.tcp-latency', pin='pair'),

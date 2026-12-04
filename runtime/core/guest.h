@@ -12,20 +12,28 @@ enum { GUEST_EXEC = 1, GUEST_WRITE = 2, GUEST_READ = 4 };
 // GUEST_SHARED: a shared mapping (MAP_SHARED), which takes the whole granules it touches (core/mm.h).
 // GUEST_LOCKED: a locked mapping (MAP_LOCKED, Linux's VM_LOCKED), which msync(MS_INVALIDATE) and
 // madvise(MADV_DONTNEED) refuse.
-enum { GUEST_ANONYMOUS = 8, GUEST_WIPEONFORK = 32, GUEST_SHARED = 64, GUEST_LOCKED = 128 };
+// GUEST_WIPEONFORK, GUEST_DONTFORK: madvise(MADV_WIPEONFORK) memory, which a fork child has zeroed,
+// and madvise(MADV_DONTFORK) memory, which it does not have (core/mm.h, mm_advise).
+enum { GUEST_ANONYMOUS = 8, GUEST_DONTFORK = 16, GUEST_WIPEONFORK = 32, GUEST_SHARED = 64, GUEST_LOCKED = 128 };
 
 typedef struct {
     GuestAddress start;
     uint64_t size;
     unsigned permissions;
-    // A shared mapping of a file whose bytes are a memory object (KernelFileOps.memory_object, a
-    // tmpfs file): the file's identity, and the offset in it of `start`, which a snapshot records.
-    // 0 for every other mapping.
-    uint64_t object;
+    // A shared mapping (GUEST_SHARED) of an object of the instance (core/object.h): shared
+    // anonymous memory, a tmpfs file, a host file; and the offset in it of `start`. What a shared
+    // futex's key is (core/futex.h), and what a snapshot records of a tmpfs file's mapping. None,
+    // and 0, for every other mapping, and where the memory has no objects (GuestMemory.objects).
+    KernelObjectId object;
     uint64_t offset;
 } GuestRegion;
 
+struct KernelObjects;
+
 typedef struct {
+    // The instance's objects (core/object.h), which the shared mappings of this memory hold; NULL
+    // where the instance keeps none: its mappings then name no object.
+    struct KernelObjects *objects;
     GuestRegion *regions;
     size_t region_count;
     GuestRegion stack;
@@ -196,6 +204,9 @@ void kernel_comm_set(const char *name);
 uint32_t guest_effective_uid(void);
 uint32_t guest_effective_gid(void);
 const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *category);
+// Traces `call` and its result `res` when ELFRUN_TRACE asks for its category (core/trace.c), and
+// returns `res`.
+GuestSyscallResult linux_trace_syscall(GuestMachine machine, const GuestSyscall *call, GuestSyscallResult res);
 // A system call of `task`, in its process's memory. It returns holding the locks of the call's
 // class (core/kernel_lock.h, core/syscall_table.h); the host ends the call (kernel_syscall_exit)
 // and lets go of them with kernel_lock_release, also when the call ended the thread or process.

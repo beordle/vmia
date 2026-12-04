@@ -86,7 +86,7 @@ static KernelImageFs fs;
 static const KernelFsNode root = {0};
 
 static int stat_of(const char *path, int nofollow, KernelStat *out) {
-    return kernel_imagefs_ops.stat(&fs, root, path, nofollow, out);
+    return kernel_indexfs_ops.stat(&fs, root, path, nofollow, out);
 }
 
 static uint64_t ino_of(const char *path) {
@@ -96,7 +96,7 @@ static uint64_t ino_of(const char *path) {
 
 static int open_at(KernelFsNode dir, const char *path, uint64_t kflags, KernelOpened *out) {
     *out = (KernelOpened){0};
-    return kernel_imagefs_ops.open(&fs, dir, path, kflags, 0, out);
+    return kernel_indexfs_ops.open(&fs, dir, path, kflags, 0, out);
 }
 
 static int open_errno(const char *path, uint64_t kflags) {
@@ -177,10 +177,10 @@ static void test_lookup(void) {
     CHECK_EQ(stat_of("etc/passwd/x", 0, &status), -LINUX_ENOTDIR);
 
     KernelStatfs info;
-    CHECK_EQ(kernel_imagefs_ops.statfs(&fs, root, "etc", &info), 0);
+    CHECK_EQ(kernel_indexfs_ops.statfs(&fs, root, "etc", &info), 0);
     CHECK_EQ(info.f_type, 0x73717368);
     CHECK_EQ(info.f_flags & 1, 1);
-    CHECK_EQ(kernel_imagefs_ops.statfs(&fs, root, "nope", &info), -LINUX_ENOENT);
+    CHECK_EQ(kernel_indexfs_ops.statfs(&fs, root, "nope", &info), -LINUX_ENOENT);
 }
 
 static void test_links(void) {
@@ -208,12 +208,12 @@ static void test_links(void) {
     CHECK_EQ(stat_of("etc/notdir", 0, &status), -LINUX_ENOTDIR);
 
     char target[64];
-    CHECK_EQ(kernel_imagefs_ops.readlink(&fs, root, "etc/abs", target, sizeof(target)), 12);
+    CHECK_EQ(kernel_indexfs_ops.readlink(&fs, root, "etc/abs", target, sizeof(target)), 12);
     CHECK(!memcmp(target, "/bin/busybox", 12));
-    CHECK_EQ(kernel_imagefs_ops.readlink(&fs, root, "etc/up/sh", target, 3), 3);
+    CHECK_EQ(kernel_indexfs_ops.readlink(&fs, root, "etc/up/sh", target, 3), 3);
     CHECK(!memcmp(target, "bus", 3));
-    CHECK_EQ(kernel_imagefs_ops.readlink(&fs, root, "bin/busybox", target, sizeof(target)), -LINUX_EINVAL);
-    CHECK_EQ(kernel_imagefs_ops.readlink(&fs, root, "nope", target, sizeof(target)), -LINUX_ENOENT);
+    CHECK_EQ(kernel_indexfs_ops.readlink(&fs, root, "bin/busybox", target, sizeof(target)), -LINUX_EINVAL);
+    CHECK_EQ(kernel_indexfs_ops.readlink(&fs, root, "nope", target, sizeof(target)), -LINUX_ENOENT);
 }
 
 static void test_listing(void) {
@@ -274,7 +274,7 @@ static void test_files(void) {
     CHECK_EQ(ops->lseek(file, 0, 7), -LINUX_EINVAL);
     CHECK_EQ(ops->lseek(file, 100, 0), 100); // past the end reads nothing
     CHECK_EQ(ops->read(file, buffer, sizeof(buffer), 0), 0);
-    CHECK_EQ(ops->getdents(file, buffer, sizeof(buffer)), -LINUX_ENOTDIR);
+    CHECK(!ops->getdents); // core/ answers ENOTDIR
     KernelStat status;
     CHECK_EQ(ops->stat(file, &status), 0);
     CHECK_EQ(status.ino, ino_of("bin/busybox"));
@@ -310,44 +310,44 @@ static void test_open_flags(void) {
     CHECK_EQ(open_errno("etc/loop1", 0), -LINUX_ELOOP);
     CHECK_EQ(open_errno("etc/dangling", 0), -LINUX_ENOENT);
     // Nothing else of a file system that cannot change.
-    CHECK(!kernel_imagefs_ops.mkdir && !kernel_imagefs_ops.unlink && !kernel_imagefs_ops.symlink);
+    CHECK(!kernel_indexfs_ops.mkdir && !kernel_indexfs_ops.unlink && !kernel_indexfs_ops.symlink);
 }
 
 static void test_nodes(void) {
     KernelOpened opened;
     KernelFsNode usr, share;
     CHECK_EQ(open_at(root, "usr", KOPEN_PATH | KOPEN_DIRECTORY, &opened), 0);
-    CHECK_EQ(kernel_imagefs_ops.node_of(&fs, &opened.resource, &usr), 0);
+    CHECK_EQ(kernel_indexfs_ops.node_of(&fs, &opened.resource, &usr), 0);
     kernel_opened_release(&opened);
     char path[64];
-    CHECK_EQ(kernel_imagefs_ops.describe(&fs, usr, path, sizeof(path)), 0);
+    CHECK_EQ(kernel_indexfs_ops.describe(&fs, usr, path, sizeof(path)), 0);
     CHECK(!strcmp(path, "/usr"));
-    CHECK_EQ(kernel_imagefs_ops.describe(&fs, root, path, sizeof(path)), 0);
+    CHECK_EQ(kernel_indexfs_ops.describe(&fs, root, path, sizeof(path)), 0);
     CHECK(!strcmp(path, "/"));
-    CHECK_EQ(kernel_imagefs_ops.describe(&fs, usr, path, 4), -LINUX_ENAMETOOLONG);
+    CHECK_EQ(kernel_indexfs_ops.describe(&fs, usr, path, 4), -LINUX_ENAMETOOLONG);
     KernelStat status;
-    CHECK_EQ(kernel_imagefs_ops.stat(&fs, usr, "lib/x/y.so", 0, &status), 0);
+    CHECK_EQ(kernel_indexfs_ops.stat(&fs, usr, "lib/x/y.so", 0, &status), 0);
     CHECK_EQ(status.ino, ino_of("usr/lib/x/y.so"));
     CHECK_EQ(open_at(usr, "share", KOPEN_RDONLY, &opened), 0);
-    CHECK_EQ(kernel_imagefs_ops.node_of(&fs, &opened.resource, &share), 0);
+    CHECK_EQ(kernel_indexfs_ops.node_of(&fs, &opened.resource, &share), 0);
     kernel_opened_release(&opened);
-    CHECK_EQ(kernel_imagefs_ops.describe(&fs, share, path, sizeof(path)), 0);
+    CHECK_EQ(kernel_indexfs_ops.describe(&fs, share, path, sizeof(path)), 0);
     CHECK(!strcmp(path, "/usr/share"));
-    CHECK_EQ(kernel_imagefs_ops.stat(&fs, share, "z", 0, &status), 0);
+    CHECK_EQ(kernel_indexfs_ops.stat(&fs, share, "z", 0, &status), 0);
     CHECK_EQ(status.size, 2);
-    kernel_imagefs_ops.node_release(&fs, share);
-    kernel_imagefs_ops.node_release(&fs, usr);
+    kernel_indexfs_ops.node_release(&fs, share);
+    kernel_indexfs_ops.node_release(&fs, usr);
 
     // Only directories of this file system are nodes; any open file of it has a path.
     CHECK_EQ(open_at(root, "etc/passwd", KOPEN_RDONLY, &opened), 0);
-    CHECK_EQ(kernel_imagefs_ops.node_of(&fs, &opened.resource, &usr), -LINUX_ENOTDIR);
-    CHECK_EQ(kernel_imagefs_ops.describe_file(&fs, &opened.resource, path, sizeof(path)), 0);
+    CHECK_EQ(kernel_indexfs_ops.node_of(&fs, &opened.resource, &usr), -LINUX_ENOTDIR);
+    CHECK_EQ(kernel_indexfs_ops.describe_file(&fs, &opened.resource, path, sizeof(path)), 0);
     CHECK(!strcmp(path, "/etc/passwd"));
     kernel_opened_release(&opened);
     KernelImageFs other = fs;
     CHECK_EQ(open_at(root, "etc", KOPEN_RDONLY, &opened), 0);
-    CHECK_EQ(kernel_imagefs_ops.node_of(&other, &opened.resource, &usr), -LINUX_ENOTDIR);
-    CHECK_EQ(kernel_imagefs_ops.describe_file(&other, &opened.resource, path, sizeof(path)), -LINUX_ENOENT);
+    CHECK_EQ(kernel_indexfs_ops.node_of(&other, &opened.resource, &usr), -LINUX_ENOTDIR);
+    CHECK_EQ(kernel_indexfs_ops.describe_file(&other, &opened.resource, path, sizeof(path)), -LINUX_ENOENT);
     kernel_opened_release(&opened);
 }
 
@@ -357,7 +357,7 @@ static void test_mounted(void) {
     guest_fd_table_init(&table);
     KernelFiles files;
     kernel_files_init(&files, &table, GUEST_X86_64, NULL);
-    CHECK(kernel_files_mount(&files, "/", &kernel_imagefs_ops, &fs, kernel_imagefs_root(&fs), KERNEL_MOUNT_READ_ONLY));
+    CHECK(kernel_files_mount(&files, "/", &kernel_indexfs_ops, &fs, kernel_imagefs_root(&fs), KERNEL_MOUNT_READ_ONLY));
 
     KernelFileBytes bytes;
     CHECK_EQ(kernel_files_load(&files, "/etc/../etc/chain", &bytes, NULL), 0);
@@ -400,12 +400,12 @@ static void test_elfroot1(void) {
     KernelImageFs old;
     CHECK_EQ(kernel_imagefs_init(&old, image, size), 0);
     KernelStat status;
-    CHECK_EQ(kernel_imagefs_ops.stat(&old, root, "a/b", 0, &status), 0);
+    CHECK_EQ(kernel_indexfs_ops.stat(&old, root, "a/b", 0, &status), 0);
     CHECK_EQ(status.mode, T_REG | 0755);
     CHECK_EQ(status.size, 2);
-    CHECK_EQ(kernel_imagefs_ops.stat(&old, root, "a", 0, &status), 0);
+    CHECK_EQ(kernel_indexfs_ops.stat(&old, root, "a", 0, &status), 0);
     CHECK_EQ(status.mode, T_DIR | 0755);
-    CHECK_EQ(kernel_imagefs_ops.stat(&old, root, "d", 0, &status), 0);
+    CHECK_EQ(kernel_indexfs_ops.stat(&old, root, "d", 0, &status), 0);
     CHECK_EQ(status.size, 3);
     free(image);
 }
@@ -417,26 +417,26 @@ static void test_owners(void) {
     KernelImageFs owned;
     CHECK_EQ(kernel_imagefs_init(&owned, image, size), 0);
     KernelStat status;
-    CHECK_EQ(kernel_imagefs_ops.stat(&owned, root, "a", 0, &status), 0);
+    CHECK_EQ(kernel_indexfs_ops.stat(&owned, root, "a", 0, &status), 0);
     CHECK_EQ(status.uid, 1000);
     CHECK_EQ(status.gid, 2000);
     CHECK_EQ(status.mode, T_DIR | 0750);
-    CHECK_EQ(kernel_imagefs_ops.stat(&owned, root, "a/b", 0, &status), 0);
+    CHECK_EQ(kernel_indexfs_ops.stat(&owned, root, "a/b", 0, &status), 0);
     CHECK_EQ(status.uid, 1001);
     CHECK_EQ(status.gid, 2001);
     CHECK_EQ(status.mode, T_REG | 04755);
     CHECK_EQ(status.size, 2);
-    CHECK_EQ(kernel_imagefs_ops.stat(&owned, root, "c/d", 1, &status), 0);
+    CHECK_EQ(kernel_indexfs_ops.stat(&owned, root, "c/d", 1, &status), 0);
     CHECK_EQ(status.uid, 1002);
     // A directory only the paths imply is root's.
-    CHECK_EQ(kernel_imagefs_ops.stat(&owned, root, "c", 0, &status), 0);
+    CHECK_EQ(kernel_indexfs_ops.stat(&owned, root, "c", 0, &status), 0);
     CHECK_EQ(status.uid, 0);
     CHECK_EQ(status.gid, 0);
     // ELFROOT2's files are root's.
     free(image);
     image = build(2, items, 3, &size);
     CHECK_EQ(kernel_imagefs_init(&owned, image, size), 0);
-    CHECK_EQ(kernel_imagefs_ops.stat(&owned, root, "a/b", 0, &status), 0);
+    CHECK_EQ(kernel_indexfs_ops.stat(&owned, root, "a/b", 0, &status), 0);
     CHECK_EQ(status.uid, 0);
     CHECK_EQ(status.mode, T_REG | 04755);
     free(image);
@@ -450,8 +450,8 @@ static void test_malformed(void) {
     put64(header + 16, 24);
     CHECK_EQ(kernel_imagefs_init(&bad, header, 24), 0); // empty
     KernelStat status;
-    CHECK_EQ(kernel_imagefs_ops.stat(&bad, root, "", 0, &status), 0);
-    CHECK_EQ(kernel_imagefs_ops.stat(&bad, root, "x", 0, &status), -LINUX_ENOENT);
+    CHECK_EQ(kernel_indexfs_ops.stat(&bad, root, "", 0, &status), 0);
+    CHECK_EQ(kernel_indexfs_ops.stat(&bad, root, "x", 0, &status), -LINUX_ENOENT);
     put64(header + 8, 1);
     CHECK_EQ(kernel_imagefs_init(&bad, header, 32), -LINUX_EINVAL); // count past the end
 
@@ -530,13 +530,15 @@ static void test_flips(void) {
             for (size_t i = 0; i < TREE; ++i) {
                 KernelStat status;
                 KernelOpened opened;
-                kernel_imagefs_ops.stat(&flipped, root, tree[i].path + 1, 0, &status);
-                if (kernel_imagefs_ops.open(&flipped, root, tree[i].path + 1, 0, 0, &opened)) continue;
+                kernel_indexfs_ops.stat(&flipped, root, tree[i].path + 1, 0, &status);
+                if (kernel_indexfs_ops.open(&flipped, root, tree[i].path + 1, 0, 0, &opened)) continue;
                 unsigned char buffer[64];
-                opened.resource.ops->getdents(opened.resource.metadata, buffer, sizeof(buffer));
-                opened.resource.ops->pread(opened.resource.metadata, buffer, sizeof(buffer), 0);
+                const KernelFileOps *ops = opened.resource.ops;
+                if (ops->getdents) ops->getdents(opened.resource.metadata, buffer, sizeof(buffer));
+                if (ops->pread) ops->pread(opened.resource.metadata, buffer, sizeof(buffer), 0);
                 kernel_opened_release(&opened);
             }
+            kernel_imagefs_destroy(&flipped);
         }
     }
     free(copy);

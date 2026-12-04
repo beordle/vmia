@@ -232,7 +232,13 @@ static int check_create(const KernelPath *path, KernelStat *dir, int *have_dir) 
     if (error == NO_PARENT || error == -LINUX_ENOENT) return 0; // the call itself fails as it should
     if (error) return error;
     *have_dir = 1;
-    return kernel_cred_overrides(cred) ? 0 : kernel_cred_may_create(cred, dir);
+    if (kernel_cred_overrides(cred)) return 0;
+    error = kernel_cred_may_create(cred, dir);
+    // An entry that is there already is the call's to report (EEXIST for mkdir, as Linux finds it
+    // before it checks the directory: `mkdir -p /tmp/x` by a user who cannot write /).
+    KernelStat existing;
+    if (error && !stat_resolved(path, 1, &existing)) return 0;
+    return error;
 }
 
 // The new file `path` names gets the caller's file-system ids, or its directory's group
@@ -369,8 +375,9 @@ static int64_t sys_openat(KernelFiles *files, const GuestMemory *memory, const u
         kernel_opened_release(&opened);
         return error;
     }
-    // A session leader without a controlling terminal takes the terminal it opens.
-    if (!opened.existing && !(kflags & (KOPEN_NOCTTY | KOPEN_PATH)))
+    // A session leader without a controlling terminal takes the terminal it opens. What opened
+    // with O_DIRECTORY is a directory: no need to ask (a host fstat per opendir).
+    if (!opened.existing && !(kflags & (KOPEN_NOCTTY | KOPEN_PATH | KOPEN_DIRECTORY)))
         kernel_terminal_opened(kernel_current, &opened.resource);
     return kernel_files_install(files->table, &opened, kflags);
 }
@@ -927,12 +934,14 @@ static int64_t sys_getdents(KernelFiles *files, const GuestMemory *memory, const
     WITH_SLOT(files, args[0], getdents, -LINUX_ENOTDIR)
     size_t capacity = args[2] < GUEST_STREAM_CHUNK ? (size_t)args[2] : GUEST_STREAM_CHUNK;
     if (guest_memory_prefix(memory, (GuestAddress){args[1]}, capacity, GUEST_WRITE) != capacity) return -LINUX_EFAULT;
-    void *buffer = malloc(capacity ? capacity : 1);
+    // A C library's usual buffer (musl's 2 KiB, glibc's 32 KiB) on the stack when it is small.
+    unsigned char small[4096];
+    void *buffer = capacity <= sizeof(small) ? small : malloc(capacity);
     if (!buffer) return -LINUX_ENOMEM;
     int64_t result = resource->ops->getdents(object, buffer, capacity);
     if (result > 0 && args[3]) old_dirents(buffer, (size_t)result);
     if (result > 0) memcpy(guest_memory_data(memory, args[1]), buffer, (size_t)result);
-    free(buffer);
+    if (buffer != small) free(buffer);
     return result;
 }
 
@@ -1145,7 +1154,7 @@ static int64_t sys_fcntl_lock(KernelFiles *files, const GuestMemory *memory, int
     return result;
 }
 
-// F_GETFL, F_SETFL (KOPEN_* flags, core/linux.c converts them) and the commands core/linux.c
+// F_GETFL, F_SETFL (KOPEN_* flags, core/syscall.c converts them) and the commands core/syscall.c
 // leaves to the host.
 static int64_t sys_fcntl(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     enum { GETFL = 3, SETFL = 4, SETPIPE_SZ = 1031, GETPIPE_SZ = 1032 };
@@ -1224,6 +1233,18 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         int current = get_open_flags(resource);
         if (current < 0) return current;
         unsigned flags = enable ? (unsigned)current | KOPEN_NONBLOCK : (unsigned)current & ~KOPEN_NONBLOCK;
+        return set_open_flags(resource, flags);
+    }
+    case KERNEL_FIOASYNC: { // O_ASYNC, as fcntl's F_SETFL sets it (nginx's channels to its workers)
+        int32_t enable;
+        if (get(memory, args[2], &enable, sizeof(enable))) return -LINUX_EFAULT;
+        int current = get_open_flags(resource);
+        if (current < 0) return current;
+        if (kernel_current && (enable != 0) != kernel_fasync_on(files->table, fd)) {
+            int error = kernel_fasync_set(kernel_current, files->table, fd, enable != 0);
+            if (error) return error;
+        }
+        unsigned flags = enable ? (unsigned)current | KOPEN_FASYNC : (unsigned)current & ~KOPEN_FASYNC;
         return set_open_flags(resource, flags);
     }
     }
@@ -1439,8 +1460,37 @@ int64_t kernel_files_transfer(KernelFiles *files, const GuestMemory *memory, Gue
     // A background group's read or write on its terminal (core/sys_process.h, "Terminals").
     int error = kernel_terminal_access(kernel_current, &resource, writing ? KERNEL_TERMINAL_WRITE : KERNEL_TERMINAL_READ);
     if (error) return error;
-    return writing ? guest_stream_writev(memory, resource, vectors, count, stream_transfer, files)
-                   : guest_stream_readv(memory, resource, vectors, count, stream_transfer, files);
+    int64_t done = writing ? guest_stream_writev(memory, resource, vectors, count, stream_transfer, files)
+                           : guest_stream_readv(memory, resource, vectors, count, stream_transfer, files);
+    // One pass moves at most guest_stream_limit bytes. A regular file takes or gives the whole
+    // count, as on Linux, where nothing retries a short write: Python's importlib writes a
+    // resource it extracts with one os.write (pip's CA bundle).
+    size_t limit = guest_stream_limit(resource), wanted = 0;
+    for (size_t index = 0; index < count; ++index) wanted += (size_t)vectors[index].length;
+    KernelStat status;
+    if (done != (int64_t)limit || wanted <= limit || stat_resource(&resource, &status) ||
+        (status.mode & MODE_TYPE) != MODE_REGULAR)
+        return done;
+    GuestIOVec *rest = malloc(count * sizeof(*rest));
+    if (!rest) return done;
+    memcpy(rest, vectors, count * sizeof(*rest));
+    size_t first = 0, moved = (size_t)done;
+    for (int64_t pass = done; pass == (int64_t)limit && moved < wanted;) {
+        // Skip what the last pass moved.
+        for (size_t skip = (size_t)pass; skip && first < count; ++first) {
+            if (rest[first].length > skip) {
+                rest[first].base.value += skip;
+                rest[first].length -= skip;
+                break;
+            }
+            skip -= (size_t)rest[first].length;
+        }
+        pass = writing ? guest_stream_writev(memory, resource, rest + first, count - first, stream_transfer, files)
+                       : guest_stream_readv(memory, resource, rest + first, count - first, stream_transfer, files);
+        if (pass > 0) moved += (size_t)pass;
+    }
+    free(rest);
+    return (int64_t)moved;
 }
 
 int kernel_file_stat(GuestFileDescription *file, KernelStat *out) {

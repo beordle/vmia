@@ -135,6 +135,11 @@ static inline int snapshot_more(const SnapshotReader *reader) {
     return !reader->error && reader->position < reader->size;
 }
 
+// The tmpfs of `files` attached by `name` (kernel_tmpfs_attach), mounted itself or as an overlay's
+// upper layer, or NULL: where a restore, or a new worker of the instance (core/exec_record.h), opens
+// a tmpfs file again.
+struct KernelTmpFs *kernel_snapshot_tmpfs_named(const KernelFiles *files, const char *name);
+
 // ---- Open files ----------------------------------------------------------------------------------
 //
 // An open file description is recorded by its kind, which says how a restore makes it again. Any

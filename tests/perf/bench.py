@@ -139,7 +139,7 @@ def build(out, zig, cc, rootfs, wine):
     """Builds into OUT and returns the paths the runners need. OUT/root is the bench root (static
     programs at /bench/run); OUT/host the programs linked against the host's C library."""
     out.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['sh', str(REPOSITORY / 'runtime/linux/build.sh'), str(out / 'build')], check=True,
+    subprocess.run(['sh', str(REPOSITORY / 'runtime/tools/build_linux.sh'), str(out / 'build')], check=True,
                    env={**os.environ, 'CC': cc})
     root = out / 'root'
     run_dir = root / 'bench/run'
@@ -150,6 +150,10 @@ def build(out, zig, cc, rootfs, wine):
     for name, source, flags in static:
         subprocess.run([zig, 'cc', '-target', 'x86_64-linux-musl', '-O2', '-static', *flags, str(HERE / source),
                         '-o', str(run_dir / name)], check=True)
+    # The tree io.walk-image walks, made once (micro -m).
+    tree = root / 'bench/tree'
+    shutil.rmtree(tree, ignore_errors=True)
+    subprocess.run([str(run_dir / 'micro'), '-m', str(tree)], check=True)
     host = out / 'host'
     host.mkdir(exist_ok=True)
     for name, source in (('hello-glibc', 'hello.c'), ('forks-dynamic', 'forks.c')):
@@ -164,7 +168,7 @@ def build(out, zig, cc, rootfs, wine):
             shutil.copy(HERE / script, rootfs / 'bench' / script)
     built = {'worker': out / 'build/elfrun-linux', 'root': root, 'host': host}
     if wine:
-        subprocess.run(['sh', str(REPOSITORY / 'runtime/windows/build_x86_64.sh'), str(out / 'win'),
+        subprocess.run(['sh', str(REPOSITORY / 'runtime/tools/build_windows.sh'), str(out / 'win'),
                         '--zig', zig, '--engine-test'], check=True, stdout=subprocess.DEVNULL)
         built['wine_worker'] = out / 'win/elfrun-engine-test.exe'
     return built
@@ -595,7 +599,8 @@ class Session:
         self.built = build(out, self.zig, self.cc, self.rootfs, want_wine)
         # The tree as it was built, whatever changes while the cases run.
         self.build_info = describe_build(self.built['worker'], self.zig, self.cc)
-        self.roots = {'bench': str(self.built['root']), 'host': '/', 'overlay': str(self.built['root'])}
+        self.roots = {'bench': str(self.built['root']), 'host': '/', 'overlay': str(self.built['root']),
+                      'image': str(self.built['root'])}
         if self.rootfs:
             self.roots['alpine'] = str(self.rootfs)
         state = out / 'state'

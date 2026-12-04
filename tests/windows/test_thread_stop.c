@@ -16,8 +16,8 @@
 #include "sys_signal.h"
 #include "sys_task.h"
 #include "waiter.h"
-#include "windows/signals.h"
-#include "windows/threads.h"
+#include "host/win32/signals.h"
+#include "host/win32/threads.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -146,7 +146,7 @@ static void test_end(void) {
 int main(void) {
     process = (KernelProcess){.pid = 100, .machine = GUEST_X86_64, .abi = &guest_abi_x86_64};
     kernel_locks_init(&process.locks, KERNEL_LOCKS_FINE);
-    CHECK_EQ(windows_signals_init(&process, &kernel_block_hooks), 0);
+    CHECK_EQ(windows_signals_init(&process, &kernel_block_hooks, NULL), 0);
     windows_threads_start(&main_thread, &process);
     windows_threads_set_kick(kick);
     never = CreateEventW(NULL, TRUE, FALSE, NULL);

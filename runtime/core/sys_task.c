@@ -6,7 +6,7 @@ _Thread_local KernelTask *kernel_current;
 
 enum {
     LINUX_SIGCHLD = 17,
-    // The tid bookkeeping core/ does for any task (core/linux.c, clone_guest), and SETTLS, which the
+    // The tid bookkeeping core/ does for any task (core/syscall.c, clone_guest), and SETTLS, which the
     // host applies to the new task.
     TID_FLAGS = KERNEL_CLONE_SETTLS | KERNEL_CLONE_PARENT_SETTID | KERNEL_CLONE_CHILD_CLEARTID |
                 KERNEL_CLONE_CHILD_SETTID,

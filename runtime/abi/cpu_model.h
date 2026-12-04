@@ -262,10 +262,8 @@ GuestCpuBaseline guest_cpu_default_baseline(GuestMachine machine);
 int guest_cpu_baseline_parse(GuestMachine machine, const char *name);
 const char *guest_cpu_baseline_name(GuestCpuBaseline baseline);
 
-// The host's CPU as a model of baseline GUEST_CPU_HOST: every feature it has. x86-64 asks CPUID;
-// aarch64, whose ID registers user code cannot read everywhere, asks the host system (Linux's
-// AT_HWCAP, macOS's hw.optional sysctls, Windows' processor features). Returns -1 when the host
-// cannot be asked from here: its CPU is not of `machine`.
+// The host's CPU as a model of baseline GUEST_CPU_HOST: every feature it has (guest_host_cpu's
+// model). Returns -1 when the host cannot be asked from here: its CPU is not of `machine`.
 int guest_cpu_host(GuestMachine machine, GuestCpuModel *out);
 
 // The model of the default baseline on this host, as an engine that runs guest code as it is
@@ -334,6 +332,40 @@ void guest_cpu_x86_xstate(const GuestCpuModel *model, GuestX86Xstate *out);
 // The host's own XSAVE area, where XSAVE puts what the engines keep of the guest's registers.
 // Returns -1 on a host that is not x86-64 (*out then has the named baselines' layout).
 int guest_cpu_x86_host_xstate(GuestX86Xstate *out);
+
+// ---- The host's CPU, read once -------------------------------------------------------------------
+//
+// Everything the runtime reads of the host's CPU, read once per instance. CPUID is slow in a
+// virtual machine, where the cloud runs (a VM exit each: about 7 us measured, against 0.1 us on
+// bare metal), and an instance's start would otherwise read the same leaves again in each process
+// and for each signal layout. The instance's first process reads it (guest_host_cpu_probe) into
+// the memory every process of the instance maps (core/instance.h), and each process takes it from
+// there (guest_host_cpu_adopt): a Windows fork child, a new process, reads no CPUID at all. A
+// process without an instance reads it at its first use. Only the guest's own CPUID instructions
+// still reach the host's (arch/x86_64/insn_policy.h): they ask for leaves this does not keep.
+//
+// Fixed-size and without pointers, in the host's byte order: it lives in shared memory.
+enum { GUEST_HOST_CPU_FORMAT = 1 };
+typedef struct {
+    uint32_t format;        // GUEST_HOST_CPU_FORMAT once read
+    int32_t model_known;    // 1 when the host could be asked (an x86-64 or aarch64 host)
+    GuestCpuModel model;    // the host baseline: x86-64 asks CPUID; aarch64, whose ID registers
+                            // user code cannot read everywhere, asks the host system (Linux's
+                            // AT_HWCAP, macOS's hw.optional sysctls, Windows' processor features)
+    // x86-64 hosts: the host's XSAVE area (CPUID 0xd) for the components its XCR0 enables, where
+    // each is in the standard form, and which of them are 64-byte aligned in the compacted form.
+    GuestX86Xstate xstate;
+    uint32_t xstate_aligned;
+    uint32_t tsc_invariant; // x86-64 hosts: CPUID 0x80000007 EDX bit 8
+} GuestHostCpu;
+
+// Reads the host's CPU into `out`.
+void guest_host_cpu_probe(GuestHostCpu *out);
+// Takes `cpu` (read by guest_host_cpu_probe, in this process or another of the instance) as this
+// process's, before any thread asks: it must stay mapped for as long as the process runs.
+void guest_host_cpu_adopt(const GuestHostCpu *cpu);
+// The host's CPU: the one adopted, else read on the first call (once per process; any thread).
+const GuestHostCpu *guest_host_cpu(void);
 
 // aarch64: what an MRS of a CPU ID register (S3_0_C0_C0..7_*, which Linux lets user code read and
 // emulates with sanitised values) reads: the fields of the model's features, as Linux shows them
