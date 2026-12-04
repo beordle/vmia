@@ -55,7 +55,7 @@ typedef struct {
     KernelOverlayFs overlay;
     WindowsDirFs upper; // rootfs_upper's
     WindowsDirFs host;
-    KernelVfs vfs;
+    KernelBuiltinMounts vfs;
 } WindowsMounts;
 
 // Sources. Each takes `handle`; `path` is UTF-8 and, when relative, taken from "/". NULL, or what
@@ -68,7 +68,7 @@ const char *windows_mounts_from_options(WindowsMounts *mounts, const WindowsWork
 
 // The process has joined `instance`: its tmpfs mounts (/dev/shm, /tmp, and the root's tmpfs or
 // the overlay's tmpfs upper layer, named "/") become the instance's, which every process of it
-// shares (kernel_vfs_join). 0 or a negative Linux errno.
+// shares (kernel_builtin_join). 0 or a negative Linux errno.
 int windows_mounts_join(WindowsMounts *mounts, struct Instance *instance);
 // The process's tmpfs attached by `name` (kernel_tmpfs_attach), or NULL.
 KernelTmpFs *windows_mounts_tmpfs(WindowsMounts *mounts, const char *name);

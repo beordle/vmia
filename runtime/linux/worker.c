@@ -201,7 +201,7 @@ static struct {
     LinuxAddressSpace space;
     GuestFdTable files;
     KernelFiles kernel_files;
-    KernelVfs vfs;
+    KernelBuiltinMounts vfs;
     KernelLocalInstance instance; // its process table is in memory every worker of the instance maps
     KernelEgressConfig egress; // where guest network traffic goes (instance.instance.egress)
     DirFs root;    // the guest's root file system; with ELFRUN_ROOT_UPPER, its lower layer
@@ -1096,7 +1096,7 @@ static int64_t start_thread(WorkerThread *child) {
 // The process ends: what it holds of the instance's tmpfs goes first (a host exit closes no guest
 // file).
 static _Noreturn void exit_process(int status) {
-    kernel_vfs_exit(&worker.vfs);
+    kernel_builtin_exit(&worker.vfs);
     _exit(status);
 }
 
@@ -1550,14 +1550,14 @@ static void mount_file_systems(void) {
     } else if (!kernel_files_mount(files, "/", &dir_fs_ops, &worker.root, dir_fs_root(&worker.root), 0)) {
         fail("cannot mount the root directory (ELFRUN_ROOT)");
     }
-    kernel_vfs_init(&worker.vfs, GUEST_X86_64,
-                    KERNEL_VFS_MOUNT_PROC | KERNEL_VFS_MOUNT_DEV | KERNEL_VFS_MOUNT_SYS | KERNEL_VFS_MOUNT_IDENTITY,
-                    memory(), &worker.files, random_bytes, process_id, parent_process_id);
+    kernel_builtin_init(&worker.vfs, GUEST_X86_64,
+                        KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_IDENTITY,
+                        memory(), &worker.files, random_bytes, process_id, parent_process_id);
     worker.vfs.proc.instance = &worker.instance.instance;
     worker.vfs.dev.open_terminal = open_terminal;
-    if (kernel_vfs_mount(&worker.vfs, files)) fail("cannot mount the kernel's file systems");
+    if (kernel_builtin_mount(&worker.vfs, files)) fail("cannot mount the kernel's file systems");
     // /dev/shm is the instance's: every process of it sees the same files.
-    if (kernel_vfs_join(&worker.vfs, &worker.instance.instance)) fail("cannot mount /dev/shm");
+    if (kernel_builtin_join(&worker.vfs, &worker.instance.instance)) fail("cannot mount /dev/shm");
     if (dir_fs_init(&worker.devices, "/dev", &kernel_block_hooks)) fail("cannot open the host's /dev");
     worker.host_devices = (KernelMount){
         .prefix = "/dev", .ops = &dir_fs_ops, .fs = &worker.devices, .root = dir_fs_root(&worker.devices)};

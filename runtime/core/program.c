@@ -31,10 +31,10 @@ void kernel_program_loaded(KernelProgram *program) {
     kernel_file_bytes_release(&program->interpreter_contents);
 }
 
-void kernel_program_show(KernelVfs *vfs, const KernelProgram *program) {
+void kernel_program_show(KernelBuiltinMounts *vfs, const KernelProgram *program) {
     const KernelExec *exec = &program->exec;
-    kernel_vfs_set_process_info(vfs, exec->program, exec->argc, exec->argv);
-    kernel_vfs_set_executable(vfs, exec->file);
+    kernel_builtin_set_process_info(vfs, exec->program, exec->argc, exec->argv);
+    kernel_builtin_set_executable(vfs, exec->file);
 }
 
 static int measure_strings(size_t *remaining, size_t count, char *const strings[]) {

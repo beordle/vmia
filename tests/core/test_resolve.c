@@ -9,7 +9,7 @@
 #include <stdio.h>
 
 static KernelTmpFs root_fs, data_fs;
-static KernelVfs vfs;
+static KernelBuiltinMounts vfs;
 
 static void setup(void) {
     guest_calls_init();
@@ -18,8 +18,8 @@ static void setup(void) {
     CHECK(kernel_files_mount(&files, "/", &kernel_tmpfs_ops, &root_fs, (KernelFsNode){0}, 0) != NULL);
     // The root has no "data" directory: the mount covers the name all the same.
     CHECK(kernel_files_mount(&files, "/data", &kernel_tmpfs_ops, &data_fs, (KernelFsNode){0}, 0) != NULL);
-    kernel_vfs_init(&vfs, GUEST_X86_64, KERNEL_VFS_MOUNT_PROC, &memory, &table, fill_random, pid, ppid);
-    CHECK_EQ(kernel_vfs_mount(&vfs, &files), 0);
+    kernel_builtin_init(&vfs, GUEST_X86_64, KERNEL_BUILTIN_PROC, &memory, &table, fill_random, pid, ppid);
+    CHECK_EQ(kernel_builtin_mount(&vfs, &files), 0);
 }
 
 // Creates `path` with `text` in it, executable.

@@ -183,7 +183,7 @@ int windows_image_exec_build(const WindowsLoader *loader, KernelProgram *program
 }
 
 void windows_image_exec_commit(WindowsImage *image, WindowsImage *candidate, KernelProgram *program,
-                               KernelProgram *next, KernelVfs *vfs, GuestFdTable *files, KernelTask *task) {
+                               KernelProgram *next, KernelBuiltinMounts *vfs, GuestFdTable *files, KernelTask *task) {
     windows_image_release(image);
     *image = *candidate;
     kernel_program_release(program);
@@ -395,7 +395,7 @@ int64_t windows_image_mmap(const WindowsLoader *loader, WindowsImage *image, Gue
 // ---- The first program --------------------------------------------------------------------------
 
 int windows_image_open_program(const WindowsLoader *loader, const WindowsWorkerOptions *options, KernelFiles *files,
-                               KernelVfs *vfs, KernelProgram *program) {
+                               KernelBuiltinMounts *vfs, KernelProgram *program) {
     GuestFdResource resource;
     int error = windows_file_open(options->program, KOPEN_RDONLY, 0, NULL, files->block, &resource);
     if (error) return error;

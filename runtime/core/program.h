@@ -32,6 +32,6 @@ void kernel_program_release(KernelProgram *program);
 void kernel_program_loaded(KernelProgram *program);
 
 // Makes `program` what /proc/self shows: its path, arguments and executable.
-void kernel_program_show(KernelVfs *vfs, const KernelProgram *program);
+void kernel_program_show(KernelBuiltinMounts *vfs, const KernelProgram *program);
 
 #endif
