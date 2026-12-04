@@ -157,12 +157,14 @@ def compare(vmia, directory, env, args):
                     with tempfile.TemporaryFile() as stats:
                         elapsed, counts, present = first_response(vmia, remote, env, mode, local,
                                                                    source, heaps, request, stats)
-                    metadata_requests, metadata, pages, page_bytes = counts
-                    assert sum(present) <= pages and page_bytes == pages * PAGE, (counts, present)
+                    metadata_requests, metadata, page_requests, page_bytes = counts
+                    pages, remainder = divmod(page_bytes, PAGE)
+                    assert sum(present) <= pages and page_requests <= pages and not remainder, (counts, present)
                     assert metadata > 0 and metadata + page_bytes < size, counts
                     row.update(s3_metadata_requests=metadata_requests, s3_metadata_bytes=metadata,
-                               s3_pages=pages, s3_page_bytes=page_bytes, s3_total_bytes=metadata + page_bytes)
-                    traffic = f'S3 pages={pages} page_bytes={page_bytes} metadata_bytes={metadata}'
+                               s3_page_requests=page_requests, s3_pages=pages, s3_page_bytes=page_bytes,
+                               s3_total_bytes=metadata + page_bytes)
+                    traffic = f'S3 page_ranges={page_requests} pages={pages} page_bytes={page_bytes} metadata_bytes={metadata}'
                 row.update(first_reply_ms=elapsed, heap_pages_present=sum(present))
                 report['samples'].append(row)
                 print(f'{mode:4} {trial + 1:2}  reply={elapsed:8.2f} ms  {traffic}  heap_present={sum(present)}', flush=True)

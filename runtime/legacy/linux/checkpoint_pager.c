@@ -14,8 +14,10 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+enum { S3_PAGE_WINDOW = 128 * 1024 };
+
 typedef struct {
-    uint64_t start, length, offset;
+    uint64_t start, length, offset, last_fault;
 } RemoteRegion;
 
 static struct {
@@ -23,7 +25,9 @@ static struct {
     size_t page;
     unsigned count, capacity;
     RemoteRegion *regions;
-    void *buffer;
+    unsigned char *buffer;
+    size_t window_capacity, window_length;
+    uint64_t window_start;
     void (*fail)(int);
 } pager = {.fd = -1};
 
@@ -79,15 +83,15 @@ int linux_s3_pager_map(LinuxMemory *memory, GuestRegion region, uint64_t offset)
     };
     if (ioctl(pager.fd, UFFDIO_REGISTER, &registration)) return -errno;
     if (!(registration.ioctls & (UINT64_C(1) << _UFFDIO_COPY))) return -ENOTSUP;
-    pager.regions[pager.count++] = (RemoteRegion){start, region.size, offset};
+    pager.regions[pager.count++] = (RemoteRegion){.start = start, .length = region.size, .offset = offset};
     return 0;
 }
 
-static const RemoteRegion *find_region(uint64_t address) {
+static RemoteRegion *find_region(uint64_t address) {
     unsigned low = 0, high = pager.count;
     while (low < high) {
         unsigned middle = low + (high - low) / 2;
-        const RemoteRegion *region = &pager.regions[middle];
+        RemoteRegion *region = &pager.regions[middle];
         if (address < region->start) high = middle;
         else if (address - region->start >= region->length) low = middle + 1;
         else return region;
@@ -95,14 +99,48 @@ static const RemoteRegion *find_region(uint64_t address) {
     return NULL;
 }
 
+static int read_page(RemoteRegion *region, uint64_t address, uintptr_t *source) {
+    size_t page = pager.page;
+    uint64_t prior = region->last_fault;
+    region->last_fault = address;
+    if (address >= pager.window_start && address - pager.window_start < pager.window_length) {
+        *source = (uintptr_t)(pager.buffer + (address - pager.window_start));
+        return 0;
+    }
+
+    uint64_t start = address;
+    size_t length = page;
+    if (prior && address == prior + page) {
+        uint64_t available = region->length - (address - region->start);
+        length = available < pager.window_capacity ? (size_t)available : pager.window_capacity;
+    } else if (prior && address + page == prior) {
+        uint64_t available = (address - region->start) + page;
+        length = available < pager.window_capacity ? (size_t)available : pager.window_capacity;
+        start = address - (length - page);
+    }
+
+    // Keep the window across unrelated single-page faults. Pages in the window
+    // are copied into guest memory only when the guest actually faults on them.
+    unsigned char *buffer = length > page ? pager.buffer : pager.buffer + pager.window_capacity;
+    int error = linux_s3_read(buffer, length, region->offset + (start - region->start), true);
+    if (error) return error;
+    if (length > page) {
+        pager.window_start = start;
+        pager.window_length = length;
+    }
+    *source = (uintptr_t)(buffer + (address - start));
+    return 0;
+}
+
 static int resolve_page(uint64_t address) {
     address &= ~((uint64_t)pager.page - 1);
-    const RemoteRegion *region = find_region(address);
+    RemoteRegion *region = find_region(address);
     if (!region) return -EFAULT;
-    int error = linux_s3_read(pager.buffer, pager.page, region->offset + (address - region->start), true);
+    uintptr_t source;
+    int error = read_page(region, address, &source);
     if (error) return error;
     struct uffdio_copy copy = {
-        .src = (uintptr_t)pager.buffer, .dst = address, .len = pager.page,
+        .src = source, .dst = address, .len = pager.page,
     };
     for (;;) {
         if (!ioctl(pager.fd, UFFDIO_COPY, &copy)) return 0;
@@ -138,13 +176,15 @@ static void *serve_pages(void *unused) {
 
 int linux_s3_pager_start(void (*on_error)(int)) {
     if (!pager.count) return 0;
-    pager.buffer = mmap(NULL, pager.page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    pager.window_capacity = pager.page < S3_PAGE_WINDOW ? S3_PAGE_WINDOW : pager.page;
+    size_t buffer_size = pager.window_capacity + pager.page;
+    pager.buffer = mmap(NULL, buffer_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (pager.buffer == MAP_FAILED) return -errno;
     pager.fail = on_error;
     pthread_t thread;
     int error = pthread_create(&thread, NULL, serve_pages, NULL);
     if (error) {
-        munmap(pager.buffer, pager.page);
+        munmap(pager.buffer, buffer_size);
         return -error;
     }
     (void)pthread_detach(thread);

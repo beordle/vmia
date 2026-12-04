@@ -88,6 +88,15 @@ python3 tests/legacy/elf-runtime/linux_session_s3.py "$LINUX_TEMPLATE" vmia-chec
 
 脚本先回归管道消息和 futex 的唤醒、绝对超时，再交替比较本地按需恢复和 S3 Range 恢复。两种模式都从恢复命令启动计时，到已核对的输入回包为止。本地每轮验证快照文件缓存起始为零，S3 每轮使用全新客户端，服务端缓存按正常运行保留。S3 记录成功 Range 的响应体字节，区分缺页和元数据、共享对象。最后替换快照对象，确认下一次缺页无法继续读取已变更的对象。
 
+S3 恢复按 worker 的连续记录读取元数据，单次最多 2 MiB。私有页缺页时才发起读取。相邻页连续缺页时，读取同一映射内最多 128 KiB 的连续块，并在后续缺页时逐页填入 guest。统计分别报出私有页 Range 次数和传输页数。
+
+同一测试环境可以用真实 SQLite CLI 对比本地按需和 S3 恢复。`--session-s3-bucket` 走会话级保存恢复，同一份快照包含一个单进程、单线程的 SQLite CLI 和已建好的内存库。用例沿用 25 万行、每行 768 字节的 BLOB，分别测主键查询和聚合全表扫描。每轮从启动新 worker 计时到核对首条 SQL 结果行，再另做一次写入和读回。读回后通过测试函数结束 worker，避免销毁内存库时的缺页给下一轮预热。Range 次数和字节只统计首条结果前成功收到的 HTTP 206 响应体，包含元数据。HEAD 和 HTTP 报文头单独排除在数据量之外。
+
+```sh
+python3 tests/legacy/elf-runtime/linux_checkpoint_sqlite.py "$LINUX_TEMPLATE" "$SQLITE_AMALGAMATION" \
+  --session-s3-bucket vmia-checkpoints --query both --trials 7 --json /tmp/vmia-sqlite-session-s3.json
+```
+
 ## 文件删除和重命名回归
 
 用同一份 C 断言检查尾斜杠、`..` 路径分段、`RENAME_NOREPLACE` 和 `O_PATH | O_NOFOLLOW` 符号链接描述符。测试覆盖包内、持久层、`/tmp` 和 `/dev/shm`，并验证链接删除及复用路径后，描述符仍引用原来的链接。内存文件系统的用例还检查普通打开、写入和截断，以及元数据查询、创建目录、删除和重命名如何处理目录链接和最终路径段。重命名用例覆盖跨挂载点以及类型冲突，并验证操作失败时两侧条目及链接目标都保留。将 `arch` 设为 `aarch64` 或 `x86_64`，并使用对应架构的 Alpine tar 和 VMIA 模板。
