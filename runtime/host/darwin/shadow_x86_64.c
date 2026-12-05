@@ -1,3 +1,4 @@
+#include "ptrace.h"
 #include "shadow_x86_64.h"
 #include "guest_services.h"
 #include "memory_x86_64.h"
@@ -251,16 +252,25 @@ __asm__(".text\n"
         "    ret\n");
 
 static long host_call(KernelTask *task, long number, const uint64_t args[6]) {
-    host_interrupted = 0;
-    if (kernel_signal_deliverable(task)) return -EINTR;
-    return darwin_x86_host_call(&host_interrupted, number, args);
+    for (;;) {
+        if (task->regs && atomic_load_explicit(&task->debug_stop_requested, memory_order_acquire))
+            darwin_x86_debug_stop(task);
+        host_interrupted = 0;
+        if (kernel_signal_deliverable(task)) return -EINTR;
+        if (task->regs && atomic_load_explicit(&task->debug_stop_requested, memory_order_acquire)) continue;
+        long result = darwin_x86_host_call(&host_interrupted, number, args);
+        if (result != -EINTR || !task->regs || !atomic_load_explicit(&task->debug_stop_requested, memory_order_acquire))
+            return result;
+    }
 }
 
 static const HostProc process_signals = {
     .default_action = darwin_x86_default_signal, .send_signal = darwin_x86_send_signal,
+    .dumpable = darwin_ptrace_dumpable,
 };
 static const HostThread thread_signals = {
     .wait_signal = wait_signal, .signal_posted = signal_posted, .interrupt = darwin_x86_interrupt_thread,
+    .debug_stop = darwin_x86_debug_stop,
     .host_call = host_call,
 };
 const Host darwin_x86_signal_host = {.proc = &process_signals, .thread = &thread_signals};

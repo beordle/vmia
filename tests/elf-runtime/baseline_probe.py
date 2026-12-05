@@ -31,6 +31,7 @@ MMAP_NOREPLACE = 'memory.mmap-noreplace'
 X86_COMPAT_ATOMICS = 'thread.x86-compat-atomics'
 X86_COMPAT_MUTABLE_CODE = 'rewrite.x86-compat-mutable-code'
 PROC_THREAD_TIMES = 'proc.thread-times'
+PTRACE_TASKS = 'process.ptrace-tasks'
 HOST_LOCK_PEER = 'fd.posix-lock-host-peer'
 TIMERFD_ONE_SHOT = 'fd.timerfd-one-shot'
 TIMERFD_PERIODIC = 'fd.timerfd-periodic'
@@ -147,6 +148,8 @@ COMPAT_ATOMICS = Case(FIXTURES / 'rosetta_compat_atomic_x86_64.S')
 COMPAT_MUTABLE_CODE = Case(FIXTURES / 'rosetta_compat_mutable_code_x86_64.S')
 LIVE_THREAD_TIMES = Case(FIXTURES / 'proc_thread_times.c', freestanding=False,
                          stdout=b'live thread CPU time advanced in /proc\n')
+PTRACE = Case(FIXTURES / 'ptrace_x86_64.c', freestanding=False,
+              stdout=b'ptrace stopped and inspected threads across guest processes\n')
 HOST_LOCK_CONTENTION = Case(FIXTURES / 'posix_lock_host_peer.c', freestanding=False,
                            stdout=b'native and guest POSIX and OFD locks contended on one inode\n')
 SERIAL = {
@@ -190,6 +193,7 @@ def build_fixtures(directory, architecture, zig):
     cases[CLOCK_SLEEP.source] = CLOCK_SLEEP
     cases[LIVE_THREAD_TIMES.source] = LIVE_THREAD_TIMES
     if architecture == 'x86_64':
+        cases[PTRACE.source] = PTRACE
         cases[COMPAT_ATOMICS.source] = COMPAT_ATOMICS
         cases[COMPAT_MUTABLE_CODE.source] = COMPAT_MUTABLE_CODE
     cases[HOST_LOCK_CONTENTION.source] = HOST_LOCK_CONTENTION
@@ -320,6 +324,7 @@ def run_probes(args):
     starting_revision = clean_revision()
     cases = cases_for(architecture)
     if args.platform in ('linux-native-x86_64', 'macos-rosetta'):
+        cases[PTRACE_TASKS] = PTRACE
         cases[X86_COMPAT_ATOMICS] = COMPAT_ATOMICS
         cases[X86_COMPAT_MUTABLE_CODE] = COMPAT_MUTABLE_CODE
     if args.platform in (*NATIVE, 'macos-rosetta'):

@@ -161,6 +161,7 @@
     BOTH(exit, 60, 93, NONE, VFORK)                                                \
     BOTH(exit_group, 231, 94, NONE, VFORK)                                         \
     BOTH(wait4, 61, 260, MMR, BLOCK)                                               \
+    X86(ptrace, 101, SIGNAL, BLOCK)                                                 \
     BOTH(waitid, 247, 95, MMR, BLOCK)                                              \
     BOTH(uname, 63, 160, MMR, 0)                                                   \
     X86(getrlimit, 97, MMR, 0)                                                     \
