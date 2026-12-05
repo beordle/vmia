@@ -1,4 +1,5 @@
 #include "broker.h"
+#include "audio.h"
 #include "children.h"
 #include "signals.h"
 #include "worker_options.h"
@@ -474,6 +475,7 @@ DWORD windows_broker_open(PSID sandbox) { return windows_broker_open_with_serial
 
 HANDLE windows_broker_section(void) { return broker.section; }
 const char *windows_broker_name(void) { return broker.name; }
+DWORD windows_broker_start_audio(int stats) { return windows_audio_start(&broker.instance.instance, stats); }
 
 static LRESULT CALLBACK realtime_window(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message == WM_TIMECHANGE) {

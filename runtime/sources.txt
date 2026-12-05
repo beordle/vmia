@@ -272,6 +272,7 @@ host/win32/image.c
 host/win32/win_hal.c
 host/win32/fd_events.c
 host/win32/control.c
+host/win32/audio.c
 host/win32/snapshot.c
 
 # x86-64 worker on the x86-64 shadow engine (tools/build_windows.sh).
