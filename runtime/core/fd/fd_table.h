@@ -111,6 +111,8 @@ typedef struct KernelFileOps {
     // An enable only records the fd when it changes from off to on.
     void (*async_state)(void *obj, GuestFileAsync *state, unsigned fields);
     int (*stat)(void *obj, KernelStat *out);
+    // Read the target of a symlink itself when opened with O_PATH | O_NOFOLLOW.
+    int64_t (*readlink)(void *obj, char *out, size_t cap);
     int (*statfs)(void *obj, KernelStatfs *out);
     int (*fsync)(void *obj, int data_only);
     int (*chmod)(void *obj, uint32_t mode);

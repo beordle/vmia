@@ -2831,6 +2831,8 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
 static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource resource,
                                 GuestOperation op, const uint64_t args[6]) {
     const KernelFileOps *ops = resource.ops;
+    int flags = guest_resource_open_flags(&resource);
+    if (flags >= 0 && (flags & KOPEN_PATH)) return -LINUX_EBADF;
     // A socket call on any other file (a device, a pipe, an eventfd) is ENOTSOCK, as Linux's
     // sockfd_lookup answers; a socket without the operation is EOPNOTSUPP below.
     if (!guest_socket_kernel(resource)) return -LINUX_ENOTSOCK;

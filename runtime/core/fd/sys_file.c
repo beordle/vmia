@@ -500,18 +500,31 @@ static int64_t sys_fstatfs(KernelFiles *files, const GuestMemory *memory, const 
 
 static int64_t sys_readlinkat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     if ((int64_t)args[3] <= 0) return -LINUX_EINVAL;
-    KernelPath path;
-    int64_t result = resolve_at(files, memory, args[0], args[1], 0, &path);
-    if (result) return result;
+    char name[KERNEL_PATH_MAX];
+    int error = guest_copy_string(memory, args[1], name, sizeof(name));
+    if (error) return error;
     char target[KERNEL_PATH_MAX];
-    const KernelMount *mount = path.mount;
-    result = path.trailing_slash ? -LINUX_EINVAL
-             : mount->ops->readlink ? mount->ops->readlink(mount->fs, path.node, path.rest, target, sizeof(target))
-                                    : -LINUX_EINVAL;
-    kernel_path_release(&path);
+    int fd = (int)args[0];
+    int64_t result;
+    if (!*name) {
+        if (fd == KERNEL_AT_FDCWD) return -LINUX_ENOENT;
+        const GuestFdResource *resource = guest_fd_get(files->table, fd);
+        if (!resource) return -LINUX_EBADF;
+        if (!resource->ops || !resource->ops->readlink) return -LINUX_ENOENT;
+        result = resource->ops->readlink(resource->metadata, target, sizeof(target));
+    } else {
+        KernelPath path;
+        error = kernel_path_resolve(files, fd, name, 0, &path);
+        if (error) return error;
+        const KernelMount *mount = path.mount;
+        result = path.trailing_slash ? -LINUX_EINVAL
+                 : mount->ops->readlink ? mount->ops->readlink(mount->fs, path.node, path.rest, target, sizeof(target))
+                                        : -LINUX_EINVAL;
+        kernel_path_release(&path);
+    }
     if (result < 0) return result;
     size_t size = (size_t)result < args[3] ? (size_t)result : (size_t)args[3];
-    int error = put(memory, args[2], target, size);
+    error = put(memory, args[2], target, size);
     return error ? error : (int64_t)size;
 }
 
