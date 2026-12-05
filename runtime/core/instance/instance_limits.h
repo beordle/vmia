@@ -62,8 +62,13 @@ enum {
     // with ENOMEM beyond, and so does a fork whose child would hold one more.
     KERNEL_OBJECT_HOLDS = 8192,
     KERNEL_INSTANCE_FILE_LOCKS = 4096,
+    KERNEL_INSTANCE_POSIX_LOCK_WAITERS = 1024,
     KERNEL_INSTANCE_EPOLL_WATCHES = 8192,
-    KERNEL_INSTANCE_FIFOS = 128,
+    // Blocking shared epoll waits used to select an exclusive destination.
+    // At capacity, notify all matching registrations so untracked waiters can proceed.
+    KERNEL_INSTANCE_EPOLL_WAITERS = 1024,
+    // Every live pipe owns at least one open description. Index 0 of the object table is unused.
+    KERNEL_INSTANCE_FIFOS = KERNEL_OBJECTS - 1,
     // Threads waiting on futexes of shared memory at once, across the instance (core/event/futex.h).
     // Beyond, a waiter wakes up every millisecond to look at its word again: a spurious wake-up,
     // which callers of FUTEX_WAIT handle.

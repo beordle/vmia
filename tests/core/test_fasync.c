@@ -5,7 +5,10 @@
 #include "check.h"
 #include "errno_map.h"
 #include "core/fd/fasync.h"
+#include "core/instance/instance.h"
+#include "core/instance/process_table.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 static void close_nothing(GuestFdResource resource) { (void)resource; }
@@ -26,6 +29,109 @@ static const Host host = {.async = &host_async};
 static unsigned char guest[64];
 static GuestRegion region;
 static GuestMemory memory;
+
+static int posts;
+static int64_t posted_host;
+static int64_t posted_thread;
+static int64_t post_signal(const KernelSignalTarget *target, int to_thread, const LinuxSignalfdSiginfo *info) {
+    CHECK_EQ(info->ssi_signo, 29);
+    ++posts;
+    posted_host = target->host;
+    posted_thread = to_thread ? target->host_thread : 0;
+    return 0;
+}
+
+static void check_reused_owner(void) {
+    KernelPidTable *records = calloc(1, sizeof(*records));
+    CHECK(records);
+    if (!records) return;
+    KernelProcessTable table;
+    const KernelProcessTableHost process_host = {.post_signal = post_signal};
+    kernel_ptable_format(records);
+    kernel_ptable_attach(&table, records, &process_host, NULL);
+    table.self = kernel_ptable_add_process(&table, 0, 0, 17, 100, 100, NULL);
+    CHECK_EQ(table.self, 1);
+    Instance instance = {.processes = &table};
+    KernelProcess process = {.pid = table.self, .instance = &instance};
+    KernelTask task = {.process = &process};
+    GuestFdTable files;
+    guest_fd_table_init(&files);
+    CHECK_EQ(guest_fd_install(&files, 3, (GuestFdResource){.handle = 33, .close = close_nothing}, 0), 3);
+
+    records->last = KERNEL_PID_MAX - 1;
+    int32_t child = kernel_ptable_add_process(&table, 0, table.self, 17, 200, 200, NULL);
+    CHECK_EQ(child, 300);
+    CHECK_EQ(kernel_fasync_fcntl(&task, &files, &memory, 3, LINUX_F_SETOWN, child), 0);
+    CHECK_EQ(kernel_fasync_set(&task, &files, 3, 1), 0);
+    GuestFileAsync *owner = guest_file_async(guest_fd_file(&files, 3));
+    kernel_fasync_notify(&table, owner, 1, 1, 1);
+    CHECK_EQ(posts, 1);
+    CHECK_EQ(posted_host, 200);
+
+    kernel_ptable_exit(&table, child, 0);
+    KernelWaitResult exited;
+    CHECK_EQ(kernel_ptable_wait_once(&table, table.self, child, KERNEL_WEXITED, &exited, NULL), child);
+    CHECK_EQ(kernel_fasync_fcntl(&task, &files, &memory, 3, LINUX_F_GETOWN, 0), 0);
+    records->last = KERNEL_PID_MAX - 1;
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, table.self, 17, 300, 300, NULL), child);
+    kernel_fasync_notify(&table, owner, 1, 1, 1);
+    CHECK_EQ(posts, 1);
+    CHECK_EQ(kernel_fasync_fcntl(&task, &files, &memory, 3, LINUX_F_GETOWN, 0), 0);
+    GuestFileAsync snapshot = *owner;
+    kernel_fasync_restore_owner(&table, &snapshot, 0);
+    CHECK_EQ(snapshot.owner, 0);
+    snapshot = *owner;
+    kernel_fasync_restore_owner(&table, &snapshot, 1);
+    CHECK_EQ(snapshot.owner, child); // a legacy snapshot only identified its recipient by number
+
+    CHECK_EQ(kernel_fasync_fcntl(&task, &files, &memory, 3, LINUX_F_SETOWN, child), 0);
+    kernel_fasync_notify(&table, owner, 1, 1, 1);
+    CHECK_EQ(posts, 2);
+    CHECK_EQ(posted_host, 300);
+
+    int32_t tid = kernel_ptable_add_thread(&table, child, 400);
+    int32_t thread_owner[] = {LINUX_F_OWNER_TID, tid};
+    uint64_t at = (uint64_t)(uintptr_t)guest;
+    memcpy(guest, thread_owner, sizeof(thread_owner));
+    CHECK_EQ(kernel_fasync_fcntl(&task, &files, &memory, 3, LINUX_F_SETOWN_EX, at), 0);
+    kernel_fasync_notify(&table, owner, 1, 1, 1);
+    CHECK_EQ(posts, 3);
+    CHECK_EQ(posted_thread, 400);
+    kernel_ptable_remove_thread(&table, tid);
+    records->last = tid - 1;
+    CHECK_EQ(kernel_ptable_add_thread(&table, child, 500), tid);
+    kernel_fasync_notify(&table, owner, 1, 1, 1);
+    CHECK_EQ(posts, 3);
+    CHECK_EQ(kernel_fasync_fcntl(&task, &files, &memory, 3, LINUX_F_GETOWN_EX, at), 0);
+    memcpy(thread_owner, guest, sizeof(thread_owner));
+    CHECK_EQ(thread_owner[0], LINUX_F_OWNER_TID);
+    CHECK_EQ(thread_owner[1], 0);
+
+    // A process group's identity lasts as long as any member, even if its leader is reaped.
+    int32_t leader = kernel_ptable_add_process(&table, 0, table.self, 17, 600, 600, NULL);
+    int32_t group;
+    CHECK_EQ(kernel_ptable_job(&table, leader, JOB_SET_GROUP, 0, 0, 0, &group), 0);
+    int32_t member = kernel_ptable_add_process(&table, 0, table.self, 17, 700, 700, NULL);
+    CHECK_EQ(kernel_ptable_job(&table, table.self, JOB_SET_GROUP, member, 0, leader, &group), 0);
+    CHECK_EQ(kernel_fasync_fcntl(&task, &files, &memory, 3, LINUX_F_SETOWN, (uint64_t)-(int64_t)leader), 0);
+    kernel_ptable_exit(&table, leader, 0);
+    CHECK_EQ(kernel_ptable_wait_once(&table, table.self, leader, KERNEL_WEXITED, &exited, NULL), leader);
+    CHECK_EQ(kernel_fasync_fcntl(&task, &files, &memory, 3, LINUX_F_GETOWN, 0), -leader);
+    kernel_fasync_notify(&table, owner, 1, 1, 1);
+    CHECK_EQ(posts, 4);
+    CHECK_EQ(posted_host, 700);
+    kernel_ptable_exit(&table, member, 0);
+    CHECK_EQ(kernel_ptable_wait_once(&table, table.self, member, KERNEL_WEXITED, &exited, NULL), member);
+    records->last = leader - 1;
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, table.self, 17, 800, 800, NULL), leader);
+    CHECK_EQ(kernel_ptable_job(&table, leader, JOB_SET_GROUP, 0, 0, 0, &group), 0);
+    kernel_fasync_notify(&table, owner, 1, 1, 1);
+    CHECK_EQ(posts, 4);
+    CHECK_EQ(kernel_fasync_fcntl(&task, &files, &memory, 3, LINUX_F_GETOWN, 0), 0);
+
+    guest_fd_table_close_all(&files);
+    free(records);
+}
 
 int main(void) {
     region = (GuestRegion){.start = {(uint64_t)(uintptr_t)guest}, .size = sizeof(guest), .permissions = GUEST_READ | GUEST_WRITE};
@@ -89,5 +195,6 @@ int main(void) {
     CHECK(!kernel_fasync_on(&files, 7));
     CHECK_EQ(kernel_fasync_fcntl(&task, &files, &memory, 9, LINUX_F_GETOWN, 0), -LINUX_EBADF);
     guest_fd_table_close_all(&files);
+    check_reused_owner();
     return check_result();
 }

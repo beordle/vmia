@@ -1670,7 +1670,11 @@ static int connect_routed(const GuestSockets *sockets, SocketObject *socket, con
 uint32_t guest_socket_wait_events(GuestFdResource resource, uint32_t requested) {
     const SocketObject *object = resource.metadata;
     const SocketEgress *egress = object->egress;
-    if (!egress || object->type != LINUX_STREAM || egress->state != EGRESS_PENDING) return requested;
+    if (!egress || object->type != LINUX_STREAM || egress->state != EGRESS_PENDING) {
+        if (requested & GUEST_EVENT_RDNORM) requested |= GUEST_EVENT_IN;
+        if (requested & GUEST_EVENT_WRNORM) requested |= GUEST_EVENT_OUT;
+        return requested;
+    }
     return handshake_events(egress) == POLLOUT ? GUEST_EVENT_OUT : GUEST_EVENT_IN;
 }
 
@@ -1718,8 +1722,8 @@ static uint32_t socket_poll(SocketObject *object, uint32_t events) {
             return GUEST_EVENT_OUT | GUEST_EVENT_HUP | (egress->error ? GUEST_EVENT_ERR : 0);
     }
     short returned;
-    short requested = ((events & (GUEST_EVENT_IN | GUEST_EVENT_RDHUP)) ? POLLIN : 0) |
-                      ((events & GUEST_EVENT_OUT) ? POLLOUT : 0);
+    short requested = ((events & (GUEST_EVENT_IN | GUEST_EVENT_RDNORM | GUEST_EVENT_RDHUP)) ? POLLIN : 0) |
+                      ((events & (GUEST_EVENT_OUT | GUEST_EVENT_WRNORM)) ? POLLOUT : 0);
     if (poll_handle(object->handle, requested, 0, &returned)) return GUEST_EVENT_ERR;
     return socket_poll_result(object, events, returned);
 }
@@ -1729,7 +1733,7 @@ uint32_t guest_socket_poll_local_result(GuestFdResource resource, uint32_t event
     socket_state_lock(object);
     uint32_t ready = socket_poll_result(object, events, returned);
     socket_state_unlock(object);
-    return ready;
+    return guest_poll_with_normal(ready);
 }
 
 uint32_t guest_socket_poll(GuestFdResource resource, uint32_t events) {
@@ -1737,7 +1741,7 @@ uint32_t guest_socket_poll(GuestFdResource resource, uint32_t events) {
     socket_state_lock(object);
     uint32_t ready = socket_poll(object, events);
     socket_state_unlock(object);
-    return ready;
+    return guest_poll_with_normal(ready);
 }
 
 typedef struct {

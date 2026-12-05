@@ -153,6 +153,10 @@ struct Instance {
     int (*pin_socket)(Instance *instance, KernelObjectId description, uintptr_t socket);
     void (*reap_sockets)(Instance *instance);
     KernelSharedFifos *fifos;
+    const KernelFifoInodeOps *fifo_inodes;
+    KernelPipePayloads *pipe_payloads;
+    // Optional host commitment of newly used pages in a reserved pipe payload.
+    int (*commit_pipe_payload)(void *bytes, size_t size);
     // signal_send and shared_object (ARCHITECTURE.md) join when their callers move here: the
     // macOS worker's signals with its remote implementation, SysV IPC with 7.3.
 };
@@ -165,8 +169,8 @@ struct Instance {
 // as the process table is: Linux maps it MAP_SHARED before the first fork, Windows puts it in the
 // section each fork child inherits.
 //
-// Layout: every record first, then, last and in a type of its own (KernelChannelPayloads), the
-// channels' message bytes, which a process attaches separately (kernel_channels_attach). Those
+// Layout: every record first, then the channel and pipe payloads. The channels' message bytes
+// (KernelChannelPayloads) are attached separately by kernel_channels_attach. Both payload areas
 // are transient: no snapshot ever saves them. Today a snapshot saves `processes`, `dns` and the
 // files of the tmpfs mounts of `tmpfs` (not the records' bytes), and refuses while a runtime mount
 // exists (core/snapshot/snapshot.c); one that saves more records stops
@@ -208,6 +212,8 @@ typedef struct {
     KernelUevents uevents;
     // Transient, and last: see above.
     KernelChannelPayloads payloads;
+    // Last so a Windows instance can commit everything before the pipe buffers at startup.
+    KernelPipePayloads pipe_payloads;
 } KernelInstanceShared;
 
 // An instance whose state this process reaches directly: what is in `shared`, which the host maps

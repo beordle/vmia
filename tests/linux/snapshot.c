@@ -16,6 +16,9 @@
 //                           main thread's robust list head stays ("robust list kept"); a
 //                           signalfd reads the SIGUSR2 left pending ("signalfd 12"), and a
 //                           directory open by its path is one still ("directory kept")
+//   snapshot pipe-capacity GO_FILE SIZE  checks the capacity of both ends and the bytes queued
+//                           before the snapshot. SIZE=0 keeps the host's initial capacity.
+//   snapshot pipe-slots GO_FILE  checks occupied pipe slots, writer readiness, and queued bytes.
 //   snapshot signal GO_FILE on an x86-64-v3 guest: sets YMM1, raises SIGUSR1, and in the handler
 //                           writes new values for YMM1 into the frame, prints "in handler" and
 //                           waits for GO_FILE; after the handler returns, YMM1 must hold them.
@@ -42,6 +45,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -146,6 +150,66 @@ static void *reader(void *argument) {
 static int fail(const char *what) {
     dprintf(1, "FAILED: %s (%s)\n", what, strerror(errno));
     return 1;
+}
+
+static int pipe_capacity(const char *go, int size) {
+    int ends[2];
+    if (pipe(ends)) return fail("pipe");
+    // Put the write end first in the snapshot's descriptor order.
+    int reader = fcntl(ends[0], F_DUPFD_CLOEXEC, ends[1] + 1);
+    if (reader < 0 || close(ends[0])) return fail("pipe read end");
+    int writer = ends[1];
+    int initial = fcntl(writer, F_GETPIPE_SZ);
+    int capacity = size ? fcntl(writer, F_SETPIPE_SZ, size) : initial;
+    if (capacity <= 0 || fcntl(reader, F_GETPIPE_SZ) != capacity) return fail("set pipe capacity");
+
+    const char payload[] = "queued before restore";
+    if (write(writer, payload, sizeof(payload)) != sizeof(payload)) return fail("write pipe");
+    dprintf(1, "ready: capacity %d (initial %d)\n", capacity, initial);
+    while (access(go, F_OK)) pause_ms(10);
+
+    int read_capacity = fcntl(reader, F_GETPIPE_SZ);
+    int write_capacity = fcntl(writer, F_GETPIPE_SZ);
+    dprintf(1, "capacity after restore: read %d, write %d\n", read_capacity, write_capacity);
+    if (read_capacity != capacity || write_capacity != capacity) return 1;
+    char bytes[sizeof(payload)];
+    if (close(writer) || read(reader, bytes, sizeof(bytes)) != sizeof(bytes) ||
+        memcmp(bytes, payload, sizeof(bytes)) || read(reader, bytes, sizeof(bytes)) != 0)
+        return fail("restored pipe queue");
+    dprintf(1, "PASSED\n");
+    return 0;
+}
+
+static int pipe_slots(const char *go) {
+    enum { PAGE = 4096 };
+    int ends[2];
+    if (pipe2(ends, O_NONBLOCK)) return fail("pipe");
+    // Save the write end first, before the read end that owns the queue record.
+    int reader = fcntl(ends[0], F_DUPFD_CLOEXEC, ends[1] + 1), writer = ends[1];
+    if (reader < 0 || close(ends[0])) return fail("pipe read end");
+    char page[PAGE], byte;
+    memset(page, 'a', sizeof(page));
+    if (fcntl(writer, F_SETPIPE_SZ, 2 * PAGE) != 2 * PAGE ||
+        write(writer, page, sizeof(page)) != sizeof(page) || write(writer, "b", 1) != 1 ||
+        read(reader, page, PAGE - 1) != PAGE - 1)
+        return fail("fill two slots and partly read the first");
+    dprintf(1, "ready: two live slots with two bytes queued\n");
+    while (access(go, F_OK)) pause_ms(10);
+
+    struct pollfd writable = {.fd = writer, .events = POLLOUT};
+    if (poll(&writable, 1, 0) != 0) return fail("a full slot queue must not report POLLOUT");
+    if (write(writer, page, sizeof(page)) != -1 || errno != EAGAIN)
+        return fail("a full slot queue must reject another page");
+    if (fcntl(writer, F_SETPIPE_SZ, PAGE) != -1 || errno != EBUSY)
+        return fail("a partly read buffer must prevent shrink");
+    if (read(reader, &byte, 1) != 1 || byte != 'a' ||
+        poll(&writable, 1, 0) != 1 || !(writable.revents & POLLOUT) ||
+        fcntl(writer, F_SETPIPE_SZ, PAGE) != PAGE || fcntl(reader, F_GETPIPE_SZ) != PAGE ||
+        read(reader, &byte, 1) != 1 || byte != 'b')
+        return fail("drain the first slot, shrink and read the rest");
+    if (close(writer) || read(reader, &byte, 1) != 0) return fail("end of pipe");
+    dprintf(1, "PASSED: occupied slots, write readiness and queued bytes\n");
+    return close(reader) ? fail("pipe read end") : 0;
 }
 
 // A robust list with no entry: its head points at itself.
@@ -383,7 +447,10 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "names")) return names(atoi(argv[2]));
     if (argc == 3 && !strcmp(argv[1], "mapped")) return mapped(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "shm")) return shm(argv[2]);
+    if (argc == 4 && !strcmp(argv[1], "pipe-capacity")) return pipe_capacity(argv[2], atoi(argv[3]));
+    if (argc == 3 && !strcmp(argv[1], "pipe-slots")) return pipe_slots(argv[2]);
     dprintf(2, "usage: snapshot counter N | snapshot state GO_FILE | snapshot signal GO_FILE | snapshot names N |"
-               " snapshot mapped FILE | snapshot shm GO_FILE\n");
+               " snapshot mapped FILE | snapshot shm GO_FILE | snapshot pipe-capacity GO_FILE SIZE |"
+               " snapshot pipe-slots GO_FILE\n");
     return 2;
 }

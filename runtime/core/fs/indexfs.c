@@ -17,7 +17,6 @@
 #include "listing.h"
 #include "core/fs/dcache.h"
 #include "../errno_map.h"
-#include "core/fd/fd_events.h"
 #include "../host_sync.h"
 
 #include <stdio.h>
@@ -370,11 +369,6 @@ static int64_t directory_lseek(void *object, int64_t offset, int whence) {
     return valid ? next : -LINUX_EINVAL;
 }
 
-static uint32_t directory_poll_mask(void *object) {
-    (void)object;
-    return GUEST_EVENT_IN | GUEST_EVENT_OUT;
-}
-
 static int directory_stat(void *object, KernelStat *out) {
     *out = ((IndexFile *)object)->dir->self->status;
     return 0;
@@ -410,7 +404,6 @@ static const KernelFileOps directory_ops = {
     .read = directory_read,
     .lseek = directory_lseek,
     .getdents = directory_getdents,
-    .poll_mask = directory_poll_mask,
     .get_flags = directory_get_flags,
     .set_flags = directory_set_flags,
     .stat = directory_stat,

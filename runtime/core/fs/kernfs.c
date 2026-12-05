@@ -36,7 +36,7 @@ uint8_t kernel_dirent_type(uint32_t mode) {
 
 static uint32_t always_ready(void *object) {
     (void)object;
-    return GUEST_EVENT_IN | GUEST_EVENT_OUT;
+    return GUEST_EVENT_DEFAULT_POLL;
 }
 
 static void generated_statfs(KernelStatfs *out, int64_t fs_magic) {

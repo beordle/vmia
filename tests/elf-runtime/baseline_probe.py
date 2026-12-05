@@ -31,6 +31,12 @@ MMAP_NOREPLACE = 'memory.mmap-noreplace'
 X86_COMPAT_ATOMICS = 'thread.x86-compat-atomics'
 X86_COMPAT_MUTABLE_CODE = 'rewrite.x86-compat-mutable-code'
 PROC_THREAD_TIMES = 'proc.thread-times'
+HOST_LOCK_PEER = 'fd.posix-lock-host-peer'
+TIMERFD_ONE_SHOT = 'fd.timerfd-one-shot'
+TIMERFD_PERIODIC = 'fd.timerfd-periodic'
+NANOSLEEP = 'clock.nanosleep'
+CLOCK_NANOSLEEP_ABSOLUTE = 'clock.nanosleep-absolute'
+ITIMER_REAL = 'clock.itimer-real'
 TARGETS = {
     'linux-native-x86_64': ('Linux', 'x86_64', 'x86_64'),
     'linux-native-aarch64': ('Linux', 'aarch64', 'aarch64'),
@@ -55,12 +61,65 @@ class Case:
     freestanding: bool = True
     network: bool = False
     timeout: int = 60
+    windows_host_scratch: bool = False
 
 
 COMMON = {
     'loader.vdso': Case(FIXTURES / 'vdso.c', stdout=b'vDSO versioned clocks and syscall parity OK\n'),
     'fd.epoll-eventfd': Case(FIXTURES / 'fd_events.c', stdout=b'epoll/eventfd: wake, timeout, pipes and FD reuse OK\n'),
+    TIMERFD_ONE_SHOT: Case(FIXTURES / 'timerfd_gettime.c', ('one-shot',), freestanding=False),
+    TIMERFD_PERIODIC: Case(FIXTURES / 'timerfd_gettime.c', ('periodic',), freestanding=False),
+    NANOSLEEP: Case(FIXTURES / 'nanosleep.c', freestanding=False,
+                    stdout=b'nanosleep waited and reported the remainder on interruption\n'),
+    CLOCK_NANOSLEEP_ABSOLUTE: Case(FIXTURES / 'nanosleep.c', ('absolute',), freestanding=False,
+                                   stdout=b'clock_nanosleep reached the absolute deadline and preserved remainder on interruption\n'),
+    ITIMER_REAL: Case(FIXTURES / 'itimer_real.c', freestanding=False,
+                     stdout=b'ITIMER_REAL belongs to the process and interrupts sleep with SIGALRM\n'),
     PIPE_WAKE: Case(FIXTURES / 'pipe_wake.c', freestanding=False, stdout=b'pipe replies and epoll wakeups OK\n'),
+    'fd.pipe-async': Case(FIXTURES / 'pipe_async.c', freestanding=False,
+                          stdout=b'pipe async signals followed the shared descriptions\n'),
+    'fd.pipe-async-close': Case(FIXTURES / 'pipe_async_close.c', freestanding=False,
+                                stdout=b'last pipe peers sent async signals on close and process death\n'),
+    'fd.pipe-async-siginfo': Case(FIXTURES / 'pipe_async_siginfo.c', freestanding=False,
+                                  stdout=b'pipe notifications kept their poll payload with POLL_IN and SI_SIGIO\n'),
+    'fd.posix-lock-close': Case(FIXTURES / 'posix_lock_close.c', freestanding=False,
+                                stdout=b'guest fd closure released POSIX locks and preserved OFD locks\n'),
+    'fd.posix-lock-vfork-close': Case(FIXTURES / 'posix_lock_vfork.c', ('close',), freestanding=False,
+                                      windows_host_scratch=True,
+                                      stdout=b'vfork child closes preserved the parent POSIX lock\n'),
+    'fd.posix-lock-vfork-owner': Case(FIXTURES / 'posix_lock_vfork.c', ('owner',), freestanding=False,
+                                      windows_host_scratch=True,
+                                      stdout=b'vfork child owned its POSIX lock and released it on exit\n'),
+    'fd.posix-lock-vfork-exec': Case(FIXTURES / 'posix_lock_vfork.c', ('exec',), freestanding=False,
+                                     windows_host_scratch=True,
+                                     stdout=b'vfork child kept its own POSIX lock across exec and released it on exit\n'),
+    'fd.posix-lock-vfork-exec-cloexec': Case(FIXTURES / 'posix_lock_vfork.c', ('exec-cloexec',), freestanding=False,
+                                            windows_host_scratch=True,
+                                            stdout=b'vfork exec closed an alias and released only the child POSIX lock\n'),
+    'fd.posix-lock-vfork-exec-tmpfs': Case(FIXTURES / 'posix_lock_vfork.c', ('exec', '/dev/shm'), freestanding=False,
+                                           stdout=b'vfork child kept its own POSIX lock across exec and released it on exit\n'),
+    'fd.posix-lock-deadlock': Case(FIXTURES / 'posix_lock_deadlock.c', freestanding=False,
+                                    stdout=b'POSIX lock cycle returned EDEADLK and original waiter finished\n'),
+    'fd.posix-lock-interrupt': Case(FIXTURES / 'posix_lock_interrupt.c', freestanding=False,
+                                     stdout=b'F_SETLKW returned EINTR or restarted according to the signal action\n'),
+    'fd.posix-lock-range': Case(FIXTURES / 'posix_lock_range.c', freestanding=False,
+                                 stdout=b'record lock bounds included the maximum file offset\n'),
+    'fd.posix-lock-opath': Case(FIXTURES / 'posix_lock_opath.c', freestanding=False,
+                                 stdout=b'O_PATH rejected lock operations and preserved locks on close\n'),
+    'fd.fcntl-opath': Case(FIXTURES / 'fcntl_opath.c', freestanding=False,
+                           stdout=b'fcntl checked path FD access and preserved descriptor operations\n'),
+    'fd.opath-ioctl-getdents': Case(FIXTURES / 'opath_ioctl_getdents.c', freestanding=False,
+                                   stdout=b'O_PATH kept path operations and rejected ioctl and getdents\n'),
+    'fd.posix-lock-query': Case(FIXTURES / 'posix_lock_query.c', freestanding=False, windows_host_scratch=True,
+                                 stdout=b'record lock queries preserved input fields and reported conflicting owners\n'),
+    'fd.pipe-record-locks': Case(FIXTURES / 'pipe_record_locks.c', ('pipe',), freestanding=False,
+                                 stdout=b'pipe inode locks followed the POSIX owner and open description lifetime\n'),
+    'fd.fifo-record-locks': Case(FIXTURES / 'pipe_record_locks.c', ('fifo',), freestanding=False,
+                                 stdout=b'pipe inode locks followed the POSIX owner and open description lifetime\n'),
+    'fd.unix-record-locks': Case(FIXTURES / 'unix_record_locks.c', freestanding=False,
+                                  stdout=b'AF_UNIX kept POSIX and OFD lock ownership across fork and rights transfer\n'),
+    'fd.tmpfs-dir-record-locks': Case(FIXTURES / 'tmpfs_dir_record_locks.c', freestanding=False,
+                                       stdout=b'tmpfs directory locks and offsets followed their owners\n'),
     'net.tcp-http': Case(FIXTURES / 'tcp_http.c', network=True,
                          stdout=b'TCP HTTP over IPv4 and IPv6, epoll and half-close OK\n'),
     'thread.pthread-tls-join': Case(FIXTURES / 'pthread_tls.c', freestanding=False,
@@ -88,6 +147,8 @@ COMPAT_ATOMICS = Case(FIXTURES / 'rosetta_compat_atomic_x86_64.S')
 COMPAT_MUTABLE_CODE = Case(FIXTURES / 'rosetta_compat_mutable_code_x86_64.S')
 LIVE_THREAD_TIMES = Case(FIXTURES / 'proc_thread_times.c', freestanding=False,
                          stdout=b'live thread CPU time advanced in /proc\n')
+HOST_LOCK_CONTENTION = Case(FIXTURES / 'posix_lock_host_peer.c', freestanding=False,
+                           stdout=b'native and guest POSIX and OFD locks contended on one inode\n')
 SERIAL = {
     'devices.serial-pty': Case(FIXTURES / 'serial_port.c', freestanding=False,
                                stdout=b'host serial PTY round trip and hangup OK\n'),
@@ -131,6 +192,7 @@ def build_fixtures(directory, architecture, zig):
     if architecture == 'x86_64':
         cases[COMPAT_ATOMICS.source] = COMPAT_ATOMICS
         cases[COMPAT_MUTABLE_CODE.source] = COMPAT_MUTABLE_CODE
+    cases[HOST_LOCK_CONTENTION.source] = HOST_LOCK_CONTENTION
     for source, case in cases.items():
         output = elf_path(directory, architecture, case)
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -201,6 +263,9 @@ def check_directory_cookies(args, binary, case):
 
 def check_case(args, name, case, binary):
     command = command_for(args, binary, case)
+    if name == HOST_LOCK_PEER and args.platform == 'linux-worker-x86_64':
+        # The native coordinator starts the worker and must stay outside its instance.
+        command = [binary, args.worker]
     if name == 'loader.static-pie' and TARGETS[args.platform][2] == 'x86_64':
         check_x86_static(command)
     elif name == 'memory.red-zone-x86-64':
@@ -226,6 +291,13 @@ def check_case(args, name, case, binary):
                 command = [args.worker, 'run', '--rootfs', temporary, '/' + binary.name]
                 result = run([*command, *case.arguments], environment=environment, timeout=case.timeout,
                              start_new_session=True)
+        elif args.platform.startswith('windows-') and case.windows_host_scratch:
+            with tempfile.TemporaryDirectory(prefix='baseline-lock-') as temporary:
+                (Path(temporary) / 'tmp').mkdir()
+                root = 'Z:' + temporary.replace('/', '\\') if args.platform == 'windows-crossover' else temporary
+                command[-1:-1] = ['--mount', f'/={root}', '--env', 'TMPDIR=/tmp']
+                result = run([*command, *case.arguments], environment=environment, timeout=case.timeout,
+                             start_new_session=os.name == 'posix')
         else:
             result = run([*command, *case.arguments], environment=environment, timeout=case.timeout,
                          start_new_session=os.name == 'posix')
@@ -253,6 +325,8 @@ def run_probes(args):
     if args.platform in (*NATIVE, 'macos-rosetta'):
         cases[PROC_THREAD_TIMES] = LIVE_THREAD_TIMES
         cases['clock.sleep'] = CLOCK_SLEEP
+    if args.platform in (*NATIVE, 'linux-worker-x86_64'):
+        cases[HOST_LOCK_PEER] = HOST_LOCK_CONTENTION
     if args.platform in (*NATIVE, 'linux-worker-x86_64', 'macos-arm64', 'macos-rosetta'):
         cases[DIRECTORY_COOKIES] = DIRECTORY
         cases[PIPE_SIGNAL] = PIPE_INTERRUPTION

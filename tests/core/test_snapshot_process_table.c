@@ -53,6 +53,8 @@ static void check_version_1(void) {
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 501, "/bin/init"), 1);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 1, SIGCHLD_, 600, 601, NULL), 2);
     CHECK_EQ(kernel_ptable_add_thread(&table, 2, 602), 3);
+    CHECK_EQ(kernel_ptable_add_thread(&table, 2, 603), 4);
+    kernel_ptable_remove_thread(&table, 4);
     static const char cmdline[] = "sh\0-c\0true";
     char *argv[] = {"sh", "-c", "true"};
     CHECK_EQ(kernel_ptable_set_program(&table, 2, "sh", "/bin/sh", 3, argv), 0);
@@ -87,6 +89,7 @@ static void check_version_1(void) {
     CHECK_EQ(back->standard_gid, 100);
     CHECK_EQ(back->flags, KERNEL_PID_TABLE_SETUID);
     CHECK_EQ(back->last, records->last);
+    CHECK_EQ(back->last_identity, records->last_identity);
     CHECK(!memcmp(&back->terminals[0], &records->terminals[0], sizeof(back->terminals[0])));
     KernelProcessTable restored;
     kernel_ptable_attach(&restored, back, NULL, NULL);
@@ -98,6 +101,8 @@ static void check_version_1(void) {
         CHECK_EQ(now.parent, was.parent);
         CHECK_EQ(now.pgid, was.pgid);
         CHECK_EQ(now.sid, was.sid);
+        CHECK_EQ(now.identity, was.identity);
+        CHECK_EQ(now.group_identity, was.group_identity);
         CHECK_EQ(now.kind, was.kind);
         CHECK_EQ(now.state, was.state);
         CHECK(now.start_ns == was.start_ns && now.robust_list == was.robust_list);
@@ -112,8 +117,14 @@ static void check_version_1(void) {
     CHECK_EQ(view.program.cmdline_length, sizeof(cmdline));
     CHECK(!memcmp(view.program.cmdline, cmdline, sizeof(cmdline)));
 
-    // Cut short anywhere, it is refused.
+    // The allocation counter is a trailing field. Older snapshots recover it from their records.
+    size_t before_counter = payload.size - sizeof(uint64_t);
+    KernelPidTable *without_counter = read_payload(payload.data, before_counter, kernel_snapshot_process_table_version(records), &error);
+    CHECK_EQ(error, 0);
+    CHECK_EQ(without_counter->last_identity, records->last_identity - 1);
+    free(without_counter);
     for (size_t size = 0; size < payload.size; size += 7) {
+        if (size == before_counter) continue;
         KernelPidTable *cut = read_payload(payload.data, size, 1, &error);
         CHECK_EQ(error, -LINUX_EINVAL);
         free(cut);

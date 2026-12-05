@@ -68,6 +68,10 @@ int nt_decode_name(const wchar_t *name, size_t length, char out[256]);
 // FILE_ATTRIBUTE_* of an open handle. 0 or a negative Linux errno.
 int nt_attributes(HANDLE handle, DWORD *attributes);
 
+// Whether the host could query the connection state of this named pipe. On success
+// writes 1 for a connected peer or 0 for a disconnected or closing peer.
+int nt_pipe_connected(HANDLE handle, int *connected);
+
 // stat(2) of an open handle of `type` (GetFileType): a disk file or directory with its real times,
 // sizes, index and volume; a pipe or a character device with only its type. A file belongs to the
 // owner its attribute records (nt_owner_read), else to the standard user (--user), with the mode

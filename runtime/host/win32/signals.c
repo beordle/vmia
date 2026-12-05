@@ -2,6 +2,7 @@
 #include "threads.h"
 #include "../../core/errno_map.h"
 #include "../../core/host_sync.h"
+#include "core/instance/process_table.h"
 #include "core/task/sys_signal.h"
 #include "core/event/waiter.h"
 
@@ -16,10 +17,22 @@
 
 enum { SIGSTOP_ = 19, SIGTSTP_ = 20, SIGTTIN_ = 21, SIGTTOU_ = 22 };
 
+enum { THREAD_SIGNAL_SLOTS = 128 };
+enum { THREAD_SIGNAL_FREE, THREAD_SIGNAL_WRITING, THREAD_SIGNAL_READY };
+
+typedef struct {
+    _Atomic uint32_t state;
+    int32_t tid;
+    uint64_t order;
+    LinuxSignalfdSiginfo info;
+} ThreadSignal;
+
 // A process's mailbox: what other processes send it. It holds no pointers, so it works mapped
 // anywhere.
 typedef struct {
     KernelSignalQueue queue;
+    _Atomic uint64_t thread_order;
+    ThreadSignal threads[THREAD_SIGNAL_SLOTS];
 } Mailbox;
 
 // The mailbox of a thread that runs a vfork child (windows_signals_vfork_begin): what other
@@ -163,6 +176,45 @@ static int64_t post_to_vfork_mailbox(int64_t host, uint32_t thread, HostSignalTa
     return post_mapped(mapping, host, sizeof(VforkMailbox), offset, info);
 }
 
+// Thread-directed signals carry the destination separately from siginfo. Independent threads
+// may have the same standard signal pending, so they cannot share the process queue's slots.
+static int64_t queue_thread_signal(int64_t host, int32_t tid, const LinuxSignalfdSiginfo *info) {
+    wchar_t name[WINDOWS_OBJECT_NAME_CHARS], event[WINDOWS_OBJECT_NAME_CHARS];
+    mailbox_names(host, name, event);
+    HANDLE mapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, name);
+    if (!mapping) return -LINUX_ESRCH;
+    Mailbox *box = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(*box));
+    HANDLE arrived = box ? OpenEventW(EVENT_MODIFY_STATE, FALSE, event) : NULL;
+    int64_t result = -LINUX_ESRCH;
+    if (arrived) {
+        result = -LINUX_EAGAIN;
+        for (unsigned i = 0; i < THREAD_SIGNAL_SLOTS; ++i) {
+            ThreadSignal *entry = &box->threads[i];
+            uint32_t free = THREAD_SIGNAL_FREE;
+            if (!atomic_compare_exchange_strong(&entry->state, &free, THREAD_SIGNAL_WRITING)) continue;
+            entry->tid = tid;
+            entry->info = *info;
+            entry->order = atomic_fetch_add(&box->thread_order, 1);
+            atomic_store(&entry->state, THREAD_SIGNAL_READY);
+            SetEvent(arrived);
+            result = 0;
+            break;
+        }
+        CloseHandle(arrived);
+    }
+    if (box) UnmapViewOfFile(box);
+    CloseHandle(mapping);
+    return result;
+}
+
+int64_t windows_signal_post_resolved(const KernelSignalTarget *target, int to_thread, const LinuxSignalfdSiginfo *info) {
+    if (target->vfork)
+        return post_to_vfork_mailbox(target->host, (uint32_t)target->host_thread,
+                                     to_thread ? HOST_SIGNAL_VFORK_THREAD : HOST_SIGNAL_VFORK, info);
+    if (to_thread) return queue_thread_signal(target->host, (int32_t)target->host_thread, info);
+    return post_to_mailbox(target->host, info);
+}
+
 // Posting, with the registry locked so that the receivers stay: the threads a signal is for
 // wake from an interruptible wait (windows_thread_interrupt), as Windows interrupts none of them.
 typedef struct {
@@ -287,11 +339,28 @@ static const Host host = {.thread = &host_thread, .proc = &host_proc};
 // a signal taken from the mailbox is posted before another thread finds the mailbox empty.
 static SRWLOCK draining = SRWLOCK_INIT;
 
+static void drain_threads(Mailbox *box) {
+    for (;;) {
+        ThreadSignal *next = NULL;
+        for (unsigned i = 0; i < THREAD_SIGNAL_SLOTS; ++i) {
+            ThreadSignal *entry = &box->threads[i];
+            if (atomic_load(&entry->state) == THREAD_SIGNAL_READY && (!next || entry->order < next->order))
+                next = entry;
+        }
+        if (!next) return;
+        int32_t tid = next->tid;
+        LinuxSignalfdSiginfo info = next->info;
+        atomic_store(&next->state, THREAD_SIGNAL_FREE);
+        post((Posting){.process = signals.process, .tid = tid, .info = &info});
+    }
+}
+
 static void drain(void) {
     AcquireSRWLockExclusive(&draining);
     LinuxSignalfdSiginfo info;
     while (kernel_signal_queue_take(&signals.mailbox->queue, ~UINT64_C(0), &info))
         post((Posting){.process = signals.process, .info = &info});
+    drain_threads(signals.mailbox);
     AcquireSRWLockShared(&signals.vfork_lock);
     for (VforkMailboxes *entry = signals.vfork_mailboxes; entry; entry = entry->next) {
         while (kernel_signal_queue_take(&entry->mailbox->process, ~UINT64_C(0), &info))
@@ -385,7 +454,12 @@ int windows_signals_init(KernelProcess *process, const KernelBlockHooks *block,
     int stale = GetLastError() == ERROR_ALREADY_EXISTS;
     signals.mailbox = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(Mailbox));
     if (!signals.mailbox) return -1;
-    if (stale) kernel_signal_queue_clear(&signals.mailbox->queue);
+    if (stale) {
+        kernel_signal_queue_clear(&signals.mailbox->queue);
+        atomic_store(&signals.mailbox->thread_order, 0);
+        for (unsigned i = 0; i < THREAD_SIGNAL_SLOTS; ++i)
+            atomic_store(&signals.mailbox->threads[i].state, THREAD_SIGNAL_FREE);
+    }
     HANDLE thread = CreateThread(NULL, 64 * 1024, drain_mailbox, NULL, 0, NULL);
     if (!thread) return -1;
     CloseHandle(thread);

@@ -79,7 +79,7 @@
 | 宿主文件、宿主管道的状态标志 | 描述 | 宿主 `fcntl(F_SETFL)`，是（`ofd-flags-fork-host`、`ofd-flags-fork-pipe`） | 否：`WindowsFile.flags` 是每个进程的一份（`host/win32/host_file.c:58`），`fork` 时复制（`ofd-flags-fork-host`、`ofd-flags-fork-pipe` 失败） | 宿主，是（码） | 打开标志存在每条 FILES 记录里 | `FileDescription.statusFlags` |
 | `O_APPEND` 写 | 描述加 inode | 宿主，是 | `FILE_WRITE_TO_END_OF_FILE`，原子，是（码） | 宿主，是 | — | — |
 | tmpfs 普通文件的偏移和状态标志 | 描述 | fork、vfork + exec 和 SCM_RIGHTS 均共享实例描述的偏移及状态标志 | 同左，接收进程按描述号接入 | macOS 的 tmpfs 是进程自己的整棵树（2.6） | TMPFS 记录含挂载名、inode、偏移、打开标志；快照仍按单进程格式保存 | `tmpfs.regularFileFD` 是 `FileDescription` |
-| `F_SETOWN`/`O_ASYNC` | 描述 | 描述对象里（`core/fasync.h`），宿主 fd 的描述共享，但 core 的 `GuestFileAsync` 在每个进程的内存里：`fork` 后父子各一份（码，未探） | 同左；Windows 还没有 `HostAsync`（smoke 的 `async-*` 已列） | 码 | 不存 | `FileDescription.asyncHandler` |
+| `F_SETOWN`/`O_ASYNC` | 描述 | core 管道把订阅、接收者及注册凭据存进实例共享打开描述。实例进程表按编号和生命周期身份匹配接收者。宿主文件由 `HostAsync` 观察 | core 管道同左，宿主文件没有 `HostAsync` | 进程内描述 | 实例共享匿名管道使用 PIPE 第 4 版 | `FileDescription.asyncHandler` |
 | `AF_UNIX` socket（含 `socketpair`） | 描述（端点） | 实例共享内存，是（`tests/linux/unix.c`） | 同左，是 | 宿主 socket，是（码） | 拍摄拒绝（"AF_UNIX sockets are not saved"） | `unix.EndpointFD` |
 | 宿主 TCP/UDP socket | 描述 | 宿主 fd，`fork` 共享，是（`tcp-listener-fork`）；`SCM_RIGHTS` 拒绝（`tcp-listener-scm`） | TCP listener、已连接的 TCP 和 UDP 随 fork 和 vfork + exec 继承，含 UDP 代理关联和 DNS 合成应答；这些 socket 也可经 `AF_UNIX SCM_RIGHTS` 按实例描述号传递 | 宿主 fd，是（码） | CLOSED：连接不跨恢复（设计如此） | netstack 端点，`state` 里存连接 |
 
@@ -87,7 +87,7 @@
 
 | 对象 | Linux 作用域 | Linux worker | Windows x64 worker | macOS worker | 快照 | gVisor |
 | --- | --- | --- | --- | --- | --- | --- |
-| `pipe()` | 描述（缓冲在管道 inode） | 宿主管道，是 | 宿主命名管道（`host/win32/host_pipe.c`），继承，是；状态标志见 2.2 | 宿主管道，是 | HOST_PIPE：缓冲里的字节由 `tee`/`PeekNamedPipe` 读出存下，两端按管道键配对，跨宿主可以；多进程时同一管道的键要跨进程相同（Windows 的键是 worker pid 加序号，`fork` 后是否相同未查） | `pipe.Pipe`，缓冲存进快照 |
+| `pipe()` | 队列和创建者归属在管道 inode，状态标志在打开描述 | core 实例共享管道 | 同 Linux worker | 宿主管道 | PIPE 按队列键恢复创建者 `fsuid/fsgid`、权限和缓冲。每次重开的状态标志单独恢复。旧的 HOST_PIPE 记录仍可读取 | `pipe.Pipe`，缓冲存进快照 |
 | 宿主目录里的 FIFO | inode | 宿主 FIFO，是（`fifo-fork-host`） | 否：宿主目录没有 `mknod`（`EPERM`，`fifo-fork-host`） | 宿主，是（码） | — | — |
 | tmpfs 里的 FIFO | inode | 否：每个进程一个 `core/pipe.c` 管道（`core/fs/tmpfs.c:1057` `fifo_of`），`fork` 后子进程写进自己的副本（`fifo-fork-tmpfs`） | 否：子进程找不到读端（`ENXIO`，`fifo-fork-tmpfs`） | 码：同左 | 管道内容不存（11-snapshot.md"尚缺"） | 同普通管道 |
 | eventfd | 描述 | 否：`core/epoll.c` 的进程内计数器（`KSCOPE_PROCESS`，`tests/core/test_scope.c` 的豁免），`fork` 复制（`eventfd-fork`）；`SCM_RIGHTS` 拒绝（`eventfd-scm`） | 否：子进程里不存在（`eventfd-fork`） | 码：`host/darwin/fd_events.c` 的计数器，进程内 | EVENTFD 记录，每个描述一次；跨宿主可以 | `eventfd.EventFileDescription` |
@@ -101,7 +101,7 @@
 | 对象 | Linux 作用域 | Linux worker | Windows x64 worker | macOS worker | 快照 | gVisor |
 | --- | --- | --- | --- | --- | --- | --- |
 | `flock`，宿主文件 | inode 上，属主是描述 | 宿主 `flock`，是（`flock-fork-host`、`flock-inherited-host`） | 实例共享的锁表（`host/win32/file_locks.c`），描述号随 `fork` 交接，是（同两个探针） | 宿主，是（码） | 不存：锁只在宿主内核或 Windows 的锁表里，core 不知道有哪些锁（缺） | `FileLocks.bsd`，属主是描述 |
-| POSIX 记录锁，宿主文件 | inode 上，属主是进程 | 宿主 `fcntl`，属主是宿主进程，是（`fcntl-lock-fork-host`、smoke 的 `fcntl-getlk`、`fcntl-setlkw`）。不确定（码）：`vfork` 子进程在父进程的宿主进程里运行，它的锁记在父进程名下；worker 自己打开再关闭同一文件会按 POSIX 规则放掉 guest 的锁 | 实例锁表，是（`fcntl-lock-fork-host`） | 宿主，是（码） | 不存（缺） | `FileLocks.posix`，属主是线程组 |
+| POSIX 记录锁，宿主文件 | inode 上，属主是进程 | 宿主 `fcntl`，普通 fork 有独立属主。实测 `vfork` 子进程重新打开并关闭文件会释放父锁，加锁会记到父 PID 并在子进程退出后残留（`fd.posix-lock-vfork-*`） | 实例锁表按 guest PID 记账 | 宿主，是（码） | 不存（缺） | `FileLocks.posix`，属主是线程组 |
 | OFD 锁，宿主文件 | inode 上，属主是描述 | 宿主，是（`ofd-lock-fork-host`） | 实例锁表，是 | 否（码）：Darwin 没有 `F_OFD_SETLK`，`host/posix/host_file.c` 交回 core，core 只在进程内记（`core/file_lock.h`） | 不存（缺） | 同 POSIX，属主是描述 |
 | 三种锁，tmpfs 和其他 core 自己的文件 | 同上 | 否：`core/file_lock.c` 的表在进程内（`flock-fork-tmpfs`、`flock-inherited-tmpfs`、`fcntl-lock-fork-tmpfs`、`ofd-lock-fork-tmpfs`）。早先在 `fork` 之前加锁的写法会"通过"，只因子进程复制了父进程的锁表 | 否（同四个探针） | 否（码） | 不存（缺） | 同上，每个 inode 一份 |
 | 租约（`F_SETLEASE`） | inode | 实例共享表（`KernelInstanceShared.leases`），是（smoke 的 `lease-*`） | 是 | 否（码）：没有实例共享内存时每个进程一份（`core/instance.h` 的 `leases` 注释） | 不存（快照只存进程表、fake-ip 表和 tmpfs） | `FileLocks` 旁 |
@@ -158,7 +158,7 @@
 | G10 | inotify 永不触发 | 全部 | 文件监视的程序（编辑器、构建监视）不刷新，悄悄 | 探针 |
 | G11 | macOS 接入 `KernelInstanceShared` | macOS ARM64 | 已共享 `/dev/shm` 和 socketpair 队列，普通文件可通过 SCM_RIGHTS 跨进程传递。具名 AF_UNIX、事件对象、共享 futex 和进程控制仍分阶段接入 | 探针 |
 | R1 | Windows `pread`/`pwrite` 临时移动共享的文件指针 | Windows x64 | 另一个进程同时 `read` 用错偏移 | 码（注释自己说了） |
-| R2 | Linux worker 上 POSIX 记录锁的属主是宿主进程 | Linux | `vfork` 子进程的锁记在父进程名下；worker 内部打开再关闭同一文件会放掉锁 | 码，待确认 |
+| R2 | Linux worker 上宿主文件 POSIX 锁的属主是宿主进程 | Linux | `vfork` 父子共用宿主进程，子进程重复打开再关闭同一文件会释放父锁，子进程加锁以父 PID 持有，退出后仍在 | 同一 ELF 的两个探针已确认，Linux worker 的实例 tmpfs 两项通过 |
 
 当前实现状态见 [23-roadmap.md](23-roadmap.md) 和 [90-known-defects.md](90-known-defects.md)。
 
@@ -264,6 +264,10 @@ Linux x86-64 和 Windows x64 在共享实例中使用 `core/event/shared_events.
 
 共享 epoll 可以查看 eventfd、timerfd、AF_UNIX、tmpfs FIFO、继承的宿主管道和已接入交接的 TCP/UDP 的就绪状态，即使等待者已经关闭目标 fd。关注项用描述身份和注册时的 fd 号匹配，跨进程共用 edge-triggered 和 one-shot 状态。TCP 进入监听或已连接状态后可以注册共享关注项，先前注册的本地关注项继续由注册进程维护。
 
+嵌套 epoll 的上层边沿由下层关注项的就绪变化驱动。core 在采样时记录下层各来源的就绪位和代数，并为有新就绪的 epoll 推进可读代数。上层关注项各自记录已交付的代数。这样即使两次等待之间没观察到下层变空，也能报告读空再写入产生的新边沿。
+
+共享管道的独占订阅按队列及其生命周期组织。通过不同打开描述关注同一个 FIFO 的等待者共用一张订阅表，各关注项仍通过原描述匹配和回收。数据就绪按队列通知普通等待者和一个匹配的独占睡眠者，对端关闭时通知所有已就绪的等待者。
+
 宿主对象的就绪状态归 `core/event/host_ready.*`，以实例内打开描述的编号和代次为键。持有者通过本地门铃转发线程探测有关注项的原生管道和 socket，再将观测结果写入实例并唤醒等待者。`host/posix/host_events.c` 和 `host/win32/fd_events.c` 提供原始就绪查询。关注项不保留宿主句柄，最后一个持有者关闭或退出后清理。当前转发线程以 5 ms 为间隔重查宿主状态，读写管道、收发 socket 数据和接受连接也会触发重查。仅发生于两次观测之间的宿主状态变化可能被合并。
 
 - **eventfd**：一个 64 位计数加一个门铃点，放在 `KernelEventRecord` 里；读写在锁下，等待和 poll 走门铃。这正是 [07-instance.md](07-instance.md) 7.3 原来的计划，只是把"宿主共享内存加宿主管道"换成实例共享内存加门铃（与 `AF_UNIX` 一致，三个宿主一份代码）。
@@ -274,7 +278,23 @@ Linux x86-64 和 Windows x64 在共享实例中使用 `core/event/shared_events.
 
 ### 5.5 G4 锁
 
-Linux x86-64 的 tmpfs 和 Windows x64 的 tmpfs、宿主磁盘文件用实例锁表。核心锁集按设备号和 inode 匹配。POSIX 锁按 guest pid 记账，关闭该 inode 的任一描述符就释放进程的锁。OFD 和 flock 按带代数的对象号记账，fork 后继承的描述可以解除同一把锁。最后一个跨进程引用消失或属主退出时，回收记录并响门铃。
+Linux x86-64 的 tmpfs 和 Windows x64 的 tmpfs、宿主磁盘文件用实例锁表。核心锁集按设备号和 inode 匹配。POSIX 锁按 guest pid 记账，core 在关闭该 inode 的任一描述符时释放进程的锁。对于使用宿主记录锁的文件，core 在同一个关闭路径请求宿主解锁，即使其他 guest FD 仍引用源打开描述。OFD 和 flock 按带代数的对象号记账，fork 后继承的描述可以解除同一把锁。最后一个跨进程引用消失或属主退出时，回收记录并响门铃。
+
+匿名管道和 tmpfs FIFO 由 core 的实例锁表协调。读、写两端按 inode 冲突，各自的 OFD 锁跟随打开描述。端点只剩 `SCM_RIGHTS` 队列中的引用时继续保留 OFD 锁，丢弃队列里的最后一个引用时回收（`fd.pipe-record-locks`、`fd.fifo-record-locks`）。
+
+tmpfs 目录复用实例打开描述。目录位置和 OFD 锁随同一个描述经过 fork、exec 和 `SCM_RIGHTS`，POSIX 锁仍按 inode 和进程归属（`fd.tmpfs-dir-record-locks`）。
+
+AF_UNIX socket 使用同一实例锁表。其锁身份由独立的 socket 命名空间和带代次的端点引用确定。POSIX 锁仍归 guest PID，OFD 锁随端点经过 fork 和 `SCM_RIGHTS`，在端点失去最后一个引用时释放（`fd.unix-record-locks`）。
+
+Linux 的宿主文件锁也和实例外进程互斥。`fd.posix-lock-host-peer` 把一个原生进程和 guest 放在同一 inode 上，验证原生进程的 POSIX 锁会阻挡 guest 的 POSIX 和 OFD 请求，guest 持有的两种锁也会阻挡原生进程。关闭 guest 的重复 FD 会释放 guest 的 POSIX 锁，保留仍有引用的 OFD 锁。调整 Linux 的 `vfork` 锁属主时，这些冲突和释放行为都要保留。
+
+实例锁表在发布进程的退出状态前回收它的 POSIX 锁。broker 回收进程时，进程表先认领退出，锁表清理完成后再让父进程收到退出通知并从 `waitpid` 返回。tmpfs 上的子进程跨 `vfork` 和 `execve` 保持同一锁属主，退出后父进程可立即取锁（`fd.posix-lock-vfork-exec-tmpfs`）。Linux worker 的宿主文件路径里，子进程在 `execve` 前拿到的 POSIX 锁实测仍挂在父宿主进程（`fd.posix-lock-vfork-exec`）。
+
+Linux 的原生 POSIX 记录锁按宿主 `files_struct` 区分属主，对外报告加锁方的宿主进程号。当前 `vfork` 父子共用同一宿主 FD 表。子进程关闭继承的 guest FD 时，父进程的引用仍保留宿主 FD。子进程重新打开同一 inode 再关闭时，宿主会释放父进程的锁。子进程在 `execve` 时因 `FD_CLOEXEC` 关闭别名，实测也会把父子两段锁一起释放（`fd.posix-lock-vfork-exec-cloexec`）。原生 Linux 和 CrossOver 只释放子进程的锁。
+
+在隔离 Linux VM 的最小实验中，为每个逻辑属主设置独立的宿主进程执行原生 `fcntl`。原生观察者能看到两个独立属主，数据 FD 的打开和关闭不改变锁，执行 `execve` 的调用方也能继续使用原来的锁属主。若采用这一方案，core 按 guest PID 决定关闭、`FD_CLOEXEC` 和退出触发的清理。Linux host 负责 IPC、实际加解锁和宿主属主号映射，OFD 锁继续由原打开描述处理。接入时还需验证普通 fork、阻塞请求取消和实例外进程互斥。
+
+实例锁表在同一把锁下检查冲突和登记阻塞的 POSIX 请求。沿当前的冲突锁检查属主的等待链，发现循环时返回 `EDEADLK`。锁范围变化后，检查按当前记录重新查找阻塞者。请求结束或进程退出时清除等待记录。OFD 和 flock 使用打开描述作为属主，沿用原有等待路径。
 
 Linux 宿主文件继续通过宿主内核加锁。Windows x64 的磁盘锁在本实例内协调。缺少实例的 Windows worker 保留原有宿主锁实现。持久化锁记录归入快照格式 1。
 
@@ -324,7 +344,7 @@ ARM64 的第一段闭环复用 `KernelInstanceShared`、实例对象号和 core 
 | 共享 futex 的等待者（Windows） | 实例的共享 futex 表 | 不存：恢复的实例从空表开始 | 瞬态：恢复后重新等待 |
 | 共享匿名内存的身份 | 实例的对象表（4.2）给每个共享匿名映射一个号，宿主的内存（Linux 的共享匿名内存，Windows 的 section）是加速器 | 按每个进程的内容存；恢复时每段连续的共享映射一个新对象 | 单进程能；多进程要 7.3 的 OBJECTS 节把号存下来 |
 | `fork` 后共享的描述的身份 | Linux、macOS：宿主描述；core 里是两个各自的 `GuestFileDescription` | 只在一个进程里按指针去重 | 多进程不能，需要 5.2 的描述号 |
-| `F_SETOWN`、`O_ASYNC` | core（描述里） | 不存 | 能，只是没写 |
+| `F_SETOWN`、`O_ASYNC` | core（描述里） | 实例共享匿名管道记录在 PIPE 第 4 版 | 用恢复后的 guest 进程表核对接收者身份 |
 | 间隔定时器、rlimit（除 fd 和 core） | 宿主或没有 | 不存 | G9 之后能 |
 
 ### 7.3 格式 1 需要的增补

@@ -11,34 +11,38 @@
 
 int kernel_lock_range(const LinuxFlock *request, int64_t base, int64_t *start, int64_t *end) {
     if (__builtin_add_overflow(base, request->start, start)) return -LINUX_EOVERFLOW;
+    if (*start < 0) return -LINUX_EINVAL;
     if (request->len == 0) {
         *end = INT64_MAX;
     } else if (request->len > 0) {
-        if (__builtin_add_overflow(*start, request->len, end)) return -LINUX_EOVERFLOW;
+        if (__builtin_add_overflow(*start, request->len - 1, end)) return -LINUX_EOVERFLOW;
     } else {
-        *end = *start;
+        if (request->len < -*start) return -LINUX_EINVAL;
+        *end = *start - 1;
         *start += request->len;
     }
-    return *start < 0 ? -LINUX_EINVAL : 0;
+    return 0;
 }
 
 // ---- Lock sets ----------------------------------------------------------------------------------
 
-static int same_file(KernelFileId a, KernelFileId b) { return a.dev == b.dev && a.ino == b.ino; }
+static int same_file(const KernelLockRecord *a, const KernelLockRecord *b) {
+    return a->lock_namespace == b->lock_namespace && a->file.dev == b->file.dev && a->file.ino == b->file.ino;
+}
 
 static int same_owner(const KernelLockRecord *a, const KernelLockRecord *b) {
-    return a->kind == b->kind && a->owner == b->owner && same_file(a->file, b->file);
+    return a->kind == b->kind && a->owner == b->owner && same_file(a, b);
 }
 
 static int overlap(const KernelLockRecord *lock, int64_t start, int64_t end) {
-    return lock->start < end && start < lock->end;
+    return lock->start <= end && start <= lock->end;
 }
 
 static const KernelLockRecord *find_conflict(const KernelLockRecord *records, size_t count,
                                              const KernelLockRecord *request, int write) {
     for (size_t index = 0; index < count; ++index) {
         const KernelLockRecord *lock = &records[index];
-        if ((lock->kind == KERNEL_LOCK_FLOCK) != (request->kind == KERNEL_LOCK_FLOCK) || !same_file(lock->file, request->file) ||
+        if ((lock->kind == KERNEL_LOCK_FLOCK) != (request->kind == KERNEL_LOCK_FLOCK) || !same_file(lock, request) ||
             (lock->kind == request->kind && lock->owner == request->owner))
             continue;
         if (overlap(lock, request->start, request->end) && (lock->write || write)) return lock;
@@ -46,7 +50,7 @@ static const KernelLockRecord *find_conflict(const KernelLockRecord *records, si
     return NULL;
 }
 
-// Takes [request->start, request->end) out of the locks of the request's owner, splitting the one
+// Takes [request->start, request->end] out of the locks of the request's owner, splitting the one
 // that reaches past both ends. A split needs one free record, which the caller has made sure of.
 // Returns whether anything was taken.
 static int carve(KernelLockRecord *records, size_t *count, const KernelLockRecord *request) {
@@ -63,14 +67,14 @@ static int carve(KernelLockRecord *records, size_t *count, const KernelLockRecor
         changed = 1;
         if (lock.start < start && end < lock.end) {
             tail = lock;
-            tail.start = end;
+            tail.start = end + 1;
             split = 1;
         }
         if (lock.start < start) {
-            lock.end = start;
+            lock.end = start - 1;
             records[kept++] = lock;
         } else if (end < lock.end) {
-            lock.start = end;
+            lock.start = end + 1;
             records[kept++] = lock;
         }
     }
@@ -100,7 +104,7 @@ static int apply(KernelLockRecord *records, size_t *count, size_t capacity, cons
     for (size_t index = 0; index < *count; ++index) {
         KernelLockRecord lock = records[index];
         if (same_owner(&lock, &added) && lock.write == added.write &&
-            (lock.end == added.start || lock.start == added.end)) {
+            (lock.end == added.start - 1 || added.end == lock.start - 1)) {
             if (lock.start < added.start) added.start = lock.start;
             if (lock.end > added.end) added.end = lock.end;
             continue;
@@ -150,7 +154,7 @@ void kernel_lock_report(LinuxFlock *answer, const KernelLockRecord *conflict) {
     }
     *answer = (LinuxFlock){.type = conflict->write ? LINUX_F_WRLCK : LINUX_F_RDLCK, .whence = 0,
                            .start = conflict->start,
-                           .len = conflict->end == INT64_MAX ? 0 : conflict->end - conflict->start,
+                           .len = conflict->end == INT64_MAX ? 0 : conflict->end - conflict->start + 1,
                            .pid = conflict->pid};
 }
 
@@ -252,6 +256,35 @@ void kernel_file_locks_release(const void *owner) {
     kernel_mutex_unlock(&table.lock);
 }
 
+// Follow a bounded chain of POSIX owners, as Linux does. Resolve each wait against the current
+// lock set so an unlock or range change cannot leave a stale dependency before the waiter wakes.
+static int posix_lock_cycle(const KernelInstanceLocks *locks, size_t used, const KernelLockRecord *request,
+                            const KernelLockRecord *blocker) {
+    enum { MAX_LOCK_CHAIN = 10 };
+    for (unsigned step = 0; step <= MAX_LOCK_CHAIN && blocker && blocker->kind == KERNEL_LOCK_POSIX; ++step) {
+        if (blocker->owner == request->owner) return 1;
+        uint64_t blocked_owner = blocker->owner;
+        blocker = NULL;
+        for (unsigned i = 0; i < locks->waiters_used && !blocker; ++i) {
+            const KernelLockRecord *waiter = &locks->posix_waiters[i];
+            if (waiter->pid && waiter->owner == blocked_owner)
+                blocker = find_conflict(locks->records, used, waiter, waiter->write);
+        }
+    }
+    return 0;
+}
+
+static KernelLockRecord *record_posix_wait(KernelInstanceLocks *locks, const KernelLockRecord *request, int type) {
+    unsigned slot = 0;
+    while (slot < locks->waiters_used && locks->posix_waiters[slot].pid) ++slot;
+    if (slot == KERNEL_INSTANCE_POSIX_LOCK_WAITERS) return NULL;
+    KernelLockRecord *wait = &locks->posix_waiters[slot];
+    *wait = *request;
+    wait->write = type == LINUX_F_WRLCK;
+    if (slot == locks->waiters_used) ++locks->waiters_used;
+    return wait;
+}
+
 int kernel_instance_file_lock(Instance *instance, const KernelLockRecord *request,
                               KernelLockMode mode, int type, KernelLockRecord *conflict,
                               const KernelBlockHooks *block) {
@@ -259,6 +292,9 @@ int kernel_instance_file_lock(Instance *instance, const KernelLockRecord *reques
     KernelWakeWatch watch;
     KernelThreadBlocker blocker;
     KernelWaiter waiter = {.blocker = &blocker, .interest_mask = GUEST_EVENT_IN};
+    KernelLockRecord first_conflict, *posix_wait = NULL;
+    KernelLockRecord *observed = conflict ? conflict : &first_conflict;
+    int track_posix = mode == KERNEL_LOCK_WAIT && request->kind == KERNEL_LOCK_POSIX;
     int waiting = 0;
     int result;
     for (;;) {
@@ -270,7 +306,15 @@ int kernel_instance_file_lock(Instance *instance, const KernelLockRecord *reques
         size_t used = atomic_load(&locks->used);
         int changed;
         result = kernel_lock_set_try(locks->records, &used, KERNEL_INSTANCE_FILE_LOCKS,
-                                     mode, type, request, conflict, &changed);
+                                     mode, type, request, observed, &changed);
+        if (track_posix && result == -LINUX_EAGAIN) {
+            if (posix_lock_cycle(locks, used, request, observed)) result = -LINUX_EDEADLK;
+            else if (!posix_wait && !(posix_wait = record_posix_wait(locks, request, type))) result = -LINUX_ENOLCK;
+        }
+        if (posix_wait && result != -LINUX_EAGAIN) {
+            posix_wait->pid = 0;
+            posix_wait = NULL;
+        }
         atomic_store(&locks->used, (uint32_t)used);
         kernel_ptable_unlock_word(&locks->lock);
         if (changed) kernel_wake_notify(instance->wake, &locks->changed, GUEST_EVENT_IN);
@@ -287,6 +331,11 @@ int kernel_instance_file_lock(Instance *instance, const KernelLockRecord *reques
         if (block && block->lock_after_sleep) block->lock_after_sleep(block->ctx);
         if (result) break;
     }
+    if (posix_wait) {
+        kernel_ptable_lock_word(instance->processes, &locks->lock);
+        posix_wait->pid = 0;
+        kernel_ptable_unlock_word(&locks->lock);
+    }
     if (waiting) {
         kernel_wq_remove(&watch.queue, &waiter);
         kernel_wake_unwatch(instance->wake, &watch);
@@ -295,15 +344,17 @@ int kernel_instance_file_lock(Instance *instance, const KernelLockRecord *reques
     return result;
 }
 
-void kernel_instance_file_locks_close(Instance *instance, KernelFileId file, int32_t pid) {
+void kernel_instance_file_locks_close(Instance *instance, KernelFileId file, KernelLockNamespace lock_namespace,
+                                      int32_t pid) {
     KernelInstanceLocks *locks = instance ? instance->file_locks : NULL;
     if (!locks || !atomic_load(&locks->used)) return;
     kernel_ptable_lock_word(instance->processes, &locks->lock);
     uint32_t used = atomic_load(&locks->used);
     uint32_t keep = 0;
+    const KernelLockRecord closed = {.file = file, .lock_namespace = (uint16_t)lock_namespace};
     for (uint32_t i = 0; i < used; ++i) {
         KernelLockRecord *record = &locks->records[i];
-        if (record->kind == KERNEL_LOCK_POSIX && record->pid == pid && same_file(record->file, file)) continue;
+        if (record->kind == KERNEL_LOCK_POSIX && record->pid == pid && same_file(record, &closed)) continue;
         locks->records[keep++] = *record;
     }
     atomic_store(&locks->used, keep);
@@ -313,17 +364,22 @@ void kernel_instance_file_locks_close(Instance *instance, KernelFileId file, int
 
 void kernel_instance_file_locks_reap(Instance *instance, int32_t pid) {
     KernelInstanceLocks *locks = instance ? instance->file_locks : NULL;
-    if (!locks || !atomic_load(&locks->used)) return;
+    if (!locks || (!pid && !atomic_load(&locks->used))) return;
     kernel_ptable_lock_word(instance->processes, &locks->lock);
+    if (pid)
+        for (unsigned i = 0; i < locks->waiters_used; ++i)
+            if (locks->posix_waiters[i].pid == pid) locks->posix_waiters[i].pid = 0;
     uint32_t used = atomic_load(&locks->used);
     uint32_t keep = 0;
     for (uint32_t i = 0; i < used; ++i) {
         KernelLockRecord *record = &locks->records[i];
         if (record->kind == KERNEL_LOCK_POSIX) {
             if (pid && record->pid == pid) continue;
-        } else {
+        } else if (!pid) {
             KernelObjectId id = {(uint32_t)record->owner, (uint32_t)(record->owner >> 32)};
-            if (!kernel_object_live(instance->objects, id)) continue;
+            int live = record->lock_namespace == KERNEL_LOCK_NAMESPACE_UNIX
+                ? kernel_unix_description_live(instance->unix_sockets, id) : kernel_object_live(instance->objects, id);
+            if (!live) continue;
         }
         locks->records[keep++] = *record;
     }
@@ -334,12 +390,23 @@ void kernel_instance_file_locks_reap(Instance *instance, int32_t pid) {
 
 void kernel_file_locks_close_fd(GuestFdTable *table, const GuestFdResource *resource) {
     KernelProcess *process = kernel_current ? kernel_current->process : NULL;
-    Instance *instance = process ? process->instance : NULL;
-    if (!instance || !instance->file_locks || !atomic_load(&instance->file_locks->used) ||
-        table->posix_lock_pid != process->pid || !resource->ops || !resource->ops->stat ||
-        !resource->ops->lock_description || resource->ops->lock_description(resource->metadata, NULL) <= 0)
+    const KernelFileOps *ops = resource->ops;
+    if (!process || table->posix_lock_pid != process->pid || !ops || (!ops->lock && !ops->lock_description)) return;
+    int flags = guest_resource_open_flags(resource);
+    if (flags >= 0 && (flags & KOPEN_PATH)) return;
+    Instance *instance = process->instance;
+    if (!instance || !instance->file_locks || !ops->lock_description) {
+        // Closing a guest FD can leave its backing host FD open through an alias or in-flight I/O.
+        // A process unlock covers the inode and leaves the open description's own locks alone.
+        if (ops->lock) {
+            LinuxFlock unlock = {.type = LINUX_F_UNLCK};
+            ops->lock(resource->metadata, LINUX_F_SETLK, &unlock);
+        }
         return;
+    }
+    if (!atomic_load(&instance->file_locks->used) || !ops->stat ||
+        ops->lock_description(resource->metadata, NULL) <= 0) return;
     KernelStat stat;
-    if (!resource->ops->stat(resource->metadata, &stat))
-        kernel_instance_file_locks_close(instance, (KernelFileId){stat.dev, stat.ino}, process->pid);
+    if (!ops->stat(resource->metadata, &stat))
+        kernel_instance_file_locks_close(instance, (KernelFileId){stat.dev, stat.ino}, ops->lock_namespace, process->pid);
 }

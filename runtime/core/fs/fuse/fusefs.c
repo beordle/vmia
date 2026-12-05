@@ -721,7 +721,7 @@ static int file_ftruncate(void *object, int64_t length) {
 
 static uint32_t file_poll_mask(void *object) {
     (void)object;
-    return GUEST_EVENT_IN | GUEST_EVENT_OUT;
+    return GUEST_EVENT_DEFAULT_POLL;
 }
 
 static int file_get_flags(void *object) { return (int)((FuseFile *)object)->kflags; }

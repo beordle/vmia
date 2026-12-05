@@ -26,7 +26,6 @@
 #include "../abi_wire.h"
 #include "core/fs/dcache.h"
 #include "../errno_map.h"
-#include "core/fd/fd_events.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -1052,11 +1051,6 @@ static int64_t directory_read(void *object, void *buffer, size_t length, unsigne
     return -LINUX_EISDIR;
 }
 
-static uint32_t directory_poll_mask(void *object) {
-    (void)object;
-    return GUEST_EVENT_IN | GUEST_EVENT_OUT;
-}
-
 static int directory_statfs(void *object, KernelStatfs *out);
 static int directory_chmod(void *object, uint32_t mode);
 static int directory_chown(void *object, uint32_t uid, uint32_t gid, uint32_t mode);
@@ -1088,7 +1082,6 @@ static const KernelFileOps directory_ops = {
     .read = directory_read,
     .lseek = directory_lseek,
     .getdents = directory_getdents,
-    .poll_mask = directory_poll_mask,
     .get_flags = directory_get_flags,
     .set_flags = directory_set_flags,
     .stat = directory_stat,

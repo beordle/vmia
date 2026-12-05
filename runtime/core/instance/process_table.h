@@ -46,7 +46,7 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 7,
+    KERNEL_PID_TABLE_VERSION = 8,
     KERNEL_PID_NS_DEPTH = 32,
     KERNEL_PID_NAMESPACES = 128,
 };
@@ -104,6 +104,8 @@ typedef struct {
     int64_t host, host_thread;
     uint64_t user_ns, system_ns; // process: its CPU time, once ended, as the host reported it
     uint64_t start_ns;  // when it was created, on the monotonic clock
+    uint64_t identity; // each allocation of a numeric pid/tid has its own identity
+    uint64_t group_identity; // process: the identity that founded its group, even after the leader exits
     char comm[KERNEL_PID_COMM]; // process: the program's name (/proc/PID/comm)
     // The thread's robust futex list (set_robust_list): the guest address of its head, 0 for none.
     // Its process walks it when the thread ends (core/task/sys_process.h, kernel_task_exit), or the
@@ -115,7 +117,7 @@ typedef struct {
     // dump in its wait status (kernel_ptable_exit; refactor/90-known-defects.md, "Core dumps").
     uint64_t core_limit[2];
     uint32_t dumpable;
-    uint32_t reserved;
+    uint32_t exiting; // signal delivery has stopped, but object teardown still precedes wait
     // The thread's credentials (core/task/cred.h; refactor/15-credentials.md): a process record holds
     // its first thread's. Only the thread itself changes them (kernel_cred_commit), under the lock.
     KernelCredentials cred;
@@ -169,6 +171,7 @@ typedef struct {
     // The instance's standard user (core/task/cred.h, KernelIdentity): the owner of host files that
     // record none, and the identity its first process started with.
     uint32_t standard_uid, standard_gid;
+    uint64_t last_identity; // increases even when the pid allocator wraps
     KernelPidTerminal terminals[KERNEL_PID_TERMINALS];
     KernelPidRecord records[KERNEL_PID_SLOTS];
     KernelPidProgram programs[KERNEL_PID_SLOTS]; // of the process record in the same slot
@@ -189,6 +192,7 @@ typedef struct {
 } KernelPidNotice;
 
 // What the host does for the table. Each member may be NULL where the host has no use for it.
+struct KernelSignalTarget;
 typedef struct KernelProcessTableHost {
     // Lets other threads run while this one waits for the lock.
     void (*yield)(void);
@@ -218,6 +222,9 @@ typedef struct KernelProcessTableHost {
     // parent's host process (KERNEL_PID_VFORK), `vfork_thread` is that host thread, which takes
     // the signal for the child (HOST_SIGNAL_VFORK); 0 otherwise. Called with the lock released.
     void (*signal)(void *context, int64_t host, int64_t vfork_thread, int signal);
+    // Queues a kernel-generated signal for a resolved target, including from an object reaper.
+    // Called without the process-table or object lock and without a sending guest thread.
+    int64_t (*post_signal)(const struct KernelSignalTarget *target, int to_thread, const LinuxSignalfdSiginfo *info);
 } KernelProcessTableHost;
 
 // A process's view of the table: the shared records, and this host's part.
@@ -244,6 +251,8 @@ int kernel_ptable_check(const KernelPidTable *records);
 // restore builds a table from (core/snapshot/snapshot_process_table.h). Takes no lock: the table is not
 // shared yet. 0, -EINVAL (no id, or a free record), -EEXIST or -EAGAIN (the table is full).
 int kernel_ptable_insert(KernelPidTable *records, const KernelPidRecord *record, const KernelPidProgram *program);
+// Reconstructs identities that predate the snapshot fields and advances the allocation counter.
+int kernel_ptable_restore_identities(KernelPidTable *records);
 void kernel_ptable_attach(KernelProcessTable *table, KernelPidTable *records, const KernelProcessTableHost *host,
                           void *context);
 // Takes and releases `word` as the table takes its own lock, with recovery when the holder's host
@@ -307,12 +316,15 @@ int32_t kernel_ptable_exec(KernelProcessTable *table, int32_t pid, int32_t tid, 
 // signal ends: it is set when the signal's default action dumps core and the process may dump
 // one (KernelPidRecord.core_limit, dumpable), and cleared otherwise, whatever the host reported.
 void kernel_ptable_exit(KernelProcessTable *table, int32_t pid, int32_t status);
+// Stops signal delivery before tearing down a process's files. It is not yet waitable.
+void kernel_ptable_begin_exit(KernelProcessTable *table, int32_t pid);
 // The host process `host` ended with `status` (its host wait status, which is Linux's): what the
 // worker that owns the host child sees when it reaps it. A process that did not end through
 // kernel_ptable_exit (killed by the host, crashed) ends now; for one that did, only its CPU times
-// are taken. Returns its pid, or 0 when the table does not know the host process.
+// are taken. Runs release_locks for each newly exiting process before publishing its exit, with
+// the process table unlocked. Returns its pid, or 0 when the table does not know the host process.
 int32_t kernel_ptable_host_exited(KernelProcessTable *table, int64_t host, int32_t status, uint64_t user_ns,
-                                  uint64_t system_ns);
+                                  uint64_t system_ns, void (*release_locks)(void *, int32_t), void *context);
 // Process `pid` stopped by signal `signal`, or (`signal` 0) continued: its parent is told.
 void kernel_ptable_stopped(KernelProcessTable *table, int32_t pid, int signal);
 // The signal process `pid` is stopped by, 0 when it runs (or is not there).
@@ -404,10 +416,11 @@ int kernel_ptable_host_has_robust_lists(const KernelProcessTable *table, int64_t
 // ---- Signals ------------------------------------------------------------------------------------
 
 // Where a signal goes: a process, or one thread of it.
-typedef struct {
+typedef struct KernelSignalTarget {
     int32_t id;
     int64_t host, host_thread;
-    int zombie; // there is nothing left to signal: sending succeeds and does nothing
+    uint64_t identity, group_identity;
+    int zombie; // signal delivery is a no-op after exit teardown begins
     // Who may signal it (kernel_cred_may_signal): its real and saved uids, and its session.
     uint32_t uid, suid;
     int32_t sid;
@@ -420,6 +433,7 @@ typedef struct {
 // `max`), or -ESRCH.
 int kernel_ptable_kill_targets(KernelProcessTable *table, int32_t caller, int32_t pid, KernelSignalTarget *out,
                                int max);
+int kernel_ptable_group_targets(KernelProcessTable *table, int32_t group, KernelSignalTarget *out, int max);
 // The thread tkill(tid) or tgkill(tgid, tid) reaches (`tgid` 0 for any). 0, or -ESRCH.
 int kernel_ptable_thread_target(KernelProcessTable *table, int32_t tgid, int32_t tid, KernelSignalTarget *out);
 

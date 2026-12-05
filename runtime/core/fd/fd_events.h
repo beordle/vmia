@@ -5,11 +5,20 @@
 #include "core/fd/fd_table.h"
 
 enum {
-    GUEST_EVENT_IN = 0x001, GUEST_EVENT_OUT = 0x004,
+    GUEST_EVENT_IN = 0x001, GUEST_EVENT_PRI = 0x002, GUEST_EVENT_OUT = 0x004,
     GUEST_EVENT_ERR = 0x008, GUEST_EVENT_HUP = 0x010, GUEST_EVENT_RDHUP = 0x2000,
+    GUEST_EVENT_RDNORM = 0x040, GUEST_EVENT_WRNORM = 0x100, GUEST_EVENT_WRBAND = 0x200,
+    GUEST_EVENT_DEFAULT_POLL = GUEST_EVENT_IN | GUEST_EVENT_RDNORM | GUEST_EVENT_OUT | GUEST_EVENT_WRNORM,
     GUEST_EVENT_ADD = 1, GUEST_EVENT_DEL = 2, GUEST_EVENT_MOD = 3,
     GUEST_EVENT_SEMAPHORE = 1, GUEST_EVENT_NONBLOCK = 04000, GUEST_EVENT_CLOEXEC = 02000000,
 };
+
+// Providers such as pipes and sockets report normal data readiness in both forms.
+static inline uint32_t guest_poll_with_normal(uint32_t ready) {
+    if (ready & GUEST_EVENT_IN) ready |= GUEST_EVENT_RDNORM;
+    if (ready & GUEST_EVENT_OUT) ready |= GUEST_EVENT_WRNORM;
+    return ready;
+}
 
 #define GUEST_EVENT_EDGE UINT32_C(0x80000000)
 #define GUEST_EVENT_ONESHOT UINT32_C(0x40000000)
@@ -28,7 +37,8 @@ typedef struct {
     int64_t (*create)(unsigned flags);
     int64_t (*counter)(uint32_t initial, unsigned flags);
     int64_t (*control)(int queue, int operation, int fd, GuestFdEvent event);
-    int64_t (*wait)(int queue, GuestFdEvent *events, size_t capacity, int milliseconds);
+    // Absolute guest monotonic time in ns, 0 for a nonblocking check or -1 for no deadline.
+    int64_t (*wait)(int queue, GuestFdEvent *events, size_t capacity, int64_t deadline_ns);
     int64_t (*poll)(GuestPollFd *fds, size_t count, int64_t *remaining_ns);
 } GuestFdEventOps;
 

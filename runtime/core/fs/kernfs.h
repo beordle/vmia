@@ -92,6 +92,7 @@ typedef struct KernelProcFs {
 } KernelProcFs;
 
 extern const KernelFsOps kernel_procfs_ops;
+extern const struct KernelSnapshotFileKind kernel_proc_fdinfo_snapshot_kind;
 
 void kernel_procfs_init(KernelProcFs *fs, GuestMachine machine, const GuestMemory *memory, GuestFdTable *files,
                         int64_t (*get_pid)(void), int64_t (*get_ppid)(void));

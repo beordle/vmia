@@ -534,6 +534,7 @@ static void release(Op *op, KernelUnixEndpoint *endpoint) {
     endpoint->peer = 0;
     remove_name(op, endpoint);
     endpoint->state = UNIX_CLOSED;
+    op->retired_rights |= 1u << KERNEL_UNIX_RIGHT_ENDPOINT;
     drop_queue(op, endpoint);
     wake_both(op, endpoint);
     if (area->endpoint_rights) op->collect = 1;
@@ -738,6 +739,17 @@ KernelWakePoint *kernel_unix_point(KernelUnix *view, uint32_t ref) {
 unsigned kernel_unix_type(KernelUnix *view, uint32_t ref) {
     KernelUnixEndpoint *endpoint = lookup(view->area, ref);
     return endpoint ? endpoint->type : 0;
+}
+
+int kernel_unix_description_live(KernelUnix *view, KernelObjectId id) {
+    if (!view) return 0;
+    // Liveness has no side effects. Reaping instance locks can call this with its own lock held.
+    kernel_ptable_lock_word(view->table, &view->area->lock);
+    uint32_t ref = id.generation << 16 | id.index;
+    const KernelUnixEndpoint *endpoint = lookup(view->area, ref);
+    int live = endpoint && endpoint->state != UNIX_CLOSED;
+    kernel_ptable_unlock_word(&view->area->lock);
+    return live;
 }
 
 unsigned kernel_unix_count(KernelUnix *view) {

@@ -71,9 +71,9 @@ static inline int kernel_flock_type(int operation) {
     return kind == LINUX_LOCK_SH ? LINUX_F_RDLCK : kind == LINUX_LOCK_EX ? LINUX_F_WRLCK : LINUX_F_UNLCK;
 }
 
-// The bytes [*start, *end) that a struct flock names, given `base`, the offset its whence counts
-// from (0, the file position or the file's size). *end is INT64_MAX for "to the end of the file,
-// however long" (l_len 0); a negative l_len names the bytes before l_start. Returns 0,
+// The bytes [*start, *end] that a struct flock names, given `base`, the offset its whence counts
+// from (0, the file position or the file's size). A zero l_len ends at INT64_MAX, which is itself
+// a valid byte offset; a negative l_len names the bytes before l_start. Returns 0,
 // -LINUX_EINVAL for bytes before the start of the file, or -LINUX_EOVERFLOW.
 int kernel_lock_range(const LinuxFlock *request, int64_t base, int64_t *start, int64_t *end);
 
@@ -92,11 +92,11 @@ typedef enum {
 typedef struct {
     KernelFileId file;
     uint64_t owner;     // the process for KERNEL_LOCK_POSIX, the open file description otherwise
-    int64_t start, end; // bytes [start, end); end is INT64_MAX for "to the end of the file"
+    int64_t start, end; // inclusive byte offsets; INT64_MAX also represents "to the end of the file"
     int32_t pid;        // the holder F_GETLK reports: the process for a POSIX lock, -1 otherwise
     uint8_t kind;       // KernelLockKind
     uint8_t write;      // a write (exclusive) lock, else a read (shared) one
-    uint16_t reserved;
+    uint16_t lock_namespace; // KernelLockNamespace
 } KernelLockRecord;
 _Static_assert(sizeof(KernelLockRecord) == 48, "a lock record is plain data of a fixed size");
 
@@ -132,7 +132,7 @@ void kernel_lock_report(LinuxFlock *answer, const KernelLockRecord *conflict);
 
 // A request on `file` from `owner`, an open file description, or NULL for the process's own
 // POSIX locks (not recorded). `is_flock` selects flock's locks, which are apart from fcntl's.
-// `type` is LINUX_F_RDLCK, LINUX_F_WRLCK or LINUX_F_UNLCK, over bytes [*start, *end); *end is
+// `type` is LINUX_F_RDLCK, LINUX_F_WRLCK or LINUX_F_UNLCK, over bytes [*start, *end]; *end is
 // INT64_MAX for "to the end of the file, however long". A flock request covers the whole file and
 // replaces the owner's lock before it looks for conflicts, as Linux's does.
 //
@@ -153,12 +153,16 @@ typedef struct {
     _Atomic uint32_t used;
     KernelWakePoint changed;
     KernelLockRecord records[KERNEL_INSTANCE_FILE_LOCKS];
+    uint32_t waiters_used;
+    KernelLockRecord posix_waiters[KERNEL_INSTANCE_POSIX_LOCK_WAITERS]; // pid 0 is a free slot
 } KernelInstanceLocks;
 
 int kernel_instance_file_lock(struct Instance *instance, const KernelLockRecord *request,
                               KernelLockMode mode, int type, KernelLockRecord *conflict,
                               const KernelBlockHooks *block);
-void kernel_instance_file_locks_close(struct Instance *instance, KernelFileId file, int32_t pid);
+void kernel_instance_file_locks_close(struct Instance *instance, KernelFileId file, KernelLockNamespace lock_namespace,
+                                      int32_t pid);
+// With a pid, release its POSIX locks. With zero, reap dead descriptions' locks.
 void kernel_instance_file_locks_reap(struct Instance *instance, int32_t pid);
 void kernel_file_locks_close_fd(GuestFdTable *table, const GuestFdResource *resource);
 

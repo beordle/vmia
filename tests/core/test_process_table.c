@@ -100,6 +100,15 @@ static void check_exit_and_wait(void) {
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, -1, KERNEL_WEXITED, &got, &events), 0);
     CHECK_EQ(kernel_ptable_wait_once(&table, child, -1, KERNEL_WEXITED, &got, NULL), -LINUX_ECHILD);
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, 42, KERNEL_WEXITED, &got, NULL), -LINUX_ECHILD);
+    int32_t exiting_thread = kernel_ptable_add_thread(&table, child, 600);
+    CHECK(exiting_thread > 0);
+    kernel_ptable_begin_exit(&table, child);
+    KernelSignalTarget target;
+    CHECK_EQ(kernel_ptable_thread_target(&table, child, exiting_thread, &target), 0);
+    CHECK(target.zombie);
+    CHECK_EQ(kernel_ptable_kill_targets(&table, 1, child, &target, 1), 1);
+    CHECK(target.zombie);
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WEXITED | KERNEL_WNOHANG, &got, NULL), 0);
     kernel_ptable_exit(&table, child, EXITED_3);
     // The parent is told: its counter moved, and it gets SIGCHLD with the child's pid; then, once
     // that notice is out and the zombie waitable, a wake-only notice (no signal).
@@ -130,8 +139,8 @@ static void check_exit_and_wait(void) {
     CHECK_EQ(record.host_thread, 4242);
     CHECK_EQ(kernel_ptable_pid_of_host(&table, 4242), other);
     CHECK_EQ(kernel_ptable_pid_of_host(&table, 999999), 0);
-    CHECK_EQ(kernel_ptable_host_exited(&table, 4242, KILLED_9, 2000000000, 1000), other);
-    CHECK_EQ(kernel_ptable_host_exited(&table, 4242, KILLED_9, 0, 0), 0); // once
+    CHECK_EQ(kernel_ptable_host_exited(&table, 4242, KILLED_9, 2000000000, 1000, NULL, NULL), other);
+    CHECK_EQ(kernel_ptable_host_exited(&table, 4242, KILLED_9, 0, 0, NULL, NULL), 0); // once
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, 0, KERNEL_WEXITED, &got, NULL), other);
     CHECK_EQ(got.status, KILLED_9);
     CHECK_EQ(got.code, 2); // CLD_KILLED
@@ -140,7 +149,7 @@ static void check_exit_and_wait(void) {
     int32_t third = fork_of(&table, 1);
     kernel_ptable_set_host(&table, third, 4343, 4343);
     kernel_ptable_exit(&table, third, EXITED_0);
-    CHECK_EQ(kernel_ptable_host_exited(&table, 4343, KILLED_9, 5, 6), third);
+    CHECK_EQ(kernel_ptable_host_exited(&table, 4343, KILLED_9, 5, 6, NULL, NULL), third);
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, third, KERNEL_WEXITED, &got, NULL), third);
     CHECK_EQ(got.status, EXITED_0);
     CHECK_EQ(got.system_ns, 6);
@@ -414,6 +423,8 @@ static void check_signal_targets(void) {
     CHECK_EQ(kernel_ptable_kill_targets(&table, c, thread, targets, KERNEL_PID_SLOTS), 1);
     CHECK_EQ(targets[0].id, b);
     CHECK_EQ(kernel_ptable_kill_targets(&table, c, -a, targets, KERNEL_PID_SLOTS), 2);
+    CHECK_EQ(kernel_ptable_group_targets(&table, 1, targets, KERNEL_PID_SLOTS), 1);
+    CHECK_EQ(targets[0].id, 1);
     CHECK_EQ(kernel_ptable_kill_targets(&table, a, 0, targets, KERNEL_PID_SLOTS), 2);
     CHECK_EQ(kernel_ptable_kill_targets(&table, c, -4000, targets, KERNEL_PID_SLOTS), -LINUX_ESRCH);
     CHECK_EQ(kernel_ptable_kill_targets(&table, c, 4000, targets, KERNEL_PID_SLOTS), -LINUX_ESRCH);
@@ -680,7 +691,7 @@ static void check_notice_pending(void) {
     record_of(records, stuck)->flags |= KERNEL_PID_NOTICE_PENDING;
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, -1, KERNEL_WEXITED | KERNEL_WNOHANG, &got, NULL), 0);
     seen.count = 0;
-    CHECK_EQ(kernel_ptable_host_exited(&table, 4444, KILLED_9, 0, 0), stuck);
+    CHECK_EQ(kernel_ptable_host_exited(&table, 4444, KILLED_9, 0, 0, NULL, NULL), stuck);
     CHECK_EQ(seen.count, 2);
     CHECK_EQ(seen.notices[0].signal, SIGCHLD_);
     CHECK_EQ(seen.notices[0].info.ssi_status, 0);
@@ -767,7 +778,7 @@ static void check_core_dumps(void) {
     CHECK_EQ(kernel_ptable_core_limit(&table, 1, limit, NULL, 0), 0);
     child = fork_of(&table, 1);
     kernel_ptable_set_host(&table, child, 4242, 4242);
-    CHECK_EQ(kernel_ptable_host_exited(&table, 4242, SIGQUIT_, 0, 0), child);
+    CHECK_EQ(kernel_ptable_host_exited(&table, 4242, SIGQUIT_, 0, 0, NULL, NULL), child);
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WEXITED, &got, NULL), child);
     CHECK_EQ(got.status, SIGQUIT_ | CORE);
     CHECK_EQ(got.code, 3); // CLD_DUMPED

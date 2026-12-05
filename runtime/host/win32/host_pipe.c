@@ -2,13 +2,16 @@
 #include "host_file.h"
 #include "snapshot.h"
 #include "../../core/errno_map.h"
+#include "core/event/shared_pipe.h"
 #include "core/fd/fd_events.h"
+#include "core/instance/instance.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 enum { PIPE_BUFFER_BYTES = 64 * 1024, NAME_ATTEMPTS = 8 };
 
@@ -17,7 +20,6 @@ enum { PIPE_BUFFER_BYTES = 64 * 1024, NAME_ATTEMPTS = 8 };
 // Its key (windows_file_set_pipe) is <pid, n>.
 static int host_pipe(DWORD room, HANDLE *read_end, HANDLE *write_end, uint64_t *key) {
     static volatile LONG counter;
-    if (room < PIPE_BUFFER_BYTES) room = PIPE_BUFFER_BYTES;
     for (int attempt = 0; attempt < NAME_ATTEMPTS; ++attempt) {
         wchar_t name[64];
         LONG number = InterlockedIncrement(&counter);
@@ -33,7 +35,8 @@ static int host_pipe(DWORD room, HANDLE *read_end, HANDLE *write_end, uint64_t *
             if (GetLastError() == ERROR_ACCESS_DENIED || GetLastError() == ERROR_PIPE_BUSY) continue;
             return -LINUX_ENFILE;
         }
-        HANDLE client = CreateFileW(name, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+        HANDLE client = CreateFileW(name, GENERIC_WRITE | FILE_READ_ATTRIBUTES, 0, NULL, OPEN_EXISTING,
+                                    FILE_FLAG_OVERLAPPED, NULL);
         if (client == INVALID_HANDLE_VALUE) {
             CloseHandle(server);
             return -LINUX_ENFILE;
@@ -75,7 +78,7 @@ int windows_pipe_create(GuestFdTable *files, uint64_t flags, const KernelBlockHo
     uint64_t nonblocking = flags & KOPEN_NONBLOCK;
     unsigned fd_flags = flags & KOPEN_CLOEXEC ? GUEST_FD_CLOEXEC : 0;
     GuestFdResource ends[2];
-    int err = open_pipe(0, KOPEN_RDONLY | nonblocking, KOPEN_WRONLY | nonblocking, block, ends, NULL);
+    int err = open_pipe(PIPE_BUFFER_BYTES, KOPEN_RDONLY | nonblocking, KOPEN_WRONLY | nonblocking, block, ends, NULL);
     if (err) return err;
     int read_fd = guest_fd_add(files, ends[0], fd_flags);
     if (read_fd < 0) {
@@ -100,6 +103,12 @@ int windows_pipe_create(GuestFdTable *files, uint64_t flags, const KernelBlockHo
 typedef struct {
     GuestFdResource ends[2];
     int taken[2];
+    uint32_t capacity;
+    uint32_t uid, gid;
+    int has_owner;
+    int queue_filled;
+    const void *held;
+    uint32_t size;
 } RestoredPipe;
 
 static void pipe_release(void *object) {
@@ -158,24 +167,68 @@ int windows_pipe_snapshot_restore(KernelSnapshotRestore *restore, uint32_t versi
     RestoredPipe *pipe = kernel_snapshot_object(restore, record.pipe);
     if (!pipe) {
         if (!(pipe = calloc(1, sizeof(*pipe)))) return -LINUX_ENOMEM;
+        uint32_t room = record.capacity;
+        if (!room) room = record.size > PIPE_BUFFER_BYTES ? record.size : PIPE_BUFFER_BYTES;
+        Instance *instance = restore->process->instance;
         // Each end gets the snapshot's open flags as its record takes it.
-        int error = open_pipe(record.size, KOPEN_RDONLY, KOPEN_WRONLY, restore->block, pipe->ends, NULL);
+        int shared_queue = instance && instance->fifos && record.capacity >= KERNEL_PIPE_BUF &&
+                           record.capacity <= KERNEL_PIPE_MAX_CAPACITY && !(record.capacity & (record.capacity - 1));
+        if (record.has_owner && !shared_queue) {
+            free(pipe);
+            return -LINUX_EOPNOTSUPP;
+        }
+        pipe->has_owner = record.has_owner;
+        // The older shared-pipe records had a fixed owner.
+        pipe->uid = record.has_owner ? record.uid : 1000;
+        pipe->gid = record.has_owner ? record.gid : 1000;
+        int error = shared_queue ? kernel_shared_pipe_pair(instance, room, 0, pipe->uid, pipe->gid, pipe->ends)
+                                 : open_pipe(room, KOPEN_RDONLY, KOPEN_WRONLY, restore->block, pipe->ends, NULL);
         if (error) {
             free(pipe);
             return error;
+        }
+        pipe->capacity = record.capacity;
+        int64_t actual = pipe->ends[0].ops->pipe_capacity(pipe->ends[0].metadata, 0);
+        if (actual < 0 || (record.capacity && actual != record.capacity)) {
+            pipe_release(pipe);
+            return kernel_snapshot_fail(restore->message, sizeof(restore->message),
+                                        actual < 0 ? (int)actual : -LINUX_EOPNOTSUPP,
+                                        "cannot restore pipe capacity %u", room);
         }
         if ((error = kernel_snapshot_keep(restore, record.pipe, pipe, pipe_release))) {
             pipe_release(pipe);
             return error;
         }
     }
+    if (record.capacity != pipe->capacity || record.has_owner != pipe->has_owner ||
+        (record.has_owner && (record.uid != pipe->uid || record.gid != pipe->gid)))
+        return -LINUX_EINVAL;
     int end = record.write_end ? 1 : 0;
-    if (pipe->taken[end])
-        return kernel_snapshot_fail(restore->message, sizeof(restore->message), -LINUX_EINVAL,
-                                    "the snapshot has one end of a pipe twice");
-    if (record.size && fill(windows_file_handle(&pipe->ends[1]), record.held, record.size))
-        return kernel_snapshot_fail(restore->message, sizeof(restore->message), -LINUX_EIO,
-                                    "cannot put back the %u bytes a pipe held", record.size);
+    if (!end) {
+        if (pipe->queue_filled) {
+            if (record.size != pipe->size || (record.size && memcmp(record.held, pipe->held, record.size)))
+                return -LINUX_EINVAL;
+        } else if (record.size) {
+            const GuestFdResource *writer = &pipe->ends[1];
+            int64_t actual = writer->ops->pipe_capacity(writer->metadata, 0);
+            HANDLE handle = windows_file_handle(writer);
+            int failed = actual < record.size;
+            if (!failed)
+                failed = handle ? fill(handle, record.held, record.size) != 0
+                                : writer->ops->write(writer->metadata, record.held, record.size, 0) != record.size;
+            if (failed)
+                return kernel_snapshot_fail(restore->message, sizeof(restore->message), -LINUX_EIO,
+                                            "cannot put back the %u bytes a pipe held", record.size);
+        }
+        pipe->queue_filled = 1;
+        pipe->held = record.held;
+        pipe->size = record.size;
+    }
+    if ((record.flags & KOPEN_ACCMODE) == KOPEN_RDWR || pipe->taken[end]) {
+        const GuestFdResource *anchor = &pipe->ends[0];
+        if (!anchor->ops->reopen) return -LINUX_EOPNOTSUPP;
+        return anchor->ops->reopen(anchor->metadata, record.flags, out);
+    }
     const GuestFdResource *file = &pipe->ends[end];
     int error = file->ops->set_flags ? file->ops->set_flags(file->metadata, record.flags) : 0;
     if (error) return error;

@@ -1,9 +1,11 @@
 #include "fd_events.h"
 #include "darwin_guest.h"
 #include "../../core/errno_map.h"
+#include "core/task/clock.h"
 #include "core/task/exec_hooks.h"
 #include "core/task/signalfd.h"
 #include "core/net/socket.h"
+#include "host/posix/host_events.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -350,14 +352,14 @@ static int64_t epoll_control(int fd, int operation, int target, GuestFdEvent eve
     return guest_fd_watch_control(&((EventQueue *)object)->watches, events.files, operation, target, event);
 }
 
-enum { LINUX_POLLNVAL = 0x020, LINUX_POLLRDNORM = 0x040, LINUX_POLLWRNORM = 0x100 };
+enum { LINUX_POLLNVAL = 0x020 };
 enum { POLL_NATIVE, POLL_COUNTER, POLL_KERNEL };
 
 static const struct { uint16_t guest; short native; } poll_bits[] = {
     {GUEST_EVENT_IN, POLLIN}, {0x002, POLLPRI}, {GUEST_EVENT_OUT, POLLOUT},
     {GUEST_EVENT_ERR, POLLERR}, {GUEST_EVENT_HUP, POLLHUP}, {LINUX_POLLNVAL, POLLNVAL},
-    {LINUX_POLLRDNORM, POLLRDNORM}, {0x080, POLLRDBAND},
-    {LINUX_POLLWRNORM, POLLWRNORM}, {0x200, POLLWRBAND},
+    {GUEST_EVENT_RDNORM, POLLRDNORM}, {0x080, POLLRDBAND},
+    {GUEST_EVENT_WRNORM, POLLWRNORM}, {0x200, POLLWRBAND},
 };
 
 static void poll_kernel_wake(void *context, uint32_t events) {
@@ -375,8 +377,6 @@ static void drain_kernel_notifications(int pipe_fd) {
 
 static uint16_t kernel_poll_events(GuestFdResource resource, uint16_t interest) {
     uint32_t ready = resource.ops->poll_mask(resource.metadata);
-    if (ready & GUEST_EVENT_IN) ready |= LINUX_POLLRDNORM;
-    if (ready & GUEST_EVENT_OUT) ready |= LINUX_POLLWRNORM;
     return (uint16_t)(ready & (interest | GUEST_EVENT_ERR | GUEST_EVENT_HUP));
 }
 
@@ -415,7 +415,7 @@ static int64_t poll_files(GuestPollFd *fds, size_t count, int64_t *remaining) {
         GuestFdResource resource = *guest_file_resource(files[index]);
         if (kernel_signalfd_is_resource(resource)) {
             int nfd = kernel_signalfd_notify_fd(resource);
-            if (nfd >= 0 && (fd->events & (GUEST_EVENT_IN | LINUX_POLLRDNORM))) {
+            if (nfd >= 0 && (fd->events & GUEST_EVENT_IN)) {
                 pair[0] = (struct pollfd){nfd, POLLIN, 0};
             }
             continue;
@@ -431,8 +431,8 @@ static int64_t poll_files(GuestPollFd *fds, size_t count, int64_t *remaining) {
                 }
                 if (!error) {
                     unsigned interest = fd->events | GUEST_EVENT_ERR | GUEST_EVENT_HUP;
-                    if (fd->events & LINUX_POLLRDNORM) interest |= GUEST_EVENT_IN;
-                    if (fd->events & LINUX_POLLWRNORM) interest |= GUEST_EVENT_OUT;
+                    if (fd->events & GUEST_EVENT_RDNORM) interest |= GUEST_EVENT_IN;
+                    if (fd->events & GUEST_EVENT_WRNORM) interest |= GUEST_EVENT_OUT;
                     waiters[index] = (KernelWaiter){.wake_cb = poll_kernel_wake, .wake_ctx = &bridge[1],
                                                     .interest_mask = interest};
                     kernel_wq_add(queue, &waiters[index]);
@@ -447,14 +447,18 @@ static int64_t poll_files(GuestPollFd *fds, size_t count, int64_t *remaining) {
             if (object->kind == EVENT_COUNTER) {
                 EventCounter *counter = (EventCounter *)object;
                 kinds[index] = POLL_COUNTER;
-                if (fd->events & (GUEST_EVENT_IN | LINUX_POLLRDNORM))
+                if (fd->events & GUEST_EVENT_IN)
                     pair[0] = (struct pollfd){counter->signals[0][0], POLLIN, 0};
-                if (fd->events & (GUEST_EVENT_OUT | LINUX_POLLWRNORM))
+                if (fd->events & GUEST_EVENT_OUT)
                     pair[1] = (struct pollfd){counter->signals[1][0], POLLIN, 0};
                 continue;
             }
-            pair[0].fd = object->kind == EVENT_TIMER ? ((EventTimer *)object)->queue
-                                                     : ((EventQueue *)object)->queue;
+            if (object->kind == EVENT_TIMER) {
+                if (fd->events & GUEST_EVENT_IN)
+                    pair[0] = (struct pollfd){((EventTimer *)object)->queue, POLLIN, 0};
+                continue;
+            }
+            pair[0].fd = ((EventQueue *)object)->queue;
         } else {
             pair[0].fd = guest_socket_resource(resource) ?
                 (int)guest_socket_handle(resource) : (int)resource.handle;
@@ -493,12 +497,14 @@ static int64_t poll_files(GuestPollFd *fds, size_t count, int64_t *remaining) {
             if (kinds[index] == POLL_KERNEL)
                 fd->revents = kernel_poll_events(*guest_file_resource(files[index]), fd->events);
             else if (kinds[index] == POLL_COUNTER) {
-                if (pair[0].revents & POLLIN) fd->revents |= fd->events & (GUEST_EVENT_IN | LINUX_POLLRDNORM);
-                if (pair[1].revents & POLLIN) fd->revents |= fd->events & (GUEST_EVENT_OUT | LINUX_POLLWRNORM);
+                if (pair[0].revents & POLLIN) fd->revents |= GUEST_EVENT_IN;
+                if (pair[1].revents & POLLIN) fd->revents |= GUEST_EVENT_OUT;
             } else {
+                uint32_t available = 0;
                 for (size_t bit = 0; bit < sizeof(poll_bits) / sizeof(poll_bits[0]); ++bit)
-                    if (pair[0].revents & poll_bits[bit].native) fd->revents |= poll_bits[bit].guest &
-                        (fd->events | GUEST_EVENT_ERR | GUEST_EVENT_HUP | LINUX_POLLNVAL);
+                    if (pair[0].revents & poll_bits[bit].native) available |= poll_bits[bit].guest;
+                available = host_events_darwin_pipe_hangup(pair[0].fd, available);
+                fd->revents |= available & (fd->events | GUEST_EVENT_ERR | GUEST_EVENT_HUP | LINUX_POLLNVAL);
             }
             ready += fd->revents != 0;
         }
@@ -534,14 +540,12 @@ static uint32_t translate_poll_event(const struct kevent *native, uintptr_t cook
     return GUEST_EVENT_IN;
 }
 
-static int64_t epoll_wait(int fd, GuestFdEvent *output, size_t capacity, int milliseconds) {
+static int64_t epoll_wait(int fd, GuestFdEvent *output, size_t capacity, int64_t deadline_ns) {
     if (!guest_fd_get(events.files, fd)) return -9;
     EventObject *object = object_at(fd);
     if (!object || object->kind != EVENT_QUEUE) return -22;
     EventQueue *queue = (EventQueue *)object;
     GuestFileDescription *file = guest_fd_acquire(events.files, fd);
-    uint64_t deadline = milliseconds < 0 ? 0
-        : clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)milliseconds * 1000000;
     int64_t ready = 0;
     struct kevent stack_native[64];
     uintptr_t stack_consumed[64];
@@ -555,14 +559,14 @@ static int64_t epoll_wait(int fd, GuestFdEvent *output, size_t capacity, int mil
     }
     while (1) {
         struct timespec timeout;
-        if (milliseconds >= 0) {
-            uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-            uint64_t remaining = deadline > now ? deadline - now : 0;
+        if (deadline_ns >= 0) {
+            int64_t now = kernel_clock_monotonic_ns();
+            int64_t remaining = deadline_ns > now ? deadline_ns - now : 0;
             timeout = (struct timespec){remaining / 1000000000, remaining % 1000000000};
         }
         exec_host_block();
         pthread_mutex_unlock(events.lock);
-        int count = kevent(queue->queue, NULL, 0, native, (int)capacity, milliseconds < 0 ? NULL : &timeout);
+        int count = kevent(queue->queue, NULL, 0, native, (int)capacity, deadline_ns < 0 ? NULL : &timeout);
         int error = errno;
         pthread_mutex_lock(events.lock);
         exec_host_unblock();
@@ -611,7 +615,7 @@ static int64_t epoll_wait(int fd, GuestFdEvent *output, size_t capacity, int mil
                 }
             }
         }
-        if (ready || milliseconds == 0 || (deadline && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline))
+        if (ready || (deadline_ns >= 0 && kernel_clock_monotonic_ns() >= deadline_ns))
             break;
     }
     if (native != stack_native) free(native);

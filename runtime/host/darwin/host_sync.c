@@ -12,7 +12,10 @@ void kernel_mutex_init_fair(KernelMutex *m) {
 
 void kernel_cond_init(KernelCond *c) { pthread_cond_init(c, NULL); }
 void kernel_cond_destroy(KernelCond *c) { pthread_cond_destroy(c); }
-int kernel_cond_wait(KernelCond *c, KernelMutex *m) { return host_sync_cond_wait(c, m); }
+int kernel_cond_wait(KernelCond *c, KernelMutex *m) {
+    int rc = pthread_cond_wait(c, m);
+    return rc ? -linux_errno_from_posix(rc) : 0;
+}
 
 int kernel_cond_wait_ns(KernelCond *c, KernelMutex *m, int64_t timeout_ns) {
     if (timeout_ns <= 0) return -LINUX_ETIMEDOUT;
@@ -23,6 +26,12 @@ int kernel_cond_wait_ns(KernelCond *c, KernelMutex *m, int64_t timeout_ns) {
     if (rc == 0) return 0;
     if (rc == ETIMEDOUT) return -LINUX_ETIMEDOUT;
     return -linux_errno_from_posix(rc);
+}
+
+int kernel_cond_wait_guest(KernelCond *c, KernelMutex *m, struct KernelTask *task,
+                           int64_t timeout_ns) {
+    (void)task;
+    return timeout_ns < 0 ? kernel_cond_wait(c, m) : kernel_cond_wait_ns(c, m, timeout_ns);
 }
 
 int64_t host_clock_monotonic_ns(void) {

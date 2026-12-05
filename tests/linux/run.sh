@@ -18,6 +18,7 @@ set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 runtime=$(CDPATH= cd -- "$here/../../runtime" && pwd)
+fixtures=$(CDPATH= cd -- "$here/../elf-runtime/fixtures" && pwd)
 zig=${ZIG:-zig}
 if [ "$#" -gt 0 ]; then
     out=$1
@@ -75,6 +76,14 @@ sh "$runtime/tools/build_linux.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/unix.c" -o "$out/unix"
 # Objects that Linux shares between processes (runtime/refactor/21-object-scope.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/scope.c" -o "$out/scope"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/proc_fdinfo.c" -o "$out/proc_fdinfo"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/eventfd_write_size.c" -o "$out/eventfd_write_size"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/epoll_nested_edge.c" -o "$out/epoll_nested_edge"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/epoll_exclusive_eventfd.c" -pthread -o "$out/epoll_exclusive"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/poll_revents_copyout.c" -o "$out/poll_revents_copyout"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie -pthread "$fixtures/poll_normal_readiness.c" -o "$out/poll_normal_readiness"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/select_fdset_words.c" -o "$out/select_fdset_words"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/select_timeval.c" -o "$out/select_timeval"
 # Code that changes as it runs, as a JIT compiler's.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit.c" -o "$out/jit"
 # The instance broker and the worker's system call filter (host/linux/syscall_filter.h) in real host
@@ -167,8 +176,19 @@ for program in smoke smoke_pie smoke_dynamic; do
     expect "$program-host" 0 env SMOKE_ENV=yes "$out/$program"
 done
 expect spawn-host 0 "$out/spawn"
+expect proc-fdinfo-host 0 "$out/proc_fdinfo"
+expect poll-normal-readiness-host 0 "$out/poll_normal_readiness"
 
 # The engine (runtime/host/linux/engine.h) runs the programs.
+expect shadow-proc-fdinfo 0 "$worker" "$out/proc_fdinfo"
+expect shadow-eventfd-write-size 0 "$worker" "$out/eventfd_write_size"
+expect shadow-epoll-nested-edge 0 "$worker" "$out/epoll_nested_edge"
+expect shadow-epoll-exclusive-fifo 0 "$worker" "$out/epoll_exclusive" fork fifo
+expect shadow-epoll-exclusive-fifo-eof 0 "$worker" "$out/epoll_exclusive" eof fifo
+expect shadow-poll-revents-copyout 0 "$worker" "$out/poll_revents_copyout"
+expect shadow-poll-normal-readiness 0 "$worker" "$out/poll_normal_readiness"
+expect shadow-select-fdset-words 0 "$worker" "$out/select_fdset_words"
+expect shadow-select-timeval 0 "$worker" "$out/select_timeval"
 for program in smoke smoke_pie smoke_dynamic; do
     test_name=shadow-$program
     # The broker checks import a sibling's descriptor through the worker's test-only ioctls.
@@ -865,6 +885,14 @@ for line in 'thread read 9: unblocked' 'pipe held 10: held bytes' 'epoll 1 0x5ee
         'signalfd 12' 'directory kept' 'shared kept' 'shared after fork' 'robust list kept' PASSED; do
     expect_line "$test_name" stdout "$line"
 done
+test_name=shadow-snapshot-pipe-capacity
+rm -f "$out/$test_name.go"
+snapshot_run "$test_name" 'ready: capacity 4096' env ELFRUN_CPU=x86-64-v2 "$worker" "$out/snapshot" \
+    pipe-capacity "$out/$test_name.go" 4096
+touch "$out/$test_name.go"
+expect "$test_name" 0 "$worker" --restore "$out/$test_name.snap"
+expect_line "$test_name" stdout 'capacity after restore: read 4096, write 4096'
+expect_line "$test_name" stdout PASSED
 # A signal frame on the stack at the snapshot: the restored process returns through it with the
 # layout of the CPU it was saved with, not the restoring worker's (the host's).
 if [ "$host_v3" = 1 ]; then

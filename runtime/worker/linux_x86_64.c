@@ -116,6 +116,7 @@
 #include "../host/posix/dir_fs.h"
 #include "../host/posix/host_events.h"
 #include "../host/posix/host_file.h"
+#include "host/posix/interval_timer.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -270,37 +271,6 @@ static int64_t resource_usage(int32_t who, uint64_t output) {
     if (getrusage(who, &usage)) return -errno;
     if (!writable(output, sizeof(usage))) return -LINUX_EFAULT;
     memcpy(guest_memory_data(memory(), output), &usage, sizeof(usage));
-    return 0;
-}
-
-static int64_t make_pipe(GuestFdTable *table, uint64_t output, uint64_t flags) {
-    if (flags & ~(uint64_t)(KOPEN_NONBLOCK | KOPEN_CLOEXEC)) return -LINUX_EINVAL;
-    if (!writable(output, 2 * sizeof(int32_t))) return -LINUX_EFAULT;
-    int host[2];
-    if (pipe2(host, O_CLOEXEC | (flags & KOPEN_NONBLOCK ? O_NONBLOCK : 0))) return -errno;
-    unsigned fd_flags = flags & KOPEN_CLOEXEC ? GUEST_FD_CLOEXEC : 0;
-    GuestFdResource ends[2];
-    int error = host_file_open(host[0], NULL, &kernel_block_hooks, &ends[0]);
-    if (error) {
-        close(host[1]);
-        return error;
-    }
-    if ((error = host_file_open(host[1], NULL, &kernel_block_hooks, &ends[1]))) {
-        guest_resource_close(ends[0]);
-        return error;
-    }
-    int32_t guest[2];
-    guest[0] = guest_fd_add(table, ends[0], fd_flags);
-    if (guest[0] < 0) {
-        guest_resource_close(ends[1]);
-        return guest[0];
-    }
-    guest[1] = guest_fd_add(table, ends[1], fd_flags);
-    if (guest[1] < 0) {
-        guest_fd_close(table, guest[0]);
-        return guest[1];
-    }
-    memcpy((void *)(uintptr_t)output, guest, sizeof(guest));
     return 0;
 }
 
@@ -895,7 +865,8 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_CLONE_THREAD: return clone_thread(thread, args);
     case GUEST_FORK: return fork_process(task, args);
     case GUEST_EXECVE: return exec_program(task, args);
-    case GUEST_PIPE: return make_pipe(files_of(task), args[0], args[1]);
+    case GUEST_PIPE:
+        return kernel_files_pipe(task->process->instance, files_of(task), memory(), args[0], args[1]);
     case GUEST_TIMERFD_CREATE: return kernel_timerfd_create(files_of(task), (int)(uint32_t)args[0], (unsigned)args[1]);
     case GUEST_TIMERFD_SET: return kernel_timerfd_settime_guest(files_of(task), memory(), args);
     case GUEST_TIMERFD_GET: return kernel_timerfd_gettime_guest(files_of(task), memory(), args);
@@ -903,6 +874,10 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
         return linux_clock_operation(memory(), op, args, sample_clock);
     case GUEST_NANOSLEEP: return blocking_syscall(task, SYS_nanosleep, args);
     case GUEST_CLOCK_NANOSLEEP: return sleep_until(task, args);
+    case GUEST_ITIMER:
+        // The host process's timer must stay with the parent while a vfork child runs in it.
+        if (task->process != &worker.process) return -LINUX_ENOSYS;
+        return kernel_itimer_guest(task, args, host_real_itimer);
     case GUEST_FUTEX: return futex(task, args);
     case GUEST_GETRANDOM: return blocking_syscall(task, SYS_getrandom, args);
     case GUEST_YIELD: return host_result(sched_yield());

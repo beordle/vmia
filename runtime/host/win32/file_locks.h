@@ -61,7 +61,7 @@ typedef struct {
 } WindowsFileLocks;
 
 // A request of `kind` on the file `handle` (a disk file or directory) by the description `locks`
-// or its process, as kernel_lock_set_try takes it: `type` over bytes [start, end). A wait drops
+// or its process, as kernel_lock_set_try takes it: `type` over bytes [start, end]. A wait drops
 // the worker's locks through `block` (it may be NULL). Returns 0, or for KERNEL_LOCK_TEST 1 with
 // the lock in the way in *conflict (its pid is its process's for a POSIX lock, -1 for others);
 // or -LINUX_EAGAIN, -LINUX_EINTR, -LINUX_ENOLCK, -LINUX_EBADF.
