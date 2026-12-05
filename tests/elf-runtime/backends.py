@@ -4,7 +4,8 @@ suite.py's own cases use the launch helpers (clean_environment, run, CrossOver, 
 the external suites (tests/external/matrix.py) use the Backend classes, one per matrix backend:
 
   linux-native   the ELF itself, on the host kernel: the oracle
-  linux-worker   runtime/worker/linux_x86_64.c (ELFRUN_ENGINE, ELFRUN_CPU), as tests/linux/run.sh runs it
+  linux-worker   the linux-x86_64-worker target of runtime/sources.txt (ELFRUN_ENGINE, ELFRUN_CPU),
+                 as tests/linux/run.sh runs it
   windows-wine   the engine-test build of tools/build_windows.sh under wine (--engine, --cpu), as
                  runtime/tools/wine_smoke.sh runs it
 

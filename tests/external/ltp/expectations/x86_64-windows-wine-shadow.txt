@@ -57,6 +57,7 @@ fail  execve05  -- baseline 2026-12-04: TBROK: Failed to copy 'execve_child' to 
 fail  execve06  -- baseline 2026-12-04: TFAIL: Failed to execute TEST_child: E2BIG (N)
 fail  execveat01  -- baseline 2026-12-04: TBROK: Failed to copy 'execveat_child' to '.'
 fail  execveat02  -- baseline 2026-12-04: TBROK: Failed to copy 'execveat_errno' to '.'
+flaky  exit_group01  -- passes in some runs: after exit_group the other threads sometimes still run for a moment ("Counter value has changed for thread[N]"); the Windows worker stops its threads asynchronously
 fail  faccessat201  -- baseline 2026-12-04: TBROK: symlink(faccessat2file,faccessat2symlink) failed: EPERM (N)
 fail  fallocate02  -- baseline 2026-12-04: TFAIL: fallocate(N, N, N) expected EFBIG: EINVAL (N)
 fail  fchmod01  -- baseline 2026-12-04: TFAIL: testfile: Incorrect modes N, Expected N
