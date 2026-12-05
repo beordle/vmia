@@ -307,24 +307,48 @@
       },
       "net.tcp-trunc": {
         "result": "PASS",
-        "time": 1796508330.13647
+        "time": 1796508764.716279
       },
       "net.tcp-trunc-large": {
         "result": "PASS",
-        "time": 1796508330.13647
+        "time": 1796508764.716279
       },
       "net.tcp-receive-large": {
         "result": "PASS",
-        "time": 1796508330.13647
+        "time": 1796508764.716279
       },
       "net.tcp-read-large": {
         "result": "PASS",
-        "time": 1796508330.13647
+        "time": 1796508764.716279
+      },
+      "net.tcp-connect-state": {
+        "result": "PASS",
+        "time": 1796511410.202419
+      },
+      "net.tcp-connect-refusal": {
+        "result": "PASS",
+        "time": 1796511410.202419
+      },
+      "net.tcp-bind-lifecycle": {
+        "result": "PASS",
+        "time": 1796511410.202419
+      },
+      "net.tcp-refused-bind-release": {
+        "result": "PASS",
+        "time": 1796511410.202419
+      },
+      "net.tcp-inherited-bind-release": {
+        "result": "PASS",
+        "time": 1796511410.202419
+      },
+      "net.tcp-refusal-disconnect": {
+        "result": "PASS",
+        "time": 1796511410.202419
       }
     },
     "last_pass": {
-      "time": 1796508330.13647,
-      "finished_at": "2026-12-05T22:05:30+00:00",
+      "time": 1796511410.202419,
+      "finished_at": "2026-12-05T22:56:50+00:00",
       "commit": "-",
       "checks": 6
     }
@@ -481,15 +505,15 @@
       },
       "net.tcp-trunc": {
         "result": "PASS",
-        "time": 1796508253.719847
+        "time": 1796508739.720087
       },
       "net.tcp-trunc-large": {
         "result": "PASS",
-        "time": 1796508253.719847
+        "time": 1796508739.720087
       },
       "net.tcp-receive-large": {
         "result": "PASS",
-        "time": 1796508253.719847
+        "time": 1796508739.720087
       },
       "net.tcp-recvmmsg": {
         "result": "PASS",
@@ -497,12 +521,36 @@
       },
       "net.tcp-read-large": {
         "result": "PASS",
-        "time": 1796508253.719847
+        "time": 1796508739.720087
+      },
+      "net.tcp-connect-state": {
+        "result": "PASS",
+        "time": 1796511357.888299
+      },
+      "net.tcp-connect-refusal": {
+        "result": "PASS",
+        "time": 1796511357.888299
+      },
+      "net.tcp-bind-lifecycle": {
+        "result": "PASS",
+        "time": 1796511357.888299
+      },
+      "net.tcp-refused-bind-release": {
+        "result": "PASS",
+        "time": 1796511357.888299
+      },
+      "net.tcp-inherited-bind-release": {
+        "result": "PASS",
+        "time": 1796511357.888299
+      },
+      "net.tcp-refusal-disconnect": {
+        "result": "PASS",
+        "time": 1796511357.888299
       }
     },
     "last_pass": {
-      "time": 1796508253.719847,
-      "finished_at": "2026-12-05T22:04:13+00:00",
+      "time": 1796511357.888299,
+      "finished_at": "2026-12-05T22:55:57+00:00",
       "commit": "-",
       "checks": 6
     }
@@ -799,24 +847,48 @@
       },
       "net.tcp-trunc": {
         "result": "PASS",
-        "time": 1796508330.13647
+        "time": 1796508764.716279
       },
       "net.tcp-trunc-large": {
         "result": "PASS",
-        "time": 1796508330.13647
+        "time": 1796508764.716279
       },
       "net.tcp-receive-large": {
         "result": "PASS",
-        "time": 1796508330.13647
+        "time": 1796508764.716279
       },
       "net.tcp-read-large": {
         "result": "PASS",
-        "time": 1796508330.13647
+        "time": 1796508764.716279
+      },
+      "net.tcp-connect-state": {
+        "result": "PASS",
+        "time": 1796511410.202419
+      },
+      "net.tcp-connect-refusal": {
+        "result": "PASS",
+        "time": 1796511410.202419
+      },
+      "net.tcp-bind-lifecycle": {
+        "result": "PASS",
+        "time": 1796511410.202419
+      },
+      "net.tcp-refused-bind-release": {
+        "result": "PASS",
+        "time": 1796511410.202419
+      },
+      "net.tcp-inherited-bind-release": {
+        "result": "PASS",
+        "time": 1796511410.202419
+      },
+      "net.tcp-refusal-disconnect": {
+        "result": "PASS",
+        "time": 1796511410.202419
       }
     },
     "last_pass": {
-      "time": 1796508330.13647,
-      "finished_at": "2026-12-05T22:05:30+00:00",
+      "time": 1796511410.202419,
+      "finished_at": "2026-12-05T22:56:50+00:00",
       "commit": "-",
       "checks": 6
     }
@@ -1047,15 +1119,15 @@
       },
       "net.tcp-trunc": {
         "result": "PASS",
-        "time": 1796508337.655484
+        "time": 1796508757.765349
       },
       "net.tcp-trunc-large": {
         "result": "PASS",
-        "time": 1796508337.655484
+        "time": 1796508757.765349
       },
       "net.tcp-receive-large": {
         "result": "PASS",
-        "time": 1796508337.655484
+        "time": 1796508757.765349
       },
       "net.tcp-recvmmsg": {
         "result": "PASS",
@@ -1063,14 +1135,38 @@
       },
       "net.tcp-read-large": {
         "result": "PASS",
-        "time": 1796508337.655484
+        "time": 1796508757.765349
+      },
+      "net.tcp-connect-state": {
+        "result": "PASS",
+        "time": 1796511399.040383
+      },
+      "net.tcp-connect-refusal": {
+        "result": "PASS",
+        "time": 1796511399.040383
+      },
+      "net.tcp-bind-lifecycle": {
+        "result": "PASS",
+        "time": 1796511399.040383
+      },
+      "net.tcp-refused-bind-release": {
+        "result": "PASS",
+        "time": 1796511399.040383
+      },
+      "net.tcp-inherited-bind-release": {
+        "result": "FAIL",
+        "time": 1796511399.394416
+      },
+      "net.tcp-refusal-disconnect": {
+        "result": "PASS",
+        "time": 1796511399.040383
       }
     },
     "last_pass": {
-      "time": 1796508337.655484,
-      "finished_at": "2026-12-05T22:05:37+00:00",
+      "time": 1796511399.040383,
+      "finished_at": "2026-12-05T22:56:39+00:00",
       "commit": "-",
-      "checks": 6
+      "checks": 5
     }
   },
   "macos-rosetta": {
@@ -1499,24 +1595,48 @@
       },
       "net.tcp-trunc": {
         "result": "PASS",
-        "time": 1796508343.140581
+        "time": 1796508768.186641
       },
       "net.tcp-trunc-large": {
         "result": "PASS",
-        "time": 1796508343.140581
+        "time": 1796508768.186641
       },
       "net.tcp-receive-large": {
         "result": "PASS",
-        "time": 1796508343.140581
+        "time": 1796508768.186641
       },
       "net.tcp-read-large": {
         "result": "PASS",
-        "time": 1796508343.140581
+        "time": 1796508768.186641
+      },
+      "net.tcp-connect-state": {
+        "result": "PASS",
+        "time": 1796511420.572317
+      },
+      "net.tcp-connect-refusal": {
+        "result": "PASS",
+        "time": 1796511420.572317
+      },
+      "net.tcp-bind-lifecycle": {
+        "result": "PASS",
+        "time": 1796511420.572317
+      },
+      "net.tcp-refused-bind-release": {
+        "result": "PASS",
+        "time": 1796511420.572317
+      },
+      "net.tcp-inherited-bind-release": {
+        "result": "PASS",
+        "time": 1796511420.572317
+      },
+      "net.tcp-refusal-disconnect": {
+        "result": "PASS",
+        "time": 1796511420.572317
       }
     },
     "last_pass": {
-      "time": 1796508343.140581,
-      "finished_at": "2026-12-05T22:05:43+00:00",
+      "time": 1796511420.572317,
+      "finished_at": "2026-12-05T22:57:00+00:00",
       "commit": "-",
       "checks": 6
     }

@@ -273,6 +273,18 @@ int kernel_object_live(KernelObjects *view, KernelObjectId id) {
     return live;
 }
 
+int kernel_object_exclusive(KernelObjects *view, KernelObjectId id) {
+    lock(view);
+    KernelObjectRecord *record = record_of(view->table, id);
+    int exclusive = 0;
+    if (record && record->holds && !record->inflight) {
+        const KernelObjectHold *hold = &view->table->holds[record->holds - 1];
+        exclusive = !hold->next && !hold->receipts && hold->opened && hold->pid == view->processes->self;
+    }
+    unlock(view);
+    return exclusive;
+}
+
 KernelObjectId kernel_object_take_retired_description(KernelObjects *view) {
     KernelObjectTable *table = view->table;
     if (!atomic_load(&table->retired_descriptions)) return (KernelObjectId){0};
