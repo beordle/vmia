@@ -62,7 +62,7 @@ enum { DISPLAY_NONE = 0, DISPLAY_GUI = 1, DISPLAY_XVFB = 2 };
 
 static void build_guest_argv(const char *rootfs, int cmdc, char **cmdv,
                              const char *workdir, int envc, char **envv,
-                             int interactive, int display_mode, char **out_argv,
+                             int interactive, int display_mode, const char *runtime_dir, char **out_argv,
                              char script_buf[16384], char prog_buf[PATH_MAX]) {
     char bash_path[PATH_MAX];
     snprintf(bash_path, sizeof(bash_path), "%s/bin/bash", rootfs);
@@ -104,8 +104,10 @@ static void build_guest_argv(const char *rootfs, int cmdc, char **cmdv,
     script_buf[0] = '\0';
     int has_ps1 = 0;
     if (display_mode == DISPLAY_GUI) {
+        append_str(script_buf, 16384, "export WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=");
+        append_sh_quoted(script_buf, 16384, runtime_dir);
         append_str(script_buf, 16384,
-                   "export WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/tmp LIBGL_ALWAYS_SOFTWARE=1 "
+                   " LIBGL_ALWAYS_SOFTWARE=1 "
                    "GDK_BACKEND=wayland,x11 QT_QPA_PLATFORM=wayland SDL_VIDEODRIVER=wayland; ");
     }
     for (int i = 0; i < envc; ++i) {
@@ -144,13 +146,16 @@ static void build_guest_argv(const char *rootfs, int cmdc, char **cmdv,
     if (display_mode == DISPLAY_GUI && has_xwayland) {
         const char *geom = getenv("VMIA_GUI_GEOMETRY");
         if (!geom || !*geom) geom = "1024x768";
-        append_str(script_buf, 16384, "mkdir -p /tmp/.X11-unix; Xwayland -ac -noreset -geometry ");
+        append_str(script_buf, 16384,
+                   "mkdir -p /tmp/.X11-unix; _xready=$(mktemp \"$XDG_RUNTIME_DIR/.xwayland-ready.XXXXXX\") || exit 1; "
+                   "Xwayland -ac -noreset -geometry ");
         append_sh_quoted(script_buf, 16384, geom);
         append_str(script_buf, 16384,
-                   " :0 >/tmp/.vmia-xwayland.log 2>&1 & _xpid=$!; "
-                   "for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do "
-                   "[ -S /tmp/.X11-unix/X0 ] && break; sleep 0.1; done; "
-                   "export DISPLAY=:0; ");
+                   " :0 -displayfd 3 3>\"$_xready\" >/tmp/.vmia-xwayland.log 2>&1 & _xpid=$!; "
+                   "while [ ! -s \"$_xready\" ]; do "
+                   "if ! kill -0 \"$_xpid\" 2>/dev/null; then "
+                   "cat /tmp/.vmia-xwayland.log >&2; rm \"$_xready\"; exit 1; fi; sleep 0.1; done; "
+                   "IFS= read -r _xdisplay <\"$_xready\"; rm \"$_xready\"; export DISPLAY=:\"$_xdisplay\"; ");
         spawn_bg_x = 1;
     } else if (display_mode == DISPLAY_XVFB) {
         const char *scr = getenv("VMIA_XVFB_SCREEN");
@@ -297,8 +302,53 @@ static int user_is_valid(const char *text) {
     return 0;
 }
 
+typedef struct {
+    CocoaDisplay *cocoa;
+    WaylandCompositor *wayland;
+    pthread_t thread;
+} RunDisplay;
+
+static int start_display(RunDisplay *display, const char *socket_path) {
+    CocoaDisplay *cocoa = cocoa_display_create();
+    if (!cocoa) return -1;
+    HostDisplayHal hal = cocoa_display_hal(cocoa);
+    WaylandCompositor *wayland = wayland_compositor_create(socket_path, &hal);
+    if (wayland) {
+        HostDisplayCallbacks callbacks;
+        wayland_compositor_callbacks(wayland, &callbacks);
+        cocoa_display_set_callbacks(cocoa, &callbacks);
+        if (!pthread_create(&display->thread, NULL, wayland_thread_fn, wayland)) {
+            display->cocoa = cocoa;
+            display->wayland = wayland;
+            return 0;
+        }
+        wayland_compositor_destroy(wayland);
+    }
+    cocoa_display_destroy(cocoa);
+    return -1;
+}
+
+static int run_display(RunDisplay *display, char **args, int use_pty, int scoped) {
+    GuiRunnerArgs runner = {.run_argv = args, .use_pty = use_pty, .scoped = scoped, .disp = display->cocoa};
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, gui_runner_thread_fn, &runner)) {
+        fputs("vmia: failed to spawn guest runner thread\n", stderr);
+        return 1;
+    }
+    cocoa_display_run(display->cocoa);
+    pthread_join(thread, NULL);
+    return runner.rc;
+}
+
+static void stop_display(RunDisplay *display) {
+    wayland_compositor_stop(display->wayland);
+    pthread_join(display->thread, NULL);
+    wayland_compositor_destroy(display->wayland);
+    cocoa_display_destroy(display->cocoa);
+}
+
 static int run_macos_x64(const char *rootfs, int cmdc, char **cmdv, int envc, char **envv,
-                         const char *workdir, const char *vol, int interactive, int tty) {
+                         const char *workdir, const char *vol, int interactive, int tty, int display_mode) {
     if (cmdc > MAX_ARGS - 18) die("too many arguments for native x86-64");
     char runner[PATH_MAX], host_dir[PATH_MAX], guest_dir[PATH_MAX];
     int read_only = 0;
@@ -311,8 +361,30 @@ static int run_macos_x64(const char *rootfs, int cmdc, char **cmdv, int envc, ch
     snprintf(layer, sizeof(layer), "%s/root", stage);
     clone_container_rootfs(rootfs, layer);
 
+    RunDisplay display = {0};
+    char display_dir[PATH_MAX], socket_path[PATH_MAX];
+    const char *runtime_dir = NULL;
+    if (display_mode == DISPLAY_GUI) {
+        // The standalone worker resolves this socket through the writable layer. A fresh
+        // directory keeps socket creation away from image-supplied paths and symlinks.
+        snprintf(display_dir, sizeof(display_dir), "%s/root/.vmia-runtime.XXXXXX", stage);
+        if (!mkdtemp(display_dir)) {
+            fprintf(stderr, "vmia: cannot create a Wayland runtime directory: %s\n", strerror(errno));
+            removefile(stage, NULL, REMOVEFILE_RECURSIVE);
+            return 1;
+        }
+        runtime_dir = display_dir + strlen(layer);
+        snprintf(socket_path, sizeof(socket_path), "%s/wayland-0", display_dir);
+        if (start_display(&display, socket_path)) {
+            fprintf(stderr, "vmia: failed to start macOS Wayland display at %s\n", socket_path);
+            removefile(stage, NULL, REMOVEFILE_RECURSIVE);
+            return 1;
+        }
+    }
+
     char *guest[MAX_ARGS], script[16384], program[PATH_MAX];
-    build_guest_argv(rootfs, cmdc, cmdv, workdir, envc, envv, interactive, DISPLAY_NONE, guest, script, program);
+    build_guest_argv(layer, cmdc, cmdv, workdir, envc, envv, interactive, display_mode, runtime_dir,
+                     guest, script, program);
 
     char *args[MAX_ARGS] = {"/usr/bin/env", "-i", "HOME=/root", "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
                            "TMPDIR=/tmp", "TERM=xterm"};
@@ -339,7 +411,10 @@ static int run_macos_x64(const char *rootfs, int cmdc, char **cmdv, int envc, ch
     for (size_t i = 0; guest[i]; ++i) args[count++] = guest[i];
     args[count] = NULL;
     int status;
-    if (tty && isatty(STDIN_FILENO)) status = run_wait_pty(args);
+    if (display_mode == DISPLAY_GUI) {
+        status = run_display(&display, args, tty && isatty(STDIN_FILENO), !interactive);
+        stop_display(&display);
+    } else if (tty && isatty(STDIN_FILENO)) status = run_wait_pty(args);
     else if (interactive) status = run_wait(args, 0);
     else status = run_wait_scoped(args);
     removefile(stage, NULL, REMOVEFILE_RECURSIVE);
@@ -391,9 +466,9 @@ int cmd_run(int argc, char **argv) {
         die("unknown image or rootfs '%s'. Run './vmia images' or './vmia pull alpine'.", image);
 
     if (strcmp(plat, "linux/amd64") == 0) {
-        if (detach || display_mode != DISPLAY_NONE)
-            die("native linux/amd64 on macOS supports foreground console runs");
-        return run_macos_x64(rootfs, cmdc, cmdv, envc, envs, workdir, vol, interactive, tty);
+        if (detach) die("native linux/amd64 on macOS requires a foreground session");
+        if (display_mode == DISPLAY_XVFB) die("--xvfb is not supported on native linux/amd64 on macOS");
+        return run_macos_x64(rootfs, cmdc, cmdv, envc, envs, workdir, vol, interactive, tty, display_mode);
     }
 
     char elfrun[PATH_MAX];
@@ -455,26 +530,14 @@ int cmd_run(int argc, char **argv) {
     char *guest_argv[MAX_ARGS];
     char script_buf[16384];
     char prog_buf[PATH_MAX];
-    build_guest_argv(layer_dir, cmdc, cmdv, workdir, envc, envs, is_tty, display_mode, guest_argv, script_buf, prog_buf);
+    build_guest_argv(layer_dir, cmdc, cmdv, workdir, envc, envs, is_tty, display_mode, "/tmp",
+                     guest_argv, script_buf, prog_buf);
 
     char wl_sock[PATH_MAX] = "";
-    CocoaDisplay *cocoa = NULL;
-    WaylandCompositor *wl_comp = NULL;
-    pthread_t wl_tid;
-    int wl_started = 0;
+    RunDisplay display = {0};
     if (display_mode == DISPLAY_GUI) {
         snprintf(wl_sock, sizeof(wl_sock), "%s/wl-0.sock", sock_dir);
-        cocoa = cocoa_display_create();
-        if (!cocoa) die("failed to initialize macOS Cocoa display");
-        HostDisplayHal hal = cocoa_display_hal(cocoa);
-        wl_comp = wayland_compositor_create(wl_sock, &hal);
-        if (!wl_comp) die("failed to start host Wayland compositor at %s", wl_sock);
-        HostDisplayCallbacks cb;
-        wayland_compositor_callbacks(wl_comp, &cb);
-        cocoa_display_set_callbacks(cocoa, &cb);
-        if (pthread_create(&wl_tid, NULL, wayland_thread_fn, wl_comp) != 0)
-            die("failed to spawn Wayland compositor thread");
-        wl_started = 1;
+        if (start_display(&display, wl_sock)) die("failed to start macOS Wayland display at %s", wl_sock);
     }
 
     pid_t srv = start_instance_daemon(elfrun, layer_dir, home_dir, sock, 0, 1,
@@ -490,18 +553,7 @@ int cmd_run(int argc, char **argv) {
 
     int rc;
     if (display_mode == DISPLAY_GUI) {
-        GuiRunnerArgs g = {
-            .run_argv = run_argv,
-            .use_pty = (is_tty && isatty(STDIN_FILENO)),
-            .disp = cocoa,
-            .rc = 0,
-        };
-        pthread_t runner_tid;
-        if (pthread_create(&runner_tid, NULL, gui_runner_thread_fn, &g) != 0)
-            die("failed to spawn guest runner thread");
-        cocoa_display_run(cocoa);
-        pthread_join(runner_tid, NULL);
-        rc = g.rc;
+        rc = run_display(&display, run_argv, is_tty && isatty(STDIN_FILENO), 0);
     } else {
         rc = (is_tty && isatty(STDIN_FILENO)) ? run_wait_pty(run_argv) : run_wait(run_argv, 0);
     }
@@ -510,12 +562,7 @@ int cmd_run(int argc, char **argv) {
     run_wait(stop_argv, 1);
     int st;
     waitpid(srv, &st, 0);
-    if (wl_started) {
-        wayland_compositor_stop(wl_comp);
-        pthread_join(wl_tid, NULL);
-    }
-    if (wl_comp) wayland_compositor_destroy(wl_comp);
-    if (cocoa) cocoa_display_destroy(cocoa);
+    if (display_mode == DISPLAY_GUI) stop_display(&display);
     removefile(sock_dir, NULL, REMOVEFILE_RECURSIVE);
     removefile(layer_parent, NULL, REMOVEFILE_RECURSIVE);
     if (temp_home) removefile(home_dir, NULL, REMOVEFILE_RECURSIVE);
@@ -560,7 +607,8 @@ int cmd_exec(int argc, char **argv) {
     char *guest_argv[MAX_ARGS];
     char script_buf[16384];
     char prog_buf[PATH_MAX];
-    build_guest_argv(rootfs, cmdc, cmdv, workdir, envc, envs, interactive || tty, DISPLAY_NONE, guest_argv, script_buf, prog_buf);
+    build_guest_argv(rootfs, cmdc, cmdv, workdir, envc, envs, interactive || tty, DISPLAY_NONE, NULL,
+                     guest_argv, script_buf, prog_buf);
 
     char *run_argv[MAX_ARGS + 4];
     run_argv[0] = elfrun;

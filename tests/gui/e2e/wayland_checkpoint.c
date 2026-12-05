@@ -1,7 +1,10 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -29,14 +32,41 @@ static int receive_sync(int fd, uint32_t id) {
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    const int roundtrip_only = argc == 2 && !strcmp(argv[1], "--roundtrip");
+    const char *runtime = roundtrip_only ? getenv("XDG_RUNTIME_DIR") : "/tmp";
+    const char *display = roundtrip_only ? getenv("WAYLAND_DISPLAY") : "wayland-0";
+    if (!runtime || !display) return 2;
+    if (roundtrip_only) {
+        const char name[] = "\0vmia-wayland-roundtrip-unbound";
+        struct sockaddr_un abstract = {.sun_family = AF_UNIX};
+        memcpy(abstract.sun_path, name, sizeof(name));
+        int probe = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (probe < 0) return 2;
+        socklen_t length = offsetof(struct sockaddr_un, sun_path) + sizeof(name) - 1;
+        int result = connect(probe, (void *)&abstract, length);
+        int error = errno;
+        close(probe);
+        if (result != -1 || error != ECONNREFUSED) {
+            fprintf(stderr, "Missing abstract socket returned %d (errno %d)\n", result, error);
+            return 2;
+        }
+    }
+    struct sockaddr_un peer = {.sun_family = AF_UNIX};
+    int length = snprintf(peer.sun_path, sizeof(peer.sun_path), "%s/%s", runtime, display);
+    if (length < 0 || (size_t)length >= sizeof(peer.sun_path)) return 2;
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    struct sockaddr_un peer = {.sun_family = AF_UNIX, .sun_path = "/tmp/wayland-0"};
     if (fd < 0 || connect(fd, (void *)&peer, sizeof(peer))) {
         perror("Wayland connect");
         return 2;
     }
-    if (request_sync(fd, 8) || receive_sync(fd, 8) || request_sync(fd, 9)) return 3;
+    if (request_sync(fd, 8) || receive_sync(fd, 8)) return 3;
+    if (roundtrip_only) {
+        close(fd);
+        puts("Wayland round trip verified");
+        return 0;
+    }
+    if (request_sync(fd, 9)) return 3;
     int counter = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     int alias = dup(counter);
     uint64_t value = UINT64_C(1) << 40;
