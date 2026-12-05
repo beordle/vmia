@@ -68,7 +68,8 @@ xcrun clang -O2 -Wall -Wextra -Werror -DVMIA_DOH "$source_dir/core/dns.c" "$sour
     "$source_dir/macos/launcher.c" "$source_dir/macos/instance.c" "$source_dir/macos/instance_control.c" \
     "$source_dir/macos/process.c" "$source_dir/macos/rootfs.c" "$source_dir/macos/rootfs_ipc.c" "$source_dir/macos/local_namespace.c" \
     "$source_dir/macos/instance_jobs.c" "$source_dir/macos/tty_mode.c" "$source_dir/core/job_control.c" \
-    "$source_dir/macos/ipc.c" -lcurl -o "$build_dir/elfrun"
+    "$source_dir/macos/ipc.c" "$source_dir/macos/session_control.c" "$source_dir/core/session_checkpoint.c" \
+    -lcurl -o "$build_dir/elfrun"
 sh "$source_dir/macos/build_cli.sh" "$build_dir/vmia"
 xcrun clang -O2 -Wall -Wextra -Werror \
     "$@" \
@@ -85,7 +86,8 @@ xcrun clang -O2 -Wall -Wextra -Werror \
     "$source_dir/macos/guest_futex.c" \
     "$source_dir/macos/guest_jit.c" \
     "$source_dir/macos/guest_code.c" \
-    "$source_dir/macos/checkpoint.c" \
+    "$source_dir/macos/checkpoint.c" "$source_dir/macos/session.c" "$source_dir/core/session_checkpoint.c" \
+    "$source_dir/../core/mm/pager.c" \
     "$source_dir/arch/aarch64/shadow_emit.c" \
     "$source_dir/macos/fixed_native.c" \
     "$source_dir/macos/syscall_entry.c" \

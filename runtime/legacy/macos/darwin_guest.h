@@ -7,6 +7,11 @@
 #include "checkpoint.h"
 
 extern const GuestHost darwin_guest_host;
+const GuestFileDescription *darwin_guest_session_description(uint64_t id);
+GuestFdTable *darwin_guest_session_files(void);
+int darwin_guest_session_file_path(const GuestFdResource *, char *, size_t);
+int darwin_guest_session_import_socket(int native, int slot, unsigned flags, unsigned status);
+const struct KernelBlockHooks *darwin_guest_session_hooks(void);
 int darwin_guest_checkpoint_state(DarwinCheckpointState *state);
 int darwin_guest_restore_checkpoint_state(const DarwinCheckpointState *state);
 typedef struct { uint64_t handler, flags, restorer, mask; } LinuxSigAction;

@@ -8,7 +8,7 @@ _start:
     b.eq success
     // A private page with a pointer to an object in that same page.
     mov x0, #0
-    mov x1, #32768
+    mov x1, #65536
     mov x2, #3
     mov x3, #0x22
     mov x4, #-1
@@ -25,6 +25,10 @@ _start:
     add x23, x19, #4, lsl #12
     mov x9, #83
     str x9, [x23]
+    add x24, x23, #4, lsl #12
+    str x9, [x24]
+    add x25, x24, #4, lsl #12
+    str x9, [x25]
     mov x0, x23
     mov x1, #16384
     mov x2, #0
@@ -82,7 +86,11 @@ _start:
     mrs x9, tpidr_el0
     cmp x9, x19
     b.ne fail
-    ldr x9, [x19]
+    mov x10, x19
+    ldr x9, [x10], #8
+    sub x10, x10, x19
+    cmp x10, #8
+    b.ne fail
     cmp x9, x20
     b.ne fail
     ldr x9, [x9]
@@ -90,16 +98,30 @@ _start:
     b.ne fail
     str xzr, [x20]
 
+    // Replace a private page before its first post-restore access.
+    mov x0, x24
+    mov x1, #16384
+    mov x2, #3
+    mov x3, #0x32
+    mov x4, #-1
+    mov x5, #0
+    mov x8, #222
+    svc #0
+    cmp x0, x24
+    b.ne fail
+    ldr x9, [x24]
+    cbnz x9, fail
+
     // The new worker waits for a byte and replies with its own PID and the
     // original heap address. No output from the save path should be replayed.
     mov x0, #0
-    add x1, sp, #16
+    mov x1, x25
     mov x2, #1
     mov x8, #63
     svc #0
     cmp x0, #1
     b.ne fail
-    ldrb w9, [sp, #16]
+    ldrb w9, [x25]
     cmp w9, #120
     b.ne fail
     mov x8, #172

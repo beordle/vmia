@@ -22,6 +22,7 @@ def check(elfrun, elf, directory):
     old_pid, heap = struct.unpack('<QQ', saved.stdout)
     assert stat.S_IMODE(snapshot.stat().st_mode) == 0o600
     original = snapshot.read_bytes()
+    assert original.startswith(b'VMIADCP2'), original[:8]
 
     pids = {old_pid}
     for _ in range(5):
@@ -49,7 +50,7 @@ def check(elfrun, elf, directory):
     invalid = invoke(elfrun, 'restore', snapshot, different, input_bytes=b'x')
     assert invalid.returncode == 125 and not invalid.stdout and b'restore checkpoint' in invalid.stderr, invalid
     assert not list(directory.glob('*.tmp.*'))
-    print('macOS checkpoint: five new workers answered stdin from the saved PC with the original heap address')
+    print('macOS checkpoint: five new workers retried a cold load, replaced a cold mapping, and read stdin into a cold page')
 
 
 def main():

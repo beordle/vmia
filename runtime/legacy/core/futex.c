@@ -176,7 +176,7 @@ static int now_timespec(int realtime, KernelTimespec *out) {
 static int parse_deadline(const GuestMemory *memory, uint64_t timeout_addr, int absolute,
                           int realtime, KernelTimespec *deadline) {
     int64_t raw[2];
-    if (guest_memory_prefix(memory, (GuestAddress){timeout_addr}, sizeof(raw), GUEST_READ) != sizeof(raw))
+    if (guest_memory_access_prefix(memory, (GuestAddress){timeout_addr}, sizeof(raw), GUEST_READ) != sizeof(raw))
         return -LINUX_EFAULT;
     memcpy(raw, guest_memory_data(memory, timeout_addr), sizeof(raw));
     if (raw[0] < 0 || raw[1] < 0 || raw[1] >= FUTEX_NSEC_PER_SEC)
@@ -327,7 +327,7 @@ void kernel_futex_interrupt_tid(KernelFutexTable *table, uint32_t tid) {
 static void handle_robust_futex_death(KernelFutexTable *table, const GuestMemory *memory,
                                       uint64_t futex_addr, uint32_t tid, int is_pi) {
     if ((futex_addr & 3u) ||
-        guest_memory_prefix(memory, (GuestAddress){futex_addr}, sizeof(uint32_t),
+        guest_memory_access_prefix(memory, (GuestAddress){futex_addr}, sizeof(uint32_t),
                             GUEST_READ | GUEST_WRITE) != sizeof(uint32_t))
         return;
     uint32_t *word = (uint32_t *)guest_memory_data(memory, futex_addr);
@@ -376,7 +376,7 @@ void kernel_futex_exit_robust_list(KernelFutexTable *table, const GuestMemory *m
         int64_t  futex_offset;
         uint64_t list_op_pending;
     } head;
-    if (guest_memory_prefix(memory, (GuestAddress){head_addr}, sizeof(head), GUEST_READ) != sizeof(head))
+    if (guest_memory_access_prefix(memory, (GuestAddress){head_addr}, sizeof(head), GUEST_READ) != sizeof(head))
         return;
     memcpy(&head, guest_memory_data(memory, head_addr), sizeof(head));
 
@@ -390,7 +390,7 @@ void kernel_futex_exit_robust_list(KernelFutexTable *table, const GuestMemory *m
         int is_pi = (int)(entry_raw & 1u);
         if (!entry || entry == head_addr) break;
         uint64_t next_raw = 0;
-        if (guest_memory_prefix(memory, (GuestAddress){entry}, sizeof(next_raw), GUEST_READ) != sizeof(next_raw))
+        if (guest_memory_access_prefix(memory, (GuestAddress){entry}, sizeof(next_raw), GUEST_READ) != sizeof(next_raw))
             break;
         memcpy(&next_raw, guest_memory_data(memory, entry), sizeof(next_raw));
         if (entry != pending_ptr) {
@@ -412,7 +412,7 @@ static inline int32_t sign_extend_12(uint32_t v) {
     return (int32_t)v;
 }
 
-static int apply_wake_op(uint32_t *word, uint32_t val3, int *cmp_passed) {
+int kernel_futex_apply_wake_op(uint32_t *word, uint32_t val3, int *cmp_passed) {
     uint32_t raw_op = (val3 >> 28) & 0xfu;
     uint32_t cmp    = (val3 >> 24) & 0xfu;
     int32_t oparg   = sign_extend_12((val3 >> 12) & 0xfffu);
@@ -476,7 +476,7 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
     const uint32_t *word = NULL;
     if (!is_wake && !is_wake_op) {
         unsigned req_access = (is_lock_pi || is_unlock_pi) ? (GUEST_READ | GUEST_WRITE) : GUEST_READ;
-        if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(uint32_t), req_access) != sizeof(uint32_t))
+        if (guest_memory_access_prefix(memory, (GuestAddress){address}, sizeof(uint32_t), req_access) != sizeof(uint32_t))
             return -LINUX_EFAULT;
         word = (const uint32_t *)guest_memory_data(memory, address);
     }
@@ -601,7 +601,7 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
         int wake_limit = (int)(uint32_t)args[2];
         int move_limit = (int)(uint32_t)args[3];
         if ((target & 3u) || wake_limit < 0 || move_limit < 0) return -LINUX_EINVAL;
-        if (guest_memory_prefix(memory, (GuestAddress){target}, sizeof(uint32_t), GUEST_READ) != sizeof(uint32_t))
+        if (guest_memory_access_prefix(memory, (GuestAddress){target}, sizeof(uint32_t), GUEST_READ) != sizeof(uint32_t))
             return -LINUX_EFAULT;
 
         uint32_t b1 = futex_hash(address);
@@ -643,7 +643,7 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
         int wake1 = (int)(uint32_t)args[2];
         int wake2 = (int)(uint32_t)args[3];
         if ((target & 3u) || wake1 < 0 || wake2 < 0) return -LINUX_EINVAL;
-        if (guest_memory_prefix(memory, (GuestAddress){target}, sizeof(uint32_t),
+        if (guest_memory_access_prefix(memory, (GuestAddress){target}, sizeof(uint32_t),
                                 GUEST_READ | GUEST_WRITE) != sizeof(uint32_t))
             return -LINUX_EFAULT;
         uint32_t *word2 = (uint32_t *)guest_memory_data(memory, target);
@@ -651,7 +651,7 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
         uint32_t b2 = futex_hash(target);
         lock_two_buckets(table, b1, b2);
         int cmp_passed = 0;
-        int op_err = apply_wake_op(word2, (uint32_t)args[5], &cmp_passed);
+        int op_err = kernel_futex_apply_wake_op(word2, (uint32_t)args[5], &cmp_passed);
         int woken = 0;
         if (!op_err) {
             woken = wake_bucket_locked(&table->buckets[b1], address, wake1, private_key, UINT32_MAX);

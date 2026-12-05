@@ -21,7 +21,7 @@
 #include <cpuid.h>
 #endif
 
-enum { CHECKPOINT_MPX = 6 };
+enum { CHECKPOINT_MPX = 6, CHECKPOINT_PAGER };
 
 static _Thread_local volatile unsigned tls_cookie;
 
@@ -47,6 +47,8 @@ struct Worker {
     volatile unsigned *cookie_address;
     volatile struct Shared *shared;
     struct Heap heap;
+    atomic_uint *cold_counter;
+    atomic_uint pager_ready;
     unsigned progress;
     unsigned cookie;
     int go;
@@ -68,6 +70,13 @@ static void check_pthread(int error, const char *operation) {
     if (!error) return;
     errno = error;
     check(0, operation);
+}
+
+static void access_cold_counter(struct Worker *worker) {
+    atomic_fetch_add(&worker->pager_ready, 1);
+    while (atomic_load(&worker->pager_ready) != 2) sched_yield();
+    unsigned previous = atomic_fetch_add(worker->cold_counter, 1);
+    check(previous == 41 || previous == 42, "concurrent cold-page instruction runs once");
 }
 
 static void send_byte(int fd, char byte) {
@@ -215,6 +224,7 @@ static void *advance_worker(void *argument) {
         check(worker->shared->parent_progress == 1, "child worker sees parent's shared page");
         expect_byte(worker->payload, 'M', "child worker consumes seeded pipe message");
         expect_eof(worker->payload, "child worker sees pipe EOF");
+        if (worker->cold_counter) access_cold_counter(worker);
         if (worker->heap.base) worker->shared->child_sum = query_heap(worker->heap, worker->shared->request);
         worker->shared->child_progress = 2;
     } else {
@@ -298,6 +308,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[2], "save-fails")) checkpoint = 2;
         else if (!strcmp(argv[2], "unsupported")) checkpoint = 3;
         else if (!strcmp(argv[2], "timeout")) checkpoint = 4;
+        else if (!strcmp(argv[2], "pager")) checkpoint = CHECKPOINT_PAGER;
 #if defined(__x86_64__)
         else if (!strcmp(argv[2], "mpx")) checkpoint = CHECKPOINT_MPX;
 #endif
@@ -356,6 +367,16 @@ int main(int argc, char **argv) {
         .checkpoint = checkpoint,
     };
     if (child == 0) {
+        unsigned char *replacement = NULL;
+        if (checkpoint == CHECKPOINT_PAGER) {
+            void *mapping = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            check(mapping != MAP_FAILED, "allocate private checkpoint pages");
+            worker.cold_counter = mapping;
+            atomic_init(worker.cold_counter, 41);
+            shared->child_heap = (uintptr_t)mapping;
+            replacement = (unsigned char *)mapping + page;
+            *replacement = 0x73;
+        }
         check(close(to_child[1]) == 0 && close(to_parent[0]) == 0, "close unused child control ends");
         pthread_t thread = start_worker(&worker);
         send_byte(to_parent[1], 'R');
@@ -364,7 +385,15 @@ int main(int argc, char **argv) {
         expect_byte(to_child[0], 'G', "child waits for start");
         check_identity(main_pid, main_tid, main_parent, main_cookie);
         check(fcntl(alias, F_GETFD) == FD_CLOEXEC, "child keeps FD slot flags");
+        if (worker.cold_counter) {
+            check(mmap(replacement, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                       -1, 0) == replacement, "replace a cold checkpoint page");
+            check(!*(volatile unsigned char *)replacement, "MAP_FIXED discards cold snapshot bytes");
+            access_cold_counter(&worker);
+        }
         finish_worker(&worker, thread, main_cookie);
+        if (worker.cold_counter)
+            check(atomic_load(worker.cold_counter) == 43, "both resumed instructions updated the same page");
         send_byte(to_parent[1], 'B');
         expect_byte(to_child[0], 'C', "child waits for parent worker");
         check(shared->parent_progress == 2, "child sees parent worker's shared write");
@@ -388,6 +417,8 @@ int main(int argc, char **argv) {
         if (heap.base)
             printf("session heaps parent=%" PRIxPTR " child=%" PRIxPTR " pages=%zu hot=%zu\n",
                    (uintptr_t)heap.base, shared->child_heap, heap.pages, heap.hot);
+        if (checkpoint == CHECKPOINT_PAGER)
+            printf("session cold pages %" PRIxPTR " %" PRIxPTR "\n", shared->child_heap, shared->child_heap + page);
         check(fflush(stdout) == 0, "publish checkpoint identities");
         unsigned char request = read_host_input();
         if (heap.base) {

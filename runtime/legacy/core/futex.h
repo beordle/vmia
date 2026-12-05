@@ -74,6 +74,9 @@ int64_t kernel_futex_op(KernelFutexTable *table, const GuestMemory *memory,
 int kernel_futex_wake(KernelFutexTable *table, uint64_t address, int count,
                       unsigned private_key, uint32_t mask);
 
+// Perform the encoded FUTEX_WAKE_OP update on a validated, aligned guest word.
+int kernel_futex_apply_wake_op(uint32_t *word, uint32_t operation, int *comparison);
+
 // Returns 1 if any thread is currently waiting on a futex word in [start, start + size).
 int kernel_futex_has_waiter_in_range(KernelFutexTable *table, uint64_t start, uint64_t size);
 

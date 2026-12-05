@@ -445,7 +445,7 @@ size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t
 }
 
 int guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, size_t capacity) {
-    size_t size = guest_memory_prefix(memory, (GuestAddress){address}, capacity, GUEST_READ);
+    size_t size = guest_memory_access_prefix(memory, (GuestAddress){address}, capacity, GUEST_READ);
     const char *bytes = guest_memory_data(memory, address);
     const char *end = size ? memchr(bytes, 0, size) : NULL;
     if (!end) return size == capacity ? -LINUX_ENAMETOOLONG : -LINUX_EFAULT;
@@ -466,9 +466,9 @@ int64_t linux_clock_operation(const GuestMemory *memory, GuestOperation op, cons
     uint64_t zone = op == GUEST_GETTIMEOFDAY ? args[1] : 0;
     const int32_t utc[2] = {0, 0};
     if ((output || op == GUEST_CLOCK_GETTIME) &&
-        guest_memory_prefix(memory, (GuestAddress){output}, bytes, GUEST_WRITE) != bytes)
+        guest_memory_access_prefix(memory, (GuestAddress){output}, bytes, GUEST_WRITE) != bytes)
         return -LINUX_EFAULT;
-    if (zone && guest_memory_prefix(memory, (GuestAddress){zone}, sizeof(utc), GUEST_WRITE) != sizeof(utc))
+    if (zone && guest_memory_access_prefix(memory, (GuestAddress){zone}, sizeof(utc), GUEST_WRITE) != sizeof(utc))
         return -LINUX_EFAULT;
     if (output) memcpy(guest_memory_data(memory, output), value, bytes);
     if (zone) memcpy(guest_memory_data(memory, zone), utc, sizeof(utc));
@@ -483,7 +483,7 @@ int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, char *
         uint64_t pointer;
         GuestAddress item = {address + index * sizeof(pointer)};
         if (item.value < address ||
-            guest_memory_prefix(memory, item, sizeof(pointer), GUEST_READ) != sizeof(pointer))
+            guest_memory_access_prefix(memory, item, sizeof(pointer), GUEST_READ) != sizeof(pointer))
             return -LINUX_EFAULT;
         memcpy(&pointer, guest_memory_data(memory, item.value), sizeof(pointer));
         if (!pointer) {
@@ -509,7 +509,7 @@ static int64_t read_write(const GuestMemory *memory, const GuestHost *host,
     size_t requested = call->args[2] > max_count ? max_count : (size_t)call->args[2];
     GuestAddress address = {call->args[1]};
     size_t count = requested
-        ? guest_memory_prefix(memory, address, requested, writing ? GUEST_READ : GUEST_WRITE) : 0;
+        ? guest_memory_access_prefix(memory, address, requested, writing ? GUEST_READ : GUEST_WRITE) : 0;
     if (requested && !count) return -LINUX_EFAULT;
     GuestFileDescription *file = guest_fd_acquire(host->files, fd);
     int64_t result = host->rw(*guest_file_resource(file), address, count, writing);
@@ -526,7 +526,7 @@ static int64_t pread_pwrite(const GuestMemory *memory, const GuestHost *host,
     size_t requested = args[2] > max_count ? max_count : (size_t)args[2];
     GuestAddress address = {args[1]};
     size_t count = requested
-        ? guest_memory_prefix(memory, address, requested, writing ? GUEST_READ : GUEST_WRITE) : 0;
+        ? guest_memory_access_prefix(memory, address, requested, writing ? GUEST_READ : GUEST_WRITE) : 0;
     if (requested && !count) return -LINUX_EFAULT;
     uint64_t norm[6] = {args[0], args[1], (uint64_t)count, args[3], 0, 0};
     return host->operation ? host->operation(writing ? GUEST_PWRITE : GUEST_PREAD, norm) : -LINUX_ENOSYS;
@@ -542,14 +542,14 @@ static int64_t io_vectors(const GuestMemory *memory, const GuestHost *host, cons
     if (!args[2]) return 0;
     GuestAddress address = {args[1]};
     size_t bytes = (size_t)args[2] * sizeof(GuestIOVec);
-    if (guest_memory_prefix(memory, address, bytes, GUEST_READ) != bytes) return -LINUX_EFAULT;
+    if (guest_memory_access_prefix(memory, address, bytes, GUEST_READ) != bytes) return -LINUX_EFAULT;
     GuestIOVec vectors[MAX_VECTORS];
     memcpy(vectors, guest_memory_data(memory, address.value), bytes);
     size_t count = 0;
     size_t remaining = (size_t)INT32_MAX & ~(memory->page_size - 1);
     while (count < args[2] && remaining) {
         size_t requested = vectors[count].length > remaining ? remaining : (size_t)vectors[count].length;
-        size_t valid = guest_memory_prefix(memory, vectors[count].base, requested, writing ? GUEST_READ : GUEST_WRITE);
+        size_t valid = guest_memory_access_prefix(memory, vectors[count].base, requested, writing ? GUEST_READ : GUEST_WRITE);
         if (requested && !valid) {
             if (!count) return -LINUX_EFAULT;
             break;
@@ -621,7 +621,7 @@ static int64_t uname_guest(const GuestMemory *memory, GuestAddress address, cons
         .domainname = "local",
     };
     memcpy(fields.machine, machine, strlen(machine) + 1);
-    if (guest_memory_prefix(memory, address, sizeof(fields), GUEST_WRITE) != sizeof(fields))
+    if (guest_memory_access_prefix(memory, address, sizeof(fields), GUEST_WRITE) != sizeof(fields))
         return -LINUX_EFAULT;
     memcpy(guest_memory_data(memory, address.value), &fields, sizeof(fields));
     return 0;
@@ -643,7 +643,7 @@ static int64_t get_limit(const GuestMemory *memory, uint32_t resource, uint64_t 
         break;
     default: return -LINUX_EINVAL;
     }
-    if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(limits), GUEST_WRITE) != sizeof(limits))
+    if (guest_memory_access_prefix(memory, (GuestAddress){address}, sizeof(limits), GUEST_WRITE) != sizeof(limits))
         return -LINUX_EFAULT;
     memcpy(guest_memory_data(memory, address), limits, sizeof(limits));
     return 0;
@@ -658,7 +658,7 @@ static int64_t prlimit_guest(const GuestMemory *memory, const GuestHost *host, c
     }
     if (args[2]) {
         uint64_t new_lim[2];
-        if (guest_memory_prefix(memory, (GuestAddress){args[2]}, sizeof(new_lim), GUEST_READ) != sizeof(new_lim))
+        if (guest_memory_access_prefix(memory, (GuestAddress){args[2]}, sizeof(new_lim), GUEST_READ) != sizeof(new_lim))
             return -LINUX_EFAULT;
         memcpy(new_lim, guest_memory_data(memory, args[2]), sizeof(new_lim));
         if (new_lim[0] > new_lim[1]) return -LINUX_EINVAL;
@@ -692,7 +692,7 @@ static int64_t sysinfo_guest(const GuestMemory *memory, uint64_t address) {
     info.bufferram = UINT64_C(512) * 1024 * 1024;
     info.procs = 64;
     info.mem_unit = 1;
-    if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(info), GUEST_WRITE) != sizeof(info))
+    if (guest_memory_access_prefix(memory, (GuestAddress){address}, sizeof(info), GUEST_WRITE) != sizeof(info))
         return -LINUX_EFAULT;
     memcpy(guest_memory_data(memory, address), &info, sizeof(info));
     return 0;
@@ -718,7 +718,7 @@ static int64_t prctl_guest(const GuestMemory *memory, const uint64_t args[6]) {
     case 30: // PR_GET_TIMERSLACK
         return 50000;
     case 15: { // PR_SET_NAME
-        if (guest_memory_prefix(memory, (GuestAddress){args[1]}, 1, GUEST_READ) < 1) return -LINUX_EFAULT;
+        if (guest_memory_access_prefix(memory, (GuestAddress){args[1]}, 1, GUEST_READ) < 1) return -LINUX_EFAULT;
         const char *src = guest_memory_data(memory, args[1]);
         size_t i = 0;
         for (; i < 15 && src[i]; ++i) guest_comm_name[i] = src[i];
@@ -726,7 +726,7 @@ static int64_t prctl_guest(const GuestMemory *memory, const uint64_t args[6]) {
         return 0;
     }
     case 16: { // PR_GET_NAME
-        if (guest_memory_prefix(memory, (GuestAddress){args[1]}, 16, GUEST_WRITE) != 16) return -LINUX_EFAULT;
+        if (guest_memory_access_prefix(memory, (GuestAddress){args[1]}, 16, GUEST_WRITE) != 16) return -LINUX_EFAULT;
         memcpy(guest_memory_data(memory, args[1]), guest_comm_name, 16);
         return 0;
     }
@@ -739,7 +739,7 @@ static int64_t sched_getaffinity_guest(const GuestMemory *memory, const uint64_t
     size_t len = (size_t)args[1];
     if (len < 8) return -LINUX_EINVAL;
     size_t write_len = len > 128 ? 128 : (len & ~(size_t)7);
-    if (guest_memory_prefix(memory, (GuestAddress){args[2]}, write_len, GUEST_WRITE) != write_len)
+    if (guest_memory_access_prefix(memory, (GuestAddress){args[2]}, write_len, GUEST_WRITE) != write_len)
         return -LINUX_EFAULT;
     unsigned char buf[128] = {0};
     buf[0] = 0xff; // 8 online CPUs
@@ -754,7 +754,7 @@ static int64_t epoll_control(const GuestMemory *memory, const GuestHost *host,
     GuestFdEvent event = {0};
     if (operation != GUEST_EVENT_DEL) {
         size_t size = data_offset + sizeof(event.data);
-        if (guest_memory_prefix(memory, (GuestAddress){args[3]}, size, GUEST_READ) != size)
+        if (guest_memory_access_prefix(memory, (GuestAddress){args[3]}, size, GUEST_READ) != size)
             return -LINUX_EFAULT;
         const unsigned char *source = guest_memory_data(memory, args[3]);
         memcpy(&event.flags, source, sizeof(event.flags));
@@ -771,7 +771,7 @@ static int64_t epoll_wait_guest(const GuestMemory *memory, const GuestHost *host
     if (set_mask) {
         if (args[5] != sizeof(mask)) return -LINUX_EINVAL;
         if (!host->exchange_signal_mask) return -LINUX_ENOSYS;
-        if (guest_memory_prefix(memory, (GuestAddress){args[4]}, sizeof(mask), GUEST_READ) != sizeof(mask))
+        if (guest_memory_access_prefix(memory, (GuestAddress){args[4]}, sizeof(mask), GUEST_READ) != sizeof(mask))
             return -LINUX_EFAULT;
         memcpy(&mask, guest_memory_data(memory, args[4]), sizeof(mask));
     }
@@ -780,7 +780,7 @@ static int64_t epoll_wait_guest(const GuestMemory *memory, const GuestHost *host
     if (limit <= 0 || (size_t)limit > INT32_MAX / size) return -LINUX_EINVAL;
     if (limit > GUEST_FD_LIMIT) limit = GUEST_FD_LIMIT;
     GuestAddress address = {args[1]};
-    if (guest_memory_prefix(memory, address, size, GUEST_WRITE) != size) return -LINUX_EFAULT;
+    if (guest_memory_access_prefix(memory, address, size, GUEST_WRITE) != size) return -LINUX_EFAULT;
     GuestFdEvent stack_events[64];
     GuestFdEvent *events = (size_t)limit <= 64 ? stack_events : malloc((size_t)limit * sizeof(*events));
     if (!events) return -LINUX_ENOMEM;
@@ -793,7 +793,7 @@ static int64_t epoll_wait_guest(const GuestMemory *memory, const GuestHost *host
         return count;
     }
     // The host wait can release the FD and memory locks. Check the output again.
-    if (guest_memory_prefix(memory, address, (size_t)count * size, GUEST_WRITE) != (size_t)count * size) {
+    if (guest_memory_access_prefix(memory, address, (size_t)count * size, GUEST_WRITE) != (size_t)count * size) {
         if (events != stack_events) free(events);
         return -LINUX_EFAULT;
     }
@@ -808,7 +808,7 @@ static int64_t epoll_wait_guest(const GuestMemory *memory, const GuestHost *host
 }
 
 static int64_t poll_guest(const GuestMemory *memory, const GuestHost *host,
-                          const uint64_t args[6], int precise) {
+                          const uint64_t args[6], int precise, int64_t restored_remaining) {
     int64_t remaining = -1;
     int64_t timeout[2];
     GuestAddress time_address = {0};
@@ -818,19 +818,20 @@ static int64_t poll_guest(const GuestMemory *memory, const GuestHost *host,
         if (args[3]) {
             if (args[4] != sizeof(sigmask)) return -LINUX_EINVAL;
             if (!host->exchange_signal_mask) return -LINUX_ENOSYS;
-            if (guest_memory_prefix(memory, (GuestAddress){args[3]}, sizeof(sigmask), GUEST_READ) != sizeof(sigmask))
+            if (guest_memory_access_prefix(memory, (GuestAddress){args[3]}, sizeof(sigmask), GUEST_READ) != sizeof(sigmask))
                 return -LINUX_EFAULT;
             memcpy(&sigmask, guest_memory_data(memory, args[3]), sizeof(sigmask));
             set_mask = 1;
         }
         time_address.value = args[2];
         if (time_address.value) {
-            if (guest_memory_prefix(memory, time_address, sizeof(timeout), GUEST_READ) != sizeof(timeout))
+            if (guest_memory_access_prefix(memory, time_address, sizeof(timeout), GUEST_READ) != sizeof(timeout))
                 return -LINUX_EFAULT;
             memcpy(timeout, guest_memory_data(memory, time_address.value), sizeof(timeout));
             if (timeout[0] < 0 || timeout[1] < 0 || timeout[1] >= 1000000000) return -LINUX_EINVAL;
             remaining = timeout[0] > (INT64_MAX - timeout[1]) / 1000000000 ?
                 INT64_MAX : timeout[0] * 1000000000 + timeout[1];
+            if (restored_remaining >= 0) remaining = restored_remaining;
         }
     } else if ((int32_t)args[2] >= 0) {
         remaining = (int64_t)(int32_t)args[2] * 1000000;
@@ -847,7 +848,7 @@ static int64_t poll_guest(const GuestMemory *memory, const GuestHost *host,
     GuestPollFd *fds = count <= 64 ? stack_fds : malloc(bytes);
     if (!fds) return -LINUX_ENOMEM;
     if (bytes) {
-        if (guest_memory_prefix(memory, address, bytes, GUEST_READ) != bytes) {
+        if (guest_memory_access_prefix(memory, address, bytes, GUEST_READ) != bytes) {
             if (fds != stack_fds) free(fds);
             return -LINUX_EFAULT;
         }
@@ -857,7 +858,7 @@ static int64_t poll_guest(const GuestMemory *memory, const GuestHost *host,
     int64_t result = host->events->poll(fds, count, &remaining);
     if (set_mask) host->exchange_signal_mask(previous);
     if (result >= 0 && bytes) {
-        if (guest_memory_prefix(memory, address, bytes, GUEST_WRITE) != bytes) {
+        if (guest_memory_access_prefix(memory, address, bytes, GUEST_WRITE) != bytes) {
             result = -LINUX_EFAULT;
         } else {
             unsigned char *output = guest_memory_data(memory, address.value);
@@ -867,12 +868,17 @@ static int64_t poll_guest(const GuestMemory *memory, const GuestHost *host,
     }
     if (fds != stack_fds) free(fds);
     if (time_address.value && (timeout[0] || timeout[1]) &&
-        guest_memory_prefix(memory, time_address, sizeof(timeout), GUEST_WRITE) == sizeof(timeout)) {
+        guest_memory_access_prefix(memory, time_address, sizeof(timeout), GUEST_WRITE) == sizeof(timeout)) {
         timeout[0] = remaining / 1000000000;
         timeout[1] = remaining % 1000000000;
         memcpy(guest_memory_data(memory, time_address.value), timeout, sizeof(timeout));
     }
     return result;
+}
+
+int64_t linux_guest_resume_ppoll(const GuestMemory *memory, const GuestHost *host,
+                                 const uint64_t args[6], int64_t remaining) {
+    return poll_guest(memory, host, args, 1, remaining);
 }
 
 static int64_t select_guest(const GuestMemory *memory, const GuestHost *host, const uint64_t args[6], int precise) {
@@ -885,7 +891,7 @@ static int64_t select_guest(const GuestMemory *memory, const GuestHost *host, co
     int64_t units = precise ? 1000000000 : 1000000;
     GuestAddress time_address = {args[4]};
     if (time_address.value) {
-        if (guest_memory_prefix(memory, time_address, sizeof(timeout), GUEST_READ) != sizeof(timeout))
+        if (guest_memory_access_prefix(memory, time_address, sizeof(timeout), GUEST_READ) != sizeof(timeout))
             return -LINUX_EFAULT;
         memcpy(timeout, guest_memory_data(memory, time_address.value), sizeof(timeout));
         if (timeout[0] < 0 || timeout[1] < 0 || timeout[1] >= units) return -LINUX_EINVAL;
@@ -898,12 +904,12 @@ static int64_t select_guest(const GuestMemory *memory, const GuestHost *host, co
     uint64_t mask = 0;
     if (precise && args[5]) {
         uint64_t sigarg[2];
-        if (guest_memory_prefix(memory, (GuestAddress){args[5]}, sizeof(sigarg), GUEST_READ) != sizeof(sigarg))
+        if (guest_memory_access_prefix(memory, (GuestAddress){args[5]}, sizeof(sigarg), GUEST_READ) != sizeof(sigarg))
             return -LINUX_EFAULT;
         memcpy(sigarg, guest_memory_data(memory, args[5]), sizeof(sigarg));
         if (sigarg[0]) {
             if (sigarg[1] != sizeof(mask)) return -LINUX_EINVAL;
-            if (guest_memory_prefix(memory, (GuestAddress){sigarg[0]}, sizeof(mask), GUEST_READ) != sizeof(mask))
+            if (guest_memory_access_prefix(memory, (GuestAddress){sigarg[0]}, sizeof(mask), GUEST_READ) != sizeof(mask))
                 return -LINUX_EFAULT;
             memcpy(&mask, guest_memory_data(memory, sigarg[0]), sizeof(mask));
             if (host->exchange_signal_mask) set_mask = 1;
@@ -917,7 +923,7 @@ static int64_t select_guest(const GuestMemory *memory, const GuestHost *host, co
     memset(out_sets, 0, sizeof(out_sets));
     for (int s = 0; s < 3; ++s) {
         if (!args[1 + s] || !set_bytes) continue;
-        if (guest_memory_prefix(memory, (GuestAddress){args[1 + s]}, set_bytes, GUEST_READ) != set_bytes)
+        if (guest_memory_access_prefix(memory, (GuestAddress){args[1 + s]}, set_bytes, GUEST_READ) != set_bytes)
             return -LINUX_EFAULT;
         memcpy(in_sets[s], guest_memory_data(memory, args[1 + s]), set_bytes);
     }
@@ -969,12 +975,12 @@ static int64_t select_guest(const GuestMemory *memory, const GuestHost *host, co
     if (fds != stack_fds) free(fds);
     for (int s = 0; s < 3; ++s) {
         if (!args[1 + s] || !set_bytes) continue;
-        if (guest_memory_prefix(memory, (GuestAddress){args[1 + s]}, set_bytes, GUEST_WRITE) != set_bytes)
+        if (guest_memory_access_prefix(memory, (GuestAddress){args[1 + s]}, set_bytes, GUEST_WRITE) != set_bytes)
             return -LINUX_EFAULT;
         memcpy(guest_memory_data(memory, args[1 + s]), out_sets[s], set_bytes);
     }
     if (time_address.value && (timeout[0] || timeout[1]) &&
-        guest_memory_prefix(memory, time_address, sizeof(timeout), GUEST_WRITE) == sizeof(timeout)) {
+        guest_memory_access_prefix(memory, time_address, sizeof(timeout), GUEST_WRITE) == sizeof(timeout)) {
         timeout[0] = remaining / 1000000000;
         timeout[1] = (remaining % 1000000000) / (1000000000 / units);
         memcpy(guest_memory_data(memory, time_address.value), timeout, sizeof(timeout));
@@ -1000,7 +1006,7 @@ static int64_t getgroups_guest(const GuestMemory *memory, const uint64_t args[6]
     if (size < 0) return -LINUX_EINVAL;
     if (size == 0) return 1;
     uint32_t gid = guest_effective_gid();
-    if (guest_memory_prefix(memory, (GuestAddress){args[1]}, sizeof(gid), GUEST_WRITE) != sizeof(gid))
+    if (guest_memory_access_prefix(memory, (GuestAddress){args[1]}, sizeof(gid), GUEST_WRITE) != sizeof(gid))
         return -LINUX_EFAULT;
     memcpy(guest_memory_data(memory, args[1]), &gid, sizeof(gid));
     return 1;
@@ -1009,7 +1015,7 @@ static int64_t getgroups_guest(const GuestMemory *memory, const uint64_t args[6]
 static int64_t getres_id_guest(const GuestMemory *memory, const uint64_t args[6], uint32_t id) {
     for (int i = 0; i < 3; ++i) {
         if (!args[i]) continue;
-        if (guest_memory_prefix(memory, (GuestAddress){args[i]}, sizeof(id), GUEST_WRITE) != sizeof(id))
+        if (guest_memory_access_prefix(memory, (GuestAddress){args[i]}, sizeof(id), GUEST_WRITE) != sizeof(id))
             return -LINUX_EFAULT;
         memcpy(guest_memory_data(memory, args[i]), &id, sizeof(id));
     }
@@ -1029,7 +1035,7 @@ static int64_t signalfd_guest(const GuestMemory *memory, const GuestHost *host,
     if (!host->operation) return -LINUX_ENOSYS;
     if (args[2] != sizeof(uint64_t)) return -LINUX_EINVAL;
     uint64_t mask = 0;
-    if (guest_memory_prefix(memory, (GuestAddress){args[1]}, sizeof(mask), GUEST_READ) != sizeof(mask))
+    if (guest_memory_access_prefix(memory, (GuestAddress){args[1]}, sizeof(mask), GUEST_READ) != sizeof(mask))
         return -LINUX_EFAULT;
     memcpy(&mask, guest_memory_data(memory, args[1]), sizeof(mask));
     uint64_t norm[6] = {args[0], mask, has_flags ? args[3] : 0, 0, 0, 0};
@@ -1108,7 +1114,7 @@ static GuestSyscallResult dispatch_aarch64(const GuestMemory *memory, const Gues
     case 67: return (GuestSyscallResult){.value = pread_pwrite(memory, host, args, 0)};
     case 68: return (GuestSyscallResult){.value = pread_pwrite(memory, host, args, 1)};
     case 72: return (GuestSyscallResult){.value = select_guest(memory, host, args, 1)};
-    case 73: return (GuestSyscallResult){.value = poll_guest(memory, host, args, 1)};
+    case 73: return (GuestSyscallResult){.value = poll_guest(memory, host, args, 1, -1)};
     case 74: return (GuestSyscallResult){.value = signalfd_guest(memory, host, args, 1)};
     case 78: return (GuestSyscallResult){.value = host->operation(GUEST_READLINKAT, args)};
     case 79: return (GuestSyscallResult){.value = host->operation(GUEST_STATAT, args)};
@@ -1138,7 +1144,7 @@ static GuestSyscallResult dispatch_aarch64(const GuestMemory *memory, const Gues
     case 120: return (GuestSyscallResult){.value = 0}; // sched_getscheduler (SCHED_OTHER)
     case 121: { // sched_getparam
         int32_t zero = 0;
-        if (guest_memory_prefix(memory, (GuestAddress){args[1]}, sizeof(zero), GUEST_WRITE) != sizeof(zero))
+        if (guest_memory_access_prefix(memory, (GuestAddress){args[1]}, sizeof(zero), GUEST_WRITE) != sizeof(zero))
             return (GuestSyscallResult){.value = -LINUX_EFAULT};
         memcpy(guest_memory_data(memory, args[1]), &zero, sizeof(zero));
         return (GuestSyscallResult){.value = 0};
@@ -1273,7 +1279,7 @@ static GuestSyscallResult dispatch_x86_64(const GuestMemory *memory, const Guest
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], args[1],
                             call->number == 6 ? KERNEL_AT_SYMLINK_NOFOLLOW : 0})};
     case 5:  return (GuestSyscallResult){.value = host->operation(GUEST_FSTAT, args)};
-    case 7:  return (GuestSyscallResult){.value = poll_guest(memory, host, args, 0)};
+    case 7:  return (GuestSyscallResult){.value = poll_guest(memory, host, args, 0, -1)};
     case 8:  return (GuestSyscallResult){.value = host->operation(GUEST_LSEEK, args)};
     case 9:  return (GuestSyscallResult){.value = host->operation(GUEST_MMAP, args)};
     case 10: return (GuestSyscallResult){.value = host->operation(GUEST_MPROTECT, args)};
@@ -1419,7 +1425,7 @@ static GuestSyscallResult dispatch_x86_64(const GuestMemory *memory, const Guest
     case 269: return (GuestSyscallResult){.value = host->operation(GUEST_ACCESSAT,
         (const uint64_t[6]){args[0], args[1], args[2]})};
     case 270: return (GuestSyscallResult){.value = select_guest(memory, host, args, 1)};
-    case 271: return (GuestSyscallResult){.value = poll_guest(memory, host, args, 1)};
+    case 271: return (GuestSyscallResult){.value = poll_guest(memory, host, args, 1, -1)};
     case 280: return (GuestSyscallResult){.value = host->operation(GUEST_UTIMENSAT, args)};
     case 281: return (GuestSyscallResult){.value = epoll_wait_guest(memory, host, args, 4, 1)};
     case 282: return (GuestSyscallResult){.value = signalfd_guest(memory, host, args, 0)};

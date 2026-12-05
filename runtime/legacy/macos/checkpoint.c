@@ -1,5 +1,6 @@
 #include "checkpoint.h"
 #include "../core/mm.h"
+#include "../../core/mm/pager.h"
 
 #include <errno.h>
 #include <mach/mach.h>
@@ -11,7 +12,8 @@
 
 /* Same-host ARM64 snapshot. Only architectural guest state and bytes at
  * guest virtual addresses are recorded. The worker rebuilds its code banks. */
-static const char magic[8] = {'V', 'M', 'I', 'A', 'D', 'C', 'P', '1'};
+static const char magic_v1[8] = {'V', 'M', 'I', 'A', 'D', 'C', 'P', '1'};
+static const char magic[8] = {'V', 'M', 'I', 'A', 'D', 'C', 'P', '2'};
 
 typedef struct {
     uint64_t start, size;
@@ -31,6 +33,8 @@ enum { MAX_REGIONS = 65536 };
 static const uint64_t arena_candidates[] = {UINT64_C(0x8000000000), UINT64_C(0x800000000)};
 static const uint64_t arena_size = UINT64_C(2) << 30;
 static uint64_t arena_base, arena_next;
+static GuestPager pager;
+static uint64_t pager_faults, pager_pages;
 
 static int reserve_at(uint64_t base) {
     mach_vm_address_t address = base;
@@ -55,6 +59,13 @@ int darwin_checkpoint_reserve(void) {
 }
 
 int darwin_checkpoint_arena_active(void) { return arena_base != 0; }
+uint64_t darwin_checkpoint_arena_base(void) { return arena_base; }
+
+int darwin_checkpoint_reserve_saved(uint64_t base) {
+    for (size_t i = 0; i < sizeof(arena_candidates) / sizeof(*arena_candidates); ++i)
+        if (base == arena_candidates[i]) return reserve_at(base);
+    return EINVAL;
+}
 
 int darwin_checkpoint_contains(uint64_t address, uint64_t size) {
     return arena_base && address >= arena_base && address < arena_base + arena_size &&
@@ -66,6 +77,24 @@ void *darwin_checkpoint_allocate(size_t size, int protection) {
     void *address = (void *)(uintptr_t)arena_next;
     if (protection != PROT_NONE && mprotect(address, size, protection)) return MAP_FAILED;
     arena_next += size;
+    return address;
+}
+
+void *darwin_checkpoint_allocate_guest(const GuestMemory *memory, size_t size, int protection) {
+    if (darwin_checkpoint_contains(arena_next, size)) return darwin_checkpoint_allocate(size, protection);
+
+    // The ELF, vDSO and stack guard were reserved below the original stack
+    // end at startup. Above it, guest mappings can reuse unmapped holes.
+    uint64_t start = memory->stack.start.value + memory->stack.size;
+    for (size_t i = 0; i < memory->region_count; ++i) {
+        const GuestRegion *region = &memory->regions[i];
+        if (region->start.value >= start && region->start.value - start >= size) break;
+        uint64_t end = region->start.value + region->size;
+        if (end > start) start = end;
+    }
+    if (!darwin_checkpoint_contains(start, size)) { errno = ENOMEM; return MAP_FAILED; }
+    void *address = (void *)(uintptr_t)start;
+    if (protection != PROT_NONE && mprotect(address, size, protection)) return MAP_FAILED;
     return address;
 }
 
@@ -98,6 +127,40 @@ static int transfer(int fd, void *buffer, size_t length, int writing) {
 static int host_protection(unsigned permissions) {
     return (permissions & (GUEST_READ | GUEST_EXEC) ? PROT_READ : 0) |
            (permissions & GUEST_WRITE ? PROT_WRITE : 0);
+}
+
+static int publish_snapshot(uint64_t start, size_t size, unsigned permissions) {
+    if (mprotect((void *)(uintptr_t)start, size, host_protection(permissions))) return -errno;
+    pager_pages += size / pager.page_size;
+    return 0;
+}
+
+static int prepare_snapshot_access(const GuestMemory *memory, uint64_t start, size_t size) {
+    (void)memory;
+    return guest_pager_prepare(&pager, start, size);
+}
+
+int darwin_checkpoint_fault(uint64_t address, unsigned required, int retry) {
+    int result = guest_pager_fault(&pager, address, required, retry);
+    if (result > 0) ++pager_faults;
+    return result;
+}
+
+int darwin_checkpoint_pager_stats(DarwinPagerStats *stats) {
+    task_events_info_data_t events;
+    mach_msg_type_number_t count = TASK_EVENTS_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_EVENTS_INFO, (task_info_t)&events, &count) != KERN_SUCCESS) return EIO;
+    *stats = (DarwinPagerStats){pager_faults, pager_pages, (uint32_t)events.faults, (uint32_t)events.pageins};
+    return 0;
+}
+
+void darwin_checkpoint_forget(uint64_t start, size_t size) {
+    guest_pager_forget(&pager, start, size);
+}
+
+static uint64_t payload_offset(uint32_t count, size_t page) {
+    uint64_t end = sizeof(CheckpointHeader) + (uint64_t)count * sizeof(RegionRecord);
+    return (end + page - 1) & ~(uint64_t)(page - 1);
 }
 
 static RegionRecord record_for(GuestRegion region) {
@@ -154,8 +217,11 @@ int darwin_checkpoint_save(int fd, const DarwinCheckpointIdentity *identity,
     for (size_t i = 0; !error && i < memory->region_count; ++i) {
         RegionRecord r = record_for(memory->regions[i]);
         error = transfer(fd, &r, sizeof(r), 1);
-        if (!error) error = save_region(fd, memory->regions[i]);
     }
+    if (!error && lseek(fd, (off_t)payload_offset(header.regions, memory->page_size), SEEK_SET) < 0)
+        error = errno;
+    for (size_t i = 0; !error && i < memory->region_count; ++i)
+        error = save_region(fd, memory->regions[i]);
     if (!error) error = save_region(fd, memory->stack);
     return error;
 }
@@ -169,6 +235,46 @@ static int load_region(int fd, RegionRecord region) {
     return error;
 }
 
+static int map_region(int fd, RegionRecord region, uint64_t offset, int track) {
+    int prot = track ? PROT_NONE : host_protection(region.permissions);
+    void *address = (void *)(uintptr_t)region.start;
+    if (mmap(address, region.size, prot, MAP_PRIVATE | MAP_FIXED, fd, (off_t)offset) == MAP_FAILED)
+        return errno;
+    if (track) {
+        int error = guest_pager_track(&pager, region.start, region.size, region.permissions);
+        if (error) return -error;
+    }
+    darwin_checkpoint_extend(region.start + region.size);
+    return 0;
+}
+
+int darwin_checkpoint_begin_session_pager(GuestMemory *memory) {
+    int error = -guest_pager_init(&pager, arena_base, arena_size, memory->page_size, publish_snapshot);
+    if (!error) memory->prepare_access = prepare_snapshot_access;
+    return error;
+}
+
+int darwin_checkpoint_map_session(int fd, void *address, GuestRegion region, uint64_t offset, int in_arena, int eager) {
+    if (eager) {
+        if (mmap(address, region.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_ANON, -1, 0) == MAP_FAILED)
+            return errno;
+        for (size_t at = 0; at < region.size;) {
+            size_t length = region.size - at;
+            if (length > 1024 * 1024) length = 1024 * 1024;
+            ssize_t amount = pread(fd, (unsigned char *)address + at, length, (off_t)(offset + at));
+            if (amount < 0 && errno == EINTR) continue;
+            if (amount <= 0) return amount < 0 ? errno : EIO;
+            at += (size_t)amount;
+        }
+        if (mprotect(address, region.size, host_protection(region.permissions))) return errno;
+        if (in_arena) darwin_checkpoint_extend(region.start.value + region.size);
+        return 0;
+    }
+    if (in_arena) return map_region(fd, record_for(region), offset, region.permissions && !(region.permissions & GUEST_EXEC));
+    return mmap(address, region.size, host_protection(region.permissions), MAP_PRIVATE | MAP_FIXED, fd, (off_t)offset) == MAP_FAILED
+        ? errno : 0;
+}
+
 int darwin_checkpoint_restore(int fd, const DarwinCheckpointIdentity *identity,
                               GuestMemory *memory, DarwinCheckpointState *state) {
     struct stat st;
@@ -177,8 +283,9 @@ int darwin_checkpoint_restore(int fd, const DarwinCheckpointIdentity *identity,
     int error = transfer(fd, &header, sizeof(header), 0);
     if (error) return error;
     size_t page = memory->page_size;
+    int legacy = !memcmp(header.magic, magic_v1, sizeof(magic_v1));
     if (!S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(header) ||
-        memcmp(header.magic, magic, sizeof(magic)) || memcmp(&header.elf, identity, sizeof(*identity)) ||
+        (!legacy && memcmp(header.magic, magic, sizeof(magic))) || memcmp(&header.elf, identity, sizeof(*identity)) ||
         header.page_size != page || !header.regions || header.regions > MAX_REGIONS) return EINVAL;
     size_t slot = 0;
     while (slot < sizeof(arena_candidates) / sizeof(*arena_candidates) && arena_candidates[slot] != header.arena)
@@ -188,36 +295,45 @@ int darwin_checkpoint_restore(int fd, const DarwinCheckpointIdentity *identity,
     if (error) return error;
     if (!valid_region(header.stack, page) || header.stack.start < arena_base + page ||
         header.stack.permissions != (GUEST_READ | GUEST_WRITE)) return EINVAL;
-    uint64_t remaining = (uint64_t)st.st_size - sizeof(header);
+    uint64_t data = legacy ? sizeof(header) : payload_offset(header.regions, page);
+    if ((uint64_t)st.st_size < data) return EINVAL;
+    uint64_t remaining = (uint64_t)st.st_size - data;
     if (remaining < header.stack.size || remaining > arena_size + MAX_REGIONS * sizeof(RegionRecord)) return EINVAL;
     remaining -= header.stack.size;
 
     GuestMemory candidate = {.page_size = page};
     if (mm_reserve_regions(&candidate, header.regions)) return ENOMEM;
+    if (!legacy) {
+        error = -guest_pager_init(&pager, arena_base, arena_size, page, publish_snapshot);
+        if (!error) candidate.prepare_access = prepare_snapshot_access;
+    }
     for (uint32_t i = 0; !error && i < header.regions; ++i) {
         RegionRecord r;
-        if (remaining < sizeof(r)) { error = EINVAL; break; }
+        if (legacy && remaining < sizeof(r)) { error = EINVAL; break; }
         error = transfer(fd, &r, sizeof(r), 0);
         if (error) break;
-        remaining -= sizeof(r);
+        if (legacy) remaining -= sizeof(r);
         if (!valid_region(r, page) || r.size > remaining || !mm_range_free(&candidate, r.start, r.size)) {
             error = EINVAL;
             break;
         }
-        error = load_region(fd, r);
+        error = legacy ? load_region(fd, r) :
+            map_region(fd, r, data, r.permissions && !(r.permissions & GUEST_EXEC));
         if (error) break;
         remaining -= r.size;
+        data += r.size;
         mm_add_region(&candidate, (GuestRegion){.start = {r.start}, .size = r.size,
                                                .permissions = r.permissions, .flags = r.flags});
     }
     RegionRecord s = header.stack;
     if (!error && (remaining || !mm_range_free(&candidate, s.start - page, s.size + page))) error = EINVAL;
-    if (!error) error = load_region(fd, s);
+    if (!error) error = legacy ? load_region(fd, s) : map_region(fd, s, data, 0);
     if (!error) {
         candidate.stack = (GuestRegion){.start = {s.start}, .size = s.size, .permissions = s.permissions};
         if (!valid_state(&candidate, &header.state)) error = EINVAL;
     }
     if (error) {
+        guest_pager_destroy(&pager);
         mm_clear_regions(&candidate);
         return error;
     }

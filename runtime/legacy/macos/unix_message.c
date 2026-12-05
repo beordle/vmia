@@ -30,7 +30,7 @@ typedef struct {
 } Rights;
 
 static int accessible(const GuestSockets *sockets, uint64_t address, size_t size, unsigned access) {
-    return guest_memory_prefix(sockets->memory, (GuestAddress){address}, size, access) == size;
+    return guest_memory_access_prefix(sockets->memory, (GuestAddress){address}, size, access) == size;
 }
 
 static int64_t snapshot_read(void *handle, void *buf, size_t size, unsigned flags) {

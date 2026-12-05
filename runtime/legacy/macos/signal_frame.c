@@ -49,7 +49,7 @@ _Static_assert(sizeof(LinuxSignalInfo) == 128 && sizeof(LinuxFPSIMD) == 528 &&
                offsetof(LinuxSignalFrame, unwind_fp) == 4688, "Linux ARM64 signal frame");
 
 static int can_execute(const GuestMemory *memory, uint64_t address) {
-    return !(address & 3) && guest_memory_prefix(memory, (GuestAddress){address}, 4, GUEST_EXEC) == 4;
+    return !(address & 3) && guest_memory_access_prefix(memory, (GuestAddress){address}, 4, GUEST_EXEC) == 4;
 }
 
 int darwin_signal_on_altstack(uint64_t sp, const LinuxStackT *altstack) {
@@ -73,7 +73,7 @@ int darwin_signal_enter_ex(const GuestMemory *memory, _STRUCT_MCONTEXT64 *state,
     if (!can_execute(memory, action->handler) || !can_execute(memory, return_pc) || frame_top < sizeof(LinuxSignalFrame))
         return -1;
     GuestAddress address = {(frame_top - sizeof(LinuxSignalFrame)) & ~UINT64_C(15)};
-    if (guest_memory_prefix(memory, address, sizeof(LinuxSignalFrame), GUEST_WRITE) != sizeof(LinuxSignalFrame))
+    if (guest_memory_access_prefix(memory, address, sizeof(LinuxSignalFrame), GUEST_WRITE) != sizeof(LinuxSignalFrame))
         return -1;
     LinuxSignalFrame *frame = guest_memory_data(memory, address.value);
     memset(frame, 0, sizeof(*frame));
@@ -136,7 +136,7 @@ int darwin_signal_return(const GuestMemory *memory, _STRUCT_MCONTEXT64 *state, u
     _STRUCT_ARM_THREAD_STATE64 *cpu = &state->__ss;
     GuestAddress address = {__darwin_arm_thread_state64_get_sp(*cpu)};
     if ((address.value & 15) ||
-        guest_memory_prefix(memory, address, offsetof(LinuxSignalFrame, unwind_fp), GUEST_READ) !=
+        guest_memory_access_prefix(memory, address, offsetof(LinuxSignalFrame, unwind_fp), GUEST_READ) !=
             offsetof(LinuxSignalFrame, unwind_fp)) return -1;
     LinuxSignalFrame frame;
     memcpy(&frame, guest_memory_data(memory, address.value), offsetof(LinuxSignalFrame, unwind_fp));
@@ -149,7 +149,7 @@ int darwin_signal_return(const GuestMemory *memory, _STRUCT_MCONTEXT64 *state, u
     memcpy(&vector, machine->contexts, sizeof(vector));
     if (vector.magic != FPSIMD_MAGIC || vector.size != sizeof(vector) ||
         !can_execute(memory, machine->pc) || (machine->sp & 15) || machine->sp < 16 ||
-        guest_memory_prefix(memory, (GuestAddress){machine->sp - 16}, 16, GUEST_WRITE) != 16 ||
+        guest_memory_access_prefix(memory, (GuestAddress){machine->sp - 16}, 16, GUEST_WRITE) != 16 ||
         (machine->pstate & ~(uint64_t)NZCV))
         return -1;
     *mask = frame.context.mask;

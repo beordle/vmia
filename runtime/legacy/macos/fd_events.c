@@ -2,6 +2,7 @@
 #include "../perf/darwin/perf.h"
 #include "guest_code.h"
 #include "darwin_guest.h"
+#include "session.h"
 #include "../core/errno_map.h"
 #include "../core/signal.h"
 #include "../core/socket.h"
@@ -61,6 +62,14 @@ static struct {
     EventQueue *queues;
     unsigned active;
 } events;
+
+static _Thread_local uint64_t interrupted_poll_deadline;
+
+uint64_t darwin_event_take_interrupted_poll_deadline(void) {
+    uint64_t deadline = interrupted_poll_deadline;
+    interrupted_poll_deadline = 0;
+    return deadline;
+}
 
 int darwin_event_resource(GuestFdResource resource) {
     return resource.kind == GUEST_FILE_EVENT;
@@ -252,11 +261,13 @@ failed: {
     }
 }
 
-static int64_t install_object(EventObject *object, unsigned flags) {
+static GuestFdResource event_resource(EventObject *object) {
     ++events.active;
-    return guest_fd_add(events.files, (GuestFdResource){
-                            .metadata = object, .kind = GUEST_FILE_EVENT, .close = close_event},
-                        flags & GUEST_EVENT_CLOEXEC ? GUEST_FD_CLOEXEC : 0);
+    return (GuestFdResource){.metadata = object, .kind = GUEST_FILE_EVENT, .close = close_event};
+}
+
+static int64_t install_object(EventObject *object, unsigned flags) {
+    return guest_fd_add(events.files, event_resource(object), flags & GUEST_EVENT_CLOEXEC ? GUEST_FD_CLOEXEC : 0);
 }
 
 static int64_t epoll_create(unsigned flags) {
@@ -306,6 +317,7 @@ static uint16_t proxy_poll_events(GuestFdResource resource, uint16_t interest) {
 }
 
 static int64_t poll_files(GuestPollFd *fds, size_t count, int64_t *remaining) {
+    if (darwin_session_saving()) interrupted_poll_deadline = 0;
     struct pollfd stack_native[128];
     GuestFileDescription *stack_files[64];
     unsigned char stack_counters[64];
@@ -395,8 +407,13 @@ static int64_t poll_files(GuestPollFd *fds, size_t count, int64_t *remaining) {
             guest_code_host_block();
             perf_process_unlock(events.lock);
         }
-        result = poll(native, (nfds_t)(2 * count), milliseconds);
-        error = errno;
+        if (*remaining < 0 && darwin_session && darwin_session_freezing()) {
+            result = -1;
+            error = EINTR;
+        } else {
+            result = poll(native, (nfds_t)(2 * count), milliseconds);
+            error = errno;
+        }
         if (milliseconds) {
             perf_process_lock(events.lock);
             guest_code_host_unblock();
@@ -406,7 +423,11 @@ static int64_t poll_files(GuestPollFd *fds, size_t count, int64_t *remaining) {
             *remaining = elapsed >= (uint64_t)*remaining ? 0 : *remaining - (int64_t)elapsed;
         }
         ready = 0;
-        if (result < 0) break;
+        if (result < 0) {
+            if (error == EINTR && *remaining >= 0 && darwin_session_freezing())
+                interrupted_poll_deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) + (uint64_t)*remaining;
+            break;
+        }
         for (size_t index = 0; index < count; ++index) {
             GuestPollFd *fd = &fds[index];
             const struct pollfd *pair = native + 2 * index;
@@ -587,8 +608,8 @@ static int init_signal(int ends[2]) {
     return 0;
 }
 
-static int64_t eventfd_create(uint32_t initial, unsigned flags) {
-    if (flags & ~(GUEST_EVENT_CLOEXEC | GUEST_EVENT_NONBLOCK | GUEST_EVENT_SEMAPHORE)) return -22;
+int darwin_event_counter_restore(uint64_t initial, unsigned flags, GuestFdResource *resource) {
+    if (initial == UINT64_MAX || flags & ~(GUEST_EVENT_NONBLOCK | GUEST_EVENT_SEMAPHORE)) return -LINUX_EINVAL;
     EventCounter *counter = calloc(1, sizeof(*counter));
     if (!counter) return -12;
     counter->object.kind = EVENT_COUNTER;
@@ -603,7 +624,7 @@ static int64_t eventfd_create(uint32_t initial, unsigned flags) {
     int result = init_signal(counter->signals[0]);
     if (!result) result = init_signal(counter->signals[1]);
     if (!result && initial) result = signal_pair(counter->signals[0], 1);
-    if (!result) result = signal_pair(counter->signals[1], 1);
+    if (!result && initial < UINT64_MAX - 1) result = signal_pair(counter->signals[1], 1);
     if (result) {
         close_pair(counter->signals[0]);
         close_pair(counter->signals[1]);
@@ -611,7 +632,25 @@ static int64_t eventfd_create(uint32_t initial, unsigned flags) {
         free(counter);
         return result;
     }
-    return install_object(&counter->object, flags);
+    *resource = event_resource(&counter->object);
+    return 0;
+}
+
+int darwin_event_counter_save(GuestFdResource resource, uint64_t *value, uint32_t *flags) {
+    const EventObject *object = resource.metadata;
+    if (!object || object->kind != EVENT_COUNTER) return ENOTSUP;
+    const EventCounter *counter = (const EventCounter *)object;
+    *value = counter->state.value;
+    *flags = (counter->state.semaphore ? GUEST_EVENT_SEMAPHORE : 0) |
+             (counter->nonblocking ? GUEST_EVENT_NONBLOCK : 0);
+    return 0;
+}
+
+static int64_t eventfd_create(uint32_t initial, unsigned flags) {
+    GuestFdResource resource;
+    int result = darwin_event_counter_restore(initial, flags & ~GUEST_EVENT_CLOEXEC, &resource);
+    if (result) return result;
+    return guest_fd_add(events.files, resource, flags & GUEST_EVENT_CLOEXEC ? GUEST_FD_CLOEXEC : 0);
 }
 
 static int replace_counter(EventCounter *counter, GuestEventCounter next, int writing) {

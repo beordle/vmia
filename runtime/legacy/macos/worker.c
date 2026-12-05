@@ -12,6 +12,7 @@
 #include "guest_jit.h"
 #include "jit_alias.h"
 #include "rootfs.h"
+#include "session.h"
 #include "process.h"
 #include "signal_frame.h"
 #include "syscall_entry.h"
@@ -1519,6 +1520,28 @@ int main(int argc, char **argv) {
             return report("cannot retain the guest executable descriptor");
     }
     const char *checkpoint = getenv(WORKER_CHECKPOINT_MODE_ENV);
+    int session_save = checkpoint && !strcmp(checkpoint, "session-save");
+    int session_restore = checkpoint && !strcmp(checkpoint, "session-restore");
+    if (session_save || session_restore) {
+        DarwinCheckpointIdentity identity;
+        int status = darwin_checkpoint_identity(ELF_FD, &identity);
+        if (!status && session_save) status = darwin_checkpoint_reserve();
+        if (!status) status = darwin_session_attach(WORKER_SESSION_FD, WORKER_CHECKPOINT_FD, session_save,
+                                                    &identity, fixed_native_hwcap());
+        if (!status && in_instance) darwin_session_desktop_broker(broker);
+        if (!status && session_restore) status = darwin_checkpoint_reserve_saved(darwin_session_arena());
+        if (!status && session_restore) status = darwin_session_restore_group(broker);
+        if (status) {
+            dprintf(execution.diagnostic_fd, "elfrun: initialize session checkpoint: %s\n", strerror(status));
+            darwin_session_fail(status);
+            return 125;
+        }
+        GuestFdTable *files = darwin_guest_session_files();
+        for (int fd = 0; fd < 3; ++fd)
+            if (guest_fd_file(files, fd)) guest_file_set_id(guest_fd_file(files, fd), (unsigned)fd + 1);
+        files->new_description_id = darwin_session_file_id;
+        checkpoint = NULL;
+    }
     if (checkpoint) {
         if (execution.rootfs >= 0) return report("checkpoint requires a standalone worker");
         int checkpoint_error = fixed_native_checkpoint_prepare(WORKER_CHECKPOINT_FD, ELF_FD, !strcmp(checkpoint, "save"));
@@ -1535,6 +1558,10 @@ int main(int argc, char **argv) {
     InputProgram input = {0};
     int failure;
     const char *error = prepare_program(ELF_FD, &input, &failure);
+    if (!error && darwin_session) {
+        if (input.program.plan.fixed && input.program.plan.interpreter) error = "session checkpoint requires PIE for dynamically linked ELF";
+        else input.use_shadow = 1;
+    }
     if (!error && checkpoint) {
         if (input.program.plan.fixed || input.program.plan.interpreter)
             error = "checkpoint requires a standalone static PIE";
@@ -1545,14 +1572,14 @@ int main(int argc, char **argv) {
     char term_env[128] = "TERM=xterm-256color";
     if (host_term && *host_term && strlen(host_term) < sizeof(term_env) - 6)
         snprintf(term_env, sizeof(term_env), "TERM=%s", host_term);
-    char *environment[] = {
+    char *environment[64] = {
         "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "HOME=/root",
         "PWD=/",
         term_env,
         NULL,
     };
-    size_t envc = execution.rootfs < 0 ? 0 : sizeof(environment) / sizeof(environment[0]) - 1;
+    size_t envc = execution.rootfs < 0 ? 0 : 4;
     char timezone[VMIA_TIMEZONE_SIZE + sizeof("TZ=")];
     if (envc) {
         int configured_timezone = guest_timezone_environment(timezone);
@@ -1562,14 +1589,37 @@ int main(int argc, char **argv) {
         }
         if (configured_timezone) environment[envc++] = timezone;
     }
+    char guest_env[WORKER_GUEST_ENV_BYTES];
+    const char *provided_env = darwin_session ? getenv(WORKER_GUEST_ENV) : NULL;
+    if (provided_env && *provided_env) {
+        if (strlcpy(guest_env, provided_env, sizeof(guest_env)) >= sizeof(guest_env))
+            return report("guest environment exceeds worker limit");
+        char *cursor = guest_env;
+        while (cursor && *cursor) {
+            char *entry = strsep(&cursor, "\n");
+            const char *equals = strchr(entry, '=');
+            if (!equals || equals == entry || envc == sizeof(environment) / sizeof(environment[0]) - 1)
+                return report("invalid guest environment");
+            size_t name = (size_t)(equals - entry) + 1, slot = 0;
+            while (slot < envc && strncmp(environment[slot], entry, name)) ++slot;
+            environment[slot] = entry;
+            if (slot == envc) ++envc;
+        }
+    }
+    environment[envc] = NULL;
     if (!error && (input.use_shadow || (input.program.plan.fixed && !input.rebased))) {
         if (input.use_shadow || use_fixed_native()) {
             error = fixed_native_install(&execution.memory, &input.program.plan, input.program.data,
                                          &input.interpreter.plan, input.interpreter.data, argv[1], (size_t)argc - 1,
                                          argv + 1, envc, environment, &sp, &entry);
             destroy_input(&input);
-            if (error) return report(error);
+            if (error) {
+                darwin_session_fail(EINVAL);
+                return report(error);
+            }
             darwin_guest_set_proc_identity((size_t)argc - 1, argv + 1);
+            if (session_restore)
+                return fixed_native_restore_session(&execution.memory, &process_lock, execution.diagnostic_fd, execution.trace);
             return fixed_native_run(&execution.memory, sp, entry, &process_lock, execution.diagnostic_fd, execution.trace);
         }
 #ifdef ELF_RUNTIME_FIXED_ARM64
