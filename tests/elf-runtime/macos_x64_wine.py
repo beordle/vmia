@@ -169,7 +169,7 @@ def check_wow64(runner, rootfs, vmia, compiler, gui, wine_home, check):
         binary = home / 'win32_wow64.exe'
         window = check == 'wow64-gui'
         source = FIXTURES / ('win32_wow64_gui.c' if window else 'win32_wow64.c')
-        flags = ['-luser32'] if window else ['-nostdlib', '-Wl,--entry,start',
+        flags = ['-luser32', '-lole32', '-luuid'] if window else ['-nostdlib', '-Wl,--entry,start',
                                              '-Wl,--subsystem,console', '-lkernel32']
         subprocess.run([compiler, 'cc', '-target', 'x86-windows-gnu', '-O2',
                         *flags, source, '-o', binary], check=True)
@@ -194,7 +194,7 @@ def check_wow64(runner, rootfs, vmia, compiler, gui, wine_home, check):
         expected = 'win32 wow64 window ok' if window else 'win32 wow64 ok'
         if output.splitlines()[-1:] != [expected]:
             raise AssertionError(f'PE32 execution returned {output!r}')
-        result = 'committed a native Wayland frame' if window else 'wrote to stdout'
+        result = 'activated a 32-bit COM class and committed a native Wayland frame' if window else 'wrote to stdout'
         print(f'vmia run: Wine WoW64 ran an i386 PE32 and {result}', flush=True)
 
 

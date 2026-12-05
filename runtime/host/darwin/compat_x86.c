@@ -19,6 +19,7 @@ static const uint64_t bootstrap_address = UINT64_C(0xffffe000);
 typedef struct {
     uc_engine *engine;
     uc_context *initial;
+    uint64_t gdt[PAGE_BYTES / sizeof(uint64_t)];
     X86ShadowSignal signal;
     unsigned interrupt;
     unsigned remaining_blocks;
@@ -97,6 +98,16 @@ static bool map_memory(uc_engine *engine, uc_mem_type type, uint64_t address, in
             if (address < memory->fixed_end && end > memory->fixed_end) end = memory->fixed_end;
             if (address >= memory->fixed_end && start < memory->fixed_end) start = memory->fixed_end;
         }
+        // A new adjacent guest mapping can coalesce with one the CPU already mapped.
+        // Fill only the uncovered interval containing the faulting address.
+        uc_mem_region *mapped;
+        uint32_t count;
+        checked(uc_mem_regions(engine, &mapped, &count), "list guest mappings");
+        for (uint32_t i = 0; i < count; ++i) {
+            if (mapped[i].end < address && mapped[i].end + 1 > start) start = mapped[i].end + 1;
+            if (mapped[i].begin > address && mapped[i].begin < end) end = mapped[i].begin;
+        }
+        uc_free(mapped);
         unsigned permissions = ((region->permissions & GUEST_READ) ? UC_PROT_READ : 0) |
                                ((region->permissions & GUEST_WRITE) ? UC_PROT_WRITE : 0) |
                                ((region->permissions & GUEST_EXEC) ? UC_PROT_EXEC : 0);
@@ -114,7 +125,7 @@ static uint64_t descriptor(uint32_t base, uint32_t limit, unsigned access, unsig
            ((uint64_t)flags << 52) | ((base & UINT64_C(0xff000000)) << 32);
 }
 
-static void write_gdt(uc_engine *engine, const X86ThreadState *state) {
+static void write_gdt(CompatCpu *cpu, const X86ThreadState *state) {
     uint64_t gdt[GDT_ENTRIES] = {0, UINT64_C(0x00cf9b000000ffff), UINT64_C(0x00cf93000000ffff)};
     gdt[X86_USER32_CS >> 3] = UINT64_C(0x00cffb000000ffff);
     gdt[X86_USER_DS >> 3] = UINT64_C(0x00cff3000000ffff);
@@ -130,7 +141,9 @@ static void write_gdt(uc_engine *engine, const X86ThreadState *state) {
             }
         }
     }
-    checked(uc_mem_write(engine, gdt_address, gdt, sizeof(gdt)), "write guest GDT");
+    // Guest writes stay disabled. Updating the backing directly avoids two address-space
+    // rebuilds that uc_mem_write performs when writing through a read-only mapping.
+    memcpy(cpu->gdt, gdt, sizeof(gdt));
 }
 
 static void free_cpu(void *data) {
@@ -153,8 +166,8 @@ static CompatCpu *thread_cpu(void) {
     checked(uc_open(UC_ARCH_X86, UC_MODE_32, &cpu->engine), "initialize");
     cpu->trace = getenv("ELFRUN_COMPAT_TRACE") != NULL;
     uc_engine *engine = cpu->engine;
-    checked(uc_mem_map(engine, gdt_address, PAGE_BYTES, UC_PROT_READ), "map guest GDT");
-    write_gdt(engine, NULL);
+    checked(uc_mem_map_ptr(engine, gdt_address, PAGE_BYTES, UC_PROT_READ, cpu->gdt), "map guest GDT");
+    write_gdt(cpu, NULL);
     uc_x86_mmr gdt = {.base = gdt_address, .limit = GDT_ENTRIES * 8 - 1};
     checked(uc_reg_write(engine, UC_X86_REG_GDTR, &gdt), "set guest GDTR");
 
@@ -184,11 +197,11 @@ static CompatCpu *thread_cpu(void) {
 
 static void refresh_mappings(CompatCpu *cpu) {
     uc_engine *engine = cpu->engine;
-    uint64_t epoch = x86_shadow_compat_memory_epoch();
     pid_t pid = getpid();
-    int changed = epoch != cpu->memory_epoch || pid != cpu->pid;
-    cpu->memory_epoch = epoch;
+    int forked = pid != cpu->pid;
     cpu->pid = pid;
+    X86CompatMappingChange changes[X86_COMPAT_MAPPING_HISTORY];
+    size_t change_count = x86_shadow_compat_mapping_changes(&cpu->memory_epoch, changes);
     const GuestMemory *memory = x86_shadow_host()->memory;
     uc_mem_region *regions;
     uint32_t count;
@@ -196,6 +209,9 @@ static void refresh_mappings(CompatCpu *cpu) {
     for (uint32_t i = 0; i < count; ++i) {
         uc_mem_region region = regions[i];
         if (region.begin == gdt_address) continue;
+        int changed = forked;
+        for (size_t j = 0; !changed && j < change_count; ++j)
+            changed = region.begin < changes[j].end && region.end >= changes[j].start;
         if (changed) {
             checked(uc_mem_unmap(engine, region.begin, region.end - region.begin + 1), "unmap guest memory");
         } else if (region.perms & UC_PROT_EXEC) {
@@ -262,7 +278,7 @@ void darwin_x86_run_compat(X86ThreadState *state) {
     cpu->signal = (X86ShadowSignal){0};
     cpu->interrupted = 0;
     checked(uc_context_restore(engine, cpu->initial), "reset CPU context");
-    write_gdt(engine, state);
+    write_gdt(cpu, state);
     static const int registers[] = {
         UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX, UC_X86_REG_EBX,
         UC_X86_REG_ESP, UC_X86_REG_EBP, UC_X86_REG_ESI, UC_X86_REG_EDI,

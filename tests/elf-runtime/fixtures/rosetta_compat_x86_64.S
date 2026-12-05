@@ -69,9 +69,17 @@ _start:
     mov %rax, 0x102(%r12)
     movw $0xb849, 0x100(%r12) /* movabs long, %r8; jmp *%r8 */
     movl $0xe0ff41, 0x10a(%r12)
+    lea 4096(%r12), %rdi
+    mov $4096, %esi
+    mov $11, %eax
+    syscall
+    test %rax, %rax
+    jnz fail
+    xor %edi, %edi
     mov %rsp, %r14
+enter_compat:
     mov %r12d, %ebx
-    lea 8192(%r12), %rsp
+    lea 12288(%r12), %rsp
     ljmp *0x58(%r12)
 
 .code32
@@ -81,6 +89,10 @@ compat:
 1:
     inc %eax
     loop 1b
+    test %edi, %edi
+    jz 2f
+    add 4096(%ebx), %eax
+2:
     ljmp *0x50(%ebx)
 compat_end:
 
@@ -88,6 +100,36 @@ compat_end:
 long:
     mov %r14, %rsp
     cmp $0x12346678, %eax
+    jne fail
+    /* Filling the hole coalesces with a range the compatibility CPU has cached. */
+    lea 4096(%r12), %rdi
+    mov $4096, %esi
+    mov $7, %edx
+    mov $0x100022, %r10d /* MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE */
+    mov $-1, %r8
+    xor %r9d, %r9d
+    mov $9, %eax
+    syscall
+    lea 4096(%r12), %rdi
+    cmp %rdi, %rax
+    jne fail
+    movl $0x20, (%rdi)
+    /* Reuse the CPU and the selector, with a new base in the same GDT slot. */
+    lea 0x44(%r12), %eax
+    mov %eax, 0x24(%r12)
+    movl $0x76543210, 0x44(%r12)
+    lea 0x20(%r12), %rbx
+    mov $243, %eax
+    int $0x80
+    test %eax, %eax
+    jnz fail
+    lea long_updated(%rip), %rax
+    mov %rax, 0x102(%r12)
+    mov $1, %edi
+    jmp enter_compat
+long_updated:
+    mov %r14, %rsp
+    cmp $0x76544230, %eax
     jne fail
     xor %edi, %edi
     jmp exit
