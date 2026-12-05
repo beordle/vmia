@@ -5,6 +5,8 @@
 #include "errno_map.h"
 #include "core/event/pipe.h"
 #include "core/instance/instance.h"
+#include "core/snapshot/snapshot.h"
+#include "core/task/clock.h"
 #include "core/task/task.h"
 
 #include <pthread.h>
@@ -29,6 +31,79 @@ static void *add_later(void *arg) {
     nanosleep(&ts, NULL);
     add(7, (int)(intptr_t)arg);
     return NULL;
+}
+
+static int discard_snapshot_bytes(void *context, const void *data, size_t size) {
+    (void)context;
+    (void)data;
+    (void)size;
+    return 0;
+}
+
+static int copy_timerfd_from_snapshot(GuestFdTable *table, int fd, uint32_t expected_version) {
+    const GuestFdResource *file = guest_fd_get(table, fd);
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, discard_snapshot_bytes, NULL);
+    snapshot_begin(&writer, 1, 0);
+    CHECK_EQ(file->ops->snapshot(file->metadata, &writer), 0);
+    CHECK_EQ(writer.error, 0);
+
+    SnapshotReader record = {.data = writer.buffer, .size = writer.used};
+    uint32_t kind = snapshot_get_u32(&record);
+    CHECK_EQ(kind, KERNEL_SNAPSHOT_KIND(KERNEL_SNAPSHOT_FILE_TIMERFD, expected_version));
+    KernelSnapshotRestore restore = {.process = kernel_current->process};
+    GuestFdResource reopened;
+    int error = kernel_timerfd_snapshot_kind.restore(&restore, kind >> 16, &record, &reopened);
+    CHECK_EQ(error, 0);
+    CHECK(!snapshot_more(&record));
+    snapshot_writer_release(&writer);
+    return error ? error : guest_fd_add(table, reopened, 0);
+}
+
+static void check_timerfd_clocks(GuestFdTable *table, KernelEpollRegistry *reg) {
+    const int64_t second = INT64_C(1000000000);
+    int relative = (int)kernel_timerfd_create(table, KERNEL_CLOCK_REALTIME, KOPEN_NONBLOCK);
+    int absolute = (int)kernel_timerfd_create(table, KERNEL_CLOCK_REALTIME, KOPEN_NONBLOCK);
+    CHECK(relative >= 0 && absolute >= 0);
+    if (relative < 0 || absolute < 0) return;
+    int64_t wall = kernel_clock_realtime_ns() / second;
+    KernelTimespec delay[2] = {{0, 0}, {60, 0}};
+    KernelTimespec future[2] = {{0, 0}, {wall + 60, 0}};
+    CHECK_EQ(kernel_timerfd_settime(table, relative, 0, delay, NULL), 0);
+    CHECK_EQ(kernel_timerfd_settime(table, absolute, TIMER_ABSTIME, future, NULL), 0);
+    int restored_relative = copy_timerfd_from_snapshot(table, relative, 1);
+    int restored_absolute = copy_timerfd_from_snapshot(table, absolute, 0);
+    int ep = (int)kernel_epoll_create(reg, 0);
+    CHECK(restored_relative >= 0 && restored_absolute >= 0 && ep >= 0);
+    if (restored_relative < 0 || restored_absolute < 0 || ep < 0) return;
+
+    GuestFdEvent event = {.flags = GUEST_EVENT_IN};
+    CHECK_EQ(kernel_epoll_ctl(reg, ep, GUEST_EVENT_ADD, restored_relative, event), 0);
+    event.data = 1;
+    CHECK_EQ(kernel_epoll_ctl(reg, ep, GUEST_EVENT_ADD, restored_absolute, event), 0);
+    GuestFdEvent ready = {0};
+    CHECK_EQ(kernel_epoll_wait(reg, ep, &ready, 1, 0), 0);
+
+    // Advance only the guest monotonic clock. Relative arms mature while the absolute arm waits.
+    int64_t offset = kernel_clock_offset_ns();
+    kernel_clock_set_offset_ns(offset + 120 * second);
+    CHECK_EQ(kernel_epoll_wait(reg, ep, &ready, 1, 0), 1);
+    CHECK_EQ(ready.data, 0);
+    uint64_t expirations = 0;
+    CHECK_EQ(kernel_file_read(*guest_fd_get(table, restored_relative), &expirations, sizeof(expirations), NULL), 8);
+    CHECK_EQ(expirations, 1);
+    CHECK_EQ(kernel_epoll_wait(reg, ep, &ready, 1, 0), 0);
+
+    // Switching the arm mode reports the old deadline in its original clock.
+    KernelTimespec old[2] = {0};
+    CHECK_EQ(kernel_timerfd_settime(table, relative, TIMER_ABSTIME, future, old), 0);
+    CHECK_EQ(old[1].sec, 0);
+    CHECK_EQ(old[1].nsec, 1);
+    KernelTimespec past[2] = {{0, 0}, {wall - 1, 0}};
+    CHECK_EQ(kernel_timerfd_settime(table, restored_relative, TIMER_ABSTIME, past, NULL), 0);
+    CHECK_EQ(kernel_epoll_wait(reg, ep, &ready, 1, 0), 1);
+    CHECK_EQ(ready.data, 0);
+    kernel_clock_set_offset_ns(offset);
 }
 
 static void check_epoll_queue_lifetime(void) {
@@ -91,6 +166,7 @@ static void check_epoll_queue_lifetime(void) {
     CHECK_EQ(shared.events.watches_free, watch);
     CHECK_EQ(kernel_unix_count(unix_view), 1);
     kernel_unix_drop(unix_view, pair[0], 1);
+    check_timerfd_clocks(&table, &reg);
     guest_fd_table_close_all(&table);
     kernel_current = NULL;
     kernel_local_instance_destroy(&local);
