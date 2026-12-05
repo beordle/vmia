@@ -20,6 +20,7 @@
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/timerfd.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -411,7 +412,17 @@ static void follow_first(void) {
     signal(SIGTSTP, SIG_IGN);
 }
 
-static _Noreturn void serve(void) {
+static int watch_realtime(void) {
+    int fd = timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC | TFD_NONBLOCK);
+    if (fd < 0) return -1;
+    // A disarmed timer still listens for clock changes and has no normal expirations.
+    const struct itimerspec disarmed = {0};
+    if (!timerfd_settime(fd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &disarmed, NULL)) return fd;
+    close(fd);
+    return -1;
+}
+
+static _Noreturn void serve(int realtime) {
     // The terminal's signals reach the whole foreground group, pid 1 included, which decides;
     // SIGTERM and SIGHUP sent to the broker are sent to the instance's first process.
     const int ignored[] = {SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGWINCH, SIGPIPE};
@@ -426,10 +437,16 @@ static _Noreturn void serve(void) {
     if (signals < 0) fail("cannot take signals");
     reap_children(); // pid 1 may have ended already
     for (;;) {
-        struct pollfd pollers[] = {{.fd = channel, .events = POLLIN}, {.fd = signals, .events = POLLIN}};
-        if (poll(pollers, 2, -1) < 0) {
+        struct pollfd pollers[] = {{.fd = channel, .events = POLLIN}, {.fd = signals, .events = POLLIN},
+                                   {.fd = realtime, .events = POLLIN}};
+        if (poll(pollers, sizeof(pollers) / sizeof(*pollers), -1) < 0) {
             if (errno == EINTR) continue;
             fail("cannot wait");
+        }
+        if (pollers[2].revents & POLLIN) {
+            uint64_t unused;
+            if (read(realtime, &unused, sizeof(unused)) < 0 && errno == ECANCELED)
+                kernel_timerfd_realtime_changed(&broker.instance.instance);
         }
         if (pollers[0].revents & POLLIN) serve_request();
         if (pollers[1].revents & POLLIN) {
@@ -466,12 +483,15 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
     // Once for the instance: every process of it is forked from here and inherits the filter.
     if (linux_syscall_filter_install())
         fail("cannot install the system call filter (ELFRUN_UNSAFE_NO_SECCOMP=1 runs without it)");
+    int realtime = watch_realtime();
+    if (realtime >= 0) kernel_timerfd_monitor_realtime(&broker.instance.instance);
     fflush(NULL);
     pid_t first = fork();
     if (first < 0) fail("cannot start the first process");
     if (!first) {
         close(ends[0]);
         close(watched[1]);
+        if (realtime >= 0) close(realtime);
         channel = ends[1];
         watch = watched[0];
         linux_broker_watch();
@@ -482,5 +502,5 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
     channel = ends[0];
     watch = watched[1];
     broker.first = first;
-    serve();
+    serve(realtime);
 }

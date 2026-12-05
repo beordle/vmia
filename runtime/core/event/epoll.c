@@ -16,8 +16,11 @@
 
 enum {
     EPOLL_NSEC_PER_SEC = 1000000000LL,
+    TIMERFD_REALTIME_RECHECK_NS = 100000000,
     LINUX_TFD_TIMER_ABSTIME = 1,
+    LINUX_TFD_TIMER_CANCEL_ON_SET = 2,
     TIMERFD_SNAPSHOT_DEADLINE_CLOCK = 1,
+    TIMERFD_SNAPSHOT_CANCEL_STATE = 2,
     LINUX_POLLNVAL = 0x020,
     LINUX_POLLRDNORM = 0x040,
     LINUX_POLLWRNORM = 0x100,
@@ -323,13 +326,38 @@ static int64_t timer_now_ns(int clockid) {
     return clockid == KERNEL_CLOCK_REALTIME ? kernel_clock_realtime_ns() : kernel_clock_monotonic_ns();
 }
 
-static int64_t timer_to_monotonic_ns(int clockid, int64_t target_ns) {
+static int64_t timer_wait_deadline_ns(int clockid, int64_t target_ns) {
     if (clockid != KERNEL_CLOCK_REALTIME) return target_ns;
     int64_t now_rt = kernel_clock_realtime_ns();
     int64_t now_mono = kernel_clock_monotonic_ns();
-    int64_t delta = target_ns - now_rt;
-    if (delta <= 0) return now_mono;
+    if (target_ns <= now_rt) return now_mono;
+
+    // The waiters sleep on monotonic time. Recheck wall-clock timers even when no event
+    // wakes the waiter, since a clock step can make the previously computed deadline stale.
+    int64_t next_check = now_rt > INT64_MAX - TIMERFD_REALTIME_RECHECK_NS
+        ? INT64_MAX : now_rt + TIMERFD_REALTIME_RECHECK_NS;
+    int64_t delta = target_ns <= next_check ? target_ns - now_rt : TIMERFD_REALTIME_RECHECK_NS;
     return (now_mono > INT64_MAX - delta) ? INT64_MAX : now_mono + delta;
+}
+
+void kernel_timerfd_monitor_realtime(Instance *instance) {
+    atomic_store(&instance->events->realtime_monitored, 1);
+}
+
+void kernel_timerfd_realtime_changed(Instance *instance) {
+    KernelSharedEvents *events = instance->events;
+    int changed = 0;
+    events_lock(instance);
+    for (unsigned i = 1; i < KERNEL_OBJECTS; ++i) {
+        KernelEventRecord *record = &events->records[i];
+        if (record->kind != KERNEL_EVENT_TIMER || !record->timer.cancel_on_set || record->timer.cancelled ||
+            !kernel_object_live(instance->objects, record->id)) continue;
+        record->timer.cancelled = 1;
+        kernel_wake_notify(instance->wake, &record->wake, GUEST_EVENT_IN);
+        changed = 1;
+    }
+    events_unlock(instance);
+    if (changed) kernel_wake_notify(instance->wake, &events->changed, GUEST_EVENT_IN);
 }
 
 static int64_t timerfd_read(void *obj, void *buf, size_t len, unsigned open_flags) {
@@ -338,6 +366,18 @@ static int64_t timerfd_read(void *obj, void *buf, size_t len, unsigned open_flag
     KernelEvent *t = obj;
     uint64_t expirations = 0;
     event_lock(t);
+    if (t->record->timer.cancelled) {
+        KernelSharedTimer *timer = &t->record->timer;
+        timer->cancelled = 0;
+        // Discard an expiration already reached at cancellation. A deadline still in the future
+        // can fire normally, for example after a backward wall-clock step.
+        if (timer->armed && kernel_clock_realtime_ns() >= timer->expiry_ns) {
+            timer->armed = 0;
+            timer->expiry_ns = 0;
+        }
+        event_unlock(t);
+        return -LINUX_ECANCELED;
+    }
     if (!t->record->timer.armed) {
         event_arm(t);
         event_unlock(t);
@@ -369,7 +409,7 @@ static uint32_t timerfd_poll_mask(void *obj) {
     event_arm(t);
     event_lock(t);
     const KernelSharedTimer *timer = &t->record->timer;
-    int ready = timer->armed && timer_now_ns(timer->deadline_clockid) >= timer->expiry_ns;
+    int ready = timer->cancelled || (timer->armed && timer_now_ns(timer->deadline_clockid) >= timer->expiry_ns);
     event_unlock(t);
     return ready ? GUEST_EVENT_IN : 0;
 }
@@ -377,11 +417,15 @@ static uint32_t timerfd_poll_mask(void *obj) {
 static int64_t timerfd_next_deadline_ns(void *obj) {
     KernelEvent *t = obj;
     event_lock(t);
+    if (t->record->timer.cancelled) {
+        event_unlock(t);
+        return kernel_clock_monotonic_ns();
+    }
     if (!t->record->timer.armed) {
         event_unlock(t);
         return -1;
     }
-    int64_t dl = timer_to_monotonic_ns(t->record->timer.deadline_clockid, t->record->timer.expiry_ns);
+    int64_t dl = timer_wait_deadline_ns(t->record->timer.deadline_clockid, t->record->timer.expiry_ns);
     event_unlock(t);
     return dl;
 }
@@ -391,21 +435,24 @@ static int timerfd_describe(void *obj, char *out, size_t cap) {
     return kernel_file_anon_name("timerfd", out, cap);
 }
 
-// Version 0 uses the creation clock for the expiry. Version 1 records a separate deadline clock.
+// Version 0 uses the creation clock for the expiry. Version 1 records a separate deadline clock;
+// version 2 also preserves cancellation eligibility and any unread cancellation.
 // Restore continues the guest monotonic clock (core/task/clock.h).
 static int timerfd_snapshot(void *obj, SnapshotWriter *out) {
     KernelEvent *t = obj;
     event_lock(t);
     const KernelSharedTimer *timer = &t->record->timer;
     int separate_clock = timer->armed && timer->deadline_clockid != timer->creation_clockid;
-    snapshot_put_u32(out, KERNEL_SNAPSHOT_KIND(KERNEL_SNAPSHOT_FILE_TIMERFD,
-                                              separate_clock ? TIMERFD_SNAPSHOT_DEADLINE_CLOCK : 0));
+    unsigned version = timer->cancel_on_set ? TIMERFD_SNAPSHOT_CANCEL_STATE
+        : separate_clock ? TIMERFD_SNAPSHOT_DEADLINE_CLOCK : 0;
+    snapshot_put_u32(out, KERNEL_SNAPSHOT_KIND(KERNEL_SNAPSHOT_FILE_TIMERFD, version));
     snapshot_put_u32(out, (uint32_t)timer->creation_clockid);
     snapshot_put_u8(out, timer->armed);
     snapshot_put_u64(out, (uint64_t)timer->expiry_ns);
     snapshot_put_u64(out, (uint64_t)timer->interval_ns);
     snapshot_put_u32(out, t->record->flags);
-    if (separate_clock) snapshot_put_u8(out, timer->deadline_clockid);
+    if (version >= TIMERFD_SNAPSHOT_DEADLINE_CLOCK) snapshot_put_u8(out, timer->deadline_clockid);
+    if (version >= TIMERFD_SNAPSHOT_CANCEL_STATE) snapshot_put_u8(out, timer->cancelled);
     event_unlock(t);
     return 0;
 }
@@ -447,22 +494,29 @@ static int timerfd_restore(KernelSnapshotRestore *restore, uint32_t version, Sna
     int64_t interval_ns = (int64_t)snapshot_get_u64(in);
     unsigned open_flags = snapshot_get_u32(in);
     int deadline_clockid = version >= TIMERFD_SNAPSHOT_DEADLINE_CLOCK ? snapshot_get_u8(in) : clockid;
+    int cancel_on_set = version >= TIMERFD_SNAPSHOT_CANCEL_STATE;
+    int cancelled = cancel_on_set && snapshot_get_u8(in) != 0;
     if (in->error) return in->error;
     if (deadline_clockid != KERNEL_CLOCK_REALTIME && deadline_clockid != KERNEL_CLOCK_MONOTONIC) return -LINUX_EINVAL;
-    KernelEvent *t = event_new(restore->process ? restore->process->instance : NULL, KERNEL_EVENT_TIMER,
+    Instance *instance = restore->process ? restore->process->instance : NULL;
+    if (cancel_on_set) {
+        if (clockid != KERNEL_CLOCK_REALTIME || deadline_clockid != KERNEL_CLOCK_REALTIME) return -LINUX_EINVAL;
+        if (!instance || !instance->events || !atomic_load(&instance->events->realtime_monitored)) return -LINUX_ENOTSUP;
+    }
+    KernelEvent *t = event_new(instance, KERNEL_EVENT_TIMER,
                                KOPEN_RDWR | (open_flags & KOPEN_NONBLOCK));
     if (!t) return -LINUX_ENOMEM;
-    t->record->timer.creation_clockid = clockid;
-    t->record->timer.deadline_clockid = deadline_clockid;
-    t->record->timer.armed = armed;
-    t->record->timer.expiry_ns = expiry_ns;
-    t->record->timer.interval_ns = interval_ns;
+    event_lock(t);
+    t->record->timer = (KernelSharedTimer){.creation_clockid = clockid, .deadline_clockid = deadline_clockid,
+        .armed = armed, .expiry_ns = expiry_ns, .interval_ns = interval_ns,
+        .cancel_on_set = cancel_on_set, .cancelled = cancelled};
+    event_unlock(t);
     *out = (GuestFdResource){.metadata = t, .kind = GUEST_FILE_KERNEL, .ops = &timerfd_ops};
     return 0;
 }
 
 const KernelSnapshotFileKind kernel_timerfd_snapshot_kind = {
-    KERNEL_SNAPSHOT_FILE_TIMERFD, TIMERFD_SNAPSHOT_DEADLINE_CLOCK, timerfd_restore, NULL,
+    KERNEL_SNAPSHOT_FILE_TIMERFD, TIMERFD_SNAPSHOT_CANCEL_STATE, timerfd_restore, NULL,
 };
 
 int64_t kernel_timerfd_create(GuestFdTable *table, int clockid, unsigned flags) {
@@ -487,7 +541,8 @@ static void timerfd_get_spec(const KernelSharedTimer *timer, KernelTimespec valu
 
 int64_t kernel_timerfd_settime(GuestFdTable *table, int fd, int flags,
                                const KernelTimespec new_val[2], KernelTimespec old_val[2]) {
-    if (flags & ~LINUX_TFD_TIMER_ABSTIME) return -LINUX_EINVAL;
+    const int cancel_flags = LINUX_TFD_TIMER_ABSTIME | LINUX_TFD_TIMER_CANCEL_ON_SET;
+    if (flags & ~cancel_flags) return -LINUX_EINVAL;
     const GuestFdResource *res = guest_fd_get(table, fd);
     if (!res) return -LINUX_EBADF;
     if (res->kind != GUEST_FILE_KERNEL || res->ops != &timerfd_ops) return -LINUX_EINVAL;
@@ -499,7 +554,15 @@ int64_t kernel_timerfd_settime(GuestFdTable *table, int fd, int flags,
     KernelEvent *t = res->metadata;
     event_lock(t);
     KernelSharedTimer *timer = &t->record->timer;
+    int cancel_on_set = timer->creation_clockid == KERNEL_CLOCK_REALTIME && (flags & cancel_flags) == cancel_flags;
+    if (cancel_on_set && (!t->instance || !atomic_load(&t->instance->events->realtime_monitored))) {
+        event_unlock(t);
+        return -LINUX_ENOTSUP;
+    }
     if (old_val) timerfd_get_spec(timer, old_val);
+    int cancelled = cancel_on_set && timer->cancelled && value_ns != 0;
+    timer->cancel_on_set = cancel_on_set;
+    if (!cancel_on_set || value_ns) timer->cancelled = 0;
     timer->armed = value_ns != 0;
     timer->interval_ns = timer->armed ? interval_ns : 0;
     timer->expiry_ns = value_ns;
@@ -511,7 +574,7 @@ int64_t kernel_timerfd_settime(GuestFdTable *table, int fd, int flags,
     }
     event_unlock(t);
     event_notify(t, GUEST_EVENT_IN);
-    return 0;
+    return cancelled ? -LINUX_ECANCELED : 0;
 }
 
 int64_t kernel_timerfd_gettime(GuestFdTable *table, int fd, KernelTimespec cur_val[2]) {
@@ -1363,11 +1426,13 @@ static int shared_watch_ready(SharedEpollScan *scan, KernelSharedEpollWatch *wat
         ready = kernel_shared_fifo_ready(instance, watch->target, &generation_in, &generation_out);
     } else if (target && target->kind == KERNEL_EVENT_COUNTER) {
         ready = guest_event_counter_ready(target->counter);
+    } else if (target && target->kind == KERNEL_EVENT_TIMER && target->timer.cancelled) {
+        ready = GUEST_EVENT_IN;
     } else if (target && target->kind == KERNEL_EVENT_TIMER && target->timer.armed) {
         int64_t expiry = target->timer.expiry_ns;
         if (timer_now_ns(target->timer.deadline_clockid) >= expiry) ready = GUEST_EVENT_IN;
         else if (watch->event.flags & GUEST_EVENT_IN) {
-            int64_t mono = timer_to_monotonic_ns(target->timer.deadline_clockid, expiry);
+            int64_t mono = timer_wait_deadline_ns(target->timer.deadline_clockid, expiry);
             if (*scan->deadline < 0 || mono < *scan->deadline) *scan->deadline = mono;
         }
     } else if (target && target->kind == KERNEL_EVENT_EPOLL && (watch->event.flags & GUEST_EVENT_IN)) {
