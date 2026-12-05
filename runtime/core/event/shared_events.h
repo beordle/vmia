@@ -17,6 +17,7 @@ typedef struct {
     uint8_t cancelled;
     int64_t expiry_ns;
     int64_t interval_ns;
+    uint64_t pending_expirations;
 } KernelSharedTimer;
 
 typedef struct {
