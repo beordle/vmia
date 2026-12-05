@@ -2,8 +2,8 @@
   "linux-native-x86_64": {
     "checks": {
       "loader.static-pie": {
-        "result": "FAIL",
-        "time": 1796397618.0
+        "result": "PASS",
+        "time": 1796483305.812957
       },
       "memory.red-zone-x86-64": {
         "result": "PASS",
@@ -14,12 +14,12 @@
         "time": 1796397618.0
       },
       "loader.vdso": {
-        "result": "FAIL",
-        "time": 1796397618.0
+        "result": "PASS",
+        "time": 1796483305.812957
       },
       "fd.epoll-eventfd": {
-        "result": "FAIL",
-        "time": 1796397618.0
+        "result": "PASS",
+        "time": 1796483305.812957
       },
       "net.tcp-http": {
         "result": "PASS",
@@ -60,13 +60,25 @@
       "devices.serial-pair": {
         "result": "PASS",
         "time": 1796416355.72801
+      },
+      "clock.sleep": {
+        "result": "PASS",
+        "time": 1796482752.117239
+      },
+      "fd.pipe-signal": {
+        "result": "PASS",
+        "time": 1796482752.117239
+      },
+      "memory.mmap-noreplace": {
+        "result": "PASS",
+        "time": 1796482752.117239
       }
     },
     "last_pass": {
-      "time": 1796416355.72801,
-      "finished_at": "2026-12-04T20:32:35+00:00",
-      "commit": "-",
-      "checks": 1
+      "time": 1796483305.812957,
+      "finished_at": "2026-12-05T15:08:25+00:00",
+      "commit": "adc6c60077ce1fa7e9629ac4760e3f289e949ec6",
+      "checks": 3
     }
   },
   "linux-native-aarch64": {
@@ -341,54 +353,86 @@
     "checks": {
       "loader.static-pie": {
         "result": "PASS",
-        "time": 1796436414.429187
+        "time": 1796483478.954311
       },
       "loader.vdso": {
         "result": "PASS",
-        "time": 1796436414.429187
+        "time": 1796483478.954311
       },
       "memory.red-zone-x86-64": {
         "result": "PASS",
-        "time": 1796436414.429187
+        "time": 1796483478.954311
       },
       "rewrite.generated-code": {
         "result": "PASS",
-        "time": 1796436414.429187
+        "time": 1796483478.954311
       },
       "signal.cross-process-thread": {
         "result": "PASS",
-        "time": 1796436414.429187
+        "time": 1796483478.954311
       },
       "wine.eventlog": {
-        "result": "PASS",
-        "time": 1796436773.39632
+        "result": "FAIL",
+        "time": 1796483416.901318
       },
       "fs.directory-cookies": {
         "result": "PASS",
-        "time": 1796436414.429187
+        "time": 1796483478.954311
       },
       "wine.cmd": {
-        "result": "PASS",
-        "time": 1796436414.429187
+        "result": "FAIL",
+        "time": 1796483416.901318
       },
       "fd.pipe-wake": {
         "result": "PASS",
-        "time": 1796436414.429187
+        "time": 1796483478.954311
       },
       "fd.pipe-signal": {
         "result": "PASS",
-        "time": 1796436414.429187
+        "time": 1796483478.954311
       },
       "wine.defaultinstall": {
         "result": "PASS",
-        "time": 1796436414.429187
+        "time": 1796483416.901318
+      },
+      "memory.mmap-noreplace": {
+        "result": "PASS",
+        "time": 1796483478.954311
+      },
+      "rewrite.x86-compat-mutable-code": {
+        "result": "PASS",
+        "time": 1796483478.954311
+      },
+      "thread.x86-compat-atomics": {
+        "result": "PASS",
+        "time": 1796483478.954311
+      },
+      "proc.thread-times": {
+        "result": "PASS",
+        "time": 1796483478.954311
+      },
+      "wine.wow64": {
+        "result": "PASS",
+        "time": 1796483416.901318
+      },
+      "wine.wow64-gui": {
+        "result": "PASS",
+        "time": 1796483416.901318
+      },
+      "wine.wow64-unicode": {
+        "result": "PASS",
+        "time": 1796483416.901318
+      },
+      "clock.sleep": {
+        "result": "PASS",
+        "time": 1796483478.954311
       }
     },
     "last_pass": {
-      "time": 1796436773.39632,
-      "finished_at": "2026-12-05T02:12:53+00:00",
-      "commit": "c5de5631785b9b5fe27594a67052022651d5f6da",
-      "checks": 1
+      "time": 1796483478.954311,
+      "finished_at": "2026-12-05T15:11:18+00:00",
+      "commit": "1e6e5e87ccce335c5e49e7b83d3498c84059182f",
+      "checks": 13
     }
   },
   "windows-crossover": {
