@@ -68,6 +68,78 @@ static int64_t operate(KernelTask *task, const GuestHost *host, GuestOperation o
     return host->operation ? host->operation(task, op, args) : -LINUX_ENOSYS;
 }
 
+// sendmmsg (`writing`) and recvmmsg: sendmsg or recvmsg of each struct mmsghdr in turn, as Linux's
+// __sys_sendmmsg and do_recvmmsg have them, whatever kind of socket the descriptor is.
+static int64_t multiple_messages(KernelTask *task, const GuestHost *host, int writing, const uint64_t args[6]) {
+    enum {
+        MMSGHDR = 64, MSG_LEN = 56,     // struct mmsghdr: a struct msghdr, then msg_len
+        MSG_IOV = 16, MSG_FLAGS = 48,   // in struct msghdr
+        UIO_MAXIOV = 1024, LINUX_MSG_OOB = 1, LINUX_MSG_DONTWAIT = 0x40, LINUX_MSG_WAITFORONE = 0x10000,
+        LINUX_MSG_CMSG_COMPAT = INT32_MIN,
+    };
+    const GuestMemory *memory = task->process->memory;
+    uint64_t vector = args[1];
+    uint32_t count = (uint32_t)args[2] > UIO_MAXIOV ? UIO_MAXIOV : (uint32_t)args[2];
+    uint32_t flags = (uint32_t)args[3];
+    int64_t deadline = 0;
+    if (!writing && args[4]) {
+        int64_t time[2];
+        if (guest_copy_in(memory, args[4], time, sizeof(time))) return -LINUX_EFAULT;
+        if (time[0] < 0 || time[1] < 0 || time[1] >= 1000000000) return -LINUX_EINVAL;
+        int64_t now = kernel_clock_monotonic_ns();
+        deadline = time[0] >= (INT64_MAX - now) / 1000000000 - 1 ? INT64_MAX : now + time[0] * 1000000000 + time[1];
+    }
+    if (flags & LINUX_MSG_CMSG_COMPAT) return -LINUX_EINVAL;
+    if (!count) {
+        // Nothing to send or take, from a descriptor that must still be a socket's.
+        int64_t error = operate(task, host, GUEST_GETSOCKNAME, (const uint64_t[6]){args[0], 0, 0});
+        return error == -LINUX_EBADF || error == -LINUX_ENOTSOCK ? error : 0;
+    }
+    uint32_t done = 0;
+    int64_t result = 0;
+    while (done < count) {
+        uint64_t header = vector + (uint64_t)done * MMSGHDR;
+        uint64_t left = 0;
+        if (writing) { // what a partial send leaves
+            uint64_t iov[2];
+            if (guest_copy_in(memory, header + MSG_IOV, iov, sizeof(iov))) {
+                result = -LINUX_EFAULT;
+                break;
+            }
+            for (uint64_t index = 0; index < iov[1] && index < UIO_MAXIOV; ++index) {
+                uint64_t length;
+                if (guest_copy_in(memory, iov[0] + index * 16 + 8, &length, sizeof(length))) break;
+                left += length;
+            }
+        }
+        const uint64_t call[6] = {args[0], header, writing ? flags : flags & ~(uint32_t)LINUX_MSG_WAITFORONE};
+        result = operate(task, host, writing ? GUEST_SENDMSG : GUEST_RECVMSG, call);
+        if (result < 0) break;
+        uint32_t length = (uint32_t)result;
+        if (guest_copy_out(memory, header + MSG_LEN, &length, sizeof(length))) {
+            result = -LINUX_EFAULT;
+            break;
+        }
+        ++done;
+        if (writing) {
+            if ((uint64_t)result < left) break;
+            continue;
+        }
+        if (flags & LINUX_MSG_WAITFORONE) flags |= LINUX_MSG_DONTWAIT;
+        if (deadline && kernel_clock_monotonic_ns() >= deadline) break;
+        uint32_t received = 0;
+        if (!guest_copy_in(memory, header + MSG_FLAGS, &received, sizeof(received)) && (received & LINUX_MSG_OOB))
+            break;
+    }
+    if (!writing && args[4] && done) { // the time left
+        int64_t left = deadline == INT64_MAX ? INT64_MAX : deadline - kernel_clock_monotonic_ns();
+        if (left < 0) left = 0;
+        int64_t time[2] = {left / 1000000000, left % 1000000000};
+        if (deadline != INT64_MAX && guest_copy_out(memory, args[4], time, sizeof(time))) return -LINUX_EFAULT;
+    }
+    return done ? done : result;
+}
+
 // ioctl: the file's, but for the requests of the test-only operation (GUEST_TEST_IOCTL_*) where
 // the worker enables it.
 static int64_t ioctl_guest(KernelTask *task, const GuestHost *host, const uint64_t args[6]) {
@@ -849,6 +921,8 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 210: return (GuestSyscallResult){.value = operate(task, host, GUEST_SHUTDOWN, args)};
     case 211: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDMSG, args)};
     case 212: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVMSG, args)};
+    case 243: return (GuestSyscallResult){.value = multiple_messages(task, host, 0, args)};
+    case 269: return (GuestSyscallResult){.value = multiple_messages(task, host, 1, args)};
     case 214: return (GuestSyscallResult){.value = operate(task, host, GUEST_BRK, args)};
     case 215: return (GuestSyscallResult){.value = operate(task, host, GUEST_MUNMAP, args)};
     case 216: return (GuestSyscallResult){.value = operate(task, host, GUEST_MREMAP, args)};
@@ -941,6 +1015,8 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 45: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVFROM, args)};
     case 46: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDMSG, args)};
     case 47: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVMSG, args)};
+    case 299: return (GuestSyscallResult){.value = multiple_messages(task, host, 0, args)};
+    case 307: return (GuestSyscallResult){.value = multiple_messages(task, host, 1, args)};
     case 48: return (GuestSyscallResult){.value = operate(task, host, GUEST_SHUTDOWN, args)};
     case 49: return (GuestSyscallResult){.value = operate(task, host, GUEST_BIND, args)};
     case 50: return (GuestSyscallResult){.value = operate(task, host, GUEST_LISTEN, args)};
