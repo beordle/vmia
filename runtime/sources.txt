@@ -83,6 +83,7 @@ core/fs/dcache.c
 core/fd/sys_file.c
 core/fd/serial.c
 core/task/sys_task.c
+core/task/ptrace.c
 core/task/seccomp.c
 core/task/sys_exec.c
 core/task/sys_signal.c
@@ -209,6 +210,7 @@ host/darwin/program_x86_64.c
 host/darwin/memory_x86_64.c
 host/darwin/shadow_x86_64.c
 host/darwin/signal_mailbox.c
+host/darwin/ptrace.c
 host/darwin/unix_message.c
 host/posix/host_file.c
 host/posix/host_events.c

@@ -6,10 +6,11 @@
 // The first process creates the mailbox, and forked workers inherit it. Call membership and
 // signal operations under the process's SIGNAL lock, or before any guest threads have started.
 int darwin_signal_mailbox_init(void);
-int darwin_signal_mailbox_start(KernelTask *leader, int32_t session);
+int darwin_signal_mailbox_start(KernelTask *leader, int32_t session, int32_t group);
 int32_t darwin_signal_mailbox_tid(void);
-int darwin_signal_mailbox_add(KernelTask *task, int32_t session);
+int darwin_signal_mailbox_add(KernelTask *task, int32_t session, int32_t group);
 void darwin_signal_mailbox_remove(int32_t pid, int32_t tid);
+void darwin_signal_mailbox_exit(int32_t pid, int32_t tid, int status);
 void darwin_signal_mailbox_update(KernelTask *task);
 void darwin_signal_mailbox_session(int32_t pid, int32_t session);
 int darwin_signal_mailbox_post(KernelTask *sender, int32_t session, HostSignalTarget kind, int32_t target,
