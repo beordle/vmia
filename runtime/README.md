@@ -201,7 +201,19 @@ Start the instance with `--audio --control vmia-audio` to switch both endpoints 
 .\elfrun.exe control vmia-audio audio-attach
 ```
 
-While detached, the launcher closes both WinMM endpoints, discards playback at its normal rate, and provides timed silence to active microphone streams. Reattaching lets the launcher open the current Windows defaults as the guest needs them. The guest PulseAudio connections stay open across both commands.
+While detached, the launcher closes both WinMM endpoints, discards playback at its normal rate, and provides timed silence to active microphone streams. Reattaching lets the launcher reopen the selected endpoints as the guest needs them. The guest PulseAudio connections stay open across both commands.
+
+Use `audio devices` to list the active Windows playback and capture endpoints, their IDs, and the defaults. Use the ID from the corresponding row to change one direction in a running instance. Pass `default` to return that direction to the system default. A selected endpoint remains selected across virtual detach and attach.
+
+```powershell
+.\elfrun.exe audio devices
+.\elfrun.exe control vmia-audio audio-select output "$speakerId"
+.\elfrun.exe control vmia-audio audio-select input "$microphoneId"
+```
+
+The launcher opens the replacement device before releasing the current one. It keeps the guest's PulseAudio connections open through the switch. If Windows cannot open the requested endpoint, the current route keeps running.
+
+To verify selection under CrossOver, run the audio regression below with `--select-output` and `--select-input` set to two available non-default endpoints. IDs and exact display names are accepted by the test.
 
 Install `pulseaudio` and `pulseaudio-utils` in the x86-64 Alpine rootfs before packing it. Install [the guest PulseAudio configuration](legacy/macos/audio/default.pa) at `/etc/vmia/audio.pa` and [the service script](legacy/macos/audio/service.sh) at `/usr/libexec/vmia-audio-service`. In the guest entry script, give PulseAudio a writable home, create its runtime directory, and start the service before launching the app.
 
@@ -224,6 +236,8 @@ The [audio hotplug regression](../tests/elf-runtime/windows_audio_hotplug.py) us
 python3 tests/elf-runtime/windows_audio_hotplug.py "$windows_worker" "$rootfs_pack" "$busybox_elf" \
   --wine "$crossover_wine" --bottle "$crossover_bottle" --out work/windows-audio-hotplug
 ```
+
+Pass `--select-output` and `--select-input` with non-default endpoint IDs or exact names to exercise switching with the same GStreamer pipeline. The test also checks that an unknown ID is rejected.
 
 ### macOS Qt desktop checkpoints
 

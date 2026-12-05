@@ -1,6 +1,7 @@
 // A Windows worker's control channel (control.h).
 
 #include "control.h"
+#include "audio_devices.h"
 #include "../../core/errno_map.h"
 
 #include <stdint.h>
@@ -92,28 +93,40 @@ static int read_line(HANDLE pipe, char *line, size_t capacity) {
     return 0;
 }
 
-static bool serve_device(Channel *channel, const char *line) {
-    const char *device, *action;
-    int (*change)(bool);
-    if (!strncmp(line, "camera-", 7)) {
-        device = "virtual camera";
-        action = line + 7;
-        change = channel->host->camera;
-    } else if (!strncmp(line, "audio-", 6)) {
-        device = "host audio";
-        action = line + 6;
-        change = channel->host->audio;
-    } else {
-        return false;
-    }
-    bool attach = !strcmp(action, "attach");
-    if (!attach && strcmp(action, "detach")) return false;
-    int error = change(attach);
+static const char select_output[] = "audio-select-output ";
+static const char select_input[] = "audio-select-input ";
+
+static void serve_device_result(Channel *channel, const char *device, int error) {
     char message[80];
     if (error) snprintf(message, sizeof(message), "cannot change %s (errno %d)", device, -error);
     int sent = error ? send_frame(channel->pipe, CONTROL_FAILED, message, strlen(message))
                      : send_frame(channel->pipe, CONTROL_DONE, NULL, 0);
     if (!sent) FlushFileBuffers(channel->pipe);
+}
+
+static bool serve_device(Channel *channel, const char *line) {
+    if (!strncmp(line, select_output, sizeof(select_output) - 1)) {
+        serve_device_result(channel, "output device", channel->host->select_audio(false, line + sizeof(select_output) - 1));
+    } else if (!strncmp(line, select_input, sizeof(select_input) - 1)) {
+        serve_device_result(channel, "input device", channel->host->select_audio(true, line + sizeof(select_input) - 1));
+    } else {
+        const char *device, *action;
+        int (*change)(bool);
+        if (!strncmp(line, "camera-", 7)) {
+            device = "virtual camera";
+            action = line + 7;
+            change = channel->host->camera;
+        } else if (!strncmp(line, "audio-", 6)) {
+            device = "host audio";
+            action = line + 6;
+            change = channel->host->audio;
+        } else {
+            return false;
+        }
+        bool attach = !strcmp(action, "attach");
+        if (!attach && strcmp(action, "detach")) return false;
+        serve_device_result(channel, device, change(attach));
+    }
     return true;
 }
 
@@ -178,18 +191,9 @@ static HANDLE connect_pipe(const wchar_t *path) {
     return INVALID_HANDLE_VALUE;
 }
 
-int windows_control_command(const wchar_t *name, const wchar_t *command, const wchar_t *file) {
+static int send_command(const wchar_t *name, const char *line, const wchar_t *file) {
     wchar_t path[256], partial[MAX_PATH + 16];
     if (!pipe_path(name, path, sizeof(path) / sizeof(*path))) return client_failed("invalid pipe name", ERROR_INVALID_NAME);
-    const char *line;
-    if (file && !wcscmp(command, L"snapshot")) line = "snapshot\n";
-    else if (file && !wcscmp(command, L"snapshot-exit")) line = "snapshot-exit\n";
-    else if (!file && !wcscmp(command, L"camera-attach")) line = "camera-attach\n";
-    else if (!file && !wcscmp(command, L"camera-detach")) line = "camera-detach\n";
-    else if (!file && !wcscmp(command, L"audio-attach")) line = "audio-attach\n";
-    else if (!file && !wcscmp(command, L"audio-detach")) line = "audio-detach\n";
-    else return client_failed("expected a snapshot, camera or audio command",
-                              ERROR_INVALID_PARAMETER);
     if (file) {
         int length = _snwprintf(partial, sizeof(partial) / sizeof(*partial), L"%ls.partial", file);
         if (length < 0 || (size_t)length >= sizeof(partial) / sizeof(*partial))
@@ -256,4 +260,31 @@ int windows_control_command(const wchar_t *name, const wchar_t *command, const w
         status = client_failed("cannot rename the snapshot", GetLastError());
     if (status) DeleteFileW(partial);
     return status;
+}
+
+int windows_control_command(const wchar_t *name, const wchar_t *command, const wchar_t *file) {
+    const char *line;
+    if (file && !wcscmp(command, L"snapshot")) line = "snapshot\n";
+    else if (file && !wcscmp(command, L"snapshot-exit")) line = "snapshot-exit\n";
+    else if (!file && !wcscmp(command, L"camera-attach")) line = "camera-attach\n";
+    else if (!file && !wcscmp(command, L"camera-detach")) line = "camera-detach\n";
+    else if (!file && !wcscmp(command, L"audio-attach")) line = "audio-attach\n";
+    else if (!file && !wcscmp(command, L"audio-detach")) line = "audio-detach\n";
+    else return client_failed("expected a snapshot, camera or audio command", ERROR_INVALID_PARAMETER);
+    return send_command(name, line, file);
+}
+
+int windows_control_select_audio(const wchar_t *name, const wchar_t *direction, const wchar_t *id) {
+    const char *prefix;
+    if (!wcscmp(direction, L"input")) prefix = select_input;
+    else if (!wcscmp(direction, L"output")) prefix = select_output;
+    else return client_failed("expected audio direction input or output", ERROR_INVALID_PARAMETER);
+    char endpoint[WINDOWS_AUDIO_DEVICE_ID], line[LINE_BYTES];
+    if (!*id || wcschr(id, L'\r') || wcschr(id, L'\n') ||
+        !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, id, -1, endpoint, sizeof(endpoint), NULL, NULL))
+        return client_failed("invalid audio device ID", ERROR_INVALID_PARAMETER);
+    int length = snprintf(line, sizeof(line), "%s%s\n", prefix, endpoint);
+    if (length < 0 || (size_t)length >= sizeof(line))
+        return client_failed("audio device ID is too long", ERROR_BUFFER_OVERFLOW);
+    return send_command(name, line, NULL);
 }

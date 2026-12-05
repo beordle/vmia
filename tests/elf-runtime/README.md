@@ -38,6 +38,8 @@ python3 tests/elf-runtime/baseline.py work/platform-results \
 
 Windows x64 的 CrossOver `devices.audio-hotplug` 用同一个 Alpine GStreamer 进程同时播录。宿主执行 `audio-detach` 后，WinMM 录放字节计数保持不变，播放数据被丢弃，录音持续收到静音。执行 `audio-attach` 后，WinMM 两路计数继续增长，录音再次收到非静音数据，GStreamer PID 和两条 PulseAudio 流的 ID 保持一致。测试入口见 [Windows 音频虚拟拔插](../../runtime/README.md#host-audio-on-windows-x86-64)。
 
+`devices.audio-device-switch` 在同一路径上列出可用的 Windows 端点，用端点 ID 分别把 GStreamer 的输出切到非默认扬声器、输入切到非默认麦克风。用例检查错误 ID 被拒绝，切换后 WinMM 录放计数继续增长，录音收到新的非静音数据，进程和 PulseAudio 流 ID 保持一致。
+
 `devices.camera-hotplug-audio-duplex` 在同一个使用共享 Darwin worker 的签名 `VMIA.app` 实例里，保持 GStreamer 播放和录制 Mac 内建麦克风，同时从宿主虚拟拔插摄像头。实测检查 eudev 事件、新 V4L2 帧和旧描述符失效，并核对 GStreamer 进程及两条 PulseAudio 流 ID 保持不变。两路 Core Audio 的帧计数在每一步都继续增加，重插后采集到了新的非静音数据。启动直接使用包内 worker 和 rootfs。
 
 Windows x64 的 CrossOver 栏记录共享 Windows worker 的验证。`devices.audio-duplex` 使用 Alpine 原版 `paplay` 和 `parec`，核对 WinMM 完成播放和 guest 实际收到的非静音麦克风数据。`devices.camera-hotplug-pcm-duplex` 使用同一 Linux 进程里的 V4L2 和 PCM 探针，验证拔插时录放继续、guest 收到内核设备事件，重插后新描述符出帧且旧描述符保持失效。`devices.camera-hotplug-audio-duplex` 使用同一实例里的 Alpine GStreamer PulseAudio 播录管线和 V4L2 探针。摄像头拔插前、拔掉后和重插后都收到新的非静音录音，GStreamer 的 PID 保持一致。测试使用无 GUI 的 CrossOver worker，launcher 和 worker 都从原 EXE 路径运行，Alpine rootfs 直接从独立 pack 映射。回归命令见 [Windows 音频说明](../../runtime/README.md#host-audio-on-windows-x86-64)。
