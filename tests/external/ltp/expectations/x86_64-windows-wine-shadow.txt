@@ -253,6 +253,7 @@ fail  posix_fadvise03  -- baseline 2026-12-04: TBROK: open(cat,N,N) failed: ENOE
 fail  posix_fadvise03_64  -- baseline 2026-12-04: TBROK: open(cat,N,N) failed: ENOENT (N)
 fail  posix_fadvise04  -- baseline 2026-12-04: TFAIL: unexpected return value - N : ENOSYS - expected N
 fail  posix_fadvise04_64  -- baseline 2026-12-04: TFAIL: unexpected return value - N : ENOSYS - expected N
+flaky  ppoll01  -- times out in about 1 run in 5 while other cases run beside it (10 of 10 pass alone): every subtest reports TPASS, then the process does not end (probably the asynchronous thread stop at exit that exit_group01 shows)
 fail  prctl01  -- baseline 2026-12-04: TFAIL: prctl(PR_GET_PDEATHSIG) failed: EINVAL (N)
 fail  prctl02  -- baseline 2026-12-04: TFAIL: prctl() succeeded unexpectedly
 fail  prctl08  -- baseline 2026-12-04: TFAIL: Min prctl(PR_GET_TIMERSLACK) expected N got N
