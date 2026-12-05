@@ -246,6 +246,45 @@ if finderActions.contains(action) {
         checkHit(p, in: guest)
         click(p)
         restoreFrom = p
+    case "wine-difficulty":
+        guard args.count == 6, let row = Double(args[4]), (0...1).contains(row),
+              let width = Int(args[5]), [160, 272, 496].contains(width)
+        else { fail("Expected a WineMine menu row and window width") }
+        let game = CGPoint(x: guest.rect.minX + 15, y: guest.rect.minY + 37)
+        checkHit(game, in: guest)
+        click(game)
+        restoreFrom = game
+        var menu: Window?
+        let menuDeadline = Date().addingTimeInterval(3)
+        repeat {
+            menu = windows().first {
+                $0.pid == pid && $0.id != guest.id && $0.rect.height > 100 && $0.rect.width > 100
+            }
+            if menu == nil { pause(0.03) }
+        } while menu == nil && Date() < menuDeadline
+        guard let menu else { fail("WineMine Game menu did not appear") }
+        guard menu.rect.minY >= game.y && menu.rect.minY <= game.y + 12,
+              menu.rect.minX >= guest.rect.minX && menu.rect.minX <= game.x + 4
+        else { fail("WineMine Game menu detached from its trigger: \(menu.rect), expected near \(game)") }
+        let item = menu.point(0.45, row)
+        checkHit(item, in: menu)
+        click(item)
+        restoreFrom = item
+        let height = width == 160 ? 233 : 345
+        let resizeDeadline = Date().addingTimeInterval(3)
+        var resized = false
+        repeat {
+            let current = lookup(pid, prefix)
+            if Int(current.rect.width) == width && Int(current.rect.height) == height &&
+                !windows().contains(where: { $0.id == menu.id }) {
+                print("Game menu anchored at (\(Int(menu.rect.minX - guest.rect.minX)), " +
+                      "\(Int(menu.rect.minY - guest.rect.minY))) and WineMine resized to \(width)×\(height)")
+                resized = true
+                break
+            }
+            pause(0.05)
+        } while Date() < resizeDeadline
+        guard resized else { fail("WineMine did not resize to \(width)×\(height) after clicking the Game menu") }
     case "paste": key(9, .maskCommand)
     case "close": key(12, .maskCommand)
     case "cancel-save": key(8, .maskCommand)

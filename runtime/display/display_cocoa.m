@@ -249,12 +249,15 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
 }
 
 // Borderless CSD windows (like Chromium) still need key/main focus on macOS.
-@interface VmiaWindow : NSWindow
+@interface VmiaWindow : NSWindow {
+@public
+    BOOL _isPopup;
+}
 @end
 
 @implementation VmiaWindow
-- (BOOL)canBecomeKeyWindow { return YES; }
-- (BOOL)canBecomeMainWindow { return YES; }
+- (BOOL)canBecomeKeyWindow { return !_isPopup; }
+- (BOOL)canBecomeMainWindow { return !_isPopup; }
 @end
 
 @interface VmiaSurfaceView : NSView <NSTextInputClient> {
@@ -286,6 +289,10 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
 
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    VmiaWindow *win = (VmiaWindow *)self.window;
+    return (win && win->_isPopup) || [super acceptsFirstMouse:event];
+}
 
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
@@ -329,7 +336,7 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
 - (void)mouseDown:(NSEvent *)e {
     _lastMouseDown = e;
     if (_display) sync_pasteboard_from_host_main(_display, 0);
-    [self.window makeFirstResponder:self];
+    if (self.window.isKeyWindow) [self.window makeFirstResponder:self];
     [self sendButton:DISPLAY_BTN_LEFT pressed:1 event:e];
 }
 - (void)mouseUp:(NSEvent *)e        { [self sendButton:DISPLAY_BTN_LEFT   pressed:0 event:e]; }
@@ -558,13 +565,13 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
 // ============================================================================
 
 static int hal_win_create(void *ctx, uint32_t win_id, int32_t width, int32_t height,
-                          const char *title, int borderless) {
+                          const char *title, int borderless, HostPopupPlacement popup) {
     CocoaDisplay *d = ctx;
     if (!d) return -1;
     char *title_copy = strdup(title ? title : "VMIA");
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
-            NSWindowStyleMask style = borderless
+            NSWindowStyleMask style = popup.parent_id ? NSWindowStyleMaskBorderless : borderless
                 ? (NSWindowStyleMaskBorderless | NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable)
                 : (NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                    NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable);
@@ -573,6 +580,7 @@ static int hal_win_create(void *ctx, uint32_t win_id, int32_t width, int32_t hei
                                                             styleMask:style
                                                               backing:NSBackingStoreBuffered
                                                                 defer:NO];
+            win->_isPopup = popup.parent_id != 0;
             win.title = [NSString stringWithUTF8String:title_copy ? title_copy : "VMIA"];
             win.releasedWhenClosed = NO;
             if (borderless) {
@@ -597,10 +605,21 @@ static int hal_win_create(void *ctx, uint32_t win_id, int32_t width, int32_t hei
             win.delegate = ctrl;
 
             d->windows[@(win_id)] = ctrl;
-            [win center];
-            [win makeKeyAndOrderFront:nil];
-            [win makeFirstResponder:view];
-            [NSApp activateIgnoringOtherApps:YES];
+            if (popup.parent_id) {
+                VmiaWindowController *parent = d->windows[@(popup.parent_id)];
+                if (parent) {
+                    NSRect content = [parent->_window contentRectForFrameRect:parent->_window.frame];
+                    [win setFrameTopLeftPoint:NSMakePoint(NSMinX(content) + popup.x,
+                                                         NSMaxY(content) - popup.y)];
+                    [parent->_window addChildWindow:win ordered:NSWindowAbove];
+                    [win orderFront:nil];
+                }
+            } else {
+                [win center];
+                [win makeKeyAndOrderFront:nil];
+                [win makeFirstResponder:view];
+                [NSApp activateIgnoringOtherApps:YES];
+            }
         }
         free(title_copy);
     });
@@ -625,6 +644,7 @@ static void hal_win_destroy(void *ctx, uint32_t win_id) {
                 ctrl->_display = NULL;
                 ctrl->_view->_display = NULL;
                 ctrl->_window.delegate = nil;
+                [ctrl->_window.parentWindow removeChildWindow:ctrl->_window];
                 [ctrl->_window close];
                 [d->windows removeObjectForKey:@(win_id)];
             }

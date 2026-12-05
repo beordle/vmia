@@ -190,6 +190,12 @@ typedef struct {
 } WlRect;
 
 typedef struct {
+    WlRect size;
+    WlRect anchor_rect;
+    uint32_t anchor, gravity;
+} WlPositioner;
+
+typedef struct {
     uint32_t obj_id;
     uint32_t win_id;      // non-zero once host window is created
     int has_window;
@@ -206,6 +212,8 @@ typedef struct {
     uint32_t xdg_surface_id;
     uint32_t xdg_toplevel_id;
     uint32_t xdg_popup_id;
+    uint32_t popup_parent_id;
+    WlRect popup_rect;
     uint32_t pending_buffer_id;
     int has_pending_buffer;
     uint32_t pending_frame_cb;
@@ -218,7 +226,10 @@ typedef struct {
     int32_t height;
     int32_t frame_width;
     int32_t frame_height;
+    int title_set;
+    int wine_app;
     char title[256];
+    char app_id[256];
 } WlSurface;
 
 typedef struct {
@@ -278,6 +289,10 @@ struct WlClient {
     size_t output_count;
     uint32_t pointer_focus_surface;
     double pointer_x, pointer_y;
+    struct {
+        uint32_t surface_id, win_id, time_ms;
+        double x, y;
+    } popup_press;
     uint32_t keyboard_focus_surface;
 };
 
@@ -309,6 +324,7 @@ struct WaylandCompositor {
     int listen_fd;
     int wake_pipe[2];
     int stop;
+    int legacy_wine_popups;
     HostDisplayHal hal;
     WlClient *clients[WL_MAX_CLIENTS];
     uint32_t next_win_id;
@@ -555,7 +571,7 @@ static void obj_destroy_data(WlClient *c, WlObject *o) {
                 c->data_device_ids[i] = c->data_device_ids[--c->data_device_count];
                 break;
             }
-    } else if (o->kind == OBJ_DATA_SOURCE) {
+    } else if (o->kind == OBJ_DATA_SOURCE || o->kind == OBJ_XDG_POSITIONER) {
         free(o->data);
     }
     o->data = NULL;
@@ -658,10 +674,10 @@ static void send_xdg_configure(WlClient *c, WlSurface *s, int32_t width, int32_t
     } else if (s->xdg_popup_id) {
         WlMsg m;
         msg_begin(&m, s->xdg_popup_id, 0); // xdg_popup.configure
-        msg_i32(&m, 0);
-        msg_i32(&m, 0);
-        msg_i32(&m, width > 0 ? width : 200);
-        msg_i32(&m, height > 0 ? height : 200);
+        msg_i32(&m, s->popup_rect.x);
+        msg_i32(&m, s->popup_rect.y);
+        msg_i32(&m, s->popup_rect.width);
+        msg_i32(&m, s->popup_rect.height);
         client_send(c, &m);
     }
     if (s->xdg_surface_id) {
@@ -738,6 +754,50 @@ static int surface_buffer_region(const WlSurface *s, const WlBuffer *buf,
     return 1;
 }
 
+static int popup_axis_position(int32_t origin, int32_t span, int32_t size, int32_t offset,
+                               int anchor, int gravity, int32_t *position) {
+    int64_t point = (int64_t)origin + offset + (anchor + 1) * (int64_t)span / 2;
+    point -= (1 - gravity) * (int64_t)size / 2;
+    if (point < INT32_MIN || point > INT32_MAX) return 0;
+    *position = (int32_t)point;
+    return 1;
+}
+
+static int position_popup(const WlPositioner *pos, WlRect *rect) {
+    // xdg_positioner anchor and gravity use the same nine directions.
+    static const int8_t dx[] = {0, 0, 0, -1, 1, -1, -1, 1, 1};
+    static const int8_t dy[] = {0, -1, 1, 0, 0, -1, 1, -1, 1};
+    *rect = pos->size;
+    return rect->width > 0 && rect->height > 0 &&
+           pos->anchor_rect.width > 0 && pos->anchor_rect.height > 0 &&
+           pos->anchor < sizeof(dx) && pos->gravity < sizeof(dx) &&
+           popup_axis_position(pos->anchor_rect.x, pos->anchor_rect.width, rect->width, rect->x,
+                               dx[pos->anchor], dx[pos->gravity], &rect->x) &&
+           popup_axis_position(pos->anchor_rect.y, pos->anchor_rect.height, rect->height, rect->y,
+                               dy[pos->anchor], dy[pos->gravity], &rect->y);
+}
+
+static HostPopupPlacement legacy_wine_popup(WlClient *c, const WlSurface *s,
+                                             int32_t width, int32_t height) {
+    if (!c->comp->legacy_wine_popups || !s->xdg_toplevel_id || !s->wine_app ||
+        !s->title_set || s->title[0] || !c->popup_press.surface_id ||
+        (uint32_t)(now_ms() - c->popup_press.time_ms) > 750u)
+        return (HostPopupPlacement){0};
+
+    WlObject *po = obj_find(c, c->popup_press.surface_id);
+    WlSurface *parent = (po && po->kind == OBJ_SURFACE) ? po->data : NULL;
+    if (!parent || !parent->has_window || parent->win_id != c->popup_press.win_id ||
+        !parent->title[0] || strcmp(parent->app_id, s->app_id) ||
+        width >= parent->width || height >= parent->height)
+        return (HostPopupPlacement){0};
+
+    // Old Wine sends these menus as toplevels and supplies no anchor coordinates.
+    int32_t x = (int32_t)fmin(fmax(c->popup_press.x, 0), parent->width - width);
+    int32_t y = (int32_t)fmin(fmax(c->popup_press.y, 0), parent->height - 1) + 4;
+    c->popup_press.surface_id = 0;
+    return (HostPopupPlacement){parent->win_id, x, y};
+}
+
 static void surface_commit(WlClient *c, WlSurface *s) {
     if (wl_debug_enabled()) {
         fprintf(stderr, "[wl] surface_commit surf=%u xdg=%d conf=%d has_buf=%d sub=%d parent=%u title='%s'\n",
@@ -765,6 +825,13 @@ static void surface_commit(WlClient *c, WlSurface *s) {
             WlBuffer *buf = bo->data;
             WlShmPool *pool = buf->pool;
             WlSurface *target = s->is_subsurface ? surface_root(c, s) : s;
+            HostPopupPlacement popup = {0};
+            if (target && target->is_popup) {
+                WlObject *po = obj_find(c, target->popup_parent_id);
+                WlSurface *parent = (po && po->kind == OBJ_SURFACE) ? po->data : NULL;
+                if (parent && parent->has_window)
+                    popup = (HostPopupPlacement){parent->win_id, target->popup_rect.x, target->popup_rect.y};
+            }
             if (wl_debug_enabled()) {
                 fprintf(stderr, "[wl] commit surf=%u (sub=%d target=%u csd=%d scale=%d) buf=%u %dx%d stride=%d fmt=%u\n",
                         s->obj_id, s->is_subsurface, target ? target->obj_id : 0, target ? target->is_csd : 0,
@@ -774,6 +841,7 @@ static void surface_commit(WlClient *c, WlSurface *s) {
             WlRect region;
             // A client may commit a cursor buffer before assigning its cursor role.
             if (target && (target->xdg_toplevel_id || target->xdg_popup_id) &&
+                (!target->is_popup || popup.parent_id) &&
                 !s->is_cursor && !target->is_cursor && pool && pool->mapped && pool->mapped != MAP_FAILED &&
                 buf->width > 0 && buf->height > 0 && buf->stride >= (int64_t)buf->width * 4 &&
                 buf->offset >= 0 && (size_t)buf->offset <= pool->size &&
@@ -788,13 +856,16 @@ static void surface_commit(WlClient *c, WlSurface *s) {
                     if (derived >= 1) scale = derived;
                 }
                 if (!target->has_window) {
+                    if (target == s && !popup.parent_id)
+                        popup = legacy_wine_popup(c, s, logical_w, logical_h);
                     target->win_id = ++c->comp->next_win_id;
                     target->width = logical_w;
                     target->height = logical_h;
                     const char *title = target->title[0] ? target->title : "VMIA";
-                    int borderless = (target->is_popup || target->is_csd) ? 1 : 0;
+                    int borderless = popup.parent_id || target->is_csd;
                     if (c->comp->hal.win_create &&
-                        c->comp->hal.win_create(c->comp->hal.ctx, target->win_id, logical_w, logical_h, title, borderless) == 0) {
+                        c->comp->hal.win_create(c->comp->hal.ctx, target->win_id, logical_w, logical_h,
+                                                title, borderless, popup) == 0) {
                         target->has_window = 1;
                     }
                 }
@@ -1093,7 +1164,10 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
             obj_remove(c, obj_id, 1);
         } else if (opcode == 1) { // create_positioner
             uint32_t pid;
-            if (rd_u32(&r, &pid) == 0) obj_add(c, pid, OBJ_XDG_POSITIONER, o->version, NULL);
+            if (rd_u32(&r, &pid) == 0 && !obj_find(c, pid)) {
+                WlPositioner *pos = calloc(1, sizeof(*pos));
+                if (pos && !obj_add(c, pid, OBJ_XDG_POSITIONER, o->version, pos)) free(pos);
+            }
         } else if (opcode == 2) { // get_xdg_surface(new_id, surface)
             uint32_t xid, sid;
             if (rd_u32(&r, &xid) == 0 && rd_u32(&r, &sid) == 0) {
@@ -1104,14 +1178,34 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                     WlSurface *s = so->data;
                     s->is_xdg = 1;
                     s->xdg_surface_id = xid;
+                    s->xdg_configured = 0;
                 }
             }
         }
         break;
 
-    case OBJ_XDG_POSITIONER:
-        if (opcode == 0) obj_remove(c, obj_id, 1);
+    case OBJ_XDG_POSITIONER: {
+        WlPositioner *pos = o->data;
+        if (opcode == 0) {
+            obj_remove(c, obj_id, 1);
+        } else if (opcode == 1) { // set_size
+            rd_i32(&r, &pos->size.width);
+            rd_i32(&r, &pos->size.height);
+        } else if (opcode == 2) { // set_anchor_rect
+            rd_i32(&r, &pos->anchor_rect.x);
+            rd_i32(&r, &pos->anchor_rect.y);
+            rd_i32(&r, &pos->anchor_rect.width);
+            rd_i32(&r, &pos->anchor_rect.height);
+        } else if (opcode == 3) { // set_anchor
+            rd_u32(&r, &pos->anchor);
+        } else if (opcode == 4) { // set_gravity
+            rd_u32(&r, &pos->gravity);
+        } else if (opcode == 6) { // set_offset
+            rd_i32(&r, &pos->size.x);
+            rd_i32(&r, &pos->size.y);
+        }
         break;
+    }
 
     case OBJ_XDG_SURFACE: {
         uint32_t sid = o->aux_id;
@@ -1125,14 +1219,28 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
             if (rd_u32(&r, &tid) == 0) {
                 WlObject *to = obj_add(c, tid, OBJ_XDG_TOPLEVEL, o->version, NULL);
                 if (to) to->aux_id = sid;
-                if (s) s->xdg_toplevel_id = tid;
+                if (s) {
+                    s->xdg_toplevel_id = tid;
+                    s->title_set = 0;
+                    s->wine_app = 0;
+                    s->app_id[0] = '\0';
+                }
             }
         } else if (opcode == 2) { // get_popup(new_id, parent, positioner)
             uint32_t pid, parent, pos;
-            if (rd_u32(&r, &pid) == 0 && rd_u32(&r, &parent) == 0 && rd_u32(&r, &pos) == 0) {
+            if (s && rd_u32(&r, &pid) == 0 && rd_u32(&r, &parent) == 0 && rd_u32(&r, &pos) == 0) {
+                WlObject *parent_xdg = obj_find(c, parent);
+                WlObject *positioner = obj_find(c, pos);
+                if (!parent_xdg || parent_xdg->kind != OBJ_XDG_SURFACE || parent == obj_id ||
+                    !positioner || positioner->kind != OBJ_XDG_POSITIONER ||
+                    !position_popup(positioner->data, &s->popup_rect)) break;
                 WlObject *po = obj_add(c, pid, OBJ_XDG_POPUP, o->version, NULL);
-                if (po) po->aux_id = sid;
-                if (s) { s->xdg_popup_id = pid; s->is_popup = 1; }
+                if (po) {
+                    po->aux_id = sid;
+                    s->xdg_popup_id = pid;
+                    s->popup_parent_id = parent_xdg->aux_id;
+                    s->is_popup = 1;
+                }
             }
         } else if (opcode == 3) { // set_window_geometry(x, y, w, h)
             int32_t gx, gy, gw, gh;
@@ -1161,15 +1269,16 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
             char title[256];
             if (rd_str(&r, title, sizeof(title)) == 0 && s) {
                 snprintf(s->title, sizeof(s->title), "%s", title);
+                s->title_set = 1;
                 if (s->has_window && c->comp->hal.win_set_title)
                     c->comp->hal.win_set_title(c->comp->hal.ctx, s->win_id, s->title);
             }
         } else if (opcode == 3) { // set_app_id(string)
-            char app_id[256];
-            if (s && rd_str(&r, app_id, sizeof(app_id)) == 0) {
-                size_t length = strlen(app_id);
+            if (s && rd_str(&r, s->app_id, sizeof(s->app_id)) == 0) {
+                size_t length = strlen(s->app_id);
                 // Wine's Wayland driver uses the executable name and paints Win32 chrome.
-                if (length > 4 && strcasecmp(app_id + length - 4, ".exe") == 0) s->is_csd = 1;
+                s->wine_app = length > 4 && strcasecmp(s->app_id + length - 4, ".exe") == 0;
+                if (s->wine_app) s->is_csd = 1;
             }
         } else if (opcode == 5) { // move(seat, serial)
             if (s && s->has_window && c->comp->hal.win_begin_move)
@@ -1204,6 +1313,8 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
         if (opcode == 0) {
             if (s) {
                 s->xdg_popup_id = 0;
+                s->popup_parent_id = 0;
+                s->is_popup = 0;
                 if (s->has_window && c->comp->hal.win_destroy) {
                     c->comp->hal.win_destroy(c->comp->hal.ctx, s->win_id);
                     s->has_window = 0;
@@ -1760,6 +1871,14 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
         break;
 
     case EV_POINTER_BUTTON:
+        if (comp->legacy_wine_popups && ev->u2 && c->pointer_focus_surface == s->obj_id &&
+            (ev->u1 == DISPLAY_BTN_LEFT || ev->u1 == DISPLAY_BTN_RIGHT)) {
+            c->popup_press.surface_id = s->obj_id;
+            c->popup_press.win_id = s->win_id;
+            c->popup_press.time_ms = now_ms();
+            c->popup_press.x = c->pointer_x;
+            c->popup_press.y = c->pointer_y;
+        }
         for (size_t i = 0; i < c->pointer_count; ++i) {
             uint32_t pid = c->pointer_ids[i];
             WlMsg m;
@@ -1787,6 +1906,7 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
         break;
 
     case EV_FOCUS:
+        if (!ev->u1 && c->popup_press.win_id == s->win_id) c->popup_press.surface_id = 0;
         for (size_t i = 0; i < c->keyboard_count; ++i) {
             uint32_t kid = c->keyboard_ids[i];
             if (ev->u1) {
@@ -2055,6 +2175,8 @@ WaylandCompositor *wayland_compositor_create(const char *socket_path, const Host
     comp->keymap_fd = -1;
     comp->clip_read.fd = -1;
     comp->hal = *hal;
+    const char *legacy_popups = getenv("VMIA_WINE_LEGACY_POPUPS");
+    comp->legacy_wine_popups = legacy_popups && !strcmp(legacy_popups, "1");
     snprintf(comp->socket_path, sizeof(comp->socket_path), "%s", socket_path);
     pthread_mutex_init(&comp->ev_lock, NULL);
 

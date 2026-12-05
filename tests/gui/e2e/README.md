@@ -11,6 +11,14 @@ sh tests/gui/e2e/wayland_cli.sh "$PWD/vmia" linux/arm64 alpine
 
 These checks cover the guest Wayland socket round trip, Wine window titles, viewport crops, size changes, and cursor-only buffers. The Cocoa check verifies that XRGB pixels are opaque and ARGB alpha is preserved.
 
+The WineMine desktop check takes a home directory with an existing Wayland-enabled Wine 9.17 prefix under `.wine`. It uses a disposable copy of that home directory. With the macOS desktop permissions below and the mouse idle, run:
+
+```sh
+sh tests/gui/e2e/wine_menu.sh ./vmia alpine-x64 "$wine_home"
+```
+
+The check clicks `Game`, verifies the popup is next to the trigger, and selects Expert, Intermediate, then Beginner. It verifies that the popup closes and that the Cocoa window reports the expected size after each selection.
+
 ## Desktop app
 
 Run from the repository root on an Apple Silicon Mac with a logged-in desktop session. The test driver uses macOS Accessibility to locate test windows and posts native mouse and keyboard events. Leave the input devices idle while the tests run. Use two connected displays for the cross-display test. Enable Accessibility and event posting for the process running the driver, and allow access to window names through macOS screen recording permissions if the windows cannot be located.
