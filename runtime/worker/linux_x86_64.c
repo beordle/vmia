@@ -213,10 +213,10 @@ static _Noreturn void fail(const char *message) {
     _exit(EXIT_WORKER_FAILURE);
 }
 
-// The process's locks are core's, in coarse mode (core/event/kernel_lock.h): the process lock
-// (KernelLocks.big) is held while a system call runs, at a safe point and while a thread ends,
-// and dropped while it blocks in the host (kernel_block_hooks, kernel_block_begin). The address
-// space's lock (KernelLocks.mm) is host/linux/memory.h's.
+// The process's locks are core's, in fine mode as the Windows x64 worker's (core/event/kernel_lock.h):
+// each system call takes those of its class, a safe point and the end of a thread theirs, and a
+// call lets go of them while it blocks in the host (kernel_block_hooks, kernel_block_begin). The
+// address space's lock (KernelLocks.mm) is what host/linux/memory.h's changes are made under.
 
 // Guest sockets are host sockets (core/net/socket.h); those on the guest's own addresses are the
 // instance's loopback network (core/net/loopback.h). AF_UNIX sockets are the instance's own, in
@@ -989,7 +989,10 @@ static __attribute__((noinline)) _Noreturn void run_on_dispatch_stack(WorkerThre
         longjmp(thread->exit, 1);
     }
     if (program) worker.engine->enter(&thread->guest, program);
-    kernel_lock_acquire(&thread->task, KSYS_LOCK_ALL); // the creator's clone call is done
+    // The creator's clone call is done once its KSYS_LOCK_ALL is let go, which KSYS_LOCK_SIGNAL (`mm` and `signals`) waits for.
+    // Not ALL itself: a writer waiting for `mm` would hold back the creator's next call (a
+    // reader) and cost the pair a context switch for each thread made.
+    kernel_lock_acquire(&thread->task, KSYS_LOCK_SIGNAL);
     kernel_lock_release(&thread->task);
     worker.engine->resume(&thread->guest);
     abort(); // enter and resume do not return
@@ -1500,7 +1503,7 @@ int main(int argc, char **argv) {
     if (page_error) fail(page_error);
     worker.process = (KernelProcess){
         .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .host = &linux_host_system, .memory = &worker.space.memory};
-    kernel_locks_init(&worker.process.locks, KERNEL_LOCKS_COARSE);
+    kernel_locks_init(&worker.process.locks, KERNEL_LOCKS_FINE);
     linux_memory_init(&worker.space, guest_abi_x86_64.page_size, GUEST_BASE, MM_ARENA_END,
                       &worker.process.locks.mm);
     open_instance();

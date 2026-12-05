@@ -2,6 +2,7 @@
 #define ELF_RUNTIME_CORE_NET_SOCKET_STATE_H
 
 #include "core/net/identity.h"
+#include "core/net/sockopt.h"
 #include "core/instance/instance_limits.h"
 #include "core/event/wake.h"
 
@@ -38,6 +39,7 @@ typedef struct {
     int listening, connecting, connected_stream;
     int reuseport, sndbuf, rcvbuf, v6only;
     int passcred, reported_error;
+    KernelInetOptions options; // core/net/sockopt.h; of a local socket only the timeouts
     int32_t association_owner; // process performing UDP ASSOCIATE while the lock is dropped
     _Atomic uint32_t association_ready;
     uint8_t pin_attempted, data_pinned;

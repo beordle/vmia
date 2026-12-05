@@ -1108,6 +1108,7 @@ const KernelFileOps host_file_ops = {
 #ifdef __linux__
     .reopen = reopen_pipe,
 #endif
+    .concurrent = 1,
     .scope = KSCOPE_DESCRIPTION,
     .waits = 1,
     .snapshot = file_snapshot,

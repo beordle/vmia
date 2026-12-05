@@ -330,6 +330,7 @@ static int sysfs_snapshot(void *fs, KernelFsSnapshot *out) {
 }
 
 const KernelFsOps kernel_sysfs_ops = {
+    .concurrent = 1,
     .open = sysfs_open,
     .stat = sysfs_stat,
     .statfs = sysfs_statfs,
@@ -422,6 +423,7 @@ static int etc_stat(void *fs, KernelFsNode dir, const char *path, int nofollow, 
 }
 
 const KernelFsOps kernel_etc_defaults_ops = {
+    .concurrent = 1,
     .open = etc_open,
     .stat = etc_stat,
     .describe = kernel_generated_describe,

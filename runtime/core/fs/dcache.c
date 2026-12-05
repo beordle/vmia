@@ -29,14 +29,35 @@ struct KernelDentry {
     void *fs;
     KernelNodeId dir;
     uint64_t hash;
+    // Its holders', and one of the cache's while it is hashed: atomic, so that a walk gives one
+    // back (kernel_dcache_put) and holds another (kernel_dcache_hold) without a lock. Only a
+    // lookup under the bucket's stripe lock takes one with none of the walk's, so that under that
+    // lock refs == 1 says no walk holds the entry.
     uint32_t refs;
+    // has_node, link: set once while walks may hold the entry (an atomic store after the node or
+    // the link and its length), and cleared only while none does; read without a lock.
     uint8_t negative, has_node, hashed, policy;
+    // A lookup found it since the cache last looked at its age (trim): it is kept as if new.
+    uint8_t referenced;
     KernelStat status;
     KernelFsNode node;
     char *link;
     size_t link_length;
     char name[];
 };
+
+// Locking. `lock` is held for every change: to a bucket's chain, the recency list, the counts,
+// what an entry says. A lookup, which is most of what the cache does and which the threads of a
+// process do beside each other (KSYS_LOCK_PATH), takes only the lock of its bucket's stripe, which
+// every change to that bucket's chain takes as well (after `lock`); it marks the entry
+// `referenced` instead of moving it in the recency list, and counts in its stripe. The stripes
+// are a cache line each, so that lookups in different buckets share no line.
+enum { STRIPES = 64 }; // a power of two, at most BUCKETS
+
+typedef struct {
+    atomic_flag lock;
+    uint64_t hits, misses; // under the stripe's lock
+} __attribute__((aligned(64))) Stripe;
 
 static struct {
     atomic_flag lock;
@@ -47,15 +68,32 @@ static struct {
     KernelDcacheStats stats;
 } cache = {.lock = ATOMIC_FLAG_INIT};
 
+static Stripe stripes[STRIPES];
+
 // Changes to what directories are, applied so far (kernel_dcache_generation).
 static _Atomic uint64_t generation;
 
-static void lock(void) {
-    while (atomic_flag_test_and_set_explicit(&cache.lock, memory_order_acquire)) {
+static void spin(atomic_flag *flag) {
+    while (atomic_flag_test_and_set_explicit(flag, memory_order_acquire)) {
+#if defined(__x86_64__) || defined(__i386__)
+        __asm__ volatile("pause");
+#elif defined(__aarch64__)
+        __asm__ volatile("yield");
+#endif
     }
 }
 
+static void lock(void) { spin(&cache.lock); }
+
 static void unlock(void) { atomic_flag_clear_explicit(&cache.lock, memory_order_release); }
+
+static Stripe *stripe_of(uint64_t hash) { return &stripes[hash & (BUCKETS - 1) & (STRIPES - 1)]; }
+
+static void stripe_lock(Stripe *stripe) { spin(&stripe->lock); }
+
+static void stripe_unlock(Stripe *stripe) { atomic_flag_clear_explicit(&stripe->lock, memory_order_release); }
+
+static uint32_t refs_of(const KernelDentry *entry) { return __atomic_load_n(&entry->refs, __ATOMIC_ACQUIRE); }
 
 uint64_t kernel_dcache_name_hash(KernelNodeId dir, const char *name, size_t length) {
     uint64_t hash = 0xcbf29ce484222325u; // FNV-1a
@@ -87,16 +125,18 @@ static void recency_front(KernelDentry *entry) {
     if (!cache.oldest) cache.oldest = entry;
 }
 
-// Takes `entry` out of its bucket and the recency list: no lookup finds it any more. It is freed
-// now, or by the last kernel_dcache_put. Returns the node to let go of outside the lock, if any.
+// Takes `entry` out of its bucket and the recency list: no lookup finds it any more.
 static void unhash(KernelDentry *entry) {
     if (!entry->hashed) return;
+    Stripe *stripe = stripe_of(entry->hash);
+    stripe_lock(stripe);
     for (KernelDentry **at = bucket(entry->hash); *at; at = &(*at)->chain) {
         if (*at == entry) {
             *at = entry->chain;
             break;
         }
     }
+    stripe_unlock(stripe);
     recency_remove(entry);
     entry->hashed = 0;
     --cache.entries;
@@ -108,9 +148,12 @@ typedef struct {
     KernelDentry *list;
 } Graveyard;
 
+// Unhashes `entry` and gives back the cache's reference: it is freed now, outside the lock, or
+// by the last kernel_dcache_put.
 static void bury(Graveyard *graves, KernelDentry *entry) {
+    if (!entry->hashed) return;
     unhash(entry);
-    if (entry->refs) return; // its last holder frees it
+    if (__atomic_sub_fetch(&entry->refs, 1, __ATOMIC_ACQ_REL)) return; // its last holder frees it
     entry->chain = graves->list;
     graves->list = entry;
 }
@@ -142,11 +185,24 @@ typedef struct {
     KernelFsNode node;
 } LooseNode;
 
+// An entry a lookup found since it was last here is used: it goes to the front of the recency
+// list, once, instead of going (a lookup only marks it, see "Locking").
+static int second_chance(KernelDentry *entry) {
+    if (!__atomic_load_n(&entry->referenced, __ATOMIC_RELAXED)) return 0;
+    __atomic_store_n(&entry->referenced, 0, __ATOMIC_RELAXED);
+    recency_remove(entry);
+    recency_front(entry);
+    return 1;
+}
+
 static size_t trim(Graveyard *graves, LooseNode *loose, size_t loose_cap) {
     size_t released = 0;
+    // Each entry is looked at twice at most: one given a second chance is at the front.
     for (KernelDentry *entry = cache.oldest; entry && cache.entries > ENTRIES_MAX;) {
         KernelDentry *newer = entry->newer;
-        if (!entry->refs) {
+        // A lookup may take a reference meanwhile: the walk then holds an entry that is gone
+        // from the cache, which kernel_dcache_put frees.
+        if (!second_chance(entry) && refs_of(entry) == 1) {
             count_node_gone(entry);
             bury(graves, entry);
         }
@@ -154,9 +210,16 @@ static size_t trim(Graveyard *graves, LooseNode *loose, size_t loose_cap) {
     }
     for (KernelDentry *entry = cache.oldest; entry && cache.nodes > NODES_MAX && released < loose_cap;
          entry = entry->newer) {
-        if (entry->refs || !entry->has_node) continue;
+        if (!entry->has_node) continue;
+        // Under the stripe's lock, which a lookup takes its reference under: no walk can come
+        // to use the node while it goes.
+        Stripe *stripe = stripe_of(entry->hash);
+        stripe_lock(stripe);
+        int unused = refs_of(entry) == 1;
+        if (unused) __atomic_store_n(&entry->has_node, 0, __ATOMIC_RELAXED);
+        stripe_unlock(stripe);
+        if (!unused) continue;
         loose[released++] = (LooseNode){entry->ops, entry->fs, entry->node};
-        entry->has_node = 0;
         --cache.nodes;
     }
     return released;
@@ -186,6 +249,7 @@ KernelFsCachePolicy kernel_dcache_policy(const KernelMount *mount, const KernelD
 
 // ---- Lookups ------------------------------------------------------------------------------------
 
+// Under `lock` or the lock of the bucket's stripe.
 static KernelDentry *find_locked(const void *fs, KernelNodeId dir, const char *name, uint64_t hash) {
     for (KernelDentry *entry = *bucket(hash); entry; entry = entry->chain)
         if (entry->hash == hash && entry->fs == fs && same_id(entry->dir, dir) && !strcmp(entry->name, name))
@@ -197,17 +261,18 @@ KernelDentry *kernel_dcache_find(const KernelMount *mount, KernelFsCachePolicy p
                                  KernelFsNode node, const char *name) {
     if (policy == KERNEL_FS_CACHE_NONE) return NULL;
     uint64_t hash = kernel_dcache_name_hash(dir, name, strlen(name));
-    lock();
+    Stripe *stripe = stripe_of(hash);
+    stripe_lock(stripe);
     KernelDentry *entry = find_locked(mount->fs, dir, name, hash);
     if (entry) {
-        ++entry->refs;
-        recency_remove(entry);
-        recency_front(entry);
-        ++cache.stats.hits;
+        __atomic_fetch_add(&entry->refs, 1, __ATOMIC_RELAXED);
+        if (!__atomic_load_n(&entry->referenced, __ATOMIC_RELAXED))
+            __atomic_store_n(&entry->referenced, 1, __ATOMIC_RELAXED);
+        ++stripe->hits;
     } else {
-        ++cache.stats.misses;
+        ++stripe->misses;
     }
-    unlock();
+    stripe_unlock(stripe);
     if (!entry || policy != KERNEL_FS_CACHE_REVALIDATE) return entry;
     // Someone outside may have changed it: the file system says whether it is the same.
     int same = !entry->negative && mount->ops->revalidate(mount->fs, node, name, &entry->status) > 0;
@@ -216,7 +281,7 @@ KernelDentry *kernel_dcache_find(const KernelMount *mount, KernelFsCachePolicy p
     Graveyard graves = {0};
     if (!same && entry->hashed) {
         count_node_gone(entry);
-        unhash(entry);
+        bury(&graves, entry);
     }
     unlock();
     bury_all(&graves);
@@ -238,7 +303,7 @@ KernelDentry *kernel_dcache_add(const KernelMount *mount, KernelFsCachePolicy po
         .fs = mount->fs,
         .dir = dir,
         .hash = kernel_dcache_name_hash(dir, name, length),
-        .refs = 1,
+        .refs = 2, // the caller's and the cache's
         .negative = error != 0,
         .has_node = !error && has_child,
         .hashed = 1,
@@ -256,8 +321,11 @@ KernelDentry *kernel_dcache_add(const KernelMount *mount, KernelFsCachePolicy po
         count_node_gone(old);
         bury(&graves, old);
     }
+    Stripe *stripe = stripe_of(entry->hash);
+    stripe_lock(stripe);
     entry->chain = *bucket(entry->hash);
     *bucket(entry->hash) = entry;
+    stripe_unlock(stripe);
     recency_front(entry);
     ++cache.entries;
     if (entry->has_node) ++cache.nodes;
@@ -276,7 +344,7 @@ int kernel_dcache_set_node(KernelDentry *entry, KernelFsNode child) {
     size_t released = 0;
     if (taken) {
         entry->node = child;
-        entry->has_node = 1;
+        __atomic_store_n(&entry->has_node, 1, __ATOMIC_RELEASE);
         ++cache.nodes;
         released = trim(&graves, loose, sizeof(loose) / sizeof(loose[0]));
     }
@@ -286,18 +354,12 @@ int kernel_dcache_set_node(KernelDentry *entry, KernelFsNode child) {
     return taken ? 0 : -1;
 }
 
-void kernel_dcache_hold(KernelDentry *entry) {
-    lock();
-    ++entry->refs;
-    unlock();
-}
+void kernel_dcache_hold(KernelDentry *entry) { __atomic_fetch_add(&entry->refs, 1, __ATOMIC_RELAXED); }
 
 void kernel_dcache_put(KernelDentry *entry) {
-    if (!entry) return;
-    lock();
-    int gone = !--entry->refs && !entry->hashed;
-    unlock();
-    if (gone) free_entry(entry);
+    // The last reference is the cache's while the entry is hashed: this one goes last only after
+    // bury gave that back.
+    if (entry && !__atomic_sub_fetch(&entry->refs, 1, __ATOMIC_ACQ_REL)) free_entry(entry);
 }
 
 int kernel_dentry_negative(const KernelDentry *entry) { return entry->negative; }
@@ -305,22 +367,16 @@ const KernelStat *kernel_dentry_stat(const KernelDentry *entry) { return &entry-
 
 int kernel_dentry_node(const KernelDentry *entry, KernelFsNode *out) {
     // has_node changes only while no one holds the entry (trim) or from 0 to 1 (set_node).
-    lock();
-    int has = entry->has_node;
+    int has = __atomic_load_n(&entry->has_node, __ATOMIC_ACQUIRE);
     if (has) *out = entry->node;
-    unlock();
     return has;
 }
 
 int64_t kernel_dentry_link(const KernelDentry *entry, char *out, size_t cap) {
-    lock();
-    int64_t length = -1;
-    if (entry->link && entry->link_length <= cap) {
-        memcpy(out, entry->link, entry->link_length);
-        length = (int64_t)entry->link_length;
-    }
-    unlock();
-    return length;
+    const char *link = __atomic_load_n(&entry->link, __ATOMIC_ACQUIRE);
+    if (!link || entry->link_length > cap) return -1;
+    memcpy(out, link, entry->link_length);
+    return (int64_t)entry->link_length;
 }
 
 void kernel_dentry_set_link(KernelDentry *entry, const char *target, size_t length) {
@@ -329,8 +385,8 @@ void kernel_dentry_set_link(KernelDentry *entry, const char *target, size_t leng
     memcpy(copy, target, length);
     lock();
     if (!entry->link) {
-        entry->link = copy;
         entry->link_length = length;
+        __atomic_store_n(&entry->link, copy, __ATOMIC_RELEASE);
         copy = NULL;
     }
     unlock();
@@ -384,7 +440,8 @@ static void publish(KernelDcacheJournal *journal, uint64_t kind, KernelNodeId id
 void kernel_dcache_sync(KernelDcacheJournal *journal) {
     if (!journal) return;
     uint64_t head = atomic_load_explicit(&journal->head, memory_order_acquire);
-    if (head == cache.seen) return; // the common case: nothing new, no lock
+    // The common case: nothing new, no lock (`seen` is written under it, read outside it too).
+    if (head == __atomic_load_n(&cache.seen, __ATOMIC_RELAXED)) return;
     Graveyard graves = {0};
     lock();
     uint64_t seen = cache.seen;
@@ -407,7 +464,7 @@ void kernel_dcache_sync(KernelDcacheJournal *journal) {
         apply(&graves, kind, id, hash);
     }
     if (forget) apply(&graves, EVENT_FLUSH, (KernelNodeId){0}, 0);
-    if (head > cache.seen) cache.seen = head;
+    if (head > cache.seen) __atomic_store_n(&cache.seen, head, __ATOMIC_RELAXED);
     unlock();
     bury_all(&graves);
 }
@@ -474,6 +531,7 @@ void kernel_dcache_forget_fs(const void *fs) {
 
 void kernel_dcache_forked(void) {
     atomic_flag_clear_explicit(&cache.lock, memory_order_release);
+    for (unsigned index = 0; index < STRIPES; ++index) stripe_unlock(&stripes[index]);
     kernel_owner_forked();
 }
 
@@ -482,5 +540,11 @@ void kernel_dcache_stats(KernelDcacheStats *out) {
     *out = cache.stats;
     out->entries = cache.entries;
     out->nodes = cache.nodes;
+    for (unsigned index = 0; index < STRIPES; ++index) {
+        stripe_lock(&stripes[index]);
+        out->hits += stripes[index].hits;
+        out->misses += stripes[index].misses;
+        stripe_unlock(&stripes[index]);
+    }
     unlock();
 }

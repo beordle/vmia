@@ -771,14 +771,25 @@ static void epoll_description_created(void *obj, GuestFileDescription *wrapper) 
     if (ep->shared) event_description_created(ep->shared, wrapper);
 }
 
+// KernelEpollRegistry.destroying.
+static void destroy_lock(KernelEpollRegistry *reg) {
+    while (__atomic_exchange_n(&reg->destroying, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&reg->destroying, __ATOMIC_RELAXED)) {
+        }
+}
+
+static void destroy_unlock(KernelEpollRegistry *reg) { __atomic_store_n(&reg->destroying, 0, __ATOMIC_RELEASE); }
+
 static void epoll_close(void *obj) {
     KernelEpoll *ep = obj;
     KernelEpollRegistry *reg = ep->reg;
+    destroy_lock(reg);
     KernelEpoll **link = &reg->epolls;
     while (*link) {
         if (*link == ep) { *link = ep->next; break; }
         link = &(*link)->next;
     }
+    destroy_unlock(reg);
     EpollWatch *w = ep->watches;
     while (w) {
         EpollWatch *next = w->next;
@@ -984,6 +995,7 @@ void kernel_epoll_registry_init(KernelEpollRegistry *reg, GuestFdTable *files,
 }
 
 void kernel_epoll_on_file_destroy(KernelEpollRegistry *reg, const GuestFileDescription *file) {
+    destroy_lock(reg);
     for (KernelEpoll *ep = reg->epolls; ep; ep = ep->next) {
         int removed = 0;
         EpollWatch **link = &ep->watches;
@@ -1003,6 +1015,7 @@ void kernel_epoll_on_file_destroy(KernelEpollRegistry *reg, const GuestFileDescr
             kernel_wq_notify(&ep->ctrl_wq, GUEST_EVENT_HUP);
         }
     }
+    destroy_unlock(reg);
 }
 
 static KernelEpoll *epoll_new(KernelEpollRegistry *reg, KernelEvent *shared) {

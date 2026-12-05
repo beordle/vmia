@@ -1,25 +1,80 @@
 #include "core/fd/fd_table.h"
 
 #include <assert.h>
+#include <pthread.h>
 #include <stddef.h>
 
 static uintptr_t last_closed;
-static int closes;
-static int finalizers;
+static int closes;     // atomic: the threads below close too
+static int finalizers; // atomic
 
 static void close_resource(GuestFdResource resource) {
-    last_closed = resource.handle;
-    ++closes;
+    __atomic_store_n(&last_closed, resource.handle, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&closes, 1, __ATOMIC_RELAXED);
 }
 
 static void on_file_destroy(const GuestFileDescription *file) {
     const GuestFdResource *resource = guest_file_resource(file);
     assert(resource->close == close_resource);
-    ++finalizers;
+    __atomic_fetch_add(&finalizers, 1, __ATOMIC_RELAXED);
 }
 
 static GuestFdResource resource(uintptr_t handle, void *metadata) {
     return (GuestFdResource){.handle = handle, .metadata = metadata, .close = close_resource};
+}
+
+// ---- Threads that hold the table for reading (fd_table.h, "Locking") ----------------------------
+//
+// Each adds a descriptor, uses (acquires) and dups its neighbour's, which the neighbour closes
+// meanwhile, flags its own and closes both: every open file goes exactly once, and none is used
+// after it went. An open file that is not KernelFileOps.concurrent is not closed beside them.
+enum { THREADS = 4, ROUNDS = 20000 };
+
+static const KernelFileOps concurrent_ops = {.concurrent = 1};
+static GuestFdTable shared;
+
+static void *churn(void *argument) {
+    uintptr_t index = (uintptr_t)argument;
+    for (int round = 0; round < ROUNDS; ++round) {
+        GuestFdResource made = resource(index, NULL);
+        made.ops = &concurrent_ops;
+        int fd = guest_fd_add(&shared, made, 0);
+        assert(fd >= 0);
+        // Somebody's descriptor near it, which may be closed or replaced as this one uses it.
+        int other = fd ^ 1;
+        GuestFileDescription *file = guest_fd_acquire(&shared, other);
+        if (file) {
+            assert(guest_file_resource(file)->ops == &concurrent_ops);
+            guest_file_release(file);
+        }
+        int copy = guest_fd_dup(&shared, other, 0, GUEST_FD_CLOEXEC);
+        if (copy >= 0) {
+            // Its own, which nobody else changes.
+            assert(guest_fd_get_flags(&shared, copy) == GUEST_FD_CLOEXEC);
+            assert(guest_fd_close_concurrent(&shared, copy) == 0);
+        }
+        assert(guest_fd_set_flags(&shared, fd, GUEST_FD_CLOEXEC) == 0);
+        assert(guest_fd_close_concurrent(&shared, fd) == 0);
+    }
+    return NULL;
+}
+
+static void check_threads(void) {
+    guest_fd_table_init(&shared);
+    shared.on_file_destroy = on_file_destroy;
+    int closes_before = closes, finalizers_before = finalizers;
+    // One that is not concurrent stays where it is.
+    assert(guest_fd_install(&shared, 900, resource(900, NULL), 0) == 900);
+    assert(guest_fd_close_concurrent(&shared, 900) == 1 && guest_fd_get(&shared, 900));
+    pthread_t threads[THREADS];
+    for (uintptr_t i = 0; i < THREADS; ++i) assert(!pthread_create(&threads[i], NULL, churn, (void *)i));
+    for (int i = 0; i < THREADS; ++i) pthread_join(threads[i], NULL);
+    for (int fd = guest_fd_next(&shared, 0); fd >= 0; fd = guest_fd_next(&shared, fd + 1))
+        assert(fd == 900);
+    assert(guest_fd_close(&shared, 900) == 0);
+    // Every file went once: as many closes and finalizers as files made.
+    assert(closes - closes_before == THREADS * ROUNDS + 1);
+    assert(finalizers - finalizers_before == THREADS * ROUNDS + 1);
 }
 
 int main(void) {
@@ -63,8 +118,10 @@ int main(void) {
     assert(guest_fd_add(&files, resource(GUEST_FD_LIMIT, NULL), 0) == -24);
     assert(last_closed == GUEST_FD_LIMIT);
     assert(guest_fd_dup(&files, 0, GUEST_FD_LIMIT - 1, 0) == -24);
-    assert(finalizers == closes - 1);
+    // The resource that found no descriptor was an open file already, which went as it failed.
+    assert(finalizers == closes);
     for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd) assert(guest_fd_close(&files, fd) == 0);
-    assert(finalizers == closes - 1);
+    assert(finalizers == closes);
+    check_threads();
     return 0;
 }

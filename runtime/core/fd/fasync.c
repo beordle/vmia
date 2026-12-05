@@ -159,6 +159,8 @@ int kernel_fasync_on(GuestFdTable *table, int fd) {
     return file && get_async(file).async;
 }
 
+int kernel_fasync_file_on(GuestFileDescription *file) { return get_async(file).async; }
+
 void kernel_fasync_restore_owner(KernelProcessTable *table, GuestFileAsync *owner, int legacy) {
     if (!owner->owner) return;
     uint64_t identity = table ? owner_identity(table, owner->owner_type, owner->owner) : 0;

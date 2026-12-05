@@ -49,6 +49,7 @@ KernelMount *kernel_files_mount(KernelFiles *files, const char *prefix, const Ke
         files->root.mount = old_root + 1;
     KernelMount *mount = &files->mounts[index];
     *mount = (KernelMount){.ops = ops, .fs = fs, .root = root, .flags = flags, .prefix_length = (uint32_t)strlen(prefix)};
+    if (!ops->concurrent) ++files->exclusive_mounts;
     strcpy(mount->prefix, prefix);
     files->prefix_lengths |= (uint64_t)1 << (mount->prefix_length % 64);
     if (!strcmp(prefix, "/") && !files->cwd.mount) {
@@ -77,19 +78,22 @@ const KernelMount *kernel_files_find_mount(const KernelFiles *files, const char 
     return found;
 }
 
-// The mount whose file system owns the open file, with the directory node it is.
+// The mount whose file system owns the open file, with the directory node it is (its own, which
+// outlives the file: a close beside this call may let the file go, core/fd/fd_table.h).
 static int directory_of(KernelFiles *files, int fd, const KernelMount **mount, KernelFsNode *node) {
-    const GuestFdResource *file = guest_fd_get(files->table, fd);
+    GuestFileDescription *file = guest_fd_acquire(files->table, fd);
     if (!file) return -LINUX_EBADF;
     files = kernel_files_context(files);
-    for (unsigned i = 0; i < files->mount_count; ++i) {
+    int error = -LINUX_ENOTDIR;
+    for (unsigned i = 0; i < files->mount_count && error; ++i) {
         const KernelMount *candidate = &files->mounts[i];
-        if (candidate->ops->node_of && !candidate->ops->node_of(candidate->fs, file, node)) {
+        if (candidate->ops->node_of && !candidate->ops->node_of(candidate->fs, guest_file_resource(file), node)) {
             *mount = candidate;
-            return 0;
+            error = 0;
         }
     }
-    return -LINUX_ENOTDIR;
+    guest_file_release(file);
+    return error;
 }
 
 static void release_node(const KernelMount *mount, KernelFsNode node) {
@@ -231,10 +235,22 @@ static void start_at(Resolve *at, const KernelMount *mount, KernelFsNode node, i
 }
 
 // Moves to the root of `mount`, whose guest path is its prefix.
+// KernelMount.has_root_id and KernelCwd.has_id, which walks that hold the tables only for reading
+// (KSYS_LOCK_PATH) fill in beside each other: the first to claim it (0 to 2) writes the identity,
+// then publishes it (1); the others leave it to that one. Whoever reads 1 reads the identity too.
+static int known(const int *has) { return __atomic_load_n(has, __ATOMIC_ACQUIRE) == 1; }
+
+static void learn(int *has, KernelNodeId *id, KernelNodeId value) {
+    int empty = 0;
+    if (!__atomic_compare_exchange_n(has, &empty, 2, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    *id = value;
+    __atomic_store_n(has, 1, __ATOMIC_RELEASE);
+}
+
 static void enter_mount(Resolve *at, const KernelMount *mount) {
     leave_node(at);
     start_at(at, mount, mount->root, 0);
-    if (mount->has_root_id) {
+    if (known(&mount->has_root_id)) {
         at->here.id = mount->root_id;
         at->here.has_id = 1;
     }
@@ -340,11 +356,9 @@ static int identify(Resolve *at) {
     at->here.has_status = 1;
     if (at_mount_root(at)) {
         KernelMount *mount = (KernelMount *)at->mount; // this process's own table entry
-        mount->root_id = at->here.id;
-        mount->has_root_id = 1;
+        learn(&mount->has_root_id, &mount->root_id, at->here.id);
     } else if (is_cwd(at)) {
-        at->files->cwd.id = at->here.id;
-        at->files->cwd.has_id = 1;
+        learn(&at->files->cwd.has_id, &at->files->cwd.id, at->here.id);
     }
     return 1;
 }
@@ -598,24 +612,38 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
 
 // A walk's state is large (tens of KiB: a stack of levels, several paths), too large for the
 // stacks it runs on, and resolving a path is frequent: a few are kept for reuse, in slots any
-// thread takes one from with an exchange, instead of a malloc and free per resolution.
+// thread takes one from with an exchange, instead of a malloc and free per resolution. Each slot
+// is a cache line of its own, and each thread starts at a slot of its own, so that the threads of
+// a process that resolve paths beside each other (KSYS_LOCK_PATH) do not pass one line around.
 enum { RESOLVE_SPARES = 8 };
-static _Atomic(Resolve *) resolve_spares[RESOLVE_SPARES];
+static struct {
+    _Atomic(Resolve *) spare;
+} __attribute__((aligned(64))) resolve_spares[RESOLVE_SPARES];
+
+static unsigned resolve_first(void) {
+    static _Atomic unsigned threads;
+    static _Thread_local unsigned first; // 1 + the slot, 0 until the thread's first walk
+    if (!first) first = 1 + atomic_fetch_add_explicit(&threads, 1, memory_order_relaxed) % RESOLVE_SPARES;
+    return first - 1;
+}
 
 static Resolve *resolve_take(void) {
-    for (unsigned i = 0; i < RESOLVE_SPARES; ++i) {
-        if (!atomic_load_explicit(&resolve_spares[i], memory_order_relaxed)) continue;
-        Resolve *spare = atomic_exchange_explicit(&resolve_spares[i], NULL, memory_order_acquire);
+    unsigned first = resolve_first();
+    for (unsigned n = 0; n < RESOLVE_SPARES; ++n) {
+        _Atomic(Resolve *) *slot = &resolve_spares[(first + n) % RESOLVE_SPARES].spare;
+        if (!atomic_load_explicit(slot, memory_order_relaxed)) continue;
+        Resolve *spare = atomic_exchange_explicit(slot, NULL, memory_order_acquire);
         if (spare) return spare;
     }
     return malloc(sizeof(Resolve));
 }
 
 static void resolve_give(Resolve *at) {
-    for (unsigned i = 0; i < RESOLVE_SPARES; ++i) {
+    unsigned first = resolve_first();
+    for (unsigned n = 0; n < RESOLVE_SPARES; ++n) {
         Resolve *empty = NULL;
-        if (atomic_compare_exchange_strong_explicit(&resolve_spares[i], &empty, at, memory_order_release,
-                                                    memory_order_relaxed))
+        if (atomic_compare_exchange_strong_explicit(&resolve_spares[(first + n) % RESOLVE_SPARES].spare, &empty, at,
+                                                    memory_order_release, memory_order_relaxed))
             return;
     }
     free(at);
@@ -655,8 +683,8 @@ int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigne
         if (!context->cwd.mount) error = -LINUX_ENOENT;
         else {
             start_at(at, context->cwd.mount, context->cwd.node, 0);
-            at->here.id = context->cwd.id;
-            at->here.has_id = context->cwd.has_id;
+            at->here.has_id = known(&context->cwd.has_id);
+            if (at->here.has_id) at->here.id = context->cwd.id;
             set_absolute(at, context->cwd.path);
         }
     } else {
@@ -814,7 +842,7 @@ int kernel_files_set_cwd_path(KernelFiles *files, KernelPath *path) {
     files->cwd.dentry = dentry;
     files->cwd.node_owned = owned || dentry;
     files->cwd.id = path->id;
-    files->cwd.has_id = path->has_id;
+    files->cwd.has_id = path->has_id ? 1 : 0; // under the tables' lock for writing (chdir)
     return 0;
 }
 
@@ -903,6 +931,7 @@ int kernel_files_fork_prepare(KernelFiles *files, int32_t child, int undo) {
 
 void kernel_files_after_fork(KernelFiles *files, int in_child) {
     GuestFdTable *table = files->table;
+    if (in_child) guest_fd_table_forked(table); // position locks another thread of the parent held
     size_t count;
     GuestFileDescription **found = descriptions_with(table, 0, &count);
     if (!found) return;
@@ -968,8 +997,12 @@ void kernel_files_copy(const KernelFiles *files, KernelFiles *copy, GuestFdTable
     // The mounts the instance's namespace made are each attached by the table that has them: the
     // copy attaches its own as it next resolves a path (kernel_files_sync).
     copy->mount_count = 0;
+    copy->exclusive_mounts = 0;
     for (unsigned i = 0; i < files->mount_count; ++i)
-        if (!files->mounts[i].runtime_id) copy->mounts[copy->mount_count++] = files->mounts[i];
+        if (!files->mounts[i].runtime_id) {
+            copy->exclusive_mounts += !files->mounts[i].ops->concurrent;
+            copy->mounts[copy->mount_count++] = files->mounts[i];
+        }
     copy->space_seen = 0;
     for (unsigned i = 0; i < copy->mount_count; ++i)
         copy->mounts[i].fallback = same_entry(files, copy, copy->mounts[i].fallback);
@@ -1005,6 +1038,7 @@ void kernel_files_release(KernelFiles *files) {
         if (mount->runtime_id && mount->type && mount->type->detach) mount->type->detach(mount->fs);
     }
     files->mount_count = 0;
+    files->exclusive_mounts = 0;
     files->cwd.mount = NULL;
 }
 
@@ -1021,6 +1055,7 @@ void kernel_files_move(KernelFiles *to, KernelFiles *from) {
     if (from->cwd.mount) to->cwd.mount = &to->mounts[from->cwd.mount - from->mounts];
     if (from->root.mount) to->root.mount = &to->mounts[from->root.mount - from->mounts];
     from->mount_count = 0;
+    from->exclusive_mounts = 0;
     from->cwd = (KernelCwd){0};
     from->root = (KernelCwd){0};
     from->root_file = NULL;

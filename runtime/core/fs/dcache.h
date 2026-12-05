@@ -43,7 +43,7 @@
 // wait) and then resolves a path sees it. A process that falls more than the journal's length
 // behind, or reads an entry that is being overwritten, forgets everything.
 
-#include "core/fs/fs.h"
+#include "core/fd/files.h"
 
 #include <stdint.h>
 

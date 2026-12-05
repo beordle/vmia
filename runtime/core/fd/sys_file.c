@@ -15,6 +15,7 @@
 #include "core/fs/sys_mount.h"
 #include "core/fd/owner.h"
 #include "core/task/sys_cred.h"
+#include "core/event/kernel_lock.h"
 #include "core/task/task.h"
 
 #include <stdlib.h>
@@ -149,6 +150,36 @@ static int stat_resolved(const KernelPath *path, int nofollow, KernelStat *out) 
 
 // stat of a path argument, with AT_EMPTY_PATH and a trailing slash. `mount` is where the path
 // led, NULL for an open file.
+// Whether a call that holds the tables only for reading (KSYS_LOCK_PATH) must run again holding
+// them alone to use the open file `resource` (KernelFileOps.concurrent): it then returns
+// KERNEL_RESTART_EXCLUSIVE before it has done anything.
+static int exclusive_needed(const GuestFdResource *resource) {
+    return kernel_lock_files_shared(kernel_current) && !(resource->ops && resource->ops->concurrent);
+}
+
+// Open file `fd` for a call that uses it, with a reference it gives back with guest_file_release
+// (a close beside a KSYS_LOCK_PATH call may let it go, core/fd/fd_table.h): 0, -LINUX_EBADF, or
+// KERNEL_RESTART_EXCLUSIVE (exclusive_needed).
+static int use_file(KernelFiles *files, int fd, GuestFileDescription **out) {
+    GuestFileDescription *file = guest_fd_acquire(files->table, fd);
+    if (!file) return -LINUX_EBADF;
+    if (exclusive_needed(guest_file_resource(file))) {
+        guest_file_release(file);
+        return KERNEL_RESTART_EXCLUSIVE;
+    }
+    *out = file;
+    return 0;
+}
+
+static int stat_file(KernelFiles *files, int fd, KernelStat *out) {
+    GuestFileDescription *file;
+    int error = use_file(files, fd, &file);
+    if (error) return error;
+    error = stat_resource(guest_file_resource(file), out);
+    guest_file_release(file);
+    return error;
+}
+
 static int stat_at(KernelFiles *files, const GuestMemory *memory, uint64_t dirfd, uint64_t address, uint64_t flags,
                    KernelStat *out, const KernelMount **mount) {
     char name[KERNEL_PATH_MAX];
@@ -156,8 +187,7 @@ static int stat_at(KernelFiles *files, const GuestMemory *memory, uint64_t dirfd
     if (error) return error;
     if (mount) *mount = NULL;
     if (!*name && (flags & KERNEL_AT_EMPTY_PATH) && (int)dirfd != KERNEL_AT_FDCWD) {
-        const GuestFdResource *resource = guest_fd_get(files->table, (int)dirfd);
-        return resource ? stat_resource(resource, out) : -LINUX_EBADF;
+        return stat_file(files, (int)dirfd, out);
     }
     KernelPath path;
     error = kernel_path_resolve(files, (int)dirfd, name,
@@ -426,10 +456,8 @@ static int64_t sys_statx(KernelFiles *files, const GuestMemory *memory, const ui
 }
 
 static int64_t sys_fstat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
-    const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
-    if (!resource) return -LINUX_EBADF;
     KernelStat status;
-    int error = stat_resource(resource, &status);
+    int error = stat_file(files, (int)args[0], &status);
     return error ? error : put_stat(files, memory, args[1], &status);
 }
 
@@ -491,10 +519,13 @@ static int64_t sys_statfs(KernelFiles *files, const GuestMemory *memory, const u
 }
 
 static int64_t sys_fstatfs(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
-    const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
-    if (!resource) return -LINUX_EBADF;
+    GuestFileDescription *file;
+    int error = use_file(files, (int)args[0], &file);
+    if (error) return error;
+    const GuestFdResource *resource = guest_file_resource(file);
     KernelStatfs status = {.f_type = 0x01021994, .f_bsize = 4096, .f_namelen = 255, .f_frsize = 4096};
-    int error = resource->ops && resource->ops->statfs ? resource->ops->statfs(resource->metadata, &status) : 0;
+    error = resource->ops && resource->ops->statfs ? resource->ops->statfs(resource->metadata, &status) : 0;
+    guest_file_release(file);
     return error ? error : put_statfs(memory, args[1], &status);
 }
 
@@ -998,21 +1029,39 @@ static void old_dirents(unsigned char *records, size_t length) {
 }
 
 // getdents64(fd, buffer, size); with args[3], the old getdents.
+// Under KSYS_LOCK_PATH: two of them may read one open directory at once, so the position is
+// under its own lock (guest_file_position_lock), as Linux's f_pos_lock.
 static int64_t sys_getdents(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
-    const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
+    GuestFileDescription *file;
+    int error = use_file(files, (int)args[0], &file);
+    if (error) return error;
+    const GuestFdResource *resource = guest_file_resource(file);
     int flags = opened_file_flags(resource);
-    if (flags < 0) return flags;
-    if (!resource->ops || !resource->ops->getdents) return -LINUX_ENOTDIR;
+    if (flags < 0) {
+        guest_file_release(file);
+        return flags;
+    }
     size_t capacity = args[2] < GUEST_STREAM_CHUNK ? (size_t)args[2] : GUEST_STREAM_CHUNK;
-    if (guest_memory_prefix(memory, (GuestAddress){args[1]}, capacity, GUEST_WRITE) != capacity) return -LINUX_EFAULT;
     // A C library's usual buffer (musl's 2 KiB, glibc's 32 KiB) on the stack when it is small.
     unsigned char small[4096];
-    void *buffer = capacity <= sizeof(small) ? small : malloc(capacity);
-    if (!buffer) return -LINUX_ENOMEM;
-    int64_t result = resource->ops->getdents(resource->metadata, buffer, capacity);
+    void *buffer = NULL;
+    int64_t result = !resource->ops || !resource->ops->getdents ? -LINUX_ENOTDIR
+                     : guest_memory_prefix(memory, (GuestAddress){args[1]}, capacity, GUEST_WRITE) != capacity
+                         ? -LINUX_EFAULT
+                     : !(buffer = capacity <= sizeof(small) ? small : malloc(capacity)) ? -LINUX_ENOMEM
+                                                                                          : 0;
+    if (!result) {
+        guest_file_position_lock(file);
+        result = resource->ops->getdents(resource->metadata, buffer, capacity);
+        guest_file_position_unlock(file);
+    }
+    guest_file_release(file);
     if (result > 0 && args[3]) old_dirents(buffer, (size_t)result);
+    // Asked again: the address space may have changed while the lock was waited for.
+    if (result > 0 && guest_memory_prefix(memory, (GuestAddress){args[1]}, (size_t)result, GUEST_WRITE) != (size_t)result)
+        result = -LINUX_EFAULT;
     if (result > 0) memcpy(guest_memory_data(memory, args[1]), buffer, (size_t)result);
-    if (buffer != small) free(buffer);
+    if (buffer && buffer != small) free(buffer);
     return result;
 }
 
@@ -1328,14 +1377,19 @@ static int64_t fcntl_pipe_capacity(const GuestFdResource *resource, int resize, 
 static int64_t sys_fcntl(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     enum { GETFL = 3, SETFL = 4, SETPIPE_SZ = 1031, GETPIPE_SZ = 1032 };
     int fd = (int)args[0];
+    if (args[1] == GETFL) {
+        // The one command of these that core/syscall.c runs under KSYS_LOCK_PATH.
+        GuestFileDescription *file = guest_fd_acquire(files->table, fd);
+        if (!file) return -LINUX_EBADF;
+        int flags = guest_resource_open_flags(guest_file_resource(file));
+        if (flags >= 0 && !(flags & KOPEN_PATH) && kernel_fasync_file_on(file)) flags |= (int)KOPEN_FASYNC;
+        guest_file_release(file);
+        return flags;
+    }
     const GuestFdResource *resource = guest_fd_get(files->table, fd);
     if (!resource) return -LINUX_EBADF;
     int flags = guest_resource_open_flags(resource);
     if (flags < 0) return flags;
-    if (args[1] == GETFL) {
-        if (!(flags & KOPEN_PATH) && kernel_fasync_on(files->table, fd)) flags |= (int)KOPEN_FASYNC;
-        return flags;
-    }
     if (flags & KOPEN_PATH) return -LINUX_EBADF;
     switch (args[1]) {
     case SETFL: {
