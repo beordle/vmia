@@ -1,9 +1,6 @@
 #!/bin/sh
-# Restores every golden snapshot of the corpus (runtime/refactor/11-snapshot.md, "黄金快照") with
-# this build, and checks that each guest goes on as it did when the build that wrote it restored
-# it: its stdout must be the entry's expected.out, line for line. Each restore runs as the first
-# process of user 4242:4242 (--user), so a snapshot that records credentials shows its own, and
-# one of a build from before credentials the restoring worker's.
+# The golden corpus holds retired shared snapshot images. Check that the current
+# worker rejects their format before running guest code.
 #
 #   sh tests/snapshot-compat/run.sh --linux WORKER [--windows WORKER] OUT_DIR
 #
@@ -43,14 +40,14 @@ fi
 check() { # entry restorer
     name=$1-$2
     gzip -dc "$here/$1/snapshot.gz" >"$out/$1.snap.$2"
-    if ! compat_restore "$2" "$here/$1/manifest" "$out/$1.snap.$2" "$out/$name.out" 4242:4242; then
-        printf '%s: FAILED (the restore exited with %s)\n' "$name" "$compat_status"
-    elif ! cmp -s "$here/$1/expected.out" "$out/$name.out"; then
-        printf '%s: FAILED (the guest did not go on as expected.out says)\n' "$name"
-        diff "$here/$1/expected.out" "$out/$name.out" | head -n 10 | sed 's/^/    /'
-    else
+    if compat_restore "$2" "$here/$1/manifest" "$out/$1.snap.$2" "$out/$name.out" 4242:4242; then
+        printf '%s: FAILED (accepted the retired snapshot format)\n' "$name"
+    elif [ "$compat_status" -eq 125 ] && [ ! -s "$out/$name.out" ] &&
+        grep -q 'unsupported snapshot format' "$out/$name.out.err"; then
         printf '%s: ok\n' "$name"
         return 0
+    else
+        printf '%s: FAILED (expected format rejection, received status %s)\n' "$name" "$compat_status"
     fi
     sed 's/^/    stderr: /' "$out/$name.out.err" | tail -n 5
 }
@@ -82,7 +79,7 @@ for verdict in "$out"/*.verdict; do
     esac
 done
 if [ -n "$failed" ]; then
-    printf 'snapshot-compat: %d restored, failed:%s\n' "$passed" "$failed"
+    printf 'snapshot-compat: %d obsolete images refused, failed:%s\n' "$passed" "$failed"
     exit 1
 fi
-printf 'snapshot-compat: %d restored\n' "$passed"
+printf 'snapshot-compat: %d obsolete images refused\n' "$passed"

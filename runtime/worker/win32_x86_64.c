@@ -65,6 +65,7 @@ typedef struct WindowsThread {
     WindowsGuestThread guest;
     uint64_t fs_base;
     HANDLE ready;
+    int snapshot_staged;
 } WindowsThread;
 
 static _Thread_local WindowsThread *active;
@@ -545,6 +546,7 @@ static unsigned __stdcall enter_child(void *argument) {
     set_dispatch_stack(thread, dispatch_stack + sizeof(dispatch_stack));
     if (WaitForSingleObject(thread->ready, INFINITE) != WAIT_OBJECT_0) ExitProcess(125);
     CloseHandle(thread->ready);
+    if (thread->snapshot_staged && windows_snapshot_wait_release()) ExitProcess(125);
     active = thread;
     uintptr_t shadow_pc = x86_shadow_continue(&thread->shadow);
     x86_64_shadow_enter_asm(&thread->shadow, shadow_pc);
@@ -1411,6 +1413,8 @@ static const WindowsSnapshotProcess snapshot_process = {
 
 // Answers the control channel the launcher handed over (`--control`), once the process runs.
 static int start_control(HANDLE pipe) {
+    if (windows_snapshot_join(windows_process_table_section(), &snapshot_process, pipe != INVALID_HANDLE_VALUE))
+        return reject("cannot join the session checkpoint coordinator");
     if (pipe == INVALID_HANDLE_VALUE) return 0;
     if (windows_snapshot_control(pipe, &snapshot_process)) return reject("cannot start the control channel");
     return 0;
@@ -1446,6 +1450,7 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
         windows_thread_add(&thread->guest, &main_thread.guest, record->tid);
     }
     thread->fs_base = record->tls;
+    thread->snapshot_staged = 1;
     thread->guest.clear_tid = record->clear_child_tid;
     *task = &thread->guest.task;
     return 0;
@@ -1458,14 +1463,16 @@ static int restore_guest(const WindowsWorkerOptions *options) {
     worker.process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &worker.image.memory};
     // The process table comes from the snapshot: the process keeps its pid, its threads their tids.
     if (open_instance(options->instance, options->broker)) return reject("cannot set up the process's instance");
+    if (windows_snapshot_join(options->instance, &snapshot_process, options->control != INVALID_HANDLE_VALUE))
+        return reject("cannot join the session checkpoint coordinator");
     kernel_locks_init(&worker.process.locks, KERNEL_LOCKS_FINE);
     if (windows_signals_init(&worker.process, &kernel_block_hooks, start_exec)) return reject("cannot set up signals");
     char message[320];
     GuestIsaPolicy isa;
     setup_vdso_clock(); // the restore keeps the snapshot's page again (core/snapshot/snapshot.c)
-    const char *failure = windows_snapshot_restore(options->snapshot, &snapshot_process, options->remap,
-                                                   &x86_isa_translator, restore_thread, &restoring, &isa, message,
-                                                   sizeof(message));
+    const char *failure = windows_snapshot_restore_member(options->snapshot, options->snapshot_index, &snapshot_process,
+                                                          options->remap, &x86_isa_translator, restore_thread, &restoring,
+                                                          &isa, message, sizeof(message));
     if (failure) return reject(failure);
     x86_insn_policy_set_cpu(&worker.policy, &worker.cpu, &isa);
     active = &main_thread;
@@ -1497,6 +1504,9 @@ static int restore_guest(const WindowsWorkerOptions *options) {
     }
     kernel_snapshot_threads_release(&restoring);
     if ((error = start_control(options->control))) return error;
+    error = windows_snapshot_ready(options->snapshot_index);
+    if (!options->snapshot_index) kernel_snapshot_finish_session_tmpfs(&worker.kernel_files);
+    if (error) return reject("session restore was aborted");
     return enter_guest();
 }
 
@@ -1609,6 +1619,7 @@ int windows_run_fork(HANDLE section) {
     memcpy(x86_xsave_area(&active->shadow), thread->xsave, X86_XSAVE_BYTES);
     active->shadow.fs_base = thread->fs_base;
     windows_snapshot_close(&view);
+    if ((error = start_control(INVALID_HANDLE_VALUE))) return error;
     return enter_guest();
 }
 

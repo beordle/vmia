@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_CORE_SNAPSHOT_H
 #define ELF_RUNTIME_CORE_SNAPSHOT_H
 
-// Snapshots of a guest process, and restoring one (refactor/11-snapshot.md).
+// Snapshots of a guest process or session (refactor/11-snapshot.md).
 //
 // A snapshot is a stream that depends on no host: no host pointer, handle or path is in it, every
 // number is little-endian, and the guest's registers are in the guest architecture's own layout
@@ -45,7 +45,7 @@ struct KernelEpollRegistry;
 struct KernelProcFs;
 typedef struct GuestContext GuestContext;
 
-enum { SNAPSHOT_FORMAT = 1 };
+enum { SNAPSHOT_FORMAT = 2 };
 
 // Section types. Recorded: never renumber them.
 enum {
@@ -63,6 +63,11 @@ enum {
     SNAPSHOT_DNS_MAP = 11,      // the instance's fake-ip names (core/net/dns_map.h): pools, then names
     SNAPSHOT_TMPFS = 12,        // a tmpfs mount's files (core/fs/tmpfs.h), by the mount's name
     SNAPSHOT_CAMERA = 13,       // an empty instance camera slot and its last generation
+    SNAPSHOT_SESSION = 14,      // session member and object counts
+    SNAPSHOT_SESSION_OBJECT = 15,
+    SNAPSHOT_SESSION_MEMBER = 16,
+    SNAPSHOT_FILE_REFERENCE = 17,
+    SNAPSHOT_TMPFS_REFERENCE = 18,
 };
 
 enum { SNAPSHOT_REQUIRED = 1 };
@@ -87,6 +92,7 @@ void snapshot_writer_init(SnapshotWriter *writer, int (*emit)(void *context, con
                           void *context);
 void snapshot_begin(SnapshotWriter *writer, uint32_t type, uint32_t flags);
 void snapshot_end(SnapshotWriter *writer);
+void snapshot_section(SnapshotWriter *writer, uint32_t type, uint32_t flags, const void *data, size_t size);
 // Drops the open section, as if it had not begun.
 void snapshot_cancel(SnapshotWriter *writer);
 void snapshot_put_u8(SnapshotWriter *writer, uint8_t value);
@@ -123,6 +129,39 @@ uint8_t snapshot_get_u8(SnapshotReader *reader);
 uint16_t snapshot_get_u16(SnapshotReader *reader);
 uint32_t snapshot_get_u32(SnapshotReader *reader);
 uint64_t snapshot_get_u64(SnapshotReader *reader);
+
+enum { SNAPSHOT_SESSION_LIMIT = 16, SNAPSHOT_SESSION_OBJECT_LIMIT = 512 };
+enum { SNAPSHOT_OBJECT_PIPE = 19 }; // a pipe's queued bytes, referenced by its open ends
+typedef enum {
+    SNAPSHOT_STANDALONE, SNAPSHOT_SESSION_LEADER, SNAPSHOT_SESSION_PEER,
+} SnapshotMemberRole;
+typedef struct {
+    uint32_t pid;
+    SnapshotReader image;
+} SnapshotMember;
+
+typedef struct {
+    uint32_t type;
+    SnapshotReader record;
+} SnapshotSessionObject;
+
+typedef struct {
+    unsigned members, objects;
+    SnapshotMember member[SNAPSHOT_SESSION_LIMIT];
+    SnapshotSessionObject object[SNAPSHOT_SESSION_OBJECT_LIMIT];
+} SnapshotSession;
+
+typedef struct {
+    unsigned char *data;
+    size_t size, capacity;
+} SnapshotBuffer;
+
+int snapshot_collect(void *context, const void *data, size_t size);
+int snapshot_session_write(SnapshotWriter *writer, const SnapshotMember *members, unsigned count);
+// Returns 1 for a session, 0 for a format-2 single process, or a negative Linux errno.
+int snapshot_session_read(const void *data, size_t size, SnapshotSession *session);
+// The leader drops staging references after every member has imported its tmpfs files and mappings.
+void kernel_snapshot_finish_session_tmpfs(const KernelFiles *files);
 void snapshot_get_bytes(SnapshotReader *reader, void *out, size_t size);
 // `size` bytes in place, or NULL past the end.
 const void *snapshot_get_view(SnapshotReader *reader, size_t size);
@@ -251,6 +290,8 @@ typedef struct {
     // For kernel_snapshot_take, which lists the threads itself: what the host keeps of `task`, a
     // thread of the process, out of its KernelTask. Optional (NULL: no TLS, no clear_child_tid).
     void (*thread_state)(void *host, KernelTask *task, uint64_t *tls, uint64_t *clear_child_tid);
+    SnapshotMemberRole session_member;
+    uint64_t (*description_key)(const GuestFdResource *file);
     char message[256]; // why the snapshot failed
 } KernelSnapshotSave;
 
@@ -269,6 +310,8 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out);
 // worker that ends the process after a snapshot need not call it. 0, or a negative Linux errno
 // with save->message saying why.
 int kernel_snapshot_take(KernelTask *control, KernelSnapshotSave *save, SnapshotWriter *out);
+void kernel_snapshot_freeze(KernelTask *control);
+int kernel_snapshot_capture(KernelTask *control, KernelSnapshotSave *save, SnapshotWriter *out);
 void kernel_snapshot_resume(KernelTask *control);
 
 // What KernelFileOps.snapshot writes into: the FILE section, kind id first.
@@ -306,6 +349,10 @@ struct KernelSnapshotRestore {
     int64_t process_host; // publish its new host in the restored table before restoring files
     const KernelSnapshotFileKind *host_kinds; // the host's file kinds
     size_t host_kind_count;
+    const SnapshotSession *session;
+    // With *file NULL, gets an already-imported open description (1 if found).
+    // With *file set, keeps the freshly reopened description for other members.
+    int (*share_file)(KernelSnapshotRestore *restore, unsigned id, GuestFileDescription **file);
     // Mount prefixes, comma-separated ("/,/data"), whose file system here stands for the
     // snapshot's whatever its kind and identity: the person restoring says it holds the same
     // files (a rootfs pack in place of the host directory it was unpacked to). NULL: none. Every

@@ -4,6 +4,26 @@
 
 代码：`core/snapshot.{h,c}`（流格式、保存和恢复的全部逻辑）、`core/clock.{h,c}`（guest 时钟）、`core/task/sys_signal.c` 的 `kernel_signal_stop_others`（与 `execve` 共用的停线程原语）和它之上的 `kernel_signal_freeze`、`kernel_signal_park`、`kernel_signal_thaw`（冻结）、`abi/*/signal_frame.c` 的 `context_encode`/`context_decode`（寄存器记录）、各文件对象的 `KernelFileOps.snapshot` 和各文件系统的 `KernelFsOps.snapshot`，`core/snapshot/snapshot.c` 的 `kernel_snapshot_take`/`kernel_snapshot_resume`（冻结、按顺序列出线程、写快照，两个 worker 共用），以及各 worker 里只管宿主原语的接线：Linux worker（`linux/worker.c` 的"Snapshots"一节）、Windows x64 影子 worker（`windows/worker.c` 的"Snapshots"一节、`windows/control.{h,c}` 的控制管道、`windows/host_file.c` 和 `windows/host_pipe.c` 的宿主文件种类）。线程寄存器在两个 worker 上都由 `x86_shadow_thread_restore`（`engine/shadow/x86_64.h`）装回，CPU 模型和指令集由 core 按 `KernelSnapshotRestore.translator`（`x86_isa_translator`）检查，再由 `x86_insn_policy_set_cpu` 装上。测试：`tests/core/test_snapshot.c`（流、节的版本、嵌套记录）、`tests/core/test_snapshot_process_table.c`（进程表一节：第 1 版往返，第 0 版的两种布局升级）、`tests/core/test_process_table.c`（进程表）、`tests/snapshot-compat`（黄金快照，check_build 的 R）、`tests/linux/run.sh` 的快照部分（端到端，`tests/linux/snapshot.c`）、`tests/migrate/run.sh`（Linux 和 Wine 下的 Windows 之间双向迁移，check_build 的 M）、`tests/windows/test_thread_stop.c`（Windows 线程的冻结和放行）。
 
+## 会话快照模型
+
+整会话快照由一个 `Instance` 发起。已有进程表负责 guest PID/TID 和父子关系。目录记录本轮的进程和线程、每个进程的地址空间、FD 槽和 CPU 契约，以及会话共享的对象。先冻结成员变更的提交边界，再确认本轮参与者。线程逐个报告停点和恢复就绪，worker 逐个报告捕获完成。
+
+| 所属层级 | 持久状态 |
+| --- | --- |
+| 会话 | 成员目录、进程表、共享对象、根文件系统身份和时钟契约。已退出而未回收的进程保留退出记录。 |
+| 进程 | guest PID、FD 槽、映射及该进程向 guest 公布的 ISA。FD 槽存自己的标志并引用打开描述。 |
+| 线程 | guest TID、架构寄存器、TLS、信号和等待。未完成的等待保存对象、条件、期限和顺序。已完成而未返回的操作保存结果和必要的写回。 |
+| 打开描述 | 状态标志、共享偏移和底层对象引用。父子继承和 `dup` 引用同一描述，独立 `open` 各有描述。 |
+| 对象 | 管道队列、共享内存 backing 或外部文件引用。每个对象在会话内有记录 ID。普通文件的路径用于定位，同宿主重新绑定时校验文件身份。 |
+
+恢复先校验元数据、引用、CPU 和映射约束，再建立未放行的目标实例。共享对象只建立一次，各 worker 通过现有执行入口导入映射、FD 和寄存器。等待在对象锁下重建，目标线程全体就绪后一起运行。宿主句柄、翻译缓存和等待队列节点由后端重建。私有页可以在放行后按需读取。
+
+保存区分捕获完成、文件发布和源 worker 退出。发布失败时解冻原会话。替换模式先发布文件，再授权源 worker 退出。发布后如果退出授权的回复丢失，保留文件并报告交接未确认。自动恢复只能在源会话退出得到确认后放行。
+
+共享 `VMIASNAP` 流使用版本 2。[共享格式](../core/snapshot/session_format.c)在整组镜像中先写对象目录，再写成员。目录存打开描述、管道队列和 tmpfs backing。FD 槽继续引用进程内的打开描述编号，打开描述通过目录编号跨进程共享。管道两端保留各自的打开状态，引用同一个队列对象，排队字节只装入一次。首个成员按目录记录恢复 tmpfs，其他成员的共享映射按挂载名和 inode 找回 backing。临时保留的无名 inode 等全组准备好后再释放。进程表只保存一次。宿主句柄由恢复端重新创建或复制。旧流 reader 已移除，历史黄金夹具改用于验证旧镜像被拒绝。
+
+Windows x64 的恢复启动器从同一 broker 启动所有成员。每个 worker 通过正常入口准备寄存器、地址空间和 FD，然后等待同一个放行信号。按路径打开的文件由 core 检查文件类型、设备和 inode。即使文件内容相同，替换文件也会导致恢复在放行前失败。旧 worker 等待镜像发布成功后才退出。当前整组路径覆盖同宿主 Windows x64，跨进程共享匿名映射仅支持已有 tmpfs backing 的情况。详细验收见 [同宿主 CrossOver 回归](../../tests/elf-runtime/README.md#快照功能基线)。
+
 ## 用法
 
 ```sh
@@ -26,10 +46,12 @@ elfrun control app snapshot-exit C:\vm\app.snap    & rem 写完后进程以状�
 elfrun run --mount /=C:\vm\root --restore C:\vm\app.snap
 ```
 
-- `--control NAME` 让启动器建命名管道 `\\.\pipe\NAME`（只接受本机本用户的客户端）并把服务端交给 worker；worker 的控制线程一次服务一个客户端。`elfrun control NAME COMMAND FILE` 是客户端。沙箱里的 worker 不能打开宿主路径，所以快照经管道送回客户端，由客户端写 `FILE.partial`、完整后改名为 `FILE`，和 Linux 一样。拍不了时客户端在 stderr 给出 `elfrun: no snapshot: 原因` 并以 1 退出。
+- `--control NAME` 让启动器建立本机命名管道。Worker 一次服务一个客户端。客户端接收镜像，写入同目录的临时文件，同步后发布为 `FILE`。对于 `snapshot-exit`，客户端发布成功后才发送退出授权。发布失败或授权前断开时，worker 解冻源进程。客户端用退出码 1 报告捕获拒绝，用 125 报告传输、发布或授权确认失败。
 - `--restore FILE` 代替 ELF 程序；参数、环境变量和程序都在快照里。`--remap /GUEST`（可重复）同 `ELFRUN_SNAPSHOT_REMAP`。
 
 ## 格式 1
+
+下文是早期存储布局草案。当前流实现与旧版本的拒绝规则见 [会话快照模型](#会话快照模型)。
 
 **状态：设计，尚未实现。** 今天的代码写的仍是旧的流（`"VMIASNAP"`、u32 格式号、一串 `{u32 type, u32 flags, u64 length, payload}` 节、END 节），本文其他各节里的 REGION、PAGES、FILE 等名字指的也是它。旧流的所有版本都只用于测试，从未公开；格式 1 从头设计，旧流的读者和旧的黄金快照一起删掉（见"迁移到格式 1"）。旧流的魔数相同，它的第 8–15 字节（u32 1、u32 0）在格式 1 里读作主版本 1、次版本 0、前言长度 0，前言长度小于 128 就拒绝，所以格式 1 的读者遇到旧流时明确地说："a snapshot of the stream format that came before format 1: this worker does not read it"。
 
@@ -358,7 +380,7 @@ guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿�
 
 **与 `execve` 共用一个原语。** "让本进程的其他线程都离开 guest 代码并等它们做到"只有一份实现，`kernel_signal_stop_others(task, how)`（core/task/sys_signal.h）：标记线程、经 `HostThread.interrupt` 打断、等待时放锁和重新持锁、10 ms 的再打断、线程停下或离开时的唤醒都在这里。两个调用者只差处置：`execve` 的 `kernel_exec_end_threads` 用 `KERNEL_STOP_END`（标为 `exiting` 并挂 SIGKILL，线程到达内核时结束，等它们离开线程表），快照用 `KERNEL_STOP_PARK`（设 `freezing`，线程停在 `kernel_signal_park` 直到 `kernel_signal_thaw`）。宿主只需提供 `HostThread.interrupt`、在系统调用退出和安全点调用 `kernel_signal_park`、在线程结束时 `kernel_task_unlink`。Windows x64 worker 三者都有：`HostThread.interrupt` 是 `windows_thread_interrupt`（引擎的 kick、线程的中断事件、内核等待），`handle_syscall` 在 `kernel_syscall_exit` 之后、`shadow_safe_point` 在投递信号之后调用 `kernel_signal_park`，所以它的线程可以冻结和放行；`tests/windows/test_thread_stop.c`（Wine 下由 `tests/windows/run.sh` 运行）用真实的 Windows 线程验证：在 guest 代码里计算（经 kick 到安全点）、睡在 `windows_wait_interruptible`、睡在内核等待的线程都停下、冻结期间不动、放行后继续，第二次冻结照样停下，最后 `kernel_exec_end_threads` 用同一原语结束它们。
 
-**拍摄本身也只有一份。** `kernel_snapshot_take(control, save, out)` 取锁、冻结、列出停下的线程（主线程在前）、经 `KernelSnapshotSave.thread_state` 向宿主要每个线程的 TLS 和 `clear_child_tid`，然后写快照，返回时线程仍停着；`kernel_snapshot_resume` 放行。Linux 的 `take_snapshot` 写文件、`fsync`、改名，Windows 的 `take_snapshot` 把字节交给控制管道；`snapshot-exit` 在快照完整之后结束进程。
+**进程捕获。** `kernel_snapshot_take(control, save, out)` 取锁、冻结并列出停下的线程，经 `KernelSnapshotSave.thread_state` 向宿主要每个线程的 TLS 和 `clear_child_tid`，然后写快照。返回时线程仍处于冻结状态，由 `kernel_snapshot_resume` 放行。Linux 在本进程完成写入、`fsync` 和改名。Windows 把字节交给控制管道，`snapshot-exit` 等客户端发布文件并确认后才结束源进程。
 
 控制线程有自己的 `KernelTask`（不链入进程），它屏蔽全部信号，用 `read()` 读 FIFO 而不用 stdio：`fork` 前的 `fflush(NULL)` 会等待它正在读的 stdio 流。
 
@@ -474,7 +496,9 @@ wine elfrun-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\
 
 改一节的格式时：在 `core/snapshot/snapshot.c` 的 `sections[]` 里升它的版本，读者保留旧版本的分支，`tests/core` 里加旧形式的读取测试，并用 `tests/snapshot-compat/add.sh` 加一个新构建写的黄金快照。改一种文件记录时同样升 `KernelSnapshotFileKind.version`。改容器层（前言、目录、块索引、编码）时同样加黄金快照，并在 `tests/core/test_snapshot_format.c` 里加旧形式的读取测试。
 
-## 迁移到格式 1
+## 迁移到格式 1 的原始草案
+
+本节保留原布局提案的工作量估算。当前的迁移以 [会话快照模型](#会话快照模型) 为准，历史黄金快照用于验证旧格式拒绝。
 
 **删掉。** 旧流的写者和读者（`core/snapshot/snapshot.c` 的流部分、`shared_run_end` 在流上向前看的做法改成在 REGIONS 的记录上看）；进程表第 0 版的两种内存布局和它们的升级（`core/snapshot/snapshot_process_table.c` 的表版本 2、3，`tests/core/test_snapshot_process_table.c` 的相应测试）；HEADER 第 0 版（固定 6 个特性字）；所有"末尾增长、旧记录没有就读作 0"的分支（REGION 的种类、PROCESS 的 vDSO 字段），在格式 1 里它们都是记录的必有字段；`tests/snapshot-compat` 的 11 个条目；`add.sh` 只为旧构建存在的选项（`--expect-user`、`--guest`、`--expected-by`）。进程表的升级规则（凭据取 `--user` 的）随表版本 2 一起删掉，`run.sh` 的 `--user 4242:4242` 保留：格式 1 的快照都带凭据，恢复后显示自己的身份，这仍然检查 worker 的 `--user` 不改变它们。
 
@@ -526,7 +550,7 @@ wine elfrun-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\
 
 ## 黄金快照
 
-（下面是旧流的条目。迁移到格式 1 时它们全部删掉，换成格式 1 写的 6 个，见"迁移到格式 1"。）
+以下条目来自历史构建，供当前流格式的拒绝测试使用。
 
 `tests/snapshot-compat/` 里每个目录是一个条目，由某个构建的某个 worker 拍下的 `tests/linux/snapshot.c` guest：
 
@@ -534,7 +558,7 @@ wine elfrun-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\
 - `snapshot.gz`：快照，gzip 压缩后约 45 KB。
 - `expected.out`：恢复后 guest 的标准输出，逐行。
 
-`tests/snapshot-compat/run.sh --linux W [--windows W] OUT` 用当前构建恢复每个条目（Linux worker，以及条目允许时 Wine 下的 Windows x64 影子 worker），要求输出与 `expected.out` 完全相同。每次恢复都给 `--user 4242:4242`：带凭据的快照显示它自己的身份（`user 0 0`），凭据之前的构建（表版本 2）写的显示 worker 的（`user 4242 4242`），这就检查了升级规则。check_build 的 R 在 M 之后运行，用 M 建好的两个 worker，几秒内完成。
+`tests/snapshot-compat/run.sh --linux W [--windows W] OUT` 用当前构建尝试恢复每个旧条目，要求返回 125、报告版本不支持、guest 输出为空。check_build 的 R 在 M 之后运行并复用 M 构建的 worker。
 
 条目：
 
@@ -548,7 +572,7 @@ wine elfrun-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\
 | `0969e86-windows-counter`、`-windows-state` | 0969e86 | Wine 下的 Windows | 第 1 版 |
 | `7198e11-linux-shm` | 7198e11（第一个带 TMPFS 节的构建） | Linux | 第 1 版；`/dev/shm` 的文件（TMPFS 节）、打开的 tmpfs 文件（文件种类 TMPFS）和 tmpfs 文件的共享映射（REGION 的 `REGION_TMPFS_FILE`） |
 
-所有条目都由 Linux worker 和 Wine 下的 Windows worker 恢复，共 22 次。
+所有条目都在 Linux worker 和 Wine 下的 Windows worker 上检查，共 22 次。
 
 **加一个条目**（发布时，以及改了某节或某种文件记录格式的提交里）：
 

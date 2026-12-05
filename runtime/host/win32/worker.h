@@ -62,6 +62,7 @@ typedef struct {
     // worker takes control commands on (host/win32/control.h), such as taking a snapshot; absent:
     // none.
     HANDLE snapshot;
+    unsigned snapshot_index;
     const char *remap;
     HANDLE control;
 } WindowsWorkerOptions;

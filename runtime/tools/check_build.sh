@@ -40,10 +40,9 @@
 # M  Snapshots cross hosts: the Linux x86-64 worker's go on in the Windows x64 worker under
 #    wine and the other way (tests/migrate/run.sh). Needs an x86-64 Linux host; skipped where wine
 #    is missing.
-# R  Golden snapshots (tests/snapshot-compat): every snapshot that older builds and this one wrote
-#    is restored by this build's Linux x86-64 worker and, under wine, its Windows x64 shadow worker,
-#    and goes on as it did (runtime/refactor/11-snapshot.md, "黄金快照"). Runs after M, with M's
-#    workers. Needs an x86-64 Linux host; without wine, the Linux worker alone.
+# R  Retired snapshot formats (tests/snapshot-compat): the Linux x86-64 worker and, under Wine,
+#    the Windows x64 shadow worker reject the historical corpus before running guest code.
+#    Runs after M with its workers. Without Wine, the Linux worker runs alone.
 # U  External conformance suites (tests/external): the vendored trees match their UPSTREAM.txt digests,
 #    and the smoke subsets of LTP and gVisor, built with zig, run on x86-64 linux-native (the
 #    oracle), the Linux worker and, where wine is present, the Windows x64 worker

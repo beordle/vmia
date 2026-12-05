@@ -335,7 +335,7 @@ def run_linux_snapshots(args):
     directory = REPOSITORY / 'tests/snapshot-compat'
     with tempfile.TemporaryDirectory(prefix='baseline-snapshots-') as temporary:
         raw = Path(temporary)
-        row = {'case': 'snapshot.restore', 'result': 'FAIL'}
+        row = {'case': 'snapshot.reject-obsolete', 'result': 'FAIL'}
         try:
             result = run(['sh', directory / 'run.sh', '--linux', args.worker, raw], timeout=240)
             corpus = [manifest.parent.name for manifest in directory.glob('*/manifest')
@@ -344,13 +344,34 @@ def run_linux_snapshots(args):
             passed = sum((raw / f'{entry}-linux.verdict').is_file() and
                          (raw / f'{entry}-linux.verdict').read_text().startswith(f'{entry}-linux: ok\n')
                          for entry in corpus)
-            row['detail'] = f'{passed}/{len(corpus)} restored'
+            row['detail'] = f'{passed}/{len(corpus)} obsolete images refused'
             if result.returncode == 0 and corpus and passed == len(corpus):
                 row['result'] = 'PASS'
             print(result.stdout.decode(errors='replace'), end='')
         except (OSError, subprocess.TimeoutExpired) as error:
             row['detail'] = str(error)
     save_report(args, 'linux-worker-x86_64', 'linux-worker-x86_64-snapshots', [row], starting_revision)
+
+
+def run_session_snapshots(args):
+    if args.platform != 'windows-crossover' or host.system() != 'Darwin' or host.machine() != 'arm64':
+        raise ValueError('windows-crossover requires an Apple Silicon macOS host')
+    starting_revision = clean_revision()
+    script = FIXTURES.parent / 'windows_session_checkpoint.py'
+    row = {'case': 'snapshot.session', 'result': 'PASS', 'fixture_sha256': file_sha256(args.fixture)}
+    try:
+        result = run([sys.executable, script, args.worker, args.fixture, args.crossover_wine, args.crossover_bottle],
+                     timeout=240)
+        detail = result.stdout.decode(errors='replace') + result.stderr.decode(errors='replace')
+        atomic_write(args.out / 'raw' / 'windows-crossover-snapshot.session.log', detail)
+        if result.returncode:
+            row.update(result='FAIL', detail=detail.strip().splitlines()[-1] if detail.strip() else str(result.returncode))
+    except (OSError, subprocess.TimeoutExpired) as error:
+        row.update(result='FAIL', detail=str(error))
+    print(f"{row['result']} snapshot.session {row.get('detail', '')}".rstrip(), flush=True)
+    save_report(args, args.platform, 'windows-crossover-session-snapshots', [row], starting_revision)
+    if row['result'] == 'FAIL':
+        raise SystemExit(1)
 
 
 def main():
@@ -381,6 +402,14 @@ def main():
     snapshots.add_argument('--worker', type=lambda p: Path(p).resolve(), required=True)
     snapshots.add_argument('--out', type=Path, required=True)
     snapshots.add_argument('--markdown', type=Path)
+    session = actions.add_parser('session-snapshots', help='run same-host whole-session checkpoint regressions')
+    session.add_argument('--platform', choices=('windows-crossover',), required=True)
+    session.add_argument('--worker', type=lambda p: Path(p).resolve(), required=True)
+    session.add_argument('--fixture', type=lambda p: Path(p).resolve(), required=True)
+    session.add_argument('--crossover-wine', type=lambda p: Path(p).resolve(), required=True)
+    session.add_argument('--crossover-bottle', required=True)
+    session.add_argument('--out', type=Path, required=True)
+    session.add_argument('--markdown', type=Path)
     args = parser.parse_args()
     if args.action == 'build':
         for architecture in dict.fromkeys(args.arch):
@@ -389,6 +418,8 @@ def main():
         try:
             if args.action == 'linux-snapshots':
                 run_linux_snapshots(args)
+            elif args.action == 'session-snapshots':
+                run_session_snapshots(args)
             else:
                 run_probes(args)
         except ValueError as error:

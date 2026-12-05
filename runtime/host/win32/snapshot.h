@@ -14,14 +14,60 @@
 #include <windows.h>
 
 #include "image.h"
+#include "host_file.h"
 #include "../../abi/isa_policy.h"
 #include "core/task/program.h"
 #include "core/snapshot/snapshot.h"
+#include "core/instance/instance.h"
 
 struct KernelProcFs;
+struct WindowsSnapshotProcess;
+
+enum { WIN_CHECKPOINT_IDLE, WIN_CHECKPOINT_FREEZE, WIN_CHECKPOINT_CAPTURE,
+       WIN_CHECKPOINT_ABORT, WIN_CHECKPOINT_EXIT, WIN_CHECKPOINT_RESTORE, WIN_CHECKPOINT_RUN };
+enum { WIN_MEMBER_WAIT, WIN_MEMBER_FREEZING, WIN_MEMBER_FROZEN, WIN_MEMBER_CAPTURED, WIN_MEMBER_DONE };
+
+typedef struct {
+    uint32_t pid, host;
+    volatile LONG state;
+    int error;
+    uint64_t size;
+    int64_t lease;
+} WindowsCheckpointMember;
+
+typedef struct {
+    int64_t lease[2];
+    uint64_t restored_key;
+} WindowsCheckpointPipe;
+
+// This staging area belongs to the Windows broker and its workers. It is
+// never serialized. References in the file index the session catalog.
+typedef struct WindowsCheckpoint {
+    volatile LONG phase, enabled, capture_index;
+    LONG capture_generation;
+    unsigned count;
+    WindowsCheckpointMember member[SNAPSHOT_SESSION_LIMIT];
+    WindowsFileRecord descriptions[SNAPSHOT_SESSION_OBJECT_LIMIT];
+    WindowsCheckpointPipe pipes[SNAPSHOT_SESSION_OBJECT_LIMIT];
+} WindowsCheckpoint;
+
+typedef struct {
+    KernelInstanceShared kernel;
+    WindowsCheckpoint checkpoint;
+} WindowsSharedInstance;
+
+extern WindowsCheckpoint *windows_checkpoint;
+
+WindowsSharedInstance *windows_snapshot_map_instance(HANDLE section);
+int windows_snapshot_open_file(HANDLE file, const void **data, size_t *size);
+int windows_snapshot_join(HANDLE section, const struct WindowsSnapshotProcess *process, int enable);
+int windows_snapshot_wait_release(void);
+int windows_snapshot_ready(unsigned member);
+int windows_snapshot_session_pipe(KernelSnapshotRestore *restore, const KernelSnapshotHostPipe *record,
+                                  GuestFdResource *out);
 
 // The worker's process, as its snapshots see it.
-typedef struct {
+typedef struct WindowsSnapshotProcess {
     KernelProcess *process;
     KernelFiles *files;
     WindowsImage *image;       // its memory, allocations and heap
@@ -47,6 +93,11 @@ const char *windows_snapshot_restore(HANDLE file, const WindowsSnapshotProcess *
                                      const GuestIsaTranslator *translator,
                                      int (*thread)(KernelSnapshotRestore *restore,
                                                    const KernelSnapshotThreadRecord *record, KernelTask **task),
+                                     const KernelSnapshotRestoredThreads *threads, GuestIsaPolicy *isa,
+                                     char *message, size_t capacity);
+const char *windows_snapshot_restore_member(HANDLE file, unsigned index, const WindowsSnapshotProcess *process,
+                                     const char *remap, const GuestIsaTranslator *translator,
+                                     int (*thread)(KernelSnapshotRestore *, const KernelSnapshotThreadRecord *, KernelTask **),
                                      const KernelSnapshotRestoredThreads *threads, GuestIsaPolicy *isa,
                                      char *message, size_t capacity);
 
