@@ -1,5 +1,6 @@
 #include "broker.h"
 #include "audio.h"
+#include "audio_devices.h"
 #include "children.h"
 #include "signals.h"
 #include "worker_options.h"
@@ -267,18 +268,31 @@ static void reap_sockets(Instance *instance) {
     kernel_broker_socket_reap(&broker.sockets, instance->objects, drop_socket);
 }
 
+typedef struct {
+    KernelBrokerRequest request;
+    char id[WINDOWS_AUDIO_DEVICE_ID];
+} AudioSelectRequest;
+
+_Static_assert(sizeof(AudioSelectRequest) <= sizeof(SocketPinRequest), "audio request fits broker message buffer");
+
 static int serve_host_device(const Connection *connection, DWORD pid, const void *message, DWORD size,
                              KernelBrokerReply *reply, HANDLE *remote) {
     KernelBrokerRequest request;
     if (size < sizeof(request)) return 0;
     memcpy(&request, message, sizeof(request));
+    bool select = request.operation == KERNEL_BROKER_AUDIO_SELECT;
     if (request.operation != KERNEL_BROKER_SERIAL_LIST && request.operation != KERNEL_BROKER_SERIAL_OPEN &&
-        request.operation != KERNEL_BROKER_AUDIO_ROUTE) return 0;
+        request.operation != KERNEL_BROKER_AUDIO_ROUTE && !select) return 0;
     *reply = (KernelBrokerReply){.error = -LINUX_EINVAL, .handle = -1};
-    if (size != sizeof(request) || request.magic != KERNEL_BROKER_MAGIC || request.version != KERNEL_BROKER_VERSION ||
-        request.reserved) return 1;
+    if (size != (select ? sizeof(AudioSelectRequest) : sizeof(request)) ||
+        request.magic != KERNEL_BROKER_MAGIC || request.version != KERNEL_BROKER_VERSION || request.reserved)
+        return 1;
     if (!connection->requester || !pid || request.process != pid) {
         reply->error = -LINUX_EPERM;
+    } else if (select) {
+        const char *id = (const char *)message + offsetof(AudioSelectRequest, id);
+        if ((request.handle == 0 || request.handle == 1) && *id && memchr(id, 0, WINDOWS_AUDIO_DEVICE_ID))
+            reply->error = windows_audio_select(request.handle != 0, id);
     } else if (request.operation == KERNEL_BROKER_AUDIO_ROUTE) {
         if (request.handle == 0 || request.handle == 1)
             reply->error = windows_audio_set_attached(request.handle != 0);
@@ -578,13 +592,17 @@ static int call_locked(const void *request, DWORD length, void *reply, DWORD rep
     return ok ? 0 : -LINUX_EIO;
 }
 
-static int call(const KernelBrokerRequest *request, KernelBrokerReply *reply) {
+static int call_message(const void *request, DWORD length, KernelBrokerReply *reply) {
     if (!member_state.pipe) return -LINUX_EIO;
     AcquireSRWLockExclusive(&member_state.lock);
     if (!member_state.connection) member_state.connection = connect_broker();
-    int error = call_locked(request, sizeof(*request), reply, sizeof(*reply));
+    int error = call_locked(request, length, reply, sizeof(*reply));
     ReleaseSRWLockExclusive(&member_state.lock);
     return error;
+}
+
+static int call(const KernelBrokerRequest *request, KernelBrokerReply *reply) {
+    return call_message(request, sizeof(*request), reply);
 }
 
 int windows_broker_serial_list(uint64_t *out) {
@@ -609,6 +627,17 @@ int windows_broker_audio_set_attached(bool attached) {
     KernelBrokerRequest request = kernel_broker_request(KERNEL_BROKER_AUDIO_ROUTE, GetCurrentProcessId(), attached);
     KernelBrokerReply reply;
     int error = call(&request, &reply);
+    return error ? error : reply.error;
+}
+
+int windows_broker_audio_select(bool input, const char *id) {
+    AudioSelectRequest message = {.request = kernel_broker_request(KERNEL_BROKER_AUDIO_SELECT,
+                                                                   GetCurrentProcessId(), input)};
+    size_t length = strlen(id);
+    if (!length || length >= sizeof(message.id)) return -LINUX_EINVAL;
+    memcpy(message.id, id, length + 1);
+    KernelBrokerReply reply;
+    int error = call_message(&message, sizeof(message), &reply);
     return error ? error : reply.error;
 }
 

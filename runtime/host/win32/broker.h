@@ -62,5 +62,6 @@ void windows_broker_reap_sockets(Instance *instance);
 int windows_broker_serial_list(uint64_t *out);
 int windows_broker_serial_open(unsigned port, HANDLE *out);
 int windows_broker_audio_set_attached(bool attached);
+int windows_broker_audio_select(bool input, const char *id);
 
 #endif

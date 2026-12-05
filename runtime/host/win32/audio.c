@@ -1,4 +1,5 @@
 #include "audio.h"
+#include "audio_devices.h"
 
 #include "core/errno_map.h"
 #include "core/event/shared_pipe.h"
@@ -7,6 +8,7 @@
 
 #include <mmsystem.h>
 #include <stdio.h>
+#include <string.h>
 
 enum { RATE = 48000, PERIOD_MS = 10, MONO_BYTES = RATE * PERIOD_MS / 1000 * 2,
        STEREO_BYTES = MONO_BYTES * 2, QUEUE = 4 };
@@ -23,6 +25,13 @@ typedef struct {
 } AudioBuffer;
 
 typedef enum { AUDIO_STOPPED, AUDIO_ATTACHED, AUDIO_DETACHED } AudioRoute;
+typedef enum { SET_ROUTE, SELECT_OUTPUT, SELECT_INPUT } AudioOperation;
+
+typedef struct {
+    AudioOperation operation;
+    AudioRoute route;
+    char id[WINDOWS_AUDIO_DEVICE_ID];
+} AudioRequest;
 
 // The audio thread owns the WinMM handles. Serialize broker requests until that thread
 // acknowledges each route change, without holding this lock across a driver call.
@@ -41,7 +50,10 @@ static struct {
     ULONGLONG output_retry, input_retry, last_play, detached_due;
     uint64_t played, captured, discarded, silence;
     unsigned next_play, next_record;
-    AudioRoute route, requested_route; // route_lock
+    char selected[2][WINDOWS_AUDIO_DEVICE_ID]; // indexed by input, owned by the audio thread
+    bool running, pending; // route_lock
+    AudioRequest request;
+    int result;
 } audio;
 
 static WAVEFORMATEX format(WORD channels) {
@@ -92,10 +104,7 @@ static void retire_capture(void) {
     for (unsigned i = 0; i < QUEUE; ++i) audio.record[i].header = (WAVEHDR){0};
 }
 
-static BOOL open_speaker(void) {
-    WAVEFORMATEX pcm = format(2);
-    HWAVEOUT speaker;
-    if (waveOutOpen(&speaker, WAVE_MAPPER, &pcm, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) return FALSE;
+static bool prepare_speaker(HWAVEOUT speaker) {
     audio.speaker = speaker;
     for (unsigned i = 0; i < QUEUE; ++i) {
         AudioBuffer *buffer = &audio.play[i];
@@ -105,10 +114,7 @@ static BOOL open_speaker(void) {
     return TRUE;
 }
 
-static BOOL open_microphone(void) {
-    WAVEFORMATEX pcm = format(1);
-    HWAVEIN microphone;
-    if (waveInOpen(&microphone, WAVE_MAPPER, &pcm, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) return FALSE;
+static bool prepare_microphone(HWAVEIN microphone) {
     audio.microphone = microphone;
     for (unsigned i = 0; i < QUEUE; ++i) {
         AudioBuffer *buffer = &audio.record[i];
@@ -117,6 +123,96 @@ static BOOL open_microphone(void) {
             waveInAddBuffer(audio.microphone, &buffer->header, sizeof(WAVEHDR)) != MMSYSERR_NOERROR) return FALSE;
     }
     return waveInStart(audio.microphone) == MMSYSERR_NOERROR;
+}
+
+static void report_open(bool input, const char *id, UINT index) {
+    if (!audio.stats) return;
+    char device[16] = "mapper";
+    if (index != WAVE_MAPPER) snprintf(device, sizeof(device), "%u", index);
+    fprintf(stderr, "elfrun audio: opened direction=%s id=%s index=%s played_bytes=%llu captured_bytes=%llu\n",
+            input ? "input" : "output", id, device,
+            (unsigned long long)audio.played, (unsigned long long)audio.captured);
+}
+
+static bool open_speaker(void) {
+    UINT index;
+    if (!windows_audio_resolve_device(false, audio.selected[0], &index)) return false;
+    WAVEFORMATEX pcm = format(2);
+    HWAVEOUT speaker;
+    if (waveOutOpen(&speaker, index, &pcm, 0, 0, CALLBACK_NULL) || !prepare_speaker(speaker))
+        return false;
+    report_open(false, audio.selected[0], index);
+    return true;
+}
+
+static bool open_microphone(void) {
+    UINT index;
+    if (!windows_audio_resolve_device(true, audio.selected[1], &index)) return false;
+    WAVEFORMATEX pcm = format(1);
+    HWAVEIN microphone;
+    if (waveInOpen(&microphone, index, &pcm, 0, 0, CALLBACK_NULL) || !prepare_microphone(microphone))
+        return false;
+    report_open(true, audio.selected[1], index);
+    return true;
+}
+
+static int open_error(MMRESULT error) {
+    switch (error) {
+    case MMSYSERR_BADDEVICEID:
+    case MMSYSERR_NODRIVER: return -LINUX_ENODEV;
+    case MMSYSERR_ALLOCATED: return -LINUX_EBUSY;
+    case MMSYSERR_NOMEM: return -LINUX_ENOMEM;
+    case WAVERR_BADFORMAT: return -LINUX_EINVAL;
+    default: return -LINUX_EIO;
+    }
+}
+
+static int select_speaker(UINT index, const char *id) {
+    HWAVEOUT replacement = NULL;
+    WAVEFORMATEX pcm = format(2);
+    MMRESULT error = waveOutOpen(audio.speaker ? &replacement : NULL, index, &pcm, 0, 0,
+                                 audio.speaker ? CALLBACK_NULL : WAVE_FORMAT_QUERY);
+    if (error) return open_error(error);
+    if (replacement) {
+        retire_playback();
+        if (!prepare_speaker(replacement)) {
+            retire_playback();
+            return -LINUX_EIO;
+        }
+        audio.last_play = GetTickCount64();
+        report_open(false, id, index);
+    }
+    audio.output_retry = 0;
+    return 0;
+}
+
+static int select_microphone(UINT index, const char *id) {
+    HWAVEIN replacement = NULL;
+    WAVEFORMATEX pcm = format(1);
+    MMRESULT error = waveInOpen(audio.microphone ? &replacement : NULL, index, &pcm, 0, 0,
+                                audio.microphone ? CALLBACK_NULL : WAVE_FORMAT_QUERY);
+    if (error) return open_error(error);
+    if (replacement) {
+        retire_capture();
+        if (!prepare_microphone(replacement)) {
+            retire_capture();
+            return -LINUX_EIO;
+        }
+        report_open(true, id, index);
+    }
+    audio.input_retry = 0;
+    return 0;
+}
+
+static int select_device(bool input, const char *id) {
+    UINT index;
+    if (!windows_audio_resolve_device(input, id, &index)) return -LINUX_ENODEV;
+    if (!strcmp(audio.selected[input], id)) return 0;
+    // If a stream is open, try opening the new device before retiring the working one.
+    // With no host handle, query format support without activating the hardware.
+    int error = input ? select_microphone(index, id) : select_speaker(index, id);
+    if (!error) strcpy(audio.selected[input], id);
+    return error;
 }
 
 static void pump_playback(ULONGLONG now) {
@@ -216,12 +312,7 @@ static void pump_detached(ULONGLONG now, bool capture) {
     }
 }
 
-static AudioRoute apply_route(AudioRoute active, ULONGLONG now) {
-    AcquireSRWLockShared(&route_lock);
-    AudioRoute requested = audio.requested_route;
-    ReleaseSRWLockShared(&route_lock);
-    if (requested == active || requested == AUDIO_STOPPED) return requested;
-
+static void apply_route(AudioRoute requested, ULONGLONG now) {
     if (requested == AUDIO_DETACHED) {
         retire_playback();
         retire_capture();
@@ -235,12 +326,30 @@ static AudioRoute apply_route(AudioRoute active, ULONGLONG now) {
                 requested == AUDIO_DETACHED ? "detached" : "attached",
                 (unsigned long long)audio.played, (unsigned long long)audio.captured,
                 (unsigned long long)audio.discarded, (unsigned long long)audio.silence);
+}
+
+static AudioRoute apply_request(AudioRoute active, ULONGLONG now) {
+    AcquireSRWLockShared(&route_lock);
+    bool running = audio.running, pending = audio.pending;
+    AudioRequest request = audio.request;
+    ReleaseSRWLockShared(&route_lock);
+    if (!running) return AUDIO_STOPPED;
+    if (!pending) return active;
+
+    int error = 0;
+    if (request.operation == SET_ROUTE) {
+        if (active != request.route) apply_route(request.route, now);
+        active = request.route;
+    } else {
+        error = select_device(request.operation == SELECT_INPUT, request.id);
+    }
 
     AcquireSRWLockExclusive(&route_lock);
-    if (audio.route != AUDIO_STOPPED) audio.route = requested;
+    audio.result = error;
+    audio.pending = false;
     WakeAllConditionVariable(&route_changed);
     ReleaseSRWLockExclusive(&route_lock);
-    return requested;
+    return active;
 }
 
 static DWORD WINAPI audio_main(void *argument) {
@@ -248,7 +357,7 @@ static DWORD WINAPI audio_main(void *argument) {
     AudioRoute route = AUDIO_ATTACHED;
     while (WaitForSingleObject(audio.stop, 5) == WAIT_TIMEOUT) {
         ULONGLONG now = GetTickCount64();
-        route = apply_route(route, now);
+        route = apply_request(route, now);
         if (route == AUDIO_STOPPED) break;
         bool capture = capture_requested();
         if (!capture) {
@@ -272,6 +381,8 @@ static DWORD WINAPI audio_main(void *argument) {
 DWORD windows_audio_start(struct Instance *instance, int stats) {
     if (kernel_tmpfs_attach(&audio.tmp, instance, "/tmp")) return ERROR_INVALID_DATA;
     audio.stats = stats;
+    strcpy(audio.selected[0], "default");
+    strcpy(audio.selected[1], "default");
     audio.stop = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!audio.stop) {
         DWORD error = GetLastError();
@@ -281,7 +392,7 @@ DWORD windows_audio_start(struct Instance *instance, int stats) {
     AcquireSRWLockExclusive(&route_lock);
     audio.thread = CreateThread(NULL, 0, audio_main, NULL, 0, NULL);
     DWORD error = audio.thread ? ERROR_SUCCESS : GetLastError();
-    if (audio.thread) audio.route = audio.requested_route = AUDIO_ATTACHED;
+    if (audio.thread) audio.running = true;
     ReleaseSRWLockExclusive(&route_lock);
     if (audio.thread) return ERROR_SUCCESS;
     CloseHandle(audio.stop);
@@ -289,23 +400,38 @@ DWORD windows_audio_start(struct Instance *instance, int stats) {
     return error;
 }
 
-int windows_audio_set_attached(bool attached) {
-    AudioRoute requested = attached ? AUDIO_ATTACHED : AUDIO_DETACHED;
+static int request_audio(const AudioRequest *request) {
     AcquireSRWLockExclusive(&requests);
     AcquireSRWLockExclusive(&route_lock);
-    if (audio.route != AUDIO_STOPPED) audio.requested_route = requested;
-    while (audio.route != AUDIO_STOPPED && audio.route != requested)
-        SleepConditionVariableSRW(&route_changed, &route_lock, INFINITE, 0);
-    int error = audio.route == requested ? 0 : -LINUX_ENODEV;
+    if (audio.running) {
+        audio.request = *request;
+        audio.pending = true;
+        while (audio.running && audio.pending)
+            SleepConditionVariableSRW(&route_changed, &route_lock, INFINITE, 0);
+    }
+    int error = audio.running ? audio.result : -LINUX_ENODEV;
     ReleaseSRWLockExclusive(&route_lock);
     ReleaseSRWLockExclusive(&requests);
     return error;
 }
 
+int windows_audio_set_attached(bool attached) {
+    AudioRequest request = {.operation = SET_ROUTE, .route = attached ? AUDIO_ATTACHED : AUDIO_DETACHED};
+    return request_audio(&request);
+}
+
+int windows_audio_select(bool input, const char *id) {
+    AudioRequest request = {.operation = input ? SELECT_INPUT : SELECT_OUTPUT};
+    size_t length = strlen(id);
+    if (!length || length >= sizeof(request.id)) return -LINUX_EINVAL;
+    memcpy(request.id, id, length + 1);
+    return request_audio(&request);
+}
+
 void windows_audio_stop(void) {
     if (!audio.thread) return;
     AcquireSRWLockExclusive(&route_lock);
-    audio.route = audio.requested_route = AUDIO_STOPPED;
+    audio.running = false;
     WakeAllConditionVariable(&route_changed);
     ReleaseSRWLockExclusive(&route_lock);
     SetEvent(audio.stop);
