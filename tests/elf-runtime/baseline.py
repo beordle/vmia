@@ -35,6 +35,7 @@ CAPABILITIES = {
     'wine.eventlog': 'Wine EventLog 冷启动',
     'wine.defaultinstall': 'Wine DefaultInstall 冷启动分段',
     'wine.wow64': 'Wine WoW64 PE32',
+    'wine.wow64-gui': 'Wine WoW64 Wayland 窗口',
     'core.fd-table': '文件描述符表',
     'fs.directory-cookies': '目录读取与位置恢复',
     'fd.epoll-eventfd': 'eventfd 与 epoll',

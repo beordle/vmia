@@ -23,7 +23,7 @@ from suite import check_x86_static, clean_environment, clean_instances, expect, 
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
 WINE_CHECKS = {'wine.cmd': 'cmd', 'wine.eventlog': 'eventlog', 'wine.defaultinstall': 'install',
-               'wine.wow64': 'wow64'}
+               'wine.wow64': 'wow64', 'wine.wow64-gui': 'wow64-gui'}
 DIRECTORY_COOKIES = 'fs.directory-cookies'
 PIPE_WAKE = 'fd.pipe-wake'
 PIPE_SIGNAL = 'fd.pipe-signal'
@@ -292,7 +292,7 @@ def run_probes(args):
                 check = WINE_CHECKS[name]
                 command = [sys.executable, FIXTURES.parent / 'macos_x64_wine.py', args.worker,
                            args.wine_rootfs, '--vmia', args.vmia, '--check', check]
-                if check == 'wow64' and args.wine_home:
+                if check in ('wow64', 'wow64-gui') and args.wine_home:
                     command += ['--wine-home', args.wine_home]
                 result = run(command, timeout=cold_start_timeout(check) + 35)
                 expect(result, 0)
