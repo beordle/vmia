@@ -16,6 +16,7 @@
 // (or to fail, when it does not block) for the wake point the operation names.
 
 #include "core/instance/instance_limits.h"
+#include "core/net/socket_options.h"
 #include "core/instance/process_table.h"
 #include "core/event/wake.h"
 #include "core/task/clock.h"
@@ -31,7 +32,7 @@ enum {
     KERNEL_UNIX_PATH = 108,          // sun_path
     KERNEL_UNIX_SCM_MAX = 253,       // SCM_MAX_FD: files in one message
     KERNEL_UNIX_AREA_MAGIC = 0x58554b45, // "EKUX"
-    KERNEL_UNIX_AREA_VERSION = 4,
+    KERNEL_UNIX_AREA_VERSION = 5,
 };
 
 // shutdown(2)'s bits, as Linux keeps them (RCV_SHUTDOWN, SEND_SHUTDOWN).
@@ -106,6 +107,7 @@ typedef struct {
     KernelUnixCredentials credentials;      // its own, captured at socketpair, listen and connect
     uint32_t sndbuf, rcvbuf;
     int32_t receive_low_water;
+    KernelSocketLinger linger;
     KernelTimeval receive_timeout, send_timeout;
     uint32_t sent;     // bytes charged to it for its messages still queued somewhere
     uint32_t charged;  // how many of those messages
@@ -269,6 +271,8 @@ int kernel_unix_set_option(KernelUnix *unix_view, uint32_t ref, unsigned option,
 // A non-null replacement sets the endpoint's timeout. A non-null previous reads the old one.
 int kernel_unix_timeout(KernelUnix *view, uint32_t ref, int writing, const KernelTimeval *replacement,
                         KernelTimeval *previous);
+int kernel_unix_linger(KernelUnix *view, uint32_t ref, const KernelSocketLinger *replacement,
+                       KernelSocketLinger *previous);
 // SO_PEERCRED.
 int kernel_unix_peer_credentials(KernelUnix *unix_view, uint32_t ref, KernelUnixCredentials *out);
 

@@ -268,12 +268,10 @@ Guest sockets are host sockets. Those on the guest's own addresses (loopback, th
 
 ### Socket options
 
-What an internet socket's options read back, their defaults, ranges and errors are Linux's, on every host (`core/net/sockopt.c`, kept in the socket's `KernelSocketState` in `core/net/socket.c`, so processes that share the socket see the same; an accepted connection takes its listener's). `SO_RCVTIMEO`, `SO_SNDTIMEO`, `SO_SNDLOWAT` and a datagram socket's `SO_RCVLOWAT` are `core/net/socket.c`'s own (10-network.md) and act in core's waits. The others are handed to the host socket in one place (`host_apply` in `core/net/socket.c`); where the host has no such option, or refuses the value, the value is kept and reads back but does not act:
+What an internet socket's options read back, their defaults, ranges and errors are Linux's, on every host (`core/net/sockopt.c`, kept in the socket's `KernelSocketState` in `core/net/socket.c`, so processes that share the socket see the same; an accepted connection takes its listener's). `SO_RCVTIMEO`, `SO_SNDTIMEO`, `SO_LINGER`, `SO_RCVLOWAT`, `SO_SNDLOWAT`, the `SO_TIMESTAMP*` options, `SO_DOMAIN` and `SO_PROTOCOL` are `core/net/socket.c`'s own (10-network.md) and act in core's waits and close. The others are handed to the host socket in one place (`host_apply` in `core/net/socket.c`); where the host has no such option, or refuses the value, the value is kept and reads back but does not act:
 
 | Option | Linux host | Windows | macOS |
 | --- | --- | --- | --- |
-| `SO_LINGER` | `SO_LINGER` | `SO_LINGER`, seconds cut to 65535 | `SO_LINGER_SEC` |
-| `SO_RCVLOWAT` of a TCP socket | yes | kept only | yes |
 | `SO_PRIORITY` | yes | kept only | kept only |
 | `TCP_CORK` | yes | kept only | `TCP_NOPUSH` |
 | `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT` | yes | yes | `TCP_KEEPALIVE` for the idle time |
@@ -440,4 +438,4 @@ Windows x64 的异步抢占由翻译块入口轮询，信号在调度栈交付�
 | Go 的异步抢占（SIGURG）后运行时状态损坏 | go.stress、go.build、go.test-sync、go.test-nethttp（go.test-time 时过时不过） | `SIGSEGV ... runtime.(*unwinder).next`（`addr=0x118`，在 GC 的 `scanstack` 里）、`fatal error: G waiting list is corrupted`、`fatal error: fault`，时有时无；`GODEBUG=asyncpreemptoff=1` 时 go.stress 三次全过，默认三次失败两次；绑到一个 CPU（`taskset -c 0 wine ...`）不改善，四次全失败。与上文已修的多 CPU 竞争（直接跳转的链接、写监视）不是一回事：链接的撕裂要两个 CPU 同时取指和改写，Go 没有可写的代码也就没有写监视；修了那两个之后的 Windows worker 仍待复查 | Go 把信号上下文里的 PC 压到 goroutine 栈上、改 PC 为 `asyncPreempt`；kick（`worker/win32_x86_64.c` 的 `kick_thread`：SuspendThread、`x86_shadow_steer` 到安全点）之后交给处理函数的上下文，Go 由它恢复或回溯时走进了不该走的帧。需要在 Windows worker 上对照 Linux worker 的安全点取上下文的方式查：处理函数看到的 RIP/RSP 是否就是被打断的那条 guest 指令的。单独立项。main 上的最终构建独占运行 go.stress（默认异步抢占）退出 0，见上一行；两边合并后没有在 wine 下复跑 |
 | ~~Windows `fork` 的描述符不共享 tmpfs 偏移~~ | sqlite.wal（`reads.N` 在 `/tmp`） | 子进程的写从偏移 0 开始，互相覆盖：读者的输出只剩 80 行（Linux 2000 行）；RESULT 不受影响，矩阵判为通过 | 已修（实例对象号，见上文"tmpfs：Windows `fork` 的描述符不共享偏移"）；应用矩阵没有在 wine 下复跑 |
 | Windows `fork` 不继承 socket | go.test-osexec 的 `TestExtraFilesRace`（`ExtraFiles` 传监听 socket） | 子进程的 fd 3 是 `EBADF` | 见上文"Windows `fork` 的限制" |
-| ~~`SO_DOMAIN`、`SO_ACCEPTCONN`~~ | ~~尚未遇到（两个 worker 都是 `ENOPROTOOPT`）~~ | — | 已消除：internet socket 由 `core/net/sockopt.c` 回答，`AF_UNIX` 由 `core/net/unix_socket.c` |
+| ~~`SO_DOMAIN`、`SO_ACCEPTCONN`~~ | ~~尚未遇到（两个 worker 都是 `ENOPROTOOPT`）~~ | — | 已消除：internet socket 由 `core/net/socket.c` 回答（`SO_ACCEPTCONN` 交给主机），`AF_UNIX` 由 `core/net/unix_socket.c` |

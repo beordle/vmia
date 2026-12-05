@@ -198,6 +198,15 @@ static int event_fork_prepare(void *obj, int32_t child, int undo) {
     return event->instance ? kernel_object_hold(event->instance->objects, event->id, child, undo) : 0;
 }
 
+static int event_after_fork(void *obj, int in_child) {
+    KernelEvent *event = obj;
+    if (in_child && !event->instance) {
+        kernel_mutex_init(&event->local_lock);
+        kernel_wq_forked(&event->watch.queue);
+    }
+    return 0;
+}
+
 static void event_description_created(void *obj, GuestFileDescription *wrapper) {
     KernelEvent *event = obj;
     event->wrapper = wrapper;
@@ -384,6 +393,7 @@ static const KernelFileOps eventfd_ops = {
     .describe = eventfd_describe,
     .close = event_close,
     .fork_prepare = event_fork_prepare,
+    .after_fork = event_after_fork,
 };
 
 int64_t kernel_eventfd_create(GuestFdTable *table, uint32_t initial, unsigned flags) {
@@ -572,6 +582,7 @@ static const KernelFileOps timerfd_ops = {
     .describe = timerfd_describe,
     .close = event_close,
     .fork_prepare = event_fork_prepare,
+    .after_fork = event_after_fork,
 };
 
 static int ts_to_ns(KernelTimespec ts, int64_t *out) {
@@ -1441,12 +1452,13 @@ static void unsubscribe_all(SubscribedWaiter *subs, size_t count) {
 // the host can sleep on it (KernelHostPollOps.wait_native). A socket waits for what its host
 // handle needs (guest_socket_wait_events).
 static void hold_native(KernelEpollRegistry *reg, GuestFileDescription *file, GuestFdResource res, uint32_t events,
-                        SubscribedWaiter *subs, size_t *nsubs, KernelHostWait *natives, size_t *nnatives) {
+                        SubscribedWaiter *subs, size_t *nsubs, KernelHostWait *natives, size_t *nnatives,
+                        int *recheck) {
+    if (guest_socket_resource(res)) events = guest_socket_wait_events(res, events, recheck);
     if (!file || !reg->host_poll.wait_native || res.kind == GUEST_FILE_KERNEL) return;
     uintptr_t sock = 0;
     if (reg->host_poll.is_host_socket && reg->host_poll.is_host_socket(res, &sock)) return;
     subs[(*nsubs)++] = (SubscribedWaiter){.ref = guest_file_retain(file)};
-    if (guest_socket_resource(res)) events = guest_socket_wait_events(res, events);
     natives[(*nnatives)++] = (KernelHostWait){.resource = res, .file = file,
                                             .events = events, .ready = UINT32_MAX};
 }
@@ -1485,7 +1497,8 @@ typedef struct SleepHolds {
 
 static SleepHolds *sleeping_holds;
 
-void kernel_epoll_forked(void) {
+void kernel_epoll_forked(KernelEpollRegistry *reg) {
+    for (KernelEpoll *ep = reg->epolls; ep; ep = ep->next) kernel_wq_forked(&ep->ctrl_wq);
     for (SleepHolds *holds = sleeping_holds; holds; holds = holds->next) {
         for (size_t i = 0; i < holds->count; ++i)
             if (holds->subs[i].ref) guest_file_release(holds->subs[i].ref);
@@ -1952,20 +1965,21 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
             if (!w->armed) continue;
             GuestFdResource res = *guest_file_resource(w->file);
             uint32_t wait_events = edge_wait_events(w, res, &suppressed_host);
-            if (wait_events) hold_native(reg, w->file, res, wait_events, subs, &nsubs, natives, &nnatives);
-            if (res.kind == GUEST_FILE_KERNEL && res.ops && res.ops->wait_queue) {
+            if (wait_events)
+                hold_native(reg, w->file, res, wait_events, subs, &nsubs, natives, &nnatives, &suppressed_host);
+            if ((res.kind == GUEST_FILE_KERNEL || guest_socket_resource(res)) && res.ops && res.ops->wait_queue) {
                 KernelWaiterQueue *q_rd = res.ops->wait_queue(res.metadata, 0);
                 KernelWaiterQueue *q_wr = res.ops->wait_queue(res.metadata, 1);
                 if (q_rd && nsubs < max_subs) {
                     subs[nsubs].q = q_rd;
-                    subs[nsubs].ref = guest_fd_acquire(reg->files, w->fd);
+                    subs[nsubs].ref = guest_file_retain(w->file);
                     subs[nsubs].w = (KernelWaiter){.blocker = &blocker, .interest_mask = 0};
                     kernel_wq_add(q_rd, &subs[nsubs].w);
                     ++nsubs;
                 }
                 if (q_wr && q_wr != q_rd && nsubs < max_subs) {
                     subs[nsubs].q = q_wr;
-                    subs[nsubs].ref = guest_fd_acquire(reg->files, w->fd);
+                    subs[nsubs].ref = guest_file_retain(w->file);
                     subs[nsubs].w = (KernelWaiter){.blocker = &blocker, .interest_mask = 0};
                     kernel_wq_add(q_wr, &subs[nsubs].w);
                     ++nsubs;
@@ -2027,7 +2041,7 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
                     if (wait_events && reg->host_poll.is_host_socket(res, &sock)) {
                         pfds[k++] = (WSAPOLLFD){
                             .fd = (SOCKET)sock,
-                            .events = linux_to_wsapoll_events(guest_socket_wait_events(res, wait_events)),
+                            .events = linux_to_wsapoll_events(guest_socket_wait_events(res, wait_events, &suppressed_host)),
                             .revents = 0,
                         };
                     }
@@ -2041,7 +2055,7 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
                         wait_ms = ms > INT_MAX ? INT_MAX : (int)ms;
                     }
                 }
-                if (has_other_native && (wait_ms < 0 || wait_ms > 5)) wait_ms = 5;
+                if ((has_other_native || suppressed_host) && (wait_ms < 0 || wait_ms > 5)) wait_ms = 5;
 
                 if (reg->hooks.unlock_before_sleep) reg->hooks.unlock_before_sleep(reg->hooks.ctx);
                 kernel_blocker_enter_interruptible(&blocker);
@@ -2176,13 +2190,13 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
         blocker.wake_cb = use_wsapoll ? win_self_wake_cb : NULL;
         blocker.wake_ctx = use_wsapoll ? reg : NULL;
 #endif
-        int any_ready_after_sub = 0;
+        int any_ready_after_sub = 0, recheck_host = 0;
         for (size_t i = 0; i < count; ++i) {
             if (fds[i].fd < 0) continue;
             const GuestFdResource *res = guest_fd_get(reg->files, fds[i].fd);
             uint32_t interest = fds[i].events;
             if (res) hold_native(reg, guest_fd_file(reg->files, fds[i].fd), *res, interest,
-                                 subs, &nsubs, natives, &nnatives);
+                                 subs, &nsubs, natives, &nnatives, &recheck_host);
             if (!res || !res->ops || !res->ops->wait_queue) continue;
             KernelWaiterQueue *q_rd = res->ops->wait_queue(res->metadata, 0);
             KernelWaiterQueue *q_wr = res->ops->wait_queue(res->metadata, 1);
@@ -2211,6 +2225,10 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
                 any_ready_after_sub = 1;
         }
 
+        if (recheck_host) {
+            int64_t cap = kernel_clock_monotonic_ns() + EDGE_RECHECK_NS;
+            if (effective_deadline_ns < 0 || cap < effective_deadline_ns) effective_deadline_ns = cap;
+        }
         if (any_ready_after_sub) {
             unsubscribe_all(subs, nsubs);
             if (subs != stack_subs) free(subs);
@@ -2234,7 +2252,7 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
                         uint32_t interest = fds[i].events;
                         pfds[k++] = (WSAPOLLFD){
                             .fd = (SOCKET)sock,
-                            .events = linux_to_wsapoll_events(guest_socket_wait_events(*res, interest)),
+                            .events = linux_to_wsapoll_events(guest_socket_wait_events(*res, interest, &recheck_host)),
                             .revents = 0,
                         };
                     }
@@ -2248,7 +2266,7 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
                         wait_ms = ms > INT_MAX ? INT_MAX : (int)ms;
                     }
                 }
-                if (has_other_native && (wait_ms < 0 || wait_ms > 5)) wait_ms = 5;
+                if ((has_other_native || recheck_host) && (wait_ms < 0 || wait_ms > 5)) wait_ms = 5;
                 if (reg->hooks.unlock_before_sleep) reg->hooks.unlock_before_sleep(reg->hooks.ctx);
                 kernel_blocker_enter_interruptible(&blocker);
                 if (!signal_pending()) WSAPoll(pfds, (ULONG)k, wait_ms);

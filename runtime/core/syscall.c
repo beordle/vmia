@@ -7,6 +7,7 @@
 #include "core/mm/mm.h"
 #include "core/fs/mount_space.h"
 #include "net/identity.h"
+#include "core/net/socket.h"
 #include "core/task/sys_cred.h"
 #include "core/fd/sys_file.h"
 #include "sys_misc.h"
@@ -369,7 +370,7 @@ static int dup3_guest(GuestFdTable *files, const uint64_t args[6]) {
 
 // close: beside the other KSYS_LOCK_PATH calls where the open file allows it (fd_table.h, "Locking").
 static int64_t close_guest(KernelTask *task, const GuestHost *host, int fd) {
-    if (!kernel_lock_files_shared(task)) return guest_fd_close(host->files, fd);
+    if (!kernel_lock_files_shared(task)) return guest_socket_close_fd(host->files, fd);
     int result = guest_fd_close_concurrent(host->files, fd);
     return result == 1 ? KERNEL_RESTART_EXCLUSIVE : result;
 }

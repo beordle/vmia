@@ -143,12 +143,16 @@ core/task/seccomp.c
 include host/posix
 host/darwin/host_sync.c
 host/posix/host_memory.c
+host/posix/host_socket.c
+host/posix/poll_wait.c
 
 [host-linux]
 include host/posix
 host/linux/host_sync.c
 host/linux/host_wake.c
 host/posix/host_memory.c
+host/posix/host_socket.c
+host/posix/poll_wait.c
 host/posix/host_file.c
 host/posix/host_events.c
 host/posix/interval_timer.c
@@ -159,6 +163,7 @@ host/posix/ipc.c
 include host/win32
 host/win32/host_sync.c
 host/win32/host_memory.c
+host/win32/host_socket.c
 
 # A host's services that need no engine, which its tests (tests/linux, tests/windows) build with
 # core/ alone: the instance broker, host processes, files, pipes, threads and signals.
@@ -231,7 +236,6 @@ host/darwin/darwin_guest.c
 host/darwin/instance_shared.c
 host/darwin/darwin_file.c
 host/darwin/proxy_fs.c
-host/darwin/fd_events.c
 host/posix/host_events.c
 host/darwin/unix_message.c
 host/darwin/guest_futex.c

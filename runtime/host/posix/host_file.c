@@ -846,7 +846,7 @@ static int file_poll_description(void *object, int create, KernelObjectId *id) {
             if (error) return error;
             file->objects = instance->objects;
             kernel_host_ready_register(instance, &file->readiness, file->poll_id, (uintptr_t)file->fd,
-                                       KERNEL_HOST_READY_FILE);
+                                       KERNEL_HOST_READY_FILE, NULL, NULL);
 #ifdef __linux__
             int flags = file_get_flags(file);
             if (flags >= 0 && (flags & KOPEN_ACCMODE) != KOPEN_RDONLY)
@@ -1226,7 +1226,8 @@ static int handoff_get(KernelFiles *files, struct Instance *instance, int64_t ha
     if (kernel_object_valid(id)) {
         file->objects = instance->objects;
         file->poll_id = id;
-        kernel_host_ready_register(instance, &file->readiness, id, (uintptr_t)file->fd, KERNEL_HOST_READY_FILE);
+        kernel_host_ready_register(instance, &file->readiness, id, (uintptr_t)file->fd,
+                                   KERNEL_HOST_READY_FILE, NULL, NULL);
     }
     return 0;
 }
