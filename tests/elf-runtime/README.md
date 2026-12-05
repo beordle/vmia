@@ -58,6 +58,21 @@ Wine 9.17 的冷启动采样可给 `./vmia run` 加 `-e WINEDEBUG=+timestamp,+wi
 
 修复宿主调用的中断窗口后，三轮无 Wine 跟踪的空前缀运行均成功，耗时 121.05、30.80 和 45.84 秒。第一轮的宿主侧日志时间戳在 `DefaultInstall` 前半段显示了约 41 秒的间隔，完整启动仍有长尾。单次信号回归另用测试构建扩大了宿主调用入口和最后一次中断检查后的窗口，分别复现并验证了两处漏中断。
 
+121.05 秒一轮只留下前半段的首尾日志。随后两轮同时采集 Wine 日志和管道请求，启动耗时 112.21 秒和 46.84 秒。前半段从无窗口驱动的日志到加载 `cryptdlg.dll`，实测如下（单位为秒）。
+
+| 阶段 | 112.21 秒一轮 | 46.84 秒一轮 |
+| --- | ---: | ---: |
+| 无窗口驱动日志到 `DefaultInstall` 入口 | 0.036 | 0.028 |
+| `DefaultInstall` 入口到首个 DLL | 4.893 | 2.186 |
+| 首尾 DLL 生成与嵌入资源注册 | 23.695 | 9.562 |
+| 最后一个 DLL 到 `RegisterDlls` | 2.333 | 1.140 |
+| `RegisterDlls` 到加载 `cryptdlg.dll` | 4.116 | 1.174 |
+| 前半段合计 | 35.073 | 14.090 |
+
+两轮都生成了 701 个文件。DLL 循环分别完成 31,002 和 31,003 次 wineserver 请求，累计读取回复 13.24 和 4.62 秒。长轮中 `set_key_value`、`create_key`、`close_handle` 三类请求合计等回复 10.63 秒。最长的单次 `set_key_value` 用了 406 毫秒，几乎都在 wineserver 读到请求之前，服务端开始写回复到客户端读完约 26 微秒。`kernelbase.dll` 注册到下个文件的 2.84 秒内完成了 3,511 次请求。此次采样未复现漏唤醒或安装超时。
+
+用相同的 Rosetta 参数额外选 `--case wine.defaultinstall`，可从空前缀检查 `DefaultInstall`、DLL 生成、`RegisterDlls` 和 `cryptdlg.dll` 注册按顺序出现，同时验证 `cmd.exe /c ver` 正常输出。用例用 Wine 时间戳分段记录耗时，沿用冷启动的超时保护。
+
 ## 共享 Go 回归
 
 `app.go-preempt` 检查默认异步抢占和 GC 回溯。`app.go-stress` 直接构建应用矩阵里的 `tests/apps/guest/stress.go`，保留对线程、定时器、GC 和 1,600 次 HTTP 回环请求的验证。两个用例共用静态 PIE 构建、`GOMAXPROCS=2` 和预期输出。结果记录 ELF 的 SHA-256，方便用同一份产物做 Linux 对照。

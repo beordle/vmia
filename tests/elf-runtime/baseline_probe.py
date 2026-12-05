@@ -21,7 +21,7 @@ from suite import check_x86_static, clean_environment, clean_instances, expect, 
 
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
-WINE_CHECKS = {'wine.cmd': 'cmd', 'wine.eventlog': 'eventlog'}
+WINE_CHECKS = {'wine.cmd': 'cmd', 'wine.eventlog': 'eventlog', 'wine.defaultinstall': 'install'}
 DIRECTORY_COOKIES = 'fs.directory-cookies'
 PIPE_WAKE = 'fd.pipe-wake'
 PIPE_SIGNAL = 'fd.pipe-signal'
@@ -265,7 +265,7 @@ def run_probes(args):
     if args.wine_rootfs:
         if args.platform != 'macos-rosetta' or not args.vmia:
             raise ValueError('--wine-rootfs requires --platform macos-rosetta and --vmia')
-        selected += tuple(WINE_CHECKS)
+        selected += ('wine.cmd', 'wine.eventlog')
     selected = tuple(dict.fromkeys(args.case or selected))
     available = set(cases)
     if isolated:
