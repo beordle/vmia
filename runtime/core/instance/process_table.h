@@ -260,6 +260,7 @@ void kernel_ptable_attach(KernelProcessTable *table, KernelPidTable *records, co
 // in the memory its processes share (core/instance/instance.h, KernelInstanceShared); held only while that
 // state changes, never across a host call.
 void kernel_ptable_lock_word(KernelProcessTable *table, _Atomic uint32_t *word);
+int kernel_ptable_try_lock_word(KernelProcessTable *table, _Atomic uint32_t *word);
 void kernel_ptable_unlock_word(_Atomic uint32_t *word);
 
 // ---- Processes and threads ----------------------------------------------------------------------

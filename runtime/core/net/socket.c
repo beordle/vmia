@@ -1,5 +1,6 @@
 #include "core/net/socket.h"
 #include "core/errno_map.h"
+#include "core/event/kernel_lock.h"
 #include "core/fd/file_io.h"
 #include "core/fs/tmpfs.h"
 #include "core/instance/instance.h"
@@ -59,7 +60,10 @@ typedef struct pollfd NativePoll;
 enum {
     LINUX_AF_UNIX = 1, LINUX_AF_INET = 2, LINUX_AF_INET6 = 10, LINUX_STREAM = 1, LINUX_TCP = 6, LINUX_IPV6 = 41,
     LINUX_DGRAM = 2, LINUX_UDP = 17,
-    LINUX_SOL_SOCKET = 1, LINUX_TCP_INFO = 11, LINUX_MSG_OOB = 1, LINUX_MSG_PEEK = 2, LINUX_MSG_CTRUNC = 0x8,
+    LINUX_SOL_SOCKET = 1, LINUX_TCP_INFO = 11, LINUX_TCP_INQ = 36,
+    LINUX_SO_TIMESTAMP = 29, LINUX_SO_TIMESTAMPNS = 35,
+    LINUX_SO_TIMESTAMP_NEW = 63, LINUX_SO_TIMESTAMPNS_NEW = 64,
+    LINUX_MSG_OOB = 1, LINUX_MSG_PEEK = 2, LINUX_MSG_CTRUNC = 0x8,
     LINUX_MSG_TRUNC = 0x20, LINUX_MSG_DONTWAIT = 0x40, LINUX_MSG_WAITALL = 0x100,
     LINUX_MSG_NOSIGNAL = 0x4000, LINUX_MSG_ERRQUEUE = 0x2000, LINUX_MSG_WAITFORONE = 0x10000,
     LINUX_MSG_CMSG_CLOEXEC = 0x40000000,
@@ -78,6 +82,11 @@ typedef struct {
     int short_send;
 } SocketMessageInfo;
 
+typedef struct {
+    KernelTimespec value;
+    unsigned option;
+} SocketReceiveTimestamp;
+
 typedef struct SocketEgress SocketEgress;
 
 typedef struct {
@@ -87,13 +96,14 @@ typedef struct {
     SocketEgress *egress;        // what the instance's egress handler made of it; NULL: nothing yet
     KernelSocketState local_state, *state;
     unsigned flags, family, type;
+    int capture_packet_timestamp;
     KernelObjects *description_objects;
     KernelObjectId description;
     GuestFileDescription *file;
     KernelDescriptionStatus *status;
     Instance *instance;
     KernelHostReadySource readiness;
-    KernelWakeWatch dns_watch;
+    KernelWakeWatch udp_watch;
 #ifndef _WIN32
     char local_name[GUEST_UNIX_PATH + 1];
     int32_t pair_creator;
@@ -148,38 +158,61 @@ int guest_socket_passcred(GuestFdResource resource) {
 }
 
 // The instance's loopback network: see its section below.
-enum { LOOPBACK_OUTSIDE = 1, LOOPBACK_DROP = 2 };
+enum { LOOPBACK_OUTSIDE = 1, LOOPBACK_DROP = 2, LOOPBACK_QUEUED = 3 };
 static Instance *loopback_of(const SocketObject *socket);
 static SocketLength native_sockaddr(const KernelNetSockaddr *name, unsigned family, struct sockaddr_storage *out);
 static void loopback_release(SocketObject *socket, const KernelInetNames *names);
-static int loopback_destination(SocketObject *socket, struct sockaddr_storage *peer, SocketLength *size);
+static int loopback_destination(SocketObject *socket, struct sockaddr_storage *peer, SocketLength *size,
+                                const void *bytes, size_t length);
 static int loopback_received(SocketObject *socket, struct sockaddr_storage *peer);
+static int udp_autobind(SocketObject *socket);
+static void disconnect_udp_host(SocketObject *socket);
 static void egress_free(SocketObject *socket);
 static int socket_handoff_ready(const SocketObject *socket);
 static const KernelEgress *egress_handler(void);
+static int host_take_socket_error(NativeSocket handle);
 
-static void close_guest_socket(GuestFdResource resource) {
+static int socket_is_tcp(const SocketObject *socket);
+
+static void close_socket_description(GuestFdResource resource, int explicit_close) {
     SocketObject *socket = resource.metadata;
     socket_state_lock(socket);
     KernelInetNames names = socket->state->net;
     int pinned = socket->state->pin_attempted;
+    int may_linger = explicit_close && socket_is_tcp(socket) &&
+                     socket->state->linger.enabled && socket->state->linger.seconds > 0;
     socket_state_unlock(socket);
     Instance *instance = socket->instance;
     if (instance && instance->fetch_socket && socket->file &&
         instance->description_files[socket->description.index] == socket->file)
         instance->description_files[socket->description.index] = NULL;
-    if (socket->dns_watch.point) kernel_wake_unwatch(instance->wake, &socket->dns_watch);
+    if (socket->udp_watch.point) kernel_wake_unwatch(instance->wake, &socket->udp_watch);
     kernel_host_ready_unregister(&socket->readiness);
     egress_free(socket);
-    close_socket(socket->handle);
+    if (may_linger) kernel_block_begin_current();
+    host_socket_close((uintptr_t)socket->handle);
+    if (may_linger) kernel_block_end_current();
     kernel_object_put(socket->description_objects, socket->description);
     kernel_shared_epoll_host_closed(instance, socket->description);
     if (!socket->description_objects || !kernel_object_live(socket->description_objects, socket->description)) {
-        if (pinned && instance->reap_sockets) instance->reap_sockets(instance);
+        if (pinned && instance->reap_sockets) {
+            if (may_linger) kernel_block_begin_current();
+            instance->reap_sockets(instance);
+            if (may_linger) kernel_block_end_current();
+        }
         loopback_release(socket, &names);
-        if (instance && socket->type == LINUX_DGRAM) kernel_udp_dns_reap(instance);
+        if (instance && socket->type == LINUX_DGRAM) kernel_udp_reap(instance);
     }
     free(socket);
+}
+
+static void close_guest_socket(GuestFdResource resource) { close_socket_description(resource, 0); }
+static void close_guest_socket_explicit(GuestFdResource resource) { close_socket_description(resource, 1); }
+
+int guest_socket_close_fd(GuestFdTable *table, int fd) {
+    const GuestFdResource *resource = guest_fd_get(table, fd);
+    if (!resource || !guest_socket_resource(*resource)) return guest_fd_close(table, fd);
+    return guest_fd_close_with(table, fd, close_guest_socket_explicit);
 }
 
 static const KernelFileOps socket_file_ops;
@@ -266,6 +299,32 @@ static int write_output(const GuestSockets *sockets, uint64_t buffer, uint64_t l
     return 0;
 }
 
+int guest_socket_identity_option(const GuestSockets *sockets, const uint64_t args[6], int reading,
+                                 int32_t family, int32_t protocol) {
+    if (!reading) {
+        int32_t value;
+        if ((int32_t)args[4] < (int32_t)sizeof(value)) return -LINUX_EINVAL;
+        int error = read_value(sockets, args[3], &value, sizeof(value));
+        return error ? error : -LINUX_ENOPROTOOPT;
+    }
+    int32_t value = (uint32_t)args[2] == LINUX_SO_DOMAIN ? family : protocol;
+    uint32_t capacity;
+    int error = output_capacity(sockets, args[4], sizeof(value), &capacity);
+    // getsockopt writes the number of bytes copied, including a truncated or zero-length value.
+    return error ? error : write_output(sockets, args[3], args[4], capacity, &value, capacity);
+}
+
+int guest_socket_linger_read(const GuestSockets *sockets, const uint64_t args[6], KernelSocketLinger *linger) {
+    if ((int32_t)args[4] < (int32_t)sizeof(*linger)) return -LINUX_EINVAL;
+    return read_value(sockets, args[3], linger, sizeof(*linger));
+}
+
+int guest_socket_linger_write(const GuestSockets *sockets, const uint64_t args[6], KernelSocketLinger linger) {
+    uint32_t capacity;
+    int error = output_capacity(sockets, args[4], sizeof(linger), &capacity);
+    return error ? error : write_output(sockets, args[3], args[4], capacity, &linger, capacity);
+}
+
 static int write_address(const GuestSockets *sockets, uint64_t buffer, uint64_t length, uint32_t capacity,
                          const struct sockaddr_storage *native, const char *local_name) {
 #ifndef _WIN32
@@ -341,11 +400,102 @@ static unsigned socket_ready_kind(const SocketObject *socket) {
     return socket->state->listening ? KERNEL_HOST_READY_LISTENER : KERNEL_HOST_READY_STREAM;
 }
 
+static int socket_is_tcp(const SocketObject *socket) {
+    return socket->type == LINUX_STREAM && (socket->family == LINUX_AF_INET || socket->family == LINUX_AF_INET6);
+}
+
+static int socket_is_udp(const SocketObject *socket) {
+    return socket->type == LINUX_DGRAM && (socket->family == LINUX_AF_INET || socket->family == LINUX_AF_INET6);
+}
+
+static void configure_udp_timestamp(SocketObject *socket) {
+    if (socket_is_udp(socket))
+        socket->capture_packet_timestamp = !host_socket_set_receive_timestamp((uintptr_t)socket->handle, 1, 1);
+}
+
+static int apply_tcp_options(const SocketObject *socket, NativeSocket handle) {
+    if (!socket_is_tcp(socket)) return 0;
+    int error = socket->state->linger.enabled
+        ? host_socket_set_linger((uintptr_t)handle, socket->state->linger) : 0;
+    if (!error && socket->state->receive_timestamp)
+        error = host_socket_set_receive_timestamp((uintptr_t)handle, 1, 0);
+    return error;
+}
+
+static int inet_protocol(unsigned type) { return type == LINUX_DGRAM ? LINUX_UDP : LINUX_TCP; }
+
+static uint32_t filter_stream_readiness(uintptr_t native, uint32_t ready, void *context);
+
+static uint32_t udp_shutdown_ready(const KernelSocketState *state) {
+    unsigned closed = atomic_load(&state->udp_shutdown);
+    uint32_t ready = closed & KERNEL_UDP_SHUT_READ ? GUEST_EVENT_IN | GUEST_EVENT_RDNORM | GUEST_EVENT_RDHUP : 0;
+    if (closed == (KERNEL_UDP_SHUT_READ | KERNEL_UDP_SHUT_WRITE)) ready |= GUEST_EVENT_HUP;
+    return ready;
+}
+
+static int udp_latch_error(SocketObject *socket, int error) {
+    int empty = 0;
+    if (!atomic_compare_exchange_strong(&socket->state->udp_error, &empty, error)) return 0;
+    if (socket->udp_watch.point)
+        kernel_wake_notify(socket->instance->wake, socket->udp_watch.point, GUEST_EVENT_ERR);
+    return 1;
+}
+
+static void udp_note_error(SocketObject *socket, int error) {
+    if (udp_latch_error(socket, error)) kernel_host_ready_refresh(&socket->readiness);
+}
+
+static int udp_take_error(SocketObject *socket) {
+    if (!atomic_load(&socket->state->udp_error)) return 0;
+    int error = atomic_exchange(&socket->state->udp_error, 0);
+    if (error) kernel_host_ready_refresh(&socket->readiness);
+    return error;
+}
+
+static int udp_io_error(SocketObject *socket) {
+    int error = udp_take_error(socket);
+#ifdef __APPLE__
+    // Darwin can retain a pending UDP error on a send. Use the same consumption rule
+    // whether a readiness sampler has moved the error to the description or not.
+    if (!error && socket->state->udp_native_connected) {
+        int native_error = host_take_socket_error(socket->handle);
+        if (native_error > 0) error = native_error;
+    }
+#endif
+    return error;
+}
+
+static uint32_t udp_readiness(SocketObject *socket, uintptr_t native, uint32_t ready, int locked) {
+#ifdef __APPLE__
+    if (ready & (GUEST_EVENT_IN | GUEST_EVENT_RDNORM)) {
+        // The relay already holds its source list lock. Try the description lock without
+        // waiting because an I/O holder may be refreshing readiness from inside that lock.
+        int acquired = !locked && socket->status &&
+                       kernel_ptable_try_lock_word(socket->description_objects->processes, &socket->status->lock);
+        int take_error = (locked || acquired) && !atomic_load(&socket->state->udp_error);
+        int error = host_socket_udp_poll(native, &ready, take_error);
+        if (error) udp_latch_error(socket, error);
+        if (acquired) socket_state_unlock(socket);
+    }
+#else
+    (void)native;
+    (void)locked;
+#endif
+    return ready | udp_shutdown_ready(socket->state) | (atomic_load(&socket->state->udp_error) ? GUEST_EVENT_ERR : 0);
+}
+
+static uint32_t filter_udp_readiness(uintptr_t native, uint32_t ready, void *context) {
+    return udp_readiness(context, native, ready, 0);
+}
+
 static void socket_watch_ready(SocketObject *socket, unsigned kind) {
     Instance *instance = socket->instance;
-    kernel_host_ready_register(instance, &socket->readiness, socket->description, (uintptr_t)socket->handle, kind);
-    if (socket->type == LINUX_DGRAM && instance->egress && instance->egress->dns_query)
-        kernel_wake_watch(instance->wake, &socket->dns_watch, &socket->state->dns_changed);
+    KernelHostReadyFilter filter = kind == KERNEL_HOST_READY_STREAM ? filter_stream_readiness : NULL;
+    if (socket_is_udp(socket)) filter = filter_udp_readiness;
+    kernel_host_ready_register(instance, &socket->readiness, socket->description, (uintptr_t)socket->handle,
+                               kind, filter, socket_is_udp(socket) ? (void *)socket : (void *)socket->state);
+    if (socket_is_udp(socket))
+        kernel_wake_watch(instance->wake, &socket->udp_watch, &socket->state->udp_changed);
 }
 
 static void socket_description_created(void *obj, GuestFileDescription *file) {
@@ -368,11 +518,11 @@ static int share_socket(SocketObject *socket) {
         if (error) return error;
         socket->description_objects = instance->objects;
         socket->instance = instance;
+        socket->local_state.inode = socket->inode;
+        socket->local_state.family = socket->family;
+        socket->local_state.type = socket->type;
+        kernel_socket_state_init(instance, socket->description, &socket->local_state);
         socket->state = &instance->inet_sockets->records[socket->description.index];
-        *socket->state = socket->local_state;
-        socket->state->inode = socket->inode;
-        socket->state->family = socket->family;
-        socket->state->type = socket->type;
         if (socket->file) socket_description_created(socket, socket->file);
         socket_watch_ready(socket, socket_ready_kind(socket));
     }
@@ -436,6 +586,7 @@ static int adopt_socket(const GuestSockets *sockets, Instance *instance, uintptr
                              .description_objects = objects, .description = state.description, .status = status,
                              .state = &instance->inet_sockets->records[state.description.index]};
     socket_state_lock(socket);
+    configure_udp_timestamp(socket);
     unsigned kind = socket_ready_kind(socket);
     socket_state_unlock(socket);
     socket_watch_ready(socket, kind);
@@ -508,6 +659,7 @@ static int wrap_socket(const GuestSockets *sockets, NativeSocket handle, unsigne
     *object = (SocketObject){.handle = handle, .inode = (uint64_t)handle, .sockets = sockets, .flags = flags,
                              .family = family, .type = type, .state = &object->local_state};
     kernel_inet_options_init(&object->local_state.options);
+    configure_udp_timestamp(object);
     // Publish UDP egress state before the first send or wait can create a local queue/association.
     if (type == LINUX_DGRAM && egress_handler()) {
         error = share_socket(object);
@@ -540,7 +692,20 @@ int guest_socket_wrap_native(const GuestSockets *sockets, uintptr_t handle, unsi
     socklen_t tlen = sizeof(stype);
     (void)getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &tlen);
     unsigned kind = (stype == SOCK_DGRAM) ? LINUX_DGRAM : LINUX_STREAM;
-    return wrap_socket(sockets, fd, flags, family, kind, out);
+    struct linger linger = {0};
+    socklen_t linger_size = sizeof(linger);
+#if defined(__APPLE__) && defined(SO_LINGER_SEC)
+    (void)getsockopt(fd, SOL_SOCKET, SO_LINGER_SEC, &linger, &linger_size);
+#else
+    (void)getsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, &linger_size);
+#endif
+    int error = wrap_socket(sockets, fd, flags, family, kind, out);
+    if (!error) {
+        SocketObject *socket = out->metadata;
+        socket->state->linger = kernel_socket_linger_set((KernelSocketLinger){0},
+            (KernelSocketLinger){.enabled = linger.l_onoff, .seconds = linger.l_linger});
+    }
+    return error;
 #else
     (void)sockets; (void)flags; (void)out;
     close_socket((NativeSocket)handle);
@@ -604,7 +769,7 @@ static int make_socket(const GuestSockets *sockets, uint32_t family, uint32_t ty
     if (family != LINUX_AF_INET && family != LINUX_AF_INET6) return -97;
     unsigned kind = type & ~(GUEST_EVENT_NONBLOCK | GUEST_EVENT_CLOEXEC);
     if (kind != LINUX_DGRAM && kind != LINUX_STREAM) return -94;
-    if (protocol && protocol != (kind == LINUX_DGRAM ? LINUX_UDP : LINUX_TCP)) return -93;
+    if (protocol && protocol != (uint32_t)inet_protocol(kind)) return -93;
     NativeSocket handle;
     int error = open_inet_handle(family, kind, &handle);
     return error ? error : install_socket(sockets, handle, type, family, kind);
@@ -700,6 +865,66 @@ static int poll_handle(NativeSocket handle, short events, int timeout, short *re
     return 0;
 }
 
+static short stream_read_interest(void) {
+#ifdef POLLRDHUP
+    return POLLIN | POLLRDHUP;
+#else
+    return POLLIN;
+#endif
+}
+
+static int stream_read_ended(short revents) {
+#ifdef POLLRDHUP
+    return (revents & (POLLHUP | POLLRDHUP)) != 0;
+#else
+    return (revents & POLLHUP) != 0;
+#endif
+}
+
+static uint32_t filter_stream_readiness(uintptr_t native, uint32_t ready, void *context) {
+    KernelSocketState *state = context;
+    uint8_t terminal = atomic_load(&state->tcp_close);
+    if (terminal & KERNEL_TCP_RESET_PENDING) ready |= GUEST_EVENT_ERR | GUEST_EVENT_HUP;
+#if defined(_WIN32) || defined(__APPLE__)
+    else if (terminal & KERNEL_TCP_RESET_REPORTED) ready &= ~GUEST_EVENT_ERR;
+#ifdef __APPLE__
+    else if (ready & GUEST_EVENT_HUP) {
+        if (host_socket_stream_hangup_error(native)) ready |= GUEST_EVENT_ERR;
+        else if (host_socket_stream_close_wait(native)) {
+            atomic_fetch_or(&state->tcp_close, KERNEL_TCP_PEER_FIN);
+            ready = (ready & ~GUEST_EVENT_HUP) | GUEST_EVENT_IN | GUEST_EVENT_RDHUP;
+        }
+    }
+#else
+    else if ((ready & GUEST_EVENT_HUP) && !(ready & GUEST_EVENT_ERR) &&
+             !(terminal & KERNEL_TCP_PEER_FIN) && host_socket_stream_end(native) == 1) {
+        atomic_fetch_or(&state->tcp_close, KERNEL_TCP_PEER_FIN);
+    }
+#endif
+#endif
+    if (ready & (GUEST_EVENT_RDHUP | GUEST_EVENT_HUP))
+        return guest_poll_with_normal(ready | GUEST_EVENT_IN | GUEST_EVENT_RDHUP);
+    if (!(ready & (GUEST_EVENT_IN | GUEST_EVENT_RDNORM)) || (ready & GUEST_EVENT_ERR))
+        return ready;
+    NativeSocket handle = (NativeSocket)native;
+    int32_t threshold = atomic_load(&state->receive_low_water);
+    if (host_socket_stream_fin(native)) return ready | GUEST_EVENT_RDHUP;
+    char byte;
+    if (threshold <= 1) {
+#ifdef POLLRDHUP
+        return ready;
+#else
+        return recv(handle, &byte, 1, MSG_PEEK) == 0 ? ready | GUEST_EVENT_RDHUP : ready;
+#endif
+    }
+    int64_t queued = host_socket_stream_queued(native);
+    if (queued < 0 || queued >= threshold) return ready;
+    // Native EOF remains readable even while the last bytes are below the guest threshold.
+    if (!queued && recv(handle, &byte, 1, MSG_PEEK) == 0)
+        return ready | GUEST_EVENT_RDHUP;
+    return ready & ~(GUEST_EVENT_IN | GUEST_EVENT_RDNORM);
+}
+
 // A wait in the host may begin: the calling thread has no signal to take already. One that comes
 // meanwhile interrupts the host's wait (EINTR).
 static int may_wait(void) { return !(kernel_current && kernel_signal_deliverable(kernel_current)); }
@@ -770,6 +995,7 @@ typedef struct EgressAnswer {
     struct EgressAnswer *next;
     struct sockaddr_storage from; // the name server the query was sent to
     SocketLength from_size;
+    KernelTimespec arrival;
     size_t size;
     unsigned char bytes[];
 } EgressAnswer;
@@ -1036,18 +1262,19 @@ static int handshake_start(SocketEgress *egress, NativeSocket handle, unsigned f
 }
 
 // A new host socket for `socket`, after a proxied connection failed on the old one: a host socket
-// that connected once cannot connect again. Options the guest set on the old one are lost.
+// that connected once cannot connect again.
 static int renew_handle(SocketObject *socket) {
     NativeSocket handle;
     int error = open_inet_handle(socket->family, socket->type, &handle);
     if (error) return error;
-    if ((error = configure_handle(handle))) {
+    if ((error = configure_handle(handle)) || (error = apply_tcp_options(socket, handle))) {
         close_socket(handle);
         return error;
     }
     kernel_host_ready_replace(&socket->readiness, (uintptr_t)handle);
-    close_socket(socket->handle);
+    host_socket_close((uintptr_t)socket->handle);
     socket->handle = handle;
+    atomic_store(&socket->state->tcp_close, 0);
     return 0;
 }
 
@@ -1091,13 +1318,14 @@ static int stream_ready(const GuestSockets *sockets, SocketObject *socket, int64
 // datagrams come from, which must exist before the first one goes out.
 static int bind_any(SocketObject *socket) {
     struct sockaddr_storage local;
-    SocketLength size = sizeof(local);
+    int family = socket->family == LINUX_AF_INET ? AF_INET : AF_INET6;
     KernelNetEndpoint endpoint;
-    if (!getsockname(socket->handle, (struct sockaddr *)&local, &size)) {
-        endpoint_of(&local, &endpoint);
-        if (endpoint.port) return 0;
-    }
+    int length = host_socket_udp_local((uintptr_t)socket->handle, family, &local, sizeof(local));
+    if (length < 0) return length;
+    endpoint_of(&local, &endpoint);
+    if (endpoint.port) return 0;
     endpoint = (KernelNetEndpoint){.family = socket->family == LINUX_AF_INET ? KERNEL_NET_INET : KERNEL_NET_INET6};
+    SocketLength size;
     int error = native_of(&endpoint, socket->family, &local, &size);
     if (!error && bind(socket->handle, (const struct sockaddr *)&local, size)) error = -linux_error(net_error());
     return error;
@@ -1107,6 +1335,40 @@ static int bind_any(SocketObject *socket) {
 // for the handshake with the process locks dropped, also for a nonblocking socket: its first
 // proxied datagram goes out once the association is there. 0 or a negative errno.
 enum { UDP_RECHECK_MS = 5 };
+
+// Wait for the host queue and guest-side changes together. The current I/O holds a reference to
+// the file. Install the waiter under the description lock so shutdown cannot pass it unseen.
+static int wait_packet_events(const GuestSockets *sockets, SocketObject *socket, int writing, int64_t deadline) {
+    int udp = socket_is_udp(socket);
+    if (udp && !socket->status && share_socket(socket) > 0) socket_state_lock(socket);
+    KernelWakeWatch *watch = &socket->udp_watch;
+    if (!watch->point) {
+        NativeSocket handle = socket->handle;
+        short returned;
+        socket_before_wait(sockets, socket);
+        int error = wait_socket_events(handle, writing ? POLLOUT : POLLIN, deadline, udp ? UDP_RECHECK_MS : -1,
+                                       &returned);
+        socket_after_wait(sockets, socket);
+        return error;
+    }
+    if (deadline >= 0 && kernel_clock_monotonic_ns() >= deadline) return -LINUX_EAGAIN;
+    if (!may_wait()) return -LINUX_EINTR;
+    uint32_t interest = writing ? GUEST_EVENT_OUT : GUEST_EVENT_IN;
+    KernelThreadBlocker blocker;
+    kernel_blocker_init(&blocker);
+    KernelWaiter waiter = {.blocker = &blocker, .interest_mask = interest};
+    kernel_wq_add(&watch->queue, &waiter);
+    kernel_wake_arm(socket->instance->wake, watch->point);
+    // A different socket can enqueue between the empty read and arming this waiter.
+    if (writing || !kernel_udp_pending(socket->instance, socket->description)) {
+        socket_before_wait(sockets, socket);
+        host_socket_wait((GuestFdResource){.kind = GUEST_FILE_SOCKET, .metadata = socket}, interest, &blocker, deadline);
+        socket_after_wait(sockets, socket);
+    }
+    kernel_wq_remove(&watch->queue, &waiter);
+    kernel_blocker_destroy(&blocker);
+    return may_wait() ? 0 : -LINUX_EINTR;
+}
 
 static int wait_for_association(const GuestSockets *sockets, SocketObject *socket, int64_t deadline) {
     int64_t pause = UDP_RECHECK_MS * INT64_C(1000000);
@@ -1201,28 +1463,31 @@ static int associate(const GuestSockets *sockets, SocketObject *socket, const Ke
     return error;
 }
 
-// sendto (writing) or recvfrom of a host socket, waiting through `deadline` with the process locks
-// dropped. *peer_size 0 sends to the connected peer.
-static int64_t packet_io(const GuestSockets *sockets, SocketObject *socket, void *data, size_t size,
-                         struct sockaddr_storage *peer, SocketLength *peer_size, int mode, int64_t deadline, int writing) {
-    NativeSocket handle = socket->handle;
+// Send with the process locks dropped. *peer_size 0 sends to the connected peer.
+static int64_t send_host_packet(const GuestSockets *sockets, SocketObject *socket, void *data, size_t size,
+                                struct sockaddr_storage *peer, SocketLength *peer_size, int mode, int64_t deadline) {
     int64_t result;
-    socket_before_wait(sockets, socket);
     for (;;) {
-        if (writing) {
-            result = sendto(handle, (const char *)data, (int)size, mode,
-                            *peer_size ? (const struct sockaddr *)peer : NULL, *peer_size);
-        } else {
-            *peer_size = sizeof(*peer);
-            result = recvfrom(handle, (char *)data, (int)size, mode, (struct sockaddr *)peer, peer_size);
-        }
+        int error = socket_is_udp(socket) ? udp_io_error(socket) : 0;
+        if (error) return -error;
+        if (atomic_load(&socket->state->udp_shutdown) & KERNEL_UDP_SHUT_WRITE) return -LINUX_EPIPE;
+        NativeSocket handle = socket->handle;
+#ifdef __APPLE__
+        // Keep the description locked across a nonblocking native send so the relay cannot
+        // move a native error between the error check and the call.
+        int unlock = !socket_is_udp(socket);
+#else
+        int unlock = 1;
+#endif
+        if (unlock) socket_before_wait(sockets, socket);
+        result = host_socket_send_packet((uintptr_t)handle, data, size, mode, *peer_size ? peer : NULL,
+                                         (uint32_t)*peer_size);
+        if (unlock) socket_after_wait(sockets, socket);
         if (result >= 0) break;
-        result = -linux_error(net_error());
         if (!deadline || result != -LINUX_EAGAIN) break;
-        result = wait_socket(handle, writing, deadline);
+        result = wait_packet_events(sockets, socket, 1, deadline);
         if (result) break;
     }
-    socket_after_wait(sockets, socket);
     if (result >= 0) kernel_host_ready_refresh(&socket->readiness);
     return result;
 }
@@ -1235,7 +1500,7 @@ static int64_t send_along(const GuestSockets *sockets, SocketObject *socket, voi
                           struct sockaddr_storage *native, SocketLength *native_size, int mode, int64_t deadline) {
     if (route->action == KERNEL_EGRESS_REFUSE) return -route->error;
     if (route->action == KERNEL_EGRESS_DIRECT)
-        return packet_io(sockets, socket, data, size, native, native_size, mode, deadline, 1);
+        return send_host_packet(sockets, socket, data, size, native, native_size, mode, deadline);
     // First-use association has always finished before a nonblocking datagram can be sent.
     int64_t setup_deadline = deadline ? deadline : guest_socket_timeout_deadline(socket->state->send_timeout);
     int error = associate(sockets, socket, route->proxy, setup_deadline);
@@ -1246,7 +1511,7 @@ static int64_t send_along(const GuestSockets *sockets, SocketObject *socket, voi
     if (size) memcpy(packet + header, data, size);
     struct sockaddr_storage relay;
     SocketLength relay_size = socket_peer_native(&socket->state->relay, &relay);
-    int64_t result = packet_io(sockets, socket, packet, header + size, &relay, &relay_size, mode, deadline, 1);
+    int64_t result = send_host_packet(sockets, socket, packet, header + size, &relay, &relay_size, mode, deadline);
     free(packet);
     return result < 0 ? result : (int64_t)size;
 }
@@ -1262,15 +1527,26 @@ static int64_t send_along(const GuestSockets *sockets, SocketObject *socket, voi
 
 enum { DNS_WAIT_MS = 5000 }; // how long one step of an exchange may take
 
+static KernelTimespec udp_arrival(void) {
+    int64_t ns = kernel_clock_realtime_ns();
+    KernelTimespec arrival = {.sec = ns / 1000000000, .nsec = ns % 1000000000};
+    if (arrival.nsec < 0) {
+        --arrival.sec;
+        arrival.nsec += 1000000000;
+    }
+    return arrival;
+}
+
 // Queues `reply` for the socket to receive, from `from`.
 static int queue_answer(SocketObject *socket, const struct sockaddr_storage *from, SocketLength from_size,
                         const uint8_t *reply, size_t size) {
+    KernelTimespec arrival = udp_arrival();
     if (socket->instance) return kernel_udp_dns_enqueue(socket->instance, socket->description,
-                                                        socket_peer(from, socket->family, 0), reply, size);
+                                                        socket_peer(from, socket->family, 0), reply, size, arrival);
     SocketEgress *egress = egress_of(socket);
     EgressAnswer *answer = egress ? malloc(sizeof(*answer) + size) : NULL;
     if (!answer) return -LINUX_ENOMEM;
-    *answer = (EgressAnswer){.from = *from, .from_size = from_size, .size = size};
+    *answer = (EgressAnswer){.from = *from, .from_size = from_size, .arrival = arrival, .size = size};
     memcpy(answer->bytes, reply, size);
     EgressAnswer **tail = &egress->answers;
     while (*tail) tail = &(*tail)->next;
@@ -1428,6 +1704,18 @@ static int dns_datagram(const GuestSockets *sockets, SocketObject *socket, const
 // it first, whatever the name server's address; then one to the guest's own addresses goes to the
 // instance's socket of that name (the instance's loopback network, below), and any other where the
 // instance's handler says.
+static int udp_connected(const SocketObject *socket) {
+    return socket->state->net.connected || socket->state->routed_peer.family || socket->state->udp_native_connected;
+}
+
+static const KernelNetSockaddr *udp_zero_peer(const SocketObject *socket) {
+    if (!socket_is_udp(socket)) return NULL;
+    const KernelInetNames *names = &socket->state->net;
+    const KernelSocketPeer *routed = &socket->state->routed_peer;
+    if (names->connected && !names->peer.port) return &names->peer;
+    return routed->family && !routed->address.port ? &routed->address : NULL;
+}
+
 static int64_t send_packet(const GuestSockets *sockets, SocketObject *socket, void *data, size_t size,
                            struct sockaddr_storage *peer, SocketLength *peer_size, int mode, int64_t deadline) {
     const KernelEgress *handler = socket->family == LINUX_AF_UNIX ? NULL : egress_handler();
@@ -1438,17 +1726,35 @@ static int64_t send_packet(const GuestSockets *sockets, SocketObject *socket, vo
     struct sockaddr_storage *to = *peer_size ? peer : guest_peer_size ? &guest_peer : routed_size ? &routed : NULL;
     KernelNetEndpoint destination = {0};
     if (to) endpoint_of(to, &destination);
+    if (socket_is_udp(socket)) {
+        int address_error = *peer_size && !destination.port ? LINUX_EINVAL
+                          : !to && !udp_connected(socket) ? LINUX_EDESTADDRREQ : 0;
+        if (address_error) {
+            int error = udp_autobind(socket);
+            return error ? error : -address_error;
+        }
+        int error = udp_take_error(socket);
+        if (error) return -error;
+        if (atomic_load(&socket->state->udp_shutdown) & KERNEL_UDP_SHUT_WRITE) {
+            error = udp_io_error(socket);
+            return error ? -error : -LINUX_EPIPE;
+        }
+        if (!*peer_size && udp_zero_peer(socket) && !socket->state->udp_native_connected) {
+            udp_note_error(socket, LINUX_ECONNREFUSED);
+            return (int64_t)size;
+        }
+    }
     if (handler && to && destination.port == 53 && handler->dns_query) {
         SocketLength to_size = to == peer ? *peer_size : to == &guest_peer ? guest_peer_size : routed_size;
         int64_t result;
         if (dns_datagram(sockets, socket, handler, &destination, to, to_size, data, size, mode, deadline, &result))
             return result;
     }
-    int local = loopback_destination(socket, peer, peer_size);
-    if (local == LOOPBACK_DROP) return (int64_t)size;
+    int local = loopback_destination(socket, peer, peer_size, data, size);
+    if (local == LOOPBACK_QUEUED || local == LOOPBACK_DROP) return (int64_t)size;
     if (local != LOOPBACK_OUTSIDE) {
         if (local < 0) return local;
-        return packet_io(sockets, socket, data, size, peer, peer_size, mode, deadline, 1);
+        return send_host_packet(sockets, socket, data, size, peer, peer_size, mode, deadline);
     }
     KernelEgressRoute route = {.action = KERNEL_EGRESS_DIRECT};
     if (handler && to) egress_route(KERNEL_EGRESS_DATAGRAM, &destination, &route);
@@ -1460,25 +1766,26 @@ static int64_t send_packet(const GuestSockets *sockets, SocketObject *socket, vo
     return send_along(sockets, socket, data, size, &route, &destination, peer, peer_size, mode, deadline);
 }
 
-// A datagram the socket receives: an answer of the DNS hook first, then what the host socket
-// receives. A datagram from the relay comes from the address in its header; one that is malformed
+// A datagram the socket receives: a committed guest datagram or DNS answer first, then what the
+// host socket receives. A datagram from the relay comes from the address in its header; one that is malformed
 // or a fragment is dropped, and so is any from other than the peer of a socket connected through
 // the handler, and any the instance's loopback network does not let the socket see
 // (loopback_received).
-static int64_t read_dns_answer(SocketObject *socket, void *data, size_t size, struct sockaddr_storage *peer,
-                               SocketLength *peer_size, int peek) {
+static int64_t read_queued_datagram(SocketObject *socket, void *data, size_t size, struct sockaddr_storage *peer,
+                                    SocketLength *peer_size, int peek, KernelTimespec *arrival) {
     if (socket->instance) {
         KernelSocketPeer sender;
-        int64_t result = kernel_udp_dns_read(socket->instance, socket->description, &sender, data, size, peek);
+        int64_t result = kernel_udp_read(socket->instance, socket->description, &sender, data, size, peek, arrival);
         if (result >= 0) *peer_size = socket_peer_native(&sender, peer);
         return result;
     }
     SocketEgress *egress = socket->egress;
     EgressAnswer *answer = egress ? egress->answers : NULL;
     if (!answer) return -LINUX_EAGAIN;
-    memcpy(data, answer->bytes, answer->size < size ? answer->size : size);
+    if (size) memcpy(data, answer->bytes, answer->size < size ? answer->size : size);
     *peer = answer->from;
     *peer_size = answer->from_size;
+    if (arrival) *arrival = answer->arrival;
     int64_t length = (int64_t)answer->size;
     if (!peek) {
         egress->answers = answer->next;
@@ -1494,38 +1801,54 @@ static int socket_take_pending_error(SocketObject *socket) {
 }
 
 static int64_t receive_packet(const GuestSockets *sockets, SocketObject *socket, void *data, size_t size,
-                              struct sockaddr_storage *peer, SocketLength *peer_size, int mode, int64_t deadline) {
-    int pending = socket_take_pending_error(socket);
-    if (pending) return -pending;
+                              struct sockaddr_storage *peer, SocketLength *peer_size, int mode, int64_t deadline,
+                              KernelTimespec *arrival) {
+    // A size query is a nonblocking peek with no guest data or arrival timestamp output.
+    int query = !arrival;
     const KernelEgress *handler = egress_handler();
     int dns = handler && handler->dns_query && socket->family != LINUX_AF_UNIX;
-    if (!handler && !socket->state->routed_peer.family && !loopback_of(socket))
-        return packet_io(sockets, socket, data, size, peer, peer_size, mode, deadline, 0);
-    unsigned char *relayed_data = NULL;
+    int loopback = loopback_of(socket) != NULL;
+    int filter = handler || socket->state->routed_peer.family || loopback;
+    if (query && !filter) return host_socket_datagram_queued((uintptr_t)socket->handle);
+    unsigned char *staging = NULL;
     int64_t result;
     for (;;) {
-        if (dns) {
-            result = read_dns_answer(socket, data, size, peer, peer_size, mode & MSG_PEEK);
+        if (!query && socket_is_udp(socket)) {
+            int error = udp_io_error(socket);
+            if (error) { result = -error; break; }
+        }
+        if (dns || (loopback && socket->udp_watch.point)) {
+            result = read_queued_datagram(socket, data, size, peer, peer_size, mode & MSG_PEEK, arrival);
             if (result != -LINUX_EAGAIN) break;
         }
+        if (query) {
+            short events;
+            result = poll_handle(socket->handle, POLLIN, 0, &events);
+            if (result < 0 || !(events & POLLIN)) break;
+        }
         const KernelSocketPeer *relay = atomic_load(&socket->state->association_ready) ? &socket->state->relay : NULL;
-        if (relay && !relayed_data && !(relayed_data = malloc(size + KERNEL_SOCKS5_UDP_HEADER_MAX)))
-            return -LINUX_ENOMEM;
-        unsigned char *buffer = relayed_data ? relayed_data : data;
-        size_t capacity = relayed_data ? size + KERNEL_SOCKS5_UDP_HEADER_MAX : size;
-        *peer_size = sizeof(*peer);
-        result = recvfrom(socket->handle, (char *)buffer, (int)capacity, mode, (struct sockaddr *)peer, peer_size);
+        size_t capacity = query ? GUEST_STREAM_CHUNK : relay ? size + KERNEL_SOCKS5_UDP_HEADER_MAX : size;
+        if ((query || relay) && !staging && !(staging = malloc(capacity))) return -LINUX_ENOMEM;
+        unsigned char *buffer = staging ? staging : data;
+        uint32_t length = sizeof(*peer);
+        KernelTimespec native_arrival = {.nsec = -1};
+        result = host_socket_receive((uintptr_t)socket->handle, buffer, capacity, mode, peer, &length,
+                                     arrival && socket->capture_packet_timestamp ? &native_arrival : NULL);
         if (result < 0) {
-            result = -linux_error(net_error());
             if (!deadline || result != -LINUX_EAGAIN) break;
-            NativeSocket native = socket->handle;
-            short returned;
-            socket_before_wait(sockets, socket);
-            // A synthetic response can arrive on the instance queue while the native UDP FD sleeps.
-            int error = wait_socket_events(native, POLLIN, deadline, dns ? UDP_RECHECK_MS : -1, &returned);
-            socket_after_wait(sockets, socket);
+            if (atomic_load(&socket->state->udp_shutdown) & KERNEL_UDP_SHUT_READ) {
+                *peer_size = 0;
+                result = 0;
+                break;
+            }
+            int error = wait_packet_events(sockets, socket, 0, deadline);
             if (error) { result = error; break; }
             continue;
+        }
+        *peer_size = (SocketLength)length;
+        if (!filter || !length) {
+            if (arrival) *arrival = native_arrival;
+            break;
         }
         KernelNetEndpoint source;
         endpoint_of(peer, &source);
@@ -1551,26 +1874,62 @@ static int64_t receive_packet(const GuestSockets *sockets, SocketObject *socket,
             if (keep) keep = loopback_received(socket, peer);
         }
         if (keep) {
+            if (arrival) *arrival = native_arrival;
             result -= (int64_t)header;
-            if (relayed_data) memcpy(data, buffer + header, (size_t)result < size ? (size_t)result : size);
+            if (relay && size) memcpy(data, buffer + header, (size_t)result < size ? (size_t)result : size);
             break;
         }
         // A peeked datagram that is dropped still leaves the queue.
-        if (mode & MSG_PEEK) (void)recv(socket->handle, (char *)buffer, 1, 0);
+        if (query) {
+            result = host_socket_receive((uintptr_t)socket->handle, buffer, capacity, 0, NULL, NULL, NULL);
+            if (result < 0) break;
+        } else if (mode & MSG_PEEK) {
+            (void)recv(socket->handle, (char *)buffer, 1, 0);
+        }
     }
-    free(relayed_data);
+    free(staging);
     kernel_host_ready_refresh(&socket->readiness);
     return result;
 }
 
+// Called with the open description locked. Only packets visible to recv count.
+static int64_t socket_queued_datagram(SocketObject *socket) {
+    struct sockaddr_storage peer = {0};
+    SocketLength peer_size = 0;
+    int64_t result = receive_packet(NULL, socket, NULL, 0, &peer, &peer_size, MSG_PEEK, 0, NULL);
+    switch (result) {
+    case -LINUX_EAGAIN: case -LINUX_EPIPE:
+        return 0;
+    case -LINUX_ECONNREFUSED: case -LINUX_ECONNRESET:
+    case -LINUX_EHOSTUNREACH: case -LINUX_ENETUNREACH:
+        // A native peek can take a pending network error. Keep it for the guest's next read or SO_ERROR.
+        udp_note_error(socket, (int)-result);
+        return 0;
+    default:
+        return result;
+    }
+}
+
 static int64_t transfer_packet(const GuestSockets *sockets, SocketObject *socket, void *data, size_t size,
                                struct sockaddr_storage *peer, SocketLength *peer_size,
-                               unsigned flags, int writing) {
+                               unsigned flags, int writing, SocketReceiveTimestamp *timestamp) {
     int mode = flags & LINUX_MSG_PEEK ? MSG_PEEK : 0;
     socket_state_lock(socket);
     int64_t deadline = socket_deadline(socket, writing, (flags & LINUX_MSG_DONTWAIT) != 0);
-    int64_t result = writing ? send_packet(sockets, socket, data, size, peer, peer_size, mode, deadline)
-                             : receive_packet(sockets, socket, data, size, peer, peer_size, mode, deadline);
+    KernelTimespec arrival = {.nsec = -1};
+    int pending = writing ? 0 : socket_take_pending_error(socket);
+    int64_t result = writing ? send_packet(sockets, socket, data, size, peer, peer_size, mode, deadline) : -pending;
+    if (!writing && !pending)
+        result = receive_packet(sockets, socket, data, size, peer, peer_size, mode, deadline, &arrival);
+    if (!writing && result >= 0 && *peer_size && socket_is_udp(socket)) {
+        unsigned option = socket->state->receive_timestamp;
+        if (!option) {
+            socket->state->packet_stamp_valid = arrival.nsec >= 0;
+            socket->state->packet_stamp = arrival;
+        } else if (timestamp && arrival.nsec >= 0) {
+            *timestamp = (SocketReceiveTimestamp){.value = arrival, .option = option};
+        }
+    }
     socket_state_unlock(socket);
     return result;
 }
@@ -1578,9 +1937,14 @@ static int64_t transfer_packet(const GuestSockets *sockets, SocketObject *socket
 // Puts `fresh` in the place of the socket's host socket. On POSIX hosts the guest's descriptor stays
 // the same host descriptor.
 static int replace_handle(SocketObject *object, NativeSocket fresh) {
+    int error = apply_tcp_options(object, fresh);
+    if (error) {
+        close_socket(fresh);
+        return error;
+    }
 #ifdef _WIN32
     kernel_host_ready_replace(&object->readiness, (uintptr_t)fresh);
-    close_socket(object->handle);
+    host_socket_close((uintptr_t)object->handle);
     object->handle = fresh;
     return 0;
 #else
@@ -1712,6 +2076,7 @@ static int connect_routed(const GuestSockets *sockets, SocketObject *socket, con
     if (socket->type == LINUX_DGRAM) {
         if (name_server) {
             // Its queries go to the DNS hook (send_packet), which decides where each goes.
+            if (socket->state->udp_native_connected) disconnect_udp_host(socket);
             set_routed_peer(socket, address, 0);
             return 0;
         }
@@ -1721,6 +2086,8 @@ static int connect_routed(const GuestSockets *sockets, SocketObject *socket, con
                   ? associate(sockets, socket, route.proxy, guest_socket_timeout_deadline(socket->state->send_timeout))
                   : connect(socket->handle, (const struct sockaddr *)address, size) ? -linux_error(net_error()) : 0;
         if (error) return error;
+        if (route.action == KERNEL_EGRESS_DIRECT) socket->state->udp_native_connected = 1;
+        else if (socket->state->udp_native_connected) disconnect_udp_host(socket);
         // The peer, for the datagrams the socket sends without an address and the ones it accepts.
         set_routed_peer(socket, address, route.action == KERNEL_EGRESS_DIRECT);
         return 0;
@@ -1741,10 +2108,31 @@ static int connect_routed(const GuestSockets *sockets, SocketObject *socket, con
     return CONNECT_DIRECTLY;
 }
 
-uint32_t guest_socket_wait_events(GuestFdResource resource, uint32_t requested) {
+uint32_t guest_socket_wait_events(GuestFdResource resource, uint32_t requested, int *recheck) {
     const SocketObject *object = resource.metadata;
     const SocketEgress *egress = object->egress;
     if (!egress || object->type != LINUX_STREAM || egress->state != EGRESS_PENDING) {
+        const uint32_t read_events = GUEST_EVENT_IN | GUEST_EVENT_RDNORM | GUEST_EVENT_RDHUP;
+        if (recheck && socket_is_udp(object) && !object->udp_watch.point) *recheck = 1;
+#ifdef __APPLE__
+        if (socket_is_udp(object) && !(requested & (GUEST_EVENT_IN | GUEST_EVENT_RDNORM))) {
+            // An error also wakes native read interest. If genuine input is already ready,
+            // resample on the poll interval instead of spinning on the unread datagram.
+            if (!host_socket_udp_has_input((uintptr_t)object->handle)) requested |= GUEST_EVENT_IN;
+            else if (recheck) *recheck = 1;
+        }
+        // Darwin only exposes TCP hangup with read interest. Sample it separately when
+        // the guest waits for other events, so queued data does not keep waking the wait.
+        if (recheck && !(requested & read_events) && socket_is_tcp(object) && !object->state->listening)
+            *recheck = 1;
+#endif
+        if (recheck && (requested & read_events) && socket_is_tcp(object) &&
+            atomic_load(&object->state->receive_low_water) > 1) {
+            // The host wakes at one byte. Use the guest poll resample interval for this read
+            // interest so an undersized queue does not keep waking the thread in a tight loop.
+            *recheck = 1;
+            requested &= ~read_events;
+        }
         if (requested & GUEST_EVENT_RDNORM) requested |= GUEST_EVENT_IN;
         if (requested & GUEST_EVENT_WRNORM) requested |= GUEST_EVENT_OUT;
         return requested;
@@ -1754,10 +2142,10 @@ uint32_t guest_socket_wait_events(GuestFdResource resource, uint32_t requested) 
 
 static uint32_t socket_poll_result(SocketObject *object, uint32_t events, short returned) {
     SocketEgress *egress = object->egress;
-    int dns_ready = object->dns_watch.point ? kernel_udp_dns_pending(object->instance, object->description)
-                                            : egress && egress->answers;
-    uint32_t flags = dns_ready ? GUEST_EVENT_IN : 0;
-    if (object->state->pending_error) flags |= GUEST_EVENT_ERR;
+    int queued = object->udp_watch.point ? kernel_udp_pending(object->instance, object->description)
+                                         : egress && egress->answers;
+    uint32_t pending = object->state->pending_error ? GUEST_EVENT_ERR : 0;
+    uint32_t flags = 0;
     if (returned & POLLOUT) {
         flags |= GUEST_EVENT_OUT;
         if (object->state->connecting) {
@@ -1778,13 +2166,19 @@ static uint32_t socket_poll_result(SocketObject *object, uint32_t events, short 
         }
     }
     if (returned & POLLHUP) flags |= GUEST_EVENT_HUP | GUEST_EVENT_IN | GUEST_EVENT_RDHUP;
+    if (socket_is_tcp(object) && !object->state->listening && stream_read_ended(returned))
+        flags |= GUEST_EVENT_IN | GUEST_EVENT_RDHUP;
     if (returned & POLLIN) {
         flags |= GUEST_EVENT_IN;
         char byte;
-        if ((events & GUEST_EVENT_RDHUP) && !(flags & GUEST_EVENT_ERR) && object->type == LINUX_STREAM && !object->state->listening &&
+        if ((events & GUEST_EVENT_RDHUP) && !(flags & GUEST_EVENT_ERR) && object->type == LINUX_STREAM &&
+            !socket_is_tcp(object) && !object->state->listening &&
             recv(object->handle, &byte, 1, MSG_PEEK) == 0) flags |= GUEST_EVENT_RDHUP;
     }
-    return flags;
+    if (socket_is_tcp(object) && !object->state->listening)
+        flags = filter_stream_readiness((uintptr_t)object->handle, flags, object->state);
+    if (socket_is_udp(object)) flags = udp_readiness(object, (uintptr_t)object->handle, flags, 1);
+    return flags | pending | (queued ? GUEST_EVENT_IN : 0);
 }
 
 static uint32_t socket_poll(SocketObject *object, uint32_t events) {
@@ -1797,8 +2191,13 @@ static uint32_t socket_poll(SocketObject *object, uint32_t events) {
             return GUEST_EVENT_OUT | GUEST_EVENT_HUP | (egress->error ? GUEST_EVENT_ERR : 0);
     }
     short returned;
-    short requested = ((events & (GUEST_EVENT_IN | GUEST_EVENT_RDNORM | GUEST_EVENT_RDHUP)) ? POLLIN : 0) |
+    short requested = ((events & (GUEST_EVENT_IN | GUEST_EVENT_RDNORM | GUEST_EVENT_RDHUP))
+                       ? (socket_is_tcp(object) && !object->state->listening ? stream_read_interest() : POLLIN) : 0) |
                       ((events & (GUEST_EVENT_OUT | GUEST_EVENT_WRNORM)) ? POLLOUT : 0);
+#ifdef __APPLE__
+    // This sample is nonblocking. Darwin can report TCP hangup or UDP error as readable.
+    if ((socket_is_tcp(object) && !object->state->listening) || socket_is_udp(object)) requested |= POLLIN;
+#endif
     if (poll_handle(object->handle, requested, 0, &returned)) return GUEST_EVENT_ERR;
     return socket_poll_result(object, events, returned);
 }
@@ -1824,8 +2223,121 @@ typedef struct {
     unsigned flags;
 } SocketTransfer;
 
+static int wait_stream_recheck(const GuestSockets *sockets, SocketObject *object, int64_t deadline) {
+    int64_t limit = kernel_clock_monotonic_ns() + 5000000;
+    if (deadline >= 0 && deadline < limit) limit = deadline;
+    KernelThreadBlocker blocker;
+    kernel_blocker_init(&blocker);
+    socket_before_wait(sockets, object);
+    int error = kernel_blocker_wait_interruptible(&blocker, limit);
+    socket_after_wait(sockets, object);
+    kernel_blocker_destroy(&blocker);
+    if (error == -LINUX_ETIMEDOUT) return limit == deadline ? -LINUX_EAGAIN : 0;
+    // A host-only interrupt, such as the notification to reap a child, just resamples the queue.
+    if (error == -LINUX_EINTR && may_wait()) return 0;
+    return error;
+}
+
+// Once a receive sleeps, Linux wakes it on the socket's receive watermark. The target for
+// this syscall may be smaller, especially after copying a partial result.
+static int wait_stream_receive(const GuestSockets *sockets, SocketObject *object, int64_t deadline) {
+    for (;;) {
+        NativeSocket handle = object->handle;
+        short revents;
+        socket_before_wait(sockets, object);
+        int error = wait_socket_events(handle, stream_read_interest(), deadline, -1, &revents);
+        socket_after_wait(sockets, object);
+        if (error == -LINUX_EINTR && may_wait()) continue;
+        if (error) return error;
+        if (!revents) continue;
+        if ((revents & POLLERR) || stream_read_ended(revents) ||
+            atomic_load(&object->state->receive_low_water) <= 1 ||
+            (filter_stream_readiness((uintptr_t)handle, GUEST_EVENT_IN, object->state) & GUEST_EVENT_IN))
+            return 0;
+        error = wait_stream_recheck(sockets, object, deadline);
+        if (error) return error;
+    }
+}
+
+// Peeking leaves the bytes in place. Check FIN before sleeping on a host queue already readable.
+static int wait_stream_peek(const GuestSockets *sockets, SocketObject *object, int64_t deadline) {
+    short revents;
+    int error = poll_handle(object->handle, stream_read_interest(), 0, &revents);
+    if (error || (revents & (POLLERR | POLLNVAL)) || stream_read_ended(revents) ||
+        host_socket_stream_fin((uintptr_t)object->handle))
+        return error ? error : 1;
+    return wait_stream_recheck(sockets, object, deadline);
+}
+
+static int host_take_socket_error(NativeSocket handle) {
+    int value;
+    SocketLength size = sizeof(value);
+    if (getsockopt(handle, SOL_SOCKET, SO_ERROR, (char *)&value, &size)) return -linux_error(net_error());
+    return linux_error(value);
+}
+
+#if defined(_WIN32) || defined(__APPLE__)
+static int observe_tcp_end(SocketObject *socket) {
+    int result = host_socket_stream_end((uintptr_t)socket->handle);
+    if (result == 1) atomic_fetch_or(&socket->state->tcp_close, KERNEL_TCP_PEER_FIN);
+    return result;
+}
+#endif
+
+// Linux consumes a reset once and reports EPIPE for a reset in CLOSE_WAIT. These
+// transitions run under the open-description lock and are visible to the readiness relay.
+static int take_tcp_reset(SocketObject *socket) {
+    uint8_t old = atomic_fetch_or(&socket->state->tcp_close, KERNEL_TCP_RESET_REPORTED);
+    if (old & KERNEL_TCP_RESET_REPORTED) return 0;
+    atomic_fetch_and(&socket->state->tcp_close, (uint8_t)~KERNEL_TCP_RESET_PENDING);
+    kernel_host_ready_refresh(&socket->readiness);
+    return old & KERNEL_TCP_PEER_FIN ? LINUX_EPIPE : LINUX_ECONNRESET;
+}
+
+static void defer_tcp_reset(SocketObject *socket) {
+    uint8_t old = atomic_load(&socket->state->tcp_close);
+    if (old & (KERNEL_TCP_RESET_REPORTED | KERNEL_TCP_RESET_PENDING)) return;
+    atomic_fetch_or(&socket->state->tcp_close, KERNEL_TCP_RESET_PENDING);
+    kernel_host_ready_refresh(&socket->readiness);
+}
+
+static int64_t tcp_transfer_result(SocketObject *socket, int64_t result, int writing, size_t moved,
+                                   int has_room) {
+    uint8_t terminal = atomic_load(&socket->state->tcp_close);
+    if (result <= 0 && (terminal & KERNEL_TCP_RESET_PENDING)) result = -LINUX_ECONNRESET;
+    if (result == -LINUX_ECONNRESET && moved) {
+        // The host consumed the reset during a read that must return the bytes already copied.
+        defer_tcp_reset(socket);
+        return 0;
+    }
+#ifdef __APPLE__
+    // Darwin send reports EPIPE while leaving the socket's reset pending for a later call.
+    if (writing && result == -LINUX_EPIPE && !(terminal & KERNEL_TCP_RESET_REPORTED)) {
+        int error = host_take_socket_error(socket->handle);
+        if (error > 0) result = -error;
+    }
+#endif
+#if defined(_WIN32) || defined(__APPLE__)
+    if (!writing && has_room && !result && !terminal)
+        atomic_fetch_or(&socket->state->tcp_close, KERNEL_TCP_PEER_FIN);
+    if (result != -LINUX_ECONNRESET) return result;
+    if (!writing && (terminal & KERNEL_TCP_PEER_FIN)) {
+        // Reading EOF after FIN leaves the error for a write or SO_ERROR.
+        defer_tcp_reset(socket);
+        return 0;
+    }
+    int error = take_tcp_reset(socket);
+    return writing && !error ? -LINUX_EPIPE : -error;
+#else
+    (void)writing;
+    (void)has_room;
+    return result == -LINUX_ECONNRESET && (terminal & KERNEL_TCP_RESET_PENDING)
+        ? -take_tcp_reset(socket) : result;
+#endif
+}
+
 static int64_t transfer_stream(const GuestSockets *sockets, SocketObject *object, void *buffer,
-                                size_t size, unsigned flags, int writing) {
+                                size_t size, unsigned flags, int writing, SocketReceiveTimestamp *timestamp) {
     // Reading urgent data never waits on Linux (tcp_recv_urg): without any, it fails at once.
     int urgent = !writing && (flags & LINUX_MSG_OOB);
     int64_t deadline = socket_deadline(object, writing, urgent || (flags & LINUX_MSG_DONTWAIT));
@@ -1833,7 +2345,16 @@ static int64_t transfer_stream(const GuestSockets *sockets, SocketObject *object
     if (result) return result;
     if (writing && object->egress && object->egress->replies != BAD_SOCKET)
         return dns_stream_write(sockets, object, buffer, size);
-    int wait_all = !writing && (flags & LINUX_MSG_WAITALL) && !(flags & (LINUX_MSG_OOB | LINUX_MSG_PEEK));
+    int peek = (flags & LINUX_MSG_PEEK) != 0;
+    int tcp = socket_is_tcp(object);
+    size_t target = 1;
+    if (!writing && !urgent && (!peek || tcp)) {
+        if ((flags & LINUX_MSG_WAITALL) && (!peek || deadline)) target = size;
+        else if (tcp && deadline) {
+            size_t threshold = (size_t)guest_socket_receive_low_water(atomic_load(&object->state->receive_low_water));
+            target = threshold < size ? threshold : size;
+        }
+    }
     int mode = (flags & LINUX_MSG_PEEK ? MSG_PEEK : 0) | (flags & LINUX_MSG_OOB ? MSG_OOB : 0);
 #ifdef MSG_NOSIGNAL
     if (writing) mode |= MSG_NOSIGNAL;
@@ -1841,16 +2362,54 @@ static int64_t transfer_stream(const GuestSockets *sockets, SocketObject *object
     size_t moved = 0;
     for (;;) {
         NativeSocket handle = object->handle;
-        socket_before_wait(sockets, object);
-        result = writing ? send(handle, buffer, (int)size, mode)
-                         : recv(handle, (char *)buffer + moved, (int)(size - moved), mode);
-        if (result < 0) result = -linux_error(net_error());
-        socket_after_wait(sockets, object);
-        if (result > 0) {
-            moved += (size_t)result;
-            if (!wait_all || moved == size) break;
-            continue;
+        size_t offset = peek ? 0 : moved;
+        unsigned timestamp_option = timestamp ? object->state->receive_timestamp : 0;
+        KernelTimespec arrival = {.nsec = -1};
+#if defined(_WIN32) || defined(__APPLE__)
+        if (tcp && writing && !atomic_load(&object->state->tcp_close)) {
+            // A successful send following FIN can elicit the reset, hiding FIN from later probes.
+            observe_tcp_end(object);
         }
+#endif
+        int unlocked = 1;
+#ifdef __APPLE__
+        // A nonblocking Darwin receive can consume the host error. Publish its guest
+        // disposition before another holder can read SO_ERROR or attempt a write.
+        unlocked = !tcp || urgent;
+#elif !defined(_WIN32)
+        // A continuation of a Linux receive may have to defer a consumed error.
+        unlocked = !tcp || !moved;
+#endif
+        if (unlocked) socket_before_wait(sockets, object);
+        if (writing) {
+            result = send(handle, buffer, (int)size, mode);
+            if (result < 0) result = -linux_error(net_error());
+        } else {
+            result = host_socket_receive((uintptr_t)handle, (char *)buffer + offset, size - offset, mode,
+                                         NULL, NULL, timestamp_option ? &arrival : NULL);
+        }
+        if (unlocked) socket_after_wait(sockets, object);
+        if (timestamp_option && arrival.nsec >= 0)
+            *timestamp = (SocketReceiveTimestamp){.value = arrival, .option = timestamp_option};
+        if (tcp && !urgent) {
+            int64_t native = result;
+            result = tcp_transfer_result(object, result, writing, moved, size > offset);
+            if (moved && native < 0 && !result) break;
+        }
+        if (result > 0) {
+            moved = offset + (size_t)result;
+            if (moved >= target) break;
+            if (peek) {
+                if (object->state->pending_error || wait_stream_peek(sockets, object, deadline)) break;
+                continue;
+            }
+            if (tcp) kernel_host_ready_refresh(&object->readiness);
+            if (!tcp || !deadline || atomic_load(&object->state->receive_low_water) <= 1) continue;
+            // A short native receive exhausted the queue for this attempt. New data must
+            // satisfy the wake threshold before starting the next receive.
+            result = -LINUX_EAGAIN;
+        }
+        if (peek && (result == 0 || result == -LINUX_EAGAIN)) moved = 0;
         // TCP gives queued stream bytes priority over an error deferred by a batch.
         if (!writing && !urgent && (result == 0 || result == -LINUX_EAGAIN) && object->state->pending_error) {
             if (!moved) result = -socket_take_pending_error(object);
@@ -1863,10 +2422,19 @@ static int64_t transfer_stream(const GuestSockets *sockets, SocketObject *object
         if (urgent && result == -LINUX_EAGAIN) result = -LINUX_EINVAL;
 #endif
         if (!deadline || result != -LINUX_EAGAIN) break;
-        handle = object->handle;
-        socket_before_wait(sockets, object);
-        result = wait_socket(handle, writing, deadline);
-        socket_after_wait(sockets, object);
+        if (tcp && !writing) {
+            result = wait_stream_receive(sockets, object, deadline);
+            if (result == -LINUX_EAGAIN) {
+                // A timed receive can still copy bytes queued below the watermark at expiry.
+                deadline = 0;
+                continue;
+            }
+        } else {
+            handle = object->handle;
+            socket_before_wait(sockets, object);
+            result = wait_socket(handle, writing, deadline);
+            socket_after_wait(sockets, object);
+        }
         if (result) break;
     }
     if (moved) result = (int64_t)moved;
@@ -1880,10 +2448,10 @@ static int64_t transfer(const void *context, GuestFdResource resource, void *buf
     if (object->type == LINUX_DGRAM) {
         struct sockaddr_storage peer;
         SocketLength peer_size = 0;
-        return transfer_packet(transfer->sockets, object, buffer, size, &peer, &peer_size, transfer->flags, writing);
+        return transfer_packet(transfer->sockets, object, buffer, size, &peer, &peer_size, transfer->flags, writing, NULL);
     }
     socket_state_lock(object);
-    int64_t result = transfer_stream(transfer->sockets, object, buffer, size, transfer->flags, writing);
+    int64_t result = transfer_stream(transfer->sockets, object, buffer, size, transfer->flags, writing, NULL);
     socket_state_unlock(object);
     return result;
 }
@@ -1917,12 +2485,14 @@ static int64_t datagram(const GuestSockets *sockets, SocketObject *socket, const
     unsigned char *staged = malloc(staging_size ? staging_size : 1);
     if (!staged) return -12;
     if (writing && size) memcpy(staged, guest_memory_data(sockets->memory, buffer.value), size);
-    int64_t result = transfer_packet(sockets, socket, staged, staging_size, &peer, &peer_size, (unsigned)flags, writing);
+    int64_t result = transfer_packet(sockets, socket, staged, staging_size, &peer, &peer_size,
+                                     (unsigned)flags, writing, NULL);
     if (!writing && result >= 0) {
         size_t count = (size_t)result < size ? (size_t)result : size;
         if (guest_memory_prefix(sockets->memory, buffer, count, GUEST_WRITE) != count) result = -14;
         if (result >= 0 && args[4]) {
-            int error = write_address(sockets, args[4], args[5], capacity, &peer, NULL);
+            int error = peer_size ? write_address(sockets, args[4], args[5], capacity, &peer, NULL)
+                                  : write_output(sockets, args[4], args[5], capacity, &peer, 0);
             if (error) result = error;
         }
         if (result >= 0) {
@@ -1933,6 +2503,49 @@ static int64_t datagram(const GuestSockets *sockets, SocketObject *socket, const
     free(staged);
     return result;
 }
+
+static int32_t tcp_inq_hint(SocketObject *socket) {
+    uintptr_t native = (uintptr_t)socket->handle;
+    int64_t queued = host_socket_stream_queued(native);
+    if (queued < 0) queued = 0;
+    uint8_t terminal = atomic_load(&socket->state->tcp_close);
+    if (!terminal && host_socket_stream_received_fin(native))
+        terminal = atomic_fetch_or(&socket->state->tcp_close, KERNEL_TCP_PEER_FIN) | KERNEL_TCP_PEER_FIN;
+    if (terminal & KERNEL_TCP_PEER_FIN) ++queued;
+    return queued > INT32_MAX ? INT32_MAX : (int32_t)queued;
+}
+
+typedef struct {
+    uint64_t length;
+    int32_t level, type;
+} GuestSocketControlHeader;
+
+_Static_assert(sizeof(GuestSocketControlHeader) == 16, "Linux cmsghdr ABI");
+
+typedef struct {
+    uint64_t address, available, used;
+    uint32_t flags;
+} GuestSocketControl;
+
+static void append_socket_control(const GuestSockets *sockets, GuestSocketControl *control,
+                                  int32_t level, int32_t type, const void *value, size_t size) {
+    const size_t length = sizeof(GuestSocketControlHeader) + size;
+    if (control->available < length) control->flags |= LINUX_MSG_CTRUNC;
+    if (control->available < sizeof(GuestSocketControlHeader)) return;
+    size_t copied = control->available < length ? (size_t)control->available : length;
+    uint64_t address = control->address + control->used;
+    // Linux reports the consumed data even if copying ancillary bytes to the guest faults.
+    if (!writable(sockets, address, copied)) return;
+    GuestSocketControlHeader header = {.length = copied, .level = level, .type = type};
+    unsigned char *output = guest_memory_data(sockets->memory, address);
+    memcpy(output, &header, sizeof(header));
+    memcpy(output + sizeof(header), value, copied - sizeof(header));
+    size_t aligned = (length + 7) & ~(size_t)7;
+    uint64_t used = control->available < aligned ? control->available : aligned;
+    control->used += used;
+    control->available -= used;
+}
+
 static int64_t inet_socket_message(const GuestSockets *sockets, SocketObject *socket, const uint64_t args[6],
                                    int writing, SocketMessageInfo *info) {
     int packet = socket->type == LINUX_DGRAM;
@@ -2003,11 +2616,16 @@ static int64_t inet_socket_message(const GuestSockets *sockets, SocketObject *so
         }
     }
     int64_t result;
+    int32_t inq = -1;
+    SocketReceiveTimestamp timestamp = {0};
     if (packet) {
-        result = transfer_packet(sockets, socket, staged, staging_size, &peer, &peer_size, (unsigned)flags, writing);
+        result = transfer_packet(sockets, socket, staged, staging_size, &peer, &peer_size, (unsigned)flags, writing,
+                                 writing ? NULL : &timestamp);
     } else {
         socket_state_lock(socket);
-        result = transfer_stream(sockets, socket, staged, staging_size, (unsigned)flags, writing);
+        result = transfer_stream(sockets, socket, staged, staging_size, (unsigned)flags, writing,
+                                 writing ? NULL : &timestamp);
+        if (!writing && result >= 0 && socket->state->receive_inq) inq = tcp_inq_hint(socket);
         socket_state_unlock(socket);
         if (writing && result == -LINUX_EPIPE && !(flags & LINUX_MSG_NOSIGNAL))
             kernel_signal_broken_pipe(kernel_current);
@@ -2024,7 +2642,7 @@ static int64_t inet_socket_message(const GuestSockets *sockets, SocketObject *so
             else if (length) memcpy(guest_memory_data(sockets->memory, vectors[i].base.value), staged + offset, length);
             offset += length;
         }
-        if (result >= 0 && packet && message.name) {
+        if (result >= 0 && packet && message.name && peer_size) {
             error = write_address(sockets, message.name, address + offsetof(GuestSocketMessage, name_length),
                                   capacity, &peer, NULL);
             if (error) result = error;
@@ -2033,16 +2651,25 @@ static int64_t inet_socket_message(const GuestSockets *sockets, SocketObject *so
             uint32_t output_flags = (uint32_t)flags & LINUX_MSG_CMSG_CLOEXEC;
             if ((size_t)result > size) output_flags |= LINUX_MSG_TRUNC;
             if (!packet && result > 0 && (flags & LINUX_MSG_OOB)) output_flags |= LINUX_MSG_OOB;
-            uint64_t no_control = 0;
+            GuestSocketControl control = {.address = message.control,
+                .available = message.control ? message.control_length : 0, .flags = output_flags};
+            if (timestamp.option) {
+                int64_t value[2] = {timestamp.value.sec, timestamp.value.nsec};
+                if (timestamp.option == LINUX_SO_TIMESTAMP || timestamp.option == LINUX_SO_TIMESTAMP_NEW)
+                    value[1] /= 1000;
+                append_socket_control(sockets, &control, LINUX_SOL_SOCKET, (int32_t)timestamp.option,
+                                      value, sizeof(value));
+            }
+            if (inq >= 0) append_socket_control(sockets, &control, LINUX_TCP, LINUX_TCP_INQ, &inq, sizeof(inq));
             uint32_t no_name = 0;
-            if (packet ? !message.name : message.name != 0)
+            if (packet ? !message.name || !peer_size : message.name != 0)
                 memcpy(guest_memory_data(sockets->memory, address + offsetof(GuestSocketMessage, name_length)),
                        &no_name, sizeof(no_name));
             memcpy(guest_memory_data(sockets->memory, address + offsetof(GuestSocketMessage, control_length)),
-                   &no_control, sizeof(no_control));
+                   &control.used, sizeof(control.used));
             memcpy(guest_memory_data(sockets->memory, address + offsetof(GuestSocketMessage, flags)),
-                   &output_flags, sizeof(output_flags));
-            if (info) info->received_flags = output_flags;
+                   &control.flags, sizeof(control.flags));
+            if (info) info->received_flags = control.flags;
             if (!packet || !(flags & LINUX_MSG_TRUNC)) result = (int64_t)received;
         }
     }
@@ -2053,7 +2680,7 @@ static int64_t inet_socket_message(const GuestSockets *sockets, SocketObject *so
 static int64_t transfer_guest(const GuestSockets *sockets, GuestFdResource resource, GuestAddress address,
                               size_t size, int writing, unsigned flags) {
     SocketObject *socket = resource.metadata;
-    if (socket->type == LINUX_DGRAM && size)
+    if (socket->type == LINUX_DGRAM && (size || writing))
         return datagram(sockets, socket, (const uint64_t[6]){0, address.value, size, flags}, writing);
     SocketTransfer context = {sockets, flags};
     return guest_stream_rw(sockets->memory, resource, address, size, writing, transfer, &context);
@@ -2092,14 +2719,18 @@ static int64_t socket_read(void *obj, void *buffer, size_t size, unsigned flags)
 
 static int64_t socket_write(void *obj, const void *buffer, size_t size, unsigned flags) {
     (void)flags;
-    return socket_transfer(obj, (void *)buffer, size, 1);
+    SocketObject *socket = obj;
+    if (!size && socket->type != LINUX_DGRAM) return 0;
+    return socket_transfer(socket, (void *)buffer, size, 1);
 }
 
 static KernelWaiterQueue *socket_wait_queue(void *obj, int writing) {
     SocketObject *socket = obj;
-    if (writing || !socket->dns_watch.point) return NULL;
-    kernel_wake_arm(socket->instance->wake, socket->dns_watch.point);
-    return &socket->dns_watch.queue;
+    (void)writing;
+    if (!socket_is_udp(socket)) return NULL;
+    if (!socket->udp_watch.point && share_socket(socket) <= 0) return NULL;
+    kernel_wake_arm(socket->instance->wake, socket->udp_watch.point);
+    return &socket->udp_watch.queue;
 }
 
 static uint32_t socket_poll_mask(void *obj) {
@@ -2125,10 +2756,45 @@ static int socket_describe(void *obj, char *out, size_t cap) {
     return kernel_file_inode_name(socket_stat, obj, out, cap);
 }
 
+static int64_t socket_ioctl(void *obj, uint32_t request, void *arg) {
+    SocketObject *socket = obj;
+    switch (request) {
+    case KERNEL_SIOCGSTAMP: case KERNEL_SIOCGSTAMP_NEW:
+    case KERNEL_SIOCGSTAMPNS: case KERNEL_SIOCGSTAMPNS_NEW: {
+        if (!socket_is_udp(socket)) return -LINUX_ENOTTY;
+        socket_state_lock(socket);
+        int valid = socket->state->packet_stamp_valid;
+        KernelTimespec stamp = socket->state->packet_stamp;
+        socket_state_unlock(socket);
+        if (!valid) return -LINUX_ENOENT;
+        int64_t time[2] = {stamp.sec, stamp.nsec};
+        if (request == KERNEL_SIOCGSTAMP || request == KERNEL_SIOCGSTAMP_NEW) time[1] /= 1000;
+        memcpy(arg, time, sizeof(time));
+        return 0;
+    }
+    }
+    int udp = socket_is_udp(socket);
+    if (request != KERNEL_FIONREAD || (!udp && !socket_is_tcp(socket))) return -LINUX_ENOTTY;
+
+    socket_state_lock(socket);
+    int64_t queued = 0;
+    if (udp) queued = socket_queued_datagram(socket);
+    else if (socket->state->listening) queued = -LINUX_EINVAL;
+    else if (!socket->egress || socket->egress->state == EGRESS_READY)
+        queued = host_socket_stream_queued((uintptr_t)socket->handle);
+    socket_state_unlock(socket);
+    if (queued < 0) return queued;
+
+    int32_t bytes = queued > INT32_MAX ? INT32_MAX : (int32_t)queued;
+    memcpy(arg, &bytes, sizeof(bytes));
+    return 0;
+}
+
 // Called with the socket description locked. A latched guest error precedes the host's error.
 static int socket_take_error(SocketObject *socket) {
     int pending = socket_take_pending_error(socket);
     if (pending) return pending;
+    if (socket_is_udp(socket) && (pending = udp_take_error(socket))) return pending;
     SocketEgress *egress = socket->egress;
     if (socket->type == LINUX_STREAM && egress && (!socket->status || egress->state != EGRESS_READY)) {
         // An established shared tunnel gets SO_ERROR from the host in every holder.
@@ -2137,11 +2803,17 @@ static int socket_take_error(SocketObject *socket) {
         egress->error = 0;
         return error;
     }
-    int value;
-    SocketLength size = sizeof(value);
-    if (getsockopt(socket->handle, SOL_SOCKET, SO_ERROR, (char *)&value, &size)) return -linux_error(net_error());
-    value = linux_error(value);
+    int tcp = socket_is_tcp(socket) && !socket->state->listening;
+    if (tcp && (atomic_load(&socket->state->tcp_close) & KERNEL_TCP_RESET_PENDING))
+        return take_tcp_reset(socket);
+    int value = host_take_socket_error(socket->handle);
+    if (value < 0) return value;
+#if defined(_WIN32) || defined(__APPLE__)
+    if (tcp && value == LINUX_ECONNRESET) return take_tcp_reset(socket);
+#endif
 #ifdef _WIN32
+    if (tcp && !value && observe_tcp_end(socket) == -LINUX_ECONNRESET)
+        return take_tcp_reset(socket);
     // Some Winsock providers retain a failed connect error after SO_ERROR.
     int previous = socket->state->reported_error;
     socket->state->reported_error = value;
@@ -2165,8 +2837,11 @@ static const KernelFileOps socket_file_ops = {
     .scope = KSCOPE_DESCRIPTION,
     .fork_prepare = socket_fork_prepare,
     .poll_description = socket_poll_description,
+    .check_empty_write = 1,
+    .waits = 1,
     .read = socket_read,
     .write = socket_write,
+    .ioctl = socket_ioctl,
     .poll_mask = socket_poll_mask,
     .wait_queue = socket_wait_queue,
     .get_flags = socket_get_flags,
@@ -2240,6 +2915,30 @@ static KernelNetAddress source_for(const KernelNetAddress *bound, const KernelNe
     return loopback_address(!kernel_net_is_ipv4(destination));
 }
 
+// Ingress admission belongs to the receive queue. Producers read this configuration under
+// the queue lock, since they can already hold a different socket description's lock.
+static void udp_update_ingress(SocketObject *socket) {
+    if (!socket->instance || !socket->state->net.bound) return;
+    KernelSocketState *state = socket->state;
+    KernelNetSockaddr peer = state->net.peer;
+    int connected = udp_connected(socket);
+    if (!state->net.connected && state->routed_peer.family) peer = state->routed_peer.address;
+    else if (!state->net.connected && state->udp_native_connected) {
+        struct sockaddr_storage native;
+        SocketLength length = sizeof(native);
+        if (!getpeername(socket->handle, (struct sockaddr *)&native, &length) && sockaddr_of(&native, &peer) &&
+            kernel_net_classify(&peer.address) == KERNEL_NET_LOOPBACK)
+            peer.address = kernel_net_gateway_address();
+    }
+    int bytes = state->rcvbuf;
+    if (bytes <= 0) {
+        SocketLength length = sizeof(bytes);
+        if (getsockopt(socket->handle, SOL_SOCKET, SO_RCVBUF, (char *)&bytes, &length) || bytes <= 0)
+            bytes = 212992;
+    }
+    kernel_udp_ingress_set(socket->instance, socket->description, peer, connected, (size_t)bytes);
+}
+
 // Whether nothing on the host holds `host` any more: the host socket that did is closed in every
 // process of the instance. It binds the address itself to find out; with SO_REUSEADDR on POSIX
 // hosts, which gets past connections in TIME_WAIT that a listener left, not past a live socket.
@@ -2295,9 +2994,16 @@ static int loopback_bind(SocketObject *socket, Instance *instance, KernelNetSock
     if (kind == KERNEL_NET_OUTSIDE) return -LINUX_EADDRNOTAVAIL;
     if (socket->family == LINUX_AF_INET && !kernel_net_is_ipv4(&wanted.address)) return -LINUX_EAFNOSUPPORT;
     uint8_t protocol = loopback_protocol(socket);
+    if (protocol == KERNEL_LOOPBACK_UDP && !socket->status) {
+        int shared = share_socket(socket);
+        if (shared < 0) return shared;
+        if (shared) socket_state_lock(socket);
+    }
     unsigned options = socket->state->net.options;
     if (socket->family == LINUX_AF_INET || kernel_net_is_ipv4(&wanted.address)) options &= ~KERNEL_LOOPBACK_V6ONLY;
-    KernelLoopbackName name = {.protocol = protocol, .flags = (uint8_t)options, .guest = wanted};
+    KernelLoopbackName name = {.protocol = protocol, .flags = (uint8_t)options, .guest = wanted,
+                               .family = (uint8_t)socket->family};
+    if (protocol == KERNEL_LOOPBACK_UDP) name.description = socket->description;
     int64_t result = loopback_claim(instance, KERNEL_LOOPBACK_BIND, &name);
     if (result) return (int)result;
 
@@ -2331,13 +3037,27 @@ static int loopback_bind(SocketObject *socket, Instance *instance, KernelNetSock
     // A host wildcard is reached at the host's loopback.
     sockaddr_of(&native, &name.host);
     if (kernel_net_classify(&name.host.address) == KERNEL_NET_ANY) name.host.address = loopback_address(0);
-    loopback_call(instance, KERNEL_LOOPBACK_ATTACH, &name, NULL);
     socket->state->net.id = name.id;
     socket->state->net.published = (name.flags & KERNEL_LOOPBACK_PUBLISHED) != 0;
     socket->state->net.bound = 1;
     socket->state->net.local = name.guest;
     socket->state->net.host = name.host;
+    if (protocol == KERNEL_LOOPBACK_UDP) udp_update_ingress(socket);
+    loopback_call(instance, KERNEL_LOOPBACK_ATTACH, &name, NULL);
     return 0;
+}
+
+static int udp_autobind(SocketObject *socket) {
+    Instance *instance = loopback_of(socket);
+    if (!instance) return bind_any(socket);
+    if (socket->state->net.bound) return 0;
+    struct sockaddr_storage native;
+    int family = socket->family == LINUX_AF_INET ? AF_INET : AF_INET6;
+    int length = host_socket_udp_local((uintptr_t)socket->handle, family, &native, sizeof(native));
+    if (length < 0) return length;
+    KernelNetSockaddr local;
+    if (sockaddr_of(&native, &local) && local.port) return 0;
+    return loopback_bind(socket, instance, (KernelNetSockaddr){.address = wildcard(socket->family)});
 }
 
 // Forgets the socket's name when it closes: at once for a TCP connection's, which only reserves its
@@ -2418,6 +3138,22 @@ static int connect_host(const GuestSockets *sockets, GuestFdResource resource, c
                         SocketLength size);
 static int loopback_disconnect(SocketObject *socket);
 
+static void disconnect_udp_host(SocketObject *socket) {
+    struct sockaddr unspecified = {.sa_family = AF_UNSPEC};
+#ifdef __APPLE__
+    unspecified.sa_len = sizeof(unspecified);
+#endif
+    (void)connect(socket->handle, &unspecified, sizeof(unspecified));
+    socket->state->udp_native_connected = 0;
+}
+
+static int udp_connect_zero_port(SocketObject *socket, const struct sockaddr_storage *address) {
+    if (socket->state->udp_native_connected) disconnect_udp_host(socket);
+    int error = udp_autobind(socket);
+    if (!error) set_routed_peer(socket, address, 0);
+    return error;
+}
+
 // connect(2) on a socket of the instance: LOOPBACK_OUTSIDE when the destination is outside, which
 // the host connects to as it is (egress).
 static int loopback_connect(const GuestSockets *sockets, GuestFdResource resource, Instance *instance,
@@ -2452,9 +3188,7 @@ static int loopback_connect(const GuestSockets *sockets, GuestFdResource resourc
     if (socket->type == LINUX_DGRAM) {
         // A datagram socket only remembers its peer: each datagram finds the peer's host address
         // when it is sent (loopback_destination), so the peer may bind after this.
-        struct sockaddr_storage native;
-        SocketLength length = sizeof(native);
-        if (!getpeername(socket->handle, (struct sockaddr *)&native, &length)) loopback_disconnect(socket);
+        if (socket->state->udp_native_connected) disconnect_udp_host(socket);
         socket->state->routed_peer = (KernelSocketPeer){0};
         socket->state->net.peer = destination;
         socket->state->net.connected = 1;
@@ -2479,16 +3213,14 @@ static int loopback_disconnect(SocketObject *socket) {
     if (socket->type == LINUX_STREAM) return socket->state->net.connected ? -LINUX_EISCONN : 0;
     socket->state->net.connected = 0;
     socket->state->routed_peer = (KernelSocketPeer){0};
-    struct sockaddr unspecified = {.sa_family = AF_UNSPEC};
-    (void)connect(socket->handle, &unspecified, sizeof(unspecified));
+    disconnect_udp_host(socket);
     return 0;
 }
 
-// The host destination of a datagram the socket sends: *peer (none when *size is 0: the socket's
-// peer) turned into a host address when it is in the loopback network. 0 to send it there,
-// LOOPBACK_OUTSIDE when the destination is not the instance's (egress decides), LOOPBACK_DROP when
-// no socket of the instance has the name (a datagram to a closed port is lost), or an error.
-static int loopback_destination(SocketObject *socket, struct sockaddr_storage *peer, SocketLength *size) {
+// Admit an instance datagram to the destination queue. Native forwarding covers the host
+// gateway and instances without a queue for the destination. Outside traffic goes to egress.
+static int loopback_destination(SocketObject *socket, struct sockaddr_storage *peer, SocketLength *size,
+                                const void *bytes, size_t length) {
     Instance *instance = loopback_of(socket);
     if (!instance) return LOOPBACK_OUTSIDE;
     KernelNetSockaddr destination;
@@ -2515,8 +3247,19 @@ static int loopback_destination(SocketObject *socket, struct sockaddr_storage *p
         int error = loopback_bind(socket, instance, (KernelNetSockaddr){.address = wildcard(socket->family)});
         if (error) return error;
     }
+    if (length > (kernel_net_is_ipv4(&destination.address) ? 65507u : 65527u)) return -LINUX_EMSGSIZE;
     KernelLoopbackName target;
-    return loopback_route(socket, instance, &destination, &target, peer, size);
+    int result = loopback_route(socket, instance, &destination, &target, peer, size);
+    if (!result && kernel_object_valid(target.description)) {
+        KernelSocketPeer sender = {.address = socket->state->net.local, .family = target.family};
+        sender.address.address = source_for(&sender.address.address, &destination.address);
+        result = kernel_udp_loopback_enqueue(instance, target.description, sender, bytes, length, udp_arrival());
+        if (!result || result == -LINUX_ENOBUFS) return LOOPBACK_QUEUED;
+        if (result == -LINUX_ECONNREFUSED) result = LOOPBACK_DROP;
+    }
+    if (result == LOOPBACK_DROP && socket->state->net.connected &&
+        kernel_net_sockaddr_equal(&destination, &socket->state->net.peer)) udp_note_error(socket, LINUX_ECONNREFUSED);
+    return result;
 }
 
 // The guest name of the host peer *peer of a socket of the instance, put back into *peer as a host
@@ -2561,6 +3304,14 @@ static int loopback_received(SocketObject *socket, struct sockaddr_storage *peer
 }
 
 // getsockname and getpeername of a socket of the instance: 0 with *out, or an error.
+static void udp_zero_peer_local(const SocketObject *socket, KernelNetSockaddr *local) {
+    const KernelNetSockaddr *peer = udp_zero_peer(socket);
+    if (!peer) return;
+    KernelNetClass kind = kernel_net_classify(&peer->address);
+    if (kind == KERNEL_NET_LOOPBACK || kind == KERNEL_NET_ANY || kind == KERNEL_NET_GUEST)
+        local->address = source_for(&local->address, &peer->address);
+}
+
 static int loopback_name(SocketObject *socket, int peer, KernelNetSockaddr *out) {
     struct sockaddr_storage native;
     SocketLength size = sizeof(native);
@@ -2581,15 +3332,21 @@ static int loopback_name(SocketObject *socket, int peer, KernelNetSockaddr *out)
     }
     if (socket->state->net.bound) {
         *out = socket->state->net.local;
+        udp_zero_peer_local(socket, out);
         return 0;
     }
     // Outside, or not bound: the host's port, on the guest's own address rather than the host's.
-    if (getsockname(socket->handle, (struct sockaddr *)&native, &size)) return -linux_error(net_error());
+    if (socket_is_udp(socket)) {
+        int family = socket->family == LINUX_AF_INET ? AF_INET : AF_INET6;
+        int result = host_socket_udp_local((uintptr_t)socket->handle, family, &native, sizeof(native));
+        if (result < 0) return result;
+    } else if (getsockname(socket->handle, (struct sockaddr *)&native, &size)) return -linux_error(net_error());
     if (!sockaddr_of(&native, out)) return -LINUX_EINVAL;
     if (kernel_net_classify(&out->address) != KERNEL_NET_ANY)
         out->address = kernel_net_is_ipv4(&out->address) ? kernel_net_guest_address() : wildcard(LINUX_AF_INET6);
     else
         out->address = wildcard(socket->family);
+    udp_zero_peer_local(socket, out);
     return 0;
 }
 
@@ -2640,10 +3397,13 @@ static int connect_host(const GuestSockets *sockets, GuestFdResource resource, c
     int64_t deadline = socket_deadline(object, 1, 0);
     if (!connect(handle, (const struct sockaddr *)address, size)) {
         if (object->type == LINUX_STREAM) object->state->connected_stream = 1;
+        if (socket_is_tcp(object)) atomic_store(&object->state->tcp_close, 0);
+        if (socket_is_udp(object)) object->state->udp_native_connected = 1;
         return 0;
     }
     int error = linux_error(net_error());
     if (error != 11 && error != 115) return -error;
+    if (socket_is_tcp(object)) atomic_store(&object->state->tcp_close, 0);
 #ifdef _WIN32
     object->state->reported_error = 0;
 #endif
@@ -2664,6 +3424,7 @@ static int connect_host(const GuestSockets *sockets, GuestFdResource resource, c
         return -LINUX_EINPROGRESS;
     }
     if (!result && object->type == LINUX_STREAM) object->state->connected_stream = 1;
+    if (!result && socket_is_udp(object)) object->state->udp_native_connected = 1;
 #ifdef _WIN32
     if (result < 0 && result != -4) object->state->reported_error = (int)-result;
 #endif
@@ -2704,13 +3465,19 @@ static int accept_guest(const GuestSockets *sockets, GuestFdResource resource, c
     if (handle == BAD_SOCKET) return error;
     kernel_host_ready_refresh(&object->readiness);
     error = args[1] ? write_address(sockets, args[1], args[2], capacity, &address, NULL) : 0;
+    if (!error) error = apply_tcp_options(object, handle);
     if (error) { close_socket(handle); return error; }
     int fd = install_socket(sockets, handle, (unsigned)args[3], object->family, LINUX_STREAM);
     if (fd >= 0) {
         SocketObject *socket = guest_fd_get(sockets->files, fd)->metadata;
         socket->state->connected_stream = 1;
+        socket->state->linger = object->state->linger;
+        atomic_store(&socket->state->receive_low_water, atomic_load(&object->state->receive_low_water));
+        socket->state->rcvbuf = object->state->rcvbuf;
         socket->state->receive_timeout = object->state->receive_timeout;
         socket->state->send_timeout = object->state->send_timeout;
+        socket->state->receive_inq = object->state->receive_inq;
+        socket->state->receive_timestamp = object->state->receive_timestamp;
         // A connection takes its listener's options (sk_clone_lock).
         kernel_inet_options_clone(&socket->state->options, &object->state->options);
         if (instance) {
@@ -2743,6 +3510,31 @@ static int peer_ids(NativeSocket handle, uid_t *uid, gid_t *gid) {
 #endif
 }
 #endif
+
+static int tcp_receive_capacity(NativeSocket handle) {
+    int bytes;
+    SocketLength length = sizeof(bytes);
+    if (getsockopt(handle, SOL_SOCKET, SO_RCVBUF, (char *)&bytes, &length)) return 0;
+#ifdef __linux__
+    bytes /= 2; // Linux includes bookkeeping space in the reported size.
+#endif
+    return bytes > 0 ? bytes : 0;
+}
+
+static int tcp_receive_low_water(const SocketObject *socket, int threshold) {
+    if (threshold == 1) return 1;
+    int capacity = tcp_receive_capacity(socket->handle);
+    if (socket->state->rcvbuf > 0) {
+        int explicit_limit = socket->state->rcvbuf / 2;
+        if (!capacity || explicit_limit < capacity) capacity = explicit_limit;
+    } else if (capacity && threshold > capacity) {
+        // A read watermark needs room in the host receive queue. Grow an unfixed buffer
+        // where possible and use the capacity the host granted.
+        setsockopt(socket->handle, SOL_SOCKET, SO_RCVBUF, (const char *)&threshold, sizeof(threshold));
+        capacity = tcp_receive_capacity(socket->handle);
+    }
+    return capacity && threshold > capacity ? capacity : threshold;
+}
 
 int guest_socket_timeout_read(const GuestSockets *sockets, const uint64_t args[6], KernelTimeval *timeout) {
     KernelTimeval value;
@@ -2999,12 +3791,31 @@ static int socket_option(const GuestSockets *sockets, SocketObject *socket, cons
         value = socket_take_error(socket);
         return value < 0 ? value : write_output(sockets, args[3], args[4], capacity, &value, capacity);
     }
-    // An internet socket's options are core/net/sockopt.c's, but for those kept here: the
-    // timeouts, SO_SNDLOWAT and a datagram socket's SO_RCVLOWAT, which the receive path acts on.
+    if (args[1] == LINUX_TCP && args[2] == LINUX_TCP_INQ) {
+        if (!socket_is_tcp(socket)) return -LINUX_ENOPROTOOPT;
+        int32_t value = socket->state->receive_inq;
+        if (reading) {
+            uint32_t capacity;
+            int error = output_capacity(sockets, args[4], sizeof(value), &capacity);
+            return error ? error : write_output(sockets, args[3], args[4], capacity, &value, capacity);
+        }
+        if ((int32_t)args[4] < (int32_t)sizeof(value)) return -LINUX_EINVAL;
+        int error = read_value(sockets, args[3], &value, sizeof(value));
+        if (error) return error;
+        if (value != 0 && value != 1) return -LINUX_EINVAL;
+        socket->state->receive_inq = (uint8_t)value;
+        return 0;
+    }
+    // An internet socket's options are core/net/sockopt.c's, but for those kept here, which the
+    // send, receive and close paths act on: the timeouts, SO_LINGER, SO_RCVLOWAT, SO_SNDLOWAT,
+    // the timestamps, SO_DOMAIN and SO_PROTOCOL.
     int kept_here = args[1] == LINUX_SOL_SOCKET &&
                     (args[2] == LINUX_SO_RCVTIMEO_OLD || args[2] == LINUX_SO_RCVTIMEO_NEW ||
                      args[2] == LINUX_SO_SNDTIMEO_OLD || args[2] == LINUX_SO_SNDTIMEO_NEW ||
-                     args[2] == LINUX_SO_SNDLOWAT || (args[2] == LINUX_SO_RCVLOWAT && socket->type == LINUX_DGRAM));
+                     args[2] == LINUX_SO_LINGER || args[2] == LINUX_SO_SNDLOWAT || args[2] == LINUX_SO_RCVLOWAT ||
+                     args[2] == LINUX_SO_TIMESTAMP || args[2] == LINUX_SO_TIMESTAMPNS ||
+                     args[2] == LINUX_SO_TIMESTAMP_NEW || args[2] == LINUX_SO_TIMESTAMPNS_NEW ||
+                     args[2] == LINUX_SO_DOMAIN || args[2] == LINUX_SO_PROTOCOL);
     int result;
     if (socket->family != LINUX_AF_UNIX && !kept_here) {
         if (inet_option(sockets, socket, args, reading, &result)) return result;
@@ -3015,6 +3826,30 @@ static int socket_option(const GuestSockets *sockets, SocketObject *socket, cons
     if (args[1] == LINUX_SOL_SOCKET) {
         level = SOL_SOCKET;
         switch (args[2]) {
+        case LINUX_SO_TIMESTAMP: case LINUX_SO_TIMESTAMPNS:
+        case LINUX_SO_TIMESTAMP_NEW: case LINUX_SO_TIMESTAMPNS_NEW: {
+            int udp = socket_is_udp(socket);
+            if (!udp && !socket_is_tcp(socket)) return -LINUX_ENOPROTOOPT;
+            int32_t value;
+            if (reading) {
+                unsigned option = socket->state->receive_timestamp;
+                value = option == args[2] || (args[2] == LINUX_SO_TIMESTAMP_NEW && option == LINUX_SO_TIMESTAMPNS_NEW);
+                uint32_t capacity;
+                int error = output_capacity(sockets, args[4], sizeof(value), &capacity);
+                return error ? error : write_output(sockets, args[3], args[4], capacity, &value, capacity);
+            }
+            if ((int32_t)args[4] < (int32_t)sizeof(value)) return -LINUX_EINVAL;
+            int error = read_value(sockets, args[3], &value, sizeof(value));
+            if (error) return error;
+            if (!udp) {
+                error = host_socket_set_receive_timestamp((uintptr_t)handle, value != 0, 0);
+            } else if (value && !socket->capture_packet_timestamp) {
+                error = host_socket_set_receive_timestamp((uintptr_t)handle, 1, 1);
+                socket->capture_packet_timestamp = !error;
+            }
+            if (!error) socket->state->receive_timestamp = value ? (uint8_t)args[2] : 0;
+            return error;
+        }
         case 2: option = SO_REUSEADDR; break;
         case 3: option = SO_TYPE; break;
         case 4: option = SO_ERROR; break;
@@ -3022,6 +3857,19 @@ static int socket_option(const GuestSockets *sockets, SocketObject *socket, cons
         case 7: option = SO_SNDBUF; break;
         case 8: option = SO_RCVBUF; break;
         case 9: option = SO_KEEPALIVE; break;
+        case LINUX_SO_LINGER: {
+            if (reading) return guest_socket_linger_write(sockets, args, socket->state->linger);
+            KernelSocketLinger requested;
+            int error = guest_socket_linger_read(sockets, args, &requested);
+            if (error) return error;
+            KernelSocketLinger updated = kernel_socket_linger_set(socket->state->linger, requested);
+            if (socket_is_tcp(socket)) {
+                error = host_socket_set_linger((uintptr_t)handle, updated);
+                if (error) return error;
+            }
+            socket->state->linger = updated;
+            return 0;
+        }
         case 15: // SO_REUSEPORT (cached on Windows, forwarded on macOS)
 #ifdef SO_REUSEPORT
             option = SO_REUSEPORT;
@@ -3063,17 +3911,22 @@ static int socket_option(const GuestSockets *sockets, SocketObject *socket, cons
             return error ? error : write_output(sockets, args[3], args[4], capacity, &value, capacity);
         }
         case LINUX_SO_RCVLOWAT: {
-            if (socket->type != LINUX_DGRAM) return -LINUX_ENOPROTOOPT;
+            int tcp = socket_is_tcp(socket);
+            if (!tcp && socket->type != LINUX_DGRAM) return -LINUX_ENOPROTOOPT;
             int32_t value;
             if (reading) {
                 uint32_t capacity;
                 int error = output_capacity(sockets, args[4], sizeof(value), &capacity);
-                value = guest_socket_receive_low_water(socket->state->receive_low_water);
+                value = guest_socket_receive_low_water(atomic_load(&socket->state->receive_low_water));
                 return error ? error : write_output(sockets, args[3], args[4], capacity, &value, capacity);
             }
             if ((int32_t)args[4] < (int32_t)sizeof(value)) return -LINUX_EINVAL;
             int error = read_value(sockets, args[3], &value, sizeof(value));
-            if (!error) socket->state->receive_low_water = guest_socket_receive_low_water(value);
+            if (!error) {
+                value = guest_socket_receive_low_water(value);
+                atomic_store(&socket->state->receive_low_water, tcp ? tcp_receive_low_water(socket, value) : value);
+                if (tcp) kernel_host_ready_refresh(&socket->readiness);
+            }
             return error;
         }
         case LINUX_SO_RCVTIMEO_OLD: case LINUX_SO_RCVTIMEO_NEW:
@@ -3083,6 +3936,11 @@ static int socket_option(const GuestSockets *sockets, SocketObject *socket, cons
             return reading ? guest_socket_timeout_write(sockets, args, socket->state->send_timeout)
                            : guest_socket_timeout_read(sockets, args, &socket->state->send_timeout);
         case 30: option = SO_ACCEPTCONN; break;
+        case LINUX_SO_DOMAIN: case LINUX_SO_PROTOCOL: {
+            // The two supported Internet transport types have a single effective protocol.
+            int32_t protocol = socket->family == LINUX_AF_UNIX ? 0 : inet_protocol(socket->type);
+            return guest_socket_identity_option(sockets, args, reading, (int32_t)socket->family, protocol);
+        }
         default: return -LINUX_ENOPROTOOPT;
         }
     } else if (args[1] == LINUX_TCP && args[2] == 1) {
@@ -3112,7 +3970,15 @@ static int socket_option(const GuestSockets *sockets, SocketObject *socket, cons
         if (setsockopt(handle, level, option, (const char *)&value, sizeof(value)))
             return -linux_error(net_error());
         if (args[1] == LINUX_SOL_SOCKET && args[2] == 7) socket->state->sndbuf = value * 2;
-        if (args[1] == LINUX_SOL_SOCKET && args[2] == 8) socket->state->rcvbuf = value * 2;
+        if (args[1] == LINUX_SOL_SOCKET && args[2] == 8) {
+            int capacity = value <= 0 ? 0 : value <= INT_MAX / 2 ? value * 2 : INT_MAX;
+            // The instance queue uses the Linux receive-buffer floor even if the host
+            // accepts a smaller buffer (including zero).
+            enum { LINUX_UDP_RCVBUF_MIN = 2304 };
+            if (socket_is_udp(socket) && loopback_of(socket) && capacity < LINUX_UDP_RCVBUF_MIN)
+                capacity = LINUX_UDP_RCVBUF_MIN;
+            socket->state->rcvbuf = capacity;
+        }
         if (args[1] == LINUX_IPV6 && args[2] == 26) socket->state->v6only = value ? 1 : 0;
         return 0;
     }
@@ -3126,6 +3992,22 @@ static int socket_option(const GuestSockets *sockets, SocketObject *socket, cons
     SocketLength size = sizeof(value);
     if (getsockopt(handle, level, option, (char *)&value, &size)) return -linux_error(net_error());
     return write_output(sockets, args[3], args[4], capacity, &value, capacity);
+}
+
+static int udp_shutdown(SocketObject *socket, unsigned how) {
+    // Linux records the requested directions even when an unconnected UDP socket reports ENOTCONN.
+    int connected = udp_connected(socket);
+    unsigned closed = how + 1;
+    unsigned previous = atomic_fetch_or(&socket->state->udp_shutdown, closed);
+    if (closed & ~previous) {
+        kernel_host_ready_refresh(&socket->readiness);
+        if (socket->udp_watch.point) {
+            uint32_t events = (closed & KERNEL_UDP_SHUT_READ ? GUEST_EVENT_IN : 0) |
+                              (closed & KERNEL_UDP_SHUT_WRITE ? GUEST_EVENT_OUT : 0);
+            kernel_wake_notify(socket->instance->wake, socket->udp_watch.point, events);
+        }
+    }
+    return connected ? 0 : -LINUX_ENOTCONN;
 }
 
 static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource resource,
@@ -3146,7 +4028,7 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
             return -LINUX_EISCONN;
         Instance *instance = loopback_of(object);
         uint16_t family = 0;
-        if (instance && op == GUEST_CONNECT && args[2] >= sizeof(family) &&
+        if ((instance || socket_is_udp(object)) && op == GUEST_CONNECT && args[2] >= sizeof(family) &&
             !read_value(sockets, args[1], &family, sizeof(family)) && family == 0)
             return loopback_disconnect(object);
         error = read_address(sockets, args[1], (uint32_t)args[2], &address, &size);
@@ -3156,7 +4038,19 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
             error = loopback_connect(sockets, resource, instance, &address);
             if (error != LOOPBACK_OUTSIDE) return error;
         }
-        if (op == GUEST_CONNECT) return connect_guest(sockets, resource, &address, size);
+        if (op == GUEST_CONNECT) {
+            if (!socket_is_udp(object)) return connect_guest(sockets, resource, &address, size);
+            KernelNetSockaddr peer;
+            if (sockaddr_of(&address, &peer) == object->family && !peer.port) {
+                KernelNetClass kind = kernel_net_classify(&peer.address);
+                if (kind == KERNEL_NET_ANY || kind == KERNEL_NET_LOOPBACK)
+                    return udp_connect_zero_port(object, &address);
+            }
+            error = connect_guest(sockets, resource, &address, size);
+            if (!error && udp_zero_peer(object) && !object->state->routed_peer.direct)
+                object->state->routed_peer = (KernelSocketPeer){0};
+            return error;
+        }
         return bind(handle, (const struct sockaddr *)&address, size) ? -linux_error(net_error()) : 0;
     }
     case GUEST_LISTEN: {
@@ -3174,6 +4068,7 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
         if (error) return error;
         const SocketEgress *egress = object->egress;
         if (op == GUEST_GETPEERNAME) {
+            if (udp_zero_peer(object)) return -LINUX_ENOTCONN;
             if (egress && object->type == LINUX_STREAM && egress->state != EGRESS_READY) return -LINUX_ENOTCONN;
             if (socket_peer_native(&object->state->routed_peer, &address))
                 return write_address(sockets, args[1], args[2], capacity, &address, NULL);
@@ -3188,6 +4083,17 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
             error = loopback_name(object, op == GUEST_GETPEERNAME, &name);
             return error ? error : write_endpoint(sockets, object, args[1], args[2], capacity, &name);
         }
+        if (op == GUEST_GETSOCKNAME && socket_is_udp(object)) {
+            int native_family = object->family == LINUX_AF_INET ? AF_INET : AF_INET6;
+            error = host_socket_udp_local((uintptr_t)handle, native_family, &address, sizeof(address));
+            if (error < 0) return error;
+            KernelNetSockaddr local;
+            if (udp_zero_peer(object) && sockaddr_of(&address, &local)) {
+                udp_zero_peer_local(object, &local);
+                return write_endpoint(sockets, object, args[1], args[2], capacity, &local);
+            }
+            return write_address(sockets, args[1], args[2], capacity, &address, NULL);
+        }
         error = op == GUEST_GETSOCKNAME ? getsockname(handle, (struct sockaddr *)&address, &size)
                                         : getpeername(handle, (struct sockaddr *)&address, &size);
         const char *name = NULL;
@@ -3198,6 +4104,7 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
     }
     case GUEST_SHUTDOWN:
         if (args[1] > 2) return -22;
+        if (socket_is_udp(object)) return udp_shutdown(object, (unsigned)args[1]);
         return shutdown(handle, (int)args[1]) ? -linux_error(net_error()) : 0;
     case GUEST_SETSOCKOPT: case GUEST_GETSOCKOPT:
         if (loopback_of(object) && loopback_option(sockets, object, args, op == GUEST_GETSOCKOPT, &error)) return error;
@@ -3248,6 +4155,12 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
     // A socket call on any other file (a device, a pipe, an eventfd) is ENOTSOCK, as Linux's
     // sockfd_lookup answers; a socket without the operation is EOPNOTSUPP below.
     if (!guest_socket_kernel(resource)) return -LINUX_ENOTSOCK;
+    if ((op == GUEST_GETSOCKOPT || op == GUEST_SETSOCKOPT) && args[1] == LINUX_SOL_SOCKET &&
+        (args[2] == LINUX_SO_DOMAIN || args[2] == LINUX_SO_PROTOCOL)) {
+        int protocol = kernel_netlink_protocol(&resource);
+        return protocol < 0 ? protocol :
+               guest_socket_identity_option(sockets, args, op == GUEST_GETSOCKOPT, LINUX_AF_NETLINK, protocol);
+    }
     switch (op) {
     case GUEST_BIND: {
         if (!ops->bind) return -LINUX_EOPNOTSUPP;
@@ -3567,6 +4480,9 @@ int64_t guest_socket_operation(const GuestSockets *sockets, GuestOperation op, c
         int data = op == GUEST_SENDTO || op == GUEST_RECVFROM || op == GUEST_SENDMSG || op == GUEST_RECVMSG;
         if (!data) socket_state_lock(socket);
         result = socket_operation(sockets, resource, op, args);
+        if (socket_is_udp(socket) &&
+            (op == GUEST_CONNECT || (op == GUEST_SETSOCKOPT && !result && args[1] == LINUX_SOL_SOCKET && args[2] == 8)))
+            udp_update_ingress(socket);
         if (!data) socket_state_unlock(socket);
     }
     else if (resource.kind != GUEST_FILE_KERNEL) result = -88;

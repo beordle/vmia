@@ -63,6 +63,109 @@ transfer. A consuming `MSG_WAITALL` read continues until the staged bytes are fi
 stream stops making progress through EOF, an error, or a nonblocking retry. `recvmmsg` uses
 this same receive path. A plain stream read can consume queued bytes before a deferred error.
 
+TCP stores `SO_RCVLOWAT` in the shared socket description. A regular blocking read targets the
+smaller of the threshold and the requested length. `MSG_WAITALL`, nonblocking I/O, timeouts,
+and EOF still determine when a read can finish. A sleeping receive wakes at the queue threshold,
+even if a partially copied read needs fewer additional bytes. Both local readiness and the
+cross-process relay apply the same threshold to the host queue and continue to report EOF below
+it. The relay can sample the threshold without taking the description lock. The macOS ARM64
+instance promotes the socket description before a native fork, while keeping host loopback
+addresses. Both macOS ARM64 launch modes use the core poll and epoll implementation. The
+instance provides shared descriptions and the cross-process readiness relay.
+
+`SO_DOMAIN` and `SO_PROTOCOL` read the Linux identity of the open socket. Internet
+descriptions already carry the guest family and transport type. AF_UNIX has protocol zero,
+and netlink supplies the protocol selected when the socket was created.
+
+`SO_LINGER` belongs to the shared open socket description. Core handles the Linux
+two-integer ABI and keeps the timeout when the option is disabled. The TCP host adapter
+applies linger to the native socket. Closing one alias leaves the connection open, and
+the last native close applies the host's graceful or abortive close behavior. Winsock can
+report an abortive close before exposing bytes that were already queued. Matching Linux's
+read ordering on that provider would require retaining unread bytes before the reset,
+with a receive queue shared by all holders of the open description.
+
+Winsock also keeps reporting a reset after Linux would have consumed the socket error.
+The host adapter peeks without reading the queue. Core remembers an observed peer FIN
+and reports the reset error once per open description, including through `SO_ERROR`.
+After FIN, reads keep returning EOF and a reset is reported as `EPIPE` to a write or
+`SO_ERROR`. Once the error has been reported, the terminal hangup remains visible.
+
+Darwin TCP sampling adds native read interest for hangup, including when the guest
+requests only implicit errors. On hangup the host adapter uses a non-consuming peek,
+with `EVFILT_READ` as a fallback when queued data hides the error from the peek. Core
+uses the same socket readiness filter for local waits and the instance relay. If a
+native read consumes the reset while completing a short guest read, core keeps it
+pending in the shared description until the guest takes it. The same state preserves
+the pending error when a Darwin read consumes it at EOF after FIN.
+When Darwin processes FIN and the subsequent reset between observations, core can
+see only the reset. The gVisor close-then-send cases can return `ECONNRESET` in that
+window.
+
+TCP `FIONREAD` uses the file ioctl path and reports the native receive queue size without
+consuming bytes. Core supplies the Linux integer ABI, rejects listeners, and keeps SOCKS5
+handshake bytes private.
+
+`TCP_INQ` belongs to the shared open description and is inherited by accepted connections.
+After each successful `recvmsg` entry, core emits the Linux `TCP_CM_INQ` control message from
+the host's queued byte count and the observed peer FIN. Peeking leaves the queue intact,
+and a known FIN adds one to the hint. The control message follows the guest's buffer length
+and reports truncation independently of data delivery.
+
+The Linux host can supply a TCP receive timestamp through its native `recvmsg` control
+message. Core records the guest timestamp option on the open description, carries the
+last timestamp across partial reads, and writes the guest timestamp before `TCP_CM_INQ`.
+The timestamp describes packet arrival. Darwin exposes datagram timestamps, and the
+Winsock timestamp interface is scoped to datagrams.
+
+For UDP, a capable host captures the arrival time before the guest chooses a timestamp
+option. Core attaches the accepted packet's time to the control message when enabled
+and saves the last arrival for `SIOCGSTAMP` when disabled. A discarded relay packet
+leaves the guest's timestamp history alone. A synthetic DNS reply records the time it
+enters the instance queue, which remains stable across peek and process handoff.
+
+UDP `FIONREAD` reports the payload length of the first guest-visible datagram. Core
+uses the same admission, SOCKS5 framing and DNS queue order as receive. The size query
+keeps the accepted packet queued and leaves the guest's arrival timestamp and deferred
+error available. A zero result can also represent a queued empty datagram, which still
+makes the socket readable. Host adapters supply the first native message's length when
+the socket needs no guest-side filtering.
+
+UDP shutdown directions belong to the shared open description and use the guest peer to
+decide whether shutdown reports `ENOTCONN`. The requested directions take effect even
+with that error, and reconnecting preserves them. The native socket stays available for
+datagrams already queued or arriving after `SHUT_RD`. When the receive queue is empty,
+a blocking read returns zero and a nonblocking read returns `EAGAIN`. The native queue
+and the description's wake point feed the same blocking wait. The readiness relay
+includes the guest shutdown flags so an epoll holder can see them without a socket FD.
+
+UDP distinguishes the native connection, the guest peer, and the local bind. An
+unconnected send without a destination still autobinds before reporting
+`EDESTADDRREQ`. An explicit port zero autobinds and reports `EINVAL`, preserving
+any pending error. Connecting to guest loopback port zero selects a local port and
+enables implicit sends, while `getpeername` reports `ENOTCONN`.
+
+Core records `ECONNREFUSED` on the shared socket description when a connected UDP
+send targets port zero in the guest network, or its instance loopback peer has no
+registered receiver. Readiness reports the error until a receive, send, or `SO_ERROR`
+takes it. Darwin signals a pending native UDP error through read readiness. Core
+latches the native error under the description lock and reports `POLLERR` from
+shared state. The adapter checks actual queue input, including empty datagrams,
+to distinguish an error wake from a packet wake. The same stored error feeds the
+cross-process readiness relay, and a guest I/O call or `SO_ERROR` consumes it once.
+
+Instance loopback UDP applies the receiver's peer filter before enqueue. Each committed
+packet carries its guest source address and enqueue time in the receive queue owned by the
+destination's open description. Packets accepted before a peer change remain queued. The
+sender can close and its port can be reused while the packet still names its original source.
+When the receiver closes, unread packets are reclaimed with that description's generation.
+Blocked receivers and epoll waiters can observe queue readiness through the instance relay.
+
+Loopback datagrams and synthetic DNS answers use one enqueue order with separate storage
+budgets. Each loopback destination is also bounded by its receive buffer. Excess packets can
+be dropped after a successful UDP send. Native ingress and SOCKS5 traffic still arrive on the
+host socket. The receive path checks committed guest packets and then the native queue.
+
 `sendmmsg` leases the socket once and uses its `sendmsg` provider for each message, including
 AF_UNIX's control-message handling. Linux caps the send batch at 1024 entries. Core writes
 each entry's byte count before counting it, and stops at the first error or short send.
@@ -534,9 +637,8 @@ Egress:
 - A failed proxied TCP connection replaces the host socket; options set before are lost.
 - `AF_UNIX` sockets are the instance's own on the Linux and Windows workers, in its shared
   memory, named in the guest's mounts (14-unix-sockets.md); macOS still uses host sockets.
-- macOS is not wired: its event layer (kqueue, `macos/`) waits on host descriptors without
-  `guest_socket_poll`, so readiness would not follow the handshake. It needs the same two calls
-  `host/posix/host_events.c` uses before the setting can be accepted there.
+- The macOS ARM64 worker accepts egress rules in instance mode. Its POSIX event adapter can
+  wait for a SOCKS5 handshake through the core socket's readiness provider.
 - The Windows ARM64 worker has no `Instance` and no egress yet.
 - Windows: the AppContainer the launcher runs the guest in needs `--network` to reach anything,
   and blocks loopback, so a SOCKS5 server on `127.0.0.1` is unreachable from a contained worker;
@@ -561,4 +663,5 @@ DNS:
 - The rules are fixed for the instance's life; replacing them at runtime (the broker) is designed
   for (the rules hold no state) but not built.
 - The audit callback is a core interface; no launcher sets one yet.
-- macOS and the Windows ARM64 worker take no DNS setting (they take no egress setting either).
+- On macOS ARM64, DNS and egress settings require an instance. The Windows ARM64 worker
+  still has no instance.

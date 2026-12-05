@@ -287,6 +287,8 @@ int guest_fd_close(GuestFdTable *table, int fd);
 // The same for a call that holds the table only for reading (see "Locking"): 1, having done
 // nothing, when the open file is not KernelFileOps.concurrent.
 int guest_fd_close_concurrent(GuestFdTable *table, int fd);
+// Detaches the descriptor before final_close can block. Used for an explicit socket close.
+int guest_fd_close_with(GuestFdTable *table, int fd, void (*final_close)(GuestFdResource));
 void guest_fd_close_on_exec(GuestFdTable *table);
 // The lowest descriptor in use that is `fd` or above; -1 when there is none.
 int guest_fd_next(const GuestFdTable *table, int fd);

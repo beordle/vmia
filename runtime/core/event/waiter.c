@@ -121,6 +121,12 @@ void kernel_wq_init(KernelWaiterQueue *q) {
     atomic_store_explicit(&q->wr_edge_gen, 0, memory_order_relaxed);
 }
 
+void kernel_wq_forked(KernelWaiterQueue *q) {
+    kernel_mutex_init(&q->lock);
+    q->head = NULL;
+    q->tail = NULL;
+}
+
 void kernel_wq_destroy(KernelWaiterQueue *q) {
     kernel_mutex_destroy(&q->lock);
 }

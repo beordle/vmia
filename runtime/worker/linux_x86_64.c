@@ -694,7 +694,7 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     kernel_local_instance_forked(&worker.instance);
     processes()->self = pid;
     // What the other threads' sleeping waits held would keep their descriptions open here.
-    kernel_epoll_forked();
+    kernel_epoll_forked(host_events_registry());
     // The vfork children of the other threads are not in this process: their descriptors go.
     // This thread's own (the chain it runs) become this process (kernel_vfork_become).
     pid_t parent_thread = (pid_t)task_thread(task)->guest.tid;

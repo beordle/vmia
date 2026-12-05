@@ -86,6 +86,8 @@ typedef struct KernelWaiterQueue {
 } KernelWaiterQueue;
 
 void kernel_wq_init(KernelWaiterQueue *q);
+// An inherited process-local queue keeps its edge generations and loses the parent's waiters.
+void kernel_wq_forked(KernelWaiterQueue *q);
 void kernel_wq_destroy(KernelWaiterQueue *q);
 void kernel_wq_add(KernelWaiterQueue *q, KernelWaiter *w);
 void kernel_wq_remove(KernelWaiterQueue *q, KernelWaiter *w);

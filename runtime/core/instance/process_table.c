@@ -101,6 +101,12 @@ void kernel_ptable_lock_word(KernelProcessTable *table, _Atomic uint32_t *word) 
     }
 }
 
+int kernel_ptable_try_lock_word(KernelProcessTable *table, _Atomic uint32_t *word) {
+    uint32_t holder = 0;
+    return atomic_compare_exchange_strong_explicit(word, &holder, holder_token(table), memory_order_acquire,
+                                                    memory_order_relaxed);
+}
+
 void kernel_ptable_unlock_word(_Atomic uint32_t *word) { atomic_store_explicit(word, 0, memory_order_release); }
 
 static void lock(KernelProcessTable *table) { kernel_ptable_lock_word(table, &table->records->lock); }
