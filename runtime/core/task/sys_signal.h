@@ -75,14 +75,13 @@ void kernel_signal_route_all(KernelProcess *process);
 // deliver it, which ends the child alone. 0, or -EAGAIN when a queued signal finds no room.
 // Async-signal-safe: the host's signal handlers call it.
 int kernel_signal_post(KernelProcess *process, KernelTask *task, HostSignalTarget to, const LinuxSignalfdSiginfo *info);
+// Posts SIGPIPE for a guest write whose provider observed a broken pipe.
+void kernel_signal_broken_pipe(KernelTask *task);
 // The process is shown `model` (abi/cpu_model.h): its signal frames are laid out as on that CPU
 // (abi/signal_layout.h). Workers call it when they choose the model, and a snapshot's restore with
 // the model it recorded. 0, or -1 for a model whose frames cannot be laid out (the process keeps
 // the layout it had).
 int kernel_signal_set_cpu(KernelProcess *process, const GuestCpuModel *model);
-// The signals pending for the thread (its own and the process's) that it does not block.
-uint64_t kernel_signal_deliverable(const KernelTask *task);
-
 // The end of system call `number`, which returned `result`, in the registers the engine handed
 // over (task->regs; nothing happens without them): the result in its register, the call
 // restarted or made to fail with EINTR where a signal interrupted it, and the deliverable

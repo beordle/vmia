@@ -6,6 +6,7 @@
 #include "abi/guest_abi.h"
 #include "core/task/clock.h"
 #include "core/event/epoll.h"
+#include "core/event/shared_pipe.h"
 #include "core/errno_map.h"
 #include "core/fs/kernfs.h"
 #include "core/fs/overlayfs.h"
@@ -468,21 +469,38 @@ int kernel_snapshot_get_host_stream(SnapshotReader *in, uint32_t version, Kernel
 enum { PIPE_END_READ = 0, PIPE_END_WRITE = 1 };
 
 void kernel_snapshot_put_host_pipe(SnapshotWriter *out, const KernelSnapshotHostPipe *pipe) {
-    snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_HOST_PIPE);
+    unsigned version = pipe->has_owner ? KERNEL_SNAPSHOT_HOST_PIPE_VERSION : KERNEL_SNAPSHOT_HOST_PIPE_CAPACITY;
+    snapshot_put_u32(out, KERNEL_SNAPSHOT_KIND(KERNEL_SNAPSHOT_FILE_HOST_PIPE, version));
     snapshot_put_u64(out, pipe->pipe);
     snapshot_put_u8(out, pipe->write_end ? PIPE_END_WRITE : PIPE_END_READ);
     snapshot_put_u32(out, pipe->flags);
     snapshot_put_u32(out, pipe->size);
     snapshot_put_bytes(out, pipe->held, pipe->size);
+    snapshot_put_u32(out, pipe->capacity);
+    if (pipe->has_owner) {
+        snapshot_put_u32(out, pipe->uid);
+        snapshot_put_u32(out, pipe->gid);
+    }
 }
 
 int kernel_snapshot_get_host_pipe(SnapshotReader *in, uint32_t version, KernelSnapshotHostPipe *pipe) {
-    (void)version; // only version 0 so far
     pipe->pipe = snapshot_get_u64(in) | UINT64_C(1) << 63;
-    pipe->write_end = snapshot_get_u8(in) == PIPE_END_WRITE;
+    unsigned end = snapshot_get_u8(in);
+    pipe->write_end = end == PIPE_END_WRITE;
     pipe->flags = snapshot_get_u32(in);
     pipe->size = snapshot_get_u32(in);
     pipe->held = snapshot_get_view(in, pipe->size);
+    pipe->capacity = version >= KERNEL_SNAPSHOT_HOST_PIPE_CAPACITY ? snapshot_get_u32(in) : 0;
+    pipe->has_owner = version >= KERNEL_SNAPSHOT_HOST_PIPE_VERSION;
+    pipe->uid = pipe->has_owner ? snapshot_get_u32(in) : 0;
+    pipe->gid = pipe->has_owner ? snapshot_get_u32(in) : 0;
+    unsigned access = pipe->flags & KOPEN_ACCMODE;
+    if (end > PIPE_END_WRITE || (pipe->write_end && pipe->size) || access == KOPEN_ACCMODE ||
+        pipe->write_end != (access == KOPEN_WRONLY))
+        return -LINUX_EINVAL;
+    if (version >= KERNEL_SNAPSHOT_HOST_PIPE_CAPACITY &&
+        (!pipe->capacity || pipe->capacity > INT32_MAX || pipe->size > pipe->capacity))
+        return -LINUX_EINVAL;
     return in->error ? -LINUX_EINVAL : 0;
 }
 
@@ -820,12 +838,14 @@ static int put_file(KernelSnapshotSave *save, SnapshotWriter *out, uint32_t inde
     size_t start = out->used;
     char tmpfs[KERNEL_TMPFS_MOUNT_NAME];
     uint64_t ino;
+    KernelObjectId pipe;
     int64_t offset;
     unsigned open_flags;
-    // A tmpfs file by its inode (KERNEL_SNAPSHOT_FILE_TMPFS), named or not.
-    int error = !kernel_tmpfs_file_identity(file, tmpfs, sizeof(tmpfs), &ino, &offset, &open_flags)
-                    ? file->ops->snapshot(file->metadata, out)
-                    : put_path_file(save, out, file);
+    // Reopening a core pipe by path cannot reconstruct its queue, even when tmpfs names it.
+    int by_object = !kernel_tmpfs_file_identity(file, tmpfs, sizeof(tmpfs), &ino, &offset, &open_flags) ||
+                    kernel_fifo_inode(file) || kernel_shared_fifo_file_id(file, &pipe);
+    int error = by_object ? (file->ops->snapshot ? file->ops->snapshot(file->metadata, out) : -LINUX_ENOTSUP)
+                          : put_path_file(save, out, file);
     if (error == -LINUX_ENOENT && !save->message[0]) { // no mount names it
         out->used = start;
         if (file->ops && file->ops->snapshot) {
@@ -991,6 +1011,16 @@ int kernel_snapshot_keep(KernelSnapshotRestore *restore, uint64_t key, void *obj
     *entry = (struct KernelSnapshotObject){restore->objects, key, object, release};
     restore->objects = entry;
     return 0;
+}
+
+void kernel_snapshot_drop(KernelSnapshotRestore *restore, uint64_t key) {
+    struct KernelSnapshotObject **link = &restore->objects;
+    while (*link && (*link)->key != key) link = &(*link)->next;
+    if (!*link) return;
+    struct KernelSnapshotObject *entry = *link;
+    *link = entry->next;
+    if (entry->release) entry->release(entry->object);
+    free(entry);
 }
 
 int kernel_snapshot_threads_add(KernelSnapshotRestoredThreads *list, void *thread,
@@ -1436,7 +1466,8 @@ static const KernelSnapshotFileKind tmpfs_file_kind = {KERNEL_SNAPSHOT_FILE_TMPF
 static const KernelSnapshotFileKind *find_kind(const KernelSnapshotRestore *restore, uint32_t id) {
     static const KernelSnapshotFileKind *const core_kinds[] = {
         &closed_kind, &tmpfs_file_kind, &kernel_eventfd_snapshot_kind, &kernel_timerfd_snapshot_kind, &kernel_epoll_snapshot_kind,
-        &kernel_signalfd_snapshot_kind, &kernel_generated_snapshot_kind,
+        &kernel_signalfd_snapshot_kind, &kernel_generated_snapshot_kind, &kernel_proc_fdinfo_snapshot_kind,
+        &kernel_shared_pipe_snapshot_kind,
     };
     for (size_t i = 0; i < sizeof(core_kinds) / sizeof(core_kinds[0]); ++i)
         if (core_kinds[i]->id == id) return core_kinds[i];
@@ -1520,7 +1551,7 @@ static int finish_files(KernelSnapshotRestore *restore, RestoreState *state) {
             while (fd < GUEST_FD_LIMIT && guest_fd_file(table, fd) != restored->file) ++fd;
             if (fd < GUEST_FD_LIMIT && (error = restored->kind->link(restore, restored->version, &restored->record, fd)) &&
                 !restore->message[0])
-                FAIL(restore, error, "cannot link descriptor %d to the files it watches", fd);
+                FAIL(restore, error, "cannot finish restoring descriptor %d", fd);
         }
         guest_file_release(restored->file);
     }

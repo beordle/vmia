@@ -5,7 +5,6 @@
 #include "../host/win32/children.h"
 #include "../host/win32/snapshot.h"
 #include "../host/win32/fork.h"
-#include "../host/win32/host_pipe.h"
 #include "../host/win32/host_file.h"
 #include "../host/win32/image.h"
 #include "../host/win32/mounts.h"
@@ -19,6 +18,7 @@
 #include "../core/abi_wire.h"
 #include "core/task/clock.h"
 #include "core/task/cred.h"
+#include "core/task/sys_cred.h"
 #include "core/event/epoll.h"
 #include "core/task/exec_record.h"
 #include "../core/errno_map.h"
@@ -29,7 +29,6 @@
 #include "core/instance/instance.h"
 #include "core/mm/mm.h"
 #include "../core/net/egress.h"
-#include "core/event/pipe.h"
 #include "core/task/program.h"
 #include "core/task/signal.h"
 #include "core/fd/sys_file.h"
@@ -623,15 +622,6 @@ static int64_t guest_rusage(const uint64_t args[6]) {
     return 0;
 }
 
-static int64_t guest_pipe(GuestFdTable *files, const uint64_t args[6]) {
-    int fds[2];
-    if (!mapped(args[0], sizeof(fds), GUEST_WRITE)) return -LINUX_EFAULT;
-    int err = windows_pipe_create(files, args[1], &kernel_block_hooks, fds);
-    if (err) return err;
-    memcpy((void *)(uintptr_t)args[0], fds, sizeof(fds));
-    return 0;
-}
-
 static int64_t guest_nanosleep(uint64_t address, uint64_t left) {
     return windows_nanosleep_guest(&worker.image.memory, address, left, &kernel_block_hooks);
 }
@@ -1177,7 +1167,8 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     }
     if (op >= GUEST_SOCKET && op <= GUEST_RECVMSG) return guest_socket_operation(sockets_of(task), op, args);
     switch (op) {
-    case GUEST_PIPE: return guest_pipe(files, args);
+    case GUEST_PIPE:
+        return kernel_files_pipe(task->process->instance, files, &worker.image.memory, args[0], args[1]);
     case GUEST_TIMERFD_CREATE: return kernel_timerfd_create(files, (int)(uint32_t)args[0], (unsigned)args[1]);
     case GUEST_TIMERFD_SET: return kernel_timerfd_settime_guest(files, &worker.image.memory, args);
     case GUEST_TIMERFD_GET: return kernel_timerfd_gettime_guest(files, &worker.image.memory, args);
@@ -1234,6 +1225,7 @@ static void dump_shadow_stats_if_enabled(void) {
 static _Noreturn void exit_process(KernelTask *task, unsigned status) {
     dump_shadow_stats_if_enabled();
     kernel_lock_acquire(task, KSYS_LOCK_ALL);
+    kernel_ptable_begin_exit(&worker.instance.processes, worker.process.pid);
     guest_fd_table_close_all(&worker.files);
     kernel_lock_release(task);
     kernel_process_exit(&worker.process, (int32_t)((status & 0xff) << 8));

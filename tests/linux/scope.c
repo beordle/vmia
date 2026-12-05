@@ -795,11 +795,14 @@ static void check_fifo_rights(void) {
     int alias = -1;
     int fd = receive_after_sender_exit(send_fifo_right, &alias);
     int ep = fd >= 0 ? watch_readable(fd, EPOLLET) : -1;
+    struct stat status;
     char byte;
-    int ok = ep >= 0 && (fcntl(alias, F_GETFL) & O_NONBLOCK) && epoll_readable(ep) &&
+    int ok = ep >= 0 && fstat(fd, &status) == 0 && status.st_mode == (S_IFIFO | 0600) &&
+             status.st_uid == geteuid() && status.st_gid == getegid() && status.st_nlink == 0 &&
+             (fcntl(alias, F_GETFL) & O_NONBLOCK) && epoll_readable(ep) &&
              read(alias, &byte, 1) == 1 && byte == 'q' && read(fd, &byte, 1) == -1 && errno == EAGAIN &&
              write(fd, "r", 1) == 1 && epoll_readable(ep) && read(alias, &byte, 1) == 1 && byte == 'r';
-    report("fifo-scm-exit-read-write", ok, "the transferred end lost queued bytes, access or readiness");
+    report("fifo-scm-exit-read-write", ok, "the transferred end lost inode metadata, queued bytes, access or readiness");
     if (ep >= 0) close(ep);
     if (fd >= 0) close(fd);
     if (alias >= 0) close(alias);
@@ -2151,6 +2154,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--event-rights")) focused = check_queued_events;
     if (argc == 2 && !strcmp(argv[1], "--epoll-rights")) focused = check_epoll_rights;
     if (argc == 2 && !strcmp(argv[1], "--tmpfs-rights")) focused = check_tmpfs_rights;
+    if (argc == 2 && !strcmp(argv[1], "--fifo-rights")) focused = check_fifo_rights;
     if (focused) {
         focused();
         rmdir(host_dir);

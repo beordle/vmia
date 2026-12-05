@@ -525,6 +525,10 @@ static int64_t file_fcntl(void *object, uint32_t command, uint64_t argument) {
     return darwin_file_seals(host_fd(file), &seals) ? -LINUX_EINVAL : (int64_t)seals;
 }
 
+static int64_t file_pipe_capacity(void *object, uint32_t size) {
+    return host_file_ops.pipe_capacity(inner(object), size);
+}
+
 static void file_close(void *object) {
     DarwinFile *file = object;
     if (file->listing >= 0) close(file->listing);
@@ -559,6 +563,7 @@ const KernelFileOps darwin_file_ops = {
     .chmod = file_chmod,
     .utimens = file_utimens,
     .fcntl = file_fcntl,
+    .pipe_capacity = file_pipe_capacity,
     .poll_description = file_poll_description,
     .fork_prepare = file_fork_prepare,
     .close = file_close,

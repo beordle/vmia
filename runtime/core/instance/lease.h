@@ -49,8 +49,7 @@ typedef struct {
     int64_t deadline_ns;      // while a break is pending: when it ends regardless (monotonic)
     int32_t pid;              // the holder's process; 0 in a free record
     int32_t fd;               // the descriptor F_SETLEASE came through: the signal's si_fd
-    int32_t owner_type, owner; // where the break's signal goes: the description's F_SETOWN
-    int32_t signal;           // the description's F_SETSIG: 0 sends SIGIO without siginfo
+    GuestFileAsync recipient; // the description's F_SETOWN and F_SETSIG registration
     uint8_t type;             // LINUX_F_RDLCK or LINUX_F_WRLCK
     uint8_t target;           // while a break is pending, what the lease must become (F_UNLCK,
                               // F_RDLCK); KERNEL_LEASE_SETTLED otherwise

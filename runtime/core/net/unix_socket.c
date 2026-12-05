@@ -37,7 +37,6 @@ enum {
     LINUX_SO_PEERCRED = 17, LINUX_SO_RCVLOWAT = 18, LINUX_SO_SNDLOWAT = 19, LINUX_SO_RCVTIMEO_OLD = 20, LINUX_SO_SNDTIMEO_OLD = 21,
     LINUX_SO_ACCEPTCONN = 30, LINUX_SO_SNDBUFFORCE = 32, LINUX_SO_RCVBUFFORCE = 33, LINUX_SO_PROTOCOL = 38, LINUX_SO_DOMAIN = 39,
     LINUX_SO_RCVTIMEO_NEW = 66, LINUX_SO_SNDTIMEO_NEW = 67,
-    LINUX_SIGPIPE = 13,
     CMSG_HEADER = 16, // struct cmsghdr on a 64-bit guest
     UNIX_IOV_MAX = 1024,
     SOCKADDR_UN = 2 + KERNEL_UNIX_PATH,
@@ -205,14 +204,6 @@ static int64_t timeout_of(UnixFile *file, int writing) {
     return value;
 }
 
-static void raise_sigpipe(void) {
-    KernelTask *task = kernel_current;
-    if (!task || !task->process || !task->process->host) return;
-    LinuxSignalfdSiginfo info = {.ssi_signo = LINUX_SIGPIPE, .ssi_code = LINUX_SI_USER,
-                                 .ssi_pid = (uint32_t)task->process->pid, .ssi_uid = guest_effective_uid()};
-    kernel_signal_post(task->process, task, HOST_SIGNAL_THREAD, &info);
-}
-
 // ---- Moving bytes -------------------------------------------------------------------------------
 
 // What a send or receive works on: guest vectors (checked on each try) or one host buffer.
@@ -294,7 +285,8 @@ static int64_t try_send(UnixFile *file, void *context, uint32_t *wait) {
 static int64_t send_transfer(UnixFile *file, Transfer *transfer, int nonblock) {
     int64_t result = wait_for(file, nonblock, timeout_of(file, 1), GUEST_EVENT_OUT, try_send, transfer);
     if (result < 0 && transfer->done) result = (int64_t)transfer->done; // what went before the error
-    if (result == -LINUX_EPIPE && !(transfer->flags & LINUX_MSG_NOSIGNAL)) raise_sigpipe();
+    if (result == -LINUX_EPIPE && !(transfer->flags & LINUX_MSG_NOSIGNAL))
+        kernel_signal_broken_pipe(kernel_current);
     return result;
 }
 
@@ -349,7 +341,7 @@ static uint32_t unix_poll_mask(void *obj) {
     UnixFile *file = obj;
     // A poll or epoll that sleeps next has subscribed to the watch's queue already.
     kernel_wake_arm(file->view->wake, file->local->watch.point);
-    return kernel_unix_poll(file->view, file->ref);
+    return guest_poll_with_normal(kernel_unix_poll(file->view, file->ref));
 }
 
 static KernelWaiterQueue *unix_wait_queue(void *obj, int for_write) {
@@ -407,6 +399,12 @@ static int unix_after_fork(void *obj, int in_child) {
     return kernel_unix_held(file->view, file->ref, file->view->table->self) ? 0 : -LINUX_ENFILE;
 }
 
+static int unix_lock_description(void *obj, KernelObjectId *id) {
+    const UnixFile *file = obj;
+    if (id) *id = kernel_unix_description_id(file->ref);
+    return 1;
+}
+
 // Not saved yet (refactor/14-unix-sockets.md, section 10): the snapshot refuses, naming it.
 static int unix_snapshot(void *obj, struct SnapshotWriter *out) {
     (void)obj, (void)out;
@@ -438,6 +436,8 @@ static const KernelFileOps unix_file_ops = {
     .get_flags = unix_get_flags,
     .set_flags = unix_set_flags,
     .stat = unix_stat,
+    .lock_description = unix_lock_description,
+    .lock_namespace = KERNEL_LOCK_NAMESPACE_UNIX,
     .socket_call = unix_socket_call,
     .describe = unix_describe,
     .close = unix_close,

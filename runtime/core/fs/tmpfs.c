@@ -22,7 +22,6 @@
 #include "../abi_wire.h"
 #include "core/fs/dcache.h"
 #include "../errno_map.h"
-#include "core/fd/fd_events.h"
 #include "../host_memory.h"
 #include "core/instance/instance.h"
 #include "core/mm/mm.h"
@@ -457,6 +456,7 @@ static void reap_descriptions(KernelTmpFs *fs) {
     KernelObjectId id;
     while (kernel_object_valid(id = kernel_object_take_retired_description(fs->instance->objects))) {
         KernelTmpDescription *description = &fs->store->descriptions[id.index];
+        if (!kernel_object_same(description->id, id)) continue;
         uint32_t node = description->node, entry = description->entry;
         *description = (KernelTmpDescription){0};
         if (entry) entry_unref(fs, entry);
@@ -742,6 +742,50 @@ static void set_owner(Node *node, uint32_t uid, uint32_t gid, uint32_t mode) {
     node->ctime = now();
 }
 
+// A FIFO wrapper may have arrived by SCM_RIGHTS, without a mount of its own in this process.
+static KernelTmpFs fifo_store_view(Instance *instance) {
+    return (KernelTmpFs){.instance = instance, .store = instance->tmpfs, .table = instance->processes};
+}
+
+static uint32_t fifo_inode_locked(const KernelTmpFs *fs, KernelObjectId id) {
+    const KernelTmpDescription *description = &fs->store->descriptions[id.index];
+    return kernel_object_same(description->id, id) ? description->node : 0;
+}
+
+static int fifo_inode_stat(Instance *instance, KernelObjectId id, KernelStat *out) {
+    KernelTmpFs fs = fifo_store_view(instance);
+    lock(&fs);
+    uint32_t node = fifo_inode_locked(&fs, id);
+    if (node) fill_stat(&fs, node, out);
+    unlock(&fs);
+    return node ? 0 : -LINUX_ESTALE;
+}
+
+static int fifo_inode_statfs(Instance *instance, KernelObjectId id, KernelStatfs *out) {
+    KernelTmpFs fs = fifo_store_view(instance);
+    lock(&fs);
+    uint32_t node = fifo_inode_locked(&fs, id);
+    if (node) {
+        fs.mount = node_at(&fs, node)->mount - 1;
+        fill_statfs(&fs, out);
+    }
+    unlock(&fs);
+    return node ? 0 : -LINUX_ESTALE;
+}
+
+static int fifo_inode_chmod(Instance *instance, KernelObjectId id, uint32_t mode) {
+    KernelTmpFs fs = fifo_store_view(instance);
+    lock(&fs);
+    uint32_t node = fifo_inode_locked(&fs, id);
+    int error = node ? set_mode(node_at(&fs, node), mode) : -LINUX_ESTALE;
+    unlock(&fs);
+    return error;
+}
+
+const KernelFifoInodeOps kernel_tmpfs_fifo_inodes = {
+    .stat = fifo_inode_stat, .statfs = fifo_inode_statfs, .chmod = fifo_inode_chmod,
+};
+
 // ---- Open files -------------------------------------------------------------------------------
 
 static const KernelFileOps file_ops;
@@ -888,24 +932,25 @@ static int64_t file_getdents(void *object, void *buffer, size_t capacity) {
         unlock(fs);
         return -LINUX_ENOENT;
     }
+    KernelTmpFileState *state = file_state(file);
     size_t written = 0, record = 1;
-    if (file->state.offset == 0) {
+    if (state->offset == 0) {
         record = kernel_dirent64(buffer, capacity, node->ino, 1, KERNEL_DT_DIR, ".");
-        if (record) written += record, file->state.offset = 1;
+        if (record) written += record, state->offset = 1;
     }
-    if (record && file->state.offset == 1) {
+    if (record && state->offset == 1) {
         uint32_t parent = dir == root_of(fs) ? dir : entry_at(fs, node->entry)->dir;
         record = kernel_dirent64((uint8_t *)buffer + written, capacity - written, node_at(fs, parent)->ino, 2,
                                  KERNEL_DT_DIR, "..");
-        if (record) written += record, file->state.offset = 2;
+        if (record) written += record, state->offset = 2;
     }
     for (uint32_t at = node->first; record && at; at = entry_at(fs, at)->next) {
         const Entry *entry = entry_at(fs, at);
-        if (entry->cookie < file->state.offset) continue;
+        if (entry->cookie < state->offset) continue;
         const Node *named = node_at(fs, entry->node);
         record = kernel_dirent64((uint8_t *)buffer + written, capacity - written, named->ino, entry->cookie + 1,
                                  kernel_dirent_type(named->mode), entry->name);
-        if (record) written += record, file->state.offset = entry->cookie + 1;
+        if (record) written += record, state->offset = entry->cookie + 1;
     }
     touch_atime(node);
     unlock(fs);
@@ -927,11 +972,6 @@ static int file_ftruncate(void *object, int64_t length) {
     if (!error) changed(node);
     unlock(file->fs);
     return error;
-}
-
-static uint32_t file_poll_mask(void *object) {
-    (void)object;
-    return GUEST_EVENT_IN | GUEST_EVENT_OUT;
 }
 
 static int file_stat(void *object, KernelStat *out) {
@@ -1093,9 +1133,12 @@ static int file_describe(void *object, char *out, size_t capacity) {
     return length < 0 ? -LINUX_ENOENT : (size_t)length >= capacity ? -LINUX_ENAMETOOLONG : 0;
 }
 
+static int has_shareable_file_state(const Node *node) {
+    return is_type(node, MODE_REGULAR) || is_directory(node);
+}
+
 static int can_share_file(TmpFile *file) {
-    return file->fs->table && file->fs->instance->objects &&
-           is_type(node_at(file->fs, file->node), MODE_REGULAR);
+    return file->fs->table && file->fs->instance->objects && has_shareable_file_state(node_at(file->fs, file->node));
 }
 
 static void file_description_created(void *object, GuestFileDescription *wrapper) {
@@ -1230,7 +1273,6 @@ static const KernelFileOps file_ops = {
     .lseek = file_lseek,
     .getdents = file_getdents,
     .ftruncate = file_ftruncate,
-    .poll_mask = file_poll_mask,
     .get_flags = file_get_flags,
     .set_flags = file_set_flags,
     .stat = file_stat,
@@ -1277,7 +1319,7 @@ static int file_new(KernelTmpFs *fs, uint32_t node, uint32_t entry, uint64_t kfl
     if (!file) return -LINUX_ENOMEM;
     ++node_at(fs, node)->refcount;
     if (entry) ++entry_at(fs, entry)->refcount;
-    if (fs->track_regular_opens && can_share_file(file)) {
+    if (fs->track_regular_opens && is_type(node_at(fs, node), MODE_REGULAR) && can_share_file(file)) {
         int error = promote_file(file);
         if (error) {
             forget_file_locked(file);
@@ -1307,10 +1349,35 @@ static KernelFifo *fifo_of(KernelTmpFs *fs, uint32_t node) {
     return slot->fifo;
 }
 
-// Opens what `path` names, or creates it, as open(2). A FIFO is left for the caller to open
-// outside the lock (*fifo set, and *held, the node, with a reference that keeps the pipe).
+typedef struct {
+    KernelFifo *local;
+    KernelOpened backing;
+    KernelObjectId id;
+    uint64_t device, ino;
+} FifoOpen;
+
+// Establish the inode and dentry's lifetime before the FIFO open can block.
+static int prepare_fifo_open(KernelTmpFs *fs, uint32_t index, uint32_t entry, FifoOpen *fifo) {
+    Instance *instance = fs->instance;
+    if (!fs->table || !instance || !instance->fifos || !instance->fifo_inodes) {
+        fifo->local = fifo_of(fs, index);
+        return fifo->local ? file_new(fs, index, entry, KOPEN_RDONLY, &fifo->backing) : -LINUX_ENOMEM;
+    }
+    const KernelObjectKey key = {.kind = KERNEL_OBJECT_TMPFS_FIFO_END};
+    int error = kernel_object_get(instance->objects, &key, &fifo->id);
+    if (error) return error;
+    Node *node = node_at(fs, index);
+    ++node->refcount;
+    if (entry) ++entry_at(fs, entry)->refcount;
+    fs->store->descriptions[fifo->id.index] = (KernelTmpDescription){.id = fifo->id, .node = index, .entry = entry};
+    fifo->device = node_mount(fs, node)->device;
+    fifo->ino = node->ino;
+    return 0;
+}
+
+// Opens what `path` names, or creates it. A FIFO joins its queue after dropping the filesystem lock.
 static int open_locked(KernelTmpFs *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
-                       KernelOpened *out, KernelFifo **fifo, uint32_t *held) {
+                       KernelOpened *out, FifoOpen *fifo) {
     int create = (kflags & KOPEN_CREAT) != 0, exclusive = create && (kflags & KOPEN_EXCL);
     TmpLookup found;
     int error = walk(fs, directory(fs, dir), path, !(kflags & KOPEN_NOFOLLOW) && !exclusive, &found);
@@ -1338,12 +1405,7 @@ static int open_locked(KernelTmpFs *fs, KernelFsNode dir, const char *path, uint
         int truncates = (kflags & KOPEN_TRUNC) && is_type(node, MODE_REGULAR);
         if (is_directory(node) && (access != KOPEN_RDONLY || create)) return -LINUX_EISDIR;
         if (is_type(node, MODE_SOCKET)) return -LINUX_ENXIO;
-        if (is_type(node, MODE_FIFO)) {
-            if (!(fs->instance && fs->instance->fifos) && !(*fifo = fifo_of(fs, index))) return -LINUX_ENOMEM;
-            ++node->refcount;
-            *held = index;
-            return 0;
-        }
+        if (is_type(node, MODE_FIFO)) return prepare_fifo_open(fs, index, entry, fifo);
         if (truncates && (error = resize(fs, index, 0))) return error;
         if (truncates) changed(node);
     }
@@ -1353,25 +1415,19 @@ static int open_locked(KernelTmpFs *fs, KernelFsNode dir, const char *path, uint
 static int tmpfs_open(void *instance, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
                       KernelOpened *out) {
     KernelTmpFs *fs = instance;
-    KernelFifo *fifo = NULL;
-    uint32_t held = 0;
+    FifoOpen fifo = {0};
     *out = (KernelOpened){0};
     lock(fs);
-    int error = open_locked(fs, dir, path, kflags, mode, out, &fifo, &held);
-    uint64_t device = 0, inode = 0;
-    if (held && !fifo) {
-        const Node *node = node_at(fs, held);
-        device = node_mount(fs, node)->device;
-        inode = node->ino;
-    }
+    int error = open_locked(fs, dir, path, kflags, mode, out, &fifo);
     unlock(fs);
-    if (held) {
-        // Opening a FIFO waits for its other end, so without the lock.
-        error = fifo ? kernel_fifo_open(fifo, (unsigned)kflags, fs->block, &out->resource) :
-                kernel_shared_fifo_open(fs->instance, device, inode, (unsigned)kflags, fs->block, &out->resource);
-        lock(fs);
-        node_unref(fs, held);
-        unlock(fs);
+    if (error) return error;
+    if (fifo.local) {
+        error = kernel_fifo_open(fifo.local, (unsigned)kflags, fs->block, &out->resource);
+        if (error) kernel_opened_release(&fifo.backing);
+        else kernel_fifo_set_inode(&out->resource, fifo.backing.resource);
+    } else if (kernel_object_valid(fifo.id)) {
+        error = kernel_shared_fifo_open(fs->instance, fifo.id, fifo.device, fifo.ino, (unsigned)kflags,
+                                        fs->block, &out->resource);
     }
     return error;
 }
@@ -1651,12 +1707,27 @@ static int tmpfs_describe(void *instance, KernelFsNode node, char *out, size_t c
 
 static int tmpfs_describe_file(void *instance, const GuestFdResource *resource, char *out, size_t cap) {
     KernelTmpFs *fs = instance;
-    TmpFile *file = own_file(fs, resource);
-    if (!file || node_at(fs, file->node)->memfd) return -LINUX_ENOENT; // the anonymous file describes itself
+    const GuestFdResource *backing = kernel_fifo_inode(resource);
+    TmpFile *file = own_file(fs, backing ? backing : resource);
+    KernelObjectId id;
+    if (!file && (!fs->table || !kernel_shared_fifo_file_id(resource, &id))) return -LINUX_ENOENT;
     lock(fs);
-    uint32_t entry = file->entry;
-    int deleted = entry ? !entry_at(fs, entry)->linked : file->node != root_of(fs);
-    int error = entry_path(fs, entry, deleted ? " (deleted)" : "", out, cap);
+    uint32_t node = 0, entry = 0;
+    if (file) {
+        node = file->node;
+        entry = file->entry;
+    } else {
+        const KernelTmpDescription *description = &fs->store->descriptions[id.index];
+        if (kernel_object_same(description->id, id) && node_at(fs, description->node)->mount == fs->mount + 1) {
+            node = description->node;
+            entry = description->entry;
+        }
+    }
+    int error = -LINUX_ENOENT;
+    if (node && !node_at(fs, node)->memfd) {
+        int deleted = entry ? !entry_at(fs, entry)->linked : node != root_of(fs);
+        error = entry_path(fs, entry, deleted ? " (deleted)" : "", out, cap);
+    }
     unlock(fs);
     return error;
 }
@@ -2181,7 +2252,9 @@ int kernel_tmpfs_share_file(const GuestFdResource *resource, char *mount, size_t
 
 // The caller holds the store lock and has checked the description's generation and mount.
 static int adopt_description_locked(KernelTmpFs *fs, const KernelTmpDescription *description, GuestFdResource *out) {
-    if (!kernel_object_held(fs->instance->objects, description->id, fs->table->self)) return -LINUX_ESTALE;
+    if (!has_shareable_file_state(node_at(fs, description->node)) ||
+        !kernel_object_held(fs->instance->objects, description->id, fs->table->self))
+        return -LINUX_ESTALE;
     TmpFile *file = file_wrap(fs, description->node, description->entry, description->state.flags);
     if (!file) return -LINUX_ENOMEM;
     file->description = description->id;

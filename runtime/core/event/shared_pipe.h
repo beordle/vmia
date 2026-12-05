@@ -5,19 +5,55 @@
 #include "core/event/wake.h"
 #include "core/instance/instance_limits.h"
 
+enum {
+    KERNEL_PIPE_PAGES = KERNEL_PIPE_MAX_CAPACITY / KERNEL_PIPE_BUF,
+    KERNEL_PIPE_POOL_PAGES = 128 * 1024 * 1024 / KERNEL_PIPE_BUF,
+};
+_Static_assert(KERNEL_PIPE_POOL_PAGES <= UINT16_MAX + 1u, "a pipe page index must fit in its buffer");
+
 typedef struct {
-    uint32_t head, used;
-    uint8_t bytes[KERNEL_PIPE_CAP];
+    uint16_t page, begin, end;
+} KernelPipeBuffer;
+
+typedef struct {
+    uint32_t used, capacity; // capacity of zero means the default
+    uint16_t first, count;
+    KernelPipeBuffer buffers[KERNEL_PIPE_PAGES];
 } KernelPipeData;
 
-int64_t kernel_pipe_take(KernelPipeData *data, int writers, void *out, size_t size);
-int64_t kernel_pipe_put(KernelPipeData *data, int readers, const void *in, size_t size);
+typedef struct {
+    uint8_t *bytes;
+    uint64_t *occupied;
+    uint32_t pages;
+    uint32_t *committed_bytes;
+    int (*commit)(void *, size_t);
+} KernelPipeStorage;
+
+static inline uint32_t kernel_pipe_data_capacity(const KernelPipeData *data) {
+    return data->capacity ? data->capacity : KERNEL_PIPE_CAP;
+}
+
+static inline int kernel_pipe_data_full(const KernelPipeData *data) {
+    return data->count >= kernel_pipe_data_capacity(data) / KERNEL_PIPE_BUF;
+}
+
+uint32_t kernel_pipe_write_ready(const KernelPipeData *data, int readers);
+
+int64_t kernel_pipe_take(KernelPipeData *data, const KernelPipeStorage *storage, int writers, void *out, size_t size);
+int64_t kernel_pipe_put(KernelPipeData *data, const KernelPipeStorage *storage, int readers, const void *in, size_t size);
+// Adds one buffer with the given bounds to a queue that has room for it.
+int kernel_pipe_append_buffer(KernelPipeData *data, const KernelPipeStorage *storage, uint16_t begin, uint16_t end,
+                              const void *bytes);
 
 typedef struct {
     uint64_t device, inode;
     uint64_t reader_opens, writer_opens;
     uint32_t readers, writers;
     uint32_t read_generation, write_generation;
+    uint32_t generation; // Lifetime of the queue in this slot, independent of its open ends.
+    uint32_t uid, gid; // The creator's filesystem credentials for an anonymous pipe.
+    uint16_t anonymous, mode;
+    uint32_t async_head; // Open descriptions with O_ASYNC, by instance end index.
     KernelPipeData data;
 } KernelSharedFifo;
 
@@ -25,23 +61,50 @@ typedef struct {
     KernelObjectId id;
     uint32_t pipe; // index + 1 while its description exists
     unsigned flags;
+    GuestFileAsync async;
+    uint32_t async_next;
 } KernelSharedFifoEnd;
 
 typedef struct {
     _Atomic uint32_t lock;
     uint32_t ends_used;
+    uint32_t reserved_pages;
+    uint32_t committed_bytes;
+    uint64_t occupied[KERNEL_PIPE_POOL_PAGES / 64];
+    uint64_t anonymous_inode;
     KernelWakePoint changed;
     KernelSharedFifoEnd ends[KERNEL_OBJECTS];
     KernelSharedFifo pipes[KERNEL_INSTANCE_FIFOS];
 } KernelSharedFifos;
 
+typedef struct {
+    uint8_t bytes[KERNEL_PIPE_POOL_PAGES * KERNEL_PIPE_BUF];
+} KernelPipePayloads;
+
 struct Instance;
-int kernel_shared_fifo_open(struct Instance *instance, uint64_t device, uint64_t inode, unsigned flags,
+// The filesystem owns metadata and the name of a named FIFO. The queue only supplies I/O.
+typedef struct KernelFifoInodeOps {
+    int (*stat)(struct Instance *instance, KernelObjectId id, KernelStat *out);
+    int (*statfs)(struct Instance *instance, KernelObjectId id, KernelStatfs *out);
+    int (*chmod)(struct Instance *instance, KernelObjectId id, uint32_t mode);
+} KernelFifoInodeOps;
+
+int kernel_shared_pipe_pair(struct Instance *instance, uint32_t capacity, unsigned flags, uint32_t uid, uint32_t gid,
+                            GuestFdResource ends[2]);
+int kernel_shared_pipe_create(struct Instance *instance, GuestFdTable *files, uint64_t flags, uint32_t uid, uint32_t gid,
+                              int fds[2]);
+struct KernelSnapshotFileKind;
+extern const struct KernelSnapshotFileKind kernel_shared_pipe_snapshot_kind;
+// Takes the filesystem's open-description hold, including on failure.
+int kernel_shared_fifo_open(struct Instance *instance, KernelObjectId id, uint64_t device, uint64_t inode, unsigned flags,
                             const KernelBlockHooks *block, GuestFdResource *out);
 int kernel_shared_fifo_file_id(const GuestFdResource *resource, KernelObjectId *id);
 int kernel_shared_fifo_adopt(struct Instance *instance, KernelObjectId id, GuestFdResource *out);
 void kernel_shared_fifo_reap(struct Instance *instance);
 uint32_t kernel_shared_fifo_ready(struct Instance *instance, KernelObjectId id, uint32_t *read_generation,
                                   uint32_t *write_generation);
+int kernel_shared_fifo_watch_source(struct Instance *instance, KernelObjectId end, KernelObjectId *source,
+                                    unsigned *access, uint32_t *ready);
+int kernel_shared_fifo_source_ready(struct Instance *instance, KernelObjectId source, uint32_t ready[2]);
 
 #endif

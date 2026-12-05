@@ -15,6 +15,7 @@ typedef uint32_t (*KernelHostReadyPoll)(uintptr_t native, unsigned kind);
 // description open. All records below are protected by the shared event table's lock.
 typedef struct {
     uint64_t sampled;
+    uint64_t pipe_device, pipe_inode; // physical queue identity for a registered pipe writer
     uint32_t generation;
     uint32_t watchers;
     uint32_t mask;
@@ -48,6 +49,8 @@ void kernel_host_ready_register(struct Instance *instance, KernelHostReadySource
 struct Instance *kernel_host_ready_unregister(KernelHostReadySource *source);
 void kernel_host_ready_replace(KernelHostReadySource *source, uintptr_t native);
 void kernel_host_ready_refresh(const KernelHostReadySource *source);
+void kernel_host_ready_set_pipe_writer(struct Instance *instance, KernelObjectId id, uint64_t device, uint64_t inode);
+void kernel_host_ready_pipe_resized(struct Instance *instance, uint64_t device, uint64_t inode);
 int kernel_host_ready_sample(void *context);
 void kernel_host_ready_drained(struct Instance *instance, KernelObjectId id, int writing);
 // Readability produced by core alongside a native queue, such as a synthetic UDP datagram.

@@ -370,7 +370,8 @@ static int nl_getsockname(void *obj, void *addr, uint32_t *addrlen) {
 static uint32_t nl_poll_mask(void *obj) {
     NetlinkSocket *nl = obj;
     kernel_mutex_lock(&nl->lock);
-    uint32_t mask = GUEST_EVENT_OUT | (nl->head ? GUEST_EVENT_IN : 0);
+    uint32_t mask = GUEST_EVENT_OUT | GUEST_EVENT_WRNORM;
+    if (nl->head) mask |= GUEST_EVENT_IN | GUEST_EVENT_RDNORM;
     kernel_mutex_unlock(&nl->lock);
     return mask;
 }

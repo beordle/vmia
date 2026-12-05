@@ -21,8 +21,6 @@
 //                     A read lock is shared with other readers and excludes writers; a write
 //                     lock excludes everyone. Neither is recursive, and a reader cannot become
 //                     a writer without letting go first.
-//                       void kernel_cond_signal(KernelCond *c);
-//                       void kernel_cond_broadcast(KernelCond *c);
 //   host_sync.c       the out-of-line functions declared below.
 //
 // Hosts: host/posix (types for Darwin and Linux), host/darwin, host/linux, host/win32.
@@ -47,6 +45,13 @@ int kernel_cond_wait(KernelCond *c, KernelMutex *m);
 // wake-ups allowed), -LINUX_ETIMEDOUT only once the whole timeout has elapsed, or another
 // negative Linux errno on failure. timeout_ns <= 0 returns -LINUX_ETIMEDOUT immediately.
 int kernel_cond_wait_ns(KernelCond *c, KernelMutex *m, int64_t timeout_ns);
+
+struct KernelTask;
+
+// As above, with guest interruption enabled. A negative timeout waits without a deadline.
+// The caller holds m, publishes its blocker, and checks pending guest signals before waiting.
+int kernel_cond_wait_guest(KernelCond *c, KernelMutex *m, struct KernelTask *task,
+                           int64_t timeout_ns);
 
 // host_sync.c also provides the host's clocks, host_clock_monotonic_ns and host_clock_realtime_ns
 // (core/task/clock.h), from which core/task/clock.c makes the guest's.

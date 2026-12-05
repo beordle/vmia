@@ -268,7 +268,7 @@ SHA-256 用 core 已有的 `core/sha256.{h,c}`。它是可移植的 C，每秒�
 
 **进程。** 信号处置、进程级待决信号、cwd、umask、brk、comm、exe、cmdline、fd 软上限。
 
-**进程表和身份。** guest 的 pid 和 tid 是进程表的编号（07-instance.md 7.5），从 1 开始。PROCESS_TABLE 一节逐字段写表里的内容（`core/snapshot_process_table.{h,c}`），不写表的内存：表的内存布局（`KernelPidTable`）只属于一个构建，恢复时把节读成本构建的表（`kernel_ptable_insert` 逐条放回），进程保留原来的 pid，每个线程保留原来的 tid。worker 启动每个线程时用 `kernel_ptable_set_host` 告诉表新的宿主身份。
+**进程表和身份。** guest 的 pid 和 tid 是进程表的编号（07-instance.md 7.5），从 1 开始。PROCESS_TABLE 一节逐字段写表里的内容（`core/snapshot/snapshot_process_table.{h,c}`）。恢复时进程保留原来的 pid，每个线程保留原来的 tid，worker 用 `kernel_ptable_set_host` 登记新的宿主身份。第 1 版的记录末尾可保存本次分配的身份和进程组的身份，节的末尾保存分配计数。旧快照装载时重建这些身份。
 
 第 1 版（当前）：
 
@@ -327,15 +327,15 @@ u32 个数, 然后每个进程和线程一条嵌套记录：
 | TIMERFD | 4 | 时钟、是否启动、到期时间（guest 时钟上的）、间隔 | 同值重建；因为 guest 单调时钟接得上，到期时间不需要换算 |
 | EPOLL | 5 | 每个关注项：目标 FILE 的序号、fd、事件、data | 所有文件建好后再关联 |
 | SIGNALFD | 6 | 掩码、打开标志 | 同值重建 |
-| PIPE | 7 | 预留给 `core/pipe.c` | 尚未实现 |
+| PIPE | 7 | 实例共享匿名管道的键、容量、创建者 UID/GID、打开标志和权限位（第 1 版）；可读端按顺序记录各缓冲槽的起止位置和未读字节；第 3 版记录 `O_ASYNC`、接收者编号、信号、注册 FD 和凭据，第 4 版增加接收者的生命周期身份 | 按键重建 core 共享队列，保留槽位占用、缩容条件和写端就绪；第 0 版恢复为默认权限 `0600`，第 2 版支持独立的重开写端和双向端，仍用于没有异步设置的描述 |
 | TMPFS | 9 | tmpfs 的文件（有名字或已删除）：挂载名、inode 号、偏移、打开标志 | 按 inode 在恢复出的同名 tmpfs 里打开（`kernel_tmpfs_open_node`）；已删除的文件恢复后仍没有名字，`nlink` 为 0 |
 | GENERATED | 8 | 生成的文件（`core/fs/kernfs.c` 的 blob：procfs、sysfs、`/etc` 的身份文件）：打开时生成的文本、偏移、inode、打开标志 | 原样重建，从原来的偏移继续读；和 Linux 不同，打开之后内容不再变化本来就是 blob 的语义 |
 | HOST_STREAM | 64 | worker 的哪个标准流（Linux 按 dev/ino 认出 fd 0–2；Windows 按 `GetStdHandle` 打开时的标记）、打开标志 | 绑定到新 worker 自己的标准流 |
-| HOST_PIPE | 65 | 管道的键、哪一端、打开标志，以及**管道里尚未读走的字节** | 一对新管道，两端按键配对，字节写回 |
+| HOST_PIPE | 65 | 管道的键、哪一端、打开标志和未读字节；第 1 版起记录队列容量，第 2 版记录 guest 创建者 UID/GID | 按键配对，以保存的容量创建管道，再写回字节。第 0 版沿用宿主默认容量，必要时为排队字节扩容 |
 
 `AF_UNIX` socket 不按 CLOSED 处理：它的队列、对端和传递中的文件在实例的共享内存里（14-unix-sockets.md），恢复成重置的 socket 会悄悄丢掉排队的数据。所以进程持有 `AF_UNIX` socket（包括 `socketpair`）时快照拒绝，消息指明描述符（"descriptor N (socket:[…]) is an AF_UNIX socket: AF_UNIX sockets are not saved"；`tests/linux/run.sh` 的 `snapshot-unix`）。保存它们的计划见 14-unix-sockets.md 第 10 节。
 
-两种宿主种类的记录（`KernelSnapshotHostStream`、`KernelSnapshotHostPipe`）由 core 的 `kernel_snapshot_put/get_host_stream`、`kernel_snapshot_put/get_host_pipe` 读写，所以 Linux 写的能在 Windows 读，反之亦然；宿主只决定怎么认出标准流、怎么读管道里的字节、怎么建新管道。管道的键在 Linux 上是 inode，在 Windows 上是 worker 的 pid 和管道序号（`windows/host_pipe.c`）。Linux 用 `tee()` 把管道内容复制到临时管道再读出，Windows 用 `PeekNamedPipe`，都不动 guest 的管道。其他文件（没有钩子的设备、procfs 的目录等）使快照失败，错误信息给出 fd 号和名字。
+Linux 用 `tee()` 复制宿主管道的内容，Windows 用 `PeekNamedPipe`。两者共用 HOST_PIPE 记录，以字节流表示未读数据。Linux 和 Windows x86-64 worker 新建的匿名管道使用实例共享队列。core 用 PIPE 记录保存创建者的文件系统 UID/GID、权限和缓冲槽，恢复时各端按队列键关联，各打开描述恢复自己的状态标志。异步接收者在恢复后的 guest 进程表里按编号和生命周期身份匹配，身份已经消失的接收者会被清除。读取第 3 版时按快照进程表中的编号补齐身份。即使原注册 FD 已关闭也保留 `si_fd`。恢复先去掉用来重建队列的临时对端，再启用订阅。早期共享管道写出的 HOST_PIPE 第 2 版仍由原有恢复路径读取。缺少快照钩子的文件（设备、procfs 的目录等）会让快照失败，错误信息给出 fd 号和名字。
 
 core 恢复自己的种类，宿主种类由 worker 交给恢复的 `host_kinds` 表恢复（`host/posix/host_file.c` 的 `host_file_snapshot_kinds`，`windows/host_file.c` 的 `windows_file_snapshot_kinds`）。
 
@@ -607,7 +607,7 @@ aarch64 guest 用同一种流（`GuestAbi.context_encode` 的 aarch64 记录：x
 | 文件映射 | 宿主文件的共享映射拒绝（tmpfs 文件的共享映射保存）；私有文件映射恢复成匿名内存（之后 `/proc/self/maps` 不再显示文件名） |
 | 没有钩子的文件 | procfs 的目录列表、没有钩子的设备：拍摄失败，错误信息给出 fd 号和名字 |
 | loopback 上的连接和监听 | 都变成 CLOSED；监听的端口要 guest 自己重新绑定 |
-| `core/pipe.c` 的管道 | 种类已预留，尚未实现 |
+| 进程内管道 | PIPE 记录用于实例共享匿名管道，进程内管道暂未接入快照 |
 | 其他线程状态 | 间隔定时器（`setitimer`、POSIX 定时器）不保存（robust list 的头在进程表里，随表保存和恢复）；rlimit（fd 上限除外）取新 worker 的；凭据在进程表里，随表恢复 |
 | aarch64 的共享翻译层 | 两个 aarch64 worker 的引擎核心各有一份，与 x86 的对照和共享计划见 16-shared-translation-layer.md |
 | 其他 worker | Linux x86-64 和 Windows x64 影子 worker 互相迁移；Windows ARM64 worker 能拍和恢复（见“aarch64”，未在真机验证），固定地址程序除外；macOS worker 只有安全点和停驻，没有控制通道和 `--restore`，guest 内存要先改到 `core/mm/mm.h` 的 `MmSpace` 上（`macos/fixed_native.c`、`macos/worker.c`）才能与 Windows ARM64 互相迁移；静态配置的 x64 worker（非影子引擎）不能拍也不能恢复：它的线程在 guest 代码里时停不下来，也不能从任意指令开始 |

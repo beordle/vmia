@@ -53,6 +53,10 @@ void windows_object_name(wchar_t name[WINDOWS_OBJECT_NAME_CHARS], const wchar_t 
 // worker with Windows process id `host`. 0 or a negative Linux errno.
 void windows_signal_post(const LinuxSignalfdSiginfo *info);
 int64_t windows_signal_post_to(int64_t host, const LinuxSignalfdSiginfo *info);
+struct KernelSignalTarget;
+// Queues a kernel-generated signal without running its receiver inline in the caller.
+int64_t windows_signal_post_resolved(const struct KernelSignalTarget *target, int to_thread,
+                                     const LinuxSignalfdSiginfo *info);
 
 // The exit status of a process a signal ended, which no exit status a guest chooses (0..255) is,
 // and back: the signal, or 0 for an ordinary exit.

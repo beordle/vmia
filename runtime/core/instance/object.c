@@ -46,7 +46,7 @@ static void free_record(KernelObjectTable *table, KernelObjectRecord *record) {
 
 static int retire_if_unheld(KernelObjectTable *table, KernelObjectRecord *record) {
     if (record->holds || record->inflight) return 0;
-    if (record->kind == KERNEL_OBJECT_TMPFS_DESCRIPTION) {
+    if (record->kind == KERNEL_OBJECT_TMPFS_DESCRIPTION || record->kind == KERNEL_OBJECT_TMPFS_FIFO_END) {
         // A reaper can run in the broker, which must keep answering workers' requests while
         // they hold the tmpfs lock. Queue the backing references for a worker to release.
         record->next_free = atomic_load(&table->retired_descriptions);
@@ -137,7 +137,7 @@ int kernel_object_get(KernelObjects *view, const KernelObjectKey *key, KernelObj
     lock(view);
     int unkeyed = key->kind == KERNEL_OBJECT_ANONYMOUS || key->kind == KERNEL_OBJECT_TMPFS_DESCRIPTION ||
                   key->kind == KERNEL_OBJECT_HOST_DESCRIPTION || key->kind == KERNEL_OBJECT_EVENT ||
-                  key->kind == KERNEL_OBJECT_FIFO_END;
+                  key->kind == KERNEL_OBJECT_FIFO_END || key->kind == KERNEL_OBJECT_TMPFS_FIFO_END;
     KernelObjectRecord *record = unkeyed ? NULL : find(table, key);
     int made = !record;
     if (made) record = new_record(table, key);

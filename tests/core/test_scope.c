@@ -29,6 +29,8 @@ static const char *const exemptions[][2] = {
     {"core/fs/kernfs.c:blob_ops", "contents generated at open and never changed: a copy reads the same bytes; "
                                   "only the offset is no longer shared"},
     {"core/fs/kernfs.c:listing_ops", "a directory listing taken at open: as blob_ops"},
+    {"core/fs/procfs.c:fdinfo_ops", "the worker can inspect only its own table; an inherited locator stays bound to "
+                                  "the parent and cannot read the child's table"},
     {"core/fs/devfs.c:device_ops", "null, zero, full and random have no state of their own to share"},
     {"core/fs/imagefs.c:file_ops", "a read-only image file: only the offset is copied instead of shared"},
     {"core/fs/indexfs.c:directory_ops", "an open directory of an immutable layer is the directory and a position: a "

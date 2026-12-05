@@ -45,6 +45,7 @@ typedef struct {
     // Optional. Sleeps until one of the `count` host resources (neither kernel objects nor host
     // sockets) is ready for its events, `blocker` is signaled, the calling thread can take a
     // signal (as kernel_blocker_wait_interruptible), or monotonic `deadline_ns` (-1: none) passes.
+    // With no host resources it waits just for the blocker, signal or deadline.
     // The process locks are dropped and each resource is held open meanwhile. Without it, epoll
     // and poll look at such resources again every 5 ms while they sleep.
     void (*wait_native)(KernelHostWait *waits, size_t count, KernelThreadBlocker *blocker,
@@ -87,7 +88,7 @@ int64_t kernel_timerfd_gettime(GuestFdTable *table, int fd, KernelTimespec cur_v
 int64_t kernel_epoll_create(KernelEpollRegistry *reg, unsigned flags);
 int64_t kernel_epoll_ctl(KernelEpollRegistry *reg, int epfd, int op, int fd, GuestFdEvent event);
 int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *events,
-                          size_t capacity, int timeout_ms);
+                          size_t capacity, int64_t deadline_ns);
 
 // How a restore makes eventfds, timerfds and epoll instances again (core/snapshot/snapshot.h). Epoll
 // instances need KernelSnapshotRestore.epolls.

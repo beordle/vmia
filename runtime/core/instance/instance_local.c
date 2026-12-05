@@ -39,7 +39,9 @@ static void reap_unix_descriptions(void *context, unsigned retired_rights) {
     if (retired_rights & (1u << KERNEL_UNIX_RIGHT_FIFO)) kernel_shared_fifo_reap(instance);
     if (retired_rights & ((1u << KERNEL_UNIX_RIGHT_SOCKET) | (1u << KERNEL_UNIX_RIGHT_EVENT) |
                           (1u << KERNEL_UNIX_RIGHT_FIFO))) kernel_shared_epoll_reap(instance);
-    if (retired_rights & (1u << KERNEL_UNIX_RIGHT_TMPFS)) kernel_instance_file_locks_reap(instance, 0);
+    if (retired_rights & ((1u << KERNEL_UNIX_RIGHT_TMPFS) | (1u << KERNEL_UNIX_RIGHT_FIFO) |
+                          (1u << KERNEL_UNIX_RIGHT_ENDPOINT)))
+        kernel_instance_file_locks_reap(instance, 0);
 }
 
 // The DNS name table likewise, under a lock word of its own.
@@ -81,7 +83,9 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .objects = &local->objects, .futexes = &local->futexes,
                      .description_files = local->description_files,
                      .file_locks = &shared->file_locks, .events = &shared->events, .host_ready = &local->host_ready,
-                     .fifos = &shared->fifos, .inet_sockets = &shared->inet_sockets},
+                     .fifos = &shared->fifos, .fifo_inodes = &kernel_tmpfs_fifo_inodes,
+                     .pipe_payloads = &shared->pipe_payloads,
+                     .inet_sockets = &shared->inet_sockets},
         .shared = shared,
         .dns_map = {.apply = local_dns_map}};
     kernel_ptable_attach(&local->processes, &shared->processes, host, context);
@@ -184,11 +188,16 @@ static void keepers_process_gone(KernelKeepers *keepers, int64_t host) {
     }
 }
 
+static void release_process_locks(void *context, int32_t pid) {
+    kernel_instance_file_locks_reap(context, pid);
+}
+
 int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
                                      uint64_t system_ns) {
     if (!instance || !instance->processes) return 0;
     keepers_process_gone(instance->keepers, host);
-    int32_t pid = kernel_ptable_host_exited(instance->processes, host, status, user_ns, system_ns);
+    int32_t pid = kernel_ptable_host_exited(instance->processes, host, status, user_ns, system_ns,
+                                          release_process_locks, instance);
     if (pid <= 0) return 0;
     if (instance->channels) kernel_channel_process_gone(instance->channels, pid, host);
     kernel_lease_process_gone(instance->leases, instance->processes, pid);
@@ -200,7 +209,7 @@ int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int statu
     if (instance->reap_sockets) instance->reap_sockets(instance);
     kernel_shared_epoll_reap(instance);
     kernel_shared_fifo_reap(instance);
-    kernel_instance_file_locks_reap(instance, pid);
+    kernel_instance_file_locks_reap(instance, 0); // OFD locks follow their description's last reference
     if (instance->events) kernel_wake_notify(instance->wake, &instance->events->changed, GUEST_EVENT_IN);
     if (instance->wake) kernel_wake_process_gone(instance->wake->area, pid);
     return pid;

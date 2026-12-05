@@ -29,6 +29,12 @@ int kernel_cond_wait_ns(KernelCond *c, KernelMutex *m, int64_t timeout_ns) {
     return host_clock_monotonic_ns() >= deadline ? -LINUX_ETIMEDOUT : 0;
 }
 
+int kernel_cond_wait_guest(KernelCond *c, KernelMutex *m, struct KernelTask *task,
+                           int64_t timeout_ns) {
+    (void)task;
+    return timeout_ns < 0 ? kernel_cond_wait(c, m) : kernel_cond_wait_ns(c, m, timeout_ns);
+}
+
 int64_t host_clock_monotonic_ns(void) {
     LARGE_INTEGER counter, freq;
     if (!QueryPerformanceCounter(&counter) || !QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0)

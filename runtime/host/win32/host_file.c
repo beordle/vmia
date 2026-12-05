@@ -7,8 +7,10 @@
 #include "serial.h"
 #include "threads.h"
 #include "../../core/errno_map.h"
+#include "core/event/pipe.h"
 #include "core/instance/instance.h"
 #include "core/task/exec_record.h"
+#include "core/task/sys_signal.h"
 #include "core/fd/fd_events.h"
 #include "../../core/fs/kernfs.h"
 #include "../../core/fs/listing.h"
@@ -22,7 +24,6 @@ enum {
     LISTING_BYTES = 16 * 1024,
     TYPE_DIRECTORY = 4, // d_type: DT_DIR
     TYPE_REGULAR = 8,   // DT_REG
-    PIPEFS_MAGIC = 0x50495045,
     DEVPTS_MAGIC = 0x1cd1,
     // Where a disk transfer goes (disk_io): the file pointer, or the end of the file.
     AT_POINTER = -1,
@@ -229,6 +230,7 @@ static int64_t file_write(void *object, const void *buffer, size_t length, unsig
     WindowsFile *file = object;
     int64_t result = transfer(file, (void *)buffer, length, 1);
     if (result > 0) kernel_host_ready_refresh(&file->readiness);
+    if (result == -LINUX_EPIPE && file->type == FILE_TYPE_PIPE) kernel_signal_broken_pipe(kernel_current);
     return result;
 }
 
@@ -256,6 +258,10 @@ static int64_t file_pread(void *object, void *buffer, size_t length, int64_t off
 
 static int64_t file_pwrite(void *object, const void *buffer, size_t length, int64_t offset) {
     return positional(object, (void *)buffer, length, offset, 1);
+}
+
+static int file_positioned_io(void *object) {
+    return ((const WindowsFile *)object)->type == FILE_TYPE_DISK ? 0 : -LINUX_ESPIPE;
 }
 
 // ---- Directories ------------------------------------------------------------------------------
@@ -383,7 +389,8 @@ static int file_stat(void *object, KernelStat *out) {
 static int file_statfs(void *object, KernelStatfs *out) {
     WindowsFile *file = object;
     if (file->type == FILE_TYPE_DISK) return nt_statfs(file->handle, out);
-    out->f_type = file->type == FILE_TYPE_PIPE ? PIPEFS_MAGIC : DEVPTS_MAGIC;
+    if (file->type == FILE_TYPE_PIPE) kernel_pipefs_stat(out);
+    else out->f_type = DEVPTS_MAGIC;
     return 0;
 }
 
@@ -458,12 +465,31 @@ static int64_t file_ioctl(void *object, uint32_t request, void *argument) {
     return 0;
 }
 
+static int64_t file_pipe_capacity(void *object, uint32_t size) {
+    WindowsFile *file = object;
+    DWORD side, inbound, outbound;
+    if (!GetNamedPipeInfo(file->handle, &side, &outbound, &inbound, NULL))
+        return -linux_errno_from_win32(GetLastError());
+    unsigned access = flags_of(file) & KOPEN_ACCMODE;
+    if (access == KOPEN_RDWR) return -LINUX_EOPNOTSUPP;
+    int server = (side & PIPE_SERVER_END) != 0;
+    DWORD capacity = (server == (access == KOPEN_RDONLY)) ? inbound : outbound;
+    if (!capacity) return -LINUX_EOPNOTSUPP;
+    return kernel_pipe_fixed_capacity(capacity, size);
+}
+
 uint32_t windows_pipe_ready(void *handle, int writer) {
+    // A write-only handle cannot peek into the buffer. Its connection state still
+    // tracks whether the last copy of the read end has been closed.
+    int connected;
+    if (writer && nt_pipe_connected(handle, &connected))
+        return GUEST_EVENT_OUT | (connected ? 0 : GUEST_EVENT_ERR);
     DWORD available = 0;
     if (PeekNamedPipe(handle, NULL, 0, NULL, &available, NULL))
         return writer ? GUEST_EVENT_OUT : available ? GUEST_EVENT_IN : 0;
     DWORD error = GetLastError();
-    if (error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED) return writer ? GUEST_EVENT_ERR : GUEST_EVENT_HUP;
+    if (error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED)
+        return writer ? GUEST_EVENT_OUT | GUEST_EVENT_ERR : GUEST_EVENT_HUP;
     // A write end usually lacks the read access peeking needs.
     return writer || error == ERROR_ACCESS_DENIED ? GUEST_EVENT_OUT : GUEST_EVENT_ERR;
 }
@@ -607,17 +633,23 @@ static int file_snapshot(void *obj, SnapshotWriter *out) {
         return 0;
     }
     if (!file->pipe) return -LINUX_ENOTSUP;
+    int64_t capacity = file_pipe_capacity(file, 0);
+    if (capacity < 0) return (int)capacity;
     int write_end = (flags & KOPEN_ACCMODE) == KOPEN_WRONLY;
     // What the pipe holds, from its read end, without taking it.
     DWORD available = 0, peeked = 0;
     if (!write_end && !PeekNamedPipe(file->handle, NULL, 0, NULL, &available, NULL)) return last_error();
+    if (available > capacity) return -LINUX_EOPNOTSUPP;
     unsigned char *held = available ? malloc(available) : NULL;
     if (available && !held) return -LINUX_ENOMEM;
     if (available && (!PeekNamedPipe(file->handle, held, available, &peeked, NULL, NULL) || peeked != available)) {
         free(held);
         return -LINUX_EIO;
     }
-    kernel_snapshot_put_host_pipe(out, &(KernelSnapshotHostPipe){file->pipe, write_end, flags, held, available});
+    kernel_snapshot_put_host_pipe(out, &(KernelSnapshotHostPipe){
+        .pipe = file->pipe, .write_end = write_end, .flags = flags,
+        .held = held, .size = available, .capacity = (uint32_t)capacity,
+    });
     free(held);
     return 0;
 }
@@ -656,6 +688,7 @@ const KernelFileOps windows_file_ops = {
     .write = file_write,
     .pread = file_pread,
     .pwrite = file_pwrite,
+    .positioned_io = file_positioned_io,
     .lseek = file_lseek,
     .getdents = file_getdents,
     .ftruncate = file_ftruncate,
@@ -664,6 +697,7 @@ const KernelFileOps windows_file_ops = {
     .set_flags = file_set_flags,
     .get_flags = file_get_flags,
     .stat = file_stat,
+    .pipe_capacity = file_pipe_capacity,
     .statfs = file_statfs,
     .fsync = file_fsync,
     .chmod = file_chmod,

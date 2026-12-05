@@ -48,6 +48,8 @@ static void put_record(SnapshotWriter *out, const KernelPidRecord *record, const
     snapshot_put_u64(out, record->core_limit[0]);
     snapshot_put_u64(out, record->core_limit[1]);
     snapshot_put_u8(out, (uint8_t)record->dumpable);
+    snapshot_put_u64(out, record->identity);
+    snapshot_put_u64(out, record->group_identity);
     snapshot_close_record(out, opened);
 }
 
@@ -73,6 +75,7 @@ void kernel_snapshot_put_process_table(SnapshotWriter *out, const KernelPidTable
     snapshot_put_u32(out, count);
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
         if (table->records[i].state != KERNEL_PID_FREE) put_record(out, &table->records[i], &table->programs[i]);
+    snapshot_put_u64(out, table->last_identity);
 }
 
 // A string of at most `capacity - 1` bytes into a fixed field of `capacity`, NUL-padded.
@@ -126,6 +129,10 @@ static void get_record(SnapshotReader *in, KernelPidRecord *record, KernelPidPro
         record->core_limit[0] = snapshot_get_u64(in);
         record->core_limit[1] = snapshot_get_u64(in);
         record->dumpable = snapshot_get_u8(in);
+    }
+    if (snapshot_more(in)) {
+        record->identity = snapshot_get_u64(in);
+        record->group_identity = snapshot_get_u64(in);
     }
 }
 
@@ -321,11 +328,16 @@ static int get_records(SnapshotReader *in, KernelPidTable *table, const char **w
         int error = take_record(table, &record, &program, why);
         if (error) return error;
     }
+    if (snapshot_more(in)) table->last_identity = snapshot_get_u64(in);
     if (in->error) *why = "it is cut short";
     return in->error ? -LINUX_EINVAL : 0;
 }
 
 int kernel_snapshot_get_process_table(SnapshotReader *in, uint32_t version, KernelPidTable *table, const char **why) {
     *why = "";
-    return version == 0 ? get_raw(in, table, why) : get_records(in, table, why);
+    int error = version == 0 ? get_raw(in, table, why) : get_records(in, table, why);
+    if (error) return error;
+    error = kernel_ptable_restore_identities(table);
+    if (error) *why = "its process identity counter is invalid";
+    return error;
 }

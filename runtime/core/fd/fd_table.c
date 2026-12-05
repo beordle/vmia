@@ -143,6 +143,11 @@ const GuestFdResource *guest_resource_host_file(const GuestFdResource *resource)
     return host ? host : resource;
 }
 
+int guest_resource_open_flags(const GuestFdResource *resource) {
+    const KernelFileOps *ops = resource->ops;
+    return ops && ops->get_flags ? ops->get_flags(resource->metadata) : KOPEN_RDWR;
+}
+
 void guest_file_release(GuestFileDescription *file) {
     if (--file->references) return;
     kernel_file_locks_release(file);
