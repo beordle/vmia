@@ -475,6 +475,45 @@ DWORD windows_broker_open(PSID sandbox) { return windows_broker_open_with_serial
 HANDLE windows_broker_section(void) { return broker.section; }
 const char *windows_broker_name(void) { return broker.name; }
 
+static LRESULT CALLBACK realtime_window(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_TIMECHANGE) {
+        kernel_timerfd_realtime_changed(&broker.instance.instance);
+        return 0;
+    }
+    return DefWindowProcW(window, message, wparam, lparam);
+}
+
+static DWORD WINAPI watch_realtime(void *ready) {
+    const WNDCLASSW cls = {.lpfnWndProc = realtime_window, .hInstance = GetModuleHandleW(NULL),
+                           .lpszClassName = L"VMIA.RealtimeMonitor"};
+    HWND window = NULL;
+    if (RegisterClassW(&cls) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+        // WM_TIMECHANGE is broadcast to top-level windows, including hidden ones.
+        window = CreateWindowExW(0, cls.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0,
+                                 NULL, NULL, cls.hInstance, NULL);
+    }
+    if (window) kernel_timerfd_monitor_realtime(&broker.instance.instance);
+    SetEvent(ready);
+    if (!window) return 0;
+    MSG message;
+    while (GetMessageW(&message, NULL, 0, 0) > 0) DispatchMessageW(&message);
+    DestroyWindow(window);
+    return 0;
+}
+
+static void start_realtime_monitor(void) {
+    HANDLE ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ready) return;
+    HANDLE thread = CreateThread(NULL, 0, watch_realtime, ready, 0, NULL);
+    if (thread) {
+        HANDLE started[] = {ready, thread};
+        // Start the subscription before the first member can arm a timer.
+        WaitForMultipleObjects(2, started, FALSE, INFINITE);
+        CloseHandle(thread);
+    }
+    CloseHandle(ready);
+}
+
 DWORD windows_broker_admit(HANDLE process) {
     if (!AssignProcessToJobObject(broker.job, process)) return GetLastError();
     LPTHREAD_START_ROUTINE serve[] = {watch_job, listen_pipe};
@@ -483,6 +522,7 @@ DWORD windows_broker_admit(HANDLE process) {
         if (!thread) return GetLastError();
         CloseHandle(thread);
     }
+    start_realtime_monitor();
     return ERROR_SUCCESS;
 }
 

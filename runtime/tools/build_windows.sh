@@ -51,7 +51,7 @@ set -- "$zig_bin" cc -target "$arch-windows-gnu" -municode \
     -std=c11 -O2 -Wall -Wextra -Werror -Wl,--stack,4194304 \
     -I "$runtime" $cflags \
     $sources \
-    -lbcrypt -luserenv -lole32 -ladvapi32 -lws2_32
+    -lbcrypt -luserenv -lole32 -ladvapi32 -lws2_32 -luser32
 
 "$@" -o "$build_dir/$exe"
 printf 'Built %s\n' "$build_dir/$exe"
