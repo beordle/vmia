@@ -34,7 +34,7 @@ python3 tests/elf-runtime/baseline.py work/platform-results \
 
 `devices.serial-pair` 复用同一份 ELF，使用两个互通的虚拟端口验证双向数据和就绪通知。Linux 自动创建两端 PTY。原生 Windows 已配好虚拟 COM 对时，给 `baseline_probe.py run` 增加 `--serial-pair COM7 COM8`。CrossOver 使用 `--crossover-serial-prefix <测试 bottle 目录>` 创建临时 COM 映射，退出时清理。自托管 CI 可用 `VMIA_CROSSOVER_SERIAL_PREFIX` 指定这一路径，与 `VMIA_CROSSOVER_BOTTLE` 指向同一个专用测试 bottle。
 
-`devices.audio-duplex` 和 `devices.audio-hotplug` 在 Apple Silicon 上使用已签名的 `VMIA.app` 验证。同一个 Alpine GStreamer 进程通过 PulseAudio 同时播放和采集宿主默认麦克风。用 Mac 宿主侧的 `vmia audio --instance SOCKET detach all` 和 `attach all` 虚拟拔插，验证两路 Core Audio 都恢复、录音收到新的非静音数据，进程和两条 PulseAudio 流 ID 保持不变。这两项结果来自内建设备，实体 USB 音频设备尚无实测记录。
+`devices.audio-duplex` 和 `devices.audio-hotplug` 于 2026-12-05 在 Apple Silicon 上使用由 `c7ee3c9` 构建并签名的 `VMIA.app` 复测。同一个 Alpine GStreamer 进程通过 PulseAudio 同时使用 Mac 内建扬声器和麦克风，录音中检测到应用播放的测试音。宿主用 `vmia audio --instance SOCKET detach input` 和 `attach input` 单独虚拟拔插麦克风，期间播放继续。再用 `detach all` 和 `attach all` 同时虚拟拔插两路音频，重新挂接后恢复双工，并在新录音中再次检测到测试音。两次恢复均无需重启 Linux 应用，GStreamer PID 和两条 PulseAudio 流 ID 保持不变。启动直接使用签名包内的 worker 和 Alpine rootfs，无需复制或解压。实体 USB 音频设备尚无实测记录。
 
 Windows x64 的 CrossOver `devices.audio-hotplug` 用同一个 Alpine GStreamer 进程同时播录。宿主执行 `audio-detach` 后，WinMM 录放字节计数保持不变，播放数据被丢弃，录音持续收到静音。执行 `audio-attach` 后，WinMM 两路计数继续增长，录音再次收到非静音数据，GStreamer PID 和两条 PulseAudio 流的 ID 保持一致。测试入口见 [Windows 音频虚拟拔插](../../runtime/README.md#host-audio-on-windows-x86-64)。
 
