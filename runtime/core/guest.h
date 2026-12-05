@@ -200,6 +200,8 @@ size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t
 // `size` bytes from or to guest memory, all of them readable or writable. 0 or -EFAULT.
 int guest_copy_in(const GuestMemory *memory, uint64_t address, void *out, size_t size);
 int guest_copy_out(const GuestMemory *memory, uint64_t address, const void *data, size_t size);
+// Copy the writable prefix under the process lock, informing the execution backend of each write.
+size_t guest_copy_out_prefix(const GuestMemory *memory, GuestAddress start, const void *data, size_t size);
 int guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, size_t capacity);
 int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, char **vector, size_t slots,
                              char **cursor, size_t *remaining, size_t *count);

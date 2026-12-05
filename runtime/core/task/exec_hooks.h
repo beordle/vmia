@@ -30,11 +30,18 @@ typedef struct ExecHooks {
     // blocked thread would otherwise keep open (for example writable code pages).
     void (*host_block)(void);
     void (*host_unblock)(void);
+    // Write a validated, writable guest range while holding its process lock. The backend may
+    // need to revoke executable translations and temporarily release write watches. Returns the
+    // number of bytes copied. A backend without a hook uses an ordinary copy.
+    size_t (*copy_out)(const GuestMemory *memory, const GuestRegion *region, GuestAddress dst,
+                       const void *src, size_t size);
 } ExecHooks;
 
 // hooks must stay valid for the life of the process. NULL restores the no-op hooks.
 void exec_hooks_set(const ExecHooks *hooks);
 const ExecHooks *exec_hooks(void);
+size_t exec_copy_out(const GuestMemory *memory, const GuestRegion *region, GuestAddress dst,
+                     const void *src, size_t size);
 
 static inline void exec_invalidate(uint64_t start, size_t size) { exec_hooks()->invalidate(start, size); }
 static inline void exec_host_block(void) { exec_hooks()->host_block(); }

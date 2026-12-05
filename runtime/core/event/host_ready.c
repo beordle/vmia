@@ -99,17 +99,25 @@ void kernel_host_ready_refresh(const KernelHostReadySource *source) {
     if (changed) notify_ready(local->instance);
 }
 
-int kernel_host_ready_sample(void *context) {
-    KernelHostReadyLocal *local = context;
+static int sample_sources(KernelHostReadyLocal *local, const KernelHostReadySet *set) {
     int active = 0, changed = 0;
     kernel_mutex_lock(&local->lock);
     if (local->poll) {
-        for (const KernelHostReadySource *source = local->sources; source; source = source->next)
+        for (const KernelHostReadySource *source = local->sources; source; source = source->next) {
+            unsigned index = source->id.index;
+            if (set && !(set->bits[index / 64] & (UINT64_C(1) << (index % 64)))) continue;
             active |= sample_source(local, source, &changed);
+        }
     }
     kernel_mutex_unlock(&local->lock);
     if (changed) notify_ready(local->instance);
     return active ? HOST_READY_RECHECK_MS : -1;
+}
+
+int kernel_host_ready_sample(void *context) { return sample_sources(context, NULL); }
+
+void kernel_host_ready_sample_selected(KernelHostReadyLocal *local, const KernelHostReadySet *set) {
+    sample_sources(local, set);
 }
 
 void kernel_host_ready_drained(Instance *instance, KernelObjectId id, int writing) {

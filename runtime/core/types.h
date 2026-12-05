@@ -17,6 +17,11 @@ typedef enum { GUEST_X86_64 = 62, GUEST_AARCH64 = 183 } GuestMachine;
 // process: `index` names a record, `generation` the use of it. {0, 0}: no object.
 typedef struct { uint32_t index, generation; } KernelObjectId;
 
+static inline int kernel_object_valid(KernelObjectId id) { return id.index != 0; }
+static inline int kernel_object_same(KernelObjectId a, KernelObjectId b) {
+    return a.index == b.index && a.generation == b.generation;
+}
+
 // Linux ioctl requests that core/ answers itself or passes to an open file's KernelFileOps.ioctl,
 // which takes them by these numbers. They are the same on x86-64 and AArch64.
 enum {

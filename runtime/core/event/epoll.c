@@ -1352,8 +1352,8 @@ static size_t collect_waited_events(const KernelEpoll *ep, const KernelHostWait 
     return used;
 }
 
-// The references a sleeping epoll_wait or poll holds (its descriptions in `subs`, and the epoll's
-// own), listed while its thread sleeps without the process's locks: a host fork in that time
+// The references epoll_wait or poll holds (its descriptions in `subs`, and the epoll's own),
+// listed while its thread works without the process's locks: a host fork in that time
 // copies them into the child, where the thread that would give them back does not run
 // (kernel_epoll_forked). The list changes only under the process's locks, which the fork holds.
 typedef struct SleepHolds {
@@ -1372,6 +1372,12 @@ void kernel_epoll_forked(void) {
         if (holds->ep) guest_file_release(holds->ep);
     }
     sleeping_holds = NULL;
+}
+
+static void unlink_sleep_holds(SleepHolds *holds) {
+    SleepHolds **link = &sleeping_holds;
+    while (*link && *link != holds) link = &(*link)->next;
+    if (*link) *link = holds->next;
 }
 
 // The sleep of epoll_wait and poll, with the process locks dropped: on `blocker` until
@@ -1394,13 +1400,58 @@ static void sleep_on(KernelEpollRegistry *reg, KernelThreadBlocker *blocker, Ker
         kernel_blocker_wait_interruptible(blocker, deadline_ns);
     }
     if (reg->hooks.lock_after_sleep) reg->hooks.lock_after_sleep(reg->hooks.ctx);
-    for (SleepHolds **link = &sleeping_holds; *link; link = &(*link)->next)
-        if (*link == &holds) {
-            *link = holds.next;
-            break;
-        }
+    unlink_sleep_holds(&holds);
 }
 #endif
+
+// Host readiness sampling owns its source list and shared event table locks, as when the
+// instance's wake service calls it. An epoll wait pins its description across the sample.
+// Poll has no pinned description here and looks up its descriptors after reacquiring the locks.
+static void refresh_host_ready(KernelEpollRegistry *reg, KernelHostReadyLocal *local, GuestFileDescription *ep,
+                               const KernelHostReadySet *targets) {
+    if (!reg->hooks.unlock_before_sleep || !reg->hooks.lock_after_sleep) {
+        kernel_host_ready_sample_selected(local, targets);
+        return;
+    }
+#ifndef _WIN32
+    SleepHolds holds = {.next = sleeping_holds, .ep = ep};
+    sleeping_holds = &holds;
+#else
+    (void)ep;
+#endif
+    reg->hooks.unlock_before_sleep(reg->hooks.ctx);
+    kernel_host_ready_sample_selected(local, targets);
+    reg->hooks.lock_after_sleep(reg->hooks.ctx);
+#ifndef _WIN32
+    unlink_sleep_holds(&holds);
+#endif
+}
+
+static void refresh_epoll_host_ready(KernelEpollRegistry *reg, KernelEvent *ep, GuestFileDescription *ref) {
+    KernelHostReadyLocal *local = ep->instance->host_ready;
+    if (!local) return;
+
+    KernelSharedEvents *events = ep->instance->events;
+    KernelHostReadySet targets = {0};
+    int has_host = 0, nested = 0;
+    event_lock(ep);
+    for (uint32_t link = ep->record->watch_head; link; link = events->watches[link - 1].next) {
+        const KernelSharedEpollWatch *watch = &events->watches[link - 1];
+        if (!watch->armed) continue;
+        if (watch->target_kind == KERNEL_EPOLL_HOST) {
+            kernel_host_ready_set_add(&targets, watch->target);
+            has_host = 1;
+        } else if (watch->target_kind == KERNEL_EPOLL_EVENT && (watch->event.flags & GUEST_EVENT_IN) &&
+                   events->records[watch->target.index].kind == KERNEL_EVENT_EPOLL) {
+            nested = 1;
+            break;
+        }
+    }
+    event_unlock(ep);
+    // Nested epolls can observe host readiness through their children. The relay also
+    // samples every registered source, including watches added while this wait samples.
+    if (nested || has_host) refresh_host_ready(reg, local, ref, nested ? NULL : &targets);
+}
 
 // How long an epoll wait sleeps on host resources whose ready events it left out (edge_wait_events)
 // before it looks at them again.
@@ -1522,10 +1573,11 @@ static int shared_epoll_readable(SharedEpollScan *scan, KernelObjectId id) {
     return 0;
 }
 
-static int epoll_poll_ready(KernelEpoll *ep, int64_t *deadline) {
+static int epoll_poll_ready(KernelEpoll *ep, int64_t *deadline, KernelHostReadyLocal *sampled) {
     if (!ep->shared) return 0;
     Instance *instance = ep->shared->instance;
-    if (instance->host_ready) kernel_host_ready_sample(instance->host_ready);
+    if (instance->host_ready && instance->host_ready != sampled)
+        kernel_host_ready_sample(instance->host_ready);
     SharedEpollScan scan = {.instance = instance, .deadline = deadline};
     event_lock(ep->shared);
     int ready = shared_epoll_readable(&scan, ep->shared->id);
@@ -1535,12 +1587,12 @@ static int epoll_poll_ready(KernelEpoll *ep, int64_t *deadline) {
 
 static uint32_t epoll_poll_mask(void *obj) {
     int64_t deadline = -1;
-    return epoll_poll_ready(obj, &deadline) ? GUEST_EVENT_IN : 0;
+    return epoll_poll_ready(obj, &deadline, NULL) ? GUEST_EVENT_IN : 0;
 }
 
 static int64_t epoll_poll_deadline(void *obj) {
     int64_t deadline = -1;
-    return epoll_poll_ready(obj, &deadline) ? kernel_clock_monotonic_ns() : deadline;
+    return epoll_poll_ready(obj, &deadline, NULL) ? kernel_clock_monotonic_ns() : deadline;
 }
 
 static size_t shared_epoll_collect(KernelEpoll *epoll, GuestFdEvent *out, size_t capacity, int64_t *deadline) {
@@ -1602,7 +1654,7 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
         uint32_t seen_in = changed ? atomic_load(&changed->in) : 0;
         uint32_t seen_out = changed ? atomic_load(&changed->out) : 0;
         if (changed) {
-            if (ep->shared->instance->host_ready) kernel_host_ready_sample(ep->shared->instance->host_ready);
+            refresh_epoll_host_ready(reg, ep->shared, ep_ref);
             count = shared_epoll_collect(ep, events, capacity, &effective_deadline_ns);
         }
         size_t host_sock_count = 0;
@@ -1843,6 +1895,22 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
     return result;
 }
 
+// A poll of an epoll description also needs current host readiness. Sample once, then use the
+// published readiness for both the readiness and deadline queries against the live FD table.
+static KernelHostReadyLocal *refresh_poll_host_ready(KernelEpollRegistry *reg, const GuestPollFd *fds,
+                                                    size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        const GuestFdResource *res = guest_fd_get(reg->files, fds[i].fd);
+        if (!res || res->ops != &epoll_ops) continue;
+        const KernelEpoll *ep = res->metadata;
+        KernelHostReadyLocal *local = ep->shared ? ep->shared->instance->host_ready : NULL;
+        if (!local) continue;
+        refresh_host_ready(reg, local, NULL, NULL);
+        return local;
+    }
+    return NULL;
+}
+
 int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count, int64_t *remaining_ns) {
     int64_t start_ns = kernel_clock_monotonic_ns();
     int64_t user_deadline_ns = -1;
@@ -1859,6 +1927,7 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
         int64_t effective_deadline_ns = user_deadline_ns;
         size_t host_sock_count = 0;
         int has_other_native = 0;
+        KernelHostReadyLocal *sampled = refresh_poll_host_ready(reg, fds, count);
 
         for (size_t i = 0; i < count; ++i) {
             fds[i].revents = 0;
@@ -1870,18 +1939,25 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
                 continue;
             }
             uint32_t req = fds[i].events;
-            uint32_t raw = poll_resource_now(reg, *res, req);
+            int64_t next_deadline = -1;
+            uint32_t raw;
+            if (res->ops == &epoll_ops) {
+                int readable = epoll_poll_ready(res->metadata, &next_deadline, sampled);
+                raw = readable ? GUEST_EVENT_IN : 0;
+                if (readable) next_deadline = kernel_clock_monotonic_ns();
+            } else {
+                raw = poll_resource_now(reg, *res, req);
+                if (res->kind == GUEST_FILE_KERNEL && res->ops && res->ops->next_deadline_ns)
+                    next_deadline = res->ops->next_deadline_ns(res->metadata);
+            }
+            if (next_deadline >= 0 && (effective_deadline_ns < 0 || next_deadline < effective_deadline_ns))
+                effective_deadline_ns = next_deadline;
             uint16_t ev = (uint16_t)(raw & (req | GUEST_EVENT_ERR | GUEST_EVENT_HUP));
             if ((req & LINUX_POLLRDNORM) && (raw & GUEST_EVENT_IN)) ev |= LINUX_POLLRDNORM;
             if ((req & LINUX_POLLWRNORM) && (raw & GUEST_EVENT_OUT)) ev |= LINUX_POLLWRNORM;
             fds[i].revents = ev;
             if (ev) ++ready_count;
 
-            if (res->kind == GUEST_FILE_KERNEL && res->ops && res->ops->next_deadline_ns) {
-                int64_t tdl = res->ops->next_deadline_ns(res->metadata);
-                if (tdl >= 0 && (effective_deadline_ns < 0 || tdl < effective_deadline_ns))
-                    effective_deadline_ns = tdl;
-            }
             uintptr_t sock = 0;
             if (reg->host_poll.is_host_socket && reg->host_poll.is_host_socket(*res, &sock))
                 ++host_sock_count;
@@ -1938,8 +2014,14 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
                 kernel_wq_add(q_wr, &subs[nsubs].w);
                 ++nsubs;
             }
-            if (res->ops->poll_mask &&
-                (res->ops->poll_mask(res->metadata) & (fds[i].events | GUEST_EVENT_ERR | GUEST_EVENT_HUP)))
+            uint32_t raw = 0;
+            if (res->ops == &epoll_ops) {
+                int64_t deadline = -1;
+                if (epoll_poll_ready(res->metadata, &deadline, sampled)) raw = GUEST_EVENT_IN;
+            } else if (res->ops->poll_mask) {
+                raw = res->ops->poll_mask(res->metadata);
+            }
+            if (raw & (fds[i].events | GUEST_EVENT_ERR | GUEST_EVENT_HUP))
                 any_ready_after_sub = 1;
         }
 

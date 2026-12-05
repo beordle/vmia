@@ -256,6 +256,93 @@ static void adversarial(void) {
     stop(0);
 }
 
+// The second guest thread runs in the same bank as the first rewrite, never entering a syscall.
+static void precise_reads(void) __attribute__((noreturn));
+static void precise_reads(void) {
+    static const char backing[] = "jit-readback";
+    long fd = call(279, (uintptr_t)backing, 1, 0, 0, 0, 0);
+    if (fd < 0 || call(46, fd, 2 * PAGE, 0, 0, 0, 0)) stop(90);
+    long rw = call(222, 0, 2 * PAGE, 3, 1, fd, 0);
+    long rx = call(222, 0, 2 * PAGE, 5, 1, fd, 0);
+    if (rw < 0 || rx < 0 || rw == rx || call(57, fd, 0, 0, 0, 0, 0)) stop(91);
+    uint32_t *writer = (uint32_t *)(uintptr_t)rw;
+    uint32_t *reader = (uint32_t *)(uintptr_t)rx;
+    emit_leaf(0, 40);
+    writer[0] = mov_result(41);
+    writer[1] = 0xd65f03c0u;
+    writer[PAGE / 4] = mov_result(42);
+    writer[PAGE / 4 + 1] = 0xd65f03c0u;
+    // Publish the initial instructions for native AArch64 as well as VMIA.
+    __asm__ volatile("dc cvau, %0; dc cvau, %1; dsb ish; ic ivau, %2; ic ivau, %3; dsb ish; isb" ::
+                     "r"(writer), "r"(writer + PAGE / 4), "r"(reader), "r"(reader + PAGE / 4) : "memory");
+
+    int pipes[2];
+    if (call(59, (uintptr_t)pipes, 0, 0, 0, 0, 0)) stop(92);
+    expect_leaf(entry(0), 40);
+    expect_leaf(reader, 41);
+    expect_leaf(reader + PAGE / 4, 42);
+    uint32_t payload[2] = {0xabcd, 0x1234};
+    uint32_t data[2];
+    struct { uintptr_t base; size_t length; } iov[] = {
+        {(uintptr_t)&data[0], 4}, {(uintptr_t)&data[1], 4}, {(uintptr_t)(writer + PAGE / 4), 4},
+    };
+    // The final vector points at code, but short reads only cover the two ordinary buffers.
+    for (unsigned n = 0; n < 128; ++n) {
+        if (call(64, pipes[1], (uintptr_t)payload, sizeof(payload), 0, 0, 0) != sizeof(payload)) stop(93);
+        long count = n & 1 ? call(63, pipes[0], (uintptr_t)data, sizeof(data), 0, 0, 0)
+                           : call(65, pipes[0], (uintptr_t)iov, 3, 0, 0, 0);
+        if (count != sizeof(data) || data[0] != payload[0] || data[1] != payload[1]) stop(94);
+        expect_leaf(entry(0), 40);
+        expect_leaf(reader, 41);
+        expect_leaf(reader + PAGE / 4, 42);
+    }
+
+    payload[0] = mov_result(43);
+    payload[1] = mov_result(44);
+    if (call(64, pipes[1], (uintptr_t)payload, sizeof(payload), 0, 0, 0) != sizeof(payload) ||
+        call(63, pipes[0], (uintptr_t)entry(0), 4, 0, 0, 0) != 4) stop(95);
+    iov[0].base = (uintptr_t)writer;
+    if (call(65, pipes[0], (uintptr_t)iov, 3, 0, 0, 0) != 4) stop(96);
+    sync_range(entry(0), 4);
+    __asm__ volatile("dc cvau, %0; dsb ish; ic ivau, %1; dsb ish; isb" :: "r"(writer), "r"(reader) : "memory");
+    expect_leaf(entry(0), 43);
+    expect_leaf(reader, 44);
+    expect_leaf(reader + PAGE / 4, 42);
+    // Successive writes to one backing page must leave the other offset warm in an instance.
+    iov[0].base = (uintptr_t)writer;
+    for (unsigned n = 0; n < 32; ++n) {
+        payload[0] = mov_result(45 + n);
+        if (call(64, pipes[1], (uintptr_t)payload, 4, 0, 0, 0) != 4 ||
+            call(65, pipes[0], (uintptr_t)iov, 3, 0, 0, 0) != 4) stop(97);
+        __asm__ volatile("dc cvau, %0; dsb ish; ic ivau, %1; dsb ish; isb" :: "r"(writer), "r"(reader) : "memory");
+        expect_leaf(reader, 45 + n);
+        expect_leaf(reader + PAGE / 4, 42);
+    }
+
+    long ready = call(19, 1, 0, 0, 0, 0, 0); // eventfd2
+    long epoll = call(20, 0, 0, 0, 0, 0, 0);
+    struct { uint32_t events; uint64_t data; } interest = {
+        .events = 1, .data = ((uint64_t)0xd65f03c0u << 32) | mov_result(99),
+    };
+    if (ready < 0 || epoll < 0 || call(21, epoll, 1, ready, (uintptr_t)&interest, 0, 0)) stop(98);
+    expect_leaf(entry(0), 43);
+    // The data field of the returned epoll event overwrites the two instructions at the leaf.
+    if (call(22, epoll, (uintptr_t)(entry(0) - 2), 1, 0, 0, 0) != 1) stop(99);
+    sync_range(entry(0), 8);
+    expect_leaf(entry(0), 99);
+    struct { int32_t fd; int16_t events, revents; } *polled = (void *)(entry(0) + 4);
+    polled->fd = (int32_t)epoll;
+    polled->events = 1;
+    polled->revents = -1;
+    expect_leaf(entry(0), 99);
+    uint64_t no_wait[2] = {0};
+    if (call(73, (uintptr_t)polled, 1, (uintptr_t)no_wait, 0, 0, 0) != 1 ||
+        polled->fd != epoll || polled->events != 1 || polled->revents != 1) stop(100);
+    static const char text[] = "JIT reads: hot ordinary buffers, exact RWX and shared alias updates OK\n";
+    call(64, 1, (uintptr_t)text, sizeof(text) - 1, 0, 0, 0);
+    stop(0);
+}
+
 static const uint32_t reclaim_loop[] = {
     0x52800021u, // mov w1, #1
     0x889ffc01u, // stlr w1, [x0]
@@ -297,6 +384,7 @@ __attribute__((used, noreturn)) static void run(uintptr_t *stack) {
     code = mapping(2 * PAGE, PROT_RWX);
     if (mode == 'a') adversarial();
     if (mode == 's') watch_regions();
+    if (mode == 'p') precise_reads();
     if (mode == 'g') reclaim();
     if (mode == 'u' || mode == 'v') {
         emit_leaf(0, 1);

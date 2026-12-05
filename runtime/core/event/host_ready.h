@@ -2,6 +2,7 @@
 #define ELF_RUNTIME_CORE_HOST_READY_H
 
 #include "core/event/wake.h"
+#include "core/instance/instance_limits.h"
 
 struct Instance;
 
@@ -10,6 +11,14 @@ enum {
     KERNEL_HOST_READY_STREAM, KERNEL_HOST_READY_DATAGRAM, KERNEL_HOST_READY_SERIAL,
 };
 typedef uint32_t (*KernelHostReadyPoll)(uintptr_t native, unsigned kind);
+
+typedef struct {
+    uint64_t bits[(KERNEL_OBJECTS + 63) / 64];
+} KernelHostReadySet;
+
+static inline void kernel_host_ready_set_add(KernelHostReadySet *set, KernelObjectId id) {
+    set->bits[id.index / 64] |= UINT64_C(1) << (id.index % 64);
+}
 
 // Shared readiness is keyed by the open description's generation. A watch does not hold the
 // description open. All records below are protected by the shared event table's lock.
@@ -49,6 +58,7 @@ struct Instance *kernel_host_ready_unregister(KernelHostReadySource *source);
 void kernel_host_ready_replace(KernelHostReadySource *source, uintptr_t native);
 void kernel_host_ready_refresh(const KernelHostReadySource *source);
 int kernel_host_ready_sample(void *context);
+void kernel_host_ready_sample_selected(KernelHostReadyLocal *local, const KernelHostReadySet *set);
 void kernel_host_ready_drained(struct Instance *instance, KernelObjectId id, int writing);
 // Readability produced by core alongside a native queue, such as a synthetic UDP datagram.
 void kernel_host_ready_input(struct Instance *instance, KernelObjectId id, int readable);

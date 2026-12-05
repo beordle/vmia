@@ -644,6 +644,8 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     int host_writes = 1;
     switch (call.number) {
     case 21:  // epoll_ctl
+    case 22:  // epoll_pwait stages its output
+    case 441: // epoll_pwait2 stages its output
     case 46:  // ftruncate
     case 47:  // fallocate
     case 57:  // close
@@ -670,6 +672,14 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     case 227: // msync
     case 233: // madvise
         host_writes = 0;
+        break;
+    case 63: // read
+    case 65: // readv
+        // Kernel files stage these reads and use the exact writeback hook after any blocking.
+        host_writes = !guest_host->kernel_files;
+        break;
+    case 73: // ppoll
+        host_writes = !guest_host->events || !guest_host->events->poll;
         break;
     default:
         break;
@@ -986,6 +996,7 @@ static int start_engine(GuestMemory *memory, pthread_mutex_t *lock, int diagnost
         .invalidate = fixed_native_invalidate,
         .host_block = fixed_native_host_block,
         .host_unblock = fixed_native_host_unblock,
+        .copy_out = aarch64_shadow_copy_out,
     };
     exec_hooks_set(&hooks);
     const char *watch_env = getenv("ELFRUN_CODE_WRITE_WATCH");

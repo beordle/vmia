@@ -2,6 +2,7 @@
 
 #include "core/guest.h"
 #include "core/errno_map.h"
+#include "core/task/exec_hooks.h"
 
 #include <string.h>
 
@@ -11,18 +12,33 @@ static uint64_t available(GuestRegion region, uint64_t address, unsigned require
     return displacement < region.size ? region.size - displacement : 0;
 }
 
-size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t requested,
-                           unsigned required) {
-    uint64_t address = start.value;
+static size_t linear_size(const GuestMemory *memory, uint64_t address, size_t requested) {
     if (memory->fixed_backing && address < memory->fixed_end) {
         uint64_t limit = address < memory->fixed_start ? memory->fixed_start : memory->fixed_end;
         if (requested > limit - address) requested = (size_t)(limit - address);
     }
+    return requested;
+}
+
+static uint64_t accessible(const GuestMemory *memory, uint64_t address, unsigned required,
+                           const GuestRegion **region) {
+    *region = &memory->stack;
+    uint64_t bytes = available(**region, address, required);
+    for (size_t index = 0; !bytes && index < memory->region_count; ++index) {
+        *region = &memory->regions[index];
+        bytes = available(**region, address, required);
+    }
+    return bytes;
+}
+
+size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t requested,
+                           unsigned required) {
+    uint64_t address = start.value;
+    requested = linear_size(memory, address, requested);
     size_t count = 0;
     while (count < requested) {
-        uint64_t bytes = available(memory->stack, address, required);
-        for (size_t index = 0; !bytes && index < memory->region_count; ++index)
-            bytes = available(memory->regions[index], address, required);
+        const GuestRegion *region;
+        uint64_t bytes = accessible(memory, address, required, &region);
         if (!bytes) break;
         if (bytes >= requested - count) return requested;
         count += (size_t)bytes;
@@ -41,6 +57,22 @@ int guest_copy_out(const GuestMemory *memory, uint64_t address, const void *data
     if (guest_memory_prefix(memory, (GuestAddress){address}, size, GUEST_WRITE) != size) return -LINUX_EFAULT;
     if (size) memcpy(guest_memory_data(memory, address), data, size);
     return 0;
+}
+
+size_t guest_copy_out_prefix(const GuestMemory *memory, GuestAddress start, const void *data, size_t size) {
+    size = linear_size(memory, start.value, size);
+    size_t copied = 0;
+    while (copied < size) {
+        GuestAddress dst = {start.value + copied};
+        const GuestRegion *region;
+        uint64_t bytes = accessible(memory, dst.value, GUEST_WRITE, &region);
+        if (!bytes) break;
+        size_t count = bytes < size - copied ? (size_t)bytes : size - copied;
+        size_t written = exec_copy_out(memory, region, dst, (const unsigned char *)data + copied, count);
+        copied += written;
+        if (written != count) break;
+    }
+    return copied;
 }
 
 int guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, size_t capacity) {
