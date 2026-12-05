@@ -34,6 +34,32 @@ void kernel_socket_state_init(Instance *instance, KernelObjectId id, const Kerne
     kernel_ptable_unlock_word(&table->udp_lock);
 }
 
+KernelNetSockaddr kernel_tcp_reservation_update(Instance *instance, KernelObjectId id, KernelNetSockaddr local) {
+    KernelSharedSockets *table = instance->inet_sockets;
+    kernel_ptable_lock_word(instance->processes, &table->tcp_reservation_lock);
+    KernelTcpReservation *entry = &table->tcp_reservations[id.index];
+    KernelNetSockaddr previous = kernel_object_same(entry->description, id) ? entry->local : (KernelNetSockaddr){0};
+    *entry = (KernelTcpReservation){.description = id, .local = local};
+    if (local.port && id.index > table->tcp_reservations_used) table->tcp_reservations_used = (uint16_t)id.index;
+    kernel_ptable_unlock_word(&table->tcp_reservation_lock);
+    return previous;
+}
+
+int kernel_tcp_reservation_contains(Instance *instance, const KernelNetSockaddr *local, KernelObjectId source) {
+    KernelSharedSockets *table = instance->inet_sockets;
+    int found = 0;
+    kernel_ptable_lock_word(instance->processes, &table->tcp_reservation_lock);
+    for (unsigned i = 1; i <= table->tcp_reservations_used; ++i) {
+        const KernelTcpReservation *entry = &table->tcp_reservations[i];
+        if (!kernel_net_sockaddr_equal(&entry->local, local) || kernel_object_same(entry->description, source) ||
+            !kernel_object_live(instance->objects, entry->description)) continue;
+        found = 1;
+        break;
+    }
+    kernel_ptable_unlock_word(&table->tcp_reservation_lock);
+    return found;
+}
+
 void kernel_udp_ingress_set(Instance *instance, KernelObjectId id, KernelNetSockaddr native_local,
                             KernelNetSockaddr peer, int connected, size_t receive_limit) {
     KernelSharedSockets *table = instance->inet_sockets;

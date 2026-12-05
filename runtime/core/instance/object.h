@@ -122,6 +122,8 @@ void kernel_object_put(KernelObjects *view, KernelObjectId id);
 int kernel_object_hold(KernelObjects *view, KernelObjectId id, int32_t pid, int release);
 int kernel_object_held(KernelObjects *view, KernelObjectId id, int32_t pid);
 int kernel_object_live(KernelObjects *view, KernelObjectId id);
+// True when this process holds the description and no other process or queued right can use it.
+int kernel_object_exclusive(KernelObjects *view, KernelObjectId id);
 int kernel_object_has_writable_mapping(KernelObjects *view, KernelObjectId id);
 // Queued references are independent of the sending process. Dequeue takes a receipt under
 // the receiver's PID before releasing the queue reference. A process exit releases its receipts.
