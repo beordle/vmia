@@ -38,6 +38,7 @@ CAPABILITIES = {
     'wine.defaultinstall': 'Wine DefaultInstall 冷启动分段',
     'wine.wow64': 'Wine WoW64 PE32',
     'wine.wow64-gui': 'Wine WoW64 Wayland 窗口',
+    'wine.wow64-unicode': 'Wine WoW64 Unicode 文件名',
     'core.fd-table': '文件描述符表',
     'fs.directory-cookies': '目录读取与位置恢复',
     'fd.epoll-eventfd': 'eventfd 与 epoll',

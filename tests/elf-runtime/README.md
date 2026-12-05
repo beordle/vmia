@@ -622,3 +622,8 @@ python3 tests/elf-runtime/macos_x64_wine.py work/elfrun-wow64 /path/to/alpine-x6
 `proc.thread-times` 在 Linux 原生与 macOS Rosetta 路径读取同进程工作线程的
 `/proc/<pid>/task/<tid>/stat`，验证 CPU 时间随运行递增，并在线程回收后返回
 `ENOENT`。Wine 用这条路径实现 `GetThreadTimes`。
+
+`--check wow64-unicode --wine-locale PATH` 通过 PE32 的 `CreateFileW` 创建含中文的
+文件名。把配套 glibc 的 `C.utf8` 数据放在 `PATH/C.utf8`，测试从临时 Wine home
+提供 `LOCPATH` 并设置 `LC_ALL=C.UTF-8`。用 `baseline_probe.py run --case wine.wow64-unicode`
+收集该结果时，传入相同的 `--wine-locale`。

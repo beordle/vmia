@@ -23,7 +23,7 @@ from suite import check_x86_static, clean_environment, clean_instances, expect, 
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
 WINE_CHECKS = {'wine.cmd': 'cmd', 'wine.eventlog': 'eventlog', 'wine.defaultinstall': 'install',
-               'wine.wow64': 'wow64', 'wine.wow64-gui': 'wow64-gui'}
+               'wine.wow64': 'wow64', 'wine.wow64-gui': 'wow64-gui', 'wine.wow64-unicode': 'wow64-unicode'}
 DIRECTORY_COOKIES = 'fs.directory-cookies'
 PIPE_WAKE = 'fd.pipe-wake'
 PIPE_SIGNAL = 'fd.pipe-signal'
@@ -283,6 +283,8 @@ def run_probes(args):
             raise ValueError('--wine-rootfs requires --platform macos-rosetta and --vmia')
         selected += ('wine.cmd', 'wine.eventlog')
     selected = tuple(dict.fromkeys(args.case or selected))
+    if 'wine.wow64-unicode' in selected and not args.wine_locale:
+        raise ValueError('wine.wow64-unicode requires --wine-locale with glibc C.utf8 data')
     available = set(cases)
     if isolated:
         available.add('isolation.host-boundary')
@@ -306,8 +308,10 @@ def run_probes(args):
                 check = WINE_CHECKS[name]
                 command = [sys.executable, FIXTURES.parent / 'macos_x64_wine.py', args.worker,
                            args.wine_rootfs, '--vmia', args.vmia, '--check', check]
-                if check in ('wow64', 'wow64-gui') and args.wine_home:
+                if check in ('wow64', 'wow64-gui', 'wow64-unicode') and args.wine_home:
                     command += ['--wine-home', args.wine_home]
+                if check == 'wow64-unicode':
+                    command += ['--wine-locale', args.wine_locale]
                 result = run(command, timeout=cold_start_timeout(check) + 35)
                 expect(result, 0)
                 row['detail'] = result.stdout.decode(errors='replace').strip()
@@ -385,6 +389,7 @@ def main():
     probe.add_argument('--markdown', type=Path)
     probe.add_argument('--worker', type=lambda p: Path(p).resolve())
     probe.add_argument('--wine-home', type=Path, help='prepared Wine home for the WoW64 probe')
+    probe.add_argument('--wine-locale', type=Path, help='glibc locale directory containing C.utf8')
     probe.add_argument('--wine-rootfs', type=lambda p: Path(p).resolve(), help='clean Rosetta Alpine image with Wine')
     probe.add_argument('--vmia', type=lambda p: Path(p).resolve(), help='native macOS CLI for the Wine probe')
     probe.add_argument('--crossover-wine', type=lambda p: Path(p).resolve())
