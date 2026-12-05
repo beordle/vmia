@@ -1287,6 +1287,7 @@ static int64_t fork_guest(void) {
         close(ready[0]);
         if (result != sizeof(byte)) _exit(125);
         shared_instance.processes.self = getpid();
+        shared_instance.processes.lock_host = shared_instance.processes.self;
         kernel_local_instance_forked(&shared_instance);
         kernel_epoll_forked();
         kernel_files_after_fork(&task.kernel_files, 1);

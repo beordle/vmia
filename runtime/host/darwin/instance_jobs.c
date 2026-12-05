@@ -83,9 +83,14 @@ static void camera_wake(void *context, int64_t host, _Atomic uint32_t *word) {
 }
 
 static void camera_yield(void) { sched_yield(); }
+static int member_host(InstanceJobs *jobs, int64_t host) {
+    return host == getpid() || kernel_ptable_pid_of_host(&jobs->table, host) != 0;
+}
+
 static int camera_alive(void *context, int64_t host) {
-    (void)context;
-    return !kill((pid_t)host, 0) || errno == EPERM;
+    InstanceJobs *jobs = context;
+    instance_jobs_reap(jobs);
+    return member_host(jobs, host);
 }
 
 int instance_jobs_camera(InstanceJobs *jobs, int present) {
@@ -96,7 +101,8 @@ int instance_jobs_camera(InstanceJobs *jobs, int present) {
     static const KernelProcessTableHost process_host = {.yield = camera_yield, .alive = camera_alive};
     KernelProcessTable table;
     KernelWake wake;
-    kernel_ptable_attach(&table, &shared->processes, &process_host, NULL);
+    kernel_ptable_attach(&table, &shared->processes, &process_host, jobs);
+    table.lock_host = getpid();
     kernel_wake_init(&wake, &shared->wake, &table, &wake_host, NULL);
     Instance view = {.processes = &table, .camera = &shared->camera, .uevents = &shared->uevents, .wake = &wake};
     int error = kernel_camera_set(&view, present != 0);
@@ -304,6 +310,10 @@ static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request
     if (request->operation == JOB_INSTANCE_MEMBER) {
         KernelPidRecord record;
         return darwin_error(kernel_ptable_get(&instance->table, request->target, &record));
+    }
+    if (request->operation == JOB_INSTANCE_HOST_MEMBER) {
+        reply->value = member_host(instance, request->target);
+        return 0;
     }
     if (request->operation == JOB_INSTANCE_DEATH_EPOCH) {
         reply->value = (int32_t)instance->death_epoch;
