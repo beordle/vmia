@@ -5,10 +5,11 @@
 #include "core/instance/object.h"
 
 enum {
-    LINUX_MAP_ANONYMOUS     = 0x20u,
-    LINUX_MREMAP_MAYMOVE   = 1u,
-    LINUX_MREMAP_FIXED     = 2u,
-    LINUX_MREMAP_DONTUNMAP = 4u,
+    LINUX_MAP_ANONYMOUS       = 0x20u,
+    LINUX_MAP_FIXED_NOREPLACE = 0x100000u,
+    LINUX_MREMAP_MAYMOVE      = 1u,
+    LINUX_MREMAP_FIXED        = 2u,
+    LINUX_MREMAP_DONTUNMAP    = 4u,
 };
 
 // Locate the region covering `addr`. Returns 1 and writes *out_index if found.
@@ -198,6 +199,10 @@ struct MmSpace {
     const MmHost *host;
     void *context;            // the host's
 };
+
+// With the MM read lock held, recognize an anonymous fixed request whose
+// valid address range is already occupied. Other requests still go to mm_map.
+int mm_mmap_noreplace_collision(const MmSpace *space, const uint64_t args[6]);
 
 // mmap(2) with Linux's x86-64 argument order. `source` is the file for a mapping without
 // MAP_ANONYMOUS (NULL: -LINUX_EBADF); it is ignored for anonymous ones. Returns the address or a

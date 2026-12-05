@@ -579,6 +579,10 @@ cc -O2 -nostdlib -static -no-pie -Wl,-z,max-page-size=16384 \
 
 ## Rosetta 的 Wine WoW64 回归
 
+`memory.mmap-noreplace` 验证匿名固定地址映射冲突返回 `EEXIST` 并保留原数据，
+参数错误仍返回 `EINVAL`，空出的地址可以重新映射。Linux x86-64 和 macOS Rosetta
+使用同一份用例。
+
 在干净的 Alpine x64 镜像上用 `runtime/tools/wine_alpine_x64.sh ROOTFS CACHE --wow64`
 安装 Wine 11.8 的 WoW64 包。该包包含 i386 Windows DLL 和 x86-64 Unix 组件。
 
