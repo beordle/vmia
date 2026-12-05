@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -155,11 +156,20 @@ int rootfs_reopen_memfd(int channel, int source, int flags) {
     return file;
 }
 
+int rootfs_checkpoint_desktop_stream(int channel, int snapshot, uint64_t id, int connection, int *imported) {
+    char object[17];
+    snprintf(object, sizeof(object), "%016" PRIx64, id);
+    RootfsReply reply;
+    enum RootfsQuery query = connection >= 0 ? ROOTFS_CHECKPOINT_DESKTOP_STREAM_HOLD : ROOTFS_CHECKPOINT_DESKTOP_STREAM_IMPORT;
+    return request(channel, query, ROOTFS_ROOT, object, (RootfsHandle){snapshot, -1}, "", 0, 0,
+                   connection, NULL, &reply, imported);
+}
+
 static int received_query(const Rootfs *fs, const RootfsMessage *message, size_t bytes, const int *fds,
                           size_t count, LocalNamespace *local, RootfsReply *response, int *file) {
     const RootfsPacket *packet = &message->header;
     unsigned query = packet->query;
-    if (query > ROOTFS_MEMFD_REOPEN) return EINVAL;
+    if (query > ROOTFS_CHECKPOINT_DESKTOP_STREAM_IMPORT) return EINVAL;
     size_t first = packet->lengths[0], second = packet->lengths[1];
     if (!first || first > ROOTFS_PATH_MAX || !second || second > ROOTFS_PATH_MAX) return EINVAL;
     size_t total = first + second;
@@ -175,6 +185,16 @@ static int received_query(const Rootfs *fs, const RootfsMessage *message, size_t
     }
     if (payload[first - 1] || payload[first + second - 1] || memchr(payload, 0, first - 1) ||
         memchr(payload + first, 0, second - 1)) return EINVAL;
+    if (query == ROOTFS_CHECKPOINT_DESKTOP_STREAM_HOLD || query == ROOTFS_CHECKPOINT_DESKTOP_STREAM_IMPORT) {
+        int holding = query == ROOTFS_CHECKPOINT_DESKTOP_STREAM_HOLD;
+        uint64_t id;
+        int parsed = 0;
+        if (!local || count != (size_t)(2 + holding) || first != 17 || second != 1 ||
+            packet->mount[0] != -1 || packet->mount[1] != -1 || packet->flags || packet->mode ||
+            sscanf(payload, "%16" SCNx64 "%n", &id, &parsed) != 1 || parsed != 16 || !id) return EINVAL;
+        return holding ? local_checkpoint_hold_stream(local, fds[1], id, fds[2]) :
+                         local_checkpoint_import_stream(local, fds[1], id, file);
+    }
     if (query == ROOTFS_MEMFD_CREATE || query == ROOTFS_MEMFD_REOPEN) {
         int reopen = query == ROOTFS_MEMFD_REOPEN;
         if (count != (size_t)(1 + reopen) || first != 1 || second != 1 ||

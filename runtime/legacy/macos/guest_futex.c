@@ -1,4 +1,5 @@
 #include "guest_futex.h"
+#include "session.h"
 #include "../perf/darwin/perf.h"
 #include "guest_code.h"
 #include "../core/futex.h"
@@ -57,6 +58,7 @@ int64_t darwin_futex_tid(const GuestMemory *memory, pthread_mutex_t *lock, const
         .lock_after_sleep    = lock ? lock_process_lock : NULL,
         .ctx                 = lock,
     };
+    if (darwin_session) return darwin_session_futex_io(memory, args, &hooks);
     return kernel_futex_op_tid(&darwin_futex_table, memory, args, &hooks, tid);
 }
 

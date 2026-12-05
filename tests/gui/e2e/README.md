@@ -102,6 +102,34 @@ python3 tests/gui/e2e/qt_quick_recovery.py VMIA.app work/qt-recovery-results --c
 ```
 
 
+### Wayland connection across a checkpoint
+
+Build the protocol fixture in an ARM64 Alpine build environment, then use the signed macOS app:
+
+```sh
+cc -O2 -Wall -Wextra -Werror -static -no-pie -Wl,-z,max-page-size=16384 \
+  tests/gui/e2e/wayland_checkpoint.c -o wayland-checkpoint
+python3 tests/gui/e2e/wayland_checkpoint.py VMIA.app wayland-checkpoint work/wayland-checkpoint
+python3 tests/gui/e2e/wayland_checkpoint.py VMIA.app wayland-checkpoint work/wayland-discard --discarded-snapshots 35
+```
+
+The desktop instance stays up across the worker replacement. The fixture verifies that the new worker receives the queued Wayland callback exactly once and completes a fresh round trip over the same connection. It also checks an event counter whose aliases share a pending 64-bit value but keep separate close-on-exec flags. A saved Wayland connection can be restored once against its original instance broker.
+
+The discard test keeps one restorable image while repeatedly unlinking other images. The original broker must free the discarded connections and still restore the kept image.
+
+### Qt Quick checkpoint and GPU reattachment
+
+Use the same signed bundle with the direct IOSurface Mesa driver and the Qt recovery plugin:
+
+```sh
+python3 tests/gui/e2e/qt_quick_checkpoint.py VMIA.app work/qt-checkpoint --trials 3
+python3 tests/gui/e2e/qt_quick_checkpoint.py VMIA.app work/qt-checkpoint-cold --trials 5 --cold-cache
+```
+
+The driver runs the same Qt Quick recovery scene, detaches the GPU, and checkpoints the workload through the live instance broker. After the old worker exits, the driver restores a new worker and probes the native window with F8 every 50 ms until QML replies while the GPU is absent. It measures from the new worker's start and checks that the reply contains the saved QML state. Next it attaches a fresh renderer and measures the first IOSurface layer submission to the same Cocoa window. Each trial saves its timing and guest logs alongside the shared host log.
+
+One broker stays online throughout the series. Each trial captures a fresh instance of the scene because a successful restore consumes its saved Wayland connection. In cold-cache mode the driver invalidates only the snapshot file with `msync` and checks that `mincore` reports zero resident pages before worker launch. The first trial also checks that the broker rejects a second restore of the exact same snapshot.
+
 ## eudev camera hotplug
 
 Build the Mac app with an Alpine ARM64 desktop rootfs containing `eudev` and `qt6-qtwayland`. Build the guest probe on Alpine ARM64 with `build-base`, `linux-headers`, `qt6-qtbase-dev` and `eudev-dev`.

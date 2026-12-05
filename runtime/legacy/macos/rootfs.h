@@ -4,6 +4,7 @@
 #define ROOTFS_PATH_MAX 4096
 
 #include <sys/stat.h>
+#include <stdint.h>
 
 enum RootfsQuery {
     ROOTFS_OPEN, ROOTFS_STAT, ROOTFS_LSTAT, ROOTFS_CWD, ROOTFS_LIST, ROOTFS_DESCRIBE,
@@ -11,6 +12,7 @@ enum RootfsQuery {
     ROOTFS_SOCKET_BIND, ROOTFS_SOCKET_CONNECT, ROOTFS_SOCKET_UNLINK, ROOTFS_SOCKET_NAME,
     ROOTFS_DEV_NULL, ROOTFS_DEV_URANDOM,
     ROOTFS_MEMFD_CREATE, ROOTFS_MEMFD_REOPEN,
+    ROOTFS_CHECKPOINT_DESKTOP_STREAM_HOLD, ROOTFS_CHECKPOINT_DESKTOP_STREAM_IMPORT,
 };
 typedef struct LocalNamespace LocalNamespace;
 typedef struct InstanceJobs InstanceJobs;
@@ -59,6 +61,7 @@ int rootfs_query(const Rootfs *fs, enum RootfsQuery query, RootfsHandle start, c
 int rootfs_request_open(int channel, const char *path);
 int rootfs_request_memfd(int channel);
 int rootfs_reopen_memfd(int channel, int source, int flags);
+int rootfs_checkpoint_desktop_stream(int channel, int snapshot, uint64_t id, int connection, int *imported);
 int rootfs_memfd(const Rootfs *fs, int source, int flags, int *file);
 int rootfs_request(int channel, enum RootfsQuery query, const char *path, RootfsReply *reply, int *file);
 int rootfs_at(int channel, enum RootfsQuery query, RootfsHandle start, const char *path,

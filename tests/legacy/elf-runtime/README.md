@@ -39,6 +39,28 @@ VMIA Linux standalone 在 ARM64 和 x86-64 的普通执行都通过。将夹具�
 
 原生 ARM64 Linux 和 macOS ARM64 shadow 固定地址 ELF 路径也通过。macOS 独立静态 PIE 路径仍在 `fork` 返回 `EBUSY`。跨 worker 的会话恢复验收见[架构整改文档](../../../runtime/legacy/ARCHITECTURE_REMEDIATION.md#9-验收与发布门槛)。
 
+### macOS 本地会话快照
+
+用上面固定地址 ARM64 ELF 的构建命令生成同一个 `session_process_tree.c` 夹具，然后运行：
+
+```sh
+python3 tests/legacy/elf-runtime/macos_session_checkpoint.py "$mac_elfrun" "$fixture_root/session-process-tree"
+```
+
+测试用 `elfrun checkpoint --session --rootfs ROOT SNAPSHOT -- ELF ...` 启动，通过宿主 `SIGUSR2` 请求保存，再用 `elfrun restore --session --rootfs ROOT SNAPSHOT -- ELF` 启动新 worker。它核对旧 worker 全退出、快照里的管道读和两条 futex 等待，以及恢复后的冷页原子操作、`MAP_FIXED`、进程与线程身份和共享文件偏移。
+
+用同样的 ARM64 静态 ELF 构建命令编译 `fixtures/checkpoint_ppoll.c`。下面的用例覆盖带超时的 `ppoll` 恢复后收到输入、停机期间超时，以及发布失败后原 worker 继续等待。
+
+```sh
+python3 tests/legacy/elf-runtime/macos_checkpoint_ppoll.py "$mac_elfrun" "$fixture_root/checkpoint-ppoll"
+```
+
+SQLite 的热运行基准在同一份 macOS 快照上交替使用通用 pager 和 `--eager`。用 ARM64 Linux 编译器把 `fixtures/checkpoint_sqlite_hot.c` 与 SQLite 的 `sqlite3.c` 链接成固定地址静态 ELF，使用 16 KiB 对齐并包含 `runtime/legacy/macos` 头文件。计时前做全表扫描和同样的点查热身；输出带有计时区间内的 VMIA 快照缺页、新开放页和宿主 VM 计数。
+
+```sh
+python3 tests/legacy/elf-runtime/macos_checkpoint_sqlite_hot.py "$mac_elfrun" "$sqlite_hot_elf" --json /tmp/vmia-macos-sqlite-hot.json
+```
+
 ### Linux 本地会话快照
 
 同一夹具也可以在 Linux 运行时跑磁盘快照。测试先从 `/proc` 确认子进程主线程阻塞在管道读、两个后台线程阻塞在 futex，再向 `vmia checkpoint --session` 的宿主监督进程发送 `SIGUSR2`。保存命令成功返回后，测试确认旧 worker 和线程均已退出，并检查新 worker 仍在等待。随后释放父进程，通过另一处共享内存映射唤醒 futex，并验证错误的位掩码无法唤醒、正确的位掩码只唤醒一次。恢复后原 guest PID、TID、父进程身份和 TLS 继续有效，测试还核对共享文件偏移、FD 标志、共享内存以及快照前排队的管道消息只被读一次。

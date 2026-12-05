@@ -14,6 +14,9 @@ void darwin_fd_events_after_fork(void);
 int darwin_event_resource(GuestFdResource resource);
 int darwin_event_fds_active(void);
 int darwin_event_flags(GuestFdResource resource);
+uint64_t darwin_event_take_interrupted_poll_deadline(void);
+int darwin_event_counter_save(GuestFdResource, uint64_t *value, uint32_t *flags);
+int darwin_event_counter_restore(uint64_t value, unsigned flags, GuestFdResource *);
 int64_t darwin_event_io(GuestFdResource resource, GuestAddress address, size_t size, int writing);
 
 #endif

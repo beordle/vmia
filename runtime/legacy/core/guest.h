@@ -32,12 +32,13 @@ typedef struct {
     unsigned char *base;
 } GuestMemoryView;
 
-typedef struct {
+typedef struct GuestMemory {
     GuestRegion *regions;
     size_t region_count, region_capacity;
     GuestRegion stack;
     size_t page_size;
     const GuestMemoryView *host_view;
+    int (*prepare_access)(const struct GuestMemory *, uint64_t, size_t);
 } GuestMemory;
 
 typedef struct {
@@ -137,6 +138,11 @@ static inline void *guest_memory_data(const GuestMemory *memory, uint64_t addres
 }
 
 size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t size, unsigned required);
+static inline size_t guest_memory_access_prefix(const GuestMemory *memory, GuestAddress start, size_t size,
+                                                unsigned required) {
+    size_t prefix = guest_memory_prefix(memory, start, size, required);
+    return prefix && memory->prepare_access && memory->prepare_access(memory, start.value, prefix) ? 0 : prefix;
+}
 int guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, size_t capacity);
 int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, char **vector, size_t slots,
                              char **cursor, size_t *remaining, size_t *count);
@@ -148,6 +154,9 @@ unsigned linux_trace_mask(void);
 uint32_t guest_effective_uid(void);
 uint32_t guest_effective_gid(void);
 const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *category);
+// Finish a suspended ppoll using its remaining budget in nanoseconds.
+int64_t linux_guest_resume_ppoll(const GuestMemory *memory, const GuestHost *host,
+                                const uint64_t args[6], int64_t remaining);
 GuestSyscallResult linux_aarch64_syscall(const GuestMemory *memory, const GuestHost *host,
                                        const GuestSyscall *call);
 GuestSyscallResult linux_x86_64_syscall(const GuestMemory *memory, const GuestHost *host,

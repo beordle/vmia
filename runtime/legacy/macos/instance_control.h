@@ -9,6 +9,8 @@ enum {
     INSTANCE_STOP = 2,
     INSTANCE_OPEN_EXPORT = 3,
     INSTANCE_START_TTY = 4,
+    INSTANCE_SESSION_SAVE = 5,
+    INSTANCE_SESSION_RESTORE = 6,
 };
 
 typedef struct { uint32_t magic, operation, options; } InstanceRequest;

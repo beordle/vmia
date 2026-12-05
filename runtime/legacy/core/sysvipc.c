@@ -197,13 +197,13 @@ static void init_perm(LinuxIpcPerm *p, int32_t key, uint32_t mode, uint16_t seq)
 }
 
 static int copy_in(const GuestMemory *m, uint64_t addr, void *dst, size_t n) {
-    if (guest_memory_prefix(m, (GuestAddress){addr}, n, GUEST_READ) != n) return -LINUX_EFAULT;
+    if (guest_memory_access_prefix(m, (GuestAddress){addr}, n, GUEST_READ) != n) return -LINUX_EFAULT;
     if (n) memcpy(dst, guest_memory_data(m, addr), n);
     return 0;
 }
 
 static int copy_out(const GuestMemory *m, uint64_t addr, const void *src, size_t n) {
-    if (guest_memory_prefix(m, (GuestAddress){addr}, n, GUEST_WRITE) != n) return -LINUX_EFAULT;
+    if (guest_memory_access_prefix(m, (GuestAddress){addr}, n, GUEST_WRITE) != n) return -LINUX_EFAULT;
     if (n) memcpy(guest_memory_data(m, addr), src, n);
     return 0;
 }

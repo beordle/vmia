@@ -15,8 +15,10 @@ int fixed_native_run(GuestMemory *memory, GuestAddress sp, GuestAddress entry,
                      pthread_mutex_t *lock, int diagnostic_fd, int trace);
 int fixed_native_checkpoint_prepare(int fd, int elf, int saving);
 int fixed_native_restore(GuestMemory *memory, pthread_mutex_t *lock, int diagnostic_fd, int trace);
+int fixed_native_restore_session(GuestMemory *memory, pthread_mutex_t *lock, int diagnostic_fd, int trace);
 
 int fixed_native_active(void);
+uint64_t fixed_native_hwcap(void);
 int fixed_native_has_thread_pending(void);
 void fixed_native_reset(GuestMemory *memory);
 void fixed_native_set_pending_exec(GuestAddress sp, GuestAddress entry);

@@ -157,13 +157,13 @@ int guest_socket_fcntl(GuestFdResource resource, unsigned command, uint64_t valu
 }
 
 static int read_value(const GuestSockets *sockets, uint64_t address, void *value, size_t size) {
-    if (guest_memory_prefix(sockets->memory, (GuestAddress){address}, size, GUEST_READ) != size) return -14;
+    if (guest_memory_access_prefix(sockets->memory, (GuestAddress){address}, size, GUEST_READ) != size) return -14;
     if (size) memcpy(value, guest_memory_data(sockets->memory, address), size);
     return 0;
 }
 
 static int writable(const GuestSockets *sockets, uint64_t address, size_t size) {
-    return guest_memory_prefix(sockets->memory, (GuestAddress){address}, size, GUEST_WRITE) == size;
+    return guest_memory_access_prefix(sockets->memory, (GuestAddress){address}, size, GUEST_WRITE) == size;
 }
 
 static int read_address(const GuestSockets *sockets, uint64_t address, uint32_t length,
@@ -573,7 +573,7 @@ static int64_t datagram(const GuestSockets *sockets, SocketObject *socket, const
     size_t size = (size_t)(args[2] <= GUEST_STREAM_CHUNK ? args[2] : GUEST_STREAM_CHUNK);
     GuestAddress buffer = {args[1]};
     unsigned access = writing ? GUEST_READ : GUEST_WRITE;
-    if (guest_memory_prefix(sockets->memory, buffer, size, access) != size) return -14;
+    if (guest_memory_access_prefix(sockets->memory, buffer, size, access) != size) return -14;
 
     struct sockaddr_storage peer = {0};
     SocketLength peer_size = 0;
@@ -597,7 +597,7 @@ static int64_t datagram(const GuestSockets *sockets, SocketObject *socket, const
     int64_t result = transfer_packet(sockets, socket, staged, staging_size, &peer, &peer_size, (unsigned)flags, writing);
     if (!writing && result >= 0) {
         size_t count = (size_t)result < size ? (size_t)result : size;
-        if (guest_memory_prefix(sockets->memory, buffer, count, GUEST_WRITE) != count) result = -14;
+        if (guest_memory_access_prefix(sockets->memory, buffer, count, GUEST_WRITE) != count) result = -14;
         if (result >= 0 && args[4]) {
             int error = write_address(sockets, args[4], args[5], capacity, &peer, NULL);
             if (error) result = error;
@@ -647,7 +647,7 @@ static int64_t datagram_message(const GuestSockets *sockets, SocketObject *socke
             vector->length = GUEST_STREAM_CHUNK - size;
         }
         size_t length = (size_t)vector->length;
-        if (guest_memory_prefix(sockets->memory, vector->base, length, writing ? GUEST_READ : GUEST_WRITE) != length)
+        if (guest_memory_access_prefix(sockets->memory, vector->base, length, writing ? GUEST_READ : GUEST_WRITE) != length)
             return -14;
         size += length;
         if (!writing && size == GUEST_STREAM_CHUNK) break;
@@ -727,7 +727,7 @@ static int64_t stream_message(const GuestSockets *sockets, GuestFdResource resou
     for (size_t index = 0; index < count && remaining; ++index) {
         size_t length = vectors[index].length < remaining ? (size_t)vectors[index].length : remaining;
         unsigned perms = writing ? GUEST_READ : GUEST_WRITE;
-        if (guest_memory_prefix(sockets->memory, vectors[index].base, length, perms) != length)
+        if (guest_memory_access_prefix(sockets->memory, vectors[index].base, length, perms) != length)
             return -LINUX_EFAULT;
         remaining -= length;
     }
@@ -1046,12 +1046,12 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
         if (writing && args[4]) {
             uint32_t length = (uint32_t)args[5];
             if (length > sizeof(struct sockaddr_storage)) return -22;
-            if (guest_memory_prefix(sockets->memory, (GuestAddress){args[4]}, length, GUEST_READ) != length)
+            if (guest_memory_access_prefix(sockets->memory, (GuestAddress){args[4]}, length, GUEST_READ) != length)
                 return -14;
         }
         GuestAddress buffer = {args[1]};
         size_t size = args[2] > GUEST_STREAM_CHUNK ? GUEST_STREAM_CHUNK : args[2];
-        if (guest_memory_prefix(sockets->memory, buffer, size, writing ? GUEST_READ : GUEST_WRITE) != size) return -14;
+        if (guest_memory_access_prefix(sockets->memory, buffer, size, writing ? GUEST_READ : GUEST_WRITE) != size) return -14;
         int64_t result = transfer_guest(sockets, resource, buffer, size, writing, (unsigned)flags);
         if (!writing && args[4] && result >= 0) {
             error = output_capacity(sockets, args[5], 0, &capacity);
@@ -1091,7 +1091,7 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
         if (!ops->sendto) return -LINUX_EOPNOTSUPP;
         size_t len = (size_t)args[2];
         if (len > GUEST_STREAM_CHUNK) return -LINUX_EMSGSIZE;
-        if (guest_memory_prefix(sockets->memory, (GuestAddress){args[1]}, len, GUEST_READ) != len)
+        if (guest_memory_access_prefix(sockets->memory, (GuestAddress){args[1]}, len, GUEST_READ) != len)
             return -LINUX_EFAULT;
         unsigned char addr[128];
         uint32_t alen = (uint32_t)args[5];
@@ -1106,7 +1106,7 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
     case GUEST_RECVFROM: {
         if (!ops->recvfrom) return -LINUX_EOPNOTSUPP;
         size_t len = (size_t)(args[2] > GUEST_STREAM_CHUNK ? GUEST_STREAM_CHUNK : args[2]);
-        if (guest_memory_prefix(sockets->memory, (GuestAddress){args[1]}, len, GUEST_WRITE) != len)
+        if (guest_memory_access_prefix(sockets->memory, (GuestAddress){args[1]}, len, GUEST_WRITE) != len)
             return -LINUX_EFAULT;
         uint32_t cap = 0;
         if (args[4]) {
@@ -1141,7 +1141,7 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
         size_t total = 0;
         for (size_t i = 0; i < msg.vector_count; ++i) {
             if (vecs[i].length > GUEST_STREAM_CHUNK - total) vecs[i].length = GUEST_STREAM_CHUNK - total;
-            if (guest_memory_prefix(sockets->memory, vecs[i].base, (size_t)vecs[i].length,
+            if (guest_memory_access_prefix(sockets->memory, vecs[i].base, (size_t)vecs[i].length,
                                     writing ? GUEST_READ : GUEST_WRITE) != (size_t)vecs[i].length)
                 return -LINUX_EFAULT;
             total += (size_t)vecs[i].length;

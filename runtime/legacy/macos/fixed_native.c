@@ -1,5 +1,7 @@
 #include "fixed_native.h"
 #include "checkpoint.h"
+#include "session.h"
+#include "syscall_entry.h"
 #include "../core/checkpoint_abi.h"
 #include "../core/mm.h"
 #include "../perf/darwin/perf.h"
@@ -9,6 +11,7 @@
 #include "../core/signal.h"
 #include "../core/vdso.h"
 #include "darwin_guest.h"
+#include "fd_events.h"
 #include "guest_futex.h"
 #include "jit_publish.h"
 #include "process.h"
@@ -68,6 +71,10 @@ typedef struct DarwinThread {
     uint64_t robust_list_head;
     uint64_t set_tid;
     uint64_t clear_tid;
+    uint64_t pager_fault_pc, pager_fault_address;
+    unsigned session_slot;
+    int session_restoring;
+    DarwinSessionWait session_wait;
     uint64_t start_pc;
     unsigned tid;
     struct DarwinThread *next_thread;
@@ -127,6 +134,7 @@ static struct {
 static _Thread_local DarwinThread *current_thread;
 static _Thread_local size_t host_scopes, blocked_scopes;
 static int checkpoint_fd = -1;
+static int checkpoint_pager_stats_enabled;
 static DarwinCheckpointIdentity checkpoint_identity;
 
 int fixed_native_checkpoint_prepare(int fd, int elf, int saving) {
@@ -569,7 +577,7 @@ static int handle_write_watch_fault(uint64_t guest_addr) {
     uint64_t guest_page = guest_addr & ~(uint64_t)(FN_PAGE_SIZE - 1);
     for (size_t i = 0; i < engine.watch_count; ++i) {
         if (engine.watches[i].page != guest_page) continue;
-        if (guest_memory_prefix(engine.memory, (GuestAddress){guest_addr}, 1, GUEST_WRITE) != 1)
+        if (guest_memory_access_prefix(engine.memory, (GuestAddress){guest_addr}, 1, GUEST_WRITE) != 1)
             return 0;
         if (!engine.watches[i].protected) return 1;
         if (release_watch(&engine.watches[i])) return 0;
@@ -592,7 +600,7 @@ static int page_is_immutable(const GuestMemory *memory, uint64_t guest_page) {
 static AArch64ShadowPage *translate_page_locked(uint64_t guest_page) {
     const uint32_t *source = guest_memory_data(engine.memory, guest_page);
     int immutable = page_is_immutable(engine.memory, guest_page);
-    int writable = guest_memory_prefix(engine.memory, (GuestAddress){guest_page}, FN_PAGE_SIZE, GUEST_WRITE) == FN_PAGE_SIZE;
+    int writable = guest_memory_access_prefix(engine.memory, (GuestAddress){guest_page}, FN_PAGE_SIZE, GUEST_WRITE) == FN_PAGE_SIZE;
     if (writable) arm_watch(guest_page);
 
     size_t bucket = page_bucket_index(guest_page);
@@ -658,7 +666,7 @@ static AArch64ShadowPage *translate_page_locked(uint64_t guest_page) {
 static uintptr_t enter_guest_pc_locked(AArch64ThreadState *state, uint64_t guest_pc) {
     if (guest_pc & 3) return 0;
     uint64_t guest_page = guest_pc & ~(uint64_t)(FN_PAGE_SIZE - 1);
-    if (guest_memory_prefix(engine.memory, (GuestAddress){guest_page}, FN_PAGE_SIZE, GUEST_EXEC) != FN_PAGE_SIZE)
+    if (guest_memory_access_prefix(engine.memory, (GuestAddress){guest_page}, FN_PAGE_SIZE, GUEST_EXEC) != FN_PAGE_SIZE)
         return 0;
     size_t idx = table_index(guest_page);
     AArch64ShadowPage *page = atomic_load_explicit(&shadow_table[idx], memory_order_acquire);
@@ -783,7 +791,7 @@ static int64_t fn_affinity(const GuestMemory *memory, const uint64_t args[6]) {
     if (sysctlbyname("hw.ncpu", &ncpu, &ncpu_sz, NULL, 0) || ncpu < 1) ncpu = 1;
     uint64_t mask = (ncpu >= 64) ? ~UINT64_C(0) : ((UINT64_C(1) << ncpu) - 1u);
     if (args[1] < sizeof(mask)) return -22;
-    if (guest_memory_prefix(memory, (GuestAddress){args[2]}, sizeof(mask), GUEST_WRITE) != sizeof(mask))
+    if (guest_memory_access_prefix(memory, (GuestAddress){args[2]}, sizeof(mask), GUEST_WRITE) != sizeof(mask))
         return -14;
     memcpy(guest_memory_data(memory, args[2]), &mask, sizeof(mask));
     return sizeof(mask);
@@ -799,7 +807,7 @@ static int64_t fn_sysinfo(const GuestMemory *memory, uint64_t address) {
     } info = {.uptime = (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000000,
               .processes = 1, .unit = 1};
     _Static_assert(sizeof(info) == 112, "Linux AArch64 sysinfo layout");
-    if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(info), GUEST_WRITE) != sizeof(info))
+    if (guest_memory_access_prefix(memory, (GuestAddress){address}, sizeof(info), GUEST_WRITE) != sizeof(info))
         return -14;
     size_t size = sizeof(info.total);
     if (sysctlbyname("hw.memsize", &info.total, &size, NULL, 0)) return -darwin_linux_errno(errno);
@@ -809,7 +817,7 @@ static int64_t fn_sysinfo(const GuestMemory *memory, uint64_t address) {
 
 static int writable_tid(const GuestMemory *memory, uint64_t address) {
     return !(address & 3) &&
-           guest_memory_prefix(memory, (GuestAddress){address}, sizeof(uint32_t), GUEST_WRITE) == sizeof(uint32_t);
+           guest_memory_access_prefix(memory, (GuestAddress){address}, sizeof(uint32_t), GUEST_WRITE) == sizeof(uint32_t);
 }
 
 static void publish_tid(const GuestMemory *memory, uint64_t address, uint32_t tid) {
@@ -860,9 +868,34 @@ static DarwinThread *find_thread_by_tid_locked(unsigned tid) {
     return NULL;
 }
 
+static int64_t resume_timed_poll(const AArch64ThreadState *arch, uint64_t deadline) {
+    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    uint64_t remaining = deadline > now ? deadline - now : 0;
+    int64_t timeout = remaining > INT64_MAX ? INT64_MAX : (int64_t)remaining;
+    uint64_t args[6];
+    memcpy(args, arch->saved_x, sizeof(args));
+    fixed_native_host_enter();
+    int64_t result = linux_guest_resume_ppoll(engine.memory, &darwin_guest_host, args, timeout);
+    fixed_native_host_leave();
+    return result;
+}
+
+static int enter_restored_wait(DarwinThread *st) {
+    int error = darwin_session_restore_ready(engine.memory, &st->session_wait);
+    perf_process_unlock(engine.lock);
+    if (!error) error = darwin_session_restore_barrier();
+    perf_process_lock(engine.lock);
+    if (!error && st->session_wait.kind == DARWIN_WAIT_TIMED_POLL)
+        st->arch.saved_x[0] = resume_timed_poll(&st->arch, st->session_wait.deadline);
+    else if (!error && st->session_wait.kind)
+        st->arch.saved_x[0] = darwin_session_resume_wait(engine.memory, &st->session_wait, darwin_guest_session_hooks());
+    return error;
+}
+
 static void *fn_thread_start(void *opaque) {
     DarwinThread *st = opaque;
     current_thread = st;
+    darwin_session_thread_slot = st->session_slot;
     perf_worker_thread(st->tid);
     st->host_thread = pthread_self();
     darwin_guest_inherit_signal_mask(st->signal_mask);
@@ -871,6 +904,7 @@ static void *fn_thread_start(void *opaque) {
     perf_process_lock(engine.lock);
     if (st->set_tid && writable_tid(engine.memory, st->set_tid))
         publish_tid(engine.memory, st->set_tid, st->tid);
+    if (st->session_restoring && enter_restored_wait(st)) _exit(125);
     uintptr_t shadow = enter_guest_pc_locked(&st->arch, st->start_pc);
     perf_process_unlock(engine.lock);
     if (!shadow) _exit(139);
@@ -889,7 +923,7 @@ static int64_t fn_clone_thread(DarwinThread *parent, uint64_t next_pc, const uin
         return -38;
     const GuestMemory *memory = engine.memory;
     if (args[1] < 16 || (args[1] & 15) ||
-        guest_memory_prefix(memory, (GuestAddress){args[1] - 16}, 16, GUEST_WRITE) != 16 ||
+        guest_memory_access_prefix(memory, (GuestAddress){args[1] - 16}, 16, GUEST_WRITE) != 16 ||
         ((flags & PARENT_SETTID) && !writable_tid(memory, args[2])) ||
         ((flags & (CHILD_SETTID | CHILD_CLEARTID)) && !writable_tid(memory, args[4])))
         return -14;
@@ -909,11 +943,20 @@ static int64_t fn_clone_thread(DarwinThread *parent, uint64_t next_pc, const uin
     child->set_tid = (flags & CHILD_SETTID) ? args[4] : 0;
     child->clear_tid = (flags & CHILD_CLEARTID) ? args[4] : 0;
     child->start_pc = next_pc;
-    child->tid = ++engine.next_tid;
+    if (darwin_session) {
+        int result = darwin_session_add_thread(&child->session_slot, &child->tid);
+        if (result) {
+            munmap(child->dispatch_stack, FN_DISPATCH_STACK_SIZE);
+            munmap(child->signal_stack, FN_SIGNAL_STACK_SIZE);
+            free(child);
+            return result;
+        }
+    } else child->tid = ++engine.next_tid;
 
     pthread_t thread;
     int err = pthread_create(&thread, NULL, fn_thread_start, child);
     if (err) {
+        if (darwin_session) darwin_session_exit_thread(child->session_slot);
         munmap(child->dispatch_stack, FN_DISPATCH_STACK_SIZE);
         munmap(child->signal_stack, FN_SIGNAL_STACK_SIZE);
         free(child);
@@ -1102,9 +1145,32 @@ static void fn_deliver_signal(DarwinThread *state, uint64_t *next_pc,
     }
 }
 
+static void session_safepoint(DarwinThread *st, uint64_t pc, const DarwinSessionWait *wait) {
+    if (!darwin_session_freezing()) return;
+    for (DarwinThread *other = engine.thread_list; other; other = other->next_thread) {
+        if (other == st || atomic_exchange_explicit(&other->async_kick, 1, memory_order_acq_rel)) continue;
+        (void)pthread_kill(other->host_thread, SIGURG);
+    }
+    DarwinCheckpointState state = {.vdso = engine.vdso.value};
+    if (!st->session_slot) {
+        int error = darwin_guest_checkpoint_state(&state);
+        if (error) {
+            dprintf(engine.diagnostic_fd, "elfrun: checkpoint guest state: %s\n", strerror(error));
+            darwin_session_fail(error);
+            return;
+        }
+    }
+    DarwinSessionThread record = {.tid = st->tid, .signal_mask = st->signal_mask,
+        .clear_tid = st->clear_tid, .robust_list = st->robust_list_head,
+        .wait = wait ? *wait : darwin_session_wait_record()};
+    export_registers(&record.registers, &st->arch, pc);
+    darwin_session_park(&record, engine.memory, &state, darwin_guest_session_files(), darwin_guest_session_hooks());
+}
+
 uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *arch_state, uint64_t guest_pc) {
     DarwinThread *state = (DarwinThread *)arch_state;
     perf_process_lock(engine.lock);
+    session_safepoint(state, guest_pc, NULL);
     fn_deliver_signal(state, &guest_pc, 0, 0);
     uintptr_t shadow = enter_guest_pc_locked(arch_state, guest_pc);
     perf_process_unlock(engine.lock);
@@ -1117,13 +1183,13 @@ static int64_t fn_sigaltstack_locked(DarwinThread *state, uint64_t ss_addr, uint
     if (old_addr) {
         LinuxStackT old = state->altstack;
         if (on_stack) old.ss_flags |= LINUX_SS_ONSTACK;
-        if (guest_memory_prefix(engine.memory, (GuestAddress){old_addr}, sizeof(old), GUEST_WRITE) != sizeof(old))
+        if (guest_memory_access_prefix(engine.memory, (GuestAddress){old_addr}, sizeof(old), GUEST_WRITE) != sizeof(old))
             return -LINUX_EFAULT;
         memcpy(guest_memory_data(engine.memory, old_addr), &old, sizeof(old));
     }
     if (ss_addr) {
         LinuxStackT next;
-        if (guest_memory_prefix(engine.memory, (GuestAddress){ss_addr}, sizeof(next), GUEST_READ) != sizeof(next))
+        if (guest_memory_access_prefix(engine.memory, (GuestAddress){ss_addr}, sizeof(next), GUEST_READ) != sizeof(next))
             return -LINUX_EFAULT;
         memcpy(&next, guest_memory_data(engine.memory, ss_addr), sizeof(next));
         if (next.ss_flags & ~(LINUX_SS_DISABLE | LINUX_SS_ONSTACK)) return -LINUX_EINVAL;
@@ -1201,7 +1267,7 @@ static int64_t fn_rt_sigqueueinfo_locked(DarwinThread *state, int is_tg,
     if (sig < 0 || sig > 64) return -LINUX_EINVAL;
     if (tgid <= 0 || (is_tg && tid <= 0)) return -LINUX_EINVAL;
     unsigned char raw[128];
-    if (guest_memory_prefix(engine.memory, (GuestAddress){uinfo_addr}, sizeof(raw), GUEST_READ) != sizeof(raw))
+    if (guest_memory_access_prefix(engine.memory, (GuestAddress){uinfo_addr}, sizeof(raw), GUEST_READ) != sizeof(raw))
         return -LINUX_EFAULT;
     memcpy(raw, guest_memory_data(engine.memory, uinfo_addr), sizeof(raw));
     int32_t si_code = 0, si_pid = 0;
@@ -1251,7 +1317,7 @@ static int64_t fn_rt_sigqueueinfo_locked(DarwinThread *state, int is_tg,
 static int64_t fn_sigtimedwait_locked(DarwinThread *state, const uint64_t args[6]) {
     if (args[3] != sizeof(uint64_t)) return -LINUX_EINVAL;
     uint64_t wanted = 0;
-    if (guest_memory_prefix(engine.memory, (GuestAddress){args[0]}, sizeof(wanted), GUEST_READ) != sizeof(wanted))
+    if (guest_memory_access_prefix(engine.memory, (GuestAddress){args[0]}, sizeof(wanted), GUEST_READ) != sizeof(wanted))
         return -LINUX_EFAULT;
     memcpy(&wanted, guest_memory_data(engine.memory, args[0]), sizeof(wanted));
     wanted &= ~((UINT64_C(1) << 8) | (UINT64_C(1) << 18));
@@ -1260,7 +1326,7 @@ static int64_t fn_sigtimedwait_locked(DarwinThread *state, const uint64_t args[6
     struct timespec abs_dl = {0, 0};
     if (has_timeout) {
         int64_t ts[2];
-        if (guest_memory_prefix(engine.memory, (GuestAddress){args[2]}, sizeof(ts), GUEST_READ) != sizeof(ts))
+        if (guest_memory_access_prefix(engine.memory, (GuestAddress){args[2]}, sizeof(ts), GUEST_READ) != sizeof(ts))
             return -LINUX_EFAULT;
         if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000) return -LINUX_EINVAL;
         clock_gettime(CLOCK_REALTIME, &abs_dl);
@@ -1291,7 +1357,7 @@ static int64_t fn_sigtimedwait_locked(DarwinThread *state, const uint64_t args[6
                 si.code = info.ssi_code;
                 si.pid = (int32_t)info.ssi_pid;
                 si.uid = info.ssi_uid;
-                if (guest_memory_prefix(engine.memory, (GuestAddress){args[1]}, sizeof(si), GUEST_WRITE) != sizeof(si))
+                if (guest_memory_access_prefix(engine.memory, (GuestAddress){args[1]}, sizeof(si), GUEST_WRITE) != sizeof(si))
                     return -LINUX_EFAULT;
                 memcpy(guest_memory_data(engine.memory, args[1]), &si, sizeof(si));
             }
@@ -1324,7 +1390,7 @@ static int64_t fn_sigtimedwait_locked(DarwinThread *state, const uint64_t args[6
 static int64_t fn_sigsuspend_locked(DarwinThread *state, const uint64_t args[6]) {
     if (args[1] != sizeof(uint64_t)) return -LINUX_EINVAL;
     uint64_t temp_mask = 0;
-    if (guest_memory_prefix(engine.memory, (GuestAddress){args[0]}, sizeof(temp_mask), GUEST_READ) != sizeof(temp_mask))
+    if (guest_memory_access_prefix(engine.memory, (GuestAddress){args[0]}, sizeof(temp_mask), GUEST_READ) != sizeof(temp_mask))
         return -LINUX_EFAULT;
     memcpy(&temp_mask, guest_memory_data(engine.memory, args[0]), sizeof(temp_mask));
     state->saved_sigmask = darwin_guest_signal_mask();
@@ -1419,6 +1485,19 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
 
     GuestSyscallResult result = {0};
     switch (call.number) {
+    case VMIA_DARWIN_PAGER_STATS_SYSCALL: {
+        DarwinPagerStats stats;
+        GuestAddress out = {call.args[0]};
+        if (!checkpoint_pager_stats_enabled) result.value = -LINUX_ENOSYS;
+        else if (guest_memory_access_prefix(engine.memory, out, sizeof(stats), GUEST_WRITE) != sizeof(stats))
+            result.value = -LINUX_EFAULT;
+        else {
+            int error = darwin_checkpoint_pager_stats(&stats);
+            if (error) result.value = -darwin_linux_errno(error);
+            else memcpy(guest_memory_data(engine.memory, out.value), &stats, sizeof(stats));
+        }
+        break;
+    }
     case 73: // ppoll (check pending signals before blocking pause()/ppoll(0,0,0,0))
         if (call.args[1] == 0 && !call.args[2] && fn_has_deliverable_signal_locked(state)) {
             result.value = -LINUX_EINTR;
@@ -1449,8 +1528,8 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         DarwinThread *t = (pid == 0) ? state : (pid > 0 ? find_thread_by_tid_locked((unsigned)pid) : NULL);
         if (!t) { result.value = -LINUX_ESRCH; break; }
         uint64_t head = t->robust_list_head, len = 24;
-        if (guest_memory_prefix(engine.memory, (GuestAddress){call.args[1]}, 8, GUEST_WRITE) != 8 ||
-            guest_memory_prefix(engine.memory, (GuestAddress){call.args[2]}, 8, GUEST_WRITE) != 8) {
+        if (guest_memory_access_prefix(engine.memory, (GuestAddress){call.args[1]}, 8, GUEST_WRITE) != 8 ||
+            guest_memory_access_prefix(engine.memory, (GuestAddress){call.args[2]}, 8, GUEST_WRITE) != 8) {
             result.value = -LINUX_EFAULT;
             break;
         }
@@ -1488,7 +1567,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         if (call.args[1] != sizeof(uint64_t)) { result.value = -LINUX_EINVAL; break; }
         uint64_t pend = (atomic_load_explicit(&state->thread_pending, memory_order_acquire) |
                          darwin_guest_pending_signals()) & state->signal_mask;
-        if (guest_memory_prefix(engine.memory, (GuestAddress){call.args[0]}, sizeof(pend), GUEST_WRITE) != sizeof(pend)) {
+        if (guest_memory_access_prefix(engine.memory, (GuestAddress){call.args[0]}, sizeof(pend), GUEST_WRITE) != sizeof(pend)) {
             result.value = -LINUX_EFAULT;
             break;
         }
@@ -1526,6 +1605,10 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         int is_fork_like = (call.args[0] == 17 && !call.args[1]) ||
                            (call.args[0] == 0x4111 || call.args[0] == 0x4011); // musl posix_spawn vfork-clone
         if (is_fork_like) {
+            if (darwin_session && (!darwin_session_saving() || engine.threads != 1)) {
+                result.value = -LINUX_ENOTSUP;
+                break;
+            }
             result = linux_aarch64_syscall(engine.memory, &darwin_guest_host, &call);
             if (result.value == 0) {
                 // Child process after fork(): macOS does not preserve MAP_JIT across fork(),
@@ -1552,7 +1635,9 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
                 atomic_store_explicit(&state->thread_pending, 0, memory_order_release);
                 state->rt_count = 0;
                 atomic_store_explicit(&state->async_kick, 0, memory_order_release);
-                state->tid = engine.next_tid = (unsigned)getpid();
+                state->tid = engine.next_tid = darwin_session_pid();
+                state->session_slot = 0;
+                syscall_entry_set_pid(state->tid);
                 state->clear_tid = 0;
                 state->robust_list_head = 0;
                 if (call.args[1]) arch_state->saved_sp = call.args[1];
@@ -1612,8 +1697,12 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
             darwin_futex_exit_robust_list(engine.memory, state->robust_list_head, state->tid);
         if (state->clear_tid && writable_tid(engine.memory, state->clear_tid)) {
             publish_tid(engine.memory, state->clear_tid, 0);
-            darwin_futex_wake(state->clear_tid, 1, 0, UINT32_MAX);
+            if (darwin_session) {
+                uint64_t args[6] = {state->clear_tid, 1, 1};
+                darwin_session_futex_io(engine.memory, args, darwin_guest_session_hooks());
+            } else darwin_futex_wake(state->clear_tid, 1, 0, UINT32_MAX);
         }
+        if (darwin_session) darwin_session_exit_thread(state->session_slot);
         unregister_thread_locked(state);
         if (--engine.threads == 0) {
             perf_worker_flush();
@@ -1636,7 +1725,28 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
             break;
         }
     }
-    arch_state->saved_x[0] = (uint64_t)result.value;
+    if (result.value == DARWIN_SESSION_FROZEN) {
+        do {
+            DarwinSessionWait wait = darwin_session_wait_record();
+            session_safepoint(state, next_pc, NULL);
+            result.value = darwin_session_resume_wait(engine.memory, &wait, darwin_guest_session_hooks());
+        } while (result.value == DARWIN_SESSION_FROZEN);
+    }
+    uint64_t poll_deadline = call.number == 73 && result.value == -LINUX_EINTR && darwin_session_saving() ?
+                             darwin_event_take_interrupted_poll_deadline() : 0;
+    int rewind_poll = call.number == 73 && !call.args[2] && result.value == -LINUX_EINTR &&
+                      darwin_session_freezing() && !fn_has_deliverable_signal_locked(state);
+    if (call.args[2] && poll_deadline && result.value == -LINUX_EINTR && !fn_has_deliverable_signal_locked(state)) {
+        DarwinSessionWait wait = {.kind = DARWIN_WAIT_TIMED_POLL, .deadline = poll_deadline};
+        session_safepoint(state, next_pc, &wait);
+        result.value = resume_timed_poll(arch_state, poll_deadline);
+    }
+    if (rewind_poll) {
+        // Poll observes readiness without consuming it. Re-enter the original
+        // syscall after the checkpoint interruption with its guest arguments.
+        next_pc -= 4;
+    } else arch_state->saved_x[0] = (uint64_t)result.value;
+    session_safepoint(state, next_pc, NULL);
     fn_deliver_signal(state, &next_pc, can_restart, call.args[0]);
     uintptr_t shadow = enter_guest_pc_locked(arch_state, next_pc);
     perf_process_unlock(engine.lock);
@@ -1689,6 +1799,7 @@ static void fn_host_signal_handler(int sig, siginfo_t *info, void *context) {
     uintptr_t pc = __darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss);
     int is_kick = (sig == SIGURG && current_thread &&
                    atomic_exchange_explicit(&current_thread->async_kick, 0, memory_order_acq_rel));
+    if (darwin_session_saving() && sig == SIGUSR2) is_kick = 1;
     if (!is_kick) {
         int lsig = darwin_darwin_to_linux_sig(sig);
         if (lsig >= 1 && lsig <= 64)
@@ -1716,6 +1827,23 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
     unsigned esr = uc->uc_mcontext->__es.__esr;
     unsigned ec = esr >> 26;
     uint64_t guest_addr = host_to_guest_fault_addr(raw_addr);
+    uint64_t guest_pc = pc;
+    int in_shadow = find_shadow_guest_pc(pc, &guest_pc);
+
+    unsigned fault_class = esr & 0x3c;
+    if (current_thread && in_shadow && engine.memory->prepare_access &&
+        (sig == SIGSEGV || sig == SIGBUS) && ec == 0x24 && (fault_class == 0x04 || fault_class == 0x0c)) {
+        unsigned access = esr & 0x40 ? GUEST_WRITE : GUEST_READ;
+        int retry = current_thread->pager_fault_pc != pc || current_thread->pager_fault_address != guest_addr;
+        pthread_mutex_lock(engine.lock);
+        int result = darwin_checkpoint_fault(guest_addr, access, retry);
+        pthread_mutex_unlock(engine.lock);
+        if (result > 0) {
+            current_thread->pager_fault_pc = pc;
+            current_thread->pager_fault_address = guest_addr;
+            return;
+        }
+    }
 
     if ((sig == SIGSEGV || sig == SIGBUS) && ec == 0x24 && (esr & 0x40) && (esr & 0x3c) == 0x0c) {
         pthread_mutex_lock(engine.lock);
@@ -1724,8 +1852,6 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
         if (handled) return;
     }
 
-    uint64_t guest_pc = pc;
-    int in_shadow = find_shadow_guest_pc(pc, &guest_pc);
     int linux_sig = darwin_darwin_to_linux_sig(sig);
     if (sig == SIGBUS && (ec == 0x24 || ec == 0x20) && (esr & 0x3fu) != 0x21u &&
         engine.memory && engine.memory->regions) {
@@ -1760,13 +1886,28 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
     fn_terminate_by_signal(linux_sig);
 }
 
+static void apply_session_thread(DarwinThread *st, const DarwinSessionThread *record, unsigned slot) {
+    import_registers(&st->arch, &record->registers);
+    st->start_pc = record->registers.pc;
+    st->tid = record->tid;
+    st->signal_mask = record->signal_mask;
+    st->clear_tid = record->clear_tid;
+    st->robust_list_head = record->robust_list;
+    st->session_slot = slot;
+    st->session_wait = record->wait;
+    st->session_restoring = 1;
+}
+
 static int run(GuestMemory *memory, GuestAddress sp, GuestAddress entry, pthread_mutex_t *lock,
-               int diagnostic_fd, int trace, const DarwinCheckpointState *restored) {
+               int diagnostic_fd, int trace, const DarwinCheckpointState *restored,
+               const DarwinSessionThread *session_threads, unsigned session_count) {
     engine.memory = memory;
     engine.lock = lock;
     engine.diagnostic_fd = diagnostic_fd;
+    checkpoint_pager_stats_enabled = session_count && getenv(WORKER_SESSION_PAGER_STATS_ENV) != NULL;
     engine.trace = trace;
-    engine.next_tid = (unsigned)getpid();
+    engine.next_tid = darwin_session_pid();
+    syscall_entry_set_pid(engine.next_tid);
     engine.threads = 1;
     engine.active = 1;
     const char *watch_env = getenv("ELFRUN_CODE_WRITE_WATCH");
@@ -1812,6 +1953,31 @@ static int run(GuestMemory *memory, GuestAddress sp, GuestAddress entry, pthread
     (void)sigaction(SIGWINCH, &hsa_restart, NULL);
 
     perf_process_lock(lock);
+    if (session_count) {
+        apply_session_thread(main_thread, &session_threads[0], 0);
+        for (unsigned i = 1; i < session_count; ++i) {
+            DarwinThread *child;
+            int error = allocate_thread_state(&child);
+            if (!error) {
+                apply_session_thread(child, &session_threads[i], i);
+                error = pthread_create(&child->host_thread, NULL, fn_thread_start, child);
+                if (!error) {
+                    register_thread_locked(child);
+                    pthread_detach(child->host_thread);
+                    ++engine.threads;
+                }
+            }
+            if (error) {
+                darwin_session_fail(error);
+                perf_process_unlock(lock);
+                return 125;
+            }
+        }
+        if (enter_restored_wait(main_thread)) {
+            perf_process_unlock(lock);
+            return 125;
+        }
+    }
     uintptr_t shadow_entry = enter_guest_pc_locked(&main_thread->arch, entry.value);
     perf_process_unlock(lock);
     if (!shadow_entry) {
@@ -1824,7 +1990,7 @@ static int run(GuestMemory *memory, GuestAddress sp, GuestAddress entry, pthread
 
 int fixed_native_run(GuestMemory *memory, GuestAddress sp, GuestAddress entry,
                      pthread_mutex_t *lock, int diagnostic_fd, int trace) {
-    return run(memory, sp, entry, lock, diagnostic_fd, trace, NULL);
+    return run(memory, sp, entry, lock, diagnostic_fd, trace, NULL, NULL, 0);
 }
 
 int fixed_native_restore(GuestMemory *memory, pthread_mutex_t *lock, int diagnostic_fd, int trace) {
@@ -1839,5 +2005,24 @@ int fixed_native_restore(GuestMemory *memory, pthread_mutex_t *lock, int diagnos
     }
     engine.vdso.value = state.vdso;
     return run(memory, (GuestAddress){state.registers.sp}, (GuestAddress){state.registers.pc},
-               lock, diagnostic_fd, trace, &state);
+               lock, diagnostic_fd, trace, &state, NULL, 0);
 }
+
+
+int fixed_native_restore_session(GuestMemory *memory, pthread_mutex_t *lock, int diagnostic_fd, int trace) {
+    DarwinCheckpointState state;
+    DarwinSessionThread threads[DARWIN_SESSION_THREADS];
+    unsigned count;
+    int error = darwin_session_restore_worker(memory, &state, darwin_guest_session_files(), threads, &count);
+    if (!error) error = darwin_guest_restore_checkpoint_state(&state);
+    if (error) {
+        dprintf(diagnostic_fd, "elfrun: restore session guest %u: %s\n", darwin_session_pid(), strerror(error));
+        darwin_session_fail(error);
+        return 125;
+    }
+    engine.vdso.value = state.vdso;
+    return run(memory, (GuestAddress){threads[0].registers.sp}, (GuestAddress){threads[0].registers.pc},
+               lock, diagnostic_fd, trace, NULL, threads, count);
+}
+
+uint64_t fixed_native_hwcap(void) { return fn_hwcap; }
