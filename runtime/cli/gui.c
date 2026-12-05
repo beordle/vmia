@@ -131,7 +131,9 @@ void *wayland_thread_fn(void *arg) {
 
 void *gui_runner_thread_fn(void *arg) {
     GuiRunnerArgs *g = arg;
-    g->rc = g->use_pty ? run_wait_pty(g->run_argv) : run_wait(g->run_argv, 0);
+    if (g->use_pty) g->rc = run_wait_pty(g->run_argv);
+    else if (g->scoped) g->rc = run_wait_scoped(g->run_argv);
+    else g->rc = run_wait(g->run_argv, 0);
     cocoa_display_stop(g->disp);
     return NULL;
 }

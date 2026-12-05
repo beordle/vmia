@@ -236,7 +236,10 @@ static int local_socket_path(enum GuestLocalOperation op, int fd, const char *pa
         int length = snprintf(name, GUEST_UNIX_PATH, "/%s", relative);
         return length < 0 || length >= GUEST_UNIX_PATH ? ENAMETOOLONG : 0;
     }
-    if (!files.cwd.mount || path[0] == '@') return EOPNOTSUPP;
+    if (!files.cwd.mount) return EOPNOTSUPP;
+    // The standalone worker has no abstract listeners. Clients such as libxcb
+    // fall back to pathname sockets when the abstract name has no listener.
+    if (path[0] == '@') return op == GUEST_LOCAL_CONNECT ? ECONNREFUSED : EOPNOTSUPP;
     KernelPath target;
     int error = kernel_path_resolve(&files, KERNEL_AT_FDCWD, path,
                                     op == GUEST_LOCAL_CONNECT ? KERNEL_PATH_FOLLOW : 0, &target);

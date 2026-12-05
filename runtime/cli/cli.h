@@ -53,6 +53,7 @@ int cmd_rm(int argc, char **argv);
 typedef struct {
     char **run_argv;
     int use_pty;
+    int scoped;
     CocoaDisplay *disp;
     int rc;
 } GuiRunnerArgs;
