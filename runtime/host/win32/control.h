@@ -11,6 +11,8 @@
 //   snapshot-exit   the same, and the process then ends with status 0
 //   camera-attach   attach the instance's virtual camera
 //   camera-detach   detach the instance's virtual camera
+//   audio-attach    attach the launcher's playback and capture endpoints
+//   audio-detach    detach both audio endpoints while keeping the guest streams open
 //
 // The worker never opens a host path, which a sandboxed worker cannot: the snapshot comes back
 // through the pipe, and the client writes it to FILE.partial and renames that FILE once it is
@@ -36,6 +38,7 @@ typedef struct {
     // instead, with status 0.
     void (*resume)(int end);
     int (*camera)(bool present);
+    int (*audio)(bool attached);
 } WindowsControlHost;
 
 // In the launcher: the server end of a new pipe \\.\pipe\`name`, inheritable, which only this

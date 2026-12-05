@@ -468,11 +468,15 @@
       "devices.camera-hotplug-audio-duplex": {
         "result": "PASS",
         "time": 1796444409.878302
+      },
+      "devices.audio-hotplug": {
+        "result": "PASS",
+        "time": 1796446432.095947
       }
     },
     "last_pass": {
-      "time": 1796444409.878302,
-      "finished_at": "2026-12-05T04:20:09+00:00",
+      "time": 1796446432.095947,
+      "finished_at": "2026-12-05T04:53:52+00:00",
       "commit": "-",
       "checks": 1
     }
