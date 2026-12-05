@@ -25,6 +25,10 @@
 #include "core/task/task.h"
 #include "engine/shadow/x86_64_internal.h"
 
+#ifdef VMIA_X86_COMPAT_UNICORN
+void darwin_x86_run_compat(X86ThreadState *state);
+#endif
+
 typedef struct {
     unsigned char *execution;
     unsigned char *writable;
@@ -364,6 +368,9 @@ const char *darwin_x86_shadow_init(const GuestMemory *memory, const X86InsnPolic
         .protect_page = protect_page,
         .fault = fault,
         .unsupported_compat_mode = unsupported_compat_mode,
+#ifdef VMIA_X86_COMPAT_UNICORN
+        .run_compat = darwin_x86_run_compat,
+#endif
         .safe_point = darwin_x86_deliver_signal,
         .lock_memory = darwin_x86_lock_memory,
         .unlock_memory = darwin_x86_unlock_memory,

@@ -91,6 +91,38 @@ static int reserved(uint64_t start, uint64_t end, uint64_t low, uint64_t high) {
     return start >= low && end <= high ? 1 : -1;
 }
 
+// A fixed replacement can cover both guest mappings and holes. Reserve each hole without
+// overwriting any host allocation before the single MAP_FIXED call touches existing mappings.
+static int visit_holes(const GuestMemory *memory, uint64_t start, uint64_t end, int reserve,
+                       uint64_t *stopped) {
+    while (start < end) {
+        size_t index;
+        if (mm_find_region(memory, start, &index)) {
+            GuestRegion region = memory->regions[index];
+            start = region.start.value + region.size;
+            continue;
+        }
+        uint64_t next = end;
+        for (size_t i = 0; i < memory->region_count; ++i) {
+            uint64_t region_start = memory->regions[i].start.value;
+            if (region_start > start && region_start < next) next = region_start;
+        }
+        if (reserve) {
+            mach_vm_address_t address = start;
+            kern_return_t status = mach_vm_allocate(mach_task_self(), &address, next - start, VM_FLAGS_FIXED);
+            if (status != KERN_SUCCESS || address != start) {
+                if (status == KERN_SUCCESS) mach_vm_deallocate(mach_task_self(), address, next - start);
+                *stopped = start;
+                return -LINUX_EEXIST;
+            }
+        } else {
+            mach_vm_deallocate(mach_task_self(), start, next - start);
+        }
+        start = next;
+    }
+    return 0;
+}
+
 static int map(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
                const MmSource *source, uint64_t offset) {
     if (start < space->low || start >= space->high || size > space->high - start) return -LINUX_ENOMEM;
@@ -103,19 +135,13 @@ static int map(const MmSpace *space, uint64_t start, uint64_t size, unsigned acc
                                address_space->fixed_start + address_space->fixed_size);
     if (arena_range < 0 || fixed_range < 0) return -LINUX_ENOMEM;
     int outside = !arena_range && !fixed_range;
-    // Outside the placement arena a new range needs a non-overwriting reservation.
-    int unowned = outside && mm_range_free(space->memory, start, size);
-    if (unowned) {
-        mach_vm_address_t address = start;
-        if (mach_vm_allocate(mach_task_self(), &address, size, VM_FLAGS_FIXED))
-            return -LINUX_EEXIST;
-    } else if (outside) {
-        uint64_t cursor = start;
-        while (cursor < end) {
-            size_t index;
-            if (!mm_find_region(space->memory, cursor, &index)) return -LINUX_ENOMEM;
-            GuestRegion region = space->memory->regions[index];
-            cursor = region.start.value + region.size;
+    if (outside) {
+        if (!(flags & MM_REPLACE) && !mm_range_free(space->memory, start, size)) return -LINUX_EEXIST;
+        uint64_t stopped;
+        int error = visit_holes(space->memory, start, end, 1, &stopped);
+        if (error) {
+            visit_holes(space->memory, start, stopped, 0, NULL);
+            return error;
         }
     }
     int live_file = source && !(flags & MM_SHARED);
@@ -127,7 +153,7 @@ static int map(const MmSpace *space, uint64_t start, uint64_t size, unsigned acc
                         source ? (int)source->host_file : -1, (off_t)offset);
     if (mapped == MAP_FAILED) {
         int error = -linux_errno_from_posix(errno);
-        if (unowned) munmap((void *)(uintptr_t)start, size);
+        if (outside) visit_holes(space->memory, start, end, 0, NULL);
         return error;
     }
     if (live_file && mach_vm_protect(mach_task_self(), start, size, TRUE, VM_PROT_READ) != KERN_SUCCESS) {

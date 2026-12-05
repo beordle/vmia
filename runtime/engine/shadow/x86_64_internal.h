@@ -31,7 +31,11 @@ enum {
     X86_MAX_BANKS = 256,
 };
 
+enum { X86_USER32_CS = 0x23, X86_USER_DS = 0x2b, X86_USER_CS = 0x33, X86_TLS_FIRST = 12 };
+
 const X86ShadowHost *x86_shadow_host(void);
+int64_t x86_shadow_compat_syscall(X86ThreadState *state);
+uint64_t x86_shadow_compat_memory_epoch(void);
 
 // The system instructions (x86_64_system.c). x86_shadow_system carries out the one at guest_rip,
 // whose trap info is `info` (X86_TRAP_SYSTEM), on the guest registers in `state`, as Linux does for

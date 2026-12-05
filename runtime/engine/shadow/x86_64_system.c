@@ -6,19 +6,18 @@
 // (refactor/05-engine.md, "Isolation"):
 //
 //   INT n        n = 3: SIGTRAP; n = 4: SIGSEGV, both reported after the instruction (their IDT gates
-//                are open to user mode); n = 0x80: the 32-bit system call, which this kernel does
-//                not have: -ENOSYS in RAX, as a kernel without IA32 emulation; any other n: SIGSEGV
+//                are open to user mode); n = 0x80: Linux i386 set_thread_area when the backend
+//                has compatibility mode, -ENOSYS for other i386 calls. Any other n: SIGSEGV
 //                (#GP), at the instruction. INT1 (ICEBP): SIGTRAP after it.
 //   SYSENTER     SIGSEGV at the instruction, as on a kernel without IA32 emulation (Intel), and
 //                SYSEXIT, SYSRET (privileged): the same.
 //   far CALL, far JMP, RETF, IRET
-//                to Linux's 64-bit user code segment (__USER_CS): a branch, through the lookup; to
-//                any other selector, the 32-bit one included (compatibility mode is not
-//                emulated), SIGSEGV at the instruction, as #GP. Hosts may end a guest that
-//                attempts the known 32-bit transition with an explicit diagnostic.
+//                to Linux's user code segments: a branch through the corresponding backend.
+//                Unsupported selectors raise SIGSEGV (#GP). A host can report an unsupported
+//                compatibility-mode transition with an explicit diagnostic.
 //   MOV segment, POP FS/GS, LFS, LGS
-//                read or update Linux user selectors. A non-null FS/GS selector selects a flat
-//                segment. The host's FS and GS stay assigned to the worker and engine.
+//                read or update Linux user selectors, including guest TLS descriptors for FS and
+//                GS. The host's FS and GS stay assigned to the worker and engine.
 //   RDFSBASE, WRFSBASE, RDGSBASE, WRGSBASE
 //                SIGILL, as on a Linux that has not enabled FSGSBASE for user space: the guest's
 //                AT_HWCAP2 says so (guest_cpu_auxv).
@@ -32,6 +31,7 @@
 
 #include "x86_64_internal.h"
 #include "../../core/guest.h"
+#include "../../core/errno_map.h"
 
 #include <string.h>
 
@@ -44,11 +44,10 @@ enum {
     LINUX_TRAP_BRKPT = 1,
     LINUX_SEGV_MAPERR = 1,
     LINUX_SEGV_ACCERR = 2,
-    LINUX_ENOSYS = 38,
     // Linux's GDT for user space (arch/x86/include/asm/segment.h): selectors with RPL 3.
-    USER32_CS = 0x23,
-    USER_DS = 0x2b,
-    USER_CS = 0x33,
+    USER32_CS = X86_USER32_CS,
+    USER_DS = X86_USER_DS,
+    USER_CS = X86_USER_CS,
     CPUNODE = 0x7b, // the per-CPU segment vgetcpu reads with LSL; a data segment
     // RFLAGS bits a 64-bit process changes with IRET or POPF: CF PF AF ZF SF DF OF NT AC ID. TF is
     // the engine's (it drops the guest's), the rest the kernel's.
@@ -77,6 +76,10 @@ static void invalid_code_selector(Insn *insn, uint16_t selector) {
     if (selector == USER32_CS && host->unsupported_compat_mode)
         host->unsupported_compat_mode(insn->rip);
     general_protection(insn);
+}
+
+static int valid_code_selector(uint16_t selector) {
+    return selector == USER_CS || (selector == USER32_CS && x86_shadow_host()->run_compat);
 }
 
 static void lock_memory(void) {
@@ -134,14 +137,14 @@ static unsigned operand_width(const X86Decoded *d) { return d->ext & 8u ? 8 : d-
 
 static uint64_t *gpr(X86ThreadState *state, unsigned index) { return &state->saved_rax + index; }
 
-// A far CALL or JMP: only to Linux's 64-bit user code segment, at any RPL its DPL 3 allows.
+// A far CALL or JMP to a supported user code segment, at any RPL its DPL 3 allows.
 static void far_call_or_jump(Insn *insn, int call) {
     X86ThreadState *state = insn->state;
     unsigned width = operand_width(&insn->d);
     uint64_t address = x86_insn_operand_address(&insn->d, insn->raw, state, insn->next);
     uint64_t offset, selector;
     if (read_value(insn, address, width, &offset) || read_value(insn, address + width, 2, &selector)) return;
-    if ((selector & 0xfffcu) != (USER_CS & 0xfffcu)) {
+    if (!valid_code_selector(selector | 3u)) {
         invalid_code_selector(insn, selector);
         return;
     }
@@ -154,7 +157,8 @@ static void far_call_or_jump(Insn *insn, int call) {
         if (access_guest(insn, rsp, frame, 2 * width, 1)) return;
         state->saved_rsp = rsp;
     }
-    state->saved_rip = offset;
+    state->segment_selectors[1] = selector | 3u;
+    state->saved_rip = state->segment_selectors[1] == USER32_CS ? (uint32_t)offset : offset;
 }
 
 static void far_return(Insn *insn) {
@@ -163,14 +167,15 @@ static void far_return(Insn *insn) {
     uint64_t rsp = state->saved_rsp, rip, cs;
     if (read_value(insn, rsp, width, &rip) || read_value(insn, rsp + width, width, &cs)) return;
     // A return goes to the same or an outer privilege level: RPL 3.
-    if ((cs & 0xffffu) != USER_CS) {
+    if (!valid_code_selector(cs)) {
         invalid_code_selector(insn, cs);
         return;
     }
     uint16_t release = 0;
     if (insn->d.opcode == 0xca) memcpy(&release, insn->raw + insn->d.imm_pos, 2);
     state->saved_rsp = rsp + 2 * width + release;
-    state->saved_rip = rip;
+    state->segment_selectors[1] = (uint16_t)cs;
+    state->saved_rip = state->segment_selectors[1] == USER32_CS ? (uint32_t)rip : rip;
 }
 
 static void interrupt_return(Insn *insn) {
@@ -179,7 +184,7 @@ static void interrupt_return(Insn *insn) {
     uint64_t frame[5]; // RIP, CS, RFLAGS, RSP, SS
     for (unsigned i = 0; i < 5; ++i)
         if (read_value(insn, state->saved_rsp + i * width, width, &frame[i])) return;
-    if ((frame[1] & 0xffffu) != USER_CS) {
+    if (!valid_code_selector(frame[1])) {
         invalid_code_selector(insn, frame[1]);
         return;
     }
@@ -187,7 +192,8 @@ static void interrupt_return(Insn *insn) {
         general_protection(insn);
         return;
     }
-    state->saved_rip = frame[0];
+    state->segment_selectors[1] = (uint16_t)frame[1];
+    state->saved_rip = state->segment_selectors[1] == USER32_CS ? (uint32_t)frame[0] : frame[0];
     state->saved_rflags = (state->saved_rflags & ~(uint64_t)USER_FLAGS) | (frame[2] & USER_FLAGS);
     state->saved_rsp = frame[3];
 }
@@ -216,12 +222,20 @@ static int load_segment(Insn *insn, uint64_t selector, unsigned index) {
         return -1;
     }
     if (selector & 0xfffcu) {
+        uint64_t base = 0;
         switch (selector | 3u) { // any RPL: the segments' DPL is 3
         case USER32_CS: case USER_DS: case USER_CS: case CPUNODE: break;
-        default: general_protection(insn); return -1;
+        default: {
+            unsigned slot = (selector >> 3) - X86_TLS_FIRST;
+            if ((selector & 4u) || slot >= 3 || !insn->state->compat_tls[slot][2]) {
+                general_protection(insn);
+                return -1;
+            }
+            base = insn->state->compat_tls[slot][0];
         }
-        if (index == 4) insn->state->fs_base = 0;
-        if (index == 5) insn->state->gs_base = 0;
+        }
+        if (index == 4) insn->state->fs_base = base;
+        if (index == 5) insn->state->gs_base = base;
     }
     insn->state->segment_selectors[index] = (uint16_t)selector;
     return 0;
@@ -420,13 +434,51 @@ static void restore_extended_state(Insn *insn) {
     state->saved_rip = insn->next;
 }
 
+// Linux's i386 set_thread_area ABI. Descriptors stay in the guest thread state.
+static int64_t set_thread_area(X86ThreadState *state, uint32_t address) {
+    const GuestMemory *memory = x86_shadow_host()->memory;
+    struct { int32_t entry; uint32_t base, limit, flags; } desc;
+    int64_t result = -LINUX_EFAULT;
+    lock_memory();
+    if (guest_copy_in(memory, address, &desc, sizeof(desc))) goto out;
+    int64_t slot = desc.entry - (int64_t)X86_TLS_FIRST;
+    int allocate = desc.entry == -1;
+    if (allocate) {
+        for (slot = 0; slot < 3 && state->compat_tls[slot][2]; ++slot) {}
+        if (slot == 3) { result = -LINUX_ESRCH; goto out; }
+    }
+    int empty = !desc.base && !desc.limit && (desc.flags == 0 || desc.flags == 0x28);
+    if (slot < 0 || slot >= 3 ||
+        (!empty && (!(desc.flags & 1u) || (desc.flags & ~0x7fu) || (desc.flags & 0x26u)))) {
+        result = -LINUX_EINVAL;
+        goto out;
+    }
+    if (allocate) {
+        desc.entry = X86_TLS_FIRST + slot;
+        if (guest_copy_out(memory, address, &desc.entry, sizeof(desc.entry))) goto out;
+    }
+    state->compat_tls[slot][0] = desc.base;
+    state->compat_tls[slot][1] = desc.limit;
+    state->compat_tls[slot][2] = empty ? 0 : desc.flags;
+    result = 0;
+out:
+    unlock_memory();
+    return result;
+}
+
+int64_t x86_shadow_compat_syscall(X86ThreadState *state) {
+    if (x86_shadow_host()->run_compat && (uint32_t)state->saved_rax == 243)
+        return set_thread_area(state, (uint32_t)state->saved_rbx);
+    return -LINUX_ENOSYS;
+}
+
 static void interrupt(Insn *insn) {
     uint8_t vector = insn->raw[insn->d.imm_pos];
     switch (vector) {
     case 3: raise_at(insn, LINUX_SIGTRAP, LINUX_SI_KERNEL, 0, 1); return;
     case 4: raise_at(insn, LINUX_SIGSEGV, LINUX_SI_KERNEL, 0, 1); return;
     case 0x80:
-        insn->state->saved_rax = (uint64_t)-LINUX_ENOSYS;
+        insn->state->saved_rax = x86_shadow_compat_syscall(insn->state);
         insn->state->saved_rip = insn->next;
         return;
     default: general_protection(insn); return;

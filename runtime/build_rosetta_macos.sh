@@ -28,6 +28,9 @@ fi
 
 # shellcheck disable=SC2086 # one path or flag per word; paths contain no spaces
 xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror $launcher_cflags $launcher_sources -o "$stage/arm64"
+if [ -n "${VMIA_X86_COMPAT_UNICORN:-}" ]; then
+    set -- "$source_dir/host/darwin/compat_x86.c" -DVMIA_X86_COMPAT_UNICORN         -I "$VMIA_X86_COMPAT_UNICORN/include" "$VMIA_X86_COMPAT_UNICORN/lib/libunicorn.a" "$@"
+fi
 # shellcheck disable=SC2086
 xcrun clang -arch x86_64 -O2 -Wall -Wextra -Werror -I "$source_dir" $worker_cflags $worker_sources \
     -Wl,-pagezero_size,0x1000 "$@" -o "$stage/x86_64"

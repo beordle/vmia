@@ -1103,11 +1103,18 @@ static uintptr_t continue_unlocked(X86ThreadState *state) {
 }
 
 static uintptr_t continue_at(X86ThreadState *state, uintptr_t patch_site) {
-    if (!patch_site) {
+    if (!patch_site && state->segment_selectors[1] != X86_USER32_CS) {
         uintptr_t pc = continue_unlocked(state);
         if (pc) return pc;
     }
     for (;;) {
+        if (state->segment_selectors[1] == X86_USER32_CS) {
+            if (__atomic_exchange_n(&state->safe_point, 0, __ATOMIC_SEQ_CST) && engine.host.safe_point)
+                engine.host.safe_point(state, NULL);
+            if (state->segment_selectors[1] == X86_USER32_CS) engine.host.run_compat(state);
+            patch_site = 0;
+            continue;
+        }
         uint64_t rip = state->saved_rip;
         size_t avail;
         unsigned permissions;
@@ -1463,7 +1470,15 @@ static int holds_code(uint64_t start, size_t size) {
 // ExecHooks.invalidate. Everything the engine derives from guest memory, translations, links and
 // write watches, comes from executable memory, so a change elsewhere, as most of a program's
 // mmap, munmap and mprotect are, leaves it alone without looking at its blocks.
+static uint64_t compat_memory_epoch;
+
+uint64_t x86_shadow_compat_memory_epoch(void) {
+    return __atomic_load_n(&compat_memory_epoch, __ATOMIC_ACQUIRE);
+}
+
 static void invalidate_range(uint64_t start, size_t size) {
+    if (engine.host.run_compat)
+        __atomic_add_fetch(&compat_memory_epoch, 1, __ATOMIC_RELEASE);
     // Any change may add or remove a mapping of the objects shared code comes from.
     if (__atomic_load_n(&engine.shared_state, __ATOMIC_ACQUIRE) != SHARED_NONE) {
         kernel_mutex_lock(&engine.lock);
@@ -1477,6 +1492,8 @@ static void invalidate_range(uint64_t start, size_t size) {
 }
 
 static void reset_all_locked(void) {
+    if (engine.host.run_compat)
+        __atomic_add_fetch(&compat_memory_epoch, 1, __ATOMIC_RELEASE);
     engine.host.clear_tables(engine.table_entries, TABLE_ENTRY_BYTES + TABLE_BUCKET_BYTES);
     while (engine.all_blocks) {
         X86Block *next = engine.all_blocks->next_all;
@@ -1573,6 +1590,9 @@ void x86_shadow_save_context(GuestContext *regs, X86ThreadState *state) {
         .rdi = state->saved_rdi, .rsi = state->saved_rsi, .rbp = state->saved_rbp, .rbx = state->saved_rbx,
         .rdx = state->saved_rdx, .rax = state->saved_rax, .rcx = state->saved_rcx, .rsp = state->saved_rsp,
         .rip = state->saved_rip, .rflags = state->saved_rflags,
+        .cs = state->segment_selectors[1], .ss = state->segment_selectors[2],
+        .fs = state->segment_selectors[4], .gs = state->segment_selectors[5],
+        .compat_mode = engine.host.run_compat != NULL,
         .xsave = x86_xsave_area(state), .xsave_size = X86_XSAVE_BYTES, .xsave_features = state->xsave_mask,
     };
 }
@@ -1596,4 +1616,5 @@ void x86_shadow_load_context(X86ThreadState *state, const GuestContext *regs) {
     state->saved_rsp = regs->rsp;
     state->saved_rip = regs->rip;
     state->saved_rflags = regs->rflags;
+    if (regs->cs) state->segment_selectors[1] = regs->cs;
 }

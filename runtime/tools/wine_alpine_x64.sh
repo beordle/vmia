@@ -2,10 +2,12 @@
 # Install WineHQ's Linux AMD64 build into a disposable Alpine rootfs layer.
 set -eu
 
-if [ "$#" -ne 2 ]; then
-    printf 'Usage: %s ALPINE_X64_ROOTFS PACKAGE_CACHE\n' "$0" >&2
+if [ "$#" -ne 2 ] && { [ "$#" -ne 3 ] || [ "$3" != --wow64 ]; }; then
+    printf 'Usage: %s ALPINE_X64_ROOTFS PACKAGE_CACHE [--wow64]\n' "$0" >&2
     exit 2
 fi
+variant=wine64
+if [ "${3:-}" = --wow64 ]; then variant=wow64; fi
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$1" && pwd -P)
 mkdir -p "$2"
@@ -33,8 +35,13 @@ mkdir "$stage/wine" "$stage/glibc"
 
 while read -r repository package digest; do
     case "$repository" in
-        wine) base=${VMIA_WINEHQ_REPOSITORY:-https://dl.winehq.org/wine-builds/ubuntu}; destination=wine ;;
-        ubuntu) base=https://archive.ubuntu.com/ubuntu; destination=glibc ;;
+        wine64|wow64)
+            [ "$repository" = "$variant" ] || continue
+            base=${VMIA_WINEHQ_REPOSITORY:-https://dl.winehq.org/wine-builds/ubuntu}
+            destination=wine
+            ;;
+        ubuntu|ubuntu-"$variant") base=https://archive.ubuntu.com/ubuntu; destination=glibc ;;
+        ubuntu-*) continue ;;
         \#*|'') continue ;;
         *) exit 2 ;;
     esac
