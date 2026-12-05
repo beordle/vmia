@@ -135,7 +135,7 @@ typedef struct {
 // and the most guest instructions it covers.
 enum {
     X86_MAX_BLOCK_BYTES = 16384,
-    X86_MAX_BLOCK_EXITS = 4,
+    X86_MAX_BLOCK_EXITS = 8,
     X86_MAX_BLOCK_CELLS = X86_MAX_BLOCK_EXITS + 1,
     X86_MAX_BLOCK_INSNS = 64,
 };
@@ -165,8 +165,8 @@ int x86_64_inline_skip(uintptr_t learn_jump, uintptr_t link_jump, uintptr_t *wor
 // A branch out of the block to a known guest address.
 typedef struct {
     uint64_t target_rip;
-    // For an immutable block: the offset from the block's entry of the `jmp rel32` that
-    // x86_64_shadow_resolve_direct patches to reach the target's translation directly.
+    // For an immutable block: the offset from the block's entry of the rel32 of the `jmp` or
+    // `jcc` that x86_64_shadow_resolve_direct patches to reach the target's translation directly.
     size_t patch_offset;
     int patchable;
 } X86BlockExit;

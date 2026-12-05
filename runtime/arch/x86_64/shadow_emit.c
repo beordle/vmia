@@ -9,8 +9,8 @@
 
 enum {
     // Room kept for the block's exit stubs: up to X86_MAX_BLOCK_EXITS, each with an inline table
-    // probe when the block is mutable.
-    X86_BLOCK_TAIL_BYTES = 1024,
+    // probe when the block is mutable, and an inline target site's.
+    X86_BLOCK_TAIL_BYTES = 256 * (X86_MAX_BLOCK_EXITS + 1),
     X86_MAX_BLOCK_LITERALS = 4,
 };
 
@@ -493,7 +493,7 @@ int x86_64_inline_skip(uintptr_t learn_jump, uintptr_t link_jump, uintptr_t *wor
 // that calls `direct_tramp` to patch the 5-byte `jmp` in place!).
 // For mutable blocks, routes directly through `indirect_tramp`!
 typedef struct {
-    size_t jmp_pos;
+    size_t rel_pos; // where the rel32 of its `jmp` or `jcc` lies
     uint64_t target_rip;
 } DirectExit;
 
@@ -510,8 +510,24 @@ static DirectExit emit_exit_jmp(X86Emit *e, uint64_t target_rip) {
         size_t pad = (size_t)(3 - (e->shadow_base + e->len) % 4);
         if (pad) ebytes(e, nops[pad - 1], pad);
     }
-    DirectExit exit = {.jmp_pos = e->len, .target_rip = target_rip};
     eb(e, 0xe9u);
+    DirectExit exit = {.rel_pos = e->len, .target_rip = target_rip};
+    eu32(e, 0);
+    return exit;
+}
+
+// Emit: `jcc rel32` to a direct exit's stub, for a conditional branch the block goes on after
+// (its fallthrough), as emit_exit_jmp emits a `jmp`: the engine links it in the same way, and its
+// rel32 is aligned for the same reason.
+static DirectExit emit_exit_jcc(X86Emit *e, uint8_t cc, uint64_t target_rip) {
+    if (e->immutable) {
+        static const unsigned char nops[3][3] = {{0x90}, {0x66, 0x90}, {0x0f, 0x1f, 0x00}};
+        size_t pad = (size_t)(2 - (e->shadow_base + e->len) % 4 + 4) % 4;
+        if (pad) ebytes(e, nops[pad - 1], pad);
+    }
+    eb(e, 0x0fu);
+    eb(e, (uint8_t)(0x80u | cc));
+    DirectExit exit = {.rel_pos = e->len, .target_rip = target_rip};
     eu32(e, 0);
     return exit;
 }
@@ -558,15 +574,15 @@ static void emit_safe_point_poll(X86Emit *e, uint64_t guest_rip) {
 }
 
 static void emit_direct_exit_stub(X86Emit *e, DirectExit ex) {
-    // Patch the hot 5-byte `jmp rel32` at ex.jmp_pos to jump here:
-    int32_t rel = (int32_t)((int64_t)e->len - (int64_t)(ex.jmp_pos + 5));
-    memcpy(e->buf + ex.jmp_pos + 1, &rel, 4);
+    // Point the exit's `jmp` or `jcc` here:
+    int32_t rel = (int32_t)((int64_t)e->len - (int64_t)(ex.rel_pos + 4));
+    memcpy(e->buf + ex.rel_pos, &rel, 4);
 
     if (!e->immutable) {
         emit_indirect_exit_const(e, ex.target_rip);
         return;
     }
-    uintptr_t patch_site = e->shadow_base + ex.jmp_pos;
+    uintptr_t patch_site = e->shadow_base + ex.rel_pos;
     emit_exit_handover(e);
     emit_movabs(e, 0, patch_site);
     emit_store_mem_disp8(e, 2, X86_SCRATCH3, 0);
@@ -1158,7 +1174,13 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             if (d.map == 0) rel = (int8_t)raw[d.imm_pos];
             else { int32_t r32; memcpy(&r32, raw + d.imm_pos, 4); rel = r32; }
             uint64_t taken = g_next + (uint64_t)rel;
-            // The inverted Jcc skips the taken exit's `jmp rel32` to the fallthrough exit:
+            // While the block has room for more exits, it goes on with the fallthrough: a `jcc`
+            // to the taken exit (a superblock; refactor/perf-shadow.md, step 10).
+            if (exit_count + 3 <= X86_MAX_BLOCK_EXITS) {
+                exits[exit_count++] = emit_exit_jcc(&e, cc, taken);
+                continue;
+            }
+            // Else the inverted Jcc skips the taken exit's `jmp rel32` to the fallthrough exit:
             eb(&e, (uint8_t)(0x70u | (cc ^ 1u)));
             size_t skip = e.len;
             eb(&e, 0);
@@ -1194,7 +1216,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             if (d.imm_size == 2) rel = (int16_t)(raw[d.imm_pos] | raw[d.imm_pos + 1] << 8);
             else { int32_t r32; memcpy(&r32, raw + d.imm_pos, 4); rel = r32; }
             eb(&e, 0xc7u); eb(&e, 0xf8u);
-            exits[exit_count++] = (DirectExit){.jmp_pos = e.len - 1, .target_rip = g_next + (uint64_t)rel};
+            exits[exit_count++] = (DirectExit){.rel_pos = e.len, .target_rip = g_next + (uint64_t)rel};
             eu32(&e, 0);
             exits[exit_count++] = emit_exit_jmp(&e, g_next);
             terminated = 1;
@@ -1287,7 +1309,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
     };
     for (size_t i = 0; i < exit_count; ++i)
         out->exits[i] = (X86BlockExit){.target_rip = exits[i].target_rip,
-                                       .patch_offset = exits[i].jmp_pos - X86_BLOCK_HEADER_BYTES,
+                                       .patch_offset = exits[i].rel_pos - X86_BLOCK_HEADER_BYTES,
                                        .patchable = req->immutable};
     return 0;
 }
