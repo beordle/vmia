@@ -302,6 +302,12 @@ static int64_t io_vectors(KernelTask *task, const GuestHost *host, const uint64_
         if (guest_memory_prefix(memory, address, bytes, GUEST_READ) != bytes) return -LINUX_EFAULT;
         memcpy(vectors, guest_memory_data(memory, address.value), bytes);
     }
+    // The range check applies to the imported array, even to empty vectors and
+    // entries after the byte-count limit. A mapping fault is handled separately.
+    for (size_t index = 0; index < args[2]; ++index) {
+        if (vectors[index].length > INT64_MAX) return -LINUX_EINVAL;
+        if (!guest_user_range(vectors[index].base, vectors[index].length)) return -LINUX_EFAULT;
+    }
     size_t count = 0;
     size_t maximum = (size_t)INT32_MAX & ~(memory->page_size - 1);
     const GuestFdResource *target = guest_fd_get(host->files, fd);

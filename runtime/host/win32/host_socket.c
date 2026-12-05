@@ -149,6 +149,14 @@ int host_socket_set_linger(uintptr_t native, KernelSocketLinger linger) {
         ? -linux_errno_from_wsa(WSAGetLastError()) : 0;
 }
 
+int host_socket_set_udp_receive_buffer(uintptr_t native, int requested, int *budget) {
+    // Winsock requests a payload size, unlike Linux's accounting value returned to the guest.
+    int minimum = *budget / 2;
+    int bytes = requested >= 0 && requested < minimum ? minimum : requested;
+    return setsockopt((SOCKET)native, SOL_SOCKET, SO_RCVBUF, (const char *)&bytes, sizeof(bytes))
+        ? -linux_errno_from_wsa(WSAGetLastError()) : 0;
+}
+
 int host_socket_set_receive_timestamp(uintptr_t native, int enabled, int datagram) {
     (void)native;
     (void)enabled;
