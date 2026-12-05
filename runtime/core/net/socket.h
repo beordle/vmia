@@ -2,9 +2,15 @@
 #define ELF_RUNTIME_SOCKET_H
 
 #include "core/guest.h"
+#include "core/task/clock.h"
 
 enum GuestLocalOperation { GUEST_LOCAL_BIND, GUEST_LOCAL_CONNECT, GUEST_LOCAL_NAME };
-enum { GUEST_UNIX_PATH = 108 };
+enum { GUEST_UNIX_PATH = 108, GUEST_SOCKET_IOV_MAX = 1024 };
+enum {
+    LINUX_SO_RCVLOWAT = 18, LINUX_SO_SNDLOWAT = 19,
+    LINUX_SO_RCVTIMEO_OLD = 20, LINUX_SO_SNDTIMEO_OLD = 21,
+    LINUX_SO_RCVTIMEO_NEW = 66, LINUX_SO_SNDTIMEO_NEW = 67,
+};
 
 typedef struct {
     uint64_t name;
@@ -30,6 +36,19 @@ typedef struct GuestSockets {
     // Carry a native connection for a socket inode on a core-owned filesystem.
     int (*local_inode)(enum GuestLocalOperation op, int socket, const char *path, uint64_t device, uint64_t inode);
 } GuestSockets;
+
+// Both Linux timeval layouts consist of two signed 64-bit fields on our guest ABIs.
+// Internally a negative second means one attempt, and a zero timeval means an unbounded wait.
+int guest_socket_timeout_read(const GuestSockets *sockets, const uint64_t args[6], KernelTimeval *timeout);
+int guest_socket_timeout_write(const GuestSockets *sockets, const uint64_t args[6], KernelTimeval timeout);
+// Computes one monotonic deadline and sets the syscall's restart policy for a finite wait.
+// Returns 0 for one attempt and -1 for an unbounded wait.
+int64_t guest_socket_timeout_deadline(KernelTimeval timeout);
+
+static inline int32_t guest_socket_receive_low_water(int32_t value) {
+    if (value < 0) return INT32_MAX;
+    return value ? value : 1;
+}
 
 int guest_socket_resource(GuestFdResource resource);
 // Whether a kernel file (GUEST_FILE_KERNEL) is a socket: a netlink socket, an end of a socketpair

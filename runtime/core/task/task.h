@@ -110,6 +110,7 @@ typedef struct KernelTask {
     int32_t tid;
     // During a system call, its GuestSyscall.regs: the guest's registers, or NULL.
     struct GuestContext *regs;
+    int syscall_no_restart; // an interrupted operation with a finite socket timeout
     // Signals (core/task/sys_signal.h): the ones this thread blocks, the ones sent to it, and its
     // alternate stack. A call that runs with a temporary mask (sigsuspend, ppoll) keeps the
     // thread's own in saved_mask until the signals it let in are delivered.
