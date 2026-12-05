@@ -81,6 +81,8 @@ DIRECTORY = Case(FIXTURES / 'directory_cookies.c', freestanding=False,
                  stdout=b'getdents64 cookies, shared position and rewind OK\n')
 PIPE_INTERRUPTION = Case(FIXTURES / 'pipe_signal.c', freestanding=False,
                          stdout=b'pipe read signals respect EINTR and SA_RESTART\n')
+CLOCK_SLEEP = Case(FIXTURES / 'clock_sleep.c', freestanding=False,
+                   stdout=b'clock sleeps respect durations, deadlines and signals\n')
 COMPAT_ATOMICS = Case(FIXTURES / 'rosetta_compat_atomic_x86_64.S')
 COMPAT_MUTABLE_CODE = Case(FIXTURES / 'rosetta_compat_mutable_code_x86_64.S')
 LIVE_THREAD_TIMES = Case(FIXTURES / 'proc_thread_times.c', freestanding=False,
@@ -123,6 +125,7 @@ def build_fixtures(directory, architecture, zig):
     cases = {case.source: case for case in (*cases_for(architecture).values(), *SERIAL.values())}
     cases[DIRECTORY.source] = DIRECTORY
     cases[PIPE_INTERRUPTION.source] = PIPE_INTERRUPTION
+    cases[CLOCK_SLEEP.source] = CLOCK_SLEEP
     cases[LIVE_THREAD_TIMES.source] = LIVE_THREAD_TIMES
     if architecture == 'x86_64':
         cases[COMPAT_ATOMICS.source] = COMPAT_ATOMICS
@@ -248,6 +251,7 @@ def run_probes(args):
         cases[X86_COMPAT_MUTABLE_CODE] = COMPAT_MUTABLE_CODE
     if args.platform in (*NATIVE, 'macos-rosetta'):
         cases[PROC_THREAD_TIMES] = LIVE_THREAD_TIMES
+        cases['clock.sleep'] = CLOCK_SLEEP
     if args.platform in (*NATIVE, 'linux-worker-x86_64', 'macos-arm64', 'macos-rosetta'):
         cases[DIRECTORY_COOKIES] = DIRECTORY
         cases[PIPE_SIGNAL] = PIPE_INTERRUPTION
@@ -279,7 +283,7 @@ def run_probes(args):
 
     isolated = args.platform in ('windows-x64', 'windows-arm64')
     # The Rosetta worker has its own, smaller syscall surface. Report the unprobed cases as unknown.
-    selected = ('loader.static-pie', 'loader.vdso', 'memory.red-zone-x86-64', MMAP_NOREPLACE, 'rewrite.generated-code',
+    selected = ('loader.static-pie', 'loader.vdso', 'clock.sleep', 'memory.red-zone-x86-64', MMAP_NOREPLACE, 'rewrite.generated-code',
                 'signal.cross-process-thread', DIRECTORY_COOKIES, PIPE_WAKE, PIPE_SIGNAL, PROC_THREAD_TIMES) \
         if args.platform == 'macos-rosetta' else tuple(cases)
     if isolated:

@@ -26,6 +26,7 @@ CAPABILITIES = {
     'loader.static-pie': '静态 ELF',
     'loader.musl': '动态链接',
     'loader.vdso': 'vDSO 时钟',
+    'clock.sleep': '睡眠时限与信号中断',
     'memory.red-zone-x86-64': 'x86-64 红区',
     'memory.mmap-noreplace': '固定地址映射冲突与错误码',
     'rewrite.generated-code': '生成代码与内存权限',
