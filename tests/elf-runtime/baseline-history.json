@@ -172,12 +172,16 @@
       "fd.opath-ioctl-getdents": {
         "result": "PASS",
         "time": 1796486142.681726
+      },
+      "process.ptrace-tasks": {
+        "result": "PASS",
+        "time": 1796489955.0
       }
     },
     "last_pass": {
-      "time": 1796486142.681726,
-      "finished_at": "2026-12-05T15:55:42+00:00",
-      "commit": "-",
+      "time": 1796489955.0,
+      "finished_at": "2026-12-05T16:59:15+00:00",
+      "commit": "fed3608a97353be22c65ae6f89cf992f8c799a03",
       "checks": 1
     }
   },
@@ -686,12 +690,16 @@
       "clock.nanosleep-absolute": {
         "result": "PASS",
         "time": 1796460666.593022
+      },
+      "process.ptrace-tasks": {
+        "result": "PASS",
+        "time": 1796489952.554335
       }
     },
     "last_pass": {
-      "time": 1796483905.476377,
-      "finished_at": "2026-12-05T15:18:25+00:00",
-      "commit": "1e6e5e87ccce335c5e49e7b83d3498c84059182f",
+      "time": 1796489952.554335,
+      "finished_at": "2026-12-05T16:59:12+00:00",
+      "commit": "fed3608a97353be22c65ae6f89cf992f8c799a03",
       "checks": 1
     }
   },
