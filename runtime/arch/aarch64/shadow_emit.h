@@ -39,10 +39,14 @@ static inline uint32_t aarch64_offset_bytes(const AArch64OffsetMap *map, size_t 
 void aarch64_offset_map_free(AArch64OffsetMap map);
 
 typedef struct AArch64ShadowPage {
+    // The inline lookup's copy of a compact offset map (aarch64_page_take_offsets): offsets.compact
+    // points here then.
+    AArch64CompactOffsets compact;
     uint64_t guest_page;
     uintptr_t shadow_base;
     AArch64OffsetMap offsets;
     uint64_t generation;
+    uint64_t lookup_gen; // generation, or FN_LOOKUP_GEN_NEVER without a compact map
     size_t shadow_bytes;
     size_t main_code_bytes;
     AArch64LowStubPC *stub_pcs;
@@ -60,12 +64,14 @@ typedef struct AArch64ShadowPage {
     struct AArch64ShadowPage *next_in_bucket;
 } AArch64ShadowPage;
 
+_Static_assert(offsetof(AArch64ShadowPage, compact) == FN_PAGE_COMPACT, "FN_PAGE_COMPACT");
 _Static_assert(offsetof(AArch64ShadowPage, guest_page) == FN_PAGE_GUEST, "FN_PAGE_GUEST");
 _Static_assert(offsetof(AArch64ShadowPage, shadow_base) == FN_PAGE_SHADOW, "FN_PAGE_SHADOW");
 _Static_assert(offsetof(AArch64ShadowPage, offsets.compact) == FN_PAGE_COMPACT_OFFSETS, "FN_PAGE_COMPACT_OFFSETS");
 _Static_assert(offsetof(AArch64ShadowPage, offsets.words16) == FN_PAGE_OFFSETS16, "FN_PAGE_OFFSETS16");
 _Static_assert(offsetof(AArch64ShadowPage, offsets.words32) == FN_PAGE_OFFSETS32, "FN_PAGE_OFFSETS32");
 _Static_assert(offsetof(AArch64ShadowPage, generation) == FN_PAGE_GEN, "FN_PAGE_GEN");
+_Static_assert(offsetof(AArch64ShadowPage, lookup_gen) == FN_PAGE_LOOKUP_GEN, "FN_PAGE_LOOKUP_GEN");
 _Static_assert(offsetof(AArch64ShadowPage, immutable) == FN_PAGE_IMMUTABLE, "FN_PAGE_IMMUTABLE");
 
 typedef struct AArch64ThreadState {
@@ -84,6 +90,7 @@ typedef struct AArch64ThreadState {
     uint64_t saved_fpsr;
     uint64_t offset_target;
     _Alignas(16) unsigned char saved_v[32][16];
+    uint64_t branch_target; // FN_BRANCH_TARGET
     // Protected by the engine lock. An entry stays pinned until the thread leaves translated code.
     uint64_t shadow_epoch;
     _Atomic(int) shadow_reentry;
@@ -109,6 +116,7 @@ _Static_assert(offsetof(AArch64ThreadState, saved_fpcr) == FN_SAVED_FPCR, "FN_SA
 _Static_assert(offsetof(AArch64ThreadState, saved_fpsr) == FN_SAVED_FPSR, "FN_SAVED_FPSR");
 _Static_assert(offsetof(AArch64ThreadState, offset_target) == FN_OFFSET_TARGET, "FN_OFFSET_TARGET");
 _Static_assert(offsetof(AArch64ThreadState, saved_v) == FN_SAVED_V, "FN_SAVED_V");
+_Static_assert(offsetof(AArch64ThreadState, branch_target) == FN_BRANCH_TARGET, "FN_BRANCH_TARGET");
 
 typedef struct {
     const uint32_t *source;      // FN_CODE_WORDS guest instructions
@@ -133,7 +141,8 @@ typedef struct {
 
 // Assembly entrypoints provided by shadow_entry.S
 extern void aarch64_shadow_enter_asm(AArch64ThreadState *state, uintptr_t shadow_pc) __attribute__((noreturn));
-extern const unsigned char aarch64_shadow_bank_indirect[], aarch64_shadow_bank_direct[], aarch64_shadow_bank_indirect_end[];
+extern const unsigned char aarch64_shadow_bank_indirect[], aarch64_shadow_bank_direct[], aarch64_shadow_bank_hit[],
+    aarch64_shadow_bank_miss[], aarch64_shadow_bank_indirect_end[];
 extern void aarch64_shadow_dispatch_indirect(void);
 extern void aarch64_shadow_direct_trampoline(void);
 extern void aarch64_shadow_syscall_trampoline(void);
@@ -152,6 +161,11 @@ uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_p
 
 uint32_t aarch64_encode_b(int64_t delta_words);
 int aarch64_build_bank_header(void *header_buf, size_t header_bytes);
+// Gives `page` the offset map aarch64_translate_page returned for it, with its generation (which
+// the page must not change after): a compact map is copied into the page, where translated code's
+// inline lookups read it, and freed. aarch64_page_free_offsets frees what the page then holds.
+void aarch64_page_take_offsets(AArch64ShadowPage *page, AArch64OffsetMap offsets, uint64_t generation);
+void aarch64_page_free_offsets(AArch64ShadowPage *page);
 int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateResult *out);
 // Whether `page` was translated from a guest page that holds `source` and is as immutable as
 // `immutable`. `digest` is the SHA-256 digest of source when immutable is set (unused otherwise):
