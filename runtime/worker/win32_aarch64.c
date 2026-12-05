@@ -215,6 +215,7 @@ static const ExecHooks win_exec_hooks = {
     .invalidate = aarch64_shadow_invalidate,
     .host_block = exec_no_op,
     .host_unblock = exec_no_op,
+    .copy_out = aarch64_shadow_copy_out,
 };
 
 // ---- Program images (host/win32/image.h) -----------------------------------------------------------

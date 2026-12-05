@@ -79,10 +79,9 @@ int64_t guest_stream_readv(const GuestMemory *memory, GuestFdResource resource, 
         size_t length = vectors[index].length < remaining ? (size_t)vectors[index].length : remaining;
         if (!length) continue;
         GuestAddress address = vectors[index].base;
-        size_t valid = guest_memory_prefix(memory, address, length, GUEST_WRITE);
-        if (valid) memcpy(guest_memory_data(memory, address.value), buffer + copied, valid);
-        copied += valid;
-        if (valid != length) { result = copied ? (int64_t)copied : -LINUX_EFAULT; break; }
+        size_t written = guest_copy_out_prefix(memory, address, buffer + copied, length);
+        copied += written;
+        if (written != length) { result = copied ? (int64_t)copied : -LINUX_EFAULT; break; }
     }
     free(buffer);
     return result;

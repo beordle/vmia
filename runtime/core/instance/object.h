@@ -103,11 +103,6 @@ typedef struct KernelObjects {
 void kernel_object_table_format(KernelObjectTable *table);
 void kernel_objects_attach(KernelObjects *view, KernelObjectTable *table, KernelProcessTable *processes);
 
-static inline int kernel_object_valid(KernelObjectId id) { return id.index != 0; }
-static inline int kernel_object_same(KernelObjectId a, KernelObjectId b) {
-    return a.index == b.index && a.generation == b.generation;
-}
-
 // The object `key` names, which this process now holds: the one every process finds by that key,
 // made when there is none; a new one for an unkeyed kind. 0 with *out, -ENFILE (the table
 // is full, as Linux's file table) or -ENOMEM (no hold left).

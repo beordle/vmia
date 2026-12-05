@@ -474,11 +474,15 @@ static int64_t epoll_wait_guest(KernelTask *task, const GuestHost *host,
         if (events != stack_events) free(events);
         return -LINUX_EFAULT;
     }
-    unsigned char *output = guest_memory_data(memory, address.value);
-    for (int64_t index = 0; index < count; ++index, output += size) {
-        memset(output, 0, size);
+    for (int64_t index = 0; index < count; ++index) {
+        unsigned char output[sizeof(GuestFdEvent)] = {0};
         memcpy(output, &events[index].flags, sizeof(events[index].flags));
         memcpy(output + data_offset, &events[index].data, sizeof(events[index].data));
+        GuestAddress dst = {address.value + (size_t)index * size};
+        if (guest_copy_out_prefix(memory, dst, output, size) != size) {
+            count = -LINUX_EFAULT;
+            break;
+        }
     }
     if (events != stack_events) free(events);
     return count;
@@ -537,9 +541,14 @@ static int64_t poll_guest(KernelTask *task, const GuestHost *host,
         if (guest_memory_prefix(memory, address, bytes, GUEST_WRITE) != bytes) {
             result = -LINUX_EFAULT;
         } else {
-            unsigned char *output = guest_memory_data(memory, address.value);
-            for (uint32_t index = 0; index < count; ++index, output += sizeof(GuestPollFd))
-                memcpy(output + offsetof(GuestPollFd, revents), &fds[index].revents, sizeof(fds[index].revents));
+            for (uint32_t index = 0; index < count; ++index) {
+                GuestAddress dst = {address.value + index * sizeof(GuestPollFd) + offsetof(GuestPollFd, revents)};
+                if (guest_copy_out_prefix(memory, dst, &fds[index].revents, sizeof(fds[index].revents)) !=
+                    sizeof(fds[index].revents)) {
+                    result = -LINUX_EFAULT;
+                    break;
+                }
+            }
         }
     }
     if (fds != stack_fds) free(fds);
@@ -547,7 +556,7 @@ static int64_t poll_guest(KernelTask *task, const GuestHost *host,
         guest_memory_prefix(memory, time_address, sizeof(timeout), GUEST_WRITE) == sizeof(timeout)) {
         timeout[0] = remaining / 1000000000;
         timeout[1] = remaining % 1000000000;
-        memcpy(guest_memory_data(memory, time_address.value), timeout, sizeof(timeout));
+        (void)guest_copy_out_prefix(memory, time_address, timeout, sizeof(timeout));
     }
     return result;
 }

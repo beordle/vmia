@@ -1,5 +1,7 @@
 #include "core/task/exec_hooks.h"
 
+#include <string.h>
+
 static void no_invalidate(uint64_t start, size_t size) {
     (void)start;
     (void)size;
@@ -21,4 +23,11 @@ void exec_hooks_set(const ExecHooks *hooks) {
 
 const ExecHooks *exec_hooks(void) {
     return current;
+}
+
+size_t exec_copy_out(const GuestMemory *memory, const GuestRegion *region, GuestAddress dst,
+                     const void *src, size_t size) {
+    if (current->copy_out) return current->copy_out(memory, region, dst, src, size);
+    memcpy(guest_memory_data(memory, dst.value), src, size);
+    return size;
 }

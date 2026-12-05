@@ -110,6 +110,10 @@ void aarch64_shadow_leave_locked(AArch64ThreadState *state);
 // Guest memory [start, start + size) changes (core/task/exec_hooks.h): its translations, watches and
 // patched branches to it go, and with them all of shared code.
 void aarch64_shadow_invalidate(uint64_t start, size_t size);
+// Copy bytes from a host buffer into a validated guest range under the process lock. Only the
+// affected executable pages (including aliases of the same backing object) are unpublished.
+size_t aarch64_shadow_copy_out(const GuestMemory *memory, const GuestRegion *region, GuestAddress dst,
+                               const void *src, size_t size);
 // A write fault at guest address `guest_addr`: 1 when it was a watched page's or a shared
 // mapping's, whose watch ended (the write is to be retried), 0 when it is the guest's.
 int aarch64_shadow_write_fault(uint64_t guest_addr);

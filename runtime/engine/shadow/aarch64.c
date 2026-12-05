@@ -316,6 +316,7 @@ static void drop_watch_range(uint64_t start, size_t size) {
 }
 
 static void invalidate_locked(uint64_t start, size_t size);
+static void invalidate_code_locked(uint64_t start, size_t size);
 
 static void protect_shared(GuestRegion region, int writable) {
     engine.host->protect_shared(region.start.value, (size_t)region.size, writable);
@@ -385,6 +386,10 @@ void aarch64_shadow_invalidate(uint64_t start, size_t size) {
 static void invalidate_locked(uint64_t start, size_t size) {
     if (!size) return;
     drop_watch_range(start, size);
+    invalidate_code_locked(start, size);
+}
+
+static void invalidate_code_locked(uint64_t start, size_t size) {
     uint64_t mask = FN_CODE_SIZE - 1;
     uint64_t first = start & ~mask;
     uint64_t last = (size - 1 > UINT64_MAX - start ? UINT64_MAX : start + size - 1) & ~mask;
@@ -409,6 +414,62 @@ static void invalidate_locked(uint64_t start, size_t size) {
             }
         }
     }
+}
+
+static void invalidate_copy_aliases(const GuestMemory *memory, GuestRegion dst, uint64_t start, size_t size) {
+    uint64_t base = start < dst.start.value ? dst.start.value : start;
+    uint64_t offset = dst.offset + (base - dst.start.value);
+    uint64_t bytes = size - (base - start);
+    uint64_t available = dst.size - (base - dst.start.value);
+    if (bytes > available) bytes = available;
+    for (size_t i = 0; i < memory->region_count; ++i) {
+        GuestRegion alias = memory->regions[i];
+        if ((alias.permissions & (GUEST_SHARED | GUEST_EXEC)) != (GUEST_SHARED | GUEST_EXEC)) continue;
+        if (!kernel_object_valid(dst.object) || !kernel_object_valid(alias.object)) {
+            // Without an object identity these views may overlap anywhere.
+            invalidate_code_locked(alias.start.value, (size_t)alias.size);
+            continue;
+        }
+        if (!kernel_object_same(dst.object, alias.object)) continue;
+        uint64_t common = offset > alias.offset ? offset : alias.offset;
+        uint64_t in_write = common - offset, in_alias = common - alias.offset;
+        if (in_write >= bytes || in_alias >= alias.size) continue;
+        uint64_t overlap = bytes - in_write;
+        if (overlap > alias.size - in_alias) overlap = alias.size - in_alias;
+        invalidate_code_locked(alias.start.value + in_alias, (size_t)overlap);
+    }
+}
+
+// The copy runs under the process lock, so another thread can only publish a translation after
+// the bytes and write protections below are final. A lookup already in flight keeps its old code
+// through the existing execution epoch.
+size_t aarch64_shadow_copy_out(const GuestMemory *memory, const GuestRegion *region, GuestAddress dst,
+                               const void *src, size_t size) {
+    unsigned permissions = region->permissions;
+    if (!(permissions & (GUEST_SHARED | GUEST_EXEC))) {
+        memcpy(guest_memory_data(memory, dst.value), src, size);
+        return size;
+    }
+
+    uint64_t first = dst.value & ~(uint64_t)(FN_PAGE_SIZE - 1);
+    uint64_t last = (dst.value + size - 1) & ~(uint64_t)(FN_PAGE_SIZE - 1);
+    size_t page_bytes = (size_t)(last - first) + FN_PAGE_SIZE;
+    int guarded = (permissions & GUEST_SHARED) && engine.shared_state == SHARED_ARMED;
+    if (permissions & GUEST_SHARED) invalidate_copy_aliases(memory, *region, first, page_bytes);
+    else invalidate_code_locked(first, page_bytes);
+
+    if (guarded) {
+        // Any byte in the reopened pages may be written by another guest thread during the copy.
+        if (engine.host->protect(first, page_bytes, 1)) return 0;
+    } else if (permissions & GUEST_EXEC) {
+        for (size_t i = 0; i < engine.watch_count; ++i) {
+            Watch *watch = &engine.watches[i];
+            if (watch->page >= first && watch->page <= last && release_watch(watch)) return 0;
+        }
+    }
+    memcpy(guest_memory_data(memory, dst.value), src, size);
+    if (guarded && engine.host->protect(first, page_bytes, 0)) abort();
+    return size;
 }
 
 void aarch64_shadow_host_enter(void) {

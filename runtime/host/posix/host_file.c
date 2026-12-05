@@ -105,11 +105,22 @@ static int64_t file_read(void *object, void *buffer, size_t length, unsigned ope
 static int64_t file_write(void *object, const void *buffer, size_t length, unsigned open_flags) {
     (void)open_flags;
     HostFile *file = object;
+    // The caller's open file reference keeps a registered readiness source alive across the
+    // host call. Check the first registration under the process lock.
+    int registered = file->readiness.local != NULL;
     block_begin(file);
     ssize_t count = waiting_call(WAIT_WRITE, (uint64_t)file->fd, (uint64_t)(uintptr_t)buffer, length);
     int64_t result = result_of(count);
+    if (result > 0) {
+        if (!registered) {
+            // A concurrent epoll_ctl can register this file while the native write is in flight.
+            block_end(file);
+            if (!file->readiness.local) return result;
+            block_begin(file);
+        }
+        kernel_host_ready_refresh(&file->readiness);
+    }
     block_end(file);
-    if (result > 0) kernel_host_ready_refresh(&file->readiness);
     return result;
 }
 

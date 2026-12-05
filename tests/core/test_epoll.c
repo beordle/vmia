@@ -1,4 +1,4 @@
-// eventfd and epoll on kernel objects only (core/event/epoll.c), no host descriptors involved.
+// eventfd, epoll and readiness refreshes in core/event/epoll.c.
 
 #include "check.h"
 #include "core/event/epoll.h"
@@ -8,11 +8,13 @@
 #include "core/snapshot/snapshot.h"
 #include "core/task/clock.h"
 #include "core/task/task.h"
+#include "host/posix/host_file.h"
 
 #include <pthread.h>
 #include <string.h>
 #include <sys/timerfd.h>
 #include <time.h>
+#include <unistd.h>
 
 static int no_host_socket(GuestFdResource r, uintptr_t *s) { (void)r; (void)s; return 0; }
 static int no_other(GuestFdResource r, uint32_t q, uint32_t *m) { (void)r; (void)q; (void)m; return 0; }
@@ -212,6 +214,65 @@ static void check_timerfd_cancellation(GuestFdTable *table, KernelEpollRegistry 
     CHECK_EQ(count, 1);
 }
 
+typedef struct {
+    GuestFdTable *table;
+    int epfd;
+    int unlocked, relocked;
+} EpollRefreshClose;
+
+static void close_epoll_during_refresh(void *context) {
+    EpollRefreshClose *close = context;
+    ++close->unlocked;
+    CHECK_EQ(guest_fd_close(close->table, close->epfd), 0);
+}
+
+static void relock_after_refresh(void *context) {
+    EpollRefreshClose *close = context;
+    CHECK_EQ(close->unlocked, 1);
+    ++close->relocked;
+}
+
+static void check_epoll_refresh_lifetime(GuestFdTable *table, KernelEpollRegistry *reg) {
+    int watched = (int)kernel_eventfd_create(table, 1, GUEST_EVENT_NONBLOCK);
+    int epfd = (int)kernel_epoll_create(reg, 0);
+    CHECK(watched >= 0 && epfd >= 0);
+    if (watched < 0 || epfd < 0) return;
+    GuestFdEvent interest = {.flags = GUEST_EVENT_IN, .data = 74};
+    CHECK_EQ(kernel_epoll_ctl(reg, epfd, GUEST_EVENT_ADD, watched, interest), 0);
+    // A watched host descriptor forces a refresh while the kernel eventfd is ready.
+    int ends[2];
+    CHECK_EQ(pipe(ends), 0);
+    GuestFdResource reader;
+    CHECK_EQ(host_file_open(ends[0], NULL, NULL, &reader), 0);
+    int pipe_fd = guest_fd_add(table, reader, 0);
+    CHECK_EQ(kernel_epoll_ctl(reg, epfd, GUEST_EVENT_ADD, pipe_fd,
+                             (GuestFdEvent){.flags = GUEST_EVENT_IN}), 0);
+    EpollRefreshClose closing = {.table = table, .epfd = epfd};
+    reg->hooks = (KernelBlockHooks){.ctx = &closing, .unlock_before_sleep = close_epoll_during_refresh,
+                                   .lock_after_sleep = relock_after_refresh};
+    GuestFdEvent out = {0};
+    CHECK_EQ(kernel_epoll_wait(reg, epfd, &out, 1, 0), 1);
+    CHECK_EQ(closing.relocked, 1);
+    CHECK_EQ(out.data, interest.data);
+    CHECK(!guest_fd_get(table, epfd));
+    CHECK_EQ(guest_fd_close(table, pipe_fd), 0);
+    close(ends[1]);
+
+    // ppoll looks up the descriptor again after refresh, unlike the pinned epoll_wait.
+    epfd = (int)kernel_epoll_create(reg, 0);
+    CHECK(epfd >= 0);
+    if (epfd >= 0) {
+        closing = (EpollRefreshClose){.table = table, .epfd = epfd};
+        GuestPollFd poll = {.fd = epfd, .events = GUEST_EVENT_IN};
+        int64_t remaining = 0;
+        CHECK_EQ(kernel_poll_fds(reg, &poll, 1, &remaining), 1);
+        CHECK_EQ(closing.relocked, 1);
+        CHECK_EQ(poll.revents, 0x020); // POLLNVAL
+    }
+    CHECK_EQ(guest_fd_close(table, watched), 0);
+    reg->hooks = (KernelBlockHooks){0};
+}
+
 static void check_epoll_queue_lifetime(void) {
     static KernelInstanceShared shared;
     static GuestFdTable table;
@@ -275,6 +336,7 @@ static void check_epoll_queue_lifetime(void) {
     check_timerfd_clocks(&table, &reg);
     check_timerfd_pending_expirations(&table, &reg);
     check_timerfd_cancellation(&table, &reg, &local.instance);
+    check_epoll_refresh_lifetime(&table, &reg);
     guest_fd_table_close_all(&table);
     kernel_current = NULL;
     kernel_local_instance_destroy(&local);

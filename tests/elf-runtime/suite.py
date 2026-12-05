@@ -35,6 +35,7 @@ ELF_JIT_ALIAS = 'rewrite.elf-jit-alias-aarch64'
 ELF_JIT_THREADS = 'rewrite.elf-jit-inflight-aarch64'
 ELF_JIT_SHADOW = 'rewrite.elf-jit-shadow-aarch64'
 ELF_JIT_BATCH = 'rewrite.elf-jit-batch-aarch64'
+ELF_JIT_READBACK = 'rewrite.elf-jit-readback-aarch64'
 ELF_JIT_RECLAIM = 'rewrite.elf-jit-reclaim-aarch64'
 ELF_JIT_CASES = (ELF_JIT_ALIAS, ELF_JIT_THREADS)
 FD_EVENTS_CASE = 'fd.epoll-eventfd-aarch64'
@@ -69,7 +70,7 @@ NODE_HTTP_OUTPUT = b'Linux Node HTTP loopback returned 42\n'
 PYTHON_CASES = ('python.eval', 'python.script', 'python.stdlib')
 CLI_CASES = ('cli.rg', 'cli.vim', 'cli.tmux-version', 'cli.tmux-session')
 RUNTIME_MAC_CASES = (('core.fd-table', SECCOMP_CASE, MEMFD_REOPEN_CASE, 'loader.static-pie', 'isolation.raw-open', 'isolation.inherited-fd')
-                     + ELF_JIT_CASES + (ELF_JIT_SHADOW, ELF_JIT_BATCH, ELF_JIT_RECLAIM, FD_EVENTS_CASE, VDSO_CASE))
+                     + ELF_JIT_CASES + (ELF_JIT_SHADOW, ELF_JIT_BATCH, ELF_JIT_READBACK, ELF_JIT_RECLAIM, FD_EVENTS_CASE, VDSO_CASE))
 X86_TLS_CASES = {
     'thread.tls-x86-64': ('single', b'x86-64 TLS preserved\n'),
     'thread.clone-tls-x86-64': ('multi', b'x86-64 thread TLS and join OK\n'),
@@ -444,14 +445,14 @@ def check_tmux_session(command, timeout):
         time.sleep(0.05)
 
 
-def start_instance(launcher, root, control, supervisors, home=None, serial=()):
+def start_instance(launcher, root, control, supervisors, home=None, serial=(), environment=None):
     command = [launcher, 'instance', '--rootfs', root]
     if home is not None:
         command += ['--home', home]
     for host_path, guest_path in serial:
         command += ['--serial', host_path, guest_path]
     process = subprocess.Popen([*command, control],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=environment)
     supervisors.append((control, process))
     deadline = time.monotonic() + 10
     while not control.is_socket():
@@ -473,9 +474,9 @@ def clean_instances(supervisors):
         supervisor.stderr.close()
 
 
-def run_instance_probe(binary, launcher):
+def run_instance_probe(binary, launcher, *arguments, environment=None):
     if launcher is None:
-        return run([binary])
+        return run([binary, *arguments], environment=environment)
     with tempfile.TemporaryDirectory(prefix='elfrun-probe-', dir='/private/tmp') as temporary:
         root = Path(temporary) / 'root'
         root.mkdir()
@@ -483,8 +484,8 @@ def run_instance_probe(binary, launcher):
         control = Path(temporary) / 'control.sock'
         supervisors = []
         try:
-            start_instance(launcher, root, control, supervisors)
-            return run([launcher, 'run', '--instance', control, '/probe'])
+            start_instance(launcher, root, control, supervisors, environment=environment)
+            return run([launcher, 'run', '--instance', control, '/probe', *arguments], environment=environment)
         finally:
             clean_instances(supervisors)
 
@@ -1146,6 +1147,23 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
                         command = [worker, 'run', binary] if macos else [binary]
                         record.update(check_elf_jit_shadow(command, macos))
+                    elif case == ELF_JIT_READBACK:
+                        source = 'jit_publish_batch_aarch64.c'
+                        macos = args.backend == 'macos-runtime'
+                        binary = cross_compile_pie(source) if macos else compile_fixture(
+                            source, '-ffreestanding', '-ffixed-x18', '-fno-stack-protector', '-mno-outline-atomics', '-fPIE',
+                            '-nostdlib', '-pie', '-Wl,--no-dynamic-linker,-z,max-page-size=16384')
+                        record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
+                        precise = run_instance_probe(binary, worker if macos else None, 'precise',
+                                                     environment=clean_environment(ELFRUN_SYSCALL_STATS='1'))
+                        expect(precise, 0, b'JIT reads: hot ordinary buffers, exact RWX and shared alias updates OK\n')
+                        if macos:
+                            counts = re.findall(rb'indirect_misses=(\d+)', precise.stderr)
+                            # Cold entries and 32 rewrites of one shared page. The other backing
+                            # offset and ordinary I/O must not contribute misses in the loop.
+                            require(counts and max(map(int, counts)) < 52,
+                                    'read/writeback evicted unrelated cached JIT code')
+                            record['indirect_misses'] = max(map(int, counts))
                     elif case == ELF_JIT_BATCH:
                         source = 'jit_publish_batch_aarch64.c'
                         macos = args.backend == 'macos-runtime'
@@ -1449,7 +1467,8 @@ def main():
                         choices=(ABI_CASES + NATIVE_CASES + tuple(THREAD_CASES)
                                  + ('isolation.raw-open', 'isolation.inherited-fd') + ALPINE_CASES + ALPINE_MAC_ONLY
                                  + X86_LINUX_CASES + ELF_JIT_CASES
-                                 + (ELF_JIT_SHADOW, ELF_JIT_BATCH, ELF_JIT_RECLAIM, FIXED_ELF_CASE, CLAUDE_VERSION_CASE)
+                                 + (ELF_JIT_SHADOW, ELF_JIT_BATCH, ELF_JIT_READBACK, ELF_JIT_RECLAIM,
+                                    FIXED_ELF_CASE, CLAUDE_VERSION_CASE)
                                  + NODE_CASES + WINDOWS_NODE_CASES + PYTHON_CASES + CLI_CASES
                                  + (FD_EVENTS_CASE, TCP_HTTP_CASE, DNS_CACHE_CASE, *DESKTOP_CHECKPOINT_CASES,
                                     UDP_CASE, INSTANCE_CASE, VFS_INSTALL_CASE, GVISOR_COMMON_CASE, WINDOWS_ISOLATION_CASE,
@@ -1490,6 +1509,7 @@ def main():
         print(f'{ELF_JIT_THREADS}\tmacos-runtime (AArch64)')
         print(f'{ELF_JIT_SHADOW}\tmacos-runtime, linux-native (AArch64)')
         print(f'{ELF_JIT_BATCH}\tmacos-runtime, linux-native (AArch64)')
+        print(f'{ELF_JIT_READBACK}\tmacos-runtime, linux-native (AArch64)')
         print(f'{ELF_JIT_RECLAIM}\tmacos-runtime (AArch64)')
         print(f'{FD_EVENTS_CASE}\tmacos-runtime, linux-native (AArch64)')
         for case in NODE_CASES:
@@ -1553,7 +1573,7 @@ def main():
     if CLAUDE_VERSION_CASE in (args.case or ()) and (
             not args.claude_elf or not args.rootfs or (args.backend == 'linux-native' and not args.linux_chroot)):
         parser.error('app.claude-version-arm64 requires --claude-elf and --rootfs (with --linux-chroot on Linux)')
-    if set(args.case or ()) & {FD_EVENTS_CASE, ELF_JIT_SHADOW, ELF_JIT_BATCH, UDP_CASE} and host_arch != 'aarch64':
+    if set(args.case or ()) & {FD_EVENTS_CASE, ELF_JIT_SHADOW, ELF_JIT_BATCH, ELF_JIT_READBACK, UDP_CASE} and host_arch != 'aarch64':
         parser.error('the selected FD or JIT shadow fixture requires AArch64')
     node_selected = any(case in NODE_CASES for case in (args.case or ()))
     python_selected = any(case in PYTHON_CASES for case in (args.case or ()))
@@ -1631,7 +1651,7 @@ def main():
             parser.error('Alpine Linux rootfs cases require --linux-chroot')
         cases = args.case or ((ABI_CASES if args.rootfs else ()) + NATIVE_CASES + tuple(THREAD_CASES)
                               + (ALPINE_CASES if args.linux_chroot else ())
-                              + ((ELF_JIT_ALIAS, ELF_JIT_SHADOW, ELF_JIT_BATCH, FD_EVENTS_CASE)
+                              + ((ELF_JIT_ALIAS, ELF_JIT_SHADOW, ELF_JIT_BATCH, ELF_JIT_READBACK, FD_EVENTS_CASE)
                                  if host_arch == 'aarch64' else ())
                               + (X86_LINUX_CASES if host_arch == 'x86_64' else ()))
         if not args.rootfs and set(cases) & set(ABI_CASES):
