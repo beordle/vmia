@@ -31,6 +31,8 @@ SIZE_TIMEOUT = {'small': 60.0, 'medium': 300.0, 'large': 900.0, 'enormous': 3600
 CXXFLAGS = ('-std=c++17', '-Wno-deprecated-declarations', '-Wno-unused-command-line-argument')
 LIST_TIMEOUT = 60
 GTEST_MARKER = re.compile(r'^\[ *(RUN|OK|FAILED|SKIPPED) *\] (\S+?)(?:,| \(|$)')
+# NewTempAbsPath()'s names, 'gvisor_test_temp_<counter>_<nanoseconds>': the time changes every run.
+TEMP_NAME = re.compile(r'\bgvisor_test_temp_\d+_\d+')
 
 
 # The libraries, as vendored components: where their sources are, how to compile them.
@@ -400,7 +402,7 @@ class Gvisor(common.Bridge):
                   'failed': len(re.findall(r'^\[  FAILED  \] \S+\.\S+?(?:,| \(|$)', text, re.M)),
                   'skipped': len(re.findall(r'^\[  SKIPPED \] \S+\.\S+?(?:,| \(|$)', text, re.M))}
         message = _first_failure(text)
-        signature = common.normalise(message) if message else ''
+        signature = common.normalise(TEMP_NAME.sub('gvisor_test_temp_N_N', message)) if message else ''
         errnos = common.errno_names(message) if message else ()
         call = common.failing_call(message)
         if completed.timed_out:
