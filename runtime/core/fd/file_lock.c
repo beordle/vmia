@@ -1,0 +1,251 @@
+// Linux advisory file locks: lock sets, and the locks that core/ keeps (file_lock.h).
+
+#include "file_lock.h"
+#include "../errno_map.h"
+#include "fd_events.h"
+
+#include <stdatomic.h>
+#include <stdlib.h>
+
+int kernel_lock_range(const LinuxFlock *request, int64_t base, int64_t *start, int64_t *end) {
+    if (__builtin_add_overflow(base, request->start, start)) return -LINUX_EOVERFLOW;
+    if (request->len == 0) {
+        *end = INT64_MAX;
+    } else if (request->len > 0) {
+        if (__builtin_add_overflow(*start, request->len, end)) return -LINUX_EOVERFLOW;
+    } else {
+        *end = *start;
+        *start += request->len;
+    }
+    return *start < 0 ? -LINUX_EINVAL : 0;
+}
+
+// ---- Lock sets ----------------------------------------------------------------------------------
+
+static int same_file(KernelFileId a, KernelFileId b) { return a.dev == b.dev && a.ino == b.ino; }
+
+static int same_owner(const KernelLockRecord *a, const KernelLockRecord *b) {
+    return a->kind == b->kind && a->owner == b->owner && same_file(a->file, b->file);
+}
+
+static int overlap(const KernelLockRecord *lock, int64_t start, int64_t end) {
+    return lock->start < end && start < lock->end;
+}
+
+static const KernelLockRecord *find_conflict(const KernelLockRecord *records, size_t count,
+                                             const KernelLockRecord *request, int write) {
+    for (size_t index = 0; index < count; ++index) {
+        const KernelLockRecord *lock = &records[index];
+        if ((lock->kind == KERNEL_LOCK_FLOCK) != (request->kind == KERNEL_LOCK_FLOCK) || !same_file(lock->file, request->file) ||
+            (lock->kind == request->kind && lock->owner == request->owner))
+            continue;
+        if (overlap(lock, request->start, request->end) && (lock->write || write)) return lock;
+    }
+    return NULL;
+}
+
+// Takes [request->start, request->end) out of the locks of the request's owner, splitting the one
+// that reaches past both ends. A split needs one free record, which the caller has made sure of.
+// Returns whether anything was taken.
+static int carve(KernelLockRecord *records, size_t *count, const KernelLockRecord *request) {
+    int64_t start = request->start, end = request->end;
+    int changed = 0, split = 0;
+    KernelLockRecord tail;
+    size_t kept = 0;
+    for (size_t index = 0; index < *count; ++index) {
+        KernelLockRecord lock = records[index];
+        if (!same_owner(&lock, request) || !overlap(&lock, start, end)) {
+            records[kept++] = lock;
+            continue;
+        }
+        changed = 1;
+        if (lock.start < start && end < lock.end) {
+            tail = lock;
+            tail.start = end;
+            split = 1;
+        }
+        if (lock.start < start) {
+            lock.end = start;
+            records[kept++] = lock;
+        } else if (end < lock.end) {
+            lock.start = end;
+            records[kept++] = lock;
+        }
+    }
+    if (split) records[kept++] = tail;
+    *count = kept;
+    return changed;
+}
+
+// Sets the request's lock (`unlock`: takes it away) over its range. Returns whether the set
+// changed, or -LINUX_ENOLCK without room (nothing changed).
+static int apply(KernelLockRecord *records, size_t *count, size_t capacity, const KernelLockRecord *request,
+                 int unlock) {
+    int splits = 0;
+    for (size_t index = 0; index < *count; ++index) {
+        const KernelLockRecord *lock = &records[index];
+        if (!same_owner(lock, request)) continue;
+        if (!unlock && lock->write == request->write && lock->start <= request->start && request->end <= lock->end)
+            return 0; // held already
+        if (lock->start < request->start && request->end < lock->end) splits = 1;
+    }
+    if (*count + (size_t)splits + (size_t)!unlock > capacity) return -LINUX_ENOLCK;
+    int changed = carve(records, count, request);
+    if (unlock) return changed;
+    // The new lock absorbs the owner's locks of its type that it touches.
+    KernelLockRecord added = *request;
+    size_t kept = 0;
+    for (size_t index = 0; index < *count; ++index) {
+        KernelLockRecord lock = records[index];
+        if (same_owner(&lock, &added) && lock.write == added.write &&
+            (lock.end == added.start || lock.start == added.end)) {
+            if (lock.start < added.start) added.start = lock.start;
+            if (lock.end > added.end) added.end = lock.end;
+            continue;
+        }
+        records[kept++] = lock;
+    }
+    records[kept++] = added;
+    *count = kept;
+    return 1;
+}
+
+int kernel_lock_set_try(KernelLockRecord *records, size_t *count, size_t capacity, KernelLockMode mode, int type,
+                        const KernelLockRecord *request, KernelLockRecord *conflict, int *changed) {
+    *changed = 0;
+    KernelLockRecord wanted = *request;
+    wanted.write = type == LINUX_F_WRLCK;
+    // flock replaces the owner's lock: the old one goes first, even when the new one waits. A
+    // flock lock covers the whole file, so taking it away splits nothing.
+    if (wanted.kind == KERNEL_LOCK_FLOCK && mode != KERNEL_LOCK_TEST) *changed = carve(records, count, &wanted);
+    const KernelLockRecord *found = type == LINUX_F_UNLCK ? NULL : find_conflict(records, *count, &wanted, wanted.write);
+    if (found) {
+        if (conflict) *conflict = *found;
+        return -LINUX_EAGAIN;
+    }
+    if (mode == KERNEL_LOCK_TEST) return 0;
+    int applied = apply(records, count, capacity, &wanted, type == LINUX_F_UNLCK);
+    if (applied < 0) return applied;
+    *changed |= applied;
+    return 0;
+}
+
+int kernel_lock_set_drop(KernelLockRecord *records, size_t *count, int posix, uint64_t owner) {
+    size_t kept = 0;
+    for (size_t index = 0; index < *count; ++index) {
+        if (records[index].owner == owner && (records[index].kind == KERNEL_LOCK_POSIX) == (posix != 0)) continue;
+        records[kept++] = records[index];
+    }
+    int dropped = kept != *count;
+    *count = kept;
+    return dropped;
+}
+
+void kernel_lock_report(LinuxFlock *answer, const KernelLockRecord *conflict) {
+    if (!conflict) {
+        answer->type = LINUX_F_UNLCK;
+        return;
+    }
+    *answer = (LinuxFlock){.type = conflict->write ? LINUX_F_WRLCK : LINUX_F_RDLCK, .whence = 0,
+                           .start = conflict->start,
+                           .len = conflict->end == INT64_MAX ? 0 : conflict->end - conflict->start,
+                           .pid = conflict->pid};
+}
+
+// ---- The locks core/ keeps ----------------------------------------------------------------------
+
+// All of the process's locks, a lock set under one mutex (a level 5 object lock, waiter.h);
+// waiters for a lock sleep on `waiters`, which every change notifies with the mutex held.
+// `count` mirrors `used` for a look without the mutex.
+static struct {
+    _Atomic int state; // 0 before initialization, 1 during, 2 after
+    _Atomic size_t count;
+    KernelMutex lock;
+    KernelWaiterQueue waiters;
+    KernelLockRecord *records;
+    size_t used, capacity;
+} table;
+
+static void ensure_initialized(void) {
+    if (atomic_load_explicit(&table.state, memory_order_acquire) == 2) return;
+    int expected = 0;
+    if (atomic_compare_exchange_strong(&table.state, &expected, 1)) {
+        kernel_mutex_init(&table.lock);
+        kernel_wq_init(&table.waiters);
+        atomic_store_explicit(&table.state, 2, memory_order_release);
+        return;
+    }
+    while (atomic_load_explicit(&table.state, memory_order_acquire) != 2) {}
+}
+
+// Makes room for any one request (KERNEL_LOCK_SET_SLACK). 0 or -LINUX_ENOMEM.
+static int make_room(void) {
+    if (table.used + KERNEL_LOCK_SET_SLACK <= table.capacity) return 0;
+    size_t capacity = table.capacity ? table.capacity * 2 : 16;
+    KernelLockRecord *records = realloc(table.records, capacity * sizeof(*records));
+    if (!records) return -LINUX_ENOMEM;
+    table.records = records;
+    table.capacity = capacity;
+    return 0;
+}
+
+int kernel_file_lock(KernelFileId file, const void *owner, int is_flock, KernelLockMode mode, int *type,
+                     int64_t *start, int64_t *end, const KernelBlockHooks *block) {
+    ensure_initialized();
+    KernelLockRecord request = {
+        .file = file, .owner = (uint64_t)(uintptr_t)owner, .start = *start, .end = *end, .pid = -1,
+        .kind = is_flock ? KERNEL_LOCK_FLOCK : owner ? KERNEL_LOCK_OFD : KERNEL_LOCK_POSIX};
+    // The process's POSIX locks are not recorded (file_lock.h): they are only looked at.
+    KernelLockMode look = owner ? mode : KERNEL_LOCK_TEST;
+    KernelThreadBlocker blocker;
+    int waiting = 0;
+    int result;
+    kernel_mutex_lock(&table.lock);
+    for (;;) {
+        if ((result = make_room())) break;
+        KernelLockRecord conflict;
+        int changed;
+        result = kernel_lock_set_try(table.records, &table.used, table.capacity, look, *type, &request, &conflict,
+                                     &changed);
+        atomic_store(&table.count, table.used);
+        if (changed) kernel_wq_notify(&table.waiters, GUEST_EVENT_IN);
+        if (mode == KERNEL_LOCK_TEST) {
+            if (result == -LINUX_EAGAIN) {
+                *type = conflict.write ? LINUX_F_WRLCK : LINUX_F_RDLCK;
+                *start = conflict.start;
+                *end = conflict.end;
+                result = 0;
+            } else {
+                *type = LINUX_F_UNLCK;
+            }
+            break;
+        }
+        if (result != -LINUX_EAGAIN || mode == KERNEL_LOCK_TRY) break;
+        // Wait for a change, subscribed before the table is let go so that none is missed.
+        if (!waiting) kernel_blocker_init(&blocker);
+        waiting = 1;
+        kernel_blocker_reset(&blocker);
+        KernelWaiter waiter = {.blocker = &blocker};
+        kernel_wq_add(&table.waiters, &waiter);
+        kernel_mutex_unlock(&table.lock);
+        if (block && block->unlock_before_sleep) block->unlock_before_sleep(block->ctx);
+        result = kernel_blocker_wait_interruptible(&blocker, -1);
+        if (block && block->lock_after_sleep) block->lock_after_sleep(block->ctx);
+        kernel_wq_remove(&table.waiters, &waiter);
+        kernel_mutex_lock(&table.lock);
+        if (result) break;
+    }
+    kernel_mutex_unlock(&table.lock);
+    if (waiting) kernel_blocker_destroy(&blocker);
+    return result;
+}
+
+void kernel_file_locks_release(const void *owner) {
+    if (!atomic_load_explicit(&table.count, memory_order_acquire)) return;
+    kernel_mutex_lock(&table.lock);
+    if (kernel_lock_set_drop(table.records, &table.used, 0, (uint64_t)(uintptr_t)owner)) {
+        atomic_store(&table.count, table.used);
+        kernel_wq_notify(&table.waiters, GUEST_EVENT_IN);
+    }
+    kernel_mutex_unlock(&table.lock);
+}

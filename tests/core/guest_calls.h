@@ -3,12 +3,12 @@
 
 // A guest's file system calls for tests/core: guest memory in an arena, a descriptor table and a
 // mount table (`files`), and one helper per call, which goes through kernel_files_operation
-// (core/sys_file.h) as a guest's would. A test mounts what it needs on `files`.
+// (core/fd/sys_file.h) as a guest's would. A test mounts what it needs on `files`.
 
 #include "abi_wire.h"
 #include "check.h"
 #include "errno_map.h"
-#include "sys_file.h"
+#include "fd/sys_file.h"
 
 #include <stdlib.h>
 #include <string.h>

@@ -1,5 +1,5 @@
 // The FUSE connection (core/fs/fuse/conn.h) and the instance's mount namespace
-// (core/mount_space.h), over an instance in shared memory (core/instance.h): INIT (offered flags,
+// (core/mount_space.h), over an instance in shared memory (core/instance/instance.h): INIT (offered flags,
 // accepted and refused protocols, max_write), requests and replies with unique ids, the ENOSYS
 // cache, notifications moving the cache generations, malformed replies, open file records and
 // their holders (RELEASE once, also for a process that died), umount (DESTROY, then ENODEV),
@@ -10,7 +10,7 @@
 #include "check.h"
 #include "errno_map.h"
 #include "fs/fuse/conn.h"
-#include "instance.h"
+#include "instance/instance.h"
 
 #include <linux/futex.h>
 #include <pthread.h>

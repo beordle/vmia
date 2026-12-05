@@ -82,7 +82,7 @@ int resolve_image(const char *spec, const char *req_platform, char rootfs_out[PA
 // The guest's libraries and configuration as an ELFROOT3 image (core/fs/imagefs.h), as
 // tools/pack_rootfs.py makes it: directories, regular files and symbolic links keep their
 // modes, links stay links wherever they point, and hard links share one copy of their data. A file
-// is root's unless the guest gave it an owner (its user.vmia.owner attribute, core/owner.h).
+// is root's unless the guest gave it an owner (its user.vmia.owner attribute, core/fd/owner.h).
 typedef struct {
     char *guest_name;
     char *host_path; // a regular file's, else NULL
@@ -102,7 +102,7 @@ static uint32_t le32_at(const unsigned char *bytes) {
     return (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8 | (uint32_t)bytes[2] << 16 | (uint32_t)bytes[3] << 24;
 }
 
-// The owner the guest recorded for a host file (core/owner.h: version 1, flags, uid at 4, gid at
+// The owner the guest recorded for a host file (core/fd/owner.h: version 1, flags, uid at 4, gid at
 // 8, mode bits at 12), over the mode's permission bits; root's when there is none.
 static void pack_owner(const char *path, PackEntry *entry) {
     unsigned char record[16];

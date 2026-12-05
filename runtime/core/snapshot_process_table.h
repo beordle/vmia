@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_CORE_SNAPSHOT_PROCESS_TABLE_H
 
 // The PROCESS_TABLE section of a snapshot (refactor/11-snapshot.md, "进程表和身份"): what the
-// instance's process table (core/process_table.h) holds, written field by field, which a restore
+// instance's process table (core/instance/process_table.h) holds, written field by field, which a restore
 // makes into the table of the restoring build, whatever that build's memory layout is.
 //
 // Version 1 (this build's):
@@ -30,7 +30,7 @@
 // (kernel_cred_initial); and the table has no standard user or set-ID setting, so it takes this
 // worker's (kernel_identity).
 
-#include "process_table.h"
+#include "instance/process_table.h"
 #include "snapshot.h"
 
 enum { SNAPSHOT_PROCESS_TABLE_VERSION = 1 };

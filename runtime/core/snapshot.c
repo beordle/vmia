@@ -5,17 +5,17 @@
 #include "net/unix_socket.h"
 #include "../abi/guest_abi.h"
 #include "clock.h"
-#include "epoll.h"
+#include "event/epoll.h"
 #include "errno_map.h"
 #include "fs/kernfs.h"
 #include "fs/overlayfs.h"
-#include "instance.h"
-#include "kernel_lock.h"
+#include "instance/instance.h"
+#include "event/kernel_lock.h"
 #include "mount_space.h"
 #include "signalfd.h"
 #include "snapshot_process_table.h"
 #include "sys_cred.h"
-#include "sys_file.h"
+#include "fd/sys_file.h"
 #include "sys_process.h"
 #include "sys_signal.h"
 #include "vdso.h"
@@ -543,7 +543,7 @@ struct KernelTmpFs *kernel_snapshot_tmpfs_named(const KernelFiles *files, const 
     return NULL;
 }
 
-// The tmpfs a shared mapping's object (GuestRegion.object, core/object.h) is a file of, with its
+// The tmpfs a shared mapping's object (GuestRegion.object, core/instance/object.h) is a file of, with its
 // inode; NULL for an object of another kind.
 static KernelTmpFs *tmpfs_of_object(const KernelFiles *files, const GuestMemory *memory, KernelObjectId object,
                                     uint64_t *ino) {
@@ -551,9 +551,14 @@ static KernelTmpFs *tmpfs_of_object(const KernelFiles *files, const GuestMemory 
     if (!kernel_object_valid(object) || !memory->objects || kernel_object_key(memory->objects, object, &key) ||
         key.kind != KERNEL_OBJECT_TMPFS_NODE)
         return NULL;
+    return kernel_snapshot_tmpfs_identity(files, key.key[0], ino);
+}
+
+// (core/snapshot.h)
+struct KernelTmpFs *kernel_snapshot_tmpfs_identity(const KernelFiles *files, uint64_t identity, uint64_t *ino) {
     for (unsigned index = 0; index < files->mount_count; ++index) {
         KernelTmpFs *fs = tmpfs_of(files, index);
-        if (fs && !kernel_tmpfs_identity_ino(fs, key.key[0], ino)) return fs;
+        if (fs && !kernel_tmpfs_identity_ino(fs, identity, ino)) return fs;
     }
     return NULL;
 }
@@ -754,7 +759,7 @@ static int put_dns_map(KernelSnapshotSave *save, SnapshotWriter *out) {
 static int put_mounts(KernelSnapshotSave *save, SnapshotWriter *out) {
     // A mount made at run time (mount(2)) is the instance's, whether this process looked at it
     // yet or not. Neither the mount namespace nor what serves it (a FUSE daemon's connection,
-    // core/channel.h, whose message bytes are never saved) is part of a snapshot.
+    // core/instance/channel.h, whose message bytes are never saved) is part of a snapshot.
     KernelMountRecord record;
     if (!kernel_mount_space_any(save->process->instance, &record)) {
         const KernelFsType *type = kernel_fs_type_at(record.type);
@@ -933,6 +938,9 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
 
 int kernel_snapshot_take(KernelTask *control, KernelSnapshotSave *save, SnapshotWriter *out) {
     KernelProcess *process = save->process;
+    // The descriptor table and the file state (FD), then the thread list (SIGNAL), in the order
+    // of the hierarchy.
+    kernel_lock_acquire(control, KSYS_LOCK_FD);
     kernel_lock_acquire(control, KSYS_LOCK_SIGNAL);
     kernel_lock_host(control); // a worker that locks for itself (KERNEL_LOCKS_HOST)
     kernel_signal_freeze(control);
@@ -1037,7 +1045,7 @@ typedef struct {
     // The run of shared mappings that one host mapping holds (restore_region): it is mapped up to
     // `shared_end`, and its next region may start at `shared_next`. Within it, the gaps between
     // its regions, which go once every region is in (finish_memory). The run is one object of
-    // shared anonymous memory (core/object.h), from `shared_start` on.
+    // shared anonymous memory (core/instance/object.h), from `shared_start` on.
     uint64_t shared_start, shared_end, shared_next;
     KernelObjectId shared_object;
     uint64_t (*gaps)[2];

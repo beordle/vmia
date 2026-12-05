@@ -63,7 +63,7 @@ enum {
 };
 
 // A thread's credentials: Linux's struct cred, kept in the process table's record
-// (core/process_table.h). A snapshot writes them field by field (core/snapshot_process_table.h).
+// (core/instance/process_table.h). A snapshot writes them field by field (core/snapshot_process_table.h).
 typedef struct KernelCredentials {
     uint32_t uid, euid, suid, fsuid;
     uint32_t gid, egid, sgid, fsgid;

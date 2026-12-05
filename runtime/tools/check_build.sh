@@ -265,7 +265,7 @@ check_A() {
         fail A "source layout (tools/check_layout.sh)"
         return
     fi
-    files="$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c) $(runtime_sources "$runtime" host-linux)"
+    files="$(ls "$runtime"/core/*.c "$runtime"/core/fd/*.c "$runtime"/core/event/*.c "$runtime"/core/instance/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c) $(runtime_sources "$runtime" host-linux)"
     # shellcheck disable=SC2046 # "-I DIR" pairs; paths contain no spaces
     if compile_each A "$out/A" "$cc" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
             $(runtime_cflags "$runtime" host-linux); then
@@ -277,7 +277,7 @@ check_A() {
 
 check_B() {
     need_zig B || return 0
-    files=$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c "$runtime"/display/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c "$runtime"/engine/shadow/aarch64.c "$runtime"/abi/aarch64/*.c "$runtime"/abi/*.c \
+    files=$(ls "$runtime"/core/*.c "$runtime"/core/fd/*.c "$runtime"/core/event/*.c "$runtime"/core/instance/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c "$runtime"/display/*.c "$runtime"/host/darwin/*.c "$runtime"/arch/aarch64/*.c "$runtime"/engine/shadow/aarch64.c "$runtime"/abi/aarch64/*.c "$runtime"/abi/*.c \
                "$runtime"/arch/aarch64/*.S "$runtime"/worker/darwin_*.c)
     # shellcheck disable=SC2046
     set -- "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" \

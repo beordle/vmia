@@ -7,11 +7,11 @@
 #include "check.h"
 #include "clock.h"
 #include "errno_map.h"
-#include "kernel_lock.h"
+#include "event/kernel_lock.h"
 #include "sys_process.h"
 #include "sys_signal.h"
 #include "sys_task.h"
-#include "waiter.h"
+#include "event/waiter.h"
 #include "abi/guest_abi.h"
 #include "abi/x86_64/context.h"
 

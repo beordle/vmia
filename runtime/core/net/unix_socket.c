@@ -2,16 +2,16 @@
 //
 // An open file is a UnixFile: the endpoint's reference and the description's status flags. The
 // process keeps one KernelUnixLocal per endpoint it has open files of, with the wake watch its
-// waiters sleep on (core/wake.h). Every call that may wait tries, and on -EAGAIN subscribes, arms
+// waiters sleep on (core/event/wake.h). Every call that may wait tries, and on -EAGAIN subscribes, arms
 // and tries again before it sleeps with the process's locks released; guest memory is checked
 // again on every try, since another thread may have unmapped it meanwhile.
 
 #include "unix_socket.h"
 #include "../errno_map.h"
-#include "../fd_events.h"
-#include "../fs.h"
-#include "../instance.h"
-#include "../kernel_lock.h"
+#include "../fd/fd_events.h"
+#include "../fd/files.h"
+#include "../instance/instance.h"
+#include "../event/kernel_lock.h"
 #include "../socket.h"
 #include "../sys_signal.h"
 #include "../task.h"
@@ -554,8 +554,17 @@ static Instance *instance_of(void) {
     return task && task->process ? task->process->instance : NULL;
 }
 
-// The files of SCM_RIGHTS `fds` as rights: sockets by reference, host files held by the broker.
-// On failure nothing is left held.
+// Lets go of what right `right` keeps that is not a socket: a broker hold, a description's pin.
+static void release_right(Instance *instance, const KernelUnixRight *right) {
+    if (right->kind == KERNEL_UNIX_RIGHT_HANDLE && instance && instance->release_handle)
+        instance->release_handle(instance, right->hold);
+    else if (right->kind == KERNEL_UNIX_RIGHT_DESCRIPTION && instance && instance->objects)
+        kernel_object_pin(instance->objects, right->description, -1);
+}
+
+// The files of SCM_RIGHTS `fds` as rights: sockets by reference, host files held by the broker,
+// files whose open file description the instance keeps (a tmpfs file's, core/fd/description.h)
+// by their record, which the right pins. On failure nothing is left held.
 static int collect_rights(UnixFile *self, const GuestSockets *sockets, const int32_t *fds, unsigned count,
                           KernelUnixRight *rights) {
     Instance *instance = instance_of();
@@ -583,6 +592,15 @@ static int collect_rights(UnixFile *self, const GuestSockets *sockets, const int
                 rights[index] = (KernelUnixRight){.kind = KERNEL_UNIX_RIGHT_HANDLE,
                                                   .open_flags = open_flags < 0 ? KOPEN_RDWR : (unsigned)open_flags,
                                                   .hold = hold};
+        } else if (instance && instance->objects && resource->ops && resource->ops->share &&
+                   !kernel_description_share(instance->descriptions, description)) {
+            KernelObjectId id = kernel_description_id(description);
+            int open_flags = resource->ops->get_flags ? resource->ops->get_flags(resource->metadata) : KOPEN_RDWR;
+            error = kernel_object_pin(instance->objects, id, 1);
+            if (!error)
+                rights[index] = (KernelUnixRight){.kind = KERNEL_UNIX_RIGHT_DESCRIPTION,
+                                                  .open_flags = open_flags < 0 ? KOPEN_RDWR : (unsigned)open_flags,
+                                                  .description = id};
         } else {
             // Process-scoped objects (epoll, eventfd, timerfd, signalfd, in-memory pipes and files,
             // /dev/fuse, internet sockets) do not travel (refactor/14-unix-sockets.md, section 6).
@@ -592,18 +610,14 @@ static int collect_rights(UnixFile *self, const GuestSockets *sockets, const int
         if (error) break;
     }
     if (error) {
-        for (unsigned taken = 0; taken < index; ++taken)
-            if (rights[taken].kind == KERNEL_UNIX_RIGHT_HANDLE && instance && instance->release_handle)
-                instance->release_handle(instance, rights[taken].hold);
+        for (unsigned taken = 0; taken < index; ++taken) release_right(instance, &rights[taken]);
     }
     return error;
 }
 
 static void release_rights(const KernelUnixRight *rights, unsigned count) {
     Instance *instance = instance_of();
-    for (unsigned index = 0; index < count; ++index)
-        if (rights[index].kind == KERNEL_UNIX_RIGHT_HANDLE && instance && instance->release_handle)
-            instance->release_handle(instance, rights[index].hold);
+    for (unsigned index = 0; index < count; ++index) release_right(instance, &rights[index]);
 }
 
 // A received file as a descriptor of this process: 0 or the descriptor, or an error with the
@@ -614,6 +628,17 @@ static int install_right(UnixFile *self, const GuestSockets *sockets, const Kern
     if (right->kind == KERNEL_UNIX_RIGHT_ENDPOINT)
         return install(view, sockets->files, right->endpoint, right->open_flags, cloexec);
     Instance *instance = instance_of();
+    if (right->kind == KERNEL_UNIX_RIGHT_DESCRIPTION) {
+        int error = -LINUX_EOPNOTSUPP;
+        GuestFileDescription *file = instance ? kernel_description_receive(instance->descriptions, sockets->files,
+                                                                           sockets->kernel_files, right->description,
+                                                                           right->open_flags, &error)
+                                              : NULL;
+        // The file holds the record now (or there is none): the right's pin goes, unless it stays.
+        kernel_unix_right_drop(view, right, peek);
+        if (!file) return error;
+        return guest_fd_add_file(sockets->files, file, cloexec ? GUEST_FD_CLOEXEC : 0);
+    }
     if (!instance || !instance->fetch_handle || !instance->open_handle) {
         kernel_unix_right_drop(view, right, peek);
         return -LINUX_EOPNOTSUPP;

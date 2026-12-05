@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_CORE_KERNFS_H
 #define ELF_RUNTIME_CORE_KERNFS_H
 
-// The file systems the kernel itself provides, as KernelFsOps (core/fs.h): procfs, devfs, sysfs,
+// The file systems the kernel itself provides, as KernelFsOps (core/fs/fs.h): procfs, devfs, sysfs,
 // tmpfs and the default /etc files. Each instance is plain state that a process mounts into its
 // KernelFiles; none of them touches the host file system.
 //
@@ -10,9 +10,9 @@
 // string), so one set of node operations serves all of them. tmpfs keeps a tree of nodes in
 // memory and its directory nodes are those nodes.
 
-#include "../fs.h"
+#include "../fd/files.h"
 #include "../guest.h"
-#include "../waiter.h"
+#include "../event/waiter.h"
 
 #include <stddef.h>
 #include <stdint.h>

@@ -3,14 +3,6 @@
 # runtime/refactor/21-object-scope.md (section 3 names them G1, G2, ...); take a check off the list
 # in the commit that closes it: wine_smoke.sh names the listed checks that pass.
 #
-# G5: a host file's or host pipe's status flags are a copy in each process (host/win32/host_file.c flags).
-ofd-flags-fork-host
-ofd-flags-fork-pipe
-# G3: a tmpfs file's open file description is each process's: the fork child opens the inode again
-# (PART_TMPFS_FILES); it does not travel in SCM_RIGHTS.
-ofd-offset-fork-tmpfs
-ofd-flags-fork-tmpfs
-ofd-offset-scm-tmpfs
 # G3: a tmpfs FIFO's pipe is each process's; host directories have no mknod (EPERM).
 fifo-fork-tmpfs
 fifo-fork-host
@@ -24,7 +16,7 @@ tcp-listener-fork
 # G6: process objects and internet sockets do not travel in SCM_RIGHTS (EOPNOTSUPP).
 eventfd-scm
 tcp-listener-scm
-# G4: locks of files without host locks (tmpfs) are kept per process (core/file_lock.c).
+# G4: locks of files without host locks (tmpfs) are kept per process (core/fd/file_lock.c).
 flock-fork-tmpfs
 flock-inherited-tmpfs
 fcntl-lock-fork-tmpfs

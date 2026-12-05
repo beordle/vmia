@@ -23,7 +23,7 @@
 //   cred whoami          print "uid=U euid=E suid=S gid=G egid=EG secure=A"
 //   cred unreadable FILE as a plain user, opening FILE (root's, mode 0600) fails with EACCES
 //   cred owner-cache FILE UID GID
-//                        the owner cache (runtime/core/owner.h): FILE (made) is seen with the owner
+//                        the owner cache (runtime/core/fd/owner.h): FILE (made) is seen with the owner
 //                        another process of the instance gives it, at once, in a record old
 //                        enough to be trusted and in one just written; then, once FILE.ready
 //                        exists, the owner UID:GID that a writer outside the instance puts in
@@ -517,7 +517,7 @@ static int run_owner_cache(const char *file, uid_t uid, gid_t gid) {
     return finish();
 }
 
-// Natively: the owner attribute as core/owner.h encodes it (version 1, the host's permission bits).
+// Natively: the owner attribute as core/fd/owner.h encodes it (version 1, the host's permission bits).
 static int run_set_owner_attribute(const char *file, uint32_t uid, uint32_t gid) {
     char ready[4096];
     snprintf(ready, sizeof(ready), "%s.ready", file);

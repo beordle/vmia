@@ -2,9 +2,9 @@
 
 #include "check.h"
 #include "errno_map.h"
-#include "fd_events.h"
+#include "fd/fd_events.h"
 #include "sys_signal.h"
-#include "waiter.h"
+#include "event/waiter.h"
 
 #include <pthread.h>
 #include <time.h>

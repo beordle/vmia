@@ -496,7 +496,7 @@ if selected shadow-cred-root; then
     chmod 600 "$dir/secret"
     expect "shadow-cred-unreadable" 0 cred unreadable "$dir/secret"
     expect "shadow-cred-unreadable-user" 0 cred ELFRUN_USER=1000 unreadable "$dir/secret"
-    # The owner cache (runtime/core/owner.h): another process's chown and an outside writer's
+    # The owner cache (runtime/core/fd/owner.h): another process's chown and an outside writer's
     # attribute are seen at once.
     "$out/cred" set-owner-attribute "$dir/cached" 4321 8765 >"$dir/attribute.log" 2>&1 &
     writer=$!

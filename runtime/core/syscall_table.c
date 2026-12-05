@@ -4,8 +4,10 @@
 //   BOTH(name, x86-64 number, aarch64 number, lock class, flags)
 //   X86(name, x86-64 number, lock class, flags)    dispatched only for x86-64 guests
 //   A64(name, aarch64 number, lock class, flags)   dispatched only for aarch64 guests
-// The lock class is what the call touches (core/kernel_lock.h): FD for anything that looks up
-// or changes the descriptor table, resolves a path (mount table, cwd) or reads the umask; MMR
+// The lock class is what the call touches (core/event/kernel_lock.h): PATH for a call that
+// resolves a path or looks at an open file and adds a descriptor at most (open, stat, getdents),
+// which runs beside the others of its class; FD for anything else that looks up or changes the
+// descriptor table, resolves a path (mount table, cwd) or reads the umask; MMR
 // for guest memory alone; MMW for a change to the address space; ALL for a call that copies or
 // replaces the process. BLOCK marks the calls that may sleep, VFORK the ones that may end a
 // vfork child (KSYS_ENDS_VFORK). Two names for one number make the build fail (an initializer
@@ -14,11 +16,11 @@
     /* Files and descriptors */                                                    \
     BOTH(read, 0, 63, FD, BLOCK)                                                   \
     BOTH(write, 1, 64, FD, BLOCK)                                                  \
-    X86(open, 2, FD, BLOCK)                                                            \
-    BOTH(close, 3, 57, FD, BLOCK)                                                      \
-    X86(stat, 4, FD, BLOCK)                                                            \
-    BOTH(fstat, 5, 80, FD, BLOCK)                                                      \
-    X86(lstat, 6, FD, BLOCK)                                                           \
+    X86(open, 2, PATH, BLOCK)                                                            \
+    BOTH(close, 3, 57, PATH, BLOCK)                                                    \
+    X86(stat, 4, PATH, BLOCK)                                                            \
+    BOTH(fstat, 5, 80, PATH, BLOCK)                                                      \
+    X86(lstat, 6, PATH, BLOCK)                                                           \
     X86(poll, 7, FD, BLOCK)                                                        \
     BOTH(lseek, 8, 62, FD, 0)                                                      \
     BOTH(ioctl, 16, 29, FD, 0)                                                     \
@@ -26,19 +28,19 @@
     BOTH(pwrite64, 18, 68, FD, BLOCK)                                              \
     BOTH(readv, 19, 65, FD, BLOCK)                                                 \
     BOTH(writev, 20, 66, FD, BLOCK)                                                \
-    X86(access, 21, FD, BLOCK)                                                         \
+    X86(access, 21, PATH, BLOCK)                                                         \
     X86(pipe, 22, FD, 0)                                                           \
     X86(select, 23, FD, BLOCK)                                                     \
     BOTH(dup, 32, 23, FD, 0)                                                       \
     X86(dup2, 33, FD, 0)                                                           \
-    BOTH(fcntl, 72, 25, FD, BLOCK)                                                 \
+    BOTH(fcntl, 72, 25, PATH, BLOCK)                                               \
     BOTH(flock, 73, 32, FD, BLOCK)                                                 \
     BOTH(fsync, 74, 82, FD, BLOCK)                                                     \
     BOTH(fdatasync, 75, 83, FD, BLOCK)                                                 \
     BOTH(truncate, 76, 45, FD, BLOCK)                                                  \
     BOTH(ftruncate, 77, 46, FD, BLOCK)                                                 \
-    X86(getdents, 78, FD, BLOCK)                                                   \
-    BOTH(getcwd, 79, 17, FD, 0)                                                    \
+    X86(getdents, 78, PATH, BLOCK)                                                   \
+    BOTH(getcwd, 79, 17, PATH, 0)                                                    \
     BOTH(chdir, 80, 49, FD, BLOCK)                                                     \
     BOTH(fchdir, 81, 50, FD, BLOCK)                                                    \
     X86(rename, 82, FD, BLOCK)                                                         \
@@ -48,7 +50,7 @@
     X86(link, 86, FD, BLOCK)                                                           \
     X86(unlink, 87, FD, BLOCK)                                                         \
     X86(symlink, 88, FD, BLOCK)                                                        \
-    X86(readlink, 89, FD, BLOCK)                                                       \
+    X86(readlink, 89, PATH, BLOCK)                                                       \
     X86(chmod, 90, FD, BLOCK)                                                          \
     BOTH(fchmod, 91, 52, FD, BLOCK)                                                    \
     X86(chown, 92, FD, BLOCK)                                                      \
@@ -57,8 +59,8 @@
     BOTH(umask, 95, 166, FD, 0)                                                    \
     X86(utime, 132, FD, BLOCK)                                                     \
     X86(mknod, 133, FD, BLOCK)                                                         \
-    BOTH(statfs, 137, 43, FD, BLOCK)                                                   \
-    BOTH(fstatfs, 138, 44, FD, BLOCK)                                                  \
+    BOTH(statfs, 137, 43, PATH, BLOCK)                                                   \
+    BOTH(fstatfs, 138, 44, PATH, BLOCK)                                                  \
     BOTH(chroot, 161, 51, MMR, 0)                                                  \
     BOTH(umount2, 166, 39, FD, BLOCK)                                              \
     BOTH(mount, 165, 40, FD, BLOCK)                                                \
@@ -75,26 +77,26 @@
     BOTH(lremovexattr, 198, 15, FD, BLOCK)                                           \
     BOTH(fremovexattr, 199, 16, FD, BLOCK)                                           \
     X86(epoll_create, 213, FD, 0)                                                  \
-    BOTH(getdents64, 217, 61, FD, BLOCK)                                               \
+    BOTH(getdents64, 217, 61, PATH, BLOCK)                                               \
     X86(epoll_wait, 232, FD, BLOCK)                                                \
     BOTH(epoll_ctl, 233, 21, FD, 0)                                                \
     X86(utimes, 235, FD, BLOCK)                                                    \
     X86(inotify_init, 253, FD, 0)                                                  \
     BOTH(inotify_add_watch, 254, 27, FD, 0)                                        \
     BOTH(inotify_rm_watch, 255, 28, FD, 0)                                         \
-    BOTH(openat, 257, 56, FD, BLOCK)                                                   \
+    BOTH(openat, 257, 56, PATH, BLOCK)                                                   \
     BOTH(mkdirat, 258, 34, FD, BLOCK)                                                  \
     BOTH(mknodat, 259, 33, FD, BLOCK)                                                  \
     BOTH(fchownat, 260, 54, FD, BLOCK)                                             \
     X86(futimesat, 261, FD, BLOCK)                                                 \
-    BOTH(newfstatat, 262, 79, FD, BLOCK)                                               \
+    BOTH(newfstatat, 262, 79, PATH, BLOCK)                                               \
     BOTH(unlinkat, 263, 35, FD, BLOCK)                                                 \
     BOTH(renameat, 264, 38, FD, BLOCK)                                                 \
     BOTH(linkat, 265, 37, FD, BLOCK)                                                   \
     BOTH(symlinkat, 266, 36, FD, BLOCK)                                                \
-    BOTH(readlinkat, 267, 78, FD, BLOCK)                                               \
+    BOTH(readlinkat, 267, 78, PATH, BLOCK)                                               \
     BOTH(fchmodat, 268, 53, FD, BLOCK)                                                 \
-    BOTH(faccessat, 269, 48, FD, BLOCK)                                                \
+    BOTH(faccessat, 269, 48, PATH, BLOCK)                                                \
     BOTH(pselect6, 270, 72, FD, BLOCK)                                             \
     BOTH(ppoll, 271, 73, FD, BLOCK)                                                \
     BOTH(utimensat, 280, 88, FD, BLOCK)                                                \
@@ -117,8 +119,8 @@
     BOTH(memfd_create, 319, 279, FD, 0)                                            \
     BOTH(preadv2, 327, 286, FD, BLOCK)                                             \
     BOTH(pwritev2, 328, 287, FD, BLOCK)                                            \
-    BOTH(statx, 332, 291, FD, BLOCK)                                                   \
-    BOTH(faccessat2, 439, 439, FD, BLOCK)                                              \
+    BOTH(statx, 332, 291, PATH, BLOCK)                                                   \
+    BOTH(faccessat2, 439, 439, PATH, BLOCK)                                              \
     BOTH(fchmodat2, 452, 452, FD, BLOCK)                                           \
     /* Sockets */                                                                  \
     BOTH(socket, 41, 198, FD, 0)                                                   \
@@ -257,7 +259,7 @@
     BOTH(clone3, 435, 435, NONE, 0)                                                \
     BOTH(openat2, 437, 437, NONE, 0)
 
-enum { NONE = KSYS_LOCK_NONE, MMR = KSYS_LOCK_MM_READ, MMW = KSYS_LOCK_MM_WRITE, FD = KSYS_LOCK_FD,
+enum { NONE = KSYS_LOCK_NONE, MMR = KSYS_LOCK_MM_READ, MMW = KSYS_LOCK_MM_WRITE, FD = KSYS_LOCK_FD, PATH = KSYS_LOCK_PATH,
        SIGNAL = KSYS_LOCK_SIGNAL, ALL = KSYS_LOCK_ALL, BLOCK = KSYS_MAY_BLOCK, VFORK = KSYS_ENDS_VFORK };
 
 enum { SYSCALL_NUMBERS = 512 };

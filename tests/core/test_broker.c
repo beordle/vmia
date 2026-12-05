@@ -1,8 +1,8 @@
-// The instance broker's requests (core/broker.h): every request is checked before the host sees
+// The instance broker's requests (core/instance/broker.h): every request is checked before the host sees
 // it, the requester's membership first, then the process it names; held handles are kept until a
 // fetch that releases them or a release. A fake host: members are host processes 100..199.
 
-#include "broker.h"
+#include "instance/broker.h"
 #include "check.h"
 #include "errno_map.h"
 
