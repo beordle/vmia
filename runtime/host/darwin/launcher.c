@@ -1,3 +1,4 @@
+#include "checkpoint_channel.h"
 #include "instance.h"
 #include "process.h"
 #include "rootfs.h"
@@ -7,6 +8,7 @@
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -103,6 +105,47 @@ static int publish_checkpoint(void *opaque) {
     return 0;
 }
 
+typedef struct {
+    int socket, file;
+} CheckpointStream;
+
+static int store_checkpoint_chunk(int fd, const unsigned char *bytes, size_t size) {
+    while (size) {
+        ssize_t count = write(fd, bytes, size);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return count < 0 ? errno : EIO;
+        bytes += count;
+        size -= (size_t)count;
+    }
+    return 0;
+}
+
+static void *receive_checkpoint(void *opaque) {
+    const CheckpointStream *stream = opaque;
+    unsigned char buffer[65536];
+    uint32_t length;
+    while (!checkpoint_channel_read(stream->socket, &length, sizeof(length))) {
+        int error = ftruncate(stream->file, 0) || lseek(stream->file, 0, SEEK_SET) < 0 ? errno : 0;
+        while (length && length != CHECKPOINT_STREAM_CANCEL) {
+            while (length) {
+                size_t count = length < sizeof(buffer) ? length : sizeof(buffer);
+                if (checkpoint_channel_read(stream->socket, buffer, count)) return NULL;
+                if (!error) error = store_checkpoint_chunk(stream->file, buffer, count);
+                length -= (uint32_t)count;
+            }
+            if (checkpoint_channel_read(stream->socket, &length, sizeof(length))) return NULL;
+        }
+        if (length == CHECKPOINT_STREAM_CANCEL) continue;
+        char magic[8];
+        if (!error && (pread(stream->file, magic, sizeof(magic), 0) != sizeof(magic) ||
+                       memcmp(magic, "VMIASNAP", sizeof(magic)))) error = EINVAL;
+        if (!error && fsync(stream->file)) error = errno;
+        const uint32_t result = (uint32_t)error;
+        if (checkpoint_channel_send(stream->socket, &result, sizeof(result))) break;
+    }
+    return NULL;
+}
+
 static int checkpoint_program(const char *worker, const char *rootfs, const char *control,
                               const char *path, char *argv[], int saving) {
     char temporary[PATH_MAX];
@@ -119,10 +162,36 @@ static int checkpoint_program(const char *worker, const char *rootfs, const char
     CheckpointDestination destination = {.temporary = temporary, .destination = path};
     WorkerCheckpointPublisher publisher = {.publish = publish_checkpoint, .context = &destination};
     const WorkerCheckpointPublisher *save = saving ? &publisher : NULL;
-    int result = control ? instance_run_checkpoint(control, argv + 1, fd, save) :
-                           run_standalone(worker, rootfs, argv, worker_options(), fd, save);
-    if (saving && !result && !destination.published)
-        result = failed("guest exited before saving a checkpoint", EINVAL);
+    int sockets[2] = {-1, -1};
+    CheckpointStream stream;
+    pthread_t writer;
+    int image = fd;
+    if (saving) {
+        // Only the host writes the published document. A sandboxed worker can
+        // stream bytes, but it never receives a descriptor to the user's file.
+        int error = socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) ? errno : 0;
+        if (!error) {
+            stream = (CheckpointStream){.socket = sockets[0], .file = fd};
+            error = pthread_create(&writer, NULL, receive_checkpoint, &stream);
+        }
+        if (error) {
+            if (sockets[0] >= 0) close(sockets[0]);
+            if (sockets[1] >= 0) close(sockets[1]);
+            close(fd);
+            unlink(temporary);
+            return failed("prepare checkpoint stream", error);
+        }
+        image = sockets[1];
+    }
+    int result = control ? instance_run_checkpoint(control, argv + 1, image, save) :
+                           run_standalone(worker, rootfs, argv, worker_options(), image, save);
+    if (saving) {
+        shutdown(sockets[0], SHUT_RDWR);
+        pthread_join(writer, NULL);
+        close(sockets[0]);
+        close(sockets[1]);
+        if (!result && !destination.published) result = failed("guest exited before saving a checkpoint", EINVAL);
+    }
     close(fd);
     if (saving) unlink(temporary);
     return result;

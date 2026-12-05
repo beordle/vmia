@@ -256,7 +256,7 @@ kill -USR2 VMIA_PID
 open -a work/VMIA.app /path/to/desktop.vmiasnap
 ```
 
-Use the same signed bundle and VMIA home for both launches. A `.vmiasnap` file can also be opened in Finder. VMIA takes the checkpoint after the simulated camera is detached and restores the application's existing libudev subscription. The desktop checkpoint supports one multithreaded PIE guest application using software Wayland. System V shared memory and semaphores are saved with it. Live GPU sessions, tray helpers, System V message queues and arbitrary guest process groups are outside this path. The [camera regression](../tests/gui/e2e/README.md#eudev-camera-cold-restore) tests application input and camera capture after a complete VMIA exit.
+Use the same signed bundle and VMIA home for both launches. A `.vmiasnap` file can also be opened in Finder. The host launcher receives and publishes the data file after the worker finishes writing the snapshot. VMIA takes the checkpoint after the simulated camera is detached and restores the application's existing libudev subscription. The desktop checkpoint supports one multithreaded PIE guest application using software Wayland. System V shared memory and semaphores are saved with it. Live GPU sessions, tray helpers, System V message queues and arbitrary guest process groups are outside this path. The [camera regression](../tests/gui/e2e/README.md#eudev-camera-cold-restore) tests application input and camera capture after a complete VMIA exit.
 
 ### Linux vDSO
 
