@@ -78,6 +78,9 @@ typedef struct {
     // The host's lock, around the entries of translated code.
     void (*lock)(void);
     void (*unlock)(void);
+    // Optional. Interrupt a thread still pinning retired code so the host can send it through its
+    // usual asynchronous trampoline at an exact guest instruction boundary.
+    void (*request_reentry)(AArch64ThreadState *state);
     // The task of the thread whose state is `state`.
     KernelTask *(*task)(AArch64ThreadState *state);
     // The guest cannot go on at `guest_pc`: the process dies as of the Linux signal `signal`, with
@@ -88,7 +91,7 @@ typedef struct {
 // What the engine counts, for the host's statistics.
 typedef struct {
     uint64_t translated_pages, indirect_misses, direct_patches;
-    uint64_t rwx_write_faults, invalidated_pages, shared_code_drops;
+    uint64_t rwx_write_faults, invalidated_pages, shared_code_drops, reclaimed_banks;
 } AArch64ShadowStats;
 
 extern AArch64ShadowStats aarch64_shadow_stats;
@@ -100,6 +103,10 @@ uintptr_t aarch64_shadow_table(void);
 // The translation of guest pc `guest_pc`, translating its page if need be, with the host's lock
 // held; 0 when it is not guest code. With `state`, the thread has seen every translation so far.
 uintptr_t aarch64_shadow_enter_locked(AArch64ThreadState *state, uint64_t guest_pc);
+// The thread is at a host continuation that will return via a fresh guest-PC lookup. Call with
+// the engine lock held before a syscall or signal handler can block. Faults that resume the host
+// PC and direct misses that still hold a patch site are still pinned.
+void aarch64_shadow_leave_locked(AArch64ThreadState *state);
 // Guest memory [start, start + size) changes (core/task/exec_hooks.h): its translations, watches and
 // patched branches to it go, and with them all of shared code.
 void aarch64_shadow_invalidate(uint64_t start, size_t size);
@@ -119,7 +126,7 @@ void aarch64_shadow_host_unblock(void);
 int aarch64_shadow_find_exact(uintptr_t host_pc, uint64_t *guest_pc, int *in_bank);
 // The guest pc of the translated code at `host_pc`, if it is translated code.
 int aarch64_shadow_find(uintptr_t host_pc, uint64_t *guest_pc);
-// A new program (execve): every translation, watch and patch goes; the banks stay, empty.
+// A new program (execve): retire every translation and release the banks after their last user.
 void aarch64_shadow_reset(void);
 // In the child of a fork whose banks did not survive it (macOS's MAP_JIT): the engine starts over,
 // in a host write scope when `host_writes`.

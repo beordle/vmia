@@ -568,6 +568,18 @@ static int file_snapshot(void *object, SnapshotWriter *out) {
     return out->error;
 }
 
+// Regular host files can feed the ELF loader straight from the page cache. In particular,
+// do not put a whole executable into a temporary malloc allocation before installing PT_LOAD.
+static const unsigned char *file_view(void *object, size_t size) {
+    DarwinFile *file = object;
+    if (file->kind != GUEST_FILE_NATIVE || path_only(file)) return NULL;
+    return host_file_ops.view(inner(file), size);
+}
+
+static void file_unview(const unsigned char *view, size_t size) {
+    host_file_ops.unview(view, size);
+}
+
 const KernelFileOps darwin_file_ops = {
     .scope = KSCOPE_DESCRIPTION,
     .read = file_read,
@@ -589,6 +601,8 @@ const KernelFileOps darwin_file_ops = {
     .poll_description = file_poll_description,
     .fork_prepare = file_fork_prepare,
     .snapshot = file_snapshot,
+    .view = file_view,
+    .unview = file_unview,
     .close = file_close,
 };
 

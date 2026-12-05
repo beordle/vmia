@@ -97,34 +97,68 @@ FN_SYM(aarch64_shadow_enter_asm):
     mov x26, x1
     b L_fn_restore_and_go
 
-// Position-independent fast indirect dispatcher copied directly into each code bank header.
-// Entry: x26 = guest target PC, x28 = AArch64ThreadState*, x27 = fixed_bias. Preserves NZCV!
+// Find the page for guest PC x26 with the acquire side of cache publication. Clobbers x16/x17.
+.macro fn_bank_lookup miss
+    tbnz x26, #0, \miss
+    tbnz x26, #1, \miss
+    ldr x16, [x28, #FN_TABLE_BASE]
+    ubfx x17, x26, #FN_CODE_SHIFT, #FN_TABLE_BITS
+    add x16, x16, x17, lsl #3
+    ldar x16, [x16]
+    cbz x16, \miss
+    ldr x17, [x16, #FN_PAGE_GUEST]
+    eor x17, x17, x26
+    lsr x17, x17, #FN_CODE_SHIFT
+    cbnz x17, \miss
+.endm
+
+// Read the translated word offset into x17. x15 is already saved.
+.macro fn_bank_offset keep_target=0
+    ldr x15, [x16, #FN_PAGE_COMPACT_OFFSETS]
+    ubfx x17, x26, #2, #(FN_CODE_SHIFT - 2)
+    cbz x15, 1f
+.if \keep_target
+    str x26, [x28, #FN_OFFSET_TARGET]
+.endif
+    lsr x26, x17, #FN_OFFSET_GROUP_SHIFT
+    ldrh w26, [x15, x26, lsl #1]
+    add x15, x15, #FN_OFFSET_DELTA_START
+    ldrb w17, [x15, x17]
+    add w17, w17, w26
+.if \keep_target
+    ldr x26, [x28, #FN_OFFSET_TARGET]
+.endif
+    b 3f
+1:
+    ldr x15, [x16, #FN_PAGE_OFFSETS16]
+    cbz x15, 2f
+    ldrh w17, [x15, x17, lsl #1]
+    b 3f
+2:
+    ldr x15, [x16, #FN_PAGE_OFFSETS32]
+    ldr w17, [x15, x17, lsl #2]
+3:
+.endm
+
+// Position-independent dispatchers copied into each code bank header.
+// Entry: x26 = guest target PC, x28 = AArch64ThreadState*, x27 = fixed_bias. Preserves NZCV.
 .p2align 3
-.globl FN_SYM(aarch64_shadow_bank_indirect), FN_SYM(aarch64_shadow_bank_indirect_end)
+.globl FN_SYM(aarch64_shadow_bank_indirect), FN_SYM(aarch64_shadow_bank_direct)
+.globl FN_SYM(aarch64_shadow_bank_indirect_end)
 FN_SYM(aarch64_shadow_bank_indirect):
     str x16, [x28, #FN_SCRATCH0]
     str x17, [x28, #FN_SCRATCH1]
-    tbnz x26, #0, L_bank_miss
-    tbnz x26, #1, L_bank_miss
-    ldr x16, [x28, #FN_TABLE_BASE]
-    ubfx x17, x26, #FN_PAGE_SHIFT, #FN_TABLE_BITS
-    ldr x16, [x16, x17, lsl #3]
-    cbz x16, L_bank_miss
-    ldr x17, [x16, #FN_PAGE_GUEST]
-    eor x17, x17, x26
-    lsr x17, x17, #FN_PAGE_SHIFT
-    cbnz x17, L_bank_miss
+    fn_bank_lookup L_bank_miss
+L_bank_hit:
     str x15, [x28, #FN_SCRATCH2]
     ldr x17, [x16, #FN_PAGE_GEN]
     ldr x15, [x28, #FN_SEEN_GEN]
     sub x15, x15, x17
     tbnz x15, #63, L_bank_isb
 L_bank_go:
-    ldr x15, [x16, #FN_PAGE_OFFSETS]
-    and x17, x26, #(FN_PAGE_SIZE - 1)
-    ldr w17, [x15, x17]
+    fn_bank_offset
     ldr x16, [x16, #FN_PAGE_SHADOW]
-    add x26, x16, x17
+    add x26, x16, x17, lsl #2
     ldr x15, [x28, #FN_SCRATCH2]
     ldr x16, [x28, #FN_SCRATCH0]
     ldr x17, [x28, #FN_SCRATCH1]
@@ -136,9 +170,34 @@ L_bank_isb:
 L_bank_miss:
     ldr x16, L_bank_miss_target
     br x16
-    nop
+
+// A direct edge can be chained only to an immutable target within B's signed 28-bit byte range.
+// Published targets that cannot be chained use the existing cache-hit path without the engine lock.
+// The incoming x16 is the patch site; the source stub already saved the guest's x16.
+FN_SYM(aarch64_shadow_bank_direct):
+    str x17, [x28, #FN_SCRATCH1]
+    str x16, [x28, #FN_SCRATCH3]
+    fn_bank_lookup L_bank_direct_slow
+    ldr w17, [x16, #FN_PAGE_IMMUTABLE]
+    cbz w17, L_bank_hit
+    str x15, [x28, #FN_SCRATCH2]
+    fn_bank_offset 1
+    ldr x15, [x16, #FN_PAGE_SHADOW]
+    add x17, x15, x17, lsl #2
+    ldr x15, [x28, #FN_SCRATCH3]
+    sub x17, x17, x15
+    sbfx x15, x17, #0, #28
+    eor x17, x17, x15
+    ldr x15, [x28, #FN_SCRATCH2]
+    cbnz x17, L_bank_hit
+L_bank_direct_slow:
+    ldr x16, [x28, #FN_SCRATCH3]
+    ldr x17, L_bank_direct_target
+    br x17
 .p2align 3
 L_bank_miss_target:
+    .quad 0
+L_bank_direct_target:
     .quad 0
 FN_SYM(aarch64_shadow_bank_indirect_end):
 
