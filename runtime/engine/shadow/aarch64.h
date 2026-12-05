@@ -138,6 +138,7 @@ void aarch64_shadow_forked(int host_writes);
 
 // regs->v points at state->saved_v: the vector registers are not copied.
 static inline void aarch64_shadow_save_context(GuestContext *regs, AArch64ThreadState *state, uint64_t pc) {
+    state->context_pc = pc;
     for (int index = 0; index < 31; ++index) regs->x[index] = state->saved_x[index];
     regs->x[18] = state->virt_x[0];
     regs->x[26] = state->virt_x[1];
@@ -152,8 +153,13 @@ static inline void aarch64_shadow_save_context(GuestContext *regs, AArch64Thread
     regs->v = state->saved_v;
 }
 
-// Returns the guest's pc. The vector registers are copied only when regs->v is not saved_v.
+// Returns the guest's pc. The vector registers are copied only when regs->v is not saved_v. A
+// context that goes on elsewhere than the last one saved left off (a signal handler, sigreturn, a
+// restarted call, a new thread or program) switches the guest's stack or its calls, which the
+// thread's return stack no longer follows: it starts over.
 static inline uint64_t aarch64_shadow_load_context(AArch64ThreadState *state, const GuestContext *regs) {
+    if (regs->pc != state->context_pc || regs->sp != state->saved_sp) aarch64_return_stack_clear(state);
+    state->context_pc = regs->pc;
     for (int index = 0; index < 31; ++index) state->saved_x[index] = regs->x[index];
     state->virt_x[0] = regs->x[18];
     state->virt_x[1] = regs->x[26];

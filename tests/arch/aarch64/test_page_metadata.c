@@ -109,8 +109,9 @@ static void test_expanded_word_offsets(void) {
 // Calls, returns and indirect branches (shadow_emit.c, "Indirect branches, calls and returns"):
 // each is one word in line, a host BL for a guest BL or BLR (so that the host's return address is
 // the next guest instruction's translation) and a B for the others, to a stub of its own after the
-// page's code; a call's stub first sets x30 to the guest's return address, a RET's lookup ends in a
-// host RET and the others' in a BR. The stubs map back to their guest instruction.
+// page's code; a call's stub first pushes on the return stack and sets x30 to the guest's return
+// address, a RET's first tries the return stack (but a RET through a virtual register), a RET's
+// lookup ends in a host RET and the others' in a BR. The stubs map back to their guest instruction.
 static void test_call_sites(void) {
     enum { BL_FORWARD_8 = 0x94000008u, BLR_X5 = 0xd63f00a0u, BR_X5 = 0xd61f00a0u, RET = 0xd65f03c0u,
            RET_X26 = 0xd65f0340u, BR_X26 = 0xd61f0340u };
@@ -145,12 +146,19 @@ static void test_call_sites(void) {
         size_t stub = at + (hot & 0x03ffffffu);
         CHECK(stub * 4 >= result.main_code_bytes && stub < words);
         if (stub >= words) continue;
-        if (call) CHECK_EQ(result.code[stub] & 0xffe0001fu, 0xd280001eu); // movz x30, ...
+        uint32_t ldr_top = 0xf9400000u | (FN_RET_TOP / 8) << 10 | 28u << 5 | 26u; // ldr x26, [x28, #TOP]
+        if (call) CHECK_EQ(result.code[stub + 6] & 0xffe0001fu, 0xd280001eu); // movz x30, ...
+        if (w != 2 && w != 4) CHECK_EQ(result.code[stub], ldr_top);
+        if (w == 4) CHECK_EQ(result.code[stub], 0xf9400000u | (FN_VIRT_X26 / 8) << 10 | 28u << 5 | 26u);
         uint64_t pc;
         CHECK(!aarch64_shadow_guest_pc_exact(&page, request.shadow_base + stub * 4, &pc));
         CHECK_EQ(aarch64_shadow_guest_pc(&page, request.shadow_base + stub * 4 + 4), request.guest_page + 4 * w);
         if (w == 0) continue; // the BL's stub branches straight to its target
         size_t end = stub;
+        if (w == 3) { // past the return stack's own RET
+            while (end < words && result.code[end] != RET_X26) ++end;
+            ++end;
+        }
         while (end < words && result.code[end] != BR_X26 && result.code[end] != RET_X26) ++end;
         CHECK(end < words);
         if (end < words) CHECK_EQ(result.code[end], w >= 3 ? RET_X26 : BR_X26);

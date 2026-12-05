@@ -91,6 +91,13 @@ typedef struct AArch64ThreadState {
     uint64_t offset_target;
     _Alignas(16) unsigned char saved_v[32][16];
     uint64_t branch_target; // FN_BRANCH_TARGET
+    uint64_t ret_top;                  // FN_RET_TOP
+    uint64_t ret_stack[FN_RET_SLOTS][2]; // FN_RET_STACK: guest return address, host address
+    // Protected by the engine lock: the engine's return generation the thread's return stack is of
+    // (engine/shadow/aarch64.c, drop_return_stacks), and the guest pc of the thread's last
+    // aarch64_shadow_save_context.
+    uint64_t ret_gen;
+    uint64_t context_pc;
     // Protected by the engine lock. An entry stays pinned until the thread leaves translated code.
     uint64_t shadow_epoch;
     _Atomic(int) shadow_reentry;
@@ -117,6 +124,17 @@ _Static_assert(offsetof(AArch64ThreadState, saved_fpsr) == FN_SAVED_FPSR, "FN_SA
 _Static_assert(offsetof(AArch64ThreadState, offset_target) == FN_OFFSET_TARGET, "FN_OFFSET_TARGET");
 _Static_assert(offsetof(AArch64ThreadState, saved_v) == FN_SAVED_V, "FN_SAVED_V");
 _Static_assert(offsetof(AArch64ThreadState, branch_target) == FN_BRANCH_TARGET, "FN_BRANCH_TARGET");
+_Static_assert(offsetof(AArch64ThreadState, ret_top) == FN_RET_TOP, "FN_RET_TOP");
+_Static_assert(offsetof(AArch64ThreadState, ret_stack) == FN_RET_STACK, "FN_RET_STACK");
+_Static_assert(FN_RET_STACK + 16 * FN_RET_SLOTS + 8 < 32768 && (FN_RET_SLOTS & (FN_RET_SLOTS - 1)) == 0,
+               "the return stack is a power of two of entries in reach of a scaled 12-bit offset");
+
+// The thread's return stack forgets every entry. Its own thread or, with the engine's lock, another
+// one meanwhile: each guest address is stored whole, and the newest entry stays where it is.
+static inline void aarch64_return_stack_clear(AArch64ThreadState *state) {
+    for (int slot = 0; slot < FN_RET_SLOTS; ++slot)
+        __atomic_store_n(&state->ret_stack[slot][0], (uint64_t)FN_RET_DEAD, __ATOMIC_RELAXED);
+}
 
 typedef struct {
     const uint32_t *source;      // FN_CODE_WORDS guest instructions
