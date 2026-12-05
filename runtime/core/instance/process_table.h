@@ -144,7 +144,7 @@ typedef struct {
 typedef struct {
     uint32_t magic, version, size;
     uint32_t flags;        // KERNEL_PID_TABLE_SETUID
-    _Atomic uint32_t lock; // 0, or the guest pid of the process that holds it
+    _Atomic uint32_t lock; // 0, or the process lock token (process_table.c)
     int32_t last;          // the last id handed out
     uint32_t used;         // records[used..] have never held a record (process_table.c, used_slots)
     // The instance's standard user (core/task/cred.h, KernelIdentity): the owner of host files that
@@ -206,6 +206,9 @@ typedef struct KernelProcessTable {
     // The pid of the process this view is in, which holds the lock under its name: set once the
     // process has one (a fork child sets its own).
     int32_t self;
+    // Hosts with native process IDs can name the lock owner even during registration or after
+    // the guest record is removed. Set before taking the first shared lock and reset after fork.
+    int32_t lock_host;
 } KernelProcessTable;
 
 // ---- Setting up ---------------------------------------------------------------------------------
@@ -221,8 +224,8 @@ int kernel_ptable_check(const KernelPidTable *records);
 int kernel_ptable_insert(KernelPidTable *records, const KernelPidRecord *record, const KernelPidProgram *program);
 void kernel_ptable_attach(KernelProcessTable *table, KernelPidTable *records, const KernelProcessTableHost *host,
                           void *context);
-// Takes and releases `word` as the table takes its own lock: held under this process's pid, taken
-// over from a holder whose host process is gone. For other instance state kept beside the table
+// Takes and releases `word` as the table takes its own lock, with recovery when the holder's host
+// process is gone. For other instance state kept beside the table
 // in the memory its processes share (core/instance/instance.h, KernelInstanceShared); held only while that
 // state changes, never across a host call.
 void kernel_ptable_lock_word(KernelProcessTable *table, _Atomic uint32_t *word);

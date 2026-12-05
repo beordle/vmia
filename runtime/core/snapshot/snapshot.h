@@ -68,6 +68,9 @@ enum {
     SNAPSHOT_SESSION_MEMBER = 16,
     SNAPSHOT_FILE_REFERENCE = 17,
     SNAPSHOT_TMPFS_REFERENCE = 18,
+    // Section 14 is the first record in a session envelope, or the System V
+    // namespace inside a process image, which always starts with SNAPSHOT_HEADER.
+    SNAPSHOT_SYSV_IPC = 14,
 };
 
 enum { SNAPSHOT_REQUIRED = 1 };
@@ -286,6 +289,11 @@ typedef struct {
     int (*untouched)(void *host, uint64_t start, uint64_t size, unsigned char *map);
     // A host may read file-backed pages through an API that reports a mapping fault as an error.
     int (*read_file_page)(void *host, const void *address, void *page, size_t size);
+    // Reports the guest path and current identity of a shared regular file mapping, after
+    // flushing its pages. Optional on hosts that do not save these mappings.
+    int (*mapped_file)(void *host, const GuestRegion *region, char *path, size_t cap, KernelStat *status);
+    int (*save_sysv)(SnapshotWriter *out);
+    int (*sysv_source)(const GuestRegion *region, MmSource *source, uint64_t *offset);
     void *host;
     // For kernel_snapshot_take, which lists the threads itself: what the host keeps of `task`, a
     // thread of the process, out of its KernelTask. Optional (NULL: no TLS, no clear_child_tid).
@@ -353,6 +361,10 @@ struct KernelSnapshotRestore {
     // With *file NULL, gets an already-imported open description (1 if found).
     // With *file set, keeps the freshly reopened description for other members.
     int (*share_file)(KernelSnapshotRestore *restore, unsigned id, GuestFileDescription **file);
+    // Returns a mappable handle borrowed from an already reopened and verified guest file.
+    int64_t (*mapped_file_handle)(const GuestFdResource *file, KernelObjectId object);
+    int (*restore_sysv)(SnapshotReader *in, const MmSpace *space);
+    int (*sysv_source)(const GuestRegion *region, MmSource *source, uint64_t *offset);
     // Mount prefixes, comma-separated ("/,/data"), whose file system here stands for the
     // snapshot's whatever its kind and identity: the person restoring says it holds the same
     // files (a rootfs pack in place of the host directory it was unpacked to). NULL: none. Every

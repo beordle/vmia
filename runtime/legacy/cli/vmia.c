@@ -27,6 +27,7 @@
 #include <util.h>
 
 #include "../gui/wayland/wayland.h"
+#include "../gui/gtk_checkpoint/control.h"
 #include "../gui/cocoa/display_cocoa.h"
 #include "../gui/cocoa/tray_cocoa.h"
 #include "../macos/audio.h"
@@ -1142,6 +1143,11 @@ typedef struct {
     int rc;
     int snapshot_mode;
     char *checkpoint_control;
+    const char *audio_directory;
+    const char *audio_control;
+    MacAudio *audio;
+    pid_t audio_process;
+    int gtk_control;
 } GuiRunnerArgs;
 
 static volatile sig_atomic_t desktop_save_requested;
@@ -1178,12 +1184,79 @@ static int stop_desktop_udev(char *elfrun, char *socket, pid_t daemon) {
     return 0;
 }
 
-static int capture_desktop(char *elfrun, char *socket, pid_t *daemon, pid_t guest) {
+static int start_checkpoint_audio(GuiRunnerArgs *g) {
+    if (!g->audio_directory || g->audio) return 0;
+    g->audio = mac_audio_start(g->audio_directory, g->audio_control);
+    if (!g->audio) return 1;
+    g->audio_process = start_guest_audio(g->run_argv[0], g->checkpoint_control, g->audio_directory);
+    if (g->audio_process > 0) return 0;
+    mac_audio_stop(g->audio);
+    g->audio = NULL;
+    return 1;
+}
+
+static int stop_checkpoint_audio(GuiRunnerArgs *g) {
+    if (!g->audio) return 0;
+    char *stop[] = {g->run_argv[0], "run", "--instance", g->checkpoint_control, "/bin/sh", "-ec",
+                    "export PULSE_SERVER=unix:/tmp/.vmia-audio/native; "
+                    "playback=$(pactl list short sink-inputs); capture=$(pactl list short source-outputs); "
+                    "[ -z \"$playback$capture\" ] || exit 2; pactl exit", NULL};
+    int result = run_wait(stop, 0);
+    if (result == 2) {
+        fputs("vmia: stop desktop playback and recording before saving the checkpoint\n", stderr);
+        return 1;
+    }
+    for (unsigned attempt = 0; attempt < 200; ++attempt) {
+        pid_t child = waitpid(g->audio_process, NULL, WNOHANG);
+        if (child == g->audio_process) {
+            g->audio_process = 0;
+            mac_audio_stop(g->audio);
+            g->audio = NULL;
+            return 0;
+        }
+        if (child < 0 && errno != EINTR) break;
+        usleep(10000);
+    }
+    fputs("vmia: guest audio did not shut down before the checkpoint\n", stderr);
+    return 1;
+}
+
+static bool gtk_checkpoint_marker(int directory, const char *name) {
+    struct stat status;
+    return directory >= 0 && !fstatat(directory, name, &status, AT_SYMLINK_NOFOLLOW) && S_ISREG(status.st_mode);
+}
+
+static int make_gtk_checkpoint_marker(int directory, const char *name) {
+    int fd = openat(directory, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    return fd < 0 ? -1 : close(fd);
+}
+
+static void release_gtk_checkpoint(GuiRunnerArgs *g) {
+    if (g->gtk_control >= 0) (void)unlinkat(g->gtk_control, VMIA_GTK_CAPTURE, 0);
+}
+
+static int park_gtk_checkpoint(GuiRunnerArgs *g) {
+    int directory = g->gtk_control;
+    if (!gtk_checkpoint_marker(directory, VMIA_GTK_LOADED)) return 0;
+    if (gtk_checkpoint_marker(directory, VMIA_GTK_PARKED) ||
+        make_gtk_checkpoint_marker(directory, VMIA_GTK_CAPTURE)) return 1;
+    for (unsigned attempt = 0; attempt < 200; ++attempt) {
+        if (gtk_checkpoint_marker(directory, VMIA_GTK_PARKED)) return 0;
+        usleep(10000);
+    }
+    fputs("vmia: GTK did not reach its desktop checkpoint pause\n", stderr);
+    return 1;
+}
+
+static int capture_desktop(GuiRunnerArgs *g, pid_t *daemon, pid_t guest) {
+    char *elfrun = g->run_argv[0], *socket = g->checkpoint_control;
     char *camera[] = {elfrun, "run", "--instance", socket, "/bin/sh", "-c", "test ! -e /dev/video0", NULL};
     if (run_wait(camera, 1)) {
         fputs("vmia: detach the camera before saving the desktop\n", stderr);
         return 0;
     }
+    if (stop_checkpoint_audio(g)) return 0;
+    if (park_gtk_checkpoint(g)) return 1;
     if (stop_desktop_udev(elfrun, socket, *daemon)) return 1;
     *daemon = -1;
     char *cleanup[] = {elfrun, "run", "--instance", socket, "/bin/rm", "-f", "/run/udev/control", NULL};
@@ -1194,7 +1267,7 @@ static int capture_desktop(char *elfrun, char *socket, pid_t *daemon, pid_t gues
 static int run_checkpoint_desktop(GuiRunnerArgs *g) {
     char *elfrun = g->run_argv[0], *socket = g->checkpoint_control;
     pid_t daemon = g->snapshot_mode == 1 ? launch_desktop_udev(elfrun, socket) : -1;
-    if (g->snapshot_mode == 1 && daemon < 0) return 125;
+    if (g->snapshot_mode == 1 && (daemon < 0 || start_checkpoint_audio(g))) return 125;
     pid_t guest = launch_desktop_member(g->run_argv);
     if (guest < 0) return 125;
     char *restored[] = {elfrun, "instance-restored", socket, NULL};
@@ -1210,17 +1283,23 @@ static int run_checkpoint_desktop(GuiRunnerArgs *g) {
         if (done < 0 && errno != EINTR) return 125;
         if (g->snapshot_mode == 1 && desktop_save_requested && daemon >= 0) {
             desktop_save_requested = 0;
-            if (capture_desktop(elfrun, socket, &daemon, guest)) {
+            if (capture_desktop(g, &daemon, guest)) {
                 fputs("vmia: could not request a desktop checkpoint\n", stderr);
                 if (daemon < 0) daemon = launch_desktop_udev(elfrun, socket);
+                if (daemon < 0 || start_checkpoint_audio(g)) return 125;
+                release_gtk_checkpoint(g);
             }
         }
-        if (g->snapshot_mode == 1 && daemon < 0 && !run_wait(rejected, 1))
+        if (g->snapshot_mode == 1 && daemon < 0 && !run_wait(rejected, 1)) {
             daemon = launch_desktop_udev(elfrun, socket);
+            if (daemon < 0 || start_checkpoint_audio(g)) return 125;
+            release_gtk_checkpoint(g);
+        }
         if (g->snapshot_mode == 2 && daemon < 0) {
             if (!run_wait(restored, 1)) {
                 daemon = launch_desktop_udev(elfrun, socket);
-                if (daemon < 0) return 125;
+                if (daemon < 0 || start_checkpoint_audio(g)) return 125;
+                release_gtk_checkpoint(g);
             } else if (++waits >= 500) return 125;
         }
         usleep(20000);
@@ -1458,6 +1537,14 @@ static int cmd_run(int argc, char **argv, bool desktop) {
         cmdc = 2;
         cmdv = login_shell;
     }
+    char gtk_module[PATH_MAX];
+    bool gtk_checkpoint = snapshot_mode &&
+        snprintf(gtk_module, sizeof(gtk_module), "%s" VMIA_GTK_MODULE, session_rootfs) < (int)sizeof(gtk_module) &&
+        !access(gtk_module, R_OK);
+    if (gtk_checkpoint && snapshot_mode == 1) {
+        envs[envc++] = "GTK_MODULES=" VMIA_GTK_MODULE;
+        envs[envc++] = "LD_PRELOAD=" VMIA_GTK_MODULE;
+    }
     char *guest_argv[MAX_ARGS];
     char script_buf[16384];
     char prog_buf[PATH_MAX];
@@ -1466,12 +1553,26 @@ static int cmd_run(int argc, char **argv, bool desktop) {
     char wl_sock[PATH_MAX] = "", gpu_sock[PATH_MAX] = "", frameworks[PATH_MAX];
     char audio_service[PATH_MAX], scratch_directory[PATH_MAX], audio_directory[PATH_MAX], audio_control[PATH_MAX];
     snprintf(audio_service, sizeof(audio_service), "%s/usr/libexec/vmia-audio-service", session_rootfs);
-    bool have_audio = bundled_desktop && !snapshot_mode && !access(audio_service, X_OK);
-    if (have_audio) {
+    bool have_audio = bundled_desktop && !access(audio_service, X_OK);
+    if (have_audio || gtk_checkpoint) {
         snprintf(scratch_directory, sizeof(scratch_directory), "%s/tmp", sock_dir);
+        if (mkdir(scratch_directory, 0700)) die("cannot create instance scratch directory: %s", strerror(errno));
+    }
+    int gtk_control = -1;
+    if (gtk_checkpoint) {
+        char path[PATH_MAX];
+        if (snprintf(path, sizeof(path), "%s/" VMIA_GTK_CHECKPOINT_DIRECTORY, scratch_directory) >= (int)sizeof(path) ||
+            mkdir(path, 0700) || (gtk_control = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0)
+            die("cannot create instance GTK checkpoint directory: %s", strerror(errno));
+        if (snapshot_mode == 2 &&
+            (make_gtk_checkpoint_marker(gtk_control, VMIA_GTK_CAPTURE) ||
+             make_gtk_checkpoint_marker(gtk_control, VMIA_GTK_RESTORE)))
+            die("cannot park the restored GTK display: %s", strerror(errno));
+    }
+    if (have_audio) {
         snprintf(audio_directory, sizeof(audio_directory), "%s/tmp/.vmia-audio", sock_dir);
         snprintf(audio_control, sizeof(audio_control), "%s/" MAC_AUDIO_CONTROL_DIRECTORY, sock_dir);
-        if (mkdir(scratch_directory, 0700) || mkdir(audio_directory, 0700) || mkdir(audio_control, 0700))
+        if (mkdir(audio_directory, 0700) || mkdir(audio_control, 0700))
             die("cannot create instance audio directory: %s", strerror(errno));
     }
     if (use_gpu) {
@@ -1527,10 +1628,10 @@ static int cmd_run(int argc, char **argv, bool desktop) {
 
     pid_t srv = start_instance_daemon(elfrun, session_rootfs, home_dir, sock, 0, !bundled_desktop, fakeroot,
                                       display_mode == DISPLAY_GUI ? wl_sock : NULL, use_gpu ? gpu_sock : NULL,
-                                      tray ? tray_sock : NULL, have_audio ? scratch_directory : NULL);
-    MacAudio *audio = have_audio ? mac_audio_start(audio_directory, audio_control) : NULL;
+                                      tray ? tray_sock : NULL, have_audio || gtk_checkpoint ? scratch_directory : NULL);
+    MacAudio *audio = have_audio && !snapshot_mode ? mac_audio_start(audio_directory, audio_control) : NULL;
     pid_t audio_process = audio ? start_guest_audio(elfrun, sock, audio_directory) : -1;
-    if (have_audio && audio_process < 0)
+    if (have_audio && !snapshot_mode && audio_process < 0)
         fputs("vmia: could not start guest audio\n", stderr);
     if (control_fd >= 0 || recover_gpu_crashes) {
         int error = mac_virgl_start_control(active_gpu, control_fd);
@@ -1571,6 +1672,9 @@ static int cmd_run(int argc, char **argv, bool desktop) {
             .rc = 0,
             .snapshot_mode = snapshot_mode,
             .checkpoint_control = sock,
+            .audio_directory = have_audio && snapshot_mode ? audio_directory : NULL,
+            .audio_control = have_audio && snapshot_mode ? audio_control : NULL,
+            .gtk_control = gtk_control,
         };
         pthread_t runner_tid;
         if (pthread_create(&runner_tid, NULL, gui_runner_thread_fn, &g) != 0)
@@ -1579,11 +1683,16 @@ static int cmd_run(int argc, char **argv, bool desktop) {
         pthread_join(runner_tid, NULL);
         cocoa_display_drain_file_drops(cocoa);
         rc = g.rc;
+        if (snapshot_mode) {
+            audio = g.audio;
+            audio_process = g.audio_process;
+        }
     } else {
         rc = (is_tty && isatty(STDIN_FILENO)) ? run_wait_pty(run_argv, desktop) : run_wait(run_argv, 0);
     }
 
     mac_audio_stop(audio);
+    if (gtk_control >= 0) close(gtk_control);
     char *stop_argv[] = {elfrun, "instance-stop", sock, NULL};
     run_wait(stop_argv, 1);
     int st;
@@ -1951,6 +2060,13 @@ int main(int argc, char **argv) {
     }
     init_paths();
     if (*g_app_contents && (argc < 2 || (argc == 2 && !strncmp(argv[1], "-psn_", 5)))) {
+        char snapshot[PATH_MAX];
+        int opened = cocoa_launch_snapshot(snapshot, sizeof(snapshot));
+        if (opened < 0) return 2;
+        if (opened) {
+            char *restore[] = {"--restore", snapshot};
+            return cmd_run(2, restore, true);
+        }
         char *launcher[] = {"--gui", "/bin/sh", "-c",
             (": ${DBUS_SESSION_BUS_ADDRESS:=disabled:}; "
              "export DBUS_SESSION_BUS_ADDRESS GIO_USE_VFS=local; exec /usr/bin/thunar /root")};

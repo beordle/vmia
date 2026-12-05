@@ -71,6 +71,7 @@ COMMON = {
                              freestanding=False),
     'objects.scm-tmpfs': Case(SCOPE, ('--tmpfs-rights',), freestanding=False,
                               stdout=(b'ok ofd-state-scm-tmpfs\n'
+                                      b'ok ofd-directory-scm-tmpfs\n'
                                       b'ok ofd-exit-scm-tmpfs\n'
                                       b'ok ofd-truncated-scm-tmpfs\n'
                                       b'ok ofd-queue-close-scm-tmpfs\nDONE\n')),

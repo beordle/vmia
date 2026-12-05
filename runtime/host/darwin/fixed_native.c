@@ -7,6 +7,7 @@
 #include "core/task/sys_task.h"
 #include "core/task/vdso.h"
 #include "darwin_guest.h"
+#include "checkpoint_channel.h"
 #include "checkpoint_memory.h"
 #include "guest_futex.h"
 #include "jit_publish.h"
@@ -361,6 +362,8 @@ static void report_stats(void) {
             (unsigned long long)aarch64_shadow_stats.indirect_misses,
             (unsigned long long)aarch64_shadow_stats.direct_patches,
             (unsigned long long)engine.syscalls);
+    dprintf(engine.diagnostic_fd, "elfrun reclaimed JIT banks=%llu\n",
+            (unsigned long long)aarch64_shadow_stats.reclaimed_banks);
     dprintf(engine.diagnostic_fd,
             "elfrun translated RWX writes=%llu invalidated_blocks=%llu shared_drops=%llu\n",
             (unsigned long long)aarch64_shadow_stats.rwx_write_faults,
@@ -526,6 +529,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
 
     if (call.number == 113 && (call.args[0] <= 7) && call.args[1]) {
         pthread_mutex_lock(engine.lock);
+        aarch64_shadow_leave_locked(arch_state);
         ++engine.syscalls;
         GuestSyscallResult res = linux_aarch64_syscall(task, &darwin_guest_host, &call);
         arch_state->saved_x[0] = (uint64_t)res.value;
@@ -540,6 +544,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     call.regs = &regs;
 
     pthread_mutex_lock(engine.lock);
+    aarch64_shadow_leave_locked(arch_state);
     ++engine.syscalls;
     int host_writes = 1;
     switch (call.number) {
@@ -726,7 +731,8 @@ static void interrupt_guest(void *context) {
     ucontext_t *uc = context;
     DarwinThread *state = running_thread();
     uint64_t guest_pc;
-    if (state && kernel_signal_deliverable(&state->thread.task) &&
+    if (state && (atomic_load_explicit(&state->arch.shadow_reentry, memory_order_relaxed) ||
+                  kernel_signal_deliverable(&state->thread.task)) &&
         aarch64_shadow_find_exact(__darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss), &guest_pc, NULL))
         divert_to_signals(state, uc, guest_pc);
 }
@@ -804,6 +810,11 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
 
 // ---- The engine's host (engine/shadow/aarch64.h) ----------------------------------------------
 
+static void request_reentry(AArch64ThreadState *state) {
+    DarwinGuestThread *thread = &((DarwinThread *)state)->thread;
+    if (!pthread_equal(thread->host, pthread_self())) darwin_guest_kick(thread);
+}
+
 static void *allocate_code(size_t size) {
     void *code = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE | MAP_JIT, -1, 0);
     return code == MAP_FAILED ? NULL : code;
@@ -846,6 +857,7 @@ static AArch64ShadowHost shadow_host = {
     .protect_shared = protect_shared,
     .lock = lock_engine,
     .unlock = unlock_engine,
+    .request_reentry = request_reentry,
     .task = task_of_state,
     .fatal = fatal_guest_stop,
 };
@@ -895,15 +907,12 @@ static _Noreturn void run_main(DarwinThread *thread, uint64_t pc) {
 
 static int write_checkpoint(void *opaque, const void *data, size_t size) {
     int fd = *(const int *)opaque;
-    const unsigned char *bytes = data;
-    while (size) {
-        ssize_t count = write(fd, bytes, size);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return count < 0 ? -darwin_linux_errno(errno) : -LINUX_EIO;
-        bytes += count;
-        size -= (size_t)count;
-    }
-    return 0;
+    if (!size) return 0;
+    if (size >= CHECKPOINT_STREAM_CANCEL) return -LINUX_EOVERFLOW;
+    uint32_t count = (uint32_t)size;
+    int error = checkpoint_channel_send(fd, &count, sizeof(count));
+    if (!error) error = checkpoint_channel_send(fd, data, size);
+    return error ? -darwin_linux_errno(error) : 0;
 }
 
 static void checkpoint_thread_state(void *opaque, KernelTask *task, uint64_t *tls, uint64_t *clear_tid) {
@@ -926,11 +935,6 @@ static int checkpoint_published(void) {
 }
 
 static void capture_checkpoint(int image) {
-    if (ftruncate(image, 0) || lseek(image, 0, SEEK_SET) < 0) {
-        dprintf(engine.diagnostic_fd, "elfrun: cannot prepare checkpoint: %s\n", strerror(errno));
-        darwin_guest_checkpoint_rejected();
-        return;
-    }
     MmSpace space = darwin_checkpoint_memory_space(engine.memory);
     KernelSnapshotSave save = {.memory = &space, .cpu = &engine.cpu, .isa = &engine.isa,
                                .thread_state = checkpoint_thread_state, .read_file_page = darwin_checkpoint_read_page};
@@ -941,13 +945,19 @@ static void capture_checkpoint(int image) {
     snapshot_writer_init(&writer, write_checkpoint, &image);
     int error = kernel_snapshot_take(&control, &save, &writer);
     snapshot_writer_release(&writer);
-    if (!error && fsync(image)) {
-        snprintf(save.message, sizeof(save.message), "cannot sync snapshot: %s", strerror(errno));
-    } else if (!error) {
-        // The image is durable before the launcher links it to the user's path. Leave the
-        // bytes alone if the commit reply is lost, since the new name may already refer to them.
-        if (checkpoint_published()) _exit(0);
-        snprintf(save.message, sizeof(save.message), "publication was not confirmed, guest resumed");
+    uint32_t end = error ? CHECKPOINT_STREAM_CANCEL : 0;
+    int stream_error = checkpoint_channel_send(image, &end, sizeof(end));
+    if (!error) {
+        uint32_t status = 0;
+        if (!stream_error) stream_error = checkpoint_channel_read(image, &status, sizeof(status));
+        if (stream_error || status) {
+            snprintf(save.message, sizeof(save.message), "cannot write snapshot: %s",
+                     strerror(stream_error ? stream_error : (int)status));
+        } else {
+            // The launcher synced its image before agreeing to publish it.
+            if (checkpoint_published()) _exit(0);
+            snprintf(save.message, sizeof(save.message), "publication was not confirmed, guest resumed");
+        }
     }
     dprintf(engine.diagnostic_fd, "elfrun: cannot checkpoint: %s\n", save.message);
     kernel_snapshot_resume(&control);

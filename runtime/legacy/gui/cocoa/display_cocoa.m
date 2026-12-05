@@ -2921,6 +2921,56 @@ static void refresh_native_outputs(CocoaDisplay *d) {
 // Public CocoaDisplay API
 // ============================================================================
 
+@interface VmiaDocumentLaunch : NSObject <NSApplicationDelegate>
+@property(nonatomic, copy) NSString *snapshot;
+@property(nonatomic) BOOL rejected;
+@end
+
+@implementation VmiaDocumentLaunch
+- (void)application:(NSApplication *)app openFiles:(NSArray<NSString *> *)files {
+    NSString *path = files.count == 1 ? files.firstObject : nil;
+    BOOL accepted = path && [self.snapshot isEqualToString:path];
+    if (path && !self.snapshot && !self.rejected) {
+        NSFileHandle *file = [NSFileHandle fileHandleForReadingAtPath:path];
+        NSData *magic = [file readDataUpToLength:8 error:nil];
+        [file closeFile];
+        accepted = magic.length == 8 && !memcmp(magic.bytes, "VMIASNAP", 8);
+        if (accepted) self.snapshot = path;
+    }
+    if (!accepted && !self.snapshot) self.rejected = YES;
+    [app replyToOpenOrPrint:accepted ? NSApplicationDelegateReplySuccess : NSApplicationDelegateReplyFailure];
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    NSApplication *app = notification.object;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [app stop:nil];
+        NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                         location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0
+                                          context:nil subtype:0 data1:0 data2:0];
+        [app postEvent:wake atStart:YES];
+    });
+}
+@end
+
+int cocoa_launch_snapshot(char *out, size_t capacity) {
+    @autoreleasepool {
+        NSApplication *app = NSApplication.sharedApplication;
+        [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+        VmiaDocumentLaunch *launch = [VmiaDocumentLaunch new];
+        app.delegate = launch;
+        [app run];
+        app.delegate = nil;
+        if (!launch.rejected && !launch.snapshot) return 0;
+        if (!launch.rejected && [launch.snapshot getFileSystemRepresentation:out maxLength:capacity]) return 1;
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"VMIA could not open this snapshot";
+        alert.informativeText = @"Open one VMIA session snapshot at a time.";
+        [alert runModal];
+        return -1;
+    }
+}
+
 CocoaDisplay *cocoa_display_create(void) {
     CocoaDisplay *d = calloc(1, sizeof(*d));
     if (!d) return NULL;

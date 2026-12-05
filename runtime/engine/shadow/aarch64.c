@@ -4,6 +4,7 @@
 // host provides is in AArch64ShadowHost; the engine holds no host system call of its own.
 #include "aarch64.h"
 #include "core/util/sha256.h"
+#include "core/task/clock.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -12,17 +13,23 @@
 enum { SHARED_NONE, SHARED_ARMED, SHARED_DROPPED };
 
 enum {
-    BANK_BYTES = 64 << 20,
-    RESERVE_PAGE_BYTES = FN_PAGE_WORDS * 24 * sizeof(uint32_t),
-    PAGE_BUCKETS = 4096,
+    STATIC_BANK_BYTES = 64 << 20,
+    // Rotate writable banks after roughly the same number of translated regions.
+    JIT_BANK_BYTES = FN_CODE_SIZE * 1024,
+    RESERVE_PAGE_BYTES = FN_CODE_WORDS * 24 * sizeof(uint32_t),
+    PAGE_BUCKETS = FN_TABLE_SIZE / 4,
+    REENTRY_INTERVAL_NS = 10 * 1000 * 1000,
 };
 
-typedef struct CodeBank {
+typedef struct AArch64CodeBank {
     unsigned char *base;
     size_t capacity;
     size_t used;
-    AArch64ShadowPage *pages;
-    struct CodeBank *next;
+    size_t live_bytes;
+    uint64_t retired_at;
+    _Atomic(AArch64ShadowPage *) pages;
+    _Atomic(struct AArch64CodeBank *) next;
+    struct AArch64CodeBank *detached_next;
 } CodeBank;
 
 typedef struct {
@@ -34,21 +41,29 @@ typedef struct {
     uintptr_t patch_site;
     uint32_t orig_insn;
     uint64_t target_page;
+    CodeBank *source, *target;
 } DirectPatch;
 
 AArch64ShadowStats aarch64_shadow_stats;
 
 static _Atomic(AArch64ShadowPage *) shadow_table[FN_TABLE_SIZE];
 static AArch64ShadowPage *page_buckets[PAGE_BUCKETS];
+static _Atomic(size_t) bank_readers;
 
 static inline size_t page_bucket_index(uint64_t guest_page) {
-    uint64_t k = guest_page >> FN_PAGE_SHIFT;
+    uint64_t k = guest_page >> FN_CODE_SHIFT;
     return (size_t)((k ^ (k >> 12)) & (PAGE_BUCKETS - 1));
 }
 
 static struct {
     const AArch64ShadowHost *host;
     _Atomic(CodeBank *) banks;
+    CodeBank *static_bank, *jit_bank, *detached;
+    size_t retired_count;
+    int sparse_pending;
+    uint64_t epoch;
+    int64_t next_kick_ns;
+    AArch64ThreadState *active;
     _Atomic(uint64_t) next_gen;
     Watch *watches;
     size_t watch_count, watch_capacity;
@@ -81,27 +96,155 @@ static int redirect_low_window(void) {
 }
 
 static size_t table_index(uint64_t guest_page) {
-    return (size_t)((guest_page >> FN_PAGE_SHIFT) & (FN_TABLE_SIZE - 1));
+    return (size_t)((guest_page >> FN_CODE_SHIFT) & (FN_TABLE_SIZE - 1));
 }
 
-static CodeBank *allocate_bank(void) {
-    unsigned char *mem = engine.host->allocate_code(BANK_BYTES);
+static CodeBank *allocate_bank(size_t size) {
+    unsigned char *mem = engine.host->allocate_code(size);
     if (!mem) return NULL;
     CodeBank *bank = calloc(1, sizeof(*bank));
-    if (!bank) { engine.host->release_code(mem, BANK_BYTES); return NULL; }
+    if (!bank) { engine.host->release_code(mem, size); return NULL; }
     uint32_t header[FN_BANK_HEADER_SIZE / 4];
     if (aarch64_build_bank_header(header, sizeof(header))) {
         free(bank);
-        engine.host->release_code(mem, BANK_BYTES);
+        engine.host->release_code(mem, size);
         return NULL;
     }
     engine.host->write_code(mem, header, sizeof(header));
     bank->base = mem;
-    bank->capacity = BANK_BYTES;
+    bank->capacity = size;
     bank->used = FN_BANK_HEADER_SIZE;
-    bank->next = atomic_load_explicit(&engine.banks, memory_order_relaxed);
-    atomic_store_explicit(&engine.banks, bank, memory_order_release);
+    atomic_init(&bank->pages, NULL);
+    atomic_init(&bank->next, atomic_load_explicit(&engine.banks, memory_order_relaxed));
+    atomic_store(&engine.banks, bank);
     return bank;
+}
+
+static void free_bank(CodeBank *bank) {
+    AArch64ShadowPage *page = atomic_load_explicit(&bank->pages, memory_order_relaxed);
+    while (page) {
+        AArch64ShadowPage *next = page->next_in_bank;
+        aarch64_offset_map_free(page->offsets);
+        free(page->stub_pcs);
+        free(page->snapshot);
+        free(page);
+        page = next;
+    }
+    engine.host->release_code(bank->base, bank->capacity);
+    free(bank);
+    ++aarch64_shadow_stats.reclaimed_banks;
+}
+
+static void retire_bank(CodeBank *bank) {
+    if (bank->retired_at) return;
+    // The bank is already out of the guest page cache. Remove both incoming and outgoing direct
+    // links before allowing new entries on the next epoch. Older entries may have fetched a
+    // patched instruction already, and keep the bank alive until their next host continuation.
+    for (size_t i = 0; i < engine.patch_count;) {
+        DirectPatch patch = engine.patches[i];
+        if (patch.source != bank && patch.target != bank) {
+            ++i;
+            continue;
+        }
+        engine.host->patch_code((uint32_t *)patch.patch_site, patch.orig_insn);
+        engine.patches[i] = engine.patches[--engine.patch_count];
+    }
+    bank->retired_at = ++engine.epoch;
+    ++engine.retired_count;
+}
+
+static int bank_is_sparse(const CodeBank *bank) {
+    return bank->live_bytes <= (bank->used - FN_BANK_HEADER_SIZE) / 4;
+}
+
+static void retire_sparse_banks(void) {
+    engine.sparse_pending = 0;
+    for (CodeBank *bank = atomic_load(&engine.banks); bank; bank = atomic_load(&bank->next)) {
+        if (bank->retired_at || bank == engine.static_bank || bank == engine.jit_bank || !bank_is_sparse(bank))
+            continue;
+        for (AArch64ShadowPage *page = atomic_load_explicit(&bank->pages, memory_order_relaxed);
+             page; page = page->next_in_bank) {
+            AArch64ShadowPage **link = &page_buckets[page_bucket_index(page->guest_page)];
+            while (*link && *link != page) link = &(*link)->next_in_bucket;
+            if (!*link) continue;
+            *link = page->next_in_bucket;
+            size_t idx = table_index(page->guest_page);
+            if (atomic_load_explicit(&shadow_table[idx], memory_order_relaxed) == page)
+                atomic_store_explicit(&shadow_table[idx], NULL, memory_order_release);
+        }
+        bank->live_bytes = 0;
+        retire_bank(bank);
+    }
+}
+
+static void consider_retiring(CodeBank *bank) {
+    if (bank == engine.static_bank || bank == engine.jit_bank) return;
+    if (!bank->live_bytes) retire_bank(bank);
+    else if (bank_is_sparse(bank)) engine.sparse_pending = 1;
+}
+
+static void request_reentry(uint64_t oldest) {
+    if (!engine.host->request_reentry || oldest == engine.epoch) return;
+    int64_t now = kernel_clock_monotonic_ns();
+    if (now < engine.next_kick_ns) return;
+    engine.next_kick_ns = now + REENTRY_INTERVAL_NS;
+    for (AArch64ThreadState *thread = engine.active; thread; thread = thread->shadow_next) {
+        if (thread->shadow_epoch == engine.epoch) continue;
+        atomic_store_explicit(&thread->shadow_reentry, 1, memory_order_relaxed);
+        engine.host->request_reentry(thread);
+    }
+}
+
+static void collect_banks(void) {
+    if (engine.sparse_pending) retire_sparse_banks();
+    if (!engine.retired_count) return;
+    uint64_t oldest = engine.epoch;
+    for (AArch64ThreadState *thread = engine.active; thread; thread = thread->shadow_next)
+        if (thread->shadow_epoch < oldest) oldest = thread->shadow_epoch;
+    request_reentry(oldest);
+    _Atomic(CodeBank *) *link = &engine.banks;
+    for (CodeBank *bank = atomic_load(link); bank;) {
+        CodeBank *next = atomic_load(&bank->next);
+        if (bank->retired_at && bank->retired_at <= oldest) {
+            atomic_store(link, next);
+            bank->detached_next = engine.detached;
+            engine.detached = bank;
+        } else {
+            link = &bank->next;
+        }
+        bank = next;
+    }
+    // Signal and exception handlers walk the bank list without the engine lock. The sequentially
+    // consistent links and reader count ensure that readers starting after this check can only
+    // see the new list, while readers of the old links must finish before their metadata is freed.
+    if (atomic_load(&bank_readers)) return;
+    while (engine.detached) {
+        CodeBank *bank = engine.detached;
+        engine.detached = bank->detached_next;
+        free_bank(bank);
+        --engine.retired_count;
+    }
+}
+
+static void pin_entry(AArch64ThreadState *state) {
+    state->shadow_epoch = engine.epoch;
+    atomic_store_explicit(&state->shadow_reentry, 0, memory_order_relaxed);
+    if (state->shadow_link) return;
+    state->shadow_next = engine.active;
+    state->shadow_link = &engine.active;
+    if (engine.active) engine.active->shadow_link = &state->shadow_next;
+    engine.active = state;
+}
+
+void aarch64_shadow_leave_locked(AArch64ThreadState *state) {
+    if (!state->shadow_link) return;
+    *state->shadow_link = state->shadow_next;
+    if (state->shadow_next) state->shadow_next->shadow_link = state->shadow_link;
+    state->shadow_link = NULL;
+    state->shadow_next = NULL;
+    atomic_store_explicit(&state->shadow_reentry, 0, memory_order_relaxed);
+    // This can be the last user before the guest blocks indefinitely in the host.
+    collect_banks();
 }
 
 static void evict_page_from_table(uint64_t guest_page) {
@@ -113,9 +256,44 @@ static void evict_page_from_table(uint64_t guest_page) {
     }
 }
 
+static void remove_cached_page(AArch64ShadowPage **link) {
+    AArch64ShadowPage *page = *link;
+    *link = page->next_in_bucket;
+    CodeBank *bank = page->bank;
+    bank->live_bytes -= page->shadow_bytes;
+    consider_retiring(bank);
+}
+
+static void remove_cached_range(uint64_t start, size_t size) {
+    uint64_t first = start & ~(uint64_t)(FN_CODE_SIZE - 1);
+    uint64_t last = (size - 1 > UINT64_MAX - start ? UINT64_MAX : start + size - 1) &
+                    ~(uint64_t)(FN_CODE_SIZE - 1);
+    if ((last - first) / FN_CODE_SIZE < PAGE_BUCKETS) {
+        for (uint64_t address = first;; address += FN_CODE_SIZE) {
+            AArch64ShadowPage **link = &page_buckets[page_bucket_index(address)];
+            while (*link && (*link)->guest_page != address) link = &(*link)->next_in_bucket;
+            if (*link) remove_cached_page(link);
+            if (address == last) break;
+        }
+    } else {
+        for (size_t i = 0; i < PAGE_BUCKETS; ++i) {
+            AArch64ShadowPage **link = &page_buckets[i];
+            while (*link) {
+                if ((*link)->guest_page >= first && (*link)->guest_page <= last) remove_cached_page(link);
+                else link = &(*link)->next_in_bucket;
+            }
+        }
+    }
+}
+
+static void evict_watched_page(uint64_t page) {
+    for (size_t offset = 0; offset < FN_PAGE_SIZE; offset += FN_CODE_SIZE)
+        evict_page_from_table(page + offset);
+}
+
 static int release_watch(Watch *watch) {
     if (!watch->protected) return 0;
-    evict_page_from_table(watch->page);
+    evict_watched_page(watch->page);
     if (engine.host->protect(watch->page, FN_PAGE_SIZE, 1)) return -1;
     watch->protected = 0;
     return 0;
@@ -201,14 +379,15 @@ void aarch64_shadow_invalidate(uint64_t start, size_t size) {
     // Any change may add or remove a mapping of the objects shared code comes from.
     if (engine.shared_state != SHARED_NONE) drop_shared_locked(0);
     invalidate_locked(start, size);
+    if (size) remove_cached_range(start, size);
 }
 
 static void invalidate_locked(uint64_t start, size_t size) {
     if (!size) return;
-    uint64_t mask = FN_PAGE_SIZE - 1;
+    drop_watch_range(start, size);
+    uint64_t mask = FN_CODE_SIZE - 1;
     uint64_t first = start & ~mask;
     uint64_t last = (size - 1 > UINT64_MAX - start ? UINT64_MAX : start + size - 1) & ~mask;
-    drop_watch_range(start, size);
     for (size_t i = 0; i < engine.patch_count; ++i) {
         if (engine.patches[i].target_page >= first && engine.patches[i].target_page <= last) {
             engine.host->patch_code((uint32_t *)engine.patches[i].patch_site, engine.patches[i].orig_insn);
@@ -216,8 +395,8 @@ static void invalidate_locked(uint64_t start, size_t size) {
             --i;
         }
     }
-    if ((last - first) / FN_PAGE_SIZE < FN_TABLE_SIZE) {
-        for (uint64_t page = first;; page += FN_PAGE_SIZE) {
+    if ((last - first) / FN_CODE_SIZE < FN_TABLE_SIZE) {
+        for (uint64_t page = first;; page += FN_CODE_SIZE) {
             evict_page_from_table(page);
             if (page == last) break;
         }
@@ -308,7 +487,7 @@ int aarch64_shadow_write_fault(uint64_t guest_addr) {
 int aarch64_shadow_unwatch(uint64_t guest_page) {
     for (size_t i = 0; i < engine.watch_count; ++i) {
         if (engine.watches[i].page == guest_page && engine.watches[i].protected) {
-            evict_page_from_table(guest_page);
+            evict_watched_page(guest_page);
             engine.host->protect(guest_page, FN_PAGE_SIZE, 1);
             engine.watches[i].protected = 0;
             return 1;
@@ -324,7 +503,7 @@ static int page_is_immutable(const GuestMemory *memory, uint64_t guest_page) {
     for (size_t i = 0; i < memory->region_count; ++i) {
         GuestRegion r = memory->regions[i];
         uint64_t off = guest_page - r.start.value;
-        if (off < r.size && FN_PAGE_SIZE <= r.size - off)
+        if (off < r.size && FN_CODE_SIZE <= r.size - off)
             return (r.permissions & (GUEST_EXEC | GUEST_WRITE | shared)) == GUEST_EXEC;
     }
     return 0;
@@ -334,34 +513,38 @@ static AArch64ShadowPage *translate_page_locked(uint64_t guest_page) {
     const GuestMemory *memory = engine.host->memory;
     const uint32_t *source = guest_memory_data(memory, guest_page);
     int immutable = page_is_immutable(memory, guest_page);
-    int writable = guest_memory_prefix(memory, (GuestAddress){guest_page}, FN_PAGE_SIZE, GUEST_WRITE) == FN_PAGE_SIZE;
-    if (writable) arm_watch(guest_page);
+    int writable = guest_memory_prefix(memory, (GuestAddress){guest_page}, FN_CODE_SIZE, GUEST_WRITE) == FN_CODE_SIZE;
+    if (writable) arm_watch(guest_page & ~(uint64_t)(FN_PAGE_SIZE - 1));
     if (engine.host->protect_shared &&
         guest_memory_prefix(memory, (GuestAddress){guest_page}, 1, GUEST_SHARED) == 1 && arm_shared_locked())
         return NULL;
 
     size_t bucket = page_bucket_index(guest_page);
     unsigned char digest[SHA256_DIGEST_BYTES] = {0};
-    if (immutable) sha256(source, FN_PAGE_SIZE, digest);
-    for (AArch64ShadowPage *p = page_buckets[bucket]; p; p = p->next_in_bucket) {
-        if (p->guest_page == guest_page && aarch64_page_same_source(p, source, immutable, digest)) {
-            atomic_store_explicit(&shadow_table[table_index(guest_page)], p, memory_order_release);
-            return p;
-        }
+    if (immutable) sha256(source, FN_CODE_SIZE, digest);
+    AArch64ShadowPage **cached = &page_buckets[bucket];
+    while (*cached && (*cached)->guest_page != guest_page) cached = &(*cached)->next_in_bucket;
+    if (*cached && aarch64_page_same_source(*cached, source, immutable, digest)) {
+        atomic_store_explicit(&shadow_table[table_index(guest_page)], *cached, memory_order_release);
+        return *cached;
     }
 
     // A page the guest cannot write is translated in place (see AArch64ShadowPage.snapshot).
     uint32_t *snapshot = NULL;
     if (!immutable) {
-        snapshot = malloc(FN_PAGE_SIZE);
+        snapshot = malloc(FN_CODE_SIZE);
         if (!snapshot) return NULL;
-        memcpy(snapshot, source, FN_PAGE_SIZE);
+        memcpy(snapshot, source, FN_CODE_SIZE);
     }
 
-    CodeBank *bank = atomic_load_explicit(&engine.banks, memory_order_relaxed);
+    CodeBank **current = immutable ? &engine.static_bank : &engine.jit_bank;
+    CodeBank *bank = *current;
     if (!bank || bank->capacity - bank->used < RESERVE_PAGE_BYTES) {
-        bank = allocate_bank();
-        if (!bank) { free(snapshot); return NULL; }
+        CodeBank *fresh = allocate_bank(immutable ? STATIC_BANK_BYTES : JIT_BANK_BYTES);
+        if (!fresh) { free(snapshot); return NULL; }
+        *current = fresh;
+        if (bank) consider_retiring(bank);
+        bank = fresh;
     }
 
     uintptr_t shadow_base = (uintptr_t)(bank->base + bank->used);
@@ -380,7 +563,7 @@ static AArch64ShadowPage *translate_page_locked(uint64_t guest_page) {
     size_t shadow_bytes = (res.code_bytes + 15u) & ~(size_t)15u;
     AArch64ShadowPage *page = calloc(1, sizeof(*page));
     if (!page) {
-        free(res.code); free(res.offset_map); free(res.stub_pcs); free(snapshot);
+        free(res.code); aarch64_offset_map_free(res.offsets); free(res.stub_pcs); free(snapshot);
         return NULL;
     }
 
@@ -391,14 +574,17 @@ static AArch64ShadowPage *translate_page_locked(uint64_t guest_page) {
     uint64_t gen = atomic_fetch_add_explicit(&engine.next_gen, 1, memory_order_acq_rel) + 1;
     *page = (AArch64ShadowPage){
         .guest_page = guest_page, .shadow_base = shadow_base,
-        .offset_map = res.offset_map, .generation = gen,
+        .offsets = res.offsets, .generation = gen,
         .shadow_bytes = shadow_bytes, .main_code_bytes = res.main_code_bytes,
         .stub_pcs = res.stub_pcs, .stub_pc_count = res.stub_pc_count,
-        .snapshot = snapshot, .immutable = immutable, .next_in_bank = bank->pages,
-        .next_in_bucket = page_buckets[bucket],
+        .snapshot = snapshot, .immutable = immutable, .bank = bank,
+        .next_in_bank = atomic_load_explicit(&bank->pages, memory_order_relaxed),
     };
     memcpy(page->digest, digest, sizeof(page->digest));
-    bank->pages = page;
+    bank->live_bytes += shadow_bytes;
+    atomic_store_explicit(&bank->pages, page, memory_order_release);
+    if (*cached) remove_cached_page(cached);
+    page->next_in_bucket = page_buckets[bucket];
     page_buckets[bucket] = page;
     ++aarch64_shadow_stats.translated_pages;
 
@@ -407,9 +593,12 @@ static AArch64ShadowPage *translate_page_locked(uint64_t guest_page) {
 }
 
 uintptr_t aarch64_shadow_enter_locked(AArch64ThreadState *state, uint64_t guest_pc) {
+    // A direct resolver can still be using its old patch site. Collect before moving its
+    // pin, and before looking up the next entry, which might be in a sparse bank.
+    collect_banks();
     if (guest_pc & 3) return 0;
-    uint64_t guest_page = guest_pc & ~(uint64_t)(FN_PAGE_SIZE - 1);
-    if (guest_memory_prefix(engine.host->memory, (GuestAddress){guest_page}, FN_PAGE_SIZE, GUEST_EXEC) != FN_PAGE_SIZE)
+    uint64_t guest_page = guest_pc & ~(uint64_t)(FN_CODE_SIZE - 1);
+    if (guest_memory_prefix(engine.host->memory, (GuestAddress){guest_page}, FN_CODE_SIZE, GUEST_EXEC) != FN_CODE_SIZE)
         return 0;
     size_t idx = table_index(guest_page);
     AArch64ShadowPage *page = atomic_load_explicit(&shadow_table[idx], memory_order_acquire);
@@ -417,9 +606,12 @@ uintptr_t aarch64_shadow_enter_locked(AArch64ThreadState *state, uint64_t guest_
         page = translate_page_locked(guest_page);
         if (!page) return 0;
     }
-    if (state) state->seen_gen = atomic_load_explicit(&engine.next_gen, memory_order_acquire);
+    if (state) {
+        pin_entry(state);
+        state->seen_gen = atomic_load_explicit(&engine.next_gen, memory_order_acquire);
+    }
     size_t word = (size_t)((guest_pc - guest_page) >> 2);
-    return page->shadow_base + page->offset_map[word];
+    return page->shadow_base + aarch64_offset_bytes(&page->offsets, word);
 }
 
 // SIGSEGV, SIGILL and SIGTRAP, as the guest knows them.
@@ -428,6 +620,7 @@ enum { LINUX_SIGILL_ = 4, LINUX_SIGTRAP_ = 5, LINUX_SIGSEGV_ = 11 };
 uintptr_t aarch64_shadow_resolve_indirect(AArch64ThreadState *state, uint64_t guest_pc) {
     engine.host->lock();
     ++aarch64_shadow_stats.indirect_misses;
+    aarch64_shadow_leave_locked(state);
     uintptr_t shadow = aarch64_shadow_enter_locked(state, guest_pc);
     engine.host->unlock();
     if (!shadow) engine.host->fatal(guest_pc, guest_pc, LINUX_SIGSEGV_, "invalid instruction fetch");
@@ -437,8 +630,12 @@ uintptr_t aarch64_shadow_resolve_indirect(AArch64ThreadState *state, uint64_t gu
 uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *state, uintptr_t patch_site, uint64_t guest_pc) {
     engine.host->lock();
     uintptr_t shadow = aarch64_shadow_enter_locked(state, guest_pc);
-    uint64_t target_page = guest_pc & ~(uint64_t)(FN_PAGE_SIZE - 1);
-    if (shadow && page_is_immutable(engine.host->memory, target_page)) {
+    uint64_t target_page = guest_pc & ~(uint64_t)(FN_CODE_SIZE - 1);
+    CodeBank *source = atomic_load_explicit(&engine.banks, memory_order_relaxed);
+    while (source && patch_site - (uintptr_t)source->base >= source->capacity)
+        source = atomic_load_explicit(&source->next, memory_order_relaxed);
+    AArch64ShadowPage *target = atomic_load_explicit(&shadow_table[table_index(target_page)], memory_order_relaxed);
+    if (shadow && source && !source->retired_at && target->immutable) {
         int64_t delta = (int64_t)shadow - (int64_t)patch_site;
         if (!(delta & 3) && delta >= -(1LL << 27) && delta < (1LL << 27)) {
             uint32_t orig = __atomic_load_n((uint32_t *)patch_site, __ATOMIC_RELAXED);
@@ -452,6 +649,7 @@ uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *state, uintptr_t pat
                 if (engine.patch_count < engine.patch_capacity) {
                     engine.patches[engine.patch_count++] = (DirectPatch){
                         .patch_site = patch_site, .orig_insn = orig, .target_page = target_page,
+                        .source = source, .target = target->bank,
                     };
                     engine.host->patch_code((uint32_t *)patch_site, patched);
                     ++aarch64_shadow_stats.direct_patches;
@@ -468,6 +666,7 @@ uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *state, uintptr_t pat
 // a host signal steered the thread: its safe point (aarch64.h).
 uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t guest_pc) {
     engine.host->lock();
+    aarch64_shadow_leave_locked(state);
     guest_pc = aarch64_shadow_safe_point(engine.host->task(state), state, guest_pc);
     uintptr_t shadow = aarch64_shadow_enter_locked(state, guest_pc);
     engine.host->unlock();
@@ -478,6 +677,7 @@ uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t
 uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_pc, uint64_t kind) {
     uint64_t pc;
     engine.host->lock();
+    aarch64_shadow_leave_locked(state);
     uintptr_t shadow = 0;
     if (!aarch64_shadow_trap_signal(engine.host->task(state), state, guest_pc, kind, &pc))
         shadow = aarch64_shadow_enter_locked(state, pc);
@@ -490,30 +690,34 @@ uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_p
     engine.host->fatal(guest_pc, guest_pc, LINUX_SIGILL_, "unsupported instruction");
 }
 
-int aarch64_shadow_find_exact(uintptr_t host_pc, uint64_t *guest_pc, int *in_bank) {
-    for (CodeBank *b = atomic_load_explicit(&engine.banks, memory_order_acquire); b; b = b->next) {
-        if (host_pc < (uintptr_t)b->base || host_pc >= (uintptr_t)b->base + b->capacity) continue;
+static int find_guest_pc(uintptr_t host_pc, uint64_t *guest_pc, int *in_bank, int exact) {
+    int found = 0;
+    atomic_fetch_add(&bank_readers, 1);
+    for (CodeBank *bank = atomic_load(&engine.banks); bank; bank = atomic_load(&bank->next)) {
+        if (host_pc - (uintptr_t)bank->base >= bank->capacity) continue;
         if (in_bank) *in_bank = 1;
-        for (AArch64ShadowPage *p = b->pages; p; p = p->next_in_bank)
-            if (host_pc >= p->shadow_base && host_pc < p->shadow_base + p->shadow_bytes)
-                return aarch64_shadow_guest_pc_exact(p, host_pc, guest_pc);
-        return 0;
+        AArch64ShadowPage *page = atomic_load_explicit(&bank->pages, memory_order_acquire);
+        for (; page; page = page->next_in_bank) {
+            if (host_pc - page->shadow_base >= page->shadow_bytes) continue;
+            if (exact) found = aarch64_shadow_guest_pc_exact(page, host_pc, guest_pc);
+            else {
+                *guest_pc = aarch64_shadow_guest_pc(page, host_pc);
+                found = 1;
+            }
+            break;
+        }
+        break;
     }
-    return 0;
+    atomic_fetch_sub(&bank_readers, 1);
+    return found;
+}
+
+int aarch64_shadow_find_exact(uintptr_t host_pc, uint64_t *guest_pc, int *in_bank) {
+    return find_guest_pc(host_pc, guest_pc, in_bank, 1);
 }
 
 int aarch64_shadow_find(uintptr_t host_pc, uint64_t *guest_pc) {
-    for (CodeBank *b = atomic_load_explicit(&engine.banks, memory_order_acquire); b; b = b->next) {
-        if (host_pc < (uintptr_t)b->base + FN_BANK_HEADER_SIZE || host_pc >= (uintptr_t)b->base + b->capacity)
-            continue;
-        for (AArch64ShadowPage *p = b->pages; p; p = p->next_in_bank) {
-            if (host_pc >= p->shadow_base && host_pc < p->shadow_base + p->shadow_bytes) {
-                *guest_pc = aarch64_shadow_guest_pc(p, host_pc);
-                return 1;
-            }
-        }
-    }
-    return 0;
+    return find_guest_pc(host_pc, guest_pc, NULL, 0);
 }
 
 void aarch64_shadow_reset(void) {
@@ -521,21 +725,12 @@ void aarch64_shadow_reset(void) {
         atomic_store_explicit(&shadow_table[i], NULL, memory_order_release);
     memset(page_buckets, 0, sizeof(page_buckets));
     engine.watch_count = 0;
-    engine.patch_count = 0;
     engine.shared_count = 0;
     engine.shared_state = SHARED_NONE;
-    CodeBank *b = atomic_load_explicit(&engine.banks, memory_order_acquire);
-    while (b) {
-        AArch64ShadowPage *p = b->pages;
-        while (p) {
-            AArch64ShadowPage *next = p->next_in_bank;
-            free(p);
-            p = next;
-        }
-        b->pages = NULL;
-        b->used = FN_BANK_HEADER_SIZE;
-        b = b->next;
-    }
+    engine.static_bank = engine.jit_bank = NULL;
+    for (CodeBank *bank = atomic_load(&engine.banks); bank; bank = atomic_load(&bank->next))
+        retire_bank(bank);
+    collect_banks();
 }
 
 void aarch64_shadow_forked(int host_writes) {
@@ -548,7 +743,13 @@ void aarch64_shadow_forked(int host_writes) {
     for (size_t i = 0; i < FN_TABLE_SIZE; ++i)
         atomic_store_explicit(&shadow_table[i], NULL, memory_order_release);
     memset(page_buckets, 0, sizeof(page_buckets));
-    atomic_store_explicit(&engine.banks, NULL, memory_order_release);
+    atomic_store(&engine.banks, NULL);
+    atomic_store(&bank_readers, 0);
+    engine.static_bank = engine.jit_bank = engine.detached = NULL;
+    engine.retired_count = 0;
+    engine.sparse_pending = 0;
+    engine.next_kick_ns = 0;
+    engine.active = NULL;
     engine.watch_count = 0;
     engine.patch_count = 0;
 }
