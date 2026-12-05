@@ -584,7 +584,7 @@ cc -O2 -nostdlib -static -no-pie -Wl,-z,max-page-size=16384 \
 
 WoW64 worker 使用应用了 `runtime/host/darwin/unicorn-2.1.4-shared-x86.patch` 的
 Unicorn 2.1.4。补丁让多个 32 位引擎和 64 位 Rosetta worker 对同一份 guest 内存
-执行原子操作。64 位 ELF 继续由 VMIA 的 Rosetta worker 执行。
+执行原子操作，并把宿主的 JIT 缓冲区放到 4 GiB 以上。64 位 ELF 继续由 VMIA 的 Rosetta worker 执行。
 
 以仓库根目录为当前目录，将 `uc_source` 指向干净的 Unicorn 2.1.4 源码。
 

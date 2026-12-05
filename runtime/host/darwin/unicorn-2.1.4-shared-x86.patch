@@ -186,3 +186,24 @@ diff --git a/qemu/target/i386/unicorn.c b/qemu/target/i386/unicorn.c
  #define FPST(n) (env->fpregs[(env->fpstt + (n)) & 7].d)
 
  #define X86_NON_CS_FLAGS (DESC_P_MASK | DESC_S_MASK | DESC_W_MASK | DESC_A_MASK)
+diff --git a/qemu/accel/tcg/translate-all.c b/qemu/accel/tcg/translate-all.c
+--- a/qemu/accel/tcg/translate-all.c
++++ b/qemu/accel/tcg/translate-all.c
+@@ -1026,7 +1026,17 @@
+ #ifdef USE_MAP_JIT
+     flags |= MAP_JIT;
+ #endif
++#if defined(__APPLE__) && defined(__x86_64__)
++    /* Keep this host-only JIT reservation outside VMIA's 32-bit guest RAM. */
++    const uintptr_t guest_address_limit = UINT64_C(1) << 32;
++    buf = mmap((void *)guest_address_limit, size, prot, flags, -1, 0);
++    if (buf != MAP_FAILED && (uintptr_t)buf < guest_address_limit) {
++        munmap(buf, size);
++        return NULL;
++    }
++#else
+     buf = mmap(NULL, size, prot, flags, -1, 0);
++#endif
+     if (buf == MAP_FAILED) {
+         return NULL;
+     }

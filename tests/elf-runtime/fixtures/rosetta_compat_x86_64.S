@@ -164,7 +164,28 @@ long_updated:
     mov %r14, %rsp
     cmp $0x76544230, %eax
     jne fail
+
+    /* The host translation cache must leave room for low guest reservations. */
+    mov $9, %eax
     xor %edi, %edi
+    mov $(1000 << 20), %esi
+    xor %edx, %edx
+    mov $0x62, %r10d /* MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT */
+    mov $-1, %r8
+    xor %r9d, %r9d
+    syscall
+    test %rax, %rax
+    js cache_overlap
+    mov %rax, %rdi
+    mov $(1000 << 20), %esi
+    mov $11, %eax
+    syscall
+    test %rax, %rax
+    jnz fail
+    xor %edi, %edi
+    jmp exit
+cache_overlap:
+    mov $2, %edi
     jmp exit
 fail:
     mov $1, %edi
