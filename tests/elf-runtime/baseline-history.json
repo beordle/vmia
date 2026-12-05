@@ -472,11 +472,15 @@
       "devices.audio-hotplug": {
         "result": "PASS",
         "time": 1796446432.095947
+      },
+      "devices.audio-device-switch": {
+        "result": "PASS",
+        "time": 1796447710.388716
       }
     },
     "last_pass": {
-      "time": 1796446432.095947,
-      "finished_at": "2026-12-05T04:53:52+00:00",
+      "time": 1796447710.388716,
+      "finished_at": "2026-12-05T05:15:10+00:00",
       "commit": "-",
       "checks": 1
     }

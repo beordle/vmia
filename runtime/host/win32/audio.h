@@ -12,6 +12,7 @@ struct Instance;
 DWORD windows_audio_start(struct Instance *instance, int stats);
 // Switches the launcher's endpoints once the audio thread has applied the change.
 int windows_audio_set_attached(bool attached);
+int windows_audio_select(bool input, const char *id);
 void windows_audio_stop(void);
 
 #endif

@@ -13,6 +13,7 @@
 //   camera-detach   detach the instance's virtual camera
 //   audio-attach    attach the launcher's playback and capture endpoints
 //   audio-detach    detach both audio endpoints while keeping the guest streams open
+//   audio-select    select the host output or input used by the instance
 //
 // The worker never opens a host path, which a sandboxed worker cannot: the snapshot comes back
 // through the pipe, and the client writes it to FILE.partial and renames that FILE once it is
@@ -39,6 +40,7 @@ typedef struct {
     void (*resume)(int end);
     int (*camera)(bool present);
     int (*audio)(bool attached);
+    int (*select_audio)(bool input, const char *id);
 } WindowsControlHost;
 
 // In the launcher: the server end of a new pipe \\.\pipe\`name`, inheritable, which only this
@@ -52,5 +54,6 @@ int windows_control_start(HANDLE pipe, const WindowsControlHost *host);
 // Sends a command to the worker, and writes the reply to `file` for snapshot commands.
 // Returns 0, 1 if the worker rejects the command, or 125 if the channel fails.
 int windows_control_command(const wchar_t *name, const wchar_t *command, const wchar_t *file);
+int windows_control_select_audio(const wchar_t *name, const wchar_t *direction, const wchar_t *id);
 
 #endif
