@@ -267,17 +267,21 @@ static void reap_sockets(Instance *instance) {
     kernel_broker_socket_reap(&broker.sockets, instance->objects, drop_socket);
 }
 
-static int serve_serial(const Connection *connection, DWORD pid, const void *message, DWORD size,
-                        KernelBrokerReply *reply, HANDLE *remote) {
+static int serve_host_device(const Connection *connection, DWORD pid, const void *message, DWORD size,
+                             KernelBrokerReply *reply, HANDLE *remote) {
     KernelBrokerRequest request;
     if (size < sizeof(request)) return 0;
     memcpy(&request, message, sizeof(request));
-    if (request.operation != KERNEL_BROKER_SERIAL_LIST && request.operation != KERNEL_BROKER_SERIAL_OPEN) return 0;
+    if (request.operation != KERNEL_BROKER_SERIAL_LIST && request.operation != KERNEL_BROKER_SERIAL_OPEN &&
+        request.operation != KERNEL_BROKER_AUDIO_ROUTE) return 0;
     *reply = (KernelBrokerReply){.error = -LINUX_EINVAL, .handle = -1};
     if (size != sizeof(request) || request.magic != KERNEL_BROKER_MAGIC || request.version != KERNEL_BROKER_VERSION ||
         request.reserved) return 1;
     if (!connection->requester || !pid || request.process != pid) {
         reply->error = -LINUX_EPERM;
+    } else if (request.operation == KERNEL_BROKER_AUDIO_ROUTE) {
+        if (request.handle == 0 || request.handle == 1)
+            reply->error = windows_audio_set_attached(request.handle != 0);
     } else if (request.operation == KERNEL_BROKER_SERIAL_LIST) {
         if (request.handle) return 1;
         memcpy(&reply->handle, &broker.serial.ports, sizeof(reply->handle));
@@ -346,7 +350,7 @@ static DWORD WINAPI serve_connection(void *argument) {
                 }
             }
             response.reply = (KernelBrokerReply){.error = error, .handle = -1};
-        } else if (!serve_serial(&connection, pid, message, size, &response.reply, &serial_copy)) {
+        } else if (!serve_host_device(&connection, pid, message, size, &response.reply, &serial_copy)) {
             int64_t handle;
             kernel_broker_serve(&host, &connection, &broker.holds, pid, message, size, -1, &response.reply, &handle);
         }
@@ -599,6 +603,13 @@ int windows_broker_serial_open(unsigned port, HANDLE *out) {
     if (!error) error = reply.error;
     if (!error) *out = (HANDLE)(uintptr_t)reply.handle;
     return error;
+}
+
+int windows_broker_audio_set_attached(bool attached) {
+    KernelBrokerRequest request = kernel_broker_request(KERNEL_BROKER_AUDIO_ROUTE, GetCurrentProcessId(), attached);
+    KernelBrokerReply reply;
+    int error = call(&request, &reply);
+    return error ? error : reply.error;
 }
 
 static int publish_socket(unsigned operation, KernelObjectId description, uintptr_t socket) {

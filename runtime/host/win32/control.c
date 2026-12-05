@@ -92,20 +92,34 @@ static int read_line(HANDLE pipe, char *line, size_t capacity) {
     return 0;
 }
 
+static bool serve_device(Channel *channel, const char *line) {
+    const char *device, *action;
+    int (*change)(bool);
+    if (!strncmp(line, "camera-", 7)) {
+        device = "virtual camera";
+        action = line + 7;
+        change = channel->host->camera;
+    } else if (!strncmp(line, "audio-", 6)) {
+        device = "host audio";
+        action = line + 6;
+        change = channel->host->audio;
+    } else {
+        return false;
+    }
+    bool attach = !strcmp(action, "attach");
+    if (!attach && strcmp(action, "detach")) return false;
+    int error = change(attach);
+    char message[80];
+    if (error) snprintf(message, sizeof(message), "cannot change %s (errno %d)", device, -error);
+    int sent = error ? send_frame(channel->pipe, CONTROL_FAILED, message, strlen(message))
+                     : send_frame(channel->pipe, CONTROL_DONE, NULL, 0);
+    if (!sent) FlushFileBuffers(channel->pipe);
+    return true;
+}
+
 static void serve(Channel *channel, const char *line) {
     HANDLE pipe = channel->pipe;
-    bool attach = !strcmp(line, "camera-attach");
-    if (attach || !strcmp(line, "camera-detach")) {
-        int error = channel->host->camera(attach);
-        char message[80];
-        if (error) {
-            snprintf(message, sizeof(message), "cannot change virtual camera (errno %d)", -error);
-            if (!send_frame(pipe, CONTROL_FAILED, message, strlen(message))) FlushFileBuffers(pipe);
-        } else if (!send_frame(pipe, CONTROL_DONE, NULL, 0)) {
-            FlushFileBuffers(pipe);
-        }
-        return;
-    }
+    if (serve_device(channel, line)) return;
     int then_exit = !strcmp(line, "snapshot-exit");
     if (!then_exit && strcmp(line, "snapshot")) {
         char message[LINE_BYTES + 64];
@@ -172,7 +186,9 @@ int windows_control_command(const wchar_t *name, const wchar_t *command, const w
     else if (file && !wcscmp(command, L"snapshot-exit")) line = "snapshot-exit\n";
     else if (!file && !wcscmp(command, L"camera-attach")) line = "camera-attach\n";
     else if (!file && !wcscmp(command, L"camera-detach")) line = "camera-detach\n";
-    else return client_failed("expected snapshot FILE, snapshot-exit FILE, camera-attach or camera-detach",
+    else if (!file && !wcscmp(command, L"audio-attach")) line = "audio-attach\n";
+    else if (!file && !wcscmp(command, L"audio-detach")) line = "audio-detach\n";
+    else return client_failed("expected a snapshot, camera or audio command",
                               ERROR_INVALID_PARAMETER);
     if (file) {
         int length = _snwprintf(partial, sizeof(partial) / sizeof(*partial), L"%ls.partial", file);

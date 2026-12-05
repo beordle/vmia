@@ -1,4 +1,5 @@
 #include "snapshot.h"
+#include "broker.h"
 #include "control.h"
 #include "core/instance/camera.h"
 #include "fd_events.h"
@@ -59,6 +60,7 @@ static int set_camera(bool present) {
 
 static const WindowsControlHost control_host = {
     .take = take_snapshot, .resume = resume_after_snapshot, .camera = set_camera,
+    .audio = windows_broker_audio_set_attached,
 };
 
 int windows_snapshot_control(HANDLE pipe, const WindowsSnapshotProcess *process) {
