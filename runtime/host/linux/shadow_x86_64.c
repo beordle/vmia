@@ -22,6 +22,7 @@
 
 #include <asm/prctl.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <ucontext.h>
@@ -369,6 +370,36 @@ static void shadow_kick(LinuxGuestThread *thread);
 // X86ShadowHost.kick. The engine only kicks threads it lists, which have not detached yet.
 static void shadow_kick_state(X86ThreadState *state) { shadow_kick(((ShadowThread *)state)->thread); }
 
+// ELFRUN_SHADOW_PERFMAP: perf's map of translated code (X86ShadowHost.name_code), which perf reads
+// for code that no file backs: /tmp/perf-PID.map of the worker's process, opened as the engine
+// starts. A forked child opens its own as it names code; where it cannot, its names go on to the
+// parent's map.
+static struct {
+    int fd;
+    pid_t pid;
+} perf_map = {.fd = -1};
+
+static void perf_map_open(void) {
+    char path[64];
+    pid_t pid = getpid();
+    snprintf(path, sizeof(path), "/tmp/perf-%d.map", (int)pid);
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    if (perf_map.fd >= 0) close(perf_map.fd);
+    perf_map.fd = fd;
+    perf_map.pid = pid;
+}
+
+static void name_code(uintptr_t start, size_t size, const char *name) {
+    if (perf_map.pid != getpid()) perf_map_open();
+    if (perf_map.fd < 0) return;
+    char line[128];
+    int length = snprintf(line, sizeof(line), "%lx %zx %s\n", (unsigned long)start, size, name);
+    if (length > 0 && (size_t)length < sizeof(line) && write(perf_map.fd, line, (size_t)length) < 0) {
+        // A profile only misses the name.
+    }
+}
+
 // After a guest fork, in the child: the forking thread is the only one, and the engine's lock,
 // which it took for the fork, is let go.
 static void fork_child(void) {
@@ -382,6 +413,7 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
     engine.safe_point = config->safe_point;
     engine.sent_signal = config->sent_signal;
     engine.print_stats = getenv("ELFRUN_SHADOW_STATS") != NULL;
+    if (getenv("ELFRUN_SHADOW_PERFMAP")) perf_map_open();
     const X86ShadowHost host = {
         .memory = &config->space->memory,
         .lock_memory = lock_memory,
@@ -399,6 +431,7 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
         .policy = config->insn_policy,
         .insn = {.random = random_bytes},
         .trace = getenv("ELFRUN_SHADOW_TRACE") != NULL,
+        .name_code = perf_map.fd >= 0 ? name_code : NULL,
     };
     if (x86_shadow_init(&host)) return "cannot start the shadow engine";
     // The worker forks (guest fork): the child must not inherit the engine's lock held. Both

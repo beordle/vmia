@@ -2,8 +2,8 @@
 // every return and indirect branch. Each workload prints its name, a checksum (the same under every
 // engine) and the milliseconds it took.
 //
-//   calls [WORKLOAD [SCALE]]   WORKLOAD is fib, dispatch, interp, unwind or all (the default);
-//                              SCALE multiplies the work (default 1)
+//   calls [WORKLOAD [SCALE]]   WORKLOAD is one of those below, or all (the default: the first
+//                              four); SCALE multiplies the work (default 1)
 //
 //   fib       recursive Fibonacci: one call and one return per node, two call sites per return
 //   dispatch  calls through a table of function pointers, as virtual calls are made
@@ -11,6 +11,15 @@
 //             and a call per arithmetic operation
 //   unwind    setjmp/longjmp out of nested calls: returns that never happen, which a return
 //             predictor must survive
+//
+// Mechanism benchmarks, each isolating one kind of branch a translator handles (the difference
+// between two of them that differ in one respect measures that respect):
+//
+//   ret-mono    a leaf called from one call site: its return always goes to the same place
+//   ret-poly    the same leaf called from eight call sites in turn: its return goes to each
+//   ind-fixed   an indirect call whose target never changes
+//   ind-rotate  an indirect call through a table in a fixed rotation of eight targets
+//   jcc         a loop of predictable conditional branches and no calls
 
 #define _GNU_SOURCE
 #include <setjmp.h>
@@ -106,6 +115,61 @@ static uint64_t unwind(uint64_t rounds) {
     return acc;
 }
 
+// The leaf of ret-mono and ret-poly: never inlined, never a tail call.
+__attribute__((noinline)) static uint64_t leaf(uint64_t a) {
+    __asm__ volatile("" : "+r"(a));
+    return a * 3 + 1;
+}
+
+static uint64_t ret_mono(uint64_t rounds) {
+    uint64_t acc = 0;
+    for (uint64_t i = 0; i < rounds; ++i) acc = leaf(acc ^ i);
+    return acc;
+}
+
+static uint64_t ret_poly(uint64_t rounds) {
+    uint64_t acc = 0;
+    for (uint64_t i = 0; i < rounds; i += 8) {
+        acc = leaf(acc ^ i);
+        acc = leaf(acc + 1);
+        acc = leaf(acc ^ 2);
+        acc = leaf(acc + 3);
+        acc = leaf(acc ^ 4);
+        acc = leaf(acc + 5);
+        acc = leaf(acc ^ 6);
+        acc = leaf(acc + 7);
+    }
+    return acc;
+}
+
+static Op volatile fixed_op = op_xor;
+
+static uint64_t ind_fixed(uint64_t rounds) {
+    uint64_t acc = 1;
+    for (uint64_t i = 0; i < rounds; ++i) acc = fixed_op(acc, i);
+    return acc;
+}
+
+static uint64_t ind_rotate(uint64_t rounds) {
+    uint64_t acc = 1;
+    for (uint64_t i = 0; i < rounds; ++i) acc = ops[i & 7](acc, i);
+    return acc;
+}
+
+// Each arm holds an asm of its own that the compiler must not run unless the arm is taken, so it
+// keeps a branch rather than a conditional move.
+#define ARM(tag, x) __asm__ volatile("# " tag : "+r"(x))
+static uint64_t jcc(uint64_t rounds) {
+    uint64_t a = 1, b = 2;
+    for (uint64_t i = 0; i < rounds; ++i) {
+        if (i & 1) { ARM("1", a); a += i; } else { ARM("2", b); b ^= i; }
+        if (i & 2) { ARM("3", a); a ^= b; }
+        if ((i & 12) == 4) { ARM("4", b); b += 3; }
+        if (a > b) { ARM("5", a); a -= b >> 1; } else { ARM("6", b); b -= a >> 2; }
+    }
+    return a ^ b;
+}
+
 static int run(const char *name, unsigned scale) {
     uint64_t result;
     double start = now_ms();
@@ -116,6 +180,11 @@ static int run(const char *name, unsigned scale) {
     else if (!strcmp(name, "dispatch")) result = dispatch(20000000ull * scale);
     else if (!strcmp(name, "interp")) result = interp(4000000ull * scale);
     else if (!strcmp(name, "unwind")) result = unwind(1000000ull * scale);
+    else if (!strcmp(name, "ret-mono")) result = ret_mono(50000000ull * scale);
+    else if (!strcmp(name, "ret-poly")) result = ret_poly(50000000ull * scale);
+    else if (!strcmp(name, "ind-fixed")) result = ind_fixed(50000000ull * scale);
+    else if (!strcmp(name, "ind-rotate")) result = ind_rotate(50000000ull * scale);
+    else if (!strcmp(name, "jcc")) result = jcc(100000000ull * scale);
     else return -1;
     printf("%-8s %016llx %8.1f ms\n", name, (unsigned long long)result, now_ms() - start);
     return 0;
