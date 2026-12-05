@@ -1,4 +1,5 @@
 #include "worker_options.h"
+#include "audio.h"
 #include "control.h"
 #include "broker.h"
 #include "dir_fs.h"
@@ -24,6 +25,7 @@ typedef struct {
 typedef struct {
     WindowsWorkerOptions worker;
     int network;
+    int audio;
     WindowsSerialConfig serial;
 } Launch;
 
@@ -263,11 +265,19 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
     for (size_t index = 0; index < 3; ++index)
         if (streams[index]) CloseHandle(streams[index]);
     if (error) return report("launch worker", error);
-    if (launch && (error = windows_broker_admit(child.hProcess))) {
+    const char *startup_error = "admit the worker to its instance";
+    if (launch) {
+        error = windows_broker_admit(child.hProcess);
+        if (!error && launch->audio) {
+            startup_error = "start host audio";
+            error = windows_broker_start_audio(worker.stats);
+        }
+    }
+    if (error) {
         TerminateProcess(child.hProcess, 125);
         CloseHandle(child.hThread);
         CloseHandle(child.hProcess);
-        return report("admit the worker to its instance", error);
+        return report(startup_error, error);
     }
     ResumeThread(child.hThread);
     CloseHandle(child.hThread);
@@ -276,6 +286,7 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
         !GetExitCodeProcess(child.hProcess, &code))
         code = report("wait for worker", GetLastError());
     CloseHandle(child.hProcess);
+    if (launch && launch->audio) windows_audio_stop();
     return (int)code;
 }
 
@@ -523,9 +534,10 @@ static const char USAGE[] =
     "                  [--user UID[:GID]] [--allow-setuid]\n"
     "                  [--interp GUEST_PATH HOST_ELF] [--argv0 NAME] [--exec GUEST_PATH HOST_ELF] [--env-clear]\n"
     "                  [--env NAME[=VALUE]]... [--mount /GUEST=HOST_DIR[:ro|:immutable]] [--trace[=CATEGORIES]]\n"
-    "                  [--stats] [--serial COMn /dev/ttyUSBn]...\n"
+    "                  [--audio] [--stats] [--serial COMn /dev/ttyUSBn]...\n"
     "                  [--control NAME] (ELF [ARG...] | --restore SNAPSHOT [--remap /GUEST]...)\n"
     "       elfrun control NAME (snapshot | snapshot-exit) FILE\n"
+    "       elfrun control NAME (camera-attach | camera-detach)\n"
     "\n"
     "The guest gets the caller's environment, with PATH=/usr/bin:/bin and HOME=/root in place of the\n"
     "Windows values; --env-clear starts it empty, and each --env sets or passes one variable.\n"
@@ -543,6 +555,7 @@ static const char USAGE[] =
     "fails to open (ESTALE).\n"
     "--rootfs-writable lets the guest change the rootfs: the changes stay in memory, over the pack,\n"
     "and are gone when the guest exits; --rootfs-upper keeps them in HOST_DIR instead, for later runs.\n"
+    "--audio connects the guest's PulseAudio PCM FIFOs in /tmp/.vmia-audio to default host audio.\n"
     "--control NAME takes commands on the named pipe NAME, which `elfrun control` sends: snapshot\n"
     "writes the guest's snapshot to FILE and lets it go on, snapshot-exit then ends it. --restore\n"
     "continues a snapshot, from Linux or Windows, with this worker's standard streams, mounts and\n"
@@ -590,6 +603,8 @@ static int parse_run(RunRequest *request, int argc, wchar_t **argv) {
         if (!wcscmp(option, L"--")) break;
         if (!wcscmp(option, L"--network")) {
             request->launch.network = 1;
+        } else if (!wcscmp(option, L"--audio")) {
+            request->launch.audio = 1;
         } else if (!wcscmp(option, L"--serial")) {
             if (argc - program < 2) error = report("--serial expects COMn and a guest device", ERROR_INVALID_PARAMETER);
             else {
@@ -704,6 +719,15 @@ static int parse_run(RunRequest *request, int argc, wchar_t **argv) {
         error = report("expected --rootfs-writable or --rootfs-upper", ERROR_INVALID_PARAMETER);
     if (!error && worker->remap && worker->snapshot == INVALID_HANDLE_VALUE)
         error = report("--remap needs --restore", ERROR_INVALID_PARAMETER);
+#ifdef __aarch64__
+    if (!error && request->launch.audio)
+        error = report("--audio requires the x86-64 multiprocess worker", ERROR_NOT_SUPPORTED);
+#endif
+    const char *mount = worker->mount.guest_path;
+    if (!error && request->launch.audio && mount &&
+        (!strcmp(mount, "/") || !strcmp(mount, "/tmp") ||
+         !strcmp(mount, "/tmp/.vmia-audio") || !strncmp(mount, "/tmp/.vmia-audio/", sizeof("/tmp/.vmia-audio/") - 1)))
+        error = report("--audio requires the instance's /tmp file system", ERROR_INVALID_PARAMETER);
     if (error) return error;
 
     if (worker->snapshot != INVALID_HANDLE_VALUE) {
@@ -740,7 +764,8 @@ static int run_unsandboxed(const Launch *launch) {
 
 int wmain(int argc, wchar_t **argv) {
     if (argc >= 2 && !wcscmp(argv[1], L"--fork")) return fork_worker(argc, argv);
-    if (argc == 5 && !wcscmp(argv[1], L"control")) return windows_control_command(argv[2], argv[3], argv[4]);
+    if ((argc == 4 || argc == 5) && !wcscmp(argv[1], L"control"))
+        return windows_control_command(argv[2], argv[3], argc == 5 ? argv[4] : NULL);
     if (argc >= 2 && (!wcscmp(argv[1], L"--worker") || !wcscmp(argv[1], L"--probe")))
         return sandbox_worker(argc, argv);
     if (argc == 3 && !wcscmp(argv[1], L"check-isolation")) {

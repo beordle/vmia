@@ -32,6 +32,7 @@ DWORD windows_broker_open_with_serial(PSID sandbox, const WindowsSerialConfig *c
 // What the first worker's options carry: the table's section, inheritable, and the pipe's name.
 HANDLE windows_broker_section(void);
 const char *windows_broker_name(void);
+DWORD windows_broker_start_audio(int stats);
 
 // Makes `process`, the instance's first worker, started suspended, a member, and starts serving
 // requests. 0, or a Windows error.
