@@ -107,12 +107,43 @@ static void recover_after_backend_loss(void) {
     assert(!gpu_device_recovery_ready(&device, old));
 }
 
+static void snapshot_after_usb_camera_unplug(void) {
+    DeviceSlot source = {0}, destination = {0};
+    GpuDevice gpu = {0};
+    unsigned char record[DEVICE_SLOT_RECORD_SIZE];
+    uint64_t old = device_slot_attach(&source);
+
+    assert(old && device_slot_accepts_work(&source, old));
+    assert(device_slot_backend_lost(&source, old));
+    assert(!device_slot_accepts_work(&source, old)); // Late frames are immediately stale.
+    assert(!device_slot_checkpoint_begin(&source, DEVICE_SLOT_CAMERA_RECORD, record));
+    assert(!device_slot_loss_retired(&source, old + 1));
+    assert(device_slot_loss_retired(&source, old));
+
+    assert(device_slot_checkpoint_begin(&source, DEVICE_SLOT_CAMERA_RECORD, record));
+    assert(!device_slot_attach(&source)); // Plug notification may arrive while saving.
+    assert(!gpu_device_checkpoint_restore(&gpu, record, sizeof(record)));
+    assert(device_slot_checkpoint_restore(&destination, DEVICE_SLOT_CAMERA_RECORD, record, sizeof(record)));
+    assert(!device_slot_attach(&destination)); // Destination devices wait for session readiness.
+    assert(device_slot_checkpoint_release(&destination));
+    assert(!device_slot_accepts_work(&destination, old)); // No camera available at the destination.
+
+    uint64_t replacement = device_slot_attach(&destination);
+    assert(replacement == old + 1);
+    assert(device_slot_accepts_work(&destination, replacement));
+    assert(!device_slot_accepts_work(&destination, old));
+    assert(!device_slot_backend_lost(&destination, old));
+    assert(device_slot_checkpoint_release(&source)); // Abort can reattach the source too.
+    assert(device_slot_attach(&source) == old + 1);
+}
+
 int main(void) {
     migrate_after_removal();
     restore_portable_record();
     save_empty_slot();
     reject_generation_wraparound();
     recover_after_backend_loss();
-    puts("GPU removal, checkpoint and reattachment passed");
+    snapshot_after_usb_camera_unplug();
+    puts("GPU lifecycle and USB camera unplug/checkpoint model passed");
     return 0;
 }
