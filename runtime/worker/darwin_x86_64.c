@@ -3,7 +3,9 @@
 #include <limits.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
+#include <mach/thread_act.h>
 #include <pthread.h>
+#include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
@@ -389,12 +391,52 @@ static int64_t fork_guest(KernelTask *current, const uint64_t args[6]) {
     return child;
 }
 
+enum { RUSAGE_WORDS = 18 };
+
+static int copy_resource_usage(uint64_t address, const struct rusage *usage) {
+    const int64_t values[RUSAGE_WORDS] = {
+        usage->ru_utime.tv_sec, usage->ru_utime.tv_usec, usage->ru_stime.tv_sec, usage->ru_stime.tv_usec,
+        usage->ru_maxrss / 1024, usage->ru_ixrss, usage->ru_idrss, usage->ru_isrss, usage->ru_minflt,
+        usage->ru_majflt, usage->ru_nswap, usage->ru_inblock, usage->ru_oublock, usage->ru_msgsnd,
+        usage->ru_msgrcv, usage->ru_nsignals, usage->ru_nvcsw, usage->ru_nivcsw,
+    };
+    return guest_copy_out(&memory, address, values, sizeof(values));
+}
+
+static int resource_usage(int32_t who, uint64_t address) {
+    enum { LINUX_RUSAGE_THREAD = 1 };
+    struct rusage usage = {0};
+    switch (who) {
+    case LINUX_RUSAGE_THREAD: {
+        // Use Mach's per-thread CPU times and preserve rusage's process-wide peak RSS.
+        // Counters unavailable for an individual Darwin thread remain zero.
+        struct rusage process_usage;
+        if (getrusage(RUSAGE_SELF, &process_usage) < 0) return -linux_errno_from_posix(errno);
+        thread_basic_info_data_t info;
+        mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+        if (thread_info(pthread_mach_thread_np(pthread_self()), THREAD_BASIC_INFO,
+                        (thread_info_t)&info, &count) != KERN_SUCCESS)
+            return -LINUX_EIO;
+        usage.ru_utime = (struct timeval){info.user_time.seconds, info.user_time.microseconds};
+        usage.ru_stime = (struct timeval){info.system_time.seconds, info.system_time.microseconds};
+        usage.ru_maxrss = process_usage.ru_maxrss;
+        break;
+    }
+    case RUSAGE_SELF:
+    case RUSAGE_CHILDREN:
+        if (getrusage(who, &usage) < 0) return -linux_errno_from_posix(errno);
+        break;
+    default: return -LINUX_EINVAL;
+    }
+    return copy_resource_usage(address, &usage);
+}
+
 static int64_t wait_guest(const uint64_t args[6]) {
     if (args[2] & ~UINT64_C(0x4000000b)) return -LINUX_EINVAL;
     int flags = 0, status;
-    int64_t usage[18];
+    size_t usage_size = RUSAGE_WORDS * sizeof(int64_t);
     if ((args[1] && guest_memory_prefix(&memory, (GuestAddress){args[1]}, sizeof(status), GUEST_WRITE) != sizeof(status)) ||
-        (args[3] && guest_memory_prefix(&memory, (GuestAddress){args[3]}, sizeof(usage), GUEST_WRITE) != sizeof(usage)))
+        (args[3] && guest_memory_prefix(&memory, (GuestAddress){args[3]}, usage_size, GUEST_WRITE) != usage_size))
         return -LINUX_EFAULT;
     if (args[2] & 1) flags |= WNOHANG;
     if (args[2] & 2) flags |= WUNTRACED;
@@ -414,12 +456,7 @@ static int64_t wait_guest(const uint64_t args[6]) {
     else if (WIFSIGNALED(status)) status = darwin_darwin_to_linux_sig(WTERMSIG(status)) | (WCOREDUMP(status) ? 128 : 0);
     else if (WIFSTOPPED(status)) status = (darwin_darwin_to_linux_sig(WSTOPSIG(status)) << 8) | 0x7f;
     if (args[1]) guest_copy_out(&memory, args[1], &status, sizeof(status));
-    if (args[3]) {
-        const int64_t values[18] = {ru.ru_utime.tv_sec, ru.ru_utime.tv_usec, ru.ru_stime.tv_sec, ru.ru_stime.tv_usec,
-            ru.ru_maxrss / 1024, ru.ru_ixrss, ru.ru_idrss, ru.ru_isrss, ru.ru_minflt, ru.ru_majflt, ru.ru_nswap,
-            ru.ru_inblock, ru.ru_oublock, ru.ru_msgsnd, ru.ru_msgrcv, ru.ru_nsignals, ru.ru_nvcsw, ru.ru_nivcsw};
-        guest_copy_out(&memory, args[3], values, sizeof(values));
-    }
+    if (args[3]) copy_resource_usage(args[3], &ru);
     return child;
 }
 
@@ -462,6 +499,8 @@ static int64_t operation(KernelTask *current, GuestOperation op, const uint64_t 
     case GUEST_CLONE_THREAD: return clone_thread(current, args);
     case GUEST_FORK: return fork_guest(current, args);
     case GUEST_WAIT: return wait_guest(args);
+    case GUEST_GETRUSAGE: return resource_usage((int32_t)args[0], args[1]);
+    case GUEST_YIELD: return sched_yield() < 0 ? -linux_errno_from_posix(errno) : 0;
     case GUEST_PIPE: return pipe_guest(args[0], args[1]);
     case GUEST_FUTEX: {
         const KernelFutexHooks hooks = {.unlock_before_sleep = futex_block, .lock_after_sleep = futex_resume,
