@@ -86,6 +86,10 @@ Per socket, as Linux: `SO_SNDBUF`/`SO_RCVBUF` default to 212992 and are set to t
 given (at least 4608 and 2304, at most twice 212992). A message is charged 256 bytes plus its
 chunks (1 KiB each) to its sender's bytes in flight until it is read or dropped.
 
+`TIOCOUTQ` reports this send-buffer charge. `FIONREAD` reports all queued payload bytes on stream
+and seqpacket sockets, and the next packet's length on datagram sockets. A listening socket
+returns `EINVAL` for `FIONREAD`.
+
 - **stream**: a send waits (or `EAGAIN`, or a partial count) while the sender's bytes in flight
   are at least `sndbuf`; it is writable for `poll` when they are at most a quarter of it. A
   send appends to the queue's last message when that has the same credentials and carries no
@@ -107,8 +111,9 @@ its socket).
 - `socketpair`: two connected endpoints, each with the other's and its own credentials.
 - `listen`: an unbound socket is `EINVAL` (Linux does not autobind on listen); the backlog is
   clamped to 4096 (`somaxconn`); the listener's credentials are captured.
-- `connect` (stream, seqpacket): the name is looked up (section 4), the type must match
-  (`EPROTOTYPE`), the target must listen (`ECONNREFUSED`). An embryo is made, connected to the
+- `connect` (stream, seqpacket): the name is looked up (section 4). A pathname to an incompatible
+  socket type returns `EPROTOTYPE`. A missing endpoint or one without a listener returns
+  `ECONNREFUSED`. An embryo is made, connected to the
   caller, with the caller's credentials as its peer's, and queued on the listener; the caller
   is connected at once, with the listener's credentials. A full accept queue waits, or
   `EAGAIN` for a non-blocking caller (Linux's answer for `AF_UNIX`).
@@ -130,6 +135,10 @@ its socket).
 
 ## 4. Names
 
+An ordinary open of a socket through `/proc/PID/fd/N` returns `ENXIO`. A following `O_PATH`
+open keeps the inode metadata without keeping the socket endpoint open. With `O_NOFOLLOW`, an
+`O_PATH` descriptor names the proc symlink itself; `readlinkat` on it resolves the FD slot.
+
 - **Pathname**: `bind` makes the node with the mount's `mknod(S_IFSOCK | mode & ~umask)` through
   `kernel_path_resolve` (`EEXIST` is `EADDRINUSE`), then records the node's identity (`st_dev`,
   `st_ino` from `stat`) and the path as given in the endpoint, and enters it in the name index.
@@ -142,7 +151,9 @@ its socket).
   bound but unreachable, as on Linux. The index holds no reference: a closing socket leaves it.
 - **Abstract** (leading NUL) names, and **autobind** (`bind` with only the family, and a
   `connect` or `sendto` of an unbound socket with `SO_PASSCRED`): the name bytes are in the
-  endpoint, indexed by hash; autobind takes the next free five-hex-digit name.
+  endpoint. The name index requires both the bytes and socket type to match. Different types can
+  bind the same bytes, and lookup without a matching type returns `ECONNREFUSED`. Autobind takes
+  the next free five-hex-digit name for the endpoint's type.
 - `getsockname` gives the name as bound (`sizeof(sa_family_t)` when unbound); `getpeername`
   the peer's (`ENOTCONN` without one); `recvfrom` of a datagram the sender's name, or a length
   of 0 when it has none.
@@ -157,19 +168,26 @@ a sender claims. (Until the credentials work merged, uid and gid were the proces
 `guest_effective_uid()`/`gid`; the merge changed only these two functions.)
 
 - Peer credentials (`SO_PEERCRED`) are the effective ids, as Linux's `sk_peer_cred`, captured at
-  `socketpair`, `listen` and `connect`, and handed over at `accept`.
-- Every message records its sender's credentials (needed for the stream merge rule): the real
-  ids, as Linux's `scm_send` stamps them. A receiver with `SO_PASSCRED` gets them as
-  `SCM_CREDENTIALS`; without it, nothing. A sender may pass `SCM_CREDENTIALS` itself, which the
-  message then carries: its own pid (else `CAP_SYS_ADMIN`), one of its real, effective or saved
-  uids (else `CAP_SETUID`) and gids (else `CAP_SETGID`); otherwise `EPERM`, as Linux's
-  `scm_check_creds`.
+  `socketpair`, `listen` and stream or seqpacket `connect`, and handed over at `accept`.
+  Queries on endpoints without a captured peer identity return PID 0 and UID/GID `-1`.
+- The queue records whether credentials were captured when the message was sent. The sender's
+  real IDs are captured if either endpoint has `SO_PASSCRED` enabled or the receiver is awaiting
+  `accept`. A sender can also supply `SCM_CREDENTIALS`: its own pid (else `CAP_SYS_ADMIN`), one
+  of its real, effective or saved uids (else `CAP_SETUID`) and gids (else `CAP_SETGID`);
+  otherwise `EPERM`, as in Linux's `scm_check_creds`.
+- A receiver with `SO_PASSCRED` gets the queued credentials, or PID 0 and overflow IDs for a
+  message without credentials. A stream read with `SO_PASSCRED` stops at a credential boundary,
+  including a transition between a message without credentials and one with credentials.
+- Files in flight are charged to the actual sender's user, independently of the credentials
+  attached to the message.
 - All ids are guest ids; no host id reaches a queue.
 
 ## 6. Files in flight (`SCM_RIGHTS`)
 
 A right is a reference to an open file description, moved into the queue at send and out of it
 at receive.
+An `SCM_RIGHTS` header with fewer bytes than one descriptor contributes an empty list. The
+payload is sent normally and an empty list does not end a stream read.
 
 | Kind of file | How it travels |
 | --- | --- |
@@ -183,8 +201,14 @@ at receive.
 
 Receive installs the files in order while `msg_controllen` has room for their descriptors
 (after `SCM_CREDENTIALS` when that is delivered); the rest are released and `MSG_CTRUNC` is set.
+If the control buffer fits the credential header but only part of the payload, `cmsg_len`
+reports the bytes copied. `msg_controllen` includes alignment padding within the available
+space. A missing control buffer reports `MSG_CTRUNC` when `SO_PASSCRED` is enabled.
 `MSG_PEEK` installs copies and leaves the message's rights in place. `MSG_CMSG_CLOEXEC` makes
 the descriptors close-on-exec.
+An AF_UNIX `recvmsg` with zero payload capacity still receives the head message's control data.
+The stream's bytes stay queued. Datagram and seqpacket receives consume the packet and report
+`MSG_TRUNC` if it held data.
 
 **Lifetimes.** A right is released when the message is read, or dropped with the queue that
 holds it (its socket closed, its process gone, a collection). Releasing an endpoint right lowers

@@ -19,6 +19,7 @@
 #include "core/net/socket.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
+#include "core/types.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -39,9 +40,9 @@ enum {
     LINUX_SO_ACCEPTCONN = 30, LINUX_SO_SNDBUFFORCE = 32, LINUX_SO_RCVBUFFORCE = 33, LINUX_SO_PROTOCOL = 38, LINUX_SO_DOMAIN = 39,
     LINUX_SO_RCVTIMEO_NEW = 66, LINUX_SO_SNDTIMEO_NEW = 67,
     CMSG_HEADER = 16, // struct cmsghdr on a 64-bit guest
+    CMSG_CREDENTIALS_LENGTH = CMSG_HEADER + sizeof(KernelUnixCredentials),
     UNIX_IOV_MAX = 1024,
     SOCKADDR_UN = 2 + KERNEL_UNIX_PATH,
-    KERNEL_FIONREAD_REQUEST = 0x541b,
     MODE_TYPE = 0170000,
     MODE_SOCKET = 0140000,
 };
@@ -65,6 +66,11 @@ typedef struct {
 static const KernelFileOps unix_file_ops;
 
 static size_t cmsg_align(size_t length) { return (length + 7) & ~(size_t)7; }
+
+static size_t cmsg_space_used(size_t length, uint64_t available) {
+    size_t aligned = cmsg_align(length);
+    return aligned < available ? aligned : (size_t)available;
+}
 
 // ---- The process's entries ----------------------------------------------------------------------
 
@@ -263,14 +269,13 @@ static int64_t try_send(UnixFile *file, void *context, uint32_t *wait) {
     size_t count, total;
     int error = host_vectors(transfer, 1, &count, &total);
     if (error) return error;
-    KernelUnixCredentials credentials;
-    if (transfer->given) credentials = *transfer->given;
-    else kernel_unix_credentials(&credentials, 1);
+    KernelUnixSendIdentity identity = {.claimed = transfer->given};
+    kernel_unix_credentials(&identity.sender, 1);
     unsigned limit = GUEST_FD_LIMIT;
     int with_rights = !transfer->rights_sent && transfer->right_count;
     int64_t result = kernel_unix_send(file->view, file->ref, transfer->to, transfer->host, count, total,
                                       with_rights ? transfer->rights : NULL, with_rights ? transfer->right_count : 0,
-                                      &credentials, limit, wait);
+                                      &identity, limit, wait);
     if (result >= 0 && with_rights && (result > 0 || file->type != KERNEL_UNIX_STREAM)) transfer->rights_sent = 1;
     if (result > 0 && file->type == KERNEL_UNIX_STREAM) {
         transfer->done += (size_t)result;
@@ -299,16 +304,19 @@ static int64_t try_receive(UnixFile *file, void *context, uint32_t *wait) {
     if (error) return error;
     KernelUnixReceived info;
     unsigned kernel_flags = transfer->flags & LINUX_MSG_PEEK ? KERNEL_UNIX_MSG_PEEK : 0;
-    int first = !transfer->done;
+    const KernelUnixReceived *previous = transfer->done ? &transfer->info : NULL;
     int64_t result = kernel_unix_receive(file->view, file->ref, transfer->host, count, total, kernel_flags,
-                                         first ? transfer->received : NULL, first ? transfer->capacity : 0, &info);
+                                         transfer->received, transfer->capacity, previous, &info);
     if (result < 0) return result == -LINUX_EAGAIN || !transfer->done ? result : (int64_t)transfer->done;
-    if (first) transfer->info = info;
-    else transfer->info.flags |= info.flags & KERNEL_UNIX_MSG_CTRUNC;
+    if (!previous) transfer->info = info;
+    else {
+        transfer->info.flags |= info.flags & KERNEL_UNIX_MSG_CTRUNC;
+        transfer->info.right_count = info.right_count;
+    }
     transfer->done += (size_t)result;
     // MSG_WAITALL waits for the whole length on a stream, but not past the end or past files.
     if (file->type == KERNEL_UNIX_STREAM && (transfer->flags & LINUX_MSG_WAITALL) && !(transfer->flags & LINUX_MSG_PEEK) &&
-        result > 0 && transfer->done < transfer->total && !info.right_count)
+        result > 0 && transfer->done < transfer->total && !info.stream_boundary)
         return -LINUX_EAGAIN;
     return (int64_t)transfer->done;
 }
@@ -374,9 +382,14 @@ static int unix_describe(void *obj, char *out, size_t cap) { return kernel_file_
 
 static int64_t unix_ioctl(void *obj, uint32_t request, void *arg) {
     UnixFile *file = obj;
-    if (request != KERNEL_FIONREAD_REQUEST) return -LINUX_ENOTTY;
+    unsigned option;
+    switch (request) {
+    case KERNEL_FIONREAD: option = KERNEL_UNIX_OPTION_INQ; break;
+    case KERNEL_TIOCOUTQ: option = KERNEL_UNIX_OPTION_OUTQ; break;
+    default: return -LINUX_ENOTTY;
+    }
     int64_t value = 0;
-    int error = kernel_unix_get_option(file->view, file->ref, KERNEL_UNIX_OPTION_INQ, &value);
+    int error = kernel_unix_get_option(file->view, file->ref, option, &value);
     if (error) return error;
     int32_t bytes = (int32_t)value;
     memcpy(arg, &bytes, sizeof(bytes));
@@ -765,10 +778,11 @@ static int read_control(const GuestSockets *sockets, uint64_t control, uint64_t 
         const unsigned char *data = bytes + offset + CMSG_HEADER;
         size_t data_size = (size_t)size - CMSG_HEADER;
         if (level == LINUX_SOL_SOCKET && type == LINUX_SCM_RIGHTS) {
-            size_t more = data_size / 4;
-            if (!more || *count + more > KERNEL_UNIX_SCM_MAX) error = -LINUX_EINVAL;
-            else {
-                memcpy(fds + *count, data, more * 4);
+            // Linux counts complete descriptors. An empty list carries no rights.
+            size_t more = data_size / sizeof(*fds);
+            if (more > KERNEL_UNIX_SCM_MAX - *count) error = -LINUX_EINVAL;
+            else if (more) {
+                memcpy(fds + *count, data, more * sizeof(*fds));
                 *count += (unsigned)more;
             }
         } else if (level == LINUX_SOL_SOCKET && type == LINUX_SCM_CREDENTIALS) {
@@ -826,20 +840,18 @@ static int64_t write_control(UnixFile *file, const GuestSockets *sockets, uint64
     if (passcred) {
         if (length < CMSG_HEADER) *flags |= LINUX_MSG_CTRUNC;
         else {
-            KernelUnixCredentials *credentials = &transfer->info.credentials;
-            uint64_t size = CMSG_HEADER + sizeof(*credentials);
+            uint64_t size = CMSG_CREDENTIALS_LENGTH;
+            if (size > length) {
+                *flags |= LINUX_MSG_CTRUNC;
+                size = length;
+            }
             int32_t level = LINUX_SOL_SOCKET, type = LINUX_SCM_CREDENTIALS;
             memcpy(buffer, &size, 8);
             memcpy(buffer + 8, &level, 4);
             memcpy(buffer + 12, &type, 4);
-            memcpy(buffer + CMSG_HEADER, credentials, sizeof(*credentials));
-            size_t written = (size_t)size;
-            if (written > length) {
-                *flags |= LINUX_MSG_CTRUNC;
-                written = (size_t)length;
-            }
-            if (guest_copy_out(sockets->memory, control, buffer, written)) error = -LINUX_EFAULT;
-            used = cmsg_align((size_t)size) < length ? cmsg_align((size_t)size) : (size_t)length;
+            memcpy(buffer + CMSG_HEADER, &transfer->info.credentials, (size_t)size - CMSG_HEADER);
+            if (guest_copy_out(sockets->memory, control, buffer, (size_t)size)) error = -LINUX_EFAULT;
+            used = cmsg_space_used(CMSG_CREDENTIALS_LENGTH, length);
         }
     }
     unsigned given = transfer->info.right_count, installed = 0;
@@ -869,7 +881,7 @@ static int64_t write_control(UnixFile *file, const GuestSockets *sockets, uint64
             for (unsigned index = 0; index < installed; ++index) guest_fd_close(sockets->files, fds[index]);
             *flags |= LINUX_MSG_CTRUNC;
         } else {
-            used += cmsg_align((size_t)size) < length - used ? cmsg_align((size_t)size) : (size_t)(length - used);
+            used += cmsg_space_used((size_t)size, length - used);
         }
     }
     if (transfer->info.flags & KERNEL_UNIX_MSG_CTRUNC) *flags |= LINUX_MSG_CTRUNC;
@@ -879,7 +891,7 @@ static int64_t write_control(UnixFile *file, const GuestSockets *sockets, uint64
 
 // How many descriptors fit in a control buffer of `length` bytes after SCM_CREDENTIALS.
 static unsigned rights_capacity(uint64_t length, int passcred) {
-    if (passcred) length -= length < CMSG_HEADER + 16 ? length : CMSG_HEADER + 16;
+    if (passcred) length -= cmsg_space_used(CMSG_CREDENTIALS_LENGTH, length);
     if (length < CMSG_HEADER + 4) return 0;
     uint64_t count = (length - CMSG_HEADER) / 4;
     return count > KERNEL_UNIX_SCM_MAX ? KERNEL_UNIX_SCM_MAX : (unsigned)count;
@@ -919,7 +931,7 @@ static int64_t receive_message(UnixFile *file, const GuestSockets *sockets, uint
     else if (transfer.info.right_count || (transfer.info.flags & KERNEL_UNIX_MSG_CTRUNC) || passcred) {
         for (unsigned index = 0; index < transfer.info.right_count; ++index)
             kernel_unix_right_drop(file->view, &transfer.received[index], (flags & LINUX_MSG_PEEK) != 0);
-        if (transfer.info.right_count || (transfer.info.flags & KERNEL_UNIX_MSG_CTRUNC)) out_flags |= LINUX_MSG_CTRUNC;
+        out_flags |= LINUX_MSG_CTRUNC;
     }
     free(rights);
     uint64_t base = message_address;
