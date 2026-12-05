@@ -1289,6 +1289,10 @@ static KernelTask control_task = {.process = &worker.process};
 // Writes the snapshot of the process to `path`.partial, and renames it `path` once it is whole;
 // then lets the process go on, or ends it with `then_exit`.
 static void take_snapshot(const char *path, int then_exit) {
+    if (kernel_camera_generation(worker.process.instance)) {
+        fputs("elfrun-linux: no snapshot: unplug the camera before taking a snapshot\n", stderr);
+        return;
+    }
     char partial[KERNEL_PATH_MAX];
     int fd = snprintf(partial, sizeof(partial), "%s.partial", path) < (int)sizeof(partial)
                  ? open(partial, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600) : -1;
@@ -1339,6 +1343,12 @@ static void *control_main(void *argument) {
             *end = 0;
             if (!strncmp(line, "snapshot ", 9)) take_snapshot(line + 9, 0);
             else if (!strncmp(line, "snapshot-exit ", 14)) take_snapshot(line + 14, 1);
+            else if (!strcmp(line, "camera-attach") || !strcmp(line, "camera-detach")) {
+                bool present = !strcmp(line, "camera-attach");
+                int error = kernel_camera_set(worker.process.instance, present);
+                if (error) fprintf(stderr, "elfrun-linux: cannot %s simulated camera: %s\n",
+                                   present ? "attach" : "detach", strerror(-error));
+            }
             else if (*line) fprintf(stderr, "elfrun-linux: unknown control command: %s\n", line);
             used -= (size_t)(end + 1 - line);
             memmove(line, end + 1, used);

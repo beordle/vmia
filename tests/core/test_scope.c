@@ -30,12 +30,15 @@ static const char *const exemptions[][2] = {
                                   "only the offset is no longer shared"},
     {"core/fs/kernfs.c:listing_ops", "a directory listing taken at open: as blob_ops"},
     {"core/fs/devfs.c:device_ops", "null, zero, full and random have no state of their own to share"},
+    {"core/fs/camera.c:camera_ops", "a copied handle still names the same device generation; its synthetic frame "
+                                  "counter stays local to the reader"},
     {"core/fs/imagefs.c:file_ops", "a read-only image file: only the offset is copied instead of shared"},
     {"core/fs/indexfs.c:directory_ops", "an open directory of an immutable layer is the directory and a position: a "
                                         "copy lists the same entries; only the offset is not shared"},
     {"core/fs/overlayfs.c:directory_ops", "an open directory of an overlay is its path and a listing taken at the "
                                           "first read: a copy lists the same tree; only the offset is not shared"},
-    {"core/net/netlink.c:netlink_ops", "replies are made per request from the host's state, so a copy answers alike"},
+    {"core/net/netlink.c:netlink_ops", "route replies and the hotplug subscription's read cursor stay local; the "
+                                     "instance owns the hotplug events"},
     {"core/event/pipe.c:pipe_ops", "the in-memory pipe (tmpfs FIFOs, socketpair-less hosts); guest pipes of forking "
                              "workers are host pipes (decision D2, 7.3)"},
 };

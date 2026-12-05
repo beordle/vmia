@@ -6,6 +6,12 @@
 int instance_serve(const char *worker, const char *rootfs, const char *home, const char *control,
                    const DarwinSerialConfig *serial);
 int instance_run(const char *control, char *const arguments[]);
+struct WorkerCheckpointPublisher;
+int instance_run_checkpoint(const char *control, char *const arguments[], int image,
+                            const struct WorkerCheckpointPublisher *publisher);
 int instance_stop(const char *control);
+int instance_camera(const char *control, int present);
+int instance_restored(const char *control);
+int instance_capture_rejected(const char *control);
 
 #endif

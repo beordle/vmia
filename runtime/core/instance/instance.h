@@ -14,6 +14,7 @@
 
 #include "abi/cpu_model.h"
 #include "core/instance/channel.h"
+#include "core/instance/camera.h"
 #include "core/fs/dcache.h"
 #include "core/fd/fd_table.h"
 #include "core/fd/file_lock.h"
@@ -29,6 +30,7 @@
 #include "core/net/loopback.h"
 #include "core/net/socket_state.h"
 #include "core/net/unix.h"
+#include "core/net/uevent.h"
 #include "core/instance/object.h"
 #include "core/instance/process_table.h"
 #include "core/event/wake.h"
@@ -64,9 +66,11 @@ typedef struct {
 typedef struct Instance Instance;
 struct Instance {
     // Instance membership and the owners of shared objects (core/instance/process_table.h).
-    // On Darwin these records use host pids, with guest-visible process control still served by
-    // the supervisor's private table (host/darwin/instance_jobs.c).
+    // Darwin's supervisor also holds a private table for authenticated host process control
+    // (host/darwin/instance_jobs.c). On restore the logical PID stays bound to that worker.
     KernelProcessTable *processes;
+    KernelCamera *camera;
+    KernelUevents *uevents;
     // One operation on the instance's loopback network (core/net/loopback.h), which the
     // implementation applies to its table (kernel_loopback_apply) under its lock. NULL where the
     // instance has none: internet sockets are then the host's as they are, on its loopback.
@@ -200,6 +204,8 @@ typedef struct {
     KernelSharedEvents events;
     KernelSharedFifos fifos;
     KernelSharedSockets inet_sockets;
+    KernelCamera camera;
+    KernelUevents uevents;
     // Transient, and last: see above.
     KernelChannelPayloads payloads;
 } KernelInstanceShared;

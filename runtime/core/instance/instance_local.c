@@ -81,7 +81,8 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .objects = &local->objects, .futexes = &local->futexes,
                      .description_files = local->description_files,
                      .file_locks = &shared->file_locks, .events = &shared->events, .host_ready = &local->host_ready,
-                     .fifos = &shared->fifos, .inet_sockets = &shared->inet_sockets},
+                     .fifos = &shared->fifos, .inet_sockets = &shared->inet_sockets, .camera = &shared->camera,
+                     .uevents = &shared->uevents},
         .shared = shared,
         .dns_map = {.apply = local_dns_map}};
     kernel_ptable_attach(&local->processes, &shared->processes, host, context);

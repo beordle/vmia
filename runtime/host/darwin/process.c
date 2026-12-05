@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -22,8 +23,20 @@ int worker_exit_status(int status) {
     return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 125;
 }
 
+int worker_checkpoint_answer(int channel, const WorkerCheckpointPublisher *publisher) {
+    char request;
+    ssize_t count;
+    do { count = recv(channel, &request, 1, MSG_DONTWAIT); } while (count < 0 && errno == EINTR);
+    if (count < 0) return errno == EAGAIN ? 0 : errno;
+    if (!count) return EPIPE;
+    if (request != CHECKPOINT_READY) return EPROTO;
+    char answer = publisher->publish(publisher->context) ? CHECKPOINT_ABORT : CHECKPOINT_COMMIT;
+    do { count = send(channel, &answer, 1, MSG_NOSIGNAL); } while (count < 0 && errno == EINTR);
+    return count == 1 ? 0 : count < 0 ? errno : EIO;
+}
+
 int worker_spawn(pid_t *pid, const char *worker, char *const argv[], int elf, int broker, int lifetime,
-                 const int streams[3], unsigned options) {
+                 int checkpoint, int checkpoint_control, const int streams[3], unsigned options) {
     posix_spawnattr_t attributes;
     posix_spawn_file_actions_t actions;
     int error = posix_spawnattr_init(&attributes);
@@ -42,8 +55,10 @@ int worker_spawn(pid_t *pid, const char *worker, char *const argv[], int elf, in
         error = posix_spawnattr_setsigdefault(&attributes, &defaults);
     if (!error && lifetime >= 0) error = posix_spawnattr_setpgroup(&attributes, 0);
     if (!error) error = posix_spawnattr_setflags(&attributes, flags);
-    const int sources[WORKER_FIRST_FREE_FD] = {streams[0], streams[1], streams[2], elf, broker, lifetime};
-    int copies[WORKER_FIRST_FREE_FD] = {-1, -1, -1, -1, -1, -1};
+    const int sources[WORKER_FIRST_FREE_FD] = {streams[0], streams[1], streams[2], elf, broker, lifetime,
+                                              checkpoint, checkpoint_control};
+    int copies[WORKER_FIRST_FREE_FD];
+    for (int fd = 0; fd < WORKER_FIRST_FREE_FD; ++fd) copies[fd] = -1;
     for (int target = 0; !error && target < WORKER_FIRST_FREE_FD; ++target) {
         if (sources[target] < 0) continue;
         int copy = fcntl(sources[target], F_DUPFD_CLOEXEC, WORKER_FIRST_FREE_FD);

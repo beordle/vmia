@@ -56,6 +56,16 @@ def launch(bundle, fixture, state, label, resources):
         raise RuntimeError(f"{label} did not use its bundled rootfs and worker")
     if (config / "desktop/rootfs").exists() or list((config / "runtimes").iterdir()):
         raise RuntimeError(f"{label} materialized another rootfs or worker")
+    if (rootfs / "usr/libexec/vmia-audio-service").is_file():
+        audio = Path(control).parent / "tmp/.vmia-audio"
+        for _ in range(100):
+            if (audio / "ready").is_file() and all((audio / end).is_fifo() for end in ("input", "output")):
+                break
+            time.sleep(0.05)
+        else:
+            raise RuntimeError(f"{label} did not expose the guest's PulseAudio FIFOs to the host")
+        subprocess.run([elfrun, "run", "--instance", control, "/usr/bin/pactl", "info"],
+                       check=True, capture_output=True, timeout=10)
     print(f"{label} using bundled worker and rootfs via {control}", flush=True)
     return process, log, control, home
 

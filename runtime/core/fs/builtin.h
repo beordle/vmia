@@ -23,6 +23,7 @@ enum {
     KERNEL_BUILTIN_IDENTITY = 1u << 5,
     // Use the guest's generated /etc/hosts when the image omits it or leaves an empty placeholder.
     KERNEL_BUILTIN_DEFAULT_HOSTS = 1u << 6,
+    KERNEL_BUILTIN_UDEV = 1u << 7, // instance-local /run/udev state
 };
 
 typedef struct {
@@ -32,6 +33,7 @@ typedef struct {
     KernelDevFs dev;
     KernelTmpFs tmp; // /tmp (KERNEL_BUILTIN_TMP)
     KernelTmpFs shm; // /dev/shm (KERNEL_BUILTIN_DEV)
+    KernelTmpFs udev; // /run/udev (KERNEL_BUILTIN_UDEV)
     // The default /etc files, as the fallback of a root file system (KernelMount.fallback).
     KernelMount etc;
     // The identity files, each a file mount (KERNEL_BUILTIN_IDENTITY).

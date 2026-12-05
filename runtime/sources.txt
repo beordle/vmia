@@ -59,6 +59,7 @@ core/fs/kernfs.c
 core/fs/listing.c
 core/fs/procfs.c
 core/fs/devfs.c
+core/fs/camera.c
 core/fs/sysfs.c
 core/fs/tmpfs.c
 core/fs/imagefs.c
@@ -216,6 +217,7 @@ arch/x86_64/decode.c
 
 [macos-worker]
 worker/darwin_aarch64.c
+host/darwin/checkpoint_memory.c
 host/darwin/darwin_guest.c
 host/darwin/instance_shared.c
 host/darwin/darwin_file.c

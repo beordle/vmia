@@ -2,6 +2,7 @@
 // shadow engine (engine/shadow/aarch64.c, hosted by fixed_native.c, with the translator in
 // arch/aarch64/); the kernel layer is darwin_guest.c over core/.
 #include "../host/darwin/darwin_guest.h"
+#include "../host/darwin/checkpoint_memory.h"
 #include "../host/darwin/fixed_native.h"
 #include "../host/darwin/process.h"
 #include "../host/darwin/rootfs.h"
@@ -72,6 +73,9 @@ int main(int argc, char **argv) {
     if (page_error) return report(page_error);
     execution.memory.page_size = guest_abi_aarch64.page_size;
     execution.broker = fcntl(BROKER_FD, F_GETFD) < 0 ? -1 : BROKER_FD;
+    int checkpoint = fcntl(WORKER_CHECKPOINT_FD, F_GETFD) < 0 ? -1 : WORKER_CHECKPOINT_FD;
+    int restoring = checkpoint >= 0 && argc == 2 && !strcmp(argv[1], "--restore");
+    if (checkpoint >= 0 && darwin_checkpoint_memory_init()) return report("cannot reserve guest checkpoint memory");
     // The instance's identity (refactor/15-credentials.md), which its process table keeps.
     if (kernel_identity_setup(getenv("ELFRUN_USER"), getenv("ELFRUN_ALLOW_SETUID")))
         return report("ELFRUN_USER is not UID or UID:GID");
@@ -89,8 +93,12 @@ int main(int argc, char **argv) {
     darwin_guest_thread_enter(&main_thread);
     int in_instance = execution.broker >= 0 && fcntl(WORKER_LIFETIME_FD, F_GETFD) >= 0;
     pthread_mutex_lock(&process_lock);
-    if (darwin_guest_init(&execution.memory, execution.broker, in_instance, replace_program, &process_lock))
+    if (darwin_guest_init(&execution.memory, execution.broker, in_instance, replace_program, &process_lock, restoring))
         return report("cannot initialize guest descriptors");
+    if (restoring) {
+        pthread_mutex_unlock(&process_lock);
+        return fixed_native_restore(&execution.memory, &process_lock, execution.diagnostic_fd, execution.trace, checkpoint);
+    }
     const char *host_term = getenv("TERM");
     char term_env[128] = "TERM=xterm-256color";
     if (host_term && *host_term && strlen(host_term) < sizeof(term_env) - 6)
@@ -122,5 +130,5 @@ int main(int argc, char **argv) {
     if (!failure) kernel_program_release(&program);
     pthread_mutex_unlock(&process_lock);
     if (error) return report(error);
-    return fixed_native_run(&execution.memory, sp, entry, &process_lock, execution.diagnostic_fd, execution.trace);
+    return fixed_native_run(&execution.memory, sp, entry, &process_lock, execution.diagnostic_fd, execution.trace, checkpoint);
 }

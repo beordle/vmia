@@ -58,6 +58,12 @@ if [ ! -x "$alpine/usr/bin/thunar" ] || [ ! -d "$alpine/run" ] || [ ! -d "$alpin
     printf '%s\n' 'Use a complete Alpine ARM64 rootfs containing /usr/bin/thunar' >&2
     exit 2
 fi
+has_udev=0
+if [ -x "$alpine/sbin/udevd" ]; then
+    has_udev=1
+    mkdir -p "$alpine/run/udev" "$alpine/usr/libexec"
+    install -m 755 "$source_dir/macos/udev_session.sh" "$alpine/usr/libexec/vmia-udev-session"
+fi
 if [ -x "$alpine/usr/bin/pulseaudio" ] && [ -x "$alpine/usr/bin/pactl" ]; then
     mkdir -p "$alpine/etc/vmia" "$alpine/usr/libexec" "$alpine/etc/pulse/client.conf.d"
     install -m 644 "$source_dir/macos/audio/default.pa" "$alpine/etc/vmia/audio.pa"
@@ -142,7 +148,13 @@ elif drop.is_dir():
 drop.symlink_to('../root/.vmia-drops')
 PY
 
-ELFRUN_BUILD_NETWORK=1 sh "$source_dir/build.sh" "$stage/runtime"
+if [ "$has_udev" -eq 1 ]; then
+    ELFRUN_BUILD_NETWORK=1 sh "$source_dir/../build.sh" "$stage/runtime"
+    sh "$source_dir/macos/build_cli.sh" "$stage/runtime/desktop-vmia"
+    mv "$stage/runtime/desktop-vmia" "$stage/runtime/vmia"
+else
+    ELFRUN_BUILD_NETWORK=1 sh "$source_dir/build.sh" "$stage/runtime"
+fi
 mv "$stage/runtime/vmia" "$contents/MacOS/vmia"
 mv "$stage/runtime/elfrun" "$contents/Helpers/elfrun"
 mv "$stage/runtime/ELFRuntimeWorker.app" "$contents/Helpers/ELFRuntimeWorker.app"

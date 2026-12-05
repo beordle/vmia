@@ -15,7 +15,7 @@
 
 static int failure(void) { return -linux_errno_from_posix(errno); }
 
-int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance) {
+int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance, const char *scratch_directory) {
     const char *writable_root = getenv("ELFRUN_WRITABLE_ROOT"), *root_cache = getenv("ELFRUN_ROOT_CACHE");
     int writable = writable_root && !strcmp(writable_root, "1");
     *fs = (Rootfs){.mounts = {
@@ -26,12 +26,15 @@ int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance) {
     }};
     const char *sources[ROOTFS_MOUNT_COUNT] = {root, home, NULL};
     if (instance) {
-        strcpy(fs->scratch, "/private/tmp/elfrun-tmp.XXXXXX");
-        if (!mkdtemp(fs->scratch)) {
-            fs->scratch[0] = 0;
-            return -1;
+        if (!scratch_directory || !*scratch_directory) {
+            strcpy(fs->scratch, "/private/tmp/elfrun-tmp.XXXXXX");
+            if (!mkdtemp(fs->scratch)) {
+                fs->scratch[0] = 0;
+                return -1;
+            }
+            scratch_directory = fs->scratch;
         }
-        sources[TMP_MOUNT] = fs->scratch;
+        sources[TMP_MOUNT] = scratch_directory;
     }
     for (int mount = 0; mount < ROOTFS_MOUNT_COUNT; ++mount) {
         if (!sources[mount]) continue;

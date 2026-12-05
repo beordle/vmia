@@ -6,6 +6,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -155,6 +156,25 @@ static void fs_node_release(void *opaque, KernelFsNode node) {
     if (fd >= 0) close(fd);
 }
 
+static const KernelFsNode ROOT_NODE = {.handle = (uintptr_t)(intptr_t)-1};
+
+static int fs_describe_file(void *opaque, const GuestFdResource *file, char *out, size_t cap) {
+    if (darwin_file_owner(file) != opaque) return -LINUX_ENOENT;
+    return fs_describe(opaque, (KernelFsNode){.handle = file->handle}, out, cap);
+}
+
+static int fs_snapshot(void *opaque, KernelFsSnapshot *out) {
+    const ProxyFs *fs = opaque;
+    KernelStat status;
+    int error = fs_stat(opaque, ROOT_NODE, "", 0, &status);
+    if (error) return error;
+    strcpy(out->kind, "darwin-dir");
+    snprintf(out->identity, sizeof(out->identity), "%llu:%llu",
+             (unsigned long long)status.dev, (unsigned long long)status.ino);
+    out->rebind = fs->mount == TMP_MOUNT;
+    return 0;
+}
+
 const KernelFsOps proxy_fs_ops = {
     .open = fs_open,
     .stat = fs_stat,
@@ -169,11 +189,11 @@ const KernelFsOps proxy_fs_ops = {
     .chmod = fs_chmod,
     .utimens = fs_utimens,
     .describe = fs_describe,
+    .describe_file = fs_describe_file,
     .node_of = fs_node_of,
     .node_release = fs_node_release,
+    .snapshot = fs_snapshot,
 };
-
-static const KernelFsNode ROOT_NODE = {.handle = (uintptr_t)(intptr_t)-1};
 
 int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *files) {
     static const char *const prefixes[ROOTFS_MOUNT_COUNT] = {"/", "/root", "/tmp"};

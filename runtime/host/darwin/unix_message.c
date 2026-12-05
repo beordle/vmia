@@ -2,6 +2,7 @@
 #include "../posix/ipc.h"
 #include "core/errno_map.h"
 #include "core/fd/file_io.h"
+#include "core/fs/tmpfs.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -55,6 +56,12 @@ static int read_rights(const GuestSockets *sockets, const GuestSocketMessage *ms
             rights->files[rights->count] = file;
             if (resource->kind == GUEST_FILE_SOCKET) {
                 rights->native[rights->count++] = (int)guest_socket_handle(*resource);
+            } else if (kernel_tmpfs_is_memfd(resource)) {
+                int64_t handle;
+                uint64_t capacity, identity;
+                int error = resource->ops->memory_object(resource->metadata, 0, &handle, &capacity, &identity);
+                if (error) { guest_file_release(file); return error; }
+                rights->native[rights->count++] = (int)handle;
             } else {
                 rights->native[rights->count++] = (int)resource->handle;
                 if (resource->kind != GUEST_FILE_NATIVE && resource->kind != GUEST_FILE_STREAM &&

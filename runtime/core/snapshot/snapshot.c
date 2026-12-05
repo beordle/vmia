@@ -3,6 +3,7 @@
 #include "core/snapshot/snapshot.h"
 #include "core/fs/dcache.h"
 #include "core/net/unix_socket.h"
+#include "core/net/netlink.h"
 #include "abi/guest_abi.h"
 #include "core/task/clock.h"
 #include "core/event/epoll.h"
@@ -593,9 +594,11 @@ static int put_pages(KernelSnapshotSave *save, SnapshotWriter *out, GuestRegion 
     size_t page = memory->page_size;
     uint64_t pages = region.size / page;
     unsigned char *untouched = NULL;
+    unsigned char *staging = save->read_file_page && !(region.permissions & GUEST_ANONYMOUS) ? malloc(page) : NULL;
+    if (save->read_file_page && !(region.permissions & GUEST_ANONYMOUS) && !staging) return -LINUX_ENOMEM;
     if (save->untouched && (region.permissions & GUEST_ANONYMOUS) && !(region.permissions & GUEST_SHARED)) {
         untouched = malloc(UNTOUCHED_CHUNK);
-        if (!untouched) return -LINUX_ENOMEM;
+        if (!untouched) { free(staging); return -LINUX_ENOMEM; }
     }
     unsigned access = region.permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC);
     int unreadable = !(access & GUEST_READ), opened = 0, error = 0;
@@ -607,19 +610,25 @@ static int put_pages(KernelSnapshotSave *save, SnapshotWriter *out, GuestRegion 
         for (uint64_t i = 0; i < count && !error; ++i) {
             uint64_t address = chunk_start + i * page;
             int zero = known && untouched[i];
+            const void *contents = guest_memory_data(memory, address);
             if (!zero) {
                 if (unreadable && !opened) {
                     if ((error = space->host->protect(space, region.start.value, region.size, GUEST_READ))) break;
                     opened = 1;
                 }
-                zero = all_zero(guest_memory_data(memory, address), page);
+                if (staging) {
+                    error = save->read_file_page(save->host, contents, staging, page);
+                    if (error) break;
+                    contents = staging;
+                }
+                zero = all_zero(contents, page);
             }
             if (!zero) {
                 if (!run_pages) {
                     begin_section(out, SNAPSHOT_PAGES);
                     snapshot_put_u64(out, address);
                 }
-                snapshot_put_bytes(out, guest_memory_data(memory, address), page);
+                snapshot_put_bytes(out, contents, page);
                 ++run_pages;
             }
             if (run_pages && (zero || run_pages == PAGES_PER_SECTION || address + page == region.start.value + region.size)) {
@@ -634,6 +643,7 @@ static int put_pages(KernelSnapshotSave *save, SnapshotWriter *out, GuestRegion 
         if (!error) error = restored;
     }
     free(untouched);
+    free(staging);
     return error ? error : out->error;
 }
 
@@ -914,9 +924,20 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
         return FAIL(save, -LINUX_ENOTSUP,
                     "the guest sees the host's own CPU: start it with a named CPU baseline, or allow a snapshot that "
                     "restores only on the same CPU");
+    unsigned char camera[DEVICE_SLOT_RECORD_SIZE];
+    bool has_camera_record;
+    uint64_t event_head;
+    int error = kernel_camera_checkpoint_begin(process->instance, camera, &has_camera_record, &event_head);
+    if (error) return FAIL(save, error, "unplug the camera before taking a snapshot");
     put_header(save, out);
+    if (has_camera_record) {
+        begin_section(out, SNAPSHOT_CAMERA);
+        snapshot_put_bytes(out, camera, sizeof(camera));
+        snapshot_put_u64(out, event_head);
+        snapshot_end(out);
+    }
     // The files first: the shared mappings and open files of tmpfs files name them.
-    int error = put_tmpfs(save, out);
+    error = put_tmpfs(save, out);
     if (!error) error = put_memory(save, out);
     if (!error) {
         put_process(save, out);
@@ -927,6 +948,7 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     if (!error) error = put_files(save, out);
     if (!error) error = put_threads(save, out);
     if (!error) error = snapshot_writer_finish(out);
+    kernel_camera_checkpoint_end(process->instance);
     if (error && !save->message[0]) FAIL(save, error, "cannot write the snapshot: %s", out->error ? "output failed" : "error");
     return error;
 }
@@ -1044,6 +1066,7 @@ typedef struct {
     size_t gap_count, gap_capacity;
     const SnapshotReader *stream; // the stream, read ahead to find a run's end
     int header; // it has been read
+    bool camera_held;
     KernelTmpFs **tmpfs; // the tmpfs the snapshot filled, to finish (kernel_tmpfs_snapshot_finish)
     size_t tmpfs_count, tmpfs_capacity;
 } RestoreState;
@@ -1253,7 +1276,10 @@ static int restore_process(KernelSnapshotRestore *restore, RestoreState *state, 
     KernelProcess *process = restore->process;
     KernelFiles *files = restore->files;
     // The pid it had, which the process table's section gives back (restore_process_table).
-    process->pid = (int32_t)snapshot_get_u32(in);
+    int32_t pid = (int32_t)snapshot_get_u32(in);
+    if (restore->required_pid && pid != restore->required_pid)
+        return FAIL(restore, -LINUX_EINVAL, "the instance reserved a different guest process ID");
+    process->pid = pid;
     process->vdso_sigreturn = snapshot_get_u64(in);
     for (int signal = 0; signal < 64; ++signal) {
         LinuxSigAction *action = &process->actions[signal];
@@ -1324,6 +1350,8 @@ static int restore_process_table(KernelSnapshotRestore *restore, RestoreState *s
         KernelPidRecord record;
         if (kernel_ptable_get(table, process->pid, &record) || record.kind != KERNEL_PID_PROCESS)
             error = -LINUX_EINVAL, why = "the process is not in it";
+        else if (restore->process_host && kernel_ptable_set_host(table, process->pid, restore->process_host, 0))
+            error = -LINUX_EINVAL, why = "cannot associate the worker with its guest process";
     }
     free(saved);
     if (error) return FAIL(restore, error, "the snapshot's process table (version %u) is damaged: %s", version, why);
@@ -1369,6 +1397,18 @@ static int restore_dns_map(KernelSnapshotRestore *restore, RestoreState *state, 
                                entry.name[0] ? entry.name : "(damaged)");
     }
     if (in->error) return FAIL(restore, -LINUX_EINVAL, "the snapshot's fake-ip names are damaged");
+    return 0;
+}
+
+static int restore_camera(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
+    unsigned char record[DEVICE_SLOT_RECORD_SIZE];
+    snapshot_get_bytes(in, record, sizeof(record));
+    uint64_t event_head = version ? snapshot_get_u64(in) : 0;
+    if (in->error || state->camera_held || event_head == UINT64_MAX)
+        return FAIL(restore, -LINUX_EINVAL, "the camera slot record is invalid");
+    int error = kernel_camera_checkpoint_restore(restore->process->instance, record, sizeof(record), event_head);
+    if (error) return FAIL(restore, error, "cannot restore the empty camera slot");
+    state->camera_held = true;
     return 0;
 }
 
@@ -1436,7 +1476,8 @@ static const KernelSnapshotFileKind tmpfs_file_kind = {KERNEL_SNAPSHOT_FILE_TMPF
 static const KernelSnapshotFileKind *find_kind(const KernelSnapshotRestore *restore, uint32_t id) {
     static const KernelSnapshotFileKind *const core_kinds[] = {
         &closed_kind, &tmpfs_file_kind, &kernel_eventfd_snapshot_kind, &kernel_timerfd_snapshot_kind, &kernel_epoll_snapshot_kind,
-        &kernel_signalfd_snapshot_kind, &kernel_generated_snapshot_kind,
+        &kernel_signalfd_snapshot_kind, &kernel_generated_snapshot_kind, &kernel_camera_snapshot_kind,
+        &kernel_uevent_snapshot_kind,
     };
     for (size_t i = 0; i < sizeof(core_kinds) / sizeof(core_kinds[0]); ++i)
         if (core_kinds[i]->id == id) return core_kinds[i];
@@ -1587,6 +1628,7 @@ static const struct {
     {SNAPSHOT_THREAD, 0, "thread", restore_thread},
     {SNAPSHOT_DNS_MAP, 0, "fake-ip names", restore_dns_map},
     {SNAPSHOT_TMPFS, 0, "tmpfs", restore_tmpfs},
+    {SNAPSHOT_CAMERA, 1, "camera slot", restore_camera},
 };
 
 static int section_index(uint32_t type) {
@@ -1641,5 +1683,6 @@ int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, si
     free(state.files);
     free(state.regions);
     free(state.gaps);
+    if (state.camera_held) kernel_camera_checkpoint_end(restore->process->instance);
     return error;
 }

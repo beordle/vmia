@@ -3,6 +3,8 @@
 #include "kernfs.h"
 #include "../abi_wire.h"
 #include "core/task/cred.h"
+#include "core/task/task.h"
+#include "core/instance/camera.h"
 #include "../errno_map.h"
 #include "../net/identity.h"
 
@@ -122,6 +124,56 @@ static const Entry sys_entries[] = {
 };
 enum { SYS_COUNT = sizeof(sys_entries) / sizeof(sys_entries[0]) };
 
+typedef struct {
+    const char *path, *value;
+    uint16_t ino;
+    uint8_t type;
+} CameraNode;
+
+static const CameraNode camera_nodes[] = {
+    {"devices/virtual", NULL, 3400, KERNEL_DT_DIR},
+    {"devices/virtual/video4linux", NULL, 3401, KERNEL_DT_DIR},
+    {KERNEL_CAMERA_SYSFS_PATH, NULL, 3402, KERNEL_DT_DIR},
+    {KERNEL_CAMERA_SYSFS_PATH "/name", "VMIA simulated USB camera\n", 3403, KERNEL_DT_REG},
+    {KERNEL_CAMERA_SYSFS_PATH "/dev", "81:0\n", 3404, KERNEL_DT_REG},
+    {KERNEL_CAMERA_SYSFS_PATH "/uevent", "MAJOR=81\nMINOR=0\nDEVNAME=video0\nDRIVER=uvcvideo\n", 3405, KERNEL_DT_REG},
+    {KERNEL_CAMERA_SYSFS_PATH "/subsystem", "../../../../class/video4linux", 3406, KERNEL_DT_LNK},
+    {"class/video4linux", NULL, 3407, KERNEL_DT_DIR},
+    {"class/video4linux/video0", "../../" KERNEL_CAMERA_SYSFS_PATH, 3408, KERNEL_DT_LNK},
+    {"dev", NULL, 3409, KERNEL_DT_DIR},
+    {"dev/char", NULL, 3410, KERNEL_DT_DIR},
+    {"dev/char/81:0", "../../" KERNEL_CAMERA_SYSFS_PATH, 3411, KERNEL_DT_LNK},
+};
+
+static bool camera_present(void) {
+    struct Instance *instance = kernel_current && kernel_current->process ? kernel_current->process->instance : NULL;
+    return kernel_camera_generation(instance) != 0;
+}
+
+static const CameraNode *camera_node(const char *path) {
+    for (size_t i = 0; i < sizeof(camera_nodes) / sizeof(camera_nodes[0]); ++i)
+        if (!strcmp(path, camera_nodes[i].path)) return camera_present() ? &camera_nodes[i] : NULL;
+    return NULL;
+}
+
+static int camera_listing(const char *path, uint64_t ino, uint64_t kflags, KernelOpened *out) {
+    KernelDirEntry *entries = calloc(2 + sizeof(camera_nodes) / sizeof(camera_nodes[0]), sizeof(*entries));
+    if (!entries) return -LINUX_ENOMEM;
+    size_t used = 0, prefix = strlen(path);
+    entries[used++] = (KernelDirEntry){".", ino, KERNEL_DT_DIR};
+    entries[used++] = (KernelDirEntry){"..", 3000, KERNEL_DT_DIR};
+    if (!strcmp(path, "devices")) entries[used++] = (KernelDirEntry){"system", 3000, KERNEL_DT_DIR};
+    for (size_t i = 0; i < sizeof(camera_nodes) / sizeof(camera_nodes[0]); ++i) {
+        const CameraNode *node = &camera_nodes[i];
+        if (strncmp(node->path, path, prefix) || node->path[prefix] != '/') continue;
+        const char *child = node->path + prefix + 1;
+        if (strchr(child, '/')) continue;
+        entries[used] = (KernelDirEntry){.ino = node->ino, .type = node->type};
+        snprintf(entries[used++].name, sizeof(entries[0].name), "%s", child);
+    }
+    return kernel_listing_open(sys_entries, path, entries, used, ino, LINUX_SYSFS_MAGIC, kflags, out);
+}
+
 // /sys/class/net: a directory for each interface of the guest's network identity
 // (core/net/identity.h), of its attribute files.
 typedef enum { NET_NONE, NET_DIRECTORY, NET_FILE } NetNode;
@@ -162,6 +214,7 @@ static int net_listing(const char *path, const KernelNetInterface *device, uint6
     entries[used++] = (KernelDirEntry){"..", 3000, KERNEL_DT_DIR};
     if (ino == 3100) {
         entries[used++] = (KernelDirEntry){"net", 3101, KERNEL_DT_DIR};
+        if (camera_present()) entries[used++] = (KernelDirEntry){"video4linux", 3407, KERNEL_DT_DIR};
     } else if (!device) {
         for (size_t i = 0; i < identity->interface_count; ++i) {
             KernelDirEntry *entry = &entries[used++];
@@ -187,6 +240,16 @@ static int sysfs_open(void *fs, KernelFsNode dir, const char *path, uint64_t kfl
     uint64_t ino;
     int error = kernel_generated_path(dir, path, full, sizeof(full));
     if (error) return error;
+    const CameraNode *camera = camera_node(full);
+    if (camera || (!strcmp(full, "devices") && camera_present())) {
+        if (kflags & KOPEN_CREAT) return -LINUX_EACCES;
+        if (!camera || camera->type == KERNEL_DT_DIR)
+            return camera_listing(full, camera ? camera->ino : 3000, kflags, out);
+        if (camera->type == KERNEL_DT_LNK) return -LINUX_ELOOP;
+        size_t length;
+        char *data = copy_text(camera->value, &length);
+        return data ? kernel_blob_open(data, length, camera->ino, LINUX_SYSFS_MAGIC, kflags, out) : -LINUX_ENOMEM;
+    }
     switch (net_node(full, &device, &attribute, &ino)) {
     case NET_DIRECTORY:
         if (kflags & KOPEN_CREAT) return -LINUX_EACCES;
@@ -210,6 +273,15 @@ static int sysfs_stat(void *fs, KernelFsNode dir, const char *path, int nofollow
     uint64_t ino;
     int error = kernel_generated_path(dir, path, full, sizeof(full));
     if (error) return error;
+    const CameraNode *camera = camera_node(full);
+    if (camera) {
+        const uint32_t mode = camera->type == KERNEL_DT_DIR ? 0040555u :
+                              camera->type == KERNEL_DT_LNK ? 0120777u : 0100444u;
+        *out = (KernelStat){.ino = camera->ino, .blksize = 4096, .mode = mode,
+                           .nlink = camera->type == KERNEL_DT_DIR ? 2u : 1u,
+                           .size = camera->value ? (int64_t)strlen(camera->value) : 0};
+        return 0;
+    }
     NetNode node = net_node(full, &device, &attribute, &ino);
     if (node == NET_NONE) return stat_entry(sys_entries, SYS_COUNT, dir, path, 0100444u, out);
     memset(out, 0, sizeof(*out));
@@ -232,6 +304,20 @@ static int sysfs_statfs(void *fs, KernelFsNode dir, const char *path, KernelStat
     return statfs_of(LINUX_SYSFS_MAGIC, out);
 }
 
+static int64_t sysfs_readlink(void *fs, KernelFsNode dir, const char *path, char *out, size_t cap) {
+    (void)fs;
+    char full[KERNEL_PATH_MAX];
+    int error = kernel_generated_path(dir, path, full, sizeof(full));
+    if (error) return error;
+    const CameraNode *camera = camera_node(full);
+    if (!camera) return -LINUX_ENOENT;
+    if (camera->type != KERNEL_DT_LNK) return -LINUX_EINVAL;
+    size_t size = strlen(camera->value);
+    if (size > cap) size = cap;
+    memcpy(out, camera->value, size);
+    return (int64_t)size;
+}
+
 static int sysfs_node_of(void *fs, const GuestFdResource *file, KernelFsNode *out) {
     (void)fs;
     return node_of(sys_entries, file, out);
@@ -247,6 +333,7 @@ const KernelFsOps kernel_sysfs_ops = {
     .open = sysfs_open,
     .stat = sysfs_stat,
     .statfs = sysfs_statfs,
+    .readlink = sysfs_readlink,
     .describe = kernel_generated_describe,
     .node_of = sysfs_node_of,
     .node_release = kernel_generated_node_release,

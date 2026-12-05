@@ -5,6 +5,7 @@
 #include "../abi_wire.h"
 #include "../errno_map.h"
 #include "core/fd/fd_events.h"
+#include "core/instance/camera.h"
 #include "core/task/sys_process.h"
 #include "core/task/task.h"
 #include "fuse/dev.h"
@@ -29,6 +30,10 @@ static int device_index(const char *name) {
     for (int i = 0; i < DEVICE_COUNT; ++i)
         if (!strcmp(name, devices[i].name)) return i;
     return -1;
+}
+
+static struct Instance *current_instance(void) {
+    return kernel_current && kernel_current->process ? kernel_current->process->instance : NULL;
 }
 
 // The descriptor a magic link names: stdin, stdout, stderr or fd/N. Returns -1 for other names,
@@ -177,7 +182,8 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         unsigned serial_count = 0;
         for (unsigned port = 1; port <= KERNEL_SERIAL_PORTS; ++port)
             serial_count += kernel_serial_has(fs->serial.ports, port);
-        KernelDirEntry *entries = malloc((count + serial_count) * sizeof(*entries));
+        bool camera = kernel_camera_generation(current_instance()) != 0;
+        KernelDirEntry *entries = malloc((count + serial_count + (unsigned)camera) * sizeof(*entries));
         if (!entries) return -LINUX_ENOMEM;
         memcpy(entries, fixed, sizeof(fixed));
         for (unsigned port = 1; port <= KERNEL_SERIAL_PORTS; ++port) {
@@ -186,6 +192,11 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
             kernel_serial_stat(port, &info);
             entries[count] = (KernelDirEntry){.ino = info.ino, .type = KERNEL_DT_CHR};
             kernel_serial_name(port, entries[count++].name);
+        }
+        if (camera) {
+            KernelStat info;
+            kernel_camera_stat(&info);
+            entries[count++] = (KernelDirEntry){"video0", info.ino, KERNEL_DT_CHR};
         }
         return kernel_listing_open(fs, "", entries, count, 10, LINUX_TMPFS_MAGIC, kflags, out);
     }
@@ -216,6 +227,15 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
         KernelTask *task = kernel_current;
         return kernel_fuse_device_open(task && task->process ? task->process->instance : NULL, fs->files, kflags, out);
+    }
+    if (!strcmp(name, "video0")) {
+        if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+        if (kflags & KOPEN_PATH) return -LINUX_EOPNOTSUPP;
+        if ((kflags & KOPEN_ACCMODE) > KOPEN_RDWR) return -LINUX_EINVAL;
+        if ((kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL))
+            return kernel_camera_generation(current_instance()) ? -LINUX_EEXIST : -LINUX_ENOENT;
+        *out = (KernelOpened){0};
+        return kernel_camera_open(current_instance(), (unsigned)kflags, &out->resource);
     }
     unsigned serial = kernel_serial_port(name);
     if (kernel_serial_has(fs->serial.ports, serial)) {
@@ -280,6 +300,10 @@ static int devfs_stat(void *instance, KernelFsNode dir, const char *relative, in
         out->rdev = ((uint64_t)out->rdev_major << 8) | out->rdev_minor;
         return 0;
     }
+    if (!strcmp(name, "video0") && kernel_camera_generation(current_instance())) {
+        kernel_camera_stat(out);
+        return 0;
+    }
     unsigned serial = kernel_serial_port(name);
     if (kernel_serial_has(fs->serial.ports, serial)) {
         kernel_serial_stat(serial, out);
@@ -300,7 +324,8 @@ static int64_t devfs_readlink(void *instance, KernelFsNode dir, const char *rela
     if (error) return error;
     int fd = magic_link(name);
     if (fd < 0 || fd > 2) {
-        int defined = defines(name) || kernel_serial_has(fs->serial.ports, kernel_serial_port(name));
+        int defined = defines(name) || kernel_serial_has(fs->serial.ports, kernel_serial_port(name)) ||
+                      (!strcmp(name, "video0") && kernel_camera_generation(current_instance()));
         return defined ? -LINUX_EINVAL : -LINUX_ENOENT;
     }
     char target[] = "/proc/self/fd/0";

@@ -2883,6 +2883,18 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
                 return -LINUX_EFAULT;
             total += (size_t)vecs[i].length;
         }
+        // Kernel events have pid zero. Userspace uevents carry the publisher's
+        // nonzero pid, and the netlink publisher checks its uid and gid.
+        int kernel_credentials = !writing && kernel_netlink_passcred(&resource, -1) > 0;
+        unsigned char credentials[32] = {0}; // CMSG_SPACE(sizeof(struct ucred))
+        bool copy_credentials = kernel_credentials && msg.control_length >= sizeof(credentials);
+        if (copy_credentials && !writable(sockets, msg.control, sizeof(credentials))) return -LINUX_EFAULT;
+        unsigned char addr[128];
+        if (writing && msg.name) {
+            if (msg.name_length > sizeof(addr)) return -LINUX_EINVAL;
+            err = read_value(sockets, msg.name, addr, msg.name_length);
+            if (err) return err;
+        }
         unsigned char *tmp = malloc(total ? total : 1);
         if (!tmp) return -LINUX_ENOMEM;
         if (writing) {
@@ -2891,14 +2903,18 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
                 if (vecs[i].length) memcpy(tmp + off, guest_memory_data(sockets->memory, vecs[i].base.value), (size_t)vecs[i].length);
                 off += (size_t)vecs[i].length;
             }
-            int64_t r = ops->sendto(resource.metadata, tmp, total, (uint32_t)args[2], NULL, 0);
+            int64_t r = ops->sendto(resource.metadata, tmp, total, (uint32_t)args[2],
+                                    msg.name ? addr : NULL, msg.name ? msg.name_length : 0);
             free(tmp);
             return r;
         }
-        unsigned char addr[128];
-        uint32_t alen = msg.name ? (msg.name_length < sizeof(addr) ? msg.name_length : (uint32_t)sizeof(addr)) : 0;
-        int64_t n = ops->recvfrom(resource.metadata, tmp, total, (uint32_t)args[2],
-                                  msg.name ? addr : NULL, msg.name ? &alen : NULL);
+        uint32_t alen = msg.name ? (msg.name_length < sizeof(addr) ? msg.name_length : sizeof(addr)) : 0;
+        uint32_t pid = 0;
+        void *name = msg.name ? addr : NULL;
+        uint32_t *name_len = msg.name ? &alen : NULL;
+        int64_t n = copy_credentials
+            ? kernel_netlink_recvmsg(&resource, tmp, total, (uint32_t)args[2], name, name_len, &pid)
+            : ops->recvfrom(resource.metadata, tmp, total, (uint32_t)args[2], name, name_len);
         if (n >= 0) {
             size_t got = (size_t)n < total ? (size_t)n : total;
             size_t off = 0;
@@ -2913,9 +2929,17 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
                                    msg.name_length, addr, alen);
                 if (err) n = err;
             }
-            uint64_t zero64 = 0;
+            uint64_t control_size = 0;
             uint32_t out_flags = ((size_t)n > total) ? LINUX_MSG_TRUNC : 0;
-            memcpy(guest_memory_data(sockets->memory, args[1] + offsetof(GuestSocketMessage, control_length)), &zero64, 8);
+            if (copy_credentials) {
+                struct { uint64_t length; int32_t level, type; } header = {
+                    sizeof(header) + 12u, LINUX_SOL_SOCKET, 2 /* SCM_CREDENTIALS */};
+                memcpy(credentials, &header, sizeof(header));
+                memcpy(credentials + sizeof(header), &pid, sizeof(pid));
+                memcpy(guest_memory_data(sockets->memory, msg.control), credentials, sizeof(credentials));
+                control_size = sizeof(credentials);
+            } else if (kernel_credentials) out_flags |= 8u; // MSG_CTRUNC
+            memcpy(guest_memory_data(sockets->memory, args[1] + offsetof(GuestSocketMessage, control_length)), &control_size, 8);
             memcpy(guest_memory_data(sockets->memory, args[1] + offsetof(GuestSocketMessage, flags)), &out_flags, 4);
         }
         free(tmp);
@@ -2924,12 +2948,22 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
     case GUEST_SHUTDOWN:
         return ops->shutdown ? ops->shutdown(resource.metadata, (int)args[1]) : -LINUX_EOPNOTSUPP;
     case GUEST_SETSOCKOPT:
+        if (args[1] == LINUX_SOL_SOCKET && args[2] == 16 /* SO_PASSCRED */ &&
+            kernel_netlink_passcred(&resource, -1) >= 0) {
+            int enabled;
+            if (args[4] < sizeof(enabled)) return -LINUX_EINVAL;
+            int error = read_value(sockets, args[3], &enabled, sizeof(enabled));
+            if (error) return error;
+            kernel_netlink_passcred(&resource, enabled != 0);
+            return 0;
+        }
         return 0; // Tolerate SO_RCVBUF / SO_SNDBUF / NETLINK_EXT_ACK tuning on kernel sockets
     case GUEST_GETSOCKOPT: {
-        int zero = 0;
+        int value = args[1] == LINUX_SOL_SOCKET && args[2] == 16 ? kernel_netlink_passcred(&resource, -1) : 0;
+        if (value < 0) value = 0;
         uint32_t cap = 0;
-        int err = output_capacity(sockets, args[4], sizeof(zero), &cap);
-        return err ? err : write_output(sockets, args[3], args[4], cap, &zero, cap);
+        int err = output_capacity(sockets, args[4], sizeof(value), &cap);
+        return err ? err : write_output(sockets, args[3], args[4], cap, &value, cap);
     }
     default:
         return -LINUX_EOPNOTSUPP;
@@ -2945,9 +2979,12 @@ static KernelUnix *unix_sockets(void) {
 
 int64_t guest_socket_operation(const GuestSockets *sockets, GuestOperation op, const uint64_t args[6]) {
     KernelUnix *local = (op == GUEST_SOCKET || op == GUEST_SOCKETPAIR) && args[0] == LINUX_AF_UNIX ? unix_sockets() : NULL;
-    if (op == GUEST_SOCKET)
-        return local && !sockets->local_path ? kernel_unix_socket(sockets, local, (uint32_t)args[1], (uint32_t)args[2])
-                     : make_socket(sockets, args[0], args[1], args[2]);
+    if (op == GUEST_SOCKET) {
+        unsigned kind = (uint32_t)args[1] & ~(GUEST_EVENT_NONBLOCK | GUEST_EVENT_CLOEXEC);
+        if (local && (!sockets->local_path || kind == KERNEL_UNIX_SEQPACKET))
+            return kernel_unix_socket(sockets, local, (uint32_t)args[1], (uint32_t)args[2]);
+        return make_socket(sockets, args[0], args[1], args[2]);
+    }
     if (op == GUEST_SOCKETPAIR) {
         if (local) return kernel_unix_socketpair(sockets, local, args);
 #ifndef _WIN32
