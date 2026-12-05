@@ -618,3 +618,7 @@ python3 tests/elf-runtime/macos_x64_wine.py work/elfrun-wow64 /path/to/alpine-x6
 原子递增与交换。用例也覆盖首次由原子指令访问的页、非对齐跨页操作和
 `LOCK CMPXCHG8B`。原生 Linux x86-64 使用同一份 ELF 作为语义对照。使用
 `baseline_probe.py run --case thread.x86-compat-atomics` 可单独收集结果。
+
+`proc.thread-times` 在 Linux 原生与 macOS Rosetta 路径读取同进程工作线程的
+`/proc/<pid>/task/<tid>/stat`，验证 CPU 时间随运行递增，并在线程回收后返回
+`ENOENT`。Wine 用这条路径实现 `GetThreadTimes`。

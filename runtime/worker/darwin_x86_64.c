@@ -403,6 +403,37 @@ static int copy_resource_usage(uint64_t address, const struct rusage *usage) {
     return guest_copy_out(&memory, address, values, sizeof(values));
 }
 
+static int read_thread_usage(pthread_t native, thread_basic_info_data_t *info) {
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+    return thread_info(pthread_mach_thread_np(native), THREAD_BASIC_INFO,
+                       (thread_info_t)info, &count) == KERN_SUCCESS;
+}
+
+static uint64_t usage_time_ns(uint64_t seconds, uint64_t microseconds) {
+    return seconds * UINT64_C(1000000000) + microseconds * 1000;
+}
+
+static int proc_cpu_times(int32_t tid, uint64_t *user_ns, uint64_t *system_ns) {
+    if (!tid) {
+        struct rusage usage;
+        if (getrusage(RUSAGE_SELF, &usage)) return 0;
+        *user_ns = usage_time_ns(usage.ru_utime.tv_sec, usage.ru_utime.tv_usec);
+        *system_ns = usage_time_ns(usage.ru_stime.tv_sec, usage.ru_stime.tv_usec);
+        return 1;
+    }
+
+    // Procfs lookup and generation run under the VFS locks, which also protect the task list.
+    for (KernelTask *entry = process.tasks; entry; entry = entry->next_task) {
+        if (entry->tid != tid) continue;
+        thread_basic_info_data_t info;
+        if (!read_thread_usage(*native_thread(entry), &info)) return 0;
+        *user_ns = usage_time_ns(info.user_time.seconds, info.user_time.microseconds);
+        *system_ns = usage_time_ns(info.system_time.seconds, info.system_time.microseconds);
+        return 1;
+    }
+    return 0;
+}
+
 static int resource_usage(int32_t who, uint64_t address) {
     enum { LINUX_RUSAGE_THREAD = 1 };
     struct rusage usage = {0};
@@ -413,10 +444,7 @@ static int resource_usage(int32_t who, uint64_t address) {
         struct rusage process_usage;
         if (getrusage(RUSAGE_SELF, &process_usage) < 0) return -linux_errno_from_posix(errno);
         thread_basic_info_data_t info;
-        mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
-        if (thread_info(pthread_mach_thread_np(pthread_self()), THREAD_BASIC_INFO,
-                        (thread_info_t)&info, &count) != KERN_SUCCESS)
-            return -LINUX_EIO;
+        if (!read_thread_usage(pthread_self(), &info)) return -LINUX_EIO;
         usage.ru_utime = (struct timeval){info.user_time.seconds, info.user_time.microseconds};
         usage.ru_stime = (struct timeval){info.system_time.seconds, info.system_time.microseconds};
         usage.ru_maxrss = process_usage.ru_maxrss;
@@ -604,6 +632,7 @@ static const char *init_files(const char *root_path, int writable) {
     if (root_path && *root_path) builtins |= KERNEL_BUILTIN_DEFAULT_HOSTS;
     kernel_builtin_init(&builtin, GUEST_X86_64, builtins,
                         &memory, &descriptors, random_bytes, process_id, parent_id);
+    builtin.proc.local_cpu_times = proc_cpu_times;
     if (kernel_builtin_mount(&builtin, &files)) return "cannot mount the kernel file systems";
     for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; ++fd) {
         int copy = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
