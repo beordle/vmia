@@ -38,6 +38,7 @@ if [ "${VMIA_S3:-0}" = 1 ]; then set -- "$@" -DVMIA_S3; fi
     "$source_dir/checkpoint_s3.c" "$source_dir/checkpoint_pager.c" \
     "$source_dir/../bundle/payload.c" "$source_dir/../bundle/tar.c" \
     "$core_dir/elf.c" "$core_dir/linux.c" "$core_dir/mm.c" "$core_dir/vfs.c" \
+    "$core_dir/../../core/mm/pager.c" \
     "$core_dir/fd_table.c" "$core_dir/file_io.c" "$core_dir/waiter.c" "$core_dir/dns.c" \
     "$core_dir/egress.c" "$core_dir/socket.c" "$core_dir/netlink.c" \
     "$core_dir/session_checkpoint.c" "$core_dir/job_control.c" -lm $curl_libs -o "$out"

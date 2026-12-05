@@ -82,6 +82,7 @@ int main(int argc, char **argv) {
              "       vmia checkpoint --session OUTPUT -- COMMAND [ARG...]\n"
              "         Send SIGUSR2 to the checkpoint supervisor to save the running session.\n"
              "       vmia restore [--session] [--eager] CHECKPOINT\n"
+             "       vmia restore --session --pager=portable CHECKPOINT\n"
              "       vmia restore --session --pager=userfaultfd s3://BUCKET/KEY  (VMIA_S3_ENDPOINT)");
         return 0;
     }
@@ -103,6 +104,8 @@ int main(int argc, char **argv) {
             else if (!strcmp(argv[index], "--eager") && !mode.eager_restore) mode.eager_restore = true;
             else if (!strcmp(argv[index], "--pager=userfaultfd") && mode.pager == LINUX_PAGER_DEFAULT)
                 mode.pager = LINUX_PAGER_USERFAULTFD;
+            else if (!strcmp(argv[index], "--pager=portable") && mode.pager == LINUX_PAGER_DEFAULT)
+                mode.pager = LINUX_PAGER_PORTABLE;
             else break;
         }
         if (index == argc - 1) {
@@ -112,17 +115,22 @@ int main(int argc, char **argv) {
                 fputs("vmia: S3 restore requires --session and uses on-demand paging\n", stderr);
                 return 2;
             }
-            if (remote && mode.pager == LINUX_PAGER_DEFAULT) {
+            if (remote && mode.pager != LINUX_PAGER_USERFAULTFD) {
                 fputs("vmia: select an S3 pager explicitly with --pager=userfaultfd\n", stderr);
                 return 2;
             }
-            if (!remote && mode.pager != LINUX_PAGER_DEFAULT) {
+            if (!remote && mode.pager == LINUX_PAGER_USERFAULTFD) {
                 fputs("vmia: --pager=userfaultfd requires an s3:// checkpoint\n", stderr);
+                return 2;
+            }
+            if (mode.pager == LINUX_PAGER_PORTABLE && (!mode.session || mode.eager_restore)) {
+                fputs("vmia: --pager=portable requires local --session restore without --eager\n", stderr);
                 return 2;
             }
             return launch(NULL, mode);
         }
         fputs("Usage: vmia restore [--session] [--eager] CHECKPOINT\n", stderr);
+        fputs("       vmia restore --session --pager=portable CHECKPOINT\n", stderr);
         fputs("       vmia restore --session --pager=userfaultfd s3://BUCKET/KEY\n", stderr);
         return 2;
     }

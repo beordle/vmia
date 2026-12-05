@@ -82,6 +82,7 @@ struct LinuxThread {
     _Atomic int ready, release;
     volatile sig_atomic_t resume_pending;
     int resume_error;
+    uint64_t pager_fault_pc, pager_fault_address;
 };
 
 _Static_assert(offsetof(LinuxThread, host_tls) == VMIA_LINUX_HOST_TLS, "host TLS offset");
@@ -134,7 +135,7 @@ static int64_t native_result(int64_t result) {
 }
 
 static int valid_memory(uint64_t address, size_t size, unsigned perms) {
-    return guest_memory_prefix(&memory.guest, (GuestAddress){address}, size, perms) == size;
+    return guest_memory_access_prefix(&memory.guest, (GuestAddress){address}, size, perms) == size;
 }
 
 static int random_bytes(void *buf, size_t length) {
@@ -348,6 +349,10 @@ static int start_image(const char *path, size_t argc, char **argv, size_t envc, 
     kernel_vfs_set_process_info(&vmia_linux_files.vfs, program, argc, argv);
     guest_fd_close_on_exec(&vmia_linux_files.table);
     reset_signal_actions();
+    if (memory.pager.pages) {
+        struct sigaction action = {.sa_handler = SIG_DFL};
+        if (sigaction(SIGSEGV, &action, NULL)) abort();
+    }
     linux_memory_reset(&memory);
     memory = candidate;
 done:
@@ -832,6 +837,14 @@ static int64_t signal_action(const uint64_t args[6]) {
     if ((args[1] && !valid_memory(args[1], sizeof(request), GUEST_READ)) ||
         (args[2] && !valid_memory(args[2], sizeof(previous), GUEST_WRITE))) return -EFAULT;
     const uint64_t syscall_signal = UINT64_C(1) << (SIGSYS - 1);
+    if (memory.pager.pages && args[0] == SIGSEGV) {
+        if (args[1]) {
+            memcpy(&request, (const void *)(uintptr_t)args[1], sizeof(request));
+            if (request.handler || request.flags || request.restorer || request.mask) return -ENOTSUP;
+        }
+        if (args[2]) memset((void *)(uintptr_t)args[2], 0, sizeof(previous));
+        return 0;
+    }
     if (args[1]) {
         memcpy(&request, (const void *)(uintptr_t)args[1], sizeof(request));
         if (request.handler > 1 && !valid_memory(request.handler, 1, GUEST_EXEC)) return -EFAULT;
@@ -869,6 +882,7 @@ static int64_t signal_mask(const uint64_t args[6]) {
         mask &= ~((UINT64_C(1) << (SIGSYS - 1)) | (UINT64_C(1) << (SIGKILL - 1)) |
                   (UINT64_C(1) << (SIGSTOP - 1)));
         if (linux_session) mask &= ~(UINT64_C(1) << (SESSION_FREEZE_SIGNAL - 1));
+        if (memory.pager.pages) mask &= ~(UINT64_C(1) << (SIGSEGV - 1));
         memcpy(&interrupted->uc_sigmask, &mask, sizeof(mask));
     }
     if (args[2]) memcpy((void *)(uintptr_t)args[2], &current, sizeof(current));
@@ -1111,6 +1125,13 @@ static void resume_guest_frame(ucontext_t *frame) {
         thread->signal_mask = saved->mask;
         thread->clear_tid = saved->clear_tid;
         const LinuxSessionWait *wait = &saved->wait;
+        if (memory.guest.prepare_access && wait->kind) {
+            size_t length = wait->kind == SESSION_WAIT_PIPE_READ ? (size_t)wait->length : sizeof(uint32_t);
+            pthread_mutex_lock(&process_lock);
+            thread->resume_error = memory.guest.prepare_access(&memory.guest, wait->address, length);
+            pthread_mutex_unlock(&process_lock);
+            if (thread->resume_error) return;
+        }
         int pipe = -1;
         if (wait->kind == SESSION_WAIT_PIPE_READ) {
             int fd = linux_session_pipe_reader(linux_session_find_description(wait->description));
@@ -1135,8 +1156,9 @@ static void resume_guest_frame(ucontext_t *frame) {
             pthread_mutex_lock(&process_lock);
             int64_t result;
             if (pipe >= 0) {
-                result = session_pipe_read(pipe, (void *)(uintptr_t)wait->address, (size_t)wait->length,
-                                           1, &vmia_linux_block_hooks);
+                result = valid_memory(wait->address, (size_t)wait->length, GUEST_WRITE)
+                    ? session_pipe_read(pipe, (void *)(uintptr_t)wait->address, (size_t)wait->length,
+                                        1, &vmia_linux_block_hooks) : -EFAULT;
                 close(pipe);
             } else {
                 result = session_futex_wait(&vmia_linux_block_hooks);
@@ -1158,7 +1180,9 @@ static void resume_guest_frame(ucontext_t *frame) {
         if (thread->resume_error) return;
         thread->guest_tls = restored.registers.tls;
     }
-    memcpy(&frame->uc_sigmask, &thread->signal_mask, sizeof(thread->signal_mask));
+    uint64_t mask = thread->signal_mask;
+    if (memory.pager.pages) mask &= ~(UINT64_C(1) << (SIGSEGV - 1));
+    memcpy(&frame->uc_sigmask, &mask, sizeof(mask));
 }
 
 static int request_resume(void) {
@@ -1196,6 +1220,32 @@ static _Noreturn void exit_guest_thread(int status) {
 
 void vmia_linux_syscall_signal(int signal, siginfo_t *info, void *context) {
     ucontext_t *interrupted = context;
+    if (signal == SIGSEGV) {
+#if defined(__aarch64__)
+        uint64_t pc = interrupted->uc_mcontext.pc;
+        unsigned access = 0;
+#else
+        uint64_t pc = (uint64_t)interrupted->uc_mcontext.gregs[REG_RIP];
+        uint64_t error = (uint64_t)interrupted->uc_mcontext.gregs[REG_ERR];
+        unsigned access = error & 16 ? GUEST_EXEC : error & 2 ? GUEST_WRITE : GUEST_READ;
+#endif
+        if (info->si_code == SEGV_ACCERR && pc - arena < LINUX_GUEST_ARENA_SIZE) {
+            uint64_t address = (uintptr_t)info->si_addr;
+            int retry = thread->pager_fault_pc != pc || thread->pager_fault_address != address;
+            pthread_mutex_lock(&process_lock);
+            int result = guest_pager_fault(&memory.pager, address, access, retry);
+            pthread_mutex_unlock(&process_lock);
+            if (result > 0) {
+                thread->pager_fault_pc = pc;
+                thread->pager_fault_address = address;
+                return;
+            }
+        }
+        struct sigaction action = {.sa_handler = SIG_DFL};
+        sigaction(SIGSEGV, &action, NULL);
+        if (info->si_code <= 0) raise(SIGSEGV);
+        return;
+    }
     if (signal == SESSION_FREEZE_SIGNAL) {
 #if defined(__aarch64__)
         uint64_t pc = interrupted->uc_mcontext.pc;
@@ -1279,6 +1329,7 @@ static int install_syscall_bridge(void) {
     struct sigaction action = {.sa_sigaction = vmia_linux_signal_entry, .sa_flags = SA_SIGINFO | SA_ONSTACK};
     sigfillset(&action.sa_mask);
     if (sigaction(SIGSYS, &action, NULL)) return -1;
+    if (memory.pager.pages && sigaction(SIGSEGV, &action, NULL)) return -1;
     if (source_session() && sigaction(SESSION_FREEZE_SIGNAL, &action, NULL)) return -1;
     sigset_t mask;
     sigemptyset(&mask);
