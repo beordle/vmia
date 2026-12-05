@@ -31,7 +31,7 @@ static _Alignas(16) unsigned char dispatch_stack[1 << 16];
 static _Alignas(16) uint64_t guest_stack[1024];
 static _Alignas(16) unsigned char signal_stack[1 << 16];
 static AArch64ShadowPage *table[FN_TABLE_SIZE];
-static _Alignas(FN_PAGE_SIZE) uint32_t guest[FN_PAGE_WORDS];
+static _Alignas(FN_CODE_SIZE) uint32_t guest[FN_CODE_WORDS];
 static AArch64ShadowPage page;
 static jmp_buf back;
 static volatile sig_atomic_t interrupts, steered;
@@ -81,7 +81,7 @@ uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *s, uint64_t pc)
     s->saved_x[1] = s->saved_x[0] + 1;
     s->saved_x[2] = 0xfeed;
     uint64_t word = (pc - page.guest_page) / 4;
-    return page.shadow_base + page.offset_map[word];
+    return page.shadow_base + aarch64_offset_bytes(&page.offsets, word);
 }
 
 uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *s, uint64_t next_pc) {
@@ -105,7 +105,7 @@ static void on_alarm(int signal, siginfo_t *info, void *context) {
 int main(void) {
     unsigned char *bank = mmap(NULL, BANK_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (bank == MAP_FAILED || aarch64_build_bank_header(bank, FN_BANK_HEADER_SIZE)) unexpected("bank");
-    for (size_t w = 0; w < FN_PAGE_WORDS; ++w) guest[w] = 0xd503201fu; // nop
+    for (size_t w = 0; w < FN_CODE_WORDS; ++w) guest[w] = 0xd503201fu; // nop
     memcpy(guest, loop, sizeof(loop));
     uintptr_t shadow = (uintptr_t)bank + FN_BANK_HEADER_SIZE;
     AArch64TranslateRequest request = {.source = guest, .guest_page = (uintptr_t)guest, .bank_base = (uintptr_t)bank,
@@ -114,12 +114,12 @@ int main(void) {
     if (aarch64_translate_page(&request, &result)) unexpected("translation failure");
     memcpy((void *)shadow, result.code, result.code_bytes);
     __builtin___clear_cache((char *)shadow, (char *)shadow + result.code_bytes);
-    page = (AArch64ShadowPage){.guest_page = (uintptr_t)guest, .shadow_base = shadow, .offset_map = result.offset_map,
+    page = (AArch64ShadowPage){.guest_page = (uintptr_t)guest, .shadow_base = shadow, .offsets = result.offsets,
                                .shadow_bytes = result.code_bytes, .main_code_bytes = result.main_code_bytes};
 
     // Only the starts of the guest instructions' translations are exact.
     uint64_t pc;
-    CHECK(aarch64_shadow_guest_pc_exact(&page, shadow + result.offset_map[1], &pc));
+    CHECK(aarch64_shadow_guest_pc_exact(&page, shadow + aarch64_offset_bytes(&result.offsets, 1), &pc));
     CHECK_EQ(pc, (uint64_t)(uintptr_t)&guest[1]);
     CHECK(!aarch64_shadow_guest_pc_exact(&page, shadow + result.main_code_bytes, &pc));
     CHECK(!aarch64_shadow_guest_pc_exact(&page, shadow - 4, &pc));
@@ -144,7 +144,7 @@ int main(void) {
     if (sigaltstack(&alternate, NULL) || sigaction(SIGALRM, &action, NULL)) unexpected("signal setup");
     struct itimerval every = {.it_interval = {0, 2000}, .it_value = {0, 20000}};
     setitimer(ITIMER_REAL, &every, NULL);
-    if (!setjmp(back)) aarch64_shadow_enter_asm(&state, shadow + result.offset_map[0]);
+    if (!setjmp(back)) aarch64_shadow_enter_asm(&state, shadow + aarch64_offset_bytes(&result.offsets, 0));
 
     CHECK(steered);
     CHECK(registers_kept);
@@ -158,7 +158,7 @@ int main(void) {
     printf("steered after %d interrupt(s), at guest pc word %llu\n", (int)interrupts,
            (unsigned long long)((safe_pc - (uint64_t)(uintptr_t)guest) / 4));
     free(result.code);
-    free(result.offset_map);
+    aarch64_offset_map_free(result.offsets);
     free(result.stub_pcs);
     return check_result();
 }

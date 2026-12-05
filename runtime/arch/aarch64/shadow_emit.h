@@ -4,6 +4,7 @@
 #include "shadow_abi.h"
 #include "../../abi/isa_policy.h"
 
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -12,10 +13,35 @@ typedef struct {
     uint32_t guest_word;
 } AArch64LowStubPC;
 
+// One starting word offset per group and byte-sized displacements within each group.
+typedef struct {
+    uint16_t base[FN_OFFSET_GROUP_COUNT];
+    uint8_t delta[FN_CODE_WORDS];
+} AArch64CompactOffsets;
+
+_Static_assert(offsetof(AArch64CompactOffsets, delta) == FN_OFFSET_DELTA_START, "FN_OFFSET_DELTA_START");
+
+// Word offsets of the translated instructions. Only one table is allocated for a page.
+typedef struct {
+    AArch64CompactOffsets *compact;
+    uint16_t *words16;
+    uint32_t *words32;
+} AArch64OffsetMap;
+
+static inline uint32_t aarch64_offset_bytes(const AArch64OffsetMap *map, size_t guest_word) {
+    if (map->compact) {
+        uint32_t base = map->compact->base[guest_word >> FN_OFFSET_GROUP_SHIFT];
+        return (base + map->compact->delta[guest_word]) * 4u;
+    }
+    return (map->words16 ? map->words16[guest_word] : map->words32[guest_word]) * 4u;
+}
+
+void aarch64_offset_map_free(AArch64OffsetMap map);
+
 typedef struct AArch64ShadowPage {
     uint64_t guest_page;
     uintptr_t shadow_base;
-    uint32_t *offset_map;
+    AArch64OffsetMap offsets;
     uint64_t generation;
     size_t shadow_bytes;
     size_t main_code_bytes;
@@ -29,14 +55,18 @@ typedef struct AArch64ShadowPage {
     uint32_t *snapshot;
     unsigned char digest[32];
     int immutable;
+    struct AArch64CodeBank *bank;
     struct AArch64ShadowPage *next_in_bank;
     struct AArch64ShadowPage *next_in_bucket;
 } AArch64ShadowPage;
 
 _Static_assert(offsetof(AArch64ShadowPage, guest_page) == FN_PAGE_GUEST, "FN_PAGE_GUEST");
 _Static_assert(offsetof(AArch64ShadowPage, shadow_base) == FN_PAGE_SHADOW, "FN_PAGE_SHADOW");
-_Static_assert(offsetof(AArch64ShadowPage, offset_map) == FN_PAGE_OFFSETS, "FN_PAGE_OFFSETS");
+_Static_assert(offsetof(AArch64ShadowPage, offsets.compact) == FN_PAGE_COMPACT_OFFSETS, "FN_PAGE_COMPACT_OFFSETS");
+_Static_assert(offsetof(AArch64ShadowPage, offsets.words16) == FN_PAGE_OFFSETS16, "FN_PAGE_OFFSETS16");
+_Static_assert(offsetof(AArch64ShadowPage, offsets.words32) == FN_PAGE_OFFSETS32, "FN_PAGE_OFFSETS32");
 _Static_assert(offsetof(AArch64ShadowPage, generation) == FN_PAGE_GEN, "FN_PAGE_GEN");
+_Static_assert(offsetof(AArch64ShadowPage, immutable) == FN_PAGE_IMMUTABLE, "FN_PAGE_IMMUTABLE");
 
 typedef struct AArch64ThreadState {
     uint64_t virt_x[4]; // guest x18, x26, x27, x28
@@ -52,8 +82,13 @@ typedef struct AArch64ThreadState {
     uint64_t saved_nzcv;
     uint64_t saved_fpcr;
     uint64_t saved_fpsr;
-    uint64_t pad1;
+    uint64_t offset_target;
     _Alignas(16) unsigned char saved_v[32][16];
+    // Protected by the engine lock. An entry stays pinned until the thread leaves translated code.
+    uint64_t shadow_epoch;
+    _Atomic(int) shadow_reentry;
+    struct AArch64ThreadState *shadow_next;
+    struct AArch64ThreadState **shadow_link;
 } AArch64ThreadState;
 // saved_x and the rest from saved_sp on hold the guest's registers only from a trampoline to the
 // return into translated code: meanwhile translated code may use saved_x[n] to keep xn while it
@@ -72,10 +107,11 @@ _Static_assert(offsetof(AArch64ThreadState, saved_sp) == FN_SAVED_SP, "FN_SAVED_
 _Static_assert(offsetof(AArch64ThreadState, saved_nzcv) == FN_SAVED_NZCV, "FN_SAVED_NZCV");
 _Static_assert(offsetof(AArch64ThreadState, saved_fpcr) == FN_SAVED_FPCR, "FN_SAVED_FPCR");
 _Static_assert(offsetof(AArch64ThreadState, saved_fpsr) == FN_SAVED_FPSR, "FN_SAVED_FPSR");
+_Static_assert(offsetof(AArch64ThreadState, offset_target) == FN_OFFSET_TARGET, "FN_OFFSET_TARGET");
 _Static_assert(offsetof(AArch64ThreadState, saved_v) == FN_SAVED_V, "FN_SAVED_V");
 
 typedef struct {
-    const uint32_t *source;      // FN_PAGE_WORDS guest instructions
+    const uint32_t *source;      // FN_CODE_WORDS guest instructions
     uint64_t guest_page;         // aligned guest page base
     uintptr_t bank_base;         // executable bank base (holds trampolines at offset 0)
     uintptr_t shadow_base;       // target address where emitted shadow code will be placed
@@ -90,14 +126,14 @@ typedef struct {
     uint32_t *code;              // caller frees with free()
     size_t code_bytes;           // exact emitted byte length
     size_t main_code_bytes;      // byte boundary where cold stubs begin
-    uint32_t *offset_map;        // FN_PAGE_WORDS entries; caller frees with free()
+    AArch64OffsetMap offsets; // FN_CODE_WORDS entries; caller frees with aarch64_offset_map_free()
     AArch64LowStubPC *stub_pcs;  // sorted cold stub guest-word map; caller frees with free()
     size_t stub_pc_count;
 } AArch64TranslateResult;
 
 // Assembly entrypoints provided by shadow_entry.S
 extern void aarch64_shadow_enter_asm(AArch64ThreadState *state, uintptr_t shadow_pc) __attribute__((noreturn));
-extern const unsigned char aarch64_shadow_bank_indirect[], aarch64_shadow_bank_indirect_end[];
+extern const unsigned char aarch64_shadow_bank_indirect[], aarch64_shadow_bank_direct[], aarch64_shadow_bank_indirect_end[];
 extern void aarch64_shadow_dispatch_indirect(void);
 extern void aarch64_shadow_direct_trampoline(void);
 extern void aarch64_shadow_syscall_trampoline(void);

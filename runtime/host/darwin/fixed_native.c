@@ -362,6 +362,8 @@ static void report_stats(void) {
             (unsigned long long)aarch64_shadow_stats.indirect_misses,
             (unsigned long long)aarch64_shadow_stats.direct_patches,
             (unsigned long long)engine.syscalls);
+    dprintf(engine.diagnostic_fd, "elfrun reclaimed JIT banks=%llu\n",
+            (unsigned long long)aarch64_shadow_stats.reclaimed_banks);
     dprintf(engine.diagnostic_fd,
             "elfrun translated RWX writes=%llu invalidated_blocks=%llu shared_drops=%llu\n",
             (unsigned long long)aarch64_shadow_stats.rwx_write_faults,
@@ -527,6 +529,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
 
     if (call.number == 113 && (call.args[0] <= 7) && call.args[1]) {
         pthread_mutex_lock(engine.lock);
+        aarch64_shadow_leave_locked(arch_state);
         ++engine.syscalls;
         GuestSyscallResult res = linux_aarch64_syscall(task, &darwin_guest_host, &call);
         arch_state->saved_x[0] = (uint64_t)res.value;
@@ -541,6 +544,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     call.regs = &regs;
 
     pthread_mutex_lock(engine.lock);
+    aarch64_shadow_leave_locked(arch_state);
     ++engine.syscalls;
     int host_writes = 1;
     switch (call.number) {
@@ -727,7 +731,8 @@ static void interrupt_guest(void *context) {
     ucontext_t *uc = context;
     DarwinThread *state = running_thread();
     uint64_t guest_pc;
-    if (state && kernel_signal_deliverable(&state->thread.task) &&
+    if (state && (atomic_load_explicit(&state->arch.shadow_reentry, memory_order_relaxed) ||
+                  kernel_signal_deliverable(&state->thread.task)) &&
         aarch64_shadow_find_exact(__darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss), &guest_pc, NULL))
         divert_to_signals(state, uc, guest_pc);
 }
@@ -805,6 +810,11 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
 
 // ---- The engine's host (engine/shadow/aarch64.h) ----------------------------------------------
 
+static void request_reentry(AArch64ThreadState *state) {
+    DarwinGuestThread *thread = &((DarwinThread *)state)->thread;
+    if (!pthread_equal(thread->host, pthread_self())) darwin_guest_kick(thread);
+}
+
 static void *allocate_code(size_t size) {
     void *code = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE | MAP_JIT, -1, 0);
     return code == MAP_FAILED ? NULL : code;
@@ -847,6 +857,7 @@ static AArch64ShadowHost shadow_host = {
     .protect_shared = protect_shared,
     .lock = lock_engine,
     .unlock = unlock_engine,
+    .request_reentry = request_reentry,
     .task = task_of_state,
     .fatal = fatal_guest_stop,
 };

@@ -26,7 +26,7 @@ static AArch64ThreadState state;
 static _Alignas(16) unsigned char dispatch_stack[1 << 16];
 static _Alignas(16) uint64_t guest_stack[1024];
 static AArch64ShadowPage *table[FN_TABLE_SIZE];
-static _Alignas(FN_PAGE_SIZE) uint32_t guest[FN_PAGE_WORDS];
+static _Alignas(FN_CODE_SIZE) uint32_t guest[FN_CODE_WORDS];
 static unsigned char *bank;
 static size_t bank_used;
 static jmp_buf back;
@@ -98,7 +98,7 @@ static void set_reg(int n, uint64_t value) {
 
 // Runs `code` (then svc #0) translated for `cpu` and `policy`, from the registers in `state`.
 static int run(const uint32_t *code, size_t count, const GuestCpuModel *cpu, const GuestIsaPolicy *policy) {
-    for (size_t w = 0; w < FN_PAGE_WORDS; ++w) guest[w] = NOP;
+    for (size_t w = 0; w < FN_CODE_WORDS; ++w) guest[w] = NOP;
     memcpy(guest, code, count * sizeof(code[0]));
     guest[count] = SVC;
     uintptr_t shadow = (uintptr_t)bank + bank_used;
@@ -112,9 +112,9 @@ static int run(const uint32_t *code, size_t count, const GuestCpuModel *cpu, con
     memcpy((void *)shadow, result.code, result.code_bytes);
     __builtin___clear_cache((char *)shadow, (char *)shadow + result.code_bytes);
     bank_used += (result.code_bytes + 15) & ~(size_t)15;
-    uintptr_t entry = shadow + result.offset_map[0];
+    uintptr_t entry = shadow + aarch64_offset_bytes(&result.offsets, 0);
     free(result.code);
-    free(result.offset_map);
+    aarch64_offset_map_free(result.offsets);
     free(result.stub_pcs);
     state.dispatch_sp = dispatch_stack + sizeof(dispatch_stack);
     state.table_base = (uintptr_t)table;

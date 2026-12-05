@@ -15,7 +15,7 @@
 
 // shadow_entry.S is aarch64 assembly, not built here. Only aarch64_build_bank_header refers to it,
 // which no test calls.
-const unsigned char aarch64_shadow_bank_indirect[1], aarch64_shadow_bank_indirect_end[1];
+const unsigned char aarch64_shadow_bank_indirect[1], aarch64_shadow_bank_direct[1], aarch64_shadow_bank_indirect_end[1];
 void aarch64_shadow_dispatch_indirect(void) { abort(); }
 void aarch64_shadow_direct_trampoline(void) { abort(); }
 void aarch64_shadow_syscall_trampoline(void) { abort(); }
@@ -255,8 +255,8 @@ static void test_restore(void) {
 // the first word in *code (its length in *count). Returns the result, to be freed.
 static AArch64TranslateResult translate(uint32_t insn, const GuestCpuModel *cpu, const GuestIsaPolicy *policy,
                                         int redirect, const uint32_t **code, size_t *count) {
-    static uint32_t source[FN_PAGE_WORDS];
-    for (size_t w = 0; w < FN_PAGE_WORDS; ++w) source[w] = NOP;
+    static uint32_t source[FN_CODE_WORDS];
+    for (size_t w = 0; w < FN_CODE_WORDS; ++w) source[w] = NOP;
     source[0] = insn;
     AArch64TranslateRequest request = {
         .source = source, .guest_page = UINT64_C(0x400000), .bank_base = (uintptr_t)UINT64_C(0x100000000),
@@ -266,13 +266,13 @@ static AArch64TranslateResult translate(uint32_t insn, const GuestCpuModel *cpu,
     AArch64TranslateResult result;
     CHECK_EQ(aarch64_translate_page(&request, &result), 0);
     *code = result.code;
-    *count = result.offset_map[1] / 4;
+    *count = aarch64_offset_bytes(&result.offsets, 1) / 4;
     return result;
 }
 
 static void release(AArch64TranslateResult *result) {
     free(result->code);
-    free(result->offset_map);
+    aarch64_offset_map_free(result->offsets);
     free(result->stub_pcs);
 }
 

@@ -6,8 +6,8 @@
 
 enum {
     FN_LOW_WINDOW = UINT64_C(1) << 32,
-    FN_MAX_PAGE_WORDS = FN_PAGE_WORDS * 24,
-    FN_MAX_STUBS = FN_PAGE_WORDS,
+    FN_MAX_PAGE_WORDS = FN_CODE_WORDS * 24,
+    FN_MAX_STUBS = FN_CODE_WORDS + 1,
     FN_NOP = 0xd503201fu,
     FN_LINUX_SVC = 0xd4000001u,
 };
@@ -37,7 +37,7 @@ typedef struct {
     uint32_t *out;
     size_t len;
     size_t cap;
-    uint32_t offset_map[FN_PAGE_WORDS];
+    uint32_t word_offsets[FN_CODE_WORDS];
     IntraFixup *intra;
     size_t intra_count;
     CrossStub *cross;
@@ -74,15 +74,20 @@ int aarch64_build_bank_header(void *header_buf, size_t header_bytes) {
     if (header_bytes < FN_BANK_HEADER_SIZE) return -1;
     memset(header_buf, 0, header_bytes);
     uint32_t *words = header_buf;
-    emit_bank_stub(words + FN_BANK_DIRECT / 4, 17, FN_SCRATCH1, (uintptr_t)aarch64_shadow_direct_trampoline);
     emit_bank_stub(words + FN_BANK_SYSCALL / 4, 16, FN_SCRATCH0, (uintptr_t)aarch64_shadow_syscall_trampoline);
     emit_bank_stub(words + FN_BANK_TRAP / 4, 16, FN_SCRATCH0, (uintptr_t)aarch64_shadow_trap_trampoline);
-    size_t ind_size = (size_t)(aarch64_shadow_bank_indirect_end - aarch64_shadow_bank_indirect);
-    if (FN_BANK_INDIRECT + ind_size > header_bytes || ind_size < sizeof(uintptr_t)) return -1;
-    unsigned char *ind_dst = (unsigned char *)header_buf + FN_BANK_INDIRECT;
-    memcpy(ind_dst, aarch64_shadow_bank_indirect, ind_size);
-    uintptr_t miss_target = (uintptr_t)aarch64_shadow_dispatch_indirect;
-    memcpy(ind_dst + ind_size - sizeof(miss_target), &miss_target, sizeof(miss_target));
+    size_t dispatch_bytes = (size_t)(aarch64_shadow_bank_indirect_end - aarch64_shadow_bank_indirect);
+    size_t direct_offset = (size_t)(aarch64_shadow_bank_direct - aarch64_shadow_bank_indirect);
+    const uintptr_t miss_targets[] = {
+        (uintptr_t)aarch64_shadow_dispatch_indirect,
+        (uintptr_t)aarch64_shadow_direct_trampoline,
+    };
+    if (dispatch_bytes > header_bytes - FN_BANK_INDIRECT || dispatch_bytes < sizeof(miss_targets) ||
+        direct_offset >= dispatch_bytes - sizeof(miss_targets) || (direct_offset & 3)) return -1;
+    unsigned char *dispatch = (unsigned char *)header_buf + FN_BANK_INDIRECT;
+    memcpy(dispatch, aarch64_shadow_bank_indirect, dispatch_bytes);
+    memcpy(dispatch + dispatch_bytes - sizeof(miss_targets), miss_targets, sizeof(miss_targets));
+    words[FN_BANK_DIRECT / 4] = aarch64_encode_b((FN_BANK_INDIRECT + direct_offset - FN_BANK_DIRECT) / 4);
     return 0;
 }
 
@@ -548,7 +553,7 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             int is_bl = (insn & 0x80000000u) != 0;
             uint64_t target = pc + (uint64_t)(sign_ext(insn & 0x03ffffffu, 26) * 4);
             if (is_bl) emit_mov_imm64(c, 30, pc + 4);
-            if (target - c->guest_page < FN_PAGE_SIZE && (c->immutable || !is_bl)) {
+            if (target - c->guest_page < FN_CODE_SIZE && (c->immutable || !is_bl)) {
                 c->intra[c->intra_count++] = (IntraFixup){
                     .branch_word_idx = (uint32_t)c->len,
                     .target_guest_word = (uint32_t)((target - c->guest_page) / 4),
@@ -562,7 +567,7 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
         }
         if ((insn & 0xff000000u) == 0x54000000u) { // B.cond, BC.cond
             uint64_t target = pc + (uint64_t)(sign_ext((insn >> 5) & 0x7ffffu, 19) * 4);
-            if (target - c->guest_page < FN_PAGE_SIZE) {
+            if (target - c->guest_page < FN_CODE_SIZE) {
                 c->intra[c->intra_count++] = (IntraFixup){
                     .branch_word_idx = (uint32_t)c->len,
                     .target_guest_word = (uint32_t)((target - c->guest_page) / 4),
@@ -584,7 +589,7 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
                 emit(c, ldr_x28(26, (unsigned)slot * 8));
                 test_insn = (insn & ~31u) | 26u;
             }
-            if (target - c->guest_page < FN_PAGE_SIZE) {
+            if (target - c->guest_page < FN_CODE_SIZE) {
                 c->intra[c->intra_count++] = (IntraFixup){
                     .branch_word_idx = (uint32_t)c->len,
                     .target_guest_word = (uint32_t)((target - c->guest_page) / 4),
@@ -608,7 +613,7 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             }
             uint32_t inv = (test_insn & 0xfff8001fu) ^ (1u << 24);
             emit(c, inv | (2u << 5));
-            if (target - c->guest_page < FN_PAGE_SIZE) {
+            if (target - c->guest_page < FN_CODE_SIZE) {
                 c->intra[c->intra_count++] = (IntraFixup){
                     .branch_word_idx = (uint32_t)c->len,
                     .target_guest_word = (uint32_t)((target - c->guest_page) / 4),
@@ -956,7 +961,7 @@ static void emit_cross_stubs(EmitCtx *c) {
 static void patch_intra_branches(EmitCtx *c) {
     for (size_t i = 0; i < c->intra_count; ++i) {
         IntraFixup f = c->intra[i];
-        size_t target_word = c->offset_map[f.target_guest_word] / 4;
+        size_t target_word = c->word_offsets[f.target_guest_word];
         int64_t delta = (int64_t)target_word - (int64_t)f.branch_word_idx;
         if (f.kind == 0) {
             c->out[f.branch_word_idx] = aarch64_encode_b(delta);
@@ -967,12 +972,49 @@ static void patch_intra_branches(EmitCtx *c) {
     }
 }
 
+void aarch64_offset_map_free(AArch64OffsetMap map) {
+    free(map.compact);
+    free(map.words16);
+    free(map.words32);
+}
+
+static AArch64CompactOffsets *compact_word_offsets(const uint32_t words[FN_CODE_WORDS]) {
+    for (size_t first = 0; first < FN_CODE_WORDS; first += FN_OFFSET_GROUP_WORDS)
+        if (words[first + FN_OFFSET_GROUP_WORDS - 1] - words[first] > UINT8_MAX) return NULL;
+
+    AArch64CompactOffsets *map = malloc(sizeof(*map));
+    if (!map) return NULL;
+    for (size_t i = 0; i < FN_OFFSET_GROUP_COUNT; ++i) {
+        size_t first = i * FN_OFFSET_GROUP_WORDS;
+        map->base[i] = (uint16_t)words[first];
+        for (size_t w = first; w < first + FN_OFFSET_GROUP_WORDS; ++w)
+            map->delta[w] = (uint8_t)(words[w] - words[first]);
+    }
+    return map;
+}
+
+static AArch64OffsetMap save_word_offsets(const uint32_t words[FN_CODE_WORDS]) {
+    AArch64OffsetMap map = {0};
+    if (words[FN_CODE_WORDS - 1] <= UINT16_MAX) {
+        map.compact = compact_word_offsets(words);
+        if (map.compact) return map;
+        map.words16 = malloc(FN_CODE_WORDS * sizeof(*map.words16));
+        if (map.words16)
+            for (size_t i = 0; i < FN_CODE_WORDS; ++i) map.words16[i] = (uint16_t)words[i];
+    } else {
+        size_t size = FN_CODE_WORDS * sizeof(*map.words32);
+        map.words32 = malloc(size);
+        if (map.words32) memcpy(map.words32, words, size);
+    }
+    return map;
+}
+
 int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateResult *out) {
     uint32_t *buf = malloc(FN_MAX_PAGE_WORDS * sizeof(uint32_t));
-    IntraFixup *intra = malloc(FN_PAGE_WORDS * sizeof(IntraFixup));
+    IntraFixup *intra = malloc(FN_CODE_WORDS * sizeof(IntraFixup));
     CrossStub *cross = malloc(FN_MAX_STUBS * sizeof(CrossStub));
-    LowMemStub *low_mem = malloc(FN_PAGE_WORDS * sizeof(LowMemStub));
-    AArch64LowStubPC *stub_pcs_tmp = malloc(FN_PAGE_WORDS * sizeof(AArch64LowStubPC));
+    LowMemStub *low_mem = malloc(FN_CODE_WORDS * sizeof(LowMemStub));
+    AArch64LowStubPC *stub_pcs_tmp = malloc(FN_CODE_WORDS * sizeof(AArch64LowStubPC));
     if (!buf || !intra || !cross || !low_mem || !stub_pcs_tmp) {
         free(buf); free(intra); free(cross); free(low_mem); free(stub_pcs_tmp);
         return -1;
@@ -990,12 +1032,12 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
         .overflow = 0, .cpu = req->cpu, .isa = req->isa,
     };
 
-    for (size_t w = 0; w < FN_PAGE_WORDS; ++w) {
+    for (size_t w = 0; w < FN_CODE_WORDS; ++w) {
         ctx.current_guest_word = (uint32_t)w;
-        ctx.offset_map[w] = (uint32_t)(ctx.len * 4);
+        ctx.word_offsets[w] = (uint32_t)ctx.len;
         translate_insn(&ctx, req->source[w], req->guest_page + w * 4);
     }
-    emit_cross_branch_stub_ref(&ctx, req->guest_page + FN_PAGE_SIZE);
+    emit_cross_branch_stub_ref(&ctx, req->guest_page + FN_CODE_SIZE);
     size_t main_code_bytes = ctx.len * 4;
     patch_intra_branches(&ctx);
     emit_cross_stubs(&ctx);
@@ -1009,19 +1051,18 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
         return -1;
     }
 
-    uint32_t *offset_map = malloc(sizeof(ctx.offset_map));
+    AArch64OffsetMap offsets = save_word_offsets(ctx.word_offsets);
     AArch64LowStubPC *stub_pcs = ctx.stub_pc_count ? malloc(ctx.stub_pc_count * sizeof(AArch64LowStubPC)) : NULL;
-    if (!offset_map || (ctx.stub_pc_count && !stub_pcs)) {
-        free(offset_map); free(stub_pcs); free(buf); free(stub_pcs_tmp);
+    if ((!offsets.compact && !offsets.words16 && !offsets.words32) || (ctx.stub_pc_count && !stub_pcs)) {
+        aarch64_offset_map_free(offsets); free(stub_pcs); free(buf); free(stub_pcs_tmp);
         return -1;
     }
-    memcpy(offset_map, ctx.offset_map, sizeof(ctx.offset_map));
     if (ctx.stub_pc_count) memcpy(stub_pcs, stub_pcs_tmp, ctx.stub_pc_count * sizeof(AArch64LowStubPC));
     free(stub_pcs_tmp);
 
     *out = (AArch64TranslateResult){
         .code = buf, .code_bytes = ctx.len * 4, .main_code_bytes = main_code_bytes,
-        .offset_map = offset_map, .stub_pcs = stub_pcs, .stub_pc_count = ctx.stub_pc_count,
+        .offsets = offsets, .stub_pcs = stub_pcs, .stub_pc_count = ctx.stub_pc_count,
     };
     return 0;
 }
@@ -1030,17 +1071,17 @@ int aarch64_page_same_source(const AArch64ShadowPage *page, const uint32_t *sour
                              const unsigned char digest[32]) {
     if (page->immutable != immutable) return 0;
     return immutable ? !memcmp(page->digest, digest, sizeof(page->digest))
-                     : !memcmp(page->snapshot, source, FN_PAGE_SIZE);
+                     : !memcmp(page->snapshot, source, FN_CODE_SIZE);
 }
 
 // Mirror: engine/shadow/x86_64.c:x86_shadow_steer
 int aarch64_shadow_guest_pc_exact(const AArch64ShadowPage *page, uintptr_t host_pc, uint64_t *guest_pc) {
     if (host_pc < page->shadow_base || host_pc >= page->shadow_base + page->main_code_bytes) return 0;
     uint32_t off = (uint32_t)(host_pc - page->shadow_base);
-    size_t lo = 0, hi = FN_PAGE_WORDS;
+    size_t lo = 0, hi = FN_CODE_WORDS;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        uint32_t at = page->offset_map[mid];
+        uint32_t at = aarch64_offset_bytes(&page->offsets, mid);
         if (at == off) {
             *guest_pc = page->guest_page + mid * 4u;
             return 1;
@@ -1062,10 +1103,10 @@ uint64_t aarch64_shadow_guest_pc(const AArch64ShadowPage *page, uintptr_t host_p
         }
         return page->guest_page + (uint64_t)page->stub_pcs[lo].guest_word * 4;
     }
-    size_t lo = 0, hi = FN_PAGE_WORDS;
+    size_t lo = 0, hi = FN_CODE_WORDS;
     while (lo + 1 < hi) {
         size_t mid = (lo + hi) / 2;
-        if (page->offset_map[mid] <= off) lo = mid;
+        if (aarch64_offset_bytes(&page->offsets, mid) <= off) lo = mid;
         else hi = mid;
     }
     return page->guest_page + lo * 4;
