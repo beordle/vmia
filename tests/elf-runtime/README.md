@@ -36,6 +36,8 @@ python3 tests/elf-runtime/baseline.py work/platform-results \
 
 `devices.audio-duplex` 和 `devices.audio-hotplug` 于 2026-12-05 在 Apple Silicon 上使用由 `c7ee3c9` 构建并签名的 `VMIA.app` 复测。同一个 Alpine GStreamer 进程通过 PulseAudio 同时使用 Mac 内建扬声器和麦克风，录音中检测到应用播放的测试音。宿主用 `vmia audio --instance SOCKET detach input` 和 `attach input` 单独虚拟拔插麦克风，期间播放继续。再用 `detach all` 和 `attach all` 同时虚拟拔插两路音频，重新挂接后恢复双工，并在新录音中再次检测到测试音。两次恢复均无需重启 Linux 应用，GStreamer PID 和两条 PulseAudio 流 ID 保持不变。启动直接使用签名包内的 worker 和 Alpine rootfs，无需复制或解压。实体 USB 音频设备尚无实测记录。
 
+2026-12-05 在由 `758ca96` 构建的签名 `VMIA.app` 中，用 Alpine ARM64 的 Audacity 3.7.3 复测这两项。Audacity 经 ALSA 的 PulseAudio 插件把原有音轨播到 Mac 内建扬声器，并用内建麦克风叠录到第二轨。宿主虚拟拔插两路音频后，同一个 Audacity 进程继续播录，无需重启，两条 PulseAudio 流 ID 保持不变。同一条导出的录音长 7.77 秒，拔掉期间有约 2.25 秒静音，挂回后重新录到 697 Hz 测试音。测试将 Audacity 的可写项目暂存目录设在 guest home，启动直接使用签名包内的 worker 和 Alpine rootfs，不复制、不解压。
+
 Windows x64 的 CrossOver `devices.audio-hotplug` 用同一个 Alpine GStreamer 进程同时播录。宿主执行 `audio-detach` 后，WinMM 录放字节计数保持不变，播放数据被丢弃，录音持续收到静音。执行 `audio-attach` 后，WinMM 两路计数继续增长，录音再次收到非静音数据，GStreamer PID 和两条 PulseAudio 流的 ID 保持一致。测试入口见 [Windows 音频虚拟拔插](../../runtime/README.md#host-audio-on-windows-x86-64)。
 
 `devices.audio-device-switch` 在同一路径上列出可用的 Windows 端点，用端点 ID 分别把 GStreamer 的输出切到非默认扬声器、输入切到非默认麦克风。用例检查错误 ID 被拒绝，切换后 WinMM 录放计数继续增长，录音收到新的非静音数据，进程和 PulseAudio 流 ID 保持一致。
