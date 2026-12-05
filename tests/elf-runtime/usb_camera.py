@@ -182,6 +182,8 @@ def main():
     worker, rootfs = args.worker.resolve(), args.rootfs.resolve()
     if args.bottle and not args.wine:
         parser.error("--bottle requires --wine")
+    if args.wine and args.backend != "windows":
+        parser.error("--wine requires the Windows backend")
     if args.audio and args.backend != "windows":
         parser.error("--audio requires the Windows backend")
     wine = [str(args.wine)] if args.wine else []
@@ -201,7 +203,8 @@ def main():
         test(args.out.resolve())
     else:
         # Darwin AF_UNIX controls have a short path limit.
-        with tempfile.TemporaryDirectory(prefix="vcam-", dir="/tmp" if args.backend == "darwin" else None) as directory:
+        tmp = None if args.backend == "windows" and not wine else "/tmp"
+        with tempfile.TemporaryDirectory(prefix="vcam-", dir=tmp) as directory:
             test(Path(directory))
 
 
