@@ -30,7 +30,7 @@ enum {
     KERNEL_UNIX_PATH = 108,          // sun_path
     KERNEL_UNIX_SCM_MAX = 253,       // SCM_MAX_FD: files in one message
     KERNEL_UNIX_AREA_MAGIC = 0x58554b45, // "EKUX"
-    KERNEL_UNIX_AREA_VERSION = 1,
+    KERNEL_UNIX_AREA_VERSION = 2,
 };
 
 // shutdown(2)'s bits, as Linux keeps them (RCV_SHUTDOWN, SEND_SHUTDOWN).
@@ -47,6 +47,11 @@ typedef struct {
     int32_t pid;
     uint32_t uid, gid;
 } KernelUnixCredentials;
+
+typedef struct {
+    KernelUnixCredentials sender; // actual caller, including the user charged for files in flight
+    const KernelUnixCredentials *claimed; // validated explicit SCM_CREDENTIALS, or NULL
+} KernelUnixSendIdentity;
 
 enum { KERNEL_UNIX_NAME_NONE, KERNEL_UNIX_NAME_PATH, KERNEL_UNIX_NAME_ABSTRACT };
 
@@ -125,7 +130,7 @@ typedef struct {
     uint32_t charge;   // what it costs its sender's buffer
     uint32_t rights;   // its first right (index + 1)
     uint32_t right_count;
-    uint32_t reserved;
+    uint32_t has_credentials;
     KernelUnixCredentials credentials;
 } KernelUnixMessage;
 
@@ -264,31 +269,34 @@ int kernel_unix_set_option(KernelUnix *unix_view, uint32_t ref, unsigned option,
 int kernel_unix_peer_credentials(KernelUnix *unix_view, uint32_t ref, KernelUnixCredentials *out);
 
 // sendmsg(2): `total` bytes from `vectors` and `right_count` files, to `to` (NULL: the peer), as
-// `credentials`. `limit` is the sender's RLIMIT_NOFILE, which its user's files in flight may not
+// `identity`. `limit` is the sender's RLIMIT_NOFILE, which its user's files in flight may not
 // pass. Returns the bytes sent: a stream may send part (the rest waits for room), and takes the
 // files with its first part; otherwise the caller still owns them. -EAGAIN: *wait is the
 // reference whose wake point tells of room (its own, or a full receiver's).
 int64_t kernel_unix_send(KernelUnix *unix_view, uint32_t ref, const KernelUnixName *to, const KernelUnixIovec *vectors,
                          size_t count, size_t total, const KernelUnixRight *rights, unsigned right_count,
-                         const KernelUnixCredentials *credentials, unsigned limit, uint32_t *wait);
+                         const KernelUnixSendIdentity *identity, unsigned limit, uint32_t *wait);
 
 // What a receive found besides the bytes.
 typedef struct {
-    KernelUnixCredentials credentials; // of the (first) message read
+    KernelUnixCredentials credentials; // the first message's credentials or their guest fallback
+    unsigned has_credentials; // whether the first message carried credentials at send time
     KernelUnixName from;      // the sender's name (datagrams and seqpackets)
     uint32_t length;          // the whole message's length (datagrams and seqpackets)
     unsigned flags;           // KERNEL_UNIX_MSG_TRUNC, KERNEL_UNIX_MSG_CTRUNC
     unsigned right_count;     // files given to the caller in `rights`
+    unsigned stream_boundary; // a credential change or SCM_RIGHTS ends the read, even with MSG_WAITALL
 } KernelUnixReceived;
 
-// recvmsg(2) into `vectors` (`total` bytes): a stream gathers messages while their credentials
-// match, and stops after one with files; other types take one message. Files beyond `capacity`
+// recvmsg(2) into `vectors` (`total` bytes): with SO_PASSCRED a stream gathers messages while
+// their credentials match; `previous` is the first message of a continued stream read or NULL.
+// A stream stops after a message with files; other types take one message. Files beyond `capacity`
 // are dropped (KERNEL_UNIX_MSG_CTRUNC); those given are the caller's: an endpoint held once by
 // this process, a broker hold (to fetch; with MSG_PEEK, still the queue's too). Returns the
 // bytes, 0 at the end, or -EAGAIN (wait for its own point), or the pending error.
 int64_t kernel_unix_receive(KernelUnix *unix_view, uint32_t ref, const KernelUnixIovec *vectors, size_t count,
                             size_t total, unsigned flags, KernelUnixRight *rights, unsigned capacity,
-                            KernelUnixReceived *out);
+                            const KernelUnixReceived *previous, KernelUnixReceived *out);
 
 // Drops a file the caller got from a receive and cannot install.
 void kernel_unix_right_drop(KernelUnix *unix_view, const KernelUnixRight *right, int peeked);

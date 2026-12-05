@@ -434,6 +434,7 @@ static void check_epoll_queue_lifetime(void) {
     KernelObjectId id = {0};
     CHECK(kernel_event_file_id(resource, &id));
     KernelUnixCredentials credentials = {.pid = 1};
+    const KernelUnixSendIdentity identity = {.sender = credentials};
     KernelUnix *unix_view = local.instance.unix_sockets;
     uint32_t pair[2], wait;
     CHECK_EQ(kernel_unix_pair(unix_view, KERNEL_UNIX_SEQPACKET, &credentials, pair), 0);
@@ -445,10 +446,10 @@ static void check_epoll_queue_lifetime(void) {
     // parent is insufficient until its prospective child reference also goes away.
     CHECK_EQ(resource->ops->fork_prepare(resource->metadata, 2, 0), 0);
     CHECK_EQ(kernel_epoll_ctl(&reg, ep, GUEST_EVENT_DEL, pipe[0], interest), 0);
-    CHECK_EQ(kernel_unix_send(unix_view, pair[0], NULL, &data, 1, 1, &right, 1, &credentials, 1024, &wait),
+    CHECK_EQ(kernel_unix_send(unix_view, pair[0], NULL, &data, 1, 1, &right, 1, &identity, 1024, &wait),
              -LINUX_EOPNOTSUPP);
     CHECK_EQ(resource->ops->fork_prepare(resource->metadata, 2, 1), 0);
-    CHECK_EQ(kernel_unix_send(unix_view, pair[0], NULL, &data, 1, 1, &right, 1, &credentials, 1024, &wait), 1);
+    CHECK_EQ(kernel_unix_send(unix_view, pair[0], NULL, &data, 1, 1, &right, 1, &identity, 1024, &wait), 1);
     CHECK_EQ(kernel_epoll_ctl(&reg, ep, GUEST_EVENT_ADD, pipe[0], interest), -LINUX_EOPNOTSUPP);
     kernel_unix_drop(unix_view, pair[1], 1);
     kernel_unix_drop(unix_view, pair[0], 1);
@@ -456,7 +457,7 @@ static void check_epoll_queue_lifetime(void) {
     CHECK_EQ(kernel_epoll_ctl(&reg, ep, GUEST_EVENT_DEL, pipe[0], interest), 0);
 
     CHECK_EQ(kernel_unix_pair(unix_view, KERNEL_UNIX_SEQPACKET, &credentials, pair), 0);
-    CHECK_EQ(kernel_unix_send(unix_view, pair[0], NULL, &data, 1, 1, &right, 1, &credentials, 1024, &wait), 1);
+    CHECK_EQ(kernel_unix_send(unix_view, pair[0], NULL, &data, 1, 1, &right, 1, &identity, 1024, &wait), 1);
     uint32_t watch = shared.events.records[id.index].watch_head;
     CHECK(watch != 0);
     CHECK_EQ(guest_fd_close(&table, ep), 0);
