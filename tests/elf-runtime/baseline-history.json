@@ -313,16 +313,24 @@
         "result": "PASS",
         "time": 1796433632.118432
       },
+      "desktop.checkpoint": {
+        "result": "PASS",
+        "time": 1796434339.542091
+      },
+      "desktop.checkpoint-rollback": {
+        "result": "PASS",
+        "time": 1796434339.542091
+      },
       "fd.pipe-signal": {
         "result": "PASS",
         "time": 1796433632.118432
       }
     },
     "last_pass": {
-      "time": 1796433632.118432,
-      "finished_at": "2026-12-05T01:20:32+00:00",
-      "commit": "f1415a26e50c678c81b777119706add50b4507e1",
-      "checks": 15
+      "time": 1796434339.542091,
+      "finished_at": "2026-12-05T01:32:19+00:00",
+      "commit": "-",
+      "checks": 2
     }
   },
   "macos-rosetta": {

@@ -100,3 +100,27 @@ Use the rebuilt Mesa driver and the Qt recovery plugin for unexpected renderer f
 python3 tests/gui/e2e/qt_quick_recovery.py VMIA.app work/qt-recovery-results --crash
 python3 tests/gui/e2e/qt_quick_recovery.py VMIA.app work/qt-recovery-results --crash --direct
 ```
+
+
+## eudev camera hotplug
+
+Build the Mac app with an Alpine ARM64 desktop rootfs containing `eudev` and `qt6-qtwayland`. Build the guest probe on Alpine ARM64 with `build-base`, `linux-headers`, `qt6-qtbase-dev` and `eudev-dev`.
+
+```sh
+g++ -std=c++17 -O2 tests/gui/e2e/udev_camera_qt.cpp -o camera-probe \
+  $(pkg-config --cflags --libs Qt6Widgets libudev)
+```
+
+On macOS, run `python3 tests/gui/e2e/udev_camera.py VMIA.app camera-probe work/udev-camera-results`. The probe uses libudev's `udev` channel and checks the `v4l_id` property and eudev database. The driver starts two instances from the same signed app, checks that attaching to one does not affect the other, and verifies distinct V4L2 frames before and after reattachment. The old file descriptor stays invalid and the original Qt app displays the replacement frame.
+
+### eudev camera cold restore
+
+Use the same guest probe with a bundle from the shared Darwin worker. The [runtime regression suite](../../elf-runtime/README.md#mac-桌面快照回归) runs the cold restore and publication rollback as separate cases. It checks the Cocoa window title and asks the guest's Qt event loop to activate the button. The direct driver can also exercise the Cocoa mouse path with `--native-input`, which needs Accessibility permission and an idle host pointer. Both modes need access to inspect window titles.
+
+```sh
+xcrun swiftc tests/gui/e2e/desktop.swift -o work/desktop-input
+python3 tests/gui/e2e/udev_camera_checkpoint.py VMIA.app camera-probe work/udev-checkpoint-results \
+  --desktop-tool work/desktop-input
+```
+
+The driver first verifies that a connected camera blocks capture. It detaches the camera and activates the Qt button. An occupied destination must preserve both the existing file and the running desktop. The button increments the same counter after rollback, and a retry saves once the path is available and waits for the original process tree to exit. The saved Qt application reconnects to Wayland, and the counter advances again while the camera is absent. Reattaching delivers a fresh event to the saved libudev subscription. The guest opens the replacement device and checks that the original descriptor still returns `ENODEV`. Both launches must use the signed bundle paths and leave the runtime cache empty.

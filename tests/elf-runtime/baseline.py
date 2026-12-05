@@ -51,6 +51,8 @@ CAPABILITIES = {
     'devices.audio-duplex': '桌面音频 · 播放与录音',
     'devices.audio-hotplug': '桌面音频 · 虚拟拔插',
     'snapshot.restore': '快照恢复',
+    'desktop.checkpoint': '桌面快照冷恢复 · 模拟摄像头',
+    'desktop.checkpoint-rollback': '桌面快照保存失败回滚',
     'isolation.host-boundary': '宿主隔离',
     'app.go-preempt': 'Go 抢占与 GC',
     'app.go-stress': '完整 Go 压测',

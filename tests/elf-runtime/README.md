@@ -137,6 +137,19 @@ python3 tests/elf-runtime/suite.py --backend desktop-runtime --case net.dns-cach
 
 用 `baseline.py --record` 导入报告。上述三份报告分别归入 `macos-arm64`、`linux-worker-aarch64` 和 `windows-crossover`。Windows 报告的 `windows_runner` 为 `CrossOver desktop`。
 
+## Mac 桌面快照回归
+
+在有图形登录会话的 Apple Silicon Mac 上，使用包含共享 Darwin worker、Qt Wayland 和 eudev 的签名 `VMIA.app`，以及 [在 Alpine ARM64 编译的 Qt 探针](../gui/e2e/README.md#eudev-camera-hotplug)。回归入口会编译 macOS 窗口检查工具，读取窗口标题需要给启动终端授予屏幕录制权限。
+
+```sh
+python3 tests/elf-runtime/suite.py --backend desktop-runtime \
+  --case desktop.checkpoint --case desktop.checkpoint-rollback \
+  --desktop-checkpoint-bundle "$vmia_app" --desktop-checkpoint-fixture "$camera_probe" \
+  --json work/regression-reports/macos-desktop-checkpoint.json
+```
+
+两项可独立运行，报告都归入 `macos-arm64`，使用上面的基线合并流程。用例用模拟 USB 摄像头和实际的 Cocoa 窗口检查 Wayland 恢复，通过客机 Qt 事件循环触发按钮并验证内存中的计数。每次启动都检查 worker 和 rootfs 使用签名包内路径，且本地运行时缓存为空。实物摄像头和宿主鼠标输入另测。
+
 ## Claude Code 交互启动基准
 
 `claude_startup.py` 为每次启动创建同等大小的空项目、独立配置和同尺寸 PTY。计时从启动进程开始，分别记首个输出、提示符和界面回显未提交的测试文字。测试凭据只指向回环端点。对照两份同版本的原版二进制，客机一侧用 macOS worker。
@@ -191,6 +204,8 @@ python3 tests/elf-runtime/suite.py --backend macos-runtime --rootfs "$rootfs" \
 | `loader.vdso` | 从 `AT_SYSINFO_EHDR` 定位 ELF，按 Linux 符号版本解析 vDSO，校验时钟、分辨率、非法 clock ID，以及与原始 syscall 的时间范围一致性。x86-64 额外检查 `__vdso_time` | macOS ARM64 worker、macOS Rosetta smoke、Windows x86-64 worker（含 CrossOver）和 Linux 原生对照 |
 | `net.tcp-http` | 在 IPv4 和 IPv6 回环上交换 HTTP，检查阻塞与非阻塞连接、拒绝连接、`SO_ERROR` 读取后清除、FD 标志、`epoll` 和双向半关闭 | macOS、CrossOver Windows 执行引擎和 Linux 原生对照 |
 | `net.dns-cache` | 同一实例的 UDP 和 TCP 查询只触发一次 DoH。不同实例独立查询，TTL 到期重查，`SERVFAIL` 不入缓存。断代理后未命中返回 `SERVFAIL` | macOS ARM64、Linux ARM64 worker（容器）、Windows x64 · CrossOver，均通过 |
+| `desktop.checkpoint` | 拔下模拟摄像头后保存 core 快照，原进程树完全退出。冷恢复后原 Qt 应用重连 Wayland，Cocoa 窗口可见，内存计数接续。重插后原 libudev 订阅收到事件，新 V4L2 设备出帧，旧 FD 仍返回 `ENODEV` | macOS ARM64 ✅ |
+| `desktop.checkpoint-rollback` | 模拟摄像头拔下后，故意占用快照目标。保存失败保留目标文件和原桌面，eudevd 恢复，Qt 内存计数继续递增，释放目标后重试保存成功 | macOS ARM64 ✅ |
 | `node.http-aarch64`、`node.http-x86-64` | 原版 Alpine Node 监听回环地址的临时端口，使用自身 HTTP 客户端校验状态码、头和正文 `42`，再关闭服务器并以状态 0 退出 | ARM64 macOS 与 Linux，x86-64 CrossOver Windows 执行引擎 |
 | `python.eval`、`python.script`、`python.stdlib` | 原版 Alpine CPython 求值、按文件路径执行、从 stdin 执行并检查标准库、原生扩展和线程 | macOS、CrossOver Windows 执行引擎和 Linux 对照 |
 | `cli.rg` | 两线程递归搜索、glob、行号、PCRE2 与文件映射、无匹配退出码 | macOS、CrossOver Windows 执行引擎和 Linux 对照 |
