@@ -216,10 +216,12 @@ static int same_name(const KernelUnixName *a, const KernelUnixName *b) {
     return a->length == b->length && !memcmp(a->bytes, b->bytes, a->length);
 }
 
-static KernelUnixEndpoint *find_name(Op *op, const KernelUnixName *name) {
+static KernelUnixEndpoint *find_name(Op *op, const KernelUnixName *name, unsigned type) {
     for (uint32_t index = op->area->names[name_hash(name)]; index;) {
         KernelUnixEndpoint *endpoint = &op->area->endpoints[index - 1];
-        if (same_name(&endpoint->name, name)) return endpoint;
+        // Abstract names are scoped by socket type. A pathname identifies a filesystem inode.
+        if (same_name(&endpoint->name, name) &&
+            (name->kind != KERNEL_UNIX_NAME_ABSTRACT || endpoint->type == type)) return endpoint;
         index = endpoint->name_next;
     }
     return NULL;
@@ -254,7 +256,7 @@ static int autobind(Op *op, KernelUnixEndpoint *endpoint) {
         KernelUnixName name = {.kind = KERNEL_UNIX_NAME_ABSTRACT, .length = 6};
         static const char digits[] = "0123456789abcdef";
         for (int digit = 0; digit < 5; ++digit) name.bytes[5 - digit] = digits[(number >> (4 * digit)) & 15];
-        if (!find_name(op, &name)) {
+        if (!find_name(op, &name, endpoint->type)) {
             enter_name(op, endpoint, &name);
             return 0;
         }
@@ -502,8 +504,12 @@ static size_t copy_out(Op *op, KernelUnixMessage *message, size_t skip, const Ke
     return done;
 }
 
-static int same_credentials(const KernelUnixCredentials *a, const KernelUnixCredentials *b) {
-    return a->pid == b->pid && a->uid == b->uid && a->gid == b->gid;
+static const KernelUnixCredentials missing_message_credentials = {0, 65534, 65534};
+
+static int same_message_credentials(const KernelUnixMessage *message, const KernelUnixCredentials *credentials) {
+    if (!credentials) return !message->has_credentials;
+    return message->has_credentials && message->credentials.pid == credentials->pid &&
+           message->credentials.uid == credentials->uid && message->credentials.gid == credentials->gid;
 }
 
 // ---- Releasing ----------------------------------------------------------------------------------
@@ -770,7 +776,7 @@ int kernel_unix_bind(KernelUnix *view, uint32_t ref, const KernelUnixName *name)
     int error = !endpoint ? -LINUX_EBADF : endpoint->name.kind != KERNEL_UNIX_NAME_NONE ? -LINUX_EINVAL : 0;
     if (!error) {
         if (name->kind == KERNEL_UNIX_NAME_NONE) error = autobind(&op, endpoint);
-        else if (find_name(&op, name)) error = -LINUX_EADDRINUSE;
+        else if (find_name(&op, name, endpoint->type)) error = -LINUX_EADDRINUSE;
         else enter_name(&op, endpoint, name);
     }
     end(&op);
@@ -813,7 +819,7 @@ int kernel_unix_connect(KernelUnix *view, uint32_t ref, const KernelUnixName *na
         } else error = -LINUX_EINVAL;
     } else if (self->type != KERNEL_UNIX_DGRAM && self->state == UNIX_CONNECTED) error = -LINUX_EISCONN;
     else if (self->state == UNIX_LISTENING) error = -LINUX_EINVAL;
-    else if (!(other = find_name(&op, name)) || other->state == UNIX_CLOSED) error = -LINUX_ECONNREFUSED;
+    else if (!(other = find_name(&op, name, self->type)) || other->state == UNIX_CLOSED) error = -LINUX_ECONNREFUSED;
     else if (other->type != self->type) error = -LINUX_EPROTOTYPE;
     if (!error && name && self->passcred) error = autobind(&op, self);
     if (!error && name && self->type == KERNEL_UNIX_DGRAM) {
@@ -930,9 +936,8 @@ int kernel_unix_peer_credentials(KernelUnix *view, uint32_t ref, KernelUnixCrede
     KernelUnixEndpoint *self = live(&op, ref);
     int error = self ? 0 : -LINUX_EBADF;
     if (self) {
-        // Linux answers with "nobody" for a socket that has none (unconnected, or a datagram
-        // socket that connect(2) connected).
-        *out = self->peercred ? self->peer_credentials : (KernelUnixCredentials){0, 65534, 65534};
+        // SO_PEERCRED has an unset identity until a listen, connection, or socketpair captures it.
+        *out = self->peercred ? self->peer_credentials : (KernelUnixCredentials){.uid = UINT32_MAX, .gid = UINT32_MAX};
     }
     end(&op);
     return error;
@@ -1000,7 +1005,7 @@ int kernel_unix_get_option(KernelUnix *view, uint32_t ref, unsigned option, int6
         case KERNEL_UNIX_OPTION_OUTQ: *value = self->sent; break;
         case KERNEL_UNIX_OPTION_INQ:
             if (self->state == UNIX_LISTENING) error = -LINUX_EINVAL;
-            else if (self->type == KERNEL_UNIX_STREAM) *value = self->queue_bytes;
+            else if (self->type != KERNEL_UNIX_DGRAM) *value = self->queue_bytes;
             else *value = self->head ? op.area->messages[self->head - 1].length : 0;
             break;
         default: error = -LINUX_ENOPROTOOPT;
@@ -1041,12 +1046,12 @@ int kernel_unix_set_option(KernelUnix *view, uint32_t ref, unsigned option, int6
 
 // Puts the rights on `message`, charged to their sender's user. 0, or an error with nothing taken.
 static int attach_rights(Op *op, KernelUnixMessage *message, const KernelUnixRight *rights, unsigned count,
-                         const KernelUnixCredentials *credentials, unsigned limit) {
+                         uint32_t sender_uid, unsigned limit) {
     if (!count) return 0;
     KernelUnixArea *area = op->area;
-    KernelUnixUser *user = user_of(area, credentials->uid, 1);
+    KernelUnixUser *user = user_of(area, sender_uid, 1);
     if (!user) return -LINUX_ETOOMANYREFS;
-    if (credentials->uid && user->inflight + count > limit) return -LINUX_ETOOMANYREFS;
+    if (sender_uid && user->inflight + count > limit) return -LINUX_ETOOMANYREFS;
     for (unsigned index = 0; index < count; ++index) {
         if (rights[index].kind == KERNEL_UNIX_RIGHT_ENDPOINT && !live(op, rights[index].endpoint)) return -LINUX_EBADF;
     }
@@ -1071,7 +1076,7 @@ static int attach_rights(Op *op, KernelUnixMessage *message, const KernelUnixRig
             }
             return error;
         }
-        area->rights[record - 1] = (KernelUnixRightRecord){.uid = credentials->uid, .right = rights[index]};
+        area->rights[record - 1] = (KernelUnixRightRecord){.uid = sender_uid, .right = rights[index]};
         *link = record;
         link = &area->rights[record - 1].next;
     }
@@ -1092,8 +1097,11 @@ static KernelUnixMessage *new_message(Op *op, KernelUnixEndpoint *sender, const 
     uint32_t index = take(&area->free_message, &area->messages_used, KERNEL_UNIX_MESSAGES, message_next, area);
     if (!index) return NULL;
     KernelUnixMessage *message = &area->messages[index - 1];
-    *message = (KernelUnixMessage){.sender = ref_of(op, sender), .charge = UNIX_MESSAGE_CHARGE,
-                                   .credentials = *credentials};
+    *message = (KernelUnixMessage){.sender = ref_of(op, sender), .charge = UNIX_MESSAGE_CHARGE};
+    if (credentials) {
+        message->credentials = *credentials;
+        message->has_credentials = 1;
+    }
     sender->sent += UNIX_MESSAGE_CHARGE;
     ++sender->charged;
     *index_out = index;
@@ -1121,7 +1129,7 @@ static int datagram_target(Op *op, KernelUnixEndpoint *self, const KernelUnixNam
         other = live(op, self->peer);
         if (!other || other->peer != ref_of(op, self) || (other->shutdown & KERNEL_UNIX_SHUT_RD)) return -LINUX_EPIPE;
     } else if (to) {
-        other = find_name(op, to);
+        other = find_name(op, to, self->type);
         if (!other || other->state == UNIX_CLOSED) return -LINUX_ECONNREFUSED;
         if (other->type != self->type) return -LINUX_EPROTOTYPE;
     } else {
@@ -1171,10 +1179,18 @@ static void detach_rights(Op *op, KernelUnixMessage *message) {
     message->right_count = 0;
 }
 
+static const KernelUnixCredentials *capture_credentials(const KernelUnixEndpoint *sender,
+                                                        const KernelUnixEndpoint *receiver,
+                                                        const KernelUnixSendIdentity *identity) {
+    if (identity->claimed) return identity->claimed;
+    // Before accept the peer has a queue but no socket description on which to enable SO_PASSCRED.
+    return sender->passcred || receiver->passcred || receiver->state == UNIX_EMBRYO ? &identity->sender : NULL;
+}
+
 // A stream's send: as much of `total` as the sender's buffer has room for.
 static int64_t stream_send(Op *op, KernelUnixEndpoint *self, const KernelUnixName *to, const KernelUnixIovec *vectors,
                            size_t count, size_t total, const KernelUnixRight *rights, unsigned right_count,
-                           const KernelUnixCredentials *credentials, unsigned limit) {
+                           const KernelUnixSendIdentity *identity, unsigned limit) {
     uint32_t ref = ref_of(op, self);
     KernelUnixEndpoint *peer = live(op, self->peer);
     if (to) return self->state == UNIX_CONNECTED ? -LINUX_EISCONN : -LINUX_EOPNOTSUPP;
@@ -1186,12 +1202,13 @@ static int64_t stream_send(Op *op, KernelUnixEndpoint *self, const KernelUnixNam
     size_t room = self->sndbuf - self->sent;
     size_t size = total < room ? total : room;
     Cursor cursor = {0, 0};
+    const KernelUnixCredentials *credentials = capture_credentials(self, peer, identity);
     // A send without files continues the receiver's last message when that is the caller's, has
     // the same credentials and no files: a stream reader merges such messages anyway.
     uint32_t index = peer->tail;
     KernelUnixMessage *message = index ? &op->area->messages[index - 1] : NULL;
     if (message && !right_count && message->sender == ref && !message->rights &&
-        same_credentials(&message->credentials, credentials)) {
+        same_message_credentials(message, credentials)) {
         size_t done = append(op, self, message, vectors, count, &cursor, size);
         if (!done) return -LINUX_ENOBUFS;
         peer->queue_bytes += (uint32_t)done;
@@ -1199,7 +1216,7 @@ static int64_t stream_send(Op *op, KernelUnixEndpoint *self, const KernelUnixNam
         return (int64_t)done;
     }
     if (!(message = new_message(op, self, credentials, &index))) return -LINUX_ENOBUFS;
-    int error = attach_rights(op, message, rights, right_count, credentials, limit);
+    int error = attach_rights(op, message, rights, right_count, identity->sender.uid, limit);
     size_t done = error ? 0 : append(op, self, message, vectors, count, &cursor, size);
     if (!done) {
         detach_rights(op, message);
@@ -1213,7 +1230,7 @@ static int64_t stream_send(Op *op, KernelUnixEndpoint *self, const KernelUnixNam
 // A datagram's or seqpacket's send: all of it, or nothing.
 static int64_t datagram_send(Op *op, KernelUnixEndpoint *self, const KernelUnixName *to,
                              const KernelUnixIovec *vectors, size_t count, size_t total, const KernelUnixRight *rights,
-                             unsigned right_count, const KernelUnixCredentials *credentials, unsigned limit,
+                             unsigned right_count, const KernelUnixSendIdentity *identity, unsigned limit,
                              uint32_t *wait) {
     KernelUnixEndpoint *other = NULL;
     if (self->type == KERNEL_UNIX_SEQPACKET) to = NULL;
@@ -1223,9 +1240,9 @@ static int64_t datagram_send(Op *op, KernelUnixEndpoint *self, const KernelUnixN
     if (self->sent >= self->sndbuf) return -LINUX_EAGAIN; // *wait is the sender
     if (self->passcred && (error = autobind(op, self))) return error;
     uint32_t index;
-    KernelUnixMessage *message = new_message(op, self, credentials, &index);
+    KernelUnixMessage *message = new_message(op, self, capture_credentials(self, other, identity), &index);
     if (!message) return -LINUX_ENOBUFS;
-    error = attach_rights(op, message, rights, right_count, credentials, limit);
+    error = attach_rights(op, message, rights, right_count, identity->sender.uid, limit);
     Cursor cursor = {0, 0};
     if (!error && append(op, self, message, vectors, count, &cursor, total) < total) error = -LINUX_ENOBUFS;
     if (error) {
@@ -1239,7 +1256,7 @@ static int64_t datagram_send(Op *op, KernelUnixEndpoint *self, const KernelUnixN
 
 int64_t kernel_unix_send(KernelUnix *view, uint32_t ref, const KernelUnixName *to, const KernelUnixIovec *vectors,
                          size_t count, size_t total, const KernelUnixRight *rights, unsigned right_count,
-                         const KernelUnixCredentials *credentials, unsigned limit, uint32_t *wait) {
+                         const KernelUnixSendIdentity *identity, unsigned limit, uint32_t *wait) {
     if (right_count > KERNEL_UNIX_SCM_MAX) return -LINUX_EINVAL;
     if (total > INT32_MAX) total = INT32_MAX;
     Op op;
@@ -1248,9 +1265,9 @@ int64_t kernel_unix_send(KernelUnix *view, uint32_t ref, const KernelUnixName *t
     *wait = ref;
     int64_t result = !self                                 ? -LINUX_EBADF
                      : self->type == KERNEL_UNIX_STREAM ? stream_send(&op, self, to, vectors, count, total, rights,
-                                                                      right_count, credentials, limit)
+                                                                      right_count, identity, limit)
                                                         : datagram_send(&op, self, to, vectors, count, total, rights,
-                                                                        right_count, credentials, limit, wait);
+                                                                        right_count, identity, limit, wait);
     end(&op);
     return result;
 }
@@ -1314,9 +1331,16 @@ static void unlink_head(Op *op, KernelUnixEndpoint *self) {
     free_message(op, index);
 }
 
+static void describe_received(KernelUnixArea *area, const KernelUnixMessage *message, KernelUnixReceived *out) {
+    out->has_credentials = message->has_credentials;
+    out->credentials = message->has_credentials ? message->credentials : missing_message_credentials;
+    const KernelUnixEndpoint *sender = lookup(area, message->sender);
+    if (sender) out->from = sender->name;
+}
+
 int64_t kernel_unix_receive(KernelUnix *view, uint32_t ref, const KernelUnixIovec *vectors, size_t count,
                             size_t total, unsigned flags, KernelUnixRight *rights, unsigned capacity,
-                            KernelUnixReceived *out) {
+                            const KernelUnixReceived *previous, KernelUnixReceived *out) {
     memset(out, 0, sizeof(*out));
     int peek = (flags & KERNEL_UNIX_MSG_PEEK) != 0;
     if (total > INT32_MAX) total = INT32_MAX;
@@ -1340,19 +1364,25 @@ int64_t kernel_unix_receive(KernelUnix *view, uint32_t ref, const KernelUnixIove
         size_t done = 0;
         uint32_t index = self->head;
         size_t skip = 0;
-        int first = 1;
-        while (index && done < total) {
+        const KernelUnixReceived *first = previous;
+        // The head's ancillary data is observable even if no payload bytes fit.
+        do {
             KernelUnixMessage *message = &area->messages[index - 1];
-            if (first) {
-                out->credentials = message->credentials;
-                KernelUnixEndpoint *sender = lookup(area, message->sender);
-                if (sender) out->from = sender->name;
-            } else if (!same_credentials(&out->credentials, &message->credentials)) break;
-            first = 0;
+            if (!first) {
+                describe_received(area, message, out);
+                first = out;
+            } else if (self->passcred &&
+                       !same_message_credentials(message, first->has_credentials ? &first->credentials : NULL)) {
+                out->stream_boundary = 1;
+                break;
+            }
             size_t piece = copy_out(&op, message, skip, vectors, count, &cursor, total - done, !peek);
             done += piece;
             int had_rights = message->rights != 0;
-            if (had_rights) take_rights(&op, message, peek, rights, capacity, out);
+            if (had_rights) {
+                take_rights(&op, message, peek, rights, capacity, out);
+                out->stream_boundary = 1;
+            }
             uint32_t next = message->next;
             if (peek) {
                 if (had_rights) break;
@@ -1366,16 +1396,14 @@ int64_t kernel_unix_receive(KernelUnix *view, uint32_t ref, const KernelUnixIove
             unlink_head(&op, self);
             index = self->head;
             if (had_rights) break;
-        }
+        } while (index && done < total);
         result = (int64_t)done;
     } else {
         uint32_t index = self->head;
         KernelUnixMessage *message = &area->messages[index - 1];
         Cursor cursor = {0, 0};
-        out->credentials = message->credentials;
+        describe_received(area, message, out);
         out->length = message->length;
-        KernelUnixEndpoint *sender = lookup(area, message->sender);
-        if (sender) out->from = sender->name;
         size_t done = copy_out(&op, message, 0, vectors, count, &cursor, total, 0);
         if (done < message->length) out->flags |= KERNEL_UNIX_MSG_TRUNC;
         if (message->rights) take_rights(&op, message, peek, rights, capacity, out);

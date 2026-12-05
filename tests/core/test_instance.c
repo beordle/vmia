@@ -87,7 +87,8 @@ static void check_unix_lock_released_with_unread_right(void) {
 
     KernelUnixRight right = {.kind = KERNEL_UNIX_RIGHT_ENDPOINT, .endpoint = target};
     KernelUnixIovec data = {"r", 1};
-    CHECK_EQ(kernel_unix_send(unix_view, queue[0], NULL, &data, 1, 1, &right, 1, &credentials, 1024, &wait), 1);
+    const KernelUnixSendIdentity identity = {.sender = credentials};
+    CHECK_EQ(kernel_unix_send(unix_view, queue[0], NULL, &data, 1, 1, &right, 1, &identity, 1024, &wait), 1);
     kernel_unix_drop(unix_view, target, 1);
     CHECK(kernel_unix_description_live(unix_view, description));
     CHECK_EQ(atomic_load(&local.instance.file_locks->used), 2);
