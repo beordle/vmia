@@ -623,9 +623,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         result.value = fn_sysinfo(engine.memory, call.args[0]);
         break;
     case 220: {
-        int is_fork_like = (call.args[0] == 17 && !call.args[1]) ||
-                           (call.args[0] == 0x4111 || call.args[0] == 0x4011); // musl posix_spawn vfork-clone
-        if (is_fork_like) {
+        if (darwin_guest_fork_like(call.args[0], call.args[1])) {
             result = linux_aarch64_syscall(task, &darwin_guest_host, &call);
             if (result.value == 0) {
                 // Child process after fork(): macOS does not preserve MAP_JIT across fork(),
@@ -637,14 +635,19 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
                 engine.threads = 1;
                 engine.next_tid = (unsigned)getpid();
                 state->thread.tid = (int32_t)engine.next_tid;
-                state->clear_tid = 0;
+                uint64_t child_tid = call.args[4];
+                state->clear_tid = (call.args[0] & KERNEL_CLONE_CHILD_CLEARTID) ? child_tid : 0;
+                if ((call.args[0] & KERNEL_CLONE_CHILD_SETTID) && writable_tid(engine.memory, child_tid))
+                    publish_tid(engine.memory, child_tid, state->thread.tid);
                 state->robust_list_head = 0;
                 if (call.args[1]) regs.sp = call.args[1];
                 stack_t alt = {.ss_sp = state->signal_stack, .ss_size = FN_SIGNAL_STACK_SIZE};
                 sigaltstack(&alt, NULL);
             }
-        } else {
+        } else if (call.args[0] & KERNEL_CLONE_THREAD) {
             result.value = fn_clone_thread(state, next_pc, call.args);
+        } else {
+            result = linux_aarch64_syscall(task, &darwin_guest_host, &call);
         }
         break;
     }

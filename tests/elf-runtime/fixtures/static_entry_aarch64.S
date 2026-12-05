@@ -82,6 +82,32 @@ _start:
     svc #0
     cbnz x0, bad_syscall
 
+    // glibc implements fork with SIGCHLD and both child TID flags.
+    sub sp, sp, #16
+    str wzr, [sp]
+    mov x0, #17
+    movk x0, #0x120, lsl #16  // CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID
+    mov x1, #0
+    mov x2, #0
+    mov x3, #0
+    mov x4, sp
+    mov x8, #220  // clone
+    svc #0
+    tbnz x0, #63, bad_syscall
+    cbz x0, fork_child
+    mov x19, x0
+    add x1, sp, #4
+    mov x2, #0
+    mov x3, #0
+    mov x8, #260  // wait4
+    svc #0
+    cmp x0, x19
+    b.ne bad_syscall
+    ldp w1, w2, [sp]
+    orr w1, w1, w2  // The TID store is private to the child and its exit status must be zero.
+    cbnz w1, bad_syscall
+    add sp, sp, #16
+
     mov x0, #1
     adr x1, message
     mov x2, #message_size
@@ -91,6 +117,15 @@ _start:
     cmp x0, x2
     b.ne bad_write
     mov x0, #23
+    b exit
+
+fork_child:
+    mov x8, #178  // gettid
+    svc #0
+    ldr w1, [sp]
+    cmp w1, w0
+    b.ne bad_syscall
+    mov x0, #0
     b exit
 
 bad_arguments:

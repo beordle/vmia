@@ -76,6 +76,8 @@ void darwin_guest_kick(DarwinGuestThread *thread);
 void darwin_guest_image(uint64_t base, size_t size, uint64_t brk);
 void darwin_guest_on_exec(void);
 void darwin_guest_on_exit(int status);
+// Whether clone can use the host fork path, including musl's posix_spawn forms.
+int darwin_guest_fork_like(uint64_t flags, uint64_t stack);
 // A signal's number on the other system, or 0 where it has none.
 int darwin_linux_to_darwin_sig(int lsig);
 int darwin_darwin_to_linux_sig(int dsig);
