@@ -42,12 +42,17 @@ sh runtime/macos/build_cli.sh ./vmia
 
 The CLI gives each run a writable copy of the rootfs. With `elfrun run`, use `--rootfs ROOT /path/in/guest` for a read-only root or `--rootfs-rw ROOT /path/in/guest` for a writable one. The x86-64 worker runs trusted guests with the invoking user's permissions. A process that switches to 32-bit x86 compatibility mode exits with a diagnostic.
 
-On macOS, `--gui` connects a foreground AMD64 guest to the same Cocoa Wayland compositor as an ARM64 guest. An image with Xwayland can also run X11 applications, including Wine's 64-bit Minesweeper.
+On macOS, `--gui` connects a foreground AMD64 guest to the same Cocoa Wayland compositor as an ARM64 guest. With the Wine Wayland driver in `alpine-x64`, Wine's windows carry their own titles, dimensions, and Win32 decorations. Mount a persistent home directory to keep the Wine registry and prefix between runs.
 
 ```sh
-./vmia run --platform linux/amd64 --gui /path/to/alpine-x64-with-xwayland \
+wine_home=$(mktemp -d)
+./vmia run --platform linux/amd64 -v "$wine_home:/root:rw" alpine-x64 \
+  wine64 reg add 'HKCU\Software\Wine\Drivers' /v Graphics /d wayland /f
+VMIA_NO_XWAYLAND=1 ./vmia run --platform linux/amd64 --gui -v "$wine_home:/root:rw" alpine-x64 \
   wine64 /usr/lib/wine/x86_64-windows/winemine.exe
 ```
+
+Images with Xwayland can also run X11 applications. The Xwayland desktop has a single Cocoa window.
 
 Run the native smoke test with `sh tests/elf-runtime/rosetta_smoke.sh`. It checks that thread-directed real-time signals reach running code and interrupt a futex wait, including delivery to a specific thread in a forked worker. Set `ELFRUN_ELF_LD` to the path of an ELF-capable LLD if `ld.lld` is outside `PATH`. Pass an x86-64 static PIE build of `tests/elf-runtime/fixtures/rosetta_libc.c` as an argument to also test libc startup, file-backed mmap and the read-only root.
 

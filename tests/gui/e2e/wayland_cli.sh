@@ -15,6 +15,12 @@ esac
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 out=$(mktemp -d)
 trap 'rm -r -- "$out"' EXIT
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror "$here/../wayland_cli_windows.c" \
+    -pthread -lm -o "$out/wayland-cli-windows"
+"$out/wayland-cli-windows"
+xcrun clang -std=c11 -Wall -Wextra -Werror -fobjc-arc "$here/../cocoa_cli_pixels.m" \
+    -framework Cocoa -framework QuartzCore -framework IOSurface -o "$out/cocoa-cli-pixels"
+"$out/cocoa-cli-pixels"
 "${ZIG:-zig}" cc -target "$target" -fPIE -static -pie "-Wl,-z,max-page-size=$page_size" -Wall -Wextra -Werror \
     "$here/wayland_checkpoint.c" -o "$out/wayland-roundtrip"
 VMIA_NO_XWAYLAND=1 "$1" run --platform "$2" --gui -v "$out:/root:ro" "$3" \
