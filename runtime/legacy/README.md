@@ -58,6 +58,8 @@ The Apple Silicon `elfrun checkpoint SNAPSHOT -- ELF [ARG...]` and `elfrun resto
 
 `tests/legacy/elf-runtime/macos_checkpoint.py` verifies this path with `fixtures/checkpoint_macos.S` built as a static PIE with 16 KiB ELF segment alignment. The Wayland session and GPU lifecycle have their own state and currently run independently of this standalone checkpoint entry.
 
+New snapshots align the private page payload for file-backed demand paging through `runtime/core/mm`. The standalone shadow worker uses its existing fault handler to publish data pages and retry the original instruction. The reader also accepts the previous eager snapshot format.
+
 ## VMIA perf
 
 `vmia perf -o TRACE.jsonl {shell|run|exec} ...` creates a new JSON Lines file for a foreground ARM64 workload on macOS. For `perf exec`, use an instance started by a VMIA build with perf support. Each worker identifies its Linux TID and macOS thread ID. The collector samples host thread state and cumulative user and system CPU time at 10 ms intervals, along with process-wide fault, page-in and context-switch counts. In GUI sessions the resize serial links configure, ACK, buffer commit, IOSurface copy and Cocoa layer submission.

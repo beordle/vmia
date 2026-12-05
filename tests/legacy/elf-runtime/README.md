@@ -79,6 +79,8 @@ python3 tests/legacy/elf-runtime/linux_session_checkpoint.py "$LINUX_TEMPLATE" -
 
 按需和全量恢复都覆盖上述断言。测试还让 futex 的原始截止时间在旧 worker 退出后到期，并验证新 worker 继续处理超时结果。测试用占用目标路径和不支持的 FD 验证保存失败后原会话能回到原等待并继续，再破坏第二个 worker 的记录和私有页偏移，验证恢复失败发生在统一放行之前。当前支持内部管道的单缓冲区 `read` 和 futex 的 `WAIT`、`WAIT_BITSET`、`WAKE`、`WAKE_BITSET`。其他阻塞调用需要在冻结期限内返回。
 
+`vmia restore --session --pager=portable SNAPSHOT` 用现有文件快照验证 `runtime/core/mm` 的页状态和 worker 异常续跑。夹具从 `/proc` 核对两个私有页在恢复放行后仍不可访问，再让同一进程的两个线程并发更新冷页，并用 `MAP_FIXED` 替换另一页。该模式将 SIGSEGV 留给 worker，安装自定义 SIGSEGV 处理器的应用可以使用默认的本地恢复入口。
+
 性能测试在同一夹具的父子进程分别初始化一个大堆。恢复命令一启动就从 stdin 发请求，父子进程各读取少量分散的堆页，回包包含输入字节和两份堆内容的校验和。冷缓存每轮先用 `posix_fadvise` 驱逐快照缓存，并用 `mincore` 确认起始驻留页为零。收到回包后，分别采集快照文件缓存页和两份堆的页表驻留量。文件缓存页包含 Linux 预读。热缓存用例开始时整个快照都在 Linux 文件缓存中。
 
 ```sh
