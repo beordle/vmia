@@ -33,6 +33,7 @@ CAPABILITIES = {
     'signal.cross-process-thread': '跨进程线程信号',
     'wine.cmd': 'Wine cmd.exe 冷启动',
     'wine.eventlog': 'Wine EventLog 冷启动',
+    'wine.defaultinstall': 'Wine DefaultInstall 冷启动分段',
     'core.fd-table': '文件描述符表',
     'fs.directory-cookies': '目录读取与位置恢复',
     'fd.epoll-eventfd': 'eventfd 与 epoll',

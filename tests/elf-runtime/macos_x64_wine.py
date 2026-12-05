@@ -100,16 +100,47 @@ def check_eventlog_start(errors):
     print(f'Wine EventLog startup responded in {float(reply[1]) - float(start[1]):.3f}s', flush=True)
 
 
+def check_defaultinstall(errors):
+    start = re.search(r'^([\d.]+):([0-9a-f]+):trace:setupapi:InstallHinfSectionW .*'
+                      r'cmdline L"DefaultInstall 128 ', errors, re.M)
+    if not start:
+        raise AssertionError('cold boot did not enter Wine DefaultInstall')
+    trace = re.compile(rf'^([\d.]+):{start[2]}:trace:setupapi:(.*)$', re.M)
+    dlls = []
+    register_dlls = None
+    for match in trace.finditer(errors, start.end()):
+        stamp, line = match.groups()
+        if register_dlls is None:
+            if line.startswith('install_fake_dll '):
+                dlls.append(float(stamp))
+            elif (line.startswith('SetupFindNextMatchLineW ')
+                  and 'L"DefaultInstall.ntamd64",L"RegisterDlls"): returning ' in line):
+                register_dlls = float(stamp)
+        elif line.startswith('do_register_dll calling DllRegisterServer ') and line.endswith('\\cryptdlg.dll"'):
+            cryptdlg = float(stamp)
+            break
+    else:
+        raise AssertionError('DefaultInstall did not reach cryptdlg.dll registration')
+    entry = float(start[1])
+    if len(dlls) < 2 or not entry <= dlls[0] <= dlls[-1] <= register_dlls <= cryptdlg:
+        raise AssertionError('DefaultInstall did not generate DLLs before RegisterDlls in order')
+    print(f'Wine DefaultInstall through cryptdlg.dll in {cryptdlg - entry:.3f}s '
+          f'(INF to first DLL {dlls[0] - entry:.3f}s, {len(dlls)} DLLs in {dlls[-1] - dlls[0]:.3f}s, '
+          f'last DLL to RegisterDlls {register_dlls - dlls[-1]:.3f}s, '
+          f'RegisterDlls to cryptdlg.dll {cryptdlg - register_dlls:.3f}s)', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('elfrun', type=Path, help='VMIA universal Mach-O from build_rosetta_macos.sh')
     parser.add_argument('rootfs', type=Path, help='Alpine x86-64 rootfs with Wine installed')
-    parser.add_argument('--check', choices=('elf', 'proc', 'exec', 'hosts', 'wine', 'cmd', 'eventlog', 'all'),
+    parser.add_argument('--check', choices=('elf', 'proc', 'exec', 'hosts', 'wine', 'cmd', 'eventlog', 'install', 'all'),
                         default='all')
     parser.add_argument('--vmia', type=Path, help='Run the Wine cold-start check through this VMIA CLI')
     args = parser.parse_args()
     rootfs = args.rootfs.resolve(strict=True)
-    if args.check in ('cmd', 'eventlog', 'all'):
+    cold_boot = args.check in ('cmd', 'eventlog', 'install', 'all')
+    if cold_boot:
         check_cmd_architecture(rootfs)
     runner = str(args.elfrun.resolve(strict=True))
     command = [runner, 'run', '--rootfs', str(rootfs)]
@@ -160,8 +191,12 @@ def main():
         if not version.startswith('wine-'):
             raise AssertionError(f'unexpected Wine version {version!r}')
         print(f'Rosetta 2 loaded Alpine Wine ({version})', flush=True)
-    if args.check in ('cmd', 'eventlog', 'all'):
-        check_eventlog = args.check != 'cmd'
+    if cold_boot:
+        check_eventlog = args.check in ('eventlog', 'all')
+        wine_debug, check_stderr = {
+            'eventlog': ('+timestamp,+service', check_eventlog_start),
+            'install': ('+timestamp,+setupapi', check_defaultinstall),
+        }.get('eventlog' if check_eventlog else args.check, (None, None))
         with ExitStack() as cleanup:
             if args.vmia:
                 home = rootfs / 'root'
@@ -170,8 +205,8 @@ def main():
                     raise AssertionError('use a clean Alpine image with an uninitialized /root/.wine')
                 cli = str(args.vmia.resolve(strict=True))
                 writable_command = [cli, 'run', '--platform', 'linux/amd64']
-                if check_eventlog:
-                    writable_command += ['-e', 'WINEDEBUG=+timestamp,+service']
+                if wine_debug:
+                    writable_command += ['-e', f'WINEDEBUG={wine_debug}']
                 writable_command.append(str(rootfs))
                 wine_environment = {**os.environ, 'VMIA_ROSETTA_WORKER': runner,
                                     'VMIA_REPO': str(Path(__file__).resolve().parents[2])}
@@ -185,15 +220,15 @@ def main():
                 prefix = '/' + (prefix_parent / 'prefix').relative_to(image).as_posix()
                 writable_command = [runner, 'run', '--rootfs-rw', str(image)]
                 wine_environment = {**environment, 'WINEPREFIX': prefix}
-                if check_eventlog:
-                    wine_environment['WINEDEBUG'] = '+timestamp,+service'
+                if wine_debug:
+                    wine_environment['WINEDEBUG'] = wine_debug
                 wine = '/usr/bin/wine64'
             arguments = (wine, 'cmd.exe', '/c', 'ver')
             if check_eventlog:
                 arguments = ('/bin/sh', '-ec', '"$1" cmd.exe /c ver; "$1" sc.exe query EventLog', 'sh', wine)
             start = time.monotonic()
             output = run_guest(writable_command, wine_environment, *arguments, timeout=150,
-                               cli=bool(args.vmia), check_stderr=check_eventlog_start if check_eventlog else None,
+                               cli=bool(args.vmia), check_stderr=check_stderr,
                                forbidden_stderr=('boot event wait timed out',
                                                  'receiving command result timed out'))
             elapsed = time.monotonic() - start
