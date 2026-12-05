@@ -140,6 +140,18 @@ COMMON = {
                                 stdout=b'Socket identity survives accept, dup and fork and reports the guest ABI\n'),
     'net.socket-linger': Case(FIXTURES / 'socket_linger.c', network=True, freestanding=False,
                               stdout=b'Socket linger preserves Linux options and acts on the final TCP close\n'),
+    'net.tcp-queued-bytes': Case(FIXTURES / 'tcp_queued_bytes.c', network=True, freestanding=False,
+                                 stdout=b'TCP FIONREAD observes the shared receive queue without consuming it\n'),
+    'net.tcp-reset-error': Case(FIXTURES / 'tcp_reset_error.c', network=True, freestanding=False,
+                                stdout=b'TCP reset errors are consumed once and preserve EOF after FIN\n'),
+    'net.tcp-reset-buffered': Case(FIXTURES / 'tcp_reset_error.c', ('buffered',), network=True, freestanding=False,
+                                   stdout=b'TCP reset preserves queued bytes and notifies an epoll holder with no socket FD\n'),
+    'net.tcp-inq': Case(FIXTURES / 'tcp_inq.c', network=True, freestanding=False,
+                         stdout=b'TCP_INQ reports queue bytes, preserves peek and distinguishes FIN from reset\n'),
+    'net.tcp-timestamp': Case(FIXTURES / 'tcp_timestamp.c', network=True, freestanding=False,
+                              stdout=b'TCP receive timestamps describe packet arrival and precede TCP_INQ\n'),
+    'net.udp-timestamp': Case(FIXTURES / 'udp_timestamp.c', network=True, freestanding=False,
+                              stdout=b'UDP arrival timestamps survive peek and fork and keep the ioctl history\n'),
     'net.udp-recvmmsg': Case(FIXTURES / 'udp_recvmmsg.c', network=True, freestanding=False,
                              stdout=b'UDP recvmmsg preserves sender addresses, truncation and shared pending errors\n'),
     'net.unix-address-types': Case(FIXTURES / 'unix_address_types.c', freestanding=False,
@@ -322,7 +334,10 @@ def check_case(args, name, case, binary):
             command[-1:-1] = ['--mount', f'/baseline={directory}', '--argv0', f'/baseline/{binary.name}']
         if args.platform == 'macos-arm64' and name in ('fd.epoll-eventfd', PIPE_WAKE, 'objects.scm-tmpfs',
                                                       'objects.scm-event', 'objects.scm-epoll', 'net.tcp-low-water',
-                                                      'net.socket-identity', 'net.socket-linger'):
+                                                      'net.socket-identity', 'net.socket-linger',
+                                                      'net.tcp-reset-error', 'net.tcp-reset-buffered',
+                                                      'net.tcp-inq', 'net.tcp-timestamp',
+                                                      'net.udp-recvmmsg', 'net.udp-timestamp'):
             result = run_macos_instance_probe(args.worker, binary, case, environment)
         elif args.platform == 'macos-arm64' and name == 'process.fork-exec':
             with tempfile.TemporaryDirectory(prefix='baseline-exec-') as temporary:

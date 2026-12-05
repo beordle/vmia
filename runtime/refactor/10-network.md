@@ -80,7 +80,49 @@ and netlink supplies the protocol selected when the socket was created.
 `SO_LINGER` belongs to the shared open socket description. Core handles the Linux
 two-integer ABI and keeps the timeout when the option is disabled. The TCP host adapter
 applies linger to the native socket. Closing one alias leaves the connection open, and
-the last native close applies the host's graceful or abortive close behavior.
+the last native close applies the host's graceful or abortive close behavior. Winsock can
+report an abortive close before exposing bytes that were already queued. Matching Linux's
+read ordering on that provider would require retaining unread bytes before the reset,
+with a receive queue shared by all holders of the open description.
+
+Winsock also keeps reporting a reset after Linux would have consumed the socket error.
+The host adapter peeks without reading the queue. Core remembers an observed peer FIN
+and reports the reset error once per open description, including through `SO_ERROR`.
+After FIN, reads keep returning EOF and a reset is reported as `EPIPE` to a write or
+`SO_ERROR`. Once the error has been reported, the terminal hangup remains visible.
+
+Darwin TCP sampling adds native read interest for hangup, including when the guest
+requests only implicit errors. On hangup the host adapter uses a non-consuming peek,
+with `EVFILT_READ` as a fallback when queued data hides the error from the peek. Core
+uses the same socket readiness filter for local waits and the instance relay. If a
+native read consumes the reset while completing a short guest read, core keeps it
+pending in the shared description until the guest takes it. The same state preserves
+the pending error when a Darwin read consumes it at EOF after FIN.
+When Darwin processes FIN and the subsequent reset between observations, core can
+see only the reset. The gVisor close-then-send cases can return `ECONNRESET` in that
+window.
+
+TCP `FIONREAD` uses the file ioctl path and reports the native receive queue size without
+consuming bytes. Core supplies the Linux integer ABI, rejects listeners, and keeps SOCKS5
+handshake bytes private.
+
+`TCP_INQ` belongs to the shared open description and is inherited by accepted connections.
+After each successful `recvmsg` entry, core emits the Linux `TCP_CM_INQ` control message from
+the host's queued byte count and the observed peer FIN. Peeking leaves the queue intact,
+and a known FIN adds one to the hint. The control message follows the guest's buffer length
+and reports truncation independently of data delivery.
+
+The Linux host can supply a TCP receive timestamp through its native `recvmsg` control
+message. Core records the guest timestamp option on the open description, carries the
+last timestamp across partial reads, and writes the guest timestamp before `TCP_CM_INQ`.
+The timestamp describes packet arrival. Darwin exposes datagram timestamps, and the
+Winsock timestamp interface is scoped to datagrams.
+
+For UDP, a capable host captures the arrival time before the guest chooses a timestamp
+option. Core attaches the accepted packet's time to the control message when enabled
+and saves the last arrival for `SIOCGSTAMP` when disabled. A discarded relay packet
+leaves the guest's timestamp history alone. A synthetic DNS reply records the time it
+enters the instance queue, which remains stable across peek and process handoff.
 
 `sendmmsg` leases the socket once and uses its `sendmsg` provider for each message, including
 AF_UNIX's control-message handling. Linux caps the send batch at 1024 entries. Core writes

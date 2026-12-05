@@ -211,7 +211,7 @@
       },
       "net.udp-recvmmsg": {
         "result": "PASS",
-        "time": 1796494808.0
+        "time": 1796500226.0
       },
       "net.tcp-recvmmsg": {
         "result": "PASS",
@@ -235,7 +235,7 @@
       },
       "net.tcp-low-water": {
         "result": "PASS",
-        "time": 1796496551.0
+        "time": 1796498809.0
       },
       "net.tcp-low-water-local": {
         "result": "PASS",
@@ -247,14 +247,38 @@
       },
       "net.socket-linger": {
         "result": "PASS",
-        "time": 1796496551.0
+        "time": 1796498360.0
+      },
+      "net.tcp-queued-bytes": {
+        "result": "PASS",
+        "time": 1796499325.0
+      },
+      "net.tcp-reset-error": {
+        "result": "PASS",
+        "time": 1796499325.0
+      },
+      "net.tcp-reset-buffered": {
+        "result": "PASS",
+        "time": 1796498360.0
+      },
+      "net.tcp-inq": {
+        "result": "PASS",
+        "time": 1796500226.0
+      },
+      "net.tcp-timestamp": {
+        "result": "PASS",
+        "time": 1796500226.0
+      },
+      "net.udp-timestamp": {
+        "result": "PASS",
+        "time": 1796500226.0
       }
     },
     "last_pass": {
-      "time": 1796496551.0,
-      "finished_at": "2026-12-05T18:49:11+00:00",
+      "time": 1796500226.0,
+      "finished_at": "2026-12-05T19:50:26+00:00",
       "commit": "-",
-      "checks": 3
+      "checks": 4
     }
   },
   "linux-native-aarch64": {
@@ -338,13 +362,49 @@
       "core.memfd-reopen": {
         "result": "PASS",
         "time": 1796485244.062615
+      },
+      "net.tcp-reset-error": {
+        "result": "PASS",
+        "time": 1796499315.0
+      },
+      "net.tcp-reset-buffered": {
+        "result": "PASS",
+        "time": 1796498325.0
+      },
+      "net.tcp-queued-bytes": {
+        "result": "PASS",
+        "time": 1796499315.0
+      },
+      "net.socket-linger": {
+        "result": "PASS",
+        "time": 1796498325.0
+      },
+      "net.tcp-low-water": {
+        "result": "PASS",
+        "time": 1796498796.0
+      },
+      "net.tcp-inq": {
+        "result": "PASS",
+        "time": 1796500204.0
+      },
+      "net.tcp-timestamp": {
+        "result": "PASS",
+        "time": 1796500204.0
+      },
+      "net.udp-timestamp": {
+        "result": "PASS",
+        "time": 1796500204.0
+      },
+      "net.udp-recvmmsg": {
+        "result": "PASS",
+        "time": 1796500204.0
       }
     },
     "last_pass": {
-      "time": 1796485244.062615,
-      "finished_at": "2026-12-05T15:40:44+00:00",
-      "commit": "bb8b3fb0aa2f197d4a2e3838332e50b5eebfa9a5",
-      "checks": 5
+      "time": 1796500204.0,
+      "finished_at": "2026-12-05T19:50:04+00:00",
+      "commit": "-",
+      "checks": 4
     }
   },
   "linux-worker-x86_64": {
@@ -543,7 +603,7 @@
       },
       "net.udp-recvmmsg": {
         "result": "PASS",
-        "time": 1796494808.0
+        "time": 1796500226.0
       },
       "net.tcp-recvmmsg": {
         "result": "PASS",
@@ -567,7 +627,7 @@
       },
       "net.tcp-low-water": {
         "result": "PASS",
-        "time": 1796496551.0
+        "time": 1796498809.0
       },
       "net.tcp-low-water-local": {
         "result": "PASS",
@@ -579,14 +639,38 @@
       },
       "net.socket-linger": {
         "result": "PASS",
-        "time": 1796496551.0
+        "time": 1796498360.0
+      },
+      "net.tcp-queued-bytes": {
+        "result": "PASS",
+        "time": 1796499325.0
+      },
+      "net.tcp-reset-error": {
+        "result": "PASS",
+        "time": 1796499325.0
+      },
+      "net.tcp-reset-buffered": {
+        "result": "PASS",
+        "time": 1796498360.0
+      },
+      "net.tcp-inq": {
+        "result": "PASS",
+        "time": 1796500226.0
+      },
+      "net.tcp-timestamp": {
+        "result": "PASS",
+        "time": 1796500226.0
+      },
+      "net.udp-timestamp": {
+        "result": "PASS",
+        "time": 1796500226.0
       }
     },
     "last_pass": {
-      "time": 1796496551.0,
-      "finished_at": "2026-12-05T18:49:11+00:00",
+      "time": 1796500226.0,
+      "finished_at": "2026-12-05T19:50:26+00:00",
       "commit": "-",
-      "checks": 3
+      "checks": 4
     }
   },
   "linux-worker-aarch64": {
@@ -739,7 +823,7 @@
       },
       "net.tcp-low-water": {
         "result": "PASS",
-        "time": 1796496552.012767
+        "time": 1796498797.533959
       },
       "net.tcp-low-water-local": {
         "result": "PASS",
@@ -751,14 +835,42 @@
       },
       "net.socket-linger": {
         "result": "PASS",
-        "time": 1796496552.012767
+        "time": 1796498350.975287
+      },
+      "net.tcp-queued-bytes": {
+        "result": "PASS",
+        "time": 1796499316.796815
+      },
+      "net.tcp-reset-error": {
+        "result": "PASS",
+        "time": 1796499316.796815
+      },
+      "net.tcp-reset-buffered": {
+        "result": "PASS",
+        "time": 1796498350.975287
+      },
+      "net.tcp-inq": {
+        "result": "PASS",
+        "time": 1796500228.241331
+      },
+      "net.tcp-timestamp": {
+        "result": "FAIL",
+        "time": 1796500228.241331
+      },
+      "net.udp-timestamp": {
+        "result": "PASS",
+        "time": 1796500228.241331
+      },
+      "net.udp-recvmmsg": {
+        "result": "PASS",
+        "time": 1796500228.241331
       }
     },
     "last_pass": {
-      "time": 1796496552.012767,
-      "finished_at": "2026-12-05T18:49:12+00:00",
+      "time": 1796498797.533959,
+      "finished_at": "2026-12-05T19:26:37+00:00",
       "commit": "-",
-      "checks": 3
+      "checks": 4
     }
   },
   "macos-rosetta": {
@@ -1091,7 +1203,7 @@
       },
       "net.udp-recvmmsg": {
         "result": "PASS",
-        "time": 1796494802.076086
+        "time": 1796500214.148242
       },
       "net.tcp-recvmmsg": {
         "result": "PASS",
@@ -1115,7 +1227,7 @@
       },
       "net.tcp-low-water": {
         "result": "PASS",
-        "time": 1796496541.669548
+        "time": 1796498803.442001
       },
       "net.tcp-low-water-local": {
         "result": "PASS",
@@ -1127,14 +1239,38 @@
       },
       "net.socket-linger": {
         "result": "PASS",
-        "time": 1796496541.669548
+        "time": 1796498343.108691
+      },
+      "net.tcp-queued-bytes": {
+        "result": "PASS",
+        "time": 1796499322.355102
+      },
+      "net.tcp-reset-error": {
+        "result": "PASS",
+        "time": 1796499322.355102
+      },
+      "net.tcp-reset-buffered": {
+        "result": "FAIL",
+        "time": 1796498343.108691
+      },
+      "net.tcp-inq": {
+        "result": "PASS",
+        "time": 1796500214.148242
+      },
+      "net.tcp-timestamp": {
+        "result": "FAIL",
+        "time": 1796500214.148242
+      },
+      "net.udp-timestamp": {
+        "result": "FAIL",
+        "time": 1796500214.148242
       }
     },
     "last_pass": {
-      "time": 1796496541.669548,
-      "finished_at": "2026-12-05T18:49:01+00:00",
+      "time": 1796498803.442001,
+      "finished_at": "2026-12-05T19:26:43+00:00",
       "commit": "-",
-      "checks": 3
+      "checks": 4
     }
   },
   "windows-x64": {

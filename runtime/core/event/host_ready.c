@@ -24,7 +24,7 @@ void kernel_host_ready_resume(KernelHostReadyLocal *local) {
 }
 
 void kernel_host_ready_register(Instance *instance, KernelHostReadySource *source, KernelObjectId id,
-                                uintptr_t native, unsigned kind, KernelHostReadyFilter filter, const void *context) {
+                                uintptr_t native, unsigned kind, KernelHostReadyFilter filter, void *context) {
     KernelHostReadyLocal *local = instance ? instance->host_ready : NULL;
     if (!local || source->local) return;
     kernel_mutex_lock(&local->lock);

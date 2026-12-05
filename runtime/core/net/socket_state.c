@@ -6,7 +6,7 @@
 #include <string.h>
 
 int kernel_udp_dns_enqueue(Instance *instance, KernelObjectId id, KernelSocketPeer sender,
-                           const void *bytes, size_t size) {
+                           const void *bytes, size_t size, KernelTimespec arrival) {
     if (size > KERNEL_DNS_MESSAGE_MAX) return -LINUX_EMSGSIZE;
     KernelSharedSockets *table = instance->inet_sockets;
     kernel_ptable_lock_word(instance->processes, &table->dns_lock);
@@ -15,6 +15,7 @@ int kernel_udp_dns_enqueue(Instance *instance, KernelObjectId id, KernelSocketPe
     if (slot < KERNEL_UDP_DNS_SLOTS) {
         table->dns[slot].sender = sender;
         table->dns[slot].sequence = ++table->dns_sequence;
+        table->dns[slot].arrival = arrival;
         table->dns[slot].size = (uint32_t)size;
         memcpy(table->dns[slot].bytes, bytes, size);
         table->dns[slot].description = id;
@@ -27,7 +28,7 @@ int kernel_udp_dns_enqueue(Instance *instance, KernelObjectId id, KernelSocketPe
 }
 
 int64_t kernel_udp_dns_read(Instance *instance, KernelObjectId id, KernelSocketPeer *sender,
-                            void *bytes, size_t capacity, int peek) {
+                            void *bytes, size_t capacity, int peek, KernelTimespec *arrival) {
     KernelSharedSockets *table = instance->inet_sockets;
     kernel_ptable_lock_word(instance->processes, &table->dns_lock);
     unsigned oldest = KERNEL_UDP_DNS_SLOTS, queued = 0;
@@ -41,6 +42,7 @@ int64_t kernel_udp_dns_read(Instance *instance, KernelObjectId id, KernelSocketP
         size_t size = table->dns[oldest].size;
         if (capacity) memcpy(bytes, table->dns[oldest].bytes, size < capacity ? size : capacity);
         *sender = table->dns[oldest].sender;
+        *arrival = table->dns[oldest].arrival;
         result = (int64_t)size;
         if (!peek) {
             if (queued == 1) kernel_host_ready_input(instance, id, 0);
