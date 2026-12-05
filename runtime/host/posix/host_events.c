@@ -39,7 +39,7 @@ static short native_poll_events(uint32_t requested) {
 }
 
 #ifdef __APPLE__
-uint32_t host_events_darwin_pipe_hangup(int fd, uint32_t ready) {
+static uint32_t darwin_pipe_hangup(int fd, uint32_t ready) {
     // Darwin reports a pipe's EOF as readable with a priority event, even when it is empty.
     if (ready & GUEST_EVENT_HUP) {
         struct stat status;
@@ -61,7 +61,7 @@ static uint32_t poll_mask(int fd, short revents) {
     if (revents & POLLRDNORM) ready |= GUEST_EVENT_RDNORM;
     if (revents & POLLWRNORM) ready |= GUEST_EVENT_WRNORM;
 #ifdef __APPLE__
-    ready = host_events_darwin_pipe_hangup(fd, ready);
+    ready = darwin_pipe_hangup(fd, ready);
 #else
     (void)fd;
 #endif
@@ -115,7 +115,7 @@ static void poll_batch(KernelHostPollSample *samples, size_t count) {
         short events = native_poll_events(samples[i].events);
         if (guest_socket_is_local(*resource)) {
             fd = (int)guest_socket_handle(*resource);
-            uint32_t interest = guest_socket_wait_events(*resource, samples[i].events);
+            uint32_t interest = guest_socket_wait_events(*resource, samples[i].events, NULL);
             events = (short)(interest & (POLLIN | POLLOUT)) | (interest & GUEST_EVENT_RDHUP ? POLLIN : 0);
         } else if (resource->kind != GUEST_FILE_KERNEL && !guest_socket_resource(*resource)) {
             fd = file_fd(resource);

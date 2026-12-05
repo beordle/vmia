@@ -35,9 +35,9 @@ enum {
     LINUX_MSG_ERRQUEUE = 0x2000, LINUX_MSG_NOSIGNAL = 0x4000, LINUX_MSG_CMSG_CLOEXEC = 0x40000000,
     // Socket options of SOL_SOCKET (asm-generic, which x86-64 and AArch64 share).
     LINUX_SO_REUSEADDR = 2, LINUX_SO_TYPE = 3, LINUX_SO_ERROR = 4, LINUX_SO_DONTROUTE = 5, LINUX_SO_BROADCAST = 6, LINUX_SO_SNDBUF = 7, LINUX_SO_RCVBUF = 8,
-    LINUX_SO_KEEPALIVE = 9, LINUX_SO_OOBINLINE = 10, LINUX_SO_PRIORITY = 12, LINUX_SO_LINGER = 13, LINUX_SO_REUSEPORT = 15, LINUX_SO_PASSCRED = 16,
+    LINUX_SO_KEEPALIVE = 9, LINUX_SO_OOBINLINE = 10, LINUX_SO_PRIORITY = 12, LINUX_SO_REUSEPORT = 15, LINUX_SO_PASSCRED = 16,
     LINUX_SO_PEERCRED = 17,
-    LINUX_SO_ACCEPTCONN = 30, LINUX_SO_SNDBUFFORCE = 32, LINUX_SO_RCVBUFFORCE = 33, LINUX_SO_PROTOCOL = 38, LINUX_SO_DOMAIN = 39,
+    LINUX_SO_ACCEPTCONN = 30, LINUX_SO_SNDBUFFORCE = 32, LINUX_SO_RCVBUFFORCE = 33,
     CMSG_HEADER = 16, // struct cmsghdr on a 64-bit guest
     CMSG_CREDENTIALS_LENGTH = CMSG_HEADER + sizeof(KernelUnixCredentials),
     SOCKADDR_UN = 2 + KERNEL_UNIX_PATH,
@@ -1025,8 +1025,8 @@ static int64_t get_option(UnixFile *file, const GuestSockets *sockets, const uin
     int error = 0;
     switch (option) {
     case LINUX_SO_TYPE: value = (int32_t)file->type; break;
-    case LINUX_SO_DOMAIN: value = LINUX_AF_UNIX; break;
-    case LINUX_SO_PROTOCOL: value = 0; break;
+    case LINUX_SO_DOMAIN: case LINUX_SO_PROTOCOL:
+        return guest_socket_identity_option(sockets, args, 1, LINUX_AF_UNIX, 0);
     case LINUX_SO_ERROR: error = kernel_unix_get_option(file->view, file->ref, KERNEL_UNIX_OPTION_ERROR, &stored); break;
     case LINUX_SO_SNDBUF: error = kernel_unix_get_option(file->view, file->ref, KERNEL_UNIX_OPTION_SNDBUF, &stored); break;
     case LINUX_SO_RCVBUF: error = kernel_unix_get_option(file->view, file->ref, KERNEL_UNIX_OPTION_RCVBUF, &stored); break;
@@ -1048,8 +1048,9 @@ static int64_t get_option(UnixFile *file, const GuestSockets *sockets, const uin
         return get_int_output(sockets, args[3], args[4], &credentials, sizeof(credentials));
     }
     case LINUX_SO_LINGER: {
-        int32_t linger[2] = {0, 0};
-        return get_int_output(sockets, args[3], args[4], linger, sizeof(linger));
+        KernelSocketLinger linger;
+        int error = kernel_unix_linger(file->view, file->ref, NULL, &linger);
+        return error ? error : guest_socket_linger_write(sockets, args, linger);
     }
     case LINUX_SO_RCVTIMEO_OLD: case LINUX_SO_SNDTIMEO_OLD: case LINUX_SO_RCVTIMEO_NEW: case LINUX_SO_SNDTIMEO_NEW:
         return unix_timeout_option(file, sockets, args, 1);
@@ -1066,10 +1067,16 @@ static int64_t set_option(UnixFile *file, const GuestSockets *sockets, const uin
     if (args[1] != LINUX_SOL_SOCKET) return -LINUX_EOPNOTSUPP;
     int option = (int)args[2];
     uint32_t length = (uint32_t)args[4];
+    if (option == LINUX_SO_DOMAIN || option == LINUX_SO_PROTOCOL)
+        return guest_socket_identity_option(sockets, args, 0, LINUX_AF_UNIX, 0);
     if (option == LINUX_SO_RCVTIMEO_OLD || option == LINUX_SO_SNDTIMEO_OLD || option == LINUX_SO_RCVTIMEO_NEW ||
         option == LINUX_SO_SNDTIMEO_NEW)
         return unix_timeout_option(file, sockets, args, 0);
-    if (option == LINUX_SO_LINGER) return length < 8 ? -LINUX_EINVAL : 0;
+    if (option == LINUX_SO_LINGER) {
+        KernelSocketLinger linger;
+        int error = guest_socket_linger_read(sockets, args, &linger);
+        return error ? error : kernel_unix_linger(file->view, file->ref, &linger, NULL);
+    }
     int32_t value;
     if (length < sizeof(value)) return -LINUX_EINVAL;
     if (guest_copy_in(sockets->memory, args[3], &value, sizeof(value))) return -LINUX_EFAULT;

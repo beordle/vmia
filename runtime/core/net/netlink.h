@@ -12,6 +12,8 @@ enum {
 // Create an in-memory AF_NETLINK socket (NETLINK_ROUTE / NETLINK_KOBJECT_UEVENT)
 // installed as a GUEST_FILE_KERNEL FD.
 int kernel_netlink_create(GuestFdTable *table, int protocol, unsigned open_flags, uint32_t default_pid);
+// The socket's immutable protocol, or -ENOPROTOOPT for a different kind of resource.
+int kernel_netlink_protocol(const GuestFdResource *file);
 // For NETLINK_KOBJECT_UEVENT. With value < 0, query the existing setting.
 int kernel_netlink_passcred(const GuestFdResource *file, int value);
 int64_t kernel_netlink_recvmsg(const GuestFdResource *file, void *buf, size_t len, unsigned flags,

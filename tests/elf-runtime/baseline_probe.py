@@ -132,6 +132,14 @@ COMMON = {
                                     stdout=b'AF_UNIX socket deadlines preserve immediate attempts, wait budgets and signal restarts\n'),
     'net.socket-low-water': Case(FIXTURES / 'socket_low_water.c', network=True, freestanding=False,
                                   stdout=b'Socket receive low-water settings preserve Unix readiness and datagram boundaries\n'),
+    'net.tcp-low-water': Case(FIXTURES / 'tcp_low_water.c', network=True, freestanding=False,
+                              stdout=b'TCP receive low-water governs stream reads and local and remote readiness\n'),
+    'net.tcp-low-water-local': Case(FIXTURES / 'tcp_low_water.c', ('--local',), network=True, freestanding=False,
+                                    stdout=b'TCP receive low-water governs stream reads and local readiness\n'),
+    'net.socket-identity': Case(FIXTURES / 'socket_identity.c', network=True, freestanding=False,
+                                stdout=b'Socket identity survives accept, dup and fork and reports the guest ABI\n'),
+    'net.socket-linger': Case(FIXTURES / 'socket_linger.c', network=True, freestanding=False,
+                              stdout=b'Socket linger preserves Linux options and acts on the final TCP close\n'),
     'net.udp-recvmmsg': Case(FIXTURES / 'udp_recvmmsg.c', network=True, freestanding=False,
                              stdout=b'UDP recvmmsg preserves sender addresses, truncation and shared pending errors\n'),
     'net.unix-address-types': Case(FIXTURES / 'unix_address_types.c', freestanding=False,
@@ -313,7 +321,8 @@ def check_case(args, name, case, binary):
                 directory = 'Z:' + directory.replace('/', '\\')
             command[-1:-1] = ['--mount', f'/baseline={directory}', '--argv0', f'/baseline/{binary.name}']
         if args.platform == 'macos-arm64' and name in ('fd.epoll-eventfd', PIPE_WAKE, 'objects.scm-tmpfs',
-                                                      'objects.scm-event', 'objects.scm-epoll'):
+                                                      'objects.scm-event', 'objects.scm-epoll', 'net.tcp-low-water',
+                                                      'net.socket-identity', 'net.socket-linger'):
             result = run_macos_instance_probe(args.worker, binary, case, environment)
         elif args.platform == 'macos-arm64' and name == 'process.fork-exec':
             with tempfile.TemporaryDirectory(prefix='baseline-exec-') as temporary:

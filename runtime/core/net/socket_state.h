@@ -2,6 +2,7 @@
 #define ELF_RUNTIME_CORE_NET_SOCKET_STATE_H
 
 #include "core/net/identity.h"
+#include "core/net/socket_options.h"
 #include "core/instance/instance_limits.h"
 #include "core/event/wake.h"
 #include "core/task/clock.h"
@@ -38,7 +39,8 @@ typedef struct {
     KernelSocketPeer routed_peer;
     int listening, connecting, connected_stream;
     int reuseport, sndbuf, rcvbuf, v6only;
-    int32_t receive_low_water;
+    KernelSocketLinger linger;
+    _Atomic int32_t receive_low_water; // readiness readers need no description lock
     int passcred, reported_error;
     int pending_error; // guest errno deferred by a partially successful receive batch
     // Both fields are zero for an unbounded wait. A negative second means no wait.

@@ -63,6 +63,25 @@ transfer. A consuming `MSG_WAITALL` read continues until the staged bytes are fi
 stream stops making progress through EOF, an error, or a nonblocking retry. `recvmmsg` uses
 this same receive path. A plain stream read can consume queued bytes before a deferred error.
 
+TCP stores `SO_RCVLOWAT` in the shared socket description. A regular blocking read targets the
+smaller of the threshold and the requested length. `MSG_WAITALL`, nonblocking I/O, timeouts,
+and EOF still determine when a read can finish. A sleeping receive wakes at the queue threshold,
+even if a partially copied read needs fewer additional bytes. Both local readiness and the
+cross-process relay apply the same threshold to the host queue and continue to report EOF below
+it. The relay can sample the threshold without taking the description lock. The macOS ARM64
+instance promotes the socket description before a native fork, while keeping host loopback
+addresses. Both macOS ARM64 launch modes use the core poll and epoll implementation. The
+instance provides shared descriptions and the cross-process readiness relay.
+
+`SO_DOMAIN` and `SO_PROTOCOL` read the Linux identity of the open socket. Internet
+descriptions already carry the guest family and transport type. AF_UNIX has protocol zero,
+and netlink supplies the protocol selected when the socket was created.
+
+`SO_LINGER` belongs to the shared open socket description. Core handles the Linux
+two-integer ABI and keeps the timeout when the option is disabled. The TCP host adapter
+applies linger to the native socket. Closing one alias leaves the connection open, and
+the last native close applies the host's graceful or abortive close behavior.
+
 `sendmmsg` leases the socket once and uses its `sendmsg` provider for each message, including
 AF_UNIX's control-message handling. Linux caps the send batch at 1024 entries. Core writes
 each entry's byte count before counting it, and stops at the first error or short send.
@@ -534,9 +553,8 @@ Egress:
 - A failed proxied TCP connection replaces the host socket; options set before are lost.
 - `AF_UNIX` sockets are the instance's own on the Linux and Windows workers, in its shared
   memory, named in the guest's mounts (14-unix-sockets.md); macOS still uses host sockets.
-- macOS is not wired: its event layer (kqueue, `macos/`) waits on host descriptors without
-  `guest_socket_poll`, so readiness would not follow the handshake. It needs the same two calls
-  `host/posix/host_events.c` uses before the setting can be accepted there.
+- The macOS ARM64 worker accepts egress rules in instance mode. Its POSIX event adapter can
+  wait for a SOCKS5 handshake through the core socket's readiness provider.
 - The Windows ARM64 worker has no `Instance` and no egress yet.
 - Windows: the AppContainer the launcher runs the guest in needs `--network` to reach anything,
   and blocks loopback, so a SOCKS5 server on `127.0.0.1` is unreachable from a contained worker;
@@ -561,4 +579,5 @@ DNS:
 - The rules are fixed for the instance's life; replacing them at runtime (the broker) is designed
   for (the rules hold no state) but not built.
 - The audit callback is a core interface; no launcher sets one yet.
-- macOS and the Windows ARM64 worker take no DNS setting (they take no egress setting either).
+- On macOS ARM64, DNS and egress settings require an instance. The Windows ARM64 worker
+  still has no instance.
