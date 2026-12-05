@@ -407,6 +407,7 @@ static int timerfd_snapshot(void *obj, SnapshotWriter *out) {
 static const KernelFileOps timerfd_ops = {
     .scope = KSCOPE_INSTANCE,
     .check_empty_read = 1,
+    .no_stream_write = 1,
     .description_created = event_description_created,
     .snapshot = timerfd_snapshot,
     .read = timerfd_read,

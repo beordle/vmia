@@ -421,6 +421,7 @@ int64_t kernel_file_read(GuestFdResource resource, void *buf, size_t len, const 
 }
 
 int64_t kernel_file_write(GuestFdResource resource, const void *buf, size_t len, const KernelBlockHooks *hooks) {
+    if (resource.ops && resource.ops->no_stream_write) return -LINUX_EINVAL;
     if (!resource.ops || !resource.ops->write) return -LINUX_EBADF;
     if (resource.ops->waits) return resource.ops->write(resource.metadata, buf, len, 0);
     unsigned flags = resource.ops->get_flags ? (unsigned)resource.ops->get_flags(resource.metadata) : 0;

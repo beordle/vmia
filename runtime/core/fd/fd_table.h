@@ -49,6 +49,9 @@ typedef struct KernelFileOps {
     // Run the file's operation for scalar I/O with a byte count of zero.
     uint8_t check_empty_read : 1;
     uint8_t check_empty_write : 1;
+    // No stream-write operation even on an O_RDWR description. As with Linux FMODE_CAN_WRITE
+    // clear, write and writev fail with EINVAL before looking at the caller's buffers.
+    uint8_t no_stream_write : 1;
     // Nonzero: read and write use their own open-file flags and handle blocking.
     // kernel_file_read and kernel_file_write pass no extra flags and return -EAGAIN as given.
     uint8_t waits;
