@@ -120,7 +120,8 @@ def check_defaultinstall(errors):
             if line.startswith('install_fake_dll '):
                 dlls.append(float(stamp))
             elif (line.startswith('SetupFindNextMatchLineW ')
-                  and 'L"DefaultInstall.ntamd64",L"RegisterDlls"): returning ' in line):
+                  and ',L"RegisterDlls"): returning ' in line):
+                # The selected INF section can inherit RegisterDlls through Needs.
                 register_dlls = float(stamp)
         elif line.startswith('do_register_dll calling DllRegisterServer ') and line.endswith('\\cryptdlg.dll"'):
             cryptdlg = float(stamp)
