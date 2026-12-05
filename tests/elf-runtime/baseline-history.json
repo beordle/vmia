@@ -39,7 +39,7 @@
       },
       "objects.scm-tmpfs": {
         "result": "PASS",
-        "time": 1796397618.0
+        "time": 1796485527.824872
       },
       "objects.scm-event": {
         "result": "PASS",
@@ -60,11 +60,111 @@
       "devices.serial-pair": {
         "result": "PASS",
         "time": 1796416355.72801
+      },
+      "fd.timerfd-one-shot": {
+        "result": "PASS",
+        "time": 1796459902.379682
+      },
+      "fd.timerfd-periodic": {
+        "result": "PASS",
+        "time": 1796459902.379682
+      },
+      "clock.nanosleep": {
+        "result": "PASS",
+        "time": 1796460682.356632
+      },
+      "clock.nanosleep-absolute": {
+        "result": "PASS",
+        "time": 1796460682.356632
+      },
+      "fd.pipe-async": {
+        "result": "PASS",
+        "time": 1796485770.743833
+      },
+      "fd.pipe-async-close": {
+        "result": "PASS",
+        "time": 1796463113.195522
+      },
+      "fd.pipe-async-siginfo": {
+        "result": "PASS",
+        "time": 1796463887.332052
+      },
+      "fd.posix-lock-close": {
+        "result": "PASS",
+        "time": 1796484577.113701
+      },
+      "fd.posix-lock-vfork-close": {
+        "result": "PASS",
+        "time": 1796483703.203205
+      },
+      "fd.posix-lock-vfork-owner": {
+        "result": "PASS",
+        "time": 1796483703.203205
+      },
+      "fd.posix-lock-host-peer": {
+        "result": "PASS",
+        "time": 1796484786.856739
+      },
+      "fd.posix-lock-vfork-exec": {
+        "result": "PASS",
+        "time": 1796483703.203205
+      },
+      "fd.posix-lock-vfork-exec-tmpfs": {
+        "result": "PASS",
+        "time": 1796483703.203205
+      },
+      "fd.posix-lock-deadlock": {
+        "result": "PASS",
+        "time": 1796482972.557852
+      },
+      "fd.posix-lock-interrupt": {
+        "result": "PASS",
+        "time": 1796483416.23588
+      },
+      "fd.posix-lock-vfork-exec-cloexec": {
+        "result": "PASS",
+        "time": 1796483703.203205
+      },
+      "fd.posix-lock-range": {
+        "result": "PASS",
+        "time": 1796484102.455241
+      },
+      "fd.pipe-record-locks": {
+        "result": "PASS",
+        "time": 1796484324.246512
+      },
+      "fd.fifo-record-locks": {
+        "result": "PASS",
+        "time": 1796484324.246512
+      },
+      "fd.posix-lock-opath": {
+        "result": "PASS",
+        "time": 1796485770.743833
+      },
+      "fd.posix-lock-query": {
+        "result": "PASS",
+        "time": 1796484786.856739
+      },
+      "fd.unix-record-locks": {
+        "result": "PASS",
+        "time": 1796485219.954788
+      },
+      "fd.tmpfs-dir-record-locks": {
+        "result": "PASS",
+        "time": 1796485527.824872
+      },
+      "fd.fcntl-opath": {
+        "result": "PASS",
+        "time": 1796485770.743833
+      },
+      "fd.opath-ioctl-getdents": {
+        "result": "PASS",
+        "time": 1796486142.681726
       }
     },
     "last_pass": {
-      "time": 1796416355.72801,
-      "finished_at": "2026-12-04T20:32:35+00:00",
+      "time": 1796486142.681726,
+      "finished_at": "2026-12-05T15:55:42+00:00",
       "commit": "-",
       "checks": 1
     }
@@ -187,7 +287,7 @@
       },
       "objects.scm-tmpfs": {
         "result": "PASS",
-        "time": 1796397524.0
+        "time": 1796485527.824872
       },
       "objects.scm-event": {
         "result": "PASS",
@@ -200,13 +300,117 @@
       "snapshot.restore": {
         "result": "PASS",
         "time": 1796397526.0
+      },
+      "fd.timerfd-one-shot": {
+        "result": "PASS",
+        "time": 1796459902.379682
+      },
+      "fd.timerfd-periodic": {
+        "result": "PASS",
+        "time": 1796459902.379682
+      },
+      "clock.nanosleep": {
+        "result": "PASS",
+        "time": 1796460682.356632
+      },
+      "clock.nanosleep-absolute": {
+        "result": "PASS",
+        "time": 1796460682.356632
+      },
+      "fd.pipe-async": {
+        "result": "PASS",
+        "time": 1796485770.743833
+      },
+      "fd.pipe-async-close": {
+        "result": "PASS",
+        "time": 1796463113.195522
+      },
+      "snapshot.pipe-async": {
+        "result": "PASS",
+        "time": 1796465035.372597
+      },
+      "fd.pipe-async-siginfo": {
+        "result": "PASS",
+        "time": 1796463887.332052
+      },
+      "fd.posix-lock-close": {
+        "result": "PASS",
+        "time": 1796484577.113701
+      },
+      "fd.posix-lock-vfork-close": {
+        "result": "FAIL",
+        "time": 1796483703.203205
+      },
+      "fd.posix-lock-vfork-owner": {
+        "result": "FAIL",
+        "time": 1796483703.203205
+      },
+      "fd.posix-lock-host-peer": {
+        "result": "PASS",
+        "time": 1796484786.856739
+      },
+      "fd.posix-lock-vfork-exec": {
+        "result": "FAIL",
+        "time": 1796483703.203205
+      },
+      "fd.posix-lock-vfork-exec-tmpfs": {
+        "result": "PASS",
+        "time": 1796483703.203205
+      },
+      "fd.posix-lock-deadlock": {
+        "result": "PASS",
+        "time": 1796482972.557852
+      },
+      "fd.posix-lock-interrupt": {
+        "result": "PASS",
+        "time": 1796483416.23588
+      },
+      "fd.posix-lock-vfork-exec-cloexec": {
+        "result": "FAIL",
+        "time": 1796483703.203205
+      },
+      "fd.posix-lock-range": {
+        "result": "PASS",
+        "time": 1796484102.455241
+      },
+      "fd.pipe-record-locks": {
+        "result": "PASS",
+        "time": 1796484324.246512
+      },
+      "fd.fifo-record-locks": {
+        "result": "PASS",
+        "time": 1796484324.246512
+      },
+      "fd.posix-lock-opath": {
+        "result": "PASS",
+        "time": 1796485770.743833
+      },
+      "fd.posix-lock-query": {
+        "result": "PASS",
+        "time": 1796484786.856739
+      },
+      "fd.unix-record-locks": {
+        "result": "PASS",
+        "time": 1796485219.954788
+      },
+      "fd.tmpfs-dir-record-locks": {
+        "result": "PASS",
+        "time": 1796485527.824872
+      },
+      "fd.fcntl-opath": {
+        "result": "PASS",
+        "time": 1796485770.743833
+      },
+      "fd.opath-ioctl-getdents": {
+        "result": "PASS",
+        "time": 1796486142.681726
       }
     },
     "last_pass": {
-      "time": 1796398075.0,
-      "finished_at": "2026-12-04T15:27:55+00:00",
+      "time": 1796486142.681726,
+      "finished_at": "2026-12-05T15:55:42+00:00",
       "commit": "-",
-      "checks": 2
+      "checks": 1
     }
   },
   "linux-worker-aarch64": {
@@ -324,11 +528,27 @@
       "fd.pipe-signal": {
         "result": "PASS",
         "time": 1796433632.118432
+      },
+      "fd.timerfd-one-shot": {
+        "result": "PASS",
+        "time": 1796459946.215337
+      },
+      "fd.timerfd-periodic": {
+        "result": "PASS",
+        "time": 1796459946.215337
+      },
+      "clock.nanosleep": {
+        "result": "PASS",
+        "time": 1796460677.894715
+      },
+      "clock.nanosleep-absolute": {
+        "result": "PASS",
+        "time": 1796460677.894715
       }
     },
     "last_pass": {
-      "time": 1796434339.542091,
-      "finished_at": "2026-12-05T01:32:19+00:00",
+      "time": 1796460677.894715,
+      "finished_at": "2026-12-05T08:51:17+00:00",
       "commit": "-",
       "checks": 2
     }
@@ -374,13 +594,29 @@
       "fd.pipe-signal": {
         "result": "PASS",
         "time": 1796434500.293808
+      },
+      "fd.timerfd-one-shot": {
+        "result": "PASS",
+        "time": 1796459945.566163
+      },
+      "fd.timerfd-periodic": {
+        "result": "PASS",
+        "time": 1796459945.566163
+      },
+      "clock.nanosleep": {
+        "result": "PASS",
+        "time": 1796460666.593022
+      },
+      "clock.nanosleep-absolute": {
+        "result": "PASS",
+        "time": 1796460666.593022
       }
     },
     "last_pass": {
-      "time": 1796434500.293808,
-      "finished_at": "2026-12-05T01:35:00+00:00",
-      "commit": "f1415a26e50c678c81b777119706add50b4507e1",
-      "checks": 10
+      "time": 1796460666.593022,
+      "finished_at": "2026-12-05T08:51:06+00:00",
+      "commit": "-",
+      "checks": 2
     }
   },
   "windows-crossover": {
@@ -423,7 +659,7 @@
       },
       "objects.scm-tmpfs": {
         "result": "PASS",
-        "time": 1796416126.630555
+        "time": 1796485533.65135
       },
       "objects.scm-event": {
         "result": "PASS",
@@ -448,11 +684,111 @@
       "devices.serial-pair": {
         "result": "PASS",
         "time": 1796416372.02942
+      },
+      "fd.timerfd-one-shot": {
+        "result": "PASS",
+        "time": 1796459905.667417
+      },
+      "fd.timerfd-periodic": {
+        "result": "PASS",
+        "time": 1796459905.667417
+      },
+      "clock.nanosleep": {
+        "result": "PASS",
+        "time": 1796460696.65073
+      },
+      "clock.nanosleep-absolute": {
+        "result": "PASS",
+        "time": 1796460696.65073
+      },
+      "fd.pipe-async": {
+        "result": "PASS",
+        "time": 1796485779.850983
+      },
+      "fd.pipe-async-close": {
+        "result": "PASS",
+        "time": 1796463144.984158
+      },
+      "snapshot.pipe-async": {
+        "result": "PASS",
+        "time": 1796465084.504699
+      },
+      "fd.pipe-async-siginfo": {
+        "result": "PASS",
+        "time": 1796463894.413138
+      },
+      "fd.posix-lock-close": {
+        "result": "PASS",
+        "time": 1796484589.96212
+      },
+      "fd.posix-lock-vfork-close": {
+        "result": "PASS",
+        "time": 1796483716.704741
+      },
+      "fd.posix-lock-vfork-owner": {
+        "result": "PASS",
+        "time": 1796483716.704741
+      },
+      "fd.posix-lock-vfork-exec": {
+        "result": "PASS",
+        "time": 1796483716.704741
+      },
+      "fd.posix-lock-vfork-exec-tmpfs": {
+        "result": "PASS",
+        "time": 1796483716.704741
+      },
+      "fd.posix-lock-deadlock": {
+        "result": "PASS",
+        "time": 1796482970.23701
+      },
+      "fd.posix-lock-interrupt": {
+        "result": "PASS",
+        "time": 1796483382.38344
+      },
+      "fd.posix-lock-vfork-exec-cloexec": {
+        "result": "PASS",
+        "time": 1796483716.704741
+      },
+      "fd.posix-lock-range": {
+        "result": "PASS",
+        "time": 1796484101.802895
+      },
+      "fd.pipe-record-locks": {
+        "result": "PASS",
+        "time": 1796484325.115646
+      },
+      "fd.fifo-record-locks": {
+        "result": "PASS",
+        "time": 1796484325.115646
+      },
+      "fd.posix-lock-opath": {
+        "result": "PASS",
+        "time": 1796485779.850983
+      },
+      "fd.posix-lock-query": {
+        "result": "PASS",
+        "time": 1796484789.053845
+      },
+      "fd.unix-record-locks": {
+        "result": "PASS",
+        "time": 1796485217.325666
+      },
+      "fd.tmpfs-dir-record-locks": {
+        "result": "PASS",
+        "time": 1796485533.65135
+      },
+      "fd.fcntl-opath": {
+        "result": "PASS",
+        "time": 1796485779.850983
+      },
+      "fd.opath-ioctl-getdents": {
+        "result": "PASS",
+        "time": 1796486169.839257
       }
     },
     "last_pass": {
-      "time": 1796416372.02942,
-      "finished_at": "2026-12-04T20:32:52+00:00",
+      "time": 1796486169.839257,
+      "finished_at": "2026-12-05T15:56:09+00:00",
       "commit": "-",
       "checks": 1
     }

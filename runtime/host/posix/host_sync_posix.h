@@ -29,9 +29,4 @@ static inline int host_sync_clock_ns(clockid_t clock, int64_t *out) {
     return 0;
 }
 
-static inline int host_sync_cond_wait(KernelCond *c, KernelMutex *m) {
-    int rc = pthread_cond_wait(c, m);
-    return rc ? -linux_errno_from_posix(rc) : 0;
-}
-
 #endif

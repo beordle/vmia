@@ -226,6 +226,10 @@ int kernel_unix_held(KernelUnix *unix_view, uint32_t ref, int32_t pid);
 // Its wake point, for as long as the caller holds it; NULL for a stale reference.
 KernelWakePoint *kernel_unix_point(KernelUnix *unix_view, uint32_t ref);
 unsigned kernel_unix_type(KernelUnix *unix_view, uint32_t ref);
+static inline KernelObjectId kernel_unix_description_id(uint32_t ref) {
+    return (KernelObjectId){.index = ref & 0xffffu, .generation = ref >> 16};
+}
+int kernel_unix_description_live(KernelUnix *view, KernelObjectId id);
 
 // bind(2): a name, or (kind NONE) an autobind name. EINVAL when it has one, EADDRINUSE.
 int kernel_unix_bind(KernelUnix *unix_view, uint32_t ref, const KernelUnixName *name);

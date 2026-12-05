@@ -25,12 +25,18 @@ enum { KERNEL_TIMES_TIMESPEC = 0, KERNEL_TIMES_TIMEVAL = 1, KERNEL_TIMES_UTIMBUF
 int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, GuestOperation op,
                                const uint64_t args[6]);
 
+// Creates an instance-shared pipe owned by the caller's filesystem credentials.
+struct Instance;
+int kernel_files_pipe(struct Instance *instance, GuestFdTable *files, const GuestMemory *memory,
+                      uint64_t output, uint64_t flags);
+
 // read, write, readv and writev of an open file: guest memory `vectors` (already checked) through
 // a staging buffer. The process locks are dropped while the file waits (KernelFiles.block).
 int64_t kernel_files_transfer(KernelFiles *files, const GuestMemory *memory, GuestFdResource resource,
                               const GuestIOVec *vectors, size_t count, int writing, int scalar);
 // pread, pwrite, preadv, pwritev and their v2 forms at an offset: the same, at file offset
-// `offset` (not negative), the file's own offset untouched. -ESPIPE for a file without one.
+// `offset` (not negative), the file's own offset untouched. Check the description before the buffers.
+int kernel_file_positioned_error(const GuestFdResource *resource, int writing);
 int64_t kernel_files_transfer_at(const GuestMemory *memory, GuestFdResource resource, const GuestIOVec *vectors,
                                  size_t count, int writing, int64_t offset);
 

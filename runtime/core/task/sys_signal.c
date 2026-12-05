@@ -9,7 +9,7 @@
 #include <stdatomic.h>
 
 enum { SIG_BLOCK_, SIG_UNBLOCK_, SIG_SETMASK_ };
-enum { SIGSEGV_ = 11, SIGCHLD_ = 17, SIGCONT_ = 18, SIGTSTP_ = 20, SIGTTIN_ = 21, SIGTTOU_ = 22,
+enum { SIGSEGV_ = 11, SIGPIPE_ = 13, SIGCHLD_ = 17, SIGCONT_ = 18, SIGTSTP_ = 20, SIGTTIN_ = 21, SIGTTOU_ = 22,
        SIGURG_ = 23, SIGWINCH_ = 28 };
 enum { SS_AUTODISARM_ = (int32_t)(1u << 31) };
 
@@ -349,6 +349,13 @@ int kernel_signal_post(KernelProcess *process, KernelTask *task, HostSignalTarge
         if (!to_thread || !blocked) interrupt(process, task);
     }
     return 0;
+}
+
+void kernel_signal_broken_pipe(KernelTask *task) {
+    if (!task || !task->process || !task->process->host) return;
+    LinuxSignalfdSiginfo info = {.ssi_signo = SIGPIPE_, .ssi_code = LINUX_SI_USER,
+                                .ssi_pid = (uint32_t)task->process->pid, .ssi_uid = guest_effective_uid()};
+    kernel_signal_post(task->process, task, HOST_SIGNAL_THREAD, &info);
 }
 
 uint64_t kernel_signal_deliverable(const KernelTask *task) {

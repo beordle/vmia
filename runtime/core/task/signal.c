@@ -9,9 +9,20 @@
 // Which member of siginfo_t's union a signal's info is in, by its number and code.
 typedef enum { SIGINFO_KILL, SIGINFO_CHILD, SIGINFO_FAULT, SIGINFO_TIMER, SIGINFO_QUEUE, SIGINFO_POLL } SiginfoLayout;
 
+enum { SIGILL_ = 4, SIGTRAP_ = 5, SIGBUS_ = 7, SIGFPE_ = 8, SIGSEGV_ = 11, SIGCHLD_ = 17, SIGSYS_ = 31 };
+
+int32_t kernel_siginfo_poll_code(int signal, int32_t poll_code) {
+    switch (signal) {
+    case SIGILL_: case SIGTRAP_: case SIGBUS_: case SIGFPE_: case SIGSEGV_: case SIGCHLD_: case SIGSYS_:
+        return LINUX_SI_SIGIO;
+    default:
+        return poll_code;
+    }
+}
+
 static SiginfoLayout layout_of(int signo, int32_t code) {
-    enum { SIGILL_ = 4, SIGTRAP_ = 5, SIGBUS_ = 7, SIGFPE_ = 8, SIGSEGV_ = 11, SIGCHLD_ = 17 };
     enum { SI_QUEUE_ = -1, SI_TIMER_ = -2, SI_MESGQ_ = -3 };
+    if (code == LINUX_SI_SIGIO) return SIGINFO_POLL;
     int by_kernel = code > 0;
     if (by_kernel && signo == SIGCHLD_) return SIGINFO_CHILD;
     if (by_kernel && (signo == SIGSEGV_ || signo == SIGBUS_ || signo == SIGILL_ || signo == SIGFPE_ || signo == SIGTRAP_))

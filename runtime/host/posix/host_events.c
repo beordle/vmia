@@ -16,6 +16,9 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 
 enum {
     // The poll bits POSIX hosts share with Linux.
@@ -28,21 +31,37 @@ _Static_assert(POLLIN == GUEST_EVENT_IN && POLLPRI == 0x002 && POLLOUT == GUEST_
 static KernelEpollRegistry registry;
 static int (*file_fd)(const GuestFdResource *);
 
-static uint32_t poll_mask(int fd, short revents) {
-    uint32_t ready = (uint32_t)revents & POLL_SHARED;
+static short native_poll_events(uint32_t requested) {
+    short events = (short)(requested & POLL_SHARED);
+    if (requested & GUEST_EVENT_RDNORM) events |= POLLRDNORM;
+    if (requested & GUEST_EVENT_WRNORM) events |= POLLWRNORM;
+    return events;
+}
+
 #ifdef __APPLE__
+uint32_t host_events_darwin_pipe_hangup(int fd, uint32_t ready) {
     // Darwin reports a pipe's EOF as readable with a priority event, even when it is empty.
-    if (revents & POLLHUP) {
+    if (ready & GUEST_EVENT_HUP) {
         struct stat status;
         if (!fstat(fd, &status) && S_ISFIFO(status.st_mode)) {
             int flags = fcntl(fd, F_GETFL);
             if (flags >= 0 && (flags & O_ACCMODE) == O_WRONLY)
-                return GUEST_EVENT_OUT | GUEST_EVENT_ERR;
+                return GUEST_EVENT_OUT | GUEST_EVENT_WRNORM | GUEST_EVENT_ERR;
             int bytes = 0;
             if (!ioctl(fd, FIONREAD, &bytes))
-                return GUEST_EVENT_HUP | (bytes > 0 ? GUEST_EVENT_IN : 0);
+                return GUEST_EVENT_HUP | (bytes > 0 ? GUEST_EVENT_IN | GUEST_EVENT_RDNORM : 0);
         }
     }
+    return ready;
+}
+#endif
+
+static uint32_t poll_mask(int fd, short revents) {
+    uint32_t ready = (uint32_t)revents & POLL_SHARED;
+    if (revents & POLLRDNORM) ready |= GUEST_EVENT_RDNORM;
+    if (revents & POLLWRNORM) ready |= GUEST_EVENT_WRNORM;
+#ifdef __APPLE__
+    ready = host_events_darwin_pipe_hangup(fd, ready);
 #else
     (void)fd;
 #endif
@@ -51,7 +70,7 @@ static uint32_t poll_mask(int fd, short revents) {
 
 uint32_t host_events_poll_ready(uintptr_t handle, unsigned kind) {
     (void)kind;
-    struct pollfd entry = {.fd = (int)handle, .events = POLLIN | POLLPRI | POLLOUT};
+    struct pollfd entry = {.fd = (int)handle, .events = native_poll_events(GUEST_EVENT_DEFAULT_POLL | GUEST_EVENT_PRI)};
 #ifdef POLLRDHUP
     entry.events |= POLLRDHUP;
 #endif
@@ -80,7 +99,7 @@ static int poll_other(GuestFdResource resource, uint32_t requested, uint32_t *ou
     }
     int fd = file_fd(&resource);
     if (fd < 0) return 0; // not a host file: core/ takes it as always ready
-    struct pollfd entry = {.fd = fd, .events = (short)(requested & POLL_SHARED)};
+    struct pollfd entry = {.fd = fd, .events = native_poll_events(requested)};
     *out = poll(&entry, 1, 0) > 0 ? poll_mask(fd, entry.revents) : 0;
     return 1;
 }
@@ -93,10 +112,11 @@ static void poll_batch(KernelHostPollSample *samples, size_t count) {
     for (size_t i = 0; i < count; ++i) {
         GuestFdResource *resource = &samples[i].resource;
         int fd = -1;
-        short events = (short)(samples[i].events & POLL_SHARED);
+        short events = native_poll_events(samples[i].events);
         if (guest_socket_is_local(*resource)) {
             fd = (int)guest_socket_handle(*resource);
-            events = (events & (POLLIN | POLLOUT)) | (samples[i].events & GUEST_EVENT_RDHUP ? POLLIN : 0);
+            uint32_t interest = guest_socket_wait_events(*resource, samples[i].events);
+            events = (short)(interest & (POLLIN | POLLOUT)) | (interest & GUEST_EVENT_RDHUP ? POLLIN : 0);
         } else if (resource->kind != GUEST_FILE_KERNEL && !guest_socket_resource(*resource)) {
             fd = file_fd(resource);
         }
@@ -207,9 +227,34 @@ static void sleep_briefly(KernelThreadBlocker *blocker, int64_t deadline_ns) {
     kernel_blocker_wait_interruptible(blocker, deadline_ns < 0 || cap < deadline_ns ? cap : deadline_ns);
 }
 
+static int wait_poll(struct pollfd *entries, nfds_t count, int64_t deadline_ns) {
+    int64_t left = deadline_ns < 0 ? -1 : deadline_ns - kernel_clock_monotonic_ns();
+    if (deadline_ns >= 0 && left < 0) left = 0;
+#ifdef __linux__
+    struct timespec timeout = {.tv_sec = left / 1000000000, .tv_nsec = left % 1000000000};
+    struct timespec *limit = left < 0 ? NULL : &timeout;
+    KernelTask *task = kernel_current;
+    if (task && task->process->host && task->process->host->thread && task->process->host->thread->host_call) {
+        // The worker's guarded host call also handles a signal arriving before ppoll sleeps.
+        const uint64_t args[6] = {(uintptr_t)entries, count, (uintptr_t)limit};
+        return (int)task->process->host->thread->host_call(task, SYS_ppoll, args);
+    }
+    return ppoll(entries, count, limit, NULL);
+#else
+    int64_t ms = left < 0 ? -1 : left / 1000000 + (left % 1000000 != 0);
+    return poll(entries, count, ms > INT32_MAX ? INT32_MAX : (int)ms);
+#endif
+}
+
 // KernelHostPollOps.wait_native. The callback goes on the blocker before it is looked at, so a
 // wake-up after that writes to the pipe; one before it left the blocker signaled.
 static void wait_native(KernelHostWait *waits, size_t count, KernelThreadBlocker *blocker, int64_t deadline_ns) {
+#ifdef __APPLE__
+    if (!count) {
+        kernel_blocker_wait_interruptible(blocker, deadline_ns);
+        return;
+    }
+#endif
     WakePipe *wake = wake_pipe();
     struct pollfd local[33];
     struct pollfd *entries = count < 33 ? local : malloc((count + 1) * sizeof(*entries));
@@ -221,20 +266,14 @@ static void wait_native(KernelHostWait *waits, size_t count, KernelThreadBlocker
     entries[0] = (struct pollfd){.fd = wake->read, .events = POLLIN};
     for (size_t i = 0; i < count; ++i)
         entries[i + 1] = (struct pollfd){.fd = host_fd(&waits[i].resource),
-                                         .events = (short)(waits[i].events & POLL_SHARED)};
+                                         .events = native_poll_events(waits[i].events)};
     drain(wake);
     int signaled;
     set_wake_callback(blocker, wake_up, wake, &signaled);
     kernel_blocker_enter_interruptible(blocker);
     if (!signaled && !(kernel_current && kernel_signal_deliverable(kernel_current))) {
-        int timeout = -1;
-        if (deadline_ns >= 0) {
-            int64_t left = deadline_ns - kernel_clock_monotonic_ns();
-            int64_t ms = left <= 0 ? 0 : (left + 999999) / 1000000;
-            timeout = ms > 0x7fffffff ? 0x7fffffff : (int)ms;
-        }
         // EINTR: a host signal, which the caller looks for.
-        int ready = poll(entries, (nfds_t)count + 1, timeout);
+        int ready = wait_poll(entries, (nfds_t)count + 1, deadline_ns);
         if (ready > 0 && !entries[0].revents) {
             for (size_t i = 0; i < count; ++i) {
                 const struct pollfd *entry = &entries[i + 1];
@@ -246,8 +285,8 @@ static void wait_native(KernelHostWait *waits, size_t count, KernelThreadBlocker
                     // A writable socket may need to finish a pending connect.
                     direct = POLLIN;
                 }
-                // EOF and errors use the normal host-to-guest readiness conversion.
-                if (!(entry->revents & ~direct))
+                // Aliases, EOF and errors go through the full readiness query.
+                if (!(waits[i].events & (GUEST_EVENT_RDNORM | GUEST_EVENT_WRNORM)) && !(entry->revents & ~direct))
                     waits[i].ready = (uint32_t)entry->revents;
             }
         }
@@ -269,8 +308,8 @@ static int64_t control(int epfd, int operation, int fd, GuestFdEvent event) {
     return kernel_epoll_ctl(&registry, epfd, operation, fd, event);
 }
 
-static int64_t wait_events(int epfd, GuestFdEvent *events, size_t capacity, int milliseconds) {
-    return kernel_epoll_wait(&registry, epfd, events, capacity, milliseconds);
+static int64_t wait_events(int epfd, GuestFdEvent *events, size_t capacity, int64_t deadline_ns) {
+    return kernel_epoll_wait(&registry, epfd, events, capacity, deadline_ns);
 }
 
 static int64_t poll_files(GuestPollFd *fds, size_t count, int64_t *remaining_ns) {

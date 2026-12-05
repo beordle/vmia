@@ -143,6 +143,7 @@ host/linux/host_wake.c
 host/posix/host_memory.c
 host/posix/host_file.c
 host/posix/host_events.c
+host/posix/interval_timer.c
 host/posix/dir_fs.c
 host/posix/ipc.c
 
@@ -204,6 +205,7 @@ host/darwin/signal_mailbox.c
 host/darwin/unix_message.c
 host/posix/host_file.c
 host/posix/host_events.c
+host/posix/interval_timer.c
 host/posix/dir_fs.c
 host/posix/ipc.c
 

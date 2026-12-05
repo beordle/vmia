@@ -16,16 +16,14 @@
 
 enum {
     EPOLL_NSEC_PER_SEC = 1000000000LL,
-    TIMERFD_REALTIME_RECHECK_NS = 100000000,
     LINUX_TFD_TIMER_ABSTIME = 1,
     LINUX_TFD_TIMER_CANCEL_ON_SET = 2,
     TIMERFD_SNAPSHOT_DEADLINE_CLOCK = 1,
     TIMERFD_SNAPSHOT_CANCEL_STATE = 2,
     TIMERFD_SNAPSHOT_EXPIRATIONS = 3,
     LINUX_POLLNVAL = 0x020,
-    LINUX_POLLRDNORM = 0x040,
-    LINUX_POLLWRNORM = 0x100,
     EPOLL_NEST_LIMIT = 5,
+    EPOLL_EXCLUSIVE = 1u << 28,
 };
 
 // ============================================================================
@@ -38,6 +36,7 @@ typedef struct {
     KernelEventRecord *record;
     GuestFileDescription *wrapper;
     KernelWakeWatch watch;
+    KernelWakeWatch epoll_wake;
     KernelMutex local_lock;
     KernelEventRecord local;
 } KernelEvent;
@@ -81,11 +80,33 @@ static void event_bind(KernelEvent *event, Instance *instance, KernelObjectId id
     event->record = record;
     KernelWakePoint *point = record->kind == KERNEL_EVENT_EPOLL ? &instance->events->changed : &record->wake;
     kernel_wake_watch(instance->wake, &event->watch, point);
+    if (record->kind == KERNEL_EVENT_EPOLL)
+        kernel_wake_watch(instance->wake, &event->epoll_wake, &record->wake);
+}
+
+static KernelEpollExclusiveList *exclusive_source_list(KernelSharedEvents *events, const KernelSharedEpollWatch *watch) {
+    KernelObjectId source = watch->exclusive_source;
+    if (watch->target_kind == KERNEL_EPOLL_FIFO) {
+        KernelEpollFifoSource *fifo = &events->fifo_sources[source.index - 1];
+        return fifo->generation == source.generation ? &fifo->waiters : NULL;
+    }
+    KernelEventRecord *event = &events->records[source.index];
+    return kernel_object_same(event->id, source) ? &event->exclusive_waiters : NULL;
 }
 
 static void free_shared_watch(KernelSharedEvents *events, uint32_t *link) {
     uint32_t index = *link;
     KernelSharedEpollWatch *watch = &events->watches[index - 1];
+    if (watch->exclusive_epoll.index) {
+        KernelEpollExclusiveList *source = exclusive_source_list(events, watch);
+        if (source) {
+            uint32_t prev = watch->exclusive_prev, next = watch->exclusive_next;
+            if (prev) events->watches[prev - 1].exclusive_next = next;
+            else source->head = next;
+            if (next) events->watches[next - 1].exclusive_prev = prev;
+            else source->tail = prev;
+        }
+    }
     if (watch->target_kind == KERNEL_EPOLL_HOST) {
         KernelHostReady *ready = &events->host_ready[watch->target.index];
         if (ready->generation == watch->target.generation && ready->watchers && !--ready->watchers) {
@@ -98,6 +119,14 @@ static void free_shared_watch(KernelSharedEvents *events, uint32_t *link) {
     events->watches_free = index;
 }
 
+static void free_shared_wait(KernelSharedEvents *events, uint32_t *link) {
+    uint32_t index = *link;
+    KernelSharedEpollWait *wait = &events->waits[index - 1];
+    *link = wait->next;
+    wait->next = events->waits_free;
+    events->waits_free = index;
+}
+
 void kernel_shared_epoll_reap(Instance *instance) {
     if (!instance || !instance->events) return;
     events_lock(instance);
@@ -105,8 +134,14 @@ void kernel_shared_epoll_reap(Instance *instance) {
     if (events->watches_used) {
         for (uint32_t i = 1; i < KERNEL_OBJECTS; ++i) {
             KernelEventRecord *record = &events->records[i];
-            if (!record->watch_head) continue;
+            if (!record->watch_head && !record->wait_head) continue;
             int epoll_alive = kernel_object_live(instance->objects, record->id);
+            for (uint32_t *link = &record->wait_head; *link;) {
+                KernelSharedEpollWait *wait = &events->waits[*link - 1];
+                if (!epoll_alive || !kernel_object_held(instance->objects, record->id, wait->pid))
+                    free_shared_wait(events, link);
+                else link = &wait->next;
+            }
             for (uint32_t *link = &record->watch_head; *link;) {
                 KernelSharedEpollWatch *watch = &events->watches[*link - 1];
                 if (!epoll_alive || (watch->target_kind != KERNEL_EPOLL_UNIX &&
@@ -144,6 +179,7 @@ static KernelEvent *event_new(Instance *instance, unsigned kind, unsigned flags)
         events_lock(instance);
         KernelEventRecord *record = &instance->events->records[id.index];
         while (record->watch_head) free_shared_watch(instance->events, &record->watch_head);
+        while (record->wait_head) free_shared_wait(instance->events, &record->wait_head);
         *record = (KernelEventRecord){.id = id, .kind = kind, .flags = flags};
         events_unlock(instance);
         event_bind(event, instance, id, record);
@@ -174,6 +210,7 @@ static void event_close(void *obj) {
     if (event->instance) {
         GuestFileDescription **wrappers = event->instance->description_files;
         if (wrappers && wrappers[event->id.index] == event->wrapper) wrappers[event->id.index] = NULL;
+        if (event->epoll_wake.point) kernel_wake_unwatch(event->instance->wake, &event->epoll_wake);
         kernel_wake_unwatch(event->instance->wake, &event->watch);
         kernel_object_put(event->instance->objects, event->id);
         kernel_wake_notify(event->instance->wake, &event->instance->events->changed, GUEST_EVENT_IN);
@@ -208,6 +245,58 @@ static int event_set_flags(void *obj, unsigned open_flags) {
 // A signal the calling thread can take ends a wait that found nothing, with EINTR.
 static int signal_pending(void) { return kernel_current && kernel_signal_deliverable(kernel_current) != 0; }
 
+static int epoll_has_waiter(Instance *instance, const KernelEventRecord *epoll) {
+    uint32_t generation = atomic_load(&epoll->wake.in);
+    for (uint32_t link = epoll->wait_head; link;) {
+        const KernelSharedEpollWait *wait = &instance->events->waits[link - 1];
+        if (wait->wake_generation == generation &&
+            kernel_object_held(instance->objects, epoll->id, wait->pid)) return 1;
+        link = wait->next;
+    }
+    return 0;
+}
+
+// The source's ready masks are indexed by read and write access. Idle epolls may
+// receive an event along the way; a matching sleeper ends a selective wake.
+static void exclusive_notify(Instance *instance, KernelEpollExclusiveList *source, uint32_t direction,
+                             const uint32_t ready[2], int broadcast) {
+    KernelSharedEvents *events = instance->events;
+    int selective = !broadcast && (events->waits_used < KERNEL_INSTANCE_EPOLL_WAITERS || events->waits_free);
+    int delivered = 0;
+    for (uint32_t link = source->head; link;) {
+        KernelSharedEpollWatch *watch = &events->watches[link - 1];
+        link = watch->exclusive_next;
+        uint32_t mask = (watch->exclusive_access != KOPEN_WRONLY ? ready[0] : 0) |
+                        (watch->exclusive_access != KOPEN_RDONLY ? ready[1] : 0);
+        mask &= watch->event.flags | GUEST_EVENT_HUP | GUEST_EVENT_ERR;
+        if (!mask) watch->exclusive_queued = 0;
+        if (delivered || !(mask & direction) || !kernel_object_live(instance->objects, watch->target)) continue;
+        KernelEventRecord *epoll = &events->records[watch->exclusive_epoll.index];
+        if (!kernel_object_same(epoll->id, watch->exclusive_epoll)) continue;
+        watch->exclusive_queued = 1;
+        delivered = selective && epoll_has_waiter(instance, epoll);
+        kernel_wake_notify(instance->wake, &epoll->wake, GUEST_EVENT_IN);
+    }
+}
+
+static void eventfd_exclusive_notify(KernelEvent *event, uint32_t direction) {
+    KernelEpollExclusiveList *source = &event->record->exclusive_waiters;
+    if (!source->head) return;
+    uint32_t mask = guest_event_counter_ready(event->record->counter);
+    exclusive_notify(event->instance, source, direction, (uint32_t[2]){mask, mask}, 0);
+}
+
+void kernel_shared_epoll_fifo_changed(Instance *instance, KernelObjectId source, uint32_t direction, int broadcast) {
+    if (!kernel_object_valid(source)) return;
+    KernelEpollFifoSource *fifo = &instance->events->fifo_sources[source.index - 1];
+    if (!atomic_load_explicit(&fifo->waiters.head, memory_order_relaxed)) return;
+    events_lock(instance);
+    uint32_t ready[2];
+    if (fifo->generation == source.generation && kernel_shared_fifo_source_ready(instance, source, ready))
+        exclusive_notify(instance, &fifo->waiters, guest_poll_with_normal(direction), ready, broadcast);
+    events_unlock(instance);
+}
+
 static int64_t eventfd_read(void *obj, void *buf, size_t len, unsigned open_flags) {
     (void)open_flags;
     if (len < sizeof(uint64_t)) return -LINUX_EINVAL;
@@ -216,6 +305,7 @@ static int64_t eventfd_read(void *obj, void *buf, size_t len, unsigned open_flag
     event_lock(ev);
     int err = guest_event_counter_read(&ev->record->counter, &value);
     if (err == -LINUX_EAGAIN) event_arm(ev);
+    if (!err) eventfd_exclusive_notify(ev, GUEST_EVENT_OUT);
     event_unlock(ev);
     if (err) return err;
     memcpy(buf, &value, sizeof(value));
@@ -225,13 +315,14 @@ static int64_t eventfd_read(void *obj, void *buf, size_t len, unsigned open_flag
 
 static int64_t eventfd_write(void *obj, const void *buf, size_t len, unsigned open_flags) {
     (void)open_flags;
-    if (len < sizeof(uint64_t)) return -LINUX_EINVAL;
+    if (len != sizeof(uint64_t)) return -LINUX_EINVAL;
     uint64_t value = 0;
     memcpy(&value, buf, sizeof(value));
     KernelEvent *ev = obj;
     event_lock(ev);
     int err = guest_event_counter_write(&ev->record->counter, value);
     if (err == -LINUX_EAGAIN) event_arm(ev);
+    if (!err) eventfd_exclusive_notify(ev, GUEST_EVENT_IN);
     event_unlock(ev);
     if (err) return err;
     event_notify(ev, GUEST_EVENT_IN);
@@ -277,6 +368,8 @@ static int eventfd_snapshot(void *obj, SnapshotWriter *out) {
 
 static const KernelFileOps eventfd_ops = {
     .scope = KSCOPE_INSTANCE,
+    .fixed_write_size = sizeof(uint64_t),
+    .write_each_iovec = 1,
     .check_empty_read = 1,
     .check_empty_write = 1,
     .description_created = event_description_created,
@@ -329,16 +422,7 @@ static int64_t timer_now_ns(int clockid) {
 
 static int64_t timer_wait_deadline_ns(int clockid, int64_t target_ns) {
     if (clockid != KERNEL_CLOCK_REALTIME) return target_ns;
-    int64_t now_rt = kernel_clock_realtime_ns();
-    int64_t now_mono = kernel_clock_monotonic_ns();
-    if (target_ns <= now_rt) return now_mono;
-
-    // The waiters sleep on monotonic time. Recheck wall-clock timers even when no event
-    // wakes the waiter, since a clock step can make the previously computed deadline stale.
-    int64_t next_check = now_rt > INT64_MAX - TIMERFD_REALTIME_RECHECK_NS
-        ? INT64_MAX : now_rt + TIMERFD_REALTIME_RECHECK_NS;
-    int64_t delta = target_ns <= next_check ? target_ns - now_rt : TIMERFD_REALTIME_RECHECK_NS;
-    return (now_mono > INT64_MAX - delta) ? INT64_MAX : now_mono + delta;
+    return kernel_clock_recheck_deadline_ns(target_ns, kernel_clock_realtime_ns());
 }
 
 void kernel_timerfd_monitor_realtime(Instance *instance) {
@@ -422,7 +506,8 @@ static uint32_t timerfd_poll_mask(void *obj) {
     return ready ? GUEST_EVENT_IN : 0;
 }
 
-static int64_t timerfd_next_deadline_ns(void *obj) {
+static int64_t timerfd_next_deadline_ns(void *obj, uint32_t interest) {
+    if (!(interest & GUEST_EVENT_IN)) return -1;
     KernelEvent *t = obj;
     event_lock(t);
     if (t->record->timer.cancelled || t->record->timer.pending_expirations) {
@@ -589,7 +674,7 @@ int64_t kernel_timerfd_settime(GuestFdTable *table, int fd, int flags,
     if (!cancel_on_set || value_ns) timer->cancelled = 0;
     timer->pending_expirations = 0;
     timer->armed = value_ns != 0;
-    timer->interval_ns = timer->armed ? interval_ns : 0;
+    timer->interval_ns = interval_ns;
     timer->expiry_ns = value_ns;
     timer->deadline_clockid = timer->creation_clockid;
     if (timer->armed && !(flags & LINUX_TFD_TIMER_ABSTIME)) {
@@ -656,6 +741,7 @@ typedef struct EpollWatch {
     // Edge-triggered: the events that were ready but not reported (no edge) when the wait last
     // looked. A host wait for them would return at once, since the host's readiness is level.
     uint32_t suppressed_mask;
+    KernelEpollObservation nested;
     int exclusive; // added with EPOLLEXCLUSIVE, which no EPOLL_CTL_MOD may change
 } EpollWatch;
 
@@ -670,7 +756,7 @@ struct KernelEpoll {
 
 static const KernelFileOps epoll_ops;
 static uint32_t epoll_poll_mask(void *obj);
-static int64_t epoll_poll_deadline(void *obj);
+static int64_t epoll_poll_deadline(void *obj, uint32_t interest);
 
 static KernelWaiterQueue *epoll_poll_queue(void *obj, int for_write) {
     (void)for_write;
@@ -842,7 +928,7 @@ static int shared_snapshot(KernelEpoll *ep, SnapshotWriter *out) {
     for (uint32_t link = shared->record->watch_head; link; link = events->watches[link - 1].next) {
         const KernelSharedEpollWatch *watch = &events->watches[link - 1];
         snapshot_put_u32(out, (uint32_t)watch->fd);
-        snapshot_put_u32(out, watch->event.flags);
+        snapshot_put_u32(out, watch->event.flags | (watch->exclusive ? EPOLL_EXCLUSIVE : 0));
         snapshot_put_u64(out, watch->event.data);
         snapshot_put_u8(out, watch->armed);
     }
@@ -864,7 +950,7 @@ static int epoll_snapshot(void *obj, SnapshotWriter *out) {
     for (const EpollWatch *w = ep->watches; w; w = w->next) {
         if (guest_fd_file(ep->reg->files, w->fd) != w->file) return -LINUX_ENOTSUP;
         snapshot_put_u32(out, (uint32_t)w->fd);
-        snapshot_put_u32(out, w->event.flags);
+        snapshot_put_u32(out, w->event.flags | (w->exclusive ? EPOLL_EXCLUSIVE : 0));
         snapshot_put_u64(out, w->event.data);
         snapshot_put_u8(out, (uint8_t)w->armed);
     }
@@ -988,13 +1074,9 @@ int kernel_event_file_adopt(Instance *instance, KernelEpollRegistry *reg, Kernel
     return 0;
 }
 
-static int can_watch_resource(KernelEpollRegistry *reg, GuestFdResource res) {
-    if (res.kind == GUEST_FILE_KERNEL) {
-        if (res.ops == &epoll_ops) return -LINUX_EINVAL;
-        return (res.ops && res.ops->poll_mask) ? 0 : -LINUX_EPERM;
-    }
-    if (reg->host_poll.can_epoll && reg->host_poll.can_epoll(res)) return 0;
-    return -LINUX_EPERM;
+static int resource_can_epoll(KernelEpollRegistry *reg, GuestFdResource res) {
+    if (res.kind == GUEST_FILE_KERNEL) return res.ops && res.ops->poll_mask;
+    return reg->host_poll.can_epoll && reg->host_poll.can_epoll(res);
 }
 
 // The generations an edge-triggered watch compares: a kernel object's wait queues count its
@@ -1016,38 +1098,58 @@ static void snapshot_edge_gens(const GuestFileDescription *file, uint64_t *gen_r
 }
 
 static int validate_epoll_event(int op, GuestFdResource target, GuestFdEvent *event, int *exclusive) {
-    // EPOLLPRI, the RDNORM/RDBAND/WRNORM/WRBAND/MSG bits, EPOLLWAKEUP and EPOLLEXCLUSIVE are
-    // accepted as Linux accepts them. EPOLLEXCLUSIVE (nginx's listening sockets) only keeps a
-    // wakeup from reaching every waiter, so every waiter is woken here; EPOLLWAKEUP needs no
-    // suspend to hold off.
-    enum {
-        PRI = 0x002, NORM_BAND_MSG = 0x040 | 0x080 | 0x100 | 0x200 | 0x400,
-        WAKEUP = 1u << 29, EXCLUSIVE = 1u << 28,
-    };
-    uint32_t allowed = GUEST_EVENT_IN | GUEST_EVENT_OUT | GUEST_EVENT_ERR | GUEST_EVENT_HUP |
-                       GUEST_EVENT_RDHUP | GUEST_EVENT_EDGE | GUEST_EVENT_ONESHOT | PRI | NORM_BAND_MSG |
-                       WAKEUP | EXCLUSIVE;
-    if (event->flags & ~allowed) return -LINUX_EINVAL;
-    if (event->flags & EXCLUSIVE) {
-        uint32_t exclusive_ok = GUEST_EVENT_IN | GUEST_EVENT_OUT | 0x040 | 0x080 | 0x100 | 0x200 |
-                                GUEST_EVENT_ERR | GUEST_EVENT_HUP | WAKEUP | GUEST_EVENT_EDGE | EXCLUSIVE;
+    enum { WAKEUP = 1u << 29 };
+    *exclusive = (event->flags & EPOLL_EXCLUSIVE) != 0;
+    // Ordinary registrations keep their interest mask and only report bits the source signals.
+    // Linux restricts the mask for exclusive registrations.
+    if (*exclusive) {
+        uint32_t exclusive_ok = GUEST_EVENT_IN | GUEST_EVENT_OUT |
+                                GUEST_EVENT_ERR | GUEST_EVENT_HUP | WAKEUP | GUEST_EVENT_EDGE | EPOLL_EXCLUSIVE;
         if (op == GUEST_EVENT_MOD || (event->flags & ~exclusive_ok) ||
             (target.kind == GUEST_FILE_KERNEL && target.ops == &epoll_ops))
             return -LINUX_EINVAL;
     }
-    *exclusive = (event->flags & EXCLUSIVE) != 0;
-    event->flags &= ~(uint32_t)(WAKEUP | EXCLUSIVE);
+    // EPOLLWAKEUP needs no suspend to hold off.
+    event->flags &= ~(uint32_t)(WAKEUP | EPOLL_EXCLUSIVE);
     return 0;
 }
 
-static int shared_epoll_ctl(KernelEvent *ep, int op, int fd, GuestFdResource resource,
-                            KernelObjectId target, int kind, GuestFdEvent event) {
-    KernelSharedEvents *events = ep->instance->events;
-    int exclusive = 0;
-    if (op != GUEST_EVENT_DEL) {
-        int result = validate_epoll_event(op, resource, &event, &exclusive);
-        if (result) return result;
+static void link_shared_exclusive(KernelEvent *epoll, uint32_t index) {
+    KernelSharedEvents *events = epoll->instance->events;
+    KernelSharedEpollWatch *watch = &events->watches[index - 1];
+    KernelEpollExclusiveList *list;
+    uint32_t ready;
+    unsigned access = KOPEN_RDWR;
+    if (watch->target_kind == KERNEL_EPOLL_FIFO) {
+        if (!kernel_shared_fifo_watch_source(epoll->instance, watch->target, &watch->exclusive_source, &access, &ready))
+            return;
+        KernelEpollFifoSource *fifo = &events->fifo_sources[watch->exclusive_source.index - 1];
+        list = &fifo->waiters;
+        if (fifo->generation != watch->exclusive_source.generation) {
+            fifo->generation = watch->exclusive_source.generation;
+            list->head = list->tail = 0;
+        }
+    } else if (watch->target_kind == KERNEL_EPOLL_EVENT &&
+               events->records[watch->target.index].kind == KERNEL_EVENT_COUNTER) {
+        KernelEventRecord *counter = &events->records[watch->target.index];
+        watch->exclusive_source = watch->target;
+        list = &counter->exclusive_waiters;
+        ready = guest_event_counter_ready(counter->counter);
+    } else {
+        return;
     }
+    watch->exclusive_epoll = epoll->id;
+    watch->exclusive_access = (uint8_t)access;
+    watch->exclusive_queued = (ready & (watch->event.flags | GUEST_EVENT_HUP | GUEST_EVENT_ERR)) != 0;
+    watch->exclusive_prev = list->tail;
+    if (list->tail) events->watches[list->tail - 1].exclusive_next = index;
+    else list->head = index;
+    list->tail = index;
+}
+
+static int shared_epoll_ctl(KernelEvent *ep, int op, int fd, GuestFdResource resource,
+                            KernelObjectId target, int kind, GuestFdEvent event, int exclusive) {
+    KernelSharedEvents *events = ep->instance->events;
     event_lock(ep);
     uint32_t *link = shared_watch_link(ep, target, fd);
     int result = 0;
@@ -1081,6 +1183,7 @@ static int shared_epoll_ctl(KernelEvent *ep, int op, int fd, GuestFdResource res
             *watch = (KernelSharedEpollWatch){.next = next, .target = target, .fd = fd, .event = event,
                                              .armed = 1, .initial_edge = 1, .exclusive = (uint8_t)exclusive,
                                              .target_kind = (uint8_t)kind};
+            if (exclusive) link_shared_exclusive(ep, *link);
             if (kind == KERNEL_EPOLL_HOST && op == GUEST_EVENT_ADD) {
                 KernelHostReady *ready = &events->host_ready[target.index];
                 if (ready->generation != target.generation)
@@ -1091,6 +1194,7 @@ static int shared_epoll_ctl(KernelEvent *ep, int op, int fd, GuestFdResource res
     }
     event_unlock(ep);
     if (!result) {
+        kernel_wake_notify(ep->instance->wake, &ep->record->wake, GUEST_EVENT_IN);
         kernel_wake_notify(ep->instance->wake, &events->changed, GUEST_EVENT_IN);
         if (kind == KERNEL_EPOLL_HOST)
             kernel_wake_notify(ep->instance->wake, &events->host_requests, GUEST_EVENT_IN);
@@ -1101,26 +1205,33 @@ static int shared_epoll_ctl(KernelEvent *ep, int op, int fd, GuestFdResource res
 int64_t kernel_epoll_ctl(KernelEpollRegistry *reg, int epfd, int op, int fd, GuestFdEvent event) {
     const GuestFdResource *ep_res = guest_fd_get(reg->files, epfd);
     if (!ep_res) return -LINUX_EBADF;
-    if (ep_res->kind != GUEST_FILE_KERNEL || ep_res->ops != &epoll_ops) return -LINUX_EINVAL;
-    if (epfd == fd) return -LINUX_EINVAL;
 
     GuestFileDescription *target_file = guest_fd_file(reg->files, fd);
     if (!target_file) return -LINUX_EBADF;
     GuestFdResource target_res = *guest_file_resource(target_file);
+    if (!resource_can_epoll(reg, target_res)) return -LINUX_EPERM;
+    if (ep_res->kind != GUEST_FILE_KERNEL || ep_res->ops != &epoll_ops) return -LINUX_EINVAL;
 
     KernelEpoll *ep = ep_res->metadata;
     if (target_res.ops == &epoll_ops && target_res.metadata == ep) return -LINUX_EINVAL;
-    KernelObjectId target;
     if (op != GUEST_EVENT_ADD && op != GUEST_EVENT_DEL && op != GUEST_EVENT_MOD) return -LINUX_EINVAL;
+
+    // Event validation precedes interest lookup for both local and shared epolls.
+    int exclusive = 0;
+    if (op != GUEST_EVENT_DEL) {
+        int error = validate_epoll_event(op, target_res, &event, &exclusive);
+        if (error) return error;
+    }
     EpollWatch **link = &ep->watches;
     while (*link && ((*link)->fd != fd || (*link)->file != target_file))
         link = &(*link)->next;
     // A socket may have acquired a shared description after this local watch was registered.
     if (!*link && ep->shared) {
+        KernelObjectId target;
         int host;
         int shared = watch_target(&target_res, op == GUEST_EVENT_ADD, &target, &host);
         if (shared < 0) return shared;
-        if (shared) return shared_epoll_ctl(ep->shared, op, fd, target_res, target, host, event);
+        if (shared) return shared_epoll_ctl(ep->shared, op, fd, target_res, target, host, event, exclusive);
     }
     if (op == GUEST_EVENT_DEL) {
         if (!*link) return -LINUX_ENOENT;
@@ -1132,17 +1243,12 @@ int64_t kernel_epoll_ctl(KernelEpollRegistry *reg, int epfd, int op, int fd, Gue
         kernel_wq_notify(&ep->ctrl_wq, GUEST_EVENT_HUP);
         return 0;
     }
-    if (op != GUEST_EVENT_ADD && op != GUEST_EVENT_MOD) return -LINUX_EINVAL;
     if (op == GUEST_EVENT_ADD && *link) return -LINUX_EEXIST;
     if (op == GUEST_EVENT_MOD && !*link) return -LINUX_ENOENT;
-
-    int exclusive;
-    int error = validate_epoll_event(op, target_res, &event, &exclusive);
-    if (error) return error;
     if (op == GUEST_EVENT_MOD && (*link)->exclusive) return -LINUX_EINVAL;
 
-    int ok = can_watch_resource(reg, target_res);
-    if (ok < 0) return ok;
+    // Nested epoll requires the shared interest table's graph.
+    if (target_res.ops == &epoll_ops) return -LINUX_EINVAL;
 
     EpollWatch *w;
     if (op == GUEST_EVENT_ADD) {
@@ -1170,6 +1276,7 @@ int64_t kernel_epoll_ctl(KernelEpollRegistry *reg, int epfd, int op, int fd, Gue
     w->armed = 1;
     w->initial_edge = 1;
     w->last_delivered_mask = 0;
+    w->nested = (KernelEpollObservation){0};
     snapshot_edge_gens(target_file, &w->seen_gen_rd, &w->seen_gen_wr);
     kernel_wq_notify(&ep->ctrl_wq, GUEST_EVENT_IN);
     return 0;
@@ -1223,8 +1330,8 @@ static int epoll_link(KernelSnapshotRestore *restore, uint32_t version, Snapshot
 const KernelSnapshotFileKind kernel_epoll_snapshot_kind = {KERNEL_SNAPSHOT_FILE_EPOLL, 0, epoll_restore, epoll_link};
 
 static uint32_t poll_resource_now(KernelEpollRegistry *reg, GuestFdResource res, uint32_t req_mask) {
-    if (res.kind == GUEST_FILE_KERNEL && res.ops && res.ops->poll_mask)
-        return res.ops->poll_mask(res.metadata);
+    if (res.kind == GUEST_FILE_KERNEL)
+        return res.ops && res.ops->poll_mask ? res.ops->poll_mask(res.metadata) : GUEST_EVENT_DEFAULT_POLL;
     uintptr_t sock = 0;
     if (reg->host_poll.is_host_socket && reg->host_poll.is_host_socket(res, &sock)) {
         if (reg->host_poll.poll_socket_now) return reg->host_poll.poll_socket_now(res, req_mask);
@@ -1233,7 +1340,7 @@ static uint32_t poll_resource_now(KernelEpollRegistry *reg, GuestFdResource res,
     uint32_t out = 0;
     if (reg->host_poll.poll_other && reg->host_poll.poll_other(res, req_mask, &out))
         return out;
-    return GUEST_EVENT_IN | GUEST_EVENT_OUT;
+    return GUEST_EVENT_DEFAULT_POLL;
 }
 
 static KernelHostPollSample *sample_watches(KernelEpollRegistry *reg, const KernelEpoll *ep,
@@ -1298,8 +1405,8 @@ static void win_drain_self_wake(KernelEpollRegistry *reg) {
 static short linux_to_wsapoll_events(uint32_t mask) {
     // NEVER pass POLLERR or POLLHUP to WSAPoll().events (causes WSAEINVAL on Windows).
     short ev = 0;
-    if (mask & (GUEST_EVENT_IN | LINUX_POLLRDNORM))  ev |= POLLRDNORM;
-    if (mask & (GUEST_EVENT_OUT | LINUX_POLLWRNORM)) ev |= POLLWRNORM;
+    if (mask & (GUEST_EVENT_IN | GUEST_EVENT_RDNORM))  ev |= POLLRDNORM;
+    if (mask & (GUEST_EVENT_OUT | GUEST_EVENT_WRNORM)) ev |= POLLWRNORM;
     return ev;
 }
 #endif
@@ -1384,15 +1491,12 @@ static void sleep_on(KernelEpollRegistry *reg, KernelThreadBlocker *blocker, Ker
     SleepHolds holds = {sleeping_holds, subs, nsubs, ep};
     sleeping_holds = &holds;
     if (reg->hooks.unlock_before_sleep) reg->hooks.unlock_before_sleep(reg->hooks.ctx);
-    if (nnatives) {
-        reg->host_poll.wait_native(natives, nnatives, blocker, deadline_ns);
-    } else {
-        if (has_native) {
-            int64_t cap = kernel_clock_monotonic_ns() + 5000000LL;
-            if (deadline_ns < 0 || cap < deadline_ns) deadline_ns = cap;
-        }
-        kernel_blocker_wait_interruptible(blocker, deadline_ns);
+    if (!nnatives && has_native) {
+        int64_t cap = kernel_clock_monotonic_ns() + 5000000LL;
+        if (deadline_ns < 0 || cap < deadline_ns) deadline_ns = cap;
     }
+    if (reg->host_poll.wait_native) reg->host_poll.wait_native(natives, nnatives, blocker, deadline_ns);
+    else kernel_blocker_wait_interruptible(blocker, deadline_ns);
     if (reg->hooks.lock_after_sleep) reg->hooks.lock_after_sleep(reg->hooks.ctx);
     for (SleepHolds **link = &sleeping_holds; *link; link = &(*link)->next)
         if (*link == &holds) {
@@ -1417,19 +1521,31 @@ static uint32_t edge_wait_events(const EpollWatch *w, GuestFdResource res, int *
     // The host reports a hang-up or an error whatever it is asked for.
     if (w->suppressed_mask & (GUEST_EVENT_HUP | GUEST_EVENT_ERR)) return 0;
     events &= ~w->suppressed_mask;
-    return (events & (GUEST_EVENT_IN | GUEST_EVENT_OUT | GUEST_EVENT_RDHUP)) ? events : 0;
+    return (events & (GUEST_EVENT_DEFAULT_POLL | GUEST_EVENT_RDHUP)) ? events : 0;
 }
 
 typedef struct {
     Instance *instance;
     int64_t *deadline;
-    uint8_t nested_ready[KERNEL_OBJECTS]; // 0 unknown, 1 visited, 2 readable
+    uint8_t nested_state[KERNEL_OBJECTS];
 } SharedEpollScan;
 
-static int shared_epoll_readable(SharedEpollScan *scan, KernelObjectId id);
+enum { EPOLL_SCAN_VISITED = 1, EPOLL_SCAN_READY = 2, EPOLL_SCAN_OBSERVED = 4 };
 
-// Look at a watch without consuming it when an enclosing epoll tests readiness.
-static int shared_watch_ready(SharedEpollScan *scan, KernelSharedEpollWatch *watch, int consume, uint32_t *mask) {
+static int shared_epoll_readable(SharedEpollScan *scan, KernelObjectId id, int observe);
+
+static uint32_t readiness_edges(KernelEpollObservation *previous, uint32_t ready, uint64_t in, uint64_t out,
+                                int remember) {
+    uint32_t edge = ready & ~previous->ready;
+    if (in != previous->in) edge |= ready & (GUEST_EVENT_IN | GUEST_EVENT_RDNORM);
+    if (out != previous->out) edge |= ready & (GUEST_EVENT_OUT | GUEST_EVENT_WRNORM);
+    if (remember) *previous = (KernelEpollObservation){.in = in, .out = out, .ready = ready};
+    return edge;
+}
+
+// Enclosing epolls sample readiness and its changes without consuming the child's interests.
+static int shared_watch_ready(SharedEpollScan *scan, KernelSharedEpollWatch *watch, int consume, uint32_t *mask,
+                              int *changed) {
     Instance *instance = scan->instance;
     KernelSharedEvents *events = instance->events;
     uint32_t ready = 0, generation_in = 0, generation_out = 0;
@@ -1440,7 +1556,10 @@ static int shared_watch_ready(SharedEpollScan *scan, KernelSharedEpollWatch *wat
     *mask = 0;
     if (!live || !watch->armed) return live;
     KernelEventRecord *target = watch->target_kind == KERNEL_EPOLL_EVENT ? &events->records[watch->target.index] : NULL;
-    if (watch->target_kind == KERNEL_EPOLL_HOST) {
+    int edge_triggered = (watch->event.flags & GUEST_EVENT_EDGE) != 0;
+    if (watch->target_kind == KERNEL_EPOLL_UNIX) {
+        ready = guest_poll_with_normal(ready);
+    } else if (watch->target_kind == KERNEL_EPOLL_HOST) {
         const KernelHostReady *host = &events->host_ready[watch->target.index];
         if (host->generation == watch->target.generation) {
             ready = host->mask | host->synthetic;
@@ -1461,89 +1580,104 @@ static int shared_watch_ready(SharedEpollScan *scan, KernelSharedEpollWatch *wat
             int64_t mono = timer_wait_deadline_ns(target->timer.deadline_clockid, expiry);
             if (*scan->deadline < 0 || mono < *scan->deadline) *scan->deadline = mono;
         }
-    } else if (target && target->kind == KERNEL_EVENT_EPOLL && (watch->event.flags & GUEST_EVENT_IN)) {
-        if (shared_epoll_readable(scan, watch->target)) ready = GUEST_EVENT_IN;
+    } else if (target && target->kind == KERNEL_EVENT_EPOLL &&
+               (watch->event.flags & (GUEST_EVENT_IN | GUEST_EVENT_RDNORM))) {
+        if (shared_epoll_readable(scan, watch->target, edge_triggered || changed != NULL))
+            ready = GUEST_EVENT_IN | GUEST_EVENT_RDNORM;
+        generation_in = target->epoll_read_generation;
+    }
+    if (target && target->kind != KERNEL_EVENT_EPOLL && (edge_triggered || changed)) {
+        generation_in = atomic_load(&target->wake.in);
+        generation_out = atomic_load(&target->wake.out);
     }
     ready &= watch->event.flags | GUEST_EVENT_ERR | GUEST_EVENT_HUP;
-    if (watch->event.flags & GUEST_EVENT_EDGE) {
-        if (target) {
-            generation_in = atomic_load(&target->wake.in);
-            generation_out = atomic_load(&target->wake.out);
-        }
-        uint32_t edge = ready & ~watch->last_ready;
-        if (generation_in != watch->seen_in) edge |= ready & GUEST_EVENT_IN;
-        if (generation_out != watch->seen_out) edge |= ready & GUEST_EVENT_OUT;
-        if (consume || !ready) {
-            watch->seen_in = generation_in;
-            watch->seen_out = generation_out;
-            watch->last_ready = ready;
-        }
+    if (watch->exclusive_epoll.index) {
+        if (!watch->exclusive_queued) ready = 0;
+        if (consume && (watch->event.flags & GUEST_EVENT_EDGE)) watch->exclusive_queued = 0;
+    } else if (edge_triggered) {
+        uint32_t edge = readiness_edges(&watch->delivered, ready, generation_in, generation_out, consume || !ready);
         if (!watch->initial_edge) ready = edge;
     }
+    if (changed && readiness_edges(&watch->nested, ready, generation_in, generation_out, 1)) *changed = 1;
     *mask = ready;
     return 1;
 }
 
-static int shared_epoll_readable(SharedEpollScan *scan, KernelObjectId id) {
-    uint8_t *ready = &scan->nested_ready[id.index];
-    if (*ready) return *ready == 2;
-    *ready = 1;
+// Inspect a process-local interest list without consuming its ready events.
+static int local_epoll_readable(KernelEpoll *ep, int64_t *deadline, int *changed) {
+    int ready = 0;
+    for (EpollWatch *watch = ep->watches; watch; watch = watch->next) {
+        if (!watch->armed) continue;
+        GuestFdResource resource = *guest_file_resource(watch->file);
+        uint32_t mask = poll_resource_now(ep->reg, resource, watch->event.flags);
+        mask &= watch->event.flags | GUEST_EVENT_ERR | GUEST_EVENT_HUP;
+        uint64_t rd = 0, wr = 0;
+        int edge = (watch->event.flags & GUEST_EVENT_EDGE) && !watch->initial_edge;
+        if (mask && (changed || edge)) snapshot_edge_gens(watch->file, &rd, &wr);
+        if (edge && rd == watch->seen_gen_rd && wr == watch->seen_gen_wr) mask &= ~watch->last_delivered_mask;
+        if (changed && readiness_edges(&watch->nested, mask, rd, wr, 1)) *changed = 1;
+        if (mask) {
+            if (!changed) return 1;
+            ready = 1;
+            continue;
+        }
+        // This epoll's wait queue does not receive all of its local sources' transitions.
+        int64_t check = kernel_clock_monotonic_ns() + EDGE_RECHECK_NS;
+        if (*deadline < 0 || check < *deadline) *deadline = check;
+    }
+    return ready;
+}
+
+static int shared_epoll_readable(SharedEpollScan *scan, KernelObjectId id, int observe) {
+    uint8_t *state = &scan->nested_state[id.index];
+    if (*state && (!observe || (*state & EPOLL_SCAN_OBSERVED))) return (*state & EPOLL_SCAN_READY) != 0;
+    *state = EPOLL_SCAN_VISITED | (observe ? EPOLL_SCAN_OBSERVED : 0);
     KernelSharedEvents *events = scan->instance->events;
-    for (uint32_t link = events->records[id.index].watch_head; link; link = events->watches[link - 1].next) {
+    KernelEventRecord *epoll = &events->records[id.index];
+    int changed = 0;
+    // A second source may supply an edge while the first one remains readable.
+    for (uint32_t link = epoll->watch_head; link; link = events->watches[link - 1].next) {
         uint32_t mask;
-        if (shared_watch_ready(scan, &events->watches[link - 1], 0, &mask) && mask) {
-            *ready = 2;
-            return 1;
+        if (shared_watch_ready(scan, &events->watches[link - 1], 0, &mask, observe ? &changed : NULL) && mask) {
+            *state |= EPOLL_SCAN_READY;
+            if (!observe) return 1;
         }
     }
     // A locally watched resource (for example, an unshared Darwin socket) can
     // also make this epoll readable for waiters in the same process.
     GuestFileDescription *file = scan->instance->description_files ? scan->instance->description_files[id.index] : NULL;
-    if (file) {
-        KernelEpoll *ep = guest_file_resource(file)->metadata;
-        for (const EpollWatch *watch = ep->watches; watch; watch = watch->next) {
-            if (!watch->armed) continue;
-            GuestFdResource resource = *guest_file_resource(watch->file);
-            uint32_t mask = poll_resource_now(ep->reg, resource, watch->event.flags);
-            mask &= watch->event.flags | GUEST_EVENT_ERR | GUEST_EVENT_HUP;
-            if (mask && (watch->event.flags & GUEST_EVENT_EDGE) && !watch->initial_edge) {
-                uint64_t rd, wr;
-                snapshot_edge_gens(watch->file, &rd, &wr);
-                if (rd == watch->seen_gen_rd && wr == watch->seen_gen_wr) mask &= ~watch->last_delivered_mask;
-            }
-            if (mask) {
-                *ready = 2;
-                return 1;
-            }
-            int64_t check = kernel_clock_monotonic_ns() + EDGE_RECHECK_NS;
-            if (*scan->deadline < 0 || check < *scan->deadline) *scan->deadline = check;
-        }
-    }
-    return 0;
+    if (file && local_epoll_readable(guest_file_resource(file)->metadata, scan->deadline, observe ? &changed : NULL))
+        *state |= EPOLL_SCAN_READY;
+    if (changed) ++epoll->epoll_read_generation;
+    return (*state & EPOLL_SCAN_READY) != 0;
 }
 
 static int epoll_poll_ready(KernelEpoll *ep, int64_t *deadline) {
-    if (!ep->shared) return 0;
+    if (!ep->shared) return local_epoll_readable(ep, deadline, NULL);
     Instance *instance = ep->shared->instance;
     if (instance->host_ready) kernel_host_ready_sample(instance->host_ready);
     SharedEpollScan scan = {.instance = instance, .deadline = deadline};
     event_lock(ep->shared);
-    int ready = shared_epoll_readable(&scan, ep->shared->id);
+    int ready = shared_epoll_readable(&scan, ep->shared->id, 0);
     event_unlock(ep->shared);
     return ready;
 }
 
 static uint32_t epoll_poll_mask(void *obj) {
     int64_t deadline = -1;
-    return epoll_poll_ready(obj, &deadline) ? GUEST_EVENT_IN : 0;
+    return epoll_poll_ready(obj, &deadline) ? GUEST_EVENT_IN | GUEST_EVENT_RDNORM : 0;
 }
 
-static int64_t epoll_poll_deadline(void *obj) {
+static int64_t epoll_poll_deadline(void *obj, uint32_t interest) {
+    if (!(interest & (GUEST_EVENT_IN | GUEST_EVENT_RDNORM))) return -1;
     int64_t deadline = -1;
     return epoll_poll_ready(obj, &deadline) ? kernel_clock_monotonic_ns() : deadline;
 }
 
-static size_t shared_epoll_collect(KernelEpoll *epoll, GuestFdEvent *out, size_t capacity, int64_t *deadline) {
+enum { EPOLL_WAIT_EXCLUSIVE = 1, EPOLL_WAIT_BROADCAST = 2 };
+
+static size_t shared_epoll_collect(KernelEpoll *epoll, GuestFdEvent *out, size_t capacity, int64_t *deadline,
+                                   unsigned *wait_sources) {
     KernelEvent *ep = epoll->shared;
     KernelSharedEvents *events = ep->instance->events;
     SharedEpollScan scan = {.instance = ep->instance, .deadline = deadline};
@@ -1553,11 +1687,12 @@ static size_t shared_epoll_collect(KernelEpoll *epoll, GuestFdEvent *out, size_t
     while (*link && count < capacity) {
         KernelSharedEpollWatch *watch = &events->watches[*link - 1];
         uint32_t ready;
-        if (!shared_watch_ready(&scan, watch, 1, &ready)) {
+        if (!shared_watch_ready(&scan, watch, 1, &ready, NULL)) {
             free_shared_watch(events, link);
             continue;
         }
         link = &watch->next;
+        *wait_sources |= watch->exclusive_epoll.index ? EPOLL_WAIT_EXCLUSIVE : EPOLL_WAIT_BROADCAST;
         if (ready) {
             out[count++] = (GuestFdEvent){.flags = ready, .data = watch->event.data};
             watch->initial_edge = 0;
@@ -1576,20 +1711,41 @@ static size_t shared_epoll_collect(KernelEpoll *epoll, GuestFdEvent *out, size_t
     return count;
 }
 
+static uint32_t shared_epoll_begin_wait(KernelEvent *epoll, uint32_t generation) {
+    KernelSharedEvents *events = epoll->instance->events;
+    event_lock(epoll);
+    uint32_t index = events->waits_free;
+    if (index) events->waits_free = events->waits[index - 1].next;
+    else if (events->waits_used < KERNEL_INSTANCE_EPOLL_WAITERS) index = ++events->waits_used;
+    if (index) {
+        events->waits[index - 1] = (KernelSharedEpollWait){
+            .next = epoll->record->wait_head,
+            .pid = epoll->instance->processes->self,
+            .wake_generation = generation,
+        };
+        epoll->record->wait_head = index;
+    }
+    event_unlock(epoll);
+    return index;
+}
+
+static void shared_epoll_end_wait(KernelEvent *epoll, uint32_t index) {
+    if (!index) return;
+    KernelSharedEvents *events = epoll->instance->events;
+    event_lock(epoll);
+    uint32_t *link = &epoll->record->wait_head;
+    while (*link && *link != index) link = &events->waits[*link - 1].next;
+    if (*link) free_shared_wait(events, link);
+    event_unlock(epoll);
+}
+
 int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *events,
-                          size_t capacity, int timeout_ms) {
+                          size_t capacity, int64_t user_deadline_ns) {
     const GuestFdResource *ep_res = guest_fd_get(reg->files, epfd);
     if (!ep_res) return -LINUX_EBADF;
     if (ep_res->kind != GUEST_FILE_KERNEL || ep_res->ops != &epoll_ops) return -LINUX_EINVAL;
     KernelEpoll *ep = ep_res->metadata;
     GuestFileDescription *ep_ref = guest_fd_acquire(reg->files, epfd);
-
-    int64_t user_deadline_ns = -1;
-    if (timeout_ms >= 0) {
-        int64_t now = kernel_clock_monotonic_ns();
-        int64_t add = (int64_t)timeout_ms * 1000000LL;
-        user_deadline_ns = (now > INT64_MAX - add) ? INT64_MAX : now + add;
-    }
 
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
@@ -1599,11 +1755,15 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
         size_t count = 0;
         int64_t effective_deadline_ns = user_deadline_ns;
         KernelWakePoint *changed = ep->shared ? &ep->shared->instance->events->changed : NULL;
+        KernelWakePoint *epoll_wake = ep->shared ? &ep->shared->record->wake : NULL;
         uint32_t seen_in = changed ? atomic_load(&changed->in) : 0;
         uint32_t seen_out = changed ? atomic_load(&changed->out) : 0;
+        uint32_t epoll_seen = epoll_wake ? atomic_load(&epoll_wake->in) : 0;
+        unsigned wait_sources = 0;
         if (changed) {
             if (ep->shared->instance->host_ready) kernel_host_ready_sample(ep->shared->instance->host_ready);
-            count = shared_epoll_collect(ep, events, capacity, &effective_deadline_ns);
+            count = shared_epoll_collect(ep, events, capacity, &effective_deadline_ns, &wait_sources);
+            if (wait_sources == EPOLL_WAIT_EXCLUSIVE) changed = NULL;
         }
         size_t host_sock_count = 0;
         int has_other_native = 0;
@@ -1631,8 +1791,9 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
                     w->seen_gen_rd = g_rd;
                     w->seen_gen_wr = g_wr;
                 } else {
-                    int want_rd = (matched & (GUEST_EVENT_IN | GUEST_EVENT_HUP | GUEST_EVENT_RDHUP | GUEST_EVENT_ERR)) != 0;
-                    int want_wr = (matched & (GUEST_EVENT_OUT | GUEST_EVENT_ERR)) != 0;
+                    int want_rd = (matched & (GUEST_EVENT_IN | GUEST_EVENT_RDNORM | GUEST_EVENT_HUP | GUEST_EVENT_RDHUP |
+                                              GUEST_EVENT_ERR)) != 0;
+                    int want_wr = (matched & (GUEST_EVENT_OUT | GUEST_EVENT_WRNORM | GUEST_EVENT_ERR)) != 0;
                     int edge = w->initial_edge ||
                                (want_rd && g_rd != w->seen_gen_rd) ||
                                (want_wr && g_wr != w->seen_gen_wr) ||
@@ -1657,7 +1818,7 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
 
             // Track timers & host pollables in case we need to sleep.
             if (res.kind == GUEST_FILE_KERNEL && res.ops && res.ops->next_deadline_ns) {
-                int64_t tdl = res.ops->next_deadline_ns(res.metadata);
+                int64_t tdl = res.ops->next_deadline_ns(res.metadata, w->event.flags);
                 if (tdl >= 0 && (effective_deadline_ns < 0 || tdl < effective_deadline_ns))
                     effective_deadline_ns = tdl;
             }
@@ -1669,7 +1830,7 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
         }
         if (samples && samples != local_samples) free(samples);
 
-        if (count > 0 || timeout_ms == 0) {
+        if (count > 0 || user_deadline_ns == 0) {
             result = (int64_t)count;
             break;
         }
@@ -1684,7 +1845,7 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
 
         // Subscribe to epoll's ctrl_wq + all watched kernel objects' WaiterQueues, and hold the
         // host resources the host sleeps on.
-        size_t max_subs = 1 + (changed != NULL) + ep->watch_count * 2;
+        size_t max_subs = 1 + (changed != NULL) + (epoll_wake != NULL) + ep->watch_count * 2;
         SubscribedWaiter stack_subs[64];
         KernelHostWait stack_natives[32];
         SubscribedWaiter *subs = max_subs <= 64 ? stack_subs : calloc(max_subs, sizeof(*subs));
@@ -1708,6 +1869,12 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
         ++nsubs;
 
         int any_ready_after_sub = 0;
+        if (epoll_wake) {
+            KernelWaiterQueue *queue = &ep->shared->epoll_wake.queue;
+            subs[nsubs] = (SubscribedWaiter){.q = queue, .w = {.blocker = &blocker}};
+            kernel_wq_add(queue, &subs[nsubs++].w);
+            kernel_wake_arm(ep->shared->instance->wake, epoll_wake);
+        }
         if (changed) {
             KernelWaiterQueue *queue = &ep->shared->watch.queue;
             subs[nsubs] = (SubscribedWaiter){.q = queue, .w = {.blocker = &blocker}};
@@ -1748,8 +1915,9 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
                     if (m && (w->event.flags & GUEST_EVENT_EDGE)) {
                         uint64_t g_rd = 0, g_wr = 0;
                         snapshot_edge_gens(w->file, &g_rd, &g_wr);
-                        int want_rd = (m & (GUEST_EVENT_IN | GUEST_EVENT_HUP | GUEST_EVENT_RDHUP | GUEST_EVENT_ERR)) != 0;
-                        int want_wr = (m & (GUEST_EVENT_OUT | GUEST_EVENT_ERR)) != 0;
+                        int want_rd = (m & (GUEST_EVENT_IN | GUEST_EVENT_RDNORM | GUEST_EVENT_HUP | GUEST_EVENT_RDHUP |
+                                            GUEST_EVENT_ERR)) != 0;
+                        int want_wr = (m & (GUEST_EVENT_OUT | GUEST_EVENT_WRNORM | GUEST_EVENT_ERR)) != 0;
                         if ((want_rd && g_rd != w->seen_gen_rd) || (want_wr && g_wr != w->seen_gen_wr) ||
                             (m & ~w->last_delivered_mask))
                             any_ready_after_sub = 1;
@@ -1766,7 +1934,12 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
             if (effective_deadline_ns < 0 || cap < effective_deadline_ns) effective_deadline_ns = cap;
         }
 
+        uint32_t shared_wait = 0;
+        if (!any_ready_after_sub && (wait_sources & EPOLL_WAIT_EXCLUSIVE))
+            shared_wait = shared_epoll_begin_wait(ep->shared, epoll_seen);
+        if (epoll_wake && epoll_seen != atomic_load(&epoll_wake->in)) any_ready_after_sub = 1;
         if (any_ready_after_sub) {
+            shared_epoll_end_wait(ep->shared, shared_wait);
             unsubscribe_all(subs, nsubs);
             if (subs != stack_subs) free(subs);
             if (natives != stack_natives) free(natives);
@@ -1829,6 +2002,7 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
         count = collect_waited_events(ep, natives, nnatives, events, capacity);
 #endif
 
+        shared_epoll_end_wait(ep->shared, shared_wait);
         unsubscribe_all(subs, nsubs);
         if (subs != stack_subs) free(subs);
         if (natives != stack_natives) free(natives);
@@ -1872,13 +2046,11 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
             uint32_t req = fds[i].events;
             uint32_t raw = poll_resource_now(reg, *res, req);
             uint16_t ev = (uint16_t)(raw & (req | GUEST_EVENT_ERR | GUEST_EVENT_HUP));
-            if ((req & LINUX_POLLRDNORM) && (raw & GUEST_EVENT_IN)) ev |= LINUX_POLLRDNORM;
-            if ((req & LINUX_POLLWRNORM) && (raw & GUEST_EVENT_OUT)) ev |= LINUX_POLLWRNORM;
             fds[i].revents = ev;
             if (ev) ++ready_count;
 
             if (res->kind == GUEST_FILE_KERNEL && res->ops && res->ops->next_deadline_ns) {
-                int64_t tdl = res->ops->next_deadline_ns(res->metadata);
+                int64_t tdl = res->ops->next_deadline_ns(res->metadata, req);
                 if (tdl >= 0 && (effective_deadline_ns < 0 || tdl < effective_deadline_ns))
                     effective_deadline_ns = tdl;
             }
@@ -1919,7 +2091,8 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
         for (size_t i = 0; i < count; ++i) {
             if (fds[i].fd < 0) continue;
             const GuestFdResource *res = guest_fd_get(reg->files, fds[i].fd);
-            if (res) hold_native(reg, guest_fd_file(reg->files, fds[i].fd), *res, fds[i].events,
+            uint32_t interest = fds[i].events;
+            if (res) hold_native(reg, guest_fd_file(reg->files, fds[i].fd), *res, interest,
                                  subs, &nsubs, natives, &nnatives);
             if (!res || !res->ops || !res->ops->wait_queue) continue;
             KernelWaiterQueue *q_rd = res->ops->wait_queue(res->metadata, 0);
@@ -1939,7 +2112,7 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
                 ++nsubs;
             }
             if (res->ops->poll_mask &&
-                (res->ops->poll_mask(res->metadata) & (fds[i].events | GUEST_EVENT_ERR | GUEST_EVENT_HUP)))
+                (res->ops->poll_mask(res->metadata) & (interest | GUEST_EVENT_ERR | GUEST_EVENT_HUP)))
                 any_ready_after_sub = 1;
         }
 
@@ -1963,9 +2136,10 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestPollFd *fds, size_t count
                     const GuestFdResource *res = guest_fd_get(reg->files, fds[i].fd);
                     uintptr_t sock = 0;
                     if (res && reg->host_poll.is_host_socket(*res, &sock)) {
+                        uint32_t interest = fds[i].events;
                         pfds[k++] = (WSAPOLLFD){
                             .fd = (SOCKET)sock,
-                            .events = linux_to_wsapoll_events(guest_socket_wait_events(*res, fds[i].events)),
+                            .events = linux_to_wsapoll_events(guest_socket_wait_events(*res, interest)),
                             .revents = 0,
                         };
                     }

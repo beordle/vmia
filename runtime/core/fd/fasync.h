@@ -9,7 +9,8 @@
 // si_code POLL_*, si_band and si_fd; a socket with out-of-band data sends SIGURG to its owner,
 // O_ASYNC or not. They go through the process table as kill's do (kernel_process_signal).
 //
-// The host watches the files (HostAsync.watch) and tells the kernel what became of them
+// Core pipes store registrations on shared open descriptions and publish their I/O changes here.
+// For a host file, HostAsync.watch watches it and tells the kernel what became of it
 // (kernel_fasync_ready, kernel_fasync_urgent, kernel_fasync_overflow), from a thread of its own
 // that holds the process's FD locks for it. A host without HostAsync keeps what fcntl sets and
 // sends nothing, as Linux does for a file without a fasync operation (an eventfd, a timerfd).
@@ -17,6 +18,8 @@
 #include "core/fd/fd_table.h"
 #include "core/guest.h"
 #include "core/task/task.h"
+
+struct KernelProcessTable;
 
 enum {
     LINUX_F_SETOWN = 8,
@@ -41,6 +44,14 @@ int64_t kernel_fasync_fcntl(KernelTask *task, GuestFdTable *table, const GuestMe
 int kernel_fasync_set(KernelTask *task, GuestFdTable *table, int fd, int on);
 // Whether O_ASYNC is set on the open file at `fd`, for F_GETFL.
 int kernel_fasync_on(GuestFdTable *table, int fd);
+void kernel_fasync_update(GuestFileAsync *state, const GuestFileAsync *values, unsigned fields);
+// A restored subscription can only name an owner that survived in its guest namespace.
+void kernel_fasync_restore_owner(struct KernelProcessTable *table, GuestFileAsync *owner, int legacy);
+
+// Posts a snapshot of a core object's subscriptions after releasing the object's lock.
+// The process table routes them even when a reaper initiated the change.
+void kernel_fasync_notify(struct KernelProcessTable *table, const GuestFileAsync *list, size_t count,
+                         int32_t code, int64_t band);
 
 // What the host's watch matches: whether `resource` is the object it saw change.
 typedef int (*KernelFasyncMatch)(const GuestFdResource *resource, void *context);
@@ -51,10 +62,9 @@ typedef int (*KernelFasyncMatch)(const GuestFdResource *resource, void *context)
 // while the signals are sent.
 void kernel_fasync_ready(KernelTask *task, GuestFdTable *table, KernelFasyncMatch match, void *context,
                          int32_t code, int64_t band);
-// Sends `info` to an owner as F_SETOWN names one (LINUX_F_OWNER_* `owner_type`, its `owner`), from
-// `task`, with the locks it holds let go of meanwhile: what a lease break sends its holder
-// (core/instance/lease.h). An owner of 0 gets nothing.
-void kernel_fasync_send(KernelTask *task, int32_t owner_type, int32_t owner, const LinuxSignalfdSiginfo *info);
+// Sends a lease break's signal to the owner registered on its description, with the task's
+// locks released during delivery.
+void kernel_fasync_send(KernelTask *task, const GuestFileAsync *owner, const LinuxSignalfdSiginfo *info);
 // F_SETLEASE makes the caller's process the owner of `file` when it has none (Linux's lease_setup,
 // __f_setown without force); removing the lease clears the owner and the F_SETSIG signal.
 void kernel_fasync_claim(KernelTask *task, GuestFileDescription *file);

@@ -4,6 +4,8 @@
 #include "core/event/epoll.h"
 #include "errno_map.h"
 #include "core/event/pipe.h"
+#include "core/fd/files.h"
+#include "core/fs/tmpfs.h"
 #include "core/instance/instance.h"
 #include "core/snapshot/snapshot.h"
 #include "core/task/clock.h"
@@ -20,6 +22,25 @@ static uint32_t no_poll(GuestFdResource r, uint32_t q) { (void)r; (void)q; retur
 static int can_epoll(GuestFdResource r) { (void)r; return 1; }
 
 static GuestFdTable files;
+
+static int poll_requested_bits(GuestFdResource resource, uint32_t interest, uint32_t *ready) {
+    (void)resource;
+    *ready = interest & GUEST_EVENT_DEFAULT_POLL;
+    return 1;
+}
+
+static void check_poll_normal_interest(void) {
+    int fd = guest_fd_add(&files, (GuestFdResource){.kind = GUEST_FILE_NATIVE}, 0);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    KernelEpollRegistry reg = {.files = &files, .host_poll = {.poll_other = poll_requested_bits}};
+    GuestPollFd fds[] = {{.fd = fd, .events = GUEST_EVENT_RDNORM}, {.fd = fd, .events = GUEST_EVENT_WRNORM}};
+    int64_t remaining = 0;
+    CHECK_EQ(kernel_poll_fds(&reg, fds, 2, &remaining), 2);
+    CHECK_EQ(fds[0].revents, GUEST_EVENT_RDNORM);
+    CHECK_EQ(fds[1].revents, GUEST_EVENT_WRNORM);
+    CHECK_EQ(guest_fd_close(&files, fd), 0);
+}
 
 static GuestFdResource at(int fd) { return *guest_fd_get(&files, fd); }
 
@@ -91,9 +112,10 @@ static void check_timerfd_clocks(GuestFdTable *table, KernelEpollRegistry *reg) 
     const GuestFdResource *relative_file = guest_fd_get(table, restored_relative);
     const GuestFdResource *epoll_file = guest_fd_get(table, ep);
     int64_t before = kernel_clock_monotonic_ns();
-    int64_t absolute_wait = absolute_file->ops->next_deadline_ns(absolute_file->metadata);
-    int64_t epoll_wait = epoll_file->ops->next_deadline_ns(epoll_file->metadata);
-    int64_t relative_wait = relative_file->ops->next_deadline_ns(relative_file->metadata);
+    int64_t absolute_wait = absolute_file->ops->next_deadline_ns(absolute_file->metadata, GUEST_EVENT_IN);
+    int64_t epoll_wait = epoll_file->ops->next_deadline_ns(epoll_file->metadata, GUEST_EVENT_IN);
+    int64_t relative_wait = relative_file->ops->next_deadline_ns(relative_file->metadata, GUEST_EVENT_IN);
+    CHECK_EQ(absolute_file->ops->next_deadline_ns(absolute_file->metadata, GUEST_EVENT_RDNORM), -1);
     int64_t after = kernel_clock_monotonic_ns();
     CHECK(absolute_wait > before && absolute_wait <= after + second);
     CHECK(epoll_wait > before && epoll_wait <= after + second);
@@ -167,6 +189,34 @@ static void check_timerfd_pending_expirations(GuestFdTable *table, KernelEpollRe
     kernel_clock_set_offset_ns(offset);
 }
 
+static void check_timerfd_disarmed_interval(GuestFdTable *table) {
+    int timer = (int)kernel_timerfd_create(table, KERNEL_CLOCK_MONOTONIC, KOPEN_NONBLOCK);
+    CHECK(timer >= 0);
+    if (timer < 0) return;
+
+    KernelTimespec expired[2] = {{0, 0}, {0, 1}};
+    KernelTimespec stopped[2] = {{7, 123}, {0, 0}};
+    KernelTimespec current[2] = {0};
+    CHECK_EQ(kernel_timerfd_settime(table, timer, TFD_TIMER_ABSTIME, expired, NULL), 0);
+    CHECK_EQ(kernel_timerfd_gettime(table, timer, current), 0);
+    CHECK_EQ(kernel_timerfd_settime(table, timer, 0, stopped, NULL), 0);
+
+    uint64_t count = 0;
+    CHECK_EQ(kernel_file_read(*guest_fd_get(table, timer), &count, sizeof(count), NULL), -LINUX_EAGAIN);
+    CHECK_EQ(kernel_timerfd_gettime(table, timer, current), 0);
+    CHECK_EQ(current[0].sec, 7);
+    CHECK_EQ(current[0].nsec, 123);
+    CHECK_EQ(current[1].sec, 0);
+    CHECK_EQ(current[1].nsec, 0);
+
+    KernelTimespec clear[2] = {0}, old[2] = {0};
+    CHECK_EQ(kernel_timerfd_settime(table, timer, 0, clear, old), 0);
+    CHECK_EQ(old[0].sec, 7);
+    CHECK_EQ(old[0].nsec, 123);
+    CHECK_EQ(old[1].sec, 0);
+    CHECK_EQ(old[1].nsec, 0);
+}
+
 static void check_timerfd_cancellation(GuestFdTable *table, KernelEpollRegistry *reg, Instance *instance) {
     kernel_timerfd_monitor_realtime(instance);
     const int flags = TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET;
@@ -212,6 +262,84 @@ static void check_timerfd_cancellation(GuestFdTable *table, KernelEpollRegistry 
     CHECK_EQ(count, 1);
 }
 
+static void check_epoll_exclusive_validation(KernelEpollRegistry *reg, int epfd, int fd) {
+    const uint32_t epoll_exclusive = UINT32_C(1) << 28;
+    const GuestFdEvent ordinary = {.flags = GUEST_EVENT_IN};
+    GuestFdEvent exclusive = {.flags = GUEST_EVENT_IN | epoll_exclusive};
+    CHECK_EQ(kernel_epoll_ctl(reg, epfd, GUEST_EVENT_MOD, fd, exclusive), -LINUX_EINVAL);
+    CHECK_EQ(kernel_epoll_ctl(reg, epfd, GUEST_EVENT_MOD, fd, ordinary), -LINUX_ENOENT);
+    CHECK_EQ(kernel_epoll_ctl(reg, epfd, GUEST_EVENT_ADD, fd, ordinary), 0);
+    exclusive.flags |= GUEST_EVENT_ONESHOT;
+    CHECK_EQ(kernel_epoll_ctl(reg, epfd, GUEST_EVENT_ADD, fd, exclusive), -LINUX_EINVAL);
+    CHECK_EQ(kernel_epoll_ctl(reg, epfd, GUEST_EVENT_ADD, fd, ordinary), -LINUX_EEXIST);
+    CHECK_EQ(kernel_epoll_ctl(reg, epfd, GUEST_EVENT_DEL, fd, ordinary), 0);
+}
+
+static void check_epoll_regular_file(KernelEpollRegistry *reg, int epfd) {
+    static KernelTmpFs fs;
+    int error = kernel_tmpfs_init(&fs);
+    CHECK_EQ(error, 0);
+    if (error) return;
+
+    KernelOpened file;
+    const unsigned flags = KOPEN_CREAT | KOPEN_RDWR;
+    error = kernel_tmpfs_ops.open(&fs, (KernelFsNode){0}, "plain", flags, 0600, &file);
+    CHECK_EQ(error, 0);
+    if (!error) {
+        int fd = kernel_files_install(reg->files, &file, flags);
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+            GuestPollFd poll = {.fd = fd, .events = GUEST_EVENT_IN | GUEST_EVENT_OUT};
+            int64_t remaining_ns = 0;
+            CHECK_EQ(kernel_poll_fds(reg, &poll, 1, &remaining_ns), 1);
+            CHECK_EQ(poll.revents, poll.events);
+            const GuestFdEvent ordinary = {.flags = GUEST_EVENT_IN};
+            const GuestFdEvent invalid = {.flags = GUEST_EVENT_IN | GUEST_EVENT_ONESHOT | (UINT32_C(1) << 28)};
+            CHECK_EQ(kernel_epoll_ctl(reg, epfd, GUEST_EVENT_ADD, fd, invalid), -LINUX_EPERM);
+            CHECK_EQ(kernel_epoll_ctl(reg, epfd, GUEST_EVENT_ADD, fd, ordinary), -LINUX_EPERM);
+            CHECK_EQ(kernel_epoll_ctl(reg, epfd, GUEST_EVENT_MOD, fd, ordinary), -LINUX_EPERM);
+            CHECK_EQ(kernel_epoll_ctl(reg, epfd, GUEST_EVENT_DEL, fd, ordinary), -LINUX_EPERM);
+            CHECK_EQ(guest_fd_close(reg->files, fd), 0);
+        }
+    }
+    kernel_tmpfs_process_exit(&fs);
+}
+
+static void check_fifo_exclusive_source(KernelEpollRegistry *reg, Instance *instance) {
+    GuestFdTable *table = reg->files;
+    enum { EXCLUSIVE = 1u << 28 };
+    int old = (int)kernel_epoll_create(reg, 0);
+    int current = (int)kernel_epoll_create(reg, 0);
+    CHECK(old >= 0 && current >= 0);
+    int ends[2];
+    CHECK_EQ(kernel_shared_pipe_create(instance, table, KOPEN_NONBLOCK, 1000, 1000, ends), 0);
+    GuestFdEvent interest = {.flags = GUEST_EVENT_IN | EXCLUSIVE};
+    CHECK_EQ(kernel_epoll_ctl(reg, old, GUEST_EVENT_ADD, ends[0], interest), 0);
+    CHECK_EQ(guest_fd_close(table, ends[0]), 0);
+    CHECK_EQ(guest_fd_close(table, ends[1]), 0);
+
+    // The next pipe reuses the freed queue slot. Removing the old epoll's interest
+    // must leave the new pipe's exclusive writer subscription linked.
+    CHECK_EQ(kernel_shared_pipe_create(instance, table, KOPEN_NONBLOCK, 1000, 1000, ends), 0);
+    GuestFdResource writer = *guest_fd_get(table, ends[1]);
+    CHECK_EQ(writer.ops->pipe_capacity(writer.metadata, KERNEL_PIPE_BUF), KERNEL_PIPE_BUF);
+    char page[KERNEL_PIPE_BUF] = {0};
+    CHECK_EQ(kernel_file_write(writer, page, sizeof(page), NULL), sizeof(page));
+    interest = (GuestFdEvent){.flags = GUEST_EVENT_OUT | GUEST_EVENT_EDGE | EXCLUSIVE, .data = 89};
+    CHECK_EQ(kernel_epoll_ctl(reg, current, GUEST_EVENT_ADD, ends[1], interest), 0);
+    CHECK_EQ(guest_fd_close(table, old), 0);
+    GuestFdEvent observed = {0};
+    CHECK_EQ(kernel_epoll_wait(reg, current, &observed, 1, 0), 0);
+    CHECK_EQ(kernel_file_read(*guest_fd_get(table, ends[0]), page, sizeof(page), NULL), sizeof(page));
+    CHECK_EQ(kernel_epoll_wait(reg, current, &observed, 1, 0), 1);
+    CHECK_EQ(observed.flags, GUEST_EVENT_OUT);
+    CHECK_EQ(observed.data, 89);
+    CHECK_EQ(kernel_epoll_wait(reg, current, &observed, 1, 0), 0);
+    CHECK_EQ(guest_fd_close(table, current), 0);
+    CHECK_EQ(guest_fd_close(table, ends[0]), 0);
+    CHECK_EQ(guest_fd_close(table, ends[1]), 0);
+}
+
 static void check_epoll_queue_lifetime(void) {
     static KernelInstanceShared shared;
     static GuestFdTable table;
@@ -230,6 +358,9 @@ static void check_epoll_queue_lifetime(void) {
     int pipe[2];
     CHECK_EQ(kernel_pipe_create(&table, KOPEN_NONBLOCK, pipe), 0);
     CHECK(target >= 0 && ep >= 0);
+    check_epoll_exclusive_validation(&reg, ep, target);
+    check_epoll_regular_file(&reg, ep);
+    check_fifo_exclusive_source(&reg, &local.instance);
     GuestFdEvent interest = {.flags = GUEST_EVENT_IN, .data = 63};
     CHECK_EQ(kernel_epoll_ctl(&reg, ep, GUEST_EVENT_ADD, target, interest), 0);
     CHECK_EQ(kernel_epoll_ctl(&reg, ep, GUEST_EVENT_ADD, pipe[0], interest), 0);
@@ -274,6 +405,7 @@ static void check_epoll_queue_lifetime(void) {
     kernel_unix_drop(unix_view, pair[0], 1);
     check_timerfd_clocks(&table, &reg);
     check_timerfd_pending_expirations(&table, &reg);
+    check_timerfd_disarmed_interval(&table);
     check_timerfd_cancellation(&table, &reg, &local.instance);
     guest_fd_table_close_all(&table);
     kernel_current = NULL;
@@ -290,6 +422,7 @@ int main(void) {
     int efd = (int)kernel_eventfd_create(&files, 0, GUEST_EVENT_NONBLOCK);
     int epfd = (int)kernel_epoll_create(&reg, 0);
     CHECK(efd >= 0 && epfd >= 0);
+    check_epoll_exclusive_validation(&reg, epfd, efd);
 
     uint64_t value = 0;
     CHECK_EQ(kernel_file_read(at(efd), &value, sizeof(value), NULL), -LINUX_EAGAIN);
@@ -297,8 +430,15 @@ int main(void) {
     CHECK_EQ(add(3, efd), 8);
     CHECK_EQ(kernel_file_read(at(efd), &value, sizeof(value), NULL), 8);
     CHECK_EQ(value, 5);
-    // Reads and writes must be exactly eight bytes.
+    // Writes take one value. A read can supply a larger buffer.
     CHECK_EQ(kernel_file_read(at(efd), &value, 4, NULL), -LINUX_EINVAL);
+    uint64_t oversized[2] = {1, UINT64_MAX};
+    CHECK_EQ(kernel_file_write(at(efd), oversized, sizeof(oversized), NULL), -LINUX_EINVAL);
+    CHECK_EQ(kernel_file_read(at(efd), oversized, sizeof(oversized), NULL), -LINUX_EAGAIN);
+    CHECK_EQ(add(7, efd), 8);
+    CHECK_EQ(kernel_file_read(at(efd), oversized, sizeof(oversized), NULL), 8);
+    CHECK_EQ(oversized[0], 7);
+    CHECK_EQ(oversized[1], UINT64_MAX);
 
     GuestFdEvent ev = {.flags = GUEST_EVENT_IN | GUEST_EVENT_EDGE, .data = 42};
     CHECK_EQ(kernel_epoll_ctl(&reg, epfd, GUEST_EVENT_ADD, efd, ev), 0);
@@ -310,7 +450,7 @@ int main(void) {
     // A write from another thread wakes a blocking wait.
     pthread_t thread;
     pthread_create(&thread, NULL, add_later, (void *)(intptr_t)efd);
-    CHECK_EQ(kernel_epoll_wait(&reg, epfd, out, 4, 2000), 1);
+    CHECK_EQ(kernel_epoll_wait(&reg, epfd, out, 4, kernel_clock_monotonic_ns() + INT64_C(2000000000)), 1);
     CHECK_EQ(out[0].data, 42);
     CHECK(out[0].flags & GUEST_EVENT_IN);
     pthread_join(thread, NULL);
@@ -330,7 +470,7 @@ int main(void) {
 
     // A timeout is honoured.
     int64_t start = kernel_clock_monotonic_ns();
-    CHECK_EQ(kernel_epoll_wait(&reg, epfd, out, 4, 30), 0);
+    CHECK_EQ(kernel_epoll_wait(&reg, epfd, out, 4, start + INT64_C(30000000)), 0);
     CHECK(kernel_clock_monotonic_ns() - start >= 30 * INT64_C(1000000));
 
     // Closing a watched descriptor removes it from the interest list.
@@ -345,6 +485,7 @@ int main(void) {
     CHECK_EQ(kernel_poll_fds(&reg, pfd, 2, &remaining), 1);
     CHECK_EQ(pfd[0].revents, 0);
     CHECK_EQ(pfd[1].revents, GUEST_EVENT_OUT);
+    check_poll_normal_interest();
     guest_fd_table_close_all(&files);
     check_epoll_queue_lifetime();
     return check_result();

@@ -26,5 +26,8 @@ void host_events_init_with_fd(GuestFdTable *files, const KernelBlockHooks *block
 // The process's epoll instances, for a restore to make them again (KernelSnapshotRestore.epolls).
 KernelEpollRegistry *host_events_registry(void);
 uint32_t host_events_poll_ready(uintptr_t handle, unsigned kind);
+#ifdef __APPLE__
+uint32_t host_events_darwin_pipe_hangup(int fd, uint32_t ready);
+#endif
 
 #endif

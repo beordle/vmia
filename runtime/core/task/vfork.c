@@ -126,9 +126,10 @@ void kernel_vfork_kill(KernelProcess *process, int signal) {
 void kernel_vfork_exit(KernelTask *task, int32_t status) {
     KernelVforkChild *child = kernel_vfork_child(task->process);
     if (!child) return;
+    KernelProcessTable *table = kernel_process_table(&child->process);
+    if (table) kernel_ptable_begin_exit(table, child->process.pid);
     // Its files close before its parent can find it ended (sys_process.h, kernel_process_exit).
     guest_fd_table_close_all(&child->files);
-    KernelProcessTable *table = kernel_process_table(&child->process);
     if (table) kernel_ptable_flag(table, child->process.pid, KERNEL_PID_VFORK, 0);
     kernel_process_exit(&child->process, status);
     child->process.vfork->exited = 1;

@@ -83,7 +83,7 @@ typedef struct {
 static int64_t device_read(void *object, void *buffer, size_t length, unsigned open_flags) {
     (void)open_flags;
     Device *device = object;
-    if ((device->open_flags & KOPEN_ACCMODE) == KOPEN_WRONLY) return -LINUX_EBADF;
+    if ((device->open_flags & KOPEN_PATH) || (device->open_flags & KOPEN_ACCMODE) == KOPEN_WRONLY) return -LINUX_EBADF;
     if (!length) return 0;
     switch (devices[device->index].kind) {
     case DEVICE_NULL:
@@ -105,18 +105,18 @@ static int64_t device_read(void *object, void *buffer, size_t length, unsigned o
 static int64_t device_write(void *object, const void *buffer, size_t length, unsigned open_flags) {
     (void)buffer; (void)open_flags;
     Device *device = object;
-    if ((device->open_flags & KOPEN_ACCMODE) == KOPEN_RDONLY) return -LINUX_EBADF;
+    if ((device->open_flags & KOPEN_PATH) || (device->open_flags & KOPEN_ACCMODE) == KOPEN_RDONLY) return -LINUX_EBADF;
     return devices[device->index].kind == DEVICE_FULL ? -LINUX_ENOSPC : (int64_t)length;
 }
 
 static int64_t device_lseek(void *object, int64_t offset, int whence) {
-    (void)object; (void)offset; (void)whence;
-    return 0;
+    (void)offset; (void)whence;
+    return ((Device *)object)->open_flags & KOPEN_PATH ? -LINUX_EBADF : 0;
 }
 
 static uint32_t device_poll_mask(void *object) {
     (void)object;
-    return GUEST_EVENT_IN | GUEST_EVENT_OUT;
+    return GUEST_EVENT_DEFAULT_POLL;
 }
 
 static int device_get_flags(void *object) { return (int)((Device *)object)->open_flags; }
@@ -233,7 +233,8 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
     *device = (Device){
         .index = index,
         .get_random = fs->get_random,
-        .open_flags = (unsigned)(kflags & (KOPEN_ACCMODE | KOPEN_NONBLOCK)),
+        .open_flags = (unsigned)(kflags & (kflags & KOPEN_PATH ? KOPEN_PATH | KOPEN_NOFOLLOW
+                                                             : KOPEN_ACCMODE | KOPEN_NONBLOCK)),
     };
     *out = (KernelOpened){.resource = {.metadata = device, .kind = GUEST_FILE_KERNEL, .ops = &device_ops}};
     return 0;

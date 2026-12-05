@@ -46,7 +46,8 @@ enum {
     KERNEL_OBJECT_TMPFS_DESCRIPTION = 4, // a unique open file description, with state in tmpfs
     KERNEL_OBJECT_HOST_DESCRIPTION = 5,  // a unique open file description, with flags in the object record
     KERNEL_OBJECT_EVENT = 6, // an eventfd, timerfd or epoll description, indexed in KernelSharedEvents
-    KERNEL_OBJECT_FIFO_END = 7, // a named pipe's open description, indexed in KernelSharedFifos
+    KERNEL_OBJECT_FIFO_END = 7, // a pipe end's open description, indexed in KernelSharedFifos
+    KERNEL_OBJECT_TMPFS_FIFO_END = 8, // a FIFO end with tmpfs inode and name references
 };
 
 typedef struct {

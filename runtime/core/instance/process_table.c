@@ -215,6 +215,36 @@ int kernel_ptable_insert(KernelPidTable *records, const KernelPidRecord *record,
     return 0;
 }
 
+int kernel_ptable_restore_identities(KernelPidTable *records) {
+    unsigned used = used_slots(records);
+    for (unsigned i = 0; i < used; ++i) {
+        const KernelPidRecord *record = &records->records[i];
+        if (record->state == KERNEL_PID_FREE) continue;
+        if (records->last_identity < record->identity) records->last_identity = record->identity;
+        if (records->last_identity < record->group_identity) records->last_identity = record->group_identity;
+    }
+    if (records->last_identity > INT64_MAX) return -LINUX_EINVAL;
+    for (unsigned i = 0; i < used; ++i) {
+        KernelPidRecord *record = &records->records[i];
+        if (record->state != KERNEL_PID_FREE && !record->identity) record->identity = ++records->last_identity;
+    }
+    FOR_EACH_PROCESS(records, record) {
+        if (record->group_identity) continue;
+        const KernelPidRecord *leader = find_process(records, record->pgid);
+        if (leader) {
+            record->group_identity = leader->identity;
+            continue;
+        }
+        FOR_EACH_PROCESS(records, member) {
+            if (member->pgid != record->pgid) continue;
+            if (!member->group_identity) member->group_identity = member->identity;
+            record->group_identity = member->group_identity;
+            break;
+        }
+    }
+    return 0;
+}
+
 void kernel_ptable_attach(KernelProcessTable *table, KernelPidTable *records, const KernelProcessTableHost *host,
                           void *context) {
     *table = (KernelProcessTable){.records = records, .host = host, .context = context};
@@ -316,14 +346,17 @@ int32_t kernel_ptable_add_process(KernelProcessTable *table, int32_t pid, int32_
     KernelPidRecord *record = result > 0 ? free_slot(records, result) : NULL;
     if (result > 0 && !record) result = -LINUX_EAGAIN;
     if (record) {
+        uint64_t identity = ++records->last_identity;
         *record = (KernelPidRecord){
             .id = result, .tgid = result, .parent = parent_id, .pgid = result, .sid = result,
             .state = KERNEL_PID_RUNNING, .kind = KERNEL_PID_PROCESS, .exit_signal = (uint8_t)exit_signal,
             .host = host, .host_thread = host_thread, .start_ns = (uint64_t)kernel_clock_monotonic_ns(),
+            .identity = identity, .group_identity = identity,
             .core_limit = KERNEL_PID_CORE_LIMIT_DEFAULT, .dumpable = KERNEL_PID_DUMPABLE_DEFAULT,
         };
         if (parent) {
             record->pgid = parent->pgid;
+            record->group_identity = parent->group_identity;
             record->sid = parent->sid;
             record->terminal = parent->terminal;
             record->cred = parent->cred;
@@ -349,6 +382,7 @@ int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int64_
     if (record)
         *record = (KernelPidRecord){.id = tid, .tgid = tgid, .state = KERNEL_PID_RUNNING, .kind = KERNEL_PID_THREAD,
                                     .host = process->host, .host_thread = host_thread, .cred = process->cred,
+                                    .identity = ++records->last_identity,
                                     .start_ns = (uint64_t)kernel_clock_monotonic_ns()};
     if (record) memcpy(record->comm, process->comm, sizeof(record->comm));
     unlock(table);
@@ -773,8 +807,13 @@ void kernel_ptable_exit(KernelProcessTable *table, int32_t pid, int32_t status) 
 }
 
 int32_t kernel_ptable_host_exited(KernelProcessTable *table, int64_t host, int32_t status, uint64_t user_ns,
-                                  uint64_t system_ns) {
+                                  uint64_t system_ns, void (*release_locks)(void *, int32_t), void *context) {
     if (!host) return 0;
+    struct ExitingProcess {
+        int32_t pid;
+        uint64_t identity;
+    } exiting[KERNEL_PID_SLOTS];
+    size_t count = 0;
     Notices notices = {.count = 0};
     int32_t found = 0;
     lock(table);
@@ -786,13 +825,24 @@ int32_t kernel_ptable_host_exited(KernelProcessTable *table, int64_t host, int32
         process->user_ns = user_ns;
         process->system_ns = system_ns;
         if (process->state != KERNEL_PID_ZOMBIE) {
-            end_process(table->records, process, status, &notices);
+            exiting[count++] = (struct ExitingProcess){process->id, process->identity};
         } else if (process->flags & KERNEL_PID_NOTICE_PENDING) {
             // It ended itself (kernel_ptable_exit), and its host process went before the notice
             // was out: the notice goes now, and the zombie becomes waitable with it.
             int value, code = status_code(process->status, &value);
             notice_parent(table->records, &notices, process->parent, process, code, value);
         }
+    }
+    unlock(table);
+    // Claim the death above, then release locks without holding the table. A broker can reap a
+    // worker while its guest parent waits in another host process.
+    if (release_locks)
+        for (size_t i = 0; i < count; ++i) release_locks(context, exiting[i].pid);
+    lock(table);
+    for (size_t i = 0; i < count; ++i) {
+        KernelPidRecord *process = live_process(table->records, exiting[i].pid);
+        if (process && process->identity == exiting[i].identity && (process->flags & KERNEL_PID_HOST_GONE))
+            end_process(table->records, process, status, &notices);
     }
     unlock(table);
     deliver(table, &notices);
@@ -834,6 +884,13 @@ int kernel_ptable_flag(KernelProcessTable *table, int32_t pid, unsigned flag, in
         process->flags = (uint8_t)(set ? process->flags | flag : process->flags & ~flag);
     unlock(table);
     return was;
+}
+
+void kernel_ptable_begin_exit(KernelProcessTable *table, int32_t pid) {
+    lock(table);
+    KernelPidRecord *record = live_process(table->records, pid);
+    if (record) record->exiting = 1;
+    unlock(table);
 }
 
 // ---- Questions ----------------------------------------------------------------------------------
@@ -1006,11 +1063,28 @@ void kernel_ptable_identity(const KernelProcessTable *table, KernelIdentity *out
 static KernelSignalTarget target_of(KernelPidTable *records, const KernelPidRecord *record) {
     const KernelPidRecord *process = record->kind == KERNEL_PID_THREAD ? find_process(records, record->tgid) : record;
     return (KernelSignalTarget){.id = record->id, .host = record->host, .host_thread = record->host_thread,
+                                .identity = record->identity, .group_identity = process ? process->group_identity : 0,
                                 .zombie = record->state == KERNEL_PID_ZOMBIE ||
-                                          (record->flags & KERNEL_PID_HOST_GONE),
+                                          (record->flags & KERNEL_PID_HOST_GONE) || (process && process->exiting),
                                 .uid = record->cred.uid, .suid = record->cred.suid,
                                 .sid = process ? process->sid : 0, .tgid = process ? process->id : record->id,
                                 .vfork = record->kind == KERNEL_PID_PROCESS && (record->flags & KERNEL_PID_VFORK)};
+}
+
+static int group_targets(KernelPidTable *records, int32_t group, KernelSignalTarget *out, int max) {
+    int count = 0;
+    FOR_EACH_PROCESS(records, record) {
+        if (count == max) break;
+        if (record->pgid == group) out[count++] = target_of(records, record);
+    }
+    return count;
+}
+
+int kernel_ptable_group_targets(KernelProcessTable *table, int32_t group, KernelSignalTarget *out, int max) {
+    lock(table);
+    int count = group_targets(table->records, group, out, max);
+    unlock(table);
+    return count;
 }
 
 int kernel_ptable_kill_targets(KernelProcessTable *table, int32_t caller_id, int32_t pid, KernelSignalTarget *out,
@@ -1023,16 +1097,16 @@ int kernel_ptable_kill_targets(KernelProcessTable *table, int32_t caller_id, int
         KernelPidRecord *record = find(records, pid);
         if (record && record->kind == KERNEL_PID_THREAD) record = find_process(records, record->tgid);
         if (record && max > 0) out[count++] = target_of(records, record);
+    } else if (pid == -1) {
+        FOR_EACH_PROCESS(records, record) {
+            if (count == max) break;
+            if (record->id != 1 && record->id != caller_id && record->state != KERNEL_PID_ZOMBIE)
+                out[count++] = target_of(records, record);
+        }
     } else {
         KernelPidRecord *caller = find_process(records, caller_id);
         int32_t group = pid == 0 ? (caller ? caller->pgid : 0) : -pid;
-        FOR_EACH_PROCESS(records, record) {
-            if (count == max) break;
-            if (pid == -1 ? record->id == 1 || record->id == caller_id || record->state == KERNEL_PID_ZOMBIE
-                          : record->pgid != group)
-                continue;
-            out[count++] = target_of(records, record);
-        }
+        count = group_targets(records, group, out, max);
     }
     unlock(table);
     return count ? count : -LINUX_ESRCH;
@@ -1146,6 +1220,7 @@ static int enter_session(KernelPidTable *records, KernelPidRecord *process) {
     FOR_EACH_PROCESS(records, record)
         if (record->pgid == process->id || record->sid == process->id) return -LINUX_EPERM;
     process->pgid = process->sid = process->id;
+    process->group_identity = process->identity;
     process->terminal = 0;
     return 0;
 }
@@ -1163,6 +1238,7 @@ static int move_group(KernelPidTable *records, KernelPidRecord *caller, int32_t 
     KernelPidRecord *member = group_member(records, group);
     if (member ? member->sid != target->sid : group != target->id) return -LINUX_EPERM;
     target->pgid = group;
+    target->group_identity = member ? member->group_identity : target->identity;
     return 0;
 }
 

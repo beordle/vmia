@@ -118,6 +118,8 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 96:  name = "set_tid_address"; cat = TRACE_CAT_PROC; break;
         case 98:  name = "futex"; cat = TRACE_CAT_SYNC; break;
         case 101: name = "nanosleep"; cat = TRACE_CAT_SYNC; break;
+        case 102: name = "getitimer"; cat = TRACE_CAT_SYNC; break;
+        case 103: name = "setitimer"; cat = TRACE_CAT_SYNC; break;
         case 113: name = "clock_gettime"; cat = TRACE_CAT_SYS; break;
         case 114: name = "clock_getres"; cat = TRACE_CAT_SYS; break;
         case 115: name = "clock_nanosleep"; cat = TRACE_CAT_SYNC; break;
@@ -177,6 +179,7 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 435: name = "clone3"; cat = TRACE_CAT_PROC; break;
         case 437: name = "openat2"; cat = TRACE_CAT_FS; break;
         case 439: name = "faccessat2"; cat = TRACE_CAT_FS; break;
+        case 441: name = "epoll_pwait2"; cat = TRACE_CAT_SYNC; break;
         case 452: name = "fchmodat2"; cat = TRACE_CAT_FS; break;
         default: break;
         }
@@ -211,6 +214,8 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 32:  name = "dup"; cat = TRACE_CAT_FS; break;
         case 33:  name = "dup2"; cat = TRACE_CAT_FS; break;
         case 35:  name = "nanosleep"; cat = TRACE_CAT_SYNC; break;
+        case 36:  name = "getitimer"; cat = TRACE_CAT_SYNC; break;
+        case 38:  name = "setitimer"; cat = TRACE_CAT_SYNC; break;
         case 39:  name = "getpid"; cat = TRACE_CAT_PROC; break;
         case 41:  name = "socket"; cat = TRACE_CAT_NET; break;
         case 42:  name = "connect"; cat = TRACE_CAT_NET; break;
@@ -334,6 +339,7 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 435: name = "clone3"; cat = TRACE_CAT_PROC; break;
         case 437: name = "openat2"; cat = TRACE_CAT_FS; break;
         case 439: name = "faccessat2"; cat = TRACE_CAT_FS; break;
+        case 441: name = "epoll_pwait2"; cat = TRACE_CAT_SYNC; break;
         case 452: name = "fchmodat2"; cat = TRACE_CAT_FS; break;
         default: break;
         }

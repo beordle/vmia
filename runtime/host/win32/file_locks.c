@@ -11,7 +11,7 @@
 #include <stdlib.h>
 #include <wchar.h>
 
-enum { TABLE_MAGIC = 0x4b434f4c, NAME_CHARS = 96 }; // "LOCK"
+enum { TABLE_MAGIC = 0x324b434c, NAME_CHARS = 96 }; // "LCK2": inclusive lock ends
 
 // A file's table, as every process that maps it sees it. Only a thread that owns the table's
 // mutex reads or writes it.
@@ -104,11 +104,15 @@ static int enter(WindowsLockTable *table) {
     DWORD waited = WaitForSingleObject(table->mutex, INFINITE);
     if (waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED) return -LINUX_ENOLCK;
     Table *shared = table->shared;
+    if (shared->magic && shared->magic != TABLE_MAGIC) {
+        ReleaseMutex(table->mutex);
+        return -LINUX_ENOLCK;
+    }
     if (waited == WAIT_ABANDONED) {
         size_t count = shared->count <= WINDOWS_FILE_LOCK_RECORDS ? shared->count : WINDOWS_FILE_LOCK_RECORDS, kept = 0;
         for (size_t index = 0; index < count; ++index) {
             const KernelLockRecord *lock = &shared->records[index];
-            if (lock->start >= 0 && lock->start < lock->end && lock->kind <= KERNEL_LOCK_FLOCK)
+            if (lock->start >= 0 && lock->start <= lock->end && lock->kind <= KERNEL_LOCK_FLOCK)
                 shared->records[kept++] = *lock;
         }
         shared->count = (uint32_t)kept;
@@ -155,7 +159,6 @@ static int attach(HANDLE handle, WindowsLockTable **out) {
     int error = table->mutex && table->wake && table->shared ? enter(table) : -LINUX_ENOLCK;
     if (!error) {
         if (!table->shared->magic) table->shared->magic = TABLE_MAGIC;
-        if (table->shared->magic != TABLE_MAGIC) error = -LINUX_ENOLCK;
         leave(table, 0);
     }
     if (error) {

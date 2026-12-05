@@ -23,8 +23,21 @@ struct KernelWaiterQueue;
 struct SnapshotWriter;
 struct GuestSockets;
 struct KernelEpollRegistry;
+struct GuestFdResource;
 typedef struct GuestFdTable GuestFdTable;
 typedef struct GuestFileDescription GuestFileDescription;
+typedef struct GuestFileAsync GuestFileAsync;
+
+typedef enum {
+    KERNEL_LOCK_NAMESPACE_INODE, // stat device and inode; description IDs come from KernelObjects
+    KERNEL_LOCK_NAMESPACE_UNIX,  // the socket inode and description both follow the Unix endpoint
+} KernelLockNamespace;
+
+enum {
+    GUEST_ASYNC_OWNER = 1,
+    GUEST_ASYNC_SIGNAL = 2,
+    GUEST_ASYNC_ENABLE = 4,
+};
 
 typedef struct KernelFileOps {
     // Who shares the object (core/scope.h). Every table sets it.
@@ -46,6 +59,10 @@ typedef struct KernelFileOps {
     // The most one read(2) or write(2) of the file moves (core/fd/file_io.h); 0 is GUEST_STREAM_CHUNK.
     // A file whose messages must arrive whole and may be larger, such as /dev/fuse's, sets it.
     uint32_t transfer_limit;
+    // If nonzero, a scalar write must request exactly this many bytes and copy them all.
+    uint32_t fixed_write_size;
+    // Use scalar writes for each iovec instead of gathering the vectors into one transfer.
+    uint8_t write_each_iovec : 1;
     // Run the file's operation for scalar I/O with a byte count of zero.
     uint8_t check_empty_read : 1;
     uint8_t check_empty_write : 1;
@@ -65,6 +82,9 @@ typedef struct KernelFileOps {
     int64_t (*write)(void *obj, const void *buf, size_t len, unsigned open_flags);
     int64_t (*pread)(void *obj, void *buf, size_t len, int64_t offset);
     int64_t (*pwrite)(void *obj, const void *buf, size_t len, int64_t offset);
+    // A file table that also wraps streams can report -ESPIPE for those instances.
+    // Called before checking the access direction or reading any guest buffers.
+    int (*positioned_io)(void *obj);
     int64_t (*lseek)(void *obj, int64_t offset, int whence);
     int64_t (*getdents)(void *obj, void *buf, size_t capacity);
     int (*ftruncate)(void *obj, int64_t length);
@@ -74,13 +94,19 @@ typedef struct KernelFileOps {
     // pseudo-terminal's master (*master). 0 for any other file, and for a terminal that answers
     // the job control ioctls itself (macOS's). Optional.
     uint32_t (*terminal)(void *obj, int *master);
+    // Exact guest readiness bits, including RDNORM and WRNORM when the file reports them.
+    // Kernel files without this operation use poll(2)'s default ready mask and cannot be added to epoll.
     uint32_t (*poll_mask)(void *obj);
     struct KernelWaiterQueue *(*wait_queue)(void *obj, int for_write);
     // An instance identity for a pollable host description. A lookup never creates it.
     int (*poll_description)(void *obj, int create, KernelObjectId *id);
-    int64_t (*next_deadline_ns)(void *obj); // >= 0 for active timerfd, -1 otherwise
+    // Next time the requested readiness can change, in monotonic nanoseconds, or -1.
+    int64_t (*next_deadline_ns)(void *obj, uint32_t interest);
     int (*set_flags)(void *obj, unsigned open_flags);
     int (*get_flags)(void *obj);
+    // For shared descriptions, atomically apply the selected fields and return the current state.
+    // An enable only records the fd when it changes from off to on.
+    void (*async_state)(void *obj, GuestFileAsync *state, unsigned fields);
     int (*stat)(void *obj, KernelStat *out);
     int (*statfs)(void *obj, KernelStatfs *out);
     int (*fsync)(void *obj, int data_only);
@@ -99,9 +125,16 @@ typedef struct KernelFileOps {
     // Instance identity for core-managed advisory locks. A NULL id asks only whether this
     // file uses the instance table, without promoting its open description.
     int (*lock_description)(void *obj, KernelObjectId *id);
+    KernelLockNamespace lock_namespace;
     // An fcntl command that core/ does not answer itself, such as F_ADD_SEALS, with its argument
     // as the guest passed it; NULL makes every such command EINVAL. Returns what fcntl returns.
     int64_t (*fcntl)(void *obj, uint32_t command, uint64_t argument);
+    // A pipe's queue capacity. Zero queries it; a nonzero value requests that rounded size.
+    // Returns the resulting capacity or a negative Linux errno.
+    int64_t (*pipe_capacity)(void *obj, uint32_t size);
+    // Open an independent description of an anonymous pipe's queue. The source is held live.
+    // -LINUX_ENOSYS leaves other file types' procfs behaviour to the caller.
+    int (*reopen_pipe)(void *obj, uint64_t flags, struct GuestFdResource *out);
     int (*shutdown)(void *obj, int how);
     int (*sendto)(void *obj, const void *buf, size_t len, uint32_t flags,
                   const void *addr, uint32_t addrlen);
@@ -151,13 +184,15 @@ struct GuestFdResource {
 };
 
 // What fcntl's signal-driven I/O commands keep with an open file description (core/fd/fasync.h).
-typedef struct {
+struct GuestFileAsync {
     int32_t owner_type; // LINUX_F_OWNER_TID, _PID or _PGRP
     int32_t owner;      // its id, 0 for no owner
     int32_t signal;     // F_SETSIG: 0 sends SIGIO without the file's siginfo
     int32_t fd;         // the descriptor O_ASYNC was last set through, which the siginfo names
     int32_t async;      // O_ASYNC
-} GuestFileAsync;
+    uint32_t owner_uid, owner_euid; // Credentials at F_SETOWN.
+    uint64_t owner_identity; // the recipient's lifetime in the instance process table
+};
 
 typedef struct {
     GuestFileDescription *file;
@@ -168,7 +203,7 @@ struct GuestFdTable {
     GuestFdEntry entries[GUEST_FD_LIMIT];
     uint64_t used_bitmap[GUEST_FD_BITMAP_WORDS];
     int soft_limit; // RLIMIT_NOFILE soft cap (0 or > GUEST_FD_LIMIT means GUEST_FD_LIMIT)
-    int32_t posix_lock_pid;
+    int32_t posix_lock_pid; // the guest process that may hold POSIX locks through this table
     struct KernelEpollRegistry *epolls;
     // Set by the event subsystem before installing the first descriptor.
     void (*on_file_destroy)(const GuestFileDescription *file);
@@ -204,6 +239,8 @@ int kernel_file_anon_name(const char *name, char *out, size_t cap);
 void guest_resource_close(GuestFdResource resource);
 // The resource whose host file does `resource`'s I/O: its KernelFileOps.host_file, else itself.
 const GuestFdResource *guest_resource_host_file(const GuestFdResource *resource);
+// The file's open flags (KOPEN_*). Resources without a flags callback default to read/write.
+int guest_resource_open_flags(const GuestFdResource *resource);
 // Install and add take ownership even on failure.
 int guest_fd_install(GuestFdTable *table, int fd, GuestFdResource resource, unsigned flags);
 int guest_fd_add(GuestFdTable *table, GuestFdResource resource, unsigned flags);

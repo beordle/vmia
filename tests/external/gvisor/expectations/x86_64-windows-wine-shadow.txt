@@ -39,45 +39,12 @@ fail  close_range_test:*  -- baseline 2026-12-04: !IsRunningOnGvisor() && close_
 fail  copy_file_range_test:*  -- baseline 2026-12-04: Value of: CopyFileRange(inf.get(), nullptr, outf.get(), nullptr, N, N) Expected: -N (failure), with errno PosixError(errno=EBADF N) Actual: -N (of type long), with errno PosixError(errno=ENOSYS N)
 fail  deleted_test:DeletedTest.Chmod  -- baseline 2026-12-04: Expected equality of these values: mode + N Which is: N stat.st_mode & ~N Which is: N
 fail  dup_test:DupTest.Rlimit  -- baseline 2026-12-04: Value of: dup3(fd.get(), kFDLimit, N) Expected: -N (failure), with errno is > N Actual: N (of type int)
-fail  epoll_test:EpollTest.BadEventPointerCheckedFirst  -- baseline 2026-12-04: Value of: epoll_ctl(epollfd.get(), N, fd.get(), nullptr) Expected: -N (failure), with errno PosixError(errno=EPERM N) Actual: -N (of type int), with errno PosixError(errno=ENOENT N)
-fail  epoll_test:EpollTest.CycleOfThreeDisallowed  -- baseline 2026-12-04: Value of: RegisterEpollFD(epollfd.get(), epollfd1.get(), ADDR, kMagicConstant) Expected: is OK Actual: PosixError(errno=EINVAL N) epoll_ctl (of type gvisor::testing::PosixError)
-fail  epoll_test:EpollTest.DoubleLayerEpoll  -- baseline 2026-12-04: Value of: RegisterEpollFD(epfd2.get(), epfd1.get(), ADDR | ADDR, epfd1.get()) Expected: is OK Actual: PosixError(errno=EINVAL N) epoll_ctl (of type gvisor::testing::PosixError)
-fail  epoll_test:EpollTest.EpollPwait2Timeout  -- baseline 2026-12-04: !IsRunningOnGvisor() && test_epoll_pwait2(epollfd.get(), result, kFDsPerEpoll, &timeout, nullptr) < N && errno == ENOSYS
-fail  epoll_test:EpollTest.ExclusiveAddEpollTargetCycleEINVAL  -- baseline 2026-12-04: Value of: RegisterEpollFD(epollfd.get(), epollfd1.get(), ADDR, kMagicConstant) Expected: is OK Actual: PosixError(errno=EINVAL N) epoll_ctl (of type gvisor::testing::PosixError)
-fail  epoll_test:EpollTest.ExclusiveAddEpollTargetEINVAL  -- baseline 2026-12-04: Value of: epoll_ctl(epollfd.get(), N, target.get(), &event) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=EINVAL N)
-fail  epoll_test:EpollTest.ExclusiveAddInvalidBitsExistingEINVAL  -- baseline 2026-12-04: Value of: epoll_ctl(epollfd.get(), N, efd.get(), &event) Expected: -N (failure), with errno PosixError(errno=EINVAL N) Actual: -N (of type int), with errno PosixError(errno=EEXIST N)
-fail  epoll_test:EpollTest.ExclusiveAddTwiceEEXIST  -- baseline 2026-12-04: Value of: epoll_ctl(epollfd.get(), N, efd.get(), &event) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=EINVAL N)
-fail  epoll_test:EpollTest.ExclusiveAddValidBits  -- baseline 2026-12-04: Value of: epoll_ctl(epollfd.get(), N, efd.get(), &event) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=EINVAL N) Google Test trace: epoll.cc:N: ADDR
-fail  epoll_test:EpollTest.ExclusiveInterestDelete  -- baseline 2026-12-04: Value of: epoll_ctl(epollfd.get(), N, efd.get(), &event) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=EINVAL N)
-fail  epoll_test:EpollTest.ExclusiveInterestModEINVAL  -- baseline 2026-12-04: Value of: epoll_ctl(epollfd.get(), N, efd.get(), &event) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=EINVAL N)
-fail  epoll_test:EpollTest.ExclusiveInterestReportsEPOLLIN  -- baseline 2026-12-04: Value of: epoll_ctl(epollfd.get(), N, efd.get(), &event) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=EINVAL N)
-fail  epoll_test:EpollTest.ExclusiveModNotRegisteredEINVAL  -- baseline 2026-12-04: Value of: epoll_ctl(epollfd.get(), N, efd.get(), &event) Expected: -N (failure), with errno PosixError(errno=EINVAL N) Actual: -N (of type int), with errno PosixError(errno=ENOENT N)
-fail  epoll_test:EpollTest.ExclusiveRegularFileEPERM  -- baseline 2026-12-04: Value of: epoll_ctl(epollfd.get(), N, fd.get(), &event) Expected: -N (failure), with errno PosixError(errno=EPERM N) Actual: -N (of type int), with errno PosixError(errno=EINVAL N)
-fail  epoll_test:EpollTest.PipeWriterErrAfterReaderClosed  -- baseline 2026-12-04: Value of: epoll_wait(epollfd.get(), result, kFDsPerEpoll, N) Expected: is equal to N Actual: N (of type int)
-fail  epoll_test:EpollTest.RegularFiles  -- baseline 2026-12-04: Value of: epoll_ctl(epollfd.get(), N, fd.get(), &event) Expected: -N (failure), with errno PosixError(errno=EPERM N) Actual: -N (of type int), with errno PosixError(errno=ENOENT N) epoll.cc:N: Failure Value of: epoll_ctl(epollfd.get(), N, fd.get(), nullptr)
-fail  epoll_test:EpollTest.TargetCheckedBeforeEpollType  -- baseline 2026-12-04: Value of: epoll_ctl(notepollfd.get(), N, -N, &event) Expected: -N (failure), with errno PosixError(errno=EBADF N) Actual: -N (of type int), with errno PosixError(errno=EINVAL N) epoll.cc:N: Failure Value of: epoll_ctl(notepollfd.get(), N, fd.get(), &event)
-fail  eventfd_test:EventfdTest.BigWriteFails  -- baseline 2026-12-04: version.major < N || (version.major == N && version.minor < N)
+skip  eventfd_test:EventfdTest.BigWriteFails  -- the default gVisor run requires uname 6.9 or later. VMIA reports 6.6. The eventfd write-size fixture covers the syscall without the version guard
 fail  fadvise64_test:*  -- baseline 2026-12-04: Value of: syscall(N, fd.get(), N, N, N) Expected: not -N (success) Actual: -N (of type long), with errno PosixError(errno=ENOSYS N)
 fail  fallocate_test:AllocateTest.FallocateKeepSize  -- baseline 2026-12-04: Value of: ts_gt(after.st_ctim, before.st_ctim) Actual: false Expected: true fallocate.cc:N: Failure Value of: ts_gt(after.st_mtim, before.st_mtim)
 fail  fallocate_test:AllocateTest.FallocateRlimit  -- baseline 2026-12-04: Value of: fallocate(test_file_fd_.get(), N, N, N) Expected: -N (failure), with errno PosixError(errno=EFBIG N) Actual: N (of type int) fallocate.cc:N: Failure Expected equality of these values:
 fail  fchdir_test:FchdirTest.PermissionDenied  -- baseline 2026-12-04: Value of: fchdir(fd) Expected: -N (failure), with errno PosixError(errno=EACCES N) Actual: N (of type int)
-fail  fcntl_test:FcntlLockTest.DupOverSameFileReleasesProcessLock  -- baseline 2026-12-04: Expected equality of these values: fl.l_type Which is: N N Google Test trace: fcntl.cc:N: dup2
-fail  fcntl_test:FcntlLockTest.SetLockDroppedOnClose  -- baseline 2026-12-04: Value of: (!((status) & ADDR)) && (((status) & ADDR) >> N) == N Actual: false Expected: true Exited with code: N
 fail  fcntl_test:FcntlLockTest.SetLockSymlink  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=EPERM N) symlink failed
-fail  fcntl_test:FcntlSignalTest.SetSigCustom  -- baseline 2026-12-04: Expected equality of these values: num_signals_received_ Which is: N N
-fail  fcntl_test:FcntlSignalTest.SetSigDefault  -- baseline 2026-12-04: Expected equality of these values: num_signals_received_ Which is: N N
-fail  fcntl_test:FcntlSignalTest.SetSigDupBothRegistered  -- baseline 2026-12-04: Expected equality of these values: num_signals_received_ Which is: N N
-fail  fcntl_test:FcntlSignalTest.SetSigDupBothRegisteredAfterDup  -- baseline 2026-12-04: Expected equality of these values: num_signals_received_ Which is: N N
-fail  fcntl_test:FcntlSignalTest.SetSigDupNewRegistered  -- baseline 2026-12-04: Expected equality of these values: num_signals_received_ Which is: N N
-fail  fcntl_test:FcntlSignalTest.SetSigDupOldRegistered  -- baseline 2026-12-04: Expected equality of these values: num_signals_received_ Which is: N N
-fail  fcntl_test:FcntlSignalTest.SetSigDupThenCloseNew  -- baseline 2026-12-04: Expected equality of these values: num_signals_received_ Which is: N N
-fail  fcntl_test:FcntlSignalTest.SetSigDupThenCloseOld  -- baseline 2026-12-04: Expected equality of these values: num_signals_received_ Which is: N N
-fail  fcntl_test:FcntlSignalTest.SetSigDupUnregisterNew  -- baseline 2026-12-04: Expected equality of these values: num_signals_received_ Which is: N N
-fail  fcntl_test:FcntlSignalTest.SetSigDupUnregisterOld  -- baseline 2026-12-04: Expected equality of these values: num_signals_received_ Which is: N N
-fail  fcntl_test:FcntlSignalTest.SetSigUnregisterStillGetsSigio  -- baseline 2026-12-04: Expected equality of these values: num_signals_received_ Which is: N N
-fail  fcntl_test:FcntlSignalTest.SetSigWithSigioStillGetsSiginfo  -- baseline 2026-12-04: Expected equality of these values: num_signals_received_ Which is: N N
-fail  fcntl_test:FcntlTest.BadFcntlsWithOpath  -- baseline 2026-12-04: Value of: fcntl(fd.get(), N, N) Expected: -N (failure), with errno PosixError(errno=EBADF N) Actual: N (of type int) fcntl.cc:N: Failure Value of: fcntl(fd.get(), N, N)
-fail  fcntl_test:FcntlTest.SetFileStatusFlagWithOpath  -- baseline 2026-12-04: Value of: fcntl(fd.get(), N, N) Expected: -N (failure), with errno PosixError(errno=EBADF N) Actual: N (of type int)
 fail  fcntl_test:FcntlTest.SetFlags  -- baseline 2026-12-04: Expected equality of these values: rflags Which is: N expected Which is: N
 fail  fifo_test:*  -- baseline 2026-12-04: Value of: mknod(fifo.c_str(), N | N | N, N) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=EPERM N)
 fail  fork_test:CloneTest.Clone3AsClone  -- baseline 2026-12-04: Value of: child_pid = clone3(&ca, sizeof(ca)) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N) fork.cc:N: Failure Value of: waitpid(child_pid, &status, N)
@@ -106,11 +73,9 @@ fail  futex_test:SharedPrivate/PrivateAndSharedFutexTest.WakeWrongKind/1  -- bas
 fail  getcpu_host_test:*  -- baseline 2026-12-04: Value of: sched_getaffinity(getpid(), sizeof(orig_set), &orig_set) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
 fail  getcpu_test:*  -- baseline 2026-12-04: Value of: sched_getaffinity(getpid(), sizeof(orig_set), &orig_set) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
 fail  getdents_test:GetdentsTest/0.Issue128ProcSeekEnd  -- baseline 2026-12-04: Value of: lseek(fd.get(), N, N) Expected: not -N (success) Actual: -N (of type long), with errno PosixError(errno=EINVAL N)
-fail  getdents_test:GetdentsTest/0.OpathFile  -- baseline 2026-12-04: Value of: RetryEINTR(syscall)(this->SyscallNum(), fd.get(), dirents.Data(), dirents.Size()) Expected: -N (failure), with errno PosixError(errno=EBADF N) Actual: -N (of type long), with errno PosixError(errno=ENOTDIR N)
 fail  getdents_test:GetdentsTest/0.PartialBuffer  -- baseline 2026-12-04: Value of: ReadDirents(dirents, [&](LinuxDirentType* d) { found++; return NoError(); }) Expected: is OK Actual: PosixError(errno=EFAULT N) getdents (of type gvisor::testing::PosixError) getdents.cc:N: Failure Expected equality of these values:
 fail  getdents_test:GetdentsTest/0.TooLargeSize  -- baseline 2026-12-04: Value of: RetryEINTR(syscall)(this->SyscallNum(), fd.get(), dirents.Data(), static_cast<uint32_t>((ADDR)) + N) Expected: -N (failure), with errno PosixError(errno=EINVAL N) Actual: N (of type long) getdents.cc:N: Failure Value of: RetryEINTR(syscall)(this->SyscallNum(), fd.get(), dirents.Data(), sta
 fail  getdents_test:GetdentsTest/1.Issue128ProcSeekEnd  -- baseline 2026-12-04: Value of: lseek(fd.get(), N, N) Expected: not -N (success) Actual: -N (of type long), with errno PosixError(errno=EINVAL N)
-fail  getdents_test:GetdentsTest/1.OpathFile  -- baseline 2026-12-04: Value of: RetryEINTR(syscall)(this->SyscallNum(), fd.get(), dirents.Data(), dirents.Size()) Expected: -N (failure), with errno PosixError(errno=EBADF N) Actual: -N (of type long), with errno PosixError(errno=ENOTDIR N)
 fail  getdents_test:GetdentsTest/1.PartialBuffer  -- baseline 2026-12-04: Value of: ReadDirents(dirents, [&](LinuxDirentType* d) { found++; return NoError(); }) Expected: is OK Actual: PosixError(errno=EFAULT N) getdents (of type gvisor::testing::PosixError) getdents.cc:N: Failure Expected equality of these values:
 fail  getdents_test:GetdentsTest/1.TooLargeSize  -- baseline 2026-12-04: Value of: RetryEINTR(syscall)(this->SyscallNum(), fd.get(), dirents.Data(), static_cast<uint32_t>((ADDR)) + N) Expected: -N (failure), with errno PosixError(errno=EINVAL N) Actual: N (of type long) getdents.cc:N: Failure Value of: RetryEINTR(syscall)(this->SyscallNum(), fd.get(), dirents.Data(), sta
 fail  getdents_test:ReaddirTest.Bug35110122Root  -- baseline 2026-12-04: Value of: contents Expected: isn't empty Actual: {}
@@ -194,7 +159,6 @@ fail  ioctl_test:IoctlTest.FIOASYNCSelfTargetClose  -- baseline 2026-12-04: Valu
 fail  ioctl_test:IoctlTest.FIOASYNCSucceeds  -- baseline 2026-12-04: Value of: ioctl(s.get(), ADDR, &set) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOTTY N) ioctl.cc:N: Failure Expected equality of these values:
 fail  ioctl_test:IoctlTest.FIOASYNCUnsetTarget  -- baseline 2026-12-04: Value of: ioctl(pair->second_fd(), ADDR, &set) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOTTY N) ioctl.cc:N: Failure Value of: ioctl(pair->second_fd(), ADDR, &pid)
 fail  ioctl_test:IoctlTest.FIOGETOWNSucceeds  -- baseline 2026-12-04: Value of: ioctl(s.get(), ADDR, &get) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOTTY N)
-fail  ioctl_test:IoctlTest.IoctlWithOpath  -- baseline 2026-12-04: Value of: ioctl(fd.get(), ADDR, &set) Expected: -N (failure), with errno PosixError(errno=EBADF N) Actual: N (of type int) ioctl.cc:N: Failure Value of: ioctl(fd.get(), ADDR)
 fail  ioctl_test:IoctlTest.SIOCGPGRPSucceeds  -- baseline 2026-12-04: Value of: ioctl(s.get(), ADDR, &get) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOTTY N)
 fail  iouring_test:IOUringTest.CorruptRingHeader  -- baseline 2026-12-04: !IOUringAvailable()
 fail  iouring_test:IOUringTest.InvalidOpCodeTest  -- baseline 2026-12-04: !IOUringAvailable()
@@ -467,54 +431,40 @@ fail  personality_test:PersonalityTest.SetMultiple  -- baseline 2026-12-04: Valu
 fail  personality_test:PersonalityTest.SetShortInode  -- baseline 2026-12-04: Value of: InForkedProcess([&] { do { if (!(personality(ADDR) == N)) { ::test_logging_detail::CheckFailure("personality(SHORT_INODE) == PER_LINUX", sizeof("personality(SHORT_INODE) == PER_LINUX") - N, nullptr, N, N); } } while (N); do { if (!(personality(kGetPersonality) == ADDR)) { ::test_logging_de
 fail  personality_test:PersonalityTest.SetThenUnset  -- baseline 2026-12-04: Value of: InForkedProcess([&] { do { if (!(personality(N | ADDR) == N)) { ::test_logging_detail::CheckFailure("personality(PER_BSD | SHORT_INODE) == PER_LINUX", sizeof("personality(PER_BSD | SHORT_INODE) == PER_LINUX") - N, nullptr, N, N); } } while (N); do { if (!(personality(ADDR | ADDR) == (N | A
 fail  personality_test:PersonalityTest.SetWholeSeconds  -- baseline 2026-12-04: Value of: InForkedProcess([&] { do { if (!(personality(ADDR) == N)) { ::test_logging_detail::CheckFailure("personality(WHOLE_SECONDS) == PER_LINUX", sizeof("personality(WHOLE_SECONDS) == PER_LINUX") - N, nullptr, N, N); } } while (N); do { if (!(personality(kGetPersonality) == ADDR)) { ::test_loggin
-fail  pipe_test:NamedPipeTest.Truncate  -- baseline 2026-12-04: mkfifo(tmp_path.c_str(), N) != N
-fail  pipe_test:Pipes/PipeTest.BlockPartialWriteClosed/namedblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
+fail  pipe_test:NamedPipeTest.Truncate  -- the host-backed /vmia-test scratch mount lacks mkfifo; passes on guest tmpfs
+fail  pipe_test:Pipes/PipeTest.BlockPartialWriteClosed/namedblocking  -- the host-backed /vmia-test scratch mount lacks mkfifo; passes on guest tmpfs
 fail  pipe_test:Pipes/PipeTest.BlockPartialWriteClosed/namednonblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
-fail  pipe_test:Pipes/PipeTest.BlockPartialWriteClosed/pipe  -- baseline 2026-12-04: timeout
-fail  pipe_test:Pipes/PipeTest.BlockPartialWriteClosed/pipe2blocking  -- baseline 2026-12-04: timeout
-fail  pipe_test:Pipes/PipeTest.BlockPartialWriteClosed/pipe2nonblocking  -- baseline 2026-12-04: timeout
-fail  pipe_test:Pipes/PipeTest.BlockPartialWriteClosed/smallbuffer  -- baseline 2026-12-04: timeout
 fail  pipe_test:Pipes/PipeTest.BlockWriteClosed/namedblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
 fail  pipe_test:Pipes/PipeTest.BlockWriteClosed/namednonblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
 fail  pipe_test:Pipes/PipeTest.BlockWriteClosed/pipe  -- baseline 2026-12-04: timeout
 fail  pipe_test:Pipes/PipeTest.BlockWriteClosed/pipe2blocking  -- baseline 2026-12-04: timeout
-fail  pipe_test:Pipes/PipeTest.BlockWriteClosed/pipe2nonblocking  -- baseline 2026-12-04: timeout
-fail  pipe_test:Pipes/PipeTest.BlockWriteClosed/smallbuffer  -- baseline 2026-12-04: timeout
 fail  pipe_test:Pipes/PipeTest.CloseTwice/namedblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
 fail  pipe_test:Pipes/PipeTest.CloseTwice/namednonblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
 fail  pipe_test:Pipes/PipeTest.FionRead/namedblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
 fail  pipe_test:Pipes/PipeTest.FionRead/namednonblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
-fail  pipe_test:Pipes/PipeTest.FionRead/pipe  -- baseline 2026-12-04: Expected equality of these values: n Which is: N buf.size() Which is: N
 fail  pipe_test:Pipes/PipeTest.FionRead/pipe2blocking  -- baseline 2026-12-04: Expected equality of these values: n Which is: N buf.size() Which is: N
-fail  pipe_test:Pipes/PipeTest.FionRead/pipe2nonblocking  -- baseline 2026-12-04: Expected equality of these values: n Which is: N buf.size() Which is: N
 fail  pipe_test:Pipes/PipeTest.FionRead/smallbuffer  -- baseline 2026-12-04: Expected equality of these values: n Which is: N buf.size() Which is: N
-fail  pipe_test:Pipes/PipeTest.Flags/namedblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
-fail  pipe_test:Pipes/PipeTest.Flags/namednonblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
-fail  pipe_test:Pipes/PipeTest.Inode/namedblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
+fail  pipe_test:Pipes/PipeTest.Flags/namedblocking  -- the host-backed /vmia-test scratch mount lacks mkfifo; passes on guest tmpfs
+fail  pipe_test:Pipes/PipeTest.Flags/namednonblocking  -- the host-backed /vmia-test scratch mount lacks mkfifo; passes on guest tmpfs
+fail  pipe_test:Pipes/PipeTest.Inode/namedblocking  -- the host-backed /vmia-test scratch mount lacks mkfifo; passes on guest tmpfs
 fail  pipe_test:Pipes/PipeTest.Inode/namednonblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
 fail  pipe_test:Pipes/PipeTest.NonBlocking/namedblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateNonBlocking()
 fail  pipe_test:Pipes/PipeTest.NonBlocking/namednonblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateNonBlocking()
-fail  pipe_test:Pipes/PipeTest.OffsetCalls/namedblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
+fail  pipe_test:Pipes/PipeTest.OffsetCalls/namedblocking  -- the host-backed /vmia-test scratch mount lacks mkfifo; passes on guest tmpfs
 fail  pipe_test:Pipes/PipeTest.OffsetCalls/namednonblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
-fail  pipe_test:Pipes/PipeTest.OffsetCalls/pipe  -- baseline 2026-12-04: Value of: pread(wfd_.get(), &buf, sizeof(buf), N) Expected: -N (failure), with errno PosixError(errno=ESPIPE N) Actual: -N (of type long), with errno PosixError(errno=EBADF N) pipe.cc:N: Failure Value of: pwrite(rfd_.get(), &buf, sizeof(buf), N)
 fail  pipe_test:Pipes/PipeTest.OffsetCalls/pipe2blocking  -- baseline 2026-12-04: Value of: pread(wfd_.get(), &buf, sizeof(buf), N) Expected: -N (failure), with errno PosixError(errno=ESPIPE N) Actual: -N (of type long), with errno PosixError(errno=EBADF N) pipe.cc:N: Failure Value of: pwrite(rfd_.get(), &buf, sizeof(buf), N)
 fail  pipe_test:Pipes/PipeTest.OffsetCalls/pipe2nonblocking  -- baseline 2026-12-04: Value of: pread(wfd_.get(), &buf, sizeof(buf), N) Expected: -N (failure), with errno PosixError(errno=ESPIPE N) Actual: -N (of type long), with errno PosixError(errno=EBADF N) pipe.cc:N: Failure Value of: pwrite(rfd_.get(), &buf, sizeof(buf), N)
 fail  pipe_test:Pipes/PipeTest.OffsetCalls/smallbuffer  -- baseline 2026-12-04: Value of: pread(wfd_.get(), &buf, sizeof(buf), N) Expected: -N (failure), with errno PosixError(errno=ESPIPE N) Actual: -N (of type long), with errno PosixError(errno=EBADF N) pipe.cc:N: Failure Value of: pwrite(rfd_.get(), &buf, sizeof(buf), N)
 fail  pipe_test:Pipes/PipeTest.Permissions/namedblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
 fail  pipe_test:Pipes/PipeTest.Permissions/namednonblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
-fail  pipe_test:Pipes/PipeTest.ProcFDInfoReleasesFile/namedblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
+fail  pipe_test:Pipes/PipeTest.ProcFDInfoReleasesFile/namedblocking  -- mkfifo returns EPERM on the host-mounted scratch directory. The case passes with guest tmpfs scratch.
 fail  pipe_test:Pipes/PipeTest.ProcFDInfoReleasesFile/namednonblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
-fail  pipe_test:Pipes/PipeTest.ProcFDInfoReleasesFile/pipe  -- baseline 2026-12-04: Value of: lstat(absl::StrCat("", wfd_.get()).c_str(), &wst) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOENT N)
-fail  pipe_test:Pipes/PipeTest.ProcFDInfoReleasesFile/pipe2blocking  -- baseline 2026-12-04: Value of: lstat(absl::StrCat("", wfd_.get()).c_str(), &wst) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOENT N)
-fail  pipe_test:Pipes/PipeTest.ProcFDInfoReleasesFile/pipe2nonblocking  -- baseline 2026-12-04: Value of: lstat(absl::StrCat("", wfd_.get()).c_str(), &wst) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOENT N)
-fail  pipe_test:Pipes/PipeTest.ProcFDInfoReleasesFile/smallbuffer  -- baseline 2026-12-04: Value of: lstat(absl::StrCat("", wfd_.get()).c_str(), &wst) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOENT N)
-fail  pipe_test:Pipes/PipeTest.ProcFDReleasesFile/namedblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
+fail  pipe_test:Pipes/PipeTest.ProcFDReleasesFile/namedblocking  -- mkfifo returns EPERM on the host-mounted scratch directory. The case passes with guest tmpfs scratch.
 fail  pipe_test:Pipes/PipeTest.ProcFDReleasesFile/namednonblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
 fail  pipe_test:Pipes/PipeTest.ReadFromClosedFd/namedblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
 fail  pipe_test:Pipes/PipeTest.ReadFromClosedFd/namednonblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
 fail  pipe_test:Pipes/PipeTest.ReaderSideCloses/namedblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
 fail  pipe_test:Pipes/PipeTest.ReaderSideCloses/namednonblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
-fail  pipe_test:Pipes/PipeTest.ReaderSideCloses/pipe  -- baseline 2026-12-04: timeout
 fail  pipe_test:Pipes/PipeTest.ReaderSideCloses/pipe2blocking  -- baseline 2026-12-04: timeout
 fail  pipe_test:Pipes/PipeTest.ReaderSideCloses/pipe2nonblocking  -- baseline 2026-12-04: timeout
 fail  pipe_test:Pipes/PipeTest.ReaderSideCloses/smallbuffer  -- baseline 2026-12-04: timeout
@@ -522,20 +472,14 @@ fail  pipe_test:Pipes/PipeTest.Seek/namedblocking  -- baseline 2026-12-04: mkfif
 fail  pipe_test:Pipes/PipeTest.Seek/namednonblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
 fail  pipe_test:Pipes/PipeTest.SizeChange/namedblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
 fail  pipe_test:Pipes/PipeTest.SizeChange/namednonblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
-fail  pipe_test:Pipes/PipeTest.SizeChange/pipe  -- baseline 2026-12-04: Expected: (med) > (min), actual: N vs N pipe.cc:N: Failure Expected: (max) > (med), actual: N vs N
-fail  pipe_test:Pipes/PipeTest.SizeChange/pipe2blocking  -- baseline 2026-12-04: Expected: (med) > (min), actual: N vs N pipe.cc:N: Failure Expected: (max) > (med), actual: N vs N
 fail  pipe_test:Pipes/PipeTest.SizeChange/pipe2nonblocking  -- baseline 2026-12-04: Expected: (med) > (min), actual: N vs N pipe.cc:N: Failure Expected: (max) > (med), actual: N vs N
 fail  pipe_test:Pipes/PipeTest.SizeChange/smallbuffer  -- baseline 2026-12-04: Expected: (med) > (min), actual: N vs N pipe.cc:N: Failure Expected: (max) > (med), actual: N vs N
 fail  pipe_test:Pipes/PipeTest.SizeChangeFull/namedblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
 fail  pipe_test:Pipes/PipeTest.SizeChangeFull/namednonblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
-fail  pipe_test:Pipes/PipeTest.SizeChangeFull/pipe  -- baseline 2026-12-04: Value of: fcntl(wfd_.get(), N, kPageSize) Expected: -N (failure), with errno PosixError(errno=EBUSY N) Actual: N (of type int)
-fail  pipe_test:Pipes/PipeTest.SizeChangeFull/pipe2blocking  -- baseline 2026-12-04: Value of: fcntl(wfd_.get(), N, kPageSize) Expected: -N (failure), with errno PosixError(errno=EBUSY N) Actual: N (of type int)
 fail  pipe_test:Pipes/PipeTest.SizeChangeFull/pipe2nonblocking  -- baseline 2026-12-04: Value of: fcntl(wfd_.get(), N, kPageSize) Expected: -N (failure), with errno PosixError(errno=EBUSY N) Actual: N (of type int)
 fail  pipe_test:Pipes/PipeTest.SizeChangeFull/smallbuffer  -- baseline 2026-12-04: Value of: fcntl(wfd_.get(), N, kPageSize) Expected: -N (failure), with errno PosixError(errno=EBUSY N) Actual: N (of type int)
 fail  pipe_test:Pipes/PipeTest.SizeChangeMax/namedblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
 fail  pipe_test:Pipes/PipeTest.SizeChangeMax/namednonblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
-fail  pipe_test:Pipes/PipeTest.SizeChangeMax/pipe  -- baseline 2026-12-04: Value of: fcntl(rfd_.get(), N, ADDR) Expected: -N (failure), with errno PosixError(errno=EINVAL N) Actual: N (of type int) pipe.cc:N: Failure Value of: fcntl(wfd_.get(), N, ADDR)
-fail  pipe_test:Pipes/PipeTest.SizeChangeMax/pipe2blocking  -- baseline 2026-12-04: Value of: fcntl(rfd_.get(), N, ADDR) Expected: -N (failure), with errno PosixError(errno=EINVAL N) Actual: N (of type int) pipe.cc:N: Failure Value of: fcntl(wfd_.get(), N, ADDR)
 fail  pipe_test:Pipes/PipeTest.SizeChangeMax/pipe2nonblocking  -- baseline 2026-12-04: Value of: fcntl(rfd_.get(), N, ADDR) Expected: -N (failure), with errno PosixError(errno=EINVAL N) Actual: N (of type int) pipe.cc:N: Failure Value of: fcntl(wfd_.get(), N, ADDR)
 fail  pipe_test:Pipes/PipeTest.SizeChangeMax/smallbuffer  -- baseline 2026-12-04: Value of: fcntl(rfd_.get(), N, ADDR) Expected: -N (failure), with errno PosixError(errno=EINVAL N) Actual: N (of type int) pipe.cc:N: Failure Value of: fcntl(wfd_.get(), N, ADDR)
 fail  pipe_test:Pipes/PipeTest.Streaming/namedblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
@@ -550,8 +494,6 @@ fail  pipe_test:Pipes/PipeTest.WriterSideClosesReadDataFirst/namedblocking  -- b
 fail  pipe_test:Pipes/PipeTest.WriterSideClosesReadDataFirst/namednonblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
 fail  pipe_test:Pipes/PipeTest.ZeroSize/namedblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
 fail  pipe_test:Pipes/PipeTest.ZeroSize/namednonblocking  -- baseline 2026-12-04: mkfifo(path.c_str(), N) != N pipe.cc:N: Skipped !CreateBlocking()
-fail  poll_test:PollTest.EventsFieldNotModifiedOnError  -- baseline 2026-12-04: Expected: (poll_fd.revents & ADDR) != (N), actual: N vs N
-fail  poll_test:PollTest.NonBlockingEventPOLLERR  -- baseline 2026-12-04: Expected equality of these values: poll_fd.revents & ADDR Which is: N ADDR Which is: N
 fail  posix_acl_test:All/PosixACLTest.AccessACLUpdatesMode/Tmpfs  -- baseline 2026-12-04: Value of: setxattr(file_.c_str(), kAccessACL, acl.data(), acl.size(), N) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=EOPNOTSUPP N)
 fail  posix_acl_test:All/PosixACLTest.ChmodUpdate/Tmpfs  -- baseline 2026-12-04: Value of: setxattr(file_.c_str(), kAccessACL, acl.data(), acl.size(), N) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=EOPNOTSUPP N)
 fail  posix_acl_test:All/PosixACLTest.DefaultACLInheritance/Tmpfs  -- baseline 2026-12-04: Value of: setxattr(subdir_.c_str(), kDefaultACL, dacl.data(), dacl.size(), N) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=EOPNOTSUPP N)

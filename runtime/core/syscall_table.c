@@ -119,6 +119,7 @@
     BOTH(pwritev2, 328, 287, FD, BLOCK)                                            \
     BOTH(statx, 332, 291, FD, BLOCK)                                                   \
     BOTH(faccessat2, 439, 439, FD, BLOCK)                                              \
+    BOTH(epoll_pwait2, 441, 441, FD, BLOCK)                                            \
     BOTH(fchmodat2, 452, 452, FD, BLOCK)                                           \
     /* Sockets */                                                                  \
     BOTH(socket, 41, 198, FD, 0)                                                   \
@@ -228,8 +229,8 @@
     A64(shmdt, 197, MMW, 0)                                                        \
     /* Time */                                                                     \
     BOTH(nanosleep, 35, 101, MMR, BLOCK)                                           \
-    A64(getitimer, 102, MMR, 0)                                                    \
-    A64(setitimer, 103, MMR, 0)                                                    \
+    BOTH(getitimer, 36, 102, MMR, 0)                                               \
+    BOTH(setitimer, 38, 103, MMR, 0)                                               \
     BOTH(gettimeofday, 96, 169, MMR, 0)                                            \
     X86(time, 201, MMR, 0)                                                         \
     BOTH(clock_gettime, 228, 113, MMR, 0)                                          \

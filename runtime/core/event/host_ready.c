@@ -74,9 +74,10 @@ static int sample_source(KernelHostReadyLocal *local, const KernelHostReadySourc
     // A newer sample or a drain may have arrived while the host was being queried.
     if (ready->generation == source->id.generation && ready->watchers && sample > ready->sampled) {
         uint32_t rising = mask & ~(ready->mask | ready->synthetic);
-        if (rising & (GUEST_EVENT_IN | GUEST_EVENT_RDHUP | GUEST_EVENT_HUP | GUEST_EVENT_ERR | 0x002u))
+        if (rising & (GUEST_EVENT_IN | GUEST_EVENT_RDNORM | GUEST_EVENT_RDHUP | GUEST_EVENT_HUP | GUEST_EVENT_ERR |
+                      GUEST_EVENT_PRI))
             ++ready->read_generation;
-        if (rising & (GUEST_EVENT_OUT | GUEST_EVENT_HUP | GUEST_EVENT_ERR)) ++ready->write_generation;
+        if (rising & (GUEST_EVENT_OUT | GUEST_EVENT_WRNORM | GUEST_EVENT_HUP | GUEST_EVENT_ERR)) ++ready->write_generation;
         *changed |= (mask | ready->synthetic) != (ready->mask | ready->synthetic);
         ready->mask = mask;
         ready->sampled = sample;
@@ -87,6 +88,34 @@ static int sample_source(KernelHostReadyLocal *local, const KernelHostReadySourc
 
 static void notify_ready(Instance *instance) {
     kernel_wake_notify(instance->wake, &instance->events->changed, GUEST_EVENT_IN);
+}
+
+void kernel_host_ready_set_pipe_writer(Instance *instance, KernelObjectId id, uint64_t device, uint64_t inode) {
+    KernelSharedEvents *events = instance->events;
+    if (!events || !inode) return;
+    kernel_ptable_lock_word(instance->processes, &events->lock);
+    KernelHostReady *ready = &events->host_ready[id.index];
+    if (ready->generation != id.generation) *ready = (KernelHostReady){.generation = id.generation};
+    ready->pipe_device = device;
+    ready->pipe_inode = inode;
+    kernel_ptable_unlock_word(&events->lock);
+}
+
+void kernel_host_ready_pipe_resized(Instance *instance, uint64_t device, uint64_t inode) {
+    KernelSharedEvents *events = instance ? instance->events : NULL;
+    if (!events || !inode) return;
+    int notify = 0;
+    kernel_ptable_lock_word(instance->processes, &events->lock);
+    for (uint32_t i = 1; i < KERNEL_OBJECTS; ++i) {
+        KernelHostReady *ready = &events->host_ready[i];
+        if (!ready->watchers || ready->pipe_inode != inode || ready->pipe_device != device) continue;
+        if (!kernel_object_live(instance->objects, (KernelObjectId){.index = i, .generation = ready->generation}))
+            continue;
+        ++ready->write_generation;
+        notify = 1;
+    }
+    kernel_ptable_unlock_word(&events->lock);
+    if (notify) notify_ready(instance);
 }
 
 void kernel_host_ready_refresh(const KernelHostReadySource *source) {
@@ -118,7 +147,8 @@ void kernel_host_ready_drained(Instance *instance, KernelObjectId id, int writin
     kernel_ptable_lock_word(instance->processes, &events->lock);
     KernelHostReady *ready = &events->host_ready[id.index];
     if (ready->generation == id.generation && ready->watchers) {
-        uint32_t drained = writing ? GUEST_EVENT_OUT : GUEST_EVENT_IN | 0x002u;
+        uint32_t drained = writing ? GUEST_EVENT_OUT | GUEST_EVENT_WRNORM
+                                   : GUEST_EVENT_IN | GUEST_EVENT_RDNORM | GUEST_EVENT_PRI;
         ready->mask &= ~drained;
         ready->sampled = ++events->host_poll_epoch;
     }
@@ -131,9 +161,9 @@ void kernel_host_ready_input(Instance *instance, KernelObjectId id, int readable
     KernelHostReady *ready = &events->host_ready[id.index];
     if (ready->generation != id.generation) *ready = (KernelHostReady){.generation = id.generation};
     uint32_t old = ready->mask | ready->synthetic;
-    ready->synthetic = readable ? GUEST_EVENT_IN : 0;
+    ready->synthetic = readable ? GUEST_EVENT_IN | GUEST_EVENT_RDNORM : 0;
     uint32_t current = ready->mask | ready->synthetic;
-    if ((current & ~old) & GUEST_EVENT_IN) ++ready->read_generation;
+    if ((current & ~old) & (GUEST_EVENT_IN | GUEST_EVENT_RDNORM)) ++ready->read_generation;
     int notify = current != old && ready->watchers;
     kernel_ptable_unlock_word(&events->lock);
     if (notify) notify_ready(instance);

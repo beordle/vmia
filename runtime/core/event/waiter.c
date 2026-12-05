@@ -51,14 +51,13 @@ static int wait(KernelThreadBlocker *b, int64_t deadline_ns, KernelTask *task) {
             result = -LINUX_EINTR;
             break;
         }
-        if (deadline_ns < 0) {
-            result = kernel_cond_wait(&b->cond, &b->lock);
-        } else {
-            int64_t rem = deadline_ns - kernel_clock_monotonic_ns();
-            result = rem <= 0 ? -LINUX_ETIMEDOUT : kernel_cond_wait_ns(&b->cond, &b->lock, rem);
-            // A host timeout can end marginally before the deadline; only the deadline decides.
-            if (result == -LINUX_ETIMEDOUT && kernel_clock_monotonic_ns() < deadline_ns) result = 0;
-        }
+        int64_t rem = deadline_ns < 0 ? -1 : deadline_ns - kernel_clock_monotonic_ns();
+        if (deadline_ns >= 0 && rem <= 0) result = -LINUX_ETIMEDOUT;
+        else if (task) result = kernel_cond_wait_guest(&b->cond, &b->lock, task, rem);
+        else if (rem < 0) result = kernel_cond_wait(&b->cond, &b->lock);
+        else result = kernel_cond_wait_ns(&b->cond, &b->lock, rem);
+        // A host timeout can end marginally before the deadline; only the deadline decides.
+        if (result == -LINUX_ETIMEDOUT && kernel_clock_monotonic_ns() < deadline_ns) result = 0;
         if (result) break;
     }
     int was_signaled = b->signaled;
@@ -81,9 +80,9 @@ static void set_sleeping(KernelTask *task, KernelThreadBlocker *b) {
     unlock_sleeping(task);
 }
 
-// The sleeper publishes its blocker before it looks for signals under the blocker's lock, and the
-// interrupter wakes it under that lock after posting: one of them sees the other. The spin lock
-// is taken before the blocker's, and keeps the blocker (on the sleeper's stack) alive.
+// The sleeper publishes its blocker before it looks for signals under the blocker's lock.
+// Hosts can interrupt the wait directly or use kernel_task_interrupt after posting. In the
+// latter case the spin lock is taken before the blocker's and keeps the blocker alive.
 int kernel_blocker_wait_interruptible(KernelThreadBlocker *b, int64_t deadline_ns) {
     KernelTask *task = kernel_current;
     if (!task) return wait(b, deadline_ns, NULL);
