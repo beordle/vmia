@@ -71,7 +71,9 @@ Wine 9.17 的冷启动采样可给 `./vmia run` 加 `-e WINEDEBUG=+timestamp,+wi
 
 两轮都生成了 701 个文件。DLL 循环分别完成 31,002 和 31,003 次 wineserver 请求，累计读取回复 13.24 和 4.62 秒。长轮中 `set_key_value`、`create_key`、`close_handle` 三类请求合计等回复 10.63 秒。最长的单次 `set_key_value` 用了 406 毫秒，几乎都在 wineserver 读到请求之前，服务端开始写回复到客户端读完约 26 微秒。`kernelbase.dll` 注册到下个文件的 2.84 秒内完成了 3,511 次请求。此次采样未复现漏唤醒或安装超时。
 
-用相同的 Rosetta 参数额外选 `--case wine.defaultinstall`，可从空前缀检查 `DefaultInstall`、DLL 生成、`RegisterDlls` 和 `cryptdlg.dll` 注册按顺序出现，同时验证 `cmd.exe /c ver` 正常输出。用例用 Wine 时间戳分段记录耗时，沿用冷启动的超时保护。
+用相同的 Rosetta 参数额外选 `--case wine.defaultinstall`，可从空前缀检查 `DefaultInstall`、DLL 生成、`RegisterDlls` 和 `cryptdlg.dll` 注册按顺序出现，同时验证 `cmd.exe /c ver` 正常输出。用例用 Wine 时间戳记录分段耗时，外层保护为带跟踪的长尾留出 240 秒。常规冷启动回归仍使用 150 秒的保护。
+
+同一镜像在三轮无跟踪的 `./vmia run --platform linux/amd64` 中，每轮从空前缀执行 `wine64 cmd.exe /c ver`，均返回 `Microsoft Windows 10.0.19043`，耗时分别为 61.14、40.25 和 46.28 秒。
 
 ## 共享 Go 回归
 
