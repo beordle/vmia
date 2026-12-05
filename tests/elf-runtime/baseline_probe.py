@@ -24,6 +24,7 @@ FIXTURES = Path(__file__).resolve().parent / 'fixtures'
 WINE_CHECKS = {'wine.cmd': 'cmd', 'wine.eventlog': 'eventlog'}
 DIRECTORY_COOKIES = 'fs.directory-cookies'
 PIPE_WAKE = 'fd.pipe-wake'
+PIPE_SIGNAL = 'fd.pipe-signal'
 TARGETS = {
     'linux-native-x86_64': ('Linux', 'x86_64', 'x86_64'),
     'linux-native-aarch64': ('Linux', 'aarch64', 'aarch64'),
@@ -72,6 +73,8 @@ COMMON = {
 }
 DIRECTORY = Case(FIXTURES / 'directory_cookies.c', freestanding=False,
                  stdout=b'getdents64 cookies, shared position and rewind OK\n')
+PIPE_INTERRUPTION = Case(FIXTURES / 'pipe_signal.c', freestanding=False,
+                         stdout=b'pipe read signals respect EINTR and SA_RESTART\n')
 SERIAL = {
     'devices.serial-pty': Case(FIXTURES / 'serial_port.c', freestanding=False,
                                stdout=b'host serial PTY round trip and hangup OK\n'),
@@ -108,6 +111,7 @@ def elf_path(directory, architecture, case):
 def build_fixtures(directory, architecture, zig):
     cases = {case.source: case for case in (*cases_for(architecture).values(), *SERIAL.values())}
     cases[DIRECTORY.source] = DIRECTORY
+    cases[PIPE_INTERRUPTION.source] = PIPE_INTERRUPTION
     for source, case in cases.items():
         output = elf_path(directory, architecture, case)
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -224,6 +228,7 @@ def run_probes(args):
     cases = cases_for(architecture)
     if args.platform in (*NATIVE, 'linux-worker-x86_64', 'macos-arm64', 'macos-rosetta'):
         cases[DIRECTORY_COOKIES] = DIRECTORY
+        cases[PIPE_SIGNAL] = PIPE_INTERRUPTION
     if args.platform in (*NATIVE, 'macos-arm64'):
         cases['devices.serial-pty'] = SERIAL['devices.serial-pty']
         if args.serial_loopback:
@@ -253,7 +258,7 @@ def run_probes(args):
     isolated = args.platform in ('windows-x64', 'windows-arm64')
     # The Rosetta worker has its own, smaller syscall surface. Report the unprobed cases as unknown.
     selected = ('loader.static-pie', 'loader.vdso', 'memory.red-zone-x86-64', 'rewrite.generated-code',
-                'signal.cross-process-thread', DIRECTORY_COOKIES, PIPE_WAKE) \
+                'signal.cross-process-thread', DIRECTORY_COOKIES, PIPE_WAKE, PIPE_SIGNAL) \
         if args.platform == 'macos-rosetta' else tuple(cases)
     if isolated:
         selected += ('isolation.host-boundary',)

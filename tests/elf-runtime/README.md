@@ -44,6 +44,8 @@ python3 tests/elf-runtime/baseline.py work/platform-results \
 
 `fd.pipe-wake` 用父子进程复现 wineserver 的请求和回复模式。服务端用 epoll 等请求，客户端阻塞读取回复。用例也检查关闭原登记 FD 后仍能通过其副本读取、写端关闭后的 EOF，以及其他线程添加已可读的管道时能唤醒 epoll。
 
+`fd.pipe-signal` 检查定向信号打断阻塞的管道读取。普通 handler 让 `read` 返回 `EINTR`，使用 `SA_RESTART` 的 handler 让读取继续等待数据。Rosetta 的宿主调用在入口检查待处理信号，并处理最后一次检查到执行宿主系统调用之间的中断。
+
 Rosetta 的基线可用 `--wine-rootfs ~/.vmia/images/alpine-x64 --vmia ./vmia` 加跑 `wine.cmd` 和 `wine.eventlog`。两项各自从空 Wine 前缀启动。`wine.cmd` 校验 `wine64 cmd.exe /c ver` 的版本输出并记录耗时。`wine.eventlog` 校验服务启动应答和 `RUNNING` 状态。
 
 Wine 9.17 的冷启动采样可给 `./vmia run` 加 `-e WINEDEBUG=+timestamp,+wineboot,+setupapi,+service,+process`。用 `DefaultInstall` 入口到下一次 `Wow64Install` 启动的间隔计量安装阶段，用首尾 `install_fake_dll` 日志计量 DLL 子阶段。一次优化前采样中，两段分别为 16.84 秒和 7.17 秒。安装进程在对应窗口内累计花了 9.14 秒和 3.26 秒读取 wineserver 管道，普通文件的慢读取分别约 0.41 秒和 0.32 秒。
@@ -51,6 +53,8 @@ Wine 9.17 的冷启动采样可给 `./vmia run` 加 `-e WINEDEBUG=+timestamp,+wi
 按批保存目录位置后，两轮采样中 `DefaultInstall` 的 `getdents64` 累计耗时为 0.44–0.51 秒，优化前为 0.77–0.81 秒。同机重复枚举镜像的 Wine DLL 目录，三轮中位耗时从 2.11 秒降到 1.12 秒。完整冷启动仍有明显波动，两轮优化后跟踪耗时为 23.42 秒和 48.74 秒，其中安装进程累计读取 wineserver 管道 6.77 秒和 14.69 秒。
 
 管道与 epoll 改动后，在同一台 Mac 上用 Linux x86-64 ELF 交替跑五轮，每轮发送 60,000 个 64 字节请求并等待回复，往返中位耗时从 105.21 微秒降到 68.88 微秒。一次 Wine 冷启动采样中，`DefaultInstall` 期间的 68,250 次 wineserver epoll 等待有 48,421 次直接使用了宿主等待返回的就绪结果。无跟踪的完整冷启动对照组耗时 35.52、47.17、36.26 秒，修复后为 36.03、37.58、25.47 秒。
+
+用相同镜像补采了四轮阶段时间，完整启动耗时 20.47–25.53 秒，`DefaultInstall` 耗时 11.08–14.82 秒。最快和最慢轮中，`DefaultInstall` 占了 5.06 秒差值中的 3.74 秒。DLL 生成、DLL 注册和注册表初始化贡献了大部分差值。原先 25.47 秒和 37.58 秒的记录只有总耗时。
 
 ## 共享 Go 回归
 
