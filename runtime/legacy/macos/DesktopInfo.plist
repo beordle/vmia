@@ -11,5 +11,24 @@
     <key>CFBundleVersion</key><string>1</string>
     <key>NSMicrophoneUsageDescription</key><string>VMIA gives Linux applications access to your Mac microphone when they start recording.</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key><string>VMIA Session Snapshot</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Owner</string>
+            <key>LSItemContentTypes</key><array><string>io.github.beordle.vmia.snapshot</string></array>
+        </dict>
+    </array>
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key><string>io.github.beordle.vmia.snapshot</string>
+            <key>UTTypeDescription</key><string>VMIA Session Snapshot</string>
+            <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict><key>public.filename-extension</key><array><string>vmiasnap</string></array></dict>
+        </dict>
+    </array>
 </dict>
 </plist>

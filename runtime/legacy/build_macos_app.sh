@@ -74,6 +74,10 @@ autospawn = no
 enable-shm = no
 EOF
 fi
+if [ -n "${VMIA_GTK_CHECKPOINT_MODULE:-}" ]; then
+    mkdir -p "$alpine/usr/lib/vmia"
+    install -m 644 "$VMIA_GTK_CHECKPOINT_MODULE" "$alpine/usr/lib/vmia/libgtk-checkpoint.so"
+fi
 if [ -n "${VMIA_TRAY_HELPER:-}" ]; then
     mkdir -p "$alpine/usr/libexec"
     install -m 755 "$VMIA_TRAY_HELPER" "$alpine/usr/libexec/vmia-tray"

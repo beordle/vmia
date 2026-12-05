@@ -2,6 +2,7 @@
 #define ELF_RUNTIME_DISPLAY_COCOA_H
 
 #include "../display_hal.h"
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -9,6 +10,9 @@ extern "C" {
 
 typedef struct CocoaDisplay CocoaDisplay;
 
+// Runs the application's initial Apple events on the main thread. Returns 1 for a
+// selected snapshot, 0 for an ordinary launch and -1 for a rejected document.
+int cocoa_launch_snapshot(char *out, size_t capacity);
 CocoaDisplay *cocoa_display_create(void);
 int cocoa_display_configure_file_drop(CocoaDisplay *d, const char *guest_root, const char *guest_home);
 void cocoa_display_configure_file_export(CocoaDisplay *d, const char *instance_control);
