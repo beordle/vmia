@@ -596,4 +596,5 @@ python3 tests/elf-runtime/macos_x64_wine.py work/elfrun-wow64 /path/to/alpine-x6
 
 用例用 Zig 构建 i386 PE32，检查 PE 头、程序退出码和 Win32 `WriteFile` 的 stdout 输出。
 加入 `--wine-home PATH` 可从已初始化的 Wine 前缀副本运行。
-`baseline_probe.py` 可用 `--case wine.wow64` 单独收集此用例。
+`--check wow64-gui` 另外验证 PE32 窗口通过标准 Wayland 设置标题、应答窗口配置并提交一帧。
+`baseline_probe.py` 可用 `--case wine.wow64` 和 `--case wine.wow64-gui` 单独收集这些用例。
