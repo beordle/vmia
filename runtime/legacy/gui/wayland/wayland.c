@@ -2465,8 +2465,7 @@ static void invalid_window_size_limits(WlClient *c, const WlSurface *s) {
 static int commit_window_size_limits(WlClient *c, WlSurface *s) {
     HostWindowSizeLimits limits = s->pending_size_limits;
     if (memcmp(&limits, &s->size_limits, sizeof(limits)) == 0) return 0;
-    if ((limits.max_width && limits.min_width > limits.max_width) ||
-        (limits.max_height && limits.min_height > limits.max_height)) {
+    if (!host_window_size_limits_valid(limits)) {
         invalid_window_size_limits(c, s);
         return -1;
     }
@@ -4624,12 +4623,6 @@ static void surface_keyboard_focus(WlClient *c, WlSurface *s, int focused) {
     if (focused) advertise_focused_clipboard(comp);
 }
 
-static int32_t constrain_dimension(int32_t size, int32_t minimum, int32_t maximum) {
-    if (size < minimum) return minimum;
-    if (maximum && size > maximum) return maximum;
-    return size;
-}
-
 static WlSurface *surface_at_pointer(WlClient *c, WlSurface *root, double *x, double *y) {
     WlSubsurfaceScene *scene = &root->scene;
     for (size_t i = scene->count; ; --i) {
@@ -5004,8 +4997,8 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
             s->maximized = (int)ev->u1;
             if (!s->maximized && !s->fullscreen) {
                 HostWindowSizeLimits limits = s->size_limits;
-                width = constrain_dimension(width, limits.min_width, limits.max_width);
-                height = constrain_dimension(height, limits.min_height, limits.max_height);
+                width = (int32_t)host_constrain_window_dimension(width, limits.min_width, limits.max_width);
+                height = (int32_t)host_constrain_window_dimension(height, limits.min_height, limits.max_height);
             }
             if (ev->u2) {
                 WlLiveResize *resize = &s->resize;

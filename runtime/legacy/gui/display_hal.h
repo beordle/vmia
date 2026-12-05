@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "../../display/window_size_limits.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -154,11 +155,6 @@ typedef struct {
     const HostSurfaceLayer *layers; // Bottom to top, with the root inserted at root_index.
     size_t count, root_index;
 } HostSurfaceTree;
-
-// Toplevel window geometry in logical units. Each zero dimension is unspecified.
-typedef struct {
-    int32_t min_width, min_height, max_width, max_height;
-} HostWindowSizeLimits;
 
 typedef struct {
     uint32_t parent_id;

@@ -54,6 +54,8 @@ VMIA_NO_XWAYLAND=1 ./vmia run --platform linux/amd64 --gui -v "$wine_home:/root:
 
 For Wine 9.17, add `VMIA_WINE_LEGACY_POPUPS=1` to the host environment of the GUI command. This Wine driver sends menus as untitled top-level surfaces. The compositor can place a smaller window from the same app next to the click that opened it. Wayland clients that send `xdg_popup` with a parent and positioner use the placement they requested.
 
+For guest-decorated Wine windows, Wine initiates any resize gesture through `xdg_toplevel.resize`. Cocoa uses the Wayland client's committed size limits during a drag and follows Wine's own size changes, such as a difficulty change in WineMine.
+
 Images with Xwayland can also run X11 applications. The Xwayland desktop has a single Cocoa window.
 
 Run the native smoke test with `sh tests/elf-runtime/rosetta_smoke.sh`. It checks that thread-directed real-time signals reach running code and interrupt a futex wait, including delivery to a specific thread in a forked worker. Set `ELFRUN_ELF_LD` to the path of an ELF-capable LLD if `ld.lld` is outside `PATH`. Pass an x86-64 static PIE build of `tests/elf-runtime/fixtures/rosetta_libc.c` as an argument to also test libc startup, file-backed mmap and the read-only root.

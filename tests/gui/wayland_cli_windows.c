@@ -3,16 +3,18 @@
 #include <assert.h>
 
 typedef struct {
-    int creates, presents, resizes;
+    int creates, presents, resizes, sizing_updates, resize_gestures;
     int32_t width, height;
     const void *pixels;
     HostPopupPlacement popup;
+    HostWindowSizing sizing;
 } TestDisplay;
 
 static int create_window(void *ctx, uint32_t id, int32_t width, int32_t height,
-                         const char *title, int borderless, HostPopupPlacement popup) {
+                         const char *title, int borderless, HostPopupPlacement popup, HostWindowSizing sizing) {
     TestDisplay *display = ctx;
     assert(borderless);
+    assert(!sizing.native_resize);
     if (id == 1) {
         assert(width == 160 && height == 233);
         assert(strcmp(title, "WineMine") == 0 && !popup.parent_id);
@@ -28,6 +30,19 @@ static void resize_window(void *ctx, uint32_t id, int32_t width, int32_t height)
     TestDisplay *display = ctx;
     assert(id == 1 && width == 144 && height == 200);
     display->resizes++;
+}
+
+static void set_window_sizing(void *ctx, uint32_t id, HostWindowSizing sizing) {
+    TestDisplay *display = ctx;
+    assert(id == 1 && !sizing.native_resize);
+    display->sizing = sizing;
+    display->sizing_updates++;
+}
+
+static void begin_resize(void *ctx, uint32_t id, uint32_t edges) {
+    TestDisplay *display = ctx;
+    assert(id == 1 && edges == DISPLAY_EDGE_RIGHT);
+    display->resize_gestures++;
 }
 
 static void present(void *ctx, uint32_t id, const void *pixels, int32_t width,
@@ -56,6 +71,40 @@ static void attach_and_commit(WlClient *client, uint32_t surface) {
     const uint32_t release[] = {5, 8u << 16};
     assert(client->out_len == sizeof(release));
     assert(memcmp(client->out_buf, release, sizeof(release)) == 0);
+}
+
+static void check_size_limits(WlClient *client, TestDisplay *display) {
+    obj_add(client, 9, OBJ_XDG_SURFACE, 2, NULL)->aux_id = 2;
+    const int32_t fixed[] = {150, 220};
+    const int32_t geometry[] = {4, 5, 150, 220};
+    handle_request(client, 3, 7, (const uint8_t *)fixed, sizeof(fixed));
+    handle_request(client, 3, 8, (const uint8_t *)fixed, sizeof(fixed));
+    handle_request(client, 9, 3, (const uint8_t *)geometry, sizeof(geometry));
+    assert(display->sizing_updates == 0);
+    handle_request(client, 2, 6, (const uint8_t *)fixed, 0);
+    assert(display->sizing_updates == 1 && display->resizes == 0);
+    assert(display->sizing.limits.min_width == 160 && display->sizing.limits.max_width == 160);
+    assert(display->sizing.limits.min_height == 233 && display->sizing.limits.max_height == 233);
+
+    const int32_t reset[] = {0, 0};
+    handle_request(client, 3, 7, (const uint8_t *)reset, sizeof(reset));
+    handle_request(client, 2, 6, (const uint8_t *)reset, 0);
+    assert(display->sizing_updates == 2 && !display->sizing.limits.max_width);
+
+    client->comp->clients[0] = client;
+    client->out_len = 0;
+    obj_add(client, 15, OBJ_SEAT, 5, NULL);
+    const HostEvent move = {.kind = EV_POINTER_MOTION, .win_id = 1, .x = 159, .y = 100};
+    const HostEvent press = {.kind = EV_POINTER_BUTTON, .win_id = 1, .u1 = DISPLAY_BTN_LEFT, .u2 = 1};
+    dispatch_host_event(client->comp, &move);
+    dispatch_host_event(client->comp, &press);
+    uint32_t resize[] = {15, client->resize_press_serial - 1, DISPLAY_EDGE_RIGHT};
+    handle_request(client, 3, 6, (const uint8_t *)resize, sizeof(resize));
+    assert(display->resize_gestures == 0);
+    resize[1]++;
+    handle_request(client, 3, 6, (const uint8_t *)resize, sizeof(resize));
+    handle_request(client, 3, 6, (const uint8_t *)resize, sizeof(resize));
+    assert(display->resize_gestures == 1);
 }
 
 static void check_popups(WlClient *client, TestDisplay *display) {
@@ -126,7 +175,8 @@ int main(void) {
     assert(client && storage);
     TestDisplay display = {.width = 160, .height = 233, .pixels = storage + 2 * 1024 + 4};
     WaylandCompositor comp = {.hal = {.ctx = &display, .win_create = create_window,
-        .win_present_argb = present, .win_set_content_size = resize_window}};
+        .win_present_argb = present, .win_set_content_size = resize_window,
+        .win_set_sizing = set_window_sizing, .win_begin_resize = begin_resize}};
     client->comp = &comp;
     WlShmPool pool = {.mapped = storage, .size = 256 * 1024};
     WlBuffer buffer = {.pool = &pool, .width = 256, .height = 256, .stride = 1024, .format = 1};
@@ -148,14 +198,28 @@ int main(void) {
     attach_and_commit(client, 6);
     assert(display.creates == 1 && display.presents == 1 && display.resizes == 0);
 
+    check_size_limits(client, &display);
     check_popups(client, &display);
     const int32_t new_destination[] = {144, 200};
     handle_request(client, 4, 2, (const uint8_t *)new_destination, sizeof(new_destination));
+    app.resizing = 1;
     attach_and_commit(client, 2);
-    assert(display.creates == 3 && display.presents == 4 && display.resizes == 1);
+    assert(app.width == 160 && app.height == 233 && display.resizes == 0);
+
+    app.resizing = 0;
+    app.resize_serial = 42;
+    const uint32_t stale_ack[] = {41};
+    handle_request(client, 9, 4, (const uint8_t *)stale_ack, sizeof(stale_ack));
+    attach_and_commit(client, 2);
+    assert(app.width == 160 && app.height == 233 && display.resizes == 0);
+
+    const uint32_t current_ack[] = {42};
+    handle_request(client, 9, 4, (const uint8_t *)current_ack, sizeof(current_ack));
+    attach_and_commit(client, 2);
+    assert(display.creates == 3 && display.presents == 6 && display.resizes == 1);
 
     free(storage);
     free(client);
-    puts("Wayland Wine window title, viewport, resize, cursor and popups verified");
+    puts("Wayland title, viewport, committed size limits, guest resize and popups verified");
     return 0;
 }

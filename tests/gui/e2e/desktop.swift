@@ -246,6 +246,23 @@ if finderActions.contains(action) {
         checkHit(p, in: guest)
         click(p)
         restoreFrom = p
+    case "wine-fixed-size":
+        let grips = [CGPoint(x: guest.rect.maxX - 2, y: guest.rect.midY),
+                     CGPoint(x: guest.rect.maxX - 2, y: guest.rect.maxY - 2)]
+        for (index, grip) in grips.enumerated() {
+            checkHit(grip, in: guest)
+            guard let screen = displays().first(where: { $0.contains(grip) }) else { fail("Grip is off-screen") }
+            let dx = grip.x + 80 < screen.maxX ? 80.0 : -80.0
+            let dy = grip.y + 54 < screen.maxY ? 54.0 : -54.0
+            let end = CGPoint(x: grip.x + dx, y: index == 0 ? grip.y : grip.y + dy)
+            drag(grip, path: [(end, 12, 0.18)], beforeRelease: { _ in
+                windows().first(where: { $0.id == guest.id })?.rect == guest.rect
+            })
+            restoreFrom = end
+            pause(0.18)
+            guard lookup(pid, prefix).rect == guest.rect else { fail("WineMine frame changed after the edge drag") }
+        }
+        print("WineMine kept \(Int(guest.rect.width))×\(Int(guest.rect.height)) during edge and corner drags")
     case "wine-difficulty":
         guard args.count == 6, let row = Double(args[4]), (0...1).contains(row),
               let width = Int(args[5]), [160, 272, 496].contains(width)
