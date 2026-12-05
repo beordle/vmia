@@ -11,6 +11,7 @@
 
 #include <pthread.h>
 #include <string.h>
+#include <sys/timerfd.h>
 #include <time.h>
 
 static int no_host_socket(GuestFdResource r, uintptr_t *s) { (void)r; (void)s; return 0; }
@@ -84,6 +85,20 @@ static void check_timerfd_clocks(GuestFdTable *table, KernelEpollRegistry *reg) 
     GuestFdEvent ready = {0};
     CHECK_EQ(kernel_epoll_wait(reg, ep, &ready, 1, 0), 0);
 
+    // A far-off wall-clock deadline needs a short recheck in both the file and shared epoll.
+    // A relative timer can wait straight through to its monotonic deadline.
+    const GuestFdResource *absolute_file = guest_fd_get(table, restored_absolute);
+    const GuestFdResource *relative_file = guest_fd_get(table, restored_relative);
+    const GuestFdResource *epoll_file = guest_fd_get(table, ep);
+    int64_t before = kernel_clock_monotonic_ns();
+    int64_t absolute_wait = absolute_file->ops->next_deadline_ns(absolute_file->metadata);
+    int64_t epoll_wait = epoll_file->ops->next_deadline_ns(epoll_file->metadata);
+    int64_t relative_wait = relative_file->ops->next_deadline_ns(relative_file->metadata);
+    int64_t after = kernel_clock_monotonic_ns();
+    CHECK(absolute_wait > before && absolute_wait <= after + second);
+    CHECK(epoll_wait > before && epoll_wait <= after + second);
+    CHECK(relative_wait > before + 30 * second);
+
     // Advance only the guest monotonic clock. Relative arms mature while the absolute arm waits.
     int64_t offset = kernel_clock_offset_ns();
     kernel_clock_set_offset_ns(offset + 120 * second);
@@ -104,6 +119,51 @@ static void check_timerfd_clocks(GuestFdTable *table, KernelEpollRegistry *reg) 
     CHECK_EQ(kernel_epoll_wait(reg, ep, &ready, 1, 0), 1);
     CHECK_EQ(ready.data, 0);
     kernel_clock_set_offset_ns(offset);
+}
+
+static void check_timerfd_cancellation(GuestFdTable *table, KernelEpollRegistry *reg, Instance *instance) {
+    kernel_timerfd_monitor_realtime(instance);
+    const int flags = TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET;
+    int timer = (int)kernel_timerfd_create(table, KERNEL_CLOCK_REALTIME, KOPEN_NONBLOCK);
+    int ordinary = (int)kernel_timerfd_create(table, KERNEL_CLOCK_REALTIME, KOPEN_NONBLOCK);
+    int ep = (int)kernel_epoll_create(reg, 0);
+    CHECK(timer >= 0 && ordinary >= 0 && ep >= 0);
+    if (timer < 0 || ordinary < 0 || ep < 0) return;
+    int alias = guest_fd_dup(table, timer, 0, 0);
+    CHECK(alias >= 0);
+    if (alias < 0) return;
+
+    int64_t wall = kernel_clock_realtime_ns() / INT64_C(1000000000);
+    KernelTimespec future[2] = {{0, 0}, {wall + 60, 0}};
+    CHECK_EQ(kernel_timerfd_settime(table, timer, flags, future, NULL), 0);
+    CHECK_EQ(kernel_timerfd_settime(table, ordinary, TFD_TIMER_ABSTIME, future, NULL), 0);
+    GuestFdEvent interest = {.flags = GUEST_EVENT_IN, .data = 1};
+    CHECK_EQ(kernel_epoll_ctl(reg, ep, GUEST_EVENT_ADD, timer, interest), 0);
+    interest.data = 2;
+    CHECK_EQ(kernel_epoll_ctl(reg, ep, GUEST_EVENT_ADD, ordinary, interest), 0);
+    GuestFdEvent ready = {0};
+    CHECK_EQ(kernel_epoll_wait(reg, ep, &ready, 1, 0), 0);
+
+    kernel_timerfd_realtime_changed(instance);
+    CHECK_EQ(kernel_epoll_wait(reg, ep, &ready, 1, 0), 1);
+    CHECK_EQ(ready.data, 1);
+    int restored = copy_timerfd_from_snapshot(table, timer, 2);
+    CHECK(restored >= 0);
+    uint64_t count = 0;
+    CHECK_EQ(kernel_file_read(*guest_fd_get(table, alias), &count, sizeof(count), NULL), -LINUX_ECANCELED);
+    CHECK_EQ(kernel_file_read(*guest_fd_get(table, timer), &count, sizeof(count), NULL), -LINUX_EAGAIN);
+    CHECK_EQ(kernel_epoll_wait(reg, ep, &ready, 1, 0), 0);
+    if (restored >= 0) {
+        CHECK_EQ(kernel_file_read(*guest_fd_get(table, restored), &count, sizeof(count), NULL), -LINUX_ECANCELED);
+        CHECK_EQ(kernel_file_read(*guest_fd_get(table, restored), &count, sizeof(count), NULL), -LINUX_EAGAIN);
+    }
+
+    kernel_timerfd_realtime_changed(instance);
+    KernelTimespec expired[2] = {{0, 0}, {wall - 1, 0}};
+    // Rearming consumes the pending cancellation and still installs the new expiration.
+    CHECK_EQ(kernel_timerfd_settime(table, timer, flags, expired, NULL), -LINUX_ECANCELED);
+    CHECK_EQ(kernel_file_read(*guest_fd_get(table, timer), &count, sizeof(count), NULL), sizeof(count));
+    CHECK_EQ(count, 1);
 }
 
 static void check_epoll_queue_lifetime(void) {
@@ -167,6 +227,7 @@ static void check_epoll_queue_lifetime(void) {
     CHECK_EQ(kernel_unix_count(unix_view), 1);
     kernel_unix_drop(unix_view, pair[0], 1);
     check_timerfd_clocks(&table, &reg);
+    check_timerfd_cancellation(&table, &reg, &local.instance);
     guest_fd_table_close_all(&table);
     kernel_current = NULL;
     kernel_local_instance_destroy(&local);
