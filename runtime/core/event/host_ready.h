@@ -48,7 +48,8 @@ typedef struct KernelHostReadySource {
     KernelObjectId id;
     uintptr_t native;
     unsigned kind;
-    // A description can refine host readiness using lock-free state in the callback.
+    // Runs under the local source lock. The callback may refine readiness without
+    // waiting for the description lock.
     KernelHostReadyFilter filter;
     void *context;
 } KernelHostReadySource;

@@ -58,10 +58,27 @@ where reads and `SO_ERROR` can consume it even after a process handoff.
 UDP keeps `SO_RCVLOWAT` in that description for `getsockopt`. Readiness and receives remain
 datagram-based even when a packet is smaller than the configured value.
 
-TCP `sendmsg` and `recvmsg` gather and scatter guest vectors around the existing host stream
-transfer. A consuming `MSG_WAITALL` read continues until the staged bytes are filled or the
-stream stops making progress through EOF, an error, or a nonblocking retry. `recvmmsg` uses
-this same receive path. A plain stream read can consume queued bytes before a deferred error.
+TCP `sendmsg` gathers guest vectors for the host stream transfer. `recvfrom`, `recvmsg` and
+`recvmmsg` track the requested receive length independently of each host window. A consuming
+read checks the next writable span of the guest vectors and copies the received bytes before
+waiting again. A mapping change can end the read at its committed prefix without consuming
+bytes for the inaccessible destination. `MSG_WAITALL` continues until the requested count,
+EOF, an error or a nonblocking retry. A peek copies the final view without advancing the
+host queue. A plain stream read can consume queued bytes before a deferred error.
+TCP `read` and `readv` enter the same receive loop through the open description's guest-vector
+read operation. Core validates the address ranges of all imported iovecs, including empty
+entries. The stream loop checks writable mappings as it copies incoming bytes.
+
+TCP `recvfrom` and `recvmsg` use the same stream receive loop for `MSG_TRUNC`. The receive
+counts bytes without copying payload into guest memory. `MSG_PEEK` preserves the queue, and
+`MSG_CTRUNC` on input does not affect payload copying. `recvmsg` can still return ancillary
+information such as `TCP_INQ` after a truncating read. A zero-length truncating read observes
+the same readiness, EOF and errors without consuming data.
+
+Truncating reads keep the Linux receive count separate from the size of the temporary buffer.
+A consuming read can reuse the buffer across host reads, and a peek sizes its native read from
+the queued bytes. A `WAITALL` peek checks the queue once more after observing the end of the
+stream, since data and FIN can arrive after the preceding peek.
 
 TCP stores `SO_RCVLOWAT` in the shared socket description. A regular blocking read targets the
 smaller of the threshold and the requested length. `MSG_WAITALL`, nonblocking I/O, timeouts,
@@ -118,11 +135,70 @@ last timestamp across partial reads, and writes the guest timestamp before `TCP_
 The timestamp describes packet arrival. Darwin exposes datagram timestamps, and the
 Winsock timestamp interface is scoped to datagrams.
 
-For UDP, a capable host captures the arrival time before the guest chooses a timestamp
-option. Core attaches the accepted packet's time to the control message when enabled
-and saves the last arrival for `SIOCGSTAMP` when disabled. A discarded relay packet
-leaves the guest's timestamp history alone. A synthetic DNS reply records the time it
-enters the instance queue, which remains stable across peek and process handoff.
+For UDP, core owns the timestamp option and selects the format when the guest reads.
+The instance queue records arrival time as it accepts loopback datagrams and synthetic
+DNS replies. Native ingress can supply arrival time through the host socket adapter.
+Core attaches the accepted packet's time to the control message when enabled and saves
+the last arrival for `SIOCGSTAMP` when disabled. A discarded relay packet leaves the
+guest's timestamp history alone. Packets with no supplied arrival time carry no
+timestamp control message.
+
+UDP `FIONREAD` reports the payload length of the first guest-visible datagram. Core
+uses the same admission, SOCKS5 framing and DNS queue order as receive. The size query
+keeps the accepted packet queued and leaves the guest's arrival timestamp and deferred
+error available. A zero result can also represent a queued empty datagram, which still
+makes the socket readable. Host adapters supply the first native message's length when
+the socket needs no guest-side filtering.
+
+UDP shutdown directions belong to the shared open description and use the guest peer to
+decide whether shutdown reports `ENOTCONN`. The requested directions take effect even
+with that error, and reconnecting preserves them. The native socket stays available for
+datagrams already queued or arriving after `SHUT_RD`. When the receive queue is empty,
+a blocking read returns zero and a nonblocking read returns `EAGAIN`. The native queue
+and the description's wake point feed the same blocking wait. The readiness relay
+includes the guest shutdown flags so an epoll holder can see them without a socket FD.
+
+UDP distinguishes the native connection, the guest peer, and the local bind. An
+unconnected send without a destination still autobinds before reporting
+`EDESTADDRREQ`. An explicit port zero autobinds and reports `EINVAL`, preserving
+any pending error. Connecting to guest loopback port zero selects a local port and
+enables implicit sends, while `getpeername` reports `ENOTCONN`.
+
+Core records `ECONNREFUSED` on the shared socket description when a connected UDP
+send targets port zero in the guest network, or its instance loopback peer has no
+registered receiver. Readiness reports the error until a receive, send, or `SO_ERROR`
+takes it. Darwin signals a pending native UDP error through read readiness. Core
+latches the native error under the description lock and reports `POLLERR` from
+shared state. The adapter checks actual queue input, including empty datagrams,
+to distinguish an error wake from a packet wake. The same stored error feeds the
+cross-process readiness relay, and a guest I/O call or `SO_ERROR` consumes it once.
+
+Instance loopback UDP applies the receiver's peer filter before enqueue. Each committed
+packet carries its guest source address and enqueue time in the receive queue owned by the
+destination's open description. Packets accepted before a peer change remain queued. The
+sender can close and its port can be reused while the packet still names its original source.
+When the receiver closes, unread packets are reclaimed with that description's generation.
+Blocked receivers and epoll waiters can observe queue readiness through the instance relay.
+
+Darwin instances keep native loopback address and port binding. An exact UDP loopback
+bind without address or port reuse can also publish the native endpoint beside the receive
+queue's description. A guest sender in the same instance can deliver directly to that queue
+after acquiring its source port from the host. Admission rechecks the endpoint, description
+generation and peer under the queue lock. Wildcard, shared-port and host traffic can still
+use native delivery. Changes to a native binding or peer are made with its instance entry
+temporarily withdrawn. Enabling reuse retires the entry for that binding. Unread packets
+survive a peer change until consumed or reclaimed.
+
+Loopback datagrams and synthetic DNS answers use one enqueue order with separate storage
+budgets. Each loopback destination is also bounded by its receive buffer. Excess packets can
+be dropped after a successful UDP send. Native ingress and SOCKS5 traffic still arrive on the
+host socket. The receive path checks committed guest packets and then the native queue.
+
+An explicit UDP `SO_RCVBUF` setting stores the guest receive budget on the open description.
+Core applies the Linux accounting multiplier and minimum. The Linux adapter reads back the
+budget after the kernel applies its limits. Darwin reserves room for the source address and
+timestamp metadata in its native receive buffer. The instance queue can admit an oversized
+first datagram when empty. A native Darwin queue remains subject to its host high-water mark.
 
 `sendmmsg` leases the socket once and uses its `sendmsg` provider for each message, including
 AF_UNIX's control-message handling. Linux caps the send batch at 1024 entries. Core writes
@@ -472,7 +548,8 @@ is gone.
   (`windows/children.c`), so parent and child are one loopback network, as on Linux. The child's
   sockets do not come with it (`90-known-defects.md`), but the names its parent's sockets hold stay
   the parent's, and the child reaches the parent's listeners by them.
-- **macOS** has no `KernelLocalInstance`; there the guest's loopback is still the host's.
+- **macOS** uses `KernelLocalInstance` with native loopback addresses and ports. Eligible
+  intra-instance UDP datagrams use the shared receive queue.
 
 A name lasts until its host socket is gone. A socket may be shared after `fork`, so close frees the
 name only when no host socket holds its host address any more (`host_name_free`, which binds the
@@ -568,8 +645,8 @@ and the restoring worker must have the same fake-ip pools.
 
 Loopback and identity:
 
-- macOS has no loopback table, so its guest loopback is the host's and the identity's addresses
-  are not its sockets'. The Windows ARM64 worker has no instance either.
+- macOS uses the host's loopback addresses. A native socket still uses the host's receive
+  high-water mark for externally sourced UDP traffic. The Windows ARM64 worker has no instance.
 - Windows has no `SO_EXCLUSIVEADDRUSE` probe: a TCP name whose host port is in `TIME_WAIT` stays
   taken until the host frees it.
 - A socket that leaves the instance (a TCP socket bound to a guest address, then connected outside)
