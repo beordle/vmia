@@ -257,6 +257,8 @@ int guest_fd_add_file(GuestFdTable *table, GuestFileDescription *file, unsigned 
 // The same at descriptor `fd`, closing what it held.
 int guest_fd_install_file(GuestFdTable *table, int fd, GuestFileDescription *file, unsigned flags);
 int guest_fd_close(GuestFdTable *table, int fd);
+// Detaches the descriptor before final_close can block. Used for an explicit socket close.
+int guest_fd_close_with(GuestFdTable *table, int fd, void (*final_close)(GuestFdResource));
 void guest_fd_close_on_exec(GuestFdTable *table);
 // The lowest descriptor in use that is `fd` or above; -1 when there is none.
 int guest_fd_next(const GuestFdTable *table, int fd);

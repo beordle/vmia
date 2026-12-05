@@ -2,13 +2,16 @@
 #define ELF_RUNTIME_SOCKET_H
 
 #include "core/guest.h"
+#include "core/net/socket_options.h"
 #include "core/task/clock.h"
 
 enum GuestLocalOperation { GUEST_LOCAL_BIND, GUEST_LOCAL_CONNECT, GUEST_LOCAL_NAME };
 enum { GUEST_UNIX_PATH = 108, GUEST_SOCKET_IOV_MAX = 1024 };
 enum {
+    LINUX_SO_LINGER = 13,
     LINUX_SO_RCVLOWAT = 18, LINUX_SO_SNDLOWAT = 19,
     LINUX_SO_RCVTIMEO_OLD = 20, LINUX_SO_SNDTIMEO_OLD = 21,
+    LINUX_SO_PROTOCOL = 38, LINUX_SO_DOMAIN = 39,
     LINUX_SO_RCVTIMEO_NEW = 66, LINUX_SO_SNDTIMEO_NEW = 67,
 };
 
@@ -36,6 +39,13 @@ typedef struct GuestSockets {
     // Carry a native connection for a socket inode on a core-owned filesystem.
     int (*local_inode)(enum GuestLocalOperation op, int socket, const char *path, uint64_t device, uint64_t inode);
 } GuestSockets;
+
+// Linux SOL_SOCKET queries for the open socket's domain and protocol.
+int guest_socket_identity_option(const GuestSockets *sockets, const uint64_t args[6], int reading,
+                                 int32_t family, int32_t protocol);
+int guest_socket_linger_read(const GuestSockets *sockets, const uint64_t args[6], KernelSocketLinger *linger);
+int guest_socket_linger_write(const GuestSockets *sockets, const uint64_t args[6], KernelSocketLinger linger);
+int guest_socket_close_fd(GuestFdTable *table, int fd);
 
 // Both Linux timeval layouts consist of two signed 64-bit fields on our guest ABIs.
 // Internally a negative second means one attempt, and a zero timeval means an unbounded wait.
@@ -79,7 +89,14 @@ uint32_t guest_socket_poll(GuestFdResource resource, uint32_t events);
 uint32_t guest_socket_poll_local_result(GuestFdResource resource, uint32_t events, short returned);
 // The host events (GUEST_EVENT_*) a wait for `requested` sleeps on with the socket's host handle:
 // `requested`, or while a proxy handshake goes on, what the handshake waits for.
-uint32_t guest_socket_wait_events(GuestFdResource resource, uint32_t requested);
+// With a recheck flag, guest-only thresholds can defer native read interest to a timed resample.
+uint32_t guest_socket_wait_events(GuestFdResource resource, uint32_t requested, int *recheck);
+// Host queue facts used to filter readiness. A negative count means unavailable. A host
+// whose poll already reports a read half-close with queued data can leave the FIN probe empty.
+int64_t host_socket_stream_queued(uintptr_t native);
+int host_socket_stream_fin(uintptr_t native);
+int host_socket_set_linger(uintptr_t native, KernelSocketLinger linger);
+void host_socket_close(uintptr_t native);
 int64_t guest_socket_rw(const GuestSockets *sockets, GuestFdResource resource, GuestAddress address,
                         size_t size, int writing);
 int64_t guest_socket_writev(const GuestSockets *sockets, GuestFdResource resource,

@@ -1055,6 +1055,19 @@ int kernel_unix_timeout(KernelUnix *view, uint32_t ref, int writing, const Kerne
     return self ? 0 : -LINUX_EBADF;
 }
 
+int kernel_unix_linger(KernelUnix *view, uint32_t ref, const KernelSocketLinger *replacement,
+                       KernelSocketLinger *previous) {
+    Op op;
+    begin(&op, view);
+    KernelUnixEndpoint *self = live(&op, ref);
+    if (self) {
+        if (previous) *previous = self->linger;
+        if (replacement) self->linger = kernel_socket_linger_set(self->linger, *replacement);
+    }
+    end(&op);
+    return self ? 0 : -LINUX_EBADF;
+}
+
 // ---- Sending ------------------------------------------------------------------------------------
 
 // Puts the rights on `message`, charged to their sender's user. 0, or an error with nothing taken.

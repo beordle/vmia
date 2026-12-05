@@ -75,11 +75,11 @@
       },
       "fd.timerfd-one-shot": {
         "result": "PASS",
-        "time": 1796459902.379682
+        "time": 1796495301.0
       },
       "fd.timerfd-periodic": {
         "result": "PASS",
-        "time": 1796459902.379682
+        "time": 1796495301.0
       },
       "clock.nanosleep": {
         "result": "PASS",
@@ -195,7 +195,7 @@
       },
       "net.unix-zero-recv": {
         "result": "PASS",
-        "time": 1796493154.0
+        "time": 1796494808.0
       },
       "net.unix-queue-ioctl": {
         "result": "PASS",
@@ -207,38 +207,54 @@
       },
       "net.unix-recvmmsg": {
         "result": "PASS",
-        "time": 1796493154.0
+        "time": 1796494808.0
       },
       "net.udp-recvmmsg": {
         "result": "PASS",
-        "time": 1796493154.0
+        "time": 1796494808.0
       },
       "net.tcp-recvmmsg": {
         "result": "PASS",
-        "time": 1796493154.0
+        "time": 1796494808.0
       },
       "net.inet-socket-timeout": {
         "result": "PASS",
-        "time": 1796493154.0
+        "time": 1796494808.0
       },
       "net.unix-socket-timeout": {
         "result": "PASS",
-        "time": 1796493154.0
+        "time": 1796494808.0
       },
       "net.sendmmsg": {
         "result": "PASS",
-        "time": 1796493154.0
+        "time": 1796494808.0
       },
       "net.socket-low-water": {
         "result": "PASS",
-        "time": 1796493154.0
+        "time": 1796495860.0
+      },
+      "net.tcp-low-water": {
+        "result": "PASS",
+        "time": 1796496551.0
+      },
+      "net.tcp-low-water-local": {
+        "result": "PASS",
+        "time": 1796495301.0
+      },
+      "net.socket-identity": {
+        "result": "PASS",
+        "time": 1796496551.0
+      },
+      "net.socket-linger": {
+        "result": "PASS",
+        "time": 1796496551.0
       }
     },
     "last_pass": {
-      "time": 1796493154.0,
-      "finished_at": "2026-12-05T17:52:34+00:00",
+      "time": 1796496551.0,
+      "finished_at": "2026-12-05T18:49:11+00:00",
       "commit": "-",
-      "checks": 8
+      "checks": 3
     }
   },
   "linux-native-aarch64": {
@@ -387,11 +403,11 @@
       },
       "fd.timerfd-one-shot": {
         "result": "PASS",
-        "time": 1796459902.379682
+        "time": 1796495301.0
       },
       "fd.timerfd-periodic": {
         "result": "PASS",
-        "time": 1796459902.379682
+        "time": 1796495301.0
       },
       "clock.nanosleep": {
         "result": "PASS",
@@ -511,7 +527,7 @@
       },
       "net.unix-zero-recv": {
         "result": "PASS",
-        "time": 1796493154.0
+        "time": 1796494808.0
       },
       "net.unix-queue-ioctl": {
         "result": "PASS",
@@ -523,38 +539,54 @@
       },
       "net.unix-recvmmsg": {
         "result": "PASS",
-        "time": 1796493154.0
+        "time": 1796494808.0
       },
       "net.udp-recvmmsg": {
         "result": "PASS",
-        "time": 1796493154.0
+        "time": 1796494808.0
       },
       "net.tcp-recvmmsg": {
         "result": "PASS",
-        "time": 1796493154.0
+        "time": 1796494808.0
       },
       "net.inet-socket-timeout": {
         "result": "PASS",
-        "time": 1796493154.0
+        "time": 1796494808.0
       },
       "net.unix-socket-timeout": {
         "result": "PASS",
-        "time": 1796493154.0
+        "time": 1796494808.0
       },
       "net.sendmmsg": {
         "result": "PASS",
-        "time": 1796493154.0
+        "time": 1796494808.0
       },
       "net.socket-low-water": {
         "result": "PASS",
-        "time": 1796493154.0
+        "time": 1796495860.0
+      },
+      "net.tcp-low-water": {
+        "result": "PASS",
+        "time": 1796496551.0
+      },
+      "net.tcp-low-water-local": {
+        "result": "PASS",
+        "time": 1796495301.0
+      },
+      "net.socket-identity": {
+        "result": "PASS",
+        "time": 1796496551.0
+      },
+      "net.socket-linger": {
+        "result": "PASS",
+        "time": 1796496551.0
       }
     },
     "last_pass": {
-      "time": 1796493154.0,
-      "finished_at": "2026-12-05T17:52:34+00:00",
+      "time": 1796496551.0,
+      "finished_at": "2026-12-05T18:49:11+00:00",
       "commit": "-",
-      "checks": 8
+      "checks": 3
     }
   },
   "linux-worker-aarch64": {
@@ -587,11 +619,11 @@
       },
       "fd.epoll-eventfd": {
         "result": "PASS",
-        "time": 1796485239.191892
+        "time": 1796495298.987131
       },
       "net.tcp-http": {
         "result": "PASS",
-        "time": 1796485239.191892
+        "time": 1796495298.987131
       },
       "thread.pthread-tls-join": {
         "result": "PASS",
@@ -615,7 +647,7 @@
       },
       "objects.scm-epoll": {
         "result": "PASS",
-        "time": 1796436202.083331
+        "time": 1796495298.987131
       },
       "isolation.host-boundary": {
         "result": "PASS",
@@ -691,11 +723,11 @@
       },
       "fd.timerfd-one-shot": {
         "result": "PASS",
-        "time": 1796459946.215337
+        "time": 1796495298.987131
       },
       "fd.timerfd-periodic": {
         "result": "PASS",
-        "time": 1796459946.215337
+        "time": 1796495298.987131
       },
       "clock.nanosleep": {
         "result": "PASS",
@@ -704,13 +736,29 @@
       "clock.nanosleep-absolute": {
         "result": "PASS",
         "time": 1796460677.894715
+      },
+      "net.tcp-low-water": {
+        "result": "PASS",
+        "time": 1796496552.012767
+      },
+      "net.tcp-low-water-local": {
+        "result": "PASS",
+        "time": 1796495867.311077
+      },
+      "net.socket-identity": {
+        "result": "PASS",
+        "time": 1796496552.012767
+      },
+      "net.socket-linger": {
+        "result": "PASS",
+        "time": 1796496552.012767
       }
     },
     "last_pass": {
-      "time": 1796485239.191892,
-      "finished_at": "2026-12-05T15:40:39+00:00",
-      "commit": "bb8b3fb0aa2f197d4a2e3838332e50b5eebfa9a5",
-      "checks": 6
+      "time": 1796496552.012767,
+      "finished_at": "2026-12-05T18:49:12+00:00",
+      "commit": "-",
+      "checks": 3
     }
   },
   "macos-rosetta": {
@@ -907,11 +955,11 @@
       },
       "fd.timerfd-one-shot": {
         "result": "PASS",
-        "time": 1796459905.667417
+        "time": 1796495256.021859
       },
       "fd.timerfd-periodic": {
         "result": "PASS",
-        "time": 1796459905.667417
+        "time": 1796495256.021859
       },
       "clock.nanosleep": {
         "result": "PASS",
@@ -1027,7 +1075,7 @@
       },
       "net.unix-zero-recv": {
         "result": "PASS",
-        "time": 1796493148.950344
+        "time": 1796494802.076086
       },
       "net.unix-queue-ioctl": {
         "result": "PASS",
@@ -1039,38 +1087,54 @@
       },
       "net.unix-recvmmsg": {
         "result": "PASS",
-        "time": 1796493148.950344
+        "time": 1796494802.076086
       },
       "net.udp-recvmmsg": {
         "result": "PASS",
-        "time": 1796493148.950344
+        "time": 1796494802.076086
       },
       "net.tcp-recvmmsg": {
         "result": "PASS",
-        "time": 1796493148.950344
+        "time": 1796494802.076086
       },
       "net.inet-socket-timeout": {
         "result": "PASS",
-        "time": 1796493148.950344
+        "time": 1796494802.076086
       },
       "net.unix-socket-timeout": {
         "result": "PASS",
-        "time": 1796493148.950344
+        "time": 1796494802.076086
       },
       "net.sendmmsg": {
         "result": "PASS",
-        "time": 1796493148.950344
+        "time": 1796494802.076086
       },
       "net.socket-low-water": {
         "result": "PASS",
-        "time": 1796493148.950344
+        "time": 1796495854.274739
+      },
+      "net.tcp-low-water": {
+        "result": "PASS",
+        "time": 1796496541.669548
+      },
+      "net.tcp-low-water-local": {
+        "result": "PASS",
+        "time": 1796495256.021859
+      },
+      "net.socket-identity": {
+        "result": "PASS",
+        "time": 1796496541.669548
+      },
+      "net.socket-linger": {
+        "result": "PASS",
+        "time": 1796496541.669548
       }
     },
     "last_pass": {
-      "time": 1796493148.950344,
-      "finished_at": "2026-12-05T17:52:28+00:00",
+      "time": 1796496541.669548,
+      "finished_at": "2026-12-05T18:49:01+00:00",
       "commit": "-",
-      "checks": 8
+      "checks": 3
     }
   },
   "windows-x64": {

@@ -17,6 +17,7 @@
 #include <pthread.h>
 #include <string.h>
 #include <sys/timerfd.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -479,6 +480,51 @@ static void check_epoll_queue_lifetime(void) {
     kernel_local_instance_destroy(&local);
 }
 
+typedef struct {
+    KernelEpollRegistry *reg;
+    int epfd, efd;
+} ForkWaitTest;
+
+static void fork_after_epoll_subscribe(void *context) {
+    const ForkWaitTest *test = context;
+    const GuestFdResource *counter = guest_fd_get(&files, test->efd);
+    KernelWaiterQueue *counter_queue = counter->ops->wait_queue(counter->metadata, 0);
+    CHECK(counter_queue->head);
+    uint64_t generation = kernel_wq_gen(counter_queue, 0);
+
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        CHECK_EQ(counter->ops->after_fork(counter->metadata, 1), 0);
+        kernel_epoll_forked(test->reg);
+        CHECK(!counter_queue->head && !counter_queue->tail);
+        CHECK_EQ(kernel_wq_gen(counter_queue, 0), generation);
+        CHECK_EQ(kernel_epoll_ctl(test->reg, test->epfd, GUEST_EVENT_MOD, test->efd,
+                                  (GuestFdEvent){.flags = GUEST_EVENT_IN}), 0);
+        _exit(check_result());
+    }
+    if (child > 0) {
+        int status = 0;
+        CHECK_EQ(waitpid(child, &status, 0), child);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    CHECK(counter_queue->head);
+    CHECK_EQ(add(1, test->efd), 8);
+}
+
+static void check_fork_waiters(KernelEpollRegistry *reg, int epfd, int efd) {
+    ForkWaitTest test = {.reg = reg, .epfd = epfd, .efd = efd};
+    CHECK_EQ(kernel_epoll_ctl(reg, epfd, GUEST_EVENT_ADD, efd, (GuestFdEvent){.flags = GUEST_EVENT_IN}), 0);
+    reg->hooks = (KernelBlockHooks){.unlock_before_sleep = fork_after_epoll_subscribe, .ctx = &test};
+    GuestFdEvent event;
+    CHECK_EQ(kernel_epoll_wait(reg, epfd, &event, 1, kernel_clock_monotonic_ns() + INT64_C(2000000000)), 1);
+    reg->hooks = (KernelBlockHooks){0};
+    uint64_t value;
+    CHECK_EQ(kernel_file_read(at(efd), &value, sizeof(value), NULL), sizeof(value));
+    CHECK_EQ(value, 1);
+    CHECK_EQ(kernel_epoll_ctl(reg, epfd, GUEST_EVENT_DEL, efd, (GuestFdEvent){0}), 0);
+}
+
 int main(void) {
     guest_fd_table_init(&files);
     KernelEpollRegistry reg;
@@ -490,6 +536,7 @@ int main(void) {
     int epfd = (int)kernel_epoll_create(&reg, 0);
     CHECK(efd >= 0 && epfd >= 0);
     check_epoll_exclusive_validation(&reg, epfd, efd);
+    check_fork_waiters(&reg, epfd, efd);
 
     uint64_t value = 0;
     CHECK_EQ(kernel_file_read(at(efd), &value, sizeof(value), NULL), -LINUX_EAGAIN);

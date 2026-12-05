@@ -578,6 +578,11 @@ static const KernelFileOps netlink_ops = {
     .close = nl_close,
 };
 
+int kernel_netlink_protocol(const GuestFdResource *file) {
+    if (file->ops != &netlink_ops) return -LINUX_ENOPROTOOPT;
+    return ((const NetlinkSocket *)file->metadata)->protocol;
+}
+
 int kernel_netlink_passcred(const GuestFdResource *file, int value) {
     if (file->ops != &netlink_ops) return -LINUX_ENOPROTOOPT;
     NetlinkSocket *nl = file->metadata;

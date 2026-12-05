@@ -45,9 +45,10 @@ int kernel_broker_socket_pin(KernelBrokerSockets *pins, KernelObjects *objects, 
         return -LINUX_ESTALE;
     }
     KernelBrokerSocket *slot = &pins->slots[role][description.index];
-    if (kernel_object_valid(slot->description)) drop(slot->socket);
+    KernelBrokerSocket replaced = *slot;
     *slot = (KernelBrokerSocket){.description = description, .socket = socket};
     kernel_ptable_unlock_word(&pins->lock);
+    if (kernel_object_valid(replaced.description)) drop(replaced.socket);
     return 0;
 }
 
@@ -65,16 +66,19 @@ int kernel_broker_socket_copy(KernelBrokerSockets *pins, KernelObjects *objects,
 }
 
 void kernel_broker_socket_reap(KernelBrokerSockets *pins, KernelObjects *objects, void (*drop)(uintptr_t)) {
+    uintptr_t retired[2 * KERNEL_OBJECTS];
+    unsigned count = 0;
     kernel_ptable_lock_word(objects->processes, &pins->lock);
     for (unsigned role = 0; role < 2; ++role) {
         for (unsigned index = 1; index < KERNEL_OBJECTS; ++index) {
             KernelBrokerSocket *slot = &pins->slots[role][index];
             if (!kernel_object_valid(slot->description) || kernel_object_live(objects, slot->description)) continue;
-            drop(slot->socket);
+            retired[count++] = slot->socket;
             *slot = (KernelBrokerSocket){0};
         }
     }
     kernel_ptable_unlock_word(&pins->lock);
+    for (unsigned index = 0; index < count; ++index) drop(retired[index]);
 }
 
 // An id names its slot in its low bits.
