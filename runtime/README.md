@@ -170,11 +170,38 @@ The simulated capture slot starts empty. On macOS ARM64, use the instance's host
 
 On Linux x86-64, send `camera-attach` or `camera-detach` to the host FIFO named by `ELFRUN_CONTROL`. Attaching publishes the guest's `/dev/video0` and its sysfs entries, then sends a kernel-subsystem `video4linux` event through netlink. The device exposes V4L2 `read()` capture of generated YUYV frames. A guest's udev service is responsible for processing rules and publishing its own userspace events.
 
+On Windows x86-64, give the runtime a named control pipe and send the same commands from a second terminal.
+
+```powershell
+.\elfrun.exe run --control vmia-camera .\camera-client.elf
+.\elfrun.exe control vmia-camera camera-attach
+.\elfrun.exe control vmia-camera camera-detach
+```
+
 Unplug the camera before saving a Linux worker snapshot. The record keeps the slot's last generation and retired descriptors. The restored process starts with the slot empty and can still receive subsequent add/remove events on its existing kernel netlink subscription. Reattaching only makes a newly opened camera description usable.
 
 Build [the guest probe](../tests/elf-runtime/fixtures/usb_camera.c) as a static Linux executable for the target and put it at `/probe` in a test rootfs. Run `python3 tests/elf-runtime/usb_camera.py darwin "$build/elfrun" "$rootfs"` for hotplug, or use `linux "$build/elfrun-linux" "$rootfs"` for the on-disk snapshot round trip. Defining `VMIA_TEST_LIBUDEV` and linking the probe with libudev also exercises libudev's kernel monitor.
 
 On Apple Silicon, install Alpine's `eudev` into the desktop rootfs at build time and pass that rootfs to `sh runtime/build_macos_app.sh VMIA.app "$alpine_rootfs"`. The builder selects the shared Darwin worker when it finds `/sbin/udevd` and seals both the daemon and its rules into the app. Each graphical launch starts its own daemon before the guest app, with an instance-local `/run/udev` and netlink namespace. The worker and rootfs run directly from the signed bundle. The daemon receives the kernel event, processes the Alpine rules, and publishes to libudev's `udev` channel. The [Qt desktop check](../tests/gui/e2e/README.md#eudev-camera-hotplug) exercises this path with two live instances and simulated cameras.
+
+### Host audio on Windows x86-64
+
+`elfrun run --audio` connects an instance's shared `/tmp/.vmia-audio` FIFOs to the Windows default playback and capture devices through the launcher. Playback is stereo and capture is mono. Both use signed 16-bit PCM at 48 kHz. The launcher opens the microphone while the guest audio service publishes its recording marker. A packed rootfs keeps the guest's audio FIFOs in the runtime's shared tmpfs.
+
+Install `pulseaudio` and `pulseaudio-utils` in the x86-64 Alpine rootfs before packing it. Install [the guest PulseAudio configuration](legacy/macos/audio/default.pa) at `/etc/vmia/audio.pa` and [the service script](legacy/macos/audio/service.sh) at `/usr/libexec/vmia-audio-service`. In the guest entry script, give PulseAudio a writable home, create its runtime directory, and start the service before launching the app.
+
+```sh
+mkdir -m 700 -p /tmp/.vmia-audio
+export PULSE_SERVER=unix:/tmp/.vmia-audio/native
+/bin/sh /usr/libexec/vmia-audio-service &
+audio_service=$!
+while [ ! -f /tmp/.vmia-audio/ready ]; do
+    kill -0 "$audio_service" || exit 1
+    sleep 0.05
+done
+```
+
+For the CrossOver regression, build with `runtime/tools/build_windows.sh --engine-test` and compile the camera fixture as a static PIE. Launch it with `tests/elf-runtime/usb_camera.py windows`, passing `--wine` and `--bottle`. For the combined test, compile `usb_camera.c` with `-Dmain=camera_main`, link it with [usb_camera_audio.c](../tests/elf-runtime/fixtures/usb_camera_audio.c) and `-pthread` as `ROOTFS/probe`, then add `--audio` to the regression command. The probe checks for non-silent host microphone data before, during and after the camera unplug, and the launcher reports completed WinMM playback bytes.
 
 ### macOS Qt desktop checkpoints
 

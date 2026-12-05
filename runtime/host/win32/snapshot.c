@@ -1,5 +1,6 @@
 #include "snapshot.h"
 #include "control.h"
+#include "core/instance/camera.h"
 #include "fd_events.h"
 #include "host_file.h"
 #include "memory.h"
@@ -51,7 +52,14 @@ static void resume_after_snapshot(int end) {
     kernel_snapshot_resume(&control_task);
 }
 
-static const WindowsControlHost control_host = {.take = take_snapshot, .resume = resume_after_snapshot};
+static int set_camera(bool present) {
+    kernel_current = &control_task;
+    return kernel_camera_set(served->process->instance, present);
+}
+
+static const WindowsControlHost control_host = {
+    .take = take_snapshot, .resume = resume_after_snapshot, .camera = set_camera,
+};
 
 int windows_snapshot_control(HANDLE pipe, const WindowsSnapshotProcess *process) {
     if (pipe == INVALID_HANDLE_VALUE) return 0;
