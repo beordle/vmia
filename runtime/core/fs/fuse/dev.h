@@ -7,7 +7,7 @@
 // FUSE_DEV_IOC_CLONE attaches another open of the device to an existing one. Reads take
 // requests, writes give replies and notifications; neither is split (KernelFileOps.transfer_limit).
 
-#include "../../fs.h"
+#include "../fs.h"
 
 #include <stdint.h>
 

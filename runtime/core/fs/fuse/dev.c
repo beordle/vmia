@@ -3,9 +3,9 @@
 #include "dev.h"
 #include "conn.h"
 #include "../../errno_map.h"
-#include "../../fd_events.h"
+#include "../../fd/fd_events.h"
 #include "../../host_sync.h"
-#include "../../instance.h"
+#include "../../instance/instance.h"
 #include "../../task.h"
 
 #include <stdlib.h>
@@ -18,7 +18,7 @@ typedef struct FuseDevice {
     unsigned open_flags;
     // Woken when a thread of this process queues a request (the channel's listener): poll and
     // epoll of the device in this process. Requests from other processes wake blocking reads,
-    // which sleep on the channel itself (core/channel.h, "Readiness").
+    // which sleep on the channel itself (core/instance/channel.h, "Readiness").
     KernelWaiterQueue queue;
     struct FuseDevice *next;
 } FuseDevice;
@@ -184,7 +184,7 @@ static void device_close(void *object) {
 }
 
 static const KernelFileOps device_ops = {
-    // The connection is the instance's (core/channel.h); this open's flags are the process's, and
+    // The connection is the instance's (core/instance/channel.h); this open's flags are the process's, and
     // fork makes the child a holder of the connection too.
     .scope = KSCOPE_PROCESS,
     .after_fork = device_after_fork,

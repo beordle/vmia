@@ -15,7 +15,7 @@
 #include "../abi_wire.h"
 #include "../dcache.h"
 #include "../errno_map.h"
-#include "../fd_events.h"
+#include "../fd/fd_events.h"
 #include "../sha256.h"
 
 #include <stdio.h>

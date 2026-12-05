@@ -1,12 +1,12 @@
 #include "sys_process.h"
 #include "sys_cred.h"
 #include "errno_map.h"
-#include "futex.h"
-#include "instance.h"
+#include "event/futex.h"
+#include "instance/instance.h"
 #include "signal.h"
 #include "sys_signal.h"
 #include "sys_exec.h"
-#include "sys_file.h"
+#include "fd/sys_file.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -275,8 +275,11 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
         // Nothing left to signal, or not started yet: as if it had arrived and been dropped.
         if (thread.zombie || !thread.host || !thread.host_thread) return 0;
         // A vfork child's one thread, on a thread of its parent's host process.
-        return proc->send_signal(sender, thread.vfork ? HOST_SIGNAL_VFORK_THREAD : kind, (int32_t)thread.host_thread,
-                                 (int32_t)thread.host, info);
+        error = proc->send_signal(sender, thread.vfork ? HOST_SIGNAL_VFORK_THREAD : kind, (int32_t)thread.host_thread,
+                                  (int32_t)thread.host, info);
+        // A thread whose host thread is gone is dying: Linux's do_send_specific pretends it died
+        // after the signal came.
+        return error == -LINUX_ESRCH ? 0 : error;
     }
     // One process, or a group or everyone (a table's worth).
     KernelSignalTarget one, *targets = &one;
@@ -298,6 +301,11 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
                     : targets[index].vfork ? proc->send_signal(sender, HOST_SIGNAL_VFORK, (int32_t)targets[index].host_thread,
                                                                (int32_t)targets[index].host, info)
                                            : proc->send_signal(sender, kind, (int32_t)targets[index].host, 0, info);
+        // The table still has the process, but its host process is gone: it is ending, and the
+        // table hears of it once its reaper does (kernel_ptable_host_exited). Linux's kill
+        // finds a process until its parent reaps it, and a signal to one that is exiting, or a
+        // zombie, succeeds and does nothing.
+        if (error == -LINUX_ESRCH) error = 0;
         if (!error) sent = 1;
         else result = error;
     }

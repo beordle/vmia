@@ -10,7 +10,7 @@
 // also sees every DNS query on its way to a name server first (dns_query), which the configured
 // handler gives its DNS strategies (core/net/dns.h).
 //
-// The handler belongs to the instance (core/instance.h, Instance.egress): every process of an
+// The handler belongs to the instance (core/instance/instance.h, Instance.egress): every process of an
 // instance sees the same one, and the launcher configures it. What it holds (a proxy's
 // credentials) never reaches the guest: it is not in the guest's environment, files or memory.
 //

@@ -44,8 +44,8 @@
 //   kernel_vfork_join                      the thread is the parent again
 //   kernel_vfork_release                   what the child held goes
 
-#include "fd_table.h"
-#include "fs.h"
+#include "fd/fd_table.h"
+#include "fd/files.h"
 #include "socket.h"
 #include "task.h"
 

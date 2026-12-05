@@ -6,7 +6,7 @@
 // translation of NTSTATUS to Linux errnos; guest names as host names (core/namecodec.h in UTF-16);
 // and the attributes of an open handle as Linux reports them.
 
-#include "../../core/owner.h"
+#include "../../core/fd/owner.h"
 #include "../../core/types.h"
 
 #define WIN32_LEAN_AND_MEAN

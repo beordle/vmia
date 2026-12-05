@@ -13,7 +13,7 @@
 #include "cred.h"
 #include "guest.h"
 #include "host.h"
-#include "kernel_lock.h"
+#include "event/kernel_lock.h"
 #include "signal.h"
 
 struct GuestAbi;
@@ -31,7 +31,7 @@ typedef struct KernelProcess {
     // rt_sigreturn, sigaltstack, sigsuspend, pause and rt_sigpending.
     const struct GuestAbi *abi;
     const Host *host;
-    // The instance the process belongs to (core/instance.h): its process table gives every id the
+    // The instance the process belongs to (core/instance/instance.h): its process table gives every id the
     // guest sees. NULL leaves them to the worker's operations (the macOS worker).
     struct Instance *instance;
     // The address space as the kernel sees it. The host owns the mappings behind it and changes
@@ -39,7 +39,7 @@ typedef struct KernelProcess {
     GuestMemory *memory;
     // Where the waiters of its futex words sleep for the futexes whose words hold tids, PI
     // futexes and robust lists, which core/ keeps in the process table's tids (core/sys_process.h,
-    // core/futex.h): the process's own futex table, or the host's futexes (Linux). NULL, or no
+    // core/event/futex.h): the process's own futex table, or the host's futexes (Linux). NULL, or no
     // process table, leaves them to the worker's operations.
     struct KernelFutexWords *futex_words;
     // Signals (core/sys_signal.h): the dispositions, by signal number minus one; the signals sent
@@ -67,7 +67,7 @@ typedef struct KernelProcess {
     struct KernelLocks *shared_locks;
     // Its threads, linked through KernelTask.next_task, as far as the host lists them
     // (kernel_task_link): the threads a process-directed signal is passed on to and the ones
-    // execve ends. Under the locks of the SIGNAL class (core/kernel_lock.h: `big`, or `files` in
+    // execve ends. Under the locks of the SIGNAL class (core/event/kernel_lock.h: `big`, or `files` in
     // fine mode).
     struct KernelTask *tasks;
     // While threads wait for the others to stop (kernel_signal_stop_others: execve, a snapshot's
@@ -96,7 +96,7 @@ typedef struct KernelProcess {
     _Atomic uint32_t stop_reported;
     _Atomic uint32_t continues;
     _Atomic uint32_t stop_sent[4];
-    // The locks its system calls take (core/kernel_lock.h). Zeroed, they are in
+    // The locks its system calls take (core/event/kernel_lock.h). Zeroed, they are in
     // KERNEL_LOCKS_HOST mode: the worker locks for itself.
     KernelLocks locks;
 } KernelProcess;
@@ -119,7 +119,7 @@ typedef struct KernelTask {
     // (thread.fault_code): its frames carry an esr_context while it is not 0. Set by an engine
     // that reports a fault with the syndrome the host gave it.
     uint64_t fault_esr;
-    // The blocker an interruptible wait of this thread sleeps on (core/waiter.h), which
+    // The blocker an interruptible wait of this thread sleeps on (core/event/waiter.h), which
     // kernel_task_interrupt wakes; a spin lock keeps it alive meanwhile.
     struct KernelThreadBlocker *sleeping;
     _Atomic uint32_t sleeping_lock;
@@ -132,7 +132,7 @@ typedef struct KernelTask {
     // Stopped for a snapshot, with its registers in `regs` (kernel_signal_park). Under the
     // process lock.
     int parked;
-    // The process's locks this thread holds (KERNEL_HELD_* of core/kernel_lock.h), the ones it
+    // The process's locks this thread holds (KERNEL_HELD_* of core/event/kernel_lock.h), the ones it
     // let go of for the sleep it is in, and how deeply kernel_block_begin calls nest. Only the
     // thread itself reads or writes them.
     unsigned locks_held;

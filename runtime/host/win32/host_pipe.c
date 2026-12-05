@@ -1,7 +1,7 @@
 #include "host_pipe.h"
 #include "host_file.h"
 #include "../../core/errno_map.h"
-#include "../../core/fd_events.h"
+#include "../../core/fd/fd_events.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

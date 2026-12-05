@@ -19,9 +19,9 @@
 #include "dev.h"
 #include "../kernfs.h"
 #include "../../errno_map.h"
-#include "../../fd_events.h"
+#include "../../fd/fd_events.h"
 #include "../../host_sync.h"
-#include "../../instance.h"
+#include "../../instance/instance.h"
 #include "../../sys_cred.h"
 #include "../../task.h"
 
@@ -919,7 +919,7 @@ static int open_found(FuseFs *fs, const Found *found, const char *path, uint64_t
     return 0;
 }
 
-// With default_permissions core/ checks every mode from the attributes (core/sys_file.c,
+// With default_permissions core/ checks every mode from the attributes (core/fd/sys_file.c,
 // "Permissions"); without, the daemon decides, and core/ checks nothing (fuse_decides).
 static int fuse_decides(void *instance) { return !((FuseFs *)instance)->options.default_permissions; }
 

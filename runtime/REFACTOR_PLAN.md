@@ -72,14 +72,14 @@
 
 Unicorn 加 AOT（macOS 路径 2，`fixed_elf.c`、`fixed_aot.c`）移到仓库根目录的 `archive/exec-legacy/`，冻结在归档时的状态，不参与构建。
 
-**D2：管道有两种承载。** macOS 用宿主管道，Windows 用 `core/pipe.c` 的内存管道，两者实现同一个 `KernelFileOps`。这不是一条孤立的平台配置，而是作用域规则的结果：内存管道是进程级对象，`fork` 之后父子各有一份，所以只能用在不会 `fork` 的宿主上。阶段 7 把这条规则写进代码。epoll 的记账逻辑统一到 `core/epoll.c` 是可选项，见阶段 3 细则末尾。
+**D2：管道有两种承载。** macOS 用宿主管道，Windows 用 `core/event/pipe.c` 的内存管道，两者实现同一个 `KernelFileOps`。这不是一条孤立的平台配置，而是作用域规则的结果：内存管道是进程级对象，`fork` 之后父子各有一份，所以只能用在不会 `fork` 的宿主上。阶段 7 把这条规则写进代码。epoll 的记账逻辑统一到 `core/event/epoll.c` 是可选项，见阶段 3 细则末尾。
 
 ## 设计约束
 
 1. **语义归属。** 参数解码、guest 内存读写、标志校验、errno 选择在 kernel 层。Linux 结构体的字节布局在 abi 层。host 层的接口里不出现 Linux 常量，只使用 kernel 定义的规范类型。
 2. **所有权。** 每一份内核状态属于线程、进程、打开文件描述、实例四个作用域之一，由对应的对象持有。见 ARCHITECTURE.md 的"所有权和作用域"。
 3. **对象只走函数表。** 文件对象走 `KernelFileOps`，文件系统走 `KernelFsOps`。不按 `kind` 分支，不按路径前缀分支。
-4. **锁属于 kernel。** worker 和引擎不按 syscall 号决定加什么锁。锁的层级沿用 `core/waiter.h:23-34`。
+4. **锁属于 kernel。** worker 和引擎不按 syscall 号决定加什么锁。锁的层级沿用 `core/event/waiter.h:23-34`。
 5. **接口只在一处定义。** 各阶段细则不重新定义 ARCHITECTURE.md 里的接口。执行中发现接口需要调整时，先改 ARCHITECTURE.md，再改代码。
 6. **每个子步骤单独提交、单独可回退。** 一个子步骤只做一类改动：要么搬代码不改行为，要么改行为不搬代码。
 7. **收回一段语义，就给它补单元测试。** `core/` 和 `abi/` 的测试在 Linux 上运行，不需要 macOS 或 Windows。

@@ -5,7 +5,7 @@
 #include <windows.h>
 
 #include "../../core/guest.h"
-#include "../../core/waiter.h"
+#include "../../core/event/waiter.h"
 
 int windows_sample_clock(uint32_t clock_id, int resolution, int64_t value[2]);
 int windows_get_random(void *buf, size_t len);

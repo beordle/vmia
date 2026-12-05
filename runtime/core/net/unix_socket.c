@@ -2,16 +2,17 @@
 //
 // An open file is a UnixFile: the endpoint's reference and the description's status flags. The
 // process keeps one KernelUnixLocal per endpoint it has open files of, with the wake watch its
-// waiters sleep on (core/wake.h). Every call that may wait tries, and on -EAGAIN subscribes, arms
+// waiters sleep on (core/event/wake.h). Every call that may wait tries, and on -EAGAIN subscribes, arms
 // and tries again before it sleeps with the process's locks released; guest memory is checked
 // again on every try, since another thread may have unmapped it meanwhile.
 
 #include "unix_socket.h"
+#include "sockopt.h"
 #include "../errno_map.h"
-#include "../fd_events.h"
-#include "../fs.h"
-#include "../instance.h"
-#include "../kernel_lock.h"
+#include "../fd/fd_events.h"
+#include "../fd/files.h"
+#include "../instance/instance.h"
+#include "../event/kernel_lock.h"
 #include "../socket.h"
 #include "../sys_signal.h"
 #include "../task.h"
@@ -21,19 +22,15 @@
 
 enum {
     LINUX_AF_UNIX = 1,
-    LINUX_SOL_SOCKET = 1,
     LINUX_SCM_RIGHTS = 1,
     LINUX_SCM_CREDENTIALS = 2,
     LINUX_SOCK_RAW = 3,
     LINUX_SOCK_TYPE_FLAGS = GUEST_EVENT_NONBLOCK | GUEST_EVENT_CLOEXEC,
     LINUX_MSG_OOB = 0x1, LINUX_MSG_PEEK = 0x2, LINUX_MSG_CTRUNC = 0x8, LINUX_MSG_TRUNC = 0x20, LINUX_MSG_DONTWAIT = 0x40, LINUX_MSG_WAITALL = 0x100,
     LINUX_MSG_ERRQUEUE = 0x2000, LINUX_MSG_NOSIGNAL = 0x4000, LINUX_MSG_CMSG_CLOEXEC = 0x40000000,
-    // Socket options of SOL_SOCKET (asm-generic, which x86-64 and AArch64 share).
-    LINUX_SO_REUSEADDR = 2, LINUX_SO_TYPE = 3, LINUX_SO_ERROR = 4, LINUX_SO_DONTROUTE = 5, LINUX_SO_BROADCAST = 6, LINUX_SO_SNDBUF = 7, LINUX_SO_RCVBUF = 8,
-    LINUX_SO_KEEPALIVE = 9, LINUX_SO_OOBINLINE = 10, LINUX_SO_PRIORITY = 12, LINUX_SO_LINGER = 13, LINUX_SO_REUSEPORT = 15, LINUX_SO_PASSCRED = 16,
-    LINUX_SO_PEERCRED = 17, LINUX_SO_RCVLOWAT = 18, LINUX_SO_SNDLOWAT = 19, LINUX_SO_RCVTIMEO_OLD = 20, LINUX_SO_SNDTIMEO_OLD = 21,
-    LINUX_SO_ACCEPTCONN = 30, LINUX_SO_SNDBUFFORCE = 32, LINUX_SO_RCVBUFFORCE = 33, LINUX_SO_PROTOCOL = 38, LINUX_SO_DOMAIN = 39,
-    LINUX_SO_RCVTIMEO_NEW = 66, LINUX_SO_SNDTIMEO_NEW = 67,
+    // Socket options of SOL_SOCKET that net/sockopt.h does not name.
+    LINUX_SO_PASSCRED = 16, LINUX_SO_PEERCRED = 17, LINUX_SO_ACCEPTCONN = 30, LINUX_SO_SNDBUFFORCE = 32,
+    LINUX_SO_RCVBUFFORCE = 33,
     LINUX_SIGPIPE = 13,
     CMSG_HEADER = 16, // struct cmsghdr on a 64-bit guest
     UNIX_IOV_MAX = 1024,
@@ -141,15 +138,17 @@ int kernel_unix_file_adopt(KernelUnix *view, uint32_t ref, unsigned open_flags, 
 // when to try again.
 typedef int64_t (*Attempt)(UnixFile *file, void *context, uint32_t *wait);
 
-// Tries until the operation is done, an error, a signal (-EINTR), or `timeout_ns` (> 0; -EAGAIN
-// then, as SO_RCVTIMEO and SO_SNDTIMEO end a wait). `interest` is GUEST_EVENT_IN or _OUT.
+// Tries until the operation is done, an error, a signal (-EINTR), or `timeout_ns` (SO_RCVTIMEO or
+// SO_SNDTIMEO as net/sockopt.h keeps them; -EAGAIN when it ends the wait). `interest` is
+// GUEST_EVENT_IN or _OUT.
 static int64_t wait_for(UnixFile *file, int nonblock, int64_t timeout_ns, uint32_t interest, Attempt attempt,
                         void *context) {
     uint32_t wait = file->ref;
     int64_t result = attempt(file, context, &wait);
-    if (result != -LINUX_EAGAIN || nonblock) return result;
+    if (result != -LINUX_EAGAIN || nonblock || timeout_ns == KERNEL_SOCKOPT_NO_WAIT) return result;
     KernelUnix *view = file->view;
-    int64_t deadline = timeout_ns > 0 ? kernel_clock_monotonic_ns() + timeout_ns : -1;
+    int64_t deadline = kernel_sockopt_deadline(timeout_ns, 0);
+    if (deadline == INT64_MAX) deadline = -1;
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
     for (;;) {
@@ -554,8 +553,17 @@ static Instance *instance_of(void) {
     return task && task->process ? task->process->instance : NULL;
 }
 
-// The files of SCM_RIGHTS `fds` as rights: sockets by reference, host files held by the broker.
-// On failure nothing is left held.
+// Lets go of what right `right` keeps that is not a socket: a broker hold, a description's pin.
+static void release_right(Instance *instance, const KernelUnixRight *right) {
+    if (right->kind == KERNEL_UNIX_RIGHT_HANDLE && instance && instance->release_handle)
+        instance->release_handle(instance, right->hold);
+    else if (right->kind == KERNEL_UNIX_RIGHT_DESCRIPTION && instance && instance->objects)
+        kernel_object_pin(instance->objects, right->description, -1);
+}
+
+// The files of SCM_RIGHTS `fds` as rights: sockets by reference, host files held by the broker,
+// files whose open file description the instance keeps (a tmpfs file's, core/fd/description.h)
+// by their record, which the right pins. On failure nothing is left held.
 static int collect_rights(UnixFile *self, const GuestSockets *sockets, const int32_t *fds, unsigned count,
                           KernelUnixRight *rights) {
     Instance *instance = instance_of();
@@ -583,6 +591,15 @@ static int collect_rights(UnixFile *self, const GuestSockets *sockets, const int
                 rights[index] = (KernelUnixRight){.kind = KERNEL_UNIX_RIGHT_HANDLE,
                                                   .open_flags = open_flags < 0 ? KOPEN_RDWR : (unsigned)open_flags,
                                                   .hold = hold};
+        } else if (instance && instance->objects && resource->ops && resource->ops->share &&
+                   !kernel_description_share(instance->descriptions, description)) {
+            KernelObjectId id = kernel_description_id(description);
+            int open_flags = resource->ops->get_flags ? resource->ops->get_flags(resource->metadata) : KOPEN_RDWR;
+            error = kernel_object_pin(instance->objects, id, 1);
+            if (!error)
+                rights[index] = (KernelUnixRight){.kind = KERNEL_UNIX_RIGHT_DESCRIPTION,
+                                                  .open_flags = open_flags < 0 ? KOPEN_RDWR : (unsigned)open_flags,
+                                                  .description = id};
         } else {
             // Process-scoped objects (epoll, eventfd, timerfd, signalfd, in-memory pipes and files,
             // /dev/fuse, internet sockets) do not travel (refactor/14-unix-sockets.md, section 6).
@@ -592,18 +609,14 @@ static int collect_rights(UnixFile *self, const GuestSockets *sockets, const int
         if (error) break;
     }
     if (error) {
-        for (unsigned taken = 0; taken < index; ++taken)
-            if (rights[taken].kind == KERNEL_UNIX_RIGHT_HANDLE && instance && instance->release_handle)
-                instance->release_handle(instance, rights[taken].hold);
+        for (unsigned taken = 0; taken < index; ++taken) release_right(instance, &rights[taken]);
     }
     return error;
 }
 
 static void release_rights(const KernelUnixRight *rights, unsigned count) {
     Instance *instance = instance_of();
-    for (unsigned index = 0; index < count; ++index)
-        if (rights[index].kind == KERNEL_UNIX_RIGHT_HANDLE && instance && instance->release_handle)
-            instance->release_handle(instance, rights[index].hold);
+    for (unsigned index = 0; index < count; ++index) release_right(instance, &rights[index]);
 }
 
 // A received file as a descriptor of this process: 0 or the descriptor, or an error with the
@@ -614,6 +627,17 @@ static int install_right(UnixFile *self, const GuestSockets *sockets, const Kern
     if (right->kind == KERNEL_UNIX_RIGHT_ENDPOINT)
         return install(view, sockets->files, right->endpoint, right->open_flags, cloexec);
     Instance *instance = instance_of();
+    if (right->kind == KERNEL_UNIX_RIGHT_DESCRIPTION) {
+        int error = -LINUX_EOPNOTSUPP;
+        GuestFileDescription *file = instance ? kernel_description_receive(instance->descriptions, sockets->files,
+                                                                           sockets->kernel_files, right->description,
+                                                                           right->open_flags, &error)
+                                              : NULL;
+        // The file holds the record now (or there is none): the right's pin goes, unless it stays.
+        kernel_unix_right_drop(view, right, peek);
+        if (!file) return error;
+        return guest_fd_add_file(sockets->files, file, cloexec ? GUEST_FD_CLOEXEC : 0);
+    }
     if (!instance || !instance->fetch_handle || !instance->open_handle) {
         kernel_unix_right_drop(view, right, peek);
         return -LINUX_EOPNOTSUPP;
@@ -681,9 +705,10 @@ static int read_control(const GuestSockets *sockets, uint64_t control, uint64_t 
         const unsigned char *data = bytes + offset + CMSG_HEADER;
         size_t data_size = (size_t)size - CMSG_HEADER;
         if (level == LINUX_SOL_SOCKET && type == LINUX_SCM_RIGHTS) {
+            // One with no file is no message at all (scm_fp_copy).
             size_t more = data_size / 4;
-            if (!more || *count + more > KERNEL_UNIX_SCM_MAX) error = -LINUX_EINVAL;
-            else {
+            if (*count + more > KERNEL_UNIX_SCM_MAX) error = -LINUX_EINVAL;
+            else if (more) {
                 memcpy(fds + *count, data, more * 4);
                 *count += (unsigned)more;
             }
@@ -900,8 +925,7 @@ static int64_t get_option(UnixFile *file, const GuestSockets *sockets, const uin
         if ((error = kernel_unix_get_option(file->view, file->ref,
                                             receive ? KERNEL_UNIX_OPTION_RCVTIMEO : KERNEL_UNIX_OPTION_SNDTIMEO, &stored)))
             return error;
-        int64_t time[2] = {stored / 1000000000, (stored % 1000000000) / 1000};
-        return get_int_output(sockets, args[3], args[4], time, sizeof(time));
+        return kernel_sockopt_get_timeout(sockets->memory, args[3], args[4], stored);
     }
     default: return -LINUX_ENOPROTOOPT;
     }
@@ -918,11 +942,9 @@ static int64_t set_option(UnixFile *file, const GuestSockets *sockets, const uin
     uint32_t length = (uint32_t)args[4];
     if (option == LINUX_SO_RCVTIMEO_OLD || option == LINUX_SO_SNDTIMEO_OLD || option == LINUX_SO_RCVTIMEO_NEW ||
         option == LINUX_SO_SNDTIMEO_NEW) {
-        int64_t time[2];
-        if (length < sizeof(time)) return -LINUX_EINVAL;
-        if (guest_copy_in(sockets->memory, args[3], time, sizeof(time))) return -LINUX_EFAULT;
-        if (time[1] < 0 || time[1] >= 1000000) return -LINUX_EDOM;
-        int64_t ns = time[0] < 0 ? 0 : time[0] * 1000000000 + time[1] * 1000;
+        int64_t ns;
+        int error = kernel_sockopt_set_timeout(sockets->memory, args[3], length, &ns);
+        if (error) return error;
         int receive = option == LINUX_SO_RCVTIMEO_OLD || option == LINUX_SO_RCVTIMEO_NEW;
         return kernel_unix_set_option(file->view, file->ref,
                                       receive ? KERNEL_UNIX_OPTION_RCVTIMEO : KERNEL_UNIX_OPTION_SNDTIMEO, ns);

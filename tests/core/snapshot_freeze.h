@@ -18,7 +18,7 @@
 // them a second time. Both architectures run it through the same core path.
 
 #include "check.h"
-#include "kernel_lock.h"
+#include "event/kernel_lock.h"
 #include "sys_signal.h"
 #include "sys_task.h"
 #include "task.h"

@@ -27,7 +27,7 @@
 #include "../../abi/aarch64/context.h"
 #include "../../abi/guest_abi.h"
 #include "../../arch/aarch64/shadow_emit.h"
-#include "../../core/kernel_lock.h"
+#include "../../core/event/kernel_lock.h"
 #include "../../core/sys_signal.h"
 #include "../../core/task.h"
 

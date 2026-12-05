@@ -1,9 +1,9 @@
-// Advisory locks that core/ keeps (core/file_lock.h): conflicts between open file descriptions,
+// Advisory locks that core/ keeps (core/fd/file_lock.h): conflicts between open file descriptions,
 // F_GETLK's report, waiting until a release, and a signal ending the wait.
 
 #include "check.h"
 #include "errno_map.h"
-#include "file_lock.h"
+#include "fd/file_lock.h"
 #include "sys_signal.h"
 
 #include <pthread.h>

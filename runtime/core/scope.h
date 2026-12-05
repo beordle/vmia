@@ -18,7 +18,7 @@ typedef enum {
     // Belongs to one open file description, which parent and child share after fork, as Linux
     // shares it: a host object that the host's fork or handle inheritance shares.
     KSCOPE_DESCRIPTION,
-    // Belongs to the instance: every process of it sees the same object (core/instance.h).
+    // Belongs to the instance: every process of it sees the same object (core/instance/instance.h).
     KSCOPE_INSTANCE,
 } KernelScope;
 

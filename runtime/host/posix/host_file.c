@@ -3,11 +3,11 @@
 #include "host_file.h"
 #include "../../core/errno_map.h"
 #include "../../core/exec_record.h"
-#include "../../core/file_lock.h"
+#include "../../core/fd/file_lock.h"
 #include "../../core/fs/kernfs.h"
 #include "../../core/fs/listing.h"
 #include "../../core/guest.h"
-#include "../../core/owner.h"
+#include "../../core/fd/owner.h"
 #include "../../core/snapshot.h"
 #include "../../core/sys_signal.h"
 #include "../../core/task.h"
@@ -338,7 +338,7 @@ void host_stat_to_kernel(const struct stat *host, KernelStat *out) {
     };
 }
 
-// ---- Owners (core/owner.h) ------------------------------------------------------------------------
+// ---- Owners (core/fd/owner.h) ------------------------------------------------------------------------
 //
 // The owner of a host file that the guest gave it is in the file's KERNEL_OWNER_XATTR attribute;
 // a file without one is the standard user's. Linux and macOS keep user attributes on regular
@@ -484,7 +484,7 @@ static ssize_t getxattr_at(int dir, const char *name, int nofollow, void *value,
 #endif
 
 // The owner record of the file named by `dir` and `name` (KernelOwnerReader): what the cache
-// in core/owner.h reads when it cannot answer from the change time.
+// in core/fd/owner.h reads when it cannot answer from the change time.
 typedef struct {
     int dir;
     const char *name;
@@ -823,6 +823,7 @@ const KernelSnapshotFileKind host_file_snapshot_kinds[2] = {
 };
 
 const KernelFileOps host_file_ops = {
+    .concurrent = 1,
     .scope = KSCOPE_DESCRIPTION,
     .snapshot = file_snapshot,
     .read = file_read,

@@ -34,7 +34,7 @@
 // The stream is core/snapshot.h's format with sections of its own. It never outlives the start of
 // the worker that reads it, which is the same build: it has no versions.
 
-#include "fs.h"
+#include "fd/files.h"
 #include "program.h"
 #include "snapshot.h"
 #include "task.h"
