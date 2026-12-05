@@ -1,5 +1,6 @@
 #include "worker_options.h"
 #include "audio.h"
+#include "audio_devices.h"
 #include "control.h"
 #include "broker.h"
 #include "dir_fs.h"
@@ -539,6 +540,8 @@ static const char USAGE[] =
     "       elfrun control NAME (snapshot | snapshot-exit) FILE\n"
     "       elfrun control NAME (camera-attach | camera-detach)\n"
     "       elfrun control NAME (audio-attach | audio-detach)\n"
+    "       elfrun control NAME audio-select (output | input) (ID | default)\n"
+    "       elfrun audio devices\n"
     "\n"
     "The guest gets the caller's environment, with PATH=/usr/bin:/bin and HOME=/root in place of the\n"
     "Windows values; --env-clear starts it empty, and each --env sets or passes one variable.\n"
@@ -765,6 +768,10 @@ static int run_unsandboxed(const Launch *launch) {
 
 int wmain(int argc, wchar_t **argv) {
     if (argc >= 2 && !wcscmp(argv[1], L"--fork")) return fork_worker(argc, argv);
+    if (argc == 3 && !wcscmp(argv[1], L"audio") && !wcscmp(argv[2], L"devices"))
+        return windows_audio_list_devices();
+    if (argc == 6 && !wcscmp(argv[1], L"control") && !wcscmp(argv[3], L"audio-select"))
+        return windows_control_select_audio(argv[2], argv[4], argv[5]);
     if ((argc == 4 || argc == 5) && !wcscmp(argv[1], L"control"))
         return windows_control_command(argv[2], argv[3], argc == 5 ? argv[4] : NULL);
     if (argc >= 2 && (!wcscmp(argv[1], L"--worker") || !wcscmp(argv[1], L"--probe")))
