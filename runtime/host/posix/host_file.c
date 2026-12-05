@@ -24,11 +24,11 @@
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 #ifdef __linux__
-#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #endif
 
@@ -68,7 +68,6 @@ static void block_end(const HostFile *file) {
 // sleep too, where the host has such calls (HostThread.host_call). Returns as the C library's
 // would: -1 with errno for a failure.
 static long waiting_call(long number, uint64_t a0, uint64_t a1, uint64_t a2) {
-#ifdef __linux__
     KernelTask *task = kernel_current;
     const Host *host = task && task->process ? task->process->host : NULL;
     if (host && host->thread && host->thread->host_call) {
@@ -78,22 +77,19 @@ static long waiting_call(long number, uint64_t a0, uint64_t a1, uint64_t a2) {
         errno = (int)-result;
         return -1;
     }
+#ifdef __linux__
     return syscall(number, a0, a1, a2);
 #else
     switch (number) {
-    case 0: return read((int)a0, (void *)(uintptr_t)a1, (size_t)a2);
-    case 1: return write((int)a0, (const void *)(uintptr_t)a1, (size_t)a2);
-    case 2: return flock((int)a0, (int)a1);
+    case SYS_read: return read((int)a0, (void *)(uintptr_t)a1, (size_t)a2);
+    case SYS_write: return write((int)a0, (const void *)(uintptr_t)a1, (size_t)a2);
+    case SYS_flock: return flock((int)a0, (int)a1);
     default: return fcntl((int)a0, (int)a1, (void *)(uintptr_t)a2);
     }
 #endif
 }
 
-#ifdef __linux__
 enum { WAIT_READ = SYS_read, WAIT_WRITE = SYS_write, WAIT_FLOCK = SYS_flock, WAIT_FCNTL = SYS_fcntl };
-#else
-enum { WAIT_READ, WAIT_WRITE, WAIT_FLOCK, WAIT_FCNTL };
-#endif
 
 static int64_t file_read(void *object, void *buffer, size_t length, unsigned open_flags) {
     (void)open_flags;

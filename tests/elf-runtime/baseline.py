@@ -37,6 +37,7 @@ CAPABILITIES = {
     'fs.directory-cookies': '目录读取与位置恢复',
     'fd.epoll-eventfd': 'eventfd 与 epoll',
     'fd.pipe-wake': '管道与 epoll 唤醒',
+    'fd.pipe-signal': '阻塞管道的信号中断与重启',
     'net.tcp-http': 'TCP 回环',
     'net.udp': 'UDP 回环',
     'net.dns-cache': '实例 DNS 缓存',

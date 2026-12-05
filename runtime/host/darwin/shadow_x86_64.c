@@ -20,6 +20,7 @@
 #include "core/errno_map.h"
 #include "core/event/kernel_lock.h"
 #include "core/host.h"
+#include "core/task/sys_signal.h"
 #include "core/task/task.h"
 #include "engine/shadow/x86_64_internal.h"
 
@@ -211,17 +212,62 @@ static void signal_posted(KernelProcess *posted) {
     __ulock_wake(UL_COMPARE_AND_WAIT | ULF_WAKE_ALL, &posted->signal_events, 0);
 }
 
+// The signal handler covers the instructions between the last interrupt check
+// and the syscall. After entry, Darwin interrupts the syscall itself.
+static _Thread_local volatile sig_atomic_t host_interrupted;
+_Static_assert(sizeof(host_interrupted) == 4 && EINTR == 4, "Darwin x86-64 syscall guard ABI");
+extern long darwin_x86_host_call(const volatile sig_atomic_t *interrupted, long number, const uint64_t args[6]);
+extern const char darwin_x86_host_call_check[], darwin_x86_host_call_done[], darwin_x86_host_call_cancel[];
+
+__asm__(".text\n"
+        ".private_extern _darwin_x86_host_call, _darwin_x86_host_call_check, "
+        "_darwin_x86_host_call_done, _darwin_x86_host_call_cancel\n"
+        "_darwin_x86_host_call:\n"
+        "    mov %esi, %eax\n"
+        "    or $0x02000000, %eax\n" // Darwin's Unix syscall class
+        "    mov %rdi, %rcx\n"
+        "    mov %rdx, %r11\n"
+        "    mov (%r11), %rdi\n"
+        "    mov 8(%r11), %rsi\n"
+        "    mov 16(%r11), %rdx\n"
+        "    mov 24(%r11), %r10\n"
+        "    mov 32(%r11), %r8\n"
+        "    mov 40(%r11), %r9\n"
+        "_darwin_x86_host_call_check:\n"
+        "    cmpl $0, (%rcx)\n"
+        "    jne _darwin_x86_host_call_cancel\n"
+        "    syscall\n"
+        "_darwin_x86_host_call_done:\n"
+        "    jnc 1f\n"
+        "    neg %rax\n"
+        "1:  ret\n"
+        "_darwin_x86_host_call_cancel:\n"
+        "    mov $-4, %rax\n"
+        "    ret\n");
+
+static long host_call(KernelTask *task, long number, const uint64_t args[6]) {
+    host_interrupted = 0;
+    if (kernel_signal_deliverable(task)) return -EINTR;
+    return darwin_x86_host_call(&host_interrupted, number, args);
+}
+
 static const HostProc process_signals = {
     .default_action = darwin_x86_default_signal, .send_signal = darwin_x86_send_signal,
 };
 static const HostThread thread_signals = {
     .wait_signal = wait_signal, .signal_posted = signal_posted, .interrupt = darwin_x86_interrupt_thread,
+    .host_call = host_call,
 };
 const Host darwin_x86_signal_host = {.proc = &process_signals, .thread = &thread_signals};
 
-static void on_thread_interrupt(int signal_number) {
+static void on_thread_interrupt(int signal_number, siginfo_t *info, void *context) {
     (void)signal_number;
+    (void)info;
     int saved_errno = errno;
+    host_interrupted = 1;
+    _STRUCT_X86_THREAD_STATE64 *regs = &((ucontext_t *)context)->uc_mcontext->__ss;
+    if (regs->__rip >= (uintptr_t)darwin_x86_host_call_check && regs->__rip < (uintptr_t)darwin_x86_host_call_done)
+        regs->__rip = (uintptr_t)darwin_x86_host_call_cancel;
     X86ThreadState *current = pthread_getspecific(state_key);
     if (current) x86_shadow_request_safe_point(current);
     errno = saved_errno;
@@ -310,7 +356,7 @@ const char *darwin_x86_shadow_init(const GuestMemory *memory, const X86InsnPolic
     for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i)
         if (sigaction(signals[i], &action, NULL)) return "cannot install the x86-64 fault handler";
     // The host signal wakes a pthread, while the Linux signal and its siginfo stay in the guest queue.
-    struct sigaction kick = {.sa_handler = on_thread_interrupt, .sa_flags = SA_ONSTACK};
+    struct sigaction kick = {.sa_sigaction = on_thread_interrupt, .sa_flags = SA_SIGINFO | SA_ONSTACK};
     sigset_t unblock;
     sigemptyset(&kick.sa_mask);
     sigemptyset(&unblock);
