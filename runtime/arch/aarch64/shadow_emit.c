@@ -1333,8 +1333,8 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
     IntraFixup *intra = malloc(FN_CODE_WORDS * sizeof(IntraFixup));
     CrossStub *cross = malloc(FN_MAX_STUBS * sizeof(CrossStub));
     LowMemStub *low_mem = malloc(FN_CODE_WORDS * sizeof(LowMemStub));
-    // A guest instruction has a low memory stub or a stub of its own (emit_site_stubs), not both.
-    AArch64LowStubPC *stub_pcs_tmp = malloc(FN_CODE_WORDS * sizeof(AArch64LowStubPC));
+    // Each guest instruction has at most a low memory stub and a stub of its own (emit_site_stubs).
+    AArch64LowStubPC *stub_pcs_tmp = malloc(2 * FN_CODE_WORDS * sizeof(AArch64LowStubPC));
     SiteStub *sites = malloc(FN_CODE_WORDS * sizeof(SiteStub));
     uint32_t *misses = malloc(2 * FN_CODE_WORDS * sizeof(uint32_t));
     if (!buf || !intra || !cross || !low_mem || !stub_pcs_tmp || !sites || !misses) {
