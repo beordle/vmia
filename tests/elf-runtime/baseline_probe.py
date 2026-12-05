@@ -28,6 +28,7 @@ DIRECTORY_COOKIES = 'fs.directory-cookies'
 PIPE_WAKE = 'fd.pipe-wake'
 PIPE_SIGNAL = 'fd.pipe-signal'
 X86_COMPAT_ATOMICS = 'thread.x86-compat-atomics'
+X86_COMPAT_MUTABLE_CODE = 'rewrite.x86-compat-mutable-code'
 PROC_THREAD_TIMES = 'proc.thread-times'
 TARGETS = {
     'linux-native-x86_64': ('Linux', 'x86_64', 'x86_64'),
@@ -80,6 +81,7 @@ DIRECTORY = Case(FIXTURES / 'directory_cookies.c', freestanding=False,
 PIPE_INTERRUPTION = Case(FIXTURES / 'pipe_signal.c', freestanding=False,
                          stdout=b'pipe read signals respect EINTR and SA_RESTART\n')
 COMPAT_ATOMICS = Case(FIXTURES / 'rosetta_compat_atomic_x86_64.S')
+COMPAT_MUTABLE_CODE = Case(FIXTURES / 'rosetta_compat_mutable_code_x86_64.S')
 LIVE_THREAD_TIMES = Case(FIXTURES / 'proc_thread_times.c', freestanding=False,
                          stdout=b'live thread CPU time advanced in /proc\n')
 SERIAL = {
@@ -122,6 +124,7 @@ def build_fixtures(directory, architecture, zig):
     cases[LIVE_THREAD_TIMES.source] = LIVE_THREAD_TIMES
     if architecture == 'x86_64':
         cases[COMPAT_ATOMICS.source] = COMPAT_ATOMICS
+        cases[COMPAT_MUTABLE_CODE.source] = COMPAT_MUTABLE_CODE
     for source, case in cases.items():
         output = elf_path(directory, architecture, case)
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -240,6 +243,7 @@ def run_probes(args):
     cases = cases_for(architecture)
     if args.platform in ('linux-native-x86_64', 'macos-rosetta'):
         cases[X86_COMPAT_ATOMICS] = COMPAT_ATOMICS
+        cases[X86_COMPAT_MUTABLE_CODE] = COMPAT_MUTABLE_CODE
     if args.platform in (*NATIVE, 'macos-rosetta'):
         cases[PROC_THREAD_TIMES] = LIVE_THREAD_TIMES
     if args.platform in (*NATIVE, 'linux-worker-x86_64', 'macos-arm64', 'macos-rosetta'):

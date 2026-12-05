@@ -50,6 +50,8 @@ if [ -n "${VMIA_X86_COMPAT_UNICORN:-}" ]; then
     "$out/package/elfrun" run "$out/rosetta_compat_x86_64.elf"
     build_guest rosetta_compat_atomic_x86_64.S
     "$out/package/elfrun" run "$out/rosetta_compat_atomic_x86_64.elf"
+    build_guest rosetta_compat_mutable_code_x86_64.S
+    "$out/package/elfrun" run "$out/rosetta_compat_mutable_code_x86_64.elf"
 fi
 check_guest 0 'vDSO versioned clocks and syscall parity OK' "$out/package/elfrun" run "$out/vdso.elf"
 check_guest 0 'real-time signals reached local and peer guest threads' \

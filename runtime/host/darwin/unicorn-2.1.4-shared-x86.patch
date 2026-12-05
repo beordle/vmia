@@ -139,7 +139,31 @@ diff --git a/qemu/accel/tcg/cputlb.c b/qemu/accel/tcg/cputlb.c
 diff --git a/qemu/accel/tcg/cpu-exec.c b/qemu/accel/tcg/cpu-exec.c
 --- a/qemu/accel/tcg/cpu-exec.c
 +++ b/qemu/accel/tcg/cpu-exec.c
-@@ -374,6 +374,9 @@
+@@ -261,8 +261,12 @@
+         mmap_lock();
+         tb = tb_gen_code(cpu, pc, cs_base, flags, cf_mask);
+         mmap_unlock();
+-        /* We add the TB in the virtual pc hash table for the fast lookup */
+-        cpu->tb_jmp_cache[tb_jmp_cache_hash_func(cpu->uc, pc)] = tb;
++        /* A lazy first fetch can translate before the TB has a physical page.
++         * Code invalidation cannot find an unregistered TB in the page list.
++         */
++        if (!(tb_cflags(tb) & CF_NOCACHE)) {
++            cpu->tb_jmp_cache[tb_jmp_cache_hash_func(cpu->uc, pc)] = tb;
++        }
+
+         if (uc->last_tb) {
+             UC_TB_COPY(&cur_tb, tb);
+@@ -287,7 +291,7 @@
+         last_tb = NULL;
+     }
+     /* See if we can patch the calling TB. */
+-    if (last_tb) {
++    if (last_tb && !((tb_cflags(last_tb) | tb_cflags(tb)) & CF_NOCACHE)) {
+         tb_exec_unlock(cpu->uc);
+         tb_add_jump(last_tb, tb_exit, tb);
+         tb_exec_lock(cpu->uc);
+@@ -374,6 +378,9 @@
          *ret = cpu->exception_index;
          if (*ret == EXCP_DEBUG) {
              cpu_handle_debug_exception(cpu);
@@ -172,20 +196,20 @@ diff --git a/qemu/configure b/qemu/configure
 diff --git a/qemu/target/i386/unicorn.c b/qemu/target/i386/unicorn.c
 --- a/qemu/target/i386/unicorn.c
 +++ b/qemu/target/i386/unicorn.c
-@@ -9,6 +9,13 @@
+@@ -8,6 +8,13 @@
+ #include "unicorn_common.h"
  #include <unicorn/x86.h> /* needed for uc_x86_mmr */
  #include "unicorn.h"
-
++
 +#if !defined(__x86_64__) || !defined(CONFIG_ATOMIC64)
 +#error VMIA shared x86 requires 64-bit host atomics
 +#endif
 +
-+/* Identifies the x86 library that supplies VMIA's shared-memory atomics. */
-+const unsigned uc_vmia_shared_x86 = 1;
-+
++/* Identifies the x86 library with shared atomics and coherent lazy translations. */
++const unsigned uc_vmia_shared_x86_v2 = 2;
+
  #define FPST(n) (env->fpregs[(env->fpstt + (n)) & 7].d)
 
- #define X86_NON_CS_FLAGS (DESC_P_MASK | DESC_S_MASK | DESC_W_MASK | DESC_A_MASK)
 diff --git a/qemu/accel/tcg/translate-all.c b/qemu/accel/tcg/translate-all.c
 --- a/qemu/accel/tcg/translate-all.c
 +++ b/qemu/accel/tcg/translate-all.c
@@ -206,4 +230,14 @@ diff --git a/qemu/accel/tcg/translate-all.c b/qemu/accel/tcg/translate-all.c
 +#endif
      if (buf == MAP_FAILED) {
          return NULL;
+     }
+@@ -1187,6 +1197,8 @@
+             tb = tb_gen_code(cpu, pc, cs_base, flags, cflags);
+             mmap_unlock();
+             /* We add the TB in the virtual pc hash table for the fast lookup */
+-            cpu->tb_jmp_cache[hash] = tb;
++            if (!(tb_cflags(tb) & CF_NOCACHE)) {
++                cpu->tb_jmp_cache[hash] = tb;
++            }
+         }
      }
