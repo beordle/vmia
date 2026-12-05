@@ -1266,6 +1266,14 @@ static int prepare_fork_poll_descriptions(void) {
     return 0;
 }
 
+int darwin_guest_fork_like(uint64_t flags, uint64_t stack) {
+    const uint64_t sigchld = 17;
+    const uint64_t child_tid_flags = KERNEL_CLONE_CHILD_SETTID | KERNEL_CLONE_CHILD_CLEARTID;
+    const uint64_t vfork = KERNEL_CLONE_VFORK | sigchld;
+    return ((flags & ~child_tid_flags) == sigchld && !stack) ||
+           flags == vfork || flags == (vfork | KERNEL_CLONE_VM);
+}
+
 static int64_t fork_guest(void) {
     if (!task.in_instance) {
         pid_t child = fork();
@@ -1598,8 +1606,7 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     case GUEST_BRK: return (int64_t)task.brk;
     case GUEST_FORK: {
         if (darwin_checkpoint_memory_active()) return -LINUX_ENOTSUP;
-        int fork_like = (args[0] == 17 && !args[1]) || args[0] == 0x4111 || args[0] == 0x4011;
-        if (!fork_like) return -38; // fork or musl posix_spawn vfork-clone with SIGCHLD
+        if (!darwin_guest_fork_like(args[0], args[1])) return -LINUX_ENOSYS;
         return fork_guest();
     }
     case GUEST_EXECVE: return exec_guest(args);
