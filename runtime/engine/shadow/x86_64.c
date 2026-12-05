@@ -1467,18 +1467,43 @@ static int holds_code(uint64_t start, size_t size) {
     return 0;
 }
 
-// ExecHooks.invalidate. Everything the engine derives from guest memory, translations, links and
-// write watches, comes from executable memory, so a change elsewhere, as most of a program's
-// mmap, munmap and mprotect are, leaves it alone without looking at its blocks.
+#define COMPAT_ADDRESS_LIMIT (UINT64_C(1) << 32)
 static uint64_t compat_memory_epoch;
+static X86CompatMappingChange compat_mapping_history[X86_COMPAT_MAPPING_HISTORY];
 
-uint64_t x86_shadow_compat_memory_epoch(void) {
-    return __atomic_load_n(&compat_memory_epoch, __ATOMIC_ACQUIRE);
+static void compat_mapping_changed_locked(uint64_t start, uint64_t end) {
+    uint64_t epoch = __atomic_load_n(&compat_memory_epoch, __ATOMIC_RELAXED);
+    compat_mapping_history[epoch % X86_COMPAT_MAPPING_HISTORY] = (X86CompatMappingChange){start, end};
+    __atomic_store_n(&compat_memory_epoch, epoch + 1, __ATOMIC_RELEASE);
 }
 
+size_t x86_shadow_compat_mapping_changes(uint64_t *epoch, X86CompatMappingChange *changes) {
+    if (*epoch == __atomic_load_n(&compat_memory_epoch, __ATOMIC_ACQUIRE)) return 0;
+    kernel_mutex_lock(&engine.lock);
+    uint64_t current = __atomic_load_n(&compat_memory_epoch, __ATOMIC_RELAXED);
+    uint64_t count = current - *epoch;
+    // A thread that missed the retained history must discard all of its cached mappings.
+    if (count > X86_COMPAT_MAPPING_HISTORY) {
+        changes[0] = (X86CompatMappingChange){0, COMPAT_ADDRESS_LIMIT};
+        count = 1;
+    } else {
+        for (uint64_t i = 0; i < count; ++i)
+            changes[i] = compat_mapping_history[(*epoch + i) % X86_COMPAT_MAPPING_HISTORY];
+    }
+    *epoch = current;
+    kernel_mutex_unlock(&engine.lock);
+    return (size_t)count;
+}
+
+// Native translations only derive from executable memory. The compatibility CPU also
+// caches data mappings and must retire any cached mapping overlapping a guest change.
 static void invalidate_range(uint64_t start, size_t size) {
-    if (engine.host.run_compat)
-        __atomic_add_fetch(&compat_memory_epoch, 1, __ATOMIC_RELEASE);
+    if (engine.host.run_compat && size && start < COMPAT_ADDRESS_LIMIT) {
+        uint64_t end = size < COMPAT_ADDRESS_LIMIT - start ? start + size : COMPAT_ADDRESS_LIMIT;
+        kernel_mutex_lock(&engine.lock);
+        compat_mapping_changed_locked(start, end);
+        kernel_mutex_unlock(&engine.lock);
+    }
     // Any change may add or remove a mapping of the objects shared code comes from.
     if (__atomic_load_n(&engine.shared_state, __ATOMIC_ACQUIRE) != SHARED_NONE) {
         kernel_mutex_lock(&engine.lock);
@@ -1493,7 +1518,7 @@ static void invalidate_range(uint64_t start, size_t size) {
 
 static void reset_all_locked(void) {
     if (engine.host.run_compat)
-        __atomic_add_fetch(&compat_memory_epoch, 1, __ATOMIC_RELEASE);
+        compat_mapping_changed_locked(0, COMPAT_ADDRESS_LIMIT);
     engine.host.clear_tables(engine.table_entries, TABLE_ENTRY_BYTES + TABLE_BUCKET_BYTES);
     while (engine.all_blocks) {
         X86Block *next = engine.all_blocks->next_all;
