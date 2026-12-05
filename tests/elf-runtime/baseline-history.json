@@ -476,11 +476,15 @@
       "devices.audio-device-switch": {
         "result": "PASS",
         "time": 1796447710.388716
+      },
+      "snapshot.session": {
+        "result": "PASS",
+        "time": 1796444127.234424
       }
     },
     "last_pass": {
-      "time": 1796447710.388716,
-      "finished_at": "2026-12-05T05:15:10+00:00",
+      "time": 1796444127.234424,
+      "finished_at": "2026-12-05T04:15:27+00:00",
       "commit": "-",
       "checks": 1
     }

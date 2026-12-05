@@ -4,6 +4,7 @@
 #include "control.h"
 #include "broker.h"
 #include "dir_fs.h"
+#include "snapshot.h"
 #include "../../core/net/dns.h"
 
 #include <objbase.h>
@@ -172,15 +173,13 @@ static void worker_environment(wchar_t block[WORKER_ENVIRONMENT_CHARS]) {
 // `launch`, to run a guest as the first process of a new instance, whose broker this process is
 // (host/win32/broker.h) for as long as the worker runs; without, to probe that it cannot open the
 // host file `probe`.
-static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Launch *launch, const wchar_t *probe) {
+static int spawn_worker(PSID sid, wchar_t *folder, wchar_t *program, const Launch *launch,
+                        const WindowsWorkerOptions *settings, const wchar_t *probe, HANDLE *started) {
     HANDLE options = NULL;
     WindowsWorkerOptions worker = {0};
     if (launch) {
-        DWORD error = windows_broker_open_with_serial(sid, &launch->serial);
-        if (error) return report("make the instance's broker", error);
-        worker = launch->worker;
-        worker.instance = windows_broker_section();
-        worker.broker = windows_broker_name();
+        DWORD error;
+        worker = *settings;
         options = windows_worker_options_write(&worker, &error);
         if (!options) return report("write worker options", error);
     }
@@ -269,7 +268,7 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
     const char *startup_error = "admit the worker to its instance";
     if (launch) {
         error = windows_broker_admit(child.hProcess);
-        if (!error && launch->audio) {
+        if (!error && launch->audio && !worker.snapshot_index) {
             startup_error = "start host audio";
             error = windows_broker_start_audio(worker.stats);
         }
@@ -282,13 +281,89 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
     }
     ResumeThread(child.hThread);
     CloseHandle(child.hThread);
+    *started = child.hProcess;
+    return 0;
+}
+
+static int wait_worker(HANDLE process) {
     DWORD code = 125;
-    if (WaitForSingleObject(child.hProcess, INFINITE) != WAIT_OBJECT_0 ||
-        !GetExitCodeProcess(child.hProcess, &code))
+    if (WaitForSingleObject(process, INFINITE) != WAIT_OBJECT_0 || !GetExitCodeProcess(process, &code))
         code = report("wait for worker", GetLastError());
-    CloseHandle(child.hProcess);
-    if (launch && launch->audio) windows_audio_stop();
     return (int)code;
+}
+
+static int wait_restorer(HANDLE process, WindowsCheckpointMember *member) {
+    ULONGLONG start = GetTickCount64();
+    while (InterlockedCompareExchange(&member->state, 0, 0) != WIN_MEMBER_FROZEN) {
+        if (WaitForSingleObject(process, 5) != WAIT_TIMEOUT) return 125;
+        if (GetTickCount64() - start > 30000) return report("prepare session worker", ERROR_TIMEOUT);
+    }
+    return 0;
+}
+
+static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Launch *launch, const wchar_t *probe) {
+    WindowsWorkerOptions worker = {0};
+    SnapshotSession session;
+    int grouped = 0;
+    if (launch) {
+        worker = launch->worker;
+        if (worker.snapshot != INVALID_HANDLE_VALUE) {
+            const void *data;
+            size_t size;
+            if (windows_snapshot_open_file(worker.snapshot, &data, &size))
+                return report("map the snapshot", ERROR_INVALID_DATA);
+            grouped = snapshot_session_read(data, size, &session);
+            UnmapViewOfFile(data);
+            if (grouped < 0) return report("invalid or unsupported snapshot format", ERROR_INVALID_DATA);
+        }
+        DWORD error = windows_broker_open_with_serial(sid, &launch->serial);
+        if (error) return report("make the instance's broker", error);
+        worker.instance = windows_broker_section();
+        worker.broker = windows_broker_name();
+    }
+    if (!grouped) {
+        HANDLE child;
+        int error = spawn_worker(sid, folder, program, launch, &worker, probe, &child);
+        if (error) return error;
+        int status = wait_worker(child);
+        CloseHandle(child);
+        if (launch && launch->audio) windows_audio_stop();
+        return status;
+    }
+    WindowsSharedInstance *shared = windows_snapshot_map_instance(worker.instance);
+    if (!shared) return report("map the session coordinator", GetLastError());
+    WindowsCheckpoint *checkpoint = &shared->checkpoint;
+    checkpoint->count = session.members;
+    for (unsigned i = 0; i < session.members; ++i) checkpoint->member[i].pid = session.member[i].pid;
+    InterlockedExchange(&checkpoint->phase, WIN_CHECKPOINT_RESTORE);
+    HANDLE children[SNAPSHOT_SESSION_LIMIT] = {0};
+    int status = 0;
+    for (unsigned i = 0; i < session.members && !status; ++i) {
+        worker.snapshot_index = i;
+        if (i) worker.control = INVALID_HANDLE_VALUE;
+        status = spawn_worker(sid, folder, program, launch, &worker, probe, &children[i]);
+        if (!status) status = wait_restorer(children[i], &checkpoint->member[i]);
+        if (worker.trace) fprintf(stderr, "elfrun: session member %u preparation status %d\n", i, status);
+    }
+    if (!status) {
+        for (unsigned i = 0; i < SNAPSHOT_SESSION_OBJECT_LIMIT; ++i) {
+            windows_broker_drop_lease((int64_t)checkpoint->descriptions[i].handle);
+            for (unsigned end = 0; end < 2; ++end) windows_broker_drop_lease(checkpoint->pipes[i].lease[end]);
+        }
+        InterlockedExchange(&checkpoint->phase, WIN_CHECKPOINT_RUN);
+        if (worker.trace) fputs("elfrun: released the session\n", stderr);
+        status = wait_worker(children[0]);
+    } else {
+        InterlockedExchange(&checkpoint->phase, WIN_CHECKPOINT_ABORT);
+        for (unsigned i = 0; i < session.members; ++i) if (children[i]) TerminateProcess(children[i], 125);
+    }
+    for (unsigned i = 0; i < session.members; ++i) if (children[i]) {
+        if (checkpoint->phase == WIN_CHECKPOINT_ABORT) WaitForSingleObject(children[i], INFINITE);
+        CloseHandle(children[i]);
+    }
+    UnmapViewOfFile(shared);
+    if (launch->audio) windows_audio_stop();
+    return status;
 }
 
 static int run_sandbox(const Launch *launch, const wchar_t *probe) {

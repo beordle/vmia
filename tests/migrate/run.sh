@@ -181,7 +181,7 @@ restore_windows() { # name run-arguments...
     shift
     status=0
     timeout 120 env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all "$wine" "$windows_worker" \
-        run "$@" --restore "$(windows_path "$out/$name.snap")" >"$out/$name.out" 2>"$out/$name.err" </dev/null ||
+        run "$@" --remap / --restore "$(windows_path "$out/$name.snap")" >"$out/$name.out" 2>"$out/$name.err" </dev/null ||
         status=$?
     [ "$status" -eq 0 ] || { fail_case "$name" "the Windows worker's restore exited with $status"; return 1; }
 }
@@ -190,7 +190,7 @@ restore_linux() { # name [VAR=VALUE...]
     name=$1
     shift
     status=0
-    timeout 60 env "$@" "$linux_worker" --restore "$out/$name.snap" >"$out/$name.out" 2>"$out/$name.err" </dev/null ||
+    timeout 60 env ELFRUN_SNAPSHOT_REMAP=/ "$@" "$linux_worker" --restore "$out/$name.snap" >"$out/$name.out" 2>"$out/$name.err" </dev/null ||
         status=$?
     [ "$status" -eq 0 ] || { fail_case "$name" "the Linux worker's restore exited with $status"; return 1; }
 }
@@ -228,6 +228,35 @@ if freeze_windows "$name" ready --mount "$root" "$(windows_path "$guest_dir/snap
     restore_linux "$name" && check_state "$name"
 else
     fail_case "$name" "the Windows worker wrote no snapshot"
+fi
+
+# Publication takes place in the client after the worker streams the image.
+# A failure there must thaw the source even under snapshot-exit.
+name=windows-snapshot-publication
+blocked="$out/$name-occupied"
+marker="$guest_dir/$name.go"
+mkdir -p "$blocked"
+rm -f "$marker"
+on_wine run --cpu="$cpu" --control "vmia-migrate-$name-$$" --mount "$root" \
+    "$(windows_path "$guest_dir/snapshot")" shm "$marker" \
+    >"$out/$name-run.out" 2>"$out/$name-run.err" </dev/null &
+guest=$!
+publication=0
+if wait_line "$out/$name-run.out" ready; then
+    timeout 60 env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all "$wine" \
+        "$windows_worker" control "vmia-migrate-$name-$$" snapshot-exit "$(windows_path "$blocked")" \
+        >"$out/$name.out" 2>"$out/$name.err" </dev/null || publication=$?
+fi
+touch "$marker"
+if ! wait_line "$out/$name-run.out" PASSED; then kill "$guest" 2>/dev/null || :; fi
+status=0
+wait "$guest" || status=$?
+if [ "$publication" -eq 125 ] && grep -q 'cannot rename the snapshot' "$out/$name.err" &&
+    [ "$status" -eq 0 ] && [ -d "$blocked" ] && grep -qx PASSED "$out/$name-run.out"; then
+    passed=$((passed + 1))
+    printf '%s: ok\n' "$name"
+else
+    fail_case "$name" "publication failure did not leave the source running"
 fi
 
 # /dev/shm's files (SNAPSHOT_TMPFS): the restoring worker's /dev/shm gets them, and the shared

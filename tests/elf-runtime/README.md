@@ -26,6 +26,19 @@ python3 tests/elf-runtime/baseline.py work/platform-results \
 
 旧报告可以用 `--record 平台 结果.json` 显式导入。动态链接使用 Alpine `loader.musl` 报告。`baseline_probe.py linux-snapshots` 把黄金快照套件结果收进 Linux worker 的同一张表。
 
+### 快照功能基线
+
+Windows x64 的 CrossOver 路径使用两进程四线程的 `session_process_tree.c`。它先验证发布失败后的原会话可再次保存，再等待源启动器因 `snapshot-exit` 退出。恢复时由宿主创建 `/release` 触发管道和 futex 验证，夹具也检查仅子进程持有的无名共享映射。第二次恢复前把子进程独占的文件换成内容相同的新文件，要求父进程准备完成后，子进程因文件身份变化返回 125。测试确认整个会话未收到放行信号，也未产生 guest 输出或 syscall trace。
+
+```sh
+"$zig" cc -target x86_64-linux-musl -O2 -fPIE -pie -static -pthread \
+  tests/legacy/elf-runtime/fixtures/session_process_tree.c -o work/windows-session-elf
+sh runtime/tools/build_windows.sh work/windows --zig "$zig" --engine-test
+python3 tests/elf-runtime/baseline_probe.py session-snapshots --platform windows-crossover \
+  --worker work/windows/elfrun-engine-test.exe --fixture work/windows-session-elf \
+  --crossover-wine "$crossover_wine" --crossover-bottle "$crossover_bottle" --out work/platform-results
+```
+
 `objects.scm-tmpfs` 在 Linux ARM64 和 macOS ARM64 上执行同一份 `scope.elf --tmpfs-rights`。macOS 的临时实例提供可写的 `/tmp`，AF_UNIX socketpair 通过 core 传递 `/dev/shm` 普通文件的打开描述。用例检查共享偏移和状态标志、发送方退出后的文件寿命，以及控制消息截断或关闭未读队列后的回收。
 
 `objects.scm-event` 和 `objects.scm-epoll` 使用同一份 `scope.elf` 的 `--event-rights` 和 `--epoll-rights` 模式。事件对象用例检查 eventfd、tmpfs FIFO 和 timerfd 在发送方退出后的状态和操作，以及关闭未读队列后的回收。epoll 用例让接收方在目标 eventfd 或管道创建前启动，发送方登记关注项后退出。接收方通过 `MSG_PEEK` 和普通接收获得同一 epoll 的两个别名，验证阻塞等待可被其他进程唤醒、两个别名共享一次性通知状态，以及关闭未读队列后可回收 epoll 描述。

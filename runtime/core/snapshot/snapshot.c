@@ -126,15 +126,19 @@ void snapshot_close_record(SnapshotWriter *writer, size_t opened) {
     put_le(writer->buffer + opened - 4, writer->used - opened, 4);
 }
 
+void snapshot_section(SnapshotWriter *writer, uint32_t type, uint32_t flags, const void *data, size_t size) {
+    unsigned char header[16];
+    put_le(header, type, 4);
+    put_le(header + 4, flags, 4);
+    put_le(header + 8, size, 8);
+    emit(writer, header, sizeof(header));
+    emit(writer, data, size);
+}
+
 void snapshot_end(SnapshotWriter *writer) {
     if (!writer->open) return;
     writer->open = 0;
-    unsigned char header[16];
-    put_le(header, writer->type, 4);
-    put_le(header + 4, writer->flags, 4);
-    put_le(header + 8, writer->used, 8);
-    emit(writer, header, sizeof(header));
-    emit(writer, writer->buffer, writer->used);
+    snapshot_section(writer, writer->type, writer->flags, writer->buffer, writer->used);
     writer->used = 0;
 }
 
@@ -544,6 +548,13 @@ struct KernelTmpFs *kernel_snapshot_tmpfs_named(const KernelFiles *files, const 
     return NULL;
 }
 
+void kernel_snapshot_finish_session_tmpfs(const KernelFiles *files) {
+    for (unsigned index = 0; index < files->mount_count; ++index) {
+        KernelTmpFs *fs = tmpfs_of(files, index);
+        if (fs && fs->restored_count) kernel_tmpfs_snapshot_finish(fs);
+    }
+}
+
 // The tmpfs a shared mapping's object (GuestRegion.object, core/instance/object.h) is a file of, with its
 // inode; NULL for an object of another kind.
 static KernelTmpFs *tmpfs_of_object(const KernelFiles *files, const GuestMemory *memory, KernelObjectId object,
@@ -656,9 +667,12 @@ static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
         // A shared mapping of a tmpfs file is the file's, whose bytes its SNAPSHOT_TMPFS holds.
         uint64_t ino = 0;
         KernelTmpFs *tmpfs = tmpfs_of_object(save->files, memory, region.object, &ino);
-        if ((region.permissions & GUEST_SHARED) && !(region.permissions & GUEST_ANONYMOUS) && !tmpfs)
+        if ((region.permissions & GUEST_SHARED) && !tmpfs && !(region.permissions & GUEST_ANONYMOUS))
             return FAIL(save, -LINUX_ENOTSUP,
                         "a shared file mapping at 0x%llx: only shared mappings of tmpfs files are saved",
+                        (unsigned long long)region.start.value);
+        if ((region.permissions & GUEST_SHARED) && !tmpfs && save->session_member != SNAPSHOT_STANDALONE)
+            return FAIL(save, -LINUX_ENOTSUP, "a shared anonymous mapping at 0x%llx has no snapshot backing",
                         (unsigned long long)region.start.value);
         begin_section(out, SNAPSHOT_REGION);
         snapshot_put_u64(out, region.start.value);
@@ -725,7 +739,8 @@ static int put_process_table(KernelSnapshotSave *save, SnapshotWriter *out) {
     if (!table) return 0; // a host without one: the process's pid is in SNAPSHOT_PROCESS
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i) {
         const KernelPidRecord *record = &table->records->records[i];
-        if (record->state != KERNEL_PID_FREE && record->kind == KERNEL_PID_PROCESS && record->id != save->process->pid)
+        if (save->session_member == SNAPSHOT_STANDALONE && record->state != KERNEL_PID_FREE &&
+            record->kind == KERNEL_PID_PROCESS && record->id != save->process->pid)
             return FAIL(save, -LINUX_ENOTSUP,
                         "the instance has another process (pid %d): a snapshot holds one process, alone", record->id);
     }
@@ -808,12 +823,18 @@ static int put_path_file(KernelSnapshotSave *save, SnapshotWriter *out, const Gu
     if (length >= sizeof(deleted_suffix) - 1 && !strcmp(path + length - (sizeof(deleted_suffix) - 1), deleted_suffix))
         return FAIL(save, -LINUX_ENOTSUP, "%s is open but no longer has a name", path);
     const KernelFileOps *ops = file->ops;
+    KernelStat identity;
+    if (!ops || !ops->stat || ops->stat(file->metadata, &identity))
+        return FAIL(save, -LINUX_ENOTSUP, "cannot identify the open file %s", path);
     int64_t flags = ops->get_flags ? ops->get_flags(file->metadata) : KOPEN_RDONLY;
     int64_t offset = ops->lseek ? ops->lseek(file->metadata, 0, LINUX_SEEK_CUR) : -1;
     snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_PATH);
     snapshot_put_string(out, path);
     snapshot_put_u64(out, flags < 0 ? KOPEN_RDONLY : (uint64_t)flags);
     snapshot_put_u64(out, (uint64_t)(offset < 0 ? -1 : offset));
+    snapshot_put_u32(out, identity.mode & STAT_TYPE);
+    snapshot_put_u64(out, identity.dev);
+    snapshot_put_u64(out, identity.ino);
     return 0;
 }
 
@@ -827,6 +848,7 @@ static int is_socket(const GuestFdResource *file) {
 static int put_file(KernelSnapshotSave *save, SnapshotWriter *out, uint32_t index, int fd, const GuestFdResource *file) {
     begin_section(out, SNAPSHOT_FILE);
     snapshot_put_u32(out, index);
+    snapshot_put_u64(out, save->description_key ? save->description_key(file) : 0);
     size_t start = out->used;
     char tmpfs[KERNEL_TMPFS_MOUNT_NAME];
     uint64_t ino;
@@ -937,13 +959,13 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
         snapshot_end(out);
     }
     // The files first: the shared mappings and open files of tmpfs files name them.
-    error = put_tmpfs(save, out);
+    error = save->session_member == SNAPSHOT_SESSION_PEER ? 0 : put_tmpfs(save, out);
     if (!error) error = put_memory(save, out);
     if (!error) {
         put_process(save, out);
-        error = put_process_table(save, out);
+        if (save->session_member != SNAPSHOT_SESSION_PEER) error = put_process_table(save, out);
     }
-    if (!error) error = put_dns_map(save, out);
+    if (!error && save->session_member != SNAPSHOT_SESSION_PEER) error = put_dns_map(save, out);
     if (!error) error = put_mounts(save, out);
     if (!error) error = put_files(save, out);
     if (!error) error = put_threads(save, out);
@@ -953,11 +975,19 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     return error;
 }
 
-int kernel_snapshot_take(KernelTask *control, KernelSnapshotSave *save, SnapshotWriter *out) {
-    KernelProcess *process = save->process;
+void kernel_snapshot_freeze(KernelTask *control) {
     kernel_lock_acquire(control, KSYS_LOCK_SIGNAL);
     kernel_lock_host(control); // a worker that locks for itself (KERNEL_LOCKS_HOST)
     kernel_signal_freeze(control);
+}
+
+int kernel_snapshot_take(KernelTask *control, KernelSnapshotSave *save, SnapshotWriter *out) {
+    kernel_snapshot_freeze(control);
+    return kernel_snapshot_capture(control, save, out);
+}
+
+int kernel_snapshot_capture(KernelTask *control, KernelSnapshotSave *save, SnapshotWriter *out) {
+    KernelProcess *process = control->process;
     size_t count = 0;
     for (KernelTask *task = process->tasks; task; task = task->next_task) ++count;
     KernelSnapshotThread *threads = calloc(count ? count : 1, sizeof(*threads));
@@ -1490,27 +1520,54 @@ static const KernelSnapshotFileKind *find_kind(const KernelSnapshotRestore *rest
 // itself (restore_path_file); the kind says which version of it this build reads.
 static const KernelSnapshotFileKind path_kind = {KERNEL_SNAPSHOT_FILE_PATH, 0, NULL, NULL};
 
+// An explicit remap may rebind a file. Use the most specific mount containing
+// the path so a remapped root cannot bypass checks for a nested mount.
+static int file_remapped(const KernelSnapshotRestore *restore, const char *path) {
+    const KernelMount *best = NULL;
+    size_t longest = 0;
+    for (unsigned i = 0; i < restore->files->mount_count; ++i) {
+        const KernelMount *mount = &restore->files->mounts[i];
+        size_t length = strlen(mount->prefix);
+        if (length > longest && !strncmp(mount->prefix, path, length) &&
+            (length == 1 || path[length] == '/' || !path[length])) {
+            best = mount;
+            longest = length;
+        }
+    }
+    return best && remapped(restore->remap, best->prefix);
+}
+
 static int restore_path_file(KernelSnapshotRestore *restore, SnapshotReader *in, GuestFileDescription **out) {
     char path[KERNEL_PATH_MAX];
     snapshot_get_string(in, path, sizeof(path));
     uint64_t flags = snapshot_get_u64(in);
     int64_t offset = (int64_t)snapshot_get_u64(in);
-    if (in->error) return FAIL(restore, in->error, "an open file's record is damaged");
+    uint32_t type = snapshot_get_u32(in);
+    uint64_t device = snapshot_get_u64(in), inode = snapshot_get_u64(in);
+    if (in->error || !type || type & ~STAT_TYPE)
+        return FAIL(restore, -LINUX_EINVAL, "an open file's record is damaged");
     uint64_t open_flags = flags & ~(uint64_t)(KOPEN_CREAT | KOPEN_EXCL | KOPEN_TRUNC);
     int error = kernel_files_open(restore->files, path, open_flags, out);
     if (error) return FAIL(restore, error, "cannot open %s again", path);
     const GuestFdResource *file = guest_file_resource(*out);
-    if (offset >= 0 && file->ops->lseek) {
+    KernelStat identity;
+    if (!file->ops->stat || file->ops->stat(file->metadata, &identity) || (identity.mode & STAT_TYPE) != type ||
+        ((restore->session || !file_remapped(restore, path)) && (identity.dev != device || identity.ino != inode))) {
+        error = FAIL(restore, -LINUX_ESTALE, "the open file %s changed identity", path);
+    } else if (offset >= 0 && file->ops->lseek) {
         int64_t at = file->ops->lseek(file->metadata, offset, LINUX_SEEK_SET);
-        if (at != offset) return FAIL(restore, at < 0 ? (int)at : -LINUX_EIO, "cannot seek %s back to %lld", path,
-                                      (long long)offset);
+        if (at != offset) error = FAIL(restore, at < 0 ? (int)at : -LINUX_EIO, "cannot seek %s back to %lld", path,
+                                       (long long)offset);
     }
-    return 0;
+    if (error) {
+        guest_file_release(*out);
+        *out = NULL;
+    }
+    return error;
 }
 
-static int restore_file(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
-    (void)version;
-    uint32_t index = snapshot_get_u32(in);
+static int restore_description(KernelSnapshotRestore *restore, RestoreState *state, uint32_t index,
+                               unsigned id, SnapshotReader *in) {
     uint32_t kind_word = snapshot_get_u32(in);
     uint32_t kind_id = kind_word & 0xffff, kind_version = kind_word >> 16; // KERNEL_SNAPSHOT_KIND
     if (in->error || index != state->file_count) return FAIL(restore, -LINUX_EINVAL, "the snapshot's files are damaged");
@@ -1525,6 +1582,14 @@ static int restore_file(KernelSnapshotRestore *restore, RestoreState *state, uin
         return FAIL(restore, -LINUX_ENOTSUP,
                     "the snapshot has an open file of kind %u in a record of version %u, newer than this worker reads (%u)",
                     kind_id, kind_version, kind->version);
+    if (id && restore->share_file) {
+        error = restore->share_file(restore, id, &restored->file);
+        if (error < 0) return FAIL(restore, error, "cannot import shared description %u", id);
+        if (error > 0) {
+            ++state->file_count;
+            return 0;
+        }
+    }
     if (kind == &path_kind) {
         if ((error = restore_path_file(restore, in, &restored->file))) return error;
     } else {
@@ -1537,7 +1602,38 @@ static int restore_file(KernelSnapshotRestore *restore, RestoreState *state, uin
         restored->kind = kind;
     }
     ++state->file_count;
+    if (id && restore->share_file && (error = restore->share_file(restore, id, &restored->file)))
+        return FAIL(restore, error, "cannot retain shared description %u", id);
     return 0;
+}
+
+static int restore_file(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
+    (void)version;
+    uint32_t index = snapshot_get_u32(in);
+    if (snapshot_get_u64(in) || restore->session)
+        return FAIL(restore, -LINUX_EINVAL, "file outside the session object directory");
+    return restore_description(restore, state, index, 0, in);
+}
+
+static int restore_file_reference(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version,
+                                  SnapshotReader *in) {
+    (void)version;
+    uint32_t index = snapshot_get_u32(in), id = snapshot_get_u32(in);
+    if (in->error || snapshot_more(in) || !restore->session || !id || id > restore->session->objects ||
+        restore->session->object[id - 1].type != SNAPSHOT_FILE)
+        return FAIL(restore, -LINUX_EINVAL, "invalid session description reference");
+    SnapshotReader record = restore->session->object[id - 1].record;
+    return restore_description(restore, state, index, id, &record);
+}
+
+static int restore_tmpfs_reference(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version,
+                                   SnapshotReader *in) {
+    uint32_t id = snapshot_get_u32(in);
+    if (in->error || snapshot_more(in) || !restore->session || !id || id > restore->session->objects ||
+        restore->session->object[id - 1].type != SNAPSHOT_TMPFS)
+        return FAIL(restore, -LINUX_EINVAL, "invalid session tmpfs reference");
+    SnapshotReader record = restore->session->object[id - 1].record;
+    return restore_tmpfs(restore, state, version, &record);
 }
 
 static int restore_descriptor(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
@@ -1624,10 +1720,12 @@ static const struct {
     {SNAPSHOT_PROCESS_TABLE, SNAPSHOT_PROCESS_TABLE_VERSION, "process table", restore_process_table},
     {SNAPSHOT_MOUNT, 0, "mount", restore_mount},
     {SNAPSHOT_FILE, 0, "file", restore_file},
+    {SNAPSHOT_FILE_REFERENCE, 0, "session file reference", restore_file_reference},
     {SNAPSHOT_DESCRIPTOR, 0, "descriptor", restore_descriptor},
     {SNAPSHOT_THREAD, 0, "thread", restore_thread},
     {SNAPSHOT_DNS_MAP, 0, "fake-ip names", restore_dns_map},
     {SNAPSHOT_TMPFS, 0, "tmpfs", restore_tmpfs},
+    {SNAPSHOT_TMPFS_REFERENCE, 0, "session tmpfs reference", restore_tmpfs_reference},
     {SNAPSHOT_CAMERA, 1, "camera slot", restore_camera},
 };
 
@@ -1651,7 +1749,7 @@ int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, si
         return FAIL(restore, -LINUX_ENOTSUP, "this worker cannot restore a guest's registers");
     SnapshotReader stream;
     int error = snapshot_reader_init(&stream, data, size);
-    if (error) return FAIL(restore, error, error == -LINUX_ENOTSUP ? "the snapshot is of a newer format" : "not a snapshot");
+    if (error) return FAIL(restore, error, error == -LINUX_ENOTSUP ? "unsupported snapshot format" : "not a snapshot");
     RestoreState state = {.stream = &stream};
     uint32_t type, flags;
     SnapshotReader in;
@@ -1676,8 +1774,9 @@ int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, si
     if (!error && more < 0) error = FAIL(restore, more, "the snapshot is truncated");
     int files_error = finish_files(restore, &state);
     if (!error) error = files_error;
-    // The open files and mappings hold what they need of the restored tmpfs: the rest goes.
-    for (size_t i = 0; i < state.tmpfs_count; ++i) kernel_tmpfs_snapshot_finish(state.tmpfs[i]);
+    // A later session member may still need an unnamed node that the leader did not open or map.
+    if (!restore->session || error)
+        for (size_t i = 0; i < state.tmpfs_count; ++i) kernel_tmpfs_snapshot_finish(state.tmpfs[i]);
     free(state.tmpfs);
     if (!error) error = finish_memory(restore, &state);
     free(state.files);

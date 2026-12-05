@@ -41,7 +41,7 @@ typedef struct {
     uint32_t flags;
     uint32_t argc;
     uint32_t envc;
-    uint32_t reserved;
+    uint32_t snapshot_index;
 } Header;
 
 char *windows_utf8_from_wide(const wchar_t *text) {
@@ -156,6 +156,7 @@ HANDLE windows_worker_options_write(const WindowsWorkerOptions *options, DWORD *
                      (options->user ? OPTION_USER : 0) | (options->allow_setuid ? OPTION_ALLOW_SETUID : 0),
             .argc = (uint32_t)options->argc,
             .envc = (uint32_t)options->envc,
+            .snapshot_index = options->snapshot_index,
         };
         memcpy(header.magic, MAGIC, sizeof(MAGIC));
         memcpy(view, &header, sizeof(header));
@@ -254,6 +255,7 @@ static DWORD read_view(const unsigned char *view, SIZE_T mapped, WindowsWorkerOp
         .user = header.flags & OPTION_USER ? fixed[11] : NULL,
         .allow_setuid = (header.flags & OPTION_ALLOW_SETUID) != 0,
         .snapshot = handle_from(header.handles[HANDLE_SNAPSHOT]),
+        .snapshot_index = header.snapshot_index,
         .remap = header.flags & OPTION_REMAP ? fixed[9] : NULL,
         .control = handle_from(header.handles[HANDLE_CONTROL]),
     };

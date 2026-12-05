@@ -17,7 +17,11 @@ enum {
     PIPE_BYTES = 64 * 1024,
     LINE_BYTES = 256,
     FRAME_HEADER = 5,
+    COMMIT_TIMEOUT_MS = 30000,
 };
+
+static const char exit_command[] = "snapshot-exit-commit";
+static const char publish_commit = 'c', commit_received = 'a';
 
 static int pipe_path(const wchar_t *name, wchar_t *out, size_t capacity) {
     int length = _snwprintf(out, capacity, L"\\\\.\\pipe\\%ls", name);
@@ -57,6 +61,20 @@ static int read_all(HANDLE handle, void *data, size_t size) {
         done += count;
     }
     return 0;
+}
+
+static int receive_confirmation(HANDLE pipe, char expected) {
+    ULONGLONG start = GetTickCount64();
+    for (;;) {
+        DWORD available;
+        if (!PeekNamedPipe(pipe, NULL, 0, NULL, &available, NULL)) return 0;
+        if (available) {
+            char reply;
+            return !read_all(pipe, &reply, 1) && reply == expected;
+        }
+        if (GetTickCount64() - start >= COMMIT_TIMEOUT_MS) return 0;
+        Sleep(10);
+    }
 }
 
 static int send_frame(HANDLE pipe, unsigned char kind, const void *data, size_t size) {
@@ -133,20 +151,27 @@ static bool serve_device(Channel *channel, const char *line) {
 static void serve(Channel *channel, const char *line) {
     HANDLE pipe = channel->pipe;
     if (serve_device(channel, line)) return;
-    int then_exit = !strcmp(line, "snapshot-exit");
+    int then_exit = !strcmp(line, exit_command);
     if (!then_exit && strcmp(line, "snapshot")) {
         char message[LINE_BYTES + 64];
         snprintf(message, sizeof(message), "unknown control command: %s", line);
-        send_frame(pipe, CONTROL_FAILED, message, strlen(message));
+        if (!send_frame(pipe, CONTROL_FAILED, message, strlen(message))) FlushFileBuffers(pipe);
         return;
     }
     char message[256] = "";
     int error = channel->host->take(emit_data, &pipe, message, sizeof(message));
     int sent = error ? send_frame(pipe, CONTROL_FAILED, message, strlen(message))
                      : send_frame(pipe, CONTROL_DONE, NULL, 0);
-    // The process ends only once the client has the whole snapshot.
-    if (!sent) FlushFileBuffers(pipe);
-    channel->host->resume(then_exit && !error && !sent);
+    if (then_exit && !error && !sent) {
+        // A complete stream only means capture succeeded. The client may
+        // authorize exit once the final file exists.
+        int end = receive_confirmation(pipe, publish_commit);
+        if (end && !write_all(pipe, &commit_received, 1)) FlushFileBuffers(pipe);
+        channel->host->resume(end);
+    } else {
+        if (!sent) FlushFileBuffers(pipe);
+        channel->host->resume(0);
+    }
 }
 
 static DWORD WINAPI control_main(void *argument) {
@@ -192,25 +217,31 @@ static HANDLE connect_pipe(const wchar_t *path) {
 }
 
 static int send_command(const wchar_t *name, const char *line, const wchar_t *file) {
-    wchar_t path[256], partial[MAX_PATH + 16];
+    wchar_t path[256], partial[MAX_PATH + 32];
     if (!pipe_path(name, path, sizeof(path) / sizeof(*path))) return client_failed("invalid pipe name", ERROR_INVALID_NAME);
+    int then_exit = file && !strcmp(line, exit_command);
     if (file) {
-        int length = _snwprintf(partial, sizeof(partial) / sizeof(*partial), L"%ls.partial", file);
+        int length = _snwprintf(partial, sizeof(partial) / sizeof(*partial), L"%ls.partial.%lu", file,
+                                (unsigned long)GetCurrentProcessId());
         if (length < 0 || (size_t)length >= sizeof(partial) / sizeof(*partial))
             return client_failed("the snapshot's path is too long", ERROR_BUFFER_OVERFLOW);
     }
     HANDLE pipe = connect_pipe(path);
     if (pipe == INVALID_HANDLE_VALUE) return client_failed("cannot reach the worker", GetLastError());
-    if (write_all(pipe, line, strlen(line))) {
-        DWORD error = GetLastError();
-        CloseHandle(pipe);
-        return client_failed("cannot send the command", error);
-    }
-    HANDLE out = file ? CreateFileW(partial, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL) : NULL;
+    HANDLE out = file ? CreateFileW(partial, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL) : NULL;
     if (file && out == INVALID_HANDLE_VALUE) {
         DWORD error = GetLastError();
         CloseHandle(pipe);
         return client_failed("cannot create the snapshot", error);
+    }
+    if (write_all(pipe, line, strlen(line)) || write_all(pipe, "\n", 1)) {
+        DWORD error = GetLastError();
+        CloseHandle(pipe);
+        if (file) {
+            CloseHandle(out);
+            DeleteFileW(partial);
+        }
+        return client_failed("cannot send the command", error);
     }
     unsigned char *buffer = NULL;
     int status = 125;
@@ -253,23 +284,32 @@ static int send_command(const wchar_t *name, const char *line, const wchar_t *fi
         break;
     }
     free(buffer);
-    CloseHandle(pipe);
-    if (!file) return status;
+    if (!file) {
+        CloseHandle(pipe);
+        return status;
+    }
     CloseHandle(out);
-    if (!status && !MoveFileExW(partial, file, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    int published = !status && MoveFileExW(partial, file, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!status && !published)
         status = client_failed("cannot rename the snapshot", GetLastError());
-    if (status) DeleteFileW(partial);
+    if (published && then_exit &&
+        (write_all(pipe, &publish_commit, 1) || !receive_confirmation(pipe, commit_received))) {
+        fputs("elfrun control: snapshot published; worker did not confirm receipt of exit authorization\n", stderr);
+        status = 125;
+    }
+    CloseHandle(pipe);
+    if (!published) DeleteFileW(partial);
     return status;
 }
 
 int windows_control_command(const wchar_t *name, const wchar_t *command, const wchar_t *file) {
     const char *line;
-    if (file && !wcscmp(command, L"snapshot")) line = "snapshot\n";
-    else if (file && !wcscmp(command, L"snapshot-exit")) line = "snapshot-exit\n";
-    else if (!file && !wcscmp(command, L"camera-attach")) line = "camera-attach\n";
-    else if (!file && !wcscmp(command, L"camera-detach")) line = "camera-detach\n";
-    else if (!file && !wcscmp(command, L"audio-attach")) line = "audio-attach\n";
-    else if (!file && !wcscmp(command, L"audio-detach")) line = "audio-detach\n";
+    if (file && !wcscmp(command, L"snapshot")) line = "snapshot";
+    else if (file && !wcscmp(command, L"snapshot-exit")) line = exit_command;
+    else if (!file && !wcscmp(command, L"camera-attach")) line = "camera-attach";
+    else if (!file && !wcscmp(command, L"camera-detach")) line = "camera-detach";
+    else if (!file && !wcscmp(command, L"audio-attach")) line = "audio-attach";
+    else if (!file && !wcscmp(command, L"audio-detach")) line = "audio-detach";
     else return client_failed("expected a snapshot, camera or audio command", ERROR_INVALID_PARAMETER);
     return send_command(name, line, file);
 }
@@ -283,7 +323,7 @@ int windows_control_select_audio(const wchar_t *name, const wchar_t *direction, 
     if (!*id || wcschr(id, L'\r') || wcschr(id, L'\n') ||
         !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, id, -1, endpoint, sizeof(endpoint), NULL, NULL))
         return client_failed("invalid audio device ID", ERROR_INVALID_PARAMETER);
-    int length = snprintf(line, sizeof(line), "%s%s\n", prefix, endpoint);
+    int length = snprintf(line, sizeof(line), "%s%s", prefix, endpoint);
     if (length < 0 || (size_t)length >= sizeof(line))
         return client_failed("audio device ID is too long", ERROR_BUFFER_OVERFLOW);
     return send_command(name, line, NULL);

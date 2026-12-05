@@ -5,10 +5,10 @@
 // ELFRUN_CONTROL FIFO is, over a named pipe \\.\pipe\NAME. The launcher makes the pipe
 // (`elfrun run --control NAME`) and hands its server end to the worker, which answers one client
 // at a time on a thread of its own. A client (`elfrun control NAME COMMAND [FILE]`) connects, writes
-// one command line, and reads the reply until the worker ends it. The commands:
+// one command line and reads the result. The CLI commands:
 //
 //   snapshot        the reply is the snapshot of the running process, which then goes on
-//   snapshot-exit   the same, and the process then ends with status 0
+//   snapshot-exit   the process ends with status 0 after publication is confirmed
 //   camera-attach   attach the instance's virtual camera
 //   camera-detach   detach the instance's virtual camera
 //   audio-attach    attach the launcher's playback and capture endpoints
@@ -16,11 +16,13 @@
 //   audio-select    select the host output or input used by the instance
 //
 // The worker never opens a host path, which a sandboxed worker cannot: the snapshot comes back
-// through the pipe, and the client writes it to FILE.partial and renames that FILE once it is
-// whole, as the Linux worker does. A reply is a run of frames, each u8 kind, u32 length
+// through the pipe, and the client writes it to a temporary sibling and renames it to FILE once
+// it is whole, as the Linux worker does. A reply is a run of frames, each u8 kind, u32 length
 // (little-endian) and that many bytes: CONTROL_DATA frames hold the snapshot, and the last frame
-// is CONTROL_DONE (no bytes) or CONTROL_FAILED (why, as text), after which the worker drops the
-// client.
+// is CONTROL_DONE (no bytes) or CONTROL_FAILED (why, as text). For snapshot-exit-commit the
+// worker remains frozen after CONTROL_DONE. The client sends 'c' after syncing and publishing
+// FILE. The worker acknowledges it with 'a' and ends. Disconnect or timeout before 'c' thaws it.
+// The old unconfirmed snapshot-exit wire command is refused.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -35,7 +37,7 @@ typedef struct {
     // process stays frozen until `resume`.
     int (*take)(int (*emit)(void *context, const void *data, size_t size), void *context, char *message,
                 size_t capacity);
-    // Lets the process go on; with `end` (a snapshot-exit whose snapshot the client has), ends it
+    // Lets the process go on; with `end` (the client authorized exit after publication), ends it
     // instead, with status 0.
     void (*resume)(int end);
     int (*camera)(bool present);

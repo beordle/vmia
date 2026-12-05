@@ -1,5 +1,6 @@
 #include "host_pipe.h"
 #include "host_file.h"
+#include "snapshot.h"
 #include "../../core/errno_map.h"
 #include "core/fd/fd_events.h"
 
@@ -48,7 +49,7 @@ static int host_pipe(DWORD room, HANDLE *read_end, HANDLE *write_end, uint64_t *
 // The two ends of a new host pipe as guest files, the read end with open flags `read_flags` and
 // the write end with `write_flags`. 0 or a negative Linux errno.
 static int open_pipe(DWORD room, uint64_t read_flags, uint64_t write_flags, const KernelBlockHooks *block,
-                     GuestFdResource ends[2]) {
+                     GuestFdResource ends[2], uint64_t *opened_key) {
     HANDLE read_end, write_end;
     uint64_t key;
     int err = host_pipe(room, &read_end, &write_end, &key);
@@ -65,6 +66,7 @@ static int open_pipe(DWORD room, uint64_t read_flags, uint64_t write_flags, cons
     }
     windows_file_set_pipe(&ends[0], key);
     windows_file_set_pipe(&ends[1], key);
+    if (opened_key) *opened_key = key;
     return 0;
 }
 
@@ -73,7 +75,7 @@ int windows_pipe_create(GuestFdTable *files, uint64_t flags, const KernelBlockHo
     uint64_t nonblocking = flags & KOPEN_NONBLOCK;
     unsigned fd_flags = flags & KOPEN_CLOEXEC ? GUEST_FD_CLOEXEC : 0;
     GuestFdResource ends[2];
-    int err = open_pipe(0, KOPEN_RDONLY | nonblocking, KOPEN_WRONLY | nonblocking, block, ends);
+    int err = open_pipe(0, KOPEN_RDONLY | nonblocking, KOPEN_WRONLY | nonblocking, block, ends, NULL);
     if (err) return err;
     int read_fd = guest_fd_add(files, ends[0], fd_flags);
     if (read_fd < 0) {
@@ -119,14 +121,45 @@ static int fill(HANDLE handle, const void *bytes, DWORD size) {
     return done && written == size ? 0 : -LINUX_EIO;
 }
 
+int windows_snapshot_session_pipe(KernelSnapshotRestore *restore, const KernelSnapshotHostPipe *record,
+                                  GuestFdResource *out) {
+    Instance *instance = restore->process->instance;
+    uint64_t id = record->pipe & (UINT64_MAX >> 1);
+    if (record->size || !id || id > restore->session->objects || restore->session->object[id - 1].type != SNAPSHOT_OBJECT_PIPE)
+        return -LINUX_EINVAL;
+    WindowsCheckpointPipe *pipe = &windows_checkpoint->pipes[id - 1];
+    if (!pipe->restored_key) {
+        SnapshotReader payload = restore->session->object[id - 1].record;
+        uint32_t size = snapshot_get_u32(&payload);
+        const void *bytes = snapshot_get_view(&payload, size);
+        if (!bytes || snapshot_more(&payload)) return -LINUX_EINVAL;
+        GuestFdResource ends[2];
+        int error = open_pipe(size, KOPEN_RDONLY, KOPEN_WRONLY, restore->block, ends, &pipe->restored_key);
+        if (error) return error;
+        if (size) error = fill(windows_file_handle(&ends[1]), bytes, size);
+        for (unsigned j = 0; j < 2 && !error; ++j)
+            error = instance->hold_handle(instance, (intptr_t)windows_file_handle(&ends[j]), &pipe->lease[j]);
+        guest_resource_close(ends[0]);
+        guest_resource_close(ends[1]);
+        if (error) return error;
+    }
+    int64_t handle;
+    int error = instance->fetch_handle(instance, pipe->lease[record->write_end != 0], 0, &handle);
+    if (!error) error = windows_file_open((HANDLE)(uintptr_t)handle, record->flags, WINDOWS_FILE_OVERLAPPED,
+                                          NULL, restore->block, out);
+    if (!error) windows_file_set_pipe(out, pipe->restored_key);
+    return error;
+}
+
 int windows_pipe_snapshot_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, GuestFdResource *out) {
     KernelSnapshotHostPipe record;
     if (kernel_snapshot_get_host_pipe(in, version, &record)) return -LINUX_EINVAL;
+    if (restore->session) return windows_snapshot_session_pipe(restore, &record, out);
     RestoredPipe *pipe = kernel_snapshot_object(restore, record.pipe);
     if (!pipe) {
         if (!(pipe = calloc(1, sizeof(*pipe)))) return -LINUX_ENOMEM;
         // Each end gets the snapshot's open flags as its record takes it.
-        int error = open_pipe(record.size, KOPEN_RDONLY, KOPEN_WRONLY, restore->block, pipe->ends);
+        int error = open_pipe(record.size, KOPEN_RDONLY, KOPEN_WRONLY, restore->block, pipe->ends, NULL);
         if (error) {
             free(pipe);
             return error;

@@ -419,7 +419,7 @@ static int fs_describe(void *opaque, KernelFsNode node, char *out, size_t cap) {
 // The host knows where the file is now, so a rename shows; a file moved out of the root has no
 // path inside the file system.
 static int fs_describe_file(void *opaque, const GuestFdResource *file, char *out, size_t cap) {
-    if (windows_file_owner(file) != opaque) return -LINUX_ENOENT;
+    if (windows_file_owner(file) != opaque && !windows_file_inherited_disk(file)) return -LINUX_ENOENT;
     return describe_handle(opaque, windows_file_handle(file), out, cap);
 }
 

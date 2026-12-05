@@ -33,6 +33,7 @@ core/trace.c
 core/sys_misc.c
 core/task/clock.c
 core/snapshot/snapshot.c
+core/snapshot/session_format.c
 core/snapshot/snapshot_process_table.c
 core/event/kernel_lock.c
 core/syscall_table.c

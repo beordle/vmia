@@ -1,21 +1,55 @@
 #include "snapshot.h"
-#include "broker.h"
 #include "control.h"
+#include "broker.h"
 #include "core/instance/camera.h"
 #include "fd_events.h"
 #include "host_file.h"
 #include "memory.h"
 #include "../../core/errno_map.h"
 #include "../../core/fs/kernfs.h"
+#include "core/fs/tmpfs.h"
 #include "core/task/sys_process.h"
 #include "core/task/task.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 // The process the control channel serves.
 static const WindowsSnapshotProcess *served;
+static const WindowsSnapshotProcess *participant;
+WindowsCheckpoint *windows_checkpoint;
+
+WindowsSharedInstance *windows_snapshot_map_instance(HANDLE section) {
+    return MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, sizeof(WindowsSharedInstance));
+}
+
+static LONG phase(void) { return InterlockedCompareExchange(&windows_checkpoint->phase, 0, 0); }
+
+// The generation prevents a late worker from claiming the same slot in a later capture.
+enum { MEMBER_STATE_MASK = 7, MEMBER_GENERATION_STEP = MEMBER_STATE_MASK + 1 };
+
+static LONG member_ticket(WindowsCheckpointMember *member) {
+    return InterlockedCompareExchange(&member->state, 0, 0);
+}
+
+static LONG member_state(WindowsCheckpointMember *member) {
+    return member_ticket(member) & MEMBER_STATE_MASK;
+}
+
+static void change_member_state(WindowsCheckpointMember *member, LONG state) {
+    InterlockedExchange(&member->state, (member_ticket(member) & ~MEMBER_STATE_MASK) | state);
+}
+
+static int wait_member(WindowsCheckpointMember *member, LONG expected) {
+    ULONGLONG start = GetTickCount64();
+    while (member_state(member) != expected) {
+        if (GetTickCount64() - start > 15000) return -LINUX_ETIMEDOUT;
+        Sleep(1);
+    }
+    return 0;
+}
 
 // The control thread's task: not one of the process's threads, but it holds the process's locks
 // as one would while it stops them and writes the snapshot.
@@ -26,16 +60,230 @@ static int untouched_pages(void *host, uint64_t start, uint64_t size, unsigned c
     return windows_memory_untouched(start, size, map);
 }
 
+static KernelSnapshotSave capture_state(const WindowsSnapshotProcess *process, const MmSpace *memory) {
+    return (KernelSnapshotSave){
+        .process = process->process, .files = process->files, .memory = memory,
+        .brk_start = process->image->brk_start, .brk = process->image->brk, .cpu = process->cpu,
+        .isa = process->isa, .proc = process->proc, .untouched = untouched_pages,
+        .thread_state = process->thread_state};
+}
+
+static uint64_t description_key(const GuestFdResource *file) {
+    KernelObjectId id;
+    if (kernel_tmpfs_share_file(file, NULL, 0, &id) > 0) return (uint64_t)id.generation << 32 | id.index;
+    return windows_file_snapshot_key(file);
+}
+
+static void capture_member(unsigned slot, KernelTask *task) {
+    WindowsCheckpointMember *member = &windows_checkpoint->member[slot];
+    MmSpace space = windows_memory_space(&participant->image->memory, &participant->image->allocations);
+    KernelSnapshotSave save = capture_state(participant, &space);
+    if (windows_checkpoint->count > 1) {
+        save.session_member = slot ? SNAPSHOT_SESSION_PEER : SNAPSHOT_SESSION_LEADER;
+        save.description_key = description_key;
+    }
+    SnapshotBuffer bytes = {0};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, snapshot_collect, &bytes);
+    int error = kernel_snapshot_capture(task, &save, &writer);
+    snapshot_writer_release(&writer);
+    if (!error) {
+        HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
+                                            (DWORD)((uint64_t)bytes.size >> 32), (DWORD)bytes.size, NULL);
+        void *view = section ? MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, bytes.size) : NULL;
+        if (!view) error = -LINUX_ENOMEM;
+        else {
+            memcpy(view, bytes.data, bytes.size);
+            UnmapViewOfFile(view);
+            error = windows_broker_hold(task->process->instance, (intptr_t)section, &member->lease);
+        }
+        if (section) CloseHandle(section);
+    }
+    if (error) fprintf(stderr, "elfrun: cannot capture guest %u: %s\n", member->pid,
+                       save.message[0] ? save.message : "cannot retain the captured image");
+    member->error = error;
+    member->size = bytes.size;
+    free(bytes.data);
+    change_member_state(member, WIN_MEMBER_CAPTURED);
+}
+
+static DWORD WINAPI checkpoint_member(void *argument) {
+    (void)argument;
+    KernelTask task = {.process = participant->process};
+    kernel_current = &task;
+    for (;;) {
+        if (phase() != WIN_CHECKPOINT_FREEZE) { Sleep(10); continue; }
+        unsigned slot = 0;
+        while (slot < windows_checkpoint->count &&
+               windows_checkpoint->member[slot].pid != (uint32_t)task.process->pid) ++slot;
+        if (slot == windows_checkpoint->count) { Sleep(10); continue; }
+        WindowsCheckpointMember *member = &windows_checkpoint->member[slot];
+        LONG ticket = member_ticket(member);
+        if ((ticket & MEMBER_STATE_MASK) != WIN_MEMBER_WAIT || member->pid != (uint32_t)task.process->pid ||
+            phase() != WIN_CHECKPOINT_FREEZE ||
+            InterlockedCompareExchange(&member->state, ticket | WIN_MEMBER_FREEZING, ticket) != ticket) {
+            Sleep(10);
+            continue;
+        }
+        if (phase() != WIN_CHECKPOINT_FREEZE) {
+            change_member_state(member, WIN_MEMBER_DONE);
+            continue;
+        }
+        kernel_snapshot_freeze(&task);
+        change_member_state(member, WIN_MEMBER_FROZEN);
+        for (;;) {
+            LONG current = phase();
+            if (current == WIN_CHECKPOINT_ABORT || current == WIN_CHECKPOINT_IDLE || current == WIN_CHECKPOINT_EXIT)
+                break;
+            if (current == WIN_CHECKPOINT_CAPTURE &&
+                InterlockedCompareExchange(&windows_checkpoint->capture_index, 0, 0) == (LONG)slot &&
+                member_state(member) == WIN_MEMBER_FROZEN)
+                capture_member(slot, &task);
+            else Sleep(1);
+        }
+        int end = phase() == WIN_CHECKPOINT_EXIT;
+        if (!end) kernel_snapshot_resume(&task);
+        change_member_state(member, WIN_MEMBER_DONE);
+        if (end) {
+            if (slot) ExitProcess(0);
+            return 0;
+        }
+    }
+}
+
+int windows_snapshot_join(HANDLE section, const WindowsSnapshotProcess *process, int enable) {
+    if (participant) return 0;
+    if (!windows_checkpoint) {
+        WindowsSharedInstance *shared = windows_snapshot_map_instance(section);
+        if (!shared) return -1;
+        windows_checkpoint = &shared->checkpoint;
+    }
+    if (enable) InterlockedExchange(&windows_checkpoint->enabled, 1);
+    if (!InterlockedCompareExchange(&windows_checkpoint->enabled, 0, 0)) return 0;
+    participant = process;
+    HANDLE thread = CreateThread(NULL, 0, checkpoint_member, NULL, 0, NULL);
+    if (!thread) return -1;
+    CloseHandle(thread);
+    return 0;
+}
+
+int windows_snapshot_wait_release(void) {
+    if (!windows_checkpoint) return 0;
+    while (phase() == WIN_CHECKPOINT_RESTORE) Sleep(1);
+    return phase() == WIN_CHECKPOINT_ABORT ? -1 : 0;
+}
+
+int windows_snapshot_ready(unsigned index) {
+    if (!windows_checkpoint) return 0;
+    if (phase() == WIN_CHECKPOINT_ABORT) return -1;
+    if (phase() != WIN_CHECKPOINT_RESTORE) return 0;
+    if (index >= windows_checkpoint->count) return -1;
+    InterlockedExchange(&windows_checkpoint->member[index].state, WIN_MEMBER_FROZEN);
+    return windows_snapshot_wait_release();
+}
+
+static int members(int checking) {
+    KernelProcessTable *table = kernel_process_table(served->process);
+    KernelPidTable *records = table->records;
+    uint32_t owner = (uint32_t)served->process->pid;
+    unsigned count = 0;
+    int error = 0;
+    kernel_ptable_lock_word(table, &records->lock);
+    for (unsigned i = 0; !error && i < records->used; ++i) {
+        KernelPidRecord *record = &records->records[i];
+        if (record->kind != KERNEL_PID_PROCESS || record->state == KERNEL_PID_FREE ||
+            record->state == KERNEL_PID_ZOMBIE) continue;
+        if (++count > SNAPSHOT_SESSION_LIMIT || record->host <= 0 || record->host > UINT32_MAX) {
+            error = -LINUX_ENOTSUP;
+        } else if (checking) {
+            unsigned j = 0;
+            while (j < windows_checkpoint->count && windows_checkpoint->member[j].pid != (uint32_t)record->id) ++j;
+            if (j == windows_checkpoint->count || windows_checkpoint->member[j].host != (uint32_t)record->host)
+                error = -LINUX_EBUSY;
+        } else {
+            unsigned j = record->id == (int32_t)owner ? 0 : 1;
+            while (j < SNAPSHOT_SESSION_LIMIT && windows_checkpoint->member[j].pid) ++j;
+            if (j == SNAPSHOT_SESSION_LIMIT) error = -LINUX_ENOSPC;
+            else windows_checkpoint->member[j] = (WindowsCheckpointMember){
+                .pid = (uint32_t)record->id, .host = (uint32_t)record->host};
+        }
+    }
+    kernel_ptable_unlock_word(&records->lock);
+    if (!error && checking && count != windows_checkpoint->count) error = -LINUX_EBUSY;
+    if (!error && !checking) windows_checkpoint->count = count;
+    return error;
+}
+
+static int take_session(int (*emit)(void *, const void *, size_t), void *context, char *message, size_t capacity) {
+    if (phase() == WIN_CHECKPOINT_RUN) InterlockedExchange(&windows_checkpoint->phase, WIN_CHECKPOINT_IDLE);
+    if (phase() == WIN_CHECKPOINT_ABORT) {
+        unsigned i = 0;
+        while (i < windows_checkpoint->count && member_state(&windows_checkpoint->member[i]) == WIN_MEMBER_DONE) ++i;
+        if (i == windows_checkpoint->count) InterlockedExchange(&windows_checkpoint->phase, WIN_CHECKPOINT_IDLE);
+    }
+    if (phase() != WIN_CHECKPOINT_IDLE)
+        return kernel_snapshot_fail(message, capacity, -LINUX_EBUSY, "the previous capture has not thawed");
+    memset(windows_checkpoint->member, 0, sizeof(windows_checkpoint->member));
+    int error = members(0);
+    if (error) return kernel_snapshot_fail(message, capacity, error, "cannot enumerate the session's live workers");
+    unsigned count = windows_checkpoint->count;
+    LONG generation = windows_checkpoint->capture_generation;
+    generation = generation > LONG_MAX - MEMBER_GENERATION_STEP ? MEMBER_GENERATION_STEP
+                                                                : generation + MEMBER_GENERATION_STEP;
+    windows_checkpoint->capture_generation = generation;
+    for (unsigned i = 0; i < count; ++i) InterlockedExchange(&windows_checkpoint->member[i].state, generation);
+    InterlockedExchange(&windows_checkpoint->phase, WIN_CHECKPOINT_FREEZE);
+    for (unsigned i = 0; !error && i < count; ++i)
+        error = wait_member(&windows_checkpoint->member[i], WIN_MEMBER_FROZEN);
+    if (!error) error = members(1);
+    if (error) return kernel_snapshot_fail(message, capacity, error, "a session worker did not freeze or membership changed");
+    InterlockedExchange(&windows_checkpoint->capture_index, -1);
+    InterlockedExchange(&windows_checkpoint->phase, WIN_CHECKPOINT_CAPTURE);
+    SnapshotMember image[SNAPSHOT_SESSION_LIMIT] = {0};
+    for (unsigned i = 0; !error && i < count; ++i) {
+        WindowsCheckpointMember *member = &windows_checkpoint->member[i];
+        InterlockedExchange(&windows_checkpoint->capture_index, (LONG)i);
+        error = wait_member(member, WIN_MEMBER_CAPTURED);
+        if (!error) error = member->error;
+        int64_t handle;
+        if (!error) error = windows_broker_fetch(served->process->instance, member->lease, 1, &handle);
+        if (!error) {
+            member->lease = 0;
+            const void *data = MapViewOfFile((HANDLE)(uintptr_t)handle, FILE_MAP_READ, 0, 0, (size_t)member->size);
+            CloseHandle((HANDLE)(uintptr_t)handle);
+            if (!data) error = -LINUX_EIO;
+            else image[i] = (SnapshotMember){.pid = member->pid, .image = {.data = data, .size = (size_t)member->size}};
+        }
+        if (error) kernel_snapshot_fail(message, capacity, error, "cannot capture session guest %u", member->pid);
+    }
+    if (!error && count == 1) {
+        const unsigned char *bytes = image[0].image.data;
+        for (size_t left = image[0].image.size; left && !error;) {
+            size_t size = left > (1u << 20) ? (1u << 20) : left;
+            error = emit(context, bytes, size);
+            left -= size;
+            bytes += size;
+        }
+    } else if (!error) {
+        SnapshotWriter writer;
+        snapshot_writer_init(&writer, emit, context);
+        error = snapshot_session_write(&writer, image, count);
+        snapshot_writer_release(&writer);
+        if (error) kernel_snapshot_fail(message, capacity, error, "cannot write the session object directory");
+    }
+    for (unsigned i = 0; i < count; ++i)
+        if (image[i].image.data) UnmapViewOfFile(image[i].image.data);
+    return error;
+}
+
 // WindowsControlHost.take
 static int take_snapshot(int (*emit)(void *context, const void *data, size_t size), void *context, char *message,
                          size_t capacity) {
+    if (participant) return take_session(emit, context, message, capacity);
     kernel_current = &control_task; // what the waits it makes let go of
     WindowsImage *image = served->image;
     MmSpace space = windows_memory_space(&image->memory, &image->allocations);
-    KernelSnapshotSave save = {
-        .process = served->process, .files = served->files, .memory = &space, .brk_start = image->brk_start,
-        .brk = image->brk, .cpu = served->cpu, .isa = served->isa, .proc = served->proc,
-        .untouched = untouched_pages, .thread_state = served->thread_state};
+    KernelSnapshotSave save = capture_state(served, &space);
     SnapshotWriter writer;
     snapshot_writer_init(&writer, emit, context);
     int error = kernel_snapshot_take(&control_task, &save, &writer);
@@ -46,6 +294,22 @@ static int take_snapshot(int (*emit)(void *context, const void *data, size_t siz
 
 // WindowsControlHost.resume
 static void resume_after_snapshot(int end) {
+    if (participant) {
+        if (phase() != WIN_CHECKPOINT_FREEZE && phase() != WIN_CHECKPOINT_CAPTURE) return;
+        InterlockedExchange(&windows_checkpoint->phase, end ? WIN_CHECKPOINT_EXIT : WIN_CHECKPOINT_ABORT);
+        for (unsigned i = 0; i < windows_checkpoint->count; ++i) {
+            WindowsCheckpointMember *member = &windows_checkpoint->member[i];
+            LONG ticket = member_ticket(member);
+            if ((ticket & MEMBER_STATE_MASK) == WIN_MEMBER_WAIT)
+                InterlockedCompareExchange(&member->state, ticket | WIN_MEMBER_DONE, ticket);
+            if (!wait_member(member, WIN_MEMBER_DONE) && member->lease) {
+                (void)windows_broker_release(served->process->instance, member->lease);
+                member->lease = 0;
+            }
+        }
+        if (end) ExitProcess(0);
+        return;
+    }
     if (end) {
         kernel_process_exit(served->process, 0);
         ExitProcess(0);
@@ -92,21 +356,86 @@ static const char *adopt_program(const KernelProcFs *proc, KernelExec *exec) {
     return NULL;
 }
 
-const char *windows_snapshot_restore(HANDLE file, const WindowsSnapshotProcess *process, const char *remap,
+int windows_snapshot_open_file(HANDLE file, const void **data, size_t *length) {
+    LARGE_INTEGER size;
+    HANDLE section = GetFileSizeEx(file, &size) && size.QuadPart > 0 && (uint64_t)size.QuadPart <= SIZE_MAX
+                         ? CreateFileMappingW(file, NULL, PAGE_READONLY, 0, 0, NULL) : NULL;
+    *data = section ? MapViewOfFile(section, FILE_MAP_READ, 0, 0, (size_t)size.QuadPart) : NULL;
+    if (section) CloseHandle(section);
+    if (!*data) return -LINUX_EIO;
+    *length = (size_t)size.QuadPart;
+    return 0;
+}
+
+static int share_description(KernelSnapshotRestore *restore, unsigned id, GuestFileDescription **file) {
+    WindowsFileRecord *saved = &windows_checkpoint->descriptions[id - 1];
+    Instance *instance = restore->process->instance;
+    if (*file) {
+        const GuestFdResource *resource = guest_file_resource(*file);
+        KernelObjectId tmpfs;
+        int shared = kernel_tmpfs_share_file(resource, NULL, 0, &tmpfs);
+        if (shared < 0) return shared;
+        if (shared) {
+            saved->status = tmpfs;
+            return 0;
+        }
+        WindowsFileRecord record;
+        int result = windows_file_snapshot_export(instance, resource, &record);
+        if (result <= 0) return result;
+        int64_t lease;
+        int error = instance->hold_handle(instance, (intptr_t)record.handle, &lease);
+        CloseHandle((HANDLE)(uintptr_t)record.handle);
+        if (error) return error;
+        record.handle = (uint64_t)lease;
+        *saved = record;
+        return 0;
+    }
+    GuestFdResource resource;
+    int error;
+    if (saved->handle) {
+        int64_t handle;
+        error = instance->fetch_handle(instance, (int64_t)saved->handle, 0, &handle);
+        if (error) return error;
+        WindowsFileRecord record = *saved;
+        record.handle = (uint64_t)handle;
+        error = windows_file_snapshot_import(instance, &record, restore->block, &resource);
+    } else if (kernel_object_valid(saved->status)) {
+        KernelObjects *objects = instance->objects;
+        error = kernel_object_hold(objects, saved->status, objects->processes->self, 0);
+        if (error) return error;
+        error = kernel_tmpfs_adopt_description(instance, saved->status, NULL, &resource);
+        if (error) kernel_object_put(objects, saved->status);
+    } else {
+        return 0;
+    }
+    if (error) return error;
+    *file = guest_file_create(restore->files->table, resource);
+    return *file ? 1 : -LINUX_ENOMEM;
+}
+
+const char *windows_snapshot_restore_member(HANDLE file, unsigned index, const WindowsSnapshotProcess *process, const char *remap,
                                      const GuestIsaTranslator *translator,
                                      int (*thread)(KernelSnapshotRestore *restore,
                                                    const KernelSnapshotThreadRecord *record, KernelTask **task),
                                      const KernelSnapshotRestoredThreads *threads, GuestIsaPolicy *isa,
                                      char *message, size_t capacity) {
-    LARGE_INTEGER size;
-    HANDLE section = GetFileSizeEx(file, &size) && size.QuadPart
-                         ? CreateFileMappingW(file, NULL, PAGE_READONLY, 0, 0, NULL) : NULL;
-    const void *data = section ? MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0) : NULL;
-    if (section) CloseHandle(section);
+    const void *data;
+    size_t size;
+    int opened = windows_snapshot_open_file(file, &data, &size);
     CloseHandle(file);
-    if (!data) return "cannot read the snapshot";
+    if (opened) return "cannot read the snapshot";
+    SnapshotSession session;
+    int grouped = snapshot_session_read(data, size, &session);
+    if (grouped < 0 || (grouped && (!windows_checkpoint || index >= session.members))) {
+        UnmapViewOfFile(data);
+        return "invalid session snapshot or unsupported snapshot format";
+    }
+    SnapshotReader member_image = grouped ? session.member[index].image : (SnapshotReader){.data = data, .size = size};
     GuestCpuModel host;
-    if (guest_cpu_host(process->process->machine, &host)) return "cannot read the host CPU's features";
+    if (guest_cpu_host(process->process->machine, &host)) {
+        UnmapViewOfFile(data);
+        return "cannot read the host CPU's features";
+    }
     WindowsImage *image = process->image;
     MmSpace space = windows_memory_space(&image->memory, &image->allocations);
     KernelSnapshotRestore restore = {
@@ -114,8 +443,20 @@ const char *windows_snapshot_restore(HANDLE file, const WindowsSnapshotProcess *
         .epolls = windows_events_registry(), .block = &kernel_block_hooks, .host_cpu = &host,
         .translator = translator, .host_kinds = windows_file_snapshot_kinds,
         .host_kind_count = sizeof(windows_file_snapshot_kinds) / sizeof(windows_file_snapshot_kinds[0]),
-        .remap = remap, .thread = thread};
-    int error = kernel_snapshot_restore(&restore, data, (size_t)size.QuadPart);
+        .remap = remap, .thread = thread, .session = grouped ? &session : NULL,
+        .share_file = grouped ? share_description : NULL,
+        .process_host = GetCurrentProcessId(),
+        .required_pid = grouped ? (int32_t)session.member[index].pid : 0};
+    if (grouped && index) {
+        KernelProcessTable *table = kernel_process_table(process->process);
+        // Restoring a pipe may start its readiness relay. That relay needs the new host PID.
+        if (!table || kernel_ptable_set_host(table, restore.required_pid, restore.process_host, 0)) {
+            UnmapViewOfFile(data);
+            return "cannot bind the session member to its worker";
+        }
+        table->self = restore.required_pid;
+    }
+    int error = kernel_snapshot_restore(&restore, member_image.data, member_image.size);
     if (!error && !threads->count)
         error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EINVAL, "the snapshot has no thread");
     if (!error) {
@@ -134,4 +475,12 @@ const char *windows_snapshot_restore(HANDLE file, const WindowsSnapshotProcess *
     const GuestRegion *stack = &image->memory.stack;
     windows_allocations_keep(&image->allocations, stack->start.value, stack->size);
     return adopt_program(process->proc, &process->program->exec);
+}
+
+const char *windows_snapshot_restore(HANDLE file, const WindowsSnapshotProcess *process, const char *remap,
+                                     const GuestIsaTranslator *translator,
+                                     int (*thread)(KernelSnapshotRestore *, const KernelSnapshotThreadRecord *, KernelTask **),
+                                     const KernelSnapshotRestoredThreads *threads, GuestIsaPolicy *isa,
+                                     char *message, size_t capacity) {
+    return windows_snapshot_restore_member(file, 0, process, remap, translator, thread, threads, isa, message, capacity);
 }

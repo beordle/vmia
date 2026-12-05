@@ -119,8 +119,89 @@ static void check_records(void) {
     free(stream.data);
 }
 
+static void check_session_directory(void) {
+    SnapshotMember member[2] = {{.pid = 1}, {.pid = 2}};
+    SnapshotBuffer pieces[2] = {0};
+    for (unsigned i = 0; i < 2; ++i) {
+        SnapshotWriter writer;
+        snapshot_writer_init(&writer, snapshot_collect, &pieces[i]);
+        snapshot_begin(&writer, SNAPSHOT_PROCESS, SNAPSHOT_REQUIRED);
+        snapshot_put_u32(&writer, member[i].pid);
+        snapshot_end(&writer);
+        if (!i) {
+            snapshot_begin(&writer, SNAPSHOT_TMPFS, SNAPSHOT_REQUIRED);
+            snapshot_put_string(&writer, "/dev/shm");
+            snapshot_end(&writer);
+        }
+        for (unsigned file = 0; file < 2; ++file) {
+            snapshot_begin(&writer, SNAPSHOT_FILE, SNAPSHOT_REQUIRED);
+            snapshot_put_u32(&writer, file);
+            snapshot_put_u64(&writer, file == 0 ? 42 : 0); // same description, then an independent one
+            snapshot_put_u32(&writer, KERNEL_SNAPSHOT_FILE_PATH);
+            snapshot_end(&writer);
+        }
+        snapshot_begin(&writer, SNAPSHOT_FILE, SNAPSHOT_REQUIRED);
+        snapshot_put_u32(&writer, 2);
+        snapshot_put_u64(&writer, 100 + i);
+        KernelSnapshotHostPipe end = {.pipe = 0x12345678, .write_end = i, .size = i ? 0 : 1, .held = "A"};
+        kernel_snapshot_put_host_pipe(&writer, &end);
+        snapshot_end(&writer);
+        CHECK_EQ(snapshot_writer_finish(&writer), 0);
+        snapshot_writer_release(&writer);
+        member[i].image = (SnapshotReader){.data = pieces[i].data, .size = pieces[i].size};
+    }
+    SnapshotBuffer output = {0};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, snapshot_collect, &output);
+    CHECK_EQ(snapshot_session_write(&writer, member, 2), 0);
+    snapshot_writer_release(&writer);
+    SnapshotSession session;
+    CHECK_EQ(snapshot_session_read(output.data, output.size, &session), 1);
+    CHECK_EQ(session.members, 2);
+    CHECK_EQ(session.objects, 7);
+    CHECK_EQ(session.object[0].type, SNAPSHOT_TMPFS);
+    CHECK_EQ(session.object[4].type, SNAPSHOT_OBJECT_PIPE);
+    SnapshotReader queued = session.object[4].record;
+    CHECK_EQ(snapshot_get_u32(&queued), 1);
+    CHECK_EQ(snapshot_get_u8(&queued), 'A');
+    for (unsigned i = 0; i < 2; ++i) {
+        SnapshotReader reader, record;
+        uint32_t type, flags;
+        CHECK_EQ(snapshot_reader_init(&reader, session.member[i].image.data, session.member[i].image.size), 0);
+        CHECK_EQ(snapshot_next(&reader, &type, &flags, &record), 1);
+        CHECK_EQ(type, SNAPSHOT_PROCESS);
+        if (!i) {
+            CHECK_EQ(snapshot_next(&reader, &type, &flags, &record), 1);
+            CHECK_EQ(type, SNAPSHOT_TMPFS_REFERENCE);
+            CHECK_EQ(snapshot_get_u32(&record), 1);
+        }
+        for (unsigned file = 0; file < 2; ++file) {
+            CHECK_EQ(snapshot_next(&reader, &type, &flags, &record), 1);
+            CHECK_EQ(type, SNAPSHOT_FILE_REFERENCE);
+            CHECK_EQ(snapshot_get_u32(&record), file);
+            CHECK_EQ(snapshot_get_u32(&record), file == 0 ? 2 : (i ? 6 : 3));
+        }
+        CHECK_EQ(snapshot_next(&reader, &type, &flags, &record), 1);
+        CHECK_EQ(type, SNAPSHOT_FILE_REFERENCE);
+        CHECK_EQ(snapshot_get_u32(&record), 2);
+        uint32_t end_id = snapshot_get_u32(&record);
+        CHECK_EQ(end_id, i ? 7 : 4);
+        SnapshotReader saved_end = session.object[end_id - 1].record;
+        CHECK_EQ(snapshot_get_u32(&saved_end), KERNEL_SNAPSHOT_FILE_HOST_PIPE);
+        KernelSnapshotHostPipe end;
+        CHECK_EQ(kernel_snapshot_get_host_pipe(&saved_end, 0, &end), 0);
+        CHECK((end.pipe & (UINT64_MAX >> 1)) == 5);
+        CHECK_EQ(end.size, 0);
+    }
+    CHECK(snapshot_session_read(output.data, output.size - 1, &session) < 0);
+    free(output.data);
+    free(pieces[0].data);
+    free(pieces[1].data);
+}
+
 int main(void) {
     check_records();
+    check_session_directory();
     Stream stream = write_stream(0);
     // The stream's own header, then the first section's, all little-endian.
     CHECK(stream.size > 32 && !memcmp(stream.data, "VMIASNAP", 8));
@@ -139,8 +220,10 @@ int main(void) {
         CHECK(result < 0);
     }
 
-    // A newer format, and bytes that are not a snapshot.
+    // Other format versions and bytes that are not a snapshot.
     stream.data[8] = SNAPSHOT_FORMAT + 1;
+    CHECK_EQ(read_stream(&stream, &known), -LINUX_ENOTSUP);
+    stream.data[8] = SNAPSHOT_FORMAT - 1;
     CHECK_EQ(read_stream(&stream, &known), -LINUX_ENOTSUP);
     stream.data[8] = SNAPSHOT_FORMAT;
     stream.data[0] = 'X';

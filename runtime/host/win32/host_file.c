@@ -85,10 +85,8 @@ static void bind_status(WindowsFile *file, Instance *instance, KernelObjectId id
     }
 }
 
-static int promote_status(WindowsFile *file) {
+static int promote_status_in(WindowsFile *file, Instance *instance) {
     if (atomic_load(&file->shared_status)) return 0;
-    KernelTask *task = kernel_current;
-    Instance *instance = task && task->process ? task->process->instance : NULL;
     KernelObjects *objects = instance ? instance->objects : NULL;
     if (!objects) return 0;
     KernelObjectId id;
@@ -96,6 +94,11 @@ static int promote_status(WindowsFile *file) {
     int error = kernel_description_status_create(objects, (uint32_t)flags_of(file), &id, &status);
     if (!error) bind_status(file, instance, id, status);
     return error;
+}
+
+static int promote_status(WindowsFile *file) {
+    KernelTask *task = kernel_current;
+    return promote_status_in(file, task && task->process ? task->process->instance : NULL);
 }
 
 static int file_fork_prepare(void *object, int32_t child, int undo) {
@@ -742,6 +745,19 @@ void windows_file_set_pipe(const GuestFdResource *resource, uint64_t pipe) {
     if (resource->ops == &windows_file_ops) ((WindowsFile *)resource->metadata)->pipe = pipe;
 }
 
+uint64_t windows_file_snapshot_key(const GuestFdResource *resource) {
+    if (resource->ops != &windows_file_ops) return 0;
+    WindowsFile *file = resource->metadata;
+    return (uint64_t)file->status_id.generation << 32 | file->status_id.index;
+}
+
+int windows_file_inherited_disk(const GuestFdResource *resource) {
+    if (resource->ops != &windows_file_ops) return 0;
+    WindowsFile *file = resource->metadata;
+    return !file->owner && file->type == FILE_TYPE_DISK && kernel_object_valid(file->status_id) &&
+           !(file->properties & (WINDOWS_FILE_STDIN | WINDOWS_FILE_STDIN << 1 | WINDOWS_FILE_STDIN << 2));
+}
+
 int windows_file_inherit(const GuestFdResource *resource, WindowsFileRecord *record) {
     if (resource->ops != &windows_file_ops) return 0;
     WindowsFile *file = resource->metadata;
@@ -761,6 +777,36 @@ int windows_file_adopt(const WindowsFileRecord *record, const KernelBlockHooks *
     if (!error && record->description)
         windows_file_locks_adopt(&((WindowsFile *)out->metadata)->locks, record->description);
     if (!error) windows_file_set_pipe(out, record->pipe);
+    return error;
+}
+
+int windows_file_snapshot_export(Instance *instance, const GuestFdResource *resource, WindowsFileRecord *record) {
+    if (resource->ops != &windows_file_ops) return 0;
+    WindowsFile *file = resource->metadata;
+    int error = promote_status_in(file, instance);
+    if (error) return error;
+    int result = windows_file_inherit(resource, record);
+    if (result > 0) record->status = file->status_id;
+    return result;
+}
+
+int windows_file_snapshot_import(Instance *instance, const WindowsFileRecord *record,
+                                 const KernelBlockHooks *block, GuestFdResource *out) {
+    int32_t pid = instance->objects->processes->self;
+    int error = kernel_object_hold(instance->objects, record->status, pid, 0);
+    if (error) {
+        CloseHandle((HANDLE)(uintptr_t)record->handle);
+    } else {
+        KernelDescriptionStatus *status = kernel_description_status(instance->objects, record->status);
+        if (!status) {
+            CloseHandle((HANDLE)(uintptr_t)record->handle);
+            (void)kernel_object_hold(instance->objects, record->status, pid, 1);
+            return -LINUX_ESTALE;
+        }
+        error = windows_file_adopt(record, block, out);
+        if (!error) bind_status(out->metadata, instance, record->status, status);
+        else (void)kernel_object_hold(instance->objects, record->status, pid, 1);
+    }
     return error;
 }
 

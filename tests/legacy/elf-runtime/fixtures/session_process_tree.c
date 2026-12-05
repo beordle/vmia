@@ -258,7 +258,15 @@ static void finish_worker(struct Worker *worker, pthread_t thread, unsigned main
     check_pthread(pthread_mutex_destroy(&worker->mutex), "destroy worker mutex");
 }
 
-static unsigned char read_host_input(void) {
+static unsigned char read_host_input(const char *release_file) {
+    if (release_file) {
+        const struct timespec pause = {.tv_nsec = 10 * 1000 * 1000};
+        while (access(release_file, F_OK) < 0) {
+            check(errno == ENOENT || errno == EINTR, "wait for host release file");
+            nanosleep(&pause, NULL);
+        }
+        return 'X';
+    }
     int flags = fcntl(STDIN_FILENO, F_GETFL);
     check(flags >= 0 && fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) == 0, "set control input nonblocking");
     for (;;) {
@@ -325,6 +333,14 @@ int main(int argc, char **argv) {
     send_byte(payload[1], 'M');
     check(close(payload[1]) == 0, "close seeded pipe writer");
 
+    const char *child_file = checkpoint == 1 ? getenv("VMIA_TEST_SESSION_CHILD_FILE") : NULL;
+    int shared_description = -1;
+    if (child_file) {
+        shared_description = memfd_create("vmia-session-description", MFD_CLOEXEC);
+        check(shared_description >= 0 && write(shared_description, "XY", 2) == 2 &&
+              lseek(shared_description, 0, SEEK_SET) == 0, "open shared tmpfs description");
+    }
+
     size_t page = (size_t)getpagesize();
     int backing = memfd_create("vmia-session-baseline", MFD_CLOEXEC);
     check(backing >= 0 && ftruncate(backing, (off_t)page) == 0, "create shared page backing");
@@ -367,6 +383,17 @@ int main(int argc, char **argv) {
         .checkpoint = checkpoint,
     };
     if (child == 0) {
+        int child_description = -1;
+        volatile unsigned char *child_page = NULL;
+        if (child_file) {
+            child_description = open(child_file, O_RDONLY);
+            check(child_description >= 0, "open child-only checkpoint file");
+            int child_backing = memfd_create("vmia-session-child", MFD_CLOEXEC);
+            check(child_backing >= 0 && ftruncate(child_backing, (off_t)page) == 0, "create child-only backing");
+            child_page = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, child_backing, 0);
+            check(child_page != MAP_FAILED && close(child_backing) == 0, "map child-only backing");
+            *child_page = 0x6a;
+        }
         unsigned char *replacement = NULL;
         if (checkpoint == CHECKPOINT_PAGER) {
             void *mapping = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -385,6 +412,9 @@ int main(int argc, char **argv) {
         expect_byte(to_child[0], 'G', "child waits for start");
         check_identity(main_pid, main_tid, main_parent, main_cookie);
         check(fcntl(alias, F_GETFD) == FD_CLOEXEC, "child keeps FD slot flags");
+        if (child_description >= 0) expect_byte(child_description, 'F', "child-only file resumes at its offset");
+        if (child_page) check(*child_page == 0x6a, "child-only unnamed mapping survives the restore");
+        if (shared_description >= 0) expect_byte(shared_description, 'X', "child advances shared tmpfs offset");
         if (worker.cold_counter) {
             check(mmap(replacement, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
                        -1, 0) == replacement, "replace a cold checkpoint page");
@@ -420,7 +450,8 @@ int main(int argc, char **argv) {
         if (checkpoint == CHECKPOINT_PAGER)
             printf("session cold pages %" PRIxPTR " %" PRIxPTR "\n", shared->child_heap, shared->child_heap + page);
         check(fflush(stdout) == 0, "publish checkpoint identities");
-        unsigned char request = read_host_input();
+        const char *release_file = checkpoint == 1 ? getenv("VMIA_TEST_SESSION_RELEASE_FILE") : NULL;
+        unsigned char request = read_host_input(release_file);
         if (heap.base) {
             check(request >= 'a' && request <= 'z', "receive benchmark request");
             shared->request = request;
@@ -442,6 +473,7 @@ int main(int argc, char **argv) {
     }
     send_byte(to_child[1], 'G');
     expect_byte(to_parent[0], 'B', "parent waits for child worker");
+    if (shared_description >= 0) expect_byte(shared_description, 'Y', "parent sees the tmpfs offset advance");
     if (checkpoint == 4) check(shared->timed_out == 1, "parent observes restored futex timeout");
     check(lseek(sequence, 0, SEEK_CUR) == 2, "parent observes child advance the open file position");
     char reread;
@@ -452,7 +484,7 @@ int main(int argc, char **argv) {
         uint64_t sum = query_heap(heap, shared->request) + shared->child_sum;
         printf("session reply %c %" PRIu64 "\n", shared->request, sum);
         check(fflush(stdout) == 0, "send first interactive response");
-        check(read_host_input() == 'Z', "wait for the host to sample page residency");
+        check(read_host_input(NULL) == 'Z', "wait for the host to sample page residency");
         volatile unsigned char *untouched = heap.base + (heap.pages - 1) * heap.page + sizeof(uint64_t);
         check(pread(alias, (void *)untouched, 1, 0) == 1 && *untouched == 'A',
               "native I/O can fill a cold restored guest page");

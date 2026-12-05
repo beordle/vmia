@@ -5,6 +5,7 @@
 #include "signals.h"
 #include "worker_options.h"
 #include "socket_handoff.h"
+#include "snapshot.h"
 #include "core/instance/broker.h"
 #include "../../core/errno_map.h"
 
@@ -36,6 +37,7 @@ static struct {
     HANDLE port;                       // the job's completion port: members started and ended
     HANDLE section;                    // the instance's shared memory (KernelInstanceShared)
     KernelLocalInstance instance;      // over it: where deaths are reported
+    int serving;
     wchar_t pipe[PIPE_NAME_CHARS];
     char name[PIPE_NAME_CHARS];        // the pipe's, in UTF-8
     SECURITY_ATTRIBUTES security;      // the pipe's
@@ -465,7 +467,7 @@ DWORD windows_broker_open_with_serial(PSID sandbox, const WindowsSerialConfig *s
         return GetLastError();
     SECURITY_ATTRIBUTES inherit = {sizeof(inherit), NULL, TRUE};
     broker.section = CreateFileMappingW(INVALID_HANDLE_VALUE, &inherit, PAGE_READWRITE, 0,
-                                        sizeof(KernelInstanceShared), NULL);
+                                        sizeof(WindowsSharedInstance), NULL);
     if (!broker.section) return GetLastError();
     KernelInstanceShared *shared = MapViewOfFile(broker.section, FILE_MAP_WRITE, 0, 0, sizeof(KernelInstanceShared));
     if (!shared) return GetLastError();
@@ -492,6 +494,7 @@ DWORD windows_broker_open_with_serial(PSID sandbox, const WindowsSerialConfig *s
 DWORD windows_broker_open(PSID sandbox) { return windows_broker_open_with_serial(sandbox, NULL); }
 
 HANDLE windows_broker_section(void) { return broker.section; }
+void windows_broker_drop_lease(int64_t id) { if (id) (void)release_own(NULL, id); }
 const char *windows_broker_name(void) { return broker.name; }
 DWORD windows_broker_start_audio(int stats) { return windows_audio_start(&broker.instance.instance, stats); }
 
@@ -536,6 +539,7 @@ static void start_realtime_monitor(void) {
 
 DWORD windows_broker_admit(HANDLE process) {
     if (!AssignProcessToJobObject(broker.job, process)) return GetLastError();
+    if (broker.serving) return ERROR_SUCCESS;
     LPTHREAD_START_ROUTINE serve[] = {watch_job, listen_pipe};
     for (size_t index = 0; index < sizeof(serve) / sizeof(*serve); ++index) {
         HANDLE thread = CreateThread(NULL, 64 * 1024, serve[index], NULL, 0, NULL);
@@ -543,6 +547,7 @@ DWORD windows_broker_admit(HANDLE process) {
         CloseHandle(thread);
     }
     start_realtime_monitor();
+    broker.serving = 1;
     return ERROR_SUCCESS;
 }
 

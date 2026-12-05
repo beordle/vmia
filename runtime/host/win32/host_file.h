@@ -59,6 +59,8 @@ int windows_files_install_standard(GuestFdTable *files, const KernelBlockHooks *
 // The host pipe (host/win32/host_pipe.h) a file is an end of: a key both ends share, unique among
 // the pipes of the instance's processes, which a snapshot records to pair them.
 void windows_file_set_pipe(const GuestFdResource *resource, uint64_t pipe);
+uint64_t windows_file_snapshot_key(const GuestFdResource *resource);
+int windows_file_inherited_disk(const GuestFdResource *resource);
 
 // ---- Snapshots (core/snapshot/snapshot.h) ------------------------------------------------------------------
 //
@@ -89,6 +91,9 @@ int windows_file_inherit(const GuestFdResource *resource, WindowsFileRecord *rec
 
 // In the child: the open file for a record (its handle is valid there). 0 or a negative Linux errno.
 int windows_file_adopt(const WindowsFileRecord *record, const KernelBlockHooks *block, GuestFdResource *out);
+int windows_file_snapshot_export(struct Instance *instance, const GuestFdResource *resource, WindowsFileRecord *record);
+int windows_file_snapshot_import(struct Instance *instance, const WindowsFileRecord *record,
+                                 const KernelBlockHooks *block, GuestFdResource *out);
 
 // The two together, as what a fork snapshot's or exec record's descriptors (core/task/exec_record.h)
 // need of Windows files: the handle the child inherits, and the rest of the record.
