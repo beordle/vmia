@@ -67,6 +67,7 @@ core/net/identity.c
 core/net/loopback.c
 core/net/unix.c
 core/net/unix_socket.c
+core/net/sockopt.c
 core/fd/fd_table.c
 core/fd/description.c
 core/fd/file_lock.c

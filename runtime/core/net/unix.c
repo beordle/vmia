@@ -972,7 +972,7 @@ int kernel_unix_set_option(KernelUnix *view, uint32_t ref, unsigned option, int6
     int error = self ? 0 : -LINUX_EBADF;
     if (self) {
         int buffer = option == KERNEL_UNIX_OPTION_SNDBUF || option == KERNEL_UNIX_OPTION_RCVBUF;
-        if (value < 0) value = 0;
+        if (buffer && value < 0) value = 0; // a timeout's KERNEL_SOCKOPT_NO_WAIT is negative
         if (buffer && value > UNIX_BUFFER_MAX) value = UNIX_BUFFER_MAX; // net.core.wmem_max and rmem_max
         switch (option) {
         case KERNEL_UNIX_OPTION_SNDBUF:

@@ -135,7 +135,7 @@
 | 调度和内存 | `mlock`、`munlock`、`mlockall`、`munlockall`、`modify_ldt`、`set_thread_area`、`get_thread_area` | `sched_rr_get_interval`、`sched_setattr`、`sched_getattr`、`mlock2`、`mbind`、`set_mempolicy`、`get_mempolicy`、`migrate_pages`、`move_pages`、`remap_file_pages`、`pkey_*`、`mseal`、`map_shadow_stack` |
 | 线程和进程 | `set_robust_list`、`get_robust_list`、`capget`、`capset` | `execveat`、`pidfd_open`、`pidfd_send_signal`、`pidfd_getfd`、`process_vm_readv`、`process_vm_writev`、`kcmp`、`unshare`、`setns`、`futex_waitv`、`futex_wait`、`futex_wake`、`futex_requeue`、`restart_syscall`、`ptrace`、`seccomp`、`setfsuid`、`setfsgid`、`personality`；aarch64 另缺 `setregid` |
 | 文件 | — | `sendfile`、`vmsplice`、`copy_file_range`、`close_range`、`sync`、`syncfs`、`sync_file_range`、`readahead`、`fadvise64`、`name_to_handle_at`、`open_by_handle_at`、`fanotify_*`、`*xattrat`、`cachestat` |
-| I/O 和事件 | — | `epoll_pwait2`、`recvmmsg`、`sendmmsg`、`io_setup` 一族、`io_uring_*` |
+| I/O 和事件 | — | `epoll_pwait2`、`io_setup` 一族、`io_uring_*`（`recvmmsg`、`sendmmsg` 已在 core 实现，逐条走 recvmsg/sendmsg） |
 | IPC | SysV 的 `shm*`、`sem*`、`msg*` | `mq_*` |
 | 挂载、模块和系统管理 | `ustat`、`sysfs`、`_sysctl`、`iopl`、`ioperm` 和已废弃的号码 | `mount`、`umount2`、`pivot_root`、`open_tree`、`move_mount`、`fs*`、`mount_setattr`、`statmount`、`listmount`、`swapon`、`swapoff`、`reboot`、`sethostname`、`setdomainname`、`syslog`、`acct`、`quotactl`、`*_module`、`kexec_*`、`bpf`、`perf_event_open`、`userfaultfd`、`landlock_*`、`lsm_*`、`keyctl` 一族 |
 
@@ -259,9 +259,28 @@ Guest sockets are host sockets. Those on the guest's own addresses (loopback, th
 | Windows `TIME_WAIT` holds a guest TCP port | the liveness probe (`host_name_free`) cannot bind past `TIME_WAIT` without `SO_REUSEADDR`, which Windows treats differently | probe with `SO_EXCLUSIVEADDRUSE`, or record closes |
 | A socket that leaves the loopback network | a TCP socket bound to a guest address and then connected outside takes a new host socket: options set before are lost, its local port is the host's | replay the options |
 | Published ports on Windows and macOS | only the Linux worker reads `ELFRUN_PUBLISH` | a launcher option |
+| A connection whose client closed before `accept` | the listener admits a connection by looking its host peer up in the loopback table (`loopback_admit`); a connected TCP socket's name leaves the table as it closes (`loopback_release`), so a client that connects and closes before the listener's `accept` runs is taken for a host process: the connection is dropped and `accept` goes on waiting. LTP `accept02` hangs about one run in three | keep a closed connection's name until its listener has accepted it or closed |
 | `/proc/net/tcp` lists listeners only | connections are not in the table | record connections in the table |
 | `sethostname` and a per-instance identity | the identity is a build-time constant | an identity per instance, set by the launcher |
 | IPv6 on eth0, and the gateway over IPv6 | eth0 has no IPv6 address; an outside IPv6 socket reports `::` as its address | give eth0 an IPv6 address |
+
+### Socket options
+
+What an internet socket's options read back, their defaults, ranges and errors are Linux's, on every host (`core/net/sockopt.c`, kept per socket in `core/socket.c`; an accepted connection takes its listener's). `SO_RCVTIMEO` and `SO_SNDTIMEO` act in core's own waits (send, receive, `accept`, `connect`, and the `AF_UNIX` sockets of `core/net/unix_socket.c`). The others are handed to the host socket in one place (`host_apply` in `core/socket.c`); where the host has no such option, or refuses the value, the value is kept and reads back but does not act:
+
+| Option | Linux host | Windows | macOS |
+| --- | --- | --- | --- |
+| `SO_LINGER` | `SO_LINGER` | `SO_LINGER`, seconds cut to 65535 | `SO_LINGER_SEC` |
+| `SO_RCVLOWAT` | yes | kept only | yes |
+| `SO_PRIORITY` | yes | kept only | kept only |
+| `TCP_CORK` | yes | kept only | `TCP_NOPUSH` |
+| `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT` | yes | yes | `TCP_KEEPALIVE` for the idle time |
+| `TCP_SYNCNT`, `TCP_LINGER2`, `TCP_QUICKACK` | yes | kept only | kept only |
+| `TCP_USER_TIMEOUT` | yes | `TCP_MAXRT`, whole seconds; 0 leaves the host's as it was | `TCP_RXT_CONNDROPTIME`, the same |
+| `IP_TOS`, `IP_TTL`, `IP_MULTICAST_*`, `IP_ADD_MEMBERSHIP`, `IP_DROP_MEMBERSHIP`, `IPV6_TCLASS` | yes | yes | yes |
+| `TCP_INFO` | the host's | made up: the state (only `ESTABLISHED`, `SYN_SENT`, `LISTEN`, `CLOSE`), the host's segment size, Linux's initial window of 10; the rest 0 | the same as Windows |
+
+Also: an interface of the guest's other than `lo` (`IP_MULTICAST_IF`, a membership's) is the host's default interface (`INADDR_ANY`), `lo` the host's loopback; a membership the host refuses fails with its error. The timeouts read back to the microsecond where Linux rounds to its clock tick. Options set on a socket whose host socket is replaced (`renew_handle`, above) are not replayed.
 
 ## AF_UNIX (14-unix-sockets.md)
 
@@ -416,4 +435,4 @@ go、sqlite、redis 在 wine 下另跑一遍（rootfs 打成 pack，改动写进
 | Go 的异步抢占（SIGURG）后运行时状态损坏 | go.stress、go.build、go.test-sync、go.test-nethttp（go.test-time 时过时不过） | `SIGSEGV ... runtime.(*unwinder).next`（`addr=0x118`，在 GC 的 `scanstack` 里）、`fatal error: G waiting list is corrupted`、`fatal error: fault`，时有时无；`GODEBUG=asyncpreemptoff=1` 时 go.stress 三次全过，默认三次失败两次；绑到一个 CPU（`taskset -c 0 wine ...`）不改善，四次全失败。与上文已修的多 CPU 竞争（直接跳转的链接、写监视）不是一回事：链接的撕裂要两个 CPU 同时取指和改写，Go 没有可写的代码也就没有写监视；修了那两个之后的 Windows worker 仍待复查 | Go 把信号上下文里的 PC 压到 goroutine 栈上、改 PC 为 `asyncPreempt`；kick（`worker/win32_x86_64.c` 的 `kick_thread`：SuspendThread、`x86_shadow_steer` 到安全点）之后交给处理函数的上下文，Go 由它恢复或回溯时走进了不该走的帧。需要在 Windows worker 上对照 Linux worker 的安全点取上下文的方式查：处理函数看到的 RIP/RSP 是否就是被打断的那条 guest 指令的。单独立项 |
 | ~~Windows `fork` 的描述符不共享 tmpfs 偏移~~ | sqlite.wal（`reads.N` 在 `/tmp`） | 子进程的写从偏移 0 开始，互相覆盖：读者的输出只剩 80 行（Linux 2000 行）；RESULT 不受影响，矩阵判为通过 | 已修（描述记录，见上文"tmpfs：Windows `fork` 的描述符不共享偏移"）；应用矩阵没有在 wine 下复跑 |
 | Windows `fork` 不继承 socket | go.test-osexec 的 `TestExtraFilesRace`（`ExtraFiles` 传监听 socket） | 子进程的 fd 3 是 `EBADF` | 见上文"Windows `fork` 的限制" |
-| `SO_DOMAIN`、`SO_ACCEPTCONN` | 尚未遇到（两个 worker 都是 `ENOPROTOOPT`） | — | 小问题 |
+| ~~`SO_DOMAIN`、`SO_ACCEPTCONN`~~ | ~~尚未遇到（两个 worker 都是 `ENOPROTOOPT`）~~ | — | 已消除：internet socket 由 `core/net/sockopt.c` 回答，`AF_UNIX` 由 `core/net/unix_socket.c` |
