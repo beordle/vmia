@@ -94,6 +94,14 @@ uint32_t guest_socket_wait_events(GuestFdResource resource, uint32_t requested, 
 // Host queue facts for FIONREAD and readiness. A negative count is a guest errno. A host
 // whose poll already reports a read half-close with queued data can leave the FIN probe empty.
 int64_t host_socket_stream_queued(uintptr_t native);
+// Payload bytes in the first native datagram, or zero if the queue is empty.
+int64_t host_socket_datagram_queued(uintptr_t native);
+// Native UDP local address, including the wildcard and port zero before binding.
+int host_socket_udp_local(uintptr_t native, int family, void *address, uint32_t capacity);
+// Wait for native socket readiness, a core notification, an interrupt, or the deadline.
+struct KernelThreadBlocker;
+void host_socket_wait(GuestFdResource resource, uint32_t events, struct KernelThreadBlocker *blocker,
+                      int64_t deadline);
 int host_socket_stream_fin(uintptr_t native);
 // A peer FIN can still be observed even when the receive queue contains data.
 int host_socket_stream_received_fin(uintptr_t native);
@@ -106,6 +114,10 @@ int host_socket_stream_end(uintptr_t native);
 // Darwin poll can report only hangup when the socket also has a pending error.
 int host_socket_stream_hangup_error(uintptr_t native);
 int host_socket_stream_close_wait(uintptr_t native);
+// Darwin can signal a UDP error with read interest. Readiness with no datagrams can
+// be cleared from the sample. Taking the native error requires the description lock.
+int host_socket_udp_poll(uintptr_t native, uint32_t *ready, int take_error);
+int host_socket_udp_has_input(uintptr_t native);
 #endif
 int host_socket_set_linger(uintptr_t native, KernelSocketLinger linger);
 // A provider that cannot report arrival timestamps for this transport returns -ENOPROTOOPT.
@@ -114,6 +126,8 @@ int host_socket_set_receive_timestamp(uintptr_t native, int enabled, int datagra
 // The caller initializes nsec to -1 to distinguish a read with no timestamp.
 int64_t host_socket_receive(uintptr_t native, void *buffer, size_t size, int flags,
                             void *peer, uint32_t *peer_size, KernelTimespec *timestamp);
+int64_t host_socket_send_packet(uintptr_t native, const void *buffer, size_t size, int flags,
+                                const void *peer, uint32_t peer_size);
 void host_socket_close(uintptr_t native);
 int64_t guest_socket_rw(const GuestSockets *sockets, GuestFdResource resource, GuestAddress address,
                         size_t size, int writing);
