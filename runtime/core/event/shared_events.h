@@ -10,8 +10,9 @@ enum { KERNEL_EVENT_COUNTER = 1, KERNEL_EVENT_TIMER, KERNEL_EVENT_EPOLL };
 enum { KERNEL_EPOLL_EVENT, KERNEL_EPOLL_HOST, KERNEL_EPOLL_FIFO, KERNEL_EPOLL_UNIX };
 
 typedef struct {
-    int clockid;
-    int armed;
+    int creation_clockid;
+    uint8_t armed;
+    uint8_t deadline_clockid; // Relative realtime timers use monotonic deadlines.
     int64_t expiry_ns;
     int64_t interval_ns;
 } KernelSharedTimer;
