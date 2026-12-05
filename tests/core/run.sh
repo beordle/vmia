@@ -33,7 +33,7 @@ set -- -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -UNDEBUG ${CFLAGS:-} 
 . "$runtime/tools/objects.sh"
 objects_init "$runtime"
 # Every file of core/ and abi/, on purpose not a target's: all of them must build.
-sources="$(ls "$runtime"/core/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c "$runtime"/abi/*.c "$runtime"/abi/*/*.c) $(runtime_sources "$runtime" host-linux)"
+sources="$(ls "$runtime"/core/*.c "$runtime"/core/fd/*.c "$runtime"/core/event/*.c "$runtime"/core/instance/*.c "$runtime"/core/fs/*.c "$runtime"/core/fs/fuse/*.c "$runtime"/core/net/*.c "$runtime"/abi/*.c "$runtime"/abi/*/*.c) $(runtime_sources "$runtime" host-linux)"
 # shellcheck disable=SC2086 # one path per word; paths contain no spaces
 if ! objects=$(objects_compile "$out/obj" "$cc" "$@" -- $sources); then
     # shellcheck disable=SC2086

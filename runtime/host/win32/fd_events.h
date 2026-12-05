@@ -3,7 +3,7 @@
 
 #include "worker.h"
 #include "../../core/guest.h"
-#include "../../core/waiter.h"
+#include "../../core/event/waiter.h"
 
 extern const GuestFdEventOps windows_fd_events;
 // Sets up epoll, poll and select over `files`; their waits sleep through `hooks` (the x64

@@ -13,9 +13,9 @@
 // GUEST_FILE_DIRECTORY, GUEST_FILE_STREAM, GUEST_FILE_PTY_MASTER, GUEST_FILE_PTY_SLAVE), for the
 // worker's polling, mapping and descriptor passing.
 
-#include "../../core/fd_table.h"
-#include "../../core/fs.h"
-#include "../../core/waiter.h"
+#include "../../core/fd/fd_table.h"
+#include "../../core/fd/files.h"
+#include "../../core/event/waiter.h"
 
 typedef struct {
     GuestFdTable *table;          // where TIOCGPTPEER puts the terminal it opens

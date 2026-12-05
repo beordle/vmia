@@ -10,14 +10,14 @@
 // that a reused slot does not answer to, and every other record by its index plus one (0 is
 // none). One lock word guards it all (kernel_ptable_lock_word), held while records change and
 // while bytes move between a queue and the caller's memory, never across a sleep or a host call;
-// waking the waiters of a change (core/wake.h) comes after it is released.
+// waking the waiters of a change (core/event/wake.h) comes after it is released.
 //
 // Every operation returns 0, a count, or a negative Linux errno. -EAGAIN asks the caller to wait
 // (or to fail, when it does not block) for the wake point the operation names.
 
-#include "../instance_limits.h"
-#include "../process_table.h"
-#include "../wake.h"
+#include "../instance/instance_limits.h"
+#include "../instance/process_table.h"
+#include "../event/wake.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -60,15 +60,17 @@ typedef struct {
     char bytes[KERNEL_UNIX_PATH + 1];
 } KernelUnixName;
 
-// A file in flight.
-enum { KERNEL_UNIX_RIGHT_ENDPOINT = 1, KERNEL_UNIX_RIGHT_HANDLE = 2 };
+// A file in flight: an AF_UNIX socket of the instance, a host file the broker holds, or an open
+// file description of the instance (core/fd/description.h), whose record the right pins.
+enum { KERNEL_UNIX_RIGHT_ENDPOINT = 1, KERNEL_UNIX_RIGHT_HANDLE = 2, KERNEL_UNIX_RIGHT_DESCRIPTION = 3 };
 typedef struct {
     uint8_t kind;
     uint8_t reserved[3];
     uint32_t open_flags; // the open file's status flags (O_ACCMODE, O_APPEND, O_NONBLOCK)
     uint32_t endpoint;   // ENDPOINT: the socket
     uint32_t reserved2;
-    int64_t hold;        // HANDLE: the broker's hold (core/broker.h)
+    int64_t hold;        // HANDLE: the broker's hold (core/instance/broker.h)
+    KernelObjectId description; // DESCRIPTION: its record (kernel_object_pin)
 } KernelUnixRight;
 
 // ---- The shared records -----------------------------------------------------------------------
@@ -88,7 +90,7 @@ typedef struct {
     KernelUnixCredentials peer_credentials; // SO_PEERCRED
     KernelUnixCredentials credentials;      // its own, captured at socketpair, listen and connect
     uint32_t sndbuf, rcvbuf;
-    int64_t rcvtimeo, sndtimeo; // SO_RCVTIMEO, SO_SNDTIMEO in ns; 0: none
+    int64_t rcvtimeo, sndtimeo; // SO_RCVTIMEO, SO_SNDTIMEO as net/sockopt.h keeps them
     uint32_t sent;     // bytes charged to it for its messages still queued somewhere
     uint32_t charged;  // how many of those messages
     uint32_t head, tail; // its receive queue (message index + 1)
@@ -166,9 +168,10 @@ typedef struct KernelUnix {
     KernelUnixData *data;
     KernelProcessTable *table; // who holds the lock (its `self`), and who is alive
     KernelWake *wake;
-    // Lets go of a broker hold whose right is dropped (a queue emptied unread, a dead process's
-    // sockets); NULL where no host file travels.
-    int (*release_hold)(void *context, int64_t hold);
+    // Lets go of what a right that is not a socket keeps, as it is dropped (a queue emptied
+    // unread, a dead process's sockets): a HANDLE's broker hold, a DESCRIPTION's pin. NULL where
+    // no such file travels.
+    int (*release_hold)(void *context, const KernelUnixRight *right);
     void *context;
     // The guest's side's process-local state (core/net/unix_socket.c): one entry for each
     // endpoint this process has open files of, under its own lock.
@@ -182,7 +185,7 @@ typedef struct {
     size_t length;
 } KernelUnixIovec;
 
-// Formats zeroed memory (zeroed is already empty but for its magic; core/instance.h, "Zeroed is
+// Formats zeroed memory (zeroed is already empty but for its magic; core/instance/instance.h, "Zeroed is
 // empty"), and checks another's.
 void kernel_unix_format(KernelUnixArea *area);
 int kernel_unix_check(const KernelUnixArea *area);

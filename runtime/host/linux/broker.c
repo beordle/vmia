@@ -3,7 +3,7 @@
 #include "broker.h"
 #include "host_process.h"
 #include "syscall_filter.h"
-#include "../../core/broker.h"
+#include "../../core/instance/broker.h"
 #include "../../core/errno_map.h"
 #include "../posix/ipc.h"
 

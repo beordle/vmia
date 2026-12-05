@@ -1,10 +1,10 @@
-// Signal-driven I/O (core/fasync.h): what fcntl's owner and signal commands and O_ASYNC keep with
+// Signal-driven I/O (core/fd/fasync.h): what fcntl's owner and signal commands and O_ASYNC keep with
 // an open file description, shared by its duplicates, and what the host is asked to watch. The
 // signals themselves go through the process table: smoke.c's async-* checks send them.
 
 #include "check.h"
 #include "errno_map.h"
-#include "fasync.h"
+#include "fd/fasync.h"
 
 #include <string.h>
 

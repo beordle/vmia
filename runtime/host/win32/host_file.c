@@ -7,7 +7,7 @@
 #include "threads.h"
 #include "../../core/errno_map.h"
 #include "../../core/exec_record.h"
-#include "../../core/fd_events.h"
+#include "../../core/fd/fd_events.h"
 #include "../../core/fs/kernfs.h"
 #include "../../core/fs/listing.h"
 #include "../../core/snapshot.h"
@@ -37,7 +37,10 @@ typedef struct {
     HANDLE handle;
     const void *owner;
     const KernelBlockHooks *block;
-    volatile LONG flags; // the open flags, KOPEN_*
+    // The open flags, KOPEN_*: `flags`, or the record of its open file description once another
+    // process holds it too (core/fd/description.h), where `flags_at` points then.
+    volatile LONG flags;
+    volatile LONG *volatile flags_at;
     unsigned properties; // WINDOWS_FILE_*
     DWORD type;          // FILE_TYPE_DISK, FILE_TYPE_PIPE or FILE_TYPE_CHAR
     // A directory's listing (core/fs/listing.h), whose source reads the host a batch at a time.
@@ -57,7 +60,7 @@ typedef struct {
     uint64_t pipe;          // the host pipe it is an end of (windows_file_set_pipe), or 0
 } WindowsFile;
 
-static int flags_of(WindowsFile *file) { return InterlockedCompareExchange(&file->flags, 0, 0); }
+static int flags_of(WindowsFile *file) { return InterlockedCompareExchange(file->flags_at, 0, 0); }
 
 static int readable(int flags) { return !(flags & KOPEN_PATH) && (flags & KOPEN_ACCMODE) != KOPEN_WRONLY; }
 static int writable(int flags) { return !(flags & KOPEN_PATH) && (flags & KOPEN_ACCMODE) != KOPEN_RDONLY; }
@@ -409,7 +412,7 @@ static int file_set_flags(void *object, unsigned open_flags) {
     int before = flags_of(file);
     int after = (before & ~CHANGEABLE) | (int)(open_flags & CHANGEABLE);
     int error = set_wait_mode(file, before, after);
-    if (!error) InterlockedExchange(&file->flags, after);
+    if (!error) InterlockedExchange(file->flags_at, after);
     return error;
 }
 
@@ -519,8 +522,21 @@ const KernelSnapshotFileKind windows_file_snapshot_kinds[2] = {
     {KERNEL_SNAPSHOT_FILE_HOST_PIPE, KERNEL_SNAPSHOT_HOST_PIPE_VERSION, windows_pipe_snapshot_restore, NULL},
 };
 
+// (KernelFileOps.share) Its status flags move to the record; its offset is the host's, which every
+// process's handle of the file shares already.
+static int file_share(void *object, KernelFileState *state, int adopt, struct KernelObjectKey *underlying) {
+    (void)underlying;
+    WindowsFile *file = object;
+    volatile LONG *at = (volatile LONG *)&state->flags;
+    if (!adopt) InterlockedExchange(at, flags_of(file));
+    file->flags_at = at;
+    return 0;
+}
+
 const KernelFileOps windows_file_ops = {
+    .concurrent = 1,
     .scope = KSCOPE_DESCRIPTION,
+    .share = file_share,
     .snapshot = file_snapshot,
     .read = file_read,
     .write = file_write,
@@ -564,6 +580,7 @@ int windows_file_open(void *handle, uint64_t kflags, unsigned properties, const 
     int flags = (int)(kflags & kept) | (directory ? KOPEN_DIRECTORY : 0);
     *file = (WindowsFile){.handle = handle, .owner = owner, .block = block, .flags = flags,
                           .properties = properties, .type = type, .restart = 1};
+    file->flags_at = &file->flags;
     int error = set_wait_mode(file, flags & ~KOPEN_NONBLOCK, flags);
     if (error) {
         file_close(file);

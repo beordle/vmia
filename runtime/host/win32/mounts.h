@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_WINDOWS_MOUNTS_H
 #define ELF_RUNTIME_WINDOWS_MOUNTS_H
 
-// What a Windows worker mounts on core's mount table (core/fs.h), whatever its guest
+// What a Windows worker mounts on core's mount table (core/fd/files.h), whatever its guest
 // architecture: the read-only rootfs pack at "/" (core/fs/imagefs.h), or with rootfs_writable an
 // overlay of a tmpfs on the pack (core/fs/overlayfs.h), or with rootfs_upper an overlay of that
 // host directory on the pack, which keeps the changes and can be snapshotted as the Linux worker's
@@ -19,7 +19,7 @@
 #include "dir_fs.h"
 #include "fork.h"
 #include "worker.h"
-#include "../../core/fs.h"
+#include "../../core/fd/files.h"
 #include "../../core/fs/filemount.h"
 #include "../../core/fs/imagefs.h"
 #include "../../core/fs/indexfs.h"

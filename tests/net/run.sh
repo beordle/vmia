@@ -81,7 +81,7 @@ check() {
 # net NAME SETTING ARG...: the guest program, run with ARG, must print PASSED.
 net() { net_name=$1 net_setting=$2; shift 2; check "$net_name" PASSED 0 "$net_setting" "$out/net" "$@"; }
 
-for test in tcp nonblock refused udp environment; do net "$test" "$proxy" "$test"; done
+for test in tcp nonblock refused udp environment options; do net "$test" "$proxy" "$test"; done
 # IPv6 destinations, where the host has IPv6.
 if python3 -c 'import socket; socket.socket(socket.AF_INET6).bind(("::1", 0))' 2>/dev/null; then
     net tcp6 "$proxy" tcp6

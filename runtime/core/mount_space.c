@@ -2,8 +2,10 @@
 
 #include "mount_space.h"
 #include "errno_map.h"
+#include "event/kernel_lock.h"
+#include "task.h"
 #include "fs/fuse/fusefs.h"
-#include "instance.h"
+#include "instance/instance.h"
 
 #include <stdatomic.h>
 #include <string.h>
@@ -107,6 +109,7 @@ int kernel_mount_space_any(struct Instance *instance, KernelMountRecord *out) {
 static void remove_entry(KernelFiles *files, unsigned index) {
     KernelMount *gone = &files->mounts[index];
     if (gone->type && gone->type->detach) gone->type->detach(gone->fs);
+    files->exclusive_mounts -= !gone->ops->concurrent;
     memmove(gone, gone + 1, (files->mount_count - index - 1) * sizeof(KernelMount));
     --files->mount_count;
     for (unsigned i = 0; i < files->mount_count; ++i) {
@@ -134,10 +137,21 @@ static int attached(const KernelFiles *files, uint32_t id) {
     return 0;
 }
 
+int kernel_files_concurrent(const KernelFiles *files, struct Instance *instance) {
+    if (instance && instance->mounts && instance->processes &&
+        atomic_load_explicit(&instance->mounts->generation, memory_order_acquire) != files->space_seen)
+        return 0;
+    return !files->exclusive_mounts;
+}
+
 void kernel_files_sync(KernelFiles *files, struct Instance *instance) {
     if (!instance || !instance->mounts || !instance->processes) return;
     KernelMountSpace *space = instance->mounts;
     if (atomic_load_explicit(&space->generation, memory_order_acquire) == files->space_seen) return;
+    // A call that holds the table only for reading (KSYS_LOCK_PATH) resolves in it as it is: the
+    // dispatcher let it run so only when the table was up to date as it began (kernel_files_concurrent),
+    // so it ends as if before the change.
+    if (kernel_lock_files_shared(kernel_current)) return;
     KernelMountRecord records[KERNEL_RUNTIME_MOUNTS];
     lock(instance);
     memcpy(records, space->records, sizeof(records));

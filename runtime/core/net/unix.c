@@ -2,7 +2,7 @@
 
 #include "unix.h"
 #include "../errno_map.h"
-#include "../fd_events.h"
+#include "../fd/fd_events.h"
 #include "../guest.h"
 #include "../sys_cred.h"
 #include "../task.h"
@@ -66,19 +66,19 @@ static void end(Op *op) {
     KernelUnixArea *area = op->area;
     kernel_ptable_unlock_word(&area->lock);
     for (;;) {
-        int64_t hold = -1;
+        KernelUnixRight right = {0};
         kernel_ptable_lock_word(op->view->table, &area->lock);
         uint32_t index = area->release;
         if (index) {
             KernelUnixRightRecord *record = &area->rights[index - 1];
             area->release = record->next;
-            hold = record->right.hold;
+            right = record->right;
             record->next = area->free_right;
             area->free_right = index;
         }
         kernel_ptable_unlock_word(&area->lock);
         if (!index) break;
-        if (op->view->release_hold) op->view->release_hold(op->view->context, hold);
+        if (op->view->release_hold) op->view->release_hold(op->view->context, &right);
     }
     if (!op->view->wake) return;
     for (unsigned word = 0; word < KERNEL_UNIX_ENDPOINTS / 64; ++word) {
@@ -344,7 +344,7 @@ static void drop_right(Op *op, uint32_t index) {
         }
         record->next = area->free_right;
         area->free_right = index;
-    } else { // the broker's copy goes once the lock is released (end)
+    } else { // the broker's copy, or the description's pin, goes once the lock is released (end)
         record->next = area->release;
         area->release = index;
     }
@@ -972,7 +972,7 @@ int kernel_unix_set_option(KernelUnix *view, uint32_t ref, unsigned option, int6
     int error = self ? 0 : -LINUX_EBADF;
     if (self) {
         int buffer = option == KERNEL_UNIX_OPTION_SNDBUF || option == KERNEL_UNIX_OPTION_RCVBUF;
-        if (value < 0) value = 0;
+        if (buffer && value < 0) value = 0; // a timeout's KERNEL_SOCKOPT_NO_WAIT is negative
         if (buffer && value > UNIX_BUFFER_MAX) value = UNIX_BUFFER_MAX; // net.core.wmem_max and rmem_max
         switch (option) {
         case KERNEL_UNIX_OPTION_SNDBUF:
@@ -1228,7 +1228,7 @@ static void take_rights(Op *op, KernelUnixMessage *message, int peek, KernelUnix
                 --area->endpoint_rights;
                 record->next = area->free_right;
                 area->free_right = right;
-            } else if (fits) { // a broker hold: the caller fetches and lets go of it
+            } else if (fits) { // a broker hold or a pin: the caller fetches and lets go of it
                 KernelUnixUser *user = user_of(area, record->uid, 0);
                 if (user && user->inflight) --user->inflight;
                 record->next = area->free_right;
@@ -1335,7 +1335,7 @@ void kernel_unix_right_drop(KernelUnix *view, const KernelUnixRight *right, int 
     if (right->kind == KERNEL_UNIX_RIGHT_ENDPOINT) {
         kernel_unix_drop(view, right->endpoint, view->table->self);
     } else if (!peeked && view->release_hold) {
-        view->release_hold(view->context, right->hold);
+        view->release_hold(view->context, right);
     }
 }
 

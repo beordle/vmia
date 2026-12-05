@@ -2,7 +2,7 @@
 
 #include "conn.h"
 #include "../../errno_map.h"
-#include "../../instance.h"
+#include "../../instance/instance.h"
 #include "../../sys_cred.h"
 #include "../../task.h"
 

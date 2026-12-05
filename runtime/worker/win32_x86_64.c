@@ -18,20 +18,20 @@
 #include "../core/abi_wire.h"
 #include "../core/clock.h"
 #include "../core/cred.h"
-#include "../core/epoll.h"
+#include "../core/event/epoll.h"
 #include "../core/exec_record.h"
 #include "../core/errno_map.h"
 #include "../core/exec_hooks.h"
-#include "../core/file_io.h"
-#include "../core/futex.h"
+#include "../core/fd/file_io.h"
+#include "../core/event/futex.h"
 #include "../core/guest.h"
-#include "../core/instance.h"
+#include "../core/instance/instance.h"
 #include "../core/mm.h"
 #include "../core/net/egress.h"
-#include "../core/pipe.h"
+#include "../core/event/pipe.h"
 #include "../core/program.h"
 #include "../core/signal.h"
-#include "../core/sys_file.h"
+#include "../core/fd/sys_file.h"
 #include "../core/sys_process.h"
 #include "../core/sys_task.h"
 #include "../core/sys_signal.h"
@@ -77,7 +77,7 @@ static WindowsThread main_thread;
 
 static struct {
     KernelProcess process; // its memory is image.memory
-    // The process's instance (core/instance.h): its process table is in a section every worker
+    // The process's instance (core/instance/instance.h): its process table is in a section every worker
     // of the instance maps (host/win32/children.h), and its broker answers on a pipe
     // (host/win32/broker.h).
     KernelLocalInstance instance;
@@ -262,9 +262,22 @@ static int shadow_protect_page(uint64_t page, int writable) {
 }
 
 // The engine translates guest code under the address space's lock, read side: the lock the
-// dispatcher holds for writing while a system call changes the address space.
-static void shadow_lock_memory(void) { kernel_rwlock_read_lock(&worker.process.locks.mm); }
-static void shadow_unlock_memory(void) { kernel_rwlock_read_unlock(&worker.process.locks.mm); }
+// dispatcher holds for writing while a system call changes the address space. A thread inside a
+// system call whose class keeps the address space as it is (KERNEL_HELD_MEMORY, which `files`
+// stands in for) takes nothing: a read lock of `mm` after `files` would be out of order. Whether
+// it holds one does not change between a lock and its unlock.
+static int shadow_holds_memory(void) {
+    const KernelTask *task = kernel_current;
+    return task && (task->locks_held & KERNEL_HELD_MEMORY);
+}
+
+static void shadow_lock_memory(void) {
+    if (!shadow_holds_memory()) kernel_rwlock_read_lock(&worker.process.locks.mm);
+}
+
+static void shadow_unlock_memory(void) {
+    if (!shadow_holds_memory()) kernel_rwlock_read_unlock(&worker.process.locks.mm);
+}
 
 static _Noreturn void shadow_fault(uint64_t guest_rip, X86ShadowFault fault) {
     (void)guest_rip;
@@ -678,8 +691,8 @@ static int64_t guest_nanosleep(uint64_t address, uint64_t left) {
 
 // ---- Files -------------------------------------------------------------------------------------
 //
-// The guest's files are on core's mount table (core/fs.h), and core answers every file system
-// call (core/sys_file.h): the worker only says what is mounted where.
+// The guest's files are on core's mount table (core/fd/files.h), and core answers every file system
+// call (core/fd/sys_file.h): the worker only says what is mounted where.
 
 // The process /proc/self is: the calling thread's (a vfork child's on its thread).
 static int64_t win_vfs_pid(void) { return kernel_current ? kernel_current->process->pid : worker.process.pid; }
@@ -701,6 +714,7 @@ static const char *mount_file_systems(void) {
 // child adopts its parent's.
 static void open_descriptor_table(void) {
     guest_fd_table_init(&worker.files);
+    worker.files.descriptions = worker.instance.instance.descriptions; // when open_instance came first
     windows_events_init_hooks(&worker.files, kernel_block_hooks);
 }
 
@@ -1011,6 +1025,8 @@ static int open_instance(void *section, const char *broker) {
     worker.process.instance = &worker.instance.instance;
     // Shared mappings are of the instance's objects, and their futexes wait in its table.
     worker.image.memory.objects = worker.instance.instance.objects;
+    // Open file descriptions that fork and SCM_RIGHTS share (core/fd/description.h).
+    worker.files.descriptions = worker.instance.instance.descriptions;
     kernel_futex_share(&worker.futex, worker.instance.instance.futexes);
     kernel_futex_table_words(&worker.futex_words, &worker.futex, &kernel_block_hooks, 1);
     worker.process.futex_words = &worker.futex_words;
@@ -1306,7 +1322,7 @@ static int handle_syscall(GuestContext *regs) {
         .args = {regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9},
         .regs = regs,
     };
-    // core takes the locks of the call's class and returns with them held (core/kernel_lock.h). A
+    // core takes the locks of the call's class and returns with them held (core/event/kernel_lock.h). A
     // vfork child's exit holds them all: it ends in the table, and the thread is the parent's again.
     GuestSyscallResult result = linux_x86_64_syscall(task, host_of(task), &call);
     if (call.number == 11 && result.value == 0 && unmap_exits_thread(&call, regs))
@@ -1348,7 +1364,7 @@ uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip)
 
 // The process and its first thread, as a guest program starts (start_guest) or a fork child
 // (windows_run_fork) does: worker.process is filled in, and its locks start here, in fine mode
-// (core/kernel_lock.h). The thread's registers are its caller's to set; the dispatch stack is on
+// (core/event/kernel_lock.h). The thread's registers are its caller's to set; the dispatch stack is on
 // the caller's frame, which never returns.
 static int open_process(unsigned char *dispatch_end) {
     kernel_locks_init(&worker.process.locks, KERNEL_LOCKS_FINE);

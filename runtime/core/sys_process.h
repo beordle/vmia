@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_CORE_SYS_PROCESS_H
 #define ELF_RUNTIME_CORE_SYS_PROCESS_H
 
-// Process identity over the instance's process table (core/process_table.h): getpid, getppid,
+// Process identity over the instance's process table (core/instance/process_table.h): getpid, getppid,
 // gettid, clone's ids, exit, execve's ids, wait4, waitid, and where kill and its kin go. Every id
 // the guest sees comes from the table; the worker hands over host identities (a host pid, a
 // Windows process id, a host tid) and gets them back only to reach host processes and threads.
@@ -9,8 +9,8 @@
 // A process without a table (KernelProcess.instance NULL, or no `processes` in it: the macOS
 // worker) leaves all of this to the worker's operations, with the host's ids.
 
-#include "fd_table.h"
-#include "process_table.h"
+#include "fd/fd_table.h"
+#include "instance/process_table.h"
 #include "sys_exec.h"
 #include "sys_task.h"
 #include "task.h"
@@ -125,7 +125,7 @@ int32_t kernel_current_pid(void);
 //     the worker): a host process that shares the worker's address space, so the memory outlives
 //     the worker (host/linux/host_process.h). It walks once the worker is gone (kernel_process_robust_gone),
 //     and whoever reaps the worker waits for it first (kernel_instance_process_ending,
-//     core/instance.h).
+//     core/instance/instance.h).
 // Where the host keeps no memory past a process's end (Windows), a process that the host ends
 // from outside (TerminateProcess by another program) leaves its lists unwalked
 // (refactor/90-known-defects.md).
@@ -144,7 +144,7 @@ int64_t kernel_get_robust_list(KernelTask *task, int32_t tid, uint64_t head_out,
 // every thread's robust list is walked. Takes no lock: callable from the host's signal handler.
 void kernel_process_robust_exit(KernelProcess *process);
 
-// Run by `keeper`, the keeper of host process `host` (core/instance.h), once `host` is gone: walks
+// Run by `keeper`, the keeper of host process `host` (core/instance/instance.h), once `host` is gone: walks
 // the robust lists that the guest processes `host` ran left (a vfork child's too), in `process`,
 // the memory and kernel state `host` left, then tells the instance its walk is done
 // (kernel_instance_kept). Takes no lock: the dead process's threads may have held any.

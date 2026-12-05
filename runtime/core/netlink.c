@@ -1,8 +1,8 @@
 #include "netlink.h"
 #include "errno_map.h"
-#include "fd_events.h"
+#include "fd/fd_events.h"
 #include "net/identity.h"
-#include "waiter.h"
+#include "event/waiter.h"
 
 #include <stdlib.h>
 #include <string.h>

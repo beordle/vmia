@@ -11,7 +11,7 @@
 // ends it with an exit status that says which signal it was (windows_signal_exit_code).
 
 #include "../../core/task.h"
-#include "../../core/waiter.h"
+#include "../../core/event/waiter.h"
 
 struct KernelHandoff;
 

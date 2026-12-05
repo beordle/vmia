@@ -2,7 +2,7 @@
 // a snapshot's freeze parks them and lets them go on, execve ends them. Real Windows threads play
 // guest threads in the places a freeze finds them: running guest code, which the engine's kick
 // brings to a safe point (windows_threads_set_kick); asleep in an interruptible host wait
-// (windows_wait_interruptible); asleep in a kernel wait (core/waiter.h). Each goes where the
+// (windows_wait_interruptible); asleep in a kernel wait (core/event/waiter.h). Each goes where the
 // Windows x64 worker goes when it reaches the kernel: it ends if it is exiting, and otherwise
 // parks (kernel_signal_park) under the SIGNAL class's locks, as handle_syscall and
 // shadow_safe_point do. Runs on Windows, or under Wine (tests/windows/run.sh).
@@ -11,11 +11,11 @@
 #include "abi/guest_abi.h"
 #include "abi/x86_64/context.h"
 #include "errno_map.h"
-#include "kernel_lock.h"
+#include "event/kernel_lock.h"
 #include "sys_process.h"
 #include "sys_signal.h"
 #include "sys_task.h"
-#include "waiter.h"
+#include "event/waiter.h"
 #include "host/win32/signals.h"
 #include "host/win32/threads.h"
 

@@ -2,11 +2,12 @@
 #include "abi_wire.h"
 #include "clock.h"
 #include "errno_map.h"
-#include "futex.h"
-#include "instance.h"
+#include "event/futex.h"
+#include "instance/instance.h"
+#include "mount_space.h"
 #include "net/identity.h"
 #include "sys_cred.h"
-#include "sys_file.h"
+#include "fd/sys_file.h"
 #include "sys_misc.h"
 #include "sys_process.h"
 #include "sys_task.h"
@@ -65,6 +66,78 @@ static int64_t operate(KernelTask *task, const GuestHost *host, GuestOperation o
     if (host->kernel_files && kernel_files_handles(op))
         return kernel_files_operation(host->kernel_files, memory, op, args);
     return host->operation ? host->operation(task, op, args) : -LINUX_ENOSYS;
+}
+
+// sendmmsg (`writing`) and recvmmsg: sendmsg or recvmsg of each struct mmsghdr in turn, as Linux's
+// __sys_sendmmsg and do_recvmmsg have them, whatever kind of socket the descriptor is.
+static int64_t multiple_messages(KernelTask *task, const GuestHost *host, int writing, const uint64_t args[6]) {
+    enum {
+        MMSGHDR = 64, MSG_LEN = 56,     // struct mmsghdr: a struct msghdr, then msg_len
+        MSG_IOV = 16, MSG_FLAGS = 48,   // in struct msghdr
+        UIO_MAXIOV = 1024, LINUX_MSG_OOB = 1, LINUX_MSG_DONTWAIT = 0x40, LINUX_MSG_WAITFORONE = 0x10000,
+        LINUX_MSG_CMSG_COMPAT = INT32_MIN,
+    };
+    const GuestMemory *memory = task->process->memory;
+    uint64_t vector = args[1];
+    uint32_t count = (uint32_t)args[2] > UIO_MAXIOV ? UIO_MAXIOV : (uint32_t)args[2];
+    uint32_t flags = (uint32_t)args[3];
+    int64_t deadline = 0;
+    if (!writing && args[4]) {
+        int64_t time[2];
+        if (guest_copy_in(memory, args[4], time, sizeof(time))) return -LINUX_EFAULT;
+        if (time[0] < 0 || time[1] < 0 || time[1] >= 1000000000) return -LINUX_EINVAL;
+        int64_t now = kernel_clock_monotonic_ns();
+        deadline = time[0] >= (INT64_MAX - now) / 1000000000 - 1 ? INT64_MAX : now + time[0] * 1000000000 + time[1];
+    }
+    if (flags & LINUX_MSG_CMSG_COMPAT) return -LINUX_EINVAL;
+    if (!count) {
+        // Nothing to send or take, from a descriptor that must still be a socket's.
+        int64_t error = operate(task, host, GUEST_GETSOCKNAME, (const uint64_t[6]){args[0], 0, 0});
+        return error == -LINUX_EBADF || error == -LINUX_ENOTSOCK ? error : 0;
+    }
+    uint32_t done = 0;
+    int64_t result = 0;
+    while (done < count) {
+        uint64_t header = vector + (uint64_t)done * MMSGHDR;
+        uint64_t left = 0;
+        if (writing) { // what a partial send leaves
+            uint64_t iov[2];
+            if (guest_copy_in(memory, header + MSG_IOV, iov, sizeof(iov))) {
+                result = -LINUX_EFAULT;
+                break;
+            }
+            for (uint64_t index = 0; index < iov[1] && index < UIO_MAXIOV; ++index) {
+                uint64_t length;
+                if (guest_copy_in(memory, iov[0] + index * 16 + 8, &length, sizeof(length))) break;
+                left += length;
+            }
+        }
+        const uint64_t call[6] = {args[0], header, writing ? flags : flags & ~(uint32_t)LINUX_MSG_WAITFORONE};
+        result = operate(task, host, writing ? GUEST_SENDMSG : GUEST_RECVMSG, call);
+        if (result < 0) break;
+        uint32_t length = (uint32_t)result;
+        if (guest_copy_out(memory, header + MSG_LEN, &length, sizeof(length))) {
+            result = -LINUX_EFAULT;
+            break;
+        }
+        ++done;
+        if (writing) {
+            if ((uint64_t)result < left) break;
+            continue;
+        }
+        if (flags & LINUX_MSG_WAITFORONE) flags |= LINUX_MSG_DONTWAIT;
+        if (deadline && kernel_clock_monotonic_ns() >= deadline) break;
+        uint32_t received = 0;
+        if (!guest_copy_in(memory, header + MSG_FLAGS, &received, sizeof(received)) && (received & LINUX_MSG_OOB))
+            break;
+    }
+    if (!writing && args[4] && done) { // the time left
+        int64_t left = deadline == INT64_MAX ? INT64_MAX : deadline - kernel_clock_monotonic_ns();
+        if (left < 0) left = 0;
+        int64_t time[2] = {left / 1000000000, left % 1000000000};
+        if (deadline != INT64_MAX && guest_copy_out(memory, args[4], time, sizeof(time))) return -LINUX_EFAULT;
+    }
+    return done ? done : result;
 }
 
 // ioctl: the file's, but for the requests of the test-only operation (GUEST_TEST_IOCTL_*) where
@@ -302,8 +375,23 @@ static int dup3_guest(GuestFdTable *files, const uint64_t args[6]) {
     return guest_fd_dup_exact(files, fd, (int)args[1], flags);
 }
 
+// close: beside the other KSYS_LOCK_PATH calls where the open file allows it (fd_table.h, "Locking").
+static int64_t close_guest(KernelTask *task, const GuestHost *host, int fd) {
+    if (!kernel_lock_files_shared(task)) return guest_fd_close(host->files, fd);
+    int result = guest_fd_close_concurrent(host->files, fd);
+    return result == 1 ? KERNEL_RESTART_EXCLUSIVE : result;
+}
+
+// fcntl runs under KSYS_LOCK_PATH: the descriptor commands and F_GETFL there, every other one
+// again holding the descriptor table alone.
 static int64_t fcntl_guest(KernelTask *task, const GuestHost *host, GuestMachine machine, const uint64_t args[6]) {
     int fd = (int)(uint32_t)args[0];
+    switch (args[1]) {
+    case LINUX_F_DUPFD: case LINUX_F_DUPFD_CLOEXEC: case LINUX_F_GETFD: case LINUX_F_SETFD: case LINUX_F_GETFL:
+        break;
+    default:
+        if (kernel_lock_files_shared(task)) return KERNEL_RESTART_EXCLUSIVE;
+    }
     switch (args[1]) {
     case LINUX_F_DUPFD:
     case LINUX_F_DUPFD_CLOEXEC:
@@ -705,7 +793,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 55: return (GuestSyscallResult){.value = operate(task, host, GUEST_FCHOWN, args)};
     case 56: return (GuestSyscallResult){.value = operate(task, host, GUEST_OPENAT,
         (const uint64_t[6]){args[0], args[1], kernel_open_flags_from_aarch64(args[2]), args[3]})};
-    case 57: return (GuestSyscallResult){.value = guest_fd_close(host->files, (int)(uint32_t)args[0])};
+    case 57: return (GuestSyscallResult){.value = close_guest(task, host, (int)(uint32_t)args[0])};
     case 59: return (GuestSyscallResult){.value = operate(task, host, GUEST_PIPE, args)};
     case 61: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETDENTS,
         (const uint64_t[6]){args[0], args[1], args[2]})};
@@ -833,6 +921,8 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 210: return (GuestSyscallResult){.value = operate(task, host, GUEST_SHUTDOWN, args)};
     case 211: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDMSG, args)};
     case 212: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVMSG, args)};
+    case 243: return (GuestSyscallResult){.value = multiple_messages(task, host, 0, args)};
+    case 269: return (GuestSyscallResult){.value = multiple_messages(task, host, 1, args)};
     case 214: return (GuestSyscallResult){.value = operate(task, host, GUEST_BRK, args)};
     case 215: return (GuestSyscallResult){.value = operate(task, host, GUEST_MUNMAP, args)};
     case 216: return (GuestSyscallResult){.value = operate(task, host, GUEST_MREMAP, args)};
@@ -884,7 +974,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 2:  return (GuestSyscallResult){.value = operate(task, host, GUEST_OPENAT,
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0],
                             kernel_open_flags_from_x86_64(args[1]), args[2]})};
-    case 3:  return (GuestSyscallResult){.value = guest_fd_close(host->files, (int)(uint32_t)args[0])};
+    case 3:  return (GuestSyscallResult){.value = close_guest(task, host, (int)(uint32_t)args[0])};
     case 4: case 6: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATAT,
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], args[1],
                             call->number == 6 ? KERNEL_AT_SYMLINK_NOFOLLOW : 0})};
@@ -925,6 +1015,8 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 45: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVFROM, args)};
     case 46: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDMSG, args)};
     case 47: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVMSG, args)};
+    case 299: return (GuestSyscallResult){.value = multiple_messages(task, host, 0, args)};
+    case 307: return (GuestSyscallResult){.value = multiple_messages(task, host, 1, args)};
     case 48: return (GuestSyscallResult){.value = operate(task, host, GUEST_SHUTDOWN, args)};
     case 49: return (GuestSyscallResult){.value = operate(task, host, GUEST_BIND, args)};
     case 50: return (GuestSyscallResult){.value = operate(task, host, GUEST_LISTEN, args)};
@@ -1171,7 +1263,20 @@ static GuestSyscallResult run_syscall(KernelTask *task, const GuestHost *host, c
     KernelLockClass cls = (info.flags & KSYS_ENDS_VFORK) && kernel_vfork_active(process)
                               ? KSYS_LOCK_ALL : (KernelLockClass)info.lock;
     kernel_lock_acquire(task, cls);
+    // KSYS_LOCK_PATH runs beside the others of its class only where every file system it may
+    // reach allows it, and the mount table is the namespace's as it is now; otherwise, and when
+    // the call finds an open file that does not allow it, it runs again holding the tables alone.
+    if (cls == KSYS_LOCK_PATH && kernel_lock_files_shared(task) &&
+        (!host->kernel_files || !kernel_files_concurrent(host->kernel_files, process ? process->instance : NULL))) {
+        kernel_lock_release(task);
+        kernel_lock_acquire(task, cls = KSYS_LOCK_FD);
+    }
     GuestSyscallResult result = task->exiting ? (GuestSyscallResult){0} : dispatch(task, host, call);
+    if (cls == KSYS_LOCK_PATH && result.value == KERNEL_RESTART_EXCLUSIVE && !result.exited) {
+        kernel_lock_release(task);
+        kernel_lock_acquire(task, KSYS_LOCK_FD);
+        result = task->exiting ? (GuestSyscallResult){0} : dispatch(task, host, call);
+    }
     if (task->exiting && result.exited != GUEST_EXIT_PROCESS)
         result = (GuestSyscallResult){.value = 0, .exited = GUEST_EXIT_THREAD};
     if (result.value == -LINUX_EAGAIN || result.value == -LINUX_EINPROGRESS) note_drained(host, machine, call);

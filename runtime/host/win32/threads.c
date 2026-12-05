@@ -2,7 +2,7 @@
 #include "../../core/errno_map.h"
 #include "../../core/sys_signal.h"
 #include "../../core/sys_task.h"
-#include "../../core/waiter.h"
+#include "../../core/event/waiter.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

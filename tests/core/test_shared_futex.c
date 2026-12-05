@@ -1,15 +1,15 @@
-// The instance's objects (core/object.c) and the futexes of shared mappings (core/futex.c): object
+// The instance's objects (core/instance/object.c) and the futexes of shared mappings (core/event/futex.c): object
 // identity and holds, the keys of futex words, and the shared table between real processes over
-// MAP_SHARED memory, woken through their doorbells (core/wake.h), with the word mapped at a
+// MAP_SHARED memory, woken through their doorbells (core/event/wake.h), with the word mapped at a
 // different address in each view.
 
 #include "check.h"
 #include "errno_map.h"
-#include "futex.h"
+#include "event/futex.h"
 #include "host_sync.h"
-#include "object.h"
-#include "process_table.h"
-#include "wake.h"
+#include "instance/object.h"
+#include "instance/process_table.h"
+#include "event/wake.h"
 
 #include <pthread.h>
 #include <stdatomic.h>

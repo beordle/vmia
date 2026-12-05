@@ -60,7 +60,7 @@ typedef struct HostProc {
     // leaves it out catches every signal.
     void (*route_signal)(int signal, HostSignalRoute route);
     // Sends `info` (whose ssi_signo is 1..64, or 0 to check that the receiver exists and may be
-    // signalled) from `sender` to `target`. With a process table (core/process_table.h), `target`
+    // signalled) from `sender` to `target`. With a process table (core/instance/process_table.h), `target`
     // and `group` are host identities the table resolved the guest's ids to: a host process, or a
     // host thread of host process `group`; without one, the guest's arguments as they are. Signals
     // for the sender's own process go to kernel_signal_post, the receiving thread's task with
@@ -87,7 +87,7 @@ typedef struct HostProc {
     int64_t (*start_exec)(struct KernelTask *task, int32_t pid, const struct KernelHandoff *record);
 } HostProc;
 
-// Signal-driven I/O (core/fasync.h).
+// Signal-driven I/O (core/fd/fasync.h).
 typedef struct HostAsync {
     // Watches the host object of `resource` for the process: while `async`, the host tells the
     // kernel each change of its readiness (kernel_fasync_ready); either way, out-of-band data on a
