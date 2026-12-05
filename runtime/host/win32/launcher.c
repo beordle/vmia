@@ -538,6 +538,7 @@ static const char USAGE[] =
     "                  [--control NAME] (ELF [ARG...] | --restore SNAPSHOT [--remap /GUEST]...)\n"
     "       elfrun control NAME (snapshot | snapshot-exit) FILE\n"
     "       elfrun control NAME (camera-attach | camera-detach)\n"
+    "       elfrun control NAME (audio-attach | audio-detach)\n"
     "\n"
     "The guest gets the caller's environment, with PATH=/usr/bin:/bin and HOME=/root in place of the\n"
     "Windows values; --env-clear starts it empty, and each --env sets or passes one variable.\n"

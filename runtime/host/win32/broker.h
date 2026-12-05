@@ -19,6 +19,8 @@
 #include "core/instance/instance.h"
 #include "serial.h"
 
+#include <stdbool.h>
+
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
@@ -59,5 +61,6 @@ int windows_broker_fetch_socket(Instance *instance, KernelObjectId description, 
 void windows_broker_reap_sockets(Instance *instance);
 int windows_broker_serial_list(uint64_t *out);
 int windows_broker_serial_open(unsigned port, HANDLE *out);
+int windows_broker_audio_set_attached(bool attached);
 
 #endif

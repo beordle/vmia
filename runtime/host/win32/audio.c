@@ -8,7 +8,8 @@
 #include <mmsystem.h>
 #include <stdio.h>
 
-enum { RATE = 48000, MONO_BYTES = RATE / 100 * 2, STEREO_BYTES = MONO_BYTES * 2, QUEUE = 4 };
+enum { RATE = 48000, PERIOD_MS = 10, MONO_BYTES = RATE * PERIOD_MS / 1000 * 2,
+       STEREO_BYTES = MONO_BYTES * 2, QUEUE = 4 };
 
 // Matches the shared PulseAudio pipe configuration. Paths are relative to the instance tmpfs.
 static const char output_path[] = ".vmia-audio/output";
@@ -21,6 +22,14 @@ typedef struct {
     DWORD pending;
 } AudioBuffer;
 
+typedef enum { AUDIO_STOPPED, AUDIO_ATTACHED, AUDIO_DETACHED } AudioRoute;
+
+// The audio thread owns the WinMM handles. Serialize broker requests until that thread
+// acknowledges each route change, without holding this lock across a driver call.
+static SRWLOCK requests = SRWLOCK_INIT;
+static SRWLOCK route_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE route_changed = CONDITION_VARIABLE_INIT;
+
 static struct {
     KernelTmpFs tmp;
     HANDLE stop, thread;
@@ -29,9 +38,10 @@ static struct {
     HWAVEOUT speaker;
     HWAVEIN microphone;
     AudioBuffer play[QUEUE], record[QUEUE];
-    ULONGLONG output_retry, input_retry, last_play;
-    uint64_t played, captured;
+    ULONGLONG output_retry, input_retry, last_play, detached_due;
+    uint64_t played, captured, discarded, silence;
     unsigned next_play, next_record;
+    AudioRoute route, requested_route; // route_lock
 } audio;
 
 static WAVEFORMATEX format(WORD channels) {
@@ -71,7 +81,6 @@ static void retire_playback(void) {
 }
 
 static void retire_capture(void) {
-    close_fifo(&audio.input);
     if (!audio.microphone) return;
     waveInReset(audio.microphone);
     for (unsigned i = 0; i < QUEUE; ++i)
@@ -147,13 +156,13 @@ retry:
     audio.output_retry = now + 500;
 }
 
-static void pump_capture(ULONGLONG now) {
+static bool capture_requested(void) {
     KernelStat status;
-    if (kernel_tmpfs_ops.stat(&audio.tmp, (KernelFsNode){0}, capture_marker, 1, &status) ||
-        kernel_dirent_type(status.mode) != KERNEL_DT_REG) {
-        retire_capture();
-        return;
-    }
+    return !kernel_tmpfs_ops.stat(&audio.tmp, (KernelFsNode){0}, capture_marker, 1, &status) &&
+           kernel_dirent_type(status.mode) == KERNEL_DT_REG;
+}
+
+static void pump_capture(ULONGLONG now) {
     if (now < audio.input_retry) return;
     open_fifo(&audio.input, input_path, KOPEN_WRONLY);
     if (!audio.input.ops) return;
@@ -171,18 +180,91 @@ static void pump_capture(ULONGLONG now) {
 
 retry:
     retire_capture();
+    close_fifo(&audio.input);
     audio.input_retry = now + 500;
+}
+
+// Keep the guest's PulseAudio streams clocked with no host endpoints. Limit catch-up
+// to one queue of PCM when the host schedules the thread late.
+static void pump_detached(ULONGLONG now, bool capture) {
+    if (now < audio.detached_due) return;
+    ULONGLONG periods = 1 + (now - audio.detached_due) / PERIOD_MS;
+    audio.detached_due += periods * PERIOD_MS;
+    if (periods > QUEUE) periods = QUEUE;
+
+    char playback[STEREO_BYTES];
+    open_fifo(&audio.output, output_path, KOPEN_RDONLY);
+    for (unsigned i = 0; i < periods && audio.output.ops; ++i) {
+        int64_t count = kernel_file_read(audio.output, playback, sizeof(playback), NULL);
+        if (count <= 0) {
+            if (count != -LINUX_EAGAIN) close_fifo(&audio.output);
+            break;
+        }
+        audio.discarded += (uint64_t)count;
+    }
+
+    if (!capture) return;
+    static const char silence[MONO_BYTES];
+    open_fifo(&audio.input, input_path, KOPEN_WRONLY);
+    for (unsigned i = 0; i < periods && audio.input.ops; ++i) {
+        int64_t count = kernel_file_write(audio.input, silence, sizeof(silence), NULL);
+        if (count <= 0) {
+            if (count < 0 && count != -LINUX_EAGAIN) close_fifo(&audio.input);
+            break;
+        }
+        audio.silence += (uint64_t)count;
+    }
+}
+
+static AudioRoute apply_route(AudioRoute active, ULONGLONG now) {
+    AcquireSRWLockShared(&route_lock);
+    AudioRoute requested = audio.requested_route;
+    ReleaseSRWLockShared(&route_lock);
+    if (requested == active || requested == AUDIO_STOPPED) return requested;
+
+    if (requested == AUDIO_DETACHED) {
+        retire_playback();
+        retire_capture();
+        audio.detached_due = now;
+    } else {
+        audio.input_retry = audio.output_retry = 0;
+    }
+    if (audio.stats)
+        fprintf(stderr, "elfrun audio: route=%s played_bytes=%llu captured_bytes=%llu "
+                        "discarded_bytes=%llu silence_bytes=%llu\n",
+                requested == AUDIO_DETACHED ? "detached" : "attached",
+                (unsigned long long)audio.played, (unsigned long long)audio.captured,
+                (unsigned long long)audio.discarded, (unsigned long long)audio.silence);
+
+    AcquireSRWLockExclusive(&route_lock);
+    if (audio.route != AUDIO_STOPPED) audio.route = requested;
+    WakeAllConditionVariable(&route_changed);
+    ReleaseSRWLockExclusive(&route_lock);
+    return requested;
 }
 
 static DWORD WINAPI audio_main(void *argument) {
     (void)argument;
+    AudioRoute route = AUDIO_ATTACHED;
     while (WaitForSingleObject(audio.stop, 5) == WAIT_TIMEOUT) {
         ULONGLONG now = GetTickCount64();
-        pump_playback(now);
-        pump_capture(now);
+        route = apply_route(route, now);
+        if (route == AUDIO_STOPPED) break;
+        bool capture = capture_requested();
+        if (!capture) {
+            retire_capture();
+            close_fifo(&audio.input);
+        }
+        if (route == AUDIO_ATTACHED) {
+            pump_playback(now);
+            if (capture) pump_capture(now);
+        } else {
+            pump_detached(now, capture);
+        }
     }
     retire_capture();
     retire_playback();
+    close_fifo(&audio.input);
     close_fifo(&audio.output);
     return 0;
 }
@@ -196,16 +278,36 @@ DWORD windows_audio_start(struct Instance *instance, int stats) {
         kernel_tmpfs_process_exit(&audio.tmp);
         return error;
     }
+    AcquireSRWLockExclusive(&route_lock);
     audio.thread = CreateThread(NULL, 0, audio_main, NULL, 0, NULL);
+    DWORD error = audio.thread ? ERROR_SUCCESS : GetLastError();
+    if (audio.thread) audio.route = audio.requested_route = AUDIO_ATTACHED;
+    ReleaseSRWLockExclusive(&route_lock);
     if (audio.thread) return ERROR_SUCCESS;
-    DWORD error = GetLastError();
     CloseHandle(audio.stop);
     kernel_tmpfs_process_exit(&audio.tmp);
     return error;
 }
 
+int windows_audio_set_attached(bool attached) {
+    AudioRoute requested = attached ? AUDIO_ATTACHED : AUDIO_DETACHED;
+    AcquireSRWLockExclusive(&requests);
+    AcquireSRWLockExclusive(&route_lock);
+    if (audio.route != AUDIO_STOPPED) audio.requested_route = requested;
+    while (audio.route != AUDIO_STOPPED && audio.route != requested)
+        SleepConditionVariableSRW(&route_changed, &route_lock, INFINITE, 0);
+    int error = audio.route == requested ? 0 : -LINUX_ENODEV;
+    ReleaseSRWLockExclusive(&route_lock);
+    ReleaseSRWLockExclusive(&requests);
+    return error;
+}
+
 void windows_audio_stop(void) {
     if (!audio.thread) return;
+    AcquireSRWLockExclusive(&route_lock);
+    audio.route = audio.requested_route = AUDIO_STOPPED;
+    WakeAllConditionVariable(&route_changed);
+    ReleaseSRWLockExclusive(&route_lock);
     SetEvent(audio.stop);
     WaitForSingleObject(audio.thread, INFINITE);
     CloseHandle(audio.thread);
