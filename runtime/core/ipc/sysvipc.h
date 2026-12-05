@@ -28,7 +28,21 @@ typedef struct {
     void (*lock)(void);
     int (*map_add)(uint64_t addr, uint64_t size, unsigned perms);
     int (*map_remove)(uint64_t addr, uint64_t size);
+    // Used by checkpoint-capable workers to keep attachments in the guest address window.
+    int64_t (*map_shared)(size_t size, unsigned perms, int fd, uint64_t offset);
+    int (*unmap_shared)(uint64_t addr, uint64_t size);
 } KernelSysvIpcHost;
+
+struct SnapshotWriter;
+struct SnapshotReader;
+struct MmSource;
+
+int kernel_sysvipc_snapshot_save(struct SnapshotWriter *out);
+int kernel_sysvipc_snapshot_restore(const KernelSysvIpcHost *host, struct SnapshotReader *in,
+                                    uint64_t low, uint64_t high);
+// Describes or remaps a region belonging to a saved attachment, including mprotect splits.
+int kernel_sysvipc_snapshot_source(const GuestRegion *region, struct MmSource *source, uint64_t *offset);
+
 
 // Dispatch a Linux System V IPC syscall (`op` = SYSV_OP_*).
 int64_t kernel_sysvipc_op(const KernelSysvIpcHost *host, uint64_t op, const uint64_t args[5]);

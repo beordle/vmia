@@ -239,18 +239,24 @@ python3 tests/elf-runtime/windows_audio_hotplug.py "$windows_worker" "$rootfs_pa
 
 Pass `--select-output` and `--select-input` with non-default endpoint IDs or exact names to exercise switching with the same GStreamer pipeline. The test also checks that an unknown ID is rejected.
 
-### macOS Qt desktop checkpoints
+### macOS desktop checkpoints
 
-The shared Darwin worker saves the Qt application's guest threads, memory, and descriptors using the core snapshot format. VMIA releases the old Wayland connection and starts a fresh Cocoa compositor on restore. Qt 6.8's Wayland reconnect support recreates the native window for the restored application. VMIA starts eudevd again in the new instance and restores the application's existing libudev subscription. A detached camera stays detached and a later attach advances both the camera generation and the event sequence.
+The Darwin worker saves guest threads, memory and descriptors using the core snapshot format. A desktop restore starts a fresh Cocoa compositor. Qt 6.8 reopens its Wayland connection. On GTK 3 builds with the checkpoint module, the GTK main thread parks before capture, then moves the existing windows to the new Wayland display after the restored services are ready. VMIA restarts PulseAudio after restore. Stop playback and recording before requesting a snapshot so the audio client can commit its work.
+
+Build the GTK module for the bundled Alpine ARM64 guest and pass it to the app builder. Use a rootfs with GTK 3, eudev and PulseAudio for the desktop audio path.
 
 ```sh
-VMIA.app/Contents/MacOS/vmia shell --checkpoint /path/to/desktop.snap /path/in/guest/to/qt-app
-# Detach the simulated camera, then signal the macOS VMIA process to save and exit.
+zig cc -target aarch64-linux-musl -fPIC -shared -O2 -Wl,-z,max-page-size=16384 \
+  runtime/legacy/gui/gtk_checkpoint/module.c -o work/libgtk-checkpoint.so
+VMIA_GTK_CHECKPOINT_MODULE=work/libgtk-checkpoint.so \
+  sh runtime/build_macos_app.sh work/VMIA.app ALPINE_ARM64_ROOTFS
+
+work/VMIA.app/Contents/MacOS/vmia shell --checkpoint /path/to/desktop.vmiasnap /usr/bin/audacity
 kill -USR2 VMIA_PID
-VMIA.app/Contents/MacOS/vmia shell --restore /path/to/desktop.snap
+open -a work/VMIA.app /path/to/desktop.vmiasnap
 ```
 
-Use the same signed bundle and VMIA home for both launches. This path supports a single multithreaded PIE guest application using software Wayland and Qt's reconnect support. Live GPU, tray, audio and arbitrary guest process groups are outside this checkpoint path. The [desktop regression](../tests/gui/e2e/README.md#eudev-camera-cold-restore) tests application input and camera capture after a complete VMIA exit.
+Use the same signed bundle and VMIA home for both launches. A `.vmiasnap` file can also be opened in Finder. VMIA takes the checkpoint after the simulated camera is detached and restores the application's existing libudev subscription. The desktop checkpoint supports one multithreaded PIE guest application using software Wayland. System V shared memory and semaphores are saved with it. Live GPU sessions, tray helpers, System V message queues and arbitrary guest process groups are outside this path. The [camera regression](../tests/gui/e2e/README.md#eudev-camera-cold-restore) tests application input and camera capture after a complete VMIA exit.
 
 ### Linux vDSO
 

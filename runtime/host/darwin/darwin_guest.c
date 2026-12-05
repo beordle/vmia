@@ -662,12 +662,80 @@ int darwin_guest_init(GuestMemory *memory, int broker, int in_instance, DarwinGu
     return mount_file_systems() || (!restoring && install_standard_streams()) ? -1 : 0;
 }
 
+typedef struct SnapshotMapping {
+    struct SnapshotMapping *next;
+    KernelObjectId object;
+    char path[];
+} SnapshotMapping;
+
+static SnapshotMapping *snapshot_mappings;
+
+static void remember_snapshot_mapping(const GuestFdResource *file, KernelObjectId object) {
+    if (!kernel_object_valid(object)) return;
+    SnapshotMapping **entry = &snapshot_mappings;
+    while (*entry) {
+        SnapshotMapping *mapping = *entry;
+        if (kernel_object_same(mapping->object, object)) return;
+        if (!kernel_object_live(task.memory->objects, mapping->object)) {
+            *entry = mapping->next;
+            free(mapping);
+        } else {
+            entry = &mapping->next;
+        }
+    }
+    char path[KERNEL_PATH_MAX];
+    if (kernel_files_describe_file(&task.kernel_files, file, path, sizeof(path))) return;
+    size_t length = strlen(path) + 1;
+    SnapshotMapping *mapping = malloc(sizeof(*mapping) + length);
+    if (!mapping) return;
+    *mapping = (SnapshotMapping){.next = snapshot_mappings, .object = object};
+    memcpy(mapping->path, path, length);
+    snapshot_mappings = mapping;
+}
+
+static int checkpoint_mapped_file(void *host, const GuestRegion *region, char *path, size_t cap, KernelStat *status) {
+    (void)host;
+    const SnapshotMapping *mapping = snapshot_mappings;
+    while (mapping && !kernel_object_same(mapping->object, region->object)) mapping = mapping->next;
+    if (!mapping) return -LINUX_ENOTSUP;
+    size_t length = strlen(mapping->path) + 1;
+    if (length > cap) return -LINUX_ENAMETOOLONG;
+    if (!(region->permissions & GUEST_SHARED_NO_WRITE) &&
+        msync((void *)(uintptr_t)region->start.value, region->size, MS_SYNC))
+        return -darwin_linux_errno(errno);
+    GuestFileDescription *description;
+    int error = kernel_files_open(&task.kernel_files, mapping->path, KOPEN_RDONLY | KOPEN_NONBLOCK, &description);
+    if (error) return error;
+    const GuestFdResource *file = guest_file_resource(description);
+    KernelObjectKey key;
+    error = kernel_object_key(task.memory->objects, region->object, &key);
+    if (!error) error = file->ops->stat ? file->ops->stat(file->metadata, status) : -LINUX_ENOTSUP;
+    guest_file_release(description);
+    if (error) return error;
+    if (key.kind != KERNEL_OBJECT_HOST_FILE || key.key[0] != status->dev || key.key[1] != status->ino)
+        return -LINUX_ESTALE;
+    memcpy(path, mapping->path, length);
+    return 0;
+}
+
+static int64_t checkpoint_mapping_handle(const GuestFdResource *file, KernelObjectId object) {
+    int fd = darwin_file_mappable(file);
+    if (fd < 0) return -LINUX_ENODEV;
+    remember_snapshot_mapping(file, object);
+    return fd;
+}
+
+static int restore_sysv_checkpoint(SnapshotReader *in, const MmSpace *space);
+
 void darwin_guest_checkpoint_save(KernelSnapshotSave *save) {
     save->process = &process;
     save->files = &task.kernel_files;
     save->proc = &vfs.proc;
     save->brk_start = task.image_base + task.image_size;
     save->brk = task.brk;
+    save->mapped_file = checkpoint_mapped_file;
+    save->save_sysv = kernel_sysvipc_snapshot_save;
+    save->sysv_source = kernel_sysvipc_snapshot_source;
 }
 
 void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore) {
@@ -676,6 +744,9 @@ void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore) {
     restore->proc = &vfs.proc;
     restore->block = &darwin_io_hooks;
     restore->host_kinds = darwin_snapshot_files(&restore->host_kind_count);
+    restore->mapped_file_handle = checkpoint_mapping_handle;
+    restore->restore_sysv = restore_sysv_checkpoint;
+    restore->sysv_source = kernel_sysvipc_snapshot_source;
     if (task.in_instance) {
         restore->epolls = host_events_registry();
         restore->required_pid = process.pid;
@@ -803,7 +874,15 @@ static int64_t map_checkpoint_guest(const uint64_t args[6]) {
     if (mode < 0) return -darwin_linux_errno(errno);
     if ((mode & O_ACCMODE) == O_WRONLY) return -LINUX_EACCES;
     MmSource source = {.host_file = fd, .writable = (mode & O_ACCMODE) == O_RDWR};
-    return mm_map(&space, args, &source);
+    if ((args[3] & 0x0f) == 2) return mm_map(&space, args, &source);
+    if (!source.writable && (args[2] & 2)) return -LINUX_EACCES;
+    source.shared_no_write = !source.writable;
+    if (task.memory->objects)
+        source.object = (KernelObjectKey){.kind = KERNEL_OBJECT_HOST_FILE, .key = {status.st_dev, status.st_ino}};
+    int64_t mapped = mm_map(&space, args, &source);
+    if (mapped >= 0 && task.memory->objects)
+        remember_snapshot_mapping(resource, kernel_object_lookup(task.memory->objects, &source.object));
+    return mapped;
 }
 
 int darwin_guest_file(int fd) {
@@ -1324,6 +1403,52 @@ static int sysv_map_remove(uint64_t addr, uint64_t size) {
     return 0;
 }
 
+static int64_t map_sysv_checkpoint(size_t size, unsigned perms, int fd, uint64_t offset) {
+    struct stat status;
+    if (fstat(fd, &status)) return -darwin_linux_errno(errno);
+    KernelObjectKey key = {.kind = KERNEL_OBJECT_HOST_FILE, .key = {status.st_dev, status.st_ino}};
+    KernelObjectId object = {0};
+    int error = task.memory->objects ? kernel_object_get(task.memory->objects, &key, &object) : 0;
+    if (error) return error;
+    int protection = PROT_READ | ((perms & GUEST_WRITE) ? PROT_WRITE : 0);
+    void *mapped = darwin_guest_map(NULL, size, protection, MAP_SHARED, fd, (off_t)offset);
+    if (mapped == MAP_FAILED) {
+        error = -darwin_linux_errno(errno);
+    } else {
+        error = mm_record_map_object(task.memory, (uintptr_t)mapped, size, perms, object, offset);
+        if (error) darwin_guest_unmap(mapped, size);
+    }
+    if (error) {
+        kernel_objects_unlisted(task.memory, object);
+        return error;
+    }
+    return (int64_t)(uintptr_t)mapped;
+}
+
+static int unmap_sysv_checkpoint(uint64_t address, uint64_t size) {
+    MmSpace space = darwin_checkpoint_memory_space(task.memory);
+    return mm_unmap(&space, address, size);
+}
+
+static KernelSysvIpcHost sysv_host(void) {
+    bool checkpoint = darwin_checkpoint_memory_active();
+    return (KernelSysvIpcHost){
+        .memory = task.memory,
+        .open_backing = sysv_open_backing,
+        .unlock = sysv_unlock,
+        .lock = sysv_lock,
+        .map_add = sysv_map_add,
+        .map_remove = sysv_map_remove,
+        .map_shared = checkpoint ? map_sysv_checkpoint : NULL,
+        .unmap_shared = checkpoint ? unmap_sysv_checkpoint : NULL,
+    };
+}
+
+static int restore_sysv_checkpoint(SnapshotReader *in, const MmSpace *space) {
+    KernelSysvIpcHost host = sysv_host();
+    return kernel_sysvipc_snapshot_restore(&host, in, space->low, space->high);
+}
+
 static int64_t guest_msync(uint64_t start, uint64_t length, uint64_t flags) {
     // Linux: MS_ASYNC=1, MS_INVALIDATE=2, MS_SYNC=4
     if ((flags & ~UINT64_C(7)) || (flags & 5u) == 5u) return -LINUX_EINVAL;
@@ -1530,14 +1655,7 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
         return 0;
     }
     case GUEST_SYSV_IPC: {
-        KernelSysvIpcHost shost = {
-            .memory = task.memory,
-            .open_backing = sysv_open_backing,
-            .unlock = sysv_unlock,
-            .lock = sysv_lock,
-            .map_add = sysv_map_add,
-            .map_remove = sysv_map_remove,
-        };
+        KernelSysvIpcHost shost = sysv_host();
         return kernel_sysvipc_op(&shost, args[0], args + 1);
     }
     default: return -38;
