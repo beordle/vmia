@@ -1,8 +1,8 @@
 #include "win_hal.h"
 #include "threads.h"
-#include "../../core/epoll.h"
+#include "../../core/event/epoll.h"
 #include "../../core/errno_map.h"
-#include "../../core/pipe.h"
+#include "../../core/event/pipe.h"
 
 #include <bcrypt.h>
 #include <string.h>

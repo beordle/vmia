@@ -6,7 +6,7 @@
 // messages (SCM_RIGHTS, SCM_CREDENTIALS), blocking, poll and epoll, SIGPIPE. core/socket.c sends
 // every AF_UNIX call here when the process has an instance's AF_UNIX sockets (Instance.unix_sockets).
 
-#include "../fd_table.h"
+#include "../fd/fd_table.h"
 #include "unix.h"
 
 struct GuestSockets;

@@ -5,7 +5,7 @@
 // that hands out tids, counts the threads and visits them (for the signals sent to them,
 // host/win32/signals.c). Each worker embeds a WindowsGuestThread in its own thread object.
 
-#include "../../core/futex.h"
+#include "../../core/event/futex.h"
 #include "../../core/task.h"
 
 #include <stddef.h>
@@ -55,7 +55,7 @@ void windows_threads_lock(void);
 void windows_threads_unlock(void);
 
 // A signal was posted that `task` may take, or it is to end (HostThread.interrupt): its
-// interruptible wait, kernel (core/waiter.h) or host (windows_wait_interruptible), ends, and guest
+// interruptible wait, kernel (core/event/waiter.h) or host (windows_wait_interruptible), ends, and guest
 // code it runs stops at a safe point where the engine can deliver signals
 // (windows_threads_set_kick). Called with the registry locked, or with the thread in its
 // process's thread list (KernelProcess.tasks) under that list's locks, so that the thread stays.

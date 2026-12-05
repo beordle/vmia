@@ -25,7 +25,7 @@ _Static_assert(POLLIN == GUEST_EVENT_IN && POLLPRI == 0x002 && POLLOUT == GUEST_
 
 static KernelEpollRegistry registry;
 
-// ---- What core/epoll.c asks of host files (KernelHostPollOps) -----------------------------------
+// ---- What core/event/epoll.c asks of host files (KernelHostPollOps) -----------------------------------
 
 // The host descriptor behind a host file or a guest socket (core/socket.h); -1 for anything else.
 static int host_fd(const GuestFdResource *resource) {

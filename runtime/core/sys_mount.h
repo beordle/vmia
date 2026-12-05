@@ -13,7 +13,7 @@
 //
 // Both return what the system call returns.
 
-#include "fs.h"
+#include "fd/files.h"
 
 int64_t kernel_sys_mount(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]);
 int64_t kernel_sys_umount(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]);

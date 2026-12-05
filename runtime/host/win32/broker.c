@@ -2,7 +2,7 @@
 #include "children.h"
 #include "signals.h"
 #include "worker_options.h"
-#include "../../core/broker.h"
+#include "../../core/instance/broker.h"
 #include "../../core/errno_map.h"
 
 #include <bcrypt.h>

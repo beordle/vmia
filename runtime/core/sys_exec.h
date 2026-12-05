@@ -5,8 +5,8 @@
 // with "#!" scripts resolved to their interpreter as Linux does, and the argument and environment
 // strings it starts with. The host loads the ELF file and replaces the process image.
 
-#include "fs.h"
-#include "sys_file.h"
+#include "fd/files.h"
+#include "fd/sys_file.h"
 #include "guest.h"
 
 typedef struct {

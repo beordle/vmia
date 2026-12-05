@@ -44,13 +44,13 @@
 //
 // The Linux host is for development and verification, not a product: there is no launcher and
 // no sandbox beyond the root directory (refactor/06-hosts.md). Open files are host files
-// (host/posix/host_file.h); core/ answers every file system call (core/sys_file.h).
+// (host/posix/host_file.h); core/ answers every file system call (core/fd/sys_file.h).
 //
 // Each guest thread is a host thread, and fork is the host's fork: a child process is a copy of
 // this worker. A vfork child runs in its parent's worker until it calls execve or exits
 // (start_vfork). execve replaces the guest program in this worker (host/linux/program.h).
 //
-// Guest pids and tids are the instance's own, from its process table (core/process_table.h),
+// Guest pids and tids are the instance's own, from its process table (core/instance/process_table.h),
 // which lives in memory the first worker maps shared before any fork: the first process is pid 1,
 // whatever the host numbers it. The table knows each one's host pid and tid; core/ routes kill and
 // tgkill through it, and the senders' host pids in signals the host delivers are translated back
@@ -88,22 +88,22 @@
 #include "../abi/x86_64/context.h"
 #include "../core/abi_wire.h"
 #include "../core/clock.h"
-#include "../core/epoll.h"
+#include "../core/event/epoll.h"
 #include "../core/errno_map.h"
 #include "../core/exec_record.h"
-#include "../core/fasync.h"
+#include "../core/fd/fasync.h"
 #include "../core/fs/indexfs.h"
 #include "../core/fs/overlayfs.h"
-#include "../core/futex.h"
+#include "../core/event/futex.h"
 #include "../core/guest.h"
 #include "../core/host.h"
-#include "../core/instance.h"
+#include "../core/instance/instance.h"
 #include "../core/mm.h"
 #include "../core/net/dns.h"
 #include "../core/net/egress.h"
 #include "../core/snapshot.h"
 #include "../core/socket.h"
-#include "../core/sys_file.h"
+#include "../core/fd/sys_file.h"
 #include "../core/sys_process.h"
 #include "../core/sys_task.h"
 #include "../core/sys_signal.h"
@@ -212,10 +212,10 @@ static _Noreturn void fail(const char *message) {
     _exit(EXIT_WORKER_FAILURE);
 }
 
-// The process's locks are core's, in coarse mode (core/kernel_lock.h): the process lock
-// (KernelLocks.big) is held while a system call runs, at a safe point and while a thread ends,
-// and dropped while it blocks in the host (kernel_block_hooks, kernel_block_begin). The address
-// space's lock (KernelLocks.mm) is host/linux/memory.h's.
+// The process's locks are core's, in fine mode as the Windows x64 worker's (core/event/kernel_lock.h):
+// each system call takes those of its class, a safe point and the end of a thread theirs, and a
+// call lets go of them while it blocks in the host (kernel_block_hooks, kernel_block_begin). The
+// address space's lock (KernelLocks.mm) is what host/linux/memory.h's changes are made under.
 
 // Guest sockets are host sockets (core/socket.h); those on the guest's own addresses are the
 // instance's loopback network (core/net/loopback.h). AF_UNIX sockets are the instance's own, in
@@ -415,7 +415,7 @@ static int64_t futex(KernelTask *task, const uint64_t args[6]) {
     return blocking_until(task, SYS_futex, args, 3, KERNEL_CLOCK_MONOTONIC);
 }
 
-// The words of PI futexes and robust lists (core/futex.h, KernelFutexWords) are host futexes:
+// The words of PI futexes and robust lists (core/event/futex.h, KernelFutexWords) are host futexes:
 // core/ reads and writes them as guest tids, and its waiters sleep in the host kernel on the
 // shared key, which every process that maps the word reaches (a process-shared mutex). A wait
 // ends for a signal or a kick as any blocking call does.
@@ -453,7 +453,7 @@ static int64_t sleep_until(KernelTask *task, const uint64_t args[6]) {
     return blocking_until(task, SYS_clock_nanosleep, args, 2, (uint32_t)args[0]);
 }
 
-// ---- The process table (core/process_table.h) ---------------------------------------------------
+// ---- The process table (core/instance/process_table.h) ---------------------------------------------------
 
 static void yield_host(void) { sched_yield(); }
 
@@ -589,7 +589,7 @@ static pid_t fork_watched(KernelFiles *files, KernelTask *task, int32_t pid) {
 static pid_t fork_child(KernelTask *task, int32_t pid) {
     // The instance's holders of the files the child inherits (AF_UNIX sockets) count it first:
     // those of the process the task runs for, which is a vfork child's when one becomes a process;
-    // and the holders of the objects its memory maps (core/object.h).
+    // and the holders of the objects its memory maps (core/instance/object.h).
     KernelFiles *files = kernel_files_of(task);
     const GuestMemory *memory = task->process->memory;
     int prepared = kernel_files_fork_prepare(files, pid, 0);
@@ -648,7 +648,7 @@ static void open_instance(void) {
     worker.instance.instance.open_handle = open_handle;
     worker.process.instance = &worker.instance.instance;
     worker.process.futex_words = &host_words;
-    // Shared mappings are of the instance's objects (core/object.h); their futexes are the host's.
+    // Shared mappings are of the instance's objects (core/instance/object.h); their futexes are the host's.
     worker.space.memory.objects = worker.instance.instance.objects;
 }
 
@@ -1129,7 +1129,10 @@ static __attribute__((noinline)) _Noreturn void run_on_dispatch_stack(WorkerThre
         longjmp(thread->exit, 1);
     }
     if (program) worker.engine->enter(&thread->guest, program);
-    kernel_lock_acquire(&thread->task, KSYS_LOCK_ALL); // the creator's clone call is done
+    // The creator's clone call is done once its KSYS_LOCK_ALL is let go, which KSYS_LOCK_SIGNAL (`mm` and `signals`) waits for.
+    // Not ALL itself: a writer waiting for `mm` would hold back the creator's next call (a
+    // reader) and cost the pair a context switch for each thread made.
+    kernel_lock_acquire(&thread->task, KSYS_LOCK_SIGNAL);
     kernel_lock_release(&thread->task);
     worker.engine->resume(&thread->guest);
     abort(); // enter and resume do not return
@@ -1630,7 +1633,7 @@ int main(int argc, char **argv) {
     if (page_error) fail(page_error);
     worker.process = (KernelProcess){
         .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .host = &linux_host_system, .memory = &worker.space.memory};
-    kernel_locks_init(&worker.process.locks, KERNEL_LOCKS_COARSE);
+    kernel_locks_init(&worker.process.locks, KERNEL_LOCKS_FINE);
     linux_memory_init(&worker.space, guest_abi_x86_64.page_size, GUEST_BASE, MM_ARENA_END,
                       &worker.process.locks.mm);
     open_instance();
@@ -1648,6 +1651,8 @@ int main(int argc, char **argv) {
     // Setting up the process takes no lock: no other thread runs yet, and without a current task
     // (kernel_current) the block hooks have nothing to let go of.
     guest_fd_table_init(&worker.files);
+    // Open file descriptions that fork and SCM_RIGHTS share (core/fd/description.h).
+    worker.files.descriptions = worker.instance.instance.descriptions;
     host_events_init(&worker.files, &kernel_block_hooks);
     configure_egress();
     mount_file_systems();

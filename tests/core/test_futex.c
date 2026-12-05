@@ -1,10 +1,10 @@
-// FUTEX_WAIT / FUTEX_WAKE against guest memory (core/futex.c); the PI commands and the robust
+// FUTEX_WAIT / FUTEX_WAKE against guest memory (core/event/futex.c); the PI commands and the robust
 // list walk, whose words hold guest tids that the process table answers for.
 
 #include "check.h"
 #include "errno_map.h"
-#include "futex.h"
-#include "process_table.h"
+#include "event/futex.h"
+#include "instance/process_table.h"
 #include "sys_signal.h"
 
 #include <pthread.h>

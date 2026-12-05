@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_CORE_FS_FUSE_CONN_H
 
 // A FUSE connection (refactor/12-fuse.md, section 6): the protocol between the kernel and a
-// daemon, on top of one instance channel (core/channel.h). It knows nothing of paths, file
+// daemon, on top of one instance channel (core/instance/channel.h). It knows nothing of paths, file
 // systems, devfs or descriptors.
 //
 // The connection's state is the channel's user record, in the instance's shared memory: INIT's
@@ -14,7 +14,7 @@
 // Clients (core/fs/fuse/fusefs.c) make requests; the daemon side (core/fs/fuse/dev.c, /dev/fuse)
 // reads them and writes replies. Every operation returns a value, or a negative Linux errno.
 
-#include "../../channel.h"
+#include "../../instance/channel.h"
 #include "wire.h"
 
 #include <stddef.h>

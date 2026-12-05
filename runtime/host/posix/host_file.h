@@ -1,18 +1,18 @@
 #ifndef ELF_RUNTIME_HOST_POSIX_HOST_FILE_H
 #define ELF_RUNTIME_HOST_POSIX_HOST_FILE_H
 
-// An open file, directory or stream of a POSIX host as a guest open file (core/fd_table.h): a
+// An open file, directory or stream of a POSIX host as a guest open file (core/fd/fd_table.h): a
 // GuestFdResource of kind GUEST_FILE_NATIVE whose handle is the host descriptor, which is what a
 // host maps or polls, and whose KernelFileOps do everything else core/ asks of it.
 //
 // Calls that can wait in the host (read and write of streams, fsync) drop the process locks
 // through the KernelBlockHooks the file was opened with.
 
-#include "../../core/fd_events.h"
-#include "../../core/fd_table.h"
-#include "../../core/fs.h"
+#include "../../core/fd/fd_events.h"
+#include "../../core/fd/fd_table.h"
+#include "../../core/fd/files.h"
 #include "../../core/snapshot.h"
-#include "../../core/waiter.h"
+#include "../../core/event/waiter.h"
 
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -47,7 +47,7 @@ extern const struct KernelHandoffFiles host_file_handoff;
 // guest gave the file.
 void host_stat_to_kernel(const struct stat *host, KernelStat *out);
 
-// Owners the guest gave host files (core/owner.h), which a file records in an extended attribute:
+// Owners the guest gave host files (core/fd/owner.h), which a file records in an extended attribute:
 // for the file `name` in directory `dir` (not following a symbolic link with `nofollow`), or for
 // the open file `dir` itself with name ".".
 //   host_owner_apply_at: what *status, the host's stat of the file, says once its record applies.

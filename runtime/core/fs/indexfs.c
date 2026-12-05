@@ -17,7 +17,7 @@
 #include "listing.h"
 #include "../dcache.h"
 #include "../errno_map.h"
-#include "../fd_events.h"
+#include "../fd/fd_events.h"
 #include "../host_sync.h"
 
 #include <stdio.h>

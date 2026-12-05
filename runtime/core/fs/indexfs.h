@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_CORE_INDEXFS_H
 
 // indexfs: an immutable layer whose names, stats and symbolic link targets core/ keeps, as a
-// KernelFsOps (core/fs.h; refactor/18-path-resolution.md, section 9).
+// KernelFsOps (core/fs/fs.h; refactor/18-path-resolution.md, section 9).
 //
 // An immutable layer is one that nothing changes while the instance that mounts it runs, the
 // instance included: a rootfs pack (core/fs/imagefs.h), or a host directory the worker is told is
@@ -32,7 +32,7 @@
 // calls that change names have no slot (a mount of it is read-only; an overlay changes only its
 // upper layer).
 
-#include "../fs.h"
+#include "../fd/files.h"
 
 #include <stdatomic.h>
 #include <stddef.h>

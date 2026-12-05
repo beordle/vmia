@@ -34,7 +34,7 @@
 // a version of its own beside its kind id (KERNEL_SNAPSHOT_KIND).
 
 #include "../abi/isa_policy.h"
-#include "fs.h"
+#include "fd/files.h"
 #include "mm.h"
 #include "task.h"
 
@@ -139,6 +139,10 @@ static inline int snapshot_more(const SnapshotReader *reader) {
 // upper layer, or NULL: where a restore, or a new worker of the instance (core/exec_record.h), opens
 // a tmpfs file again.
 struct KernelTmpFs *kernel_snapshot_tmpfs_named(const KernelFiles *files, const char *name);
+// The same by the identity of one of its files (kernel_tmpfs_identity_ino), with the file's inode:
+// what a shared mapping's object, or an open file description's record (core/fd/description.h),
+// names.
+struct KernelTmpFs *kernel_snapshot_tmpfs_identity(const KernelFiles *files, uint64_t identity, uint64_t *ino);
 
 // ---- Open files ----------------------------------------------------------------------------------
 //
@@ -165,7 +169,7 @@ enum {
     KERNEL_SNAPSHOT_FILE_TIMERFD = 4,
     KERNEL_SNAPSHOT_FILE_EPOLL = 5,
     KERNEL_SNAPSHOT_FILE_SIGNALFD = 6,
-    KERNEL_SNAPSHOT_FILE_PIPE = 7,       // core/pipe.c, unless recorded otherwise
+    KERNEL_SNAPSHOT_FILE_PIPE = 7,       // core/event/pipe.c, unless recorded otherwise
     KERNEL_SNAPSHOT_FILE_GENERATED = 8,  // a generated file (core/fs/kernfs.c): its text and offset
     KERNEL_SNAPSHOT_FILE_TMPFS = 9,      // a tmpfs file (core/fs/tmpfs.h): mount name, ino, offset, flags
     KERNEL_SNAPSHOT_FILE_HOST = 64,      // host kinds from here on

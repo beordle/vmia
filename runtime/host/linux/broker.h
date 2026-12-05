@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_LINUX_BROKER_H
 #define ELF_RUNTIME_LINUX_BROKER_H
 
-// The Linux worker's instance broker (refactor/13-broker.md, core/broker.h): a host process that
+// The Linux worker's instance broker (refactor/13-broker.md, core/instance/broker.h): a host process that
 // elfrun-linux forks before the instance's first guest process, and that stays what the caller
 // started and waits for. It is the host's child subreaper, so every process of the instance stays
 // its descendant, and that is what makes a host process a member. Members reach it on a
@@ -13,7 +13,7 @@
 // which ends every member (linux_broker_watch), kills the members it knows of, reaps, and exits as
 // pid 1 did. When the broker ends, the members end the same way.
 
-#include "../../core/instance.h"
+#include "../../core/instance/instance.h"
 
 // Makes the broker for the instance whose shared memory is `shared`, which this function formats,
 // and the table's host part `table_host`. Returns in the child, which goes on as the instance's
@@ -28,7 +28,7 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
 // names its parent.
 void linux_broker_watch(void);
 
-// Instance.import_handle, .hold_handle, .fetch_handle and .release_handle (core/instance.h) for
+// Instance.import_handle, .hold_handle, .fetch_handle and .release_handle (core/instance/instance.h) for
 // a member.
 int linux_broker_import(Instance *instance, int32_t from, int64_t handle, int64_t *out);
 int linux_broker_hold(Instance *instance, int64_t handle, int64_t *id);

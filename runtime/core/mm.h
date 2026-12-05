@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_MM_H
 
 #include "guest.h"
-#include "object.h"
+#include "instance/object.h"
 
 enum {
     LINUX_MREMAP_MAYMOVE   = 1u,
@@ -50,7 +50,7 @@ int mm_record_map(GuestMemory *memory, uint64_t start, uint64_t size, unsigned p
 int mm_record_map_object(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions,
                          KernelObjectId object, uint64_t offset);
 // mm_record_unmap: nothing is mapped in [start, start + size) any more.
-// Each call lets go of the objects (core/object.h) that no region names any more.
+// Each call lets go of the objects (core/instance/object.h) that no region names any more.
 int mm_record_unmap(GuestMemory *memory, uint64_t start, uint64_t size);
 // mm_record_protect: the tracked bytes of [start, start + size) now have the access bits
 // `access` (GUEST_READ | GUEST_WRITE | GUEST_EXEC); each region keeps its other flags.
@@ -133,7 +133,7 @@ typedef struct {
     // Whether the guest's open file may write the file, for a host whose handle does not say
     // (Windows): a shared mapping may only ever be writable when it may (else -LINUX_EACCES).
     int writable;
-    // What the file is (core/object.h), for a shared mapping: a tmpfs file, whose bytes are a
+    // What the file is (core/instance/object.h), for a shared mapping: a tmpfs file, whose bytes are a
     // memory object (KernelFileOps.memory_object), whose handle is `host_file` and whose size is
     // `length` (a section on Windows, which a host maps as itself rather than as a file's), or a
     // host file. A shared mapping's GuestRegion.object is the object of that key. Kind

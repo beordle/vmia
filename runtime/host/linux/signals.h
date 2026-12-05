@@ -8,9 +8,9 @@
 // a thread of the worker owns the host files the guest asked signal-driven I/O of (HostAsync).
 
 #include "engine.h"
-#include "../../core/fd_table.h"
+#include "../../core/fd/fd_table.h"
 #include "../../core/host.h"
-#include "../../core/process_table.h"
+#include "../../core/instance/process_table.h"
 #include "../../core/task.h"
 
 #include <signal.h>

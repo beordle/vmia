@@ -1,7 +1,7 @@
 #include "socket.h"
 #include "errno_map.h"
-#include "file_io.h"
-#include "instance.h"
+#include "fd/file_io.h"
+#include "instance/instance.h"
 #include "net/identity.h"
 #include "net/loopback.h"
 #include "net/egress.h"
@@ -1550,7 +1550,7 @@ int64_t guest_socket_readv(const GuestSockets *sockets, GuestFdResource resource
 }
 
 // ---- As an open file ----------------------------------------------------------------------------
-// What core/sys_file.c asks of any open file: read and write as recv and send without flags,
+// What core/fd/sys_file.c asks of any open file: read and write as recv and send without flags,
 // which wait as the socket's blocking mode says, with the process locks dropped (GuestSockets).
 
 static int64_t socket_transfer(SocketObject *socket, void *buffer, size_t size, int writing) {
@@ -2366,7 +2366,7 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
         int writing = op == GUEST_SENDTO;
         if (object->type == LINUX_DGRAM) return datagram(sockets, object, args, writing);
         uint64_t flags = args[3];
-        // Out-of-band data goes out as the host's, whose receiver's owner gets SIGURG (core/fasync.h),
+        // Out-of-band data goes out as the host's, whose receiver's owner gets SIGURG (core/fd/fasync.h),
         // and comes in as the host's too (transfer).
         unsigned allowed = LINUX_MSG_DONTWAIT | LINUX_MSG_OOB | (writing ? LINUX_MSG_NOSIGNAL : LINUX_MSG_PEEK);
         // An internet socket's error queue (IP_RECVERR) is never filled here: reading it finds it

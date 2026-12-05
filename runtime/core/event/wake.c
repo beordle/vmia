@@ -1,0 +1,189 @@
+// Waking a thread of another process of the instance (core/event/wake.h).
+
+#include "wake.h"
+#include "../fd/fd_events.h"
+
+#include <string.h>
+
+enum {
+    WAKE_IN = GUEST_EVENT_IN | GUEST_EVENT_HUP | GUEST_EVENT_RDHUP | GUEST_EVENT_ERR,
+    WAKE_OUT = GUEST_EVENT_OUT | GUEST_EVENT_HUP | GUEST_EVENT_ERR,
+};
+
+void kernel_wake_init(KernelWake *wake, KernelWakeArea *area, KernelProcessTable *table, const KernelWakeHost *host,
+                      void *context) {
+    memset(wake, 0, sizeof(*wake));
+    wake->area = area;
+    wake->table = table;
+    wake->host = host;
+    wake->context = context;
+    atomic_store(&wake->doorbell, -1);
+    kernel_mutex_init(&wake->lock);
+}
+
+void kernel_wake_forked(KernelWake *wake) {
+    wake->pid = 0;
+    kernel_mutex_init(&wake->lock);
+    atomic_store(&wake->doorbell, -1);
+    wake->relay = 0;
+    for (KernelWakeWatch *watch = wake->watches; watch; watch = watch->next) kernel_wq_init(&watch->queue);
+}
+
+void kernel_wake_destroy(KernelWake *wake) {
+    int index = atomic_load(&wake->doorbell);
+    if (index >= 0 && wake->area) {
+        int32_t pid = wake->pid;
+        atomic_compare_exchange_strong(&wake->area->doorbells[index].pid, &pid, 0);
+    }
+    kernel_mutex_destroy(&wake->lock);
+}
+
+void kernel_wake_watch(KernelWake *wake, KernelWakeWatch *watch, KernelWakePoint *point) {
+    watch->point = point;
+    watch->in_seen = atomic_load(&point->in);
+    watch->out_seen = atomic_load(&point->out);
+    kernel_wq_init(&watch->queue);
+    kernel_mutex_lock(&wake->lock);
+    watch->prev = NULL;
+    watch->next = wake->watches;
+    if (wake->watches) wake->watches->prev = watch;
+    wake->watches = watch;
+    kernel_mutex_unlock(&wake->lock);
+}
+
+// The watch's bit stays: another watch of the same point may need it, and the relay clears it
+// when no watch of the point has a waiter (fan_out).
+void kernel_wake_unwatch(KernelWake *wake, KernelWakeWatch *watch) {
+    kernel_mutex_lock(&wake->lock);
+    if (watch->prev) watch->prev->next = watch->next;
+    else wake->watches = watch->next;
+    if (watch->next) watch->next->prev = watch->prev;
+    kernel_mutex_unlock(&wake->lock);
+    kernel_wq_destroy(&watch->queue);
+}
+
+static int queue_busy(KernelWaiterQueue *queue) {
+    kernel_mutex_lock(&queue->lock);
+    int busy = queue->head != NULL;
+    kernel_mutex_unlock(&queue->lock);
+    return busy;
+}
+
+// Whether a watch of `point` (in this process, under wake->lock) has a waiter.
+static int point_busy(KernelWake *wake, const KernelWakePoint *point) {
+    for (KernelWakeWatch *watch = wake->watches; watch; watch = watch->next)
+        if (watch->point == point && queue_busy(&watch->queue)) return 1;
+    return 0;
+}
+
+// Wakes the queues of the watches of `point` (NULL: of every point) that moved. The relay
+// (index >= 0) also stops this process's doorbell being rung for a point none of its watches has a
+// waiter on: its bit is cleared, and set again when a waiter came meanwhile (it may have armed
+// before the clear: it is woken to look again).
+static void fan_out(KernelWake *wake, const KernelWakePoint *point, int index) {
+    kernel_mutex_lock(&wake->lock);
+    for (KernelWakeWatch *watch = wake->watches; watch; watch = watch->next) {
+        if (point && watch->point != point) continue;
+        uint32_t in = atomic_load(&watch->point->in), out = atomic_load(&watch->point->out);
+        uint32_t events = (in != watch->in_seen ? WAKE_IN : 0) | (out != watch->out_seen ? WAKE_OUT : 0);
+        watch->in_seen = in;
+        watch->out_seen = out;
+        if (events) kernel_wq_notify(&watch->queue, events);
+    }
+    if (index >= 0 && !point) {
+        uint64_t bit = (uint64_t)1 << (index % 64);
+        for (KernelWakeWatch *watch = wake->watches; watch; watch = watch->next) {
+            _Atomic uint64_t *word = &watch->point->watchers[index / 64];
+            if (!(atomic_load(word) & bit) || point_busy(wake, watch->point)) continue;
+            atomic_fetch_and(word, ~bit);
+            if (!point_busy(wake, watch->point)) continue;
+            atomic_fetch_or(word, bit);
+            for (KernelWakeWatch *other = wake->watches; other; other = other->next)
+                if (other->point == watch->point) kernel_wq_notify(&other->queue, WAKE_IN | WAKE_OUT);
+        }
+    }
+    kernel_mutex_unlock(&wake->lock);
+}
+
+static void relay_main(void *argument) {
+    KernelWake *wake = argument;
+    int index = atomic_load(&wake->doorbell);
+    KernelWakeDoorbell *bell = &wake->area->doorbells[index];
+    for (;;) {
+        uint32_t seen = atomic_load(&bell->ring);
+        fan_out(wake, NULL, index);
+        atomic_store(&bell->sleeping, 1);
+        if (atomic_load(&bell->ring) == seen) wake->host->wait(wake->context, &bell->ring, seen);
+        atomic_store(&bell->sleeping, 0);
+    }
+}
+
+// This process's doorbell, taken at its first arm, with the relay that listens to it.
+static int doorbell(KernelWake *wake) {
+    int index = atomic_load(&wake->doorbell);
+    if (index >= 0) return index;
+    int32_t pid = wake->table ? wake->table->self : 0;
+    KernelPidRecord record;
+    if (!wake->area || pid <= 0 || kernel_ptable_get(wake->table, pid, &record)) return -1;
+    kernel_mutex_lock(&wake->lock);
+    wake->pid = pid;
+    index = atomic_load(&wake->doorbell);
+    for (int slot = 0; index < 0 && slot < KERNEL_WAKE_DOORBELLS; ++slot) { // an execve keeps its own
+        if (atomic_load(&wake->area->doorbells[slot].pid) == wake->pid) index = slot;
+    }
+    for (int slot = 0; index < 0 && slot < KERNEL_WAKE_DOORBELLS; ++slot) {
+        int32_t free_pid = 0;
+        if (atomic_compare_exchange_strong(&wake->area->doorbells[slot].pid, &free_pid, wake->pid)) index = slot;
+    }
+    if (index >= 0) {
+        KernelWakeDoorbell *bell = &wake->area->doorbells[index];
+        bell->host = record.host;
+        atomic_store(&bell->sleeping, 0);
+        atomic_store(&wake->doorbell, index);
+        if (!wake->relay && wake->host && wake->host->thread && wake->host->wait)
+            wake->relay = !wake->host->thread(wake->context, relay_main, wake);
+    }
+    kernel_mutex_unlock(&wake->lock);
+    return index;
+}
+
+void kernel_wake_arm(KernelWake *wake, KernelWakePoint *point) {
+    int index = doorbell(wake);
+    if (index < 0) return;
+    uint64_t bit = (uint64_t)1 << (index % 64);
+    if (!(atomic_load(&point->watchers[index / 64]) & bit)) atomic_fetch_or(&point->watchers[index / 64], bit);
+}
+
+void kernel_wake_notify(KernelWake *wake, KernelWakePoint *point, uint32_t events) {
+    if (events & WAKE_IN) atomic_fetch_add(&point->in, 1);
+    if (events & WAKE_OUT) atomic_fetch_add(&point->out, 1);
+    int own = wake ? atomic_load(&wake->doorbell) : -1;
+    int local = 0;
+    for (int word = 0; word < KERNEL_WAKE_DOORBELLS / 64; ++word) {
+        uint64_t bits = atomic_load(&point->watchers[word]);
+        while (bits) {
+            int bit = __builtin_ctzll(bits);
+            bits &= bits - 1;
+            int index = word * 64 + bit;
+            if (index == own) {
+                local = 1;
+                continue;
+            }
+            KernelWakeDoorbell *bell = &wake->area->doorbells[index];
+            if (!atomic_load(&bell->pid)) continue;
+            atomic_fetch_add(&bell->ring, 1);
+            if (atomic_load(&bell->sleeping) && wake->host && wake->host->wake)
+                wake->host->wake(wake->context, bell->host, &bell->ring);
+        }
+    }
+    // Without a doorbell this process has no relay either: its own waiters are woken here.
+    if (wake && (local || own < 0)) fan_out(wake, point, -1);
+}
+
+void kernel_wake_process_gone(KernelWakeArea *area, int32_t pid) {
+    if (!area || pid <= 0) return;
+    for (int slot = 0; slot < KERNEL_WAKE_DOORBELLS; ++slot) {
+        int32_t expected = pid;
+        if (atomic_compare_exchange_strong(&area->doorbells[slot].pid, &expected, 0)) return;
+    }
+}

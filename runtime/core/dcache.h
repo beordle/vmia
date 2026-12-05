@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_CORE_DCACHE_H
 
 // The directory entry cache (refactor/18-path-resolution.md): what kernel_path_resolve
-// (core/fs.c) learned of each name it looked up, as Linux's dcache keeps it, so that walking the
+// (core/fd/files.c) learned of each name it looked up, as Linux's dcache keeps it, so that walking the
 // same path again asks no file system anything.
 //
 // An entry is one name in one directory of one file system: the key is the file system, the
@@ -43,7 +43,7 @@
 // wait) and then resolves a path sees it. A process that falls more than the journal's length
 // behind, or reads an entry that is being overwritten, forgets everything.
 
-#include "fs.h"
+#include "fd/files.h"
 
 #include <stdint.h>
 
@@ -78,7 +78,7 @@ typedef struct KernelDentry KernelDentry;
 KernelFsCachePolicy kernel_dcache_policy(const KernelMount *mount, const KernelDcacheJournal *journal);
 
 // Reads the instance's journal (NULL: none) and forgets what it says changed. Before every
-// resolution; core/fs.c calls it.
+// resolution; core/fd/files.c calls it.
 void kernel_dcache_sync(KernelDcacheJournal *journal);
 
 // The entry for `name` in directory `dir` of `mount`'s file system, with a reference the caller

@@ -10,7 +10,7 @@
 #include "cred.h"
 #include "dcache.h"
 #include "guest_calls.h"
-#include "instance.h"
+#include "instance/instance.h"
 #include "task.h"
 #include "fs/imagefs.h"
 #include "fs/kernfs.h"

@@ -2,6 +2,19 @@
 
 #include "../posix/host_sync_posix.h"
 
+#include <limits.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+void kernel_rwlock_sleep(KernelRwLock *l, uint32_t seen) {
+    syscall(SYS_futex, &l->word, FUTEX_WAIT_PRIVATE, seen, NULL, NULL, 0);
+}
+
+void kernel_rwlock_wake_all(KernelRwLock *l) {
+    syscall(SYS_futex, &l->word, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+}
+
 // glibc's mutexes have no fair policy.
 void kernel_mutex_init_fair(KernelMutex *m) { pthread_mutex_init(m, NULL); }
 

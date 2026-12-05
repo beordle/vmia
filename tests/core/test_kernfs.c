@@ -4,9 +4,9 @@
 #include "abi_wire.h"
 #include "check.h"
 #include "errno_map.h"
-#include "epoll.h"
-#include "pipe.h"
-#include "instance.h"
+#include "event/epoll.h"
+#include "event/pipe.h"
+#include "instance/instance.h"
 #include "fs/builtin.h"
 
 #include <stdio.h>
@@ -52,7 +52,7 @@ static void list_fd(GuestFdTable *table, int fd, char *out, size_t cap) {
 
 static KernelFiles files;
 
-// The path-based calls the tests make, as core/sys_file.c makes them on the mount table.
+// The path-based calls the tests make, as core/fd/sys_file.c makes them on the mount table.
 static int at(const char *path, unsigned flags, KernelPath *out) {
     return kernel_path_resolve(&files, KERNEL_AT_FDCWD, path, flags, out);
 }

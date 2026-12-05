@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_CORE_OVERLAYFS_H
 
 // overlayfs: file systems stacked into one, as Linux's overlay file system stacks them
-// (Documentation/filesystems/overlayfs.rst), as a KernelFsOps (core/fs.h).
+// (Documentation/filesystems/overlayfs.rst), as a KernelFsOps (core/fs/fs.h).
 //
 // The layers are any file systems: one writable upper layer, tmpfs or a host directory, and one
 // or more lower layers that are only read, such as a rootfs image (core/fs/imagefs.h). Every layer
@@ -68,11 +68,11 @@
 // looks for one, a node with one asks the upper layer where the directory is now.
 //
 // Every call is serialized by the caller (core/'s file system calls hold the process's FD lock,
-// core/kernel_lock.h); the overlay keeps no lock of its own across the layers' calls, as a layer
+// core/event/kernel_lock.h); the overlay keeps no lock of its own across the layers' calls, as a layer
 // that blocks drops that lock. Nodes, which the cache shares between threads, change only by
 // atomic steps.
 
-#include "../fs.h"
+#include "../fd/files.h"
 
 enum { KERNEL_OVERLAY_LAYERS_MAX = 8 }; // the upper layer and the lower ones
 
