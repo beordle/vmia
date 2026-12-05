@@ -189,6 +189,7 @@ macOS 和 Windows 上的原地执行（macOS 的原地静态 PIE、双映射 JIT
 
 | 待办 | 现状 | 处理 |
 | --- | --- | --- |
+| wine 下 `jit churn`（代码空间回收，`ELFRUN_SHADOW_BANKS=6:65536`）约 10% 的运行里 guest 以状态 11 退出 | 合并前（0b8e0d8）20 次失败 2 次，合并 ofd-instance、conformance-net 后 10 次失败 1 次，频率相同；Linux worker 上不出现 | 未查。疑与回收时另一个线程仍在旧代码里有关（Windows 上靠 SuspendThread 踢线程）。检查 S 失败时单独重跑确认 |
 | ~~Windows x64 影子构建接入翻译缓存和指令策略~~ | 已完成：`--insn-policy`、`--cpu` 经 `x86_shadow_configure` 与 Linux 同一处读。翻译缓存一半已随 AOT 退役消除（05-engine.md"AOT 退役"）；`--engine` 只接受 `shadow`，`aot`、`aot-wait` 警告后照样运行 | — |
 | ~~Windows 的缓存条目不共享页~~ | 已随 AOT 退役消除（05-engine.md"AOT 退役"）：没有缓存条目了 | — |
 | ~~缓存条目由 worker 写~~ | 已随 AOT 退役消除（05-engine.md"AOT 退役"）：没有翻译缓存，worker 不再写下别的运行会执行的代码；Windows 启动器的缓存目录和 `vmiaContentCache` 能力一并删除 | — |
