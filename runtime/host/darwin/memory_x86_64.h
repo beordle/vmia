@@ -13,6 +13,14 @@ typedef struct {
 
 int darwin_x86_memory_init(DarwinX86Memory *address_space, GuestMemory *memory);
 void darwin_x86_memory_destroy(DarwinX86Memory *address_space);
+struct KernelTask;
+typedef enum {
+    DARWIN_PRIVATE_UNHANDLED,
+    DARWIN_PRIVATE_COPIED,
+    DARWIN_PRIVATE_ALREADY_WRITABLE,
+} DarwinPrivateFault;
+DarwinPrivateFault darwin_x86_private_write_fault(struct KernelTask *task, uint64_t address);
+int darwin_x86_watch_protect(uint64_t page, size_t size, int writable);
 int64_t darwin_x86_memory_call(DarwinX86Memory *address_space, const GuestFdTable *files,
                               GuestOperation op, const uint64_t args[6]);
 

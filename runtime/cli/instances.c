@@ -46,7 +46,7 @@ void resolve_guest_prog(const char *rootfs, const char *prog, char out[PATH_MAX]
         snprintf(out, PATH_MAX, "%s", prog);
         return;
     }
-    static const char *const prefixes[] = {"/bin", "/usr/bin", "/sbin", "/usr/sbin"};
+    static const char *const prefixes[] = {"/usr/local/bin", "/bin", "/usr/bin", "/sbin", "/usr/sbin"};
     for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
         char cand[PATH_MAX];
         snprintf(cand, sizeof(cand), "%s%s/%s", rootfs, prefixes[i], prog);
