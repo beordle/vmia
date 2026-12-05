@@ -1,6 +1,7 @@
 # Repository Package SHA-256
-wine pool/main/w/wine/wine-devel-amd64_11.8~noble-1_amd64.deb f4b7590f0f9e56366db5c554637a44a28014daefc158778e04d6fee3ebb6a094
-wine pool/main/w/wine/wine-devel_11.8~noble-1_amd64.deb 43a6ca1d78ee1ddf9a7a5d318cbd4ea9b210aad7fe8ec6e4af90ee91f314d558
+wine64 pool/main/w/wine/wine-devel-amd64_11.8~noble-1_amd64.deb f4b7590f0f9e56366db5c554637a44a28014daefc158778e04d6fee3ebb6a094
+wine64 pool/main/w/wine/wine-devel_11.8~noble-1_amd64.deb 43a6ca1d78ee1ddf9a7a5d318cbd4ea9b210aad7fe8ec6e4af90ee91f314d558
+wow64 pool/main/w/wine/wine-devel_11.8~resolute-1_amd64.deb df27969d9a1910504f56f477a32047623edd887b1a4904251d4fa60504c06ec3
 ubuntu pool/main/a/alsa-lib/libasound2t64_1.2.11-1ubuntu0.6_amd64.deb 6a06c3182e0299803bc51b58ba0b00ebdc675913df537a1560b3b47c4054582f
 ubuntu pool/main/b/brotli/libbrotli1_1.1.0-2ubuntu0.1_amd64.deb 70b188a86d81f30d7510aab30e25d638ed5037dded6691af1533952b71ac61de
 ubuntu pool/main/b/bzip2/libbz2-1.0_1.0.8-5.1ubuntu0.1_amd64.deb 36ee08b00b1ee5018b2fce02881b7d2d73c9b4e32990bde3388400d86c48126a
@@ -35,7 +36,8 @@ ubuntu pool/main/n/nettle/libnettle8t64_3.9.1-2.2build1.1_amd64.deb 6d97fbc19726
 ubuntu pool/main/p/p11-kit/libp11-kit0_0.25.3-4ubuntu2.2_amd64.deb e7c58aeac19d89f5f1492dfaa52b8623bcd56edc40983f5243ad56d94f477bf2
 ubuntu pool/main/s/systemd/libudev1_255.4-1ubuntu8.19_amd64.deb bab9dc308d71f6a5d7b91a50503ff3de70d49bcdad5e3aacfcbf951c88bb9260
 ubuntu pool/main/v/vulkan-loader/libvulkan1_1.3.275.0-1build1_amd64.deb ccf4fe8f4461442f27ea2494c7ae650b60bd396fec2688b0c44a27d66a222f74
-ubuntu pool/main/w/wayland/libwayland-client0_1.22.0-2.1build1_amd64.deb 6af0aed41d75149bea22fa468f01eb058ffe3e35ef07ff2f13fb88a90387881d
+ubuntu-wine64 pool/main/w/wayland/libwayland-client0_1.22.0-2.1build1_amd64.deb 6af0aed41d75149bea22fa468f01eb058ffe3e35ef07ff2f13fb88a90387881d
+ubuntu-wow64 pool/main/w/wayland/libwayland-client0_1.24.0-2_amd64.deb 094db0e190b53872e4d5310cd5fa09ca28ee3936386cd09e5f7d13e645aa12ab
 ubuntu pool/main/w/wayland/libwayland-egl1_1.22.0-2.1build1_amd64.deb 76cd17d2776428e0a0551b8f8fd954eeb3d39ca8ed2f88a38a5e4ce3ce3b2f16
 ubuntu pool/main/x/xz-utils/liblzma5_5.6.1+really5.4.5-1ubuntu0.4_amd64.deb 5bcf5da2339331e21d3f42a831e82c61c54c6b2f29804010e8d59abd0ae52167
 ubuntu pool/main/z/zlib/zlib1g_1.3.dfsg-3.1ubuntu2.3_amd64.deb 376249c8de139568221dbb242318cc8cb8f02299e3a62b7432948e1754fbddf9

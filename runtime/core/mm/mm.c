@@ -443,8 +443,12 @@ int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *sou
     }
     if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
         if (start & mask) return -LINUX_EINVAL;
-        if (!in_window(space, start, size) || stack_overlap(memory, start, size)) return -LINUX_ENOMEM;
-        if ((flags & MAP_FIXED_NOREPLACE) && !mm_range_free(memory, start, size)) return -LINUX_EEXIST;
+        if (!in_window(space, start, size)) return -LINUX_ENOMEM;
+        if (flags & MAP_FIXED_NOREPLACE) {
+            if (!mm_range_free(memory, start, size)) return -LINUX_EEXIST;
+        } else if (stack_overlap(memory, start, size)) {
+            return -LINUX_ENOMEM;
+        }
     }
     // A shared mapping is of an object of the instance (core/instance/object.h), which this process holds
     // while a region names it: a futex in it is one futex in every process that maps it

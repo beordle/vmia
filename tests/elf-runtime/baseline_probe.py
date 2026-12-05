@@ -22,7 +22,8 @@ from suite import check_x86_static, clean_environment, clean_instances, expect, 
 
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
-WINE_CHECKS = {'wine.cmd': 'cmd', 'wine.eventlog': 'eventlog', 'wine.defaultinstall': 'install'}
+WINE_CHECKS = {'wine.cmd': 'cmd', 'wine.eventlog': 'eventlog', 'wine.defaultinstall': 'install',
+               'wine.wow64': 'wow64'}
 DIRECTORY_COOKIES = 'fs.directory-cookies'
 PIPE_WAKE = 'fd.pipe-wake'
 PIPE_SIGNAL = 'fd.pipe-signal'
@@ -289,9 +290,11 @@ def run_probes(args):
                     check_windows_isolation(args.worker, temporary)
             elif name in WINE_CHECKS:
                 check = WINE_CHECKS[name]
-                result = run([sys.executable, FIXTURES.parent / 'macos_x64_wine.py', args.worker,
-                              args.wine_rootfs, '--vmia', args.vmia, '--check', check],
-                             timeout=cold_start_timeout(check) + 35)
+                command = [sys.executable, FIXTURES.parent / 'macos_x64_wine.py', args.worker,
+                           args.wine_rootfs, '--vmia', args.vmia, '--check', check]
+                if check == 'wow64' and args.wine_home:
+                    command += ['--wine-home', args.wine_home]
+                result = run(command, timeout=cold_start_timeout(check) + 35)
                 expect(result, 0)
                 row['detail'] = result.stdout.decode(errors='replace').strip()
             else:
@@ -367,6 +370,7 @@ def main():
     probe.add_argument('--out', type=Path, required=True)
     probe.add_argument('--markdown', type=Path)
     probe.add_argument('--worker', type=lambda p: Path(p).resolve())
+    probe.add_argument('--wine-home', type=Path, help='prepared Wine home for the WoW64 probe')
     probe.add_argument('--wine-rootfs', type=lambda p: Path(p).resolve(), help='clean Rosetta Alpine image with Wine')
     probe.add_argument('--vmia', type=lambda p: Path(p).resolve(), help='native macOS CLI for the Wine probe')
     probe.add_argument('--crossover-wine', type=lambda p: Path(p).resolve())

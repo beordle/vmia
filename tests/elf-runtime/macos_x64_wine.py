@@ -14,6 +14,7 @@ import tempfile
 import time
 
 
+FIXTURES = Path(__file__).resolve().parent / 'fixtures'
 CMD = '/usr/lib/wine/x86_64-windows/cmd.exe'
 EXEC = """exec /usr/bin/env VMIA_EXEC_TEST=passed /bin/sh -c '
     test "$$" = "$1" &&
@@ -25,7 +26,7 @@ EXEC = """exec /usr/bin/env VMIA_EXEC_TEST=passed /bin/sh -c '
 
 def cold_start_timeout(check):
     # Let the opt-in trace capture long runs under Wine's setupapi logging.
-    return 240 if check == 'install' else 150
+    return {'install': 240, 'wow64': 360}.get(check, 150)
 
 
 def check_dynamic_busybox(rootfs):
@@ -135,19 +136,60 @@ def check_defaultinstall(errors):
           f'RegisterDlls to cryptdlg.dll {cryptdlg - register_dlls:.3f}s)', flush=True)
 
 
+def check_wow64(runner, rootfs, vmia, compiler, gui, wine_home):
+    with tempfile.TemporaryDirectory(prefix='vmia-wine-wow64-') as directory:
+        home = Path(directory) / 'home'
+        if wine_home:
+            subprocess.run(['/bin/cp', '-cR', wine_home.resolve(strict=True), home], check=True)
+        else:
+            home.mkdir()
+        binary = home / 'win32_wow64.exe'
+        subprocess.run([compiler, 'cc', '-target', 'x86-windows-gnu', '-O2', '-nostdlib',
+                        '-Wl,--entry,start', '-Wl,--subsystem,console', '-lkernel32',
+                        FIXTURES / 'win32_wow64.c', '-o', binary], check=True)
+        with binary.open('rb') as executable:
+            header = executable.read(64)
+            executable.seek(struct.unpack_from('<I', header, 0x3c)[0])
+            pe = executable.read(26)
+            if header[:2] != b'MZ' or pe[:6] != b'PE\0\0\x4c\x01' or pe[24:26] != b'\x0b\x01':
+                raise AssertionError('WoW64 fixture must be a PE32 i386 executable')
+        command = [str(vmia.resolve(strict=True)), 'run', '--platform', 'linux/amd64']
+        if gui:
+            command.append('--gui')
+        command += ['-v', f'{home}:/root:rw', '-e', 'WINEARCH=wow64',
+                    '-e', 'WINEDLLOVERRIDES=mscoree,mshtml=', str(rootfs)]
+        environment = {**os.environ, 'VMIA_ROSETTA_WORKER': runner, 'VMIA_NO_XWAYLAND': '1'}
+        output = run_guest(command, environment, 'wine64', '/root/win32_wow64.exe',
+                           timeout=cold_start_timeout('wow64'), cli=True,
+                           forbidden_stderr=('boot event wait timed out',))
+        if output.splitlines()[-1:] != ['win32 wow64 ok']:
+            raise AssertionError(f'PE32 execution returned {output!r}')
+        print('vmia run: Wine WoW64 ran an i386 PE32 and wrote to stdout', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('elfrun', type=Path, help='VMIA universal Mach-O from build_rosetta_macos.sh')
     parser.add_argument('rootfs', type=Path, help='Alpine x86-64 rootfs with Wine installed')
-    parser.add_argument('--check', choices=('elf', 'proc', 'exec', 'hosts', 'wine', 'cmd', 'eventlog', 'install', 'all'),
+    parser.add_argument('--check', choices=('elf', 'proc', 'exec', 'hosts', 'wine', 'cmd', 'eventlog', 'install', 'wow64', 'all'),
                         default='all')
     parser.add_argument('--vmia', type=Path, help='Run the Wine cold-start check through this VMIA CLI')
+    parser.add_argument('--zig', default=os.environ.get('ZIG', 'zig'), help='Zig compiler used for the PE32 WoW64 fixture')
+    parser.add_argument('--gui', action='store_true', help='Use native Wayland for the WoW64 check')
+    parser.add_argument('--wine-home', type=Path, help='Clone a prepared Wine home for the WoW64 check')
     args = parser.parse_args()
+    if args.check == 'wow64' and not args.vmia:
+        parser.error('--check wow64 requires --vmia')
+    if (args.gui or args.wine_home) and args.check != 'wow64':
+        parser.error('--gui and --wine-home require --check wow64')
     rootfs = args.rootfs.resolve(strict=True)
     cold_boot = args.check in ('cmd', 'eventlog', 'install', 'all')
     if cold_boot:
         check_cmd_architecture(rootfs)
     runner = str(args.elfrun.resolve(strict=True))
+    if args.check == 'wow64':
+        check_wow64(runner, rootfs, args.vmia, args.zig, args.gui, args.wine_home)
+        return
     command = [runner, 'run', '--rootfs', str(rootfs)]
     environment = {'HOME': '/root', 'PATH': '/usr/bin:/bin', 'TMPDIR': '/tmp'}
     if args.check in ('elf', 'all'):

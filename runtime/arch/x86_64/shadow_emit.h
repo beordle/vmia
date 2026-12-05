@@ -68,6 +68,7 @@ typedef struct X86ThreadState {
     uint32_t use_xsaveopt; // the host's save instruction, selected at engine initialization
     uint64_t gs_base;
     uint16_t segment_selectors[6]; // ES, CS, SS, DS, FS, GS
+    uint32_t compat_tls[3][3]; // Linux GDT entries 12–14: base, limit, flags
 } X86ThreadState;
 
 _Static_assert(offsetof(X86ThreadState, fs_base) == X86_FS_BASE, "X86_FS_BASE");

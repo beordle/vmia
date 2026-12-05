@@ -41,6 +41,10 @@ check_guest 23 'static entry ok' "$out/package/elfrun" run "$out/static_entry_x8
 check_guest 23 'external arguments' "$out/package/elfrun" run "$out/static_entry_x86_64.elf" echo 'external arguments'
 "$out/package/elfrun" run "$out/red_zone_x86_64.elf"
 "$out/package/elfrun" run "$out/generated_code_x86_64.elf"
+if [ -n "${VMIA_X86_COMPAT_UNICORN:-}" ]; then
+    build_guest rosetta_compat_x86_64.S
+    "$out/package/elfrun" run "$out/rosetta_compat_x86_64.elf"
+fi
 check_guest 0 'vDSO versioned clocks and syscall parity OK' "$out/package/elfrun" run "$out/vdso.elf"
 check_guest 0 'real-time signals reached local and peer guest threads' \
     "$out/package/elfrun" run "$out/thread_signals_x86_64.elf"

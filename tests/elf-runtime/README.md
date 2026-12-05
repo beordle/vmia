@@ -576,3 +576,24 @@ cc -O2 -nostdlib -static -no-pie -Wl,-z,max-page-size=16384 \
 - **macOS ARM64**在普通签名的 App Sandbox 进程里运行，环境保持生产配置，无 `Hypervisor.framework`。单独测试寄存器、16 KiB 宿主页和 raw syscall 隔离。
 - **Windows x86-64**采用相同 Linux 语义用例，换成 x86-64 产物。Windows 后端接入后，在关闭硬件虚拟化的机器上验证 AppContainer 拒绝未经授权的宿主访问。
 - **性能**独立采样并保存原始数据。启动和 `dlopen` 耗时、计算、访存、系统调用、密集 `x18` 的改写开销分开测。先校验结果，然后比较多轮中位数。功能套件不按性能波动判失败。
+
+## Rosetta 的 Wine WoW64 回归
+
+在干净的 Alpine x64 镜像上用 `runtime/tools/wine_alpine_x64.sh ROOTFS CACHE --wow64`
+安装 Wine 11.8 的 WoW64 包。该包包含 i386 Windows DLL 和 x86-64 Unix 组件。
+
+构建测试 worker 时，将 `VMIA_X86_COMPAT_UNICORN` 指向包含 `include/unicorn`
+和 `lib/libunicorn.a` 的 Unicorn 2.1.4 安装目录。静态库和它的 JIT 后端都需要
+编译为 macOS x86-64。用 CMake 跨编译时，给 `CMAKE_C_COMPILER` 指定一个运行
+`xcrun clang -arch x86_64` 的包装脚本，让 Unicorn 的配置探针也选择 x86-64。
+64 位 ELF 继续由 VMIA 的 Rosetta worker 执行，Unicorn 运行其中的 32 位兼容模式代码。
+
+```sh
+VMIA_X86_COMPAT_UNICORN=/path/to/unicorn sh runtime/build_rosetta_macos.sh work/elfrun-wow64
+python3 tests/elf-runtime/macos_x64_wine.py work/elfrun-wow64 /path/to/alpine-x64-wow64 \
+  --vmia ./vmia --check wow64 --gui
+```
+
+用例用 Zig 构建 i386 PE32，检查 PE 头、程序退出码和 Win32 `WriteFile` 的 stdout 输出。
+加入 `--wine-home PATH` 可从已初始化的 Wine 前缀副本运行。
+`baseline_probe.py` 可用 `--case wine.wow64` 单独收集此用例。
