@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "abi/guest_abi.h"
@@ -25,6 +26,7 @@
 #include "core/event/waiter.h"
 #include "core/fd/files.h"
 #include "core/host.h"
+#include "core/task/clock.h"
 #include "core/task/sys_task.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
@@ -514,6 +516,49 @@ static int64_t pipe_guest(uint64_t address, uint64_t flags) {
     return guest_copy_out(&memory, address, guest, sizeof(guest));
 }
 
+static int64_t sleep_clock_ns(uint32_t clock) {
+    if (clock == KERNEL_CLOCK_REALTIME) return kernel_clock_realtime_ns();
+    if (clock == KERNEL_CLOCK_BOOTTIME)
+        return (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC) + kernel_clock_offset_ns();
+    return kernel_clock_monotonic_ns();
+}
+
+static int64_t sleep_guest(KernelTask *current, uint32_t clock, uint32_t flags,
+                           uint64_t request, uint64_t remainder) {
+    enum { ABSTIME = 1, NANOSECONDS = 1000000000, CLOCK_RECHECK_NS = 100000000 };
+    if (flags & ~ABSTIME) return -LINUX_EINVAL;
+    if (clock != KERNEL_CLOCK_REALTIME && clock != KERNEL_CLOCK_MONOTONIC && clock != KERNEL_CLOCK_BOOTTIME)
+        return -LINUX_EINVAL;
+    int absolute = flags & ABSTIME;
+    if (!absolute && clock == KERNEL_CLOCK_REALTIME) clock = KERNEL_CLOCK_MONOTONIC;
+
+    const GuestMemory *guest = current->process->memory;
+    int64_t value[2];
+    if (guest_copy_in(guest, request, value, sizeof(value))) return -LINUX_EFAULT;
+    if (value[0] < 0 || value[1] < 0 || value[1] >= NANOSECONDS) return -LINUX_EINVAL;
+    int64_t origin = absolute ? 0 : sleep_clock_ns(clock);
+    int64_t limit = INT64_MAX - origin - value[1];
+    int64_t deadline = value[0] > limit / NANOSECONDS ? INT64_MAX : origin + value[0] * NANOSECONDS + value[1];
+
+    KernelProcess *process = current->process;
+    for (;;) {
+        // Taking the generation before checking pending signals closes the wake-before-wait race.
+        uint32_t seen = atomic_load_explicit(&process->signal_events, memory_order_acquire);
+        int64_t now = sleep_clock_ns(clock);
+        if (now >= deadline) return 0;
+        int64_t left = deadline - now;
+        if (kernel_signal_deliverable(current)) {
+            const int64_t remaining[] = {left / NANOSECONDS, left % NANOSECONDS};
+            if (!absolute && remainder && guest_copy_out(guest, remainder, remaining, sizeof(remaining)))
+                return -LINUX_EFAULT;
+            return -LINUX_EINTR;
+        }
+        // The host wait uses a monotonic timeout. Recheck wall time and time across suspend.
+        if (clock != KERNEL_CLOCK_MONOTONIC && left > CLOCK_RECHECK_NS) left = CLOCK_RECHECK_NS;
+        process->host->thread->wait_signal(process, seen, &left);
+    }
+}
+
 static int64_t operation(KernelTask *current, GuestOperation op, const uint64_t args[6]) {
     if (op == GUEST_SENDMSG || op == GUEST_RECVMSG) {
         const GuestFdResource *resource = guest_fd_get(&descriptors, (int)(uint32_t)args[0]);
@@ -552,6 +597,10 @@ static int64_t operation(KernelTask *current, GuestOperation op, const uint64_t 
     case GUEST_GETRANDOM: return darwin_guest_random(&memory, args);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY: case GUEST_TIME:
         return linux_clock_operation(&memory, op, args, darwin_sample_clock);
+    case GUEST_NANOSLEEP:
+        return sleep_guest(current, KERNEL_CLOCK_MONOTONIC, 0, args[0], args[1]);
+    case GUEST_CLOCK_NANOSLEEP:
+        return sleep_guest(current, (uint32_t)args[0], (uint32_t)args[1], args[2], args[3]);
     default: return darwin_x86_memory_call(&address_space, &descriptors, op, args);
     }
 }

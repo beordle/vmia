@@ -29,7 +29,10 @@ static void *interrupt_reader(void *argument) {
     // Let the reader enter its syscall. Retry in the regular probe in case a
     // busy host ran the sender before the reader could start waiting.
     for (int attempt = 0; attempt < 50; ++attempt) {
-        usleep(20000);
+        if (usleep(20000)) {
+            sender->failed = 1;
+            break;
+        }
         if (atomic_load(&delivered)) break;
         if ((!attempt || !sender->single_kick) && pthread_kill(sender->reader, SIGUSR1)) {
             sender->failed = 1;
