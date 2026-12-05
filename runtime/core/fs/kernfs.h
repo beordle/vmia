@@ -48,6 +48,9 @@ typedef struct {
 // `fs` and `path` (the directory's path inside fs, "" for its root) make it usable as a dirfd.
 int kernel_listing_open(const void *fs, const char *path, KernelDirEntry *entries, size_t count, uint64_t ino,
                         int64_t fs_magic, uint64_t kflags, KernelOpened *out);
+void kernel_listing_tag(KernelOpened *opened, uintptr_t tag, uint32_t uid, uint32_t gid);
+uintptr_t kernel_generated_node_tag(KernelFsNode node);
+void kernel_generated_node_owner(KernelFsNode node, uint32_t *uid, uint32_t *gid);
 
 // Node operations of generated file systems, and the path inside fs that (dir, path) names.
 int kernel_generated_path(KernelFsNode dir, const char *path, char *out, size_t cap);

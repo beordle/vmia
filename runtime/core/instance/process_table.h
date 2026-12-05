@@ -31,6 +31,7 @@
 
 #include "core/abi_wire.h"
 #include "core/task/cred.h"
+#include "core/instance/user_namespace.h"
 
 #include <stdatomic.h>
 #include <stdint.h>
@@ -45,7 +46,9 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 4,
+    KERNEL_PID_TABLE_VERSION = 7,
+    KERNEL_PID_NS_DEPTH = 32,
+    KERNEL_PID_NAMESPACES = 128,
 };
 
 // The values of KernelPidState, KernelPidKind, KERNEL_PID_* and KERNEL_PID_TABLE_* are recorded in
@@ -116,7 +119,23 @@ typedef struct {
     // The thread's credentials (core/task/cred.h; refactor/15-credentials.md): a process record holds
     // its first thread's. Only the thread itself changes them (kernel_cred_commit), under the lock.
     KernelCredentials cred;
+    // Canonical IDs above never change across namespace boundaries. These indexes describe
+    // the same objects in each ancestor namespace, outermost first, excluding the root.
+    uint32_t pid_namespace;
+    uint64_t caught_signals; // guest handlers, used to enforce namespace-init signal rules
+    uint16_t ns_pid[KERNEL_PID_NS_DEPTH];
+    uint16_t ns_pgid[KERNEL_PID_NS_DEPTH];
+    uint16_t ns_sid[KERNEL_PID_NS_DEPTH];
 } KernelPidRecord;
+
+typedef struct {
+    uint32_t id, parent;
+    KernelUserNamespaceId owner;
+    uint32_t references;
+    int32_t init; // canonical ID of the reaper, while alive
+    uint16_t last;
+    uint8_t depth, dead;
+} KernelPidNamespace;
 
 // The program a process runs, as other processes see it in /proc/PID (core/fs/procfs.c): what
 // Linux reads from the process's memory (its arguments) or its mm (its executable) lives in
@@ -153,6 +172,9 @@ typedef struct {
     KernelPidTerminal terminals[KERNEL_PID_TERMINALS];
     KernelPidRecord records[KERNEL_PID_SLOTS];
     KernelPidProgram programs[KERNEL_PID_SLOTS]; // of the process record in the same slot
+    KernelUserNamespaces user_namespaces; // owned by records, with the same interprocess lock
+    uint32_t last_pid_namespace;
+    KernelPidNamespace pid_namespaces[KERNEL_PID_NAMESPACES];
 } KernelPidTable;
 
 enum { KERNEL_PID_TABLE_SETUID = 1 }; // execve honors set-user-ID bits (--allow-setuid)
@@ -243,6 +265,20 @@ int32_t kernel_ptable_add_process(KernelProcessTable *table, int32_t pid, int32_
                                   int64_t host, int64_t host_thread, const char *comm);
 // A new thread of process `tgid`: its tid, or -EAGAIN, -ESRCH.
 int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int64_t host_thread);
+
+// Create a namespace for a new child before its first instruction. IDs supplied to the
+// process table are canonical. These lookups translate at guest ABI boundaries.
+int kernel_ptable_new_pid_namespace(KernelProcessTable *table, int32_t child);
+int32_t kernel_ptable_pid_visible(KernelProcessTable *table, int32_t observer, int32_t target);
+int32_t kernel_ptable_pid_resolve(KernelProcessTable *table, int32_t observer, int32_t visible);
+int32_t kernel_ptable_group_visible(KernelProcessTable *table, int32_t observer, int32_t target, int session);
+int32_t kernel_ptable_group_resolve(KernelProcessTable *table, int32_t observer, int32_t visible);
+uint32_t kernel_ptable_pidns_id(KernelProcessTable *table, int32_t pid);
+void kernel_ptable_caught_signal(KernelProcessTable *table, int32_t pid, int signal, int caught);
+int kernel_ptable_init_signal_allowed(KernelProcessTable *table, int32_t sender, int32_t target, int signal);
+static inline uint64_t kernel_pidns_ino(uint32_t id) {
+    return id ? UINT64_C(0x200000000) + id : UINT64_C(0xeffffffc);
+}
 // What the host now knows of `id`: its host process (0 keeps the one it has) and thread (0 keeps
 // the one it has, unless the host process changes).
 int kernel_ptable_set_host(KernelProcessTable *table, int32_t id, int64_t host, int64_t host_thread);
@@ -329,8 +365,21 @@ int32_t kernel_ptable_pid_of_host(const KernelProcessTable *table, int64_t host)
 
 // ---- Credentials --------------------------------------------------------------------------------
 
-// Thread `id` has credentials `cred` now (kernel_cred_commit). 0, or -ESRCH.
+// Thread `id` has credentials `cred` now (kernel_cred_commit). The table holds
+// the namespace reference, and a failed update leaves the old credentials in place.
 int kernel_ptable_set_cred(KernelProcessTable *table, int32_t id, const KernelCredentials *cred);
+// Moves a process with only one task into a newly created child user namespace.
+// The returned credentials are a copy of the committed process record.
+int kernel_ptable_new_user_namespace(KernelProcessTable *table, int32_t pid, KernelCredentials *out);
+int kernel_ptable_open_userns_file(KernelProcessTable *table, int32_t pid, const KernelUserNsFile *request,
+                                  uint32_t *id);
+int kernel_ptable_userns_target(KernelProcessTable *table, int32_t pid, const KernelCredentials *caller,
+                               KernelUserNamespaceId *id);
+int kernel_ptable_pidns_target(KernelProcessTable *table, int32_t pid, const KernelCredentials *caller, uint32_t *id);
+// nsfs file ledger operations, with the process table lock already held.
+int kernel_ptable_ns_file_relative_locked(KernelProcessTable *table, const KernelUserNsFile *file,
+                                          const KernelCredentials *caller, int parent, uint32_t *id);
+void kernel_ptable_ns_file_close_locked(KernelProcessTable *table, int32_t pid, uint32_t id);
 // The instance's identity (KernelIdentity) into the table's header, and back: what a fork child
 // and a restore find there.
 void kernel_ptable_set_identity(KernelProcessTable *table, const KernelIdentity *identity);

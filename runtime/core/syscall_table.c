@@ -153,6 +153,7 @@
     BOTH(getrandom, 318, 278, MMR, BLOCK)                                          \
     /* Processes and threads */                                                    \
     BOTH(clone, 56, 220, ALL, 0)                                                   \
+    BOTH(unshare, 272, 97, ALL, 0)                                                 \
     X86(fork, 57, ALL, 0)                                                          \
     X86(vfork, 58, ALL, 0)                                                         \
     BOTH(execve, 59, 221, ALL, 0)                                                  \
@@ -167,8 +168,9 @@
     A64(setrlimit, 164, MMR, 0)                                                    \
     BOTH(prlimit64, 302, 261, MMR, 0)                                              \
     BOTH(getrusage, 98, 165, MMR, 0)                                               \
-    X86(prctl, 157, MMR, 0)                                                        \
-    A64(prctl, 167, MMR, 0)                                                        \
+    X86(prctl, 157, SIGNAL, 0)                                                        \
+    A64(prctl, 167, SIGNAL, 0)                                                        \
+    BOTH(seccomp, 317, 277, SIGNAL, 0)                                              \
     BOTH(sysinfo, 99, 179, MMR, 0)                                                 \
     BOTH(splice, 275, 76, FD, 0)                                                   \
     BOTH(tee, 276, 77, FD, 0)                                                      \

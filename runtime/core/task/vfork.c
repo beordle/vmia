@@ -1,4 +1,5 @@
 #include "core/task/vfork.h"
+#include "core/task/seccomp.h"
 #include "core/errno_map.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
@@ -18,6 +19,8 @@ typedef struct KernelVfork {
     LinuxStackT altstack;
     KernelCredentials cred; // the child's set*id calls are its own
     int has_cred;
+    struct KernelSeccompFilter *seccomp;
+    unsigned seccomp_sync_nnp;
     // The signals pending for the thread as the parent's: those it had when it vforked and those
     // sent to it since (kernel_vfork_thread_pending).
     KernelSignalQueue pending;
@@ -65,6 +68,8 @@ static KernelVfork *save_parent(KernelTask *task, void *saved) {
     record->altstack = task->altstack;
     record->cred = task->cred;
     record->has_cred = task->has_cred;
+    record->seccomp = kernel_seccomp_retain(atomic_load(&task->seccomp));
+    record->seccomp_sync_nnp = atomic_load(&task->seccomp_sync_nnp);
     record->tid = task->tid;
     record->saved = saved;
     return record;
@@ -72,6 +77,7 @@ static KernelVfork *save_parent(KernelTask *task, void *saved) {
 
 static void *release_record(KernelVfork *record) {
     void *saved = record->saved;
+    kernel_seccomp_release(record->seccomp);
     free(record->regs);
     free(record);
     return saved;
@@ -119,6 +125,11 @@ int kernel_vfork_start(KernelTask *task, KernelVforkChild *child, const GuestHos
 
 int kernel_vfork_killed(const KernelProcess *process) { return process->vfork ? process->vfork->killed : 0; }
 
+void kernel_vfork_share_fs(KernelVforkChild *child, const GuestHost *parent) {
+    kernel_files_release(&child->kernel_files);
+    child->kernel_files.fs_owner = kernel_files_context(parent->kernel_files);
+}
+
 void kernel_vfork_kill(KernelProcess *process, int signal) {
     if (process->vfork && !process->vfork->killed) process->vfork->killed = signal;
 }
@@ -160,6 +171,9 @@ void *kernel_vfork_join(KernelTask *task, int64_t *result) {
     task->has_saved_mask = 0;
     task->cred = record->cred;
     task->has_cred = record->has_cred;
+    kernel_seccomp_release(atomic_exchange(&task->seccomp, record->seccomp));
+    record->seccomp = NULL;
+    atomic_store(&task->seccomp_sync_nnp, record->seccomp_sync_nnp);
     child->vfork = NULL;
     // The host caught every signal meanwhile; the parent's dispositions say again.
     kernel_signal_route_all(parent);

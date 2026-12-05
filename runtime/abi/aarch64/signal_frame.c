@@ -65,6 +65,7 @@ _Static_assert(offsetof(RtSigFrame, uc.mcontext) == 304 &&
                sizeof(RtSigFrame) == GUEST_AARCH64_RT_SIGFRAME_BYTES, "struct rt_sigframe");
 _Static_assert(offsetof(struct GuestContext, pstate) == 33 * sizeof(uint64_t), "sigcontext order");
 
+static uint64_t program_counter(const GuestContext *regs) { return regs->pc; }
 static uint64_t stack_pointer(const GuestContext *regs) { return regs->sp; }
 
 static void set_stack_pointer(GuestContext *regs, uint64_t sp) { regs->sp = sp; }
@@ -219,6 +220,7 @@ const GuestAbi guest_abi_aarch64 = {
     .machine = GUEST_AARCH64,
     .page_size = PAGE_SIZE,
     .min_signal_stack = LINUX_MINSIGSTKSZ,
+    .program_counter = program_counter,
     .stack_pointer = stack_pointer,
     .set_stack_pointer = set_stack_pointer,
     .syscall_value = syscall_value,

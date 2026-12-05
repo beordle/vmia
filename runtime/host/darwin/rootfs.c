@@ -25,6 +25,7 @@ int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance, co
         [TMP_MOUNT] = {.prefix = "/tmp", .writable = 1},
     }};
     const char *sources[ROOTFS_MOUNT_COUNT] = {root, home, NULL};
+    char guest_tmp[sizeof(fs->scratch) + sizeof("/tmp")];
     if (instance) {
         if (!scratch_directory || !*scratch_directory) {
             strcpy(fs->scratch, "/private/tmp/elfrun-tmp.XXXXXX");
@@ -32,7 +33,15 @@ int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance, co
                 fs->scratch[0] = 0;
                 return -1;
             }
-            scratch_directory = fs->scratch;
+            // The host directory stays private, while every guest UID can use /tmp.
+            snprintf(guest_tmp, sizeof(guest_tmp), "%s/tmp", fs->scratch);
+            if (mkdir(guest_tmp, 0700) || chmod(guest_tmp, 01777)) {
+                int error = errno;
+                rootfs_destroy(fs);
+                errno = error;
+                return -1;
+            }
+            scratch_directory = guest_tmp;
         }
         sources[TMP_MOUNT] = scratch_directory;
     }

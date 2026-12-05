@@ -62,6 +62,7 @@ _Static_assert(offsetof(RtSigFrame, uc.mcontext) == 48 && offsetof(RtSigFrame, u
 _Static_assert(FXSAVE_SW_BYTES + sizeof(FpxSwBytes) == XSAVE_HEADER, "struct _fpx_sw_bytes");
 _Static_assert(offsetof(struct GuestContext, rflags) == 17 * sizeof(uint64_t), "sigcontext order");
 
+static uint64_t program_counter(const GuestContext *regs) { return regs->rip; }
 static uint64_t stack_pointer(const GuestContext *regs) { return regs->rsp; }
 
 static void set_stack_pointer(GuestContext *regs, uint64_t sp) { regs->rsp = sp; }
@@ -402,6 +403,7 @@ const GuestAbi guest_abi_x86_64 = {
     .machine = GUEST_X86_64,
     .page_size = PAGE_SIZE,
     .min_signal_stack = LINUX_MINSIGSTKSZ,
+    .program_counter = program_counter,
     .stack_pointer = stack_pointer,
     .set_stack_pointer = set_stack_pointer,
     .syscall_value = syscall_value,

@@ -75,7 +75,12 @@ typedef struct KernelFiles {
     KernelMount mounts[KERNEL_MOUNT_MAX]; // longest prefix first
     unsigned mount_count;
     KernelCwd cwd;
+    KernelCwd root; // the retained directory set by chroot, or the mount namespace root
+    GuestFileDescription *root_file;
+    int root_unavailable; // failure to duplicate a rooted mount must fail closed
     uint32_t umask;
+    // A synchronous CLONE_FS child borrows the parent's filesystem context. Its FD table stays private.
+    struct KernelFiles *fs_owner;
     // The generation of the instance's mount namespace this table last took in (kernel_files_sync).
     uint32_t space_seen;
     // Bit (n % 64) is set when a mount's prefix is (or was) n bytes long: a walk looks for a
@@ -84,6 +89,21 @@ typedef struct KernelFiles {
     // Drop and retake the process locks around a call that blocks in the host.
     const KernelBlockHooks *block;
 } KernelFiles;
+
+static inline KernelFiles *kernel_files_context(KernelFiles *files) {
+    return files->fs_owner ? files->fs_owner : files;
+}
+
+static inline const KernelFiles *kernel_files_context_const(const KernelFiles *files) {
+    return files->fs_owner ? files->fs_owner : files;
+}
+
+static inline uint32_t kernel_files_umask(const KernelFiles *files) {
+    return kernel_files_context_const(files)->umask;
+}
+
+int kernel_files_cwd_name(const KernelFiles *files, char *out, size_t size);
+int kernel_files_set_root(KernelFiles *files, const KernelMount *mount, KernelOpened *opened);
 
 void kernel_files_init(KernelFiles *files, GuestFdTable *table, GuestMachine machine,
                        const KernelBlockHooks *block);

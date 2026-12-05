@@ -10,6 +10,7 @@
 #include "../errno_map.h"
 #include "core/fd/fd_events.h"
 #include "core/fd/files.h"
+#include "core/fd/sys_file.h"
 #include "core/fs/tmpfs.h"
 #include "core/instance/instance.h"
 #include "core/event/epoll.h"
@@ -484,7 +485,31 @@ static int read_address(const GuestSockets *sockets, uint64_t address, uint64_t 
     return 0;
 }
 
-// A path name's node: found (connect, sendto: a socket the caller may write to), or made (bind).
+int kernel_unix_path_node(const KernelPath *path, uint32_t umask, int bind, KernelStat *status) {
+    const KernelMount *mount = path->mount;
+    if (bind) {
+        int error = kernel_files_mknod(path, MODE_SOCKET | (0777 & ~umask), 0);
+        if (error) return error == -LINUX_EEXIST ? -LINUX_EADDRINUSE : error;
+    }
+    if (!mount->ops->stat) return -LINUX_ENOENT;
+    int error = mount->ops->stat(mount->fs, path->node, path->rest, bind, status);
+    if (error) return error;
+    if ((status->mode & MODE_TYPE) != MODE_SOCKET) return -LINUX_ECONNREFUSED;
+    // A socket on a read-only mount is still reached: only its mode counts.
+    return bind ? 0 : kernel_fs_permitted(status->mode, status->uid, status->gid, KERNEL_ACCESS_WRITE);
+}
+
+void kernel_unix_path_rollback(const KernelPath *path, const KernelStat *created) {
+    const KernelMount *mount = path->mount;
+    KernelStat current;
+    if (mount->ops->unlink && mount->ops->stat &&
+        !mount->ops->stat(mount->fs, path->node, path->rest, 1, &current) &&
+        current.dev == created->dev && current.ino == created->ino &&
+        !mount->ops->unlink(mount->fs, path->node, path->rest, 0)) {
+        kernel_path_changed(path);
+    }
+}
+
 static int path_node(const GuestSockets *sockets, Address *address, int make) {
     KernelFiles *files = sockets->kernel_files;
     if (!files) return make ? -LINUX_EOPNOTSUPP : -LINUX_ENOENT;
@@ -492,22 +517,8 @@ static int path_node(const GuestSockets *sockets, Address *address, int make) {
     int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, address->path, make ? KERNEL_PATH_ENTRY : KERNEL_PATH_FOLLOW,
                                     &path);
     if (error) return error;
-    const KernelMount *mount = path.mount;
     KernelStat status;
-    if (make) {
-        if (mount->flags & KERNEL_MOUNT_READ_ONLY) error = -LINUX_EROFS;
-        else if (!*path.rest && path.node.handle == mount->root.handle) error = -LINUX_EADDRINUSE;
-        else if (!mount->ops->mknod) error = -LINUX_EPERM;
-        else error = mount->ops->mknod(mount->fs, path.node, path.rest, MODE_SOCKET | (0777 & ~files->umask), 0);
-        if (!error) kernel_path_changed(&path);
-        if (error == -LINUX_EEXIST) error = -LINUX_EADDRINUSE;
-    }
-    if (!error) error = mount->ops->stat ? mount->ops->stat(mount->fs, path.node, path.rest, make, &status) : -LINUX_ENOENT;
-    if (!error && !make) {
-        if ((status.mode & MODE_TYPE) != MODE_SOCKET) error = -LINUX_ECONNREFUSED;
-        // A socket on a read-only mount is still reached: only its mode counts.
-        else error = kernel_fs_permitted(status.mode, status.uid, status.gid, KERNEL_ACCESS_WRITE);
-    }
+    error = kernel_unix_path_node(&path, kernel_files_umask(files), make, &status);
     if (!error) {
         address->name.device = status.dev;
         address->name.inode = status.ino;
@@ -522,8 +533,8 @@ static void path_unmake(const GuestSockets *sockets, const Address *address) {
     if (!sockets->kernel_files ||
         kernel_path_resolve(sockets->kernel_files, KERNEL_AT_FDCWD, address->path, KERNEL_PATH_ENTRY, &path))
         return;
-    if (path.mount->ops->unlink && !path.mount->ops->unlink(path.mount->fs, path.node, path.rest, 0))
-        kernel_path_changed(&path);
+    KernelStat created = {.dev = address->name.device, .ino = address->name.inode};
+    kernel_unix_path_rollback(&path, &created);
     kernel_path_release(&path);
 }
 

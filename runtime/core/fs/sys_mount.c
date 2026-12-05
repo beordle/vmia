@@ -34,6 +34,10 @@ static struct Instance *instance_of_caller(void) {
 // The normalized absolute path of mount(2)'s or umount2(2)'s target, which must fit
 // KernelMount.prefix.
 static int target_of(KernelFiles *files, const GuestMemory *memory, uint64_t address, char *out, size_t cap) {
+    files = kernel_files_context(files);
+    // The mount table currently publishes paths in the instance's root coordinates.
+    // Refuse a mutation until it can carry the rooted lookup's dentry into that table.
+    if (files->root.mount || files->root_unavailable) return -LINUX_ENOTSUP;
     char name[KERNEL_PATH_MAX];
     char normalized[KERNEL_PATH_MAX];
     int error = guest_copy_string(memory, address, name, sizeof(name));

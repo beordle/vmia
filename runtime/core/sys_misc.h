@@ -15,7 +15,6 @@ int64_t sched_getaffinity_guest(const GuestMemory *memory, const uint64_t args[6
 int64_t sched_getparam_guest(const GuestMemory *memory, uint64_t address);
 int64_t getcpu_guest(const GuestMemory *memory, const uint64_t args[6]);
 int64_t splice_guest(const GuestHost *host, uint64_t fd_in, uint64_t fd_out);
-int64_t chroot_guest(const GuestMemory *memory, uint64_t path_addr);
 int64_t signalfd_guest(KernelTask *task, const GuestHost *host,
                        const uint64_t args[6], int has_flags);
 int64_t inotify_init_guest(const GuestHost *host, uint32_t flags);

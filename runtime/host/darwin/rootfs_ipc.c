@@ -36,6 +36,11 @@ typedef struct {
 
 static int socket_query(unsigned query) { return query >= ROOTFS_SOCKET_BIND; }
 
+static int socket_argument(unsigned query) {
+    return query == ROOTFS_SOCKET_BIND || query == ROOTFS_SOCKET_CONNECT ||
+           query == ROOTFS_SOCKET_BIND_INODE || query == ROOTFS_SOCKET_CONNECT_INODE;
+}
+
 int rootfs_host_error(int error) {
     error = -error;
     if (error <= LINUX_ERANGE) return error;
@@ -109,7 +114,7 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
             packet.header.node_fds |= 1u << i;
             fds[count++] = request->nodes[i].fd;
         }
-    if (query == ROOTFS_SOCKET_BIND || query == ROOTFS_SOCKET_CONNECT) fds[count++] = request->socket;
+    if (socket_argument(query)) fds[count++] = request->socket;
     int pipe_fd = -1;
     size_t length = first_length + next_length;
     size_t bytes = sizeof(packet.header);
@@ -161,7 +166,8 @@ static int unpack(const Rootfs *fs, const RootfsMessage *message, size_t bytes, 
                                .mode = packet->mode, .times = {packet->times[0], packet->times[1]}, .socket = -1};
     size_t used = 1;
     // Only the queries of two paths take a second node.
-    int nodes = query == ROOTFS_RENAME || query == ROOTFS_LINK ? 2 : query == ROOTFS_MOUNTS ? 0 : 1;
+    int by_inode = query == ROOTFS_SOCKET_BIND_INODE || query == ROOTFS_SOCKET_CONNECT_INODE;
+    int nodes = query == ROOTFS_RENAME || query == ROOTFS_LINK ? 2 : (by_inode || query == ROOTFS_MOUNTS) ? 0 : 1;
     for (int i = 0; i < 2; ++i) {
         request->nodes[i] = (RootfsNode){.fd = -1, .mount = packet->mounts[i]};
         if (i >= nodes) {
@@ -174,7 +180,7 @@ static int unpack(const Rootfs *fs, const RootfsMessage *message, size_t bytes, 
         }
         if (query != ROOTFS_SOCKET_NAME && rootfs_check_node(fs, request->nodes[i])) return EACCES;
     }
-    if (query == ROOTFS_SOCKET_BIND || query == ROOTFS_SOCKET_CONNECT) {
+    if (socket_argument(query)) {
         if (used == count) return EINVAL;
         request->socket = fds[used++];
     }
@@ -224,6 +230,8 @@ static int received(const Rootfs *fs, const RootfsMessage *message, size_t bytes
     }
     if (socket_query(request.query)) {
         if (!local) return EINVAL;
+        if (request.query == ROOTFS_SOCKET_BIND_INODE || request.query == ROOTFS_SOCKET_CONNECT_INODE)
+            return local_namespace_inode(local, request.query, request.paths[0], request.paths[1], request.socket);
         return local_namespace_query(local, fs, request.query, request.nodes[0], request.paths[0], request.socket,
                                      reply);
     }

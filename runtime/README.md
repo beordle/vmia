@@ -110,6 +110,8 @@ Every guest runs through the shadow engine: guest code pages are data to the hos
 In-place execution has been removed on every host ([refactor/01-engines.md](refactor/01-engines.md)). The former Unicorn backend for fixed-address ELF and its load-time AOT are archived in [archive/exec-legacy](../archive/exec-legacy/README.md).
 
 ### UDP, DNS and the Claude Code installer on macOS
+Set `VMIA_PROXY=socks5h://127.0.0.1:1080` when starting a network-enabled macOS instance to route its external TCP and UDP through SOCKS5. The default DNS rules synthesize fake IP addresses for hostnames and send the names to the proxy. A failed proxy connection returns an error to the guest. Guest loopback and Unix sockets stay local.
+
 
 The network-enabled worker uses Darwin IPv4 and IPv6 UDP sockets. The Linux FD layer preserves the datagram boundary, source address and truncation semantics, and passes socket readiness to the same poll and epoll providers. Guest resolvers read the rootfs's `/etc/resolv.conf`. Use nameservers the host can reach. The live regression copies an explicit resolver configuration into a disposable rootfs.
 

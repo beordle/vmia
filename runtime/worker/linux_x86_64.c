@@ -107,6 +107,7 @@
 #include "core/fd/sys_file.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_task.h"
+#include "core/task/seccomp.h"
 #include "core/task/sys_signal.h"
 #include "core/task/vfork.h"
 #include "core/task/task.h"
@@ -542,6 +543,7 @@ static void *thread_main(void *argument) {
     WorkerThread *thread = start->thread;
     thread->guest.tid = (uint32_t)gettid();
     run_thread(thread, NULL, start);
+    kernel_seccomp_clear(&thread->task);
     free(thread);
     return NULL;
 }
@@ -561,6 +563,7 @@ static int64_t clone_thread(LinuxGuestThread *parent, const uint64_t args[6]) {
         child->guest.clear_child_tid = (uint32_t *)(uintptr_t)request.child_tid;
     int error = worker.engine->clone(parent, &child->guest, request.stack);
     if (error) {
+        kernel_seccomp_clear(&child->task);
         free(child);
         return error;
     }
@@ -584,6 +587,7 @@ static int64_t start_thread(WorkerThread *child) {
     }
     if (error) {
         worker.engine->detach(&child->guest);
+        kernel_seccomp_clear(&child->task);
         free(child);
         return error;
     }
@@ -649,7 +653,10 @@ static int64_t start_vfork(KernelTask *task, const KernelCloneArgs *request) {
     sigset_t all, previous;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &previous);
-    int error = kernel_vfork_start(task, &child->child, host_of(task), sockets_of(task), NULL);
+    const GuestHost *parent_host = host_of(task);
+    int error = kernel_vfork_start(task, &child->child, parent_host, sockets_of(task), NULL);
+    if (!error && (request->flags & KERNEL_CLONE_FS))
+        kernel_vfork_share_fs(&child->child, parent_host);
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
     if (error) {
         free(child);
@@ -737,6 +744,7 @@ static void become_child_process(KernelTask *task, int32_t pid) {
         guest_fd_table_restore(&worker.files, &child->files);
         kernel_files_move(&worker.kernel_files, &child->kernel_files);
     }
+    kernel_seccomp_after_fork(&worker.process, task);
     kernel_vfork_become(task, &worker.process, release_vfork_chain);
     kernel_task_alone(task);
     linux_broker_watch(); // the watch it inherited names its parent
@@ -911,6 +919,7 @@ static const GuestHost host = {
     .events = &host_events,
     .kernel_files = &worker.kernel_files,
     .operation = operation,
+    .clone_fs_vfork = 1,
 };
 
 // Whether munmap ends the thread: musl's __unmapself unmaps the thread's own stack, then calls
@@ -933,7 +942,7 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
     KernelTask *task = &worker_thread(thread)->task;
     guest_vdso_clock_tick(); // the vDSO's clocks kept current, before the call takes any lock
     GuestSyscallResult result = linux_x86_64_syscall(task, host_of(task), call);
-    if (call->number == 11 && result.value == 0 && !result.exited && unmap_exits_thread(call))
+    if (call->number == 11 && result.value == 0 && !result.seccomp_blocked && !result.exited && unmap_exits_thread(call))
         result.exited = GUEST_EXIT_THREAD;
     if (result.exited && kernel_vfork_active(task->process)) {
         // A vfork child that exits becomes a process only to end with its status.

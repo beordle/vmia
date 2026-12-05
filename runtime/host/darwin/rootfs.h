@@ -42,6 +42,8 @@ enum RootfsQuery {
     ROOTFS_SOCKET_CONNECT, // node, path, the socket
     ROOTFS_SOCKET_UNLINK,  // node, path
     ROOTFS_SOCKET_NAME,    // path: the host path a guest socket is bound to
+    ROOTFS_SOCKET_BIND_INODE,    // guest sockaddr, inode key, socket
+    ROOTFS_SOCKET_CONNECT_INODE, // guest sockaddr, inode key, socket
     ROOTFS_QUERY_COUNT,
 };
 

@@ -7,12 +7,13 @@
 // ---- siginfo_t ----
 
 // Which member of siginfo_t's union a signal's info is in, by its number and code.
-typedef enum { SIGINFO_KILL, SIGINFO_CHILD, SIGINFO_FAULT, SIGINFO_TIMER, SIGINFO_QUEUE, SIGINFO_POLL } SiginfoLayout;
+typedef enum { SIGINFO_KILL, SIGINFO_CHILD, SIGINFO_FAULT, SIGINFO_TIMER, SIGINFO_QUEUE, SIGINFO_POLL, SIGINFO_SYS } SiginfoLayout;
 
 static SiginfoLayout layout_of(int signo, int32_t code) {
-    enum { SIGILL_ = 4, SIGTRAP_ = 5, SIGBUS_ = 7, SIGFPE_ = 8, SIGSEGV_ = 11, SIGCHLD_ = 17 };
+    enum { SIGILL_ = 4, SIGTRAP_ = 5, SIGBUS_ = 7, SIGFPE_ = 8, SIGSEGV_ = 11, SIGCHLD_ = 17, SIGSYS_ = 31 };
     enum { SI_QUEUE_ = -1, SI_TIMER_ = -2, SI_MESGQ_ = -3 };
     int by_kernel = code > 0;
+    if (by_kernel && signo == SIGSYS_) return SIGINFO_SYS;
     if (by_kernel && signo == SIGCHLD_) return SIGINFO_CHILD;
     if (by_kernel && (signo == SIGSEGV_ || signo == SIGBUS_ || signo == SIGILL_ || signo == SIGFPE_ || signo == SIGTRAP_))
         return SIGINFO_FAULT;
@@ -35,6 +36,11 @@ void kernel_siginfo_encode(const LinuxSignalfdSiginfo *in, LinuxSigInfo *out) {
         out->child.status = in->ssi_status;
         out->child.utime = (int64_t)in->ssi_utime;
         out->child.stime = (int64_t)in->ssi_stime;
+        break;
+    case SIGINFO_SYS:
+        out->sigsys.address = in->ssi_call_addr;
+        out->sigsys.nr = in->ssi_syscall;
+        out->sigsys.arch = in->ssi_arch;
         break;
     case SIGINFO_FAULT: out->fault.address = in->ssi_addr; break;
     case SIGINFO_TIMER:
@@ -70,6 +76,11 @@ void kernel_siginfo_decode(const LinuxSigInfo *in, LinuxSignalfdSiginfo *out) {
         out->ssi_status = in->child.status;
         out->ssi_utime = (uint64_t)in->child.utime;
         out->ssi_stime = (uint64_t)in->child.stime;
+        break;
+    case SIGINFO_SYS:
+        out->ssi_call_addr = in->sigsys.address;
+        out->ssi_syscall = in->sigsys.nr;
+        out->ssi_arch = in->sigsys.arch;
         break;
     case SIGINFO_FAULT: out->ssi_addr = in->fault.address; break;
     case SIGINFO_TIMER:

@@ -25,6 +25,7 @@ struct GuestSockets;
 struct KernelEpollRegistry;
 typedef struct GuestFdTable GuestFdTable;
 typedef struct GuestFileDescription GuestFileDescription;
+typedef struct GuestFdResource GuestFdResource;
 
 typedef struct KernelFileOps {
     // Who shares the object (core/scope.h). Every table sets it.
@@ -81,6 +82,8 @@ typedef struct KernelFileOps {
     int64_t (*next_deadline_ns)(void *obj); // >= 0 for active timerfd, -1 otherwise
     int (*set_flags)(void *obj, unsigned open_flags);
     int (*get_flags)(void *obj);
+    // Open a new description of the same inode through a procfs descriptor link.
+    int (*reopen)(void *obj, uint64_t flags, GuestFdResource *out);
     int (*stat)(void *obj, KernelStat *out);
     int (*statfs)(void *obj, KernelStatfs *out);
     int (*fsync)(void *obj, int data_only);
@@ -141,7 +144,6 @@ typedef struct KernelFileOps {
     void (*close)(void *obj);
 } KernelFileOps;
 
-typedef struct GuestFdResource GuestFdResource;
 struct GuestFdResource {
     uintptr_t handle;
     void *metadata;

@@ -56,7 +56,7 @@ static void test_identity(void) {
 static void test_setuid(void) {
     // root's setuid sets every uid and, without keepcaps, clears the capabilities.
     KernelCredentials cred = root();
-    CHECK_EQ(kernel_cred_setuid(&cred, 1000), 0);
+    CHECK_EQ(kernel_cred_setuid(&cred, 1000, 0), 0);
     CHECK_EQ(cred.uid, 1000);
     CHECK_EQ(cred.euid, 1000);
     CHECK_EQ(cred.suid, 1000);
@@ -65,38 +65,38 @@ static void test_setuid(void) {
     CHECK_EQ(cred.cap_effective, 0);
     CHECK_EQ(cred.cap_bounding, KERNEL_CAP_FULL);
     // There is no way back.
-    CHECK_EQ(kernel_cred_setuid(&cred, 0), -LINUX_EPERM);
+    CHECK_EQ(kernel_cred_setuid(&cred, 0, 0), -LINUX_EPERM);
     CHECK_EQ(cred.uid, 1000);
 
     // A user may set the effective uid to its real or saved uid only.
     cred = user(1000);
-    CHECK_EQ(kernel_cred_setresuid(&cred, KEEP, KEEP, 2000), -LINUX_EPERM);
-    CHECK_EQ(kernel_cred_setuid(&cred, 2000), -LINUX_EPERM);
-    CHECK_EQ(kernel_cred_setuid(&cred, 1000), 0);
+    CHECK_EQ(kernel_cred_setresuid(&cred, KEEP, KEEP, 2000, 0), -LINUX_EPERM);
+    CHECK_EQ(kernel_cred_setuid(&cred, 2000, 0), -LINUX_EPERM);
+    CHECK_EQ(kernel_cred_setuid(&cred, 1000, 0), 0);
 
     // setresuid keeping a saved uid of 0: the permitted set stays, the effective one goes, and
     // setting the effective uid back to 0 restores it.
     cred = root();
-    CHECK_EQ(kernel_cred_setresuid(&cred, 1000, 1000, 0), 0);
+    CHECK_EQ(kernel_cred_setresuid(&cred, 1000, 1000, 0, 0), 0);
     CHECK_EQ(cred.suid, 0);
     CHECK_EQ(cred.cap_effective, 0);
     CHECK_EQ(cred.cap_permitted, KERNEL_CAP_FULL);
-    CHECK_EQ(kernel_cred_setresuid(&cred, KEEP, 0, KEEP), 0);
+    CHECK_EQ(kernel_cred_setresuid(&cred, KEEP, 0, KEEP, 0), 0);
     CHECK_EQ(cred.euid, 0);
     CHECK_EQ(cred.cap_effective, KERNEL_CAP_FULL);
 
     // setreuid: changing the real uid (or the effective one to other than the real) sets the saved
     // uid to the new effective one.
     cred = root();
-    CHECK_EQ(kernel_cred_setreuid(&cred, 1000, 2000), 0);
+    CHECK_EQ(kernel_cred_setreuid(&cred, 1000, 2000, 0), 0);
     CHECK_EQ(cred.uid, 1000);
     CHECK_EQ(cred.euid, 2000);
     CHECK_EQ(cred.suid, 2000);
     // An unprivileged swap of real and effective uids.
-    CHECK_EQ(kernel_cred_setreuid(&cred, 2000, 1000), 0);
+    CHECK_EQ(kernel_cred_setreuid(&cred, 2000, 1000, 0), 0);
     CHECK_EQ(cred.uid, 2000);
     CHECK_EQ(cred.euid, 1000);
-    CHECK_EQ(kernel_cred_setreuid(&cred, 3000, KEEP), -LINUX_EPERM);
+    CHECK_EQ(kernel_cred_setreuid(&cred, 3000, KEEP, 0), -LINUX_EPERM);
 
     // PR_SET_KEEPCAPS keeps the permitted set through setuid; the effective set still goes.
     cred = root();
@@ -106,7 +106,7 @@ static void test_setuid(void) {
     CHECK(changed);
     uint64_t get[6] = {7}; // PR_GET_KEEPCAPS
     CHECK_EQ(kernel_cred_prctl(&cred, 7, get, &changed), 1);
-    CHECK_EQ(kernel_cred_setresuid(&cred, 1000, 1000, 1000), 0);
+    CHECK_EQ(kernel_cred_setresuid(&cred, 1000, 1000, 1000, 0), 0);
     CHECK_EQ(cred.cap_permitted, KERNEL_CAP_FULL);
     CHECK_EQ(cred.cap_effective, 0);
     CHECK_EQ(kernel_cred_capset(&cred, KERNEL_CAP_BIT(KERNEL_CAP_SETUID), KERNEL_CAP_FULL, 0), 0);
@@ -141,16 +141,16 @@ static void test_setgid_groups(void) {
 static void test_fsuid(void) {
     // setfsuid returns the old id; root's fsuid leaving 0 drops the file-system capabilities.
     KernelCredentials cred = root();
-    CHECK_EQ(kernel_cred_setfsuid(&cred, 1000), 0);
+    CHECK_EQ(kernel_cred_setfsuid(&cred, 1000, 0), 0);
     CHECK_EQ(cred.fsuid, 1000);
     CHECK(!kernel_cred_capable(&cred, KERNEL_CAP_DAC_OVERRIDE));
     CHECK(!kernel_cred_capable(&cred, KERNEL_CAP_CHOWN));
     CHECK(kernel_cred_capable(&cred, KERNEL_CAP_SETUID));
-    CHECK_EQ(kernel_cred_setfsuid(&cred, 0), 1000);
+    CHECK_EQ(kernel_cred_setfsuid(&cred, 0, 0), 1000);
     CHECK(kernel_cred_capable(&cred, KERNEL_CAP_DAC_OVERRIDE));
     // A user may not take another's fsuid; the call still reports its own.
     cred = user(1000);
-    CHECK_EQ(kernel_cred_setfsuid(&cred, 0), 1000);
+    CHECK_EQ(kernel_cred_setfsuid(&cred, 0, 0), 1000);
     CHECK_EQ(cred.fsuid, 1000);
     CHECK_EQ(kernel_cred_setfsgid(&cred, 1000), 1000);
 }
@@ -197,13 +197,13 @@ static void test_exec(void) {
     // Set-ID bits count only with --allow-setuid.
     CHECK_EQ(kernel_identity_setup(NULL, NULL), 0);
     KernelCredentials cred = user(1000);
-    kernel_cred_exec(&cred, &program, 0, &secure);
+    kernel_cred_exec(&cred, &program, 0, 0, &secure);
     CHECK_EQ(cred.euid, 1000);
     CHECK_EQ(secure, 0);
 
     CHECK_EQ(kernel_identity_setup(NULL, "1"), 0);
     cred = user(1000);
-    kernel_cred_exec(&cred, &program, 0, &secure);
+    kernel_cred_exec(&cred, &program, 0, 0, &secure);
     CHECK_EQ(cred.uid, 1000);
     CHECK_EQ(cred.euid, 0);
     CHECK_EQ(cred.suid, 0);
@@ -212,18 +212,18 @@ static void test_exec(void) {
 
     // Not on a nosuid mount, nor with no_new_privs.
     cred = user(1000);
-    kernel_cred_exec(&cred, &program, 1, &secure);
+    kernel_cred_exec(&cred, &program, 0, 1, &secure);
     CHECK_EQ(cred.euid, 1000);
     CHECK_EQ(secure, 0);
     cred = user(1000);
     cred.no_new_privs = 1;
-    kernel_cred_exec(&cred, &program, 0, &secure);
+    kernel_cred_exec(&cred, &program, 0, 0, &secure);
     CHECK_EQ(cred.euid, 1000);
 
     // Set-group-ID needs the group execute bit.
     KernelStat sgid = file(0102755, 0, 50);
     cred = user(1000);
-    kernel_cred_exec(&cred, &sgid, 0, &secure);
+    kernel_cred_exec(&cred, &sgid, 0, 0, &secure);
     CHECK_EQ(cred.egid, 50);
     CHECK_EQ(cred.sgid, 50);
     CHECK_EQ(secure, 1);
@@ -231,12 +231,12 @@ static void test_exec(void) {
     // root running an ordinary file keeps its capabilities; the saved ids follow the effective.
     cred = root();
     KernelStat plain = file(0100755, 1000, 1000);
-    kernel_cred_exec(&cred, &plain, 0, &secure);
+    kernel_cred_exec(&cred, &plain, 0, 0, &secure);
     CHECK_EQ(cred.cap_effective, KERNEL_CAP_FULL);
     CHECK_EQ(secure, 0);
     // A user's ambient-less exec leaves no capabilities.
     cred = user(1000);
-    kernel_cred_exec(&cred, &plain, 0, &secure);
+    kernel_cred_exec(&cred, &plain, 0, 0, &secure);
     CHECK_EQ(cred.cap_permitted, 0);
     CHECK_EQ(kernel_identity_setup(NULL, NULL), 0);
 }

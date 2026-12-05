@@ -16,6 +16,7 @@
 #include "syscall_table.h"
 #include "core/task/vfork.h"
 #include "core/task/task.h"
+#include "core/task/seccomp.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -65,6 +66,7 @@ static int64_t operate(KernelTask *task, const GuestHost *host, GuestOperation o
     const GuestMemory *memory = task->process->memory;
     if (host->kernel_files && kernel_files_handles(op))
         return kernel_files_operation(host->kernel_files, memory, op, args);
+    if (op == GUEST_EXECVE && host->kernel_files && host->kernel_files->fs_owner) return -LINUX_ENOTSUP;
     return host->operation ? host->operation(task, op, args) : -LINUX_ENOSYS;
 }
 
@@ -144,8 +146,8 @@ static int64_t robust_list(KernelTask *task, const GuestHost *host, GuestOperati
                                        : kernel_get_robust_list(task, (int32_t)args[0], args[1], args[2]);
 }
 
-static int64_t waitid_guest(KernelTask *task, const uint64_t args[6]) {
-    return kernel_process_table(task->process) ? kernel_waitid(task, args) : -LINUX_ENOSYS;
+static int64_t waitid_guest(KernelTask *task, const GuestHost *host, const uint64_t args[6]) {
+    return kernel_process_table(task->process) ? kernel_waitid(task, args) : operate(task, host, GUEST_WAITID, args);
 }
 
 // A tid word clone writes: 4 bytes, aligned, writable.
@@ -174,6 +176,8 @@ static int64_t create_task(KernelTask *task, int kind, const uint64_t args[6], v
 static int64_t clone_guest(KernelTask *task, const GuestHost *host, KernelCloneArgs request, int kind) {
     const GuestMemory *memory = task->process->memory;
     uint64_t flags = request.flags;
+    if (kind == KERNEL_TASK_PROCESS && (flags & KERNEL_CLONE_FS) && !host->clone_fs_vfork) return -LINUX_EINVAL;
+    if ((flags & (KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWPID)) && !kernel_cred_table(task->process)) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_PARENT_SETTID) && !tid_word(memory, request.parent_tid)) return -LINUX_EFAULT;
     if ((flags & (KERNEL_CLONE_CHILD_SETTID | KERNEL_CLONE_CHILD_CLEARTID)) && !tid_word(memory, request.child_tid))
         return -LINUX_EFAULT;
@@ -716,7 +720,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
         (const uint64_t[6]){args[0], args[1], args[2]})};
     case 49: return (GuestSyscallResult){.value = operate(task, host, GUEST_CHDIR, args)};
     case 50: return (GuestSyscallResult){.value = operate(task, host, GUEST_FCHDIR, args)};
-    case 51: return (GuestSyscallResult){.value = chroot_guest(memory, args[0])};
+    case 51: return (GuestSyscallResult){.value = kernel_files_chroot(host->kernel_files, memory, args[0])};
     case 52: return (GuestSyscallResult){.value = operate(task, host, GUEST_FCHMOD, args)};
     case 53: return (GuestSyscallResult){.value = operate(task, host, GUEST_FCHMODAT,
         (const uint64_t[6]){args[0], args[1], args[2]})};
@@ -753,8 +757,9 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 91: return (GuestSyscallResult){.value = kernel_sys_capset(task, args[0], args[1])};
     case 93: return (GuestSyscallResult){.value = args[0] & 255, .exited = GUEST_EXIT_THREAD};
     case 94: return (GuestSyscallResult){.value = args[0] & 255, .exited = GUEST_EXIT_PROCESS};
-    case 95: return (GuestSyscallResult){.value = waitid_guest(task, args)};
+    case 95: return (GuestSyscallResult){.value = waitid_guest(task, host, args)};
     case 96: return (GuestSyscallResult){.value = identity(task, host, GUEST_SET_TID_ADDRESS, args)};
+    case 97: return (GuestSyscallResult){.value = kernel_sys_unshare(task, args[0])};
     case 98: return (GuestSyscallResult){.value = futex_guest(task, host, args)};
     case 99: return (GuestSyscallResult){.value = robust_list(task, host, GUEST_SET_ROBUST_LIST, args)};
     case 100: return (GuestSyscallResult){.value = robust_list(task, host, GUEST_GET_ROBUST_LIST, args)};
@@ -819,6 +824,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 165: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETRUSAGE, args)};
     case 166: return (GuestSyscallResult){.value = operate(task, host, GUEST_UMASK, args)};
     case 167: return (GuestSyscallResult){.value = prctl_task(task, args)};
+    case 277: return (GuestSyscallResult){.value = kernel_seccomp(task, (uint32_t)args[0], (uint32_t)args[1], args[2])};
     case 168: return (GuestSyscallResult){.value = getcpu_guest(memory, args)};
     case 169: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETTIMEOFDAY, args)};
     case 172: return (GuestSyscallResult){.value = identity(task, host, GUEST_GETPID, args)};
@@ -1045,6 +1051,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 137: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATFS, args)};
     case 138: return (GuestSyscallResult){.value = operate(task, host, GUEST_FSTATFS, args)};
     case 157: return (GuestSyscallResult){.value = prctl_task(task, args)};
+    case 317: return (GuestSyscallResult){.value = kernel_seccomp(task, (uint32_t)args[0], (uint32_t)args[1], args[2])};
     // Scheduling, as on aarch64: one policy (SCHED_OTHER, nice 0), which the guest cannot change,
     // and every CPU it is shown.
     case 140: return (GuestSyscallResult){.value = 20}; // getpriority (nice 0)
@@ -1066,7 +1073,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 188: case 189: case 190: case 191: case 192: case 193: case 194: case 195: case 196: case 197:
     case 198: case 199:
         return (GuestSyscallResult){.value = xattr(task, host, call->number - 188, args)};
-    case 161: return (GuestSyscallResult){.value = chroot_guest(memory, args[0])};
+    case 161: return (GuestSyscallResult){.value = kernel_files_chroot(host->kernel_files, memory, args[0])};
     case 186: return (GuestSyscallResult){.value = identity(task, host, GUEST_GETTID, args)};
     case 200: return (GuestSyscallResult){.value = kernel_tkill(task, args[0], args[1])};
     case 201: return (GuestSyscallResult){.value = operate(task, host, GUEST_TIME, args)};
@@ -1078,7 +1085,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 217: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETDENTS,
         (const uint64_t[6]){args[0], args[1], args[2]})};
     case 218: return (GuestSyscallResult){.value = identity(task, host, GUEST_SET_TID_ADDRESS, args)};
-    case 247: return (GuestSyscallResult){.value = waitid_guest(task, args)};
+    case 247: return (GuestSyscallResult){.value = waitid_guest(task, host, args)};
     case 228: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_GETTIME, args)};
     case 229: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_GETRES, args)};
     case 230: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_NANOSLEEP, args)};
@@ -1111,6 +1118,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
         (const uint64_t[6]){args[0], args[1], args[2]})};
     case 270: return (GuestSyscallResult){.value = pselect_guest(task, host, args)};
     case 271: return (GuestSyscallResult){.value = poll_guest(task, host, args, 1)};
+    case 272: return (GuestSyscallResult){.value = kernel_sys_unshare(task, args[0])};
     case 273: return (GuestSyscallResult){.value = robust_list(task, host, GUEST_SET_ROBUST_LIST, args)};
     case 274: return (GuestSyscallResult){.value = robust_list(task, host, GUEST_GET_ROBUST_LIST, args)};
     case 280: return (GuestSyscallResult){.value = operate(task, host, GUEST_UTIMENSAT,
@@ -1191,6 +1199,11 @@ static GuestSyscallResult run_syscall(KernelTask *task, const GuestHost *host, c
     task->regs = call->regs;
     kernel_current = task;
     KernelProcess *process = task->process;
+    GuestSyscallResult result;
+    if (!call->seccomp_checked && kernel_seccomp_check(task, machine, call, &result)) {
+        result.seccomp_blocked = 1;
+        return result;
+    }
     KernelSyscallInfo info = kernel_syscall_info(machine, call->number);
     if (!(info.flags & KSYS_LISTED)) return (GuestSyscallResult){.value = -LINUX_ENOSYS};
     KernelLockClass cls = (info.flags & KSYS_ENDS_VFORK) && kernel_vfork_active(process)
@@ -1204,7 +1217,8 @@ static GuestSyscallResult run_syscall(KernelTask *task, const GuestHost *host, c
         kernel_lock_release(task);
     }
     kernel_lock_acquire(task, cls);
-    GuestSyscallResult result = task->exiting ? (GuestSyscallResult){0} : dispatch(task, host, call);
+    kernel_seccomp_sync_creds(task);
+    result = task->exiting ? (GuestSyscallResult){0} : dispatch(task, host, call);
     if (task->exiting && result.exited != GUEST_EXIT_PROCESS)
         result = (GuestSyscallResult){.value = 0, .exited = GUEST_EXIT_THREAD};
     if (result.value == -LINUX_EAGAIN || result.value == -LINUX_EINPROGRESS) note_drained(task, host, machine, call);

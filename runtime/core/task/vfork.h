@@ -83,6 +83,7 @@ KernelProcess *kernel_vfork_parent(const KernelProcess *process);
 // caller's to set. 0 or -ENOMEM, with nothing left to release.
 int kernel_vfork_start(KernelTask *task, KernelVforkChild *child, const GuestHost *host, const GuestSockets *sockets,
                        void *saved);
+void kernel_vfork_share_fs(KernelVforkChild *child, const GuestHost *parent);
 
 // The signal whose default action ended the child `process` (core/task/sys_signal.c delivers it), 0
 // while it runs.

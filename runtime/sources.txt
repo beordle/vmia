@@ -59,6 +59,7 @@ core/fs/builtin.c
 core/fs/kernfs.c
 core/fs/listing.c
 core/fs/procfs.c
+core/fs/proc_userns.c
 core/fs/devfs.c
 core/fs/camera.c
 core/fs/sysfs.c
@@ -82,6 +83,7 @@ core/fs/dcache.c
 core/fd/sys_file.c
 core/fd/serial.c
 core/task/sys_task.c
+core/task/seccomp.c
 core/task/sys_exec.c
 core/task/sys_signal.c
 core/fd/fasync.c
@@ -92,6 +94,7 @@ core/net/socket.c
 core/net/socket_state.c
 core/instance/process_table.c
 core/task/cred.c
+core/instance/user_namespace.c
 core/task/sys_cred.c
 core/fd/owner.c
 core/instance/channel.c
@@ -127,9 +130,11 @@ core/fd/fd_table.c
 core/fd/file_lock.c
 core/instance/lease.c
 core/instance/process_table.c
+core/instance/user_namespace.c
 core/event/waiter.c
 core/event/wake.c
 core/task/sys_task.c
+core/task/seccomp.c
 
 # Exactly one host section goes into every build that compiles core/: the host's primitives for
 # core/.

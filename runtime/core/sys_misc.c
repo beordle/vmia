@@ -2,6 +2,7 @@
 // process's name, sched_getaffinity, sched_getparam, getcpu, splice's answer, chroot, signalfd's
 // arguments, and inotify's stand-in (sys_misc.h).
 #include "sys_misc.h"
+#include "core/task/seccomp.h"
 #include "errno_map.h"
 #include "fs/kernfs.h"
 #include "net/identity.h"
@@ -83,8 +84,6 @@ int64_t prctl_guest(const GuestMemory *memory, const uint64_t args[6]) {
         return 0;
     case 3: // PR_GET_DUMPABLE
         return 1;
-    case 21: // PR_GET_SECCOMP
-        return 0;
     case 30: // PR_GET_TIMERSLACK
         return 50000;
     case 15: { // PR_SET_NAME
@@ -111,6 +110,11 @@ int64_t prctl_task(KernelTask *task, const uint64_t args[6]) {
     enum { PR_GET_DUMPABLE = 3, PR_SET_DUMPABLE = 4, PR_SET_NAME = 15, PR_SET_CHILD_SUBREAPER = 36,
            PR_GET_CHILD_SUBREAPER = 37 };
     int option = (int)(uint32_t)args[0];
+    if (option == 21) return kernel_seccomp_mode(task); // PR_GET_SECCOMP
+    if (option == 22) { // PR_SET_SECCOMP
+        if (args[1] != 2) return -LINUX_EINVAL; // SECCOMP_MODE_FILTER
+        return kernel_seccomp(task, 1, 0, args[2]);
+    }
     int64_t credentials = kernel_sys_prctl_cred(task, args);
     if (credentials != -LINUX_ENOSYS) return credentials;
     KernelProcessTable *table = kernel_process_table(task->process);
@@ -171,14 +175,6 @@ int64_t splice_guest(const GuestHost *host, uint64_t fd_in, uint64_t fd_out) {
     if (!guest_fd_get(host->files, (int)(uint32_t)fd_in) || !guest_fd_get(host->files, (int)(uint32_t)fd_out))
         return -LINUX_EBADF;
     return -LINUX_EINVAL;
-}
-
-int64_t chroot_guest(const GuestMemory *memory, uint64_t path_addr) {
-    char p[256];
-    int err = guest_copy_string(memory, path_addr, p, sizeof(p));
-    if (err) return err;
-    if (!strcmp(p, "/") || !strcmp(p, ".")) return 0;
-    return -LINUX_EPERM;
 }
 
 int64_t signalfd_guest(KernelTask *task, const GuestHost *host,

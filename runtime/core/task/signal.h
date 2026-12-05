@@ -46,6 +46,7 @@ typedef struct {
         struct { int32_t pid; uint32_t uid; uint64_t value; } queue;
         struct { int32_t timer; int32_t overrun; uint64_t value; } timer;
         struct { uint64_t address; } fault;
+        struct { uint64_t address; int32_t nr; uint32_t arch; } sigsys;
         struct { int64_t band; int32_t fd; } poll; // signal-driven I/O (core/fd/fasync.h)
         unsigned char bytes[112];
     };

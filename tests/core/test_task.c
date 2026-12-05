@@ -50,7 +50,8 @@ static void check_clone(void) {
     CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_VM, &args), -LINUX_EINVAL);
     CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_VM | KERNEL_CLONE_FS | KERNEL_CLONE_FILES |
                                       KERNEL_CLONE_SIGHAND, &args), -LINUX_EINVAL);
-    CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | 0x20000000 /* CLONE_NEWUTS */, &args), -LINUX_EINVAL);
+    CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_NEWPID, &args), KERNEL_TASK_PROCESS);
+    CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | 0x04000000 /* CLONE_NEWUTS */, &args), -LINUX_EINVAL);
 }
 
 static int shebang(const char *head, const char *interpreter, const char *argument) {

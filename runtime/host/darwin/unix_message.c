@@ -57,6 +57,13 @@ static int read_rights(const GuestSockets *sockets, const GuestSocketMessage *ms
             if (resource->kind == GUEST_FILE_SOCKET) {
                 rights->native[rights->count++] = (int)guest_socket_handle(*resource);
             } else if (kernel_tmpfs_is_memfd(resource)) {
+                // The internal backing handle is writable. Native SCM_RIGHTS cannot
+                // carry a guest-only access mode with it.
+                int access = resource->ops->get_flags(resource->metadata);
+                if (access < 0 || (access & (KOPEN_ACCMODE | KOPEN_PATH)) != KOPEN_RDWR) {
+                    guest_file_release(file);
+                    return -LINUX_EOPNOTSUPP;
+                }
                 int64_t handle;
                 uint64_t capacity, identity;
                 int error = resource->ops->memory_object(resource->metadata, 0, &handle, &capacity, &identity);

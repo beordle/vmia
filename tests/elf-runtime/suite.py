@@ -38,6 +38,8 @@ ELF_JIT_BATCH = 'rewrite.elf-jit-batch-aarch64'
 ELF_JIT_RECLAIM = 'rewrite.elf-jit-reclaim-aarch64'
 ELF_JIT_CASES = (ELF_JIT_ALIAS, ELF_JIT_THREADS)
 FD_EVENTS_CASE = 'fd.epoll-eventfd-aarch64'
+SECCOMP_CASE = 'core.seccomp-bpf'
+MEMFD_REOPEN_CASE = 'core.memfd-reopen'
 X86_FD_EVENTS_CASE = 'fd.epoll-eventfd-x86-64'
 VDSO_CASE = 'loader.vdso'
 GVISOR_COMMON_CASE = 'gvisor.common'
@@ -66,7 +68,7 @@ WINDOWS_NODE_CASES = ('node.version-x86-64', 'node.eval-x86-64', 'node.v8-jit-x8
 NODE_HTTP_OUTPUT = b'Linux Node HTTP loopback returned 42\n'
 PYTHON_CASES = ('python.eval', 'python.script', 'python.stdlib')
 CLI_CASES = ('cli.rg', 'cli.vim', 'cli.tmux-version', 'cli.tmux-session')
-RUNTIME_MAC_CASES = (('core.fd-table', 'loader.static-pie', 'isolation.raw-open', 'isolation.inherited-fd')
+RUNTIME_MAC_CASES = (('core.fd-table', SECCOMP_CASE, MEMFD_REOPEN_CASE, 'loader.static-pie', 'isolation.raw-open', 'isolation.inherited-fd')
                      + ELF_JIT_CASES + (ELF_JIT_SHADOW, ELF_JIT_BATCH, ELF_JIT_RECLAIM, FD_EVENTS_CASE, VDSO_CASE))
 X86_TLS_CASES = {
     'thread.tls-x86-64': ('single', b'x86-64 TLS preserved\n'),
@@ -103,7 +105,7 @@ PAGE_CASES = {
     'memory.revoke-across-threads': ('revoke', b'protection fault at requested address\n'),
     'memory.remap-across-threads': ('remap', b'thread observed replacement mapping\n'),
 }
-NATIVE_CASES = ('core.fd-table', 'loader.static-entry', 'loader.static-pie', 'loader.dlopen',
+NATIVE_CASES = ('core.fd-table', SECCOMP_CASE, MEMFD_REOPEN_CASE, 'loader.static-entry', 'loader.static-pie', 'loader.dlopen',
                 'memory.shared-alias', VDSO_CASE) + tuple(PAGE_CASES)
 
 
@@ -469,6 +471,22 @@ def clean_instances(supervisors):
                 supervisor.kill()
                 supervisor.wait(timeout=5)
         supervisor.stderr.close()
+
+
+def run_instance_probe(binary, launcher):
+    if launcher is None:
+        return run([binary])
+    with tempfile.TemporaryDirectory(prefix='elfrun-probe-', dir='/private/tmp') as temporary:
+        root = Path(temporary) / 'root'
+        root.mkdir()
+        shutil.copy2(binary, root / 'probe')
+        control = Path(temporary) / 'control.sock'
+        supervisors = []
+        try:
+            start_instance(launcher, root, control, supervisors)
+            return run([launcher, 'run', '--instance', control, '/probe'])
+        finally:
+            clean_instances(supervisors)
 
 
 def check_macos_tmux_session(launcher, root, timeout):
@@ -848,6 +866,21 @@ def execute(args, cases, fixture, host_arch, worker=None):
                                                  '-ffunction-sections', '-fdata-sections', strip,
                                                  *os.fsdecode(manifest.stdout).splitlines())
                         expect(run([binary]), 0, b'')
+                    elif case == MEMFD_REOPEN_CASE:
+                        binary = cross_compile_pie('memfd_reopen.c') if worker else compile_fixture(
+                            'memfd_reopen.c', '-nostdlib', '-ffreestanding', '-fno-stack-protector',
+                            '-fPIE', '-pie', '-Wl,--no-dynamic-linker')
+                        record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
+                        expect(run_instance_probe(binary, worker), 0,
+                               b'memfd reopen: access, offsets, mmap seals and SCM_RIGHTS OK\n')
+                    elif case == SECCOMP_CASE:
+                        binary = cross_compile_pie('seccomp_filter.c') if worker else compile_fixture(
+                            'seccomp_filter.c', '-nostdlib', '-ffreestanding', '-fno-stack-protector',
+                            '-fPIE', '-pie', '-Wl,--no-dynamic-linker')
+                        record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
+                        command = [worker, 'run', binary] if worker else [binary]
+                        expect(run(command), 0,
+                               b'seccomp: allow, errno, SIGSYS, TSYNC, stacking and fork inheritance OK\n')
                     elif case == FD_EVENTS_CASE:
                         source = 'fd_events.c'
                         if args.fd_events_elf:
@@ -893,7 +926,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                                 'udp_aarch64.c', '-nostdlib', '-ffreestanding', '-fno-stack-protector',
                                 '-fPIE', '-pie', '-Wl,--no-dynamic-linker,-z,max-page-size=16384'))
                         command = [worker, 'run', binary] if worker else [binary]
-                        record['fixture_sha256'] = file_sha256(binary)
+                        record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
                         expect(run(command), 0, b'UDP IPv4/IPv6 datagrams OK\n')
                     elif case == CLAUDE_INSTALL_CASE:
                         record.update(check_claude_install(worker, args.rootfs, args.dns_config))
@@ -927,7 +960,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                             binary = compile_fixture('fixed_exec_aarch64.S', '-nostdlib', '-no-pie',
                                                      '-Wl,-Ttext-segment=0x200000,-z,max-page-size=16384')
                         check_fixed_binary(binary)
-                        record['fixture_sha256'] = file_sha256(binary)
+                        record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
                         command = [worker, 'run', binary] if macos else [binary]
                         expect(run(command, b'Z'), 0, b'fixed ELF kept its guest addresses\n')
                         stats_env = clean_environment(ELFRUN_SYSCALL_STATS='1')
@@ -1229,7 +1262,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         architecture = 'x86_64' if windows else host_arch
                         binary = go_fixture_path(args.go_fixtures or args.windows_dir, go_case, architecture)
                         workload = GO_WORKLOADS[go_case]
-                        record['fixture_sha256'] = file_sha256(binary)
+                        record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
                         if windows:
                             command = [*windows, 'run']
                             if go_case == GO_STRESS:
@@ -1248,7 +1281,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         arguments = [] if mode is None else [mode]
                         if windows and case == WINDOWS_SIGNAL_CASE:
                             binary = args.windows_dir / 'signal_thread_x86_64.elf'
-                            record['fixture_sha256'] = file_sha256(binary)
+                            record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
                             expect(run([*windows, 'run', binary, *arguments]), 0, stdout)
                         elif args.thread_fixtures:
                             name = Path(source).stem

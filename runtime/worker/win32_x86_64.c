@@ -35,6 +35,7 @@
 #include "core/fd/sys_file.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_task.h"
+#include "core/task/seccomp.h"
 #include "core/task/sys_signal.h"
 #include "core/task/signalfd.h"
 #include "core/snapshot/snapshot.h"
@@ -900,8 +901,10 @@ static int64_t start_vfork(KernelTask *task, const KernelCloneArgs *request) {
     child->clear_tid = active->guest.clear_tid;
     int error = windows_signals_vfork_begin(active->guest.tid);
     if (!error) {
+        const GuestHost *parent_host = host_of(task);
         windows_threads_lock();
-        error = kernel_vfork_start(task, &child->child, host_of(task), sockets_of(task), NULL);
+        error = kernel_vfork_start(task, &child->child, parent_host, sockets_of(task), NULL);
+        if (!error && (request->flags & KERNEL_CLONE_FS)) kernel_vfork_share_fs(&child->child, parent_host);
         windows_threads_unlock();
         if (error) windows_signals_vfork_end(active->guest.tid);
     }
@@ -960,6 +963,8 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
     if (!regs) return -LINUX_ENOSYS;
     if ((request.flags & KERNEL_CLONE_SETTLS) && !user_base(request.tls)) return -LINUX_EPERM;
     if (request.flags & KERNEL_CLONE_VM) return start_vfork(task, &request);
+    // The fork handoff has no filter record. Refuse creating an unfiltered child.
+    if (kernel_seccomp_mode(task)) return -LINUX_ENOTSUP;
     GuestContext child = *regs;
     worker.process.abi->syscall_return(&child, 0);
     if (request.stack) worker.process.abi->set_stack_pointer(&child, request.stack);
@@ -1222,7 +1227,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
 }
 
 static const GuestHost windows_host = {
-    .files = &worker.files, .kernel_files = &worker.kernel_files, .operation = operation,
+    .files = &worker.files, .kernel_files = &worker.kernel_files, .operation = operation, .clone_fs_vfork = 1,
     .events = &windows_fd_events,
 };
 
@@ -1292,7 +1297,7 @@ static int handle_syscall(GuestContext *regs) {
     // core takes the locks of the call's class and returns with them held (core/event/kernel_lock.h). A
     // vfork child's exit holds them all: it ends in the table, and the thread is the parent's again.
     GuestSyscallResult result = linux_x86_64_syscall(task, host_of(task), &call);
-    if (call.number == 11 && result.value == 0 && unmap_exits_thread(&call, regs))
+    if (call.number == 11 && result.value == 0 && !result.seccomp_blocked && unmap_exits_thread(&call, regs))
         result.exited = GUEST_EXIT_THREAD;
     if (result.exited && kernel_vfork_active(task->process))
         result = (GuestSyscallResult){.value = end_vfork(task, (int32_t)(((uint32_t)result.value & 0xff) << 8))};
@@ -1304,7 +1309,7 @@ static int handle_syscall(GuestContext *regs) {
                 (unsigned long long)call.args[3], (unsigned long long)call.args[4],
                 (unsigned long long)call.args[5], (long long)result.value, origin);
     }
-    int replaced = call.number == 59 && result.value == 0;
+    int replaced = call.number == 59 && result.value == 0 && !result.seccomp_blocked;
     if (!result.exited && !replaced) {
         kernel_syscall_exit(task, call.number, result.value);
         if (kernel_vfork_killed(task->process)) end_killed_vfork(task, regs);

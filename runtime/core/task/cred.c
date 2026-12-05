@@ -78,6 +78,10 @@ const KernelCredentials *kernel_cred_initial(void) { return &initial; }
 // ---- Questions ------------------------------------------------------------------------------------
 
 int kernel_cred_capable(const KernelCredentials *cred, int capability) {
+    return !cred->user_namespace && kernel_cred_effective_cap(cred, capability);
+}
+
+int kernel_cred_effective_cap(const KernelCredentials *cred, int capability) {
     return capability >= 0 && capability <= KERNEL_CAP_LAST && (cred->cap_effective & KERNEL_CAP_BIT(capability));
 }
 
@@ -98,43 +102,43 @@ int kernel_cred_in_egroup(const KernelCredentials *cred, uint32_t gid) {
 // ---- Transitions ----------------------------------------------------------------------------------
 
 // cap_emulate_setxuid: what a change of uids does to the capability sets.
-static void fix_setuid(const KernelCredentials *old, KernelCredentials *new) {
+static void fix_setuid(const KernelCredentials *old, KernelCredentials *new, uint32_t root) {
     if (old->securebits & KERNEL_SECBIT_NO_SETUID_FIXUP) return;
-    if ((old->uid == 0 || old->euid == 0 || old->suid == 0) && new->uid != 0 && new->euid != 0 && new->suid != 0) {
+    if ((old->uid == root || old->euid == root || old->suid == root) && new->uid != root && new->euid != root && new->suid != root) {
         if (!(old->securebits & KERNEL_SECBIT_KEEP_CAPS)) new->cap_permitted = new->cap_effective = 0;
         new->cap_ambient = 0;
     }
-    if (old->euid == 0 && new->euid != 0) new->cap_effective = 0;
-    if (old->euid != 0 && new->euid == 0) new->cap_effective = new->cap_permitted;
+    if (old->euid == root && new->euid != root) new->cap_effective = 0;
+    if (old->euid != root && new->euid == root) new->cap_effective = new->cap_permitted;
 }
 
 // The file-system uid follows the effective one, and with it the file-system capabilities.
-static void fix_fsuid(uint32_t old_fsuid, KernelCredentials *new) {
+static void fix_fsuid(uint32_t old_fsuid, KernelCredentials *new, uint32_t root) {
     if (new->securebits & KERNEL_SECBIT_NO_SETUID_FIXUP) return;
-    if (old_fsuid == 0 && new->fsuid != 0) new->cap_effective &= ~KERNEL_CAP_FS_MASK;
-    if (old_fsuid != 0 && new->fsuid == 0) new->cap_effective |= new->cap_permitted & KERNEL_CAP_FS_MASK;
+    if (old_fsuid == root && new->fsuid != root) new->cap_effective &= ~KERNEL_CAP_FS_MASK;
+    if (old_fsuid != root && new->fsuid == root) new->cap_effective |= new->cap_permitted & KERNEL_CAP_FS_MASK;
 }
 
 static int one_of(uint32_t id, uint32_t a, uint32_t b, uint32_t c) { return id == a || id == b || id == c; }
 
-static void commit_uids(KernelCredentials *cred, const KernelCredentials *old, KernelCredentials *new) {
+static void commit_uids(KernelCredentials *cred, const KernelCredentials *old, KernelCredentials *new, uint32_t root) {
     new->fsuid = new->euid;
-    fix_setuid(old, new);
+    fix_setuid(old, new, root);
     *cred = *new;
 }
 
-int kernel_cred_setuid(KernelCredentials *cred, uint32_t uid) {
+int kernel_cred_setuid(KernelCredentials *cred, uint32_t uid, uint32_t root) {
     if (uid == KEEP) return -LINUX_EINVAL;
     KernelCredentials new = *cred;
-    if (kernel_cred_capable(cred, KERNEL_CAP_SETUID)) new.uid = new.euid = new.suid = uid;
+    if (kernel_cred_effective_cap(cred, KERNEL_CAP_SETUID)) new.uid = new.euid = new.suid = uid;
     else if (uid == cred->uid || uid == cred->suid) new.euid = uid;
     else return -LINUX_EPERM;
-    commit_uids(cred, cred, &new);
+    commit_uids(cred, cred, &new, root);
     return 0;
 }
 
-int kernel_cred_setreuid(KernelCredentials *cred, uint32_t ruid, uint32_t euid) {
-    int capable = kernel_cred_capable(cred, KERNEL_CAP_SETUID);
+int kernel_cred_setreuid(KernelCredentials *cred, uint32_t ruid, uint32_t euid, uint32_t root) {
+    int capable = kernel_cred_effective_cap(cred, KERNEL_CAP_SETUID);
     KernelCredentials new = *cred;
     if (ruid != KEEP) {
         if (!capable && ruid != cred->uid && ruid != cred->euid) return -LINUX_EPERM;
@@ -145,12 +149,12 @@ int kernel_cred_setreuid(KernelCredentials *cred, uint32_t ruid, uint32_t euid) 
         new.euid = euid;
     }
     if (ruid != KEEP || (euid != KEEP && euid != cred->uid)) new.suid = new.euid;
-    commit_uids(cred, cred, &new);
+    commit_uids(cred, cred, &new, root);
     return 0;
 }
 
-int kernel_cred_setresuid(KernelCredentials *cred, uint32_t ruid, uint32_t euid, uint32_t suid) {
-    int capable = kernel_cred_capable(cred, KERNEL_CAP_SETUID);
+int kernel_cred_setresuid(KernelCredentials *cred, uint32_t ruid, uint32_t euid, uint32_t suid, uint32_t root) {
+    int capable = kernel_cred_effective_cap(cred, KERNEL_CAP_SETUID);
     const uint32_t wanted[3] = {ruid, euid, suid};
     for (int index = 0; index < 3; ++index)
         if (wanted[index] != KEEP && !capable && !one_of(wanted[index], cred->uid, cred->euid, cred->suid))
@@ -159,14 +163,14 @@ int kernel_cred_setresuid(KernelCredentials *cred, uint32_t ruid, uint32_t euid,
     if (ruid != KEEP) new.uid = ruid;
     if (euid != KEEP) new.euid = euid;
     if (suid != KEEP) new.suid = suid;
-    commit_uids(cred, cred, &new);
+    commit_uids(cred, cred, &new, root);
     return 0;
 }
 
 int kernel_cred_setgid(KernelCredentials *cred, uint32_t gid) {
     if (gid == KEEP) return -LINUX_EINVAL;
     KernelCredentials new = *cred;
-    if (kernel_cred_capable(cred, KERNEL_CAP_SETGID)) new.gid = new.egid = new.sgid = gid;
+    if (kernel_cred_effective_cap(cred, KERNEL_CAP_SETGID)) new.gid = new.egid = new.sgid = gid;
     else if (gid == cred->gid || gid == cred->sgid) new.egid = gid;
     else return -LINUX_EPERM;
     new.fsgid = new.egid;
@@ -175,7 +179,7 @@ int kernel_cred_setgid(KernelCredentials *cred, uint32_t gid) {
 }
 
 int kernel_cred_setregid(KernelCredentials *cred, uint32_t rgid, uint32_t egid) {
-    int capable = kernel_cred_capable(cred, KERNEL_CAP_SETGID);
+    int capable = kernel_cred_effective_cap(cred, KERNEL_CAP_SETGID);
     KernelCredentials new = *cred;
     if (rgid != KEEP) {
         if (!capable && rgid != cred->gid && rgid != cred->egid) return -LINUX_EPERM;
@@ -192,7 +196,7 @@ int kernel_cred_setregid(KernelCredentials *cred, uint32_t rgid, uint32_t egid) 
 }
 
 int kernel_cred_setresgid(KernelCredentials *cred, uint32_t rgid, uint32_t egid, uint32_t sgid) {
-    int capable = kernel_cred_capable(cred, KERNEL_CAP_SETGID);
+    int capable = kernel_cred_effective_cap(cred, KERNEL_CAP_SETGID);
     const uint32_t wanted[3] = {rgid, egid, sgid};
     for (int index = 0; index < 3; ++index)
         if (wanted[index] != KEEP && !capable && !one_of(wanted[index], cred->gid, cred->egid, cred->sgid))
@@ -206,20 +210,20 @@ int kernel_cred_setresgid(KernelCredentials *cred, uint32_t rgid, uint32_t egid,
     return 0;
 }
 
-uint32_t kernel_cred_setfsuid(KernelCredentials *cred, uint32_t fsuid) {
+uint32_t kernel_cred_setfsuid(KernelCredentials *cred, uint32_t fsuid, uint32_t root) {
     uint32_t old = cred->fsuid;
     if (fsuid == KEEP || fsuid == old) return old;
-    if (!one_of(fsuid, cred->uid, cred->euid, cred->suid) && !kernel_cred_capable(cred, KERNEL_CAP_SETUID))
+    if (!one_of(fsuid, cred->uid, cred->euid, cred->suid) && !kernel_cred_effective_cap(cred, KERNEL_CAP_SETUID))
         return old;
     cred->fsuid = fsuid;
-    fix_fsuid(old, cred);
+    fix_fsuid(old, cred, root);
     return old;
 }
 
 uint32_t kernel_cred_setfsgid(KernelCredentials *cred, uint32_t fsgid) {
     uint32_t old = cred->fsgid;
     if (fsgid == KEEP || fsgid == old) return old;
-    if (!one_of(fsgid, cred->gid, cred->egid, cred->sgid) && !kernel_cred_capable(cred, KERNEL_CAP_SETGID))
+    if (!one_of(fsgid, cred->gid, cred->egid, cred->sgid) && !kernel_cred_effective_cap(cred, KERNEL_CAP_SETGID))
         return old;
     cred->fsgid = fsgid;
     return old;
@@ -232,7 +236,7 @@ static int by_id(const void *left, const void *right) {
 
 int kernel_cred_setgroups(KernelCredentials *cred, const uint32_t *groups, size_t count) {
     if (count > KERNEL_CRED_GROUPS) return -LINUX_EINVAL;
-    if (!kernel_cred_capable(cred, KERNEL_CAP_SETGID)) return -LINUX_EPERM;
+    if (!kernel_cred_effective_cap(cred, KERNEL_CAP_SETGID)) return -LINUX_EPERM;
     KernelCredentials new = *cred;
     memset(new.groups, 0, sizeof(new.groups));
     if (count) memcpy(new.groups, groups, count * sizeof(*groups));
@@ -248,7 +252,7 @@ int kernel_cred_capset(KernelCredentials *cred, uint64_t effective, uint64_t per
     effective &= KERNEL_CAP_FULL;
     permitted &= KERNEL_CAP_FULL;
     inheritable &= KERNEL_CAP_FULL;
-    if (!kernel_cred_capable(cred, KERNEL_CAP_SETPCAP) &&
+    if (!kernel_cred_effective_cap(cred, KERNEL_CAP_SETPCAP) &&
         !subset(inheritable, cred->cap_inheritable | cred->cap_permitted))
         return -LINUX_EPERM;
     if (!subset(inheritable, cred->cap_inheritable | cred->cap_bounding)) return -LINUX_EPERM;
@@ -285,7 +289,7 @@ int64_t kernel_cred_prctl(KernelCredentials *cred, int option, const uint64_t ar
         if (args[1] > KERNEL_CAP_LAST) return -LINUX_EINVAL;
         return (cred->cap_bounding & KERNEL_CAP_BIT(args[1])) != 0;
     case PR_CAPBSET_DROP:
-        if (!kernel_cred_capable(cred, KERNEL_CAP_SETPCAP)) return -LINUX_EPERM;
+        if (!kernel_cred_effective_cap(cred, KERNEL_CAP_SETPCAP)) return -LINUX_EPERM;
         if (args[1] > KERNEL_CAP_LAST) return -LINUX_EINVAL;
         new.cap_bounding &= ~KERNEL_CAP_BIT(args[1]);
         break;
@@ -295,7 +299,7 @@ int64_t kernel_cred_prctl(KernelCredentials *cred, int option, const uint64_t ar
         uint64_t bits = args[1], old = cred->securebits;
         if ((((old & KERNEL_SECBIT_ALL_LOCKS) >> 1) & (old ^ bits)) || (old & KERNEL_SECBIT_ALL_LOCKS & ~bits) ||
             (bits & ~(uint64_t)(KERNEL_SECBIT_ALL_LOCKS | KERNEL_SECBIT_ALL)) ||
-            !kernel_cred_capable(cred, KERNEL_CAP_SETPCAP))
+            !kernel_cred_effective_cap(cred, KERNEL_CAP_SETPCAP))
             return -LINUX_EPERM;
         new.securebits = (uint32_t)bits;
         break;
@@ -335,7 +339,7 @@ int64_t kernel_cred_prctl(KernelCredentials *cred, int option, const uint64_t ar
     return 0;
 }
 
-void kernel_cred_exec(KernelCredentials *cred, const KernelStat *file, int nosuid, int *secure) {
+void kernel_cred_exec(KernelCredentials *cred, const KernelStat *file, uint32_t root_uid, int nosuid, int *secure) {
     KernelCredentials new = *cred;
     new.securebits &= ~(uint32_t)KERNEL_SECBIT_KEEP_CAPS;
     int setid = 0;
@@ -348,15 +352,15 @@ void kernel_cred_exec(KernelCredentials *cred, const KernelStat *file, int nosui
     // effective uid) gets the bounding and inheritable sets, everyone the ambient one, which a
     // set-ID program loses.
     if (setid) new.cap_ambient = 0;
-    int root = !(new.securebits & KERNEL_SECBIT_NOROOT) && (new.euid == 0 || new.uid == 0);
+    int root = !(new.securebits & KERNEL_SECBIT_NOROOT) && (new.euid == root_uid || new.uid == root_uid);
     new.cap_permitted = new.cap_ambient;
     if (root) new.cap_permitted |= (cred->cap_bounding | cred->cap_inheritable) & KERNEL_CAP_FULL;
-    new.cap_effective = root && new.euid == 0 ? new.cap_permitted : new.cap_ambient;
+    new.cap_effective = root && new.euid == root_uid ? new.cap_permitted : new.cap_ambient;
     new.suid = new.fsuid = new.euid;
     new.sgid = new.fsgid = new.egid;
     // secureexec: the ids differ, or a program not run by root gained capabilities.
     *secure = new.euid != new.uid || new.egid != new.gid ||
-              (new.uid != 0 && !subset(new.cap_permitted, cred->cap_permitted));
+              (new.uid != root_uid && !subset(new.cap_permitted, cred->cap_permitted));
     *cred = new;
 }
 

@@ -5,7 +5,9 @@
 
 #include <string.h>
 
-// ---- Version 1: the table's records, field by field ------------------------------------------
+// ---- Versions 1 and 2: the table's records, field by field -----------------------------------
+
+static int user_namespace_references(const KernelPidTable *table);
 
 static void put_credentials(SnapshotWriter *out, const KernelCredentials *cred) {
     const uint32_t ids[] = {cred->uid, cred->euid, cred->suid, cred->fsuid, cred->gid, cred->egid, cred->sgid, cred->fsgid};
@@ -20,7 +22,7 @@ static void put_credentials(SnapshotWriter *out, const KernelCredentials *cred) 
     for (uint32_t i = 0; i < groups; ++i) snapshot_put_u32(out, cred->groups[i]);
 }
 
-static void put_record(SnapshotWriter *out, const KernelPidRecord *record, const KernelPidProgram *program) {
+static void put_record(SnapshotWriter *out, uint32_t version, const KernelPidRecord *record, const KernelPidProgram *program) {
     size_t opened = snapshot_open_record(out);
     const int32_t ids[] = {record->id, record->tgid, record->parent, record->pgid, record->sid};
     for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) snapshot_put_u32(out, (uint32_t)ids[i]);
@@ -48,10 +50,55 @@ static void put_record(SnapshotWriter *out, const KernelPidRecord *record, const
     snapshot_put_u64(out, record->core_limit[0]);
     snapshot_put_u64(out, record->core_limit[1]);
     snapshot_put_u8(out, (uint8_t)record->dumpable);
+    if (version >= 2) snapshot_put_u32(out, record->cred.user_namespace);
     snapshot_close_record(out, opened);
 }
 
+static void put_id_map(SnapshotWriter *out, const KernelIdMap *map) {
+    snapshot_put_u32(out, map->count);
+    for (uint32_t i = 0; i < map->count; ++i) {
+        const KernelIdExtent *extent = &map->extents[i];
+        snapshot_put_u32(out, extent->inside);
+        snapshot_put_u32(out, extent->parent);
+        snapshot_put_u32(out, extent->length);
+    }
+}
+
+static void put_user_namespaces(SnapshotWriter *out, const KernelUserNamespaces *store) {
+    snapshot_put_u32(out, store->last);
+    uint32_t count = 0;
+    for (unsigned i = 0; i < KERNEL_USERNS_MAX; ++i) count += store->entries[i].id != 0;
+    snapshot_put_u32(out, count);
+    // Slot reuse is independent of lineage. Write in ID order so the parent comes first.
+    KernelUserNamespaceId after = 0;
+    for (uint32_t record = 0; record < count; ++record) {
+        const KernelUserNamespace *ns = NULL;
+        for (unsigned i = 0; i < KERNEL_USERNS_MAX; ++i) {
+            const KernelUserNamespace *candidate = &store->entries[i];
+            if (candidate->id > after && (!ns || candidate->id < ns->id)) ns = candidate;
+        }
+        if (!ns) { out->error = -LINUX_EINVAL; return; }
+        snapshot_put_u32(out, ns->id);
+        snapshot_put_u32(out, ns->parent);
+        snapshot_put_u32(out, ns->owner);
+        snapshot_put_u32(out, ns->group);
+        snapshot_put_u32(out, ns->depth);
+        snapshot_put_u32(out, ns->references);
+        snapshot_put_u8(out, (uint8_t)ns->parent_could_setfcap);
+        snapshot_put_u8(out, (uint8_t)ns->setgroups_allowed);
+        put_id_map(out, &ns->uid_map);
+        put_id_map(out, &ns->gid_map);
+        after = ns->id;
+    }
+}
+
+uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table) {
+    return table->user_namespaces.last ? SNAPSHOT_PROCESS_TABLE_VERSION : 1;
+}
+
 void kernel_snapshot_put_process_table(SnapshotWriter *out, const KernelPidTable *table) {
+    if (user_namespace_references(table)) { out->error = -LINUX_ENOTSUP; return; }
+    uint32_t version = kernel_snapshot_process_table_version(table);
     snapshot_put_u32(out, table->standard_uid);
     snapshot_put_u32(out, table->standard_gid);
     snapshot_put_u32(out, table->flags);
@@ -72,7 +119,8 @@ void kernel_snapshot_put_process_table(SnapshotWriter *out, const KernelPidTable
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i) count += table->records[i].state != KERNEL_PID_FREE;
     snapshot_put_u32(out, count);
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
-        if (table->records[i].state != KERNEL_PID_FREE) put_record(out, &table->records[i], &table->programs[i]);
+        if (table->records[i].state != KERNEL_PID_FREE) put_record(out, version, &table->records[i], &table->programs[i]);
+    if (version >= 2) put_user_namespaces(out, &table->user_namespaces);
 }
 
 // A string of at most `capacity - 1` bytes into a fixed field of `capacity`, NUL-padded.
@@ -100,7 +148,7 @@ static void get_credentials(SnapshotReader *in, KernelCredentials *cred) {
     for (uint32_t i = 0; i < cred->ngroups; ++i) cred->groups[i] = snapshot_get_u32(in);
 }
 
-static void get_record(SnapshotReader *in, KernelPidRecord *record, KernelPidProgram *program) {
+static void get_record(SnapshotReader *in, uint32_t version, KernelPidRecord *record, KernelPidProgram *program) {
     int32_t *ids[] = {&record->id, &record->tgid, &record->parent, &record->pgid, &record->sid};
     for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) *ids[i] = (int32_t)snapshot_get_u32(in);
     record->terminal = snapshot_get_u32(in);
@@ -127,6 +175,7 @@ static void get_record(SnapshotReader *in, KernelPidRecord *record, KernelPidPro
         record->core_limit[1] = snapshot_get_u64(in);
         record->dumpable = snapshot_get_u8(in);
     }
+    if (version >= 2) record->cred.user_namespace = snapshot_get_u32(in);
 }
 
 // ---- Version 0: the table's memory, in the layouts of table versions 2 and 3 ---------------------
@@ -289,7 +338,7 @@ static int get_raw(SnapshotReader *in, KernelPidTable *table, const char **why) 
     return 0;
 }
 
-static int get_records(SnapshotReader *in, KernelPidTable *table, const char **why) {
+static int get_records(SnapshotReader *in, uint32_t version, KernelPidTable *table, const char **why) {
     table->standard_uid = snapshot_get_u32(in);
     table->standard_gid = snapshot_get_u32(in);
     table->flags = snapshot_get_u32(in);
@@ -308,12 +357,13 @@ static int get_records(SnapshotReader *in, KernelPidTable *table, const char **w
         if (record.error) in->error = record.error;
     }
     count = snapshot_get_u32(in);
+    if (count > KERNEL_PID_SLOTS) return -LINUX_EINVAL;
     for (uint32_t i = 0; i < count && !in->error; ++i) {
         SnapshotReader in_record;
         if (snapshot_get_record(in, &in_record)) break;
         KernelPidRecord record = {.core_limit = KERNEL_PID_CORE_LIMIT_DEFAULT, .dumpable = KERNEL_PID_DUMPABLE_DEFAULT};
         KernelPidProgram program = {0};
-        get_record(&in_record, &record, &program);
+        get_record(&in_record, version, &record, &program);
         if (in_record.error) {
             *why = "a record is damaged";
             return -LINUX_EINVAL;
@@ -325,7 +375,68 @@ static int get_records(SnapshotReader *in, KernelPidTable *table, const char **w
     return in->error ? -LINUX_EINVAL : 0;
 }
 
+static void get_id_map(SnapshotReader *in, KernelIdMap *map) {
+    map->count = snapshot_get_u32(in);
+    if (map->count > KERNEL_ID_MAP_EXTENTS) { in->error = -LINUX_EINVAL; return; }
+    for (uint32_t i = 0; i < map->count; ++i) {
+        KernelIdExtent *extent = &map->extents[i];
+        extent->inside = snapshot_get_u32(in);
+        extent->parent = snapshot_get_u32(in);
+        extent->length = snapshot_get_u32(in);
+    }
+}
+
+static int user_namespace_references(const KernelPidTable *table) {
+    const KernelUserNamespaces *store = &table->user_namespaces;
+    uint32_t references[KERNEL_USERNS_MAX] = {0};
+    for (unsigned i = 0; i < KERNEL_PID_SLOTS; ++i) {
+        const KernelPidRecord *record = &table->records[i];
+        if (record->state == KERNEL_PID_FREE || !record->cred.user_namespace) continue;
+        const KernelUserNamespace *ns = kernel_userns_find(store, record->cred.user_namespace);
+        if (!ns) return -LINUX_EINVAL;
+        ++references[ns - store->entries];
+    }
+    for (unsigned i = 0; i < KERNEL_USERNS_MAX; ++i) {
+        const KernelUserNamespace *ns = &store->entries[i];
+        if (ns->id && ns->parent) {
+            const KernelUserNamespace *parent = kernel_userns_find(store, ns->parent);
+            if (!parent) return -LINUX_EINVAL;
+            ++references[parent - store->entries];
+        }
+    }
+    for (unsigned i = 0; i < KERNEL_USERNS_MAX; ++i)
+        if (store->entries[i].id && store->entries[i].references != references[i]) return -LINUX_EINVAL;
+    return 0;
+}
+
+static int get_user_namespaces(SnapshotReader *in, KernelPidTable *table) {
+    KernelUserNamespaces *store = &table->user_namespaces;
+    uint32_t last = snapshot_get_u32(in), count = snapshot_get_u32(in);
+    if (count > KERNEL_USERNS_MAX) return -LINUX_EINVAL;
+    for (uint32_t i = 0; i < count; ++i) {
+        KernelUserNamespace ns = {0};
+        ns.id = snapshot_get_u32(in);
+        ns.parent = snapshot_get_u32(in);
+        ns.owner = snapshot_get_u32(in);
+        ns.group = snapshot_get_u32(in);
+        ns.depth = snapshot_get_u32(in);
+        ns.references = snapshot_get_u32(in);
+        ns.parent_could_setfcap = snapshot_get_u8(in);
+        ns.setgroups_allowed = snapshot_get_u8(in);
+        get_id_map(in, &ns.uid_map);
+        get_id_map(in, &ns.gid_map);
+        if (in->error || ns.id > last || ns.id <= store->last || kernel_userns_import(store, &ns)) return -LINUX_EINVAL;
+    }
+    if (in->error || snapshot_more(in)) return -LINUX_EINVAL;
+    store->last = last;
+    return user_namespace_references(table);
+}
+
 int kernel_snapshot_get_process_table(SnapshotReader *in, uint32_t version, KernelPidTable *table, const char **why) {
     *why = "";
-    return version == 0 ? get_raw(in, table, why) : get_records(in, table, why);
+    if (version == 0) return get_raw(in, table, why);
+    if (version > SNAPSHOT_PROCESS_TABLE_VERSION) return -LINUX_ENOTSUP;
+    int error = get_records(in, version, table, why);
+    if (!error && version >= 2 && (error = get_user_namespaces(in, table))) *why = "user namespaces are damaged";
+    return error;
 }

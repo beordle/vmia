@@ -208,6 +208,8 @@ int kernel_blob_open(char *data, size_t size, uint64_t ino, int64_t fs_magic, ui
 
 typedef struct {
     KernelDirEntry *entries;
+    uintptr_t tag;
+    uint32_t owner[2];
     size_t count;
     size_t position;
     uint64_t ino;
@@ -308,6 +310,13 @@ int kernel_listing_open(const void *fs, const char *path, KernelDirEntry *entrie
     return 0;
 }
 
+void kernel_listing_tag(KernelOpened *opened, uintptr_t tag, uint32_t uid, uint32_t gid) {
+    Listing *listing = opened->resource.metadata;
+    listing->tag = tag;
+    listing->owner[0] = uid;
+    listing->owner[1] = gid;
+}
+
 // ---- Path-keyed directory nodes ---------------------------------------------------------------
 
 static const char *node_path(KernelFsNode node) {
@@ -331,9 +340,35 @@ int kernel_generated_node_of(void *fs, const GuestFdResource *file, KernelFsNode
     const Listing *listing = file->metadata;
     if (listing->fs != fs) return -LINUX_ENOTDIR;
     char *copy = NULL;
-    if (*listing->path && !(copy = strdup(listing->path))) return -LINUX_ENOMEM;
-    *out = (KernelFsNode){.handle = (uintptr_t)copy};
+    if (*listing->path || listing->tag) {
+        size_t length = strlen(listing->path) + 1;
+        copy = malloc(length + (listing->tag ? sizeof(listing->tag) + sizeof(listing->owner) : 0));
+        if (!copy) return -LINUX_ENOMEM;
+        memcpy(copy, listing->path, length);
+        if (listing->tag) {
+            memcpy(copy + length, &listing->tag, sizeof(listing->tag));
+            memcpy(copy + length + sizeof(listing->tag), listing->owner, sizeof(listing->owner));
+        }
+    }
+    *out = (KernelFsNode){.handle = (uintptr_t)copy, .aux = listing->tag != 0};
     return 0;
+}
+
+uintptr_t kernel_generated_node_tag(KernelFsNode node) {
+    if (!node.aux || !node.handle) return 0;
+    const char *path = node_path(node);
+    uintptr_t tag;
+    memcpy(&tag, path + strlen(path) + 1, sizeof(tag));
+    return tag;
+}
+
+void kernel_generated_node_owner(KernelFsNode node, uint32_t *uid, uint32_t *gid) {
+    if (!node.aux || !node.handle) return;
+    const char *path = node_path(node);
+    uint32_t owner[2];
+    memcpy(owner, path + strlen(path) + 1 + sizeof(uintptr_t), sizeof(owner));
+    *uid = owner[0];
+    *gid = owner[1];
 }
 
 void kernel_generated_node_release(void *fs, KernelFsNode node) {

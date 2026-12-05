@@ -9,6 +9,7 @@
 #include "core/snapshot/snapshot.h"
 
 extern GuestHost darwin_guest_host;
+const struct GuestSockets *darwin_guest_sockets(void);
 // Replaces the running program with `program`, prepared (core/task/program.h); returns 0, or a negative
 // Linux errno while the old program is still there. The caller keeps `program`.
 typedef int (*DarwinGuestExec)(KernelProgram *program);
@@ -39,6 +40,7 @@ typedef struct {
 // start with the worker's standard streams, and its files are on the mount table (darwin_file.h,
 // proxy_fs.h), whose host directories the launcher on `broker` holds (-1: the guest has none).
 KernelProcess *darwin_guest_process(void);
+int32_t darwin_guest_thread_id(const KernelTask *task, int32_t candidate);
 int darwin_guest_init(GuestMemory *memory, int broker, int in_instance, DarwinGuestExec exec,
                       pthread_mutex_t *process_lock, int restoring);
 void darwin_guest_checkpoint_save(KernelSnapshotSave *save);

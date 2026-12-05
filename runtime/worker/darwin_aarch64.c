@@ -8,6 +8,8 @@
 #include "../host/darwin/rootfs.h"
 #include "../abi/guest_abi.h"
 #include "core/task/cred.h"
+#include "core/task/sys_cred.h"
+#include "core/task/sys_process.h"
 #include "../core/errno_map.h"
 
 #include <errno.h>
@@ -51,6 +53,7 @@ static int replace_program(KernelProgram *program) {
         return -LINUX_ENOEXEC;
     }
     fixed_native_reset(&execution.memory);
+    if (kernel_cred_current()->user_namespace) kernel_process_exec(kernel_current, &program->exec);
     darwin_guest_on_exec();
     GuestAddress sp = {0}, entry = {0};
     error = fixed_native_install(&execution.memory, &program->image, program->exec.contents.data, &program->interpreter,

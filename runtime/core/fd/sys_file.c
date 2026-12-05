@@ -48,13 +48,16 @@ static int get(const GuestMemory *memory, uint64_t address, void *data, size_t s
 }
 
 static int put_stat(const KernelFiles *files, const GuestMemory *memory, uint64_t address, const KernelStat *status) {
+    KernelStat visible = *status;
+    visible.uid = kernel_cred_guest_id(kernel_current, KERNEL_UID_MAP, status->uid);
+    visible.gid = kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP, status->gid);
     if (files->machine == GUEST_X86_64) {
         LinuxStatX86_64 value;
-        abi_encode_stat_x86_64(status, &value);
+        abi_encode_stat_x86_64(&visible, &value);
         return put(memory, address, &value, sizeof(value));
     }
     LinuxStatAArch64 value;
-    abi_encode_stat_aarch64(status, &value);
+    abi_encode_stat_aarch64(&visible, &value);
     return put(memory, address, &value, sizeof(value));
 }
 
@@ -328,7 +331,7 @@ static int64_t open_tmpfile(KernelFiles *files, const GuestMemory *memory, const
     error = read_only(&path)        ? -LINUX_EROFS
             : !mount->ops->tmpfile ? -LINUX_EOPNOTSUPP
                                    : mount->ops->tmpfile(mount->fs, path.node, path.rest, kflags & ~(uint64_t)KOPEN_TMPFILE,
-                                                         (uint32_t)args[3] & 07777 & ~files->umask, &opened);
+                                                         (uint32_t)args[3] & 07777 & ~kernel_files_umask(files), &opened);
     kernel_path_release(&path);
     return error ? error : kernel_files_install(files->table, &opened, kflags);
 }
@@ -337,7 +340,7 @@ static int64_t sys_openat(KernelFiles *files, const GuestMemory *memory, const u
     uint64_t kflags = args[2];
     if (kflags & KOPEN_TMPFILE_BIT) return open_tmpfile(files, memory, args);
     if (kflags & KOPEN_PATH) kflags &= KOPEN_PATH | KOPEN_DIRECTORY | KOPEN_NOFOLLOW | KOPEN_CLOEXEC;
-    uint32_t mode = kflags & KOPEN_CREAT ? (uint32_t)args[3] & 07777 & ~files->umask : 0;
+    uint32_t mode = kflags & KOPEN_CREAT ? (uint32_t)args[3] & 07777 & ~kernel_files_umask(files) : 0;
     // O_CREAT with O_EXCL makes the name, so a link there is not followed, as O_NOFOLLOW.
     int exclusive = (kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL);
     unsigned follow = (kflags & KOPEN_NOFOLLOW) || exclusive ? 0 : KERNEL_PATH_FOLLOW;
@@ -401,6 +404,8 @@ static int64_t sys_statx(KernelFiles *files, const GuestMemory *memory, const ui
     int error = stat_at(files, memory, args[0], args[1], flags, &status, NULL);
     if (error) return error;
     LinuxStatx value;
+    status.uid = kernel_cred_guest_id(kernel_current, KERNEL_UID_MAP, status.uid);
+    status.gid = kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP, status.gid);
     abi_encode_statx(&status, &value);
     return put(memory, args[4], &value, sizeof(value));
 }
@@ -516,7 +521,7 @@ static int64_t sys_mkdirat(KernelFiles *files, const GuestMemory *memory, const 
     error = check_create(&path, &dir, &have_dir);
     if (!error)
         error = mount->ops->mkdir ? mount->ops->mkdir(mount->fs, path.node, path.rest,
-                                                      (uint32_t)args[2] & 07777 & ~files->umask)
+                                                      (uint32_t)args[2] & 07777 & ~kernel_files_umask(files))
                                   : -LINUX_EPERM;
     if (!error) stamp_owner(&path, 1, &dir, have_dir);
     if (!error) kernel_path_changed(&path);
@@ -524,9 +529,24 @@ static int64_t sys_mkdirat(KernelFiles *files, const GuestMemory *memory, const 
     return error;
 }
 
+int kernel_files_mknod(const KernelPath *path, uint32_t mode, uint64_t device) {
+    const KernelMount *mount = path->mount;
+    if (read_only(path)) return -LINUX_EROFS;
+    if (!*path->rest && path->node.handle == mount->root.handle) return -LINUX_EEXIST;
+    KernelStat dir;
+    int have_dir;
+    int error = check_create(path, &dir, &have_dir);
+    if (!error)
+        error = mount->ops->mknod ? mount->ops->mknod(mount->fs, path->node, path->rest, mode, device)
+                                  : -LINUX_EPERM;
+    if (!error) stamp_owner(path, 1, &dir, have_dir);
+    if (!error) kernel_path_changed(path);
+    return error;
+}
+
 static int64_t sys_mknodat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     uint32_t type = (uint32_t)args[2] & MODE_TYPE;
-    uint32_t mode = (uint32_t)args[2] & 07777 & ~files->umask;
+    uint32_t mode = (uint32_t)args[2] & 07777 & ~kernel_files_umask(files);
     switch (type) {
     case 0:
     case MODE_REGULAR: {
@@ -546,15 +566,7 @@ static int64_t sys_mknodat(KernelFiles *files, const GuestMemory *memory, const 
     KernelPath path;
     int error = resolve_change(files, memory, args[0], args[1], KERNEL_PATH_ENTRY, &path);
     if (error) return error == -LINUX_EBUSY ? -LINUX_EEXIST : error;
-    const KernelMount *mount = path.mount;
-    KernelStat dir;
-    int have_dir;
-    error = check_create(&path, &dir, &have_dir);
-    if (!error)
-        error = mount->ops->mknod ? mount->ops->mknod(mount->fs, path.node, path.rest, type | mode, args[3])
-                                  : -LINUX_EPERM;
-    if (!error) stamp_owner(&path, 1, &dir, have_dir);
-    if (!error) kernel_path_changed(&path);
+    error = kernel_files_mknod(&path, type | mode, args[3]);
     kernel_path_release(&path);
     return error;
 }
@@ -730,6 +742,14 @@ static int64_t sys_fchmodat(KernelFiles *files, const GuestMemory *memory, const
 }
 
 // fchown(fd, owner, group).
+static int chown_ids(uint64_t guest_uid, uint64_t guest_gid, uint32_t *uid, uint32_t *gid) {
+    *uid = kernel_cred_canonical_id(kernel_current, KERNEL_UID_MAP, (uint32_t)guest_uid);
+    *gid = kernel_cred_canonical_id(kernel_current, KERNEL_GID_MAP, (uint32_t)guest_gid);
+    if ((*uid == UINT32_MAX && (uint32_t)guest_uid != UINT32_MAX) ||
+        (*gid == UINT32_MAX && (uint32_t)guest_gid != UINT32_MAX)) return -LINUX_EINVAL;
+    return 0;
+}
+
 static int64_t sys_fchown(KernelFiles *files, const uint64_t args[6]) {
     const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
     if (!resource) return -LINUX_EBADF;
@@ -737,7 +757,8 @@ static int64_t sys_fchown(KernelFiles *files, const uint64_t args[6]) {
     if (!resource->ops || !resource->ops->stat || !resource->ops->chown) return -LINUX_EPERM;
     int error = resource->ops->stat(resource->metadata, &status);
     if (error) return error;
-    uint32_t uid = (uint32_t)args[1], gid = (uint32_t)args[2], mode;
+    uint32_t uid, gid, mode;
+    if ((error = chown_ids(args[1], args[2], &uid, &gid))) return error;
     if ((error = kernel_cred_may_chown(caller(), &status, &uid, &gid, &mode))) return error;
     error = resource->ops->chown(resource->metadata, uid, gid, mode);
     if (!error) kernel_files_file_changed(&status);
@@ -762,7 +783,9 @@ static int64_t sys_fchownat(KernelFiles *files, const GuestMemory *memory, const
     const KernelMount *mount = path.mount;
     int nofollow = (flags & KERNEL_AT_SYMLINK_NOFOLLOW) && !path.trailing_slash;
     KernelStat status;
-    uint32_t uid = (uint32_t)args[2], gid = (uint32_t)args[3], mode = 0;
+    uint32_t uid, gid, mode = 0;
+    error = chown_ids(args[2], args[3], &uid, &gid);
+    if (error) { kernel_path_release(&path); return error; }
     if (read_only(&path)) error = -LINUX_EROFS;
     else if (!(error = stat_resolved(&path, nofollow, &status))) {
         if (decides_itself(&path)) {
@@ -896,11 +919,34 @@ static int64_t sys_chdir(KernelFiles *files, const GuestMemory *memory, const ui
     return error ? error : kernel_files_chdir(files, name);
 }
 
+int64_t kernel_files_chroot(KernelFiles *files, const GuestMemory *memory, uint64_t address) {
+    if (!files) return -LINUX_ENOSYS;
+    char name[KERNEL_PATH_MAX];
+    int error = guest_copy_string(memory, address, name, sizeof(name));
+    if (error) return error;
+    KernelPath path;
+    error = kernel_path_resolve(files, KERNEL_AT_FDCWD, name, KERNEL_PATH_FOLLOW, &path);
+    if (error) return error;
+    KernelStat status;
+    error = stat_resolved(&path, 0, &status);
+    if (!error && !is_directory(&status)) error = -LINUX_ENOTDIR;
+    if (!error && !unchecked(&path, 0)) error = kernel_cred_permission(caller(), status.mode, status.uid, status.gid,
+                                                                      KERNEL_MAY_EXECUTE);
+    if (!error && !kernel_cred_effective_cap(caller(), KERNEL_CAP_SYS_CHROOT)) error = -LINUX_EPERM;
+    KernelOpened opened;
+    if (!error) error = open_resolved(&path, KOPEN_PATH | KOPEN_DIRECTORY, 0, &opened);
+    const KernelMount *mount = path.mount;
+    kernel_path_release(&path);
+    return error ? error : kernel_files_set_root(files, mount, &opened);
+}
+
 static int64_t sys_getcwd(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
-    size_t size = strlen(files->cwd.path) + 1;
-    if (args[1] < size) return -LINUX_ERANGE;
-    int error = put(memory, args[0], files->cwd.path, size);
-    return error ? error : (int64_t)size;
+    char path[KERNEL_PATH_MAX + sizeof("(unreachable)")];
+    int size = kernel_files_cwd_name(files, path, sizeof(path));
+    if (size < 0) return size;
+    if (args[1] < (unsigned)size) return -LINUX_ERANGE;
+    int error = put(memory, args[0], path, (size_t)size);
+    return error ? error : size;
 }
 
 // ---- Calls on open files --------------------------------------------------------------------------
@@ -1267,6 +1313,8 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         {KERNEL_TIOCSCTTY, 0, 0},  {KERNEL_TIOCNOTTY, 0, 0},  {KERNEL_TIOCGPTPEER, 0, 0},
         {KERNEL_FUSE_DEV_IOC_CLONE, 4, 0}, {KERNEL_FUSE_DEV_IOC_BACKING_OPEN, 16, 0},
         {KERNEL_FUSE_DEV_IOC_BACKING_CLOSE, 4, 0},
+        {KERNEL_NS_GET_USERNS, 0, 0}, {KERNEL_NS_GET_PARENT, 0, 0},
+        {KERNEL_NS_GET_NSTYPE, 0, 0}, {KERNEL_NS_GET_OWNER_UID, 4, 1},
     };
     int fd = (int)args[0];
     const GuestFdResource *resource = guest_fd_get(files->table, fd);
@@ -1469,6 +1517,7 @@ int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, Gu
     case GUEST_MKDIRAT: return sys_mkdirat(files, memory, args);
     case GUEST_MKNODAT: return sys_mknodat(files, memory, args);
     case GUEST_UMASK: {
+        files = kernel_files_context(files);
         uint32_t previous = files->umask;
         files->umask = (uint32_t)args[0] & 0777;
         return previous;
