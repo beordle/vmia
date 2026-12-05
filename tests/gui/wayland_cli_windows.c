@@ -4,22 +4,23 @@
 
 typedef struct {
     int creates, presents, resizes, sizing_updates, resize_gestures;
+    int maximize_requests, maximize_requested, minimize_requests;
     int32_t width, height;
     const void *pixels;
     HostPopupPlacement popup;
-    HostWindowSizing sizing;
+    HostWindowPolicy sizing;
 } TestDisplay;
 
 static int create_window(void *ctx, uint32_t id, int32_t width, int32_t height,
-                         const char *title, int borderless, HostPopupPlacement popup, HostWindowSizing sizing) {
+                         const char *title, int borderless, HostPopupPlacement popup, HostWindowPolicy sizing) {
     TestDisplay *display = ctx;
     assert(borderless);
     assert(!sizing.native_resize);
     if (id == 1) {
         assert(width == 160 && height == 233);
-        assert(strcmp(title, "WineMine") == 0 && !popup.parent_id);
+        assert(strcmp(title, "WineMine") == 0 && !popup.parent_id && sizing.legacy_winemine_minimize);
     } else {
-        assert(width == 137 && height == 178 && popup.parent_id == 1);
+        assert(width == 137 && height == 178 && popup.parent_id == 1 && !sizing.legacy_winemine_minimize);
         display->popup = popup;
     }
     display->creates++;
@@ -32,11 +33,24 @@ static void resize_window(void *ctx, uint32_t id, int32_t width, int32_t height)
     display->resizes++;
 }
 
-static void set_window_sizing(void *ctx, uint32_t id, HostWindowSizing sizing) {
+static void set_window_sizing(void *ctx, uint32_t id, HostWindowPolicy sizing) {
     TestDisplay *display = ctx;
     assert(id == 1 && !sizing.native_resize);
     display->sizing = sizing;
     display->sizing_updates++;
+}
+
+static void maximize_window(void *ctx, uint32_t id, int maximized) {
+    TestDisplay *display = ctx;
+    assert(id == 1);
+    display->maximize_requests++;
+    display->maximize_requested = maximized;
+}
+
+static void minimize_window(void *ctx, uint32_t id) {
+    TestDisplay *display = ctx;
+    assert(id == 1);
+    display->minimize_requests++;
 }
 
 static void begin_resize(void *ctx, uint32_t id, uint32_t edges) {
@@ -174,13 +188,14 @@ int main(void) {
     uint8_t *storage = calloc(256, 1024);
     assert(client && storage);
     TestDisplay display = {.width = 160, .height = 233, .pixels = storage + 2 * 1024 + 4};
-    WaylandCompositor comp = {.hal = {.ctx = &display, .win_create = create_window,
+    WaylandCompositor comp = {.legacy_winemine_caption = 1, .hal = {.ctx = &display, .win_create = create_window,
         .win_present_argb = present, .win_set_content_size = resize_window,
-        .win_set_sizing = set_window_sizing, .win_begin_resize = begin_resize}};
+        .win_set_policy = set_window_sizing, .win_begin_resize = begin_resize,
+        .win_set_maximized = maximize_window, .win_minimize = minimize_window}};
     client->comp = &comp;
     WlShmPool pool = {.mapped = storage, .size = 256 * 1024};
     WlBuffer buffer = {.pool = &pool, .width = 256, .height = 256, .stride = 1024, .format = 1};
-    WlSurface app = {.obj_id = 2, .xdg_toplevel_id = 3, .is_xdg = 1, .xdg_configured = 1};
+    WlSurface app = {.obj_id = 2, .xdg_toplevel_id = 3, .xdg_surface_id = 16, .is_xdg = 1};
     WlSurface cursor = {.obj_id = 6};
     assert(obj_add(client, 2, OBJ_SURFACE, 4, &app));
     obj_add(client, 3, OBJ_XDG_TOPLEVEL, 2, NULL)->aux_id = 2;
@@ -192,11 +207,43 @@ int main(void) {
     set_string(client, 3, 3, "winemine.exe");
     const int32_t destination[] = {160, 233};
     const int32_t source[] = {1 * 256, 2 * 256, 160 * 256, 233 * 256};
+    handle_request(client, 3, 9, (const uint8_t *)destination, 0);
+    handle_request(client, 3, 13, (const uint8_t *)destination, 0);
+    assert(app.maximized && app.minimize_on_map && !display.maximize_requests && !display.minimize_requests);
+    handle_request(client, 2, 6, (const uint8_t *)destination, 0);
+    const uint32_t initial_maximized[] = {3, 24u << 16, 0, 0, sizeof(uint32_t), 1};
+    assert(client->out_len == sizeof(initial_maximized) + 12);
+    assert(!memcmp(client->out_buf, initial_maximized, sizeof(initial_maximized)));
     handle_request(client, 4, 2, (const uint8_t *)destination, sizeof(destination));
     handle_request(client, 4, 1, (const uint8_t *)source, sizeof(source));
     attach_and_commit(client, 2);
     attach_and_commit(client, 6);
     assert(display.creates == 1 && display.presents == 1 && display.resizes == 0);
+    assert(display.maximize_requests == 1 && display.maximize_requested && display.minimize_requests == 1);
+    assert(!app.minimize_on_map);
+    handle_request(client, 3, 10, (const uint8_t *)destination, 0);
+    assert(app.maximized && display.maximize_requests == 2 && !display.maximize_requested);
+    handle_request(client, 3, 13, (const uint8_t *)destination, 0);
+    assert(display.minimize_requests == 2);
+
+    // The compositor changes its state when Cocoa reports the restored geometry.
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    client->fd = sockets[0];
+    comp.clients[0] = client;
+    client->out_len = 0;
+    const HostEvent restore = {.kind = EV_CONFIGURE, .win_id = 1, .w = 160, .h = 233};
+    dispatch_host_event(&comp, &restore);
+    assert(!app.maximized);
+    uint32_t reply[16];
+    const uint32_t restored[] = {3, 20u << 16, 160, 233, 0};
+    assert(recv(sockets[1], reply, sizeof(reply), MSG_DONTWAIT) == sizeof(restored) + 12);
+    assert(!memcmp(reply, restored, sizeof(restored)));
+    const HostEvent focus = {.kind = EV_FOCUS, .win_id = 1, .u1 = 1};
+    dispatch_host_event(&comp, &focus);
+    const uint32_t activated[] = {3, 24u << 16, 0, 0, sizeof(uint32_t), 4};
+    assert(recv(sockets[1], reply, sizeof(reply), MSG_DONTWAIT) == sizeof(activated) + 12);
+    assert(!memcmp(reply, activated, sizeof(activated)));
 
     check_size_limits(client, &display);
     check_popups(client, &display);
@@ -218,8 +265,10 @@ int main(void) {
     attach_and_commit(client, 2);
     assert(display.creates == 3 && display.presents == 6 && display.resizes == 1);
 
+    close(sockets[0]);
+    close(sockets[1]);
     free(storage);
     free(client);
-    puts("Wayland title, viewport, committed size limits, guest resize and popups verified");
+    puts("Wayland viewport, size limits, guest resize, popups and window states verified");
     return 0;
 }

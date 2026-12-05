@@ -258,6 +258,17 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
 @implementation VmiaWindow
 - (BOOL)canBecomeKeyWindow { return !_isPopup; }
 - (BOOL)canBecomeMainWindow { return !_isPopup; }
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    const NSEventModifierFlags shortcut = NSEventModifierFlagCommand | NSEventModifierFlagShift |
+                                          NSEventModifierFlagOption | NSEventModifierFlagControl;
+    if ((event.modifierFlags & shortcut) == NSEventModifierFlagCommand &&
+        [event.charactersIgnoringModifiers isEqualToString:@"m"] &&
+        (self.styleMask & NSWindowStyleMaskMiniaturizable)) {
+        [self miniaturize:nil];
+        return YES;
+    }
+    return [super performKeyEquivalent:event];
+}
 @end
 
 @interface VmiaSurfaceView : NSView <NSTextInputClient> {
@@ -267,6 +278,8 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
     NSTrackingArea *_tracking;
     NSEventModifierFlags _lastMods;
     NSEvent *_lastMouseDown;
+    BOOL _legacyWineMineMinimize;
+    BOOL _captionMinimizePressed;
     NSMutableString *_markedText;
     NSRange _markedSelectedRange;
     BOOL _imeHandled;
@@ -333,13 +346,28 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
         _display->cb.on_pointer_button(_display->cb.ctx, _winId, btn, pressed, cocoa_now_ms());
 }
 
+- (BOOL)legacyWineMineMinimizeHit:(NSEvent *)event {
+    // Stock WineMine's 96-DPI Win32 caption has three 18-point buttons.
+    NSRect button = NSMakeRect(NSMaxX(self.bounds) - 56, 6, 18, 18);
+    return _legacyWineMineMinimize && NSPointInRect([self surfacePointForEvent:event], button);
+}
+
 - (void)mouseDown:(NSEvent *)e {
+    _captionMinimizePressed = [self legacyWineMineMinimizeHit:e];
+    if (_captionMinimizePressed) return;
     _lastMouseDown = e;
     if (_display) sync_pasteboard_from_host_main(_display, 0);
     if (self.window.isKeyWindow) [self.window makeFirstResponder:self];
     [self sendButton:DISPLAY_BTN_LEFT pressed:1 event:e];
 }
-- (void)mouseUp:(NSEvent *)e        { [self sendButton:DISPLAY_BTN_LEFT   pressed:0 event:e]; }
+- (void)mouseUp:(NSEvent *)e {
+    if (_captionMinimizePressed) {
+        _captionMinimizePressed = NO;
+        if ([self legacyWineMineMinimizeHit:e]) [self.window miniaturize:nil];
+        return;
+    }
+    [self sendButton:DISPLAY_BTN_LEFT pressed:0 event:e];
+}
 - (void)rightMouseDown:(NSEvent *)e {
     if (_display) sync_pasteboard_from_host_main(_display, 0);
     [self sendButton:DISPLAY_BTN_RIGHT  pressed:1 event:e];
@@ -528,6 +556,8 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
 }
 - (void)notifySizeChange:(BOOL)resizing;
 - (NSSize)constrainedContentSize:(NSSize)size;
+- (void)applyMaximized:(BOOL)maximized;
+- (void)applyWindowPolicy:(HostWindowPolicy)policy;
 @end
 
 @implementation VmiaWindowController
@@ -562,7 +592,8 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
 }
 
 - (NSSize)windowWillResize:(NSWindow *)window toSize:(NSSize)frameSize {
-    if (!window.inLiveResize || _applyingGuestSize || _maximized) return frameSize;
+    if (!window.inLiveResize || _applyingGuestSize) return frameSize;
+    if (_maximized) return window.frame.size;
     NSRect content = [window contentRectForFrameRect:(NSRect){NSZeroPoint, frameSize}];
     content.size = [self constrainedContentSize:content.size];
     return [window frameRectForContentRect:content].size;
@@ -583,6 +614,67 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
     [self notifySizeChange:NO];
 }
 
+- (BOOL)canZoom {
+    HostWindowSizeLimits limits = _sizeLimits;
+    BOOL fixed = limits.max_width && limits.max_width == limits.min_width &&
+                 limits.max_height && limits.max_height == limits.min_height;
+    return (_window.styleMask & NSWindowStyleMaskResizable) && !fixed;
+}
+
+- (void)applyMaximized:(BOOL)maximized {
+    if (_maximized != maximized) {
+        NSRect frame = _savedFrame;
+        if (maximized) {
+            NSScreen *screen = _window.screen ?: NSScreen.mainScreen;
+            _savedFrame = _window.frame;
+            frame = screen ? screen.visibleFrame : _savedFrame;
+        }
+        _maximized = maximized;
+        if (!NSIsEmptyRect(frame) && !NSEqualRects(_window.frame, frame)) {
+            _applyingGuestSize = YES;
+            [_window setFrame:frame display:YES animate:NO];
+            _applyingGuestSize = NO;
+        }
+    }
+    // Report the actual geometry even when the requested state leaves the frame unchanged.
+    [self notifySizeChange:NO];
+}
+
+- (void)zoomWindow:(id)sender {
+    (void)sender;
+    if ([self canZoom]) [self applyMaximized:!_maximized];
+}
+
+- (BOOL)windowShouldZoom:(NSWindow *)window toFrame:(NSRect)newFrame {
+    (void)window;
+    (void)newFrame;
+    [self zoomWindow:nil];
+    return NO;
+}
+
+- (void)applyWindowPolicy:(HostWindowPolicy)policy {
+    VmiaWindow *win = (VmiaWindow *)_window;
+    if (win->_isPopup) return;
+    _sizeLimits = policy.limits;
+    _view->_legacyWineMineMinimize = policy.legacy_winemine_minimize;
+    NSWindowStyleMask style = win.styleMask & ~NSWindowStyleMaskResizable;
+    if (policy.native_resize) style |= NSWindowStyleMaskResizable;
+    if (style != win.styleMask) {
+        _applyingGuestSize = YES;
+        win.styleMask = style;
+        _applyingGuestSize = NO;
+    }
+    NSButton *zoom = [win standardWindowButton:NSWindowZoomButton];
+    zoom.target = self;
+    zoom.action = @selector(zoomWindow:);
+    zoom.enabled = [self canZoom];
+}
+
+- (void)windowDidDeminiaturize:(NSNotification *)n {
+    (void)n;
+    [self notifySizeChange:NO];
+}
+
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     (void)sender;
     if (_display && _display->cb.on_close)
@@ -597,7 +689,7 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
 // ============================================================================
 
 static int hal_win_create(void *ctx, uint32_t win_id, int32_t width, int32_t height,
-                          const char *title, int borderless, HostPopupPlacement popup, HostWindowSizing sizing) {
+                          const char *title, int borderless, HostPopupPlacement popup, HostWindowPolicy policy) {
     CocoaDisplay *d = ctx;
     if (!d) return -1;
     char *title_copy = strdup(title ? title : "VMIA");
@@ -607,7 +699,7 @@ static int hal_win_create(void *ctx, uint32_t win_id, int32_t width, int32_t hei
                                                  : NSWindowStyleMaskTitled | NSWindowStyleMaskClosable;
             if (!popup.parent_id) {
                 style |= NSWindowStyleMaskMiniaturizable;
-                if (sizing.native_resize) style |= NSWindowStyleMaskResizable;
+                if (policy.native_resize) style |= NSWindowStyleMaskResizable;
             }
             NSRect rect = NSMakeRect(120, 120, width > 0 ? width : 640, height > 0 ? height : 480);
             VmiaWindow *win = [[VmiaWindow alloc] initWithContentRect:rect
@@ -636,7 +728,7 @@ static int hal_win_create(void *ctx, uint32_t win_id, int32_t width, int32_t hei
             ctrl->_winId = win_id;
             ctrl->_window = win;
             ctrl->_view = view;
-            ctrl->_sizeLimits = sizing.limits;
+            [ctrl applyWindowPolicy:policy];
             win.delegate = ctrl;
 
             d->windows[@(win_id)] = ctrl;
@@ -701,20 +793,10 @@ static void hal_win_set_title(void *ctx, uint32_t win_id, const char *title) {
     });
 }
 
-static void hal_win_set_sizing(void *ctx, uint32_t win_id, HostWindowSizing sizing) {
+static void hal_win_set_policy(void *ctx, uint32_t win_id, HostWindowPolicy policy) {
     CocoaDisplay *d = ctx;
     dispatch_async(dispatch_get_main_queue(), ^{
-        VmiaWindowController *ctrl = d->windows[@(win_id)];
-        VmiaWindow *win = ctrl ? (VmiaWindow *)ctrl->_window : nil;
-        if (!win || win->_isPopup) return;
-        ctrl->_sizeLimits = sizing.limits;
-        NSWindowStyleMask style = win.styleMask & ~NSWindowStyleMaskResizable;
-        if (sizing.native_resize) style |= NSWindowStyleMaskResizable;
-        if (style != win.styleMask) {
-            ctrl->_applyingGuestSize = YES;
-            win.styleMask = style;
-            ctrl->_applyingGuestSize = NO;
-        }
+        [d->windows[@(win_id)] applyWindowPolicy:policy];
     });
 }
 
@@ -756,8 +838,9 @@ static void hal_win_begin_move(void *ctx, uint32_t win_id) {
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
             VmiaWindowController *ctrl = d->windows[@(win_id)];
-            if (ctrl && ctrl->_window && ctrl->_view && ctrl->_view->_lastMouseDown) {
-                [ctrl->_window performWindowDragWithEvent:ctrl->_view->_lastMouseDown];
+            NSEvent *event = ctrl && ctrl->_view ? ctrl->_view->_lastMouseDown : nil;
+            if (event.clickCount == 1 && (NSEvent.pressedMouseButtons & 1u)) {
+                [ctrl->_window performWindowDragWithEvent:event];
             }
         }
     });
@@ -844,20 +927,7 @@ static void hal_win_set_maximized(void *ctx, uint32_t win_id, int maximized) {
     CocoaDisplay *d = ctx;
     if (!d) return;
     dispatch_async(dispatch_get_main_queue(), ^{
-        @autoreleasepool {
-            VmiaWindowController *ctrl = d->windows[@(win_id)];
-            if (!ctrl || !ctrl->_window) return;
-            if (maximized && !ctrl->_maximized) {
-                ctrl->_savedFrame = ctrl->_window.frame;
-                ctrl->_maximized = YES;
-                NSScreen *scr = ctrl->_window.screen ?: [NSScreen mainScreen];
-                if (scr) [ctrl->_window setFrame:scr.visibleFrame display:YES animate:NO];
-            } else if (!maximized && ctrl->_maximized) {
-                ctrl->_maximized = NO;
-                if (ctrl->_savedFrame.size.width > 0 && ctrl->_savedFrame.size.height > 0)
-                    [ctrl->_window setFrame:ctrl->_savedFrame display:YES animate:NO];
-            }
-        }
+        [d->windows[@(win_id)] applyMaximized:maximized != 0];
     });
 }
 
@@ -1123,7 +1193,7 @@ HostDisplayHal cocoa_display_hal(CocoaDisplay *d) {
         .win_create              = hal_win_create,
         .win_destroy             = hal_win_destroy,
         .win_set_title           = hal_win_set_title,
-        .win_set_sizing          = hal_win_set_sizing,
+        .win_set_policy          = hal_win_set_policy,
         .win_set_content_size    = hal_win_set_content_size,
         .win_set_position        = hal_win_set_position,
         .win_begin_move          = hal_win_begin_move,

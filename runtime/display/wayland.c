@@ -203,6 +203,8 @@ typedef struct {
     int is_popup;
     int is_csd;
     int maximized;
+    int activated;
+    int minimize_on_map;
     int resizing;
     int is_subsurface;
     int is_cursor;
@@ -231,7 +233,7 @@ typedef struct {
     int32_t frame_height;
     WlRect geometry, pending_geometry;
     HostWindowSizeLimits size_limits, pending_size_limits;
-    HostWindowSizing host_sizing;
+    HostWindowPolicy host_policy;
     int title_set;
     int wine_app;
     char title[256];
@@ -332,6 +334,7 @@ struct WaylandCompositor {
     int wake_pipe[2];
     int stop;
     int legacy_wine_popups;
+    int legacy_winemine_caption;
     HostDisplayHal hal;
     WlClient *clients[WL_MAX_CLIENTS];
     uint32_t next_win_id;
@@ -817,16 +820,27 @@ static int32_t content_size_limit(int32_t limit, int32_t inset) {
     return limit > INT32_MAX - inset ? INT32_MAX : limit + inset;
 }
 
-static HostWindowSizing window_sizing(const WlSurface *s) {
+static HostWindowPolicy window_policy(const WlClient *c, const WlSurface *s) {
     int32_t x = geometry_inset(s->frame_width, s->geometry.width);
     int32_t y = geometry_inset(s->frame_height, s->geometry.height);
     HostWindowSizeLimits limits = s->size_limits;
     // The Win32 chrome handles input for Wine windows and can request xdg_toplevel.resize.
-    return (HostWindowSizing){
+    return (HostWindowPolicy){
         .native_resize = s->xdg_toplevel_id && !s->wine_app,
+        .legacy_winemine_minimize = c->comp->legacy_winemine_caption && s->xdg_toplevel_id &&
+                                   strcmp(s->title, "WineMine") == 0 &&
+                                   strcasecmp(s->app_id, "winemine.exe") == 0,
         .limits = {content_size_limit(limits.min_width, x), content_size_limit(limits.min_height, y),
                    content_size_limit(limits.max_width, x), content_size_limit(limits.max_height, y)},
     };
+}
+
+static uint32_t configure_toplevel(WlClient *c, WlSurface *s, int32_t width, int32_t height) {
+    int32_t x = geometry_inset(s->frame_width, s->geometry.width);
+    int32_t y = geometry_inset(s->frame_height, s->geometry.height);
+    if (width > 0) width = width > x ? width - x : 1;
+    if (height > 0) height = height > y ? height - y : 1;
+    return send_xdg_configure(c, s, width, height, s->activated, s->maximized, s->resizing);
 }
 
 static void invalid_window_size_limits(WlClient *c, const WlSurface *s) {
@@ -861,7 +875,7 @@ static void surface_commit(WlClient *c, WlSurface *s) {
             msg_u32(&ent, c->output_ids[i]);
             client_send(c, &ent);
         }
-        send_xdg_configure(c, s, 0, 0, 1, 0, 0);
+        send_xdg_configure(c, s, 0, 0, s->activated, s->maximized, 0);
     }
 
     // 2. Present newly attached wl_shm buffer
@@ -910,6 +924,7 @@ static void surface_commit(WlClient *c, WlSurface *s) {
                     s->frame_width = logical_w;
                     s->frame_height = logical_h;
                 }
+                int mapped = 0;
                 if (!target->has_window) {
                     if (target == s && !popup.parent_id)
                         popup = legacy_wine_popup(c, s, logical_w, logical_h);
@@ -918,11 +933,12 @@ static void surface_commit(WlClient *c, WlSurface *s) {
                     target->height = logical_h;
                     const char *title = target->title[0] ? target->title : "VMIA";
                     int borderless = popup.parent_id || target->is_csd;
-                    target->host_sizing = window_sizing(target);
+                    target->host_policy = window_policy(c, target);
                     if (c->comp->hal.win_create &&
                         c->comp->hal.win_create(c->comp->hal.ctx, target->win_id, logical_w, logical_h,
-                                                title, borderless, popup, target->host_sizing) == 0) {
+                                                title, borderless, popup, target->host_policy) == 0) {
                         target->has_window = 1;
+                        mapped = 1;
                     }
                 }
                 if (target->has_window && frame_changed && !stale_resize && !s->resizing && !s->maximized &&
@@ -940,6 +956,12 @@ static void surface_commit(WlClient *c, WlSurface *s) {
                                                       region.width, region.height, buf->stride, scale, has_alpha);
                     }
                 }
+                if (mapped && target->maximized && c->comp->hal.win_set_maximized)
+                    c->comp->hal.win_set_maximized(c->comp->hal.ctx, target->win_id, 1);
+                if (mapped && target->minimize_on_map && c->comp->hal.win_minimize) {
+                    target->minimize_on_map = 0;
+                    c->comp->hal.win_minimize(c->comp->hal.ctx, target->win_id);
+                }
             }
             // Immediately release buffer since HAL snapshots/copies pixels synchronously.
             WlMsg rel;
@@ -948,11 +970,11 @@ static void surface_commit(WlClient *c, WlSurface *s) {
         }
     }
 
-    if (s->has_window && c->comp->hal.win_set_sizing) {
-        HostWindowSizing sizing = window_sizing(s);
-        if (memcmp(&sizing, &s->host_sizing, sizeof(sizing)) != 0) {
-            s->host_sizing = sizing;
-            c->comp->hal.win_set_sizing(c->comp->hal.ctx, s->win_id, sizing);
+    if (s->has_window && c->comp->hal.win_set_policy) {
+        HostWindowPolicy policy = window_policy(c, s);
+        if (memcmp(&policy, &s->host_policy, sizeof(policy)) != 0) {
+            s->host_policy = policy;
+            c->comp->hal.win_set_policy(c->comp->hal.ctx, s->win_id, policy);
         }
     }
 
@@ -1284,6 +1306,7 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                     s->geometry = s->pending_geometry = (WlRect){0};
                     s->resize_serial = s->pending_ack = 0;
                     s->resizing = 0;
+                    s->maximized = s->activated = s->minimize_on_map = 0;
                     s->title_set = 0;
                     s->wine_app = 0;
                     s->app_id[0] = '\0';
@@ -1374,19 +1397,17 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                     s->pending_size_limits.min_height = height;
                 }
             }
-        } else if (opcode == 9) { // set_maximized()
-            if (s && s->has_window && c->comp->hal.win_set_maximized) {
-                s->maximized = 1;
-                c->comp->hal.win_set_maximized(c->comp->hal.ctx, s->win_id, 1);
+        } else if ((opcode == 9 || opcode == 10) && s && c->comp->hal.win_set_maximized) {
+            int maximized = opcode == 9;
+            if (s->has_window) {
+                c->comp->hal.win_set_maximized(c->comp->hal.ctx, s->win_id, maximized);
+            } else {
+                s->maximized = maximized;
+                if (s->xdg_configured) configure_toplevel(c, s, 0, 0);
             }
-        } else if (opcode == 10) { // unset_maximized()
-            if (s && s->has_window && c->comp->hal.win_set_maximized) {
-                s->maximized = 0;
-                c->comp->hal.win_set_maximized(c->comp->hal.ctx, s->win_id, 0);
-            }
-        } else if (opcode == 13) { // set_minimized()
-            if (s && s->has_window && c->comp->hal.win_minimize)
-                c->comp->hal.win_minimize(c->comp->hal.ctx, s->win_id);
+        } else if (opcode == 13 && s && c->comp->hal.win_minimize) {
+            if (s->has_window) c->comp->hal.win_minimize(c->comp->hal.ctx, s->win_id);
+            else s->minimize_on_map = 1;
         }
         break;
     }
@@ -2045,6 +2066,11 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
             }
         }
         c->keyboard_focus_surface = ev->u1 ? s->obj_id : (c->keyboard_focus_surface == s->obj_id ? 0 : c->keyboard_focus_surface);
+        if (s->xdg_toplevel_id && s->activated != (int)ev->u1) {
+            s->activated = (int)ev->u1;
+            int sized = s->maximized || s->resizing;
+            configure_toplevel(c, s, sized ? s->width : 0, sized ? s->height : 0);
+        }
         if (ev->u1) advertise_host_clipboard(comp, c);
         break;
 
@@ -2140,11 +2166,7 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
             s->height = ev->h;
             s->maximized = (int)ev->u1;
             s->resizing = (int)ev->u2;
-            int32_t x = geometry_inset(s->frame_width, s->geometry.width);
-            int32_t y = geometry_inset(s->frame_height, s->geometry.height);
-            int32_t width = ev->w > x ? ev->w - x : 1;
-            int32_t height = ev->h > y ? ev->h - y : 1;
-            s->resize_serial = send_xdg_configure(c, s, width, height, 1, s->maximized, s->resizing);
+            s->resize_serial = configure_toplevel(c, s, ev->w, ev->h);
         }
         break;
 
@@ -2274,6 +2296,8 @@ WaylandCompositor *wayland_compositor_create(const char *socket_path, const Host
     comp->hal = *hal;
     const char *legacy_popups = getenv("VMIA_WINE_LEGACY_POPUPS");
     comp->legacy_wine_popups = legacy_popups && !strcmp(legacy_popups, "1");
+    const char *legacy_caption = getenv("VMIA_WINE_LEGACY_WINEMINE_CAPTION");
+    comp->legacy_winemine_caption = legacy_caption && !strcmp(legacy_caption, "1");
     snprintf(comp->socket_path, sizeof(comp->socket_path), "%s", socket_path);
     pthread_mutex_init(&comp->ev_lock, NULL);
 

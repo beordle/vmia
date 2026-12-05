@@ -19,7 +19,35 @@ static void expect_pixels(CocoaDisplay *display, const uint32_t *source, int alp
     assert(IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess);
 }
 
+static void check_zoom_and_restore(void) {
+    [NSApplication sharedApplication];
+    VmiaWindowController *controller = [[VmiaWindowController alloc] init];
+    VmiaWindow *window = [[VmiaWindow alloc] initWithContentRect:NSMakeRect(130, 130, 280, 180)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
+    controller->_window = window;
+    controller->_view = [[VmiaSurfaceView alloc] initWithFrame:NSMakeRect(0, 0, 280, 180)];
+    window.contentView = controller->_view;
+    window.delegate = controller;
+    window.releasedWhenClosed = NO;
+    const NSRect normal = window.frame;
+
+    [controller applyWindowPolicy:(HostWindowPolicy){.native_resize = 1}];
+    [controller zoomWindow:nil];
+    const NSRect zoomed = window.frame;
+    assert(controller->_maximized && !NSEqualRects(normal, zoomed));
+    [controller applyMaximized:YES];
+    assert(NSEqualRects(window.frame, zoomed));
+    [controller zoomWindow:nil];
+    assert(!controller->_maximized && NSEqualRects(window.frame, normal));
+
+    [controller applyWindowPolicy:(HostWindowPolicy){.legacy_winemine_minimize = 1}];
+    assert(![controller windowShouldZoom:window toFrame:zoomed]);
+    assert(!controller->_maximized && NSEqualRects(window.frame, normal));
+    [window close];
+}
+
 int main(void) {
+    check_zoom_and_restore();
     VmiaWindowController *controller = [[VmiaWindowController alloc] init];
     controller->_sizeLimits = (HostWindowSizeLimits){160, 233, 400, 0};
     assert(NSEqualSizes([controller constrainedContentSize:NSMakeSize(80, 140)], NSMakeSize(160, 233)));
@@ -36,6 +64,6 @@ int main(void) {
     release_frame_slot_locked(&display->slots[0]);
     pthread_mutex_destroy(&display->frame_lock);
     free(display);
-    puts("Cocoa XRGB opacity, ARGB alpha and interactive size limits verified");
+    puts("Cocoa pixels, interactive size limits, maximize and restore verified");
     return 0;
 }
