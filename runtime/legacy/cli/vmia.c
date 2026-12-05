@@ -1140,7 +1140,92 @@ typedef struct {
     bool attach_guest;
     CocoaDisplay *disp;
     int rc;
+    int snapshot_mode;
+    char *checkpoint_control;
 } GuiRunnerArgs;
+
+static volatile sig_atomic_t desktop_save_requested;
+
+static void desktop_save_signal(int signal) {
+    (void)signal;
+    desktop_save_requested = 1;
+}
+
+static pid_t launch_desktop_member(char *const argv[]) {
+    pid_t pid = fork();
+    if (!pid) {
+        execv(argv[0], argv);
+        _exit(127);
+    }
+    return pid;
+}
+
+static pid_t launch_desktop_udev(char *elfrun, char *socket) {
+    char *daemon[] = {elfrun, "run", "--instance", socket, "/usr/libexec/vmia-udev-session", "--daemon", NULL};
+    pid_t child = launch_desktop_member(daemon);
+    if (child < 0) return -1;
+    char *ready[] = {elfrun, "run", "--instance", socket, "/bin/sh", "-c",
+                     "i=0; while [ ! -S /run/udev/control ]; do "
+                     "[ \"$i\" -lt 100 ] || exit 1; sleep 0.05; i=$((i + 1)); done", NULL};
+    if (run_wait(ready, 0)) return -1;
+    return child;
+}
+
+static int stop_desktop_udev(char *elfrun, char *socket, pid_t daemon) {
+    char *stop[] = {elfrun, "run", "--instance", socket, "/sbin/udevadm", "control", "--timeout=5", "--exit", NULL};
+    if (run_wait(stop, 0)) return 1;
+    while (waitpid(daemon, NULL, 0) < 0 && errno == EINTR) {}
+    return 0;
+}
+
+static int capture_desktop(char *elfrun, char *socket, pid_t *daemon, pid_t guest) {
+    char *camera[] = {elfrun, "run", "--instance", socket, "/bin/sh", "-c", "test ! -e /dev/video0", NULL};
+    if (run_wait(camera, 1)) {
+        fputs("vmia: detach the camera before saving the desktop\n", stderr);
+        return 0;
+    }
+    if (stop_desktop_udev(elfrun, socket, *daemon)) return 1;
+    *daemon = -1;
+    char *cleanup[] = {elfrun, "run", "--instance", socket, "/bin/rm", "-f", "/run/udev/control", NULL};
+    if (run_wait(cleanup, 0)) return 1;
+    return kill(guest, SIGUSR2) ? 1 : 0;
+}
+
+static int run_checkpoint_desktop(GuiRunnerArgs *g) {
+    char *elfrun = g->run_argv[0], *socket = g->checkpoint_control;
+    pid_t daemon = g->snapshot_mode == 1 ? launch_desktop_udev(elfrun, socket) : -1;
+    if (g->snapshot_mode == 1 && daemon < 0) return 125;
+    pid_t guest = launch_desktop_member(g->run_argv);
+    if (guest < 0) return 125;
+    char *restored[] = {elfrun, "instance-restored", socket, NULL};
+    char *rejected[] = {elfrun, "instance-capture-rejected", socket, NULL};
+    unsigned waits = 0;
+    for (;;) {
+        int status;
+        pid_t done = waitpid(guest, &status, WNOHANG);
+        if (done == guest) {
+            if (daemon > 0) (void)stop_desktop_udev(elfrun, socket, daemon);
+            return WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 125;
+        }
+        if (done < 0 && errno != EINTR) return 125;
+        if (g->snapshot_mode == 1 && desktop_save_requested && daemon >= 0) {
+            desktop_save_requested = 0;
+            if (capture_desktop(elfrun, socket, &daemon, guest)) {
+                fputs("vmia: could not request a desktop checkpoint\n", stderr);
+                if (daemon < 0) daemon = launch_desktop_udev(elfrun, socket);
+            }
+        }
+        if (g->snapshot_mode == 1 && daemon < 0 && !run_wait(rejected, 1))
+            daemon = launch_desktop_udev(elfrun, socket);
+        if (g->snapshot_mode == 2 && daemon < 0) {
+            if (!run_wait(restored, 1)) {
+                daemon = launch_desktop_udev(elfrun, socket);
+                if (daemon < 0) return 125;
+            } else if (++waits >= 500) return 125;
+        }
+        usleep(20000);
+    }
+}
 
 static void *wayland_thread_fn(void *arg) {
     wayland_compositor_run((WaylandCompositor *)arg);
@@ -1149,7 +1234,8 @@ static void *wayland_thread_fn(void *arg) {
 
 static void *gui_runner_thread_fn(void *arg) {
     GuiRunnerArgs *g = arg;
-    g->rc = g->use_pty ? run_wait_pty(g->run_argv, g->attach_guest) : run_wait(g->run_argv, 0);
+    if (g->snapshot_mode) g->rc = run_checkpoint_desktop(g);
+    else g->rc = g->use_pty ? run_wait_pty(g->run_argv, g->attach_guest) : run_wait(g->run_argv, 0);
     cocoa_display_stop(g->disp);
     return NULL;
 }
@@ -1190,6 +1276,8 @@ static int cmd_run(int argc, char **argv, bool desktop) {
     bool recover_gpu = false;
     bool recover_gpu_crashes = false;
     int control_fd = -1;
+    int snapshot_mode = 0;
+    char *snapshot = NULL;
 
     int i = 0;
     if (desktop) {
@@ -1204,6 +1292,14 @@ static int cmd_run(int argc, char **argv, bool desktop) {
         }
         if (use_gpu && i + 1 < argc && !strcmp(argv[i], "--gpu-control-fd")) {
             control_fd = gpu_control_fd(argv[i + 1]);
+            i += 2;
+        }
+        if (i + 1 < argc && (!strcmp(argv[i], "--checkpoint") || !strcmp(argv[i], "--restore"))) {
+            if (!bundled_desktop || use_gpu) die("a desktop checkpoint requires the bundled software Wayland session");
+            snapshot_mode = !strcmp(argv[i], "--checkpoint") ? 1 : 2;
+            snapshot = argv[i + 1];
+            display_mode = DISPLAY_GUI;
+            envs[envc++] = "QT_WAYLAND_RECONNECT=1";
             i += 2;
         }
         if (i < argc && strcmp(argv[i], "--") == 0) ++i;
@@ -1238,6 +1334,8 @@ static int cmd_run(int argc, char **argv, bool desktop) {
     }
     int cmdc = argc - i;
     char **cmdv = argv + i;
+    if (snapshot_mode && (snapshot_mode == 1 ? cmdc == 0 : cmdc != 0))
+        die("pass a guest command when capturing a desktop checkpoint");
 
     if (g_perf_channel >= 0 && (detach || strcmp(platform, "linux/arm64")))
         die("perf requires a foreground linux/arm64 session");
@@ -1283,6 +1381,17 @@ static int cmd_run(int argc, char **argv, bool desktop) {
             die("perf requires a linux/arm64 image");
         if (strcmp(plat, "linux/amd64") == 0)
             return run_x64_crossover(rootfs, cmdc, cmdv, envc, envs, workdir, vol, fakeroot);
+    }
+    if (snapshot_mode) {
+        char udev[PATH_MAX];
+        int length = snprintf(udev, sizeof(udev), "%s/usr/libexec/vmia-udev-session", rootfs);
+        if (length < 0 || length >= (int)sizeof(udev) || access(udev, X_OK))
+            die("desktop checkpoint requires a bundle with eudev and the shared Darwin worker");
+        if (snapshot_mode == 1) {
+            struct sigaction action = {.sa_handler = desktop_save_signal};
+            sigemptyset(&action.sa_mask);
+            if (sigaction(SIGUSR2, &action, NULL)) die("cannot install desktop checkpoint signal");
+        }
     }
 
     char elfrun[PATH_MAX];
@@ -1357,7 +1466,7 @@ static int cmd_run(int argc, char **argv, bool desktop) {
     char wl_sock[PATH_MAX] = "", gpu_sock[PATH_MAX] = "", frameworks[PATH_MAX];
     char audio_service[PATH_MAX], scratch_directory[PATH_MAX], audio_directory[PATH_MAX], audio_control[PATH_MAX];
     snprintf(audio_service, sizeof(audio_service), "%s/usr/libexec/vmia-audio-service", session_rootfs);
-    bool have_audio = bundled_desktop && !access(audio_service, X_OK);
+    bool have_audio = bundled_desktop && !snapshot_mode && !access(audio_service, X_OK);
     if (have_audio) {
         snprintf(scratch_directory, sizeof(scratch_directory), "%s/tmp", sock_dir);
         snprintf(audio_directory, sizeof(audio_directory), "%s/tmp/.vmia-audio", sock_dir);
@@ -1386,7 +1495,7 @@ static int cmd_run(int argc, char **argv, bool desktop) {
         char helper[PATH_MAX], dbus[PATH_MAX];
         int nhelper = snprintf(helper, sizeof(helper), "%s/usr/libexec/vmia-tray", session_rootfs);
         int ndbus = snprintf(dbus, sizeof(dbus), "%s/usr/bin/dbus-run-session", session_rootfs);
-        if (nhelper > 0 && nhelper < (int)sizeof(helper) && !access(helper, X_OK) &&
+        if (!snapshot_mode && nhelper > 0 && nhelper < (int)sizeof(helper) && !access(helper, X_OK) &&
             ndbus > 0 && ndbus < (int)sizeof(dbus) && !access(dbus, X_OK)) {
             int size = snprintf(tray_sock, sizeof(tray_sock), "%s/tray.sock", sock_dir);
             if (size <= 0 || size >= (int)sizeof(tray_sock) || !(tray = cocoa_tray_start(tray_sock)))
@@ -1427,18 +1536,29 @@ static int cmd_run(int argc, char **argv, bool desktop) {
         int error = mac_virgl_start_control(active_gpu, control_fd);
         if (error) die("cannot start GPU controller: %s", strerror(error));
     }
-    char *run_argv[MAX_ARGS + 7];
+    char *run_argv[MAX_ARGS + 11];
     run_argv[0] = elfrun;
     run_argv[1] = "run";
     run_argv[2] = "--instance";
     run_argv[3] = sock;
     int k = 4;
+    char udev_session[PATH_MAX];
+    int udev_length = snprintf(udev_session, sizeof(udev_session), "%s/usr/libexec/vmia-udev-session", session_rootfs);
+    if (!snapshot_mode && bundled_desktop && display_mode == DISPLAY_GUI && udev_length > 0 &&
+        udev_length < (int)sizeof(udev_session) && !access(udev_session, X_OK))
+        run_argv[k++] = "/usr/libexec/vmia-udev-session";
     if (tray) {
         run_argv[k++] = "/usr/bin/dbus-run-session";
         run_argv[k++] = "--";
         run_argv[k++] = "/usr/libexec/vmia-tray";
     }
-    for (int j = 0; j < MAX_ARGS && guest_argv[j]; ++j) run_argv[k++] = guest_argv[j];
+    if (snapshot_mode) {
+        run_argv[1] = snapshot_mode == 1 ? "checkpoint" : "restore";
+        run_argv[k++] = snapshot;
+        if (snapshot_mode == 1) run_argv[k++] = "--";
+    }
+    if (snapshot_mode != 2)
+        for (int j = 0; j < MAX_ARGS && guest_argv[j]; ++j) run_argv[k++] = guest_argv[j];
     run_argv[k] = NULL;
 
     int rc;
@@ -1449,6 +1569,8 @@ static int cmd_run(int argc, char **argv, bool desktop) {
             .attach_guest = desktop,
             .disp = cocoa,
             .rc = 0,
+            .snapshot_mode = snapshot_mode,
+            .checkpoint_control = sock,
         };
         pthread_t runner_tid;
         if (pthread_create(&runner_tid, NULL, gui_runner_thread_fn, &g) != 0)
@@ -1794,6 +1916,8 @@ static void usage(void) {
             "Usage:\n"
             "  vmia\n"
             "  vmia shell [--gui|--gpu|--gpu-direct] [--gpu-control-fd FD] [--] [COMMAND [ARG...]]\n"
+            "  vmia shell --checkpoint SNAPSHOT COMMAND [ARG...]\n"
+            "  vmia shell --restore SNAPSHOT\n"
             "  vmia audio devices\n"
             "  vmia audio --instance SOCKET status\n"
             "  vmia audio --instance SOCKET {attach|detach} {input|output|all}\n"

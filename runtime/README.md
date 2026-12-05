@@ -147,6 +147,36 @@ Linux uses the same guest ABI and test ELF against the native tty driver as a re
 
 `elfrun run --serial COM7 /dev/ttyUSB0 app.elf /dev/ttyUSB0` authorizes one host COM port for the guest instance. Repeat `--serial` to attach more ports. The broker opens the authorized Win32 communications handle and duplicates it into the worker. The shared devfs publishes the guest node and the Windows FD layer handles overlapped I/O, `poll`, `epoll` and raw termios. The Win32 port stays exclusive until the last duplicate handle closes. Guest termios supports standard baud rates, framing and flow control through the host driver, with `VTIME=0` and `VMIN=0` or `1`.
 
+### Simulated USB camera
+
+The simulated capture slot starts empty. On macOS ARM64, use the instance's host control socket to attach or detach it.
+
+```sh
+"$build/elfrun" instance-camera "$control" attach
+"$build/elfrun" instance-camera "$control" detach
+```
+
+On Linux x86-64, send `camera-attach` or `camera-detach` to the host FIFO named by `ELFRUN_CONTROL`. Attaching publishes the guest's `/dev/video0` and its sysfs entries, then sends a kernel-subsystem `video4linux` event through netlink. The device exposes V4L2 `read()` capture of generated YUYV frames. A guest's udev service is responsible for processing rules and publishing its own userspace events.
+
+Unplug the camera before saving a Linux worker snapshot. The record keeps the slot's last generation and retired descriptors. The restored process starts with the slot empty and can still receive subsequent add/remove events on its existing kernel netlink subscription. Reattaching only makes a newly opened camera description usable.
+
+Build [the guest probe](../tests/elf-runtime/fixtures/usb_camera.c) as a static Linux executable for the target and put it at `/probe` in a test rootfs. Run `python3 tests/elf-runtime/usb_camera.py darwin "$build/elfrun" "$rootfs"` for hotplug, or use `linux "$build/elfrun-linux" "$rootfs"` for the on-disk snapshot round trip. Defining `VMIA_TEST_LIBUDEV` and linking the probe with libudev also exercises libudev's kernel monitor.
+
+On Apple Silicon, install Alpine's `eudev` into the desktop rootfs at build time and pass that rootfs to `sh runtime/build_macos_app.sh VMIA.app "$alpine_rootfs"`. The builder selects the shared Darwin worker when it finds `/sbin/udevd` and seals both the daemon and its rules into the app. Each graphical launch starts its own daemon before the guest app, with an instance-local `/run/udev` and netlink namespace. The worker and rootfs run directly from the signed bundle. The daemon receives the kernel event, processes the Alpine rules, and publishes to libudev's `udev` channel. The [Qt desktop check](../tests/gui/e2e/README.md#eudev-camera-hotplug) exercises this path with two live instances and simulated cameras.
+
+### macOS Qt desktop checkpoints
+
+The shared Darwin worker saves the Qt application's guest threads, memory, and descriptors using the core snapshot format. VMIA releases the old Wayland connection and starts a fresh Cocoa compositor on restore. Qt 6.8's Wayland reconnect support recreates the native window for the restored application. VMIA starts eudevd again in the new instance and restores the application's existing libudev subscription. A detached camera stays detached and a later attach advances both the camera generation and the event sequence.
+
+```sh
+VMIA.app/Contents/MacOS/vmia shell --checkpoint /path/to/desktop.snap /path/in/guest/to/qt-app
+# Detach the simulated camera, then signal the macOS VMIA process to save and exit.
+kill -USR2 VMIA_PID
+VMIA.app/Contents/MacOS/vmia shell --restore /path/to/desktop.snap
+```
+
+Use the same signed bundle and VMIA home for both launches. This path supports a single multithreaded PIE guest application using software Wayland and Qt's reconnect support. Live GPU, tray, audio and arbitrary guest process groups are outside this checkpoint path. The [desktop regression](../tests/gui/e2e/README.md#eudev-camera-cold-restore) tests application input and camera capture after a complete VMIA exit.
+
 ### Linux vDSO
 
 The common ELF builder publishes a versioned RX image through `AT_SYSINFO_EHDR` on each launch and `execve`. The ARM64 image exports `__kernel_clock_gettime`, `__kernel_clock_getres`, `__kernel_gettimeofday` and `__kernel_rt_sigreturn` under `LINUX_2.6.39`. The x86-64 image exports the corresponding clock functions and `__vdso_time` under `LINUX_2.6`. The clock exports enter the same Linux clock adapter as the raw syscalls. A fast clock can use a host-specific entry or a read-only calibration page, with the syscall route available for unsupported clocks. gVisor maps such a parameter page and publishes calibrated clock values using a sequence counter. [Linux vDSO ABI](https://www.kernel.org/doc/html/latest/admin-guide/abi-stable.html#vdso) · [Linux ARM64 exports](https://github.com/torvalds/linux/blob/master/arch/arm64/kernel/vdso/vdso.lds.S) · [gVisor parameter page](https://github.com/google/gvisor/blob/5b3efba64e90f2845228f40020347220c527f9e8/pkg/sentry/kernel/vdso.go)

@@ -72,7 +72,8 @@ static int alive(void *context, int64_t host) {
     (void)context;
     if (host == getpid()) return 1;
     JobReply reply;
-    int error = member_job(JOB_INSTANCE_MEMBER, (pid_t)host, &reply);
+    int32_t guest = kernel_ptable_pid_of_host(&((KernelLocalInstance *)context)->processes, host);
+    int error = guest ? member_job(JOB_INSTANCE_MEMBER, guest, &reply) : ESRCH;
     if (!error || error == ESRCH) return !error;
     return !kill((pid_t)host, 0) || errno != ESRCH;
 }
@@ -156,13 +157,13 @@ int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
     close(file);
     if (!shared) return -LINUX_ENOMEM;
     broker_channel = broker;
-    error = kernel_local_instance_init(local, shared, 0, &process_host, &wake_host, NULL);
+    error = kernel_local_instance_init(local, shared, 0, &process_host, &wake_host, local);
     if (error) {
         host_memory_unmap(shared, sizeof(*shared));
         return error;
     }
-    pid_t pid = getpid();
-    error = kernel_ptable_add_process(&local->processes, pid, 0, 17, pid, 0, NULL);
+    int32_t pid = reply.value;
+    error = kernel_ptable_add_process(&local->processes, pid, 0, 17, getpid(), 0, NULL);
     if (error < 0) {
         kernel_local_instance_destroy(local);
         host_memory_unmap(shared, sizeof(*shared));

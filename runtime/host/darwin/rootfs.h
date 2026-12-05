@@ -103,14 +103,15 @@ typedef struct {
 
 typedef struct {
     RootfsMount mounts[ROOTFS_MOUNT_COUNT];
-    char scratch[64]; // the instance's /tmp, removed with it
+    char scratch[64]; // broker-owned /tmp, removed at teardown
 } Rootfs;
 
-// The guest's root directory `root`; with `home`, that directory as /root; in an instance, a new
-// scratch directory as /tmp. The root is writable only with ELFRUN_WRITABLE_ROOT=1; with
+// Mount the guest root, optional /root, and in an instance, /tmp. A supplied scratch directory
+// belongs to the launcher. Otherwise the broker creates and removes its own scratch directory.
+// The root is writable only with ELFRUN_WRITABLE_ROOT=1; with
 // ELFRUN_ROOT_CACHE=immutable instead, nothing changes it while the guest runs. Returns 0, or
 // -1 with errno set.
-int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance);
+int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance, const char *scratch_directory);
 void rootfs_destroy(Rootfs *fs);
 
 // Answers the file system queries; `nodes` are checked already. Returns 0 or a negative Linux errno.

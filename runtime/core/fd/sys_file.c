@@ -1296,6 +1296,7 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         return set_open_flags(resource, flags);
     }
     }
+    if (kernel_camera_file(resource)) return kernel_camera_ioctl(resource, memory, request, args[2]);
     // The interface ioctls, which any socket answers, from the guest's network identity.
     if (kernel_net_ioctl_request(request)) {
         KernelStat status;

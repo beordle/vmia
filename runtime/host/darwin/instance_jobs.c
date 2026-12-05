@@ -7,6 +7,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <os/os_sync_wait_on_address.h>
+#include <sched.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/event.h>
@@ -43,6 +46,7 @@ static void jobs_exit(InstanceJobs *instance, int32_t pid) {
     kernel_ptable_exit(&instance->table, pid, 0);
     kernel_ptable_discard(&instance->table, pid);
     ++instance->death_epoch;
+    if (instance->restoring == pid) instance->restoring = 0;
 }
 
 int instance_job_call(int broker, JobRequest request, int argument, JobReply *reply, int *file) {
@@ -69,6 +73,37 @@ static int create_shared(int *fd) {
     if (error) host_memory_close(handle);
     else *fd = (int)handle;
     return error;
+}
+
+static void camera_wake(void *context, int64_t host, _Atomic uint32_t *word) {
+    (void)context;
+    (void)host;
+    if (__builtin_available(macOS 14.4, *))
+        os_sync_wake_by_address_all(word, sizeof(*word), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+}
+
+static void camera_yield(void) { sched_yield(); }
+static int camera_alive(void *context, int64_t host) {
+    (void)context;
+    return !kill((pid_t)host, 0) || errno == EPERM;
+}
+
+int instance_jobs_camera(InstanceJobs *jobs, int present) {
+    if (jobs->restoring) return EBUSY;
+    KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
+    if (!shared) return ENOMEM;
+    static const KernelWakeHost wake_host = {.wake = camera_wake};
+    static const KernelProcessTableHost process_host = {.yield = camera_yield, .alive = camera_alive};
+    KernelProcessTable table;
+    KernelWake wake;
+    kernel_ptable_attach(&table, &shared->processes, &process_host, NULL);
+    kernel_wake_init(&wake, &shared->wake, &table, &wake_host, NULL);
+    Instance view = {.processes = &table, .camera = &shared->camera, .uevents = &shared->uevents, .wake = &wake};
+    int error = kernel_camera_set(&view, present != 0);
+    kernel_wake_destroy(&wake);
+    host_memory_unmap(shared, sizeof(*shared));
+    if (error == -LINUX_EOVERFLOW) return EOVERFLOW;
+    return error == -LINUX_EBUSY ? EBUSY : error ? EIO : 0;
 }
 
 int instance_jobs_init(InstanceJobs *instance) {
@@ -110,8 +145,7 @@ void instance_jobs_destroy(InstanceJobs *instance) {
 
 static int broker_member(void *context, int64_t pid) {
     InstanceJobs *jobs = context;
-    KernelPidRecord record;
-    return pid <= 0 || pid > INT32_MAX || kernel_ptable_get(&jobs->table, (int32_t)pid, &record) ? -LINUX_ESRCH : 0;
+    return kernel_ptable_pid_of_host(&jobs->table, pid) ? 0 : -LINUX_ESRCH;
 }
 
 static int broker_take(void *context, int64_t requester, int64_t handle, int64_t received, int64_t *own) {
@@ -159,7 +193,8 @@ void instance_jobs_reap(InstanceJobs *instance) {
     while ((count = kevent(instance->events, NULL, 0, ready, 32, &now)) > 0) {
         for (int i = 0; i < count; ++i) {
             if (ready[i].filter == EVFILT_PROC) {
-                jobs_exit(instance, (int32_t)ready[i].ident);
+                int32_t guest = kernel_ptable_pid_of_host(&instance->table, (int64_t)ready[i].ident);
+                if (guest) jobs_exit(instance, guest);
             } else if (ready[i].flags & EV_EOF) {
                 InstancePty **entry = &instance->terminals;
                 while (*entry && (*entry)->lifetime != (int)ready[i].ident) entry = &(*entry)->next;
@@ -169,20 +204,27 @@ void instance_jobs_reap(InstanceJobs *instance) {
     }
 }
 
-static int register_process(InstanceJobs *instance, pid_t pid, pid_t parent) {
-    if (pid <= 1) return EEXIST;
-    int32_t added = kernel_ptable_add_process(&instance->table, pid, parent, LINUX_SIGCHLD, pid, 0, NULL);
+static int register_process(InstanceJobs *instance, pid_t host, int32_t guest, int32_t parent) {
+    if (host <= 1 || guest <= 1) return EEXIST;
+    int32_t added = kernel_ptable_add_process(&instance->table, guest, parent, LINUX_SIGCHLD, host, 0, NULL);
     if (added < 0) return darwin_error(added);
     struct kevent change;
-    EV_SET(&change, (uintptr_t)pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+    EV_SET(&change, (uintptr_t)host, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
     if (!kevent(instance->events, &change, 1, NULL, 0, NULL)) return 0;
     int error = errno;
-    kernel_ptable_discard(&instance->table, pid);
+    kernel_ptable_discard(&instance->table, guest);
     return error;
 }
 
-int instance_jobs_start(InstanceJobs *instance, pid_t pid) {
-    return register_process(instance, pid, 0);
+int instance_jobs_start(InstanceJobs *instance, pid_t host, int32_t guest) {
+    if (instance->restoring) return EBUSY;
+    if (guest) {
+        int32_t member;
+        if (kernel_ptable_list(&instance->table, 0, 0, &member, 1)) return EBUSY;
+    }
+    int error = register_process(instance, host, guest ? guest : host, 0);
+    if (!error && guest) instance->restoring = guest;
+    return error;
 }
 
 static int open_master(InstanceJobs *instance, int lifetime, int32_t *value, int *file) {
@@ -238,28 +280,43 @@ static int matches_terminal(const InstancePty *terminal, int fd, int master) {
            supplied.st_dev == replica.st_dev && supplied.st_ino == replica.st_ino;
 }
 
-static int operate(InstanceJobs *instance, pid_t sender, const JobRequest *request, int argument,
+static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request, int argument,
                    JobReply *reply, int *file) {
     enum GuestJobOperation operation = request->operation;
+    int32_t sender = kernel_ptable_pid_of_host(&instance->table, host);
+    if (!sender) return ESRCH;
     if (operation == JOB_FORK) {
         int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, request->target};
         struct kinfo_proc info;
         size_t bytes = sizeof(info);
         if (request->target <= 1 || sysctl(mib, 4, &info, &bytes, NULL, 0) ||
-            bytes != sizeof(info) || info.kp_eproc.e_ppid != sender) return ESRCH;
-        return register_process(instance, request->target, sender);
+            bytes != sizeof(info) || info.kp_eproc.e_ppid != host) return ESRCH;
+        return register_process(instance, request->target, request->target, sender);
     }
     int32_t ignored;
     int error = jobs_apply(instance, sender, JOB_GET_PARENT, 0, 0, 0, &ignored);
     if (error) return error;
     if (request->operation == JOB_INSTANCE_SHARE) {
+        reply->value = sender;
         *file = fcntl(instance->shared_fd, F_DUPFD_CLOEXEC, 0);
         return *file < 0 ? errno : 0;
     }
-    if (request->operation == JOB_INSTANCE_MEMBER)
-        return broker_member(instance, request->target) ? ESRCH : 0;
+    if (request->operation == JOB_INSTANCE_MEMBER) {
+        KernelPidRecord record;
+        return darwin_error(kernel_ptable_get(&instance->table, request->target, &record));
+    }
     if (request->operation == JOB_INSTANCE_DEATH_EPOCH) {
         reply->value = (int32_t)instance->death_epoch;
+        return 0;
+    }
+    if (request->operation == JOB_CHECKPOINT_RESTORED) {
+        if (instance->restoring != sender) return EINVAL;
+        instance->restoring = 0;
+        instance->restored = 1;
+        return 0;
+    }
+    if (request->operation == JOB_CHECKPOINT_REJECTED) {
+        instance->capture_rejected = 1;
         return 0;
     }
     switch (request->operation) {
@@ -322,7 +379,7 @@ void instance_jobs_serve(InstanceJobs *instance, const JobRequest *request, int 
         static const int actions[] = {TCSANOW, TCSADRAIN, TCSAFLUSH};
         if (argument >= 0 && request->argument >= 0 && request->argument < 3)
             response.error = darwin_tty_set_mode(argument, &request->mode, actions[request->argument]);
-    } else if (instance && request->operation <= JOB_SERIAL_CONTROL) {
+    } else if (instance && request->operation <= JOB_CHECKPOINT_REJECTED) {
         pid_t sender;
         socklen_t size = sizeof(sender);
         if (getsockopt(reply, SOL_LOCAL, LOCAL_PEERPID, &sender, &size)) response.error = errno;

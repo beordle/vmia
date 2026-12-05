@@ -62,6 +62,7 @@ enum {
     SNAPSHOT_THREAD = 10,       // a thread: registers, signal mask, pending signals, TLS
     SNAPSHOT_DNS_MAP = 11,      // the instance's fake-ip names (core/net/dns_map.h): pools, then names
     SNAPSHOT_TMPFS = 12,        // a tmpfs mount's files (core/fs/tmpfs.h), by the mount's name
+    SNAPSHOT_CAMERA = 13,       // an empty instance camera slot and its last generation
 };
 
 enum { SNAPSHOT_REQUIRED = 1 };
@@ -168,6 +169,8 @@ enum {
     KERNEL_SNAPSHOT_FILE_PIPE = 7,       // core/event/pipe.c, unless recorded otherwise
     KERNEL_SNAPSHOT_FILE_GENERATED = 8,  // a generated file (core/fs/kernfs.c): its text and offset
     KERNEL_SNAPSHOT_FILE_TMPFS = 9,      // a tmpfs file (core/fs/tmpfs.h): mount name, ino, offset, flags
+    KERNEL_SNAPSHOT_FILE_CAMERA = 10,    // a retired capture descriptor
+    KERNEL_SNAPSHOT_FILE_UEVENT = 11,    // the guest's hotplug subscription
     KERNEL_SNAPSHOT_FILE_HOST = 64,      // host kinds from here on
     KERNEL_SNAPSHOT_FILE_HOST_STREAM = 64, // a standard stream of the worker (host/posix/host_file.c)
     KERNEL_SNAPSHOT_FILE_HOST_PIPE = 65,   // an end of a host pipe, with what it holds
@@ -242,6 +245,8 @@ typedef struct {
     // [start, start + size) the process has never touched, which read as zero and are left out
     // without reading them. 0 or a negative Linux errno (then every page is read).
     int (*untouched)(void *host, uint64_t start, uint64_t size, unsigned char *map);
+    // A host may read file-backed pages through an API that reports a mapping fault as an error.
+    int (*read_file_page)(void *host, const void *address, void *page, size_t size);
     void *host;
     // For kernel_snapshot_take, which lists the threads itself: what the host keeps of `task`, a
     // thread of the process, out of its KernelTask. Optional (NULL: no TLS, no clear_child_tid).
@@ -296,6 +301,9 @@ struct KernelSnapshotRestore {
     // What the restoring engine's translator can do (abi/isa_policy.h): what it emulates where
     // the host lacks it counts as had (guest_isa_restore).
     const GuestIsaTranslator *translator;
+    // A supervisor may reserve the restored process's logical PID before starting the worker.
+    int32_t required_pid;
+    int64_t process_host; // publish its new host in the restored table before restoring files
     const KernelSnapshotFileKind *host_kinds; // the host's file kinds
     size_t host_kind_count;
     // Mount prefixes, comma-separated ("/,/data"), whose file system here stands for the

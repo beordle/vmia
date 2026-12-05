@@ -1,7 +1,9 @@
 // The macOS worker's host files as guest open files (darwin_file.h).
 
 #include "darwin_file.h"
+#include "core/snapshot/snapshot.h"
 #include "instance_jobs.h"
+#include "process.h"
 #include "proxy_fs.h"
 #include "tty_mode.h"
 #include "../../core/errno_map.h"
@@ -30,6 +32,9 @@ typedef struct {
     int listing;          // a directory's snapshot of its entries (rootfs.h, ROOTFS_LIST), -1 until read
     uint32_t terminal;    // the instance's number of a terminal
     int lifetime;         // a terminal master's end of the socket that keeps the terminal, -1
+    int standard;         // the worker's standard stream it was opened as, or -1
+    uint64_t pipe;        // a guest pipe's identity, shared by both ends
+    int write_end;
     unsigned path_flags;  // the open flags of an O_PATH file, which Darwin lacks; 0 for others
     unsigned serial;      // guest serial port, 0 for other files
 } DarwinFile;
@@ -541,6 +546,28 @@ static int file_fork_prepare(void *object, int32_t child, int undo) {
     return host_file_ops.fork_prepare(inner(object), child, undo);
 }
 
+static int file_snapshot(void *object, SnapshotWriter *out) {
+    DarwinFile *file = object;
+    if (file->pipe) {
+        int available = 0;
+        if (!file->write_end && ioctl(host_fd(file), FIONREAD, &available)) return failure();
+        if (available) return -LINUX_EBUSY;
+        int flags = file_get_flags(file);
+        if (flags < 0) return flags;
+        KernelSnapshotHostPipe pipe = {.pipe = file->pipe, .write_end = file->write_end, .flags = (uint32_t)flags};
+        kernel_snapshot_put_host_pipe(out, &pipe);
+        return out->error;
+    }
+    if (file->standard < 0)
+        return proxy_of(file) || file->serial || file->terminal || file->lifetime >= 0
+                   ? -LINUX_ENOTSUP : host_file_ops.snapshot(inner(file), out);
+    int flags = file_get_flags(file);
+    if (flags < 0) return flags;
+    KernelSnapshotHostStream stream = {.stream = (uint32_t)file->standard, .flags = (uint32_t)flags};
+    kernel_snapshot_put_host_stream(out, &stream);
+    return out->error;
+}
+
 const KernelFileOps darwin_file_ops = {
     .scope = KSCOPE_DESCRIPTION,
     .read = file_read,
@@ -561,6 +588,7 @@ const KernelFileOps darwin_file_ops = {
     .fcntl = file_fcntl,
     .poll_description = file_poll_description,
     .fork_prepare = file_fork_prepare,
+    .snapshot = file_snapshot,
     .close = file_close,
 };
 
@@ -576,7 +604,7 @@ static int wrap(int fd, const void *owner, GuestFileKind kind, GuestFdResource *
         return error;
     }
     file->kind = kind;
-    file->listing = file->lifetime = -1;
+    file->listing = file->lifetime = file->standard = -1;
     *out = (GuestFdResource){.handle = (uintptr_t)fd, .metadata = file, .kind = kind, .ops = &darwin_file_ops};
     return 0;
 }
@@ -585,6 +613,94 @@ int darwin_stream_file(int fd, GuestFdResource *out) {
     // The writer of a pipe gets EPIPE, and SIGPIPE from file_write.
     (void)fcntl(fd, F_SETNOSIGPIPE, 1);
     return wrap(fd, NULL, GUEST_FILE_STREAM, out);
+}
+
+int darwin_standard_file(int stream, GuestFdResource *out) {
+    int fd = fcntl(stream, F_DUPFD_CLOEXEC, WORKER_FIRST_FREE_FD);
+    if (fd < 0) return failure();
+    int error = darwin_stream_file(fd, out);
+    if (!error) ((DarwinFile *)out->metadata)->standard = stream;
+    return error;
+}
+
+static uint64_t last_pipe;
+
+static int wrap_pipe_end(int fd, uint64_t id, int write_end, GuestFdResource *out) {
+    int error = darwin_stream_file(fd, out);
+    if (!error) {
+        DarwinFile *file = out->metadata;
+        file->pipe = id;
+        file->write_end = write_end;
+    }
+    return error;
+}
+
+int darwin_pipe_files(const int ends[2], GuestFdResource resources[2]) {
+    if (last_pipe == INT64_MAX) { close(ends[0]); close(ends[1]); return -LINUX_EOVERFLOW; }
+    uint64_t id = ++last_pipe;
+    int error = wrap_pipe_end(ends[0], id, 0, &resources[0]);
+    if (error) { close(ends[1]); return error; }
+    error = wrap_pipe_end(ends[1], id, 1, &resources[1]);
+    if (error) guest_resource_close(resources[0]);
+    return error;
+}
+
+static int restore_standard(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in,
+                            GuestFdResource *out) {
+    (void)restore;
+    KernelSnapshotHostStream stream;
+    int error = kernel_snapshot_get_host_stream(in, version, &stream);
+    if (error) return error;
+    error = darwin_standard_file((int)stream.stream, out);
+    if (!error) {
+        error = file_set_flags(out->metadata, stream.flags);
+        if (error) guest_resource_close(*out);
+    }
+    return error;
+}
+
+typedef struct { int ends[2]; } RestoredPipe;
+
+static void release_pipe(void *object) {
+    RestoredPipe *pipe = object;
+    close(pipe->ends[0]);
+    close(pipe->ends[1]);
+    free(pipe);
+}
+
+static int restore_pipe(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, GuestFdResource *out) {
+    KernelSnapshotHostPipe record;
+    int error = kernel_snapshot_get_host_pipe(in, version, &record);
+    if (error) return error;
+    if (record.size) return -LINUX_ENOTSUP;
+    uint64_t id = record.pipe & INT64_MAX;
+    if (!id) return -LINUX_EINVAL;
+    RestoredPipe *object = kernel_snapshot_object(restore, record.pipe);
+    if (!object) {
+        object = malloc(sizeof(*object));
+        if (!object) return -LINUX_ENOMEM;
+        if (pipe(object->ends)) { error = failure(); free(object); return error; }
+        error = kernel_snapshot_keep(restore, record.pipe, object, release_pipe);
+        if (error) { release_pipe(object); return error; }
+    }
+    if (id > last_pipe) last_pipe = id;
+    int fd = fcntl(object->ends[record.write_end], F_DUPFD_CLOEXEC, WORKER_FIRST_FREE_FD);
+    if (fd < 0) return failure();
+    error = wrap_pipe_end(fd, id, record.write_end, out);
+    if (!error) {
+        error = file_set_flags(out->metadata, record.flags);
+        if (error) guest_resource_close(*out);
+    }
+    return error;
+}
+
+const KernelSnapshotFileKind *darwin_snapshot_files(size_t *count) {
+    static const KernelSnapshotFileKind kinds[] = {
+        {KERNEL_SNAPSHOT_FILE_HOST_STREAM, KERNEL_SNAPSHOT_HOST_STREAM_VERSION, restore_standard, NULL},
+        {KERNEL_SNAPSHOT_FILE_HOST_PIPE, KERNEL_SNAPSHOT_HOST_PIPE_VERSION, restore_pipe, NULL},
+    };
+    *count = sizeof(kinds) / sizeof(kinds[0]);
+    return kinds;
 }
 
 int darwin_native_file(int fd, GuestFdResource *out) { return wrap(fd, NULL, GUEST_FILE_NATIVE, out); }

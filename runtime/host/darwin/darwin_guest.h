@@ -6,6 +6,7 @@
 #include "../../core/guest.h"
 #include "core/task/program.h"
 #include "core/task/task.h"
+#include "core/snapshot/snapshot.h"
 
 extern GuestHost darwin_guest_host;
 // Replaces the running program with `program`, prepared (core/task/program.h); returns 0, or a negative
@@ -39,7 +40,11 @@ typedef struct {
 // proxy_fs.h), whose host directories the launcher on `broker` holds (-1: the guest has none).
 KernelProcess *darwin_guest_process(void);
 int darwin_guest_init(GuestMemory *memory, int broker, int in_instance, DarwinGuestExec exec,
-                      pthread_mutex_t *process_lock);
+                      pthread_mutex_t *process_lock, int restoring);
+void darwin_guest_checkpoint_save(KernelSnapshotSave *save);
+void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore);
+int darwin_guest_checkpoint_restored(void);
+void darwin_guest_checkpoint_rejected(void);
 // The process's first program, prepared (core/task/program.h): argv[0] through the mount table, or the
 // host file `elf` the worker was handed open when it is not -1, which this takes. Returns 0 or a
 // negative Linux errno; the caller releases `program` either way.

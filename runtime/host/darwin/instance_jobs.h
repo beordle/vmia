@@ -10,7 +10,8 @@
 enum {
     INSTANCE_JOB_MAGIC = 0x32464c45, JOB_TTY_SET_STREAM_MODE = JOB_TTY_IDENTIFY + 1,
     JOB_INSTANCE_SHARE, JOB_INSTANCE_MEMBER, JOB_INSTANCE_DEATH_EPOCH,
-    JOB_SERIAL_LIST, JOB_SERIAL_OPEN, JOB_SERIAL_IDENTIFY, JOB_SERIAL_CONTROL,
+    JOB_SERIAL_LIST, JOB_SERIAL_OPEN, JOB_SERIAL_IDENTIFY, JOB_SERIAL_CONTROL, JOB_CHECKPOINT_RESTORED,
+    JOB_CHECKPOINT_REJECTED,
 };
 
 typedef struct {
@@ -35,7 +36,7 @@ typedef struct {
 typedef struct InstancePty InstancePty;
 // The supervisor's part of an instance: its processes' groups, sessions and controlling terminals
 // in a process table of its own (core/instance/process_table.h), which only it reads and writes. The
-// worker's guest pids are host pids, and the table's ids are those.
+// table records both a logical guest PID and the process that currently runs it.
 typedef struct InstanceJobs {
     KernelPidTable *records;
     KernelProcessTable table;
@@ -45,13 +46,17 @@ typedef struct InstanceJobs {
     int shared_fd; // the supervisor holds the backing, with no writable mapping after formatting
     KernelBrokerHolds *holds;
     uint32_t death_epoch;
+    int32_t restoring;
+    int restored;
+    int capture_rejected;
     const DarwinSerialConfig *serial;
 } InstanceJobs;
 
 int instance_jobs_init(InstanceJobs *instance);
 void instance_jobs_destroy(InstanceJobs *instance);
 void instance_jobs_reap(InstanceJobs *instance);
-int instance_jobs_start(InstanceJobs *instance, pid_t pid);
+int instance_jobs_start(InstanceJobs *instance, pid_t host, int32_t guest);
+int instance_jobs_camera(InstanceJobs *instance, int present);
 void instance_jobs_serve(InstanceJobs *instance, const JobRequest *request, int reply, int argument);
 void instance_jobs_broker(InstanceJobs *instance, const KernelBrokerRequest *request, int reply, int argument);
 int instance_job_call(int broker, JobRequest request, int argument, JobReply *reply, int *file);

@@ -39,6 +39,9 @@ int darwin_proxy_file(int fd, const void *owner, uint64_t kflags, GuestFdResourc
 int darwin_native_file(int fd, GuestFdResource *out);
 // A pipe, a FIFO or a standard stream.
 int darwin_stream_file(int fd, GuestFdResource *out);
+int darwin_standard_file(int stream, GuestFdResource *out);
+int darwin_pipe_files(const int ends[2], GuestFdResource resources[2]);
+const struct KernelSnapshotFileKind *darwin_snapshot_files(size_t *count);
 // A character device handed over a socket: a terminal of the instance, or else a stream.
 int darwin_character_file(int fd, GuestFdResource *out);
 // A memfd named `name`, with `seals` (Linux's F_SEAL_*), kept across descriptors and processes.
