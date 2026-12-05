@@ -264,12 +264,14 @@ static void on_thread_interrupt(int signal_number, siginfo_t *info, void *contex
     (void)signal_number;
     (void)info;
     int saved_errno = errno;
-    host_interrupted = 1;
-    _STRUCT_X86_THREAD_STATE64 *regs = &((ucontext_t *)context)->uc_mcontext->__ss;
-    if (regs->__rip >= (uintptr_t)darwin_x86_host_call_check && regs->__rip < (uintptr_t)darwin_x86_host_call_done)
-        regs->__rip = (uintptr_t)darwin_x86_host_call_cancel;
     X86ThreadState *current = pthread_getspecific(state_key);
-    if (current) x86_shadow_request_safe_point(current);
+    if (current) {
+        host_interrupted = 1;
+        _STRUCT_X86_THREAD_STATE64 *regs = &((ucontext_t *)context)->uc_mcontext->__ss;
+        if (regs->__rip >= (uintptr_t)darwin_x86_host_call_check && regs->__rip < (uintptr_t)darwin_x86_host_call_done)
+            regs->__rip = (uintptr_t)darwin_x86_host_call_cancel;
+        x86_shadow_request_safe_point(current);
+    }
     errno = saved_errno;
 }
 
@@ -320,6 +322,7 @@ void darwin_x86_fault_context(GuestContext *regs, const X86ShadowSignal *event) 
 
 const char *darwin_x86_shadow_init(const GuestMemory *memory, const X86InsnPolicy *policy) {
     int plain_xsave = check_rosetta_xstate();
+    host_interrupted = 0;
     if (pthread_key_create(&state_key, NULL) || state_key > INT32_MAX / sizeof(void *) ||
         pthread_setspecific(state_key, &state))
         return "cannot allocate a Darwin thread state slot";
@@ -378,6 +381,9 @@ void darwin_x86_shadow_release_stacks(DarwinX86ThreadStacks *stacks) {
 }
 
 int darwin_x86_shadow_thread_stacks(X86ThreadState *current, DarwinX86ThreadStacks *stacks) {
+    // Materialize the thread-local guard before the signal handler can see
+    // this thread's published state.
+    host_interrupted = 0;
     *stacks = (DarwinX86ThreadStacks){.dispatch = allocate_tables(DISPATCH_BYTES),
                                       .signals = allocate_tables(SIGNAL_BYTES)};
     stack_t altstack = {.ss_sp = stacks->signals, .ss_size = SIGNAL_BYTES};
