@@ -152,6 +152,10 @@ typedef struct {
     int poll_safe_points; // X86TranslateRequest.poll_safe_points
     // The host probe validated the basic XSAVE instruction for the engine's save area.
     int plain_xsave;
+    // Optional, for profilers: names [start, start + size) of a bank, translated code or a bank's
+    // stubs, as shadow.KIND.RIP (KIND: body, lookup, stub, bank; tests/perf/README.md). The
+    // engine calls it under its lock, as it places the code.
+    void (*name_code)(uintptr_t start, size_t size, const char *name);
     // The instruction policy, and what emulating it needs; all-zero runs every instruction.
     // Without insn.read_tsc, emulated RDTSC and RDTSCP read the guest's monotonic clock in
     // nanoseconds (core/task/clock.h).

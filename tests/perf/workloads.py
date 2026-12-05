@@ -95,6 +95,9 @@ CASES = [
     # Translator-bound CPU
     *[Case(f'cpu.{name}', 'bench', [f'{RUN}/calls', name, '1'], 'self', 'ms', key=name, column=-2, wine=True)
       for name in ('fib', 'dispatch', 'interp', 'unwind')],
+    # Mechanism benchmarks (calls.c): each isolates one kind of branch the translator handles.
+    *[Case(f'cpu.{name}', 'bench', [f'{RUN}/calls', name, '1'], 'self', 'ms', key=name, column=-2, wine=True)
+      for name in ('ret-mono', 'ret-poly', 'ind-fixed', 'ind-rotate', 'jcc')],
     *[Case(f'cpu.{name}', 'host', ['/usr/bin/python3', '-S', f'{HOST_RUN}/pyloop.py'], 'self', 'ms', key=name,
            column=-2) for name in ('py-calls', 'py-dicts')],
     # I/O

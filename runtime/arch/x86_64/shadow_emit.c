@@ -3,6 +3,7 @@
 #include "insn_policy.h"
 
 #include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -12,6 +13,10 @@ enum {
     X86_BLOCK_TAIL_BYTES = 1024,
     X86_MAX_BLOCK_LITERALS = 4,
 };
+
+#if X86_SHADOW_COUNTERS
+uint64_t x86_64_site_counts[X86_SITE_KINDS][X86_FOUND_WAYS];
+#endif
 
 typedef struct {
     unsigned char *buf;
@@ -32,6 +37,7 @@ typedef struct {
     // and the value it addresses.
     struct { size_t disp_pos; uint64_t value; } literals[X86_MAX_BLOCK_LITERALS];
     size_t literal_count;
+    size_t lookup_offset; // X86TranslateResult.lookup_offset
 } X86Emit;
 
 static inline void eb(X86Emit *e, uint8_t b) {
@@ -238,6 +244,21 @@ static void patch_rel8(X86Emit *e, size_t at) {
     else if (!e->overflow) e->buf[at] = (uint8_t)distance;
 }
 
+// The counting build (shadow_emit.h): adds one to the count of `kind` found `way`, where rcx is
+// free; leaves every other register and RFLAGS as they were.
+static void emit_count(X86Emit *e, X86SiteKind kind, X86FoundWay way) {
+#if X86_SHADOW_COUNTERS
+    uint64_t counter = (uint64_t)(uintptr_t)&x86_64_site_counts[kind][way];
+    eb(e, 0x48u); eb(e, 0x89u); eb(e, 0xc1u);                         // mov rcx, rax
+    eb(e, 0x48u); eb(e, 0xa1u); eu64(e, counter);                     // mov rax, [counter]
+    eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x40u); eb(e, 0x01u);           // lea rax, [rax + 1]
+    eb(e, 0x48u); eb(e, 0xa3u); eu64(e, counter);                     // mov [counter], rax
+    eb(e, 0x48u); eb(e, 0x89u); eb(e, 0xc8u);                         // mov rax, rcx
+#else
+    (void)e, (void)kind, (void)way;
+#endif
+}
+
 // Stores the guest return address of an indirect call at [rsp + disp], where RSP is below the
 // staging area (emit_indirect_jump, frames_on_stack): one 8-byte store, as emit_push_guest_ret. A
 // return address that is no sign-extended imm32 goes through rcx, whose guest value waits in its
@@ -262,6 +283,19 @@ static int emit_store_guest_ret(X86Emit *e, uint64_t ret_rip, int32_t disp) {
     return 1;
 }
 
+// An indirect branch whose lookup missed (emit_indirect_jump) goes on in the dispatcher, with its
+// entry contract: rdx = state, scratch0/1 = guest rax/rdx, the guest's RSP, rax = the target.
+static void emit_lookup_miss(X86Emit *e) {
+    emit_load_thread_state(e, 2);
+    emit_load_rsp(e, 1, stage_slot(e, STAGE_RAX));
+    emit_store_mem_disp8(e, 2, X86_SCRATCH0, 1);
+    emit_load_rsp(e, 1, stage_slot(e, STAGE_RDX));
+    emit_store_mem_disp8(e, 2, X86_SCRATCH1, 1);
+    emit_load_rsp(e, 1, stage_slot(e, STAGE_RCX));
+    emit_move_rsp(e, stage_lowering(e));
+    emit_jmp_abs_via_disp_tramp(e, e->indirect_tramp);
+}
+
 // Jumps to the translation of the guest RIP in rax. Entry contract, which the code before it sets
 // up: RSP is stage_lowering below the guest's, rax = guest target RIP, guest rax in its staging
 // slot (and guest rcx in its own when rcx_staged); every other register and RFLAGS are the
@@ -275,7 +309,7 @@ static int emit_store_guest_ret(X86Emit *e, uint64_t ret_rip, int32_t disp) {
 // in the table becomes the cell's new block. Neither touches the thread state or the host stack.
 // A miss in both goes to the dispatcher (x86_64_shadow_dispatch_indirect), which translates the
 // target and publishes it in the table.
-static void emit_indirect_jump(X86Emit *e, int rcx_staged) {
+static void emit_indirect_jump(X86Emit *e, int rcx_staged, X86SiteKind kind) {
     if (e->cell_count == X86_MAX_BLOCK_CELLS) {
         e->overflow = 1;
         return;
@@ -300,31 +334,48 @@ static void emit_indirect_jump(X86Emit *e, int rcx_staged) {
     eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x01u); // lea rcx, [rcx + rax]
     size_t table_hit = emit_jrcxz(e);
 
-    // Miss: the dispatcher's entry contract (rdx = state, scratch0/1 = guest rax/rdx, the guest's
-    // RSP).
-    emit_load_thread_state(e, 2);
-    emit_load_rsp(e, 1, stage_slot(e, STAGE_RAX));
-    emit_store_mem_disp8(e, 2, X86_SCRATCH0, 1);
-    emit_load_rsp(e, 1, stage_slot(e, STAGE_RDX));
-    emit_store_mem_disp8(e, 2, X86_SCRATCH1, 1);
-    emit_load_rsp(e, 1, stage_slot(e, STAGE_RCX));
-    emit_move_rsp(e, stage_lowering(e));
-    emit_jmp_abs_via_disp_tramp(e, e->indirect_tramp);
+    // The counting build puts the miss after the hits, so that their counts leave the cell's
+    // `jrcxz` in reach.
+    size_t miss_jump = 0;
+    if (X86_SHADOW_COUNTERS) {
+        eb(e, 0xe9u);
+        miss_jump = e->len;
+        eu32(e, 0);
+    } else {
+        emit_lookup_miss(e);
+    }
 
     // Table hit: the cell takes the block (one 8-byte store, so other threads see the old header
     // or the new one).
     patch_rel8(e, table_hit);
     emit_rip_mem(e, 0x89u, 2, cell);
+    if (X86_SHADOW_COUNTERS) {
+        emit_count(e, kind, X86_FOUND_TABLE);
+        eb(e, 0xebu); // jmp past the cell hit's count
+        size_t counted = e->len;
+        eb(e, 0);
+        patch_rel8(e, cell_hit);
+        emit_count(e, kind, X86_FOUND_CELL);
+        patch_rel8(e, counted);
+    } else {
+        patch_rel8(e, cell_hit);
+    }
 
     // Hit: rdx = the block's header. Restore the guest's rax, rcx and rdx and RSP, and jump to the
     // entry through the target's slot.
-    patch_rel8(e, cell_hit);
     eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x52u); eb(e, X86_BLOCK_HEADER_BYTES); // lea rdx, [rdx + 16]
     emit_store_rsp(e, 2, stage_slot(e, STAGE_TARGET));
     emit_load_rsp(e, 0, stage_slot(e, STAGE_RAX));
     emit_load_rsp(e, 1, stage_slot(e, STAGE_RCX));
     emit_load_rsp(e, 2, stage_slot(e, STAGE_RDX));
     emit_staging_jump(e);
+
+    if (X86_SHADOW_COUNTERS) {
+        int32_t rel = (int32_t)(e->len - (miss_jump + 4));
+        if (!e->overflow) memcpy(e->buf + miss_jump, &rel, 4);
+        emit_count(e, kind, X86_FOUND_MISS);
+        emit_lookup_miss(e);
+    }
 }
 
 // Emit direct branch to `target_guest_rip`:
@@ -359,7 +410,7 @@ static void emit_indirect_exit_const(X86Emit *e, uint64_t target_rip) {
     emit_move_rsp(e, -stage_lowering(e));
     emit_store_rsp(e, 0, stage_slot(e, STAGE_RAX));
     emit_movabs(e, 0, target_rip);
-    emit_indirect_jump(e, 0);
+    emit_indirect_jump(e, 0, X86_SITE_EXIT);
 }
 
 // Hands rax and rdx to the engine's trampoline (emit_direct_exit_stub, emit_trap_exit): rdx = the
@@ -686,6 +737,7 @@ static void emit_far_rip_rel(X86Emit *e, const unsigned char *raw, const X86Deco
 // afterwards), then jumps there. Touches no RFLAGS and nothing in the red zone.
 static void emit_indirect_rm(X86Emit *e, const unsigned char *raw, const X86Decoded *d,
                              uint64_t guest_next_rip, int is_call) {
+    X86SiteKind kind = is_call ? X86_SITE_CALL : X86_SITE_JMP;
     // RSP and guest rax go where emit_indirect_jump expects them, from the guest's RSP after a
     // call's push. Where RSP stays, a call pushes the return address after the target is loaded.
     int32_t lowered = stage_lowering(e) ? stage_lowering(e) + (is_call ? 8 : 0) : 0;
@@ -733,7 +785,7 @@ static void emit_indirect_rm(X86Emit *e, const unsigned char *raw, const X86Deco
     int rcx_staged = 0;
     if (is_call && lowered) rcx_staged = emit_store_guest_ret(e, guest_next_rip, stage_lowering(e));
     else if (is_call) emit_push_guest_ret(e, guest_next_rip);
-    emit_indirect_jump(e, rcx_staged);
+    emit_indirect_jump(e, rcx_staged, kind);
 }
 
 // An instruction that does not branch: as it is (ALU, FP, SSE/AVX, ordinary loads and stores,
@@ -1009,6 +1061,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
 
         // 6. RET (C3) / RET imm16 (C2)
         if (!d.has_vex && d.map == 0 && (d.opcode == 0xc3u || d.opcode == 0xc2u)) {
+            e.lookup_offset = e.len;
             uint16_t pop_extra = 0;
             if (d.opcode == 0xc2u) memcpy(&pop_extra, raw + d.imm_pos, 2);
             // RSP goes where emit_indirect_jump wants it, stage_lowering below the guest's after
@@ -1024,7 +1077,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
                 emit_load_rsp(&e, 0, 0);
                 emit_move_rsp(&e, to_staging);
             }
-            emit_indirect_jump(&e, 0);
+            emit_indirect_jump(&e, 0, X86_SITE_RET);
             terminated = 1;
             break;
         }
@@ -1033,6 +1086,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         if (!d.has_vex && d.map == 0 && d.opcode == 0xffu && d.has_modrm) {
             uint8_t ext = (d.modrm >> 3) & 7u;
             if (ext == 2u || ext == 4u) {
+                e.lookup_offset = e.len;
                 if (ext == 2u) return_rip = g_next;
                 emit_indirect_rm(&e, raw, &d, g_next, ext == 2u);
                 terminated = 1;
@@ -1049,6 +1103,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         exits[exit_count++] = emit_exit_jmp(&e, req->guest_rip + pos);
     }
 
+    size_t stub_offset = e.len;
     for (size_t i = 0; i < exit_count; ++i)
         emit_direct_exit_stub(&e, exits[i]);
     emit_literals(&e);
@@ -1066,6 +1121,8 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .return_rip = return_rip,
         .cell_count = e.cell_count,
         .boundary_count = boundary_count,
+        .lookup_offset = e.lookup_offset,
+        .stub_offset = stub_offset,
     };
     for (size_t i = 0; i < exit_count; ++i)
         out->exits[i] = (X86BlockExit){.target_rip = exits[i].target_rip,
