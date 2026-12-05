@@ -17,6 +17,7 @@
 enum {
     EPOLL_NSEC_PER_SEC = 1000000000LL,
     LINUX_TFD_TIMER_ABSTIME = 1,
+    TIMERFD_SNAPSHOT_DEADLINE_CLOCK = 1,
     LINUX_POLLNVAL = 0x020,
     LINUX_POLLRDNORM = 0x040,
     LINUX_POLLWRNORM = 0x100,
@@ -319,11 +320,11 @@ const KernelSnapshotFileKind kernel_eventfd_snapshot_kind = {KERNEL_SNAPSHOT_FIL
 // ============================================================================
 
 static int64_t timer_now_ns(int clockid) {
-    return clockid == 0 ? kernel_clock_realtime_ns() : kernel_clock_monotonic_ns();
+    return clockid == KERNEL_CLOCK_REALTIME ? kernel_clock_realtime_ns() : kernel_clock_monotonic_ns();
 }
 
 static int64_t timer_to_monotonic_ns(int clockid, int64_t target_ns) {
-    if (clockid != 0) return target_ns;
+    if (clockid != KERNEL_CLOCK_REALTIME) return target_ns;
     int64_t now_rt = kernel_clock_realtime_ns();
     int64_t now_mono = kernel_clock_monotonic_ns();
     int64_t delta = target_ns - now_rt;
@@ -342,7 +343,7 @@ static int64_t timerfd_read(void *obj, void *buf, size_t len, unsigned open_flag
         event_unlock(t);
         return -LINUX_EAGAIN;
     }
-    int64_t now = timer_now_ns(t->record->timer.clockid);
+    int64_t now = timer_now_ns(t->record->timer.deadline_clockid);
     if (now < t->record->timer.expiry_ns) {
         event_arm(t);
         event_unlock(t);
@@ -367,7 +368,8 @@ static uint32_t timerfd_poll_mask(void *obj) {
     KernelEvent *t = obj;
     event_arm(t);
     event_lock(t);
-    int ready = t->record->timer.armed && (timer_now_ns(t->record->timer.clockid) >= t->record->timer.expiry_ns);
+    const KernelSharedTimer *timer = &t->record->timer;
+    int ready = timer->armed && timer_now_ns(timer->deadline_clockid) >= timer->expiry_ns;
     event_unlock(t);
     return ready ? GUEST_EVENT_IN : 0;
 }
@@ -379,7 +381,7 @@ static int64_t timerfd_next_deadline_ns(void *obj) {
         event_unlock(t);
         return -1;
     }
-    int64_t dl = timer_to_monotonic_ns(t->record->timer.clockid, t->record->timer.expiry_ns);
+    int64_t dl = timer_to_monotonic_ns(t->record->timer.deadline_clockid, t->record->timer.expiry_ns);
     event_unlock(t);
     return dl;
 }
@@ -389,17 +391,21 @@ static int timerfd_describe(void *obj, char *out, size_t cap) {
     return kernel_file_anon_name("timerfd", out, cap);
 }
 
-// Snapshot: the clock, the expiry in that clock's time (the guest's monotonic clock, which a
-// restore continues: core/task/clock.h) and the interval, and the open flags.
+// Version 0 uses the creation clock for the expiry. Version 1 records a separate deadline clock.
+// Restore continues the guest monotonic clock (core/task/clock.h).
 static int timerfd_snapshot(void *obj, SnapshotWriter *out) {
     KernelEvent *t = obj;
     event_lock(t);
-    snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_TIMERFD);
-    snapshot_put_u32(out, (uint32_t)t->record->timer.clockid);
-    snapshot_put_u8(out, (uint8_t)t->record->timer.armed);
-    snapshot_put_u64(out, (uint64_t)t->record->timer.expiry_ns);
-    snapshot_put_u64(out, (uint64_t)t->record->timer.interval_ns);
+    const KernelSharedTimer *timer = &t->record->timer;
+    int separate_clock = timer->armed && timer->deadline_clockid != timer->creation_clockid;
+    snapshot_put_u32(out, KERNEL_SNAPSHOT_KIND(KERNEL_SNAPSHOT_FILE_TIMERFD,
+                                              separate_clock ? TIMERFD_SNAPSHOT_DEADLINE_CLOCK : 0));
+    snapshot_put_u32(out, (uint32_t)timer->creation_clockid);
+    snapshot_put_u8(out, timer->armed);
+    snapshot_put_u64(out, (uint64_t)timer->expiry_ns);
+    snapshot_put_u64(out, (uint64_t)timer->interval_ns);
     snapshot_put_u32(out, t->record->flags);
+    if (separate_clock) snapshot_put_u8(out, timer->deadline_clockid);
     event_unlock(t);
     return 0;
 }
@@ -435,17 +441,19 @@ static KernelTimespec ns_to_ts(int64_t ns) {
 }
 
 static int timerfd_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, GuestFdResource *out) {
-    (void)version; // its only version so far
-    int clockid = (int)snapshot_get_u32(in);
+    int clockid = snapshot_get_u32(in) == KERNEL_CLOCK_REALTIME ? KERNEL_CLOCK_REALTIME : KERNEL_CLOCK_MONOTONIC;
     int armed = snapshot_get_u8(in) != 0;
     int64_t expiry_ns = (int64_t)snapshot_get_u64(in);
     int64_t interval_ns = (int64_t)snapshot_get_u64(in);
     unsigned open_flags = snapshot_get_u32(in);
+    int deadline_clockid = version >= TIMERFD_SNAPSHOT_DEADLINE_CLOCK ? snapshot_get_u8(in) : clockid;
     if (in->error) return in->error;
+    if (deadline_clockid != KERNEL_CLOCK_REALTIME && deadline_clockid != KERNEL_CLOCK_MONOTONIC) return -LINUX_EINVAL;
     KernelEvent *t = event_new(restore->process ? restore->process->instance : NULL, KERNEL_EVENT_TIMER,
                                KOPEN_RDWR | (open_flags & KOPEN_NONBLOCK));
     if (!t) return -LINUX_ENOMEM;
-    t->record->timer.clockid = clockid == 0 ? 0 : 1;
+    t->record->timer.creation_clockid = clockid;
+    t->record->timer.deadline_clockid = deadline_clockid;
     t->record->timer.armed = armed;
     t->record->timer.expiry_ns = expiry_ns;
     t->record->timer.interval_ns = interval_ns;
@@ -453,16 +461,28 @@ static int timerfd_restore(KernelSnapshotRestore *restore, uint32_t version, Sna
     return 0;
 }
 
-const KernelSnapshotFileKind kernel_timerfd_snapshot_kind = {KERNEL_SNAPSHOT_FILE_TIMERFD, 0, timerfd_restore, NULL};
+const KernelSnapshotFileKind kernel_timerfd_snapshot_kind = {
+    KERNEL_SNAPSHOT_FILE_TIMERFD, TIMERFD_SNAPSHOT_DEADLINE_CLOCK, timerfd_restore, NULL,
+};
 
 int64_t kernel_timerfd_create(GuestFdTable *table, int clockid, unsigned flags) {
-    if (clockid != 0 && clockid != 1 && clockid != 7) return -LINUX_EINVAL;
+    if (clockid != KERNEL_CLOCK_REALTIME && clockid != KERNEL_CLOCK_MONOTONIC && clockid != KERNEL_CLOCK_BOOTTIME)
+        return -LINUX_EINVAL;
     if (flags & ~(unsigned)(KOPEN_NONBLOCK | KOPEN_CLOEXEC)) return -LINUX_EINVAL;
     KernelEvent *t = event_new(event_instance(), KERNEL_EVENT_TIMER, KOPEN_RDWR | (flags & KOPEN_NONBLOCK));
     if (!t) return -LINUX_ENOMEM;
-    t->record->timer.clockid = clockid == 0 ? 0 : 1;
+    t->record->timer.creation_clockid = clockid == KERNEL_CLOCK_REALTIME ? KERNEL_CLOCK_REALTIME : KERNEL_CLOCK_MONOTONIC;
     return guest_fd_add(table, (GuestFdResource){.metadata = t, .kind = GUEST_FILE_KERNEL, .ops = &timerfd_ops},
                         (flags & KOPEN_CLOEXEC) ? GUEST_FD_CLOEXEC : 0);
+}
+
+static void timerfd_get_spec(const KernelSharedTimer *timer, KernelTimespec value[2]) {
+    value[0] = ns_to_ts(timer->interval_ns);
+    value[1] = (KernelTimespec){0, 0};
+    if (timer->armed) {
+        int64_t now = timer_now_ns(timer->deadline_clockid);
+        value[1] = ns_to_ts(timer->expiry_ns > now ? timer->expiry_ns - now : 1);
+    }
 }
 
 int64_t kernel_timerfd_settime(GuestFdTable *table, int fd, int flags,
@@ -478,20 +498,16 @@ int64_t kernel_timerfd_settime(GuestFdTable *table, int fd, int flags,
 
     KernelEvent *t = res->metadata;
     event_lock(t);
-    int64_t now = timer_now_ns(t->record->timer.clockid);
-    if (old_val) {
-        old_val[0] = ns_to_ts(t->record->timer.interval_ns);
-        old_val[1] = t->record->timer.armed ? ns_to_ts(t->record->timer.expiry_ns > now ? t->record->timer.expiry_ns - now : 1) : (KernelTimespec){0, 0};
-    }
-    if (value_ns == 0) {
-        t->record->timer.armed = 0;
-        t->record->timer.expiry_ns = 0;
-        t->record->timer.interval_ns = 0;
-    } else {
-        t->record->timer.armed = 1;
-        t->record->timer.interval_ns = interval_ns;
-        if (flags & LINUX_TFD_TIMER_ABSTIME) t->record->timer.expiry_ns = value_ns;
-        else t->record->timer.expiry_ns = (now > INT64_MAX - value_ns) ? INT64_MAX : now + value_ns;
+    KernelSharedTimer *timer = &t->record->timer;
+    if (old_val) timerfd_get_spec(timer, old_val);
+    timer->armed = value_ns != 0;
+    timer->interval_ns = timer->armed ? interval_ns : 0;
+    timer->expiry_ns = value_ns;
+    timer->deadline_clockid = timer->creation_clockid;
+    if (timer->armed && !(flags & LINUX_TFD_TIMER_ABSTIME)) {
+        int64_t now = kernel_clock_monotonic_ns();
+        timer->deadline_clockid = KERNEL_CLOCK_MONOTONIC;
+        timer->expiry_ns = (now > INT64_MAX - value_ns) ? INT64_MAX : now + value_ns;
     }
     event_unlock(t);
     event_notify(t, GUEST_EVENT_IN);
@@ -504,9 +520,7 @@ int64_t kernel_timerfd_gettime(GuestFdTable *table, int fd, KernelTimespec cur_v
     if (res->kind != GUEST_FILE_KERNEL || res->ops != &timerfd_ops) return -LINUX_EINVAL;
     KernelEvent *t = res->metadata;
     event_lock(t);
-    int64_t now = timer_now_ns(t->record->timer.clockid);
-    cur_val[0] = ns_to_ts(t->record->timer.interval_ns);
-    cur_val[1] = t->record->timer.armed ? ns_to_ts(t->record->timer.expiry_ns > now ? t->record->timer.expiry_ns - now : 1) : (KernelTimespec){0, 0};
+    timerfd_get_spec(&t->record->timer, cur_val);
     event_unlock(t);
     return 0;
 }
@@ -1351,9 +1365,9 @@ static int shared_watch_ready(SharedEpollScan *scan, KernelSharedEpollWatch *wat
         ready = guest_event_counter_ready(target->counter);
     } else if (target && target->kind == KERNEL_EVENT_TIMER && target->timer.armed) {
         int64_t expiry = target->timer.expiry_ns;
-        if (timer_now_ns(target->timer.clockid) >= expiry) ready = GUEST_EVENT_IN;
+        if (timer_now_ns(target->timer.deadline_clockid) >= expiry) ready = GUEST_EVENT_IN;
         else if (watch->event.flags & GUEST_EVENT_IN) {
-            int64_t mono = timer_to_monotonic_ns(target->timer.clockid, expiry);
+            int64_t mono = timer_to_monotonic_ns(target->timer.deadline_clockid, expiry);
             if (*scan->deadline < 0 || mono < *scan->deadline) *scan->deadline = mono;
         }
     } else if (target && target->kind == KERNEL_EVENT_EPOLL && (watch->event.flags & GUEST_EVENT_IN)) {
