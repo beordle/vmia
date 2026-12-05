@@ -36,6 +36,8 @@ python3 tests/elf-runtime/baseline.py work/platform-results \
 
 `devices.audio-duplex` 和 `devices.audio-hotplug` 记录 Apple Silicon 上已签名 `VMIA.app` 的实机验证。同一个 Alpine GStreamer 进程通过 PulseAudio 同时播放和采集宿主默认麦克风。用 Mac 宿主侧的 `vmia audio --instance SOCKET detach all` 和 `attach all` 虚拟拔插，验证两路 Core Audio 都恢复、录音收到新的非静音数据，进程和两条 PulseAudio 流 ID 保持不变。这两项结果来自内建设备，实体 USB 音频设备尚无实测记录。
 
+`devices.camera-hotplug-audio-duplex` 在同一个使用共享 Darwin worker 的签名 `VMIA.app` 实例里，保持 GStreamer 播放和录制 Mac 内建麦克风，同时从宿主虚拟拔插摄像头。实测检查 eudev 事件、新 V4L2 帧和旧描述符失效，并核对 GStreamer 进程及两条 PulseAudio 流 ID 保持不变。两路 Core Audio 的帧计数在每一步都继续增加，重插后采集到了新的非静音数据。启动直接使用包内 worker 和 rootfs。
+
 ## Apple Silicon 双架构回归
 
 `sh tests/elf-runtime/macos_arch_smoke.sh` 在同一台 Mac 上运行 Linux arm64 和 amd64 ELF 用例。arm64 使用原生 Darwin worker，amd64 通过 Rosetta 执行 Darwin x86-64 worker。两组测试分别报告结果。需要 Xcode、Rosetta 和 ELF LLD。脚本会尝试使用 Rust 工具链里的 LLD，也可通过 `ELFRUN_ELF_LD` 指定。
