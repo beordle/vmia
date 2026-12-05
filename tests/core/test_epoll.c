@@ -113,11 +113,57 @@ static void check_timerfd_clocks(GuestFdTable *table, KernelEpollRegistry *reg) 
     KernelTimespec old[2] = {0};
     CHECK_EQ(kernel_timerfd_settime(table, relative, TIMER_ABSTIME, future, old), 0);
     CHECK_EQ(old[1].sec, 0);
-    CHECK_EQ(old[1].nsec, 1);
+    CHECK_EQ(old[1].nsec, 0);
     KernelTimespec past[2] = {{0, 0}, {wall - 1, 0}};
     CHECK_EQ(kernel_timerfd_settime(table, restored_relative, TIMER_ABSTIME, past, NULL), 0);
     CHECK_EQ(kernel_epoll_wait(reg, ep, &ready, 1, 0), 1);
     CHECK_EQ(ready.data, 0);
+    kernel_clock_set_offset_ns(offset);
+}
+
+static void check_timerfd_pending_expirations(GuestFdTable *table, KernelEpollRegistry *reg) {
+    int one = (int)kernel_timerfd_create(table, KERNEL_CLOCK_MONOTONIC, KOPEN_NONBLOCK);
+    int periodic = (int)kernel_timerfd_create(table, KERNEL_CLOCK_MONOTONIC, KOPEN_NONBLOCK);
+    int ep = (int)kernel_epoll_create(reg, 0);
+    CHECK(one >= 0 && periodic >= 0 && ep >= 0);
+    if (one < 0 || periodic < 0 || ep < 0) return;
+
+    KernelTimespec delay[2] = {{0, 0}, {60, 0}};
+    CHECK_EQ(kernel_timerfd_settime(table, one, 0, delay, NULL), 0);
+    delay[0].sec = 600;
+    CHECK_EQ(kernel_timerfd_settime(table, periodic, 0, delay, NULL), 0);
+    GuestFdEvent interest = {.flags = GUEST_EVENT_IN, .data = 1};
+    CHECK_EQ(kernel_epoll_ctl(reg, ep, GUEST_EVENT_ADD, one, interest), 0);
+    interest.data = 2;
+    CHECK_EQ(kernel_epoll_ctl(reg, ep, GUEST_EVENT_ADD, periodic, interest), 0);
+
+    int64_t offset = kernel_clock_offset_ns();
+    kernel_clock_set_offset_ns(offset + INT64_C(1500000000000));
+    KernelTimespec value[2] = {0};
+    CHECK_EQ(kernel_timerfd_gettime(table, one, value), 0);
+    CHECK_EQ(value[1].sec, 0);
+    CHECK_EQ(value[1].nsec, 0);
+    CHECK_EQ(kernel_timerfd_gettime(table, periodic, value), 0);
+    CHECK_EQ(value[0].sec, 600);
+    CHECK(value[1].sec >= 300 && value[1].sec <= 360);
+    CHECK_EQ(kernel_timerfd_gettime(table, periodic, value), 0);
+    CHECK(value[1].sec >= 300 && value[1].sec <= 360);
+
+    GuestFdEvent ready[2] = {0};
+    CHECK_EQ(kernel_epoll_wait(reg, ep, ready, 2, 0), 2);
+    CHECK_EQ(ready[0].data + ready[1].data, 3);
+    int restored = copy_timerfd_from_snapshot(table, periodic, 3);
+    CHECK(restored >= 0);
+    uint64_t count = 0;
+    CHECK_EQ(kernel_file_read(*guest_fd_get(table, one), &count, sizeof(count), NULL), sizeof(count));
+    CHECK_EQ(count, 1);
+    CHECK_EQ(kernel_file_read(*guest_fd_get(table, periodic), &count, sizeof(count), NULL), sizeof(count));
+    CHECK_EQ(count, 3);
+    CHECK_EQ(kernel_epoll_wait(reg, ep, ready, 2, 0), 0);
+    if (restored >= 0) {
+        CHECK_EQ(kernel_file_read(*guest_fd_get(table, restored), &count, sizeof(count), NULL), sizeof(count));
+        CHECK_EQ(count, 3);
+    }
     kernel_clock_set_offset_ns(offset);
 }
 
@@ -227,6 +273,7 @@ static void check_epoll_queue_lifetime(void) {
     CHECK_EQ(kernel_unix_count(unix_view), 1);
     kernel_unix_drop(unix_view, pair[0], 1);
     check_timerfd_clocks(&table, &reg);
+    check_timerfd_pending_expirations(&table, &reg);
     check_timerfd_cancellation(&table, &reg, &local.instance);
     guest_fd_table_close_all(&table);
     kernel_current = NULL;
