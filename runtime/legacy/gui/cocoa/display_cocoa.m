@@ -2928,16 +2928,16 @@ static void refresh_native_outputs(CocoaDisplay *d) {
 
 @implementation VmiaDocumentLaunch
 - (void)application:(NSApplication *)app openFiles:(NSArray<NSString *> *)files {
-    BOOL accepted = files.count == 1 && !self.snapshot && !self.rejected;
-    if (accepted) {
-        NSString *path = files.firstObject;
+    NSString *path = files.count == 1 ? files.firstObject : nil;
+    BOOL accepted = path && [self.snapshot isEqualToString:path];
+    if (path && !self.snapshot && !self.rejected) {
         NSFileHandle *file = [NSFileHandle fileHandleForReadingAtPath:path];
         NSData *magic = [file readDataUpToLength:8 error:nil];
         [file closeFile];
         accepted = magic.length == 8 && !memcmp(magic.bytes, "VMIASNAP", 8);
         if (accepted) self.snapshot = path;
     }
-    if (!accepted) self.rejected = YES;
+    if (!accepted && !self.snapshot) self.rejected = YES;
     [app replyToOpenOrPrint:accepted ? NSApplicationDelegateReplySuccess : NSApplicationDelegateReplyFailure];
 }
 
