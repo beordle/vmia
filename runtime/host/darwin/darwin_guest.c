@@ -1534,7 +1534,8 @@ static int prepare_fork_poll_descriptions(void) {
         const GuestFdResource *file = guest_fd_get(&task.files, fd);
         if (!file || (file->ops != &darwin_file_ops && !guest_socket_resource(*file))) continue;
         KernelObjectId id;
-        int error = file->ops->poll_description(file->metadata, 1, &id);
+        int error = guest_socket_resource(*file) ? guest_socket_prepare_native_fork(*file)
+                                                : file->ops->poll_description(file->metadata, 1, &id);
         if (error < 0) return error;
     }
     return 0;
