@@ -57,6 +57,12 @@ typedef struct KernelEpollRegistry {
     KernelBlockHooks hooks;
     KernelHostPollOps host_poll;
     KernelEpoll *epolls;
+    // The list of epolls and their watches change under the process's KernelLocks.files held for
+    // writing, except where an open file goes away (kernel_epoll_on_file_destroy, an epoll's own
+    // close): its last reference may go in a KSYS_LOCK_PATH call, beside others of that class
+    // (an open whose descriptor did not fit, a getdents that waited while its file was closed).
+    // Those take this spin lock as well. A fork holds the files lock for writing, so no one holds it then.
+    uint32_t destroying;
 #ifdef _WIN32
     SOCKET self_wake_sock;
     struct sockaddr_in self_wake_addr;

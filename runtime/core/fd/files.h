@@ -48,7 +48,8 @@ typedef struct KernelMount {
     // Its record is gone (umount): no path leads into it any more, but the working directory
     // may still be in it, as after Linux's lazy unmount.
     int detached;
-    // Who `root` is (KernelNodeId), once path resolution asked (has_root_id).
+    // Who `root` is (KernelNodeId), once path resolution asked (has_root_id: 1 known, 2 being
+    // written by a walk that holds the table only for reading: core/fd/files.c, learn).
     KernelNodeId root_id;
     int has_root_id;
     // strlen(prefix): a walk compares only a path of this length with the prefix.
@@ -62,7 +63,7 @@ typedef struct {
     KernelFsNode node;
     int node_owned;             // 0 when node is the mount's root
     struct KernelDentry *dentry; // holds node, when the directory entry cache does (core/fs/dcache.h)
-    KernelNodeId id;            // node's identity, when has_id
+    KernelNodeId id;            // node's identity, when has_id (as KernelMount.has_root_id)
     int has_id;
     char path[KERNEL_PATH_MAX]; // absolute guest path, recorded at chdir
 } KernelCwd;
@@ -74,6 +75,8 @@ typedef struct KernelFiles {
     GuestMachine machine;
     KernelMount mounts[KERNEL_MOUNT_MAX]; // longest prefix first
     unsigned mount_count;
+    // How many of them are not KernelFsOps.concurrent (kernel_files_concurrent asks every call).
+    unsigned exclusive_mounts;
     KernelCwd cwd;
     KernelCwd root; // the retained directory set by chroot, or the mount namespace root
     GuestFileDescription *root_file;

@@ -99,7 +99,7 @@ typedef struct {
     KernelUnixCredentials peer_credentials; // SO_PEERCRED
     KernelUnixCredentials credentials;      // its own, captured at socketpair, listen and connect
     uint32_t sndbuf, rcvbuf;
-    int64_t rcvtimeo, sndtimeo; // SO_RCVTIMEO, SO_SNDTIMEO in ns; 0: none
+    int64_t rcvtimeo, sndtimeo; // SO_RCVTIMEO, SO_SNDTIMEO as net/sockopt.h keeps them
     uint32_t sent;     // bytes charged to it for its messages still queued somewhere
     uint32_t charged;  // how many of those messages
     uint32_t head, tail; // its receive queue (message index + 1)
