@@ -175,7 +175,7 @@ guard AXIsProcessTrusted() && CGPreflightPostEventAccess() else { fail("Accessib
 
 let original = pointer()
 let finderActions = ["export", "return", "finder-copy"]
-let needsMouse = !["paste", "close", "cancel-save", "save"].contains(action)
+let needsMouse = !["paste", "close", "cancel-save", "save", "minimize-restore"].contains(action)
 if needsMouse {
     pause(0.55)
     guard near(original, pointer()), !CGEventSource.buttonState(.combinedSessionState, button: .left)
@@ -276,7 +276,6 @@ if finderActions.contains(action) {
         }
         print("WineMine kept \(Int(guest.rect.width))×\(Int(guest.rect.height)) during edge and corner drags")
     case "wine-window-state":
-        guard let wineWindow = guest.accessibilityWindow else { fail("WineMine window is not accessible") }
         let title = CGPoint(x: guest.rect.minX + 44, y: guest.rect.minY + 15)
         let maximize = CGPoint(x: guest.rect.maxX - 29, y: title.y)
         checkHit(maximize, in: guest)
@@ -291,12 +290,12 @@ if finderActions.contains(action) {
         mouse(.leftMouseUp, at: title, clickCount: 2)
         pause(0.25)
         guard lookup(pid, prefix).rect == guest.rect else { fail("Double-clicking the WineMine title changed its frame") }
-
-        let minimize = CGPoint(x: guest.rect.maxX - 47, y: title.y)
-        checkHit(minimize, in: guest)
+        restoreFrom = title
+        print("WineMine stayed fixed on disabled maximize and caption double-click")
+    case "minimize-restore":
+        guard let window = guest.accessibilityWindow else { fail("\(guest.title) window is not accessible") }
         let previousDockItems = dockMinimizedWindows(guest.title)
-        click(minimize)
-        restoreFrom = minimize
+        key(46, .maskCommand) // Cmd+M
         let minimizeDeadline = Date().addingTimeInterval(3)
         var dockItems = [AXUIElement]()
         repeat {
@@ -307,13 +306,13 @@ if finderActions.contains(action) {
             pause(0.05)
         } while Date() < minimizeDeadline
         guard !windows().contains(where: { $0.id == guest.id }),
-              ax(wineWindow, kAXMinimizedAttribute) as? Bool == true
-        else { fail("WineMine's caption button did not minimize its Cocoa window") }
+              ax(window, kAXMinimizedAttribute) as? Bool == true
+        else { fail("Cmd+M did not minimize \(guest.title)") }
         // The Dock item appears before the minimize animation allows it to be reopened.
         pause(0.65)
         guard dockItems.count == 1,
               AXUIElementPerformAction(dockItems[0], kAXPressAction as CFString) == .success
-        else { fail("Could not press WineMine's minimized window in the Dock") }
+        else { fail("Could not press \(guest.title)'s minimized window in the Dock") }
         let restoreDeadline = Date().addingTimeInterval(3)
         var restoredFrame: CGRect?
         repeat {
@@ -322,8 +321,8 @@ if finderActions.contains(action) {
             pause(0.05)
         } while Date() < restoreDeadline
         guard restoredFrame == guest.rect
-        else { fail("WineMine did not restore \(guest.rect), last frame \(String(describing: restoredFrame))") }
-        print("WineMine stayed fixed on caption double-click, minimized and restored \(Int(guest.rect.width))×\(Int(guest.rect.height))")
+        else { fail("\(guest.title) did not restore \(guest.rect), last frame \(String(describing: restoredFrame))") }
+        print("\(guest.title) minimized with Cmd+M and restored from the Dock at \(Int(guest.rect.width))×\(Int(guest.rect.height))")
     case "wine-difficulty":
         guard args.count == 6, let row = Double(args[4]), (0...1).contains(row),
               let width = Int(args[5]), [160, 272, 496].contains(width)

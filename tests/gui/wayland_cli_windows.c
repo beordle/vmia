@@ -18,9 +18,9 @@ static int create_window(void *ctx, uint32_t id, int32_t width, int32_t height,
     assert(!sizing.native_resize);
     if (id == 1) {
         assert(width == 160 && height == 233);
-        assert(strcmp(title, "WineMine") == 0 && !popup.parent_id && sizing.legacy_winemine_minimize);
+        assert(strcmp(title, "WineMine") == 0 && !popup.parent_id);
     } else {
-        assert(width == 137 && height == 178 && popup.parent_id == 1 && !sizing.legacy_winemine_minimize);
+        assert(width == 137 && height == 178 && popup.parent_id == 1);
         display->popup = popup;
     }
     display->creates++;
@@ -188,7 +188,7 @@ int main(void) {
     uint8_t *storage = calloc(256, 1024);
     assert(client && storage);
     TestDisplay display = {.width = 160, .height = 233, .pixels = storage + 2 * 1024 + 4};
-    WaylandCompositor comp = {.legacy_winemine_caption = 1, .hal = {.ctx = &display, .win_create = create_window,
+    WaylandCompositor comp = {.hal = {.ctx = &display, .win_create = create_window,
         .win_present_argb = present, .win_set_content_size = resize_window,
         .win_set_policy = set_window_sizing, .win_begin_resize = begin_resize,
         .win_set_maximized = maximize_window, .win_minimize = minimize_window}};

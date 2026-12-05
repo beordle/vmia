@@ -21,8 +21,7 @@ trap cleanup EXIT
 printf 'WineMine logs in %s\n' "$out"
 cp -cR "$3" "$out/home"
 xcrun swiftc "$here/desktop.swift" -o "$out/desktop"
-VMIA_NO_XWAYLAND=1 VMIA_WINE_LEGACY_POPUPS=1 VMIA_WINE_LEGACY_WINEMINE_CAPTION=1 \
-    "$1" run --platform linux/amd64 --gui \
+VMIA_NO_XWAYLAND=1 VMIA_WINE_LEGACY_POPUPS=1 "$1" run --platform linux/amd64 --gui \
     -v "$out/home:/root:rw" -e WAYLAND_DEBUG=client \
     -e "WINEDLLOVERRIDES=${WINEDLLOVERRIDES:-mscoree,mshtml=}" "$2" \
     wine64 /usr/lib/wine/x86_64-windows/winemine.exe >"$out/stdout" 2>"$out/wayland.log" &
@@ -36,8 +35,10 @@ done
 test -s "$out/initial"
 "$out/desktop" wine-fixed-size "$pid" WineMine
 "$out/desktop" wine-window-state "$pid" WineMine
+"$out/desktop" minimize-restore "$pid" WineMine
 "$out/desktop" wine-difficulty "$pid" WineMine 0.58 496
 "$out/desktop" wine-fixed-size "$pid" WineMine
 "$out/desktop" wine-window-state "$pid" WineMine
+"$out/desktop" minimize-restore "$pid" WineMine
 "$out/desktop" wine-difficulty "$pid" WineMine 0.48 272
 "$out/desktop" wine-difficulty "$pid" WineMine 0.37 160

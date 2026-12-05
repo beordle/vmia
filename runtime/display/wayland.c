@@ -334,7 +334,6 @@ struct WaylandCompositor {
     int wake_pipe[2];
     int stop;
     int legacy_wine_popups;
-    int legacy_winemine_caption;
     HostDisplayHal hal;
     WlClient *clients[WL_MAX_CLIENTS];
     uint32_t next_win_id;
@@ -820,16 +819,13 @@ static int32_t content_size_limit(int32_t limit, int32_t inset) {
     return limit > INT32_MAX - inset ? INT32_MAX : limit + inset;
 }
 
-static HostWindowPolicy window_policy(const WlClient *c, const WlSurface *s) {
+static HostWindowPolicy window_policy(const WlSurface *s) {
     int32_t x = geometry_inset(s->frame_width, s->geometry.width);
     int32_t y = geometry_inset(s->frame_height, s->geometry.height);
     HostWindowSizeLimits limits = s->size_limits;
     // The Win32 chrome handles input for Wine windows and can request xdg_toplevel.resize.
     return (HostWindowPolicy){
         .native_resize = s->xdg_toplevel_id && !s->wine_app,
-        .legacy_winemine_minimize = c->comp->legacy_winemine_caption && s->xdg_toplevel_id &&
-                                   strcmp(s->title, "WineMine") == 0 &&
-                                   strcasecmp(s->app_id, "winemine.exe") == 0,
         .limits = {content_size_limit(limits.min_width, x), content_size_limit(limits.min_height, y),
                    content_size_limit(limits.max_width, x), content_size_limit(limits.max_height, y)},
     };
@@ -933,7 +929,7 @@ static void surface_commit(WlClient *c, WlSurface *s) {
                     target->height = logical_h;
                     const char *title = target->title[0] ? target->title : "VMIA";
                     int borderless = popup.parent_id || target->is_csd;
-                    target->host_policy = window_policy(c, target);
+                    target->host_policy = window_policy(target);
                     if (c->comp->hal.win_create &&
                         c->comp->hal.win_create(c->comp->hal.ctx, target->win_id, logical_w, logical_h,
                                                 title, borderless, popup, target->host_policy) == 0) {
@@ -971,7 +967,7 @@ static void surface_commit(WlClient *c, WlSurface *s) {
     }
 
     if (s->has_window && c->comp->hal.win_set_policy) {
-        HostWindowPolicy policy = window_policy(c, s);
+        HostWindowPolicy policy = window_policy(s);
         if (memcmp(&policy, &s->host_policy, sizeof(policy)) != 0) {
             s->host_policy = policy;
             c->comp->hal.win_set_policy(c->comp->hal.ctx, s->win_id, policy);
@@ -2296,8 +2292,6 @@ WaylandCompositor *wayland_compositor_create(const char *socket_path, const Host
     comp->hal = *hal;
     const char *legacy_popups = getenv("VMIA_WINE_LEGACY_POPUPS");
     comp->legacy_wine_popups = legacy_popups && !strcmp(legacy_popups, "1");
-    const char *legacy_caption = getenv("VMIA_WINE_LEGACY_WINEMINE_CAPTION");
-    comp->legacy_winemine_caption = legacy_caption && !strcmp(legacy_caption, "1");
     snprintf(comp->socket_path, sizeof(comp->socket_path), "%s", socket_path);
     pthread_mutex_init(&comp->ev_lock, NULL);
 

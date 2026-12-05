@@ -68,7 +68,6 @@ typedef struct {
 typedef struct {
     HostWindowSizeLimits limits; // Cocoa content coordinates, including guest decoration insets.
     int native_resize;
-    int legacy_winemine_minimize;
 } HostWindowPolicy;
 
 typedef struct {

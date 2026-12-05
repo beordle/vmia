@@ -278,8 +278,6 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
     NSTrackingArea *_tracking;
     NSEventModifierFlags _lastMods;
     NSEvent *_lastMouseDown;
-    BOOL _legacyWineMineMinimize;
-    BOOL _captionMinimizePressed;
     NSMutableString *_markedText;
     NSRange _markedSelectedRange;
     BOOL _imeHandled;
@@ -346,26 +344,13 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
         _display->cb.on_pointer_button(_display->cb.ctx, _winId, btn, pressed, cocoa_now_ms());
 }
 
-- (BOOL)legacyWineMineMinimizeHit:(NSEvent *)event {
-    // Stock WineMine's 96-DPI Win32 caption has three 18-point buttons.
-    NSRect button = NSMakeRect(NSMaxX(self.bounds) - 56, 6, 18, 18);
-    return _legacyWineMineMinimize && NSPointInRect([self surfacePointForEvent:event], button);
-}
-
 - (void)mouseDown:(NSEvent *)e {
-    _captionMinimizePressed = [self legacyWineMineMinimizeHit:e];
-    if (_captionMinimizePressed) return;
     _lastMouseDown = e;
     if (_display) sync_pasteboard_from_host_main(_display, 0);
     if (self.window.isKeyWindow) [self.window makeFirstResponder:self];
     [self sendButton:DISPLAY_BTN_LEFT pressed:1 event:e];
 }
 - (void)mouseUp:(NSEvent *)e {
-    if (_captionMinimizePressed) {
-        _captionMinimizePressed = NO;
-        if ([self legacyWineMineMinimizeHit:e]) [self.window miniaturize:nil];
-        return;
-    }
     [self sendButton:DISPLAY_BTN_LEFT pressed:0 event:e];
 }
 - (void)rightMouseDown:(NSEvent *)e {
@@ -656,7 +641,6 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
     VmiaWindow *win = (VmiaWindow *)_window;
     if (win->_isPopup) return;
     _sizeLimits = policy.limits;
-    _view->_legacyWineMineMinimize = policy.legacy_winemine_minimize;
     NSWindowStyleMask style = win.styleMask & ~NSWindowStyleMaskResizable;
     if (policy.native_resize) style |= NSWindowStyleMaskResizable;
     if (style != win.styleMask) {
