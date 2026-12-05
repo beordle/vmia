@@ -11,13 +11,22 @@ sh tests/gui/e2e/wayland_cli.sh "$PWD/vmia" linux/arm64 alpine
 
 These checks cover the guest Wayland socket round trip, Wine window titles, viewport crops, size changes, cursor-only buffers, and size limits committed by a Wayland client. The Cocoa check verifies interactive size clamping, XRGB opacity, and ARGB alpha.
 
-The WineMine desktop check takes a home directory with an existing Wayland-enabled Wine 9.17 prefix under `.wine`. It uses a disposable copy of that home directory. With the macOS desktop permissions below and the mouse idle, run:
+The WineMine desktop check uses Wine 11.8 on native Rosetta with the standard Wayland driver. To prepare a disposable copy of an Alpine x86-64 image before installing the WineHQ build, run:
 
 ```sh
-sh tests/gui/e2e/wine_menu.sh ./vmia alpine-x64 "$wine_home"
+cp -cR "$base_alpine_x64" "$staged_image"
+sh runtime/tools/wine_alpine_x64.sh "$staged_image" "$package_cache"
 ```
 
-The check clicks `Game`, verifies the popup is next to the trigger, and selects Expert, Intermediate, then Beginner. It verifies that the popup closes and that the Cocoa window reports the expected size after each selection. Edge and corner drags in Beginner and Expert must leave the window frame unchanged during and after the gesture. The test checks the disabled maximize button and double-clicks the caption. It also uses the general Cocoa Cmd+M shortcut, then restores the same frame from the Dock. Use separate minimized-window Dock items for the restore check.
+The installer verifies the pinned WineHQ and Ubuntu packages. Wine and its glibc libraries live under `/opt/wine-11.8` inside Alpine. The launchers in `/usr/local/bin` select that build.
+
+Run the check on an unlocked desktop with the permissions below and the mouse idle. Pass a Wine 11.8 home directory as the optional third argument to test with a disposable copy of an existing prefix.
+
+```sh
+sh tests/gui/e2e/wine_menu.sh ./vmia alpine-x64
+```
+
+The check clicks `Game`, verifies the popup is next to the trigger, and selects Expert, Intermediate, then Beginner. It verifies that the popup closes and that the Cocoa window reports the expected size after each selection. Edge and corner drags in Beginner and Expert must leave the window frame unchanged during and after the gesture. The test checks the disabled maximize button and double-clicks the caption. It clicks the Wine caption's minimize button in Beginner and Expert and restores the same focused window and frame from the Dock. The Wayland trace must show the minimize request and keyboard focus returning. It also exercises the Cocoa Cmd+M shortcut. Use separate minimized-window Dock items for the restore check.
 
 ## Desktop app
 

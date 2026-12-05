@@ -1,0 +1,243 @@
+diff --git a/qemu/include/exec/exec-all.h b/qemu/include/exec/exec-all.h
+--- a/qemu/include/exec/exec-all.h
++++ b/qemu/include/exec/exec-all.h
+@@ -377,7 +377,8 @@
+ /* current cflags for hashing/comparison */
+ static inline uint32_t curr_cflags(void)
+ {
+-    return 0;
++    /* VMIA maps the same RAM into multiple x86 CPUs and its Rosetta worker. */
++    return CF_PARALLEL;
+ }
+
+ /* TranslationBlock invalidate API */
+diff --git a/qemu/accel/tcg/atomic_template.h b/qemu/accel/tcg/atomic_template.h
+--- a/qemu/accel/tcg/atomic_template.h
++++ b/qemu/accel/tcg/atomic_template.h
+@@ -117,8 +117,7 @@
+     DATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;
+     DATA_TYPE ret;
+
+-    ret = *haddr;
+-    *haddr = val;
++    ret = atomic_xchg(haddr, val);
+     ATOMIC_MMU_CLEANUP;
+
+     return ret;
+@@ -260,8 +259,7 @@
+     ATOMIC_MMU_DECLS;
+     DATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;
+     ABI_TYPE ret;
+-    ret = *haddr;
+-    *haddr = BSWAP(val);
++    ret = atomic_xchg(haddr, BSWAP(val));
+     ATOMIC_MMU_CLEANUP;
+     return BSWAP(ret);
+ }
+diff --git a/qemu/accel/tcg/cputlb.c b/qemu/accel/tcg/cputlb.c
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -1394,8 +1394,36 @@
+     return (void *)((uintptr_t)addr + entry->addend);
+ }
+
+-/* Probe for a read-modify-write atomic operation.  Do not allow unaligned
+- * operations, or io operations to proceed.  Return the host address.  */
++/* VMIA installs RAM lazily. Like an ordinary store, an atomic write must
++ * notify the client of an unmapped page before accessing its host backing. */
++static void atomic_map_unmapped(CPUState *cpu, hwaddr addr, unsigned size,
++                                uintptr_t retaddr)
++{
++    struct uc_struct *uc = cpu->uc;
++    struct hook *hook;
++    bool handled = false;
++    HOOK_FOREACH_VAR_DECLARE;
++
++    HOOK_FOREACH(uc, hook, UC_HOOK_MEM_WRITE_UNMAPPED) {
++        if (hook->to_delete || !HOOK_BOUND_CHECK(hook, addr)) {
++            continue;
++        }
++        JIT_CALLBACK_GUARD_VAR(handled,
++            ((uc_cb_eventmem_t)hook->callback)(uc, UC_MEM_WRITE_UNMAPPED,
++                                             addr, size, 0, hook->user_data));
++        if (handled || uc->stop_request) {
++            break;
++        }
++    }
++    if (!handled) {
++        uc->invalid_addr = addr;
++        uc->invalid_error = UC_ERR_WRITE_UNMAPPED;
++        cpu_loop_exit_restore(cpu, retaddr);
++    }
++}
++
++/* Probe RAM for an atomic read-modify-write, returning its host address.
++ * VMIA's x86-64 host can do unaligned atomics on contiguous RAM directly. */
+ static void *atomic_mmu_lookup(CPUArchState *env, target_ulong addr,
+                                TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+@@ -1421,14 +1449,11 @@
+                              mmu_idx, retaddr);
+     }
+
+-    /* Enforce qemu required alignment.  */
++#if !defined(__x86_64__)
+     if (unlikely(addr & ((1 << s_bits) - 1))) {
+-        /* We get here if guest alignment was not requested,
+-           or was not enforced by cpu_unaligned_access above.
+-           We might widen the access and emulate, but for now
+-           mark an exception and exit the cpu loop.  */
+         goto stop_the_world;
+     }
++#endif
+
+     /* Check TLB entry and enforce page permissions.  */
+     if (!tlb_hit(env->uc, tlb_addr, addr)) {
+@@ -1441,11 +1466,20 @@
+         tlb_addr = tlb_addr_write(tlbe) & ~TLB_INVALID_MASK;
+     }
+
+-    /* Notice an IO access or a needs-MMU-lookup access */
+     if (unlikely(tlb_addr & TLB_MMIO)) {
+-        /* There's really nothing that can be done to
+-           support this apart from stop-the-world.  */
+-        goto stop_the_world;
++        struct uc_struct *uc = env->uc;
++        hwaddr paddr = tlbe->paddr | (addr & ~TARGET_PAGE_MASK);
++        if (uc->memory_mapping(uc, paddr)) {
++            goto stop_the_world;
++        }
++        atomic_map_unmapped(env_cpu(env), paddr, 1 << s_bits, retaddr);
++        tlb_fill(env_cpu(env), addr, 1 << s_bits, MMU_DATA_STORE, mmu_idx, retaddr);
++        index = tlb_index(env, mmu_idx, addr);
++        tlbe = tlb_entry(env, mmu_idx, addr);
++        tlb_addr = tlb_addr_write(tlbe) & ~TLB_INVALID_MASK;
++        if (tlb_addr & TLB_MMIO) {
++            goto stop_the_world;
++        }
+     }
+
+     /* Let the guest notice RMW on a write-only page.  */
+@@ -1465,6 +1499,17 @@
+                        &env_tlb(env)->d[mmu_idx].iotlb[index], retaddr, tlbe);
+     }
+
++#if defined(__x86_64__)
++    target_ulong last = addr + (1 << s_bits) - 1;
++    if (unlikely((addr ^ last) & TARGET_PAGE_MASK)) {
++        target_ulong next_page = last & TARGET_PAGE_MASK;
++        void *next_host = atomic_mmu_lookup(env, next_page, oi, retaddr + GETPC_ADJ);
++        if (unlikely((uintptr_t)next_host != (uintptr_t)hostaddr + (next_page - addr))) {
++            goto stop_the_world;
++        }
++    }
++#endif
++
+     return hostaddr;
+
+  stop_the_world:
+diff --git a/qemu/accel/tcg/cpu-exec.c b/qemu/accel/tcg/cpu-exec.c
+--- a/qemu/accel/tcg/cpu-exec.c
++++ b/qemu/accel/tcg/cpu-exec.c
+@@ -261,8 +261,12 @@
+         mmap_lock();
+         tb = tb_gen_code(cpu, pc, cs_base, flags, cf_mask);
+         mmap_unlock();
+-        /* We add the TB in the virtual pc hash table for the fast lookup */
+-        cpu->tb_jmp_cache[tb_jmp_cache_hash_func(cpu->uc, pc)] = tb;
++        /* A lazy first fetch can translate before the TB has a physical page.
++         * Code invalidation cannot find an unregistered TB in the page list.
++         */
++        if (!(tb_cflags(tb) & CF_NOCACHE)) {
++            cpu->tb_jmp_cache[tb_jmp_cache_hash_func(cpu->uc, pc)] = tb;
++        }
+
+         if (uc->last_tb) {
+             UC_TB_COPY(&cur_tb, tb);
+@@ -287,7 +291,7 @@
+         last_tb = NULL;
+     }
+     /* See if we can patch the calling TB. */
+-    if (last_tb) {
++    if (last_tb && !((tb_cflags(last_tb) | tb_cflags(tb)) & CF_NOCACHE)) {
+         tb_exec_unlock(cpu->uc);
+         tb_add_jump(last_tb, tb_exit, tb);
+         tb_exec_lock(cpu->uc);
+@@ -374,6 +378,9 @@
+         *ret = cpu->exception_index;
+         if (*ret == EXCP_DEBUG) {
+             cpu_handle_debug_exception(cpu);
++        } else if (*ret == EXCP_ATOMIC) {
++            /* This build has no stop-the-world fallback. Do not retry forever. */
++            uc->invalid_error = UC_ERR_EXCEPTION;
+         }
+         cpu->exception_index = -1;
+         return true;
+diff --git a/qemu/configure b/qemu/configure
+--- a/qemu/configure
++++ b/qemu/configure
+@@ -1872,11 +1872,11 @@
+ {
+   uint64_t x = 0, y = 0;
+ #ifdef __ATOMIC_RELAXED
+-  y = __atomic_load_8(&x, 0);
+-  __atomic_store_8(&x, y, 0);
+-  __atomic_compare_exchange_8(&x, &y, x, 0, 0, 0);
+-  __atomic_exchange_8(&x, y, 0);
+-  __atomic_fetch_add_8(&x, y, 0);
++  y = __atomic_load_n(&x, __ATOMIC_RELAXED);
++  __atomic_store_n(&x, y, __ATOMIC_RELAXED);
++  __atomic_compare_exchange_n(&x, &y, x, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
++  __atomic_exchange_n(&x, y, __ATOMIC_RELAXED);
++  __atomic_fetch_add(&x, y, __ATOMIC_RELAXED);
+ #else
+   typedef char is_host64[sizeof(void *) >= sizeof(uint64_t) ? 1 : -1];
+   __sync_lock_test_and_set(&x, y);
+diff --git a/qemu/target/i386/unicorn.c b/qemu/target/i386/unicorn.c
+--- a/qemu/target/i386/unicorn.c
++++ b/qemu/target/i386/unicorn.c
+@@ -8,6 +8,13 @@
+ #include "unicorn_common.h"
+ #include <unicorn/x86.h> /* needed for uc_x86_mmr */
+ #include "unicorn.h"
++
++#if !defined(__x86_64__) || !defined(CONFIG_ATOMIC64)
++#error VMIA shared x86 requires 64-bit host atomics
++#endif
++
++/* Identifies the x86 library with shared atomics and coherent lazy translations. */
++const unsigned uc_vmia_shared_x86_v2 = 2;
+
+ #define FPST(n) (env->fpregs[(env->fpstt + (n)) & 7].d)
+
+diff --git a/qemu/accel/tcg/translate-all.c b/qemu/accel/tcg/translate-all.c
+--- a/qemu/accel/tcg/translate-all.c
++++ b/qemu/accel/tcg/translate-all.c
+@@ -1026,7 +1026,17 @@
+ #ifdef USE_MAP_JIT
+     flags |= MAP_JIT;
+ #endif
++#if defined(__APPLE__) && defined(__x86_64__)
++    /* Keep this host-only JIT reservation outside VMIA's 32-bit guest RAM. */
++    const uintptr_t guest_address_limit = UINT64_C(1) << 32;
++    buf = mmap((void *)guest_address_limit, size, prot, flags, -1, 0);
++    if (buf != MAP_FAILED && (uintptr_t)buf < guest_address_limit) {
++        munmap(buf, size);
++        return NULL;
++    }
++#else
+     buf = mmap(NULL, size, prot, flags, -1, 0);
++#endif
+     if (buf == MAP_FAILED) {
+         return NULL;
+     }
+@@ -1187,6 +1197,8 @@
+             tb = tb_gen_code(cpu, pc, cs_base, flags, cflags);
+             mmap_unlock();
+             /* We add the TB in the virtual pc hash table for the fast lookup */
+-            cpu->tb_jmp_cache[hash] = tb;
++            if (!(tb_cflags(tb) & CF_NOCACHE)) {
++                cpu->tb_jmp_cache[hash] = tb;
++            }
+         }
+     }

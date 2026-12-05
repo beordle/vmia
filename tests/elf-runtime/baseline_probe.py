@@ -22,10 +22,15 @@ from suite import check_x86_static, clean_environment, clean_instances, expect, 
 
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
-WINE_CHECKS = {'wine.cmd': 'cmd', 'wine.eventlog': 'eventlog', 'wine.defaultinstall': 'install'}
+WINE_CHECKS = {'wine.cmd': 'cmd', 'wine.eventlog': 'eventlog', 'wine.defaultinstall': 'install',
+               'wine.wow64': 'wow64', 'wine.wow64-gui': 'wow64-gui', 'wine.wow64-unicode': 'wow64-unicode'}
 DIRECTORY_COOKIES = 'fs.directory-cookies'
 PIPE_WAKE = 'fd.pipe-wake'
 PIPE_SIGNAL = 'fd.pipe-signal'
+MMAP_NOREPLACE = 'memory.mmap-noreplace'
+X86_COMPAT_ATOMICS = 'thread.x86-compat-atomics'
+X86_COMPAT_MUTABLE_CODE = 'rewrite.x86-compat-mutable-code'
+PROC_THREAD_TIMES = 'proc.thread-times'
 TARGETS = {
     'linux-native-x86_64': ('Linux', 'x86_64', 'x86_64'),
     'linux-native-aarch64': ('Linux', 'aarch64', 'aarch64'),
@@ -76,6 +81,12 @@ DIRECTORY = Case(FIXTURES / 'directory_cookies.c', freestanding=False,
                  stdout=b'getdents64 cookies, shared position and rewind OK\n')
 PIPE_INTERRUPTION = Case(FIXTURES / 'pipe_signal.c', freestanding=False,
                          stdout=b'pipe read signals respect EINTR and SA_RESTART\n')
+CLOCK_SLEEP = Case(FIXTURES / 'clock_sleep.c', freestanding=False,
+                   stdout=b'clock sleeps respect durations, deadlines and signals\n')
+COMPAT_ATOMICS = Case(FIXTURES / 'rosetta_compat_atomic_x86_64.S')
+COMPAT_MUTABLE_CODE = Case(FIXTURES / 'rosetta_compat_mutable_code_x86_64.S')
+LIVE_THREAD_TIMES = Case(FIXTURES / 'proc_thread_times.c', freestanding=False,
+                         stdout=b'live thread CPU time advanced in /proc\n')
 SERIAL = {
     'devices.serial-pty': Case(FIXTURES / 'serial_port.c', freestanding=False,
                                stdout=b'host serial PTY round trip and hangup OK\n'),
@@ -91,6 +102,7 @@ def cases_for(architecture):
     if architecture == 'x86_64':
         cases.update({
             'memory.red-zone-x86-64': Case(FIXTURES / 'red_zone_x86_64.S'),
+            MMAP_NOREPLACE: Case(FIXTURES / 'mmap_noreplace_x86_64.S'),
             'rewrite.generated-code': Case(FIXTURES / 'generated_code_x86_64.S'),
             'signal.cross-process-thread': Case(FIXTURES / 'thread_signals_x86_64.c',
                                                stdout=b'real-time signals reached local and peer guest threads\n'),
@@ -113,6 +125,11 @@ def build_fixtures(directory, architecture, zig):
     cases = {case.source: case for case in (*cases_for(architecture).values(), *SERIAL.values())}
     cases[DIRECTORY.source] = DIRECTORY
     cases[PIPE_INTERRUPTION.source] = PIPE_INTERRUPTION
+    cases[CLOCK_SLEEP.source] = CLOCK_SLEEP
+    cases[LIVE_THREAD_TIMES.source] = LIVE_THREAD_TIMES
+    if architecture == 'x86_64':
+        cases[COMPAT_ATOMICS.source] = COMPAT_ATOMICS
+        cases[COMPAT_MUTABLE_CODE.source] = COMPAT_MUTABLE_CODE
     for source, case in cases.items():
         output = elf_path(directory, architecture, case)
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -140,6 +157,8 @@ def command_for(args, binary, case):
         return [binary]
     if platform == 'linux-worker-x86_64':
         return [args.worker, binary]
+    if platform == 'macos-rosetta' and case is LIVE_THREAD_TIMES:
+        return [args.worker, 'run', '--rootfs', binary.parent, '/' + binary.name]
     worker = (CrossOver(args.crossover_wine, args.crossover_bottle, args.worker)
               if platform == 'windows-crossover' else args.worker)
     flags = ['--network'] if platform.startswith('windows-') and case.network else []
@@ -227,6 +246,12 @@ def run_probes(args):
 
     starting_revision = clean_revision()
     cases = cases_for(architecture)
+    if args.platform in ('linux-native-x86_64', 'macos-rosetta'):
+        cases[X86_COMPAT_ATOMICS] = COMPAT_ATOMICS
+        cases[X86_COMPAT_MUTABLE_CODE] = COMPAT_MUTABLE_CODE
+    if args.platform in (*NATIVE, 'macos-rosetta'):
+        cases[PROC_THREAD_TIMES] = LIVE_THREAD_TIMES
+        cases['clock.sleep'] = CLOCK_SLEEP
     if args.platform in (*NATIVE, 'linux-worker-x86_64', 'macos-arm64', 'macos-rosetta'):
         cases[DIRECTORY_COOKIES] = DIRECTORY
         cases[PIPE_SIGNAL] = PIPE_INTERRUPTION
@@ -258,8 +283,8 @@ def run_probes(args):
 
     isolated = args.platform in ('windows-x64', 'windows-arm64')
     # The Rosetta worker has its own, smaller syscall surface. Report the unprobed cases as unknown.
-    selected = ('loader.static-pie', 'loader.vdso', 'memory.red-zone-x86-64', 'rewrite.generated-code',
-                'signal.cross-process-thread', DIRECTORY_COOKIES, PIPE_WAKE, PIPE_SIGNAL) \
+    selected = ('loader.static-pie', 'loader.vdso', 'clock.sleep', 'memory.red-zone-x86-64', MMAP_NOREPLACE, 'rewrite.generated-code',
+                'signal.cross-process-thread', DIRECTORY_COOKIES, PIPE_WAKE, PIPE_SIGNAL, PROC_THREAD_TIMES) \
         if args.platform == 'macos-rosetta' else tuple(cases)
     if isolated:
         selected += ('isolation.host-boundary',)
@@ -268,6 +293,8 @@ def run_probes(args):
             raise ValueError('--wine-rootfs requires --platform macos-rosetta and --vmia')
         selected += ('wine.cmd', 'wine.eventlog')
     selected = tuple(dict.fromkeys(args.case or selected))
+    if 'wine.wow64-unicode' in selected and not args.wine_locale:
+        raise ValueError('wine.wow64-unicode requires --wine-locale with glibc C.utf8 data')
     available = set(cases)
     if isolated:
         available.add('isolation.host-boundary')
@@ -289,9 +316,13 @@ def run_probes(args):
                     check_windows_isolation(args.worker, temporary)
             elif name in WINE_CHECKS:
                 check = WINE_CHECKS[name]
-                result = run([sys.executable, FIXTURES.parent / 'macos_x64_wine.py', args.worker,
-                              args.wine_rootfs, '--vmia', args.vmia, '--check', check],
-                             timeout=cold_start_timeout(check) + 35)
+                command = [sys.executable, FIXTURES.parent / 'macos_x64_wine.py', args.worker,
+                           args.wine_rootfs, '--vmia', args.vmia, '--check', check]
+                if check in ('wow64', 'wow64-gui', 'wow64-unicode') and args.wine_home:
+                    command += ['--wine-home', args.wine_home]
+                if check == 'wow64-unicode':
+                    command += ['--wine-locale', args.wine_locale]
+                result = run(command, timeout=cold_start_timeout(check) + 35)
                 expect(result, 0)
                 row['detail'] = result.stdout.decode(errors='replace').strip()
             else:
@@ -388,6 +419,8 @@ def main():
     probe.add_argument('--out', type=Path, required=True)
     probe.add_argument('--markdown', type=Path)
     probe.add_argument('--worker', type=lambda p: Path(p).resolve())
+    probe.add_argument('--wine-home', type=Path, help='prepared Wine home for the WoW64 probe')
+    probe.add_argument('--wine-locale', type=Path, help='glibc locale directory containing C.utf8')
     probe.add_argument('--wine-rootfs', type=lambda p: Path(p).resolve(), help='clean Rosetta Alpine image with Wine')
     probe.add_argument('--vmia', type=lambda p: Path(p).resolve(), help='native macOS CLI for the Wine probe')
     probe.add_argument('--crossover-wine', type=lambda p: Path(p).resolve())

@@ -163,6 +163,13 @@ let args = CommandLine.arguments
 guard args.count >= 2 else { fail("Missing desktop action") }
 let action = args[1]
 if action == "screens" { print(displays().count); exit(0) }
+if action == "ready" {
+    guard !displays().isEmpty, let foreground = NSWorkspace.shared.frontmostApplication,
+          foreground.bundleIdentifier != "com.apple.loginwindow" else {
+        fail("The Wine mouse test requires an unlocked macOS desktop")
+    }
+    exit(0)
+}
 guard args.count >= 4, let pid = pid_t(args[2]) else { fail("Expected a PID and window prefix") }
 let prefix = args[3]
 var guest = lookup(pid, prefix)
@@ -173,13 +180,18 @@ if action == "inspect" {
 }
 guard AXIsProcessTrusted() && CGPreflightPostEventAccess() else { fail("Accessibility and event-posting access required") }
 
-let original = pointer()
+var original = pointer()
 let finderActions = ["export", "return", "finder-copy"]
 let needsMouse = !["paste", "close", "cancel-save", "save", "minimize-restore"].contains(action)
 if needsMouse {
-    pause(0.55)
-    guard near(original, pointer()), !CGEventSource.buttonState(.combinedSessionState, button: .left)
-    else { fail("Pointer in use") }
+    let deadline = Date().addingTimeInterval(15)
+    while true {
+        original = pointer()
+        pause(0.55)
+        if near(original, pointer()), !CGEventSource.buttonState(.combinedSessionState, button: .left),
+           !CGEventSource.buttonState(.combinedSessionState, button: .right) { break }
+        if Date() >= deadline { fail("Pointer in use") }
+    }
 }
 var restoreFrom: CGPoint?
 defer {
@@ -292,10 +304,20 @@ if finderActions.contains(action) {
         guard lookup(pid, prefix).rect == guest.rect else { fail("Double-clicking the WineMine title changed its frame") }
         restoreFrom = title
         print("WineMine stayed fixed on disabled maximize and caption double-click")
-    case "minimize-restore":
+    case "minimize-restore", "wine-caption-minimize-restore":
         guard let window = guest.accessibilityWindow else { fail("\(guest.title) window is not accessible") }
         let previousDockItems = dockMinimizedWindows(guest.title)
-        key(46, .maskCommand) // Cmd+M
+        let trigger: String
+        if action == "wine-caption-minimize-restore" {
+            let minimize = CGPoint(x: guest.rect.maxX - 47, y: guest.rect.minY + 15)
+            checkHit(minimize, in: guest)
+            click(minimize)
+            restoreFrom = minimize
+            trigger = "the Wine caption button"
+        } else {
+            key(46, .maskCommand)
+            trigger = "Cmd+M"
+        }
         let minimizeDeadline = Date().addingTimeInterval(3)
         var dockItems = [AXUIElement]()
         repeat {
@@ -307,7 +329,7 @@ if finderActions.contains(action) {
         } while Date() < minimizeDeadline
         guard !windows().contains(where: { $0.id == guest.id }),
               ax(window, kAXMinimizedAttribute) as? Bool == true
-        else { fail("Cmd+M did not minimize \(guest.title)") }
+        else { fail("Could not minimize \(guest.title) with \(trigger)") }
         // The Dock item appears before the minimize animation allows it to be reopened.
         pause(0.65)
         guard dockItems.count == 1,
@@ -315,14 +337,18 @@ if finderActions.contains(action) {
         else { fail("Could not press \(guest.title)'s minimized window in the Dock") }
         let restoreDeadline = Date().addingTimeInterval(3)
         var restoredFrame: CGRect?
+        var focused = false
         repeat {
             restoredFrame = windows().first(where: { $0.id == guest.id })?.rect
-            if restoredFrame == guest.rect { break }
+            focused = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid &&
+                (ax(guest.app, kAXFocusedWindowAttribute).map { CFEqual($0, window) } ?? false)
+            if restoredFrame == guest.rect && focused { break }
             pause(0.05)
         } while Date() < restoreDeadline
         guard restoredFrame == guest.rect
         else { fail("\(guest.title) did not restore \(guest.rect), last frame \(String(describing: restoredFrame))") }
-        print("\(guest.title) minimized with Cmd+M and restored from the Dock at \(Int(guest.rect.width))×\(Int(guest.rect.height))")
+        guard focused else { fail("\(guest.title) did not regain focus after Dock restore") }
+        print("\(guest.title) minimized with \(trigger) and regained focus from the Dock at \(Int(guest.rect.width))×\(Int(guest.rect.height))")
     case "wine-difficulty":
         guard args.count == 6, let row = Double(args[4]), (0...1).contains(row),
               let width = Int(args[5]), [160, 272, 496].contains(width)

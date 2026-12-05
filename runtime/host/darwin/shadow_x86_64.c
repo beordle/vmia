@@ -1,5 +1,6 @@
 #include "shadow_x86_64.h"
 #include "guest_services.h"
+#include "memory_x86_64.h"
 
 #include <cpuid.h>
 #include <errno.h>
@@ -24,6 +25,10 @@
 #include "core/task/task.h"
 #include "engine/shadow/x86_64_internal.h"
 
+#ifdef VMIA_X86_COMPAT_UNICORN
+void darwin_x86_run_compat(X86ThreadState *state);
+#endif
+
 typedef struct {
     unsigned char *execution;
     unsigned char *writable;
@@ -35,6 +40,7 @@ static pthread_key_t state_key;
 static X86ThreadState state;
 static _Thread_local uint16_t fault_trap;
 static _Thread_local uint32_t fault_error;
+static _Thread_local uint64_t private_retry_address, private_retry_pc;
 static sigjmp_buf xsave_probe_return;
 static GuestHostCpu darwin_cpu;
 
@@ -159,8 +165,7 @@ static void clear_tables(void *address, size_t size) {
 }
 
 static int protect_page(uint64_t page, int writable) {
-    return mprotect((void *)(uintptr_t)page, guest_abi_x86_64.page_size,
-                    PROT_READ | (writable ? PROT_WRITE : 0));
+    return darwin_x86_watch_protect(page, guest_abi_x86_64.page_size, writable);
 }
 
 static _Noreturn void fault(uint64_t rip, X86ShadowFault kind) {
@@ -280,8 +285,27 @@ static void on_fault(int signal_number, siginfo_t *info, void *context) {
     _STRUCT_X86_THREAD_STATE64 *ts = &uc->uc_mcontext->__ss;
     X86ThreadState *current = pthread_getspecific(state_key);
     if (!current) goto fatal;
-    if (signal_number == SIGSEGV && info->si_code == SEGV_ACCERR && x86_shadow_write_fault((uintptr_t)info->si_addr))
-        return;
+    int write_bus = signal_number == SIGBUS && uc->uc_mcontext->__es.__trapno == 14 &&
+                    (uc->uc_mcontext->__es.__err & 2);
+    if ((signal_number == SIGSEGV && info->si_code == SEGV_ACCERR) || write_bus) {
+        uint64_t address = (uintptr_t)info->si_addr;
+        int watched = x86_shadow_write_fault(address);
+        DarwinPrivateFault fault = darwin_x86_private_write_fault(kernel_current, address);
+        if (fault == DARWIN_PRIVATE_COPIED) {
+            private_retry_pc = 0;
+            return;
+        }
+        // A stale write fault may arrive after another thread copied the page. Retry once;
+        // a real backing-file fault, such as touching past EOF, still reaches the guest.
+        if (fault == DARWIN_PRIVATE_ALREADY_WRITABLE &&
+            (address != private_retry_address || ts->__rip != private_retry_pc)) {
+            private_retry_address = address;
+            private_retry_pc = ts->__rip;
+            return;
+        }
+        if (watched) return;
+    }
+    private_retry_pc = 0;
     GuestContext regs = {.r8 = ts->__r8, .r9 = ts->__r9, .r10 = ts->__r10, .r11 = ts->__r11,
         .r12 = ts->__r12, .r13 = ts->__r13, .r14 = ts->__r14, .r15 = ts->__r15,
         .rdi = ts->__rdi, .rsi = ts->__rsi, .rbp = ts->__rbp, .rbx = ts->__rbx, .rdx = ts->__rdx,
@@ -344,6 +368,9 @@ const char *darwin_x86_shadow_init(const GuestMemory *memory, const X86InsnPolic
         .protect_page = protect_page,
         .fault = fault,
         .unsupported_compat_mode = unsupported_compat_mode,
+#ifdef VMIA_X86_COMPAT_UNICORN
+        .run_compat = darwin_x86_run_compat,
+#endif
         .safe_point = darwin_x86_deliver_signal,
         .lock_memory = darwin_x86_lock_memory,
         .unlock_memory = darwin_x86_unlock_memory,

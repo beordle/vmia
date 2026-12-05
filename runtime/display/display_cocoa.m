@@ -654,9 +654,16 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
     zoom.enabled = [self canZoom];
 }
 
+- (void)windowWillMiniaturize:(NSNotification *)n {
+    (void)n;
+    if (_display && _display->cb.on_minimized)
+        _display->cb.on_minimized(_display->cb.ctx, _winId, 1);
+}
+
 - (void)windowDidDeminiaturize:(NSNotification *)n {
     (void)n;
-    [self notifySizeChange:NO];
+    if (_display && _display->cb.on_minimized)
+        _display->cb.on_minimized(_display->cb.ctx, _winId, 0);
 }
 
 - (BOOL)windowShouldClose:(NSWindow *)sender {
@@ -808,6 +815,12 @@ static void hal_win_set_position(void *ctx, uint32_t win_id, int32_t x, int32_t 
         @autoreleasepool {
             VmiaWindowController *ctrl = d->windows[@(win_id)];
             if (ctrl) {
+                NSWindow *parent = ctrl->_window.parentWindow;
+                if (parent) {
+                    NSRect content = [parent contentRectForFrameRect:parent.frame];
+                    [ctrl->_window setFrameTopLeftPoint:NSMakePoint(NSMinX(content) + x, NSMaxY(content) - y)];
+                    return;
+                }
                 NSScreen *scr = [NSScreen mainScreen];
                 CGFloat sh = scr ? scr.frame.size.height : 900.0;
                 [ctrl->_window setFrameTopLeftPoint:NSMakePoint(x, sh - y)];

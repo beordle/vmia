@@ -132,6 +132,8 @@ typedef struct {
     void (*fault)(uint64_t guest_rip, X86ShadowFault fault);
     // Optional fatal diagnostic when a guest attempts to enter 32-bit compatibility mode.
     void (*unsupported_compat_mode)(uint64_t guest_rip);
+    // Run a bounded slice of guest compatibility-mode code on the dispatch stack.
+    void (*run_compat)(X86ThreadState *state);
     // A safe point (signal NULL) or a synchronous signal of the guest instruction at
     // state->saved_rip, on the thread's dispatch stack with every guest register in `state`: the
     // host delivers its signals there, changing the state, or ends the thread and does not

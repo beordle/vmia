@@ -589,3 +589,60 @@ cc -O2 -nostdlib -static -no-pie -Wl,-z,max-page-size=16384 \
 - **macOS ARM64**在普通签名的 App Sandbox 进程里运行，环境保持生产配置，无 `Hypervisor.framework`。单独测试寄存器、16 KiB 宿主页和 raw syscall 隔离。
 - **Windows x86-64**采用相同 Linux 语义用例，换成 x86-64 产物。Windows 后端接入后，在关闭硬件虚拟化的机器上验证 AppContainer 拒绝未经授权的宿主访问。
 - **性能**独立采样并保存原始数据。启动和 `dlopen` 耗时、计算、访存、系统调用、密集 `x18` 的改写开销分开测。先校验结果，然后比较多轮中位数。功能套件不按性能波动判失败。
+
+## Rosetta 的 Wine WoW64 回归
+
+`memory.mmap-noreplace` 验证匿名固定地址映射冲突返回 `EEXIST` 并保留原数据，
+参数错误仍返回 `EINVAL`，空出的地址可以重新映射。Linux x86-64 和 macOS Rosetta
+使用同一份用例。
+
+在干净的 Alpine x64 镜像上用 `runtime/tools/wine_alpine_x64.sh ROOTFS CACHE --wow64`
+安装 Wine 11.8 的 WoW64 包。该包包含 i386 Windows DLL 和 x86-64 Unix 组件。
+
+WoW64 worker 使用应用了 `runtime/host/darwin/unicorn-2.1.4-shared-x86.patch` 的
+Unicorn 2.1.4。补丁让多个 32 位引擎和 64 位 Rosetta worker 对同一份 guest 内存
+执行原子操作，并把宿主的 JIT 缓冲区放到 4 GiB 以上。首次取指时才建立映射的代码块
+需要等到能按页失效后才进入译码缓存，`rewrite.x86-compat-mutable-code` 覆盖 64 位代码修改后
+32 位执行结果的验证。64 位 ELF 继续由 VMIA 的 Rosetta worker 执行。
+
+以仓库根目录为当前目录，将 `uc_source` 指向干净的 Unicorn 2.1.4 源码。
+
+```sh
+uc_source=/path/to/unicorn-2.1.4
+uc_build="$PWD/work/unicorn-x86_64"
+mkdir -p "$uc_build"
+git -C "$uc_source" apply "$PWD/runtime/host/darwin/unicorn-2.1.4-shared-x86.patch"
+cat > "$uc_build/clang-x86_64" <<'EOF'
+#!/bin/sh
+exec xcrun clang -arch x86_64 "$@"
+EOF
+chmod +x "$uc_build/clang-x86_64"
+ARCHFLAGS='-arch x86_64' cmake -S "$uc_source" -B "$uc_build" \
+  -DUNICORN_ARCH=x86 -DUNICORN_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER="$uc_build/clang-x86_64" -DCMAKE_INSTALL_PREFIX="$uc_build/install"
+cmake --build "$uc_build"
+cmake --install "$uc_build"
+VMIA_X86_COMPAT_UNICORN="$uc_build/install" sh runtime/build_rosetta_macos.sh work/elfrun-wow64
+python3 tests/elf-runtime/macos_x64_wine.py work/elfrun-wow64 /path/to/alpine-x64-wow64 \
+  --vmia ./vmia --check wow64 --gui
+```
+
+用例用 Zig 构建 i386 PE32，检查 PE 头、程序退出码和 Win32 `WriteFile` 的 stdout 输出。
+加入 `--wine-home PATH` 可从完成 64 位和 32 位初始化的 Wine 前缀副本运行。
+`--check wow64-gui` 验证 PE32 能激活 Wine 提供的 Multi Language Support COM 类，
+再通过标准 Wayland 设置窗口标题、应答窗口配置并提交一帧。
+`baseline_probe.py` 可用 `--case wine.wow64` 和 `--case wine.wow64-gui` 单独收集这些用例。
+
+`rosetta_smoke.sh` 在启用 WoW64 时验证两个 i386 线程，以及 i386 和 x86-64 混跑时的
+原子递增与交换。用例也覆盖首次由原子指令访问的页、非对齐跨页操作和
+`LOCK CMPXCHG8B`。原生 Linux x86-64 使用同一份 ELF 作为语义对照。使用
+`baseline_probe.py run --case thread.x86-compat-atomics` 可单独收集结果。
+
+`proc.thread-times` 在 Linux 原生与 macOS Rosetta 路径读取同进程工作线程的
+`/proc/<pid>/task/<tid>/stat`，验证 CPU 时间随运行递增，并在线程回收后返回
+`ENOENT`。Wine 用这条路径实现 `GetThreadTimes`。
+
+`--check wow64-unicode --wine-locale PATH` 通过 PE32 的 `CreateFileW` 创建含中文的
+文件名。把配套 glibc 的 `C.utf8` 数据放在 `PATH/C.utf8`，测试从临时 Wine home
+提供 `LOCPATH` 并设置 `LC_ALL=C.UTF-8`。用 `baseline_probe.py run --case wine.wow64-unicode`
+收集该结果时，传入相同的 `--wine-locale`。

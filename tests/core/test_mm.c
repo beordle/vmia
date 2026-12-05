@@ -105,6 +105,13 @@ static void system_calls(void) {
     CHECK_EQ(mm_map(&space, fixed, NULL), LOW);
     fixed[0] = LOW - PAGE;
     CHECK_EQ(mm_map(&space, fixed, NULL), -LINUX_ENOMEM);
+    memory.stack = (GuestRegion){.start = {LOW + 16 * PAGE}, .size = 4 * PAGE, .permissions = RW};
+    fixed[0] = LOW + 15 * PAGE;
+    fixed[1] = 2 * PAGE;
+    CHECK_EQ(mm_map(&space, fixed, NULL), -LINUX_EEXIST);
+    fixed[3] &= ~(uint64_t)NOREPLACE;
+    CHECK_EQ(mm_map(&space, fixed, NULL), -LINUX_ENOMEM);
+    memory.stack = (GuestRegion){0};
 
     // mremap needs one mapping: three regions after an mprotect, one again after it is undone.
     uint64_t block = HIGH - 4 * PAGE;

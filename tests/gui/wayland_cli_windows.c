@@ -5,6 +5,7 @@
 typedef struct {
     int creates, presents, resizes, sizing_updates, resize_gestures;
     int maximize_requests, maximize_requested, minimize_requests;
+    int destroys, moves;
     int32_t width, height;
     const void *pixels;
     HostPopupPlacement popup;
@@ -51,6 +52,18 @@ static void minimize_window(void *ctx, uint32_t id) {
     TestDisplay *display = ctx;
     assert(id == 1);
     display->minimize_requests++;
+}
+
+static void destroy_window(void *ctx, uint32_t id) {
+    TestDisplay *display = ctx;
+    assert(id > 1);
+    display->destroys++;
+}
+
+static void move_child_window(void *ctx, uint32_t id, int32_t x, int32_t y) {
+    TestDisplay *display = ctx;
+    assert(id > 1 && x == 9 && y == 51);
+    display->moves++;
 }
 
 static void begin_resize(void *ctx, uint32_t id, uint32_t edges) {
@@ -181,6 +194,34 @@ static void check_popups(WlClient *client, TestDisplay *display) {
     assert(!memcmp(client->out_buf, configure, sizeof(configure)));
     attach_and_commit(client, 10);
     assert(display->popup.x == 5 && display->popup.y == 47);
+    obj_find(client, popup.obj_id)->data = NULL;
+    obj_find(client, menu.obj_id)->data = NULL;
+}
+
+static void check_subsurface(WlClient *client, TestDisplay *display) {
+    WlSurface child = {.obj_id = 18, .vp_source = {0, 0, 137 * 256, 178 * 256}};
+    obj_add(client, 17, OBJ_SUBCOMPOSITOR, 1, NULL);
+    obj_add(client, child.obj_id, OBJ_SURFACE, 4, &child);
+    const uint32_t role[] = {19, 18, 2};
+    const int32_t position[] = {3, 48};
+    handle_request(client, 17, 1, (const uint8_t *)role, sizeof(role));
+    handle_request(client, 19, 5, NULL, 0);
+    handle_request(client, 19, 1, (const uint8_t *)position, sizeof(position));
+    assert(child.sub_x == 0 && child.sub_y == 0);
+    handle_request(client, 2, 6, NULL, 0);
+    attach_and_commit(client, child.obj_id);
+    assert(child.has_window && display->popup.x == 3 && display->popup.y == 48);
+    WlClient *focused_client = NULL;
+    assert(find_surface_by_win(client->comp, child.win_id, &focused_client) == &child && focused_client == client);
+
+    const int32_t moved[] = {9, 51};
+    handle_request(client, 19, 1, (const uint8_t *)moved, sizeof(moved));
+    assert(display->moves == 0);
+    handle_request(client, 2, 6, NULL, 0);
+    assert(display->moves == 1);
+    handle_request(client, 19, 0, NULL, 0);
+    assert(!child.has_window && display->destroys == 1);
+    obj_find(client, child.obj_id)->data = NULL;
 }
 
 int main(void) {
@@ -189,6 +230,7 @@ int main(void) {
     assert(client && storage);
     TestDisplay display = {.width = 160, .height = 233, .pixels = storage + 2 * 1024 + 4};
     WaylandCompositor comp = {.hal = {.ctx = &display, .win_create = create_window,
+        .win_destroy = destroy_window, .win_set_position = move_child_window,
         .win_present_argb = present, .win_set_content_size = resize_window,
         .win_set_policy = set_window_sizing, .win_begin_resize = begin_resize,
         .win_set_maximized = maximize_window, .win_minimize = minimize_window}};
@@ -232,21 +274,29 @@ int main(void) {
     client->fd = sockets[0];
     comp.clients[0] = client;
     client->out_len = 0;
-    const HostEvent restore = {.kind = EV_CONFIGURE, .win_id = 1, .w = 160, .h = 233};
-    dispatch_host_event(&comp, &restore);
-    assert(!app.maximized);
+    const HostEvent configure = {.kind = EV_CONFIGURE, .win_id = 1, .w = 160, .h = 233};
+    const HostEvent focus = {.kind = EV_FOCUS, .win_id = 1, .u1 = 1};
+    dispatch_host_event(&comp, &configure);
+    dispatch_host_event(&comp, &focus);
+    const int32_t thumbnail[] = {160, 31};
+    handle_request(client, 4, 2, (const uint8_t *)thumbnail, sizeof(thumbnail));
+    attach_and_commit(client, 2);
+    assert(app.minimized && !app.maximized && app.width == 160 && app.height == 233);
+    assert(!display.resizes && display.presents == 1);
+    client->out_len = 0;
+    handle_request(client, 4, 2, (const uint8_t *)destination, sizeof(destination));
     uint32_t reply[16];
-    const uint32_t restored[] = {3, 20u << 16, 160, 233, 0};
+    assert(recv(sockets[1], reply, sizeof(reply), MSG_DONTWAIT) < 0 && errno == EAGAIN);
+    const HostEvent restore = {.kind = EV_MINIMIZED, .win_id = 1};
+    dispatch_host_event(&comp, &restore);
+    const uint32_t restored[] = {3, 24u << 16, 160, 233, sizeof(uint32_t), 4};
     assert(recv(sockets[1], reply, sizeof(reply), MSG_DONTWAIT) == sizeof(restored) + 12);
     assert(!memcmp(reply, restored, sizeof(restored)));
-    const HostEvent focus = {.kind = EV_FOCUS, .win_id = 1, .u1 = 1};
-    dispatch_host_event(&comp, &focus);
-    const uint32_t activated[] = {3, 24u << 16, 0, 0, sizeof(uint32_t), 4};
-    assert(recv(sockets[1], reply, sizeof(reply), MSG_DONTWAIT) == sizeof(activated) + 12);
-    assert(!memcmp(reply, activated, sizeof(activated)));
+    assert(!app.minimized && app.activated);
 
     check_size_limits(client, &display);
     check_popups(client, &display);
+    check_subsurface(client, &display);
     const int32_t new_destination[] = {144, 200};
     handle_request(client, 4, 2, (const uint8_t *)new_destination, sizeof(new_destination));
     app.resizing = 1;
@@ -263,7 +313,7 @@ int main(void) {
     const uint32_t current_ack[] = {42};
     handle_request(client, 9, 4, (const uint8_t *)current_ack, sizeof(current_ack));
     attach_and_commit(client, 2);
-    assert(display.creates == 3 && display.presents == 6 && display.resizes == 1);
+    assert(display.creates == 4 && display.presents == 7 && display.resizes == 1);
 
     close(sockets[0]);
     close(sockets[1]);

@@ -204,14 +204,18 @@ typedef struct {
     int is_csd;
     int maximized;
     int activated;
+    int minimized;
     int minimize_on_map;
     int resizing;
     int is_subsurface;
+    int sub_desync;
     int is_cursor;
     int xdg_configured;
     uint32_t parent_surface_id;
     int32_t sub_x;
     int32_t sub_y;
+    int32_t sub_pending_x;
+    int32_t sub_pending_y;
     uint32_t xdg_surface_id;
     uint32_t xdg_toplevel_id;
     uint32_t resize_serial;
@@ -314,6 +318,7 @@ typedef enum {
     EV_IME_PREEDIT,
     EV_IME_COMMIT,
     EV_FOCUS,
+    EV_MINIMIZED,
     EV_CONFIGURE,
     EV_CLOSE,
     EV_CLIPBOARD_CHANGED,
@@ -500,6 +505,22 @@ static WlObject *obj_find(WlClient *c, uint32_t id) {
     return NULL;
 }
 
+static WlSurface *surface_find(WlClient *c, uint32_t id) {
+    WlObject *object = obj_find(c, id);
+    return object && object->kind == OBJ_SURFACE ? object->data : NULL;
+}
+
+static void surface_hide_window(WlClient *c, WlSurface *s) {
+    if (!s->has_window) return;
+    s->has_window = 0;
+    for (size_t i = 0; i < c->object_count; ++i) {
+        WlObject *object = &c->objects[i];
+        WlSurface *child = object->kind == OBJ_SURFACE ? object->data : NULL;
+        if (child && child->parent_surface_id == s->obj_id) surface_hide_window(c, child);
+    }
+    if (c->comp->hal.win_destroy) c->comp->hal.win_destroy(c->comp->hal.ctx, s->win_id);
+}
+
 static WlObject *obj_add(WlClient *c, uint32_t id, WlObjKind kind, uint32_t version, void *data) {
     if (!id) return NULL;
     WlObject *existing = obj_find(c, id);
@@ -534,8 +555,8 @@ static void obj_destroy_data(WlClient *c, WlObject *o) {
     } else if (o->kind == OBJ_SURFACE) {
         WlSurface *s = o->data;
         if (s) {
-            if (s->has_window && c->comp->hal.win_destroy)
-                c->comp->hal.win_destroy(c->comp->hal.ctx, s->win_id);
+            o->data = NULL;
+            surface_hide_window(c, s);
             if (c->pointer_focus_surface == s->obj_id) c->pointer_focus_surface = 0;
             if (c->keyboard_focus_surface == s->obj_id) c->keyboard_focus_surface = 0;
             for (size_t i = 0; i < c->object_count; ++i) {
@@ -854,7 +875,7 @@ static void surface_commit(WlClient *c, WlSurface *s) {
         return;
     }
     s->size_limits = s->pending_size_limits;
-    s->geometry = s->pending_geometry;
+    if (!s->minimized) s->geometry = s->pending_geometry;
     uint32_t ack = s->pending_ack;
     int stale_resize = ack && s->resize_serial && (int32_t)(ack - s->resize_serial) < 0;
     s->pending_ack = 0;
@@ -879,15 +900,21 @@ static void surface_commit(WlClient *c, WlSurface *s) {
         s->has_pending_buffer = 0;
         uint32_t buf_id = s->pending_buffer_id;
         s->pending_buffer_id = 0;
+        if (s->is_subsurface && !buf_id) surface_hide_window(c, s);
         WlObject *bo = buf_id ? obj_find(c, buf_id) : NULL;
         if (bo && bo->kind == OBJ_BUFFER && bo->data) {
             WlBuffer *buf = bo->data;
             WlShmPool *pool = buf->pool;
-            WlSurface *target = s->is_subsurface ? surface_root(c, s) : s;
+            int child_window = s->is_subsurface && s->sub_desync;
+            WlSurface *root = surface_root(c, s);
+            WlSurface *target = s->is_subsurface && !child_window ? root : s;
             HostPopupPlacement popup = {0};
-            if (target && target->is_popup) {
-                WlObject *po = obj_find(c, target->popup_parent_id);
-                WlSurface *parent = (po && po->kind == OBJ_SURFACE) ? po->data : NULL;
+            if (child_window) {
+                WlSurface *parent = surface_find(c, s->parent_surface_id);
+                if (parent && parent->has_window)
+                    popup = (HostPopupPlacement){parent->win_id, s->sub_x, s->sub_y};
+            } else if (target && target->is_popup) {
+                WlSurface *parent = surface_find(c, target->popup_parent_id);
                 if (parent && parent->has_window)
                     popup = (HostPopupPlacement){parent->win_id, target->popup_rect.x, target->popup_rect.y};
             }
@@ -899,8 +926,8 @@ static void surface_commit(WlClient *c, WlSurface *s) {
             int32_t scale = s->buffer_scale > 0 ? s->buffer_scale : 1;
             WlRect region;
             // A client may commit a cursor buffer before assigning its cursor role.
-            if (target && (target->xdg_toplevel_id || target->xdg_popup_id) &&
-                (!target->is_popup || popup.parent_id) &&
+            if (target && root && !root->minimized && (child_window || target->xdg_toplevel_id || target->xdg_popup_id) &&
+                (!(child_window || target->is_popup) || popup.parent_id) &&
                 !s->is_cursor && !target->is_cursor && pool && pool->mapped && pool->mapped != MAP_FAILED &&
                 buf->width > 0 && buf->height > 0 && buf->stride >= (int64_t)buf->width * 4 &&
                 buf->offset >= 0 && (size_t)buf->offset <= pool->size &&
@@ -944,7 +971,7 @@ static void surface_commit(WlClient *c, WlSurface *s) {
                     c->comp->hal.win_set_content_size(c->comp->hal.ctx, s->win_id, logical_w, logical_h);
                 }
                 if (target->has_window && c->comp->hal.win_present_argb) {
-                    if (!s->is_subsurface || (logical_w >= target->width / 2 && logical_h >= target->height / 2)) {
+                    if (target == s || (logical_w >= target->width / 2 && logical_h >= target->height / 2)) {
                         const uint8_t *pixels = (const uint8_t *)pool->mapped + buf->offset +
                             (size_t)region.y * (size_t)buf->stride + (size_t)region.x * 4;
                         int has_alpha = (buf->format == 0); // ARGB8888=0, XRGB8888=1
@@ -956,6 +983,7 @@ static void surface_commit(WlClient *c, WlSurface *s) {
                     c->comp->hal.win_set_maximized(c->comp->hal.ctx, target->win_id, 1);
                 if (mapped && target->minimize_on_map && c->comp->hal.win_minimize) {
                     target->minimize_on_map = 0;
+                    target->minimized = 1;
                     c->comp->hal.win_minimize(c->comp->hal.ctx, target->win_id);
                 }
             }
@@ -964,6 +992,18 @@ static void surface_commit(WlClient *c, WlSurface *s) {
             msg_begin(&rel, buf_id, 0); // wl_buffer.release
             client_send(c, &rel);
         }
+    }
+
+    // Subsurface position belongs to the parent's committed state, including in desync mode.
+    for (size_t i = 0; i < c->object_count; ++i) {
+        WlObject *object = &c->objects[i];
+        WlSurface *child = object->kind == OBJ_SURFACE ? object->data : NULL;
+        if (!child || child->parent_surface_id != s->obj_id ||
+            (child->sub_x == child->sub_pending_x && child->sub_y == child->sub_pending_y)) continue;
+        child->sub_x = child->sub_pending_x;
+        child->sub_y = child->sub_pending_y;
+        if (child->has_window && c->comp->hal.win_set_position)
+            c->comp->hal.win_set_position(c->comp->hal.ctx, child->win_id, child->sub_x, child->sub_y);
     }
 
     if (s->has_window && c->comp->hal.win_set_policy) {
@@ -1302,7 +1342,7 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                     s->geometry = s->pending_geometry = (WlRect){0};
                     s->resize_serial = s->pending_ack = 0;
                     s->resizing = 0;
-                    s->maximized = s->activated = s->minimize_on_map = 0;
+                    s->maximized = s->activated = s->minimized = s->minimize_on_map = 0;
                     s->title_set = 0;
                     s->wine_app = 0;
                     s->app_id[0] = '\0';
@@ -1344,10 +1384,7 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
         if (opcode == 0) { // destroy
             if (s) {
                 s->xdg_toplevel_id = 0;
-                if (s->has_window && c->comp->hal.win_destroy) {
-                    c->comp->hal.win_destroy(c->comp->hal.ctx, s->win_id);
-                    s->has_window = 0;
-                }
+                surface_hide_window(c, s);
             }
             obj_remove(c, obj_id, 1);
         } else if (opcode == 2) { // set_title(string)
@@ -1402,8 +1439,12 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                 if (s->xdg_configured) configure_toplevel(c, s, 0, 0);
             }
         } else if (opcode == 13 && s && c->comp->hal.win_minimize) {
-            if (s->has_window) c->comp->hal.win_minimize(c->comp->hal.ctx, s->win_id);
-            else s->minimize_on_map = 1;
+            if (s->has_window) {
+                s->minimized = 1;
+                c->comp->hal.win_minimize(c->comp->hal.ctx, s->win_id);
+            } else {
+                s->minimize_on_map = 1;
+            }
         }
         break;
     }
@@ -1548,20 +1589,27 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
         }
         break;
 
-    case OBJ_SUBSURFACE:
+    case OBJ_SUBSURFACE: {
+        WlSurface *child = surface_find(c, o->aux_id);
         if (opcode == 0) {
-            obj_remove(c, obj_id, 1);
-        } else if (opcode == 1) { // set_position(x, y)
-            int32_t sx, sy;
-            if (rd_i32(&r, &sx) == 0 && rd_i32(&r, &sy) == 0) {
-                WlObject *so = obj_find(c, o->aux_id);
-                if (so && so->kind == OBJ_SURFACE && so->data) {
-                    ((WlSurface *)so->data)->sub_x = sx;
-                    ((WlSurface *)so->data)->sub_y = sy;
-                }
+            if (child) {
+                surface_hide_window(c, child);
+                child->is_subsurface = 0;
+                child->sub_desync = 0;
+                child->parent_surface_id = 0;
             }
+            obj_remove(c, obj_id, 1);
+        } else if (opcode == 1 && child) { // set_position(x, y)
+            int32_t x, y;
+            if (!rd_i32(&r, &x) && !rd_i32(&r, &y)) {
+                child->sub_pending_x = x;
+                child->sub_pending_y = y;
+            }
+        } else if ((opcode == 4 || opcode == 5) && child) { // set_sync / set_desync
+            child->sub_desync = opcode == 5;
         }
         break;
+    }
 
     case OBJ_DECORATION_MGR:
         if (opcode == 0) {
@@ -2065,7 +2113,7 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
         if (s->xdg_toplevel_id && s->activated != (int)ev->u1) {
             s->activated = (int)ev->u1;
             int sized = s->maximized || s->resizing;
-            configure_toplevel(c, s, sized ? s->width : 0, sized ? s->height : 0);
+            if (!s->minimized) configure_toplevel(c, s, sized ? s->width : 0, sized ? s->height : 0);
         }
         if (ev->u1) advertise_host_clipboard(comp, c);
         break;
@@ -2156,13 +2204,21 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
         }
         break;
 
+    case EV_MINIMIZED:
+        if (s->xdg_toplevel_id && s->minimized != (int)ev->u1) {
+            s->minimized = (int)ev->u1;
+            // The next configure tells the client it can restore its toplevel.
+            if (!s->minimized) configure_toplevel(c, s, s->width, s->height);
+        }
+        break;
+
     case EV_CONFIGURE:
         if (s->xdg_toplevel_id && ev->w > 0 && ev->h > 0) {
             s->width = ev->w;
             s->height = ev->h;
             s->maximized = (int)ev->u1;
             s->resizing = (int)ev->u2;
-            s->resize_serial = configure_toplevel(c, s, ev->w, ev->h);
+            if (!s->minimized) s->resize_serial = configure_toplevel(c, s, ev->w, ev->h);
         }
         break;
 
@@ -2261,6 +2317,11 @@ static void cb_focus(void *ctx, uint32_t win_id, int focused) {
     push_event(ctx, &ev);
 }
 
+static void cb_minimized(void *ctx, uint32_t win_id, int minimized) {
+    HostEvent ev = {.kind = EV_MINIMIZED, .win_id = win_id, .u1 = (uint32_t)(minimized != 0)};
+    push_event(ctx, &ev);
+}
+
 static void cb_configure(void *ctx, uint32_t win_id, int32_t w, int32_t h, int maximized, int resizing) {
     HostEvent ev = {.kind = EV_CONFIGURE, .win_id = win_id, .w = w, .h = h,
                     .u1 = (uint32_t)(maximized ? 1 : 0), .u2 = (uint32_t)(resizing ? 1 : 0)};
@@ -2334,6 +2395,7 @@ void wayland_compositor_callbacks(WaylandCompositor *comp, HostDisplayCallbacks 
         .on_ime_preedit    = cb_ime_preedit,
         .on_ime_commit     = cb_ime_commit,
         .on_focus             = cb_focus,
+        .on_minimized         = cb_minimized,
         .on_configure         = cb_configure,
         .on_close             = cb_close,
         .on_clipboard_changed = cb_clipboard_changed,
