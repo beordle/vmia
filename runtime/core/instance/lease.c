@@ -94,10 +94,7 @@ static KernelLeaseRecord *find(KernelLeaseTable *table, int32_t pid, const Guest
 
 // Takes the description's owner and signal into its lease's record.
 static void follow_owner(KernelLeaseRecord *record, GuestFileDescription *file) {
-    const GuestFileAsync *async = guest_file_async(file);
-    record->owner_type = async->owner_type;
-    record->owner = async->owner;
-    record->signal = async->signal;
+    record->recipient = *guest_file_async(file);
 }
 
 // ---- F_SETLEASE and F_GETLEASE ----------------------------------------------------------------------
@@ -225,7 +222,7 @@ int64_t kernel_lease_fcntl(KernelTask *task, GuestFdTable *files, int fd, unsign
 // ---- Breaking -------------------------------------------------------------------------------------
 
 typedef struct {
-    int32_t owner_type, owner;
+    GuestFileAsync recipient;
     LinuxSignalfdSiginfo info;
 } Notice;
 
@@ -249,10 +246,10 @@ static size_t start_breaks(KernelLeaseTable *table, const KernelStat *status, in
             record->target = write ? LINUX_F_UNLCK : LINUX_F_RDLCK;
             record->deadline_ns = end;
             Notice *notice = &notices[count++];
-            *notice = (Notice){.owner_type = record->owner_type, .owner = record->owner,
+            *notice = (Notice){.recipient = record->recipient,
                                .info = {.ssi_signo = SIGIO_, .ssi_code = KERNEL_FASYNC_SI_KERNEL}};
-            if (record->signal)
-                notice->info = (LinuxSignalfdSiginfo){.ssi_signo = (uint32_t)record->signal, .ssi_code = POLL_MSG_,
+            if (record->recipient.signal)
+                notice->info = (LinuxSignalfdSiginfo){.ssi_signo = (uint32_t)record->recipient.signal, .ssi_code = POLL_MSG_,
                                                       .ssi_fd = record->fd, .ssi_band = BAND_MSG};
         }
         if (!*remaining || record->deadline_ns < *deadline) *deadline = record->deadline_ns;
@@ -283,7 +280,7 @@ int kernel_lease_break(KernelTask *task, const GuestFdResource *resource, uint64
         size_t count = start_breaks(table, &status, write, now, notices, &remaining, &deadline);
         unlock(leases);
         for (size_t i = 0; i < count && task; ++i)
-            kernel_fasync_send(task, notices[i].owner_type, notices[i].owner, &notices[i].info);
+            kernel_fasync_send(task, &notices[i].recipient, &notices[i].info);
         if (!remaining) break;
         if (kflags & KOPEN_NONBLOCK) {
             result = -LINUX_EAGAIN; // EWOULDBLOCK, with the break started

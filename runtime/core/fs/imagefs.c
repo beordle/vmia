@@ -15,7 +15,6 @@
 #include "../abi_wire.h"
 #include "core/fs/dcache.h"
 #include "../errno_map.h"
-#include "core/fd/fd_events.h"
 #include "core/util/sha256.h"
 
 #include <stdio.h>
@@ -248,11 +247,6 @@ static int64_t file_lseek(void *object, int64_t offset, int whence) {
     return valid ? next : -LINUX_EINVAL;
 }
 
-static uint32_t file_poll_mask(void *object) {
-    (void)object;
-    return GUEST_EVENT_IN | GUEST_EVENT_OUT;
-}
-
 static int file_stat(void *object, KernelStat *out) {
     ImageFile *file = object;
     fill_stat(file->fs, file->entry, out);
@@ -283,7 +277,6 @@ static const KernelFileOps file_ops = {
     .read = file_read,
     .pread = file_pread,
     .lseek = file_lseek,
-    .poll_mask = file_poll_mask,
     .get_flags = file_get_flags,
     .set_flags = file_set_flags,
     .stat = file_stat,

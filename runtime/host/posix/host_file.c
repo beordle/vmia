@@ -2,6 +2,7 @@
 
 #include "host_file.h"
 #include "../../core/errno_map.h"
+#include "core/event/pipe.h"
 #include "core/task/exec_record.h"
 #include "core/fd/file_lock.h"
 #include "../../core/fs/kernfs.h"
@@ -30,12 +31,17 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/sysmacros.h>
+#include <sys/vfs.h>
 #endif
 
 typedef struct {
     int fd;
     const void *owner;
+    // A pipe restored from a snapshot that recorded a guest inode owner.
+    int has_pipe_owner;
+    uint32_t pipe_uid, pipe_gid;
     const KernelBlockHooks *block;
+    int positioned_state; // 0 before classifying the FD, 1 for positioned I/O, -ESPIPE for streams
     KernelObjects *objects;
     KernelObjectId poll_id;
     KernelHostReadySource readiness;
@@ -126,6 +132,17 @@ static int64_t file_write(void *object, const void *buffer, size_t length, unsig
 
 static int64_t file_pread(void *object, void *buffer, size_t length, int64_t offset) {
     return result_of(pread(((HostFile *)object)->fd, buffer, length, (off_t)offset));
+}
+
+static int file_positioned_io(void *object) {
+    HostFile *file = object;
+    if (!file->positioned_state) {
+        struct stat status;
+        if (fstat(file->fd, &status) < 0) return (int)result_of(-1);
+        file->positioned_state = S_ISFIFO(status.st_mode) || S_ISSOCK(status.st_mode) ||
+                                 (S_ISCHR(status.st_mode) && isatty(file->fd)) ? -LINUX_ESPIPE : 1;
+    }
+    return file->positioned_state < 0 ? file->positioned_state : 0;
 }
 
 // The page cache's pages, copy-on-write, of which the loader touches only those it reads: an
@@ -335,11 +352,26 @@ static uint32_t file_terminal(void *object, int *master) {
 }
 
 static int file_get_flags(void *object) {
-    int flags = fcntl(((HostFile *)object)->fd, F_GETFL);
+    const HostFile *file = object;
+    int flags = fcntl(file->fd, F_GETFL);
     if (flags < 0) return (int)result_of(-1);
+#ifdef __linux__
+    if (flags & O_PATH) return KOPEN_PATH | (flags & O_DIRECTORY ? KOPEN_DIRECTORY : 0) |
+                               (flags & O_NOFOLLOW ? KOPEN_NOFOLLOW : 0);
+#endif
     int access = flags & O_ACCMODE;
+    unsigned largefile = 0;
+#ifdef __linux__
+    // A path opened by a Linux filesystem keeps the kernel's large-file bit.
+    // The libc's O_LARGEFILE macro may be zero on a 64-bit host.
+#ifdef __x86_64__
+    if (file->owner && (flags & X86_O_LARGEFILE)) largefile = KOPEN_LARGEFILE;
+#else
+    if (file->owner && (flags & KOPEN_LARGEFILE)) largefile = KOPEN_LARGEFILE;
+#endif
+#endif
     return (access == O_WRONLY ? KOPEN_WRONLY : access == O_RDWR ? KOPEN_RDWR : KOPEN_RDONLY) |
-           (flags & O_APPEND ? KOPEN_APPEND : 0) | (flags & O_NONBLOCK ? KOPEN_NONBLOCK : 0);
+           largefile | (flags & O_APPEND ? KOPEN_APPEND : 0) | (flags & O_NONBLOCK ? KOPEN_NONBLOCK : 0);
 }
 
 static int file_set_flags(void *object, unsigned open_flags) {
@@ -605,13 +637,51 @@ void host_owner_chmod_at(int dir, const char *name, int nofollow, uint32_t mode)
 }
 
 static int file_stat(void *object, KernelStat *out) {
-    int fd = ((HostFile *)object)->fd;
+    const HostFile *file = object;
+    int fd = file->fd;
     struct stat host;
     if (fstat(fd, &host)) return (int)result_of(-1);
     host_stat_to_kernel(&host, out);
-    host_owner_apply_at(fd, ".", 0, out);
+    if (file->has_pipe_owner) {
+        out->uid = file->pipe_uid;
+        out->gid = file->pipe_gid;
+    } else {
+        host_owner_apply_at(fd, ".", 0, out);
+    }
     return 0;
 }
+
+#ifdef __linux__
+static int file_is_anon_pipe(const HostFile *file) {
+    struct statfs filesystem;
+    return !file->owner && !fstatfs(file->fd, &filesystem) && filesystem.f_type == KERNEL_PIPEFS_MAGIC;
+}
+
+// Only pipefs inodes can be opened without a rendezvous. The source is a live
+// host FD owned by the resource, and the guest pathname never reaches here.
+static int reopen_pipe_fd(int source, uint64_t flags) {
+    char path[48];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", source);
+    return open(path, host_open_flags(flags));
+}
+
+static int reopen_pipe(void *object, uint64_t flags, GuestFdResource *out) {
+    if (flags & KOPEN_PATH) return -LINUX_ENOSYS;
+    const HostFile *source = object;
+    if (!file_is_anon_pipe(source)) return -LINUX_ENOSYS;
+    if (flags & KOPEN_NOFOLLOW) return -LINUX_ELOOP;
+    int fd = reopen_pipe_fd(source->fd, flags);
+    if (fd < 0) return (int)result_of(-1);
+    int error = host_file_open(fd, NULL, source->block, out);
+    if (!error) {
+        HostFile *reopened = out->metadata;
+        reopened->has_pipe_owner = source->has_pipe_owner;
+        reopened->pipe_uid = source->pipe_uid;
+        reopened->pipe_gid = source->pipe_gid;
+    }
+    return error;
+}
+#endif
 
 void host_statfs_to_kernel(const struct statvfs *host, KernelStatfs *out) {
     *out = (KernelStatfs){
@@ -628,8 +698,15 @@ void host_statfs_to_kernel(const struct statvfs *host, KernelStatfs *out) {
 }
 
 static int file_statfs(void *object, KernelStatfs *out) {
+    const HostFile *file = object;
+#ifdef __linux__
+    if (file_is_anon_pipe(file)) {
+        kernel_pipefs_stat(out);
+        return 0;
+    }
+#endif
     struct statvfs host;
-    if (fstatvfs(((HostFile *)object)->fd, &host)) return (int)result_of(-1);
+    if (fstatvfs(file->fd, &host)) return (int)result_of(-1);
     host_statfs_to_kernel(&host, out);
     return 0;
 }
@@ -730,6 +807,34 @@ static int file_lock(void *object, int command, void *argument) {
     return result;
 }
 
+static int64_t pipe_capacity_at(int fd, uint32_t size) {
+#ifdef __linux__
+    return result_of(size ? fcntl(fd, F_SETPIPE_SZ, (unsigned long)size) : fcntl(fd, F_GETPIPE_SZ));
+#else
+    struct stat status;
+    if (fstat(fd, &status)) return result_of(-1);
+    // Darwin reports the anonymous pipe's buffer in st_blksize. A named FIFO reports a
+    // filesystem block size instead.
+    if (status.st_dev || status.st_blksize <= 0) return -LINUX_EOPNOTSUPP;
+    return kernel_pipe_fixed_capacity((uint32_t)status.st_blksize, size);
+#endif
+}
+
+static int64_t file_pipe_capacity(void *object, uint32_t size) {
+    HostFile *file = object;
+    int64_t capacity = pipe_capacity_at(file->fd, size);
+#ifdef __linux__
+    // The host wakes its writers after a resize, regardless of which end issued it.
+    KernelTask *task = kernel_current;
+    if (size && capacity >= 0 && task && task->process && task->process->instance) {
+        struct stat status;
+        if (!fstat(file->fd, &status))
+            kernel_host_ready_pipe_resized(task->process->instance, status.st_dev, status.st_ino);
+    }
+#endif
+    return capacity;
+}
+
 static int file_poll_description(void *object, int create, KernelObjectId *id) {
     HostFile *file = object;
     if (create && !kernel_object_valid(file->poll_id) && !file->owner) {
@@ -742,6 +847,11 @@ static int file_poll_description(void *object, int create, KernelObjectId *id) {
             file->objects = instance->objects;
             kernel_host_ready_register(instance, &file->readiness, file->poll_id, (uintptr_t)file->fd,
                                        KERNEL_HOST_READY_FILE);
+#ifdef __linux__
+            int flags = file_get_flags(file);
+            if (flags >= 0 && (flags & KOPEN_ACCMODE) != KOPEN_RDONLY)
+                kernel_host_ready_set_pipe_writer(instance, file->poll_id, status.st_dev, status.st_ino);
+#endif
         }
     }
     *id = file->poll_id;
@@ -818,18 +928,27 @@ static int file_snapshot(void *object, struct SnapshotWriter *out) {
     int flags = file_get_flags(file);
     if (fstat(file->fd, &status) || flags < 0) return -LINUX_ENOTSUP;
     for (int fd = 0; fd < 3; ++fd) {
-        if (fstat(fd, &stream) || !same_file(&status, &stream)) continue;
+        if (file->has_pipe_owner || fstat(fd, &stream) || !same_file(&status, &stream)) continue;
         kernel_snapshot_put_host_stream(out, &(KernelSnapshotHostStream){(uint32_t)fd, (uint32_t)flags});
         return 0;
     }
     if (!S_ISFIFO(status.st_mode) || file->owner) return -LINUX_ENOTSUP;
+    int64_t capacity = pipe_capacity_at(file->fd, 0);
+    if (capacity < 0) return (int)capacity;
     int write_end = (flags & KOPEN_ACCMODE) == KOPEN_WRONLY;
     unsigned char *held = NULL;
     int64_t size = write_end ? 0 : pipe_contents(file->fd, &held);
     if (size < 0) return (int)size;
     // The inode is the same for both ends.
-    kernel_snapshot_put_host_pipe(out, &(KernelSnapshotHostPipe){(uint64_t)status.st_ino, write_end, (uint32_t)flags,
-                                                                 held, (uint32_t)size});
+    if (size > capacity) {
+        free(held);
+        return -LINUX_EIO;
+    }
+    kernel_snapshot_put_host_pipe(out, &(KernelSnapshotHostPipe){
+        .pipe = (uint64_t)status.st_ino, .write_end = write_end, .flags = (uint32_t)flags,
+        .held = held, .size = (uint32_t)size, .capacity = (uint32_t)capacity,
+        .has_owner = file->has_pipe_owner, .uid = file->pipe_uid, .gid = file->pipe_gid,
+    });
     free(held);
     return 0;
 }
@@ -857,6 +976,12 @@ static int stream_restore(KernelSnapshotRestore *restore, uint32_t version, Snap
 // A pipe of the restore: both ends, until the restore ends (kernel_snapshot_restore_release).
 typedef struct {
     int fds[2];
+    uint32_t capacity;
+    uint32_t uid, gid;
+    int has_owner;
+    const void *held;
+    uint32_t size;
+    int taken[2], queue_filled;
 } RestoredPipe;
 
 static int make_pipe(int fds[2]) {
@@ -873,38 +998,105 @@ static void pipe_release(void *object) {
     free(pipe);
 }
 
+static int restore_pipe_capacity(int fd, uint32_t capacity, uint32_t held) {
+    int64_t current = pipe_capacity_at(fd, 0);
+    if (current < 0) return (int)current;
+    if (capacity) {
+        if (current == capacity) return 0;
+        int64_t actual = pipe_capacity_at(fd, capacity);
+        return actual < 0 ? (int)actual : actual == capacity ? 0 : -LINUX_EOPNOTSUPP;
+    }
+    // The legacy record only specifies how many bytes to put back.
+    if (current >= held) return 0;
+#ifdef __linux__
+    int64_t actual = pipe_capacity_at(fd, held);
+    return actual < 0 ? (int)actual : actual >= held ? 0 : -LINUX_EOPNOTSUPP;
+#else
+    return 0; // Darwin grows the anonymous pipe on write.
+#endif
+}
+
+static int restore_pipe_bytes(int fd, const void *bytes, uint32_t count) {
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK)) return (int)result_of(-1);
+    int64_t written = result_of(write(fd, bytes, count));
+    if (fcntl(fd, F_SETFL, flags)) return (int)result_of(-1);
+    return written == count ? 0 : written < 0 ? (int)written : -LINUX_EIO;
+}
+
 static int pipe_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, GuestFdResource *out) {
     KernelSnapshotHostPipe record;
     if (kernel_snapshot_get_host_pipe(in, version, &record)) return -LINUX_EINVAL;
     RestoredPipe *pipe = kernel_snapshot_object(restore, record.pipe);
     if (!pipe) {
-        if (!(pipe = malloc(sizeof(*pipe)))) return -LINUX_ENOMEM;
+        if (!(pipe = calloc(1, sizeof(*pipe)))) return -LINUX_ENOMEM;
         if (make_pipe(pipe->fds)) {
             free(pipe);
             return (int)result_of(-1);
         }
-        int error = kernel_snapshot_keep(restore, record.pipe, pipe, pipe_release);
+        pipe->capacity = record.capacity;
+        pipe->has_owner = record.has_owner;
+        pipe->uid = record.uid;
+        pipe->gid = record.gid;
+        int error = restore_pipe_capacity(pipe->fds[1], record.capacity, record.size);
+        if (error) {
+            pipe_release(pipe);
+            return kernel_snapshot_fail(restore->message, sizeof(restore->message), error,
+                                        "cannot restore pipe capacity %u for %u queued bytes", record.capacity, record.size);
+        }
+        error = kernel_snapshot_keep(restore, record.pipe, pipe, pipe_release);
         if (error) {
             pipe_release(pipe);
             return error;
         }
     }
-    if (record.size) {
-#ifdef F_SETPIPE_SZ
-        if (fcntl(pipe->fds[1], F_GETPIPE_SZ) < (int)record.size) fcntl(pipe->fds[1], F_SETPIPE_SZ, (int)record.size);
-#endif
-        if (write(pipe->fds[1], record.held, record.size) != (ssize_t)record.size)
-            return kernel_snapshot_fail(restore->message, sizeof(restore->message), -LINUX_EIO,
-                                        "cannot put back the %u bytes a pipe held", record.size);
+    if (record.capacity != pipe->capacity || record.has_owner != pipe->has_owner ||
+        (record.has_owner && (record.uid != pipe->uid || record.gid != pipe->gid)))
+        return -LINUX_EINVAL;
+    int end = record.write_end;
+    if (!end) {
+        if (pipe->queue_filled) {
+            if (record.size != pipe->size || (record.size && memcmp(record.held, pipe->held, record.size)))
+                return -LINUX_EINVAL;
+        } else if (record.size) {
+            // A legacy read-end record might follow a write-end record with zero bytes.
+            int error = record.capacity ? 0 : restore_pipe_capacity(pipe->fds[1], 0, record.size);
+            if (!error) error = restore_pipe_bytes(pipe->fds[1], record.held, record.size);
+            if (error)
+                return kernel_snapshot_fail(restore->message, sizeof(restore->message), error,
+                                            "cannot put back the %u bytes a pipe held", record.size);
+        }
+        pipe->queue_filled = 1;
+        pipe->held = record.held;
+        pipe->size = record.size;
     }
-    int fd = fcntl(pipe->fds[record.write_end], F_DUPFD_CLOEXEC, 3);
+    unsigned access = record.flags & KOPEN_ACCMODE;
+    int fd;
+    int independent = pipe->taken[end] || access == KOPEN_RDWR;
+    if (independent) {
+#ifdef __linux__
+        fd = reopen_pipe_fd(pipe->fds[0], record.flags & (KOPEN_ACCMODE | KOPEN_NONBLOCK | KOPEN_APPEND));
+#else
+        return -LINUX_EOPNOTSUPP;
+#endif
+    } else {
+        fd = fcntl(pipe->fds[end], F_DUPFD_CLOEXEC, 3);
+    }
     if (fd < 0) return (int)result_of(-1);
     int error = restore_flags(fd, record.flags);
     if (error) {
         close(fd);
         return error;
     }
-    return host_file_open(fd, NULL, restore->block, out);
+    error = host_file_open(fd, NULL, restore->block, out);
+    if (!error && pipe->has_owner) {
+        HostFile *file = out->metadata;
+        file->has_pipe_owner = 1;
+        file->pipe_uid = pipe->uid;
+        file->pipe_gid = pipe->gid;
+    }
+    if (!error && !independent) pipe->taken[end] = 1;
+    return error;
 }
 
 const KernelSnapshotFileKind host_file_snapshot_kinds[2] = {
@@ -913,6 +1105,9 @@ const KernelSnapshotFileKind host_file_snapshot_kinds[2] = {
 };
 
 const KernelFileOps host_file_ops = {
+#ifdef __linux__
+    .reopen = reopen_pipe,
+#endif
     .scope = KSCOPE_DESCRIPTION,
     .waits = 1,
     .snapshot = file_snapshot,
@@ -920,6 +1115,7 @@ const KernelFileOps host_file_ops = {
     .write = file_write,
     .pread = file_pread,
     .pwrite = file_pwrite,
+    .positioned_io = file_positioned_io,
     .lseek = file_lseek,
     .getdents = file_getdents,
     .ftruncate = file_ftruncate,
@@ -928,6 +1124,7 @@ const KernelFileOps host_file_ops = {
     .set_flags = file_set_flags,
     .get_flags = file_get_flags,
     .stat = file_stat,
+    .pipe_capacity = file_pipe_capacity,
     .statfs = file_statfs,
     .fsync = file_fsync,
     .chmod = file_chmod,
@@ -987,6 +1184,10 @@ static int handoff_put(const KernelFiles *files, const GuestFdResource *resource
     }
     snapshot_put_u32(out, id.index);
     snapshot_put_u32(out, id.generation);
+    if (file->has_pipe_owner) {
+        snapshot_put_u32(out, file->pipe_uid);
+        snapshot_put_u32(out, file->pipe_gid);
+    }
     return 1;
 }
 
@@ -997,6 +1198,12 @@ static int handoff_get(KernelFiles *files, struct Instance *instance, int64_t ha
     KernelObjectId id;
     id.index = snapshot_get_u32(in);
     id.generation = snapshot_get_u32(in);
+    int has_pipe_owner = in->position < in->size;
+    uint32_t pipe_uid = 0, pipe_gid = 0;
+    if (has_pipe_owner) {
+        pipe_uid = snapshot_get_u32(in);
+        pipe_gid = snapshot_get_u32(in);
+    }
     const void *owner = NULL;
     for (unsigned index = 0; *prefix && !owner && index < files->mount_count; ++index)
         if (!strcmp(files->mounts[index].prefix, prefix)) owner = files->mounts[index].fs;
@@ -1010,13 +1217,17 @@ static int handoff_get(KernelFiles *files, struct Instance *instance, int64_t ha
         return -LINUX_ESTALE;
     }
     int error = host_file_open((int)handle, owner, files->block, out);
-    if (!error && kernel_object_valid(id)) {
-        HostFile *file = out->metadata;
+    if (error) return error;
+    HostFile *file = out->metadata;
+    file->has_pipe_owner = has_pipe_owner;
+    file->pipe_uid = pipe_uid;
+    file->pipe_gid = pipe_gid;
+    if (kernel_object_valid(id)) {
         file->objects = instance->objects;
         file->poll_id = id;
         kernel_host_ready_register(instance, &file->readiness, id, (uintptr_t)file->fd, KERNEL_HOST_READY_FILE);
     }
-    return error;
+    return 0;
 }
 
 const KernelHandoffFiles host_file_handoff = {.put = handoff_put, .get = handoff_get, .handle_limit = IPC_FD_LIMIT - 1};

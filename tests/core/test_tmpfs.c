@@ -483,6 +483,10 @@ static void test_tmpfile_and_fifo(void) {
     CHECK_EQ(open_path("/tmp/fifo", KOPEN_WRONLY | KOPEN_NONBLOCK, 0), -LINUX_ENXIO);
     int64_t reader = open_path("/tmp/fifo", KOPEN_RDONLY | KOPEN_NONBLOCK, 0);
     CHECK(reader >= 0);
+    LinuxStatX86_64 fd_status;
+    CHECK_EQ(stat_fd(reader, &fd_status), 0);
+    CHECK_EQ(fd_status.st_ino, status.st_ino);
+    CHECK_EQ(fd_status.st_mode, status.st_mode);
     int64_t writer = open_path("/tmp/fifo", KOPEN_WRONLY | KOPEN_NONBLOCK, 0);
     CHECK(writer >= 0);
     CHECK_EQ(write_text(writer, "through"), 7);
@@ -507,12 +511,22 @@ static void test_tmpfile_and_fifo(void) {
     CHECK_EQ(kernel_tmpfs_ops.open(&vfs.tmp, (KernelFsNode){0}, "fifo", KOPEN_RDONLY, 0, &opened), 0);
     char text[8] = {0};
     const GuestFdResource *end = kernel_opened_resource(&opened);
+    CHECK_EQ(end->ops->get_flags(end->metadata), KOPEN_LARGEFILE | KOPEN_RDONLY);
+    CHECK_EQ(end->ops->set_flags(end->metadata, KOPEN_NONBLOCK), 0);
+    CHECK_EQ(end->ops->get_flags(end->metadata), KOPEN_LARGEFILE | KOPEN_RDONLY | KOPEN_NONBLOCK);
+    CHECK_EQ(end->ops->set_flags(end->metadata, 0), 0);
     CHECK_EQ(kernel_file_read(*end, text, sizeof(text) - 1, NULL), 5);
     CHECK(!strcmp(text, "ready"));
     pthread_join(thread, NULL);
     CHECK_EQ(writer_result, 0);
     kernel_opened_release(&opened);
+    reader = open_path("/tmp/fifo", KOPEN_RDONLY | KOPEN_NONBLOCK, 0);
+    CHECK(reader >= 0);
     CHECK_EQ(unlink_at("/tmp/fifo", 0), 0);
+    CHECK_EQ(stat_fd(reader, &fd_status), 0);
+    CHECK_EQ(fd_status.st_ino, status.st_ino);
+    CHECK_EQ(fd_status.st_nlink, 0);
+    close_fd(reader);
 }
 
 int main(void) {

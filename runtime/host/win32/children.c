@@ -66,9 +66,13 @@ static void receive_signals(void *context) {
 
 static const KernelProcessTableHost table_host = {
     .yield = yield_host, .alive = host_alive, .wait = wait_children, .notify = notify_parent,
-    .receive = receive_signals};
+    .receive = receive_signals, .post_signal = windows_signal_post_resolved};
 
 const KernelProcessTableHost *windows_process_table_host(void) { return &table_host; }
+
+static int commit_pipe_payload(void *bytes, size_t size) {
+    return VirtualAlloc(bytes, size, MEM_COMMIT, PAGE_READWRITE) ? 0 : -LINUX_ENOMEM;
+}
 
 int windows_process_table_open(KernelLocalInstance *local, void *section, const KernelBlockHooks *block) {
     children.block = *block;
@@ -78,7 +82,9 @@ int windows_process_table_open(KernelLocalInstance *local, void *section, const 
     wchar_t name[WINDOWS_OBJECT_NAME_CHARS];
     changed_name(GetCurrentProcessId(), name);
     if (!(children.changed = CreateEventW(NULL, TRUE, FALSE, name))) return -LINUX_ENOMEM;
-    return kernel_local_instance_init(local, shared, 0, &table_host, kernel_wake_host(), NULL);
+    int error = kernel_local_instance_init(local, shared, 0, &table_host, kernel_wake_host(), NULL);
+    if (!error) local->instance.commit_pipe_payload = commit_pipe_payload;
+    return error;
 }
 
 void *windows_process_table_section(void) { return children.section; }

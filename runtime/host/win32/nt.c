@@ -140,6 +140,28 @@ int nt_unsupported(NtStatus status) {
            status == STATUS_INVALID_PARAMETER_ || status == STATUS_NOT_SUPPORTED_;
 }
 
+int nt_pipe_connected(HANDLE handle, int *connected) {
+    if (!resolved() || !ntdll.query_information) return 0;
+    enum { FILE_PIPE_LOCAL_INFORMATION = 24, FILE_PIPE_CONNECTED_STATE = 3 };
+    struct {
+        ULONG type, configuration, maximum_instances, current_instances;
+        ULONG inbound_quota, read_data_available, outbound_quota, write_quota_available;
+        ULONG state, end;
+    } info;
+    NtIoStatusBlock io;
+    NtStatus status = ntdll.query_information(handle, &io, &info, sizeof(info), FILE_PIPE_LOCAL_INFORMATION);
+    if (status == 0) {
+        *connected = info.state == FILE_PIPE_CONNECTED_STATE;
+        return 1;
+    }
+    DWORD error = ntdll.to_win32(status);
+    if (error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED || error == ERROR_NO_DATA) {
+        *connected = 0;
+        return 1;
+    }
+    return 0;
+}
+
 int nt_errno(NtStatus status) {
     switch (status) {
     case STATUS_OBJECT_NAME_NOT_FOUND_:

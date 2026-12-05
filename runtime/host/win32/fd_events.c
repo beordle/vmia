@@ -22,7 +22,7 @@ struct KernelEpollRegistry *windows_events_registry(void) { return &win_epoll; }
 uint32_t windows_events_poll_ready(uintptr_t handle, unsigned kind) {
     if (kind == KERNEL_HOST_READY_SERIAL) return windows_serial_ready((HANDLE)handle);
     if (kind == KERNEL_HOST_READY_FILE || kind == KERNEL_HOST_READY_PIPE_WRITER)
-        return windows_pipe_ready((HANDLE)handle, kind == KERNEL_HOST_READY_PIPE_WRITER);
+        return guest_poll_with_normal(windows_pipe_ready((HANDLE)handle, kind == KERNEL_HOST_READY_PIPE_WRITER));
     WSAPOLLFD entry = {.fd = (SOCKET)handle, .events = POLLIN | POLLOUT};
     int result = WSAPoll(&entry, 1, 0);
     if (result <= 0) return result < 0 ? GUEST_EVENT_ERR : 0;
@@ -36,7 +36,7 @@ uint32_t windows_events_poll_ready(uintptr_t handle, unsigned kind) {
         char byte;
         if (recv(entry.fd, &byte, 1, MSG_PEEK) == 0) ready |= GUEST_EVENT_RDHUP;
     }
-    return ready;
+    return guest_poll_with_normal(ready);
 }
 
 static void legacy_unlock(void *ctx) {
@@ -63,8 +63,8 @@ static uint32_t win_poll_socket_now(GuestFdResource resource, uint32_t requested
 
 static int win_poll_other(GuestFdResource resource, uint32_t requested, uint32_t *out_mask) {
     (void)requested;
-    *out_mask = resource.ops && resource.ops->poll_mask ? resource.ops->poll_mask(resource.metadata)
-                                                         : GUEST_EVENT_IN | GUEST_EVENT_OUT;
+    *out_mask = resource.ops && resource.ops->poll_mask ? guest_poll_with_normal(resource.ops->poll_mask(resource.metadata))
+                                                         : GUEST_EVENT_DEFAULT_POLL;
     return 1;
 }
 
@@ -115,8 +115,8 @@ static int64_t ev_control(int epfd, int op, int fd, GuestFdEvent event) {
     return kernel_epoll_ctl(&win_epoll, epfd, op, fd, event);
 }
 
-static int64_t ev_wait(int epfd, GuestFdEvent *events, size_t capacity, int timeout_ms) {
-    return kernel_epoll_wait(&win_epoll, epfd, events, capacity, timeout_ms);
+static int64_t ev_wait(int epfd, GuestFdEvent *events, size_t capacity, int64_t deadline_ns) {
+    return kernel_epoll_wait(&win_epoll, epfd, events, capacity, deadline_ns);
 }
 
 static int64_t ev_poll(GuestPollFd *fds, size_t count, int64_t *remaining_ns) {

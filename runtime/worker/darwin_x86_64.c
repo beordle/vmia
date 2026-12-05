@@ -41,6 +41,7 @@
 #include "host/posix/dir_fs.h"
 #include "host/posix/host_events.h"
 #include "host/posix/host_file.h"
+#include "host/posix/interval_timer.h"
 
 extern char **environ;
 
@@ -94,11 +95,13 @@ int darwin_x86_post_local_signal(KernelProcess *target_process, HostSignalTarget
         while (receiver && receiver->tid != target) receiver = receiver->next_task;
     } else if (info->ssi_signo) {
         uint64_t bit = UINT64_C(1) << (info->ssi_signo - 1);
+        KernelTask *chosen = NULL;
         for (KernelTask *thread = receiver; thread; thread = thread->next_task) {
             if (thread->signal_mask & bit) continue;
-            receiver = thread;
-            break;
+            if (!chosen || thread->tid == target) chosen = thread;
+            if (thread->tid == target) break;
         }
+        if (chosen) receiver = chosen;
     }
     if (!receiver) return -LINUX_ESRCH;
     if (!info->ssi_signo) return 0;
@@ -579,6 +582,12 @@ static int64_t operation(KernelTask *current, GuestOperation op, const uint64_t 
     case GUEST_GETRUSAGE: return resource_usage((int32_t)args[0], args[1]);
     case GUEST_YIELD: return sched_yield() < 0 ? -linux_errno_from_posix(errno) : 0;
     case GUEST_PIPE: return pipe_guest(args[0], args[1]);
+    case GUEST_TIMERFD_CREATE: return kernel_timerfd_create(&descriptors, (int)(uint32_t)args[0], (unsigned)args[1]);
+    case GUEST_TIMERFD_SET: return kernel_timerfd_settime_guest(&descriptors, &memory, args);
+    case GUEST_TIMERFD_GET: return kernel_timerfd_gettime_guest(&descriptors, &memory, args);
+    case GUEST_NANOSLEEP: return kernel_nanosleep_guest(current, args[0], args[1]);
+    case GUEST_CLOCK_NANOSLEEP: return kernel_clock_nanosleep_guest(current, args, darwin_sample_clock);
+    case GUEST_ITIMER: return kernel_itimer_guest(current, args, host_real_itimer);
     case GUEST_FUTEX: {
         const KernelFutexHooks hooks = {.unlock_before_sleep = futex_block, .lock_after_sleep = futex_resume,
                                         .ctx = current};

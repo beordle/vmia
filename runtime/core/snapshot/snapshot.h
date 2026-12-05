@@ -208,11 +208,12 @@ enum {
     KERNEL_SNAPSHOT_FILE_TIMERFD = 4,
     KERNEL_SNAPSHOT_FILE_EPOLL = 5,
     KERNEL_SNAPSHOT_FILE_SIGNALFD = 6,
-    KERNEL_SNAPSHOT_FILE_PIPE = 7,       // core/event/pipe.c, unless recorded otherwise
+    KERNEL_SNAPSHOT_FILE_PIPE = 7,       // a shared anonymous pipe end (core/event/shared_pipe.c)
     KERNEL_SNAPSHOT_FILE_GENERATED = 8,  // a generated file (core/fs/kernfs.c): its text and offset
     KERNEL_SNAPSHOT_FILE_TMPFS = 9,      // a tmpfs file (core/fs/tmpfs.h): mount name, ino, offset, flags
     KERNEL_SNAPSHOT_FILE_CAMERA = 10,    // a retired capture descriptor
     KERNEL_SNAPSHOT_FILE_UEVENT = 11,    // the guest's hotplug subscription
+    KERNEL_SNAPSHOT_FILE_PROC_FDINFO = 12, // procfs descriptor slot and its read cursor
     KERNEL_SNAPSHOT_FILE_HOST = 64,      // host kinds from here on
     KERNEL_SNAPSHOT_FILE_HOST_STREAM = 64, // a standard stream of the worker (host/posix/host_file.c)
     KERNEL_SNAPSHOT_FILE_HOST_PIPE = 65,   // an end of a host pipe, with what it holds
@@ -221,7 +222,8 @@ enum {
 // The records of the host kinds, which every host writes and reads alike, so that a snapshot of
 // one host restores on another: a standard stream of the worker, by its number (the restoring
 // worker gives the guest its own), and an end of a host pipe, with the bytes the pipe holds (on the
-// read end) and the pipe it belongs to, which pairs the ends (keys are the snapshot's own).
+// descriptions with read access) and the pipe it belongs to, which pairs the descriptions (keys
+// are the snapshot's own).
 typedef struct {
     uint32_t stream; // 0, 1 or 2
     uint32_t flags;  // the open flags
@@ -229,10 +231,13 @@ typedef struct {
 
 typedef struct {
     uint64_t pipe;      // the same for both ends of one pipe
-    int write_end;
-    uint32_t flags;     // the open flags
+    int write_end;      // write-only descriptions omit the queue
+    uint32_t flags;     // open flags including the access mode
     const void *held;   // what the pipe holds, read without taking it
     uint32_t size;
+    uint32_t capacity; // 0 when a version 0 record did not report it
+    int has_owner;    // version 2 records a guest-owned pipe inode
+    uint32_t uid, gid;
 } KernelSnapshotHostPipe;
 
 void kernel_snapshot_put_host_stream(SnapshotWriter *out, const KernelSnapshotHostStream *stream);
@@ -241,7 +246,11 @@ void kernel_snapshot_put_host_pipe(SnapshotWriter *out, const KernelSnapshotHost
 // record version `version` (KernelSnapshotFileKind.restore's). A pipe's key comes back with its top
 // bit set, which tells it apart from other kinds' keys (kernel_snapshot_keep). 0, or -LINUX_EINVAL
 // for a damaged record.
-enum { KERNEL_SNAPSHOT_HOST_STREAM_VERSION = 0, KERNEL_SNAPSHOT_HOST_PIPE_VERSION = 0 };
+enum {
+    KERNEL_SNAPSHOT_HOST_STREAM_VERSION = 0,
+    KERNEL_SNAPSHOT_HOST_PIPE_CAPACITY = 1,
+    KERNEL_SNAPSHOT_HOST_PIPE_VERSION = 2,
+};
 int kernel_snapshot_get_host_stream(SnapshotReader *in, uint32_t version, KernelSnapshotHostStream *stream);
 int kernel_snapshot_get_host_pipe(SnapshotReader *in, uint32_t version, KernelSnapshotHostPipe *pipe);
 
@@ -249,7 +258,7 @@ typedef struct KernelSnapshotRestore KernelSnapshotRestore;
 
 typedef struct KernelSnapshotFileKind {
     uint32_t id;
-    uint32_t version; // the newest version of its record that `restore` reads: the one it writes
+    uint32_t version; // the newest version of its record that `restore` reads
     // Makes the object again from what its snapshot hook wrote (after the kind id), a record of
     // version `version` (this one's, or an older one), as a resource with the description's open
     // flags. Returns 0 or a negative Linux errno.
@@ -421,6 +430,8 @@ void kernel_snapshot_restore_release(KernelSnapshotRestore *restore);
 // restore (NULL: nothing to free). 0 or -LINUX_ENOMEM.
 void *kernel_snapshot_object(KernelSnapshotRestore *restore, uint64_t key);
 int kernel_snapshot_keep(KernelSnapshotRestore *restore, uint64_t key, void *object, void (*release)(void *object));
+// Releases a temporary restore object once all descriptions using it have been constructed.
+void kernel_snapshot_drop(KernelSnapshotRestore *restore, uint64_t key);
 
 // For a kind's restore: sets the message (printf-style) and returns `error`.
 int kernel_snapshot_fail(char *message, size_t capacity, int error, const char *format, ...)

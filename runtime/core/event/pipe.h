@@ -7,11 +7,22 @@
 enum {
     KERNEL_PIPE_CAP = 65536,
     KERNEL_PIPE_BUF = 4096,
+    KERNEL_PIPE_MAX_CAPACITY = 1024 * 1024,
+    KERNEL_PIPE_DEFAULT_MODE = 0600,
+    KERNEL_PIPEFS_MAGIC = 0x50495045,
+    KERNEL_PIPEFS_MOUNT_ID = INT32_MAX, // Anonymous pipes live outside the path mount table.
+    KERNEL_PIPE_SETFL_FLAGS = KOPEN_NONBLOCK | KOPEN_APPEND,
 };
 
 // Create an in-memory 64 KiB Linux pipe pair and install into `table`.
 // `flags` uses canonical KOPEN_NONBLOCK / KOPEN_CLOEXEC.
 int kernel_pipe_create(GuestFdTable *table, uint64_t flags, int out_fds[2]);
+
+// The internal pipefs that contains anonymous pipes.
+void kernel_pipefs_stat(KernelStatfs *out);
+
+// Query a pipe's capacity, or check a resize request when its buffer cannot be resized.
+int64_t kernel_pipe_fixed_capacity(uint32_t capacity, uint32_t size);
 
 // A named pipe (FIFO), as a file system's FIFO node holds it: every open of the node is an end of
 // one pipe, which lasts while any end is open. kernel_fifo_new returns it with the node's
@@ -24,6 +35,9 @@ void kernel_fifo_release(KernelFifo *fifo);
 // (a non-blocking KOPEN_WRONLY without a reader is ENXIO); KOPEN_RDWR waits for nothing. A wait
 // sleeps with `hooks` and ends with EINTR for a signal. Returns 0 or a negative errno.
 int kernel_fifo_open(KernelFifo *fifo, unsigned open_flags, const KernelBlockHooks *hooks, GuestFdResource *out);
+// A local FIFO end owns its filesystem inode and name reference after a successful open.
+void kernel_fifo_set_inode(GuestFdResource *end, GuestFdResource inode);
+const GuestFdResource *kernel_fifo_inode(const GuestFdResource *end);
 
 // Read and write of any open file with KernelFileOps. When the file answers EAGAIN and is not
 // non-blocking, waits on its wait queue (kernel objects); a file without one, such as a host file

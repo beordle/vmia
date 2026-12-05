@@ -34,6 +34,18 @@ static struct {
     Message messages[MESSAGES];
 } *mailbox;
 static int lock_fd = -1;
+static _Atomic unsigned alarm_pending;
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "posting an alarm from a host signal handler must be lock-free");
+
+static void catch_alarm(int signal) {
+    (void)signal;
+    int saved_errno = errno;
+    // The relay takes the guest's locks and wakes a blocked guest thread outside this handler.
+    atomic_store_explicit(&alarm_pending, 1, memory_order_release);
+    atomic_fetch_add_explicit(&mailbox->generation, 1, memory_order_release);
+    __ulock_wake(UL_COMPARE_AND_WAIT_SHARED | ULF_WAKE_ALL, &mailbox->generation, 0);
+    errno = saved_errno;
+}
 
 // POSIX record locks belong to the locking process even when the descriptor is inherited across
 // fork. The local SIGNAL lock serializes its threads, and exit releases the cross-process lock.
@@ -61,6 +73,14 @@ int darwin_signal_mailbox_init(void) {
     }
     atomic_init(&mailbox->next_tid, 1u << 20);
     atomic_init(&mailbox->generation, 0);
+    struct sigaction action = {.sa_handler = catch_alarm, .sa_flags = SA_RESTART};
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGALRM, &action, NULL)) return -linux_errno_from_posix(errno);
+    sigset_t alarm;
+    sigemptyset(&alarm);
+    sigaddset(&alarm, SIGALRM);
+    int error = pthread_sigmask(SIG_UNBLOCK, &alarm, NULL);
+    if (error) return -linux_errno_from_posix(error);
     return 0;
 }
 
@@ -207,6 +227,11 @@ static void *relay(void *argument) {
         Message message;
         kernel_lock_acquire(&relay_task, KSYS_LOCK_SIGNAL);
         int posted = take_message(process->pid, &message, &seen);
+        if (atomic_exchange_explicit(&alarm_pending, 0, memory_order_acquire)) {
+            enum { LINUX_SIGALRM = 14, LINUX_SI_KERNEL = 0x80 };
+            const LinuxSignalfdSiginfo alarm = {.ssi_signo = LINUX_SIGALRM, .ssi_code = LINUX_SI_KERNEL};
+            darwin_x86_post_local_signal(process, HOST_SIGNAL_PROCESS, process->pid, &alarm);
+        }
         if (posted)
             darwin_x86_post_local_signal(process, message.tid ? HOST_SIGNAL_THREAD : HOST_SIGNAL_PROCESS,
                                          message.tid, &message.info);
@@ -216,6 +241,8 @@ static void *relay(void *argument) {
 }
 
 int darwin_signal_mailbox_start(KernelTask *leader, int32_t session) {
+    // A host fork inherits the local flag but not the parent's interval timer.
+    atomic_store_explicit(&alarm_pending, 0, memory_order_relaxed);
     darwin_signal_mailbox_remove(leader->process->pid, 0);
     int error = darwin_signal_mailbox_add(leader, session);
     if (error) return error;

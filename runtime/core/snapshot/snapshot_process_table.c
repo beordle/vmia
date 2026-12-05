@@ -5,7 +5,7 @@
 
 #include <string.h>
 
-// ---- Versions 1 and 2: the table's records, field by field -----------------------------------
+// ---- Versions 1 through 3: the table's records, field by field -----------------------------------
 
 static int user_namespace_references(const KernelPidTable *table);
 
@@ -51,6 +51,8 @@ static void put_record(SnapshotWriter *out, uint32_t version, const KernelPidRec
     snapshot_put_u64(out, record->core_limit[1]);
     snapshot_put_u8(out, (uint8_t)record->dumpable);
     if (version >= 2) snapshot_put_u32(out, record->cred.user_namespace);
+    snapshot_put_u64(out, record->identity);
+    snapshot_put_u64(out, record->group_identity);
     snapshot_close_record(out, opened);
 }
 
@@ -120,6 +122,7 @@ void kernel_snapshot_put_process_table(SnapshotWriter *out, const KernelPidTable
     snapshot_put_u32(out, count);
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
         if (table->records[i].state != KERNEL_PID_FREE) put_record(out, version, &table->records[i], &table->programs[i]);
+    snapshot_put_u64(out, table->last_identity);
     if (version >= 2) put_user_namespaces(out, &table->user_namespaces);
 }
 
@@ -176,6 +179,10 @@ static void get_record(SnapshotReader *in, uint32_t version, KernelPidRecord *re
         record->dumpable = snapshot_get_u8(in);
     }
     if (version >= 2) record->cred.user_namespace = snapshot_get_u32(in);
+    if (version != 2 && snapshot_more(in)) {
+        record->identity = snapshot_get_u64(in);
+        record->group_identity = snapshot_get_u64(in);
+    }
 }
 
 // ---- Version 0: the table's memory, in the layouts of table versions 2 and 3 ---------------------
@@ -371,6 +378,7 @@ static int get_records(SnapshotReader *in, uint32_t version, KernelPidTable *tab
         int error = take_record(table, &record, &program, why);
         if (error) return error;
     }
+    if (version >= 3 || (version == 1 && snapshot_more(in))) table->last_identity = snapshot_get_u64(in);
     if (in->error) *why = "it is cut short";
     return in->error ? -LINUX_EINVAL : 0;
 }
@@ -434,9 +442,11 @@ static int get_user_namespaces(SnapshotReader *in, KernelPidTable *table) {
 
 int kernel_snapshot_get_process_table(SnapshotReader *in, uint32_t version, KernelPidTable *table, const char **why) {
     *why = "";
-    if (version == 0) return get_raw(in, table, why);
     if (version > SNAPSHOT_PROCESS_TABLE_VERSION) return -LINUX_ENOTSUP;
-    int error = get_records(in, version, table, why);
+    int error = version == 0 ? get_raw(in, table, why) : get_records(in, version, table, why);
     if (!error && version >= 2 && (error = get_user_namespaces(in, table))) *why = "user namespaces are damaged";
+    if (error) return error;
+    error = kernel_ptable_restore_identities(table);
+    if (error) *why = "its process identity counter is invalid";
     return error;
 }

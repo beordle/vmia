@@ -51,6 +51,26 @@ void kernel_clock_set_offset_ns(int64_t offset);
 // offset.
 int kernel_clock_is_monotonic(uint32_t clock);
 
+// Monotonic deadline for the next check of a target on a different clock.
+int64_t kernel_clock_recheck_deadline_ns(int64_t target, int64_t now);
+
+struct KernelTask;
+int64_t kernel_nanosleep_guest(struct KernelTask *task, uint64_t request, uint64_t remainder);
+typedef int (*KernelClockSample)(uint32_t clock, int resolution, int64_t value[2]);
+int64_t kernel_clock_nanosleep_guest(struct KernelTask *task, const uint64_t args[4], KernelClockSample sample);
+
+typedef struct {
+    int64_t sec, usec;
+} KernelTimeval;
+
+typedef struct {
+    KernelTimeval interval, value;
+} KernelItimerval;
+
+// A non-null replacement sets the process timer. A non-null previous returns its old value.
+typedef int (*KernelRealItimer)(const KernelItimerval *replacement, KernelItimerval *previous);
+int64_t kernel_itimer_guest(struct KernelTask *task, const uint64_t args[4], KernelRealItimer real_timer);
+
 // A time of the guest's `clock` in nanoseconds as the host's same clock tells it, for an absolute
 // deadline handed to the host: monotonic clocks lose the offset, the others stay as they are.
 // A counter of the guest's time: what the guest's RDTSC reads in translated code, which the

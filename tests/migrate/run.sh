@@ -30,6 +30,7 @@ if [ "$#" -ne 1 ]; then
 fi
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 runtime=$(CDPATH= cd -- "$here/../../runtime" && pwd)
+fixtures=$(CDPATH= cd -- "$here/../elf-runtime/fixtures" && pwd)
 zig=${ZIG:-zig}
 mkdir -p "$1"
 out=$(CDPATH= cd -- "$1" && pwd)
@@ -51,6 +52,9 @@ rm -rf "$guest_dir"
 mkdir -p "$guest_dir"
 trap 'rm -rf "$guest_dir"' EXIT
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/../linux/snapshot.c" -o "$guest_dir/snapshot"
+for fixture in pipe_permissions pipe_procfd_owner pipe_reopen_access pipe_async_snapshot; do
+    "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/$fixture.c" -o "$guest_dir/$fixture"
+done
 
 linux_worker=$out/linux/elfrun-linux
 # Wine sees the Linux file system as drive Z:.
@@ -257,6 +261,146 @@ if [ "$publication" -eq 125 ] && grep -q 'cannot rename the snapshot' "$out/$nam
     printf '%s: ok\n' "$name"
 else
     fail_case "$name" "publication failure did not leave the source running"
+fi
+
+# A nondefault Linux pipe capacity travels with its queued bytes to Windows.
+name=linux-to-windows-pipe-capacity
+if freeze_linux "$name" 'ready: capacity 4096' "$linux_worker" "$guest_dir/snapshot" \
+        pipe-capacity "$guest_dir/$name.go" 4096; then
+    touch "$guest_dir/$name.go"
+    if restore_windows "$name" --mount "$root"; then
+        passed=$((passed + 1))
+        printf '%s: ok\n' "$name"
+    fi
+else
+    fail_case "$name" "the Linux worker wrote no snapshot"
+fi
+
+name=windows-to-linux-pipe-capacity
+if freeze_windows "$name" 'ready: capacity' --mount "$root" "$(windows_path "$guest_dir/snapshot")" \
+        pipe-capacity "$guest_dir/$name.go" 0; then
+    touch "$guest_dir/$name.go"
+    if restore_linux "$name"; then
+        passed=$((passed + 1))
+        printf '%s: ok\n' "$name"
+    fi
+else
+    fail_case "$name" "the Windows worker wrote no snapshot"
+fi
+
+# A core queue keeps its occupied slots and write readiness on the receiving worker.
+name=windows-to-linux-pipe-slots
+if freeze_windows "$name" 'ready: two live slots' --mount "$root" "$(windows_path "$guest_dir/snapshot")" \
+        pipe-slots "$guest_dir/$name.go"; then
+    touch "$guest_dir/$name.go"
+    if restore_linux "$name"; then
+        if grep -qx 'PASSED: occupied slots, write readiness and queued bytes' "$out/$name.out"; then
+            passed=$((passed + 1))
+            printf '%s: ok\n' "$name"
+        else
+            fail_case "$name" "the restored pipe did not verify its slots"
+        fi
+    fi
+else
+    fail_case "$name" "the Windows worker wrote no snapshot"
+fi
+
+name=windows-to-linux-pipe-permissions
+if freeze_windows "$name" 'ready: pipe mode 0000' --user 65534:65534 --mount "$root" \
+        "$(windows_path "$guest_dir/pipe_permissions")" "$guest_dir/$name.go"; then
+    touch "$guest_dir/$name.go"
+    if restore_linux "$name"; then
+        if grep -qx 'PASSED: pipe inode mode, reopen access and existing descriptions' "$out/$name.out"; then
+            passed=$((passed + 1))
+            printf '%s: ok\n' "$name"
+        else
+            fail_case "$name" "the restored pipe did not verify its permissions"
+        fi
+    fi
+else
+    fail_case "$name" "the Windows worker wrote no snapshot"
+fi
+
+# The pipe inode keeps its creator's filesystem credentials across a credential change and migration.
+check_pipe_owner() {
+    if grep -qx 'restored owner 1234:5678' "$out/$1.out" &&
+            grep -qx 'one queue shared by two independently opened descriptions' "$out/$1.out"; then
+        passed=$((passed + 1))
+        printf '%s: ok\n' "$1"
+    else
+        fail_case "$1" "the restored pipe did not verify its owner and open descriptions"
+    fi
+}
+
+name=windows-to-linux-pipe-owner
+if freeze_windows "$name" '^ready: owner 1234:5678 caller 65534:65534$' --user 0:0 --mount "$root" \
+        "$(windows_path "$guest_dir/pipe_procfd_owner")" snapshot "$guest_dir/$name.go"; then
+    touch "$guest_dir/$name.go"
+    restore_linux "$name" && check_pipe_owner "$name"
+else
+    fail_case "$name" "the Windows worker wrote no snapshot"
+fi
+
+name=linux-to-windows-pipe-owner
+if freeze_linux "$name" '^ready: owner 1234:5678 caller 65534:65534$' ELFRUN_USER=0:0 "$linux_worker" \
+        "$guest_dir/pipe_procfd_owner" snapshot "$guest_dir/$name.go"; then
+    touch "$guest_dir/$name.go"
+    restore_windows "$name" --mount "$root" && check_pipe_owner "$name"
+else
+    fail_case "$name" "the Linux worker wrote no snapshot"
+fi
+
+check_pipe_async() {
+    if grep -qx 'pipe async subscriptions survived with independent reopens and no synthetic signal' "$out/$1.out"; then
+        passed=$((passed + 1))
+        printf '%s: ok\n' "$1"
+    else
+        fail_case "$1" "the restored pipe did not verify its async subscriptions"
+    fi
+}
+
+name=windows-to-linux-pipe-async
+if freeze_windows "$name" '^ready: pipe async subscriptions$' --mount "$root" \
+        "$(windows_path "$guest_dir/pipe_async_snapshot")" "$guest_dir/$name.go"; then
+    touch "$guest_dir/$name.go"
+    restore_linux "$name" && check_pipe_async "$name"
+else
+    fail_case "$name" "the Windows worker wrote no snapshot"
+fi
+
+name=linux-to-windows-pipe-async
+if freeze_linux "$name" '^ready: pipe async subscriptions$' "$linux_worker" \
+        "$guest_dir/pipe_async_snapshot" "$guest_dir/$name.go"; then
+    touch "$guest_dir/$name.go"
+    restore_windows "$name" --mount "$root" && check_pipe_async "$name"
+else
+    fail_case "$name" "the Linux worker wrote no snapshot"
+fi
+
+check_reopened_pipe() {
+    if grep -qx 'PASSED: reopened access modes, independent flags, shared queue and peer lifetime' "$out/$1.out"; then
+        passed=$((passed + 1))
+        printf '%s: ok\n' "$1"
+    else
+        fail_case "$1" "the restored pipe did not verify its open descriptions"
+    fi
+}
+
+name=windows-to-linux-pipe-reopen-access
+if freeze_windows "$name" 'ready: pipe reopened' --mount "$root" \
+        "$(windows_path "$guest_dir/pipe_reopen_access")" "$guest_dir/$name.go"; then
+    touch "$guest_dir/$name.go"
+    restore_linux "$name" && check_reopened_pipe "$name"
+else
+    fail_case "$name" "the Windows worker wrote no snapshot"
+fi
+
+name=linux-to-windows-pipe-reopen-access
+if freeze_linux "$name" 'ready: pipe reopened' "$linux_worker" "$guest_dir/pipe_reopen_access" "$guest_dir/$name.go"; then
+    touch "$guest_dir/$name.go"
+    restore_windows "$name" --mount "$root" && check_reopened_pipe "$name"
+else
+    fail_case "$name" "the Linux worker wrote no snapshot"
 fi
 
 # /dev/shm's files (SNAPSHOT_TMPFS): the restoring worker's /dev/shm gets them, and the shared

@@ -1,11 +1,14 @@
-// procfs (core/kernfs.h): /proc as the process sees it, generated at open.
+// procfs (core/kernfs.h): /proc as the process sees it.
 
 #include "kernfs.h"
 #include "core/fs/proc_userns.h"
 #include "../abi_wire.h"
 #include "../errno_map.h"
+#include "core/event/pipe.h"
 #include "core/fd/files.h"
+#include "core/fd/sys_file.h"
 #include "core/instance/instance.h"
+#include "core/snapshot/snapshot.h"
 #include "../net/identity.h"
 #include "../net/loopback.h"
 #include "core/task/sys_cred.h"
@@ -225,6 +228,7 @@ enum {
     // INO_DESCRIPTORS, its descriptor links from there up.
     INO_DIRECTORY = 1,
     INO_DESCRIPTORS = 0x1000,
+    INO_FDINFO = INO_DESCRIPTORS + GUEST_FD_LIMIT,
 };
 
 static uint64_t process_ino(int32_t id, unsigned what) { return (uint64_t)(uint32_t)id << 16 | what; }
@@ -659,17 +663,20 @@ static int process_entries_of(const Target *target, KernelDirEntry **entries, si
     return 0;
 }
 
-static int descriptor_entries(const KernelProcFs *fs, const Target *target, KernelDirEntry **entries,
-                              size_t *count) {
+static int descriptor_entries(const KernelProcFs *fs, const Target *target, ProcessEntry kind,
+                              KernelDirEntry **entries, size_t *count) {
     int32_t id = target->view.task.id;
-    if (!(*entries = malloc((GUEST_FD_LIMIT + 2) * sizeof(**entries)))) return -LINUX_ENOMEM;
-    (*entries)[0] = (KernelDirEntry){".", process_ino(id, DIR_FD), KERNEL_DT_DIR};
+    size_t available = 2;
+    for (int fd = guest_fd_next(fs->files, 0); fd >= 0; fd = guest_fd_next(fs->files, fd + 1)) ++available;
+    if (!(*entries = malloc(available * sizeof(**entries)))) return -LINUX_ENOMEM;
+    unsigned base = kind == DIR_FD ? INO_DESCRIPTORS : INO_FDINFO;
+    uint8_t type = kind == DIR_FD ? KERNEL_DT_LNK : KERNEL_DT_REG;
+    (*entries)[0] = (KernelDirEntry){".", process_ino(id, kind), KERNEL_DT_DIR};
     (*entries)[1] = (KernelDirEntry){"..", process_ino(id, INO_DIRECTORY), KERNEL_DT_DIR};
     *count = 2;
-    for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd) {
-        if (!guest_fd_get(fs->files, fd)) continue;
+    for (int fd = guest_fd_next(fs->files, 0); fd >= 0; fd = guest_fd_next(fs->files, fd + 1)) {
         KernelDirEntry *entry = &(*entries)[(*count)++];
-        *entry = (KernelDirEntry){.ino = process_ino(id, INO_DESCRIPTORS + (unsigned)fd), .type = KERNEL_DT_LNK};
+        *entry = (KernelDirEntry){.ino = process_ino(id, base + (unsigned)fd), .type = type};
         snprintf(entry->name, sizeof(entry->name), "%d", fd);
     }
     return 0;
@@ -702,23 +709,202 @@ static GuestFdTable *proc_fds(KernelProcFs *fs) {
     return child ? &child->files : fs->files;
 }
 
+// fdinfo identifies a slot in this process's table. Its open file holds no reference to
+// the description in that slot. Even an unread fdinfo sees what next occupies the slot.
+typedef struct {
+    KernelProcFs *fs;
+    int32_t pid, tid;
+    uint64_t start_ns;
+    int fd;
+    uint32_t uid, gid, open_flags;
+    size_t position, size;
+    char data[128];
+} ProcFdInfo;
+
+static int fill_fdinfo(ProcFdInfo *info) {
+    KernelProcFs *fs = info->fs;
+    if (pid_of(fs) != info->pid) return -LINUX_ENOENT;
+    if (info->tid != info->pid) {
+        KernelPidView view;
+        if (view_of(fs, info->tid, &view) || view.process.id != info->pid ||
+            view.task.start_ns != info->start_ns)
+            return -LINUX_ENOENT;
+    }
+    GuestFileDescription *file = guest_fd_acquire(proc_fds(fs), info->fd);
+    if (!file) return -LINUX_ENOENT;
+    int fd_flags = guest_fd_get_flags(proc_fds(fs), info->fd);
+    const GuestFdResource *resource = guest_file_resource(file);
+    const KernelFileOps *ops = resource->ops;
+    KernelStat status;
+    int error = kernel_file_stat(file, &status);
+    if (error) {
+        guest_file_release(file);
+        return error;
+    }
+    int flags = ops && ops->get_flags ? ops->get_flags(resource->metadata) : 0;
+    if (flags < 0) {
+        guest_file_release(file);
+        return flags;
+    }
+    if (fd_flags & GUEST_FD_CLOEXEC) flags |= KOPEN_CLOEXEC;
+    if (guest_file_async(file)->async) flags |= KOPEN_FASYNC;
+    // Seekable files have a position. A stream's offset is always zero.
+    int64_t offset = ops && ops->lseek && !(flags & KOPEN_PATH) ? ops->lseek(resource->metadata, 0, 1) : 0;
+    char mount[32] = {0};
+    if ((status.mode & 0170000u) == 0010000u && ops && ops->statfs) {
+        KernelStatfs filesystem = {0};
+        if (!ops->statfs(resource->metadata, &filesystem) && filesystem.f_type == KERNEL_PIPEFS_MAGIC)
+            snprintf(mount, sizeof(mount), "mnt_id:\t%d\n", KERNEL_PIPEFS_MOUNT_ID);
+    }
+    guest_file_release(file);
+    int size = snprintf(info->data, sizeof(info->data), "pos:\t%lld\nflags:\t0%o\n%sino:\t%llu\n",
+                        (long long)(offset < 0 ? 0 : offset),
+                        (unsigned)kernel_open_flags_to_arch(fs->machine, (uint64_t)flags), mount,
+                        (unsigned long long)status.ino);
+    if (size < 0 || (size_t)size >= sizeof(info->data)) return -LINUX_EOVERFLOW;
+    info->size = (size_t)size;
+    return 0;
+}
+
+static int64_t fdinfo_read(void *object, void *buffer, size_t length, unsigned flags) {
+    (void)flags;
+    ProcFdInfo *info = object;
+    if (!length) return 0;
+    if (!info->size) {
+        int error = fill_fdinfo(info);
+        if (error) return error;
+    }
+    if (info->position >= info->size) return 0;
+    size_t available = info->size - info->position;
+    if (length > available) length = available;
+    memcpy(buffer, info->data + info->position, length);
+    info->position += length;
+    return (int64_t)length;
+}
+
+static int64_t fdinfo_seek(void *object, int64_t offset, int whence) {
+    ProcFdInfo *info = object;
+    if (whence != 0 && whence != 1) return -LINUX_EINVAL;
+    int64_t position;
+    if (__builtin_add_overflow(whence == 0 ? 0 : (int64_t)info->position, offset, &position) || position < 0)
+        return -LINUX_EINVAL;
+    if ((uint64_t)position > SIZE_MAX) return -LINUX_EOVERFLOW;
+    if (!position && (whence == 0 || offset)) info->size = 0;
+    info->position = (size_t)position;
+    return position;
+}
+
+static int64_t fdinfo_pread(void *object, void *buffer, size_t length, int64_t offset) {
+    ProcFdInfo info = *(const ProcFdInfo *)object;
+    if (offset < 0 || (uint64_t)offset > SIZE_MAX) return -LINUX_EINVAL;
+    info.size = 0;
+    info.position = (size_t)offset;
+    return fdinfo_read(&info, buffer, length, 0);
+}
+
+static int fdinfo_stat(void *object, KernelStat *out) {
+    const ProcFdInfo *info = object;
+    *out = (KernelStat){.ino = process_ino(info->tid, INO_FDINFO + (unsigned)info->fd), .mode = 0100444u,
+                        .nlink = 1, .uid = info->uid, .gid = info->gid, .blksize = 4096};
+    return 0;
+}
+
+static int fdinfo_statfs(void *object, KernelStatfs *out) {
+    (void)object;
+    *out = (KernelStatfs){.f_type = LINUX_PROC_SUPER_MAGIC, .f_bsize = 4096, .f_frsize = 4096, .f_namelen = 255};
+    return 0;
+}
+
+static int fdinfo_get_flags(void *object) { return (int)((ProcFdInfo *)object)->open_flags; }
+
+static int fdinfo_set_flags(void *object, unsigned flags) {
+    ProcFdInfo *info = object;
+    info->open_flags = (info->open_flags & KOPEN_PATH) | (flags & KOPEN_NONBLOCK);
+    return 0;
+}
+
+static int fdinfo_snapshot(void *object, SnapshotWriter *out) {
+    const ProcFdInfo *info = object;
+    snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_PROC_FDINFO);
+    snapshot_put_u32(out, (uint32_t)info->pid);
+    snapshot_put_u32(out, (uint32_t)info->tid);
+    snapshot_put_u64(out, info->start_ns);
+    snapshot_put_u32(out, (uint32_t)info->fd);
+    snapshot_put_u32(out, info->uid);
+    snapshot_put_u32(out, info->gid);
+    snapshot_put_u32(out, info->open_flags);
+    snapshot_put_u64(out, info->position);
+    snapshot_put_u32(out, (uint32_t)info->size);
+    snapshot_put_bytes(out, info->data, info->size);
+    return 0;
+}
+
+static const KernelFileOps fdinfo_ops = {
+    .scope = KSCOPE_PROCESS,
+    .read = fdinfo_read,
+    .pread = fdinfo_pread,
+    .lseek = fdinfo_seek,
+    .stat = fdinfo_stat,
+    .statfs = fdinfo_statfs,
+    .get_flags = fdinfo_get_flags,
+    .set_flags = fdinfo_set_flags,
+    .snapshot = fdinfo_snapshot,
+    .close = free,
+};
+
+static int fdinfo_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, GuestFdResource *out) {
+    (void)version;
+    if (!restore->proc) return -LINUX_ENODEV;
+    ProcFdInfo info = {.fs = restore->proc};
+    info.pid = (int32_t)snapshot_get_u32(in);
+    info.tid = (int32_t)snapshot_get_u32(in);
+    info.start_ns = snapshot_get_u64(in);
+    uint32_t fd = snapshot_get_u32(in);
+    info.uid = snapshot_get_u32(in);
+    info.gid = snapshot_get_u32(in);
+    info.open_flags = snapshot_get_u32(in);
+    uint64_t position = snapshot_get_u64(in);
+    info.size = snapshot_get_u32(in);
+    if (info.pid <= 0 || info.tid <= 0 || fd >= GUEST_FD_LIMIT || position > INT64_MAX ||
+        position > SIZE_MAX || info.size > sizeof(info.data) ||
+        (info.open_flags & ~(KOPEN_PATH | KOPEN_NONBLOCK)))
+        return -LINUX_EINVAL;
+    info.fd = (int)fd;
+    info.position = (size_t)position;
+    snapshot_get_bytes(in, info.data, info.size);
+    if (in->error) return in->error;
+    ProcFdInfo *file = malloc(sizeof(*file));
+    if (!file) return -LINUX_ENOMEM;
+    *file = info;
+    *out = (GuestFdResource){.metadata = file, .kind = GUEST_FILE_KERNEL, .ops = &fdinfo_ops};
+    return 0;
+}
+
+const KernelSnapshotFileKind kernel_proc_fdinfo_snapshot_kind = {KERNEL_SNAPSHOT_FILE_PROC_FDINFO, 0, fdinfo_restore, NULL};
+
+static int open_fdinfo(KernelProcFs *fs, const Target *target, int fd, uint64_t flags, KernelOpened *out) {
+    if (fd < 0 || !guest_fd_get(proc_fds(fs), fd)) return -LINUX_ENOENT;
+    if (flags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+    if ((flags & KOPEN_ACCMODE) != KOPEN_RDONLY) return -LINUX_EACCES;
+    ProcFdInfo *info = malloc(sizeof(*info));
+    if (!info) return -LINUX_ENOMEM;
+    const KernelPidRecord *task = &target->view.task;
+    *info = (ProcFdInfo){.fs = fs, .pid = target->view.process.id, .tid = task->id, .start_ns = task->start_ns,
+                         .fd = fd, .uid = task->cred.euid, .gid = task->cred.egid,
+                         .open_flags = (unsigned)(flags & (KOPEN_PATH | KOPEN_NONBLOCK))};
+    *out = (KernelOpened){.resource = {.metadata = info, .kind = GUEST_FILE_KERNEL, .ops = &fdinfo_ops}};
+    return 0;
+}
+
 // A retained fdinfo directory is bound to one process generation. Once that process exits,
 // the directory remains a usable (empty) root even if its PID is allocated again.
 static int fdinfo_open(KernelProcFs *fs, int32_t pid, uintptr_t tag, int live, const char *name, uint64_t flags,
                        uint32_t uid, uint32_t gid, KernelOpened *out) {
     uint64_t ino = process_ino(pid, DIR_FDINFO);
     if (*name) {
-        int fd = descriptor_number(name);
-        const GuestFdResource *file = live && fd >= 0 ? guest_fd_get(proc_fds(fs), fd) : NULL;
-        if (!file) return -LINUX_ENOENT;
-        char *data = malloc(128);
-        if (!data) return -LINUX_ENOMEM;
-        int status = file->ops && file->ops->get_flags ? file->ops->get_flags(file->metadata) : 0;
-        int64_t offset = file->ops && file->ops->lseek ? file->ops->lseek(file->metadata, 0, 1) : 0;
-        int length = snprintf(data, 128, "pos:\t%lld\nflags:\t0%o\n", (long long)(offset < 0 ? 0 : offset),
-                              status < 0 ? 0u : (unsigned)status);
-        return kernel_blob_open(data, (size_t)length, process_ino(pid, INO_DESCRIPTORS + (unsigned)fd),
-                                LINUX_PROC_SUPER_MAGIC, flags, out);
+        Target target = {0};
+        if (!live || view_of(fs, pid, &target.view)) return -LINUX_ENOENT;
+        return open_fdinfo(fs, &target, descriptor_number(name), flags, out);
     }
     KernelDirEntry *entries = calloc(live ? GUEST_FD_LIMIT + 2u : 2u, sizeof(*entries));
     if (!entries) return -LINUX_ENOMEM;
@@ -729,7 +915,7 @@ static int fdinfo_open(KernelProcFs *fs, int32_t pid, uintptr_t tag, int live, c
     for (int fd = 0; live && fd < GUEST_FD_LIMIT; ++fd) {
         if (!guest_fd_get(fds, fd)) continue;
         KernelDirEntry *entry = &entries[count++];
-        *entry = (KernelDirEntry){.ino = process_ino(pid, INO_DESCRIPTORS + (unsigned)fd), .type = KERNEL_DT_REG};
+        *entry = (KernelDirEntry){.ino = process_ino(pid, INO_FDINFO + (unsigned)fd), .type = KERNEL_DT_REG};
         snprintf(entry->name, sizeof(entry->name), "%d", fd);
     }
     char path[48];
@@ -818,6 +1004,7 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
         return kernel_proc_userns_open(fs->files, id, process_ino(id, what), kind, (unsigned)kflags, out);
     }
     if (kflags & KOPEN_CREAT) return -LINUX_EACCES;
+    if (what == DIR_FDINFO && slash) return open_fdinfo(fs, &target, descriptor_number(slash + 1), kflags, out);
     if (what == DIR_FDINFO)
         return fdinfo_open(fs, target.view.process.id, (uintptr_t)(target.view.process.start_ns + 1), target.own,
                            slash ? slash + 1 : "", kflags, target.view.process.cred.euid, target.view.process.cred.egid,
@@ -857,8 +1044,8 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
     }
     if (what == DIR_FD || what == DIR_TASK) {
         ino = process_ino(what == DIR_TASK ? target.view.process.id : id, what);
-        error = what == DIR_FD ? descriptor_entries(fs, &target, &entries, &count)
-                               : task_entries(fs, &target, &entries, &count);
+        error = what == DIR_TASK ? task_entries(fs, &target, &entries, &count)
+                                 : descriptor_entries(fs, &target, what, &entries, &count);
         if (error) return error;
         return kernel_listing_open(fs, path, entries, count, ino, LINUX_PROC_SUPER_MAGIC, kflags, out);
     }
@@ -892,7 +1079,7 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
         if (!*relative) return directory_stat(out, process_ino(pid, DIR_FDINFO), 0040500u, 2), 0;
         int fd = descriptor_number(relative);
         if (!live || fd < 0 || !guest_fd_get(proc_fds(fs), fd)) return -LINUX_ENOENT;
-        return directory_stat(out, process_ino(pid, INO_DESCRIPTORS + (unsigned)fd), 0100400u, 1), 0;
+        return directory_stat(out, process_ino(pid, INO_FDINFO + (unsigned)fd), 0100400u, 1), 0;
     }
     char path[KERNEL_PATH_MAX];
     int error = kernel_generated_path(dir, relative, path, sizeof(path));
@@ -951,14 +1138,14 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
     if (what == DIR_FD && slash) {
         if (!target.own) return -LINUX_EACCES;
         int fd = descriptor_number(slash + 1);
-        if (fd < 0 || !guest_fd_get(fs->files, fd)) return -LINUX_ENOENT;
+        if (fd < 0 || !guest_fd_get(proc_fds(fs), fd)) return -LINUX_ENOENT;
         if (!nofollow) return KERNEL_FS_STAT_OPENED;
         return directory_stat(out, process_ino(id, INO_DESCRIPTORS + (unsigned)fd), 0120700u, 1), 0;
     }
     if (what == DIR_FDINFO && slash) {
         int fd = descriptor_number(slash + 1);
         if (!target.own || fd < 0 || !guest_fd_get(proc_fds(fs), fd)) return -LINUX_ENOENT;
-        return directory_stat(out, process_ino(id, INO_DESCRIPTORS + (unsigned)fd), 0100400u, 1), 0;
+        return directory_stat(out, process_ino(id, INO_FDINFO + (unsigned)fd), 0100400u, 1), 0;
     }
     if (slash) return -LINUX_ENOENT;
     switch (what) {
@@ -1048,7 +1235,7 @@ static int64_t procfs_readlink(void *instance, KernelFsNode dir, const char *rel
     }
     if (what != DIR_FD || !slash) return -LINUX_EINVAL;
     int fd = descriptor_number(slash + 1);
-    const GuestFdResource *resource = fd < 0 ? NULL : guest_fd_get(fs->files, fd);
+    const GuestFdResource *resource = fd < 0 ? NULL : guest_fd_get(proc_fds(fs), fd);
     if (!resource) return -LINUX_ENOENT;
     // A file of a mounted file system has its path; any other object names itself.
     if ((!fs->mounts || kernel_files_describe_file(fs->mounts, resource, link, sizeof(link))) &&

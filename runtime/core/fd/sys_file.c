@@ -11,9 +11,11 @@
 #include "core/instance/instance.h"
 #include "core/net/identity.h"
 #include "core/event/pipe.h"
+#include "core/event/shared_pipe.h"
 #include "core/fs/sys_mount.h"
 #include "core/fd/owner.h"
 #include "core/task/sys_cred.h"
+#include "core/task/task.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -178,6 +180,19 @@ static int stat_at(KernelFiles *files, const GuestMemory *memory, uint64_t dirfd
 // search skips the stats a check would need.
 
 static const KernelCredentials *caller(void) { return kernel_cred_current(); }
+
+int kernel_files_pipe(Instance *instance, GuestFdTable *files, const GuestMemory *memory,
+                      uint64_t output, uint64_t flags) {
+    if (flags & ~(uint64_t)(KOPEN_NONBLOCK | KOPEN_CLOEXEC)) return -LINUX_EINVAL;
+    int fds[2];
+    if (guest_memory_prefix(memory, (GuestAddress){output}, sizeof(fds), GUEST_WRITE) != sizeof(fds))
+        return -LINUX_EFAULT;
+    const KernelCredentials *cred = caller();
+    int error = kernel_shared_pipe_create(instance, files, flags, cred->fsuid, cred->fsgid, fds);
+    if (error) return error;
+    memcpy(guest_memory_data(memory, output), fds, sizeof(fds));
+    return 0;
+}
 
 static int decides_itself(const KernelPath *path) {
     const KernelMount *mount = path->mount;
@@ -958,6 +973,12 @@ static int64_t sys_getcwd(KernelFiles *files, const GuestMemory *memory, const u
     if (!resource->ops || !resource->ops->slot) return (missing);                 \
     void *object = resource->metadata;
 
+static int opened_file_flags(const GuestFdResource *resource) {
+    if (!resource) return -LINUX_EBADF;
+    int flags = guest_resource_open_flags(resource);
+    return flags >= 0 && (flags & KOPEN_PATH) ? -LINUX_EBADF : flags;
+}
+
 // The records getdents64 wrote (linux_dirent64), rewritten in place as the old getdents writes
 // them (linux_dirent): the name one byte earlier, and the type in the record's last byte. Each
 // record keeps its length: both layouts take 8 + 8 + 2 bytes, the name, its NUL and the type,
@@ -978,14 +999,17 @@ static void old_dirents(unsigned char *records, size_t length) {
 
 // getdents64(fd, buffer, size); with args[3], the old getdents.
 static int64_t sys_getdents(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
-    WITH_SLOT(files, args[0], getdents, -LINUX_ENOTDIR)
+    const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
+    int flags = opened_file_flags(resource);
+    if (flags < 0) return flags;
+    if (!resource->ops || !resource->ops->getdents) return -LINUX_ENOTDIR;
     size_t capacity = args[2] < GUEST_STREAM_CHUNK ? (size_t)args[2] : GUEST_STREAM_CHUNK;
     if (guest_memory_prefix(memory, (GuestAddress){args[1]}, capacity, GUEST_WRITE) != capacity) return -LINUX_EFAULT;
     // A C library's usual buffer (musl's 2 KiB, glibc's 32 KiB) on the stack when it is small.
     unsigned char small[4096];
     void *buffer = capacity <= sizeof(small) ? small : malloc(capacity);
     if (!buffer) return -LINUX_ENOMEM;
-    int64_t result = resource->ops->getdents(object, buffer, capacity);
+    int64_t result = resource->ops->getdents(resource->metadata, buffer, capacity);
     if (result > 0 && args[3]) old_dirents(buffer, (size_t)result);
     if (result > 0) memcpy(guest_memory_data(memory, args[1]), buffer, (size_t)result);
     if (buffer != small) free(buffer);
@@ -998,9 +1022,21 @@ static int64_t sys_lseek(KernelFiles *files, const uint64_t args[6]) {
     return resource->ops->lseek(object, (int64_t)args[1], (int)args[2]);
 }
 
+int kernel_file_positioned_error(const GuestFdResource *resource, int writing) {
+    int flags = opened_file_flags(resource);
+    if (flags < 0) return flags;
+    const KernelFileOps *ops = resource->ops;
+    if (!ops || (writing ? !ops->pwrite : !ops->pread)) return -LINUX_ESPIPE;
+    if (ops->positioned_io) {
+        int error = ops->positioned_io(resource->metadata);
+        if (error) return error;
+    }
+    unsigned access = (unsigned)flags & KOPEN_ACCMODE;
+    return (writing ? access == KOPEN_RDONLY : access == KOPEN_WRONLY) ? -LINUX_EBADF : 0;
+}
+
 int64_t kernel_files_transfer_at(const GuestMemory *memory, GuestFdResource resource, const GuestIOVec *vectors,
                                  size_t count, int writing, int64_t offset) {
-    if (!resource.ops || (writing ? !resource.ops->pwrite : !resource.ops->pread)) return -LINUX_ESPIPE;
     size_t total = 0;
     for (size_t index = 0; index < count; ++index) total += (size_t)vectors[index].length;
     if (!total) return 0;
@@ -1029,16 +1065,25 @@ int64_t kernel_files_transfer_at(const GuestMemory *memory, GuestFdResource reso
     return done ? (int64_t)done : result;
 }
 
-// pread(fd, buffer, count, offset) and pwrite: one vector, checked already.
 static int64_t sys_pread_pwrite(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6], int writing) {
-    const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
-    if (!resource) return -LINUX_EBADF;
-    GuestIOVec vector = {{args[1]}, args[2]};
-    return kernel_files_transfer_at(memory, *resource, &vector, 1, writing, (int64_t)args[3]);
-}
-
-static int get_open_flags(const GuestFdResource *resource) {
-    return resource->ops && resource->ops->get_flags ? resource->ops->get_flags(resource->metadata) : KOPEN_RDWR;
+    int64_t offset = (int64_t)args[3];
+    if (offset < 0) return -LINUX_EINVAL;
+    GuestFileDescription *file = guest_fd_acquire(files->table, (int)(uint32_t)args[0]);
+    if (!file) return -LINUX_EBADF;
+    const GuestFdResource *resource = guest_file_resource(file);
+    int64_t result = kernel_file_positioned_error(resource, writing);
+    if (!result) {
+        size_t max_count = (size_t)INT32_MAX & ~(memory->page_size - 1);
+        size_t requested = args[2] > max_count ? max_count : (size_t)args[2];
+        GuestAddress address = {args[1]};
+        size_t valid = requested
+            ? guest_memory_prefix(memory, address, requested, writing ? GUEST_READ : GUEST_WRITE) : 0;
+        GuestIOVec vector = {address, valid};
+        result = requested && !valid ? -LINUX_EFAULT
+                                     : kernel_files_transfer_at(memory, *resource, &vector, 1, writing, offset);
+    }
+    guest_file_release(file);
+    return result;
 }
 
 static int set_open_flags(const GuestFdResource *resource, unsigned flags) {
@@ -1097,7 +1142,7 @@ static int64_t sys_fallocate(KernelFiles *files, const uint64_t args[6]) {
     if ((status.mode & MODE_TYPE) == MODE_FIFO) return -LINUX_ESPIPE;
     if ((status.mode & MODE_TYPE) != MODE_REGULAR || !resource->ops || !resource->ops->ftruncate)
         return -LINUX_ENODEV;
-    if ((get_open_flags(resource) & KOPEN_ACCMODE) == KOPEN_RDONLY) return -LINUX_EBADF;
+    if ((guest_resource_open_flags(resource) & KOPEN_ACCMODE) == KOPEN_RDONLY) return -LINUX_EBADF;
     if (args[1] & KEEP_SIZE || offset + length <= status.size) return 0;
     return resource->ops->ftruncate(resource->metadata, offset + length);
 }
@@ -1137,22 +1182,20 @@ static int lock_in_instance(KernelFiles *files, const GuestFdResource *resource,
     KernelLockRecord request = {.file = {stat.dev, stat.ino}, .start = start, .end = end, .kind = kind,
                                 .owner = kind == KERNEL_LOCK_POSIX ? (uint64_t)process->pid :
                                          kernel_lock_description_owner(id),
-                                .pid = kind == KERNEL_LOCK_POSIX ? process->pid : -1};
-    int result = kernel_instance_file_lock(instance, &request, mode, type, conflict, files->block);
-    if (!result && kind == KERNEL_LOCK_POSIX && mode != KERNEL_LOCK_TEST && type != LINUX_F_UNLCK)
-        files->table->posix_lock_pid = process->pid;
-    return result;
+                                .pid = kind == KERNEL_LOCK_POSIX ? process->pid : -1,
+                                .lock_namespace = (uint16_t)resource->ops->lock_namespace};
+    return kernel_instance_file_lock(instance, &request, mode, type, conflict, files->block);
 }
 
 static int64_t sys_flock(KernelFiles *files, const uint64_t args[6]) {
+    int fd = (int)args[0];
+    const GuestFdResource *resource = guest_fd_get(files->table, fd);
+    int flags = opened_file_flags(resource);
+    if (flags < 0) return flags;
     int operation = (int)args[1];
     int kind = operation & ~LINUX_LOCK_NB;
-    if (kind != LINUX_LOCK_SH && kind != LINUX_LOCK_EX && kind != LINUX_LOCK_UN) {
-        return guest_fd_get(files->table, (int)args[0]) ? -LINUX_EINVAL : -LINUX_EBADF;
-    }
-    GuestFileDescription *file = guest_fd_acquire(files->table, (int)args[0]);
-    if (!file) return -LINUX_EBADF;
-    const GuestFdResource *resource = guest_file_resource(file);
+    if (kind != LINUX_LOCK_SH && kind != LINUX_LOCK_EX && kind != LINUX_LOCK_UN) return -LINUX_EINVAL;
+    GuestFileDescription *file = guest_fd_acquire(files->table, fd);
     KernelLockMode mode = operation & LINUX_LOCK_NB ? KERNEL_LOCK_TRY : KERNEL_LOCK_WAIT;
     int type = kernel_flock_type(operation);
     int result = lock_in_instance(files, resource, KERNEL_LOCK_FLOCK, mode, type, 0, INT64_MAX, NULL);
@@ -1178,6 +1221,13 @@ static int lock_in_core(KernelFiles *files, const GuestFdResource *resource, con
     int64_t base = 0;
     if (request->whence == 1) { // SEEK_CUR
         base = resource->ops && resource->ops->lseek ? resource->ops->lseek(resource->metadata, 0, 1) : -LINUX_ESPIPE;
+        if (base == -LINUX_ESPIPE) {
+            // Pipe and socket positions stay at zero, which fcntl can use for a lock range.
+            KernelStat status;
+            if (!stat_resource(resource, &status) &&
+                ((status.mode & MODE_TYPE) == MODE_FIFO || (status.mode & MODE_TYPE) == MODE_SOCKET))
+                base = 0;
+        }
         if (base < 0) return (int)base;
     } else if (request->whence == 2) { // SEEK_END
         KernelStat status;
@@ -1216,9 +1266,9 @@ static int lock_in_core(KernelFiles *files, const GuestFdResource *resource, con
 }
 
 // F_GETLK, F_SETLK, F_SETLKW and their F_OFD_ forms, with the struct flock at `address`.
-static int64_t sys_fcntl_lock(KernelFiles *files, const GuestMemory *memory, int fd, int command, uint64_t address) {
+static int64_t sys_fcntl_lock(KernelFiles *files, const GuestMemory *memory, int fd, int flags,
+                              int command, uint64_t address) {
     LinuxFlock request;
-    if (!guest_fd_get(files->table, fd)) return -LINUX_EBADF;
     if (get(memory, address, &request, sizeof(request))) return -LINUX_EFAULT;
     int testing = command == LINUX_F_GETLK || command == LINUX_F_OFD_GETLK;
     if (request.type != LINUX_F_RDLCK && request.type != LINUX_F_WRLCK && request.type != LINUX_F_UNLCK)
@@ -1228,45 +1278,75 @@ static int64_t sys_fcntl_lock(KernelFiles *files, const GuestMemory *memory, int
         return -LINUX_EINVAL;
     GuestFileDescription *file = guest_fd_acquire(files->table, fd);
     const GuestFdResource *resource = guest_file_resource(file);
-    int access = get_open_flags(resource) & KOPEN_ACCMODE;
+    int access = flags & KOPEN_ACCMODE;
+    LinuxFlock answer = request;
     int result;
     int instance_pid = 0;
     if (!testing && ((request.type == LINUX_F_RDLCK && access == KOPEN_WRONLY) ||
                      (request.type == LINUX_F_WRLCK && access == KOPEN_RDONLY))) {
         result = -LINUX_EBADF; // a lock needs the access it guards
     } else {
-        result = lock_in_core(files, resource, file, command, &request, &instance_pid);
+        result = lock_in_core(files, resource, file, command, &answer, &instance_pid);
+    }
+    if (!result && !testing && command < LINUX_F_OFD_GETLK && request.type != LINUX_F_UNLCK && kernel_current) {
+        files->table->posix_lock_pid = kernel_current->process->pid;
+        // A blocking request can complete after another thread closed or replaced its FD.
+        if (guest_fd_file(files->table, fd) != file) {
+            kernel_file_locks_close_fd(files->table, resource);
+            result = -LINUX_EBADF;
+        }
     }
     guest_file_release(file);
-    // A host lock names its owner by host pid: the guest sees its own pid for it.
-    if (!result && testing && !instance_pid && request.pid > 0) request.pid = kernel_pid_of_host(request.pid);
-    if (!result && testing) result = put(memory, address, &request, sizeof(request));
-    return result;
+    if (result || !testing) return result;
+    if (answer.type == LINUX_F_UNLCK) {
+        // With no conflict, Linux returns the original request with only l_type changed.
+        request.type = LINUX_F_UNLCK;
+        return put(memory, address, &request, sizeof(request));
+    }
+    if (!instance_pid && answer.pid > 0) answer.pid = kernel_pid_of_host(answer.pid);
+    return put(memory, address, &answer, sizeof(answer));
 }
 
-// F_GETFL, F_SETFL (KOPEN_* flags, core/syscall.c converts them) and the commands core/syscall.c
-// leaves to the host.
+static int64_t fcntl_pipe_capacity(const GuestFdResource *resource, int resize, uint32_t requested) {
+    KernelStat status;
+    int error = stat_resource(resource, &status);
+    if (error) return error;
+    if ((status.mode & MODE_TYPE) != MODE_FIFO) return -LINUX_EBADF;
+
+    uint32_t capacity = 0;
+    if (resize) {
+        if (requested > (UINT32_C(1) << 31)) return -LINUX_EINVAL;
+        // Linux rounds to a power of two and needs at least one guest page.
+        capacity = 4096;
+        while (capacity < requested) capacity <<= 1;
+    }
+    if (!resource->ops || !resource->ops->pipe_capacity) return -LINUX_EOPNOTSUPP;
+    return resource->ops->pipe_capacity(resource->metadata, capacity);
+}
+
+// File-level fcntl commands. core/syscall.c handles descriptor duplication and FD flags.
 static int64_t sys_fcntl(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     enum { GETFL = 3, SETFL = 4, SETPIPE_SZ = 1031, GETPIPE_SZ = 1032 };
     int fd = (int)args[0];
     const GuestFdResource *resource = guest_fd_get(files->table, fd);
     if (!resource) return -LINUX_EBADF;
-    switch (args[1]) {
-    case GETFL: {
-        int flags = get_open_flags(resource);
-        return flags >= 0 && kernel_fasync_on(files->table, fd) ? flags | (int)KOPEN_FASYNC : flags;
+    int flags = guest_resource_open_flags(resource);
+    if (flags < 0) return flags;
+    if (args[1] == GETFL) {
+        if (!(flags & KOPEN_PATH) && kernel_fasync_on(files->table, fd)) flags |= (int)KOPEN_FASYNC;
+        return flags;
     }
+    if (flags & KOPEN_PATH) return -LINUX_EBADF;
+    switch (args[1]) {
     case SETFL: {
-        int current = get_open_flags(resource);
-        if (current < 0) return current;
         unsigned changeable = KOPEN_APPEND | KOPEN_NONBLOCK | KOPEN_FASYNC | KOPEN_DIRECT | KOPEN_NOATIME;
         // O_ASYNC: signal-driven I/O (core/fd/fasync.h), which the file's own flags need not keep.
         int async = (args[2] & KOPEN_FASYNC) != 0;
-        if (kernel_current && async != kernel_fasync_on(files->table, fd)) {
+        if (kernel_current) {
             int error = kernel_fasync_set(kernel_current, files->table, fd, async);
             if (error) return error;
         }
-        return set_open_flags(resource, ((unsigned)current & ~changeable) | ((unsigned)args[2] & changeable));
+        return set_open_flags(resource, ((unsigned)flags & ~changeable) | ((unsigned)args[2] & changeable));
     }
     case LINUX_F_SETOWN:
     case LINUX_F_GETOWN:
@@ -1285,10 +1365,10 @@ static int64_t sys_fcntl(KernelFiles *files, const GuestMemory *memory, const ui
     case LINUX_F_OFD_GETLK:
     case LINUX_F_OFD_SETLK:
     case LINUX_F_OFD_SETLKW:
-        return sys_fcntl_lock(files, memory, (int)args[0], (int)args[1], args[2]);
+        return sys_fcntl_lock(files, memory, fd, flags, (int)args[1], args[2]);
     case SETPIPE_SZ:
     case GETPIPE_SZ:
-        return KERNEL_PIPE_CAP;
+        return fcntl_pipe_capacity(resource, args[1] == SETPIPE_SZ, (uint32_t)args[2]);
     default:
         return resource->ops && resource->ops->fcntl
             ? resource->ops->fcntl(resource->metadata, (uint32_t)args[1], args[2]) : -LINUX_EINVAL;
@@ -1318,7 +1398,8 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
     };
     int fd = (int)args[0];
     const GuestFdResource *resource = guest_fd_get(files->table, fd);
-    if (!resource) return -LINUX_EBADF;
+    int current = opened_file_flags(resource);
+    if (current < 0) return current;
     uint32_t request = (uint32_t)args[1];
     switch (request) {
     case KERNEL_FIOCLEX: return guest_fd_set_flags(files->table, fd, GUEST_FD_CLOEXEC);
@@ -1326,17 +1407,13 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
     case KERNEL_FIONBIO: {
         int32_t enable;
         if (get(memory, args[2], &enable, sizeof(enable))) return -LINUX_EFAULT;
-        int current = get_open_flags(resource);
-        if (current < 0) return current;
         unsigned flags = enable ? (unsigned)current | KOPEN_NONBLOCK : (unsigned)current & ~KOPEN_NONBLOCK;
         return set_open_flags(resource, flags);
     }
     case KERNEL_FIOASYNC: { // O_ASYNC, as fcntl's F_SETFL sets it (nginx's channels to its workers)
         int32_t enable;
         if (get(memory, args[2], &enable, sizeof(enable))) return -LINUX_EFAULT;
-        int current = get_open_flags(resource);
-        if (current < 0) return current;
-        if (kernel_current && (enable != 0) != kernel_fasync_on(files->table, fd)) {
+        if (kernel_current) {
             int error = kernel_fasync_set(kernel_current, files->table, fd, enable != 0);
             if (error) return error;
         }
@@ -1565,20 +1642,24 @@ int64_t kernel_files_transfer(KernelFiles *files, const GuestMemory *memory, Gue
     }
     int64_t done = writing ? guest_stream_writev(memory, resource, vectors, count, stream_transfer, files)
                            : guest_stream_readv(memory, resource, vectors, count, stream_transfer, files);
-    // One pass moves at most guest_stream_limit bytes. A regular file takes or gives the whole
-    // count, as on Linux, where nothing retries a short write: Python's importlib writes a
-    // resource it extracts with one os.write (pip's CA bundle).
+    // The staging limit is not a short I/O result for regular files or blocking pipe writes.
+    // A blocking pipe write can also fill the available space partway through a staging chunk.
     size_t limit = guest_stream_limit(resource), wanted = 0;
     for (size_t index = 0; index < count; ++index) wanted += (size_t)vectors[index].length;
     KernelStat status;
-    if (done != (int64_t)limit || wanted <= limit || stat_resource(&resource, &status) ||
-        (status.mode & MODE_TYPE) != MODE_REGULAR)
+    if (done <= 0 || wanted <= (size_t)done || (!writing && done != (int64_t)limit) ||
+        stat_resource(&resource, &status))
+        return done;
+    unsigned type = status.mode & MODE_TYPE;
+    int blocking_pipe = writing && type == MODE_FIFO && !(guest_resource_open_flags(&resource) & KOPEN_NONBLOCK);
+    if (!blocking_pipe && (done != (int64_t)limit || type != MODE_REGULAR))
         return done;
     GuestIOVec *rest = malloc(count * sizeof(*rest));
     if (!rest) return done;
     memcpy(rest, vectors, count * sizeof(*rest));
     size_t first = 0, moved = (size_t)done;
-    for (int64_t pass = done; pass == (int64_t)limit && moved < wanted;) {
+    for (int64_t pass = done; pass > 0 && moved < wanted && (blocking_pipe || pass == (int64_t)limit);) {
+        if (blocking_pipe && kernel_current && kernel_signal_deliverable(kernel_current)) break;
         // Skip what the last pass moved.
         for (size_t skip = (size_t)pass; skip && first < count; ++first) {
             if (rest[first].length > skip) {

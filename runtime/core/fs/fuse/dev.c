@@ -84,9 +84,9 @@ static int64_t device_write(void *object, const void *buffer, size_t length, uns
 
 static uint32_t device_poll_mask(void *object) {
     FuseDevice *device = object;
-    if (!device->conn.channel) return GUEST_EVENT_OUT;
-    uint32_t mask = GUEST_EVENT_OUT;
-    if (kernel_fuse_conn_ready(&device->conn)) mask |= GUEST_EVENT_IN;
+    if (!device->conn.channel) return GUEST_EVENT_OUT | GUEST_EVENT_WRNORM;
+    uint32_t mask = GUEST_EVENT_OUT | GUEST_EVENT_WRNORM;
+    if (kernel_fuse_conn_ready(&device->conn)) mask |= GUEST_EVENT_IN | GUEST_EVENT_RDNORM;
     if (kernel_channel_aborted(device->conn.channels, device->conn.channel)) mask |= GUEST_EVENT_ERR;
     return mask;
 }

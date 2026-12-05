@@ -466,11 +466,16 @@ DWORD windows_broker_open_with_serial(PSID sandbox, const WindowsSerialConfig *s
     if (!SetInformationJobObject(broker.job, JobObjectAssociateCompletionPortInformation, &port, sizeof(port)))
         return GetLastError();
     SECURITY_ATTRIBUTES inherit = {sizeof(inherit), NULL, TRUE};
-    broker.section = CreateFileMappingW(INVALID_HANDLE_VALUE, &inherit, PAGE_READWRITE, 0,
+    broker.section = CreateFileMappingW(INVALID_HANDLE_VALUE, &inherit, PAGE_READWRITE | SEC_RESERVE, 0,
                                         sizeof(WindowsSharedInstance), NULL);
     if (!broker.section) return GetLastError();
-    KernelInstanceShared *shared = MapViewOfFile(broker.section, FILE_MAP_WRITE, 0, 0, sizeof(KernelInstanceShared));
-    if (!shared) return GetLastError();
+    WindowsSharedInstance *mapped = MapViewOfFile(broker.section, FILE_MAP_WRITE, 0, 0, sizeof(*mapped));
+    if (!mapped) return GetLastError();
+    KernelInstanceShared *shared = &mapped->kernel;
+    // Commit the existing instance state and channel buffers. Pipe payload pages stay reserved.
+    if (!VirtualAlloc(shared, offsetof(KernelInstanceShared, pipe_payloads), MEM_COMMIT, PAGE_READWRITE) ||
+        !VirtualAlloc(&mapped->checkpoint, sizeof(mapped->checkpoint), MEM_COMMIT, PAGE_READWRITE))
+        return GetLastError();
     if (kernel_local_instance_init(&broker.instance, shared, 1, windows_process_table_host(), kernel_wake_host(), NULL))
         return ERROR_INVALID_DATA;
     broker.instance.instance.release_handle = release_own;

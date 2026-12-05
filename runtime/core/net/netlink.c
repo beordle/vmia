@@ -502,7 +502,8 @@ static uint32_t nl_poll_mask(void *obj) {
     bool camera = nl->uevent_watch.point && (nl->groups & 1) &&
                   kernel_camera_event_pending(nl->instance, nl->camera_cursor);
     bool udev = nl->uevent_watch.point && udev_pending(nl);
-    uint32_t mask = GUEST_EVENT_OUT | (nl->head || camera || udev ? GUEST_EVENT_IN : 0);
+    uint32_t mask = GUEST_EVENT_OUT | GUEST_EVENT_WRNORM;
+    if (nl->head || camera || udev) mask |= GUEST_EVENT_IN | GUEST_EVENT_RDNORM;
     kernel_mutex_unlock(&nl->lock);
     return mask;
 }

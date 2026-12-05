@@ -21,6 +21,116 @@ static int new_instance(KernelLocalInstance *local) {
     return kernel_local_instance_init(local, &shared, 1, NULL, NULL, NULL);
 }
 
+typedef struct {
+    Instance *instance;
+    KernelLockRecord parent, child;
+    unsigned notices;
+} ExitLockCheck;
+
+static void check_locks_at_exit_notice(void *context, const KernelPidNotice *notice) {
+    ExitLockCheck *check = context;
+    if (!notice->signal) return;
+    KernelLockRecord request = check->parent, conflict;
+    request.start = check->child.start;
+    request.end = check->child.end;
+    CHECK_EQ(kernel_instance_file_lock(check->instance, &request, KERNEL_LOCK_TEST, LINUX_F_WRLCK,
+                                       &conflict, NULL), 0);
+    request = check->parent;
+    request.owner = request.pid = 3;
+    CHECK_EQ(kernel_instance_file_lock(check->instance, &request, KERNEL_LOCK_TEST, LINUX_F_WRLCK,
+                                       &conflict, NULL), -LINUX_EAGAIN);
+    CHECK_EQ(conflict.pid, check->parent.pid);
+    ++check->notices;
+}
+
+static void check_locks_released_before_exit_notice(void) {
+    KernelLocalInstance local;
+    ExitLockCheck check = {.instance = &local.instance,
+                           .parent = {.file = {1, 2}, .start = 0, .end = 1, .kind = KERNEL_LOCK_POSIX, .owner = 1, .pid = 1},
+                           .child = {.file = {1, 2}, .start = 8, .end = 9, .kind = KERNEL_LOCK_POSIX, .owner = 2, .pid = 2}};
+    const KernelProcessTableHost host = {.notify = check_locks_at_exit_notice};
+    memset(&shared, 0, sizeof(shared));
+    CHECK_EQ(kernel_local_instance_init(&local, &shared, 1, &host, NULL, &check), 0);
+    KernelProcessTable *table = local.instance.processes;
+    CHECK_EQ(kernel_ptable_add_process(table, 0, 0, 17, 100, 100, "parent"), 1);
+    CHECK_EQ(kernel_ptable_add_process(table, 0, 1, 17, 101, 101, "child"), 2);
+    CHECK_EQ(kernel_instance_file_lock(&local.instance, &check.parent, KERNEL_LOCK_TRY, LINUX_F_WRLCK,
+                                       NULL, NULL), 0);
+    CHECK_EQ(kernel_instance_file_lock(&local.instance, &check.child, KERNEL_LOCK_TRY, LINUX_F_WRLCK,
+                                       NULL, NULL), 0);
+    CHECK_EQ(kernel_instance_process_gone(&local.instance, 101, 9, 0, 0), 2);
+    CHECK_EQ(check.notices, 1);
+    KernelWaitResult result;
+    CHECK_EQ(kernel_ptable_wait_once(table, 1, 2, KERNEL_WEXITED, &result, NULL), 2);
+    kernel_local_instance_destroy(&local);
+}
+
+static void check_unix_lock_released_with_unread_right(void) {
+    KernelLocalInstance local;
+    CHECK_EQ(new_instance(&local), 0);
+    KernelUnix *unix_view = local.instance.unix_sockets;
+    unix_view->table->self = 1;
+    uint32_t target, queue[2], wait;
+    const KernelUnixCredentials credentials = {.pid = 1};
+    CHECK_EQ(kernel_unix_open(unix_view, KERNEL_UNIX_STREAM, &target), 0);
+    CHECK_EQ(kernel_unix_pair(unix_view, KERNEL_UNIX_STREAM, &credentials, queue), 0);
+
+    KernelObjectId description = kernel_unix_description_id(target);
+    KernelLockRecord locked = {.file = {0, target}, .end = 0, .pid = -1, .kind = KERNEL_LOCK_OFD,
+                               .owner = kernel_lock_description_owner(description),
+                               .lock_namespace = KERNEL_LOCK_NAMESPACE_UNIX};
+    CHECK_EQ(kernel_instance_file_lock(&local.instance, &locked, KERNEL_LOCK_TRY, LINUX_F_WRLCK, NULL, NULL), 0);
+
+    // A pipe's inode number can numerically match the socket's reference.
+    KernelLockRecord pipe_lock = {.file = locked.file, .end = 0, .owner = 1, .pid = 1, .kind = KERNEL_LOCK_POSIX};
+    CHECK_EQ(kernel_instance_file_lock(&local.instance, &pipe_lock, KERNEL_LOCK_TRY, LINUX_F_WRLCK, NULL, NULL), 0);
+
+    KernelUnixRight right = {.kind = KERNEL_UNIX_RIGHT_ENDPOINT, .endpoint = target};
+    KernelUnixIovec data = {"r", 1};
+    CHECK_EQ(kernel_unix_send(unix_view, queue[0], NULL, &data, 1, 1, &right, 1, &credentials, 1024, &wait), 1);
+    kernel_unix_drop(unix_view, target, 1);
+    CHECK(kernel_unix_description_live(unix_view, description));
+    CHECK_EQ(atomic_load(&local.instance.file_locks->used), 2);
+
+    kernel_unix_drop(unix_view, queue[1], 1);
+    CHECK(!kernel_unix_description_live(unix_view, description));
+    CHECK_EQ(atomic_load(&local.instance.file_locks->used), 1);
+    CHECK_EQ(local.instance.file_locks->records[0].kind, KERNEL_LOCK_POSIX);
+    kernel_unix_drop(unix_view, queue[0], 1);
+    kernel_local_instance_destroy(&local);
+}
+
+static void check_posix_cycle_across_files(void) {
+    KernelLocalInstance local;
+    CHECK_EQ(new_instance(&local), 0);
+    Instance *instance = &local.instance;
+    KernelLockRecord first = {.file = {1, 2}, .start = 0, .end = 1, .kind = KERNEL_LOCK_POSIX, .owner = 1, .pid = 1};
+    KernelLockRecord second = first;
+    second.file.ino = 3;
+    second.owner = second.pid = 2;
+    CHECK_EQ(kernel_instance_file_lock(instance, &first, KERNEL_LOCK_TRY, LINUX_F_WRLCK, NULL, NULL), 0);
+    CHECK_EQ(kernel_instance_file_lock(instance, &second, KERNEL_LOCK_TRY, LINUX_F_WRLCK, NULL, NULL), 0);
+
+    // Process 2 is waiting for process 1 on the first file.
+    KernelLockRecord wait = first;
+    wait.owner = wait.pid = 2;
+    wait.write = 1;
+    instance->file_locks->posix_waiters[0] = wait;
+    instance->file_locks->waiters_used = 1;
+
+    // Process 1 asks for the second file. Only a blocking POSIX request closes the cycle.
+    KernelLockRecord request = second;
+    request.owner = request.pid = 1;
+    CHECK_EQ(kernel_instance_file_lock(instance, &request, KERNEL_LOCK_TRY, LINUX_F_WRLCK, NULL, NULL),
+             -LINUX_EAGAIN);
+    CHECK_EQ(kernel_instance_file_lock(instance, &request, KERNEL_LOCK_WAIT, LINUX_F_WRLCK, NULL, NULL),
+             -LINUX_EDEADLK);
+    kernel_instance_file_locks_reap(instance, 2);
+    CHECK_EQ(instance->file_locks->posix_waiters[0].pid, 0);
+    CHECK_EQ(kernel_instance_file_lock(instance, &request, KERNEL_LOCK_WAIT, LINUX_F_WRLCK, NULL, NULL), 0);
+    kernel_local_instance_destroy(&local);
+}
+
 // The instance's table is the memory it was given, formatted for a new instance, adopted as it is
 // for a fork child, refused when it is not a table.
 static void check_table(void) {
@@ -135,6 +245,9 @@ static void check_dns_map(void) {
 
 int main(void) {
     check_table();
+    check_locks_released_before_exit_notice();
+    check_unix_lock_released_with_unread_right();
+    check_posix_cycle_across_files();
     check_loopback();
     check_unix_sockets();
     check_dns_map();

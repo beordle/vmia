@@ -9,6 +9,7 @@
 
 enum {
     LINUX_SI_USER           = 0,
+    LINUX_SI_SIGIO          = -5,
     LINUX_SI_TKILL          = -6,
     // si_code of signal-driven I/O (F_SETSIG): what became of the file.
     LINUX_POLL_IN           = 1,
@@ -57,6 +58,8 @@ _Static_assert(sizeof(LinuxSigInfo) == 128, "Linux siginfo_t");
 void kernel_siginfo_encode(const LinuxSignalfdSiginfo *in, LinuxSigInfo *out);
 // The record of a siginfo_t the guest sends (rt_sigqueueinfo).
 void kernel_siginfo_decode(const LinuxSigInfo *in, LinuxSignalfdSiginfo *out);
+// The code to use for an I/O event when the chosen signal has its own positive codes.
+int32_t kernel_siginfo_poll_code(int signal, int32_t poll_code);
 
 typedef struct {
     uint64_t ss_sp;

@@ -101,8 +101,8 @@ typedef struct {
     unsigned flags;
 } KernelTmpFileState;
 
-// A tmpfs file or directory's promoted open description. Its ID and process holds are in the instance
-// object table. The description owns one reference to the inode and to its original name.
+// An instance open description. The description owns one reference to the inode and
+// its original name. A named FIFO keeps its I/O state in the shared pipe table.
 typedef struct {
     KernelObjectId id;
     uint32_t node, entry;
@@ -158,6 +158,7 @@ typedef struct KernelTmpFs {
 // (the last component of a path given straight to it) stays inside it: an absolute target starts
 // from its root, and ".." stops there.
 extern const KernelFsOps kernel_tmpfs_ops;
+extern const struct KernelFifoInodeOps kernel_tmpfs_fifo_inodes;
 
 // A tmpfs of this process's own, in a store of its own. 0 or a negative Linux errno.
 int kernel_tmpfs_init(KernelTmpFs *fs);
@@ -207,7 +208,7 @@ int kernel_tmpfs_file_identity(const GuestFdResource *resource, char *mount, siz
 // Opens node `ino` of `fs`, linked or not, as an open file with `open_flags` at `offset`: what a
 // restore makes of a file kernel_tmpfs_file_identity described. 0 or a negative Linux errno.
 int kernel_tmpfs_open_node(KernelTmpFs *fs, uint64_t ino, unsigned open_flags, int64_t offset, GuestFdResource *out);
-// For a descriptor crossing to a new worker: promote a regular file of the instance's tmpfs,
+// For a descriptor crossing to a new worker: promote a regular file or directory of the instance's tmpfs,
 // and return 1 with its ID and optionally its mount name. 0 for another resource, or a negative errno.
 int kernel_tmpfs_share_file(const GuestFdResource *resource, char *mount, size_t capacity, KernelObjectId *id);
 // Builds the worker's wrapper for a description whose hold was reserved by fork_prepare.
