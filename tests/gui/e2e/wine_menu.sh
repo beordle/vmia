@@ -33,6 +33,8 @@ for i in $(seq 1 150); do
     sleep 1
 done
 test -s "$out/initial"
+"$out/desktop" wine-fixed-size "$pid" WineMine
 "$out/desktop" wine-difficulty "$pid" WineMine 0.58 496
+"$out/desktop" wine-fixed-size "$pid" WineMine
 "$out/desktop" wine-difficulty "$pid" WineMine 0.48 272
 "$out/desktop" wine-difficulty "$pid" WineMine 0.37 160

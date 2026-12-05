@@ -521,8 +521,13 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
     NSWindow *_window;
     VmiaSurfaceView *_view;
     BOOL _maximized;
+    BOOL _applyingGuestSize;
+    BOOL _guestResizeGesture;
+    HostWindowSizeLimits _sizeLimits;
     NSRect _savedFrame;
 }
+- (void)notifySizeChange:(BOOL)resizing;
+- (NSSize)constrainedContentSize:(NSSize)size;
 @end
 
 @implementation VmiaWindowController
@@ -542,13 +547,40 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
         _display->cb.on_focus(_display->cb.ctx, _winId, 0);
 }
 
-- (void)windowDidResize:(NSNotification *)n {
-    (void)n;
+- (void)notifySizeChange:(BOOL)resizing {
     if (_display && _display->cb.on_configure && _view) {
         NSSize sz = _view.bounds.size;
         _display->cb.on_configure(_display->cb.ctx, _winId, (int32_t)sz.width, (int32_t)sz.height,
-                                  _maximized ? 1 : 0, 0);
+                                  _maximized ? 1 : 0, resizing ? 1 : 0);
     }
+}
+
+- (NSSize)constrainedContentSize:(NSSize)size {
+    HostWindowSizeLimits limits = _sizeLimits;
+    return NSMakeSize(host_constrain_window_dimension(size.width, MAX(1, limits.min_width), limits.max_width),
+                      host_constrain_window_dimension(size.height, MAX(1, limits.min_height), limits.max_height));
+}
+
+- (NSSize)windowWillResize:(NSWindow *)window toSize:(NSSize)frameSize {
+    if (!window.inLiveResize || _applyingGuestSize || _maximized) return frameSize;
+    NSRect content = [window contentRectForFrameRect:(NSRect){NSZeroPoint, frameSize}];
+    content.size = [self constrainedContentSize:content.size];
+    return [window frameRectForContentRect:content].size;
+}
+
+- (void)windowWillStartLiveResize:(NSNotification *)n {
+    (void)n;
+    [self notifySizeChange:YES];
+}
+
+- (void)windowDidResize:(NSNotification *)n {
+    (void)n;
+    if (!_applyingGuestSize && !_guestResizeGesture) [self notifySizeChange:_window.inLiveResize];
+}
+
+- (void)windowDidEndLiveResize:(NSNotification *)n {
+    (void)n;
+    [self notifySizeChange:NO];
 }
 
 - (BOOL)windowShouldClose:(NSWindow *)sender {
@@ -565,16 +597,18 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
 // ============================================================================
 
 static int hal_win_create(void *ctx, uint32_t win_id, int32_t width, int32_t height,
-                          const char *title, int borderless, HostPopupPlacement popup) {
+                          const char *title, int borderless, HostPopupPlacement popup, HostWindowSizing sizing) {
     CocoaDisplay *d = ctx;
     if (!d) return -1;
     char *title_copy = strdup(title ? title : "VMIA");
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
-            NSWindowStyleMask style = popup.parent_id ? NSWindowStyleMaskBorderless : borderless
-                ? (NSWindowStyleMaskBorderless | NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable)
-                : (NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                   NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable);
+            NSWindowStyleMask style = borderless ? NSWindowStyleMaskBorderless
+                                                 : NSWindowStyleMaskTitled | NSWindowStyleMaskClosable;
+            if (!popup.parent_id) {
+                style |= NSWindowStyleMaskMiniaturizable;
+                if (sizing.native_resize) style |= NSWindowStyleMaskResizable;
+            }
             NSRect rect = NSMakeRect(120, 120, width > 0 ? width : 640, height > 0 ? height : 480);
             VmiaWindow *win = [[VmiaWindow alloc] initWithContentRect:rect
                                                             styleMask:style
@@ -602,6 +636,7 @@ static int hal_win_create(void *ctx, uint32_t win_id, int32_t width, int32_t hei
             ctrl->_winId = win_id;
             ctrl->_window = win;
             ctrl->_view = view;
+            ctrl->_sizeLimits = sizing.limits;
             win.delegate = ctrl;
 
             d->windows[@(win_id)] = ctrl;
@@ -666,16 +701,37 @@ static void hal_win_set_title(void *ctx, uint32_t win_id, const char *title) {
     });
 }
 
+static void hal_win_set_sizing(void *ctx, uint32_t win_id, HostWindowSizing sizing) {
+    CocoaDisplay *d = ctx;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        VmiaWindowController *ctrl = d->windows[@(win_id)];
+        VmiaWindow *win = ctrl ? (VmiaWindow *)ctrl->_window : nil;
+        if (!win || win->_isPopup) return;
+        ctrl->_sizeLimits = sizing.limits;
+        NSWindowStyleMask style = win.styleMask & ~NSWindowStyleMaskResizable;
+        if (sizing.native_resize) style |= NSWindowStyleMaskResizable;
+        if (style != win.styleMask) {
+            ctrl->_applyingGuestSize = YES;
+            win.styleMask = style;
+            ctrl->_applyingGuestSize = NO;
+        }
+    });
+}
+
 static void hal_win_set_content_size(void *ctx, uint32_t win_id, int32_t width, int32_t height) {
     CocoaDisplay *d = ctx;
     dispatch_async(dispatch_get_main_queue(), ^{
         VmiaWindowController *ctrl = d->windows[@(win_id)];
         NSWindow *win = ctrl ? ctrl->_window : nil;
-        if (!win || win.inLiveResize || ctrl->_maximized) return;
+        if (!win || win.inLiveResize || ctrl->_guestResizeGesture || ctrl->_maximized) return;
         NSRect oldFrame = win.frame;
         NSRect frame = [win frameRectForContentRect:NSMakeRect(0, 0, width, height)];
         frame.origin = NSMakePoint(oldFrame.origin.x, NSMaxY(oldFrame) - frame.size.height);
-        if (!NSEqualRects(oldFrame, frame)) [win setFrame:frame display:YES animate:NO];
+        if (!NSEqualRects(oldFrame, frame)) {
+            ctrl->_applyingGuestSize = YES;
+            [win setFrame:frame display:YES animate:NO];
+            ctrl->_applyingGuestSize = NO;
+        }
     });
 }
 
@@ -713,11 +769,11 @@ static void hal_win_begin_resize(void *ctx, uint32_t win_id, uint32_t edges) {
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
             VmiaWindowController *ctrl = d->windows[@(win_id)];
-            if (!ctrl || !ctrl->_window || !ctrl->_view) return;
+            if (!ctrl || !ctrl->_window || !ctrl->_view || ctrl->_maximized ||
+                ctrl->_window.inLiveResize || ctrl->_guestResizeGesture || !(NSEvent.pressedMouseButtons & 1u)) return;
             NSWindow *win = ctrl->_window;
             NSPoint startMouse = [NSEvent mouseLocation];
             NSRect startFrame = win.frame;
-            const CGFloat minW = 360.0, minH = 260.0;
             uint32_t lastCfgMs = 0;
 
             if ((edges & (DISPLAY_EDGE_LEFT | DISPLAY_EDGE_RIGHT)) &&
@@ -730,7 +786,8 @@ static void hal_win_begin_resize(void *ctx, uint32_t win_id, uint32_t edges) {
                 [[NSCursor crosshairCursor] push];
             }
 
-            ctrl->_maximized = NO;
+            ctrl->_guestResizeGesture = YES;
+            [ctrl notifySizeChange:YES];
             for (;;) {
                 NSEvent *ev = [win nextEventMatchingMask:(NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp)
                                                untilDate:[NSDate distantFuture]
@@ -742,41 +799,30 @@ static void hal_win_begin_resize(void *ctx, uint32_t win_id, uint32_t edges) {
                 CGFloat dy = cur.y - startMouse.y; // macOS screen Y increases upward
                 NSRect nf = startFrame;
 
-                if (edges & DISPLAY_EDGE_RIGHT) {
-                    CGFloat nw = startFrame.size.width + dx;
-                    if (nw < minW) nw = minW;
-                    nf.size.width = nw;
-                } else if (edges & DISPLAY_EDGE_LEFT) {
-                    CGFloat nw = startFrame.size.width - dx;
-                    if (nw < minW) { dx = startFrame.size.width - minW; nw = minW; }
-                    nf.origin.x = startFrame.origin.x + dx;
-                    nf.size.width = nw;
-                }
+                if (edges & DISPLAY_EDGE_RIGHT) nf.size.width += dx;
+                if (edges & DISPLAY_EDGE_LEFT) nf.size.width -= dx;
+                if (edges & DISPLAY_EDGE_TOP) nf.size.height += dy;
+                if (edges & DISPLAY_EDGE_BOTTOM) nf.size.height -= dy;
 
-                if (edges & DISPLAY_EDGE_TOP) {
-                    CGFloat nh = startFrame.size.height + dy;
-                    if (nh < minH) nh = minH;
-                    nf.size.height = nh;
-                } else if (edges & DISPLAY_EDGE_BOTTOM) {
-                    CGFloat nh = startFrame.size.height - dy;
-                    if (nh < minH) { dy = startFrame.size.height - minH; nh = minH; }
-                    nf.origin.y = startFrame.origin.y + dy;
-                    nf.size.height = nh;
-                }
+                NSRect content = [win contentRectForFrameRect:nf];
+                NSSize limited = [ctrl constrainedContentSize:content.size];
+                if (edges & (DISPLAY_EDGE_LEFT | DISPLAY_EDGE_RIGHT)) content.size.width = limited.width;
+                if (edges & (DISPLAY_EDGE_TOP | DISPLAY_EDGE_BOTTOM)) content.size.height = limited.height;
+                nf = [win frameRectForContentRect:content];
+                if (edges & DISPLAY_EDGE_LEFT) nf.origin.x = NSMaxX(startFrame) - NSWidth(nf);
+                if (edges & DISPLAY_EDGE_BOTTOM) nf.origin.y = NSMaxY(startFrame) - NSHeight(nf);
 
-                [win setFrame:nf display:YES animate:NO];
+                if (!NSEqualRects(win.frame, nf)) [win setFrame:nf display:YES animate:NO];
+                if (ev.type == NSEventTypeLeftMouseUp) break;
                 uint32_t now = cocoa_now_ms();
-                BOOL isUp = (ev.type == NSEventTypeLeftMouseUp);
-                if (isUp || (uint32_t)(now - lastCfgMs) >= 16u) {
+                if ((uint32_t)(now - lastCfgMs) >= 16u) {
                     lastCfgMs = now;
-                    NSSize sz = ctrl->_view.bounds.size;
-                    if (d->cb.on_configure)
-                        d->cb.on_configure(d->cb.ctx, win_id, (int32_t)sz.width, (int32_t)sz.height,
-                                           0, isUp ? 0 : 1);
+                    [ctrl notifySizeChange:YES];
                 }
-                if (isUp) break;
             }
             [NSCursor pop];
+            ctrl->_guestResizeGesture = NO;
+            [ctrl notifySizeChange:NO];
             if (d->cb.on_pointer_button)
                 d->cb.on_pointer_button(d->cb.ctx, win_id, DISPLAY_BTN_LEFT, 0, cocoa_now_ms());
         }
@@ -1077,6 +1123,7 @@ HostDisplayHal cocoa_display_hal(CocoaDisplay *d) {
         .win_create              = hal_win_create,
         .win_destroy             = hal_win_destroy,
         .win_set_title           = hal_win_set_title,
+        .win_set_sizing          = hal_win_set_sizing,
         .win_set_content_size    = hal_win_set_content_size,
         .win_set_position        = hal_win_set_position,
         .win_begin_move          = hal_win_begin_move,

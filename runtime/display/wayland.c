@@ -203,6 +203,7 @@ typedef struct {
     int is_popup;
     int is_csd;
     int maximized;
+    int resizing;
     int is_subsurface;
     int is_cursor;
     int xdg_configured;
@@ -211,6 +212,8 @@ typedef struct {
     int32_t sub_y;
     uint32_t xdg_surface_id;
     uint32_t xdg_toplevel_id;
+    uint32_t resize_serial;
+    uint32_t pending_ack;
     uint32_t xdg_popup_id;
     uint32_t popup_parent_id;
     WlRect popup_rect;
@@ -226,6 +229,9 @@ typedef struct {
     int32_t height;
     int32_t frame_width;
     int32_t frame_height;
+    WlRect geometry, pending_geometry;
+    HostWindowSizeLimits size_limits, pending_size_limits;
+    HostWindowSizing host_sizing;
     int title_set;
     int wine_app;
     char title[256];
@@ -289,6 +295,7 @@ struct WlClient {
     size_t output_count;
     uint32_t pointer_focus_surface;
     double pointer_x, pointer_y;
+    uint32_t resize_press_window, resize_press_serial;
     struct {
         uint32_t surface_id, win_id, time_ms;
         double x, y;
@@ -657,8 +664,8 @@ static void send_callback_done(WlClient *c, uint32_t cb_id, uint32_t data) {
     obj_remove(c, cb_id, 1);
 }
 
-static void send_xdg_configure(WlClient *c, WlSurface *s, int32_t width, int32_t height,
-                               int activated, int maximized, int resizing) {
+static uint32_t send_xdg_configure(WlClient *c, WlSurface *s, int32_t width, int32_t height,
+                                   int activated, int maximized, int resizing) {
     if (s->xdg_toplevel_id) {
         WlMsg m;
         msg_begin(&m, s->xdg_toplevel_id, 0); // xdg_toplevel.configure
@@ -680,13 +687,16 @@ static void send_xdg_configure(WlClient *c, WlSurface *s, int32_t width, int32_t
         msg_i32(&m, s->popup_rect.height);
         client_send(c, &m);
     }
+    uint32_t serial = 0;
     if (s->xdg_surface_id) {
         WlMsg m;
         msg_begin(&m, s->xdg_surface_id, 0); // xdg_surface.configure
-        msg_u32(&m, ++c->comp->next_serial);
+        serial = ++c->comp->next_serial;
+        msg_u32(&m, serial);
         client_send(c, &m);
     }
     s->xdg_configured = 1;
+    return serial;
 }
 
 static int wl_debug_enabled(void) {
@@ -798,7 +808,46 @@ static HostPopupPlacement legacy_wine_popup(WlClient *c, const WlSurface *s,
     return (HostPopupPlacement){parent->win_id, x, y};
 }
 
+static int32_t geometry_inset(int32_t surface_size, int32_t geometry_size) {
+    return geometry_size > 0 && geometry_size < surface_size ? surface_size - geometry_size : 0;
+}
+
+static int32_t content_size_limit(int32_t limit, int32_t inset) {
+    if (!limit) return 0;
+    return limit > INT32_MAX - inset ? INT32_MAX : limit + inset;
+}
+
+static HostWindowSizing window_sizing(const WlSurface *s) {
+    int32_t x = geometry_inset(s->frame_width, s->geometry.width);
+    int32_t y = geometry_inset(s->frame_height, s->geometry.height);
+    HostWindowSizeLimits limits = s->size_limits;
+    // The Win32 chrome handles input for Wine windows and can request xdg_toplevel.resize.
+    return (HostWindowSizing){
+        .native_resize = s->xdg_toplevel_id && !s->wine_app,
+        .limits = {content_size_limit(limits.min_width, x), content_size_limit(limits.min_height, y),
+                   content_size_limit(limits.max_width, x), content_size_limit(limits.max_height, y)},
+    };
+}
+
+static void invalid_window_size_limits(WlClient *c, const WlSurface *s) {
+    WlMsg error;
+    msg_begin(&error, 1, 0); // wl_display.error
+    msg_u32(&error, s->xdg_toplevel_id);
+    msg_u32(&error, 2); // xdg_toplevel.error.invalid_size
+    msg_str(&error, "Invalid toplevel size limits");
+    client_send(c, &error);
+}
+
 static void surface_commit(WlClient *c, WlSurface *s) {
+    if (s->xdg_toplevel_id && !host_window_size_limits_valid(s->pending_size_limits)) {
+        invalid_window_size_limits(c, s);
+        return;
+    }
+    s->size_limits = s->pending_size_limits;
+    s->geometry = s->pending_geometry;
+    uint32_t ack = s->pending_ack;
+    int stale_resize = ack && s->resize_serial && (int32_t)(ack - s->resize_serial) < 0;
+    s->pending_ack = 0;
     if (wl_debug_enabled()) {
         fprintf(stderr, "[wl] surface_commit surf=%u xdg=%d conf=%d has_buf=%d sub=%d parent=%u title='%s'\n",
                 s->obj_id, s->is_xdg, s->xdg_configured, s->has_pending_buffer, s->is_subsurface,
@@ -855,6 +904,12 @@ static void surface_commit(WlClient *c, WlSurface *s) {
                     int32_t derived = (int32_t)(((int64_t)region.width + s->vp_dst_w / 2) / s->vp_dst_w);
                     if (derived >= 1) scale = derived;
                 }
+                int frame_changed = target == s &&
+                    (s->frame_width != logical_w || s->frame_height != logical_h || (ack && ack == s->resize_serial));
+                if (target == s) {
+                    s->frame_width = logical_w;
+                    s->frame_height = logical_h;
+                }
                 if (!target->has_window) {
                     if (target == s && !popup.parent_id)
                         popup = legacy_wine_popup(c, s, logical_w, logical_h);
@@ -863,22 +918,18 @@ static void surface_commit(WlClient *c, WlSurface *s) {
                     target->height = logical_h;
                     const char *title = target->title[0] ? target->title : "VMIA";
                     int borderless = popup.parent_id || target->is_csd;
+                    target->host_sizing = window_sizing(target);
                     if (c->comp->hal.win_create &&
                         c->comp->hal.win_create(c->comp->hal.ctx, target->win_id, logical_w, logical_h,
-                                                title, borderless, popup) == 0) {
+                                                title, borderless, popup, target->host_sizing) == 0) {
                         target->has_window = 1;
                     }
                 }
-                if (target->has_window && target == s &&
-                    (s->frame_width != logical_w || s->frame_height != logical_h)) {
-                    s->frame_width = logical_w;
-                    s->frame_height = logical_h;
-                    if (!s->maximized && (s->width != logical_w || s->height != logical_h) &&
-                        c->comp->hal.win_set_content_size) {
-                        s->width = logical_w;
-                        s->height = logical_h;
-                        c->comp->hal.win_set_content_size(c->comp->hal.ctx, s->win_id, logical_w, logical_h);
-                    }
+                if (target->has_window && frame_changed && !stale_resize && !s->resizing && !s->maximized &&
+                    (s->width != logical_w || s->height != logical_h) && c->comp->hal.win_set_content_size) {
+                    s->width = logical_w;
+                    s->height = logical_h;
+                    c->comp->hal.win_set_content_size(c->comp->hal.ctx, s->win_id, logical_w, logical_h);
                 }
                 if (target->has_window && c->comp->hal.win_present_argb) {
                     if (!s->is_subsurface || (logical_w >= target->width / 2 && logical_h >= target->height / 2)) {
@@ -894,6 +945,14 @@ static void surface_commit(WlClient *c, WlSurface *s) {
             WlMsg rel;
             msg_begin(&rel, buf_id, 0); // wl_buffer.release
             client_send(c, &rel);
+        }
+    }
+
+    if (s->has_window && c->comp->hal.win_set_sizing) {
+        HostWindowSizing sizing = window_sizing(s);
+        if (memcmp(&sizing, &s->host_sizing, sizeof(sizing)) != 0) {
+            s->host_sizing = sizing;
+            c->comp->hal.win_set_sizing(c->comp->hal.ctx, s->win_id, sizing);
         }
     }
 
@@ -1221,6 +1280,10 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                 if (to) to->aux_id = sid;
                 if (s) {
                     s->xdg_toplevel_id = tid;
+                    s->size_limits = s->pending_size_limits = (HostWindowSizeLimits){0};
+                    s->geometry = s->pending_geometry = (WlRect){0};
+                    s->resize_serial = s->pending_ack = 0;
+                    s->resizing = 0;
                     s->title_set = 0;
                     s->wine_app = 0;
                     s->app_id[0] = '\0';
@@ -1247,7 +1310,10 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
             if (rd_i32(&r, &gx) == 0 && rd_i32(&r, &gy) == 0 &&
                 rd_i32(&r, &gw) == 0 && rd_i32(&r, &gh) == 0 && s) {
                 if (gx > 0 || gy > 0) s->is_csd = 1;
+                if (gw > 0 && gh > 0) s->pending_geometry = (WlRect){gx, gy, gw, gh};
             }
+        } else if (opcode == 4 && s) { // ack_configure(serial)
+            rd_u32(&r, &s->pending_ack);
         }
         break;
     }
@@ -1285,9 +1351,28 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                 c->comp->hal.win_begin_move(c->comp->hal.ctx, s->win_id);
         } else if (opcode == 6) { // resize(seat, serial, edges)
             uint32_t seat_id, serial, edges;
-            if (rd_u32(&r, &seat_id) == 0 && rd_u32(&r, &serial) == 0 && rd_u32(&r, &edges) == 0) {
-                if (s && s->has_window && edges != 0 && c->comp->hal.win_begin_resize)
+            if (!rd_u32(&r, &seat_id) && !rd_u32(&r, &serial) && !rd_u32(&r, &edges)) {
+                WlObject *seat = obj_find(c, seat_id);
+                if (s && s->has_window && !s->resizing && seat && seat->kind == OBJ_SEAT &&
+                    s->win_id == c->resize_press_window && serial == c->resize_press_serial &&
+                    edges > 0 && edges <= DISPLAY_EDGE_BOTTOM_RIGHT && (edges & 3u) != 3u &&
+                    c->comp->hal.win_begin_resize) {
+                    c->resize_press_window = 0;
                     c->comp->hal.win_begin_resize(c->comp->hal.ctx, s->win_id, edges);
+                }
+            }
+        } else if ((opcode == 7 || opcode == 8) && s) { // set_max_size / set_min_size
+            int32_t width, height;
+            if (!rd_i32(&r, &width) && !rd_i32(&r, &height)) {
+                if (width < 0 || height < 0) {
+                    invalid_window_size_limits(c, s);
+                } else if (opcode == 7) {
+                    s->pending_size_limits.max_width = width;
+                    s->pending_size_limits.max_height = height;
+                } else {
+                    s->pending_size_limits.min_width = width;
+                    s->pending_size_limits.min_height = height;
+                }
             }
         } else if (opcode == 9) { // set_maximized()
             if (s && s->has_window && c->comp->hal.win_set_maximized) {
@@ -1870,7 +1955,12 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
         }
         break;
 
-    case EV_POINTER_BUTTON:
+    case EV_POINTER_BUTTON: {
+        uint32_t serial = ++comp->next_serial;
+        if (ev->u1 == DISPLAY_BTN_LEFT) {
+            c->resize_press_window = ev->u2 && c->pointer_focus_surface == s->obj_id ? s->win_id : 0;
+            c->resize_press_serial = serial;
+        }
         if (comp->legacy_wine_popups && ev->u2 && c->pointer_focus_surface == s->obj_id &&
             (ev->u1 == DISPLAY_BTN_LEFT || ev->u1 == DISPLAY_BTN_RIGHT)) {
             c->popup_press.surface_id = s->obj_id;
@@ -1883,7 +1973,7 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
             uint32_t pid = c->pointer_ids[i];
             WlMsg m;
             msg_begin(&m, pid, 3); // button
-            msg_u32(&m, ++comp->next_serial);
+            msg_u32(&m, serial);
             msg_u32(&m, ev->time_ms);
             msg_u32(&m, ev->u1);
             msg_u32(&m, ev->u2);
@@ -1891,6 +1981,7 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
             send_pointer_frame(c, pid);
         }
         break;
+    }
 
     case EV_POINTER_AXIS:
         for (size_t i = 0; i < c->pointer_count; ++i) {
@@ -1907,6 +1998,7 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
 
     case EV_FOCUS:
         if (!ev->u1 && c->popup_press.win_id == s->win_id) c->popup_press.surface_id = 0;
+        if (!ev->u1 && c->resize_press_window == s->win_id) c->resize_press_window = 0;
         for (size_t i = 0; i < c->keyboard_count; ++i) {
             uint32_t kid = c->keyboard_ids[i];
             if (ev->u1) {
@@ -2043,11 +2135,16 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
         break;
 
     case EV_CONFIGURE:
-        if (s->is_xdg && ev->w > 0 && ev->h > 0) {
+        if (s->xdg_toplevel_id && ev->w > 0 && ev->h > 0) {
             s->width = ev->w;
             s->height = ev->h;
             s->maximized = (int)ev->u1;
-            send_xdg_configure(c, s, ev->w, ev->h, 1, s->maximized, (int)ev->u2);
+            s->resizing = (int)ev->u2;
+            int32_t x = geometry_inset(s->frame_width, s->geometry.width);
+            int32_t y = geometry_inset(s->frame_height, s->geometry.height);
+            int32_t width = ev->w > x ? ev->w - x : 1;
+            int32_t height = ev->h > y ? ev->h - y : 1;
+            s->resize_serial = send_xdg_configure(c, s, width, height, 1, s->maximized, s->resizing);
         }
         break;
 

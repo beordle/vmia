@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "window_size_limits.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -65,11 +66,17 @@ typedef struct {
 } HostPopupPlacement;
 
 typedef struct {
+    HostWindowSizeLimits limits; // Cocoa content coordinates, including guest decoration insets.
+    int native_resize;
+} HostWindowSizing;
+
+typedef struct {
     void *ctx;
     int (*win_create)(void *ctx, uint32_t win_id, int32_t width, int32_t height,
-                      const char *title, int borderless, HostPopupPlacement popup);
+                      const char *title, int borderless, HostPopupPlacement popup, HostWindowSizing sizing);
     void (*win_destroy)(void *ctx, uint32_t win_id);
     void (*win_set_title)(void *ctx, uint32_t win_id, const char *title);
+    void (*win_set_sizing)(void *ctx, uint32_t win_id, HostWindowSizing sizing);
     void (*win_set_content_size)(void *ctx, uint32_t win_id, int32_t width, int32_t height);
     void (*win_set_position)(void *ctx, uint32_t win_id, int32_t x, int32_t y);
     void (*win_begin_move)(void *ctx, uint32_t win_id);

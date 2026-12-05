@@ -20,6 +20,11 @@ static void expect_pixels(CocoaDisplay *display, const uint32_t *source, int alp
 }
 
 int main(void) {
+    VmiaWindowController *controller = [[VmiaWindowController alloc] init];
+    controller->_sizeLimits = (HostWindowSizeLimits){160, 233, 400, 0};
+    assert(NSEqualSizes([controller constrainedContentSize:NSMakeSize(80, 140)], NSMakeSize(160, 233)));
+    assert(NSEqualSizes([controller constrainedContentSize:NSMakeSize(500, 600)], NSMakeSize(400, 600)));
+
     CocoaDisplay *display = calloc(1, sizeof(*display));
     assert(display && pthread_mutex_init(&display->frame_lock, NULL) == 0);
     // Exercise synchronous frame copies without scheduling Cocoa presentation.
@@ -31,6 +36,6 @@ int main(void) {
     release_frame_slot_locked(&display->slots[0]);
     pthread_mutex_destroy(&display->frame_lock);
     free(display);
-    puts("Cocoa XRGB opacity and ARGB alpha verified");
+    puts("Cocoa XRGB opacity, ARGB alpha and interactive size limits verified");
     return 0;
 }
