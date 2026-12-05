@@ -141,15 +141,19 @@ def check_wow64_frame(errors):
     if not title:
         raise AssertionError('the PE32 window did not publish its Wayland title')
     top = title[1]
-    surface = re.search(rf'xdg_surface[@#](\d+)\.get_toplevel\(new id xdg_toplevel[@#]{top}\)',
-                        errors[:title.start()])
-    if not surface:
+    # Wine's cold boot logs multiple Wayland clients, each with its own object IDs.
+    # The fixture's requests are the ones immediately preceding its unique title.
+    roles = list(re.finditer(rf'xdg_surface[@#](\d+)\.get_toplevel\(new id xdg_toplevel[@#]{top}\)',
+                             errors[:title.start()]))
+    if not roles:
         raise AssertionError('the PE32 window did not create an xdg_surface')
-    xdg = surface[1]
-    wl = re.search(rf'get_xdg_surface\(new id xdg_surface[@#]{xdg}, wl_surface[@#](\d+)\)',
-                   errors[:surface.start()])
-    if not wl:
+    role = roles[-1]
+    xdg = role[1]
+    surfaces = list(re.finditer(rf'get_xdg_surface\(new id xdg_surface[@#]{xdg}, wl_surface[@#](\d+)\)',
+                                errors[:role.start()]))
+    if not surfaces:
         raise AssertionError('the PE32 window did not create a Wayland surface')
+    wl = surfaces[-1]
     configure = re.search(rf'xdg_surface[@#]{xdg}\.ack_configure\(\d+\)', errors[title.end():])
     if not configure:
         raise AssertionError('the PE32 window did not acknowledge its Wayland configure')
