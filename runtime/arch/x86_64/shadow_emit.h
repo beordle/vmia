@@ -53,6 +53,9 @@ typedef struct X86ThreadState {
     // The engine's own (engine/shadow/x86_64.c): whether the thread single-steps toward a safe
     // point, and a fault of translated code it is to report, at host PC fault_pc (0: none).
     uint32_t stepping;
+    // Set while the engine has diverted the thread's way out of the block it runs, toward its safe
+    // point (engine/shadow/x86_64.c, divert_locked), until it gets there.
+    uint32_t diverted;
     uintptr_t fault_pc;
     int32_t fault_signal, fault_code;
     uint64_t fault_address;
@@ -126,6 +129,9 @@ typedef struct {
     int frames_on_stack;
     // Check for a safe point in translated code without a host single-step exception.
     int poll_safe_points;
+    // The engine may divert threads out of the block instead (x86_shadow_divert_threads): emit
+    // the stubs that takes (emit_hit_stub).
+    int divert;
     // Optional, X86_MAX_BLOCK_INSNS + 1 entries: where each guest instruction's translation
     // starts, then where the last one ends (X86TranslateResult.boundary_count of them).
     struct X86InsnBoundary *boundaries;
@@ -213,6 +219,11 @@ typedef struct {
     // none), then the exit stubs and literals (stub_offset). For profilers only.
     size_t lookup_offset;
     size_t stub_offset;
+    // The inline target site's jumps A and B and the stub for B (emit_inline_compare,
+    // emit_hit_stub), from the code's first byte; 0 when the block has none.
+    size_t inline_learn_offset;
+    size_t inline_link_offset;
+    size_t inline_hit_stub_offset;
 } X86TranslateResult;
 
 // Assembly entrypoints in shadow_entry.S
