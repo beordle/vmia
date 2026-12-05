@@ -20,6 +20,7 @@ build_guest() {
 build_guest static_entry_x86_64.S
 build_guest red_zone_x86_64.S
 build_guest generated_code_x86_64.S
+build_guest rosetta_mapping_overflow.S
 build_guest vdso.c -ffreestanding -fPIE -fno-stack-protector -O2
 build_guest thread_signals_x86_64.c -ffreestanding -fPIE -fno-stack-protector -O2
 sh "$root/runtime/build_rosetta_macos.sh" "$out/package/elfrun" --embed "$out/static_entry_x86_64.elf"
@@ -41,6 +42,7 @@ check_guest 23 'static entry ok' "$out/package/elfrun" run "$out/static_entry_x8
 check_guest 23 'external arguments' "$out/package/elfrun" run "$out/static_entry_x86_64.elf" echo 'external arguments'
 "$out/package/elfrun" run "$out/red_zone_x86_64.elf"
 "$out/package/elfrun" run "$out/generated_code_x86_64.elf"
+"$out/package/elfrun" run "$out/rosetta_mapping_overflow.elf"
 if [ -n "${VMIA_X86_COMPAT_UNICORN:-}" ]; then
     build_guest rosetta_compat_x86_64.S
     "$out/package/elfrun" run "$out/rosetta_compat_x86_64.elf"
