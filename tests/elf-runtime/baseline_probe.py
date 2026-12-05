@@ -14,6 +14,7 @@ import tempfile
 
 from baseline import atomic_write, record_report, render
 from go_fixtures import GO_ENV, GO_STRESS, GO_WORKLOADS, fixture_path as go_fixture_path
+from macos_x64_wine import cold_start_timeout
 from provenance import REPOSITORY, clean_revision, finished_run
 from serial_probe import check_serial_hardware, check_serial_pair, check_serial_pty
 from suite import CrossOver, check_windows_isolation, check_x86_generated_code, check_x86_red_zone
@@ -287,8 +288,10 @@ def run_probes(args):
                 with tempfile.TemporaryDirectory() as temporary:
                     check_windows_isolation(args.worker, temporary)
             elif name in WINE_CHECKS:
+                check = WINE_CHECKS[name]
                 result = run([sys.executable, FIXTURES.parent / 'macos_x64_wine.py', args.worker,
-                              args.wine_rootfs, '--vmia', args.vmia, '--check', WINE_CHECKS[name]], timeout=185)
+                              args.wine_rootfs, '--vmia', args.vmia, '--check', check],
+                             timeout=cold_start_timeout(check) + 35)
                 expect(result, 0)
                 row['detail'] = result.stdout.decode(errors='replace').strip()
             else:

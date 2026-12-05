@@ -23,6 +23,11 @@ EXEC = """exec /usr/bin/env VMIA_EXEC_TEST=passed /bin/sh -c '
 ' sh "$$" "argument with spaces" """
 
 
+def cold_start_timeout(check):
+    # Let the opt-in trace capture long runs under Wine's setupapi logging.
+    return 240 if check == 'install' else 150
+
+
 def check_dynamic_busybox(rootfs):
     with (rootfs / 'bin/busybox').open('rb') as executable:
         header = executable.read(64)
@@ -227,7 +232,7 @@ def main():
             if check_eventlog:
                 arguments = ('/bin/sh', '-ec', '"$1" cmd.exe /c ver; "$1" sc.exe query EventLog', 'sh', wine)
             start = time.monotonic()
-            output = run_guest(writable_command, wine_environment, *arguments, timeout=150,
+            output = run_guest(writable_command, wine_environment, *arguments, timeout=cold_start_timeout(args.check),
                                cli=bool(args.vmia), check_stderr=check_stderr,
                                forbidden_stderr=('boot event wait timed out',
                                                  'receiving command result timed out'))
@@ -242,4 +247,7 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except AssertionError as error:
+        raise SystemExit(str(error)) from None
