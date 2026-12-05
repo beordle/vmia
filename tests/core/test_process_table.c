@@ -537,15 +537,32 @@ static void check_serialization(void) {
 static void check_dead_holder(void) {
     KernelProcessTable table;
     KernelPidTable *records = new_table(&table, &recording);
-    kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, NULL);
-    int32_t child = fork_of(&table, 1);
-    kernel_ptable_set_host(&table, child, 666, 666);
-    atomic_store(&records->lock, (uint32_t)child); // it held the lock when the host killed it
-    seen.dead = 666;
-    table.self = 1;
-    CHECK_EQ(kernel_ptable_parent(&table, child), 1);
+    CHECK_EQ(kernel_ptable_add_process(&table, 1, 0, SIGCHLD_, 500, 500, NULL), 1);
+    const int32_t owners[] = {2, KERNEL_PID_MAX, 90000};
+    // An old build spins indefinitely on a lock owned by a high guest PID.
+    alarm(5);
+    for (unsigned i = 0; i < sizeof(owners) / sizeof(owners[0]); ++i) {
+        int32_t owner = owners[i];
+        CHECK_EQ(kernel_ptable_add_process(&table, owner, 1, SIGCHLD_, 666, 666, NULL), owner);
+        table.self = owner;
+        kernel_ptable_lock_word(&table, &records->lock);
+        seen.dead = 666;
+        table.self = 1;
+        CHECK_EQ(kernel_ptable_parent(&table, owner), 1);
+        CHECK_EQ(atomic_load(&records->lock), 0);
+        seen.dead = 0;
+    }
+
+    // The supervisor knows this host before its worker's guest record is published.
+    KernelProcessTable starting;
+    kernel_ptable_attach(&starting, records, &recording, NULL);
+    starting.lock_host = 91000;
+    kernel_ptable_lock_word(&starting, &records->lock);
+    seen.dead = starting.lock_host;
+    CHECK_EQ(kernel_ptable_parent(&table, 1), 0);
     CHECK_EQ(atomic_load(&records->lock), 0);
     seen.dead = 0;
+    alarm(0);
     free(records);
 }
 

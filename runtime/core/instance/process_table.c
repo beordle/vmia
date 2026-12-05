@@ -49,7 +49,13 @@ typedef struct {
 
 // ---- The lock -----------------------------------------------------------------------------------
 
-static uint32_t holder_token(int32_t self) { return self > 0 ? (uint32_t)self : (uint32_t)KERNEL_PID_MAX; }
+// Positive int32_t guest IDs occupy the lower half, including host-assigned IDs.
+#define HOST_LOCK_BIT (UINT32_C(1) << 31)
+
+static uint32_t holder_token(const KernelProcessTable *table) {
+    if (table->lock_host > 0) return HOST_LOCK_BIT | (uint32_t)table->lock_host;
+    return table->self > 0 ? (uint32_t)table->self : HOST_LOCK_BIT;
+}
 
 static KernelPidRecord *find(KernelPidTable *records, int32_t id);
 
@@ -68,14 +74,17 @@ static unsigned probe(int32_t id, unsigned index, unsigned used) {
 
 // Whether the process that holds the lock is gone, as far as the host can tell.
 static int holder_gone(KernelProcessTable *table, uint32_t holder) {
-    if (!table->host || !table->host->alive || holder >= KERNEL_PID_MAX) return 0;
-    KernelPidRecord *record = find(table->records, (int32_t)holder);
-    int64_t host = record ? __atomic_load_n(&record->host, __ATOMIC_RELAXED) : 0;
+    if (!table->host || !table->host->alive || holder == HOST_LOCK_BIT) return 0;
+    int64_t host = holder & ~HOST_LOCK_BIT;
+    if (!(holder & HOST_LOCK_BIT)) {
+        KernelPidRecord *record = find(table->records, (int32_t)holder);
+        host = record ? __atomic_load_n(&record->host, __ATOMIC_RELAXED) : 0;
+    }
     return host && !table->host->alive(table->context, host);
 }
 
 void kernel_ptable_lock_word(KernelProcessTable *table, _Atomic uint32_t *word) {
-    uint32_t token = holder_token(table->self);
+    uint32_t token = holder_token(table);
     for (unsigned spins = 0;; ++spins) {
         uint32_t holder = 0;
         if (atomic_compare_exchange_weak_explicit(word, &holder, token, memory_order_acquire, memory_order_relaxed))
