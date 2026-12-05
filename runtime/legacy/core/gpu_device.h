@@ -1,26 +1,18 @@
 #ifndef ELF_RUNTIME_CORE_GPU_DEVICE_H
 #define ELF_RUNTIME_CORE_GPU_DEVICE_H
 
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
+#include "device_slot.h"
 
-typedef enum {
-    GPU_DEVICE_ABSENT,
-    GPU_DEVICE_ATTACHED,
-    GPU_DEVICE_DRAINING,
-    GPU_DEVICE_REMOVING,
-    GPU_DEVICE_CHECKPOINT_HELD,
-    GPU_DEVICE_RECOVERING,
-    GPU_DEVICE_REATTACHING,
-} GpuDevicePhase;
+typedef DeviceSlotPhase GpuDevicePhase;
+typedef DeviceSlot GpuDevice;
 
-// One virtual GPU slot per session. Zero initializes an empty slot. The session
-// owner serializes calls, including checking a generation and admitting work.
-typedef struct {
-    GpuDevicePhase phase;
-    uint64_t generation;
-} GpuDevice;
+#define GPU_DEVICE_ABSENT DEVICE_SLOT_ABSENT
+#define GPU_DEVICE_ATTACHED DEVICE_SLOT_ATTACHED
+#define GPU_DEVICE_DRAINING DEVICE_SLOT_DRAINING
+#define GPU_DEVICE_REMOVING DEVICE_SLOT_REMOVING
+#define GPU_DEVICE_CHECKPOINT_HELD DEVICE_SLOT_CHECKPOINT_HELD
+#define GPU_DEVICE_RECOVERING DEVICE_SLOT_RECOVERING
+#define GPU_DEVICE_REATTACHING DEVICE_SLOT_REATTACHING
 
 // Commit a prepared backend and return its session-local generation. Zero
 // means the slot is unavailable. Scope device handles and async replies to the
@@ -43,7 +35,7 @@ bool gpu_device_removed(GpuDevice *device, uint64_t generation);
 bool gpu_device_backend_lost(GpuDevice *device, uint64_t generation);
 bool gpu_device_recovery_ready(GpuDevice *device, uint64_t generation);
 
-enum { GPU_DEVICE_CHECKPOINT_SIZE = 12 };
+enum { GPU_DEVICE_CHECKPOINT_SIZE = DEVICE_SLOT_RECORD_SIZE };
 
 // Saving requires an empty slot. The versioned record stores only the last
 // generation, in little-endian order. Hold the slot empty during session capture.
