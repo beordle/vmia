@@ -11,10 +11,22 @@ typedef struct {
     uint32_t guest_word;
 } AArch64LowStubPC;
 
+// Word offsets of the translated instructions. Only one table is allocated for a page.
+typedef struct {
+    uint16_t *words16;
+    uint32_t *words32;
+} AArch64OffsetMap;
+
+static inline uint32_t aarch64_offset_bytes(const AArch64OffsetMap *map, size_t guest_word) {
+    return (map->words16 ? map->words16[guest_word] : map->words32[guest_word]) * 4u;
+}
+
+void aarch64_offset_map_free(AArch64OffsetMap map);
+
 typedef struct AArch64ShadowPage {
     uint64_t guest_page;
     uintptr_t shadow_base;
-    uint32_t *offset_map;
+    AArch64OffsetMap offsets;
     uint64_t generation;
     size_t shadow_bytes;
     size_t main_code_bytes;
@@ -28,7 +40,8 @@ typedef struct AArch64ShadowPage {
 
 _Static_assert(offsetof(AArch64ShadowPage, guest_page) == FN_PAGE_GUEST, "FN_PAGE_GUEST");
 _Static_assert(offsetof(AArch64ShadowPage, shadow_base) == FN_PAGE_SHADOW, "FN_PAGE_SHADOW");
-_Static_assert(offsetof(AArch64ShadowPage, offset_map) == FN_PAGE_OFFSETS, "FN_PAGE_OFFSETS");
+_Static_assert(offsetof(AArch64ShadowPage, offsets.words16) == FN_PAGE_OFFSETS16, "FN_PAGE_OFFSETS16");
+_Static_assert(offsetof(AArch64ShadowPage, offsets.words32) == FN_PAGE_OFFSETS32, "FN_PAGE_OFFSETS32");
 _Static_assert(offsetof(AArch64ShadowPage, generation) == FN_PAGE_GEN, "FN_PAGE_GEN");
 
 typedef struct AArch64ThreadState {
@@ -78,7 +91,7 @@ typedef struct {
     uint32_t *code;              // caller frees with free()
     size_t code_bytes;           // exact emitted byte length
     size_t main_code_bytes;      // byte boundary where cold stubs begin
-    uint32_t *offset_map;        // FN_PAGE_WORDS entries; caller frees with free()
+    AArch64OffsetMap offsets; // FN_PAGE_WORDS entries; caller frees with aarch64_offset_map_free()
     AArch64LowStubPC *stub_pcs;  // sorted cold stub guest-word map; caller frees with free()
     size_t stub_pc_count;
 } AArch64TranslateResult;

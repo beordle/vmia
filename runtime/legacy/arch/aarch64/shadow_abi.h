@@ -41,8 +41,9 @@
 // Offsets inside AArch64ShadowPage.
 #define FN_PAGE_GUEST 0
 #define FN_PAGE_SHADOW 8
-#define FN_PAGE_OFFSETS 16
-#define FN_PAGE_GEN 24
+#define FN_PAGE_OFFSETS16 16
+#define FN_PAGE_OFFSETS32 24
+#define FN_PAGE_GEN 32
 
 // Trampoline offsets inside the header page of each executable code bank.
 #define FN_BANK_DIRECT 0

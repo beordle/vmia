@@ -121,15 +121,21 @@ FN_SYM(aarch64_shadow_bank_indirect):
     sub x15, x15, x17
     tbnz x15, #63, L_bank_isb
 L_bank_go:
-    ldr x15, [x16, #FN_PAGE_OFFSETS]
-    and x17, x26, #(FN_PAGE_SIZE - 1)
-    ldr w17, [x15, x17]
+    ldr x15, [x16, #FN_PAGE_OFFSETS16]
+    ubfx x17, x26, #2, #(FN_PAGE_SHIFT - 2)
+    cbz x15, L_bank_wide_offsets
+    ldrh w17, [x15, x17, lsl #1]
+L_bank_offset_ready:
     ldr x16, [x16, #FN_PAGE_SHADOW]
-    add x26, x16, x17
+    add x26, x16, x17, lsl #2
     ldr x15, [x28, #FN_SCRATCH2]
     ldr x16, [x28, #FN_SCRATCH0]
     ldr x17, [x28, #FN_SCRATCH1]
     br x26
+L_bank_wide_offsets:
+    ldr x15, [x16, #FN_PAGE_OFFSETS32]
+    ldr w17, [x15, x17, lsl #2]
+    b L_bank_offset_ready
 L_bank_isb:
     str x17, [x28, #FN_SEEN_GEN]
     isb

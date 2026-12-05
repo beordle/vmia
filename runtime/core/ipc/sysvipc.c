@@ -1,5 +1,7 @@
 #include "core/ipc/sysvipc.h"
 #include "core/errno_map.h"
+#include "core/mm/mm.h"
+#include "core/snapshot/snapshot.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
 
@@ -10,6 +12,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -156,6 +159,7 @@ typedef struct {
 static int g_backing_fd = -1;
 static SysvArenaHeader *g_arena = NULL;
 static size_t g_shm_base_off = 0;
+static size_t g_shm_page_size;
 static LocalShmAttach g_attaches[SYSV_MAX_ATTACH];
 
 static int ensure_arena(const KernelSysvIpcHost *host) {
@@ -183,6 +187,7 @@ static int ensure_arena(const KernelSysvIpcHost *host) {
     g_backing_fd = fd;
     g_arena = h;
     g_shm_base_off = hdr_aligned;
+    g_shm_page_size = page;
     return 0;
 }
 
@@ -618,8 +623,9 @@ static int64_t do_shmget(int32_t key, size_t size, int32_t shmflg) {
     // Zero-initialize backing slice for the fresh segment.
     off_t off = (off_t)(g_shm_base_off + (size_t)slot * SYSV_SHM_SLOT_SIZE);
     static const unsigned char zeros[65536];
-    for (size_t done = 0; done < size;) {
-        size_t chunk = size - done > sizeof(zeros) ? sizeof(zeros) : size - done;
+    size_t span = (size + g_shm_page_size - 1) & ~(g_shm_page_size - 1);
+    for (size_t done = 0; done < span;) {
+        size_t chunk = span - done > sizeof(zeros) ? sizeof(zeros) : span - done;
         ssize_t wrote = pwrite(g_backing_fd, zeros, chunk, off + (off_t)done);
         if (wrote < 0 && errno == EINTR) continue;
         if (wrote <= 0) {
@@ -689,31 +695,38 @@ static int64_t do_shmat(const KernelSysvIpcHost *host, int id, uint64_t shmaddr,
     if (error) { arena_unlock(); return error; }
     size_t page = host->memory->page_size;
     size_t aligned = (sh->ds.shm_segsz + page - 1) & ~(page - 1);
-    int prot = PROT_READ | ((shmflg & LINUX_SHM_RDONLY) ? 0 : PROT_WRITE);
-    unsigned perms = GUEST_READ | ((shmflg & LINUX_SHM_RDONLY) ? 0 : GUEST_WRITE);
-    off_t off = (off_t)(g_shm_base_off + (size_t)slot * SYSV_SHM_SLOT_SIZE);
-    void *ptr = mmap(NULL, aligned, prot, MAP_SHARED, g_backing_fd, off);
-    if (ptr == MAP_FAILED) {
-        int e = errno;
+    int attachment = 0;
+    while (attachment < SYSV_MAX_ATTACH && g_attaches[attachment].active) ++attachment;
+    if (attachment == SYSV_MAX_ATTACH) {
         arena_unlock();
-        return -linux_errno_from_posix(e);
+        return -LINUX_EMFILE;
     }
-    if (host->map_add((uintptr_t)ptr, aligned, perms) < 0) {
-        munmap(ptr, aligned);
-        arena_unlock();
-        return -LINUX_ENOMEM;
-    }
-    for (int i = 0; i < SYSV_MAX_ATTACH; ++i) {
-        if (!g_attaches[i].active) {
-            g_attaches[i] = (LocalShmAttach){.active = 1, .slot = slot, .addr = (uintptr_t)ptr, .size = aligned};
-            break;
+    int readonly = (shmflg & LINUX_SHM_RDONLY) != 0;
+    unsigned perms = GUEST_READ | (readonly ? 0 : GUEST_WRITE);
+    uint64_t offset = g_shm_base_off + (size_t)slot * SYSV_SHM_SLOT_SIZE;
+    int64_t addr;
+    if (host->map_shared) {
+        perms |= GUEST_SYSV_SHARED | GUEST_SHARED | (readonly ? GUEST_SHARED_NO_WRITE : 0);
+        addr = host->map_shared(aligned, perms, g_backing_fd, offset);
+    } else {
+        int prot = PROT_READ | (readonly ? 0 : PROT_WRITE);
+        void *ptr = mmap(NULL, aligned, prot, MAP_SHARED, g_backing_fd, (off_t)offset);
+        addr = ptr == MAP_FAILED ? -linux_errno_from_posix(errno) : (int64_t)(uintptr_t)ptr;
+        if (addr >= 0 && (error = host->map_add((uintptr_t)ptr, aligned, perms))) {
+            munmap(ptr, aligned);
+            addr = error;
         }
     }
+    if (addr < 0) {
+        arena_unlock();
+        return addr;
+    }
+    g_attaches[attachment] = (LocalShmAttach){.active = 1, .slot = slot, .addr = (uint64_t)addr, .size = aligned};
     ++sh->ds.shm_nattch;
     sh->ds.shm_lpid = caller_pid();
     sh->ds.shm_atime = (int64_t)time(NULL);
     arena_unlock();
-    return (int64_t)(uintptr_t)ptr;
+    return addr;
 }
 
 static int64_t do_shmdt(const KernelSysvIpcHost *host, uint64_t addr) {
@@ -723,9 +736,14 @@ static int64_t do_shmdt(const KernelSysvIpcHost *host, uint64_t addr) {
     if (idx < 0) return -LINUX_EINVAL;
     int slot = g_attaches[idx].slot;
     uint64_t size = g_attaches[idx].size;
+    if (host->unmap_shared) {
+        int error = host->unmap_shared(addr, size);
+        if (error) return error;
+    } else {
+        host->map_remove(addr, size);
+        munmap((void *)(uintptr_t)addr, (size_t)size);
+    }
     g_attaches[idx].active = 0;
-    host->map_remove(addr, size);
-    munmap((void *)(uintptr_t)addr, (size_t)size);
     arena_lock();
     if (slot >= 0 && slot < SYSV_MAX_SHM && g_arena->shm[slot].in_use) {
         SysvShmSlot *sh = &g_arena->shm[slot];
@@ -785,4 +803,202 @@ int64_t kernel_sysvipc_op(const KernelSysvIpcHost *host, uint64_t op, const uint
     case SYSV_OP_SHMDT:      return do_shmdt(host, args[0]);
     default:                 return -LINUX_ENOSYS;
     }
+}
+
+// The checkpoint stores Linux IPC records and live segments, without the host's lock or backing fd.
+static void put_perm(SnapshotWriter *out, const LinuxIpcPerm *perm) {
+    snapshot_put_u32(out, (uint32_t)perm->key);
+    snapshot_put_u32(out, perm->uid);
+    snapshot_put_u32(out, perm->gid);
+    snapshot_put_u32(out, perm->cuid);
+    snapshot_put_u32(out, perm->cgid);
+    snapshot_put_u32(out, perm->mode);
+    snapshot_put_u16(out, perm->seq);
+}
+
+static void get_perm(SnapshotReader *in, LinuxIpcPerm *perm) {
+    perm->key = (int32_t)snapshot_get_u32(in);
+    perm->uid = snapshot_get_u32(in);
+    perm->gid = snapshot_get_u32(in);
+    perm->cuid = snapshot_get_u32(in);
+    perm->cgid = snapshot_get_u32(in);
+    perm->mode = snapshot_get_u32(in);
+    perm->seq = snapshot_get_u16(in);
+}
+
+static int put_segment(SnapshotWriter *out, uint64_t offset, uint64_t size) {
+    unsigned char bytes[16384];
+    while (size) {
+        size_t count = size < sizeof(bytes) ? (size_t)size : sizeof(bytes);
+        ssize_t n = pread(g_backing_fd, bytes, count, (off_t)offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -LINUX_EIO;
+        snapshot_put_bytes(out, bytes, (size_t)n);
+        if (out->error) return out->error;
+        offset += (uint64_t)n;
+        size -= (uint64_t)n;
+    }
+    return 0;
+}
+
+int kernel_sysvipc_snapshot_save(SnapshotWriter *out) {
+    if (!g_arena) return 0;
+    arena_lock();
+    int error = 0;
+    for (size_t i = 0; i < SYSV_MAX_MSGQ; ++i) {
+        if (g_arena->msg[i].in_use) {
+            error = -LINUX_ENOTSUP;
+            goto done;
+        }
+    }
+    snapshot_put_u32(out, (uint32_t)g_arena->next_id);
+    for (size_t i = 0; i < SYSV_MAX_SEMS; ++i) {
+        const SysvSemSlot *slot = &g_arena->sem[i];
+        snapshot_put_u32(out, slot->in_use ? (uint32_t)slot->id : 0);
+        if (!slot->in_use) continue;
+        put_perm(out, &slot->ds.sem_perm);
+        snapshot_put_u64(out, (uint64_t)slot->ds.sem_otime);
+        snapshot_put_u64(out, (uint64_t)slot->ds.sem_ctime);
+        snapshot_put_u32(out, (uint32_t)slot->ds.sem_nsems);
+        for (size_t j = 0; j < slot->ds.sem_nsems; ++j) {
+            snapshot_put_u32(out, (uint32_t)slot->val[j]);
+            snapshot_put_u32(out, (uint32_t)slot->pid[j]);
+        }
+    }
+    for (size_t i = 0; i < SYSV_MAX_SHM; ++i) {
+        const SysvShmSlot *slot = &g_arena->shm[i];
+        snapshot_put_u32(out, slot->in_use ? (uint32_t)slot->id : 0);
+        if (!slot->in_use) continue;
+        snapshot_put_u8(out, slot->removed != 0);
+        put_perm(out, &slot->ds.shm_perm);
+        snapshot_put_u64(out, slot->ds.shm_segsz);
+        snapshot_put_u64(out, (uint64_t)slot->ds.shm_atime);
+        snapshot_put_u64(out, (uint64_t)slot->ds.shm_dtime);
+        snapshot_put_u64(out, (uint64_t)slot->ds.shm_ctime);
+        snapshot_put_u32(out, (uint32_t)slot->ds.shm_cpid);
+        snapshot_put_u32(out, (uint32_t)slot->ds.shm_lpid);
+        uint64_t attachments = 0;
+        for (size_t j = 0; j < SYSV_MAX_ATTACH; ++j)
+            attachments += g_attaches[j].active && g_attaches[j].slot == (int)i;
+        if (attachments != slot->ds.shm_nattch) {
+            error = -LINUX_EBUSY;
+            goto done;
+        }
+        size_t mask = g_shm_page_size - 1;
+        uint64_t span = (slot->ds.shm_segsz + mask) & ~mask;
+        error = put_segment(out, g_shm_base_off + i * SYSV_SHM_SLOT_SIZE, span);
+        if (error) goto done;
+    }
+    for (size_t i = 0; i < SYSV_MAX_ATTACH; ++i) {
+        const LocalShmAttach *attachment = &g_attaches[i];
+        snapshot_put_u64(out, attachment->active ? attachment->addr : 0);
+        if (!attachment->active) continue;
+        snapshot_put_u32(out, (uint32_t)attachment->slot);
+        snapshot_put_u64(out, attachment->size);
+    }
+done:
+    arena_unlock();
+    return error ? error : out->error;
+}
+
+static int restore_segment(const unsigned char *data, size_t size, uint64_t offset) {
+    while (size) {
+        ssize_t n = pwrite(g_backing_fd, data, size, (off_t)offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -LINUX_EIO;
+        size -= (size_t)n;
+        data += n;
+        offset += (uint64_t)n;
+    }
+    return 0;
+}
+
+int kernel_sysvipc_snapshot_restore(const KernelSysvIpcHost *host, SnapshotReader *in, uint64_t low, uint64_t high) {
+    if (g_arena) return -LINUX_EINVAL;
+    int error = ensure_arena(host);
+    if (error) return error;
+    uint32_t next_id = snapshot_get_u32(in);
+    if (next_id < 100 || next_id > INT32_MAX) return -LINUX_EINVAL;
+    g_arena->next_id = (int32_t)next_id;
+    for (size_t i = 0; i < SYSV_MAX_SEMS; ++i) {
+        uint32_t id = snapshot_get_u32(in);
+        if (!id) continue;
+        if (id < 100 || id >= next_id) return -LINUX_EINVAL;
+        SysvSemSlot *slot = &g_arena->sem[i];
+        slot->id = (int)id;
+        slot->in_use = 1;
+        get_perm(in, &slot->ds.sem_perm);
+        slot->ds.sem_otime = (int64_t)snapshot_get_u64(in);
+        slot->ds.sem_ctime = (int64_t)snapshot_get_u64(in);
+        slot->ds.sem_nsems = snapshot_get_u32(in);
+        if (!slot->ds.sem_nsems || slot->ds.sem_nsems > SYSV_MAX_NSEMS) return -LINUX_EINVAL;
+        for (size_t j = 0; j < slot->ds.sem_nsems; ++j) {
+            uint32_t value = snapshot_get_u32(in);
+            if (value > 32767) return -LINUX_EINVAL;
+            slot->val[j] = (int32_t)value;
+            slot->pid[j] = (int32_t)snapshot_get_u32(in);
+        }
+    }
+    for (size_t i = 0; i < SYSV_MAX_SHM; ++i) {
+        uint32_t id = snapshot_get_u32(in);
+        if (!id) continue;
+        if (id < 100 || id >= next_id) return -LINUX_EINVAL;
+        SysvShmSlot *slot = &g_arena->shm[i];
+        slot->id = (int)id;
+        slot->in_use = 1;
+        slot->removed = snapshot_get_u8(in);
+        get_perm(in, &slot->ds.shm_perm);
+        slot->ds.shm_segsz = snapshot_get_u64(in);
+        slot->ds.shm_atime = (int64_t)snapshot_get_u64(in);
+        slot->ds.shm_dtime = (int64_t)snapshot_get_u64(in);
+        slot->ds.shm_ctime = (int64_t)snapshot_get_u64(in);
+        slot->ds.shm_cpid = (int32_t)snapshot_get_u32(in);
+        slot->ds.shm_lpid = (int32_t)snapshot_get_u32(in);
+        if (slot->removed > 1 || !slot->ds.shm_segsz || slot->ds.shm_segsz > SYSV_SHM_SLOT_SIZE)
+            return -LINUX_EINVAL;
+        size_t mask = g_shm_page_size - 1;
+        size_t span = (slot->ds.shm_segsz + mask) & ~mask;
+        const unsigned char *data = snapshot_get_view(in, span);
+        if (!data) return -LINUX_EINVAL;
+        error = restore_segment(data, span, g_shm_base_off + i * SYSV_SHM_SLOT_SIZE);
+        if (error) return error;
+    }
+    uint64_t mask = host->memory->page_size - 1;
+    for (size_t i = 0; i < SYSV_MAX_ATTACH; ++i) {
+        uint64_t addr = snapshot_get_u64(in);
+        if (!addr) continue;
+        uint32_t slot = snapshot_get_u32(in);
+        uint64_t size = snapshot_get_u64(in);
+        if (in->error || (addr & mask) || addr < low || addr >= high || size > high - addr ||
+            slot >= SYSV_MAX_SHM || !g_arena->shm[slot].in_use ||
+            size != ((g_arena->shm[slot].ds.shm_segsz + mask) & ~mask))
+            return -LINUX_EINVAL;
+        for (size_t j = 0; j < i; ++j) {
+            LocalShmAttach other = g_attaches[j];
+            if (other.active && addr < other.addr + other.size && other.addr < addr + size)
+                return -LINUX_EINVAL;
+        }
+        g_attaches[i] = (LocalShmAttach){.active = 1, .slot = (int)slot, .addr = addr, .size = size};
+        ++g_arena->shm[slot].ds.shm_nattch;
+    }
+    for (size_t i = 0; i < SYSV_MAX_SHM; ++i)
+        if (g_arena->shm[i].removed && !g_arena->shm[i].ds.shm_nattch) return -LINUX_EINVAL;
+    return in->error;
+}
+
+int kernel_sysvipc_snapshot_source(const GuestRegion *region, MmSource *source, uint64_t *offset) {
+    for (size_t i = 0; i < SYSV_MAX_ATTACH; ++i) {
+        LocalShmAttach attachment = g_attaches[i];
+        if (!attachment.active || region->start.value < attachment.addr) continue;
+        uint64_t displacement = region->start.value - attachment.addr;
+        if (displacement >= attachment.size || region->size > attachment.size - displacement) continue;
+        struct stat status;
+        if (fstat(g_backing_fd, &status)) return -linux_errno_from_posix(errno);
+        int readonly = !!(region->permissions & GUEST_SHARED_NO_WRITE);
+        *source = (MmSource){.host_file = g_backing_fd, .writable = !readonly, .shared_no_write = readonly,
+                             .object = {.kind = KERNEL_OBJECT_HOST_FILE, .key = {status.st_dev, status.st_ino}}};
+        *offset = g_shm_base_off + (size_t)attachment.slot * SYSV_SHM_SLOT_SIZE + displacement;
+        return 0;
+    }
+    return -LINUX_ENOENT;
 }

@@ -400,6 +400,9 @@ void fixed_native_reset(GuestMemory *memory) {
         AArch64ShadowPage *p = b->pages;
         while (p) {
             AArch64ShadowPage *next = p->next_in_bank;
+            aarch64_offset_map_free(p->offsets);
+            free(p->stub_pcs);
+            free(p->snapshot);
             free(p);
             p = next;
         }
@@ -638,7 +641,7 @@ static AArch64ShadowPage *translate_page_locked(uint64_t guest_page) {
     size_t shadow_bytes = (res.code_bytes + 15u) & ~(size_t)15u;
     AArch64ShadowPage *page = calloc(1, sizeof(*page));
     if (!page) {
-        free(res.code); free(res.offset_map); free(res.stub_pcs); free(snapshot);
+        free(res.code); aarch64_offset_map_free(res.offsets); free(res.stub_pcs); free(snapshot);
         return NULL;
     }
 
@@ -649,7 +652,7 @@ static AArch64ShadowPage *translate_page_locked(uint64_t guest_page) {
     uint64_t gen = atomic_fetch_add_explicit(&engine.next_gen, 1, memory_order_acq_rel) + 1;
     *page = (AArch64ShadowPage){
         .guest_page = guest_page, .shadow_base = shadow_base,
-        .offset_map = res.offset_map, .generation = gen,
+        .offsets = res.offsets, .generation = gen,
         .shadow_bytes = shadow_bytes, .main_code_bytes = res.main_code_bytes,
         .stub_pcs = res.stub_pcs, .stub_pc_count = res.stub_pc_count,
         .snapshot = snapshot, .immutable = immutable, .next_in_bank = bank->pages,
@@ -680,7 +683,7 @@ static uintptr_t enter_guest_pc_locked(AArch64ThreadState *state, uint64_t guest
     }
     if (state) state->seen_gen = atomic_load_explicit(&engine.next_gen, memory_order_acquire);
     size_t word = (size_t)((guest_pc - guest_page) >> 2);
-    return page->shadow_base + page->offset_map[word];
+    return page->shadow_base + aarch64_offset_bytes(&page->offsets, word);
 }
 
 static void report_stats(void) {
@@ -1779,7 +1782,7 @@ static int find_shadow_guest_pc_exact(uintptr_t host_pc, uint64_t *guest_pc_out)
                 size_t lo = 0, hi = FN_PAGE_WORDS;
                 while (lo < hi) {
                     size_t mid = lo + (hi - lo) / 2;
-                    uint32_t moff = p->offset_map[mid];
+                    uint32_t moff = aarch64_offset_bytes(&p->offsets, mid);
                     if (moff == off) {
                         *guest_pc_out = p->guest_page + mid * 4u;
                         return 1;

@@ -44,7 +44,7 @@ enum {
     WIN_GUEST_STACK_SIZE = 8 << 20,
     WIN_DISPATCH_STACK_SIZE = 1 << 18,
     WIN_BANK_BYTES = 64 << 20,
-    WIN_RESERVE_PAGE_BYTES = FN_PAGE_WORDS * 24 * sizeof(uint32_t),
+    WIN_RESERVE_PAGE_BYTES = FN_CODE_WORDS * 24 * sizeof(uint32_t),
 };
 
 typedef struct WinThread {
@@ -535,6 +535,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     };
 
     AcquireSRWLockExclusive(&win_engine.lock);
+    aarch64_shadow_leave_locked(arch_state);
     ++win_engine.syscalls;
     GuestSyscallResult result = linux_aarch64_syscall(task, &win_guest_host, &call);
     if (result.exited) exit_guest(thread, result);

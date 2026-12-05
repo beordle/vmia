@@ -1,6 +1,7 @@
 // Snapshots of a guest process, and restoring one (core/snapshot/snapshot.h, refactor/11-snapshot.md).
 
 #include "core/snapshot/snapshot.h"
+#include "core/util/sha256.h"
 #include "core/fs/dcache.h"
 #include "core/net/unix_socket.h"
 #include "core/net/netlink.h"
@@ -500,6 +501,8 @@ static uint32_t section_version(uint32_t type);
 enum {
     REGION_MEMORY = 0,    // memory whose pages the PAGES sections after it hold; nothing follows
     REGION_TMPFS_FILE = 1, // a shared mapping of a tmpfs file: the mount's name, the inode, the offset
+    REGION_PATH_FILE = 2,  // a shared mapping reopened from the same regular file by guest path
+    REGION_SYSV_SHM = 3,   // a view of the System V namespace recorded before memory
 };
 
 // Every section this build writes is required, and of the version it reads (sections[]).
@@ -658,22 +661,77 @@ static int put_pages(KernelSnapshotSave *save, SnapshotWriter *out, GuestRegion 
     return error ? error : out->error;
 }
 
+static int mapped_file_digest(const GuestFdResource *file, uint64_t size, uint64_t offset, uint64_t length,
+                              unsigned char digest[SHA256_DIGEST_BYTES]) {
+    if (!file->ops->pread) return -LINUX_ENOTSUP;
+    if (offset < size && length > size - offset) length = size - offset;
+    if (offset >= size) length = 0;
+    Sha256 hash;
+    sha256_init(&hash);
+    unsigned char buffer[16384];
+    while (length) {
+        size_t count = length < sizeof(buffer) ? (size_t)length : sizeof(buffer);
+        int64_t received = file->ops->pread(file->metadata, buffer, count, (int64_t)offset);
+        if (received < 0) return (int)received;
+        if (!received) return -LINUX_EIO;
+        sha256_update(&hash, buffer, (size_t)received);
+        offset += (uint64_t)received;
+        length -= (uint64_t)received;
+    }
+    sha256_final(&hash, digest);
+    return 0;
+}
+
 static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
     const GuestMemory *memory = save->memory->memory;
     for (size_t i = 0; i <= memory->region_count; ++i) {
         int stack = i == memory->region_count;
         GuestRegion region = stack ? memory->stack : memory->regions[i];
         if (!region.size) continue;
+        uint64_t address = region.start.value;
+        if ((address | region.size) % memory->page_size || address < save->memory->low ||
+            address >= save->memory->high || region.size > save->memory->high - address)
+            return FAIL(save, -LINUX_ENOTSUP, "a mapping at 0x%llx lies outside the checkpoint window",
+                        (unsigned long long)address);
         // A shared mapping of a tmpfs file is the file's, whose bytes its SNAPSHOT_TMPFS holds.
         uint64_t ino = 0;
         KernelTmpFs *tmpfs = tmpfs_of_object(save->files, memory, region.object, &ino);
-        if ((region.permissions & GUEST_SHARED) && !tmpfs && !(region.permissions & GUEST_ANONYMOUS))
-            return FAIL(save, -LINUX_ENOTSUP,
-                        "a shared file mapping at 0x%llx: only shared mappings of tmpfs files are saved",
-                        (unsigned long long)region.start.value);
-        if ((region.permissions & GUEST_SHARED) && !tmpfs && save->session_member != SNAPSHOT_STANDALONE)
+        bool sysv = (region.permissions & GUEST_SYSV_SHARED) != 0;
+        if (sysv) {
+            MmSource source;
+            uint64_t offset;
+            if (!save->sysv_source || save->sysv_source(&region, &source, &offset))
+                return FAIL(save, -LINUX_ENOTSUP, "cannot identify the System V mapping at 0x%llx",
+                            (unsigned long long)address);
+        }
+        bool external = (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == GUEST_SHARED && !tmpfs && !sysv;
+        if ((region.permissions & GUEST_SHARED) && !tmpfs && !sysv && !external &&
+            save->session_member != SNAPSHOT_STANDALONE)
             return FAIL(save, -LINUX_ENOTSUP, "a shared anonymous mapping at 0x%llx has no snapshot backing",
                         (unsigned long long)region.start.value);
+        char path[KERNEL_PATH_MAX];
+        KernelStat file = {0};
+        unsigned char digest[SHA256_DIGEST_BYTES];
+        if (external) {
+            if (!save->mapped_file)
+                return FAIL(save, -LINUX_ENOTSUP,
+                            "a shared file mapping at 0x%llx: only shared mappings of tmpfs files are saved",
+                            (unsigned long long)region.start.value);
+            int error = save->mapped_file(save->host, &region, path, sizeof(path), &file);
+            if (error) return FAIL(save, error, "cannot identify the shared file mapping at 0x%llx",
+                                   (unsigned long long)region.start.value);
+            GuestFileDescription *mapping;
+            error = kernel_files_open(save->files, path, KOPEN_RDONLY | KOPEN_NONBLOCK, &mapping);
+            if (error) return FAIL(save, error, "cannot reopen mapped file %s", path);
+            KernelStat current;
+            const GuestFdResource *resource = guest_file_resource(mapping);
+            if (!resource->ops->stat || resource->ops->stat(resource->metadata, &current) ||
+                (current.mode & STAT_TYPE) != 0100000 || current.dev != file.dev || current.ino != file.ino ||
+                current.size < 0 || current.size != file.size) error = -LINUX_ESTALE;
+            else error = mapped_file_digest(resource, (uint64_t)file.size, region.offset, region.size, digest);
+            guest_file_release(mapping);
+            if (error) return FAIL(save, error, "cannot verify mapped file %s", path);
+        }
         begin_section(out, SNAPSHOT_REGION);
         snapshot_put_u64(out, region.start.value);
         snapshot_put_u64(out, region.size);
@@ -686,9 +744,19 @@ static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
             snapshot_put_string(out, kernel_tmpfs_name(tmpfs));
             snapshot_put_u64(out, ino);
             snapshot_put_u64(out, region.offset);
+        } else if (sysv) {
+            snapshot_put_u8(out, REGION_SYSV_SHM);
+        } else if (external) {
+            snapshot_put_u8(out, REGION_PATH_FILE);
+            snapshot_put_string(out, path);
+            snapshot_put_u64(out, region.offset);
+            snapshot_put_u64(out, file.dev);
+            snapshot_put_u64(out, file.ino);
+            snapshot_put_u64(out, (uint64_t)file.size);
+            snapshot_put_bytes(out, digest, sizeof(digest));
         }
         snapshot_end(out);
-        if (tmpfs) continue;
+        if (tmpfs || external || sysv) continue;
         int error = put_pages(save, out, region);
         if (error) return FAIL(save, error, "cannot read guest memory at 0x%llx", (unsigned long long)region.start.value);
     }
@@ -960,6 +1028,13 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     }
     // The files first: the shared mappings and open files of tmpfs files name them.
     error = save->session_member == SNAPSHOT_SESSION_PEER ? 0 : put_tmpfs(save, out);
+    if (!error && save->session_member != SNAPSHOT_SESSION_PEER && save->save_sysv) {
+        begin_section(out, SNAPSHOT_SYSV_IPC);
+        error = save->save_sysv(out);
+        if (error || !out->used) snapshot_cancel(out);
+        else snapshot_end(out);
+        if (error) FAIL(save, error, "cannot save the System V IPC namespace");
+    }
     if (!error) error = put_memory(save, out);
     if (!error) {
         put_process(save, out);
@@ -1206,6 +1281,85 @@ static int restore_object_region(KernelSnapshotRestore *restore, RestoreState *s
     return 0;
 }
 
+static int restore_path_region(KernelSnapshotRestore *restore, RestoreState *state, SnapshotReader *in,
+                               GuestRegion region) {
+    char path[KERNEL_PATH_MAX];
+    snapshot_get_string(in, path, sizeof(path));
+    region.offset = snapshot_get_u64(in);
+    uint64_t dev = snapshot_get_u64(in), ino = snapshot_get_u64(in), size = snapshot_get_u64(in);
+    unsigned char saved_digest[SHA256_DIGEST_BYTES], digest[SHA256_DIGEST_BYTES];
+    snapshot_get_bytes(in, saved_digest, sizeof(saved_digest));
+    const MmSpace *space = restore->memory;
+    GuestMemory *memory = space->memory;
+    if (in->error || path[0] != '/' || region.offset % memory->page_size ||
+        region.offset > UINT64_MAX - region.size || size > INT64_MAX ||
+        (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) != GUEST_SHARED ||
+        (region.permissions & (GUEST_WRITE | GUEST_SHARED_NO_WRITE)) == (GUEST_WRITE | GUEST_SHARED_NO_WRITE))
+        return FAIL(restore, -LINUX_EINVAL, "a shared file mapping in the snapshot is damaged");
+    if (!restore->mapped_file_handle) return FAIL(restore, -LINUX_ENOTSUP, "this worker cannot reopen a shared file mapping");
+    int read_only = !!(region.permissions & GUEST_SHARED_NO_WRITE);
+    GuestFileDescription *description;
+    int error = kernel_files_open(restore->files, path, (read_only ? KOPEN_RDONLY : KOPEN_RDWR) | KOPEN_NONBLOCK,
+                                  &description);
+    if (error) return FAIL(restore, error, "cannot reopen mapped file %s", path);
+    const GuestFdResource *file = guest_file_resource(description);
+    KernelStat status;
+    if (!file->ops->stat || (error = file->ops->stat(file->metadata, &status)) ||
+        (status.mode & STAT_TYPE) != 0100000 || status.dev != dev || status.ino != ino ||
+        status.size < 0 || (uint64_t)status.size != size ||
+        mapped_file_digest(file, size, region.offset, region.size, digest) ||
+        memcmp(saved_digest, digest, sizeof(digest))) {
+        guest_file_release(description);
+        return FAIL(restore, -LINUX_ESTALE, "mapped file %s changed since capture", path);
+    }
+    MmSource source = {.writable = !read_only, .shared_no_write = read_only,
+                       .object = kernel_object_host_file_key(&status)};
+    if (!error && memory->objects) error = kernel_object_get(memory->objects, &source.object, &region.object);
+    if (!error) {
+        source.host_file = restore->mapped_file_handle(file, region.object);
+        if (source.host_file < 0) error = (int)source.host_file;
+    }
+    if (!error) error = space->host->map(space, region.start.value, region.size,
+                                        mm_host_access(region.permissions), MM_SHARED, &source, region.offset);
+    guest_file_release(description);
+    if (!error) error = mm_record_map_object(memory, region.start.value, region.size, region.permissions,
+                                             region.object, region.offset);
+    if (error) {
+        kernel_objects_unlisted(memory, region.object);
+        return FAIL(restore, error, "cannot map %s back at 0x%llx", path, (unsigned long long)region.start.value);
+    }
+    error = grow((void **)&state->regions, &state->region_capacity, state->region_count, sizeof(GuestRegion));
+    if (error) return FAIL(restore, error, "out of memory");
+    state->regions[state->region_count++] = region;
+    return 0;
+}
+
+static int restore_sysv_region(KernelSnapshotRestore *restore, RestoreState *state, GuestRegion region) {
+    const MmSpace *space = restore->memory;
+    GuestMemory *memory = space->memory;
+    unsigned shared = GUEST_SYSV_SHARED | GUEST_SHARED | GUEST_ANONYMOUS;
+    if ((region.permissions & shared) != (GUEST_SYSV_SHARED | GUEST_SHARED) ||
+        (region.permissions & (GUEST_WRITE | GUEST_SHARED_NO_WRITE)) == (GUEST_WRITE | GUEST_SHARED_NO_WRITE))
+        return FAIL(restore, -LINUX_EINVAL, "a System V shared mapping is damaged");
+    if (!restore->sysv_source) return FAIL(restore, -LINUX_ENOTSUP, "this worker cannot restore System V mappings");
+    MmSource source;
+    int error = restore->sysv_source(&region, &source, &region.offset);
+    if (error) return FAIL(restore, error, "the snapshot's System V attachment was not restored");
+    if (memory->objects) error = kernel_object_get(memory->objects, &source.object, &region.object);
+    if (!error) error = space->host->map(space, region.start.value, region.size,
+                                         mm_host_access(region.permissions), MM_SHARED, &source, region.offset);
+    if (!error) error = mm_record_map_object(memory, region.start.value, region.size, region.permissions,
+                                             region.object, region.offset);
+    if (error) {
+        kernel_objects_unlisted(memory, region.object);
+        return FAIL(restore, error, "cannot restore the System V shared mapping");
+    }
+    error = grow((void **)&state->regions, &state->region_capacity, state->region_count, sizeof(GuestRegion));
+    if (error) return FAIL(restore, error, "out of memory");
+    state->regions[state->region_count++] = region;
+    return 0;
+}
+
 static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
     (void)version;
     GuestRegion region = {0};
@@ -1217,10 +1371,13 @@ static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, u
     const MmSpace *space = restore->memory;
     size_t page = space->memory->page_size;
     if (in->error || !region.size || (region.start.value | region.size) % page ||
-        region.start.value < space->low || region.size > space->high - region.start.value)
+        region.start.value < space->low || region.start.value >= space->high ||
+        region.size > space->high - region.start.value)
         return FAIL(restore, -LINUX_EINVAL, "a mapping of the snapshot lies outside the guest's window");
     // What the region maps, where the record goes on (REGION_*): absent in older snapshots.
     uint8_t kind = in->position < in->size ? snapshot_get_u8(in) : REGION_MEMORY;
+    if (!stack && kind == REGION_PATH_FILE) return restore_path_region(restore, state, in, region);
+    if (!stack && kind == REGION_SYSV_SHM) return restore_sysv_region(restore, state, region);
     if (!stack && kind != REGION_MEMORY) return restore_object_region(restore, state, in, region, kind);
     // Filled read-write first; its own protection comes once every page is in (finish_memory). A
     // shared mapping is mapped with the regions that share its granules (shared_run_end).
@@ -1703,6 +1860,14 @@ static int restore_thread(KernelSnapshotRestore *restore, RestoreState *state, u
 // Raise a section's version when its fields change other than by growing at the end, and keep
 // its reader reading every older version (refactor/11-snapshot.md, "兼容").
 
+static int restore_sysv(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
+    (void)state;
+    (void)version;
+    if (!restore->restore_sysv) return FAIL(restore, -LINUX_ENOTSUP, "this worker cannot restore System V IPC");
+    int error = restore->restore_sysv(in, restore->memory);
+    return error ? FAIL(restore, error, "cannot restore the System V IPC namespace") : 0;
+}
+
 typedef int (*SectionReader)(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in);
 
 static const struct {
@@ -1727,6 +1892,7 @@ static const struct {
     {SNAPSHOT_TMPFS, 0, "tmpfs", restore_tmpfs},
     {SNAPSHOT_TMPFS_REFERENCE, 0, "session tmpfs reference", restore_tmpfs_reference},
     {SNAPSHOT_CAMERA, 1, "camera slot", restore_camera},
+    {SNAPSHOT_SYSV_IPC, 0, "System V IPC namespace", restore_sysv},
 };
 
 static int section_index(uint32_t type) {

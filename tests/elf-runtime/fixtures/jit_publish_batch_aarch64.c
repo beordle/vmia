@@ -178,6 +178,34 @@ static void race_writers(void) {
     while (__atomic_load_n(&race_done, __ATOMIC_ACQUIRE) != 2) __asm__ volatile("yield");
 }
 
+static void watch_regions(void) __attribute__((noreturn));
+static void watch_regions(void) {
+    enum { NEXT_REGION = 1024 / sizeof(uint32_t) };
+    uint32_t *first = entry(0);
+    uint32_t *second = first + NEXT_REGION;
+    uint32_t *edge = code + NEXT_REGION - 1;
+    first[0] = mov_result(1);
+    first[1] = 0xd65f03c0u; // ret
+    second[0] = mov_result(2);
+    second[1] = 0xd65f03c0u;
+    edge[0] = mov_result(7);
+    edge[1] = 0x11000400u; // add w0, w0, #1 (in the next translation region)
+    edge[2] = 0xd65f03c0u;
+    expect_leaf(first, 1);
+    expect_leaf(second, 2);
+    sync_range(edge, 12);
+    if (invoke(edge) != 8) stop(87);
+
+    // The first store releases the whole 16 KiB watch, so the second store will not trap.
+    // Both translations must have been invalidated, even though no explicit cache flush follows.
+    __atomic_store_n(first, mov_result(3), __ATOMIC_RELAXED);
+    __atomic_store_n(second, mov_result(4), __ATOMIC_RELAXED);
+    if (invoke(second) != 4 || invoke(first) != 3) stop(88);
+    static const char text[] = "JIT regions: fallthrough and whole-page write watch OK\n";
+    call(64, 1, (uintptr_t)text, sizeof(text) - 1, 0, 0, 0);
+    stop(0);
+}
+
 static void adversarial(void) __attribute__((noreturn));
 static void adversarial(void) {
     uint32_t *leaf = entry(0);
@@ -228,6 +256,37 @@ static void adversarial(void) {
     stop(0);
 }
 
+static const uint32_t reclaim_loop[] = {
+    0x52800021u, // mov w1, #1
+    0x889ffc01u, // stlr w1, [x0]
+    0xd503203fu, // yield
+    0x17ffffffu, // b to yield
+};
+
+static unsigned reclaim_started;
+
+static void reclaim_spinner(void) {
+    ((void (*)(unsigned *))entry(1))(&reclaim_started);
+}
+
+static void reclaim(void) __attribute__((noreturn));
+static void reclaim(void) {
+    unsigned char *stack = mapping(65536, 3);
+    size_t words = sizeof(reclaim_loop) / sizeof(reclaim_loop[0]);
+    uint32_t *spinner = entry(1);
+    for (size_t word = 0; word < words; ++word) spinner[word] = reclaim_loop[word];
+    sync_range(spinner, words * sizeof(*spinner));
+    if (spawn(reclaim_spinner, stack + 65536) < 0) stop(85);
+    while (!__atomic_load_n(&reclaim_started, __ATOMIC_ACQUIRE)) __asm__ volatile("yield");
+    for (unsigned i = 1; i <= 4096; ++i) {
+        emit_leaf(0, i);
+        if (invoke(entry(0)) != i) stop(86);
+    }
+    static const char text[] = "JIT reclaim: rewrites and a running translation OK\n";
+    call(64, 1, (uintptr_t)text, sizeof(text) - 1, 0, 0, 0);
+    stop(0);
+}
+
 __attribute__((used, noreturn)) static void run(uintptr_t *stack) {
 #ifdef BATCH_FAR_BSS
     large_bss[0] = 1;
@@ -237,6 +296,8 @@ __attribute__((used, noreturn)) static void run(uintptr_t *stack) {
     seal = mode != 'w';
     code = mapping(2 * PAGE, PROT_RWX);
     if (mode == 'a') adversarial();
+    if (mode == 's') watch_regions();
+    if (mode == 'g') reclaim();
     if (mode == 'u' || mode == 'v') {
         emit_leaf(0, 1);
         if (invoke(entry(0)) != 1) stop(83);

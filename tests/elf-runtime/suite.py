@@ -35,6 +35,7 @@ ELF_JIT_ALIAS = 'rewrite.elf-jit-alias-aarch64'
 ELF_JIT_THREADS = 'rewrite.elf-jit-inflight-aarch64'
 ELF_JIT_SHADOW = 'rewrite.elf-jit-shadow-aarch64'
 ELF_JIT_BATCH = 'rewrite.elf-jit-batch-aarch64'
+ELF_JIT_RECLAIM = 'rewrite.elf-jit-reclaim-aarch64'
 ELF_JIT_CASES = (ELF_JIT_ALIAS, ELF_JIT_THREADS)
 FD_EVENTS_CASE = 'fd.epoll-eventfd-aarch64'
 X86_FD_EVENTS_CASE = 'fd.epoll-eventfd-x86-64'
@@ -66,7 +67,7 @@ NODE_HTTP_OUTPUT = b'Linux Node HTTP loopback returned 42\n'
 PYTHON_CASES = ('python.eval', 'python.script', 'python.stdlib')
 CLI_CASES = ('cli.rg', 'cli.vim', 'cli.tmux-version', 'cli.tmux-session')
 RUNTIME_MAC_CASES = (('core.fd-table', 'loader.static-pie', 'isolation.raw-open', 'isolation.inherited-fd')
-                     + ELF_JIT_CASES + (ELF_JIT_SHADOW, ELF_JIT_BATCH, FD_EVENTS_CASE, VDSO_CASE))
+                     + ELF_JIT_CASES + (ELF_JIT_SHADOW, ELF_JIT_BATCH, ELF_JIT_RECLAIM, FD_EVENTS_CASE, VDSO_CASE))
 X86_TLS_CASES = {
     'thread.tls-x86-64': ('single', b'x86-64 TLS preserved\n'),
     'thread.clone-tls-x86-64': ('multi', b'x86-64 thread TLS and join OK\n'),
@@ -1131,6 +1132,18 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         if macos:
                             distant = cross_compile_pie(source, defines=('BATCH_FAR_BSS',))
                             record['large_bss'] = check_elf_jit_batch([worker, 'run', distant], True)['publisher_modes']
+                    elif case == ELF_JIT_RECLAIM:
+                        binary = cross_compile_pie('jit_publish_batch_aarch64.c')
+                        record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
+                        reclaimed = run([worker, 'run', binary, 'gc'], timeout=30,
+                                        environment=clean_environment(ELFRUN_SYSCALL_STATS='1'))
+                        expect(reclaimed, 0, b'JIT reclaim: rewrites and a running translation OK\n')
+                        counts = re.findall(rb'reclaimed JIT banks=(\d+)', reclaimed.stderr)
+                        require(counts and max(map(int, counts)) >= 2,
+                                'JIT banks must be reclaimed while another guest thread keeps running')
+                        record['reclaimed_banks'] = max(map(int, counts))
+                        regions = run([worker, 'run', binary, 'split'])
+                        expect(regions, 0, b'JIT regions: fallthrough and whole-page write watch OK\n')
                     elif case in ELF_JIT_CASES:
                         source = 'jit_alias_aarch64.S'
                         if host_arch != 'aarch64':
@@ -1403,7 +1416,7 @@ def main():
                         choices=(ABI_CASES + NATIVE_CASES + tuple(THREAD_CASES)
                                  + ('isolation.raw-open', 'isolation.inherited-fd') + ALPINE_CASES + ALPINE_MAC_ONLY
                                  + X86_LINUX_CASES + ELF_JIT_CASES
-                                 + (ELF_JIT_SHADOW, ELF_JIT_BATCH, FIXED_ELF_CASE, CLAUDE_VERSION_CASE)
+                                 + (ELF_JIT_SHADOW, ELF_JIT_BATCH, ELF_JIT_RECLAIM, FIXED_ELF_CASE, CLAUDE_VERSION_CASE)
                                  + NODE_CASES + WINDOWS_NODE_CASES + PYTHON_CASES + CLI_CASES
                                  + (FD_EVENTS_CASE, TCP_HTTP_CASE, DNS_CACHE_CASE, *DESKTOP_CHECKPOINT_CASES,
                                     UDP_CASE, INSTANCE_CASE, VFS_INSTALL_CASE, GVISOR_COMMON_CASE, WINDOWS_ISOLATION_CASE,
@@ -1444,6 +1457,7 @@ def main():
         print(f'{ELF_JIT_THREADS}\tmacos-runtime (AArch64)')
         print(f'{ELF_JIT_SHADOW}\tmacos-runtime, linux-native (AArch64)')
         print(f'{ELF_JIT_BATCH}\tmacos-runtime, linux-native (AArch64)')
+        print(f'{ELF_JIT_RECLAIM}\tmacos-runtime (AArch64)')
         print(f'{FD_EVENTS_CASE}\tmacos-runtime, linux-native (AArch64)')
         for case in NODE_CASES:
             print(f'{case}\tmacos-runtime, linux-native (opt-in, AArch64 Node rootfs)')
@@ -1575,7 +1589,7 @@ def main():
     else:
         runtime_only = (ALPINE_MAC_ONLY
                         + ('isolation.raw-open', 'isolation.inherited-fd', WINDOWS_ISOLATION_CASE, 'loader.interpreter-handle-x86-64',
-                           ELF_JIT_THREADS, WINDOWS_GO_PREEMPT_CASE))
+                           ELF_JIT_THREADS, ELF_JIT_RECLAIM, WINDOWS_GO_PREEMPT_CASE))
         if set(args.case or ()) & set(runtime_only):
             parser.error('the selected tests require a macOS or Windows runtime backend')
         if set(X86_LINUX_CASES) & set(args.case or ()) and host_arch != 'x86_64':

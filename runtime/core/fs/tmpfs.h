@@ -101,7 +101,7 @@ typedef struct {
     unsigned flags;
 } KernelTmpFileState;
 
-// A regular file's promoted open description. Its ID and process holds are in the instance
+// A tmpfs file or directory's promoted open description. Its ID and process holds are in the instance
 // object table. The description owns one reference to the inode and to its original name.
 typedef struct {
     KernelObjectId id;

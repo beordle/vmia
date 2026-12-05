@@ -86,7 +86,7 @@ struct TmpFile {
     uint32_t node;
     uint32_t entry;  // the name it was opened by; 0 for the root
     unsigned access_flags; // immutable access, O_PATH and directory bits
-    KernelObjectId description; // set when the regular file's state moves into the store
+    KernelObjectId description; // set when the open file's state moves into the store
     GuestFileDescription *wrapper;
     KernelTmpFileState state; // local state until promotion, including the getdents position
     int released;    // its references went with the process (kernel_tmpfs_process_exit)
@@ -888,24 +888,25 @@ static int64_t file_getdents(void *object, void *buffer, size_t capacity) {
         unlock(fs);
         return -LINUX_ENOENT;
     }
+    KernelTmpFileState *state = file_state(file);
     size_t written = 0, record = 1;
-    if (file->state.offset == 0) {
+    if (state->offset == 0) {
         record = kernel_dirent64(buffer, capacity, node->ino, 1, KERNEL_DT_DIR, ".");
-        if (record) written += record, file->state.offset = 1;
+        if (record) written += record, state->offset = 1;
     }
-    if (record && file->state.offset == 1) {
+    if (record && state->offset == 1) {
         uint32_t parent = dir == root_of(fs) ? dir : entry_at(fs, node->entry)->dir;
         record = kernel_dirent64((uint8_t *)buffer + written, capacity - written, node_at(fs, parent)->ino, 2,
                                  KERNEL_DT_DIR, "..");
-        if (record) written += record, file->state.offset = 2;
+        if (record) written += record, state->offset = 2;
     }
     for (uint32_t at = node->first; record && at; at = entry_at(fs, at)->next) {
         const Entry *entry = entry_at(fs, at);
-        if (entry->cookie < file->state.offset) continue;
+        if (entry->cookie < state->offset) continue;
         const Node *named = node_at(fs, entry->node);
         record = kernel_dirent64((uint8_t *)buffer + written, capacity - written, named->ino, entry->cookie + 1,
                                  kernel_dirent_type(named->mode), entry->name);
-        if (record) written += record, file->state.offset = entry->cookie + 1;
+        if (record) written += record, state->offset = entry->cookie + 1;
     }
     touch_atime(node);
     unlock(fs);
@@ -1094,8 +1095,9 @@ static int file_describe(void *object, char *out, size_t capacity) {
 }
 
 static int can_share_file(TmpFile *file) {
+    const Node *node = node_at(file->fs, file->node);
     return file->fs->table && file->fs->instance->objects &&
-           is_type(node_at(file->fs, file->node), MODE_REGULAR);
+           (is_type(node, MODE_REGULAR) || is_directory(node));
 }
 
 static void file_description_created(void *object, GuestFileDescription *wrapper) {
@@ -1277,7 +1279,7 @@ static int file_new(KernelTmpFs *fs, uint32_t node, uint32_t entry, uint64_t kfl
     if (!file) return -LINUX_ENOMEM;
     ++node_at(fs, node)->refcount;
     if (entry) ++entry_at(fs, entry)->refcount;
-    if (fs->track_regular_opens && can_share_file(file)) {
+    if (fs->track_regular_opens && is_type(node_at(fs, node), MODE_REGULAR) && can_share_file(file)) {
         int error = promote_file(file);
         if (error) {
             forget_file_locked(file);
