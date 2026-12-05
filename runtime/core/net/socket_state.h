@@ -56,6 +56,7 @@ typedef struct {
     _Atomic uint8_t tcp_close; // peer FIN and deferred or consumed reset, visible to the readiness relay
     _Atomic uint8_t udp_shutdown; // guest direction bits, visible to the readiness relay
     uint8_t udp_native_connected; // a native UDP association can exist with a peer port of zero
+    uint8_t udp_native_loopback_bound; // an exclusive bind to a host loopback address
     uint8_t receive_inq;
     uint8_t receive_timestamp;
     uint8_t packet_stamp_valid;
@@ -76,6 +77,7 @@ typedef struct {
 
 typedef struct {
     KernelObjectId description;
+    KernelNetSockaddr native_local; // exact native loopback binding eligible for instance delivery
     KernelNetSockaddr peer;
     uint32_t receive_limit;
     uint8_t connected;
@@ -89,6 +91,7 @@ typedef struct {
     _Atomic uint32_t udp_lock;
     uint64_t udp_sequence;
     uint16_t udp_used[3];
+    uint16_t native_used; // highest description slot with a native binding
     KernelSocketState records[KERNEL_OBJECTS];
     KernelUdpIngress ingress[KERNEL_OBJECTS];
     KernelUdpDatagram small[KERNEL_UDP_SMALL_SLOTS];
@@ -101,8 +104,11 @@ typedef struct {
 
 struct Instance;
 void kernel_socket_state_init(struct Instance *instance, KernelObjectId id, const KernelSocketState *initial);
-void kernel_udp_ingress_set(struct Instance *instance, KernelObjectId id, KernelNetSockaddr peer,
-                            int connected, size_t receive_limit);
+void kernel_udp_ingress_set(struct Instance *instance, KernelObjectId id, KernelNetSockaddr native_local,
+                            KernelNetSockaddr peer, int connected, size_t receive_limit);
+KernelObjectId kernel_udp_native_receiver(struct Instance *instance, const KernelNetSockaddr *local);
+int kernel_udp_native_enqueue(struct Instance *instance, KernelObjectId id, const KernelNetSockaddr *local,
+                             KernelSocketPeer sender, const void *bytes, size_t size, KernelTimespec arrival);
 int kernel_udp_loopback_enqueue(struct Instance *instance, KernelObjectId id, KernelSocketPeer sender,
                                 const void *bytes, size_t size, KernelTimespec arrival);
 int kernel_udp_dns_enqueue(struct Instance *instance, KernelObjectId id, KernelSocketPeer sender,

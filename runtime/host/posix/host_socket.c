@@ -170,6 +170,30 @@ int host_socket_set_linger(uintptr_t native, KernelSocketLinger linger) {
         ? -linux_errno_from_posix(errno) : 0;
 }
 
+int host_socket_set_udp_receive_buffer(uintptr_t native, int requested, int *budget) {
+    int bytes = requested;
+#ifdef __APPLE__
+    if (requested >= 0) {
+        // XNU charges the source address and ancillary data against the high-water mark.
+        // Leave room for the address and arrival timestamp in addition to the guest budget.
+        const int metadata = sizeof(struct sockaddr_storage) + CMSG_SPACE(sizeof(struct timeval));
+        bytes = *budget < INT_MAX - metadata ? *budget + metadata : INT_MAX;
+    }
+#endif
+    int result = setsockopt((int)native, SOL_SOCKET, SO_RCVBUF, &bytes, sizeof(bytes));
+#ifdef __APPLE__
+    // A large request can fit the host limit before adding Linux's accounting allowance.
+    if (result && errno == ENOBUFS && requested > 0 && bytes != requested)
+        result = setsockopt((int)native, SOL_SOCKET, SO_RCVBUF, &requested, sizeof(requested));
+#endif
+    if (result) return -linux_errno_from_posix(errno);
+#ifdef __linux__
+    socklen_t size = sizeof(bytes);
+    if (!getsockopt((int)native, SOL_SOCKET, SO_RCVBUF, &bytes, &size) && bytes > 0) *budget = bytes;
+#endif
+    return 0;
+}
+
 int host_socket_set_receive_timestamp(uintptr_t native, int enabled, int datagram) {
 #ifdef __linux__
     (void)datagram;

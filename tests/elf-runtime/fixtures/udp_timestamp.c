@@ -84,6 +84,9 @@ int main(void) {
     assert(previous >= peek_history && previous <= clock_ns());
     assert(ioctl_stamp(sockets[1], stamp_new, 0) == previous / 1000 * 1000);
 
+    before = clock_ns();
+    int64_t queued = queue_packet(sockets, 0);
+    usleep(30000);
     pid_t child = fork();
     assert(child >= 0);
     if (!child) {
@@ -94,16 +97,15 @@ int main(void) {
     }
     int status;
     assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    int enabled = 0;
+    socklen_t option_size = sizeof(enabled);
+    assert(getsockopt(sockets[1], SOL_SOCKET, SO_TIMESTAMP, &enabled, &option_size) == 0 && enabled);
 
-    before = clock_ns();
-    int64_t queued = queue_packet(sockets, 0);
-    usleep(30000);
     int64_t peeked = receive_stamp(sockets[1], SO_TIMESTAMP, 0, MSG_PEEK);
     assert(peeked >= before - 1000 && peeked <= queued);
     assert(receive_stamp(sockets[1], SO_TIMESTAMP, 0, 0) == peeked);
     assert(ioctl_stamp(sockets[1], stamp_ns_old, 1) == previous);
 
-    int enabled = 1;
     assert(setsockopt(sockets[1], SOL_SOCKET, SO_TIMESTAMPNS_NEW, &enabled, sizeof(enabled)) == 0);
     before = clock_ns();
     queued = queue_packet(sockets, 1);
