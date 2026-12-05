@@ -27,6 +27,7 @@ WINE_CHECKS = {'wine.cmd': 'cmd', 'wine.eventlog': 'eventlog', 'wine.defaultinst
 DIRECTORY_COOKIES = 'fs.directory-cookies'
 PIPE_WAKE = 'fd.pipe-wake'
 PIPE_SIGNAL = 'fd.pipe-signal'
+MMAP_NOREPLACE = 'memory.mmap-noreplace'
 X86_COMPAT_ATOMICS = 'thread.x86-compat-atomics'
 X86_COMPAT_MUTABLE_CODE = 'rewrite.x86-compat-mutable-code'
 PROC_THREAD_TIMES = 'proc.thread-times'
@@ -99,6 +100,7 @@ def cases_for(architecture):
     if architecture == 'x86_64':
         cases.update({
             'memory.red-zone-x86-64': Case(FIXTURES / 'red_zone_x86_64.S'),
+            MMAP_NOREPLACE: Case(FIXTURES / 'mmap_noreplace_x86_64.S'),
             'rewrite.generated-code': Case(FIXTURES / 'generated_code_x86_64.S'),
             'signal.cross-process-thread': Case(FIXTURES / 'thread_signals_x86_64.c',
                                                stdout=b'real-time signals reached local and peer guest threads\n'),
@@ -277,7 +279,7 @@ def run_probes(args):
 
     isolated = args.platform in ('windows-x64', 'windows-arm64')
     # The Rosetta worker has its own, smaller syscall surface. Report the unprobed cases as unknown.
-    selected = ('loader.static-pie', 'loader.vdso', 'memory.red-zone-x86-64', 'rewrite.generated-code',
+    selected = ('loader.static-pie', 'loader.vdso', 'memory.red-zone-x86-64', MMAP_NOREPLACE, 'rewrite.generated-code',
                 'signal.cross-process-thread', DIRECTORY_COOKIES, PIPE_WAKE, PIPE_SIGNAL, PROC_THREAD_TIMES) \
         if args.platform == 'macos-rosetta' else tuple(cases)
     if isolated:

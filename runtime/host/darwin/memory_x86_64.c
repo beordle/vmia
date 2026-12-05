@@ -329,12 +329,22 @@ static int64_t map_guest(const MmSpace *space, const GuestFdTable *files, const 
     return mm_map(space, args, &source);
 }
 
+static MmSpace guest_address_window(const DarwinX86Memory *address_space) {
+    MmSpace full = address_space->space;
+    full.low = UINT64_C(0x1000);
+    full.high = address_space->user_limit;
+    return full;
+}
+
+int darwin_x86_mmap_noreplace_collision(const DarwinX86Memory *address_space, const uint64_t args[6]) {
+    MmSpace full = guest_address_window(address_space);
+    return mm_mmap_noreplace_collision(&full, args);
+}
+
 int64_t darwin_x86_memory_call(DarwinX86Memory *address_space, const GuestFdTable *files,
                               GuestOperation op, const uint64_t args[6]) {
     const MmSpace *space = &address_space->space;
-    MmSpace full = *space;
-    full.low = UINT64_C(0x1000);
-    full.high = address_space->user_limit;
+    MmSpace full = guest_address_window(address_space);
     // Keep the ELF arena close to the shadow code banks. Larger non-fixed mappings can use
     // another part of the address space, reserved from the host as each mapping is placed.
     MmSpace overflow = full;
@@ -343,8 +353,8 @@ int64_t darwin_x86_memory_call(DarwinX86Memory *address_space, const GuestFdTabl
     if (overflow_end < overflow.high) overflow.high = overflow_end;
     switch (op) {
     case GUEST_MMAP: {
-        enum { MAP_FIXED_LINUX = 0x10, MAP_FIXED_NOREPLACE_LINUX = 0x100000, MAP_32BIT_LINUX = 0x40 };
-        if (args[3] & (MAP_FIXED_LINUX | MAP_FIXED_NOREPLACE_LINUX)) return map_guest(&full, files, args);
+        enum { MAP_FIXED_LINUX = 0x10, MAP_32BIT_LINUX = 0x40 };
+        if (args[3] & (MAP_FIXED_LINUX | LINUX_MAP_FIXED_NOREPLACE)) return map_guest(&full, files, args);
         if (args[3] & MAP_32BIT_LINUX) {
             MmSpace low = full;
             low.low = UINT64_C(0x40000000);

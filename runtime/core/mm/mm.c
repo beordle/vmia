@@ -10,7 +10,7 @@
 enum {
     PROT_MASK = 7,
     MAP_SHARED = 0x01, MAP_PRIVATE = 0x02, MAP_SHARED_VALIDATE = 0x03, MAP_TYPE = 0x0f,
-    MAP_FIXED = 0x10, MAP_32BIT = 0x40, MAP_LOCKED = 0x2000, MAP_FIXED_NOREPLACE = 0x100000,
+    MAP_FIXED = 0x10, MAP_32BIT = 0x40, MAP_LOCKED = 0x2000,
     MADV_DONTNEED = 4, MADV_FREE = 8, MADV_REMOVE = 9, MADV_DONTFORK = 10, MADV_DOFORK = 11,
     MADV_WIPEONFORK = 18, MADV_KEEPONFORK = 19, MADV_DONTNEED_LOCKED = 24, MADV_COLLAPSE = 25,
 };
@@ -387,14 +387,14 @@ int64_t mm_place(const MmSpace *space, uint64_t start, uint64_t size, unsigned p
 }
 
 // mm_map's mapping of `object` (none for a mapping of no object), its arguments checked: at
-// `start` (MAP_FIXED, MAP_FIXED_NOREPLACE in `flags`) or where the layout puts it.
+// `start` (MAP_FIXED, LINUX_MAP_FIXED_NOREPLACE in `flags`) or where the layout puts it.
 static int64_t map_new(const MmSpace *space, uint64_t start, uint64_t size, uint64_t offset, unsigned permissions,
                        uint64_t flags, const MmSource *source, KernelObjectId object) {
     unsigned access = mm_host_access(permissions);
     unsigned host_flags = permissions & GUEST_SHARED ? MM_SHARED : 0;
-    if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
+    if (flags & (MAP_FIXED | LINUX_MAP_FIXED_NOREPLACE)) {
         // MAP_FIXED_NOREPLACE wins over MAP_FIXED, as on Linux.
-        if (!(flags & MAP_FIXED_NOREPLACE)) {
+        if (!(flags & LINUX_MAP_FIXED_NOREPLACE)) {
             host_flags |= MM_REPLACE;
             exec_invalidate(start, (size_t)size);
         }
@@ -414,6 +414,15 @@ static int64_t map_new(const MmSpace *space, uint64_t start, uint64_t size, uint
     // A new view of a shared object can write code the engine translated from another view.
     if (permissions & GUEST_SHARED) exec_invalidate((uint64_t)address, (size_t)size);
     return record_object(space, (uint64_t)address, size, permissions, object, offset);
+}
+
+int mm_mmap_noreplace_collision(const MmSpace *space, const uint64_t args[6]) {
+    const uint64_t flags = MAP_PRIVATE | LINUX_MAP_ANONYMOUS | LINUX_MAP_FIXED_NOREPLACE;
+    uint64_t start = args[0], length = args[1], mask = page_mask(space);
+    if (args[3] != flags || (args[5] & mask) || (args[2] & ~(uint64_t)PROT_MASK) ||
+        (start & mask) || !length || length > UINT64_MAX - mask) return 0;
+    uint64_t size = (length + mask) & ~mask;
+    return in_window(space, start, size) && !mm_range_free(space->memory, start, size);
 }
 
 int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *source) {
@@ -441,10 +450,10 @@ int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *sou
         if (permissions & GUEST_WRITE) return -LINUX_EPERM;
         permissions |= GUEST_SHARED_NO_WRITE;
     }
-    if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
+    if (flags & (MAP_FIXED | LINUX_MAP_FIXED_NOREPLACE)) {
         if (start & mask) return -LINUX_EINVAL;
         if (!in_window(space, start, size)) return -LINUX_ENOMEM;
-        if (flags & MAP_FIXED_NOREPLACE) {
+        if (flags & LINUX_MAP_FIXED_NOREPLACE) {
             if (!mm_range_free(memory, start, size)) return -LINUX_EEXIST;
         } else if (stack_overlap(memory, start, size)) {
             return -LINUX_ENOMEM;

@@ -556,8 +556,13 @@ static int64_t operation(KernelTask *current, GuestOperation op, const uint64_t 
     }
 }
 
+static int mmap_noreplace_collision(const uint64_t args[6]) {
+    return darwin_x86_mmap_noreplace_collision(&address_space, args);
+}
+
 static const GuestHost host = {
     .files = &descriptors, .kernel_files = &files, .operation = operation, .events = &host_events,
+    .mmap_noreplace_collision = mmap_noreplace_collision,
 };
 
 uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip) {
