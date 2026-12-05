@@ -124,6 +124,48 @@ and saves the last arrival for `SIOCGSTAMP` when disabled. A discarded relay pac
 leaves the guest's timestamp history alone. A synthetic DNS reply records the time it
 enters the instance queue, which remains stable across peek and process handoff.
 
+UDP `FIONREAD` reports the payload length of the first guest-visible datagram. Core
+uses the same admission, SOCKS5 framing and DNS queue order as receive. The size query
+keeps the accepted packet queued and leaves the guest's arrival timestamp and deferred
+error available. A zero result can also represent a queued empty datagram, which still
+makes the socket readable. Host adapters supply the first native message's length when
+the socket needs no guest-side filtering.
+
+UDP shutdown directions belong to the shared open description and use the guest peer to
+decide whether shutdown reports `ENOTCONN`. The requested directions take effect even
+with that error, and reconnecting preserves them. The native socket stays available for
+datagrams already queued or arriving after `SHUT_RD`. When the receive queue is empty,
+a blocking read returns zero and a nonblocking read returns `EAGAIN`. The native queue
+and the description's wake point feed the same blocking wait. The readiness relay
+includes the guest shutdown flags so an epoll holder can see them without a socket FD.
+
+UDP distinguishes the native connection, the guest peer, and the local bind. An
+unconnected send without a destination still autobinds before reporting
+`EDESTADDRREQ`. An explicit port zero autobinds and reports `EINVAL`, preserving
+any pending error. Connecting to guest loopback port zero selects a local port and
+enables implicit sends, while `getpeername` reports `ENOTCONN`.
+
+Core records `ECONNREFUSED` on the shared socket description when a connected UDP
+send targets port zero in the guest network, or its instance loopback peer has no
+registered receiver. Readiness reports the error until a receive, send, or `SO_ERROR`
+takes it. Darwin signals a pending native UDP error through read readiness. Core
+latches the native error under the description lock and reports `POLLERR` from
+shared state. The adapter checks actual queue input, including empty datagrams,
+to distinguish an error wake from a packet wake. The same stored error feeds the
+cross-process readiness relay, and a guest I/O call or `SO_ERROR` consumes it once.
+
+Instance loopback UDP applies the receiver's peer filter before enqueue. Each committed
+packet carries its guest source address and enqueue time in the receive queue owned by the
+destination's open description. Packets accepted before a peer change remain queued. The
+sender can close and its port can be reused while the packet still names its original source.
+When the receiver closes, unread packets are reclaimed with that description's generation.
+Blocked receivers and epoll waiters can observe queue readiness through the instance relay.
+
+Loopback datagrams and synthetic DNS answers use one enqueue order with separate storage
+budgets. Each loopback destination is also bounded by its receive buffer. Excess packets can
+be dropped after a successful UDP send. Native ingress and SOCKS5 traffic still arrive on the
+host socket. The receive path checks committed guest packets and then the native queue.
+
 `sendmmsg` leases the socket once and uses its `sendmsg` provider for each message, including
 AF_UNIX's control-message handling. Linux caps the send batch at 1024 entries. Core writes
 each entry's byte count before counting it, and stops at the first error or short send.

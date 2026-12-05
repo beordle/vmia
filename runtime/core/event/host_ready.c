@@ -168,6 +168,10 @@ void kernel_host_ready_drained(Instance *instance, KernelObjectId id, int writin
 void kernel_host_ready_input(Instance *instance, KernelObjectId id, int readable) {
     KernelSharedEvents *events = instance->events;
     kernel_ptable_lock_word(instance->processes, &events->lock);
+    if (!kernel_object_live(instance->objects, id)) {
+        kernel_ptable_unlock_word(&events->lock);
+        return;
+    }
     KernelHostReady *ready = &events->host_ready[id.index];
     if (ready->generation != id.generation) *ready = (KernelHostReady){.generation = id.generation};
     uint32_t old = ready->mask | ready->synthetic;

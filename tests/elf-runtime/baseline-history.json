@@ -272,13 +272,37 @@
       "net.udp-timestamp": {
         "result": "PASS",
         "time": 1796500226.0
+      },
+      "net.udp-queued-datagram": {
+        "result": "PASS",
+        "time": 1796500762.0
+      },
+      "net.udp-shutdown": {
+        "result": "PASS",
+        "time": 1796501976.0
+      },
+      "net.udp-destination": {
+        "result": "PASS",
+        "time": 1796502666.0
+      },
+      "net.udp-error-ready": {
+        "result": "PASS",
+        "time": 1796504333.0
+      },
+      "net.udp-error-queued": {
+        "result": "PASS",
+        "time": 1796504333.0
+      },
+      "net.udp-queued-peer": {
+        "result": "PASS",
+        "time": 1796504333.0
       }
     },
     "last_pass": {
-      "time": 1796500226.0,
-      "finished_at": "2026-12-05T19:50:26+00:00",
+      "time": 1796504333.0,
+      "finished_at": "2026-12-05T20:58:53+00:00",
       "commit": "-",
-      "checks": 4
+      "checks": 3
     }
   },
   "linux-native-aarch64": {
@@ -398,13 +422,37 @@
       "net.udp-recvmmsg": {
         "result": "PASS",
         "time": 1796500204.0
+      },
+      "net.udp-queued-datagram": {
+        "result": "PASS",
+        "time": 1796500675.0
+      },
+      "net.udp-shutdown": {
+        "result": "PASS",
+        "time": 1796501953.0
+      },
+      "net.udp-destination": {
+        "result": "PASS",
+        "time": 1796502648.0
+      },
+      "net.udp-error-ready": {
+        "result": "PASS",
+        "time": 1796504091.0
+      },
+      "net.udp-error-queued": {
+        "result": "PASS",
+        "time": 1796504091.0
+      },
+      "net.udp-queued-peer": {
+        "result": "PASS",
+        "time": 1796504091.0
       }
     },
     "last_pass": {
-      "time": 1796500204.0,
-      "finished_at": "2026-12-05T19:50:04+00:00",
+      "time": 1796504091.0,
+      "finished_at": "2026-12-05T20:54:51+00:00",
       "commit": "-",
-      "checks": 4
+      "checks": 3
     }
   },
   "linux-worker-x86_64": {
@@ -664,13 +712,37 @@
       "net.udp-timestamp": {
         "result": "PASS",
         "time": 1796500226.0
+      },
+      "net.udp-queued-datagram": {
+        "result": "PASS",
+        "time": 1796500762.0
+      },
+      "net.udp-shutdown": {
+        "result": "PASS",
+        "time": 1796501976.0
+      },
+      "net.udp-destination": {
+        "result": "PASS",
+        "time": 1796502666.0
+      },
+      "net.udp-error-ready": {
+        "result": "PASS",
+        "time": 1796504333.0
+      },
+      "net.udp-error-queued": {
+        "result": "PASS",
+        "time": 1796504333.0
+      },
+      "net.udp-queued-peer": {
+        "result": "PASS",
+        "time": 1796504333.0
       }
     },
     "last_pass": {
-      "time": 1796500226.0,
-      "finished_at": "2026-12-05T19:50:26+00:00",
+      "time": 1796504333.0,
+      "finished_at": "2026-12-05T20:58:53+00:00",
       "commit": "-",
-      "checks": 4
+      "checks": 3
     }
   },
   "linux-worker-aarch64": {
@@ -864,13 +936,37 @@
       "net.udp-recvmmsg": {
         "result": "PASS",
         "time": 1796500228.241331
+      },
+      "net.udp-queued-datagram": {
+        "result": "PASS",
+        "time": 1796500691.17969
+      },
+      "net.udp-shutdown": {
+        "result": "PASS",
+        "time": 1796501969.058363
+      },
+      "net.udp-destination": {
+        "result": "PASS",
+        "time": 1796502660.897818
+      },
+      "net.udp-error-ready": {
+        "result": "PASS",
+        "time": 1796504329.981615
+      },
+      "net.udp-error-queued": {
+        "result": "PASS",
+        "time": 1796504329.981615
+      },
+      "net.udp-queued-peer": {
+        "result": "PASS",
+        "time": 1796504329.981615
       }
     },
     "last_pass": {
-      "time": 1796498797.533959,
-      "finished_at": "2026-12-05T19:26:37+00:00",
+      "time": 1796504329.981615,
+      "finished_at": "2026-12-05T20:58:49+00:00",
       "commit": "-",
-      "checks": 4
+      "checks": 3
     }
   },
   "macos-rosetta": {
@@ -1264,13 +1360,37 @@
       "net.udp-timestamp": {
         "result": "FAIL",
         "time": 1796500214.148242
+      },
+      "net.udp-queued-datagram": {
+        "result": "PASS",
+        "time": 1796500708.264398
+      },
+      "net.udp-shutdown": {
+        "result": "PASS",
+        "time": 1796501973.57569
+      },
+      "net.udp-destination": {
+        "result": "PASS",
+        "time": 1796502664.931728
+      },
+      "net.udp-error-ready": {
+        "result": "PASS",
+        "time": 1796504333.655716
+      },
+      "net.udp-error-queued": {
+        "result": "PASS",
+        "time": 1796504333.655716
+      },
+      "net.udp-queued-peer": {
+        "result": "PASS",
+        "time": 1796504333.655716
       }
     },
     "last_pass": {
-      "time": 1796498803.442001,
-      "finished_at": "2026-12-05T19:26:43+00:00",
+      "time": 1796504333.655716,
+      "finished_at": "2026-12-05T20:58:53+00:00",
       "commit": "-",
-      "checks": 4
+      "checks": 3
     }
   },
   "windows-x64": {

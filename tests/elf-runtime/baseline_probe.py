@@ -152,6 +152,18 @@ COMMON = {
                               stdout=b'TCP receive timestamps describe packet arrival and precede TCP_INQ\n'),
     'net.udp-timestamp': Case(FIXTURES / 'udp_timestamp.c', network=True, freestanding=False,
                               stdout=b'UDP arrival timestamps survive peek and fork and keep the ioctl history\n'),
+    'net.udp-queued-datagram': Case(FIXTURES / 'udp_queued_datagram.c', network=True, freestanding=False,
+                                   stdout=b'UDP FIONREAD reports the next datagram without consuming it\n'),
+    'net.udp-shutdown': Case(FIXTURES / 'udp_shutdown.c', network=True, freestanding=False,
+                            stdout=b'UDP shutdown preserves datagrams and wakes shared description waiters\n'),
+    'net.udp-destination': Case(FIXTURES / 'udp_destination.c', network=True, freestanding=False,
+                               stdout=b'UDP destination validation preserves autobind and shared connected errors\n'),
+    'net.udp-error-ready': Case(FIXTURES / 'udp_error_ready.c', network=True, freestanding=False,
+                               stdout=b'UDP errors notify FD-less epoll holders and are consumed once\n'),
+    'net.udp-error-queued': Case(FIXTURES / 'udp_error_ready.c', ('queued',), network=True, freestanding=False,
+                                stdout=b'A UDP error leaves an empty datagram queued after its sender closes\n'),
+    'net.udp-queued-peer': Case(FIXTURES / 'udp_queued_peer.c', network=True, freestanding=False,
+                               stdout=b'Queued UDP datagrams preserve source identity and receive admission across socket changes\n'),
     'net.udp-recvmmsg': Case(FIXTURES / 'udp_recvmmsg.c', network=True, freestanding=False,
                              stdout=b'UDP recvmmsg preserves sender addresses, truncation and shared pending errors\n'),
     'net.unix-address-types': Case(FIXTURES / 'unix_address_types.c', freestanding=False,
@@ -337,7 +349,9 @@ def check_case(args, name, case, binary):
                                                       'net.socket-identity', 'net.socket-linger',
                                                       'net.tcp-reset-error', 'net.tcp-reset-buffered',
                                                       'net.tcp-inq', 'net.tcp-timestamp',
-                                                      'net.udp-recvmmsg', 'net.udp-timestamp'):
+                                                      'net.udp-recvmmsg', 'net.udp-timestamp', 'net.udp-queued-datagram',
+                                                      'net.udp-shutdown', 'net.udp-destination',
+                                                      'net.udp-error-ready', 'net.udp-error-queued', 'net.udp-queued-peer'):
             result = run_macos_instance_probe(args.worker, binary, case, environment)
         elif args.platform == 'macos-arm64' and name == 'process.fork-exec':
             with tempfile.TemporaryDirectory(prefix='baseline-exec-') as temporary:

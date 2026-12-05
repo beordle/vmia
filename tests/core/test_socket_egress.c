@@ -112,6 +112,14 @@ int main(void) {
     int64_t no_wait = 0;
     CHECK_EQ(host_events.poll(&poll_fd, 1, &no_wait), 1);
     CHECK_EQ(poll_fd.revents, GUEST_EVENT_IN);
+    const GuestFdResource *udp_resource = guest_fd_get(&files, udp);
+    CHECK_EQ(udp_resource->ops->socket_error(udp_resource->metadata, LINUX_ECONNREFUSED), 0);
+    int32_t queued = -1;
+    CHECK_EQ(udp_resource->ops->ioctl(udp_resource->metadata, KERNEL_FIONREAD, &queued), 0);
+    CHECK_EQ(queued, 6);
+    KernelTimespec dns_arrival;
+    CHECK_EQ(udp_resource->ops->ioctl(udp_resource->metadata, KERNEL_SIOCGSTAMPNS, &dns_arrival), -LINUX_ENOENT);
+    CHECK_EQ(udp_resource->ops->socket_error(udp_resource->metadata, 0), LINUX_ECONNREFUSED);
     memset(&guest.address, 0, sizeof(guest.address));
     guest.address_length = sizeof(guest.address);
     memset(guest.data, 0, sizeof(guest.data));
@@ -121,13 +129,13 @@ int main(void) {
     CHECK(!memcmp(guest.data, "answer", 6));
     CHECK_EQ(guest.address_length, 16);
     CHECK(!memcmp(guest.address + 2, "\x00\x35\xc0\x00\x02\x35", 6));
-    const GuestFdResource *udp_resource = guest_fd_get(&files, udp);
-    KernelTimespec dns_arrival;
     CHECK_EQ(udp_resource->ops->ioctl(udp_resource->metadata, KERNEL_SIOCGSTAMPNS, &dns_arrival), 0);
     int64_t arrival_ns = dns_arrival.sec * 1000000000 + dns_arrival.nsec;
     CHECK(arrival_ns >= before_answer && arrival_ns <= after_answer);
     // Nothing more: a nonblocking receive finds the queue empty.
     CHECK_EQ(call(GUEST_RECVFROM, (uint64_t)udp, at(guest.data), sizeof(guest.data), 0, 0, 0), -LINUX_EAGAIN);
+    CHECK_EQ(udp_resource->ops->ioctl(udp_resource->metadata, KERNEL_FIONREAD, &queued), 0);
+    CHECK_EQ(queued, 0);
 
     // A datagram the hook leaves alone is routed: refused here.
     put_inet("192.0.2.53", 53);
