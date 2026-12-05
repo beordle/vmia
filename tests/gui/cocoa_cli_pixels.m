@@ -5,6 +5,17 @@
 
 #include <assert.h>
 
+@interface MinimizeTestWindow : VmiaWindow
+@property (nonatomic) unsigned minimizeRequests;
+@end
+
+@implementation MinimizeTestWindow
+- (void)miniaturize:(id)sender {
+    (void)sender;
+    self.minimizeRequests++;
+}
+@end
+
 static void expect_pixels(CocoaDisplay *display, const uint32_t *source, int alpha) {
     // Offset the source by one pixel and retain the padded source stride.
     hal_win_present_argb(display, 1, source + 1, 1, 2, 2 * sizeof(*source), 1, alpha);
@@ -22,8 +33,9 @@ static void expect_pixels(CocoaDisplay *display, const uint32_t *source, int alp
 static void check_zoom_and_restore(void) {
     [NSApplication sharedApplication];
     VmiaWindowController *controller = [[VmiaWindowController alloc] init];
-    VmiaWindow *window = [[VmiaWindow alloc] initWithContentRect:NSMakeRect(130, 130, 280, 180)
-        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
+    MinimizeTestWindow *window = [[MinimizeTestWindow alloc] initWithContentRect:NSMakeRect(130, 130, 280, 180)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable
+        backing:NSBackingStoreBuffered defer:NO];
     controller->_window = window;
     controller->_view = [[VmiaSurfaceView alloc] initWithFrame:NSMakeRect(0, 0, 280, 180)];
     window.contentView = controller->_view;
@@ -40,7 +52,12 @@ static void check_zoom_and_restore(void) {
     [controller zoomWindow:nil];
     assert(!controller->_maximized && NSEqualRects(window.frame, normal));
 
-    [controller applyWindowPolicy:(HostWindowPolicy){.legacy_winemine_minimize = 1}];
+    NSEvent *minimize = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:window.windowNumber
+        context:nil characters:@"m" charactersIgnoringModifiers:@"m" isARepeat:NO keyCode:46];
+    assert([window performKeyEquivalent:minimize] && window.minimizeRequests == 1);
+
+    [controller applyWindowPolicy:(HostWindowPolicy){0}];
     assert(![controller windowShouldZoom:window toFrame:zoomed]);
     assert(!controller->_maximized && NSEqualRects(window.frame, normal));
     [window close];
@@ -64,6 +81,6 @@ int main(void) {
     release_frame_slot_locked(&display->slots[0]);
     pthread_mutex_destroy(&display->frame_lock);
     free(display);
-    puts("Cocoa pixels, interactive size limits, maximize and restore verified");
+    puts("Cocoa pixels, size limits, minimize shortcut, maximize and restore verified");
     return 0;
 }

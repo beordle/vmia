@@ -56,7 +56,7 @@ For Wine 9.17, add `VMIA_WINE_LEGACY_POPUPS=1` to the host environment of the GU
 
 For guest-decorated Wine windows, Wine initiates any resize gesture through `xdg_toplevel.resize`. Cocoa uses the Wayland client's committed size limits during a drag and follows Wine's own size changes, such as a difficulty change in WineMine.
 
-For stock WineMine under Wine 9.17, `VMIA_WINE_LEGACY_WINEMINE_CAPTION=1` makes its 96-DPI caption minimize button use the Cocoa Dock. Older Wine renders a collapsed title strip and sends no Wayland minimize request. With the compatibility option, restoring the Dock item restores the same WineMine window and its frame.
+On macOS, Cmd+M and the Wayland `xdg_toplevel.set_minimized` request minimize the Cocoa window. Restore it from the Dock. The Wine 9.17 Wayland driver can render a collapsed title strip for a Win32 minimize without making a Wayland minimize request. Cmd+M is available in those sessions.
 
 Images with Xwayland can also run X11 applications. The Xwayland desktop has a single Cocoa window.
 
