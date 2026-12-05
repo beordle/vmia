@@ -7,6 +7,7 @@ typedef struct {
     MmSpace space;
     uint64_t heap_start;
     uint64_t brk;
+    uint64_t user_limit;
     uint64_t fixed_start;
     size_t fixed_size;
 } DarwinX86Memory;

@@ -236,6 +236,27 @@ static int advise(const MmSpace *space, uint64_t start, uint64_t size, uint64_t 
 
 static const MmHost darwin_host = {.map = map, .unmap = unmap, .protect = protect, .advise = advise};
 
+// Discover the translated task's shared region to keep fixed-address allocation probes
+// within the virtual address space available to the guest.
+static uint64_t guest_address_limit(void) {
+    const uint64_t canonical_end = UINT64_C(1) << 47;
+    mach_vm_address_t cursor = UINT64_C(0x7f0000000000);
+    while (cursor < canonical_end) {
+        mach_vm_address_t start = cursor;
+        mach_vm_size_t size = 0;
+        natural_t depth = 0;
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (mach_vm_region_recurse(mach_task_self(), &start, &size, &depth,
+                                    (vm_region_recurse_info_t)&info, &count) != KERN_SUCCESS ||
+            start >= canonical_end || !size)
+            break;
+        if (info.is_submap) return start;
+        cursor = start + size;
+    }
+    return canonical_end;
+}
+
 int darwin_x86_memory_init(DarwinX86Memory *address_space, GuestMemory *memory) {
     // Leave room near the image for the shadow engine's code banks.
     const size_t size = 512u << 20;
@@ -254,6 +275,7 @@ int darwin_x86_memory_init(DarwinX86Memory *address_space, GuestMemory *memory) 
         return error;
     }
     *address_space = (DarwinX86Memory){
+        .user_limit = guest_address_limit(),
         .space = {.memory = memory, .low = start, .high = start + size, .use_window_arena = 1,
                   .map_32bit_limit = UINT64_C(0x80000000), .host = &darwin_host, .context = address_space},
     };
@@ -312,7 +334,13 @@ int64_t darwin_x86_memory_call(DarwinX86Memory *address_space, const GuestFdTabl
     const MmSpace *space = &address_space->space;
     MmSpace full = *space;
     full.low = UINT64_C(0x1000);
-    full.high = UINT64_C(1) << 47;
+    full.high = address_space->user_limit;
+    // Keep the ELF arena close to the shadow code banks. Larger non-fixed mappings can use
+    // another part of the address space, reserved from the host as each mapping is placed.
+    MmSpace overflow = full;
+    overflow.low = space->high + (UINT64_C(1) << 31);
+    uint64_t overflow_end = overflow.low + (UINT64_C(1) << 36);
+    if (overflow_end < overflow.high) overflow.high = overflow_end;
     switch (op) {
     case GUEST_MMAP: {
         enum { MAP_FIXED_LINUX = 0x10, MAP_FIXED_NOREPLACE_LINUX = 0x100000, MAP_32BIT_LINUX = 0x40 };
@@ -323,11 +351,19 @@ int64_t darwin_x86_memory_call(DarwinX86Memory *address_space, const GuestFdTabl
             low.high = low.map_32bit_limit;
             return map_guest(&low, files, args);
         }
-        return map_guest(space, files, args);
+        int64_t result = map_guest(space, files, args);
+        if (result == -LINUX_ENOMEM) result = map_guest(&overflow, files, args);
+        return result;
     }
     case GUEST_MUNMAP: return mm_unmap(&full, args[0], args[1]);
     case GUEST_MPROTECT: return mm_protect(&full, args[0], args[1], args[2]);
-    case GUEST_MREMAP: return mm_remap(space, args);
+    case GUEST_MREMAP: {
+        enum { MREMAP_FIXED_LINUX = 2 };
+        if (args[3] & MREMAP_FIXED_LINUX) return mm_remap(&full, args);
+        MmSpace resize = *space;
+        resize.high = overflow.high;
+        return mm_remap(&resize, args);
+    }
     case GUEST_MSYNC: return mm_sync(&full, args[0], args[1], args[2]);
     case GUEST_MADVISE: return mm_advise(&full, args[0], args[1], args[2]);
     case GUEST_MINCORE: return mm_mincore(&full, args[0], args[1], args[2]);
