@@ -135,7 +135,7 @@
 | 调度和内存 | `mlock`、`munlock`、`mlockall`、`munlockall`、`modify_ldt`、`set_thread_area`、`get_thread_area` | `sched_rr_get_interval`、`sched_setattr`、`sched_getattr`、`mlock2`、`mbind`、`set_mempolicy`、`get_mempolicy`、`migrate_pages`、`move_pages`、`remap_file_pages`、`pkey_*`、`mseal`、`map_shadow_stack` |
 | 线程和进程 | `set_robust_list`、`get_robust_list`、`capget`、`capset` | `execveat`、`pidfd_open`、`pidfd_send_signal`、`pidfd_getfd`、`process_vm_readv`、`process_vm_writev`、`kcmp`、`unshare`、`setns`、`futex_waitv`、`futex_wait`、`futex_wake`、`futex_requeue`、`restart_syscall`、`ptrace`、`seccomp`、`setfsuid`、`setfsgid`、`personality`；aarch64 另缺 `setregid` |
 | 文件 | — | `sendfile`、`vmsplice`、`copy_file_range`、`close_range`、`sync`、`syncfs`、`sync_file_range`、`readahead`、`fadvise64`、`name_to_handle_at`、`open_by_handle_at`、`fanotify_*`、`*xattrat`、`cachestat` |
-| I/O 和事件 | — | `epoll_pwait2`、`recvmmsg`、`sendmmsg`、`io_setup` 一族、`io_uring_*` |
+| I/O 和事件 | — | `epoll_pwait2`、`io_setup` 一族、`io_uring_*` |
 | IPC | SysV 的 `shm*`、`sem*`、`msg*` | `mq_*` |
 | 挂载、模块和系统管理 | `ustat`、`sysfs`、`_sysctl`、`iopl`、`ioperm` 和已废弃的号码 | `mount`、`umount2`、`pivot_root`、`open_tree`、`move_mount`、`fs*`、`mount_setattr`、`statmount`、`listmount`、`swapon`、`swapoff`、`reboot`、`sethostname`、`setdomainname`、`syslog`、`acct`、`quotactl`、`*_module`、`kexec_*`、`bpf`、`perf_event_open`、`userfaultfd`、`landlock_*`、`lsm_*`、`keyctl` 一族 |
 

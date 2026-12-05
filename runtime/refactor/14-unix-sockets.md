@@ -210,6 +210,22 @@ An AF_UNIX `recvmsg` with zero payload capacity still receives the head message'
 The stream's bytes stay queued. Datagram and seqpacket receives consume the packet and report
 `MSG_TRUNC` if it held data.
 
+`SO_RCVTIMEO` and `SO_SNDTIMEO` live in the endpoint, so every holder sees the same options.
+Guest timeval validation, deadline calculation and signal restart rules are shared with
+TCP and UDP. AF_UNIX waits on its queue notifications. A negative second gives the queue one
+attempt, while a zero timeval gives it an unbounded wait.
+
+`SO_RCVLOWAT` belongs to the endpoint. On a stream, a consuming blocking read waits for the smaller
+of the configured value and the requested length, unless EOF, an error, or a control-message
+boundary finishes the read. `MSG_WAITALL` uses the requested length. A peek returns at the
+currently queued tail and leaves the bytes queued. AF_UNIX readiness reports any queued message.
+Datagram and seqpacket reads receive one packet regardless of the stored low-water value.
+
+For core-backed AF_UNIX sockets, `recvmmsg` holds the open file description for the batch and
+uses the same single-message receive path for each entry. `MSG_WAITFORONE` switches later entries
+to nonblocking mode. Linux checks the monotonic timeout after each successful receive. An error
+after partial success becomes the socket's pending `SO_ERROR`, except for `EAGAIN`.
+
 **Lifetimes.** A right is released when the message is read, or dropped with the queue that
 holds it (its socket closed, its process gone, a collection). Releasing an endpoint right lowers
 its in-flight count, which may close the endpoint; releasing a host right sends `RELEASE` to

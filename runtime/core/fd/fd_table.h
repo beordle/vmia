@@ -151,6 +151,12 @@ typedef struct KernelFileOps {
     // guest_socket_operation; `operation` is a GuestOperation): a socket that core/ keeps whole
     // (AF_UNIX, core/net/unix_socket.c). When set, the slots above are not used.
     int64_t (*socket_call)(void *obj, const struct GuestSockets *sockets, unsigned operation, const uint64_t args[6]);
+    // Single sendmsg on a socket that takes socket calls whole, with optional short-send status.
+    int64_t (*socket_sendmsg)(void *obj, const struct GuestSockets *sockets, uint64_t address, uint32_t flags,
+                              int *short_send);
+    // Pending SO_ERROR for batched receives. Zero takes and clears it. A positive Linux errno
+    // stores it and returns 0. A negative result means the operation itself failed.
+    int (*socket_error)(void *obj, int error);
     // The name readlink("/proc/self/fd/N") shows for an open file that no file system names
     // (KernelFsOps.describe_file names the others): Linux's "pipe:[ino]", "socket:[ino]" or
     // "anon_inode:[eventfd]", written NUL-terminated (kernel_file_inode_name,
@@ -251,6 +257,8 @@ int guest_fd_add_file(GuestFdTable *table, GuestFileDescription *file, unsigned 
 // The same at descriptor `fd`, closing what it held.
 int guest_fd_install_file(GuestFdTable *table, int fd, GuestFileDescription *file, unsigned flags);
 int guest_fd_close(GuestFdTable *table, int fd);
+// Detaches the descriptor before final_close can block. Used for an explicit socket close.
+int guest_fd_close_with(GuestFdTable *table, int fd, void (*final_close)(GuestFdResource));
 void guest_fd_close_on_exec(GuestFdTable *table);
 // The lowest descriptor in use that is `fd` or above; -1 when there is none.
 int guest_fd_next(const GuestFdTable *table, int fd);

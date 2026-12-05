@@ -82,7 +82,7 @@ static void bind_status(WindowsFile *file, Instance *instance, KernelObjectId id
         unsigned kind = file->serial_port ? KERNEL_HOST_READY_SERIAL :
                         (flags_of(file) & KOPEN_ACCMODE) == KOPEN_WRONLY ?
                         KERNEL_HOST_READY_PIPE_WRITER : KERNEL_HOST_READY_FILE;
-        kernel_host_ready_register(instance, &file->readiness, id, (uintptr_t)file->handle, kind);
+        kernel_host_ready_register(instance, &file->readiness, id, (uintptr_t)file->handle, kind, NULL, NULL);
     }
 }
 

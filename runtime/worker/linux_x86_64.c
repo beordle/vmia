@@ -694,7 +694,7 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     kernel_local_instance_forked(&worker.instance);
     processes()->self = pid;
     // What the other threads' sleeping waits held would keep their descriptions open here.
-    kernel_epoll_forked();
+    kernel_epoll_forked(host_events_registry());
     // The vfork children of the other threads are not in this process: their descriptors go.
     // This thread's own (the chain it runs) become this process (kernel_vfork_become).
     pid_t parent_thread = (pid_t)task_thread(task)->guest.tid;
@@ -884,7 +884,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_GETRUSAGE: return resource_usage((int32_t)args[0], args[1]);
     case GUEST_TEST_HANDLE: return test_handle(files_of(task), args);
     default:
-        if (op >= GUEST_SOCKET && op <= GUEST_RECVMSG) return guest_socket_operation(sockets_of(task), op, args);
+        if (op >= GUEST_SOCKET && op <= GUEST_SENDMMSG) return guest_socket_operation(sockets_of(task), op, args);
         return -LINUX_ENOSYS;
     }
 }

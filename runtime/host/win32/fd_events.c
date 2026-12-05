@@ -32,10 +32,6 @@ uint32_t windows_events_poll_ready(uintptr_t handle, unsigned kind) {
     if (entry.revents & POLLPRI) ready |= 0x002u;
     if (entry.revents & (POLLERR | POLLNVAL)) ready |= GUEST_EVENT_ERR;
     if (entry.revents & POLLHUP) ready |= GUEST_EVENT_HUP | GUEST_EVENT_IN | GUEST_EVENT_RDHUP;
-    if (kind == KERNEL_HOST_READY_STREAM && (ready & GUEST_EVENT_IN) && !(ready & GUEST_EVENT_ERR)) {
-        char byte;
-        if (recv(entry.fd, &byte, 1, MSG_PEEK) == 0) ready |= GUEST_EVENT_RDHUP;
-    }
     return guest_poll_with_normal(ready);
 }
 
