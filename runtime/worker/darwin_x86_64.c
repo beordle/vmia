@@ -3,7 +3,9 @@
 #include <limits.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
+#include <mach/thread_act.h>
 #include <pthread.h>
+#include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
@@ -15,6 +17,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "abi/guest_abi.h"
@@ -23,6 +26,7 @@
 #include "core/event/waiter.h"
 #include "core/fd/files.h"
 #include "core/host.h"
+#include "core/task/clock.h"
 #include "core/task/sys_task.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
@@ -389,12 +393,80 @@ static int64_t fork_guest(KernelTask *current, const uint64_t args[6]) {
     return child;
 }
 
+enum { RUSAGE_WORDS = 18 };
+
+static int copy_resource_usage(uint64_t address, const struct rusage *usage) {
+    const int64_t values[RUSAGE_WORDS] = {
+        usage->ru_utime.tv_sec, usage->ru_utime.tv_usec, usage->ru_stime.tv_sec, usage->ru_stime.tv_usec,
+        usage->ru_maxrss / 1024, usage->ru_ixrss, usage->ru_idrss, usage->ru_isrss, usage->ru_minflt,
+        usage->ru_majflt, usage->ru_nswap, usage->ru_inblock, usage->ru_oublock, usage->ru_msgsnd,
+        usage->ru_msgrcv, usage->ru_nsignals, usage->ru_nvcsw, usage->ru_nivcsw,
+    };
+    return guest_copy_out(&memory, address, values, sizeof(values));
+}
+
+static int read_thread_usage(pthread_t native, thread_basic_info_data_t *info) {
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+    return thread_info(pthread_mach_thread_np(native), THREAD_BASIC_INFO,
+                       (thread_info_t)info, &count) == KERN_SUCCESS;
+}
+
+static uint64_t usage_time_ns(uint64_t seconds, uint64_t microseconds) {
+    return seconds * UINT64_C(1000000000) + microseconds * 1000;
+}
+
+static int proc_cpu_times(int32_t tid, uint64_t *user_ns, uint64_t *system_ns) {
+    if (!tid) {
+        struct rusage usage;
+        if (getrusage(RUSAGE_SELF, &usage)) return 0;
+        *user_ns = usage_time_ns(usage.ru_utime.tv_sec, usage.ru_utime.tv_usec);
+        *system_ns = usage_time_ns(usage.ru_stime.tv_sec, usage.ru_stime.tv_usec);
+        return 1;
+    }
+
+    // Procfs lookup and generation run under the VFS locks, which also protect the task list.
+    for (KernelTask *entry = process.tasks; entry; entry = entry->next_task) {
+        if (entry->tid != tid) continue;
+        thread_basic_info_data_t info;
+        if (!read_thread_usage(*native_thread(entry), &info)) return 0;
+        *user_ns = usage_time_ns(info.user_time.seconds, info.user_time.microseconds);
+        *system_ns = usage_time_ns(info.system_time.seconds, info.system_time.microseconds);
+        return 1;
+    }
+    return 0;
+}
+
+static int resource_usage(int32_t who, uint64_t address) {
+    enum { LINUX_RUSAGE_THREAD = 1 };
+    struct rusage usage = {0};
+    switch (who) {
+    case LINUX_RUSAGE_THREAD: {
+        // Use Mach's per-thread CPU times and preserve rusage's process-wide peak RSS.
+        // Counters unavailable for an individual Darwin thread remain zero.
+        struct rusage process_usage;
+        if (getrusage(RUSAGE_SELF, &process_usage) < 0) return -linux_errno_from_posix(errno);
+        thread_basic_info_data_t info;
+        if (!read_thread_usage(pthread_self(), &info)) return -LINUX_EIO;
+        usage.ru_utime = (struct timeval){info.user_time.seconds, info.user_time.microseconds};
+        usage.ru_stime = (struct timeval){info.system_time.seconds, info.system_time.microseconds};
+        usage.ru_maxrss = process_usage.ru_maxrss;
+        break;
+    }
+    case RUSAGE_SELF:
+    case RUSAGE_CHILDREN:
+        if (getrusage(who, &usage) < 0) return -linux_errno_from_posix(errno);
+        break;
+    default: return -LINUX_EINVAL;
+    }
+    return copy_resource_usage(address, &usage);
+}
+
 static int64_t wait_guest(const uint64_t args[6]) {
     if (args[2] & ~UINT64_C(0x4000000b)) return -LINUX_EINVAL;
     int flags = 0, status;
-    int64_t usage[18];
+    size_t usage_size = RUSAGE_WORDS * sizeof(int64_t);
     if ((args[1] && guest_memory_prefix(&memory, (GuestAddress){args[1]}, sizeof(status), GUEST_WRITE) != sizeof(status)) ||
-        (args[3] && guest_memory_prefix(&memory, (GuestAddress){args[3]}, sizeof(usage), GUEST_WRITE) != sizeof(usage)))
+        (args[3] && guest_memory_prefix(&memory, (GuestAddress){args[3]}, usage_size, GUEST_WRITE) != usage_size))
         return -LINUX_EFAULT;
     if (args[2] & 1) flags |= WNOHANG;
     if (args[2] & 2) flags |= WUNTRACED;
@@ -414,12 +486,7 @@ static int64_t wait_guest(const uint64_t args[6]) {
     else if (WIFSIGNALED(status)) status = darwin_darwin_to_linux_sig(WTERMSIG(status)) | (WCOREDUMP(status) ? 128 : 0);
     else if (WIFSTOPPED(status)) status = (darwin_darwin_to_linux_sig(WSTOPSIG(status)) << 8) | 0x7f;
     if (args[1]) guest_copy_out(&memory, args[1], &status, sizeof(status));
-    if (args[3]) {
-        const int64_t values[18] = {ru.ru_utime.tv_sec, ru.ru_utime.tv_usec, ru.ru_stime.tv_sec, ru.ru_stime.tv_usec,
-            ru.ru_maxrss / 1024, ru.ru_ixrss, ru.ru_idrss, ru.ru_isrss, ru.ru_minflt, ru.ru_majflt, ru.ru_nswap,
-            ru.ru_inblock, ru.ru_oublock, ru.ru_msgsnd, ru.ru_msgrcv, ru.ru_nsignals, ru.ru_nvcsw, ru.ru_nivcsw};
-        guest_copy_out(&memory, args[3], values, sizeof(values));
-    }
+    if (args[3]) copy_resource_usage(args[3], &ru);
     return child;
 }
 
@@ -449,6 +516,49 @@ static int64_t pipe_guest(uint64_t address, uint64_t flags) {
     return guest_copy_out(&memory, address, guest, sizeof(guest));
 }
 
+static int64_t sleep_clock_ns(uint32_t clock) {
+    if (clock == KERNEL_CLOCK_REALTIME) return kernel_clock_realtime_ns();
+    if (clock == KERNEL_CLOCK_BOOTTIME)
+        return (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC) + kernel_clock_offset_ns();
+    return kernel_clock_monotonic_ns();
+}
+
+static int64_t sleep_guest(KernelTask *current, uint32_t clock, uint32_t flags,
+                           uint64_t request, uint64_t remainder) {
+    enum { ABSTIME = 1, NANOSECONDS = 1000000000, CLOCK_RECHECK_NS = 100000000 };
+    if (flags & ~ABSTIME) return -LINUX_EINVAL;
+    if (clock != KERNEL_CLOCK_REALTIME && clock != KERNEL_CLOCK_MONOTONIC && clock != KERNEL_CLOCK_BOOTTIME)
+        return -LINUX_EINVAL;
+    int absolute = flags & ABSTIME;
+    if (!absolute && clock == KERNEL_CLOCK_REALTIME) clock = KERNEL_CLOCK_MONOTONIC;
+
+    const GuestMemory *guest = current->process->memory;
+    int64_t value[2];
+    if (guest_copy_in(guest, request, value, sizeof(value))) return -LINUX_EFAULT;
+    if (value[0] < 0 || value[1] < 0 || value[1] >= NANOSECONDS) return -LINUX_EINVAL;
+    int64_t origin = absolute ? 0 : sleep_clock_ns(clock);
+    int64_t limit = INT64_MAX - origin - value[1];
+    int64_t deadline = value[0] > limit / NANOSECONDS ? INT64_MAX : origin + value[0] * NANOSECONDS + value[1];
+
+    KernelProcess *process = current->process;
+    for (;;) {
+        // Taking the generation before checking pending signals closes the wake-before-wait race.
+        uint32_t seen = atomic_load_explicit(&process->signal_events, memory_order_acquire);
+        int64_t now = sleep_clock_ns(clock);
+        if (now >= deadline) return 0;
+        int64_t left = deadline - now;
+        if (kernel_signal_deliverable(current)) {
+            const int64_t remaining[] = {left / NANOSECONDS, left % NANOSECONDS};
+            if (!absolute && remainder && guest_copy_out(guest, remainder, remaining, sizeof(remaining)))
+                return -LINUX_EFAULT;
+            return -LINUX_EINTR;
+        }
+        // The host wait uses a monotonic timeout. Recheck wall time and time across suspend.
+        if (clock != KERNEL_CLOCK_MONOTONIC && left > CLOCK_RECHECK_NS) left = CLOCK_RECHECK_NS;
+        process->host->thread->wait_signal(process, seen, &left);
+    }
+}
+
 static int64_t operation(KernelTask *current, GuestOperation op, const uint64_t args[6]) {
     if (op == GUEST_SENDMSG || op == GUEST_RECVMSG) {
         const GuestFdResource *resource = guest_fd_get(&descriptors, (int)(uint32_t)args[0]);
@@ -462,6 +572,8 @@ static int64_t operation(KernelTask *current, GuestOperation op, const uint64_t 
     case GUEST_CLONE_THREAD: return clone_thread(current, args);
     case GUEST_FORK: return fork_guest(current, args);
     case GUEST_WAIT: return wait_guest(args);
+    case GUEST_GETRUSAGE: return resource_usage((int32_t)args[0], args[1]);
+    case GUEST_YIELD: return sched_yield() < 0 ? -linux_errno_from_posix(errno) : 0;
     case GUEST_PIPE: return pipe_guest(args[0], args[1]);
     case GUEST_FUTEX: {
         const KernelFutexHooks hooks = {.unlock_before_sleep = futex_block, .lock_after_sleep = futex_resume,
@@ -485,12 +597,21 @@ static int64_t operation(KernelTask *current, GuestOperation op, const uint64_t 
     case GUEST_GETRANDOM: return darwin_guest_random(&memory, args);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY: case GUEST_TIME:
         return linux_clock_operation(&memory, op, args, darwin_sample_clock);
+    case GUEST_NANOSLEEP:
+        return sleep_guest(current, KERNEL_CLOCK_MONOTONIC, 0, args[0], args[1]);
+    case GUEST_CLOCK_NANOSLEEP:
+        return sleep_guest(current, (uint32_t)args[0], (uint32_t)args[1], args[2], args[3]);
     default: return darwin_x86_memory_call(&address_space, &descriptors, op, args);
     }
 }
 
+static int mmap_noreplace_collision(const uint64_t args[6]) {
+    return darwin_x86_mmap_noreplace_collision(&address_space, args);
+}
+
 static const GuestHost host = {
     .files = &descriptors, .kernel_files = &files, .operation = operation, .events = &host_events,
+    .mmap_noreplace_collision = mmap_noreplace_collision,
 };
 
 uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip) {
@@ -565,6 +686,7 @@ static const char *init_files(const char *root_path, int writable) {
     if (root_path && *root_path) builtins |= KERNEL_BUILTIN_DEFAULT_HOSTS;
     kernel_builtin_init(&builtin, GUEST_X86_64, builtins,
                         &memory, &descriptors, random_bytes, process_id, parent_id);
+    builtin.proc.local_cpu_times = proc_cpu_times;
     if (kernel_builtin_mount(&builtin, &files)) return "cannot mount the kernel file systems";
     for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; ++fd) {
         int copy = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);

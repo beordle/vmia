@@ -1103,11 +1103,18 @@ static uintptr_t continue_unlocked(X86ThreadState *state) {
 }
 
 static uintptr_t continue_at(X86ThreadState *state, uintptr_t patch_site) {
-    if (!patch_site) {
+    if (!patch_site && state->segment_selectors[1] != X86_USER32_CS) {
         uintptr_t pc = continue_unlocked(state);
         if (pc) return pc;
     }
     for (;;) {
+        if (state->segment_selectors[1] == X86_USER32_CS) {
+            if (__atomic_exchange_n(&state->safe_point, 0, __ATOMIC_SEQ_CST) && engine.host.safe_point)
+                engine.host.safe_point(state, NULL);
+            if (state->segment_selectors[1] == X86_USER32_CS) engine.host.run_compat(state);
+            patch_site = 0;
+            continue;
+        }
         uint64_t rip = state->saved_rip;
         size_t avail;
         unsigned permissions;
@@ -1460,10 +1467,43 @@ static int holds_code(uint64_t start, size_t size) {
     return 0;
 }
 
-// ExecHooks.invalidate. Everything the engine derives from guest memory, translations, links and
-// write watches, comes from executable memory, so a change elsewhere, as most of a program's
-// mmap, munmap and mprotect are, leaves it alone without looking at its blocks.
+#define COMPAT_ADDRESS_LIMIT (UINT64_C(1) << 32)
+static uint64_t compat_memory_epoch;
+static X86CompatMappingChange compat_mapping_history[X86_COMPAT_MAPPING_HISTORY];
+
+static void compat_mapping_changed_locked(uint64_t start, uint64_t end) {
+    uint64_t epoch = __atomic_load_n(&compat_memory_epoch, __ATOMIC_RELAXED);
+    compat_mapping_history[epoch % X86_COMPAT_MAPPING_HISTORY] = (X86CompatMappingChange){start, end};
+    __atomic_store_n(&compat_memory_epoch, epoch + 1, __ATOMIC_RELEASE);
+}
+
+size_t x86_shadow_compat_mapping_changes(uint64_t *epoch, X86CompatMappingChange *changes) {
+    if (*epoch == __atomic_load_n(&compat_memory_epoch, __ATOMIC_ACQUIRE)) return 0;
+    kernel_mutex_lock(&engine.lock);
+    uint64_t current = __atomic_load_n(&compat_memory_epoch, __ATOMIC_RELAXED);
+    uint64_t count = current - *epoch;
+    // A thread that missed the retained history must discard all of its cached mappings.
+    if (count > X86_COMPAT_MAPPING_HISTORY) {
+        changes[0] = (X86CompatMappingChange){0, COMPAT_ADDRESS_LIMIT};
+        count = 1;
+    } else {
+        for (uint64_t i = 0; i < count; ++i)
+            changes[i] = compat_mapping_history[(*epoch + i) % X86_COMPAT_MAPPING_HISTORY];
+    }
+    *epoch = current;
+    kernel_mutex_unlock(&engine.lock);
+    return (size_t)count;
+}
+
+// Native translations only derive from executable memory. The compatibility CPU also
+// caches data mappings and must retire any cached mapping overlapping a guest change.
 static void invalidate_range(uint64_t start, size_t size) {
+    if (engine.host.run_compat && size && start < COMPAT_ADDRESS_LIMIT) {
+        uint64_t end = size < COMPAT_ADDRESS_LIMIT - start ? start + size : COMPAT_ADDRESS_LIMIT;
+        kernel_mutex_lock(&engine.lock);
+        compat_mapping_changed_locked(start, end);
+        kernel_mutex_unlock(&engine.lock);
+    }
     // Any change may add or remove a mapping of the objects shared code comes from.
     if (__atomic_load_n(&engine.shared_state, __ATOMIC_ACQUIRE) != SHARED_NONE) {
         kernel_mutex_lock(&engine.lock);
@@ -1477,6 +1517,8 @@ static void invalidate_range(uint64_t start, size_t size) {
 }
 
 static void reset_all_locked(void) {
+    if (engine.host.run_compat)
+        compat_mapping_changed_locked(0, COMPAT_ADDRESS_LIMIT);
     engine.host.clear_tables(engine.table_entries, TABLE_ENTRY_BYTES + TABLE_BUCKET_BYTES);
     while (engine.all_blocks) {
         X86Block *next = engine.all_blocks->next_all;
@@ -1573,6 +1615,9 @@ void x86_shadow_save_context(GuestContext *regs, X86ThreadState *state) {
         .rdi = state->saved_rdi, .rsi = state->saved_rsi, .rbp = state->saved_rbp, .rbx = state->saved_rbx,
         .rdx = state->saved_rdx, .rax = state->saved_rax, .rcx = state->saved_rcx, .rsp = state->saved_rsp,
         .rip = state->saved_rip, .rflags = state->saved_rflags,
+        .cs = state->segment_selectors[1], .ss = state->segment_selectors[2],
+        .fs = state->segment_selectors[4], .gs = state->segment_selectors[5],
+        .compat_mode = engine.host.run_compat != NULL,
         .xsave = x86_xsave_area(state), .xsave_size = X86_XSAVE_BYTES, .xsave_features = state->xsave_mask,
     };
 }
@@ -1596,4 +1641,5 @@ void x86_shadow_load_context(X86ThreadState *state, const GuestContext *regs) {
     state->saved_rsp = regs->rsp;
     state->saved_rip = regs->rip;
     state->saved_rflags = regs->rflags;
+    if (regs->cs) state->segment_selectors[1] = regs->cs;
 }

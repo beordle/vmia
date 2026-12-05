@@ -64,6 +64,9 @@ typedef struct KernelProcFs {
     GuestFdTable *files;
     int64_t (*get_pid)(void);
     int64_t (*get_ppid)(void);
+    // Optional live CPU accounting for the local process (tid 0) and its threads.
+    // Returns 0 for a nonexistent thread or if the host cannot read its times.
+    int (*local_cpu_times)(int32_t tid, uint64_t *user_ns, uint64_t *system_ns);
     // The mount table the process's files are opened from: readlink("/proc/self/fd/N") of a file
     // a mount's file system describes (KernelFsOps.describe_file). kernel_builtin_mount sets it.
     const struct KernelFiles *mounts;

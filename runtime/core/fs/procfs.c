@@ -211,7 +211,7 @@ static int64_t next_socket(void *context, KernelLoopbackName *cursor, KernelLoop
 // program each published (KernelPidProgram). What lives only in a process's own memory (its
 // address space, environment, descriptors, working directory) is shown to that process alone;
 // another process gets EACCES, as Linux gives for a process that is not dumpable. Without a
-// table, the process sees itself alone.
+// table, the process sees its own task records.
 
 enum {
     CLOCK_TICK_NS = 10000000, // USER_HZ 100
@@ -256,12 +256,14 @@ typedef struct {
     const char *sub;   // the path below the directory: "" for the directory itself
 } Target;
 
-// What the table says of `id`; without a table, the process alone.
+// What the table says of `id`; without a table, the local process and its available threads.
 static int view_of(const KernelProcFs *fs, int32_t id, KernelPidView *out) {
     KernelProcessTable *table = process_table(fs);
     if (table) return kernel_ptable_view(table, id, out);
     int32_t own = (int32_t)pid_of(fs);
-    if (id != own) return -LINUX_ENOENT;
+    uint64_t user_ns = 0, system_ns = 0;
+    if (id != own && (!fs->local_cpu_times || !fs->local_cpu_times(id, &user_ns, &system_ns)))
+        return -LINUX_ENOENT;
     *out = (KernelPidView){.threads = 1, .foreground = -1};
     out->process = (KernelPidRecord){.id = own, .tgid = own, .parent = (int32_t)ppid_of(fs), .pgid = own,
                                      .sid = own, .state = KERNEL_PID_RUNNING, .kind = KERNEL_PID_PROCESS,
@@ -270,6 +272,12 @@ static int view_of(const KernelProcFs *fs, int32_t id, KernelPidView *out) {
     const char *slash = strrchr(fs->exe_path, '/');
     snprintf(out->process.comm, sizeof(out->process.comm), "%.15s", slash ? slash + 1 : fs->exe_path);
     out->task = out->process;
+    if (id != own) {
+        out->task.id = id;
+        out->task.kind = KERNEL_PID_THREAD;
+        out->task.user_ns = user_ns;
+        out->task.system_ns = system_ns;
+    }
     return 0;
 }
 
@@ -329,12 +337,15 @@ static char state_of(const Target *target, const char **name) {
     return *name = "running", 'R';
 }
 
-static char *process_stat(const Target *target, size_t *length) {
+static char *process_stat(const KernelProcFs *fs, const Target *target, size_t *length) {
     const KernelPidRecord *task = &target->view.task, *process = &target->view.process;
     const char *name;
     char state = state_of(target, &name);
     // The process's memory is known only to itself.
     unsigned long long size = target->own ? 67108864 : 0, resident = target->own ? 4096 : 0;
+    uint64_t user_ns = task->user_ns, system_ns = task->system_ns;
+    if (target->own && task->id == process->id && fs->local_cpu_times)
+        fs->local_cpu_times(target->thread_dir ? task->id : 0, &user_ns, &system_ns);
     Text text;
     if (!text_start(&text)) return NULL;
     int failed = text_append(
@@ -342,7 +353,7 @@ static char *process_stat(const Target *target, size_t *length) {
         "%d (%s) %c %d %d %d 0 %d 0 0 0 0 0 %llu %llu 0 0 20 0 %d 0 %llu %llu %llu 18446744073709551615 "
         "0 0 0 0 0 0 0 0 0 0 0 0 %d 0 0 0 0 0 0 0 0 0 0 0 0 0 %d\n",
         task->id, task->comm, state, process->parent, process->pgid, process->sid, target->view.foreground,
-        (unsigned long long)(task->user_ns / CLOCK_TICK_NS), (unsigned long long)(task->system_ns / CLOCK_TICK_NS),
+        (unsigned long long)(user_ns / CLOCK_TICK_NS), (unsigned long long)(system_ns / CLOCK_TICK_NS),
         target->view.threads, (unsigned long long)(task->start_ns / CLOCK_TICK_NS), size, resident,
         process->exit_signal, process->state == KERNEL_PID_ZOMBIE ? process->status : 0);
     return text_finish(&text, failed, length);
@@ -390,7 +401,7 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
                         size_t *length) {
     char line[256];
     switch (what) {
-    case FILE_STAT: *data = process_stat(target, length); break;
+    case FILE_STAT: *data = process_stat(fs, target, length); break;
     case FILE_STATUS: *data = process_status(target, length); break;
     case FILE_COMM:
         snprintf(line, sizeof(line), "%s\n", target->view.task.comm);

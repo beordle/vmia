@@ -4,6 +4,7 @@
 #include "errno_map.h"
 #include "core/event/futex.h"
 #include "core/instance/instance.h"
+#include "core/mm/mm.h"
 #include "net/identity.h"
 #include "core/task/sys_cred.h"
 #include "core/fd/sys_file.h"
@@ -1194,6 +1195,14 @@ static GuestSyscallResult run_syscall(KernelTask *task, const GuestHost *host, c
     if (!(info.flags & KSYS_LISTED)) return (GuestSyscallResult){.value = -LINUX_ENOSYS};
     KernelLockClass cls = (info.flags & KSYS_ENDS_VFORK) && kernel_vfork_active(process)
                               ? KSYS_LOCK_ALL : (KernelLockClass)info.lock;
+    // An occupied fixed range can be rejected while the mapping list is read-locked.
+    if (machine == GUEST_X86_64 && call->number == 9 && host->mmap_noreplace_collision &&
+        (call->args[3] & LINUX_MAP_FIXED_NOREPLACE) && !task->locks_held) {
+        kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+        if (task->exiting) return (GuestSyscallResult){.exited = GUEST_EXIT_THREAD};
+        if (host->mmap_noreplace_collision(call->args)) return (GuestSyscallResult){.value = -LINUX_EEXIST};
+        kernel_lock_release(task);
+    }
     kernel_lock_acquire(task, cls);
     GuestSyscallResult result = task->exiting ? (GuestSyscallResult){0} : dispatch(task, host, call);
     if (task->exiting && result.exited != GUEST_EXIT_PROCESS)

@@ -55,6 +55,7 @@ typedef struct {
     void (*on_ime_preedit)(void *ctx, uint32_t win_id, const char *utf8, int32_t cursor_begin, int32_t cursor_end);
     void (*on_ime_commit)(void *ctx, uint32_t win_id, const char *utf8);
     void (*on_focus)(void *ctx, uint32_t win_id, int focused);
+    void (*on_minimized)(void *ctx, uint32_t win_id, int minimized);
     void (*on_configure)(void *ctx, uint32_t win_id, int32_t width, int32_t height, int maximized, int resizing);
     void (*on_close)(void *ctx, uint32_t win_id);
     void (*on_clipboard_changed)(void *ctx);
@@ -78,6 +79,7 @@ typedef struct {
     void (*win_set_title)(void *ctx, uint32_t win_id, const char *title);
     void (*win_set_policy)(void *ctx, uint32_t win_id, HostWindowPolicy policy);
     void (*win_set_content_size)(void *ctx, uint32_t win_id, int32_t width, int32_t height);
+    // A child window's coordinates are relative to its parent's content origin.
     void (*win_set_position)(void *ctx, uint32_t win_id, int32_t x, int32_t y);
     void (*win_begin_move)(void *ctx, uint32_t win_id);
     void (*win_begin_resize)(void *ctx, uint32_t win_id, uint32_t edges);

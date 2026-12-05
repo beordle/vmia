@@ -240,7 +240,9 @@ static int frame_push(const GuestMemory *memory, GuestContext *regs, const Kerne
         .uc = {
             .flags = UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS | (layout->xstate.features ? UC_FP_XSTATE : 0),
             .stack = delivery->altstack,
-            .mcontext = {.cs = USER_CS, .ss = USER_SS, .oldmask = delivery->saved_mask, .fpstate = fpstate,
+            .mcontext = {.cs = regs->cs ? regs->cs : USER_CS, .ss = regs->ss ? regs->ss : USER_SS,
+                         .fs = regs->compat_mode ? regs->fs : 0, .gs = regs->compat_mode ? regs->gs : 0,
+                         .oldmask = delivery->saved_mask, .fpstate = fpstate,
                          .trapno = regs->trapno, .error = regs->error, .cr2 = regs->cr2},
             .sigmask = delivery->saved_mask,
         },
@@ -264,6 +266,7 @@ static int frame_push(const GuestMemory *memory, GuestContext *regs, const Kerne
     regs->rax = 0;
     regs->rsp = sp;
     regs->rip = delivery->action.handler;
+    regs->cs = USER_CS;
     regs->rflags &= ~HANDLER_CLEARS;
     // The handler starts with the processor's initial floating-point state.
     if (regs->xsave) fpstate_init(regs);
@@ -275,6 +278,11 @@ static int frame_pop(const GuestMemory *memory, const GuestSignalLayout *layout,
     uint64_t sp = regs->rsp - 8; // the handler's return popped pretcode
     RtSigFrame frame;
     if (guest_copy_in(memory, sp, &frame, sizeof(frame))) return -LINUX_EFAULT;
+    if (regs->compat_mode) {
+        uint16_t selector = frame.uc.mcontext.cs;
+        if (selector != USER_CS && selector != 0x23) return -LINUX_EFAULT;
+        regs->cs = selector;
+    }
     uint64_t flags = regs->rflags;
     memcpy(&regs->r8, frame.uc.mcontext.general, sizeof(frame.uc.mcontext.general));
     regs->rflags = (flags & ~FIX_EFLAGS) | (regs->rflags & FIX_EFLAGS);
