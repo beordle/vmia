@@ -913,6 +913,8 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 210: return (GuestSyscallResult){.value = operate(task, host, GUEST_SHUTDOWN, args)};
     case 211: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDMSG, args)};
     case 212: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVMSG, args)};
+    case 243: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVMMSG, args)};
+    case 269: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDMMSG, args)};
     case 214: return (GuestSyscallResult){.value = operate(task, host, GUEST_BRK, args)};
     case 215: return (GuestSyscallResult){.value = operate(task, host, GUEST_MUNMAP, args)};
     case 216: return (GuestSyscallResult){.value = operate(task, host, GUEST_MREMAP, args)};
@@ -1010,6 +1012,8 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 45: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVFROM, args)};
     case 46: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDMSG, args)};
     case 47: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVMSG, args)};
+    case 299: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVMMSG, args)};
+    case 307: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDMMSG, args)};
     case 48: return (GuestSyscallResult){.value = operate(task, host, GUEST_SHUTDOWN, args)};
     case 49: return (GuestSyscallResult){.value = operate(task, host, GUEST_BIND, args)};
     case 50: return (GuestSyscallResult){.value = operate(task, host, GUEST_LISTEN, args)};

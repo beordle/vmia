@@ -18,6 +18,7 @@
 #include "core/instance/instance_limits.h"
 #include "core/instance/process_table.h"
 #include "core/event/wake.h"
+#include "core/task/clock.h"
 #include "core/types.h"
 
 #include <stddef.h>
@@ -30,7 +31,7 @@ enum {
     KERNEL_UNIX_PATH = 108,          // sun_path
     KERNEL_UNIX_SCM_MAX = 253,       // SCM_MAX_FD: files in one message
     KERNEL_UNIX_AREA_MAGIC = 0x58554b45, // "EKUX"
-    KERNEL_UNIX_AREA_VERSION = 2,
+    KERNEL_UNIX_AREA_VERSION = 4,
 };
 
 // shutdown(2)'s bits, as Linux keeps them (RCV_SHUTDOWN, SEND_SHUTDOWN).
@@ -104,7 +105,8 @@ typedef struct {
     KernelUnixCredentials peer_credentials; // SO_PEERCRED
     KernelUnixCredentials credentials;      // its own, captured at socketpair, listen and connect
     uint32_t sndbuf, rcvbuf;
-    int64_t rcvtimeo, sndtimeo; // SO_RCVTIMEO, SO_SNDTIMEO in ns; 0: none
+    int32_t receive_low_water;
+    KernelTimeval receive_timeout, send_timeout;
     uint32_t sent;     // bytes charged to it for its messages still queued somewhere
     uint32_t charged;  // how many of those messages
     uint32_t head, tail; // its receive queue (message index + 1)
@@ -260,11 +262,13 @@ int kernel_unix_poll_state(KernelUnix *unix_view, uint32_t ref, uint32_t *ready,
 // Socket options kept in the endpoint.
 enum {
     KERNEL_UNIX_OPTION_SNDBUF, KERNEL_UNIX_OPTION_RCVBUF, KERNEL_UNIX_OPTION_PASSCRED, KERNEL_UNIX_OPTION_ERROR,
-    KERNEL_UNIX_OPTION_ACCEPTCONN, KERNEL_UNIX_OPTION_RCVTIMEO, KERNEL_UNIX_OPTION_SNDTIMEO,
-    KERNEL_UNIX_OPTION_OUTQ, KERNEL_UNIX_OPTION_INQ,
+    KERNEL_UNIX_OPTION_ACCEPTCONN, KERNEL_UNIX_OPTION_OUTQ, KERNEL_UNIX_OPTION_INQ, KERNEL_UNIX_OPTION_RCVLOWAT,
 };
 int kernel_unix_get_option(KernelUnix *unix_view, uint32_t ref, unsigned option, int64_t *value);
 int kernel_unix_set_option(KernelUnix *unix_view, uint32_t ref, unsigned option, int64_t value);
+// A non-null replacement sets the endpoint's timeout. A non-null previous reads the old one.
+int kernel_unix_timeout(KernelUnix *view, uint32_t ref, int writing, const KernelTimeval *replacement,
+                        KernelTimeval *previous);
 // SO_PEERCRED.
 int kernel_unix_peer_credentials(KernelUnix *unix_view, uint32_t ref, KernelUnixCredentials *out);
 

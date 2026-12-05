@@ -4,6 +4,7 @@
 #include "core/net/identity.h"
 #include "core/instance/instance_limits.h"
 #include "core/event/wake.h"
+#include "core/task/clock.h"
 
 typedef struct {
     uint32_t id;       // name in the instance's loopback table, 0 for none
@@ -37,7 +38,11 @@ typedef struct {
     KernelSocketPeer routed_peer;
     int listening, connecting, connected_stream;
     int reuseport, sndbuf, rcvbuf, v6only;
+    int32_t receive_low_water;
     int passcred, reported_error;
+    int pending_error; // guest errno deferred by a partially successful receive batch
+    // Both fields are zero for an unbounded wait. A negative second means no wait.
+    KernelTimeval receive_timeout, send_timeout;
     int32_t association_owner; // process performing UDP ASSOCIATE while the lock is dropped
     _Atomic uint32_t association_ready;
     uint8_t pin_attempted, data_pinned;

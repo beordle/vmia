@@ -51,6 +51,28 @@ Why:
 What it rules out: raw sockets and ICMP (`ping`) stay unsupported (they were already), and a
 policy can only act on what the socket calls see (no packet inspection, no per-segment shaping).
 
+UDP `recvmmsg` uses the same guest batch loop as AF_UNIX and calls the UDP receive path for each
+entry. Address translation, datagram truncation and synthetic DNS replies follow `recvmsg`.
+An error deferred by a partial batch lives in the open description's shared socket state,
+where reads and `SO_ERROR` can consume it even after a process handoff.
+UDP keeps `SO_RCVLOWAT` in that description for `getsockopt`. Readiness and receives remain
+datagram-based even when a packet is smaller than the configured value.
+
+TCP `sendmsg` and `recvmsg` gather and scatter guest vectors around the existing host stream
+transfer. A consuming `MSG_WAITALL` read continues until the staged bytes are filled or the
+stream stops making progress through EOF, an error, or a nonblocking retry. `recvmmsg` uses
+this same receive path. A plain stream read can consume queued bytes before a deferred error.
+
+`sendmmsg` leases the socket once and uses its `sendmsg` provider for each message, including
+AF_UNIX's control-message handling. Linux caps the send batch at 1024 entries. Core writes
+each entry's byte count before counting it, and stops at the first error or short send.
+
+The receive and send timeouts belong to the shared socket description. The worker takes one
+monotonic deadline per socket transfer or accept/connect wait and passes the remaining time to
+the host's readiness wait. A negative timeval second allows one attempt, and a zero timeval
+leaves the wait unbounded. Finite waits return `EAGAIN` on expiry unless stream bytes have
+already moved. A guest signal interrupts a timed call even with `SA_RESTART`.
+
 ## The handler
 
 `Instance.egress` (`core/instance.h`) is a `const KernelEgress *`; NULL sends every destination
