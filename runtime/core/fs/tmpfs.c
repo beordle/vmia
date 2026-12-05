@@ -1048,14 +1048,18 @@ int64_t kernel_tmpfs_memfd_map(const GuestFdResource *resource, const uint64_t a
     Node *node = node_at(fs, file->node);
     uint64_t identity;
     MmSource source = {.writable = writable(file)};
-    source.shared_no_write = shared && (node->seals & (SEAL_WRITE | SEAL_FUTURE_WRITE));
-    int64_t result = source.shared_no_write && (args[2] & 2u) ? -LINUX_EPERM :
-                     memory_object_locked(fs, file->node, end, &source.host_file, &source.length, &identity);
+    int sealed = (node->seals & (SEAL_WRITE | SEAL_FUTURE_WRITE)) != 0;
+    source.shared_no_write = shared && (!source.writable || sealed);
+    int64_t result;
+    if (shared && (args[2] & 2u) && !source.writable) result = -LINUX_EACCES;
+    else if (shared && (args[2] & 2u) && sealed) result = -LINUX_EPERM;
+    else result = memory_object_locked(fs, file->node, end, &source.host_file, &source.length, &identity);
     if (!result) {
         source.object = kernel_object_tmpfs_key(identity);
         if (source.shared_no_write) source.writable = 0;
         result = map(context, args, &source);
-        if (result >= 0 && shared) node->mapping = kernel_object_lookup(fs->instance->objects, &source.object);
+        if (result >= 0 && shared && fs->instance)
+            node->mapping = kernel_object_lookup(fs->instance->objects, &source.object);
     }
     unlock(fs);
     return result;
@@ -1219,6 +1223,8 @@ static void file_close(void *object) {
     free(file);
 }
 
+static int file_reopen(void *object, uint64_t flags, GuestFdResource *out);
+
 static const KernelFileOps file_ops = {
     .scope = KSCOPE_INSTANCE,
     .description_created = file_description_created,
@@ -1234,6 +1240,7 @@ static const KernelFileOps file_ops = {
     .ftruncate = file_ftruncate,
     .poll_mask = file_poll_mask,
     .get_flags = file_get_flags,
+    .reopen = file_reopen,
     .set_flags = file_set_flags,
     .stat = file_stat,
     .statfs = file_statfs,
@@ -1289,6 +1296,34 @@ static int file_new(KernelTmpFs *fs, uint32_t node, uint32_t entry, uint64_t kfl
     }
     *out = (KernelOpened){.resource = file_resource(file)};
     return 0;
+}
+
+static int file_reopen(void *object, uint64_t flags, GuestFdResource *out) {
+    TmpFile *file = object;
+    KernelTmpFs *fs = file->fs;
+    lock(fs);
+    Node *node = node_at(fs, file->node);
+    int error = -LINUX_ENOSYS;
+    if (node->memfd) {
+        unsigned access = 0;
+        if (!(flags & KOPEN_PATH)) {
+            if ((flags & KOPEN_ACCMODE) != KOPEN_WRONLY) access |= KERNEL_MAY_READ;
+            if ((flags & KOPEN_ACCMODE) != KOPEN_RDONLY || (flags & KOPEN_TRUNC)) access |= KERNEL_MAY_WRITE;
+        }
+        error = flags & KOPEN_DIRECTORY ? -LINUX_ENOTDIR :
+                kernel_cred_permission(kernel_cred_current(), node->mode, node->uid, node->gid, access);
+        if (!error && (flags & KOPEN_TRUNC)) {
+            error = node->size && (node->seals & SEAL_SHRINK) ? -LINUX_EPERM : resize(fs, file->node, 0);
+            if (!error) changed(node);
+        }
+        if (!error) {
+            KernelOpened opened;
+            error = file_new(fs, file->node, 0, flags, &opened);
+            if (!error) *out = opened.resource;
+        }
+    }
+    unlock(fs);
+    return error;
 }
 
 static TmpFile *own_file(const KernelTmpFs *fs, const GuestFdResource *resource) {

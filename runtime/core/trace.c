@@ -131,6 +131,7 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 160: name = "uname"; cat = TRACE_CAT_SYS; break;
         case 163: name = "getrlimit"; cat = TRACE_CAT_PROC; break;
         case 166: name = "umask"; cat = TRACE_CAT_FS; break;
+        case 167: name = "prctl"; cat = TRACE_CAT_PROC; break;
         case 169: name = "gettimeofday"; cat = TRACE_CAT_SYS; break;
         case 172: name = "getpid"; cat = TRACE_CAT_PROC; break;
         case 173: name = "getppid"; cat = TRACE_CAT_PROC; break;
@@ -166,6 +167,7 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 260: name = "wait4"; cat = TRACE_CAT_PROC; break;
         case 261: name = "prlimit64"; cat = TRACE_CAT_PROC; break;
         case 276: name = "renameat2"; cat = TRACE_CAT_FS; break;
+        case 277: name = "seccomp"; cat = TRACE_CAT_PROC; break;
         case 278: name = "getrandom"; cat = TRACE_CAT_SYS; break;
         case 279: name = "memfd_create"; cat = TRACE_CAT_MEM; break;
         case 286: name = "preadv2"; cat = TRACE_CAT_FS; break;
@@ -275,6 +277,7 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 124: name = "getsid"; cat = TRACE_CAT_PROC; break;
         case 137: name = "statfs"; cat = TRACE_CAT_FS; break;
         case 138: name = "fstatfs"; cat = TRACE_CAT_FS; break;
+        case 157: name = "prctl"; cat = TRACE_CAT_PROC; break;
         case 158: name = "arch_prctl"; cat = TRACE_CAT_PROC; break;
         case 186: name = "gettid"; cat = TRACE_CAT_PROC; break;
         case 132: name = "utime"; cat = TRACE_CAT_FS; break;
@@ -321,6 +324,7 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 293: name = "pipe2"; cat = TRACE_CAT_FS; break;
         case 302: name = "prlimit64"; cat = TRACE_CAT_PROC; break;
         case 316: name = "renameat2"; cat = TRACE_CAT_FS; break;
+        case 317: name = "seccomp"; cat = TRACE_CAT_PROC; break;
         case 318: name = "getrandom"; cat = TRACE_CAT_SYS; break;
         case 319: name = "memfd_create"; cat = TRACE_CAT_MEM; break;
         case 295: name = "preadv"; cat = TRACE_CAT_FS; break;

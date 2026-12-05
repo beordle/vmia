@@ -95,7 +95,11 @@ int guest_initial_stack(const ElfImage *image, GuestRegion stack, unsigned char 
     const uint64_t auxv[] = {
         3, image->phdr.value, 4, image->phentsize, 5, image->phnum, 6, page_size,
         7, interpreter_base.value, 9, image->entry.value,
-        11, cred->uid, 12, cred->euid, 13, cred->gid, 14, cred->egid, 23, kernel_current ? kernel_current->secure_exec : 0,
+        11, kernel_cred_guest_id(kernel_current, KERNEL_UID_MAP, cred->uid),
+        12, kernel_cred_guest_id(kernel_current, KERNEL_UID_MAP, cred->euid),
+        13, kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP, cred->gid),
+        14, kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP, cred->egid),
+        23, kernel_current ? kernel_current->secure_exec : 0,
         25, stack.start.value + random_start, 31, stack.start.value + execfn_start,
     };
     _Static_assert(sizeof(auxv) / sizeof(auxv[0]) == AUX_WORDS, "initial auxv size");

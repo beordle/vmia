@@ -2,6 +2,7 @@
 
 #include "core/snapshot/snapshot.h"
 #include "core/util/sha256.h"
+#include "core/task/seccomp.h"
 #include "core/fs/dcache.h"
 #include "core/net/unix_socket.h"
 #include "core/net/netlink.h"
@@ -807,12 +808,15 @@ static int put_process_table(KernelSnapshotSave *save, SnapshotWriter *out) {
     if (!table) return 0; // a host without one: the process's pid is in SNAPSHOT_PROCESS
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i) {
         const KernelPidRecord *record = &table->records->records[i];
+        if (record->state != KERNEL_PID_FREE && record->pid_namespace)
+            return FAIL(save, -LINUX_ENOTSUP, "the snapshot format cannot save PID namespaces");
         if (save->session_member == SNAPSHOT_STANDALONE && record->state != KERNEL_PID_FREE &&
             record->kind == KERNEL_PID_PROCESS && record->id != save->process->pid)
             return FAIL(save, -LINUX_ENOTSUP,
                         "the instance has another process (pid %d): a snapshot holds one process, alone", record->id);
     }
-    begin_section(out, SNAPSHOT_PROCESS_TABLE);
+    snapshot_begin(out, SNAPSHOT_PROCESS_TABLE,
+                   SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(kernel_snapshot_process_table_version(table->records)));
     kernel_snapshot_put_process_table(out, table->records);
     snapshot_end(out);
     return out->error;
@@ -1010,6 +1014,12 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     if (!process->abi || !process->abi->context_encode)
         return FAIL(save, -LINUX_ENOTSUP, "this worker cannot save a guest's registers");
     if (process->vfork) return FAIL(save, -LINUX_EBUSY, "a vfork child is running in the process");
+    for (KernelTask *task = process->tasks; task; task = task->next_task)
+        if (kernel_seccomp_mode(task))
+            return FAIL(save, -LINUX_ENOTSUP, "the snapshot format cannot save seccomp filters");
+    const KernelFiles *files = save->files ? kernel_files_context_const(save->files) : NULL;
+    if (files && (files->root.mount || files->root_unavailable))
+        return FAIL(save, -LINUX_ENOTSUP, "the snapshot format cannot save a changed filesystem root");
     if (!save->cpu || (save->cpu->baseline == GUEST_CPU_HOST && !save->same_cpu_only))
         return FAIL(save, -LINUX_ENOTSUP,
                     "the guest sees the host's own CPU: start it with a named CPU baseline, or allow a snapshot that "
@@ -1881,7 +1891,7 @@ static const struct {
     {SNAPSHOT_REGION, 0, "region", restore_region},
     {SNAPSHOT_PAGES, 0, "pages", restore_pages},
     {SNAPSHOT_PROCESS, 0, "process", restore_process},
-    // 1: a record per process and thread, where 0 was the table's memory
+    // 2 adds user namespaces to version 1's process and thread records.
     {SNAPSHOT_PROCESS_TABLE, SNAPSHOT_PROCESS_TABLE_VERSION, "process table", restore_process_table},
     {SNAPSHOT_MOUNT, 0, "mount", restore_mount},
     {SNAPSHOT_FILE, 0, "file", restore_file},

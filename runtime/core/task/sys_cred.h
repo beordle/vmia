@@ -10,6 +10,13 @@
 // without a table keeps only the copy.
 
 #include "core/task/task.h"
+#include "core/instance/user_namespace.h"
+
+struct KernelProcessTable;
+struct KernelProcessTable *kernel_cred_table(const KernelProcess *process);
+int64_t kernel_sys_unshare(KernelTask *task, uint64_t flags);
+uint32_t kernel_cred_guest_id(const KernelTask *task, KernelIdType type, uint32_t canonical);
+uint32_t kernel_cred_canonical_id(const KernelTask *task, KernelIdType type, uint32_t id);
 
 // The credentials of `task`: its own, or the instance's initial ones for a task that has none.
 const KernelCredentials *kernel_task_cred(const KernelTask *task);

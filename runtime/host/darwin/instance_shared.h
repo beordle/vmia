@@ -6,5 +6,6 @@
 
 int darwin_instance_shared_attach(KernelLocalInstance *local, int broker);
 void darwin_instance_shared_reaped(KernelLocalInstance *local, int32_t pid, int status);
+void darwin_instance_shared_exited(KernelLocalInstance *local, int32_t pid, int status);
 
 #endif

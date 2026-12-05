@@ -151,8 +151,14 @@ enum {
     LINUX_TMPFS_MAGIC       = 0x01021994,
     LINUX_EXT4_SUPER_MAGIC  = 0xef53,
     LINUX_PROC_SUPER_MAGIC  = 0x9fa0,
+    LINUX_NSFS_MAGIC        = 0x6e736673,
     LINUX_SYSFS_MAGIC       = 0x62656572,
     LINUX_SQUASHFS_MAGIC    = 0x73717368,
+};
+
+enum {
+    KERNEL_NS_GET_USERNS = 0xb701, KERNEL_NS_GET_PARENT = 0xb702,
+    KERNEL_NS_GET_NSTYPE = 0xb703, KERNEL_NS_GET_OWNER_UID = 0xb704,
 };
 
 static inline void abi_encode_stat_aarch64(const KernelStat *st, LinuxStatAArch64 *out) {

@@ -45,6 +45,8 @@ typedef struct {
         int cont; // SIGCONT after SIGHUP
     } hangups[HANGUPS];
     unsigned hangup_count;
+    int64_t namespace_members[KERNEL_PID_SLOTS];
+    unsigned namespace_member_count;
 } Notices;
 
 // ---- The lock -----------------------------------------------------------------------------------
@@ -186,7 +188,113 @@ static KernelPidProgram *program_of(KernelPidTable *records, const KernelPidReco
     return &records->programs[record - records->records];
 }
 
+static KernelPidNamespace *pidns_find(KernelPidTable *records, uint32_t id) {
+    if (!id) return NULL;
+    for (unsigned i = 0; i < KERNEL_PID_NAMESPACES; ++i)
+        if (records->pid_namespaces[i].id == id) return &records->pid_namespaces[i];
+    return NULL;
+}
+
+static int pidns_contains(KernelPidTable *records, const KernelPidNamespace *scope, uint32_t member) {
+    if (!scope) return 1;
+    for (const KernelPidNamespace *ns = pidns_find(records, member); ns; ns = pidns_find(records, ns->parent)) {
+        if (ns == scope) return 1;
+        if (ns->depth <= scope->depth) break;
+    }
+    return 0;
+}
+
+static void pidns_put(KernelPidTable *records, uint32_t id) {
+    for (KernelPidNamespace *ns = pidns_find(records, id); ns && !--ns->references;
+         ns = pidns_find(records, id)) {
+        id = ns->parent;
+        kernel_userns_release(&records->user_namespaces, ns->owner);
+        *ns = (KernelPidNamespace){0};
+    }
+}
+
+static int32_t pidns_allocate(KernelPidTable *records, KernelPidNamespace *ns) {
+    if (ns->dead) return -LINUX_ENOMEM;
+    unsigned depth = ns->depth - 1;
+    unsigned id = ns->last;
+    for (unsigned tries = 0; tries < KERNEL_PID_MAX - 2; ++tries) {
+        if (++id >= KERNEL_PID_MAX) id = 2; // PID 1 belongs to the init for the lifetime of ns.
+        int used = 0;
+        for (unsigned i = 0; i < used_slots(records); ++i) {
+            const KernelPidRecord *record = &records->records[i];
+            if (record->state != KERNEL_PID_FREE &&
+                (record->ns_pid[depth] == id || record->ns_pgid[depth] == id || record->ns_sid[depth] == id) &&
+                pidns_contains(records, ns, record->pid_namespace)) {
+                used = 1;
+                break;
+            }
+        }
+        if (!used) return ns->last = (uint16_t)id;
+    }
+    return -LINUX_EAGAIN;
+}
+
+// Allocate all ancestor names before publishing the new record. Cursor gaps after a failed
+// allocation are harmless and no lookup can see the unfinished record.
+static int pidns_assign(KernelPidTable *records, const KernelPidRecord *parent, uint16_t *ids) {
+    for (KernelPidNamespace *ns = parent ? pidns_find(records, parent->pid_namespace) : NULL; ns;
+         ns = pidns_find(records, ns->parent)) {
+        int32_t id = pidns_allocate(records, ns);
+        if (id < 0) return id;
+        ids[ns->depth - 1] = (uint16_t)id;
+    }
+    return 0;
+}
+
+static const KernelPidNamespace *pidns_for(KernelPidTable *records, int32_t observer) {
+    const KernelPidRecord *record = find(records, observer);
+    return record ? pidns_find(records, record->pid_namespace) : NULL;
+}
+
+static int32_t pidns_visible(KernelPidTable *records, const KernelPidNamespace *ns, int32_t target) {
+    if (!ns || target <= 0) return target;
+    const KernelPidRecord *record = find(records, target);
+    return record && pidns_contains(records, ns, record->pid_namespace) ? record->ns_pid[ns->depth - 1] : 0;
+}
+
+static int32_t pidns_group(KernelPidTable *records, const KernelPidNamespace *ns, int32_t id, int session,
+                           int resolve) {
+    if (!ns || id <= 0) return id;
+    unsigned depth = ns->depth - 1;
+    FOR_EACH_PROCESS(records, record) {
+        int32_t canonical = session ? record->sid : record->pgid;
+        int32_t visible = session ? record->ns_sid[depth] : record->ns_pgid[depth];
+        if ((resolve ? visible : canonical) == id && pidns_contains(records, ns, record->pid_namespace))
+            return resolve ? canonical : visible;
+    }
+    return 0;
+}
+
+static void ns_file_close(KernelPidTable *records, int32_t pid, uint32_t id) {
+    KernelUserNamespaces *store = &records->user_namespaces;
+    const KernelUserNsFile *file = kernel_userns_file(store, id);
+    uint32_t ns = file ? file->pid_target : 0;
+    kernel_userns_file_close(store, pid, id);
+    if (ns && !kernel_userns_file(store, id)) pidns_put(records, ns);
+}
+
+void kernel_ptable_ns_file_close_locked(KernelProcessTable *table, int32_t pid, uint32_t id) {
+    ns_file_close(table->records, pid, id);
+}
+
+static void ns_files_exit(KernelPidTable *records, int32_t pid) {
+    KernelUserNamespaces *store = &records->user_namespaces;
+    if (!store->last_file) return;
+    for (unsigned i = 0; i < KERNEL_USERNS_FILE_HOLDS; ++i) {
+        const KernelUserNsFileHold *hold = &store->holds[i];
+        if (hold->id && hold->pid == pid) ns_file_close(records, pid, hold->id);
+    }
+}
+
 static void release(KernelPidTable *records, KernelPidRecord *record) {
+    if (record->kind == KERNEL_PID_PROCESS) ns_files_exit(records, record->id);
+    if (record->cred.user_namespace) kernel_userns_release(&records->user_namespaces, record->cred.user_namespace);
+    pidns_put(records, record->pid_namespace);
     memset(program_of(records, record), 0, sizeof(KernelPidProgram));
     memset(record, 0, sizeof(*record));
 }
@@ -257,7 +365,8 @@ static void notice_parent(KernelPidTable *records, Notices *notices, int32_t par
     // Stops and continues are always reported with SIGCHLD, whatever the exit signal.
     if (code == CLD_STOPPED || code == CLD_CONTINUED) notice->signal = LINUX_SIGCHLD;
     notice->info = (LinuxSignalfdSiginfo){
-        .ssi_signo = (uint32_t)notice->signal, .ssi_code = code, .ssi_pid = (uint32_t)child->id,
+        .ssi_signo = (uint32_t)notice->signal, .ssi_code = code,
+        .ssi_pid = (uint32_t)pidns_visible(records, pidns_for(records, parent_id), child->id),
         .ssi_uid = child->cred.uid, .ssi_status = value,
         .ssi_utime = child->user_ns / 10000000, .ssi_stime = child->system_ns / 10000000, // clock ticks
     };
@@ -271,6 +380,9 @@ static void notice_parent(KernelPidTable *records, Notices *notices, int32_t par
 // waitable, and their parents' waits look again: a wait never returns a child before the signal
 // its end sent has gone out to the parent.
 static void deliver(KernelProcessTable *table, const Notices *notices) {
+    if (table->host && table->host->signal)
+        for (unsigned i = 0; i < notices->namespace_member_count; ++i)
+            table->host->signal(table->context, notices->namespace_members[i], 0, 9);
     int notify = table->host && table->host->notify;
     for (unsigned index = 0; notify && index < notices->count; ++index)
         table->host->notify(table->context, &notices->notices[index]);
@@ -324,6 +436,15 @@ int32_t kernel_ptable_add_process(KernelProcessTable *table, int32_t pid, int32_
     else result = pid ? pid : allocate(records);
     KernelPidRecord *record = result > 0 ? free_slot(records, result) : NULL;
     if (result > 0 && !record) result = -LINUX_EAGAIN;
+    uint16_t ids[KERNEL_PID_NS_DEPTH] = {0};
+    if (record) {
+        int error = pidns_assign(records, parent, ids);
+        if (error) result = error, record = NULL;
+    }
+    if (record && parent && parent->cred.user_namespace) {
+        int error = kernel_userns_retain(&records->user_namespaces, parent->cred.user_namespace);
+        if (error) result = error, record = NULL;
+    }
     if (record) {
         *record = (KernelPidRecord){
             .id = result, .tgid = result, .parent = parent_id, .pgid = result, .sid = result,
@@ -336,6 +457,13 @@ int32_t kernel_ptable_add_process(KernelProcessTable *table, int32_t pid, int32_
             record->sid = parent->sid;
             record->terminal = parent->terminal;
             record->cred = parent->cred;
+            record->pid_namespace = parent->pid_namespace;
+            record->caught_signals = parent->caught_signals;
+            KernelPidNamespace *ns = pidns_find(records, record->pid_namespace);
+            if (ns) ++ns->references;
+            memcpy(record->ns_pid, ids, sizeof(ids));
+            memcpy(record->ns_pgid, parent->ns_pgid, sizeof(record->ns_pgid));
+            memcpy(record->ns_sid, parent->ns_sid, sizeof(record->ns_sid));
             record->core_limit[0] = parent->core_limit[0];
             record->core_limit[1] = parent->core_limit[1];
             record->dumpable = parent->dumpable;
@@ -355,13 +483,136 @@ int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int64_
     int32_t tid = process ? allocate(records) : -LINUX_ESRCH;
     KernelPidRecord *record = tid > 0 ? free_slot(records, tid) : NULL;
     if (tid > 0 && !record) tid = -LINUX_EAGAIN;
+    uint16_t ids[KERNEL_PID_NS_DEPTH] = {0};
+    if (record) {
+        int error = pidns_assign(records, process, ids);
+        if (error) tid = error, record = NULL;
+    }
+    if (record && process->cred.user_namespace) {
+        int error = kernel_userns_retain(&records->user_namespaces, process->cred.user_namespace);
+        if (error) tid = error, record = NULL;
+    }
     if (record)
         *record = (KernelPidRecord){.id = tid, .tgid = tgid, .state = KERNEL_PID_RUNNING, .kind = KERNEL_PID_THREAD,
                                     .host = process->host, .host_thread = host_thread, .cred = process->cred,
                                     .start_ns = (uint64_t)kernel_clock_monotonic_ns()};
-    if (record) memcpy(record->comm, process->comm, sizeof(record->comm));
+    if (record) {
+        record->pid_namespace = process->pid_namespace;
+        KernelPidNamespace *ns = pidns_find(records, record->pid_namespace);
+        if (ns) ++ns->references;
+        memcpy(record->ns_pid, ids, sizeof(ids));
+        memcpy(record->comm, process->comm, sizeof(record->comm));
+    }
     unlock(table);
     return tid;
+}
+
+int kernel_ptable_new_pid_namespace(KernelProcessTable *table, int32_t child) {
+    KernelPidTable *records = table->records;
+    lock(table);
+    KernelPidRecord *process = live_process(records, child);
+    KernelPidRecord *creator = process ? live_process(records, process->parent) : NULL;
+    KernelPidNamespace *parent = creator ? pidns_find(records, creator->pid_namespace) : NULL;
+    KernelPidNamespace *slot = NULL;
+    for (unsigned i = 0; i < KERNEL_PID_NAMESPACES && !slot; ++i)
+        if (!records->pid_namespaces[i].id) slot = &records->pid_namespaces[i];
+    int error;
+    if (!creator || process->pid_namespace != creator->pid_namespace) error = -LINUX_EINVAL;
+    else if (!kernel_cred_effective_cap(&process->cred, KERNEL_CAP_SYS_ADMIN)) error = -LINUX_EPERM;
+    else if (!slot || records->last_pid_namespace == UINT32_MAX || (parent && parent->depth == KERNEL_PID_NS_DEPTH))
+        error = -LINUX_ENOSPC;
+    else if (parent && parent->dead) error = -LINUX_ENOMEM;
+    else error = kernel_userns_retain(&records->user_namespaces, process->cred.user_namespace);
+    if (!error) {
+        // The process's hold on its old namespace becomes the child's hold on its parent.
+        uint32_t id = records->last_pid_namespace + 1;
+        *slot = (KernelPidNamespace){.id = id, .parent = process->pid_namespace,
+                                     .owner = process->cred.user_namespace, .references = 1,
+                                     .init = child, .last = 1, .depth = parent ? parent->depth + 1 : 1};
+        process->pid_namespace = slot->id;
+        process->ns_pid[slot->depth - 1] = 1;
+        __atomic_store_n(&records->last_pid_namespace, id, __ATOMIC_RELEASE);
+    }
+    unlock(table);
+    return error;
+}
+
+static int have_pid_namespaces(KernelProcessTable *table) {
+    return table && __atomic_load_n(&table->records->last_pid_namespace, __ATOMIC_ACQUIRE);
+}
+
+uint32_t kernel_ptable_pidns_id(KernelProcessTable *table, int32_t pid) {
+    if (!have_pid_namespaces(table)) return 0;
+    lock(table);
+    const KernelPidNamespace *ns = pidns_for(table->records, pid);
+    uint32_t result = ns ? ns->id : 0;
+    unlock(table);
+    return result;
+}
+
+void kernel_ptable_caught_signal(KernelProcessTable *table, int32_t pid, int signal, int caught) {
+    if (!table) return;
+    lock(table);
+    KernelPidRecord *record = live_process(table->records, pid);
+    uint64_t bit = UINT64_C(1) << (signal - 1);
+    if (record) record->caught_signals = caught ? record->caught_signals | bit : record->caught_signals & ~bit;
+    unlock(table);
+}
+
+int kernel_ptable_init_signal_allowed(KernelProcessTable *table, int32_t sender, int32_t target, int signal) {
+    if (!signal || !have_pid_namespaces(table)) return 1;
+    lock(table);
+    const KernelPidRecord *record = live_process(table->records, target);
+    const KernelPidNamespace *ns = record ? pidns_find(table->records, record->pid_namespace) : NULL;
+    int allowed = !ns || ns->init != target || (record->caught_signals & (UINT64_C(1) << (signal - 1)));
+    if (!allowed && (signal == 9 || signal == 19)) {
+        const KernelPidNamespace *from = pidns_for(table->records, sender);
+        allowed = from != ns && pidns_contains(table->records, from, ns->id);
+    }
+    unlock(table);
+    return allowed;
+}
+
+int32_t kernel_ptable_pid_visible(KernelProcessTable *table, int32_t observer, int32_t target) {
+    if (target <= 0 || !have_pid_namespaces(table)) return target;
+    lock(table);
+    int32_t result = pidns_visible(table->records, pidns_for(table->records, observer), target);
+    unlock(table);
+    return result;
+}
+
+static int32_t pidns_resolve(KernelPidTable *records, const KernelPidNamespace *ns, int32_t visible) {
+    if (!ns || visible <= 0) return visible;
+    for (unsigned i = 0; i < used_slots(records); ++i) {
+        const KernelPidRecord *record = &records->records[i];
+        if (record->state != KERNEL_PID_FREE && record->ns_pid[ns->depth - 1] == visible &&
+            pidns_contains(records, ns, record->pid_namespace)) return record->id;
+    }
+    return 0;
+}
+
+int32_t kernel_ptable_pid_resolve(KernelProcessTable *table, int32_t observer, int32_t visible) {
+    if (visible <= 0 || !have_pid_namespaces(table)) return visible;
+    lock(table);
+    int32_t result = pidns_resolve(table->records, pidns_for(table->records, observer), visible);
+    unlock(table);
+    return result;
+}
+
+int32_t kernel_ptable_group_visible(KernelProcessTable *table, int32_t observer, int32_t target, int session) {
+    if (target <= 0 || !have_pid_namespaces(table)) return target;
+    lock(table);
+    int32_t result = pidns_group(table->records, pidns_for(table->records, observer), target, session, 0);
+    unlock(table);
+    return result;
+}
+
+int32_t kernel_ptable_group_resolve(KernelProcessTable *table, int32_t observer, int32_t visible) {
+    if (visible <= 0 || !have_pid_namespaces(table)) return visible;
+    lock(table);
+    int32_t result = pidns_group(table->records, pidns_for(table->records, observer), visible, 0, 1);
+    unlock(table);
+    return result;
 }
 
 int kernel_ptable_set_host(KernelProcessTable *table, int32_t id, int64_t host, int64_t host_thread) {
@@ -460,7 +711,9 @@ int32_t kernel_ptable_exec(KernelProcessTable *table, int32_t pid, int32_t tid, 
         KernelPidRecord *thread = tid != pid ? find(records, tid) : NULL;
         if (thread && thread->tgid == pid) {
             process->host_thread = thread->host_thread;
-            process->cred = thread->cred; // the thread's, which the process's first thread is now
+            kernel_userns_release(&records->user_namespaces, process->cred.user_namespace);
+            process->cred = thread->cred; // move the namespace reference to the new leader
+            thread->cred.user_namespace = 0;
         }
         remove_threads(records, pid);
         process->flags |= KERNEL_PID_EXECED;
@@ -699,11 +952,14 @@ int kernel_ptable_foreground_vfork(const KernelProcessTable *table, int64_t host
 // Where the children of `process` go when it ends: the nearest ancestor that is a subreaper, else
 // the instance's first process, else nowhere (0).
 static int32_t reaper_of(KernelPidTable *records, const KernelPidRecord *process) {
+    const KernelPidNamespace *ns = pidns_find(records, process->pid_namespace);
     const KernelPidRecord *ancestor = live_process(records, process->parent);
     for (unsigned depth = 0; ancestor && depth < KERNEL_PID_SLOTS; ++depth) {
+        if (ancestor->pid_namespace != process->pid_namespace) break;
         if (ancestor->flags & KERNEL_PID_SUBREAPER) return ancestor->id;
         ancestor = live_process(records, ancestor->parent);
     }
+    if (ns) return ns->init == process->id ? 0 : ns->init;
     const KernelPidRecord *first = live_process(records, 1);
     return first && first != process ? 1 : 0;
 }
@@ -736,6 +992,21 @@ static int32_t with_core_bit(const KernelPidRecord *process, int32_t status) {
 }
 
 static void end_process(KernelPidTable *records, KernelPidRecord *process, int32_t status, Notices *notices) {
+    KernelPidNamespace *ns = pidns_find(records, process->pid_namespace);
+    if (ns && ns->init == process->id) {
+        int was_dead = ns->dead;
+        ns->init = 0;
+        for (unsigned i = 0; i < KERNEL_PID_NAMESPACES; ++i) {
+            KernelPidNamespace *other = &records->pid_namespaces[i];
+            if (other->id && pidns_contains(records, ns, other->id)) other->dead = 1;
+        }
+        if (!was_dead) FOR_EACH_PROCESS(records, member) {
+            if (member != process && member->state != KERNEL_PID_ZOMBIE && member->host &&
+                pidns_contains(records, ns, member->pid_namespace) && notices->namespace_member_count < KERNEL_PID_SLOTS)
+                notices->namespace_members[notices->namespace_member_count++] = member->host;
+        }
+    }
+    ns_files_exit(records, process->id);
     remove_threads(records, process->id);
     process->state = KERNEL_PID_ZOMBIE;
     process->status = with_core_bit(process, status);
@@ -977,21 +1248,148 @@ int kernel_ptable_host_has_robust_lists(const KernelProcessTable *table, int64_t
 
 // ---- Credentials --------------------------------------------------------------------------------
 
+int kernel_ptable_new_user_namespace(KernelProcessTable *table, int32_t pid, KernelCredentials *out) {
+    KernelPidTable *records = table->records;
+    lock(table);
+    KernelPidRecord *process = live_process(records, pid);
+    int result = process ? 0 : -LINUX_ESRCH;
+    for (unsigned i = 0; !result && i < used_slots(records); ++i) {
+        const KernelPidRecord *thread = &records->records[i];
+        if (thread->state != KERNEL_PID_FREE && thread->kind == KERNEL_PID_THREAD && thread->tgid == pid)
+            result = -LINUX_EINVAL;
+    }
+    if (!result) {
+        KernelCredentials next;
+        result = kernel_userns_create(&records->user_namespaces, &process->cred, &next);
+        if (!result) {
+            kernel_userns_release(&records->user_namespaces, process->cred.user_namespace);
+            process->cred = next;
+            *out = next;
+        }
+    }
+    unlock(table);
+    return result;
+}
+
+static int userns_target(KernelProcessTable *table, const KernelPidRecord *record, const KernelCredentials *caller) {
+    const KernelPidRecord *process = record ? live_process(table->records, record->tgid) : NULL;
+    if (!process) return -LINUX_ENOENT;
+    if (record->tgid == table->self) return 0;
+    const KernelCredentials *target = &record->cred;
+    if (kernel_userns_capable(&table->records->user_namespaces, caller, target->user_namespace, KERNEL_CAP_SYS_PTRACE))
+        return 0;
+    if (process->dumpable && caller->user_namespace == target->user_namespace &&
+        caller->fsuid == target->uid && caller->fsuid == target->euid && caller->fsuid == target->suid &&
+        caller->fsgid == target->gid && caller->fsgid == target->egid && caller->fsgid == target->sgid &&
+        !(target->cap_permitted & ~caller->cap_effective)) return 0;
+    return -LINUX_EACCES;
+}
+
+int kernel_ptable_userns_target(KernelProcessTable *table, int32_t pid, const KernelCredentials *caller,
+                               KernelUserNamespaceId *id) {
+    lock(table);
+    const KernelPidRecord *record = find(table->records, pid);
+    int error = userns_target(table, record, caller);
+    if (!error) *id = record->cred.user_namespace;
+    unlock(table);
+    return error;
+}
+
+int kernel_ptable_pidns_target(KernelProcessTable *table, int32_t pid, const KernelCredentials *caller, uint32_t *id) {
+    lock(table);
+    const KernelPidRecord *record = find(table->records, pid);
+    int error = userns_target(table, record, caller);
+    if (!error) *id = record->pid_namespace;
+    unlock(table);
+    return error;
+}
+
+static int ns_file_open(KernelProcessTable *table, const KernelUserNsFile *file, uint32_t *id) {
+    KernelPidNamespace *ns = pidns_find(table->records, file->pid_target);
+    if (file->pid_target && !ns) return -LINUX_ENOENT;
+    int error = kernel_userns_file_open(&table->records->user_namespaces, table->self, file, id);
+    if (!error && ns) ++ns->references;
+    return error;
+}
+
+int kernel_ptable_ns_file_relative_locked(KernelProcessTable *table, const KernelUserNsFile *file,
+                                          const KernelCredentials *caller, int parent, uint32_t *id) {
+    KernelPidTable *records = table->records;
+    KernelUserNamespaces *store = &records->user_namespaces;
+    KernelUserNsFile relative = {.kind = KERNEL_USERNS_HANDLE, .flags = KOPEN_RDONLY, .opener = *caller};
+    if (file->kind == KERNEL_PIDNS_HANDLE) {
+        const KernelPidNamespace *ns = pidns_find(records, file->pid_target);
+        if (parent) {
+            const KernelPidNamespace *scope = pidns_for(records, table->self);
+            if (!ns || !pidns_contains(records, scope, ns->parent)) return -LINUX_EPERM;
+            relative.kind = KERNEL_PIDNS_HANDLE;
+            relative.pid_target = ns->parent;
+            relative.ino = kernel_pidns_ino(ns->parent);
+            return ns_file_open(table, &relative, id);
+        }
+        relative.target = ns ? ns->owner : 0;
+    } else {
+        const KernelUserNamespace *ns = kernel_userns_find(store, file->target);
+        if (!ns) return -LINUX_EPERM;
+        relative.target = ns->parent;
+    }
+    if (!kernel_userns_ancestor(store, caller->user_namespace, relative.target)) return -LINUX_EPERM;
+    relative.ino = kernel_userns_ino(relative.target);
+    return ns_file_open(table, &relative, id);
+}
+
+int kernel_ptable_open_userns_file(KernelProcessTable *table, int32_t pid, const KernelUserNsFile *request,
+                                  uint32_t *id) {
+    lock(table);
+    KernelPidRecord *record = find(table->records, pid);
+    int result = -LINUX_ENOENT;
+    if (record) {
+        KernelUserNsFile file = *request;
+        file.target = record->cred.user_namespace;
+        file.uid = record->cred.euid;
+        file.gid = record->cred.egid;
+        result = 0;
+        if (file.kind == KERNEL_USERNS_HANDLE || file.kind == KERNEL_PIDNS_HANDLE) {
+            result = userns_target(table, record, &file.opener);
+            if (file.kind == KERNEL_PIDNS_HANDLE) {
+                file.target = 0;
+                file.pid_target = record->pid_namespace;
+                file.ino = kernel_pidns_ino(file.pid_target);
+            } else file.ino = kernel_userns_ino(file.target);
+            file.uid = file.gid = 0;
+        }
+        if (!result && ((file.flags & KOPEN_ACCMODE) != KOPEN_RDONLY || (file.flags & KOPEN_TRUNC)))
+            result = kernel_cred_permission(&file.opener, 0100644u, file.uid, file.gid, KERNEL_MAY_WRITE);
+        if (!result && file.kind == KERNEL_USERNS_SETGROUPS && (file.flags & KOPEN_ACCMODE) != KOPEN_RDONLY &&
+            !kernel_userns_capable(&table->records->user_namespaces, &file.opener, file.target, KERNEL_CAP_SYS_ADMIN))
+            result = -LINUX_EACCES;
+        if (!result) result = ns_file_open(table, &file, id);
+    }
+    unlock(table);
+    return result;
+}
+
 int kernel_ptable_set_cred(KernelProcessTable *table, int32_t id, const KernelCredentials *cred) {
     lock(table);
     KernelPidRecord *record = find(table->records, id);
-    if (record) {
+    int result = record ? 0 : -LINUX_ESRCH;
+    if (record && record->cred.user_namespace != cred->user_namespace)
+        result = kernel_userns_retain(&table->records->user_namespaces, cred->user_namespace);
+    if (!result) {
         // Linux's commit_creds: a process whose identity changes, or that gains capabilities, is
         // no longer dumpable (suid_dumpable, 0).
         const KernelCredentials *old = &record->cred;
         KernelPidRecord *process = live_process(table->records, record->tgid);
         if (process && (old->euid != cred->euid || old->egid != cred->egid || old->fsuid != cred->fsuid ||
-                        old->fsgid != cred->fsgid || (cred->cap_permitted & ~old->cap_permitted)))
+                        old->fsgid != cred->fsgid || old->user_namespace != cred->user_namespace ||
+                        (cred->cap_permitted & ~old->cap_permitted)))
             process->dumpable = 0;
+        if (old->user_namespace != cred->user_namespace)
+            kernel_userns_release(&table->records->user_namespaces, old->user_namespace);
         record->cred = *cred;
     }
     unlock(table);
-    return record ? 0 : -LINUX_ESRCH;
+    return result;
 }
 
 void kernel_ptable_set_identity(KernelProcessTable *table, const KernelIdentity *identity) {
@@ -1024,20 +1422,24 @@ static KernelSignalTarget target_of(KernelPidTable *records, const KernelPidReco
 
 int kernel_ptable_kill_targets(KernelProcessTable *table, int32_t caller_id, int32_t pid, KernelSignalTarget *out,
                                int max) {
+    if (pid == INT32_MIN) return -LINUX_ESRCH;
     KernelPidTable *records = table->records;
     int count = 0;
     lock(table);
+    const KernelPidNamespace *ns = pidns_for(records, caller_id);
     if (pid > 0) {
         // A thread's id names its process, as Linux's kill does.
-        KernelPidRecord *record = find(records, pid);
+        KernelPidRecord *record = find(records, pidns_resolve(records, ns, pid));
         if (record && record->kind == KERNEL_PID_THREAD) record = find_process(records, record->tgid);
         if (record && max > 0) out[count++] = target_of(records, record);
     } else {
         KernelPidRecord *caller = find_process(records, caller_id);
-        int32_t group = pid == 0 ? (caller ? caller->pgid : 0) : -pid;
+        int32_t group = pid == 0 ? (caller ? caller->pgid : 0) : pidns_group(records, ns, -pid, 0, 1);
         FOR_EACH_PROCESS(records, record) {
             if (count == max) break;
-            if (pid == -1 ? record->id == 1 || record->id == caller_id || record->state == KERNEL_PID_ZOMBIE
+            if (!pidns_contains(records, ns, record->pid_namespace)) continue;
+            if (pid == -1 ? pidns_visible(records, ns, record->id) == 1 || record->id == caller_id ||
+                             record->state == KERNEL_PID_ZOMBIE
                           : record->pgid != group)
                 continue;
             out[count++] = target_of(records, record);
@@ -1084,6 +1486,12 @@ static int32_t look(KernelProcessTable *table, int32_t caller_id, int32_t pid, i
     if (in_flight) *in_flight = 0;
     lock(table);
     KernelPidRecord *caller = find_process(records, caller_id);
+    const KernelPidNamespace *ns = pidns_for(records, caller_id);
+    if (ns && (pid > 0 || pid < -1)) {
+        int32_t canonical = pid > 0 ? pidns_resolve(records, ns, pid) : pidns_group(records, ns, -pid, 0, 1);
+        if (!canonical) { unlock(table); return -LINUX_ECHILD; }
+        pid = pid > 0 ? canonical : -canonical;
+    }
     if (caller) {
         if (events) *events = &caller->events;
         if (seen) *seen = atomic_load_explicit(&caller->events, memory_order_acquire);
@@ -1091,6 +1499,8 @@ static int32_t look(KernelProcessTable *table, int32_t caller_id, int32_t pid, i
     int keep = options & KERNEL_WNOWAIT;
     FOR_EACH_PROCESS(records, child) {
         if (!caller || child->parent != caller_id || !selected(caller, child, pid, options)) continue;
+        int32_t visible = pidns_visible(records, ns, child->id);
+        if (!visible) continue;
         result = 0;
         if (child->state == KERNEL_PID_ZOMBIE && (options & KERNEL_WEXITED) &&
             (child->flags & KERNEL_PID_NOTICE_PENDING) && in_flight)
@@ -1109,7 +1519,7 @@ static int32_t look(KernelProcessTable *table, int32_t caller_id, int32_t pid, i
         } else {
             continue;
         }
-        result = out->pid;
+        result = out->pid = visible;
         break;
     }
     unlock(table);
@@ -1155,6 +1565,8 @@ static int enter_session(KernelPidTable *records, KernelPidRecord *process) {
     FOR_EACH_PROCESS(records, record)
         if (record->pgid == process->id || record->sid == process->id) return -LINUX_EPERM;
     process->pgid = process->sid = process->id;
+    memcpy(process->ns_pgid, process->ns_pid, sizeof(process->ns_pgid));
+    memcpy(process->ns_sid, process->ns_pid, sizeof(process->ns_sid));
     process->terminal = 0;
     return 0;
 }
@@ -1172,6 +1584,7 @@ static int move_group(KernelPidTable *records, KernelPidRecord *caller, int32_t 
     KernelPidRecord *member = group_member(records, group);
     if (member ? member->sid != target->sid : group != target->id) return -LINUX_EPERM;
     target->pgid = group;
+    memcpy(target->ns_pgid, member ? member->ns_pgid : target->ns_pid, sizeof(target->ns_pgid));
     return 0;
 }
 

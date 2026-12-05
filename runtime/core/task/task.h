@@ -35,6 +35,8 @@ typedef struct KernelProcess {
     // while the instance's membership table tracks object references.
     struct Instance *instance;
     int host_process_control;
+    // The worker keeps native PIDs and registers their credentials in the shared table.
+    int host_user_namespaces;
     // The address space as the kernel sees it. The host owns the mappings behind it and changes
     // both together (HostMem; host/linux/memory.h, host/win32/memory.c, macOS's execution memory).
     GuestMemory *memory;
@@ -151,6 +153,10 @@ typedef struct KernelTask {
     int has_cred;
     // The program the last execve started runs in secure mode (AT_SECURE: a set-ID program).
     int secure_exec;
+    // Filter chains are immutable. TSYNC installs a descendant atomically in each sibling.
+    _Atomic(struct KernelSeccompFilter *) seccomp;
+    _Atomic unsigned seccomp_sync_nnp;
+    LinuxSignalfdSiginfo seccomp_trap;
 } KernelTask;
 
 // The task whose system call this host thread runs (Linux's `current`): set as each call enters

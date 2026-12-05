@@ -540,7 +540,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     GuestSyscallResult result = linux_aarch64_syscall(task, &win_guest_host, &call);
     if (result.exited) exit_guest(thread, result);
     uint64_t pc;
-    if (call.number == 221 && result.value == 0) {
+    if (call.number == 221 && result.value == 0 && !result.seccomp_blocked) {
         pc = thread->start_pc;
     } else {
         kernel_syscall_exit(task, call.number, result.value);

@@ -5,7 +5,7 @@
 // instance's process table (core/instance/process_table.h) holds, written field by field, which a restore
 // makes into the table of the restoring build, whatever that build's memory layout is.
 //
-// Version 1 (this build's):
+// Version 1:
 //   u32 standard uid, u32 standard gid, u32 flags (KERNEL_PID_TABLE_*), i32 the last id handed out
 //   u32 count, then that many terminals, each a nested record: u32 id, i32 sid, i32 foreground
 //   u32 count, then that many processes and threads, each a nested record:
@@ -18,6 +18,10 @@
 // Nested records grow at their end (snapshot_open_record). Host identities are never written: the
 // restoring worker gives each process and thread its own (kernel_ptable_set_host); nor the wake-up
 // counters, nor KERNEL_PID_HOST_GONE, which are about the host the table lived on.
+// Version 2 adds each task's user namespace ID at the end of its record and an
+// ordered table of namespaces after the process records. Each namespace has an
+// ID, parent, canonical owner/group, depth, reference count, creation and setgroups
+// flags, and its UID and GID extents. Version 0 and 1 tasks start in the initial namespace.
 //
 // Version 0 was the table's memory as it was (KernelPidTable with its magic, version and size),
 // which two builds laid out differently: table version 2, with 104-byte records and no credentials
@@ -33,9 +37,11 @@
 #include "core/instance/process_table.h"
 #include "core/snapshot/snapshot.h"
 
-enum { SNAPSHOT_PROCESS_TABLE_VERSION = 1 };
+enum { SNAPSHOT_PROCESS_TABLE_VERSION = 2 };
 
-// Writes the payload of a PROCESS_TABLE section of version SNAPSHOT_PROCESS_TABLE_VERSION.
+// Tables that have never held a user namespace can still be read by a version 1 worker.
+uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table);
+// Writes the payload of a PROCESS_TABLE section of kernel_snapshot_process_table_version().
 void kernel_snapshot_put_process_table(SnapshotWriter *out, const KernelPidTable *table);
 
 // Reads a payload of version `version` (at most SNAPSHOT_PROCESS_TABLE_VERSION) into `table`,

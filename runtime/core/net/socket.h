@@ -27,6 +27,8 @@ typedef struct GuestSockets {
     void (*lock)(void);
     // Resolve pathname operations in the current instance.
     int (*local_path)(enum GuestLocalOperation op, int socket, const char *path, char *name);
+    // Carry a native connection for a socket inode on a core-owned filesystem.
+    int (*local_inode)(enum GuestLocalOperation op, int socket, const char *path, uint64_t device, uint64_t inode);
 } GuestSockets;
 
 int guest_socket_resource(GuestFdResource resource);

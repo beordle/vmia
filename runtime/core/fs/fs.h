@@ -23,9 +23,8 @@ typedef struct {
     uint64_t dev, ino;
 } KernelNodeId;
 
-// What opening a path produced: a new open file, or an open file that already exists. The second
-// is how Linux's magic links behave (/proc/self/fd/N, /dev/stdin): opening one yields the open
-// file it names, not a new one. Exactly one of the two is set; `existing` carries a reference.
+// What opening a path produced: a fresh open file, or a retained reference to an open
+// file for a filesystem that provides aliases. Exactly one of the two is set.
 typedef struct {
     GuestFdResource resource;
     GuestFileDescription *existing;

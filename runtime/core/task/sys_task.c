@@ -1,4 +1,5 @@
 #include "core/task/sys_task.h"
+#include "core/task/seccomp.h"
 #include "core/errno_map.h"
 #include "core/task/sys_signal.h"
 
@@ -16,8 +17,8 @@ enum {
                       KERNEL_CLONE_THREAD,
     THREAD_ALLOWED = THREAD_REQUIRED | KERNEL_CLONE_SYSVSEM | KERNEL_CLONE_DETACHED | TID_FLAGS,
     // A process gets copies; CLONE_VM only with CLONE_VFORK.
-    PROCESS_ALLOWED = KERNEL_CSIGNAL | KERNEL_CLONE_VM | KERNEL_CLONE_VFORK | KERNEL_CLONE_SYSVSEM |
-                      KERNEL_CLONE_DETACHED | TID_FLAGS,
+    PROCESS_ALLOWED = KERNEL_CSIGNAL | KERNEL_CLONE_VM | KERNEL_CLONE_VFORK | KERNEL_CLONE_SYSVSEM | KERNEL_CLONE_FS |
+                      KERNEL_CLONE_DETACHED | KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWPID | TID_FLAGS,
 };
 
 int kernel_clone_decode(GuestMachine machine, const uint64_t raw[6], KernelCloneArgs *out) {
@@ -42,6 +43,9 @@ int kernel_clone_decode(GuestMachine machine, const uint64_t raw[6], KernelClone
     }
     if (flags & ~(uint64_t)PROCESS_ALLOWED) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_VM) && !(flags & KERNEL_CLONE_VFORK)) return -LINUX_EINVAL;
+    if ((flags & KERNEL_CLONE_FS) && !(flags & KERNEL_CLONE_VM)) return -LINUX_EINVAL;
+    if ((flags & KERNEL_CLONE_NEWUSER) && (flags & (KERNEL_CLONE_VM | KERNEL_CLONE_VFORK))) return -LINUX_EINVAL;
+    if ((flags & KERNEL_CLONE_NEWPID) && (flags & KERNEL_CLONE_VM)) return -LINUX_EINVAL;
     return KERNEL_TASK_PROCESS;
 }
 
@@ -54,6 +58,8 @@ KernelCloneArgs kernel_clone_fork(int vfork) {
 void kernel_task_clone(KernelTask *child, const KernelTask *parent) {
     *child = (KernelTask){.process = parent->process, .signal_mask = parent->signal_mask, .cred = parent->cred,
                           .has_cred = parent->has_cred};
+    atomic_store(&child->seccomp, kernel_seccomp_retain(atomic_load(&parent->seccomp)));
+    atomic_store(&child->seccomp_sync_nnp, atomic_load(&parent->seccomp_sync_nnp));
 }
 
 void kernel_task_link(KernelTask *task) {

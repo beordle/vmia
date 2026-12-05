@@ -53,6 +53,7 @@ typedef struct GuestAbi {
     // architecture (2048, 5120), whatever the CPU. A frame larger than the stack is caught when it
     // is pushed (KernelSignalDelivery.stack_base); AT_MINSIGSTKSZ tells the guest what it takes.
     size_t min_signal_stack;
+    uint64_t (*program_counter)(const GuestContext *regs);
     uint64_t (*stack_pointer)(const GuestContext *regs);
     void (*set_stack_pointer)(GuestContext *regs, uint64_t sp);
     // The system call's result register.

@@ -25,6 +25,7 @@ void kernel_files_init(KernelFiles *files, GuestFdTable *table, GuestMachine mac
 
 KernelMount *kernel_files_mount(KernelFiles *files, const char *prefix, const KernelFsOps *ops, void *fs,
                                 KernelFsNode root, unsigned flags) {
+    files = kernel_files_context(files);
     char normalized[sizeof(files->mounts[0].prefix)];
     if (files->mount_count == KERNEL_MOUNT_MAX || strlen(prefix) >= sizeof(normalized) ||
         kernel_path_normalize("/", prefix, normalized, sizeof(normalized), NULL) || strcmp(normalized, prefix))
@@ -34,6 +35,7 @@ KernelMount *kernel_files_mount(KernelFiles *files, const char *prefix, const Ke
     while (index < files->mount_count && strlen(files->mounts[index].prefix) >= strlen(prefix)) ++index;
     // Entries move, so pointers into the table (cwd, fallbacks) are fixed up below.
     const KernelMount *old_cwd = files->cwd.mount;
+    const KernelMount *old_root = files->root.mount;
     memmove(&files->mounts[index + 1], &files->mounts[index], (files->mount_count - index) * sizeof(KernelMount));
     ++files->mount_count;
     for (unsigned i = 0; i < files->mount_count; ++i) {
@@ -43,6 +45,8 @@ KernelMount *kernel_files_mount(KernelFiles *files, const char *prefix, const Ke
     }
     if (old_cwd >= &files->mounts[index] && old_cwd < &files->mounts[files->mount_count - 1])
         files->cwd.mount = old_cwd + 1;
+    if (old_root >= &files->mounts[index] && old_root < &files->mounts[files->mount_count - 1])
+        files->root.mount = old_root + 1;
     KernelMount *mount = &files->mounts[index];
     *mount = (KernelMount){.ops = ops, .fs = fs, .root = root, .flags = flags, .prefix_length = (uint32_t)strlen(prefix)};
     strcpy(mount->prefix, prefix);
@@ -57,6 +61,7 @@ KernelMount *kernel_files_mount(KernelFiles *files, const char *prefix, const Ke
 // The deepest mount that holds `path`. The worker's mounts are kept longest prefix first, but the
 // run-time ones are appended (core/fs/mount_space.h), so every entry is looked at.
 const KernelMount *kernel_files_find_mount(const KernelFiles *files, const char *path, const char **rest) {
+    files = kernel_files_context_const(files);
     const KernelMount *found = NULL;
     size_t found_length = 0;
     for (unsigned i = 0; i < files->mount_count; ++i) {
@@ -76,6 +81,7 @@ const KernelMount *kernel_files_find_mount(const KernelFiles *files, const char 
 static int directory_of(KernelFiles *files, int fd, const KernelMount **mount, KernelFsNode *node) {
     const GuestFdResource *file = guest_fd_get(files->table, fd);
     if (!file) return -LINUX_EBADF;
+    files = kernel_files_context(files);
     for (unsigned i = 0; i < files->mount_count; ++i) {
         const KernelMount *candidate = &files->mounts[i];
         if (candidate->ops->node_of && !candidate->ops->node_of(candidate->fs, file, node)) {
@@ -248,6 +254,17 @@ static const KernelMount *root_mount(const KernelFiles *files) {
 }
 
 static int enter_root(Resolve *at) {
+    const KernelCwd *root_dir = &at->files->root;
+    if (root_dir->mount) {
+        leave_node(at);
+        start_at(at, root_dir->mount, root_dir->node, 0);
+        at->here.id = root_dir->id;
+        at->here.has_id = root_dir->has_id;
+        at->sub[0] = 0;
+        int error = absolute_path(root_dir->mount, root_dir->node, at->absolute, sizeof(at->absolute));
+        if (!error) at->absolute_length = strlen(at->absolute);
+        return error;
+    }
     const KernelMount *root = root_mount(at->files);
     if (!root) return -LINUX_ENOENT;
     enter_mount(at, root);
@@ -415,6 +432,14 @@ static int descend_path(Resolve *at, const char *path) {
 
 // "..": the directory above where the walk is.
 static int go_up(Resolve *at) {
+    const KernelCwd *root = &at->files->root;
+    if (root->mount == at->mount) {
+        if (!at->sub[0] && at->here.node.handle == root->node.handle && at->here.node.aux == root->node.aux) return 0;
+        KernelStat status;
+        if (root->has_id && at->mount->ops->stat &&
+            !at->mount->ops->stat(at->mount->fs, at->here.node, at->sub, 1, &status) &&
+            status.dev == root->id.dev && status.ino == root->id.ino) return 0;
+    }
     if (at->sub[0]) {
         drop_last(at->sub);
         absolute_up(at);
@@ -606,7 +631,9 @@ int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigne
     // Every path is resolved in the instance's mount namespace as it is now (core/fs/mount_space.h),
     // and with what its other processes changed (core/fs/dcache.h).
     KernelTask *task = kernel_current;
-    if (task && task->process) kernel_files_sync(files, task->process->instance);
+    KernelFiles *context = kernel_files_context(files);
+    if (context->root_unavailable) return -LINUX_ENOENT;
+    if (task && task->process) kernel_files_sync(context, task->process->instance);
     KernelDcacheJournal *journal = kernel_dcache_current_journal();
     kernel_dcache_sync(journal);
     if (!*path && !(flags & KERNEL_PATH_EMPTY_OK)) return -LINUX_ENOENT;
@@ -614,7 +641,7 @@ int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigne
     // Not zeroed: it is large, and every field is set before it is read.
     Resolve *at = resolve_take();
     if (!at) return -LINUX_ENOMEM;
-    at->files = files;
+    at->files = context;
     at->journal = journal;
     at->mount = NULL;
     at->here = (ResolveLevel){0};
@@ -625,12 +652,12 @@ int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigne
     if (path[0] == '/') {
         error = enter_root(at);
     } else if (dirfd == KERNEL_AT_FDCWD) {
-        if (!files->cwd.mount) error = -LINUX_ENOENT;
+        if (!context->cwd.mount) error = -LINUX_ENOENT;
         else {
-            start_at(at, files->cwd.mount, files->cwd.node, 0);
-            at->here.id = files->cwd.id;
-            at->here.has_id = files->cwd.has_id;
-            set_absolute(at, files->cwd.path);
+            start_at(at, context->cwd.mount, context->cwd.node, 0);
+            at->here.id = context->cwd.id;
+            at->here.has_id = context->cwd.has_id;
+            set_absolute(at, context->cwd.path);
         }
     } else {
         const KernelMount *mount;
@@ -696,6 +723,7 @@ int kernel_files_directory_path(KernelFiles *files, int fd, char *out, size_t ca
 }
 
 int kernel_files_set_cwd(KernelFiles *files, const KernelMount *mount, KernelFsNode node, int owned) {
+    files = kernel_files_context(files);
     char path[KERNEL_PATH_MAX];
     int error = absolute_path(mount, node, path, sizeof(path));
     if (error) {
@@ -709,7 +737,66 @@ int kernel_files_set_cwd(KernelFiles *files, const KernelMount *mount, KernelFsN
     return 0;
 }
 
+int kernel_files_cwd_name(const KernelFiles *files, char *out, size_t size) {
+    files = kernel_files_context_const(files);
+    if (!files->cwd.mount || files->root_unavailable) return -LINUX_ENOENT;
+    const char *name = files->cwd.path;
+    const char *prefix = "";
+    if (files->root.mount) {
+        char root[KERNEL_PATH_MAX];
+        int error = absolute_path(files->root.mount, files->root.node, root, sizeof(root));
+        if (error) return error;
+        const char *below = kernel_path_below(name, root);
+        if (!below) prefix = "(unreachable)";
+        else {
+            name = below;
+            prefix = "/";
+        }
+    }
+    int length = snprintf(out, size, "%s%s", prefix, name);
+    return length < 0 || (size_t)length >= size ? -LINUX_ERANGE : length + 1;
+}
+
+static void drop_root(KernelFiles *files) {
+    if (files->root.node_owned) release_node(files->root.mount, files->root.node);
+    if (files->root_file) guest_file_release(files->root_file);
+    files->root = (KernelCwd){0};
+    files->root_file = NULL;
+}
+
+int kernel_files_set_root(KernelFiles *files, const KernelMount *mount, KernelOpened *opened) {
+    const GuestFdResource *resource = kernel_opened_resource(opened);
+    KernelFsNode node;
+    int error = mount->ops->node_of ? mount->ops->node_of(mount->fs, resource, &node) : -LINUX_ENOTDIR;
+    if (error) { kernel_opened_release(opened); return error; }
+    KernelCwd root = {.mount = mount, .node = node, .node_owned = 1};
+    KernelStat status;
+    error = mount->ops->stat ? mount->ops->stat(mount->fs, node, "", 1, &status) : -LINUX_ENOTSUP;
+    if (error || (status.mode & 0170000) != 0040000) {
+        release_node(mount, node);
+        kernel_opened_release(opened);
+        return error ? error : -LINUX_ENOTDIR;
+    }
+    root.id = (KernelNodeId){status.dev, status.ino};
+    root.has_id = 1;
+    GuestFileDescription *file = opened->existing ? opened->existing : guest_file_create(files->table, opened->resource);
+    *opened = (KernelOpened){0};
+    if (!file) { release_node(mount, node); return -LINUX_ENOMEM; }
+    files = kernel_files_context(files);
+    drop_root(files);
+    files->root = root;
+    files->root_file = file;
+    return 0;
+}
+
 int kernel_files_set_cwd_path(KernelFiles *files, KernelPath *path) {
+    files = kernel_files_context(files);
+    if (!path->node_owned && path->mount == files->root.mount && path->node.handle == files->root.node.handle &&
+        path->node.aux == files->root.node.aux) {
+        KernelFsNode node;
+        int error = path->mount->ops->node_of(path->mount->fs, guest_file_resource(files->root_file), &node);
+        return error ? error : kernel_files_set_cwd(files, path->mount, node, 1);
+    }
     KernelDentry *dentry = path->dentry;
     int owned = path->node_owned && !dentry;
     // The working directory itself (chdir(".")): the path borrows the node the working directory
@@ -840,6 +927,7 @@ static int describe_in(const KernelMount *mount, const GuestFdResource *file, ch
 }
 
 int kernel_files_describe_file(const KernelFiles *files, const GuestFdResource *file, char *out, size_t cap) {
+    files = kernel_files_context_const(files);
     for (unsigned i = 0; i < files->mount_count; ++i) {
         const KernelMount *mount = &files->mounts[i];
         int error = describe_in(mount, file, out, cap);
@@ -872,8 +960,11 @@ static void drop_cwd(KernelFiles *files) {
 }
 
 void kernel_files_copy(const KernelFiles *files, KernelFiles *copy, GuestFdTable *table) {
+    files = kernel_files_context_const(files);
     *copy = *files;
     copy->table = table;
+    copy->root = (KernelCwd){0};
+    copy->root_file = NULL;
     // The mounts the instance's namespace made are each attached by the table that has them: the
     // copy attaches its own as it next resolves a path (kernel_files_sync).
     copy->mount_count = 0;
@@ -894,10 +985,21 @@ void kernel_files_copy(const KernelFiles *files, KernelFiles *copy, GuestFdTable
         strcpy(copy->cwd.path, "/");
         if (root && strcmp(files->cwd.path, "/")) kernel_files_chdir(copy, files->cwd.path);
     }
+    if (files->root.mount) {
+        const KernelMount *mount = same_entry(files, copy, files->root.mount);
+        KernelOpened opened = {.existing = guest_file_retain(files->root_file)};
+        if (mount) copy->root_unavailable = !!kernel_files_set_root(copy, mount, &opened);
+        else {
+            kernel_opened_release(&opened);
+            copy->root_unavailable = 1;
+        }
+    }
 }
 
 void kernel_files_release(KernelFiles *files) {
+    if (files->fs_owner) { files->fs_owner = NULL; return; }
     drop_cwd(files);
+    drop_root(files);
     for (unsigned i = 0; i < files->mount_count; ++i) {
         KernelMount *mount = &files->mounts[i];
         if (mount->runtime_id && mount->type && mount->type->detach) mount->type->detach(mount->fs);
@@ -917,6 +1019,9 @@ void kernel_files_move(KernelFiles *to, KernelFiles *from) {
             to->mounts[i].fallback = &to->mounts[(at - first) / sizeof(KernelMount)];
     }
     if (from->cwd.mount) to->cwd.mount = &to->mounts[from->cwd.mount - from->mounts];
+    if (from->root.mount) to->root.mount = &to->mounts[from->root.mount - from->mounts];
     from->mount_count = 0;
     from->cwd = (KernelCwd){0};
+    from->root = (KernelCwd){0};
+    from->root_file = NULL;
 }

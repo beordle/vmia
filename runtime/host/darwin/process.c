@@ -85,8 +85,24 @@ int worker_spawn(pid_t *pid, const char *worker, char *const argv[], int elf, in
     }
     if (options & WORKER_SYSCALL_STATS) environment[envc++] = "ELFRUN_SYSCALL_STATS=1";
     if (options & WORKER_NO_WRITE_WATCH) environment[envc++] = "ELFRUN_CODE_WRITE_WATCH=0";
+    const char *const settings[] = {"ELFRUN_EGRESS", "ELFRUN_DNS", "VMIA_PROXY", "ELFRUN_SECCOMP_TRACE"};
+    char *host_settings[sizeof(settings) / sizeof(settings[0])] = {0};
+    for (size_t i = 0; !error && i < sizeof(settings) / sizeof(settings[0]); ++i) {
+        const char *value = getenv(settings[i]);
+        if (!value) continue;
+        if (asprintf(&host_settings[i], "%s=%s", settings[i], value) < 0) {
+            error = ENOMEM;
+            break;
+        }
+        environment[envc++] = host_settings[i];
+    }
     environment[envc] = NULL;
     if (!error) error = posix_spawn(pid, worker, &actions, &attributes, argv, environment);
+    for (size_t i = 0; i < sizeof(host_settings) / sizeof(host_settings[0]); ++i) {
+        char *value = host_settings[i];
+        for (volatile char *byte = value; byte && *byte; ++byte) *byte = 0;
+        free(value);
+    }
     for (int i = 0; i < WORKER_FIRST_FREE_FD; ++i)
         if (copies[i] >= 0) close(copies[i]);
     posix_spawn_file_actions_destroy(&actions);

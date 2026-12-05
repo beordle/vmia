@@ -104,6 +104,8 @@ int64_t kernel_sigaction(KernelTask *task, uint64_t signal, uint64_t act, uint64
     if (act) {
         update.mask &= ~KERNEL_SIGNAL_UNBLOCKABLE;
         *action = update;
+        kernel_ptable_caught_signal(kernel_cred_table(task->process), task->process->pid, (int)signal,
+                                    action->handler != KERNEL_SIG_DFL && action->handler != KERNEL_SIG_IGN);
         route(task->process, (int)signal);
         if (signal == SIGCHLD_) kernel_process_sigchld_changed(task->process);
     }
@@ -140,7 +142,10 @@ void kernel_signal_on_exec(KernelTask *task) {
         if (action->handler == KERNEL_SIG_IGN) continue;
         int handled = action->handler != KERNEL_SIG_DFL;
         *action = (LinuxSigAction){0};
-        if (handled) route(process, signal);
+        if (handled) {
+            kernel_ptable_caught_signal(kernel_cred_table(process), process->pid, signal, 0);
+            route(process, signal);
+        }
     }
     kernel_process_sigchld_changed(process);
     task->altstack = (LinuxStackT){0};
@@ -191,6 +196,10 @@ static void default_action(KernelProcess *process, int signal) {
     if (!stops_by_default(signal)) kernel_process_robust_exit(process);
     if (!stops_by_default(signal) && kernel_vfork_active(process)) kernel_vfork_kill(process, signal);
     else process->host->proc->default_action(signal);
+}
+
+void kernel_signal_fatal(KernelProcess *process, int signal) {
+    default_action(process, signal);
 }
 
 static void interrupt(KernelProcess *process, KernelTask *task) {
@@ -426,6 +435,7 @@ static int enter_handler(KernelTask *task, GuestContext *regs, int signal, const
     // SA_RESETHAND itself), the mask and the restorer stay what sigaction reports.
     if (action->flags & LINUX_SA_RESETHAND) {
         action->handler = KERNEL_SIG_DFL;
+        kernel_ptable_caught_signal(kernel_cred_table(process), process->pid, signal, 0);
         route(process, signal);
     }
     return 0;
@@ -496,7 +506,21 @@ static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int i
         forward(task, parent);
 }
 
+static void force_signal(KernelTask *task, const LinuxSignalfdSiginfo *info);
+
 void kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result) {
+    if (task->seccomp_trap.ssi_signo) {
+        LinuxSignalfdSiginfo info = task->seccomp_trap;
+        task->seccomp_trap.ssi_signo = 0;
+        if (task->regs && delivers(task->process)) {
+            kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+            task->process->abi->syscall_return(task->regs, result);
+            force_signal(task, &info);
+        } else {
+            kernel_signal_fatal(task->process, (int)info.ssi_signo);
+        }
+        return;
+    }
     GuestContext *regs = task->regs;
     if (!regs || !delivers(task->process)) return;
     task->regs = NULL;
@@ -521,7 +545,8 @@ void kernel_signal_deliver(KernelTask *task) {
     deliver(task, regs, 0, 0, GUEST_RESTART_NEVER);
 }
 
-void kernel_signal_fault(KernelTask *task, int signal, int32_t code, uint64_t address) {
+static void force_signal(KernelTask *task, const LinuxSignalfdSiginfo *info) {
+    int signal = (int)info->ssi_signo;
     KernelProcess *process = task->process;
     GuestContext *regs = task->regs;
     if (!regs || !delivers(process) || signal < 1 || signal > 64 || task->exiting) return;
@@ -533,14 +558,18 @@ void kernel_signal_fault(KernelTask *task, int signal, int32_t code, uint64_t ad
         route(process, signal);
         if (blocked) kernel_signal_swap_mask(task, task->signal_mask & ~signal_bit(signal));
     }
-    LinuxSignalfdSiginfo info = {.ssi_signo = (uint32_t)signal, .ssi_code = code, .ssi_addr = address};
     if (action->handler == KERNEL_SIG_DFL) {
         default_action(process, signal);
-    } else if (enter_handler(task, regs, signal, &info)) {
+    } else if (enter_handler(task, regs, signal, info)) {
         *kernel_signal_action(process, SIGSEGV_) = (LinuxSigAction){0};
         default_action(process, SIGSEGV_);
     }
     deliver(task, regs, 0, 0, GUEST_RESTART_NEVER);
+}
+
+void kernel_signal_fault(KernelTask *task, int signal, int32_t code, uint64_t address) {
+    LinuxSignalfdSiginfo info = {.ssi_signo = (uint32_t)signal, .ssi_code = code, .ssi_addr = address};
+    force_signal(task, &info);
 }
 
 // ---- Stopping the other threads -----------------------------------------------------------------

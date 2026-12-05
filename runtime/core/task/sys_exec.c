@@ -104,7 +104,8 @@ static int load(KernelFiles *files, KernelExec *exec) {
         int error = exec->file ? kernel_file_load(exec->file, &exec->contents)
                                : kernel_files_load(files, current, &exec->contents, &exec->file);
         if (error) return error;
-        if (kernel_path_normalize(files->cwd.path, current, exec->program, sizeof(exec->program), NULL))
+        if (kernel_path_normalize(kernel_files_context_const(files)->cwd.path, current, exec->program,
+                                  sizeof(exec->program), NULL))
             return -LINUX_ENAMETOOLONG;
         char interpreter[256], argument[256];
         int has_argument;

@@ -102,6 +102,7 @@ void kernel_signal_deliver(KernelTask *task);
 // for it cannot be put off. Its handler is entered first, then the other deliverable signals are
 // delivered as kernel_signal_deliver does; with the default action, the process ends.
 void kernel_signal_fault(KernelTask *task, int signal, int32_t code, uint64_t address);
+void kernel_signal_fatal(KernelProcess *process, int signal);
 // Stopping every thread of a process but one, so that none runs guest code: execve ends them
 // (kernel_exec_end_threads, as Linux's de_thread), a snapshot parks them until they may go on
 // (kernel_signal_freeze). One primitive does both, kernel_signal_stop_others; they differ only in

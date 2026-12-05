@@ -90,7 +90,7 @@ static int service_instance(void *context) {
                 if (ids[i] == local->processes.self) continue;
                 JobReply member;
                 int error = member_job(JOB_INSTANCE_MEMBER, ids[i], &member);
-                if (error == ESRCH) darwin_instance_shared_reaped(local, ids[i], 0);
+                if (error == ESRCH) darwin_instance_shared_exited(local, ids[i], 0);
                 else if (error) retry = 1;
             }
             after = ids[count - 1];
@@ -144,7 +144,14 @@ static int relay_thread(void *context, void (*run)(void *), void *argument) {
 }
 
 static const KernelWakeHost wake_host = {.wait = wait_word, .wake = wake_word, .thread = relay_thread};
-static const KernelProcessTableHost process_host = {.yield = yield, .alive = alive};
+
+static void signal_process(void *context, int64_t host, int64_t thread, int signal) {
+    (void)context;
+    (void)thread;
+    (void)kill((pid_t)host, darwin_linux_to_darwin_sig(signal));
+}
+
+static const KernelProcessTableHost process_host = {.yield = yield, .alive = alive, .signal = signal_process};
 
 int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
     JobReply reply;
@@ -177,8 +184,16 @@ int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
     return 0;
 }
 
-void darwin_instance_shared_reaped(KernelLocalInstance *local, int32_t pid, int status) {
+void darwin_instance_shared_exited(KernelLocalInstance *local, int32_t pid, int status) {
     if (!local->shared) return;
     int32_t reaped = kernel_instance_process_gone(&local->instance, pid, status, 0, 0);
-    if (reaped > 0) kernel_ptable_discard(&local->processes, reaped);
+    // A namespaced child still needs its alias when its parent collects the host wait status.
+    if (reaped > 0 && !kernel_ptable_pidns_id(&local->processes, reaped))
+        kernel_ptable_discard(&local->processes, reaped);
+}
+
+void darwin_instance_shared_reaped(KernelLocalInstance *local, int32_t pid, int status) {
+    if (!local->shared) return;
+    darwin_instance_shared_exited(local, pid, status);
+    kernel_ptable_discard(&local->processes, pid);
 }

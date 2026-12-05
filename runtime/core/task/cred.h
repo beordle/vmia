@@ -7,9 +7,8 @@
 // credentials, computes the new value with the functions below, and stores the whole value
 // (kernel_cred_commit, core/task/sys_cred.h). Every function here is pure: it reads its arguments and
 // the instance's configuration, and returns 0 or a negative Linux errno, writing its result only
-// when it succeeds. The rules are Linux's (kernel/sys.c, kernel/capability.c,
-// security/commoncap.c, fs/namei.c, fs/attr.c) as gVisor's kernel/auth states them, without user
-// name spaces.
+// when it succeeds. IDs are canonical within the VMIA instance. User namespaces translate
+// IDs at the Linux ABI boundary and scope capabilities (core/instance/user_namespace.h).
 
 #include "core/types.h"
 
@@ -39,6 +38,7 @@ enum {
     KERNEL_CAP_SYS_ADMIN = 21,
     KERNEL_CAP_SYS_RESOURCE = 24,
     KERNEL_CAP_MKNOD = 27,
+    KERNEL_CAP_SETFCAP = 31,
     KERNEL_CAP_MAC_OVERRIDE = 32,
 };
 
@@ -64,6 +64,8 @@ enum {
 
 // A thread's credentials: Linux's struct cred, kept in the process table's record
 // (core/instance/process_table.h). A snapshot writes them field by field (core/snapshot/snapshot_process_table.h).
+typedef uint32_t KernelUserNamespaceId; // 0 is the instance's initial user namespace
+
 typedef struct KernelCredentials {
     uint32_t uid, euid, suid, fsuid;
     uint32_t gid, egid, sgid, fsgid;
@@ -72,7 +74,7 @@ typedef struct KernelCredentials {
     uint8_t no_new_privs;
     uint8_t reserved[3];
     uint32_t ngroups;
-    uint32_t reserved2;
+    KernelUserNamespaceId user_namespace;
     uint32_t groups[KERNEL_CRED_GROUPS]; // sorted, the first ngroups
 } KernelCredentials;
 
@@ -104,7 +106,9 @@ KernelCredentials kernel_cred_make(uint32_t uid, uint32_t gid);
 
 // ---- Questions ------------------------------------------------------------------------------------
 
+// Existing resource checks target the initial user namespace, as Linux's capable() does.
 int kernel_cred_capable(const KernelCredentials *cred, int capability);
+int kernel_cred_effective_cap(const KernelCredentials *cred, int capability);
 // Whether `gid` is the file-system gid or a supplementary group (in_group_p).
 int kernel_cred_in_group(const KernelCredentials *cred, uint32_t gid);
 // The same for the effective gid (in_egroup_p).
@@ -113,14 +117,14 @@ int kernel_cred_in_egroup(const KernelCredentials *cred, uint32_t gid);
 // ---- Transitions ----------------------------------------------------------------------------------
 // Each changes *cred only when it returns 0; ids of KERNEL_ID_KEEP (as uint32_t) keep the id.
 
-int kernel_cred_setuid(KernelCredentials *cred, uint32_t uid);
+int kernel_cred_setuid(KernelCredentials *cred, uint32_t uid, uint32_t root);
 int kernel_cred_setgid(KernelCredentials *cred, uint32_t gid);
-int kernel_cred_setreuid(KernelCredentials *cred, uint32_t ruid, uint32_t euid);
+int kernel_cred_setreuid(KernelCredentials *cred, uint32_t ruid, uint32_t euid, uint32_t root);
 int kernel_cred_setregid(KernelCredentials *cred, uint32_t rgid, uint32_t egid);
-int kernel_cred_setresuid(KernelCredentials *cred, uint32_t ruid, uint32_t euid, uint32_t suid);
+int kernel_cred_setresuid(KernelCredentials *cred, uint32_t ruid, uint32_t euid, uint32_t suid, uint32_t root);
 int kernel_cred_setresgid(KernelCredentials *cred, uint32_t rgid, uint32_t egid, uint32_t sgid);
 // setfsuid and setfsgid: return the old id, whatever happens (as Linux).
-uint32_t kernel_cred_setfsuid(KernelCredentials *cred, uint32_t fsuid);
+uint32_t kernel_cred_setfsuid(KernelCredentials *cred, uint32_t fsuid, uint32_t root);
 uint32_t kernel_cred_setfsgid(KernelCredentials *cred, uint32_t fsgid);
 // setgroups: `count` groups, any order. -EPERM without CAP_SETGID, -EINVAL for too many.
 int kernel_cred_setgroups(KernelCredentials *cred, const uint32_t *groups, size_t count);
@@ -135,7 +139,7 @@ int64_t kernel_cred_prctl(KernelCredentials *cred, int option, const uint64_t ar
 // execve of a file with stat `file` on a mount that is `nosuid` or not: the new credentials, and
 // whether the program runs in secure mode (AT_SECURE). Set-ID bits count only when the instance
 // allows them (KernelIdentity.allow_setuid), the mount does, and no_new_privs is clear.
-void kernel_cred_exec(KernelCredentials *cred, const KernelStat *file, int nosuid, int *secure);
+void kernel_cred_exec(KernelCredentials *cred, const KernelStat *file, uint32_t root_uid, int nosuid, int *secure);
 
 // ---- Permissions ----------------------------------------------------------------------------------
 

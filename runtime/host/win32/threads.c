@@ -2,6 +2,7 @@
 #include "../../core/errno_map.h"
 #include "core/task/sys_signal.h"
 #include "core/task/sys_task.h"
+#include "core/task/seccomp.h"
 #include "core/event/waiter.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -61,6 +62,7 @@ unsigned windows_thread_remove(WindowsGuestThread *thread) {
     }
     unsigned left = registry.count;
     ReleaseSRWLockExclusive(&registry.lock);
+    kernel_seccomp_clear(&thread->task);
     return left;
 }
 

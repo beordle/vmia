@@ -1,4 +1,5 @@
 #include "core/task/exec_record.h"
+#include "core/task/seccomp.h"
 #include "core/errno_map.h"
 #include "core/event/epoll.h"
 #include "core/fs/tmpfs.h"
@@ -378,7 +379,9 @@ int64_t kernel_exec_record_start(KernelTask *task, const KernelProgram *program,
     KernelProcess *process = task->process;
     KernelVforkChild *child = kernel_vfork_child(process);
     const HostProc *proc = process->host ? process->host->proc : NULL;
-    if (!child || !proc || !proc->start_exec) return -LINUX_ENOTSUP;
+    if (!child || !proc || !proc->start_exec || kernel_seccomp_mode(task)) return -LINUX_ENOTSUP;
+    const KernelFiles *files = kernel_files_context_const(&child->kernel_files);
+    if (child->kernel_files.fs_owner || files->root.mount || files->root_unavailable) return -LINUX_ENOTSUP;
     KernelHandoff record;
     kernel_handoff_init(&record, host);
     // What can fail without the host comes first: until the point of no return, the host may still

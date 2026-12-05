@@ -91,11 +91,14 @@ typedef struct {
     // The guest's registers, where the engine hands them over for the call (abi/guest_abi.h):
     // what the call returns, restarts and signal delivery change there. NULL otherwise.
     struct GuestContext *regs;
+    // A worker with local syscall handlers can check seccomp before choosing a handler.
+    unsigned seccomp_checked;
 } GuestSyscall;
 
 typedef struct {
     int64_t value;
     int exited;
+    int seccomp_blocked;
 } GuestSyscallResult;
 enum { GUEST_EXIT_PROCESS = 1, GUEST_EXIT_THREAD = 2 };
 
@@ -110,7 +113,7 @@ typedef enum {
     GUEST_MMAP, GUEST_MPROTECT, GUEST_MUNMAP, GUEST_MREMAP, GUEST_BRK, GUEST_GETPID, GUEST_GETRANDOM,
     GUEST_CLOCK_GETTIME, GUEST_CLOCK_GETRES, GUEST_GETTIMEOFDAY, GUEST_TIME,
     GUEST_NANOSLEEP, GUEST_CLOCK_NANOSLEEP, GUEST_MADVISE, GUEST_MINCORE,
-    GUEST_PIPE, GUEST_FORK, GUEST_EXECVE, GUEST_WAIT,
+    GUEST_PIPE, GUEST_FORK, GUEST_EXECVE, GUEST_WAIT, GUEST_WAITID,
     GUEST_GETPPID, GUEST_SIGNALFD,
     GUEST_SET_ROBUST_LIST, GUEST_GET_ROBUST_LIST, GUEST_RLIMIT, GUEST_ITIMER, GUEST_SYSV_IPC,
     GUEST_FCHOWN, GUEST_FCHOWNAT, GUEST_GETRUSAGE, GUEST_MSYNC,
@@ -183,6 +186,7 @@ typedef struct {
     const GuestFdEventOps *events; // each member optional: a NULL one makes its calls ENOSYS
     int native_memfd; // the host still supplies this syscall even with a shared instance
     int (*mmap_noreplace_collision)(const uint64_t args[6]); // called with memory read-locked
+    int clone_fs_vfork; // this worker can run a synchronous child sharing its filesystem context
 } GuestHost;
 
 // Callers validate the guest span and permissions before accessing the backing.

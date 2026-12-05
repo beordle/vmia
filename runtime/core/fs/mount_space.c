@@ -115,12 +115,14 @@ static void remove_entry(KernelFiles *files, unsigned index) {
         if (mount->fallback > gone && mount->fallback <= &files->mounts[files->mount_count]) --mount->fallback;
     }
     if (files->cwd.mount > gone && files->cwd.mount <= &files->mounts[files->mount_count]) --files->cwd.mount;
+    if (files->root.mount > gone && files->root.mount <= &files->mounts[files->mount_count]) --files->root.mount;
 }
 
 // Gives back the detached mounts that the working directory is not in.
 static void purge_detached(KernelFiles *files) {
     for (unsigned i = files->mount_count; i-- > 0;)
-        if (files->mounts[i].detached && files->cwd.mount != &files->mounts[i]) remove_entry(files, i);
+        if (files->mounts[i].detached && files->cwd.mount != &files->mounts[i] && files->root.mount != &files->mounts[i])
+            remove_entry(files, i);
 }
 
 static int seen(const KernelMountRecord *records, uint32_t id) {
@@ -136,6 +138,7 @@ static int attached(const KernelFiles *files, uint32_t id) {
 }
 
 void kernel_files_sync(KernelFiles *files, struct Instance *instance) {
+    files = kernel_files_context(files);
     if (!instance || !instance->mounts || !instance->processes) return;
     KernelMountSpace *space = instance->mounts;
     if (atomic_load_explicit(&space->generation, memory_order_acquire) == files->space_seen) return;

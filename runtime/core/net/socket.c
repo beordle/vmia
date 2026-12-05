@@ -1,6 +1,7 @@
 #include "core/net/socket.h"
 #include "core/errno_map.h"
 #include "core/fd/file_io.h"
+#include "core/fs/tmpfs.h"
 #include "core/instance/instance.h"
 #include "core/net/identity.h"
 #include "core/net/loopback.h"
@@ -625,6 +626,29 @@ static int make_socketpair(const GuestSockets *sockets, const uint64_t args[6]) 
     return 0;
 }
 
+static int local_path_operation(const GuestSockets *sockets, SocketObject *object, enum GuestLocalOperation op,
+                                const char *name, int abstract) {
+    KernelFiles *files = sockets->kernel_files;
+    if (abstract || !sockets->local_inode || !files)
+        return -linux_error(sockets->local_path(op, object->handle, name, NULL));
+    int bind = op == GUEST_LOCAL_BIND;
+    KernelPath path;
+    int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, name, bind ? KERNEL_PATH_ENTRY : KERNEL_PATH_FOLLOW, &path);
+    if (error) return error;
+    if (path.mount->ops == &kernel_tmpfs_ops) {
+        KernelStat status;
+        error = kernel_unix_path_node(&path, kernel_files_umask(files), bind, &status);
+        if (!error) {
+            error = -linux_error(sockets->local_inode(op, object->handle, name, status.dev, status.ino));
+            if (error && bind) kernel_unix_path_rollback(&path, &status);
+        }
+    } else {
+        error = -linux_error(sockets->local_path(op, object->handle, name, NULL));
+    }
+    kernel_path_release(&path);
+    return error;
+}
+
 static int local_bind_or_connect(const GuestSockets *sockets, SocketObject *object, GuestOperation op,
                                  uint64_t address, uint64_t length) {
     if (length <= 2 || length > 2 + GUEST_UNIX_PATH) return -22;
@@ -634,7 +658,8 @@ static int local_bind_or_connect(const GuestSockets *sockets, SocketObject *obje
     if (bytes[0] != LINUX_AF_UNIX || bytes[1]) return -97;
     char abstract_key[GUEST_UNIX_PATH];
     const char *path = (const char *)bytes + 2;
-    if (!*path) {
+    int abstract = !*path;
+    if (abstract) {
         if (length <= 3) return -95;
         size_t abs_len = (size_t)length - 3;
         if (abs_len >= sizeof(abstract_key) - 1) return -36;
@@ -645,9 +670,9 @@ static int local_bind_or_connect(const GuestSockets *sockets, SocketObject *obje
         path = abstract_key;
     }
     int bind = op == GUEST_BIND;
-    error = sockets->local_path(bind ? GUEST_LOCAL_BIND : GUEST_LOCAL_CONNECT, object->handle, path, NULL);
+    error = local_path_operation(sockets, object, bind ? GUEST_LOCAL_BIND : GUEST_LOCAL_CONNECT, path, abstract);
     if (!error && bind) strcpy(object->local_name, path);
-    return -linux_error(error);
+    return error;
 }
 #endif
 

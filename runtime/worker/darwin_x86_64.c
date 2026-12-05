@@ -28,6 +28,7 @@
 #include "core/host.h"
 #include "core/task/clock.h"
 #include "core/task/sys_task.h"
+#include "core/task/seccomp.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
@@ -173,6 +174,7 @@ static void end_guest_thread(KernelTask *current) {
         kernel_futex_wake_word(&futexes, &memory, clear_child_tid, 1);
     darwin_signal_mailbox_remove(process.pid, current->tid);
     kernel_task_unlink(current);
+    kernel_seccomp_clear(current);
 }
 
 static void *start_thread(void *argument) {
@@ -207,6 +209,7 @@ static int64_t clone_thread(KernelTask *current, const uint64_t args[6]) {
     if (args[0] & KERNEL_CLONE_SETTLS) thread->state.fs_base = args[4];
     int error = darwin_signal_mailbox_add(&thread->task, guest_session);
     if (error) {
+        kernel_seccomp_clear(&thread->task);
         free(thread);
         return error;
     }
@@ -215,6 +218,7 @@ static int64_t clone_thread(KernelTask *current, const uint64_t args[6]) {
     if (error) {
         darwin_signal_mailbox_remove(process.pid, tid);
         kernel_task_unlink(&thread->task);
+        kernel_seccomp_clear(&thread->task);
         free(thread);
         return -linux_errno_from_posix(error);
     }
@@ -361,8 +365,8 @@ static int64_t fork_guest(KernelTask *current, const uint64_t args[6]) {
         vfork_done = wait_exec ? ready[1] : -1;
         process.pid = current->tid = getpid();
         *native_thread(current) = pthread_self();
-        process.tasks = current;
-        current->next_task = NULL;
+        kernel_seccomp_after_fork(&process, current);
+        kernel_task_alone(current);
         process.locks = (KernelLocks){.mode = KERNEL_LOCKS_FINE};
         kernel_locks_after_fork(current);
         kernel_futex_reset_after_fork(&futexes);
@@ -627,7 +631,8 @@ uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip)
         .regs = &regs,
     };
     GuestSyscallResult result = linux_x86_64_syscall(current, &host, &call);
-    if (!result.value && (call.number == 59 || call.number == 105 || call.number == 113 || call.number == 117)) {
+    if (!result.value && !result.seccomp_blocked &&
+        (call.number == 59 || call.number == 105 || call.number == 113 || call.number == 117)) {
         kernel_lock_acquire(current, KSYS_LOCK_SIGNAL);
         darwin_signal_mailbox_update(current);
     }

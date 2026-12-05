@@ -15,6 +15,7 @@ struct LocalName {
     LocalName *next;
     struct sockaddr_un host;
     int external;
+    char *inode_path; // sockaddr supplied to bind, when guest VFS owns the inode
     char guest[];
 };
 
@@ -50,9 +51,10 @@ int local_namespace_expose(LocalNamespace *local, const char *guest_path, const 
     return 0;
 }
 
-static LocalName **find_name(LocalNamespace *local, const char *guest) {
+static LocalName **find_name(LocalNamespace *local, const char *guest, int by_inode) {
     LocalName **entry = &local->names;
-    while (*entry && strcmp((*entry)->guest, guest)) entry = &(*entry)->next;
+    while (*entry && (((*entry)->inode_path != NULL) != by_inode || strcmp((*entry)->guest, guest)))
+        entry = &(*entry)->next;
     return entry;
 }
 
@@ -67,18 +69,11 @@ static int local_socket(int fd) {
            !getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_size) && (type == SOCK_STREAM || type == SOCK_DGRAM);
 }
 
-static int bind_name(LocalNamespace *local, const Rootfs *root, RootfsNode node, const char *path, int fd,
-                     const char *key) {
-    int error = 0;
-    if (key[0] != '@') {
-        error = rootfs_exists(root, node, path);
-        if (!error) return EADDRINUSE;
-        if (error != ENOENT) return error;
-        error = 0;
-    }
+static int bind_carrier(LocalNamespace *local, const char *key, const char *inode_path, int fd) {
     size_t length = strlen(key) + 1;
-    LocalName *name = calloc(1, sizeof(*name) + length);
+    LocalName *name = calloc(1, sizeof(*name) + length + (inode_path ? strlen(inode_path) + 1 : 0));
     if (!name) return ENOMEM;
+    int error;
     name->host.sun_family = AF_UNIX;
     int size = snprintf(name->host.sun_path, sizeof(name->host.sun_path),
                         "%s/%llx", local->directory, (unsigned long long)++local->next_id);
@@ -92,9 +87,21 @@ static int bind_name(LocalNamespace *local, const Rootfs *root, RootfsNode node,
         return error;
     }
     memcpy(name->guest, key, length);
+    if (inode_path) {
+        name->inode_path = name->guest + length;
+        strcpy(name->inode_path, inode_path);
+    }
     name->next = local->names;
     local->names = name;
     return 0;
+}
+
+int local_namespace_inode(LocalNamespace *local, enum RootfsQuery query, const char *path, const char *key, int fd) {
+    if (!local_socket(fd) || !*key || strlen(path) > 108) return EINVAL;
+    LocalName *name = *find_name(local, key, 1);
+    if (query == ROOTFS_SOCKET_BIND_INODE) return name ? EADDRINUSE : bind_carrier(local, key, path, fd);
+    if (!name) return ECONNREFUSED;
+    return connect(fd, (struct sockaddr *)&name->host, name->host.sun_len) ? errno : 0;
 }
 
 int local_namespace_query(LocalNamespace *local, const Rootfs *root, enum RootfsQuery query, RootfsNode node,
@@ -102,7 +109,7 @@ int local_namespace_query(LocalNamespace *local, const Rootfs *root, enum Rootfs
     if (query == ROOTFS_SOCKET_NAME) {
         for (const LocalName *name = local->names; name; name = name->next)
             if (!strcmp(name->host.sun_path, path)) {
-                strcpy(response->path, name->guest);
+                strcpy(response->path, name->inode_path ? name->inode_path : name->guest);
                 return 0;
             }
         return ENOENT;
@@ -118,7 +125,7 @@ int local_namespace_query(LocalNamespace *local, const Rootfs *root, enum Rootfs
         error = rootfs_socket_key(root, node, path, key);
     }
     if (error) return error;
-    LocalName **entry = find_name(local, key);
+    LocalName **entry = find_name(local, key, 0);
     if (query == ROOTFS_SOCKET_BIND) {
         if (*entry && key[0] == '@' && !(*entry)->external) {
             int probe = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -137,7 +144,12 @@ int local_namespace_query(LocalNamespace *local, const Rootfs *root, enum Rootfs
                 free(old);
             }
         }
-        return *entry ? EADDRINUSE : bind_name(local, root, node, path, fd, key);
+        if (*entry) return EADDRINUSE;
+        if (key[0] != '@') {
+            error = rootfs_exists(root, node, path);
+            if (error != ENOENT) return error ? error : EADDRINUSE;
+        }
+        return bind_carrier(local, key, NULL, fd);
     }
     if (!*entry) {
         if (key[0] == '@') return query == ROOTFS_SOCKET_UNLINK ? ENOENT : ECONNREFUSED;
@@ -160,7 +172,7 @@ int local_namespace_stat(LocalNamespace *local, const Rootfs *root, RootfsNode n
     char key[ROOTFS_PATH_MAX];
     int error = rootfs_socket_key(root, node, path, key);
     if (error) return error == EINVAL ? ENOENT : error;
-    LocalName *name = *find_name(local, key);
+    LocalName *name = *find_name(local, key, 0);
     if (!name) return ENOENT;
     struct stat host;
     if (lstat(name->host.sun_path, &host)) return errno;
@@ -173,7 +185,7 @@ int local_namespace_chmod(LocalNamespace *local, const Rootfs *root, RootfsNode 
     char key[ROOTFS_PATH_MAX];
     int error = rootfs_socket_key(root, node, path, key);
     if (error) return error;
-    LocalName *name = *find_name(local, key);
+    LocalName *name = *find_name(local, key, 0);
     if (!name) return ENOENT;
     return chmod(name->host.sun_path, mode & 0777) ? errno : 0;
 }

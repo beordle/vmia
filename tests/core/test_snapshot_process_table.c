@@ -68,6 +68,7 @@ static void check_version_1(void) {
     SnapshotWriter writer;
     snapshot_writer_init(&writer, collect, &stream);
     snapshot_begin(&writer, SECTION, 0);
+    CHECK_EQ(kernel_snapshot_process_table_version(records), 1);
     kernel_snapshot_put_process_table(&writer, records);
     snapshot_end(&writer);
     CHECK_EQ(snapshot_writer_finish(&writer), 0);
@@ -80,7 +81,7 @@ static void check_version_1(void) {
     // A few kilobytes, not the table's memory.
     CHECK(payload.size < 2048);
     int error;
-    KernelPidTable *back = read_payload(payload.data, payload.size, SNAPSHOT_PROCESS_TABLE_VERSION, &error);
+    KernelPidTable *back = read_payload(payload.data, payload.size, 1, &error);
     CHECK_EQ(error, 0);
     CHECK_EQ(back->standard_uid, 1000);
     CHECK_EQ(back->standard_gid, 100);
@@ -113,7 +114,7 @@ static void check_version_1(void) {
 
     // Cut short anywhere, it is refused.
     for (size_t size = 0; size < payload.size; size += 7) {
-        KernelPidTable *cut = read_payload(payload.data, size, SNAPSHOT_PROCESS_TABLE_VERSION, &error);
+        KernelPidTable *cut = read_payload(payload.data, size, 1, &error);
         CHECK_EQ(error, -LINUX_EINVAL);
         free(cut);
     }
