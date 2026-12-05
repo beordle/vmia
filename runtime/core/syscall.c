@@ -198,11 +198,18 @@ static int64_t clone_syscall(KernelTask *task, const GuestHost *host, GuestMachi
     return kind < 0 ? kind : clone_guest(task, host, request, kind);
 }
 
+static int stream_fd_error(const GuestFdTable *table, int fd, int writing) {
+    const GuestFdResource *resource = guest_fd_get(table, fd);
+    if (!resource) return -LINUX_EBADF;
+    return writing && resource->ops && resource->ops->no_stream_write ? -LINUX_EINVAL : 0;
+}
+
 static int64_t read_write(KernelTask *task, const GuestHost *host,
                           const GuestSyscall *call, int writing) {
     const GuestMemory *memory = task->process->memory;
     int fd = (int)(uint32_t)call->args[0];
-    if (!guest_fd_file(host->files, fd)) return -LINUX_EBADF;
+    int error = stream_fd_error(host->files, fd, writing);
+    if (error) return error;
     size_t max_count = (size_t)INT32_MAX & ~(memory->page_size - 1);
     size_t requested = call->args[2] > max_count ? max_count : (size_t)call->args[2];
     GuestAddress address = {call->args[1]};
@@ -243,7 +250,8 @@ static int64_t io_vectors(KernelTask *task, const GuestHost *host, const uint64_
     int64_t (*transfer)(GuestFdResource, const GuestIOVec *, size_t) = writing ? host->writev : host->readv;
     if (!host->kernel_files && (!transfer || offset >= 0)) return -LINUX_ENOSYS;
     int fd = (int)(uint32_t)args[0];
-    if (!guest_fd_file(host->files, fd)) return -LINUX_EBADF;
+    int error = stream_fd_error(host->files, fd, writing && offset < 0);
+    if (error) return error;
     if (args[2] > MAX_VECTORS) return -LINUX_EINVAL;
     if (!args[2]) return 0;
     GuestAddress address = {args[1]};
