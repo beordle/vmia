@@ -6,13 +6,20 @@ typedef struct {
     int creates, presents, resizes;
     int32_t width, height;
     const void *pixels;
+    HostPopupPlacement popup;
 } TestDisplay;
 
 static int create_window(void *ctx, uint32_t id, int32_t width, int32_t height,
-                         const char *title, int borderless) {
+                         const char *title, int borderless, HostPopupPlacement popup) {
     TestDisplay *display = ctx;
-    assert(id == 1 && width == 160 && height == 233);
-    assert(strcmp(title, "WineMine") == 0 && borderless);
+    assert(borderless);
+    if (id == 1) {
+        assert(width == 160 && height == 233);
+        assert(strcmp(title, "WineMine") == 0 && !popup.parent_id);
+    } else {
+        assert(width == 137 && height == 178 && popup.parent_id == 1);
+        display->popup = popup;
+    }
     display->creates++;
     return 0;
 }
@@ -26,8 +33,11 @@ static void resize_window(void *ctx, uint32_t id, int32_t width, int32_t height)
 static void present(void *ctx, uint32_t id, const void *pixels, int32_t width,
                     int32_t height, int32_t stride, int32_t scale, int alpha) {
     TestDisplay *display = ctx;
-    assert(id == 1 && stride == 1024 && scale == 1 && !alpha);
-    assert(width == display->width && height == display->height && pixels == display->pixels);
+    assert(stride == 1024 && scale == 1 && !alpha);
+    if (id == 1)
+        assert(width == display->width && height == display->height && pixels == display->pixels);
+    else
+        assert(width == 137 && height == 178);
     display->presents++;
 }
 
@@ -46,6 +56,68 @@ static void attach_and_commit(WlClient *client, uint32_t surface) {
     const uint32_t release[] = {5, 8u << 16};
     assert(client->out_len == sizeof(release));
     assert(memcmp(client->out_buf, release, sizeof(release)) == 0);
+}
+
+static void check_popups(WlClient *client, TestDisplay *display) {
+    WaylandCompositor *comp = client->comp;
+    WlSurface menu = {.obj_id = 7, .is_xdg = 1, .xdg_configured = 1, .xdg_toplevel_id = 8,
+        .vp_source = {0, 0, 137 * 256, 178 * 256}};
+    obj_add(client, 7, OBJ_SURFACE, 4, &menu);
+    obj_add(client, 8, OBJ_XDG_TOPLEVEL, 2, NULL)->aux_id = 7;
+    set_string(client, 8, 2, "");
+    set_string(client, 8, 3, "winemine.exe");
+
+    comp->clients[0] = client;
+    comp->legacy_wine_popups = 1;
+    client->out_len = 0;
+    const HostEvent move = {.kind = EV_POINTER_MOTION, .win_id = 1, .x = 6, .y = 36};
+    const HostEvent press = {.kind = EV_POINTER_BUTTON, .win_id = 1, .u1 = DISPLAY_BTN_LEFT, .u2 = 1};
+    dispatch_host_event(comp, &move);
+    dispatch_host_event(comp, &press);
+
+    comp->legacy_wine_popups = 0;
+    assert(!legacy_wine_popup(client, &menu, 137, 178).parent_id);
+    comp->legacy_wine_popups = 1;
+    set_string(client, 8, 2, "Dialog");
+    assert(!legacy_wine_popup(client, &menu, 137, 178).parent_id);
+    set_string(client, 8, 2, "");
+    set_string(client, 8, 3, "different.exe");
+    assert(!legacy_wine_popup(client, &menu, 137, 178).parent_id);
+    set_string(client, 8, 3, "winemine.exe");
+    client->popup_press.time_ms -= 751;
+    assert(!legacy_wine_popup(client, &menu, 137, 178).parent_id);
+    dispatch_host_event(comp, &press);
+    attach_and_commit(client, 7);
+    assert(display->popup.x == 6 && display->popup.y == 40 && !client->popup_press.surface_id);
+
+    WlSurface popup = {.obj_id = 10, .is_xdg = 1, .xdg_surface_id = 11,
+        .vp_source = {0, 0, 137 * 256, 178 * 256}};
+    obj_add(client, 9, OBJ_XDG_SURFACE, 2, NULL)->aux_id = 2;
+    obj_add(client, 10, OBJ_SURFACE, 4, &popup);
+    obj_add(client, 11, OBJ_XDG_SURFACE, 2, NULL)->aux_id = 10;
+    obj_add(client, 12, OBJ_XDG_WM_BASE, 2, NULL);
+    const uint32_t create_pos[] = {13};
+    const uint32_t size[] = {137, 178};
+    const uint32_t rect[] = {4, 30, 20, 15};
+    const uint32_t anchor[] = {6}; // bottom-left
+    const uint32_t gravity[] = {8}; // bottom-right
+    const uint32_t offset[] = {1, 2};
+    const uint32_t create_popup[] = {14, 9, 13};
+    handle_request(client, 12, 1, (const uint8_t *)create_pos, sizeof(create_pos));
+    handle_request(client, 13, 1, (const uint8_t *)size, sizeof(size));
+    handle_request(client, 13, 2, (const uint8_t *)rect, sizeof(rect));
+    handle_request(client, 13, 3, (const uint8_t *)anchor, sizeof(anchor));
+    handle_request(client, 13, 4, (const uint8_t *)gravity, sizeof(gravity));
+    handle_request(client, 13, 6, (const uint8_t *)offset, sizeof(offset));
+    handle_request(client, 11, 2, (const uint8_t *)create_popup, sizeof(create_popup));
+    handle_request(client, 13, 0, (const uint8_t *)create_pos, 0);
+    client->out_len = 0;
+    handle_request(client, 10, 6, (const uint8_t *)create_pos, 0);
+    const uint32_t configure[] = {14, 24u << 16, 5, 47, 137, 178};
+    assert(client->out_len == sizeof(configure) + 12);
+    assert(!memcmp(client->out_buf, configure, sizeof(configure)));
+    attach_and_commit(client, 10);
+    assert(display->popup.x == 5 && display->popup.y == 47);
 }
 
 int main(void) {
@@ -76,13 +148,14 @@ int main(void) {
     attach_and_commit(client, 6);
     assert(display.creates == 1 && display.presents == 1 && display.resizes == 0);
 
+    check_popups(client, &display);
     const int32_t new_destination[] = {144, 200};
     handle_request(client, 4, 2, (const uint8_t *)new_destination, sizeof(new_destination));
     attach_and_commit(client, 2);
-    assert(display.creates == 1 && display.presents == 2 && display.resizes == 1);
+    assert(display.creates == 3 && display.presents == 4 && display.resizes == 1);
 
     free(storage);
     free(client);
-    puts("Wayland Wine window title, viewport, resize and cursor verified");
+    puts("Wayland Wine window title, viewport, resize, cursor and popups verified");
     return 0;
 }

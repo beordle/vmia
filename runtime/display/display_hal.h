@@ -60,8 +60,14 @@ typedef struct {
 } HostDisplayCallbacks;
 
 typedef struct {
+    uint32_t parent_id;
+    int32_t x, y;
+} HostPopupPlacement;
+
+typedef struct {
     void *ctx;
-    int (*win_create)(void *ctx, uint32_t win_id, int32_t width, int32_t height, const char *title, int borderless);
+    int (*win_create)(void *ctx, uint32_t win_id, int32_t width, int32_t height,
+                      const char *title, int borderless, HostPopupPlacement popup);
     void (*win_destroy)(void *ctx, uint32_t win_id);
     void (*win_set_title)(void *ctx, uint32_t win_id, const char *title);
     void (*win_set_content_size)(void *ctx, uint32_t win_id, int32_t width, int32_t height);
