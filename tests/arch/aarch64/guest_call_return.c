@@ -8,7 +8,8 @@
 // go back to their call (a callee that returns elsewhere, through another register, or a longjmp
 // that drops a deep chain of frames); recursion deeper than any return stack; the engine dropping
 // every translation in the middle of a call chain, its code overwritten with UDF so that a stale
-// host return address would fault; BLR, BR and RET through ordinary, borrowed (x16, x17) and
+// host return address would fault, which the return stack must not hold then; returns that the
+// return stack alone takes, with nothing in the table; BLR, BR and RET through ordinary, borrowed (x16, x17) and
 // virtual (x18, x26) registers to hundreds of targets; and, once warm, that none of it calls the
 // engine. The guest's x15..x17, NZCV, sp and x30 are as the program left them (x30: guest_exit,
 // where its last return went).
@@ -272,7 +273,10 @@ static void unexpected(const char *what) {
 static AArch64ShadowPage *page_for(uint64_t pc) {
     uint64_t region = pc & ~(uint64_t)(FN_CODE_SIZE - 1);
     for (size_t i = 0; i < page_count; ++i)
-        if (pages[i].guest_page == region) return &pages[i];
+        if (pages[i].guest_page == region) {
+            atomic_store_explicit(&table[(region >> FN_CODE_SHIFT) & (FN_TABLE_SIZE - 1)], &pages[i], memory_order_release);
+            return &pages[i];
+        }
     if (page_count == MAX_PAGES) unexpected("number of pages");
     AArch64TranslateRequest request = {.source = (const uint32_t *)(uintptr_t)region, .guest_page = region,
                                        .bank_base = (uintptr_t)bank, .shadow_base = (uintptr_t)bank + bank_used,
@@ -310,10 +314,16 @@ static uintptr_t shadow_pc(uint64_t pc) {
     return page->shadow_base + aarch64_offset_bytes(&page->offsets, (pc & (FN_CODE_SIZE - 1)) / 4);
 }
 
-// Drops every translation, as the engine does when the guest writes its code: unpublished, freed,
-// and its code overwritten with UDF, so that a jump to it faults.
-static void drop_all(void) {
+static void unpublish_all(void) {
     for (size_t i = 0; i < FN_TABLE_SIZE; ++i) atomic_store_explicit(&table[i], NULL, memory_order_relaxed);
+}
+
+// Drops every translation, as the engine does when the guest writes its code: unpublished, freed,
+// its code overwritten with UDF, so that a jump to it faults, and the return stack emptied
+// (engine/shadow/aarch64.c, drop_return_stacks).
+static void drop_all(void) {
+    unpublish_all();
+    aarch64_return_stack_clear(&state);
     for (size_t i = 0; i < page_count; ++i) {
         memset((void *)pages[i].shadow_base, 0, pages[i].shadow_bytes);
         __builtin___clear_cache((char *)pages[i].shadow_base, (char *)pages[i].shadow_base + pages[i].shadow_bytes);
@@ -450,6 +460,21 @@ static void run_mode(void) {
     CHECK_EQ(run(guest_lr_bl, 0, KEEP_ALL), (uintptr_t)guest_lr_bl_site);
     CHECK_EQ(run(guest_lr_blr, 0, KEEP_ALL), (uintptr_t)guest_lr_blr_site);
 
+    // Returns through the return stack alone: with the table emptied (the translations, and the
+    // chained calls between them, stay), only the return to guest_exit, which no call pushed, looks
+    // its target up. 1000 calls deep the ring has long wrapped, but each entry it still holds is
+    // the return address of a call of the same parity, the same one.
+    if (mode != MODE_MUTABLE) {
+        static const uint64_t depths[] = {60, 1000};
+        for (size_t i = 0; i < 2; ++i) {
+            CHECK_EQ(run(guest_sum, depths[i], KEEP_ALL), depths[i] * (depths[i] + 1) / 2);
+            unpublish_all();
+            engine_calls = 0;
+            CHECK_EQ(run(guest_sum, depths[i], KEEP_ALL), depths[i] * (depths[i] + 1) / 2);
+            CHECK_EQ(engine_calls, 1);
+        }
+    }
+
     // Every translation dropped in the middle of a call chain, shallow and deeper than any return
     // stack: the returns go on in the new translations.
     unsigned before = drops;
@@ -467,6 +492,7 @@ int main(void) {
     __builtin___clear_cache((char *)bank, (char *)bank + FN_BANK_HEADER_SIZE);
     state.dispatch_sp = dispatch_stack + sizeof(dispatch_stack);
     state.table_base = (uintptr_t)table;
+    aarch64_return_stack_clear(&state);
 
     for (mode = 0; mode < MODE_COUNT; ++mode) {
         // Each mode translates afresh, after the last one's code.

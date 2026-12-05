@@ -480,6 +480,97 @@ static void emit_lookup(EmitCtx *c, TargetSrc target, uint32_t final) {
     emit_branch_to_bank(c, FN_BANK_HIT);
 }
 
+// ---- The return stack ---------------------------------------------------------------------------
+//
+// (shadow_abi.h, FN_RET_STACK.) A call's stub, x30 the host's return address from its `bl`, pushes
+// the pair and sets x30 to the guest's return address:
+//
+//      ldr  x26, [x28, #FN_RET_TOP]
+//      add  x26, x26, #16
+//      and  x26, x26, #FN_RET_MASK          // a ring: the oldest entry goes
+//      str  x26, [x28, #FN_RET_TOP]
+//      add  x26, x28, x26
+//      str  x30, [x26, #FN_RET_STACK + 8]
+//      mov  x30, <guest return address>
+//      str  x30, [x26, #FN_RET_STACK]
+//
+// A RET xN's stub, before its lookup, returns through the newest entry when it is for xN, which it
+// pops; otherwise it marks it dead, so that every older entry is out of reach too (no return pops a
+// dead entry), and looks xN up:
+//
+//      ldr  x26, [x28, #FN_RET_TOP]
+//      add  x26, x28, x26
+//      ldr  x26, [x26, #FN_RET_STACK]
+//      eor  x26, x26, xN
+//      orr  x26, x26, xN, lsl #63           // an odd xN, like a dead entry, matches nothing
+//      cbnz x26, miss
+//      ldr  x26, [x28, #FN_RET_TOP]
+//      sub  x26, x26, #16
+//      and  x26, x26, #FN_RET_MASK
+//      str  x26, [x28, #FN_RET_TOP]
+//      add  x26, x26, #16
+//      and  x26, x26, #FN_RET_MASK
+//      add  x26, x28, x26
+//      ldr  x26, [x26, #FN_RET_STACK + 8]
+//      ret  x26
+//  miss:
+//      ldr  x26, [x28, #FN_RET_TOP]
+//      add  x26, x28, x26
+//      add  x26, x26, #FN_RET_STACK
+//      add  x26, x26, #1
+//      stur x26, [x26, #-1]                 // odd: dead
+//      <the lookup of xN>
+//
+// Every entry is a guest address and the host address of its translation, which stays right until
+// the engine drops that translation, and with it every thread's entries (drop_return_stacks in
+// engine/shadow/aarch64.c); so whatever the guest does with its stack and x30 a return either
+// finds its own translation or looks it up. A RET through a virtual register (x18, x26..x28) or
+// xzr only looks up.
+
+static uint32_t ret_ring_and(void) {
+    return 0x92000000u | logical_imm64(4, __builtin_ctz(FN_RET_SLOTS)) | 26u << 5 | 26u; // and x26, x26, #FN_RET_MASK
+}
+
+static uint32_t x26_from_x26(uint32_t op, unsigned offset) {
+    return op | (offset / 8) << 10 | 26u << 5 | 26u;
+}
+
+static void emit_ret_push(EmitCtx *c, uint64_t guest_return) {
+    emit(c, ldr_x28(26, FN_RET_TOP));
+    emit(c, 0x91000000u | 16u << 10 | 26u << 5 | 26u); // add x26, x26, #16
+    emit(c, ret_ring_and());
+    emit(c, str_x28(26, FN_RET_TOP));
+    emit(c, 0x8b000000u | 26u << 16 | 28u << 5 | 26u); // add x26, x28, x26
+    emit(c, (x26_from_x26(0xf9000000u, FN_RET_STACK + 8) & ~31u) | 30u); // str x30, [x26, #STACK + 8]
+    emit_mov_imm64(c, 30, guest_return);
+    emit(c, (x26_from_x26(0xf9000000u, FN_RET_STACK) & ~31u) | 30u); // str x30, [x26, #STACK]
+}
+
+static void emit_ret_pop(EmitCtx *c, unsigned reg) {
+    emit(c, ldr_x28(26, FN_RET_TOP));
+    emit(c, 0x8b000000u | 26u << 16 | 28u << 5 | 26u);                 // add x26, x28, x26
+    emit(c, x26_from_x26(0xf9400000u, FN_RET_STACK));                 // ldr x26, [x26, #STACK]
+    emit(c, 0xca000000u | reg << 16 | 26u << 5 | 26u);                 // eor x26, x26, xN
+    emit(c, 0xaa000000u | reg << 16 | 63u << 10 | 26u << 5 | 26u);     // orr x26, x26, xN, lsl #63
+    size_t check = c->len;
+    emit(c, FN_NOP);
+    emit(c, ldr_x28(26, FN_RET_TOP));
+    emit(c, 0xd1000000u | 16u << 10 | 26u << 5 | 26u);                 // sub x26, x26, #16
+    emit(c, ret_ring_and());
+    emit(c, str_x28(26, FN_RET_TOP));
+    emit(c, 0x91000000u | 16u << 10 | 26u << 5 | 26u);                 // add x26, x26, #16
+    emit(c, ret_ring_and());
+    emit(c, 0x8b000000u | 26u << 16 | 28u << 5 | 26u);                 // add x26, x28, x26
+    emit(c, x26_from_x26(0xf9400000u, FN_RET_STACK + 8));             // ldr x26, [x26, #STACK + 8]
+    emit(c, FN_RET_X26);
+    patch(c, check, 0xb5000000u | ((uint32_t)(c->len - check) & 0x7ffffu) << 5 | 26u); // cbnz x26, miss
+    emit(c, ldr_x28(26, FN_RET_TOP));
+    emit(c, 0x8b000000u | 26u << 16 | 28u << 5 | 26u);                 // add x26, x28, x26
+    emit(c, 0x91000000u | FN_RET_STACK << 10 | 26u << 5 | 26u);        // add x26, x26, #STACK
+    emit(c, 0x91000400u | 26u << 5 | 26u);                             // add x26, x26, #1
+    emit(c, 0xf81ff000u | 26u << 5 | 26u);                             // stur x26, [x26, #-1]
+}
+
 static void add_site(EmitCtx *c, int kind, uint64_t pc, TargetSrc target, uint64_t target_pc) {
     c->sites[c->site_count++] = (SiteStub){
         .hot_idx = (uint32_t)c->len, .guest_word = c->current_guest_word, .kind = (uint8_t)kind,
@@ -495,7 +586,8 @@ static void emit_site_stubs(EmitCtx *c) {
         c->stub_pcs[c->stub_pc_count++] = (AArch64LowStubPC){.start_off = (uint32_t)(at * 4), .guest_word = site.guest_word};
         int call = site.kind == SITE_BL || site.kind == SITE_BLR;
         patch(c, site.hot_idx, (call ? 0x94000000u : 0x14000000u) | (((uint32_t)(at - site.hot_idx)) & 0x03ffffffu));
-        if (call) emit_mov_imm64(c, 30, site.pc + 4);
+        if (call) emit_ret_push(c, site.pc + 4);
+        else if (site.kind == SITE_RET && site.target.slot < 0 && site.target.reg != 31) emit_ret_pop(c, site.target.reg);
         if (site.kind == SITE_BL) {
             // As a B: a direct branch within the page (of a page the guest cannot write), or out.
             if (site.target_pc - c->guest_page < FN_CODE_SIZE && c->immutable) {

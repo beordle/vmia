@@ -20,11 +20,15 @@
 // Calls and returns (shadow_emit.c, "Indirect branches, calls and returns"). The host's return
 // address predictor is used as the guest's would be: a guest BL or BLR is a host `bl` to a stub of
 // its own, so that the host's x30 and the return address stack hold the host address after the
-// `bl`, which is where the translation of the guest's next instruction starts. The stub sets x30
-// to the guest's return address, which is all the guest ever sees in it, and branches to the
+// `bl`, which is where the translation of the guest's next instruction starts. The stub pushes the
+// pair (guest return address, that host address) on the thread's return stack (FN_RET_STACK), sets
+// x30 to the guest's return address, which is all the guest ever sees in it, and branches to the
 // target. A guest RET is a host `ret`, to the translation of the guest's return address, which the
-// predictor has. x30 is the guest's x30 at the start of every guest instruction's translation;
-// the host's return address lives in it only between the `bl` and the stub's first instructions.
+// predictor has: taken from the return stack when its newest entry is for that address, looked up
+// otherwise. x30 is the guest's x30 at the start of every guest instruction's translation; the
+// host's return address lives in it only between the `bl` and the stub's first instructions.
+// No host shadow stack (Arm GCS) may be enabled for the thread: its `ret`s do not return to its
+// `bl`s.
 //
 // Indirect branches. Each BR, BLR and RET looks its target up in code of its own (a stub after
 // the page's code), which ends in its own `br`, `ret` (RET) or `br` after the BLR's `bl`, so each
@@ -53,11 +57,11 @@
 // Keep the fast lookup's alias distance at 64 MiB as translation regions shrink.
 #define FN_TABLE_BITS (26 - FN_CODE_SHIFT)
 #define FN_TABLE_SIZE (1 << FN_TABLE_BITS)
-// The most code one region's translation takes, its stubs included: 48 words per guest
-// instruction (an LSE emulation takes at most 24 in line, a BLR's stub about 40). The bank keeps
-// this much free for each translation, and every branch within one, down to the ±1 MiB of CBZ,
-// CBNZ and B.cond, reaches.
-#define FN_MAX_TRANSLATION_WORDS (FN_CODE_WORDS * 48)
+// The most code one region's translation takes, its stubs included: 64 words per guest
+// instruction (an LSE emulation takes at most 24 in line, a RET's stub 47). The bank keeps this
+// much free for each translation, and every branch within one, down to the ±1 MiB of CBZ, CBNZ
+// and B.cond, reaches.
+#define FN_MAX_TRANSLATION_WORDS (FN_CODE_WORDS * 64)
 
 // Offsets inside AArch64ThreadState (pointed to by host x28).
 #define FN_VIRT_X18 0
@@ -85,6 +89,15 @@
 #define FN_SAVED_V 400
 // The target of a BLR x30 between its `bl` and its stub, which the `bl` overwrites x30 for.
 #define FN_BRANCH_TARGET 912
+// The thread's return stack (shadow_emit.c, "The return stack"): FN_RET_SLOTS entries of 16 bytes
+// from FN_RET_STACK, a ring, each the guest's return address of a call and the host address that
+// translates it; FN_RET_TOP is the byte offset of the newest entry from FN_RET_STACK, a multiple of
+// 16 below FN_RET_MASK + 16. An entry whose guest address is odd (FN_RET_DEAD) matches no return.
+#define FN_RET_TOP 920
+#define FN_RET_STACK 928
+#define FN_RET_SLOTS 64
+#define FN_RET_MASK (16 * FN_RET_SLOTS - 16)
+#define FN_RET_DEAD 1
 
 // Offsets inside AArch64ShadowPage. The compact offset map is the page's first member, so that the
 // inline lookup reads it at the page's own address (FN_PAGE_COMPACT_OFFSETS points at it then).
