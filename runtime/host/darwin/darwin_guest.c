@@ -50,6 +50,7 @@
 
 enum {
     LINUX_O_NONBLOCK = KOPEN_NONBLOCK, LINUX_O_CLOEXEC = KOPEN_CLOEXEC,
+    LINUX_MAP_DENYWRITE = 0x0800, LINUX_MAP_EXECUTABLE = 0x1000,
     LINUX_MAP_NORESERVE = 0x4000, LINUX_MAP_STACK = 0x20000,
 };
 
@@ -901,7 +902,9 @@ static int64_t map_guest(const uint64_t args[6]) {
     int is_fixed = (raw_flags & 0x10u) != 0;
     int is_fixed_noreplace = (raw_flags & 0x100000u) != 0;
     int is_anon = (raw_flags & 0x20u) != 0;
-    uint64_t known = 3u | 0x10u | 0x20u | 0x100u | 0x2000u | LINUX_MAP_NORESERVE | 0x8000u |
+    // Linux ignores these legacy flags. glibc still uses MAP_DENYWRITE while loading DSOs.
+    uint64_t known = 3u | 0x10u | 0x20u | 0x100u | LINUX_MAP_DENYWRITE | LINUX_MAP_EXECUTABLE |
+                     0x2000u | LINUX_MAP_NORESERVE | 0x8000u |
                      LINUX_MAP_STACK | 0x100000u;
     if (raw_flags & ~known) return -LINUX_EINVAL;
     if ((is_fixed || is_fixed_noreplace) && ((args[0] & mask) || !args[0])) return -LINUX_EINVAL;

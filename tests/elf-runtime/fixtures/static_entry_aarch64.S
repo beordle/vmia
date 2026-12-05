@@ -66,6 +66,22 @@ _start:
     cmn x0, #38
     b.ne bad_syscall
 
+    // glibc reserves an ELF mapping with MAP_DENYWRITE, even for anonymous PROT_NONE.
+    // Both legacy ELF mapping flags are ignored by Linux.
+    mov x0, #0
+    mov x1, #16384
+    mov x2, #0
+    mov x3, #0x1822  // MAP_EXECUTABLE | MAP_DENYWRITE | MAP_ANONYMOUS | MAP_PRIVATE
+    mov x4, #-1
+    mov x5, #0
+    mov x8, #222  // mmap
+    svc #0
+    tbnz x0, #63, bad_syscall
+    mov x1, #16384
+    mov x8, #215  // munmap
+    svc #0
+    cbnz x0, bad_syscall
+
     mov x0, #1
     adr x1, message
     mov x2, #message_size
