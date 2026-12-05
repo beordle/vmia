@@ -94,6 +94,18 @@ static int read_line(HANDLE pipe, char *line, size_t capacity) {
 
 static void serve(Channel *channel, const char *line) {
     HANDLE pipe = channel->pipe;
+    bool attach = !strcmp(line, "camera-attach");
+    if (attach || !strcmp(line, "camera-detach")) {
+        int error = channel->host->camera(attach);
+        char message[80];
+        if (error) {
+            snprintf(message, sizeof(message), "cannot change virtual camera (errno %d)", -error);
+            if (!send_frame(pipe, CONTROL_FAILED, message, strlen(message))) FlushFileBuffers(pipe);
+        } else if (!send_frame(pipe, CONTROL_DONE, NULL, 0)) {
+            FlushFileBuffers(pipe);
+        }
+        return;
+    }
     int then_exit = !strcmp(line, "snapshot-exit");
     if (!then_exit && strcmp(line, "snapshot")) {
         char message[LINE_BYTES + 64];
@@ -155,21 +167,27 @@ static HANDLE connect_pipe(const wchar_t *path) {
 int windows_control_command(const wchar_t *name, const wchar_t *command, const wchar_t *file) {
     wchar_t path[256], partial[MAX_PATH + 16];
     if (!pipe_path(name, path, sizeof(path) / sizeof(*path))) return client_failed("invalid pipe name", ERROR_INVALID_NAME);
-    if (wcscmp(command, L"snapshot") && wcscmp(command, L"snapshot-exit"))
-        return client_failed("the commands are snapshot and snapshot-exit", ERROR_INVALID_PARAMETER);
-    int length = _snwprintf(partial, sizeof(partial) / sizeof(*partial), L"%ls.partial", file);
-    if (length < 0 || (size_t)length >= sizeof(partial) / sizeof(*partial))
-        return client_failed("the snapshot's path is too long", ERROR_BUFFER_OVERFLOW);
+    const char *line;
+    if (file && !wcscmp(command, L"snapshot")) line = "snapshot\n";
+    else if (file && !wcscmp(command, L"snapshot-exit")) line = "snapshot-exit\n";
+    else if (!file && !wcscmp(command, L"camera-attach")) line = "camera-attach\n";
+    else if (!file && !wcscmp(command, L"camera-detach")) line = "camera-detach\n";
+    else return client_failed("expected snapshot FILE, snapshot-exit FILE, camera-attach or camera-detach",
+                              ERROR_INVALID_PARAMETER);
+    if (file) {
+        int length = _snwprintf(partial, sizeof(partial) / sizeof(*partial), L"%ls.partial", file);
+        if (length < 0 || (size_t)length >= sizeof(partial) / sizeof(*partial))
+            return client_failed("the snapshot's path is too long", ERROR_BUFFER_OVERFLOW);
+    }
     HANDLE pipe = connect_pipe(path);
     if (pipe == INVALID_HANDLE_VALUE) return client_failed("cannot reach the worker", GetLastError());
-    const char *line = wcscmp(command, L"snapshot") ? "snapshot-exit\n" : "snapshot\n";
     if (write_all(pipe, line, strlen(line))) {
         DWORD error = GetLastError();
         CloseHandle(pipe);
         return client_failed("cannot send the command", error);
     }
-    HANDLE out = CreateFileW(partial, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (out == INVALID_HANDLE_VALUE) {
+    HANDLE out = file ? CreateFileW(partial, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL) : NULL;
+    if (file && out == INVALID_HANDLE_VALUE) {
         DWORD error = GetLastError();
         CloseHandle(pipe);
         return client_failed("cannot create the snapshot", error);
@@ -184,7 +202,12 @@ int windows_control_command(const wchar_t *name, const wchar_t *command, const w
         }
         uint32_t size = (uint32_t)header[1] | (uint32_t)header[2] << 8 | (uint32_t)header[3] << 16 |
                         (uint32_t)header[4] << 24;
-        unsigned char *grown = realloc(buffer, size ? size + 1 : 1);
+        if ((!file && (header[0] == CONTROL_DATA || size > LINE_BYTES)) ||
+            (header[0] == CONTROL_DONE && size)) {
+            client_failed("the worker's reply is damaged", ERROR_INVALID_DATA);
+            break;
+        }
+        unsigned char *grown = realloc(buffer, (size_t)size + 1);
         if (!grown || read_all(pipe, grown, size)) {
             buffer = grown ? grown : buffer;
             client_failed("the worker's reply is cut short", grown ? GetLastError() : ERROR_NOT_ENOUGH_MEMORY);
@@ -200,10 +223,10 @@ int windows_control_command(const wchar_t *name, const wchar_t *command, const w
         }
         if (header[0] == CONTROL_FAILED) {
             buffer[size] = 0;
-            fprintf(stderr, "elfrun: no snapshot: %s\n", buffer);
+            fprintf(stderr, file ? "elfrun: no snapshot: %s\n" : "elfrun control: %s\n", buffer);
             status = 1;
         } else if (header[0] == CONTROL_DONE) {
-            status = FlushFileBuffers(out) ? 0 : client_failed("cannot write the snapshot", GetLastError());
+            status = !file || FlushFileBuffers(out) ? 0 : client_failed("cannot write the snapshot", GetLastError());
         } else {
             client_failed("the worker's reply is damaged", ERROR_INVALID_DATA);
         }
@@ -211,6 +234,7 @@ int windows_control_command(const wchar_t *name, const wchar_t *command, const w
     }
     free(buffer);
     CloseHandle(pipe);
+    if (!file) return status;
     CloseHandle(out);
     if (!status && !MoveFileExW(partial, file, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         status = client_failed("cannot rename the snapshot", GetLastError());

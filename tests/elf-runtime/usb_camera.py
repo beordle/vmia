@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Exercise camera hotplug on Darwin or real guest process restoration on Linux x86-64."""
+"""Exercise camera hotplug on Darwin, Windows, or with guest snapshot/restore on Linux."""
 
 import argparse
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
+import uuid
 
 
 def await_output(process, log, marker, timeout=30):
@@ -118,22 +120,89 @@ def linux(worker, rootfs, out):
         finish(source)
 
 
+def await_duplex(process, log, marker, previous=(0, 0)):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        output = log.read_text()
+        after = output.partition(marker)[2]
+        for match in re.finditer(r"audio: duplex played=(\d+) captured=(\d+) peak=(\d+)", after):
+            played, captured, peak = map(int, match.groups())
+            if played > previous[0] and captured > previous[1] and peak > 0:
+                return played, captured
+        if process.poll() is not None:
+            break
+        time.sleep(0.05)
+    raise RuntimeError(f"no live duplex audio after {marker!r}\n{log.read_text()}")
+
+
+def windows(worker, rootfs, out, wine, audio):
+    def host_path(path):
+        return "Z:" + str(path).replace("/", "\\") if wine else str(path)
+
+    command = [*wine, host_path(worker)]
+    control = f"vmia-camera-{uuid.uuid4().hex}"
+    probe = host_path(rootfs / "probe")
+    log = out / "guest.log"
+    audio_options = ["--audio", "--stats"] if audio else []
+    guest = start([*command, "run", "--cpu=x86-64-v2", "--control", control, *audio_options, probe], log)
+    try:
+        def change(action):
+            subprocess.run([*command, "control", control, f"camera-{action}"], check=True, timeout=30)
+
+        await_output(guest, log, "camera: ready absent", timeout=60)
+        if audio:
+            before = await_duplex(guest, log, "camera: ready absent")
+        first_cycle(guest, log, change)
+        if audio:
+            detached = await_duplex(guest, log, "camera: unplugged, old fd invalid", before)
+        await_output(guest, log, "camera: guest continues without video0")
+        change("attach")
+        await_output(guest, log, "camera: replug produces frames, old fd stays invalid")
+        if audio:
+            await_duplex(guest, log, "camera: replug produces frames, old fd stays invalid", detached)
+        assert guest.wait(15) == 0, log.read_text()
+        if audio:
+            counters = re.search(r"elfrun audio: played_bytes=(\d+) captured_bytes=(\d+)", log.read_text())
+            assert counters and all(int(count) > 48000 for count in counters.groups()), log.read_text()
+        print(log.read_text(), end="")
+    finally:
+        finish(guest)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend", choices=("darwin", "linux"))
+    parser.add_argument("backend", choices=("darwin", "linux", "windows"))
     parser.add_argument("worker", type=Path)
     parser.add_argument("rootfs", type=Path, help="directory containing the guest fixture as /probe")
     parser.add_argument("--out", type=Path, help="keep the run's logs and snapshot here")
+    parser.add_argument("--wine", type=Path, help="run the Windows worker through this Wine executable")
+    parser.add_argument("--bottle", help="CrossOver bottle passed to --wine")
+    parser.add_argument("--audio", action="store_true", help="test simultaneous PCM using the combined Windows fixture")
     args = parser.parse_args()
     worker, rootfs = args.worker.resolve(), args.rootfs.resolve()
-    test = linux if args.backend == "linux" else darwin
+    if args.bottle and not args.wine:
+        parser.error("--bottle requires --wine")
+    if args.audio and args.backend != "windows":
+        parser.error("--audio requires the Windows backend")
+    wine = [str(args.wine)] if args.wine else []
+    if args.bottle:
+        wine += ["--bottle", args.bottle]
+
+    def test(out):
+        if args.backend == "windows":
+            windows(worker, rootfs, out, wine, args.audio)
+        elif args.backend == "linux":
+            linux(worker, rootfs, out)
+        else:
+            darwin(worker, rootfs, out)
+
     if args.out:
         args.out.mkdir(parents=True, exist_ok=False)
-        test(worker, rootfs, args.out.resolve())
+        test(args.out.resolve())
     else:
         # Darwin AF_UNIX controls have a short path limit.
-        with tempfile.TemporaryDirectory(prefix="vcam-", dir="/tmp") as directory:
-            test(worker, rootfs, Path(directory))
+        with tempfile.TemporaryDirectory(prefix="vcam-", dir="/tmp" if args.backend == "darwin" else None) as directory:
+            test(Path(directory))
 
 
 if __name__ == "__main__":

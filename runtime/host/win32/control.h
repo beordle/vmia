@@ -4,11 +4,13 @@
 // A Windows worker's control channel (refactor/11-snapshot.md): what the Linux worker's
 // ELFRUN_CONTROL FIFO is, over a named pipe \\.\pipe\NAME. The launcher makes the pipe
 // (`elfrun run --control NAME`) and hands its server end to the worker, which answers one client
-// at a time on a thread of its own. A client (`elfrun control NAME COMMAND FILE`) connects, writes
+// at a time on a thread of its own. A client (`elfrun control NAME COMMAND [FILE]`) connects, writes
 // one command line, and reads the reply until the worker ends it. The commands:
 //
 //   snapshot        the reply is the snapshot of the running process, which then goes on
 //   snapshot-exit   the same, and the process then ends with status 0
+//   camera-attach   attach the instance's virtual camera
+//   camera-detach   detach the instance's virtual camera
 //
 // The worker never opens a host path, which a sandboxed worker cannot: the snapshot comes back
 // through the pipe, and the client writes it to FILE.partial and renames that FILE once it is
@@ -21,6 +23,7 @@
 #include <windows.h>
 
 #include <stddef.h>
+#include <stdbool.h>
 
 // What the worker does for the channel.
 typedef struct {
@@ -32,6 +35,7 @@ typedef struct {
     // Lets the process go on; with `end` (a snapshot-exit whose snapshot the client has), ends it
     // instead, with status 0.
     void (*resume)(int end);
+    int (*camera)(bool present);
 } WindowsControlHost;
 
 // In the launcher: the server end of a new pipe \\.\pipe\`name`, inheritable, which only this
@@ -42,9 +46,8 @@ HANDLE windows_control_create(const wchar_t *name, DWORD *error);
 // the pipe. 0, or -1 when the thread cannot start.
 int windows_control_start(HANDLE pipe, const WindowsControlHost *host);
 
-// `elfrun control NAME COMMAND FILE`: sends `command` to the worker on \\.\pipe\`name` and writes
-// the snapshot it sends back to `file`. Returns the status the client exits with: 0, 1 when the
-// worker took no snapshot (it said why on the client's stderr), or 125 when the channel failed.
+// Sends a command to the worker, and writes the reply to `file` for snapshot commands.
+// Returns 0, 1 if the worker rejects the command, or 125 if the channel fails.
 int windows_control_command(const wchar_t *name, const wchar_t *command, const wchar_t *file);
 
 #endif
