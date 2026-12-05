@@ -99,11 +99,11 @@ def blocked_workers(supervisor):
 
 
 def restore_command(vmia, snap, mode):
-    flags = {'eager': ['--eager'], 's3': ['--pager=userfaultfd']}
+    flags = {'eager': ['--eager'], 's3': ['--pager=userfaultfd'], 'portable': ['--pager=portable']}
     return [vmia, 'restore', '--session', *flags.get(mode, []), snap]
 
 
-def check_restore(vmia, snap, env, old, mode, timeout=15):
+def check_restore(vmia, snap, env, old, mode, timeout=15, cold=()):
     with live_session(restore_command(vmia, snap, mode), env) as process:
         def waiting_guests():
             if process.poll() is not None:
@@ -117,6 +117,19 @@ def check_restore(vmia, snap, env, old, mode, timeout=15):
                 raise AssertionError((process.stderr.read(), worker_status(process.pid))) from None
             raise
         assert len(tasks) == 4 and not tasks & old, (old, tasks)
+        if cold:
+            root, = child_pids(process.pid)
+            child, = child_pids(root)
+            mappings = Path(f'/proc/{child}/maps').read_text().splitlines()
+            for address in cold:
+                for mapping in mappings:
+                    extent, permissions, *_ = mapping.split()
+                    start, end = (int(value, 16) for value in extent.split('-'))
+                    if start <= address < end:
+                        assert permissions == '---p' and snap.name in mapping, mapping
+                        break
+                else:
+                    raise AssertionError(f'missing cold snapshot mapping for {address:#x}')
         stdout, stderr = process.communicate(b'X', timeout=timeout)
         assert process.returncode == 0 and stdout == RESULT and not stderr, (process.returncode, stdout, stderr)
 
@@ -129,7 +142,7 @@ def checkpoint(vmia, snap, env, mode, failure=None, *, heap_args=()):
             ready.register(process.stdout, selectors.EVENT_READ)
             assert ready.select(30), 'source did not publish the fixture identities'
         intro = process.stdout.readline() + process.stdout.readline()
-        if heap_args:
+        if heap_args or mode == 'pager':
             intro += process.stdout.readline()
         match = IDENTITIES.search(intro)
         assert match, intro
@@ -179,10 +192,17 @@ def check(template, fixture, directory, mpx=False):
     for mode in ('lazy', 'eager'):
         check_restore(vmia, snapshot, env, source.threads, mode)
 
+    portable = directory / 'portable'
+    portable_workers = checkpoint(vmia, portable, env, 'pager')
+    cold = re.search(rb'session cold pages ([0-9a-f]+) ([0-9a-f]+)\n', portable_workers.output)
+    assert cold, portable_workers.output
+    check_restore(vmia, portable, env, portable_workers.threads, 'portable',
+                  cold=tuple(int(value, 16) for value in cold.groups()))
+
     timed = directory / 'timed'
     timed_workers = checkpoint(vmia, timed, env, 'timeout')
     time.sleep(3.1)  # let the original absolute futex deadline pass with no live worker
-    for mode in ('lazy', 'eager'):
+    for mode in ('lazy', 'eager', 'portable'):
         check_restore(vmia, timed, env, timed_workers.threads, mode, timeout=2)
 
     existing = directory / 'occupied'
@@ -225,12 +245,12 @@ def check(template, fixture, directory, mpx=False):
     assert misaligned.exists()
     struct.pack_into('<Q', data, offset, 0)  # second worker fails preparation after the group is spawned
     damaged.write_bytes(data)
-    for mode in ('lazy', 'eager'):
+    for mode in ('lazy', 'eager', 'portable'):
         for invalid in (damaged, misaligned):
             output, errors = run(restore_command(vmia, invalid, mode), dict(env, ELFRUN_TRACE='all'), code=125)
             assert not output and b'[trace:' not in errors and b'restore guest' in errors and b'before guest entry' in errors, (
                 output, errors)
-    print('Linux session checkpoint: lazy and eager waits, deadline, shared data, save rollback, and zero guest entry on restore failure')
+    print('Linux session checkpoint: mmap, eager and portable waits; portable cold-page race and MAP_FIXED; save rollback and zero guest entry on restore failure')
 
 
 def first_response(vmia, path, env, mode, snapshot, source, heaps, request, stats=None):

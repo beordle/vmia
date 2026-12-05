@@ -3,6 +3,7 @@
 #include "../core/mm.h"
 
 #include <errno.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -47,6 +48,7 @@ void linux_memory_reset(LinuxMemory *memory) {
              MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0) == MAP_FAILED)
         abort();
     mm_clear_regions(&memory->guest);
+    guest_pager_destroy(&memory->pager);
     linux_memory_init(memory, memory->base, memory->guest.page_size);
 }
 
@@ -125,7 +127,25 @@ int64_t linux_memory_map(LinuxMemory *memory, const uint64_t args[6], int host_f
         return -errno;
     }
     mm_replace_region(&memory->guest, region);
+    guest_pager_forget(&memory->pager, addr, size);
     return (int64_t)addr;
+}
+
+static int publish_snapshot(uint64_t start, size_t length, unsigned permissions) {
+    return mprotect((void *)(uintptr_t)start, length, mm_linux_prot_from_perms(permissions)) ? -errno : 0;
+}
+
+static int prepare_snapshot_access(const GuestMemory *guest, uint64_t start, size_t size) {
+    // GuestMemory is the first member and the process lock is held by the caller.
+    LinuxMemory *memory = (LinuxMemory *)guest;
+    return guest_pager_prepare(&memory->pager, start, size);
+}
+
+int linux_memory_enable_pager(LinuxMemory *memory) {
+    int error = guest_pager_init(&memory->pager, memory->base, LINUX_GUEST_IMAGE_SIZE,
+                                 memory->guest.page_size, publish_snapshot);
+    if (!error) memory->guest.prepare_access = prepare_snapshot_access;
+    return error;
 }
 
 int linux_memory_map_snapshot(LinuxMemory *memory, GuestRegion region, int fd, uint64_t offset) {
@@ -134,9 +154,11 @@ int linux_memory_map_snapshot(LinuxMemory *memory, GuestRegion region, int fd, u
     int error = mm_reserve_regions(&memory->guest, 1);
     if (error) return error;
     void *address = (void *)(uintptr_t)addr;
-    int prot = (int)mm_linux_prot_from_perms(region.permissions);
+    bool pending = memory->pager.pages && region.permissions;
+    int prot = pending ? PROT_NONE : (int)mm_linux_prot_from_perms(region.permissions);
     if (mmap(address, region.size, prot, MAP_PRIVATE | MAP_FIXED, fd, (off_t)offset) == MAP_FAILED) return -errno;
     if (madvise(address, region.size, MADV_RANDOM)) return -errno;
+    if (pending && (error = guest_pager_track(&memory->pager, addr, region.size, region.permissions))) return error;
     // The snapshot supplies the initial bytes. To the guest this remains a
     // private anonymous mapping, including after a split or a replacement.
     mm_add_region(&memory->guest, region);
@@ -150,7 +172,10 @@ int64_t linux_memory_protect(LinuxMemory *memory, uint64_t addr, uint64_t size, 
         guest_memory_prefix(&memory->guest, (GuestAddress){addr}, size, 0) != size) return -ENOMEM;
     error = mm_reserve_regions(&memory->guest, 2);
     if (error) return error;
+    error = guest_pager_prepare(&memory->pager, addr, size);
+    if (error) return error;
     if (mprotect((void *)addr, size, (int)prot)) return -errno;
+    guest_pager_forget(&memory->pager, addr, size);
     mm_protect_range(&memory->guest, addr, size, mm_perms_from_linux_prot(prot));
     return 0;
 }
@@ -164,6 +189,7 @@ int64_t linux_memory_unmap(LinuxMemory *memory, uint64_t addr, uint64_t size) {
     if (mmap((void *)addr, size, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
              -1, 0) == MAP_FAILED) return -errno;
     mm_remove_range(&memory->guest, addr, size);
+    guest_pager_forget(&memory->pager, addr, size);
     return 0;
 }
 

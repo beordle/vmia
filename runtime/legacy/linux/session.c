@@ -49,6 +49,7 @@ static const char magic[8] = {'V','M','I','A','S','E','S','1'};
 static int image = -1;
 static bool image_lazy;
 static bool image_remote;
+static bool image_portable;
 static unsigned char *worker_metadata[LINUX_SESSION_WORKERS];
 static const char *destination;
 static char temporary[KERNEL_VFS_PATH_MAX];
@@ -262,6 +263,8 @@ int linux_session_open(const LinuxLaunch *launch, GuestMachine machine, size_t p
         error = io_at(h, sizeof(*h), 0, 0);
         if (error) return error;
         image_lazy = !launch->eager_restore && linux_checkpoint_can_map(image);
+        image_portable = launch->pager == LINUX_PAGER_PORTABLE;
+        if (image_portable && !image_lazy) return -ENOTSUP;
         if (image_lazy) (void)posix_fadvise(image, 0, 0, POSIX_FADV_RANDOM);
         return check_header(launch, machine, page, (uint64_t)st.st_size);
     }
@@ -742,6 +745,10 @@ int linux_session_load_worker(unsigned index, uintptr_t *arena, LinuxMemory *mem
     *arena = process.arena;
     linux_memory_init(memory, process.base, h->page);
     memory->brk = process.brk;
+    if (image_portable) {
+        *detail = "local checkpoint pager";
+        if ((error = linux_memory_enable_pager(memory))) return error;
+    }
     if (image_remote) {
         *detail = "S3 userfaultfd";
         if ((error = linux_s3_pager_prepare(h->page, process.regions))) return error;

@@ -18,7 +18,7 @@ static int64_t native_result(int64_t result) {
 }
 
 static int span(LinuxFiles *fs, uint64_t address, size_t size, unsigned perms) {
-    return guest_memory_prefix(fs->vfs.memory, (GuestAddress){address}, size, perms) == size;
+    return guest_memory_access_prefix(fs->vfs.memory, (GuestAddress){address}, size, perms) == size;
 }
 
 static void *pointer(uint64_t address) {
