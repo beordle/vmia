@@ -26,7 +26,7 @@ EXEC = """exec /usr/bin/env VMIA_EXEC_TEST=passed /bin/sh -c '
 
 def cold_start_timeout(check):
     # Let the opt-in trace capture long runs under Wine's setupapi logging.
-    return {'install': 240, 'wow64': 360, 'wow64-gui': 450}.get(check, 150)
+    return {'install': 240, 'wow64': 360, 'wow64-unicode': 360, 'wow64-gui': 450}.get(check, 150)
 
 
 def check_dynamic_busybox(rootfs):
@@ -163,7 +163,7 @@ def check_wow64_frame(errors):
         raise AssertionError('the PE32 window did not commit a Wayland frame')
 
 
-def check_wow64(runner, rootfs, vmia, compiler, gui, wine_home, check):
+def check_wow64(runner, rootfs, vmia, compiler, gui, wine_home, check, wine_locale=None):
     with tempfile.TemporaryDirectory(prefix='vmia-wine-wow64-') as directory:
         home = Path(directory) / 'home'
         if wine_home:
@@ -172,9 +172,22 @@ def check_wow64(runner, rootfs, vmia, compiler, gui, wine_home, check):
             home.mkdir()
         binary = home / 'win32_wow64.exe'
         window = check == 'wow64-gui'
-        source = FIXTURES / ('win32_wow64_gui.c' if window else 'win32_wow64.c')
-        flags = ['-luser32', '-lole32', '-luuid'] if window else ['-nostdlib', '-Wl,--entry,start',
-                                             '-Wl,--subsystem,console', '-lkernel32']
+        if window:
+            source = FIXTURES / 'win32_wow64_gui.c'
+            flags = ['-luser32', '-lole32', '-luuid']
+            expected = 'win32 wow64 window ok'
+            result = 'activated a 32-bit COM class and committed a native Wayland frame'
+        elif check == 'wow64-unicode':
+            source = FIXTURES / 'win32_wow64_unicode.c'
+            flags = []
+            expected = 'win32 wow64 Unicode file ok'
+            result = 'created a Unicode filename'
+            shutil.copytree(wine_locale, home / 'vmia-test-locale')
+        else:
+            source = FIXTURES / 'win32_wow64.c'
+            flags = ['-nostdlib', '-Wl,--entry,start', '-Wl,--subsystem,console', '-lkernel32']
+            expected = 'win32 wow64 ok'
+            result = 'wrote to stdout'
         subprocess.run([compiler, 'cc', '-target', 'x86-windows-gnu', '-O2',
                         *flags, source, '-o', binary], check=True)
         with binary.open('rb') as executable:
@@ -188,6 +201,8 @@ def check_wow64(runner, rootfs, vmia, compiler, gui, wine_home, check):
             command.append('--gui')
         if window:
             command += ['-e', 'WAYLAND_DEBUG=client']
+        if check == 'wow64-unicode':
+            command += ['-e', 'LC_ALL=C.UTF-8', '-e', 'LOCPATH=/root/vmia-test-locale']
         command += ['-v', f'{home}:/root:rw', '-e', 'WINEARCH=wow64',
                     '-e', 'WINEDLLOVERRIDES=mscoree,mshtml=', str(rootfs)]
         environment = {**os.environ, 'VMIA_ROSETTA_WORKER': runner, 'VMIA_NO_XWAYLAND': '1'}
@@ -195,10 +210,8 @@ def check_wow64(runner, rootfs, vmia, compiler, gui, wine_home, check):
                            timeout=cold_start_timeout(check), cli=True,
                            check_stderr=check_wow64_frame if window else None,
                            forbidden_stderr=('boot event wait timed out',))
-        expected = 'win32 wow64 window ok' if window else 'win32 wow64 ok'
         if output.splitlines()[-1:] != [expected]:
             raise AssertionError(f'PE32 execution returned {output!r}')
-        result = 'activated a 32-bit COM class and committed a native Wayland frame' if window else 'wrote to stdout'
         print(f'vmia run: Wine WoW64 ran an i386 PE32 and {result}', flush=True)
 
 
@@ -206,25 +219,29 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('elfrun', type=Path, help='VMIA universal Mach-O from build_rosetta_macos.sh')
     parser.add_argument('rootfs', type=Path, help='Alpine x86-64 rootfs with Wine installed')
-    parser.add_argument('--check', choices=('elf', 'proc', 'exec', 'hosts', 'wine', 'cmd', 'eventlog', 'install', 'wow64', 'wow64-gui', 'all'),
+    parser.add_argument('--check', choices=('elf', 'proc', 'exec', 'hosts', 'wine', 'cmd', 'eventlog', 'install', 'wow64', 'wow64-gui', 'wow64-unicode', 'all'),
                         default='all')
     parser.add_argument('--vmia', type=Path, help='Run the Wine cold-start check through this VMIA CLI')
     parser.add_argument('--zig', default=os.environ.get('ZIG', 'zig'), help='Zig compiler used for the PE32 WoW64 fixture')
     parser.add_argument('--gui', action='store_true', help='Use native Wayland for the WoW64 check')
     parser.add_argument('--wine-home', type=Path, help='Clone a prepared Wine home for the WoW64 check')
+    parser.add_argument('--wine-locale', type=Path, help='glibc locale directory containing C.utf8')
     args = parser.parse_args()
-    wow64 = args.check in ('wow64', 'wow64-gui')
+    wow64 = args.check in ('wow64', 'wow64-gui', 'wow64-unicode')
     if wow64 and not args.vmia:
         parser.error('WoW64 checks require --vmia')
     if (args.gui or args.wine_home) and not wow64:
         parser.error('--gui and --wine-home require a WoW64 check')
+    if args.check == 'wow64-unicode' and (not args.wine_locale or
+                                          not (args.wine_locale / 'C.utf8/LC_CTYPE').is_file()):
+        parser.error('--check wow64-unicode requires --wine-locale with glibc C.utf8 data')
     rootfs = args.rootfs.resolve(strict=True)
     cold_boot = args.check in ('cmd', 'eventlog', 'install', 'all')
     if cold_boot:
         check_cmd_architecture(rootfs)
     runner = str(args.elfrun.resolve(strict=True))
     if wow64:
-        check_wow64(runner, rootfs, args.vmia, args.zig, args.gui, args.wine_home, args.check)
+        check_wow64(runner, rootfs, args.vmia, args.zig, args.gui, args.wine_home, args.check, args.wine_locale)
         return
     command = [runner, 'run', '--rootfs', str(rootfs)]
     environment = {'HOME': '/root', 'PATH': '/usr/bin:/bin', 'TMPDIR': '/tmp'}
