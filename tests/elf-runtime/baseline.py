@@ -28,6 +28,7 @@ CAPABILITIES = {
     'loader.vdso': 'vDSO 时钟',
     'memory.red-zone-x86-64': 'x86-64 红区',
     'rewrite.generated-code': '生成代码与内存权限',
+    'rewrite.x86-compat-mutable-code': 'x86 兼容模式的代码改写',
     'thread.pthread-tls-join': '线程与 TLS',
     'thread.x86-compat-atomics': 'x86 兼容模式共享原子操作',
     'proc.thread-times': '运行中线程的 procfs CPU 时间',
