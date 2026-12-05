@@ -456,11 +456,19 @@
       "devices.serial-pair": {
         "result": "PASS",
         "time": 1796416372.02942
+      },
+      "devices.camera-hotplug-pcm-duplex": {
+        "result": "PASS",
+        "time": 1796443677.512752
+      },
+      "devices.audio-duplex": {
+        "result": "PASS",
+        "time": 1796443591.996511
       }
     },
     "last_pass": {
-      "time": 1796416372.02942,
-      "finished_at": "2026-12-04T20:32:52+00:00",
+      "time": 1796443677.512752,
+      "finished_at": "2026-12-05T04:07:57+00:00",
       "commit": "-",
       "checks": 1
     }

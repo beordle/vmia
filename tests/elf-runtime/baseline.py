@@ -51,6 +51,7 @@ CAPABILITIES = {
     'devices.serial-usb': '宿主串口 · USB 实物',
     'devices.audio-duplex': '桌面音频 · 播放与录音',
     'devices.audio-hotplug': '桌面音频 · 虚拟拔插',
+    'devices.camera-hotplug-pcm-duplex': '摄像头虚拟拔插 · 同实例 PCM 双工',
     'devices.camera-hotplug-audio-duplex': '桌面摄像头虚拟拔插 · 同实例音频双工',
     'snapshot.restore': '快照恢复',
     'desktop.checkpoint': '桌面快照冷恢复 · 模拟摄像头',
