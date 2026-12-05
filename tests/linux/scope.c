@@ -689,8 +689,74 @@ static void check_tmpfs_rights_discard(int truncate) {
            "discarding the last queued right did not reclaim the unlinked inode");
 }
 
+static int next_directory_entry(int fd, const char *name) {
+    struct {
+        uint64_t ino;
+        int64_t offset;
+        uint16_t size;
+        uint8_t type;
+        char name[5];
+    } entry = {0};
+    // Exactly one entry for the short names in this fixture.
+    return syscall(SYS_getdents64, fd, &entry, sizeof(entry)) == (long)sizeof(entry) &&
+           entry.size == sizeof(entry) && entry.name[sizeof(entry.name) - 1] == '\0' &&
+           !strcmp(entry.name, name);
+}
+
+static int receive_tmpfs_directory(void *argument) {
+    int *pair = argument;
+    close(pair[0]);
+    int dir = receive_fd(pair[1]);
+    if (dir < 0) return 0;
+    struct stat status;
+    int item = openat(dir, "item", O_RDONLY);
+    char byte;
+    int ok = fstat(dir, &status) == 0 && S_ISDIR(status.st_mode) && fsync(dir) == 0 &&
+             item >= 0 && read(item, &byte, 1) == 1 && byte == 'x' &&
+             next_directory_entry(dir, "..");
+    if (item >= 0) close(item);
+    close(dir);
+    return ok;
+}
+
+static void check_tmpfs_rights_directory(void) {
+    const char *name = "ofd-directory-scm-tmpfs";
+    char path[PATH_MAX];
+    int length = snprintf(path, sizeof(path), "%s/rights-dir", tmpfs_dir);
+    int pair[2];
+    if (length < 0 || (size_t)length >= sizeof(path) || mkdir(path, 0700)) {
+        report(name, 0, "could not create the test directory");
+        return;
+    }
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) {
+        report(name, 0, "could not make the rights channel");
+        rmdir(path);
+        return;
+    }
+    pid_t child = start(receive_tmpfs_directory, pair);
+    close(pair[1]);
+    int dir = open(path, O_RDONLY | O_DIRECTORY);
+    int separate = open(path, O_RDONLY | O_DIRECTORY);
+    int item = dir >= 0 ? openat(dir, "item", O_CREAT | O_WRONLY, 0600) : -1;
+    int sent = child > 0 && item >= 0 && write(item, "x", 1) == 1 &&
+               next_directory_entry(dir, ".") && send_fd(pair[0], dir) == 0;
+    close(pair[0]);
+    int received = child > 0 && reap(child) == 0;
+    int ok = sent && received && next_directory_entry(dir, "item") &&
+             separate >= 0 && next_directory_entry(separate, ".");
+    report(name, ok, "directory right, relative open, fsync or shared cursor failed");
+    if (item >= 0) close(item);
+    if (separate >= 0) close(separate);
+    if (dir >= 0) {
+        unlinkat(dir, "item", 0);
+        close(dir);
+    }
+    rmdir(path);
+}
+
 static void check_tmpfs_rights(void) {
     check_tmpfs_rights_state();
+    check_tmpfs_rights_directory();
     check_tmpfs_rights_exit();
     check_tmpfs_rights_discard(1);
     check_tmpfs_rights_discard(0);
