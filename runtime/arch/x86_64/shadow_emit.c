@@ -27,6 +27,7 @@ typedef struct {
     uintptr_t direct_tramp;
     uintptr_t syscall_tramp;
     uintptr_t trap_tramp;
+    uintptr_t learn_tramp;
     uintptr_t table_slot;
     uintptr_t cell_top;
     size_t cell_count;
@@ -38,6 +39,9 @@ typedef struct {
     struct { size_t disp_pos; uint64_t value; } literals[X86_MAX_BLOCK_LITERALS];
     size_t literal_count;
     size_t lookup_offset; // X86TranslateResult.lookup_offset
+    // The block's inline target site (emit_inline_compare), whose stub goes with the exits'.
+    struct { size_t learn_jump, link_jump; int32_t target_disp; } inline_site;
+    int has_inline_site;
 } X86Emit;
 
 static inline void eb(X86Emit *e, uint8_t b) {
@@ -376,6 +380,112 @@ static void emit_indirect_jump(X86Emit *e, int rcx_staged, X86SiteKind kind) {
         emit_count(e, kind, X86_FOUND_MISS);
         emit_lookup_miss(e);
     }
+}
+
+// NOPs that put the 4 bytes `ahead` bytes on at a 4-byte boundary.
+static void emit_align_ahead(X86Emit *e, size_t ahead) {
+    static const unsigned char nops[3][3] = {{0x90}, {0x66, 0x90}, {0x0f, 0x1f, 0x00}};
+    size_t pad = (4 - (e->shadow_base + e->len + ahead) % 4) % 4;
+    if (pad) ebytes(e, nops[pad - 1], pad);
+}
+
+// The first target an indirect branch site takes, compared inline and reached with a direct
+// `jmp rel32` the engine links (refactor/perf-shadow.md, step 8), before the lookup of
+// emit_indirect_jump, which every other target goes on to. Entry contract: rcx = the guest
+// target RIP, guest rcx in its staging slot, RSP stage_lowering below the guest's; every other
+// register and RFLAGS are the guest's. The code, from a 4-byte boundary that the NOPs before it
+// set:
+//
+//       lea rcx, [rcx + D]    D: the negated first target, once learned (the compare's disp32)
+//       jrcxz hit
+//       nop
+//   A:  jmp learn             the site's stub (emit_learn_stub); once skipped, jmp lookup
+//   hit:
+//       mov rcx, [stage]      guest rcx back (and RSP, where lowered)
+//   B:  jmp lookup            once learned, jmp <the first target's block>
+//   lookup:
+//
+// D's disp32 and the rel32s of A and B lie at 4-byte boundaries, so that the engine rewrites each
+// with one 4-byte store while other threads run the code (engine/shadow/x86_64.c, learn_site, as
+// set_rel32 does a direct exit's): a thread sees each whole, old or new. D starts as
+// X86_INLINE_UNLEARNED, which matches no address user code can run, and B as the lookup, so a
+// thread that sees any mix of old and new D and B either goes to the lookup or to the first
+// target's block with the first target in hand. The engine sets D once and never again: a thread
+// may be anywhere between the compare and B for as long as it likes, so B only ever leads to a
+// translation of that target.
+//
+// A takes the other targets to the stub too, so that the engine counts them: a site that takes
+// others X86_INLINE_MISSES times (or whose first target cannot be linked) has its compare skipped,
+// a `jmp rel8` over it to the lookup in its first two bytes (x86_64_inline_skip), and A leads to
+// the lookup, for a thread that was past the jump already. A site of many targets then costs a
+// jump more than the lookup alone, not a compare and a branch the host mispredicts.
+static void emit_inline_compare(X86Emit *e, X86SiteKind kind) {
+    emit_align_ahead(e, 3);
+    eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x89u); // lea rcx, [rcx + disp32]
+    eu32(e, (uint32_t)X86_INLINE_UNLEARNED);
+    size_t hit = emit_jrcxz(e);
+    eb(e, 0x90u);
+    e->inline_site.learn_jump = e->len;
+    eb(e, 0xe9u);
+    eu32(e, 0); // emit_learn_stub points it to the stub
+    patch_rel8(e, hit);
+    emit_count(e, kind, X86_FOUND_INLINE);
+    emit_load_rsp(e, 1, stage_slot(e, STAGE_RCX));
+    emit_move_rsp(e, stage_lowering(e));
+    emit_align_ahead(e, 1);
+    e->inline_site.link_jump = e->len;
+    eb(e, 0xe9u);
+    eu32(e, 0); // to the lookup, right after it
+    e->has_inline_site = 1;
+}
+
+// After emit_inline_compare, the lookup of the site's other targets: rax = the target again, from
+// `target_disp` (its place from RSP), and guest rax in its slot, as emit_indirect_jump wants them.
+static void emit_inline_lookup(X86Emit *e, int32_t target_disp, X86SiteKind kind) {
+    e->inline_site.target_disp = target_disp;
+    emit_store_rsp(e, 0, stage_slot(e, STAGE_RAX));
+    emit_load_rsp(e, 0, target_disp);
+    emit_indirect_jump(e, 1, kind);
+}
+
+// The stub of an inline target site, which A leads to until the engine skips the site's compare:
+// hands the target RIP to the engine (x86_64_shadow_learn_trampoline) as a direct exit does, with
+// the addresses of A and B in scratch3 and the thread state's first stage slot. The engine learns
+// the first target (links B and sets D), or counts a miss in the 4-byte word right before the stub,
+// which no code runs (engine/shadow/x86_64.c, learn_site).
+static void emit_learn_stub(X86Emit *e) {
+    while ((e->shadow_base + e->len) % 4) eb(e, 0xccu);
+    eu32(e, 0); // the misses
+    int32_t rel = (int32_t)((int64_t)e->len - (int64_t)(e->inline_site.learn_jump + 5));
+    if (!e->overflow) memcpy(e->buf + e->inline_site.learn_jump + 1, &rel, 4);
+    emit_store_rsp(e, 0, stage_slot(e, STAGE_RAX));
+    emit_store_rsp(e, 2, stage_slot(e, STAGE_RDX));
+    emit_load_thread_state(e, 2);
+    emit_load_rsp(e, 1, stage_slot(e, STAGE_RAX));
+    emit_store_mem_disp8(e, 2, X86_SCRATCH0, 1);
+    emit_load_rsp(e, 1, stage_slot(e, STAGE_RDX));
+    emit_store_mem_disp8(e, 2, X86_SCRATCH1, 1);
+    emit_movabs(e, 1, e->shadow_base + e->inline_site.learn_jump);
+    emit_store_mem_disp8(e, 2, X86_SCRATCH3, 1);
+    emit_movabs(e, 1, e->shadow_base + e->inline_site.link_jump);
+    emit_mem_disp32(e, 0x89u, 1, 2, X86_STAGE);
+    emit_load_rsp(e, 0, e->inline_site.target_disp);
+    emit_load_rsp(e, 1, stage_slot(e, STAGE_RCX));
+    emit_move_rsp(e, stage_lowering(e));
+    emit_jmp_abs_via_disp_tramp(e, e->learn_tramp);
+}
+
+int x86_64_inline_skip(uintptr_t learn_jump, uintptr_t link_jump, uintptr_t *word, int32_t *value) {
+    uintptr_t at = learn_jump - X86_INLINE_COMPARE_BACK - 4;
+    int64_t rel = (int64_t)(link_jump + 5) - (int64_t)(at + 3);
+    unsigned char bytes[4];
+    memcpy(bytes, (const void *)at, 4);
+    if (rel > 127 || bytes[1] != 0x48u || bytes[2] != 0x8du || bytes[3] != 0x89u) return 0;
+    bytes[1] = 0xebu;
+    bytes[2] = (unsigned char)rel;
+    *word = at;
+    memcpy(value, bytes, 4);
+    return 1;
 }
 
 // Emit direct branch to `target_guest_rip`:
@@ -731,34 +841,27 @@ static void emit_far_rip_rel(X86Emit *e, const unsigned char *raw, const X86Deco
     emit_scratch_restore(e, &s, rsp_change(d));
 }
 
-// `call r/m64` (FF /2) or `jmp r/m64` (FF /4): loads the target into rax with the instruction's own
-// operand, while every guest register still holds the value it addresses with (RSP as a base is
-// counted from where emit_indirect_jump wants it; a `call` stores the guest return address only
-// afterwards), then jumps there. Touches no RFLAGS and nothing in the red zone.
-static void emit_indirect_rm(X86Emit *e, const unsigned char *raw, const X86Decoded *d,
-                             uint64_t guest_next_rip, int is_call) {
-    X86SiteKind kind = is_call ? X86_SITE_CALL : X86_SITE_JMP;
-    // RSP and guest rax go where emit_indirect_jump expects them, from the guest's RSP after a
-    // call's push. Where RSP stays, a call pushes the return address after the target is loaded.
-    int32_t lowered = stage_lowering(e) ? stage_lowering(e) + (is_call ? 8 : 0) : 0;
-    emit_move_rsp(e, -lowered);
-    emit_store_rsp(e, 0, stage_slot(e, STAGE_RAX) - (is_call && !lowered ? 8 : 0));
+// Loads the target of `call r/m64` or `jmp r/m64` into `reg` (rax or rcx) with the instruction's
+// own operand, while every guest register still holds the value it addresses with (RSP as a base
+// counted from `lowered` bytes below the guest's). Touches no RFLAGS.
+static void emit_indirect_target(X86Emit *e, const unsigned char *raw, const X86Decoded *d,
+                                 uint64_t guest_next_rip, int32_t lowered, unsigned reg) {
     uint8_t mod = d->modrm >> 6;
     uint8_t rm = d->modrm & 7u;
     if (d->is_rip_rel) {
         int32_t disp32;
         memcpy(&disp32, raw + d->disp_pos, 4);
         uint64_t slot_addr = guest_next_rip + (uint64_t)(int64_t)disp32;
-        emit_movabs(e, 0, slot_addr);
-        eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x00u); // mov rax, [rax]
+        emit_movabs(e, reg, slot_addr);
+        eb(e, 0x48u); eb(e, 0x8bu); eb(e, (uint8_t)(reg << 3 | reg)); // mov reg, [reg]
     } else if (mod == 3) {
         unsigned src = rm | ((d->ext & 1u) << 3);
         if (src == 4 && lowered) {
-            emit_rsp_mem(e, 0x8du, 0, lowered); // lea rax, [rsp + lowered]: the guest's RSP
-        } else if (src != 0) {
+            emit_rsp_mem(e, 0x8du, reg, lowered); // lea reg, [rsp + lowered]: the guest's RSP
+        } else if (src != reg) {
             eb(e, 0x48u | ((src >> 3) << 2));
             eb(e, 0x89u);
-            eb(e, 0xc0u | ((src & 7u) << 3)); // mov rax, src
+            eb(e, 0xc0u | ((src & 7u) << 3) | reg); // mov reg, src
         }
     } else if (mem_base(d) == 4 && lowered) {
         // [rsp + index * scale + disp]: the same with the displacement counted from the lowered RSP.
@@ -769,19 +872,57 @@ static void emit_indirect_rm(X86Emit *e, const unsigned char *raw, const X86Deco
         if (moved > INT32_MAX) e->overflow = 1;
         eb(e, 0x48u | (d->ext & 2u)); // REX.W, and X for the index
         eb(e, 0x8bu);
-        eb(e, 0x84u); // mov rax, [SIB + disp32]
+        eb(e, 0x84u | reg << 3); // mov reg, [SIB + disp32]
         eb(e, d->sib);
         eu32(e, (uint32_t)(int32_t)moved);
     } else {
-        // Memory operand [mem]: emit `mov rax, [mem]` (preserve prefixes if fs:? handle fs: via rare case)
-        uint8_t new_rex = 0x48u | (d->ext & 3u); // REX.W=1, R=0 (rax), keep X & B
-        eb(e, new_rex);
+        // Memory operand [mem]: `mov reg, [mem]` with the guest's REX.X and REX.B, mod and rm.
+        eb(e, 0x48u | (d->ext & 3u));
         eb(e, 0x8bu);
-        eb(e, (d->modrm & 0xc7u)); // reg=0 (rax), keep mod & rm
+        eb(e, (uint8_t)((d->modrm & 0xc7u) | reg << 3));
         size_t tail_start = d->modrm_pos + 1;
         ebytes(e, raw + tail_start, d->len - tail_start);
     }
+}
 
+// `call r/m64` (FF /2) or `jmp r/m64` (FF /4): loads the target (emit_indirect_target), then jumps
+// there. Touches no RFLAGS and nothing in the red zone.
+//
+// In an immutable block the target goes to rcx and is compared with the site's first target
+// inline (emit_inline_compare); otherwise it goes to rax and to the lookup (emit_indirect_jump).
+static void emit_indirect_rm(X86Emit *e, const unsigned char *raw, const X86Decoded *d,
+                             uint64_t guest_next_rip, int is_call) {
+    X86SiteKind kind = is_call ? X86_SITE_CALL : X86_SITE_JMP;
+    // RSP and the guest register the target goes in go where emit_indirect_jump expects them,
+    // from the guest's RSP after a call's push. Where RSP stays, a call pushes the return
+    // address after the target is loaded.
+    int32_t lowered = stage_lowering(e) ? stage_lowering(e) + (is_call ? 8 : 0) : 0;
+    int32_t before_push = is_call && !lowered ? 8 : 0;
+    emit_move_rsp(e, -lowered);
+    if (e->immutable) {
+        emit_store_rsp(e, 1, stage_slot(e, STAGE_RCX) - before_push);
+        emit_indirect_target(e, raw, d, guest_next_rip, lowered, 1);
+        if (is_call && lowered) {
+            // The guest return address at the guest's RSP, through rax when it is no imm32.
+            if ((uint64_t)(int64_t)(int32_t)guest_next_rip == guest_next_rip) {
+                emit_store_guest_ret(e, guest_next_rip, stage_lowering(e));
+            } else {
+                emit_store_rsp(e, 0, stage_slot(e, STAGE_RAX));
+                emit_movabs(e, 0, guest_next_rip);
+                emit_store_rsp(e, 0, stage_lowering(e));
+                emit_load_rsp(e, 0, stage_slot(e, STAGE_RAX));
+            }
+        } else if (is_call) {
+            emit_push_guest_ret(e, guest_next_rip);
+        }
+        // The target, for the lookup and the stub, which find rcx compared.
+        emit_store_rsp(e, 1, stage_slot(e, STAGE_TARGET));
+        emit_inline_compare(e, kind);
+        emit_inline_lookup(e, stage_slot(e, STAGE_TARGET), kind);
+        return;
+    }
+    emit_store_rsp(e, 0, stage_slot(e, STAGE_RAX) - before_push);
+    emit_indirect_target(e, raw, d, guest_next_rip, lowered, 0);
     int rcx_staged = 0;
     if (is_call && lowered) rcx_staged = emit_store_guest_ret(e, guest_next_rip, stage_lowering(e));
     else if (is_call) emit_push_guest_ret(e, guest_next_rip);
@@ -880,6 +1021,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .direct_tramp = req->direct_tramp,
         .syscall_tramp = req->syscall_tramp,
         .trap_tramp = req->trap_tramp,
+        .learn_tramp = req->learn_tramp,
         .table_slot = req->table_slot,
         .cell_top = req->cell_top,
         .immutable = req->immutable,
@@ -1064,20 +1206,38 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             e.lookup_offset = e.len;
             uint16_t pop_extra = 0;
             if (d.opcode == 0xc2u) memcpy(&pop_extra, raw + d.imm_pos, 2);
+            if (pop_extra) {
+                // pop qword ptr [rsp + pop_extra - 8] (its address counted after the pop), then
+                // lea rsp, [rsp + pop_extra - 8]: the return address next to the guest's RSP
+                // after the ret, as a plain ret finds it, out of the way of the staging slots
+                // below it, which the bytes it pops may hold.
+                eb(&e, 0x8fu); eb(&e, 0x84u); eb(&e, 0x24u);
+                eu32(&e, (uint32_t)((int32_t)pop_extra - 8));
+                emit_move_rsp(&e, (int32_t)pop_extra - 8);
+            }
             // RSP goes where emit_indirect_jump wants it, stage_lowering below the guest's after
             // the ret, with the return address and the slots above it all along when the
-            // host builds exception frames on the stack.
-            int32_t to_staging = (int32_t)(8u + pop_extra) - stage_lowering(&e);
+            // host builds exception frames on the stack; the return address is then
+            // stage_lowering - 8 bytes from RSP. An immutable block compares it with the site's
+            // first target in rcx (emit_inline_compare), a mutable one looks it up in rax.
+            int32_t to_staging = 8 - stage_lowering(&e);
+            unsigned reg = e.immutable ? 1 : 0;
+            int32_t slot = stage_slot(&e, e.immutable ? STAGE_RCX : STAGE_RAX);
             if (to_staging <= 0) {
                 emit_move_rsp(&e, to_staging);
-                emit_store_rsp(&e, 0, stage_slot(&e, STAGE_RAX));
-                emit_load_rsp(&e, 0, -to_staging); // the return address
+                emit_store_rsp(&e, reg, slot);
+                emit_load_rsp(&e, reg, -to_staging); // the return address
             } else {
-                emit_store_rsp(&e, 0, to_staging + stage_slot(&e, STAGE_RAX));
-                emit_load_rsp(&e, 0, 0);
+                emit_store_rsp(&e, reg, to_staging + slot);
+                emit_load_rsp(&e, reg, 0);
                 emit_move_rsp(&e, to_staging);
             }
-            emit_indirect_jump(&e, 0, X86_SITE_RET);
+            if (e.immutable) {
+                emit_inline_compare(&e, X86_SITE_RET);
+                emit_inline_lookup(&e, -to_staging, X86_SITE_RET);
+            } else {
+                emit_indirect_jump(&e, 0, X86_SITE_RET);
+            }
             terminated = 1;
             break;
         }
@@ -1106,6 +1266,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
     size_t stub_offset = e.len;
     for (size_t i = 0; i < exit_count; ++i)
         emit_direct_exit_stub(&e, exits[i]);
+    if (e.has_inline_site) emit_learn_stub(&e);
     emit_literals(&e);
 
     if (e.overflow) {

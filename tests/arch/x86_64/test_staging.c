@@ -39,6 +39,17 @@ static uint64_t seen[3]; // rax, rcx and rdx as block A found them
 static uint64_t far_value = 0x1234567;
 static unsigned long steps, scribbled;
 static int frames_on_stack;
+// How run_stepped settles the first target of an inline target site (shadow_emit.c,
+// emit_inline_compare), as the engine's learn_site does: the site goes to the lookup for every
+// target, or to block A for rip_a (below), or skips the compare (x86_64_inline_skip).
+static enum { LEARN_LOOKUP, LEARN_LINK, LEARN_SKIP } learn;
+// The engine's learn trampoline here: notes that the block left for it, then leaves as test_exit.
+void test_learn(void);
+unsigned char test_learned;
+__asm__(".text\n"
+        "test_learn:\n"
+        "    movb $1, test_learned(%rip)\n"
+        "    jmp test_exit\n");
 
 // Block A, for guest RIP `rip`: notes rax, rcx and rdx, then leaves for test_exit with TAG_A in rax.
 static uintptr_t make_block(size_t offset, uint64_t rip) {
@@ -78,6 +89,33 @@ static void on_step(int signal, siginfo_t *info, void *context) {
     ++scribbled;
 }
 
+static const uint64_t rip_a = 0x402000;
+
+// The block left for the stub of its inline target site, whose jumps are at learn_jump and
+// link_jump, with the target in test_exit_rip: settles the site as `learn` says, and runs the block
+// again from its start, the guest's registers and stack as they were before (stack_before).
+static unsigned char stack_before[sizeof guest_stack];
+static void settle_site(uintptr_t learn_jump, uintptr_t link_jump) {
+    int32_t lookup = (int32_t)(link_jump - learn_jump);
+    memcpy((void *)(learn_jump + 1), &lookup, 4);
+    if (learn == LEARN_LINK && test_exit_rip == rip_a) {
+        int32_t compare = (int32_t)(0 - rip_a), link = (int32_t)(BLOCK_A + X86_BLOCK_HEADER_BYTES - (link_jump + 5 - (uintptr_t)code));
+        memcpy((void *)(learn_jump - X86_INLINE_COMPARE_BACK), &compare, 4);
+        memcpy((void *)(link_jump + 1), &link, 4);
+    }
+    uintptr_t word;
+    int32_t value;
+    if (learn == LEARN_SKIP) {
+        CHECK_EQ(x86_64_inline_skip(learn_jump, link_jump, &word, &value), 1);
+        memcpy((void *)word, &value, 4);
+        CHECK_EQ(x86_64_inline_skip(learn_jump, link_jump, &word, &value), 0);
+    }
+    test_learned = 0;
+    memcpy(guest_stack, stack_before, sizeof guest_stack); // what the single steps scribbled over
+    test_run_block();
+    CHECK_EQ(test_learned, 0);
+}
+
 // pushfq; or qword ptr [rsp], TF; popfq: every instruction after it is a single step.
 static const unsigned char SET_TF[] = {0x9c, 0x48, 0x81, 0x0c, 0x24, 0x00, 0x01, 0x00, 0x00, 0x9d};
 
@@ -95,6 +133,7 @@ static void run_stepped(const char *what, const unsigned char *insn, size_t len,
         .direct_tramp = (uintptr_t)test_exit,
         .syscall_tramp = (uintptr_t)test_exit,
         .trap_tramp = (uintptr_t)test_exit,
+        .learn_tramp = (uintptr_t)test_learn,
         .table_slot = (uintptr_t)code + TABLE_SLOT,
         .cell_top = (uintptr_t)code + CODE_BYTES,
         .immutable = immutable,
@@ -115,7 +154,10 @@ static void run_stepped(const char *what, const unsigned char *insn, size_t len,
         ++check_failures;
         return;
     }
+    test_learned = 0;
+    memcpy(stack_before, guest_stack, sizeof guest_stack);
     test_run_block();
+    if (test_learned) settle_site((uintptr_t)state.scratch[3], (uintptr_t)state.stage[0]);
     if (scribbled == before) {
         fprintf(stderr, "%s: no single step\n", what);
         ++check_failures;
@@ -142,8 +184,6 @@ static void check_seen(const char *what, uint64_t rax) {
 }
 
 static uint64_t *guest_rsp(void) { return (uint64_t *)(uintptr_t)test_regs_in.gpr[RSP]; }
-
-static const uint64_t rip_a = 0x402000;
 
 static void run_cases(void) {
     // jmp rax, found in the table; then in the cell.
@@ -283,9 +323,13 @@ int main(void) {
         struct sigaction action = {.sa_sigaction = on_step, .sa_flags = SA_SIGINFO | (frames_on_stack ? 0 : SA_ONSTACK)};
         sigemptyset(&action.sa_mask);
         sigaction(SIGTRAP, &action, NULL);
-        unsigned long before = steps;
-        run_cases();
-        printf("frames on the stack %s: %lu single steps\n", frames_on_stack ? "yes" : "no", steps - before);
+        for (learn = LEARN_LOOKUP; learn <= LEARN_SKIP; ++learn) {
+            unsigned long before = steps;
+            run_cases();
+            printf("frames on the stack %s, inline sites %s: %lu single steps\n", frames_on_stack ? "yes" : "no",
+                   learn == LEARN_LINK ? "linked" : learn == LEARN_SKIP ? "skipped" : "to the lookup",
+                   steps - before);
+        }
     }
     return check_result();
 }

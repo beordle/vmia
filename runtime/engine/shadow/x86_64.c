@@ -143,12 +143,15 @@ static inline size_t watch_bucket(uint64_t page) {
 // (X86ShadowHost.writable_code).
 static unsigned char *writable(void *address, size_t size) { return engine.host.writable_code(address, size); }
 
-// Points the `jmp rel32` at `site` elsewhere while other threads may be running it: one aligned
-// 4-byte store, which every CPU's instruction fetch sees whole (the old jump or the new one). Two
+// Changes 4 bytes of code at `field`, a 4-byte boundary, while other threads may be running it: one
+// aligned store, which every CPU's instruction fetch sees whole (the old bytes or the new ones). Two
 // stores, or one across a 4-byte boundary, could let a CPU fetch half of each and jump anywhere.
-static void set_rel32(uintptr_t site, int32_t rel32) {
-    __atomic_store_n((int32_t *)(void *)writable((unsigned char *)site + 1, 4), rel32, __ATOMIC_RELAXED);
+static void set_code32(uintptr_t field, int32_t value) {
+    __atomic_store_n((int32_t *)(void *)writable((unsigned char *)field, 4), value, __ATOMIC_RELAXED);
 }
+
+// Points the `jmp rel32` at `site` elsewhere while other threads may be running it (set_code32).
+static void set_rel32(uintptr_t site, int32_t rel32) { set_code32(site + 1, rel32); }
 
 // The stubs at the start of a bank: `jmp [rip + 0]` followed by the trampoline's address.
 static void write_header(unsigned char *bank) {
@@ -157,6 +160,7 @@ static void write_header(unsigned char *bank) {
         [X86_STUB_DIRECT] = (uintptr_t)x86_64_shadow_direct_trampoline,
         [X86_STUB_SYSCALL] = (uintptr_t)x86_64_shadow_syscall_trampoline,
         [X86_STUB_TRAP] = (uintptr_t)x86_64_shadow_trap_trampoline,
+        [X86_STUB_LEARN] = (uintptr_t)x86_64_shadow_learn_trampoline,
     };
     _Static_assert(X86_BANK_TABLE_SLOT + 8 <= X86_BANK_HEADER_BYTES, "bank header");
     bank = writable(bank, X86_BANK_HEADER_BYTES);
@@ -682,6 +686,7 @@ static X86TranslateRequest block_request(size_t bank_idx, uintptr_t shadow_base,
         .direct_tramp = stub(bank, X86_STUB_DIRECT),
         .syscall_tramp = stub(bank, X86_STUB_SYSCALL),
         .trap_tramp = stub(bank, X86_STUB_TRAP),
+        .learn_tramp = stub(bank, X86_STUB_LEARN),
         .table_slot = (uintptr_t)bank + X86_BANK_TABLE_SLOT,
         .cell_top = (uintptr_t)bank + X86_BANK_BYTES - engine.bank_cells[bank_idx],
         .insn_actions = engine.host.policy.actions,
@@ -1090,8 +1095,62 @@ static void link_block(uintptr_t patch_site, const X86Block *b) {
     ++engine.stats.direct_patches;
 }
 
+// The site whose jumps A and B are at learn_jump and link_jump compares no more: it goes to the
+// lookup for every target (shadow_emit.c, emit_inline_compare).
+static void skip_compare(uintptr_t learn_jump, uintptr_t link_jump) {
+    uintptr_t word;
+    int32_t value;
+    if (x86_64_inline_skip(learn_jump, link_jump, &word, &value)) set_code32(word, value);
+    set_rel32(learn_jump, (int32_t)(link_jump - learn_jump));
+}
+
+// An inline target site (shadow_emit.c, emit_inline_compare) took the guest RIP of block b
+// (NULL: none to keep). The first target it takes is the one the engine learns for it: B leads to
+// b's translation and the compare's D to b's RIP, when b is immutable and the two reach. D changes
+// only once, from X86_INLINE_UNLEARNED, and before B: a thread that sees the new B with the old D
+// compares with an address no code runs at, and goes to b's block only with b's RIP in hand. B's
+// link is undone as a direct exit's is (DirectPatch); then the site goes to the lookup for every
+// target. A site whose block is mutable has none (its code is never rewritten).
+//
+// Every other target the site takes is a miss, which the engine counts in the word before the
+// site's stub (emit_learn_stub). At X86_INLINE_MISSES, or at once when the first target cannot be
+// linked, the site's compare is skipped, and A leads to the lookup: the site never asks again.
+static void learn_site(uintptr_t learn_jump, uintptr_t link_jump, const X86Block *b) {
+    const unsigned char *a = (const unsigned char *)learn_jump;
+    int32_t a_rel, lookup_rel = (int32_t)(link_jump - learn_jump), learned;
+    memcpy(&a_rel, a + 1, 4);
+    if (a[0] != 0xe9u || a_rel == lookup_rel) return; // skipped already, for another thread
+    memcpy(&learned, (const void *)(learn_jump - X86_INLINE_COMPARE_BACK), 4);
+    if (learned == X86_INLINE_UNLEARNED) {
+        int32_t orig_rel, new_rel;
+        int64_t compare = -(int64_t)(b ? b->guest_rip : 0);
+        ++engine.stats.inline_sites;
+        if (b && !b->transient && b->immutable && compare >= INT32_MIN && compare <= INT32_MAX &&
+            rel32_to((const unsigned char *)link_jump, b->shadow_pc, &orig_rel, &new_rel) &&
+            !add_patch(link_jump, orig_rel, b->guest_rip, b->guest_bytes)) {
+            set_code32(learn_jump - X86_INLINE_COMPARE_BACK, (int32_t)compare);
+            set_rel32(link_jump, new_rel);
+            ++engine.stats.inline_links;
+        } else {
+            skip_compare(learn_jump, link_jump);
+            ++engine.stats.inline_skips;
+        }
+        return;
+    }
+    if (b && b->guest_rip == (uint64_t)-(int64_t)learned) return; // it compared before D was set
+    uintptr_t misses = learn_jump + 5 + (uintptr_t)(intptr_t)a_rel - 4;
+    int32_t count;
+    memcpy(&count, (const void *)misses, 4);
+    set_code32(misses, ++count);
+    if (count >= X86_INLINE_MISSES) {
+        skip_compare(learn_jump, link_jump);
+        ++engine.stats.inline_skips;
+    }
+}
+
 // The translation to continue the thread at, at state->saved_rip, linking the direct branch at
-// patch_site (or 0) to it. Code the guest cannot execute raises SIGSEGV there when the host takes
+// patch_site (or 0) to it, or learning the inline target site whose jumps are at learn_jump and
+// link_jump (or 0). Code the guest cannot execute raises SIGSEGV there when the host takes
 // signals (Linux reports the jump's target as the faulting RIP and address); otherwise it ends
 // the process.
 // A thread that goes back to code translated already (after a system call, nearly always) finds
@@ -1119,8 +1178,9 @@ static uintptr_t continue_unlocked(X86ThreadState *state) {
     return 0;
 }
 
-static uintptr_t continue_at(X86ThreadState *state, uintptr_t patch_site) {
-    if (!patch_site && state->segment_selectors[1] != X86_USER32_CS) {
+static uintptr_t continue_learning(X86ThreadState *state, uintptr_t patch_site, uintptr_t learn_jump,
+                                   uintptr_t link_jump) {
+    if (!patch_site && !learn_jump && state->segment_selectors[1] != X86_USER32_CS) {
         uintptr_t pc = continue_unlocked(state);
         if (pc) return pc;
     }
@@ -1129,7 +1189,7 @@ static uintptr_t continue_at(X86ThreadState *state, uintptr_t patch_site) {
             if (__atomic_exchange_n(&state->safe_point, 0, __ATOMIC_SEQ_CST) && engine.host.safe_point)
                 engine.host.safe_point(state, NULL);
             if (state->segment_selectors[1] == X86_USER32_CS) engine.host.run_compat(state);
-            patch_site = 0;
+            patch_site = learn_jump = 0;
             continue;
         }
         uint64_t rip = state->saved_rip;
@@ -1143,7 +1203,7 @@ static uintptr_t continue_at(X86ThreadState *state, uintptr_t patch_site) {
             x86_shadow_unlock();
             raise_guest_signal(state, (X86ShadowSignal){
                 .signal = LINUX_SIGSEGV, .code = mapped ? LINUX_SEGV_ACCERR : LINUX_SEGV_MAPERR, .address = rip});
-            patch_site = 0; // the thread continues in its handler now
+            patch_site = learn_jump = 0; // the thread continues in its handler now
             continue;
         }
         X86Block *b = find_or_translate_locked(rip, patch_site ? "direct branch" : "jump");
@@ -1155,11 +1215,16 @@ static uintptr_t continue_at(X86ThreadState *state, uintptr_t patch_site) {
         // emptied for reuse since (recycle_locked).
         if (!b->transient) publish_table_slot(rip, b->shadow_pc);
         if (patch_site && state->epoch > engine.retired_epoch && !b->transient) link_block(patch_site, b);
+        if (learn_jump && state->epoch > engine.retired_epoch) learn_site(learn_jump, link_jump, b);
         uintptr_t pc = b->shadow_pc;
         leave_locked(state);
         x86_shadow_unlock();
         return pc;
     }
+}
+
+static uintptr_t continue_at(X86ThreadState *state, uintptr_t patch_site) {
+    return continue_learning(state, patch_site, 0, 0);
 }
 
 uintptr_t x86_shadow_continue(X86ThreadState *state) { return continue_at(state, 0); }
@@ -1173,6 +1238,12 @@ uintptr_t x86_64_shadow_resolve_indirect(X86ThreadState *state, uint64_t guest_r
 uintptr_t x86_64_shadow_resolve_direct(X86ThreadState *state, uintptr_t patch_site, uint64_t target_rip) {
     state->saved_rip = target_rip;
     return continue_at(state, patch_site);
+}
+
+uintptr_t x86_64_shadow_resolve_learn(X86ThreadState *state, uintptr_t learn_jump, uintptr_t link_jump,
+                                      uint64_t target_rip) {
+    state->saved_rip = target_rip;
+    return continue_learning(state, 0, learn_jump, link_jump);
 }
 
 uintptr_t x86_64_shadow_handle_trap(X86ThreadState *state, uint64_t guest_rip, uint64_t info) {
@@ -1611,20 +1682,22 @@ void x86_shadow_print_stats(void) {
     fprintf(stderr,
             "elfrun-x86-shadow: stats blocks=%llu direct_patches=%llu invalidations=%llu "
             "watch_faults=%llu shared_drops=%llu traps=%llu lookups=%llu indirect_misses=%llu recycles=%llu "
-            "shadow_bytes=%llu "
+            "inline_sites=%llu inline_links=%llu inline_skips=%llu shadow_bytes=%llu "
             "bank_reserved=%llu bank_committed=%llu metadata_bytes=%llu table_bytes=%llu\n",
             (unsigned long long)s.blocks_translated,
             (unsigned long long)s.direct_patches, (unsigned long long)s.invalidations,
             (unsigned long long)s.write_watch_faults, (unsigned long long)s.shared_code_drops,
             (unsigned long long)s.traps, (unsigned long long)s.lookups,
             (unsigned long long)s.indirect_misses, (unsigned long long)s.recycles,
+            (unsigned long long)s.inline_sites, (unsigned long long)s.inline_links,
+            (unsigned long long)s.inline_skips,
             (unsigned long long)s.shadow_bytes_used,
             (unsigned long long)s.bank_bytes_reserved, (unsigned long long)s.bank_bytes_committed,
             (unsigned long long)s.metadata_bytes, (unsigned long long)TABLE_ENTRY_BYTES);
 #if X86_SHADOW_COUNTERS
     // The counting build: how each kind of indirect branch found its target (shadow_emit.h).
     static const char *const kinds[X86_SITE_KINDS] = {"ret", "call", "jmp", "exit"};
-    static const char *const ways[X86_FOUND_WAYS] = {"cell", "table", "miss"};
+    static const char *const ways[X86_FOUND_WAYS] = {"inline", "cell", "table", "miss"};
     fprintf(stderr, "elfrun-x86-shadow: counts");
     for (size_t k = 0; k < X86_SITE_KINDS; ++k)
         for (size_t w = 0; w < X86_FOUND_WAYS; ++w)
