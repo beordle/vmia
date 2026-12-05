@@ -3,7 +3,7 @@
 .text
 _start:
     mov $9, %eax
-    xor %edi, %edi
+    movabs $0x400000000000, %rdi /* 64-bit placement hint */
     mov $(768 << 20), %esi
     mov $3, %edx
     mov $0x22, %r10d /* MAP_PRIVATE | MAP_ANONYMOUS */

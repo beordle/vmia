@@ -15,6 +15,39 @@ _start:
     cmp $-17, %rax /* EEXIST */
     jne fail
 
+    /* A 64-bit loader can reserve a 32-bit image without MAP_32BIT. */
+    mov $9, %eax
+    xor %edi, %edi
+    mov $(96 << 20), %esi
+    mov $3, %edx
+    mov $0x22, %r10d /* MAP_PRIVATE | MAP_ANONYMOUS */
+    mov $-1, %r8
+    xor %r9d, %r9d
+    syscall
+    test %rax, %rax
+    js fail
+    mov %rax, %r12
+    lea (96 << 20)(%r12), %rax
+    mov $0x80000000, %edx
+    cmp %rdx, %rax
+    ja fail
+
+    mov $25, %eax /* mremap */
+    mov %r12, %rdi
+    mov $(96 << 20), %esi
+    mov $(80 << 20), %edx
+    xor %r10d, %r10d
+    syscall
+    cmp %r12, %rax
+    jne fail
+
+    mov $11, %eax /* munmap */
+    mov %r12, %rdi
+    mov $(80 << 20), %esi
+    syscall
+    test %eax, %eax
+    jnz fail
+
     mov $9, %eax
     xor %edi, %edi
     mov $12288, %esi

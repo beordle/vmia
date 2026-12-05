@@ -223,7 +223,7 @@ static int advise(const MmSpace *space, uint64_t start, uint64_t size, uint64_t 
         uint64_t length = (end < limit ? end : limit) - start;
         if ((region.permissions & (GUEST_ANONYMOUS | GUEST_SHARED)) == GUEST_ANONYMOUS) {
             // Darwin's MADV_DONTNEED is a paging hint. Linux requires zeroes for private anonymous memory.
-            int error = map(space, start, length, mm_host_access(region.permissions), 0, NULL, 0);
+            int error = map(space, start, length, mm_host_access(region.permissions), MM_REPLACE, NULL, 0);
             if (error) return error;
         } else {
             if (!(region.permissions & GUEST_SHARED) || advice == FREE) return -LINUX_EINVAL;
@@ -351,6 +351,17 @@ int64_t darwin_x86_memory_call(DarwinX86Memory *address_space, const GuestFdTabl
             low.high = low.map_32bit_limit;
             return map_guest(&low, files, args);
         }
+#ifdef VMIA_X86_COMPAT_UNICORN
+        // A 64-bit loader can use an unconstrained anonymous allocation to reserve a
+        // 32-bit image. Prefer guest addresses representable by either execution mode.
+        if (!args[0] && (args[3] & LINUX_MAP_ANONYMOUS)) {
+            MmSpace low = full;
+            low.low = UINT64_C(0x10000000);
+            low.high = low.map_32bit_limit;
+            int64_t result = map_guest(&low, files, args);
+            if (result != -LINUX_ENOMEM) return result;
+        }
+#endif
         int64_t result = map_guest(space, files, args);
         if (result == -LINUX_ENOMEM) result = map_guest(&overflow, files, args);
         return result;
@@ -360,8 +371,9 @@ int64_t darwin_x86_memory_call(DarwinX86Memory *address_space, const GuestFdTabl
     case GUEST_MREMAP: {
         enum { MREMAP_FIXED_LINUX = 2 };
         if (args[3] & MREMAP_FIXED_LINUX) return mm_remap(&full, args);
-        MmSpace resize = *space;
-        resize.high = overflow.high;
+        int low_mapping = args[0] < full.map_32bit_limit;
+        MmSpace resize = low_mapping ? full : *space;
+        resize.high = low_mapping ? full.map_32bit_limit : overflow.high;
         return mm_remap(&resize, args);
     }
     case GUEST_MSYNC: return mm_sync(&full, args[0], args[1], args[2]);
