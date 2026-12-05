@@ -25,12 +25,6 @@ _start:
     jne fail
 
     mov $9, %eax
-    mov $8, %edx
-    syscall
-    cmp $-22, %rax
-    jne fail
-    mov $9, %eax
-    mov $3, %edx
     mov $1, %r9d
     syscall
     cmp $-22, %rax
