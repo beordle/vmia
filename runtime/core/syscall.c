@@ -253,12 +253,15 @@ static int64_t io_vectors(KernelTask *task, const GuestHost *host, const uint64_
     int error = stream_fd_error(host->files, fd, writing && offset < 0);
     if (error) return error;
     if (args[2] > MAX_VECTORS) return -LINUX_EINVAL;
-    if (!args[2]) return 0;
+    // Positioned I/O checks the file's capability even when there are no vectors.
+    if (!args[2] && offset < 0) return 0;
     GuestAddress address = {args[1]};
     size_t bytes = (size_t)args[2] * sizeof(GuestIOVec);
-    if (guest_memory_prefix(memory, address, bytes, GUEST_READ) != bytes) return -LINUX_EFAULT;
     GuestIOVec vectors[MAX_VECTORS];
-    memcpy(vectors, guest_memory_data(memory, address.value), bytes);
+    if (bytes) {
+        if (guest_memory_prefix(memory, address, bytes, GUEST_READ) != bytes) return -LINUX_EFAULT;
+        memcpy(vectors, guest_memory_data(memory, address.value), bytes);
+    }
     size_t count = 0;
     size_t remaining = (size_t)INT32_MAX & ~(memory->page_size - 1);
     while (count < args[2] && remaining) {
