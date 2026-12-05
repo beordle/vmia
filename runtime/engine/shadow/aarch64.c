@@ -21,6 +21,11 @@ enum {
     REENTRY_INTERVAL_NS = 10 * 1000 * 1000,
 };
 
+// Translated code reaches its bank's header (the trampolines, at the bank's start) with a B, and
+// the code of one translation, stubs included, with CBZ and B.cond: no veneers.
+_Static_assert(STATIC_BANK_BYTES <= 128 << 20 && JIT_BANK_BYTES <= 128 << 20, "a bank is within B's reach");
+_Static_assert(RESERVE_PAGE_BYTES < 1 << 20, "a translation is within CBZ's reach");
+
 typedef struct AArch64CodeBank {
     unsigned char *base;
     size_t capacity;

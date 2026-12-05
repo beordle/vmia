@@ -48,7 +48,7 @@ typedef struct {
 } TargetSrc;
 
 // What goes out of line, after the page's code, for one guest instruction (emit_site_stubs).
-enum { SITE_BL, SITE_BLR, SITE_BR, SITE_RET };
+enum { SITE_BL, SITE_BLR, SITE_BR, SITE_RET, SITE_SVC, SITE_TRAP };
 
 typedef struct {
     uint32_t hot_idx;    // the instruction in line that branches to the stub
@@ -56,7 +56,7 @@ typedef struct {
     uint8_t kind;
     TargetSrc target;    // BLR, BR, RET
     uint64_t pc;
-    uint64_t target_pc;  // BL
+    uint64_t target_pc;  // BL; for a trap, its FN_TRAP_* kind
 } SiteStub;
 
 typedef struct {
@@ -148,10 +148,13 @@ static inline int vreg_slot(unsigned reg) {
     }
 }
 
+// A B to the bank header, which a bank keeps within B's ±128 MiB of all its code; a translation
+// placed out of reach fails (overflow) rather than branch elsewhere.
 static void emit_branch_to_bank(EmitCtx *c, size_t bank_offset) {
     uintptr_t cur = c->shadow_base + c->len * 4;
     uintptr_t dst = c->bank_base + bank_offset;
     int64_t delta = ((int64_t)dst - (int64_t)cur) / 4;
+    if (delta < -(INT64_C(1) << 25) || delta >= INT64_C(1) << 25) c->overflow = 1;
     emit(c, aarch64_encode_b(delta));
 }
 
@@ -357,13 +360,6 @@ static void emit_reg_offset_mem(EmitCtx *c, uint32_t insn, const RegPlan *plan) 
     if (n > 0) emit_vreg_epilogue(c, &wrap);
 }
 
-static void emit_trap_insn(EmitCtx *c, uint64_t guest_pc, uint64_t kind) {
-    emit_mov_imm64(c, 26, kind);
-    emit(c, str_x28(26, FN_TRAP_ARG));
-    emit_mov_imm64(c, 26, guest_pc);
-    emit_branch_to_bank(c, FN_BANK_TRAP);
-}
-
 static void patch(EmitCtx *c, size_t at, uint32_t insn) {
     if (at < c->len) c->out[at] = insn;
 }
@@ -377,6 +373,12 @@ static void emit_cross_branch_stub_ref(EmitCtx *c, uint64_t target_guest_pc) {
 }
 
 // ---- Indirect branches, calls and returns ------------------------------------------------------
+//
+// Everything but a branch in line goes out of line, after the page's code, in a stub of the guest
+// instruction's own (emit_site_stubs): calls, returns and indirect branches, and the ways out to
+// the engine, a system call (SVC #0: the next pc in x26, to FN_BANK_SYSCALL) and a trap (its kind
+// in FN_TRAP_ARG, its pc in x26, to FN_BANK_TRAP); so that the page's hot code holds no exit's
+// sequence.
 //
 // (shadow_abi.h has the registers.) A guest BL is a host `bl` to a stub of its own, after the page's
 // code, which sets x30 to the guest's return address and branches to the target; a BLR the same,
@@ -579,6 +581,10 @@ static void add_site(EmitCtx *c, int kind, uint64_t pc, TargetSrc target, uint64
     emit(c, FN_NOP); // a branch to the stub (emit_site_stubs)
 }
 
+static void emit_trap_insn(EmitCtx *c, uint64_t guest_pc, uint64_t kind) {
+    add_site(c, SITE_TRAP, guest_pc, (TargetSrc){.slot = -1}, kind);
+}
+
 static void emit_site_stubs(EmitCtx *c) {
     for (size_t i = 0; i < c->site_count; ++i) {
         SiteStub site = c->sites[i];
@@ -586,6 +592,18 @@ static void emit_site_stubs(EmitCtx *c) {
         c->stub_pcs[c->stub_pc_count++] = (AArch64LowStubPC){.start_off = (uint32_t)(at * 4), .guest_word = site.guest_word};
         int call = site.kind == SITE_BL || site.kind == SITE_BLR;
         patch(c, site.hot_idx, (call ? 0x94000000u : 0x14000000u) | (((uint32_t)(at - site.hot_idx)) & 0x03ffffffu));
+        if (site.kind == SITE_SVC) {
+            emit_mov_imm64(c, 26, site.pc + 4);
+            emit_branch_to_bank(c, FN_BANK_SYSCALL);
+            continue;
+        }
+        if (site.kind == SITE_TRAP) {
+            emit_mov_imm64(c, 26, site.target_pc);
+            emit(c, str_x28(26, FN_TRAP_ARG));
+            emit_mov_imm64(c, 26, site.pc);
+            emit_branch_to_bank(c, FN_BANK_TRAP);
+            continue;
+        }
         if (call) emit_ret_push(c, site.pc + 4);
         else if (site.kind == SITE_RET && site.target.slot < 0 && site.target.reg != 31) emit_ret_pop(c, site.target.reg);
         if (site.kind == SITE_BL) {
@@ -921,8 +939,7 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
         }
         if ((insn & 0xffe0001fu) == 0xd4000001u) {
             if (insn == FN_LINUX_SVC) {
-                emit_mov_imm64(c, 26, pc + 4);
-                emit_branch_to_bank(c, FN_BANK_SYSCALL);
+                add_site(c, SITE_SVC, pc, (TargetSrc){.slot = -1}, 0);
             } else {
                 emit_trap_insn(c, pc, FN_TRAP_RAW_SVC);
             }
