@@ -46,6 +46,8 @@ enum {
     // Enumerate the instance's authorized guest serial slots, or open one slot in the requester.
     KERNEL_BROKER_SERIAL_LIST = 9,
     KERNEL_BROKER_SERIAL_OPEN = 10,
+    // Set whether the instance's host audio endpoints are attached (handle is 0 or 1).
+    KERNEL_BROKER_AUDIO_ROUTE = 11,
 };
 
 enum { KERNEL_BROKER_FETCH_RELEASE = 1 };

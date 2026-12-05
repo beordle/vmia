@@ -194,6 +194,15 @@ On Apple Silicon, install Alpine's `eudev` into the desktop rootfs at build time
 
 `elfrun run --audio` connects an instance's shared `/tmp/.vmia-audio` FIFOs to the Windows default playback and capture devices through the launcher. Playback is stereo and capture is mono. Both use signed 16-bit PCM at 48 kHz. The launcher opens the microphone while the guest audio service publishes its recording marker. A packed rootfs keeps the guest's audio FIFOs in the runtime's shared tmpfs.
 
+Start the instance with `--audio --control vmia-audio` to switch both endpoints from a second terminal.
+
+```powershell
+.\elfrun.exe control vmia-audio audio-detach
+.\elfrun.exe control vmia-audio audio-attach
+```
+
+While detached, the launcher closes both WinMM endpoints, discards playback at its normal rate, and provides timed silence to active microphone streams. Reattaching lets the launcher open the current Windows defaults as the guest needs them. The guest PulseAudio connections stay open across both commands.
+
 Install `pulseaudio` and `pulseaudio-utils` in the x86-64 Alpine rootfs before packing it. Install [the guest PulseAudio configuration](legacy/macos/audio/default.pa) at `/etc/vmia/audio.pa` and [the service script](legacy/macos/audio/service.sh) at `/usr/libexec/vmia-audio-service`. In the guest entry script, give PulseAudio a writable home, create its runtime directory, and start the service before launching the app.
 
 ```sh
@@ -208,6 +217,13 @@ done
 ```
 
 For the CrossOver regression, build with `runtime/tools/build_windows.sh --engine-test` and compile the camera fixture as a static PIE. Launch it with `tests/elf-runtime/usb_camera.py windows`, passing `--wine` and `--bottle`. For the combined test, compile `usb_camera.c` with `-Dmain=camera_main`, link it with [usb_camera_audio.c](../tests/elf-runtime/fixtures/usb_camera_audio.c) and `-pthread` as `ROOTFS/probe`, then add `--audio` to the regression command. The probe checks for non-silent host microphone data before, during and after the camera unplug, and the launcher reports completed WinMM playback bytes.
+
+The [audio hotplug regression](../tests/elf-runtime/windows_audio_hotplug.py) uses `gst-launch-1.0` with the `coreelements`, `audiotestsrc`, and `pulseaudio` plugins. Install Alpine's `gstreamer-tools`, `gst-plugins-base`, and `gst-plugins-good` packages in the test rootfs. Link the three plugins into `/usr/lib/vmia-gst-probe` inside the rootfs before packing it. The regression checks silent capture and discarded playback while detached, then verifies live capture, host playback, and the original process and PulseAudio stream identities after reattachment.
+
+```sh
+python3 tests/elf-runtime/windows_audio_hotplug.py "$windows_worker" "$rootfs_pack" "$busybox_elf" \
+  --wine "$crossover_wine" --bottle "$crossover_bottle" --out work/windows-audio-hotplug
+```
 
 ### macOS Qt desktop checkpoints
 
