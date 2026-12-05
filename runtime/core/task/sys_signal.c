@@ -516,6 +516,8 @@ static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int i
 static void force_signal(KernelTask *task, const LinuxSignalfdSiginfo *info);
 
 void kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result) {
+    int no_restart = task->syscall_no_restart;
+    task->syscall_no_restart = 0;
     if (task->seccomp_trap.ssi_signo) {
         LinuxSignalfdSiginfo info = task->seccomp_trap;
         task->seccomp_trap.ssi_signo = 0;
@@ -532,7 +534,7 @@ void kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result) {
     if (!regs || !delivers(task->process)) return;
     task->regs = NULL;
     const GuestAbi *abi = task->process->abi;
-    GuestRestart restart = abi->restart_kind(number);
+    GuestRestart restart = no_restart ? GUEST_RESTART_NEVER : abi->restart_kind(number);
     if (result == -LINUX_ERESTARTNOINTR) {
         // Started again in any case: with a handler after it, or at once (deliver).
         restart = GUEST_RESTART_ALWAYS;

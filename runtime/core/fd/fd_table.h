@@ -151,6 +151,12 @@ typedef struct KernelFileOps {
     // guest_socket_operation; `operation` is a GuestOperation): a socket that core/ keeps whole
     // (AF_UNIX, core/net/unix_socket.c). When set, the slots above are not used.
     int64_t (*socket_call)(void *obj, const struct GuestSockets *sockets, unsigned operation, const uint64_t args[6]);
+    // Single sendmsg on a socket that takes socket calls whole, with optional short-send status.
+    int64_t (*socket_sendmsg)(void *obj, const struct GuestSockets *sockets, uint64_t address, uint32_t flags,
+                              int *short_send);
+    // Pending SO_ERROR for batched receives. Zero takes and clears it. A positive Linux errno
+    // stores it and returns 0. A negative result means the operation itself failed.
+    int (*socket_error)(void *obj, int error);
     // The name readlink("/proc/self/fd/N") shows for an open file that no file system names
     // (KernelFsOps.describe_file names the others): Linux's "pipe:[ino]", "socket:[ino]" or
     // "anon_inode:[eventfd]", written NUL-terminated (kernel_file_inode_name,
