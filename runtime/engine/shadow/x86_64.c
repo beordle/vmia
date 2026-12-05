@@ -32,7 +32,8 @@ typedef struct X86Block {
     struct X86Block *next_all;
 } X86Block;
 
-// A direct branch linked to a block, and how to undo it.
+// A direct branch linked to a block, and how to undo it: patch_site is the address of the rel32 of
+// its `jmp` or `jcc` (shadow_emit.c, emit_exit_jmp and emit_exit_jcc).
 typedef struct DirectPatch {
     uintptr_t patch_site;
     int32_t orig_rel32;
@@ -902,11 +903,10 @@ static void drop_retired_locked(void) {
     DirectPatch **pslot = &engine.patches;
     while (*pslot) {
         DirectPatch *p = *pslot;
-        unsigned char *site = (unsigned char *)p->patch_site;
         int32_t rel;
-        memcpy(&rel, site + 1, 4);
-        int into = in_retired(p->patch_site + 5 + (uintptr_t)(intptr_t)rel);
-        if (into) set_rel32(p->patch_site, p->orig_rel32);
+        memcpy(&rel, (const void *)p->patch_site, 4);
+        int into = in_retired(p->patch_site + 4 + (uintptr_t)(intptr_t)rel);
+        if (into) set_code32(p->patch_site, p->orig_rel32);
         if (into || in_retired(p->patch_site)) {
             *pslot = p->next;
             free_record(p, sizeof(*p));
@@ -1072,26 +1072,28 @@ static int add_patch(uintptr_t patch_site, int32_t orig_rel32, uint64_t target_r
     return 0;
 }
 
-// The rel32 that points the `jmp rel32` at `site` to `target`, and the one it has now: 1 when
-// they differ and the jump reaches, 0 when it is not to be patched. Only a rel32 at a 4-byte
-// boundary is (set_rel32): the translator aligns those of the exits it lets the engine link.
-static int rel32_to(const unsigned char *site, uintptr_t target, int32_t *orig_rel32, int32_t *rel32) {
-    int64_t delta = (int64_t)target - (int64_t)((uintptr_t)site + 5);
-    if (delta < INT32_MIN || delta > INT32_MAX || site[0] != 0xe9u || ((uintptr_t)site + 1) % 4) return 0;
-    memcpy(orig_rel32, site + 1, 4);
+// The rel32 at `field` of a `jmp rel32` or `jcc rel32` that points it to `target`, and the one it
+// has now: 1 when they differ and the branch reaches, 0 when it is not to be patched. Only a rel32
+// at a 4-byte boundary is (set_code32): the translator aligns those of the exits it lets the
+// engine link. XBEGIN's, whose opcode is neither, never is.
+static int rel32_to(uintptr_t field, uintptr_t target, int32_t *orig_rel32, int32_t *rel32) {
+    const unsigned char *op = (const unsigned char *)field;
+    int64_t delta = (int64_t)target - (int64_t)(field + 4);
+    int branch = op[-1] == 0xe9u || (op[-2] == 0x0fu && (op[-1] & 0xf0u) == 0x80u);
+    if (delta < INT32_MIN || delta > INT32_MAX || !branch || field % 4) return 0;
+    memcpy(orig_rel32, op, 4);
     *rel32 = (int32_t)delta;
     return *orig_rel32 != *rel32;
 }
 
-// Points the `jmp rel32` at patch_site to block b, remembering how to undo it.
+// Points the branch whose rel32 is at patch_site to block b, remembering how to undo it.
 static void link_block(uintptr_t patch_site, const X86Block *b) {
     if (!b->immutable) return; // a mutable target can go away without its page being watched
-    unsigned char *site = (unsigned char *)patch_site;
     int32_t orig_rel, new_rel;
-    if (!rel32_to(site, b->shadow_pc, &orig_rel, &new_rel) ||
+    if (!rel32_to(patch_site, b->shadow_pc, &orig_rel, &new_rel) ||
         add_patch(patch_site, orig_rel, b->guest_rip, b->guest_bytes))
         return;
-    set_rel32(patch_site, new_rel);
+    set_code32(patch_site, new_rel);
     ++engine.stats.direct_patches;
 }
 
@@ -1126,8 +1128,8 @@ static void learn_site(uintptr_t learn_jump, uintptr_t link_jump, const X86Block
         int64_t compare = -(int64_t)(b ? b->guest_rip : 0);
         ++engine.stats.inline_sites;
         if (b && !b->transient && b->immutable && compare >= INT32_MIN && compare <= INT32_MAX &&
-            rel32_to((const unsigned char *)link_jump, b->shadow_pc, &orig_rel, &new_rel) &&
-            !add_patch(link_jump, orig_rel, b->guest_rip, b->guest_bytes)) {
+            rel32_to(link_jump + 1, b->shadow_pc, &orig_rel, &new_rel) &&
+            !add_patch(link_jump + 1, orig_rel, b->guest_rip, b->guest_bytes)) {
             set_code32(learn_jump - X86_INLINE_COMPARE_BACK, (int32_t)compare);
             set_rel32(link_jump, new_rel);
             ++engine.stats.inline_links;
@@ -1506,7 +1508,7 @@ static void invalidate_range_locked(uint64_t start, uint64_t size) {
             DirectPatch *p = *pslot;
             uint64_t p_end = p->target_rip + p->target_bytes;
             if (p->target_rip < end && p_end > start) {
-                set_rel32(p->patch_site, p->orig_rel32);
+                set_code32(p->patch_site, p->orig_rel32);
                 *pslot = p->next;
                 free_record(p, sizeof(*p));
             } else {

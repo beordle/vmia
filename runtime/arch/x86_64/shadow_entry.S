@@ -167,7 +167,7 @@ X86_SYM(x86_64_shadow_dispatch_indirect):
 //   rdx = X86ThreadState *state
 //   [rdx + X86_SCRATCH0] = guest rax
 //   [rdx + X86_SCRATCH1] = guest rdx
-//   [rdx + X86_SCRATCH3] = patch_site address (pointing to 5-byte `jmp rel32`)
+//   [rdx + X86_SCRATCH3] = patch_site: the address of the rel32 of the exit's `jmp` or `jcc`
 .p2align 4
 .globl X86_SYM(x86_64_shadow_direct_trampoline)
 X86_SYM(x86_64_shadow_direct_trampoline):
