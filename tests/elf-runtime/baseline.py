@@ -29,6 +29,7 @@ CAPABILITIES = {
     'memory.red-zone-x86-64': 'x86-64 红区',
     'rewrite.generated-code': '生成代码与内存权限',
     'thread.pthread-tls-join': '线程与 TLS',
+    'thread.x86-compat-atomics': 'x86 兼容模式共享原子操作',
     'signal.targeted-handler': '定向信号',
     'signal.cross-process-thread': '跨进程线程信号',
     'wine.cmd': 'Wine cmd.exe 冷启动',
