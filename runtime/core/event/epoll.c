@@ -1954,19 +1954,19 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
             uint32_t wait_events = edge_wait_events(w, res, &suppressed_host);
             if (wait_events)
                 hold_native(reg, w->file, res, wait_events, subs, &nsubs, natives, &nnatives, &suppressed_host);
-            if (res.kind == GUEST_FILE_KERNEL && res.ops && res.ops->wait_queue) {
+            if ((res.kind == GUEST_FILE_KERNEL || guest_socket_resource(res)) && res.ops && res.ops->wait_queue) {
                 KernelWaiterQueue *q_rd = res.ops->wait_queue(res.metadata, 0);
                 KernelWaiterQueue *q_wr = res.ops->wait_queue(res.metadata, 1);
                 if (q_rd && nsubs < max_subs) {
                     subs[nsubs].q = q_rd;
-                    subs[nsubs].ref = guest_fd_acquire(reg->files, w->fd);
+                    subs[nsubs].ref = guest_file_retain(w->file);
                     subs[nsubs].w = (KernelWaiter){.blocker = &blocker, .interest_mask = 0};
                     kernel_wq_add(q_rd, &subs[nsubs].w);
                     ++nsubs;
                 }
                 if (q_wr && q_wr != q_rd && nsubs < max_subs) {
                     subs[nsubs].q = q_wr;
-                    subs[nsubs].ref = guest_fd_acquire(reg->files, w->fd);
+                    subs[nsubs].ref = guest_file_retain(w->file);
                     subs[nsubs].w = (KernelWaiter){.blocker = &blocker, .interest_mask = 0};
                     kernel_wq_add(q_wr, &subs[nsubs].w);
                     ++nsubs;

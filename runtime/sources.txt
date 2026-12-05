@@ -143,6 +143,7 @@ include host/posix
 host/darwin/host_sync.c
 host/posix/host_memory.c
 host/posix/host_socket.c
+host/posix/poll_wait.c
 
 [host-linux]
 include host/posix
@@ -150,6 +151,7 @@ host/linux/host_sync.c
 host/linux/host_wake.c
 host/posix/host_memory.c
 host/posix/host_socket.c
+host/posix/poll_wait.c
 host/posix/host_file.c
 host/posix/host_events.c
 host/posix/interval_timer.c

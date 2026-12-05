@@ -24,6 +24,8 @@ struct SnapshotWriter;
 struct GuestSockets;
 struct KernelEpollRegistry;
 struct GuestFdResource;
+struct GuestMemory;
+struct GuestIOVec;
 typedef struct GuestFdTable GuestFdTable;
 typedef struct GuestFileDescription GuestFileDescription;
 typedef struct GuestFdResource GuestFdResource;
@@ -80,6 +82,10 @@ typedef struct KernelFileOps {
     // snapshot.
     int (*snapshot)(void *obj, struct SnapshotWriter *out);
     int64_t (*read)(void *obj, void *buf, size_t len, unsigned open_flags);
+    // Optional read/readv path for a description that owns its blocking and guest
+    // copy. Return nonzero with the syscall result, or zero to use the staged read.
+    int (*read_guest)(void *obj, const struct GuestMemory *memory, const struct GuestIOVec *vectors,
+                      size_t count, int64_t *result);
     int64_t (*write)(void *obj, const void *buf, size_t len, unsigned open_flags);
     int64_t (*pread)(void *obj, void *buf, size_t len, int64_t offset);
     int64_t (*pwrite)(void *obj, const void *buf, size_t len, int64_t offset);

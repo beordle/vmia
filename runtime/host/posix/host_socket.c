@@ -1,5 +1,7 @@
 #include "core/net/socket.h"
 #include "core/errno_map.h"
+#include "core/fd/fd_events.h"
+#include "poll_wait.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -27,6 +29,30 @@
 int64_t host_socket_stream_queued(uintptr_t native) {
     int bytes;
     return ioctl((int)native, FIONREAD, &bytes) ? -linux_errno_from_posix(errno) : bytes;
+}
+
+int64_t host_socket_datagram_queued(uintptr_t native) {
+#ifdef __APPLE__
+    int bytes;
+    socklen_t size = sizeof(bytes);
+    return getsockopt((int)native, SOL_SOCKET, SO_NREAD, &bytes, &size)
+        ? -linux_errno_from_posix(errno) : bytes;
+#else
+    int bytes;
+    return ioctl((int)native, FIONREAD, &bytes) ? -linux_errno_from_posix(errno) : bytes;
+#endif
+}
+
+int host_socket_udp_local(uintptr_t native, int family, void *address, uint32_t capacity) {
+    (void)family;
+    socklen_t length = capacity;
+    return getsockname((int)native, address, &length) ? -linux_errno_from_posix(errno) : (int)length;
+}
+
+void host_socket_wait(GuestFdResource resource, uint32_t events, KernelThreadBlocker *blocker, int64_t deadline) {
+    struct pollfd descriptors[2] = {{0}, {.fd = (int)guest_socket_handle(resource),
+                                         .events = events & GUEST_EVENT_OUT ? POLLOUT : POLLIN}};
+    host_posix_poll_wait(descriptors, 2, blocker, deadline);
 }
 
 static int stream_connection_state(uintptr_t native) {
@@ -72,6 +98,24 @@ int host_socket_stream_received_fin(uintptr_t native) {
 }
 
 #ifdef __APPLE__
+int host_socket_udp_has_input(uintptr_t native) {
+    int bytes;
+    socklen_t length = sizeof(bytes);
+    if (!getsockopt((int)native, SOL_SOCKET, SO_NREAD, &bytes, &length) && bytes > 0) return 1;
+    int packets;
+    length = sizeof(packets);
+    // A datagram with no payload is still one packet.
+    return getsockopt((int)native, SOL_SOCKET, SO_NUMRCVPKT, &packets, &length) || packets > 0;
+}
+
+int host_socket_udp_poll(uintptr_t native, uint32_t *ready, int take_error) {
+    int error = 0;
+    socklen_t length = sizeof(error);
+    if (take_error && getsockopt((int)native, SOL_SOCKET, SO_ERROR, &error, &length)) error = 0;
+    if (!host_socket_udp_has_input(native)) *ready &= ~(GUEST_EVENT_IN | GUEST_EVENT_RDNORM);
+    return linux_errno_from_posix(error);
+}
+
 int host_socket_stream_close_wait(uintptr_t native) {
 #ifdef HAVE_TCP_CONNECTION_STATE
     return stream_connection_state(native) == TCPS_CLOSE_WAIT;
@@ -124,6 +168,30 @@ int host_socket_set_linger(uintptr_t native, KernelSocketLinger linger) {
     const struct linger option = {.l_onoff = linger.enabled, .l_linger = linger.seconds};
     return setsockopt((int)native, SOL_SOCKET, name, &option, sizeof(option))
         ? -linux_errno_from_posix(errno) : 0;
+}
+
+int host_socket_set_udp_receive_buffer(uintptr_t native, int requested, int *budget) {
+    int bytes = requested;
+#ifdef __APPLE__
+    if (requested >= 0) {
+        // XNU charges the source address and ancillary data against the high-water mark.
+        // Leave room for the address and arrival timestamp in addition to the guest budget.
+        const int metadata = sizeof(struct sockaddr_storage) + CMSG_SPACE(sizeof(struct timeval));
+        bytes = *budget < INT_MAX - metadata ? *budget + metadata : INT_MAX;
+    }
+#endif
+    int result = setsockopt((int)native, SOL_SOCKET, SO_RCVBUF, &bytes, sizeof(bytes));
+#ifdef __APPLE__
+    // A large request can fit the host limit before adding Linux's accounting allowance.
+    if (result && errno == ENOBUFS && requested > 0 && bytes != requested)
+        result = setsockopt((int)native, SOL_SOCKET, SO_RCVBUF, &requested, sizeof(requested));
+#endif
+    if (result) return -linux_errno_from_posix(errno);
+#ifdef __linux__
+    socklen_t size = sizeof(bytes);
+    if (!getsockopt((int)native, SOL_SOCKET, SO_RCVBUF, &bytes, &size) && bytes > 0) *budget = bytes;
+#endif
+    return 0;
 }
 
 int host_socket_set_receive_timestamp(uintptr_t native, int enabled, int datagram) {
@@ -186,6 +254,31 @@ int64_t host_socket_receive(uintptr_t native, void *buffer, size_t size, int fla
     if (result < 0) return -linux_errno_from_posix(errno);
     if (peer_size) *peer_size = length;
     return result;
+}
+
+#ifdef __APPLE__
+static int connected_destination(int fd, const struct sockaddr *destination, uint32_t size) {
+    struct sockaddr_storage peer = {0};
+    socklen_t length = sizeof(peer);
+    return destination && (destination->sa_family == AF_INET || destination->sa_family == AF_INET6) &&
+           !getpeername(fd, (struct sockaddr *)&peer, &length) &&
+           length == size && !memcmp(destination, &peer, size);
+}
+#endif
+
+int64_t host_socket_send_packet(uintptr_t native, const void *buffer, size_t size, int flags,
+                                const void *peer, uint32_t peer_size) {
+    ssize_t result = sendto((int)native, buffer, size, flags, peer, peer_size);
+    if (result >= 0) return result;
+    int error = errno;
+#ifdef __APPLE__
+    // Darwin rejects an explicit address on a connected datagram socket even when it is its peer.
+    if (error == EISCONN && connected_destination((int)native, peer, peer_size)) {
+        result = send((int)native, buffer, size, flags);
+        return result < 0 ? -linux_errno_from_posix(errno) : result;
+    }
+#endif
+    return -linux_errno_from_posix(error);
 }
 
 void host_socket_close(uintptr_t native) { close((int)native); }

@@ -211,11 +211,11 @@
       },
       "net.udp-recvmmsg": {
         "result": "PASS",
-        "time": 1796500226.0
+        "time": 1796506239.439325
       },
       "net.tcp-recvmmsg": {
         "result": "PASS",
-        "time": 1796494808.0
+        "time": 1796508330.13647
       },
       "net.inet-socket-timeout": {
         "result": "PASS",
@@ -263,7 +263,7 @@
       },
       "net.tcp-inq": {
         "result": "PASS",
-        "time": 1796500226.0
+        "time": 1796508330.13647
       },
       "net.tcp-timestamp": {
         "result": "PASS",
@@ -271,14 +271,62 @@
       },
       "net.udp-timestamp": {
         "result": "PASS",
-        "time": 1796500226.0
+        "time": 1796506239.439325
+      },
+      "net.udp-queued-datagram": {
+        "result": "PASS",
+        "time": 1796500762.0
+      },
+      "net.udp-shutdown": {
+        "result": "PASS",
+        "time": 1796501976.0
+      },
+      "net.udp-destination": {
+        "result": "PASS",
+        "time": 1796502666.0
+      },
+      "net.udp-error-ready": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-error-queued": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-queued-peer": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-rcvbuf": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-rcvbuf-maximum": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.tcp-trunc": {
+        "result": "PASS",
+        "time": 1796508330.13647
+      },
+      "net.tcp-trunc-large": {
+        "result": "PASS",
+        "time": 1796508330.13647
+      },
+      "net.tcp-receive-large": {
+        "result": "PASS",
+        "time": 1796508330.13647
+      },
+      "net.tcp-read-large": {
+        "result": "PASS",
+        "time": 1796508330.13647
       }
     },
     "last_pass": {
-      "time": 1796500226.0,
-      "finished_at": "2026-12-05T19:50:26+00:00",
+      "time": 1796508330.13647,
+      "finished_at": "2026-12-05T22:05:30+00:00",
       "commit": "-",
-      "checks": 4
+      "checks": 6
     }
   },
   "linux-native-aarch64": {
@@ -385,7 +433,7 @@
       },
       "net.tcp-inq": {
         "result": "PASS",
-        "time": 1796500204.0
+        "time": 1796508253.719847
       },
       "net.tcp-timestamp": {
         "result": "PASS",
@@ -393,18 +441,70 @@
       },
       "net.udp-timestamp": {
         "result": "PASS",
-        "time": 1796500204.0
+        "time": 1796505839.772046
       },
       "net.udp-recvmmsg": {
         "result": "PASS",
-        "time": 1796500204.0
+        "time": 1796505839.772046
+      },
+      "net.udp-queued-datagram": {
+        "result": "PASS",
+        "time": 1796500675.0
+      },
+      "net.udp-shutdown": {
+        "result": "PASS",
+        "time": 1796501953.0
+      },
+      "net.udp-destination": {
+        "result": "PASS",
+        "time": 1796502648.0
+      },
+      "net.udp-error-ready": {
+        "result": "PASS",
+        "time": 1796505839.772046
+      },
+      "net.udp-error-queued": {
+        "result": "PASS",
+        "time": 1796505839.772046
+      },
+      "net.udp-queued-peer": {
+        "result": "PASS",
+        "time": 1796505839.772046
+      },
+      "net.udp-rcvbuf": {
+        "result": "PASS",
+        "time": 1796505839.772046
+      },
+      "net.udp-rcvbuf-maximum": {
+        "result": "PASS",
+        "time": 1796505839.772046
+      },
+      "net.tcp-trunc": {
+        "result": "PASS",
+        "time": 1796508253.719847
+      },
+      "net.tcp-trunc-large": {
+        "result": "PASS",
+        "time": 1796508253.719847
+      },
+      "net.tcp-receive-large": {
+        "result": "PASS",
+        "time": 1796508253.719847
+      },
+      "net.tcp-recvmmsg": {
+        "result": "PASS",
+        "time": 1796508253.719847
+      },
+      "net.tcp-read-large": {
+        "result": "PASS",
+        "time": 1796508253.719847
       }
     },
     "last_pass": {
-      "time": 1796500204.0,
-      "finished_at": "2026-12-05T19:50:04+00:00",
+      "time": 1796508253.719847,
+      "finished_at": "2026-12-05T22:04:13+00:00",
       "commit": "-",
-      "checks": 4
+      "checks": 6
     }
   },
   "linux-worker-x86_64": {
@@ -603,11 +703,11 @@
       },
       "net.udp-recvmmsg": {
         "result": "PASS",
-        "time": 1796500226.0
+        "time": 1796506239.439325
       },
       "net.tcp-recvmmsg": {
         "result": "PASS",
-        "time": 1796494808.0
+        "time": 1796508330.13647
       },
       "net.inet-socket-timeout": {
         "result": "PASS",
@@ -655,7 +755,7 @@
       },
       "net.tcp-inq": {
         "result": "PASS",
-        "time": 1796500226.0
+        "time": 1796508330.13647
       },
       "net.tcp-timestamp": {
         "result": "PASS",
@@ -663,14 +763,62 @@
       },
       "net.udp-timestamp": {
         "result": "PASS",
-        "time": 1796500226.0
+        "time": 1796506239.439325
+      },
+      "net.udp-queued-datagram": {
+        "result": "PASS",
+        "time": 1796500762.0
+      },
+      "net.udp-shutdown": {
+        "result": "PASS",
+        "time": 1796501976.0
+      },
+      "net.udp-destination": {
+        "result": "PASS",
+        "time": 1796502666.0
+      },
+      "net.udp-error-ready": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-error-queued": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-queued-peer": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-rcvbuf": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-rcvbuf-maximum": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.tcp-trunc": {
+        "result": "PASS",
+        "time": 1796508330.13647
+      },
+      "net.tcp-trunc-large": {
+        "result": "PASS",
+        "time": 1796508330.13647
+      },
+      "net.tcp-receive-large": {
+        "result": "PASS",
+        "time": 1796508330.13647
+      },
+      "net.tcp-read-large": {
+        "result": "PASS",
+        "time": 1796508330.13647
       }
     },
     "last_pass": {
-      "time": 1796500226.0,
-      "finished_at": "2026-12-05T19:50:26+00:00",
+      "time": 1796508330.13647,
+      "finished_at": "2026-12-05T22:05:30+00:00",
       "commit": "-",
-      "checks": 4
+      "checks": 6
     }
   },
   "linux-worker-aarch64": {
@@ -851,7 +999,7 @@
       },
       "net.tcp-inq": {
         "result": "PASS",
-        "time": 1796500228.241331
+        "time": 1796508337.655484
       },
       "net.tcp-timestamp": {
         "result": "FAIL",
@@ -859,18 +1007,70 @@
       },
       "net.udp-timestamp": {
         "result": "PASS",
-        "time": 1796500228.241331
+        "time": 1796506199.216871
       },
       "net.udp-recvmmsg": {
         "result": "PASS",
-        "time": 1796500228.241331
+        "time": 1796506199.216871
+      },
+      "net.udp-queued-datagram": {
+        "result": "PASS",
+        "time": 1796500691.17969
+      },
+      "net.udp-shutdown": {
+        "result": "PASS",
+        "time": 1796501969.058363
+      },
+      "net.udp-destination": {
+        "result": "PASS",
+        "time": 1796502660.897818
+      },
+      "net.udp-error-ready": {
+        "result": "PASS",
+        "time": 1796506199.216871
+      },
+      "net.udp-error-queued": {
+        "result": "PASS",
+        "time": 1796506199.216871
+      },
+      "net.udp-queued-peer": {
+        "result": "PASS",
+        "time": 1796506199.216871
+      },
+      "net.udp-rcvbuf": {
+        "result": "PASS",
+        "time": 1796506199.216871
+      },
+      "net.udp-rcvbuf-maximum": {
+        "result": "PASS",
+        "time": 1796506199.216871
+      },
+      "net.tcp-trunc": {
+        "result": "PASS",
+        "time": 1796508337.655484
+      },
+      "net.tcp-trunc-large": {
+        "result": "PASS",
+        "time": 1796508337.655484
+      },
+      "net.tcp-receive-large": {
+        "result": "PASS",
+        "time": 1796508337.655484
+      },
+      "net.tcp-recvmmsg": {
+        "result": "PASS",
+        "time": 1796508337.655484
+      },
+      "net.tcp-read-large": {
+        "result": "PASS",
+        "time": 1796508337.655484
       }
     },
     "last_pass": {
-      "time": 1796498797.533959,
-      "finished_at": "2026-12-05T19:26:37+00:00",
+      "time": 1796508337.655484,
+      "finished_at": "2026-12-05T22:05:37+00:00",
       "commit": "-",
-      "checks": 4
+      "checks": 6
     }
   },
   "macos-rosetta": {
@@ -1203,11 +1403,11 @@
       },
       "net.udp-recvmmsg": {
         "result": "PASS",
-        "time": 1796500214.148242
+        "time": 1796506245.459273
       },
       "net.tcp-recvmmsg": {
         "result": "PASS",
-        "time": 1796494802.076086
+        "time": 1796508343.140581
       },
       "net.inet-socket-timeout": {
         "result": "PASS",
@@ -1255,22 +1455,70 @@
       },
       "net.tcp-inq": {
         "result": "PASS",
-        "time": 1796500214.148242
+        "time": 1796508343.140581
       },
       "net.tcp-timestamp": {
         "result": "FAIL",
         "time": 1796500214.148242
       },
       "net.udp-timestamp": {
-        "result": "FAIL",
-        "time": 1796500214.148242
+        "result": "PASS",
+        "time": 1796506245.459273
+      },
+      "net.udp-queued-datagram": {
+        "result": "PASS",
+        "time": 1796500708.264398
+      },
+      "net.udp-shutdown": {
+        "result": "PASS",
+        "time": 1796501973.57569
+      },
+      "net.udp-destination": {
+        "result": "PASS",
+        "time": 1796502664.931728
+      },
+      "net.udp-error-ready": {
+        "result": "PASS",
+        "time": 1796506245.459273
+      },
+      "net.udp-error-queued": {
+        "result": "PASS",
+        "time": 1796506245.459273
+      },
+      "net.udp-queued-peer": {
+        "result": "PASS",
+        "time": 1796506245.459273
+      },
+      "net.udp-rcvbuf": {
+        "result": "PASS",
+        "time": 1796506245.459273
+      },
+      "net.udp-rcvbuf-maximum": {
+        "result": "PASS",
+        "time": 1796506245.459273
+      },
+      "net.tcp-trunc": {
+        "result": "PASS",
+        "time": 1796508343.140581
+      },
+      "net.tcp-trunc-large": {
+        "result": "PASS",
+        "time": 1796508343.140581
+      },
+      "net.tcp-receive-large": {
+        "result": "PASS",
+        "time": 1796508343.140581
+      },
+      "net.tcp-read-large": {
+        "result": "PASS",
+        "time": 1796508343.140581
       }
     },
     "last_pass": {
-      "time": 1796498803.442001,
-      "finished_at": "2026-12-05T19:26:43+00:00",
+      "time": 1796508343.140581,
+      "finished_at": "2026-12-05T22:05:43+00:00",
       "commit": "-",
-      "checks": 4
+      "checks": 6
     }
   },
   "windows-x64": {
