@@ -372,16 +372,16 @@
         "time": 1796483478.954311
       },
       "wine.eventlog": {
-        "result": "FAIL",
-        "time": 1796483416.901318
+        "result": "PASS",
+        "time": 1796483905.476377
       },
       "fs.directory-cookies": {
         "result": "PASS",
         "time": 1796483478.954311
       },
       "wine.cmd": {
-        "result": "FAIL",
-        "time": 1796483416.901318
+        "result": "PASS",
+        "time": 1796483767.685712
       },
       "fd.pipe-wake": {
         "result": "PASS",
@@ -429,10 +429,10 @@
       }
     },
     "last_pass": {
-      "time": 1796483478.954311,
-      "finished_at": "2026-12-05T15:11:18+00:00",
-      "commit": "1e6e5e87ccce335c5e49e7b83d3498c84059182f",
-      "checks": 13
+      "time": 1796483905.476377,
+      "finished_at": "2026-12-05T15:18:25+00:00",
+      "commit": "35c0068e58bd5f9c7a2cbf7e19202393e463811d",
+      "checks": 1
     }
   },
   "windows-crossover": {
