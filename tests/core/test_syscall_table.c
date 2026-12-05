@@ -6,12 +6,14 @@
 #include "errno_map.h"
 #include "guest.h"
 #include "core/event/kernel_lock.h"
+#include "core/mm/mm.h"
 #include "syscall_table.h"
 #include "core/task/task.h"
 
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 enum { NUMBERS = 512 };
 
@@ -161,6 +163,33 @@ static unsigned dispatched(uint64_t number, KernelTask *task) {
     return held_in_call;
 }
 
+static int mmap_collision(const uint64_t args[6]) {
+    CHECK_EQ(kernel_current->locks_held, KERNEL_HELD_MM_READ);
+    return args[0] == 0x10000;
+}
+
+static void check_noreplace_dispatch(KernelTask *task) {
+    static const GuestHost probe_host = {
+        .operation = record_operation,
+        .mmap_noreplace_collision = mmap_collision,
+    };
+    GuestSyscall call = {
+        .number = 9,
+        .args = {0x10000, 4096, 3, LINUX_MAP_FIXED_NOREPLACE | LINUX_MAP_ANONYMOUS | MAP_PRIVATE},
+    };
+    held_in_call = 0;
+    CHECK_EQ(linux_x86_64_syscall(task, &probe_host, &call).value, -LINUX_EEXIST);
+    CHECK_EQ(held_in_call, 0);
+    CHECK_EQ(task->locks_held, KERNEL_HELD_MM_READ);
+    kernel_lock_release(task);
+
+    call.args[0] = 0x20000;
+    CHECK_EQ(linux_x86_64_syscall(task, &probe_host, &call).value, 0);
+    CHECK_EQ(held_in_call, KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES);
+    CHECK_EQ(task->locks_held, held_in_call);
+    kernel_lock_release(task);
+}
+
 static void check_dispatch(void) {
     process = (KernelProcess){.machine = GUEST_X86_64, .memory = &memory};
     kernel_locks_init(&process.locks, KERNEL_LOCKS_FINE);
@@ -170,6 +199,7 @@ static void check_dispatch(void) {
     CHECK_EQ(dispatched(10, &task), KERNEL_HELD_MM_WRITE);                      // mprotect
     CHECK_EQ(dispatched(22, &task), KERNEL_HELD_MM_READ | KERNEL_HELD_FILES);   // pipe
     CHECK_EQ(dispatched(9, &task), KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES);   // mmap
+    check_noreplace_dispatch(&task);
     // A number the table does not list fails before anything is locked.
     GuestSyscall unknown = {.number = 500};
     CHECK_EQ(linux_x86_64_syscall(&task, &host, &unknown).value, -LINUX_ENOSYS);
