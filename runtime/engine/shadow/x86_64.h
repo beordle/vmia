@@ -274,6 +274,11 @@ typedef struct {
     uint64_t indirect_misses;
     // How often the banks were full, and emptied for reuse.
     uint64_t recycles;
+    // Inline target sites that learned their first target, of those the ones linked to it, and the
+    // ones that compare no more (their first target could not be linked, or they took others).
+    uint64_t inline_sites;
+    uint64_t inline_links;
+    uint64_t inline_skips;
 } X86ShadowStats;
 
 X86ShadowStats x86_shadow_stats(void);
