@@ -40,7 +40,7 @@ typedef struct {
     size_t literal_count;
     size_t lookup_offset; // X86TranslateResult.lookup_offset
     // The block's inline target site (emit_inline_compare), whose stub goes with the exits'.
-    struct { size_t learn_jump, link_jump; int32_t target_disp; } inline_site;
+    struct { size_t learn_jump, link_jump, hit_stub; int32_t target_disp; } inline_site;
     int has_inline_site;
 } X86Emit;
 
@@ -486,6 +486,25 @@ int x86_64_inline_skip(uintptr_t learn_jump, uintptr_t link_jump, uintptr_t *wor
     *word = at;
     memcpy(value, bytes, 4);
     return 1;
+}
+
+static void emit_exit_handover(X86Emit *e);
+
+// The other stub of an inline target site, where the engine points B while it diverts the thread
+// in the block (engine/shadow/x86_64.c, divert_locked): B's way to the first target, the one the
+// compare's D names, with every guest register as B finds them, to the engine as the learn stub
+// goes, which then links B again (learn_site). rax = -D: not and lea, which leave RFLAGS.
+static void emit_hit_stub(X86Emit *e) {
+    e->inline_site.hit_stub = e->len;
+    emit_exit_handover(e);
+    emit_movabs(e, 0, e->shadow_base + e->inline_site.learn_jump);
+    emit_store_mem_disp8(e, 2, X86_SCRATCH3, 0);
+    emit_movabs(e, 0, e->shadow_base + e->inline_site.link_jump);
+    emit_mem_disp32(e, 0x89u, 0, 2, X86_STAGE);
+    emit_rip_mem(e, 0x63u, 0, e->shadow_base + e->inline_site.learn_jump - X86_INLINE_COMPARE_BACK); // movsxd rax, D
+    eb(e, 0x48u); eb(e, 0xf7u); eb(e, 0xd0u);             // not rax
+    eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x40u); eb(e, 0x01u); // lea rax, [rax + 1]
+    emit_jmp_abs_via_disp_tramp(e, e->learn_tramp);
 }
 
 // Emit direct branch to `target_guest_rip`:
@@ -1288,7 +1307,10 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
     size_t stub_offset = e.len;
     for (size_t i = 0; i < exit_count; ++i)
         emit_direct_exit_stub(&e, exits[i]);
-    if (e.has_inline_site) emit_learn_stub(&e);
+    if (e.has_inline_site) {
+        emit_learn_stub(&e);
+        if (req->divert) emit_hit_stub(&e);
+    }
     emit_literals(&e);
 
     if (e.overflow) {
@@ -1306,6 +1328,9 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .boundary_count = boundary_count,
         .lookup_offset = e.lookup_offset,
         .stub_offset = stub_offset,
+        .inline_learn_offset = e.has_inline_site ? e.inline_site.learn_jump : 0,
+        .inline_link_offset = e.has_inline_site ? e.inline_site.link_jump : 0,
+        .inline_hit_stub_offset = e.has_inline_site && req->divert ? e.inline_site.hit_stub : 0,
     };
     for (size_t i = 0; i < exit_count; ++i)
         out->exits[i] = (X86BlockExit){.target_rip = exits[i].target_rip,

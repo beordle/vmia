@@ -87,6 +87,9 @@ static struct {
     uint64_t epoch;
     uint64_t retired_epoch; // the last epoch whose code was retired, 0 for none
     int recycling;
+    // Threads diverted toward a safe point that have not got there (X86ThreadState.diverted):
+    // while there are any, the engine links nothing, so that a thread's way out stays unlinked.
+    uint32_t diverting;
     KernelMutex pause_lock; // what a thread that waits for others sleeps on
     KernelCond pause;
 
@@ -576,14 +579,20 @@ void x86_shadow_thread_clone(X86ThreadState *child, const X86ThreadState *parent
     child->saved_rax = 0;
     if (rsp) child->saved_rsp = rsp;
     // What the parent was asked to stop for is the parent's, and so is its place in the list.
-    child->safe_point = child->stepping = 0;
+    child->safe_point = child->stepping = child->diverted = 0;
     child->fault_pc = 0;
     child->running = 0;
     child->next_thread = NULL;
     child->listed = 0;
 }
 
+// The thread got to its safe point, or went away: what diverted it is no longer needed.
+static void arrived(X86ThreadState *state) {
+    if (__atomic_exchange_n(&state->diverted, 0, __ATOMIC_SEQ_CST)) __atomic_sub_fetch(&engine.diverting, 1, __ATOMIC_SEQ_CST);
+}
+
 static void unlist_locked(X86ThreadState *state) {
+    arrived(state);
     for (X86ThreadState **link = &engine.threads; *link; link = &(*link)->next_thread)
         if (*link == state) {
             *link = state->next_thread;
@@ -605,6 +614,8 @@ static size_t reuse_retired_locked(void);
 
 void x86_shadow_thread_alone(X86ThreadState *state) {
     engine.threads = NULL;
+    engine.diverting = 0; // the other threads are not in the child
+    if (state) state->diverted = 0;
     if (state && state->listed) {
         state->next_thread = NULL;
         engine.threads = state;
@@ -678,6 +689,7 @@ static X86Block *record_block(uint64_t guest_rip, size_t guest_bytes, uintptr_t 
 static X86TranslateRequest block_request(size_t bank_idx, uintptr_t shadow_base, uint64_t guest_rip, size_t avail,
                                          int immutable) {
     const unsigned char *bank = engine.banks[bank_idx];
+    int divert = immutable && !engine.host.refresh_code && engine.host.pause_thread;
     return (X86TranslateRequest){
         .guest_rip = guest_rip,
         .bytes = (const unsigned char *)(uintptr_t)guest_rip,
@@ -694,7 +706,9 @@ static X86TranslateRequest block_request(size_t bank_idx, uintptr_t shadow_base,
         .isa = &engine.host.policy.isa,
         .immutable = immutable && !engine.host.refresh_code,
         .frames_on_stack = engine.host.frames_on_stack,
-        .poll_safe_points = engine.host.poll_safe_points,
+        // Code that does not change unlinks instead, where the host can (x86_shadow_divert_threads).
+        .divert = divert,
+        .poll_safe_points = engine.host.poll_safe_points && !divert,
     };
 }
 
@@ -1089,6 +1103,7 @@ static int rel32_to(uintptr_t field, uintptr_t target, int32_t *orig_rel32, int3
 // Points the branch whose rel32 is at patch_site to block b, remembering how to undo it.
 static void link_block(uintptr_t patch_site, const X86Block *b) {
     if (!b->immutable) return; // a mutable target can go away without its page being watched
+    if (__atomic_load_n(&engine.diverting, __ATOMIC_SEQ_CST)) return; // x86_shadow_divert_threads
     int32_t orig_rel, new_rel;
     if (!rel32_to(patch_site, b->shadow_pc, &orig_rel, &new_rel) ||
         add_patch(patch_site, orig_rel, b->guest_rip, b->guest_bytes))
@@ -1102,7 +1117,10 @@ static void link_block(uintptr_t patch_site, const X86Block *b) {
 static void skip_compare(uintptr_t learn_jump, uintptr_t link_jump) {
     uintptr_t word;
     int32_t value;
-    if (x86_64_inline_skip(learn_jump, link_jump, &word, &value)) set_code32(word, value);
+    if (x86_64_inline_skip(learn_jump, link_jump, &word, &value)) {
+        set_code32(word, value);
+        ++engine.stats.inline_skips;
+    }
     set_rel32(learn_jump, (int32_t)(link_jump - learn_jump));
 }
 
@@ -1117,7 +1135,12 @@ static void skip_compare(uintptr_t learn_jump, uintptr_t link_jump) {
 // Every other target the site takes is a miss, which the engine counts in the word before the
 // site's stub (emit_learn_stub). At X86_INLINE_MISSES, or at once when the first target cannot be
 // linked, the site's compare is skipped, and A leads to the lookup: the site never asks again.
+//
+// A site the engine diverted a thread out of (divert_locked) asks again, from A or from B's hit
+// stub: D stays, and B leads to the translation of D's target again where there is one, or to the
+// lookup.
 static void learn_site(uintptr_t learn_jump, uintptr_t link_jump, const X86Block *b) {
+    if (__atomic_load_n(&engine.diverting, __ATOMIC_SEQ_CST)) return; // x86_shadow_divert_threads
     const unsigned char *a = (const unsigned char *)learn_jump;
     int32_t a_rel, lookup_rel = (int32_t)(link_jump - learn_jump), learned;
     memcpy(&a_rel, a + 1, 4);
@@ -1135,18 +1158,30 @@ static void learn_site(uintptr_t learn_jump, uintptr_t link_jump, const X86Block
             ++engine.stats.inline_links;
         } else {
             skip_compare(learn_jump, link_jump);
-            ++engine.stats.inline_skips;
         }
         return;
     }
-    if (b && b->guest_rip == (uint64_t)-(int64_t)learned) return; // it compared before D was set
+    uint64_t first = (uint64_t)-(int64_t)learned;
+    int32_t b_rel;
+    memcpy(&b_rel, (const void *)(link_jump + 1), 4);
+    uintptr_t b_to = link_jump + 5 + (uintptr_t)(intptr_t)b_rel;
+    if (!b_rel || *(const uintptr_t *)(b_to - 8) != b_to) {
+        // B leads to the lookup (the link was undone) or to the hit stub (diverted): link it again.
+        const X86Block *to = b && b->guest_rip == first ? b : find_block(first);
+        int32_t orig_rel, new_rel = 0;
+        if (to && !to->transient && to->immutable && rel32_to(link_jump + 1, to->shadow_pc, &orig_rel, &new_rel) &&
+            !add_patch(link_jump + 1, 0, to->guest_rip, to->guest_bytes))
+            set_rel32(link_jump, new_rel);
+        else if (b_rel)
+            set_rel32(link_jump, 0);
+    }
+    if (b && b->guest_rip == first) return; // it compared before D was set, or came by B
     uintptr_t misses = learn_jump + 5 + (uintptr_t)(intptr_t)a_rel - 4;
     int32_t count;
     memcpy(&count, (const void *)misses, 4);
     set_code32(misses, ++count);
     if (count >= X86_INLINE_MISSES) {
         skip_compare(learn_jump, link_jump);
-        ++engine.stats.inline_skips;
     }
 }
 
@@ -1188,8 +1223,10 @@ static uintptr_t continue_learning(X86ThreadState *state, uintptr_t patch_site, 
     }
     for (;;) {
         if (state->segment_selectors[1] == X86_USER32_CS) {
-            if (__atomic_exchange_n(&state->safe_point, 0, __ATOMIC_SEQ_CST) && engine.host.safe_point)
-                engine.host.safe_point(state, NULL);
+            if (__atomic_exchange_n(&state->safe_point, 0, __ATOMIC_SEQ_CST)) {
+                arrived(state);
+                if (engine.host.safe_point) engine.host.safe_point(state, NULL);
+            }
             if (state->segment_selectors[1] == X86_USER32_CS) engine.host.run_compat(state);
             patch_site = learn_jump = 0;
             continue;
@@ -1477,6 +1514,112 @@ static void trace_fault(const X86ThreadState *state, uintptr_t pc, const X86Shad
             watched ? "watched" : released ? "released" : "not watched", mapped ? "mapped" : "unmapped", permissions);
 }
 
+// ---- Diverting threads toward safe points (x86_shadow_divert_threads) ------------------------
+//
+// (refactor/perf-shadow.md, step 11.)
+//
+// A host whose threads cannot be single-stepped (Windows: a single step builds an exception frame
+// below the guest's RSP) and whose blocks therefore polled for safe points at every entry pauses
+// the thread instead, and the engine unlinks the block the thread is paused in: each direct exit's
+// `jmp` or `jcc` goes back to its stub, and its inline target site's A to the site's learn stub
+// and B to its hit stub (shadow_emit.c), each one aligned 4-byte store, as linking makes them.
+// Every way out of the block then leads to the engine, which stops the thread at its safe point;
+// the stubs link the block again for the threads that pass later. No thread links anything until
+// the diverted ones got there (engine.diverting), so another thread cannot link a way out back
+// before the diverted one took it. A thread paused where its block's exits are behind it (in the
+// lookup of its indirect branch, from where the cell or the table take it to the next block) or
+// between blocks is left to run a little and paused again; one in a block of code that changes
+// (mutable) too, until it is in one that does not, or has polled its way to the safe point.
+
+// The block whose code holds `pc`, and the request that made it (find_instruction).
+static const X86Block *block_at_locked(uintptr_t pc, X86TranslateRequest *req) {
+    const X86Block *found = NULL;
+    for (const X86Block *b = engine.all_blocks; b && !found; b = b->next_all)
+        if (pc - (b->shadow_pc - X86_BLOCK_HEADER_BYTES) < b->code_bytes) found = b;
+    size_t bank_idx = 0;
+    while (found && bank_idx < engine.bank_count &&
+           found->shadow_pc - (uintptr_t)engine.banks[bank_idx] >= X86_BANK_BYTES)
+        ++bank_idx;
+    if (!found || bank_idx == engine.bank_count) return NULL;
+    *req = block_request(bank_idx, found->shadow_pc - X86_BLOCK_HEADER_BYTES, found->guest_rip, found->guest_bytes,
+                         found->immutable);
+    return found;
+}
+
+// Unlinks the block of the thread paused at `pc`, as above: 1 when the thread is on its way to the
+// engine, 0 when it is to be paused again later.
+static int divert_locked(X86ThreadState *state, uintptr_t pc) {
+    // It got there meanwhile, or it is in the engine's code, which checks before it runs code again.
+    if (!__atomic_load_n(&state->safe_point, __ATOMIC_SEQ_CST) || !__atomic_load_n(&state->running, __ATOMIC_SEQ_CST))
+        return 1;
+    if (!in_bank(pc) || state->epoch <= engine.retired_epoch) return 0;
+    X86TranslateRequest req;
+    const X86Block *b = block_at_locked(pc, &req);
+    if (!b || !b->immutable || req.poll_safe_points) return 0;
+    X86TranslateResult res;
+    if (x86_64_translate_block(&req, &res)) return 0;
+    uintptr_t base = req.shadow_base;
+    size_t offset = pc - base;
+    int done = 1;
+    if (offset < res.stub_offset && !(res.inline_link_offset && offset > res.inline_link_offset)) {
+        // Before every way out: each goes back as the block was made, B to its hit stub, and a
+        // skipped compare (skip_compare) compares again, so that A takes the thread to its stub.
+        for (size_t i = 0; i < res.exit_count; ++i) {
+            if (!res.exits[i].patchable) continue;
+            size_t at = res.exits[i].patch_offset + X86_BLOCK_HEADER_BYTES;
+            int32_t made, now;
+            memcpy(&made, res.code + at, 4);
+            memcpy(&now, (const void *)(base + at), 4);
+            if (made != now) set_code32(base + at, made);
+        }
+        if (res.inline_link_offset) {
+            int32_t made, to_stub = (int32_t)(res.inline_hit_stub_offset - (res.inline_link_offset + 5));
+            memcpy(&made, res.code + res.inline_learn_offset + 1, 4);
+            set_code32(base + res.inline_learn_offset + 1, made);
+            set_code32(base + res.inline_link_offset + 1, to_stub);
+            size_t compare = res.inline_learn_offset - X86_INLINE_COMPARE_BACK - 4;
+            memcpy(&made, res.code + compare, 4);
+            if (memcmp(&made, (const void *)(base + compare), 4)) set_code32(base + compare, made);
+        }
+        DirectPatch **pslot = &engine.patches;
+        while (*pslot) {
+            DirectPatch *p = *pslot;
+            if (p->patch_site - base < b->code_bytes) {
+                *pslot = p->next;
+                free_record(p, sizeof(*p));
+            } else {
+                pslot = &p->next;
+            }
+        }
+        if (!__atomic_exchange_n(&state->diverted, 1, __ATOMIC_SEQ_CST)) __atomic_add_fetch(&engine.diverting, 1, __ATOMIC_SEQ_CST);
+        ++engine.stats.diversions;
+    } else if (offset < res.stub_offset) {
+        done = 0; // past B, in the lookup: on to the next block
+    }
+    free(res.code);
+    return done;
+}
+
+int x86_shadow_divert_threads(void) {
+    if (!engine.host.pause_thread) return 0;
+    int again = 0;
+    x86_shadow_lock();
+    for (X86ThreadState *t = engine.threads; t; t = t->next_thread) {
+        if (!__atomic_load_n(&t->safe_point, __ATOMIC_SEQ_CST) || __atomic_load_n(&t->diverted, __ATOMIC_SEQ_CST) ||
+            !__atomic_load_n(&t->running, __ATOMIC_SEQ_CST))
+            continue;
+        uintptr_t pc = engine.host.pause_thread(t);
+        if (!pc) {
+            ++again;
+            continue;
+        }
+        if (!divert_locked(t, pc)) ++again;
+        engine.host.resume_thread(t);
+    }
+    x86_shadow_unlock();
+    return again;
+}
+
 uintptr_t x86_64_shadow_safe_point(X86ThreadState *state) {
     if (state->fault_pc) {
         X86ShadowSignal signal = {.signal = state->fault_signal, .code = state->fault_code,
@@ -1491,6 +1634,7 @@ uintptr_t x86_64_shadow_safe_point(X86ThreadState *state) {
         engine.host.safe_point(state, &signal);
     } else {
         __atomic_store_n(&state->safe_point, 0, __ATOMIC_SEQ_CST);
+        arrived(state);
         if (engine.host.safe_point) engine.host.safe_point(state, NULL);
     }
     return continue_at(state, 0);
@@ -1684,7 +1828,7 @@ void x86_shadow_print_stats(void) {
     fprintf(stderr,
             "elfrun-x86-shadow: stats blocks=%llu direct_patches=%llu invalidations=%llu "
             "watch_faults=%llu shared_drops=%llu traps=%llu lookups=%llu indirect_misses=%llu recycles=%llu "
-            "inline_sites=%llu inline_links=%llu inline_skips=%llu shadow_bytes=%llu "
+            "inline_sites=%llu inline_links=%llu inline_skips=%llu diversions=%llu shadow_bytes=%llu "
             "bank_reserved=%llu bank_committed=%llu metadata_bytes=%llu table_bytes=%llu\n",
             (unsigned long long)s.blocks_translated,
             (unsigned long long)s.direct_patches, (unsigned long long)s.invalidations,
@@ -1692,7 +1836,7 @@ void x86_shadow_print_stats(void) {
             (unsigned long long)s.traps, (unsigned long long)s.lookups,
             (unsigned long long)s.indirect_misses, (unsigned long long)s.recycles,
             (unsigned long long)s.inline_sites, (unsigned long long)s.inline_links,
-            (unsigned long long)s.inline_skips,
+            (unsigned long long)s.inline_skips, (unsigned long long)s.diversions,
             (unsigned long long)s.shadow_bytes_used,
             (unsigned long long)s.bank_bytes_reserved, (unsigned long long)s.bank_bytes_committed,
             (unsigned long long)s.metadata_bytes, (unsigned long long)TABLE_ENTRY_BYTES);
