@@ -56,6 +56,8 @@ For Wine 9.17, add `VMIA_WINE_LEGACY_POPUPS=1` to the host environment of the GU
 
 For guest-decorated Wine windows, Wine initiates any resize gesture through `xdg_toplevel.resize`. Cocoa uses the Wayland client's committed size limits during a drag and follows Wine's own size changes, such as a difficulty change in WineMine.
 
+For stock WineMine under Wine 9.17, `VMIA_WINE_LEGACY_WINEMINE_CAPTION=1` makes its 96-DPI caption minimize button use the Cocoa Dock. Older Wine renders a collapsed title strip and sends no Wayland minimize request. With the compatibility option, restoring the Dock item restores the same WineMine window and its frame.
+
 Images with Xwayland can also run X11 applications. The Xwayland desktop has a single Cocoa window.
 
 Run the native smoke test with `sh tests/elf-runtime/rosetta_smoke.sh`. It checks that thread-directed real-time signals reach running code and interrupt a futex wait, including delivery to a specific thread in a forked worker. Set `ELFRUN_ELF_LD` to the path of an ELF-capable LLD if `ld.lld` is outside `PATH`. Pass an x86-64 static PIE build of `tests/elf-runtime/fixtures/rosetta_libc.c` as an argument to also test libc startup, file-backed mmap and the read-only root.

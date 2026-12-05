@@ -17,7 +17,7 @@ The WineMine desktop check takes a home directory with an existing Wayland-enabl
 sh tests/gui/e2e/wine_menu.sh ./vmia alpine-x64 "$wine_home"
 ```
 
-The check clicks `Game`, verifies the popup is next to the trigger, and selects Expert, Intermediate, then Beginner. It verifies that the popup closes and that the Cocoa window reports the expected size after each selection. Edge and corner drags in Beginner and Expert must leave the window frame unchanged during and after the gesture.
+The check clicks `Game`, verifies the popup is next to the trigger, and selects Expert, Intermediate, then Beginner. It verifies that the popup closes and that the Cocoa window reports the expected size after each selection. Edge and corner drags in Beginner and Expert must leave the window frame unchanged during and after the gesture. The test also checks the disabled maximize button, double-clicks the caption, minimizes using the caption button, and restores the same frame from the Dock. Use separate minimized-window Dock items for the restore check.
 
 ## Desktop app
 

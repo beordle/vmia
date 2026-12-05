@@ -19,6 +19,18 @@ func children(_ element: AXUIElement, _ key: String = kAXChildrenAttribute) -> [
     ax(element, key) as? [AXUIElement] ?? []
 }
 
+func dockMinimizedWindows(_ title: String) -> [AXUIElement] {
+    guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first
+    else { return [] }
+    func matching(_ item: AXUIElement, depth: Int) -> [AXUIElement] {
+        if ax(item, kAXSubroleAttribute) as? String == "AXMinimizedWindowDockItem" &&
+            ax(item, kAXTitleAttribute) as? String == title { return [item] }
+        if depth == 0 { return [] }
+        return children(item).flatMap { matching($0, depth: depth - 1) }
+    }
+    return matching(AXUIElementCreateApplication(dock.processIdentifier), depth: 5)
+}
+
 func findIcon(_ element: AXUIElement, _ name: String, depth: Int = 0) -> AXUIElement? {
     if ax(element, kAXTitleAttribute) as? String == name &&
         ax(element, kAXRoleAttribute) as? String == "AXImage" { return element }
@@ -85,10 +97,10 @@ func checkHit(_ p: CGPoint, in window: Window) {
     else { fail("Test window is covered at \(p): \(window.title)") }
 }
 
-func mouse(_ kind: CGEventType, at position: CGPoint, right: Bool = false) {
+func mouse(_ kind: CGEventType, at position: CGPoint, right: Bool = false, clickCount: Int64 = 1) {
     let event = CGEvent(mouseEventSource: nil, mouseType: kind, mouseCursorPosition: position,
                         mouseButton: right ? .right : .left)!
-    event.setIntegerValueField(.mouseEventClickState, value: 1)
+    event.setIntegerValueField(.mouseEventClickState, value: clickCount)
     event.post(tap: .cghidEventTap)
 }
 
@@ -263,6 +275,55 @@ if finderActions.contains(action) {
             guard lookup(pid, prefix).rect == guest.rect else { fail("WineMine frame changed after the edge drag") }
         }
         print("WineMine kept \(Int(guest.rect.width))×\(Int(guest.rect.height)) during edge and corner drags")
+    case "wine-window-state":
+        guard let wineWindow = guest.accessibilityWindow else { fail("WineMine window is not accessible") }
+        let title = CGPoint(x: guest.rect.minX + 44, y: guest.rect.minY + 15)
+        let maximize = CGPoint(x: guest.rect.maxX - 29, y: title.y)
+        checkHit(maximize, in: guest)
+        click(maximize)
+        pause(0.18)
+        guard lookup(pid, prefix).rect == guest.rect else { fail("WineMine's disabled maximize button changed its frame") }
+
+        checkHit(title, in: guest)
+        click(title)
+        mouse(.leftMouseDown, at: title, clickCount: 2)
+        pause(0.045)
+        mouse(.leftMouseUp, at: title, clickCount: 2)
+        pause(0.25)
+        guard lookup(pid, prefix).rect == guest.rect else { fail("Double-clicking the WineMine title changed its frame") }
+
+        let minimize = CGPoint(x: guest.rect.maxX - 47, y: title.y)
+        checkHit(minimize, in: guest)
+        let previousDockItems = dockMinimizedWindows(guest.title)
+        click(minimize)
+        restoreFrom = minimize
+        let minimizeDeadline = Date().addingTimeInterval(3)
+        var dockItems = [AXUIElement]()
+        repeat {
+            dockItems = dockMinimizedWindows(guest.title).filter { item in
+                !previousDockItems.contains(where: { CFEqual($0, item) })
+            }
+            if dockItems.count == 1 && !windows().contains(where: { $0.id == guest.id }) { break }
+            pause(0.05)
+        } while Date() < minimizeDeadline
+        guard !windows().contains(where: { $0.id == guest.id }),
+              ax(wineWindow, kAXMinimizedAttribute) as? Bool == true
+        else { fail("WineMine's caption button did not minimize its Cocoa window") }
+        // The Dock item appears before the minimize animation allows it to be reopened.
+        pause(0.65)
+        guard dockItems.count == 1,
+              AXUIElementPerformAction(dockItems[0], kAXPressAction as CFString) == .success
+        else { fail("Could not press WineMine's minimized window in the Dock") }
+        let restoreDeadline = Date().addingTimeInterval(3)
+        var restoredFrame: CGRect?
+        repeat {
+            restoredFrame = windows().first(where: { $0.id == guest.id })?.rect
+            if restoredFrame == guest.rect { break }
+            pause(0.05)
+        } while Date() < restoreDeadline
+        guard restoredFrame == guest.rect
+        else { fail("WineMine did not restore \(guest.rect), last frame \(String(describing: restoredFrame))") }
+        print("WineMine stayed fixed on caption double-click, minimized and restored \(Int(guest.rect.width))×\(Int(guest.rect.height))")
     case "wine-difficulty":
         guard args.count == 6, let row = Double(args[4]), (0...1).contains(row),
               let width = Int(args[5]), [160, 272, 496].contains(width)
