@@ -42,6 +42,10 @@ VDSO_CASE = 'loader.vdso'
 GVISOR_COMMON_CASE = 'gvisor.common'
 TCP_HTTP_CASE = 'net.tcp-http'
 DNS_CACHE_CASE = 'net.dns-cache'
+DESKTOP_CHECKPOINT_CASES = {
+    'desktop.checkpoint': 'checkpoint',
+    'desktop.checkpoint-rollback': 'rollback',
+}
 UDP_CASE = 'net.udp-arm64'
 CLAUDE_INSTALL_CASE = 'app.claude-install-arm64'
 INSTANCE_CASE = 'instance.unix'
@@ -1299,23 +1303,45 @@ def execute(args, cases, fixture, host_arch, worker=None):
     return results
 
 
-def execute_desktop(args, crossover):
+def run_desktop_checkpoint(args, mode, directory, environment):
+    gui_tests = Path(__file__).resolve().parents[1] / 'gui/e2e'
+    desktop_tool = directory / 'desktop-input'
+    if not desktop_tool.is_file():
+        subprocess.run(['xcrun', 'swiftc', gui_tests / 'desktop.swift', '-o', desktop_tool],
+                       check=True, capture_output=True, timeout=60, env=environment)
+    with tempfile.TemporaryDirectory(prefix=f'{mode}-', dir=directory) as temporary:
+        result = subprocess.run([sys.executable, gui_tests / 'udev_camera_checkpoint.py',
+                                 args.desktop_checkpoint_bundle, args.desktop_checkpoint_fixture,
+                                 Path(temporary) / 'result', '--desktop-tool', desktop_tool, '--mode', mode],
+                                check=True, capture_output=True, text=True, timeout=180, env=environment)
+    summary = result.stdout.rstrip().rsplit('\n', 1)[-1]
+    require(summary.startswith('PASS: '), f'desktop checkpoint ran without a pass summary: {result.stdout[-1000:]}')
+    return {'detail': summary.removeprefix('PASS: ')}
+
+
+def execute_desktop(args, crossover, cases):
     launcher = CrossOver(args.crossover_wine, args.crossover_bottle, args.desktop_vmia) if crossover else None
     environment = clean_environment(**({'WINEDEBUG': '-all'} if crossover else {}))
     results = []
-    for trial in range(1, args.repeat + 1):
-        record = {'case': DNS_CACHE_CASE, 'trial': trial, 'result': 'PASS'}
-        try:
-            record.update(run_dns_cache(args.desktop_vmia, args.desktop_rootfs, launcher, environment))
-        except subprocess.CalledProcessError as error:
-            output = error.stderr or error.stdout or ''
-            if isinstance(output, bytes):
-                output = output.decode(errors='replace')
-            record.update(result='FAIL', detail=f'{error}: {output[-800:]}')
-        except (AssertionError, OSError, ValueError, subprocess.TimeoutExpired) as error:
-            record.update(result='FAIL', detail=str(error))
-        print(f"{record['result']} {DNS_CACHE_CASE} [{trial}/{args.repeat}] {record.get('detail', '')}".rstrip(), flush=True)
-        results.append(record)
+    with tempfile.TemporaryDirectory(prefix='vmia-desktop-') as temporary:
+        for trial in range(1, args.repeat + 1):
+            for case in cases:
+                record = {'case': case, 'trial': trial, 'result': 'PASS'}
+                try:
+                    if case == DNS_CACHE_CASE:
+                        record.update(run_dns_cache(args.desktop_vmia, args.desktop_rootfs, launcher, environment))
+                    else:
+                        record.update(run_desktop_checkpoint(args, DESKTOP_CHECKPOINT_CASES[case],
+                                                             Path(temporary), environment))
+                except subprocess.CalledProcessError as error:
+                    output = error.stderr or error.stdout or ''
+                    if isinstance(output, bytes):
+                        output = output.decode(errors='replace')
+                    record.update(result='FAIL', detail=f'{error}: {output[-5000:]}')
+                except (AssertionError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+                    record.update(result='FAIL', detail=str(error))
+                print(f"{record['result']} {case} [{trial}/{args.repeat}] {record.get('detail', '')}".rstrip(), flush=True)
+                results.append(record)
     return results
 
 
@@ -1362,6 +1388,10 @@ def main():
                         help='standalone desktop VMIA built with DoH support')
     parser.add_argument('--desktop-rootfs', type=lambda path: Path(path).resolve(),
                         help='ARM64 Alpine rootfs tar for the macOS standalone desktop VMIA')
+    parser.add_argument('--desktop-checkpoint-bundle', type=lambda path: Path(path).resolve(),
+                        help='signed VMIA.app with the shared Darwin worker, Qt Wayland and eudev')
+    parser.add_argument('--desktop-checkpoint-fixture', type=lambda path: Path(path).resolve(),
+                        help='Alpine ARM64 executable built from tests/gui/e2e/udev_camera_qt.cpp')
     parser.add_argument('--go-fixtures', type=lambda path: Path(path).resolve(),
                         help='static PIE Go ELFs from go_fixtures.py, shared by all backends')
     parser.add_argument('--crossover-wine', type=lambda path: Path(path).resolve(),
@@ -1375,7 +1405,8 @@ def main():
                                  + X86_LINUX_CASES + ELF_JIT_CASES
                                  + (ELF_JIT_SHADOW, ELF_JIT_BATCH, FIXED_ELF_CASE, CLAUDE_VERSION_CASE)
                                  + NODE_CASES + WINDOWS_NODE_CASES + PYTHON_CASES + CLI_CASES
-                                 + (FD_EVENTS_CASE, TCP_HTTP_CASE, DNS_CACHE_CASE, UDP_CASE, INSTANCE_CASE, VFS_INSTALL_CASE, GVISOR_COMMON_CASE, WINDOWS_ISOLATION_CASE,
+                                 + (FD_EVENTS_CASE, TCP_HTTP_CASE, DNS_CACHE_CASE, *DESKTOP_CHECKPOINT_CASES,
+                                    UDP_CASE, INSTANCE_CASE, VFS_INSTALL_CASE, GVISOR_COMMON_CASE, WINDOWS_ISOLATION_CASE,
                                     *GO_WORKLOADS, WINDOWS_GO_PREEMPT_CASE,
                                     CLAUDE_INSTALL_CASE,
                                     'loader.interpreter-handle-x86-64')))
@@ -1387,6 +1418,8 @@ def main():
     if args.list:
         print(f'{TCP_HTTP_CASE}\tlinux-native, macos-runtime, windows-runtime')
         print(f'{DNS_CACHE_CASE}\tdesktop-runtime (macOS, Linux VMIA worker, Windows x64 via CrossOver)')
+        for case in DESKTOP_CHECKPOINT_CASES:
+            print(f'{case}\tdesktop-runtime (Apple Silicon macOS with a graphical session)')
         print(f'{UDP_CASE}\tlinux-native, macos-runtime (AArch64)')
         print(f'{CLAUDE_INSTALL_CASE}\tmacos-runtime (live HTTPS, Alpine install-tools rootfs)')
         print(f'{INSTANCE_CASE}\tmacos-runtime, linux-native (with chroot permission)')
@@ -1444,8 +1477,9 @@ def main():
     if not args.backend:
         parser.error('select --backend or --list')
     desktop = args.backend == 'desktop-runtime'
-    if DNS_CACHE_CASE in (args.case or ()) and not desktop:
-        parser.error('net.dns-cache requires --backend desktop-runtime')
+    desktop_cases = {DNS_CACHE_CASE, *DESKTOP_CHECKPOINT_CASES}
+    if desktop_cases.intersection(args.case or ()) and not desktop:
+        parser.error('desktop cases require --backend desktop-runtime')
     if VFS_INSTALL_CASE in (args.case or ()) and (
             args.backend != 'macos-runtime' or not args.rootfs or not args.vfs_elf):
         parser.error('vfs.install requires macos-runtime with --rootfs and --vfs-elf')
@@ -1493,17 +1527,32 @@ def main():
     if cli_selected and (not args.rootfs or (args.backend == 'linux-native' and not args.linux_chroot)):
         parser.error('CLI cases require an Alpine --rootfs with ripgrep, Vim and tmux and --linux-chroot on Linux')
     if desktop:
-        if set(args.case or ()) - {DNS_CACHE_CASE} or not args.desktop_vmia or not args.desktop_vmia.is_file():
-            parser.error('desktop-runtime supports net.dns-cache and requires --desktop-vmia')
-        if sys.platform == 'darwin' and not crossover and (not args.desktop_rootfs or not args.desktop_rootfs.is_file()):
-            parser.error('the macOS desktop test requires an ARM64 Alpine tar passed as --desktop-rootfs')
+        cases = args.case
+        if not cases:
+            cases = [DNS_CACHE_CASE] if args.desktop_vmia or not args.desktop_checkpoint_bundle else []
+            if args.desktop_checkpoint_bundle:
+                cases.extend(DESKTOP_CHECKPOINT_CASES)
+        checkpoint_selected = bool(DESKTOP_CHECKPOINT_CASES.keys() & set(cases))
+        if set(cases) - desktop_cases:
+            parser.error('select desktop cases listed for --backend desktop-runtime')
+        if DNS_CACHE_CASE in cases:
+            if not args.desktop_vmia or not args.desktop_vmia.is_file():
+                parser.error('net.dns-cache requires --desktop-vmia')
+            if sys.platform == 'darwin' and not crossover and (not args.desktop_rootfs or not args.desktop_rootfs.is_file()):
+                parser.error('net.dns-cache on macOS requires an ARM64 Alpine tar passed as --desktop-rootfs')
         if sys.platform == 'darwin' and host_arch == 'aarch64':
             desktop_platform = 'windows-crossover' if crossover else 'macos-arm64'
         elif sys.platform.startswith('linux') and host_arch in ('aarch64', 'x86_64'):
             desktop_platform = f'linux-worker-{host_arch}'
         else:
             parser.error('desktop-runtime requires Linux, Apple Silicon macOS, or Windows x64 via CrossOver')
-        cases = (DNS_CACHE_CASE,)
+        if checkpoint_selected:
+            if desktop_platform != 'macos-arm64':
+                parser.error('desktop checkpoint cases require native Apple Silicon macOS')
+            if not args.desktop_checkpoint_bundle or not (args.desktop_checkpoint_bundle / 'Contents/MacOS/vmia').is_file():
+                parser.error('desktop checkpoint cases require a signed VMIA.app via --desktop-checkpoint-bundle')
+            if not args.desktop_checkpoint_fixture or not args.desktop_checkpoint_fixture.is_file():
+                parser.error('desktop checkpoint cases require --desktop-checkpoint-fixture')
     elif args.backend == 'macos-runtime':
         alpine = ABI_CASES + ALPINE_CASES + ALPINE_MAC_ONLY if args.rootfs else ()
         available = RUNTIME_MAC_CASES + alpine + (MUSL_THREAD_CASES if args.thread_fixtures else ())
@@ -1553,7 +1602,7 @@ def main():
         starting_revision = clean_revision() if args.json else '-'
         fixture = find_fixture(args.rootfs) if args.rootfs and not desktop else None
         if desktop:
-            results = execute_desktop(args, crossover)
+            results = execute_desktop(args, crossover, cases)
         elif args.backend == 'macos-runtime':
             with runtime_launcher(args.runtime_dir,
                                   network=bool(set(cases) & {TCP_HTTP_CASE, NODE_HTTP_CASE, UDP_CASE,
@@ -1574,7 +1623,11 @@ def main():
                                  fixture.architecture if fixture else host_arch), 'results': results}
         if desktop:
             report['platform'] = desktop_platform
-            report['launcher_sha256'] = file_sha256(args.desktop_vmia)
+            if DNS_CACHE_CASE in cases:
+                report['launcher_sha256'] = file_sha256(args.desktop_vmia)
+            if checkpoint_selected:
+                report['checkpoint_launcher_sha256'] = file_sha256(args.desktop_checkpoint_bundle / 'Contents/MacOS/vmia')
+                report['checkpoint_fixture_sha256'] = file_sha256(args.desktop_checkpoint_fixture)
         elif args.backend == 'linux-native':
             report['platform'] = f'linux-native-{host_arch}'
         elif args.backend == 'macos-runtime':

@@ -235,10 +235,17 @@ if finderActions.contains(action) {
     // click in the popup as a window activation.
     if action != "menu-item" { guest.raise() }
     guest = lookup(pid, prefix)
-    guard (!needsMouse || near(original, pointer())),
-          NSWorkspace.shared.frontmostApplication?.processIdentifier == guest.pid
-    else { fail("Pointer moved or VMIA did not activate") }
+    guard !needsMouse || near(original, pointer()) else { fail("Pointer moved while activating VMIA") }
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == guest.pid
+    else { fail("VMIA did not activate") }
     switch action {
+    case "click":
+        guard args.count == 6, let x = Double(args[4]), let y = Double(args[5]),
+              (0...1).contains(x), (0...1).contains(y) else { fail("Expected a relative point in the window") }
+        let p = guest.point(x, y)
+        checkHit(p, in: guest)
+        click(p)
+        restoreFrom = p
     case "paste": key(9, .maskCommand)
     case "close": key(12, .maskCommand)
     case "cancel-save": key(8, .maskCommand)
