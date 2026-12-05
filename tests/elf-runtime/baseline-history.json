@@ -227,47 +227,47 @@
     "checks": {
       "loader.static-pie": {
         "result": "PASS",
-        "time": 1796433632.118432
+        "time": 1796436202.083331
       },
       "net.udp": {
         "result": "PASS",
-        "time": 1796433632.118432
+        "time": 1796436202.083331
       },
       "loader.vdso": {
         "result": "PASS",
-        "time": 1796433632.118432
+        "time": 1796436202.083331
       },
       "fd.epoll-eventfd": {
         "result": "PASS",
-        "time": 1796433632.118432
+        "time": 1796436202.083331
       },
       "net.tcp-http": {
         "result": "PASS",
-        "time": 1796433632.118432
+        "time": 1796436202.083331
       },
       "thread.pthread-tls-join": {
         "result": "PASS",
-        "time": 1796433632.118432
+        "time": 1796436202.083331
       },
       "signal.targeted-handler": {
         "result": "PASS",
-        "time": 1796433632.118432
+        "time": 1796436202.083331
       },
       "process.fork-exec": {
         "result": "PASS",
-        "time": 1796433632.118432
+        "time": 1796436202.083331
       },
       "objects.scm-tmpfs": {
         "result": "PASS",
-        "time": 1796433632.118432
+        "time": 1796436202.083331
       },
       "objects.scm-event": {
         "result": "PASS",
-        "time": 1796433632.118432
+        "time": 1796436202.083331
       },
       "objects.scm-epoll": {
         "result": "PASS",
-        "time": 1796433632.118432
+        "time": 1796436202.083331
       },
       "isolation.host-boundary": {
         "result": "PASS",
@@ -295,7 +295,7 @@
       },
       "devices.serial-pty": {
         "result": "PASS",
-        "time": 1796433632.118432
+        "time": 1796436202.083331
       },
       "devices.audio-duplex": {
         "result": "PASS",
@@ -307,11 +307,11 @@
       },
       "fs.directory-cookies": {
         "result": "PASS",
-        "time": 1796433632.118432
+        "time": 1796436202.083331
       },
       "fd.pipe-wake": {
         "result": "PASS",
-        "time": 1796433632.118432
+        "time": 1796436202.083331
       },
       "desktop.checkpoint": {
         "result": "PASS",
@@ -323,64 +323,68 @@
       },
       "fd.pipe-signal": {
         "result": "PASS",
-        "time": 1796433632.118432
+        "time": 1796436202.083331
       }
     },
     "last_pass": {
-      "time": 1796434339.542091,
-      "finished_at": "2026-12-05T01:32:19+00:00",
-      "commit": "-",
-      "checks": 2
+      "time": 1796436202.083331,
+      "finished_at": "2026-12-05T02:03:22+00:00",
+      "commit": "c5de5631785b9b5fe27594a67052022651d5f6da",
+      "checks": 15
     }
   },
   "macos-rosetta": {
     "checks": {
       "loader.static-pie": {
         "result": "PASS",
-        "time": 1796434500.293808
+        "time": 1796436414.429187
       },
       "loader.vdso": {
         "result": "PASS",
-        "time": 1796434500.293808
+        "time": 1796436414.429187
       },
       "memory.red-zone-x86-64": {
         "result": "PASS",
-        "time": 1796434500.293808
+        "time": 1796436414.429187
       },
       "rewrite.generated-code": {
         "result": "PASS",
-        "time": 1796434500.293808
+        "time": 1796436414.429187
       },
       "signal.cross-process-thread": {
         "result": "PASS",
-        "time": 1796434500.293808
+        "time": 1796436414.429187
       },
       "wine.eventlog": {
         "result": "PASS",
-        "time": 1796434500.293808
+        "time": 1796436773.39632
       },
       "fs.directory-cookies": {
         "result": "PASS",
-        "time": 1796434500.293808
+        "time": 1796436414.429187
       },
       "wine.cmd": {
         "result": "PASS",
-        "time": 1796434500.293808
+        "time": 1796436414.429187
       },
       "fd.pipe-wake": {
         "result": "PASS",
-        "time": 1796434500.293808
+        "time": 1796436414.429187
       },
       "fd.pipe-signal": {
         "result": "PASS",
-        "time": 1796434500.293808
+        "time": 1796436414.429187
+      },
+      "wine.defaultinstall": {
+        "result": "PASS",
+        "time": 1796436414.429187
       }
     },
     "last_pass": {
-      "time": 1796434500.293808,
-      "finished_at": "2026-12-05T01:35:00+00:00",
-      "commit": "f1415a26e50c678c81b777119706add50b4507e1",
-      "checks": 10
+      "time": 1796436773.39632,
+      "finished_at": "2026-12-05T02:12:53+00:00",
+      "commit": "c5de5631785b9b5fe27594a67052022651d5f6da",
+      "checks": 1
     }
   },
   "windows-crossover": {
