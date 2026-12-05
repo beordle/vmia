@@ -324,6 +324,10 @@
       "fd.pipe-signal": {
         "result": "PASS",
         "time": 1796436202.083331
+      },
+      "devices.camera-hotplug-audio-duplex": {
+        "result": "PASS",
+        "time": 1796435863.404167
       }
     },
     "last_pass": {
