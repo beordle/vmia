@@ -44,7 +44,7 @@ enum {
     WIN_GUEST_STACK_SIZE = 8 << 20,
     WIN_DISPATCH_STACK_SIZE = 1 << 18,
     WIN_BANK_BYTES = 64 << 20,
-    WIN_RESERVE_PAGE_BYTES = FN_CODE_WORDS * 24 * sizeof(uint32_t),
+    WIN_RESERVE_PAGE_BYTES = FN_MAX_TRANSLATION_WORDS * sizeof(uint32_t),
 };
 
 typedef struct WinThread {

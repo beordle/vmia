@@ -16,7 +16,7 @@ enum {
     STATIC_BANK_BYTES = 64 << 20,
     // Rotate writable banks after roughly the same number of translated regions.
     JIT_BANK_BYTES = FN_CODE_SIZE * 1024,
-    RESERVE_PAGE_BYTES = FN_CODE_WORDS * 24 * sizeof(uint32_t),
+    RESERVE_PAGE_BYTES = FN_MAX_TRANSLATION_WORDS * sizeof(uint32_t),
     PAGE_BUCKETS = FN_TABLE_SIZE / 4,
     REENTRY_INTERVAL_NS = 10 * 1000 * 1000,
 };
@@ -124,7 +124,7 @@ static void free_bank(CodeBank *bank) {
     AArch64ShadowPage *page = atomic_load_explicit(&bank->pages, memory_order_relaxed);
     while (page) {
         AArch64ShadowPage *next = page->next_in_bank;
-        aarch64_offset_map_free(page->offsets);
+        aarch64_page_free_offsets(page);
         free(page->stub_pcs);
         free(page->snapshot);
         free(page);
@@ -635,13 +635,13 @@ static AArch64ShadowPage *translate_page_locked(uint64_t guest_page) {
     uint64_t gen = atomic_fetch_add_explicit(&engine.next_gen, 1, memory_order_acq_rel) + 1;
     *page = (AArch64ShadowPage){
         .guest_page = guest_page, .shadow_base = shadow_base,
-        .offsets = res.offsets, .generation = gen,
         .shadow_bytes = shadow_bytes, .main_code_bytes = res.main_code_bytes,
         .stub_pcs = res.stub_pcs, .stub_pc_count = res.stub_pc_count,
         .snapshot = snapshot, .immutable = immutable, .bank = bank,
         .next_in_bank = atomic_load_explicit(&bank->pages, memory_order_relaxed),
     };
     memcpy(page->digest, digest, sizeof(page->digest));
+    aarch64_page_take_offsets(page, res.offsets, gen);
     bank->live_bytes += shadow_bytes;
     atomic_store_explicit(&bank->pages, page, memory_order_release);
     if (*cached) remove_cached_page(cached);
