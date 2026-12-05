@@ -97,7 +97,7 @@
       },
       "fd.epoll-eventfd": {
         "result": "PASS",
-        "time": 1796415524.904289
+        "time": 1796485244.062615
       },
       "net.tcp-http": {
         "result": "PASS",
@@ -141,7 +141,7 @@
       },
       "core.fd-table": {
         "result": "PASS",
-        "time": 1796410512.0
+        "time": 1796485244.062615
       },
       "devices.serial-pty": {
         "result": "PASS",
@@ -150,13 +150,25 @@
       "devices.serial-pair": {
         "result": "PASS",
         "time": 1796415524.904289
+      },
+      "rewrite.elf-jit-readback-aarch64": {
+        "result": "PASS",
+        "time": 1796485244.062615
+      },
+      "core.seccomp-bpf": {
+        "result": "PASS",
+        "time": 1796485244.062615
+      },
+      "core.memfd-reopen": {
+        "result": "PASS",
+        "time": 1796485244.062615
       }
     },
     "last_pass": {
-      "time": 1796415524.904289,
-      "finished_at": "2026-12-04T20:18:44+00:00",
-      "commit": "-",
-      "checks": 15
+      "time": 1796485244.062615,
+      "finished_at": "2026-12-05T15:40:44+00:00",
+      "commit": "bb8b3fb0aa2f197d4a2e3838332e50b5eebfa9a5",
+      "checks": 5
     }
   },
   "linux-worker-x86_64": {
@@ -251,11 +263,11 @@
       },
       "fd.epoll-eventfd": {
         "result": "PASS",
-        "time": 1796436202.083331
+        "time": 1796485239.191892
       },
       "net.tcp-http": {
         "result": "PASS",
-        "time": 1796436202.083331
+        "time": 1796485239.191892
       },
       "thread.pthread-tls-join": {
         "result": "PASS",
@@ -303,7 +315,7 @@
       },
       "core.fd-table": {
         "result": "PASS",
-        "time": 1796410631.0
+        "time": 1796485239.191892
       },
       "devices.serial-pty": {
         "result": "PASS",
@@ -340,13 +352,25 @@
       "devices.camera-hotplug-audio-duplex": {
         "result": "PASS",
         "time": 1796435863.404167
+      },
+      "rewrite.elf-jit-readback-aarch64": {
+        "result": "PASS",
+        "time": 1796485239.191892
+      },
+      "core.seccomp-bpf": {
+        "result": "PASS",
+        "time": 1796485239.191892
+      },
+      "core.memfd-reopen": {
+        "result": "PASS",
+        "time": 1796485239.191892
       }
     },
     "last_pass": {
-      "time": 1796453769.0,
-      "finished_at": "2026-12-05T06:56:09+00:00",
-      "commit": "758ca9623a66eebcc913a422579952c3a2140aaa",
-      "checks": 2
+      "time": 1796485239.191892,
+      "finished_at": "2026-12-05T15:40:39+00:00",
+      "commit": "bb8b3fb0aa2f197d4a2e3838332e50b5eebfa9a5",
+      "checks": 6
     }
   },
   "macos-rosetta": {
