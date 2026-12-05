@@ -3,14 +3,86 @@
 #include <errno.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <sys/mman.h>
 
 #include "core/errno_map.h"
+#include "core/task/task.h"
 #include "host/posix/host_file.h"
 
 static int protection(unsigned access) {
     return (access & GUEST_READ ? PROT_READ : 0) | (access & GUEST_WRITE ? PROT_WRITE : 0);
+}
+
+// Darwin's private file views stop seeing writes through a shared view as soon as they
+// are mapped. Linux uses the file's live pages until the private view writes to a page.
+// Keep those pages mapped shared with a read-only maximum, then detach on first write.
+static int native_region(uint64_t start, uint64_t *end, vm_region_submap_info_data_64_t *info) {
+    mach_vm_address_t address = start;
+    mach_vm_size_t size = 0;
+    natural_t depth = 0;
+    kern_return_t result;
+    do {
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        result = mach_vm_region_recurse(mach_task_self(), &address, &size, &depth,
+                                       (vm_region_recurse_info_t)info, &count);
+        if (result != KERN_SUCCESS || address > start || size <= start - address) return 0;
+        ++depth;
+    } while (info->is_submap);
+    *end = address + size;
+    return 1;
+}
+
+static int private_file(const GuestMemory *memory, uint64_t address, unsigned access) {
+    size_t index;
+    if (!mm_find_region(memory, address, &index)) return 0;
+    unsigned permissions = memory->regions[index].permissions;
+    return !(permissions & (GUEST_ANONYMOUS | GUEST_SHARED)) && (permissions & access) == access;
+}
+
+static pthread_mutex_t copy_lock = PTHREAD_MUTEX_INITIALIZER;
+
+DarwinPrivateFault darwin_x86_private_write_fault(KernelTask *task, uint64_t address) {
+    if (!task || task->block_depth) return DARWIN_PRIVATE_UNHANDLED;
+    int acquire = !task->locks_held;
+    if (acquire) kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    const GuestMemory *memory = task->process->memory;
+    DarwinPrivateFault fault = DARWIN_PRIVATE_UNHANDLED;
+    if (private_file(memory, address, GUEST_WRITE)) {
+        size_t size = memory->page_size;
+        uint64_t page = address & ~(uint64_t)(size - 1);
+        pthread_mutex_lock(&copy_lock);
+        vm_region_submap_info_data_64_t info;
+        uint64_t end;
+        if (native_region(page, &end, &info)) {
+            if (info.max_protection == VM_PROT_READ) {
+                kern_return_t result = mach_vm_inherit(mach_task_self(), page, size, VM_INHERIT_COPY);
+                if (result == KERN_SUCCESS) {
+                    result = mach_vm_protect(mach_task_self(), page, size, FALSE,
+                                             VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                    if (result != KERN_SUCCESS)
+                        mach_vm_inherit(mach_task_self(), page, size, VM_INHERIT_SHARE);
+                }
+                if (result == KERN_SUCCESS) fault = DARWIN_PRIVATE_COPIED;
+            } else if (info.max_protection == (VM_PROT_READ | VM_PROT_WRITE) &&
+                       (info.protection & VM_PROT_WRITE)) {
+                // A concurrent fault may already have detached the page.
+                fault = DARWIN_PRIVATE_ALREADY_WRITABLE;
+            }
+        }
+        pthread_mutex_unlock(&copy_lock);
+    }
+    if (acquire) kernel_lock_release(task);
+    return fault;
+}
+
+int darwin_x86_watch_protect(uint64_t page, size_t size, int writable) {
+    vm_region_submap_info_data_64_t info;
+    uint64_t end;
+    if (writable && native_region(page, &end, &info) && info.max_protection == VM_PROT_READ)
+        return 0; // A write to a live private file page still needs to detach it.
+    return mprotect((void *)(uintptr_t)page, size, PROT_READ | (writable ? PROT_WRITE : 0));
 }
 
 // A reservation may be reused by its guest, including holes left by munmap.
@@ -46,13 +118,23 @@ static int map(const MmSpace *space, uint64_t start, uint64_t size, unsigned acc
             cursor = region.start.value + region.size;
         }
     }
-    int map_flags = MAP_FIXED | (flags & MM_SHARED ? MAP_SHARED : MAP_PRIVATE) | (source ? 0 : MAP_ANON);
-    void *mapped = mmap((void *)(uintptr_t)start, size, protection(access), map_flags,
+    int live_file = source && !(flags & MM_SHARED);
+    int map_flags = MAP_FIXED | (flags & MM_SHARED || live_file ? MAP_SHARED : MAP_PRIVATE) |
+                    (source ? 0 : MAP_ANON);
+    int prot = protection(access);
+    if (live_file && (prot & PROT_WRITE)) prot = PROT_READ;
+    void *mapped = mmap((void *)(uintptr_t)start, size, prot, map_flags,
                         source ? (int)source->host_file : -1, (off_t)offset);
-    if (mapped != MAP_FAILED) return 0;
-    int error = -linux_errno_from_posix(errno);
-    if (unowned) munmap((void *)(uintptr_t)start, size);
-    return error;
+    if (mapped == MAP_FAILED) {
+        int error = -linux_errno_from_posix(errno);
+        if (unowned) munmap((void *)(uintptr_t)start, size);
+        return error;
+    }
+    if (live_file && mach_vm_protect(mach_task_self(), start, size, TRUE, VM_PROT_READ) != KERN_SUCCESS) {
+        munmap(mapped, size);
+        return -LINUX_ENOMEM;
+    }
+    return 0;
 }
 
 static int unmap(const MmSpace *space, uint64_t start, uint64_t size) {
@@ -81,8 +163,22 @@ static int unmap(const MmSpace *space, uint64_t start, uint64_t size) {
 }
 
 static int protect(const MmSpace *space, uint64_t start, uint64_t size, unsigned access) {
-    (void)space;
-    return mprotect((void *)(uintptr_t)start, size, protection(access)) ? -linux_errno_from_posix(errno) : 0;
+    int prot = protection(access);
+    if (!(prot & PROT_WRITE))
+        return mprotect((void *)(uintptr_t)start, size, prot) ? -linux_errno_from_posix(errno) : 0;
+    uint64_t end = start + size;
+    while (start < end) {
+        vm_region_submap_info_data_64_t info;
+        uint64_t limit;
+        if (!native_region(start, &limit, &info)) return -LINUX_ENOMEM;
+        if (limit > end) limit = end;
+        int native = info.max_protection == VM_PROT_READ && private_file(space->memory, start, 0)
+                     ? PROT_READ : prot;
+        if (mprotect((void *)(uintptr_t)start, limit - start, native))
+            return -linux_errno_from_posix(errno);
+        start = limit;
+    }
+    return 0;
 }
 
 static int advise(const MmSpace *space, uint64_t start, uint64_t size, uint64_t advice) {

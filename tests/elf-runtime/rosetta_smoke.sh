@@ -63,10 +63,12 @@ rm "$out/static_entry_x86_64.elf" "$out/static_entry_x86_64.o"
     [ "$(find . -mindepth 1 -print)" = ./elfrun ]
 )
 if [ "$#" -gt 0 ]; then
-    mkdir "$out/root"
+    mkdir "$out/root" "$out/root-tmp"
     printf '%s\n' 'rosetta root' > "$out/root/input.txt"
     for guest do
-        check_guest 0 'libc and read-only root ok' env ELFRUN_ROOT="$out/root" "$out/package/elfrun" run "$guest"
+        cp "$guest" "$out/root/fixture"
+        check_guest 0 'libc and read-only root ok' "$out/package/elfrun" run \
+            --bind-rw "$out/root-tmp" /tmp --rootfs "$out/root" /fixture
     done
 fi
 printf '%s\n' 'native macOS Rosetta smoke passed'
