@@ -1000,8 +1000,7 @@ int kernel_unix_get_option(KernelUnix *view, uint32_t ref, unsigned option, int6
             self->error = 0;
             break;
         case KERNEL_UNIX_OPTION_ACCEPTCONN: *value = self->state == UNIX_LISTENING; break;
-        case KERNEL_UNIX_OPTION_RCVTIMEO: *value = self->rcvtimeo; break;
-        case KERNEL_UNIX_OPTION_SNDTIMEO: *value = self->sndtimeo; break;
+        case KERNEL_UNIX_OPTION_RCVLOWAT: *value = self->receive_low_water ? self->receive_low_water : 1; break;
         case KERNEL_UNIX_OPTION_OUTQ: *value = self->sent; break;
         case KERNEL_UNIX_OPTION_INQ:
             if (self->state == UNIX_LISTENING) error = -LINUX_EINVAL;
@@ -1033,13 +1032,40 @@ int kernel_unix_set_option(KernelUnix *view, uint32_t ref, unsigned option, int6
             self->rcvbuf = (uint32_t)value * 2 < UNIX_RCVBUF_MIN ? UNIX_RCVBUF_MIN : (uint32_t)value * 2;
             break;
         case KERNEL_UNIX_OPTION_PASSCRED: self->passcred = value != 0; break;
-        case KERNEL_UNIX_OPTION_RCVTIMEO: self->rcvtimeo = value; break;
-        case KERNEL_UNIX_OPTION_SNDTIMEO: self->sndtimeo = value; break;
+        case KERNEL_UNIX_OPTION_RCVLOWAT: self->receive_low_water = (int32_t)value; break;
+        case KERNEL_UNIX_OPTION_ERROR: self->error = (int)value; break;
         default: error = -LINUX_ENOPROTOOPT;
         }
     }
     end(&op);
     return error;
+}
+
+int kernel_unix_timeout(KernelUnix *view, uint32_t ref, int writing, const KernelTimeval *replacement,
+                        KernelTimeval *previous) {
+    Op op;
+    begin(&op, view);
+    KernelUnixEndpoint *self = live(&op, ref);
+    if (self) {
+        KernelTimeval *timeout = writing ? &self->send_timeout : &self->receive_timeout;
+        if (previous) *previous = *timeout;
+        if (replacement) *timeout = *replacement;
+    }
+    end(&op);
+    return self ? 0 : -LINUX_EBADF;
+}
+
+int kernel_unix_linger(KernelUnix *view, uint32_t ref, const KernelSocketLinger *replacement,
+                       KernelSocketLinger *previous) {
+    Op op;
+    begin(&op, view);
+    KernelUnixEndpoint *self = live(&op, ref);
+    if (self) {
+        if (previous) *previous = self->linger;
+        if (replacement) self->linger = kernel_socket_linger_set(self->linger, *replacement);
+    }
+    end(&op);
+    return self ? 0 : -LINUX_EBADF;
 }
 
 // ---- Sending ------------------------------------------------------------------------------------

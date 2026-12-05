@@ -2,9 +2,18 @@
 #define ELF_RUNTIME_SOCKET_H
 
 #include "core/guest.h"
+#include "core/net/socket_options.h"
+#include "core/task/clock.h"
 
 enum GuestLocalOperation { GUEST_LOCAL_BIND, GUEST_LOCAL_CONNECT, GUEST_LOCAL_NAME };
-enum { GUEST_UNIX_PATH = 108 };
+enum { GUEST_UNIX_PATH = 108, GUEST_SOCKET_IOV_MAX = 1024 };
+enum {
+    LINUX_SO_LINGER = 13,
+    LINUX_SO_RCVLOWAT = 18, LINUX_SO_SNDLOWAT = 19,
+    LINUX_SO_RCVTIMEO_OLD = 20, LINUX_SO_SNDTIMEO_OLD = 21,
+    LINUX_SO_PROTOCOL = 38, LINUX_SO_DOMAIN = 39,
+    LINUX_SO_RCVTIMEO_NEW = 66, LINUX_SO_SNDTIMEO_NEW = 67,
+};
 
 typedef struct {
     uint64_t name;
@@ -30,6 +39,26 @@ typedef struct GuestSockets {
     // Carry a native connection for a socket inode on a core-owned filesystem.
     int (*local_inode)(enum GuestLocalOperation op, int socket, const char *path, uint64_t device, uint64_t inode);
 } GuestSockets;
+
+// Linux SOL_SOCKET queries for the open socket's domain and protocol.
+int guest_socket_identity_option(const GuestSockets *sockets, const uint64_t args[6], int reading,
+                                 int32_t family, int32_t protocol);
+int guest_socket_linger_read(const GuestSockets *sockets, const uint64_t args[6], KernelSocketLinger *linger);
+int guest_socket_linger_write(const GuestSockets *sockets, const uint64_t args[6], KernelSocketLinger linger);
+int guest_socket_close_fd(GuestFdTable *table, int fd);
+
+// Both Linux timeval layouts consist of two signed 64-bit fields on our guest ABIs.
+// Internally a negative second means one attempt, and a zero timeval means an unbounded wait.
+int guest_socket_timeout_read(const GuestSockets *sockets, const uint64_t args[6], KernelTimeval *timeout);
+int guest_socket_timeout_write(const GuestSockets *sockets, const uint64_t args[6], KernelTimeval timeout);
+// Computes one monotonic deadline and sets the syscall's restart policy for a finite wait.
+// Returns 0 for one attempt and -1 for an unbounded wait.
+int64_t guest_socket_timeout_deadline(KernelTimeval timeout);
+
+static inline int32_t guest_socket_receive_low_water(int32_t value) {
+    if (value < 0) return INT32_MAX;
+    return value ? value : 1;
+}
 
 int guest_socket_resource(GuestFdResource resource);
 // Whether a kernel file (GUEST_FILE_KERNEL) is a socket: a netlink socket, an end of a socketpair
@@ -60,7 +89,32 @@ uint32_t guest_socket_poll(GuestFdResource resource, uint32_t events);
 uint32_t guest_socket_poll_local_result(GuestFdResource resource, uint32_t events, short returned);
 // The host events (GUEST_EVENT_*) a wait for `requested` sleeps on with the socket's host handle:
 // `requested`, or while a proxy handshake goes on, what the handshake waits for.
-uint32_t guest_socket_wait_events(GuestFdResource resource, uint32_t requested);
+// With a recheck flag, guest-only thresholds can defer native read interest to a timed resample.
+uint32_t guest_socket_wait_events(GuestFdResource resource, uint32_t requested, int *recheck);
+// Host queue facts for FIONREAD and readiness. A negative count is a guest errno. A host
+// whose poll already reports a read half-close with queued data can leave the FIN probe empty.
+int64_t host_socket_stream_queued(uintptr_t native);
+int host_socket_stream_fin(uintptr_t native);
+// A peer FIN can still be observed even when the receive queue contains data.
+int host_socket_stream_received_fin(uintptr_t native);
+#if defined(_WIN32) || defined(__APPLE__)
+// Probe a nonblocking stream without consuming bytes or its error: 1 for peer FIN, a
+// negative Linux errno for an observed reset, or 0 when neither is visible.
+int host_socket_stream_end(uintptr_t native);
+#endif
+#ifdef __APPLE__
+// Darwin poll can report only hangup when the socket also has a pending error.
+int host_socket_stream_hangup_error(uintptr_t native);
+int host_socket_stream_close_wait(uintptr_t native);
+#endif
+int host_socket_set_linger(uintptr_t native, KernelSocketLinger linger);
+// A provider that cannot report arrival timestamps for this transport returns -ENOPROTOOPT.
+int host_socket_set_receive_timestamp(uintptr_t native, int enabled, int datagram);
+// A timestamp, when present, is a native arrival time from the realtime clock.
+// The caller initializes nsec to -1 to distinguish a read with no timestamp.
+int64_t host_socket_receive(uintptr_t native, void *buffer, size_t size, int flags,
+                            void *peer, uint32_t *peer_size, KernelTimespec *timestamp);
+void host_socket_close(uintptr_t native);
 int64_t guest_socket_rw(const GuestSockets *sockets, GuestFdResource resource, GuestAddress address,
                         size_t size, int writing);
 int64_t guest_socket_writev(const GuestSockets *sockets, GuestFdResource resource,

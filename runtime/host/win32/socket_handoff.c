@@ -1,5 +1,6 @@
 #include "host/win32/socket_handoff.h"
 #include "core/errno_map.h"
+#include "core/net/socket.h"
 
 #include <winsock2.h>
 #include <windows.h>
@@ -43,7 +44,7 @@ int windows_socket_handoff_open(const void *packets, size_t size, uint32_t index
     u_long nonblocking = 1;
     if (ioctlsocket(socket, (long)FIONBIO, &nonblocking)) {
         error = WSAGetLastError();
-        closesocket(socket);
+        host_socket_close((uintptr_t)socket);
         return -linux_errno_from_wsa(error);
     }
     *out = (uintptr_t)socket;

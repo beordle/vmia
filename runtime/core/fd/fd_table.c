@@ -148,24 +148,29 @@ int guest_resource_open_flags(const GuestFdResource *resource) {
     return ops && ops->get_flags ? ops->get_flags(resource->metadata) : KOPEN_RDWR;
 }
 
-void guest_file_release(GuestFileDescription *file) {
+static void release_file(GuestFileDescription *file, void (*final_close)(GuestFdResource)) {
     if (--file->references) return;
     kernel_file_locks_release(file);
     kernel_lease_release(file);
     if (file->on_destroy) file->on_destroy(file);
-    guest_resource_close(file->resource);
+    if (final_close) final_close(file->resource);
+    else guest_resource_close(file->resource);
     free(file);
 }
 
-int guest_fd_close(GuestFdTable *table, int fd) {
+void guest_file_release(GuestFileDescription *file) { release_file(file, NULL); }
+
+int guest_fd_close_with(GuestFdTable *table, int fd, void (*final_close)(GuestFdResource)) {
     GuestFileDescription *file = guest_fd_file(table, fd);
     if (!file) return -LINUX_EBADF;
     if (table->posix_lock_pid) kernel_file_locks_close_fd(table, &file->resource);
     table->entries[fd] = (GuestFdEntry){0};
     bitmap_clear(table, fd);
-    guest_file_release(file);
+    release_file(file, final_close);
     return 0;
 }
+
+int guest_fd_close(GuestFdTable *table, int fd) { return guest_fd_close_with(table, fd, NULL); }
 
 static int install(GuestFdTable *table, int fd, GuestFileDescription *file, unsigned flags) {
     if (table->entries[fd].file) guest_fd_close(table, fd);
