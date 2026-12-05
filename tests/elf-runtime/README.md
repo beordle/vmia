@@ -582,14 +582,28 @@ cc -O2 -nostdlib -static -no-pie -Wl,-z,max-page-size=16384 \
 在干净的 Alpine x64 镜像上用 `runtime/tools/wine_alpine_x64.sh ROOTFS CACHE --wow64`
 安装 Wine 11.8 的 WoW64 包。该包包含 i386 Windows DLL 和 x86-64 Unix 组件。
 
-构建测试 worker 时，将 `VMIA_X86_COMPAT_UNICORN` 指向包含 `include/unicorn`
-和 `lib/libunicorn.a` 的 Unicorn 2.1.4 安装目录。静态库和它的 JIT 后端都需要
-编译为 macOS x86-64。用 CMake 跨编译时，给 `CMAKE_C_COMPILER` 指定一个运行
-`xcrun clang -arch x86_64` 的包装脚本，让 Unicorn 的配置探针也选择 x86-64。
-64 位 ELF 继续由 VMIA 的 Rosetta worker 执行，Unicorn 运行其中的 32 位兼容模式代码。
+WoW64 worker 使用应用了 `runtime/host/darwin/unicorn-2.1.4-shared-x86.patch` 的
+Unicorn 2.1.4。补丁让多个 32 位引擎和 64 位 Rosetta worker 对同一份 guest 内存
+执行原子操作。64 位 ELF 继续由 VMIA 的 Rosetta worker 执行。
+
+以仓库根目录为当前目录，将 `uc_source` 指向干净的 Unicorn 2.1.4 源码。
 
 ```sh
-VMIA_X86_COMPAT_UNICORN=/path/to/unicorn sh runtime/build_rosetta_macos.sh work/elfrun-wow64
+uc_source=/path/to/unicorn-2.1.4
+uc_build="$PWD/work/unicorn-x86_64"
+mkdir -p "$uc_build"
+git -C "$uc_source" apply "$PWD/runtime/host/darwin/unicorn-2.1.4-shared-x86.patch"
+cat > "$uc_build/clang-x86_64" <<'EOF'
+#!/bin/sh
+exec xcrun clang -arch x86_64 "$@"
+EOF
+chmod +x "$uc_build/clang-x86_64"
+ARCHFLAGS='-arch x86_64' cmake -S "$uc_source" -B "$uc_build" \
+  -DUNICORN_ARCH=x86 -DUNICORN_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER="$uc_build/clang-x86_64" -DCMAKE_INSTALL_PREFIX="$uc_build/install"
+cmake --build "$uc_build"
+cmake --install "$uc_build"
+VMIA_X86_COMPAT_UNICORN="$uc_build/install" sh runtime/build_rosetta_macos.sh work/elfrun-wow64
 python3 tests/elf-runtime/macos_x64_wine.py work/elfrun-wow64 /path/to/alpine-x64-wow64 \
   --vmia ./vmia --check wow64 --gui
 ```
@@ -599,3 +613,8 @@ python3 tests/elf-runtime/macos_x64_wine.py work/elfrun-wow64 /path/to/alpine-x6
 `--check wow64-gui` 验证 PE32 能激活 Wine 提供的 Multi Language Support COM 类，
 再通过标准 Wayland 设置窗口标题、应答窗口配置并提交一帧。
 `baseline_probe.py` 可用 `--case wine.wow64` 和 `--case wine.wow64-gui` 单独收集这些用例。
+
+`rosetta_smoke.sh` 在启用 WoW64 时验证两个 i386 线程，以及 i386 和 x86-64 混跑时的
+原子递增与交换。用例也覆盖首次由原子指令访问的页、非对齐跨页操作和
+`LOCK CMPXCHG8B`。原生 Linux x86-64 使用同一份 ELF 作为语义对照。使用
+`baseline_probe.py run --case thread.x86-compat-atomics` 可单独收集结果。

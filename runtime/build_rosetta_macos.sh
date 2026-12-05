@@ -29,7 +29,13 @@ fi
 # shellcheck disable=SC2086 # one path or flag per word; paths contain no spaces
 xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror $launcher_cflags $launcher_sources -o "$stage/arm64"
 if [ -n "${VMIA_X86_COMPAT_UNICORN:-}" ]; then
-    set -- "$source_dir/host/darwin/compat_x86.c" -DVMIA_X86_COMPAT_UNICORN         -I "$VMIA_X86_COMPAT_UNICORN/include" "$VMIA_X86_COMPAT_UNICORN/lib/libunicorn.a" "$@"
+    unicorn_archive="$VMIA_X86_COMPAT_UNICORN/lib/libunicorn.a"
+    if ! xcrun nm -arch x86_64 -gUj "$unicorn_archive" | grep -Fxq '_uc_vmia_shared_x86'; then
+        printf '%s\n' 'WoW64 requires an x86_64 Unicorn 2.1.4 build with runtime/host/darwin/unicorn-2.1.4-shared-x86.patch' >&2
+        exit 2
+    fi
+    set -- "$source_dir/host/darwin/compat_x86.c" -DVMIA_X86_COMPAT_UNICORN \
+        -I "$VMIA_X86_COMPAT_UNICORN/include" "$unicorn_archive" "$@"
 fi
 # shellcheck disable=SC2086
 xcrun clang -arch x86_64 -O2 -Wall -Wextra -Werror -I "$source_dir" $worker_cflags $worker_sources \

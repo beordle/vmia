@@ -27,6 +27,7 @@ WINE_CHECKS = {'wine.cmd': 'cmd', 'wine.eventlog': 'eventlog', 'wine.defaultinst
 DIRECTORY_COOKIES = 'fs.directory-cookies'
 PIPE_WAKE = 'fd.pipe-wake'
 PIPE_SIGNAL = 'fd.pipe-signal'
+X86_COMPAT_ATOMICS = 'thread.x86-compat-atomics'
 TARGETS = {
     'linux-native-x86_64': ('Linux', 'x86_64', 'x86_64'),
     'linux-native-aarch64': ('Linux', 'aarch64', 'aarch64'),
@@ -77,6 +78,7 @@ DIRECTORY = Case(FIXTURES / 'directory_cookies.c', freestanding=False,
                  stdout=b'getdents64 cookies, shared position and rewind OK\n')
 PIPE_INTERRUPTION = Case(FIXTURES / 'pipe_signal.c', freestanding=False,
                          stdout=b'pipe read signals respect EINTR and SA_RESTART\n')
+COMPAT_ATOMICS = Case(FIXTURES / 'rosetta_compat_atomic_x86_64.S')
 SERIAL = {
     'devices.serial-pty': Case(FIXTURES / 'serial_port.c', freestanding=False,
                                stdout=b'host serial PTY round trip and hangup OK\n'),
@@ -114,6 +116,8 @@ def build_fixtures(directory, architecture, zig):
     cases = {case.source: case for case in (*cases_for(architecture).values(), *SERIAL.values())}
     cases[DIRECTORY.source] = DIRECTORY
     cases[PIPE_INTERRUPTION.source] = PIPE_INTERRUPTION
+    if architecture == 'x86_64':
+        cases[COMPAT_ATOMICS.source] = COMPAT_ATOMICS
     for source, case in cases.items():
         output = elf_path(directory, architecture, case)
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -228,6 +232,8 @@ def run_probes(args):
 
     starting_revision = clean_revision()
     cases = cases_for(architecture)
+    if args.platform in ('linux-native-x86_64', 'macos-rosetta'):
+        cases[X86_COMPAT_ATOMICS] = COMPAT_ATOMICS
     if args.platform in (*NATIVE, 'linux-worker-x86_64', 'macos-arm64', 'macos-rosetta'):
         cases[DIRECTORY_COOKIES] = DIRECTORY
         cases[PIPE_SIGNAL] = PIPE_INTERRUPTION
