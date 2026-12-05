@@ -28,6 +28,7 @@ DIRECTORY_COOKIES = 'fs.directory-cookies'
 PIPE_WAKE = 'fd.pipe-wake'
 PIPE_SIGNAL = 'fd.pipe-signal'
 X86_COMPAT_ATOMICS = 'thread.x86-compat-atomics'
+PROC_THREAD_TIMES = 'proc.thread-times'
 TARGETS = {
     'linux-native-x86_64': ('Linux', 'x86_64', 'x86_64'),
     'linux-native-aarch64': ('Linux', 'aarch64', 'aarch64'),
@@ -79,6 +80,8 @@ DIRECTORY = Case(FIXTURES / 'directory_cookies.c', freestanding=False,
 PIPE_INTERRUPTION = Case(FIXTURES / 'pipe_signal.c', freestanding=False,
                          stdout=b'pipe read signals respect EINTR and SA_RESTART\n')
 COMPAT_ATOMICS = Case(FIXTURES / 'rosetta_compat_atomic_x86_64.S')
+LIVE_THREAD_TIMES = Case(FIXTURES / 'proc_thread_times.c', freestanding=False,
+                         stdout=b'live thread CPU time advanced in /proc\n')
 SERIAL = {
     'devices.serial-pty': Case(FIXTURES / 'serial_port.c', freestanding=False,
                                stdout=b'host serial PTY round trip and hangup OK\n'),
@@ -116,6 +119,7 @@ def build_fixtures(directory, architecture, zig):
     cases = {case.source: case for case in (*cases_for(architecture).values(), *SERIAL.values())}
     cases[DIRECTORY.source] = DIRECTORY
     cases[PIPE_INTERRUPTION.source] = PIPE_INTERRUPTION
+    cases[LIVE_THREAD_TIMES.source] = LIVE_THREAD_TIMES
     if architecture == 'x86_64':
         cases[COMPAT_ATOMICS.source] = COMPAT_ATOMICS
     for source, case in cases.items():
@@ -145,6 +149,8 @@ def command_for(args, binary, case):
         return [binary]
     if platform == 'linux-worker-x86_64':
         return [args.worker, binary]
+    if platform == 'macos-rosetta' and case is LIVE_THREAD_TIMES:
+        return [args.worker, 'run', '--rootfs', binary.parent, '/' + binary.name]
     worker = (CrossOver(args.crossover_wine, args.crossover_bottle, args.worker)
               if platform == 'windows-crossover' else args.worker)
     flags = ['--network'] if platform.startswith('windows-') and case.network else []
@@ -234,6 +240,8 @@ def run_probes(args):
     cases = cases_for(architecture)
     if args.platform in ('linux-native-x86_64', 'macos-rosetta'):
         cases[X86_COMPAT_ATOMICS] = COMPAT_ATOMICS
+    if args.platform in (*NATIVE, 'macos-rosetta'):
+        cases[PROC_THREAD_TIMES] = LIVE_THREAD_TIMES
     if args.platform in (*NATIVE, 'linux-worker-x86_64', 'macos-arm64', 'macos-rosetta'):
         cases[DIRECTORY_COOKIES] = DIRECTORY
         cases[PIPE_SIGNAL] = PIPE_INTERRUPTION
@@ -266,7 +274,7 @@ def run_probes(args):
     isolated = args.platform in ('windows-x64', 'windows-arm64')
     # The Rosetta worker has its own, smaller syscall surface. Report the unprobed cases as unknown.
     selected = ('loader.static-pie', 'loader.vdso', 'memory.red-zone-x86-64', 'rewrite.generated-code',
-                'signal.cross-process-thread', DIRECTORY_COOKIES, PIPE_WAKE, PIPE_SIGNAL) \
+                'signal.cross-process-thread', DIRECTORY_COOKIES, PIPE_WAKE, PIPE_SIGNAL, PROC_THREAD_TIMES) \
         if args.platform == 'macos-rosetta' else tuple(cases)
     if isolated:
         selected += ('isolation.host-boundary',)
