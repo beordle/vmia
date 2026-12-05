@@ -933,6 +933,90 @@ static int fdinfo_live(KernelProcFs *fs, KernelFsNode node, int32_t *pid) {
            kernel_generated_node_tag(node) == (uintptr_t)(view.process.start_ns + 1);
 }
 
+static void directory_stat(KernelStat *out, uint64_t ino, uint32_t mode, uint32_t links);
+static int64_t procfs_readlink(void *instance, KernelFsNode dir, const char *relative, char *out, size_t cap);
+
+// A procfd path can name a socket inode or the proc symlink. It never owns a socket endpoint.
+typedef struct {
+    KernelStat status;
+    unsigned flags;
+    KernelProcFs *fs; // only for the proc symlink itself
+    int32_t pid;
+    int fd;
+} ProcFdPath;
+
+static int fd_path_flags(void *object) { return (int)((ProcFdPath *)object)->flags; }
+
+static int fd_path_stat(void *object, KernelStat *out) {
+    *out = ((ProcFdPath *)object)->status;
+    return 0;
+}
+
+static int64_t fd_path_readlink(void *object, char *out, size_t cap) {
+    const ProcFdPath *file = object;
+    if (!file->fs) return -LINUX_ENOENT;
+    char relative[48];
+    snprintf(relative, sizeof(relative), "%d/fd/%d", file->pid, file->fd);
+    return procfs_readlink(file->fs, (KernelFsNode){0}, relative, out, cap);
+}
+
+static int fd_path_describe(void *object, char *out, size_t cap) {
+    const ProcFdPath *file = object;
+    if (!file->fs) return kernel_file_inode_name(fd_path_stat, object, out, cap);
+    int size = snprintf(out, cap, "/proc/%d/fd/%d", file->pid, file->fd);
+    return size < 0 || (size_t)size >= cap ? -LINUX_ENAMETOOLONG : 0;
+}
+
+static int open_fd_path(void *object, uint64_t flags, GuestFdResource *out);
+
+static const KernelFileOps fd_path_ops = {
+    .scope = KSCOPE_PROCESS,
+    .get_flags = fd_path_flags,
+    .reopen = open_fd_path,
+    .stat = fd_path_stat,
+    .readlink = fd_path_readlink,
+    .describe = fd_path_describe,
+    .close = free,
+};
+
+static int open_fd_path(void *object, uint64_t flags, GuestFdResource *out) {
+    const ProcFdPath *source = object;
+    if (flags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+    if (!(flags & KOPEN_PATH)) return source->fs ? -LINUX_ELOOP : -LINUX_ENXIO;
+    ProcFdPath *file = malloc(sizeof(*file));
+    if (!file) return -LINUX_ENOMEM;
+    *file = *source;
+    file->flags = (unsigned)(flags & (KOPEN_PATH | KOPEN_NOFOLLOW));
+    *out = (GuestFdResource){.metadata = file, .kind = GUEST_FILE_KERNEL, .ops = &fd_path_ops};
+    return 0;
+}
+
+static int open_descriptor(KernelProcFs *fs, int32_t pid, int fd, uint64_t flags, KernelOpened *out) {
+    GuestFileDescription *file = fd < 0 ? NULL : guest_fd_acquire(proc_fds(fs), fd);
+    if (!file) return -LINUX_ENOENT;
+    int error;
+    if (flags & KOPEN_NOFOLLOW) {
+        ProcFdPath path = {.fs = fs, .pid = pid, .fd = fd};
+        directory_stat(&path.status, process_ino(pid, INO_DESCRIPTORS + (unsigned)fd), 0120700u, 1);
+        error = open_fd_path(&path, flags, &out->resource);
+    } else {
+        const GuestFdResource *resource = guest_file_resource(file);
+        error = resource->ops && resource->ops->reopen ? resource->ops->reopen(resource->metadata, flags, &out->resource)
+                                                        : -LINUX_ENOSYS;
+        if (error == -LINUX_ENOSYS) {
+            ProcFdPath path = {0};
+            if (!kernel_file_stat(file, &path.status) && (path.status.mode & 0170000u) == 0140000u) {
+                error = open_fd_path(&path, flags, &out->resource);
+            } else {
+                *out = (KernelOpened){.existing = file};
+                return 0;
+            }
+        }
+    }
+    guest_file_release(file);
+    return error;
+}
+
 static int procfs_open(void *instance, KernelFsNode dir, const char *relative, uint64_t kflags, uint32_t mode,
                        KernelOpened *out) {
     (void)mode;
@@ -1013,22 +1097,7 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
         return kernel_proc_userns_open(fs->files, id, 0, KERNEL_USERNS_HANDLE, (unsigned)kflags, out);
     if (what == DIR_NAMESPACES && slash && pidns_name(slash + 1))
         return kernel_proc_userns_open(fs->files, id, 0, KERNEL_PIDNS_HANDLE, (unsigned)kflags, out);
-    if (what == DIR_FD && slash) {
-        if ((kflags & (KOPEN_NOFOLLOW | KOPEN_PATH)) == KOPEN_NOFOLLOW) return -LINUX_ELOOP;
-        int fd = descriptor_number(slash + 1);
-        GuestFileDescription *file = fd < 0 ? NULL : guest_fd_acquire(proc_fds(fs), fd);
-        if (!file) return -LINUX_ENOENT;
-        const GuestFdResource *resource = guest_file_resource(file);
-        if (resource->ops && resource->ops->reopen) {
-            int result = resource->ops->reopen(resource->metadata, kflags, &out->resource);
-            if (result != -LINUX_ENOSYS) {
-                guest_file_release(file);
-                return result;
-            }
-        }
-        *out = (KernelOpened){.existing = file};
-        return 0;
-    }
+    if (what == DIR_FD && slash) return open_descriptor(fs, id, descriptor_number(slash + 1), kflags, out);
     if (slash) return -LINUX_ENOENT;
     if (what == DIR_NAMESPACES) {
         ino = process_ino(id, what);

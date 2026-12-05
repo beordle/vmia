@@ -1,9 +1,10 @@
 // Socket options as Linux has them (sockopt.h). The rules are Linux's: net/core/sock.c
-// (sk_setsockopt, sk_getsockopt, sock_set_timeout), net/ipv4/tcp.c (do_tcp_setsockopt,
+// (sk_setsockopt, sk_getsockopt), net/ipv4/tcp.c (do_tcp_setsockopt,
 // do_tcp_getsockopt), net/ipv4/ip_sockglue.c and net/ipv6/ipv6_sockglue.c, with the sysctl
 // defaults of a fresh Linux system.
 
 #include "sockopt.h"
+#include "core/net/socket.h"
 #include "identity.h"
 #include "core/task/clock.h"
 #include "core/task/cred.h"
@@ -11,6 +12,26 @@
 #include "core/errno_map.h"
 
 #include <string.h>
+
+// The option names (asm-generic, x86-64 and AArch64 alike); the rest are core/net/socket.h's.
+enum {
+    LINUX_SOL_IP = 0, LINUX_SOL_SOCKET = 1, LINUX_SOL_TCP = 6, LINUX_SOL_UDP = 17, LINUX_SOL_IPV6 = 41,
+    // SOL_SOCKET (asm-generic, x86-64 and AArch64 alike)
+    LINUX_SO_DEBUG = 1, LINUX_SO_REUSEADDR = 2, LINUX_SO_TYPE = 3, LINUX_SO_ERROR = 4, LINUX_SO_DONTROUTE = 5,
+    LINUX_SO_BROADCAST = 6, LINUX_SO_SNDBUF = 7, LINUX_SO_RCVBUF = 8, LINUX_SO_KEEPALIVE = 9,
+    LINUX_SO_OOBINLINE = 10, LINUX_SO_NO_CHECK = 11, LINUX_SO_PRIORITY = 12, LINUX_SO_LINGER = 13,
+    LINUX_SO_REUSEPORT = 15, LINUX_SO_PROTOCOL = 38, LINUX_SO_DOMAIN = 39, // and core/net/socket.h's
+    // SOL_TCP
+    LINUX_TCP_NODELAY = 1, LINUX_TCP_MAXSEG = 2, LINUX_TCP_CORK = 3, LINUX_TCP_KEEPIDLE = 4,
+    LINUX_TCP_KEEPINTVL = 5, LINUX_TCP_KEEPCNT = 6, LINUX_TCP_SYNCNT = 7, LINUX_TCP_LINGER2 = 8,
+    LINUX_TCP_INFO = 11, LINUX_TCP_QUICKACK = 12, LINUX_TCP_USER_TIMEOUT = 18,
+    // SOL_IP
+    LINUX_IP_TOS = 1, LINUX_IP_TTL = 2, LINUX_IP_MULTICAST_IF = 32, LINUX_IP_MULTICAST_TTL = 33,
+    LINUX_IP_MULTICAST_LOOP = 34, LINUX_IP_ADD_MEMBERSHIP = 35, LINUX_IP_DROP_MEMBERSHIP = 36,
+    LINUX_MCAST_JOIN_GROUP = 42, LINUX_MCAST_LEAVE_GROUP = 45,
+    // SOL_IPV6
+    LINUX_IPV6_V6ONLY = 26, LINUX_IPV6_TCLASS = 67,
+};
 
 enum {
     LINUX_AF_INET = 2, LINUX_AF_INET6 = 10, LINUX_SOCK_STREAM = 1, LINUX_IPPROTO_TCP = 6, LINUX_IPPROTO_UDP = 17,
@@ -41,13 +62,6 @@ void kernel_inet_options_clone(KernelInetOptions *connection, const KernelInetOp
     connection->group_count = 0;
 }
 
-int64_t kernel_sockopt_deadline(int64_t timeout, int nonblocking) {
-    if (nonblocking || timeout == KERNEL_SOCKOPT_NO_WAIT) return 0;
-    if (timeout <= 0) return INT64_MAX;
-    int64_t now = kernel_clock_monotonic_ns();
-    return timeout > INT64_MAX - now ? INT64_MAX : now + timeout;
-}
-
 // ---- The values ---------------------------------------------------------------------------------
 
 // The length getsockopt is given: -EFAULT, or -EINVAL for a negative one.
@@ -73,26 +87,6 @@ int kernel_sockopt_get_int(const GuestMemory *memory, uint64_t value, uint64_t l
 int kernel_sockopt_set_int(const GuestMemory *memory, uint64_t value, uint64_t length, int32_t *out) {
     if ((uint32_t)length < sizeof(*out)) return -LINUX_EINVAL;
     return guest_copy_in(memory, value, out, sizeof(*out)) ? -LINUX_EFAULT : 0;
-}
-
-int kernel_sockopt_get_timeout(const GuestMemory *memory, uint64_t value, uint64_t length, int64_t timeout) {
-    int64_t time[2] = {0, 0};
-    if (timeout > 0) {
-        time[0] = timeout / 1000000000;
-        time[1] = (timeout % 1000000000) / 1000;
-    }
-    return kernel_sockopt_get_bytes(memory, value, length, time, sizeof(time));
-}
-
-int kernel_sockopt_set_timeout(const GuestMemory *memory, uint64_t value, uint64_t length, int64_t *out) {
-    int64_t time[2];
-    if ((uint32_t)length < sizeof(time)) return -LINUX_EINVAL;
-    if (guest_copy_in(memory, value, time, sizeof(time))) return -LINUX_EFAULT;
-    if (time[1] < 0 || time[1] >= 1000000) return -LINUX_EDOM;
-    if (time[0] < 0) *out = KERNEL_SOCKOPT_NO_WAIT;
-    else if (time[0] >= INT64_MAX / 1000000000 - 1) *out = 0; // for ever
-    else *out = time[0] * 1000000000 + time[1] * 1000;
-    return 0;
 }
 
 // An IP-level value: an int, or a single byte when that is all the caller gives (ip_setsockopt).
@@ -191,13 +185,6 @@ static int socket_level(KernelInetOptions *options, const GuestMemory *memory, u
         options->priority = number;
         *apply = (KernelSockApply){.what = KERNEL_SOCKOPT_APPLY_PRIORITY, .value = number};
         return 1;
-    case LINUX_SO_RCVTIMEO_OLD: case LINUX_SO_RCVTIMEO_NEW: case LINUX_SO_SNDTIMEO_OLD: case LINUX_SO_SNDTIMEO_NEW: {
-        int64_t *timeout = option == LINUX_SO_RCVTIMEO_OLD || option == LINUX_SO_RCVTIMEO_NEW ? &options->rcvtimeo
-                                                                                              : &options->sndtimeo;
-        *result = reading ? kernel_sockopt_get_timeout(memory, value, length, *timeout)
-                          : kernel_sockopt_set_timeout(memory, value, length, timeout);
-        return 1;
-    }
     case LINUX_SO_PROTOCOL: case LINUX_SO_DOMAIN:
         *result = !reading ? -LINUX_ENOPROTOOPT
                   : kernel_sockopt_get_int(memory, value, length,

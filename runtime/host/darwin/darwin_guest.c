@@ -1833,7 +1833,7 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
         const GuestFdResource *resource = guest_fd_get(&task.files, (int)(uint32_t)args[0]);
         if (resource && guest_socket_is_local(*resource)) return darwin_unix_message(&sockets, op, args, import_unix_file);
     }
-    if (op >= GUEST_SOCKET && op <= GUEST_RECVMSG) return guest_socket_operation(&sockets, op, args);
+    if (op >= GUEST_SOCKET && op <= GUEST_SENDMMSG) return guest_socket_operation(&sockets, op, args);
     int fd = (int)(uint32_t)args[0];
     switch (op) {
     case GUEST_TIMERFD_CREATE:

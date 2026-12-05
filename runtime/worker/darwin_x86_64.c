@@ -572,7 +572,7 @@ static int64_t operation(KernelTask *current, GuestOperation op, const uint64_t 
         if (resource && guest_socket_is_local(*resource))
             return darwin_unix_message(&sockets, op, args, import_unix_file);
     }
-    if (op >= GUEST_SOCKET && op <= GUEST_RECVMSG) return guest_socket_operation(&sockets, op, args);
+    if (op >= GUEST_SOCKET && op <= GUEST_SENDMMSG) return guest_socket_operation(&sockets, op, args);
     switch (op) {
     case GUEST_ARCH_PRCTL: return darwin_x86_arch_prctl(current->process->memory, args[0], args[1]);
     case GUEST_EXECVE: return exec_program(current, args);

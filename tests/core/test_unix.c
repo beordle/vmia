@@ -46,13 +46,14 @@ static int64_t send_bytes(uint32_t ref, const char *bytes, size_t length, const 
                           uint32_t *wait) {
     KernelUnixIovec vector = {(void *)bytes, length};
     uint32_t ignored;
-    return kernel_unix_send(&view, ref, NULL, &vector, 1, length, NULL, 0, who, 1024, wait ? wait : &ignored);
+    KernelUnixSendIdentity identity = {.sender = *who};
+    return kernel_unix_send(&view, ref, NULL, &vector, 1, length, NULL, 0, &identity, 1024, wait ? wait : &ignored);
 }
 
 static int64_t receive_bytes(uint32_t ref, char *buffer, size_t length, unsigned flags, KernelUnixReceived *out) {
     KernelUnixIovec vector = {buffer, length};
     KernelUnixReceived ignored;
-    return kernel_unix_receive(&view, ref, &vector, 1, length, flags, NULL, 0, out ? out : &ignored);
+    return kernel_unix_receive(&view, ref, &vector, 1, length, flags, NULL, 0, NULL, out ? out : &ignored);
 }
 
 static KernelUnixName abstract(const char *text) {
@@ -67,6 +68,7 @@ static void check_stream(void) {
     reset();
     uint32_t pair[2];
     CHECK_EQ(kernel_unix_pair(&view, KERNEL_UNIX_STREAM, &alice, pair), 0);
+    CHECK_EQ(kernel_unix_set_option(&view, pair[1], KERNEL_UNIX_OPTION_PASSCRED, 1), 0);
     CHECK_EQ(kernel_unix_count(&view), 2);
     char buffer[64];
     CHECK_EQ(send_bytes(pair[0], "abc", 3, &alice, NULL), 3);
@@ -80,6 +82,16 @@ static void check_stream(void) {
     CHECK_EQ(receive_bytes(pair[1], buffer, sizeof(buffer), 0, &got), 2);
     CHECK_EQ(got.credentials.uid, bob.uid);
     CHECK_EQ(receive_bytes(pair[1], buffer, sizeof(buffer), 0, NULL), -LINUX_EAGAIN);
+    // A continued MSG_WAITALL read leaves later bytes with different credentials queued.
+    CHECK_EQ(send_bytes(pair[0], "first", 5, &alice, NULL), 5);
+    CHECK_EQ(receive_bytes(pair[1], buffer, sizeof(buffer), 0, &got), 5);
+    CHECK_EQ(send_bytes(pair[0], "later", 5, &bob, NULL), 5);
+    KernelUnixIovec next = {buffer, sizeof(buffer)};
+    KernelUnixReceived remainder;
+    CHECK_EQ(kernel_unix_receive(&view, pair[1], &next, 1, sizeof(buffer), 0, NULL, 0, &got, &remainder), 0);
+    CHECK(remainder.stream_boundary);
+    CHECK_EQ(receive_bytes(pair[1], buffer, sizeof(buffer), 0, &got), 5);
+    CHECK(!memcmp(buffer, "later", 5));
     // The sender's buffer: a send waits once its bytes in flight reach SO_SNDBUF.
     CHECK_EQ(kernel_unix_set_option(&view, pair[0], KERNEL_UNIX_OPTION_SNDBUF, 4096), 0);
     int64_t value;
@@ -144,15 +156,16 @@ static void check_records(void) {
     KernelUnixName name = abstract("server");
     CHECK_EQ(kernel_unix_bind(&view, server, &name), 0);
     KernelUnixIovec vector = {"d", 1};
+    const KernelUnixSendIdentity identity = {.sender = alice};
     uint32_t wait = 0;
     for (int index = 0; index < 11; ++index)
-        CHECK_EQ(kernel_unix_send(&view, client, &name, &vector, 1, 1, NULL, 0, &alice, 1024, &wait), 1);
-    CHECK_EQ(kernel_unix_send(&view, client, &name, &vector, 1, 1, NULL, 0, &alice, 1024, &wait), -LINUX_EAGAIN);
+        CHECK_EQ(kernel_unix_send(&view, client, &name, &vector, 1, 1, NULL, 0, &identity, 1024, &wait), 1);
+    CHECK_EQ(kernel_unix_send(&view, client, &name, &vector, 1, 1, NULL, 0, &identity, 1024, &wait), -LINUX_EAGAIN);
     CHECK_EQ(wait, server);
     CHECK_EQ(receive_bytes(server, buffer, sizeof(buffer), 0, &got), 1);
     CHECK_EQ(got.from.kind, KERNEL_UNIX_NAME_NONE);
     KernelUnixName nobody = abstract("nobody");
-    CHECK_EQ(kernel_unix_send(&view, client, &nobody, &vector, 1, 1, NULL, 0, &alice, 1024, &wait),
+    CHECK_EQ(kernel_unix_send(&view, client, &nobody, &vector, 1, 1, NULL, 0, &identity, 1024, &wait),
              -LINUX_ECONNREFUSED);
     // Autobind: five hex digits after the NUL.
     KernelUnixName none = {.kind = KERNEL_UNIX_NAME_NONE};
@@ -224,7 +237,8 @@ static void check_rights(void) {
                                  {.kind = KERNEL_UNIX_RIGHT_HANDLE, .hold = 77}};
     KernelUnixIovec vector = {"R", 1};
     uint32_t wait;
-    CHECK_EQ(kernel_unix_send(&view, pair[0], NULL, &vector, 1, 1, rights, 2, &alice, 1024, &wait), 1);
+    KernelUnixSendIdentity identity = {.sender = alice};
+    CHECK_EQ(kernel_unix_send(&view, pair[0], NULL, &vector, 1, 1, rights, 2, &identity, 1024, &wait), 1);
     // A message with files is not merged into.
     CHECK_EQ(send_bytes(pair[0], "S", 1, &alice, NULL), 1);
     kernel_unix_drop(&view, carried[0], 1); // only the queue refers to it now
@@ -234,7 +248,7 @@ static void check_rights(void) {
     KernelUnixReceived info;
     KernelUnixIovec into = {buffer, sizeof(buffer)};
     // Room for one: the other is dropped (and its broker hold released), MSG_CTRUNC.
-    CHECK_EQ(kernel_unix_receive(&view, pair[1], &into, 1, sizeof(buffer), 0, got, 1, &info), 1);
+    CHECK_EQ(kernel_unix_receive(&view, pair[1], &into, 1, sizeof(buffer), 0, got, 1, NULL, &info), 1);
     CHECK_EQ(info.right_count, 1);
     CHECK(info.flags & KERNEL_UNIX_MSG_CTRUNC);
     CHECK_EQ(released_holds, 1);
@@ -249,16 +263,18 @@ static void check_rights(void) {
     // A cycle: carried[0] in its own peer's queue... and pair[1] in carried[1]'s queue, then every
     // holder goes.
     rights[0] = (KernelUnixRight){.kind = KERNEL_UNIX_RIGHT_ENDPOINT, .endpoint = carried[1]};
-    CHECK_EQ(kernel_unix_send(&view, carried[0], NULL, &vector, 1, 1, rights, 1, &alice, 1024, &wait), 1);
+    CHECK_EQ(kernel_unix_send(&view, carried[0], NULL, &vector, 1, 1, rights, 1, &identity, 1024, &wait), 1);
     rights[0].endpoint = carried[0];
-    CHECK_EQ(kernel_unix_send(&view, carried[1], NULL, &vector, 1, 1, rights, 1, &alice, 1024, &wait), 1);
+    CHECK_EQ(kernel_unix_send(&view, carried[1], NULL, &vector, 1, 1, rights, 1, &identity, 1024, &wait), 1);
     kernel_unix_drop(&view, carried[0], 1);
     CHECK_EQ(kernel_unix_count(&view), 4);
     kernel_unix_drop(&view, carried[1], 1);
     CHECK_EQ(kernel_unix_count(&view), 2); // collected
     // The per-user limit on files in flight.
     rights[0].endpoint = pair[0];
-    CHECK_EQ(kernel_unix_send(&view, pair[0], NULL, &vector, 1, 1, rights, 1, &alice, 0, &wait), -LINUX_ETOOMANYREFS);
+    const KernelUnixCredentials claimed = {.pid = alice.pid, .uid = 0, .gid = alice.gid};
+    identity.claimed = &claimed;
+    CHECK_EQ(kernel_unix_send(&view, pair[0], NULL, &vector, 1, 1, rights, 1, &identity, 0, &wait), -LINUX_ETOOMANYREFS);
     kernel_unix_drop(&view, pair[0], 1);
     kernel_unix_drop(&view, pair[1], 1);
     CHECK_EQ(kernel_unix_count(&view), 0);
@@ -307,6 +323,7 @@ static void check_processes(void) {
     reset();
     uint32_t pair[2];
     CHECK_EQ(kernel_unix_pair(&view, KERNEL_UNIX_STREAM, &alice, pair), 0);
+    CHECK_EQ(kernel_unix_set_option(&view, pair[1], KERNEL_UNIX_OPTION_PASSCRED, 1), 0);
     CHECK_EQ(kernel_unix_hold(&view, pair[0], 2), 0);
     CHECK_EQ(kernel_unix_hold(&view, pair[1], 2), 0);
     pid_t child = fork();

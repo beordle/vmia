@@ -131,6 +131,8 @@
     BOTH(recvfrom, 45, 207, FD, BLOCK)                                             \
     BOTH(sendmsg, 46, 211, FD, BLOCK)                                              \
     BOTH(recvmsg, 47, 212, FD, BLOCK)                                              \
+    BOTH(recvmmsg, 299, 243, FD, BLOCK)                                            \
+    BOTH(sendmmsg, 307, 269, FD, BLOCK)                                            \
     BOTH(shutdown, 48, 210, FD, 0)                                                 \
     BOTH(bind, 49, 200, FD, 0)                                                     \
     BOTH(listen, 50, 201, FD, 0)                                                   \
@@ -140,8 +142,6 @@
     BOTH(setsockopt, 54, 208, FD, 0)                                               \
     BOTH(getsockopt, 55, 209, FD, 0)                                               \
     BOTH(accept4, 288, 242, FD, BLOCK)                                             \
-    BOTH(recvmmsg, 299, 243, FD, BLOCK)                                            \
-    BOTH(sendmmsg, 307, 269, FD, BLOCK)                                            \
     /* Memory */                                                                   \
     BOTH(mmap, 9, 222, ALL, 0) /* a file mapping reads the descriptor table */     \
     BOTH(mprotect, 10, 226, MMW, 0)                                                \

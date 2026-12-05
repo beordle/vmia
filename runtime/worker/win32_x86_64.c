@@ -1185,7 +1185,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
                                         (size_t)args[2], writing, nb_msg ? NULL : &kernel_block_hooks);
         }
     }
-    if (op >= GUEST_SOCKET && op <= GUEST_RECVMSG) return guest_socket_operation(sockets_of(task), op, args);
+    if (op >= GUEST_SOCKET && op <= GUEST_SENDMMSG) return guest_socket_operation(sockets_of(task), op, args);
     switch (op) {
     case GUEST_PIPE:
         return kernel_files_pipe(task->process->instance, files, &worker.image.memory, args[0], args[1]);
