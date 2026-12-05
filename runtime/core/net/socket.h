@@ -91,11 +91,29 @@ uint32_t guest_socket_poll_local_result(GuestFdResource resource, uint32_t event
 // `requested`, or while a proxy handshake goes on, what the handshake waits for.
 // With a recheck flag, guest-only thresholds can defer native read interest to a timed resample.
 uint32_t guest_socket_wait_events(GuestFdResource resource, uint32_t requested, int *recheck);
-// Host queue facts used to filter readiness. A negative count means unavailable. A host
+// Host queue facts for FIONREAD and readiness. A negative count is a guest errno. A host
 // whose poll already reports a read half-close with queued data can leave the FIN probe empty.
 int64_t host_socket_stream_queued(uintptr_t native);
 int host_socket_stream_fin(uintptr_t native);
+// A peer FIN can still be observed even when the receive queue contains data.
+int host_socket_stream_received_fin(uintptr_t native);
+#if defined(_WIN32) || defined(__APPLE__)
+// Probe a nonblocking stream without consuming bytes or its error: 1 for peer FIN, a
+// negative Linux errno for an observed reset, or 0 when neither is visible.
+int host_socket_stream_end(uintptr_t native);
+#endif
+#ifdef __APPLE__
+// Darwin poll can report only hangup when the socket also has a pending error.
+int host_socket_stream_hangup_error(uintptr_t native);
+int host_socket_stream_close_wait(uintptr_t native);
+#endif
 int host_socket_set_linger(uintptr_t native, KernelSocketLinger linger);
+// A provider that cannot report arrival timestamps for this transport returns -ENOPROTOOPT.
+int host_socket_set_receive_timestamp(uintptr_t native, int enabled, int datagram);
+// A timestamp, when present, is a native arrival time from the realtime clock.
+// The caller initializes nsec to -1 to distinguish a read with no timestamp.
+int64_t host_socket_receive(uintptr_t native, void *buffer, size_t size, int flags,
+                            void *peer, uint32_t *peer_size, KernelTimespec *timestamp);
 void host_socket_close(uintptr_t native);
 int64_t guest_socket_rw(const GuestSockets *sockets, GuestFdResource resource, GuestAddress address,
                         size_t size, int writing);
