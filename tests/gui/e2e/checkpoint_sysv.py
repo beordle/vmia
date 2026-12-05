@@ -71,6 +71,8 @@ def main():
                     child.terminate()
                     child.wait(timeout=8)
         assert image.is_file()
+        attributes = subprocess.check_output(["/usr/bin/xattr", image], text=True).splitlines()
+        assert "com.apple.quarantine" not in attributes, attributes
         with instance(elfrun, rootfs, home, control, output / "restored-broker.log"):
             (home / "continue").touch()
             result = subprocess.run([elfrun, "restore", "--instance", control, image],

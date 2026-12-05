@@ -7,6 +7,7 @@
 #include "core/task/sys_task.h"
 #include "core/task/vdso.h"
 #include "darwin_guest.h"
+#include "checkpoint_channel.h"
 #include "checkpoint_memory.h"
 #include "guest_futex.h"
 #include "jit_publish.h"
@@ -895,15 +896,12 @@ static _Noreturn void run_main(DarwinThread *thread, uint64_t pc) {
 
 static int write_checkpoint(void *opaque, const void *data, size_t size) {
     int fd = *(const int *)opaque;
-    const unsigned char *bytes = data;
-    while (size) {
-        ssize_t count = write(fd, bytes, size);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return count < 0 ? -darwin_linux_errno(errno) : -LINUX_EIO;
-        bytes += count;
-        size -= (size_t)count;
-    }
-    return 0;
+    if (!size) return 0;
+    if (size >= CHECKPOINT_STREAM_CANCEL) return -LINUX_EOVERFLOW;
+    uint32_t count = (uint32_t)size;
+    int error = checkpoint_channel_send(fd, &count, sizeof(count));
+    if (!error) error = checkpoint_channel_send(fd, data, size);
+    return error ? -darwin_linux_errno(error) : 0;
 }
 
 static void checkpoint_thread_state(void *opaque, KernelTask *task, uint64_t *tls, uint64_t *clear_tid) {
@@ -926,11 +924,6 @@ static int checkpoint_published(void) {
 }
 
 static void capture_checkpoint(int image) {
-    if (ftruncate(image, 0) || lseek(image, 0, SEEK_SET) < 0) {
-        dprintf(engine.diagnostic_fd, "elfrun: cannot prepare checkpoint: %s\n", strerror(errno));
-        darwin_guest_checkpoint_rejected();
-        return;
-    }
     MmSpace space = darwin_checkpoint_memory_space(engine.memory);
     KernelSnapshotSave save = {.memory = &space, .cpu = &engine.cpu, .isa = &engine.isa,
                                .thread_state = checkpoint_thread_state, .read_file_page = darwin_checkpoint_read_page};
@@ -941,13 +934,19 @@ static void capture_checkpoint(int image) {
     snapshot_writer_init(&writer, write_checkpoint, &image);
     int error = kernel_snapshot_take(&control, &save, &writer);
     snapshot_writer_release(&writer);
-    if (!error && fsync(image)) {
-        snprintf(save.message, sizeof(save.message), "cannot sync snapshot: %s", strerror(errno));
-    } else if (!error) {
-        // The image is durable before the launcher links it to the user's path. Leave the
-        // bytes alone if the commit reply is lost, since the new name may already refer to them.
-        if (checkpoint_published()) _exit(0);
-        snprintf(save.message, sizeof(save.message), "publication was not confirmed, guest resumed");
+    uint32_t end = error ? CHECKPOINT_STREAM_CANCEL : 0;
+    int stream_error = checkpoint_channel_send(image, &end, sizeof(end));
+    if (!error) {
+        uint32_t status = 0;
+        if (!stream_error) stream_error = checkpoint_channel_read(image, &status, sizeof(status));
+        if (stream_error || status) {
+            snprintf(save.message, sizeof(save.message), "cannot write snapshot: %s",
+                     strerror(stream_error ? stream_error : (int)status));
+        } else {
+            // The launcher synced its image before agreeing to publish it.
+            if (checkpoint_published()) _exit(0);
+            snprintf(save.message, sizeof(save.message), "publication was not confirmed, guest resumed");
+        }
     }
     dprintf(engine.diagnostic_fd, "elfrun: cannot checkpoint: %s\n", save.message);
     kernel_snapshot_resume(&control);
