@@ -2467,8 +2467,6 @@ fail  tcp_socket_test:AllInetTests/TcpSocketTest.Tiocinq/0  -- baseline 2026-12-
 fail  time_test:TimeTest.VsyscallGettimeofday_InvalidAddressSIGSEGV  -- baseline 2026-12-04: !ASSERT_NO_ERRNO_AND_VALUE(IsVsyscallEnabled())
 fail  time_test:TimeTest.VsyscallGettimeofday_Succeeds  -- baseline 2026-12-04: !ASSERT_NO_ERRNO_AND_VALUE(IsVsyscallEnabled())
 fail  time_test:TimeTest.VsyscallTime_Succeeds  -- baseline 2026-12-04: !ASSERT_NO_ERRNO_AND_VALUE(IsVsyscallEnabled())
-fail  timerfd_test:AllTimerTypes/TimerfdTest.IllegalWrite/CLOCK_BOOTTIME  -- baseline 2026-12-04: Value of: write(tfd.get(), &val, sizeof(val)) Expected: -N (failure), with errno PosixError(errno=EINVAL N) Actual: -N (of type long), with errno PosixError(errno=EBADF N)
-fail  timerfd_test:AllTimerTypes/TimerfdTest.IllegalWrite/CLOCK_MONOTONIC  -- baseline 2026-12-04: Value of: write(tfd.get(), &val, sizeof(val)) Expected: -N (failure), with errno PosixError(errno=EINVAL N) Actual: -N (of type long), with errno PosixError(errno=EBADF N)
 fail  timers_test:*  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) timer_create
 fail  truncate_test:FixtureTruncateTest.Ftruncate  -- baseline 2026-12-04: Value of: ftruncate(test_file_fd_.get(), N) Expected: -N (failure), with errno PosixError(errno=EFBIG N) Actual: N (of type int) truncate.cc:N: Failure Expected equality of these values:
 fail  truncate_test:FixtureTruncateTest.Truncate  -- baseline 2026-12-04: Value of: truncate(test_file_name_.c_str(), N) Expected: -N (failure), with errno PosixError(errno=EFBIG N) Actual: N (of type int) truncate.cc:N: Failure Expected equality of these values:
