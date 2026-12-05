@@ -102,10 +102,14 @@ typedef struct {
 } GuestSyscallResult;
 enum { GUEST_EXIT_PROCESS = 1, GUEST_EXIT_THREAD = 2 };
 
-typedef struct {
+typedef struct GuestIOVec {
     GuestAddress base;
     uint64_t length;
 } GuestIOVec;
+
+static inline int guest_user_range(GuestAddress address, uint64_t length) {
+    return address.value <= INT64_MAX && length <= (uint64_t)INT64_MAX - address.value;
+}
 
 typedef enum {
     GUEST_OPENAT, GUEST_FSTAT, GUEST_STATAT, GUEST_STATX, GUEST_STATFS, GUEST_FSTATFS,

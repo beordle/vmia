@@ -120,6 +120,9 @@ int host_socket_udp_poll(uintptr_t native, uint32_t *ready, int take_error);
 int host_socket_udp_has_input(uintptr_t native);
 #endif
 int host_socket_set_linger(uintptr_t native, KernelSocketLinger linger);
+// Program the host queue using the guest request and its normalized receive budget.
+// A Linux host can report the effective guest budget after applying its own limits.
+int host_socket_set_udp_receive_buffer(uintptr_t native, int requested, int *budget);
 // A provider that cannot report arrival timestamps for this transport returns -ENOPROTOOPT.
 int host_socket_set_receive_timestamp(uintptr_t native, int enabled, int datagram);
 // A timestamp, when present, is a native arrival time from the realtime clock.
