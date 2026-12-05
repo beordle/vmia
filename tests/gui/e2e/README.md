@@ -1,5 +1,18 @@
 # macOS GUI end-to-end checks
 
+## Foreground `vmia run --gui`
+
+On a logged-in Apple Silicon Mac with Zig on `PATH`, run the foreground CLI checks with both guest images.
+
+```sh
+sh tests/gui/e2e/wayland_cli.sh "$PWD/vmia" linux/amd64 alpine-x64
+sh tests/gui/e2e/wayland_cli.sh "$PWD/vmia" linux/arm64 alpine
+```
+
+These checks cover the guest Wayland socket round trip, Wine window titles, viewport crops, size changes, and cursor-only buffers. The Cocoa check verifies that XRGB pixels are opaque and ARGB alpha is preserved.
+
+## Desktop app
+
 Run from the repository root on an Apple Silicon Mac with a logged-in desktop session. The test driver uses macOS Accessibility to locate test windows and posts native mouse and keyboard events. Leave the input devices idle while the tests run. Use two connected displays for the cross-display test. Enable Accessibility and event posting for the process running the driver, and allow access to window names through macOS screen recording permissions if the windows cannot be located.
 
 Python 3.11 or later, the Xcode command line tools, a signed VMIA build, and an Alpine ARM64 image with GTK 3 and Chromium are required. The default image is the locally registered `alpine-chromium`. The suite runs the image directly through VMIA. First use may download the GTK build tools and Thunar inside disposable Alpine layers. `--image` accepts another compatible image or rootfs, and `--gtk-fixture` accepts an existing Alpine build of `gtk_fixture.c`.

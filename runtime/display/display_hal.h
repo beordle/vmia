@@ -64,6 +64,7 @@ typedef struct {
     int (*win_create)(void *ctx, uint32_t win_id, int32_t width, int32_t height, const char *title, int borderless);
     void (*win_destroy)(void *ctx, uint32_t win_id);
     void (*win_set_title)(void *ctx, uint32_t win_id, const char *title);
+    void (*win_set_content_size)(void *ctx, uint32_t win_id, int32_t width, int32_t height);
     void (*win_set_position)(void *ctx, uint32_t win_id, int32_t x, int32_t y);
     void (*win_begin_move)(void *ctx, uint32_t win_id);
     void (*win_begin_resize)(void *ctx, uint32_t win_id, uint32_t edges);

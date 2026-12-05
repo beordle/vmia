@@ -646,6 +646,19 @@ static void hal_win_set_title(void *ctx, uint32_t win_id, const char *title) {
     });
 }
 
+static void hal_win_set_content_size(void *ctx, uint32_t win_id, int32_t width, int32_t height) {
+    CocoaDisplay *d = ctx;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        VmiaWindowController *ctrl = d->windows[@(win_id)];
+        NSWindow *win = ctrl ? ctrl->_window : nil;
+        if (!win || win.inLiveResize || ctrl->_maximized) return;
+        NSRect oldFrame = win.frame;
+        NSRect frame = [win frameRectForContentRect:NSMakeRect(0, 0, width, height)];
+        frame.origin = NSMakePoint(oldFrame.origin.x, NSMaxY(oldFrame) - frame.size.height);
+        if (!NSEqualRects(oldFrame, frame)) [win setFrame:frame display:YES animate:NO];
+    });
+}
+
 static void hal_win_set_position(void *ctx, uint32_t win_id, int32_t x, int32_t y) {
     CocoaDisplay *d = ctx;
     if (!d) return;
@@ -862,8 +875,20 @@ static void hal_win_present_argb(void *ctx, uint32_t win_id, const void *pixels,
         size_t dst_stride = IOSurfaceGetBytesPerRow(surf);
         const uint8_t *src = (const uint8_t *)pixels;
         size_t row_bytes = (size_t)width * 4u;
-        if (dst_stride == (size_t)stride) {
-            memcpy(dst, src, (size_t)stride * (size_t)height);
+        if (!has_alpha) {
+            // The X byte in an XRGB buffer can be zero. Core Animation consumes BGRA.
+            for (int32_t y = 0; y < height; ++y) {
+                uint8_t *dst_row = dst + (size_t)y * dst_stride;
+                const uint8_t *src_row = src + (size_t)y * (size_t)stride;
+                for (size_t x = 0; x < row_bytes; x += sizeof(uint32_t)) {
+                    uint32_t pixel;
+                    memcpy(&pixel, src_row + x, sizeof(pixel));
+                    pixel |= 0xff000000u;
+                    memcpy(dst_row + x, &pixel, sizeof(pixel));
+                }
+            }
+        } else if (dst_stride == row_bytes && (size_t)stride == row_bytes) {
+            memcpy(dst, src, row_bytes * (size_t)height);
         } else {
             for (int32_t y = 0; y < height; ++y)
                 memcpy(dst + (size_t)y * dst_stride, src + (size_t)y * (size_t)stride, row_bytes);
@@ -1032,6 +1057,7 @@ HostDisplayHal cocoa_display_hal(CocoaDisplay *d) {
         .win_create              = hal_win_create,
         .win_destroy             = hal_win_destroy,
         .win_set_title           = hal_win_set_title,
+        .win_set_content_size    = hal_win_set_content_size,
         .win_set_position        = hal_win_set_position,
         .win_begin_move          = hal_win_begin_move,
         .win_begin_resize        = hal_win_begin_resize,

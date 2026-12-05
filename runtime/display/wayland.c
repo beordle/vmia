@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -64,6 +65,7 @@ static const char kUsQwertyKeymap[] =
 "  interpret Caps_Lock+AnyOfOrNone(all) { action= LockMods(modifiers=Lock); };\n"
 "};\n"
 "xkb_symbols \"pc+us\" {\n"
+"  name[Group1] = \"English (US)\";\n"
 "  key <ESC> { [ Escape ] };\n"
 "  key <AE01> { [ 1, exclam ] }; key <AE02> { [ 2, at ] }; key <AE03> { [ 3, numbersign ] };\n"
 "  key <AE04> { [ 4, dollar ] }; key <AE05> { [ 5, percent ] }; key <AE06> { [ 6, asciicircum ] };\n"
@@ -121,6 +123,8 @@ enum {
     GLOBAL_DECORATION    = 8,
     GLOBAL_VIEWPORTER    = 9,
     GLOBAL_TEXT_INPUT_V3 = 10,
+    GLOBAL_POINTER_CONSTRAINTS = 11,
+    GLOBAL_RELATIVE_POINTER = 12,
 };
 
 typedef enum {
@@ -156,6 +160,10 @@ typedef enum {
     OBJ_VIEWPORT,
     OBJ_TEXT_INPUT_MGR_V3,
     OBJ_TEXT_INPUT_V3,
+    OBJ_POINTER_CONSTRAINTS,
+    OBJ_POINTER_CONSTRAINT,
+    OBJ_RELATIVE_POINTER_MGR,
+    OBJ_RELATIVE_POINTER,
 } WlObjKind;
 
 typedef struct WlClient WlClient;
@@ -176,6 +184,10 @@ typedef struct {
     uint32_t format; // 0 = ARGB8888, 1 = XRGB8888
     uint32_t obj_id;
 } WlBuffer;
+
+typedef struct {
+    int32_t x, y, width, height;
+} WlRect;
 
 typedef struct {
     uint32_t obj_id;
@@ -199,10 +211,13 @@ typedef struct {
     uint32_t pending_frame_cb;
     uint32_t last_frame_ms;
     int32_t buffer_scale;
+    WlRect vp_source; // wl_fixed coordinates before applying buffer_scale
     int32_t vp_dst_w;
     int32_t vp_dst_h;
     int32_t width;
     int32_t height;
+    int32_t frame_width;
+    int32_t frame_height;
     char title[256];
 } WlSurface;
 
@@ -262,6 +277,7 @@ struct WlClient {
     uint32_t output_ids[4];
     size_t output_count;
     uint32_t pointer_focus_surface;
+    double pointer_x, pointer_y;
     uint32_t keyboard_focus_surface;
 };
 
@@ -497,6 +513,11 @@ static void obj_destroy_data(WlClient *c, WlObject *o) {
                 c->comp->hal.win_destroy(c->comp->hal.ctx, s->win_id);
             if (c->pointer_focus_surface == s->obj_id) c->pointer_focus_surface = 0;
             if (c->keyboard_focus_surface == s->obj_id) c->keyboard_focus_surface = 0;
+            for (size_t i = 0; i < c->object_count; ++i) {
+                WlObject *constraint = &c->objects[i];
+                if (constraint->kind == OBJ_POINTER_CONSTRAINT && constraint->aux_id == o->id)
+                    constraint->aux_id = 0;
+            }
             for (size_t i = 0; i < c->text_input_count; ++i) {
                 WlObject *to = obj_find(c, c->text_input_ids[i]);
                 WlTextInput *ti = (to && to->kind == OBJ_TEXT_INPUT_V3) ? to->data : NULL;
@@ -505,6 +526,11 @@ static void obj_destroy_data(WlClient *c, WlObject *o) {
             free(s);
         }
     } else if (o->kind == OBJ_POINTER) {
+        for (size_t i = 0; i < c->object_count; ++i) {
+            WlObject *relative = &c->objects[i];
+            if (relative->kind == OBJ_RELATIVE_POINTER && relative->aux_id == o->id)
+                relative->aux_id = 0;
+        }
         for (size_t i = 0; i < c->pointer_count; ++i)
             if (c->pointer_ids[i] == o->id) {
                 c->pointer_ids[i] = c->pointer_ids[--c->pointer_count];
@@ -668,6 +694,8 @@ static void send_registry_globals(WlClient *c, uint32_t reg_id) {
         {GLOBAL_DECORATION,    "zxdg_decoration_manager_v1",    1},
         {GLOBAL_VIEWPORTER,    "wp_viewporter",                 1},
         {GLOBAL_TEXT_INPUT_V3, "zwp_text_input_manager_v3",     1},
+        {GLOBAL_POINTER_CONSTRAINTS, "zwp_pointer_constraints_v1", 1},
+        {GLOBAL_RELATIVE_POINTER, "zwp_relative_pointer_manager_v1", 1},
     };
     for (size_t i = 0; i < sizeof(globals) / sizeof(globals[0]); ++i) {
         WlMsg m;
@@ -690,6 +718,24 @@ static WlSurface *surface_root(WlClient *c, WlSurface *s) {
         s = po->data;
     }
     return s;
+}
+
+static int surface_buffer_region(const WlSurface *s, const WlBuffer *buf,
+                                 int32_t scale, WlRect *region) {
+    WlRect source = s->vp_source;
+    if (!source.width) {
+        *region = (WlRect){0, 0, buf->width, buf->height};
+        return 1;
+    }
+    int64_t right = ((int64_t)source.x + source.width) * scale;
+    int64_t bottom = ((int64_t)source.y + source.height) * scale;
+    if (right > (int64_t)buf->width * 256 || bottom > (int64_t)buf->height * 256)
+        return 0;
+    int32_t x = (int32_t)((int64_t)source.x * scale / 256);
+    int32_t y = (int32_t)((int64_t)source.y * scale / 256);
+    *region = (WlRect){x, y, (int32_t)((right + 255) / 256) - x,
+                            (int32_t)((bottom + 255) / 256) - y};
+    return 1;
 }
 
 static void surface_commit(WlClient *c, WlSurface *s) {
@@ -719,42 +765,57 @@ static void surface_commit(WlClient *c, WlSurface *s) {
             WlBuffer *buf = bo->data;
             WlShmPool *pool = buf->pool;
             WlSurface *target = s->is_subsurface ? surface_root(c, s) : s;
-            int skip_window = s->is_cursor || (target && target->is_cursor);
             if (wl_debug_enabled()) {
                 fprintf(stderr, "[wl] commit surf=%u (sub=%d target=%u csd=%d scale=%d) buf=%u %dx%d stride=%d fmt=%u\n",
                         s->obj_id, s->is_subsurface, target ? target->obj_id : 0, target ? target->is_csd : 0,
                         s->buffer_scale, buf_id, buf->width, buf->height, buf->stride, buf->format);
             }
-            if (!skip_window && target && pool && pool->mapped && pool->mapped != MAP_FAILED &&
-                buf->width > 0 && buf->height > 0 && buf->stride >= buf->width * 4 &&
-                buf->offset >= 0 &&
-                (size_t)buf->offset + (size_t)buf->stride * (size_t)buf->height <= pool->size) {
-                int32_t scale = s->buffer_scale > 0 ? s->buffer_scale : 1;
-                int32_t logical_w = (s->vp_dst_w > 0) ? s->vp_dst_w : (buf->width / scale);
-                int32_t logical_h = (s->vp_dst_h > 0) ? s->vp_dst_h : (buf->height / scale);
-                if (logical_w <= 0) logical_w = buf->width;
-                if (logical_h <= 0) logical_h = buf->height;
-                if (s->vp_dst_w > 0 && buf->width >= s->vp_dst_w) {
-                    int32_t derived = (buf->width + s->vp_dst_w / 2) / s->vp_dst_w;
+            int32_t scale = s->buffer_scale > 0 ? s->buffer_scale : 1;
+            WlRect region;
+            // A client may commit a cursor buffer before assigning its cursor role.
+            if (target && (target->xdg_toplevel_id || target->xdg_popup_id) &&
+                !s->is_cursor && !target->is_cursor && pool && pool->mapped && pool->mapped != MAP_FAILED &&
+                buf->width > 0 && buf->height > 0 && buf->stride >= (int64_t)buf->width * 4 &&
+                buf->offset >= 0 && (size_t)buf->offset <= pool->size &&
+                (size_t)buf->height <= (pool->size - (size_t)buf->offset) / (size_t)buf->stride &&
+                surface_buffer_region(s, buf, scale, &region)) {
+                int32_t logical_w = s->vp_dst_w > 0 ? s->vp_dst_w : region.width / scale;
+                int32_t logical_h = s->vp_dst_h > 0 ? s->vp_dst_h : region.height / scale;
+                if (logical_w <= 0) logical_w = region.width;
+                if (logical_h <= 0) logical_h = region.height;
+                if (s->vp_dst_w > 0 && region.width >= s->vp_dst_w) {
+                    int32_t derived = (int32_t)(((int64_t)region.width + s->vp_dst_w / 2) / s->vp_dst_w);
                     if (derived >= 1) scale = derived;
                 }
                 if (!target->has_window) {
                     target->win_id = ++c->comp->next_win_id;
                     target->width = logical_w;
                     target->height = logical_h;
-                    const char *title = target->title[0] ? target->title : (target->is_xdg ? "VMIA" : "VMIA X11");
+                    const char *title = target->title[0] ? target->title : "VMIA";
                     int borderless = (target->is_popup || target->is_csd) ? 1 : 0;
                     if (c->comp->hal.win_create &&
                         c->comp->hal.win_create(c->comp->hal.ctx, target->win_id, logical_w, logical_h, title, borderless) == 0) {
                         target->has_window = 1;
                     }
                 }
+                if (target->has_window && target == s &&
+                    (s->frame_width != logical_w || s->frame_height != logical_h)) {
+                    s->frame_width = logical_w;
+                    s->frame_height = logical_h;
+                    if (!s->maximized && (s->width != logical_w || s->height != logical_h) &&
+                        c->comp->hal.win_set_content_size) {
+                        s->width = logical_w;
+                        s->height = logical_h;
+                        c->comp->hal.win_set_content_size(c->comp->hal.ctx, s->win_id, logical_w, logical_h);
+                    }
+                }
                 if (target->has_window && c->comp->hal.win_present_argb) {
                     if (!s->is_subsurface || (logical_w >= target->width / 2 && logical_h >= target->height / 2)) {
-                        const uint8_t *pixels = (const uint8_t *)pool->mapped + buf->offset;
+                        const uint8_t *pixels = (const uint8_t *)pool->mapped + buf->offset +
+                            (size_t)region.y * (size_t)buf->stride + (size_t)region.x * 4;
                         int has_alpha = (buf->format == 0); // ARGB8888=0, XRGB8888=1
                         c->comp->hal.win_present_argb(c->comp->hal.ctx, target->win_id, pixels,
-                                                      buf->width, buf->height, buf->stride, scale, has_alpha);
+                                                      region.width, region.height, buf->stride, scale, has_alpha);
                     }
                 }
             }
@@ -903,6 +964,12 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                 obj_add(c, new_id, OBJ_VIEWPORTER, ver, NULL);
             } else if (!strcmp(iface, "zwp_text_input_manager_v3")) {
                 obj_add(c, new_id, OBJ_TEXT_INPUT_MGR_V3, ver, NULL);
+            } else if (name == GLOBAL_POINTER_CONSTRAINTS && ver == 1 &&
+                       !strcmp(iface, "zwp_pointer_constraints_v1")) {
+                obj_add(c, new_id, OBJ_POINTER_CONSTRAINTS, 1, NULL);
+            } else if (name == GLOBAL_RELATIVE_POINTER && ver == 1 &&
+                       !strcmp(iface, "zwp_relative_pointer_manager_v1")) {
+                obj_add(c, new_id, OBJ_RELATIVE_POINTER_MGR, 1, NULL);
             }
             if (wl_debug_enabled())
                 fprintf(stderr, "[wl] bind %s v%u -> id=%u\n", iface, ver, new_id);
@@ -1097,6 +1164,13 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                 if (s->has_window && c->comp->hal.win_set_title)
                     c->comp->hal.win_set_title(c->comp->hal.ctx, s->win_id, s->title);
             }
+        } else if (opcode == 3) { // set_app_id(string)
+            char app_id[256];
+            if (s && rd_str(&r, app_id, sizeof(app_id)) == 0) {
+                size_t length = strlen(app_id);
+                // Wine's Wayland driver uses the executable name and paints Win32 chrome.
+                if (length > 4 && strcasecmp(app_id + length - 4, ".exe") == 0) s->is_csd = 1;
+            }
         } else if (opcode == 5) { // move(seat, serial)
             if (s && s->has_window && c->comp->hal.win_begin_move)
                 c->comp->hal.win_begin_move(c->comp->hal.ctx, s->win_id);
@@ -1196,6 +1270,53 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
         if (opcode == 0) obj_remove(c, obj_id, 1);
         break;
 
+    case OBJ_POINTER_CONSTRAINTS:
+        if (opcode == 0) obj_remove(c, obj_id, 1);
+        else if (opcode == 1 || opcode == 2) {
+            uint32_t id, surface, pointer, region, lifetime;
+            if (rd_u32(&r, &id) || rd_u32(&r, &surface) || rd_u32(&r, &pointer) ||
+                rd_u32(&r, &region) || rd_u32(&r, &lifetime)) break;
+            WlObject *s = obj_find(c, surface), *p = obj_find(c, pointer);
+            WlObject *area = region ? obj_find(c, region) : NULL;
+            if (!s || s->kind != OBJ_SURFACE || !p || p->kind != OBJ_POINTER ||
+                (region && (!area || area->kind != OBJ_REGION)) ||
+                (lifetime != 1 && lifetime != 2) || obj_find(c, id)) break;
+            for (size_t i = 0; i < c->object_count; ++i) {
+                WlObject *constraint = &c->objects[i];
+                if (constraint->kind != OBJ_POINTER_CONSTRAINT || constraint->aux_id != surface) continue;
+                WlMsg error;
+                msg_begin(&error, 1, 0); // wl_display.error
+                msg_u32(&error, obj_id);
+                msg_u32(&error, 1); // already_constrained (one seat)
+                msg_str(&error, "Surface already has a pointer constraint");
+                client_send(c, &error);
+                return;
+            }
+            // Constraints remain pending because the host does not grab the system cursor.
+            WlObject *constraint = obj_add(c, id, OBJ_POINTER_CONSTRAINT, 1, NULL);
+            if (constraint) constraint->aux_id = surface;
+        }
+        break;
+
+    case OBJ_RELATIVE_POINTER_MGR:
+        if (opcode == 0) obj_remove(c, obj_id, 1);
+        else if (opcode == 1) {
+            uint32_t id, pointer;
+            if (!rd_u32(&r, &id) && !rd_u32(&r, &pointer)) {
+                WlObject *p = obj_find(c, pointer);
+                if (p && p->kind == OBJ_POINTER && !obj_find(c, id)) {
+                    WlObject *relative = obj_add(c, id, OBJ_RELATIVE_POINTER, 1, NULL);
+                    if (relative) relative->aux_id = pointer;
+                }
+            }
+        }
+        break;
+
+    case OBJ_POINTER_CONSTRAINT:
+    case OBJ_RELATIVE_POINTER:
+        if (opcode == 0) obj_remove(c, obj_id, 1);
+        break;
+
     case OBJ_SUBCOMPOSITOR:
         if (opcode == 0) {
             obj_remove(c, obj_id, 1);
@@ -1282,8 +1403,20 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
         WlObject *so = obj_find(c, o->aux_id);
         WlSurface *s = (so && so->kind == OBJ_SURFACE) ? so->data : NULL;
         if (opcode == 0) {
-            if (s) { s->vp_dst_w = 0; s->vp_dst_h = 0; }
+            if (s) {
+                s->vp_source = (WlRect){0};
+                s->vp_dst_w = 0;
+                s->vp_dst_h = 0;
+            }
             obj_remove(c, obj_id, 1);
+        } else if (opcode == 1 && s) { // set_source(fixed x, fixed y, fixed width, fixed height)
+            WlRect source;
+            if (rd_i32(&r, &source.x) || rd_i32(&r, &source.y) ||
+                rd_i32(&r, &source.width) || rd_i32(&r, &source.height)) break;
+            if (source.x == -256 && source.y == -256 && source.width == -256 && source.height == -256)
+                s->vp_source = (WlRect){0};
+            else if (source.x >= 0 && source.y >= 0 && source.width > 0 && source.height > 0)
+                s->vp_source = source;
         } else if (opcode == 2) { // set_destination(int width, int height)
             int32_t dw, dh;
             if (rd_i32(&r, &dw) == 0 && rd_i32(&r, &dh) == 0 && s) {
@@ -1563,6 +1696,25 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
 
     switch (ev->kind) {
     case EV_POINTER_MOTION:
+        if (c->pointer_focus_surface == s->obj_id) {
+            int32_t dx = wl_fixed(ev->x - c->pointer_x), dy = wl_fixed(ev->y - c->pointer_y);
+            for (size_t i = 0; (dx || dy) && i < c->object_count; ++i) {
+                WlObject *relative = &c->objects[i];
+                if (relative->kind != OBJ_RELATIVE_POINTER || !relative->aux_id) continue;
+                struct timespec ts;
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                uint64_t time = (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+                WlMsg motion;
+                msg_begin(&motion, relative->id, 0);
+                msg_u32(&motion, (uint32_t)(time >> 32));
+                msg_u32(&motion, (uint32_t)time);
+                msg_i32(&motion, dx); msg_i32(&motion, dy);
+                msg_i32(&motion, dx); msg_i32(&motion, dy);
+                client_send(c, &motion);
+            }
+        }
+        c->pointer_x = ev->x;
+        c->pointer_y = ev->y;
         for (size_t i = 0; i < c->pointer_count; ++i) {
             uint32_t pid = c->pointer_ids[i];
             if (c->pointer_focus_surface != s->obj_id) {
