@@ -478,14 +478,17 @@ int kernel_snapshot_get_host_stream(SnapshotReader *in, uint32_t version, Kernel
 enum { PIPE_END_READ = 0, PIPE_END_WRITE = 1 };
 
 void kernel_snapshot_put_host_pipe(SnapshotWriter *out, const KernelSnapshotHostPipe *pipe) {
-    unsigned version = pipe->has_owner ? KERNEL_SNAPSHOT_HOST_PIPE_VERSION : KERNEL_SNAPSHOT_HOST_PIPE_CAPACITY;
+    // The oldest version that holds what the end has, so that an end read from any version is
+    // written back as valid (a version 0 end has no capacity, which version 1 requires).
+    unsigned version = pipe->has_owner ? KERNEL_SNAPSHOT_HOST_PIPE_VERSION
+                       : pipe->capacity ? KERNEL_SNAPSHOT_HOST_PIPE_CAPACITY : 0;
     snapshot_put_u32(out, KERNEL_SNAPSHOT_KIND(KERNEL_SNAPSHOT_FILE_HOST_PIPE, version));
     snapshot_put_u64(out, pipe->pipe);
     snapshot_put_u8(out, pipe->write_end ? PIPE_END_WRITE : PIPE_END_READ);
     snapshot_put_u32(out, pipe->flags);
     snapshot_put_u32(out, pipe->size);
     snapshot_put_bytes(out, pipe->held, pipe->size);
-    snapshot_put_u32(out, pipe->capacity);
+    if (version >= KERNEL_SNAPSHOT_HOST_PIPE_CAPACITY) snapshot_put_u32(out, pipe->capacity);
     if (pipe->has_owner) {
         snapshot_put_u32(out, pipe->uid);
         snapshot_put_u32(out, pipe->gid);
@@ -1775,7 +1778,7 @@ static int restore_path_file(KernelSnapshotRestore *restore, SnapshotReader *in,
 static int restore_description(KernelSnapshotRestore *restore, RestoreState *state, uint32_t index,
                                unsigned id, SnapshotReader *in) {
     uint32_t kind_word = snapshot_get_u32(in);
-    uint32_t kind_id = kind_word & 0xffff, kind_version = kind_word >> 16; // KERNEL_SNAPSHOT_KIND
+    uint32_t kind_id = kernel_snapshot_kind_id(kind_word), kind_version = kernel_snapshot_kind_version(kind_word);
     if (in->error || index != state->file_count) return FAIL(restore, -LINUX_EINVAL, "the snapshot's files are damaged");
     int error = grow((void **)&state->files, &state->file_capacity, state->file_count, sizeof(RestoredFile));
     if (error) return FAIL(restore, error, "out of memory");
