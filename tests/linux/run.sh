@@ -914,7 +914,7 @@ for program in snapshot snapshot_dynamic; do
     expect "$test_name" 0 "$worker" --restore "$out/$test_name.snap"
     expect_line "$test_name" stdout 'count 59'
     expect_line "$test_name" stdout done
-    if grep -qx 'count 0' "$out/$test_name.out"; then
+    if selected "$test_name" && grep -qx 'count 0' "$out/$test_name.out"; then
         printf '%s: FAILED (the restored process started over)\n' "$test_name"
         failed="$failed $test_name-continued"
     fi
@@ -980,7 +980,7 @@ snapshot_run "$test_name" 'count 10' env ELFRUN_EGRESS=socks5://127.0.0.1:9 \
 expect "$test_name-no-rules" 125 "$worker" --restore "$out/$test_name.snap"
 expect_line "$test_name-no-rules" stderr '.*restore it with the DNS setting it ran with.*'
 expect "$test_name" 0 fake_ip "$worker" --restore "$out/$test_name.snap"
-expect_line "$test_name" stdout "again $(sed -n 's/^before //p' "$out/$test_name-run.out")"
+selected "$test_name" && expect_line "$test_name" stdout "again $(sed -n 's/^before //p' "$out/$test_name-run.out")"
 expect_line "$test_name" stdout 'after 198\.18\..*'
 # An overlay root of host directories is saved as its layers; the restoring worker is given them
 # again, and refuses without an overlay there.
