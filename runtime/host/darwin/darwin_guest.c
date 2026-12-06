@@ -83,6 +83,7 @@ static struct {
     GuestFdTable files;
     KernelFiles kernel_files;
     ProxyFs mounts[ROOTFS_MOUNT_COUNT];
+    KernelOverlayFs root_overlay;
     KernelMount devices; // the lower layer of the kernel's /dev (darwin_devices_ops)
     int broker;
     int in_instance;
@@ -805,7 +806,7 @@ void darwin_guest_show_program(const KernelProgram *program) {
 static int mount_file_systems(void) {
     KernelFiles *files = &task.kernel_files;
     if (kernel_files_init(files, &task.files, GUEST_AARCH64, &darwin_io_hooks)) return -1;
-    if (proxy_fs_mount(task.mounts, task.broker, files)) return -1;
+    if (proxy_fs_mount(task.mounts, task.broker, files, &task.root_overlay)) return -1;
     unsigned builtins = KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE;
     KernelPath udev;
     if (process.instance && !kernel_path_resolve(files, KERNEL_AT_FDCWD, "/run/udev", 0, &udev)) {
@@ -1696,6 +1697,16 @@ static int64_t map_checkpoint_guest(const uint64_t args[6]) {
 int darwin_guest_file(int fd) {
     const GuestFdResource *file = guest_fd_get(&task.files, fd);
     return file ? darwin_file_mappable(file) : -1;
+}
+
+int darwin_guest_root_device_status(uint64_t *status) {
+    RootfsRequest request = {.query = ROOTFS_ROOT_DEVICE_STATUS,
+                             .nodes = {{-1, ROOT_MOUNT}, {-1, ROOT_MOUNT}}, .socket = -1};
+    RootfsReply reply;
+    int file;
+    int error = rootfs_call(task.broker, &request, &reply, &file);
+    if (!error) *status = reply.root_device_status;
+    return -error;
 }
 
 static int64_t map_guest_backing(void *context, const uint64_t args[6], const MmSource *source) {

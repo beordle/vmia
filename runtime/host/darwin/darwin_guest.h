@@ -92,6 +92,7 @@ int darwin_darwin_to_linux_sig(int dsig);
 // The host descriptor of guest descriptor `fd` when the guest may map it (darwin_file_mappable),
 // else -1.
 int darwin_guest_file(int fd);
+int darwin_guest_root_device_status(uint64_t *status);
 int darwin_linux_errno(int error);
 
 #endif

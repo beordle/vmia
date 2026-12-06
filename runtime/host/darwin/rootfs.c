@@ -1,6 +1,7 @@
 // The launcher's side of the guest's host directories (rootfs.h).
 
 #include "rootfs.h"
+#include "abi/darwin/wire.h"
 #include "../../core/errno_map.h"
 #include "../posix/host_file.h"
 
@@ -17,14 +18,16 @@ static int failure(void) { return -linux_errno_from_posix(errno); }
 
 int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance, const char *scratch_directory) {
     const char *writable_root = getenv("ELFRUN_WRITABLE_ROOT"), *root_cache = getenv("ELFRUN_ROOT_CACHE");
-    int writable = writable_root && !strcmp(writable_root, "1");
+    const char *upper = getenv("ELFRUN_ROOT_UPPER");
+    int writable = (!upper || !*upper) && writable_root && !strcmp(writable_root, "1");
     *fs = (Rootfs){.mounts = {
         [ROOT_MOUNT] = {.prefix = "/", .writable = writable,
                         .immutable = !writable && root_cache && !strcmp(root_cache, "immutable")},
         [HOME_MOUNT] = {.prefix = "/root", .writable = 1},
         [TMP_MOUNT] = {.prefix = "/tmp", .writable = 1},
+        [ROOT_UPPER_MOUNT] = {.prefix = "/", .writable = 1},
     }};
-    const char *sources[ROOTFS_MOUNT_COUNT] = {root, home, NULL};
+    const char *sources[ROOTFS_MOUNT_COUNT] = {root, home, NULL, upper && *upper ? upper : NULL};
     char guest_tmp[sizeof(fs->scratch) + sizeof("/tmp")];
     if (instance) {
         if (!scratch_directory || !*scratch_directory) {
@@ -145,7 +148,18 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
     switch (request->query) {
     case ROOTFS_OPEN: return open_entry(fs, request, file);
     case ROOTFS_STAT: return dir_fs_ops.stat(dir, at, path, nonzero, &reply->stat);
+    case ROOTFS_LOOKUP: {
+        if (!*path || strchr(path, '/') || !strcmp(path, ".") || !strcmp(path, "..")) return -LINUX_EINVAL;
+        KernelFsNode child = {0};
+        int error = dir_fs_ops.lookup(dir, at, path, &reply->stat, nonzero ? &child : NULL);
+        if (!error && nonzero && S_ISDIR(reply->stat.mode)) *file = (int)child.handle;
+        return error;
+    }
     case ROOTFS_STATFS: return dir_fs_ops.statfs(dir, at, path, &reply->statfs);
+    case ROOTFS_ROOT_DEVICE_STATUS:
+        if (node.mount != ROOT_MOUNT || node.fd >= 0 || *path || nonzero) return -LINUX_EINVAL;
+        return ffsctl((int)at.handle, DARWIN_FSCTL_ROOT_DEVICE_STATUS,
+                      &reply->root_device_status, 0) < 0 ? failure() : 0;
     case ROOTFS_READLINK: {
         int64_t length = dir_fs_ops.readlink(dir, at, path, reply->path, sizeof(reply->path) - 1);
         if (length < 0) return (int)length;

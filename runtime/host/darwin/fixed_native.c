@@ -4,6 +4,7 @@
 #include "../../arch/aarch64/insn_isa.h"
 #include "../../engine/shadow/aarch64.h"
 #include "core/task/exec_hooks.h"
+#include "core/task/darwin_workqueue.h"
 #include "../../core/errno_map.h"
 #include "core/task/sys_signal.h"
 #include "core/task/sys_process.h"
@@ -22,6 +23,7 @@
 #include "process.h"
 
 #include <errno.h>
+#include <dispatch/dispatch.h>
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
@@ -80,6 +82,7 @@ static struct {
     int diagnostic_fd, trace, seccomp_trace, active, watch_enabled;
     int exec_pending, darwin_image;
     GuestAddress pending_sp, pending_entry;
+    dispatch_source_t memory_pressure_source;
     // The CPU the guest is shown and the instruction set it is held to (abi/isa_policy.h): the
     // default baseline, as far as the translator carries the host's features (guest_isa_choose).
     GuestCpuModel cpu;
@@ -371,6 +374,11 @@ void fixed_native_set_pending_exec(GuestAddress sp, GuestAddress entry) {
 }
 
 void fixed_native_reset(GuestMemory *memory) {
+    if (engine.memory_pressure_source) {
+        dispatch_source_cancel(engine.memory_pressure_source);
+        dispatch_release(engine.memory_pressure_source);
+        engine.memory_pressure_source = NULL;
+    }
     aarch64_shadow_reset();
     for (size_t i = 0; i < memory->region_count; ++i) {
         GuestRegion r = memory->regions[i];
@@ -531,6 +539,81 @@ static void *fn_thread_start(void *opaque) {
     aarch64_shadow_enter_asm(&st->arch, shadow);
 }
 
+static void free_unstarted_thread(DarwinThread *thread) {
+    munmap(thread->dispatch_stack, FN_DISPATCH_STACK_SIZE);
+    munmap(thread->signal_stack, FN_SIGNAL_STACK_SIZE);
+    free(thread);
+}
+
+// Both guest ABIs enter the same ARM64 worker with the same process and thread bookkeeping.
+static int start_guest_thread(DarwinThread *child, const KernelTask *parent) {
+    kernel_task_clone(&child->thread.task, parent);
+    int32_t tid = darwin_guest_thread_id(&child->thread.task, (int32_t)++engine.next_tid);
+    if (tid < 0) {
+        kernel_seccomp_clear(&child->thread.task);
+        free_unstarted_thread(child);
+        return tid;
+    }
+    child->thread.tid = tid;
+    pthread_t thread;
+    int err = darwin_guest_create_host_thread(&thread, fn_thread_start, child);
+    if (err) {
+        darwin_guest_thread_detach(&child->thread);
+        free_unstarted_thread(child);
+        return -darwin_linux_errno(err);
+    }
+    darwin_guest_thread_attach(&child->thread, thread);
+    pthread_detach(thread);
+    ++engine.threads;
+    return 0;
+}
+
+static void darwin_thread_upcall(AArch64ThreadState *arch, const DarwinThreadStart *start) {
+    memset(arch->saved_x, 0, sizeof(arch->saved_x));
+    memset(arch->virt_x, 0, sizeof(arch->virt_x));
+    memcpy(arch->saved_x, start->registers, sizeof(start->registers));
+    arch->saved_sp = start->sp;
+    arch->tls = start->tls;
+    arch->ret_top = 0;
+}
+
+int fixed_native_start_darwin_thread(KernelTask *parent, const DarwinThreadStart *start,
+                                      const DarwinAbiThread *thread) {
+    if (engine.next_tid >= INT32_MAX) return -LINUX_EAGAIN;
+    DarwinThread *child = NULL;
+    if (allocate_thread_state(&child)) return -LINUX_ENOMEM;
+    darwin_thread_upcall(&child->arch, start);
+    child->start_pc = start->pc;
+    int result = start_guest_thread(child, parent);
+    if (!result) child->thread.task.darwin = *thread;
+    return result;
+}
+
+static void relay_memory_pressure(void *context) {
+    dispatch_source_t source = context;
+    uint32_t notes = (uint32_t)dispatch_source_get_data(source);
+    pthread_mutex_lock(engine.lock);
+    KernelTask *task = darwin_guest_process()->tasks;
+    if (task && engine.memory_pressure_source == source) {
+        kernel_current = task;
+        kernel_darwin_memory_pressure(task, &darwin_guest_host, &darwin_guest_primitives, notes);
+        kernel_current = NULL;
+    }
+    pthread_mutex_unlock(engine.lock);
+}
+
+int fixed_native_subscribe_memory_pressure(void) {
+    dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+        DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+        dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0));
+    if (!source) return -LINUX_ENOMEM;
+    dispatch_set_context(source, source);
+    dispatch_source_set_event_handler_f(source, relay_memory_pressure);
+    engine.memory_pressure_source = source;
+    dispatch_activate(source);
+    return 0;
+}
+
 static int64_t fn_clone_thread(DarwinThread *parent, uint64_t next_pc, const KernelCloneArgs *request) {
     uint64_t flags = request->flags;
     const GuestMemory *memory = engine.memory;
@@ -552,32 +635,11 @@ static int64_t fn_clone_thread(DarwinThread *parent, uint64_t next_pc, const Ker
     child->arch.saved_fpcr = parent->arch.saved_fpcr;
     child->arch.saved_fpsr = parent->arch.saved_fpsr;
     child->arch.tls = (flags & KERNEL_CLONE_SETTLS) ? request->tls : parent->arch.tls;
-    kernel_task_clone(&child->thread.task, &parent->thread.task);
     child->set_tid = (flags & KERNEL_CLONE_CHILD_SETTID) ? request->child_tid : 0;
     child->clear_tid = (flags & KERNEL_CLONE_CHILD_CLEARTID) ? request->child_tid : 0;
     child->start_pc = next_pc;
-    int32_t tid = darwin_guest_thread_id(&child->thread.task, (int32_t)++engine.next_tid);
-    if (tid < 0) {
-        kernel_seccomp_clear(&child->thread.task);
-        munmap(child->dispatch_stack, FN_DISPATCH_STACK_SIZE);
-        munmap(child->signal_stack, FN_SIGNAL_STACK_SIZE);
-        free(child);
-        return tid;
-    }
-    child->thread.tid = tid;
-
-    pthread_t thread;
-    int err = darwin_guest_create_host_thread(&thread, fn_thread_start, child);
-    if (err) {
-        darwin_guest_thread_detach(&child->thread);
-        munmap(child->dispatch_stack, FN_DISPATCH_STACK_SIZE);
-        munmap(child->signal_stack, FN_SIGNAL_STACK_SIZE);
-        free(child);
-        return -darwin_linux_errno(err);
-    }
-    darwin_guest_thread_attach(&child->thread, thread);
-    pthread_detach(thread);
-    ++engine.threads;
+    int error = start_guest_thread(child, &parent->thread.task);
+    if (error) return error;
     int64_t visible = kernel_gettid(&child->thread.task);
     if (flags & KERNEL_CLONE_PARENT_SETTID) publish_tid(memory, request->parent_tid, (uint32_t)visible);
     return visible;
@@ -675,6 +737,31 @@ void fixed_native_fork_child(int host_writes) {
     darwin_guest_after_fork_ready();
 }
 
+static uintptr_t enter_exec(DarwinThread *state) {
+    AArch64ThreadState *arch = &state->arch;
+    engine.exec_pending = 0;
+    state->thread.task.regs = NULL;
+    state->thread.task.darwin = (DarwinAbiThread){0};
+    memset(arch->saved_x, 0, sizeof(arch->saved_x));
+    memset(arch->virt_x, 0, sizeof(arch->virt_x));
+    memset(arch->saved_v, 0, sizeof(arch->saved_v));
+    arch->saved_nzcv = 0;
+    arch->saved_fpcr = 0;
+    arch->saved_fpsr = 0;
+    arch->tls = 0;
+    arch->ret_top = 0;
+    arch->fixed_bias = engine.fixed_bias;
+    arch->saved_sp = engine.pending_sp.value;
+    state->clear_tid = 0;
+    state->robust_list_head = 0;
+    uint64_t pc = engine.pending_entry.value;
+    uintptr_t shadow = aarch64_shadow_enter_locked(arch, pc);
+    pthread_mutex_unlock(engine.lock);
+    if (!shadow) fatal_guest_stop(pc, pc, SIGSEGV, "invalid exec entry PC");
+    pthread_jit_write_protect_np(1);
+    return shadow;
+}
+
 static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     AArch64ThreadState *arch = &state->arch;
     KernelTask *task = &state->thread.task;
@@ -684,8 +771,12 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     kernel_current = task;
     ++engine.syscalls;
 
-    GuestSyscallResult result = kernel_darwin_syscall(task, &darwin_guest_host, &darwin_guest_primitives,
-                                                     number, arch->saved_x, &arch->tls);
+    DarwinThreadStart continuation = {0};
+    // A guest exec can replace the address space once the caller is the only guest thread.
+    GuestSyscallResult result = {.value = -LINUX_EOPNOTSUPP};
+    if (number != 59 || engine.threads == 1)
+        result = kernel_darwin_syscall(task, &darwin_guest_host, &darwin_guest_primitives,
+                                      number, arch->saved_x, &arch->tls, &continuation);
     if (engine.trace && number == -47)
         dprintf(engine.diagnostic_fd,
                 "elfrun Mach msg2 id=%u destination=%u reply=%u receive=%u capacity=%u\n",
@@ -697,6 +788,13 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
         if (!guest_copy_string(engine.memory, arch->saved_x[4], reason, sizeof(reason)))
             dprintf(engine.diagnostic_fd, "elfrun Darwin abort: %s\n", reason);
     }
+    if (engine.trace && (number == 374 || number == 375) && arch->saved_x[2]) {
+        DarwinKevent event;
+        if (!guest_copy_in(engine.memory, arch->saved_x[1], &event, sizeof(event)))
+            dprintf(engine.diagnostic_fd, "elfrun kevent filter=%d ident=%#llx flags=%#x note=%#x options=%#llx\n",
+                    event.filter, (unsigned long long)event.ident, (unsigned)event.flags, event.fflags,
+                    (unsigned long long)arch->saved_x[7]);
+    }
     if (engine.trace)
         dprintf(engine.diagnostic_fd,
                 "elfrun Darwin syscall %lld(%#llx,%#llx,%#llx,%#llx,%#llx,%#llx) pc=%#llx -> %lld\n",
@@ -704,6 +802,7 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
                 (unsigned long long)arch->saved_x[2], (unsigned long long)arch->saved_x[3],
                 (unsigned long long)arch->saved_x[4], (unsigned long long)arch->saved_x[5],
                 (unsigned long long)(next_pc - 4), (long long)result.value);
+    if (engine.exec_pending) return enter_exec(state);
     if (result.exited) {
         darwin_guest_on_exit((int)result.value);
         report_stats();
@@ -718,6 +817,10 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     } else {
         arch->saved_nzcv &= ~carry;
         arch->saved_x[0] = (uint64_t)result.value;
+    }
+    if (continuation.pc) {
+        darwin_thread_upcall(arch, &continuation);
+        next_pc = continuation.pc;
     }
     uintptr_t shadow = aarch64_shadow_enter_locked(arch, next_pc);
     pthread_mutex_unlock(engine.lock);
@@ -897,26 +1000,7 @@ syscall_exit:
                 call.number, call.args[0], call.args[1], call.args[2], call.args[3],
                 call.args[4], call.args[5], result.value, state->thread.tid);
 
-    if (engine.exec_pending) {
-        engine.exec_pending = 0;
-        task->regs = NULL;
-        memset(arch_state->saved_x, 0, sizeof(arch_state->saved_x));
-        memset(arch_state->virt_x, 0, sizeof(arch_state->virt_x));
-        memset(arch_state->saved_v, 0, sizeof(arch_state->saved_v));
-        arch_state->saved_nzcv = 0;
-        arch_state->saved_fpcr = 0;
-        arch_state->saved_fpsr = 0;
-        arch_state->tls = 0;
-        arch_state->fixed_bias = engine.fixed_bias;
-        arch_state->saved_sp = engine.pending_sp.value;
-        state->clear_tid = 0;
-        state->robust_list_head = 0;
-        uintptr_t shadow = aarch64_shadow_enter_locked(arch_state, engine.pending_entry.value);
-        pthread_mutex_unlock(engine.lock);
-        if (!shadow) fatal_guest_stop(engine.pending_entry.value, engine.pending_entry.value, SIGSEGV, "invalid exec entry PC");
-        pthread_jit_write_protect_np(1);
-        return shadow;
-    }
+    if (engine.exec_pending) return enter_exec(state);
 
     int child_signal = kernel_vfork_killed(task->process);
     if (call.number == 221 && result.value > 0 && kernel_vfork_active(task->process)) {

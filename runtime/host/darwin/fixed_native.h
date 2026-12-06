@@ -2,6 +2,7 @@
 #define ELF_RUNTIME_MACOS_FIXED_NATIVE_H
 
 #include "../../core/guest.h"
+#include "core/task/darwin_syscall.h"
 #include "core/task/program.h"
 #include <pthread.h>
 #include <stddef.h>
@@ -20,5 +21,8 @@ int fixed_native_restore(GuestMemory *memory, pthread_mutex_t *lock, int diagnos
 void fixed_native_reset(GuestMemory *memory);
 void fixed_native_fork_child(int host_writes);
 void fixed_native_set_pending_exec(GuestAddress sp, GuestAddress entry);
+int fixed_native_start_darwin_thread(struct KernelTask *parent, const DarwinThreadStart *start,
+                                      const DarwinAbiThread *thread);
+int fixed_native_subscribe_memory_pressure(void);
 
 #endif

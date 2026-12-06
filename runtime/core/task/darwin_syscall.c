@@ -1,7 +1,9 @@
 #include "core/task/darwin_syscall.h"
+#include "core/task/darwin_workqueue.h"
 #include "core/errno_map.h"
 #include "core/event/waiter.h"
 #include "core/fd/sys_file.h"
+#include "core/fs/overlayfs.h"
 #include "core/instance/process_table.h"
 #include "core/mm/mm.h"
 #include "core/task/clock.h"
@@ -95,6 +97,31 @@ static int darwin_stat(const GuestHost *host, const GuestMemory *memory, const u
     return guest_copy_out(memory, output, &result, sizeof(result));
 }
 
+static int darwin_statfs(const GuestHost *host, const GuestMemory *memory, uint64_t name, uint64_t output) {
+    enum { MNT_RDONLY = 1, MNT_ROOTFS = 0x4000 };
+    char pathname[DARWIN_PATH_MAX];
+    int error = guest_copy_string(memory, name, pathname, sizeof(pathname));
+    if (error) return error;
+    if (!*pathname) return -LINUX_ENOENT;
+    KernelPath path;
+    error = kernel_path_resolve(host->kernel_files, KERNEL_AT_FDCWD, pathname, KERNEL_PATH_FOLLOW, &path);
+    if (error) return error;
+    const KernelMount *mount = path.mount;
+    KernelStatfs status = {0};
+    error = mount->ops->statfs ? mount->ops->statfs(mount->fs, path.node, path.rest, &status) : -LINUX_EOPNOTSUPP;
+    DarwinStatfs64 result = {
+        .block_size = (uint32_t)status.f_bsize, .io_size = (int32_t)status.f_frsize,
+        .blocks = status.f_blocks, .blocks_free = status.f_bfree, .blocks_available = status.f_bavail,
+        .files = status.f_files, .files_free = status.f_ffree, .fsid = {status.f_fsid[0], status.f_fsid[1]},
+    };
+    if (mount->flags & KERNEL_MOUNT_READ_ONLY) result.flags |= MNT_RDONLY;
+    if (!strcmp(mount->prefix, "/")) result.flags |= MNT_ROOTFS;
+    strcpy(result.type_name, mount->ops == &kernel_overlayfs_ops ? "overlay" : "vmia");
+    strcpy(result.mounted_on, mount->prefix);
+    kernel_path_release(&path);
+    return error ? error : guest_copy_out(memory, output, &result, sizeof(result));
+}
+
 static int64_t darwin_mmap(KernelTask *task, const GuestHost *host, GuestSyscall *call) {
     const GuestMemory *memory = task->process->memory;
     const uint64_t flags = call->args[3];
@@ -162,6 +189,26 @@ static DarwinPort *darwin_port(DarwinAbiState *state, uint32_t name) {
     return NULL;
 }
 
+uint32_t kernel_darwin_thread_port(DarwinAbiState *state) {
+    uint32_t name = darwin_receive_port(state, 0, 0, 0);
+    DarwinPort *port = darwin_port(state, name);
+    if (port) {
+        port->kind = DARWIN_PORT_THREAD;
+        port->send_refs = 1;
+    }
+    return name;
+}
+
+void kernel_darwin_discard_thread_port(DarwinAbiState *state, uint32_t name) {
+    DarwinPort *port = darwin_port(state, name);
+    if (port && port->kind == DARWIN_PORT_THREAD) *port = (DarwinPort){0};
+}
+
+int kernel_darwin_voucher_valid(DarwinAbiState *state, uint32_t name) {
+    const DarwinPort *port = darwin_port(state, name);
+    return !name || (port && port->kind == DARWIN_PORT_VOUCHER && port->send_refs);
+}
+
 typedef struct DarwinSemaphoreWait {
     struct DarwinSemaphoreWait *next;
     KernelThreadBlocker blocker;
@@ -211,7 +258,6 @@ static int darwin_port_mod_refs(DarwinAbiState *state, const DarwinHost *darwin,
     if (!refs || (!port && !*refs)) return DARWIN_KERN_INVALID_NAME;
     int32_t delta = (int32_t)args[3];
     if (args[2] == 1 && delta == -1 && port && port->kind == DARWIN_PORT_RECEIVE && !(port->options & 1)) {
-        if (state->special_reply_port == name) state->special_reply_port = 0;
         *port = (DarwinPort){0};
         return DARWIN_KERN_SUCCESS;
     }
@@ -379,6 +425,8 @@ static int darwin_task_special_port(const GuestMemory *memory, DarwinAbiState *s
         return DARWIN_KERN_INVALID_ARGUMENT;
     DarwinMachIntRequest request;
     if (guest_copy_in(memory, address, &request, sizeof(request))) return DARWIN_KERN_INVALID_ADDRESS;
+    if (request.value == 10) // TASK_DEBUG_CONTROL_PORT has no debugger attached to this guest
+        return darwin_port_reply(memory, address, local, DARWIN_MACH_PORT_NULL, 3509);
     if (request.value != 4) return DARWIN_KERN_NOT_SUPPORTED; // TASK_BOOTSTRAP_PORT
     if (state->bootstrap_refs == UINT16_MAX) return DARWIN_KERN_NO_SPACE;
     int result = darwin_port_reply(memory, address, local, DARWIN_BOOTSTRAP, 3509);
@@ -749,7 +797,8 @@ static int darwin_sysctl(const DarwinHost *darwin, const GuestMemory *memory, co
 
 GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host,
                                         const DarwinHost *darwin,
-                                        int64_t number, const uint64_t args[8], uint64_t *tls) {
+                                        int64_t number, const uint64_t args[8], uint64_t *tls,
+                                        DarwinThreadStart *continuation) {
     const GuestMemory *memory = task->process->memory;
     DarwinAbiState *state = &task->process->darwin;
     GuestSyscall call = {0};
@@ -759,7 +808,9 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
     case -28: result.value = DARWIN_TASK_SELF; break;
     case -24: result.value = darwin_port_construct(memory, state, call.args); break;
     case -26: result.value = darwin_receive_port(state, 0, 5, 0); break;
-    case -27: result.value = DARWIN_THREAD_SELF; break;
+    case -27:
+        result.value = task->darwin.self_port ? task->darwin.self_port : DARWIN_THREAD_SELF;
+        break;
     case -29:
         result.value = DARWIN_MACH_PORT_NULL;
         if (state->host_refs < UINT16_MAX) {
@@ -772,16 +823,20 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         result.value = darwin_port_mod_refs(state, darwin, drop);
         break;
     }
-    case -19: result.value = darwin_port_mod_refs(state, darwin, call.args); break;
+    case -19:
+        result.value = darwin_port_mod_refs(state, darwin, call.args);
+        if (!result.value && args[1] == task->darwin.special_reply_port && args[2] == 1)
+            task->darwin.special_reply_port = 0;
+        break;
     case -33: case -36: case -38:
         result.value = darwin_semaphore_trap(darwin, state, number, args);
         break;
     case -43: result.value = darwin_activity_ids(task, args); break;
     case -47: result.value = darwin_mach_rpc(task, darwin, args); break;
     case -50:
-        // The experimental ABI currently runs one guest thread.
-        if (!state->special_reply_port) state->special_reply_port = darwin_receive_port(state, 0, 1, 0);
-        result.value = state->special_reply_port;
+        if (!task->darwin.special_reply_port)
+            task->darwin.special_reply_port = darwin_receive_port(state, 0, 1, 0);
+        result.value = task->darwin.special_reply_port;
         break;
     case -70: result.value = darwin_task_voucher(memory, state, args); break;
     case -76: result.value = darwin_port_type(memory, state, args); break;
@@ -826,19 +881,54 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         break;
     case 39: call.number = 173; break;         // getppid
     case 41: call.number = 23; break;          // dup
+    case 58:                                 // readlink
+        call.args[3] = call.args[2];
+        call.args[2] = call.args[1];
+        call.args[1] = call.args[0];
+        call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
+        call.number = 78;
+        break;
+    case 59: call.number = 221; break;         // execve
     case 73: call.number = 215; break;         // munmap
     case 74: call.number = 226; break;         // mprotect
+    case 81:                                 // getpgrp
+        call.args[0] = 0;
+        call.number = 155;                   // getpgid(0)
+        break;
+    case 90:                                 // dup2
+        if ((int)call.args[0] == (int)call.args[1]) {
+            result.value = guest_fd_get_flags(host->files, (int)call.args[0]);
+            if (result.value >= 0) result.value = (int)call.args[0];
+        } else {
+            call.args[2] = 0;
+            call.number = 24;                // dup3
+        }
+        break;
     case 92: case 406:                        // fcntl, fcntl_nocancel
         if (call.args[1] == DARWIN_F_GETPATH) {
             result.value = darwin_getpath(host, memory, call.args);
         } else if (call.args[1] == DARWIN_F_ADDFILESIGS_RETURN && darwin->register_signature) {
             result.value = darwin->register_signature(memory, (int)call.args[0], call.args[2]);
+        } else if (call.args[1] <= 2) {        // F_DUPFD, F_GETFD, F_SETFD
+            call.number = 25;
         }
         break;
     case 153: case 414: call.number = 67; break; // pread, pread_nocancel
     case 197: result.value = darwin_mmap(task, host, &call); break;
     case 199: call.number = 62; break;         // lseek
     case 202: result.value = darwin_sysctl(darwin, memory, call.args); break;
+    case 242: {                               // fsctl
+        if (args[1] != DARWIN_FSCTL_ROOT_DEVICE_STATUS || args[3] || !darwin->root_device_status) break;
+        char path[2];
+        result.value = guest_copy_string(memory, args[0], path, sizeof(path));
+        if (result.value == -LINUX_ENAMETOOLONG || (!result.value && strcmp(path, "/")))
+            result.value = -LINUX_EOPNOTSUPP;
+        if (result.value) break;
+        uint64_t status;
+        result.value = darwin->root_device_status(&status);
+        if (!result.value) result.value = guest_copy_out(memory, args[2], &status, sizeof(status));
+        break;
+    }
     case 294: // shared_region_check_np
         // dyld has finished page-in linking. This backend does not offer that operation.
         if (call.args[0] == UINT64_MAX) result.value = 0;
@@ -854,7 +944,11 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
     case 338: case 339: case 340: case 470:
         result.value = darwin_stat(host, memory, call.args, number);
         break;
+    case 345: result.value = darwin_statfs(host, memory, args[0], args[1]); break;
     case 372: result.value = kernel_gettid(task); break;
+    case 366: case 367: case 368: case 374: case 478:
+        result.value = kernel_darwin_workqueue(task, host, darwin, number, args, continuation);
+        break;
     case 500: result.value = darwin_entropy(darwin, memory, call.args[0], call.args[1]); break;
     case 0x80000000:                           // ARM64 thread_set_tsd_base
         if (args[3] == 2) {

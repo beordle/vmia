@@ -1,4 +1,5 @@
 #include "guest_primitives.h"
+#include "fixed_native.h"
 #include "darwin_guest.h"
 #include "shared_cache.h"
 #include "core/errno_map.h"
@@ -104,10 +105,13 @@ const DarwinHost darwin_guest_primitives = {
     .timebase = host_timebase,
     .entropy = arc4random_buf,
     .register_signature = host_register_signature,
+    .root_device_status = darwin_guest_root_device_status,
     .map_shared_cache = darwin_shared_cache_map,
     .unlock_before_wait = darwin_guest_unlock_for_wait,
     .lock_after_wait = darwin_guest_lock_after_wait,
     .display_service_lookup = host_display_service_lookup,
     .windowserver_connect = host_windowserver_connect,
     .service_release = host_service_release,
+    .thread_start = fixed_native_start_darwin_thread,
+    .memory_pressure_subscribe = fixed_native_subscribe_memory_pressure,
 };

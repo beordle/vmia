@@ -118,6 +118,7 @@ typedef struct KernelProcess {
 
 typedef struct KernelTask {
     KernelProcess *process;
+    DarwinAbiThread darwin;
     // The guest's tid (gettid), from the process table: the pid for a process's first thread.
     int32_t tid;
     // The thread's name, as Linux's task->comm (TASK_COMM_LEN, NUL-terminated): a new thread's is
