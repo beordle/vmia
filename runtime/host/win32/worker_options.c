@@ -25,6 +25,7 @@ enum {
     OPTION_USER = 2048,
     OPTION_ALLOW_SETUID = 4096,
     OPTION_MOUNT_IMMUTABLE = 8192,
+    OPTION_UNSANDBOXED = 16384,
 };
 enum {
     HANDLE_PROGRAM, HANDLE_INTERPRETER, HANDLE_REPLACEMENT, HANDLE_ROOTFS, HANDLE_MOUNT, HANDLE_INSTANCE,
@@ -153,7 +154,8 @@ HANDLE windows_worker_options_write(const WindowsWorkerOptions *options, DWORD *
                      (options->cpu ? OPTION_CPU : 0) | (options->broker ? OPTION_BROKER : 0) |
                      (options->insn_policy ? OPTION_INSN_POLICY : 0) |
                      (options->remap ? OPTION_REMAP : 0) | (options->dns ? OPTION_DNS : 0) |
-                     (options->user ? OPTION_USER : 0) | (options->allow_setuid ? OPTION_ALLOW_SETUID : 0),
+                     (options->user ? OPTION_USER : 0) | (options->allow_setuid ? OPTION_ALLOW_SETUID : 0) |
+                     (options->unsandboxed ? OPTION_UNSANDBOXED : 0),
             .argc = (uint32_t)options->argc,
             .envc = (uint32_t)options->envc,
             .snapshot_index = options->snapshot_index,
@@ -258,6 +260,7 @@ static DWORD read_view(const unsigned char *view, SIZE_T mapped, WindowsWorkerOp
         .snapshot_index = header.snapshot_index,
         .remap = header.flags & OPTION_REMAP ? fixed[9] : NULL,
         .control = handle_from(header.handles[HANDLE_CONTROL]),
+        .unsandboxed = (header.flags & OPTION_UNSANDBOXED) != 0,
     };
     return ERROR_SUCCESS;
 }

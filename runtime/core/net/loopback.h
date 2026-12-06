@@ -9,8 +9,9 @@
 // the host chooses and the guest never sees. This table, which belongs to the instance
 // (KSCOPE_INSTANCE, reached through Instance.loopback), turns the guest's names into those host
 // addresses and back: bind reserves a guest port (an ephemeral one for port 0) and records where the
-// host socket is, connect and sendto find the host address of a guest port, and accept and recvfrom
-// find the guest name of a host peer. A host process sees only ports it cannot tell apart from
+// host socket is. The table routes instance UDP to the destination's open description, carries TCP
+// connections to their native listener, and translates peers on native ingress. A host process sees
+// ports it cannot tell apart from
 // any other; a connection whose host peer is not in the table is refused, so only the instance's
 // own sockets, and the ports the instance publishes (KERNEL_LOOPBACK_PUBLISH), reach its listeners.
 // Two instances have two tables, and each can bind any guest port.
@@ -21,6 +22,7 @@
 // the instance serializes them.
 
 #include "identity.h"
+#include "core/types.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -40,8 +42,10 @@ typedef struct {
     uint32_t id;       // 0: none
     uint8_t protocol;  // KERNEL_LOOPBACK_TCP or _UDP
     uint8_t flags;
+    uint8_t family;    // guest socket family, including v4-mapped addresses on AF_INET6
     KernelNetSockaddr guest; // the guest's name for it
     KernelNetSockaddr host;  // where the host socket is reached; port 0 until ATTACH
+    KernelObjectId description; // lifetime of a guest binding, and the receive queue owner for UDP
 } KernelLoopbackName;
 
 typedef enum {

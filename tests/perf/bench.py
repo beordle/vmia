@@ -16,6 +16,7 @@ static musl guest programs (ZIG) and a host C compiler (CC, default cc).
 """
 
 import argparse
+import bisect
 import contextlib
 import fcntl
 import hashlib
@@ -46,6 +47,7 @@ SCHEMA = 'vmia-perf/1'
 BASELINE = HERE / 'baseline' / 'linux-x86_64.json'
 DEFAULT_CACHE = Path.home() / '.cache' / 'vmia-perf'
 STATS_PREFIX = 'elfrun-x86-shadow: stats '
+COUNTS_PREFIX = 'elfrun-x86-shadow: counts '
 PROBE_EVERY = 4        # cases between noise probes
 PROBE_DRIFT = 0.05     # probe drift that marks the results in between noisy
 # The gate (README, "Regression gate").
@@ -146,7 +148,8 @@ def build(out, zig, cc, rootfs, wine):
     for directory in (run_dir, root / 'bench/work', root / 'proc', root / 'dev', root / 'tmp'):
         directory.mkdir(parents=True, exist_ok=True)
     static = [('micro', 'micro.c', []), ('hello', 'hello.c', []), ('hello-pie', 'hello.c', ['-fPIE', '-pie']),
-              ('calls', 'calls.c', []), ('forks', 'forks.c', [])]
+              ('calls', 'calls.c', []), ('forks', 'forks.c', []), ('jit', 'jit.c', []),
+              ('mt', 'mt.c', [])]
     for name, source, flags in static:
         subprocess.run([zig, 'cc', '-target', 'x86_64-linux-musl', '-O2', '-static', *flags, str(HERE / source),
                         '-o', str(run_dir / name)], check=True)
@@ -158,13 +161,18 @@ def build(out, zig, cc, rootfs, wine):
     host.mkdir(exist_ok=True)
     for name, source in (('hello-glibc', 'hello.c'), ('forks-dynamic', 'forks.c')):
         subprocess.run([cc, '-O2', str(HERE / source), '-o', str(host / name)], check=True)
-    shutil.copy(HERE / 'pyloop.py', host / 'pyloop.py')
+    for script in ('pyloop.py', 'php_jit.php'):
+        shutil.copy(HERE / script, host / script)
+    # jit.java, mt.java: the classes next to the host's programs (no JDK: the cases fail, saying so).
+    if shutil.which('javac'):
+        subprocess.run(['javac', '-d', str(host), str(HERE / 'Jit.java'), str(HERE / 'Mt.java')], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if rootfs:
         # The rootfs gets the same /bench/run and the current workload scripts.
         shutil.rmtree(rootfs / 'bench/run', ignore_errors=True)
         shutil.copytree(run_dir, rootfs / 'bench/run')
         (rootfs / 'bench/work').mkdir(exist_ok=True)
-        for script in ('app.sh', 'pyloop.py', 'node_loop.js'):
+        for script in ('app.sh', 'pyloop.py', 'node_loop.js', 'node_jit.js', 'node_wasm.js', 'node_mt.js'):
             shutil.copy(HERE / script, rootfs / 'bench' / script)
     built = {'worker': out / 'build/elfrun-linux', 'root': root, 'host': host}
     if wine:
@@ -244,10 +252,13 @@ def expand(case, ctx, work):
     return [arg.format(**values) for arg in case.argv]
 
 
-def start(runner, case, ctx, argv, env=None, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, profile=None):
+def start(runner, case, ctx, argv, env=None, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, profile=None,
+          wrap=None):
     cwd = '/' if case.root != 'host' else str(ctx.host_dir)
-    launch = runner.launch(argv, case.root, cwd, env)
+    launch = runner.launch(argv, case.root, cwd, {**case.env, **(env or {})})
     cpus = ctx.pins[runner.pin or case.pin]
+    if wrap:
+        launch.argv = [*wrap, *launch.argv]
     if profile:
         # Time sampling only: this VM exposes no hardware PMU (README, "Profiles").
         launch.argv = [perf_binary(), 'record', '-q', '-e', 'cpu-clock', '-F', '4000', '-o', str(profile), '--',
@@ -293,19 +304,49 @@ def parse_stats(stderr):
     if not lines:
         return None
     stats = dict(pair.split('=', 1) for pair in lines[-1][len(STATS_PREFIX):].split())
+    # The counting build's line follows the statistics (README, "Comparing builds").
+    counts = [line for line in stderr.splitlines() if line.startswith(COUNTS_PREFIX)]
+    if counts:
+        stats.update(pair.split('=', 1) for pair in counts[-1][len(COUNTS_PREFIX):].split())
     stats = {k: int(v) for k, v in stats.items()}
     stats['processes_reporting'] = len(lines)
     return stats
 
 
-def measure(case, runner, ctx, env=None, profile=None):
+# The host's counts of a run (Case.host_counts): perf's tracepoints, for the whole process tree.
+HOST_COUNTS = {'syscalls:sys_enter_mprotect': 'host_mprotect', 'signal:signal_deliver': 'host_signals',
+               'page-faults': 'host_page_faults'}
+
+
+def host_counts(case, runner, ctx, env):
+    """One unmeasured run of CASE under `perf stat` counting HOST_COUNTS: {name: count}, or {'error': text}."""
+    directory = Path(ctx.host_dir).parent / 'state'
+    directory.mkdir(parents=True, exist_ok=True)
+    output = directory / f'counts-{uuid.uuid4().hex[:8]}.csv'
+    prefix = [perf_binary(), 'stat', '-x', ',', '-o', str(output), '-e', ','.join(HOST_COUNTS), '--']
+    try:
+        measure(case, runner, ctx, env=env, wrap=prefix)
+        counts = {}
+        for line in output.read_text().splitlines():
+            fields = line.split(',')
+            if len(fields) > 2 and fields[2] in HOST_COUNTS and fields[0].isdigit():
+                counts[HOST_COUNTS[fields[2]]] = int(fields[0])
+        return counts or {'error': 'perf stat counted nothing'}
+    except (CaseFailed, OSError) as error:
+        return {'error': str(error)}
+    finally:
+        output.unlink(missing_ok=True)
+
+
+def measure(case, runner, ctx, env=None, profile=None, wrap=None):
     """One run of CASE under RUNNER: {'value': number in case.unit, 'extra': {...}, 'stderr': text}.
-    With PROFILE, the run is sampled by perf into that file."""
+    With PROFILE, the run is sampled by perf into that file; WRAP is a command the run's host command
+    is started under (perf stat)."""
     guest_work, host_work = work_dir(case, ctx) if case.timing == 'wall' else (None, None)
     argv = expand(case, ctx, guest_work)
     try:
         if case.timing == 'self':
-            process, launch = start(runner, case, ctx, argv, env, profile=profile)
+            process, launch = start(runner, case, ctx, argv, env, profile=profile, wrap=wrap)
             out, err = finish(process, launch, case.timeout)
             for line in out.splitlines():
                 words = line.split()
@@ -394,6 +435,12 @@ def make_runners(args, built, roots, state):
     extra = []
     if args.matrix == 'gate':
         return main, extra
+    # Other builds of the workers, for A/B comparisons interleaved within one run (README,
+    # "Comparing builds").
+    for name, path in named_paths(getattr(args, 'worker', None)):
+        main.append(runners.Vmia(path, roots, 'host', name=name))
+    for name, path in named_paths(getattr(args, 'wine_worker', None)):
+        extra.append(runners.VmiaWine(path, args.wine, args.wineprefix, roots, 'host', name=name))
     main += [runners.Runsc(args.runsc, 'systrap', roots, state / 'runsc'),
              runners.Runsc(args.runsc, 'ptrace', roots, state / 'runsc'),
              runners.Qemu(args.qemu, roots)]
@@ -404,7 +451,23 @@ def make_runners(args, built, roots, state):
             extra.append(runners.Vmia(worker, roots, cpu))
         if 'wine_worker' in built:
             extra.append(runners.VmiaWine(built['wine_worker'], args.wine, args.wineprefix, roots, 'host'))
+    if getattr(args, 'configs', None):
+        # native stays: every ratio is to it.
+        keep = set(args.configs) | {'native'}
+        main = [runner for runner in main if runner.label in keep]
+        extra = [runner for runner in extra if runner.label in keep]
     return main, extra
+
+
+def named_paths(values):
+    """LABEL=PATH arguments as (label, absolute path) pairs."""
+    pairs = []
+    for value in values or ():
+        name, _, path = value.partition('=')
+        if not name or not path:
+            raise SystemExit(f'bench: {value!r} is not LABEL=PATH')
+        pairs.append((name, Path(path).resolve()))
+    return pairs
 
 
 def configs_for(case, main, extra):
@@ -526,6 +589,9 @@ def run_case(case, configs, ctx, args, log):
                 record['engine_stats'] = parse_stats(got['stderr']) or {}
             except CaseFailed as error:
                 record['engine_stats'] = {'error': str(error)}
+        if record['result'] == 'PASS' and case.host_counts:
+            with ctx.quiet():
+                record['host_counts'] = host_counts(case, runner, ctx, runner.stats_env())
         if record['result'] == 'PASS' and runner.label in (getattr(args, 'perf_record', None) or ()):
             record['profile'] = profile(case, runner, ctx, Path(args.out).resolve() / 'profiles')
     native = records.get('native')
@@ -562,7 +628,7 @@ def profile(case, runner, ctx, directory):
     data = directory / f'{case.name}.{runner.label}.data'
     try:
         with ctx.quiet():
-            measure(case, runner, ctx, profile=data)
+            measure(case, runner, ctx, env=runner.profile_env(), profile=data)
     except CaseFailed as error:
         return [{'error': str(error)}]
     if case.timing == 'memory':
@@ -575,7 +641,48 @@ def profile(case, runner, ctx, directory):
         words = line.split()
         if len(words) >= 3 and words[0].endswith('%') and not line.startswith('#'):
             rows.append({'share': float(words[0][:-1]), 'object': words[1], 'symbol': ' '.join(words[2:])})
-    return rows[:12]
+    kinds = translated_shares(run_text([perf_binary(), 'script', '-i', str(data), '-F', 'pid,ip']))
+    if kinds:
+        rows.insert(0, {'translated': kinds})
+    return rows[:13]
+
+
+def translated_shares(script_text):
+    """The shares (percent of all samples) of samples in translated code by the part of a block
+    they fell in, from the names the engine gave its code in perf's map (ELFRUN_SHADOW_PERFMAP:
+    /tmp/perf-PID.map, shadow.KIND.RIP with KIND one of body, lookup, stub, bank), and the share
+    elsewhere ('other'). perf itself does not read the map for a bank, which is a memfd's mapping,
+    not anonymous memory, so the samples' addresses are looked up here; the maps are removed."""
+    samples = []
+    for line in script_text.splitlines():
+        words = line.split()
+        if len(words) == 2:
+            try:
+                samples.append((int(words[0]), int(words[1], 16)))
+            except ValueError:
+                pass
+    maps = {}
+    for pid in {pid for pid, _ in samples}:
+        path = Path(f'/tmp/perf-{pid}.map')
+        ranges = []
+        if path.exists():
+            for entry in path.read_text().splitlines():
+                start, size, name = entry.split(maxsplit=2)
+                ranges.append((int(start, 16), int(size, 16), name))
+            path.unlink()
+        ranges.sort()
+        maps[pid] = ranges
+    if not any(maps.values()):
+        return {}
+    counts = {}
+    for pid, ip in samples:
+        ranges = maps.get(pid, [])
+        at = bisect.bisect_right(ranges, (ip, float('inf'))) - 1
+        kind = 'other'
+        if at >= 0 and ip < ranges[at][0] + ranges[at][1] and ranges[at][2].startswith('shadow.'):
+            kind = ranges[at][2].split('.')[1]
+        counts[kind] = counts.get(kind, 0) + 1
+    return {kind: round(100.0 * n / len(samples), 2) for kind, n in sorted(counts.items())}
 
 
 def describe(record):
@@ -817,6 +924,23 @@ def report(document):
             lines.append(f'| `{record["case"]}` | {record["label"]} | ' + ' | '.join(
                 f'{s.get(k, 0):,}' for k in keys) + ' |')
         lines.append('')
+    count_rows = [r for r in results if r.get('host_counts') and 'error' not in r['host_counts']]
+    if count_rows:
+        engine_keys = ('blocks', 'invalidations', 'watch_faults', 'watch_replays', 'watch_bursts', 'shared_drops',
+                       'object_drops')
+        host_keys = tuple(HOST_COUNTS.values())
+        lines += ['## Host counts', '',
+                  'From one unmeasured run per configuration under `perf stat` (the whole process tree; '
+                  '`host_signals` counts every signal delivered, write watches included), with the engine '
+                  'statistics of the vmia configurations beside them.', '',
+                  '| case | config | ' + ' | '.join(host_keys + engine_keys) + ' |',
+                  '| --- | --- | ' + ' | '.join('---' for _ in host_keys + engine_keys) + ' |']
+        for record in count_rows:
+            counts, stats = record['host_counts'], record.get('engine_stats') or {}
+            cells = [f'{counts.get(k, 0):,}' for k in host_keys]
+            cells += [f'{stats[k]:,}' if k in stats else '' for k in engine_keys]
+            lines.append(f'| `{record["case"]}` | {record["label"]} | ' + ' | '.join(cells) + ' |')
+        lines.append('')
     if sweep:
         lines += ['## CPU baselines', '',
                   'Same ratios, for the configurations only startup and CPU-bound cases are crossed with.', '',
@@ -953,6 +1077,13 @@ def main():
     run.add_argument('--kernel')
     run.add_argument('--perf-record', nargs='*', metavar='LABEL',
                      help='also sample one run of these configurations (e.g. vmia-shadow) with perf')
+    run.add_argument('--worker', action='append', metavar='LABEL=PATH',
+                     help='also run this build of the Linux worker, as configuration vmia-LABEL')
+    run.add_argument('--wine-worker', action='append', metavar='LABEL=PATH',
+                     help='also run this build of the Windows worker (engine-test) under wine, as '
+                          'vmia-wine-LABEL, on the cases of the wine sweep')
+    run.add_argument('--configs', nargs='*', metavar='LABEL',
+                     help='run only these configurations (and native)')
     rep = commands.add_parser('report')
     rep.add_argument('results')
     rep.add_argument('--out')

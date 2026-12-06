@@ -149,19 +149,153 @@ siginfo (guest `si_pid`). On Linux the counter is a shared futex and the host se
 itself; on Windows a manual-reset event named after the waiter's Windows process id and a post
 to its signal mailbox.
 
+The table keeps an exited child eligible only for waits that request `WEXITED`. An event-only
+wait can still block on a matching live child. Windows reports stops and continues after the
+guest threads park or resume through core's signal handling. Darwin obtains native events from
+the host and tracks its own direct fork children to check whether a stop or continue can still
+occur while an earlier child's exit remains available for reaping.
+Each child also records its creating thread for `__WNOTHREAD`. A surviving thread takes over
+when that thread leaves, while the parent's process ID still supplies `getppid` and SIGCHLD
+routing. The process table records ownership in snapshots. The Darwin adapter tracks the same
+ownership for its direct native children, which remain waitable on the host after guest exit.
+
+For waits served by core, consuming an exit credits the parent's CPU totals with the child's own
+time and the time previously credited to that child. Core stores the totals in the process table
+and snapshots. `WNOWAIT`, stop and continue reports, and automatic reaping leave the totals alone.
+Linux `wait4` supplies host CPU time including host-reaped descendants. The Linux adapter uses
+`/proc/PID/stat` child times to remove that contribution before core applies the guest totals.
+The subtraction has the resolution of the Linux host's clock ticks. The remaining Linux usage
+counters still come from the host. Darwin uses its native waits and sets `SA_NOCLDWAIT` on the host
+for guests that ignore `SIGCHLD` or request automatic reaping.
+
+The process table classifies a child by its exit signal. `__WCLONE` selects children whose
+exit signal differs from `SIGCHLD`, including silent children, and `__WALL` selects both
+classes. The parent's `SIGCHLD` disposition controls automatic reaping for `SIGCHLD` children.
+Exec and adoption by a different process set the child's exit signal to `SIGCHLD`. Ownership
+transfer between threads of one parent keeps the child's current signal. Darwin translates the
+wait filters for its native fork children, which all use `SIGCHLD`.
+
+The gVisor `CloneSIGCHLD` and `CloneWCLONE` cases require a concurrent guest process using
+`CLONE_VM | CLONE_FILES | CLONE_FS | CLONE_SIGHAND` without `CLONE_THREAD` or `CLONE_VFORK`.
+This requires a separate process record, thread group, pending signals and lifecycle, with
+references to each resource the flags share. The signal dispositions must be shareable
+independently of pending signals. Descriptor slots and filesystem context also need independent
+owners, with final release after the last user. The worker must keep mappings and translation
+state coherent across both processes. Exec has to detach the executing process from the shared
+address space and signal dispositions while the other process continues. The existing vfork
+path keeps the calling thread suspended until the child exits or execs.
+Enable this clone combination once the shared resource owners and separate exit paths are in
+place. The shared test for processes with copied address spaces checks the exit classification
+separately from sharing these resources.
+
+`CLONE_SIGHAND` now has its own disposition table in core. The Linux and Windows x86-64
+workers use it for `CLONE_VM | CLONE_VFORK | CLONE_SIGHAND`. Other threads of the parent can
+observe changes while the child runs, and an ordinary fork copies the active table. Exec resets
+handled signals on the executing process's copy. Each process keeps its own pending signals
+and each thread keeps its own mask. The host signal receiver uses an atomic handler cache
+that can be read without following the shared table's lifetime.
+
+The Linux and Windows x86-64 workers and the macOS ARM64 inline vfork path support
+`CLONE_FILES`. Both processes use the same descriptor slots and close-on-exec bits while
+the caller retains the table. For POSIX locks managed by core, the table's owner determines
+conflicts and release. Queries report the PID that set the lock. On Linux and Windows, exec
+takes a private copy of the slots before preparing the handoff. The copy retains the open
+descriptions and applies `FD_CLOEXEC` independently. If handoff preparation fails, core
+restores the shared table before returning to the old image.
+
+`CLONE_FS` retains a filesystem context for cwd, root, umask and the worker's mount view.
+The context owns its directory references until its last user exits and has no reference to
+any process's descriptor table. A regular fork from an inline child takes the caller's cwd
+and umask into its private filesystem context. On Windows these values travel with the fork
+record. On Linux the new worker takes ownership of its copy after the host fork.
+Darwin's inline child supports the shared filesystem operations and still lacks the nested
+host fork. Exec of a child sharing this context requires preserving its identity across
+workers, since Linux exec retains the shared filesystem context. That handoff is pending.
+
+The Darwin inline path uses the caller's FD table for pipe creation and file mappings.
+With `CLONE_FILES`, both tasks use the worker's event registry for that table. The child
+uses the same address-space adapter as the parent, so userspace allocation works during
+the clone. An instance worker runs plain vfork inline. After exec preflight it forks a
+native worker, binds the existing guest PID to that worker and gives it private FD slots
+and the child's filesystem context. The calling parent thread resumes when the new
+image is installed or the native worker exits. A shared `CLONE_FS` context still needs
+cross-worker ownership before it can survive this handoff.
+
+Darwin's any-child and process-group waits probe both sources. Core selects and reaps
+children without a host process, applying the guest's wait filters and `WNOWAIT`.
+The Darwin adapter samples native `wait4` and `waitid` while holding the worker lock,
+then sleeps and rechecks both sources when neither has an event. Native waits still
+collect host resource usage. A guest process group selector carries its own type, so
+`waitid(P_PGID, 1, ...)` can select group 1 directly.
+
+On Darwin, an inline child's process-table notice posts `SIGCHLD` to its local parent
+with the guest PID, UID and exit status before the zombie becomes waitable. The caller's
+saved parent mask governs delivery while the thread still runs the child. The guest
+disposition controls automatic reaping in the process table. Native children continue
+to report through XNU. For an instance worker with guest process identities, the
+Darwin adapter watches native children before it lets them run. XNU supplies
+terminal status and reaping events through kqueue, including when
+`SA_NOCLDWAIT` suppresses its own `SIGCHLD`. Guest waits consume and unregister
+ordinary children under the same worker lock as the event collector. When XNU
+reaps a child on its own, the collector delivers the corresponding Linux
+notification if the guest disposition calls for it. Core retains the PID and UID
+seen by the parent for this observer until native collection, independently of
+whether the guest process remains waitable. The watch is keyed by the process
+allocation identity and ends on collection, cancellation, or the parent's exit.
+`process.vfork-exec-autoreap` checks normal exit, `SIGKILL`, and delivery to a
+parent that waits for automatic reaping before reading its pending signal.
+
+Linux binds shared lock ownership to the native PID of the broker, zygote, or
+worker before it touches the instance. Each new host process sets its own
+identity after fork. Recovery can check that owner after the process table has
+automatically released its guest PID. This removes the shared FIFO lock hang
+between the parent's pipe close and the zygote's child reaper in
+`process.vfork-exec-autoreap`.
+
+On Linux worker, native waits supply the status and usage. Core publishes one
+pending child `SIGCHLD` per guest parent before the child's record can disappear,
+and applies `SIG_IGN` and `SA_NOCLDSTOP` when creating the notice. The Linux
+host wakes the parent's signal watch using a native thread identity. The watch
+imports the notice into the guest's pending signals. A guest wait also imports
+the notice before returning, including when automatic reaping makes it return
+`ECHILD`. Native child signals carry no guest identity and do not enter this
+path. The pending record survives a host exec handoff, which binds the new
+worker's wake target.
+
+The syscall dispatcher binds the caller's active file state for the duration of dispatch.
+Procfs consumes that state for local `fd`, `fdinfo` and `cwd` lookups, including directory
+listings. An inline child can therefore inspect a shared descriptor table and its own
+working directory through the same procfs mount as its parent.
+
 **Ownership of host processes.** A host process belongs to the worker that started it.
-- Linux: the first worker is the host's child subreaper, so host parentage mirrors guest
-  parentage (orphans included). Each worker reaps its own host children on a thread of its own
+- `CLONE_PARENT` in core creates a process whose parent, wait owner and exit signal are those
+  of the creator. The child copies the creator's resources and credentials. On the Linux and
+  Windows workers, the host collector reports status by native identity and the instance's
+  process table delivers it to the guest parent.
+- Linux: the instance broker is the host's child subreaper and collects orphaned workers.
+  Each worker reaps its own host children on a thread of its own
   (`reap_host_children`) and tells the table (`kernel_ptable_host_exited`, `kernel_ptable_stopped`);
   a guest process ends in the table only once its host process is gone, with the host's wait
   status, so its files and locks are released when its parent's wait returns. Senders' pids in
   host signals are translated to guest pids (`catch_signal`).
 - Windows x64: the table is in a section the first worker creates and every fork child inherits
-  through the snapshot's handle list (as `windows/mounts.c` does for mounts). A worker ends its
-  own guest process in the table before `ExitProcess` (`kernel_process_exit`); the worker holding
-  the child's handle (`windows/children.c`) marks one that died otherwise.
-- macOS: host pids stay guest pids, and the supervisor keeps groups and sessions in a table in
-  its own memory, with host pids as ids (`macos/instance_jobs.c`).
+  through the snapshot's handle list. Before `ExitProcess` the worker closes guest descriptors
+  and samples live CPU counters. The broker publishes the terminal status after host death.
+  Core keeps the larger user and system counters from the worker and broker samples so a late
+  host query that undercounts cannot replace the earlier sample.
+- macOS: native fork normally uses the host PID as the guest PID. A vfork exec handoff
+  keeps the allocated guest PID. The supervisor registers the host identity of an
+  authenticated worker's direct child. Ordinary waits and SIGCHLD use the native child.
+  For `CLONE_PARENT` and custom exit signals, the supervisor retains XNU's
+  `NOTE_EXITSTATUS` against the registered process allocation until the guest parent
+  imports it. The native creator reaps its own host child. Core applies the guest wait
+  filters and delivers the corresponding signal to the guest parent.
+  While the native creator lives, its wait collector also forwards confirmed stop and
+  continue events. Core publishes the corresponding SIGCHLD in the guest parent's
+  shared mailbox. After the native creator exits, XNU denies waitid to other observers
+  and its process signal event lacks the corresponding wait status.
+  `waitid` takes resource usage from native `wait4` on reaping. For `WNOWAIT` and live
+  events the supervisor samples CPU counters from the same direct host child.
 
 **What moved.** `windows/children.c` lost its child list and its wait4: it holds handles and
 reports deaths. The Linux worker's wait4 passthrough, getpid/getppid/gettid and

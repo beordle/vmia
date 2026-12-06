@@ -72,7 +72,7 @@
 // that blocks drops that lock. Nodes, which the cache shares between threads, change only by
 // atomic steps.
 
-#include "core/fs/fs.h"
+#include "core/fd/files.h"
 
 enum { KERNEL_OVERLAY_LAYERS_MAX = 8 }; // the upper layer and the lower ones
 

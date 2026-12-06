@@ -16,3 +16,5 @@ d935a47aba14d6e8498dfbb1233404810baf210c
 65f08850421952ca57c2287cabc16d125edb6f75
 # layout: macos/ moves to host/darwin/ and worker/darwin_aarch64.c
 d01a8689a9c0e38cf6041d5b8d785ae24a615fb2
+# core: group fd/, event/ and instance/ into subdirectories (moves only)
+936b6743088a1117c68b799dcb9096515f298843

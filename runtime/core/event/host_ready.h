@@ -11,6 +11,8 @@ enum {
     KERNEL_HOST_READY_STREAM, KERNEL_HOST_READY_DATAGRAM, KERNEL_HOST_READY_SERIAL,
 };
 typedef uint32_t (*KernelHostReadyPoll)(uintptr_t native, unsigned kind);
+typedef uint32_t (*KernelHostReadyFilter)(uintptr_t native, uint32_t sampled, void *context);
+typedef int (*KernelHostReadyPrepare)(void *context);
 
 typedef struct {
     uint64_t bits[(KERNEL_OBJECTS + 63) / 64];
@@ -40,13 +42,20 @@ typedef struct KernelHostReadyLocal {
 } KernelHostReadyLocal;
 
 // A weak, local observation of a native handle. The wrapper removes it before closing the
-// handle, and the relay does not open handles or retain guest FD references.
+// handle. A source may resolve the native transport of its existing wrapper
+// before a sample. The relay does not retain guest FD references.
 typedef struct KernelHostReadySource {
     KernelHostReadyLocal *local;
     struct KernelHostReadySource *next, *previous;
     KernelObjectId id;
     uintptr_t native;
     unsigned kind;
+    // Runs under the local source lock. The callback may refine readiness without
+    // waiting for the description lock.
+    KernelHostReadyFilter filter;
+    void *context;
+    KernelHostReadyPrepare prepare;
+    void *prepare_context;
 } KernelHostReadySource;
 
 void kernel_host_ready_init(KernelHostReadyLocal *local, struct Instance *instance);
@@ -54,7 +63,9 @@ void kernel_host_ready_set_poll(KernelHostReadyLocal *local, KernelHostReadyPoll
 void kernel_host_ready_forked(KernelHostReadyLocal *local);
 void kernel_host_ready_resume(KernelHostReadyLocal *local);
 void kernel_host_ready_register(struct Instance *instance, KernelHostReadySource *source, KernelObjectId id,
-                                uintptr_t native, unsigned kind);
+                                uintptr_t native, unsigned kind, KernelHostReadyFilter filter, void *context);
+void kernel_host_ready_set_prepare(KernelHostReadySource *source, KernelHostReadyPrepare prepare, void *context);
+int kernel_host_ready_prepare(KernelHostReadySource *source);
 struct Instance *kernel_host_ready_unregister(KernelHostReadySource *source);
 void kernel_host_ready_replace(KernelHostReadySource *source, uintptr_t native);
 void kernel_host_ready_refresh(const KernelHostReadySource *source);

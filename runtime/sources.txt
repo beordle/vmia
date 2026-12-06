@@ -7,21 +7,22 @@
 # A line "target NAME: SECTION..." names what one program (or one set of tests) builds: build
 # scripts ask for targets (runtime_target_sources), and say how to compile, the manifest what.
 
-target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 shadow-x86_64 linux-x86_64
-target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-x86_64 windows-common windows-x64
-target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 shadow-aarch64 windows-common windows-arm64
-target darwin-worker: core abi core-macos host-darwin darwin-guest-services abi-aarch64 arch-aarch64 shadow-aarch64 macos-worker
+target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 shadow-watch shadow-x86_64 linux-x86_64
+target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-watch shadow-x86_64 windows-common windows-x64
+target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 shadow-watch shadow-aarch64 windows-common windows-arm64
+target darwin-worker: core abi core-macos host-darwin darwin-guest-services abi-aarch64 arch-aarch64 shadow-watch shadow-aarch64 macos-worker
 target darwin-launcher: core abi host-darwin macos-launcher
 target darwin-cli: macos-cli
 target darwin-rosetta-launcher: macos-rosetta-launcher
-target darwin-x86_64-worker: core abi core-macos host-darwin darwin-guest-services abi-x86_64 arch-x86_64 shadow-x86_64 macos-x86_64-worker
+target darwin-x86_64-worker: core abi core-macos host-darwin darwin-guest-services abi-x86_64 arch-x86_64 shadow-watch shadow-x86_64 macos-x86_64-worker
 
 # Tests: tests/linux (the instance broker, the system call filter), tests/windows (the Windows host
 # layer), tests/arch (each translator with the CPU model it shows the guest).
 target linux-host-tests: core abi host-linux host-linux-services abi-x86_64
 target win32-host-tests: core abi host-win32 host-win32-services abi-x86_64
-target arch-x86_64-tests: arch-x86_64 abi test-support
-target arch-aarch64-tests: arch-aarch64 abi test-support
+target arch-x86_64-tests: arch-x86_64 abi shadow-watch test-support
+target arch-aarch64-tests: arch-aarch64 abi shadow-watch test-support
+target arch-aarch64-engine-tests: arch-aarch64 abi shadow-watch shadow-aarch64 engine-test-support
 
 [core]
 core/task/elf.c
@@ -75,6 +76,7 @@ core/net/identity.c
 core/net/loopback.c
 core/net/unix.c
 core/net/unix_socket.c
+core/net/sockopt.c
 core/fd/fd_table.c
 core/fd/file_lock.c
 core/fd/files.c
@@ -121,6 +123,13 @@ abi/signal_layout.c
 [test-support]
 core/util/sha256.c
 
+# What a test of a whole shadow engine needs of core/ (tests/arch/aarch64/engine_*.c); the rest of
+# what the engine calls, the test provides.
+[engine-test-support]
+include host/posix
+core/util/sha256.c
+core/mm/guest_memory.c
+
 # Core files that only the macOS worker builds today.
 [core-macos]
 core/ipc/sysvipc.c
@@ -143,12 +152,16 @@ core/task/seccomp.c
 include host/posix
 host/darwin/host_sync.c
 host/posix/host_memory.c
+host/posix/host_socket.c
+host/posix/poll_wait.c
 
 [host-linux]
 include host/posix
 host/linux/host_sync.c
 host/linux/host_wake.c
 host/posix/host_memory.c
+host/posix/host_socket.c
+host/posix/poll_wait.c
 host/posix/host_file.c
 host/posix/host_events.c
 host/posix/interval_timer.c
@@ -159,6 +172,7 @@ host/posix/ipc.c
 include host/win32
 host/win32/host_sync.c
 host/win32/host_memory.c
+host/win32/host_socket.c
 
 # A host's services that need no engine, which its tests (tests/linux, tests/windows) build with
 # core/ alone: the instance broker, host processes, files, pipes, threads and signals.
@@ -188,6 +202,7 @@ host/win32/socket_handoff.c
 [arch-aarch64]
 arch/aarch64/shadow_emit.c
 arch/aarch64/insn_isa.c
+arch/aarch64/store_decode.c
 arch/aarch64/shadow_entry.S
 
 # A guest architecture's Linux ABI for core/ (abi/guest_abi.h), in the workers whose process
@@ -225,6 +240,7 @@ arch/x86_64/shadow_entry.S
 arch/x86_64/insn_policy.c
 arch/x86_64/insn_isa.c
 arch/x86_64/decode.c
+arch/x86_64/store_decode.c
 
 [macos-worker]
 worker/darwin_aarch64.c
@@ -233,7 +249,6 @@ host/darwin/darwin_guest.c
 host/darwin/instance_shared.c
 host/darwin/darwin_file.c
 host/darwin/proxy_fs.c
-host/darwin/fd_events.c
 host/posix/host_events.c
 host/darwin/unix_message.c
 host/darwin/guest_futex.c
@@ -296,6 +311,10 @@ worker/win32_x86_64.c
 engine/shadow/x86_64.c
 engine/shadow/x86_64_system.c
 engine/shadow/x86_64_config.c
+
+# Write watches on guest code, the part both shadow engines share (engine/shadow/watch.h).
+[shadow-watch]
+engine/shadow/watch.c
 
 # The AArch64 shadow engine's host-independent part (the macOS and Windows ARM64 workers).
 [shadow-aarch64]

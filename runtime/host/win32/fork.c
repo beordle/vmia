@@ -25,12 +25,20 @@ static int copied(GuestRegion region) {
     return private(region) && (region.permissions & (GUEST_READ | GUEST_WIPEONFORK)) == GUEST_READ;
 }
 
-static const char MAGIC[8] = "ELFFORK1";
+static const char MAGIC[8] = "ELFFORK2";
+
+enum { FORK_UNSANDBOXED = 1 };
 
 typedef struct {
     char magic[8];
     uint64_t count; // parts
+    uint64_t flags; // FORK_UNSANDBOXED: the parent ran in no sandbox
 } Header;
+
+// Whether this process runs in no sandbox, which its snapshots record.
+static int unsandboxed;
+
+void windows_snapshot_set_unsandboxed(int value) { unsandboxed = value != 0; }
 
 typedef struct {
     uint32_t tag;
@@ -185,7 +193,7 @@ static HANDLE write_section(const WindowsSnapshot *snapshot, unsigned char **map
         CloseHandle(section);
         return NULL;
     }
-    Header header = {.count = snapshot->count};
+    Header header = {.count = snapshot->count, .flags = unsandboxed ? FORK_UNSANDBOXED : 0};
     memcpy(header.magic, MAGIC, sizeof(MAGIC));
     memcpy(view, &header, sizeof(header));
     unsigned char *cursor = view + sizeof(header);
@@ -262,6 +270,20 @@ int windows_snapshot_spawn(WindowsSnapshot *snapshot, void **process, void **thr
 }
 
 // ---- In the child -------------------------------------------------------------------------------
+
+int windows_snapshot_unsandboxed(void *section) {
+    const unsigned char *base = MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0);
+    if (!base) return -1;
+    MEMORY_BASIC_INFORMATION info;
+    Header header;
+    int result = -1;
+    if (VirtualQuery(base, &info, sizeof(info)) && info.RegionSize >= sizeof(header)) {
+        memcpy(&header, base, sizeof(header));
+        if (!memcmp(header.magic, MAGIC, sizeof(MAGIC))) result = (header.flags & FORK_UNSANDBOXED) != 0;
+    }
+    UnmapViewOfFile(base);
+    return result;
+}
 
 int windows_snapshot_open(void *section, WindowsSnapshotView *view) {
     *view = (WindowsSnapshotView){0};

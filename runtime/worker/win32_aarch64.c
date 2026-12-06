@@ -43,8 +43,6 @@ enum {
     WIN_LOW_WINDOW = UINT64_C(1) << 32,
     WIN_GUEST_STACK_SIZE = 8 << 20,
     WIN_DISPATCH_STACK_SIZE = 1 << 18,
-    WIN_BANK_BYTES = 64 << 20,
-    WIN_RESERVE_PAGE_BYTES = FN_CODE_WORDS * 24 * sizeof(uint32_t),
 };
 
 typedef struct WinThread {
@@ -494,10 +492,9 @@ static int64_t clone_thread(WinThread *parent, const uint64_t args[6]) {
 
 static void dump_stats_if_enabled(void) {
     if (!win_engine.stats) return;
-    fprintf(stderr, "elfrun-win-arm64 stats: syscalls=%llu pages=%llu indirect_misses=%llu direct_patches=%llu\n",
-            (unsigned long long)win_engine.syscalls, (unsigned long long)aarch64_shadow_stats.translated_pages,
-            (unsigned long long)aarch64_shadow_stats.indirect_misses,
-            (unsigned long long)aarch64_shadow_stats.direct_patches);
+    char line[1024];
+    aarch64_shadow_format_stats(line, sizeof(line));
+    fprintf(stderr, "elfrun-win-arm64 stats: syscalls=%llu %s\n", (unsigned long long)win_engine.syscalls, line);
 }
 
 // exit and exit_group, with win_engine.lock held. The thread's state stays allocated: its
@@ -563,11 +560,10 @@ static LONG CALLBACK win_veh_handler(PEXCEPTION_POINTERS info) {
         uint64_t gaddr = (win_engine.redirect_low_window && raw >= win_engine.reservation &&
                           raw < win_engine.reservation + win_engine.reservation_size)
                          ? (uint64_t)(raw - win_engine.fixed_bias) : (uint64_t)raw;
-        uint64_t gpage = gaddr & ~(uint64_t)(FN_PAGE_SIZE - 1);
         AcquireSRWLockExclusive(&win_engine.lock);
-        int unwatched = aarch64_shadow_unwatch(gpage);
+        int watched = aarch64_shadow_write_fault(gaddr, NULL);
         ReleaseSRWLockExclusive(&win_engine.lock);
-        if (unwatched) return EXCEPTION_CONTINUE_EXECUTION;
+        if (watched) return EXCEPTION_CONTINUE_EXECUTION;
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }

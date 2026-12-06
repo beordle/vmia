@@ -2,6 +2,7 @@
 #define ELF_RUNTIME_ARCH_AARCH64_SHADOW_EMIT_H
 
 #include "shadow_abi.h"
+#include "../inline_site.h"
 #include "../../abi/isa_policy.h"
 
 #include <stdatomic.h>
@@ -39,10 +40,14 @@ static inline uint32_t aarch64_offset_bytes(const AArch64OffsetMap *map, size_t 
 void aarch64_offset_map_free(AArch64OffsetMap map);
 
 typedef struct AArch64ShadowPage {
+    // The inline lookup's copy of a compact offset map (aarch64_page_take_offsets): offsets.compact
+    // points here then.
+    AArch64CompactOffsets compact;
     uint64_t guest_page;
     uintptr_t shadow_base;
     AArch64OffsetMap offsets;
     uint64_t generation;
+    uint64_t lookup_gen; // generation, or FN_LOOKUP_GEN_NEVER without a compact map
     size_t shadow_bytes;
     size_t main_code_bytes;
     AArch64LowStubPC *stub_pcs;
@@ -60,12 +65,14 @@ typedef struct AArch64ShadowPage {
     struct AArch64ShadowPage *next_in_bucket;
 } AArch64ShadowPage;
 
+_Static_assert(offsetof(AArch64ShadowPage, compact) == FN_PAGE_COMPACT, "FN_PAGE_COMPACT");
 _Static_assert(offsetof(AArch64ShadowPage, guest_page) == FN_PAGE_GUEST, "FN_PAGE_GUEST");
 _Static_assert(offsetof(AArch64ShadowPage, shadow_base) == FN_PAGE_SHADOW, "FN_PAGE_SHADOW");
 _Static_assert(offsetof(AArch64ShadowPage, offsets.compact) == FN_PAGE_COMPACT_OFFSETS, "FN_PAGE_COMPACT_OFFSETS");
 _Static_assert(offsetof(AArch64ShadowPage, offsets.words16) == FN_PAGE_OFFSETS16, "FN_PAGE_OFFSETS16");
 _Static_assert(offsetof(AArch64ShadowPage, offsets.words32) == FN_PAGE_OFFSETS32, "FN_PAGE_OFFSETS32");
 _Static_assert(offsetof(AArch64ShadowPage, generation) == FN_PAGE_GEN, "FN_PAGE_GEN");
+_Static_assert(offsetof(AArch64ShadowPage, lookup_gen) == FN_PAGE_LOOKUP_GEN, "FN_PAGE_LOOKUP_GEN");
 _Static_assert(offsetof(AArch64ShadowPage, immutable) == FN_PAGE_IMMUTABLE, "FN_PAGE_IMMUTABLE");
 
 typedef struct AArch64ThreadState {
@@ -84,6 +91,16 @@ typedef struct AArch64ThreadState {
     uint64_t saved_fpsr;
     uint64_t offset_target;
     _Alignas(16) unsigned char saved_v[32][16];
+    uint64_t branch_target; // FN_BRANCH_TARGET
+    uint64_t ret_top;                  // FN_RET_TOP
+    uint64_t ret_stack[FN_RET_SLOTS][2]; // FN_RET_STACK: guest return address, host address
+    uint64_t counts[FN_COUNT_SLOTS];     // FN_COUNTS: the counting build's (AArch64CountKind)
+    uint64_t sync_flo, sync_hi;          // FN_SYNC_FLO, FN_SYNC_HI: code named by IC IVAU
+    // Protected by the engine lock: the engine's return generation the thread's return stack is of
+    // (engine/shadow/aarch64.c, drop_return_stacks), and the guest pc of the thread's last
+    // aarch64_shadow_save_context.
+    uint64_t ret_gen;
+    uint64_t context_pc;
     // Protected by the engine lock. An entry stays pinned until the thread leaves translated code.
     uint64_t shadow_epoch;
     _Atomic(int) shadow_reentry;
@@ -109,6 +126,41 @@ _Static_assert(offsetof(AArch64ThreadState, saved_fpcr) == FN_SAVED_FPCR, "FN_SA
 _Static_assert(offsetof(AArch64ThreadState, saved_fpsr) == FN_SAVED_FPSR, "FN_SAVED_FPSR");
 _Static_assert(offsetof(AArch64ThreadState, offset_target) == FN_OFFSET_TARGET, "FN_OFFSET_TARGET");
 _Static_assert(offsetof(AArch64ThreadState, saved_v) == FN_SAVED_V, "FN_SAVED_V");
+_Static_assert(offsetof(AArch64ThreadState, branch_target) == FN_BRANCH_TARGET, "FN_BRANCH_TARGET");
+_Static_assert(offsetof(AArch64ThreadState, ret_top) == FN_RET_TOP, "FN_RET_TOP");
+_Static_assert(offsetof(AArch64ThreadState, ret_stack) == FN_RET_STACK, "FN_RET_STACK");
+_Static_assert(offsetof(AArch64ThreadState, counts) == FN_COUNTS, "FN_COUNTS");
+_Static_assert(offsetof(AArch64ThreadState, sync_flo) == FN_SYNC_FLO, "FN_SYNC_FLO");
+_Static_assert(offsetof(AArch64ThreadState, sync_hi) == FN_SYNC_HI, "FN_SYNC_HI");
+_Static_assert(FN_RET_STACK + 16 * FN_RET_SLOTS + 8 < 32768 && (FN_RET_SLOTS & (FN_RET_SLOTS - 1)) == 0,
+               "the return stack is a power of two of entries in reach of a scaled 12-bit offset");
+_Static_assert(FN_COUNTS + 8 * FN_COUNT_SLOTS < 32768, "the counts are in reach of a scaled 12-bit offset");
+
+// The counting build (AARCH64_SHADOW_COUNTERS=1, as X86_SHADOW_COUNTERS: tests/perf/README.md):
+// translated code counts, in its thread's AArch64ThreadState.counts, how each return and each other
+// indirect branch found its target; the engine adds them to aarch64_shadow_stats. Misses, the
+// engine's own lookups, are counted in every build (AArch64ShadowStats.indirect_misses). The
+// translated code of a counting build is slower: it measures nothing but these.
+#ifndef AARCH64_SHADOW_COUNTERS
+#define AARCH64_SHADOW_COUNTERS 0
+#endif
+typedef enum {
+    AARCH64_COUNT_RET_STACK,   // a RET, from the return stack
+    AARCH64_COUNT_RET_LOOKUP,  // a RET, from its inline lookup
+    AARCH64_COUNT_RET_BANK,    // a RET, from its lookup's rare case in the bank header (FN_BANK_HIT)
+    AARCH64_COUNT_JUMP_INLINE, // a BR or BLR, its target its inline site's first one
+    AARCH64_COUNT_JUMP_LOOKUP, // a BR or BLR, from its inline lookup
+    AARCH64_COUNT_JUMP_BANK,   // a BR or BLR, from FN_BANK_HIT
+    AARCH64_COUNT_KINDS,
+} AArch64CountKind;
+_Static_assert(AARCH64_COUNT_KINDS <= FN_COUNT_SLOTS, "FN_COUNT_SLOTS");
+
+// The thread's return stack forgets every entry. Its own thread or, with the engine's lock, another
+// one meanwhile: each guest address is stored whole, and the newest entry stays where it is.
+static inline void aarch64_return_stack_clear(AArch64ThreadState *state) {
+    for (int slot = 0; slot < FN_RET_SLOTS; ++slot)
+        __atomic_store_n(&state->ret_stack[slot][0], (uint64_t)FN_RET_DEAD, __ATOMIC_RELAXED);
+}
 
 typedef struct {
     const uint32_t *source;      // FN_CODE_WORDS guest instructions
@@ -133,9 +185,11 @@ typedef struct {
 
 // Assembly entrypoints provided by shadow_entry.S
 extern void aarch64_shadow_enter_asm(AArch64ThreadState *state, uintptr_t shadow_pc) __attribute__((noreturn));
-extern const unsigned char aarch64_shadow_bank_indirect[], aarch64_shadow_bank_direct[], aarch64_shadow_bank_indirect_end[];
+extern const unsigned char aarch64_shadow_bank_indirect[], aarch64_shadow_bank_direct[], aarch64_shadow_bank_hit[],
+    aarch64_shadow_bank_miss[], aarch64_shadow_bank_indirect_end[];
 extern void aarch64_shadow_dispatch_indirect(void);
 extern void aarch64_shadow_direct_trampoline(void);
+extern void aarch64_shadow_learn_trampoline(void);
 extern void aarch64_shadow_syscall_trampoline(void);
 extern void aarch64_shadow_trap_trampoline(void);
 // Where a worker steers a thread interrupted in translated code, its guest pc in FN_TRAP_ARG: it
@@ -147,11 +201,55 @@ extern void aarch64_shadow_async_signal_trampoline(void);
 // (FN_TRAP_*) stops at the guest instruction at guest_pc, with the registers as they were before it.
 uintptr_t aarch64_shadow_resolve_indirect(AArch64ThreadState *state, uint64_t guest_pc);
 uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *state, uintptr_t patch_site, uint64_t guest_pc);
+// An inline target site whose entry word is at `site` went to guest_pc, not its first target
+// (FN_BANK_LEARN): the engine learns or counts it (aarch64_inline_site_learn).
+uintptr_t aarch64_shadow_resolve_learn(AArch64ThreadState *state, uintptr_t site, uint64_t guest_pc);
 uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *state, uint64_t next_pc);
 uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_pc, uint64_t kind);
 
 uint32_t aarch64_encode_b(int64_t delta_words);
+
+// ---- Inline target sites (shadow_emit.c, "Inline target sites"; ../inline_site.h) ----------------
+//
+// The first target the site compares with until the engine learns one: no BR can go there.
+#define AARCH64_INLINE_UNLEARNED UINT64_MAX
+
+// The words of the inline target site whose entry word is at `site`, which the engine rewrites,
+// each one 4-byte store while other threads run them: the entry (a B to the compare while the site
+// compares, a NOP once it is skipped), its first target (8 bytes), how many other targets it took,
+// and the B that leaves on a hit (to the site's hit stub, or linked to the first target's
+// translation).
+typedef struct {
+    uint32_t *entry;
+    uint32_t *first;
+    uint32_t *misses;
+    uint32_t *link;
+} AArch64InlineSite;
+
+// Whether `site` is the entry of an inline target site that still compares; its words in *out.
+int aarch64_inline_site(uintptr_t site, AArch64InlineSite *out);
+
+typedef enum {
+    AARCH64_SITE_KEPT,    // nothing changed: the target is the site's first one
+    AARCH64_SITE_LEARNED, // the target is the site's first one now: link `link` to its translation
+    AARCH64_SITE_MISSED,  // another target, counted
+    AARCH64_SITE_SKIPPED, // the site compares no more
+} AArch64SiteLearn;
+
+// The site went to `target` through its learn stub (FN_BANK_LEARN): learns it as its first target
+// when it has none yet and `linkable` (the engine can link the site's B to the target's
+// translation), counts it otherwise, and skips the site's compare at SHADOW_INLINE_MISSES or when
+// the first target cannot be linked. Writes through `patch` (AArch64ShadowHost.patch_code), its
+// first target before anything links B, so that a thread that sees B linked compares with it or
+// with AARCH64_INLINE_UNLEARNED.
+AArch64SiteLearn aarch64_inline_site_learn(const AArch64InlineSite *site, uint64_t target, int linkable,
+                                           void (*patch)(uint32_t *word, uint32_t value));
 int aarch64_build_bank_header(void *header_buf, size_t header_bytes);
+// Gives `page` the offset map aarch64_translate_page returned for it, with its generation (which
+// the page must not change after): a compact map is copied into the page, where translated code's
+// inline lookups read it, and freed. aarch64_page_free_offsets frees what the page then holds.
+void aarch64_page_take_offsets(AArch64ShadowPage *page, AArch64OffsetMap offsets, uint64_t generation);
+void aarch64_page_free_offsets(AArch64ShadowPage *page);
 int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateResult *out);
 // Whether `page` was translated from a guest page that holds `source` and is as immutable as
 // `immutable`. `digest` is the SHA-256 digest of source when immutable is set (unused otherwise):

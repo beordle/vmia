@@ -34,7 +34,7 @@ static void reap_unix_descriptions(void *context, unsigned retired_rights) {
     Instance *instance = context;
     if (retired_rights & (1u << KERNEL_UNIX_RIGHT_SOCKET)) {
         if (instance->reap_sockets) instance->reap_sockets(instance);
-        kernel_udp_dns_reap(instance);
+        kernel_udp_reap(instance);
     }
     if (retired_rights & (1u << KERNEL_UNIX_RIGHT_FIFO)) kernel_shared_fifo_reap(instance);
     if (retired_rights & ((1u << KERNEL_UNIX_RIGHT_SOCKET) | (1u << KERNEL_UNIX_RIGHT_EVENT) |
@@ -205,7 +205,7 @@ int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int statu
     if (instance->unix_sockets) kernel_unix_process_gone(instance->unix_sockets, pid);
     kernel_futex_shared_process_gone(instance->futexes, pid);
     kernel_objects_process_gone(instance->objects, pid);
-    kernel_udp_dns_reap(instance);
+    kernel_udp_reap(instance);
     if (instance->reap_sockets) instance->reap_sockets(instance);
     kernel_shared_epoll_reap(instance);
     kernel_shared_fifo_reap(instance);

@@ -2,7 +2,7 @@
 
 #include "check.h"
 #include "errno_map.h"
-#include "core/fs/fs.h"
+#include "../../runtime/core/fd/files.h"
 
 #include <string.h>
 

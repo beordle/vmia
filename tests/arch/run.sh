@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds the translator for ARCH (runtime/arch/ARCH/, its C files), with the CPU model the
 # translator shows the guest (runtime/abi/cpu_model.c), into each tests/arch/ARCH/test_*.c and
-# runs it.
+# runs it; each tests/arch/ARCH/engine_*.c gets the whole shadow engine as well (target
+# arch-ARCH-engine-tests) and runs as a guest_*.c does.
 #
 #   sh tests/arch/run.sh ARCH [OUT_DIR]
 #
@@ -74,8 +75,8 @@ for test in $tests; do
     fi
 done
 
-# guest_*.c: on an aarch64 CPU (see above).
-guests=$(ls "$here"/guest_*.c 2>/dev/null || true)
+# guest_*.c and engine_*.c: on an aarch64 CPU (see above).
+guests=$(ls "$here"/guest_*.c "$here"/engine_*.c 2>/dev/null || true)
 zig=${ZIG:-zig}
 if [ -n "$guests" ]; then
     if [ "$(uname -m)" = "$arch" ]; then
@@ -95,8 +96,16 @@ fi
 translator=$(runtime_target_sources "$runtime" "arch-$arch-tests")
 for test in $guests; do
     name=$(basename "$test" .c)
+    sources=$translator
+    flags=
+    case $name in
+    engine_*)
+        sources=$(runtime_target_sources "$runtime" "arch-$arch-engine-tests")
+        flags=$(runtime_target_cflags "$runtime" "arch-$arch-engine-tests")
+        ;;
+    esac
     # shellcheck disable=SC2086 # one path per word; paths contain no spaces
-    if ! "$zig" cc -target "$arch-linux-musl" "$@" "$test" $translator -o "$out/$name" \
+    if ! "$zig" cc -target "$arch-linux-musl" "$@" $flags "$test" $sources -o "$out/$name" \
         2>"$out/$name.build.log"; then
         sed 's/^/    /' "$out/$name.build.log"
         printf '%s: build FAILED\n' "$name"
@@ -116,6 +125,29 @@ for test in $guests; do
         fi
     done
 done
+
+# The aarch64 counting build (arch/aarch64/shadow_emit.h, AARCH64_SHADOW_COUNTERS): guest_call_return
+# again with it, on the first CPU, so that its code keeps working; it prints the counts.
+if [ "$arch" = aarch64 ] && [ -n "$guests" ]; then
+    name=guest_call_return.counting
+    cpu=${cpus%% *}
+    # shellcheck disable=SC2086 # one path per word; paths contain no spaces
+    if ! "$zig" cc -target "$arch-linux-musl" "$@" -DAARCH64_SHADOW_COUNTERS=1 "$here/guest_call_return.c" \
+        $translator -o "$out/$name" 2>"$out/$name.build.log"; then
+        sed 's/^/    /' "$out/$name.build.log"
+        printf '%s: build FAILED\n' "$name"
+        failed="$failed $name"
+    # shellcheck disable=SC2086 # runner and its option are words, or none
+    elif ${runner:+$runner -cpu $cpu} "$out/$name" >"$out/$name.$cpu.log" 2>&1; then
+        passed=$((passed + 1))
+        printf '%s (%s): ok\n' "$name" "$cpu"
+        sed 's/^/    /' "$out/$name.$cpu.log"
+    else
+        sed 's/^/    /' "$out/$name.$cpu.log"
+        printf '%s (%s): FAILED\n' "$name" "$cpu"
+        failed="$failed $name($cpu)"
+    fi
+fi
 
 if [ -n "$failed" ]; then
     printf '%s translator tests failed:%s\n' "$arch" "$failed"

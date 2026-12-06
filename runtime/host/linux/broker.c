@@ -470,6 +470,7 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
         errno = EINVAL;
         fail("cannot make the process table");
     }
+    broker.instance.processes.lock_host = getpid();
     broker.instance.instance.release_handle = release_own;
     broker.instance.instance.reap_sockets = reap_sockets;
     // Every held descriptor is open here: as many as the host lets the broker have.

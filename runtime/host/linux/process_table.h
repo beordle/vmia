@@ -18,6 +18,6 @@ extern const KernelProcessTableHost linux_process_table_host;
 
 // Starts the host child and publishes its host PID before the reaper can report it.
 pid_t linux_process_fork(LinuxProcessHost *process_host, struct KernelFiles *files, struct KernelTask *task,
-                         int32_t pid);
+                         int32_t pid, uint64_t flags);
 
 #endif

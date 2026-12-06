@@ -74,8 +74,8 @@ static void check_sigprocmask(KernelTask *task) {
 }
 
 static void check_exec_and_clone(KernelTask *task) {
-    kernel_signal_action(&process, SIGCHLD_)->handler = KERNEL_SIG_IGN;
-    kernel_signal_action(&process, SIGTERM_)->handler = 0x5678;
+    process.actions[SIGCHLD_ - 1].handler = KERNEL_SIG_IGN;
+    process.actions[SIGTERM_ - 1].handler = 0x5678;
     task->altstack = (LinuxStackT){.ss_sp = 0x1000, .ss_size = 0x2000};
     kernel_signal_on_exec(task);
     CHECK_EQ(task->altstack.ss_size, 0);
@@ -91,6 +91,30 @@ static void check_exec_and_clone(KernelTask *task) {
 
 static LinuxSignalfdSiginfo info_of(int signal, int32_t code) {
     return (LinuxSignalfdSiginfo){.ssi_signo = (uint32_t)signal, .ssi_code = code, .ssi_pid = 77};
+}
+
+static void check_shared_dispositions(KernelTask *parent) {
+    KernelProcess first = {.memory = &memory}, second = {.memory = &memory};
+    KernelTask first_task = {.process = &first};
+    CHECK_EQ(kernel_signal_share_actions(parent->process, &first), 0);
+    CHECK_EQ(kernel_signal_share_actions(&first, &second), 0);
+    LinuxSigAction action = {.handler = 0x1234, .mask = bit(SIGTERM_)};
+    memcpy(guest, &action, sizeof(action));
+    CHECK_EQ(kernel_sigaction(&first_task, SIGUSR2_, at(0), 0, SET), 0);
+    CHECK_EQ(kernel_signal_action(parent->process, SIGUSR2_)->handler, 0x1234);
+    CHECK_EQ(kernel_signal_action(&second, SIGUSR2_)->mask, bit(SIGTERM_));
+    LinuxSignalfdSiginfo info = info_of(SIGUSR2_, LINUX_SI_USER);
+    kernel_signal_post(&first, &first_task, HOST_SIGNAL_PROCESS, &info);
+    CHECK_EQ(kernel_signal_queue_pending(&first.shared_pending), bit(SIGUSR2_));
+    CHECK_EQ(kernel_signal_queue_pending(&second.shared_pending), 0);
+
+    kernel_signal_on_exec(&first_task);
+    CHECK_EQ(kernel_signal_action(&first, SIGUSR2_)->handler, KERNEL_SIG_DFL);
+    CHECK_EQ(kernel_signal_action(&second, SIGUSR2_)->handler, 0x1234);
+    kernel_signal_unshare_actions(&second);
+    CHECK(parent->process->shared_dispositions == NULL);
+    CHECK_EQ(kernel_signal_action(parent->process, SIGUSR2_)->handler, 0x1234);
+    parent->process->actions[SIGUSR2_ - 1] = (LinuxSigAction){0};
 }
 
 static void check_queue(void) {
@@ -136,11 +160,24 @@ static void check_queue(void) {
     LinuxSigInfo encoded;
     kernel_siginfo_encode(&queued, &encoded);
     CHECK_EQ(encoded.queue.value, 0x1234567890);
-    kernel_siginfo_decode(&encoded, &out);
+    kernel_siginfo_decode(&encoded, &out, 0);
     CHECK_EQ(out.ssi_pid, 5);
     CHECK_EQ(out.ssi_uid, 6);
     CHECK_EQ(out.ssi_ptr, 0x1234567890);
     CHECK_EQ(out.ssi_int, 0x34567890);
+    queued = (LinuxSignalfdSiginfo){.ssi_signo = SIGUSR1_, .ssi_code = 1, .ssi_pid = 37,
+                                    .ssi_uid = 6, .ssi_status = 19, .child_event = 1};
+    kernel_siginfo_encode(&queued, &encoded);
+    CHECK_EQ(encoded.child.pid, 37);
+    CHECK_EQ(encoded.child.status, 19);
+    kernel_siginfo_decode(&encoded, &out, 1);
+    CHECK_EQ(out.ssi_pid, 37);
+    CHECK_EQ(out.ssi_status, 19);
+    CHECK_EQ(out.child_event, 1);
+    kernel_siginfo_decode(&encoded, &out, 0); // signalfd's layout for SIGUSR1 with a positive code
+    CHECK_EQ(out.ssi_band, 37);
+    CHECK_EQ(out.ssi_fd, 19);
+    CHECK_EQ(out.child_event, 0);
 }
 
 // Posters and takers at once: every real-time signal is taken once, each poster's in the order it
@@ -240,7 +277,7 @@ static GuestContext at_syscall(uint64_t number) {
 }
 
 static void handle(int signal, uint64_t flags, uint64_t mask) {
-    *kernel_signal_action(&process, signal) = (LinuxSigAction){
+    process.actions[signal - 1] = (LinuxSigAction){
         .handler = HANDLER, .flags = flags | LINUX_SA_RESTORER, .restorer = RESTORER, .mask = mask};
 }
 
@@ -553,7 +590,7 @@ static void check_frames(KernelTask *task) {
         CHECK_EQ(kernel_sigaltstack(task, (uint64_t)(uintptr_t)stack, 0), 0);
         kernel_syscall_exit(task, 131, 0);
     }
-    *kernel_signal_action(&process, SIGUSR1_) = (LinuxSigAction){0};
+    process.actions[SIGUSR1_ - 1] = (LinuxSigAction){0};
     task->regs = NULL;
 }
 
@@ -565,10 +602,10 @@ static void check_arrival_and_sending(KernelTask *task) {
     kernel_signal_queue_clear(&task->pending);
     kernel_signal_queue_clear(&process.shared_pending);
     task->signal_mask = bit(SIGTERM_) | bit(SIGCHLD_);
-    *kernel_signal_action(&process, SIGTERM_) = (LinuxSigAction){0};
-    *kernel_signal_action(&process, SIGCHLD_) = (LinuxSigAction){.handler = KERNEL_SIG_IGN};
-    *kernel_signal_action(&process, SIGUSR2_) = (LinuxSigAction){.handler = KERNEL_SIG_IGN};
-    *kernel_signal_action(&process, SIGINT_) = (LinuxSigAction){0};
+    process.actions[SIGTERM_ - 1] = (LinuxSigAction){0};
+    process.actions[SIGCHLD_ - 1] = (LinuxSigAction){.handler = KERNEL_SIG_IGN};
+    process.actions[SIGUSR2_ - 1] = (LinuxSigAction){.handler = KERNEL_SIG_IGN};
+    process.actions[SIGINT_ - 1] = (LinuxSigAction){0};
     // Blocked signals wait whatever their disposition; an unblocked ignored one is dropped, and
     // an unblocked default action happens at once.
     int defaults = default_count;
@@ -643,7 +680,7 @@ static void check_arrival_and_sending(KernelTask *task) {
 
     // A signal sigtimedwait does not wait for interrupts it.
     task->signal_mask &= ~bit(SIGCHLD_);
-    *kernel_signal_action(&process, SIGCHLD_) = (LinuxSigAction){.handler = HANDLER};
+    process.actions[SIGCHLD_ - 1] = (LinuxSigAction){.handler = HANDLER};
     wanted = bit(RT);
     memcpy(stack, &wanted, sizeof(wanted));
     CHECK_EQ(kernel_sigtimedwait(task, set, 0, 0, 8), -LINUX_EINTR);
@@ -708,6 +745,7 @@ int main(void) {
     check_sigaction(&task);
     check_sigprocmask(&task);
     check_exec_and_clone(&task);
+    check_shared_dispositions(&task);
     check_delivery(&task);
     check_frames(&task);
     check_arrival_and_sending(&task);

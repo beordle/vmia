@@ -1699,6 +1699,24 @@ static void check_proc_processes(void) {
            "a zombie's state is not Z");
     snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
     report("proc-zombie-cmdline", read_all(path, text, sizeof(text)) == 0, "a zombie's command line is not empty");
+    // A signal to a zombie succeeds and does nothing, as it does to a child that is still ending
+    // (LTP sigwait01, gVisor ExitTest.SigkillZombieGroup).
+    report("proc-zombie-kill", !kill(pid, SIGKILL) && !kill(pid, 0),
+           "a signal to a zombie failed");
+    int ending = 1;
+    for (int round = 0; round < 50 && ending; ++round) {
+        int gone[2];
+        if (pipe(gone)) break;
+        pid_t child = fork();
+        if (child == 0) _exit(0);
+        close(gone[1]);
+        char byte;
+        // Its end of the pipe closes as it ends: the signal comes somewhere in its ending.
+        ending = child > 0 && read(gone[0], &byte, 1) == 0 && !kill(child, SIGKILL) &&
+                 waitpid(child, NULL, 0) == child;
+        close(gone[0]);
+    }
+    report("proc-ending-kill", ending, "a signal to a child that is ending failed");
     exit_status(pid);
     snprintf(path, sizeof(path), "/proc/%d/stat", pid);
     errno = 0;

@@ -35,19 +35,19 @@ flowchart LR
 | `core/`（顶层） | 分发器、描述表、公共类型和宿主接口 | `syscall.c`、`syscall_table.*`、`types.h`、`guest.h`、`host.h`、`host_memory.h`、`host_sync.h`、`errno_map.h`、`abi_wire.h`、`scope.h`、`trace.c`、`sys_misc.*` | — |
 | `core/task/` | 进程和线程：生命周期、信号、凭据、exec | `task.h`、`sys_task.*`、`sys_process.*`、`signal.*`、`sys_signal.*`、`signalfd.*`、`vfork.*`、`sys_exec.*`、`exec_hooks.*`、`exec_record.*`、`program.*`、`elf.c`、`elf_format.h`、`vdso.*`、`cred.*`、`sys_cred.*`、`clock.*` 已归入 | 1.3、1.4 |
 | `core/mm/` | 地址空间 | `mm.*`、`guest_memory.c` 已归入 | 1.4 |
-| `core/fd/` | fd 表、打开文件描述、文件 I/O、锁 | `fd_table.*`、`fs.*`（`KernelFiles` 部分）、`file_io.*`、`sys_file.*`、`file_lock.*`、`fasync.*`、`owner.*`、`fd_events.*` | 1.1-2、1.1-5、1.2 |
-| `core/event/` | 等待和事件对象 | `epoll.*`、`waiter.*`、`kernel_lock.*`、`wake.*`、`futex.*`、`pipe.*`；以后的 eventfd、timerfd | 1.1-4 |
+| `core/fd/` | fd 表、打开文件描述、文件 I/O、锁 | `fd_table.*`、`files.*`（原 `fs.*` 的 `KernelFiles` 部分）、`file_io.*`、`sys_file.*`、`file_lock.*`、`fasync.*`、`owner.*`、`fd_events.*`、`serial.*` 已归入 | 1.1-2、1.1-5、1.2 |
+| `core/event/` | 等待和事件对象 | `epoll.*`（含 eventfd、timerfd 和实例级的 `KernelSharedEvents`）、`shared_events.h`、`shared_pipe.*`（`KernelSharedFifos`）、`host_ready.*`、`waiter.*`、`kernel_lock.*`、`wake.*`、`futex.*`、`pipe.*` 已归入 | 1.1-4 |
 | `core/ipc/` | SysV、POSIX 消息队列 | 现有 `sysvipc.*` 已归入 | 1.1-7 |
 | `core/instance/` | 实例共享内存和它的表 | `instance.h`、`instance_local.c`、`instance_limits.h`、`object.*`、`process_table.*`、`channel.*`、`lease.*`、`broker.*` | 1.1 全部 |
 | `core/snapshot/` | 快照格式和各对象的记录 | `snapshot.*`、`snapshot_process_table.*` 已归入 | 1.5 |
 | `core/fs/` | 文件系统（已有） | `mount_space.*`、`sys_mount.*`、`dcache.*`、`namecodec.*` 已归入 | — |
-| `core/net/` | 网络（已有） | `socket.*`、`netlink.*` 已归入 | 1.1-6 |
+| `core/net/` | 网络（已有） | `socket.*`、`socket_state.*`、`sockopt.*`、`netlink.*` 已归入 | 1.1-6 |
 | `core/util/` | 与内核语义无关的小工具 | `sha256.*` 已归入 | — |
 
 说明：
 
-- **文件系统接口和进程文件状态已拆分。** `core/fs/fs.h` 定义 `KernelFsOps` 及提供者使用的通用类型。 `core/fd/files.h` 定义 `KernelFiles`，负责 fd 表、cwd、umask、挂载视图和依赖该视图的路径解析。锁的改动见 1.2。
-- **`kernel_lock.*` 放 `event/`**：它和 `waiter.*` 是同一套锁级别（`core/event/waiter.h` 的级别表）。如果 1.2 之后锁变成各对象自带，这两个文件可能并进 `waiter.*`。
+- **文件系统接口和进程文件状态已拆分。** `core/fs/fs.h` 定义 `KernelFsOps` 及提供者使用的通用类型。 `core/fd/files.h` 定义 `KernelFiles`，负责 fd 表、cwd、umask、挂载视图和依赖该视图的路径解析。进程锁已拆（23 的 1.2）：路径调用只拿 `KernelLocks.files` 的读侧，`KernelFsOps.concurrent` 和 `KernelFileOps.concurrent` 说哪些文件系统和打开文件可以这样并行。
+- **`kernel_lock.*` 放 `event/`**：它和 `waiter.*` 是同一套锁级别（`core/event/waiter.h` 的级别表）。1.2 拆锁之后锁仍按 syscall 类别拿（`mm`、`files`、`signals`），所以两个文件仍分开。
 - **`futex.*` 放 `event/` 而不是 `instance/`**：共享表在实例里，但 futex 的语义（键、等待、requeue）和 epoll、等待同一层。`instance/` 只放"实例共享内存本身和通用的表"。
 - **`clock.*` 放 `task/`**：guest 时钟的偏移是实例级的，但调用者全是进程和线程的 syscall。如果以后 timerfd 进 `event/` 需要它，再看。
 - **头文件的引用路径**：`core/` 内部用相对于 `runtime/` 的路径（`#include "core/fd/fd_table.h"`），和今天 `core/fs/`、`core/net/` 的写法一致。
@@ -69,7 +69,7 @@ from core/task:     core core/task core/mm core/fd core/event core/instance abi/
 
 | 子目录 | 第一次动它的线 | 搬家提交 |
 | --- | --- | --- |
-| `core/instance/`、`core/fd/`、`core/event/` | 1.1-2 打开文件描述进实例（和 1.2 拆大锁一起） | 文件归位完成。原 `core/fs.*` 已拆到 `core/fs/fs.*` 和 `core/fd/files.*` |
+| `core/instance/`、`core/fd/`、`core/event/` | 1.1-2 打开文件描述进实例（和 1.2 拆大锁一起） | 文件归位完成，两条线也都已做。原 `core/fs.*` 已拆到 `core/fs/fs.*` 和 `core/fd/files.*` |
 | `core/snapshot/` | 1.5 快照格式 1 | 文件归位完成，格式相关工作见 1.5 |
 | `core/mm/`、`core/task/` | 1.4 地址空间接口，或 1.3 删 `GuestHost` | 文件归位完成 |
 | `core/ipc/` | 1.1-7 SysV 进实例 | 现有文件归位完成 |

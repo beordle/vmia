@@ -933,6 +933,9 @@ void kernel_futex_exit_robust_list(KernelFutexWords *words, const GuestMemory *m
 int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
                             const uint64_t args[6], const KernelFutexHooks *hooks, uint32_t tid) {
     if (!table->initialized) return -LINUX_ENOSYS;
+    // futex's class takes no lock (core/syscall_table.c): this table reads the word and looks its
+    // key up in the mappings, so the call holds the address space for reading from here on.
+    if (kernel_current) kernel_lock_acquire(kernel_current, KSYS_LOCK_MM_READ);
     uint64_t address = args[0];
     uint32_t op = (uint32_t)args[1];
     int private_op = (op & KERNEL_FUTEX_PRIVATE_FLAG) != 0;

@@ -454,6 +454,7 @@ static int fs_snapshot(void *opaque, KernelFsSnapshot *out) {
 }
 
 const KernelFsOps windows_dir_fs_ops = {
+    .concurrent = 1,
     .open = fs_open,
     .stat = fs_stat,
     .lookup = fs_lookup,

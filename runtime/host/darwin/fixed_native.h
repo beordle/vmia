@@ -17,6 +17,7 @@ int fixed_native_run(GuestMemory *memory, GuestAddress sp, GuestAddress entry,
 int fixed_native_restore(GuestMemory *memory, pthread_mutex_t *lock, int diagnostic_fd, int trace, int image);
 
 void fixed_native_reset(GuestMemory *memory);
+void fixed_native_fork_child(int host_writes);
 void fixed_native_set_pending_exec(GuestAddress sp, GuestAddress entry);
 
 #endif

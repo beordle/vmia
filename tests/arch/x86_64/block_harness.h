@@ -123,6 +123,7 @@ static inline unsigned char *translate_at(const unsigned char *insns, size_t len
         .direct_tramp = (uintptr_t)test_exit,
         .syscall_tramp = (uintptr_t)test_exit,
         .trap_tramp = (uintptr_t)test_exit,
+        .learn_tramp = (uintptr_t)test_exit,
         .table_slot = (uintptr_t)code + CODE_BYTES - 8,
         .cell_top = (uintptr_t)code + CODE_BYTES - 8,
         .insn_actions = test_insn_actions,

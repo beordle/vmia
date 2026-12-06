@@ -59,6 +59,7 @@ static int fm_snapshot(void *fs, KernelFsSnapshot *out) {
 }
 
 const KernelFsOps kernel_filemount_ops = {
+    .concurrent = 1,
     .open = fm_open,
     .stat = fm_stat,
     .statfs = fm_statfs,

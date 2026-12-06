@@ -10,7 +10,7 @@
 
 #include "core/fd/fd_events.h"
 #include "core/fd/fd_table.h"
-#include "core/fs/fs.h"
+#include "core/fd/files.h"
 #include "core/snapshot/snapshot.h"
 #include "core/event/waiter.h"
 

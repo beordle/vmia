@@ -2,7 +2,7 @@
 
 [23-roadmap.md](23-roadmap.md) 各条线会改哪些结构、改成什么样。本文是结构层面的汇总，语义和理由在各篇设计里（主要是 [21-object-scope.md](21-object-scope.md) 和 [22-single-process.md](22-single-process.md)）。字段名是建议，做的时候可以改，但**作用域和归属**按这里。
 
-状态对应提交 `ca20059`。
+状态对应提交 `ca20059`，第 1、3 节按 master 与 main 合并后的代码改过。
 
 ## 0. 原则
 
@@ -14,13 +14,15 @@
 
 ## 1. 实例：`KernelInstanceShared`
 
-今天（`core/instance.h`）已有：进程表、loopback、dns、channels、mounts、fuse、wake 门铃、unix sockets、keepers、leases、tmpfs、dcache 日志、`host_cpu`，以及新加的 `objects`（`KernelObjectTable`）和 `futexes`（`KernelSharedFutexTable`），最后是瞬态的 `payloads`。macOS 没有这块内存（G11）。
+今天（`core/instance/instance.h`）已有：进程表、loopback、dns、channels、mounts、fuse、wake 门铃、unix sockets、keepers、leases、tmpfs、dcache 日志、`host_cpu`、`objects`（`KernelObjectTable`）、`futexes`（`KernelSharedFutexTable`），以及按 1.1-2、1.1-4、1.1-5 建成的 `file_locks`（`KernelInstanceLocks`）、`events`（`KernelSharedEvents`：eventfd、timerfd、epoll 关注表）、`fifos`（`KernelSharedFifos`：管道和 tmpfs FIFO 的缓冲）、`inet_sockets`（`KernelSharedSockets`：TCP、UDP 描述的 guest 状态），最后是瞬态的 `payloads` 和 `pipe_payloads`。macOS x86-64 没有这块内存；macOS ARM64 只接了 `/dev/shm` 和 AF_UNIX socketpair（G11）。
 
-要加的表：
+建成的样子和下表的设计不同：**没有一张统一的 `descriptions` 表**。打开文件描述按种类各有对象号（`KERNEL_OBJECT_TMPFS_DESCRIPTION`、`KERNEL_OBJECT_HOST_DESCRIPTION`、`KERNEL_OBJECT_EVENT`、`KERNEL_OBJECT_FIFO_END`、`KERNEL_OBJECT_TMPFS_FIFO_END`），状态放在该种类自己的表里（tmpfs 描述在 `tmpfs`、宿主描述的标志在对象记录里、事件在 `events`、管道端在 `fifos`），第一次被第二个进程持有时才提升（`promote_file` 一类）；`SCM_RIGHTS` 在途的文件和收下的回执也按对象号记；锁表按 `lock_description` 取得的描述号记 OFD 和 flock 的属主，epoll 按 `poll_description` 找被关注的描述。下表留作设计的记录，"状态"一列说现在的样子。
+
+设计时要加的表：
 
 | 表 | 记录 | 身份 | 引用它的 | 线 |
 | --- | --- | --- | --- | --- |
-| `descriptions` | `KernelDescriptionRecord`：对象号、种类、偏移、状态标志、`F_SETOWN` 属主、按 pid 的引用、底层对象号 | `KernelObjectId` | fd 表的槽、`SCM_RIGHTS`、锁表（flock、OFD 锁的属主）、快照 DESCRIPTORS | 1.1-2 |
+| `descriptions`（建成时按种类拆开，见上） | `KernelDescriptionRecord`：对象号、种类、偏移、状态标志、`F_SETOWN` 属主、按 pid 的引用、底层对象号 | `KernelObjectId` | fd 表的槽、`SCM_RIGHTS`、锁表（flock、OFD 锁的属主）、快照 DESCRIPTORS | 1.1-2 |
 | `locks` | 每个 inode 一个锁集：`flock` 一份、记录锁一份；每条锁：范围、类型、属主（描述号或 pid） | 按 inode 的对象号找 | 快照 LOCKS | 1.1-5 |
 | `events` | `KernelEventRecord`：eventfd 的计数；timerfd 的（时钟、下次到期、间隔、已读次数）；各带一个门铃点 | `KernelObjectId` | 描述记录的底层对象号 | 1.1-4 |
 | `epoll` | 关注项：（被关注描述号、fd 号、事件、data）；宿主对象的就绪位 | epoll 实例的对象号 | epoll 的描述 | 1.1-4 |
@@ -35,7 +37,7 @@
 
 ## 2. 对象号：`KernelObjectId`
 
-已建（`core/types.h`、`core/object.h`）：`{index, generation}`；种类：共享匿名内存、tmpfs 文件、宿主文件（dev/ino）。持有记在地址空间主人名下，fork、execve、进程死亡时增减。
+已建（`core/types.h`、`core/instance/object.h`）：`{index, generation}`；种类：共享匿名内存、tmpfs 文件、宿主文件（dev/ino）。持有记在地址空间主人名下，fork、execve、进程死亡时增减。
 
 要加的种类，和上面的表一一对应：打开文件描述、事件对象（eventfd、timerfd）、epoll 实例、FIFO、memfd（无名 tmpfs 节点，`/memfd:NAME (deleted)`）、SysV 对象、pidfd（引用进程表记录：pid 加记录的代数）。
 
@@ -43,13 +45,13 @@
 
 ## 3. 进程：`KernelProcess`
 
-今天（`core/task/task.h`）：机器、pid、abi、`host`、`instance`、`memory`、`futex_words`、信号处置表和信号队列、signalfd、vfork、`tasks`、作业控制的原子字段、`locks`（`KernelLocks`）。进程的文件状态（fd 表、cwd、umask、挂载视图）在 `KernelFiles`（`core/fs.h`），由 worker 持有。
+今天（`core/task/task.h`）：机器、pid、abi、`host`、`instance`、`memory`、`futex_words`、信号处置表和信号队列、signalfd、vfork、`tasks`、作业控制的原子字段、`locks`（`KernelLocks`）。进程的文件状态（fd 表、cwd、umask、挂载视图）在 `KernelFiles`（`core/fd/files.h`），由 worker 持有。
 
 | 改动 | 结构 | 线 |
 | --- | --- | --- |
 | `KernelFiles` 挂到 `KernelProcess` 上，worker 不再单独持有 | `KernelProcess.files` | 1.3 |
-| fd 表的槽：进程内的 `GuestFileDescription *` 或实例的描述号，二选一（带一个位区分） | `core/fd/fd_table.h` | 1.1-2 |
-| 锁按对象分：fd 表一把读写锁，信号处置一把锁，`mm` 保留；挂载视图和 cwd 改成发布新版本的不可变对象 | `KernelLocks` 变小；`KernelLocksMode` 的 `COARSE`、`FINE` 两档只留一种 | 1.2 |
+| fd 表的槽：进程内的 `GuestFileDescription *` 或实例的描述号，二选一（带一个位区分）。**建成的样子不同**：槽仍是进程内的 `GuestFileDescription *`；被第二个进程持有的描述由它的文件对象记下自己种类的对象号（例如 `TmpFile.description`、socket 的 `description`），状态在该种类的实例表里（见第 1 节） | `core/fd/fd_table.h` | 1.1-2 |
+| 锁按对象分：fd 表一把读写锁，信号处置一把锁，`mm` 保留；挂载视图和 cwd 改成发布新版本的不可变对象。**已做**：`COARSE` 和 `big` 删掉，只留 `FINE`（Linux x86-64、Windows x64、macOS x86-64；另有 worker 自己加锁的 `HOST`）；信号处置有 `KernelLocks.signals`；fd 表有自己的自旋锁；挂载视图和 cwd 是 `files` 读写锁的读侧（偏离，没有做成不可变版本） | `KernelLocks` 变小；`KernelLocksMode` 的 `COARSE`、`FINE` 两档只留一种 | 1.2 |
 | 地址空间单独成对象：`KernelProcess.space` 指向它，`memory`、`MmSpace`、engine 的 `ShadowSpace` 都挂在上面 | 见第 5 节 | 1.4 |
 | `host` 从"宿主进程的能力"改成"这个地址空间提供者的能力" | `HostProc` 的 `default_action`、`route_signal` 收地址空间参数 | 1.4 |
 | `GuestHost`、`GuestOperation` 删除：worker 的 `operation` 里的 timerfd、时钟、socket、socketpair 由 core 回答，剩下的（内存、clone、fork、execve、`arch_prctl`、futex）进 `Host` 的子表 | `core/guest.h` | 1.3 |

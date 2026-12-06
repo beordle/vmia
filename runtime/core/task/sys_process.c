@@ -57,8 +57,11 @@ int64_t kernel_clone_task(KernelTask *task, const KernelCloneArgs *request, int 
     const GuestMemory *memory = process->memory;
     uint64_t flags = request->flags;
     int thread = kind == KERNEL_TASK_THREAD;
+    unsigned child_options = 0;
+    if (flags & KERNEL_CLONE_CLEAR_SIGHAND) child_options |= KERNEL_CHILD_CLEAR_SIGHAND;
+    if (flags & KERNEL_CLONE_PARENT) child_options |= KERNEL_CHILD_INHERIT_PARENT;
     int32_t id = thread ? kernel_ptable_add_thread(table, process->pid, 0)
-                        : kernel_ptable_add_process(table, 0, process->pid, (int)(flags & KERNEL_CSIGNAL), 0, 0, NULL);
+                        : kernel_ptable_add_child(table, 0, task->tid, (int)(flags & KERNEL_CSIGNAL), 0, child_options);
     if (id < 0) return id;
     // The child's credentials are the calling thread's, which may differ from its process's.
     int error = kernel_ptable_set_cred(table, id, kernel_task_cred(task));
@@ -66,7 +69,7 @@ int64_t kernel_clone_task(KernelTask *task, const KernelCloneArgs *request, int 
         KernelCredentials child;
         error = kernel_ptable_new_user_namespace(table, id, &child);
     }
-    if (!error && (flags & KERNEL_CLONE_NEWPID)) error = kernel_ptable_new_pid_namespace(table, id);
+    if (!error && (flags & KERNEL_CLONE_NEWPID)) error = kernel_ptable_new_pid_namespace(table, id, process->pid);
     const uint64_t args[6] = {flags, request->stack, request->parent_tid, request->child_tid, request->tls,
                               (uint64_t)id};
     int64_t made = error ? error : create(task, kind, args, context);
@@ -131,7 +134,7 @@ void kernel_task_exit(KernelTask *task) {
     KernelProcessTable *table = kernel_process_table(task->process);
     if (!table) return;
     robust_exit(task);
-    if (task->tid != task->process->pid) kernel_ptable_remove_thread(table, task->tid);
+    kernel_ptable_remove_thread(table, task->tid);
 }
 
 void kernel_process_exit(KernelProcess *process, int32_t status) {
@@ -153,11 +156,14 @@ void kernel_task_sleeping(KernelTask *task, int sleeping) {
 }
 
 void kernel_process_sigchld_changed(KernelProcess *process) {
-    KernelProcessTable *table = kernel_process_table(process);
+    KernelProcessTable *table = kernel_cred_table(process);
     if (!table) return;
     const LinuxSigAction *action = kernel_signal_action(process, LINUX_SIGCHLD);
-    kernel_ptable_flag(table, process->pid, KERNEL_PID_NOCLDWAIT,
-                       action->handler == KERNEL_SIG_IGN || (action->flags & LINUX_SA_NOCLDWAIT));
+    unsigned policy = 0;
+    if (action->handler == KERNEL_SIG_IGN) policy |= KERNEL_SIGCHLD_IGNORE;
+    if (action->flags & LINUX_SA_NOCLDWAIT) policy |= KERNEL_SIGCHLD_AUTOREAP;
+    if (action->flags & LINUX_SA_NOCLDSTOP) policy |= KERNEL_SIGCHLD_NOSTOP;
+    kernel_ptable_sigchld(table, process->pid, policy);
 }
 
 // ---- Identity -----------------------------------------------------------------------------------
@@ -211,12 +217,60 @@ int32_t kernel_current_pid(void) { return kernel_current ? kernel_current->proce
 // ---- wait4 and waitid ---------------------------------------------------------------------------
 
 // struct rusage: the CPU times as two timevals, and fourteen counters this kernel leaves at 0.
+static void usage_timevals(int64_t dest[4], uint64_t user_ns, uint64_t system_ns) {
+    dest[0] = (int64_t)(user_ns / 1000000000);
+    dest[1] = (int64_t)(user_ns % 1000000000 / 1000);
+    dest[2] = (int64_t)(system_ns / 1000000000);
+    dest[3] = (int64_t)(system_ns % 1000000000 / 1000);
+}
+
+void kernel_children_usage(KernelProcess *process, int64_t timevals[4]) {
+    uint64_t user = 0, system = 0;
+    KernelProcessTable *table = kernel_cred_table(process);
+    if (table) kernel_ptable_children_cpu(table, process->pid, &user, &system);
+    usage_timevals(timevals, user, system);
+}
+
 static int put_usage(const GuestMemory *memory, uint64_t address, const KernelWaitResult *got) {
-    int64_t usage[RUSAGE_WORDS] = {
-        (int64_t)(got->user_ns / 1000000000), (int64_t)(got->user_ns % 1000000000 / 1000),
-        (int64_t)(got->system_ns / 1000000000), (int64_t)(got->system_ns % 1000000000 / 1000),
-    };
+    int64_t usage[RUSAGE_WORDS] = {0};
+    usage_timevals(usage, got->user_ns, got->system_ns);
     return guest_copy_out(memory, address, usage, sizeof(usage)) ? -LINUX_EFAULT : 0;
+}
+
+int64_t kernel_wait4_output(const GuestMemory *memory, uint64_t status, uint64_t usage, const KernelWaitResult *got) {
+    if (status && guest_copy_out(memory, status, &got->status, sizeof(got->status))) return -LINUX_EFAULT;
+    if (usage && put_usage(memory, usage, got)) return -LINUX_EFAULT;
+    return got->pid;
+}
+
+int64_t kernel_waitid_output(const GuestMemory *memory, uint64_t address, uint64_t usage, const KernelWaitResult *got) {
+    if (got && usage && put_usage(memory, usage, got)) return -LINUX_EFAULT;
+    if (address) {
+        LinuxSignalfdSiginfo info = {0};
+        if (got)
+            info = (LinuxSignalfdSiginfo){.ssi_signo = LINUX_SIGCHLD, .ssi_code = got->code, .ssi_pid = (uint32_t)got->pid,
+                                          .ssi_uid = (uint32_t)got->uid, .ssi_status = got->value,
+                                          .ssi_utime = got->user_ns / 10000000, .ssi_stime = got->system_ns / 10000000};
+        LinuxSigInfo out;
+        kernel_siginfo_encode(&info, &out);
+        if (guest_copy_out(memory, address, &out, sizeof(out))) return -LINUX_EFAULT;
+    }
+    return 0;
+}
+
+int kernel_waitid_selector(uint64_t type, int32_t id, KernelWaitSelector *selector) {
+    switch (type) {
+    case LINUX_P_ALL: *selector = (KernelWaitSelector){KERNEL_WAIT_ANY, 0}; return 0;
+    case LINUX_P_PID:
+        if (id <= 0) return -LINUX_EINVAL;
+        *selector = (KernelWaitSelector){KERNEL_WAIT_PID, id};
+        return 0;
+    case LINUX_P_PGID:
+        if (id < 0) return -LINUX_EINVAL;
+        *selector = (KernelWaitSelector){KERNEL_WAIT_PGID, id};
+        return 0;
+    default: return -LINUX_EINVAL;
+    }
 }
 
 int64_t kernel_wait4(KernelTask *task, const uint64_t args[6]) {
@@ -228,12 +282,10 @@ int64_t kernel_wait4(KernelTask *task, const uint64_t args[6]) {
         return -LINUX_EINVAL;
     if (pid == INT32_MIN) return -LINUX_ESRCH;
     KernelWaitResult got;
-    int32_t found = kernel_ptable_wait(kernel_cred_table(process), task, process->pid, pid,
+    int32_t caller = options & KERNEL_WNOTHREAD ? task->tid : process->pid;
+    int32_t found = kernel_ptable_wait(kernel_cred_table(process), task, caller, kernel_wait4_selector(pid),
                                        options | KERNEL_WEXITED, &got);
-    if (found <= 0) return found;
-    if (args[1] && guest_copy_out(process->memory, args[1], &got.status, sizeof(got.status))) return -LINUX_EFAULT;
-    if (args[3] && put_usage(process->memory, args[3], &got)) return -LINUX_EFAULT;
-    return found;
+    return found <= 0 ? found : kernel_wait4_output(process->memory, args[1], args[3], &got);
 }
 
 int64_t kernel_waitid(KernelTask *task, const uint64_t args[6]) {
@@ -244,35 +296,13 @@ int64_t kernel_waitid(KernelTask *task, const uint64_t args[6]) {
                     KERNEL_WNOTHREAD | KERNEL_WCLONE | KERNEL_WALL))
         return -LINUX_EINVAL;
     if (!(options & (KERNEL_WEXITED | KERNEL_WUNTRACED | KERNEL_WCONTINUED))) return -LINUX_EINVAL;
-    int32_t pid;
-    switch (args[0]) {
-    case LINUX_P_ALL: pid = -1; break;
-    case LINUX_P_PID:
-        if (id <= 0) return -LINUX_EINVAL;
-        pid = id;
-        break;
-    case LINUX_P_PGID:
-        if (id < 0) return -LINUX_EINVAL;
-        pid = -id; // 0: the caller's group, as wait4's 0
-        break;
-    default: return -LINUX_EINVAL; // P_PIDFD: there are no pidfds
-    }
-    KernelWaitResult got = {0};
-    int32_t found = kernel_ptable_wait(kernel_cred_table(process), task, process->pid, pid, options, &got);
-    if (found < 0) return found;
-    if (args[2]) {
-        // Without a child ready (WNOHANG), si_signo and si_pid read 0.
-        LinuxSignalfdSiginfo info = {0};
-        if (found)
-            info = (LinuxSignalfdSiginfo){.ssi_signo = LINUX_SIGCHLD, .ssi_code = got.code, .ssi_pid = (uint32_t)got.pid,
-                                          .ssi_uid = (uint32_t)got.uid, .ssi_status = got.value,
-                                          .ssi_utime = got.user_ns / 10000000, .ssi_stime = got.system_ns / 10000000};
-        LinuxSigInfo out;
-        kernel_siginfo_encode(&info, &out);
-        if (guest_copy_out(process->memory, args[2], &out, sizeof(out))) return -LINUX_EFAULT;
-    }
-    if (args[4] && put_usage(process->memory, args[4], &got)) return -LINUX_EFAULT;
-    return 0;
+    KernelWaitSelector selector;
+    int error = kernel_waitid_selector(args[0], id, &selector);
+    if (error) return error;
+    KernelWaitResult got;
+    int32_t caller = options & KERNEL_WNOTHREAD ? task->tid : process->pid;
+    int32_t found = kernel_ptable_wait(kernel_cred_table(process), task, caller, selector, options, &got);
+    return found < 0 ? found : kernel_waitid_output(process->memory, args[2], args[4], found ? &got : NULL);
 }
 
 // ---- Signals ------------------------------------------------------------------------------------
@@ -305,8 +335,11 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
         // A vfork child's one thread, on a thread of its parent's host process.
         LinuxSignalfdSiginfo delivery = *info;
         delivery.ssi_pid = (uint32_t)kernel_ptable_pid_visible(table, thread.tgid, (int32_t)info->ssi_pid);
-        return proc->send_signal(sender, thread.vfork ? HOST_SIGNAL_VFORK_THREAD : kind, (int32_t)thread.host_thread,
-                                 (int32_t)thread.host, &delivery);
+        error = proc->send_signal(sender, thread.vfork ? HOST_SIGNAL_VFORK_THREAD : kind, (int32_t)thread.host_thread,
+                                  (int32_t)thread.host, &delivery);
+        // A thread whose host thread is gone is dying: Linux's do_send_specific pretends it died
+        // after the signal came.
+        return error == -LINUX_ESRCH ? 0 : error;
     }
     // One process, or a group or everyone (a table's worth).
     KernelSignalTarget one, *targets = &one;
@@ -331,6 +364,11 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
                                                                (int32_t)targets[index].host, &delivery)
                                          : proc->send_signal(sender, kind, (int32_t)targets[index].host, 0, &delivery);
         }
+        // The table still has the process, but its host process is gone: it is ending, and the
+        // table hears of it once its reaper does (kernel_ptable_host_exited). Linux's kill
+        // finds a process until its parent reaps it, and a signal to one that is exiting, or a
+        // zombie, succeeds and does nothing.
+        if (error == -LINUX_ESRCH) error = 0;
         if (!error) sent = 1;
         else result = error;
     }
@@ -348,6 +386,8 @@ KernelFutexWords *kernel_futex_words(const KernelProcess *process) {
 
 int64_t kernel_futex_pi_call(KernelTask *task, const uint64_t args[6]) {
     KernelProcess *process = task->process;
+    // core/ reads and writes the word itself: futex's class takes no lock (core/syscall_table.c).
+    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
     return kernel_futex_pi(kernel_futex_words(process), task, process->memory, args, (uint32_t)task->tid,
                            kernel_process_table(process));
 }
