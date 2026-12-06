@@ -100,26 +100,46 @@
 
 `Mt.java`：只保留字节、仍然先写后丢时 3/60 失败；两项都改之后 0/60。
 
+### 第 6 项：引擎锁先短暂自旋再睡（`d338be6`）
+
+两个引擎拿锁都直接用宿主的互斥锁（x86 是 pthread 互斥锁，aarch64 是宿主钩子），别人持有时立刻睡眠。锁只在查找、翻译开始和结束时持有几微秒，睡下去的线程要由持有者唤醒，每个方向都是两次系统调用加一次上下文切换。公共层 `translation.h` 新增 `shadow_lock_briefly`：先 trylock 最多 `SHADOW_LOCK_TRIES`（12）次，每次之后 `shadow_cpu_relax` 的次数翻倍（最多 64），之后才阻塞。x86 引擎只经由它拿锁，aarch64 的 `lock_engine` 也一样。宿主的锁实现没有改。
+
+| | 之前 | 之后 |
+| --- | --- | --- |
+| `jsc_mt.js` 预热 (ms) | 211–223 | 125–129 |
+| `jsc_mt.js` 上下文切换 / CPU 时间 | 5.0 万 / 1.72–1.75 s | 1.6–2.0 万 / 1.57 s |
+| `Mt.java` 预热 / 稳态 (ms) | 647–735 / 65–80 | 587–629 / 50–65 |
+| `node_mt.js` 预热 / 稳态 (ms) | 281–314 / 161–170 | 223–251 / 141–159 |
+| `mt.cold` / `mt.cold-first` (ns) | 7835 / 12962 | 4732 / 9137 |
+| `mt.poly-warmup` (ns) | 4340 | 2860 |
+
+python3 和 jsc 单线程持平，`mt.recycle` 持平。
+
+### 附带的修复：tracefs 可以存进快照（`b55e6fb`）
+
+guest perf 的工作把 `/sys/kernel/tracing` 做成了内建挂载，但没有给它 snapshot 操作，于是 Linux worker 上所有快照都失败："the file system mounted at /sys/kernel/tracing cannot be saved"，check L 里约 15 个用例因此失败。tracefs 和 sysfs 一样没有自己的状态（每个文件打开时由系统调用表生成），现在它记下自己的 kind，恢复时核对同一位置挂的是同一种。
+
 ### 附带的修复：arch 测试的 include 路径（`67d2b1d`）
 
 另一项工作让 `core/fd/fd_table.h` 包含了 `core/host_sync.h`，而 arch 测试目标没有宿主的 include 路径，结果 main 上的检查 X 全部编译失败。现在 `[test-support]` 像 `[engine-test-support]` 一样声明 `include host/posix`，`tests/arch/run.sh` 加上目标的 include 路径（`runtime_target_cflags`），与其他构建一致。
 
 ## 结果
 
-起点 `11e54d3` 的 worker 与最终（`d70b7ff`）的 worker 交替各跑 2 次，ms：
+起点 `11e54d3` 的 worker 与最终（`d338be6`）的 worker 交替各跑 2 次，ms：
 
 | 负载 | 原生 | 起点 | 最终 | 对原生（起点 → 最终） |
 | --- | --- | --- | --- | --- |
-| `jsc_mt.js` 稳态 | 21.4–23.7 | 106–123 | 77–79 | 4.5–5.2× → 3.3–3.6× |
-| `jsc_mt.js` 预热 | 26–33 | 233–257 | 216–224 | 8–9× → 7–8× |
+| `jsc_mt.js` 稳态 | 20.4–21.2 | 115–130 | 65–74 | 5.4–6.4× → 3.1–3.6× |
+| `jsc_mt.js` 预热 | 26–31 | 227–269 | 149–151 | 8.7–8.9× → 4.9–5.7× |
 | jsc 单线程稳态 | 5.3–5.5 | 14.7–17.0 | 14.0–19.4 | 持平（不固定 CPU 时噪声大） |
-| `Mt.java` 稳态 | 15–28 | 82–89 | 65–70 | |
-| `Mt.java` 预热 | 170–194 | 795–864 | 697–717 | |
-| `node_mt.js` 稳态 | 42 | 178–189 | 159–181 | |
+| `Mt.java` 稳态 | 20–38 | 63–68 | 72–79 | 噪声大（原生自己就差一倍） |
+| `Mt.java` 预热 | 139–212 | 753–846 | 601–618 | |
+| `node_mt.js` 稳态 | 40–43 | 172–191 | 134–138 | 4.3–4.4× → 3.2–3.3× |
+| `node_mt.js` 预热 | 39–42 | 284–308 | 215–235 | |
 
-`jsc_mt.js` 30 轮，同一份剖析方法（CPU 秒）：
+前五项完成时（`d70b7ff`），`jsc_mt.js` 30 轮的剖析（CPU 秒）：
 
-| 块 | 起点 | 最终 |
+| 块 | 起点 | `d70b7ff` |
 | --- | --- | --- |
 | 查找 | 4.46 | 1.50 |
 | guest 代码本身 | 3.42 | 3.06 |
@@ -128,21 +148,22 @@
 | worker 的 C 代码 | 1.40 | 0.91 |
 | 合计 | 12.4 | 7.7 |
 
+第 6 项又去掉了内核那一行里的大部分锁睡眠（CPU 时间再降约 9%）。
+
 ## 测试
 
 - 构建：Linux worker、计数构建；Windows x64、Windows ARM64 worker 都能编译（`build_windows.sh`，`--arch aarch64`）。macOS 在本容器里本来就编不过，没有试。
 - `tests/arch/run.sh x86_64`：10 项通过（新增 test_check）；`test_staging` 的单步用例覆盖窄、宽两种比较。aarch64 的 guest 测试因为没有 qemu-aarch64 被跳过，翻译器测试 2 项通过。
 - Go：app.go-preempt 3 次，app.go-stress 在 GOMAXPROCS 2 和 4 下各 1 次，每项改动后都跑，全部通过。
 - `Mt.java`：每项改动后 8 次，最终 60 次，0 失败。`node_mt.js`、`jit.c` 的四个用例、`jsc_mt.js`：每项改动后冒烟，结果检查值都正确。
-- check L：失败的只有基线就失败的 shadow-proc-fdinfo、shadow-escape，以及下面列出的快照用例；shadow-spawn 在一次与 gdb 循环并发的运行里失败过一次，单独重复 8 次两边都通过。
+- check L 和 `tests/linux/run.sh`（最终 worker 又跑了 3 轮）：失败的只有基线就失败的 shadow-proc-fdinfo、shadow-escape，快照用例（tracefs 修好之前），以及下面所说的 smoke 偶发挂起。shadow-spawn 在负载下失败过两次，单独跑 20 次、在负载下跑 10 次，起点和最终 worker 都全部通过，原因未明。
 
 ## 没做的，和建议
 
-- **引擎锁的 futex（约 1.5 CPU 秒里的大部分）。** 翻译开始和结束时，`x86_shadow_lock` 和 `kernel_mutex` 的睡眠和唤醒占了约 6.7% 的样本。临界区很短，自旋后再睡（比如 glibc 的 adaptive mutex，或者引擎自己先 trylock 若干次）应该能去掉大部分上下文切换。这要改引擎锁的实现，而 core 的锁正有另一项工作在改，所以这次没有动。
 - **多线程下的表查找。** 第 1 项让多态位点在多线程时走表：`jsc_mt.js` 的 `ret` 表命中约 5400 万次，单元格命中约 4000 万次。表是 512 KiB，不在 L1 里。可以考虑每线程的小型"上次目标"缓存（放在线程状态里），或者在位点上做两路比较。
 - **预热（7–8×）主要是翻译。** libJavaScriptCore 约 9 万块，其中一部分是引擎锁的串行化（`translation_waits` 约 5000–10000 次）。持久化翻译或更大粒度的翻译单元才是根本办法。
 - **校验页还可以更便宜。** 校验段入口内联而不是跳到块尾，可以省两次跳转；按读取过的字节而不是按块长度校验，也能少读一些。
-- **aarch64。** 第 5 项的 watch.c 改动对它同样有效。第 1 项的"单元格争用"和第 2 项的"位移放不下高地址"在 aarch64 引擎里是否也存在，要按它的查找实现核对。这次没有真机，没有核对。
+- **aarch64（已核对代码，没有真机计时）。** 第 5、6 项在公共层，对它同样有效。第 1 项的单元格争用在它那里不存在：它的查找只写线程自己的暂存区（x28），返回用每线程的返回栈，没有共享的位点单元格。第 2 项的问题也不存在：它的内联比较本来就是 8 字节字面量。
 - **发现但不属于本项、没有改的问题：**
-  - 合入 main 的 guest perf 工作（`902973c` 起）之后，L 里 shadow-snapshot-*、snapshot-* 共约 15 个用例失败。worker 报 "the file system mounted at /sys/kernel/tracing cannot be saved"：guest 现在能看到 `/sys/kernel/tracing` 挂载，快照拒绝保存。`b0f405a` 的 worker（合并那批提交之前）快照正常，合并之后就不行了；本项的提交没有碰快照和文件系统。
-  - 基线上 `smoke_pie` 偶发挂起（在 `preadv-pipechild` 之后，一个线程在 futex 上、其余在 poll 和 recv 上），与引擎无关。
+  - `smoke` / `smoke_pie` 在 worker 下偶发挂起，约 15–20%：起点 worker 2/15，最终 worker 3/15，频率相同，是既有问题。用伪终端（`script -qec`）让 guest 的 stdout 行缓冲之后，定位到 `check_concurrent_vfork_exec`（多个线程同时 vfork 加 execve）。挂起时 guest 已经没有任何子进程：两个"卡在 recv 和 poll 上"的宿主进程其实是 worker 的 zygote 和 keeper，都在正常空闲。父进程的一个线程却还在 `wait4` 里（`kernel_ptable_wait` → `wait_children`，睡在进程表事件字的 futex 上），主线程在 `pthread_join` 的 futex 上。也就是说，某个子进程的退出没有记进进程表，或者没有唤醒等待者。这在 core 的进程表和 SIGCHLD 交付里，另一项工作正在改那里，所以这次没有动。复现：`SMOKE_ENV=yes ELFRUN_TEST_HOOKS=1 timeout 40 script -qec "elfrun-linux smoke" /dev/null`，循环 20 次左右。
+  - smoke 在宿主内核上原生运行（`smoke_pie-host`）也失败过一次，是测试自己的偶发问题。
