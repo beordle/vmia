@@ -466,6 +466,31 @@ out:
     return result;
 }
 
+// arch_prctl(2) for the bases of FS and GS, as Linux's do_arch_prctl_64: a base at or above
+// TASK_SIZE_MAX is EPERM, a GET stores 8 bytes or fails with EFAULT, and every other code is
+// EINVAL. Both bases are the guest's own, in the thread state: translated code adds them to fs: and
+// gs: operands (shadow_emit.c, emit_plain), while the host's GS base stays the engine's thread
+// block. Called from a system call, whose class (MMR) holds the address space's lock already.
+int64_t x86_shadow_arch_prctl(X86ThreadState *state, uint64_t code, uint64_t argument) {
+    enum { SET_GS = 0x1001, SET_FS = 0x1002, GET_FS = 0x1003, GET_GS = 0x1004 };
+    const uint64_t task_size_max = (UINT64_C(1) << 47) - 4096;
+    switch (code) {
+    case SET_FS:
+    case SET_GS:
+        if (argument >= task_size_max) return -LINUX_EPERM;
+        if (code == SET_FS) state->fs_base = argument;
+        else state->gs_base = argument;
+        return 0;
+    case GET_FS:
+    case GET_GS: {
+        uint64_t base = code == GET_FS ? state->fs_base : state->gs_base;
+        return guest_copy_out(x86_shadow_host()->memory, argument, &base, sizeof(base)) ? -LINUX_EFAULT : 0;
+    }
+    default:
+        return -LINUX_EINVAL;
+    }
+}
+
 int64_t x86_shadow_compat_syscall(X86ThreadState *state) {
     if (x86_shadow_host()->run_compat && (uint32_t)state->saved_rax == 243)
         return set_thread_area(state, (uint32_t)state->saved_rbx);

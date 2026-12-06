@@ -561,28 +561,16 @@ static int mapped(uint64_t address, size_t size, unsigned permissions) {
     return guest_memory_prefix(&worker.image.memory, (GuestAddress){address}, size, permissions) == size;
 }
 
-static int user_base(uint64_t address) {
-    return address < UINT64_C(0x0000800000000000);
-}
-
 static void set_fs_base(uint64_t base) {
     active->fs_base = base;
     active->shadow.fs_base = base;
 }
 
-static int arch_prctl(uint64_t code, uint64_t argument) {
-    switch (code) {
-    case 0x1002: // ARCH_SET_FS
-        if (!user_base(argument)) return -1;
-        set_fs_base(argument);
-        return 0;
-    case 0x1003: // ARCH_GET_FS
-        if (!mapped(argument, sizeof(active->fs_base), GUEST_WRITE)) return -14;
-        memcpy((void *)(uintptr_t)argument, &active->fs_base, sizeof(active->fs_base));
-        return 0;
-    default:
-        return -22;
-    }
+static int64_t arch_prctl(uint64_t code, uint64_t argument) {
+    active->shadow.fs_base = active->fs_base;
+    int64_t result = x86_shadow_arch_prctl(&active->shadow, code, argument);
+    active->fs_base = active->shadow.fs_base;
+    return result;
 }
 
 static int64_t futex_guest(const uint64_t args[6]) {
