@@ -53,6 +53,8 @@ void kernel_signal_wait_mask_end(KernelTask *task, int64_t result);
 // handler cache instead. A copy is used for fork, exec handoff and snapshot serialization.
 const LinuxSigAction *kernel_signal_action(const KernelProcess *process, int signal);
 void kernel_signal_copy_actions(const KernelProcess *process, LinuxSigAction actions[64]);
+// CLONE_CLEAR_SIGHAND for a child's private table, including a fork handoff.
+void kernel_signal_clear_actions(LinuxSigAction actions[64]);
 void kernel_signal_inherit_actions(KernelProcess *process, const KernelProcess *parent);
 int kernel_signal_share_actions(KernelProcess *parent, KernelProcess *child);
 void kernel_signal_unshare_actions(KernelProcess *process);
@@ -60,8 +62,8 @@ void kernel_signal_unshare_actions(KernelProcess *process);
 // execve: handled signals go back to their default action; ignored ones stay ignored. The
 // thread's alternate stack is gone with the old program.
 void kernel_signal_on_exec(KernelTask *task);
-// fork, in the child: nothing is pending in a new process.
-void kernel_signal_on_fork(KernelTask *task);
+// fork, in the child: nothing is pending in a new process. Clone flags can also clear dispositions.
+void kernel_signal_on_fork(KernelTask *task, uint64_t flags);
 // Tells the host the guest's disposition of every signal (HostProc.route_signal), as after the
 // host's own were lost or changed: at the start, or when a vfork child gave its parent's back.
 void kernel_signal_route_all(KernelProcess *process);

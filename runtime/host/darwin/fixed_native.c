@@ -535,12 +535,15 @@ static _Noreturn void terminate_by_signal(int signal) {
 }
 
 static const uint64_t inline_vfork_resources = KERNEL_CLONE_FS | KERNEL_CLONE_FILES;
+static const uint64_t inline_vfork_options = KERNEL_CLONE_SETTLS | KERNEL_CLONE_CLEAR_SIGHAND;
 static const uint64_t inline_vfork_required = KERNEL_CLONE_VM | KERNEL_CLONE_VFORK | 17;
 
 static int64_t start_inline_vfork(DarwinThread *state, GuestContext *regs, const KernelCloneArgs *request) {
     KernelTask *task = &state->thread.task;
     KernelProcess *parent = task->process;
-    if ((request->flags & ~(KERNEL_CLONE_SETTLS | inline_vfork_resources)) != inline_vfork_required ||
+    int error = kernel_clone_check_namespaces(task, request->flags);
+    if (error) return error;
+    if ((request->flags & ~(inline_vfork_options | inline_vfork_resources)) != inline_vfork_required ||
         !parent->host_user_namespaces || kernel_vfork_active(parent))
         return -LINUX_EINVAL;
     if (request->stack && (request->stack < 16 || (request->stack & 15) ||
@@ -550,8 +553,9 @@ static int64_t start_inline_vfork(DarwinThread *state, GuestContext *regs, const
     DarwinInlineVfork *state_save = calloc(1, sizeof(*state_save));
     if (!state_save) return -LINUX_ENOMEM;
     KernelProcessTable *table = kernel_cred_table(parent);
-    int32_t pid = kernel_ptable_add_process(table, 0, task->tid, 17, 0, 0, NULL);
-    int error = pid < 0 ? pid : kernel_ptable_set_cred(table, pid, kernel_task_cred(task));
+    unsigned options = request->flags & KERNEL_CLONE_CLEAR_SIGHAND ? KERNEL_CHILD_CLEAR_SIGHAND : 0;
+    int32_t pid = kernel_ptable_add_child(table, 0, task->tid, (int)(request->flags & KERNEL_CSIGNAL), 0, options);
+    error = pid < 0 ? pid : kernel_ptable_set_cred(table, pid, kernel_task_cred(task));
     state_save->tls = state->arch.tls;
     state_save->clear_tid = state->clear_tid;
     state_save->robust_list = state->robust_list_head;
@@ -610,6 +614,8 @@ void fixed_native_fork_child(int host_writes) {
     state->clear_tid = state->robust_list_head = 0;
     stack_t alt = {.ss_sp = state->signal_stack, .ss_size = FN_SIGNAL_STACK_SIZE};
     sigaltstack(&alt, NULL);
+    // The instance service takes the process lock rebuilt above.
+    darwin_guest_after_fork_ready();
 }
 
 uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t next_pc) {
@@ -746,7 +752,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         uint64_t flags = request.flags;
         if (kind == KERNEL_TASK_PROCESS &&
             ((flags & inline_vfork_resources) ||
-             (task->process->host_user_namespaces && (flags & ~KERNEL_CLONE_SETTLS) == inline_vfork_required))) {
+             (task->process->host_user_namespaces && (flags & ~inline_vfork_options) == inline_vfork_required))) {
             result.value = start_inline_vfork(state, &regs, &request);
             break;
         }
