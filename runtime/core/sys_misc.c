@@ -119,6 +119,11 @@ int64_t prctl_task(KernelTask *task, const uint64_t args[6]) {
     if (credentials != -LINUX_ENOSYS) return credentials;
     KernelProcessTable *table = kernel_process_table(task->process);
     // Whether the process dumps core (KernelPidRecord.dumpable): the guest sets 0 or 1 only.
+    const HostProc *host = task->process->host ? task->process->host->proc : NULL;
+    if (!table && host && host->dumpable && (option == PR_GET_DUMPABLE || option == PR_SET_DUMPABLE)) {
+        if (option == PR_SET_DUMPABLE && args[1] > 1) return -LINUX_EINVAL;
+        return host->dumpable(task, option == PR_GET_DUMPABLE ? -1 : (int)args[1]);
+    }
     if (option == PR_GET_DUMPABLE && table) return kernel_ptable_dumpable(table, task->process->pid, -1);
     if (option == PR_SET_DUMPABLE && table) {
         if (args[1] > 1) return -LINUX_EINVAL;

@@ -464,6 +464,18 @@
       "process.perf-trace": {
         "result": "PASS",
         "time": 1796537777.512305
+      },
+      "process.ptrace-tasks": {
+        "result": "PASS",
+        "time": 1796489955.0
+      },
+      "process.ptrace-syscalls": {
+        "result": "PASS",
+        "time": 1796528151.753124
+      },
+      "process.strace-follow": {
+        "result": "PASS",
+        "time": 1796528151.753124
       }
     },
     "last_pass": {
@@ -1750,6 +1762,18 @@
       "process.perf-trace": {
         "result": "PASS",
         "time": 1796537866.669172
+      },
+      "process.ptrace-tasks": {
+        "result": "PASS",
+        "time": 1796537016.995474
+      },
+      "process.ptrace-syscalls": {
+        "result": "PASS",
+        "time": 1796537016.995474
+      },
+      "process.strace-follow": {
+        "result": "PASS",
+        "time": 1796537016.995474
       }
     },
     "last_pass": {

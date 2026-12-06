@@ -350,7 +350,7 @@ static int file_fork_prepare(void *object, int32_t child, int undo) {
 static void file_description_created(void *object, GuestFileDescription *wrapper) {
     FifoFile *file = object;
     file->wrapper = wrapper;
-    if (file->instance->description_files) file->instance->description_files[file->id.index] = wrapper;
+    if (file->instance->description_files) guest_description_publish(file->instance->description_files, file->id.index, wrapper);
 }
 
 static int file_lock_description(void *object, KernelObjectId *id) {
@@ -362,8 +362,7 @@ static int file_lock_description(void *object, KernelObjectId *id) {
 static void file_close(void *object) {
     FifoFile *file = object;
     Instance *instance = file->instance;
-    GuestFileDescription **wrappers = instance->description_files;
-    if (wrappers && wrappers[file->id.index] == file->wrapper) wrappers[file->id.index] = NULL;
+    if (instance->description_files) guest_description_forget(instance->description_files, file->id.index, file->wrapper);
     kernel_wake_unwatch(instance->wake, &file->watch);
     kernel_object_put(instance->objects, file->id);
     kernel_shared_fifo_reap(instance);
@@ -448,7 +447,8 @@ static int file_snapshot(void *object, SnapshotWriter *out) {
 static int reopen_pipe(void *object, uint64_t flags, GuestFdResource *out);
 
 static const KernelFileOps fifo_ops = {
-    .scope = KSCOPE_INSTANCE, .description_created = file_description_created,
+    // Under the instance's FIFO lock: threads of a process use one end at once.
+    .scope = KSCOPE_INSTANCE, .concurrent = 1, .description_created = file_description_created,
     .fork_prepare = file_fork_prepare, .read = file_read, .write = file_write,
     .ioctl = file_ioctl, .poll_mask = file_poll, .wait_queue = file_wait_queue, .set_flags = file_set_flags,
     .get_flags = file_get_flags, .stat = file_stat, .statfs = file_statfs, .chmod = file_chmod,

@@ -8,7 +8,6 @@
 #include "core/fd/fasync.h"
 #include "core/instance/process_table.h"
 #include "core/net/socket.h"
-#include "core/task/signalfd.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
 #include "core/task/sys_task.h"
@@ -386,6 +385,13 @@ static int has_urgent_data(const GuestFdResource *resource, void *context) {
     return poll(&urgent, 1, 0) == 1 && (urgent.revents & POLLPRI);
 }
 
+// sigwaitinfo, as the kernel reports it: the C library's (glibc's) reports a tgkill's SI_TKILL as
+// SI_USER, which would make the mailbox's doorbell (notify_parent) read as a kill(2) of SIGCHLD from
+// this very process, a signal for the guest.
+static int take_watched_signal(const sigset_t *wanted, siginfo_t *info) {
+    return (int)syscall(SYS_rt_sigtimedwait, wanted, info, NULL, sizeof(uint64_t));
+}
+
 static void *async_main(void *argument) {
     (void)argument;
     sigset_t wanted;
@@ -399,8 +405,11 @@ static void *async_main(void *argument) {
     sem_post(&async_watch.started);
     for (;;) {
         siginfo_t info;
-        int signal = sigwaitinfo(&wanted, &info);
+        int signal = take_watched_signal(&wanted, &info);
         if (signal < 0) continue;
+        // The doorbell of the child-signal mailbox (a tgkill to this thread), or the host's own
+        // SIGCHLD for a host child: neither is the guest's. The signal, if any, is in the table,
+        // which core hands over once (kernel_signal_receive_children).
         if (signal == SIGCHLD && (info.si_code == SI_TKILL || info.si_code > 0)) {
             kernel_lock_acquire(&async_task, KSYS_LOCK_SIGNAL);
             host->receive_child_signals();
@@ -466,26 +475,6 @@ int linux_signals_watch_children(KernelProcess *process) {
     if (kernel_ptable_child_receiver(host->processes, process->pid, self, receiver))
         syscall(SYS_tgkill, self, receiver, SIGCHLD);
     return 0;
-}
-
-void linux_signals_receive_child(KernelProcess *process, KernelTask *fallback) {
-    LinuxSignalfdSiginfo info;
-    if (!kernel_ptable_take_child_signal(host->processes, process->pid, &info)) return;
-    uint64_t disposition = kernel_signal_action(process, SIGCHLD)->handler;
-    if (disposition == KERNEL_SIG_IGN) return;
-    uint64_t bit = UINT64_C(1) << (SIGCHLD - 1);
-    KernelTask *receiver = fallback;
-    for (KernelTask *task = process->tasks; task; task = task->next_task) {
-        if (task->exiting) continue;
-        if (!receiver) receiver = task;
-        int blocked = (task->signal_mask & bit) != 0;
-        if (blocked == (disposition == KERNEL_SIG_DFL)) {
-            receiver = task;
-            break;
-        }
-    }
-    kernel_signal_post(process, receiver, HOST_SIGNAL_PROCESS, &info);
-    kernel_signalfd_wake(process);
 }
 
 // HostAsync.watch: the watch thread owns the host file, and gets its changes while `async`.

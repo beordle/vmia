@@ -1331,9 +1331,8 @@ static int check_attr(const LinuxPerfAttr *attr) {
 }
 
 // Whether `task` may count thread `tid` (as Linux's perf_check_permission: ptrace's read access
-// with real credentials, PTRACE_MODE_READ_REALCREDS): its own process; CAP_SYS_PTRACE; or a dumpable
-// process of the same user namespace, uids, gids and no capability the caller lacks. 0, -ESRCH or
-// -EACCES; *pid is the thread's process.
+// with real credentials, kernel_ptrace_may_attach): its own process, or a thread it may trace.
+// 0, -ESRCH or -EACCES; *pid is the thread's process.
 static int check_target(KernelPerf *perf, KernelTask *task, int32_t tid, int32_t *pid) {
     KernelPerfTarget target;
     if (perf->processes) {
@@ -1344,21 +1343,15 @@ static int check_target(KernelPerf *perf, KernelTask *task, int32_t tid, int32_t
         } else {
             process = thread;
         }
-        target = (KernelPerfTarget){.pid = process.id, .parent = process.parent, .dumpable = process.dumpable != 0,
-                                    .cred = thread.cred};
+        target = (KernelPerfTarget){.pid = process.id, .dumpable = process.dumpable != 0,
+                                    .cred = kernel_ptrace_credentials(&thread.cred)};
     } else {
         int error = perf->host && perf->host->target ? perf->host->target(perf->context, tid, &target) : -LINUX_ESRCH;
         if (error) return error;
     }
     *pid = target.pid;
     if (target.pid == task->process->pid) return 0;
-    const KernelCredentials *cred = kernel_task_cred(task);
-    if (kernel_cred_effective_cap(cred, KERNEL_CAP_SYS_PTRACE)) return 0;
-    const KernelCredentials *other = &target.cred;
-    int same = cred->user_namespace == other->user_namespace && other->uid == cred->uid &&
-               other->euid == cred->uid && other->suid == cred->uid && other->gid == cred->gid &&
-               other->egid == cred->gid && other->sgid == cred->gid && !(other->cap_permitted & ~cred->cap_permitted);
-    return same && target.dumpable ? 0 : -LINUX_EACCES;
+    return kernel_ptrace_may_attach(kernel_task_cred(task), &target.cred, target.dumpable) ? -LINUX_EACCES : 0;
 }
 
 // The attributes the guest passed: at least PERF_ATTR_SIZE_VER0, and zeroes past what this

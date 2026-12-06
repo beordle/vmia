@@ -382,8 +382,10 @@ static int pipe_describe(void *obj, char *out, size_t cap) {
     return kernel_file_inode_name(pipe_stat, obj, out, cap);
 }
 
+// The ring is under its own lock (PipeRing.lock): threads of a process use one end at once.
 static const KernelFileOps pipe_ops = {
     .scope = KSCOPE_PROCESS,
+    .concurrent = 1,
     .read = pipe_read,
     .write = pipe_write,
     .ioctl = pipe_ioctl,

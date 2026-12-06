@@ -1,9 +1,9 @@
 // The AArch64 engine itself (engine/shadow/aarch64.c with engine/shadow/watch.c), end to end on an
 // aarch64 CPU (run.sh runs it under qemu-aarch64): guest code that patches other guest code, with
-// and without saying so (IC IVAU, completed by a DSB), on a host this file provides: guest memory
-// at the same addresses on the host, a second, always writable view of it for replayed stores, and
-// the write fault handler a worker has. Checked, each patched function's value as the guest calls
-// it after the patch:
+// and without saying so (IC IVAU, completed by a DSB), on the host engine_host.h provides: guest
+// memory at the same addresses on the host, a second, always writable view of it for replayed
+// stores, and the write fault handler a worker has. Checked, each patched function's value as the
+// guest calls it after the patch:
 //
 // - trust: a page whose every write the guest names is trusted after SHADOW_WATCH_TRUST of them;
 //   its later patches take no fault and its code goes by the guest's word alone;
@@ -15,20 +15,9 @@
 //
 // Prints what each phase cost the host: write faults, protection changes, translations.
 
-#include "engine/shadow/aarch64.h"
+#define ENGINE_TEST_NAME "engine_sync"
+#include "engine_host.h"
 #include "engine/shadow/watch.h"
-#include "check.h"
-
-#include <pthread.h>
-#include <setjmp.h>
-#include <signal.h>
-#include <stdatomic.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/mman.h>
-#include <time.h>
-#include <ucontext.h>
-#include <unistd.h>
 
 enum { PAGE = FN_PAGE_SIZE, CODE_PAGES = 4, CODE_BYTES = CODE_PAGES * PAGE, ROUNDS = 64 };
 
@@ -64,160 +53,19 @@ static const uint32_t caller[] = {
 
 static const uint32_t say_keeps[] = {0xeb01003fu, 0xd50b7522u, 0xd50b7531u, 0x54000041u, 0xd4000001u, 0xd4200000u};
 
-static uint32_t movz_w0(unsigned value) { return 0x52800000u | (value & 0xffffu) << 5; }
-static const uint32_t RET = 0xd65f03c0u;
-
-static unsigned char *code;  // the guest's view (guest address == host address)
-static unsigned char *alias; // always writable
-static GuestRegion region;
-static GuestMemory memory = {.regions = &region, .region_count = 1, .page_size = PAGE};
-static const uintptr_t no_bias = 0;
-static pthread_mutex_t engine_lock = PTHREAD_MUTEX_INITIALIZER;
-
-static void *allocate_code(size_t size) {
-    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    return p == MAP_FAILED ? NULL : p;
-}
-static void release_code(void *address, size_t size) { munmap(address, size); }
-static void write_code(void *destination, const void *source, size_t size) {
-    memcpy(destination, source, size);
-    __builtin___clear_cache((char *)destination, (char *)destination + size);
-}
-static void patch_code(uint32_t *site, uint32_t instruction) {
-    __atomic_store_n(site, instruction, __ATOMIC_RELEASE);
-    __builtin___clear_cache((char *)site, (char *)(site + 1));
-}
-static int protect(uint64_t address, size_t size, int writable) {
-    return mprotect((void *)(uintptr_t)address, size, PROT_READ | PROT_EXEC | (writable ? PROT_WRITE : 0));
-}
-static int write_guest(uint64_t address, const void *bytes, size_t size) {
-    unsigned char *to = alias + (address - (uintptr_t)code);
-    switch (size) {
-    case 4: __atomic_store_n((uint32_t *)to, *(const uint32_t *)bytes, __ATOMIC_RELAXED); break;
-    case 8: __atomic_store_n((uint64_t *)to, *(const uint64_t *)bytes, __ATOMIC_RELAXED); break;
-    default: memcpy(to, bytes, size);
-    }
-    return 0;
-}
-static void lock(void) { pthread_mutex_lock(&engine_lock); }
-static void unlock(void) { pthread_mutex_unlock(&engine_lock); }
-static KernelTask *task_of(AArch64ThreadState *state) {
-    (void)state;
-    return NULL;
-}
-static __attribute__((noreturn)) void fatal(uint64_t pc, uint64_t address, int signal, const char *reason) {
-    fprintf(stderr, "engine_sync: guest died at %#llx (%#llx), signal %d: %s\n", (unsigned long long)pc,
-            (unsigned long long)address, signal, reason);
-    _exit(1);
-}
-
-static const AArch64ShadowHost host = {
-    .memory = &memory, .fixed_bias = &no_bias, .watch = 1,
-    .allocate_code = allocate_code, .release_code = release_code, .write_code = write_code,
-    .patch_code = patch_code, .protect = protect, .write_guest = write_guest,
-    .lock = lock, .unlock = unlock, .task = task_of, .fatal = fatal,
-};
-
-// What the engine calls of a worker, and of core/, that these guests never reach.
-static __attribute__((noreturn)) void unexpected(const char *what) {
-    fprintf(stderr, "engine_sync: unexpected %s\n", what);
-    _exit(2);
-}
-void kernel_lock_acquire(struct KernelTask *task, KernelLockClass cls) { (void)task, (void)cls, unexpected("lock"); }
-void kernel_lock_release(struct KernelTask *task) { (void)task, unexpected("unlock"); }
-void kernel_signal_deliver(KernelTask *task) { (void)task, unexpected("signal"); }
-void kernel_signal_fault(KernelTask *task, int signal, int32_t code_, uint64_t address) {
-    (void)task, (void)signal, (void)code_, (void)address, unexpected("fault signal");
-}
-void kernel_signal_park(KernelTask *task, GuestContext *regs) { (void)task, (void)regs, unexpected("park"); }
-size_t exec_copy_out(const GuestMemory *m, const GuestRegion *r, GuestAddress dst, const void *src, size_t size) {
-    (void)m, (void)r, (void)dst, (void)src, (void)size;
-    unexpected("copy out");
-    return 0;
-}
-int64_t kernel_clock_monotonic_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
-}
-
-// A thread of guest code: its state, and where its system call (the end of each run) returns to.
-typedef struct {
-    AArch64ThreadState state;
-    _Alignas(16) unsigned char dispatch_stack[1 << 16];
-    _Alignas(16) unsigned char guest_stack[1 << 16]; // the fault handler's frame goes there
-    jmp_buf back;
-} GuestThread;
-
-static _Thread_local GuestThread *current;
-
-uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *state, uint64_t next_pc) {
-    (void)next_pc;
-    lock();
-    aarch64_shadow_leave_locked(state);
-    unlock();
-    longjmp(current->back, 1);
-}
-
-// Runs guest code at `entry` with x1..x5 as given; returns its x0.
-static uint64_t run(GuestThread *thread, uint64_t entry, uint64_t x1, uint64_t x2, uint64_t x3, uint64_t x5) {
-    current = thread;
-    AArch64ThreadState *state = &thread->state;
-    state->saved_x[1] = x1, state->saved_x[2] = x2, state->saved_x[3] = x3, state->saved_x[5] = x5;
-    state->dispatch_sp = thread->dispatch_stack + sizeof(thread->dispatch_stack);
-    state->saved_sp = (uintptr_t)(thread->guest_stack + sizeof(thread->guest_stack));
-    state->table_base = aarch64_shadow_table();
-    if (!setjmp(thread->back)) {
-        lock();
-        uintptr_t shadow = aarch64_shadow_enter_locked(state, entry);
-        unlock();
-        if (!shadow) unexpected("entry");
-        aarch64_shadow_enter_asm(state, shadow);
-    }
-    return state->saved_x[0];
-}
-
-// A write to a watched page, as a worker takes it.
-static void on_fault(int signal, siginfo_t *info, void *context) {
-    ucontext_t *uc = context;
-    uint64_t address = (uintptr_t)info->si_addr;
-    if (address - (uintptr_t)code >= CODE_BYTES) {
-        fprintf(stderr, "engine_sync: fault at %#llx\n", (unsigned long long)address);
-        _exit(3);
-    }
-    AArch64WriteFault fault = {.insn = *(const uint32_t *)(uintptr_t)uc->uc_mcontext.pc, .host_address = address};
-    for (int i = 0; i < 31; ++i) fault.regs.x[i] = uc->uc_mcontext.regs[i];
-    fault.regs.sp = uc->uc_mcontext.sp;
-    lock();
-    int result = aarch64_shadow_write_fault(address, &fault);
-    unlock();
-    if (result == AARCH64_WRITE_REPLAYED) {
-        uc->uc_mcontext.pc += 4;
-        if (fault.writeback >= 0) uc->uc_mcontext.regs[fault.writeback] = fault.writeback_value;
-    } else if (result != AARCH64_WRITE_RETRY) {
-        fprintf(stderr, "engine_sync: the guest's own fault at %#llx\n", (unsigned long long)address);
-        _exit(3);
-    }
-    (void)signal;
-}
-
 // The engine's counts, from its statistics line.
 typedef struct {
     uint64_t faults, protections, pages, trusts, distrusts, syncs;
 } Counts;
-
-static uint64_t field(const char *line, const char *name) {
-    const char *at = strstr(line, name);
-    return at ? strtoull(at + strlen(name), NULL, 10) : 0;
-}
 
 static Counts counts(void) {
     char line[1024];
     lock();
     aarch64_shadow_format_stats(line, sizeof(line));
     unlock();
-    return (Counts){field(line, " rwx_write_faults="), field(line, " watch_protections="), field(line, "pages="),
-                    field(line, " watch_trusts="), field(line, " watch_distrusts="), field(line, " watch_syncs=")};
+    return (Counts){engine_stat(line, " rwx_write_faults="), engine_stat(line, " watch_protections="),
+                    engine_stat(line, "pages="), engine_stat(line, " watch_trusts="),
+                    engine_stat(line, " watch_distrusts="), engine_stat(line, " watch_syncs=")};
 }
 
 static void report(const char *phase, Counts before, unsigned patches) {
@@ -255,11 +103,8 @@ static void race(uint64_t function, unsigned first, unsigned last, uint64_t patc
 }
 
 int main(void) {
-    int fd = memfd_create("engine_sync", 0);
-    if (fd < 0 || ftruncate(fd, CODE_BYTES)) unexpected("memfd");
-    code = mmap(NULL, CODE_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_SHARED, fd, 0);
-    alias = mmap(NULL, CODE_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (code == MAP_FAILED || alias == MAP_FAILED) unexpected("mapping");
+    engine_host_map(CODE_BYTES);
+    static GuestRegion region;
     region = (GuestRegion){{(uintptr_t)code}, CODE_BYTES, GUEST_READ | GUEST_WRITE | GUEST_EXEC, {0, 0}, 0};
     memcpy(code + PATCH_SAY, patch_say, sizeof(patch_say));
     memcpy(code + PATCH_SILENT, patch_silent, sizeof(patch_silent));
@@ -270,11 +115,7 @@ int main(void) {
     memcpy(code + F_OFFSET, function, sizeof(function));
     memcpy(code + H_OFFSET, function, sizeof(function));
     memcpy(code + F_OTHER_LINE, function, sizeof(function));
-    __builtin___clear_cache((char *)code, (char *)code + CODE_BYTES);
-
-    struct sigaction action = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_NODEFER};
-    sigaction(SIGSEGV, &action, NULL);
-    aarch64_shadow_init(&host);
+    engine_host_start(&region, 1);
     uint64_t f = (uintptr_t)code + F_OFFSET, h = (uintptr_t)code + H_OFFSET;
 
     // An IC IVAU keeps the flags and the registers its code borrows; what it names goes at the

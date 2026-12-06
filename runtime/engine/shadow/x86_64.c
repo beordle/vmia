@@ -3,6 +3,8 @@
 // instructions are in x86_64_system.c.
 
 #include "x86_64_internal.h"
+#include "code_space.h"
+#include "translation.h"
 #include "watch.h"
 #include "../../abi/guest_abi.h"
 #include "../../arch/x86_64/store_decode.h"
@@ -17,24 +19,13 @@
 enum {
     X86_BLOCK_BUCKETS = 1u << 16,    // 65536 hash buckets for exact block lookup
     X86_CODE_PAGE_BUCKETS = 1u << 12, // 4096 hash buckets for the pages of code that may change
-    // A thread's code space (X86CodeSpace): the bytes of code and of cells it takes from a bank at a
-    // time, and the bytes of cells a translation needs at least (of code: X86_MIN_CODE_BYTES).
+    // A thread's code space (X86CodeSpace, engine/shadow/code_space.h): the bytes of code and of
+    // cells it takes from a bank at a time, and the bytes of cells a translation needs at least (of
+    // code: X86_MIN_CODE_BYTES).
     X86_SPACE_CODE = 64 * 1024,
     X86_SPACE_CELLS = 8 * 1024,
     X86_SPACE_MIN_CELLS = 8 * X86_MAX_BLOCK_CELLS,
-    // Code spaces given back where they cannot rejoin their bank's free space (spare_space_locked).
-    X86_SPARE_SPACES = 32,
-    // Pauses a thread spins for another's translation of the same block before it sleeps.
-    X86_TRANSLATION_SPINS = 256,
 };
-
-// A translation under way with the engine's lock let go (translate_locked): of the guest code at
-// [rip, end). `stale`: something dropped code there meanwhile, so what it read may be old.
-typedef struct Translation {
-    uint64_t rip, end;
-    int stale;
-    struct Translation *next;
-} Translation;
 
 // A block the engine keeps. The fields lookups read without the lock (find_block_unlocked) never
 // change once its bucket lists it.
@@ -44,6 +35,10 @@ typedef struct X86Block {
     uintptr_t shadow_pc; // the entry; the block's code starts X86_BLOCK_HEADER_BYTES before it
     size_t code_bytes;   // its header included
     int immutable;
+    // Code of a checked page (engine/shadow/watch.h): it checks its bytes each time it is entered,
+    // reading them from check_offset to check_end of its code (X86TranslateResult).
+    int checked;
+    uint16_t check_offset, check_end;
     // A block that is only run this once, by the thread it was translated for: its page could
     // not be watched (translate), so the engine neither keeps nor links it.
     int transient;
@@ -93,19 +88,13 @@ static struct {
     uintptr_t *table_entries;
 
     unsigned char *banks[X86_MAX_BANKS];
-    // Bytes from the bank's start that code takes, and bytes of cells at its end, both handed out
-    // (to threads' code spaces, X86ThreadState.space, which fill them) or used.
-    size_t bank_used[X86_MAX_BANKS];
-    size_t bank_cells[X86_MAX_BANKS];
-    // Of that, what blocks fill, and the bank's header (shadow_bytes_used).
+    uint64_t shared_cells; // what every bank's X86_BANK_SHARED_CELLS holds (count_threads_locked)
+    // The banks' code spaces (engine/shadow/code_space.h), by the same index as `banks`: what of
+    // each bank is handed out to threads' code spaces (X86ThreadState.space, which fill them) or
+    // used, code from its start and cells before its end, and its serial.
+    ShadowCodeSpaces spaces;
+    // What blocks fill of each bank, and its header (shadow_bytes_used).
     size_t bank_filled[X86_MAX_BANKS];
-    // Changes whenever the bank's space is taken back (retired, reused, released), so that a code
-    // space in it is no longer good (X86CodeSpace.serial); never 0.
-    uint64_t bank_serial[X86_MAX_BANKS];
-    uint64_t serial;
-    // Code spaces given back that are not at their bank's free space (spare_space_locked).
-    X86CodeSpace spare[X86_SPARE_SPACES];
-    size_t spare_count;
     // How much of each bank is committed: bytes from its start, and bytes before its end.
     size_t bank_committed_low[X86_MAX_BANKS];
     size_t bank_committed_high[X86_MAX_BANKS];
@@ -138,12 +127,10 @@ static struct {
     // Records of forgotten blocks, kept for as long as their code (forget_block): freed when their
     // bank is reused (reuse_retired_locked).
     X86Block *forgotten;
-    // Translations under way with the engine's lock let go (translate_locked), what a thread that
-    // waits for one sleeps on, and how many do (a wake is a system call).
-    struct Translation *translating;
+    // Translations under way with the engine's lock let go (translate_locked; engine/shadow/
+    // translation.h), and what a thread that waits for one sleeps on.
+    ShadowTranslations translations;
     KernelCond translated;
-    uint32_t translation_waiters;
-    uint64_t translations_finished; // read without the lock by a thread that waits (spinning)
     DirectPatch *patches;
     CodePage *code_pages[X86_CODE_PAGE_BUCKETS];
     // The write watches on code that may change (engine/shadow/watch.h): which pages are read-only
@@ -214,6 +201,22 @@ static void write_header(unsigned char *bank) {
     memcpy(bank + X86_BANK_TABLE_SLOT, &table, sizeof(table));
     const uint64_t empty = X86_TABLE_EMPTY_KEY;
     memcpy(bank + X86_BANK_EMPTY_HEADER, &empty, sizeof(empty));
+    const uint64_t shared = engine.shared_cells;
+    memcpy(bank + X86_BANK_SHARED_CELLS, &shared, sizeof(shared));
+}
+
+// Whether more than one thread is listed (runs the process's code) is what each bank's
+// X86_BANK_SHARED_CELLS says (shadow_emit.c, emit_indirect_jump): its lookups' table hits then
+// fill only empty cells. One 8-byte store each, which code reads whole, old or new; either is
+// right for any thread, the difference is only what a table hit costs.
+static void count_threads_locked(void) {
+    uint64_t shared = engine.threads && engine.threads->next_thread;
+    if (shared == engine.shared_cells) return;
+    engine.shared_cells = shared;
+    for (size_t i = 0; i < engine.bank_count; ++i)
+        if (engine.banks[i])
+            __atomic_store_n((uint64_t *)(void *)writable(engine.banks[i] + X86_BANK_SHARED_CELLS, 8), shared,
+                             __ATOMIC_RELAXED);
 }
 
 // Points the cells at [from, to) from the bank's start to its empty header, which no key matches.
@@ -251,10 +254,10 @@ static int bank_commit(size_t index, size_t code, size_t cells) {
     return error ? -1 : 0;
 }
 
-// Whether bank `index` has room for `code` more bytes of code and `cells` more bytes of cells.
-static int bank_fits(size_t index, size_t code, size_t cells) {
-    return engine.bank_used[index] + code + X86_BANK_CELL_GAP + engine.bank_cells[index] + cells <= X86_BANK_BYTES &&
-           engine.bank_used[index] + code <= engine.bank_code_limit;
+// ShadowCodeSpaceConfig.commit.
+static int commit_space(void *unused, size_t index, size_t code, size_t cells) {
+    (void)unused;
+    return bank_commit(index, code, cells);
 }
 
 static uintptr_t stub(const unsigned char *bank, size_t which) { return (uintptr_t)bank + which * X86_STUB_BYTES; }
@@ -283,15 +286,17 @@ static long adopt_bank(void *mem, uintptr_t home) {
     }
     engine.banks[index] = mem;
     engine.bank_committed_low[index] = engine.bank_committed_high[index] = 0;
-    engine.bank_used[index] = engine.bank_cells[index] = 0;
-    if (bank_commit(index, X86_BANK_HEADER_BYTES, 0)) {
+    // Banks are only ever added, and all removed at once (reset_all_locked): a bank's index in the
+    // code spaces is its index here.
+    if (bank_commit(index, X86_BANK_HEADER_BYTES, 0) ||
+        shadow_code_bank_add(&engine.spaces, (uintptr_t)mem, X86_BANK_BYTES, X86_BANK_HEADER_BYTES, NULL) !=
+            (long)index) {
         engine.host.release_code(mem, X86_BANK_BYTES);
         return -1;
     }
     write_header(mem);
     if (engine.host.name_code) engine.host.name_code((uintptr_t)mem, X86_BANK_HEADER_BYTES, "shadow.bank.0");
-    engine.bank_used[index] = engine.bank_filled[index] = X86_BANK_HEADER_BYTES;
-    engine.bank_serial[index] = ++engine.serial;
+    engine.bank_filled[index] = X86_BANK_HEADER_BYTES;
     engine.bank_retired_epoch[index] = 0;
     engine.bank_home[index] = home;
     engine.stats.bank_bytes_reserved += X86_BANK_BYTES;
@@ -310,7 +315,9 @@ static long open_bank(uintptr_t hint_addr) {
 }
 
 // Whether bank `index` has room for a new code space (X86CodeSpace).
-static int bank_has_space(size_t index) { return bank_fits(index, X86_MIN_CODE_BYTES, X86_SPACE_CELLS); }
+static int bank_has_space(size_t index) {
+    return shadow_code_bank_fits(&engine.spaces, index, X86_MIN_CODE_BYTES, X86_SPACE_CELLS);
+}
 
 // The newest of the banks whose home is nearest guest_rip, -1 when there is none. Banks being
 // emptied for reuse take nothing.
@@ -435,10 +442,12 @@ static ShadowWatchOps watch_ops = {
     .protect = watch_protect,
     .drop_code = drop_code_locked,
     .now_ns = watch_now,
+    .check = 1, // X86TranslateRequest.check_source
 };
 
-// Watches a page for writes: 1 when it is watched now and was not, 0 when it was already, -1 when
-// it cannot be (no memory for the record, or the host could not make the page read-only).
+// Watches a page for writes: 1 when it is watched now and was not, 0 when it was already,
+// SHADOW_WATCH_CHECK when it is checked instead (its code checks its bytes), -1 when it cannot be
+// (no memory for the record, or the host could not make the page read-only).
 static int watch_page_locked(uint64_t page) { return shadow_watch_arm(&engine.watch, page); }
 
 // The engine stops watching `page` (a block's next page watched for nothing, in translate) and
@@ -554,6 +563,19 @@ GuestVdsoCounter x86_shadow_vdso_counter(const X86InsnPolicy *policy, uint64_t (
     }
 }
 
+// The engine's lock, as a thread that waits for another's translation lets go of it
+// (engine/shadow/translation.h): the memory's lock stays held (translate_locked).
+static void lock_engine(void *unused) { (void)unused, kernel_mutex_lock(&engine.lock); }
+static void unlock_engine(void *unused) { (void)unused, kernel_mutex_unlock(&engine.lock); }
+static void wait_engine(void *unused) { (void)unused, kernel_cond_wait(&engine.translated, &engine.lock); }
+static void wake_engine(void *unused) { (void)unused, kernel_cond_broadcast(&engine.translated); }
+static const ShadowLockOps lock_ops = {
+    .lock = lock_engine,
+    .unlock = unlock_engine,
+    .wait = wait_engine,
+    .wake = wake_engine,
+};
+
 int x86_shadow_init(const X86ShadowHost *host) {
     enum { XSAVEOPT = 1 }; // CPUID leaf 0xd, subleaf 1, EAX bit 0
     X86ShadowHost with = *host;
@@ -581,6 +603,16 @@ int x86_shadow_init(const X86ShadowHost *host) {
             engine.bank_code_limit = bytes;
     }
     engine.host = with;
+    ShadowCodeSpaceConfig spaces = {
+        .commit = commit_space,
+        .space_code = X86_SPACE_CODE,
+        .space_cells = X86_SPACE_CELLS,
+        .gap = X86_BANK_CELL_GAP,
+        .code_limit = engine.bank_code_limit,
+        .align = 16, // blocks start 16-byte aligned
+    };
+    shadow_code_spaces_init(&engine.spaces, &spaces, NULL);
+    shadow_translations_init(&engine.translations, &lock_ops, NULL);
     engine.trace_faults = getenv("ELFRUN_SHADOW_FAULTS") != NULL;
     if (allocate_tables()) return -1;
     if (engine.host.write_guest) watch_ops.write_through = watch_write_through;
@@ -665,14 +697,13 @@ static void unlist_locked(X86ThreadState *state) {
         }
     state->next_thread = NULL;
     state->listed = 0;
+    count_threads_locked();
 }
-
-static void give_back_locked(X86CodeSpace *s);
 
 void x86_shadow_thread_exit(X86ThreadState *state) {
     if (!state->listed && !state->space.serial) return;
     kernel_mutex_lock(&engine.lock);
-    give_back_locked(&state->space);
+    shadow_code_space_give_back(&engine.spaces, &state->space, X86_MIN_CODE_BYTES, X86_SPACE_MIN_CELLS);
     if (state->listed) unlist_locked(state);
     kernel_mutex_unlock(&engine.lock);
 }
@@ -688,6 +719,7 @@ void x86_shadow_thread_alone(X86ThreadState *state) {
         state->next_thread = NULL;
         engine.threads = state;
     }
+    count_threads_locked();
     // The fork came while another thread emptied banks for reuse (recycle_locked waits with the
     // lock let go): that thread is not in the child, where no other thread runs code any more.
     if (engine.recycling) {
@@ -696,8 +728,7 @@ void x86_shadow_thread_alone(X86ThreadState *state) {
         reuse_retired_locked();
     }
     // So did translations under way in other threads, whose records were on their stacks.
-    engine.translating = NULL;
-    engine.translation_waiters = 0;
+    shadow_translations_forked(&engine.translations);
     kernel_cond_init(&engine.translated);
 }
 
@@ -707,6 +738,7 @@ static void leave_locked(X86ThreadState *state) {
         state->next_thread = engine.threads;
         engine.threads = state;
         state->listed = 1;
+        count_threads_locked();
     }
     __atomic_store_n(&state->epoch, engine.epoch, __ATOMIC_RELAXED);
     __atomic_store_n(&state->running, 1, __ATOMIC_RELAXED); // read under the lock (wait_for_threads_locked)
@@ -732,7 +764,7 @@ void x86_shadow_unlock(void) {
 
 
 static X86Block *record_block(uint64_t guest_rip, size_t guest_bytes, uintptr_t shadow_pc, size_t code_bytes,
-                              int immutable) {
+                              int immutable, int checked) {
     X86Block *b = new_record(sizeof(*b));
     if (!b) return NULL;
     b->guest_rip = guest_rip;
@@ -740,6 +772,7 @@ static X86Block *record_block(uint64_t guest_rip, size_t guest_bytes, uintptr_t 
     b->shadow_pc = shadow_pc;
     b->code_bytes = code_bytes;
     b->immutable = immutable;
+    b->checked = checked;
     b->transient = 0;
     if (!immutable && list_by_page(b)) {
         free_record(b, sizeof(*b));
@@ -793,19 +826,6 @@ static void free_blocks(X86Block **list) {
     }
 }
 
-// Something drops the code of [start, end): translations under way there read what may be old.
-static void stale_translations_locked(uint64_t start, uint64_t end) {
-    for (Translation *t = engine.translating; t; t = t->next)
-        if (t->rip < end && t->end > start) t->stale = 1;
-}
-
-// Whether a translation under way reads guest memory in [start, end).
-static int translating_locked(uint64_t start, uint64_t end) {
-    for (const Translation *t = engine.translating; t; t = t->next)
-        if (t->rip < end && t->end > start) return 1;
-    return 0;
-}
-
 // ShadowWatchOps.drop_code: the blocks with bytes in [start, start + size) go, found by their pages.
 // They are all of code that may change, which no direct branch is ever linked to (link_block,
 // learn_site): there is nothing to undo.
@@ -813,7 +833,7 @@ static void drop_code_locked(void *unused, uint64_t start, uint64_t size) {
     (void)unused;
     if (!size) return;
     uint64_t end = start + size < start ? UINT64_MAX : start + size;
-    stale_translations_locked(start, end);
+    shadow_translations_stale(&engine.translations, start, end);
     uint64_t first = start & ~(uint64_t)(X86_PAGE_SIZE - 1), last = (end - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1);
     if ((last - first) / X86_PAGE_SIZE >= X86_CODE_PAGE_BUCKETS) {
         // A large range (all of a shared mapping): every block of code that may change, once.
@@ -846,9 +866,10 @@ static void drop_code_locked(void *unused, uint64_t start, uint64_t size) {
 // The request that translates the block at guest_rip, from guest memory, to `shadow_base` in bank
 // `bank_idx`. The same request translates it the same way again (find_instruction), also where
 // the translation had less room (translate_locked sets max_code_bytes and its cells): it ends where
-// that one did.
+// that one did. `checked`: code of a checked page, which checks its source (translate_locked reads
+// it from a copy).
 static X86TranslateRequest block_request(size_t bank_idx, uintptr_t shadow_base, uint64_t guest_rip, size_t avail,
-                                         int immutable) {
+                                         int immutable, int checked) {
     const unsigned char *bank = engine.banks[bank_idx];
     int divert = immutable && !engine.host.refresh_code && engine.host.pause_thread;
     return (X86TranslateRequest){
@@ -862,9 +883,10 @@ static X86TranslateRequest block_request(size_t bank_idx, uintptr_t shadow_base,
         .trap_tramp = stub(bank, X86_STUB_TRAP),
         .learn_tramp = stub(bank, X86_STUB_LEARN),
         .table_slot = (uintptr_t)bank + X86_BANK_TABLE_SLOT,
+        .shared_cells_slot = (uintptr_t)bank + X86_BANK_SHARED_CELLS,
         // Cells in the bank: a translation again for the block's boundaries and exits makes the same
         // code wherever they are.
-        .cell_top = (uintptr_t)bank + X86_BANK_BYTES - engine.bank_cells[bank_idx],
+        .cell_top = (uintptr_t)bank + X86_BANK_BYTES - engine.spaces.banks[bank_idx].cells,
         .insn_actions = engine.host.policy.actions,
         .isa = &engine.host.policy.isa,
         .immutable = immutable && !engine.host.refresh_code,
@@ -872,6 +894,7 @@ static X86TranslateRequest block_request(size_t bank_idx, uintptr_t shadow_base,
         // Code that does not change unlinks instead, where the host can (x86_shadow_divert_threads).
         .divert = divert,
         .poll_safe_points = engine.host.poll_safe_points && !divert,
+        .check_source = checked,
     };
 }
 
@@ -900,132 +923,41 @@ static void name_block(uintptr_t code, uint64_t guest_rip, const X86TranslateRes
 // engine's lock to start and to finish (translate_locked):
 //
 // - Start: the block is not there and no other thread translates it (one that does is waited for,
-//   engine.translated). The thread's code space (below) is one of the bank the block goes to, with
-//   room for a translation; the code's pages are watched, so that a write from now on faults; and
-//   the translation is listed (engine.translating).
+//   shadow_translation_wait_for). The thread's code space is one of the bank the block goes to,
+//   with room for a translation; the code's pages are watched, so that a write from now on faults;
+//   and the translation is listed (engine.translations, keyed by the block's guest RIP).
 // - Translate: decoding and emitting into memory of its own, for the code space's address and
 //   cells. Nothing of the engine's changes.
 // - Finish: the code goes into the code space and the block is kept, unless the translation is
-//   stale (code of its range was dropped meanwhile, stale_translations_locked: what it read may be
-//   old) or its code space was taken back (its bank was retired: the bank's serial changed). Then
-//   it is made again.
+//   stale (code of its range was dropped meanwhile, shadow_translations_stale: what it read may be
+//   old) or its code space was taken back (its bank was retired: shadow_code_space_good). Then it
+//   is made again.
 //
-// Each thread fills a code space of its own (X86ThreadState.space): a part of a bank, X86_SPACE_CODE
-// of code and X86_SPACE_CELLS of cells cut from the bank's free space, and takes another when it has
-// too little room left or the next block belongs in another bank (nearest_bank). What it gives back
-// rejoins the bank's free space when nothing was cut after it, and is otherwise kept for the bank's
-// next code space (engine.spare). A thread that runs alone fills its banks block after block, as
-// one translation at a time did.
+// Both are the parts the shadow engines share (engine/shadow/translation.h, code_space.h). Each
+// thread fills a code space of its own (X86ThreadState.space): X86_SPACE_CODE of code and
+// X86_SPACE_CELLS of cells of a bank, and takes another when it has too little room left or the
+// next block belongs in another bank (nearest_bank, bank_for: which bank is the engine's choice).
 //
 // A thread looks for a block without the lock first (continue_unlocked: the lookup table, then the
 // block buckets, find_block_unlocked); the records of blocks forgotten meanwhile stay until their
 // bank is reused, which waits for it (forget_block).
 
-// Whether the code space is still what it was cut as: its bank was not retired, reused or released
-// since.
-static int space_good(const X86CodeSpace *s) {
-    return s->serial && s->bank < engine.bank_count && engine.bank_serial[s->bank] == s->serial;
-}
-
-static int space_has_room(const X86CodeSpace *s) {
-    return s->code_end - s->code >= X86_MIN_CODE_BYTES && s->cells - s->cells_end >= X86_SPACE_MIN_CELLS;
-}
-
-// The spare code space of bank `index`, -1 when it has none.
-static long spare_of(size_t index) {
-    for (size_t i = 0; i < engine.spare_count; ++i)
-        if (engine.spare[i].bank == index && space_good(&engine.spare[i])) return (long)i;
-    return -1;
-}
-
-// Keeps a code space that cannot rejoin its bank's free space for the bank's next one, in place of
-// one that is no longer good, or of the one with the least room when there are X86_SPARE_SPACES.
-static void spare_space_locked(const X86CodeSpace *s) {
-    size_t at = engine.spare_count;
-    for (size_t i = 0; i < engine.spare_count && at == engine.spare_count; ++i)
-        if (!space_good(&engine.spare[i])) at = i;
-    if (at == X86_SPARE_SPACES) {
-        at = 0;
-        for (size_t i = 1; i < X86_SPARE_SPACES; ++i)
-            if (engine.spare[i].code_end - engine.spare[i].code < engine.spare[at].code_end - engine.spare[at].code)
-                at = i;
-        if (engine.spare[at].code_end - engine.spare[at].code >= s->code_end - s->code) return;
-    }
-    if (at == engine.spare_count) ++engine.spare_count;
-    engine.spare[at] = *s;
-}
-
-// The code space goes back: each part to its bank's free space where nothing was cut after it, and
-// what is left, with room enough, to the spare ones.
-static void give_back_locked(X86CodeSpace *s) {
-    if (space_good(s)) {
-        uintptr_t bank = (uintptr_t)engine.banks[s->bank];
-        size_t *used = &engine.bank_used[s->bank], *cells = &engine.bank_cells[s->bank];
-        if (*used == s->code_end - bank) {
-            *used = s->code - bank;
-            s->code_end = s->code;
-        }
-        if (*cells == bank + X86_BANK_BYTES - s->cells_end) {
-            *cells = bank + X86_BANK_BYTES - s->cells;
-            s->cells_end = s->cells;
-        }
-        if (space_has_room(s)) spare_space_locked(s);
-    }
-    *s = (X86CodeSpace){0};
-}
-
-// A new code space in bank `index`: its spare one, or one cut from its free space, which
-// bank_has_space found room for. 0, or -1 when the host cannot commit the memory.
-static int take_space_locked(X86CodeSpace *s, size_t index) {
-    long spare = spare_of(index);
-    if (spare >= 0) {
-        *s = engine.spare[spare];
-        engine.spare[spare] = engine.spare[--engine.spare_count];
-        return 0;
-    }
-    size_t used = engine.bank_used[index], cells = engine.bank_cells[index];
-    size_t code = X86_BANK_BYTES - X86_BANK_CELL_GAP - X86_SPACE_CELLS - used - cells;
-    if (code > engine.bank_code_limit - used) code = engine.bank_code_limit - used;
-    if (code > X86_SPACE_CODE) code = X86_SPACE_CODE;
-    code &= ~(size_t)15; // blocks start 16-byte aligned
-    if (bank_commit(index, used + code, cells + X86_SPACE_CELLS)) return -1;
-    engine.bank_used[index] = used + code;
-    engine.bank_cells[index] = cells + X86_SPACE_CELLS;
-    uintptr_t bank = (uintptr_t)engine.banks[index];
-    *s = (X86CodeSpace){.code = bank + used, .code_end = bank + used + code,
-                        .cells = bank + X86_BANK_BYTES - cells,
-                        .cells_end = bank + X86_BANK_BYTES - cells - X86_SPACE_CELLS,
-                        .serial = engine.bank_serial[index], .bank = index};
-    return 0;
-}
-
 // Makes the thread's code space one with room for a translation, in the bank for a block at
 // guest_rip: 0; 1 when the banks are full (recycle_locked); -1 when the host cannot commit memory.
 static int reserve_locked(X86CodeSpace *s, uint64_t guest_rip) {
     long nearest = nearest_bank(guest_rip);
-    if (space_good(s) && (long)s->bank == nearest && space_has_room(s)) return 0;
-    give_back_locked(s);
-    long index = nearest >= 0 && spare_of((size_t)nearest) >= 0 ? nearest : bank_for(guest_rip);
-    if (index < 0) return 1;
-    return take_space_locked(s, (size_t)index);
+    if ((long)s->bank == nearest && shadow_code_space_fits(&engine.spaces, s, X86_MIN_CODE_BYTES, X86_SPACE_MIN_CELLS))
+        return 0;
+    shadow_code_space_give_back(&engine.spaces, s, X86_MIN_CODE_BYTES, X86_SPACE_MIN_CELLS);
+    int taken = nearest >= 0 ? shadow_code_space_take(&engine.spaces, s, (size_t)nearest, X86_MIN_CODE_BYTES,
+                                                      X86_SPACE_MIN_CELLS)
+                             : 1;
+    if (taken <= 0) return taken;
+    long index = bank_for(guest_rip);
+    return index < 0 ? 1 : shadow_code_space_take(&engine.spaces, s, (size_t)index, X86_MIN_CODE_BYTES, X86_SPACE_MIN_CELLS);
 }
 
 static int recycle_locked(void);
-
-// Returns once a translation under way has finished. A translation takes microseconds: the thread
-// spins that long with the lock let go before it sleeps.
-static void wait_for_translation_locked(void) {
-    uint64_t seen = engine.translations_finished;
-    ++engine.stats.translation_waits;
-    kernel_mutex_unlock(&engine.lock);
-    for (int i = 0; i < X86_TRANSLATION_SPINS && __atomic_load_n(&engine.translations_finished, __ATOMIC_RELAXED) == seen; ++i)
-        __builtin_ia32_pause();
-    kernel_mutex_lock(&engine.lock);
-    if (engine.translations_finished != seen) return;
-    ++engine.translation_waiters;
-    kernel_cond_wait(&engine.translated, &engine.lock);
-    --engine.translation_waiters;
-}
 
 // The block at guest_rip, which is not there, translated into the thread's code space (above).
 // It may be another thread's translation, which this one waited for. NULL to look again: the banks
@@ -1033,16 +965,10 @@ static void wait_for_translation_locked(void) {
 // of the engine's lock meanwhile, not of the memory's.
 static X86Block *translate_locked(X86ThreadState *state, uint64_t guest_rip, int *failed) {
     *failed = 0;
-    for (const Translation *t = engine.translating; t;) {
-        if (t->rip != guest_rip) {
-            t = t->next;
-            continue;
-        }
-        // Another thread translates it: the block, once there, with the memory as it was.
-        wait_for_translation_locked();
+    // Another thread translates it: the block, once there, with the memory as it was.
+    while (shadow_translation_wait_for(&engine.translations, guest_rip)) {
         X86Block *b = find_block(guest_rip);
         if (b) return b;
-        t = engine.translating;
     }
     size_t avail = 0;
     unsigned perms = 0;
@@ -1067,39 +993,42 @@ static X86Block *translate_locked(X86ThreadState *state, uint64_t guest_rip, int
     // at most 1024 bytes); that one is watched only for as long as the block turns out to need it,
     // and then released as a page a write unwatched is (another thread may have written it
     // meanwhile). A page that cannot be watched leaves the block transient: run once, never kept or
-    // linked.
+    // linked. Code of a page that is checked instead (engine/shadow/watch.h, "Checked pages"; either
+    // page) is translated from a copy of its bytes, which the block compares the guest's with each
+    // time it is entered: a write any time after the copy is seen there.
     uint64_t first_page = guest_rip & ~(uint64_t)(X86_PAGE_SIZE - 1);
     uint64_t last_page = (guest_rip + avail - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1);
-    int watched[2] = {0, 0}, transient = 0;
+    int watched[2] = {0, 0}, transient = 0, checked = 0;
     for (uint64_t p = first_page; (perms & GUEST_WRITE) && p <= last_page; p += X86_PAGE_SIZE) {
         watched[p != first_page] = watch_page_locked(p);
         transient |= watched[p != first_page] < 0;
+        checked |= watched[p != first_page] == SHADOW_WATCH_CHECK;
     }
     X86CodeSpace *space = &state->space;
     size_t bank_idx = space->bank;
-    X86TranslateRequest req = block_request(bank_idx, space->code, guest_rip, avail, immutable);
+    X86TranslateRequest req = block_request(bank_idx, space->code, guest_rip, avail, immutable, checked);
     req.cell_top = space->cells;
     req.max_code_bytes = space->code_end - space->code;
-    Translation self = {.rip = guest_rip, .end = guest_rip + avail, .next = engine.translating};
-    engine.translating = &self;
+    unsigned char source[X86_CHECK_MAX_GUEST_BYTES];
+    if (checked) {
+        req.max_bytes = avail < sizeof(source) ? avail : sizeof(source);
+        memcpy(source, req.bytes, req.max_bytes);
+        req.bytes = source;
+    }
+    ShadowTranslation self;
+    shadow_translation_begin(&engine.translations, &self, guest_rip, guest_rip, guest_rip + avail);
     kernel_mutex_unlock(&engine.lock);
     X86TranslateResult res = {0};
     int bad = x86_64_translate_block(&req, &res);
     kernel_mutex_lock(&engine.lock);
-    Translation **link = &engine.translating;
-    while (*link != &self) link = &(*link)->next;
-    *link = self.next;
-    __atomic_store_n(&engine.translations_finished, engine.translations_finished + 1, __ATOMIC_RELAXED);
-    if (engine.translation_waiters) kernel_cond_broadcast(&engine.translated);
-    int again = self.stale || !space_good(space);
+    int again = shadow_translation_end(&engine.translations, &self, shadow_code_space_good(&engine.spaces, space));
     // A page it watched for nothing, unless other threads translated code of it meanwhile, or
     // translate it now, which found it watched: then it stays watched for them.
-    if (watched[1] > 0 && !*code_page_slot(last_page) && !translating_locked(last_page, last_page + X86_PAGE_SIZE) &&
+    if (watched[1] == 1 && !*code_page_slot(last_page) && !shadow_translations_reading(&engine.translations, last_page, last_page + X86_PAGE_SIZE) &&
         (bad || again || ((guest_rip + res.guest_bytes - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1)) == first_page))
         release_page_locked(last_page);
     if (bad || again) {
         if (!bad) free(res.code);
-        engine.stats.translation_retries += again;
         *failed = bad && !again;
         return NULL;
     }
@@ -1122,12 +1051,16 @@ static X86Block *translate_locked(X86ThreadState *state, uint64_t guest_rip, int
         memcpy(writable(dst, sizeof(key)), &key, sizeof(key));
         engine.transient = (X86Block){.guest_rip = guest_rip, .guest_bytes = res.guest_bytes,
                                       .shadow_pc = (uintptr_t)dst + X86_BLOCK_HEADER_BYTES,
-                                      .code_bytes = res.code_bytes, .transient = 1};
+                                      .code_bytes = res.code_bytes, .checked = checked, .transient = 1};
         ++engine.stats.blocks_translated;
         return &engine.transient;
     }
     X86Block *b = record_block(guest_rip, res.guest_bytes, (uintptr_t)dst + X86_BLOCK_HEADER_BYTES,
-                               res.code_bytes, immutable);
+                               res.code_bytes, immutable, checked);
+    if (b) {
+        b->check_offset = (uint16_t)res.check_offset;
+        b->check_end = (uint16_t)res.check_end;
+    }
     if (b) ++engine.stats.blocks_translated;
     else *failed = 1;
     return b;
@@ -1160,12 +1093,12 @@ static X86Block *translate_locked(X86ThreadState *state, uint64_t guest_rip, int
 // retirement may be gone (code_alive): a direct branch there is not linked, and a fault there is
 // reported as not at a guest instruction (find_instruction).
 
-// The oldest of `count` banks that are not retired, by serial (bank_serial: they grow as banks are
-// opened and reused), -1 when there is none.
-static long oldest_bank(const uint64_t *serial, const unsigned char *retired, size_t count) {
+// The oldest of the banks that are not retired, by serial (ShadowCodeBank.serial: they grow as banks
+// are opened, retired and reused), -1 when there is none.
+static long oldest_bank(const ShadowCodeSpaces *spaces, const unsigned char *retired) {
     long oldest = -1;
-    for (size_t i = 0; i < count; ++i)
-        if (!retired[i] && (oldest < 0 || serial[i] < serial[oldest])) oldest = (long)i;
+    for (size_t i = 0; i < spaces->bank_count; ++i)
+        if (!retired[i] && (oldest < 0 || spaces->banks[i].serial < spaces->banks[oldest].serial)) oldest = (long)i;
     return oldest;
 }
 
@@ -1196,7 +1129,7 @@ static void empty_retired_cells_locked(void) {
         if (engine.bank_retired[i]) continue;
         unsigned char *bank = engine.banks[i];
         uintptr_t empty = (uintptr_t)bank + X86_BANK_EMPTY_HEADER;
-        for (size_t at = X86_BANK_BYTES - engine.bank_cells[i]; at < X86_BANK_BYTES; at += 8) {
+        for (size_t at = X86_BANK_BYTES - engine.spaces.banks[i].cells; at < X86_BANK_BYTES; at += 8) {
             uintptr_t *cell = (uintptr_t *)(bank + at);
             if (in_retired(__atomic_load_n(cell, __ATOMIC_RELAXED))) __atomic_store_n(cell, empty, __ATOMIC_RELEASE);
         }
@@ -1219,9 +1152,9 @@ static void empty_retired_entries_locked(void) {
 
 // Step 1, for the bank marked retired.
 static void drop_retired_locked(void) {
-    // The code spaces cut from it are taken back (space_good).
+    // The code spaces cut from it are taken back (shadow_code_space_good).
     for (size_t i = 0; i < engine.bank_count; ++i)
-        if (engine.bank_retired[i]) engine.bank_serial[i] = ++engine.serial;
+        if (engine.bank_retired[i]) shadow_code_bank_retire(&engine.spaces, i);
     empty_retired_entries_locked();
     for (X86Block *b = engine.all_blocks, *next; b; b = next) {
         next = b->next_all;
@@ -1288,9 +1221,8 @@ static size_t reuse_retired_locked(void) {
         if (!engine.bank_retired[i]) continue;
         if (engine.host.refresh_code) engine.host.refresh_code(engine.banks[i], engine.bank_committed_low[i]);
         freed += engine.bank_filled[i] - X86_BANK_HEADER_BYTES;
-        engine.bank_used[i] = engine.bank_filled[i] = X86_BANK_HEADER_BYTES;
-        engine.bank_cells[i] = 0;
-        engine.bank_serial[i] = ++engine.serial;
+        engine.bank_filled[i] = X86_BANK_HEADER_BYTES;
+        shadow_code_bank_empty(&engine.spaces, i, X86_BANK_HEADER_BYTES);
         engine.bank_retired[i] = 0;
     }
     engine.stats.shadow_bytes_used -= freed;
@@ -1311,7 +1243,7 @@ static int recycle_locked(void) {
         }
         return 1;
     }
-    long oldest = oldest_bank(engine.bank_serial, engine.bank_retired, engine.bank_count);
+    long oldest = oldest_bank(&engine.spaces, engine.bank_retired);
     if (oldest < 0) return 0;
     size_t freed = 0;
     engine.bank_retired[oldest] = 1;
@@ -1651,6 +1583,16 @@ uintptr_t x86_64_shadow_resolve_learn(X86ThreadState *state, uintptr_t learn_jum
 
 uintptr_t x86_64_shadow_handle_trap(X86ThreadState *state, uint64_t guest_rip, uint64_t info) {
     __atomic_add_fetch(&engine.stats.traps, 1, __ATOMIC_RELAXED);
+    if (x86_trap_class(info) == X86_TRAP_STALE) {
+        // Code of a checked page found its bytes changed when it was entered: it goes, and the
+        // guest's code as it is now is translated in its place.
+        x86_shadow_lock();
+        drop_code_locked(NULL, guest_rip, 1);
+        ++engine.stats.stale_entries;
+        x86_shadow_unlock();
+        state->saved_rip = guest_rip;
+        return continue_at(state, 0);
+    }
     if (x86_trap_class(info) == X86_TRAP_SYSTEM) {
         x86_shadow_system(state, guest_rip, info);
         return continue_at(state, 0);
@@ -1811,7 +1753,7 @@ int x86_shadow_catch_exception(X86ThreadState *state, GuestContext *regs, const 
 // fault was not at the start of an instruction's translation (there the registers need not be the
 // guest's), or when the block is gone. Translates the block again, with the request that made it,
 // to find its instructions.
-static int find_instruction(const X86ThreadState *state, uintptr_t pc, int after, uint64_t *guest_rip) {
+static int find_instruction(X86ThreadState *state, uintptr_t pc, int after, uint64_t *guest_rip) {
     x86_shadow_lock();
     const X86Block *found = NULL;
     // Code the engine emptied for reuse since the thread ran it is gone (recycle_locked).
@@ -1821,6 +1763,22 @@ static int find_instruction(const X86ThreadState *state, uintptr_t pc, int after
     }
     for (const X86Block *b = engine.all_blocks; b && !found; b = b->next_all)
         if (pc - (b->shadow_pc - X86_BLOCK_HEADER_BYTES) < b->code_bytes) found = b;
+    // The check of a block of a checked page read code the guest unmapped meanwhile (the block is
+    // forgotten by then): the first instruction's fault, once the guest registers the check set
+    // aside are back (X86_CHECK_SPILL).
+    const X86Block *check = found;
+    for (const X86Block *b = engine.forgotten; b && !check; b = b->next_all)
+        if (pc - (b->shadow_pc - X86_BLOCK_HEADER_BYTES) < b->code_bytes) check = b;
+    if (check && check->checked && !after &&
+        pc - (check->shadow_pc - X86_BLOCK_HEADER_BYTES) - check->check_offset < (uintptr_t)(check->check_end - check->check_offset)) {
+        const uint64_t *spill = (const uint64_t *)(uintptr_t)state->saved_rsp;
+        state->saved_rcx = spill[0];
+        state->saved_rax = spill[1];
+        state->saved_rsp += X86_CHECK_SPILL;
+        *guest_rip = check->guest_rip;
+        x86_shadow_unlock();
+        return 1;
+    }
     // A block forgotten since the thread entered it (code that changed, forget_block): translated
     // again from the guest's code as it is now, which still holds the instruction unless the change
     // was there; the guest's memory must still hold it all.
@@ -1838,7 +1796,8 @@ static int find_instruction(const X86ThreadState *state, uintptr_t pc, int after
     if (found && bank_idx < engine.bank_count) {
         X86InsnBoundary boundaries[X86_MAX_BLOCK_INSNS + 1];
         uintptr_t base = found->shadow_pc - X86_BLOCK_HEADER_BYTES;
-        X86TranslateRequest req = block_request(bank_idx, base, found->guest_rip, found->guest_bytes, found->immutable);
+        X86TranslateRequest req =
+            block_request(bank_idx, base, found->guest_rip, found->guest_bytes, found->immutable, found->checked);
         req.boundaries = boundaries;
         X86TranslateResult res;
         if (!x86_64_translate_block(&req, &res)) {
@@ -1915,7 +1874,7 @@ static const X86Block *block_at_locked(uintptr_t pc, X86TranslateRequest *req) {
         ++bank_idx;
     if (!found || bank_idx == engine.bank_count) return NULL;
     *req = block_request(bank_idx, found->shadow_pc - X86_BLOCK_HEADER_BYTES, found->guest_rip, found->guest_bytes,
-                         found->immutable);
+                         found->immutable, found->checked);
     return found;
 }
 
@@ -2017,7 +1976,7 @@ static void invalidate_range_locked(uint64_t start, uint64_t size) {
     if (!size) return;
     uint64_t end = start + size;
     if (end < start) end = UINT64_MAX;
-    stale_translations_locked(start, end);
+    shadow_translations_stale(&engine.translations, start, end);
 
     if (engine.max_block_end != 0 && start < engine.max_block_end && end > engine.min_block_rip) {
         // 1. Unpatch any direct jumps whose target overlaps [start, end).
@@ -2112,7 +2071,6 @@ static void reset_all_locked(void) {
     // The process runs one thread (execve, its first clone): none looks for blocks without the lock.
     free_blocks(&engine.all_blocks);
     free_blocks(&engine.forgotten);
-    engine.spare_count = 0;
     for (size_t i = 0; i < X86_CODE_PAGE_BUCKETS; ++i)
         while (engine.code_pages[i]) {
             CodePage *next = engine.code_pages[i]->next;
@@ -2131,6 +2089,7 @@ static void reset_all_locked(void) {
     // made copies none of the old ones' pages.
     for (size_t i = 0; i < engine.bank_count; ++i) engine.host.release_code(engine.banks[i], X86_BANK_BYTES);
     __atomic_store_n(&engine.bank_count, 0, __ATOMIC_RELEASE);
+    shadow_code_spaces_reset(&engine.spaces);
     engine.stats.shadow_bytes_used = engine.stats.bank_bytes_reserved = engine.stats.bank_bytes_committed = 0;
     engine.reset_epoch = engine.epoch;
     __atomic_store_n(&engine.epoch, engine.epoch + 1, __ATOMIC_RELEASE);
@@ -2161,8 +2120,9 @@ static int decode_store(const GuestContext *regs, const unsigned char (*xmm)[16]
     // the instruction may be past the bank's committed code.
     if (bank == engine.bank_count || engine.bank_retired[bank]) return -1;
     size_t offset = pc - (uintptr_t)engine.banks[bank];
-    if (offset >= engine.bank_used[bank]) return -1;
-    size_t available = engine.bank_used[bank] - offset;
+    size_t used = engine.spaces.banks[bank].used;
+    if (offset >= used) return -1;
+    size_t available = used - offset;
     X86StoreRegs store_regs = {
         .gpr = {regs->rax, regs->rcx, regs->rdx, regs->rbx, regs->rsp, regs->rbp, regs->rsi, regs->rdi,
                 regs->r8, regs->r9, regs->r10, regs->r11, regs->r12, regs->r13, regs->r14, regs->r15},
@@ -2192,6 +2152,9 @@ X86ShadowStats x86_shadow_stats(void) {
     stats.watch_protections = watch->protections;
     stats.shared_code_drops = watch->shared_drops;
     stats.object_code_drops = watch->object_drops;
+    stats.checked_pages = watch->checked;
+    stats.translation_waits = engine.translations.stats.waits;
+    stats.translation_retries = engine.translations.stats.retries;
     kernel_mutex_unlock(&engine.lock);
     return stats;
 }
@@ -2204,7 +2167,7 @@ void x86_shadow_print_stats(void) {
             "object_drops=%llu traps=%llu lookups=%llu indirect_misses=%llu recycles=%llu "
             "inline_sites=%llu inline_links=%llu inline_skips=%llu diversions=%llu shadow_bytes=%llu "
             "bank_reserved=%llu bank_committed=%llu metadata_bytes=%llu table_bytes=%llu translation_waits=%llu "
-            "translation_retries=%llu\n",
+            "translation_retries=%llu checked_pages=%llu stale_entries=%llu\n",
             (unsigned long long)s.blocks_translated,
             (unsigned long long)s.direct_patches, (unsigned long long)s.invalidations,
             (unsigned long long)s.write_watch_faults, (unsigned long long)s.watch_replays,
@@ -2217,7 +2180,8 @@ void x86_shadow_print_stats(void) {
             (unsigned long long)s.shadow_bytes_used,
             (unsigned long long)s.bank_bytes_reserved, (unsigned long long)s.bank_bytes_committed,
             (unsigned long long)s.metadata_bytes, (unsigned long long)TABLE_ENTRY_BYTES,
-            (unsigned long long)s.translation_waits, (unsigned long long)s.translation_retries);
+            (unsigned long long)s.translation_waits, (unsigned long long)s.translation_retries,
+            (unsigned long long)s.checked_pages, (unsigned long long)s.stale_entries);
 #if X86_SHADOW_COUNTERS
     // The counting build: how each kind of indirect branch found its target (shadow_emit.h).
     static const char *const kinds[X86_SITE_KINDS] = {"ret", "call", "jmp", "exit"};

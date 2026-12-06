@@ -65,6 +65,9 @@ typedef struct {
 static struct {
     GuestMemory *memory;
     pthread_mutex_t *lock;
+    // What a thread that waits for another's translation sleeps on, with `lock`
+    // (AArch64ShadowHost.wait).
+    pthread_cond_t translated;
     uintptr_t reservation;
     size_t reservation_size;
     uintptr_t fixed_bias;
@@ -607,6 +610,7 @@ void fixed_native_fork_child(int host_writes) {
     DarwinThread *state = running_thread();
     // XNU drops the JIT mappings. Only the calling thread survived the fork.
     pthread_mutex_init(engine.lock, NULL);
+    pthread_cond_init(&engine.translated, NULL);
     pthread_mutex_lock(engine.lock);
     aarch64_shadow_forked(host_writes);
     engine.threads = 1;
@@ -830,6 +834,7 @@ syscall_exit:
             publish_tid(engine.memory, state->clear_tid, 0);
             darwin_futex_wake_word(engine.memory, state->clear_tid, 1);
         }
+        aarch64_shadow_thread_exit(arch_state);
         darwin_guest_thread_detach(&state->thread);
         if (--engine.threads == 0) {
             darwin_guest_on_exit(status);
@@ -975,6 +980,9 @@ static void protect_shared(uint64_t guest_address, size_t size, int writable) {
 
 static void lock_engine(void) { pthread_mutex_lock(engine.lock); }
 static void unlock_engine(void) { pthread_mutex_unlock(engine.lock); }
+static int trylock_engine(void) { return !pthread_mutex_trylock(engine.lock); }
+static void wait_engine(void) { pthread_cond_wait(&engine.translated, engine.lock); }
+static void wake_engine(void) { pthread_cond_broadcast(&engine.translated); }
 
 static KernelTask *task_of_state(AArch64ThreadState *state) { return &((DarwinThread *)state)->thread.task; }
 
@@ -992,6 +1000,9 @@ static AArch64ShadowHost shadow_host = {
     .protect_shared = protect_shared,
     .lock = lock_engine,
     .unlock = unlock_engine,
+    .trylock = trylock_engine,
+    .wait = wait_engine,
+    .wake = wake_engine,
     .request_reentry = request_reentry,
     .task = task_of_state,
     .fatal = fatal_guest_stop,
@@ -1000,6 +1011,7 @@ static AArch64ShadowHost shadow_host = {
 static int start_engine(GuestMemory *memory, pthread_mutex_t *lock, int diagnostic_fd, int trace) {
     engine.memory = memory;
     engine.lock = lock;
+    pthread_cond_init(&engine.translated, NULL);
     engine.diagnostic_fd = diagnostic_fd;
     engine.trace = trace;
     engine.seccomp_trace = getenv("ELFRUN_SECCOMP_TRACE") != NULL;

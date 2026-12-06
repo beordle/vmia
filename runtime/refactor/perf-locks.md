@@ -65,8 +65,55 @@ futex 的类别从 MMR 改成 NONE。读 futex 字的地方自己拿需要的锁
 - **引擎的锁顺序是 node 里最大的锁问题（不在这一项里，交给引擎）。** `x86_shadow_lock` 每次进引擎都先拿 `mm` 读侧再排引擎互斥锁，拿着读锁等互斥锁造成上面的护航：引擎等 `mm` 约 3 线程·秒每次运行，引擎互斥锁本身又占 Mt.java 宿主 futex 的约 92%。建议：命中已有块的查找只拿引擎锁（或无锁），只有真要读 guest 代码翻译时才拿 `mm` 读侧（先放引擎锁、按 `mm` → 引擎的顺序重拿，或在引擎锁下 trylock）。做完后应重新量 `mm` 的写者持有时间，那时它才是主要的等待来源。
 - **读写锁的策略**（写者优先、放锁唤醒全部）在护航下放大了等待；自旋对 30 µs 以上的写者持有帮助不大。护航消除之前改它没有依据，没有做。
 - **mmap 匿名映射是 ALL**（多拿一把 `signals`），madvise 是 MMW（Linux 的 MADV_DONTNEED 只拿读锁）：数据里都不显著，没有改。
-- **FD 类拿 `files` 写侧**：read、write、epoll、socket 在同一进程里互相排队，睡后还要重拿。这两个负载里它们很少（node 不到 1% 的系统调用），但 Electron 类桌面程序的线程间 IPC 正是这些调用，加入那类样本（jsc_mt.js 或桌面程序）后应先量它。
+- **FD 类拿 `files` 写侧**：read、write、epoll、socket 在同一进程里互相排队，睡后还要重拿。这两个负载里它们很少（node 不到 1% 的系统调用），但 Electron 类桌面程序的线程间 IPC 正是这些调用，加入那类样本（jsc_mt.js 或桌面程序）后应先量它。已做了读写和 socket 收发这一部分，见下一节"FD 类调用"。
 - 测量时看到 main 上已有、与本项无关的失败：`tests/linux/run.sh` 的 shadow-escape（段错误）、shadow-proc-fdinfo（`lstat fdinfo`），基线 worker 一样失败；check A（布局）、B/G（macOS 头文件）、E 的 test_scope、test_snapshot 在基线上也失败。
+
+## FD 类调用：同一进程的描述符 I/O 不再互相排队
+
+### 事实
+
+**拿哪把锁、拿多久。** read、write、readv、writev、pread、pwrite、lseek、send*、recv*、epoll、poll、select、socket 等都是 FD 类：`run_syscall`（`core/syscall.c`）在派发前拿 `files` 的写侧，worker 在 `kernel_syscall_exit` 之后放，整个调用都持有。
+
+**阻塞期间不持锁。** 会睡的地方都经 `kernel_block_begin` 放下这个调用拿的全部锁，醒来经 `kernel_block_end` 重拿：宿主文件的阻塞读写（`host/posix/host_file.c` 的 block 钩子）、AF_UNIX 的 `wait_for`（`kernel_block_hooks`）、管道和 FIFO、eventfd、epoll_wait、poll。证据是新用例 mt.io-blocked：一个线程整段睡在空管道的 read 上，另一个线程在自己的 socketpair 上做 write 加 read，基线上每次 917 ns，与单线程 mt.io 的 1056 ns 相同（同一时段量），睡着的读者挡不住别人。睡着的调用只持有对它那个打开文件的引用。
+
+**代价在不睡的调用上。** 每个 FD 类调用都要独占 `files`，持有时间只有微秒级，但几个线程同时做 I/O 时，写者优先、放锁唤醒全部的读写锁（futex）变成护航：每次调用都可能在锁上睡一次再被唤醒。基线上 mt.io（每个线程一对自己的 socketpair，不睡）2 个线程时每线程每次 10.5 µs，是单线程的 11 倍，两个线程合计的吞吐只有单线程的 18%；4 个线程每次 10.4 µs；每次 0.37 到 0.41 次自愿上下文切换、6 µs CPU（旋转和唤醒）。mt.io-file（每个线程在自己的普通文件上 pwrite 加 pread，宿主内核做事，runtime 里本该什么都不共享）4 个线程每次 9.4 µs，宿主 futex 每次 8.1 次（strace 计数）。两对线程在 socketpair 上来回传一个字节（mt.io-pingpong）每个往返 71 µs，原生 23 µs。也就是说，多线程 IPC 的吞吐上限被这把锁定死在比单线程还低的水平。
+
+### 改了什么
+
+1. **`63b9906` mt.io 用例**（`tests/perf/mtio.c`，`bench.py` 的 mt.io、mt.io-1t、mt.io-file、mt.io-file-1t、mt.io-blocked、mt.io-pingpong，README 已登记）。
+2. **`cb0f5d1` 读写类拿 `files` 读侧。** 新的锁类别 `KSYS_LOCK_FILE`：读侧，和 PATH 类、FILE 类并行。它不解析路径，所以挂着不 concurrent 的文件系统（overlay 等）时不会像 PATH 类那样整体降级为 FD。调用开头经 `guest_fd_use`（Linux 的 fdget）取一次文件引用，之后不再按 fd 号查找，所以另一个线程的 close、dup2 不会把文件换掉，被关闭的文件在进行中的调用结束前不会释放（最后一个引用可能在这次调用里放）；文件不是 `KernelFileOps.concurrent` 时返回 `KERNEL_RESTART_EXCLUSIVE`，在做任何事之前改按 FD 重跑。位置语义按 Linux 的 f_pos_lock：新的 `KernelFileOps.atomic_position`（每个描述只问一次）让 runtime 自己分几步移动位置的文件在 read、write、lseek 上持描述的位置锁：宿主普通文件和目录、tmpfs 文件、kernfs 生成的文件；Windows 磁盘文件的 pread、pwrite 会挪动句柄指针再放回，也要持锁。管道、socket、终端不持，两个读可以同时睡。顺带删掉了各宿主早已不用的 `rw`、`readv`、`writev` 入口和只传 fd 号的 pread 路径（90-known-defects 的旧缺陷），`note_drained` 也改为持引用。
+3. **`7a24d4e` socket 收发加入 FILE 类；AF_UNIX、FIFO、管道、eventfd、timerfd 设为 concurrent。** 这些对象本来就跨进程并发，状态都在各自的锁下。进程锁实际还替它们保护着的东西改为有主：`Instance.description_files`（进程对每个共享描述的包装）变成 `GuestDescriptionFiles`，条目在自旋锁下，查找只对引用计数还没归零的包装加引用（`guest_file_try_retain`），收到 SCM_RIGHTS 时"找到或新建包装"在 adopt 锁下一步完成，避免两个包装共用进程唯一的 hold；收 SCM_RIGHTS 先检查写 fd 号的地方再安装（与 Linux 的 scm_detach_fds 相同），不再装了再关；`epoll_new` 往注册表链表里加时拿遍历者的锁。互联网 socket 仍按 FD 重跑（见"剩下的"）。
+4. **`8aa2e3d` AF_UNIX 内部的两处排队。** 去掉进程锁之后，排队落到 socket 内部（gdb 抽样）：每次收发结束都调 `kernel_wake_notify`，其 fan-out 在进程唯一的互斥锁下遍历所有 watch。watch 链表改为读写锁，fan-out 读、watch/unwatch/中继写，每个 watch 的已见计数用原子交换。`end()` 每次操作为了看一个几乎总是空的待释放链表而第二次拿实例级的 unix 区域锁，改为放锁前先看。
+
+### 数字
+
+本容器 4 核、共享，`mtio -b 300`，每格一次（与交替重复的波动相比差别很大，方向确定），strace 的宿主 futex 次数来自另一次同参数的运行。基线是 origin/main（`11e54d3`），新版是 `8aa2e3d`。
+
+| 用例 | 原生 ns/op | 基线 ns/op | 新版 ns/op | 自愿切换/op 基线 → 新版 | 宿主 futex/op 基线 → 新版 |
+| --- | --- | --- | --- | --- | --- |
+| mt.io 1 线程 | 544 | 947 | 886 | 0 → 0 | 0 → 0 |
+| mt.io 2 线程 | 484 | 10465 | 3616 | 0.41 → 0 | 0.51 → 0 |
+| mt.io 4 线程 | 524 | 10350 | 6568 | 0.37 → 0.001 | 0.14 → 0.001 |
+| mt.io-file 1 线程 | 351 | 999 | 1001 | 0 → 0 | 0.02 → 0.01 |
+| mt.io-file 4 线程 | 383 | 9364 | 1941 | 0.35 → 0 | 8.1 → 0.04 |
+| mt.io-blocked（3 个工作线程加 1 个睡着的） | 504 | 6104 | 4255 | 0.21 → 0 | 0.04 → 0 |
+| mt.io-pingpong（2 对，ns/往返） | 23179 | 71353 | 26262 | 4.15 → 2.10 | 19.0 → 15.5 |
+
+300 ms 内的总操作数：mt.io 4 线程 11.6 万 → 18.3 万（单线程 33.9 万），mt.io-file 4 线程 12.8 万 → 61.9 万（单线程 30.0 万，4.8 倍），pingpong 8400 → 22900 个往返（原生 25900）。分步看：只做第 2 步时 mt.io-file 4 线程已到 1753 ns，但 socket 的读写要重跑反而更慢（mt.io 4 线程 18 µs）；第 3 步之后是 10.2 µs（排队转到 unix 内部）；第 4 步之后 6.6 µs。mt.io 4 线程仍是单线程的 7 倍：剩下的是 AF_UNIX 的实例级区域锁（gdb 抽样里多数线程在 `kernel_ptable_lock_word`），见下。
+
+真实负载：node_mt.js（宿主 node 22，直接在 worker 上跑）基线和新版交替各 5 次，稳态 155 到 185 ms 对 164 到 189 ms，在噪声之内；它每次运行只有约 1000 次 read、450 次 write，这一项对它没有影响。jsc 不在这个容器里，没有跑。
+
+### 验证
+
+构建 Linux worker；core 单元测试（失败的只有基线上就失败的 test_scope、test_snapshot）；`tests/linux/run.sh` 全部（失败的只有基线上就失败的 shadow-escape 四项和 shadow-proc-fdinfo，其余 shared 45 项、shadow 92 项通过，含 smoke 的 epoll、eventfd、poll、select、unix、tty、fork、spawn、net）；Go 的 app.go-preempt 3 次、app.go-stress（GOMAXPROCS 2 和 4）各 1 次直接在 worker 上跑都过；node_mt.js 冒烟过；Windows x64 和 Windows ARM64 worker 能编译（`build_windows.sh`；Windows x64 也是 `KERNEL_LOCKS_FINE`，`windows_file_ops` 的位置规则已一并给出）。
+
+### 剩下的
+
+- **互联网 socket 仍按 FD 重跑。** 未发布（没有 fork、epoll、SCM_RIGHTS 过）的 socket 的 `local_state`、SOCKS5 握手和 DNS 中继状态只靠进程锁；发布发生在调用中途时，另一个线程会放掉一把自己没拿到的锁；accept 安装新 fd 后又按 fd 号查回去填字段。要做的是每个包装一把锁（并进 `socket_state_lock`，发布与否都拿）、accept 先填好包装再 `guest_fd_add`、close 保留显式的最终关闭（SO_LINGER），再设 concurrent。约 200 行，集中在 `core/net/socket.c`。
+- **epoll、poll、select 仍是 FD。** 事件循环的等待在睡前、醒后都要独占 `files`。本地 epoll 的 watch 链表、watch 字段、按 `watch_count` 分配的数组、不持引用的 `EpollWatch.file`、静态的 `sleeping_holds` 都只靠进程锁；`kernel_poll_fds` 用文件不取引用。要做的是每个 `KernelEpoll` 一把互斥锁（在锁下复制 watch 并用 `guest_file_try_retain` 取引用，放锁后再 poll）。这是 Electron 类负载的下一项。
+- **AF_UNIX、FIFO、eventfd 各自是实例级的一把锁。** 同一实例里所有 unix socket 的每次操作都拿 `KernelUnixArea.lock`（会 yield 的自旋锁），所以不同 socketpair 上的线程仍在这里排队；FIFO、eventfd 同理。要做的是按端点（FIFO、事件）分锁，区域锁只管表。
+- **共享缓存行。** 每次调用的 `guest_fd_use` 拿描述符表的自旋锁，`files` 读侧也是一个共享计数：mt.io-file 4 线程每次 1.9 µs，单线程 1.0 µs（原生都是 0.38）。可以做无锁查找（条目已是原子发布，描述的释放要推迟到静止点）和按 CPU 的读者计数。
+- ioctl、ftruncate、fsync、fallocate、flock、connect、accept、bind、listen 仍是 FD；ioctl 可以先把 FIONREAD、TCGETS、TIOCGWINSZ、FIONBIO 放进 FILE 类（FIOASYNC 改 `GuestFileAsync`，要留在 FD）。
 
 ## 测试
 

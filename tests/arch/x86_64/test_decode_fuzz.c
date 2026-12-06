@@ -208,6 +208,22 @@ int main(void) {
         int status = x86_decode(found[i].bytes, MAX_INSN, &d);
         CHECK_EQ(status ? -1 : (int)d.len, found[i].len);
     }
+    // An instruction cut short by max_len is refused, whatever its first bytes would be alone (C4
+    // and C5 were LES and LDS outside 64-bit mode).
+    static const struct {
+        unsigned char len;
+        unsigned char bytes[MAX_INSN];
+    } whole[] = {
+        {5, {0xc4, 0x62, 0x45, 0x02, 0xcf}},             // vphaddd ymm9, ymm7, ymm7
+        {4, {0xc5, 0xf8, 0x28, 0xc1}},                   // vmovaps xmm0, xmm1
+        {6, {0x62, 0xf1, 0x7c, 0x48, 0x28, 0xc1}},       // vmovaps zmm0, zmm1
+        {5, {0x66, 0xc4, 0xc1, 0x79, 0x6e}},             // (vmovd, no ModRM)
+    };
+    for (size_t i = 0; i < sizeof whole / sizeof whole[0]; ++i)
+        for (size_t cut = 1; cut < whole[i].len; ++cut) {
+            X86Decoded d;
+            CHECK_EQ(x86_decode(whole[i].bytes, cut, &d), -1);
+        }
     if (system("objdump --version >/dev/null 2>&1") != 0) {
         printf("decoder fuzzing skipped: no objdump\n");
         return 0;

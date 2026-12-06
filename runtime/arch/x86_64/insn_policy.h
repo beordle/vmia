@@ -123,7 +123,9 @@ int x86_insn_classify(unsigned map, unsigned opcode, int has_modrm, unsigned mod
 // register (a `mov` with the same operand), so the emulation works on that register alone.
 enum { X86_TRAP_WIDTH_32 = 0, X86_TRAP_WIDTH_16 = 1, X86_TRAP_WIDTH_64 = 2 };
 // X86_TRAP_SYSTEM is a system instruction (x86_insn_system), its X86SystemOp in bits 24..31.
-enum { X86_TRAP_ISA_MISSING = 0x80, X86_TRAP_ISA_EMULATE = 0x81, X86_TRAP_SYSTEM = 0x82 };
+// X86_TRAP_STALE is no instruction's: a block that checks its source found it changed
+// (X86TranslateRequest.check_source), at its first instruction.
+enum { X86_TRAP_ISA_MISSING = 0x80, X86_TRAP_ISA_EMULATE = 0x81, X86_TRAP_SYSTEM = 0x82, X86_TRAP_STALE = 0x83 };
 static inline uint64_t x86_trap_info(unsigned cls, unsigned length, unsigned reg, unsigned width) {
     return cls | length << 8 | (reg & 15u) << 16 | (width & 3u) << 20;
 }
