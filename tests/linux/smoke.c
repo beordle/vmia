@@ -2321,6 +2321,59 @@ static void check_sigchld_wnohang(void) {
            stuck ? "no SIGCHLD came for a child WNOHANG did not find" : "children lost");
 }
 
+static void *idle_reader(void *argument) {
+    char byte;
+    while (read((int)(intptr_t)argument, &byte, 1) < 0 && errno == EINTR) continue;
+    return NULL;
+}
+
+// A child's end sends its parent one SIGCHLD, however many threads the parent has: the handler runs
+// once by the time the wait returns, and no more after it (the Linux worker's mailbox once posted a
+// second one, its doorbell read as a kill). And a standard signal does not queue: children that end
+// while it is blocked leave one SIGCHLD pending.
+static void check_sigchld_once(void) {
+    enum { ROUNDS = 40, CHILDREN = 3 };
+    catch_with(SIGCHLD, on_signal, SA_RESTART);
+    int once = 0, extra = 0, ends[2] = {-1, -1};
+    pthread_t idle;
+    int threaded = 0;
+    for (int round = 0; round < ROUNDS; ++round) {
+        // The second half with a second thread, idle in a read.
+        if (round == ROUNDS / 2 && !pipe(ends))
+            threaded = !pthread_create(&idle, NULL, idle_reader, (void *)(intptr_t)ends[0]);
+        caught = 0;
+        pid_t pid = fork();
+        if (pid == 0) _exit(0);
+        int status = exit_status(pid);
+        int at_wait = caught;
+        sleep_ms(2); // what else this child sent has come by now
+        if (status == 0 && at_wait == 1 && caught == 1 && caught_pid == pid) ++once;
+        else if (caught > 1) ++extra;
+    }
+    if (ends[1] >= 0) close(ends[1]);
+    if (threaded) pthread_join(idle, NULL);
+    if (ends[0] >= 0) close(ends[0]);
+
+    block(SIGCHLD, SIG_BLOCK);
+    caught = 0;
+    int reaped = 0;
+    for (int i = 0; i < CHILDREN; ++i) {
+        pid_t pid = fork();
+        if (pid == 0) _exit(0);
+        reaped += exit_status(pid) == 0;
+    }
+    sleep_ms(2);
+    int before = caught;
+    block(SIGCHLD, SIG_UNBLOCK);
+    sleep_ms(2);
+    signal(SIGCHLD, SIG_DFL);
+    char detail[96];
+    snprintf(detail, sizeof(detail), "%d of %d rounds saw one, %d more than one", once, ROUNDS, extra);
+    report("sigchld-once", once == ROUNDS && threaded, detail);
+    snprintf(detail, sizeof(detail), "%d handler runs for %d children ended while it was blocked", caught, reaped);
+    report("sigchld-coalesced", reaped == CHILDREN && before == 0 && caught == 1, detail);
+}
+
 static void check_signals(void) {
     catch_with(SIGUSR1, on_signal, 0);
     volatile double kept = 1.5;
@@ -3839,6 +3892,7 @@ int main(int argc, char **argv) {
     check_shared_mappings();
     check_signals();
     check_sigchld_wnohang();
+    check_sigchld_once();
     check_async_io();
     check_errors();
     check_futexes();

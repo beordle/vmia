@@ -67,8 +67,12 @@ static void end(Op *op) {
     finish_closing(op);
     if (op->collect) collect(op);
     KernelUnixArea *area = op->area;
+    // Whether holds were dropped is looked at before the lock is taken again: an op that drops one
+    // does so under the lock and then comes here itself, so a list seen empty is one this op need
+    // not drain, and the common op takes the instance's lock once.
+    int releasing = __atomic_load_n(&area->release, __ATOMIC_RELAXED) != 0;
     kernel_ptable_unlock_word(&area->lock);
-    for (;;) {
+    while (releasing) {
         int64_t hold = -1;
         kernel_ptable_lock_word(op->view->table, &area->lock);
         uint32_t index = area->release;

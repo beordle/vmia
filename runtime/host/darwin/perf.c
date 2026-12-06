@@ -4,6 +4,7 @@
 #include "perf.h"
 #include "host_wake.h"
 #include "signal_mailbox.h"
+#include "signal_mailbox_internal.h"
 #include "core/errno_map.h"
 
 #include <errno.h>
@@ -45,13 +46,15 @@ static int32_t self(void *context) {
     return (int32_t)getpid();
 }
 
-// The workers keep no dumpable state across processes. A process counts as dumpable only to its
-// parent (the workload perf forks), and only while execve ignores set-ID bits.
+// The facts of thread `tid` from the family's mailbox, which keeps each member's credentials and
+// dumpable state.
 static int target(void *context, int32_t tid, KernelPerfTarget *out) {
     (void)context;
-    int error = darwin_signal_mailbox_perf_target(tid, out);
-    if (!error) out->dumpable = out->dumpable && out->parent == (int32_t)getpid();
-    return error;
+    darwin_mailbox_lock();
+    const DarwinMailboxMember *member = darwin_mailbox_member(tid);
+    if (member) *out = (KernelPerfTarget){.pid = member->pid, .dumpable = member->dumpable, .cred = member->credentials};
+    darwin_mailbox_unlock();
+    return member ? 0 : -LINUX_ESRCH;
 }
 
 static void ring_name(int64_t id, char name[32]) { snprintf(name, 32, "/vmia-perf.%llx", (unsigned long long)id); }

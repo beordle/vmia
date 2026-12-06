@@ -1,6 +1,7 @@
 #ifndef ELF_RUNTIME_ARCH_X86_64_SHADOW_EMIT_H
 #define ELF_RUNTIME_ARCH_X86_64_SHADOW_EMIT_H
 
+#include "../code_space.h"
 #include "../inline_site.h"
 #include "shadow_abi.h"
 
@@ -17,16 +18,9 @@ static inline size_t x86_table_index(uint64_t rip) {
 }
 static inline uint64_t x86_table_key(uint64_t rip) { return 0 - rip; }
 
-// The part of a code bank one thread translates into, so that threads translate at once without
-// waiting for each other (engine/shadow/x86_64.c, "Translating outside the lock"): code upward
-// from `code` to `code_end`, cells downward from `cells` to `cells_end`, in bank `bank` for as long
-// as the bank's serial is `serial` (0: none).
-typedef struct {
-    uintptr_t code, code_end;
-    uintptr_t cells, cells_end;
-    uint64_t serial;
-    size_t bank;
-} X86CodeSpace;
+// The part of a code bank one thread translates into (arch/code_space.h; engine/shadow/x86_64.c,
+// "Translating outside the lock"): code upward, the blocks' cells downward.
+typedef ShadowCodeSpace X86CodeSpace;
 
 typedef struct X86ThreadState {
     uint64_t fs_base;
@@ -128,6 +122,10 @@ typedef struct {
     // The address of 8 bytes holding the lookup table's address (shadow_abi.h), for the inline
     // probe of indirect branches. Like the trampolines, it lies in the block's bank.
     uintptr_t table_slot;
+    // The address of 8 bytes, in the block's bank too, that are 0 while one thread runs the
+    // process's code and nonzero once several may: a lookup's table hit then makes the block its
+    // site's cell's only when the cell has none (shadow_emit.c, emit_indirect_jump).
+    uintptr_t shared_cells_slot;
     // The block's indirect branch cells (shadow_abi.h): the i-th is the 8 bytes just below
     // cell_top - 8 * i, at most X86_MAX_BLOCK_CELLS of them. The caller points each one it uses
     // to an empty header before the block runs.
@@ -153,7 +151,19 @@ typedef struct {
     // Optional, X86_MAX_BLOCK_INSNS + 1 entries: where each guest instruction's translation
     // starts, then where the last one ends (X86TranslateResult.boundary_count of them).
     struct X86InsnBoundary *boundaries;
+    // Non-zero for code nothing watches for writes (engine/shadow/watch.h, "Checked pages"): the
+    // block covers at most X86_CHECK_MAX_GUEST_BYTES and, each time it is entered, compares the guest
+    // bytes at guest_rip with the ones it was translated from (`bytes`, a copy the caller made) before
+    // it runs any of them. When they differ it leaves for x86_64_shadow_handle_trap, with an
+    // X86_TRAP_STALE at guest_rip and every guest register intact.
+    int check_source;
 } X86TranslateRequest;
+
+// A block that checks its source (above): the most guest bytes it covers, and how it reads them.
+// It moves RSP down by X86_CHECK_SPILL and keeps guest RCX at [RSP], guest RAX at [RSP + 8] while
+// it reads (X86TranslateResult.check_offset to .check_end), so that a fault there (the guest's
+// code unmapped meanwhile) is the first instruction's once they are put back.
+enum { X86_CHECK_MAX_GUEST_BYTES = 256, X86_CHECK_SPILL = 136 };
 
 // The most a block's translation takes: its code (header and literals included) and its cells;
 // and the most guest instructions it covers.
@@ -242,6 +252,9 @@ typedef struct {
     size_t inline_learn_offset;
     size_t inline_link_offset;
     size_t inline_hit_stub_offset;
+    // A block that checks its source: where it reads the guest's bytes, from the code's first byte
+    // (X86_CHECK_SPILL); 0 for others.
+    size_t check_offset, check_end;
 } X86TranslateResult;
 
 // Assembly entrypoints in shadow_entry.S

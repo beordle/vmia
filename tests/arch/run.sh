@@ -34,7 +34,7 @@ out=$(CDPATH= cd -- "$out" && pwd)
 
 # shellcheck disable=SC2086 # CFLAGS is a list of words
 set -- -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -UNDEBUG ${CFLAGS:-} \
-    -I "$runtime" -I "$here/../../core"
+    -I "$runtime" -I "$here/../../core" $(runtime_target_cflags "$runtime" "arch-$arch-tests")
 translator=$(runtime_target_sources "$runtime" "arch-$arch-tests" | grep -v '\.S$')
 
 # The translator and the tests compile once each, many at once, through the shared cache of

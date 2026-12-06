@@ -6,7 +6,9 @@
 //   A64(name, aarch64 number, lock class, flags)   dispatched only for aarch64 guests
 // The lock class is what the call touches (core/event/kernel_lock.h): PATH for a call that
 // resolves a path or looks at an open file and adds a descriptor at most (open, stat, getdents),
-// which runs beside the others of its class; FD for anything else that looks up or changes the
+// which runs beside the others of its class; FILE for one that uses an open file through a
+// reference (read, write, lseek and their vector and positioned forms; the socket calls that move
+// data or look at the socket), which runs beside the PATH and FILE calls; FD for anything else that looks up or changes the
 // descriptor table, resolves a path (mount table, cwd) or reads the umask; MMR
 // for guest memory alone; MMW for a change to the address space; ALL for a call that copies or
 // replaces the process. BLOCK marks the calls that may sleep, VFORK the ones that may end a
@@ -20,20 +22,20 @@
 // that changes the address space, and take the lock again after its sleep only to let go of it.
 #define SYSCALLS(BOTH, X86, A64)                                                   \
     /* Files and descriptors */                                                    \
-    BOTH(read, 0, 63, FD, BLOCK)                                                   \
-    BOTH(write, 1, 64, FD, BLOCK)                                                  \
+    BOTH(read, 0, 63, FILE, BLOCK)                                                   \
+    BOTH(write, 1, 64, FILE, BLOCK)                                                  \
     X86(open, 2, PATH, BLOCK)                                                            \
     BOTH(close, 3, 57, PATH, BLOCK)                                                    \
     X86(stat, 4, PATH, BLOCK)                                                            \
     BOTH(fstat, 5, 80, PATH, BLOCK)                                                      \
     X86(lstat, 6, PATH, BLOCK)                                                           \
     X86(poll, 7, FD, BLOCK)                                                        \
-    BOTH(lseek, 8, 62, FD, 0)                                                      \
+    BOTH(lseek, 8, 62, FILE, 0)                                                      \
     BOTH(ioctl, 16, 29, FD, 0)                                                     \
-    BOTH(pread64, 17, 67, FD, BLOCK)                                               \
-    BOTH(pwrite64, 18, 68, FD, BLOCK)                                              \
-    BOTH(readv, 19, 65, FD, BLOCK)                                                 \
-    BOTH(writev, 20, 66, FD, BLOCK)                                                \
+    BOTH(pread64, 17, 67, FILE, BLOCK)                                               \
+    BOTH(pwrite64, 18, 68, FILE, BLOCK)                                              \
+    BOTH(readv, 19, 65, FILE, BLOCK)                                                 \
+    BOTH(writev, 20, 66, FILE, BLOCK)                                                \
     X86(access, 21, PATH, BLOCK)                                                         \
     X86(pipe, 22, FD, 0)                                                           \
     X86(select, 23, FD, BLOCK)                                                     \
@@ -119,12 +121,12 @@
     BOTH(dup3, 292, 24, FD, 0)                                                     \
     BOTH(pipe2, 293, 59, FD, 0)                                                    \
     BOTH(inotify_init1, 294, 26, FD, 0)                                            \
-    BOTH(preadv, 295, 69, FD, BLOCK)                                               \
-    BOTH(pwritev, 296, 70, FD, BLOCK)                                              \
+    BOTH(preadv, 295, 69, FILE, BLOCK)                                               \
+    BOTH(pwritev, 296, 70, FILE, BLOCK)                                              \
     BOTH(renameat2, 316, 276, FD, BLOCK)                                               \
     BOTH(memfd_create, 319, 279, FD, 0)                                            \
-    BOTH(preadv2, 327, 286, FD, BLOCK)                                             \
-    BOTH(pwritev2, 328, 287, FD, BLOCK)                                            \
+    BOTH(preadv2, 327, 286, FILE, BLOCK)                                             \
+    BOTH(pwritev2, 328, 287, FILE, BLOCK)                                            \
     BOTH(statx, 332, 291, PATH, BLOCK)                                                 \
     BOTH(faccessat2, 439, 439, PATH, BLOCK)                                            \
     BOTH(epoll_pwait2, 441, 441, FD, BLOCK)                                            \
@@ -133,20 +135,20 @@
     BOTH(socket, 41, 198, FD, 0)                                                   \
     BOTH(connect, 42, 203, FD, BLOCK)                                              \
     BOTH(accept, 43, 202, FD, BLOCK)                                               \
-    BOTH(sendto, 44, 206, FD, BLOCK)                                               \
-    BOTH(recvfrom, 45, 207, FD, BLOCK)                                             \
-    BOTH(sendmsg, 46, 211, FD, BLOCK)                                              \
-    BOTH(recvmsg, 47, 212, FD, BLOCK)                                              \
-    BOTH(recvmmsg, 299, 243, FD, BLOCK)                                            \
-    BOTH(sendmmsg, 307, 269, FD, BLOCK)                                            \
-    BOTH(shutdown, 48, 210, FD, 0)                                                 \
+    BOTH(sendto, 44, 206, FILE, BLOCK)                                               \
+    BOTH(recvfrom, 45, 207, FILE, BLOCK)                                             \
+    BOTH(sendmsg, 46, 211, FILE, BLOCK)                                              \
+    BOTH(recvmsg, 47, 212, FILE, BLOCK)                                              \
+    BOTH(recvmmsg, 299, 243, FILE, BLOCK)                                            \
+    BOTH(sendmmsg, 307, 269, FILE, BLOCK)                                            \
+    BOTH(shutdown, 48, 210, FILE, 0)                                                 \
     BOTH(bind, 49, 200, FD, 0)                                                     \
     BOTH(listen, 50, 201, FD, 0)                                                   \
-    BOTH(getsockname, 51, 204, FD, 0)                                              \
-    BOTH(getpeername, 52, 205, FD, 0)                                              \
+    BOTH(getsockname, 51, 204, FILE, 0)                                              \
+    BOTH(getpeername, 52, 205, FILE, 0)                                              \
     BOTH(socketpair, 53, 199, FD, 0)                                               \
-    BOTH(setsockopt, 54, 208, FD, 0)                                               \
-    BOTH(getsockopt, 55, 209, FD, 0)                                               \
+    BOTH(setsockopt, 54, 208, FILE, 0)                                               \
+    BOTH(getsockopt, 55, 209, FILE, 0)                                               \
     BOTH(accept4, 288, 242, FD, BLOCK)                                             \
     /* Memory */                                                                   \
     BOTH(mmap, 9, 222, ALL, 0) /* a file mapping reads the descriptor table */     \
@@ -173,6 +175,7 @@
     BOTH(exit_group, 231, 94, NONE, VFORK)                                         \
     BOTH(wait4, 61, 260, MMR, BLOCK)                                               \
     BOTH(perf_event_open, 298, 241, ALL, 0)                                        \
+    X86(ptrace, 101, SIGNAL, BLOCK)                                                 \
     BOTH(waitid, 247, 95, MMR, BLOCK)                                              \
     BOTH(uname, 63, 160, MMR, 0)                                                   \
     X86(getrlimit, 97, MMR, 0)                                                     \
@@ -272,7 +275,7 @@
     BOTH(openat2, 437, 437, NONE, 0)
 
 enum { NONE = KSYS_LOCK_NONE, MMR = KSYS_LOCK_MM_READ, MMW = KSYS_LOCK_MM_WRITE, FD = KSYS_LOCK_FD, PATH = KSYS_LOCK_PATH,
-       SIGNAL = KSYS_LOCK_SIGNAL, ALL = KSYS_LOCK_ALL, BLOCK = KSYS_MAY_BLOCK, VFORK = KSYS_ENDS_VFORK };
+       FILE = KSYS_LOCK_FILE, SIGNAL = KSYS_LOCK_SIGNAL, ALL = KSYS_LOCK_ALL, BLOCK = KSYS_MAY_BLOCK, VFORK = KSYS_ENDS_VFORK };
 
 enum { SYSCALL_NUMBERS = 512 };
 

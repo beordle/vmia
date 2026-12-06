@@ -24,7 +24,7 @@ static unsigned class_locks(KernelLocksMode mode, KernelLockClass cls) {
         // What changes the address space holds `files` too, so that `files` held either way keeps
         // the address space as it is: the classes that need both take that one lock only.
         case KSYS_LOCK_MM_WRITE: return KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES;
-        case KSYS_LOCK_PATH: return KERNEL_HELD_FILES_READ;
+        case KSYS_LOCK_PATH: case KSYS_LOCK_FILE: return KERNEL_HELD_FILES_READ;
         case KSYS_LOCK_FD: return KERNEL_HELD_FILES;
         case KSYS_LOCK_SIGNAL: return KERNEL_HELD_MM_READ | KERNEL_HELD_SIGNALS;
         case KSYS_LOCK_ALL: return KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES | KERNEL_HELD_SIGNALS;

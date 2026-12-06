@@ -211,14 +211,14 @@ static void event_description_created(void *obj, GuestFileDescription *wrapper) 
     KernelEvent *event = obj;
     event->wrapper = wrapper;
     if (event->instance && event->instance->description_files)
-        event->instance->description_files[event->id.index] = wrapper;
+        guest_description_publish(event->instance->description_files, event->id.index, wrapper);
 }
 
 static void event_close(void *obj) {
     KernelEvent *event = obj;
     if (event->instance) {
-        GuestFileDescription **wrappers = event->instance->description_files;
-        if (wrappers && wrappers[event->id.index] == event->wrapper) wrappers[event->id.index] = NULL;
+        if (event->instance->description_files)
+            guest_description_forget(event->instance->description_files, event->id.index, event->wrapper);
         if (event->epoll_wake.point) kernel_wake_unwatch(event->instance->wake, &event->epoll_wake);
         kernel_wake_unwatch(event->instance->wake, &event->watch);
         kernel_object_put(event->instance->objects, event->id);
@@ -375,8 +375,11 @@ static int eventfd_snapshot(void *obj, SnapshotWriter *out) {
     return 0;
 }
 
+// eventfd and timerfd keep their state under the instance's event lock (or KernelEvent.local_lock),
+// so threads of a process read and write them beside each other (KernelFileOps.concurrent).
 static const KernelFileOps eventfd_ops = {
     .scope = KSCOPE_INSTANCE,
+    .concurrent = 1,
     .fixed_write_size = sizeof(uint64_t),
     .write_each_iovec = 1,
     .check_empty_read = 1,
@@ -568,6 +571,7 @@ static int timerfd_snapshot(void *obj, SnapshotWriter *out) {
 
 static const KernelFileOps timerfd_ops = {
     .scope = KSCOPE_INSTANCE,
+    .concurrent = 1,
     .check_empty_read = 1,
     .no_stream_write = 1,
     .description_created = event_description_created,
@@ -1035,8 +1039,12 @@ static KernelEpoll *epoll_new(KernelEpollRegistry *reg, KernelEvent *shared) {
     ep->reg = reg;
     ep->shared = shared;
     kernel_wq_init(&ep->ctrl_wq);
+    // Under the list's lock: another thread's last reference to some file may walk it meanwhile
+    // (kernel_epoll_on_file_destroy), in a call that holds the process's files only for reading.
+    destroy_lock(reg);
     ep->next = reg->epolls;
     reg->epolls = ep;
+    destroy_unlock(reg);
     return ep;
 }
 
@@ -1722,7 +1730,8 @@ static int shared_epoll_readable(SharedEpollScan *scan, KernelObjectId id, int o
     }
     // A locally watched resource (for example, an unshared Darwin socket) can
     // also make this epoll readable for waiters in the same process.
-    GuestFileDescription *file = scan->instance->description_files ? scan->instance->description_files[id.index] : NULL;
+    GuestFileDescription *file =
+        scan->instance->description_files ? guest_description_peek(scan->instance->description_files, id.index) : NULL;
     if (file && local_epoll_readable(guest_file_resource(file)->metadata, scan->deadline, observe ? &changed : NULL))
         *state |= EPOLL_SCAN_READY;
     if (changed) ++epoll->epoll_read_generation;

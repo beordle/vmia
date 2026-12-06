@@ -221,60 +221,52 @@ static int64_t clone3_syscall(KernelTask *task, const GuestHost *host, const uin
     return kind < 0 ? kind : kernel_clone_guest(task, host, request, kind);
 }
 
-static int stream_fd_error(const GuestFdTable *table, int fd, int writing) {
-    const GuestFdResource *resource = guest_fd_get(table, fd);
-    if (!resource) return -LINUX_EBADF;
+// The descriptor I/O calls run under KSYS_LOCK_FILE (core/syscall_table.c): each uses its open
+// file through one reference taken at the start (guest_fd_use), never the descriptor number
+// again, so that a close or dup2 beside it on another thread cannot change the file under it; a
+// file that is not KernelFileOps.concurrent sends the call back to run with the tables alone.
+
+static int stream_error(const GuestFdResource *resource, int writing) {
     return writing && resource->ops && resource->ops->no_stream_write ? -LINUX_EINVAL : 0;
 }
 
-static int64_t transfer_scalar(KernelTask *task, const GuestHost *host, GuestFdResource resource,
+static int64_t transfer_scalar(KernelTask *task, const GuestHost *host, GuestFileDescription *file,
                                GuestAddress address, size_t requested, int writing) {
     const GuestMemory *memory = task->process->memory;
+    GuestFdResource resource = *guest_file_resource(file);
     uint32_t fixed = writing && resource.ops ? resource.ops->fixed_write_size : 0;
     if (fixed && requested != fixed) return -LINUX_EINVAL;
     size_t count = requested
         ? guest_memory_prefix(memory, address, requested, writing ? GUEST_READ : GUEST_WRITE) : 0;
     if ((requested && !count) || (fixed && count != requested)) return -LINUX_EFAULT;
-    return host->kernel_files
-        ? kernel_files_transfer(host->kernel_files, memory, resource, &(GuestIOVec){address, count}, 1, writing, 1)
-        : host->rw(resource, address, count, writing);
+    return kernel_files_transfer(host->kernel_files, file, memory, &(GuestIOVec){address, count}, 1, writing, 1);
 }
 
 static int64_t read_write(KernelTask *task, const GuestHost *host,
                           const GuestSyscall *call, int writing) {
+    if (!host->kernel_files) return -LINUX_ENOSYS;
     const GuestMemory *memory = task->process->memory;
-    int fd = (int)(uint32_t)call->args[0];
-    int error = stream_fd_error(host->files, fd, writing);
-    if (error) return error;
-    size_t max_count = (size_t)INT32_MAX & ~(memory->page_size - 1);
-    size_t requested = call->args[2] > max_count ? max_count : (size_t)call->args[2];
-    GuestFileDescription *file = guest_fd_acquire(host->files, fd);
-    int64_t result = transfer_scalar(task, host, *guest_file_resource(file), (GuestAddress){call->args[1]}, requested, writing);
+    GuestFileDescription *file;
+    int64_t result = guest_fd_use(host->files, (int)(uint32_t)call->args[0], &file);
+    if (result) return result;
+    result = stream_error(guest_file_resource(file), writing);
+    if (!result) {
+        size_t max_count = (size_t)INT32_MAX & ~(memory->page_size - 1);
+        size_t requested = call->args[2] > max_count ? max_count : (size_t)call->args[2];
+        result = transfer_scalar(task, host, file, (GuestAddress){call->args[1]}, requested, writing);
+    }
     guest_file_release(file);
     return result;
 }
 
 static int64_t pread_pwrite(KernelTask *task, const GuestHost *host,
                             const uint64_t args[6], int writing) {
-    GuestOperation operation = writing ? GUEST_PWRITE : GUEST_PREAD;
-    if (host->kernel_files) return operate(task, host, operation, args);
-    if ((int64_t)args[3] < 0) return -LINUX_EINVAL;
-    const GuestMemory *memory = task->process->memory;
-    int fd = (int)(uint32_t)args[0];
-    if (!guest_fd_file(host->files, fd)) return -LINUX_EBADF;
-    size_t max_count = (size_t)INT32_MAX & ~(memory->page_size - 1);
-    size_t requested = args[2] > max_count ? max_count : (size_t)args[2];
-    GuestAddress address = {args[1]};
-    size_t count = requested
-        ? guest_memory_prefix(memory, address, requested, writing ? GUEST_READ : GUEST_WRITE) : 0;
-    if (requested && !count) return -LINUX_EFAULT;
-    uint64_t norm[6] = {args[0], args[1], (uint64_t)count, args[3], 0, 0};
-    return operate(task, host, operation, norm);
+    return host->kernel_files ? operate(task, host, writing ? GUEST_PWRITE : GUEST_PREAD, args) : -LINUX_ENOSYS;
 }
 
 enum { RWF_HIPRI = 1, RWF_DSYNC = 2, RWF_SYNC = 4 };
 
-static int64_t write_iovec_elements(KernelTask *task, const GuestHost *host, GuestFdResource resource,
+static int64_t write_iovec_elements(KernelTask *task, const GuestHost *host, GuestFileDescription *file,
                                     const GuestIOVec *vectors, size_t count, size_t maximum, uint32_t flags) {
     size_t total = 0;
     for (size_t i = 0; i < count && total < maximum; ++i) {
@@ -288,7 +280,7 @@ static int64_t write_iovec_elements(KernelTask *task, const GuestHost *host, Gue
     for (size_t i = 0; i < count && done < total; ++i) {
         size_t room = total - done;
         size_t length = vectors[i].length < room ? (size_t)vectors[i].length : room;
-        int64_t written = transfer_scalar(task, host, resource, vectors[i].base, length, 1);
+        int64_t written = transfer_scalar(task, host, file, vectors[i].base, length, 1);
         if (written < 0) return done ? (int64_t)done : written;
         done += (size_t)written;
         if ((size_t)written < length) break;
@@ -296,17 +288,14 @@ static int64_t write_iovec_elements(KernelTask *task, const GuestHost *host, Gue
     return (int64_t)done;
 }
 
-// readv and writev (fd, iov, iovcnt) at the file's own offset (`offset` -1), and preadv and
+// readv and writev (fd, iov, iovcnt) on `file` at its own offset (`offset` -1), and preadv and
 // pwritev at `offset`.
-static int64_t io_vectors(KernelTask *task, const GuestHost *host, const uint64_t args[6], int writing,
-                          int64_t offset, uint32_t flags) {
+static int64_t file_vectors(KernelTask *task, const GuestHost *host, GuestFileDescription *file,
+                            const uint64_t args[6], int writing, int64_t offset, uint32_t flags) {
     const GuestMemory *memory = task->process->memory;
     enum { MAX_VECTORS = 1024 };
-    int64_t (*transfer)(GuestFdResource, const GuestIOVec *, size_t) = writing ? host->writev : host->readv;
-    if (!host->kernel_files && (!transfer || offset >= 0)) return -LINUX_ENOSYS;
-    int fd = (int)(uint32_t)args[0];
-    int error = offset >= 0 ? kernel_file_positioned_error(guest_fd_get(host->files, fd), writing)
-                            : stream_fd_error(host->files, fd, writing);
+    const GuestFdResource *target = guest_file_resource(file);
+    int error = offset >= 0 ? kernel_file_positioned_error(target, writing) : stream_error(target, writing);
     if (error) return error;
     if (args[2] > MAX_VECTORS) return -LINUX_EINVAL;
     // Positioned I/O checks the file's capability even when there are no vectors.
@@ -326,14 +315,8 @@ static int64_t io_vectors(KernelTask *task, const GuestHost *host, const uint64_
     }
     size_t count = 0;
     size_t maximum = (size_t)INT32_MAX & ~(memory->page_size - 1);
-    const GuestFdResource *target = guest_fd_get(host->files, fd);
-    if (writing && offset < 0 && target->ops && target->ops->write_each_iovec) {
-        GuestFileDescription *file = guest_fd_acquire(host->files, fd);
-        int64_t result = write_iovec_elements(task, host, *guest_file_resource(file), vectors, (size_t)args[2],
-                                              maximum, flags);
-        guest_file_release(file);
-        return result;
-    }
+    if (writing && offset < 0 && target->ops && target->ops->write_each_iovec)
+        return write_iovec_elements(task, host, file, vectors, (size_t)args[2], maximum, flags);
     size_t remaining = maximum;
     while (count < args[2] && remaining) {
         size_t requested = vectors[count].length > remaining ? remaining : (size_t)vectors[count].length;
@@ -349,11 +332,23 @@ static int64_t io_vectors(KernelTask *task, const GuestHost *host, const uint64_
     // Test RWF_* only when there is data to transfer, after the description and iovecs.
     if (remaining < maximum && (flags & ~(uint32_t)(RWF_HIPRI | RWF_DSYNC | RWF_SYNC)))
         return -LINUX_EOPNOTSUPP;
-    GuestFileDescription *file = guest_fd_acquire(host->files, fd);
-    GuestFdResource resource = *guest_file_resource(file);
-    int64_t result = offset >= 0 ? kernel_files_transfer_at(memory, resource, vectors, count, writing, offset)
-                     : host->kernel_files ? kernel_files_transfer(host->kernel_files, memory, resource, vectors, count, writing, 0)
-                                          : transfer(resource, vectors, count);
+    int64_t result = offset >= 0 ? kernel_files_transfer_at(file, memory, vectors, count, writing, offset)
+                                 : kernel_files_transfer(host->kernel_files, file, memory, vectors, count, writing, 0);
+    // RWF_DSYNC and RWF_SYNC: what was written is on storage before the call returns.
+    if (result > 0 && writing && (flags & (RWF_DSYNC | RWF_SYNC)) && target->ops && target->ops->fsync) {
+        int synced = target->ops->fsync(target->metadata, 0);
+        if (synced < 0) result = synced;
+    }
+    return result;
+}
+
+static int64_t io_vectors(KernelTask *task, const GuestHost *host, const uint64_t args[6], int writing,
+                          int64_t offset, uint32_t flags) {
+    if (!host->kernel_files) return -LINUX_ENOSYS;
+    GuestFileDescription *file;
+    int64_t result = guest_fd_use(host->files, (int)(uint32_t)args[0], &file);
+    if (result) return result;
+    result = file_vectors(task, host, file, args, writing, offset, flags);
     guest_file_release(file);
     return result;
 }
@@ -365,13 +360,7 @@ static int64_t io_vectors_at(KernelTask *task, const GuestHost *host, const uint
     uint32_t flags = v2 ? (uint32_t)args[5] : 0;
     int64_t offset = (int64_t)args[3];
     if (offset < -1 || (offset == -1 && !v2)) return -LINUX_EINVAL;
-    int64_t result = io_vectors(task, host, args, writing, offset, flags);
-    // RWF_DSYNC and RWF_SYNC: what was written is on storage before the call returns.
-    if (result > 0 && writing && (flags & (RWF_DSYNC | RWF_SYNC))) {
-        int64_t synced = operate(task, host, GUEST_FSYNC, args);
-        if (synced < 0) result = synced;
-    }
-    return result;
+    return io_vectors(task, host, args, writing, offset, flags);
 }
 
 static int dup2_guest(GuestFdTable *files, const uint64_t args[6]) {
@@ -1069,6 +1058,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 59: return (GuestSyscallResult){.value = operate(task, host, GUEST_EXECVE, args)};
     case 60: return (GuestSyscallResult){.value = args[0] & 255, .exited = GUEST_EXIT_THREAD};
     case 61: return (GuestSyscallResult){.value = identity(task, host, GUEST_WAIT, args)};
+    case 101: return (GuestSyscallResult){.value = operate(task, host, GUEST_PTRACE, args)};
     case 62: return (GuestSyscallResult){.value = kernel_kill(task, args[0], args[1])};
     case 63: return (GuestSyscallResult){.value = uname_guest(memory, (GuestAddress){args[0]}, "x86_64")};
     case 72: return (GuestSyscallResult){.value = fcntl_guest(task, host, GUEST_X86_64, args)};
@@ -1285,7 +1275,8 @@ static void note_drained(KernelTask *task, const GuestHost *host, GuestMachine m
     for (size_t i = 0; direction < 0 && i < sizeof(writing) / sizeof(writing[0]); ++i)
         if (!strcmp(name, writing[i])) direction = 1;
     if (direction < 0) return;
-    GuestFileDescription *file = guest_fd_file(host->files, (int)(uint32_t)call->args[0]);
+    // A reference: a close on another thread may let the file go meanwhile (core/fd/fd_table.h).
+    GuestFileDescription *file = guest_fd_acquire(host->files, (int)(uint32_t)call->args[0]);
     if (!file) return;
     guest_file_note_drained(file, direction);
     const GuestFdResource *resource = guest_file_resource(file);
@@ -1293,6 +1284,7 @@ static void note_drained(KernelTask *task, const GuestHost *host, GuestMachine m
     if (task && task->process && task->process->instance && resource->ops && resource->ops->poll_description &&
         resource->ops->poll_description(resource->metadata, 0, &id) > 0)
         kernel_host_ready_drained(task->process->instance, id, direction);
+    guest_file_release(file);
 }
 
 // Runs a system call under the locks its entry in core/syscall_table.c names, and returns with
@@ -1330,7 +1322,8 @@ static inline __attribute__((always_inline)) GuestSyscallResult run_call(KernelT
     const GuestHost *previous = task->syscall_host;
     task->syscall_host = host;
     result = task->exiting ? (GuestSyscallResult){0} : dispatch(task, host, call);
-    if (cls == KSYS_LOCK_PATH && result.value == KERNEL_RESTART_EXCLUSIVE && !result.exited) {
+    if ((cls == KSYS_LOCK_PATH || cls == KSYS_LOCK_FILE) && result.value == KERNEL_RESTART_EXCLUSIVE &&
+        !result.exited) {
         kernel_lock_release(task);
         kernel_lock_acquire(task, KSYS_LOCK_FD);
         result = task->exiting ? (GuestSyscallResult){0} : dispatch(task, host, call);

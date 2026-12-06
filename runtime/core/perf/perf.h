@@ -36,7 +36,7 @@
 #include "core/event/wake.h"
 #include "core/guest.h"
 #include "core/host_sync.h"
-#include "core/task/cred.h"
+#include "core/task/ptrace.h"
 
 #include <stdatomic.h>
 #include <stdint.h>
@@ -181,10 +181,9 @@ typedef struct {
 
 // What permission to count another thread looks at (kernel_perf_open).
 typedef struct {
-    int32_t pid;    // the process the thread is of
-    int32_t parent; // that process's parent
+    int32_t pid; // the process the thread is of
     int dumpable;
-    KernelCredentials cred;
+    KernelPtraceCredentials cred;
 } KernelPerfTarget;
 
 // What a host does for perf events. Members return 0 or a negative Linux errno.

@@ -30,14 +30,16 @@ struct Instance;
 int kernel_files_pipe(struct Instance *instance, GuestFdTable *files, const GuestMemory *memory,
                       uint64_t output, uint64_t flags);
 
-// read, write, readv and writev of an open file: guest memory `vectors` (already checked) through
-// a staging buffer. The process locks are dropped while the file waits (KernelFiles.block).
-int64_t kernel_files_transfer(KernelFiles *files, const GuestMemory *memory, GuestFdResource resource,
+// read, write, readv and writev of open file `file`, which the caller holds a reference to: guest
+// memory `vectors` (already checked) through a staging buffer, at the file's position, under its
+// position lock where the file asks for one (KernelFileOps.atomic_position). The process locks are
+// dropped while the file waits (KernelFiles.block).
+int64_t kernel_files_transfer(KernelFiles *files, GuestFileDescription *file, const GuestMemory *memory,
                               const GuestIOVec *vectors, size_t count, int writing, int scalar);
 // pread, pwrite, preadv, pwritev and their v2 forms at an offset: the same, at file offset
 // `offset` (not negative), the file's own offset untouched. Check the description before the buffers.
 int kernel_file_positioned_error(const GuestFdResource *resource, int writing);
-int64_t kernel_files_transfer_at(const GuestMemory *memory, GuestFdResource resource, const GuestIOVec *vectors,
+int64_t kernel_files_transfer_at(GuestFileDescription *file, const GuestMemory *memory, const GuestIOVec *vectors,
                                  size_t count, int writing, int64_t offset);
 
 // chdir to `path`, a host string: for setting a process's first working directory.

@@ -207,9 +207,8 @@ static void close_socket_description(GuestFdResource resource, int explicit_clos
     if (tcp_hold && may_linger) (void)tcp_sync_transport(socket);
     socket_state_unlock(socket);
     Instance *instance = socket->instance;
-    if (instance && instance->fetch_socket && socket->file &&
-        instance->description_files[socket->description.index] == socket->file)
-        instance->description_files[socket->description.index] = NULL;
+    if (instance && instance->fetch_socket && socket->file && instance->description_files)
+        guest_description_forget(instance->description_files, socket->description.index, socket->file);
     if (socket->udp_watch.point) kernel_wake_unwatch(instance->wake, &socket->udp_watch);
     if (socket_is_tcp(socket)) kernel_wq_destroy(&socket->tcp_waiters);
     kernel_host_ready_unregister(&socket->readiness);
@@ -535,8 +534,9 @@ static void socket_watch_ready(SocketObject *socket, unsigned kind) {
 static void socket_description_created(void *obj, GuestFileDescription *file) {
     SocketObject *socket = obj;
     socket->file = file;
-    if (socket->instance && socket->instance->fetch_socket && kernel_object_valid(socket->description))
-        socket->instance->description_files[socket->description.index] = file;
+    if (socket->instance && socket->instance->fetch_socket && socket->instance->description_files &&
+        kernel_object_valid(socket->description))
+        guest_description_publish(socket->instance->description_files, socket->description.index, file);
 }
 
 static int publish_socket_state(SocketObject *socket, Instance *instance) {
@@ -682,12 +682,24 @@ int guest_socket_right_export(const GuestFdResource *resource, KernelObjectId *d
     return error;
 }
 
+static int right_install_adopting(const GuestSockets *sockets, Instance *instance, KernelObjectId description,
+                                  unsigned fd_flags);
+
 int guest_socket_right_install(const GuestSockets *sockets, Instance *instance, KernelObjectId description,
                                unsigned fd_flags) {
-    if (!instance || !instance->fetch_socket) return -LINUX_EOPNOTSUPP;
+    if (!instance || !instance->fetch_socket || !instance->description_files) return -LINUX_EOPNOTSUPP;
+    guest_description_adopt_lock(instance->description_files);
+    int fd = right_install_adopting(sockets, instance, description, fd_flags);
+    guest_description_adopt_unlock(instance->description_files);
+    return fd;
+}
+
+// Under the process's adopt lock (core/fd/fd_table.h): its wrapper of the description, or a new one.
+static int right_install_adopting(const GuestSockets *sockets, Instance *instance, KernelObjectId description,
+                                  unsigned fd_flags) {
     // The receiver's receipt keeps this generation live while checking its local alias table.
-    GuestFileDescription *file = instance->description_files[description.index];
-    if (file) return guest_fd_add_file(sockets->files, guest_file_retain(file), fd_flags);
+    GuestFileDescription *file = guest_description_find(instance->description_files, description.index);
+    if (file) return guest_fd_add_file(sockets->files, file, fd_flags);
 
     KernelObjects *objects = instance->objects;
     int error = kernel_object_hold(objects, description, objects->processes->self, 0);
@@ -967,6 +979,13 @@ static uint32_t filter_stream_readiness(uintptr_t native, uint32_t ready, void *
         else if (host_socket_stream_close_wait(native)) {
             atomic_fetch_or(&state->tcp_close, KERNEL_TCP_PEER_FIN);
             ready = (ready & ~GUEST_EVENT_HUP) | GUEST_EVENT_IN | GUEST_EVENT_RDHUP;
+            // Darwin can suppress POLLOUT when the same poll reports the peer's FIN.
+            // Sample the still-open write side separately so TCP backpressure is preserved.
+            if (!(ready & (GUEST_EVENT_OUT | GUEST_EVENT_ERR))) {
+                short writable;
+                if (!poll_handle((NativeSocket)native, POLLOUT, 0, &writable) && (writable & POLLOUT))
+                    ready |= GUEST_EVENT_OUT;
+            }
         }
     }
 #else
@@ -5179,10 +5198,13 @@ int64_t guest_socket_operation(const GuestSockets *sockets, GuestOperation op, c
             started = kernel_clock_monotonic_ns();
         }
     }
-    GuestFileDescription *file = guest_fd_acquire(sockets->files, (int)(uint32_t)args[0]);
-    if (!file) return -9;
+    // Under KSYS_LOCK_FILE for the calls that move data or look at the socket (core/syscall_table.c):
+    // a socket that is not KernelFileOps.concurrent sends the call back to run holding the
+    // process's tables alone.
+    GuestFileDescription *file;
+    int64_t result = guest_fd_use(sockets->files, (int)(uint32_t)args[0], &file);
+    if (result) return result;
     GuestFdResource resource = *guest_file_resource(file);
-    int64_t result;
     if (op == GUEST_RECVMMSG) result = receive_socket_batch(sockets, &resource, args, timeout, started);
     else if (op == GUEST_SENDMMSG) result = send_socket_batch(sockets, &resource, args);
     else if (guest_socket_resource(resource)) {

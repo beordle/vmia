@@ -22,6 +22,7 @@ _Static_assert(offsetof(__typeof__(table), entries) == X86_TABLE_ENTRIES, "the t
 
 enum {
     TABLE_SLOT = 0x100,  // holds the table's address
+    SHARED_CELLS = 0x108, // 0: one thread runs the code (X86TranslateRequest.shared_cells_slot)
     EMPTY_HEADER = 0x110, // a header no key matches, where an unused cell points
     BLOCK_A = 0x200,
     BLOCK_B = 0x300,
@@ -96,6 +97,7 @@ int main(void) {
         .syscall_tramp = (uintptr_t)test_exit,
         .trap_tramp = (uintptr_t)test_exit,
         .table_slot = (uintptr_t)code + TABLE_SLOT,
+        .shared_cells_slot = (uintptr_t)code + SHARED_CELLS,
         .cell_top = cell + 8,
         .immutable = 0,
     };

@@ -12,7 +12,9 @@ struct ShadowWatchPage {
     uint8_t alias;       // a writable view of shared code (object, offset): writes drop that code
     uint8_t trusted;     // writable for good, its code dropped by the guest's word (watch.h, "Trust")
     uint8_t distrusted;  // was trusted, and its code changed without a word: never again
+    uint8_t checked;     // writable for good, its code checks its bytes (watch.h, "Checked pages")
     uint32_t burst;      // faults in a row (watch.h)
+    uint32_t releases;   // times it was released, toward SHADOW_WATCH_HOT
     uint32_t confirmations; // times every write the page took was then named by the guest
     uint64_t *pending;   // its lines written (and seen) since, not named yet: a bit per SHADOW_WATCH_LINE
     int64_t audited_ns;  // trusted: when its code was last checked
@@ -102,7 +104,7 @@ static ShadowWatchPage *watch(ShadowWatch *w, uint64_t page, int shared, int *ad
         *added = 1;
     }
     p->shared |= (uint8_t)shared;
-    if (!p->protected_ && !p->trusted && !w->host_writers) {
+    if (!p->protected_ && !p->trusted && !p->checked && !w->host_writers) {
         if (protect(w, p, 0)) {
             if (*added) {
                 *slot = p->next;
@@ -123,7 +125,7 @@ int shadow_watch_arm(ShadowWatch *w, uint64_t page) {
     update_busy(w);
     if (!p) return -1;
     p->burst = 0;
-    return added;
+    return p->checked ? SHADOW_WATCH_CHECK : added;
 }
 
 int shadow_watch_release(ShadowWatch *w, uint64_t page) {
@@ -146,7 +148,7 @@ int shadow_watch_release(ShadowWatch *w, uint64_t page) {
 
 int shadow_watch_page_state(const ShadowWatch *w, uint64_t page) {
     const ShadowWatchPage *p = find_page(w, page);
-    return !p ? 0 : p->trusted ? 3 : p->protected_ ? 1 : 2;
+    return !p ? 0 : p->trusted ? 3 : p->checked ? 4 : p->protected_ ? 1 : 2;
 }
 
 // ---- Trust -------------------------------------------------------------------------------------
@@ -457,6 +459,11 @@ static ShadowWatchResult fault(ShadowWatch *w, uint64_t address, const ArchStore
     if (protect(w, p, 1)) return SHADOW_WATCH_GUEST; // the page cannot be written: the guest's fault, not a retry forever
     p->protected_ = 0;
     ++w->stats.releases;
+    if (++p->releases >= SHADOW_WATCH_HOT && w->ops->check && !w->ops->verify && !p->shared && !p->alias) {
+        // Hot: checked from now on (its code, which does not check its bytes, is gone already).
+        p->checked = 1;
+        ++w->stats.checked;
+    }
     return SHADOW_WATCH_RETRY;
 }
 

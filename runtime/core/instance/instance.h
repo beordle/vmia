@@ -152,7 +152,7 @@ struct Instance {
     KernelSharedEvents *events;
     KernelHostReadyLocal *host_ready;
     KernelSharedSockets *inet_sockets;
-    GuestFileDescription **description_files; // weak wrappers by instance ID, under the guest FD lock
+    GuestDescriptionFiles *description_files; // this process's wrappers by object index (core/fd/fd_table.h)
     int (*export_socket)(Instance *instance, KernelObjectId description, uintptr_t socket);
     int (*fetch_socket)(Instance *instance, KernelObjectId description, uintptr_t *socket);
     // Native transports retained by the broker for an open socket description's lifetime.
@@ -244,7 +244,8 @@ typedef struct {
     KernelFutexShared futexes;
     KernelHostReadyLocal host_ready;
     KernelPerf perf;
-    GuestFileDescription *description_files[KERNEL_OBJECTS];
+    GuestDescriptionFiles description_files;
+    GuestFileDescription *description_entries[KERNEL_OBJECTS];
     KernelTmpFs tmpfs_rights_views[KERNEL_TMPFS_MOUNTS];
 } KernelLocalInstance;
 

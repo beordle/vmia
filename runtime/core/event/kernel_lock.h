@@ -44,9 +44,18 @@ typedef enum {
     // or KernelFileOps.concurrent) returns KERNEL_RESTART_EXCLUSIVE: the dispatcher runs it again
     // as KSYS_LOCK_FD.
     KSYS_LOCK_PATH,
+    // Guest memory, and an open file the call takes a reference to (guest_fd_use, Linux's fdget)
+    // and uses without changing what a descriptor names: read, write, lseek, their vector and
+    // positioned forms, and the socket calls that move data or look at the socket. Holds what
+    // KSYS_LOCK_PATH holds and runs beside the calls of both classes, threads of a process each
+    // on its own file or on one; the file keeps its state under locks of its own
+    // (KernelFileOps.concurrent). Unlike a path call it resolves no path, so the mount table may
+    // be anything; a file that is not concurrent sends it back with KERNEL_RESTART_EXCLUSIVE.
+    KSYS_LOCK_FILE,
 } KernelLockClass;
 
-// What a KSYS_LOCK_PATH call returns to be run again as KSYS_LOCK_FD (no Linux errno is so large).
+// What a KSYS_LOCK_PATH or KSYS_LOCK_FILE call returns to be run again as KSYS_LOCK_FD (no Linux
+// errno is so large).
 enum { KERNEL_RESTART_EXCLUSIVE = -0x7fff };
 
 typedef enum {
@@ -56,7 +65,7 @@ typedef enum {
     KERNEL_LOCKS_HOST,
     // Classes take, each for the whole call (the Linux x86-64 and Windows x64 workers):
     //   mm       read for MM_READ and SIGNAL; write for MM_WRITE and ALL
-    //   files    read for PATH; write for FD, MM_WRITE and ALL
+    //   files    read for PATH and FILE; write for FD, MM_WRITE and ALL
     //   signals  SIGNAL and ALL
     // `files` stands in for the read side of `mm`: everything that changes the address space
     // holds it for writing too, so a call that holds `files` either way finds the address space
@@ -94,7 +103,8 @@ enum {
 };
 
 // Whether the task's system call holds the descriptor table and mount table only for reading
-// (KSYS_LOCK_PATH): what it may not change, it hands back with KERNEL_RESTART_EXCLUSIVE.
+// (KSYS_LOCK_PATH, KSYS_LOCK_FILE): what it may not change, it hands back with
+// KERNEL_RESTART_EXCLUSIVE.
 int kernel_lock_files_shared(const struct KernelTask *task);
 
 // Initializes the locks of a process in `mode`, before any of its threads runs.
