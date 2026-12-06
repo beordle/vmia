@@ -151,6 +151,7 @@ static int device_stat(void *object, KernelStat *out) {
 static void device_close(void *object) { free(object); }
 
 static const KernelFileOps device_ops = {
+    .concurrent = 1,
     .scope = KSCOPE_PROCESS,
     .read = device_read,
     .write = device_write,
@@ -364,6 +365,7 @@ static int devfs_statfs(void *instance, KernelFsNode dir, const char *path, Kern
 }
 
 const KernelFsOps kernel_devfs_ops = {
+    .concurrent = 1,
     .open = devfs_open,
     .stat = devfs_stat,
     .statfs = devfs_statfs,

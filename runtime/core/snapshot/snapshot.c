@@ -1081,6 +1081,9 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
 }
 
 void kernel_snapshot_freeze(KernelTask *control) {
+    // The descriptor table and the file state (FD), then the thread list (SIGNAL), in the order
+    // of the hierarchy.
+    kernel_lock_acquire(control, KSYS_LOCK_FD);
     kernel_lock_acquire(control, KSYS_LOCK_SIGNAL);
     kernel_lock_host(control); // a worker that locks for itself (KERNEL_LOCKS_HOST)
     kernel_signal_freeze(control);

@@ -2,6 +2,7 @@
 #define ELF_RUNTIME_CORE_NET_SOCKET_STATE_H
 
 #include "core/net/identity.h"
+#include "core/net/sockopt.h"
 #include "core/net/socket_options.h"
 #include "core/instance/instance_limits.h"
 #include "core/event/wake.h"
@@ -57,6 +58,7 @@ typedef struct {
     int pending_error; // guest errno deferred by a receive batch or a datagram queue query
     // Both fields are zero for an unbounded wait. A negative second means no wait.
     KernelTimeval receive_timeout, send_timeout;
+    KernelInetOptions options; // core/net/sockopt.h: the internet options the host socket cannot keep
     int32_t association_owner; // process performing UDP ASSOCIATE while the lock is dropped
     _Atomic uint32_t association_ready;
     uint8_t pin_attempted, data_pinned;

@@ -1314,14 +1314,17 @@ static int64_t procfs_readlink(void *instance, KernelFsNode dir, const char *rel
     }
     if (what != DIR_FD || !slash) return -LINUX_EINVAL;
     int fd = descriptor_number(slash + 1);
-    const GuestFdResource *resource = fd < 0 ? NULL : guest_fd_get(proc_fds(fs), fd);
-    if (!resource) return -LINUX_ENOENT;
+    // With a reference: a close beside this readlink may let the file go (core/fd/fd_table.h).
+    GuestFileDescription *file = fd < 0 ? NULL : guest_fd_acquire(proc_fds(fs), fd);
+    if (!file) return -LINUX_ENOENT;
+    const GuestFdResource *resource = guest_file_resource(file);
     // A file of a mounted file system has its path; any other object names itself.
     if ((!files || kernel_files_describe_file(files, resource, link, sizeof(link))) &&
         (!resource->ops || !resource->ops->describe ||
          resource->ops->describe(resource->metadata, link, sizeof(link))) &&
         (!fs->describe_host_fd || fs->describe_host_fd(*resource, link, sizeof(link))))
         snprintf(link, sizeof(link), "anon_inode:[fd-%d]", fd);
+    guest_file_release(file);
     return copy_link(link, out, cap);
 }
 
@@ -1343,6 +1346,7 @@ static int procfs_snapshot(void *instance, KernelFsSnapshot *out) {
 }
 
 const KernelFsOps kernel_procfs_ops = {
+    .concurrent = 1,
     .open = procfs_open,
     .stat = procfs_stat,
     .statfs = procfs_statfs,

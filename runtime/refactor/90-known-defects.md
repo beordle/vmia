@@ -86,6 +86,7 @@
 | ~~Blocked signals the guest ignores on the Linux worker~~ | Fixed: core tells the host to drop a signal the guest ignores only while no thread of the process blocks it (core/task/sys_signal.c, "What the host catches"; `KernelProcess.ignored`, `ignored_caught`). A thread that blocks an ignored signal has the host catch it, at the cost of a fence when its mask grows and one `rt_sigaction` the first time (1M block and unblock pairs: about 170 ns a call before and after); a new disposition looks at every thread's mask again. As on Linux, a thread that waits for a signal it does not block (`sigtimedwait` unblocks the set only while it waits) does not keep it: Linux's `real_blocked` is the mask before the wait. Unit test tests/core/test_signal.c `check_ignored_routes`, smoke.c `signal-ignored-blocked` (`SIGUSR1` and `SIGCHLD` ignored and blocked, sent by a child, taken by `sigtimedwait`, both engines). The Windows workers have no host routes: every signal reaches `kernel_signal_post`, which keeps a blocked one. The host keeps catching an ignored signal a thread unblocked until its disposition changes again; the kernel drops it as it arrives | |
 | ~~`/proc/<pid>` of other processes~~ | core/fs/procfs.c | Fixed: `/proc` lists every process of the table, and each pid serves `stat`, `status`, `comm`, `cmdline`, `exe` and `task/<tid>` from it (guest pid, ppid, pgrp, sid, state, threads, exit code). The table owns what another process could only tell from its memory: a process publishes its program's path and command line (`KernelPidProgram`, 256 bytes each, cut at a whole byte with a NUL) at its start and at each `execve` (`kernel_process_show`), and a fork inherits its parent's. A process's own `/proc/self` still reads its own (`KernelProcFs`, a 4096-byte command line). A zombie's `cmdline` is empty and its `exe` is `ENOENT`, as on Linux. What only another process's memory or descriptors could answer (`environ`, `maps`, `statm`, `limits`, `auxv`, `cwd`, `fd/`) is `EACCES`, as Linux answers for a process that is not dumpable |
 | What `/proc/<pid>` of another process leaves out | `vsize` and `rss` read 0 (busybox `ps` shows such a process as `W`, a kernel thread); `cmdline` and `exe` stop at 256 bytes (a longer `exe` reads `ENOENT`); `Uid`/`Gid` are the reader's (the table keeps no credentials); `tty_nr` is 0; `utime`/`stime` are those the table recorded at exit; the state is `R`, or `S` from the moment the thread sleeps in an interruptible wait until it wakes (`kernel_task_sleeping`, published by the outermost `kernel_block_begin`, after the checks that could end the call at once: smoke `proc-state-*`, LTP futex_wait07), so a call that only may wait (a read of a regular file, `fsync`) shows `S` while it lasts and Linux's `D` never shows; `thread-self` names the process, not the thread; without a table (macOS, Windows ARM64) only the process itself is listed; on Windows no process reads `T` (it cannot stop one), and a program exec'd through `/proc/self/exe` shows that path for `exe`, since its file is a host file no guest mount names | Publish credentials, memory sizes and the controlling terminal in the table when a tool needs them |
+| A parent's `wait4` on the Linux worker that never returns | Seen in check L on origin/main (46e8c6a's parent f0ce8a3, `shadow-spawn`) and on the merged tree (`shadow-smoke`, after `preadv-pipechild`): the parent waits in `kernel_ptable_wait` (`wait_children`, `host/linux/process_table.c`) for a child whose host process is already gone, the reaper thread idle in `waitid`, and the zygote waiting for its next request; three of four check L runs on 2026-12-05 met it, two of them in `shadow-spawn`. A later run stopped in `shadow-smoke_pie` (the same output) with its guest process's threads in futex waits and a host process of its in `recvmsg` on a socket; that one was not traced to `kernel_ptable_wait`, so it may be another fault. Neither the exit nor its notice reaches the table's waiter | Find where the child's end is lost between the reaper and the table (a notice sent before the waiter's `seen` was taken?) |
 | macOS orphans' `getppid` | The supervisor's table (macos/instance_jobs.c) reparents orphans to pid 1, which is not a process there: `getppid` reads 0, where the old job table answered 1 | Mark the instance's first process a child subreaper |
 
 ### The instance broker (refactor/13-broker.md)
@@ -189,6 +190,7 @@ macOS 和 Windows 上的原地执行（macOS 的原地静态 PIE、双映射 JIT
 
 | 待办 | 现状 | 处理 |
 | --- | --- | --- |
+| wine 下 `jit churn`（代码空间回收，`ELFRUN_SHADOW_BANKS=6:65536`）约 10% 的运行里 guest 以状态 11 退出 | 合并前（0b8e0d8）20 次失败 2 次，合并 ofd-instance、conformance-net 后 10 次失败 1 次，频率相同；Linux worker 上不出现 | 未查。疑与回收时另一个线程仍在旧代码里有关（Windows 上靠 SuspendThread 踢线程）。检查 S 失败时单独重跑确认 |
 | ~~Windows x64 影子构建接入翻译缓存和指令策略~~ | 已完成：`--insn-policy`、`--cpu` 经 `x86_shadow_configure` 与 Linux 同一处读。翻译缓存一半已随 AOT 退役消除（05-engine.md"AOT 退役"）；`--engine` 只接受 `shadow`，`aot`、`aot-wait` 警告后照样运行 | — |
 | ~~Windows 的缓存条目不共享页~~ | 已随 AOT 退役消除（05-engine.md"AOT 退役"）：没有缓存条目了 | — |
 | ~~缓存条目由 worker 写~~ | 已随 AOT 退役消除（05-engine.md"AOT 退役"）：没有翻译缓存，worker 不再写下别的运行会执行的代码；Windows 启动器的缓存目录和 `vmiaContentCache` 能力一并删除 | — |
@@ -259,9 +261,26 @@ Guest sockets are host sockets. Those on the guest's own addresses (loopback, th
 | Windows `TIME_WAIT` holds a guest TCP port | the liveness probe (`host_name_free`) cannot bind past `TIME_WAIT` without `SO_REUSEADDR`, which Windows treats differently | probe with `SO_EXCLUSIVEADDRUSE`, or record closes |
 | A socket that leaves the loopback network | a TCP socket bound to a guest address and then connected outside takes a new host socket: options set before are lost, its local port is the host's | replay the options |
 | Published ports on Windows and macOS | only the Linux worker reads `ELFRUN_PUBLISH` | a launcher option |
+| A connection whose client closed before `accept` | the listener admits a connection by looking its host peer up in the loopback table (`loopback_admit`); a connected TCP socket's name leaves the table as it closes (`loopback_release`), so a client that connects and closes before the listener's `accept` runs is taken for a host process: the connection is dropped and `accept` goes on waiting. LTP `accept02` hangs about one run in three | keep a closed connection's name until its listener has accepted it or closed |
 | `/proc/net/tcp` lists listeners only | connections are not in the table | record connections in the table |
 | `sethostname` and a per-instance identity | the identity is a build-time constant | an identity per instance, set by the launcher |
 | IPv6 on eth0, and the gateway over IPv6 | eth0 has no IPv6 address; an outside IPv6 socket reports `::` as its address | give eth0 an IPv6 address |
+
+### Socket options
+
+What an internet socket's options read back, their defaults, ranges and errors are Linux's, on every host (`core/net/sockopt.c`, kept in the socket's `KernelSocketState` in `core/net/socket.c`, so processes that share the socket see the same; an accepted connection takes its listener's). `SO_RCVTIMEO`, `SO_SNDTIMEO`, `SO_LINGER`, `SO_RCVLOWAT`, `SO_SNDLOWAT`, the `SO_TIMESTAMP*` options, `SO_DOMAIN` and `SO_PROTOCOL` are `core/net/socket.c`'s own (10-network.md) and act in core's waits and close. The others are handed to the host socket in one place (`host_apply` in `core/net/socket.c`); where the host has no such option, or refuses the value, the value is kept and reads back but does not act:
+
+| Option | Linux host | Windows | macOS |
+| --- | --- | --- | --- |
+| `SO_PRIORITY` | yes | kept only | kept only |
+| `TCP_CORK` | yes | kept only | `TCP_NOPUSH` |
+| `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT` | yes | yes | `TCP_KEEPALIVE` for the idle time |
+| `TCP_SYNCNT`, `TCP_LINGER2`, `TCP_QUICKACK` | yes | kept only | kept only |
+| `TCP_USER_TIMEOUT` | yes | `TCP_MAXRT`, whole seconds; 0 leaves the host's as it was | `TCP_RXT_CONNDROPTIME`, the same |
+| `IP_TOS`, `IP_TTL`, `IP_MULTICAST_*`, `IP_ADD_MEMBERSHIP`, `IP_DROP_MEMBERSHIP`, `IPV6_TCLASS` | yes | yes | yes |
+| `TCP_INFO` | the host's | made up: the state (only `ESTABLISHED`, `SYN_SENT`, `LISTEN`, `CLOSE`), the host's segment size, Linux's initial window of 10; the rest 0 | the same as Windows |
+
+Also: an interface of the guest's other than `lo` (`IP_MULTICAST_IF`, a membership's) is the host's default interface (`INADDR_ANY`), `lo` the host's loopback; a membership the host refuses fails with its error. Options set on a socket whose host socket is replaced (`renew_handle`, above) are not replayed; a TCP socket whose transport is replaced (`copy_tcp_transport_options` in `core/net/socket.c`) keeps only the host options that function copies (`SO_REUSEADDR`, `SO_KEEPALIVE`, `TCP_NODELAY`, `SO_REUSEPORT`, `TCP_NOPUSH`, `IPV6_V6ONLY` and the buffer sizes), not the others `host_apply` set, though they still read back.
 
 ## AF_UNIX (14-unix-sockets.md)
 
@@ -345,6 +364,22 @@ Objects whose state Linux shares between processes but a worker keeps per proces
 | Other processes' attributes and per-process limits (G9) | `prlimit` of another pid `EPERM`, `setpriority` and `setitimer` `ENOSYS`, `setrlimit` keeps only `RLIMIT_CORE`, no pidfd, `/proc/PID/fd` of another process `EACCES` | rlimits and priorities in the process table |
 | inotify never fires (G10) | `core/sys_misc.c` `inotify_init_guest` | A watch table by object identity beside the dcache journal |
 
+## Process locks (23-roadmap.md 1.2)
+
+The Linux x86-64, Windows x64 and macOS x86-64 workers run `KERNEL_LOCKS_FINE` (macOS x86-64 only compiled, not run on a Mac): path and descriptor-reading calls (`KSYS_LOCK_PATH`: open, stat, getdents, readlink, getcwd, close, the descriptor commands of fcntl) hold the process's `files` only for reading and run beside each other; the descriptor table has its own spin lock (`GuestFdTable.lock`), the signal dispositions their own mutex (`KernelLocks.signals`). `files` stands in for the read side of `mm` (what changes the address space holds both), so each of these calls takes one lock. What is left:
+
+| Problem | Where | Fix |
+| --- | --- | --- |
+| Mount table and cwd are behind a read-write lock, not immutable versions | `KernelLocks.files` read side (`core/event/kernel_lock.h`): readers take a writer-preferring rwlock (on Linux a futex word, one atomic operation each way); mount, chdir, umask, the descriptor-replacing calls (dup2, execve) and everything that changes the address space take it for writing. A deviation from the roadmap's "publish a new version, readers lock nothing" | Mount views and cwd as reference-counted immutable objects swapped by one atomic store |
+| mmap, munmap and mprotect stop the file calls | Since `files` stands in for `mm` read, MM_WRITE holds `files` for writing: a thread changing its mappings waits for path calls under way and holds back new ones, as it held back every call under the old single lock | Path calls that copy guest memory without `mm` (fault-tolerant copies, as Linux's `copy_from_user`), then MM_WRITE without `files` |
+| File systems that are not `KernelFsOps.concurrent` run alone | overlay, indexfs, imagefs, FUSE: a `KSYS_LOCK_PATH` call that reaches one (or any call while one is mounted, detached ones included, `kernel_files_concurrent`) is restarted as `KSYS_LOCK_FD` (`KERNEL_RESTART_EXCLUSIVE`). io.walk-overlay and io.walk-image threads therefore do not scale | Make their own caches safe under the read side, then set the flag |
+| Closing an open file that is not `KernelFileOps.concurrent`, and the other fcntl commands, hold the table alone | `guest_fd_close_concurrent` refuses (sockets, pipes, epoll, eventfd: their release paths touch other process state); fcntl other than `F_DUPFD*`, `F_GETFD`, `F_SETFD`, `F_GETFL` restarts as FD | Audit each object's release path |
+| The mount namespace changed since the process last took it in | `kernel_files_sync` does nothing under the read side; such a call restarts as FD, which syncs | — (rare) |
+| dcache hot entries still meet on a stripe | `core/fs/dcache.c`: lookups take one of 64 bucket spin locks; structural changes take the global lock, then the stripe. Threads that resolve the same directory (`/`, the walk's root) spin on one stripe; no RCU walk (18-path-resolution.md 10) | Seqcount lookups without the stripe lock |
+| read, write and the rest of the descriptor calls are still FD | `core/syscall_table.c`: read, write, lseek, ioctl, dup2, ftruncate hold `files` for writing, so threads doing I/O on different descriptors still run one at a time | Per-description position locks (as getdents has) and the same restart for non-concurrent files |
+| macOS ARM64 and Windows ARM64 | `KERNEL_LOCKS_HOST`: the host's own process lock around every call | Adopt `KernelLocks` there |
+| macOS x86-64 file systems are not concurrent | The proxy file system and the rootfs on macOS do not set `KernelFsOps.concurrent`, so every path call there restarts as FD and runs alone, as before the split | Set the flag once their caches are checked under the read side |
+
 ## 应用矩阵（tests/apps）
 
 `tests/apps/apps.py` 在 Alpine 3.21 x86-64 的 rootfs 里运行真实应用（Go、Java、sqlite、redis、nginx、pip、apk、gcc、postgres、node），原生一遍、vmia 一遍，比较结果（`tests/apps/README.md`；`check_build.sh --only T`）。以下是它找到的问题。
@@ -400,6 +435,7 @@ Windows x64 的异步抢占由翻译块入口轮询，信号在调度栈交付�
 | 缺口 | 需要的应用 | 现象 | 处理 |
 | --- | --- | --- | --- |
 | Go 高并发 HTTP 回环 | go.stress | CrossOver 上并行回归期间出现过等待响应头超过 30 秒。单独运行同一段 HTTP 负载时，32 个并发客户端完成 1,600 次请求。最终构建独占运行完整负载，默认异步抢占、`GOMAXPROCS=2`，退出 0 且摘要正确 | 区分并行时的负载压力和网络等待 |
-| Windows `fork` 的描述符不共享 tmpfs 偏移 | sqlite.wal（`reads.N` 在 `/tmp`） | 子进程的写从偏移 0 开始，互相覆盖：读者的输出只剩 80 行（Linux 2000 行）；RESULT 不受影响，矩阵判为通过 | 见上文"tmpfs：Windows `fork` 的描述符不共享偏移" |
+| Go 的异步抢占（SIGURG）后运行时状态损坏 | go.stress、go.build、go.test-sync、go.test-nethttp（go.test-time 时过时不过） | `SIGSEGV ... runtime.(*unwinder).next`（`addr=0x118`，在 GC 的 `scanstack` 里）、`fatal error: G waiting list is corrupted`、`fatal error: fault`，时有时无；`GODEBUG=asyncpreemptoff=1` 时 go.stress 三次全过，默认三次失败两次；绑到一个 CPU（`taskset -c 0 wine ...`）不改善，四次全失败。与上文已修的多 CPU 竞争（直接跳转的链接、写监视）不是一回事：链接的撕裂要两个 CPU 同时取指和改写，Go 没有可写的代码也就没有写监视；修了那两个之后的 Windows worker 仍待复查 | Go 把信号上下文里的 PC 压到 goroutine 栈上、改 PC 为 `asyncPreempt`；kick（`worker/win32_x86_64.c` 的 `kick_thread`：SuspendThread、`x86_shadow_steer` 到安全点）之后交给处理函数的上下文，Go 由它恢复或回溯时走进了不该走的帧。需要在 Windows worker 上对照 Linux worker 的安全点取上下文的方式查：处理函数看到的 RIP/RSP 是否就是被打断的那条 guest 指令的。单独立项。main 上的最终构建独占运行 go.stress（默认异步抢占）退出 0，见上一行；两边合并后没有在 wine 下复跑 |
+| ~~Windows `fork` 的描述符不共享 tmpfs 偏移~~ | sqlite.wal（`reads.N` 在 `/tmp`） | 子进程的写从偏移 0 开始，互相覆盖：读者的输出只剩 80 行（Linux 2000 行）；RESULT 不受影响，矩阵判为通过 | 已修（实例对象号，见上文"tmpfs：Windows `fork` 的描述符不共享偏移"）；应用矩阵没有在 wine 下复跑 |
 | Windows `fork` 不继承 socket | go.test-osexec 的 `TestExtraFilesRace`（`ExtraFiles` 传监听 socket） | 子进程的 fd 3 是 `EBADF` | 见上文"Windows `fork` 的限制" |
-| `SO_DOMAIN`、`SO_ACCEPTCONN` | 尚未遇到（两个 worker 都是 `ENOPROTOOPT`） | — | 小问题 |
+| ~~`SO_DOMAIN`、`SO_ACCEPTCONN`~~ | ~~尚未遇到（两个 worker 都是 `ENOPROTOOPT`）~~ | — | 已消除：internet socket 由 `core/net/socket.c` 回答（`SO_ACCEPTCONN` 交给主机），`AF_UNIX` 由 `core/net/unix_socket.c` |

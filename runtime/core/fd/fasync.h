@@ -44,6 +44,8 @@ int64_t kernel_fasync_fcntl(KernelTask *task, GuestFdTable *table, const GuestMe
 int kernel_fasync_set(KernelTask *task, GuestFdTable *table, int fd, int on);
 // Whether O_ASYNC is set on the open file at `fd`, for F_GETFL.
 int kernel_fasync_on(GuestFdTable *table, int fd);
+// The same of an open file the caller holds a reference to (guest_fd_acquire).
+int kernel_fasync_file_on(GuestFileDescription *file);
 void kernel_fasync_update(GuestFileAsync *state, const GuestFileAsync *values, unsigned fields);
 // A restored subscription can only name an owner that survived in its guest namespace.
 void kernel_fasync_restore_owner(struct KernelProcessTable *table, GuestFileAsync *owner, int legacy);

@@ -168,6 +168,7 @@ static int blob_restore(KernelSnapshotRestore *restore, uint32_t version, Snapsh
 const KernelSnapshotFileKind kernel_generated_snapshot_kind = {KERNEL_SNAPSHOT_FILE_GENERATED, 0, blob_restore, NULL};
 
 static const KernelFileOps blob_ops = {
+    .concurrent = 1,
     .scope = KSCOPE_PROCESS,
     .snapshot = blob_snapshot,
     .read = blob_read,
@@ -273,6 +274,7 @@ static void listing_close(void *object) {
 }
 
 static const KernelFileOps listing_ops = {
+    .concurrent = 1,
     .scope = KSCOPE_PROCESS,
     .read = listing_read,
     .getdents = listing_getdents,

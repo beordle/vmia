@@ -1267,6 +1267,7 @@ static void file_close(void *object) {
 static int file_reopen(void *object, uint64_t flags, GuestFdResource *out);
 
 static const KernelFileOps file_ops = {
+    .concurrent = 1,
     .scope = KSCOPE_INSTANCE,
     .description_created = file_description_created,
     .after_fork = file_after_fork,
@@ -1791,6 +1792,7 @@ static int tmpfs_snapshot(void *instance, KernelFsSnapshot *out) {
 }
 
 const KernelFsOps kernel_tmpfs_ops = {
+    .concurrent = 1,
     .open = tmpfs_open,
     .stat = tmpfs_stat,
     .statfs = tmpfs_statfs,
