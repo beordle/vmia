@@ -982,6 +982,12 @@ static int file_stat(void *object, KernelStat *out) {
     return 0;
 }
 
+// A tmpfs file's times are the guest clock's to the nanosecond (now).
+static int64_t file_time_granularity(void *object) {
+    (void)object;
+    return 1;
+}
+
 static int file_statfs(void *object, KernelStatfs *out) {
     TmpFile *file = object;
     lock(file->fs);
@@ -1292,6 +1298,7 @@ static const KernelFileOps file_ops = {
     .reopen = file_reopen,
     .set_flags = file_set_flags,
     .stat = file_stat,
+    .time_granularity = file_time_granularity,
     .statfs = file_statfs,
     .fsync = file_fsync,
     .fcntl = file_fcntl,

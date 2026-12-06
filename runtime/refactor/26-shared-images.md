@@ -25,7 +25,20 @@ Linux 内核没有这个问题：映像是文件的私有映射，没写过的�
 这是共享的正确性所在：一个进程拿到的映像必须是它 `execve` 时文件的内容。
 
 - **键。** 文件的 dev、ino、size、mtime、ctime，加上布局（页大小、映像跨度）。任何写入都改 ctime，所以文件变了，键就变了，查不到旧映像。
-- **时钟太粗时的竞争。** 文件系统的时间戳可能很粗（ext4 是内核的 jiffies 粒度，FAT 更粗）：同一个时间刻度内写两次，ctime 不变。所以只在文件最后一次改动**早于开始读它 3 秒**（`KERNEL_IMAGE_SETTLED_NS`）时才发布映像：此后的任何写入，ctime 都必然大于记录的 ctime，键必然不同。这是 git 处理"racily clean"索引项的办法。刚写出来就运行的文件（编译后立即运行）照旧各拷各的。
+- **时钟太粗时的竞争。** 不读文件内容算摘要（Electron 177 MB，每次 exec 都读一遍和拷贝差不多贵），只看时间戳变没变。但时间戳有刻度：同一个刻度内写两次，ctime 不变。所以只在文件最后一次改动**早于开始读它超过一个刻度**时才发布映像：此后的任何写入，ctime 都必然大于记录的 ctime，键必然不同（git 处理"racily clean"索引项的办法）。读的时刻在 stat 之前取（`kernel_file_load`），所以 stat 之后的写入也必然在这个时刻之后。
+- **刻度由文件系统报告**（`KernelFileOps.time_granularity`，纳秒）：
+
+| 文件 | 刻度 | 依据 |
+| --- | --- | --- |
+| 我们的 tmpfs | 1 ns | 时间取自 guest 时钟（`kernel_clock_realtime_ns`），精确到纳秒 |
+| 镜像文件系统（imagefs） | 0 | 文件从不改变，总是可以发布 |
+| Linux 宿主：ext2/3/4、xfs、btrfs、f2fs、tmpfs、zfs、ntfs3 | 内核粗时钟的刻度（`clock_getres(CLOCK_REALTIME_COARSE)`，常见 1–4 ms） | 这些文件系统用内核的粗时钟打时间戳 |
+| Linux 宿主：exfat / vfat / hfsplus、iso9660 | 10 ms / 2 s / 1 s | 格式本身的精度 |
+| macOS 宿主：apfs / exfat / hfs / msdos | 1 µs / 10 ms / 1 s / 2 s | 同上 |
+| Windows 宿主：NTFS、ReFS / exFAT / FAT | 系统时间的步长（`GetSystemTimeAdjustment`，常见 15.6 ms） / 10 ms / 2 s | NTFS 用系统时间打时间戳 |
+| 其他（NFS、SMB、FUSE、9p 等） | 未知，按 3 秒（`KERNEL_IMAGE_UNKNOWN_GRANULARITY_NS`） | 比最粗的 FAT 2 秒再多一点；设长了只是没缓存 |
+
+  刚写出来、一个刻度内就运行的文件（编译后立即运行）照旧各拷各的。
 - **读的过程中被改。** stat 在读文件之前记下（`KernelFileBytes.status`、`read_ns`），拷完再 stat 一次；不一致就不发布。装载时再 stat 一次，和规划 ELF 时的不一致（规划之后文件被换了）就不共享，照旧拷贝。
 - 文件系统自己的身份不可靠时（FUSE 守护进程报假的 ctime）和 Linux 页缓存一样信任它报的属性。
 

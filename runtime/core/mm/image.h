@@ -22,10 +22,11 @@
 //
 // When an image is the file's. A slot's bytes are what the file held when it was copied; they are
 // the file's for as long as its identity does not change, which a write changes (ctime). A write
-// in the same tick of a coarse file system clock as the one before it would not, so an image is
-// published only when the file's last change is KERNEL_IMAGE_SETTLED_NS older than the copy (as
-// git treats a "racily clean" index entry), and only when its identity is the same before and
-// after the copy (no write raced it). Otherwise the process maps its copy alone, as before.
+// in the same tick of the file system's clock as the one before it would not, so an image is
+// published only when the file's last change is older than its bytes' read by more than that tick
+// (KernelFileOps.time_granularity, which the file system reports; as git treats a "racily clean"
+// index entry), and only when its identity is the same before and after the copy (no write raced
+// it). Otherwise the process maps its copy alone, as before.
 //
 // Ownership. A process holds an image's object (core/instance/object.h, KERNEL_OBJECT_IMAGE) while
 // a region of its memory maps it: GuestRegion.object of a private mapping names the image its
@@ -53,11 +54,11 @@ enum {
     KERNEL_IMAGES = 64,
 };
 #define KERNEL_IMAGE_IDLE_BYTES (UINT64_C(256) << 20)
-// How much older than the read a file's last change must be for its image to be published: more
-// than the coarsest file system clock's tick (FAT's mtime, 2 s; ext4's is about 4 ms, NTFS's
-// 100 ns), so that any later write changes ctime. Too long costs nothing but a cache miss: a file
-// changed this lately is copied for its process alone, as every image was before.
-#define KERNEL_IMAGE_SETTLED_NS (INT64_C(3) * 1000000000)
+// How coarse the change times of a file whose file system does not say are taken to be
+// (KernelFileOps.time_granularity): more than the coarsest clock of a file system that keeps them
+// (FAT's, 2 s). Too long costs nothing but a cache miss: a file changed that lately is copied for
+// its process alone, as every image was before.
+#define KERNEL_IMAGE_UNKNOWN_GRANULARITY_NS (INT64_C(3) * 1000000000)
 
 // What an image is: its file's identity and its layout. Equal keys, equal bytes.
 typedef struct {

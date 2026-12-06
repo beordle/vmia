@@ -32,6 +32,9 @@
 #ifdef __linux__
 #include <sys/sysmacros.h>
 #include <sys/vfs.h>
+#include <time.h>
+#elif defined(__APPLE__)
+#include <sys/mount.h>
 #endif
 
 typedef struct {
@@ -709,6 +712,48 @@ void host_statfs_to_kernel(const struct statvfs *host, KernelStatfs *out) {
     };
 }
 
+// How coarse the host file system keeps change times (KernelFileOps.time_granularity): its own
+// resolution, or the clock tick for those that stamp times from the kernel's coarse clock (Linux's
+// local ones), whichever is coarser. -1 for a file system not known here (a network one, FUSE),
+// for which core/ assumes the coarsest.
+static int64_t file_time_granularity(void *object) {
+    const HostFile *file = object;
+    enum { MICROSECOND = 1000, MILLISECOND = 1000000 };
+    const int64_t second = 1000000000;
+#ifdef __linux__
+    struct statfs fs;
+    struct timespec resolution;
+    if (fstatfs(file->fd, &fs)) return -1;
+    int64_t tick = clock_getres(CLOCK_REALTIME_COARSE, &resolution) ? 10 * MILLISECOND
+                                                                   : resolution.tv_sec * second + resolution.tv_nsec;
+    switch ((uint32_t)fs.f_type) {
+    case 0xEF53u:     // ext2, ext3, ext4
+    case 0x58465342u: // xfs
+    case 0x9123683Eu: // btrfs
+    case 0xF2F52010u: // f2fs
+    case 0x01021994u: // tmpfs
+    case 0x2FC12FC1u: // zfs
+    case 0x7366746Eu: // ntfs3 (100 ns)
+        return tick > 100 ? tick : 100;
+    case 0x2011BAB0u: return tick > 10 * MILLISECOND ? tick : 10 * MILLISECOND; // exfat
+    case 0x4D44u: return 2 * second;                                             // msdos, vfat
+    case 0x482Bu: case 0x9660u: return second;                                   // hfsplus, iso9660
+    default: return -1;
+    }
+#elif defined(__APPLE__)
+    struct statfs fs;
+    if (fstatfs(file->fd, &fs)) return -1;
+    if (!strcmp(fs.f_fstypename, "apfs")) return MICROSECOND; // stamped from the microsecond clock
+    if (!strcmp(fs.f_fstypename, "exfat")) return 10 * MILLISECOND;
+    if (!strcmp(fs.f_fstypename, "hfs")) return second;
+    if (!strcmp(fs.f_fstypename, "msdos")) return 2 * second;
+    return -1;
+#else
+    (void)file, (void)second;
+    return -1;
+#endif
+}
+
 static int file_statfs(void *object, KernelStatfs *out) {
     const HostFile *file = object;
 #ifdef __linux__
@@ -1138,6 +1183,7 @@ const KernelFileOps host_file_ops = {
     .set_flags = file_set_flags,
     .get_flags = file_get_flags,
     .stat = file_stat,
+    .time_granularity = file_time_granularity,
     .pipe_capacity = file_pipe_capacity,
     .statfs = file_statfs,
     .fsync = file_fsync,

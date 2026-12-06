@@ -141,6 +141,11 @@ typedef struct KernelFileOps {
     // An enable only records the fd when it changes from off to on.
     void (*async_state)(void *obj, GuestFileAsync *state, unsigned fields);
     int (*stat)(void *obj, KernelStat *out);
+    // How coarse the file's change and modification times are, in nanoseconds: a write that comes
+    // that long after the last change gets a later time (what core/mm/image.h relies on to know a
+    // file unchanged by its stat). 0 for a file whose bytes never change. Optional: NULL, or a
+    // negative result, where the file system does not say.
+    int64_t (*time_granularity)(void *obj);
     // Read the target of a symlink itself when opened with O_PATH | O_NOFOLLOW.
     int64_t (*readlink)(void *obj, char *out, size_t cap);
     int (*statfs)(void *obj, KernelStatfs *out);
