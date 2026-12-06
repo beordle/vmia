@@ -3,8 +3,8 @@
 
 // Signals (refactor/04-kernel.md, 4b): dispositions and masks (rt_sigaction, rt_sigprocmask, the
 // mask ppoll, pselect6 and epoll_pwait run with, what execve resets), pending signals, and their
-// delivery when a system call ends. The dispositions are the process's (KernelProcess.actions),
-// the mask, alternate stack and thread-directed signals the thread's (KernelTask).
+// delivery when a system call ends. A process can share dispositions with another process.
+// The mask, alternate stack and thread-directed signals belong to KernelTask.
 //
 // Signals come in through kernel_signal_post, which a host signal handler may call: the host
 // catches every signal the guest does not ignore or a thread blocks (HostProc.route_signal), and
@@ -14,8 +14,8 @@
 // the call is restarted or fails with EINTR, and a frame for each handler goes on the guest's
 // stack (GuestAbi.signal_frame_push), which rt_sigreturn takes off again.
 //
-// Callers serialize all but kernel_signal_post with the rest of the process's state (the process
-// lock).
+// Callers serialize all but kernel_signal_post with the process's SIGNAL locks. Members sharing
+// dispositions use the same locks.
 
 #include "core/task/task.h"
 
@@ -49,10 +49,13 @@ uint64_t kernel_signal_swap_mask(KernelTask *task, uint64_t mask);
 void kernel_signal_wait_mask_begin(KernelTask *task, uint64_t mask);
 void kernel_signal_wait_mask_end(KernelTask *task, int64_t result);
 
-// The disposition of `signal` (1..64).
-static inline LinuxSigAction *kernel_signal_action(KernelProcess *process, int signal) {
-    return &process->actions[signal - 1];
-}
+// Dispositions under the SIGNAL class's locks. The async arrival path reads the process's
+// handler cache instead. A copy is used for fork, exec handoff and snapshot serialization.
+const LinuxSigAction *kernel_signal_action(const KernelProcess *process, int signal);
+void kernel_signal_copy_actions(const KernelProcess *process, LinuxSigAction actions[64]);
+void kernel_signal_inherit_actions(KernelProcess *process, const KernelProcess *parent);
+int kernel_signal_share_actions(KernelProcess *parent, KernelProcess *child);
+void kernel_signal_unshare_actions(KernelProcess *process);
 
 // execve: handled signals go back to their default action; ignored ones stay ignored. The
 // thread's alternate stack is gone with the old program.

@@ -60,7 +60,7 @@ typedef struct DarwinThread {
 typedef struct {
     KernelVforkChild child;
     uint64_t tls, clear_tid, robust_list;
-} DarwinFsVfork;
+} DarwinInlineVfork;
 
 static struct {
     GuestMemory *memory;
@@ -475,20 +475,14 @@ static void *fn_thread_start(void *opaque) {
     aarch64_shadow_enter_asm(&st->arch, shadow);
 }
 
-static int64_t fn_clone_thread(DarwinThread *parent, uint64_t next_pc, const uint64_t args[6]) {
-    enum {
-        SHARED_THREAD = 0x10f00, SYSVSEM = 0x40000, SETTLS = 0x80000, PARENT_SETTID = 0x100000,
-        CHILD_CLEARTID = 0x200000, DETACHED = 0x400000, CHILD_SETTID = 0x1000000,
-    };
-    uint64_t flags = args[0];
-    if ((flags & SHARED_THREAD) != SHARED_THREAD ||
-        (flags & ~(SHARED_THREAD | SYSVSEM | SETTLS | PARENT_SETTID | CHILD_CLEARTID | DETACHED | CHILD_SETTID)))
-        return -38;
+static int64_t fn_clone_thread(DarwinThread *parent, uint64_t next_pc, const KernelCloneArgs *request) {
+    uint64_t flags = request->flags;
     const GuestMemory *memory = engine.memory;
-    if (args[1] < 16 || (args[1] & 15) ||
-        guest_memory_prefix(memory, (GuestAddress){args[1] - 16}, 16, GUEST_WRITE) != 16 ||
-        ((flags & PARENT_SETTID) && !writable_tid(memory, args[2])) ||
-        ((flags & (CHILD_SETTID | CHILD_CLEARTID)) && !writable_tid(memory, args[4])))
+    if (request->stack < 16 || (request->stack & 15) ||
+        guest_memory_prefix(memory, (GuestAddress){request->stack - 16}, 16, GUEST_WRITE) != 16 ||
+        ((flags & KERNEL_CLONE_PARENT_SETTID) && !writable_tid(memory, request->parent_tid)) ||
+        ((flags & (KERNEL_CLONE_CHILD_SETTID | KERNEL_CLONE_CHILD_CLEARTID)) &&
+         !writable_tid(memory, request->child_tid)))
         return -14;
     if (engine.next_tid >= INT32_MAX) return -11;
     DarwinThread *child = NULL;
@@ -497,14 +491,14 @@ static int64_t fn_clone_thread(DarwinThread *parent, uint64_t next_pc, const uin
     memcpy(child->arch.saved_x, parent->arch.saved_x, sizeof(child->arch.saved_x));
     memcpy(child->arch.saved_v, parent->arch.saved_v, sizeof(child->arch.saved_v));
     child->arch.saved_x[0] = 0;
-    child->arch.saved_sp = args[1];
+    child->arch.saved_sp = request->stack;
     child->arch.saved_nzcv = parent->arch.saved_nzcv;
     child->arch.saved_fpcr = parent->arch.saved_fpcr;
     child->arch.saved_fpsr = parent->arch.saved_fpsr;
-    child->arch.tls = (flags & SETTLS) ? args[3] : parent->arch.tls;
+    child->arch.tls = (flags & KERNEL_CLONE_SETTLS) ? request->tls : parent->arch.tls;
     kernel_task_clone(&child->thread.task, &parent->thread.task);
-    child->set_tid = (flags & CHILD_SETTID) ? args[4] : 0;
-    child->clear_tid = (flags & CHILD_CLEARTID) ? args[4] : 0;
+    child->set_tid = (flags & KERNEL_CLONE_CHILD_SETTID) ? request->child_tid : 0;
+    child->clear_tid = (flags & KERNEL_CLONE_CHILD_CLEARTID) ? request->child_tid : 0;
     child->start_pc = next_pc;
     int32_t tid = darwin_guest_thread_id(&child->thread.task, (int32_t)++engine.next_tid);
     if (tid < 0) {
@@ -529,7 +523,7 @@ static int64_t fn_clone_thread(DarwinThread *parent, uint64_t next_pc, const uin
     pthread_detach(thread);
     ++engine.threads;
     int64_t visible = kernel_gettid(&child->thread.task);
-    if (flags & PARENT_SETTID) publish_tid(memory, args[2], (uint32_t)visible);
+    if (flags & KERNEL_CLONE_PARENT_SETTID) publish_tid(memory, request->parent_tid, (uint32_t)visible);
     return visible;
 }
 
@@ -540,25 +534,20 @@ static _Noreturn void terminate_by_signal(int signal) {
     _exit(128 + signal);
 }
 
-static int64_t inline_child_operation(KernelTask *task, GuestOperation operation, const uint64_t args[6]) {
-    (void)task;
-    (void)operation;
-    (void)args;
-    // The child has private descriptors in core. The Darwin host operations still use the
-    // worker's global process view, so none may run with this temporary process as its caller.
-    return -LINUX_ENOSYS;
-}
+static const uint64_t inline_vfork_resources = KERNEL_CLONE_FS | KERNEL_CLONE_FILES;
+static const uint64_t inline_vfork_required = KERNEL_CLONE_VM | KERNEL_CLONE_VFORK | 17;
 
-static int64_t start_fs_vfork(DarwinThread *state, GuestContext *regs, const uint64_t args[6]) {
+static int64_t start_inline_vfork(DarwinThread *state, GuestContext *regs, const KernelCloneArgs *request) {
     KernelTask *task = &state->thread.task;
     KernelProcess *parent = task->process;
-    const uint64_t required = KERNEL_CLONE_FS | KERNEL_CLONE_VM | KERNEL_CLONE_VFORK | 17;
-    if ((args[0] & ~KERNEL_CLONE_SETTLS) != required || !parent->host_user_namespaces || kernel_vfork_active(parent))
+    if ((request->flags & ~(KERNEL_CLONE_SETTLS | inline_vfork_resources)) != inline_vfork_required ||
+        !parent->host_user_namespaces || kernel_vfork_active(parent))
         return -LINUX_EINVAL;
-    if (args[1] && (args[1] < 16 || (args[1] & 15) ||
-        guest_memory_prefix(engine.memory, (GuestAddress){args[1] - 16}, 16, GUEST_WRITE) != 16)) return -LINUX_EFAULT;
+    if (request->stack && (request->stack < 16 || (request->stack & 15) ||
+        guest_memory_prefix(engine.memory, (GuestAddress){request->stack - 16}, 16, GUEST_WRITE) != 16))
+        return -LINUX_EFAULT;
 
-    DarwinFsVfork *state_save = calloc(1, sizeof(*state_save));
+    DarwinInlineVfork *state_save = calloc(1, sizeof(*state_save));
     if (!state_save) return -LINUX_ENOMEM;
     KernelProcessTable *table = kernel_cred_table(parent);
     int32_t pid = kernel_ptable_add_process(table, 0, task->tid, 17, 0, 0, NULL);
@@ -570,33 +559,37 @@ static int64_t start_fs_vfork(DarwinThread *state, GuestContext *regs, const uin
     sigset_t all, previous;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &previous);
-    if (!error) error = kernel_vfork_start(task, &state_save->child, &darwin_guest_host, darwin_guest_sockets(), NULL);
-    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    if (!error)
+        error = kernel_vfork_start(task, &state_save->child, &darwin_guest_host, darwin_guest_sockets(), request->flags, NULL);
     if (error) {
+        pthread_sigmask(SIG_SETMASK, &previous, NULL);
         if (pid > 0) kernel_ptable_discard(table, pid);
         free(state_save);
         return error;
     }
-    kernel_vfork_share_fs(&state_save->child, &darwin_guest_host);
-    state_save->child.host.operation = inline_child_operation;
-    state_save->child.host.events = NULL;
+    state_save->child.host.operation = darwin_inline_child_operation;
+    // The event registry is bound to the worker's FD table. A child with a
+    // private table runs its file syscalls through core's descriptor view.
+    if (state_save->child.host.files != darwin_guest_host.files)
+        state_save->child.host.events = NULL;
     task->process->pid = task->tid = pid;
-    if (args[1]) parent->abi->set_stack_pointer(regs, args[1]);
-    if (args[0] & KERNEL_CLONE_SETTLS) state->arch.tls = args[3];
+    if (request->stack) parent->abi->set_stack_pointer(regs, request->stack);
+    if (request->flags & KERNEL_CLONE_SETTLS) state->arch.tls = request->tls;
     state->clear_tid = state->robust_list_head = 0;
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
     return 0;
 }
 
-static int64_t finish_fs_vfork(DarwinThread *state, GuestContext *regs, int32_t status) {
+static int64_t finish_inline_vfork(DarwinThread *state, GuestContext *regs, int64_t host, int32_t status) {
     KernelTask *task = &state->thread.task;
     KernelVforkChild *child = kernel_vfork_child(task->process);
-    DarwinFsVfork *save = (DarwinFsVfork *)child;
-    int64_t result = child->process.pid;
+    DarwinInlineVfork *save = (DarwinInlineVfork *)child;
+    int64_t result = host;
     task->regs = regs;
     sigset_t all, previous;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &previous);
-    kernel_vfork_exit(task, status);
+    if (!host) kernel_vfork_exit(task, status);
     kernel_vfork_join(task, &result);
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
     state->arch.tls = save->tls;
@@ -604,6 +597,19 @@ static int64_t finish_fs_vfork(DarwinThread *state, GuestContext *regs, int32_t 
     state->robust_list_head = save->robust_list;
     if (kernel_vfork_release(child)) free(save);
     return kernel_ptable_pid_visible(kernel_cred_table(task->process), task->process->pid, (int32_t)result);
+}
+
+void fixed_native_fork_child(int host_writes) {
+    DarwinThread *state = running_thread();
+    // XNU drops the JIT mappings. Only the calling thread survived the fork.
+    pthread_mutex_init(engine.lock, NULL);
+    pthread_mutex_lock(engine.lock);
+    aarch64_shadow_forked(host_writes);
+    engine.threads = 1;
+    engine.next_tid = (unsigned)state->thread.tid;
+    state->clear_tid = state->robust_list_head = 0;
+    stack_t alt = {.ss_sp = state->signal_stack, .ss_size = FN_SIGNAL_STACK_SIZE};
+    sigaltstack(&alt, NULL);
 }
 
 uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t next_pc) {
@@ -731,30 +737,31 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     case 179:
         result.value = fn_sysinfo(engine.memory, call.args[0]);
         break;
-    case 220: {
-        if ((call.args[0] & KERNEL_CLONE_FS) && !(call.args[0] & KERNEL_CLONE_THREAD)) {
-            result.value = start_fs_vfork(state, &regs, call.args);
+    case 220:
+    case 435: {
+        KernelCloneArgs request;
+        int kind = call.number == 220 ? kernel_clone_decode(GUEST_AARCH64, call.args, &request)
+                    : kernel_clone3_decode(task->process->memory, call.args[0], call.args[1], &request);
+        if (kind < 0) { result.value = kind; break; }
+        uint64_t flags = request.flags;
+        if (kind == KERNEL_TASK_PROCESS &&
+            ((flags & inline_vfork_resources) ||
+             (task->process->host_user_namespaces && (flags & ~KERNEL_CLONE_SETTLS) == inline_vfork_required))) {
+            result.value = start_inline_vfork(state, &regs, &request);
             break;
         }
         if (kernel_vfork_active(task->process)) { result.value = -LINUX_ENOSYS; break; }
-        if (call.args[0] & KERNEL_CLONE_THREAD) {
-            result.value = fn_clone_thread(state, next_pc, call.args);
+        if (kind == KERNEL_TASK_THREAD) {
+            result.value = fn_clone_thread(state, next_pc, &request);
             break;
         }
-        result = linux_aarch64_syscall(task, guest_host, &call);
+        kernel_lock_acquire(task, KSYS_LOCK_ALL);
+        if (task->exiting) { result.exited = GUEST_EXIT_THREAD; break; }
+        result.value = kernel_clone_guest(task, guest_host, request, kind);
         if (result.value != 0) break;
-        // macOS drops MAP_JIT mappings in the child, and its copied locks still
-        // carry the parent's waiter and owner state.
-        pthread_mutex_init(engine.lock, NULL);
-        pthread_mutex_lock(engine.lock);
-        aarch64_shadow_forked(host_writes);
-        engine.threads = 1;
-        engine.next_tid = (unsigned)state->thread.tid;
-        state->clear_tid = (call.args[0] & KERNEL_CLONE_CHILD_CLEARTID) ? call.args[4] : 0;
-        state->robust_list_head = 0;
-        if (call.args[1]) regs.sp = call.args[1];
-        stack_t alt = {.ss_sp = state->signal_stack, .ss_size = FN_SIGNAL_STACK_SIZE};
-        sigaltstack(&alt, NULL);
+        fixed_native_fork_child(host_writes);
+        state->clear_tid = (flags & KERNEL_CLONE_CHILD_CLEARTID) ? request.child_tid : 0;
+        if (request.stack) task->process->abi->set_stack_pointer(&regs, request.stack);
         break;
     }
     default:
@@ -798,8 +805,10 @@ syscall_exit:
     }
 
     int child_signal = kernel_vfork_killed(task->process);
-    if ((result.exited || child_signal) && kernel_vfork_active(task->process)) {
-        result.value = finish_fs_vfork(state, &regs, child_signal ? child_signal : ((int)result.value & 255) << 8);
+    if (call.number == 221 && result.value > 0 && kernel_vfork_active(task->process)) {
+        result.value = finish_inline_vfork(state, &regs, result.value, 0);
+    } else if ((result.exited || child_signal) && kernel_vfork_active(task->process)) {
+        result.value = finish_inline_vfork(state, &regs, 0, child_signal ? child_signal : ((int)result.value & 255) << 8);
         result.exited = 0;
     }
     if (result.exited) {

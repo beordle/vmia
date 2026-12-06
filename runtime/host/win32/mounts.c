@@ -111,7 +111,7 @@ const char *windows_mounts_mount(WindowsMounts *mounts, KernelFiles *files, Gues
                                  const GuestMemory *memory, int64_t (*get_pid)(void), int64_t (*get_ppid)(void),
                                  const KernelBlockHooks *block) {
     mounts->block = block;
-    kernel_files_init(files, table, machine, block);
+    if (kernel_files_init(files, table, machine, block)) return "cannot allocate the filesystem context";
     KernelMount *root = mount_root(mounts, files);
     if (!root)
         return host_root(mounts) ? "the root host directory is not a directory"
@@ -125,8 +125,8 @@ const char *windows_mounts_mount(WindowsMounts *mounts, KernelFiles *files, Gues
                         memory, table, windows_get_random, get_pid, get_ppid);
     if (kernel_builtin_mount(&mounts->vfs, files)) return "cannot mount the kernel's file systems";
     // kernel_files_mount keeps the table sorted: find the root again.
-    for (unsigned index = 0; index < files->mount_count; ++index)
-        if (!strcmp(files->mounts[index].prefix, "/")) files->mounts[index].fallback = &mounts->vfs.etc;
+    for (unsigned index = 0; index < files->fs->mount_count; ++index)
+        if (!strcmp(files->fs->mounts[index].prefix, "/")) files->fs->mounts[index].fallback = &mounts->vfs.etc;
     if (mounts->host_root && !host_root(mounts) && !mount_host(mounts, files))
         return "cannot mount the host directory";
     for (size_t index = 0; index < mounts->bound_count; ++index) {

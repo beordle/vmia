@@ -474,7 +474,7 @@ int main(void) {
     for (int fd = 0; fd < 3; ++fd) guest_fd_install(&table, fd, (GuestFdResource){.kind = GUEST_FILE_NATIVE}, 0);
     static KernelBuiltinMounts vfs;
     static KernelTmpFs root;
-    kernel_files_init(&files, &table, GUEST_X86_64, NULL);
+    CHECK_EQ(kernel_files_init(&files, &table, GUEST_X86_64, NULL), 0);
     CHECK_EQ(kernel_tmpfs_init(&root), 0);
     CHECK(kernel_files_mount(&files, "/", &kernel_tmpfs_ops, &root, (KernelFsNode){0}, 0) != NULL);
     kernel_builtin_init(&vfs, GUEST_X86_64,

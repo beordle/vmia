@@ -104,7 +104,7 @@ static const LinuxZygoteStart *serve(pid_t (*fork_child)(int32_t pid)) {
     }
 }
 
-const LinuxZygoteStart *linux_zygote_start(pid_t (*fork_child)(int32_t pid)) {
+const LinuxZygoteStart *linux_zygote_start(KernelProcessTable *processes, pid_t (*fork_child)(int32_t pid)) {
     int ends[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ends)) fail("cannot make its socket");
     zygote_end = ends[0];
@@ -121,6 +121,7 @@ const LinuxZygoteStart *linux_zygote_start(pid_t (*fork_child)(int32_t pid)) {
         pthread_sigmask(SIG_SETMASK, &previous, NULL);
         return NULL;
     }
+    processes->lock_host = getpid();
     linux_broker_watch(); // the watch it inherited names its parent
     const LinuxZygoteStart *start = serve(fork_child);
     pthread_sigmask(SIG_SETMASK, &previous, NULL);

@@ -5,6 +5,7 @@
 #include "fd_events.h"
 #include "host_file.h"
 #include "memory.h"
+#include "win_hal.h"
 #include "../../core/errno_map.h"
 #include "../../core/fs/kernfs.h"
 #include "core/fs/tmpfs.h"
@@ -307,11 +308,14 @@ static void resume_after_snapshot(int end) {
                 member->lease = 0;
             }
         }
-        if (end) ExitProcess(0);
+        if (end) {
+            windows_record_exit_usage(served->process);
+            ExitProcess(0);
+        }
         return;
     }
     if (end) {
-        kernel_process_exit(served->process, 0);
+        windows_record_exit_usage(served->process);
         ExitProcess(0);
     }
     kernel_snapshot_resume(&control_task);

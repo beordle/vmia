@@ -11,10 +11,8 @@
 // process id, which the process that changes the table sets; the SIGCHLD goes to the parent's
 // mailbox (host/win32/signals.h).
 //
-// A worker ends its guest process in the table itself as it exits (kernel_process_exit). When it
-// dies otherwise (a signal's default action, TerminateProcess), the broker, which watches every
-// worker of the instance, reports it (kernel_instance_process_gone) with the exit code's wait
-// status.
+// The broker watches every worker and publishes its exit code and CPU usage after host death
+// (kernel_instance_process_gone). A worker can sample its CPU counters before exit.
 
 #include "core/instance/instance.h"
 #include "core/event/waiter.h"

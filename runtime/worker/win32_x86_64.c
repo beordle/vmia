@@ -601,8 +601,8 @@ static int64_t guest_random(const uint64_t args[6]) {
 }
 
 // getrusage (who, usage): the CPU times of this worker, which is the guest process, or of the
-// calling thread. The other fields are not kept, nor are the children's times: they read 0.
-static int64_t guest_rusage(const uint64_t args[6]) {
+// calling thread. RUSAGE_CHILDREN is the core process table's guest wait accounting.
+static int64_t guest_rusage(KernelTask *task, const uint64_t args[6]) {
     int32_t who = (int32_t)args[0];
     FILETIME creation, exit, kernel = {0}, user = {0};
     if (who == 0) {
@@ -620,6 +620,7 @@ static int64_t guest_rusage(const uint64_t args[6]) {
         usage[2 * i] = (int64_t)(ticks / 10000000);
         usage[2 * i + 1] = (int64_t)(ticks % 10000000 / 10);
     }
+    if (who == -1) kernel_children_usage(task->process, usage);
     if (!mapped(args[1], sizeof(usage), GUEST_WRITE)) return -LINUX_EFAULT;
     memcpy((void *)(uintptr_t)args[1], usage, sizeof(usage));
     return 0;
@@ -788,19 +789,19 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     process.brk = worker.image.brk;
     process.vdso = worker.image.vdso.value;
     process.vdso_sigreturn = worker.process.vdso_sigreturn;
-    process.umask = kernel_files->umask;
+    process.umask = kernel_files->fs->umask;
     process.mapped_count = worker.image.mapped_count;
     const KernelExec *exec = &worker.program.exec;
     strcpy(process.exec_path, exec->path);
     strcpy(process.program_path, exec->program);
-    strcpy(process.cwd, kernel_files->cwd.path);
+    strcpy(process.cwd, kernel_files->fs->cwd.path);
     for (size_t index = 0; index < worker.image.mapped_count; ++index) {
         const WindowsMappedElf *elf = &worker.image.mapped[index];
         process.mapped[index].base = (uintptr_t)elf->base;
         process.mapped[index].low = elf->low;
         process.mapped[index].size = elf->size;
     }
-    memcpy(process.actions, task->process->actions, sizeof(process.actions));
+    kernel_signal_copy_actions(task->process, process.actions);
 
     static ForkThread thread;
     thread = (ForkThread){.regs = *regs, .fs_base = fs_base, .clear_tid = clear_tid, .set_tid = set_tid,
@@ -893,8 +894,7 @@ static int64_t start_vfork(KernelTask *task, const KernelCloneArgs *request) {
     if (!error) {
         const GuestHost *parent_host = host_of(task);
         windows_threads_lock();
-        error = kernel_vfork_start(task, &child->child, parent_host, sockets_of(task), NULL);
-        if (!error && (request->flags & KERNEL_CLONE_FS)) kernel_vfork_share_fs(&child->child, parent_host);
+        error = kernel_vfork_start(task, &child->child, parent_host, sockets_of(task), request->flags, NULL);
         windows_threads_unlock();
         if (error) windows_signals_vfork_end(active->guest.tid);
     }
@@ -1107,7 +1107,7 @@ static const char *restore_fork(const WindowsSnapshotView *view, const ForkThrea
                                              &transport, handles, handle_count))
         return "cannot adopt the file descriptors";
     kernel_files_chdir(&worker.kernel_files, process->cwd);
-    worker.kernel_files.umask = process->umask;
+    worker.kernel_files.fs->umask = process->umask;
 
     // The program, as /proc/self shows it.
     KernelExec *exec = &worker.program.exec;
@@ -1206,7 +1206,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_NANOSLEEP: return guest_nanosleep(args[0], args[1]);
     case GUEST_CLOCK_NANOSLEEP: return windows_clock_nanosleep_guest(&worker.image.memory, args, &kernel_block_hooks);
     case GUEST_YIELD: SwitchToThread(); return 0;
-    case GUEST_GETRUSAGE: return guest_rusage(args);
+    case GUEST_GETRUSAGE: return guest_rusage(task, args);
     case GUEST_TEST_HANDLE: return test_handle(files, args);
     case GUEST_SET_TID_ADDRESS:
         if (args[0] && ((args[0] & 3) || !mapped(args[0], sizeof(uint32_t), GUEST_WRITE))) return -14;
@@ -1226,17 +1226,16 @@ static void dump_shadow_stats_if_enabled(void) {
     if (worker.stats) x86_shadow_print_stats();
 }
 
-// The guest process ends with exit status `status`: the table hears it first (host/win32/children.h).
-// Its files close before that, as Linux closes them before the parent can reap it: a parent's
-// wait never returns while the child's file locks, pipe ends or sockets are still open.
+// Close guest files before the host process exits. The broker publishes the wait status
+// together with the final CPU times when the job reports that this process has ended.
 static _Noreturn void exit_process(KernelTask *task, unsigned status) {
     dump_shadow_stats_if_enabled();
     kernel_lock_acquire(task, KSYS_LOCK_ALL);
     kernel_ptable_begin_exit(&worker.instance.processes, worker.process.pid);
     guest_fd_table_close_all(&worker.files);
+    windows_record_exit_usage(&worker.process);
     kernel_lock_release(task);
-    kernel_process_exit(&worker.process, (int32_t)((status & 0xff) << 8));
-    ExitProcess(status);
+    ExitProcess(status & 0xff);
 }
 
 // The calling thread ends; the process with it when it was the last. It leaves the thread list
