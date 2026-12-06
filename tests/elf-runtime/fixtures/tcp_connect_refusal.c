@@ -1,10 +1,14 @@
 #define _GNU_SOURCE
+#ifdef NDEBUG
+#error "This fixture requires assertions"
+#endif
 #include <arpa/inet.h>
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/epoll.h>
@@ -218,6 +222,79 @@ static void check_inherited_binding(void) {
     puts("TCP refusal releases an inherited bind while the shared description can still connect");
 }
 
+static void check_fork_before_bind(void) {
+    struct sockaddr_in target = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    int ready[2], proceed[2];
+    assert(listener >= 0 && pipe(ready) == 0 && pipe(proceed) == 0);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        assert(close(ready[0]) == 0 && close(proceed[1]) == 0);
+        assert(bind(listener, (const struct sockaddr *)&target, sizeof(target)) == 0);
+        socklen_t length = sizeof(target);
+        int enabled = 1;
+        assert(getsockname(listener, (struct sockaddr *)&target, &length) == 0 && target.sin_port);
+        assert(setsockopt(listener, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled)) == 0);
+        assert(write(ready[1], &target, sizeof(target)) == sizeof(target));
+        char command;
+        assert(read(proceed[0], &command, 1) == 1 && command == 'l');
+        assert(listen(listener, 1) == 0 && write(ready[1], "l", 1) == 1);
+        assert(close(listener) == 0);
+        _exit(0);
+    }
+    assert(close(ready[1]) == 0 && close(proceed[0]) == 0);
+    assert(read(ready[0], &target, sizeof(target)) == sizeof(target) && target.sin_port);
+    struct sockaddr_in local;
+    socklen_t length = sizeof(local);
+    assert(getsockname(listener, (struct sockaddr *)&local, &length) == 0 && local.sin_port == target.sin_port);
+    assert(integer_option(listener, IPPROTO_TCP, TCP_NODELAY) == 1);
+    int queue = epoll_create1(0);
+    struct epoll_event ready_event = {.events = EPOLLIN, .data.u64 = 7};
+    assert(queue >= 0 && epoll_ctl(queue, EPOLL_CTL_ADD, listener, &ready_event) == 0);
+    assert(write(proceed[1], "l", 1) == 1);
+    char command;
+    assert(read(ready[0], &command, 1) == 1 && command == 'l');
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    int peer = socket(AF_INET, SOCK_STREAM, 0);
+    assert(peer >= 0 && connect(peer, (const struct sockaddr *)&target, sizeof(target)) == 0);
+    assert(epoll_wait(queue, &ready_event, 1, 1500) == 1 &&
+           (ready_event.events & EPOLLIN) && ready_event.data.u64 == 7);
+    int accepted = accept(listener, NULL, NULL);
+    assert(accepted >= 0 && write(accepted, "a", 1) == 1 && read(peer, &command, 1) == 1 && command == 'a');
+    assert(close(accepted) == 0 && close(peer) == 0 && close(listener) == 0 && close(queue) == 0);
+    assert(close(ready[0]) == 0 && close(proceed[1]) == 0);
+}
+
+static void check_last_holder_death(int signal) {
+    struct sockaddr_in target = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    int reservation = reserve_port(&target);
+    int ready[2], proceed[2];
+    assert(pipe(ready) == 0 && pipe(proceed) == 0);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        assert(close(ready[0]) == 0 && close(proceed[1]) == 0 && write(ready[1], "r", 1) == 1);
+        char command;
+        assert(read(proceed[0], &command, 1) == 1 && command == 'q');
+        _exit(0); // Leave the reservation open until worker teardown.
+    }
+    assert(close(ready[1]) == 0 && close(proceed[0]) == 0 && close(reservation) == 0);
+    char command;
+    assert(read(ready[0], &command, 1) == 1 && command == 'r');
+    int probe = socket(AF_INET, SOCK_STREAM, 0);
+    assert(probe >= 0 && bind(probe, (const struct sockaddr *)&target, sizeof(target)) == -1 && errno == EADDRINUSE);
+    if (signal) assert(kill(child, signal) == 0);
+    else assert(write(proceed[1], "q", 1) == 1);
+    int status;
+    assert(waitpid(child, &status, 0) == child);
+    if (signal) assert(WIFSIGNALED(status) && WTERMSIG(status) == signal);
+    else assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    assert(bind(probe, (const struct sockaddr *)&target, sizeof(target)) == 0);
+    assert(close(probe) == 0 && close(ready[0]) == 0 && close(proceed[1]) == 0);
+}
+
 static void check_disconnect_refusal(int consumed, int read_error) {
     struct sockaddr_in target = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     struct sockaddr_in source = target;
@@ -261,6 +338,21 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && !strcmp(argv[1], "inherited")) {
         check_inherited_binding();
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "inherited-listener")) {
+        check_fork_before_bind();
+        puts("TCP bind and listen after fork share the native transport and epoll readiness");
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "inherited-death")) {
+        check_last_holder_death(0);
+        puts("TCP last-holder death releases the inherited port for immediate rebind");
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "inherited-kill")) {
+        check_last_holder_death(SIGKILL);
+        puts("TCP last-holder SIGKILL releases the inherited port for immediate rebind");
         return 0;
     }
     if (argc == 2 && !strcmp(argv[1], "disconnect")) {
