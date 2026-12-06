@@ -139,7 +139,7 @@
 | 文件 | — | `sendfile`、`vmsplice`、`copy_file_range`、`close_range`、`sync`、`syncfs`、`sync_file_range`、`readahead`、`fadvise64`、`name_to_handle_at`、`open_by_handle_at`、`fanotify_*`、`*xattrat`、`cachestat` |
 | I/O 和事件 | — | `epoll_pwait2`、`io_setup` 一族、`io_uring_*` |
 | IPC | SysV 的 `shm*`、`sem*`、`msg*` | `mq_*` |
-| 挂载、模块和系统管理 | `ustat`、`sysfs`、`_sysctl`、`iopl`、`ioperm` 和已废弃的号码 | `mount`、`umount2`、`pivot_root`、`open_tree`、`move_mount`、`fs*`、`mount_setattr`、`statmount`、`listmount`、`swapon`、`swapoff`、`reboot`、`sethostname`、`setdomainname`、`syslog`、`acct`、`quotactl`、`*_module`、`kexec_*`、`bpf`、`perf_event_open`、`userfaultfd`、`landlock_*`、`lsm_*`、`keyctl` 一族 |
+| 挂载、模块和系统管理 | `ustat`、`sysfs`、`_sysctl`、`iopl`、`ioperm` 和已废弃的号码 | `mount`、`umount2`、`pivot_root`、`open_tree`、`move_mount`、`fs*`、`mount_setattr`、`statmount`、`listmount`、`swapon`、`swapoff`、`reboot`、`sethostname`、`setdomainname`、`syslog`、`acct`、`quotactl`、`*_module`、`kexec_*`、`bpf`、`userfaultfd`、`landlock_*`、`lsm_*`、`keyctl` 一族 |
 
 `preadv2`、`pwritev2` 接受 `RWF_HIPRI`、`RWF_DSYNC`、`RWF_SYNC`（后两者写完后 `fsync`），其余标志（`RWF_NOWAIT`、`RWF_APPEND`、`RWF_NOAPPEND`）返回 `EOPNOTSUPP`。
 
@@ -151,6 +151,20 @@
 
 - `sysinfo` 是固定的假数据（16 GiB 内存）。`sched_getaffinity` 的掩码与 /proc/cpuinfo、/sys 一致（`kernel_online_cpus`）。
 - `prlimit_guest` 调用 `GUEST_GETPID`（`linux.c:651`），是对宿主的隐含依赖。阶段 4a 消除。
+
+## perf 事件
+
+`perf_event_open` 在 core 里（`core/perf/`，设计和测量见 `perf-events.md`），每个宿主都可用。原来 macOS x86-64 worker 自己那一套实现的九个问题都已消除：钩子在 worker 里并读 x86 的 `rip`、每次系统调用拿全局锁加一次 `fcntl`、启动时建 256 MB 文件、环空间不回收、`poll` 每 5 ms 轮询、状态在宿主内存里、fork 子进程读继承描述符得到 `EOPNOTSUPP`、没有软件计数器。还剩下：
+
+| 问题 | 位置 | 处理 |
+| --- | --- | --- |
+| `group_fd` 不支持，返回 `EOPNOTSUPP`（perf 退回逐个打开） | `core/perf/perf.c` 的 `kernel_perf_open` | 单独立项 |
+| `mmap` 不检查偏移，`MAP_PRIVATE` 和只读映射（overwrite 模式）不拒绝 | `core/perf/perf.c` 的 `file_memory_object` | 单独修 |
+| Windows 的 fork 和经新 worker 的 `execve` 不带 perf 描述符，新进程也拿不到任务的事件列表（`inherit` 不跟过去） | 描述符表的序列化（`worker/win32_x86_64.c`） | 单独修；未在 Windows 上运行验证 |
+| macOS 和 Windows 没有逐线程缺页数，`page-faults` 只含 guest 自己的 `SIGSEGV`/`SIGBUS`；`context-switches` 只计阻塞 | `host/*/host_sync.c` 的 `host_thread_faults` | 单独修 |
+| macOS x86-64 的环是具名共享内存，worker 崩溃时名字会留下；进程间没有 dumpable 状态，只对父进程近似成 dumpable | `host/darwin/perf.c` | 单独修 |
+| `__ulock` 唤醒在 `host/darwin/host_wake.c` 和 `host/darwin/instance_shared.c` 各有一份 | 两个文件 | 后者的工作完成后合并 |
+| macOS 代码只用 zig 对 x86_64-macos 编译过，没有在 Mac 上链接或运行 | `host/darwin/perf.c`、`host_wake.c`、`signal_mailbox.c`、`worker/darwin_x86_64.c` | 在 Mac 上跑 `process.perf-trace` 和 `process.perf-events` |
 
 ## 无用代码
 
