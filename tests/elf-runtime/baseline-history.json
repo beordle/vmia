@@ -460,11 +460,15 @@
       "process.clone-tls-x86-64": {
         "result": "PASS",
         "time": 1796537301.126397
+      },
+      "process.perf-trace": {
+        "result": "PASS",
+        "time": 1796537777.512305
       }
     },
     "last_pass": {
-      "time": 1796537301.126397,
-      "finished_at": "2026-12-06T06:08:21+00:00",
+      "time": 1796537777.512305,
+      "finished_at": "2026-12-06T06:16:17+00:00",
       "commit": "-",
       "checks": 1
     }
@@ -1741,14 +1745,18 @@
       },
       "process.clone-tls-x86-64": {
         "result": "PASS",
-        "time": 1796537301.217743
+        "time": 1796537866.669172
+      },
+      "process.perf-trace": {
+        "result": "PASS",
+        "time": 1796537866.669172
       }
     },
     "last_pass": {
-      "time": 1796537301.217743,
-      "finished_at": "2026-12-06T06:08:21+00:00",
-      "commit": "-",
-      "checks": 1
+      "time": 1796537866.669172,
+      "finished_at": "2026-12-06T06:17:46+00:00",
+      "commit": "d68ea0894bd79ec1f43a6cab0f378d2337ce6636",
+      "checks": 2
     }
   },
   "windows-crossover": {
