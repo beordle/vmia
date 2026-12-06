@@ -49,6 +49,7 @@ core/event/pipe.c
 core/event/shared_pipe.c
 core/event/epoll.c
 core/mm/mm.c
+core/mm/image.c
 core/instance/object.c
 core/task/signal.c
 core/task/signalfd.c

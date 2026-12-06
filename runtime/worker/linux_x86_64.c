@@ -818,7 +818,8 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     linux_program_release(&current_program);
     current_program = prepared;
     LinuxProgram program;
-    if (linux_program_install(&worker.space, &current_program, &worker.cpu_aux, &program)) linux_signals_die(SIGSEGV);
+    if (linux_program_install(&worker.space, &worker.instance.instance, &current_program, &worker.cpu_aux, &program))
+        linux_signals_die(SIGSEGV);
     set_process_info();
     kernel_lock_release(task);
     worker.engine->enter(thread, &program);
@@ -1488,7 +1489,9 @@ static void start_record(const LinuxZygoteStart *start, LinuxProgram *program) {
     kernel_files_after_fork(&worker.kernel_files, 1);
     if (!error) error = kernel_program_prepare(&worker.kernel_files, GUEST_X86_64, &current_program.program);
     kernel_current = task; // the credentials and AT_SECURE the auxiliary vector shows
-    if (!error) error = linux_program_install(&worker.space, &current_program, &worker.cpu_aux, program);
+    if (!error)
+        error = linux_program_install(&worker.space, &worker.instance.instance, &current_program, &worker.cpu_aux,
+                                      program);
     kernel_current = NULL;
     if (error) linux_signals_die(SIGSEGV);
     free((void *)start->record);
@@ -1600,7 +1603,8 @@ int main(int argc, char **argv) {
         }
         kernel_process_show(&worker.process, &current_program.program.exec);
         kernel_task_name_after(&worker.main_thread.task, &current_program.program.exec);
-        if ((error = linux_program_install(&worker.space, &current_program, &worker.cpu_aux, &program))) {
+        if ((error = linux_program_install(&worker.space, &worker.instance.instance, &current_program,
+                                           &worker.cpu_aux, &program))) {
             fprintf(stderr, "elfrun-linux: cannot load %s: %s\n", argv[1], strerror(-error));
             _exit(EXIT_WORKER_FAILURE);
         }
