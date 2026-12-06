@@ -246,6 +246,7 @@ static long adopt_bank(void *mem, uintptr_t home) {
         return -1;
     }
     write_header(mem);
+    if (engine.host.name_code) engine.host.name_code((uintptr_t)mem, X86_BANK_HEADER_BYTES, "shadow.bank.0");
     engine.bank_used[index] = X86_BANK_HEADER_BYTES;
     engine.bank_home[index] = home;
     engine.stats.bank_bytes_reserved += X86_BANK_BYTES;
@@ -747,6 +748,21 @@ static int in_shared_locked(uint64_t address) {
     return 0;
 }
 
+// Names the parts of a block's code for profilers (X86ShadowHost.name_code).
+static void name_block(uintptr_t code, uint64_t guest_rip, const X86TranslateResult *res) {
+    const struct { const char *kind; size_t from, to; } parts[] = {
+        {"body", 0, res->lookup_offset ? res->lookup_offset : res->stub_offset},
+        {"lookup", res->lookup_offset ? res->lookup_offset : res->stub_offset, res->stub_offset},
+        {"stub", res->stub_offset, res->code_bytes},
+    };
+    for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); ++i) {
+        if (parts[i].to <= parts[i].from) continue;
+        char name[48];
+        snprintf(name, sizeof(name), "shadow.%s.%llx", parts[i].kind, (unsigned long long)guest_rip);
+        engine.host.name_code(code + parts[i].from, parts[i].to - parts[i].from, name);
+    }
+}
+
 // Translates the block at guest_rip into the newest bank whose home is nearest it, or into a new
 // bank next to that one when it has no room (bank_for). NULL with *full set when every bank is.
 static X86Block *translate(uint64_t guest_rip, int *full) {
@@ -797,6 +813,7 @@ static X86Block *translate(uint64_t guest_rip, int *full) {
     engine.stats.shadow_bytes_used += code_bytes + cell_bytes;
     memcpy(writable(dst, res.code_bytes), res.code, res.code_bytes);
     free(res.code);
+    if (engine.host.name_code) name_block((uintptr_t)dst, guest_rip, &res);
 
     if (transient) {
         // No lookup finds it: its key matches no RIP.
@@ -1604,6 +1621,16 @@ void x86_shadow_print_stats(void) {
             (unsigned long long)s.shadow_bytes_used,
             (unsigned long long)s.bank_bytes_reserved, (unsigned long long)s.bank_bytes_committed,
             (unsigned long long)s.metadata_bytes, (unsigned long long)TABLE_ENTRY_BYTES);
+#if X86_SHADOW_COUNTERS
+    // The counting build: how each kind of indirect branch found its target (shadow_emit.h).
+    static const char *const kinds[X86_SITE_KINDS] = {"ret", "call", "jmp", "exit"};
+    static const char *const ways[X86_FOUND_WAYS] = {"cell", "table", "miss"};
+    fprintf(stderr, "elfrun-x86-shadow: counts");
+    for (size_t k = 0; k < X86_SITE_KINDS; ++k)
+        for (size_t w = 0; w < X86_FOUND_WAYS; ++w)
+            fprintf(stderr, " %s_%s=%llu", kinds[k], ways[w], (unsigned long long)x86_64_site_counts[k][w]);
+    fprintf(stderr, "\n");
+#endif
     // The host may end the process right after (ExitProcess), with stderr buffered.
     fflush(stderr);
 }

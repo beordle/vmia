@@ -108,6 +108,18 @@ beside it. For gVisor and QEMU the tree measured is the host process tree that s
 `refactor/perf-shadow.md` describes them. These isolate the translated code itself: returns,
 indirect branches, code layout, block linking. Self-timed in the guest.
 
+`calls.c` also has mechanism benchmarks, each of which isolates one kind of branch, so that the
+difference between two that differ in one respect measures that respect (a mispredicted target
+against a predicted one, say):
+
+| Case | Isolates |
+| --- | --- |
+| `cpu.ret-mono` | a leaf function called from one call site: a return that always goes to the same place |
+| `cpu.ret-poly` | the same leaf called from eight call sites in turn: a return to each of them |
+| `cpu.ind-fixed` | an indirect call whose target never changes |
+| `cpu.ind-rotate` | an indirect call through a table in a fixed rotation of eight targets |
+| `cpu.jcc` | a loop of predictable conditional branches and no calls: the cost of block ends and links |
+
 ### I/O (`io.*`), from `micro.c`, in a work directory on the host file system
 
 | Case | Isolates |
@@ -387,6 +399,30 @@ ZIG=... python3 tests/perf/bench.py run --matrix main --cases sys proc.fork-exec
 # The gate, as check P runs it; --update rewrites baseline/linux-x86_64.json from the run
 ZIG=... python3 tests/perf/bench.py gate --out OUT
 ```
+
+### Comparing builds
+
+`--worker LABEL=PATH` adds another build of the Linux worker as configuration `vmia-LABEL`, and
+`--wine-worker LABEL=PATH` another build of the Windows worker's engine-test build as
+`vmia-wine-LABEL` (on the cases of the wine sweep); `--configs LABEL...` keeps only the named
+configurations (native always stays, every ratio is to it). Their repetitions interleave with the
+others' as any configuration's do, so an A/B comparison of two builds is one run per round, and
+drift of the machine lands on both:
+
+```sh
+ZIG=... python3 tests/perf/bench.py run --matrix main --cases cpu --worker A=a/elfrun-linux \
+    --worker B=b/elfrun-linux --configs vmia-A vmia-B --out OUT
+```
+
+A profile (`--perf-record`) of a vmia configuration runs the worker with `ELFRUN_SHADOW_PERFMAP=1`:
+the engine writes `/tmp/perf-PID.map`, which names each piece of translated code
+`shadow.KIND.RIP` (KIND: `body`, the guest's instructions; `lookup`, an inline indirect-branch
+lookup; `stub`, exit stubs; `bank`, a bank's trampoline stubs), and the result's profile starts with
+the share of samples in each kind.
+
+The engine's counting build (`EXTRA_CFLAGS=-DX86_SHADOW_COUNTERS=1 sh runtime/tools/build_linux.sh`)
+counts, in translated code, how each return, indirect call and indirect jump found its target,
+and adds the counts to `ELFRUN_SHADOW_STATS`. It is for hit rates only: its timings mean nothing.
 
 On a shared machine, `--lock FILE` holds an flock on FILE around each single run (at most one
 case's timeout), never the whole matrix: jobs that take the same lock keep the machine quiet while
