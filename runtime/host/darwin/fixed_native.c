@@ -206,7 +206,9 @@ const char *fixed_native_install(GuestMemory *memory, const KernelProgram *image
     KernelImageFile program_file = kernel_program_image(image);
     KernelImageFile interpreter_file = kernel_program_interpreter_image(image);
     engine.darwin_image = image->darwin_macho;
-    darwin_guest_process()->darwin = (DarwinAbiState){0};
+    kernel_darwin_reset(&darwin_guest_process()->darwin, &darwin_guest_primitives);
+    if (engine.darwin_image)
+        memcpy(darwin_guest_process()->darwin.executable_uuid, image->darwin_uuid, sizeof(image->darwin_uuid));
     size_t page = memory->page_size;
     if (page != FN_PAGE_SIZE) return "fixed native engine requires 16 KiB host pages";
     const unsigned char *program_bytes = program_file.bytes->data;

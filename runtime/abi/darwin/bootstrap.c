@@ -1,0 +1,152 @@
+#include "bootstrap.h"
+
+#include <string.h>
+
+enum {
+    XPC_MAGIC = 0x40585043u, XPC_VERSION = 5, XPC_REPLY = 0x20000000u,
+    XPC_INT64 = 0x3000, XPC_UINT64 = 0x4000, XPC_STRING = 0x9000,
+    XPC_UUID = 0xa000, XPC_MACH_SEND = 0xd000, XPC_DICTIONARY = 0xf000,
+};
+
+static uint32_t read_u32(const unsigned char *data) {
+    uint32_t value;
+    memcpy(&value, data, sizeof(value));
+    return value;
+}
+
+static uint64_t read_u64(const unsigned char *data) {
+    uint64_t value;
+    memcpy(&value, data, sizeof(value));
+    return value;
+}
+
+static size_t aligned(size_t size) { return (size + 3) & ~(size_t)3; }
+
+const char *darwin_display_service_name(enum DarwinDisplayService service) {
+    switch (service) {
+    case DARWIN_DISPLAY_WINDOWSERVER_ACTIVE: return "com.apple.windowserver.active";
+    case DARWIN_DISPLAY_WINDOWSERVER: return "com.apple.windowserver";
+    case DARWIN_DISPLAY_CA_RENDER_SERVER: return "com.apple.CARenderServer";
+    default: return NULL;
+    }
+}
+
+static enum DarwinDisplayService display_service(const char *name) {
+    for (int service = DARWIN_DISPLAY_WINDOWSERVER_ACTIVE; service <= DARWIN_DISPLAY_CA_RENDER_SERVER; ++service)
+        if (!strcmp(name, darwin_display_service_name((enum DarwinDisplayService)service)))
+            return (enum DarwinDisplayService)service;
+    return DARWIN_DISPLAY_NONE;
+}
+
+int darwin_bootstrap_lookup_request(const void *message, size_t size,
+                                    uint32_t bootstrap, enum DarwinDisplayService *service) {
+    enum { COMPLEX_PREFIX = 40, XPC_PREFIX = 20 };
+    const unsigned char *data = message;
+    if (size < COMPLEX_PREFIX + XPC_PREFIX || size > DARWIN_BOOTSTRAP_MESSAGE_MAX) return 0;
+    DarwinMachHeader header;
+    memcpy(&header, data, sizeof(header));
+    if (header.id != DARWIN_BOOTSTRAP_LOOKUP || header.size != size || header.remote_port != bootstrap ||
+        !(header.bits & 0x80000000u) || read_u32(data + 24) != 1 || read_u32(data + 28) != bootstrap ||
+        data[38] != 19 || data[39] != 0) return 0; // a copy-send right to the instance bootstrap domain
+    const unsigned char *xpc = data + COMPLEX_PREFIX;
+    size_t xpc_size = size - COMPLEX_PREFIX;
+    if (read_u32(xpc) != XPC_MAGIC || read_u32(xpc + 4) != XPC_VERSION ||
+        read_u32(xpc + 8) != XPC_DICTIONARY || read_u32(xpc + 12) != xpc_size - 16)
+        return 0;
+    size_t pos = XPC_PREFIX;
+    uint32_t entries = read_u32(xpc + 16);
+    int have_name = 0, have_domain = 0, have_type = 0;
+    for (uint32_t i = 0; i < entries; ++i) {
+        const char *key = (const char *)xpc + pos;
+        const char *end = memchr(key, 0, xpc_size - pos);
+        if (!end) return 0;
+        pos += aligned((size_t)(end - key) + 1);
+        if (pos > xpc_size || xpc_size - pos < 4) return 0;
+        uint32_t type = read_u32(xpc + pos);
+        pos += 4;
+        if (type == XPC_STRING && !strcmp(key, "name")) {
+            if (have_name || xpc_size - pos < 4) return 0;
+            size_t length = read_u32(xpc + pos);
+            pos += 4;
+            if (!length || length > 128 || aligned(length) > xpc_size - pos ||
+                memchr(xpc + pos, 0, length) != xpc + pos + length - 1) return 0;
+            *service = display_service((const char *)xpc + pos);
+            have_name = 1;
+            pos += aligned(length);
+        } else if (type == XPC_MACH_SEND && !strcmp(key, "domain-port")) {
+            if (have_domain) return 0;
+            have_domain = 1;
+        } else if ((type == XPC_INT64 || type == XPC_UINT64) && xpc_size - pos >= 8) {
+            uint64_t value = read_u64(xpc + pos);
+            if (!strcmp(key, "type")) {
+                if (have_type || value != 7) return 0; // owning bootstrap domain
+                have_type = 1;
+            } else if (!strcmp(key, "handle") || !strcmp(key, "targetpid")) {
+                if (value) return 0;
+            } else if (strcmp(key, "flags")) {
+                return 0;
+            }
+            pos += 8;
+        } else if (type == XPC_UUID && xpc_size - pos >= 16 && !strcmp(key, "instance")) {
+            if (read_u64(xpc + pos) || read_u64(xpc + pos + 8)) return 0;
+            pos += 16;
+        } else {
+            return 0;
+        }
+    }
+    return pos == xpc_size && have_name && have_domain && have_type;
+}
+
+static void put_u32(unsigned char **out, uint32_t value) {
+    memcpy(*out, &value, sizeof(value));
+    *out += sizeof(value);
+}
+
+static void put_key(unsigned char **out, const char *key, uint32_t type) {
+    size_t length = strlen(key) + 1;
+    memcpy(*out, key, length);
+    *out += aligned(length);
+    put_u32(out, type);
+}
+
+size_t darwin_bootstrap_lookup_reply(void *message, uint32_t local, uint32_t sequence,
+                                     uint32_t pid, uint32_t version, uint32_t service, int status) {
+    unsigned char *out = message;
+    memset(out, 0, DARWIN_BOOTSTRAP_MESSAGE_MAX);
+    DarwinMachHeader header = {.bits = 18u << 8, .local_port = local, .id = XPC_REPLY};
+    out += sizeof(header);
+    if (!status) {
+        header.bits |= 0x80000000u;
+        const uint32_t descriptor[] = {1, service, 0, 17u << 16};
+        memcpy(out, descriptor, sizeof(descriptor));
+        out += sizeof(descriptor);
+    }
+
+    put_u32(&out, XPC_MAGIC);
+    put_u32(&out, XPC_VERSION);
+    put_u32(&out, XPC_DICTIONARY);
+    unsigned char *length = out;
+    out += sizeof(uint32_t);
+    put_u32(&out, 3);
+    put_key(&out, "rec_execcnt", XPC_UINT64);
+    put_u32(&out, version);
+    put_u32(&out, 0);
+    put_key(&out, "req_pid", XPC_UINT64);
+    put_u32(&out, pid);
+    put_u32(&out, 0);
+    if (status) {
+        put_key(&out, "error", XPC_INT64);
+        put_u32(&out, (uint32_t)status);
+        put_u32(&out, 0);
+    } else {
+        put_key(&out, "port", XPC_MACH_SEND);
+    }
+    header.size = (uint32_t)(out - (unsigned char *)message);
+    put_u32(&length, (uint32_t)(out - length - sizeof(uint32_t)));
+    memcpy(message, &header, sizeof(header));
+
+    // The sender is the VMIA bootstrap service in the guest's root domain.
+    const uint32_t trailer[] = {0, 52, sequence, 0, 0, UINT32_MAX, 0, 0, 0, 0, 1, 0, 1};
+    memcpy(out, trailer, sizeof(trailer));
+    return header.size + sizeof(trailer);
+}

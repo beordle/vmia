@@ -23,6 +23,7 @@ enum {
     DARWIN_MACH_SEND_INVALID_DEST = 0x10000003, DARWIN_MACH_PORT_NULL = 0,
     DARWIN_TASK_SELF = 0x103, DARWIN_HOST_SELF = 0x104, DARWIN_THREAD_SELF = 0x105,
     DARWIN_SYSTEM_CLOCK = 0x106, DARWIN_CALENDAR_CLOCK = 0x107,
+    DARWIN_BOOTSTRAP = 0x108,
     DARWIN_CTL_MAXNAME = 12, DARWIN_PATH_MAX = 1024,
 };
 
@@ -48,6 +49,15 @@ typedef struct {
 _Static_assert(sizeof(DarwinStat64) == 144, "Darwin stat64 wire size");
 
 typedef struct {
+    uint8_t executable_uuid[16];
+    uint64_t identity, parent_identity;
+    int32_t version, parent_version;
+    uint64_t reserved[2];
+} DarwinProcUniqueInfo;
+
+_Static_assert(sizeof(DarwinProcUniqueInfo) == 56, "Darwin proc unique identifier info");
+
+typedef struct {
     uint32_t bits, size, remote_port, local_port, voucher;
     int32_t id;
 } DarwinMachHeader;
@@ -67,6 +77,14 @@ typedef struct {
     int32_t priorities[8];
     uint32_t trailer_type, trailer_size;
 } DarwinHostPriorityReply;
+
+typedef struct {
+    DarwinMachHeader header;
+    uint8_t ndr[8];
+    int32_t result;
+    uint32_t count, token[8];
+    uint32_t trailer_type, trailer_size;
+} DarwinTaskAuditReply;
 
 typedef struct {
     DarwinMachHeader header;
@@ -118,6 +136,7 @@ typedef struct {
 
 _Static_assert(sizeof(DarwinHostInfoRequest) == 40, "Darwin Mach host_info request");
 _Static_assert(sizeof(DarwinHostPriorityReply) == 80, "Darwin Mach host_info reply and trailer");
+_Static_assert(sizeof(DarwinTaskAuditReply) == 80, "Darwin Mach task audit reply and trailer");
 _Static_assert(sizeof(DarwinMachIntRequest) == 36, "Darwin Mach one-int request");
 _Static_assert(sizeof(DarwinMachPortReply) == 48, "Darwin Mach one-port reply and trailer");
 _Static_assert(sizeof(DarwinSemaphoreRequest) == 40, "Darwin Mach semaphore_create request");
