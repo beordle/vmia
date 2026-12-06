@@ -7,8 +7,8 @@
 // The lock class is what the call touches (core/event/kernel_lock.h): PATH for a call that
 // resolves a path or looks at an open file and adds a descriptor at most (open, stat, getdents),
 // which runs beside the others of its class; FILE for one that uses an open file through a
-// reference (read, write, lseek and their vector and positioned forms), which runs beside the
-// PATH and FILE calls; FD for anything else that looks up or changes the
+// reference (read, write, lseek and their vector and positioned forms; the socket calls that move
+// data or look at the socket), which runs beside the PATH and FILE calls; FD for anything else that looks up or changes the
 // descriptor table, resolves a path (mount table, cwd) or reads the umask; MMR
 // for guest memory alone; MMW for a change to the address space; ALL for a call that copies or
 // replaces the process. BLOCK marks the calls that may sleep, VFORK the ones that may end a
@@ -135,20 +135,20 @@
     BOTH(socket, 41, 198, FD, 0)                                                   \
     BOTH(connect, 42, 203, FD, BLOCK)                                              \
     BOTH(accept, 43, 202, FD, BLOCK)                                               \
-    BOTH(sendto, 44, 206, FD, BLOCK)                                               \
-    BOTH(recvfrom, 45, 207, FD, BLOCK)                                             \
-    BOTH(sendmsg, 46, 211, FD, BLOCK)                                              \
-    BOTH(recvmsg, 47, 212, FD, BLOCK)                                              \
-    BOTH(recvmmsg, 299, 243, FD, BLOCK)                                            \
-    BOTH(sendmmsg, 307, 269, FD, BLOCK)                                            \
-    BOTH(shutdown, 48, 210, FD, 0)                                                 \
+    BOTH(sendto, 44, 206, FILE, BLOCK)                                               \
+    BOTH(recvfrom, 45, 207, FILE, BLOCK)                                             \
+    BOTH(sendmsg, 46, 211, FILE, BLOCK)                                              \
+    BOTH(recvmsg, 47, 212, FILE, BLOCK)                                              \
+    BOTH(recvmmsg, 299, 243, FILE, BLOCK)                                            \
+    BOTH(sendmmsg, 307, 269, FILE, BLOCK)                                            \
+    BOTH(shutdown, 48, 210, FILE, 0)                                                 \
     BOTH(bind, 49, 200, FD, 0)                                                     \
     BOTH(listen, 50, 201, FD, 0)                                                   \
-    BOTH(getsockname, 51, 204, FD, 0)                                              \
-    BOTH(getpeername, 52, 205, FD, 0)                                              \
+    BOTH(getsockname, 51, 204, FILE, 0)                                              \
+    BOTH(getpeername, 52, 205, FILE, 0)                                              \
     BOTH(socketpair, 53, 199, FD, 0)                                               \
-    BOTH(setsockopt, 54, 208, FD, 0)                                               \
-    BOTH(getsockopt, 55, 209, FD, 0)                                               \
+    BOTH(setsockopt, 54, 208, FILE, 0)                                               \
+    BOTH(getsockopt, 55, 209, FILE, 0)                                               \
     BOTH(accept4, 288, 242, FD, BLOCK)                                             \
     /* Memory */                                                                   \
     BOTH(mmap, 9, 222, ALL, 0) /* a file mapping reads the descriptor table */     \

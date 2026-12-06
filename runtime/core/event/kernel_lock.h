@@ -46,7 +46,7 @@ typedef enum {
     KSYS_LOCK_PATH,
     // Guest memory, and an open file the call takes a reference to (guest_fd_use, Linux's fdget)
     // and uses without changing what a descriptor names: read, write, lseek, their vector and
-    // positioned forms. Holds what
+    // positioned forms, and the socket calls that move data or look at the socket. Holds what
     // KSYS_LOCK_PATH holds and runs beside the calls of both classes, threads of a process each
     // on its own file or on one; the file keeps its state under locks of its own
     // (KernelFileOps.concurrent). Unlike a path call it resolves no path, so the mount table may

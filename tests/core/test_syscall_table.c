@@ -220,6 +220,7 @@ static void check_dispatch(void) {
     CHECK_EQ(dispatched(4, &task), KERNEL_HELD_FILES); // stat
     // The calls that use an open file through a reference hold the tables only for reading.
     CHECK_EQ(kernel_syscall_info(GUEST_X86_64, 0).lock, KSYS_LOCK_FILE);   // read
+    CHECK_EQ(kernel_syscall_info(GUEST_X86_64, 47).lock, KSYS_LOCK_FILE);  // recvmsg
     CHECK_EQ(kernel_syscall_info(GUEST_AARCH64, 64).lock, KSYS_LOCK_FILE); // write
 
     // A zeroed process leaves the locking to its host.
