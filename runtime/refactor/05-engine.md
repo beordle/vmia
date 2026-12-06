@@ -246,7 +246,7 @@ the whole of it, and what is still missing:
 - **自修改代码**：写到正在执行的块中当前指令之后的代码时，该页的代码作废，写指令从头单独重跑（`X86ThreadState.single_rip`），之后的代码按新字节翻译，与 CPU 一致。已转为"进入时校验"的页（watch.h）不触发写故障，这种写要到下次进入块才生效：所以进程一旦在受监视的页上出现这种写，就不再有校验页（`shadow_watch_no_check`，已校验的页回到监视）；`ELFRUN_SHADOW_CHECKED=0` 一开始就关掉校验页，供排查。只在校验页上第一次出现的这种写仍看不到。
 - **已知差别**：64 位代码原样执行的 FXSAVE、XSAVE（glibc 惰性绑定每次都用，留在快路径上）镜像里的 FIP 是翻译后代码的地址（信号帧、FNSTENV、FNSAVE 和 32 位代码的这些镜像是客户指令的地址：`x86_shadow_guest_fip`）；PUSHFD、POPFD 经 PUSHFQ、POPFQ，会多写 ESP 以下 4 字节（Linux 语义下 ESP 以下不归程序，只在 ESP 恰在页首上方 4 字节时可能多一次缺页）；XRSTOR 把 SSE/AVX 状态初始化而 64 位代码的宽寄存器非零时，该部件记为在用（CPU 记为初始），之后的 XSAVE 会写出这个部件；`INT 0x80` 只答 set_thread_area。
 - **TF 单步**：客户的 TF 在 `X86ThreadState.guest_tf`，翻译后的代码不带 TF 运行（POPF 弹出带 TF 的值时交给引擎）。TF 置位时引擎一次翻译一条指令（瞬时块），执行完发 SIGTRAP（TRAP_TRACE，trapno 1，si_addr 为下一条），PUSHF、POPF 由引擎读写 TF，REP 串指令每次迭代陷阱一次，SYSCALL 和 INT 0x80 之后不陷阱（与 Linux 一致）；64 位和 32 位代码相同（`tests/linux/step.c`）。
-- **差分测试**：`tests/linux/compat_fuzz.c` 按种子生成随机 32 位代码，宿主内核原生执行与 worker 翻译执行逐例比对寄存器、标志、x87/向量状态、写过的内存、64 位侧寄存器与信号帧；`trunc=`、`dump`、`data` 把差别缩小到一个单元。
+- **差分测试**：`tests/linux/compat_fuzz.c` 按种子生成随机 32 位代码，宿主内核原生执行与 worker 翻译执行逐例比对寄存器、标志、x87/向量状态、写过的内存、64 位侧寄存器与信号帧；`trunc=`、`dump`、`data` 把差别缩小到一个单元。种子 20–80（各 300 例，avx512，`skip=int80,xsave`）只找到一处：嵌套层大于 1 的 ENTER（引擎模拟）先读完要复制的帧指针再压栈，帧在栈顶时复制了旧内存，CPU 读的是刚压进的值；已改为按 CPU 的次序边读边压（`tests/linux/compat.c` 的 stack 例）。
 - **测试**：`tests/linux/compat.c`（算术、栈、间接转移、字符串、老指令、x87/SSE、LOOP、经 FS 的 TLS、32 位代码里的故障和信号、自修改代码、32 位与 64 位互调）先在宿主内核上原生跑，worker 的输出逐行比对（`tests/linux/run.sh` 的 `shadow-compat`，宿主 CPU 和 x86-64-v2 各一遍）；`tests/linux/escape.c` 的 `far_jmp_compat` 现在是一次往返。
 
 ## 目标

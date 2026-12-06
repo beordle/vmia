@@ -447,6 +447,18 @@ The Linux x86-64, Windows x64 and macOS x86-64 workers run `KERNEL_LOCKS_FINE` (
 
 `membarrier` 故意返回 `ENOSYS`（没有应用因此失败）。其余 x86-64 路由缺口见上文"syscall 表的缺口"。
 
+### Wine 下的 32 位 Windows 应用（Linux worker，QQ 音乐）
+
+Alpine rootfs 里的 Wine 11.8（新式 WoW64），由 Linux worker 运行 32 位的 QQMusic.exe（内嵌 Chromium 内核 qbcore.dll），网络经 broker 拨号（`ELFRUN_EGRESS` 设为容器的 HTTP 代理）。程序到达登录界面（二维码已生成），截图在分支 `claude/qqmusic-wine-evidence` 的 `evidence/qqmusic-wine-login.png`。排查中找到的：
+
+| 现象 | 根因 | 归属与处理 |
+| --- | --- | --- |
+| 内嵌页面一打开就崩溃 | 32 位翻译漏了寄存器操作数的 `PUSH r/m`、`POP r/m`（`FF /6`、`8F /0`），JIT 会生成这两种形式 | vmia，已修（`arch/x86_64/compat.c`、`shadow_emit.c`；`tests/linux/compat.c` 的 stack 例，`compat_fuzz` 的 ModRM 形式） |
+| 嵌套层大于 1 的 ENTER 复制了旧内存 | 引擎模拟先读后写（见 05-engine.md"差分测试"） | vmia，已修；compat_fuzz 找到，QQ 未必用到 |
+| 页面"无法访问该页面"，`ELFRUN_TRACE=net` 显示所有拨号 `ECONNREFUSED` | 容器的代理换了端口，测试脚本写死了旧端口 | 测试环境；从 `$HTTPS_PROXY` 取。rootfs 的 CA 包另补上容器代理的根证书 |
+| 页面加载后约每 2–3 次启动崩溃一次，`qbcore.dll+0x20DF3F2` 的 `mov byte [0], 0` | Blink 的 `FontFallbackIterator` 用尽候选（页面里有现有字体都没有的字符，推荐内容每次不同所以时有时无）后取 `GetLastResortFallbackFont`：依次试系统界面字体、"Sans"、"Arial"、"MS UI Gothic"、"Microsoft Sans Serif"，Skia 的 GDI 字体管理器要求 GDI 实际选中的字体名与请求的相同；Wine 前缀里没有这些字体，GDI 给的是替代字体（如 Liberation Sans），名字对不上，全部算作没找到，Blink 主动崩溃。崩溃的线程没有一次 DirectWrite 调用，GDI 跟踪（`trace+font`）看得到整条候选链 | 测试环境，不是 vmia：Wine 前缀缺 Windows 的核心字体名。用 Wine 的字体替换（`HKCU\Software\Wine\Fonts\Replacements`：`Arial`、`Microsoft Sans Serif` → `Liberation Sans`，字体放进 rootfs 的 `/usr/share/fonts`）后，GDI 以请求的名字报告这个字体；修前 9 次崩 4 次，修后 8 次 0 次 |
+| 后台网络模块 QMNetwork 的临界区等待超时（`RtlpWaitForCriticalSection ... wait timed out`），持锁线程每 10 ms 轮询 AFD | 未查清。214 次拨号都成功；最可能是容器的 TLS 拦截代理与 QQ 静态链接的 OpenSSL、WNS 二进制协议不合（非 TLS 流约 7 秒后被重置） | 未确认，不影响登录界面；在不拦截 TLS 的出口上复查 |
+
 ### Windows x64 worker（wine 下，`apps.py --wine-worker`）
 
 go、sqlite、redis 在 wine 下另跑一遍（rootfs 打成 pack，改动写进 `--rootfs-upper` 的宿主目录）。已修：
