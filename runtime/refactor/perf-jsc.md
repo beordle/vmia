@@ -115,6 +115,21 @@
 
 python3 和 jsc 单线程持平，`mt.recycle` 持平。
 
+### 第 7 项：查找表每个索引两路，索引用 CRC32C（`94f8257`、`7d4879c`）
+
+前几项做完后，`jsc_mt.js` 30 轮里仍有约 79 万次间接分支同时落空单元格和查找表，进 C 的分派器；临时诊断显示其中 91% 的目标其实已经有块，只是表里的槽被别的目标占了。原因有两个：
+
+- 索引是 RIP 低 16 位加字节交换后的 16..31 位，是线性的。JIT 代码按固定步长排布，最热的一对（`4fffae194000` 和 `4fffae154400`，各约 2.2 万次）落在同一个槽里互相驱逐。宿主有 SSE4.2 时，索引改为 RIP 低 32 位的 CRC32C 的低 16 位：`mov ecx, seed; crc32 ecx, eax`，不改 RFLAGS。种子必须是常数：CRC 对种子和数据一起是线性的，第一版用 RIP 自己做种子，所有地址都算出同一个索引。`x86_64_table_hash_select` 在翻译任何代码之前选定一次，引擎和发射器用同一个。
+- 换成 CRC 之后落空只少了 6%：约 4.5 万个不同目标挤在 65536 个直接映射的槽里，是容量冲突。每个索引改成两路（`X86_TABLE_WAYS`），翻译代码依次探查，只读；引擎发布时放进第一路，原来的挪到第二路；作废时两路都清。表变成 1 MiB。
+
+布局上，单元格探查、两路、填单元格、命中代码依次相接，命中只走自己的 `jrcxz`。单线程微基准最初慢了 20–29%，就是因为命中路径上多了两次跳转，调整布局后才持平。系统调用快速路径（另一项工作）的查表在无向量区里，CRC 改成头文件里的内联汇编（通用寄存器指令，不调用区外函数），区里的查表也探两路。
+
+`jsc_mt.js`：进分派器的查找每次运行 79 万 → 12 万，CPU −6~9%。python3、calls.c 基本持平（PIE interp −10%，静态 ret-poly +5~8%）。`test_lookup_race` 两种哈希各跑一遍，并检查第二路命中。
+
+### 附带的修复：vfork 子进程 execve 后偶发挂起（`78e8be1`）
+
+`smoke` / `smoke_pie` 在 worker 下约 15–20% 的运行会挂住。二分到"`check_threads`、`check_detached_threads` 之后再跑 `check_processes`"才能复现（3/30）。挂住时父进程在 `wait4` 里等 pid 571，进程表里 571 仍是"存活"，宿主 pid 8800 却已不存在，`HOST_GONE` 也没有置上。原因：`kernel_ptable_host_exited` 先给宿主已退出的进程置 `HOST_GONE`，放锁去释放它持有的锁，再拿锁结束仍带标记的进程；而 `kernel_ptable_set_host` 无论被告知什么宿主都清掉这个标记。vfork 子进程 execve 时，zygote 启动新 worker 之后，父进程才登记同一个宿主（`core/task/vfork.c`）；新程序（`exit`）可能已经结束并被回收，父进程这次登记正好落在回收者放锁的窗口里，把标记清掉，进程就再也不会被结束。现在只有宿主真的换了才清标记。复现从 3/30 降到 0/40，完整 smoke 0/20。
+
 ### 附带的修复：tracefs 可以存进快照（`b55e6fb`）
 
 guest perf 的工作把 `/sys/kernel/tracing` 做成了内建挂载，但没有给它 snapshot 操作，于是 Linux worker 上所有快照都失败："the file system mounted at /sys/kernel/tracing cannot be saved"，check L 里约 15 个用例因此失败。tracefs 和 sysfs 一样没有自己的状态（每个文件打开时由系统调用表生成），现在它记下自己的 kind，恢复时核对同一位置挂的是同一种。
@@ -156,14 +171,18 @@ guest perf 的工作把 `/sys/kernel/tracing` 做成了内建挂载，但没有�
 - `tests/arch/run.sh x86_64`：10 项通过（新增 test_check）；`test_staging` 的单步用例覆盖窄、宽两种比较。aarch64 的 guest 测试因为没有 qemu-aarch64 被跳过，翻译器测试 2 项通过。
 - Go：app.go-preempt 3 次，app.go-stress 在 GOMAXPROCS 2 和 4 下各 1 次，每项改动后都跑，全部通过。
 - `Mt.java`：每项改动后 8 次，最终 60 次，0 失败。`node_mt.js`、`jit.c` 的四个用例、`jsc_mt.js`：每项改动后冒烟，结果检查值都正确。
-- check L 和 `tests/linux/run.sh`（最终 worker 又跑了 3 轮）：失败的只有基线就失败的 shadow-proc-fdinfo、shadow-escape，快照用例（tracefs 修好之前），以及下面所说的 smoke 偶发挂起。shadow-spawn 在负载下失败过两次，单独跑 20 次、在负载下跑 10 次，起点和最终 worker 都全部通过，原因未明。
+- check L 和 `tests/linux/run.sh`（最终 worker 又跑了 3 轮）：失败的只有基线就失败的 shadow-proc-fdinfo、shadow-escape，快照用例（tracefs 修好之前），以及 smoke 的偶发挂起（已由 `78e8be1` 修好）。shadow-spawn 在负载下失败过两次，单独跑 20 次、在负载下跑 10 次，起点和最终 worker 都全部通过，原因未明。
+
+## 试过、没有采纳的
+
+- **每线程单元格。** 两路表之后，最热的查找成本是表探查里两次相互依赖的加载：1 MiB 表里的槽和它指向的块头，都不在 L1。最热的两个位点（JSC VM 入口的 `call` 和它的 `ret`）每个线程去各自的目标，共享单元格在多线程下只写一次，帮不上。试过给每个线程状态加 1024 项的"上次目标"数组（位点按块 RIP 哈希到其中一项）：查找顺序为共享单元格 → 线程单元格 → 表，表命中写线程自己的那一项，bank 回收、`execve`、新线程时清空。计数上很成功：`call` 的表命中 2500 万 → 89 万，`ret` 5400 万 → 2400 万。但 30 轮总 CPU 没有变化（起点 6856–7288 ms，试验版 6975–7556 ms）：每次共享单元格未命中都要多一次跳转，再经 gs 取线程状态，三次相互依赖的加载，把省下的抵消了。没有提交。
+- **guest 的 `sched_yield`。** 另一项工作测到 `jsc_mt.js` 有约 4.4 万次 `sched_yield`，怀疑是 JSC 的自旋锁在翻译下被拉长。按同一口径（6 轮、空闲机器）核对：原生 1695–2076 次，guest 3225–4907 次，约为原生的 2 倍；每次 1–2 µs，合计不到 10 ms，而整次运行约 1.6 CPU 秒，不是主要开销。
 
 ## 没做的，和建议
 
-- **多线程下的表查找。** 第 1 项让多态位点在多线程时走表：`jsc_mt.js` 的 `ret` 表命中约 5400 万次，单元格命中约 4000 万次。表是 512 KiB，不在 L1 里。可以考虑每线程的小型"上次目标"缓存（放在线程状态里），或者在位点上做两路比较。
+- **表探查本身。** 两次相互依赖的缓存缺失（表项、块头）现在是查找的主要成本。每线程单元格（上面）证明了去掉它们并不自动变快；也许可以把 key 和块头地址放在同一个 16 字节表项里，省掉一次加载，但需要对 16 字节的原子性另作保证。
 - **预热（7–8×）主要是翻译。** libJavaScriptCore 约 9 万块，其中一部分是引擎锁的串行化（`translation_waits` 约 5000–10000 次）。持久化翻译或更大粒度的翻译单元才是根本办法。
 - **校验页还可以更便宜。** 校验段入口内联而不是跳到块尾，可以省两次跳转；按读取过的字节而不是按块长度校验，也能少读一些。
 - **aarch64（已核对代码，没有真机计时）。** 第 5、6 项在公共层，对它同样有效。第 1 项的单元格争用在它那里不存在：它的查找只写线程自己的暂存区（x28），返回用每线程的返回栈，没有共享的位点单元格。第 2 项的问题也不存在：它的内联比较本来就是 8 字节字面量。
 - **发现但不属于本项、没有改的问题：**
-  - `smoke` / `smoke_pie` 在 worker 下偶发挂起，约 15–20%：起点 worker 2/15，最终 worker 3/15，频率相同，是既有问题。用伪终端（`script -qec`）让 guest 的 stdout 行缓冲之后，定位到 `check_concurrent_vfork_exec`（多个线程同时 vfork 加 execve）。挂起时 guest 已经没有任何子进程：两个"卡在 recv 和 poll 上"的宿主进程其实是 worker 的 zygote 和 keeper，都在正常空闲。父进程的一个线程却还在 `wait4` 里（`kernel_ptable_wait` → `wait_children`，睡在进程表事件字的 futex 上），主线程在 `pthread_join` 的 futex 上。也就是说，某个子进程的退出没有记进进程表，或者没有唤醒等待者。这在 core 的进程表和 SIGCHLD 交付里，另一项工作正在改那里，所以这次没有动。复现：`SMOKE_ENV=yes ELFRUN_TEST_HOOKS=1 timeout 40 script -qec "elfrun-linux smoke" /dev/null`，循环 20 次左右。
   - smoke 在宿主内核上原生运行（`smoke_pie-host`）也失败过一次，是测试自己的偶发问题。
