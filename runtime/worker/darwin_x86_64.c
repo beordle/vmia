@@ -199,8 +199,7 @@ static void *start_thread(void *argument) {
 }
 
 static int64_t clone_thread(KernelTask *current, const uint64_t args[6]) {
-    if (!active_state || !args[1] || (args[0] & KERNEL_CLONE_SETTLS && args[4] >= (UINT64_C(1) << 47)))
-        return -LINUX_EINVAL;
+    if (!active_state || !args[1]) return -LINUX_EINVAL;
     int32_t tid = darwin_signal_mailbox_tid();
     if (tid < 0) return tid;
     DarwinGuestThread *thread = calloc(1, sizeof(*thread));
