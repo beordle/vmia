@@ -166,7 +166,7 @@ static int udp_enqueue(Instance *instance, KernelObjectId id, const KernelNetSoc
             atomic_store_explicit(&packet->destination, udp_destination(id), memory_order_release);
             // Publish while reuse of the description's slot is excluded by the queue lock.
             udp_publish_input(instance, id, 1);
-            kernel_wake_notify(instance->wake, &table->records[id.index].udp_changed, GUEST_EVENT_IN);
+            kernel_wake_notify(instance->wake, &table->records[id.index].changed, GUEST_EVENT_IN);
         }
     }
     kernel_ptable_unlock_word(&table->udp_lock);
@@ -244,7 +244,7 @@ void kernel_udp_reap(Instance *instance) {
                 // The process may have exited after committing a packet but before publishing readiness.
                 notified[id.index] = 1;
                 udp_publish_input(instance, id, 1);
-                kernel_wake_notify(instance->wake, &table->records[id.index].udp_changed, GUEST_EVENT_IN);
+                kernel_wake_notify(instance->wake, &table->records[id.index].changed, GUEST_EVENT_IN);
             }
         }
     }
@@ -258,4 +258,19 @@ void kernel_udp_reap(Instance *instance) {
     while (table->native_used && !table->ingress[table->native_used].native_local.port) --table->native_used;
     udp_trim_pools(table);
     kernel_ptable_unlock_word(&table->udp_lock);
+}
+
+void kernel_socket_dial_publish(Instance *instance, KernelObjectId id, uint32_t serial, int error) {
+    KernelSharedSockets *table = instance->inet_sockets;
+    if (!table || !id.index || id.index >= KERNEL_OBJECTS) return;
+    // Shared memory only says whom to tell: nothing here is decided from it.
+    if (!kernel_object_same(table->ingress[id.index].description, id)) return;
+    KernelSocketState *state = &table->records[id.index];
+    if (atomic_load(&state->dial.serial) != serial) return;
+    atomic_store(&state->dial.error, error < 0 ? -error : 0);
+    uint8_t pending = KERNEL_SOCKET_DIAL_PENDING;
+    if (!atomic_compare_exchange_strong(&state->dial.state, &pending,
+                                        error ? KERNEL_SOCKET_DIAL_FAILED : KERNEL_SOCKET_DIAL_READY))
+        return;
+    kernel_wake_notify(instance->wake, &state->changed, GUEST_EVENT_IN | GUEST_EVENT_OUT);
 }

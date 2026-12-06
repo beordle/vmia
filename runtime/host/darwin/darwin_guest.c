@@ -113,38 +113,29 @@ static int configure_egress(Instance *instance) {
     char *setting = getenv("ELFRUN_EGRESS");
     char *proxy = getenv("VMIA_PROXY");
     char *rules = getenv("ELFRUN_DNS");
-    if (!setting && !proxy && !rules) return 0;
     if (setting && proxy) {
         fputs("elfrun: set either ELFRUN_EGRESS or VMIA_PROXY\n", stderr);
         return -1;
     }
     if (!instance) {
+        if (!setting && !proxy && !rules) return 0; // directly, as the host's own sockets go
         fputs("elfrun: egress configuration requires an instance\n", stderr);
         return -1;
     }
 
-    // The desktop setting accepts socks5h as well. The core SOCKS5 implementation
-    // sends names to the proxy, including names from the instance's fake-IP map.
-    if (proxy && !setting) {
-        if (!strncmp(proxy, "socks5h://", 10))
-            memmove(proxy + 6, proxy + 7, strlen(proxy + 7) + 1);
-        if (strncmp(proxy, "socks5://", 9)) {
-            fputs("elfrun: VMIA_PROXY requires a SOCKS5 endpoint\n", stderr);
-            return -1;
-        }
-    }
+    // VMIA_PROXY is the desktop app's name for the same setting, which also accepts socks5h://:
+    // the core SOCKS5 client sends names to the proxy anyway (fake-ip's, by default).
+    if (proxy && !setting && !strncmp(proxy, "socks5h://", 10))
+        memmove(proxy + 6, proxy + 7, strlen(proxy + 7) + 1);
     const char *spec = setting ? setting : proxy;
     const char *error = kernel_egress_parse(spec, &darwin_egress);
-    bool use_proxy = spec && !strncmp(spec, "socks5://", 9);
     clear_egress_setting(setting);
     clear_egress_setting(proxy);
     unsetenv("ELFRUN_EGRESS");
     unsetenv("VMIA_PROXY");
 
     unsigned line = 0;
-    if (!error)
-        error = kernel_egress_set_dns(&darwin_egress,
-            rules ? rules : use_proxy ? "localhost answer:127.0.0.1,::1; fake-ip" : NULL, &line);
+    if (!error) error = kernel_egress_set_dns(&darwin_egress, rules, &line);
     unsetenv("ELFRUN_DNS");
     if (!error) error = kernel_egress_attach(&darwin_egress, instance->dns_map);
     if (error) {

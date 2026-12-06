@@ -1,10 +1,12 @@
-// The egress handler's configuration (core/net/egress.c) and the SOCKS5 client state machine and
-// datagram header codec (core/net/socks5.c).
+// The egress handler's configuration (core/net/egress.c), the SOCKS5 client state machine and
+// datagram header codec (core/net/socks5.c), and the HTTP CONNECT client (core/net/http_connect.c).
 
 #include "check.h"
 
 #include "core/errno_map.h"
 #include "core/net/egress.h"
+#include "core/net/http_connect.h"
+#include "core/net/tunnel.h"
 #include "core/net/socks5.h"
 
 #include <string.h>
@@ -62,6 +64,154 @@ static void test_parse(void) {
     CHECK(kernel_egress_parse("socks5://u%2:p@127.0.0.1:1", &config) != NULL);
     CHECK(kernel_egress_parse("socks5://:p@127.0.0.1:1", &config) != NULL);
     CHECK(kernel_egress_parse("socks5://u%00:p@127.0.0.1:1", &config) != NULL);
+    CHECK(kernel_egress_parse("http://proxy.example:3128", &config) != NULL);
+    CHECK(kernel_egress_parse("https://127.0.0.1:3128", &config) != NULL);
+}
+
+// An HTTP proxy carries connections and refuses datagrams; its setting may end in "/", as a URL.
+static void test_parse_http(void) {
+    KernelEgressConfig config;
+    CHECK(!kernel_egress_parse("http://127.0.0.1:42533/", &config));
+    CHECK_EQ(config.proxy.kind, KERNEL_PROXY_HTTP);
+    CHECK_EQ(config.proxy.server.port, 42533);
+    const KernelEgress *egress = kernel_egress_of(&config);
+    KernelNetEndpoint destination = inet(192, 0, 2, 1, 443);
+    KernelEgressRoute route;
+    egress->route(egress, KERNEL_EGRESS_STREAM, &destination, &route);
+    CHECK_EQ(route.action, KERNEL_EGRESS_PROXY);
+    CHECK_EQ(route.proxy->kind, KERNEL_PROXY_HTTP);
+    egress->route(egress, KERNEL_EGRESS_DATAGRAM, &destination, &route);
+    CHECK_EQ(route.action, KERNEL_EGRESS_REFUSE);
+    CHECK_EQ(route.error, LINUX_ENETUNREACH);
+    CHECK(!kernel_egress_parse("http://a%3ab:c@[::1]:8080", &config));
+    CHECK(!strcmp(config.proxy.username, "a:b") && !strcmp(config.proxy.password, "c"));
+}
+
+// The setting alone says whether the guest has a network, and what becomes of its DNS by default:
+// directly, nothing is intercepted; through a proxy, fake-ip answers, which the proxy resolves; "",
+// nothing either way. remote needs a SOCKS5 proxy, which carries its queries.
+static void test_defaults(void) {
+    KernelEgressConfig config;
+    unsigned line;
+    CHECK(!kernel_egress_parse(NULL, &config));
+    CHECK(kernel_egress_reaches_outside(&config));
+    CHECK(!kernel_egress_set_dns(&config, NULL, &line));
+    CHECK(!config.dns && !kernel_egress_of(&config));
+    CHECK(!kernel_egress_parse("deny", &config));
+    CHECK(!kernel_egress_reaches_outside(&config));
+    CHECK(!kernel_egress_set_dns(&config, NULL, &line));
+    CHECK(!config.dns);
+
+    static const char *const proxies[] = {"socks5://127.0.0.1:1080", "http://127.0.0.1:3128"};
+    for (size_t i = 0; i < 2; ++i) {
+        CHECK(!kernel_egress_parse(proxies[i], &config));
+        CHECK(kernel_egress_reaches_outside(&config));
+        CHECK(!kernel_egress_set_dns(&config, NULL, &line));
+        CHECK(config.dns != NULL);
+        kernel_egress_release(&config);
+        CHECK(!kernel_egress_set_dns(&config, "", &line));
+        CHECK(!config.dns);
+    }
+    CHECK(!kernel_egress_parse("http://127.0.0.1:3128", &config));
+    CHECK(kernel_egress_set_dns(&config, "remote:192.0.2.53", &line) != NULL);
+}
+
+// Runs the request side of `http` and checks it is `expected`.
+static void check_request(KernelHttpConnect *http, const char *expected) {
+    size_t size;
+    const uint8_t *bytes = kernel_http_connect_output(http, &size);
+    CHECK_EQ(size, strlen(expected));
+    CHECK(!memcmp(bytes, expected, size));
+    kernel_http_connect_sent(http, size / 2); // a short send leaves the rest
+    bytes = kernel_http_connect_output(http, &size);
+    CHECK_EQ(size, strlen(expected) - strlen(expected) / 2);
+    kernel_http_connect_sent(http, size);
+    CHECK_EQ(http->want, KERNEL_HTTP_CONNECT_READ);
+}
+
+// Gives `reply` a byte at a time, as the header is read; returns how many bytes it took.
+static size_t give_reply(KernelHttpConnect *http, const char *reply) {
+    size_t taken = 0;
+    for (; reply[taken] && http->want == KERNEL_HTTP_CONNECT_READ; ++taken) {
+        size_t size;
+        uint8_t *slot = kernel_http_connect_input(http, &size);
+        CHECK_EQ(size, 1u);
+        *slot = (uint8_t)reply[taken];
+        kernel_http_connect_received(http, 1);
+    }
+    return taken;
+}
+
+static void test_http_connect(void) {
+    KernelEgressConfig config;
+    CHECK(!kernel_egress_parse("http://127.0.0.1:3128", &config));
+    KernelHttpConnect http;
+    KernelNetEndpoint name = {.family = KERNEL_NET_NAME, .port = 443};
+    strcpy(name.name, "example.com");
+    kernel_http_connect_start(&http, &config.proxy, &name);
+    check_request(&http, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n");
+    // The header ends the exchange; the destination's first bytes after it stay in the tunnel.
+    static const char reply[] = "HTTP/1.1 200 Connection established\r\nVia: proxy\r\n\r\nSSH-2.0";
+    CHECK_EQ(give_reply(&http, reply), sizeof(reply) - 1 - 7);
+    CHECK_EQ(http.want, KERNEL_HTTP_CONNECT_DONE);
+    CHECK_EQ(http.status, 200);
+
+    // Basic credentials; an IPv6 destination in brackets.
+    CHECK(!kernel_egress_parse("http://Aladdin:open%20sesame@127.0.0.1:3128", &config));
+    KernelNetEndpoint v6 = {.family = KERNEL_NET_INET6, .port = 8443, .address = {0x20, 0x01, 0x0d, 0xb8, [15] = 1}};
+    kernel_http_connect_start(&http, &config.proxy, &v6);
+    check_request(&http, "CONNECT [2001:db8:0:0:0:0:0:1]:8443 HTTP/1.1\r\nHost: [2001:db8:0:0:0:0:0:1]:8443\r\n"
+                         "Proxy-Authorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==\r\n\r\n");
+    give_reply(&http, "HTTP/1.0 200 OK\r\n\r\n");
+    CHECK_EQ(http.want, KERNEL_HTTP_CONNECT_DONE);
+
+    // Failures: the status says which errno; a reply that is not HTTP, or the proxy hanging up.
+    static const struct {
+        const char *reply;
+        int error;
+    } failures[] = {
+        {"HTTP/1.1 403 Forbidden\r\n\r\n", LINUX_EACCES},
+        {"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n", LINUX_EACCES},
+        {"HTTP/1.1 502 Bad Gateway\r\n\r\n", LINUX_ECONNREFUSED},
+        {"HTTP/1.1 504 Gateway Timeout\r\n\r\n", LINUX_ETIMEDOUT},
+        {"SSH-2.0-OpenSSH\r\n\r\n", LINUX_EPROTO},
+    };
+    KernelNetEndpoint address = inet(192, 0, 2, 7, 80);
+    for (size_t i = 0; i < sizeof(failures) / sizeof(failures[0]); ++i) {
+        kernel_http_connect_start(&http, &config.proxy, &address);
+        size_t size;
+        kernel_http_connect_output(&http, &size);
+        kernel_http_connect_sent(&http, size);
+        give_reply(&http, failures[i].reply);
+        CHECK_EQ(http.want, KERNEL_HTTP_CONNECT_FAILED);
+        CHECK_EQ(http.error, failures[i].error);
+    }
+    kernel_http_connect_start(&http, &config.proxy, &address);
+    size_t size;
+    kernel_http_connect_output(&http, &size);
+    kernel_http_connect_sent(&http, size);
+    give_reply(&http, "HTTP/1.1 200");
+    kernel_http_connect_received(&http, 0);
+    CHECK_EQ(http.error, LINUX_ECONNRESET);
+}
+
+// The tunnel speaks the proxy's protocol, and an HTTP proxy has no UDP association.
+static void test_tunnel(void) {
+    KernelEgressConfig config;
+    CHECK(!kernel_egress_parse("http://127.0.0.1:3128", &config));
+    KernelTunnel tunnel;
+    KernelNetEndpoint address = inet(192, 0, 2, 7, 80);
+    kernel_tunnel_start(&tunnel, &config.proxy, KERNEL_SOCKS5_UDP_ASSOCIATE, &address);
+    CHECK_EQ(kernel_tunnel_want(&tunnel), KERNEL_TUNNEL_FAILED);
+    CHECK_EQ(kernel_tunnel_error(&tunnel), LINUX_ENETUNREACH);
+    kernel_tunnel_start(&tunnel, &config.proxy, KERNEL_SOCKS5_CONNECT, &address);
+    size_t size;
+    const uint8_t *bytes = kernel_tunnel_output(&tunnel, &size);
+    CHECK(size > 8 && !memcmp(bytes, "CONNECT ", 8));
+    CHECK(!kernel_egress_parse("socks5://127.0.0.1:1080", &config));
+    kernel_tunnel_start(&tunnel, &config.proxy, KERNEL_SOCKS5_CONNECT, &address);
+    bytes = kernel_tunnel_output(&tunnel, &size);
+    CHECK(size >= 3 && bytes[0] == 5);
 }
 
 static void test_local(void) {
@@ -120,7 +270,7 @@ static size_t give_input(KernelSocks5 *socks, const void *bytes, size_t size, si
 }
 
 static void test_connect_without_auth(void) {
-    KernelSocksProxy proxy = {.server = inet(127, 0, 0, 1, 1080)};
+    KernelEgressProxy proxy = {.server = inet(127, 0, 0, 1, 1080)};
     KernelNetEndpoint destination = inet(192, 0, 2, 10, 80);
     KernelSocks5 socks;
     for (size_t piece = 1; piece <= 64; piece *= 4) {
@@ -138,7 +288,7 @@ static void test_connect_without_auth(void) {
 }
 
 static void test_connect_with_auth(void) {
-    KernelSocksProxy proxy = {.server = inet(127, 0, 0, 1, 1080), .username = "user", .password = "pw"};
+    KernelEgressProxy proxy = {.server = inet(127, 0, 0, 1, 1080), .username = "user", .password = "pw"};
     KernelNetEndpoint destination = {.family = KERNEL_NET_NAME, .port = 443, .name = "example.test"};
     KernelSocks5 socks;
     kernel_socks5_start(&socks, &proxy, KERNEL_SOCKS5_CONNECT, &destination);
@@ -169,7 +319,7 @@ static void test_connect_with_auth(void) {
 
 // Runs a handshake to the server's answer `answer` to the request and returns its errno.
 static int request_fails_with(const void *answer, size_t size) {
-    KernelSocksProxy proxy = {.server = inet(127, 0, 0, 1, 1080)};
+    KernelEgressProxy proxy = {.server = inet(127, 0, 0, 1, 1080)};
     KernelNetEndpoint destination = inet(192, 0, 2, 10, 80);
     KernelSocks5 socks;
     kernel_socks5_start(&socks, &proxy, KERNEL_SOCKS5_CONNECT, &destination);
@@ -195,7 +345,7 @@ static void test_failures(void) {
     CHECK_EQ(request_fails_with("", 0), 0);
 
     // The server closes the connection.
-    KernelSocksProxy proxy = {.server = inet(127, 0, 0, 1, 1080), .username = "u", .password = "p"};
+    KernelEgressProxy proxy = {.server = inet(127, 0, 0, 1, 1080), .username = "u", .password = "p"};
     KernelNetEndpoint destination = inet(192, 0, 2, 10, 80);
     KernelSocks5 socks;
     kernel_socks5_start(&socks, &proxy, KERNEL_SOCKS5_CONNECT, &destination);
@@ -216,7 +366,7 @@ static void test_failures(void) {
     give_input(&socks, "\x01\x01", 2, 100);
     CHECK_EQ(socks.want, KERNEL_SOCKS5_FAILED);
     CHECK_EQ(socks.error, LINUX_EACCES);
-    KernelSocksProxy anonymous = {.server = proxy.server};
+    KernelEgressProxy anonymous = {.server = proxy.server};
     kernel_socks5_start(&socks, &anonymous, KERNEL_SOCKS5_CONNECT, &destination);
     take_output(&socks, "\x05\x01\x00", 3, 100);
     give_input(&socks, "\x05\x02", 2, 100);
@@ -228,7 +378,7 @@ static void test_failures(void) {
 }
 
 static void test_udp_associate(void) {
-    KernelSocksProxy proxy = {.server = inet(127, 0, 0, 1, 1080)};
+    KernelEgressProxy proxy = {.server = inet(127, 0, 0, 1, 1080)};
     KernelNetEndpoint any = {.family = KERNEL_NET_INET};
     KernelSocks5 socks;
     kernel_socks5_start(&socks, &proxy, KERNEL_SOCKS5_UDP_ASSOCIATE, &any);
@@ -283,6 +433,10 @@ static void test_udp_header(void) {
 
 int main(void) {
     test_parse();
+    test_parse_http();
+    test_defaults();
+    test_http_connect();
+    test_tunnel();
     test_local();
     test_connect_without_auth();
     test_connect_with_auth();

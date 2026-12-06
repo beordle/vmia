@@ -139,7 +139,7 @@ def main():
         require(platform.system() == 'Darwin' and platform.machine() == 'arm64', 'expected macOS arm64')
         runtime = Path(__file__).resolve().parents[2] / 'runtime'
         launcher = (nullcontext(args.worker.resolve()) if args.worker else
-                    runtime_launcher(runtime, None))
+                    runtime_launcher(runtime))
         with launcher as worker:
             with macos_command(args.rootfs.resolve(), worker, fixture) as (command, guest_fixture):
                 samples = check(command, guest_fixture, True, args.repeat, args.phases)
