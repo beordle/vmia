@@ -5,7 +5,7 @@ set -eu
 unset ELFRUN_WRITABLE_ROOT
 
 if [ "$#" -ne 3 ]; then
-    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|appkit" >&2
+    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|bootstrap|windowserver|screens|appkit" >&2
     exit 2
 fi
 elfrun=$1
@@ -33,6 +33,19 @@ static)
 libsystem)
     xcrun clang -arch arm64 -O2 "$fixtures/darwin_libsystem_child.c" -o "$out/root/libsystem-child"
     exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/libsystem-child"
+    ;;
+bootstrap)
+    xcrun clang -arch arm64 -O2 "$fixtures/darwin_bootstrap_child.c" -o "$out/root/bootstrap-child"
+    exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/bootstrap-child"
+    ;;
+windowserver)
+    xcrun clang -arch arm64 -O2 "$fixtures/darwin_windowserver_child.c" -o "$out/root/windowserver-child"
+    exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/windowserver-child"
+    ;;
+screens)
+    xcrun clang -arch arm64 -O2 "$fixtures/darwin_screens_child.c" -framework CoreGraphics \
+        -o "$out/root/screens-child"
+    exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/screens-child"
     ;;
 appkit)
     xcrun clang -arch arm64 -fobjc-arc "$fixtures/darwin_appkit_child.m" -framework AppKit \

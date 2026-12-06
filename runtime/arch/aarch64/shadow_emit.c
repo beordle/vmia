@@ -1218,7 +1218,16 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
                 emit_barrier(c, insn, pc);
                 return;
             }
-            if (sysop == 0xd53bd040u || (c->darwin_syscalls && sysop == 0xd53bd060u)) {
+            if (c->darwin_syscalls && sysop == 0xd53bd040u) {
+                // Darwin puts the CPU and cluster numbers here. Both are zero for this guest.
+                if (rd == 31) return;
+                int slot = vreg_slot(rd);
+                if (slot >= 0) emit(c, str_x28(31, (unsigned)slot * 8));
+                else emit(c, mov_reg64(rd, 31));
+                return;
+            }
+            if ((!c->darwin_syscalls && sysop == 0xd53bd040u) ||
+                (c->darwin_syscalls && sysop == 0xd53bd060u)) {
                 if (rd == 31) return;
                 int slot = vreg_slot(rd);
                 if (slot >= 0) {
@@ -1230,6 +1239,7 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
                 return;
             }
             if (sysop == 0xd51bd040u) {
+                if (c->darwin_syscalls) return; // guest CPU and cluster remain selected by VMIA
                 if (rd == 31) {
                     emit(c, str_x28(31, FN_TLS));
                     return;

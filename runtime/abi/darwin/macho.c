@@ -94,7 +94,7 @@ static int arm64_slice(const unsigned char *data, size_t size, size_t *start, si
 
 // Plan Mach-O segments in the existing image loader's format. phdr holds the Mach header address;
 // unlike an ELF phdr, it is the start of the file-backed __TEXT mapping.
-int darwin_macho_plan(const unsigned char *bytes, size_t length, unsigned type, ElfImage *plan) {
+int darwin_macho_plan(const unsigned char *bytes, size_t length, unsigned type, ElfImage *plan, uint8_t uuid[16]) {
     size_t offset, size;
     if (!arm64_slice(bytes, length, &offset, &size) || size < sizeof(MachHeader))
         return -LINUX_ENOEXEC;
@@ -142,6 +142,9 @@ int darwin_macho_plan(const unsigned char *bytes, size_t length, unsigned type, 
                     have_header = 1;
                 }
             }
+        } else if (lc.cmd == 0x1b) { // LC_UUID
+            if (lc.cmdsize != sizeof(lc) + 16) return -LINUX_ENOEXEC;
+            if (uuid) memcpy(uuid, cursor + sizeof(lc), 16);
         } else if (lc.cmd == LC_MAIN) {
             EntryCommand entry;
             if (lc.cmdsize < sizeof(entry) || have_entry || type != DARWIN_MH_EXECUTE) return -LINUX_ENOEXEC;

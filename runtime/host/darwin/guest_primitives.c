@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <servers/bootstrap.h>
 #include <string.h>
 #include <stdlib.h>
 #include <sys/sysctl.h>
@@ -47,6 +48,55 @@ static int host_timebase(uint32_t values[2]) {
     return 0;
 }
 
+static int host_display_service_lookup(enum DarwinDisplayService service, uint32_t *endpoint) {
+    const char *name = darwin_display_service_name(service);
+    if (!name) return DARWIN_BOOTSTRAP_UNKNOWN_SERVICE;
+    mach_port_t port = MACH_PORT_NULL;
+    kern_return_t result = bootstrap_look_up(bootstrap_port, name, &port);
+    if (result != KERN_SUCCESS) return result;
+    if (!MACH_PORT_VALID(port)) return DARWIN_BOOTSTRAP_UNKNOWN_SERVICE;
+    *endpoint = port;
+    return 0;
+}
+
+static void host_service_release(uint32_t endpoint) {
+    mach_port_deallocate(mach_task_self(), endpoint);
+}
+
+static int host_windowserver_connect(uint32_t server, uint32_t *endpoint) {
+    mach_port_t local = MACH_PORT_NULL;
+    mach_port_options_t options = {.flags = MPO_REPLY_PORT};
+    kern_return_t result = mach_port_construct(mach_task_self(), &options, 0, &local);
+    if (result) return result;
+    struct {
+        mach_msg_header_t header;
+        mach_msg_body_t body;
+        mach_msg_port_descriptor_t connection;
+        mach_msg_max_trailer_t trailer;
+    } reply = {
+        .header = {.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
+                   .msgh_size = sizeof(mach_msg_header_t), .msgh_remote_port = server, .msgh_local_port = local,
+                   .msgh_id = DARWIN_WINDOWSERVER_CONNECT},
+    };
+    result = mach_msg(&reply.header, MACH_SEND_MSG | MACH_RCV_MSG | MACH_SEND_TIMEOUT | MACH_RCV_TIMEOUT,
+                      sizeof(reply.header), sizeof(reply), local, 1000, MACH_PORT_NULL);
+    if (result == MACH_MSG_SUCCESS) {
+        if (reply.header.msgh_id == DARWIN_WINDOWSERVER_CONNECT + 100 &&
+            (reply.header.msgh_bits & MACH_MSGH_BITS_COMPLEX) &&
+            reply.header.msgh_size == offsetof(__typeof__(reply), trailer) &&
+            reply.body.msgh_descriptor_count == 1 && reply.connection.type == MACH_MSG_PORT_DESCRIPTOR &&
+            reply.connection.disposition == MACH_MSG_TYPE_PORT_SEND && MACH_PORT_VALID(reply.connection.name)) {
+            *endpoint = reply.connection.name;
+            reply.connection.name = MACH_PORT_NULL;
+        } else {
+            result = DARWIN_KERN_NOT_SUPPORTED;
+        }
+        mach_msg_destroy(&reply.header);
+    }
+    mach_port_destruct(mach_task_self(), local, 0, 0);
+    return result;
+}
+
 const DarwinHost darwin_guest_primitives = {
     .sysctl_mib = host_mib,
     .sysctl_read = host_sysctl,
@@ -57,4 +107,7 @@ const DarwinHost darwin_guest_primitives = {
     .map_shared_cache = darwin_shared_cache_map,
     .unlock_before_wait = darwin_guest_unlock_for_wait,
     .lock_after_wait = darwin_guest_lock_after_wait,
+    .display_service_lookup = host_display_service_lookup,
+    .windowserver_connect = host_windowserver_connect,
+    .service_release = host_service_release,
 };
