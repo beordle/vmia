@@ -2805,6 +2805,8 @@ static int64_t datagram(const GuestSockets *sockets, SocketObject *socket, const
     uint64_t flags = args[3];
     unsigned allowed = LINUX_MSG_DONTWAIT |
                        (writing ? LINUX_MSG_NOSIGNAL : LINUX_MSG_PEEK | LINUX_MSG_TRUNC | LINUX_MSG_WAITALL);
+    // The error queue (IP_RECVERR) is always empty, as recvmsg finds it (inet_socket_message).
+    if (!writing && (flags & LINUX_MSG_ERRQUEUE) && socket->family != LINUX_AF_UNIX) return -LINUX_EAGAIN;
     if (flags & ~(uint64_t)allowed) return -95;
     if (writing && args[2] > GUEST_STREAM_CHUNK) return -90;
     size_t size = (size_t)(args[2] <= GUEST_STREAM_CHUNK ? args[2] : GUEST_STREAM_CHUNK);

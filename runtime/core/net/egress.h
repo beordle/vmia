@@ -153,6 +153,11 @@ typedef struct {
     void *context;
 } KernelEgressAudit;
 
+// The sink that writes each decision to standard error when ELFRUN_TRACE has net
+// (core/net/egress_trace.c); no sink otherwise. kernel_egress_attach sets it on every host when the
+// launcher set none.
+KernelEgressAudit kernel_egress_trace_audit(void);
+
 // ---- The configured handler -----------------------------------------------------------------------
 
 struct KernelDnsRules;
@@ -201,12 +206,13 @@ const char *kernel_egress_set_dns(KernelEgressConfig *config, const char *rules,
 int kernel_egress_reaches_outside(const KernelEgressConfig *config);
 
 // Gives the handler the instance's name table (Instance.dns_map; NULL where there is none), set to
-// the pools of the rules' fake-ip. Returns NULL, or what is wrong: fake-ip without a table, or a
+// the pools of the rules' fake-ip, and the trace's audit sink (kernel_egress_trace_audit) when it
+// has none. Returns NULL, or what is wrong: fake-ip without a table, or a
 // table another setting set up.
 const char *kernel_egress_attach(KernelEgressConfig *config, const struct KernelDnsMapAccess *map);
 
 // The handler of `config` for Instance.egress: NULL when it sends every destination directly and
-// has no DNS rules.
+// has no DNS rules and no audit.
 const KernelEgress *kernel_egress_of(const KernelEgressConfig *config);
 
 // Frees what the configuration owns (its DNS rules).
