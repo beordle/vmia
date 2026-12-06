@@ -28,12 +28,22 @@ static void discard(KernelDialer *dialer, KernelDial *dial) {
 
 // Ends `dial`: its socket goes to the host (error 0) or is closed.
 static void finish(KernelDialer *dialer, KernelDial *dial, int error) {
-    KernelObjectId description = dial->description;
-    uint32_t serial = dial->serial;
-    uintptr_t socket = dial->socket;
+    KernelDialEnd end = {.description = dial->description, .serial = dial->serial, .command = dial->command,
+                         .socket = dial->socket, .error = error};
+    if (!error && dial->command == KERNEL_SOCKS5_UDP_ASSOCIATE) {
+        // An unspecified relay address means the server's own address.
+        static const uint8_t unspecified[16];
+        end.relay = *kernel_tunnel_bound(&dial->tunnel);
+        if (end.relay.family != KERNEL_NET_NAME &&
+            !memcmp(end.relay.address, unspecified, end.relay.family == KERNEL_NET_INET ? 4 : 16)) {
+            uint16_t port = end.relay.port;
+            end.relay = dialer->proxy->server;
+            end.relay.port = port;
+        }
+    }
     dial->used = 0;
-    if (error) dialer->host->close(dialer->context, socket);
-    dialer->host->done(dialer->context, description, serial, socket, error);
+    if (error) dialer->host->close(dialer->context, end.socket);
+    dialer->host->done(dialer->context, &end);
 }
 
 // As far as `dial` goes without waiting.
@@ -65,11 +75,12 @@ static void advance(KernelDialer *dialer, KernelDial *dial) {
     finish(dialer, dial, want == KERNEL_TUNNEL_DONE ? 0 : -kernel_tunnel_error(tunnel));
 }
 
-int kernel_dialer_start(KernelDialer *dialer, KernelObjectId description, uint32_t serial, unsigned family,
-                        const KernelNetEndpoint *destination) {
+int kernel_dialer_start(KernelDialer *dialer, KernelObjectId description, uint32_t serial, unsigned command,
+                        unsigned family, const KernelNetEndpoint *destination) {
     KernelDial *dial = find_description(dialer, description);
     if (dial) discard(dialer, dial); // the description starts over
     if (!dialer->proxy) return -LINUX_ENOSYS; // this broker does not dial (dialer.h)
+    if (command == KERNEL_SOCKS5_UDP_ASSOCIATE && dialer->proxy->kind != KERNEL_PROXY_SOCKS5) return -LINUX_ENETUNREACH;
     for (size_t i = 0; i < KERNEL_DIALS && !dial; ++i)
         if (!dialer->dials[i].used) dial = &dialer->dials[i];
     if (!dial) return -LINUX_EAGAIN;
@@ -77,8 +88,9 @@ int kernel_dialer_start(KernelDialer *dialer, KernelObjectId description, uint32
     uintptr_t socket;
     int error = host->open(dialer->context, family, &socket);
     if (error) return error;
-    *dial = (KernelDial){.description = description, .serial = serial, .used = 1, .socket = socket};
-    kernel_tunnel_start(&dial->tunnel, dialer->proxy, KERNEL_SOCKS5_CONNECT, destination);
+    *dial = (KernelDial){.description = description, .serial = serial, .command = (uint8_t)command, .used = 1,
+                         .socket = socket};
+    kernel_tunnel_start(&dial->tunnel, dialer->proxy, (KernelSocks5Command)command, destination);
     error = host->connect(dialer->context, socket, family, &dialer->proxy->server);
     if (error && error != -LINUX_EINPROGRESS && error != -LINUX_EAGAIN) {
         dial->used = 0;
@@ -124,11 +136,12 @@ void kernel_dialer_reap(KernelDialer *dialer, int (*live)(void *context, KernelO
 
 enum { LINUX_AF_INET_ = 2, LINUX_AF_INET6_ = 10 };
 
-void kernel_dial_request(KernelObjectId description, uint32_t serial, unsigned family,
+void kernel_dial_request(KernelObjectId description, uint32_t serial, unsigned command, unsigned family,
                          const KernelNetEndpoint *destination, int64_t requester, void *message, size_t *size) {
     KernelBrokerRequest request =
         kernel_broker_request(KERNEL_BROKER_DIAL, requester, kernel_broker_socket_key(description));
-    KernelDialRequest dial = {.serial = serial, .family = (uint16_t)family, .destination = *destination};
+    KernelDialRequest dial = {.serial = serial, .family = (uint16_t)family, .command = (uint16_t)command,
+                              .destination = *destination};
     memcpy(message, &request, sizeof(request));
     memcpy((uint8_t *)message + sizeof(request), &dial, sizeof(dial));
     *size = sizeof(request) + sizeof(dial);
@@ -148,8 +161,14 @@ int kernel_dial_request_parse(const void *message, size_t size, int64_t requeste
     *description = (KernelObjectId){(uint32_t)request.handle, (uint32_t)((uint64_t)request.handle >> 32)};
     const KernelNetEndpoint *to = &dial->destination;
     int named = to->family == KERNEL_NET_NAME;
-    if (!description->index || description->index >= KERNEL_OBJECTS || dial->reserved ||
-        (dial->family != LINUX_AF_INET_ && dial->family != LINUX_AF_INET6_) || !to->port ||
+    if (!description->index || description->index >= KERNEL_OBJECTS ||
+        (dial->family != LINUX_AF_INET_ && dial->family != LINUX_AF_INET6_))
+        return -LINUX_EINVAL;
+    if (dial->command == KERNEL_SOCKS5_UDP_ASSOCIATE) {
+        dial->destination = (KernelNetEndpoint){.family = KERNEL_NET_INET}; // where datagrams may come from: any
+        return 1;
+    }
+    if (dial->command != KERNEL_SOCKS5_CONNECT || !to->port ||
         (to->family != KERNEL_NET_INET && to->family != KERNEL_NET_INET6 && !named) ||
         (named && (!to->name[0] || !memchr(to->name, 0, sizeof(to->name)))))
         return -LINUX_EINVAL;

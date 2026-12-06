@@ -121,12 +121,12 @@ static int call(unsigned operation, int64_t handle, uint64_t reserved, int send_
     return reply.error;
 }
 
-int linux_broker_dial(Instance *instance, KernelObjectId description, uint32_t serial, unsigned family,
+int linux_broker_dial(Instance *instance, KernelObjectId description, uint32_t serial, unsigned command, unsigned family,
                       const KernelNetEndpoint *destination) {
     (void)instance;
     unsigned char message[sizeof(KernelBrokerRequest) + sizeof(KernelDialRequest)];
     size_t size;
-    kernel_dial_request(description, serial, family, destination, getpid(), message, &size);
+    kernel_dial_request(description, serial, command, family, destination, getpid(), message, &size);
     KernelBrokerReply reply;
     int file = -1;
     if (channel < 0 || ipc_call_fds(channel, message, size, NULL, 0, &reply, sizeof(reply), &file)) return -LINUX_EIO;
@@ -344,12 +344,16 @@ static void reap_sockets(Instance *instance) {
 
 // A dial ended: its connection becomes the description's data socket, which the holders fetch, and
 // they learn of it from the description's state.
-static void dial_done(void *context, KernelObjectId description, uint32_t serial, uintptr_t socket, int error) {
+static void dial_done(void *context, const KernelDialEnd *end) {
     (void)context;
-    if (!error && (error = kernel_broker_socket_install(&broker.sockets, &broker.instance.objects, description,
-                                                       socket, drop_socket)))
-        drop_socket(socket);
-    kernel_socket_dial_publish(&broker.instance.instance, description, serial, error);
+    KernelDialEnd ended = *end;
+    // A connection is the description's data socket; a UDP association's, its control socket.
+    KernelBrokerSocketRole role =
+        end->command == KERNEL_SOCKS5_UDP_ASSOCIATE ? KERNEL_BROKER_SOCKET_CONTROL : KERNEL_BROKER_SOCKET_DATA;
+    if (!ended.error && (ended.error = kernel_broker_socket_install(&broker.sockets, &broker.instance.objects,
+                                                                   end->description, role, end->socket, drop_socket)))
+        drop_socket(end->socket);
+    kernel_socket_dial_publish(&broker.instance.instance, &ended);
 }
 
 // DIAL: from a member that holds the description.
@@ -358,7 +362,7 @@ static int serve_dial(int64_t sender, KernelObjectId description, const KernelDi
     if (error) return error == -LINUX_ESRCH ? -LINUX_EPERM : error;
     int32_t pid = kernel_ptable_pid_of_host(&broker.instance.processes, sender);
     if (pid <= 0 || !kernel_object_held(&broker.instance.objects, description, pid)) return -LINUX_ESTALE;
-    return kernel_dialer_start(&broker.dialer, description, dial->serial, dial->family, &dial->destination);
+    return kernel_dialer_start(&broker.dialer, description, dial->serial, dial->command, dial->family, &dial->destination);
 }
 
 // One request from the channel: answered on the reply socket that came with it.

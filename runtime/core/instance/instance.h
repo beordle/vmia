@@ -162,11 +162,12 @@ struct Instance {
     GuestDescriptionFiles *description_files; // this process's wrappers by object index (core/fd/fd_table.h)
     int (*export_socket)(Instance *instance, KernelObjectId description, uintptr_t socket);
     int (*fetch_socket)(Instance *instance, KernelObjectId description, uintptr_t *socket);
-    // Asks the broker to connect description `description`'s socket (guest family `family`) to
-    // `destination` through the instance's proxy, as attempt `serial` (core/net/dialer.h); the end
-    // comes in the description's shared state. NULL where there is no broker: the process makes
-    // the handshake itself.
-    int (*dial)(Instance *instance, KernelObjectId description, uint32_t serial, unsigned family,
+    // Asks the broker to make description `description`'s connection (guest family `family`)
+    // through the instance's proxy, as attempt `serial` (core/net/dialer.h): `command` CONNECT to
+    // `destination`, or UDP_ASSOCIATE (`destination` unused); the end comes in the description's
+    // shared state. NULL where there is no broker, and -ENOSYS from a broker without a proxy of its
+    // own: the process makes the handshake itself.
+    int (*dial)(Instance *instance, KernelObjectId description, uint32_t serial, unsigned command, unsigned family,
                 const struct KernelNetEndpoint *destination);
     // Native transports retained by the broker for an open socket description's lifetime.
     int (*pin_socket)(Instance *instance, KernelObjectId description, uintptr_t socket);

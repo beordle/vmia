@@ -86,7 +86,6 @@ static void dial_close(void *context, uintptr_t socket) {
     closesocket((SOCKET)socket);
 }
 
-KernelDialerHost windows_dialer_host(void (*done)(void *context, KernelObjectId description, uint32_t serial,
-                                                  uintptr_t socket, int error)) {
+KernelDialerHost windows_dialer_host(void (*done)(void *context, const KernelDialEnd *end)) {
     return (KernelDialerHost){dial_open, dial_connect, dial_error, dial_send, dial_recv, dial_close, done};
 }
