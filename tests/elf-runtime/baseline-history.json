@@ -452,13 +452,25 @@
       "process.clone-parent-orphan-job-control": {
         "result": "PASS",
         "time": 1796533088.583033
+      },
+      "process.clone-parent-pid-namespace": {
+        "result": "PASS",
+        "time": 1796536992.48711
+      },
+      "process.clone-tls-x86-64": {
+        "result": "PASS",
+        "time": 1796537301.126397
+      },
+      "process.perf-trace": {
+        "result": "PASS",
+        "time": 1796537777.512305
       }
     },
     "last_pass": {
-      "time": 1796533088.583033,
-      "finished_at": "2026-12-06T04:58:08+00:00",
+      "time": 1796537777.512305,
+      "finished_at": "2026-12-06T06:16:17+00:00",
       "commit": "-",
-      "checks": 2
+      "checks": 1
     }
   },
   "linux-native-aarch64": {
@@ -762,13 +774,17 @@
       "process.clone-parent-orphan-job-control": {
         "result": "PASS",
         "time": 1796531885.446851
+      },
+      "process.clone-parent-pid-namespace": {
+        "result": "PASS",
+        "time": 1796537024.314567
       }
     },
     "last_pass": {
-      "time": 1796531885.446851,
-      "finished_at": "2026-12-06T04:38:05+00:00",
+      "time": 1796537024.314567,
+      "finished_at": "2026-12-06T06:03:44+00:00",
       "commit": "-",
-      "checks": 2
+      "checks": 1
     }
   },
   "linux-worker-x86_64": {
@@ -1208,13 +1224,21 @@
       "process.clone-parent-orphan-job-control": {
         "result": "PASS",
         "time": 1796533088.583033
+      },
+      "process.clone-parent-pid-namespace": {
+        "result": "PASS",
+        "time": 1796536992.48711
+      },
+      "process.clone-tls-x86-64": {
+        "result": "PASS",
+        "time": 1796537301.126397
       }
     },
     "last_pass": {
-      "time": 1796533088.583033,
-      "finished_at": "2026-12-06T04:58:08+00:00",
+      "time": 1796537301.126397,
+      "finished_at": "2026-12-06T06:08:21+00:00",
       "commit": "-",
-      "checks": 2
+      "checks": 1
     }
   },
   "linux-worker-aarch64": {
@@ -1592,13 +1616,17 @@
       "process.clone-parent-orphan-job-control": {
         "result": "FAIL",
         "time": 1796532874.989612
+      },
+      "process.clone-parent-pid-namespace": {
+        "result": "PASS",
+        "time": 1796536983.018218
       }
     },
     "last_pass": {
-      "time": 1796531283.002508,
-      "finished_at": "2026-12-06T04:28:03+00:00",
+      "time": 1796536983.018218,
+      "finished_at": "2026-12-06T06:03:03+00:00",
       "commit": "-",
-      "checks": 3
+      "checks": 1
     }
   },
   "macos-rosetta": {
@@ -1714,13 +1742,21 @@
       "process.clone-parent-orphan-job-control": {
         "result": "FAIL",
         "time": 1796531887.044912
+      },
+      "process.clone-tls-x86-64": {
+        "result": "PASS",
+        "time": 1796537866.669172
+      },
+      "process.perf-trace": {
+        "result": "PASS",
+        "time": 1796537866.669172
       }
     },
     "last_pass": {
-      "time": 1796529586.355922,
-      "finished_at": "2026-12-06T03:59:46+00:00",
-      "commit": "-",
-      "checks": 1
+      "time": 1796537866.669172,
+      "finished_at": "2026-12-06T06:17:46+00:00",
+      "commit": "d68ea0894bd79ec1f43a6cab0f378d2337ce6636",
+      "checks": 2
     }
   },
   "windows-crossover": {
@@ -2192,13 +2228,21 @@
       "process.clone-parent-orphan-job-control": {
         "result": "PASS",
         "time": 1796533026.084895
+      },
+      "process.clone-parent-pid-namespace": {
+        "result": "PASS",
+        "time": 1796536979.362417
+      },
+      "process.clone-tls-x86-64": {
+        "result": "PASS",
+        "time": 1796537487.929712
       }
     },
     "last_pass": {
-      "time": 1796533026.084895,
-      "finished_at": "2026-12-06T04:57:06+00:00",
+      "time": 1796537487.929712,
+      "finished_at": "2026-12-06T06:11:27+00:00",
       "commit": "-",
-      "checks": 2
+      "checks": 1
     }
   },
   "windows-x64": {

@@ -3,6 +3,7 @@
 #include "kernfs.h"
 #include "../abi_wire.h"
 #include "core/task/cred.h"
+#include "core/event/perf_abi.h"
 #include "core/task/task.h"
 #include "core/instance/camera.h"
 #include "../errno_map.h"
@@ -116,6 +117,7 @@ static char *cpu_range(size_t *length) {
 static const Entry sys_entries[] = {
     {"", 3000, NULL},
     {"devices", 3000, NULL},
+    {"kernel", 3010, NULL},
     {"devices/system", 3000, NULL},
     {"devices/system/cpu", 3000, NULL},
     {"devices/system/cpu/online", 3001, cpu_range},
@@ -427,5 +429,147 @@ const KernelFsOps kernel_etc_defaults_ops = {
     .open = etc_open,
     .stat = etc_stat,
     .describe = kernel_generated_describe,
+    .node_release = kernel_generated_node_release,
+};
+
+// Tracefs describes exactly the records that the guest perf event source publishes.
+#define TRACEFS_MAGIC 0x74726163
+#define TRACE_COMMON                                                          \
+    "\tfield:unsigned short common_type;\toffset:0;\tsize:2;\tsigned:0;\n"      \
+    "\tfield:unsigned char common_flags;\toffset:2;\tsize:1;\tsigned:0;\n"      \
+    "\tfield:unsigned char common_preempt_count;\toffset:3;\tsize:1;\tsigned:0;\n" \
+    "\tfield:int common_pid;\toffset:4;\tsize:4;\tsigned:1;\n\n"
+
+static char *trace_id(unsigned id, size_t *length) {
+    char text[16];
+    snprintf(text, sizeof(text), "%u\n", id);
+    return copy_text(text, length);
+}
+
+static char *trace_enter_id(size_t *n) { return trace_id(LINUX_TRACE_SYS_ENTER, n); }
+static char *trace_exit_id(size_t *n) { return trace_id(LINUX_TRACE_SYS_EXIT, n); }
+
+static char *trace_format(const char *name, unsigned id, const char *fields, size_t *length) {
+    char text[1024];
+    snprintf(text, sizeof(text), "name: %s\nID: %u\nformat:\n" TRACE_COMMON
+             "\tfield:long id;\toffset:8;\tsize:8;\tsigned:1;\n%s", name, id, fields);
+    return copy_text(text, length);
+}
+
+static char *trace_enter_format(size_t *n) {
+    return trace_format("sys_enter", LINUX_TRACE_SYS_ENTER,
+        "\tfield:unsigned long args[6];\toffset:16;\tsize:48;\tsigned:0;\n\n"
+        "print fmt: \"NR %ld (%lx, %lx, %lx, %lx, %lx, %lx)\", REC->id, "
+        "REC->args[0], REC->args[1], REC->args[2], REC->args[3], REC->args[4], REC->args[5]\n", n);
+}
+
+static char *trace_exit_format(size_t *n) {
+    return trace_format("sys_exit", LINUX_TRACE_SYS_EXIT,
+        "\tfield:long ret;\toffset:16;\tsize:8;\tsigned:1;\n\n"
+        "print fmt: \"NR %ld = %ld\", REC->id, REC->ret\n", n);
+}
+
+static const Entry trace_entries[] = {
+    {"", 3500, NULL},
+    {"events", 3501, NULL},
+    {"events/raw_syscalls", 3502, NULL},
+    {"events/syscalls", 3509, NULL},
+    {"events/raw_syscalls/sys_enter", 3503, NULL},
+    {"events/raw_syscalls/sys_enter/id", 3504, trace_enter_id},
+    {"events/raw_syscalls/sys_enter/format", 3505, trace_enter_format},
+    {"events/raw_syscalls/sys_exit", 3506, NULL},
+    {"events/raw_syscalls/sys_exit/id", 3507, trace_exit_id},
+    {"events/raw_syscalls/sys_exit/format", 3508, trace_exit_format},
+};
+enum { TRACE_COUNT = sizeof(trace_entries) / sizeof(trace_entries[0]) };
+
+// perf uses syscall-specific formats to name and decode the raw tracepoint arguments.
+static int syscall_format(const char *path, char text[2048], size_t *length, uint64_t *ino) {
+    static const char prefix[] = "events/syscalls/sys_enter_";
+    if (strncmp(path, prefix, sizeof(prefix) - 1)) return -LINUX_ENOENT;
+    const char *start = path + sizeof(prefix) - 1;
+    const char *slash = strchr(start, '/');
+    if (slash && strcmp(slash, "/format")) return -LINUX_ENOENT;
+    size_t name_len = slash ? (size_t)(slash - start) : strlen(start);
+    const char *name = NULL;
+    unsigned number;
+    for (number = 0; number < 1024; ++number) {
+        name = linux_syscall_name(GUEST_X86_64, number, NULL);
+        if (name && strlen(name) == name_len && !memcmp(name, start, name_len)) break;
+    }
+    if (number == 1024 || !strcmp(name, "unknown")) return -LINUX_ENOENT;
+    *ino = 4000 + 2 * number;
+    *length = 0;
+    if (!slash) return 0;
+    ++*ino;
+    static const char *const raw[] = {"arg0", "arg1", "arg2", "arg3", "arg4", "arg5", NULL};
+    static const char *const read[] = {"fd", "buf", "count", NULL};
+    static const char *const futex[] = {"uaddr", "op", "val", "utime", "uaddr2", "val3", NULL};
+    static const char *const epoll_wait[] = {"epfd", "events", "maxevents", "timeout", NULL};
+    const char *const *args = raw;
+    if (!strcmp(name, "read")) args = read;
+    else if (!strcmp(name, "futex")) args = futex;
+    else if (!strcmp(name, "epoll_wait")) args = epoll_wait;
+    unsigned id = 400 + number;
+    size_t used = (size_t)snprintf(text, 2048, "name: sys_enter_%s\nID: %u\nformat:\n" TRACE_COMMON
+                                  "\tfield:int __syscall_nr;\toffset:8;\tsize:4;\tsigned:1;\n", name, id);
+    for (unsigned i = 0; args[i]; ++i)
+        used += (size_t)snprintf(text + used, 2048 - used,
+                                "\tfield:unsigned long %s;\toffset:%u;\tsize:8;\tsigned:0;\n", args[i], 16 + 8 * i);
+    used += (size_t)snprintf(text + used, 2048 - used, "\nprint fmt: \"%s\"\n", name);
+    *length = used;
+    return 0;
+}
+
+static int tracefs_open(void *fs, KernelFsNode dir, const char *path, uint64_t flags, uint32_t mode,
+                        KernelOpened *out) {
+    (void)fs; (void)mode;
+    char full[KERNEL_PATH_MAX], text[2048];
+    int error = kernel_generated_path(dir, path, full, sizeof(full));
+    if (error) return error;
+    size_t length;
+    uint64_t ino;
+    if (syscall_format(full, text, &length, &ino))
+        return open_entry(trace_entries, TRACE_COUNT, TRACEFS_MAGIC, dir, path, flags, out);
+    if (flags & KOPEN_CREAT) return -LINUX_EACCES;
+    if (!length) {
+        KernelDirEntry *listing = calloc(3, sizeof(*listing));
+        if (!listing) return -LINUX_ENOMEM;
+        listing[0] = (KernelDirEntry){".", ino, KERNEL_DT_DIR};
+        listing[1] = (KernelDirEntry){"..", 3509, KERNEL_DT_DIR};
+        listing[2] = (KernelDirEntry){"format", ino + 1, KERNEL_DT_REG};
+        return kernel_listing_open(trace_entries, full, listing, 3, ino, TRACEFS_MAGIC, flags, out);
+    }
+    char *data = copy_text(text, &length);
+    return data ? kernel_blob_open(data, length, ino, TRACEFS_MAGIC, flags, out) : -LINUX_ENOMEM;
+}
+
+static int tracefs_stat(void *fs, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
+    (void)fs; (void)nofollow;
+    char full[KERNEL_PATH_MAX], text[2048];
+    int error = kernel_generated_path(dir, path, full, sizeof(full));
+    if (error) return error;
+    size_t length;
+    uint64_t ino;
+    if (syscall_format(full, text, &length, &ino))
+        return stat_entry(trace_entries, TRACE_COUNT, dir, path, 0100444u, out);
+    *out = (KernelStat){.ino = ino, .blksize = 4096, .mode = length ? 0100444u : 0040555u,
+                        .nlink = length ? 1 : 2, .size = (int64_t)length};
+    return 0;
+}
+
+static int tracefs_statfs(void *fs, KernelFsNode dir, const char *path, KernelStatfs *out) {
+    (void)fs; (void)dir; (void)path;
+    return statfs_of(TRACEFS_MAGIC, out);
+}
+
+static int tracefs_node_of(void *fs, const GuestFdResource *file, KernelFsNode *out) {
+    (void)fs;
+    return node_of(trace_entries, file, out);
+}
+
+const KernelFsOps kernel_tracefs_ops = {
+    .open = tracefs_open, .stat = tracefs_stat, .statfs = tracefs_statfs,
+    .node_of = tracefs_node_of, .describe = kernel_generated_describe,
     .node_release = kernel_generated_node_release,
 };

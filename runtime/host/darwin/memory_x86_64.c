@@ -5,6 +5,7 @@
 #include <mach/mach_vm.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include "perf.h"
 #include <sys/mman.h>
 
 #include "core/errno_map.h"
@@ -323,10 +324,15 @@ static int64_t map_guest(const MmSpace *space, const GuestFdTable *files, const 
     if (args[3] & LINUX_MAP_ANONYMOUS) return mm_map(space, args, NULL);
     const GuestFdResource *resource = guest_fd_get(files, (int)(uint32_t)args[4]);
     if (!resource) return -LINUX_EBADF;
-    int fd = host_file_fd(guest_resource_host_file(resource));
+    int fd = -1;
+    uint64_t mapping[6];
+    memcpy(mapping, args, sizeof(mapping));
+    int perf = darwin_perf_mmap(resource, mapping, &fd);
+    if (perf < 0) return perf;
+    if (!perf) fd = host_file_fd(guest_resource_host_file(resource));
     if (fd < 0) return -LINUX_ENODEV;
     MmSource source = {.host_file = fd};
-    return mm_map(space, args, &source);
+    return mm_map(space, mapping, &source);
 }
 
 static MmSpace guest_address_window(const DarwinX86Memory *address_space) {
