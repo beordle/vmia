@@ -61,6 +61,7 @@ sh "$runtime/tools/build_linux.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/compat_fuzz.c" -o "$out/compat_fuzz"
 # Single steps with the guest's TF, in 64-bit and in 32-bit code: fixed-address, below 4 GiB.
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/step.c" -o "$out/step"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/tmpfile.c" -o "$out/tmpfile"
 # Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
 # Process creation under load: fork, exec, vfork and posix_spawn, many times over.
@@ -435,6 +436,16 @@ if selected shadow-step && ! cmp -s "$out/shadow-step-native.out" "$out/shadow-s
     printf 'shadow-step: FAILED (output differs from the host kernel'"'"'s)\n'
     diff "$out/shadow-step-native.out" "$out/shadow-step.out" | head -n 10 | sed 's/^/    /'
     failed="$failed shadow-step-output"
+fi
+
+# open(O_TMPFILE) in tmpfs, the file in SCM_RIGHTS, and linkat of its
+# magic link (tests/linux/tmpfile.c), as the host kernel does them.
+expect shadow-tmpfile-native 0 "$out/tmpfile"
+expect shadow-tmpfile 0 "$worker" "$out/tmpfile"
+if selected shadow-tmpfile && ! cmp -s "$out/shadow-tmpfile-native.out" "$out/shadow-tmpfile.out"; then
+    printf 'shadow-tmpfile: FAILED (output differs from the host kernel'"'"'s)\n'
+    diff "$out/shadow-tmpfile-native.out" "$out/shadow-tmpfile.out" | head -n 10 | sed 's/^/    /'
+    failed="$failed shadow-tmpfile-output"
 fi
 
 # A root file system of the guest's own, which its paths, ".." and symbolic links cannot leave.
