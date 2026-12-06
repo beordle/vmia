@@ -127,10 +127,9 @@ static void drop_return_stacks(void) {
 
 // The host's lock as a thread that waits for another's translation lets go of it (translation.h):
 // what made the return stacks stale is undone first, as wherever the lock is let go.
-static void lock_engine(void *unused) {
-    (void)unused;
-    engine.host->lock();
-}
+static int try_host_lock(void *unused) { return (void)unused, engine.host->trylock(); }
+static void block_on_host_lock(void *unused) { (void)unused, engine.host->lock(); }
+static void lock_engine(void *unused) { shadow_lock_briefly(try_host_lock, block_on_host_lock, unused); }
 
 static void unlock_engine(void *unused) {
     (void)unused;
@@ -883,7 +882,7 @@ uintptr_t aarch64_shadow_resolve_indirect(AArch64ThreadState *state, uint64_t gu
     AArch64ShadowPage *page;
     uintptr_t shadow = lookup_unlocked(state, guest_pc, 1, &page);
     if (shadow) return shadow;
-    engine.host->lock();
+    lock_engine(NULL);
     aarch64_shadow_leave_locked(state);
     shadow = aarch64_shadow_enter_locked(state, guest_pc);
     engine.host->unlock();
@@ -951,7 +950,7 @@ uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *state, uintptr_t pat
         }
         return shadow;
     }
-    engine.host->lock();
+    lock_engine(NULL);
     shadow = aarch64_shadow_enter_locked(state, guest_pc);
     if (shadow) link_found_locked(patch_site, guest_pc, shadow);
     engine.host->unlock();
@@ -994,7 +993,7 @@ uintptr_t aarch64_shadow_resolve_learn(AArch64ThreadState *state, uintptr_t site
         }
         return shadow;
     }
-    engine.host->lock();
+    lock_engine(NULL);
     shadow = aarch64_shadow_enter_locked(state, guest_pc);
     if (shadow) learn_locked(site, guest_pc, shadow);
     engine.host->unlock();
@@ -1005,7 +1004,7 @@ uintptr_t aarch64_shadow_resolve_learn(AArch64ThreadState *state, uintptr_t site
 // Entry point of the shared async-signal trampoline (arch/aarch64/shadow_entry.S), where a kick or
 // a host signal steered the thread: its safe point (aarch64.h).
 uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t guest_pc) {
-    engine.host->lock();
+    lock_engine(NULL);
     aarch64_shadow_leave_locked(state);
     guest_pc = aarch64_shadow_safe_point(engine.host->task(state), state, guest_pc);
     uintptr_t shadow = aarch64_shadow_enter_locked(state, guest_pc);
@@ -1016,7 +1015,7 @@ uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t
 
 uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_pc, uint64_t kind) {
     uint64_t pc;
-    engine.host->lock();
+    lock_engine(NULL);
     aarch64_shadow_leave_locked(state);
     uintptr_t shadow = 0;
     if (kind == FN_TRAP_SYNC) // leaving dropped what the thread named: on after the barrier
