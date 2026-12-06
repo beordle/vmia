@@ -729,3 +729,78 @@ Windows 宿主没有第二视图（`write_guest` 是 NULL），没有重放，�
 - aarch64 的重放：Linux 以外的 aarch64 宿主（macOS、Windows ARM64）还没有 `write_guest`。macOS 可以用 `mach_vm_remap` 建第二视图，留作后续。在那之前，aarch64 的写监视页只走释放路径；信任页不受影响。
 - macOS 和 Windows ARM64 worker 都只验证了能编译（检查 B 与基线相同，`build_windows.sh --arch aarch64` 通过），没有在真机上跑过。
 - Linux 的重放经 `/proc/self/mem` 写入，靠的是内核 FOLL_FORCE 路径对 1、2、4、8 字节对齐写的单次访问。实测 200 万次对齐 8 字节写没有撕裂，但这不是内核的文档承诺。
+
+## 第 15 步：多线程下的翻译
+
+几个线程同时需要翻译器时的代价。之前 x86 引擎在一把全局锁（`x86_shadow_lock`：先 `mm` 读锁，再引擎互斥锁）里完成查找、解码、发射、链接和回收，几个线程同时遇到新代码就排成一队；已有块的直接分支和内联目标点每次学习也要进这把锁。另见 `perf-locks.md`：Mt.java 的宿主 futex 约 92% 来自这把锁。
+
+### 基准
+
+`tests/perf/README.md` 的 "Threads (`mt.*`)"：
+
+- `mt.c`：`mt.cold`（每轮 1024 个新函数，4 个线程同时调用）、`mt.poly`（131072 个小目标，函数指针随机调用，内联查找全部落空）、`mt.recycle`（4 个 1 MiB 的 bank，一个线程不停生成新代码，三个线程跑热代码），各有单线程对照 `-1t`。
+- 真实负载：`Mt.java`（4 线程线程池）、`node_mt.js`（每轮 4 个 `worker_threads`）、`jsc_mt.js`（JavaScriptCore 的命令行 `jsc`，Ubuntu 包 `libjavascriptcoregtk-bin`；它没有 Worker，用 test262 的 `$262.agent` 起 4 个各自一个 VM 的线程，跑 Octane 风格的混合计算）。各取第一轮（预热）和后几轮的中位数（稳态），单次运行约 1 秒。
+
+验证按"大概齐"的标准做：每一项只跑一次 `jsc_mt.js` 作冒烟检查，并记下确定性计数（`ELFRUN_SHADOW_STATS`）；时间主要花在正确性上（构建、`check_build.sh` 的 X、L，Go 的抢占和压测，小 bank 下的 `mt.*` 回收压力，HotSpot 多线程反复运行）。
+
+基线（174ee1e 的 worker，对原生的倍数，repeat 2）：`mt.cold` 54×、`mt.cold-1t` 117×，`mt.poly` 139–221×、`mt.poly-1t` 22×：4 个线程比 1 个线程还慢，锁把它们串行化了。`mt.java` 2.6–5×，`mt.node` 2.2–3.8×，`mt.jsc` 4.5–6.4×。
+
+### 第 1 项：锁外翻译（采纳）
+
+**设计**（`engine/shadow/x86_64.c` 的 "Translating outside the lock"）：
+
+- **查找不拿锁。** `continue_unlocked` 先查查找表，没有再查块哈希（`find_block_unlocked`：桶链只用单个指针的 release 存储修改，读用 acquire），命中且块头的 key 还在就发布到查找表。线程先声明自己在跑当前纪元的代码（`running`、`epoch`）再 fence，回收者在清表、置 `recycling` 之后 fence 再看线程，两者之一必然看到对方。直接分支和内联目标点（patch、learn 路径）也先走这条路；找到的块只在引擎锁空闲时（trylock）链接，锁忙就照常跑，分支下次再来链接。这样命中已有块时既不拿 `mm` 也不拿引擎锁。
+- **翻译在锁外。** 真要翻译时才拿锁，顺序是先 `mm` 读锁、后引擎锁：开始时登记（`engine.translating`），武装写监视，取线程自己的代码空间；然后只放开引擎锁（`mm` 读锁保持，映射不会变）解码、发射到私有缓冲；最后重新拿锁，把代码拷进代码空间、登记块。
+- **"正在翻译"去重。** 同一 rip 已有线程在翻，后来者先自旋约 256 次 `pause` 等翻译完成计数变化，再在条件变量上睡（只有有人睡时才 broadcast，wake 是一次系统调用）；醒来直接在锁内取那个块。
+- **作废与重来。** 翻译期间若有写或内存变化丢掉了它读的范围（`stale_translations_locked`），或它的 bank 被回收（bank 的 `serial` 变了），这次翻译作废重来（`translation_retries`）。为"可能跨页"而临时武装的下一页，只有没有别的块或在翻的翻译用到它时才释放。
+- **代码空间。** 每个线程从 bank 切一段自己的空间（64 KiB 代码、8 KiB 单元格，`X86ThreadState.space`），用完或换 bank 时还回去：后面没切过就并回 bank 的空闲区，否则放进备用池给这个 bank 的下一个空间。发射器接受可用空间的上限（`max_code_bytes`，至少 8 KiB）。单线程时与原来一样逐块填满 bank。
+- **被遗忘的块的记录** 保留到它的 bank 被重用（之前是立即释放）：无锁查找可能正读着它；线程跑在刚被丢掉的块里出了故障，`find_instruction` 仍能把它对到 guest 指令。之前这种故障（HotSpot 刚改过的代码里的隐式空指针检查）报告为"不在 guest 指令上"，进程直接被 SIGSEGV 结束：在 `Mt.java` 上基线约 2%（1/50）、锁外翻译后一度约 5%（翻得更并行，撞上的机会更多），修好后 0/90。
+- 回收（`recycle_locked`）在第一次等待之后再清一次查找表：无锁查找可能在退役之前从桶里找到退役的块，又把它放回表里。
+
+**冒烟与计数**（`jsc_mt.js` 单次，基线 → 新）：
+
+| | 基线 | 新 |
+| --- | --- | --- |
+| 预热 / 稳态 (ms) | 225 / 135 | 260–273 / 117–138 |
+| 引擎加锁查找 `lookups` | 242520 | 95362–103432 |
+| 翻译的块 `blocks` | 90301 | 90693–91050 |
+| 等别的线程翻同一块 `translation_waits` | – | 5198–10922 |
+| 作废重翻 `translation_retries` | – | 20–23 |
+| 写监视故障 / 改保护 | 2294 / 4392 | 2262 / 4555 |
+| 回收 | 0 | 0 |
+
+`Mt.java` 的宿主 futex（`perf stat -e syscalls:sys_enter_futex`，整个进程树）：147508 → 99720。
+
+早先的 A/B（repeat 2，含本节第 1 项的前几个版本，对原生倍数）：`mt.poly` 155–221× → 25–30×，`mt.poly-warmup` 降一半以上；`mt.java` 3.5–5× → 2.1×、`mt.java-warmup` 6.3–7.0× → 4.2–5.2×；`mt.node` 3.2–3.8× → 2.7–3.4×；`mt.jsc` 稳态 4.5–6.4× → 4.3–5.8×。退步：`mt.jsc-warmup` 8.2–8.6× → 8.6–9.7×（4 个 agent 同时按同一顺序需要同一批代码，几乎没有可并行的翻译，多出的是两次加锁和等待），`mt.recycle` 9.5–12× → 12–14×。`mt.cold` 持平：4 个线程以不同起点走同一批函数，剩下的时间在引擎互斥锁的护航上（直接分支链接时的加锁）。
+
+**ISA 无关、可搬到公共层的部分**（aarch64 移植时抽成 `engine/shadow` 的公共组件，像 `watch.c` 那样）：
+
+- 无锁查找的协议：`running`/`epoch` 声明、fence、`recycling` 检查，桶链的 release/acquire，被遗忘记录活到 bank 重用。
+- "正在翻译"的登记、去重、自旋后睡眠（`Translation`、`wait_for_translation_locked`、`stale_translations_locked`、`translating_locked`）：只依赖 rip 区间和引擎锁。
+- 代码空间：从 bank 切段、归还、备用池、`serial` 判有效（`X86CodeSpace` 只有地址、bank 下标和序号）。
+- 回收的纪元推进（退役、两轮等待、kick、重用）。
+
+x86 专有的只有块记录、单元格与查找表的格式和发射器。
+
+**未做**：aarch64 的同样改造（它按页翻译，`translate_page_locked` 仍在锁内），留到 x86 做完以后连同公共组件一起移植。
+
+### 第 2 项：按先进先出回收 bank（采纳）
+
+**设计**：bank 满了以后，之前一次退役全部 bank，所有线程的代码都要重译。现在只退役最旧的一个（按 bank 的 `serial`：打开或上次重用最早的，`oldest_bank`），沿用原来的退役、两轮纪元等待、kick、重用：它的块被遗忘，指向它的链接撤销，查找表里指向它的表项和其他 bank 里指向它的单元格清空（表项和单元格都在第一轮等待之后再清一次），然后重用。最近翻译的代码，也就是线程最可能正在跑的代码，留着。
+
+每个 bank 记下自己上次退役的纪元（`code_alive`）：线程在退役之前跑过的代码只有在被退役的那个 bank 里才算没了，别的 bank 里的直接分支照常链接、故障照常对到 guest 指令。`reset_all_locked` 的纪元另记。
+
+**冒烟与计数**（第 1 项的 worker → 第 2 项的 worker）：
+
+| | 第 1 项 | 第 2 项 |
+| --- | --- | --- |
+| `jsc_mt.js`（默认 bank）预热 / 稳态 (ms) | 273 / 138 | 261 / 114 |
+| `mt.recycle`（4 × 1 MiB）回收次数 / 翻译的块 | 37 / 327159 | 72 / 163825 |
+| `mt.recycle` 热线程每次调用 (ns) / 发射线程每个函数 (ns) | 33.2 / 3179 | 20.0 / 6323 |
+| `jsc_mt.js`（4 × 4 MiB）回收次数 / 翻译的块 | 8–9 / 443–457 K | 26–27 / 369–388 K |
+| `jsc_mt.js`（4 × 4 MiB）等同一块的翻译 | 40 K | 73–74 K |
+| `Mt.java`（4 × 4 MiB）回收次数 / 翻译的块 | – | 38 / 474709（10/10 通过） |
+
+每次回收只腾出四分之一，回收次数约为原来的 2–3 倍，重译的块少 15–50%，热线程不再因为整体清空而停顿（`mt.recycle` 热线程快 40%）。代价落在不停生成新代码的线程上：每次回收都要两轮纪元等待（每轮至少睡 1 ms），它等得更频繁（`mt.recycle-emit` 慢一倍）。默认 bank 很大，真实负载里几乎不回收，`jsc_mt.js` 没有变化。
+
+**ISA 无关**：`oldest_bank`（只依赖 serial 和 retired 两个数组）、每 bank 的退役纪元与 `code_alive` 的判定，与第 1 项的纪元推进一起可以搬到公共层。aarch64 的回收是另一套（按页单元的子页版本化），留作后续。
