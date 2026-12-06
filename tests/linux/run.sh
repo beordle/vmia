@@ -233,6 +233,12 @@ expect scope-status-rights-host 0 "$out/scope" --status-rights
 expect_line scope-status-rights-host stdout DONE
 expect shadow-scope-status-rights 0 "$worker" "$out/scope" --status-rights
 expect_line shadow-scope-status-rights stdout DONE
+# Generated files (/proc, /sys) in SCM_RIGHTS, fork and a vfork child's execve: their text moves into
+# the instance's tmpfs, whose description holds the offset (runtime/core/fs/kernfs.c).
+expect scope-generated-rights-host 0 "$out/scope" --generated-rights
+expect_line scope-generated-rights-host stdout DONE
+expect shadow-scope-generated-rights 0 "$worker" "$out/scope" --generated-rights
+expect_line shadow-scope-generated-rights stdout DONE
 if selected shadow-scope; then
     . "$here/known_failures.sh"
     status=0

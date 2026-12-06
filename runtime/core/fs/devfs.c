@@ -156,7 +156,8 @@ static int device_stat(void *object, KernelStat *out) {
     return 0;
 }
 
-static int device_share(void *object, int create, KernelObjectId *id) {
+static int device_share(void *object, int create, KernelObjectId *id, uint64_t *identity) {
+    *identity = 0; // the description's: the device
     return kernel_shared_status_share(&((Device *)object)->status, current_instance(), create, id);
 }
 
@@ -226,7 +227,7 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
             kernel_camera_stat(&info);
             entries[count++] = (KernelDirEntry){"video0", info.ino, KERNEL_DT_CHR};
         }
-        return kernel_listing_open(fs, "", entries, count, 10, LINUX_TMPFS_MAGIC, kflags, out);
+        return kernel_listing_open(&kernel_devfs_ops, fs, "", entries, count, 10, LINUX_TMPFS_MAGIC, kflags, out);
     }
     int fd = magic_link(name);
     if (fd != -1) {
@@ -241,7 +242,7 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         entries[0] = (KernelDirEntry){".", TUN_DIRECTORY_INO, KERNEL_DT_DIR};
         entries[1] = (KernelDirEntry){"..", 10, KERNEL_DT_DIR};
         entries[2] = (KernelDirEntry){"tun", TUN_INO, KERNEL_DT_CHR};
-        return kernel_listing_open(fs, name, entries, 3, TUN_DIRECTORY_INO, LINUX_TMPFS_MAGIC, kflags, out);
+        return kernel_listing_open(&kernel_devfs_ops, fs, name, entries, 3, TUN_DIRECTORY_INO, LINUX_TMPFS_MAGIC, kflags, out);
     }
     if (tun_path(name) == 2) return -LINUX_ENODEV;
     if (tty_path(fs, name)) {
@@ -375,13 +376,14 @@ static int devfs_describe_file(void *instance, const GuestFdResource *file, char
 }
 
 static int devfs_owns(void *instance, const GuestFdResource *file) {
-    (void)instance;
-    return file->ops == &device_ops;
+    return file->ops == &device_ops || kernel_generated_owns(&kernel_devfs_ops, instance, file);
 }
 
 // A device file another process shared: the device its description names.
-static int devfs_adopt_description(void *fs_instance, struct Instance *instance, KernelObjectId id,
+static int devfs_adopt_description(void *fs_instance, struct Instance *instance, KernelObjectId id, uint64_t identity,
                                    GuestFdResource *out) {
+    // A directory has an identity (core/fs/kernfs.c); a device's description says which it is.
+    if (identity) return kernel_generated_adopt(&kernel_devfs_ops, fs_instance, instance, id, identity, LINUX_TMPFS_MAGIC, out);
     KernelDevFs *fs = fs_instance;
     Device *device = calloc(1, sizeof(*device));
     if (!device) return -LINUX_ENOMEM;

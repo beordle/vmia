@@ -167,7 +167,7 @@ int kernel_files_fchdir(KernelFiles *files, int fd);
 uint32_t kernel_files_mount_key(const KernelFiles *files, const GuestFdResource *file);
 int kernel_files_adopt(const KernelFiles *files, uint32_t key, int64_t handle, uint64_t kflags, GuestFdResource *out);
 int kernel_files_adopt_description(const KernelFiles *files, uint32_t key, struct Instance *instance, KernelObjectId id,
-                                   GuestFdResource *out);
+                                   uint64_t identity, GuestFdResource *out);
 // Gives what open produced the lowest free descriptor (O_CLOEXEC from kflags), taking it over
 // in every case. Returns the descriptor or a negative errno.
 int kernel_files_install(GuestFdTable *table, KernelOpened *opened, uint64_t kflags);

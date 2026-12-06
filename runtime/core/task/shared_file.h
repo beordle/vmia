@@ -10,11 +10,13 @@
 #include "core/task/task.h"
 
 // A shared file as it travels (SCM_RIGHTS, exec): its maker, its mount for KERNEL_REMADE_BY_MOUNT
-// (kernel_files_mount_key), and its description.
+// (kernel_files_mount_key), its description, and what it is where the description does not say
+// (KernelFileOps.share).
 typedef struct {
     uint32_t maker;
     uint32_t mount;
     KernelObjectId id;
+    uint64_t identity;
 } KernelSharedFile;
 
 // The shared file that `resource` is, its description made with `create`. 1 with *out; 0 when it

@@ -1,6 +1,7 @@
 // procfs (core/kernfs.h): /proc as the process sees it.
 
 #include "kernfs.h"
+#include "core/fd/shared_status.h"
 #include "core/fs/proc_userns.h"
 #include "../abi_wire.h"
 #include "../errno_map.h"
@@ -729,6 +730,10 @@ typedef struct {
     uint32_t uid, gid, open_flags;
     size_t position, size;
     char data[128];
+    // Once a second process holds the description: the text as it was then, the instance's
+    // (core/fs/kernfs.c, "Generated text"), which another process cannot make again from this
+    // process's descriptors.
+    KernelGeneratedText text;
 } ProcFdInfo;
 
 // Every user may read an fdinfo file, as Linux's (proc_fdinfo_instantiate: S_IFREG | 0444). Its stat by
@@ -784,6 +789,7 @@ static int fill_fdinfo(ProcFdInfo *info) {
 static int64_t fdinfo_read(void *object, void *buffer, size_t length, unsigned flags) {
     (void)flags;
     ProcFdInfo *info = object;
+    if (kernel_text_shared(&info->text)) return kernel_text_read(&info->text, buffer, length);
     if (!length) return 0;
     if (!info->size) {
         int error = fill_fdinfo(info);
@@ -799,6 +805,7 @@ static int64_t fdinfo_read(void *object, void *buffer, size_t length, unsigned f
 
 static int64_t fdinfo_seek(void *object, int64_t offset, int whence) {
     ProcFdInfo *info = object;
+    if (kernel_text_shared(&info->text)) return whence > 1 ? -LINUX_EINVAL : kernel_text_lseek(&info->text, offset, whence);
     if (whence != 0 && whence != 1) return -LINUX_EINVAL;
     int64_t position;
     if (__builtin_add_overflow(whence == 0 ? 0 : (int64_t)info->position, offset, &position) || position < 0)
@@ -810,6 +817,8 @@ static int64_t fdinfo_seek(void *object, int64_t offset, int whence) {
 }
 
 static int64_t fdinfo_pread(void *object, void *buffer, size_t length, int64_t offset) {
+    if (kernel_text_shared(&((ProcFdInfo *)object)->text))
+        return kernel_text_pread(&((ProcFdInfo *)object)->text, buffer, length, offset);
     ProcFdInfo info = *(const ProcFdInfo *)object;
     if (offset < 0 || (uint64_t)offset > SIZE_MAX) return -LINUX_EINVAL;
     info.size = 0;
@@ -830,16 +839,71 @@ static int fdinfo_statfs(void *object, KernelStatfs *out) {
     return 0;
 }
 
-static int fdinfo_get_flags(void *object) { return (int)((ProcFdInfo *)object)->open_flags; }
+static int fdinfo_get_flags(void *object) {
+    ProcFdInfo *info = object;
+    return kernel_text_shared(&info->text) ? (int)kernel_text_flags(&info->text) : (int)info->open_flags;
+}
 
 static int fdinfo_set_flags(void *object, unsigned flags) {
     ProcFdInfo *info = object;
+    if (kernel_text_shared(&info->text)) return kernel_text_set_flags(&info->text, flags);
     info->open_flags = (info->open_flags & KOPEN_PATH) | (flags & KOPEN_NONBLOCK);
     return 0;
 }
 
+// Another process holds the description: the text as it is now (made now if no read made it),
+// where the reader is, the flags, into the instance (KernelFileOps.share).
+static int fdinfo_share(void *object, int create, KernelObjectId *id, uint64_t *identity) {
+    ProcFdInfo *info = object;
+    *identity = process_ino(info->tid, INO_FDINFO + (unsigned)info->fd);
+    if (!kernel_text_shared(&info->text) && create) {
+        if (!info->size) {
+            int error = fill_fdinfo(info);
+            if (error) return error;
+        }
+        char *data = malloc(info->size ? info->size : 1);
+        if (!data) return -LINUX_ENOMEM;
+        memcpy(data, info->data, info->size);
+        info->text = (KernelGeneratedText){.data = data, .size = info->size, .offset = (int64_t)info->position,
+                                           .flags = KOPEN_RDONLY | info->open_flags, .wrapper = info->text.wrapper};
+        int shared = kernel_text_share(&info->text, 1, id);
+        if (shared <= 0) {
+            free(info->text.data);
+            info->text = (KernelGeneratedText){.wrapper = info->text.wrapper};
+        }
+        return shared;
+    }
+    return kernel_text_share(&info->text, create, id);
+}
+
+static void fdinfo_description_created(void *object, GuestFileDescription *wrapper) {
+    kernel_text_created(&((ProcFdInfo *)object)->text, wrapper);
+}
+
+static int fdinfo_fork_prepare(void *object, int32_t child, int undo) {
+    ProcFdInfo *info = object;
+    KernelObjectId id;
+    uint64_t identity;
+    int shared = undo ? kernel_text_shared(&info->text) : fdinfo_share(info, 1, &id, &identity);
+    return shared > 0 ? kernel_text_fork_prepare(&info->text, child, undo) : shared;
+}
+
+static int fdinfo_after_fork(void *object, int in_child) {
+    return kernel_text_after_fork(&((ProcFdInfo *)object)->text, in_child);
+}
+
+static void fdinfo_close(void *object) {
+    ProcFdInfo *info = object;
+    kernel_text_close(&info->text);
+    free(info);
+}
+
 static int fdinfo_snapshot(void *object, SnapshotWriter *out) {
-    const ProcFdInfo *info = object;
+    ProcFdInfo *info = object;
+    // Shared, it is a text as it was made (KernelGeneratedText), which a restore makes a generated file.
+    if (kernel_text_shared(&info->text))
+        return kernel_text_snapshot(&info->text, process_ino(info->tid, INO_FDINFO + (unsigned)info->fd),
+                                    LINUX_PROC_SUPER_MAGIC, out);
     snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_PROC_FDINFO);
     snapshot_put_u32(out, (uint32_t)info->pid);
     snapshot_put_u32(out, (uint32_t)info->tid);
@@ -864,7 +928,12 @@ static const KernelFileOps fdinfo_ops = {
     .get_flags = fdinfo_get_flags,
     .set_flags = fdinfo_set_flags,
     .snapshot = fdinfo_snapshot,
-    .close = free,
+    .description_created = fdinfo_description_created,
+    .fork_prepare = fdinfo_fork_prepare,
+    .after_fork = fdinfo_after_fork,
+    .share = fdinfo_share,
+    .remade_by = KERNEL_REMADE_BY_MOUNT,
+    .close = fdinfo_close,
 };
 
 static int fdinfo_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, GuestFdResource *out) {
@@ -935,7 +1004,7 @@ static int fdinfo_open(KernelProcFs *fs, int32_t pid, uintptr_t tag, int live, c
     }
     char path[48];
     snprintf(path, sizeof(path), "%d/fdinfo", pid);
-    int error = kernel_listing_open(fs, path, entries, count, ino, LINUX_PROC_SUPER_MAGIC, flags, out);
+    int error = kernel_listing_open(&kernel_procfs_ops, fs, path, entries, count, ino, LINUX_PROC_SUPER_MAGIC, flags, out);
     if (!error) kernel_listing_tag(out, tag, uid, gid);
     return error;
 }
@@ -1074,10 +1143,10 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
             size_t length = 0;
             char *data = generate(fs, path, &length, &ino);
             if (!data) return ino ? -LINUX_ENOMEM : -LINUX_ENOENT;
-            return kernel_blob_open(data, length, ino, LINUX_PROC_SUPER_MAGIC, kflags, out);
+            return kernel_blob_open(&kernel_procfs_ops, fs, data, length, ino, LINUX_PROC_SUPER_MAGIC, kflags, out);
         }
         if (error) return free(entries), error;
-        return kernel_listing_open(fs, path, entries, count, ino, LINUX_PROC_SUPER_MAGIC, kflags, out);
+        return kernel_listing_open(&kernel_procfs_ops, fs, path, entries, count, ino, LINUX_PROC_SUPER_MAGIC, kflags, out);
     }
 
     int32_t id = target.view.task.id;
@@ -1087,7 +1156,7 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
         ino = process_ino(id, INO_DIRECTORY);
         error = process_entries_of(&target, &entries, &count);
         if (error) return error;
-        return kernel_listing_open(fs, path, entries, count, ino, LINUX_PROC_SUPER_MAGIC, kflags, out);
+        return kernel_listing_open(&kernel_procfs_ops, fs, path, entries, count, ino, LINUX_PROC_SUPER_MAGIC, kflags, out);
     }
     const char *slash = strchr(sub, '/');
     char name[64];
@@ -1123,7 +1192,7 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
         entries = malloc(sizeof(names));
         if (!entries) return -LINUX_ENOMEM;
         memcpy(entries, names, sizeof(names));
-        return kernel_listing_open(fs, path, entries, sizeof(names) / sizeof(names[0]),
+        return kernel_listing_open(&kernel_procfs_ops, fs, path, entries, sizeof(names) / sizeof(names[0]),
                                    ino, LINUX_PROC_SUPER_MAGIC, kflags, out);
     }
     if (what == DIR_FD || what == DIR_TASK) {
@@ -1131,7 +1200,7 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
         error = what == DIR_TASK ? task_entries(fs, &target, &entries, &count)
                                  : descriptor_entries(fs, &target, what, &entries, &count);
         if (error) return error;
-        return kernel_listing_open(fs, path, entries, count, ino, LINUX_PROC_SUPER_MAGIC, kflags, out);
+        return kernel_listing_open(&kernel_procfs_ops, fs, path, entries, count, ino, LINUX_PROC_SUPER_MAGIC, kflags, out);
     }
     if (what == LINK_EXE && target.own) {
         // Another magic link: the executable itself, wherever its path now leads.
@@ -1144,7 +1213,8 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
     char *data;
     size_t length = 0;
     if ((error = process_file(fs, &target, what, &data, &length))) return error;
-    return kernel_blob_open(data, length, process_ino(id, what), LINUX_PROC_SUPER_MAGIC, kflags, out);
+    return kernel_blob_open(&kernel_procfs_ops, fs, data, length, process_ino(id, what), LINUX_PROC_SUPER_MAGIC, kflags,
+                            out);
 }
 
 static void directory_stat(KernelStat *out, uint64_t ino, uint32_t mode, uint32_t links) {
@@ -1352,8 +1422,19 @@ static int procfs_snapshot(void *instance, KernelFsSnapshot *out) {
     return 0;
 }
 
+// Its files in another process (core/fs/kernfs.c, "Generated files").
+static int procfs_owns(void *fs, const GuestFdResource *file) {
+    return kernel_generated_owns(&kernel_procfs_ops, fs, file) ||
+           (file->ops == &fdinfo_ops && ((const ProcFdInfo *)file->metadata)->fs == fs);
+}
+static int procfs_adopt(void *fs, struct Instance *instance, KernelObjectId id, uint64_t ino, GuestFdResource *out) {
+    return kernel_generated_adopt(&kernel_procfs_ops, fs, instance, id, ino, LINUX_PROC_SUPER_MAGIC, out);
+}
+
 const KernelFsOps kernel_procfs_ops = {
     .concurrent = 1,
+    .owns = procfs_owns,
+    .adopt_description = procfs_adopt,
     .open = procfs_open,
     .stat = procfs_stat,
     .statfs = procfs_statfs,

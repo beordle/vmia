@@ -26,14 +26,9 @@ static const char *const skipped_directories[][2] = {
 static const char *const exemptions[][2] = {
     {"core/task/signalfd.c:signalfd_ops", "it takes the signals of the process that reads it; the child's copy is on "
                                      "the child's KernelProcess, which is what Linux does"},
-    {"core/fs/kernfs.c:blob_ops", "contents generated at open and never changed: a copy reads the same bytes; "
-                                  "only the offset is no longer shared"},
-    {"core/fs/kernfs.c:listing_ops", "a directory listing taken at open: as blob_ops"},
-    {"core/fs/procfs.c:fdinfo_ops", "the worker can inspect only its own table; an inherited locator stays bound to "
-                                  "the parent and cannot read the child's table"},
     {"core/fs/procfs.c:fd_path_ops", "an O_PATH locator of a /proc/PID/fd link or of a socket inode, fixed at open: "
-                                   "a copy names the same pid, descriptor and inode; as fdinfo_ops, the child's copy "
-                                   "still names the parent's table"},
+                                   "a copy names the same pid, descriptor and inode; the child's copy still names "
+                                   "the parent's table"},
     {"core/fs/devfs.c:device_ops", "null, zero, full and random have no state of their own to share"},
     {"core/fs/camera.c:camera_ops", "a copied handle still names the same device generation; its synthetic frame "
                                   "counter stays local to the reader"},

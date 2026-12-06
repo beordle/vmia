@@ -114,9 +114,10 @@ typedef struct KernelFsOps {
     int (*adopt)(void *fs, int64_t handle, uint64_t kflags, GuestFdResource *out);
     // A file of this file system that travels as its shared open file description
     // (KERNEL_REMADE_BY_MOUNT, core/fd/shared_status.h): the file of description `id` for a process
-    // of `instance` that holds it already, from the identity the description keeps. NULL: no such
-    // files.
-    int (*adopt_description)(void *fs, struct Instance *instance, KernelObjectId id, GuestFdResource *out);
+    // of `instance` that holds it already, from the identity the description keeps or `identity`
+    // (KernelFileOps.share). NULL: no such files.
+    int (*adopt_description)(void *fs, struct Instance *instance, KernelObjectId id, uint64_t identity,
+                             GuestFdResource *out);
     // The path inside this file system of `file`, any open file, for readlink("/proc/self/fd/N"):
     // "/" for its root, else "/a/b", the name it was opened by (or renamed to since). A file
     // whose name was removed answers its last path followed by " (deleted)", as Linux does.
