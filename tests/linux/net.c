@@ -159,8 +159,7 @@ static void nonblock(void) {
     char byte;
     errno = 0;
     check(read(fd, &byte, 1) == -1 && errno == EAGAIN, "nonblock-read-eagain");
-    check(epoll_wait(queue, &ready, 1, 5000) == 1 && (ready.events & EPOLLOUT) && !(ready.events & EPOLLERR),
-          "nonblock-writable");
+    check(epoll_wait(queue, &ready, 1, 5000) == 1 && ready.events == EPOLLOUT, "nonblock-writable");
     check(socket_error(fd) == 0, "nonblock-so-error");
     check(connect(fd, (struct sockaddr *)&to, sizeof(to)) == 0, "nonblock-connect-completed");
     check(connect(fd, (struct sockaddr *)&to, sizeof(to)) == -1 && errno == EISCONN, "nonblock-connected");

@@ -29,7 +29,7 @@ typedef enum {
     KERNEL_NET_NAME,      // name, 1..255 bytes
 } KernelNetFamily;
 
-typedef struct {
+typedef struct KernelNetEndpoint {
     uint16_t family; // KernelNetFamily
     uint16_t port;   // host byte order
     uint8_t address[16];

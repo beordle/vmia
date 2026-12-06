@@ -114,6 +114,7 @@ core/net/egress_trace.c
 core/net/socks5.c
 core/net/http_connect.c
 core/net/tunnel.c
+core/net/dialer.c
 core/net/dns_wire.c
 core/net/dns_map.c
 core/net/dns.c
@@ -178,6 +179,7 @@ host/posix/interval_timer.c
 host/posix/dir_fs.c
 host/linux/unnamed.c
 host/posix/ipc.c
+host/posix/dialer_host.c
 
 [host-win32]
 include host/win32
@@ -247,6 +249,7 @@ host/posix/interval_timer.c
 host/posix/dir_fs.c
 host/darwin/unnamed.c
 host/posix/ipc.c
+host/posix/dialer_host.c
 
 [arch-x86_64]
 arch/x86_64/shadow_emit.c
@@ -272,6 +275,7 @@ host/darwin/rootfs.c
 host/darwin/rootfs_ipc.c
 host/darwin/local_namespace.c
 host/posix/ipc.c
+host/posix/dialer_host.c
 host/darwin/instance_jobs.c
 host/darwin/tty_mode.c
 host/darwin/serial_broker.c
@@ -293,6 +297,7 @@ host/darwin/tty_mode.c
 host/darwin/serial_broker.c
 host/darwin/serial_discovery.c
 host/posix/ipc.c
+host/posix/dialer_host.c
 host/posix/host_file.c
 host/posix/dir_fs.c
 host/darwin/unnamed.c

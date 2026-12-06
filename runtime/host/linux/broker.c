@@ -6,6 +6,9 @@
 #include "core/instance/broker.h"
 #include "../../core/errno_map.h"
 #include "../posix/ipc.h"
+#include "../posix/dialer_host.h"
+#include "core/net/dialer.h"
+#include "core/net/socket_state.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -118,6 +121,19 @@ static int call(unsigned operation, int64_t handle, uint64_t reserved, int send_
     return reply.error;
 }
 
+int linux_broker_dial(Instance *instance, KernelObjectId description, uint32_t serial, unsigned family,
+                      const KernelNetEndpoint *destination) {
+    (void)instance;
+    unsigned char message[sizeof(KernelBrokerRequest) + sizeof(KernelDialRequest)];
+    size_t size;
+    kernel_dial_request(description, serial, family, destination, getpid(), message, &size);
+    KernelBrokerReply reply;
+    int file = -1;
+    if (channel < 0 || ipc_call_fds(channel, message, size, NULL, 0, &reply, sizeof(reply), &file)) return -LINUX_EIO;
+    if (file >= 0) close(file);
+    return reply.error;
+}
+
 // The descriptor itself travels with the request: the broker keeps the same open file description.
 int linux_broker_hold(Instance *instance, int64_t handle, int64_t *id) {
     (void)instance;
@@ -202,6 +218,11 @@ static struct {
     pid_t first;                  // guest pid 1's host process
     KernelBrokerHolds holds;      // HOLD's descriptors
     KernelBrokerSockets sockets;
+    // The connections it makes through the proxy for the instance's descriptions
+    // (KERNEL_BROKER_DIAL), with the proxy of its own egress setting.
+    KernelEgressConfig egress;
+    KernelDialerHost dial_host;
+    KernelDialer dialer;
 } broker;
 
 // A member is a descendant: the broker is every member's nearest subreaper, so a member's parent
@@ -312,13 +333,37 @@ static int copy_socket(uintptr_t socket, void *context) {
     return 0;
 }
 
+static int description_live(void *context, KernelObjectId description) {
+    return kernel_object_live(context, description);
+}
+
 static void reap_sockets(Instance *instance) {
     kernel_broker_socket_reap(&broker.sockets, instance->objects, drop_socket);
+    kernel_dialer_reap(&broker.dialer, description_live, instance->objects);
+}
+
+// A dial ended: its connection becomes the description's data socket, which the holders fetch, and
+// they learn of it from the description's state.
+static void dial_done(void *context, KernelObjectId description, uint32_t serial, uintptr_t socket, int error) {
+    (void)context;
+    if (!error && (error = kernel_broker_socket_install(&broker.sockets, &broker.instance.objects, description,
+                                                       socket, drop_socket)))
+        drop_socket(socket);
+    kernel_socket_dial_publish(&broker.instance.instance, description, serial, error);
+}
+
+// DIAL: from a member that holds the description.
+static int serve_dial(int64_t sender, KernelObjectId description, const KernelDialRequest *dial) {
+    int error = member(NULL, sender);
+    if (error) return error == -LINUX_ESRCH ? -LINUX_EPERM : error;
+    int32_t pid = kernel_ptable_pid_of_host(&broker.instance.processes, sender);
+    if (pid <= 0 || !kernel_object_held(&broker.instance.objects, description, pid)) return -LINUX_ESTALE;
+    return kernel_dialer_start(&broker.dialer, description, dial->serial, dial->family, &dial->destination);
 }
 
 // One request from the channel: answered on the reply socket that came with it.
 static void serve_request(void) {
-    unsigned char message[2 * sizeof(KernelBrokerRequest)];
+    unsigned char message[sizeof(KernelBrokerRequest) + sizeof(KernelDialRequest)];
     int fds[2];
     size_t count;
     int64_t sender;
@@ -327,8 +372,14 @@ static void serve_request(void) {
     KernelBrokerReply reply;
     int64_t handle = -1;
     KernelBrokerRequest request;
-    int sockets = kernel_broker_socket_request(message, (size_t)size, sender, &request);
-    if (sockets) {
+    KernelObjectId described;
+    KernelDialRequest dial;
+    int dialing = kernel_dial_request_parse(message, (size_t)size, sender, &described, &dial);
+    int sockets = dialing ? 0 : kernel_broker_socket_request(message, (size_t)size, sender, &request);
+    if (dialing) {
+        reply = (KernelBrokerReply){.error = dialing < 0 ? dialing : serve_dial(sender, described, &dial),
+                                    .handle = -1};
+    } else if (sockets) {
         int error = sockets < 0 ? sockets : member(NULL, sender);
         if (!error && size != sizeof(request)) error = -LINUX_EINVAL;
         if (!error && (request.operation == KERNEL_BROKER_PIN_SOCKET ||
@@ -467,13 +518,23 @@ static _Noreturn void serve(int realtime) {
     int signals = signalfd(-1, &handled, SFD_CLOEXEC | SFD_NONBLOCK);
     if (signals < 0) fail("cannot take signals");
     reap_children(); // pid 1 may have ended already
+    enum { FIXED = 3 };
+    static struct pollfd pollers[FIXED + KERNEL_DIALS];
+    static KernelDialerWait dials[KERNEL_DIALS];
     for (;;) {
-        struct pollfd pollers[] = {{.fd = channel, .events = POLLIN}, {.fd = signals, .events = POLLIN},
-                                   {.fd = realtime, .events = POLLIN}};
-        if (poll(pollers, sizeof(pollers) / sizeof(*pollers), -1) < 0) {
+        pollers[0] = (struct pollfd){.fd = channel, .events = POLLIN};
+        pollers[1] = (struct pollfd){.fd = signals, .events = POLLIN};
+        pollers[2] = (struct pollfd){.fd = realtime, .events = POLLIN};
+        size_t count = kernel_dialer_waits(&broker.dialer, dials, KERNEL_DIALS);
+        for (size_t i = 0; i < count; ++i)
+            pollers[FIXED + i] = (struct pollfd){
+                .fd = (int)dials[i].socket, .events = dials[i].events & KERNEL_DIAL_WAIT_OUT ? POLLOUT : POLLIN};
+        if (poll(pollers, FIXED + count, -1) < 0) {
             if (errno == EINTR) continue;
             fail("cannot wait");
         }
+        for (size_t i = 0; i < count; ++i)
+            if (pollers[FIXED + i].revents) kernel_dialer_step(&broker.dialer, dials[i].socket);
         if (pollers[2].revents & POLLIN) {
             uint64_t unused;
             if (read(realtime, &unused, sizeof(unused)) < 0 && errno == ECANCELED)
@@ -504,6 +565,12 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
     broker.instance.processes.lock_host = getpid();
     broker.instance.instance.release_handle = release_own;
     broker.instance.instance.reap_sockets = reap_sockets;
+    // The proxy is the broker's own: it reads the egress setting before any member does, and a
+    // member never names the proxy or its credentials (ELFRUN_EGRESS, as the worker reads it).
+    if (kernel_egress_parse(getenv("ELFRUN_EGRESS"), &broker.egress)) broker.egress.action = KERNEL_EGRESS_REFUSE;
+    broker.dial_host = posix_dialer_host(dial_done);
+    kernel_dialer_init(&broker.dialer, &broker.dial_host, NULL,
+                       broker.egress.action == KERNEL_EGRESS_PROXY ? &broker.egress.proxy : NULL);
     // Every held descriptor is open here: as many as the host lets the broker have.
     struct rlimit files;
     if (!getrlimit(RLIMIT_NOFILE, &files) && files.rlim_cur < files.rlim_max) {
