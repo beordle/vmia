@@ -17,7 +17,12 @@
 #include <string.h>
 
 enum {
-    X86_BLOCK_BUCKETS = 1u << 16,    // 65536 hash buckets for exact block lookup
+    // Hash buckets for exact block lookup: about one block each in a large program (Chromium's
+    // processes translate 150 to 300 thousand blocks as they start), so that a lookup the
+    // table misses walks a chain of one or two. The host's zeroed memory commits only the pages
+    // of buckets used.
+    X86_BLOCK_BUCKET_BITS = 18,
+    X86_BLOCK_BUCKETS = 1u << X86_BLOCK_BUCKET_BITS,
     X86_CODE_PAGE_BUCKETS = 1u << 12, // 4096 hash buckets for the pages of code that may change
     // A thread's code space (X86CodeSpace, engine/shadow/code_space.h): the bytes of code and of
     // cells it takes from a bank at a time, and the bytes of cells a translation needs at least (of
@@ -168,8 +173,10 @@ static void free_record(void *record, size_t size) {
     engine.stats.metadata_bytes -= size;
 }
 
+// Fibonacci hashing: the multiply carries every bit of the address into the top bits, which
+// blocks a few bytes apart, in one region of code, spread over the whole table.
 static inline size_t block_bucket(uint64_t guest_rip) {
-    return (size_t)((guest_rip ^ (guest_rip >> 11) ^ (guest_rip >> 23)) & (X86_BLOCK_BUCKETS - 1));
+    return (size_t)((guest_rip * UINT64_C(0x9e3779b97f4a7c15)) >> (64 - X86_BLOCK_BUCKET_BITS));
 }
 
 static inline size_t code_page_bucket(uint64_t page) {
