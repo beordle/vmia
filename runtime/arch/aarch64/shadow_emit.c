@@ -604,7 +604,7 @@ static void emit_ret_pop(EmitCtx *c, unsigned reg) {
 
 // ---- Inline target sites ------------------------------------------------------------------------
 //
-// (../inline_site.h has the policy, refactor/perf-shadow.md step 9 the measurements behind it.) A
+// (../inline_site.h has the policy, refactor/perf-shadow.md steps 9 and 14 the measurements behind it.) A
 // BR or BLR xN of a page the guest cannot write, xN one of the guest's own registers, compares its
 // target with the first one it took before its lookup: where it matches, a direct B, which the
 // engine links to that target's translation as it links a direct branch out of the page, takes the

@@ -289,9 +289,12 @@ static _Noreturn void shadow_fault(uint64_t guest_rip, X86ShadowFault fault) {
 // does (abi/x86_64). Nor can dispatch use another stack when that one is gone, so a guest that
 // overflows its stack cannot take SIGSEGV on its alternate signal stack.
 //
-// Kicks use a flag checked at translated block entries and on return from the dispatcher.
-// Single-step exceptions would put a host frame below RSP even when a signal can be taken
-// without a fault. That frame can overwrite a neighboring Go goroutine stack.
+// Kicks use a flag checked on return from the dispatcher, and at the entries of blocks of code that
+// changes. A thread in other translated code is diverted there (x86_shadow_divert_threads): the
+// diverter, a host thread of its own, pauses it and has the engine unlink the block it is in.
+// Single-step exceptions, Linux's way (x86_shadow_steer), would put a host frame below RSP even
+// when a signal can be taken without a fault. That frame can overwrite a neighboring Go goroutine
+// stack.
 
 enum { RFLAGS_TF = 0x100 };
 
@@ -425,17 +428,51 @@ static void shadow_safe_point(X86ThreadState *state, const X86ShadowSignal *sign
     x86_shadow_load_context(state, &regs);
 }
 
+// The diverter (above): woken by each kick, it diverts the threads asked to stop until none is
+// left to, and sleeps again.
+static HANDLE diverter_wake;
+
+static DWORD WINAPI divert_threads(void *unused) {
+    (void)unused;
+    for (;;) {
+        WaitForSingleObject(diverter_wake, INFINITE);
+        // A thread left to run a little is paused again soon: it is between two blocks, or in
+        // code whose blocks poll, for a few instructions as a rule.
+        for (unsigned round = 0; x86_shadow_divert_threads(); ++round)
+            if (round < 64) SwitchToThread();
+            else Sleep(1);
+    }
+    return 0;
+}
+
+static WindowsThread *thread_of_state(X86ThreadState *state) {
+    return (WindowsThread *)((char *)state - offsetof(WindowsThread, shadow));
+}
+
+// X86ShadowHost.pause_thread: GetThreadContext returns once the thread is stopped.
+static uintptr_t shadow_pause_thread(X86ThreadState *state) {
+    HANDLE host = thread_of_state(state)->host;
+    if (!host || SuspendThread(host) == (DWORD)-1) return 0;
+    _Alignas(16) CONTEXT context = {.ContextFlags = CONTEXT_CONTROL};
+    if (!GetThreadContext(host, &context)) {
+        ResumeThread(host);
+        return 0;
+    }
+    return (uintptr_t)context.Rip;
+}
+
+static void shadow_resume_thread(X86ThreadState *state) { ResumeThread(thread_of_state(state)->host); }
+
 // windows_threads_set_kick: request a safe point without generating a host exception.
 static void kick_thread(WindowsGuestThread *guest) {
     WindowsThread *thread = (WindowsThread *)((char *)guest - offsetof(WindowsThread, guest));
     if (thread == active) return; // in a system call: it takes its signals as the call ends
     x86_shadow_request_safe_point(&thread->shadow);
+    SetEvent(diverter_wake);
 }
 
 // X86ShadowHost.kick: the engine only kicks threads it lists, which have not ended yet.
-static void shadow_kick(X86ThreadState *state) {
-    kick_thread(&((WindowsThread *)((char *)state - offsetof(WindowsThread, shadow)))->guest);
-}
+static void shadow_kick(X86ThreadState *state) { kick_thread(&thread_of_state(state)->guest); }
 
 static int64_t finish_vfork(KernelTask *task, int64_t result);
 
@@ -1352,15 +1389,21 @@ static int start_engine(void) {
         .fault = shadow_fault,
         .safe_point = shadow_safe_point,
         .kick = shadow_kick,
+        .pause_thread = shadow_pause_thread,
+        .resume_thread = shadow_resume_thread,
         // Windows dispatches exceptions on the thread's stack (Wine below the red zone).
         .frames_on_stack = 1,
-        .poll_safe_points = 1,
+        .poll_safe_points = 1, // in blocks of code that changes (the rest is diverted)
         .policy = worker.policy,
         .insn = {.random = windows_get_random},
         .trace = worker.trace,
     };
     if (x86_shadow_init(&shadow_host))
         return reject("cannot initialize x86-64 shadow engine");
+    diverter_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE diverter = diverter_wake ? CreateThread(NULL, 64 * 1024, divert_threads, NULL, 0, NULL) : NULL;
+    if (!diverter) return reject("cannot start the thread that diverts guest threads");
+    CloseHandle(diverter);
     if (!AddVectoredExceptionHandler(1, shadow_exception))
         return reject("cannot register the guest exception handler");
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &active->host,

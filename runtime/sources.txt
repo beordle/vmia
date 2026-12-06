@@ -20,8 +20,8 @@ target darwin-x86_64-worker: core abi core-macos host-darwin darwin-guest-servic
 # layer), tests/arch (each translator with the CPU model it shows the guest).
 target linux-host-tests: core abi host-linux host-linux-services abi-x86_64
 target win32-host-tests: core abi host-win32 host-win32-services abi-x86_64
-target arch-x86_64-tests: arch-x86_64 abi test-support
-target arch-aarch64-tests: arch-aarch64 abi test-support
+target arch-x86_64-tests: arch-x86_64 abi shadow-watch test-support
+target arch-aarch64-tests: arch-aarch64 abi shadow-watch test-support
 
 [core]
 core/task/elf.c
@@ -192,6 +192,7 @@ host/win32/socket_handoff.c
 [arch-aarch64]
 arch/aarch64/shadow_emit.c
 arch/aarch64/insn_isa.c
+arch/aarch64/store_decode.c
 arch/aarch64/shadow_entry.S
 
 # A guest architecture's Linux ABI for core/ (abi/guest_abi.h), in the workers whose process
@@ -227,6 +228,7 @@ arch/x86_64/shadow_entry.S
 arch/x86_64/insn_policy.c
 arch/x86_64/insn_isa.c
 arch/x86_64/decode.c
+arch/x86_64/store_decode.c
 
 [macos-worker]
 worker/darwin_aarch64.c
@@ -297,6 +299,10 @@ worker/win32_x86_64.c
 engine/shadow/x86_64.c
 engine/shadow/x86_64_system.c
 engine/shadow/x86_64_config.c
+
+# Write watches on guest code, the part both shadow engines share (engine/shadow/watch.h).
+[shadow-watch]
+engine/shadow/watch.c
 
 # The AArch64 shadow engine's host-independent part (the macOS and Windows ARM64 workers).
 [shadow-aarch64]
