@@ -604,8 +604,16 @@ static int tracefs_node_of(void *fs, const GuestFdResource *file, KernelFsNode *
     return node_of(trace_entries, file, out);
 }
 
+// Nothing of its own to keep, as sysfs: every file is made from the system call table when opened.
+// A restore finds the same kind mounted at the same place.
+static int tracefs_snapshot(void *fs, KernelFsSnapshot *out) {
+    (void)fs;
+    strcpy(out->kind, "tracefs");
+    return 0;
+}
+
 const KernelFsOps kernel_tracefs_ops = {
     .open = tracefs_open, .stat = tracefs_stat, .statfs = tracefs_statfs,
     .node_of = tracefs_node_of, .describe = kernel_generated_describe,
-    .node_release = kernel_generated_node_release,
+    .node_release = kernel_generated_node_release, .snapshot = tracefs_snapshot,
 };

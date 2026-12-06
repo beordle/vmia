@@ -100,4 +100,18 @@ static inline void shadow_cpu_relax(void) {
 #endif
 }
 
+// Takes a lock its holders hold briefly (an engine's: a lookup, the start or the end of a
+// translation): tries it up to SHADOW_LOCK_TRIES times, relaxing twice as long after each try
+// (shadow_cpu_relax, up to 64 at a time), and only then blocks in `lock`. A thread that blocks
+// sleeps in the host, and the holder that lets go wakes it: two system calls and a switch each
+// way, where the holder was done in a few microseconds (refactor/perf-jsc.md).
+enum { SHADOW_LOCK_TRIES = 12 };
+static inline void shadow_lock_briefly(int (*trylock)(void *), void (*lock)(void *), void *arg) {
+    for (unsigned i = 0; i < SHADOW_LOCK_TRIES; ++i) {
+        if (trylock(arg)) return;
+        for (unsigned n = 1u << (i < 6 ? i : 6); n; --n) shadow_cpu_relax();
+    }
+    lock(arg);
+}
+
 #endif
