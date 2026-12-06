@@ -11,7 +11,10 @@ extern const KernelPtraceOps darwin_ptrace_ops;
 void darwin_ptrace_kick(KernelProcess *process);
 
 // Park at a guest boundary until the tracer releases the thread.
-void darwin_ptrace_stop(KernelTask *task, const LinuxX86PtraceRegs *registers);
+int darwin_ptrace_active(void);
+int darwin_ptrace_stop(KernelTask *task, const LinuxX86PtraceRegs *registers,
+                      KernelPtracePoint point, KernelPtraceEvent event, uint64_t message);
+void darwin_ptrace_inherit(int32_t parent, int32_t child, KernelPtraceEvent event);
 
 // Expose ptrace events alongside native wait4 statuses.
 int darwin_ptrace_wait(KernelTask *task, int32_t tid, int options, int *status, int *has_tracees, uint32_t *seen);
