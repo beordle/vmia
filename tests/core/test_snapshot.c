@@ -143,7 +143,8 @@ static void check_session_directory(void) {
         snapshot_begin(&writer, SNAPSHOT_FILE, SNAPSHOT_REQUIRED);
         snapshot_put_u32(&writer, 2);
         snapshot_put_u64(&writer, 100 + i);
-        KernelSnapshotHostPipe end = {.pipe = 0x12345678, .write_end = i, .size = i ? 0 : 1, .held = "A"};
+        KernelSnapshotHostPipe end = {.pipe = 0x12345678, .write_end = i, .flags = i ? KOPEN_WRONLY : KOPEN_RDONLY,
+                                      .size = i ? 0 : 1, .held = "A", .capacity = 65536};
         kernel_snapshot_put_host_pipe(&writer, &end);
         snapshot_end(&writer);
         CHECK_EQ(snapshot_writer_finish(&writer), 0);
@@ -187,11 +188,14 @@ static void check_session_directory(void) {
         uint32_t end_id = snapshot_get_u32(&record);
         CHECK_EQ(end_id, i ? 7 : 4);
         SnapshotReader saved_end = session.object[end_id - 1].record;
-        CHECK_EQ(snapshot_get_u32(&saved_end), KERNEL_SNAPSHOT_FILE_HOST_PIPE);
+        uint32_t kind = snapshot_get_u32(&saved_end);
+        CHECK_EQ(kind & 0xffff, KERNEL_SNAPSHOT_FILE_HOST_PIPE);
         KernelSnapshotHostPipe end;
-        CHECK_EQ(kernel_snapshot_get_host_pipe(&saved_end, 0, &end), 0);
+        CHECK_EQ(kernel_snapshot_get_host_pipe(&saved_end, kind >> 16, &end), 0);
         CHECK((end.pipe & (UINT64_MAX >> 1)) == 5);
         CHECK_EQ(end.size, 0);
+        CHECK_EQ(end.write_end, i);
+        CHECK_EQ(end.capacity, 65536); // the end keeps what its member saved
     }
     CHECK(snapshot_session_read(output.data, output.size - 1, &session) < 0);
     free(output.data);
