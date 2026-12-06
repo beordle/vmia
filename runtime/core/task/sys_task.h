@@ -54,8 +54,10 @@ typedef enum {
 // this kernel does not carry out (a thread with its own files, a process sharing memory without
 // CLONE_VFORK, namespaces), as a Linux kernel configured without it refuses it.
 int kernel_clone_decode(GuestMachine machine, const uint64_t raw[6], KernelCloneArgs *out);
-// Reads clone3's length-versioned guest structure and normalizes it to the same request.
-int kernel_clone3_decode(const GuestMemory *memory, uint64_t address, uint64_t size, KernelCloneArgs *out);
+// Reads clone3's length-versioned guest structure and normalizes it to the same request. A stack
+// must lie below `task_size` (GuestAbi.task_size), as Linux's access_ok checks it.
+int kernel_clone3_decode(const GuestMemory *memory, uint64_t task_size, uint64_t address, uint64_t size,
+                         KernelCloneArgs *out);
 // Check namespace permissions and availability before allocating a child or calling its host.
 int kernel_clone_check_namespaces(const KernelTask *task, uint64_t flags);
 // Creates a task from a validated request while the caller holds the clone locks.
@@ -67,6 +69,10 @@ KernelCloneArgs kernel_clone_fork(int vfork);
 // The KernelTask of a thread `parent` creates: in the parent's process, with what Linux passes on
 // to a new thread (the signal mask, the credentials).
 void kernel_task_clone(KernelTask *child, const KernelTask *parent);
+// Names `task` (KernelTask.comm) `name`, cut to 15 bytes: what /proc/PID/task/TID/comm shows other
+// processes (its process table record) and what the host calls its thread (HostThread.named). On
+// the thread itself.
+void kernel_task_set_comm(KernelTask *task, const char *name);
 
 // The process's thread list (KernelProcess.tasks), which a host that interrupts threads
 // (HostThread.interrupt) keeps under the locks of the SIGNAL class: a thread joins once it can be

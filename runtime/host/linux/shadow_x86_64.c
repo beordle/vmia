@@ -155,8 +155,10 @@ static void close_memfd(const CodeBank *bank) {
 
 // Code banks are reserved without access and without commit charge (MAP_NORESERVE).
 static void *allocate_code(uintptr_t address, size_t size) {
-    // Code banks never go inside the guest's address range: the guest could map over them.
-    if (address && address + size > engine.space->low && address < engine.space->high) return NULL;
+    // Code banks never go in the part of the guest's window that is the guest's alone: the guest
+    // could map over them. Above it, the guest maps only where the worker has nothing
+    // (MmSpace.shared_low).
+    if (address && address + size > engine.space->low && address < engine.space->shared_low) return NULL;
     if (size > (size_t)BANK_PAGES * PAGE_BYTES) return NULL;
     void *code = mmap((void *)address, size, PROT_NONE,
                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (address ? MAP_FIXED_NOREPLACE : 0), -1, 0);
@@ -230,6 +232,22 @@ static void make_own(CodeBank *bank) {
     memset(bank->own, 0, sizeof(bank->own));
 }
 
+#ifndef MADV_POPULATE_READ
+#define MADV_POPULATE_READ 22
+#endif
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE 23
+#endif
+
+// Code the engine commits it is about to fill: each page would fault twice, once as the engine
+// writes it (the write view) and once as a thread first runs it (where it runs, another mapping
+// with page tables of its own). One request for each view takes the pages in at once. Only a
+// speed-up: a kernel without MADV_POPULATE_* (before Linux 5.14) faults them in as before.
+static void populate_code(CodeBank *bank, size_t offset, size_t size) {
+    if (madvise(bank->write + offset, size, MADV_POPULATE_WRITE)) return;
+    (void)madvise(bank->exec + offset, size, MADV_POPULATE_READ);
+}
+
 static int commit_code(void *address, size_t size, int cells) {
     if (cells) return mprotect(address, size, PROT_READ | PROT_WRITE) ? -1 : 0;
     CodeBank *bank = bank_of(address);
@@ -242,6 +260,7 @@ static int commit_code(void *address, size_t size, int cells) {
         return -1;
     for (size_t page = offset / PAGE_BYTES; page < end / PAGE_BYTES; ++page) set_own(bank, page);
     bank->mapped = end;
+    populate_code(bank, offset, end - offset);
     return 0;
 }
 
@@ -392,8 +411,12 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
             return;
         }
         // The CPU reports traps (#BP, #DB) past the instruction, faults at it.
+        // The CPU's exception, as the host kernel's sigcontext names it, is the guest's too.
+        const ucontext_t *uc = context;
         X86ShadowSignal fault = {.signal = signal, .code = info->si_code, .address = (uintptr_t)info->si_addr,
-                                 .after = signal == SIGTRAP};
+                                 .after = signal == SIGTRAP, .has_trap = 1,
+                                 .trapno = (uint32_t)uc->uc_mcontext.gregs[REG_TRAPNO],
+                                 .error = (uint32_t)uc->uc_mcontext.gregs[REG_ERR]};
         if (x86_shadow_catch_fault(state, &regs, &fault)) {
             set_host_registers(context, &regs);
             return;
@@ -421,6 +444,7 @@ static void safe_point(X86ThreadState *state, const X86ShadowSignal *signal) {
     LinuxGuestThread *thread = linux_thread_current();
     GuestContext regs;
     worker_context(&regs, thread, state);
+    if (signal) x86_shadow_fault_context(&regs, signal);
     LinuxGuestFault fault;
     if (signal)
         fault = (LinuxGuestFault){.signal = signal->signal, .code = signal->code, .address = signal->address,

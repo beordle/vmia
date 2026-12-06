@@ -650,9 +650,11 @@ static int collect_rights(UnixFile *self, const GuestSockets *sockets, const int
                                                                        : KOPEN_RDWR;
             error = instance->hold_handle(instance, native, &hold);
             if (!error)
-                rights[index] = (KernelUnixRight){.kind = KERNEL_UNIX_RIGHT_HANDLE,
-                                                  .open_flags = open_flags < 0 ? KOPEN_RDWR : (unsigned)open_flags,
-                                                  .hold = hold};
+                rights[index] = (KernelUnixRight){
+                    .kind = KERNEL_UNIX_RIGHT_HANDLE,
+                    .open_flags = open_flags < 0 ? KOPEN_RDWR : (unsigned)open_flags,
+                    .mount = sockets->kernel_files ? kernel_files_mount_key(sockets->kernel_files, resource) : 0,
+                    .hold = hold};
         } else if (resource->kind == GUEST_FILE_SOCKET) {
             KernelObjectId id;
             error = guest_socket_right_export(resource, &id);
@@ -757,7 +759,12 @@ static int install_right(UnixFile *self, const GuestSockets *sockets, const Kern
         return error;
     }
     GuestFdResource resource;
-    if ((error = instance->open_handle(instance, handle, right->open_flags, &resource))) return error;
+    // A file of a mount: that mount's file again, as it was in the sender.
+    error = right->mount && sockets->kernel_files
+                ? kernel_files_adopt(sockets->kernel_files, right->mount, handle, right->open_flags, &resource)
+                : -LINUX_ENOENT;
+    if (error == -LINUX_ENOENT) error = instance->open_handle(instance, handle, right->open_flags, &resource);
+    if (error) return error;
     return guest_fd_add(sockets->files, resource, cloexec ? GUEST_FD_CLOEXEC : 0);
 }
 

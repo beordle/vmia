@@ -102,6 +102,7 @@ static int sample_source(KernelHostReadyLocal *local, const KernelHostReadySourc
         *changed |= (mask | ready->synthetic) != (ready->mask | ready->synthetic);
         ready->mask = mask;
         ready->sampled = sample;
+        if (rising) kernel_shared_epoll_host_changed_locked(instance, source->id, rising); // the epolls that watch it
     }
     kernel_ptable_unlock_word(&events->lock);
     return 1;
@@ -133,6 +134,8 @@ void kernel_host_ready_pipe_resized(Instance *instance, uint64_t device, uint64_
         if (!kernel_object_live(instance->objects, (KernelObjectId){.index = i, .generation = ready->generation}))
             continue;
         ++ready->write_generation;
+        kernel_shared_epoll_host_changed_locked(instance, (KernelObjectId){.index = i, .generation = ready->generation},
+                                                GUEST_EVENT_OUT);
         notify = 1;
     }
     kernel_ptable_unlock_word(&events->lock);
@@ -198,6 +201,7 @@ void kernel_host_ready_input(Instance *instance, KernelObjectId id, int readable
     uint32_t current = ready->mask | ready->synthetic;
     if ((current & ~old) & (GUEST_EVENT_IN | GUEST_EVENT_RDNORM)) ++ready->read_generation;
     int notify = current != old && ready->watchers;
+    if (notify && (current & ~old)) kernel_shared_epoll_host_changed_locked(instance, id, current & ~old);
     kernel_ptable_unlock_word(&events->lock);
     if (notify) notify_ready(instance);
 }

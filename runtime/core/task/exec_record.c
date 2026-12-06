@@ -506,5 +506,6 @@ int kernel_exec_record_adopt(const void *data, size_t size, KernelTask *task, Ke
     if (!error && more < 0) error = more;
     if (!error && task->process->instance && task->process->instance->file_locks)
         files->table->posix_lock_pid = task->process->pid;
+    if (!error && program) kernel_task_name_after(task, exec); // the program the record's execve ran
     return error ? error : process && program ? 0 : -LINUX_EINVAL;
 }

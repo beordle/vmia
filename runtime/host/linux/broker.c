@@ -152,6 +152,23 @@ int linux_broker_pin_socket(Instance *instance, KernelObjectId description, uint
     return error;
 }
 
+int linux_broker_export_socket(Instance *instance, KernelObjectId description, uintptr_t socket) {
+    (void)instance;
+    int file;
+    int error = call(KERNEL_BROKER_EXPORT_SOCKET, kernel_broker_socket_key(description), 0, (int)socket, NULL, &file);
+    if (file >= 0) close(file);
+    return error;
+}
+
+int linux_broker_fetch_socket(Instance *instance, KernelObjectId description, uintptr_t *socket) {
+    (void)instance;
+    int file;
+    int error = call(KERNEL_BROKER_FETCH_SOCKET, kernel_broker_socket_key(description), 0, -1, NULL, &file);
+    if (!error && file < 0) error = -LINUX_EIO;
+    *socket = error ? (uintptr_t)-1 : (uintptr_t)file;
+    return error;
+}
+
 void linux_broker_reap_sockets(Instance *instance) {
     (void)instance;
     int file;
@@ -287,6 +304,14 @@ static int release_own(Instance *instance, int64_t id) {
 
 static void drop_socket(uintptr_t socket) { close((int)socket); }
 
+// A copy of an exported socket for the member that fetches it (kernel_broker_socket_copy).
+static int copy_socket(uintptr_t socket, void *context) {
+    int copy = fcntl((int)socket, F_DUPFD_CLOEXEC, 0);
+    if (copy < 0) return -errno;
+    *(int64_t *)context = copy;
+    return 0;
+}
+
 static void reap_sockets(Instance *instance) {
     kernel_broker_socket_reap(&broker.sockets, instance->objects, drop_socket);
 }
@@ -306,12 +331,18 @@ static void serve_request(void) {
     if (sockets) {
         int error = sockets < 0 ? sockets : member(NULL, sender);
         if (!error && size != sizeof(request)) error = -LINUX_EINVAL;
-        if (!error && request.operation == KERNEL_BROKER_PIN_SOCKET) {
+        if (!error && (request.operation == KERNEL_BROKER_PIN_SOCKET ||
+                       request.operation == KERNEL_BROKER_EXPORT_SOCKET)) {
             int32_t pid = kernel_ptable_pid_of_host(&broker.instance.processes, sender);
+            KernelBrokerSocketRole role = request.operation == KERNEL_BROKER_PIN_SOCKET ? KERNEL_BROKER_SOCKET_CONTROL
+                                                                                         : KERNEL_BROKER_SOCKET_DATA;
             error = count != 2 ? -LINUX_EBADF : kernel_broker_socket_pin(
-                &broker.sockets, &broker.instance.objects, request.handle, pid, KERNEL_BROKER_SOCKET_CONTROL,
-                (uintptr_t)fds[1], drop_socket);
+                &broker.sockets, &broker.instance.objects, request.handle, pid, role, (uintptr_t)fds[1], drop_socket);
             if (!error) count = 1; // the pin owns the received descriptor
+        } else if (!error && request.operation == KERNEL_BROKER_FETCH_SOCKET) {
+            int32_t pid = kernel_ptable_pid_of_host(&broker.instance.processes, sender);
+            error = kernel_broker_socket_copy(&broker.sockets, &broker.instance.objects, request.handle, pid,
+                                              copy_socket, &handle);
         } else if (!error && request.operation == KERNEL_BROKER_REAP_SOCKETS) {
             reap_sockets(&broker.instance.instance);
         } else if (!error) {

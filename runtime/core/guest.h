@@ -198,6 +198,11 @@ static inline void *guest_memory_data(const GuestMemory *memory, uint64_t addres
 }
 
 size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t size, unsigned required);
+// The region of `memory` that covers `address`, trying the one at *index first, whatever *index
+// holds (out of range, or from a list that changed since): for a caller that asks about addresses
+// near the last one again and again (an engine translating code, block after block of one library)
+// and keeps *index between calls. 1 with *index the region's, or 0 when no region covers it.
+int guest_memory_region_near(const GuestMemory *memory, uint64_t address, size_t *index);
 // `size` bytes from or to guest memory, all of them readable or writable. 0 or -EFAULT.
 int guest_copy_in(const GuestMemory *memory, uint64_t address, void *out, size_t size);
 int guest_copy_out(const GuestMemory *memory, uint64_t address, const void *data, size_t size);
@@ -214,9 +219,6 @@ unsigned linux_trace_mask(void);
 // Set once the mask is known (linux_trace_set_mask, or the first linux_trace_mask) when it traces
 // nothing: what code that answers a call without linux_trace_syscall reads (core/syscall_fast.h).
 extern _Atomic int linux_trace_silent;
-// The process's name (prctl PR_SET_NAME, /proc/self/comm), NUL-terminated in 16 bytes.
-void kernel_comm_get(char out[16]);
-void kernel_comm_set(const char *name);
 // The effective uid and gid of the thread whose system call runs now (core/task/sys_cred.h).
 uint32_t guest_effective_uid(void);
 uint32_t guest_effective_gid(void);

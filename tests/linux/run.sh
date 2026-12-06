@@ -56,6 +56,8 @@ sh "$runtime/tools/build_linux.sh" "$out"
 "${CC:-cc}" -O1 "$here/loopback.c" -o "$out/loopback_host"
 # Escapes from translation (runtime/refactor/05-engine.md, "Isolation"): fixed-address, for its far branches.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/escape.c" -o "$out/escape"
+# 32-bit code in a 64-bit process (arch/x86_64/compat.h): fixed-address, below 4 GiB.
+"$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/compat.c" -o "$out/compat"
 # Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
 # Process creation under load: fork, exec, vfork and posix_spawn, many times over.
@@ -215,6 +217,12 @@ expect_line "shadow-shm" stdout PASSED
 # holds on the host kernel; with the worker, the checks that fail must be the known gaps
 # (scope_expected_failures.txt), which stay visible there.
 expect scope-host 0 "$out/scope"
+# TCP and UDP sockets in SCM_RIGHTS, to a process that did not inherit them (Wine's clients hand
+# their sockets to its server so): the broker keeps the sender's descriptor for the receiver.
+expect scope-inet-rights-host 0 "$out/scope" --inet-rights
+expect_line scope-inet-rights-host stdout DONE
+expect shadow-scope-inet-rights 0 "$worker" "$out/scope" --inet-rights
+expect_line shadow-scope-inet-rights stdout DONE
 if selected shadow-scope; then
     . "$here/known_failures.sh"
     status=0
@@ -368,6 +376,19 @@ expect "shadow-escape" 0 "$worker" "$out/escape"
 expect_line "shadow-escape" stdout PASSED
 expect shadow-escape-baseline 0 env ELFRUN_CPU=x86-64-v2 "$worker" "$out/escape"
 expect_line shadow-escape-baseline stdout PASSED
+
+# 32-bit code (tests/linux/compat.c), translated to 64-bit code: each case prints what the host
+# kernel's compatibility mode gives the same program, on the host's CPU and on x86-64-v2.
+expect shadow-compat-native 0 "$out/compat"
+for cpu in '' x86-64-v2; do
+    test_name=shadow-compat${cpu:+-baseline}
+    expect "$test_name" 0 env ${cpu:+ELFRUN_CPU=$cpu} "$worker" "$out/compat"
+    if selected "$test_name" && ! cmp -s "$out/shadow-compat-native.out" "$out/$test_name.out"; then
+        printf '%s: FAILED (output differs from the host kernel'"'"'s)\n' "$test_name"
+        diff "$out/shadow-compat-native.out" "$out/$test_name.out" | head -n 20 | sed 's/^/    /'
+        failed="$failed $test_name-output"
+    fi
+done
 
 # A root file system of the guest's own, which its paths, ".." and symbolic links cannot leave.
 root=$out/root

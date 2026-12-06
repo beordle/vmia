@@ -6,6 +6,7 @@
 #include "core/task/signal.h"
 #include "core/task/sys_signal.h"
 #include "core/task/sys_exec.h"
+#include "core/task/sys_task.h"
 #include "core/fd/sys_file.h"
 
 #include <stdlib.h>
@@ -17,6 +18,11 @@ KernelProcessTable *kernel_process_table(const KernelProcess *process) {
     return process && process->instance && !process->host_process_control ? process->instance->processes : NULL;
 }
 
+void kernel_task_name_after(KernelTask *task, const KernelExec *program) {
+    const char *slash = strrchr(program->path, '/');
+    kernel_task_set_comm(task, slash ? slash + 1 : program->path);
+}
+
 int kernel_process_start(KernelTask *task, int64_t host, int64_t host_thread, const KernelExec *program) {
     KernelProcess *process = task->process;
     KernelProcessTable *table = kernel_process_table(process);
@@ -25,7 +31,10 @@ int kernel_process_start(KernelTask *task, int64_t host, int64_t host_thread, co
     if (pid < 0) return pid;
     process->pid = task->tid = table->self = pid;
     kernel_cred_start(task);
-    if (program) kernel_process_show(process, program);
+    if (program) {
+        kernel_process_show(process, program);
+        kernel_task_name_after(task, program);
+    }
     return 0;
 }
 
@@ -122,6 +131,7 @@ void kernel_process_exec(KernelTask *task, const KernelExec *program) {
     KernelProcessTable *table = kernel_process_table(task->process);
     if (!table) {
         exec_credentials(task, program);
+        kernel_task_name_after(task, program);
         return;
     }
     robust_exit(task); // in the old program's memory, still there
@@ -129,6 +139,7 @@ void kernel_process_exec(KernelTask *task, const KernelExec *program) {
     kernel_process_show(task->process, program);
     task->tid = task->process->pid;
     exec_credentials(task, program);
+    kernel_task_name_after(task, program);
 }
 
 void kernel_task_exit(KernelTask *task) {

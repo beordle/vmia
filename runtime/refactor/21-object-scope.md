@@ -151,7 +151,7 @@
 | G3 | tmpfs 打开文件描述和 FIFO | Linux x86-64 和 Windows x64 已共享普通文件的偏移、标志和 FIFO 的缓冲。macOS 等 G11 | 跨进程 I/O | 探针 |
 | G4 | core 自己记的锁 | Linux x86-64 的 tmpfs 和 Windows x64 的 tmpfs、宿主磁盘文件接入实例表。macOS OFD 锁等 G11 | 跨进程互斥 | 探针 |
 | G5 | 宿主描述的状态标志是每个进程的 | Windows x64 | 子进程对继承的管道或文件设 `O_NONBLOCK`/`O_APPEND`，父进程看不到（或者反过来）；少见但难查 | 探针 |
-| G6 | `SCM_RIGHTS` 传不了进程级对象 | Linux、Windows | Linux x86-64 和 Windows x64 已支持 tmpfs 普通文件、eventfd、tmpfs FIFO、timerfd、memfd 和使用实例关注表的 epoll。Windows x64 已能传递 TCP listener、已连接 TCP 和 UDP。含进程内关注项的 epoll 返回 `EOPNOTSUPP` | 探针；90-known-defects.md 已列 |
+| G6 | `SCM_RIGHTS` 传不了进程级对象 | Linux、Windows | Linux x86-64 和 Windows x64 已支持 tmpfs 普通文件、eventfd、tmpfs FIFO、timerfd、memfd 和使用实例关注表的 epoll。Linux x86-64 和 Windows x64 已能传递 TCP listener、已连接 TCP 和 UDP。含进程内关注项的 epoll 返回 `EOPNOTSUPP` | 探针；90-known-defects.md 已列 |
 | G7 | 没有 SysV IPC 和 POSIX 消息队列 | Linux、Windows（macOS 有实例共享的一份，无 `SEM_UNDO`，轮询） | 明确失败（`ENOSYS`），多数程序有退路；macOS 上进程死后信号量不复原 | 探针；macOS 码 |
 | G8 | 没有 memfd | Linux、Windows | 明确失败（`ENOSYS`）；Chromium、Wayland、systemd 有退路但走慢路径 | 探针 |
 | G9 | 别的进程的属性、rlimit、间隔定时器、pidfd | 全部 | `setrlimit` 悄悄不生效（`ulimit -n` 无效）；`setitimer` `ENOSYS`；`prlimit -p` 失败 | 探针 |
@@ -302,7 +302,7 @@ Linux 宿主文件继续通过宿主内核加锁。Windows x64 的磁盘锁在�
 
 ### 5.6 G6、G7、G8、G9
 
-- **G6**：Linux x86-64 和 Windows x64 的 tmpfs 普通文件、eventfd、tmpfs FIFO、timerfd、memfd 和实例级 epoll，以及 Windows x64 的 TCP listener、已连接 TCP 和 UDP，已按 5.2 的描述号传递。AF_UNIX 队列持有在途引用，取出时先为接收 PID 建立临时引用。FD 表复用本进程已有的描述。epoll 的关注项和边沿、单次通知状态保存在共享表中，接收进程可单独持有 epoll FD。tmpfs 描述持有 inode 和原目录项，broker 保管对应的 Winsock 副本。其他对象逐类接入。
+- **G6**：Linux x86-64 和 Windows x64 的 tmpfs 普通文件、eventfd、tmpfs FIFO、timerfd、memfd 和实例级 epoll，以及 TCP listener、已连接 TCP 和 UDP，已按 5.2 的描述号传递。AF_UNIX 队列持有在途引用，取出时先为接收 PID 建立临时引用。FD 表复用本进程已有的描述。epoll 的关注项和边沿、单次通知状态保存在共享表中，接收进程可单独持有 epoll FD。tmpfs 描述持有 inode 和原目录项，broker 保管 internet socket 的宿主副本（Windows 是 Winsock 副本，Linux 是发送方 FD 的 dup，接收方取出时再 dup 一份）。其他对象逐类接入。
 - **G8 memfd**：Linux x86-64 和 Windows x64 从实例 tmpfs 创建无名节点，描述关联的标签显示为 `/memfd:NAME (deleted)`。封印位属于 inode，fork 和 SCM_RIGHTS 持有同一描述，最后一个 FD 关闭后共享映射保留节点。macOS 的实例接入见 G11。
 - **G7 SysV**：把 `core/ipc/sysvipc.c` 的定长区搬进 `KernelInstanceShared`（它已经没有指针，只是今天放在 macOS 的宿主文件里），段的内存是 `KOBJ_ANON_SHARED` 对象；`semop`/`msgrcv` 的等待换成门铃（去掉 1 ms 轮询）；`SEM_UNDO` 记录是进程级的，存在进程表的记录旁（进程死时 `kernel_instance_process_gone` 回放），这一点 gVisor 也没做。POSIX 消息队列同理，作为 `mqueue` 文件系统的节点。
 - **G9**：rlimit 放进进程表的记录（今天只有 `RLIMIT_CORE` 在那里，`kernel_ptable_core_limit`），`prlimit` 别的 pid 就是查表加权限检查；`setpriority` 同样；间隔定时器是进程级的，Windows 和 Linux 共用 core 的定时线程或者 timerfd 的同一套"到期是时间的函数"；pidfd 是一个引用进程表记录（pid 加记录的代数）的描述。

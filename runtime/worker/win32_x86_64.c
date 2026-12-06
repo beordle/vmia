@@ -356,8 +356,10 @@ static int exception_of(const EXCEPTION_RECORD *record, const CONTEXT *context, 
             exception->kind = X86_EXCEPTION_GENERAL_PROTECTION;
             return 1;
         }
+        // information[0]: 0 a read, 1 a write, 8 an instruction fetch (DEP).
         *exception = (X86Exception){.kind = X86_EXCEPTION_PAGE_FAULT, .address = information[1],
-                                    .unbacked = record->ExceptionCode == EXCEPTION_IN_PAGE_ERROR};
+                                    .unbacked = record->ExceptionCode == EXCEPTION_IN_PAGE_ERROR,
+                                    .write = information[0] == 1, .fetch = information[0] == 8};
         return 1;
     case EXCEPTION_PRIV_INSTRUCTION: exception->kind = X86_EXCEPTION_GENERAL_PROTECTION; return 1;
     case EXCEPTION_INT_DIVIDE_BY_ZERO:
@@ -430,6 +432,7 @@ static void shadow_safe_point(X86ThreadState *state, const X86ShadowSignal *sign
     active->fs_base = state->fs_base;
     GuestContext regs;
     x86_shadow_save_context(&regs, state);
+    if (signal) x86_shadow_fault_context(&regs, signal);
     kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
     if (task->exiting) {
         kernel_lock_release(task);

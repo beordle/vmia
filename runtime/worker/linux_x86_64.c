@@ -132,6 +132,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/auxv.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -151,12 +152,15 @@ enum {
     HOST_THREAD_STACK_BYTES = DISPATCH_STACK_BYTES + (256 << 10),
     EXIT_WORKER_FAILURE = 125,
 };
-// The guest's window is [GUEST_BASE, MM_ARENA_END): core/mm/mm.h's arena, where the guest's memory
-// goes unless it names an address, and below it room for fixed-address programs and MAP_FIXED.
+// The guest's window is [GUEST_BASE, GuestAbi.task_size), Linux's user address space. Below MM_ARENA_END
+// it is the guest's alone: core/mm/mm.h's arena, where the guest's memory goes unless it names an
+// address, and below it room for fixed-address programs and MAP_FIXED. Above, the worker's own
+// memory lies too, and the guest gets what it names an address for where the worker has none
+// (MmSpace.shared_low): 64-bit Wine, for one, puts its DLLs below 0x700000000000.
 // The layout is core's, the same on every run and every host: the stack, the program and every
 // mapping land at the same addresses, so a run can be reproduced, and a snapshot can be restored
 // on another host. The worker itself lies above the
-// window: Linux loads a PIE at two thirds of the 47-bit space (0x555555554000 and up, wherever
+// arena: Linux loads a PIE at two thirds of the 47-bit space (0x555555554000 and up, wherever
 // ASLR puts it) with its brk heap right after it, and its libraries, thread stacks and other
 // mappings higher still, top-down from below the stack.
 static const uint64_t GUEST_BASE = 0x10000; // the usual vm.mmap_min_addr
@@ -481,6 +485,8 @@ static void open_instance(void) {
     worker.instance.instance.fetch_handle = linux_broker_fetch;
     worker.instance.instance.release_handle = linux_broker_release;
     worker.instance.instance.pin_socket = linux_broker_pin_socket;
+    worker.instance.instance.export_socket = linux_broker_export_socket;
+    worker.instance.instance.fetch_socket = linux_broker_fetch_socket;
     worker.instance.instance.reap_sockets = linux_broker_reap_sockets;
     worker.instance.instance.open_handle = open_handle;
     worker.process.instance = &worker.instance.instance;
@@ -506,6 +512,9 @@ static void *thread_main(void *argument) {
     ThreadStart *start = argument;
     WorkerThread *thread = start->thread;
     thread->guest.tid = (uint32_t)gettid();
+    // The guest thread's name (KernelTask.comm): its creator's, which the host thread has already,
+    // or the one a snapshot recorded for it (restore_thread names no host thread).
+    if (thread->task.comm[0]) prctl(PR_SET_NAME, thread->task.comm, 0, 0, 0);
     run_thread(thread, NULL, start);
     kernel_seccomp_clear(&thread->task);
     free(thread);
@@ -1445,6 +1454,7 @@ static void restore_snapshot(const char *path, X86InsnPolicy *policy) {
 // process table learns their host identities.
 static void start_restored_threads(void) {
     worker.main_thread.guest.tid = (uint32_t)gettid();
+    if (worker.main_thread.task.comm[0]) prctl(PR_SET_NAME, worker.main_thread.task.comm, 0, 0, 0);
     worker.live_threads = 1;
     kernel_task_link(&worker.main_thread.task);
     // The process, then its first thread here, which is not the process's own when that one ended.
@@ -1528,7 +1538,7 @@ int main(int argc, char **argv) {
     worker.process = (KernelProcess){
         .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .host = &linux_host_system, .memory = &worker.space.memory};
     kernel_locks_init(&worker.process.locks, KERNEL_LOCKS_FINE);
-    linux_memory_init(&worker.space, guest_abi_x86_64.page_size, GUEST_BASE, MM_ARENA_END,
+    linux_memory_init(&worker.space, guest_abi_x86_64.page_size, GUEST_BASE, guest_abi_x86_64.task_size, MM_ARENA_END,
                       &worker.process.locks.mm);
     open_instance();
     worker.main_thread.task = (KernelTask){.process = &worker.process};
@@ -1589,6 +1599,7 @@ int main(int argc, char **argv) {
             _exit(EXIT_WORKER_FAILURE);
         }
         kernel_process_show(&worker.process, &current_program.program.exec);
+        kernel_task_name_after(&worker.main_thread.task, &current_program.program.exec);
         if ((error = linux_program_install(&worker.space, &current_program, &worker.cpu_aux, &program))) {
             fprintf(stderr, "elfrun-linux: cannot load %s: %s\n", argv[1], strerror(-error));
             _exit(EXIT_WORKER_FAILURE);

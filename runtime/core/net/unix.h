@@ -82,7 +82,7 @@ typedef struct {
     uint8_t reserved[3];
     uint32_t open_flags; // the open file's status flags (O_ACCMODE, O_APPEND, O_NONBLOCK)
     uint32_t endpoint;   // ENDPOINT: the socket
-    uint32_t reserved2;
+    uint32_t mount;      // HANDLE: the mount whose file system opened it (kernel_files_mount_key), or 0
     union {
         int64_t hold;               // HANDLE: the broker's hold (core/instance/broker.h)
         KernelObjectId description; // instance-backed objects: their open description
@@ -187,7 +187,11 @@ typedef struct KernelUnix {
     KernelProcessTable *table; // who holds the lock (its `self`), and who is alive
     KernelWake *wake;
     const KernelBlockHooks *block; // optional host-owned syscall lock
+    // What epolls hear of an endpoint's change, after the area's lock is let go: each changed
+    // endpoint with its events (`epoll_changed`, the shared epolls that watch it), and once any
+    // change at all (`epoll_wake`, for what still waits on every change in the instance).
     KernelWakePoint *epoll_wake;
+    void (*epoll_changed)(void *context, uint32_t endpoint, uint32_t events);
     struct KernelObjects *objects;
     void (*reap_descriptions)(void *context, unsigned retired_rights);
     // Lets go of a broker hold whose right is dropped (a queue emptied unread, a dead process's
@@ -255,6 +259,13 @@ int kernel_unix_shutdown(KernelUnix *unix_view, uint32_t ref, int how);
 
 // The names: the socket's own, or its peer's (ENOTCONN without one).
 int kernel_unix_name(KernelUnix *unix_view, uint32_t ref, int peer, KernelUnixName *out);
+
+// The endpoint a reference names: its index in KernelUnixArea.endpoints and the generation of that
+// slot it is of (what KernelUnix.epoll_changed reports by the index alone).
+static inline uint32_t kernel_unix_ref_endpoint(uint32_t ref, uint32_t *generation) {
+    if (generation) *generation = ref >> 16;
+    return (ref & 0xffff) - 1;
+}
 
 // Readiness (GUEST_EVENT_*), as Linux's unix_poll and unix_dgram_poll.
 uint32_t kernel_unix_poll(KernelUnix *unix_view, uint32_t ref);
