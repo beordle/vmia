@@ -56,8 +56,8 @@ _Static_assert(sizeof(LinuxSigInfo) == 128, "Linux siginfo_t");
 
 // The siginfo_t of a queued signal, from the record the queues keep (signalfd's layout).
 void kernel_siginfo_encode(const LinuxSignalfdSiginfo *in, LinuxSigInfo *out);
-// The record of a siginfo_t the guest sends (rt_sigqueueinfo).
-void kernel_siginfo_decode(const LinuxSigInfo *in, LinuxSignalfdSiginfo *out);
+// Decodes siginfo_t. A trusted sender can identify child payloads on signals other than SIGCHLD.
+void kernel_siginfo_decode(const LinuxSigInfo *in, LinuxSignalfdSiginfo *out, int child_event);
 // The code to use for an I/O event when the chosen signal has its own positive codes.
 int32_t kernel_siginfo_poll_code(int signal, int32_t poll_code);
 

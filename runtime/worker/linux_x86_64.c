@@ -441,7 +441,7 @@ static LinuxProcessHost process_host = {
 };
 
 // linux_process_fork for guest process `pid`, which `task` forks.
-static pid_t fork_child(KernelTask *task, int32_t pid) {
+static pid_t fork_child(KernelTask *task, int32_t pid, uint64_t flags) {
     // The instance's holders of the files the child inherits count it first:
     // those of the process the task runs for, which is a vfork child's when one becomes a process;
     // and the holders of the objects its memory maps (core/instance/object.h).
@@ -453,7 +453,7 @@ static pid_t fork_child(KernelTask *task, int32_t pid) {
         errno = -prepared == LINUX_ENFILE ? ENFILE : ENOMEM;
         return -1;
     }
-    pid_t host = linux_process_fork(&process_host, files, task, pid);
+    pid_t host = linux_process_fork(&process_host, files, task, pid, flags);
     if (host < 0) {
         int error = errno;
         kernel_files_fork_prepare(files, pid, 1);
@@ -466,7 +466,7 @@ static pid_t fork_child(KernelTask *task, int32_t pid) {
 // The zygote's fork (host/linux/zygote.h): a worker for guest process `pid`, whose files the
 // requester prepared (kernel_exec_record_start).
 static pid_t zygote_fork(int32_t pid) {
-    return linux_process_fork(&process_host, NULL, &worker.main_thread.task, pid);
+    return linux_process_fork(&process_host, NULL, &worker.main_thread.task, pid, 0);
 }
 
 // Instance.open_handle (FUSE passthrough, a host file received in SCM_RIGHTS): a descriptor is a
@@ -671,7 +671,7 @@ static void end_killed_vfork(KernelTask *task, GuestContext *regs) {
     int signal = kernel_vfork_killed(task->process);
     kernel_lock_release(task);
     kernel_lock_acquire(task, KSYS_LOCK_ALL);
-    pid_t pid = fork_child(task, task->process->pid);
+    pid_t pid = fork_child(task, task->process->pid, 0);
     if (!pid) linux_signals_die(signal);
     task->regs = regs;
     int64_t result = finish_vfork(task, pid < 0 ? -errno : pid);
@@ -749,7 +749,7 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
     int error = linux_signals_watch_children(task->process);
     if (error) return error;
     if (request.flags & KERNEL_CLONE_VM) return start_vfork(task, &request);
-    pid_t pid = fork_child(task, (int32_t)args[5]);
+    pid_t pid = fork_child(task, (int32_t)args[5], request.flags);
     if (pid < 0) return -errno;
     if (pid) return pid;
     become_child_process(task, (int32_t)args[5]);
@@ -796,7 +796,7 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
             return finish_vfork(task, started);
         }
         int32_t child = task->process->pid;
-        pid_t pid = fork_child(task, child);
+        pid_t pid = fork_child(task, child, 0);
         if (pid < 0) error = -errno;
         else if (pid) {
             linux_program_release(&prepared);
@@ -936,7 +936,7 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
         result.exited = GUEST_EXIT_THREAD;
     if (result.exited && kernel_vfork_active(task->process)) {
         // A vfork child that exits becomes a process only to end with its status.
-        pid_t pid = fork_child(task, task->process->pid);
+        pid_t pid = fork_child(task, task->process->pid, 0);
         if (!pid) _exit((int)result.value);
         result = (GuestSyscallResult){.value = finish_vfork(task, pid < 0 ? -errno : pid)};
     }

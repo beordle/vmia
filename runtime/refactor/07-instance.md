@@ -268,8 +268,12 @@ listings. An inline child can therefore inspect a shared descriptor table and it
 working directory through the same procfs mount as its parent.
 
 **Ownership of host processes.** A host process belongs to the worker that started it.
-- Linux: the first worker is the host's child subreaper, so host parentage mirrors guest
-  parentage (orphans included). Each worker reaps its own host children on a thread of its own
+- `CLONE_PARENT` in core creates a process whose parent, wait owner and exit signal are those
+  of the creator. The child copies the creator's resources and credentials. On the Linux and
+  Windows workers, the host collector reports status by native identity and the instance's
+  process table delivers it to the guest parent.
+- Linux: the instance broker is the host's child subreaper and collects orphaned workers.
+  Each worker reaps its own host children on a thread of its own
   (`reap_host_children`) and tells the table (`kernel_ptable_host_exited`, `kernel_ptable_stopped`);
   a guest process ends in the table only once its host process is gone, with the host's wait
   status, so its files and locks are released when its parent's wait returns. Senders' pids in
@@ -281,7 +285,15 @@ working directory through the same procfs mount as its parent.
   host query that undercounts cannot replace the earlier sample.
 - macOS: native fork normally uses the host PID as the guest PID. A vfork exec handoff
   keeps the allocated guest PID. The supervisor registers the host identity of an
-  authenticated worker's direct child, and the worker uses it for waits and SIGCHLD.
+  authenticated worker's direct child. Ordinary waits and SIGCHLD use the native child.
+  For `CLONE_PARENT` and custom exit signals, the supervisor retains XNU's
+  `NOTE_EXITSTATUS` against the registered process allocation until the guest parent
+  imports it. The native creator reaps its own host child. Core applies the guest wait
+  filters and delivers the corresponding signal to the guest parent.
+  While the native creator lives, its wait collector also forwards confirmed stop and
+  continue events. Core publishes the corresponding SIGCHLD in the guest parent's
+  shared mailbox. After the native creator exits, XNU denies waitid to other observers
+  and its process signal event lacks the corresponding wait status.
   `waitid` takes resource usage from native `wait4` on reaping. For `WNOWAIT` and live
   events the supervisor samples CPU counters from the same direct host child.
 

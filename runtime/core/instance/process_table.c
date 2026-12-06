@@ -406,7 +406,7 @@ static void notice_parent(KernelProcessTable *table, Notices *notices, int32_t p
     const KernelPidRecord *parent = find_process(records, parent_id);
     uint32_t uid = kernel_userns_from_canonical(&records->user_namespaces, parent->cred.user_namespace,
                                                 KERNEL_UID_MAP, child->cred.uid);
-    notice->child_host = child->host;
+    notice->core_wait = kernel_pid_wait_in_core(child);
     notice->signal = child->exit_signal;
     // Stops and continues are always reported with SIGCHLD, whatever the exit signal.
     int job_change = code == CLD_STOPPED || code == CLD_CONTINUED;
@@ -419,14 +419,18 @@ static void notice_parent(KernelProcessTable *table, Notices *notices, int32_t p
     }
     notice->info = (LinuxSignalfdSiginfo){
         .ssi_signo = (uint32_t)notice->signal, .ssi_code = code,
+        .child_event = notice->signal && notice->signal != LINUX_SIGCHLD,
         .ssi_pid = (uint32_t)pidns_visible(records, pidns_for(records, parent_id), child->id),
         .ssi_uid = uid == UINT32_MAX ? KERNEL_OVERFLOW_ID : uid, .ssi_status = value,
         .ssi_utime = child->user_ns / 10000000, .ssi_stime = child->system_ns / 10000000, // clock ticks
     };
-    if (notice->signal == LINUX_SIGCHLD && table->host && table->host->child_signal_mailbox) {
+    int mailbox = table->host ? table->host->child_signal_mailbox : 0;
+    if (notice->signal == LINUX_SIGCHLD &&
+        (mailbox == KERNEL_CHILD_MAILBOX_ALL || (mailbox == KERNEL_CHILD_MAILBOX_CORE_WAIT && child->core_wait))) {
         LinuxSignalfdSiginfo *pending = &records->child_signals[parent - records->records];
         if (!pending->ssi_signo) *pending = notice->info; // standard signals coalesce
         notice->child_receiver = parent->child_receiver;
+        notice->mailbox = 1;
         return;
     }
     if (child->state == KERNEL_PID_ZOMBIE && notice->signal && notices->pending_count < PENDING) {
@@ -483,68 +487,93 @@ static int status_code(int32_t status, int *value) {
 
 // ---- Processes and threads ----------------------------------------------------------------------
 
-int32_t kernel_ptable_add_process(KernelProcessTable *table, int32_t pid, int32_t parent_tid, int exit_signal,
-                                  int64_t host, int64_t host_thread, const char *comm) {
+static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creator_tid, int exit_signal,
+                           int64_t host, int64_t host_thread, const char *comm, unsigned options) {
     KernelPidTable *records = table->records;
     int32_t result;
     lock(table);
-    KernelPidRecord *creator = parent_tid ? find(records, parent_tid) : NULL;
-    KernelPidRecord *parent = creator ? live_process(records, creator->tgid) : NULL;
-    if (parent_tid && !parent) result = -LINUX_ESRCH;
+    KernelPidRecord *thread = creator_tid ? find(records, creator_tid) : NULL;
+    KernelPidRecord *creator = thread ? live_process(records, thread->tgid) : NULL;
+    KernelPidNamespace *ns = creator ? pidns_find(records, creator->pid_namespace) : NULL;
+    int inherit_parent = options & KERNEL_CHILD_INHERIT_PARENT;
+    KernelPidRecord *parent = creator && inherit_parent ? live_process(records, creator->parent) : creator;
+    if (creator_tid && !creator) result = -LINUX_ESRCH;
+    else if (inherit_parent && (!parent || creator->id == 1 || (ns && ns->init == creator->id)))
+        result = -LINUX_EINVAL;
     else if (pid < 0) result = -LINUX_EINVAL;
     else if (pid && find(records, pid)) result = -LINUX_EEXIST;
     else {
         result = pid ? pid : allocate(records);
         // PID 1 is reserved for the instance's first process. Some hosts
         // register that process with its native PID.
-        if (!pid && parent && result == 1) result = allocate(records);
+        if (!pid && creator && result == 1) result = allocate(records);
     }
     KernelPidRecord *record = result > 0 ? free_slot(records, result) : NULL;
     if (result > 0 && !record) result = -LINUX_EAGAIN;
     uint16_t ids[KERNEL_PID_NS_DEPTH] = {0};
     if (record) {
-        int error = pidns_assign(records, parent, ids);
+        int error = pidns_assign(records, creator, ids);
         if (error) result = error, record = NULL;
     }
-    if (record && parent && parent->cred.user_namespace) {
-        int error = kernel_userns_retain(&records->user_namespaces, parent->cred.user_namespace);
+    if (record && creator && creator->cred.user_namespace) {
+        int error = kernel_userns_retain(&records->user_namespaces, creator->cred.user_namespace);
         if (error) result = error, record = NULL;
     }
     if (record) {
         uint64_t identity = ++records->last_identity;
+        int32_t parent_tid = parent && creator_tid != parent->id ? creator_tid : 0;
+        if (inherit_parent) {
+            parent_tid = creator->parent_tid;
+            exit_signal = creator->exit_signal;
+        }
         *record = (KernelPidRecord){
             .id = result, .tgid = result, .parent = parent ? parent->id : 0, .pgid = result, .sid = result,
-            .parent_tid = parent && parent_tid != parent->id ? parent_tid : 0,
+            .parent_tid = parent_tid,
             .state = KERNEL_PID_RUNNING, .kind = KERNEL_PID_PROCESS, .exit_signal = (uint8_t)exit_signal,
+            .core_wait = !!(options & KERNEL_CHILD_CORE_WAIT),
             .host = host, .host_thread = host_thread, .start_ns = (uint64_t)kernel_clock_monotonic_ns(),
             .identity = identity, .group_identity = identity,
             .core_limit = KERNEL_PID_CORE_LIMIT_DEFAULT, .dumpable = KERNEL_PID_DUMPABLE_DEFAULT,
         };
-        if (parent) {
-            record->pgid = parent->pgid;
-            record->group_identity = parent->group_identity;
-            record->sid = parent->sid;
-            record->terminal = parent->terminal;
-            record->cred = parent->cred;
-            record->pid_namespace = parent->pid_namespace;
-            record->caught_signals = parent->caught_signals;
-            record->sigchld_policy = parent->sigchld_policy;
-            record->flags |= parent->flags & KERNEL_PID_NOCLDWAIT;
-            KernelPidNamespace *ns = pidns_find(records, record->pid_namespace);
+        if (creator) {
+            record->pgid = creator->pgid;
+            record->group_identity = creator->group_identity;
+            record->sid = creator->sid;
+            record->terminal = creator->terminal;
+            record->cred = creator->cred;
+            record->pid_namespace = creator->pid_namespace;
+            if (options & KERNEL_CHILD_CLEAR_SIGHAND) {
+                record->sigchld_policy = creator->sigchld_policy & KERNEL_SIGCHLD_IGNORE;
+                if (record->sigchld_policy) record->flags |= KERNEL_PID_NOCLDWAIT;
+            } else {
+                record->caught_signals = creator->caught_signals;
+                record->sigchld_policy = creator->sigchld_policy;
+                record->flags |= creator->flags & KERNEL_PID_NOCLDWAIT;
+            }
             if (ns) ++ns->references;
             memcpy(record->ns_pid, ids, sizeof(ids));
-            memcpy(record->ns_pgid, parent->ns_pgid, sizeof(record->ns_pgid));
-            memcpy(record->ns_sid, parent->ns_sid, sizeof(record->ns_sid));
-            record->core_limit[0] = parent->core_limit[0];
-            record->core_limit[1] = parent->core_limit[1];
-            record->dumpable = parent->dumpable;
-            memcpy(record->comm, parent->comm, sizeof(record->comm));
-            *program_of(records, record) = *program_of(records, parent);
+            memcpy(record->ns_pgid, creator->ns_pgid, sizeof(record->ns_pgid));
+            memcpy(record->ns_sid, creator->ns_sid, sizeof(record->ns_sid));
+            record->core_limit[0] = creator->core_limit[0];
+            record->core_limit[1] = creator->core_limit[1];
+            record->dumpable = creator->dumpable;
+            memcpy(record->comm, creator->comm, sizeof(record->comm));
+            *program_of(records, record) = *program_of(records, creator);
         }
         if (comm) copy_comm(record->comm, comm);
     }
     unlock(table);
     return result;
+}
+
+int32_t kernel_ptable_add_process(KernelProcessTable *table, int32_t pid, int32_t parent_tid, int exit_signal,
+                                  int64_t host, int64_t host_thread, const char *comm) {
+    return add_process(table, pid, parent_tid, exit_signal, host, host_thread, comm, 0);
+}
+
+int32_t kernel_ptable_add_child(KernelProcessTable *table, int32_t pid, int32_t creator_tid, int exit_signal,
+                                int64_t host, unsigned options) {
+    return add_process(table, pid, creator_tid, exit_signal, host, 0, NULL, options);
 }
 
 int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int64_t host_thread) {
@@ -579,17 +608,17 @@ int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int64_
     return tid;
 }
 
-int kernel_ptable_new_pid_namespace(KernelProcessTable *table, int32_t child) {
+int kernel_ptable_new_pid_namespace(KernelProcessTable *table, int32_t child, int32_t creator_pid) {
     KernelPidTable *records = table->records;
     lock(table);
     KernelPidRecord *process = live_process(records, child);
-    KernelPidRecord *creator = process ? live_process(records, process->parent) : NULL;
+    KernelPidRecord *creator = live_process(records, creator_pid);
     KernelPidNamespace *parent = creator ? pidns_find(records, creator->pid_namespace) : NULL;
     KernelPidNamespace *slot = NULL;
     for (unsigned i = 0; i < KERNEL_PID_NAMESPACES && !slot; ++i)
         if (!records->pid_namespaces[i].id) slot = &records->pid_namespaces[i];
     int error;
-    if (!creator || process->pid_namespace != creator->pid_namespace) error = -LINUX_EINVAL;
+    if (!process || !creator || process->pid_namespace != creator->pid_namespace) error = -LINUX_EINVAL;
     else if (!kernel_cred_effective_cap(&process->cred, KERNEL_CAP_SYS_ADMIN)) error = -LINUX_EPERM;
     else if (!slot || records->last_pid_namespace == UINT32_MAX || (parent && parent->depth == KERNEL_PID_NS_DEPTH))
         error = -LINUX_ENOSPC;
@@ -1285,10 +1314,12 @@ int kernel_ptable_stop_signal(KernelProcessTable *table, int32_t pid) {
     return signal;
 }
 
-void kernel_ptable_stopped(KernelProcessTable *table, int32_t pid, int signal) {
+static void changed_job_state(KernelProcessTable *table, int32_t pid, uint64_t identity, int signal) {
     Notices notices = {.count = 0};
     lock(table);
     KernelPidRecord *process = live_process(table->records, pid);
+    if (process && identity && (process->identity != identity || !process->core_wait ||
+                                 (process->flags & KERNEL_PID_HOST_GONE))) process = NULL;
     if (process && signal) {
         process->state = KERNEL_PID_STOPPED;
         process->status = (signal << 8) | 0x7f;
@@ -1302,6 +1333,14 @@ void kernel_ptable_stopped(KernelProcessTable *table, int32_t pid, int signal) {
     }
     unlock(table);
     deliver(table, &notices);
+}
+
+void kernel_ptable_stopped(KernelProcessTable *table, int32_t pid, int signal) {
+    changed_job_state(table, pid, 0, signal);
+}
+
+void kernel_ptable_observe_child_job(KernelProcessTable *table, int32_t pid, uint64_t identity, int signal) {
+    if (identity) changed_job_state(table, pid, identity, signal);
 }
 
 void kernel_ptable_sigchld(KernelProcessTable *table, int32_t pid, unsigned policy) {
@@ -1785,7 +1824,7 @@ static void report(const KernelPidRecord *child, int32_t status, KernelWaitResul
 // One look; also hands out the caller's event counter and its value before the look, and whether
 // a zombie it selects is not ready only because its notice is still going out (`*in_flight`).
 static int32_t look(KernelProcessTable *table, int32_t caller_id, KernelWaitSelector selector, int options,
-                    int hostless, KernelWaitResult *out, _Atomic uint32_t **events, uint32_t *seen, int *in_flight) {
+                    int core_only, KernelWaitResult *out, _Atomic uint32_t **events, uint32_t *seen, int *in_flight) {
     KernelPidTable *records = table->records;
     int32_t result = -LINUX_ECHILD;
     if (in_flight) *in_flight = 0;
@@ -1804,7 +1843,7 @@ static int32_t look(KernelProcessTable *table, int32_t caller_id, KernelWaitSele
     }
     int keep = options & KERNEL_WNOWAIT;
     FOR_EACH_PROCESS(records, child) {
-        if (!caller || child->parent != caller->id || (hostless && child->host) ||
+        if (!caller || child->parent != caller->id || (core_only && !kernel_pid_wait_in_core(child)) ||
             !selected(caller, child, selector, options)) continue;
         if ((options & KERNEL_WNOTHREAD) && wait_parent_tid(child) != caller_id) continue;
         int32_t visible = pidns_visible(records, ns, child->id);
@@ -1846,8 +1885,8 @@ int32_t kernel_ptable_wait_once(KernelProcessTable *table, int32_t caller, int32
     return look(table, caller, kernel_wait4_selector(pid), options, 0, out, NULL, events, NULL);
 }
 
-int32_t kernel_ptable_wait_hostless(KernelProcessTable *table, int32_t caller, KernelWaitSelector selector,
-                                    int options, KernelWaitResult *out) {
+int32_t kernel_ptable_wait_core(KernelProcessTable *table, int32_t caller, KernelWaitSelector selector,
+                                int options, KernelWaitResult *out) {
     return look(table, caller, selector, options, 1, out, NULL, NULL, NULL);
 }
 
