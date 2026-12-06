@@ -10,8 +10,12 @@ struct ShadowWatchPage {
     uint8_t protected_;  // read-only on the host; else released (a fault on it is retried)
     uint8_t shared;      // a page of a shared mapping
     uint8_t alias;       // a writable view of shared code (object, offset): writes drop that code
-    uint8_t unverified;  // released with its code kept (ShadowWatchOps.verify): checked when watched again
+    uint8_t trusted;     // writable for good, its code dropped by the guest's word (watch.h, "Trust")
+    uint8_t distrusted;  // was trusted, and its code changed without a word: never again
     uint32_t burst;      // faults in a row (watch.h)
+    uint32_t confirmations; // times every write the page took was then named by the guest
+    uint64_t *pending;   // its lines written (and seen) since, not named yet: a bit per SHADOW_WATCH_LINE
+    int64_t audited_ns;  // trusted: when its code was last checked
     int64_t last_fault_ns;
     int64_t hold_until_ns; // writes take the release until then
     KernelObjectId object;
@@ -55,6 +59,11 @@ static void update_busy(ShadowWatch *w) {
     __atomic_store_n(&w->busy, busy, __ATOMIC_RELEASE);
 }
 
+static void free_page(ShadowWatchPage *p) {
+    free(p->pending);
+    free(p);
+}
+
 static int protect(ShadowWatch *w, ShadowWatchPage *p, int writable) {
     ++w->stats.protections;
     return w->ops->protect(w->engine, p->page, (size_t)w->page_size, writable, p->shared);
@@ -93,23 +102,17 @@ static ShadowWatchPage *watch(ShadowWatch *w, uint64_t page, int shared, int *ad
         *added = 1;
     }
     p->shared |= (uint8_t)shared;
-    if (!p->protected_ && !w->host_writers) {
+    if (!p->protected_ && !p->trusted && !w->host_writers) {
         if (protect(w, p, 0)) {
             if (*added) {
                 *slot = p->next;
-                free(p);
+                free_page(p);
                 --w->page_count;
             }
             return NULL;
         }
         p->protected_ = 1;
         *added = 1;
-        if (p->unverified) {
-            // Code was kept while the page was writable: what changed without the guest saying so
-            // goes now, before anything more is read from the page.
-            p->unverified = 0;
-            w->ops->verify(w->engine, page, w->page_size);
-        }
     }
     return p;
 }
@@ -143,7 +146,97 @@ int shadow_watch_release(ShadowWatch *w, uint64_t page) {
 
 int shadow_watch_page_state(const ShadowWatch *w, uint64_t page) {
     const ShadowWatchPage *p = find_page(w, page);
-    return !p ? 0 : p->protected_ ? 1 : 2;
+    return !p ? 0 : p->trusted ? 3 : p->protected_ ? 1 : 2;
+}
+
+// ---- Trust -------------------------------------------------------------------------------------
+
+static size_t line_words(const ShadowWatch *w) {
+    return (size_t)((w->page_size / SHADOW_WATCH_LINE + 63) / 64);
+}
+
+// Sets (`set`) or clears the pending bits of the lines of [start, end), within p's page; clearing,
+// whether any was set.
+static int mark_lines(ShadowWatch *w, ShadowWatchPage *p, uint64_t start, uint64_t end, int set) {
+    if (!p->pending) {
+        if (!set) return 0;
+        p->pending = calloc(line_words(w), sizeof(*p->pending));
+        if (!p->pending) return 0; // not counted: the page is only trusted later, or never
+    }
+    int any = 0;
+    for (uint64_t line = (start - p->page) / SHADOW_WATCH_LINE; line <= (end - 1 - p->page) / SHADOW_WATCH_LINE;
+         ++line) {
+        uint64_t bit = UINT64_C(1) << (line % 64);
+        any |= (p->pending[line / 64] & bit) != 0;
+        if (set) p->pending[line / 64] |= bit;
+        else p->pending[line / 64] &= ~bit;
+    }
+    return any;
+}
+
+static int lines_pending(const ShadowWatch *w, const ShadowWatchPage *p) {
+    for (size_t i = 0; p->pending && i < line_words(w); ++i)
+        if (p->pending[i]) return 1;
+    return 0;
+}
+
+// Whether the page's writes count toward trust at all.
+static int may_trust(const ShadowWatch *w, const ShadowWatchPage *p) {
+    return w->ops->verify && !p->shared && !p->alias && !p->distrusted;
+}
+
+static void trust(ShadowWatch *w, ShadowWatchPage *p) {
+    if (p->protected_ && !w->host_writers && protect(w, p, 1)) return;
+    p->protected_ = 0;
+    p->trusted = 1;
+    p->audited_ns = w->ops->now_ns();
+    free(p->pending);
+    p->pending = NULL;
+    ++w->stats.trusts;
+}
+
+// A trusted page's code changed without a word: it goes, and the page is watched again (released:
+// the next translation from it protects it) and never trusted again.
+static void distrust(ShadowWatch *w, ShadowWatchPage *p) {
+    w->ops->drop_code(w->engine, p->page, w->page_size);
+    p->trusted = 0;
+    p->distrusted = 1;
+    ++w->stats.distrusts;
+}
+
+// The guest named [start, end) of p's page, whose code is gone already.
+static void synced_page(ShadowWatch *w, ShadowWatchPage *p, uint64_t start, uint64_t end) {
+    if (p->trusted) {
+        int64_t now = w->ops->now_ns();
+        if (now - p->audited_ns < SHADOW_WATCH_AUDIT_NS) return;
+        p->audited_ns = now;
+        if (w->ops->verify(w->engine, p->page, w->page_size)) distrust(w, p);
+        return;
+    }
+    if (!may_trust(w, p) || !mark_lines(w, p, start, end, 0) || lines_pending(w, p)) return;
+    if (++p->confirmations >= SHADOW_WATCH_TRUST) trust(w, p);
+}
+
+void shadow_watch_synced(ShadowWatch *w, uint64_t start, uint64_t size) {
+    if (!size || !w->ops->verify) return;
+    uint64_t end = start + size < start ? UINT64_MAX : start + size;
+    ++w->stats.syncs;
+    w->ops->drop_code(w->engine, start, end - start);
+    if (!w->page_count) return;
+    uint64_t first = page_of(w, start), last = page_of(w, end - 1);
+    if ((last - first) / w->page_size < SHADOW_WATCH_BUCKETS) {
+        for (uint64_t page = first;; page += w->page_size) {
+            ShadowWatchPage *p = find_page(w, page);
+            if (p) synced_page(w, p, page > start ? page : start, end - page > w->page_size ? page + w->page_size : end);
+            if (page == last) break;
+        }
+        return;
+    }
+    for (size_t b = 0; b < SHADOW_WATCH_BUCKETS; ++b)
+        for (ShadowWatchPage *p = w->pages[b]; p; p = p->next)
+            if (p->page >= first && p->page <= last)
+                synced_page(w, p, p->page > start ? p->page : start,
+                            end - p->page > w->page_size ? p->page + w->page_size : end);
 }
 
 
@@ -351,6 +444,7 @@ static ShadowWatchResult fault(ShadowWatch *w, uint64_t address, const ArchStore
         !w->ops->write_through(w->engine, store->address, store->bytes, store->size)) {
         ++w->stats.replays;
         drop_written(w, p, store->address, store->size, 0);
+        if (may_trust(w, p)) mark_lines(w, p, store->address, store->address + store->size, 1);
         return SHADOW_WATCH_REPLAYED;
     }
     // The code goes before the page is writable: a thread that wrote it then, and told another,
@@ -359,8 +453,7 @@ static ShadowWatchResult fault(ShadowWatch *w, uint64_t address, const ArchStore
         // The object page's code goes with its records: its next translation watches the views again.
         drop_object_page(w, p->object, p->object_offset, 0, w->page_size, 1);
     }
-    if (w->ops->verify && !p->alias) p->unverified = 1; // the guest's signal drops what it changes
-    else w->ops->drop_code(w->engine, page, w->page_size);
+    w->ops->drop_code(w->engine, page, w->page_size);
     if (protect(w, p, 1)) return SHADOW_WATCH_GUEST; // the page cannot be written: the guest's fault, not a retry forever
     p->protected_ = 0;
     ++w->stats.releases;
@@ -373,7 +466,7 @@ static void remove_page(ShadowWatch *w, ShadowWatchPage **slot, int restore) {
     ShadowWatchPage *p = *slot;
     if (restore && p->protected_) protect(w, p, 1);
     *slot = p->next;
-    free(p);
+    free_page(p);
     --w->page_count;
 }
 
@@ -444,7 +537,7 @@ void shadow_watch_reset(ShadowWatch *w) {
         while (w->pages[b]) {
             ShadowWatchPage *p = w->pages[b];
             w->pages[b] = p->next;
-            free(p);
+            free_page(p);
         }
         while (w->shared[b]) {
             ShadowSharedPage *s = w->shared[b];
@@ -474,6 +567,8 @@ void shadow_watch_release_all(ShadowWatch *w) {
     if (w->shared_count) drop_objects(w, (KernelObjectId){0, 0});
     for (size_t b = 0; b < SHADOW_WATCH_BUCKETS; ++b)
         for (ShadowWatchPage *p = w->pages[b]; p; p = p->next) {
+            // A trusted page is writable already: its code goes all the same.
+            if (p->trusted) w->ops->drop_code(w->engine, p->page, w->page_size);
             if (!p->protected_) continue;
             w->ops->drop_code(w->engine, p->page, w->page_size);
             if (!protect(w, p, 1)) p->protected_ = 0;

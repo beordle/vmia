@@ -786,6 +786,75 @@ static void emit_site_stubs(EmitCtx *c) {
     }
 }
 
+// ---- Cache maintenance ----------------------------------------------------------------------------
+//
+// The guest is shown a CTR_EL0 with DIC and IDC clear (FN_CTR_EL0), so code it writes is only
+// guaranteed to run once it has cleaned the lines to the point of unification (DC CVAU),
+// invalidated them in the instruction cache (IC IVAU) and completed both with a DSB. DC CVAU is a
+// NOP here (the host's caches are the host's). An IC IVAU only widens, in line and without a flag,
+// the range of code the thread has named (FN_SYNC_FLO, FN_SYNC_HI); a DSB or ISB with something
+// named goes to the engine (FN_TRAP_SYNC), which drops that code and counts it toward trusting its
+// pages (engine/shadow/watch.h, "Trust"), once for a whole loop of IC IVAU. So does the thread's
+// next way out of translated code.
+//
+//      (x26 = Xt)
+//      stp  x16, x17, [x28, #FN_SCRATCH0]
+//      str  x15, [x28, #FN_SCRATCH2]
+//      and  x26, x26, #~(FN_ICACHE_LINE - 1)
+//      ldr  x17, [x28, #FN_SYNC_HI]        // hi = max(hi, line + FN_ICACHE_LINE)
+//      add  x15, x26, #FN_ICACHE_LINE
+//      (max x17, x15)
+//      str  x17, [x28, #FN_SYNC_HI]
+//      ldr  x17, [x28, #FN_SYNC_FLO]       // flo = max(flo, FN_SYNC_EMPTY - line)
+//      orr  x15, xzr, #FN_SYNC_EMPTY
+//      sub  x15, x15, x26
+//      (max x17, x15)
+//      str  x17, [x28, #FN_SYNC_FLO]
+//      ldp  x16, x17, [x28, #FN_SCRATCH0]
+//      ldr  x15, [x28, #FN_SCRATCH2]
+//
+// The maximum of two values below 2^63 (guest addresses, and FN_SYNC_EMPTY minus one) without
+// flags: m = (x17 - x15) >> 63, arithmetic, is all ones when x17 < x15; x17 ^= (x17 ^ x15) & m.
+
+_Static_assert(FN_ICACHE_LINE == 64, "the AND below clears the low 6 bits");
+
+static void emit_max_x17_x15(EmitCtx *c) {
+    emit(c, 0xcb0f0230u); // sub x16, x17, x15
+    emit(c, 0x937ffe10u); // asr x16, x16, #63
+    emit(c, 0xca1101efu); // eor x15, x15, x17
+    emit(c, 0x8a1001efu); // and x15, x15, x16
+    emit(c, 0xca0f0231u); // eor x17, x17, x15
+}
+
+static void emit_ic_ivau(EmitCtx *c, unsigned rt) {
+    int slot = vreg_slot(rt);
+    if (slot >= 0) emit(c, ldr_x28(26, (unsigned)slot * 8));
+    else if (rt == 31) emit(c, mov_reg64(26, 31));
+    else emit(c, mov_reg64(26, rt));
+    emit(c, 0xa9000000u | (FN_SCRATCH0 / 8) << 15 | 17u << 10 | 28u << 5 | 16u); // stp x16, x17, [x28, #S0]
+    emit(c, str_x28(15, FN_SCRATCH2));
+    emit(c, 0x92000000u | logical_imm64(6, 58) | 26u << 5 | 26u); // and x26, x26, #~63
+    emit(c, ldr_x28(17, FN_SYNC_HI));
+    emit(c, 0x91000000u | (uint32_t)FN_ICACHE_LINE << 10 | 26u << 5 | 15u); // add x15, x26, #line
+    emit_max_x17_x15(c);
+    emit(c, str_x28(17, FN_SYNC_HI));
+    emit(c, ldr_x28(17, FN_SYNC_FLO));
+    emit(c, 0xb2000000u | logical_imm64(0, 63) | 31u << 5 | 15u); // orr x15, xzr, #FN_SYNC_EMPTY
+    emit(c, 0xcb1a01efu); // sub x15, x15, x26
+    emit_max_x17_x15(c);
+    emit(c, str_x28(17, FN_SYNC_FLO));
+    emit(c, 0xa9400000u | (FN_SCRATCH0 / 8) << 15 | 17u << 10 | 28u << 5 | 16u); // ldp x16, x17, [x28, #S0]
+    emit(c, ldr_x28(15, FN_SCRATCH2));
+}
+
+// A DSB or ISB: to the engine first when the thread has named code.
+static void emit_barrier(EmitCtx *c, uint32_t insn, uint64_t pc) {
+    emit(c, ldr_x28(26, FN_SYNC_HI));
+    emit(c, 0xb4000000u | 2u << 5 | 26u); // cbz x26, the barrier
+    emit_trap_insn(c, pc, FN_TRAP_SYNC);
+    emit(c, insn);
+}
+
 // ---- LSE atomics as LL/SC loops (insn_isa.h, AARCH64_ISA_OP_LSE) ----------------------------------
 //
 // The loop holds its values in registers the instruction does not name, each kept meanwhile in its
@@ -1107,6 +1176,11 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
         }
         if ((insn & 0xffc00000u) == 0xd5000000u) {
             uint32_t sysop = insn & ~31u;
+            // DSB (SSBB and PSSBB among them) and ISB (Cache maintenance).
+            if ((insn & 0xfffff0ffu) == 0xd503309fu || (insn & 0xfffff0ffu) == 0xd50330dfu) {
+                emit_barrier(c, insn, pc);
+                return;
+            }
             if (sysop == 0xd53bd040u) {
                 if (rd == 31) return;
                 int slot = vreg_slot(rd);
@@ -1136,10 +1210,10 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
                 if (rd == 31) return;
                 int slot = vreg_slot(rd);
                 if (slot >= 0) {
-                    emit_mov_imm64(c, 26, 0x8004c004u);
+                    emit_mov_imm64(c, 26, FN_CTR_EL0);
                     emit(c, str_x28(26, (unsigned)slot * 8));
                 } else {
-                    emit_mov_imm64(c, rd, 0x8004c004u);
+                    emit_mov_imm64(c, rd, FN_CTR_EL0);
                 }
                 return;
             }
@@ -1158,7 +1232,12 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
                 }
                 return;
             }
-            if (sysop == 0xd50b7520u || sysop == 0xd50b7b20u || sysop == 0xd50b7e20u ||
+            if (sysop == 0xd50b7520u) { // IC IVAU (Cache maintenance)
+                emit_ic_ivau(c, rd);
+                return;
+            }
+            // DC CVAU, CIVAC, CVAC, CVAP, CVADP: the host's caches are the host's.
+            if (sysop == 0xd50b7b20u || sysop == 0xd50b7e20u ||
                 sysop == 0xd50b7a20u || sysop == 0xd50b7c20u || sysop == 0xd50b7d20u) {
                 emit(c, FN_NOP);
                 return;

@@ -37,7 +37,8 @@
 // The engine translates guest pages into banks of code memory, looks them up for translated code
 // (aarch64_shadow_table, a thread's table_base), and keeps them current: a page the guest can write
 // is read-only on the host while its translation lives (a write watch), and a write to it drops
-// the translation; a direct branch patched to another page's translation is put back when that
+// the translation, or, once the guest has shown it names the code it changes (IC IVAU), the page
+// is trusted and the guest's word drops it (engine/shadow/watch.h, "Trust"); a direct branch patched to another page's translation is put back when that
 // page goes. It implements the entries translated code calls (arch/aarch64/shadow_emit.h) but
 // aarch64_shadow_handle_syscall, which is the worker's. Every function but those entries, which
 // take it themselves, runs with the host's lock held (AArch64ShadowHost.lock).

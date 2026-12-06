@@ -105,6 +105,19 @@
 // the thread's own, which the engine adds up as the thread leaves translated code.
 #define FN_COUNTS (FN_RET_STACK + 16 * FN_RET_SLOTS)
 #define FN_COUNT_SLOTS 8
+// The code the thread named with IC IVAU since it last told the engine (shadow_emit.c, "Cache
+// maintenance"): FN_SYNC_HI is the end of the lines named (0: none), FN_SYNC_FLO FN_SYNC_EMPTY
+// minus their start, so that both grow with a flag-free maximum and a zeroed state is empty.
+#define FN_SYNC_FLO (FN_COUNTS + 8 * FN_COUNT_SLOTS)
+#define FN_SYNC_HI (FN_SYNC_FLO + 8)
+#define FN_SYNC_EMPTY 0x7fffffffffffffff
+// The CTR_EL0 the guest reads: IminLine and DminLine 4 (lines of 16 words, FN_ICACHE_LINE bytes),
+// L1Ip PIPT, and DIC and IDC clear, so that a guest must clean the data cache to the point of
+// unification (DC CVAU) and invalidate the instruction cache (IC IVAU) for the code it writes,
+// and complete both with a DSB, before it runs it: the IC IVAU is what tells the engine which code
+// changed (engine/shadow/watch.h, "Trust").
+#define FN_CTR_EL0 0x8004c004u
+#define FN_ICACHE_LINE (4 << (FN_CTR_EL0 & 15))
 
 // Offsets inside AArch64ShadowPage. The compact offset map is the page's first member, so that the
 // inline lookup reads it at the page's own address (FN_PAGE_COMPACT_OFFSETS points at it then).
@@ -143,5 +156,6 @@
 #define FN_TRAP_BRK 2
 #define FN_TRAP_UNSUPPORTED 3 // an instruction the translator cannot carry
 #define FN_TRAP_ILLEGAL 4     // one the guest's CPU model lacks (insn_isa.h): SIGILL, ILL_ILLOPN
+#define FN_TRAP_SYNC 5        // a DSB or ISB with code named (FN_SYNC_HI): the engine drops it
 
 #endif
