@@ -46,6 +46,18 @@ int64_t host_clock_monotonic_ns(void) {
 
 int64_t host_clock_coarse_ns(void) { return (int64_t)GetTickCount64() * 1000000; }
 
+int64_t host_thread_cpu_ns(void) {
+    FILETIME created, exited, kernel, user;
+    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) return 0;
+    uint64_t total = (((uint64_t)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime) +
+                     (((uint64_t)user.dwHighDateTime << 32) | user.dwLowDateTime);
+    return (int64_t)(total * 100); // 100-nanosecond units
+}
+
+// Windows counts page faults per process, not per thread: perf's fault counters see the guest's
+// own only.
+void host_thread_faults(uint64_t *minor, uint64_t *major) { (void)minor, (void)major; }
+
 int64_t host_clock_realtime_ns(void) {
     FILETIME ft;
     GetSystemTimePreciseAsFileTime(&ft);

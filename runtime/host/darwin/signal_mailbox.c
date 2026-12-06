@@ -28,8 +28,10 @@ typedef struct {
 static struct {
     _Atomic uint32_t next_tid, generation, tracees;
     uint64_t next_message, next_identity;
+    KernelPerfGate perf_gate; // read at each system call: on the page the header is on
     DarwinMailboxMember members[DARWIN_MAILBOX_MEMBERS];
     Message messages[MESSAGES];
+    DarwinPerfArea perf; // untouched until the first perf_event_open
 } *mailbox;
 static int lock_fd = -1;
 static _Atomic unsigned alarm_pending;
@@ -179,6 +181,11 @@ static DarwinMailboxMember *free_member(void) {
         }
     }
     return NULL;
+}
+
+void darwin_signal_mailbox_perf(KernelPerfGate **gate, DarwinPerfArea **area) {
+    *gate = &mailbox->perf_gate;
+    *area = &mailbox->perf;
 }
 
 int darwin_signal_mailbox_add(KernelTask *task, int32_t session, int32_t group) {

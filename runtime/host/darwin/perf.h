@@ -1,24 +1,25 @@
 #ifndef VMIA_DARWIN_PERF_H
 #define VMIA_DARWIN_PERF_H
 
-#include "core/guest.h"
+#include "core/perf/perf.h"
 #include "core/task/task.h"
-#include <stddef.h>
 
-enum { DARWIN_PERF_EVENTS = 32 };
-
+// The perf events of the macOS x86-64 worker (core/perf/perf.h), whose processes have no
+// instance: what core/ needs of the host, and no more. The records and the doorbells are in the
+// signal mailbox's memory, which every worker of the family maps (host/darwin/signal_mailbox.h);
+// a ring is named POSIX shared memory, which any worker opens by its name; wake-ups go through
+// __ulock (host/darwin/host_wake.h); permission to count another worker's thread looks at the
+// facts the mailbox keeps of it.
 typedef struct {
-    uint64_t inherited[DARWIN_PERF_EVENTS];
-} DarwinPerfTask;
+    KernelPerfShared records;
+    KernelWakeArea wake;
+} DarwinPerfArea;
 
-int darwin_perf_init(void);
-void darwin_perf_after_fork(void);
-void darwin_perf_inherit(DarwinPerfTask *child, const DarwinPerfTask *parent, int32_t tid);
-int64_t darwin_perf_open(KernelTask *task, GuestFdTable *files, const uint64_t args[6]);
-int darwin_perf_mmap(const GuestFdResource *resource, uint64_t args[6], int *fd);
-void darwin_perf_syscall(const DarwinPerfTask *perf, const KernelTask *task, const GuestSyscall *call,
-                         int entering, int64_t result);
-void darwin_perf_exec(int32_t tid);
-void darwin_perf_exit(int32_t pid, int32_t tid);
+// This process sees the family's events (KernelProcess.perf): no host call, nothing touched.
+void darwin_perf_init(KernelProcess *process);
+// In a fork child, before its descriptors' after_fork: the views' lock, and its own doorbell.
+void darwin_perf_forked(void);
+// Guest process `pid` was reaped: the events it held, and those of its threads.
+void darwin_perf_process_gone(int32_t pid);
 
 #endif

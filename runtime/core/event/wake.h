@@ -72,6 +72,9 @@ const KernelWakeHost *kernel_wake_host(void);
 typedef struct {
     KernelWakeArea *area;
     KernelProcessTable *table; // who this process is (its `self`, and its record's host process)
+    // Who it is where there is no table (kernel_wake_set_self): its guest pid and host process.
+    int32_t self;
+    int64_t self_host;
     const KernelWakeHost *host;
     void *context;
     int32_t pid;   // the guest pid its doorbell is under; 0 until its first arm
@@ -96,6 +99,9 @@ void kernel_wake_init(KernelWake *wake, KernelWakeArea *area, KernelProcessTable
 // a thread of the parent held the lock at the fork.
 void kernel_wake_forked(KernelWake *wake);
 void kernel_wake_destroy(KernelWake *wake);
+// Where processes have no process table (`table` NULL): this process is guest process `pid`, host
+// process `host`. A fork child says so again after kernel_wake_forked.
+void kernel_wake_set_self(KernelWake *wake, int32_t pid, int64_t host);
 void kernel_wake_set_service(KernelWake *wake, KernelWakePoint *point, int (*service)(void *), void *context);
 void kernel_wake_service_arm(KernelWake *wake, int enabled);
 
