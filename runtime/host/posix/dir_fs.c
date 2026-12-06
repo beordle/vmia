@@ -3,6 +3,7 @@
 #include "dir_fs.h"
 #include "host_file.h"
 #include "../../core/errno_map.h"
+#include "../../core/host_unnamed.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -373,6 +374,39 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
     return error;
 }
 
+static int describe_fd(const DirFs *fs, int fd, char *out, size_t cap);
+
+// open(O_TMPFILE): an unnamed file of the host's in the directory `path` names (core/host_unnamed.h).
+static int fs_tmpfile(void *opaque, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
+                      KernelOpened *out) {
+    DirFs *fs = opaque;
+    *out = (KernelOpened){0};
+    Walk walk;
+    int error = walk_path(fs, dir, path, 1, &walk);
+    int directory = error ? -1 : openat(walk_top(&walk), walk.name, DIRECTORY_FLAGS);
+    if (!error && directory < 0) error = failure();
+    walk_close(&walk);
+    int64_t file;
+    char origin[KERNEL_PATH_MAX];
+    if (!error) error = host_unnamed_create(directory, kflags, mode, &file);
+    int described = error ? -1 : describe_fd(fs, directory, origin, sizeof(origin));
+    if (directory >= 0) close(directory);
+    if (!error) error = host_file_open((int)file, fs, fs->block, &out->resource);
+    if (!error) host_file_note_unnamed(&out->resource, described ? NULL : origin);
+    return error;
+}
+
+// An open file of this file system gets a name (KernelFsOps.link_file, core/host_unnamed.h).
+static int fs_link_file(void *opaque, const GuestFdResource *file, KernelFsNode to, const char *to_path) {
+    DirFs *fs = opaque;
+    if (host_file_owner(file) != fs) return -LINUX_EXDEV;
+    Walk walk;
+    int error = walk_path(fs, to, to_path, 0, &walk);
+    if (!error) error = host_unnamed_link(host_file_fd(file), walk_top(&walk), walk.name);
+    walk_close(&walk);
+    return error;
+}
+
 static int fs_stat(void *opaque, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
     DirFs *fs = opaque;
     Walk walk;
@@ -599,7 +633,8 @@ static int fs_describe(void *opaque, KernelFsNode node, char *out, size_t cap) {
 // whose name was removed, has no path inside the file system.
 static int fs_describe_file(void *opaque, const GuestFdResource *file, char *out, size_t cap) {
     if (host_file_owner(file) != opaque) return -LINUX_ENOENT;
-    return describe_fd(opaque, host_file_fd(file), out, cap);
+    int unnamed = host_file_unnamed_describe(file, out, cap);
+    return unnamed ? (unnamed < 0 ? unnamed : 0) : describe_fd(opaque, host_file_fd(file), out, cap);
 }
 
 static int fs_node_of(void *opaque, const GuestFdResource *file, KernelFsNode *out) {
@@ -619,7 +654,9 @@ static int fs_owns(void *opaque, const GuestFdResource *file) { return host_file
 static int fs_adopt(void *opaque, int64_t handle, uint64_t kflags, GuestFdResource *out) {
     (void)kflags; // the descriptor's own status flags say how it reads and writes
     DirFs *fs = opaque;
-    return host_file_open((int)handle, fs, fs->block, out);
+    int error = host_file_open((int)handle, fs, fs->block, out);
+    if (!error) host_file_note_unnamed(out, NULL);
+    return error;
 }
 
 static void fs_node_release(void *opaque, KernelFsNode node) {
@@ -664,6 +701,8 @@ const KernelFsOps dir_fs_ops = {
     .rename = fs_rename,
     .link = fs_link,
     .symlink = fs_symlink,
+    .tmpfile = fs_tmpfile,
+    .link_file = fs_link_file,
     .chmod = fs_chmod,
     .chown = fs_chown,
     .utimens = fs_utimens,

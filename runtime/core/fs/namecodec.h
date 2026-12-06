@@ -12,4 +12,10 @@
 int namecodec_encode(const char *guest_name, size_t guest_len, char *host_out, size_t host_cap);
 int namecodec_decode(const char *host_name, size_t host_len, char *guest_out, size_t guest_cap);
 
+// The host names that are no guest's: ".vu~" and what follows, the staging names of unnamed files
+// (core/host_unnamed.h). No guest name encodes to one (a guest name that starts so is encoded), and
+// decoding one fails with -ENOENT, so that no listing or lookup of the guest finds it.
+#define NAMECODEC_UNNAMED ".vu~"
+int namecodec_is_unnamed(const char *host_name, size_t host_len);
+
 #endif

@@ -293,6 +293,20 @@ static void stamp_owner(const KernelPath *path, int nofollow, const KernelStat *
     (void)mount->ops->chown(mount->fs, path->node, path->rest, uid, gid, mode & 07777, nofollow);
 }
 
+// stamp_owner of a file made with no name (open(O_TMPFILE)), through the open file itself.
+static void stamp_file_owner(const KernelPath *dir_path, const GuestFdResource *file, const KernelStat *dir,
+                             int have_dir) {
+    if (decides_itself(dir_path) || !file->ops || !file->ops->chown || !file->ops->stat) return;
+    const KernelCredentials *cred = caller();
+    if (plain_owner(cred) && !(have_dir && (dir->mode & MODE_SETGID))) return;
+    KernelStat status;
+    if (file->ops->stat(file->metadata, &status)) return;
+    uint32_t mode = status.mode, uid, gid;
+    kernel_cred_new_owner(cred, have_dir ? dir : NULL, &mode, &uid, &gid);
+    if (uid != status.uid || gid != status.gid || mode != status.mode)
+        (void)file->ops->chown(file->metadata, uid, gid, mode & 07777);
+}
+
 // Removing the entry `path` names (unlink, rmdir, rename's source or the entry it replaces): write
 // and search in its directory, and the sticky bit's rule. A missing entry is the call's to report.
 static int check_delete(const KernelPath *path) {
@@ -367,6 +381,7 @@ static int64_t open_tmpfile(KernelFiles *files, const GuestMemory *memory, const
             : !mount->ops->tmpfile ? -LINUX_EOPNOTSUPP
                                    : mount->ops->tmpfile(mount->fs, path.node, path.rest, kflags & ~(uint64_t)KOPEN_TMPFILE,
                                                          (uint32_t)args[3] & 07777 & ~kernel_files_umask(files), &opened);
+    if (!error) stamp_file_owner(&path, kernel_opened_resource(&opened), &dir, have_dir);
     kernel_path_release(&path);
     return error ? error : kernel_files_install(files->table, &opened, kflags);
 }

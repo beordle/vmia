@@ -438,7 +438,7 @@ if selected shadow-step && ! cmp -s "$out/shadow-step-native.out" "$out/shadow-s
     failed="$failed shadow-step-output"
 fi
 
-# open(O_TMPFILE) in tmpfs, the file in SCM_RIGHTS, and linkat of its
+# open(O_TMPFILE) in a host directory and in tmpfs, the file in SCM_RIGHTS, and linkat of its
 # magic link (tests/linux/tmpfile.c), as the host kernel does them.
 expect shadow-tmpfile-native 0 "$out/tmpfile"
 expect shadow-tmpfile 0 "$worker" "$out/tmpfile"

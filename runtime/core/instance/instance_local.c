@@ -38,7 +38,8 @@ static void reap_unix_descriptions(void *context, unsigned retired_rights) {
     }
     if (retired_rights & (1u << KERNEL_UNIX_RIGHT_FIFO)) kernel_shared_fifo_reap(instance);
     if (retired_rights & ((1u << KERNEL_UNIX_RIGHT_SOCKET) | (1u << KERNEL_UNIX_RIGHT_EVENT) |
-                          (1u << KERNEL_UNIX_RIGHT_FIFO))) kernel_shared_epoll_reap(instance);
+                          (1u << KERNEL_UNIX_RIGHT_FIFO) | (1u << KERNEL_UNIX_RIGHT_HANDLE)))
+        kernel_shared_epoll_reap(instance);
     if (retired_rights & ((1u << KERNEL_UNIX_RIGHT_TMPFS) | (1u << KERNEL_UNIX_RIGHT_FIFO) |
                           (1u << KERNEL_UNIX_RIGHT_ENDPOINT)))
         kernel_instance_file_locks_reap(instance, 0);

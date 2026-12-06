@@ -35,6 +35,14 @@ int host_file_open(int fd, const void *owner, const KernelBlockHooks *block, Gue
 const void *host_file_owner(const GuestFdResource *resource);
 int host_file_fd(const GuestFdResource *resource);
 
+// A host file that may be unnamed (core/host_unnamed.h): one open(O_TMPFILE) made in directory
+// `origin` (its path in its file system), or one another process sent (`origin` NULL: what it was
+// is the host's to say). While it keeps a staging name, its link count leaves that name out, its
+// magic link reads "ORIGIN/#INO (deleted)" as Linux's (host_file_unnamed_describe: 1 with that, 0
+// for a file that is no such one now), and the description's last reference removes the name.
+void host_file_note_unnamed(GuestFdResource *resource, const char *origin);
+int host_file_unnamed_describe(const GuestFdResource *resource, char *out, size_t cap);
+
 // What an exec record's descriptors (core/task/exec_record.h) need of host files: the descriptor, which
 // travels in SCM_RIGHTS (as many as one message takes beside a reply socket: host/posix/ipc.h),
 // and the owner, by the prefix of the mount that is its file system (the

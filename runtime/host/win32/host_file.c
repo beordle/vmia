@@ -45,6 +45,7 @@ typedef struct {
     _Atomic(KernelDescriptionStatus *) shared_status;
     Instance *status_instance;
     KernelObjectId status_id;
+    GuestFileDescription *wrapper; // this process's (KernelFileOps.description_created)
     KernelHostReadySource readiness;
     unsigned properties; // WINDOWS_FILE_*
     DWORD type;          // FILE_TYPE_DISK, FILE_TYPE_PIPE or FILE_TYPE_CHAR
@@ -78,6 +79,8 @@ static void bind_status(WindowsFile *file, Instance *instance, KernelObjectId id
     file->status_instance = instance;
     file->status_id = id;
     atomic_store(&file->shared_status, status);
+    if (file->wrapper && instance->description_files)
+        guest_description_publish(instance->description_files, id.index, file->wrapper);
     if (file->serial_port || file->type == FILE_TYPE_PIPE) {
         unsigned kind = file->serial_port ? KERNEL_HOST_READY_SERIAL :
                         (flags_of(file) & KOPEN_ACCMODE) == KOPEN_WRONLY ?
@@ -100,6 +103,31 @@ static int promote_status_in(WindowsFile *file, Instance *instance) {
 static int promote_status(WindowsFile *file) {
     KernelTask *task = kernel_current;
     return promote_status_in(file, task && task->process ? task->process->instance : NULL);
+}
+
+static void file_description_created(void *object, GuestFileDescription *wrapper) {
+    WindowsFile *file = object;
+    file->wrapper = wrapper;
+    if (file->status_instance && file->status_instance->description_files)
+        guest_description_publish(file->status_instance->description_files, file->status_id.index, wrapper);
+}
+
+// SCM_RIGHTS (KernelFileOps.description): the description every holder shares, flags and locks.
+static int file_description(void *object, int create, KernelObjectId *id) {
+    WindowsFile *file = object;
+    int error = create ? promote_status(file) : 0;
+    if (error) return error;
+    if (!file->status_instance) return 0;
+    *id = file->status_id;
+    return 1;
+}
+
+static int file_join_description(void *object, Instance *instance, KernelObjectId id) {
+    WindowsFile *file = object;
+    KernelDescriptionStatus *status = instance ? kernel_description_status(instance->objects, id) : NULL;
+    if (!status || atomic_load(&file->shared_status)) return -LINUX_ESTALE;
+    bind_status(file, instance, id, status);
+    return 0;
 }
 
 static int file_fork_prepare(void *object, int32_t child, int undo) {
@@ -637,6 +665,8 @@ static void file_close(void *object) {
     kernel_listing_release(&file->listing);
     free(file->batch);
     if (file->status_instance) {
+        if (file->wrapper && file->status_instance->description_files)
+            guest_description_forget(file->status_instance->description_files, file->status_id.index, file->wrapper);
         kernel_object_put(file->status_instance->objects, file->status_id);
         kernel_shared_epoll_host_closed(poll_instance, file->status_id);
         kernel_instance_file_locks_reap(file->status_instance, 0);
@@ -744,6 +774,9 @@ const KernelFileOps windows_file_ops = {
     .lock = file_lock,
     .lock_description = file_lock_description,
     .poll_description = file_poll_description,
+    .description = file_description,
+    .join_description = file_join_description,
+    .description_created = file_description_created,
     .close = file_close,
 };
 
