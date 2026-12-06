@@ -10,13 +10,33 @@
 
 _Static_assert(X86_TABLE_BITS == 16, "translated code indexes the table with 16-bit movzx");
 
-// The lookup table's index and key for a guest RIP (shadow_abi.h); translated code computes the
-// same (shadow_emit.c, emit_indirect_jump).
+// The lookup table's index for a guest RIP (shadow_abi.h): a hash of its low 32 bits, which the
+// engine and translated code (shadow_emit.c, emit_indirect_jump) compute alike, both with the
+// hash the process chose before it translated anything (x86_64_table_hash_select).
+//
+// - X86_TABLE_HASH_CRC32C, where the host has SSE4.2: the low 16 bits of the CRC32C of the RIP's
+//   low 32 bits, from a constant seed (a CRC is linear in its seed and its data together: seeded
+//   with the data itself, every RIP would hash alike): `mov ecx, seed; crc32 ecx, eax; movzx ecx,
+//   cx`, which leave RFLAGS alone.
+// - X86_TABLE_HASH_SWAP otherwise: the RIP's low 16 bits plus its byte-swapped bits 16..31. It is
+//   linear, so code laid out at regular strides (a JIT's: 0x...194000 and 0x...154400) lands in the
+//   same entry in pairs, which keep evicting each other: in jsc_mt.js 91% of the lookups that went
+//   to the dispatcher were of blocks it had (refactor/perf-jsc.md).
+typedef enum { X86_TABLE_HASH_SWAP, X86_TABLE_HASH_CRC32C } X86TableHash;
+#define X86_TABLE_CRC32C_SEED 0xffffffffu
+extern X86TableHash x86_table_hash;
+// Chooses the hash: CRC32C where the host has it and `allow_crc32c`. Before anything is
+// translated or published in the table: it changes the index of every RIP.
+void x86_64_table_hash_select(int allow_crc32c);
+uint32_t x86_64_table_crc32c(uint32_t low);
 static inline size_t x86_table_index(uint64_t rip) {
     uint32_t low = (uint32_t)rip;
+    if (x86_table_hash == X86_TABLE_HASH_CRC32C) return (size_t)(x86_64_table_crc32c(low) & 0xffffu);
     return (size_t)((low + (__builtin_bswap32(low) & 0xffffu)) & 0xffffu);
 }
 static inline uint64_t x86_table_key(uint64_t rip) { return 0 - rip; }
+// The entry of way `way` of the RIP's index: entries are by index, then by way (shadow_abi.h).
+static inline size_t x86_table_slot(uint64_t rip, unsigned way) { return x86_table_index(rip) * X86_TABLE_WAYS + way; }
 
 // The part of a code bank one thread translates into (arch/code_space.h; engine/shadow/x86_64.c,
 // "Translating outside the lock"): code upward, the blocks' cells downward.
