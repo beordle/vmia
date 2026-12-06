@@ -51,6 +51,9 @@ typedef struct {
     uint8_t disp_size;
     uint8_t imm_size;
     uint8_t is_rip_rel;
+    // Decoded as 32-bit code (x86_decode_compat): mod 00 r/m 101 is then an absolute disp32, not
+    // RIP-relative, and 40 to 4F are INC and DEC.
+    uint8_t compat;
 } X86Decoded;
 
 int x86_is_legacy_prefix(uint8_t b);
@@ -58,5 +61,11 @@ int x86_is_legacy_prefix(uint8_t b);
 // Decodes the instruction at `buf`, of which `max_len` bytes are readable. Returns 0, or -1 when
 // it is truncated or not one the translator knows the length of.
 int x86_decode(const unsigned char *buf, size_t max_len, X86Decoded *d);
+
+// The same for 32-bit code (compatibility mode, CS 0x23), as an IA-32 CPU decodes it: 40 to 4F
+// are INC and DEC, C4, C5 and 62 are LES, LDS and BOUND unless their next byte has mod 11, D4 and
+// D5 take an imm8, 9A and EA a ptr16:32, and B8 to BF an imm32. An address-size prefix (16-bit
+// addressing) is not one the translator knows (-1).
+int x86_decode_compat(const unsigned char *buf, size_t max_len, X86Decoded *d);
 
 #endif

@@ -219,6 +219,7 @@ static int context_decode(GuestContext *regs, const unsigned char *in, size_t si
 const GuestAbi guest_abi_aarch64 = {
     .machine = GUEST_AARCH64,
     .page_size = PAGE_SIZE,
+    .task_size = UINT64_C(1) << 48,
     .min_signal_stack = LINUX_MINSIGSTKSZ,
     .program_counter = program_counter,
     .stack_pointer = stack_pointer,

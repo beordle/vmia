@@ -232,6 +232,18 @@ the whole of it, and what is still missing:
   could close that on Linux, 16-isolation.md section 6), and the aarch64 engine's mirror of all of
   the above.
 
+### 32 位代码（兼容模式，CS 0x23）
+
+64 位进程里的 32 位代码（Wine 新式 WoW64 运行 32 位 Windows 程序的方式：远跳转到 `0x23`，系统调用经远跳转回 `0x33`）由共用的影子引擎翻译成 64 位宿主代码，不切换宿主 CPU 的模式，所以 Linux、Windows 和 Rosetta 下的 macOS 宿主走同一条路，不需要 Unicorn（macOS worker 仍保留它的 `X86ShadowHost.run_compat`，有它时引擎照旧交给它）。
+
+- **降级层**（`arch/x86_64/compat.{h,c}`，与宿主和后端无关，跨 ISA 的后端日后也能用）：`x86_decode_compat` 按 IA-32 译码（40–4F 是 INC/DEC，C4/C5/62 在下一字节不是 mod 11 时是 LES/LDS/BOUND，D4/D5 带 imm8，9A/EA 带 ptr16:32，moffs 是 4 字节）；`x86_compat_kind` 分类；普通指令由 `x86_compat_lower` 改成一条等价的 x86-64 指令：内存操作数加 0x67（地址按 32 位计算、回绕），绝对 disp32 改成无基址无变址的 SIB（64 位下 mod 00 r/m 101 是 RIP 相对），moffs 改成 ModRM 形式（`mov eax, fs:[0x18]` 由此走 fs 改写），INC/DEC 改成 FF /0 /1，82 改成 80，VEX/XOP/EVEX 只留 32 位代码能用的寄存器。
+- **发射器**（`shadow_emit.c`，"32-bit code" 一节）：栈操作和控制流没有单条对应，按 4 字节槽位生成序列：先写内存再移 ESP，首条指令的故障天然精确，之后可能故障的访存登记 `X86FaultFixup`（`fixup_rsp_bias` 记已移动的 ESP）；POPA 先读进 r8–r14 再赋值；RET 先 `mov r12d, [esp]`；间接 CALL/JMP 的目标进 r12；PUSHF/POPF 经 `pushfq`/`popfq`；ENTER 嵌套 0、1 层在译码里，更多层交给引擎。32 位代码不会用到 r8–r15，所以间接跳转的查表把 guest 的 rax、rcx、rdx 和目标暂存在 r8–r11，不写 guest 栈；也不用内联目标比较。
+- **块标识**：32 位代码块的标识是 EIP 加第 63 位（`X86_COMPAT_KEY_BIT`，不是规范地址，不会与任何 64 位 RIP 相同）。查表键、块桶、直接跳转链接、cell 都按标识；读 guest 字节、页监视、失效范围按地址（`block_start`、`x86_rip_address`）。线程当前的块标识由 CS 决定（`thread_block_id`），`saved_rip` 始终是 guest 的 EIP。
+- **模式切换**（`x86_64_system.c`）：远 CALL/JMP（含 9A/EA）、RETF、IRET 可以到 `0x23`；进入 32 位代码时 guest 的 r8–r15 存进 `X86ThreadState.compat_high`，其余寄存器只留低 32 位，离开时 r8–r15 还原。信号帧（`x86_shadow_save_context`）里 CS 为 `0x23`、r8–r15 为 guest 的值；sigreturn 回到 CS `0x23` 继续执行 32 位代码。宿主寄存器（`load_host_registers`：kick、故障）不改 CS，32 位代码里也不改 `compat_high`。调度器回到 32 位代码时经 r11 跳转（`shadow_entry.S`，`L_x86_restore_compat`），不在 guest 栈下方暂存。64 位代码不再能把 RSP 的高 32 位带过 32 位代码：Wine 的 32 位代码运行在低 4GB 的栈上，回到 64 位时调度器仍在那个栈下方暂存。
+- **引擎模拟**（`X86_SYSTEM_COMPAT`）：DAA、DAS、AAA、AAS、AAM、AAD、SALC、INTO、BOUND、ARPL、LES、LDS、LSS、段寄存器的 PUSH/POP、带嵌套层的 ENTER；`INT 0x80` 只答 `set_thread_area`（Wine 从 64 位代码分配 32 位 FS 选择子）。
+- **偏差**：段界限和 FS、GS 以外的段基址不起作用，DS 为空选择子时照常访问；16 位寻址（32 位代码里的 0x67）和 66 前缀的栈操作、近转移是 SIGILL。
+- **测试**：`tests/linux/compat.c`（算术、栈、间接转移、字符串、老指令、x87/SSE、LOOP、经 FS 的 TLS、32 位代码里的故障和信号、自修改代码、32 位与 64 位互调）先在宿主内核上原生跑，worker 的输出逐行比对（`tests/linux/run.sh` 的 `shadow-compat`，宿主 CPU 和 x86-64-v2 各一遍）；`tests/linux/escape.c` 的 `far_jmp_compat` 现在是一次往返。
+
 ## 目标
 
 ```

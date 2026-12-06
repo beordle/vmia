@@ -40,8 +40,6 @@ typedef struct {
 static CodeBank banks[X86_MAX_BANKS];
 static pthread_key_t state_key;
 static X86ThreadState state;
-static _Thread_local uint16_t fault_trap;
-static _Thread_local uint32_t fault_error;
 static _Thread_local uint64_t private_retry_address, private_retry_pc;
 static sigjmp_buf xsave_probe_return;
 static GuestHostCpu darwin_cpu;
@@ -334,9 +332,17 @@ static void on_fault(int signal_number, siginfo_t *info, void *context) {
         .rax = ts->__rax, .rcx = ts->__rcx, .rsp = ts->__rsp, .rip = ts->__rip, .rflags = ts->__rflags};
     X86ShadowSignal event = {.signal = darwin_darwin_to_linux_sig(signal_number), .code = info->si_code,
         .address = (uintptr_t)info->si_addr, .after = signal_number == SIGTRAP};
+    // The x86 exception record, where Rosetta gives one that fits the signal (it may omit it).
+    unsigned trap = uc->uc_mcontext->__es.__trapno;
+    int fits = event.signal == 11 || event.signal == 7 ? trap == 14 && event.code != 0x80
+             : event.signal == 5 ? trap == 1 || trap == 3
+             : event.signal == 8 ? trap == 0 || trap == 16 || trap == 19 : 0;
+    if (fits) {
+        event.has_trap = 1;
+        event.trapno = trap;
+        event.error = uc->uc_mcontext->__es.__err;
+    }
     if (x86_shadow_catch_fault(current, &regs, &event)) {
-        fault_trap = uc->uc_mcontext->__es.__trapno;
-        fault_error = uc->uc_mcontext->__es.__err;
         ts->__r8 = regs.r8; ts->__r9 = regs.r9; ts->__r10 = regs.r10; ts->__r11 = regs.r11;
         ts->__r12 = regs.r12; ts->__r13 = regs.r13; ts->__r14 = regs.r14; ts->__r15 = regs.r15;
         ts->__rdi = regs.rdi; ts->__rsi = regs.rsi; ts->__rbp = regs.rbp; ts->__rbx = regs.rbx;
@@ -352,18 +358,7 @@ fatal:;
 }
 
 void darwin_x86_fault_context(GuestContext *regs, const X86ShadowSignal *event) {
-    if (event->signal == 11 && event->code == 0x80) {
-        regs->trapno = 13; // #GP, including privileged instructions emulated by the engine
-    } else if (event->signal == 11 || event->signal == 7) {
-        regs->trapno = 14; // #PF; Rosetta may omit the x86 exception record
-        int protection = event->signal == 11 && event->code == 2;
-        regs->error = fault_trap == 14 ? fault_error : (4u | (unsigned)protection);
-        regs->cr2 = event->address;
-    } else if (event->signal == 4) regs->trapno = 6;
-    else if (event->signal == 5) regs->trapno = fault_trap == 1 ? 1 : 3;
-    else if (event->signal == 8) regs->trapno = fault_trap == 16 || fault_trap == 19 ? fault_trap : 0;
-    fault_trap = 0;
-    fault_error = 0;
+    x86_shadow_fault_context(regs, event);
 }
 
 const char *darwin_x86_shadow_init(const GuestMemory *memory, const X86InsnPolicy *policy) {
