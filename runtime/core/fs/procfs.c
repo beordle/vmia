@@ -718,6 +718,9 @@ static int forbidden(const Target *target, int entry) { return process_entries[e
 
 // fdinfo identifies a slot in this process's table. Its open file holds no reference to
 // the description in that slot. Even an unread fdinfo sees what next occupies the slot.
+// Its mode, which every way of looking at it gives: a regular file anyone may read, as Linux's
+// (fs/proc/fd.c, proc_fdinfo_instantiate).
+enum { FDINFO_MODE = 0100444u };
 typedef struct {
     KernelProcFs *fs;
     int32_t pid, tid;
@@ -812,7 +815,7 @@ static int64_t fdinfo_pread(void *object, void *buffer, size_t length, int64_t o
 
 static int fdinfo_stat(void *object, KernelStat *out) {
     const ProcFdInfo *info = object;
-    *out = (KernelStat){.ino = process_ino(info->tid, INO_FDINFO + (unsigned)info->fd), .mode = 0100444u,
+    *out = (KernelStat){.ino = process_ino(info->tid, INO_FDINFO + (unsigned)info->fd), .mode = FDINFO_MODE,
                         .nlink = 1, .uid = info->uid, .gid = info->gid, .blksize = 4096};
     return 0;
 }
@@ -1156,7 +1159,7 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
         if (!*relative) return directory_stat(out, process_ino(pid, DIR_FDINFO), 0040500u, 2), 0;
         int fd = descriptor_number(relative);
         if (!live || fd < 0 || !guest_fd_get(proc_fds(fs), fd)) return -LINUX_ENOENT;
-        return directory_stat(out, process_ino(pid, INO_FDINFO + (unsigned)fd), 0100400u, 1), 0;
+        return directory_stat(out, process_ino(pid, INO_FDINFO + (unsigned)fd), FDINFO_MODE, 1), 0;
     }
     char path[KERNEL_PATH_MAX];
     int error = kernel_generated_path(dir, relative, path, sizeof(path));
@@ -1222,7 +1225,7 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
     if (what == DIR_FDINFO && slash) {
         int fd = descriptor_number(slash + 1);
         if (!target.own || fd < 0 || !guest_fd_get(proc_fds(fs), fd)) return -LINUX_ENOENT;
-        return directory_stat(out, process_ino(id, INO_FDINFO + (unsigned)fd), 0100400u, 1), 0;
+        return directory_stat(out, process_ino(id, INO_FDINFO + (unsigned)fd), FDINFO_MODE, 1), 0;
     }
     if (slash) return -LINUX_ENOENT;
     switch (what) {
