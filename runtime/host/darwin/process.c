@@ -72,7 +72,10 @@ int worker_spawn(pid_t *pid, const char *worker, char *const argv[], int elf, in
     size_t envc = 0;
     // The guest's identity (refactor/15-credentials.md), as the worker's start-up reads it.
     const char *user = getenv("ELFRUN_USER");
-    if (user && *user && strlen(user) < sizeof(user_environment) - sizeof("ELFRUN_USER=")) {
+    if (options & WORKER_DARWIN_INIT) {
+        environment[envc++] = "ELFRUN_USER=0:0";
+        environment[envc++] = "ELFRUN_DARWIN_INIT=1";
+    } else if (user && *user && strlen(user) < sizeof(user_environment) - sizeof("ELFRUN_USER=")) {
         snprintf(user_environment, sizeof(user_environment), "ELFRUN_USER=%s", user);
         environment[envc++] = user_environment;
     }

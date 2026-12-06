@@ -998,6 +998,17 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
                             action.type, action.which, action.name);
                 }
             }
+            struct { char policy[128]; uint64_t data, size; } extension;
+            if (descriptor[6] >= sizeof(header) &&
+                !guest_copy_in(engine.memory, descriptor[7], &header, sizeof(header)) && header.count <= 8 &&
+                descriptor[6] == sizeof(header) + (uint64_t)header.count * sizeof(extension)) {
+                for (uint32_t i = 0; i < header.count; ++i) {
+                    if (guest_copy_in(engine.memory, descriptor[7] + sizeof(header) + i * sizeof(extension),
+                                      &extension, sizeof(extension))) break;
+                    dprintf(engine.diagnostic_fd, "elfrun Darwin spawn policy=%.*s size=%llu\n",
+                            (int)sizeof(extension.policy), extension.policy, (unsigned long long)extension.size);
+                }
+            }
         }
     }
     if (engine.trace && (number == 374 || number == 375) && arch->saved_x[2]) {

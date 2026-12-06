@@ -389,6 +389,7 @@ int kernel_ptable_take_child_signal(KernelProcessTable *table, int32_t pid, Linu
 
 // Create a namespace for a new child before its first instruction. IDs supplied to the
 // process table are canonical. These lookups translate at guest ABI boundaries.
+// A zero creator starts a namespace at a directly loaded, parentless init.
 int kernel_ptable_new_pid_namespace(KernelProcessTable *table, int32_t child, int32_t creator);
 int32_t kernel_ptable_pid_visible(KernelProcessTable *table, int32_t observer, int32_t target);
 int32_t kernel_ptable_pid_resolve(KernelProcessTable *table, int32_t observer, int32_t visible);

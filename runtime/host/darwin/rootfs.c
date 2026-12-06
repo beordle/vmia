@@ -16,10 +16,26 @@
 
 static int failure(void) { return -linux_errno_from_posix(errno); }
 
-int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance, const char *scratch_directory) {
+static int prepare_darwin_upper(const Rootfs *fs, int upper) {
+    const RootfsNode lower = {.fd = -1, .mount = ROOT_MOUNT};
+    const char cache[] = "System/Library/dyld";
+    const char cryptex[] = "/System/Cryptexes/OS/System/Library/dyld";
+    if (rootfs_exists(fs, lower, cache) == ENOENT && !rootfs_exists(fs, lower, cryptex + 1)) {
+        if (mkdirat(upper, "System", 0755) || mkdirat(upper, "System/Library", 0755) ||
+            symlinkat(cryptex, upper, cache)) return -1;
+    }
+    // tzinit needs an upper directory from which to replace its data-volume links.
+    const char *directories[] = {"private", "private/var", "private/var/db", "private/var/db/timezone"};
+    for (size_t i = 0; i < sizeof(directories) / sizeof(directories[0]); ++i)
+        if (mkdirat(upper, directories[i], 0755)) return -1;
+    return 0;
+}
+
+static int rootfs_open(Rootfs *fs, const char *root, const char *home, int instance,
+                       const char *scratch_directory, int boot_darwin) {
     const char *writable_root = getenv("ELFRUN_WRITABLE_ROOT"), *root_cache = getenv("ELFRUN_ROOT_CACHE");
-    const char *upper = getenv("ELFRUN_ROOT_UPPER");
-    int writable = (!upper || !*upper) && writable_root && !strcmp(writable_root, "1");
+    const char *upper = boot_darwin ? NULL : getenv("ELFRUN_ROOT_UPPER");
+    int writable = !boot_darwin && (!upper || !*upper) && writable_root && !strcmp(writable_root, "1");
     *fs = (Rootfs){.mounts = {
         [ROOT_MOUNT] = {.prefix = "/", .writable = writable,
                         .immutable = !writable && root_cache && !strcmp(root_cache, "immutable")},
@@ -29,6 +45,7 @@ int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance, co
     }};
     const char *sources[ROOTFS_MOUNT_COUNT] = {root, home, NULL, upper && *upper ? upper : NULL};
     char guest_tmp[sizeof(fs->scratch) + sizeof("/tmp")];
+    char guest_upper[sizeof(fs->scratch) + sizeof("/upper")];
     if (instance) {
         if (!scratch_directory || !*scratch_directory) {
             strcpy(fs->scratch, "/private/tmp/elfrun-tmp.XXXXXX");
@@ -45,6 +62,11 @@ int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance, co
                 return -1;
             }
             scratch_directory = guest_tmp;
+            if (boot_darwin) {
+                snprintf(guest_upper, sizeof(guest_upper), "%s/upper", fs->scratch);
+                if (mkdir(guest_upper, 0755)) goto failed;
+                sources[ROOT_UPPER_MOUNT] = guest_upper;
+            }
         }
         sources[TMP_MOUNT] = scratch_directory;
     }
@@ -59,7 +81,28 @@ int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance, co
         }
         fs->mounts[mount].present = 1;
     }
+    if (boot_darwin) {
+        int fd = open(guest_upper, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0) goto failed;
+        int error = prepare_darwin_upper(fs, fd) ? errno : 0;
+        close(fd);
+        if (error) { errno = error; goto failed; }
+    }
     return 0;
+failed: {
+    int error = errno;
+    rootfs_destroy(fs);
+    errno = error;
+    return -1;
+}
+}
+
+int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance, const char *scratch_directory) {
+    return rootfs_open(fs, root, home, instance, scratch_directory, 0);
+}
+
+int rootfs_boot_darwin(Rootfs *fs, const char *root) {
+    return rootfs_open(fs, root, NULL, 1, NULL, 1);
 }
 
 void rootfs_destroy(Rootfs *fs) {

@@ -258,6 +258,25 @@ static void check_clone_parent(void) {
     free(records);
 }
 
+static void check_parentless_init_session(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, NULL);
+    int32_t init = 501;
+    KernelCredentials root = kernel_cred_make(0, 0);
+    CHECK_EQ(kernel_ptable_add_process(&table, init, 0, SIGCHLD_, init, init, "/sbin/launchd"), init);
+    CHECK_EQ(kernel_ptable_set_cred(&table, init, &root), 0);
+    CHECK_EQ(kernel_ptable_new_pid_namespace(&table, init, 0), 0);
+    CHECK_EQ(kernel_ptable_pid_visible(&table, init, init), 1);
+    CHECK_EQ(kernel_ptable_group_visible(&table, init, init, 1), 0);
+    int32_t session;
+    CHECK_EQ(kernel_ptable_job(&table, init, JOB_SET_SESSION, 0, 0, 0, &session), 0);
+    CHECK_EQ(session, init);
+    CHECK_EQ(kernel_ptable_group_visible(&table, init, init, 1), 1);
+    CHECK_EQ(kernel_ptable_job(&table, init, JOB_SET_SESSION, 0, 0, 0, &session), -LINUX_EPERM);
+    CHECK_EQ(kernel_ptable_new_pid_namespace(&table, init, 0), -LINUX_EINVAL);
+    free(records);
+}
+
 static void check_native_exit_identity(void) {
     KernelProcessTable table;
     KernelPidTable *records = new_table(&table, &recording);
@@ -1135,6 +1154,7 @@ int main(void) {
     check_exit_and_wait();
     check_clone_signal_policy();
     check_clone_parent();
+    check_parentless_init_session();
     check_native_exit_identity();
     check_child_signal_mailbox();
     check_observed_child_job();

@@ -97,6 +97,13 @@ int main(int argc, char **argv) {
     pthread_mutex_lock(&process_lock);
     if (darwin_guest_init(&execution.memory, execution.broker, in_instance, replace_program, &process_lock, restoring))
         return report("cannot initialize guest descriptors");
+    int boot_darwin = getenv("ELFRUN_DARWIN_INIT") != NULL;
+    if (boot_darwin) {
+        KernelProcess *process = darwin_guest_process();
+        KernelProcessTable *table = kernel_cred_table(process);
+        if (!table || kernel_ptable_new_pid_namespace(table, process->pid, 0))
+            return report("cannot create the Darwin init PID namespace");
+    }
     if (restoring) {
         pthread_mutex_unlock(&process_lock);
         return fixed_native_restore(&execution.memory, &process_lock, execution.diagnostic_fd, execution.trace, checkpoint);
@@ -111,7 +118,7 @@ int main(int argc, char **argv) {
         "PWD=/",
         term_env,
     };
-    size_t envc = execution.broker < 0 ? 0 : sizeof(environment) / sizeof(environment[0]);
+    size_t envc = execution.broker < 0 || boot_darwin ? 0 : sizeof(environment) / sizeof(environment[0]);
     // With a root directory the program is a path in it; without one, the launcher hands it open.
     KernelProgram program;
     int failure = darwin_guest_first_program(execution.broker < 0 ? ELF_FD : -1, (size_t)argc - 1, argv + 1, envc,
