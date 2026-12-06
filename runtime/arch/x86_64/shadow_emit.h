@@ -130,7 +130,7 @@ typedef struct {
     // Check for a safe point in translated code without a host single-step exception.
     int poll_safe_points;
     // The engine may divert threads out of the block instead (x86_shadow_divert_threads): emit
-    // the stubs that takes (emit_hit_stub).
+    // the stubs that takes (emit_hit_stub, which frames_on_stack wants too).
     int divert;
     // Optional, X86_MAX_BLOCK_INSNS + 1 entries: where each guest instruction's translation
     // starts, then where the last one ends (X86TranslateResult.boundary_count of them).
@@ -220,7 +220,8 @@ typedef struct {
     size_t lookup_offset;
     size_t stub_offset;
     // The inline target site's jumps A and B and the stub for B (emit_inline_compare,
-    // emit_hit_stub), from the code's first byte; 0 when the block has none.
+    // emit_hit_stub), from the code's first byte; 0 when the block has none (the hit stub: when B
+    // leads to the lookup while it is not linked).
     size_t inline_learn_offset;
     size_t inline_link_offset;
     size_t inline_hit_stub_offset;
