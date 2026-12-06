@@ -71,6 +71,8 @@ typedef struct {
     int (*map_memory_entry)(uint32_t endpoint, uint64_t address, uint64_t size, uint64_t offset,
                               uint32_t protection, uint32_t maximum);
     int (*remap_private)(const GuestMemory *memory, uint64_t target, uint64_t source, uint64_t size);
+    int (*remap_shared)(const GuestMemory *memory, uint64_t target, uint64_t source, uint64_t size,
+                        uint32_t *maximum);
     void (*service_release)(uint32_t endpoint);
     int (*thread_start)(struct KernelTask *parent, const DarwinThreadStart *start,
                         const DarwinAbiThread *thread);

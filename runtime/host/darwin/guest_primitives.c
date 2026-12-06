@@ -57,6 +57,17 @@ static int host_remap_private(const GuestMemory *memory, uint64_t target, uint64
                          mach_task_self(), origin, TRUE, &current, &maximum, VM_INHERIT_SHARE);
 }
 
+static int host_remap_shared(const GuestMemory *memory, uint64_t target, uint64_t source, uint64_t size,
+                             uint32_t *maximum) {
+    mach_vm_address_t destination = (uintptr_t)guest_memory_data(memory, target);
+    mach_vm_address_t origin = (uintptr_t)guest_memory_data(memory, source);
+    vm_prot_t current, max_protection;
+    int result = mach_vm_remap(mach_task_self(), &destination, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                               mach_task_self(), origin, FALSE, &current, &max_protection, VM_INHERIT_SHARE);
+    if (!result) *maximum = (uint32_t)max_protection;
+    return result;
+}
+
 static int host_priorities(int32_t values[8]) {
     host_priority_info_data_t priorities;
     mach_msg_type_number_t count = HOST_PRIORITY_INFO_COUNT;
@@ -245,6 +256,7 @@ const DarwinHost darwin_guest_primitives = {
     .display_receiver_close = host_display_receiver_close,
     .map_memory_entry = host_map_memory_entry,
     .remap_private = host_remap_private,
+    .remap_shared = host_remap_shared,
     .service_release = host_service_release,
     .thread_start = fixed_native_start_darwin_thread,
     .thread_rendezvous = fixed_native_darwin_rendezvous,

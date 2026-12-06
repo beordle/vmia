@@ -1,6 +1,9 @@
 #include <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/mach_vm.h>
+#include <sys/mman.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 extern mach_port_t mk_timer_create(void);
@@ -25,6 +28,31 @@ static void receive_message(void *context) {
                  0, MACH_PORT_NULL) != KERN_SUCCESS || message.header.msgh_id != 1234 || message.value != 42 ||
         message.header.msgh_local_port != fixture->channel) _exit(2);
     dispatch_semaphore_signal(fixture->receipt);
+}
+
+static int verify_shared_remap(void) {
+    int page_size;
+    size_t length = sizeof(page_size);
+    if (sysctlbyname("hw.pagesize", &page_size, &length, NULL, 0) || page_size <= 0) return 1;
+    size_t page = (size_t)page_size;
+    void *mapping = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+    if (mapping == MAP_FAILED) return 1;
+    volatile unsigned char *original = (volatile unsigned char *)mapping + page;
+    original[0] = 42;
+    mach_port_t task = mach_task_self();
+    mach_vm_address_t target = 0;
+    vm_prot_t current, maximum;
+    if (mach_vm_remap(task, &target, page, 0, VM_FLAGS_ANYWHERE, task, (uintptr_t)original,
+                      FALSE, &current, &maximum, VM_INHERIT_SHARE) ||
+        (current & VM_PROT_DEFAULT) != VM_PROT_DEFAULT || (maximum & VM_PROT_DEFAULT) != VM_PROT_DEFAULT)
+        return 1;
+    volatile unsigned char *alias = (volatile unsigned char *)(uintptr_t)target;
+    if (alias == original || alias[0] != 42) return 1;
+    alias[1] = 43;
+    if (original[1] != 43) return 1;
+    original[2] = 44;
+    if (alias[2] != 44 || munmap(mapping, 2 * page) || alias[2] != 44) return 1;
+    return mach_vm_deallocate(task, target, page) != KERN_SUCCESS;
 }
 
 static int verify_port_set(void) {
@@ -98,6 +126,7 @@ int main(void) {
                  0, MACH_PORT_NULL) != KERN_SUCCESS || dispatch_semaphore_wait(fixture.receipt, DISPATCH_TIME_FOREVER))
         return 1;
     if (verify_port_set()) return 3;
+    if (verify_shared_remap()) return 5;
     static const char result[] = "Darwin child wrote this\n";
     return write(9, result, sizeof(result) - 1) != sizeof(result) - 1;
 }

@@ -1452,7 +1452,44 @@ static int darwin_private_text_remap(GuestMemory *memory, const DarwinHost *darw
     return result;
 }
 
-static int darwin_remap_rpc(KernelTask *task, const DarwinHost *darwin, uint64_t address,
+static int darwin_shared_remap(KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
+                                const DarwinRemapRequest *request, DarwinRemapReply *reply) {
+    GuestMemory *memory = task->process->memory;
+    const uint64_t page_mask = memory->page_size - 1;
+    const uint64_t size = request->size, source = request->source;
+    if (!darwin->remap_shared || request->inheritance || request->mask ||
+        request->flags != DARWIN_VM_FLAGS_ANYWHERE) return DARWIN_KERN_NOT_SUPPORTED;
+    size_t index;
+    if (!size || ((source | size) & page_mask) || !guest_user_range((GuestAddress){source}, size) ||
+        !mm_find_region(memory, source, &index)) return DARWIN_KERN_INVALID_ADDRESS;
+    GuestRegion from = memory->regions[index];
+    uint64_t offset = source - from.start.value;
+    if (size > from.size - offset || from.offset > UINT64_MAX - offset) return DARWIN_KERN_INVALID_ADDRESS;
+    if (!(from.permissions & GUEST_SHARED) || !(from.permissions & GUEST_READ) || (from.permissions & GUEST_EXEC))
+        return DARWIN_KERN_PROTECTION_FAILURE;
+    uint32_t protection = 1u | (from.permissions & GUEST_WRITE ? 2u : 0u);
+
+    // Reserve an address through the VMIA allocator, then record the alias with the same object and offset.
+    GuestSyscall map = {.number = 222, .args = {request->target, size, protection,
+                                              2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
+    int64_t target = linux_aarch64_syscall(task, host, &map).value;
+    if (target < 0) return DARWIN_KERN_NO_SPACE;
+    unsigned permissions = from.permissions & (GUEST_READ | GUEST_WRITE | GUEST_ANONYMOUS | GUEST_SHARED |
+                                                GUEST_SHARED_NO_WRITE);
+    uint32_t maximum;
+    int result = mm_record_map_object(memory, (uint64_t)target, size, permissions, from.object, from.offset + offset)
+                 ? DARWIN_KERN_NO_SPACE : darwin->remap_shared(memory, (uint64_t)target, source, size, &maximum);
+    if (result) {
+        darwin_mach_unmap(task, host, (uint64_t)target, size);
+    } else {
+        reply->address = (uint64_t)target;
+        reply->protection = protection;
+        reply->maximum = permissions & GUEST_SHARED_NO_WRITE ? maximum & ~2u : maximum;
+    }
+    return result;
+}
+
+static int darwin_remap_rpc(KernelTask *task, const GuestHost *host, const DarwinHost *darwin, uint64_t address,
                              uint32_t local, uint32_t sent, uint32_t capacity) {
     GuestMemory *memory = task->process->memory;
     DarwinRemapRequest request;
@@ -1462,17 +1499,21 @@ static int darwin_remap_rpc(KernelTask *task, const DarwinHost *darwin, uint64_t
             sizeof(DarwinRemapReply)) return DARWIN_KERN_INVALID_ADDRESS;
     if (request.descriptors != 1 || request.task.type || request.task.disposition != MACH_COPY_SEND ||
         request.task.name != DARWIN_TASK_SELF) return MACH_SEND_INVALID_RIGHT;
-    int result = darwin_private_text_remap(memory, darwin, &request, address);
     DarwinMachHeader reply_header = {.bits = 18u << 8, .local_port = local, .id = request.header.id + 100};
+    DarwinRemapReply reply = {.ndr = {[4] = 1}, .address = request.target, .protection = 5, .maximum = 5,
+                              .trailer_size = 8};
+    int result = request.copy ? darwin_private_text_remap(memory, darwin, &request, address)
+                              : darwin_shared_remap(task, host, darwin, &request, &reply);
     if (result) {
         reply_header.size = offsetof(DarwinMachStatusReply, trailer_type);
         DarwinMachStatusReply error = {.header = reply_header, .ndr = {[4] = 1}, .result = result, .trailer_size = 8};
         return guest_copy_out(memory, address, &error, sizeof(error)) ? DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
     }
     reply_header.size = offsetof(DarwinRemapReply, trailer_type);
-    DarwinRemapReply reply = {.header = reply_header, .ndr = {[4] = 1}, .address = request.target,
-                              .protection = 5, .maximum = 5, .trailer_size = 8};
-    return guest_copy_out(memory, address, &reply, sizeof(reply)) ? DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
+    reply.header = reply_header;
+    if (!guest_copy_out(memory, address, &reply, sizeof(reply))) return DARWIN_KERN_SUCCESS;
+    if (!request.copy) darwin_mach_unmap(task, host, reply.address, request.size);
+    return DARWIN_KERN_INVALID_ADDRESS;
 }
 
 static int darwin_display_reply(KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
@@ -1756,7 +1797,7 @@ static int darwin_mach_rpc(KernelTask *task, const GuestHost *host, const Darwin
     if (destination == DARWIN_TASK_SELF && id == 4811)
         return darwin_memory_entry_rpc(task, host, darwin, send_address, receive_address, local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 4813)
-        return darwin_remap_rpc(task, darwin, args[0], local, sent, capacity);
+        return darwin_remap_rpc(task, host, darwin, args[0], local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && (id == 8000 || id == 8001))
         return darwin_restartable_rpc(task, darwin, args[0], local, id, sent, capacity);
     if (destination == DARWIN_HOST_SELF && state->host_refs) {
