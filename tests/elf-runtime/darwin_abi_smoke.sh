@@ -4,14 +4,29 @@
 set -eu
 unset ELFRUN_WRITABLE_ROOT
 
-if [ "$#" -ne 3 ]; then
-    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|session|bootstrap|windowserver|mach|notify|screens|appkit|appkit-auto|overlay|launchd" >&2
+if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
+    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|session|bootstrap|windowserver|mach|notify|screens|appkit|appkit-auto|overlay|launchd [MACOS_ROOTFS]" >&2
     exit 2
 fi
 elfrun=$1
+mode=$3
+macos_root=${4-/}
+if [ "$#" -eq 4 ]; then
+    case "$mode" in
+        overlay|launchd)
+            if [ ! -d "$macos_root" ]; then
+                echo "macOS rootfs directory not found: $macos_root" >&2
+                exit 2
+            fi
+            ;;
+        *)
+            echo "MACOS_ROOTFS is supported by overlay and launchd" >&2
+            exit 2
+            ;;
+    esac
+fi
 mkdir -p "$2"
 out=$(cd "$2" && pwd -P)
-mode=$3
 here=$(cd "$(dirname "$0")" && pwd -P)
 fixtures="$here/fixtures"
 mkdir -p "$out/root"
@@ -78,7 +93,7 @@ overlay|launchd)
         # PID 1 tries the system cache path before the OS Cryptex has been set up in the guest.
         cache=/System/Library/dyld
         cryptex_cache=/System/Cryptexes/OS$cache
-        if [ ! -d "$cache" ] && [ -d "$cryptex_cache" ] && [ ! -e "$out/root$cache" ] &&
+        if [ ! -d "${macos_root%/}$cache" ] && [ -d "${macos_root%/}$cryptex_cache" ] && [ ! -e "$out/root$cache" ] &&
            [ ! -L "$out/root$cache" ]; then
             mkdir -p "$out/root/System/Library"
             ln -s "$cryptex_cache" "$out/root$cache"
@@ -86,7 +101,7 @@ overlay|launchd)
     fi
     instance=$(mktemp -d /tmp/vmia-overlay.XXXXXX)
     control="$instance/control"
-    ELFRUN_ROOT_UPPER="$out/root" "$elfrun" instance --rootfs / "$control" &
+    ELFRUN_ROOT_UPPER="$out/root" "$elfrun" instance --rootfs "$macos_root" "$control" &
     launcher=$!
     stop_instance() {
         "$elfrun" instance-stop "$control" || kill "$launcher" 2>/dev/null || :
