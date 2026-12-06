@@ -15,6 +15,7 @@ typedef struct KernelVfork {
     KernelProcess *parent; // the process the thread belongs to
     GuestContext *regs;    // at its clone call
     int32_t tid;
+    char comm[16]; // its name: the child's execve names the thread after its program meanwhile
     uint64_t signal_mask;
     LinuxStackT altstack;
     KernelCredentials cred; // the child's set*id calls are its own
@@ -71,6 +72,7 @@ static KernelVfork *save_parent(KernelTask *task, void *saved) {
     record->seccomp = kernel_seccomp_retain(atomic_load(&task->seccomp));
     record->seccomp_sync_nnp = atomic_load(&task->seccomp_sync_nnp);
     record->tid = task->tid;
+    memcpy(record->comm, task->comm, sizeof(record->comm));
     record->saved = saved;
     return record;
 }
@@ -200,6 +202,7 @@ void *kernel_vfork_join(KernelTask *task, int64_t *result) {
     kernel_signal_queue_clear(&task->pending);
     move_pending(&record->pending, &task->pending);
     task->tid = record->tid;
+    if (memcmp(task->comm, record->comm, sizeof(record->comm))) kernel_task_set_comm(task, record->comm);
     task->signal_mask = record->signal_mask;
     task->altstack = record->altstack;
     task->has_saved_mask = 0;

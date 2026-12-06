@@ -731,6 +731,10 @@ typedef struct {
     char data[128];
 } ProcFdInfo;
 
+// Every user may read an fdinfo file, as Linux's (proc_fdinfo_instantiate: S_IFREG | 0444). Its stat by
+// path and the stat of its open file are the same.
+#define FDINFO_MODE 0100444u
+
 static int fill_fdinfo(ProcFdInfo *info) {
     KernelProcFs *fs = info->fs;
     if (pid_of(fs) != info->pid) return -LINUX_ENOENT;

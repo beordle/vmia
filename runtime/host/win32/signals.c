@@ -339,8 +339,21 @@ int64_t windows_signal_post_to(int64_t host, const LinuxSignalfdSiginfo *info) {
 
 // The kernel interrupts threads of the process list (KernelProcess.tasks) for the signals it
 // passes on to them and for execve, which ends them (core/task/sys_process.h).
+// HostThread.named: the calling thread's description (SetThreadDescription, Windows 10 1607 and
+// later; looked up each time, a rare call, so that older systems keep the thread unnamed), which
+// debuggers and profilers show.
+static void named(KernelTask *task, const char *name) {
+    (void)task;
+    typedef HRESULT(WINAPI * Describe)(HANDLE, PCWSTR);
+    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    Describe describe = kernel32 ? (Describe)(void (*)(void))GetProcAddress(kernel32, "SetThreadDescription") : NULL;
+    WCHAR wide[16];
+    if (describe && MultiByteToWideChar(CP_UTF8, 0, name, -1, wide, 16) > 0)
+        describe(GetCurrentThread(), wide);
+}
+
 static const HostThread host_thread = {
-    .wait_signal = wait_signal, .signal_posted = signal_posted, .interrupt = windows_thread_interrupt};
+    .wait_signal = wait_signal, .signal_posted = signal_posted, .interrupt = windows_thread_interrupt, .named = named};
 static HostProc host_proc = {
     .default_action = default_action, .send_signal = send_signal, .job_stopped = job_stopped,
 }; // and start_exec

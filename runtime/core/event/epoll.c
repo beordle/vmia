@@ -65,9 +65,14 @@ static void event_arm(KernelEvent *event) {
     if (event->instance) kernel_wake_arm(event->instance->wake, &event->record->wake);
 }
 
+static void event_source_notify(KernelEvent *event, uint32_t direction);
+
+// The event's readiness rose by `ready`: its own waiters, the epolls that watch it
+// (event_source_notify), and what still waits on any change in the instance wake.
 static void event_notify(KernelEvent *event, uint32_t ready) {
     if (event->instance) {
         kernel_wake_notify(event->instance->wake, &event->record->wake, ready);
+        event_source_notify(event, ready);
         kernel_wake_notify(event->instance->wake, &event->instance->events->changed, ready);
     } else {
         kernel_wq_notify(&event->watch.queue, ready);
@@ -84,29 +89,57 @@ static void event_bind(KernelEvent *event, Instance *instance, KernelObjectId id
         kernel_wake_watch(instance->wake, &event->epoll_wake, &record->wake);
 }
 
-static KernelEpollExclusiveList *exclusive_source_list(KernelSharedEvents *events, const KernelSharedEpollWatch *watch) {
-    KernelObjectId source = watch->exclusive_source;
-    if (watch->target_kind == KERNEL_EPOLL_FIFO) {
+// ---- Sources and their watches (shared_events.h, KernelEpollSourceList) -------------------------
+
+// The list of `watch`'s source, or NULL when the source is gone (its slot was reused: the list was
+// emptied then, and the watch is on none).
+static KernelEpollSourceList *source_list(KernelSharedEvents *events, const KernelSharedEpollWatch *watch) {
+    KernelObjectId source = watch->source;
+    switch (watch->target_kind) {
+    case KERNEL_EPOLL_FIFO: {
         KernelEpollFifoSource *fifo = &events->fifo_sources[source.index - 1];
-        return fifo->generation == source.generation ? &fifo->waiters : NULL;
+        return fifo->generation == source.generation ? &fifo->watchers : NULL;
     }
-    KernelEventRecord *event = &events->records[source.index];
-    return kernel_object_same(event->id, source) ? &event->exclusive_waiters : NULL;
+    case KERNEL_EPOLL_UNIX: {
+        KernelEpollTargetSource *endpoint = &events->unix_sources[source.index];
+        return endpoint->generation == source.generation ? &endpoint->watchers : NULL;
+    }
+    case KERNEL_EPOLL_HOST: {
+        KernelEpollTargetSource *host = &events->host_sources[source.index];
+        return host->generation == source.generation ? &host->watchers : NULL;
+    }
+    default: {
+        KernelEventRecord *event = &events->records[source.index];
+        return kernel_object_same(event->id, source) ? &event->watchers : NULL;
+    }
+    }
+}
+
+// A target source's list for `generation`, emptied when the slot holds a new target now.
+static KernelEpollSourceList *target_list(KernelEpollTargetSource *source, uint32_t generation) {
+    if (source->generation != generation) {
+        source->generation = generation;
+        source->watchers.head = source->watchers.tail = 0;
+    }
+    return &source->watchers;
+}
+
+static void unlink_source(KernelSharedEvents *events, KernelSharedEpollWatch *watch) {
+    KernelEpollSourceList *list = watch->linked ? source_list(events, watch) : NULL;
+    if (list) {
+        uint32_t prev = watch->source_prev, next = watch->source_next;
+        if (prev) events->watches[prev - 1].source_next = next;
+        else list->head = next;
+        if (next) events->watches[next - 1].source_prev = prev;
+        else list->tail = prev;
+    }
+    watch->linked = 0;
 }
 
 static void free_shared_watch(KernelSharedEvents *events, uint32_t *link) {
     uint32_t index = *link;
     KernelSharedEpollWatch *watch = &events->watches[index - 1];
-    if (watch->exclusive_epoll.index) {
-        KernelEpollExclusiveList *source = exclusive_source_list(events, watch);
-        if (source) {
-            uint32_t prev = watch->exclusive_prev, next = watch->exclusive_next;
-            if (prev) events->watches[prev - 1].exclusive_next = next;
-            else source->head = next;
-            if (next) events->watches[next - 1].exclusive_prev = prev;
-            else source->tail = prev;
-        }
-    }
+    unlink_source(events, watch);
     if (watch->target_kind == KERNEL_EPOLL_HOST) {
         KernelHostReady *ready = &events->host_ready[watch->target.index];
         if (ready->generation == watch->target.generation && ready->watchers && !--ready->watchers) {
@@ -265,44 +298,89 @@ static int epoll_has_waiter(Instance *instance, const KernelEventRecord *epoll) 
     return 0;
 }
 
-// The source's ready masks are indexed by read and write access. Idle epolls may
-// receive an event along the way; a matching sleeper ends a selective wake.
-static void exclusive_notify(Instance *instance, KernelEpollExclusiveList *source, uint32_t direction,
-                             const uint32_t ready[2], int broadcast) {
+// Wakes the epolls whose watches on `source` care for `direction`, the events whose readiness rose
+// (0 only refreshes what the exclusive watches have queued), under the events lock. An ordinary
+// watch wakes its epoll, which then looks at what is ready. EPOLLEXCLUSIVE watches go by the
+// source's ready masks (`ready`, indexed by read and write access; NULL treats them as ordinary):
+// idle epolls may receive an event along the way, and a matching sleeper ends a selective wake.
+static void source_notify_depth(Instance *instance, KernelEpollSourceList *source, uint32_t direction,
+                                const uint32_t ready[2], int broadcast, unsigned depth);
+
+// Wakes the waiters of `epoll`, and the epolls that watch it in turn: what makes it readable may
+// make them so. As deep as Linux nests epolls (EP_MAX_NESTS), under the events lock.
+static void wake_epoll(Instance *instance, KernelEventRecord *epoll, unsigned depth) {
+    enum { MAX_NESTS = 4 };
+    kernel_wake_notify(instance->wake, &epoll->wake, GUEST_EVENT_IN);
+    if (depth < MAX_NESTS && atomic_load_explicit(&epoll->watchers.head, memory_order_relaxed))
+        source_notify_depth(instance, &epoll->watchers, GUEST_EVENT_IN, NULL, 0, depth + 1);
+}
+
+static void source_notify(Instance *instance, KernelEpollSourceList *source, uint32_t direction,
+                          const uint32_t ready[2], int broadcast) {
+    source_notify_depth(instance, source, direction, ready, broadcast, 0);
+}
+
+static void source_notify_depth(Instance *instance, KernelEpollSourceList *source, uint32_t direction,
+                                const uint32_t ready[2], int broadcast, unsigned depth) {
     KernelSharedEvents *events = instance->events;
     int selective = !broadcast && (events->waits_used < KERNEL_INSTANCE_EPOLL_WAITERS || events->waits_free);
     int delivered = 0;
+    direction = guest_poll_with_normal(direction);
     for (uint32_t link = source->head; link;) {
         KernelSharedEpollWatch *watch = &events->watches[link - 1];
-        link = watch->exclusive_next;
+        link = watch->source_next;
+        KernelEventRecord *epoll = &events->records[watch->epoll.index];
+        uint32_t interest = watch->event.flags | GUEST_EVENT_HUP | GUEST_EVENT_ERR;
+        if (!watch->exclusive || !ready) {
+            if ((direction & interest) && watch->armed && kernel_object_same(epoll->id, watch->epoll))
+                wake_epoll(instance, epoll, depth);
+            continue;
+        }
         uint32_t mask = (watch->exclusive_access != KOPEN_WRONLY ? ready[0] : 0) |
                         (watch->exclusive_access != KOPEN_RDONLY ? ready[1] : 0);
-        mask &= watch->event.flags | GUEST_EVENT_HUP | GUEST_EVENT_ERR;
+        mask &= interest;
         if (!mask) watch->exclusive_queued = 0;
         if (delivered || !(mask & direction) || !kernel_object_live(instance->objects, watch->target)) continue;
-        KernelEventRecord *epoll = &events->records[watch->exclusive_epoll.index];
-        if (!kernel_object_same(epoll->id, watch->exclusive_epoll)) continue;
+        if (!kernel_object_same(epoll->id, watch->epoll)) continue;
         watch->exclusive_queued = 1;
         delivered = selective && epoll_has_waiter(instance, epoll);
-        kernel_wake_notify(instance->wake, &epoll->wake, GUEST_EVENT_IN);
+        wake_epoll(instance, epoll, depth);
     }
 }
 
-static void eventfd_exclusive_notify(KernelEvent *event, uint32_t direction) {
-    KernelEpollExclusiveList *source = &event->record->exclusive_waiters;
-    if (!source->head) return;
-    uint32_t mask = guest_event_counter_ready(event->record->counter);
-    exclusive_notify(event->instance, source, direction, (uint32_t[2]){mask, mask}, 0);
+// An event's readiness rose by `direction`: the epolls that watch it wake. Without the lock.
+static void event_source_notify(KernelEvent *event, uint32_t direction) {
+    KernelEpollSourceList *source = &event->record->watchers;
+    if (!atomic_load_explicit(&source->head, memory_order_relaxed)) return;
+    events_lock(event->instance);
+    uint32_t mask = event->record->kind == KERNEL_EVENT_COUNTER ? guest_event_counter_ready(event->record->counter)
+                                                                : GUEST_EVENT_IN;
+    source_notify(event->instance, source, direction, (uint32_t[2]){mask, mask}, 0);
+    events_unlock(event->instance);
+}
+
+void kernel_shared_epoll_unix_changed(Instance *instance, uint32_t endpoint, uint32_t events) {
+    if (!instance || !instance->events || endpoint >= KERNEL_UNIX_ENDPOINTS) return;
+    KernelEpollTargetSource *source = &instance->events->unix_sources[endpoint];
+    if (!atomic_load_explicit(&source->watchers.head, memory_order_relaxed)) return;
+    events_lock(instance);
+    source_notify(instance, &source->watchers, events, NULL, 0);
+    events_unlock(instance);
+}
+
+void kernel_shared_epoll_host_changed_locked(Instance *instance, KernelObjectId id, uint32_t events) {
+    KernelEpollTargetSource *source = &instance->events->host_sources[id.index];
+    if (source->generation == id.generation) source_notify(instance, &source->watchers, events, NULL, 0);
 }
 
 void kernel_shared_epoll_fifo_changed(Instance *instance, KernelObjectId source, uint32_t direction, int broadcast) {
     if (!kernel_object_valid(source)) return;
     KernelEpollFifoSource *fifo = &instance->events->fifo_sources[source.index - 1];
-    if (!atomic_load_explicit(&fifo->waiters.head, memory_order_relaxed)) return;
+    if (!atomic_load_explicit(&fifo->watchers.head, memory_order_relaxed)) return;
     events_lock(instance);
     uint32_t ready[2];
     if (fifo->generation == source.generation && kernel_shared_fifo_source_ready(instance, source, ready))
-        exclusive_notify(instance, &fifo->waiters, guest_poll_with_normal(direction), ready, broadcast);
+        source_notify(instance, &fifo->watchers, direction, ready, broadcast);
     events_unlock(instance);
 }
 
@@ -314,7 +392,6 @@ static int64_t eventfd_read(void *obj, void *buf, size_t len, unsigned open_flag
     event_lock(ev);
     int err = guest_event_counter_read(&ev->record->counter, &value);
     if (err == -LINUX_EAGAIN) event_arm(ev);
-    if (!err) eventfd_exclusive_notify(ev, GUEST_EVENT_OUT);
     event_unlock(ev);
     if (err) return err;
     memcpy(buf, &value, sizeof(value));
@@ -331,7 +408,6 @@ static int64_t eventfd_write(void *obj, const void *buf, size_t len, unsigned op
     event_lock(ev);
     int err = guest_event_counter_write(&ev->record->counter, value);
     if (err == -LINUX_EAGAIN) event_arm(ev);
-    if (!err) eventfd_exclusive_notify(ev, GUEST_EVENT_IN);
     event_unlock(ev);
     if (err) return err;
     event_notify(ev, GUEST_EVENT_IN);
@@ -452,6 +528,7 @@ void kernel_timerfd_realtime_changed(Instance *instance) {
             !kernel_object_live(instance->objects, record->id)) continue;
         record->timer.cancelled = 1;
         kernel_wake_notify(instance->wake, &record->wake, GUEST_EVENT_IN);
+        source_notify(instance, &record->watchers, GUEST_EVENT_IN, NULL, 0);
         changed = 1;
     }
     events_unlock(instance);
@@ -1146,37 +1223,63 @@ static int validate_epoll_event(int op, GuestFdResource target, GuestFdEvent *ev
     return 0;
 }
 
-static void link_shared_exclusive(KernelEvent *epoll, uint32_t index) {
+// Puts watch `index` of `epoll` on its source's list (shared_events.h, KernelEpollSourceList), so
+// that the source's changes wake the epoll. A nested epoll's list hears what wakes it (wake_epoll);
+// its process-local watches, which no list sees, the enclosing wait looks at again after a short
+// sleep (shared_epoll_readable), as it did before.
+static void link_shared_source(KernelEvent *epoll, uint32_t index) {
     KernelSharedEvents *events = epoll->instance->events;
     KernelSharedEpollWatch *watch = &events->watches[index - 1];
-    KernelEpollExclusiveList *list;
-    uint32_t ready;
+    KernelEpollSourceList *list;
+    uint32_t ready = 0;
     unsigned access = KOPEN_RDWR;
-    if (watch->target_kind == KERNEL_EPOLL_FIFO) {
-        if (!kernel_shared_fifo_watch_source(epoll->instance, watch->target, &watch->exclusive_source, &access, &ready))
-            return;
-        KernelEpollFifoSource *fifo = &events->fifo_sources[watch->exclusive_source.index - 1];
-        list = &fifo->waiters;
-        if (fifo->generation != watch->exclusive_source.generation) {
-            fifo->generation = watch->exclusive_source.generation;
+    int selective = 0;
+    watch->epoll = epoll->id;
+    switch (watch->target_kind) {
+    case KERNEL_EPOLL_FIFO: {
+        if (!kernel_shared_fifo_watch_source(epoll->instance, watch->target, &watch->source, &access, &ready)) return;
+        KernelEpollFifoSource *fifo = &events->fifo_sources[watch->source.index - 1];
+        list = &fifo->watchers;
+        if (fifo->generation != watch->source.generation) {
+            fifo->generation = watch->source.generation;
             list->head = list->tail = 0;
         }
-    } else if (watch->target_kind == KERNEL_EPOLL_EVENT &&
-               events->records[watch->target.index].kind == KERNEL_EVENT_COUNTER) {
-        KernelEventRecord *counter = &events->records[watch->target.index];
-        watch->exclusive_source = watch->target;
-        list = &counter->exclusive_waiters;
-        ready = guest_event_counter_ready(counter->counter);
-    } else {
-        return;
+        selective = 1;
+        break;
     }
-    watch->exclusive_epoll = epoll->id;
-    watch->exclusive_access = (uint8_t)access;
-    watch->exclusive_queued = (ready & (watch->event.flags | GUEST_EVENT_HUP | GUEST_EVENT_ERR)) != 0;
-    watch->exclusive_prev = list->tail;
-    if (list->tail) events->watches[list->tail - 1].exclusive_next = index;
-    else list->head = index;
+    case KERNEL_EPOLL_UNIX: {
+        uint32_t generation, endpoint = kernel_unix_ref_endpoint(watch->target.index, &generation);
+        if (endpoint >= KERNEL_UNIX_ENDPOINTS) return;
+        watch->source = (KernelObjectId){.index = endpoint, .generation = generation};
+        list = target_list(&events->unix_sources[endpoint], generation);
+        break;
+    }
+    case KERNEL_EPOLL_HOST:
+        watch->source = watch->target;
+        list = target_list(&events->host_sources[watch->target.index], watch->target.generation);
+        break;
+    default: {
+        KernelEventRecord *record = &events->records[watch->target.index];
+        watch->source = watch->target;
+        list = &record->watchers;
+        if (record->kind == KERNEL_EVENT_COUNTER) {
+            ready = guest_event_counter_ready(record->counter);
+            selective = 1;
+        }
+        break;
+    }
+    }
+    if (watch->exclusive && selective) {
+        watch->selective = 1;
+        watch->exclusive_access = (uint8_t)access;
+        watch->exclusive_queued = (ready & (watch->event.flags | GUEST_EVENT_HUP | GUEST_EVENT_ERR)) != 0;
+    }
+    watch->source_next = 0;
+    watch->source_prev = list->tail;
+    if (list->tail) events->watches[list->tail - 1].source_next = index;
+    else atomic_store_explicit(&list->head, index, memory_order_relaxed);
     list->tail = index;
+    watch->linked = 1;
 }
 
 static int shared_epoll_ctl(KernelEvent *ep, int op, int fd, GuestFdResource resource,
@@ -1212,10 +1315,11 @@ static int shared_epoll_ctl(KernelEvent *ep, int op, int fd, GuestFdResource res
         if (!result) {
             KernelSharedEpollWatch *watch = &events->watches[*link - 1];
             uint32_t next = watch->next;
+            if (op == GUEST_EVENT_MOD) unlink_source(events, watch); // linked again below
             *watch = (KernelSharedEpollWatch){.next = next, .target = target, .fd = fd, .event = event,
                                              .armed = 1, .initial_edge = 1, .exclusive = (uint8_t)exclusive,
                                              .target_kind = (uint8_t)kind};
-            if (exclusive) link_shared_exclusive(ep, *link);
+            link_shared_source(ep, *link);
             if (kind == KERNEL_EPOLL_HOST && op == GUEST_EVENT_ADD) {
                 KernelHostReady *ready = &events->host_ready[target.index];
                 if (ready->generation != target.generation)
@@ -1224,9 +1328,10 @@ static int shared_epoll_ctl(KernelEvent *ep, int op, int fd, GuestFdResource res
             }
         }
     }
+    // Its waiters look again, and the epolls that watch it: the new watch may make it readable.
+    if (!result) wake_epoll(ep->instance, ep->record, 0);
     event_unlock(ep);
     if (!result) {
-        kernel_wake_notify(ep->instance->wake, &ep->record->wake, GUEST_EVENT_IN);
         kernel_wake_notify(ep->instance->wake, &events->changed, GUEST_EVENT_IN);
         if (kind == KERNEL_EPOLL_HOST)
             kernel_wake_notify(ep->instance->wake, &events->host_requests, GUEST_EVENT_IN);
@@ -1676,7 +1781,7 @@ static int shared_watch_ready(SharedEpollScan *scan, KernelSharedEpollWatch *wat
         generation_out = atomic_load(&target->wake.out);
     }
     ready &= watch->event.flags | GUEST_EVENT_ERR | GUEST_EVENT_HUP;
-    if (watch->exclusive_epoll.index) {
+    if (watch->selective) {
         if (!watch->exclusive_queued) ready = 0;
         if (consume && (watch->event.flags & GUEST_EVENT_EDGE)) watch->exclusive_queued = 0;
     } else if (edge_triggered) {
@@ -1761,7 +1866,10 @@ static int64_t epoll_poll_deadline(void *obj, uint32_t interest) {
     return epoll_poll_ready(obj, &deadline, NULL) ? kernel_clock_monotonic_ns() : deadline;
 }
 
-enum { EPOLL_WAIT_EXCLUSIVE = 1, EPOLL_WAIT_BROADCAST = 2 };
+// What a wait's shared watches need to wake it: their sources' lists, which wake the epoll itself
+// (PRECISE); any change in the instance (BROADCAST: a watch on no list); and, for EPOLLEXCLUSIVE
+// watches on a FIFO or an eventfd, the waiter registered so that one wake is delivered once.
+enum { EPOLL_WAIT_PRECISE = 1, EPOLL_WAIT_BROADCAST = 2, EPOLL_WAIT_SELECTIVE = 4 };
 
 static size_t shared_epoll_collect(KernelEpoll *epoll, GuestFdEvent *out, size_t capacity, int64_t *deadline,
                                    unsigned *wait_sources) {
@@ -1779,7 +1887,8 @@ static size_t shared_epoll_collect(KernelEpoll *epoll, GuestFdEvent *out, size_t
             continue;
         }
         link = &watch->next;
-        *wait_sources |= watch->exclusive_epoll.index ? EPOLL_WAIT_EXCLUSIVE : EPOLL_WAIT_BROADCAST;
+        *wait_sources |= (watch->linked ? EPOLL_WAIT_PRECISE : EPOLL_WAIT_BROADCAST) |
+                         (watch->selective ? EPOLL_WAIT_SELECTIVE : 0);
         if (ready) {
             out[count++] = (GuestFdEvent){.flags = ready, .data = watch->event.data};
             watch->initial_edge = 0;
@@ -1850,7 +1959,7 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
         if (changed) {
             refresh_epoll_host_ready(reg, ep->shared, ep_ref);
             count = shared_epoll_collect(ep, events, capacity, &effective_deadline_ns, &wait_sources);
-            if (wait_sources == EPOLL_WAIT_EXCLUSIVE) changed = NULL;
+            if (!(wait_sources & EPOLL_WAIT_BROADCAST)) changed = NULL;
         }
         size_t host_sock_count = 0;
         int has_other_native = 0;
@@ -2023,7 +2132,7 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, int epfd, GuestFdEvent *even
         }
 
         uint32_t shared_wait = 0;
-        if (!any_ready_after_sub && (wait_sources & EPOLL_WAIT_EXCLUSIVE))
+        if (!any_ready_after_sub && (wait_sources & EPOLL_WAIT_SELECTIVE))
             shared_wait = shared_epoll_begin_wait(ep->shared, epoll_seen);
         if (epoll_wake && epoll_seen != atomic_load(&epoll_wake->in)) any_ready_after_sub = 1;
         if (any_ready_after_sub) {

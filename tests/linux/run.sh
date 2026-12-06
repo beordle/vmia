@@ -58,6 +58,7 @@ sh "$runtime/tools/build_linux.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/escape.c" -o "$out/escape"
 # 32-bit code in a 64-bit process (arch/x86_64/compat.h): fixed-address, below 4 GiB.
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/compat.c" -o "$out/compat"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/compat_fuzz.c" -o "$out/compat_fuzz"
 # Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
 # Process creation under load: fork, exec, vfork and posix_spawn, many times over.
@@ -217,6 +218,12 @@ expect_line "shadow-shm" stdout PASSED
 # holds on the host kernel; with the worker, the checks that fail must be the known gaps
 # (scope_expected_failures.txt), which stay visible there.
 expect scope-host 0 "$out/scope"
+# TCP and UDP sockets in SCM_RIGHTS, to a process that did not inherit them (Wine's clients hand
+# their sockets to its server so): the broker keeps the sender's descriptor for the receiver.
+expect scope-inet-rights-host 0 "$out/scope" --inet-rights
+expect_line scope-inet-rights-host stdout DONE
+expect shadow-scope-inet-rights 0 "$worker" "$out/scope" --inet-rights
+expect_line shadow-scope-inet-rights stdout DONE
 if selected shadow-scope; then
     . "$here/known_failures.sh"
     status=0
@@ -383,6 +390,24 @@ for cpu in '' x86-64-v2; do
         failed="$failed $test_name-output"
     fi
 done
+# Random 32-bit code (tests/linux/compat_fuzz.c): registers, flags, x87 and vector state, memory and
+# the signals it raises, against the host kernel's, case by case, with the vector instructions the
+# host's CPU has. Not yet: FXSAVE and XSAVE images (fpenv, xsave), TF (tf), INT 0x80 system calls
+# other than set_thread_area (int80); and code that writes the rest of its own block once its page
+# is checked (smc; engine/shadow/watch.h).
+fuzz_isa=sse
+grep -qw avx2 /proc/cpuinfo && fuzz_isa=avx2
+grep -qw avx512f /proc/cpuinfo && fuzz_isa=avx512
+fuzz_args="seed=1 count=400 isa=$fuzz_isa skip=fpenv,xsave,tf,int80,smc"
+# shellcheck disable=SC2086
+expect shadow-compat-fuzz-native 0 "$out/compat_fuzz" $fuzz_args
+# shellcheck disable=SC2086
+expect shadow-compat-fuzz 0 "$worker" "$out/compat_fuzz" $fuzz_args
+if selected shadow-compat-fuzz && ! cmp -s "$out/shadow-compat-fuzz-native.out" "$out/shadow-compat-fuzz.out"; then
+    printf 'shadow-compat-fuzz: FAILED (output differs from the host kernel'"'"'s)\n'
+    diff "$out/shadow-compat-fuzz-native.out" "$out/shadow-compat-fuzz.out" | head -n 10 | sed 's/^/    /'
+    failed="$failed shadow-compat-fuzz-output"
+fi
 
 # A root file system of the guest's own, which its paths, ".." and symbolic links cannot leave.
 root=$out/root
@@ -908,7 +933,7 @@ for program in snapshot snapshot_dynamic; do
     expect "$test_name" 0 "$worker" --restore "$out/$test_name.snap"
     expect_line "$test_name" stdout 'count 59'
     expect_line "$test_name" stdout done
-    if grep -qx 'count 0' "$out/$test_name.out"; then
+    if selected "$test_name" && grep -qx 'count 0' "$out/$test_name.out"; then
         printf '%s: FAILED (the restored process started over)\n' "$test_name"
         failed="$failed $test_name-continued"
     fi
@@ -974,7 +999,7 @@ snapshot_run "$test_name" 'count 10' env ELFRUN_EGRESS=socks5://127.0.0.1:9 \
 expect "$test_name-no-rules" 125 "$worker" --restore "$out/$test_name.snap"
 expect_line "$test_name-no-rules" stderr '.*restore it with the DNS setting it ran with.*'
 expect "$test_name" 0 fake_ip "$worker" --restore "$out/$test_name.snap"
-expect_line "$test_name" stdout "again $(sed -n 's/^before //p' "$out/$test_name-run.out")"
+selected "$test_name" && expect_line "$test_name" stdout "again $(sed -n 's/^before //p' "$out/$test_name-run.out")"
 expect_line "$test_name" stdout 'after 198\.18\..*'
 # An overlay root of host directories is saved as its layers; the restoring worker is given them
 # again, and refuses without an overlay there.

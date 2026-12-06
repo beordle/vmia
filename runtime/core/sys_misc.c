@@ -11,6 +11,7 @@
 #include "core/task/sys_cred.h"
 #include "core/fd/sys_file.h"
 #include "core/task/sys_process.h"
+#include "core/task/sys_task.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -64,17 +65,7 @@ int64_t sysinfo_guest(const GuestMemory *memory, uint64_t address) {
     return 0;
 }
 
-static char guest_comm_name[16] = "vmia";
-
-void kernel_comm_get(char out[16]) { memcpy(out, guest_comm_name, sizeof(guest_comm_name)); }
-
-void kernel_comm_set(const char *name) {
-    size_t i = 0;
-    for (; i < 15 && name[i]; ++i) guest_comm_name[i] = name[i];
-    guest_comm_name[i] = '\0';
-}
-
-int64_t prctl_guest(const GuestMemory *memory, const uint64_t args[6]) {
+int64_t prctl_guest(const uint64_t args[6]) {
     int opt = (int)(uint32_t)args[0];
     switch (opt) {
     case 1: // PR_SET_PDEATHSIG
@@ -86,28 +77,34 @@ int64_t prctl_guest(const GuestMemory *memory, const uint64_t args[6]) {
         return 1;
     case 30: // PR_GET_TIMERSLACK
         return 50000;
-    case 15: { // PR_SET_NAME
-        if (guest_memory_prefix(memory, (GuestAddress){args[1]}, 1, GUEST_READ) < 1) return -LINUX_EFAULT;
-        const char *src = guest_memory_data(memory, args[1]);
-        size_t i = 0;
-        for (; i < 15 && src[i]; ++i) guest_comm_name[i] = src[i];
-        guest_comm_name[i] = '\0';
-        return 0;
-    }
-    case 16: { // PR_GET_NAME
-        if (guest_memory_prefix(memory, (GuestAddress){args[1]}, 16, GUEST_WRITE) != 16) return -LINUX_EFAULT;
-        memcpy(guest_memory_data(memory, args[1]), guest_comm_name, 16);
-        return 0;
-    }
     default:
         return -LINUX_EINVAL;
     }
 }
 
+// PR_SET_NAME and PR_GET_NAME: the calling thread's name (KernelTask.comm), as on Linux. A new
+// name is up to 16 bytes of guest memory, cut at its NUL or the 16th byte.
+static int64_t thread_name(KernelTask *task, int setting, uint64_t address) {
+    const GuestMemory *memory = task->process->memory;
+    if (!setting) {
+        if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(task->comm), GUEST_WRITE) != sizeof(task->comm))
+            return -LINUX_EFAULT;
+        memcpy(guest_memory_data(memory, address), task->comm, sizeof(task->comm));
+        return 0;
+    }
+    char name[sizeof(task->comm)] = {0};
+    size_t readable = guest_memory_prefix(memory, (GuestAddress){address}, sizeof(name) - 1, GUEST_READ);
+    if (!readable) return -LINUX_EFAULT;
+    memcpy(name, guest_memory_data(memory, address), readable);
+    if (readable < sizeof(name) - 1 && !memchr(name, 0, readable)) return -LINUX_EFAULT; // runs off the mapping
+    kernel_task_set_comm(task, name);
+    return 0;
+}
+
 // prctl: the credential options are core/task/sys_cred.h's, the subreaper the process table's, the rest
 // prctl_guest's.
 int64_t prctl_task(KernelTask *task, const uint64_t args[6]) {
-    enum { PR_GET_DUMPABLE = 3, PR_SET_DUMPABLE = 4, PR_SET_NAME = 15, PR_SET_CHILD_SUBREAPER = 36,
+    enum { PR_GET_DUMPABLE = 3, PR_SET_DUMPABLE = 4, PR_SET_NAME = 15, PR_GET_NAME = 16, PR_SET_CHILD_SUBREAPER = 36,
            PR_GET_CHILD_SUBREAPER = 37 };
     int option = (int)(uint32_t)args[0];
     if (option == 21) return kernel_seccomp_mode(task); // PR_GET_SECCOMP
@@ -132,10 +129,8 @@ int64_t prctl_task(KernelTask *task, const uint64_t args[6]) {
     }
     if ((option == PR_SET_CHILD_SUBREAPER || option == PR_GET_CHILD_SUBREAPER) && kernel_process_table(task->process))
         return kernel_child_subreaper(task, option == PR_SET_CHILD_SUBREAPER, args[1]);
-    int64_t result = prctl_guest(task->process->memory, args);
-    // The thread's new name is what other processes see in /proc/PID/comm.
-    if (option == PR_SET_NAME && !result && table) kernel_ptable_set_comm(table, task->tid, guest_comm_name);
-    return result;
+    if (option == PR_SET_NAME || option == PR_GET_NAME) return thread_name(task, option == PR_SET_NAME, args[1]);
+    return prctl_guest(args);
 }
 
 // sched_getaffinity (pid, len, mask): every CPU the guest is shown (kernel_online_cpus), in a mask

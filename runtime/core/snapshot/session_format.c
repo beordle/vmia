@@ -97,8 +97,8 @@ int snapshot_session_write(SnapshotWriter *writer, const SnapshotMember *members
                 snapshot_put_u32(writer, entry->pipe.size);
                 if (entry->pipe.size) snapshot_put_bytes(writer, entry->pipe.held, entry->pipe.size);
             } else if (entry->pipe_id) {
-                // The end as it was, but for the pipe it names (the session's) and the bytes the pipe
-                // held, which that pipe's object has now.
+                // The end as the member saved it (flags, capacity, owner), naming the session's pipe;
+                // the bytes it held are the pipe's.
                 KernelSnapshotHostPipe end = entry->pipe;
                 end.pipe = entry->pipe_id;
                 end.size = 0;
