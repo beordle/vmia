@@ -6,6 +6,9 @@
 #include "../errno_map.h"
 #include "core/fd/fd_events.h"
 #include "core/snapshot/snapshot.h"
+#include "core/fd/shared_status.h"
+#include "core/instance/instance.h"
+#include "core/task/task.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,33 +50,131 @@ static void generated_statfs(KernelStatfs *out, int64_t fs_magic) {
     out->f_namelen = 255;
 }
 
+// ---- Generated text -----------------------------------------------------------------------------
+//
+// A generated file is the text made when it was opened (or first read), its offset and its status
+// flags. They stay the process's until a second process holds the open description (fork,
+// SCM_RIGHTS, an exec's handoff: KernelFileOps.share, .fork_prepare); then the text moves into an
+// unnamed file of the instance's tmpfs (kernel_tmpfs_text_create), whose instance description keeps
+// the offset and the flags for every holder, and the file reads through it. What the file is (its
+// inode number, its file system and that file system's magic, a directory's path) never changes
+// and goes with it: the receiver's file system makes the same file again (kernel_generated_adopt).
+// Linux makes the text again at each read from the start; the text stays the one made at open,
+// which is what the receiver of another process's /proc file can read at all (that process's
+// memory is not its own) and what one offset can move through.
+
+static struct Instance *current_instance(void) {
+    return kernel_current && kernel_current->process ? kernel_current->process->instance : NULL;
+}
+
+int kernel_text_shared(const KernelGeneratedText *text) { return text->shared.ops != NULL; }
+
+int64_t kernel_text_pread(KernelGeneratedText *text, void *buffer, size_t length, int64_t offset) {
+    if (kernel_text_shared(text)) return text->shared.ops->pread(text->shared.metadata, buffer, length, offset);
+    if (offset < 0) return -LINUX_EINVAL;
+    if ((size_t)offset >= text->size || !length) return 0;
+    size_t available = text->size - (size_t)offset;
+    if (length > available) length = available;
+    memcpy(buffer, text->data + offset, length);
+    return (int64_t)length;
+}
+
+int64_t kernel_text_read(KernelGeneratedText *text, void *buffer, size_t length) {
+    if (kernel_text_shared(text)) return text->shared.ops->read(text->shared.metadata, buffer, length, 0);
+    int64_t count = kernel_text_pread(text, buffer, length, text->offset);
+    if (count > 0) text->offset += count;
+    return count;
+}
+
+int64_t kernel_text_lseek(KernelGeneratedText *text, int64_t offset, int whence) {
+    if (kernel_text_shared(text)) return text->shared.ops->lseek(text->shared.metadata, offset, whence);
+    int64_t base;
+    if (whence == 0) base = 0;
+    else if (whence == 1) base = text->offset;
+    else if (whence == 2) base = (int64_t)text->size;
+    else return -LINUX_EINVAL;
+    int64_t next;
+    if (__builtin_add_overflow(base, offset, &next) || next < 0) return -LINUX_EINVAL;
+    text->offset = next;
+    return next;
+}
+
+unsigned kernel_text_flags(const KernelGeneratedText *text) {
+    return kernel_text_shared(text) ? (unsigned)text->shared.ops->get_flags(text->shared.metadata) : text->flags;
+}
+
+int kernel_text_set_flags(KernelGeneratedText *text, unsigned flags) {
+    unsigned kept = kernel_text_flags(text) & ~(unsigned)KOPEN_NONBLOCK;
+    flags = kept | (flags & KOPEN_NONBLOCK);
+    if (kernel_text_shared(text)) return text->shared.ops->set_flags(text->shared.metadata, flags);
+    text->flags = flags;
+    return 0;
+}
+
+int kernel_text_share(KernelGeneratedText *text, int create, KernelObjectId *id) {
+    if (!kernel_text_shared(text)) {
+        if (!create) return 0;
+        int made = kernel_tmpfs_text_create(current_instance(), text->data, text->size, text->flags, text->offset,
+                                            &text->shared, id);
+        if (made <= 0) return made;
+        free(text->data);
+        text->data = NULL;
+        if (text->wrapper && text->shared.ops->description_created)
+            text->shared.ops->description_created(text->shared.metadata, text->wrapper);
+    }
+    return kernel_tmpfs_share_file(&text->shared, NULL, 0, id);
+}
+
+void kernel_text_created(KernelGeneratedText *text, GuestFileDescription *wrapper) {
+    text->wrapper = wrapper;
+    if (kernel_text_shared(text) && text->shared.ops->description_created)
+        text->shared.ops->description_created(text->shared.metadata, wrapper);
+}
+
+int kernel_text_fork_prepare(KernelGeneratedText *text, int32_t child, int undo) {
+    KernelObjectId id;
+    int shared = undo ? kernel_text_shared(text) : kernel_text_share(text, 1, &id);
+    return shared > 0 ? text->shared.ops->fork_prepare(text->shared.metadata, child, undo) : shared;
+}
+
+int kernel_text_after_fork(KernelGeneratedText *text, int in_child) {
+    return kernel_text_shared(text) && text->shared.ops->after_fork
+               ? text->shared.ops->after_fork(text->shared.metadata, in_child) : 0;
+}
+
+void kernel_text_close(KernelGeneratedText *text) {
+    if (kernel_text_shared(text)) guest_resource_close(text->shared);
+    free(text->data);
+    *text = (KernelGeneratedText){0};
+}
+
+int kernel_text_adopt(KernelGeneratedText *text, struct Instance *instance, KernelObjectId id) {
+    GuestFdResource shared;
+    int error = kernel_tmpfs_adopt_description(instance, id, NULL, &shared);
+    KernelStat status;
+    if (!error && (error = shared.ops->stat(shared.metadata, &status))) guest_resource_close(shared);
+    if (error) return error;
+    *text = (KernelGeneratedText){.size = (size_t)status.size, .shared = shared};
+    return 0;
+}
+
 // ---- Generated files --------------------------------------------------------------------------
 
 typedef struct {
-    char *data;
-    size_t size;
-    int64_t offset;
+    KernelGeneratedText text;
     uint64_t ino;
     int64_t fs_magic;
-    unsigned open_flags;
+    const KernelFsOps *fs_ops; // the file system that made it (KernelFsOps.owns), or NULL
+    const void *fs;
 } Blob;
 
 static int64_t blob_pread(void *object, void *buffer, size_t length, int64_t offset) {
-    Blob *blob = object;
-    if (offset < 0) return -LINUX_EINVAL;
-    if ((size_t)offset >= blob->size || !length) return 0;
-    size_t available = blob->size - (size_t)offset;
-    if (length > available) length = available;
-    memcpy(buffer, blob->data + offset, length);
-    return (int64_t)length;
+    return kernel_text_pread(&((Blob *)object)->text, buffer, length, offset);
 }
 
 static int64_t blob_read(void *object, void *buffer, size_t length, unsigned open_flags) {
     (void)open_flags;
-    Blob *blob = object;
-    int64_t count = blob_pread(object, buffer, length, blob->offset);
-    if (count > 0) blob->offset += count;
-    return count;
+    return kernel_text_read(&((Blob *)object)->text, buffer, length);
 }
 
 static int64_t blob_write(void *object, const void *buffer, size_t length, unsigned open_flags) {
@@ -82,25 +183,12 @@ static int64_t blob_write(void *object, const void *buffer, size_t length, unsig
 }
 
 static int64_t blob_lseek(void *object, int64_t offset, int whence) {
-    Blob *blob = object;
-    int64_t base;
-    if (whence == 0) base = 0;
-    else if (whence == 1) base = blob->offset;
-    else if (whence == 2) base = (int64_t)blob->size;
-    else return -LINUX_EINVAL;
-    int64_t next;
-    if (__builtin_add_overflow(base, offset, &next) || next < 0) return -LINUX_EINVAL;
-    blob->offset = next;
-    return next;
+    return kernel_text_lseek(&((Blob *)object)->text, offset, whence);
 }
 
-static int blob_get_flags(void *object) { return (int)((Blob *)object)->open_flags; }
+static int blob_get_flags(void *object) { return (int)kernel_text_flags(&((Blob *)object)->text); }
 
-static int blob_set_flags(void *object, unsigned flags) {
-    Blob *blob = object;
-    blob->open_flags = (blob->open_flags & KOPEN_ACCMODE) | (flags & KOPEN_NONBLOCK);
-    return 0;
-}
+static int blob_set_flags(void *object, unsigned flags) { return kernel_text_set_flags(&((Blob *)object)->text, flags); }
 
 static int blob_stat(void *object, KernelStat *out) {
     Blob *blob = object;
@@ -108,7 +196,7 @@ static int blob_stat(void *object, KernelStat *out) {
     out->ino = blob->ino;
     out->mode = 0100444u;
     out->nlink = 1; // root's, as the kernel's files are
-    out->size = (int64_t)blob->size;
+    out->size = (int64_t)blob->text.size;
     out->blksize = 4096;
     out->blocks = (out->size + 511) / 512;
     return 0;
@@ -121,22 +209,52 @@ static int blob_statfs(void *object, KernelStatfs *out) {
 
 static void blob_close(void *object) {
     Blob *blob = object;
-    free(blob->data);
+    kernel_text_close(&blob->text);
     free(blob);
 }
 
+static int blob_share(void *object, int create, KernelObjectId *id, uint64_t *identity) {
+    Blob *blob = object;
+    if (!blob->fs_ops) return 0; // no file system makes it again elsewhere
+    *identity = blob->ino;
+    return kernel_text_share(&blob->text, create, id);
+}
+
+static void blob_description_created(void *object, GuestFileDescription *wrapper) {
+    kernel_text_created(&((Blob *)object)->text, wrapper);
+}
+
+static int blob_fork_prepare(void *object, int32_t child, int undo) {
+    Blob *blob = object;
+    return blob->fs_ops ? kernel_text_fork_prepare(&blob->text, child, undo) : 0;
+}
+
+static int blob_after_fork(void *object, int in_child) { return kernel_text_after_fork(&((Blob *)object)->text, in_child); }
+
 // Snapshot: a generated file is the text it was generated with when it was opened, which a
 // restore gives back as it was, read as far as it was (procfs, sysfs, the /etc identity files).
+int kernel_text_snapshot(KernelGeneratedText *text, uint64_t ino, int64_t fs_magic, SnapshotWriter *out) {
+    char *bytes = malloc(text->size ? text->size : 1);
+    if (!bytes) return -LINUX_ENOMEM;
+    int64_t read = kernel_text_pread(text, bytes, text->size, 0);
+    int64_t offset = kernel_text_lseek(text, 0, 1);
+    int error = read < 0 ? (int)read : read != (int64_t)text->size ? -LINUX_EIO : offset < 0 ? (int)offset : 0;
+    if (!error) {
+        snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_GENERATED);
+        snapshot_put_u64(out, ino);
+        snapshot_put_u64(out, (uint64_t)fs_magic);
+        snapshot_put_u32(out, kernel_text_flags(text));
+        snapshot_put_u64(out, (uint64_t)offset);
+        snapshot_put_u64(out, text->size);
+        snapshot_put_bytes(out, bytes, text->size);
+    }
+    free(bytes);
+    return error;
+}
+
 static int blob_snapshot(void *object, SnapshotWriter *out) {
     Blob *blob = object;
-    snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_GENERATED);
-    snapshot_put_u64(out, blob->ino);
-    snapshot_put_u64(out, (uint64_t)blob->fs_magic);
-    snapshot_put_u32(out, blob->open_flags);
-    snapshot_put_u64(out, (uint64_t)blob->offset);
-    snapshot_put_u64(out, blob->size);
-    snapshot_put_bytes(out, blob->data, blob->size);
-    return 0;
+    return kernel_text_snapshot(&blob->text, blob->ino, blob->fs_magic, out);
 }
 
 static const KernelFileOps blob_ops;
@@ -159,8 +277,8 @@ static int blob_restore(KernelSnapshotRestore *restore, uint32_t version, Snapsh
         return -LINUX_ENOMEM;
     }
     memcpy(data, bytes, (size_t)size);
-    *blob = (Blob){.data = data, .size = (size_t)size, .offset = offset, .ino = ino, .fs_magic = fs_magic,
-                   .open_flags = open_flags};
+    *blob = (Blob){.text = {.data = data, .size = (size_t)size, .offset = offset, .flags = open_flags}, .ino = ino,
+                   .fs_magic = fs_magic};
     *out = (GuestFdResource){.metadata = blob, .kind = GUEST_FILE_KERNEL, .ops = &blob_ops};
     return 0;
 }
@@ -188,11 +306,16 @@ static const KernelFileOps blob_ops = {
     .set_flags = blob_set_flags,
     .stat = blob_stat,
     .statfs = blob_statfs,
+    .description_created = blob_description_created,
+    .fork_prepare = blob_fork_prepare,
+    .after_fork = blob_after_fork,
+    .share = blob_share,
+    .remade_by = KERNEL_REMADE_BY_MOUNT,
     .close = blob_close,
 };
 
-int kernel_blob_open(char *data, size_t size, uint64_t ino, int64_t fs_magic, uint64_t kflags,
-                     KernelOpened *out) {
+int kernel_blob_open(const KernelFsOps *fs_ops, const void *fs, char *data, size_t size, uint64_t ino,
+                     int64_t fs_magic, uint64_t kflags, KernelOpened *out) {
     int error = 0;
     if ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY && !(kflags & KOPEN_PATH)) error = -LINUX_EACCES;
     else if (kflags & KOPEN_DIRECTORY) error = -LINUX_ENOTDIR;
@@ -203,57 +326,104 @@ int kernel_blob_open(char *data, size_t size, uint64_t ino, int64_t fs_magic, ui
         return error;
     }
     *blob = (Blob){
-        .data = data,
-        .size = size,
+        .text = {.data = data, .size = size,
+                 .flags = (unsigned)(kflags & (KOPEN_ACCMODE | KOPEN_NONBLOCK | KOPEN_PATH))},
         .ino = ino,
         .fs_magic = fs_magic,
-        .open_flags = (unsigned)(kflags & (KOPEN_ACCMODE | KOPEN_NONBLOCK | KOPEN_PATH)),
+        .fs_ops = fs_ops,
+        .fs = fs,
     };
     *out = (KernelOpened){.resource = {.metadata = blob, .kind = GUEST_FILE_KERNEL, .ops = &blob_ops}};
     return 0;
 }
 
-// ---- Directory listings -----------------------------------------------------------------------
-
+// A generated directory: its entries and how far a reader is, the process's until a second process
+// holds the open description; then its entries, after a header that says what the directory is,
+// are the text of the instance's (as a generated file's, "Generated text"), and the position is
+// the text's offset: a record's start.
 typedef struct {
-    KernelDirEntry *entries;
+    KernelDirEntry *entries; // until shared
+    size_t count;
+    size_t position; // until shared
     uintptr_t tag;
     uint32_t owner[2];
-    size_t count;
-    size_t position;
     uint64_t ino;
     int64_t fs_magic;
-    unsigned open_flags;
-    const void *fs;
+    const KernelFsOps *fs_ops; // the file system that made it (KernelFsOps.owns), or NULL
+    const void *fs;            // what kernel_generated_node_of answers for
     char *path;
+    KernelGeneratedText text; // flags; once shared, everything that moves
+    size_t base;              // where the entries start in the text
 } Listing;
+
+// The shared text: this header, the path (NUL-terminated, padded to 8 bytes), the entries.
+typedef struct {
+    uint64_t tag;
+    uint32_t owner[2];
+    uint32_t count, path_length;
+} ListingHeader;
+
+static size_t listing_base(size_t path_length) {
+    return sizeof(ListingHeader) + ((path_length + 1 + 7) & ~(size_t)7);
+}
 
 static int64_t listing_read(void *object, void *buffer, size_t length, unsigned open_flags) {
     (void)object; (void)buffer; (void)length; (void)open_flags;
     return -LINUX_EISDIR;
 }
 
+// The entry at `index`, from wherever the entries are: 1, 0 past the last, or a negative errno.
+static int listing_entry(Listing *listing, size_t index, KernelDirEntry *out) {
+    if (index >= listing->count) return 0;
+    if (!kernel_text_shared(&listing->text)) {
+        *out = listing->entries[index];
+        return 1;
+    }
+    int64_t read = kernel_text_pread(&listing->text, out, sizeof(*out), (int64_t)(listing->base + index * sizeof(*out)));
+    return read == (int64_t)sizeof(*out) ? 1 : read < 0 ? (int)read : -LINUX_EIO;
+}
+
+static int64_t listing_tell(Listing *listing) {
+    if (!kernel_text_shared(&listing->text)) return (int64_t)listing->position;
+    int64_t offset = kernel_text_lseek(&listing->text, 0, 1);
+    return offset < 0 ? offset : (offset - (int64_t)listing->base) / (int64_t)sizeof(KernelDirEntry);
+}
+
+static int64_t listing_move(Listing *listing, size_t position) {
+    if (!kernel_text_shared(&listing->text)) {
+        listing->position = position;
+        return (int64_t)position;
+    }
+    int64_t offset = kernel_text_lseek(&listing->text, (int64_t)(listing->base + position * sizeof(KernelDirEntry)), 0);
+    return offset < 0 ? offset : (int64_t)position;
+}
+
 static int64_t listing_getdents(void *object, void *buffer, size_t capacity) {
     Listing *listing = object;
-    size_t written = 0;
-    while (listing->position < listing->count) {
-        const KernelDirEntry *entry = &listing->entries[listing->position];
-        size_t record = kernel_dirent64((uint8_t *)buffer + written, capacity - written, entry->ino,
-                                        (int64_t)(listing->position + 1), entry->type, entry->name);
-        if (!record) return written ? (int64_t)written : -LINUX_EINVAL;
+    int64_t at = listing_tell(listing);
+    if (at < 0) return at;
+    size_t position = (size_t)at, written = 0;
+    KernelDirEntry entry;
+    int found;
+    while ((found = listing_entry(listing, position, &entry)) > 0) {
+        size_t record = kernel_dirent64((uint8_t *)buffer + written, capacity - written, entry.ino,
+                                        (int64_t)(position + 1), entry.type, entry.name);
+        if (!record) {
+            if (!written) return -LINUX_EINVAL;
+            break;
+        }
         written += record;
-        ++listing->position;
+        ++position;
     }
-    return (int64_t)written;
+    if (found < 0 && !written) return found;
+    int64_t moved = listing_move(listing, position);
+    return moved < 0 ? moved : (int64_t)written;
 }
 
 static int64_t listing_lseek(void *object, int64_t offset, int whence) {
     Listing *listing = object;
-    if (whence == 0 && offset >= 0 && (uint64_t)offset <= listing->count) {
-        listing->position = (size_t)offset;
-        return offset;
-    }
-    if (whence == 1 && offset == 0) return (int64_t)listing->position;
+    if (whence == 0 && offset >= 0 && (uint64_t)offset <= listing->count) return listing_move(listing, (size_t)offset);
+    if (whence == 1 && offset == 0) return listing_tell(listing);
     return -LINUX_EINVAL;
 }
 
@@ -272,13 +442,70 @@ static int listing_statfs(void *object, KernelStatfs *out) {
     return 0;
 }
 
-static int listing_get_flags(void *object) { return (int)((Listing *)object)->open_flags; }
+static int listing_get_flags(void *object) { return (int)kernel_text_flags(&((Listing *)object)->text); }
+
+static int listing_set_flags(void *object, unsigned flags) {
+    return kernel_text_set_flags(&((Listing *)object)->text, flags);
+}
 
 static void listing_close(void *object) {
     Listing *listing = object;
+    kernel_text_close(&listing->text);
     free(listing->entries);
     free(listing->path);
     free(listing);
+}
+
+enum { GENERATED_DIRECTORY = 1ull << 63 }; // the identity of a generated directory: its inode number and this
+
+// The entries move into the text (see above).
+static int listing_share(void *object, int create, KernelObjectId *id, uint64_t *identity) {
+    Listing *listing = object;
+    if (!listing->fs_ops) return 0;
+    *identity = listing->ino | GENERATED_DIRECTORY;
+    if (!kernel_text_shared(&listing->text) && create) {
+        size_t path_length = strlen(listing->path), base = listing_base(path_length);
+        size_t size = base + listing->count * sizeof(KernelDirEntry);
+        unsigned char *text = calloc(1, size);
+        if (!text) return -LINUX_ENOMEM;
+        ListingHeader header = {.tag = listing->tag, .owner = {listing->owner[0], listing->owner[1]},
+                                .count = (uint32_t)listing->count, .path_length = (uint32_t)path_length};
+        memcpy(text, &header, sizeof(header));
+        memcpy(text + sizeof(header), listing->path, path_length);
+        memcpy(text + base, listing->entries, listing->count * sizeof(KernelDirEntry));
+        listing->text.data = (char *)text;
+        listing->text.size = size;
+        listing->text.offset = (int64_t)(base + listing->position * sizeof(KernelDirEntry));
+        listing->base = base;
+        int shared = kernel_text_share(&listing->text, 1, id);
+        if (shared <= 0) {
+            free(listing->text.data);
+            listing->text.data = NULL;
+            listing->text.size = 0;
+            return shared;
+        }
+        free(listing->entries);
+        listing->entries = NULL;
+        return shared;
+    }
+    return kernel_text_share(&listing->text, create, id);
+}
+
+static void listing_description_created(void *object, GuestFileDescription *wrapper) {
+    kernel_text_created(&((Listing *)object)->text, wrapper);
+}
+
+static int listing_fork_prepare(void *object, int32_t child, int undo) {
+    Listing *listing = object;
+    if (!listing->fs_ops) return 0;
+    KernelObjectId id;
+    uint64_t identity;
+    int shared = undo ? kernel_text_shared(&listing->text) : listing_share(listing, 1, &id, &identity);
+    return shared > 0 ? kernel_text_fork_prepare(&listing->text, child, undo) : shared;
+}
+
+static int listing_after_fork(void *object, int in_child) {
+    return kernel_text_after_fork(&((Listing *)object)->text, in_child);
 }
 
 static const KernelFileOps listing_ops = {
@@ -290,13 +517,19 @@ static const KernelFileOps listing_ops = {
     .lseek = listing_lseek,
     .poll_mask = always_ready,
     .get_flags = listing_get_flags,
+    .set_flags = listing_set_flags,
     .stat = listing_stat,
     .statfs = listing_statfs,
+    .description_created = listing_description_created,
+    .fork_prepare = listing_fork_prepare,
+    .after_fork = listing_after_fork,
+    .share = listing_share,
+    .remade_by = KERNEL_REMADE_BY_MOUNT,
     .close = listing_close,
 };
 
-int kernel_listing_open(const void *fs, const char *path, KernelDirEntry *entries, size_t count, uint64_t ino,
-                        int64_t fs_magic, uint64_t kflags, KernelOpened *out) {
+int kernel_listing_open(const KernelFsOps *fs_ops, const void *fs, const char *path, KernelDirEntry *entries,
+                        size_t count, uint64_t ino, int64_t fs_magic, uint64_t kflags, KernelOpened *out) {
     if ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY && !(kflags & KOPEN_PATH)) {
         free(entries);
         return -LINUX_EISDIR;
@@ -313,11 +546,51 @@ int kernel_listing_open(const void *fs, const char *path, KernelDirEntry *entrie
         .count = count,
         .ino = ino,
         .fs_magic = fs_magic,
-        .open_flags = KOPEN_RDONLY | KOPEN_DIRECTORY | (unsigned)(kflags & (KOPEN_NONBLOCK | KOPEN_PATH)),
+        .fs_ops = fs_ops,
         .fs = fs,
         .path = copy,
+        .text.flags = KOPEN_RDONLY | KOPEN_DIRECTORY | (unsigned)(kflags & (KOPEN_NONBLOCK | KOPEN_PATH)),
     };
     *out = (KernelOpened){.resource = {.metadata = listing, .kind = GUEST_FILE_KERNEL, .ops = &listing_ops}};
+    return 0;
+}
+
+// A shared directory another process sent: what its text's header says it is.
+static int listing_adopt(const KernelFsOps *fs_ops, const void *fs, struct Instance *instance, KernelObjectId id,
+                         uint64_t ino, int64_t fs_magic, GuestFdResource *out) {
+    Listing *listing = calloc(1, sizeof(*listing));
+    if (!listing) return -LINUX_ENOMEM;
+    int error = kernel_text_adopt(&listing->text, instance, id);
+    ListingHeader header;
+    if (!error && kernel_text_pread(&listing->text, &header, sizeof(header), 0) != (int64_t)sizeof(header))
+        error = -LINUX_ESTALE;
+    size_t base = error ? 0 : listing_base(header.path_length);
+    if (!error && (header.path_length >= KERNEL_PATH_MAX ||
+                   base + (size_t)header.count * sizeof(KernelDirEntry) != listing->text.size))
+        error = -LINUX_ESTALE;
+    char *path = error ? NULL : malloc(header.path_length + 1);
+    if (!error && !path) error = -LINUX_ENOMEM;
+    if (!error && kernel_text_pread(&listing->text, path, header.path_length + 1, sizeof(header)) !=
+                      (int64_t)header.path_length + 1)
+        error = -LINUX_ESTALE;
+    if (error) {
+        free(path);
+        kernel_text_close(&listing->text);
+        free(listing);
+        return error;
+    }
+    path[header.path_length] = 0;
+    listing->count = header.count;
+    listing->tag = (uintptr_t)header.tag;
+    listing->owner[0] = header.owner[0];
+    listing->owner[1] = header.owner[1];
+    listing->ino = ino;
+    listing->fs_magic = fs_magic;
+    listing->fs_ops = fs_ops;
+    listing->fs = fs;
+    listing->path = path;
+    listing->base = base;
+    *out = (GuestFdResource){.metadata = listing, .kind = GUEST_FILE_KERNEL, .ops = &listing_ops};
     return 0;
 }
 
@@ -326,6 +599,39 @@ void kernel_listing_tag(KernelOpened *opened, uintptr_t tag, uint32_t uid, uint3
     listing->tag = tag;
     listing->owner[0] = uid;
     listing->owner[1] = gid;
+}
+
+int kernel_generated_owns(const KernelFsOps *fs_ops, const void *fs, const GuestFdResource *file) {
+    // A file system of no state (fs NULL: sysfs, tracefs) makes the same files in each of its mounts.
+    if (file->ops == &blob_ops) {
+        const Blob *blob = file->metadata;
+        return blob->fs_ops == fs_ops && (!fs || blob->fs == fs);
+    }
+    if (file->ops == &listing_ops) {
+        const Listing *listing = file->metadata;
+        return listing->fs_ops == fs_ops && (!fs || listing->fs == fs);
+    }
+    return 0;
+}
+
+int kernel_generated_adopt(const KernelFsOps *fs_ops, const void *fs, struct Instance *instance, KernelObjectId id,
+                           uint64_t identity, int64_t fs_magic, GuestFdResource *out) {
+    if (identity & GENERATED_DIRECTORY)
+        return listing_adopt(fs_ops, fs, instance, id, identity & ~GENERATED_DIRECTORY, fs_magic, out);
+    uint64_t ino = identity;
+    Blob *blob = calloc(1, sizeof(*blob));
+    if (!blob) return -LINUX_ENOMEM;
+    int error = kernel_text_adopt(&blob->text, instance, id);
+    if (error) {
+        free(blob);
+        return error;
+    }
+    blob->ino = ino;
+    blob->fs_magic = fs_magic;
+    blob->fs_ops = fs_ops;
+    blob->fs = fs;
+    *out = (GuestFdResource){.metadata = blob, .kind = GUEST_FILE_KERNEL, .ops = &blob_ops};
+    return 0;
 }
 
 // ---- Path-keyed directory nodes ---------------------------------------------------------------

@@ -2,6 +2,8 @@
 #define VMIA_CORE_NET_UEVENT_H
 
 #include "core/event/wake.h"
+#include "core/instance/instance_limits.h"
+#include "core/types.h"
 
 #include <stdatomic.h>
 #include <stdint.h>
@@ -21,5 +23,45 @@ typedef struct {
     uint32_t next_port;
     KernelUdevPacket packets[KERNEL_UDEV_PACKETS];
 } KernelUevents;
+
+// ---- Netlink sockets (core/net/netlink.c) --------------------------------------------------------
+//
+// Every netlink socket of the instance: what Linux keeps in the socket, which every holder of its
+// open description shares (fork, SCM_RIGHTS, exec), by the index of its object
+// (KERNEL_OBJECT_NETLINK, core/instance/object.h); and the ports, unique per protocol across the
+// instance as Linux's port ids are. A socket's replies (to its route requests) are packets of a
+// pool. Pointer-free; zeroed is empty. A process without an instance keeps a table of its own.
+enum { KERNEL_NETLINK_PACKETS = 256, KERNEL_NETLINK_PACKET = 4096 };
+
+typedef struct {
+    KernelObjectId id;   // its object; {0, 0} for a free record
+    uint32_t protocol;   // LINUX_NETLINK_ROUTE ...
+    uint32_t port;       // its port id (nl_pid)
+    uint32_t groups;     // the multicast groups it listens to
+    uint32_t flags;      // its open file description's status flags
+    uint32_t passcred;   // SO_PASSCRED
+    uint32_t head, tail; // its replies (packet index + 1)
+    uint32_t next_used;  // the next record in use (index + 1)
+    uint32_t reserved;
+    uint64_t udev_cursor, camera_cursor; // how far it read the instance's queues (KernelUevents, the camera's)
+    KernelWakePoint readable;            // a reply arrived
+} KernelNetlinkRecord;
+
+typedef struct {
+    uint32_t next; // in a list: the socket's replies, or the free ones (index + 1)
+    uint32_t length;
+    unsigned char bytes[KERNEL_NETLINK_PACKET];
+} KernelNetlinkPacket;
+
+typedef struct {
+    _Atomic uint32_t lock;
+    uint32_t used;        // the records in use (index + 1)
+    uint32_t free_packet; // index + 1
+    uint32_t packets_used; // never used beyond
+    uint32_t next_port;   // the last port autobind handed out
+    uint32_t reserved;
+    KernelNetlinkRecord records[KERNEL_OBJECTS];
+    KernelNetlinkPacket packets[KERNEL_NETLINK_PACKETS];
+} KernelNetlinkShared;
 
 #endif

@@ -818,7 +818,7 @@ static int make_socket(const GuestSockets *sockets, uint32_t family, uint32_t ty
         if (kind != LINUX_DGRAM && kind != 3u) return -LINUX_ESOCKTNOSUPPORT; // SOCK_DGRAM or SOCK_RAW
         unsigned of = ((type & GUEST_EVENT_NONBLOCK) ? KOPEN_NONBLOCK : 0) |
                       ((type & GUEST_EVENT_CLOEXEC) ? KOPEN_CLOEXEC : 0);
-        return kernel_netlink_create(sockets->files, (int)protocol, of, 1);
+        return kernel_netlink_create(sockets->files, (int)protocol, of);
     }
 #ifndef _WIN32
     if (family == LINUX_AF_UNIX && sockets->local_path) {

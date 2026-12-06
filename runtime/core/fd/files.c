@@ -877,12 +877,12 @@ int kernel_files_adopt(const KernelFiles *files, uint32_t key, int64_t handle, u
 }
 
 int kernel_files_adopt_description(const KernelFiles *files, uint32_t key, Instance *instance, KernelObjectId id,
-                                   GuestFdResource *out) {
+                                   uint64_t identity, GuestFdResource *out) {
     const KernelFsContext *context = files->fs;
     for (unsigned i = 0; key && context && i < context->mount_count; ++i) {
         const KernelMount *mount = &context->mounts[i];
         if (mount_key(mount, i) == key && !mount->detached && mount->ops->adopt_description)
-            return mount->ops->adopt_description(mount->fs, instance, id, out);
+            return mount->ops->adopt_description(mount->fs, instance, id, identity, out);
     }
     return -LINUX_ESTALE;
 }

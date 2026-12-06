@@ -32,9 +32,49 @@ uint8_t kernel_dirent_type(uint32_t mode);
 // sched_getaffinity's mask agree on it.
 int kernel_online_cpus(void);
 
-// A read-only file whose contents were generated at open. Takes `data` (malloc'd) in every case.
-int kernel_blob_open(char *data, size_t size, uint64_t ino, int64_t fs_magic, uint64_t kflags,
-                     KernelOpened *out);
+// The text of a generated file and where a reader is in it (core/fs/kernfs.c, "Generated text"):
+// the process's (data, size, offset, flags) until a second process holds the open description, then
+// the instance's tmpfs's (shared). For a generated file of a file system's own kind (procfs's
+// fdinfo), whose ops call these.
+typedef struct {
+    char *data;
+    size_t size;
+    int64_t offset;
+    unsigned flags;
+    GuestFdResource shared;
+    GuestFileDescription *wrapper;
+} KernelGeneratedText;
+int kernel_text_shared(const KernelGeneratedText *text);
+int64_t kernel_text_read(KernelGeneratedText *text, void *buffer, size_t length);
+int64_t kernel_text_pread(KernelGeneratedText *text, void *buffer, size_t length, int64_t offset);
+int64_t kernel_text_lseek(KernelGeneratedText *text, int64_t offset, int whence);
+unsigned kernel_text_flags(const KernelGeneratedText *text);
+int kernel_text_set_flags(KernelGeneratedText *text, unsigned flags); // O_NONBLOCK only
+// KernelFileOps.share's description; .description_created, .fork_prepare, .after_fork and .close.
+int kernel_text_share(KernelGeneratedText *text, int create, KernelObjectId *id);
+void kernel_text_created(KernelGeneratedText *text, GuestFileDescription *wrapper);
+int kernel_text_fork_prepare(KernelGeneratedText *text, int32_t child, int undo);
+int kernel_text_after_fork(KernelGeneratedText *text, int in_child);
+void kernel_text_close(KernelGeneratedText *text);
+// The text of shared description `id`, which this process of `instance` holds.
+int kernel_text_adopt(KernelGeneratedText *text, struct Instance *instance, KernelObjectId id);
+// Snapshot: the file as a generated file (KERNEL_SNAPSHOT_FILE_GENERATED): its text, read as far as
+// it is, which a restore gives back as such.
+struct SnapshotWriter;
+int kernel_text_snapshot(KernelGeneratedText *text, uint64_t ino, int64_t fs_magic, struct SnapshotWriter *out);
+
+// A read-only file whose contents were generated at open, by file system `fs_ops` at `fs` (NULL for
+// one no other process makes again). Takes `data` (malloc'd) in every case.
+int kernel_blob_open(const KernelFsOps *fs_ops, const void *fs, char *data, size_t size, uint64_t ino,
+                     int64_t fs_magic, uint64_t kflags, KernelOpened *out);
+// What a generated file system answers for its files and directories that travel (KernelFsOps.owns
+// and .adopt_description, core/fs/kernfs.c "Generated text"): whether `file` is one it made (at
+// `fs`, or at any mount for a file system without state, NULL), and the file of shared description
+// `id` whose identity is `identity` (KernelFileOps.share), for a process of `instance` that holds
+// it; `fs` is then what its directories answer kernel_generated_node_of for.
+int kernel_generated_owns(const KernelFsOps *fs_ops, const void *fs, const GuestFdResource *file);
+int kernel_generated_adopt(const KernelFsOps *fs_ops, const void *fs, struct Instance *instance, KernelObjectId id,
+                           uint64_t identity, int64_t fs_magic, GuestFdResource *out);
 // Its snapshot kind (core/snapshot/snapshot.h): the text as it was opened, read as far as it was.
 extern const struct KernelSnapshotFileKind kernel_generated_snapshot_kind;
 
@@ -46,8 +86,9 @@ typedef struct {
 
 // A directory of a generated file system, listing `entries` (malloc'd, taken in every case).
 // `fs` and `path` (the directory's path inside fs, "" for its root) make it usable as a dirfd.
-int kernel_listing_open(const void *fs, const char *path, KernelDirEntry *entries, size_t count, uint64_t ino,
-                        int64_t fs_magic, uint64_t kflags, KernelOpened *out);
+// `fs_ops` is the file system that makes it (NULL for one no other process makes again).
+int kernel_listing_open(const KernelFsOps *fs_ops, const void *fs, const char *path, KernelDirEntry *entries,
+                        size_t count, uint64_t ino, int64_t fs_magic, uint64_t kflags, KernelOpened *out);
 void kernel_listing_tag(KernelOpened *opened, uintptr_t tag, uint32_t uid, uint32_t gid);
 uintptr_t kernel_generated_node_tag(KernelFsNode node);
 void kernel_generated_node_owner(KernelFsNode node, uint32_t *uid, uint32_t *gid);

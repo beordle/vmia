@@ -50,6 +50,16 @@ NtStatus nt_set_information(HANDLE handle, void *information, ULONG size, ULONG 
 // Windows). Returns the NTSTATUS.
 NtStatus nt_rename(HANDLE handle, HANDLE root, const wchar_t *name, size_t length, int replace);
 
+// Gives the file open as `handle` one more name, `name` (`length` UTF-16 units) in directory
+// `root`, a hard link (FILE_LINK_INFORMATION). Returns the NTSTATUS.
+NtStatus nt_link(HANDLE handle, HANDLE root, const wchar_t *name, size_t length);
+
+// Removes the name of the file open as `handle` (with DELETE access). With POSIX semantics the
+// name goes at once, while the file stays open elsewhere, and a read-only file goes as Linux lets
+// it; a host without them removes the name when the last handle closes, and a read-only file
+// loses its attribute first (which needs FILE_WRITE_ATTRIBUTES). 0 or a negative Linux errno.
+int nt_remove_name(HANDLE handle);
+
 // Whether a failed NtSetInformationFile means the host lacks that information class (an older
 // Windows, or Wine), so that the caller falls back to an older one.
 int nt_unsupported(NtStatus status);

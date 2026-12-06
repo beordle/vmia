@@ -37,7 +37,8 @@ static int find(const Entry *entries, size_t count, KernelFsNode dir, const char
     return -LINUX_ENOENT;
 }
 
-static int open_entry(const Entry *entries, size_t count, int64_t fs_magic, KernelFsNode dir, const char *relative,
+static int open_entry(const KernelFsOps *fs_ops, const Entry *entries, size_t count, int64_t fs_magic, KernelFsNode dir,
+                      const char *relative,
                       uint64_t kflags, KernelOpened *out) {
     char path[KERNEL_PATH_MAX];
     const Entry *entry;
@@ -50,12 +51,12 @@ static int open_entry(const Entry *entries, size_t count, int64_t fs_magic, Kern
         if (!listing) return -LINUX_ENOMEM;
         listing[0] = (KernelDirEntry){".", entry->ino, KERNEL_DT_DIR};
         listing[1] = (KernelDirEntry){"..", entry->ino, KERNEL_DT_DIR};
-        return kernel_listing_open(entries, path, listing, 2, entry->ino, fs_magic, kflags, out);
+        return kernel_listing_open(fs_ops, entries, path, listing, 2, entry->ino, fs_magic, kflags, out);
     }
     size_t length = 0;
     char *data = entry->generate(&length);
     if (!data) return -LINUX_ENOMEM;
-    return kernel_blob_open(data, length, entry->ino, fs_magic, kflags, out);
+    return kernel_blob_open(fs_ops, NULL, data, length, entry->ino, fs_magic, kflags, out);
 }
 
 static int stat_entry(const Entry *entries, size_t count, KernelFsNode dir, const char *relative, uint32_t file_mode,
@@ -200,7 +201,7 @@ static int node_listing(const SysNode *nodes, size_t count, const char *path, ui
         entries[used] = (KernelDirEntry){.ino = node->ino, .type = node->type};
         snprintf(entries[used++].name, sizeof(entries[0].name), "%s", child);
     }
-    return kernel_listing_open(sys_entries, path, entries, used, ino, LINUX_SYSFS_MAGIC, kflags, out);
+    return kernel_listing_open(&kernel_sysfs_ops, sys_entries, path, entries, used, ino, LINUX_SYSFS_MAGIC, kflags, out);
 }
 
 // /sys/class/net: a directory for each interface of the guest's network identity
@@ -257,7 +258,7 @@ static int net_listing(const char *path, const KernelNetInterface *device, uint6
             snprintf(entry->name, sizeof(entry->name), "%s", kernel_net_sys_attributes[i]);
         }
     }
-    return kernel_listing_open(sys_entries, path, entries, used, ino, LINUX_SYSFS_MAGIC, kflags, out);
+    return kernel_listing_open(&kernel_sysfs_ops, sys_entries, path, entries, used, ino, LINUX_SYSFS_MAGIC, kflags, out);
 }
 
 static int sysfs_open(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
@@ -279,7 +280,7 @@ static int sysfs_open(void *fs, KernelFsNode dir, const char *path, uint64_t kfl
         if (fixed->type == KERNEL_DT_LNK) return -LINUX_ELOOP;
         size_t length;
         char *data = copy_text(fixed->value, &length);
-        return data ? kernel_blob_open(data, length, fixed->ino, LINUX_SYSFS_MAGIC, kflags, out) : -LINUX_ENOMEM;
+        return data ? kernel_blob_open(&kernel_sysfs_ops, NULL, data, length, fixed->ino, LINUX_SYSFS_MAGIC, kflags, out) : -LINUX_ENOMEM;
     }
     switch (net_node(full, &device, &attribute, &ino)) {
     case NET_DIRECTORY:
@@ -289,11 +290,11 @@ static int sysfs_open(void *fs, KernelFsNode dir, const char *path, uint64_t kfl
         if (kflags & KOPEN_CREAT) return -LINUX_EACCES;
         size_t length;
         char *data = kernel_net_render_sys(device->name, attribute, &length);
-        return data ? kernel_blob_open(data, length, ino, LINUX_SYSFS_MAGIC, kflags, out) : -LINUX_ENOMEM;
+        return data ? kernel_blob_open(&kernel_sysfs_ops, NULL, data, length, ino, LINUX_SYSFS_MAGIC, kflags, out) : -LINUX_ENOMEM;
     }
     case NET_NONE: break;
     }
-    return open_entry(sys_entries, SYS_COUNT, LINUX_SYSFS_MAGIC, dir, path, kflags, out);
+    return open_entry(&kernel_sysfs_ops, sys_entries, SYS_COUNT, LINUX_SYSFS_MAGIC, dir, path, kflags, out);
 }
 
 static int sysfs_stat(void *fs, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
@@ -364,8 +365,17 @@ static int sysfs_snapshot(void *fs, KernelFsSnapshot *out) {
     return 0;
 }
 
+// Its files in another process (core/fs/kernfs.c, "Generated files").
+static int sysfs_owns(void *fs, const GuestFdResource *file) { return kernel_generated_owns(&kernel_sysfs_ops, fs, file); }
+static int sysfs_adopt(void *fs, struct Instance *instance, KernelObjectId id, uint64_t ino, GuestFdResource *out) {
+    (void)fs; // no state: its table is what its directories name
+    return kernel_generated_adopt(&kernel_sysfs_ops, sys_entries, instance, id, ino, LINUX_SYSFS_MAGIC, out);
+}
+
 const KernelFsOps kernel_sysfs_ops = {
     .concurrent = 1,
+    .owns = sysfs_owns,
+    .adopt_description = sysfs_adopt,
     .open = sysfs_open,
     .stat = sysfs_stat,
     .statfs = sysfs_statfs,
@@ -433,7 +443,7 @@ int kernel_etc_identity_open(void *source, uint64_t kflags, GuestFdResource *out
         char *data = etc_entries[i].generate(&length);
         if (!data) return -LINUX_ENOMEM;
         KernelOpened opened;
-        int error = kernel_blob_open(data, length, etc_entries[i].ino, LINUX_TMPFS_MAGIC, kflags, &opened);
+        int error = kernel_blob_open(NULL, NULL, data, length, etc_entries[i].ino, LINUX_TMPFS_MAGIC, kflags, &opened);
         if (!error) *out = opened.resource;
         return error;
     }
@@ -449,7 +459,7 @@ int kernel_etc_identity_snapshot(void *source, KernelFsSnapshot *out) {
 
 static int etc_open(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode, KernelOpened *out) {
     (void)fs; (void)mode;
-    return open_entry(etc_entries, ETC_COUNT, LINUX_TMPFS_MAGIC, dir, path, kflags, out);
+    return open_entry(&kernel_etc_defaults_ops, etc_entries, ETC_COUNT, LINUX_TMPFS_MAGIC, dir, path, kflags, out);
 }
 
 static int etc_stat(void *fs, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
@@ -457,8 +467,18 @@ static int etc_stat(void *fs, KernelFsNode dir, const char *path, int nofollow, 
     return stat_entry(etc_entries, ETC_COUNT, dir, path, 0100644u, out);
 }
 
+static int etc_owns(void *fs, const GuestFdResource *file) {
+    return kernel_generated_owns(&kernel_etc_defaults_ops, fs, file);
+}
+static int etc_adopt(void *fs, struct Instance *instance, KernelObjectId id, uint64_t ino, GuestFdResource *out) {
+    (void)fs; // no state: its table is what its directories name
+    return kernel_generated_adopt(&kernel_etc_defaults_ops, etc_entries, instance, id, ino, LINUX_TMPFS_MAGIC, out);
+}
+
 const KernelFsOps kernel_etc_defaults_ops = {
     .concurrent = 1,
+    .owns = etc_owns,
+    .adopt_description = etc_adopt,
     .open = etc_open,
     .stat = etc_stat,
     .describe = kernel_generated_describe,
@@ -566,7 +586,7 @@ static int tracefs_open(void *fs, KernelFsNode dir, const char *path, uint64_t f
     size_t length;
     uint64_t ino;
     if (syscall_format(full, text, &length, &ino))
-        return open_entry(trace_entries, TRACE_COUNT, TRACEFS_MAGIC, dir, path, flags, out);
+        return open_entry(&kernel_tracefs_ops, trace_entries, TRACE_COUNT, TRACEFS_MAGIC, dir, path, flags, out);
     if (flags & KOPEN_CREAT) return -LINUX_EACCES;
     if (!length) {
         KernelDirEntry *listing = calloc(3, sizeof(*listing));
@@ -574,10 +594,10 @@ static int tracefs_open(void *fs, KernelFsNode dir, const char *path, uint64_t f
         listing[0] = (KernelDirEntry){".", ino, KERNEL_DT_DIR};
         listing[1] = (KernelDirEntry){"..", 3509, KERNEL_DT_DIR};
         listing[2] = (KernelDirEntry){"format", ino + 1, KERNEL_DT_REG};
-        return kernel_listing_open(trace_entries, full, listing, 3, ino, TRACEFS_MAGIC, flags, out);
+        return kernel_listing_open(&kernel_tracefs_ops, trace_entries, full, listing, 3, ino, TRACEFS_MAGIC, flags, out);
     }
     char *data = copy_text(text, &length);
-    return data ? kernel_blob_open(data, length, ino, TRACEFS_MAGIC, flags, out) : -LINUX_ENOMEM;
+    return data ? kernel_blob_open(&kernel_tracefs_ops, NULL, data, length, ino, TRACEFS_MAGIC, flags, out) : -LINUX_ENOMEM;
 }
 
 static int tracefs_stat(void *fs, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
@@ -612,7 +632,16 @@ static int tracefs_snapshot(void *fs, KernelFsSnapshot *out) {
     return 0;
 }
 
+static int tracefs_owns(void *fs, const GuestFdResource *file) {
+    return kernel_generated_owns(&kernel_tracefs_ops, fs, file);
+}
+static int tracefs_adopt(void *fs, struct Instance *instance, KernelObjectId id, uint64_t ino, GuestFdResource *out) {
+    (void)fs; // no state: its table is what its directories name
+    return kernel_generated_adopt(&kernel_tracefs_ops, trace_entries, instance, id, ino, TRACEFS_MAGIC, out);
+}
+
 const KernelFsOps kernel_tracefs_ops = {
+    .owns = tracefs_owns, .adopt_description = tracefs_adopt,
     .open = tracefs_open, .stat = tracefs_stat, .statfs = tracefs_statfs,
     .node_of = tracefs_node_of, .describe = kernel_generated_describe,
     .node_release = kernel_generated_node_release, .snapshot = tracefs_snapshot,
