@@ -352,11 +352,19 @@ static int64_t fork_guest(KernelTask *current, const uint64_t args[6]) {
     int wait_exec = (args[0] & KERNEL_CLONE_VFORK) != 0;
     int ready[2];
     if (pipe(ready)) return -linux_errno_from_posix(errno);
+    int clear_sighand = (args[0] & KERNEL_CLONE_CLEAR_SIGHAND) != 0;
+    sigset_t previous;
+    if (clear_sighand) {
+        sigset_t all;
+        sigfillset(&all);
+        pthread_sigmask(SIG_SETMASK, &all, &previous);
+    }
     x86_shadow_lock();
     pid_t child = fork();
     int fork_error = errno;
     if (!child) x86_shadow_thread_alone(active_state);
     x86_shadow_unlock();
+    if (child && clear_sighand) pthread_sigmask(SIG_SETMASK, &previous, NULL);
     if (child < 0) {
         close(ready[0]);
         close(ready[1]);
@@ -373,10 +381,11 @@ static int64_t fork_guest(KernelTask *current, const uint64_t args[6]) {
         process.locks = (KernelLocks){.mode = KERNEL_LOCKS_FINE};
         kernel_locks_after_fork(current);
         kernel_futex_reset_after_fork(&futexes);
-        kernel_signal_on_fork(current);
+        kernel_signal_on_fork(current, args[0]);
         kernel_files_after_fork(&files, 1);
         reset_shadow(1);
         if (darwin_signal_mailbox_start(current, guest_session)) _exit(126);
+        if (clear_sighand) pthread_sigmask(SIG_SETMASK, &previous, NULL);
         // A child is visible to peer signal senders before fork returns in the parent.
         char ready_byte = 1;
         while (write(ready[1], &ready_byte, 1) < 0 && errno == EINTR) {}

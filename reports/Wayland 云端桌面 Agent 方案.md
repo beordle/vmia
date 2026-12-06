@@ -1,0 +1,93 @@
+# 掌控合成器，让 Agent 与人共用一块屏
+
+**结论先行：** 要做一个以 Linux 桌面为主、同时面向 Computer Use Agent 和人类用户的云端无头 GPU 桌面，最可行的做法是**自己掌控 Wayland 合成器**，不要在 GNOME/KDE 外面套 portal。推流平面以 Selkies 的 pixelflux 为底座。它基于 Smithay，合成器和编码器在同一个进程里，DMA-BUF 零拷贝送进 NVENC/VA-API，浏览器端默认用 WebSocket+WebCodecs，也可选 WebRTC，自带移动端触控、IME 和 Computer Use API。Agent 平面需要的窗口树、全局坐标和 AT-SPI 坐标映射，pixelflux 都还没有，要么由内嵌的 sway 提供，要么自己在合成器里补出来。业界现状要先讲清楚：**生产环境里几乎所有 Agent 沙箱仍然是 X11**（Xvfb/Xorg-dummy + xdotool + noVNC），OSWorld 甚至专门把 Ubuntu 从 Wayland 切回 Xorg。所以走 Wayland 是一笔有意识的前期投入，能换来 GPU 零拷贝、单进程隔离和更干净的输入语义，代价是每类合成器都要做适配，还有 AT-SPI 在 Wayland 上屏幕坐标失真这个结构性问题。Windows 程序走 Wine 是一条高风险路线：Wine 没有到 AT-SPI 的无障碍桥，Agent 只能看像素；CodeWeavers 把 Microsoft 365 标为“能安装、不能运行”；也没有找到任何 Agent 厂商用 Wine，凡是支持 Windows 的都跑真 Windows 虚拟机。浏览器场景下，手机实时观看和用户接管应当直接复用桌面视频流（WebRTC 或 WebCodecs），CDP 只用来做感知和精确输入。rrweb 只适合做事后回放，Skia 绘制命令流（Cloudflare NVR）是理想形态，但要 fork Chromium，不值得作为起点。
+
+> 阅读约定：带 `([来源](URL))` 的句子是有出处的事实。标明“推断”的段落或句子，是作者根据资料做的工程判断，没有在本次研究中逐条核实，落地前需要验证。研究资料截至 2026-12-05。全文**没有任何一条独立测得的端到端延迟或带宽数据**，凡是涉及延迟高低的比较都是定性判断。
+
+## 业界生产栈仍是 X11，Wayland 原生方案只有少数几条线索
+
+公开的 Agent 沙箱几乎都用同一套配方。Anthropic 的 computer-use 参考容器用 Xvfb、mutter、tint2、x11vnc、noVNC，默认分辨率 1024x768，输入全走 xdotool ([anthropic-quickstarts Dockerfile](https://github.com/anthropics/anthropic-quickstarts/blob/main/computer-use-demo/Dockerfile); [computer.py](https://github.com/anthropics/anthropic-quickstarts/blob/main/computer-use-demo/computer_use_demo/tools/computer.py))。E2B Desktop 用 Xvfb + Xfce + xdotool/scrot + x11vnc/noVNC ([e2b-dev/desktop](https://github.com/e2b-dev/desktop/blob/main/template/template.py))。Daytona、Bytebot 结构相同 ([Daytona](https://www.daytona.io/docs/en/computer-use); [Bytebot supervisord.conf](https://github.com/bytebot-ai/bytebot/blob/main/packages/bytebotd/root/etc/supervisor/conf.d/supervisord.conf))。OSWorld 的说明里直接要求“确保 Ubuntu 使用 Xorg 而不是 Wayland”，无头时用 `xserver-xorg-video-dummy` 加 x11vnc ([OSWorld server README](https://github.com/xlang-ai/OSWorld/blob/main/desktop_env/server/README.md))。根本原因是工具链：xdotool 依赖 X11 的 XTEST，在 Wayland 上大部分功能不能用 ([xdotool](https://github.com/jordansissel/xdotool))。推流方面，Kernel 是少数例外。它 fork 了 Neko，改用 WebRTC，理由是 “NoVNC is okay but it's super laggy with any JS-heavy website” ([HN 44510778](https://news.ycombinator.com/item?id=44510778); [kernel-images](https://github.com/kernel/kernel-images))。OpenAI Operator/ChatGPT agent、Manus、Gemini/Mariner 都提供实时观看和接管，但没有公开显示服务器和推流协议 ([Introducing Operator](https://openai.com/index/introducing-operator/); [Manus docs](https://manus.im/docs/features/desktop))。调研范围内也没有任何厂商公开说过自己的 Agent 桌面用 GPU 加速。
+
+Wayland 原生、又能推到浏览器的方案很少。下表只列和本需求直接相关的几项。
+
+| 方案 | Wayland 形态 | 浏览器/手机 | 对 Agent 的接口 | 状态 |
+|---|---|---|---|---|
+| **Selkies / pixelflux** | 自身就是 Smithay 无头合成器，内含 Xwayland ([pixelflux docs](https://docs.linuxserver.io/selkies/components/pixelflux/)) | WebSocket+WebCodecs 默认，WebRTC 可选；支持触控、虚拟触控板、IME、剪贴板、多人共享 ([Selkies docs](https://docs.linuxserver.io/selkies/)) | 内置 JSON Computer Use API（`left_click`/`type`/`key`/`scroll`，Bearer token）([pixelflux docs](https://docs.linuxserver.io/selkies/components/pixelflux/)) | Rust 重写版，MPL-2.0；默认构建含 GPL 编码器，另有无 GPL 构建 ([GitHub](https://github.com/selkies-project/selkies)) |
+| GNOME Mutter 无头 + gnome-remote-desktop | 每个会话一个 Mutter，GDM 远程登录，GNOME 47 起支持持久会话 ([SUSE](https://www.suse.com/c/headless-remote-sessions-in-gnome-part-3)) | RDP/VNC，需要原生客户端或网关 ([g-r-d](https://github.com/GNOME/gnome-remote-desktop)) | 走 PipeWire、libei、私有 D-Bus；拿窗口几何要写 Shell 扩展 | 企业级成熟度（RHEL 10/SLES 16.1）|
+| KDE KWin `--virtual` / KRdp | KRdp 属于会话镜像，多用户无头要等 Plasma 6.8 之后 ([KDE discuss](https://discuss.kde.org/t/inquiry-regarding-true-headless-multi-monitor-rdp-remote-sessions-on-plasma-wayland/45327)) | RDP | 私有 EIS D-Bus、ScreenShot2（30–70 ms）([kwin-mcp](https://dev.to/bhyoo/building-an-mcp-server-for-linux-desktop-gui-automation-on-wayland-30b2)) | 正在追赶 |
+| sway/labwc 无头 + wayvnc 或 Sunshine | wlroots 无头后端 | wayvnc 走 VNC；Moonlight 有原生 iOS/Android 客户端，浏览器端要靠第三方 moonlight-web ([moonlight-web](https://github.com/linckosz/moonlight-web)) | ext-image-copy-capture、virtual pointer、`get_tree` | 需要自己组装，偏游戏场景 |
+| Amazon DCV 2026.0 | 2026-10 才支持 Wayland 主机 ([AWS](https://www.amazonaws.cn/en/new/2026/amazon-dcv-releases-version-2026-with-wayland-support-and-new-clients/)) | Web 客户端和原生客户端 | 无 Agent 接口 | 商业闭源 |
+| Neko、KasmVNC、noVNC/xrdp | 仅 X11 ([neko](https://github.com/m1k1o/neko); [KasmVNC](https://github.com/KasmTech/KasmVNC/releases)) | WebRTC / WebSocket | 无 | 不满足 Wayland 要求，只能作参考设计 |
+
+在 Agent 驱动层，Cua 走得最远：它的 Rust `cua-driver` 同时有 X11（XTEST）和 Wayland 后端（libei、ext-screencopy、portal、Sway/Hyprland/KWin），并用 AT-SPI 做元素标识。但它对“身份不明的通用 Wayland”只读不写，Hyprland 镜像还需要 DRM 设备，只能跑在虚拟机里 ([trycua/cua](https://github.com/trycua/cua/tree/main/libs/cua-driver))。2026 年出现了 WayDriver（无头 Mutter，私有 D-Bus）、kwin-mcp、Deskwright、hypruse 等一批小项目，**但没有一个能在专用合成器上同时提供截图、注入、全局窗口几何，以及正确映射到全局坐标的 AT-SPI** ([waydriver](https://docs.rs/crate/waydriver/latest); [PyPI deskwright](https://pypi.org/project/deskwright/); [PyPI hypruse](https://pypi.org/project/hypruse/))。这个空白正是本产品可以占住的位置。
+
+## 对 Agent 最友好的是“自有合成器”，因为 Wayland 不告诉任何人窗口在哪
+
+Agent 要的四件能力里，截图和输入注入在 Wayland 上都有办法，真正卡住的是**全局坐标**。标准协议都不暴露窗口位置：`ext-foreign-toplevel-list-v1` 只给 identifier、title 和 app_id，没有几何、PID 和所在输出 ([wayland.app](https://wayland.app/protocols/ext-foreign-toplevel-list-v1))。客户端自己也不知道窗口在屏幕上的哪个位置。GNOME 的补丁原话是 “absolute screen coordinates are impossible for Wayland clients to provide” ([gnome-shell patch](https://git.centos.org/rpms/gnome-shell/blob/c9/f/SOURCES/0001-magnifier-Request-window-relative-coordinates-for-fo.patch))。Chromium 在 Wayland 上永远把窗口位置报成 0,0 ([Chromium commit](https://chromium.googlesource.com/chromium/src/+/a5f7568fe32e18aafd1795bc642faaf2abb04929))。GTK4 通过 AT-SPI 报告的屏幕坐标要么全是 (0,0)，要么是 -1677635824 这类垃圾值 ([gtk#5896](https://gitlab.gnome.org/GNOME/gtk/-/issues/5896); [waydriver atspi.rs](https://docs.rs/crate/waydriver/0.3.2/source/src/atspi.rs))。原生 Wayland 无障碍协议 Newton 推送的是表面局部坐标，也不提供屏幕坐标；2024-06 之后没有公开进展，各个分支都没有合入上游 ([GNOME a11y blog](https://blogs.gnome.org/a11y/?author=460))。GTK 4.18 虽然合入了 AccessKit 后端，但 Linux 上默认仍是 AT-SPI ([GTK blog](https://blog.gtk.org/2025/05/12/an-accessibility-update/))。
+
+所以窗口矩形只能来自合成器私有的 IPC，各家合成器差别很大。**sway 的 `GET_TREE` 直接给出绝对 `rect`、相对的 `window_rect`、`pid` 和 `app_id`**，全局内容矩形就是 `rect + window_rect` ([sway-ipc(7)](https://man.archlinux.org/man/sway-ipc.7.en))。GNOME 自 41 版起锁死了 `Shell.Eval`，只能自己写扩展导出 D-Bus 接口 ([gnome-shell commit](https://lists.gnome.org/archives/commits-list/2021-September/msg01051.html))。KWin 不支持 ext toplevel list。截图方面，`ext-image-copy-capture-v1`（仍在 staging）支持 shm/dmabuf、damage 和光标会话 ([wayland.app](https://wayland.app/protocols/ext-image-copy-capture-v1))。wlroots 0.20 和 sway 1.12 还加入了按窗口截图 ([Phoronix](https://phoronix.com/news/sway-1.12-released))。Mutter、KWin、Weston、Cage 都不支持这个协议，KDE 还明确拒绝了它，坚持走 portal ([KDE bug 513785](https://bugs.kde.org/show_bug.cgi?id=513785))。输入方面，wlroots 和 sway 到 2026 年仍然没有 libei ([wlroots#2378](https://gitlab.freedesktop.org/wlroots/wlroots/-/issues/2378))，只能用 virtual pointer/keyboard 协议。Cua 的文档还指出，原生 Wayland 上键盘输入和焦点绑定，后台输入会返回 `background_unavailable` ([Cua docs](https://cua.ai/docs/explanation/linux-and-wayland))。
+
+| 能力 | sway 1.12 无头 | Mutter 无头 | KWin `--virtual` | pixelflux（现状）|
+|---|---|---|---|---|
+| 截图 | ext copy-capture，按窗口截图，dmabuf | PipeWire（私有 D-Bus）| ScreenShot2 30–70 ms | 合成器内部帧，同时用于推流 |
+| 输入 | virtual pointer/keyboard，无 libei | RemoteDesktop/EIS | 私有 EIS | 合成器内部注入 + Computer Use API |
+| 窗口树 + 全局坐标 | `get_tree`，带 PID | 需写扩展 | 未核实 | 文档里没有看到导出接口 |
+| AT-SPI | 可用；坐标要自己映射 | 可用；生态最好 | 可用 | 可用（会话总线服务，与合成器无关）|
+| 现成工具 | hypruse 等 | WayDriver、Deskwright | kwin-mcp | Selkies 客户端 |
+
+**推断：** 对 Agent 来说，最友好的形态是一个合成器同时掌握帧、输入座席、窗口栈和每个表面的 xdg window-geometry 偏移，然后通过一个进程内 RPC 一次性返回“截图 + 窗口树 + 已映射到全局坐标的 AT-SPI 节点”。这样能顺带解决三件 Wayland 标准协议做不到的事：一是“先操作、等客户端 commit 后再截图”的原子语义，二是 GTK 客户端装饰阴影导致的坐标偏移，三是多租户下每个会话一个独立座席。现阶段改动最小的近似做法是 sway 无头加一个小守护进程：AT-SPI 取 `GetExtents(WINDOW)`，加上 `get_tree` 给出的窗口原点，再按 PID 把应用和窗口对上。WayDriver 和 Cua 都建议尽量用 AT-SPI 的 `DoAction`/`EditableText` 这类动作，少依赖坐标 ([waydriver](https://docs.rs/crate/waydriver/latest); [Cua docs](https://cua.ai/docs/explanation/linux-and-wayland))。
+
+## 推荐架构：一个会话一个容器，合成器同时服务推流和 Agent
+
+推流侧选 Selkies/pixelflux，事实依据如下。它的设计是“pixelflux does not capture a Wayland compositor, it is the compositor”。合成器渲染到 GBM/DMA-BUF 后，“DMA-BUF handles go straight to NVENC or VA-API”，前提是渲染和编码在同一块 GPU 上，否则退回读回内存 ([pixelflux docs](https://docs.linuxserver.io/selkies/components/pixelflux/))。NVIDIA 只需要驱动自带的 `libnvidia-encode`，不需要 CUDA toolkit。Intel 和 AMD 走 VA-API。AV1 需要 Ada 及以上架构。整个桌面运行在一个 OCI 容器里，由 s6 管理 ([Selkies docs](https://docs.linuxserver.io/selkies/))，天然就是一个 Pod 一个会话、一个合成器、一个座席。对照之下，GNOME 把隔离绑在 Unix 用户和 GDM 上，更适合每人一台虚拟机；Sunshine 是单主机单流的设计 ([Sunshine releases](https://github.com/LizardByte/Sunshine/releases))。
+
+**推断（推荐拓扑）：** 每个会话一个 Pod，挂载 `/dev/dri/renderD*` 和 NVIDIA 编码库。容器内分三层。第一层是合成器 pixelflux，负责渲染、编码、注入和剪贴板。第二层是 Agent 守护进程，提供窗口树、AT-SPI 遍历与坐标映射、控制权仲裁，以及截图和动作的批处理接口。第三层是应用：原生 Wayland 应用，以及经 Xwayland 运行的 X11 和 Wine 应用。窗口树有两条实现路径。路径 A 是在 pixelflux 里嵌套运行 sway，文档确认 sway、labwc、KWin 都可以作为客户端嵌套 ([pixelflux docs](https://docs.linuxserver.io/selkies/components/pixelflux/))；sway 全屏后，它的 `get_tree` 坐标就是全局坐标，代价是多一次合成，延迟影响需要实测。路径 B 是 fork pixelflux（Rust/Smithay，MPL-2.0），直接导出窗口栈和 xdg geometry，这是长期方案。分辨率要按模型的需要设定：Anthropic 参考实现注释说“sizes above XGA/WXGA are not recommended” ([computer.py](https://github.com/anthropics/anthropic-quickstarts/blob/main/computer-use-demo/computer_use_demo/tools/computer.py))。所以 Agent 截图应当从同一帧缩放得到，不要因此压低用户推流的分辨率。输出只开一个，缩放比例固定，这样绝对坐标注入的歧义基本消失（推断）。
+
+传输层面，Selkies 默认用 WebSocket+WebCodecs，链路有丢包或高延迟时可在运行中切到 WebRTC（UDP 加丢包修复）([Selkies docs](https://docs.linuxserver.io/selkies/))。**推断：** 走 TLS 443 的 WebSocket 最容易穿过企业防火墙，但在移动网络丢包时会遭遇 TCP 队头阻塞；WebRTC 需要 STUN/TURN（Kernel 在 Unikraft 上就必须配 TURN ([kernel-images](https://github.com/kernel/kernel-images))）。手机端两条路都要保留，并在真机上验证 iOS Safari 对 WebCodecs 的支持。GPU 型号要核实是否带 NVENC，以及时间分片下的编码会话数上限。资料里这部分只有背景知识，没有出处，它直接决定单卡能承载多少会话。
+
+## Wine 路线：能跑，但 Agent 只看得到像素，Office 基本跑不起来
+
+**事实。** 没有找到任何 Agent 产品用 Wine、Proton 或 CrossOver 跑 Windows 程序。Kubernetes Agent Sandbox、Cua、Windows Agent Arena 都用真 Windows，通过 QEMU/KVM 或 Windows Sandbox 运行 ([Agent Sandbox](https://agent-sandbox.sigs.k8s.io/docs/use-cases/examples/windows-sandbox/); [Cua blog](https://cua.ai/blog/windows-sandbox); [WindowsAgentArena](https://github.com/microsoft/WindowsAgentArena))。Wine 10 起 Wayland 驱动默认启用，但“只要同时启用了 X11 驱动，Wine 优先用 X11”，必须 unset `DISPLAY` 才会走 Wayland ([heise](https://heise.de/-10252014))。Wine 11（2026-01-13）给 Wayland 驱动加了剪贴板和输入法，但仍称其为 experimental ([Wine 11.0 ANNOUNCE](https://raw.githubusercontent.com/wine-mirror/wine/wine-11.0/ANNOUNCE.md))。无障碍方面，Wine 自 2023 年起在内部实现了 `uiautomationcore` 和 MSAA→UIA 代理 ([wine-commits](https://list.winehq.org/mailman3/hyperkitty/list/wine-commits@winehq.org/thread/57NZWOR4XGQI2KAWRSDUPFFQ2BAMCKQQ))，但这是给 Windows 侧的 UIA 客户端用的。历史资料一直说 Wine 应用没法接入 Orca ([orca-list 2013](https://lists.gnome.org/archives/orca-list/2013-May/msg00077.html))，本次也**没有找到任何 UIA→AT-SPI 桥**。GPU 方面，DXVK 2.x 要求 Vulkan 1.3 ([DXVK README](https://raw.githubusercontent.com/doitsujin/dxvk/master/README.md))。Office 方面，CodeWeavers 把 Microsoft 365 标为 “Installs, Will Not Run” ([CodeWeavers](https://www.codeweavers.com/compatibility?name=365))。Bottles 开发者 2026-09 声称用非上游的 “Soda” 跑起来了，但有评论提醒要谨慎对待 ([It's FOSS](https://itsfoss.com/news/bottles-microsoft-365-early-look/); [WindowsForum](https://windowsforum.com/news/microsoft-365-on-linux-why-the-bottles-claim-needs-caution.444273/))。
+
+**推断：Wayland 驱动和 X11/XWayland 怎么选。** 现阶段建议让 Wine 走 winex11 + Xwayland。理由有三。第一，这是 Wine 的默认偏好，测试覆盖也最多。第二，在 Xwayland 根窗口里，X11 窗口有真实的 X 坐标，xdotool/XTEST 能直接作用于 Xwayland 窗口。资料显示 scrot 和 xdotool 在 Wayland 主机上只能触及 Xwayland 窗口 ([agenticos PR](https://github.com/vstorm-co/agenticos/pull/2397))，这对 Wine 反而是好事。第三，Wayland 驱动仍处于实验状态，而且受 Wayland 本身的限制，Win32 程序常见的绝对定位（弹窗、菜单、多个顶层窗口）只能翻译成相对父表面的定位，Agent 照样拿不到全局坐标。等到 Wine 的 Wayland 驱动退出 experimental，并在目标应用上测过之后，再考虑切换。
+
+**推断：虚拟桌面模式（`wine explorer /desktop=名称,宽x高`）对坐标体系的影响。** 这个模式把所有 Win32 窗口收进一个由 Wine 自己管理的顶层窗口，对 Agent 来说利大于弊，前提是摆放正确。好处是 Linux 合成器只看到一个窗口，所有 Win32 窗口、菜单和对话框都在 Wine 内部合成，`GetWindowRect` 这类 Win32 屏幕坐标就是虚拟桌面内的坐标，确定且不受 Wayland 定位限制。如果把虚拟桌面设成和输出同样大小，并全屏或固定放在原点，**Win32 坐标就等于全局坐标**，偏移为零，坐标问题干净地消失。代价有四个。其一，合成器的窗口树、ext toplevel list、按窗口截图只能看到一个“Wine 桌面”，看不到里面的应用窗口，窗口树必须由前缀里的辅助进程通过 `EnumWindows` 等接口导出，再加上虚拟桌面的原点偏移。其二，Wine 窗口和原生 Linux 窗口之间的焦点、剪贴板、拖放都多了一层边界。其三，用户看到的是“桌面里的桌面”，在手机上更显局促，建议把虚拟桌面放在单独的工作区或输出上，切换时整屏切。其四，DPI 和缩放必须和输出保持一致，否则坐标要再换算一次。
+
+**推断：无障碍树缺失怎么补。** 有三层补救。第一层，在前缀里跑一个 Windows 侧的 UIA 客户端辅助进程，调用 Wine 自己的 `uiautomationcore`，把控件树按 JSON 导出给 Agent 守护进程。可行性取决于目标应用是否实现了 MSAA/UIA，而 Wine 的 UIA 覆盖面没有被验证过。第二层，用 OmniParser、set-of-marks 这类视觉解析兜底，Windows Agent Arena 就是这样做的 ([WindowsAgentArena](https://github.com/microsoft/WindowsAgentArena))。第三层，对关键应用写专用适配器，比如读文件格式，不从 GUI 取数据。
+
+**推断：GPU/DXVK 与 Office。** 办公类程序大多走 GDI/D2D，用不到 DXVK。真正需要 DXVK 的是 D3D 程序。在有 GPU 的 Pod 里，它们和合成器共用同一块卡的 Vulkan，资源争用和驱动兼容性需要实测。在无 GPU 的回退节点上，lavapipe 能否满足 Vulkan 1.3、性能能否接受，都没有验证过。Office 的结论很明确：**不要把 Microsoft 365 押在 Wine 上**。需要 Office 的工作流有三条出路：用户可接受时改用网页版 Office 或 LibreOffice；真要原生 Office，就挂一个 Windows 虚拟机侧车（QEMU/KVM，和业界一致），推流层复用 RDP 或者把它的画面接进同一个前端。更老的 Office 2013/2016 和 WPS 的兼容性要查 WineHQ AppDB，本次没有核实。
+
+## 浏览器 live view：手机看和接管都用视频流，CDP 负责感知
+
+四种做法对比如下（表中事实部分附出处，“适合度”一列是推断）。
+
+| 方式 | 机制与事实 | 保真度 / 文字清晰度 | 手机观看与接管适合度（推断）|
+|---|---|---|---|
+| **rrweb DOM 流** | 先发全量快照，再发增量变更；`liveMode` 下 `startLive(Date.now()-1000)` 带约 1 s 缓冲 ([rrweb live-mode](https://github.com/rrweb-io/rrweb/blob/master/docs/recipes/live-mode.md))；Datadog 估计每分钟不到 100 kB ([Datadog](https://docs.datadoghq.com/real_user_monitoring/session_replay/browser/)) | 文字由客户端渲染，最清晰；但 canvas、WebGL、视频、跨域 iframe 容易丢，Browserbase 因此弃用 ([Browserbase blog](https://browserbase.com/blog/session-recordings))，Steel 改用 MP4 ([Steel blog](https://steel.dev/blog/webrtc)) | 不适合实时观看：回放出来的 DOM 不是 Agent 看到的 DOM，手机还会去抓第三方资源；接管点击要把 rrweb 节点 ID 或坐标反向映射回去。适合做审计和回放 |
+| **CDP screencast** | `Page.startScreencast`，输出 JPEG/PNG，有 ack 流控、`maxFramesInFlight`（默认 3）和 `sendLastFrame` ([CDP JSON](https://raw.githubusercontent.com/ChromeDevTools/devtools-protocol/master/json/browser_protocol.json))；只在重绘时出帧；Steel 实测 4–12 fps 且不稳定，原生弹窗和下拉框截不到 ([Steel blog](https://steel.dev/blog/webrtc)) | 中等，JPEG 压缩会让文字出现伪影 | 只适合纯无头、浏览器单独运行的会话。本产品的浏览器跑在桌面里，用不上 |
+| **WebRTC / WebCodecs 视频** | Steel 改为有头模式 + OS 级 WebRTC H.264，25 fps ([Steel blog](https://steel.dev/blog/webrtc))；AWS AgentCore 用 DCV ([AWS](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/browser-dcv-integration.html))；Kernel 用 Neko 的 WebRTC | 所见即 Agent 所见，弹窗、Wine、原生应用都能看到；码率低时文字会糊 | **首选**。直接复用桌面流，手机可以硬解码；接管就是同一路流加上输入通道 |
+| **Skia 绘制命令流（NVR）** | 截获 Chromium 光栅化之前的 Skia 命令，在客户端用 Wasm Skia 重新绘制，桌面和手机通用 ([Cloudflare 白皮书](https://cf-assets.www.cloudflare.com/slt3lc6tev37/19fjHx0VVV5a8yUooL0tKu/8c6349ce9df80485ec1639c880bfc77b/Cloudflare_Browser_Isolation_White_Paper_-_Q2_2023.pdf))；2026-04 增加了 canvas 远程绘制 ([Cloudflare changelog](https://developers.cloudflare.com/changelog/post/2026-04-10-canvas-remoting-performance/)) | 文字清晰、带宽低，客户端不执行网站代码 | 理论上最理想，但要 fork Chromium，开源界没有对等实现，而且只覆盖浏览器、不覆盖桌面。不建议做 |
+
+**推断：** 产品以桌面为主，浏览器只是桌面里的一个窗口，所以手机上的“看 Agent 操作”和“用户接管”应当统一走桌面视频流，不必为浏览器单独做一套。CDP 的价值在感知和输入。`Accessibility.getFullAXTree` 和 `DOMSnapshot.captureSnapshot` 给出比 AT-SPI 更快、更完整的网页结构 ([CDP JSON](https://raw.githubusercontent.com/ChromeDevTools/devtools-protocol/master/json/browser_protocol.json))。`Input.insertText` 和 `Input.imeSetComposition` 能精确处理中文输入。手机屏幕小，桌面流原样缩小后看不清。可以借助 sway 1.12/wlroots 0.20 的按窗口截图，或者合成器自己的能力，给手机端单独推一路“只含活动窗口”的流；也可以在手机观看时把浏览器窗口调成手机 CSS 宽度。Browserbase 推荐的移动视口是 360x800 ([Browserbase](https://docs.browserbase.com/features/session-live-view))，Browser Use 的 `fit=1` 也是同样思路 ([Browser Use](https://docs.browser-use.com/cloud/browser/live-preview))。
+
+接管设计参考业界做法，同时补上移动端的短板。OpenAI 在用户接管期间不截图、不记录输入 ([Introducing Operator](https://openai.com/index/introducing-operator/))。Steel、Hyperbrowser、Anchor、Cloudflare 都提供只读和可交互两种 live view ([Steel](https://docs.steel.dev/overview/sessions-api/embed-sessions/live-sessions); [Cloudflare Live View](https://developers.cloudflare.com/browser-run/features/live-view/))。Browserbase 明说移动端软键盘不受官方支持 ([Browserbase](https://docs.browserbase.com/features/session-live-view))。**推断：** 控制权要在服务端显式仲裁。用户接管时暂停 Agent 循环，交还时给 Agent 一份新的观测（截图加控件树）。手机输入用一个原生文本框，提交后的文本通过合成器的 text-input/virtual-keyboard 发出，或对浏览器走 CDP `insertText`，不要逐键模拟，中文输入法才不会出问题。
+
+## 分阶段落地与主要风险
+
+**推断（落地路径）：**
+
+| 阶段 | 目标 | 内容 | 退出标准 |
+|---|---|---|---|
+| P0 原型（4–6 周）| 验证 Agent 接口 | sway 1.12 无头 + 守护进程（ext copy-capture、virtual pointer/keyboard、`get_tree`、AT-SPI 坐标映射）；内部观看用 wayvnc+noVNC | 在 GTK、Qt、Chromium、Firefox 上，AT-SPI 节点映射到全局坐标后点击命中率达标 |
+| P1 产品推流 | 浏览器和手机用户可用 | 换成 Selkies/pixelflux 底座，嵌套 sway 或给 pixelflux 打补丁导出窗口树；接入 GPU 零拷贝；WebSocket/WebRTC 双通道；控制权仲裁与只读模式 | 真机（iOS Safari、Android Chrome）上的延迟、码率和 IME 测试通过；拿到单卡会话密度实测值 |
+| P2 浏览器深度集成 | 网页任务精度 | Chromium 打开 CDP：AX tree、DOMSnapshot、`insertText`；手机端活动窗口流；rrweb 或视频做审计回放 | Web 任务成功率高于纯视觉基线 |
+| P3 Wine 有限支持 | 白名单 Windows 程序 | winex11 + Xwayland + 全屏虚拟桌面（坐标偏移为零）；前缀内 UIA 导出辅助进程；视觉解析兜底；逐个应用验收 | 白名单内每个应用都有可用的控件树或稳定的视觉定位 |
+| P4 自研合成器 | 原子语义和密度 | 基于 fork 的 pixelflux/Smithay 提供进程内 Agent RPC（操作后等 commit 再截图、CSD 偏移修正、每会话独立座席）；按需加 Windows 虚拟机侧车承接 Office | 截图到动作的端到端时延、单卡密度达到商业目标 |
+
+主要风险按影响大小排列如下。第一，**Wayland 下 AT-SPI 坐标的结构性失真**。上游没有修复路线，Newton 已经停滞，只能靠合成器侧映射加上偏向动作的 API 来缓解。第二，**Wine 应用没有控件树，Office 365 跑不起来**。这会直接决定 Windows 场景能否交付，需要在 P3 之前和产品方确认白名单，或者准备好虚拟机侧车。第三，**单一依赖 Selkies**。Selkies 是重写后的新版本，本次没有拿到版本号和发布节奏；默认构建带 GPL 编码器，分发镜像时要选无 GPL 构建 ([pixelflux docs](https://docs.linuxserver.io/selkies/components/pixelflux/))。第四，**NVIDIA 在无头容器里的摩擦**。g-r-d 出现过 NVIDIA 库加载失败，DMA-BUF 也一度被禁用 ([GNOME Discourse](https://discourse.gnome.org/t/re-enabling-nvidia-dma-buf-in-remote-desktop/36637))，2026 年的容器内行为没有一手资料。第五，**协议还没定型**。ext-image-copy-capture 仍在 staging，wlroots 没有 libei ([wlroots#2378](https://gitlab.freedesktop.org/wlroots/wlroots/-/issues/2378))，KDE 拒绝了 ext capture，换合成器就要重写适配层。第六，**没有任何可比的延迟和密度基准**，所有“低延迟”的说法都要靠 P1 的实测来兑现。
+
+## Conclusion
+
+这份调研最大的认识转变是：在 Wayland 上，难的不在推流，而在“谁知道窗口在哪”。推流已经有 pixelflux 这样的合成器内零拷贝方案，比 X11 时代的 Xvfb + x11vnc 先进一代。但 Wayland 的安全模型把全局坐标收进了合成器，于是**谁拥有合成器，谁才能给 Agent 一个自洽的坐标系**。这也是为什么本产品不应该选 GNOME/KDE 这种“完整桌面”，而应该选“可改造的合成器”。同样的逻辑也适用于 Wine：虚拟桌面模式等于在 Wayland 里再造一个由 Wine 掌控的小合成器，把它摆成全屏后，坐标问题反而比原生 Wayland 应用更简单，真正的短板是语义（无障碍树）和兼容性（Office）。
+
+由此可以看到差异化的位置：现有的开源 Wayland Agent 工具都在“适配别人的合成器”，没有人把推流、注入、窗口树和映射好坐标的 AT-SPI 合进同一个合成器进程。如果把 P4 的进程内 Agent RPC 做出来，它本身就是可以开源或产品化的基础设施。反过来，如果 P0 发现主流应用的 AT-SPI 覆盖率太低，Agent 主要靠视觉定位，那么 Wayland 带来的主要收益就只剩 GPU 推流效率，这时应当重新评估“X11 跑应用、Wayland 只做外层推流”的混合方案。

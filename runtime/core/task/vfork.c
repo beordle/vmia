@@ -117,6 +117,7 @@ int kernel_vfork_start(KernelTask *task, KernelVforkChild *child, const GuestHos
         }
     } else {
         kernel_signal_inherit_actions(process, parent);
+        if (flags & KERNEL_CLONE_CLEAR_SIGHAND) kernel_signal_clear_actions(process->actions);
     }
     // FD slots and filesystem context have independent lifetimes and sharing rules.
     GuestFdTable *table = flags & KERNEL_CLONE_FILES ? host->files : &child->files;
@@ -136,7 +137,7 @@ int kernel_vfork_start(KernelTask *task, KernelVforkChild *child, const GuestHos
     child->host = *host;
     child->host.kernel_files = &child->kernel_files;
     use_descriptors(child, table);
-    // What it runs in is the parent's; what it does with signals starts as the parent's.
+    // The child shares the parent's address space and retains its own process identity.
     process->machine = parent->machine;
     process->pid = parent->pid; // the table's own once kernel_clone_task has it
     process->abi = parent->abi;

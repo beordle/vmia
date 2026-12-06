@@ -123,7 +123,8 @@ static pid_t fork_host(KernelFiles *files) {
 // one sent to it as soon as the parent has its pid: the host's signals stay blocked until the
 // child's queues are cleared (kernel_signal_on_fork), so such a signal reaches the child's after
 // that. `files` are the open files the child inherits, which hear of the fork, or NULL.
-pid_t linux_process_fork(LinuxProcessHost *process_host, KernelFiles *files, KernelTask *task, int32_t pid) {
+pid_t linux_process_fork(LinuxProcessHost *process_host, KernelFiles *files, KernelTask *task, int32_t pid,
+                         uint64_t flags) {
     sigset_t all, previous;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &previous);
@@ -135,7 +136,7 @@ pid_t linux_process_fork(LinuxProcessHost *process_host, KernelFiles *files, Ker
         pthread_mutex_init(&reaper.lock, NULL);
         pthread_cond_init(&reaper.forked, NULL);
         reaper.running = reaper.forked_since = 0;
-        kernel_signal_on_fork(task);
+        kernel_signal_on_fork(task, flags);
     } else if (host > 0) {
         kernel_ptable_set_host(process_host->instance->processes, pid, host, 0);
         reaper.forked_since = 1;
@@ -174,6 +175,7 @@ static int64_t post_signal(const KernelSignalTarget *target, int to_thread, cons
 }
 
 const KernelProcessTableHost linux_process_table_host = {
-    .child_signal_mailbox = 1, .yield = yield_host, .alive = linux_host_alive, .wait = wait_children,
+    .child_signal_mailbox = KERNEL_CHILD_MAILBOX_ALL, .yield = yield_host, .alive = linux_host_alive,
+    .wait = wait_children,
     .collect = reap_host_children, .notify = notify_parent, .receive = receive_children,
     .signal = send_kernel_signal, .post_signal = post_signal};

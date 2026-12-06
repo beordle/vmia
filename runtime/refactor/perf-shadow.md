@@ -212,7 +212,7 @@
 
 ## 第 7 步：aarch64 的调用、返回和间接分支
 
-对应外部分析报告《动态二进制翻译性能优化》（不在仓库里）的第 1、4 项和第 8 项的 aarch64 部分。**只验证了正确性（编译检查和 qemu-aarch64 下的单元测试），还没有在真实 ARM 硬件（Apple Silicon、Windows ARM64）上计时**；下面的"预期"都是推断。
+对应分析报告《动态二进制翻译性能优化》（`reports/动态二进制翻译性能优化.md`）的第 1、4 项和第 8 项的 aarch64 部分。**只验证了正确性（编译检查和 qemu-aarch64 下的单元测试），还没有在真实 ARM 硬件（Apple Silicon、Windows ARM64）上计时**；下面的"预期"都是推断。
 
 之前：guest 的 BR、BLR、RET 都把目标放进 x26，跳到所在 bank 头部共用的查找（`FN_BANK_INDIRECT`），以同一条 `br x16` 结束，所有间接分支共用一个预测项；BL 和 BLR 先用 `movz/movk` 把 guest 返回地址写进 x30 再跳转，RET 也走那条 `br`，宿主的返回地址栈完全用不上。
 
@@ -244,7 +244,7 @@
 
 ## 第 8 步：分支的测量工具、基线和命中率
 
-依据外部分析报告《动态二进制翻译性能优化》（不在仓库里，下称"报告"；aarch64 部分见第 7 步）第 0 项，先补测量手段，再按它的 x86-64 各项逐项 A/B。
+依据分析报告《动态二进制翻译性能优化》（`reports/动态二进制翻译性能优化.md`，下称"报告"；aarch64 部分见第 7 步）第 0 项，先补测量手段，再按它的 x86-64 各项逐项 A/B。
 
 - **perf map**：`ELFRUN_SHADOW_PERFMAP=1` 时 Linux worker 写 `/tmp/perf-PID.map`，把每个块的块体、内联查找、出口桩和银行桩分别命名为 `shadow.KIND.RIP`（`X86ShadowHost.name_code`）。银行是 memfd 映射，perf 不会对它套用 map，所以 `bench.py run --perf-record` 自己按 map 归类样本，报告各类所占比例。
 - **计数版**：`EXTRA_CFLAGS=-DX86_SHADOW_COUNTERS=1` 构建的引擎在翻译代码里数每个 ret、间接 call、间接 jmp 和可变块出口是怎么找到目标的（内联比较、单元格、查找表、调度器），`ELFRUN_SHADOW_STATS` 打印一行 `counts`。只用来读命中率，它的时间没有意义；正常构建生成的代码不变。
