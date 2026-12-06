@@ -188,6 +188,13 @@ static struct {
         // for the others with the memory locked for writing: the diverter takes only the engine's
         // lock meanwhile (x86_shadow_divert_threads).
         int leaving_with_memory;
+        // The process leaves (share_leave_locked): from `out` until its threads are out of shared
+        // code. Meanwhile the shared blocks it has no record of are still found through the index
+        // (share_block_at_locked), so that a thread in one can be diverted.
+        int leaving;
+        // A shared bank's cells could not be reset (X86SharedBanks.reset_cells): the engine does
+        // not touch them, and the process does not share, until they are.
+        int cells_out;
         // The program's images are yet to be recorded (share_scan_images_locked): from execve until
         // the first block is looked for, when the loader has laid them out and nothing changed them.
         int scan_images;
@@ -1438,7 +1445,7 @@ static size_t share_cells_used(size_t bank);
 // code spaces, and of a shared bank all the instance handed out, which this process's code may
 // have written (a shared block's cell is the process's own, and may lead to its private code).
 static void empty_cells_locked(int (*gone)(uintptr_t address), int private_only) {
-    for (size_t i = private_only ? engine.share.count : 0; i < engine.bank_count; ++i) {
+    for (size_t i = private_only || engine.share.cells_out ? engine.share.count : 0; i < engine.bank_count; ++i) {
         unsigned char *bank = engine.banks[i];
         if (gone((uintptr_t)bank)) continue;
         uintptr_t empty = (uintptr_t)bank + X86_BANK_EMPTY_HEADER;
@@ -1883,12 +1890,17 @@ static void share_start(void) {
 static void share_reset_locked(void) {
     if (!engine.share.count) return;
     share_add_banks();
+    int reset = 1;
     for (size_t i = 0; i < engine.share.count; ++i) {
         write_header(engine.banks[i]);
-        engine.share.banks->reset_cells((uintptr_t)engine.banks[i] + X86_BANK_BYTES - X86_SHARED_CELL_BYTES,
-                                        X86_SHARED_CELL_BYTES);
+        reset &= !engine.share.banks->reset_cells((uintptr_t)engine.banks[i] + X86_BANK_BYTES - X86_SHARED_CELL_BYTES,
+                                                  X86_SHARED_CELL_BYTES);
     }
-    engine.share.out = 0;
+    // Cells it could not reset, now or before: the new program does not share.
+    engine.share.cells_out = !reset;
+    engine.share.out = !reset;
+    if (!reset && engine.host.trace)
+        fprintf(stderr, "elfrun-x86-shadow: the shared banks' cells cannot be reset: the process does not share\n");
     engine.share.record_count = 0;
     engine.share.scan_images = 1;
     share_quiet_clear();
@@ -2054,7 +2066,11 @@ static void share_quiet_clear(void) {
 // the process left sharing: its regions may have changed since, and the bytes with them (the blocks
 // it kept records of keep theirs, share_leave_locked).
 static const X86Block *share_block_at_locked(uintptr_t pc) {
-    if (!in_shared(pc) || engine.share.out) return NULL;
+    // While the process leaves, its threads may still be in such blocks (share_leave_locked), and
+    // their bytes are still the blocks': a change of memory that makes it leave is made once it is
+    // done (the memory locked for writing meanwhile), and leaving because the instance is full
+    // changes nothing.
+    if (!in_shared(pc) || (engine.share.out && !engine.share.leaving)) return NULL;
     const X86ShareEntry *entry = x86_share_entry_at(engine.share.area, (uint32_t)(pc - engine.share.banks->base));
     size_t avail;
     unsigned permissions;
@@ -2152,16 +2168,21 @@ static void share_leave_locked(uint64_t start, uint64_t end) {
     }
     engine.share.record_count = 0;
     share_quiet_clear();
+    engine.share.leaving = 1;
     for (int round = 0; round < 3; ++round) {
         share_empty_ways_locked();
         uint64_t epoch = engine.epoch;
         __atomic_store_n(&engine.epoch, epoch + 1, __ATOMIC_RELEASE);
         wait_for_threads_locked(epoch);
     }
+    engine.share.leaving = 0;
     free_blocks(&leaving);
-    for (size_t i = 0; i < engine.share.count; ++i)
-        engine.share.banks->reset_cells((uintptr_t)engine.banks[i] + X86_BANK_BYTES - X86_SHARED_CELL_BYTES,
-                                        X86_SHARED_CELL_BYTES);
+    // Only to give back the pages the process wrote: one that cannot keeps them, or has no cells
+    // there any more (the engine touches them no more), until its next program resets them.
+    for (size_t i = 0; i < engine.share.count && !engine.share.cells_out; ++i)
+        engine.share.cells_out =
+            engine.share.banks->reset_cells((uintptr_t)engine.banks[i] + X86_BANK_BYTES - X86_SHARED_CELL_BYTES,
+                                            X86_SHARED_CELL_BYTES) != 0;
 }
 
 static void share_quit_locked(void) {
@@ -3033,6 +3054,7 @@ static int stop_in_shared_locked(X86ThreadState *state, uintptr_t pc, X86Transla
         stop_at(state, &regs, block_start(b) + boundaries[i].guest_offset);
         if (engine.host.set_paused_registers(state, &regs)) return 0;
         ++engine.stats.diversions;
+        ++engine.stats.shared_diversions;
         return 1;
     }
     return 0;
@@ -3100,13 +3122,30 @@ int x86_shadow_divert_threads(void) {
     // A thread that leaves sharing waits for the others with the process's memory locked for writing
     // (share_changed_locked), which it does not change meanwhile: the memory's lock would never come,
     // and is not needed. The engine's lock taken, the flag says whether that thread still waits.
+    //
+    // So the diverter never waits for the memory's lock, which may also be queued behind a thread
+    // that asks for it for writing and then leaves sharing: it looks at the flag (with the engine's
+    // lock, under which that thread sets it); else it takes the memory's lock if it can at once
+    // (try_lock_memory); else it sleeps a millisecond, holding nothing, and looks again. The
+    // engine's lock it does wait for: no thread that holds it waits for the diverter but in
+    // wait_for_threads_locked, which lets go of it to wait.
     int memory_held = 0;
-    if (__atomic_load_n(&engine.share.leaving_with_memory, __ATOMIC_SEQ_CST)) {
-        lock_engine(NULL);
-        memory_held = __atomic_load_n(&engine.share.leaving_with_memory, __ATOMIC_SEQ_CST);
-        if (!memory_held) kernel_mutex_unlock(&engine.lock);
+    for (;;) {
+        if (__atomic_load_n(&engine.share.leaving_with_memory, __ATOMIC_SEQ_CST)) {
+            lock_engine(NULL);
+            if ((memory_held = __atomic_load_n(&engine.share.leaving_with_memory, __ATOMIC_SEQ_CST))) break;
+            kernel_mutex_unlock(&engine.lock);
+        }
+        if (!engine.host.lock_memory || !engine.host.try_lock_memory) {
+            x86_shadow_lock(); // a host that cannot try: as any other thread
+            break;
+        }
+        if (engine.host.try_lock_memory()) {
+            lock_engine(NULL);
+            break;
+        }
+        pause_unlocked();
     }
-    if (!memory_held) x86_shadow_lock();
     for (X86ThreadState *t = engine.threads; t; t = t->next_thread) {
         if (!__atomic_load_n(&t->safe_point, __ATOMIC_SEQ_CST) || __atomic_load_n(&t->diverted, __ATOMIC_SEQ_CST) ||
             !__atomic_load_n(&t->running, __ATOMIC_SEQ_CST))
@@ -3421,7 +3460,8 @@ void x86_shadow_print_stats(void) {
             "inline_sites=%llu inline_links=%llu inline_skips=%llu diversions=%llu shadow_bytes=%llu "
             "bank_reserved=%llu bank_committed=%llu metadata_bytes=%llu table_bytes=%llu translation_waits=%llu "
             "translation_retries=%llu checked_pages=%llu stale_entries=%llu shared_adopted=%llu "
-            "shared_published=%llu shared_exits=%llu shared_bytes=%llu shared_located=%llu shared_full=%llu\n",
+            "shared_published=%llu shared_exits=%llu shared_bytes=%llu shared_located=%llu shared_full=%llu "
+            "shared_diversions=%llu\n",
             (unsigned long long)s.blocks_translated,
             (unsigned long long)s.direct_patches, (unsigned long long)s.invalidations,
             (unsigned long long)s.write_watch_faults, (unsigned long long)s.watch_replays,
@@ -3438,7 +3478,8 @@ void x86_shadow_print_stats(void) {
             (unsigned long long)s.checked_pages, (unsigned long long)s.stale_entries,
             (unsigned long long)s.shared_adopted, (unsigned long long)s.shared_published,
             (unsigned long long)s.shared_exits, (unsigned long long)s.shared_bytes,
-            (unsigned long long)s.shared_located, (unsigned long long)s.shared_full);
+            (unsigned long long)s.shared_located, (unsigned long long)s.shared_full,
+            (unsigned long long)s.shared_diversions);
 #if X86_SHADOW_COUNTERS
     // The counting build: how each kind of indirect branch found its target (shadow_emit.h).
     static const char *const kinds[X86_SITE_KINDS] = {"ret", "call", "jmp", "exit"};

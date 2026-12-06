@@ -161,7 +161,8 @@
 - **每个进程的映射**：先用 `VirtualAlloc2(MEM_RESERVE_PLACEHOLDER)` 占住整段，再用 `VirtualFree(MEM_PRESERVE_PLACEHOLDER)` 拆成头、代码、间隙、单元格几段，然后用 `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)` 把每段换成视图。宿主没有这组调用时，改用 `MapViewOfFileEx` 直接映射到那个地址；这中间地址可能被别的线程占掉，那样这个进程就不共享。
   - 头：进程自己的一个 64 KiB section，执行视图在银行开头，可写视图放在别处，登记进 `code_banks`，引擎把它当作自己的银行来提交和写。跳板地址各进程不同，所以头必须是私有的。
   - 代码：代码 section 的只读执行视图。另有一个覆盖整段的可写视图放在别处（`shared.code`），引擎写代码和链接都经过它（`shadow_writable_code` 先查这里）。
-  - 单元格：模板 section 的写时复制视图。`reset_cells` 先解除映射（保留 placeholder），再重新映射，丢掉本进程写过的页。如果失败，进程以 125 退出：没有单元格，它一点共享代码也跑不了。
+  - 单元格：模板 section 的写时复制视图。`reset_cells` 先在别处映射一个同样的视图，确认有它要的 commit（没有就保留旧视图，返回失败），再解除旧映射（保留 placeholder）、在原处重新映射，丢掉本进程写过的页。重新映射仍可能失败（没有 placeholder 时地址可能被别的线程占掉，或 commit 被别的进程用掉）：这个银行就没有单元格了，以后也不再重置。
+  - `reset_cells` 失败时（`X86SharedBanks.reset_cells` 返回 -1），引擎不再碰共享单元格（`engine.share.cells_out`），进程不共享：退出共享时失败，丢掉私有页只是为了省内存，进程本来就已退出；execve 时失败（`share_reset_locked`），新程序不共享，下一次 execve 再试。
   - 提交：两个 section 的页都只由切出它的进程提交一次。`prepare_code` 提交可写视图和执行视图中的那一段，`cells_template` 提交模板的那一页并填好。commit 属于 section，所以之后才映射的进程和早已映射的进程都看得到。wine 下验证过：fork 子进程能采用父进程发布的块。
   - `written_cells` 返回 -1。Windows 没有像 `/proc/self/pagemap` 那样便宜的办法查出哪些页是私有副本，所以引擎读全部共享单元格（回收私有银行和退出共享时，共 4 × 8 MiB）。
 - **fork、exec 和快照**：
@@ -177,21 +178,25 @@
   - 如果线程停在别处（一条指令的翻译中间、块后的查找、桩），就放它再跑一会儿，然后重新暂停。
   - 共享代码一个字节也不改，所以不需要实例级的转向计数。共享块的翻译与 Linux 完全相同（指纹不变，`poll_safe_points` 不变），平时没有任何代价。只有在转向时，才多一次翻译和两次线程上下文调用，与私有块转向的开销同一量级。统计 `diversions` 照常计数。
   - `patch` 测试里，打补丁的进程退出共享时，它的另一个线程正在共享代码里循环，就是靠这条路走到安全点的。
-- **内存变化引起的退出共享会死锁**：退出共享的线程持有内存写锁，等其他线程离开共享代码。第 9 节说 Linux 上不会死锁，因为 Linux 的 kick 是信号，在信号处理函数里调用 `x86_shadow_steer`。Windows 的 kick 则是唤醒转向线程，而转向线程要先取内存读锁（`x86_shadow_lock`），永远取不到。
-  - 改法：退出线程在等待期间置上 `engine.share.leaving_with_memory`。转向线程看到它时只取引擎锁，取到后再确认一次标志。这期间内存由等待的线程持写锁，不会变。
+- **内存变化引起的退出共享会死锁**：退出共享的线程持有内存写锁，等其他线程离开共享代码。第 9 节说 Linux 上不会死锁，因为 Linux 的 kick 是信号，在信号处理函数里调用 `x86_shadow_steer`。Windows 的 kick 则是唤醒转向线程，而转向线程要先取内存读锁（`x86_shadow_lock`），永远取不到。即使转向线程先看了一眼"有没有人在等"再去取读锁也不行：它可能排在一个要写锁的线程后面（SRW 锁让后来的读者排在等待的写者之后），而那个线程拿到写锁以后正是要退出共享、等转向线程。
+  - 约定：转向线程永不等内存锁。退出线程在等待期间（持引擎锁时）置上 `engine.share.leaving_with_memory`。转向线程循环：看到标志就只取引擎锁，取到后再确认一次（这期间内存由等待的线程持写锁，不会变）；否则用 `X86ShadowHost.try_lock_memory`（`TryAcquireSRWLockShared`）试取读锁，取到就照常；都不行就什么也不持、睡一毫秒再看。它只等引擎锁，而持引擎锁的线程只在 `wait_for_threads_locked` 里等转向线程，那里会放开引擎锁。
+  - 退出期间（从置上 `out` 到三轮等待结束，`engine.share.leaving`），本进程没有记录的共享块仍经索引的页找得到（`share_block_at_locked`）：线程可能正在一个它只经别的进程写的链接到达、从没查找过的共享块里循环，不然就永远转不走（`share linked` 测试复现了这个挂起）。这时块的字节还是块的：引起退出的内存变化在退出之后才做（期间持内存写锁），因为满了而退出则什么都不变。
   - 另外，`block_at_locked` 也能找到退出时作为"忘掉的块"留下的共享块（带着变化之前的字节），所以线程正在跑这样的块时也能转向。
 - **`ELFRUN_SHADOW_SHARE=0`**：worker 的环境只带几个指定的变量，所以由 launcher 把它交给 worker。第一个 worker 不建银行，实例里没有记录，整个实例都不共享。
-- **统计**：每个进程只计自己的（fork 子进程是新 worker，从零开始）。
+- **统计**：每个进程只计自己的（fork 子进程是新 worker，从零开始）。新增 `shared_diversions`：在共享代码里就地停下的线程数（也计入 `diversions`）。
 
 验证（wine 9.0，engine-test 构建）：
 
-- `runtime/tools/wine_share.sh`：跑 `share adopt`、`hazard strict`、`patch strict`、`rejoin first`、`forkspace`、`fault`，按 tests/linux/run.sh 的条件检查统计：
+- `runtime/tools/wine_share.sh`：跑 `share adopt`、`hazard strict`、`patch strict`、`rejoin first`、`forkspace`、`fault`、`linked`，按 tests/linux/run.sh 的条件检查统计：
   - adopt：第二个进程采用 ≥ 200 块，自己翻译 ≤ 50 块；
   - patch：打补丁的进程退出一次，兄弟进程不退出；
   - rejoin：退出两次；
-  - fault：经索引的页定位。
+  - fault：经索引的页定位；
+  - hazard 有采用，forkspace 两个进程都有发布（共享悄悄关掉时不会通过）；
+  - patch 的补丁进程有 `shared_diversions`（就地停下的路径真的走过）；
+  - linked：第二个进程的线程在一个只经第一个进程的链接到达的共享块里循环时，它的主线程改了那一页，进程退出共享，线程经索引找到的块（`shared_located`）就地停下（`shared_diversions`）。没有上面"退出期间经索引查找"的修正时这个测试挂起。
   
-  然后以 `ELFRUN_SHADOW_SHARE=0` 各跑一遍：都通过，没有进程采用或发布。共 22 项检查。`runtime/tools/check_build.sh` 的 S 在 wine_smoke 之后跑它。
+  然后以 `ELFRUN_SHADOW_SHARE=0` 各跑一遍：都通过，没有进程采用或发布。`runtime/tools/check_build.sh` 的 S 在 wine_smoke 之后跑它。
   - 测试是 glibc 程序（要用 dlopen），放在一个带 ld.so 和 libc 的根目录里跑，与 wine_smoke 的 dlopen 检查一样。Windows worker 的 `/proc/self/exe` 给出的是宿主路径，所以 `share.c` 改读 `SHARE_SELF` 来找自己。
   - `share reload` 和 `share fixed` 跑不了：前者在库的地址上重新装另一个库，后者用 `MAP_FIXED` 盖住库的一页，Windows worker 的装载器都拒绝（"failed to map segment"、`mmap` 返回 EACCES），共享开不开都一样。
 - wine_smoke：共享开、关各跑一遍，结果都是 247 项通过、7 项已知失败，外加原有的 escape、unix 两处失败（退出状态 1）。两遍的输出相同。
@@ -210,3 +215,10 @@
 翻译的块少了 3 到 10 倍，但墙钟和 CPU 都在噪声以内：这个程序的翻译只占几毫秒，而 wine 里创建每个进程要约 80 ms。第一遍 fork 的 1.64 s 是冷启动。翻译量大的程序（node、Electron）应当能省下与 Linux 相近的量，这里没有测。
 
 连续 execve 只采用了约三分之一。原因是 Windows 的 execve 在旧程序还在时就装新程序（`windows_image_exec_build`，只有地址重叠时才先拆掉旧的），所以新程序和它的库放在与上一个程序不同的地址上。两种布局交替出现，而区域的键里带着位置，所以只有隔一次的程序才能采用。fork 再 execve（shell 的做法）每次的布局相同，后面的子进程什么都不用翻译。要让连续 execve 也共享，得让 execve 把新程序放到新进程里会放的位置；这会改变 execve 失败时的语义（过了不可回头点），不属于这一步。
+
+未解决的风险：
+
+- 只在 wine 9.0 上验证过。真的 Windows 要确认：一个进程映射了 `SEC_RESERVE` section 的写时复制视图之后，另一个进程才提交的页，这个视图也看得到（单元格模板就是这样用的；代码 section 的只读执行视图同理）；placeholder 调用的行为也要在真的 Windows 上确认。
+- 没有 placeholder 调用时（`MapViewOfFileEx` 的退路），映射和重置单元格之间地址可能被别的线程占掉：那个进程就不共享，或那个银行没有单元格。
+- 每个共享的进程多 32 MiB 的 commit（单元格视图），外加在自己的视图上提交 32 MiB 的索引。
+- 连续 execve 只共享约三分之一（见上）。

@@ -153,8 +153,10 @@ typedef struct {
     // cell there. NULL when the host has no memory for them.
     unsigned char *(*cells_template)(uintptr_t address, size_t size);
     // The cells [address, address + size), whole pages of a shared bank's, are what the template
-    // holds again in this process, without writing them.
-    void (*reset_cells)(uintptr_t address, size_t size);
+    // holds again in this process, without writing them: 0, or -1 when the host could not. The
+    // cells are then as they were, or none at all, and the engine touches them no more until a
+    // later reset_cells of every shared bank's succeeds (the process does not share meanwhile).
+    int (*reset_cells)(uintptr_t address, size_t size);
     // The engine is about to fill [address, address + size), code of a shared bank that no process
     // has written yet: a host takes its pages in now (Windows commits them; Linux faults them in
     // at once, as commit_code does for a bank's own code). 0, or -1 when it has no memory for them.
@@ -226,6 +228,11 @@ typedef struct {
     // Held around translation, so the guest memory map does not change meanwhile. Optional.
     void (*lock_memory)(void);
     void (*unlock_memory)(void);
+    // lock_memory if it can be had at once: nonzero when taken (unlock_memory lets go of it), 0
+    // when it is not. Optional, with pause_thread: the diverter (x86_shadow_divert_threads) never
+    // waits for the memory's lock, which the thread it works for may hold, or wait for behind a
+    // thread that does.
+    int (*try_lock_memory)(void);
     // A fault the guest has no handler for: the process dies of it. Does not return.
     void (*fault)(uint64_t guest_rip, X86ShadowFault fault);
     // Optional fatal diagnostic when a guest attempts to enter 32-bit compatibility mode.
@@ -458,6 +465,8 @@ typedef struct {
     // banks or the index full, and so stopped sharing.
     uint64_t shared_located;
     uint64_t shared_full;
+    // Threads stopped where they were in shared code (divert_locked), rather than diverted.
+    uint64_t shared_diversions;
 } X86ShadowStats;
 
 // For a host with X86ShadowHost.pause_thread: brings each thread that is asked to stop at a safe

@@ -13,6 +13,9 @@
 # library or a page of their own over a library's code (MAP_FIXED): the Windows worker's loader
 # refuses that, sharing or not (host/win32/image.c, map_file).
 #
+# `share linked` hangs where the diverter cannot find a shared block the process never looked up
+# while it leaves sharing (engine/shadow/x86_64.c, share_block_at_locked): TIMEOUT ends it.
+#
 # Each process's statistics are its own here: a fork child is a new worker, which starts with none
 # (the Linux worker's count its parent's until the fork).
 #
@@ -103,31 +106,50 @@ if run adopt 1 adopt; then
     check adopt "the second process adopted the first one's blocks" \
         '[ "$(stat adopt 2 shared_adopted)" -ge 200 ] && [ "$(stat adopt 2 blocks)" -le 50 ]'
 fi
+# Statistic FIELD summed over the processes of test NAME.
+total() { # name field
+    sed -n 's/^elfrun-x86-shadow: stats //p' "$out/$1.out" | tr ' ' '\n' | sed -n "s/^$2=//p" |
+        awk '{ sum += $1 } END { print sum + 0 }'
+}
 # Two processes with the two libraries at each other's addresses, each calling its own.
-run hazard 1 hazard strict || true
+if run hazard 1 hazard strict; then
+    check hazard "the processes shared" '[ "$(total hazard shared_adopted)" -gt 0 ]'
+fi
 # The patcher shares the sibling's translations of the library, patches it while a thread runs it
-# (it leaves sharing, its other threads stopped where they are in shared code), and runs the new
-# code; the sibling never leaves.
+# (it leaves sharing, its other thread stopped where it is in shared code: shared_diversions), and
+# runs the new code; the sibling never leaves.
 if run patch 1 patch strict; then
-    check patch "the patcher shared and left sharing, the sibling did not leave" \
+    check patch "the patcher shared and left sharing, its thread stopped in shared code, the sibling did not leave" \
         '[ "$(stat patch 1 shared_exits)" = 1 ] && [ "$(stat patch 2 shared_exits)" = 0 ] &&
-         [ "$(stat patch 1 shared_adopted)" -gt "$(stat patch 3 shared_adopted)" ]'
+         [ "$(stat patch 1 shared_adopted)" -gt "$(stat patch 3 shared_adopted)" ] &&
+         [ "$(stat patch 1 shared_diversions)" -gt 0 ]'
 fi
 # A process that left sharing shares again after execve, and leaves again.
 if run rejoin 1 rejoin first; then
     check rejoin "the process left sharing in both programs" '[ "$(stat rejoin 1 shared_exits)" = 2 ]'
 fi
 # A fork child and its parent translate at once, each into its own part of the shared banks.
-run forkspace 1 forkspace || true
+if run forkspace 1 forkspace; then
+    check forkspace "both published" '[ "$(stat forkspace 1 shared_published)" -gt 0 ] &&
+        [ "$(stat forkspace 2 shared_published)" -gt 0 ]'
+fi
 # A fault in a shared block that the second process reached by a link the first one made: it is
 # located through the index's pages.
 if run fault 1 fault; then
     check fault "the fault was located through the index" \
         '[ "$(stat fault 2 shared_located)" -gt "$(stat fault 3 shared_located)" ]'
 fi
+# The second process leaves sharing while its thread loops in a shared block it reached only by the
+# links the first one made: the diverter finds the block through the index (shared_located) and
+# stops the thread there; without that the process would never finish leaving.
+if run linked 1 linked; then
+    check linked "the process left, its thread stopped in a block found through the index" \
+        '[ "$(stat linked 2 shared_exits)" = 1 ] && [ "$(stat linked 2 shared_located)" -gt 0 ] &&
+         [ "$(stat linked 2 shared_diversions)" -gt 0 ]'
+fi
 
 # ELFRUN_SHADOW_SHARE=0: the same programs pass, and no process adopts or publishes anything.
-for test in 'adopt' 'hazard strict' 'patch strict' 'rejoin first' 'forkspace' 'fault'; do
+for test in 'adopt' 'hazard strict' 'patch strict' 'rejoin first' 'forkspace' 'fault' 'linked'; do
     name=${test%% *}-unshared
     # shellcheck disable=SC2086 # the test's words are its arguments
     if run "$name" 0 $test; then
