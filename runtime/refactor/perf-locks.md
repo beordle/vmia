@@ -115,6 +115,43 @@ futex 的类别从 MMR 改成 NONE。读 futex 字的地方自己拿需要的锁
 - **共享缓存行。** 每次调用的 `guest_fd_use` 拿描述符表的自旋锁，`files` 读侧也是一个共享计数：mt.io-file 4 线程每次 1.9 µs，单线程 1.0 µs（原生都是 0.38）。可以做无锁查找（条目已是原子发布，描述的释放要推迟到静止点）和按 CPU 的读者计数。
 - ioctl、ftruncate、fsync、fallocate、flock、connect、accept、bind、listen 仍是 FD；ioctl 可以先把 FIONREAD、TCGETS、TIOCGWINSZ、FIONBIO 放进 FILE 类（FIOASYNC 改 `GuestFileAsync`，要留在 FD）。
 
+## Electron：事件等待的惊群
+
+### 怎么量的
+
+真实桌面负载：Electron 33（npm 的 `electron` 包）的一个小应用（窗口、DOM、canvas 动画、JS 计算、渲染进程到主进程的 `ipcRenderer.invoke` 往返，各段自己计时），`--no-sandbox --disable-gpu`，X 用 Xvfb 的 TCP 端口（guest 经网关 `10.0.2.2` 连宿主环回；AF_UNIX 是实例自己的，连不到宿主的 `/tmp/.X11-unix`）。整次的 CPU 和自愿切换从 `getrusage(RUSAGE_CHILDREN)` 取；按线程的 CPU 和切换从 `/proc/PID/task/TID/stat`、`status` 在退出前取。guest 的线程名透传到宿主线程之后（`bce14bf`，`HostThread.named`），这些数字直接按 `Chrome_IOThread`、`ThreadPoolServiceThread` 这类名字分开。
+
+### 发现
+
+整次运行原生墙钟 1.9 s、CPU 0.45 s、自愿切换 7 千次；vmia 墙钟 6.0 s、CPU 10.4 s（sys 4.6 s）、自愿切换 41 万次。按线程看，本该睡着的线程（`Bluez D-Bus thread`、`CacheThread_BlockFile`、`ThreadPoolServiceThread`、几十个事件循环线程）5 秒里各醒 1.5 万到 3 万次，每次只是读空自己的唤醒管道、重拿进程锁、重扫 watch，然后再睡。
+
+原因：实例里所有共享 epoll 的等待者都订阅同一个"有变化"点 `KernelSharedEvents.changed`，而任何一个 AF_UNIX 收发（`unix.c` 的 `end()`）、FIFO 读写、eventfd 变化、宿主文件就绪变化都通知它。只有 `EPOLLEXCLUSIVE` 的 watch 有按源的精确唤醒。于是每条 IPC 消息都叫醒实例里每一个事件循环线程，代价是消息数乘以等待线程数；Electron 几个进程、几十个事件循环线程，正好放大成上面的数。它和翻译无关，也不是低频的。
+
+### 改了什么
+
+把 `EPOLLEXCLUSIVE` 的"源 → 订阅它的 epoll"链表推广到所有共享 watch（`core/event/shared_events.h` 的 `KernelEpollSourceList`）：
+
+- 每个共享 watch 加入它的源的链表：eventfd、timerfd 是事件记录的 `watchers`，FIFO 是队列的 `fifo_sources`，AF_UNIX 是端点的 `unix_sources`（按端点下标和代，`kernel_unix_ref_endpoint`），宿主文件是 `host_sources`（按 `host_ready` 的下标和代）。删 watch、MOD、源的槽位被重用时都摘下或作废。
+- 源的就绪上升时（`source_notify`），只唤醒 watch 它、关心这个方向的那些 epoll 自己的唤醒点：eventfd 和 timerfd 在 `event_notify`，FIFO 在 `kernel_shared_epoll_fifo_changed`，AF_UNIX 在 `end()` 按端点回调（`KernelUnix.epoll_changed`），宿主文件在 `host_ready.c` 的采样、`input`、管道容量变化处。`EPOLLEXCLUSIVE` 的"只交给一个"语义保留在同一条链表上（`selective`）。
+- `epoll_wait` 的 watch 全在链表上时，只等自己 epoll 的唤醒点，不再订阅 `changed`；有不在链表上的 watch（嵌套的 epoll：它的就绪还取决于进程内的 watch）时照旧订阅。全局通知仍然发，给 poll、嵌套等还在广播模式的等待者。
+
+改动都在 core，Linux、Windows、macOS worker 共用，没有宿主代码。
+
+### 数字
+
+同一台机器，改动前后交替（`rus.py`，Electron 整次运行）：
+
+| | 原生 | 改前 | 改后 |
+| --- | --- | --- | --- |
+| 自愿切换 | 0.7 万 | 41.3 万 | 8.1–8.3 万（−80%） |
+| sys CPU | 0.15 s | 4.6 s | 1.65–1.75 s |
+| CPU 合计 | 0.45 s | 10.4 s | 6.3–6.6 s |
+| 墙钟 | 1.9 s | 6.0 s | 4.6–4.8 s |
+| IPC 2000 次往返 | 263 ms | 2592 ms | 1322–1468 ms |
+| 页面加载完 | 155 ms | 974 ms | 895 ms |
+
+改后按线程看，原来的空闲线程已不在前列。剩下切换最多的是每个进程里一个 guest 线程（未命名，`Chrome_IOThread` 之外的事件循环），睡在 `epoll_wait` 里仍然每秒被叫醒约 1600 次：它的 epoll 还有不在链表上的 watch，或者睡在别的全局点上，见下一步。
+
 ## 测试
 
 构建；core 单元测试（除上面基线就失败的两个）；`tests/linux/run.sh`（smoke 里的 pi-futex、robust-mutex 三项、kick、execve-threads、fork 相关都过，失败只有上面列的基线失败和已知时有时无的 signal-sigchld）；Go 的 app.go-preempt 3 次、app.go-stress（GOMAXPROCS 2 和 4）5 次直接在 worker 上跑都过；Windows x64、Windows ARM64 worker 能链接（check C、D）。
