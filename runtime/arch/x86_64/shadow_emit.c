@@ -48,7 +48,28 @@ typedef struct {
     // narrow: its compare's D is a disp32 (emit_inline_compare), else an 8-byte literal.
     struct { size_t learn_jump, link_jump, hit_stub; int32_t target_disp; int target_literal; int narrow; } inline_site;
     int has_inline_site;
+    // X86TranslateRequest.fixups (NULL: none wanted), how many it holds, and the guest offset of
+    // the instruction being translated, which emit_fixup records.
+    X86FaultFixup *fixups;
+    size_t fixup_count;
+    uint16_t guest_offset;
 } X86Emit;
+
+// Records that the host instruction emitted next may fault for the guest instruction being
+// translated, with guest RSP at host RSP + rsp_adjust (X86FaultFixup), and returns the record for
+// the caller's restores (a scratch one when none are wanted, or no room is left).
+static X86FaultFixup *emit_fixup(X86Emit *e, int32_t rsp_adjust) {
+    static X86FaultFixup ignored;
+    if (!e->fixups || e->fixup_count == X86_MAX_BLOCK_FIXUPS) return &ignored;
+    X86FaultFixup *f = &e->fixups[e->fixup_count++];
+    *f = (X86FaultFixup){.guest_offset = e->guest_offset, .shadow_offset = (uint16_t)e->len, .rsp_adjust = rsp_adjust};
+    return f;
+}
+
+static void fixup_restore(X86FaultFixup *f, unsigned reg, int in_stage, int32_t disp) {
+    if (f->restore_count == X86_FIXUP_RESTORES) return;
+    f->restore[f->restore_count++] = (X86FixupRestore){.reg = (uint8_t)reg, .in_stage = (uint8_t)in_stage, .disp = disp};
+}
 
 static inline void eb(X86Emit *e, uint8_t b) {
     if (e->len < e->cap) e->buf[e->len++] = b;
@@ -1010,6 +1031,14 @@ static void emit_scratch_restore(X86Emit *e, const Scratch *s, int32_t rsp_moved
     }
 }
 
+// The fixup of the instruction that runs between emit_scratch_save and emit_scratch_restore, once
+// tmp2 is back (emit_scratch_restore2) or was never taken: only tmp is set aside.
+static void emit_scratch_fixup(X86Emit *e, const Scratch *s, int with_tmp2) {
+    X86FaultFixup *f = emit_fixup(e, s->lowered);
+    fixup_restore(f, s->tmp, s->in_state, s->in_state ? 0 : -s->below);
+    if (with_tmp2) fixup_restore(f, (unsigned)s->tmp2, s->in_state, s->in_state ? 1 : 8 - s->below);
+}
+
 // Rewrites an instruction whose operand has an FS or GS prefix to use the guest's base,
 // from the thread state, without touching RFLAGS or the
 // guest's red zone: a scratch register (emit_scratch_save) takes fs base + base (or + the
@@ -1061,6 +1090,7 @@ static void emit_segment_rewritten(X86Emit *e, const unsigned char *raw, const X
     } else if (base >= 0) {
         emit_lea_add(e, tmp, (unsigned)base); // RSP as the base is the guest's (uses_rsp)
     }
+    emit_scratch_fixup(e, &s, 0);
     emit_insn_with_base(e, raw, d, tmp);
     emit_scratch_restore(e, &s, rsp_change(d));
 }
@@ -1086,6 +1116,7 @@ static void emit_far_rip_rel(X86Emit *e, const unsigned char *raw, const X86Deco
     unsigned tmp = pick_free_tmp(named_gprs(d), can_use_r8_r15(d));
     Scratch s = emit_scratch_save(e, d, tmp, -1, 0);
     emit_movabs(e, tmp, target);
+    emit_scratch_fixup(e, &s, 0);
     emit_insn_with_base(e, raw, d, tmp);
     emit_scratch_restore(e, &s, rsp_change(d));
 }
@@ -1093,15 +1124,18 @@ static void emit_far_rip_rel(X86Emit *e, const unsigned char *raw, const X86Deco
 // Loads the target of `call r/m64` or `jmp r/m64` into `reg` (rax or rcx) with the instruction's
 // own operand, while every guest register still holds the value it addresses with (RSP as a base
 // counted from `lowered` bytes below the guest's). Touches no RFLAGS.
+// The load from memory may fault: the guest's `reg` then waits at [RSP + saved_disp] (emit_fixup).
 static void emit_indirect_target(X86Emit *e, const unsigned char *raw, const X86Decoded *d,
-                                 uint64_t guest_next_rip, int32_t lowered, unsigned reg) {
+                                 uint64_t guest_next_rip, int32_t lowered, unsigned reg, int32_t saved_disp) {
     uint8_t mod = d->modrm >> 6;
     uint8_t rm = d->modrm & 7u;
+    if (mod != 3) fixup_restore(emit_fixup(e, lowered), reg, 0, saved_disp); // see the last movabs below
     if (d->is_rip_rel) {
         int32_t disp32;
         memcpy(&disp32, raw + d->disp_pos, 4);
         uint64_t slot_addr = guest_next_rip + (uint64_t)(int64_t)disp32;
         emit_movabs(e, reg, slot_addr);
+        if (e->fixups && e->fixup_count) e->fixups[e->fixup_count - 1].shadow_offset = (uint16_t)e->len;
         eb(e, 0x48u); eb(e, 0x8bu); eb(e, (uint8_t)(reg << 3 | reg)); // mov reg, [reg]
     } else if (mod == 3) {
         unsigned src = rm | ((d->ext & 1u) << 3);
@@ -1150,7 +1184,7 @@ static void emit_indirect_rm(X86Emit *e, const unsigned char *raw, const X86Deco
     emit_move_rsp(e, -lowered);
     if (e->immutable) {
         emit_store_rsp(e, 1, stage_slot(e, STAGE_RCX) - before_push);
-        emit_indirect_target(e, raw, d, guest_next_rip, lowered, 1);
+        emit_indirect_target(e, raw, d, guest_next_rip, lowered, 1, stage_slot(e, STAGE_RCX) - before_push);
         if (is_call && lowered) {
             // The guest return address at the guest's RSP, through rax when it is no imm32.
             if ((uint64_t)(int64_t)(int32_t)guest_next_rip == guest_next_rip) {
@@ -1171,7 +1205,7 @@ static void emit_indirect_rm(X86Emit *e, const unsigned char *raw, const X86Deco
         return;
     }
     emit_store_rsp(e, 0, stage_slot(e, STAGE_RAX) - before_push);
-    emit_indirect_target(e, raw, d, guest_next_rip, lowered, 0);
+    emit_indirect_target(e, raw, d, guest_next_rip, lowered, 0, stage_slot(e, STAGE_RAX) - before_push);
     int rcx_staged = 0;
     if (is_call && lowered) rcx_staged = emit_store_guest_ret(e, guest_next_rip, stage_lowering(e));
     else if (is_call) emit_push_guest_ret(e, guest_next_rip);
@@ -1283,6 +1317,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .frames_on_stack = req->frames_on_stack,
         .overflow = 0,
         .inline_site = {.narrow = req->guest_rip < X86_INLINE_NARROW_LIMIT},
+        .fixups = req->fixups,
     };
 
     // The block's header (shadow_abi.h): its key, then the address of its entry.
@@ -1331,6 +1366,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         if (req->boundaries)
             req->boundaries[boundary_count++] = (X86InsnBoundary){(uint16_t)pos, (uint16_t)e.len};
         const unsigned char *raw = req->bytes + pos;
+        e.guest_offset = (uint16_t)pos;
         uint64_t g_rip = req->guest_rip + pos;
         uint64_t g_next = g_rip + d.len;
         pos += d.len;
@@ -1500,12 +1536,17 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             int32_t to_staging = 8 - stage_lowering(&e);
             unsigned reg = e.immutable ? 1 : 0;
             int32_t slot = stage_slot(&e, e.immutable ? STAGE_RCX : STAGE_RAX);
+            // Reading the return address faults for the ret (a stack the guest unmapped): its
+            // register is back from the slot. After a pop_extra the ret's own first instruction
+            // has read it already.
             if (to_staging <= 0) {
                 emit_move_rsp(&e, to_staging);
                 emit_store_rsp(&e, reg, slot);
+                if (!pop_extra) fixup_restore(emit_fixup(&e, -to_staging), reg, 0, slot);
                 emit_load_rsp(&e, reg, -to_staging); // the return address
             } else {
                 emit_store_rsp(&e, reg, to_staging + slot);
+                if (!pop_extra) fixup_restore(emit_fixup(&e, 0), reg, 0, to_staging + slot);
                 emit_load_rsp(&e, reg, 0);
                 emit_move_rsp(&e, to_staging);
             }
@@ -1567,6 +1608,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .return_rip = return_rip,
         .cell_count = e.cell_count,
         .boundary_count = boundary_count,
+        .fixup_count = e.fixup_count,
         .lookup_offset = e.lookup_offset,
         .stub_offset = stub_offset,
         .inline_learn_offset = e.has_inline_site ? e.inline_site.learn_jump : 0,

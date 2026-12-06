@@ -1856,11 +1856,13 @@ static int find_instruction(X86ThreadState *state, uintptr_t pc, int after, uint
     int precise = 0;
     if (found && bank_idx < engine.bank_count) {
         X86InsnBoundary boundaries[X86_MAX_BLOCK_INSNS + 1];
+        X86FaultFixup fixups[X86_MAX_BLOCK_FIXUPS];
         uintptr_t base = found->shadow_pc - X86_BLOCK_HEADER_BYTES;
         X86TranslateRequest req =
             block_request(bank_idx, base, found->guest_rip, found->guest_bytes, found->immutable, found->checked);
         if (found->source) req.bytes = found->source;
         req.boundaries = boundaries;
+        req.fixups = fixups;
         X86TranslateResult res;
         if (!x86_64_translate_block(&req, &res)) {
             free(res.code);
@@ -1877,6 +1879,23 @@ static int find_instruction(X86ThreadState *state, uintptr_t pc, int after, uint
                     *guest_rip = found->guest_rip + next->guest_offset;
                     precise = 1;
                 }
+            }
+            // Inside an instruction's translation, where it accesses the guest's memory with guest
+            // registers set aside (X86FaultFixup): those come back, and RSP is the guest's.
+            for (size_t i = 0; i < res.fixup_count && !precise && !after; ++i) {
+                const X86FaultFixup *f = &fixups[i];
+                if (f->shadow_offset != offset) continue;
+                uint64_t *regs = &state->saved_rax; // rax to r15, in encoding order
+                for (unsigned r = 0; r < f->restore_count; ++r) {
+                    const X86FixupRestore *from = &f->restore[r];
+                    uint64_t value;
+                    if (from->in_stage) value = state->stage[from->disp];
+                    else memcpy(&value, (const void *)(uintptr_t)(state->saved_rsp + (uint64_t)(int64_t)from->disp), 8);
+                    regs[from->reg] = value;
+                }
+                state->saved_rsp += (uint64_t)(int64_t)f->rsp_adjust;
+                *guest_rip = found->guest_rip + f->guest_offset;
+                precise = 1;
             }
         }
     }
