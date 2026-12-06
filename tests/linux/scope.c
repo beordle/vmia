@@ -14,6 +14,7 @@
 //   scope --epoll-rights check epoll transfer through AF_UNIX
 //   scope --status-rights check /dev device and signalfd transfer through AF_UNIX
 //   scope --generated-rights check /proc and /sys files and directories through AF_UNIX, fork and execve
+//   scope --netlink  check netlink sockets: ports, and one queue through AF_UNIX and fork
 //   scope --memfd        checks anonymous files and seals
 //   scope waiter P   (internal) the unrelated process of the futex-exec check: map the POSIX shared
 //                    memory object P and wait on its futex word
@@ -53,6 +54,8 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/sysmacros.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/timerfd.h>
@@ -1174,6 +1177,121 @@ static void check_generated_fdinfo(void) {
     if (target >= 0) close(target);
     close(pair[0]);
     close(pair[1]);
+}
+
+// Netlink: one socket however many processes hold it (its queue, its flags), and ports unique per
+// protocol, the process's pid first.
+static int netlink_route(void) { return socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE); }
+
+static uint32_t netlink_port(int fd) {
+    struct sockaddr_nl address;
+    socklen_t length = sizeof(address);
+    return getsockname(fd, (struct sockaddr *)&address, &length) ? UINT32_MAX : address.nl_pid;
+}
+
+static int netlink_bind(int fd, uint32_t port) {
+    struct sockaddr_nl address = {.nl_family = AF_NETLINK, .nl_pid = port};
+    return bind(fd, (struct sockaddr *)&address, sizeof(address)) ? -errno : 0;
+}
+
+static int netlink_dump_links(int fd) {
+    struct {
+        struct nlmsghdr header;
+        struct rtgenmsg body;
+    } request = {.header = {.nlmsg_len = sizeof(request), .nlmsg_type = RTM_GETLINK,
+                            .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP, .nlmsg_seq = 7},
+                 .body = {.rtgen_family = AF_UNSPEC}};
+    return send(fd, &request, sizeof(request), 0) == sizeof(request);
+}
+
+// The messages left, through NLMSG_DONE; -1 when one is not what a dump of links answers.
+static int netlink_drain(int fd) {
+    int count = 0;
+    for (;;) {
+        char buffer[16384];
+        ssize_t length = recv(fd, buffer, sizeof(buffer), MSG_DONTWAIT);
+        if (length <= 0) return -1;
+        for (struct nlmsghdr *header = (struct nlmsghdr *)buffer; NLMSG_OK(header, (size_t)length);
+             header = NLMSG_NEXT(header, length)) {
+            ++count;
+            if (header->nlmsg_type == NLMSG_DONE) return count;
+            if (header->nlmsg_type != RTM_NEWLINK) return -1;
+        }
+    }
+}
+
+// One datagram off the socket: 1 when it holds a link (or the end), else 0.
+static int netlink_take_one(int fd) {
+    char buffer[16384];
+    ssize_t length = recv(fd, buffer, sizeof(buffer), MSG_DONTWAIT);
+    struct nlmsghdr *header = (struct nlmsghdr *)buffer;
+    return length > 0 && NLMSG_OK(header, (size_t)length) &&
+           (header->nlmsg_type == RTM_NEWLINK || header->nlmsg_type == NLMSG_DONE);
+}
+
+static int netlink_take_received(void *argument) {
+    int fd = receive_fd(*(int *)argument);
+    return fd >= 0 && netlink_take_one(fd);
+}
+
+static int netlink_take_inherited(void *argument) { return netlink_take_one(*(int *)argument); }
+
+static int netlink_set_nonblock(void *argument) { return fcntl(*(int *)argument, F_SETFL, O_NONBLOCK) == 0; }
+
+static void check_netlink(void) {
+    int first = netlink_route(), second = netlink_route(), third = netlink_route();
+    int ok = first >= 0 && second >= 0 && third >= 0 && netlink_port(first) == 0 && netlink_bind(first, 0) == 0 &&
+             netlink_port(first) == (uint32_t)getpid() && netlink_bind(second, 0) == 0 &&
+             netlink_port(second) != (uint32_t)getpid() && netlink_port(second) != 0 &&
+             netlink_bind(third, netlink_port(second)) == -EADDRINUSE;
+    report("netlink-ports", ok, "autobind did not give the pid first and a port of its own then, or a taken port bound");
+    if (first >= 0) close(first);
+    if (second >= 0) close(second);
+    if (third >= 0) close(third);
+
+    // How many datagrams a dump of links is, read alone.
+    int fd = netlink_route();
+    int whole = fd >= 0 && netlink_dump_links(fd) ? netlink_drain(fd) : -1;
+    if (fd >= 0) close(fd);
+    int datagrams = 0;
+    fd = netlink_route();
+    if (fd >= 0 && netlink_dump_links(fd)) {
+        while (netlink_take_one(fd)) ++datagrams;
+    }
+    if (fd >= 0) close(fd);
+
+    int pair[2];
+    if (whole <= 0 || datagrams < 2 || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair)) {
+        report("netlink-scm-queue", 0, "no dump to read, or no rights channel");
+        return;
+    }
+    fd = netlink_route();
+    pid_t pid = start(netlink_take_received, &pair[1]);
+    int left = -1;
+    ok = fd >= 0 && netlink_dump_links(fd) && send_fd(pair[0], fd) == 0 && reap(pid) == 0;
+    if (ok) {
+        left = 0;
+        while (netlink_take_one(fd)) ++left;
+    }
+    char detail[96];
+    snprintf(detail, sizeof(detail), "the sender read %d datagrams of %d after the receiver took one", left, datagrams);
+    report("netlink-scm-queue", ok && left == datagrams - 1, detail);
+    if (fd >= 0) close(fd);
+    close(pair[0]);
+    close(pair[1]);
+
+    fd = netlink_route();
+    left = -1;
+    ok = fd >= 0 && netlink_dump_links(fd) && run(netlink_take_inherited, &fd);
+    if (ok) {
+        left = 0;
+        while (netlink_take_one(fd)) ++left;
+    }
+    snprintf(detail, sizeof(detail), "the parent read %d datagrams of %d after the child took one", left, datagrams);
+    report("netlink-fork-queue", ok && left == datagrams - 1, detail);
+    ok = fd >= 0 && run(netlink_set_nonblock, &fd) && (fcntl(fd, F_GETFL) & O_NONBLOCK);
+    report("netlink-fork-flags", ok, "the child's F_SETFL is not the parent's");
+    if (fd >= 0) close(fd);
 }
 
 static void check_generated(void) {
@@ -2494,6 +2612,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--fifo-rights")) focused = check_fifo_rights;
     if (argc == 2 && !strcmp(argv[1], "--status-rights")) focused = check_status_rights;
     if (argc == 2 && !strcmp(argv[1], "--generated-rights")) focused = check_generated;
+    if (argc == 2 && !strcmp(argv[1], "--netlink")) focused = check_netlink;
     if (focused) {
         focused();
         rmdir(host_dir);
@@ -2509,6 +2628,7 @@ int main(int argc, char **argv) {
     check_queued_events();
     check_status_rights();
     check_generated();
+    check_netlink();
     check_epoll_rights();
     check_inotify();
     check_sockets();
