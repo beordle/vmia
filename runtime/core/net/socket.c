@@ -229,6 +229,8 @@ static void close_socket_description(GuestFdResource resource, int explicit_clos
     if (!native_reserved && !tcp_hold) kernel_object_put(socket->description_objects, socket->description);
     kernel_shared_epoll_host_closed(instance, socket->description);
     if (!socket->description_objects || !kernel_object_live(socket->description_objects, socket->description)) {
+        int64_t dialed = socket->status ? atomic_exchange(&socket->state->dial.hold, 0) : 0;
+        if (dialed && instance->release_handle) instance->release_handle(instance, dialed);
         if (pinned && instance->reap_sockets) {
             if (may_linger) kernel_block_begin_current();
             instance->reap_sockets(instance);
@@ -1428,6 +1430,22 @@ static void dial_watch(SocketObject *socket) {
     if (!socket->watch.point) kernel_wake_watch(socket->instance->wake, &socket->watch, &socket->state->changed);
 }
 
+// A copy of the connection a dial made, from the broker: the description's socket, or its hold.
+static int dial_fetch(Instance *instance, KernelObjectId description, const KernelSocketDial *dial, int release,
+                      uintptr_t *native) {
+    int64_t hold = atomic_load(&dial->hold);
+    if (!hold) return instance->fetch_socket ? instance->fetch_socket(instance, description, native) : -LINUX_ENOSYS;
+    int64_t out;
+    int error = instance->fetch_handle(instance, hold, release, &out);
+    if (!error) *native = (uintptr_t)out;
+    return error;
+}
+
+// Whether `instance` can have the broker dial: it asks, and fetches what the broker made.
+static int dial_available(const Instance *instance) {
+    return instance && instance->dial && instance->wake && (instance->fetch_socket || instance->fetch_handle);
+}
+
 // The connection the broker made, in place of this process's host socket: once per dial. 1 when
 // it was taken now, 0 when there was nothing to take, or a negative errno. The readiness relay
 // calls it too, before it samples (tcp_prepare_transport), with its own lock held (`relay_locked`).
@@ -1435,7 +1453,7 @@ static int dial_replace(SocketObject *socket, int relay_locked) {
     uint32_t serial = atomic_load(&socket->state->dial.serial);
     if (dial_state(socket) != KERNEL_SOCKET_DIAL_READY || atomic_load(&socket->dial_taken) == serial) return 0;
     uintptr_t native;
-    int error = socket->instance->fetch_socket(socket->instance, socket->description, &native);
+    int error = dial_fetch(socket->instance, socket->description, &socket->state->dial, 0, &native);
     if (!error) error = replace_handle_in(socket, (NativeSocket)native, relay_locked);
     if (error) return error;
     atomic_store(&socket->dial_taken, serial);
@@ -1493,8 +1511,7 @@ static int kernel_dial(const GuestSockets *sockets, SocketObject *socket, unsign
                        const KernelNetEndpoint *destination, NativeSocket *handle) {
     KernelTask *task = kernel_current;
     Instance *instance = task && task->process ? task->process->instance : NULL;
-    if (!instance || !instance->dial || !instance->fetch_socket || !instance->wake || !instance->inet_sockets)
-        return CONNECT_IN_PROCESS;
+    if (!dial_available(instance) || !instance->inet_sockets) return CONNECT_IN_PROCESS;
     KernelObjectId id;
     KernelDescriptionStatus *status;
     int error = kernel_description_status_create(instance->objects, 0, 0, &id, &status);
@@ -1512,12 +1529,13 @@ static int kernel_dial(const GuestSockets *sockets, SocketObject *socket, unsign
         error = -(failed ? failed : LINUX_ECONNREFUSED);
     }
     uintptr_t native;
-    if (!error && !(error = instance->fetch_socket(instance, id, &native))) {
+    if (!error && !(error = dial_fetch(instance, id, &state->dial, 1, &native))) {
         *handle = (NativeSocket)native;
         if ((error = configure_handle(*handle))) close_socket(*handle);
     }
     kernel_wake_unwatch(instance->wake, &watch);
     kernel_object_put(instance->objects, id); // the broker lets its connection go with it
+    if (instance->reap_sockets) instance->reap_sockets(instance);
     return error == -LINUX_ENOSYS ? CONNECT_IN_PROCESS : error;
 }
 
@@ -1555,6 +1573,7 @@ static int connect_dialed(const GuestSockets *sockets, SocketObject *socket, con
     atomic_store(&dial->error, 0);
     atomic_store(&dial->serial, serial);
     atomic_store(&dial->state, KERNEL_SOCKET_DIAL_PENDING);
+    socket->state->pin_attempted = 1; // the broker keeps what it makes: the last holder has it reaped
     socket->state->connecting = 1;
     socket->state->connected_stream = 0;
     set_routed_peer(socket, address, 0);
@@ -1737,6 +1756,7 @@ static int associate_dialed(const GuestSockets *sockets, SocketObject *socket, I
     atomic_store(&dial->error, 0);
     atomic_store(&dial->serial, serial);
     atomic_store(&dial->state, KERNEL_SOCKET_DIAL_PENDING);
+    socket->state->pin_attempted = 1;
     static const KernelNetEndpoint any = {.family = KERNEL_NET_INET};
     int error = instance->dial(instance, socket->description, serial, KERNEL_SOCKS5_UDP_ASSOCIATE, socket->family, &any);
     if (error) {
@@ -1771,7 +1791,7 @@ static int associate(const GuestSockets *sockets, SocketObject *socket, const Ke
 
     KernelTask *task = kernel_current;
     Instance *current = task && task->process ? task->process->instance : NULL;
-    if (current && current->dial && current->wake && publish_socket_state(socket, current) > 0) {
+    if (dial_available(current) && publish_socket_state(socket, current) > 0) {
         KernelSocketPeer relay;
         state = socket->state;
         state->association_owner = current->processes->self;
@@ -2599,7 +2619,7 @@ static int connect_routed(const GuestSockets *sockets, SocketObject *socket, con
     if (name_server) return dns_stream_open(socket, address);
     if (route.action == KERNEL_EGRESS_PROXY) {
         Instance *instance = kernel_current && kernel_current->process ? kernel_current->process->instance : NULL;
-        if (instance && instance->dial && instance->fetch_socket && instance->wake) {
+        if (dial_available(instance)) {
             int dialed = connect_dialed(sockets, socket, address, &destination);
             if (dialed != CONNECT_IN_PROCESS) return dialed;
         }

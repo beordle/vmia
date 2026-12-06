@@ -118,6 +118,8 @@ static int hold_add(KernelBrokerHolds *holds, int64_t own, int64_t *id) {
     return error;
 }
 
+int kernel_broker_hold_add(KernelBrokerHolds *holds, int64_t own, int64_t *id) { return hold_add(holds, own, id); }
+
 // The broker's handle of hold `id`, taken out of the table when `remove`.
 static int hold_find(KernelBrokerHolds *holds, int64_t id, int remove, int64_t *own) {
     if (id <= 0) return -LINUX_EBADF;
