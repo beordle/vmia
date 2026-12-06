@@ -1600,6 +1600,7 @@ int main(int argc, char **argv) {
         .safe_point = safe_point,
         .sent_signal = linux_signals_catch,
         .code_share = &worker.instance.shared->code_share,
+        .code_share_area = &worker.instance.shared->code_share_area,
         .processes = &worker.instance.processes,
     };
     configure_engine(&config, restore);

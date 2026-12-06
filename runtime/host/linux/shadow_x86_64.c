@@ -338,9 +338,11 @@ static void shared_reset_cells(uintptr_t address, size_t size) {
 
 // As populate_code: the engine writes the pages through the writable view, and this process runs
 // them where they are; another process that runs them later takes each page in once.
-static void shared_prepare_code(uintptr_t address, size_t size) {
-    if (madvise(shared.code + (address - (uintptr_t)shared.base), size, MADV_POPULATE_WRITE)) return;
-    (void)madvise((void *)address, size, MADV_POPULATE_READ);
+// Only a speed-up: the pages are there either way.
+static int shared_prepare_code(uintptr_t address, size_t size) {
+    if (!madvise(shared.code + (address - (uintptr_t)shared.base), size, MADV_POPULATE_WRITE))
+        (void)madvise((void *)address, size, MADV_POPULATE_READ);
+    return 0;
 }
 
 // Pages of cells this process wrote are its own (anonymous) copies of the template's, which
@@ -424,7 +426,7 @@ void linux_shadow_share_reserve(void) {
 // The shared banks' headers, each a bank of this process's own (above), and the banks for the
 // engine. NULL when the process has none, or no instance memory to share them through.
 static const X86SharedBanks *shared_banks(const LinuxEngineConfig *config) {
-    if (!shared.base || !config->code_share || !config->processes) return NULL;
+    if (!shared.base || !config->code_share || !config->code_share_area || !config->processes) return NULL;
     for (size_t i = 0; i < shared.count; ++i) {
         CodeBank header = {.exec = shared.base + i * X86_SHARED_BANK_BYTES, .size = X86_SHARED_HEADER_BYTES, .fd = -1,
                            .generation = fork_count()};
@@ -446,7 +448,7 @@ static const X86SharedBanks *shared_banks(const LinuxEngineConfig *config) {
     shared.processes = config->processes;
     shared.banks = (X86SharedBanks){
         .base = (uintptr_t)shared.base, .count = shared.count, .token = shared.token,
-        .area = shared.area->area, .area_bytes = sizeof(shared.area->area),
+        .area = config->code_share_area->bytes, .area_bytes = sizeof(config->code_share_area->bytes),
         .lock = shared_lock, .try_lock = shared_try_lock, .unlock = shared_unlock,
         .cells_template = shared_cells_template, .reset_cells = shared_reset_cells,
         .prepare_code = shared_prepare_code, .written_cells = shared_written_cells,

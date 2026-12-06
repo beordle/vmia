@@ -239,13 +239,14 @@ typedef struct {
     KernelUevents uevents;
     KernelNetlinkShared netlink; // transient, as the uevents
     KernelPerfShared perf; // transient: a snapshot refuses while it holds an event
+    KernelCodeShare code_share; // host state too: the engine's shared translations (core/instance/code_share.h)
     // Transient, and last: see above.
     KernelChannelPayloads payloads;
     // Last so a Windows instance can commit everything before the pipe buffers at startup.
     KernelPipePayloads pipe_payloads;
-    // Host state, after the pipe buffers so that a Windows instance, which does not share
-    // translations, leaves it reserved: the engine's shared translations (core/instance/code_share.h).
-    KernelCodeShare code_share;
+    // Host state, after the pipe buffers so that a Windows instance leaves it reserved, and commits
+    // it only when its processes share translations: their index (core/instance/code_share.h).
+    KernelCodeShareArea code_share_area;
 } KernelInstanceShared;
 
 // An instance whose state this process reaches directly: what is in `shared`, which the host maps

@@ -141,7 +141,7 @@ typedef struct {
     size_t count;
     // A random number the host drew as it made the banks: the index takes only banks of the same.
     uint64_t token;
-    // The instance's index (core/instance/code_share.h, KernelCodeShare.area) and its size, and its
+    // The instance's index (core/instance/code_share.h, KernelCodeShareArea) and its size, and its
     // lock word, which the engine takes only with its own lock held (its lock, then this one).
     void *area;
     size_t area_bytes;
@@ -150,14 +150,15 @@ typedef struct {
     void (*unlock)(void);
     // Where the engine writes what the cells [address, address + size) of a shared bank hold in every
     // process that has not written them: whole pages, which it fills once, before any block has a
-    // cell there.
+    // cell there. NULL when the host has no memory for them.
     unsigned char *(*cells_template)(uintptr_t address, size_t size);
     // The cells [address, address + size), whole pages of a shared bank's, are what the template
     // holds again in this process, without writing them.
     void (*reset_cells)(uintptr_t address, size_t size);
     // The engine is about to fill [address, address + size), code of a shared bank that no process
-    // has written yet: a host may take its pages in now, as commit_code does for a bank's own code.
-    void (*prepare_code)(uintptr_t address, size_t size);
+    // has written yet: a host takes its pages in now (Windows commits them; Linux faults them in
+    // at once, as commit_code does for a bank's own code). 0, or -1 when it has no memory for them.
+    int (*prepare_code)(uintptr_t address, size_t size);
     // Which of the `pages` pages of cells from `address` this process has written (its own, no longer
     // the template's): written[i] is nonzero for those. 0, or -1 when the host cannot say (the
     // engine then reads them all).
@@ -250,6 +251,12 @@ typedef struct {
     // pause_thread is called with the engine's lock held: it must not wait for the thread.
     uintptr_t (*pause_thread)(X86ThreadState *state);
     void (*resume_thread)(X86ThreadState *state);
+    // Optional, with pause_thread: the paused thread's host registers (as x86_shadow_steer takes
+    // them; the vector fields unused), and the registers it goes on with once resumed. 0, or -1. A
+    // host that has them stops a thread paused in shared code where it is rather than unlink the
+    // block's exits, which are every process's (x86_64.c, divert_locked).
+    int (*paused_registers)(X86ThreadState *state, GuestContext *regs);
+    int (*set_paused_registers)(X86ThreadState *state, const GuestContext *regs);
     // Non-zero when the host builds exception frames on the thread's own stack, below the guest's
     // RSP (Windows): X86TranslateRequest.frames_on_stack.
     int frames_on_stack;
@@ -340,6 +347,12 @@ void x86_shadow_thread_init(X86ThreadState *state, void *dispatch_sp, uint64_t r
 // right after it mapped it, with the guest memory locked for writing, as the change was made. Does
 // nothing where the process does not share.
 void x86_shadow_mapped_file(uint64_t start, uint64_t size, uint64_t offset, const X86FileIdentity *file);
+// Guest memory [start, start + size) is now mapped anew, and parts of it may be the images of a
+// library the host's loader mapped (core/mm/image.h: each a memory object of its own): their code
+// the processes of the instance may share as they share the program's, which the engine finds as it
+// starts. Called as x86_shadow_mapped_file is, by a host whose loader maps the guest's libraries
+// (Windows'). Does nothing where the process does not share.
+void x86_shadow_mapped_images(uint64_t start, uint64_t size);
 // Sets up a thread of a snapshot (core/snapshot/snapshot.h) to go on where `record`, the registers
 // GuestAbi.context_encode recorded, says, with FS base `fs_base`. 0, or a negative Linux errno
 // for a record this CPU cannot hold.

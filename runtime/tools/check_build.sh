@@ -32,8 +32,9 @@
 # L  Linux x86-64 worker builds and runs guest programs (x86-64 Linux host; zig builds the guest
 #    programs). Skipped on other machines.
 # S  Windows x64 worker runs the guest smoke test under wine (tools/wine_smoke.sh), with
-#    the failures tests/windows/smoke_expected_failures.txt lists, and the Windows host layer
-#    tests (tests/windows) run under wine. Skipped where wine is missing.
+#    the failures tests/windows/smoke_expected_failures.txt lists, the shared translation tests
+#    (tools/wine_share.sh), and the Windows host layer tests (tests/windows) run under wine.
+#    Skipped where wine is missing.
 # N  Windows x64 worker sends guest sockets through SOCKS5 and HTTP CONNECT proxies under wine
 #    (tests/net/run.sh; L runs the same cases with the Linux worker). Skipped where wine or
 #    python3 is missing.
@@ -108,6 +109,7 @@ tests/apps/*                        -
 runtime/cli/*                       -
 runtime/tools/macos-sdk-stubs/*     BG
 runtime/tools/wine_smoke.sh         S
+runtime/tools/wine_share.sh         S
 runtime/tools/check_layout.sh       A
 runtime/tools/layout_*              A
 runtime/core/snapshot/*             *M
@@ -138,6 +140,7 @@ tests/windows/*                     WS
 tests/linux/net.c                   LN
 tests/linux/loopback.c              LN
 tests/linux/scope*                  LS
+tests/linux/share.c                 LS
 tests/linux/known_failures.sh       LS
 tests/linux/*                       L
 tests/net/*                         LN
@@ -395,6 +398,8 @@ check_S() {
         # refusal across instances (tests/windows/test_broker.c).
         wine_command="env -i HOME=$HOME PATH=/usr/bin:/bin WINEPREFIX=${WINEPREFIX:-$out/S/wineprefix} WINEDEBUG=-all $(command -v "${WINE:-wine}")"
         if ZIG="$zig" sh "$runtime/tools/wine_smoke.sh" "$out/S" >"$out/S.log" 2>&1 &&
+                ZIG="$zig" WINEPREFIX="${WINEPREFIX:-$out/S/wineprefix}" sh "$runtime/tools/wine_share.sh" "$out/S/share" \
+                    >>"$out/S.log" 2>&1 &&
                 ZIG="$zig" WINE="$wine_command" sh "$runtime/../tests/windows/run.sh" "$out/S/host" >>"$out/S.log" 2>&1; then
             # Checks that pass now although they are listed are reported, not failed.
             grep 'passes now' "$out/S.log" | sed 's/^/  /' || true
