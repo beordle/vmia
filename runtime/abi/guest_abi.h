@@ -49,6 +49,9 @@ typedef struct GuestAbi {
     // its memory the same way on every host and a snapshot taken on one host restores on another
     // (refactor/04-kernel.md, 4e). Each worker sets GuestMemory.page_size to it.
     size_t page_size;
+    // Where Linux's user address space ends (TASK_SIZE_MAX): no mapping, stack or FS base of a
+    // process goes past it. x86-64: 2^47 less a page; aarch64 (48-bit VA): 2^48.
+    uint64_t task_size;
     // MINSIGSTKSZ: the smallest alternate stack sigaltstack takes, Linux's constant for the
     // architecture (2048, 5120), whatever the CPU. A frame larger than the stack is caught when it
     // is pushed (KernelSignalDelivery.stack_base); AT_MINSIGSTKSZ tells the guest what it takes.

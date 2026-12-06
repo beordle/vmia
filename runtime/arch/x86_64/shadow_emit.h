@@ -130,6 +130,10 @@ typedef struct X86ThreadState {
     // name and its translation uses (compat.h). The engine sets them aside when the thread enters
     // 32-bit code and gives them back when it leaves (engine/shadow/x86_64_system.c).
     uint64_t compat_high[8];
+    // The processor's exception of the fault at fault_pc (X86ShadowSignal.has_trap, .trapno,
+    // .error).
+    int fault_has_trap;
+    uint32_t fault_trapno, fault_error;
 } X86ThreadState;
 
 _Static_assert(offsetof(X86ThreadState, fs_base) == X86_FS_BASE, "X86_FS_BASE");

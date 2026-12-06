@@ -17,9 +17,10 @@
 static const uint64_t low_2g = UINT64_C(0x80000000);
 enum { PAGE_BYTES = 4096 }; // the host's, which /proc/self/pagemap counts in
 
-void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low, uint64_t high,
+void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low, uint64_t high, uint64_t shared_low,
                        KernelRwLock *lock) {
-    *space = (LinuxAddressSpace){.memory = {.page_size = page_size}, .low = low, .high = high, .lock = lock};
+    *space = (LinuxAddressSpace){.memory = {.page_size = page_size}, .low = low, .high = high,
+                                 .shared_low = shared_low, .lock = lock};
 }
 
 void linux_memory_read_lock(LinuxAddressSpace *space) { kernel_rwlock_read_lock(space->lock); }
@@ -95,7 +96,7 @@ static const MmHost linux_host = {
 };
 
 static MmSpace view(LinuxAddressSpace *space) {
-    return (MmSpace){.memory = &space->memory, .low = space->low, .high = space->high,
+    return (MmSpace){.memory = &space->memory, .low = space->low, .high = space->high, .shared_low = space->shared_low,
                      .map_32bit_limit = low_2g, .host = &linux_host};
 }
 

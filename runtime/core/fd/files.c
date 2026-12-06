@@ -850,6 +850,32 @@ int kernel_files_set_cwd_path(KernelFiles *files, KernelPath *path) {
     return 0;
 }
 
+enum { STARTUP_MOUNT_KEY = 0x80000000u };
+
+static uint32_t mount_key(const KernelMount *mount, unsigned index) {
+    return mount->runtime_id ? mount->runtime_id : STARTUP_MOUNT_KEY | (index + 1);
+}
+
+uint32_t kernel_files_mount_key(const KernelFiles *files, const GuestFdResource *file) {
+    const KernelFsContext *context = files->fs;
+    for (unsigned i = 0; context && i < context->mount_count; ++i) {
+        const KernelMount *mount = &context->mounts[i];
+        if (!mount->detached && mount->ops->owns && mount->ops->adopt && mount->ops->owns(mount->fs, file))
+            return mount_key(mount, i);
+    }
+    return 0;
+}
+
+int kernel_files_adopt(const KernelFiles *files, uint32_t key, int64_t handle, uint64_t kflags, GuestFdResource *out) {
+    const KernelFsContext *context = files->fs;
+    for (unsigned i = 0; key && context && i < context->mount_count; ++i) {
+        const KernelMount *mount = &context->mounts[i];
+        if (mount_key(mount, i) == key && !mount->detached && mount->ops->adopt)
+            return mount->ops->adopt(mount->fs, handle, kflags, out);
+    }
+    return -LINUX_ENOENT;
+}
+
 int kernel_files_fchdir(KernelFiles *files, int fd) {
     const KernelMount *mount;
     KernelFsNode node;

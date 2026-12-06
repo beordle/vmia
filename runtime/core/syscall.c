@@ -1,4 +1,5 @@
 #include "guest.h"
+#include "abi/guest_abi.h"
 #include "abi_wire.h"
 #include "core/task/clock.h"
 #include "errno_map.h"
@@ -217,7 +218,7 @@ static int64_t clone_syscall(KernelTask *task, const GuestHost *host, GuestMachi
 
 static int64_t clone3_syscall(KernelTask *task, const GuestHost *host, const uint64_t args[6]) {
     KernelCloneArgs request;
-    int kind = kernel_clone3_decode(task->process->memory, args[0], args[1], &request);
+    int kind = kernel_clone3_decode(task->process->memory, task->process->abi->task_size, args[0], args[1], &request);
     return kind < 0 ? kind : kernel_clone_guest(task, host, request, kind);
 }
 

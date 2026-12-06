@@ -56,6 +56,12 @@ typedef struct {
     // the next one's for a trap). When not, the guest cannot handle the signal: the fault was
     // inside the engine's own code for an instruction, which has no guest state to show.
     int precise;
+    // The processor's exception as the host reported it (with has_trap): its vector, as Linux's
+    // sigcontext gives it in trapno, and its error code (err; #PF: present 1, write 2, user 4,
+    // instruction fetch 16). Without it the engine derives them from the signal
+    // (x86_shadow_fault_context).
+    int has_trap;
+    uint32_t trapno, error;
 } X86ShadowSignal;
 
 // A processor exception a host caught on a guest thread, as the processor raised it: what a host
@@ -72,12 +78,22 @@ typedef enum {
     X86_EXCEPTION_FLOATING_POINT,     // #MF, #XM
 } X86ExceptionKind;
 
+// What Linux's sigcontext says of the fault `signal` delivers (trapno, err, cr2), from the
+// processor's exception where the host reported it, else as the signal implies: #PF (14) for
+// SIGSEGV and SIGBUS of an address, #GP (13) for SIGSEGV SI_KERNEL, #UD (6) for SIGILL, #BP (3) or
+// #DB (1) for SIGTRAP, #DE (0) or the floating-point exceptions for SIGFPE. Programs read them:
+// Wine tells a page fault from other faults, and a write from a read, by them. Every worker calls
+// it on the registers it delivers a fault with.
+void x86_shadow_fault_context(GuestContext *regs, const X86ShadowSignal *signal);
+
 typedef struct {
     X86ExceptionKind kind;
     // #PF, #AC: the address the instruction accessed.
     uint64_t address;
     // #PF: the page is the guest's but could not be read in, as a file mapping past the file's end.
     int unbacked;
+    // #PF: the access was a write, an instruction fetch (as the host's exception says, when it does).
+    int write, fetch;
     // #MF, #XM: the unmasked exceptions raised, in the bits of the x87 status word and of MXCSR
     // (invalid 0x01, denormal 0x02, divide by zero 0x04, overflow 0x08, underflow 0x10,
     // precision 0x20).

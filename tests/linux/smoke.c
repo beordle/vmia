@@ -98,6 +98,38 @@ static void check_startup(int argc, char **argv) {
     report("tls", thread_local_value == 8, "thread-local variable");
 }
 
+// Addresses the program names high in the address space, below the end of Linux's x86-64 user
+// space (2^47 less a page): a hint is taken where nothing is mapped, and MAP_FIXED_NOREPLACE maps
+// there. 64-bit Wine puts its DLLs just below 0x700000000000 and reserves the top of the space.
+static void check_memory_high(void) {
+    size_t size = 1 << 16;
+    void *want = (void *)(uintptr_t)0x6ffff0000000;
+    unsigned char *hinted = mmap(want, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    report("mmap-high-hint", hinted == want, "a free hint high in the address space was not taken");
+    if (hinted != MAP_FAILED) {
+        hinted[size - 1] = 7;
+        report("mmap-high-hint-write", hinted[size - 1] == 7, "memory at the hint");
+        munmap(hinted, size);
+    }
+    void *fixed_at = (void *)(uintptr_t)0x6fffe0000000;
+    unsigned char *fixed = mmap(fixed_at, size, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    report("mmap-high-noreplace", fixed == fixed_at, "MAP_FIXED_NOREPLACE high in the address space");
+    if (fixed != MAP_FAILED) {
+        fixed[0] = 1;
+        // Replacing its own mapping there, and unmapping it, act on it alone.
+        unsigned char *again = mmap(fixed_at, size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        report("mmap-high-fixed", again == fixed_at && again[0] == 0, "MAP_FIXED over its own high mapping");
+        report("munmap-high", munmap(fixed_at, size) == 0 && mincore(fixed_at, size, (unsigned char[16]){0}) == -1 &&
+                                  errno == ENOMEM, "the high mapping is gone");
+    }
+    errno = 0;
+    report("mmap-past-user-space",
+           mmap((void *)(uintptr_t)0x7ffffffff000, size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) ==
+                   MAP_FAILED && errno == ENOMEM,
+           "MAP_FIXED past the end of the user address space");
+}
+
 static void check_memory(void) {
     char *small = malloc(100);
     char *large = malloc(1 << 20);
@@ -4022,6 +4054,7 @@ int main(int argc, char **argv) {
     }
     check_startup(argc, argv);
     check_memory();
+    check_memory_high();
     check_code();
     check_transaction();
     check_files();
