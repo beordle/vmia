@@ -158,6 +158,21 @@ static void fs_node_release(void *opaque, KernelFsNode node) {
 
 static const KernelFsNode ROOT_NODE = {.handle = (uintptr_t)(intptr_t)-1};
 
+static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
+    RootfsReply reply;
+    int fd = -1;
+    int error = call(opaque, ROOTFS_LOOKUP, dir, name, child != NULL, 0, &reply, &fd);
+    if (error) return error;
+    if (child && S_ISDIR(reply.stat.mode)) {
+        if (fd < 0) return -LINUX_EIO;
+        *child = (KernelFsNode){.handle = (uintptr_t)(intptr_t)fd};
+    } else if (fd >= 0) {
+        close(fd);
+    }
+    *out = reply.stat;
+    return 0;
+}
+
 static int fs_describe_file(void *opaque, const GuestFdResource *file, char *out, size_t cap) {
     if (darwin_file_owner(file) != opaque) return -LINUX_ENOENT;
     return fs_describe(opaque, (KernelFsNode){.handle = file->handle}, out, cap);
@@ -195,24 +210,41 @@ const KernelFsOps proxy_fs_ops = {
     .snapshot = fs_snapshot,
 };
 
-int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *files) {
-    static const char *const prefixes[ROOTFS_MOUNT_COUNT] = {"/", "/root", "/tmp"};
+int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *files, KernelOverlayFs *overlay) {
+    static const char *const prefixes[ROOTFS_MOUNT_COUNT] = {"/", "/root", "/tmp", "/"};
+    static KernelFsOps layer_ops;
     RootfsReply reply = {0};
     int unused;
     RootfsRequest request = {.query = ROOTFS_MOUNTS, .nodes = {{-1, 0}, {-1, 0}}, .socket = -1};
     if (channel < 0) reply.mounts.present = 1u << ROOT_MOUNT;
     else if (rootfs_call(channel, &request, &reply, &unused)) return -LINUX_EIO;
+    int layered = (reply.mounts.present & (1u << ROOT_UPPER_MOUNT)) != 0;
+    if (layered) {
+        if (!(reply.mounts.present & (1u << ROOT_MOUNT)) ||
+            !(reply.mounts.writable & (1u << ROOT_UPPER_MOUNT))) return -LINUX_EINVAL;
+        fs[ROOT_UPPER_MOUNT] = (ProxyFs){.channel = channel, .mount = ROOT_UPPER_MOUNT, .prefix = "/"};
+        layer_ops = proxy_fs_ops;
+        layer_ops.lookup = fs_lookup;
+    }
     for (int mount = 0; mount < ROOTFS_MOUNT_COUNT; ++mount) {
-        if (!(reply.mounts.present & (1u << mount))) continue;
+        if (mount == ROOT_UPPER_MOUNT || !(reply.mounts.present & (1u << mount))) continue;
         fs[mount] = (ProxyFs){.channel = channel, .mount = mount};
         strcpy(fs[mount].prefix, prefixes[mount]);
         unsigned flags = reply.mounts.writable & (1u << mount) ? 0 : KERNEL_MOUNT_READ_ONLY;
         KernelFsLayer layer = {&proxy_fs_ops, &fs[mount], ROOT_NODE};
+        if (mount == ROOT_MOUNT && layered) layer.ops = &layer_ops;
         if (reply.mounts.immutable & (1u << mount)) {
             int error = kernel_indexfs_init_layer(&fs[mount].index, layer);
             if (error) return error;
             layer = (KernelFsLayer){&kernel_indexfs_ops, &fs[mount].index, kernel_indexfs_root(&fs[mount].index)};
             flags = KERNEL_MOUNT_READ_ONLY;
+        }
+        if (mount == ROOT_MOUNT && layered) {
+            KernelFsLayer upper = {&layer_ops, &fs[ROOT_UPPER_MOUNT], ROOT_NODE};
+            int error = kernel_overlayfs_init(overlay, upper, &layer, 1);
+            if (error) return error;
+            layer = (KernelFsLayer){&kernel_overlayfs_ops, overlay, kernel_overlayfs_root(overlay)};
+            flags = 0;
         }
         if (!kernel_files_mount(files, prefixes[mount], layer.ops, layer.fs, layer.root, flags))
             return -LINUX_ENOMEM;

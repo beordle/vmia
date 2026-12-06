@@ -1,6 +1,7 @@
 #ifndef VMIA_DARWIN_GUEST_WIRE_H
 #define VMIA_DARWIN_GUEST_WIRE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 enum {
@@ -10,6 +11,7 @@ enum {
     DARWIN_O_CLOEXEC = 0x1000000, DARWIN_O_NOFOLLOW_ANY = 0x20000000,
     DARWIN_AT_FDCWD = -2, DARWIN_AT_SYMLINK_NOFOLLOW = 0x20,
     DARWIN_F_GETPATH = 50, DARWIN_F_ADDFILESIGS_RETURN = 97,
+    DARWIN_FSCTL_ROOT_DEVICE_STATUS = 0x40084a6a,
     DARWIN_MAP_SHARED = 1, DARWIN_MAP_PRIVATE = 2, DARWIN_MAP_FIXED = 0x10,
     DARWIN_MAP_ANON = 0x1000, DARWIN_MAP_UNIX03 = 0x40000,
     DARWIN_PROT_DEFAULT = 3, DARWIN_PROT_ALL = 7,
@@ -49,6 +51,18 @@ typedef struct {
 _Static_assert(sizeof(DarwinStat64) == 144, "Darwin stat64 wire size");
 
 typedef struct {
+    uint32_t block_size;
+    int32_t io_size;
+    uint64_t blocks, blocks_free, blocks_available, files, files_free;
+    int32_t fsid[2];
+    uint32_t owner, type, flags, subtype;
+    char type_name[16], mounted_on[DARWIN_PATH_MAX], mounted_from[DARWIN_PATH_MAX];
+    uint32_t extended_flags, reserved[7];
+} DarwinStatfs64;
+
+_Static_assert(sizeof(DarwinStatfs64) == 2168, "Darwin statfs64 wire size");
+
+typedef struct {
     uint8_t executable_uuid[16];
     uint64_t identity, parent_identity;
     int32_t version, parent_version;
@@ -56,6 +70,35 @@ typedef struct {
 } DarwinProcUniqueInfo;
 
 _Static_assert(sizeof(DarwinProcUniqueInfo) == 56, "Darwin proc unique identifier info");
+
+typedef struct {
+    uint64_t version, dispatch_queue_offset, main_qos;
+    uint32_t tsd_offset, return_to_kernel_offset, mach_thread_self_offset;
+    uint8_t stack_hint[8];
+    uint32_t mutex_policy, joinable_offset_bits, quantum_offset;
+} DarwinPthreadRegistration;
+
+typedef struct {
+    uint32_t version, flags;
+    uint64_t serial_number_offset, label_offset;
+} DarwinWorkqueueConfig;
+
+_Static_assert(sizeof(DarwinPthreadRegistration) == 56, "Darwin pthread registration");
+_Static_assert(offsetof(DarwinPthreadRegistration, stack_hint) == 36, "Darwin pthread stack hint");
+_Static_assert(sizeof(DarwinWorkqueueConfig) == 24, "Darwin workqueue dispatch configuration");
+
+typedef struct {
+    uint64_t ident;
+    int16_t filter;
+    uint16_t flags;
+    int32_t qos;
+    uint64_t udata;
+    uint32_t fflags, xflags;
+    int64_t data;
+    uint64_t ext[4];
+} DarwinKevent;
+
+_Static_assert(sizeof(DarwinKevent) == 72, "Darwin kevent_qos record");
 
 typedef struct {
     uint32_t bits, size, remote_port, local_port, voucher;

@@ -44,10 +44,12 @@ enum RootfsQuery {
     ROOTFS_SOCKET_NAME,    // path: the host path a guest socket is bound to
     ROOTFS_SOCKET_BIND_INODE,    // guest sockaddr, inode key, socket
     ROOTFS_SOCKET_CONNECT_INODE, // guest sockaddr, inode key, socket
+    ROOTFS_LOOKUP,   // one component and, if requested, an owned directory node
+    ROOTFS_ROOT_DEVICE_STATUS, // read-only boot volume query on the configured lower root
     ROOTFS_QUERY_COUNT,
 };
 
-enum { ROOT_MOUNT, HOME_MOUNT, TMP_MOUNT, ROOTFS_MOUNT_COUNT };
+enum { ROOT_MOUNT, HOME_MOUNT, TMP_MOUNT, ROOT_UPPER_MOUNT, ROOTFS_MOUNT_COUNT };
 
 // A directory of one launcher mount: a host descriptor of it, or -1 for the mount's root. The
 // descriptor is borrowed for the request.
@@ -73,6 +75,7 @@ typedef struct {
     union {
         KernelStat stat;
         KernelStatfs statfs;
+        uint64_t root_device_status;
         char path[ROOTFS_PATH_MAX]; // READLINK, DESCRIBE and SOCKET_NAME, NUL-terminated
         struct {
             unsigned present, writable, immutable; // one bit per mount
@@ -108,7 +111,8 @@ typedef struct {
     char scratch[64]; // broker-owned /tmp, removed at teardown
 } Rootfs;
 
-// Mount the guest root, optional /root, and in an instance, /tmp. A supplied scratch directory
+// Mount the guest root, optional /root, and in an instance, /tmp. ELFRUN_ROOT_UPPER names a
+// writable directory over the read-only root. A supplied scratch directory
 // belongs to the launcher. Otherwise the broker creates and removes its own scratch directory.
 // The root is writable only with ELFRUN_WRITABLE_ROOT=1; with
 // ELFRUN_ROOT_CACHE=immutable instead, nothing changes it while the guest runs. Returns 0, or

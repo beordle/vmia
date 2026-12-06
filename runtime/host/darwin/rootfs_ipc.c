@@ -34,7 +34,9 @@ typedef struct {
     char paths[INLINE_PATH_BYTES];
 } RootfsMessage;
 
-static int socket_query(unsigned query) { return query >= ROOTFS_SOCKET_BIND; }
+static int socket_query(unsigned query) {
+    return query >= ROOTFS_SOCKET_BIND && query <= ROOTFS_SOCKET_CONNECT_INODE;
+}
 
 static int socket_argument(unsigned query) {
     return query == ROOTFS_SOCKET_BIND || query == ROOTFS_SOCKET_CONNECT ||

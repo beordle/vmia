@@ -1,0 +1,11 @@
+#ifndef VMIA_DARWIN_WORKQUEUE_H
+#define VMIA_DARWIN_WORKQUEUE_H
+
+#include "core/task/darwin_syscall.h"
+
+int64_t kernel_darwin_workqueue(struct KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
+                                int64_t number, const uint64_t args[8], DarwinThreadStart *continuation);
+void kernel_darwin_memory_pressure(struct KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
+                                   uint32_t notes);
+
+#endif

@@ -5,7 +5,7 @@ set -eu
 unset ELFRUN_WRITABLE_ROOT
 
 if [ "$#" -ne 3 ]; then
-    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|bootstrap|windowserver|screens|appkit" >&2
+    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|bootstrap|windowserver|screens|appkit|overlay|launchd" >&2
     exit 2
 fi
 elfrun=$1
@@ -16,11 +16,18 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 fixtures="$here/fixtures"
 mkdir -p "$out/root"
 
-if [ -n "${LINUX_PARENT_ELF:-}" ]; then
-    cp "$LINUX_PARENT_ELF" "$out/root/parent"
+if [ "$mode" = launchd ]; then
+    parent_source="$fixtures/darwin_launchd_parent.c"
+    parent_elf=${LINUX_PID1_ELF:-}
+else
+    parent_source="$fixtures/darwin_exec_parent.c"
+    parent_elf=${LINUX_PARENT_ELF:-}
+fi
+if [ -n "$parent_elf" ]; then
+    cp "$parent_elf" "$out/root/parent"
 else
     "${ZIG:-zig}" cc -target aarch64-linux-musl -O2 -static -Wl,-z,max-page-size=16384 \
-        "$fixtures/darwin_exec_parent.c" -o "$out/root/parent"
+        "$parent_source" -o "$out/root/parent"
 fi
 
 case "$mode" in
@@ -51,6 +58,46 @@ appkit)
     xcrun clang -arch arm64 -fobjc-arc "$fixtures/darwin_appkit_child.m" -framework AppKit \
         -o "$out/root/appkit-child"
     exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/appkit-child"
+    ;;
+overlay|launchd)
+    if [ "$mode" = overlay ]; then
+        xcrun clang -arch arm64 -O2 "$fixtures/darwin_workqueue_child.c" -o "$out/root/workqueue-child"
+    else
+        # PID 1 tries the system cache path before the OS Cryptex has been set up in the guest.
+        cache=/System/Library/dyld
+        cryptex_cache=/System/Cryptexes/OS$cache
+        if [ ! -d "$cache" ] && [ -d "$cryptex_cache" ] && [ ! -e "$out/root$cache" ] &&
+           [ ! -L "$out/root$cache" ]; then
+            mkdir -p "$out/root/System/Library"
+            ln -s "$cryptex_cache" "$out/root$cache"
+        fi
+    fi
+    instance=$(mktemp -d /tmp/vmia-overlay.XXXXXX)
+    control="$instance/control"
+    ELFRUN_ROOT_UPPER="$out/root" "$elfrun" instance --rootfs / "$control" &
+    launcher=$!
+    stop_instance() {
+        "$elfrun" instance-stop "$control" || kill "$launcher" 2>/dev/null || :
+        wait "$launcher" || :
+        rmdir "$instance" || :
+    }
+    trap stop_instance EXIT
+    attempt=0
+    while [ ! -S "$control" ]; do
+        if [ "$attempt" -eq 50 ] || ! kill -0 "$launcher" 2>/dev/null; then
+            echo "macOS overlay instance did not start" >&2
+            exit 1
+        fi
+        attempt=$((attempt + 1))
+        sleep 0.1
+    done
+    if [ "$mode" = launchd ]; then
+        "$elfrun" run --instance "$control" /parent
+    else
+        "$elfrun" run --instance "$control" /bin/sh -c 'printf "Apple shell entered\n" > /vmia-boot-ok'
+        [ "$(cat "$out/root/vmia-boot-ok")" = "Apple shell entered" ]
+        "$elfrun" run --instance "$control" /parent /workqueue-child
+    fi
     ;;
 *)
     echo "unknown mode: $mode" >&2
