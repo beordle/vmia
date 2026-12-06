@@ -73,9 +73,9 @@ int snapshot_session_write(SnapshotWriter *writer, const SnapshotMember *members
                 if (object_count == SNAPSHOT_SESSION_OBJECT_LIMIT) { error = -LINUX_ENOSPC; break; }
                 Object *entry = &objects[object_count++];
                 *entry = (Object){.key = key, .object = {type, record}};
-                uint32_t kind = snapshot_get_u32(&record);
-                if (kind == KERNEL_SNAPSHOT_FILE_HOST_PIPE) {
-                    error = kernel_snapshot_get_host_pipe(&record, 0, &entry->pipe);
+                uint32_t kind = snapshot_get_u32(&record); // KERNEL_SNAPSHOT_KIND: an id and a version
+                if (kernel_snapshot_kind_id(kind) == KERNEL_SNAPSHOT_FILE_HOST_PIPE) {
+                    error = kernel_snapshot_get_host_pipe(&record, kernel_snapshot_kind_version(kind), &entry->pipe);
                     if (!error) error = add_pipe(objects, &object_count, &entry->pipe, &entry->pipe_id);
                 }
             }
@@ -97,8 +97,12 @@ int snapshot_session_write(SnapshotWriter *writer, const SnapshotMember *members
                 snapshot_put_u32(writer, entry->pipe.size);
                 if (entry->pipe.size) snapshot_put_bytes(writer, entry->pipe.held, entry->pipe.size);
             } else if (entry->pipe_id) {
-                KernelSnapshotHostPipe end = {.pipe = entry->pipe_id, .write_end = entry->pipe.write_end,
-                                              .flags = entry->pipe.flags};
+                // The end as it was, but for the pipe it names (the session's) and the bytes the pipe
+                // held, which that pipe's object has now.
+                KernelSnapshotHostPipe end = entry->pipe;
+                end.pipe = entry->pipe_id;
+                end.size = 0;
+                end.held = NULL;
                 kernel_snapshot_put_host_pipe(writer, &end);
             } else {
                 snapshot_put_bytes(writer, record.data + record.position, record.size - record.position);
