@@ -615,6 +615,14 @@ static void shadow_interrupted(LinuxGuestThread *thread, void *context) {
     if (x86_shadow_steer(state, &regs)) set_host_registers(context, &regs);
 }
 
+static int64_t shadow_arch_prctl(LinuxGuestThread *thread, uint64_t code, uint64_t argument) {
+    X86ThreadState *state = &shadow_of(thread)->state;
+    state->fs_base = thread->guest_fs;
+    int64_t result = x86_shadow_arch_prctl(state, code, argument);
+    thread->guest_fs = state->fs_base;
+    return result;
+}
+
 const LinuxEngine linux_shadow_engine = {
     .name = "x86-64",
     .init = shadow_init,
@@ -627,5 +635,6 @@ const LinuxEngine linux_shadow_engine = {
     .detach = shadow_detach,
     .kick = shadow_kick,
     .interrupted = shadow_interrupted,
+    .arch_prctl = shadow_arch_prctl,
 };
 

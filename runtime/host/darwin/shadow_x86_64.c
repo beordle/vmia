@@ -458,21 +458,6 @@ const char *darwin_x86_shadow_enter(uint64_t rip, uint64_t rsp) {
 }
 
 int64_t darwin_x86_arch_prctl(const GuestMemory *memory, uint64_t request, uint64_t argument) {
-    X86ThreadState *current = pthread_getspecific(state_key);
-    switch (request) {
-    case 0x1001: // ARCH_SET_GS
-        if (argument >= (UINT64_C(1) << 47)) return -LINUX_EPERM;
-        current->gs_base = argument;
-        return 0;
-    case 0x1002: // ARCH_SET_FS
-        if (argument >= (UINT64_C(1) << 47)) return -LINUX_EPERM;
-        current->fs_base = argument;
-        return 0;
-    case 0x1003: // ARCH_GET_FS
-        return guest_copy_out(memory, argument, &current->fs_base, sizeof(current->fs_base));
-    case 0x1004: // ARCH_GET_GS
-        return guest_copy_out(memory, argument, &current->gs_base, sizeof(current->gs_base));
-    default:
-        return -LINUX_EINVAL;
-    }
+    (void)memory; // the engine's (X86ShadowHost.memory)
+    return x86_shadow_arch_prctl(pthread_getspecific(state_key), request, argument);
 }
