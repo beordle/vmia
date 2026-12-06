@@ -12,6 +12,8 @@
 #include "core/mm/mm.h"
 
 #include <signal.h>
+#include <stdio.h>
+#include <sys/stat.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -72,6 +74,7 @@ static int drop(Instance *self, int64_t id) {
 }
 
 static KernelLocalInstance local;
+static const char *scratch_directory;
 static Instance *instance;
 static GuestMemory guest;
 static MmSpace space;
@@ -84,6 +87,14 @@ static void setup(void) {
     CHECK(kernel_files_mount(&files, "/", &dir_fs_ops, &bin, dir_fs_root(&bin), 0) != NULL);
     CHECK_EQ(kernel_tmpfs_init(&tmp), 0);
     CHECK(kernel_files_mount(&files, "/tmp", &kernel_tmpfs_ops, &tmp, (KernelFsNode){0}, 0) != NULL);
+    // A host directory of the test's own, where it writes a program as the host's file system
+    // stamps it.
+    static DirFs scratch;
+    static char directory[] = "/tmp/test_image.XXXXXX";
+    CHECK(mkdtemp(directory) != NULL);
+    scratch_directory = directory;
+    CHECK_EQ(dir_fs_init(&scratch, directory, NULL), 0);
+    CHECK(kernel_files_mount(&files, "/scratch", &dir_fs_ops, &scratch, dir_fs_root(&scratch), 0) != NULL);
 
     KernelInstanceShared *shared =
         mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -105,7 +116,12 @@ static void setup(void) {
 typedef struct {
     uint64_t base, span;
     KernelObjectId object;
+    // How long before its bytes were read the file last changed, and its clock's tick
+    // (KernelFileOps.time_granularity).
+    int64_t age, tick;
 } Loaded;
+
+static int64_t nanoseconds(KernelTimespec time) { return time.sec * 1000000000 + time.nsec; }
 
 // Loads guest file `path` as a loader does, through `with` (NULL: no instance), and checks that the
 // memory holds its segments, each from the start of its first file page, with zeros elsewhere.
@@ -146,7 +162,12 @@ static Loaded load(const char *path, Instance *with, int change_after_read) {
     for (; at < high - low; ++at) CHECK_EQ(memory[at], 0);
     size_t index;
     CHECK(mm_find_region(&guest, (uint64_t)base, &index));
-    loaded = (Loaded){.base = (uint64_t)base, .span = high - low, .object = guest.regions[index].object};
+    int64_t changed = nanoseconds(bytes.status.ctime) > nanoseconds(bytes.status.mtime) ? nanoseconds(bytes.status.ctime)
+                                                                                         : nanoseconds(bytes.status.mtime);
+    const GuestFdResource *resource = guest_file_resource(file);
+    loaded = (Loaded){.base = (uint64_t)base, .span = high - low, .object = guest.regions[index].object,
+                      .age = bytes.read_ns - changed,
+                      .tick = resource->ops->time_granularity ? resource->ops->time_granularity(resource->metadata) : -1};
     elf_plan_destroy(&plan);
     kernel_file_bytes_release(&bytes);
     guest_file_release(file);
@@ -194,22 +215,45 @@ int main(void) {
     CHECK_EQ(releases, 0);
     CHECK_EQ(kind_of(third.object), KERNEL_OBJECT_IMAGE);
 
-    // A file written a moment ago may be written again within its clock's tick, unseen: its copy
-    // is the process's alone.
+    // tmpfs stamps its files with the guest clock to the nanosecond: a file written a moment ago
+    // is settled once its bytes are read.
     copy_file("/true", "/tmp/true");
+    CHECK_EQ(load("/tmp/true", NULL, 0).tick, 1);
     Loaded fresh = load("/tmp/true", instance, 0);
     CHECK_EQ(views, 4);
-    CHECK_EQ(holds, 1);
-    CHECK(!kernel_object_valid(fresh.object));
+    CHECK_EQ(holds, 2);
+    CHECK_EQ(kind_of(fresh.object), KERNEL_OBJECT_IMAGE);
 
     // A file that changed since its bytes were read is copied, as before images were shared.
     Loaded changed = load("/tmp/true", instance, 1);
     CHECK_EQ(views, 4);
     CHECK(!kernel_object_valid(changed.object));
 
+    // A host file written within its file system's tick of the read may be written again in the
+    // same tick, unseen: its copy is the process's alone. Written by the host, so it is stamped
+    // by the host's file system clock; whether the read came within that tick decides.
+    char host_path[64];
+    snprintf(host_path, sizeof(host_path), "%s/true", scratch_directory);
+    KernelFileBytes original;
+    CHECK_EQ(kernel_files_load(&files, "/true", &original, NULL), 0);
+    FILE *copy = fopen(host_path, "wb");
+    CHECK(copy && fwrite(original.data, 1, original.size, copy) == original.size);
+    if (copy) fclose(copy);
+    chmod(host_path, 0755);
+    kernel_file_bytes_release(&original);
+    int held = holds;
+    Loaded host = load("/scratch/true", instance, 0);
+    CHECK(host.tick != 0);
+    int settled = host.age > (host.tick < 0 ? (int64_t)KERNEL_IMAGE_UNKNOWN_GRANULARITY_NS : host.tick);
+    CHECK_EQ(holds, held + settled);
+    CHECK_EQ(kernel_object_valid(host.object), settled);
+    unlink(host_path);
+    rmdir(scratch_directory);
+
     // Without an instance, every load copies.
+    int mapped = views;
     Loaded alone = load("/true", NULL, 0);
-    CHECK_EQ(views, 4);
+    CHECK_EQ(views, mapped);
     CHECK(!kernel_object_valid(alone.object));
     return check_result();
 }

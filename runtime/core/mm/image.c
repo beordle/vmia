@@ -61,14 +61,24 @@ static int same_key(const KernelImageKey *a, const KernelImageKey *b) {
 
 static int64_t nanoseconds(KernelTimespec time) { return time.sec * 1000000000 + time.nsec; }
 
-// Whether every change to the file was KERNEL_IMAGE_SETTLED_NS before `read` (when its bytes began
-// to be read, on the host's wall clock, which file times are of): a later write then has a later
-// ctime however coarse the file system's clock, so the identity tells this version from every other.
-static int settled(const KernelStat *status, int64_t read) {
+// How coarse `file`'s change times are (KernelFileOps.time_granularity), in nanoseconds.
+static int64_t granularity(const GuestFileDescription *file) {
+    const GuestFdResource *resource = guest_file_resource(file);
+    int64_t tick = resource && resource->ops && resource->ops->time_granularity
+                       ? resource->ops->time_granularity(resource->metadata) : -1;
+    return tick < 0 ? KERNEL_IMAGE_UNKNOWN_GRANULARITY_NS : tick;
+}
+
+// Whether every change to the file was more than one tick of its clock (`tick`) before `read`
+// (when its bytes began to be read, on the host's wall clock, which file times are of): a write
+// at or after `read` then has a later ctime, however its clock rounds, so the identity tells this
+// version from every other. A file that never changes (tick 0) is settled.
+static int settled(const KernelStat *status, int64_t read, int64_t tick) {
+    if (!tick) return 1;
     if (status->ctime.sec > INT64_MAX / 1000000000 - 1 || status->mtime.sec > INT64_MAX / 1000000000 - 1)
         return 0;
-    int64_t limit = read - KERNEL_IMAGE_SETTLED_NS;
-    return nanoseconds(status->ctime) <= limit && nanoseconds(status->mtime) <= limit;
+    int64_t limit = read - tick;
+    return nanoseconds(status->ctime) < limit && nanoseconds(status->mtime) < limit;
 }
 
 static KernelObjectKey object_key(const KernelImageTable *table, const KernelImageSlot *slot) {
@@ -205,7 +215,7 @@ int kernel_image_acquire(GuestMemory *memory, Instance *instance, const KernelIm
     // None yet: this process copies it, and publishes the copy when it is the file's.
     if ((error = build(file, plan, low, span, memory->page_size, handle))) return error;
     if (kernel_file_stat(file->file, &status) || !same_file(&status, &file->bytes->status) ||
-        !settled(&status, file->bytes->read_ns) ||
+        !settled(&status, file->bytes->read_ns, granularity(file->file)) ||
         instance->hold_handle(instance, *handle, &hold))
         return 0;
     if (publish(instance, &key, hold, object)) instance->release_handle(instance, hold);
