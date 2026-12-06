@@ -119,7 +119,9 @@ static void check_classes(void) {
     CHECK_EQ(kernel_syscall_info(GUEST_X86_64, 23).lock, KSYS_LOCK_FD);       // select
     CHECK_EQ(kernel_syscall_info(GUEST_X86_64, 76).lock, KSYS_LOCK_FD);       // truncate
     CHECK_EQ(kernel_syscall_info(GUEST_X86_64, 57).lock, KSYS_LOCK_ALL);      // fork
-    CHECK_EQ(kernel_syscall_info(GUEST_X86_64, 202).lock, KSYS_LOCK_MM_READ); // futex
+    // futex: what reads its word takes the address space (core/event/futex.c), the dispatcher nothing.
+    CHECK_EQ(kernel_syscall_info(GUEST_X86_64, 202).lock, KSYS_LOCK_NONE);
+    CHECK_EQ(kernel_syscall_info(GUEST_AARCH64, 98).lock, KSYS_LOCK_NONE);
     CHECK_EQ(kernel_syscall_info(GUEST_AARCH64, 222).lock, KSYS_LOCK_ALL);    // mmap
     CHECK_EQ(kernel_syscall_info(GUEST_AARCH64, 134).lock, KSYS_LOCK_SIGNAL); // rt_sigaction
     // utime, utimes, futimesat and fchmodat2 resolve paths or look up descriptors and change files.
