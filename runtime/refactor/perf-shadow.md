@@ -242,6 +242,70 @@
 - Windows ARM64：`sh runtime/tools/build_windows.sh OUT --arch aarch64 --zig ZIG`，在 Windows ARM64 上 `hyperfine --warmup 3 -N 'OUT\elfrun-arm64.exe run calls fib'`（其余负载同上），失配用 WPR 的 PMU 源（`wpr -pmcsources` 列出的 `BranchMispredictions`）。
 - 预期（未验证）：`fib`、`unwind`（大量 call/ret）和 `dispatch`、`interp`（间接调用、跳表）获益；`unwind` 的 longjmp 会让环失配，退回查找，不应比之前慢。
 
+## 第 9 步：x86-64 分支工作的经验移到 aarch64
+
+x86-64 引擎在第 8 步（另一条分支，提交 `d6f06d9..67759b2`，尚未合并进主线）做了五件事，在同一台 4 核虚拟机上单轮测得 fib 1.89x → 1.27x、jcc 1.68x → 1.08x、ret-mono 1.32x → 1.01x、unwind 2.30x → 1.69x、ind-fixed −28%。其中超级块贡献了 jcc 和 fib 的大头；第一目标比较单独做会让 interp、unwind 慢约 10%，要和超级块一起才划算；多目标的 dispatch、ind-rotate 收益很小；Windows 上去掉轮询收益最大。本步逐项判断它们在 aarch64 上是否适用。与第 7 步一样，**只验证了正确性（qemu-aarch64 下的单元测试）和结构性计数，没有在 ARM 硬件上计时**。qemu 下的计时不能当作性能结论，下面也没有用。
+
+| x86-64 的做法 | aarch64 原来的情况 | 结论 |
+| --- | --- | --- |
+| 超级块：块穿过条件分支，`jcc rel32` 出口（`cadb7c2`） | 翻译单位是整个 1 KiB 区域，条件分支从不结束翻译。页内的 B.cond、CBZ、CBNZ 直接跳到目标的翻译；页外的是反转条件跳过一条 B，这条 B 到冷桩，引擎把它链接到目标的翻译。无论走哪边，行内都只有一条分支 | **已覆盖**。唯一缺口是页内的 TBZ、TBNZ：它们只有 ±32 KiB 的范围，以前一律写成"反转的 TBZ 跳过一条 B"，向目标走时要经过两条分支。**已改**：能够到目标时（实际上总能）写 TBZ 本身加一条 NOP，够不到时仍用反转形式（`patch_intra_branches`），不需要 veneer |
+| 返回和间接分支先与第一个目标比较，命中走链接好的直接跳转（`2604fe4`） | 每个 BR、BLR、RET 都有自己的内联查找，以自己的 `br`/`ret` 结束，所以每个点在预测器里有自己的项（第 7 步）。但是查找本身约 24 条指令，有一串相依的 load：`table_base` → 表项 → 页的 guest 地址和 `lookup_gen`（加上线程的 `seen_gen`）→ 紧凑偏移表的基址和增量 → `shadow_base`。x86 原来是每点一个 cell，只有一次 load，所以这一项在 ARM 上省得更多 | per-site 查找只覆盖了"每点有自己的预测项"，没有覆盖"命中时省掉查找"。**BR、BLR 已做**（见下文"内联目标点"）。**RET 不做**：返回环已经让单一目标的返回走宿主 `ret`，由硬件返回栈预测，x86 的 ret-mono 收益在 ARM 上已经由第 7 步得到 |
+| 连续 4 次 miss 后跳过比较（`X86_INLINE_MISSES`） | 没有比较可跳 | **已做**，阈值放在两个翻译器共用的 `arch/inline_site.h`（`SHADOW_INLINE_MISSES` = 4）。跳过后的点只比原来多一条 NOP（x86 多一条 `jmp`） |
+| 被跳过的目标经 rcx 交出，加命中桩（`67759b2`） | 目标本来就在 guest 的 xN 里 | rcx 交接在 ARM 上不需要：查找直接 `mov x26, xN`。命中桩**已采用**：未链接的 B 走点自己的命中桩，经 `FN_BANK_DIRECT` 由引擎重新链接，链接和撤销与直接分支是同一套（`DirectPatch`） |
+| Windows 线程用 `pause_thread` 加转移线程解链，不再轮询（`1e736ee`） | aarch64 的翻译代码从不轮询。Windows 上 `kick_thread` 用 SuspendThread 和 GetThreadContext，macOS 上用宿主信号；线程停在某条 guest 指令翻译的起点（`aarch64_shadow_guest_pc_exact`）时，直接把 PC 改到 async 蹦床，否则过一会儿重试 | **已覆盖**，不改。x86 需要轮询，是因为在 Windows 上不能在任意点转向：异常帧会落到 guest RSP 之下。ARM64 上 SetThreadContext 只改 PC，不碰 guest 栈，主代码里几乎每个字都是 guest 指令的起点。DynamoRIO 式的解链在 ARM 上没有用处，所以也没有和 x86 共用、需要抽到 engine 的部分（x86 的转移线程只解决 x86 Windows 的问题） |
+| perf map（`d6f06d9`） | aarch64 引擎只在 macOS 和 Windows ARM64 上运行 | **跳过**：perf map 只给 Linux `perf` 用，Instruments 和 WPR 不读它 |
+| 计数构建（`X86_SHADOW_COUNTERS`，`d6f06d9`） | 没有 | **已做** `AARCH64_SHADOW_COUNTERS`，形式与 x86 相同，见下文 |
+| `calls.c` 的机制用例，`build_windows.sh` 的 `EXTRA_CFLAGS`（`d6f06d9`） | | **复用**：`d6f06d9` 以原提交合并进来（merge，不是 cherry-pick），以后合并 x86 分支时它是共同祖先，不会出现两份实现。macOS 的 `runtime/build.sh` 也加了 `EXTRA_CFLAGS` |
+
+合并 x86 分支时还要做一件事：x86 的 `X86_INLINE_MISSES` 改用 `arch/inline_site.h` 的 `SHADOW_INLINE_MISSES`，让阈值只在一处定义。
+
+**内联目标点**（`shadow_emit.c` 的"Inline target sites"有完整序列）。只对不可写页里、经 guest 自己的寄存器（不是虚拟寄存器 x18、x26–x28，也不是 BLR x30 的 `FN_BRANCH_TARGET`）的 BR 和 BLR 生效。在 BLR 压环之后，点的桩依次是：
+
+- 入口：一条 B 跳到比较段。跳过之后改成 NOP，直接落进下一部分。
+- 原来的内联查找：`mov x26, xN`，然后是查找序列。
+- 比较段：`ldr x26, first`（PC 相对的 8 字节字面量）、`eor x26, x26, xN`、`cbnz x26, learn`、`link: b hit`。`hit` 经 `FN_BANK_DIRECT` 让引擎链接 `link`。`learn` 经新的 bank 头入口 `FN_BANK_LEARN`，交给 `aarch64_shadow_resolve_learn`。
+
+命中时的路径是：B、load、EOR、CBNZ、B 到目标的翻译，其中只有一次 load，而且不依赖 x28。
+
+- **与 MAMBO 的对照**：这就是 MAMBO 的单项 AIBI（PC 相对 load、SUB、CBNZ，ICPE'18 §4.2），比较不改 NZCV；不做多项比较链，MAMBO 在 ARM 上测得比较链的误预测更多。差别在于第一个目标由引擎学习，学一次之后不再改。MAMBO 在每次 miss 时就地覆写（SPC, TPC）这对数据字，得到"最近一次目标"预测器。vmia 做不到：macOS 的 MAP_JIT 代码页按线程 W^X，翻译代码不能写代码库；翻译又是线程共享的（MAMBO 的码缓存是每线程一份），两个字的无锁更新会被别的线程看到撕裂的组合。另外，命中时 vmia 到目标是一条链接好的直接 B，MAMBO 是 `ldr` 加 `br` 的间接分支。
+- **阈值的取舍**：Frida Stalker 的每点 inline cache 可以配置成 1–32 项。这里只用一项，加上 miss 计数，理由是 x86 实测多目标收益很小，MAMBO 的数据也说明比较链更差。
+- **并发**：引擎在锁内工作，`first` 只写一次（两次 4 字节存储，先写），然后才链接 `link`。别的线程可能看到这些字的任意组合，包括 `first` 的半新半旧：取指和这次 load 之间没有顺序保证。除了学到的目标之外，`first` 可能显示的每个值都是奇数，或者落在用户地址空间之外（初值 `AARCH64_INLINE_UNLEARNED` 是全 1），没有 BR 能在那里执行。代码运行期间被改写的指令只在 B 和 NOP 之间变化，符合架构对"并发修改和执行"的限制；其余被改写的都是数据字。
+- **失效**：目标的翻译失效或 bank 退役时，`link` 恢复成 `b hit`，`first` 不变。下一次命中经命中桩，由引擎链接到新的翻译。
+- **跳过**：学不到（目标页可写、超出 B 的范围、源 bank 已退役）时立即跳过；否则累计 `SHADOW_INLINE_MISSES` 次别的目标后跳过。已经越过入口的线程仍会走到 `learn`，引擎发现该点已跳过，什么也不做。
+
+**计数构建**（`EXTRA_CFLAGS=-DAARCH64_SHADOW_COUNTERS=1`，Windows 用 `build_windows.sh --arch aarch64`，macOS 用 `runtime/build.sh`）。翻译代码在线程自己的 `AArch64ThreadState.counts`（`FN_COUNTS`）里计数，每次 3 条指令，用一个在该处空闲的寄存器，不改标志。计数项：RET 经返回环、经内联查找、经 bank 头的少见路径；BR/BLR 命中第一目标、经内联查找、经 bank 头。线程离开翻译代码时，引擎把它的计数加进 `aarch64_shadow_stats`。不论是否计数构建，统计都由引擎格式化成一行（`aarch64_shadow_format_stats`）：macOS 在 `ELFRUN_SYSCALL_STATS=1` 时打印 `elfrun shadow ...`，原有的三行保留，因为测试会解析它们；Windows 在 `--stats` 时打印 `elfrun-win-arm64 stats: ...`。两种构建都计入 `inline_sites`、`inline_misses`、`inline_skips`。
+
+**结构性指标**（qemu-aarch64，计数构建，`guest_call_return` 的小规模 `calls.c` 负载，不可写页，第二遍运行）：
+
+| 负载 | 学到 / 跳过的点 | ret_stack | ret_lookup | jump_inline | jump_lookup |
+| --- | --- | --- | --- | --- | --- |
+| fib 18 | 0 / 0 | 4180 | 1 | 0 | 0 |
+| dispatch 20000 | 1 / 1 | 20000 | 1 | 0 | 20000 |
+| interp 3000 | 0 / 0 | 6000 | 1 | 0 | 0 |
+| unwind 500 | 1 / 0 | 17500 | 1 | 500 | 0 |
+| ret-mono、ret-poly 20000 | 0 / 0 | 20000 | 1 | 0 | 0 |
+| ind-fixed 20000 | 1 / 0 | 20000 | 1 | 20000 | 0 |
+| ind-rotate 20000 | 1 / 1 | 20000 | 1 | 0 | 20000 |
+| jcc 40000 | 0 / 0 | 0 | 1 | 0 | 0 |
+
+表里没列的 `ret_bank`、`jump_bank` 都是 0；第二遍运行进引擎的次数也都是 0。每行唯一的 `ret_lookup` 是回到测试框架出口的那次返回，没有调用压过它。`ind-fixed` 和 `unwind`（`longjmp` 的 BR）每次都命中第一目标；`dispatch`、`ind-rotate` 的点在热身时跳过，第二遍每次只多走一条 NOP 进查找；zig 把 `interp` 的 switch 编成了比较分支，没有 BR。可写页上没有内联点，同样的负载全部是 `jump_lookup`；宽偏移模式下查找走 bank 头（`jump_bank`），学到和跳过的点与上表相同。这些是 qemu 下的结构性计数，不是性能结论。
+
+**测试**（check X，`tests/arch/run.sh aarch64`，cortex-a57、neoverse-n1、max）：
+
+- `test_page_metadata.c`：内联目标点的布局（入口、紧跟的查找、8 字节对齐的 `first`、指向命中桩的 `link`）；学习、命中不变、计数、到阈值跳过（入口变成 NOP）、学不到时立即跳过；可写页和虚拟寄存器的点没有比较。页内 TBZ、TBNZ 是本身加一条 NOP，页外的是反转条件跳过一条到桩的 B。
+- `guest_call_return.c`：原有程序之外，新增：
+  - 单一目标的 BLR x9 和 BR x17（类似 PLT）：学到并链接；热身后不再进引擎。
+  - 只丢弃目标区域的翻译（代码覆盖成 UDF，链接恢复）：再次运行结果正确，B 经命中桩重新链接。
+  - 256 个目标的点：3 次 miss 后跳过。
+  - 页内和页外的 TBZ、TBNZ（经虚拟寄存器 x26）、B.EQ、CBZ、CBNZ。
+  - `calls.c` 的九个负载作为编译出的 guest 代码，在三种页上运行，结果必须与原生相同。
+
+真机计时（尚未做）。用 `zig cc -target aarch64-linux-musl -O2 -static tests/perf/calls.c -o calls` 构建 guest，在第 9 步之前的提交（`25abd7e`）和之后各构建一次 worker：
+
+- Apple Silicon：`sh runtime/build.sh OUT`，然后 `hyperfine --warmup 3 -N 'OUT/elfrun run calls ind-fixed' 'OUT/elfrun run calls dispatch' 'OUT/elfrun run calls interp' 'OUT/elfrun run calls jcc' 'OUT/elfrun run calls fib' 'OUT/elfrun run calls unwind'`。计数用 `EXTRA_CFLAGS=-DAARCH64_SHADOW_COUNTERS=1 sh runtime/build.sh OUT-count`，再运行 `ELFRUN_SYSCALL_STATS=1 OUT-count/elfrun run calls ind-fixed`。
+- Windows ARM64：`sh runtime/tools/build_windows.sh OUT --arch aarch64 --zig ZIG`，`hyperfine --warmup 3 -N 'OUT\elfrun-arm64.exe run calls ind-fixed'`（其余负载同上）。计数构建是 `EXTRA_CFLAGS=-DAARCH64_SHADOW_COUNTERS=1 sh runtime/tools/build_windows.sh OUT-count --arch aarch64 --zig ZIG`，再运行 `OUT-count\elfrun-arm64.exe run --stats calls ind-fixed`。
+- 预期（未验证）：`ind-fixed` 和经 PLT 的库调用（单一目标的 BR x17）获益最多；`dispatch`、`ind-rotate`、`interp` 的点在 4 次 miss 后跳过，只比原来多一条 NOP，应当持平；`jcc` 只受 TBZ 改动的影响（编译器生成的 TBZ 不多），应当持平；`fib`、`unwind` 不受影响（返回走返回环）。若 `dispatch`、`interp` 变慢，先看 `inline_skips` 是否等于点数。
+
 ## 小结
 
 | 项 | 之前 | 之后 |
@@ -258,4 +322,4 @@
 | glibc hello 冷启动（aot） | 87 ms | 21 ms |
 | 库换了加载地址后的缓存命中 | 不命中 | 命中 |
 
-x86-64 的调用和返回路径（第 2 步）经实测不是瓶颈，没有改动；aarch64 的调用、返回和间接分支见第 7 步，尚待真实硬件计时。
+x86-64 的调用和返回路径（第 2 步）经实测不是瓶颈，没有改动；aarch64 的调用、返回和间接分支见第 7 步，x86-64 分支经验的移植见第 9 步，都尚待真实硬件计时。

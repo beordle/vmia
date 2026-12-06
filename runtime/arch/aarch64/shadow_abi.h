@@ -34,7 +34,9 @@
 // the page's code), which ends in its own `br`, `ret` (RET) or `br` after the BLR's `bl`, so each
 // branch has its own entry in the host's branch predictor. Only rare cases go on in the bank header
 // (FN_BANK_HIT: a page the thread must first synchronise with, or one whose offsets are not
-// compact) or to the engine (FN_BANK_MISS: no translation yet).
+// compact) or to the engine (FN_BANK_MISS: no translation yet). A BR or BLR of a page the guest
+// cannot write first compares its target with the first one it took, which a direct `b` the engine
+// links reaches (shadow_emit.c, "Inline target sites"; FN_BANK_LEARN).
 
 #ifdef __APPLE__
 #define FN_SYM(name) _##name
@@ -58,7 +60,8 @@
 #define FN_TABLE_BITS (26 - FN_CODE_SHIFT)
 #define FN_TABLE_SIZE (1 << FN_TABLE_BITS)
 // The most code one region's translation takes, its stubs included: 64 words per guest
-// instruction (an LSE emulation takes at most 24 in line, a RET's stub 47). The bank keeps this
+// instruction (an LSE emulation takes at most 24 in line, a BLR's stub with its inline target site
+// 53, 62 in the counting build). The bank keeps this
 // much free for each translation, and every branch within one, down to the ±1 MiB of CBZ, CBNZ
 // and B.cond, reaches.
 #define FN_MAX_TRANSLATION_WORDS (FN_CODE_WORDS * 64)
@@ -98,6 +101,10 @@
 #define FN_RET_SLOTS 64
 #define FN_RET_MASK (16 * FN_RET_SLOTS - 16)
 #define FN_RET_DEAD 1
+// The counting build's counts (shadow_emit.h, AARCH64_SHADOW_COUNTERS): FN_COUNT_SLOTS of 8 bytes,
+// the thread's own, which the engine adds up as the thread leaves translated code.
+#define FN_COUNTS (FN_RET_STACK + 16 * FN_RET_SLOTS)
+#define FN_COUNT_SLOTS 8
 
 // Offsets inside AArch64ShadowPage. The compact offset map is the page's first member, so that the
 // inline lookup reads it at the page's own address (FN_PAGE_COMPACT_OFFSETS points at it then).
@@ -124,6 +131,9 @@
 #define FN_BANK_HIT 96
 // The inline lookup found no translation: x26 = guest target, guest x16 and x17 saved.
 #define FN_BANK_MISS 100
+// An inline target site's compare missed (shadow_emit.c, "Inline target sites"): x26 = guest
+// target, x16 = the site's entry word, guest x16 and x17 in FN_SCRATCH0 and FN_SCRATCH1.
+#define FN_BANK_LEARN 104
 // The whole lookup, for a direct branch of a page the guest can write to another region.
 #define FN_BANK_INDIRECT 128
 #define FN_BANK_HEADER_SIZE FN_PAGE_SIZE

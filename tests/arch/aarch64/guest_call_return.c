@@ -12,7 +12,10 @@
 // return stack alone takes, with nothing in the table; BLR, BR and RET through ordinary, borrowed (x16, x17) and
 // virtual (x18, x26) registers to hundreds of targets; and, once warm, that none of it calls the
 // engine. The guest's x15..x17, NZCV, sp and x30 are as the program left them (x30: guest_exit,
-// where its last return went).
+// where its last return went). Also checked: inline target sites (a BR or BLR of one target linked
+// to it, of many skipped, linked again after its target's translation went); conditional branches
+// within the page and out of it; and the benchmark's workloads (tests/perf/calls.c), compiled code,
+// whose results must be the native ones, and whose ways to their targets the counting build counts.
 
 #include "arch/aarch64/shadow_emit.h"
 #include "check.h"
@@ -22,6 +25,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+
+// The workloads of the benchmark (tests/perf/calls.c), run below as compiled guest code.
+#undef _GNU_SOURCE
+#define main calls_main
+#define run calls_run
+#include "../../perf/calls.c"
+#undef run
+#undef main
 
 // ---- The guest programs -----------------------------------------------------------------------
 //
@@ -234,6 +245,83 @@ __asm__(
     "switch_caller x17\n"
     "switch_caller x26\n"
     "switch_caller x30\n"
+
+    // n calls through x9, and n jumps through x17 that return through x30, all to target 3 (adds 4):
+    // inline target sites of one target.
+    ".p2align 10\n"
+    ".globl guest_mono_blr, guest_mono_br\n"
+    "guest_mono_blr:\n"
+    "    stp x29, x30, [sp, #-32]!\n"
+    "    stp x19, x20, [sp, #16]\n"
+    "    mov x19, x0\n"
+    "    mov x20, #0\n"
+    "    adrp x9, guest_targets\n"
+    "    add x9, x9, :lo12:guest_targets\n"
+    "    add x9, x9, #48\n"
+    "1:  cbz x19, 2f\n"
+    "    mov x0, x20\n"
+    "    blr x9\n"
+    "    mov x20, x0\n"
+    "    sub x19, x19, #1\n"
+    "    b 1b\n"
+    "2:  mov x0, x20\n"
+    "    ldp x19, x20, [sp, #16]\n"
+    "    ldp x29, x30, [sp], #32\n"
+    "    ret\n"
+    "guest_mono_br:\n"
+    "    stp x29, x30, [sp, #-32]!\n"
+    "    stp x19, x20, [sp, #16]\n"
+    "    mov x19, x0\n"
+    "    mov x20, #0\n"
+    "1:  cbz x19, 2f\n"
+    "    mov x0, x20\n"
+    "    adrp x17, guest_targets\n"
+    "    add x17, x17, :lo12:guest_targets\n"
+    "    add x17, x17, #48\n"
+    "    adr x30, 3f\n"
+    "    br x17\n"
+    "3:  mov x20, x0\n"
+    "    sub x19, x19, #1\n"
+    "    b 1b\n"
+    "2:  mov x0, x20\n"
+    "    ldp x19, x20, [sp, #16]\n"
+    "    ldp x29, x30, [sp], #32\n"
+    "    ret\n"
+
+    // Conditional branches within the page and out of it (branches_sum): for i from n - 1 down to 0,
+    // in the virtual x26, odd i add 1 (TBZ within), i with bit 1 set 10 (TBNZ out), i & 12 == 4 100
+    // (B.EQ out), i & 16 == 0 1000 (CBZ out), each way out coming back with a B; CBNZ back.
+    ".p2align 10\n"
+    ".globl guest_branches\n"
+    "guest_branches:\n"
+    "    mov x1, #0\n"
+    "    mov x26, x0\n"
+    "1:  sub x26, x26, #1\n"
+    "    tbz x26, #0, 2f\n"
+    "    add x1, x1, #1\n"
+    "2:  tbnz x26, #1, guest_branches_far_a\n"
+    "guest_branches_3:\n"
+    "    and x2, x26, #12\n"
+    "    cmp x2, #4\n"
+    "    b.eq guest_branches_far_b\n"
+    "guest_branches_4:\n"
+    "    and x3, x26, #16\n"
+    "    cbz x3, guest_branches_far_c\n"
+    "guest_branches_5:\n"
+    "    cbnz x26, 1b\n"
+    "    mov x0, x1\n"
+    "    cmp xzr, xzr\n" // NZCV as the run began: Z and C
+    "    ret\n"
+    ".p2align 10\n"
+    "guest_branches_far_a:\n"
+    "    add x1, x1, #10\n"
+    "    b guest_branches_3\n"
+    "guest_branches_far_b:\n"
+    "    add x1, x1, #100\n"
+    "    b guest_branches_4\n"
+    "guest_branches_far_c:\n"
+    "    add x1, x1, #1000\n"
+    "    b guest_branches_5\n"
     ".popsection\n"
     ".pushsection .bss\n"
     ".p2align 4\n"
@@ -241,10 +329,11 @@ __asm__(
     "    .zero 32\n"
     ".popsection\n");
 
-extern const uint32_t guest_exit[], guest_sum[], guest_lr_bl[], guest_lr_bl_site[], guest_lr_blr[],
+extern const uint32_t guest_targets[], guest_exit[], guest_sum[], guest_lr_bl[], guest_lr_bl_site[], guest_lr_blr[],
     guest_lr_blr_site[], guest_mismatch[], guest_sum_invalidate[], guest_longjmp[], guest_indirect_x9[],
     guest_indirect_x16[], guest_indirect_x17[], guest_indirect_x18[], guest_indirect_x26[],
-    guest_indirect_x30[], guest_switch_x16[], guest_switch_x17[], guest_switch_x26[], guest_switch_x30[];
+    guest_indirect_x30[], guest_switch_x16[], guest_switch_x17[], guest_switch_x26[], guest_switch_x30[],
+    guest_mono_blr[], guest_mono_br[], guest_branches[];
 
 // ---- The engine -------------------------------------------------------------------------------
 
@@ -264,6 +353,15 @@ static uint64_t generation;
 static int mode;
 static jmp_buf back;
 static unsigned engine_calls, drops;
+// What the engine did with inline target sites (aarch64_inline_site_learn), and the branches it
+// linked, each with what it held before (drop_region puts it back).
+static unsigned learned, missed, skipped;
+static struct {
+    uint32_t *site;
+    uint32_t orig;
+    uint64_t region;
+} links[1024];
+static size_t link_count;
 
 static void unexpected(const char *what) {
     fprintf(stderr, "guest_call_return: unexpected %s\n", what);
@@ -330,7 +428,47 @@ static void drop_all(void) {
         aarch64_page_free_offsets(&pages[i]);
     }
     page_count = 0;
+    link_count = 0;
     ++drops;
+}
+
+// Drops the translation of one region, as the engine does when the guest writes it: unpublished,
+// its code overwritten with UDF, the branches linked to it put back (engine/shadow/aarch64.c,
+// invalidate_code_locked).
+static void drop_region(uint64_t region) {
+    for (size_t i = 0; i < link_count; ++i)
+        if (links[i].region == region) {
+            __atomic_store_n(links[i].site, links[i].orig, __ATOMIC_RELEASE);
+            __builtin___clear_cache((char *)links[i].site, (char *)(links[i].site + 1));
+            links[i--] = links[--link_count];
+        }
+    for (size_t i = 0; i < page_count; ++i) {
+        if (pages[i].guest_page != region) continue;
+        atomic_store_explicit(&table[(region >> FN_CODE_SHIFT) & (FN_TABLE_SIZE - 1)], NULL, memory_order_relaxed);
+        memset((void *)pages[i].shadow_base, 0, pages[i].shadow_bytes);
+        __builtin___clear_cache((char *)pages[i].shadow_base, (char *)pages[i].shadow_base + pages[i].shadow_bytes);
+        pages[i].guest_page = 1; // no region
+    }
+    aarch64_return_stack_clear(&state);
+    ++drops;
+}
+
+static void patch_word(uint32_t *word, uint32_t value) {
+    __atomic_store_n(word, value, __ATOMIC_RELEASE);
+    __builtin___clear_cache((char *)word, (char *)(word + 1));
+}
+
+// Whether the B at `site` can be linked to `shadow`, the translation of `pc`.
+static int can_link(uintptr_t site, uintptr_t shadow, uint64_t pc) {
+    int64_t delta = (int64_t)shadow - (int64_t)site;
+    return page_for(pc)->immutable && delta >= -(1LL << 27) && delta < (1LL << 27);
+}
+
+static void link(uintptr_t site, uintptr_t shadow, uint64_t pc) {
+    if (link_count == sizeof(links) / sizeof(links[0])) unexpected("number of links");
+    links[link_count++] = (__typeof__(links[0])){
+        .site = (uint32_t *)site, .orig = *(uint32_t *)site, .region = pc & ~(uint64_t)(FN_CODE_SIZE - 1)};
+    patch_word((uint32_t *)site, aarch64_encode_b(((int64_t)shadow - (int64_t)site) / 4));
 }
 
 uintptr_t aarch64_shadow_resolve_indirect(AArch64ThreadState *s, uint64_t pc) {
@@ -339,16 +477,31 @@ uintptr_t aarch64_shadow_resolve_indirect(AArch64ThreadState *s, uint64_t pc) {
     return shadow_pc(pc);
 }
 
-// Chains the branch at `site` to an immutable target in reach, as the engine does (drop_all drops
-// the branch's own page along with its target, so it is never put back).
+// Chains the branch at `site` to an immutable target in reach, as the engine does.
 uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *s, uintptr_t site, uint64_t pc) {
     CHECK(s == &state);
     ++engine_calls;
     uintptr_t shadow = shadow_pc(pc);
-    int64_t delta = (int64_t)shadow - (int64_t)site;
-    if (page_for(pc)->immutable && delta >= -(1LL << 27) && delta < (1LL << 27)) {
-        *(uint32_t *)site = aarch64_encode_b(delta / 4);
-        __builtin___clear_cache((char *)site, (char *)site + 4);
+    if (can_link(site, shadow, pc)) link(site, shadow, pc);
+    return shadow;
+}
+
+// Learns or counts an inline target site's target, as the engine does.
+uintptr_t aarch64_shadow_resolve_learn(AArch64ThreadState *s, uintptr_t site, uint64_t pc) {
+    CHECK(s == &state);
+    CHECK(mode != MODE_MUTABLE);
+    ++engine_calls;
+    uintptr_t shadow = shadow_pc(pc);
+    AArch64InlineSite words;
+    if (!aarch64_inline_site(site, &words)) return shadow; // skipped while the thread was past it
+    switch (aarch64_inline_site_learn(&words, pc, can_link((uintptr_t)words.link, shadow, pc), patch_word)) {
+    case AARCH64_SITE_LEARNED:
+        ++learned;
+        link((uintptr_t)words.link, shadow, pc);
+        break;
+    case AARCH64_SITE_MISSED: ++missed; break;
+    case AARCH64_SITE_SKIPPED: ++skipped; break;
+    case AARCH64_SITE_KEPT: break;
     }
     return shadow;
 }
@@ -375,7 +528,8 @@ uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *s, uint64_t pc)
 
 // ---- Running them -----------------------------------------------------------------------------
 
-enum { KEEP_X15 = 1, KEEP_X16 = 2, KEEP_X17 = 4, KEEP_X30 = 8, KEEP_ALL = 15 };
+// COMPILED: code a compiler made, which may leave the flags as it likes.
+enum { KEEP_X15 = 1, KEEP_X16 = 2, KEEP_X17 = 4, KEEP_X30 = 8, KEEP_ALL = 15, COMPILED = 16 };
 
 // Runs `entry` with x0 = arg, returning to guest_exit; returns its x0. The registers in `keep` must
 // come back as they went in.
@@ -391,7 +545,7 @@ static uint64_t run(const uint32_t *entry, uint64_t arg, unsigned keep) {
     state.saved_nzcv = 0x60000000;
     if (!setjmp(back)) aarch64_shadow_enter_asm(&state, shadow_pc((uintptr_t)entry));
     CHECK_EQ(state.saved_sp, top);
-    CHECK_EQ(state.saved_nzcv, 0x60000000);
+    if (!(keep & COMPILED)) CHECK_EQ(state.saved_nzcv, 0x60000000);
     if (keep & KEEP_X30) CHECK_EQ(state.saved_x[30], (uintptr_t)guest_exit);
     if (keep & KEEP_X15) CHECK_EQ(state.saved_x[15], 0x1515);
     if (keep & KEEP_X16) CHECK_EQ(state.saved_x[16], 0x1616);
@@ -431,12 +585,59 @@ static const struct {
     {"br x17", guest_switch_x17, 500, 1, KEEP_X15 | KEEP_X16},
     {"br x26", guest_switch_x26, 500, 1, KEEP_ALL},
     {"br x30", guest_switch_x30, 500, 1, KEEP_X15 | KEEP_X16 | KEEP_X17},
+    {"blr x9, one target", guest_mono_blr, 1000, 4000, KEEP_ALL},
+    {"br x17, one target", guest_mono_br, 1000, 4000, KEEP_X15 | KEEP_X16},
+    {"conditional branches", guest_branches, 100, 0, KEEP_ALL},
 };
 
+static uint64_t branches_sum(uint64_t n) {
+    uint64_t sum = 0;
+    for (uint64_t i = 0; i < n; ++i)
+        sum += (i & 1 ? 1 : 0) + (i & 2 ? 10 : 0) + ((i & 12) == 4 ? 100 : 0) + (i & 16 ? 0 : 1000);
+    return sum;
+}
+
 static uint64_t expected(size_t i) {
-    if (programs[i].entry == guest_sum || programs[i].entry == guest_mismatch || programs[i].entry == guest_longjmp)
+    if (programs[i].entry == guest_branches) return branches_sum(programs[i].arg);
+    if (programs[i].entry == guest_sum || programs[i].entry == guest_mismatch || programs[i].entry == guest_longjmp ||
+        programs[i].entry == guest_mono_blr || programs[i].entry == guest_mono_br)
         return programs[i].result;
     return programs[i].result ? switch_sum(programs[i].arg) : indirect_sum(programs[i].arg);
+}
+
+// The benchmark's workloads, small: what the compiler makes of calls, returns, function pointers,
+// a switch, setjmp/longjmp and conditional branches. Each must compute what it does natively; the
+// counting build (AARCH64_SHADOW_COUNTERS) also says how each found its branches' targets.
+static uint64_t run_fib(uint64_t n) { return fib((unsigned)n); }
+
+static const struct {
+    const char *name;
+    uint64_t (*entry)(uint64_t);
+    uint64_t arg;
+} workloads[] = {
+    {"fib", run_fib, 18},           {"dispatch", dispatch, 20000},   {"interp", interp, 3000},
+    {"unwind", unwind, 500},        {"ret-mono", ret_mono, 20000},   {"ret-poly", ret_poly, 20000},
+    {"ind-fixed", ind_fixed, 20000}, {"ind-rotate", ind_rotate, 20000}, {"jcc", jcc, 40000},
+};
+
+static void run_workloads(void) {
+    static const char *const kinds[AARCH64_COUNT_KINDS] = {
+        "ret_stack", "ret_lookup", "ret_bank", "jump_inline", "jump_lookup", "jump_bank",
+    };
+    for (size_t i = 0; i < sizeof(workloads) / sizeof(workloads[0]); ++i) {
+        uint64_t want = workloads[i].entry(workloads[i].arg);
+        unsigned was_learned = learned, was_skipped = skipped;
+        CHECK_EQ(run((const uint32_t *)(uintptr_t)workloads[i].entry, workloads[i].arg, COMPILED), want);
+        memset(state.counts, 0, sizeof(state.counts));
+        engine_calls = 0;
+        CHECK_EQ(run((const uint32_t *)(uintptr_t)workloads[i].entry, workloads[i].arg, COMPILED), want);
+        if (!AARCH64_SHADOW_COUNTERS) continue;
+        printf("  %s, %s: engine calls %u, sites learned %u, skipped %u, warm:", mode_names[mode], workloads[i].name,
+               engine_calls, learned - was_learned, skipped - was_skipped);
+        for (int kind = 0; kind < AARCH64_COUNT_KINDS; ++kind)
+            printf(" %s=%llu", kinds[kind], (unsigned long long)state.counts[kind]);
+        printf("\n");
+    }
 }
 
 static void run_mode(void) {
@@ -454,6 +655,38 @@ static void run_mode(void) {
         CHECK_EQ(cold, want);
         CHECK_EQ(warm, want);
         CHECK_EQ(engine_calls, 0);
+    }
+
+    // Inline target sites: one of a single target learns it and is linked to it, one of many skips
+    // its compare after SHADOW_INLINE_MISSES others (aarch64_inline_site_learn). Dropping the target's
+    // translation puts the link back; the site then goes on through its hit stub, which links it
+    // again, as a direct branch is. Pages the guest can write have none.
+    unsigned was_learned = learned, was_skipped = skipped, was_missed = missed;
+    if (mode != MODE_MUTABLE) {
+        drop_all();
+        CHECK_EQ(run(guest_mono_blr, 50, KEEP_ALL), 200);
+        CHECK_EQ(learned, was_learned + 1);
+        CHECK_EQ(skipped, was_skipped);
+        size_t linked = link_count;
+        uint64_t target_region = (uintptr_t)guest_targets & ~(uint64_t)(FN_CODE_SIZE - 1);
+        drop_region(target_region);
+        CHECK(link_count < linked);
+        engine_calls = 0;
+        CHECK_EQ(run(guest_mono_blr, 50, KEEP_ALL), 200);
+        CHECK(engine_calls >= 1);
+        CHECK_EQ(link_count, linked); // the site's B, and the target's way back, linked again
+        CHECK_EQ(learned, was_learned + 1);
+        engine_calls = 0;
+        CHECK_EQ(run(guest_mono_blr, 50, KEEP_ALL), 200);
+        CHECK_EQ(engine_calls, 0);
+        CHECK_EQ(run(guest_indirect_x9, 300, KEEP_ALL), indirect_sum(300));
+        CHECK_EQ(learned, was_learned + 2);
+        CHECK_EQ(missed, was_missed + SHADOW_INLINE_MISSES - 1);
+        CHECK_EQ(skipped, was_skipped + 1);
+    } else {
+        CHECK_EQ(learned, was_learned);
+        CHECK_EQ(missed, was_missed);
+        CHECK_EQ(skipped, was_skipped);
     }
 
     // The guest's return address, which the callee sees in x30.
@@ -482,6 +715,7 @@ static void run_mode(void) {
     CHECK_EQ(run(guest_sum_invalidate, 200, KEEP_ALL), 200 * 201 / 2);
     CHECK_EQ(drops, before + 2);
     CHECK_EQ(run(guest_sum, 3000, KEEP_ALL), 3000 * 3001 / 2);
+    run_workloads();
 }
 
 int main(void) {
@@ -492,6 +726,7 @@ int main(void) {
     __builtin___clear_cache((char *)bank, (char *)bank + FN_BANK_HEADER_SIZE);
     state.dispatch_sp = dispatch_stack + sizeof(dispatch_stack);
     state.table_base = (uintptr_t)table;
+    __asm__("mrs %0, tpidr_el0" : "=r"(state.tls)); // the compiled guest code's thread pointer: ours
     aarch64_return_stack_clear(&state);
 
     for (mode = 0; mode < MODE_COUNT; ++mode) {
@@ -499,8 +734,10 @@ int main(void) {
         bank_used = bank_used ? bank_used : FN_BANK_HEADER_SIZE;
         run_mode();
     }
-    printf("%zu programs in %d kinds of pages, %llu translations, %u drops\n",
-           sizeof(programs) / sizeof(programs[0]) + 4, MODE_COUNT, (unsigned long long)generation, drops);
+    printf("%zu programs in %d kinds of pages, %llu translations, %u drops; inline target sites: %u learned, "
+           "%u missed, %u skipped\n",
+           sizeof(programs) / sizeof(programs[0]) + 4, MODE_COUNT, (unsigned long long)generation, drops, learned,
+           missed, skipped);
     munmap(bank, BANK_BYTES);
     return check_result();
 }

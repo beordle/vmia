@@ -55,6 +55,11 @@ uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *s, uintptr_t site, u
     unexpected("branch out of the page");
     return 0;
 }
+uintptr_t aarch64_shadow_resolve_learn(AArch64ThreadState *s, uintptr_t site, uint64_t pc) {
+    (void)s, (void)site, (void)pc;
+    unexpected("indirect branch");
+    return 0;
+}
 uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *s, uint64_t pc, uint64_t kind) {
     (void)s, (void)pc, (void)kind;
     unexpected("trap");

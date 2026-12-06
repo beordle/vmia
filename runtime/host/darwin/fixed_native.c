@@ -379,6 +379,9 @@ static void report_stats(void) {
             (unsigned long long)aarch64_shadow_stats.rwx_write_faults,
             (unsigned long long)aarch64_shadow_stats.invalidated_pages,
             (unsigned long long)aarch64_shadow_stats.shared_code_drops);
+    char line[1024];
+    aarch64_shadow_format_stats(line, sizeof(line));
+    dprintf(engine.diagnostic_fd, "elfrun shadow %s\n", line);
 }
 
 static void fatal_guest_stop(uint64_t guest_pc, uint64_t fault_addr, int linux_sig, const char *reason) __attribute__((noreturn));

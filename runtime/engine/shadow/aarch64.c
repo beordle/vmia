@@ -7,6 +7,7 @@
 #include "core/task/clock.h"
 
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -271,6 +272,12 @@ static void pin_entry(AArch64ThreadState *state) {
 }
 
 void aarch64_shadow_leave_locked(AArch64ThreadState *state) {
+#if AARCH64_SHADOW_COUNTERS
+    for (int kind = 0; kind < AARCH64_COUNT_KINDS; ++kind) {
+        aarch64_shadow_stats.counts[kind] += state->counts[kind];
+        state->counts[kind] = 0;
+    }
+#endif
     if (!state->shadow_link) return;
     *state->shadow_link = state->shadow_next;
     if (state->shadow_next) state->shadow_next->shadow_link = state->shadow_link;
@@ -737,34 +744,81 @@ uintptr_t aarch64_shadow_resolve_indirect(AArch64ThreadState *state, uint64_t gu
     return shadow;
 }
 
+// The bank that holds `code`, or NULL.
+static CodeBank *bank_of(uintptr_t code) {
+    CodeBank *bank = atomic_load_explicit(&engine.banks, memory_order_relaxed);
+    while (bank && code - (uintptr_t)bank->base >= bank->capacity)
+        bank = atomic_load_explicit(&bank->next, memory_order_relaxed);
+    return bank;
+}
+
+// Whether the B at `patch_site` can be linked to `shadow`, the translation of a guest pc in `target`:
+// a page the guest cannot write (a write to one is not watched for), from a live bank, in reach.
+static int linkable(uintptr_t patch_site, CodeBank *source, uintptr_t shadow, const AArch64ShadowPage *target) {
+    int64_t delta = (int64_t)shadow - (int64_t)patch_site;
+    return shadow && source && !source->retired_at && target && target->immutable && !(delta & 3) &&
+           delta >= -(1LL << 27) && delta < (1LL << 27);
+}
+
+// Points the B at `patch_site` (linkable) to `shadow` in `target`, remembering how to undo it.
+static void link_branch(uintptr_t patch_site, CodeBank *source, uintptr_t shadow, const AArch64ShadowPage *target) {
+    uint32_t orig = __atomic_load_n((uint32_t *)patch_site, __ATOMIC_RELAXED);
+    uint32_t patched = aarch64_encode_b(((int64_t)shadow - (int64_t)patch_site) / 4);
+    if (orig == patched) return;
+    if (engine.patch_count == engine.patch_capacity) {
+        size_t cap = engine.patch_capacity ? engine.patch_capacity * 2 : 1024;
+        DirectPatch *next = realloc(engine.patches, cap * sizeof(*next));
+        if (!next) return;
+        engine.patches = next;
+        engine.patch_capacity = cap;
+    }
+    engine.patches[engine.patch_count++] = (DirectPatch){
+        .patch_site = patch_site, .orig_insn = orig, .target_page = target->guest_page,
+        .source = source, .target = target->bank,
+    };
+    engine.host->patch_code((uint32_t *)patch_site, patched);
+    ++aarch64_shadow_stats.direct_patches;
+}
+
+// The page that translates guest pc `guest_pc`, as the table has it.
+static AArch64ShadowPage *published_page(uint64_t guest_pc) {
+    uint64_t guest_page = guest_pc & ~(uint64_t)(FN_CODE_SIZE - 1);
+    AArch64ShadowPage *page = atomic_load_explicit(&shadow_table[table_index(guest_page)], memory_order_relaxed);
+    return page && page->guest_page == guest_page ? page : NULL;
+}
+
 uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *state, uintptr_t patch_site, uint64_t guest_pc) {
     engine.host->lock();
     uintptr_t shadow = aarch64_shadow_enter_locked(state, guest_pc);
-    uint64_t target_page = guest_pc & ~(uint64_t)(FN_CODE_SIZE - 1);
-    CodeBank *source = atomic_load_explicit(&engine.banks, memory_order_relaxed);
-    while (source && patch_site - (uintptr_t)source->base >= source->capacity)
-        source = atomic_load_explicit(&source->next, memory_order_relaxed);
-    AArch64ShadowPage *target = atomic_load_explicit(&shadow_table[table_index(target_page)], memory_order_relaxed);
-    if (shadow && source && !source->retired_at && target->immutable) {
-        int64_t delta = (int64_t)shadow - (int64_t)patch_site;
-        if (!(delta & 3) && delta >= -(1LL << 27) && delta < (1LL << 27)) {
-            uint32_t orig = __atomic_load_n((uint32_t *)patch_site, __ATOMIC_RELAXED);
-            uint32_t patched = aarch64_encode_b(delta / 4);
-            if (orig != patched) {
-                if (engine.patch_count == engine.patch_capacity) {
-                    size_t cap = engine.patch_capacity ? engine.patch_capacity * 2 : 1024;
-                    DirectPatch *next = realloc(engine.patches, cap * sizeof(*next));
-                    if (next) { engine.patches = next; engine.patch_capacity = cap; }
-                }
-                if (engine.patch_count < engine.patch_capacity) {
-                    engine.patches[engine.patch_count++] = (DirectPatch){
-                        .patch_site = patch_site, .orig_insn = orig, .target_page = target_page,
-                        .source = source, .target = target->bank,
-                    };
-                    engine.host->patch_code((uint32_t *)patch_site, patched);
-                    ++aarch64_shadow_stats.direct_patches;
-                }
-            }
+    CodeBank *source = bank_of(patch_site);
+    AArch64ShadowPage *target = published_page(guest_pc);
+    if (linkable(patch_site, source, shadow, target)) link_branch(patch_site, source, shadow, target);
+    engine.host->unlock();
+    if (!shadow) engine.host->fatal(guest_pc, guest_pc, LINUX_SIGSEGV_, "invalid instruction fetch");
+    return shadow;
+}
+
+// An inline target site's compare missed (arch/aarch64/shadow_emit.c, "Inline target sites"): the
+// site learns its first target, whose translation its B is then linked to as a direct branch's
+// (undone as one), or counts another (../../arch/inline_site.h).
+uintptr_t aarch64_shadow_resolve_learn(AArch64ThreadState *state, uintptr_t site, uint64_t guest_pc) {
+    engine.host->lock();
+    ++aarch64_shadow_stats.inline_misses;
+    uintptr_t shadow = aarch64_shadow_enter_locked(state, guest_pc);
+    CodeBank *source = bank_of(site);
+    AArch64InlineSite words;
+    if (shadow && source && !source->retired_at && aarch64_inline_site(site, &words)) {
+        AArch64ShadowPage *target = published_page(guest_pc);
+        uintptr_t link = (uintptr_t)words.link;
+        switch (aarch64_inline_site_learn(&words, guest_pc, linkable(link, source, shadow, target),
+                                          engine.host->patch_code)) {
+        case AARCH64_SITE_LEARNED:
+            ++aarch64_shadow_stats.inline_sites;
+            link_branch(link, source, shadow, target);
+            break;
+        case AARCH64_SITE_SKIPPED: ++aarch64_shadow_stats.inline_skips; break;
+        case AARCH64_SITE_KEPT:
+        case AARCH64_SITE_MISSED: break;
         }
     }
     engine.host->unlock();
@@ -867,4 +921,27 @@ void aarch64_shadow_forked(int host_writes) {
     // enters translated code again.
     ++engine.return_gen;
     engine.returns_stale = 0;
+}
+
+size_t aarch64_shadow_format_stats(char *out, size_t size) {
+    const AArch64ShadowStats *s = &aarch64_shadow_stats;
+    int used = snprintf(out, size,
+                        "pages=%llu indirect_misses=%llu direct_patches=%llu inline_sites=%llu inline_misses=%llu "
+                        "inline_skips=%llu reclaimed_banks=%llu rwx_write_faults=%llu invalidated_pages=%llu "
+                        "shared_drops=%llu",
+                        (unsigned long long)s->translated_pages, (unsigned long long)s->indirect_misses,
+                        (unsigned long long)s->direct_patches, (unsigned long long)s->inline_sites,
+                        (unsigned long long)s->inline_misses, (unsigned long long)s->inline_skips,
+                        (unsigned long long)s->reclaimed_banks, (unsigned long long)s->rwx_write_faults,
+                        (unsigned long long)s->invalidated_pages, (unsigned long long)s->shared_code_drops);
+#if AARCH64_SHADOW_COUNTERS
+    static const char *const kinds[AARCH64_COUNT_KINDS] = {
+        "ret_stack", "ret_lookup", "ret_bank", "jump_inline", "jump_lookup", "jump_bank",
+    };
+    for (int kind = 0; kind < AARCH64_COUNT_KINDS && used >= 0 && (size_t)used < size; ++kind)
+        used += snprintf(out + used, size - (size_t)used, " %s=%llu", kinds[kind],
+                         (unsigned long long)s->counts[kind]);
+#endif
+    if (used < 0) return 0;
+    return (size_t)used < size ? (size_t)used : size ? size - 1 : 0;
 }

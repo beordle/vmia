@@ -64,8 +64,9 @@ typedef struct {
     void (*release_code)(void *address, size_t size);
     // Writes `size` bytes of code at `destination` in a bank and makes the CPU see them.
     void (*write_code)(void *destination, const void *source, size_t size);
-    // Stores one instruction at `site`, a direct branch of translated code that other threads may
-    // run meanwhile, atomically, and makes the CPU see it.
+    // Stores one 4-byte word of translated code at `site`, which other threads may run meanwhile,
+    // atomically, and makes the CPU see it: a direct branch, or a word of an inline target site
+    // (arch/aarch64/shadow_emit.h, AArch64InlineSite).
     void (*patch_code)(uint32_t *site, uint32_t instruction);
     // Makes [guest_address, guest_address + size), whole pages of guest memory, read-only or
     // writable again. Returns 0, or -1 when the host could not.
@@ -92,9 +93,18 @@ typedef struct {
 typedef struct {
     uint64_t translated_pages, indirect_misses, direct_patches;
     uint64_t rwx_write_faults, invalidated_pages, shared_code_drops, reclaimed_banks;
+    // Inline target sites (arch/aarch64/shadow_emit.c): those that learned a first target, the
+    // times one missed it (the engine's learn stub), those whose compare is skipped.
+    uint64_t inline_sites, inline_misses, inline_skips;
+    // The counting build's counts (AARCH64_SHADOW_COUNTERS), of the threads that left translated
+    // code since.
+    uint64_t counts[AARCH64_COUNT_KINDS];
 } AArch64ShadowStats;
 
 extern AArch64ShadowStats aarch64_shadow_stats;
+// The statistics as one line of `name=value` words, for the hosts' reports: its length (at most
+// size - 1), NUL-terminated in `out`.
+size_t aarch64_shadow_format_stats(char *out, size_t size);
 
 // Before anything else; `host` stays the host's, and is read as it is when used.
 void aarch64_shadow_init(const AArch64ShadowHost *host);
