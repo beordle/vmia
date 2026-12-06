@@ -194,6 +194,152 @@ static KernelPidRecord *live_process(KernelPidTable *records, int32_t pid) {
          record < record##_after_used; ++record)                                                    \
         if (record->state != KERNEL_PID_FREE && record->kind == KERNEL_PID_PROCESS)
 
+static KernelDarwinCoalition *find_coalition(KernelPidTable *records, uint64_t id) {
+    if (id)
+        for (size_t i = 0; i < KERNEL_DARWIN_COALITIONS; ++i)
+            if (records->darwin_coalitions[i].id == id) return &records->darwin_coalitions[i];
+    return NULL;
+}
+
+static int coalition_has_members(KernelPidTable *records, const KernelDarwinCoalition *coalition) {
+    FOR_EACH_PROCESS(records, process) {
+        if (process->state != KERNEL_PID_ZOMBIE && process->darwin_coalitions.id[coalition->type] == coalition->id)
+            return 1;
+    }
+    return 0;
+}
+
+int kernel_ptable_create_coalition(KernelProcessTable *table, int32_t pid, unsigned flags, uint64_t *id) {
+    if (!table) return -LINUX_ENOSYS;
+    unsigned type = (flags >> 4) & 15u;
+    if ((flags & ~0xff3u) || type >= KERNEL_DARWIN_COALITION_TYPES) return -LINUX_EINVAL;
+    lock(table);
+    KernelPidTable *records = table->records;
+    KernelPidRecord *owner = live_process(records, pid);
+    int error = owner ? -LINUX_ENOSPC : -LINUX_ESRCH;
+    if (owner && records->last_darwin_coalition != UINT64_MAX) {
+        for (size_t i = 0; i < KERNEL_DARWIN_COALITIONS; ++i) {
+            KernelDarwinCoalition *coalition = &records->darwin_coalitions[i];
+            if (coalition->id) {
+                KernelPidRecord *previous = live_process(records, coalition->owner_pid);
+                if ((previous && previous->identity == coalition->owner) || coalition_has_members(records, coalition))
+                    continue;
+            }
+            *id = ++records->last_darwin_coalition;
+            *coalition = (KernelDarwinCoalition){.id = *id, .owner = owner->identity, .owner_pid = pid,
+                                               .flags = flags, .type = type};
+            error = 0;
+            break;
+        }
+    }
+    unlock(table);
+    return error;
+}
+
+int kernel_ptable_end_coalition(KernelProcessTable *table, int32_t pid, uint64_t id, int reap) {
+    if (!table) return -LINUX_ENOSYS;
+    lock(table);
+    KernelPidTable *records = table->records;
+    KernelPidRecord *caller = live_process(records, pid);
+    KernelDarwinCoalition *coalition = find_coalition(records, id);
+    int error = 0;
+    if (!coalition || !caller) error = -LINUX_ESRCH;
+    else if (coalition->owner != caller->identity) error = -LINUX_EPERM;
+    else if (reap) {
+        if (!coalition->terminating || coalition_has_members(records, coalition)) error = -LINUX_EBUSY;
+        else *coalition = (KernelDarwinCoalition){0};
+    } else if (coalition->terminating) error = -LINUX_EALREADY;
+    else coalition->terminating = 1;
+    unlock(table);
+    return error;
+}
+
+int kernel_ptable_name_coalition(KernelProcessTable *table, int32_t pid, uint64_t id, const char *name) {
+    if (!table) return -LINUX_ENOSYS;
+    lock(table);
+    KernelPidRecord *caller = live_process(table->records, pid);
+    KernelDarwinCoalition *coalition = find_coalition(table->records, id);
+    int error = 0;
+    if (!coalition || !caller) error = -LINUX_ESRCH;
+    else if (coalition->owner != caller->identity) error = -LINUX_EPERM;
+    else if (coalition->type != 1) error = -LINUX_EINVAL; // only a Jetsam coalition has a name
+    else {
+        memset(coalition->name, 0, sizeof(coalition->name));
+        size_t length = strlen(name);
+        if (length >= sizeof(coalition->name)) length = sizeof(coalition->name) - 1;
+        memcpy(coalition->name, name, length);
+    }
+    unlock(table);
+    return error;
+}
+
+#define COALITION_MAX_WRITE_BYTES (UINT64_C(1) << 44)
+
+int kernel_ptable_set_coalition_write_limit(KernelProcessTable *table, int32_t pid, uint64_t id, int64_t mib) {
+    if (!table) return -LINUX_ENOSYS;
+    if (mib < -1 || !mib || mib > (int64_t)(COALITION_MAX_WRITE_BYTES >> 20)) return -LINUX_EINVAL;
+    lock(table);
+    KernelPidRecord *caller = live_process(table->records, pid);
+    KernelDarwinCoalition *coalition = find_coalition(table->records, id);
+    int error = 0;
+    if (!coalition || !caller) error = -LINUX_ESRCH;
+    else if (coalition->owner != caller->identity) error = -LINUX_EPERM;
+    else if (coalition->type != 0) error = -LINUX_EINVAL;
+    else {
+        coalition->write_threshold = mib > 0 ? (uint64_t)mib << 20 : 0;
+        coalition->write_bytes = 0;
+        coalition->write_epoch_ns = kernel_clock_monotonic_ns();
+    }
+    unlock(table);
+    return error;
+}
+
+uint64_t kernel_ptable_charge_coalition_write(KernelProcessTable *table, uint64_t id, uint64_t bytes) {
+    const int64_t day_ns = INT64_C(86400000000000);
+    lock(table);
+    KernelDarwinCoalition *coalition = find_coalition(table->records, id);
+    uint64_t exceeded = 0;
+    if (coalition && coalition->write_threshold) {
+        int64_t now = kernel_clock_monotonic_ns();
+        if (now - coalition->write_epoch_ns >= day_ns) {
+            coalition->write_bytes = 0;
+            coalition->write_epoch_ns = now;
+        }
+        coalition->write_bytes = bytes > UINT64_MAX - coalition->write_bytes ? UINT64_MAX : coalition->write_bytes + bytes;
+        if (coalition->write_bytes >= coalition->write_threshold) {
+            exceeded = coalition->write_threshold;
+            coalition->write_threshold = exceeded <= COALITION_MAX_WRITE_BYTES / 4 ? exceeded * 4 : 0;
+        }
+    }
+    unlock(table);
+    return exceeded;
+}
+
+int kernel_ptable_join_spawn_coalitions(KernelProcessTable *table, int32_t pid,
+                                        const KernelDarwinCoalitionMembership *membership) {
+    if (!table) return -LINUX_ENOSYS;
+    lock(table);
+    KernelPidTable *records = table->records;
+    KernelPidRecord *child = live_process(records, pid);
+    KernelPidRecord *parent = child ? live_process(records, child->parent) : NULL;
+    int error = parent ? 0 : -LINUX_ESRCH;
+    for (unsigned type = 0; !error && type < KERNEL_DARWIN_COALITION_TYPES; ++type) {
+        if (!membership->id[type]) continue;
+        const KernelDarwinCoalition *coalition = find_coalition(records, membership->id[type]);
+        if (!coalition || coalition->terminating) error = -LINUX_ESRCH;
+        else if (coalition->owner != parent->identity) error = -LINUX_EPERM;
+        else if (coalition->type != type || membership->role[type] > 3) error = -LINUX_EINVAL;
+    }
+    if (!error)
+        for (unsigned type = 0; type < KERNEL_DARWIN_COALITION_TYPES; ++type) {
+            if (!membership->id[type]) continue;
+            child->darwin_coalitions.id[type] = membership->id[type];
+            child->darwin_coalitions.role[type] = membership->role[type];
+        }
+    unlock(table);
+    return error;
+}
+
 // Linux does not hand out an id that is still some group's or session's.
 static int in_use(KernelPidTable *records, int32_t id) {
     for (unsigned index = 0; index < used_slots(records); ++index) {
@@ -586,6 +732,7 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
             record->group_identity = creator->group_identity;
             record->sid = creator->sid;
             memcpy(record->darwin_login, creator->darwin_login, sizeof(record->darwin_login));
+            memcpy(record->darwin_coalitions.id, creator->darwin_coalitions.id, sizeof(record->darwin_coalitions.id));
             record->terminal = creator->terminal;
             record->cred = creator->cred;
             record->pid_namespace = creator->pid_namespace;

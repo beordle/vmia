@@ -51,7 +51,9 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 15,
+    KERNEL_PID_TABLE_VERSION = 16,
+    KERNEL_DARWIN_COALITION_TYPES = 2,
+    KERNEL_DARWIN_COALITIONS = 4096,
     KERNEL_PID_NS_DEPTH = 32,
     KERNEL_PID_NAMESPACES = 128,
 };
@@ -69,6 +71,21 @@ typedef enum {
     KERNEL_PID_PROCESS = 1, // a thread group: its id is the pid, and its first thread's tid
     KERNEL_PID_THREAD,      // another thread of process `tgid`
 } KernelPidKind;
+
+typedef struct {
+    uint64_t id[KERNEL_DARWIN_COALITION_TYPES];
+    uint32_t role[KERNEL_DARWIN_COALITION_TYPES];
+} KernelDarwinCoalitionMembership;
+
+typedef struct {
+    uint64_t id, owner;
+    uint64_t write_threshold, write_bytes;
+    int64_t write_epoch_ns;
+    int32_t owner_pid;
+    uint32_t flags;
+    uint8_t type, terminating;
+    char name[32];
+} KernelDarwinCoalition;
 
 enum {
     KERNEL_PID_EXECED = 1,       // called execve: its parent may no longer move it to a group
@@ -140,6 +157,7 @@ typedef struct {
     uint16_t ns_pgid[KERNEL_PID_NS_DEPTH];
     uint16_t ns_sid[KERNEL_PID_NS_DEPTH];
     char darwin_login[KERNEL_DARWIN_LOGIN_BYTES]; // BSD session login, inherited across fork and exec
+    KernelDarwinCoalitionMembership darwin_coalitions;
 } KernelPidRecord;
 
 // Identity retained for a native exit observer after the guest stops owning the process.
@@ -213,6 +231,8 @@ typedef struct {
     uint64_t darwin_boot_salt[2]; // generated on the first Mach-O exec in the instance
     char hostname[KERNEL_HOSTNAME_BYTES]; // optional guest hostname
     char darwin_mempath[KERNEL_DARWIN_MEMPATH_BYTES]; // the guest's Jetsam properties path
+    uint64_t last_darwin_coalition;
+    KernelDarwinCoalition darwin_coalitions[KERNEL_DARWIN_COALITIONS];
 } KernelPidTable;
 
 enum {
@@ -478,6 +498,13 @@ int kernel_ptable_darwin_login(KernelProcessTable *table, int32_t pid,
 int kernel_ptable_hostname(KernelProcessTable *table, char hostname[KERNEL_HOSTNAME_BYTES], int set);
 int kernel_ptable_darwin_mempath(KernelProcessTable *table, char mempath[KERNEL_DARWIN_MEMPATH_BYTES], int set);
 int kernel_ptable_darwin_external_root(KernelProcessTable *table);
+int kernel_ptable_create_coalition(KernelProcessTable *table, int32_t pid, unsigned flags, uint64_t *id);
+int kernel_ptable_end_coalition(KernelProcessTable *table, int32_t pid, uint64_t id, int reap);
+int kernel_ptable_name_coalition(KernelProcessTable *table, int32_t pid, uint64_t id, const char *name);
+int kernel_ptable_set_coalition_write_limit(KernelProcessTable *table, int32_t pid, uint64_t id, int64_t mib);
+uint64_t kernel_ptable_charge_coalition_write(KernelProcessTable *table, uint64_t id, uint64_t bytes);
+int kernel_ptable_join_spawn_coalitions(KernelProcessTable *table, int32_t pid,
+                                        const KernelDarwinCoalitionMembership *membership);
 void kernel_ptable_darwin_boot_salt(KernelProcessTable *table, uint64_t salt[2]);
 
 // ---- Robust futex lists -------------------------------------------------------------------------

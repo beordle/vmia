@@ -253,8 +253,16 @@ static int host_windowserver_connect(uint32_t server, uint32_t *endpoint) {
     return result;
 }
 
+static void coalition_write_notice(uint64_t id, uint64_t threshold_bytes) {
+    char message[96];
+    int size = snprintf(message, sizeof(message), "Darwin coalition %llu reached its %llu MiB write threshold\n",
+                        (unsigned long long)id, (unsigned long long)(threshold_bytes >> 20));
+    if (size > 0 && (size_t)size < sizeof(message)) fixed_native_console_write(message, (size_t)size);
+}
+
 const DarwinHost darwin_guest_primitives = {
     .spawn = darwin_guest_spawn,
+    .coalition_write_limit_exceeded = coalition_write_notice,
     .sysctl_mib = host_mib,
     .sysctl_read = host_sysctl,
     .host_priorities = host_priorities,

@@ -1079,6 +1079,10 @@ static int open_descriptor(KernelProcFs *fs, int32_t pid, int fd, uint64_t flags
     GuestFileDescription *file = fd < 0 ? NULL : guest_fd_acquire(proc_fds(fs), fd);
     if (!file) return -LINUX_ENOENT;
     int error;
+    if (!(flags & KOPEN_NOFOLLOW) && (guest_file_guard_flags(file) & GUEST_FD_GUARD_DUP)) {
+        guest_file_release(file);
+        return -LINUX_EPERM;
+    }
     if (flags & KOPEN_NOFOLLOW) {
         ProcFdPath path = {.fs = fs, .pid = pid, .fd = fd};
         directory_stat(&path.status, process_ino(pid, INO_DESCRIPTORS + (unsigned)fd), 0120700u, 1);

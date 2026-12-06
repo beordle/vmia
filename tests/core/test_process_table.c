@@ -1096,6 +1096,40 @@ static void check_core_dumps(void) {
     free(records);
 }
 
+static void check_darwin_coalitions(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, NULL);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, "launchd"), 1);
+    uint64_t resource, jetsam;
+    CHECK_EQ(kernel_ptable_create_coalition(&table, 1, 0x400, &resource), 0);
+    CHECK_EQ(kernel_ptable_create_coalition(&table, 1, 0x410, &jetsam), 0);
+    CHECK(resource && jetsam && resource != jetsam);
+    CHECK_EQ(kernel_ptable_name_coalition(&table, 1, jetsam, "service"), 0);
+    CHECK_EQ(kernel_ptable_name_coalition(&table, 1, resource, "service"), -LINUX_EINVAL);
+    CHECK_EQ(kernel_ptable_set_coalition_write_limit(&table, 1, jetsam, 1), -LINUX_EINVAL);
+    CHECK_EQ(kernel_ptable_set_coalition_write_limit(&table, 1, resource, 1), 0);
+    CHECK_EQ(kernel_ptable_charge_coalition_write(&table, resource, 1024), 0);
+    CHECK_EQ(kernel_ptable_charge_coalition_write(&table, resource, (1u << 20) - 1024), 1u << 20);
+    CHECK_EQ(kernel_ptable_charge_coalition_write(&table, resource, 1), 0);
+    int32_t child = fork_of(&table, 1);
+    KernelDarwinCoalitionMembership membership = {.id = {resource, jetsam}, .role = {1, 1}};
+    CHECK_EQ(kernel_ptable_join_spawn_coalitions(&table, child, &membership), 0);
+    CHECK_EQ(kernel_ptable_end_coalition(&table, child, resource, 0), -LINUX_EPERM);
+    CHECK_EQ(kernel_ptable_end_coalition(&table, 1, resource, 0), 0);
+    CHECK_EQ(kernel_ptable_end_coalition(&table, 1, resource, 1), -LINUX_EBUSY);
+    int32_t grandchild = fork_of(&table, child);
+    KernelPidRecord record;
+    CHECK_EQ(kernel_ptable_get(&table, grandchild, &record), 0);
+    CHECK_EQ(record.darwin_coalitions.id[0], resource);
+    CHECK_EQ(record.darwin_coalitions.role[0], 0);
+    CHECK_EQ(kernel_ptable_join_spawn_coalitions(&table, fork_of(&table, 1), &membership), -LINUX_ESRCH);
+    kernel_ptable_exit(&table, child, 0);
+    kernel_ptable_exit(&table, grandchild, 0);
+    CHECK_EQ(kernel_ptable_end_coalition(&table, 1, resource, 1), 0);
+    CHECK_EQ(kernel_ptable_end_coalition(&table, 1, resource, 1), -LINUX_ESRCH);
+    free(records);
+}
+
 int main(void) {
     check_allocation();
     check_exit_and_wait();
@@ -1120,5 +1154,6 @@ int main(void) {
     check_notice_pending();
     check_robust_lists();
     check_core_dumps();
+    check_darwin_coalitions();
     return check_result();
 }

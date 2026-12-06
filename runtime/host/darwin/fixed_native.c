@@ -893,6 +893,33 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
         if (!guest_copy_string(engine.memory, arch->saved_x[4], reason, sizeof(reason)))
             dprintf(engine.diagnostic_fd, "elfrun Darwin abort: %s\n", reason);
     }
+    if (engine.trace && number == 244 && result.value < 0) {
+        char path[DARWIN_PATH_MAX];
+        uint64_t descriptor[18] = {0};
+        uint16_t flags = 0;
+        if (!guest_copy_string(engine.memory, arch->saved_x[1], path, sizeof(path)) &&
+            (!arch->saved_x[2] || !guest_copy_in(engine.memory, arch->saved_x[2], descriptor, sizeof(descriptor)))) {
+            if (descriptor[0] >= sizeof(flags)) guest_copy_in(engine.memory, descriptor[1], &flags, sizeof(flags));
+            dprintf(engine.diagnostic_fd, "elfrun Darwin spawn path=%s flags=%#x sections=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+                    path, flags, (unsigned long long)descriptor[0], (unsigned long long)descriptor[2],
+                    (unsigned long long)descriptor[4], (unsigned long long)descriptor[6],
+                    (unsigned long long)descriptor[8], (unsigned long long)descriptor[10],
+                    (unsigned long long)descriptor[12], (unsigned long long)descriptor[14],
+                    (unsigned long long)descriptor[16]);
+            uint32_t header[2];
+            if (descriptor[4] >= sizeof(header) &&
+                !guest_copy_in(engine.memory, descriptor[5], header, sizeof(header)) && header[1] <= 16 &&
+                descriptor[4] == sizeof(header) + UINT64_C(24) * header[1]) {
+                for (uint32_t i = 0; i < header[1]; ++i) {
+                    uint32_t action[6];
+                    if (guest_copy_in(engine.memory, descriptor[5] + sizeof(header) + i * sizeof(action),
+                                      action, sizeof(action))) break;
+                    dprintf(engine.diagnostic_fd, "elfrun Darwin spawn port action=%u which=%u port=%u\n",
+                            action[0], action[5], action[2]);
+                }
+            }
+        }
+    }
     if (engine.trace && (number == 374 || number == 375) && arch->saved_x[2]) {
         DarwinKevent event;
         if (!guest_copy_in(engine.memory, arch->saved_x[1], &event, sizeof(event)))

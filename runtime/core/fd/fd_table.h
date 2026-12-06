@@ -395,6 +395,8 @@ int guest_fd_add_file(GuestFdTable *table, GuestFileDescription *file, unsigned 
 // The same at descriptor `fd`, closing what it held.
 int guest_fd_install_file(GuestFdTable *table, int fd, GuestFileDescription *file, unsigned flags);
 int guest_fd_close(GuestFdTable *table, int fd);
+int guest_fd_close_user(GuestFdTable *table, int fd, const uint64_t *guard);
+void guest_fd_close_on_fork(GuestFdTable *table);
 // The same for a call that holds the table only for reading (see "Locking"): 1, having done
 // nothing, when the open file is not KernelFileOps.concurrent.
 int guest_fd_close_concurrent(GuestFdTable *table, int fd);
@@ -412,6 +414,13 @@ void guest_fd_table_close_all(GuestFdTable *table);
 void guest_fd_table_restore(GuestFdTable *table, GuestFdTable *saved);
 int guest_fd_get_flags(const GuestFdTable *table, int fd);
 int guest_fd_set_flags(GuestFdTable *table, int fd, unsigned flags);
+enum {
+    GUEST_FD_GUARD_CLOSE = 1, GUEST_FD_GUARD_DUP = 2, GUEST_FD_GUARD_SOCKET = 4,
+    GUEST_FD_GUARD_FILEPORT = 8, GUEST_FD_GUARD_WRITE = 16,
+    GUEST_FD_GUARD_ALL = 31,
+};
+unsigned guest_file_guard_flags(const GuestFileDescription *file);
+int guest_fd_add_guarded(GuestFdTable *table, GuestFdResource resource, uint64_t guard, unsigned guard_flags);
 int guest_fd_dup(GuestFdTable *table, int fd, int first, unsigned flags);
 int guest_fd_dup_exact(GuestFdTable *table, int fd, int target, unsigned flags);
 

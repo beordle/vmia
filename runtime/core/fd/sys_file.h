@@ -28,6 +28,8 @@ int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, Gu
 // openat with an optional prohibition on following links in any path component.
 int64_t kernel_files_openat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
                             unsigned path_flags);
+int64_t kernel_files_openat_guarded(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
+                                    unsigned path_flags, uint64_t guard, unsigned guard_flags);
 
 // Creates an instance-shared pipe owned by the caller's filesystem credentials.
 struct Instance;
