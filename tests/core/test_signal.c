@@ -160,11 +160,24 @@ static void check_queue(void) {
     LinuxSigInfo encoded;
     kernel_siginfo_encode(&queued, &encoded);
     CHECK_EQ(encoded.queue.value, 0x1234567890);
-    kernel_siginfo_decode(&encoded, &out);
+    kernel_siginfo_decode(&encoded, &out, 0);
     CHECK_EQ(out.ssi_pid, 5);
     CHECK_EQ(out.ssi_uid, 6);
     CHECK_EQ(out.ssi_ptr, 0x1234567890);
     CHECK_EQ(out.ssi_int, 0x34567890);
+    queued = (LinuxSignalfdSiginfo){.ssi_signo = SIGUSR1_, .ssi_code = 1, .ssi_pid = 37,
+                                    .ssi_uid = 6, .ssi_status = 19, .child_event = 1};
+    kernel_siginfo_encode(&queued, &encoded);
+    CHECK_EQ(encoded.child.pid, 37);
+    CHECK_EQ(encoded.child.status, 19);
+    kernel_siginfo_decode(&encoded, &out, 1);
+    CHECK_EQ(out.ssi_pid, 37);
+    CHECK_EQ(out.ssi_status, 19);
+    CHECK_EQ(out.child_event, 1);
+    kernel_siginfo_decode(&encoded, &out, 0); // signalfd's layout for SIGUSR1 with a positive code
+    CHECK_EQ(out.ssi_band, 37);
+    CHECK_EQ(out.ssi_fd, 19);
+    CHECK_EQ(out.child_event, 0);
 }
 
 // Posters and takers at once: every real-time signal is taken once, each poster's in the order it

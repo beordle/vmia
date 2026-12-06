@@ -244,7 +244,8 @@ static void put_siginfo(SnapshotWriter *out, const LinuxSignalfdSiginfo *info) {
     snapshot_put_u32(out, (uint32_t)info->ssi_syscall);
     snapshot_put_u64(out, info->ssi_call_addr);
     snapshot_put_u32(out, info->ssi_arch);
-    static const unsigned char pad[28];
+    snapshot_put_u8(out, info->child_event);
+    static const unsigned char pad[27];
     snapshot_put_bytes(out, pad, sizeof(pad));
 }
 
@@ -271,7 +272,8 @@ static void get_siginfo(SnapshotReader *in, LinuxSignalfdSiginfo *info) {
     info->ssi_syscall = (int32_t)snapshot_get_u32(in);
     info->ssi_call_addr = snapshot_get_u64(in);
     info->ssi_arch = snapshot_get_u32(in);
-    (void)snapshot_get_view(in, 28);
+    info->child_event = snapshot_get_u8(in) == 1;
+    (void)snapshot_get_view(in, 27);
 }
 
 static void put_signal_entry(void *context, uint64_t order, const LinuxSignalfdSiginfo *info) {

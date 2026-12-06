@@ -432,13 +432,33 @@
       "process.clone3-abi": {
         "result": "PASS",
         "time": 1796528555.877476
+      },
+      "process.clone3-clear-sighand": {
+        "result": "PASS",
+        "time": 1796529228.295155
+      },
+      "process.clone-namespace-permission": {
+        "result": "PASS",
+        "time": 1796529592.41598
+      },
+      "process.clone-parent": {
+        "result": "PASS",
+        "time": 1796531135.830482
+      },
+      "process.clone-parent-job-control": {
+        "result": "PASS",
+        "time": 1796531896.394361
+      },
+      "process.clone-parent-orphan-job-control": {
+        "result": "PASS",
+        "time": 1796531896.394361
       }
     },
     "last_pass": {
-      "time": 1796528555.877476,
-      "finished_at": "2026-12-06T03:42:35+00:00",
+      "time": 1796531896.394361,
+      "finished_at": "2026-12-06T04:38:16+00:00",
       "commit": "-",
-      "checks": 1
+      "checks": 2
     }
   },
   "linux-native-aarch64": {
@@ -722,13 +742,33 @@
       "process.clone3-abi": {
         "result": "PASS",
         "time": 1796528440.107239
+      },
+      "process.clone3-clear-sighand": {
+        "result": "PASS",
+        "time": 1796529218.65937
+      },
+      "process.clone-namespace-permission": {
+        "result": "PASS",
+        "time": 1796529585.096281
+      },
+      "process.clone-parent": {
+        "result": "PASS",
+        "time": 1796531102.90395
+      },
+      "process.clone-parent-job-control": {
+        "result": "PASS",
+        "time": 1796531885.446851
+      },
+      "process.clone-parent-orphan-job-control": {
+        "result": "PASS",
+        "time": 1796531885.446851
       }
     },
     "last_pass": {
-      "time": 1796528440.107239,
-      "finished_at": "2026-12-06T03:40:40+00:00",
+      "time": 1796531885.446851,
+      "finished_at": "2026-12-06T04:38:05+00:00",
       "commit": "-",
-      "checks": 1
+      "checks": 2
     }
   },
   "linux-worker-x86_64": {
@@ -1148,13 +1188,33 @@
       "process.clone3-abi": {
         "result": "PASS",
         "time": 1796528555.877476
+      },
+      "process.clone3-clear-sighand": {
+        "result": "PASS",
+        "time": 1796529228.295155
+      },
+      "process.clone-namespace-permission": {
+        "result": "PASS",
+        "time": 1796529592.41598
+      },
+      "process.clone-parent": {
+        "result": "PASS",
+        "time": 1796531135.830482
+      },
+      "process.clone-parent-job-control": {
+        "result": "PASS",
+        "time": 1796531896.394361
+      },
+      "process.clone-parent-orphan-job-control": {
+        "result": "PASS",
+        "time": 1796531896.394361
       }
     },
     "last_pass": {
-      "time": 1796528555.877476,
-      "finished_at": "2026-12-06T03:42:35+00:00",
+      "time": 1796531896.394361,
+      "finished_at": "2026-12-06T04:38:16+00:00",
       "commit": "-",
-      "checks": 1
+      "checks": 2
     }
   },
   "linux-worker-aarch64": {
@@ -1447,11 +1507,11 @@
       },
       "process.wait-rusage": {
         "result": "PASS",
-        "time": 1796515783.601191
+        "time": 1796531282.095123
       },
       "process.children-rusage": {
         "result": "PASS",
-        "time": 1796516421.294439
+        "time": 1796531282.095123
       },
       "process.wait-clone-filter": {
         "result": "PASS",
@@ -1499,7 +1559,7 @@
       },
       "process.vfork-exec": {
         "result": "PASS",
-        "time": 1796524485.421369
+        "time": 1796531283.002508
       },
       "process.vfork-exec-autoreap": {
         "result": "PASS",
@@ -1507,18 +1567,38 @@
       },
       "process.fork-sigchld-policy": {
         "result": "PASS",
-        "time": 1796524485.421369
+        "time": 1796531283.002508
       },
       "process.clone3-abi": {
         "result": "PASS",
-        "time": 1796528553.327037
+        "time": 1796531283.002508
+      },
+      "process.clone3-clear-sighand": {
+        "result": "PASS",
+        "time": 1796529220.400679
+      },
+      "process.clone-namespace-permission": {
+        "result": "PASS",
+        "time": 1796529586.830225
+      },
+      "process.clone-parent": {
+        "result": "PASS",
+        "time": 1796531274.161174
+      },
+      "process.clone-parent-job-control": {
+        "result": "PASS",
+        "time": 1796532584.959096
+      },
+      "process.clone-parent-orphan-job-control": {
+        "result": "FAIL",
+        "time": 1796532584.959096
       }
     },
     "last_pass": {
-      "time": 1796528553.327037,
-      "finished_at": "2026-12-06T03:42:33+00:00",
+      "time": 1796531283.002508,
+      "finished_at": "2026-12-06T04:28:03+00:00",
       "commit": "-",
-      "checks": 1
+      "checks": 3
     }
   },
   "macos-rosetta": {
@@ -1614,13 +1694,33 @@
       "clock.nanosleep-absolute": {
         "result": "PASS",
         "time": 1796519080.491775
+      },
+      "process.clone3-clear-sighand": {
+        "result": "PASS",
+        "time": 1796529313.493065
+      },
+      "process.clone-namespace-permission": {
+        "result": "PASS",
+        "time": 1796529586.355922
+      },
+      "process.clone-parent": {
+        "result": "FAIL",
+        "time": 1796531207.460435
+      },
+      "process.clone-parent-job-control": {
+        "result": "FAIL",
+        "time": 1796531887.044912
+      },
+      "process.clone-parent-orphan-job-control": {
+        "result": "FAIL",
+        "time": 1796531887.044912
       }
     },
     "last_pass": {
-      "time": 1796519080.491775,
-      "finished_at": "2026-12-06T01:04:40+00:00",
+      "time": 1796529586.355922,
+      "finished_at": "2026-12-06T03:59:46+00:00",
       "commit": "-",
-      "checks": 3
+      "checks": 1
     }
   },
   "windows-crossover": {
@@ -2072,13 +2172,33 @@
       "process.clone3-abi": {
         "result": "PASS",
         "time": 1796528559.014502
+      },
+      "process.clone3-clear-sighand": {
+        "result": "PASS",
+        "time": 1796529252.521042
+      },
+      "process.clone-namespace-permission": {
+        "result": "PASS",
+        "time": 1796529612.604457
+      },
+      "process.clone-parent": {
+        "result": "PASS",
+        "time": 1796531126.470129
+      },
+      "process.clone-parent-job-control": {
+        "result": "PASS",
+        "time": 1796532608.744166
+      },
+      "process.clone-parent-orphan-job-control": {
+        "result": "PASS",
+        "time": 1796532608.744166
       }
     },
     "last_pass": {
-      "time": 1796528559.014502,
-      "finished_at": "2026-12-06T03:42:39+00:00",
+      "time": 1796532608.744166,
+      "finished_at": "2026-12-06T04:50:08+00:00",
       "commit": "-",
-      "checks": 1
+      "checks": 2
     }
   },
   "windows-x64": {

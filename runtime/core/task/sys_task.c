@@ -2,6 +2,7 @@
 #include "core/task/seccomp.h"
 #include "core/errno_map.h"
 #include "core/mm/mm.h"
+#include "core/task/sys_cred.h"
 #include "core/task/sys_signal.h"
 
 #include <stddef.h>
@@ -20,16 +21,21 @@ enum {
     THREAD_REQUIRED = KERNEL_CLONE_VM | KERNEL_CLONE_FS | KERNEL_CLONE_FILES | KERNEL_CLONE_SIGHAND |
                       KERNEL_CLONE_THREAD,
     THREAD_ALLOWED = THREAD_REQUIRED | KERNEL_CLONE_SYSVSEM | KERNEL_CLONE_DETACHED | TID_FLAGS,
+    UNIMPLEMENTED_NAMESPACES = KERNEL_CLONE_NEWNS | KERNEL_CLONE_NEWCGROUP | KERNEL_CLONE_NEWUTS |
+                               KERNEL_CLONE_NEWIPC | KERNEL_CLONE_NEWNET,
+    ADMIN_NAMESPACES = UNIMPLEMENTED_NAMESPACES | KERNEL_CLONE_NEWPID,
     // A process gets copies; CLONE_VM only with CLONE_VFORK.
     PROCESS_ALLOWED = KERNEL_CSIGNAL | KERNEL_CLONE_VM | KERNEL_CLONE_VFORK | KERNEL_CLONE_SYSVSEM | KERNEL_CLONE_FS |
-                      KERNEL_CLONE_FILES | KERNEL_CLONE_SIGHAND |
-                      KERNEL_CLONE_DETACHED | KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWPID | TID_FLAGS,
+                      KERNEL_CLONE_FILES | KERNEL_CLONE_SIGHAND | KERNEL_CLONE_PARENT |
+                      KERNEL_CLONE_DETACHED | KERNEL_CLONE_NEWUSER | ADMIN_NAMESPACES | TID_FLAGS,
 };
 
 static int clone_kind(uint64_t flags) {
     // Linux's own rules (kernel/fork.c, copy_process).
+    if ((flags & KERNEL_CSIGNAL) > 64) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_THREAD) && !(flags & KERNEL_CLONE_SIGHAND)) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_SIGHAND) && !(flags & KERNEL_CLONE_VM)) return -LINUX_EINVAL;
+    if ((flags & KERNEL_CLONE_FS) && (flags & (KERNEL_CLONE_NEWNS | KERNEL_CLONE_NEWUSER))) return -LINUX_EINVAL;
     // What this kernel does not carry out fails as what a Linux kernel built without it fails:
     // EINVAL, as copy_namespaces answers a namespace the configuration lacks. clone itself exists,
     // so ENOSYS would be wrong.
@@ -44,6 +50,19 @@ static int clone_kind(uint64_t flags) {
     if ((flags & KERNEL_CLONE_NEWUSER) && (flags & (KERNEL_CLONE_VM | KERNEL_CLONE_VFORK))) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_NEWPID) && (flags & KERNEL_CLONE_VM)) return -LINUX_EINVAL;
     return KERNEL_TASK_PROCESS;
+}
+
+int kernel_clone_check_namespaces(const KernelTask *task, uint64_t flags) {
+    // Linux checks against the child's user namespace. When CLONE_NEWUSER is
+    // requested, creation of that namespace installs the child's credentials
+    // before the process table checks permission to create the PID namespace.
+    if ((flags & ADMIN_NAMESPACES) && !(flags & KERNEL_CLONE_NEWUSER) &&
+        !kernel_cred_effective_cap(kernel_task_cred(task), KERNEL_CAP_SYS_ADMIN))
+        return -LINUX_EPERM;
+    if (flags & UNIMPLEMENTED_NAMESPACES) return -LINUX_EINVAL;
+    if ((flags & (KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWPID)) && !kernel_cred_table(task->process))
+        return -LINUX_EINVAL;
+    return 0;
 }
 
 int kernel_clone_decode(GuestMachine machine, const uint64_t raw[6], KernelCloneArgs *out) {
@@ -83,7 +102,10 @@ int kernel_clone3_decode(const GuestMemory *memory, uint64_t address, uint64_t s
     size_t known = size < sizeof(args) ? (size_t)size : sizeof(args);
     if (guest_copy_in(memory, address, &args, known)) return -LINUX_EFAULT;
     if (args.flags & (KERNEL_CSIGNAL | KERNEL_CLONE_DETACHED)) return -LINUX_EINVAL;
-    if (args.exit_signal > 64 || ((args.flags & KERNEL_CLONE_THREAD) && args.exit_signal)) return -LINUX_EINVAL;
+    const uint64_t conflicting = KERNEL_CLONE_SIGHAND | KERNEL_CLONE_CLEAR_SIGHAND;
+    if ((args.flags & conflicting) == conflicting) return -LINUX_EINVAL;
+    if (args.exit_signal > 64 ||
+        ((args.flags & (KERNEL_CLONE_PARENT | KERNEL_CLONE_THREAD)) && args.exit_signal)) return -LINUX_EINVAL;
     if (args.set_tid || args.set_tid_size) return -LINUX_EINVAL;
     if (!!args.stack != !!args.stack_size || args.stack > MM_ARENA_END ||
         args.stack_size > MM_ARENA_END - args.stack)
@@ -95,7 +117,7 @@ int kernel_clone3_decode(const GuestMemory *memory, uint64_t address, uint64_t s
         .child_tid = args.child_tid,
         .tls = args.tls,
     };
-    return clone_kind(out->flags);
+    return clone_kind(out->flags & ~KERNEL_CLONE_CLEAR_SIGHAND);
 }
 
 KernelCloneArgs kernel_clone_fork(int vfork) {

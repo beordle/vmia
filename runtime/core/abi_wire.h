@@ -141,7 +141,8 @@ typedef struct {
     int32_t  ssi_syscall;
     uint64_t ssi_call_addr;
     uint32_t ssi_arch;
-    uint8_t  pad[28];
+    uint8_t  child_event; // internal: child payload for an exit signal other than SIGCHLD
+    uint8_t  pad[27];
 } LinuxSignalfdSiginfo;
 _Static_assert(sizeof(LinuxSignalfdSiginfo) == 128, "Linux signalfd_siginfo size");
 

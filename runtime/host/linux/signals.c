@@ -50,6 +50,7 @@ enum {
     // thread runs takes it (linux_signals_catch). Without the tag, GUEST_SIGINFO_THREAD is for the
     // thread as the host process's own.
     GUEST_SIGINFO_TAG_VFORK = 0x4b56,
+    GUEST_SIGINFO_TAG_CHILD = 0x80, // siginfo's union describes a child even for a custom exit signal
     GUEST_SIGINFO_TAG_SHIFT = 16,
     GUEST_SIGINFO_CODE = 0xfff,
     GUEST_SIGINFO_BIAS = 0x800,
@@ -104,11 +105,13 @@ static LinuxSignalfdSiginfo guest_record(const siginfo_t *info, SignalFor *to) {
     memcpy(&raw, info, sizeof(raw));
     LinuxSignalfdSiginfo record;
     uint32_t word = (uint32_t)raw.error, tag = word >> GUEST_SIGINFO_TAG_SHIFT;
+    int child_event = (tag & GUEST_SIGINFO_TAG_CHILD) != 0;
+    tag &= ~GUEST_SIGINFO_TAG_CHILD;
     if (raw.code == SI_QUEUE && (tag == GUEST_SIGINFO_TAG || tag == GUEST_SIGINFO_TAG_VFORK)) {
         // A worker's (linux_signals_queue): the guest's siginfo as its sender gave it.
         raw.code = (int32_t)(word & GUEST_SIGINFO_CODE) - GUEST_SIGINFO_BIAS;
         raw.error = 0;
-        kernel_siginfo_decode(&raw, &record);
+        kernel_siginfo_decode(&raw, &record, child_event);
         uint32_t job = (word & GUEST_SIGINFO_JOB) >> GUEST_SIGINFO_JOB_SHIFT;
         if (job && job < sizeof(job_signals) / sizeof(job_signals[0])) record.ssi_signo = (uint32_t)job_signals[job];
         int thread = (word & GUEST_SIGINFO_THREAD) != 0;
@@ -119,7 +122,7 @@ static LinuxSignalfdSiginfo guest_record(const siginfo_t *info, SignalFor *to) {
     // sender's pid, a host pid, which is the guest's (0 for a process outside the instance). One
     // the host sent this very host process as kill does is what a thread caused (SIGPIPE, SIGXFSZ),
     // for the process it runs.
-    kernel_siginfo_decode(&raw, &record);
+    kernel_siginfo_decode(&raw, &record, 0);
     if (names_sender(info->si_code))
         record.ssi_pid = (uint32_t)kernel_ptable_pid_of_host(host->processes, info->si_pid);
     *to = info->si_code == SI_TKILL ? FOR_THREAD
@@ -297,6 +300,7 @@ long linux_signals_queue(HostSignalTarget kind, pid_t target, pid_t group, const
     int vfork = kind == HOST_SIGNAL_VFORK || kind == HOST_SIGNAL_VFORK_THREAD;
     int thread = kind == HOST_SIGNAL_THREAD || kind == HOST_SIGNAL_VFORK_THREAD;
     uint32_t tag = vfork ? GUEST_SIGINFO_TAG_VFORK : GUEST_SIGINFO_TAG;
+    if (info->child_event) tag |= GUEST_SIGINFO_TAG_CHILD;
     queued.error = (int32_t)(tag << GUEST_SIGINFO_TAG_SHIFT | ((uint32_t)(info->ssi_code + GUEST_SIGINFO_BIAS) & GUEST_SIGINFO_CODE) |
                              (thread ? GUEST_SIGINFO_THREAD : 0));
     int signal = (int)info->ssi_signo;

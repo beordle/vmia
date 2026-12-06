@@ -31,14 +31,8 @@ fail  fcntl_test:FcntlTest.GetAllFlags  -- baseline 2026-12-04: Expected equalit
 fail  fcntl_test:FcntlTest.GetOpathFlag  -- baseline 2026-12-04: Expected equality of these values: rflags Which is: N expected Which is: N
 fail  fcntl_test:FcntlTest.SetFlags  -- baseline 2026-12-04: Expected equality of these values: rflags Which is: N expected Which is: N
 fail  fifo_test:FifoTest.OpenBlockedAndInterrupted  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) timer_create
-fail  fork_test:CloneTest.Clone3AsClone  -- baseline 2026-12-04: Value of: child_pid = clone3(&ca, sizeof(ca)) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N) fork.cc:N: Failure Value of: waitpid(child_pid, &status, N)
-fail  fork_test:CloneTest.Clone3ClearSighand  -- baseline 2026-12-04: Value of: child_pid = clone3(&ca, sizeof(ca)) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N) fork.cc:N: Failure Value of: waitpid(child_pid, &status, N)
-fail  fork_test:CloneTest.Clone3ClearSighandIncompatible  -- baseline 2026-12-04: Value of: clone3(&ca, sizeof(ca)) Expected: -N (failure), with errno PosixError(errno=EINVAL N) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  fork_test:CloneTest.Clone3NewNamespaceWithoutCapSysAdmin  -- baseline 2026-12-04: Expected equality of these values: err Which is: N N flag = N
 fail  fork_test:CloneTest.Clone3NewUserAndNewNamespaceWithoutCapSysAdmin  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=EINVAL N) clone(CLONE_NEWUSER)
-fail  fork_test:CloneTest.CloneParent  -- baseline 2026-12-04: Expected equality of these values: (((status) & ADDR) >> N) Which is: N N fork.cc:N: Failure
 fail  fork_test:CloneTest.CloneParentInitProcessFails  -- baseline 2026-12-04: Value of: pid Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  fork_test:CloneTest.CloneParentOrThreadWithExitSignalFails  -- baseline 2026-12-04: Value of: clone3(&ca, sizeof(ca)) Expected: -N (failure), with errno PosixError(errno=EINVAL N) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N) fork.cc:N: Failure Value of: clone3(&ca, sizeof(ca))
 fail  fork_test:CloneTest.NewUserNamespacePermitsAllOtherNamespaces  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=EINVAL N) clone(CLONE_NEWUSER)
 fail  fork_test:ForkTest.Affinity  -- baseline 2026-12-04: Value of: sched_getaffinity( N, sizeof(cpu_set_t), &parent_mask) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N) fork.cc:N: Failure Value of: sched_setaffinity( N, sizeof(cpu_set_t), &parent_mask)
 fail  fork_test:ForkTest.Alarm  -- baseline 2026-12-04: Value of: Wait(child) Expected: is equal to N Actual: N (of type int)

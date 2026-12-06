@@ -779,7 +779,7 @@ static int64_t spawn_worker(WindowsSnapshot *snapshot, int32_t pid) {
 // child on its thread: its descriptors, file state and dispositions) but for its thread: `regs`,
 // its TLS and its tid words. Returns its Windows process id, its host identity, or a negative errno.
 static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *regs, uint64_t fs_base,
-                           uint64_t clear_tid, uint64_t set_tid) {
+                           const KernelCloneArgs *request) {
     if (regs->xsave_size > FORK_XSAVE_BYTES) return -LINUX_ENOSYS;
     KernelFiles *kernel_files = kernel_files_of(task);
     WindowsSnapshot *snapshot = windows_snapshot_new();
@@ -802,9 +802,12 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
         process.mapped[index].size = elf->size;
     }
     kernel_signal_copy_actions(task->process, process.actions);
+    if (request->flags & KERNEL_CLONE_CLEAR_SIGHAND) kernel_signal_clear_actions(process.actions);
 
     static ForkThread thread;
-    thread = (ForkThread){.regs = *regs, .fs_base = fs_base, .clear_tid = clear_tid, .set_tid = set_tid,
+    thread = (ForkThread){.regs = *regs, .fs_base = fs_base,
+                          .clear_tid = request->flags & KERNEL_CLONE_CHILD_CLEARTID ? request->child_tid : 0,
+                          .set_tid = request->flags & KERNEL_CLONE_CHILD_SETTID ? request->child_tid : 0,
                           .signal_mask = task->signal_mask, .altstack = task->altstack};
     if (regs->xsave) memcpy(thread.xsave, regs->xsave, regs->xsave_size);
     thread.regs.xsave = NULL;
@@ -959,9 +962,7 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
     worker.process.abi->syscall_return(&child, 0);
     if (request.stack) worker.process.abi->set_stack_pointer(&child, request.stack);
     return spawn_child(task, (int32_t)args[5], &child,
-                       request.flags & KERNEL_CLONE_SETTLS ? request.tls : active->fs_base,
-                       request.flags & KERNEL_CLONE_CHILD_CLEARTID ? request.child_tid : 0,
-                       request.flags & KERNEL_CLONE_CHILD_SETTID ? request.child_tid : 0);
+                       request.flags & KERNEL_CLONE_SETTLS ? request.tls : active->fs_base, &request);
 }
 
 // Instance.open_handle (FUSE passthrough, a host file received in SCM_RIGHTS): a handle is a host
