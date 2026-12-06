@@ -87,6 +87,11 @@ L_x86_vector_live:
     popfq                                // restore guest RFLAGS while still on host dispatch_sp!
 .globl X86_SYM(x86_64_shadow_restore_guest_flags)
 X86_SYM(x86_64_shadow_restore_guest_flags):
+    // 32-bit code (CS 0x23) goes its own way: its stack is the low 4 GiB only, and r8 to r15 are
+    // the translation's (arch/x86_64/compat.h). Tested without touching RFLAGS.
+    movzx ecx, word ptr [rbx + X86_CODE_SEGMENT]
+    lea ecx, [rcx - 0x23]
+    jrcxz L_x86_restore_compat
     mov rax, [rbx + X86_SAVED_RAX]
     mov rcx, [rbx + X86_SAVED_RCX]
     mov rdx, [rbx + X86_SAVED_RDX]
@@ -116,6 +121,18 @@ X86_SYM(x86_64_shadow_restore_guest_flags):
     mov rbx, [rbx + X86_SAVED_RBX]
     .byte 0x48, 0x8d, 0xa4, 0x24, 0xa0, 0x00, 0x00, 0x00 // lea rsp, [rsp + 160]
     .byte 0xff, 0xa4, 0x24, 0x60, 0xff, 0xff, 0xff       // jmp qword ptr [rsp - 160]
+    // 32-bit code: the guest's eight registers, and the target through r11, below no stack.
+L_x86_restore_compat:
+    mov rax, [rbx + X86_SAVED_RAX]
+    mov rcx, [rbx + X86_SAVED_RCX]
+    mov rdx, [rbx + X86_SAVED_RDX]
+    mov rbp, [rbx + X86_SAVED_RBP]
+    mov rsi, [rbx + X86_SAVED_RSI]
+    mov rdi, [rbx + X86_SAVED_RDI]
+    mov rsp, [rbx + X86_SAVED_RSP]
+    mov r11, [rbx + X86_SCRATCH3]
+    mov rbx, [rbx + X86_SAVED_RBX]
+    jmp r11
 .globl X86_SYM(x86_64_shadow_restore_end)
 X86_SYM(x86_64_shadow_restore_end):
 

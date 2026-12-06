@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -36,7 +37,9 @@ CASE(int3) CASE(int_3) CASE(int_4) CASE(int_0x81) CASE(int1) CASE(int_0x80) CASE
 CASE(far_jmp) CASE(far_call) CASE(far_jmp_data) CASE(far_jmp_compat) CASE(retf) CASE(iretq) CASE(iretq_bad)
 CASE(mov_gs) CASE(gs_store) CASE(mov_fs) CASE(rdfsbase) CASE(wrgsbase) CASE(rdpkru) CASE(wrpkru_bad)
 extern long case_wrpkru(long value);
-CASE(fault_gs) CASE(fault_call) CASE(fault_jmp)
+unsigned long escape_saved[7]; // far_jmp_compat's registers while 32-bit code runs
+unsigned long escape_low_stack; // the top of its stack, below 4 GiB
+CASE(fault_gs) CASE(fault_call) CASE(fault_jmp) CASE(ud2) CASE(read_fault)
 long fault_rsp; // RSP at the faulting instruction of a fault_* case
 
 __asm__(
@@ -61,9 +64,20 @@ __asm__(
     // To a data segment: #GP.
     "case_far_jmp_data:\n lea 1b(%rip), %rax\n sub $16, %rsp\n mov %eax, (%rsp)\n movw $0x2b, 4(%rsp)\n"
     " at_far_jmp_data: ljmpl *(%rsp)\n"
-    // To the 32-bit code segment (compatibility mode, which the engines do not run).
-    "case_far_jmp_compat:\n lea 1b(%rip), %rax\n sub $16, %rsp\n mov %eax, (%rsp)\n movw $0x23, 4(%rsp)\n"
+    // To the 32-bit code segment: 32-bit code (compatibility mode), on a stack below 4 GiB
+    // (escape_low_stack), which comes back with a far jump to 0x33. Only the low halves of the
+    // registers survive 32-bit code: RSP and the callee-saved ones wait in escape_saved.
+    "case_far_jmp_compat:\n mov %rbx, escape_saved(%rip)\n mov %rbp, escape_saved+8(%rip)\n"
+    " mov %r12, escape_saved+16(%rip)\n mov %r13, escape_saved+24(%rip)\n mov %r14, escape_saved+32(%rip)\n"
+    " mov %r15, escape_saved+40(%rip)\n mov %rsp, escape_saved+48(%rip)\n mov escape_low_stack(%rip), %rsp\n"
+    " lea 5f(%rip), %rax\n sub $16, %rsp\n mov %eax, (%rsp)\n movw $0x23, 4(%rsp)\n"
     " at_far_jmp_compat: ljmpl *(%rsp)\n"
+    ".code32\n"
+    "5: mov $5, %eax\n inc %eax\n ljmp $0x33, $6f\n"
+    ".code64\n"
+    "6: mov escape_saved+48(%rip), %rsp\n mov escape_saved(%rip), %rbx\n mov escape_saved+8(%rip), %rbp\n"
+    " mov escape_saved+16(%rip), %r12\n mov escape_saved+24(%rip), %r13\n mov escape_saved+32(%rip), %r14\n"
+    " mov escape_saved+40(%rip), %r15\n ret\n"
     "case_retf:\n lea 3f(%rip), %rax\n push $0x33\n push %rax\n at_retf: lretq\n"
     "3: mov $3, %eax\n ret\n"
     "case_iretq:\n mov %rsp, %rax\n push $0x2b\n push %rax\n pushfq\n push $0x33\n lea 4f(%rip), %rax\n push %rax\n"
@@ -101,7 +115,9 @@ __asm__(
     ".endm\n"
     "case_fault_gs:\n fault_regs\n at_fault_gs: mov %rcx, %gs:0x28\n ret\n"
     "case_fault_call:\n fault_regs\n at_fault_call: call *8(%rax)\n ret\n"
-    "case_fault_jmp:\n fault_regs\n at_fault_jmp: jmp *16(%rax, %rcx, 2)\n");
+    "case_fault_jmp:\n fault_regs\n at_fault_jmp: jmp *16(%rax, %rcx, 2)\n"
+    "case_ud2:\n at_ud2: ud2\n ret\n"
+    "case_read_fault:\n mov $0x20, %eax\n at_read_fault: mov (%rax), %rax\n ret\n");
 
 static sigjmp_buf jump;
 static struct {
@@ -200,8 +216,7 @@ static void test_far(const char *name) {
     if (!strcmp(name, "far_call")) expect_result(name, case_far_call, 2);
     if (!strcmp(name, "far_jmp_data"))
         expect_signal(name, case_far_jmp_data, SIGSEGV, SI_KERNEL_CODE, at_far_jmp_data, 0);
-    if (!strcmp(name, "far_jmp_compat") && !host)
-        expect_signal(name, case_far_jmp_compat, SIGSEGV, SI_KERNEL_CODE, at_far_jmp_compat, 0);
+    if (!strcmp(name, "far_jmp_compat")) expect_result(name, case_far_jmp_compat, 6);
     if (!strcmp(name, "retf")) expect_result(name, case_retf, 3);
     if (!strcmp(name, "iretq")) expect_result(name, case_iretq, 4);
     if (!strcmp(name, "iretq_bad")) expect_signal(name, case_iretq_bad, SIGSEGV, SI_KERNEL_CODE, at_iretq_bad, 0);
@@ -371,10 +386,32 @@ static void test_fault_registers(const char *name, long (*fn)(void), const void 
     }
 }
 
+// The processor's exception in the signal's sigcontext (trapno, err), as Linux gives it: Wine tells
+// page faults from other faults, and writes from reads, by them.
+static void expect_trap(const char *name, long (*fn)(void), int signal, long trapno, long error) {
+    long result;
+    if (!run(fn, &result) || caught.signal != signal) {
+        fail(name, "no signal %d", signal);
+        return;
+    }
+    if (caught.gregs[REG_TRAPNO] != trapno || (error >= 0 && caught.gregs[REG_ERR] != error))
+        fail(name, "trapno %ld err %#lx, expected trapno %ld err %#lx", (long)caught.gregs[REG_TRAPNO],
+             (long)caught.gregs[REG_ERR], trapno, error);
+}
+
+static void test_trap_context(const char *name) {
+    expect_trap(name, case_read_fault, SIGSEGV, 14, 4);  // #PF: user, read, not present
+    expect_trap(name, case_fault_gs, SIGSEGV, 14, 6);    // #PF: user, write (a rewritten gs: store)
+    expect_trap(name, case_fault_call, SIGSEGV, 14, 4);  // #PF: the target of call [mem]
+    expect_trap(name, case_ud2, SIGILL, 6, -1);          // #UD
+    expect_trap(name, case_int3, SIGTRAP, 3, -1);        // #BP
+    expect_trap(name, case_sysret, SIGSEGV, 13, 0);      // #GP
+}
+
 static const char *const names[] = {
     "int3", "int_3", "int_4", "int_0x81", "int1", "int_0x80", "sysenter", "sysret", "far_jmp", "far_call",
     "far_jmp_data", "far_jmp_compat", "retf", "iretq", "iretq_bad", "mov_gs", "gs_store", "mov_fs", "rdfsbase",
-    "wrgsbase", "rdpkru", "wrpkru_bad", "xrstor", "fork_code", "arch_gs", "fault_gs", "fault_call", "fault_jmp",
+    "wrgsbase", "rdpkru", "wrpkru_bad", "xrstor", "fork_code", "arch_gs", "fault_gs", "fault_call", "fault_jmp", "trap_context",
 };
 
 static void test(const char *name) {
@@ -387,11 +424,15 @@ static void test(const char *name) {
     if (!strcmp(name, "arch_gs")) test_arch_gs(name);
     if (!strcmp(name, "fault_gs")) test_fault_registers(name, case_fault_gs, at_fault_gs, 0x28);
     if (!strcmp(name, "fault_call")) test_fault_registers(name, case_fault_call, at_fault_call, 0x48);
+    if (!strcmp(name, "trap_context")) test_trap_context(name);
     if (!strcmp(name, "fault_jmp")) test_fault_registers(name, case_fault_jmp, at_fault_jmp, 0x40 + 16 + 2 * 0x5101);
 }
 
 int main(int argc, char **argv) {
     host = getenv("ESCAPE_HOST") != NULL;
+    void *low = mmap(NULL, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    if (low == MAP_FAILED) return 1;
+    escape_low_stack = (unsigned long)low + 65536 - 64;
     static char alternate[65536];
     stack_t stack = {.ss_sp = alternate, .ss_size = sizeof(alternate)};
     sigaltstack(&stack, NULL);

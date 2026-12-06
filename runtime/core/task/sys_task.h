@@ -54,8 +54,10 @@ typedef enum {
 // this kernel does not carry out (a thread with its own files, a process sharing memory without
 // CLONE_VFORK, namespaces), as a Linux kernel configured without it refuses it.
 int kernel_clone_decode(GuestMachine machine, const uint64_t raw[6], KernelCloneArgs *out);
-// Reads clone3's length-versioned guest structure and normalizes it to the same request.
-int kernel_clone3_decode(const GuestMemory *memory, uint64_t address, uint64_t size, KernelCloneArgs *out);
+// Reads clone3's length-versioned guest structure and normalizes it to the same request. A stack
+// must lie below `task_size` (GuestAbi.task_size), as Linux's access_ok checks it.
+int kernel_clone3_decode(const GuestMemory *memory, uint64_t task_size, uint64_t address, uint64_t size,
+                         KernelCloneArgs *out);
 // Check namespace permissions and availability before allocating a child or calling its host.
 int kernel_clone_check_namespaces(const KernelTask *task, uint64_t flags);
 // Creates a task from a validated request while the caller holds the clone locks.

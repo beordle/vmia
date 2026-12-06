@@ -35,6 +35,11 @@ int linux_broker_hold(Instance *instance, int64_t handle, int64_t *id);
 int linux_broker_fetch(Instance *instance, int64_t id, int release, int64_t *out);
 int linux_broker_release(Instance *instance, int64_t id);
 int linux_broker_pin_socket(Instance *instance, KernelObjectId description, uintptr_t socket);
+// Instance.export_socket and .fetch_socket: an internet socket in SCM_RIGHTS (core/net/socket.c,
+// guest_socket_right_export). The sender gives the broker its descriptor for the socket's open
+// description, and a receiver that holds the description takes a copy of it.
+int linux_broker_export_socket(Instance *instance, KernelObjectId description, uintptr_t socket);
+int linux_broker_fetch_socket(Instance *instance, KernelObjectId description, uintptr_t *socket);
 void linux_broker_reap_sockets(Instance *instance);
 
 #endif

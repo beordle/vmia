@@ -88,7 +88,8 @@ _Static_assert(offsetof(LinuxClone3Args, set_tid) == 64, "clone3 version 0 size"
 _Static_assert(offsetof(LinuxClone3Args, cgroup) == 80, "clone3 version 1 size");
 _Static_assert(sizeof(LinuxClone3Args) == 88, "clone3 version 2 size");
 
-int kernel_clone3_decode(const GuestMemory *memory, uint64_t address, uint64_t size, KernelCloneArgs *out) {
+int kernel_clone3_decode(const GuestMemory *memory, uint64_t task_size, uint64_t address, uint64_t size,
+                         KernelCloneArgs *out) {
     if (size > memory->page_size) return -LINUX_E2BIG;
     if (size < offsetof(LinuxClone3Args, set_tid)) return -LINUX_EINVAL;
     if (size > UINT64_MAX - address) return -LINUX_EFAULT;
@@ -110,8 +111,7 @@ int kernel_clone3_decode(const GuestMemory *memory, uint64_t address, uint64_t s
     if (args.exit_signal > 64 ||
         ((args.flags & (KERNEL_CLONE_PARENT | KERNEL_CLONE_THREAD)) && args.exit_signal)) return -LINUX_EINVAL;
     if (args.set_tid || args.set_tid_size) return -LINUX_EINVAL;
-    if (!!args.stack != !!args.stack_size || args.stack > MM_ARENA_END ||
-        args.stack_size > MM_ARENA_END - args.stack)
+    if (!!args.stack != !!args.stack_size || args.stack > task_size || args.stack_size > task_size - args.stack)
         return -LINUX_EINVAL;
     *out = (KernelCloneArgs){
         .flags = args.flags | args.exit_signal,
