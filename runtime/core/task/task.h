@@ -117,6 +117,10 @@ typedef struct KernelTask {
     KernelProcess *process;
     // The guest's tid (gettid), from the process table: the pid for a process's first thread.
     int32_t tid;
+    // The thread's name, as Linux's task->comm (TASK_COMM_LEN, NUL-terminated): a new thread's is
+    // its creator's, execve makes it the program's file name, prctl(PR_SET_NAME) sets it. Changed
+    // only through kernel_task_set_comm, by the thread itself; read by it alone.
+    char comm[16];
     // During a system call, its GuestSyscall.regs: the guest's registers, or NULL.
     struct GuestContext *regs;
     // The caller's active descriptor table and filesystem view during syscall dispatch.

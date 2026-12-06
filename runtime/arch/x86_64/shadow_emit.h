@@ -134,6 +134,9 @@ typedef struct X86ThreadState {
     // .error).
     int fault_has_trap;
     uint32_t fault_trapno, fault_error;
+    // The block identity the thread's next translation makes one instruction of, transient
+    // (X86TranslateRequest.single_instruction); 0 for none.
+    uint64_t single_rip;
 } X86ThreadState;
 
 _Static_assert(offsetof(X86ThreadState, fs_base) == X86_FS_BASE, "X86_FS_BASE");
@@ -218,6 +221,9 @@ typedef struct {
     // it runs any of them. When they differ it leaves for x86_64_shadow_handle_trap, with an
     // X86_TRAP_STALE at guest_rip and every guest register intact.
     int check_source;
+    // One instruction only, then an exit to the next: the block of an instruction restarted after it
+    // wrote the code that follows it in its own block (x86_shadow_write_fault).
+    int single_instruction;
 } X86TranslateRequest;
 
 // A block that checks its source (above): the most guest bytes it covers, and how it reads them.
