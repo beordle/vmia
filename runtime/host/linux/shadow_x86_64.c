@@ -155,8 +155,10 @@ static void close_memfd(const CodeBank *bank) {
 
 // Code banks are reserved without access and without commit charge (MAP_NORESERVE).
 static void *allocate_code(uintptr_t address, size_t size) {
-    // Code banks never go inside the guest's address range: the guest could map over them.
-    if (address && address + size > engine.space->low && address < engine.space->high) return NULL;
+    // Code banks never go in the part of the guest's window that is the guest's alone: the guest
+    // could map over them. Above it, the guest maps only where the worker has nothing
+    // (MmSpace.shared_low).
+    if (address && address + size > engine.space->low && address < engine.space->shared_low) return NULL;
     if (size > (size_t)BANK_PAGES * PAGE_BYTES) return NULL;
     void *code = mmap((void *)address, size, PROT_NONE,
                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (address ? MAP_FIXED_NOREPLACE : 0), -1, 0);

@@ -2,10 +2,13 @@
 #define ELF_RUNTIME_LINUX_MEMORY_H
 
 // Guest memory on a Linux host. Guest addresses are host addresses: every guest mapping is a
-// host mapping at the same address, inside the guest window [low, high) below every host
-// mapping (host/linux/engine.h). The window covers core/mm/mm.h's arena, where everything the guest does
-// not place itself goes, and reaches below it for fixed-address programs and MAP_FIXED. The memory system calls are core/mm/mm.h's on this window; this file
-// gives them the host's mmap, munmap, mprotect, madvise and mremap.
+// host mapping at the same address, inside the guest window [low, high). Below shared_low the
+// window is the guest's alone, every host mapping lies above it (host/linux/engine.h); it covers
+// core/mm/mm.h's arena, where everything the guest does not place itself goes, and reaches below
+// it for fixed-address programs and MAP_FIXED. From shared_low up to high, the end of Linux's user
+// address space, the guest maps what it names an address for where the worker has no memory of
+// its own (MmSpace.shared_low). The memory system calls are core/mm/mm.h's on this window; this
+// file gives them the host's mmap, munmap, mprotect, madvise and mremap.
 //
 // Callers of the functions that change it hold `lock`, the process's KernelLocks.mm, for writing
 // (the dispatcher takes it for the calls that change the address space, core/event/kernel_lock.h),
@@ -19,14 +22,15 @@
 
 typedef struct {
     GuestMemory memory;
-    uint64_t low, high;
+    uint64_t low, high, shared_low;
     uint64_t brk_start, brk;
     KernelRwLock *lock;
 } LinuxAddressSpace;
 
 // An empty space with the guest's pages of `page_size` bytes (GuestAbi.page_size) and the window
-// [low, high), both page aligned, with `lock` (the process's KernelLocks.mm) guarding it.
-void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low, uint64_t high,
+// [low, high), the guest's alone below shared_low, all page aligned, with `lock` (the process's
+// KernelLocks.mm) guarding it.
+void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low, uint64_t high, uint64_t shared_low,
                        KernelRwLock *lock);
 
 // For readers that do not hold the process lock. Writers (the functions below) must not be
