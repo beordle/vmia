@@ -296,6 +296,8 @@ COMPAT_MUTABLE_CODE = Case(FIXTURES / 'rosetta_compat_mutable_code_x86_64.S')
 LIVE_THREAD_TIMES = Case(FIXTURES / 'proc_thread_times.c', freestanding=False,
                          stdout=b'live thread CPU time advanced in /proc\n')
 PERF_SYSCALLS = Case(FIXTURES / 'perf_syscalls.c', freestanding=False)
+PERF_EVENTS = Case(FIXTURES / 'perf_events.c', freestanding=False, timeout=120,
+                   stdout=b'perf events: counters, tracepoints, filters, rings, wake-ups and inheritance OK\n')
 HOST_LOCK_CONTENTION = Case(FIXTURES / 'posix_lock_host_peer.c', freestanding=False,
                            stdout=b'native and guest POSIX and OFD locks contended on one inode\n')
 SERIAL = {
@@ -342,6 +344,7 @@ def build_fixtures(directory, architecture, zig):
     cases[LIVE_THREAD_TIMES.source] = LIVE_THREAD_TIMES
     if architecture == 'x86_64':
         cases[PERF_SYSCALLS.source] = PERF_SYSCALLS
+        cases[PERF_EVENTS.source] = PERF_EVENTS
         cases[COMPAT_ATOMICS.source] = COMPAT_ATOMICS
         cases[COMPAT_MUTABLE_CODE.source] = COMPAT_MUTABLE_CODE
     cases[HOST_LOCK_CONTENTION.source] = HOST_LOCK_CONTENTION
@@ -510,6 +513,9 @@ def check_perf_trace(args, binary):
         command = ['perf', *options, str(binary)]
         environment = clean_environment()
         result = run(command, environment=environment, timeout=90, start_new_session=True)
+    elif args.platform == 'linux-worker-x86_64':
+        command = [args.worker, args.perf, *options, str(binary)]
+        result = run(command, environment=clean_environment(), timeout=90, start_new_session=True)
     else:
         with tempfile.TemporaryDirectory(prefix='vmia-perf-') as temporary:
             tools = Path(temporary) / 'tools'
@@ -548,11 +554,17 @@ def run_probes(args):
         cases[PERF_TRACE] = PERF_SYSCALLS
     if args.platform == 'linux-native-x86_64' and PERF_TRACE in (args.case or ()) and shutil.which('perf'):
         cases[PERF_TRACE] = PERF_SYSCALLS
+    if args.perf:
+        if args.platform != 'linux-worker-x86_64' or not args.perf.is_file():
+            raise ValueError('--perf names a Linux x86-64 perf executable for linux-worker-x86_64')
+        cases[PERF_TRACE] = PERF_SYSCALLS
     if args.platform in (*NATIVE, 'macos-rosetta'):
         cases[PROC_THREAD_TIMES] = LIVE_THREAD_TIMES
         cases['clock.sleep'] = CLOCK_SLEEP
     if args.platform in (*NATIVE, 'linux-worker-x86_64'):
         cases[HOST_LOCK_PEER] = HOST_LOCK_CONTENTION
+    if args.platform in ('linux-worker-x86_64', 'macos-rosetta'):
+        cases['process.perf-events'] = PERF_EVENTS
     if args.platform in (*NATIVE, 'linux-worker-x86_64', 'macos-arm64', 'macos-rosetta'):
         cases[DIRECTORY_COOKIES] = DIRECTORY
         cases[PIPE_SIGNAL] = PIPE_INTERRUPTION
@@ -732,6 +744,8 @@ def main():
     probe.add_argument('--perf-rootfs', type=lambda p: Path(p).resolve(), help='clean Alpine x86-64 rootfs')
     probe.add_argument('--perf-tools', type=lambda p: Path(p).resolve(),
                        help='directory containing Alpine usr/bin/perf and its usr/lib dependencies')
+    probe.add_argument('--perf', type=lambda p: Path(p).resolve(),
+                       help='Linux x86-64 perf executable that the Linux worker runs as a guest')
     probe.add_argument('--crossover-wine', type=lambda p: Path(p).resolve())
     probe.add_argument('--crossover-bottle')
     probe.add_argument('--crossover-serial-prefix', type=lambda p: Path(p).resolve(),
