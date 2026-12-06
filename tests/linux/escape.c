@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -36,6 +37,8 @@ CASE(int3) CASE(int_3) CASE(int_4) CASE(int_0x81) CASE(int1) CASE(int_0x80) CASE
 CASE(far_jmp) CASE(far_call) CASE(far_jmp_data) CASE(far_jmp_compat) CASE(retf) CASE(iretq) CASE(iretq_bad)
 CASE(mov_gs) CASE(gs_store) CASE(mov_fs) CASE(rdfsbase) CASE(wrgsbase) CASE(rdpkru) CASE(wrpkru_bad)
 extern long case_wrpkru(long value);
+unsigned long escape_saved[7]; // far_jmp_compat's registers while 32-bit code runs
+unsigned long escape_low_stack; // the top of its stack, below 4 GiB
 CASE(fault_gs) CASE(fault_call) CASE(fault_jmp)
 long fault_rsp; // RSP at the faulting instruction of a fault_* case
 
@@ -61,9 +64,20 @@ __asm__(
     // To a data segment: #GP.
     "case_far_jmp_data:\n lea 1b(%rip), %rax\n sub $16, %rsp\n mov %eax, (%rsp)\n movw $0x2b, 4(%rsp)\n"
     " at_far_jmp_data: ljmpl *(%rsp)\n"
-    // To the 32-bit code segment (compatibility mode, which the engines do not run).
-    "case_far_jmp_compat:\n lea 1b(%rip), %rax\n sub $16, %rsp\n mov %eax, (%rsp)\n movw $0x23, 4(%rsp)\n"
+    // To the 32-bit code segment: 32-bit code (compatibility mode), on a stack below 4 GiB
+    // (escape_low_stack), which comes back with a far jump to 0x33. Only the low halves of the
+    // registers survive 32-bit code: RSP and the callee-saved ones wait in escape_saved.
+    "case_far_jmp_compat:\n mov %rbx, escape_saved(%rip)\n mov %rbp, escape_saved+8(%rip)\n"
+    " mov %r12, escape_saved+16(%rip)\n mov %r13, escape_saved+24(%rip)\n mov %r14, escape_saved+32(%rip)\n"
+    " mov %r15, escape_saved+40(%rip)\n mov %rsp, escape_saved+48(%rip)\n mov escape_low_stack(%rip), %rsp\n"
+    " lea 5f(%rip), %rax\n sub $16, %rsp\n mov %eax, (%rsp)\n movw $0x23, 4(%rsp)\n"
     " at_far_jmp_compat: ljmpl *(%rsp)\n"
+    ".code32\n"
+    "5: mov $5, %eax\n inc %eax\n ljmp $0x33, $6f\n"
+    ".code64\n"
+    "6: mov escape_saved+48(%rip), %rsp\n mov escape_saved(%rip), %rbx\n mov escape_saved+8(%rip), %rbp\n"
+    " mov escape_saved+16(%rip), %r12\n mov escape_saved+24(%rip), %r13\n mov escape_saved+32(%rip), %r14\n"
+    " mov escape_saved+40(%rip), %r15\n ret\n"
     "case_retf:\n lea 3f(%rip), %rax\n push $0x33\n push %rax\n at_retf: lretq\n"
     "3: mov $3, %eax\n ret\n"
     "case_iretq:\n mov %rsp, %rax\n push $0x2b\n push %rax\n pushfq\n push $0x33\n lea 4f(%rip), %rax\n push %rax\n"
@@ -200,8 +214,7 @@ static void test_far(const char *name) {
     if (!strcmp(name, "far_call")) expect_result(name, case_far_call, 2);
     if (!strcmp(name, "far_jmp_data"))
         expect_signal(name, case_far_jmp_data, SIGSEGV, SI_KERNEL_CODE, at_far_jmp_data, 0);
-    if (!strcmp(name, "far_jmp_compat") && !host)
-        expect_signal(name, case_far_jmp_compat, SIGSEGV, SI_KERNEL_CODE, at_far_jmp_compat, 0);
+    if (!strcmp(name, "far_jmp_compat")) expect_result(name, case_far_jmp_compat, 6);
     if (!strcmp(name, "retf")) expect_result(name, case_retf, 3);
     if (!strcmp(name, "iretq")) expect_result(name, case_iretq, 4);
     if (!strcmp(name, "iretq_bad")) expect_signal(name, case_iretq_bad, SIGSEGV, SI_KERNEL_CODE, at_iretq_bad, 0);
@@ -392,6 +405,9 @@ static void test(const char *name) {
 
 int main(int argc, char **argv) {
     host = getenv("ESCAPE_HOST") != NULL;
+    void *low = mmap(NULL, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    if (low == MAP_FAILED) return 1;
+    escape_low_stack = (unsigned long)low + 65536 - 64;
     static char alternate[65536];
     stack_t stack = {.ss_sp = alternate, .ss_size = sizeof(alternate)};
     sigaltstack(&stack, NULL);

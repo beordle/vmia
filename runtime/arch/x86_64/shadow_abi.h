@@ -97,6 +97,8 @@ extern uint32_t x86_darwin_state_offset;
 // Whether to save vector state with XSAVEOPT instead of XSAVE.
 #define X86_USE_XSAVEOPT 3428
 #define X86_GS_BASE 3432
+// The guest's code segment (X86ThreadState.segment_selectors[1]): 0x23 while it runs 32-bit code.
+#define X86_CODE_SEGMENT 3442
 
 #define X86_TABLE_EMPTY_KEY 1
 

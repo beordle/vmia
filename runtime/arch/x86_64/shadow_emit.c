@@ -1,4 +1,5 @@
 #include "shadow_emit.h"
+#include "compat.h"
 #include "decode.h"
 #include "insn_policy.h"
 
@@ -1345,6 +1346,265 @@ static int drop_segment_overrides(const unsigned char *raw, X86Decoded *d, unsig
     return x86_decode(bytes, n, d);
 }
 
+// ---- 32-bit code (compat.h) --------------------------------------------------------------------
+//
+// A block of 32-bit code is translated to 64-bit code: plain instructions as x86_compat_lower gives
+// them, and here what has no single 64-bit counterpart: the stack, whose slots are 4 bytes, and
+// branches, whose targets are 32-bit and lead to the blocks of 32-bit code (x86_compat_id). The
+// guest's registers are rax to rdi with their upper halves zero, RSP its ESP; r8 to r15 belong to
+// the translation (the engine keeps the guest's aside, X86ThreadState.compat_high): r8 to r11 hold
+// what indirect branches stage (stage_store), r8 to r14 what PUSHA, POPA and the like load first,
+// r12 the target of a RET or of an indirect CALL or JMP. Each sequence writes guest memory before
+// it moves ESP, so that a fault at its first instruction is precise as it is; a later access of
+// guest memory that may fault records where guest ESP is (emit_fixup).
+
+// Emit: <op> r32, [esp + disp8] (op 0x89 stores, 0x8b loads), with a 32-bit address.
+static void emit_esp32(X86Emit *e, uint8_t opcode, unsigned reg, int8_t disp) {
+    eb(e, 0x67u);
+    if (reg >= 8) eb(e, 0x44u);
+    eb(e, opcode);
+    eb(e, (uint8_t)(0x44u | (reg & 7u) << 3));
+    eb(e, 0x24u);
+    eb(e, (uint8_t)disp);
+}
+
+// Emit: mov dword [esp + disp8], imm32.
+static void emit_esp32_imm(X86Emit *e, int8_t disp, uint32_t value) {
+    eb(e, 0x67u); eb(e, 0xc7u); eb(e, 0x44u); eb(e, 0x24u); eb(e, (uint8_t)disp);
+    eu32(e, value);
+}
+
+// Emit: lea esp, [esp + by]: ESP moves, wrapping at 4 GiB, and RSP is its zero extension.
+static void emit_move_esp(X86Emit *e, int32_t by) {
+    if (!by) return;
+    eb(e, 0x67u); eb(e, 0x8du); eb(e, 0xa4u); eb(e, 0x24u);
+    eu32(e, (uint32_t)by);
+}
+
+// Emit: mov dst32, src32 (registers 0 to 15).
+static void emit_mov32(X86Emit *e, unsigned dst, unsigned src) {
+    if (dst >= 8 || src >= 8) eb(e, (uint8_t)(0x40u | ((src >> 3) << 2) | (dst >> 3)));
+    eb(e, 0x89u);
+    eb(e, (uint8_t)(0xc0u | (src & 7u) << 3 | (dst & 7u)));
+}
+
+// The exit of a branch of 32-bit code to `eip`.
+static uint64_t compat_target(uint64_t eip) { return x86_compat_id(eip); }
+
+// Emits `opcode` (8B loads, 89 stores) between register `reg` (0 to 15) and the memory operand of
+// the 32-bit instruction d, lowered to 64-bit code with its fs: or gs: prefix (emit_plain rewrites
+// those). Returns 0, or -1 when the instruction has no operand to lower.
+static int emit_operand32(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint8_t opcode, unsigned reg,
+                          uint64_t guest_next) {
+    unsigned char fake[16], lowered[16], bytes[16];
+    size_t n = 0;
+    if (d->has_fs) fake[n++] = 0x64u;
+    if (d->has_gs) fake[n++] = 0x65u;
+    fake[n++] = opcode;
+    fake[n++] = (uint8_t)((d->modrm & 0xc7u) | (reg & 7u) << 3);
+    if (d->has_sib) fake[n++] = d->sib;
+    memcpy(fake + n, raw + d->disp_pos, d->disp_size);
+    n += d->disp_size;
+    X86Decoded fd, ld;
+    if (x86_decode_compat(fake, n, &fd) || x86_compat_lower(fake, &fd, lowered, &ld)) return -1;
+    // REX.R for r8 to r15, right before the opcode.
+    size_t m = 0;
+    memcpy(bytes, lowered, ld.opcode_pos);
+    m = ld.opcode_pos;
+    if (reg >= 8) bytes[m++] = 0x44u;
+    memcpy(bytes + m, lowered + ld.opcode_pos, ld.len - ld.opcode_pos);
+    m += ld.len - ld.opcode_pos;
+    X86Decoded bd;
+    if (x86_decode(bytes, m, &bd) || bd.len != m) return -1;
+    emit_plain(e, bytes, &bd, guest_next);
+    return 0;
+}
+
+// rax = the identity of the 32-bit target in r12 (x86_compat_id), guest rax in its staging slot.
+static void emit_compat_target_r12(X86Emit *e) {
+    stage_store(e, 0, STAGE_RAX);
+    emit_movabs(e, 0, X86_COMPAT_KEY_BIT);
+    eb(e, 0x4au); eb(e, 0x8du); eb(e, 0x04u); eb(e, 0x20u); // lea rax, [rax + r12]
+}
+
+// Emits the 32-bit instruction d of kind `kind` (not plain, nor a system instruction), at `eip`,
+// whose successor is at `next`. Returns 1 when it ends the block, 0 when the block goes on.
+static int emit_compat(X86Emit *e, const unsigned char *raw, const X86Decoded *d, X86CompatKind kind, uint64_t eip,
+                       uint64_t next, DirectExit *exits, size_t *exit_count, uint64_t *return_rip) {
+    switch (kind) {
+    case X86_COMPAT_PUSH_REG:
+        emit_esp32(e, 0x89u, d->opcode & 7u, -4); // PUSH ESP pushes its value before the push
+        emit_move_esp(e, -4);
+        return 0;
+    case X86_COMPAT_PUSH_IMM: {
+        uint32_t value;
+        if (d->opcode == 0x6au) value = (uint32_t)(int32_t)(int8_t)raw[d->imm_pos];
+        else memcpy(&value, raw + d->imm_pos, 4);
+        emit_esp32_imm(e, -4, value);
+        emit_move_esp(e, -4);
+        return 0;
+    }
+    case X86_COMPAT_PUSH_MEM:
+        if (emit_operand32(e, raw, d, 0x8bu, 8, next)) e->overflow = 1; // r8d = [mem], with the ESP before
+        emit_fixup(e, 0);
+        emit_esp32(e, 0x89u, 8, -4);
+        emit_move_esp(e, -4);
+        return 0;
+    case X86_COMPAT_POP_REG: {
+        unsigned reg = d->opcode & 7u;
+        emit_esp32(e, 0x8bu, reg, 0);
+        if (reg != 4) emit_move_esp(e, 4); // POP ESP: ESP is the value popped
+        return 0;
+    }
+    case X86_COMPAT_POP_MEM:
+        // The destination's address counts with ESP after the pop, as the CPU's.
+        emit_esp32(e, 0x8bu, 8, 0);
+        emit_move_esp(e, 4);
+        e->fixup_rsp_bias = -4;
+        emit_fixup(e, 0);
+        if (emit_operand32(e, raw, d, 0x89u, 8, next)) e->overflow = 1;
+        e->fixup_rsp_bias = 0;
+        return 0;
+    case X86_COMPAT_PUSHA:
+        for (unsigned i = 0; i < 8; ++i) {
+            if (i) emit_fixup(e, 0);
+            emit_esp32(e, 0x89u, i, (int8_t)(-4 * (int)(i + 1))); // EAX ECX EDX EBX ESP EBP ESI EDI
+        }
+        emit_move_esp(e, -32);
+        return 0;
+    case X86_COMPAT_POPA: {
+        // EDI, ESI, EBP from [esp], [esp + 4], [esp + 8], ESP's slot skipped, then EBX, EDX, ECX,
+        // EAX: all into r8 to r14 first, so that a fault leaves every register as it was.
+        static const uint8_t regs[7] = {7, 6, 5, 3, 2, 1, 0};
+        static const int8_t at[7] = {0, 4, 8, 16, 20, 24, 28};
+        for (unsigned i = 0; i < 7; ++i) {
+            if (i) emit_fixup(e, 0);
+            emit_esp32(e, 0x8bu, 8 + i, at[i]);
+        }
+        for (unsigned i = 0; i < 7; ++i) emit_mov32(e, regs[i], 8 + i);
+        emit_move_esp(e, 32);
+        return 0;
+    }
+    case X86_COMPAT_PUSHF:
+        eb(e, 0x9cu);              // pushfq: 8 bytes below ESP, of which the low 4 are EFLAGS
+        eb(e, 0x41u); eb(e, 0x58u); // pop r8
+        emit_fixup(e, 0);
+        emit_esp32(e, 0x89u, 8, -4);
+        emit_move_esp(e, -4);
+        return 0;
+    case X86_COMPAT_POPF:
+        emit_esp32(e, 0x8bu, 8, 0);
+        emit_move_esp(e, 4);
+        e->fixup_rsp_bias = -4;
+        emit_fixup(e, 0);
+        e->fixup_rsp_bias = 0;
+        eb(e, 0x41u); eb(e, 0x50u); // push r8
+        eb(e, 0x9du);              // popfq
+        return 0;
+    case X86_COMPAT_ENTER: {
+        uint16_t size;
+        memcpy(&size, raw + d->imm_pos, 2);
+        unsigned level = raw[d->imm_pos + 2] & 31u;
+        if (level > 1) {
+            emit_trap_exit(e, eip, x86_trap_info_system((unsigned)d->len, X86_SYSTEM_COMPAT));
+            return 1;
+        }
+        emit_esp32(e, 0x89u, 5, -4); // push ebp
+        emit_move_esp(e, -4);
+        if (level == 1) {
+            emit_mov32(e, 8, 4);             // the frame
+            emit_fixup(e, 4);
+            emit_esp32(e, 0x89u, 8, -4);     // push it
+            emit_move_esp(e, -4);
+            emit_mov32(e, 5, 8);
+        } else {
+            emit_mov32(e, 5, 4);             // mov ebp, esp
+        }
+        emit_move_esp(e, -(int32_t)size);
+        return 0;
+    }
+    case X86_COMPAT_LEAVE:
+        eb(e, 0x67u); eb(e, 0x44u); eb(e, 0x8bu); eb(e, 0x45u); eb(e, 0x00u); // mov r8d, [ebp]
+        eb(e, 0x67u); eb(e, 0x8du); eb(e, 0x65u); eb(e, 0x04u);               // lea esp, [ebp + 4]
+        emit_mov32(e, 5, 8);
+        return 0;
+    case X86_COMPAT_JMP_REL: {
+        int32_t rel = d->opcode == 0xebu ? (int8_t)raw[d->imm_pos] : 0;
+        if (d->opcode == 0xe9u) memcpy(&rel, raw + d->imm_pos, 4);
+        exits[(*exit_count)++] = emit_exit_jmp(e, compat_target(next + (uint64_t)(int64_t)rel));
+        return 1;
+    }
+    case X86_COMPAT_CALL_REL: {
+        int32_t rel;
+        memcpy(&rel, raw + d->imm_pos, 4);
+        emit_esp32_imm(e, -4, (uint32_t)next);
+        emit_move_esp(e, -4);
+        *return_rip = compat_target(next);
+        exits[(*exit_count)++] = emit_exit_jmp(e, compat_target(next + (uint64_t)(int64_t)rel));
+        return 1;
+    }
+    case X86_COMPAT_JCC: {
+        uint8_t cc = d->opcode & 0x0fu;
+        int32_t rel = d->map == 0 ? (int8_t)raw[d->imm_pos] : 0;
+        if (d->map == 1) memcpy(&rel, raw + d->imm_pos, 4);
+        uint64_t taken = compat_target(next + (uint64_t)(int64_t)rel);
+        if (*exit_count + 3 <= X86_MAX_BLOCK_EXITS) { // a superblock, as for 64-bit code
+            exits[(*exit_count)++] = emit_exit_jcc(e, cc, taken);
+            return 0;
+        }
+        eb(e, (uint8_t)(0x70u | (cc ^ 1u)));
+        size_t skip = e->len;
+        eb(e, 0);
+        exits[(*exit_count)++] = emit_exit_jmp(e, taken);
+        patch_rel8(e, skip);
+        exits[(*exit_count)++] = emit_exit_jmp(e, compat_target(next));
+        return 1;
+    }
+    case X86_COMPAT_LOOP: {
+        int64_t rel = (int8_t)raw[d->imm_pos];
+        eb(e, 0x67u); // ECX, as the instruction counts in 32-bit code
+        eb(e, d->opcode);
+        size_t skip = e->len;
+        eb(e, 0);
+        exits[(*exit_count)++] = emit_exit_jmp(e, compat_target(next));
+        patch_rel8(e, skip);
+        exits[(*exit_count)++] = emit_exit_jmp(e, compat_target(next + (uint64_t)rel));
+        return 1;
+    }
+    case X86_COMPAT_RET: {
+        uint16_t release = 0;
+        if (d->opcode == 0xc2u) memcpy(&release, raw + d->imm_pos, 2);
+        e->lookup_offset = e->len;
+        emit_esp32(e, 0x8bu, 12, 0); // mov r12d, [esp]
+        emit_move_esp(e, 4 + (int32_t)release);
+        emit_compat_target_r12(e);
+        emit_indirect_jump(e, 0, X86_SITE_RET);
+        return 1;
+    }
+    case X86_COMPAT_CALL_RM:
+    case X86_COMPAT_JMP_RM: {
+        e->lookup_offset = e->len;
+        if ((d->modrm >> 6) == 3) emit_mov32(e, 12, d->modrm & 7u);
+        else if (emit_operand32(e, raw, d, 0x8bu, 12, next)) e->overflow = 1;
+        if (kind == X86_COMPAT_CALL_RM) {
+            emit_fixup(e, 0);
+            emit_esp32_imm(e, -4, (uint32_t)next);
+            emit_move_esp(e, -4);
+            *return_rip = compat_target(next);
+        }
+        emit_compat_target_r12(e);
+        emit_indirect_jump(e, 0, kind == X86_COMPAT_CALL_RM ? X86_SITE_CALL : X86_SITE_JMP);
+        return 1;
+    }
+    case X86_COMPAT_EMULATED:
+        emit_trap_exit(e, eip, x86_trap_info_system((unsigned)d->len, X86_SYSTEM_COMPAT));
+        return 1;
+    default: // X86_COMPAT_INVALID: SIGILL at the instruction (the boundary is here)
+        eb(e, 0x0fu); eb(e, 0x0bu);
+        return 1;
+    }
+}
+
 int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *out) {
     _Static_assert(X86_MIN_CODE_BYTES > X86_BLOCK_TAIL_BYTES + X86_CHECK_TAIL_BYTES + 4096,
                    "room for a block's instructions and its tail");
@@ -1370,7 +1630,10 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .overflow = 0,
         .inline_site = {.narrow = req->guest_rip < X86_INLINE_NARROW_LIMIT},
         .fixups = req->fixups,
+        .compat = x86_rip_compat(req->guest_rip),
     };
+    // Where the guest's bytes are: the block's RIP, or its EIP.
+    uint64_t guest_start = x86_rip_address(req->guest_rip);
 
     // The block's header (shadow_abi.h): its key, then the address of its entry.
     _Static_assert(X86_BLOCK_HEADER_BYTES == 16, "block header");
@@ -1403,7 +1666,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
 
     while (pos < max_bytes && insn_count < X86_MAX_BLOCK_INSNS && e.len < cap - tail) {
         X86Decoded d;
-        if (x86_decode(req->bytes + pos, max_bytes - pos, &d)) {
+        if ((e.compat ? x86_decode_compat : x86_decode)(req->bytes + pos, max_bytes - pos, &d)) {
             // Unrecognized or truncated at buffer edge: stop block here (if we emitted anything), else emit ud2.
             if (insn_count == 0) {
                 // SIGILL at the guest instruction, as the CPU would raise it.
@@ -1419,10 +1682,33 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             req->boundaries[boundary_count++] = (X86InsnBoundary){(uint16_t)pos, (uint16_t)e.len};
         const unsigned char *raw = req->bytes + pos;
         e.guest_offset = (uint16_t)pos;
-        uint64_t g_rip = req->guest_rip + pos;
-        uint64_t g_next = g_rip + d.len;
+        uint64_t g_rip = guest_start + pos;
+        uint64_t g_next = e.compat ? (uint32_t)(g_rip + d.len) : g_rip + d.len;
         pos += d.len;
         ++insn_count;
+        // 32-bit code: what is not plain here (compat.h), the rest lowered to its 64-bit form, which
+        // goes on below as 64-bit code does.
+        unsigned char lowered[16];
+        if (e.compat) {
+            X86SystemOp system = x86_insn_system(&d);
+            if (system != X86_SYSTEM_NONE) {
+                emit_trap_exit(&e, g_rip, x86_trap_info_system((unsigned)d.len, system));
+                terminated = 1;
+                break;
+            }
+            X86CompatKind kind = x86_compat_kind(&d);
+            X86Decoded lowered_d;
+            if (kind == X86_COMPAT_PLAIN && x86_compat_lower(raw, &d, lowered, &lowered_d)) kind = X86_COMPAT_INVALID;
+            if (kind != X86_COMPAT_PLAIN) {
+                if (emit_compat(&e, raw, &d, kind, g_rip, g_next, exits, &exit_count, &return_rip)) {
+                    terminated = 1;
+                    break;
+                }
+                continue;
+            }
+            raw = lowered;
+            d = lowered_d;
+        }
         // From here on, d.len is the length of the instruction as translated, which may be shorter
         // than the guest's (g_next is where the guest's ends).
         unsigned char normalized[16];
@@ -1630,7 +1916,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
 
     if (req->boundaries) req->boundaries[boundary_count++] = (X86InsnBoundary){(uint16_t)pos, (uint16_t)e.len};
     if (!terminated) {
-        exits[exit_count++] = emit_exit_jmp(&e, req->guest_rip + pos);
+        exits[exit_count++] = emit_exit_jmp(&e, e.compat ? compat_target(guest_start + pos) : req->guest_rip + pos);
     }
 
     size_t stub_offset = e.len;

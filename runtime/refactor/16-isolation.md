@@ -54,12 +54,12 @@ and `engine/shadow/x86_64_system.c` carries out the system instructions as Linux
 | `SYSCALL` | the block's system call exit: our kernel (core/) |
 | `INT3` (`CC`), `INT 3` | `SIGTRAP`, `si_code` `SI_KERNEL`, RIP after it |
 | `INT 4` | `SIGSEGV` `SI_KERNEL`, RIP after it (the overflow gate is DPL 3) |
-| `INT 0x80` | `-ENOSYS` in RAX, as a kernel without `CONFIG_IA32_EMULATION` |
+| `INT 0x80` | `set_thread_area` (243), which Wine's WoW64 calls from 64-bit code for its 32-bit FS; any other call `-ENOSYS` in RAX, as a kernel without `CONFIG_IA32_EMULATION` |
 | any other `INT n` | #GP: `SIGSEGV` `SI_KERNEL`, `si_addr` 0, at the instruction |
 | `INT1` (`F1`) | `SIGTRAP` `TRAP_BRKPT`, RIP after it |
 | `SYSENTER`, `SYSEXIT`, `SYSRET` | #GP (see section 5) |
-| far `CALL`/`JMP` (`FF /3`, `FF /5`) | to Linux's 64-bit user code segment (`0x33`, any RPL) only: a branch, the call pushing CS and the return address in the operand's width; any other selector #GP |
-| `RETF`, `IRETQ` | to CS `0x33` only (and, for `IRETQ`, SS `0x2b`), with the flags `IRET` may set; otherwise #GP |
+| far `CALL`/`JMP` (`FF /3`, `FF /5`; in 32-bit code also `9A`, `EA` ptr16:32) | to Linux's user code segments (`0x33`, and `0x23`, 32-bit code; any RPL) only: a branch, the call pushing CS and the return address in the operand's width; any other selector #GP |
+| `RETF`, `IRETQ` | to CS `0x33` or `0x23` only (and, for 64-bit code's `IRETQ`, SS `0x2b`; 32-bit code's `IRETD` pops EIP, CS and EFLAGS), with the flags `IRET` may set; otherwise #GP |
 | `MOV Sreg` and `POP` to FS or GS, `LFS`, `LGS` | a null selector, or one of Linux's user selectors (`0x23`, `0x2b`, `0x33`, `0x7b`), loads base 0 (FS: the guest's FS base becomes 0; GS: the guest's GS base is always 0); anything else #GP |
 | segment override prefixes | FS rewritten to the guest's FS base (05-engine.md); every other one dropped: in 64-bit mode their base is 0, and the host's GS base is the engine's thread block |
 | `RDFSBASE`, `WRFSBASE`, `RDGSBASE`, `WRGSBASE` | `SIGILL`: this kernel does not enable FSGSBASE for user space (`AT_HWCAP2` without `HWCAP2_FSGSBASE`) |
@@ -151,8 +151,9 @@ server, AMD since Zen 3; Windows has no user API for them):
   Linux are the same as for any process.
 - Deviations from Linux that are deliberate or not done: `SYSENTER` is #GP (Linux on Intel enters
   its 32-bit entry and, without IA32 emulation, kills with `SIGSEGV` too, but on AMD it is #UD);
-  a far branch to the 32-bit code segment `0x23` is #GP (Linux runs compatibility mode, which the
-  engines cannot translate); the virtual PKRU is not enforced on guest memory accesses (pkeys are
+  32-bit code (a far branch to `0x23`) is translated to 64-bit code (05-engine.md, "32 位代码"),
+  where segment limits and descriptor bases other than FS's and GS's do not count (the null
+  selector in DS works as `0x2b` does), and 16-bit addressing is SIGILL; the virtual PKRU is not enforced on guest memory accesses (pkeys are
   not otherwise implemented); the guest's own `XSAVE`, `XSAVEOPT`, `XSAVEC` store the host's PKRU;
   the emulated `XRSTOR` does not load MPX and AMX state (the thread state does not keep them), and
   an area that passes its checks but holds a value the CPU still refuses (an MXCSR bit the mask
