@@ -1,6 +1,8 @@
 #include "core/task/signalfd.h"
 #include "core/errno_map.h"
 #include "core/fd/fd_events.h"
+#include "core/fd/shared_status.h"
+#include "core/instance/instance.h"
 #include "core/snapshot/snapshot.h"
 #include "core/types.h"
 #include "core/event/waiter.h"
@@ -15,10 +17,12 @@
 
 enum { SIGKILL_ = 9, SIGSTOP_ = 19 };
 
+// The file's description is its mask and its status flags (core/fd/shared_status.h: the identity is
+// the mask), which SCM_RIGHTS and exec share; what it reads is the signals of the process that has
+// this file, as Linux's reads the reader's.
 typedef struct KernelSignalfd {
     KernelProcess *process;
-    uint64_t mask;
-    int nonblock;
+    KernelSharedStatus status;
     KernelWaiterQueue wq;
 #ifndef _WIN32
     int notify_pipe[2]; // readable while signals in the mask are pending
@@ -36,12 +40,14 @@ static void lock_list(KernelProcess *process) {
 
 static void unlock_list(KernelProcess *process) { atomic_store(&process->signalfds_lock, 0); }
 
+static uint64_t mask_of(const KernelSignalfd *signalfd) { return kernel_shared_status_identity(&signalfd->status); }
+
 // What the signalfd can take now: the process's pending signals, and the calling thread's.
 static uint64_t pending(const KernelSignalfd *signalfd) {
     uint64_t signals = kernel_signal_queue_pending(&signalfd->process->shared_pending);
     if (kernel_current && kernel_current->process == signalfd->process)
         signals |= kernel_signal_queue_pending(&kernel_current->pending);
-    return signals & signalfd->mask;
+    return signals & mask_of(signalfd);
 }
 
 // Brings the notification pipe in line with what is pending, and wakes the waiters.
@@ -75,9 +81,10 @@ static int64_t signalfd_read(void *object, void *buffer, size_t size, unsigned o
     if (size < sizeof(LinuxSignalfdSiginfo)) return -LINUX_EINVAL;
     KernelTask *reader = kernel_current && kernel_current->process == signalfd->process ? kernel_current : NULL;
     size_t count = 0, most = size / sizeof(LinuxSignalfdSiginfo);
+    uint64_t mask = mask_of(signalfd);
     LinuxSignalfdSiginfo info;
-    while (count < most && ((reader && kernel_signal_queue_take(&reader->pending, signalfd->mask, &info)) ||
-                            kernel_signal_queue_take(&signalfd->process->shared_pending, signalfd->mask, &info))) {
+    while (count < most && ((reader && kernel_signal_queue_take(&reader->pending, mask, &info)) ||
+                            kernel_signal_queue_take(&signalfd->process->shared_pending, mask, &info))) {
         // signalfd projects the siginfo union by signal number and code, even
         // when a custom child exit signal carries a child payload.
         if (info.child_event) {
@@ -105,12 +112,26 @@ static KernelWaiterQueue *signalfd_wait_queue(void *object, int for_write) {
 }
 
 static int signalfd_get_flags(void *object) {
-    return KOPEN_RDWR | (((KernelSignalfd *)object)->nonblock ? KOPEN_NONBLOCK : 0);
+    return (int)kernel_shared_status_flags(&((KernelSignalfd *)object)->status);
 }
 
 static int signalfd_set_flags(void *object, unsigned open_flags) {
-    ((KernelSignalfd *)object)->nonblock = (open_flags & KOPEN_NONBLOCK) != 0;
+    kernel_shared_status_set_flags(&((KernelSignalfd *)object)->status, KOPEN_NONBLOCK, open_flags);
     return 0;
+}
+
+static int signalfd_share(void *object, int create, KernelObjectId *id) {
+    KernelSignalfd *signalfd = object;
+    return kernel_shared_status_share(&signalfd->status, signalfd->process->instance, create, id);
+}
+
+static void signalfd_description_created(void *object, GuestFileDescription *file) {
+    kernel_shared_status_created(&((KernelSignalfd *)object)->status, file);
+}
+
+static int signalfd_fork_prepare(void *object, int32_t child, int undo) {
+    KernelSignalfd *signalfd = object;
+    return kernel_shared_status_fork_prepare(&signalfd->status, signalfd->process->instance, child, undo);
 }
 
 static int signalfd_stat(void *object, KernelStat *out) {
@@ -123,6 +144,7 @@ static int signalfd_stat(void *object, KernelStat *out) {
 }
 
 static void signalfd_free(KernelSignalfd *signalfd) {
+    kernel_shared_status_close(&signalfd->status);
     kernel_wq_destroy(&signalfd->wq);
 #ifndef _WIN32
     if (signalfd->notify_pipe[0] >= 0) close(signalfd->notify_pipe[0]);
@@ -152,8 +174,8 @@ static int signalfd_describe(void *obj, char *out, size_t cap) {
 // Snapshot: the mask and whether reads block. The signals it would read are the process's and the
 // threads' pending ones, which the snapshot records with them.
 static void put_settings(const KernelSignalfd *signalfd, SnapshotWriter *out) {
-    snapshot_put_u64(out, signalfd->mask);
-    snapshot_put_u8(out, (uint8_t)signalfd->nonblock);
+    snapshot_put_u64(out, mask_of(signalfd));
+    snapshot_put_u8(out, (kernel_shared_status_flags(&signalfd->status) & KOPEN_NONBLOCK) != 0);
 }
 
 static int signalfd_snapshot(void *object, SnapshotWriter *out) {
@@ -173,6 +195,10 @@ static const KernelFileOps signalfd_ops = {
     .set_flags = signalfd_set_flags,
     .stat = signalfd_stat,
     .describe = signalfd_describe,
+    .description_created = signalfd_description_created,
+    .fork_prepare = signalfd_fork_prepare,
+    .share = signalfd_share,
+    .remade_by = KERNEL_REMADE_BY_SIGNALFD,
 };
 
 int kernel_signalfd_is_resource(GuestFdResource resource) {
@@ -189,8 +215,7 @@ static KernelSignalfd *signalfd_new(KernelProcess *process, uint64_t mask, unsig
     KernelSignalfd *signalfd = calloc(1, sizeof(*signalfd));
     if (!signalfd) return NULL;
     signalfd->process = process;
-    signalfd->mask = mask;
-    signalfd->nonblock = (flags & KOPEN_NONBLOCK) != 0;
+    kernel_shared_status_init(&signalfd->status, KOPEN_RDWR | (flags & KOPEN_NONBLOCK), mask);
     kernel_wq_init(&signalfd->wq);
 #ifndef _WIN32
     signalfd->notify_pipe[0] = signalfd->notify_pipe[1] = -1;
@@ -224,7 +249,7 @@ int64_t kernel_signalfd(GuestFdTable *files, KernelProcess *process, int old_fd,
         if (!kernel_signalfd_is_resource(*existing)) return -LINUX_EINVAL;
         KernelSignalfd *signalfd = existing->metadata;
         lock_list(process);
-        signalfd->mask = mask;
+        kernel_shared_status_set_identity(&signalfd->status, mask);
         sync_locked(signalfd);
         unlock_list(process);
         return old_fd; // signalfd4 on an existing one changes only its mask
@@ -255,6 +280,20 @@ int kernel_signalfd_handoff_get(KernelProcess *process, SnapshotReader *in, Gues
     if (in->error) return in->error;
     KernelSignalfd *signalfd = signalfd_new(process, mask, flags);
     if (!signalfd) return -LINUX_ENOMEM;
+    *out = (GuestFdResource){.metadata = signalfd, .ops = &signalfd_ops, .close = signalfd_close,
+                             .kind = GUEST_FILE_KERNEL};
+    enlist(signalfd);
+    return 0;
+}
+
+int kernel_signalfd_adopt(KernelProcess *process, KernelObjectId id, GuestFdResource *out) {
+    KernelSignalfd *signalfd = signalfd_new(process, 0, 0);
+    if (!signalfd) return -LINUX_ENOMEM;
+    int error = kernel_shared_status_adopt(&signalfd->status, process->instance, id);
+    if (error) {
+        signalfd_free(signalfd);
+        return error;
+    }
     *out = (GuestFdResource){.metadata = signalfd, .ops = &signalfd_ops, .close = signalfd_close,
                              .kind = GUEST_FILE_KERNEL};
     enlist(signalfd);

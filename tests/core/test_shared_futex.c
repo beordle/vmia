@@ -171,7 +171,7 @@ static void check_inflight_descriptions(void) {
     process_open(&receiver, 2, view_b, (KernelObjectId){0});
     KernelObjectId id, next;
     KernelDescriptionStatus *status;
-    CHECK_EQ(kernel_description_status_create(&sender.objects, 0, &id, &status), 0);
+    CHECK_EQ(kernel_description_status_create(&sender.objects, 0, 0, &id, &status), 0);
     CHECK_EQ(kernel_object_inflight_take(&sender.objects, id), 0);
     CHECK_EQ(kernel_object_inflight_take(&sender.objects, id), 0);
     kernel_objects_process_gone(&sender.objects, PARENT);
@@ -191,7 +191,7 @@ static void check_inflight_descriptions(void) {
     CHECK(!kernel_object_live(&sender.objects, id));
 
     // Dequeue then die before installing the FD. The reaper owns the pending receipt.
-    CHECK_EQ(kernel_description_status_create(&sender.objects, 0, &next, &status), 0);
+    CHECK_EQ(kernel_description_status_create(&sender.objects, 0, 0, &next, &status), 0);
     CHECK_EQ(next.index, id.index);
     CHECK_EQ(kernel_object_inflight_take(&sender.objects, id), -LINUX_ESTALE);
     CHECK_EQ(kernel_object_inflight_take(&sender.objects, next), 0);
