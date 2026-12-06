@@ -104,6 +104,7 @@ static void put_user_namespaces(SnapshotWriter *out, const KernelUserNamespaces 
 }
 
 uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table) {
+    if (table->darwin_mempath[0]) return 5;
     if (table->darwin_boot_salt[0] || table->darwin_boot_salt[1] || table->hostname[0]) return 4;
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
         if (table->records[i].darwin_login[0]) return 4;
@@ -140,6 +141,7 @@ void kernel_snapshot_put_process_table(SnapshotWriter *out, const KernelPidTable
         snapshot_put_u64(out, table->darwin_boot_salt[1]);
         snapshot_put_string(out, table->hostname);
     }
+    if (version >= 5) snapshot_put_string(out, table->darwin_mempath);
     if (version >= 2) put_user_namespaces(out, &table->user_namespaces);
 }
 
@@ -475,6 +477,10 @@ int kernel_snapshot_get_process_table(SnapshotReader *in, uint32_t version, Kern
         table->darwin_boot_salt[1] = snapshot_get_u64(in);
         get_field(in, table->hostname, sizeof(table->hostname));
         if ((error = in->error)) *why = "the guest boot identity is damaged";
+    }
+    if (!error && version >= 5) {
+        snapshot_get_string(in, table->darwin_mempath, sizeof(table->darwin_mempath));
+        if ((error = in->error)) *why = "the guest Jetsam properties path is damaged";
     }
     if (!error && version >= 2 && (error = get_user_namespaces(in, table))) *why = "user namespaces are damaged";
     if (error) return error;

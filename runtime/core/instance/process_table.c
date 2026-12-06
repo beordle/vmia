@@ -121,6 +121,23 @@ int kernel_ptable_hostname(KernelProcessTable *table, char hostname[KERNEL_HOSTN
     return 0;
 }
 
+int kernel_ptable_darwin_mempath(KernelProcessTable *table, char mempath[KERNEL_DARWIN_MEMPATH_BYTES], int set) {
+    if (!table) return -LINUX_ENOSYS;
+    lock(table);
+    if (set) memcpy(table->records->darwin_mempath, mempath, KERNEL_DARWIN_MEMPATH_BYTES);
+    else memcpy(mempath, table->records->darwin_mempath, KERNEL_DARWIN_MEMPATH_BYTES);
+    unlock(table);
+    return 0;
+}
+
+int kernel_ptable_darwin_external_root(KernelProcessTable *table) {
+    if (!table) return 0;
+    lock(table);
+    int external = (table->records->flags & KERNEL_PID_TABLE_DARWIN_EXTERNAL_ROOT) != 0;
+    unlock(table);
+    return external;
+}
+
 void kernel_ptable_darwin_boot_salt(KernelProcessTable *table, uint64_t salt[2]) {
     lock(table);
     uint64_t *shared = table->records->darwin_boot_salt;

@@ -5,12 +5,17 @@ set -eu
 unset ELFRUN_WRITABLE_ROOT
 
 if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
-    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|session|bootstrap|windowserver|mach|notify|screens|appkit|appkit-auto|overlay|launchd [MACOS_ROOTFS]" >&2
+    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|session|bootstrap|windowserver|mach|notify|screens|appkit|appkit-auto|overlay|launchd|launchd-external [MACOS_ROOTFS]" >&2
     exit 2
 fi
 elfrun=$1
 mode=$3
 macos_root=${4-/}
+external_root=0
+if [ "$mode" = launchd-external ]; then
+    mode=launchd
+    external_root=1
+fi
 if [ "$#" -eq 4 ]; then
     case "$mode" in
         overlay|launchd)
@@ -98,13 +103,20 @@ overlay|launchd)
             mkdir -p "$out/root/System/Library"
             ln -s "$cryptex_cache" "$out/root$cache"
         fi
+        if [ "$external_root" -eq 1 ]; then
+            # tzinit replaces data-volume symlinks. Precreate its writable directory in the upper
+            # so that the host broker can update entries even when the lower directory has mode 0555.
+            mkdir -p "$out/root/private/var/db/timezone"
+        fi
     fi
     instance=$(mktemp -d /tmp/vmia-overlay.XXXXXX)
     control="$instance/control"
+    set -- "$elfrun" instance --rootfs "$macos_root"
+    if [ "$external_root" -eq 1 ]; then set -- "$@" --darwin-external-root; fi
     if [ "$mode" = launchd ]; then
-        ELFRUN_USER=0:0 ELFRUN_ROOT_UPPER="$out/root" "$elfrun" instance --rootfs "$macos_root" "$control" &
+        ELFRUN_USER=0:0 ELFRUN_ROOT_UPPER="$out/root" "$@" "$control" &
     else
-        ELFRUN_ROOT_UPPER="$out/root" "$elfrun" instance --rootfs "$macos_root" "$control" &
+        ELFRUN_ROOT_UPPER="$out/root" "$@" "$control" &
     fi
     launcher=$!
     stop_instance() {

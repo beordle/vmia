@@ -363,10 +363,14 @@ static void terminate_members(Member *members) {
 }
 
 int instance_serve(const char *worker, const char *rootfs, const char *home, const char *path,
-                   const DarwinSerialConfig *serial) {
+                   const DarwinSerialConfig *serial, int external_darwin_root) {
     Rootfs root;
     if (rootfs_init(&root, rootfs, home, 1, getenv("ELFRUN_INSTANCE_TMP")))
         return failure("open instance mounts", errno);
+    if (external_darwin_root && !root.mounts[ROOT_UPPER_MOUNT].present) {
+        rootfs_destroy(&root);
+        return failure("external Darwin root requires the ELFRUN_ROOT_UPPER overlay", EINVAL);
+    }
     LocalNamespace local;
     int broker[2] = {-1, -1}, control = -1, stop = -1;
     InstanceJobs jobs = {.events = -1, .shared_fd = -1};
@@ -386,7 +390,7 @@ int instance_serve(const char *worker, const char *rootfs, const char *home, con
                 error = local_namespace_expose(&local, "/tmp/vmia-tray", tray_sock);
         }
     }
-    if (!error) error = instance_jobs_init(&jobs);
+    if (!error) error = instance_jobs_init(&jobs, external_darwin_root);
     jobs.serial = serial;
     if (!error && socketpair(AF_UNIX, SOCK_DGRAM, 0, broker)) error = errno;
     struct sigaction stop_signal = {.sa_handler = interrupt}, child_signal = {.sa_handler = SIG_DFL};

@@ -226,6 +226,7 @@ int main(int argc, char **argv) {
     if (argc >= 5 && !strcmp(argv[1], "instance") && !strcmp(argv[2], "--rootfs")) {
         DarwinSerialConfig serial = {0};
         const char *home = NULL;
+        int external_darwin_root = 0;
         int index = 4;
         for (; index < argc - 1; ) {
             if (!strcmp(argv[index], "--home") && !home && index + 1 < argc - 1) {
@@ -235,9 +236,12 @@ int main(int argc, char **argv) {
                 int error = darwin_serial_authorize(&serial, argv[index + 1], argv[index + 2]);
                 if (error) return failed("authorize instance serial port", error);
                 index += 3;
+            } else if (!strcmp(argv[index], "--darwin-external-root") && !external_darwin_root) {
+                external_darwin_root = 1;
+                ++index;
             } else break;
         }
-        if (index == argc - 1) return instance_serve(worker, argv[3], home, argv[index], &serial);
+        if (index == argc - 1) return instance_serve(worker, argv[3], home, argv[index], &serial, external_darwin_root);
     }
     if (argc >= 3 && !strcmp(argv[1], "run")) {
         unsigned options = worker_options();
@@ -247,7 +251,7 @@ int main(int argc, char **argv) {
             return run_standalone(worker, NULL, argv + 1, options, -1, NULL);
     }
     fputs("usage: elfrun run [--rootfs DIRECTORY | --instance CONTROL] ELF [ARG...]\n"
-          "       elfrun instance --rootfs DIRECTORY [--home DIRECTORY] [--serial HOST GUEST]... CONTROL\n"
+          "       elfrun instance --rootfs DIRECTORY [--home DIRECTORY] [--serial HOST GUEST]... [--darwin-external-root] CONTROL\n"
           "       elfrun serial-list\n"
           "       elfrun checkpoint --rootfs DIRECTORY SNAPSHOT -- ELF [ARG...]\n"
           "       elfrun restore --rootfs DIRECTORY SNAPSHOT\n"
