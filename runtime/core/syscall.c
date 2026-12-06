@@ -6,6 +6,7 @@
 #include "core/instance/instance.h"
 #include "core/mm/mm.h"
 #include "net/identity.h"
+#include "core/net/socket.h"
 #include "core/task/sys_cred.h"
 #include "core/fd/sys_file.h"
 #include "sys_misc.h"
@@ -299,6 +300,12 @@ static int64_t io_vectors(KernelTask *task, const GuestHost *host, const uint64_
     if (bytes) {
         if (guest_memory_prefix(memory, address, bytes, GUEST_READ) != bytes) return -LINUX_EFAULT;
         memcpy(vectors, guest_memory_data(memory, address.value), bytes);
+    }
+    // The range check applies to the imported array, even to empty vectors and
+    // entries after the byte-count limit. A mapping fault is handled separately.
+    for (size_t index = 0; index < args[2]; ++index) {
+        if (vectors[index].length > INT64_MAX) return -LINUX_EINVAL;
+        if (!guest_user_range(vectors[index].base, vectors[index].length)) return -LINUX_EFAULT;
     }
     size_t count = 0;
     size_t maximum = (size_t)INT32_MAX & ~(memory->page_size - 1);
@@ -783,7 +790,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 55: return (GuestSyscallResult){.value = operate(task, host, GUEST_FCHOWN, args)};
     case 56: return (GuestSyscallResult){.value = operate(task, host, GUEST_OPENAT,
         (const uint64_t[6]){args[0], args[1], kernel_open_flags_from_aarch64(args[2]), args[3]})};
-    case 57: return (GuestSyscallResult){.value = guest_fd_close(host->files, (int)(uint32_t)args[0])};
+    case 57: return (GuestSyscallResult){.value = guest_socket_close_fd(host->files, (int)(uint32_t)args[0])};
     case 59: return (GuestSyscallResult){.value = operate(task, host, GUEST_PIPE, args)};
     case 61: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETDENTS,
         (const uint64_t[6]){args[0], args[1], args[2]})};
@@ -913,6 +920,8 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 210: return (GuestSyscallResult){.value = operate(task, host, GUEST_SHUTDOWN, args)};
     case 211: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDMSG, args)};
     case 212: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVMSG, args)};
+    case 243: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVMMSG, args)};
+    case 269: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDMMSG, args)};
     case 214: return (GuestSyscallResult){.value = operate(task, host, GUEST_BRK, args)};
     case 215: return (GuestSyscallResult){.value = operate(task, host, GUEST_MUNMAP, args)};
     case 216: return (GuestSyscallResult){.value = operate(task, host, GUEST_MREMAP, args)};
@@ -965,7 +974,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 2:  return (GuestSyscallResult){.value = operate(task, host, GUEST_OPENAT,
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0],
                             kernel_open_flags_from_x86_64(args[1]), args[2]})};
-    case 3:  return (GuestSyscallResult){.value = guest_fd_close(host->files, (int)(uint32_t)args[0])};
+    case 3:  return (GuestSyscallResult){.value = guest_socket_close_fd(host->files, (int)(uint32_t)args[0])};
     case 4: case 6: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATAT,
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], args[1],
                             call->number == 6 ? KERNEL_AT_SYMLINK_NOFOLLOW : 0})};
@@ -1010,6 +1019,8 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 45: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVFROM, args)};
     case 46: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDMSG, args)};
     case 47: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVMSG, args)};
+    case 299: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVMMSG, args)};
+    case 307: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDMMSG, args)};
     case 48: return (GuestSyscallResult){.value = operate(task, host, GUEST_SHUTDOWN, args)};
     case 49: return (GuestSyscallResult){.value = operate(task, host, GUEST_BIND, args)};
     case 50: return (GuestSyscallResult){.value = operate(task, host, GUEST_LISTEN, args)};

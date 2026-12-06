@@ -58,7 +58,7 @@ int64_t kernel_clone_task(KernelTask *task, const KernelCloneArgs *request, int 
     uint64_t flags = request->flags;
     int thread = kind == KERNEL_TASK_THREAD;
     int32_t id = thread ? kernel_ptable_add_thread(table, process->pid, 0)
-                        : kernel_ptable_add_process(table, 0, process->pid, (int)(flags & KERNEL_CSIGNAL), 0, 0, NULL);
+                        : kernel_ptable_add_process(table, 0, task->tid, (int)(flags & KERNEL_CSIGNAL), 0, 0, NULL);
     if (id < 0) return id;
     // The child's credentials are the calling thread's, which may differ from its process's.
     int error = kernel_ptable_set_cred(table, id, kernel_task_cred(task));
@@ -131,7 +131,7 @@ void kernel_task_exit(KernelTask *task) {
     KernelProcessTable *table = kernel_process_table(task->process);
     if (!table) return;
     robust_exit(task);
-    if (task->tid != task->process->pid) kernel_ptable_remove_thread(table, task->tid);
+    kernel_ptable_remove_thread(table, task->tid);
 }
 
 void kernel_process_exit(KernelProcess *process, int32_t status) {
@@ -228,7 +228,8 @@ int64_t kernel_wait4(KernelTask *task, const uint64_t args[6]) {
         return -LINUX_EINVAL;
     if (pid == INT32_MIN) return -LINUX_ESRCH;
     KernelWaitResult got;
-    int32_t found = kernel_ptable_wait(kernel_cred_table(process), task, process->pid, pid,
+    int32_t caller = options & KERNEL_WNOTHREAD ? task->tid : process->pid;
+    int32_t found = kernel_ptable_wait(kernel_cred_table(process), task, caller, pid,
                                        options | KERNEL_WEXITED, &got);
     if (found <= 0) return found;
     if (args[1] && guest_copy_out(process->memory, args[1], &got.status, sizeof(got.status))) return -LINUX_EFAULT;
@@ -258,7 +259,8 @@ int64_t kernel_waitid(KernelTask *task, const uint64_t args[6]) {
     default: return -LINUX_EINVAL; // P_PIDFD: there are no pidfds
     }
     KernelWaitResult got = {0};
-    int32_t found = kernel_ptable_wait(kernel_cred_table(process), task, process->pid, pid, options, &got);
+    int32_t caller = options & KERNEL_WNOTHREAD ? task->tid : process->pid;
+    int32_t found = kernel_ptable_wait(kernel_cred_table(process), task, caller, pid, options, &got);
     if (found < 0) return found;
     if (args[2]) {
         // Without a child ready (WNOHANG), si_signo and si_pid read 0.

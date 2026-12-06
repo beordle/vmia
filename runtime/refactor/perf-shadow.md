@@ -78,7 +78,8 @@
 - **代码银行 64 MiB 预先 RWX 提交**：属实，Windows worker（`VirtualAlloc(MEM_RESERVE|MEM_COMMIT)`）和 Linux worker（`mmap` 匿名 RWX）都是如此；第 1 步已改。
 - **fork 快照**：`windows/fork.c` 只快照 guest 区域，不含银行（见上）。
 - **"每个 RET 和间接分支都走一个共享的查找分发器，宿主返回地址预测永远不命中"**：与现在的代码不符。RET 和间接跳转先探测本站点的内联单元格（银行尾部，每个站点一个），落空再以无标志位的 `lea`/`jrcxz` 探测 64K 项的无锁查找表，二者都在翻译代码里内联，最后以 `jmp [rsp-160]` 跳到目标块；只有两者都落空才进 `x86_64_shadow_dispatch_indirect`。`indirect_misses` 在 `calls` 全部四个负载上只有 98 次（共约 5000 万次返回和间接调用）。`jmp [mem]` 走的是间接分支预测器（BTB），不是返回栈，但对单态或少态站点预测得很好。实测 fib（每个节点一次 call/ret）的额外开销约 0.5 ns 每对 call/ret。
-- **aarch64 每页 16 KiB 的 `offset_map`**、**AOT 缓存读回私有内存**：属实，见第 3、4 步。
+- **aarch64 每页 16 KiB 的 `offset_map`**、**AOT 缓存读回私有内存**：当时属实，见第 3、4 步（aarch64 现在按 1 KiB 区域翻译，偏移表通常是 288 字节的紧凑布局）。
+- 上面那条"共享的查找分发器"对 x86-64 不成立，对 aarch64 当时成立：BR、BLR、RET 都经 bank 头里共用的一条 `br`。第 7 步已改。
 
 ## 第 2 步：返回预测（实验，未采纳）
 
@@ -149,17 +150,23 @@
 
 ## 第 4 步：aarch64 页元数据
 
-aarch64 引擎（macOS 的 `fixed_native.c`、Windows ARM64 的 `aarch64_worker.c`）每翻译一个 16 KiB guest 页，除代码外还分配：4096 项 `uint32_t` 的 `offset_map`（16 KiB）、冷桩的 `stub_pcs`（每个桩 8 字节）和 guest 页的完整副本 `snapshot`（16 KiB）。副本有两个用途：翻译从副本读（guest 可能同时改写页），以及以后再翻译同一页时判断内容是否没变、可以复用旧翻译。
+（本节按现在的代码重写；最初的版本写于两套 aarch64 引擎还各自独立、按 16 KiB 页翻译的时候，那里的数字和"offset_map 没有缩小"的结论都已过时。）
 
-- **不可写页不再保留副本**：guest 不能写的页（`immutable`：整页可执行、不可写，也不是共享映射）直接从 guest 内存翻译，只保留 32 字节的 SHA-256 摘要用于复用判断；可写页照旧。判断集中在 `aarch64_page_same_source`，两个 worker 共用。每个代码页（几乎都是只读的库和程序代码）省 16 KiB，页元数据从约 32 KiB 降到约 16 KiB。macOS 当时的另一套 `guest_code.c`（逐字槽位翻译，已随原地执行删除）有自己的副本。
-- **offset_map 没有缩小**：`shadow_entry.S` 的间接分支查找直接用 `ldr w17, [offset_map, 页内偏移]` 取 4 字节字节偏移。一页翻译最多 `FN_MAX_PAGE_WORDS` = 98304 个字，字节偏移和字偏移都超出 `uint16_t`，单纯换类型不行。可行的设计是两级表：每 64 个 guest 字一个 `uint32_t` 基址（64 项，256 字节），加 4096 项 `uint16_t` 的组内字偏移（64 条 guest 指令最多展开成 64 × 24 个字，远小于 65536），共 8.25 KiB，省一半；代价是查找路径多三四条指令和一个寄存器，以及 `aarch64_shadow_guest_pc` 和 macOS 故障路径里的二分查找改成按组查找。这要改汇编热路径，而这里只能编译检查（check B/D/G/H），不能运行，所以只记录设计。新的单元测试 `tests/arch/aarch64/test_page_metadata.c`（check X 运行）已经固定了它依赖的不变量：`offset_map` 严格递增、以 0 开始、都在主代码区内，并且 `aarch64_shadow_guest_pc` 能把每个偏移映射回原 guest 字。
+现在 macOS（`host/darwin/fixed_native.c`）和 Windows ARM64（`worker/win32_aarch64.c`）共用一个引擎 `engine/shadow/aarch64.c`，翻译单位是 1 KiB 的区域（`FN_CODE_SHIFT` = 10，256 条 guest 指令；页保护仍按宿主页，macOS 上是 16 KiB）。每个翻译区域（`AArch64ShadowPage`）除代码外有：
 
-内存（按页计算，未能在 aarch64 上实测）：
+- **偏移表**（guest 字 → 翻译里的字偏移，`AArch64OffsetMap`）：三种布局只取一种。紧凑布局 `AArch64CompactOffsets` 每 16 个 guest 字一个 `uint16_t` 基址加每字一个 `uint8_t` 组内增量，共 288 字节，只要每组 16 条指令的翻译不超过 255 个字（几乎总是）；否则整表 `uint16_t`（512 字节），翻译超过 65535 个字时 `uint32_t`（1 KiB）。紧凑表直接嵌在 `AArch64ShadowPage` 开头（`aarch64_page_take_offsets`，见第 7 步），翻译代码里的查找按页地址读它，不再多一次指针加载；另两种布局单独分配，由 bank 头里的查找（`shadow_entry.S` 的 `fn_bank_offset`）读取。`aarch64_shadow_guest_pc` 和 `aarch64_shadow_guest_pc_exact` 对三种布局都按 `aarch64_offset_bytes` 二分。
+- **冷桩表** `stub_pcs`：每个冷桩 8 字节（起始偏移、guest 字），故障和信号时把桩里的宿主 pc 映射回 guest 指令。第 7 步之后调用、返回、间接分支、系统调用和陷入的桩也登记在这里。
+- **来源**：guest 不能写的区域（`immutable`：整区可执行、不可写，也不是可被别处写的共享映射）直接从 guest 内存翻译，只保留 32 字节 SHA-256 摘要，用于以后判断能否复用旧翻译；可写区域保留 1 KiB 副本，从副本翻译（guest 可能同时改写）。判断在 `aarch64_page_same_source`。
 
-| 每个翻译页 | 之前 | 之后 |
-| --- | --- | --- |
-| 不可写页 | offset_map 16 KiB + 副本 16 KiB + stub_pcs | offset_map 16 KiB + 32 字节摘要 + stub_pcs |
-| 可写页 | 同上 | 不变 |
+内存（按 1 KiB 区域计算，未能在 aarch64 硬件上实测）：
+
+| 每个翻译区域 | 元数据 |
+| --- | --- |
+| 不可写，紧凑偏移表（常见情况） | 结构体约 450 字节（含嵌入的 288 字节偏移表和 32 字节摘要）+ stub_pcs |
+| 可写，紧凑偏移表 | 同上 + 1 KiB 副本 |
+| 非紧凑偏移表 | 再加 512 字节或 1 KiB 的偏移表 |
+
+`tests/arch/aarch64/test_page_metadata.c`（check X）固定了这些不变量：偏移严格递增、以 0 开始、都在主代码区内，`aarch64_shadow_guest_pc` 能把每个偏移和每个桩映射回原 guest 字，展开过大的区域退回 `uint16_t` 布局。
 
 ## 第 5 步：映射的每个镜像都提前翻译
 
@@ -203,6 +210,38 @@ aarch64 引擎（macOS 的 `fixed_native.c`、Windows ARM64 的 `aarch64_worker.
 
 剩下的：python 的之后两行；冷启动仍比 shadow 多约一倍（glibc 21 对 10 ms），多出的是为后台作业复制和哈希镜像代码、与 guest 争 CPU 的后台线程和退出时 fork 副本；Windows 没有 `run_apart`，退出时等后台翻译做完。
 
+## 第 7 步：aarch64 的调用、返回和间接分支
+
+对应外部分析报告《动态二进制翻译性能优化》（不在仓库里）的第 1、4 项和第 8 项的 aarch64 部分。**只验证了正确性（编译检查和 qemu-aarch64 下的单元测试），还没有在真实 ARM 硬件（Apple Silicon、Windows ARM64）上计时**；下面的"预期"都是推断。
+
+之前：guest 的 BR、BLR、RET 都把目标放进 x26，跳到所在 bank 头部共用的查找（`FN_BANK_INDIRECT`），以同一条 `br x16` 结束，所有间接分支共用一个预测项；BL 和 BLR 先用 `movz/movk` 把 guest 返回地址写进 x30 再跳转，RET 也走那条 `br`，宿主的返回地址栈完全用不上。
+
+寄存器沿用现有约定（`shadow_abi.h` 开头有完整说明）：x18 是平台寄存器，从不碰，guest 的 x18 在线程状态里（虚拟）；x26 是引擎的临时寄存器；x27 是 `fixed_bias`；x28 指向 `AArch64ThreadState`；guest 的 x26–x28 也是虚拟的。查找借用 x16、x17，先存进 `FN_SCRATCH0/1`。宿主不能为线程打开 Arm 的影子栈（GCS），因为翻译代码的 `ret` 不回到它自己的 `bl`。
+
+**每个分支自己的查找（第 1 项）**。BR、BLR、RET 在页代码里只是一条分支，跳到页代码之后它自己的桩（`shadow_emit.c` 的 `emit_site_stubs`）。桩内联查找（`emit_lookup`，约 24 条指令，注释里有完整序列）：按 `FN_TABLE_BASE` 取区域指针（地址依赖保证看到发布前写入的页内容，不需要 `ldar`）、比较 guest 区域、比较页的 `lookup_gen` 和线程的 `seen_gen`、从嵌在页开头的紧凑偏移表算出目标、加上 `shadow_base`，最后以它自己的 `br x26`（RET 是 `ret x26`）结束。少见情况仍交给 bank 头：`FN_BANK_HIT`（线程还没和这页同步过，要先 `isb`；或页的偏移表不紧凑，此时 `lookup_gen` 是 `FN_LOOKUP_GEN_NEVER`，永远走这里），`FN_BANK_MISS`（表里没有，交给引擎）。
+
+**调用变成宿主调用（第 1 项）**。guest 的 BL 和 BLR 在页代码里是一条宿主 `bl`，跳到自己的桩，于是宿主 x30 和硬件返回地址栈里是 `bl` 的下一条，也就是 guest 下一条指令翻译的开头。桩把 x30 改成 guest 返回地址（guest 在 x30 里看到的永远是它自己的返回地址：宿主地址只在 `bl` 和桩的头几条指令之间存在，那里不是安全点，异步信号不会在那里停下），然后 BL 直接跳到目标（不可写页的页内目标是页内分支，否则经交叉桩，可链接），BLR 做上面的内联查找。`BLR x30` 的目标在 `bl` 之前存进 `FN_BRANCH_TARGET`。guest 的 RET 以宿主 `ret` 结束，返回到 guest 返回地址的翻译，正好是硬件返回地址栈预测的地址。
+
+**返回栈（第 4 项，参照 Box64 和 FEX）**。每个线程在 `AArch64ThreadState` 里有 64 项的环（`FN_RET_STACK`，每项 16 字节：guest 返回地址、它的翻译的宿主地址；`FN_RET_TOP` 是最新一项的字节偏移，所以线程状态不需要特别对齐）。调用的桩在改 x30 之前把这一对压进环（8 条指令加 `movz/movk`）。`RET xN` 的桩先比较环顶的 guest 地址和 xN（`orr x26, x26, xN, lsl #63` 让奇数的 xN 永远不匹配，奇数 guest 地址因此可作"作废"标记）：相同就弹出并 `ret` 到环里的宿主地址（15 条指令，两次依赖加载）；不同就把环顶标为作废（不弹出，作废项不会被任何返回弹过，所以更早的项也一并失效，等于 O(1) 清空），再做内联查找。经虚拟寄存器或 xzr 的 RET 只查找。正确性不依赖环与 guest 栈同步：每一项都是"guest 地址 → 它的翻译"，只要这个翻译还在就是对的。所以失配（被调用者返回到别处、经别的寄存器返回、longjmp 越过多层栈帧）只是走查找，递归深于 64 层时环回绕，留下的项仍然是对的。
+
+环里的宿主地址在引擎丢弃或替换翻译、退役 bank 时过期：这些地方设置 `returns_stale`，在本次操作释放引擎锁之前 `drop_return_stacks` 把所有正在翻译代码里运行（pinned）的线程的环全部标为作废，并把 `return_gen` 加一；其他线程下次进入翻译代码时（`pin_entry`）比较自己的 `ret_gen` 后清空。这和页表项的失效同在一次加锁操作里完成，所以与 guest 通过内存同步的线程不会再返回进旧代码；bank 只在所有线程重新进入之后才释放，那时它们的环已经清空。fork 的子进程同样重来。另外，恢复的上下文如果不是从上次保存处继续（信号处理函数、sigreturn、重启的系统调用、新线程、新程序，见 `aarch64_shadow_load_context`），环也清空：这时 guest 的栈或调用关系变了。
+
+**出口移出热代码，分支可达性（第 8 项的 aarch64 部分）**。系统调用（`SVC #0`）和各种陷入（BRK、非 Linux 的 SVC、翻译器不支持或 guest CPU 没有的指令）原来在页代码里展开成最多七个字，现在也只是一条 `b` 到自己的桩。翻译代码到 bank 头的每条 `b` 都检查 ±128 MiB，超出则翻译失败而不是跳错；引擎在编译期断言 bank（不可写代码 64 MiB、可写代码 1 MiB）在 `b` 的范围内、一次翻译的预留（`FN_MAX_TRANSLATION_WORDS`，每条 guest 指令 64 个字，RET 的桩最长，47 个字）在 CBZ/B.cond 的 ±1 MiB 内，所以不需要跳板（veneer）。链接直接分支本来就检查 `b` 的范围。
+
+**翻译器版本**。aarch64 的翻译从不持久化（没有 AOT 缓存，快照也不保存引擎的翻译，见 `core/snapshot/snapshot.h`），所以没有翻译器版本或构建标识需要递增；改变的只是同一次运行里的代码格式。
+
+测试（check X，`tests/arch/run.sh aarch64`，guest 程序在 qemu-aarch64 的 cortex-a57、neoverse-n1、max 三种 CPU 上运行）：
+
+- `tests/arch/aarch64/guest_call_return.c`：测试自带一个最小引擎，按需翻译用汇编写的 guest 程序，分三种页（不可写、可写、非紧凑偏移表）各跑一遍：匹配的调用和返回、3000 层的递归（跨两个区域互相调用）、被调用者返回到别处和经别的寄存器返回、setjmp 之后 50 层深的 longjmp 再继续调用、在调用链最深处丢弃全部翻译（旧代码覆盖成 UDF，环若没清空就会执行 UDF 而崩溃；去掉清空确实崩溃）、经 x9、x16、x17、x18、x26、x30 的 BLR 跳到 256 个目标、经 x16、x17、x26、x30 的 BR 跳表；检查结果、x30 里的 guest 返回地址（BL 和 BLR x30 之后）、x15–x17、NZCV、sp，以及热身后不再调用引擎；清空页表后，60 层和 1000 层的递归只有一次引擎调用（返回到没有对应调用的 `guest_exit`），即返回全部由环完成。
+- `tests/arch/aarch64/test_page_metadata.c`：调用点在页代码里是一条宿主 `bl`、其余是一条 `b`，桩的开头（压环、弹环、虚拟寄存器的读取）和结尾（`ret x26`/`br x26`），桩能映射回 guest 指令；系统调用和陷入是一条 `b`；bank 头超出 ±128 MiB 时翻译失败。
+- 原有的 `guest_branch_dispatch.c`（bank 头的直接分支路径，含 `uint32_t` 偏移表）、`guest_isa.c`（陷入在自己的 pc 停下）、`guest_safe_point.c` 照常通过。
+
+在真实硬件上计时（尚未做）。在第 7 步之前的提交（`f0ce8a3`）和之后各构建一次 worker，用 `zig cc -target aarch64-linux-musl -O2 -static tests/perf/calls.c -o calls` 构建 guest 程序：
+
+- Apple Silicon：`sh runtime/build.sh OUT`，然后 `hyperfine --warmup 3 -N 'OUT/elfrun run calls fib' 'OUT/elfrun run calls dispatch' 'OUT/elfrun run calls interp' 'OUT/elfrun run calls unwind'`（`calls` 自己也打印各负载的耗时）；`ELFRUN_SYSCALL_STATS=1` 打出 `indirect_misses`，应与之前相同。分支失配用 Instruments 的 CPU Counters 对比 `BRANCH_INDIR_MISPRED_NONSPEC`、`BRANCH_RET_INDIR_MISPRED_NONSPEC`。
+- Windows ARM64：`sh runtime/tools/build_windows.sh OUT --arch aarch64 --zig ZIG`，在 Windows ARM64 上 `hyperfine --warmup 3 -N 'OUT\elfrun-arm64.exe run calls fib'`（其余负载同上），失配用 WPR 的 PMU 源（`wpr -pmcsources` 列出的 `BranchMispredictions`）。
+- 预期（未验证）：`fib`、`unwind`（大量 call/ret）和 `dispatch`、`interp`（间接调用、跳表）获益；`unwind` 的 longjmp 会让环失配，退回查找，不应比之前慢。
+
 ## 小结
 
 | 项 | 之前 | 之后 |
@@ -219,4 +258,4 @@ aarch64 引擎（macOS 的 `fixed_native.c`、Windows ARM64 的 `aarch64_worker.
 | glibc hello 冷启动（aot） | 87 ms | 21 ms |
 | 库换了加载地址后的缓存命中 | 不命中 | 命中 |
 
-调用和返回路径（第 2 步）经实测不是瓶颈，没有改动。
+x86-64 的调用和返回路径（第 2 步）经实测不是瓶颈，没有改动；aarch64 的调用、返回和间接分支见第 7 步，尚待真实硬件计时。

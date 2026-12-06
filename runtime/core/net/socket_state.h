@@ -2,8 +2,10 @@
 #define ELF_RUNTIME_CORE_NET_SOCKET_STATE_H
 
 #include "core/net/identity.h"
+#include "core/net/socket_options.h"
 #include "core/instance/instance_limits.h"
 #include "core/event/wake.h"
+#include "core/task/clock.h"
 
 typedef struct {
     uint32_t id;       // name in the instance's loopback table, 0 for none
@@ -12,6 +14,8 @@ typedef struct {
     uint8_t bound;
     uint8_t connected;
     uint8_t host_peers;
+    uint8_t explicit_bind;
+    uint8_t bound_flags; // options when this guest name was reserved
     KernelNetSockaddr local, peer, host;
 } KernelInetNames;
 
@@ -29,46 +33,112 @@ typedef struct {
 } KernelDnsStandIn;
 
 enum { KERNEL_UDP_DNS_ALIASES = 4, KERNEL_UDP_DNS_SLOTS = 64, KERNEL_DNS_MESSAGE_MAX = 65535 };
+enum { KERNEL_UDP_SMALL_SLOTS = 512, KERNEL_UDP_LARGE_SLOTS = 64, KERNEL_UDP_SMALL_PAYLOAD = 2048 };
+enum { KERNEL_TCP_PEER_FIN = 1, KERNEL_TCP_RESET_REPORTED = 2, KERNEL_TCP_RESET_PENDING = 4 };
+enum {
+    KERNEL_TCP_REFUSAL_PENDING = 1, KERNEL_TCP_REFUSAL_REPORTED,
+    KERNEL_TCP_REFUSAL_DETACHED_PENDING, KERNEL_TCP_REFUSAL_DETACHED,
+};
+enum { KERNEL_UDP_SHUT_READ = 1, KERNEL_UDP_SHUT_WRITE = 2 };
 
 typedef struct {
     KernelInetNames net;
     uint64_t inode;
     unsigned family, type; // immutable after the description is published
     KernelSocketPeer routed_peer;
-    int listening, connecting, connected_stream;
+    KernelNetSockaddr tcp_refused_local; // last local address reported after the bind was released
+    _Atomic int listening; // the readiness relay can sample a shared socket as it starts listening
+    int connecting; // connect has not returned success for a pending stream connection
+    int connected_stream; // the transport is established or has been accepted
     int reuseport, sndbuf, rcvbuf, v6only;
+    KernelSocketLinger linger;
+    _Atomic int32_t receive_low_water; // readiness readers need no description lock
     int passcred, reported_error;
+    int pending_error; // guest errno deferred by a receive batch or a datagram queue query
+    // Both fields are zero for an unbounded wait. A negative second means no wait.
+    KernelTimeval receive_timeout, send_timeout;
     int32_t association_owner; // process performing UDP ASSOCIATE while the lock is dropped
     _Atomic uint32_t association_ready;
     uint8_t pin_attempted, data_pinned;
+    _Atomic uint8_t tcp_close; // peer FIN and deferred or consumed reset, visible to the readiness relay
+    _Atomic uint8_t tcp_refusal; // guest loopback refusal and its disconnect state
+    _Atomic uint8_t udp_shutdown; // guest direction bits, visible to the readiness relay
+    uint8_t udp_native_connected; // a native UDP association can exist with a peer port of zero
+    uint8_t udp_native_loopback_bound; // an exclusive bind to a host loopback address
+    uint8_t tcp_native_reserved; // an exclusive host-loopback bind that has yet to listen or connect
+    uint8_t tcp_native_exported; // a native recipient can hold the transport beyond our wrappers
+    _Atomic int tcp_native_active;
+    int64_t tcp_native_hold; // broker transport, replaceable while unused by local wrappers
+    uint8_t receive_inq;
+    uint8_t receive_timestamp;
+    uint8_t packet_stamp_valid;
+    _Atomic int udp_error; // asynchronous error owned by the open description once observed
+    KernelTimespec packet_stamp;
     KernelSocketPeer relay;
-    KernelWakePoint dns_changed;
+    KernelWakePoint udp_changed; // a reply, shutdown or asynchronous error can wake a datagram wait
     KernelDnsStandIn dns_aliases[KERNEL_UDP_DNS_ALIASES];
 } KernelSocketState;
 
-// Indexed by the open description's object ID. The hold keeps the slot live, and the
-// description's lock protects the state. A new description initializes the whole slot.
 typedef struct {
-    _Atomic uint32_t dns_lock;
-    uint64_t dns_sequence;
+    _Atomic uint64_t destination; // packed description ID, published last and cleared on dequeue
+    KernelSocketPeer sender; // the guest source as it was admitted, independent of its socket
+    uint64_t sequence;
+    KernelTimespec arrival;
+    uint32_t size;
+} KernelUdpDatagram;
+
+typedef struct {
+    KernelObjectId description;
+    KernelNetSockaddr native_local; // exact native loopback binding eligible for instance delivery
+    KernelNetSockaddr peer;
+    uint32_t receive_limit;
+    uint8_t connected;
+    uint8_t input_published;
+} KernelUdpIngress;
+
+typedef struct {
+    KernelObjectId description;
+    KernelNetSockaddr local;
+} KernelTcpReservation;
+
+// Receive queues use the instance lock and the destination's description generation. The rest
+// of each socket's state uses its description lock. Publication and reuse of a description
+// synchronize with the queue lock, so a sender needs no second description lock or reference.
+typedef struct {
+    _Atomic uint32_t udp_lock;
+    _Atomic uint32_t tcp_reservation_lock;
+    uint64_t udp_sequence;
+    uint16_t udp_used[3];
+    uint16_t native_used; // highest description slot with a native binding
+    uint16_t tcp_reservations_used;
     KernelSocketState records[KERNEL_OBJECTS];
-    struct {
-        KernelObjectId description; // generation tags each committed answer
-        KernelSocketPeer sender;
-        uint64_t sequence;
-        uint32_t size;
-        uint8_t bytes[KERNEL_DNS_MESSAGE_MAX];
-    } dns[KERNEL_UDP_DNS_SLOTS];
+    KernelTcpReservation tcp_reservations[KERNEL_OBJECTS];
+    KernelUdpIngress ingress[KERNEL_OBJECTS];
+    KernelUdpDatagram small[KERNEL_UDP_SMALL_SLOTS];
+    KernelUdpDatagram large[KERNEL_UDP_LARGE_SLOTS];
+    KernelUdpDatagram dns[KERNEL_UDP_DNS_SLOTS];
+    uint8_t small_data[KERNEL_UDP_SMALL_SLOTS][KERNEL_UDP_SMALL_PAYLOAD];
+    uint8_t large_data[KERNEL_UDP_LARGE_SLOTS][KERNEL_DNS_MESSAGE_MAX];
+    uint8_t dns_data[KERNEL_UDP_DNS_SLOTS][KERNEL_DNS_MESSAGE_MAX];
 } KernelSharedSockets;
 
 struct Instance;
-// These run under the socket description's lock, in enqueue order. A read returns the original
-// datagram length so callers retain MSG_TRUNC semantics, or -EAGAIN when the queue is empty.
+void kernel_socket_state_init(struct Instance *instance, KernelObjectId id, const KernelSocketState *initial);
+KernelNetSockaddr kernel_tcp_reservation_update(struct Instance *instance, KernelObjectId id, KernelNetSockaddr local);
+int kernel_tcp_reservation_contains(struct Instance *instance, const KernelNetSockaddr *local, KernelObjectId source);
+void kernel_udp_ingress_set(struct Instance *instance, KernelObjectId id, KernelNetSockaddr native_local,
+                            KernelNetSockaddr peer, int connected, size_t receive_limit);
+KernelObjectId kernel_udp_native_receiver(struct Instance *instance, const KernelNetSockaddr *local);
+int kernel_udp_native_enqueue(struct Instance *instance, KernelObjectId id, const KernelNetSockaddr *local,
+                             KernelSocketPeer sender, const void *bytes, size_t size, KernelTimespec arrival);
+int kernel_udp_loopback_enqueue(struct Instance *instance, KernelObjectId id, KernelSocketPeer sender,
+                                const void *bytes, size_t size, KernelTimespec arrival);
 int kernel_udp_dns_enqueue(struct Instance *instance, KernelObjectId id, KernelSocketPeer sender,
-                           const void *bytes, size_t size);
-int64_t kernel_udp_dns_read(struct Instance *instance, KernelObjectId id, KernelSocketPeer *sender,
-                            void *bytes, size_t capacity, int peek);
-int kernel_udp_dns_pending(struct Instance *instance, KernelObjectId id);
-void kernel_udp_dns_reap(struct Instance *instance);
+                           const void *bytes, size_t size, KernelTimespec arrival);
+// Returns the original packet size, or -EAGAIN. Peek and a size query keep the packet queued.
+int64_t kernel_udp_read(struct Instance *instance, KernelObjectId id, KernelSocketPeer *sender,
+                        void *bytes, size_t capacity, int peek, KernelTimespec *arrival);
+int kernel_udp_pending(struct Instance *instance, KernelObjectId id);
+void kernel_udp_reap(struct Instance *instance);
 
 #endif

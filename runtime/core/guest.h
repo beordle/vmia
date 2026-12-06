@@ -102,10 +102,14 @@ typedef struct {
 } GuestSyscallResult;
 enum { GUEST_EXIT_PROCESS = 1, GUEST_EXIT_THREAD = 2 };
 
-typedef struct {
+typedef struct GuestIOVec {
     GuestAddress base;
     uint64_t length;
 } GuestIOVec;
+
+static inline int guest_user_range(GuestAddress address, uint64_t length) {
+    return address.value <= INT64_MAX && length <= (uint64_t)INT64_MAX - address.value;
+}
 
 typedef enum {
     GUEST_OPENAT, GUEST_FSTAT, GUEST_STATAT, GUEST_STATX, GUEST_STATFS, GUEST_FSTATFS,
@@ -126,7 +130,7 @@ typedef enum {
     GUEST_FCHMODAT, GUEST_UTIMENSAT, GUEST_FSYNC, GUEST_FCHDIR,
     GUEST_SOCKET, GUEST_BIND, GUEST_LISTEN, GUEST_CONNECT, GUEST_ACCEPT4, GUEST_GETSOCKNAME,
     GUEST_GETPEERNAME, GUEST_SENDTO, GUEST_RECVFROM, GUEST_SHUTDOWN, GUEST_SETSOCKOPT, GUEST_GETSOCKOPT,
-    GUEST_SOCKETPAIR, GUEST_SENDMSG, GUEST_RECVMSG,
+    GUEST_SOCKETPAIR, GUEST_SENDMSG, GUEST_RECVMSG, GUEST_RECVMMSG, GUEST_SENDMMSG,
     GUEST_TRUNCATE,
     // mount(2) and umount2(2), with Linux's arguments.
     GUEST_MOUNT, GUEST_UMOUNT,

@@ -53,6 +53,10 @@ static void put_record(SnapshotWriter *out, uint32_t version, const KernelPidRec
     if (version >= 2) snapshot_put_u32(out, record->cred.user_namespace);
     snapshot_put_u64(out, record->identity);
     snapshot_put_u64(out, record->group_identity);
+    if (record->parent_tid || record->leader_exited) {
+        snapshot_put_u32(out, (uint32_t)record->parent_tid);
+        snapshot_put_u32(out, record->leader_exited);
+    }
     snapshot_close_record(out, opened);
 }
 
@@ -182,6 +186,10 @@ static void get_record(SnapshotReader *in, uint32_t version, KernelPidRecord *re
     if (version != 2 && snapshot_more(in)) {
         record->identity = snapshot_get_u64(in);
         record->group_identity = snapshot_get_u64(in);
+        if (snapshot_more(in)) {
+            record->parent_tid = (int32_t)snapshot_get_u32(in);
+            record->leader_exited = snapshot_get_u32(in);
+        }
     }
 }
 

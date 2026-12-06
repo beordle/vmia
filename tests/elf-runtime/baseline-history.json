@@ -75,11 +75,11 @@
       },
       "fd.timerfd-one-shot": {
         "result": "PASS",
-        "time": 1796459902.379682
+        "time": 1796495301.0
       },
       "fd.timerfd-periodic": {
         "result": "PASS",
-        "time": 1796459902.379682
+        "time": 1796495301.0
       },
       "clock.nanosleep": {
         "result": "PASS",
@@ -171,12 +171,204 @@
       },
       "fd.opath-ioctl-getdents": {
         "result": "PASS",
-        "time": 1796486142.681726
+        "time": 1796489691.0
+      },
+      "net.unix-address-types": {
+        "result": "PASS",
+        "time": 1796488102.0
+      },
+      "net.unix-cmsg-truncation": {
+        "result": "PASS",
+        "time": 1796488852.0
+      },
+      "net.unix-passcred-capture": {
+        "result": "PASS",
+        "time": 1796488552.0
+      },
+      "net.unix-empty-rights": {
+        "result": "PASS",
+        "time": 1796488301.0
+      },
+      "net.unix-peercred": {
+        "result": "PASS",
+        "time": 1796488552.0
+      },
+      "net.unix-zero-recv": {
+        "result": "PASS",
+        "time": 1796494808.0
+      },
+      "net.unix-queue-ioctl": {
+        "result": "PASS",
+        "time": 1796489127.0
+      },
+      "net.unix-procfd-open": {
+        "result": "PASS",
+        "time": 1796489691.0
+      },
+      "net.unix-recvmmsg": {
+        "result": "PASS",
+        "time": 1796494808.0
+      },
+      "net.udp-recvmmsg": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.tcp-recvmmsg": {
+        "result": "PASS",
+        "time": 1796508330.13647
+      },
+      "net.inet-socket-timeout": {
+        "result": "PASS",
+        "time": 1796494808.0
+      },
+      "net.unix-socket-timeout": {
+        "result": "PASS",
+        "time": 1796494808.0
+      },
+      "net.sendmmsg": {
+        "result": "PASS",
+        "time": 1796494808.0
+      },
+      "net.socket-low-water": {
+        "result": "PASS",
+        "time": 1796495860.0
+      },
+      "net.tcp-low-water": {
+        "result": "PASS",
+        "time": 1796498809.0
+      },
+      "net.tcp-low-water-local": {
+        "result": "PASS",
+        "time": 1796495301.0
+      },
+      "net.socket-identity": {
+        "result": "PASS",
+        "time": 1796496551.0
+      },
+      "net.socket-linger": {
+        "result": "PASS",
+        "time": 1796498360.0
+      },
+      "net.tcp-queued-bytes": {
+        "result": "PASS",
+        "time": 1796499325.0
+      },
+      "net.tcp-reset-error": {
+        "result": "PASS",
+        "time": 1796499325.0
+      },
+      "net.tcp-reset-buffered": {
+        "result": "PASS",
+        "time": 1796498360.0
+      },
+      "net.tcp-inq": {
+        "result": "PASS",
+        "time": 1796508330.13647
+      },
+      "net.tcp-timestamp": {
+        "result": "PASS",
+        "time": 1796500226.0
+      },
+      "net.udp-timestamp": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-queued-datagram": {
+        "result": "PASS",
+        "time": 1796500762.0
+      },
+      "net.udp-shutdown": {
+        "result": "PASS",
+        "time": 1796501976.0
+      },
+      "net.udp-destination": {
+        "result": "PASS",
+        "time": 1796502666.0
+      },
+      "net.udp-error-ready": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-error-queued": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-queued-peer": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-rcvbuf": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-rcvbuf-maximum": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.tcp-trunc": {
+        "result": "PASS",
+        "time": 1796508764.716279
+      },
+      "net.tcp-trunc-large": {
+        "result": "PASS",
+        "time": 1796508764.716279
+      },
+      "net.tcp-receive-large": {
+        "result": "PASS",
+        "time": 1796508764.716279
+      },
+      "net.tcp-read-large": {
+        "result": "PASS",
+        "time": 1796508764.716279
+      },
+      "net.tcp-connect-state": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-connect-refusal": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-bind-lifecycle": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-refused-bind-release": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-inherited-bind-release": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-refusal-disconnect": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-inherited-listener": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-inherited-death": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-inherited-kill": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "process.waitid-events": {
+        "result": "PASS",
+        "time": 1796514254.615981
+      },
+      "process.wait-owner": {
+        "result": "PASS",
+        "time": 1796514847.139552
       }
     },
     "last_pass": {
-      "time": 1796486142.681726,
-      "finished_at": "2026-12-05T15:55:42+00:00",
+      "time": 1796514847.139552,
+      "finished_at": "2026-12-05T23:54:07+00:00",
       "commit": "-",
       "checks": 1
     }
@@ -262,13 +454,145 @@
       "core.memfd-reopen": {
         "result": "PASS",
         "time": 1796485244.062615
+      },
+      "net.tcp-reset-error": {
+        "result": "PASS",
+        "time": 1796499315.0
+      },
+      "net.tcp-reset-buffered": {
+        "result": "PASS",
+        "time": 1796498325.0
+      },
+      "net.tcp-queued-bytes": {
+        "result": "PASS",
+        "time": 1796499315.0
+      },
+      "net.socket-linger": {
+        "result": "PASS",
+        "time": 1796498325.0
+      },
+      "net.tcp-low-water": {
+        "result": "PASS",
+        "time": 1796498796.0
+      },
+      "net.tcp-inq": {
+        "result": "PASS",
+        "time": 1796508253.719847
+      },
+      "net.tcp-timestamp": {
+        "result": "PASS",
+        "time": 1796500204.0
+      },
+      "net.udp-timestamp": {
+        "result": "PASS",
+        "time": 1796505839.772046
+      },
+      "net.udp-recvmmsg": {
+        "result": "PASS",
+        "time": 1796505839.772046
+      },
+      "net.udp-queued-datagram": {
+        "result": "PASS",
+        "time": 1796500675.0
+      },
+      "net.udp-shutdown": {
+        "result": "PASS",
+        "time": 1796501953.0
+      },
+      "net.udp-destination": {
+        "result": "PASS",
+        "time": 1796502648.0
+      },
+      "net.udp-error-ready": {
+        "result": "PASS",
+        "time": 1796505839.772046
+      },
+      "net.udp-error-queued": {
+        "result": "PASS",
+        "time": 1796505839.772046
+      },
+      "net.udp-queued-peer": {
+        "result": "PASS",
+        "time": 1796505839.772046
+      },
+      "net.udp-rcvbuf": {
+        "result": "PASS",
+        "time": 1796505839.772046
+      },
+      "net.udp-rcvbuf-maximum": {
+        "result": "PASS",
+        "time": 1796505839.772046
+      },
+      "net.tcp-trunc": {
+        "result": "PASS",
+        "time": 1796508739.720087
+      },
+      "net.tcp-trunc-large": {
+        "result": "PASS",
+        "time": 1796508739.720087
+      },
+      "net.tcp-receive-large": {
+        "result": "PASS",
+        "time": 1796508739.720087
+      },
+      "net.tcp-recvmmsg": {
+        "result": "PASS",
+        "time": 1796508253.719847
+      },
+      "net.tcp-read-large": {
+        "result": "PASS",
+        "time": 1796508739.720087
+      },
+      "net.tcp-connect-state": {
+        "result": "PASS",
+        "time": 1796513331.74117
+      },
+      "net.tcp-connect-refusal": {
+        "result": "PASS",
+        "time": 1796513331.74117
+      },
+      "net.tcp-bind-lifecycle": {
+        "result": "PASS",
+        "time": 1796513331.74117
+      },
+      "net.tcp-refused-bind-release": {
+        "result": "PASS",
+        "time": 1796513331.74117
+      },
+      "net.tcp-inherited-bind-release": {
+        "result": "PASS",
+        "time": 1796513331.74117
+      },
+      "net.tcp-refusal-disconnect": {
+        "result": "PASS",
+        "time": 1796513331.74117
+      },
+      "net.tcp-inherited-listener": {
+        "result": "PASS",
+        "time": 1796513331.74117
+      },
+      "net.tcp-inherited-death": {
+        "result": "PASS",
+        "time": 1796513331.74117
+      },
+      "net.tcp-inherited-kill": {
+        "result": "PASS",
+        "time": 1796513331.74117
+      },
+      "process.waitid-events": {
+        "result": "PASS",
+        "time": 1796514248.477782
+      },
+      "process.wait-owner": {
+        "result": "PASS",
+        "time": 1796514808.489074
       }
     },
     "last_pass": {
-      "time": 1796485244.062615,
-      "finished_at": "2026-12-05T15:40:44+00:00",
-      "commit": "bb8b3fb0aa2f197d4a2e3838332e50b5eebfa9a5",
-      "checks": 5
+      "time": 1796514808.489074,
+      "finished_at": "2026-12-05T23:53:28+00:00",
+      "commit": "-",
+      "checks": 1
     }
   },
   "linux-worker-x86_64": {
@@ -327,11 +651,11 @@
       },
       "fd.timerfd-one-shot": {
         "result": "PASS",
-        "time": 1796459902.379682
+        "time": 1796495301.0
       },
       "fd.timerfd-periodic": {
         "result": "PASS",
-        "time": 1796459902.379682
+        "time": 1796495301.0
       },
       "clock.nanosleep": {
         "result": "PASS",
@@ -427,12 +751,204 @@
       },
       "fd.opath-ioctl-getdents": {
         "result": "PASS",
-        "time": 1796486142.681726
+        "time": 1796489691.0
+      },
+      "net.unix-address-types": {
+        "result": "PASS",
+        "time": 1796488102.0
+      },
+      "net.unix-cmsg-truncation": {
+        "result": "PASS",
+        "time": 1796488852.0
+      },
+      "net.unix-passcred-capture": {
+        "result": "PASS",
+        "time": 1796488552.0
+      },
+      "net.unix-empty-rights": {
+        "result": "PASS",
+        "time": 1796488301.0
+      },
+      "net.unix-peercred": {
+        "result": "PASS",
+        "time": 1796488552.0
+      },
+      "net.unix-zero-recv": {
+        "result": "PASS",
+        "time": 1796494808.0
+      },
+      "net.unix-queue-ioctl": {
+        "result": "PASS",
+        "time": 1796489127.0
+      },
+      "net.unix-procfd-open": {
+        "result": "PASS",
+        "time": 1796489691.0
+      },
+      "net.unix-recvmmsg": {
+        "result": "PASS",
+        "time": 1796494808.0
+      },
+      "net.udp-recvmmsg": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.tcp-recvmmsg": {
+        "result": "PASS",
+        "time": 1796508330.13647
+      },
+      "net.inet-socket-timeout": {
+        "result": "PASS",
+        "time": 1796494808.0
+      },
+      "net.unix-socket-timeout": {
+        "result": "PASS",
+        "time": 1796494808.0
+      },
+      "net.sendmmsg": {
+        "result": "PASS",
+        "time": 1796494808.0
+      },
+      "net.socket-low-water": {
+        "result": "PASS",
+        "time": 1796495860.0
+      },
+      "net.tcp-low-water": {
+        "result": "PASS",
+        "time": 1796498809.0
+      },
+      "net.tcp-low-water-local": {
+        "result": "PASS",
+        "time": 1796495301.0
+      },
+      "net.socket-identity": {
+        "result": "PASS",
+        "time": 1796496551.0
+      },
+      "net.socket-linger": {
+        "result": "PASS",
+        "time": 1796498360.0
+      },
+      "net.tcp-queued-bytes": {
+        "result": "PASS",
+        "time": 1796499325.0
+      },
+      "net.tcp-reset-error": {
+        "result": "PASS",
+        "time": 1796499325.0
+      },
+      "net.tcp-reset-buffered": {
+        "result": "PASS",
+        "time": 1796498360.0
+      },
+      "net.tcp-inq": {
+        "result": "PASS",
+        "time": 1796508330.13647
+      },
+      "net.tcp-timestamp": {
+        "result": "PASS",
+        "time": 1796500226.0
+      },
+      "net.udp-timestamp": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-queued-datagram": {
+        "result": "PASS",
+        "time": 1796500762.0
+      },
+      "net.udp-shutdown": {
+        "result": "PASS",
+        "time": 1796501976.0
+      },
+      "net.udp-destination": {
+        "result": "PASS",
+        "time": 1796502666.0
+      },
+      "net.udp-error-ready": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-error-queued": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-queued-peer": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-rcvbuf": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-rcvbuf-maximum": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.tcp-trunc": {
+        "result": "PASS",
+        "time": 1796508764.716279
+      },
+      "net.tcp-trunc-large": {
+        "result": "PASS",
+        "time": 1796508764.716279
+      },
+      "net.tcp-receive-large": {
+        "result": "PASS",
+        "time": 1796508764.716279
+      },
+      "net.tcp-read-large": {
+        "result": "PASS",
+        "time": 1796508764.716279
+      },
+      "net.tcp-connect-state": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-connect-refusal": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-bind-lifecycle": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-refused-bind-release": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-inherited-bind-release": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-refusal-disconnect": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-inherited-listener": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-inherited-death": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-inherited-kill": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "process.waitid-events": {
+        "result": "PASS",
+        "time": 1796514254.615981
+      },
+      "process.wait-owner": {
+        "result": "PASS",
+        "time": 1796514847.139552
       }
     },
     "last_pass": {
-      "time": 1796486142.681726,
-      "finished_at": "2026-12-05T15:55:42+00:00",
+      "time": 1796514847.139552,
+      "finished_at": "2026-12-05T23:54:07+00:00",
       "commit": "-",
       "checks": 1
     }
@@ -467,11 +983,11 @@
       },
       "fd.epoll-eventfd": {
         "result": "PASS",
-        "time": 1796485239.191892
+        "time": 1796495298.987131
       },
       "net.tcp-http": {
         "result": "PASS",
-        "time": 1796485239.191892
+        "time": 1796495298.987131
       },
       "thread.pthread-tls-join": {
         "result": "PASS",
@@ -495,7 +1011,7 @@
       },
       "objects.scm-epoll": {
         "result": "PASS",
-        "time": 1796436202.083331
+        "time": 1796495298.987131
       },
       "isolation.host-boundary": {
         "result": "PASS",
@@ -571,11 +1087,11 @@
       },
       "fd.timerfd-one-shot": {
         "result": "PASS",
-        "time": 1796459946.215337
+        "time": 1796495298.987131
       },
       "fd.timerfd-periodic": {
         "result": "PASS",
-        "time": 1796459946.215337
+        "time": 1796495298.987131
       },
       "clock.nanosleep": {
         "result": "PASS",
@@ -584,13 +1100,153 @@
       "clock.nanosleep-absolute": {
         "result": "PASS",
         "time": 1796460677.894715
+      },
+      "net.tcp-low-water": {
+        "result": "PASS",
+        "time": 1796498797.533959
+      },
+      "net.tcp-low-water-local": {
+        "result": "PASS",
+        "time": 1796495867.311077
+      },
+      "net.socket-identity": {
+        "result": "PASS",
+        "time": 1796496552.012767
+      },
+      "net.socket-linger": {
+        "result": "PASS",
+        "time": 1796498350.975287
+      },
+      "net.tcp-queued-bytes": {
+        "result": "PASS",
+        "time": 1796499316.796815
+      },
+      "net.tcp-reset-error": {
+        "result": "PASS",
+        "time": 1796499316.796815
+      },
+      "net.tcp-reset-buffered": {
+        "result": "PASS",
+        "time": 1796498350.975287
+      },
+      "net.tcp-inq": {
+        "result": "PASS",
+        "time": 1796508337.655484
+      },
+      "net.tcp-timestamp": {
+        "result": "FAIL",
+        "time": 1796500228.241331
+      },
+      "net.udp-timestamp": {
+        "result": "PASS",
+        "time": 1796506199.216871
+      },
+      "net.udp-recvmmsg": {
+        "result": "PASS",
+        "time": 1796506199.216871
+      },
+      "net.udp-queued-datagram": {
+        "result": "PASS",
+        "time": 1796500691.17969
+      },
+      "net.udp-shutdown": {
+        "result": "PASS",
+        "time": 1796501969.058363
+      },
+      "net.udp-destination": {
+        "result": "PASS",
+        "time": 1796502660.897818
+      },
+      "net.udp-error-ready": {
+        "result": "PASS",
+        "time": 1796506199.216871
+      },
+      "net.udp-error-queued": {
+        "result": "PASS",
+        "time": 1796506199.216871
+      },
+      "net.udp-queued-peer": {
+        "result": "PASS",
+        "time": 1796506199.216871
+      },
+      "net.udp-rcvbuf": {
+        "result": "PASS",
+        "time": 1796506199.216871
+      },
+      "net.udp-rcvbuf-maximum": {
+        "result": "PASS",
+        "time": 1796506199.216871
+      },
+      "net.tcp-trunc": {
+        "result": "PASS",
+        "time": 1796508757.765349
+      },
+      "net.tcp-trunc-large": {
+        "result": "PASS",
+        "time": 1796508757.765349
+      },
+      "net.tcp-receive-large": {
+        "result": "PASS",
+        "time": 1796508757.765349
+      },
+      "net.tcp-recvmmsg": {
+        "result": "PASS",
+        "time": 1796508337.655484
+      },
+      "net.tcp-read-large": {
+        "result": "PASS",
+        "time": 1796508757.765349
+      },
+      "net.tcp-connect-state": {
+        "result": "PASS",
+        "time": 1796513333.867306
+      },
+      "net.tcp-connect-refusal": {
+        "result": "PASS",
+        "time": 1796513333.867306
+      },
+      "net.tcp-bind-lifecycle": {
+        "result": "PASS",
+        "time": 1796513333.867306
+      },
+      "net.tcp-refused-bind-release": {
+        "result": "PASS",
+        "time": 1796513333.867306
+      },
+      "net.tcp-inherited-bind-release": {
+        "result": "PASS",
+        "time": 1796513333.867306
+      },
+      "net.tcp-refusal-disconnect": {
+        "result": "PASS",
+        "time": 1796513333.867306
+      },
+      "net.tcp-inherited-listener": {
+        "result": "PASS",
+        "time": 1796513333.867306
+      },
+      "net.tcp-inherited-death": {
+        "result": "PASS",
+        "time": 1796513333.867306
+      },
+      "net.tcp-inherited-kill": {
+        "result": "PASS",
+        "time": 1796513333.867306
+      },
+      "process.waitid-events": {
+        "result": "PASS",
+        "time": 1796514294.909312
+      },
+      "process.wait-owner": {
+        "result": "PASS",
+        "time": 1796514842.193538
       }
     },
     "last_pass": {
-      "time": 1796485239.191892,
-      "finished_at": "2026-12-05T15:40:39+00:00",
-      "commit": "bb8b3fb0aa2f197d4a2e3838332e50b5eebfa9a5",
-      "checks": 6
+      "time": 1796514842.193538,
+      "finished_at": "2026-12-05T23:54:02+00:00",
+      "commit": "-",
+      "checks": 1
     }
   },
   "macos-rosetta": {
@@ -787,11 +1443,11 @@
       },
       "fd.timerfd-one-shot": {
         "result": "PASS",
-        "time": 1796459905.667417
+        "time": 1796495256.021859
       },
       "fd.timerfd-periodic": {
         "result": "PASS",
-        "time": 1796459905.667417
+        "time": 1796495256.021859
       },
       "clock.nanosleep": {
         "result": "PASS",
@@ -883,12 +1539,204 @@
       },
       "fd.opath-ioctl-getdents": {
         "result": "PASS",
-        "time": 1796486169.839257
+        "time": 1796489618.312564
+      },
+      "net.unix-address-types": {
+        "result": "PASS",
+        "time": 1796488083.485038
+      },
+      "net.unix-cmsg-truncation": {
+        "result": "PASS",
+        "time": 1796488793.065666
+      },
+      "net.unix-passcred-capture": {
+        "result": "PASS",
+        "time": 1796488528.321852
+      },
+      "net.unix-empty-rights": {
+        "result": "PASS",
+        "time": 1796488289.904398
+      },
+      "net.unix-peercred": {
+        "result": "PASS",
+        "time": 1796488528.321852
+      },
+      "net.unix-zero-recv": {
+        "result": "PASS",
+        "time": 1796494802.076086
+      },
+      "net.unix-queue-ioctl": {
+        "result": "PASS",
+        "time": 1796489107.728227
+      },
+      "net.unix-procfd-open": {
+        "result": "PASS",
+        "time": 1796489618.312564
+      },
+      "net.unix-recvmmsg": {
+        "result": "PASS",
+        "time": 1796494802.076086
+      },
+      "net.udp-recvmmsg": {
+        "result": "PASS",
+        "time": 1796506245.459273
+      },
+      "net.tcp-recvmmsg": {
+        "result": "PASS",
+        "time": 1796508343.140581
+      },
+      "net.inet-socket-timeout": {
+        "result": "PASS",
+        "time": 1796494802.076086
+      },
+      "net.unix-socket-timeout": {
+        "result": "PASS",
+        "time": 1796494802.076086
+      },
+      "net.sendmmsg": {
+        "result": "PASS",
+        "time": 1796494802.076086
+      },
+      "net.socket-low-water": {
+        "result": "PASS",
+        "time": 1796495854.274739
+      },
+      "net.tcp-low-water": {
+        "result": "PASS",
+        "time": 1796498803.442001
+      },
+      "net.tcp-low-water-local": {
+        "result": "PASS",
+        "time": 1796495256.021859
+      },
+      "net.socket-identity": {
+        "result": "PASS",
+        "time": 1796496541.669548
+      },
+      "net.socket-linger": {
+        "result": "PASS",
+        "time": 1796498343.108691
+      },
+      "net.tcp-queued-bytes": {
+        "result": "PASS",
+        "time": 1796499322.355102
+      },
+      "net.tcp-reset-error": {
+        "result": "PASS",
+        "time": 1796499322.355102
+      },
+      "net.tcp-reset-buffered": {
+        "result": "FAIL",
+        "time": 1796498343.108691
+      },
+      "net.tcp-inq": {
+        "result": "PASS",
+        "time": 1796508343.140581
+      },
+      "net.tcp-timestamp": {
+        "result": "FAIL",
+        "time": 1796500214.148242
+      },
+      "net.udp-timestamp": {
+        "result": "PASS",
+        "time": 1796506245.459273
+      },
+      "net.udp-queued-datagram": {
+        "result": "PASS",
+        "time": 1796500708.264398
+      },
+      "net.udp-shutdown": {
+        "result": "PASS",
+        "time": 1796501973.57569
+      },
+      "net.udp-destination": {
+        "result": "PASS",
+        "time": 1796502664.931728
+      },
+      "net.udp-error-ready": {
+        "result": "PASS",
+        "time": 1796506245.459273
+      },
+      "net.udp-error-queued": {
+        "result": "PASS",
+        "time": 1796506245.459273
+      },
+      "net.udp-queued-peer": {
+        "result": "PASS",
+        "time": 1796506245.459273
+      },
+      "net.udp-rcvbuf": {
+        "result": "PASS",
+        "time": 1796506245.459273
+      },
+      "net.udp-rcvbuf-maximum": {
+        "result": "PASS",
+        "time": 1796506245.459273
+      },
+      "net.tcp-trunc": {
+        "result": "PASS",
+        "time": 1796508768.186641
+      },
+      "net.tcp-trunc-large": {
+        "result": "PASS",
+        "time": 1796508768.186641
+      },
+      "net.tcp-receive-large": {
+        "result": "PASS",
+        "time": 1796508768.186641
+      },
+      "net.tcp-read-large": {
+        "result": "PASS",
+        "time": 1796508768.186641
+      },
+      "net.tcp-connect-state": {
+        "result": "PASS",
+        "time": 1796513334.896281
+      },
+      "net.tcp-connect-refusal": {
+        "result": "PASS",
+        "time": 1796513334.896281
+      },
+      "net.tcp-bind-lifecycle": {
+        "result": "PASS",
+        "time": 1796513334.896281
+      },
+      "net.tcp-refused-bind-release": {
+        "result": "PASS",
+        "time": 1796513334.896281
+      },
+      "net.tcp-inherited-bind-release": {
+        "result": "PASS",
+        "time": 1796513334.896281
+      },
+      "net.tcp-refusal-disconnect": {
+        "result": "PASS",
+        "time": 1796513334.896281
+      },
+      "net.tcp-inherited-listener": {
+        "result": "PASS",
+        "time": 1796513334.896281
+      },
+      "net.tcp-inherited-death": {
+        "result": "PASS",
+        "time": 1796513334.896281
+      },
+      "net.tcp-inherited-kill": {
+        "result": "PASS",
+        "time": 1796513334.896281
+      },
+      "process.waitid-events": {
+        "result": "PASS",
+        "time": 1796514250.684136
+      },
+      "process.wait-owner": {
+        "result": "PASS",
+        "time": 1796514847.644879
       }
     },
     "last_pass": {
-      "time": 1796486169.839257,
-      "finished_at": "2026-12-05T15:56:09+00:00",
+      "time": 1796514847.644879,
+      "finished_at": "2026-12-05T23:54:07+00:00",
       "commit": "-",
       "checks": 1
     }

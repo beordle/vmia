@@ -67,9 +67,9 @@ typedef struct KernelEpollRegistry {
 void kernel_epoll_registry_init(KernelEpollRegistry *reg, GuestFdTable *files,
                                 KernelBlockHooks hooks, KernelHostPollOps host_poll);
 void kernel_epoll_on_file_destroy(KernelEpollRegistry *reg, const GuestFileDescription *file);
-// In a host process just forked: gives back the references that the other threads' epoll_wait and
-// poll held as they slept (POSIX hosts only).
-void kernel_epoll_forked(void);
+// In the child of a POSIX fork, reset epoll control queues and release references held by the
+// parent's sleeping epoll_wait and poll threads.
+void kernel_epoll_forked(KernelEpollRegistry *reg);
 
 // Pure core eventfd2 & timerfd (zero host pipes, zero background threads).
 int64_t kernel_eventfd_create(GuestFdTable *table, uint32_t initial, unsigned flags);
