@@ -149,8 +149,6 @@ enum {
     STACK_BYTES = 8 << 20,
     DISPATCH_STACK_BYTES = 1 << 20, // where engine code and the kernel layer run, per thread
     HOST_THREAD_STACK_BYTES = DISPATCH_STACK_BYTES + (256 << 10),
-    ARCH_SET_FS = 0x1002,
-    ARCH_GET_FS = 0x1003,
     EXIT_WORKER_FAILURE = 125,
 };
 // The guest's window is [GUEST_BASE, MM_ARENA_END): core/mm/mm.h's arena, where the guest's memory
@@ -321,21 +319,6 @@ static int64_t map(GuestFdTable *table, const uint64_t args[6]) {
     return result;
 }
 
-static int64_t arch_control(LinuxGuestThread *thread, uint64_t code, uint64_t argument) {
-    switch (code) {
-    case ARCH_SET_FS:
-        if (argument >= worker.space.high) return -LINUX_EPERM;
-        thread->guest_fs = argument; // the engine gives it to guest code on return
-        return 0;
-    case ARCH_GET_FS:
-        if (!writable(argument, sizeof(uint64_t))) return -LINUX_EFAULT;
-        memcpy((void *)(uintptr_t)argument, &thread->guest_fs, sizeof(uint64_t));
-        return 0;
-    default:
-        // ARCH_SET_GS and the rest: the engine keeps its thread block in the GS base.
-        return -LINUX_EINVAL;
-    }
-}
 
 // Whether the host kernel keeps its clocks on the TSC: it found the TSC synchronized between CPUs
 // and steady, so the vDSO's clocks may read it too (x86_shadow_vdso_counter).
@@ -877,7 +860,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_MINCORE: return linux_memory_mincore(&worker.space, args[0], args[1], args[2]);
     case GUEST_MSYNC: return linux_memory_sync(&worker.space, args[0], args[1], args[2]);
     case GUEST_BRK: return (int64_t)linux_memory_brk(&worker.space, args[0]);
-    case GUEST_ARCH_PRCTL: return arch_control(thread, args[0], args[1]);
+    case GUEST_ARCH_PRCTL: return worker.engine->arch_prctl(thread, args[0], args[1]);
     case GUEST_SET_TID_ADDRESS: // core/ answers with the guest tid
         thread->clear_child_tid = (uint32_t *)(uintptr_t)args[0];
         return 0;

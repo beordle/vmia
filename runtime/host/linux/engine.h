@@ -123,6 +123,9 @@ typedef struct {
     // In the handler of LINUX_KICK_SIGNAL on the kicked thread, with the handler's ucontext_t:
     // sends the thread on toward its safe point from where the signal interrupted it.
     void (*interrupted)(LinuxGuestThread *thread, void *context);
+    // arch_prctl(2) of `thread`, in its system call: the FS base it sets is the thread's guest_fs
+    // afterwards. Returns what the call returns.
+    int64_t (*arch_prctl)(LinuxGuestThread *thread, uint64_t code, uint64_t argument);
 } LinuxEngine;
 
 extern const LinuxEngine linux_shadow_engine;
