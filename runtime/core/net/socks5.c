@@ -99,7 +99,7 @@ void kernel_socks5_fail(KernelSocks5 *socks, int error) {
     socks->error = error;
 }
 
-void kernel_socks5_start(KernelSocks5 *socks, const KernelSocksProxy *proxy, KernelSocks5Command command,
+void kernel_socks5_start(KernelSocks5 *socks, const KernelEgressProxy *proxy, KernelSocks5Command command,
                          const KernelNetEndpoint *destination) {
     *socks = (KernelSocks5){.proxy = proxy, .command = (uint8_t)command, .destination = *destination};
     uint8_t *out = socks->buffer;
@@ -135,7 +135,7 @@ static void send_request(KernelSocks5 *socks) {
 }
 
 static void send_credentials(KernelSocks5 *socks) {
-    const KernelSocksProxy *proxy = socks->proxy;
+    const KernelEgressProxy *proxy = socks->proxy;
     size_t user = strnlen(proxy->username, 255), password = strnlen(proxy->password, 255), at = 0;
     uint8_t *out = socks->buffer;
     out[at++] = AUTH_VERSION;

@@ -7,6 +7,7 @@
 #include "fork.h"
 #include "snapshot.h"
 #include "../../core/net/dns.h"
+#include "../../core/net/egress.h"
 
 #include <objbase.h>
 #include <sddl.h>
@@ -32,7 +33,7 @@ typedef enum { SANDBOX_APPCONTAINER, SANDBOX_NONE } SandboxMode;
 typedef struct {
     WindowsWorkerOptions worker;
     SandboxMode sandbox;
-    int network;
+    int network; // the AppContainer's network capabilities: unless the egress setting is deny
     int audio;
     WindowsSerialConfig serial;
 } Launch;
@@ -621,7 +622,7 @@ static int parse_dns(const wchar_t *value, WindowsWorkerOptions *worker) {
 }
 
 static const char USAGE[] =
-    "usage: elfrun run [--network] [--egress SETTING] [--dns RULES] [--cpu=BASELINE]\n"
+    "usage: elfrun run [--egress SETTING] [--dns RULES] [--cpu=BASELINE]\n"
     "                  [--insn-policy POLICY] [--rootfs PACK [--rootfs-writable | --rootfs-upper HOST_DIR]]\n"
     "                  [--user UID[:GID]] [--allow-setuid] [--sandbox=appcontainer|none]\n"
     "                  [--interp GUEST_PATH HOST_ELF] [--argv0 NAME] [--exec GUEST_PATH HOST_ELF] [--env-clear]\n"
@@ -636,11 +637,13 @@ static const char USAGE[] =
     "\n"
     "The guest gets the caller's environment, with PATH=/usr/bin:/bin and HOME=/root in place of the\n"
     "Windows values; --env-clear starts it empty, and each --env sets or passes one variable.\n"
-    "--egress says where the guest's network traffic goes: direct (the default), deny, or\n"
-    "socks5://[USER[:PASSWORD]@]HOST:PORT; the worker reaches a SOCKS5 server only with --network.\n"
+    "--egress says where the guest's network traffic goes: direct (the default), deny, or through a\n"
+    "proxy, socks5://[USER[:PASSWORD]@]HOST:PORT or http://[USER[:PASSWORD]@]HOST:PORT (TCP only);\n"
+    "the worker's AppContainer can reach the network unless it is deny (%ELFRUN_EGRESS% by default).\n"
     "--dns says what becomes of the guest's DNS queries: rules such as\n"
-    "'*.ads.example nxdomain; fake-ip:198.18.0.0/15' (fake-ip and remote need a socks5 --egress),\n"
-    "or rules:FILE; without it, queries go out as any other traffic.\n"
+    "'*.ads.example nxdomain; fake-ip:198.18.0.0/15' (fake-ip needs a proxy, remote a socks5 one),\n"
+    "or rules:FILE; \"\" for none (%ELFRUN_DNS% by default). Without it, queries go out as any other\n"
+    "traffic, or through a proxy are answered with fake-ip addresses the proxy resolves.\n"
     "--cpu shows the guest a CPU baseline (host, x86-64-v1 to x86-64-v4) and holds it to its\n"
     "instruction set; the default is the host's CPU.\n"
     "--insn-policy says what the guest's CPUID, RDTSC, RDTSCP, RDRAND, RDSEED and XGETBV do, for\n"
@@ -678,6 +681,45 @@ static int identity_from_environment(WindowsWorkerOptions *worker) {
     return 0;
 }
 
+// The caller's variable `name` (malloc'd); NULL when it has none.
+static wchar_t *caller_value(const wchar_t *name) {
+    DWORD capacity = GetEnvironmentVariableW(name, NULL, 0);
+    wchar_t *value = capacity ? malloc(capacity * sizeof(*value)) : NULL;
+    if (value && GetEnvironmentVariableW(name, value, capacity) + 1 != capacity) {
+        free(value);
+        value = NULL;
+    }
+    return value;
+}
+
+// The network options' defaults, from this process's environment: ELFRUN_EGRESS and ELFRUN_DNS,
+// as the Linux and macOS workers read them. Then the AppContainer's network capabilities, which
+// the egress setting alone decides (kernel_egress_reaches_outside), as it does on every host: the
+// guest reaches the network directly unless told otherwise, and deny keeps the worker off it as
+// well. A --restore without --egress keeps the snapshot's setting, which the worker applies.
+// Returns 0, or the status to exit with.
+static int network_from_environment(Launch *launch) {
+    WindowsWorkerOptions *worker = &launch->worker;
+    wchar_t *value;
+    if (!worker->egress && (value = caller_value(L"ELFRUN_EGRESS"))) {
+        worker->egress = windows_utf8_from_wide(value);
+        SecureZeroMemory(value, wcslen(value) * sizeof(*value)); // it may hold a proxy's credentials
+        free(value);
+        if (!worker->egress) return report("ELFRUN_EGRESS has no UTF-8 form", ERROR_NO_UNICODE_TRANSLATION);
+    }
+    if (!worker->dns && (value = caller_value(L"ELFRUN_DNS"))) {
+        int error = parse_dns(value, worker);
+        free(value);
+        if (error) return error;
+    }
+    KernelEgressConfig egress;
+    const char *message = kernel_egress_parse(worker->egress, &egress);
+    if (message) return report(message, ERROR_INVALID_PARAMETER);
+    launch->network = kernel_egress_reaches_outside(&egress);
+    SecureZeroMemory(&egress.proxy, sizeof(egress.proxy));
+    return 0;
+}
+
 // Reads the arguments of `elfrun run` (argv[2] on) into `request`. Returns 0, or the status to
 // exit with.
 static int parse_run(RunRequest *request, int argc, wchar_t **argv) {
@@ -699,9 +741,7 @@ static int parse_run(RunRequest *request, int argc, wchar_t **argv) {
     while (!error && program < argc && argv[program][0] == L'-' && argv[program][1] == L'-') {
         const wchar_t *option = argv[program++];
         if (!wcscmp(option, L"--")) break;
-        if (!wcscmp(option, L"--network")) {
-            request->launch.network = 1;
-        } else if (!wcscmp(option, L"--audio")) {
+        if (!wcscmp(option, L"--audio")) {
             request->launch.audio = 1;
         } else if (!wcscmp(option, L"--serial")) {
             if (argc - program < 2) error = report("--serial expects COMn and a guest device", ERROR_INVALID_PARAMETER);
@@ -812,6 +852,7 @@ static int parse_run(RunRequest *request, int argc, wchar_t **argv) {
         }
     }
     if (!error) error = identity_from_environment(worker);
+    if (!error) error = network_from_environment(&request->launch);
     if (!error && !clear_environment && !inherit_environment(&request->environment))
         error = report("read the caller's environment", GetLastError());
     for (size_t index = 0; !error && index < env_count; ++index)

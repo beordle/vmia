@@ -170,6 +170,10 @@ static void configured_route(const KernelEgress *egress, KernelEgressTransport t
     const KernelEgressConfig *config = (const KernelEgressConfig *)egress;
     const KernelNetEndpoint asked = *destination;
     *route = (KernelEgressRoute){.action = config->action, .error = config->error, .proxy = &config->proxy};
+    // An HTTP proxy carries TCP connections only: UDP has no route outside through it.
+    if (route->action == KERNEL_EGRESS_PROXY && config->proxy.kind == KERNEL_PROXY_HTTP &&
+        transport == KERNEL_EGRESS_DATAGRAM)
+        *route = (KernelEgressRoute){.action = KERNEL_EGRESS_REFUSE, .error = LINUX_ENETUNREACH};
     KernelDnsMapping mapping = {.address = kernel_net_endpoint_address(destination)};
     int64_t found = config->dns_map && destination->family != KERNEL_NET_NAME
                         ? config->dns_map->apply(config->dns_map, KERNEL_DNS_MAP_FIND, &mapping)
@@ -239,16 +243,30 @@ void kernel_egress_release(KernelEgressConfig *config) {
     config->dns = NULL;
 }
 
+// Through a proxy the guest's names are the proxy's to resolve: UDP may have no way through it
+// (HTTP's CONNECT), and a name server the guest reaches through it would see the instance's
+// queries from the proxy's network anyway. So unless the launcher says otherwise, the guest's
+// queries are answered with fake-ip addresses, which the proxy is asked for by name, and
+// localhost stays the guest's own.
+static const char proxied_default_rules[] = "localhost answer:127.0.0.1,::1; fake-ip";
+
+int kernel_egress_reaches_outside(const KernelEgressConfig *config) {
+    return config->action != KERNEL_EGRESS_REFUSE;
+}
+
 const char *kernel_egress_set_dns(KernelEgressConfig *config, const char *text, unsigned *line) {
     kernel_egress_release(config);
     *line = 0;
+    if (!text && config->action == KERNEL_EGRESS_PROXY) text = proxied_default_rules;
     if (!text || !*text) return NULL;
     KernelDnsRules *rules = malloc(sizeof(*rules));
     if (!rules) return "out of memory";
     const char *message = kernel_dns_rules_parse(text, rules, line);
-    if (!message && (rules->needs_proxy || rules->needs_map) && config->action != KERNEL_EGRESS_PROXY) {
-        message = rules->needs_map ? "fake-ip needs egress through a SOCKS5 server, which resolves the names"
-                                   : "remote needs egress through a SOCKS5 server";
+    int proxied = config->action == KERNEL_EGRESS_PROXY;
+    if (!message && ((rules->needs_map && !proxied) ||
+                     (rules->needs_proxy && (!proxied || config->proxy.kind != KERNEL_PROXY_SOCKS5)))) {
+        message = rules->needs_map && !proxied ? "fake-ip needs egress through a proxy, which resolves the names"
+                                               : "remote needs egress through a SOCKS5 server";
         *line = 0;
         kernel_dns_rules_free(rules);
     }
@@ -281,11 +299,11 @@ static const char *decode_credential(const char *text, size_t length, char out[2
             i += 2;
         }
         if (!c) return "credentials cannot contain NUL";
-        if (size == 255) return "a SOCKS5 username or password is at most 255 bytes";
+        if (size == 255) return "a proxy username or password is at most 255 bytes";
         out[size++] = (char)c;
     }
     out[size] = 0;
-    return size ? NULL : "a SOCKS5 username or password cannot be empty";
+    return size ? NULL : "a proxy username or password cannot be empty";
 }
 
 const char *kernel_egress_parse(const char *spec, KernelEgressConfig *config) {
@@ -297,11 +315,22 @@ const char *kernel_egress_parse(const char *spec, KernelEgressConfig *config) {
         config->error = LINUX_ENETUNREACH;
         return NULL;
     }
-    static const char scheme[] = "socks5://";
-    if (strncmp(spec, scheme, sizeof(scheme) - 1)) return "egress must be direct, deny or socks5://[USER[:PASSWORD]@]HOST:PORT";
-    const char *authority = spec + sizeof(scheme) - 1;
+    static const struct {
+        const char *scheme;
+        uint8_t kind;
+    } schemes[] = {{"socks5://", KERNEL_PROXY_SOCKS5}, {"http://", KERNEL_PROXY_HTTP}};
+    const char *authority = NULL;
+    for (size_t i = 0; i < sizeof(schemes) / sizeof(schemes[0]) && !authority; ++i) {
+        size_t length = strlen(schemes[i].scheme);
+        if (!strncmp(spec, schemes[i].scheme, length)) {
+            authority = spec + length;
+            config->proxy.kind = schemes[i].kind;
+        }
+    }
+    if (!authority)
+        return "egress must be direct, deny, socks5://[USER[:PASSWORD]@]HOST:PORT or http://[USER[:PASSWORD]@]HOST:PORT";
     const char *at = strrchr(authority, '@');
-    KernelSocksProxy *proxy = &config->proxy;
+    KernelEgressProxy *proxy = &config->proxy;
     if (at) {
         const char *colon = memchr(authority, ':', (size_t)(at - authority));
         const char *user_end = colon ? colon : at;
@@ -310,8 +339,10 @@ const char *kernel_egress_parse(const char *spec, KernelEgressConfig *config) {
         if (message) return message;
         authority = at + 1;
     }
-    if (kernel_net_parse_endpoint(authority, strlen(authority), 0, &proxy->server))
-        return "the SOCKS5 server must be IPV4:PORT or [IPV6]:PORT, with a port of 1..65535";
+    size_t length = strlen(authority);
+    if (length && authority[length - 1] == '/') --length; // a URL's root, as proxy settings often end
+    if (kernel_net_parse_endpoint(authority, length, 0, &proxy->server))
+        return "the proxy must be IPV4:PORT or [IPV6]:PORT, with a port of 1..65535";
     config->action = KERNEL_EGRESS_PROXY;
     return NULL;
 }

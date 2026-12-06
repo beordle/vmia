@@ -6,7 +6,7 @@
 // instance's egress handler is asked at the system calls that pick a destination: connect of a
 // TCP socket, and sendto, sendmsg and connect of a UDP socket. For each destination it answers
 // direct (the plain host socket, as without a handler), through a proxy (a SOCKS5 server,
-// core/net/socks5.h), or refused. Loopback destinations and AF_UNIX sockets never reach it. It
+// core/net/socks5.h, or an HTTP proxy's CONNECT, core/net/http_connect.h), or refused. Loopback destinations and AF_UNIX sockets never reach it. It
 // also sees every DNS query on its way to a name server first (dns_query), which the configured
 // handler gives its DNS strategies (core/net/dns.h).
 //
@@ -60,18 +60,27 @@ typedef enum {
     KERNEL_EGRESS_REFUSE, // the call fails with route.error
 } KernelEgressAction;
 
-// A SOCKS5 server (RFC 1928): its address (an IPv4 or IPv6 address, never a name), and the
-// username and password of RFC 1929; an empty username offers no authentication.
+// What a proxy speaks: SOCKS5 (RFC 1928; core/net/socks5.h), which carries TCP connections and UDP
+// datagrams, or HTTP's CONNECT (RFC 9110, section 9.3.6; core/net/http_connect.h), which carries
+// TCP connections only.
+typedef enum {
+    KERNEL_PROXY_SOCKS5 = 0,
+    KERNEL_PROXY_HTTP = 1,
+} KernelProxyKind;
+
+// A proxy server: what it speaks, its address (an IPv4 or IPv6 address, never a name), and a
+// username and password (RFC 1929's, or HTTP's Basic scheme); an empty username offers none.
 typedef struct {
+    uint8_t kind; // KernelProxyKind
     KernelNetEndpoint server;
     char username[256];
     char password[256];
-} KernelSocksProxy;
+} KernelEgressProxy;
 
 typedef struct {
     KernelEgressAction action;
     int error;                     // REFUSE: a positive Linux errno
-    const KernelSocksProxy *proxy; // PROXY; lives as long as the handler
+    const KernelEgressProxy *proxy; // PROXY; lives as long as the handler
 } KernelEgressRoute;
 
 // What the DNS hook makes of one query (KernelEgress.dns_query).
@@ -155,7 +164,7 @@ typedef struct {
     KernelEgress egress;       // route and dns_query of this handler
     KernelEgressAction action;
     int error;                 // REFUSE
-    KernelSocksProxy proxy;    // PROXY
+    KernelEgressProxy proxy;    // PROXY
     // The DNS rules (owned); NULL: none, and every query is routed as any datagram. They are
     // replaced as a whole; what they gave out is in the instance's table, `dns_map`.
     struct KernelDnsRules *dns;
@@ -170,14 +179,26 @@ typedef struct {
 //   socks5://[USER[:PASSWORD]@]HOST:PORT    every destination through this SOCKS5 server; HOST
 //                                           is an IPv4 address or a bracketed IPv6 address; USER
 //                                           and PASSWORD may use %XX escapes
+//   http://[USER[:PASSWORD]@]HOST:PORT      every TCP destination through this HTTP proxy's
+//                                           CONNECT, as HOST and USER above; UDP has no way
+//                                           through it, and is refused with ENETUNREACH
 // Returns NULL, or a message saying what is wrong with it. It starts `config` afresh, without DNS
 // rules: set those after it.
 const char *kernel_egress_parse(const char *spec, KernelEgressConfig *config);
 
-// Reads the DNS setting: the rules of kernel_dns_rules_parse (NULL or "": none, as before there
-// were rules). Checks them against the egress action: remote and fake-ip need a SOCKS5 server,
-// which resolves fake-ip's names. Returns NULL, or what is wrong, with *line its statement's line.
+// Reads the DNS setting: the rules of kernel_dns_rules_parse; "": none, and every query is routed
+// as any datagram. NULL: the default of the egress action, the same on every host: none for direct
+// and deny; through a proxy, "localhost answer:127.0.0.1,::1; fake-ip", so that the proxy resolves
+// the guest's names. Checks the rules against the egress action: fake-ip needs a proxy, which
+// resolves its names; remote needs a SOCKS5 server. Returns NULL, or what is wrong, with *line its
+// statement's line.
 const char *kernel_egress_set_dns(KernelEgressConfig *config, const char *rules, unsigned *line);
+
+// Whether the instance's traffic reaches anything outside it: everything but deny. A host whose
+// sandbox has a network permission of its own (the Windows AppContainer's network capabilities)
+// grants it from this, so the egress setting alone says whether the guest has a network, on every
+// host.
+int kernel_egress_reaches_outside(const KernelEgressConfig *config);
 
 // Gives the handler the instance's name table (Instance.dns_map; NULL where there is none), set to
 // the pools of the rules' fake-ip. Returns NULL, or what is wrong: fake-ip without a table, or a
