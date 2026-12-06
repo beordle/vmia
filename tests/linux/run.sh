@@ -1122,6 +1122,14 @@ snapshot_run "$test_name" ready env ELFRUN_CPU=x86-64-v2 "$worker" "$out/snapsho
 touch "$out/$test_name.go"
 expect "$test_name" 0 "$worker" --restore "$out/$test_name.snap"
 expect_line "$test_name" stdout PASSED
+# System V IPC (runtime/refactor/28-sysv-ipc.md): the instance's records, a segment's bytes in the
+# tmpfs section, its attaches as the tmpfs file's mappings.
+test_name=shadow-snapshot-sysv
+rm -f "$out/$test_name.go"
+snapshot_run "$test_name" ready env ELFRUN_CPU=x86-64-v2 "$worker" "$out/snapshot" sysv "$out/$test_name.go"
+touch "$out/$test_name.go"
+expect "$test_name" 0 "$worker" --restore "$out/$test_name.snap"
+expect_line "$test_name" stdout PASSED
 test_name=snapshot-same-cpu
 snapshot_run "$test_name" 'count 5' env ELFRUN_CPU=host ELFRUN_SNAPSHOT_SAME_CPU=1 "$worker" "$out/snapshot" counter 60
 expect "$test_name" 0 "$worker" --restore "$out/$test_name.snap"

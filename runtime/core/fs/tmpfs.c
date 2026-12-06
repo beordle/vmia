@@ -1138,7 +1138,10 @@ static int file_describe(void *object, char *out, size_t capacity) {
     KernelTmpFs *fs = file->fs;
     lock(fs);
     const Node *node = node_at(fs, file->node);
-    int length = node->memfd ? snprintf(out, capacity, "/memfd:%s (deleted)", entry_at(fs, node->entry)->name) : -1;
+    const char *label = node->memfd ? entry_at(fs, node->entry)->name : NULL;
+    int length = !label ? -1
+                 : node->sysv ? snprintf(out, capacity, "/%s (deleted)", label)
+                              : snprintf(out, capacity, "/memfd:%s (deleted)", label);
     unlock(fs);
     return length < 0 ? -LINUX_ENOENT : (size_t)length >= capacity ? -LINUX_ENAMETOOLONG : 0;
 }
@@ -2034,6 +2037,171 @@ int kernel_tmpfs_text_create(Instance *instance, const void *text, size_t size, 
     if (error) return error;
     *out = resource;
     return 1;
+}
+
+// ---- System V shared memory -----------------------------------------------------------------------
+
+static uint32_t node_of_ino(const KernelTmpFs *fs, uint64_t ino);
+
+// The instance's view of its store's mount `mount` (by index, or by `name` when `mount` is -1,
+// made when `make`), locked through `view`; NULL with *error.
+static KernelTmpFs *segment_fs(Instance *instance, KernelTmpFs *view, int mount, const char *name, int make,
+                               int *error) {
+    *error = 0;
+    if (!instance || !instance->tmpfs || !instance->tmpfs_rights_views) {
+        *error = -LINUX_ENOSYS;
+        return NULL;
+    }
+    *view = (KernelTmpFs){.store = instance->tmpfs, .table = instance->processes, .instance = instance};
+    lock(view);
+    if (mount < 0) mount = find_mount(view, name, make, 0);
+    else if (mount >= KERNEL_TMPFS_MOUNTS || !instance->tmpfs->mounts[mount].name[0]) mount = -LINUX_ENOENT;
+    if (mount < 0) {
+        *error = mount;
+        unlock(view);
+        return NULL;
+    }
+    KernelTmpFs *fs = &instance->tmpfs_rights_views[mount];
+    if (!fs->store) {
+        *fs = *view;
+        fs->mount = (uint32_t)mount;
+    }
+    return fs;
+}
+
+int kernel_tmpfs_segment_create(Instance *instance, uint64_t size, int32_t key, uint32_t *mount, uint64_t *ino,
+                                uint64_t *identity) {
+    KernelTmpFs view;
+    int error;
+    KernelTmpFs *fs = segment_fs(instance, &view, -1, "/dev/shm", 1, &error);
+    if (!fs) return error;
+    uint32_t index = node_new(fs, fs->mount + 1, MODE_REGULAR | 0600, 0); // its reference is the caller's
+    if (!index) error = -LINUX_ENOSPC;
+    else {
+        char label[16];
+        snprintf(label, sizeof(label), "SYSV%08x", (uint32_t)key);
+        Node *node = node_at(fs, index);
+        node->memfd = 1;
+        node->sysv = 1;
+        node->seals = SEAL_SEAL;
+        node->entry = entry_new(fs, root_of(fs), label);
+        error = node->entry ? resize(fs, index, size) : -LINUX_ENOSPC;
+        if (error) node_unref(fs, index);
+        else {
+            *mount = fs->mount;
+            *ino = node->ino;
+            *identity = identity_of(fs, node);
+        }
+    }
+    unlock(&view);
+    return error;
+}
+
+void kernel_tmpfs_segment_release(Instance *instance, uint32_t mount, uint64_t ino) {
+    KernelTmpFs view;
+    int error;
+    KernelTmpFs *fs = segment_fs(instance, &view, (int)mount, NULL, 0, &error);
+    if (!fs) return;
+    uint32_t index = node_of_ino(fs, ino);
+    if (index && node_at(fs, index)->refcount) node_unref(fs, index);
+    unlock(&view);
+}
+
+// A node only mappings held (on the mapped_only list) is held again by whoever opens it.
+static void revive(KernelTmpFs *fs, uint32_t index) {
+    for (uint32_t *link = &fs->store->mapped_only; *link; link = &node_at(fs, *link)->next_free)
+        if (*link == index) {
+            *link = node_at(fs, index)->next_free;
+            node_at(fs, index)->next_free = 0;
+            return;
+        }
+}
+
+int kernel_tmpfs_segment_open(Instance *instance, uint32_t mount, uint64_t ino, int writable, GuestFdResource *out) {
+    KernelTmpFs view;
+    int error;
+    KernelTmpFs *fs = segment_fs(instance, &view, (int)mount, NULL, 0, &error);
+    if (!fs) return error;
+    reap_mapped_nodes(fs);
+    uint32_t index = node_of_ino(fs, ino);
+    if (!index || !node_at(fs, index)->sysv) error = -LINUX_ENOENT;
+    else {
+        if (!node_at(fs, index)->refcount) revive(fs, index);
+        unsigned flags = writable ? KOPEN_RDWR : KOPEN_RDONLY;
+        KernelOpened opened;
+        error = file_new(fs, index, 0, flags, &opened);
+        if (!error) {
+            TmpFile *file = opened.resource.metadata;
+            file->access_flags = flags;
+            file->state = (KernelTmpFileState){.flags = flags};
+            *out = opened.resource;
+        }
+    }
+    unlock(&view);
+    return error;
+}
+
+const char *kernel_tmpfs_segment_mount(Instance *instance, uint32_t mount) {
+    if (!instance || !instance->tmpfs || mount >= KERNEL_TMPFS_MOUNTS || !instance->tmpfs->mounts[mount].name[0])
+        return NULL;
+    return instance->tmpfs->mounts[mount].name;
+}
+
+int kernel_tmpfs_segment_adopt(Instance *instance, const char *name, uint64_t ino, int32_t key, int hold,
+                               uint32_t *mount, uint64_t *identity) {
+    KernelTmpFs view;
+    int error;
+    KernelTmpFs *fs = segment_fs(instance, &view, -1, name, 0, &error);
+    if (!fs) return error;
+    uint32_t index = node_of_ino(fs, ino);
+    if (!index || !is_type(node_at(fs, index), MODE_REGULAR)) error = -LINUX_EINVAL;
+    else {
+        // The tmpfs's restore made it an unnamed file: it is a segment's again, with its label.
+        Node *node = node_at(fs, index);
+        if (!node->entry) {
+            char label[16];
+            snprintf(label, sizeof(label), "SYSV%08x", (uint32_t)key);
+            node->entry = entry_new(fs, root_of(fs), label);
+        }
+        node->memfd = node->sysv = 1;
+        node->seals = SEAL_SEAL;
+        if (hold) {
+            if (!node->refcount) revive(fs, index);
+            ++node->refcount;
+        }
+        *mount = fs->mount;
+        *identity = identity_of(fs, node);
+    }
+    unlock(&view);
+    return error;
+}
+
+int kernel_tmpfs_segment_object(Instance *instance, uint32_t mount, uint64_t ino, uint64_t end, int64_t *handle,
+                                uint64_t *capacity, uint64_t *identity) {
+    KernelTmpFs view;
+    int error;
+    KernelTmpFs *fs = segment_fs(instance, &view, (int)mount, NULL, 0, &error);
+    if (!fs) return error;
+    uint32_t index = node_of_ino(fs, ino);
+    error = index ? memory_object_locked(fs, index, end, handle, capacity, identity) : -LINUX_ENOENT;
+    unlock(&view);
+    return error;
+}
+
+int kernel_tmpfs_segment_write(Instance *instance, uint32_t mount, uint64_t ino, const void *bytes, uint64_t size,
+                               uint64_t offset) {
+    KernelTmpFs view;
+    int error;
+    KernelTmpFs *fs = segment_fs(instance, &view, (int)mount, NULL, 0, &error);
+    if (!fs) return error;
+    uint32_t index = node_of_ino(fs, ino);
+    unsigned char *target = NULL;
+    error = !index ? -LINUX_ENOENT : offset > UINT64_MAX - size ? -LINUX_EINVAL
+                                                                 : view_of(fs, index, offset + size, &target);
+    if (!error && offset + size > node_at(fs, index)->size) error = -LINUX_EINVAL;
+    if (!error) memcpy(target + offset, bytes, (size_t)size);
+    unlock(&view);
+    return error;
 }
 
 void kernel_tmpfs_process_exit(KernelTmpFs *fs) {

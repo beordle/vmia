@@ -114,7 +114,7 @@
 | tmpfs 文件、`shm_open` 对象的映射 | inode | 节点在实例共享内存，字节在 broker 保管的 memfd，是（`mmap-coherent-tmpfs`、`tests/linux/shm.c`） | section，是 | 否（码，见 2.6） | REGION 种类 1（挂载名、inode、偏移），字节在 TMPFS 节，每个对象一次，跨宿主可以 | `tmpfs` 的 `Mappable` |
 | 宿主文件的共享映射，和 `write()` 一致 | inode（页缓存） | 宿主，是 | section 视图和 `WriteFile` 走同一缓存，是（smoke 的 `mmap-shared-coherent`）；文件变长后旧映射看不到新部分（90-known-defects.md） | 宿主，是（码） | 拍摄拒绝 | `Mappable` 是文件的 |
 | memfd | inode | 否：`memfd_create` 是 `ENOSYS`（`memfd-fork`、`memfd-scm`） | 否，`ENOSYS` | 宿主临时文件（`host/darwin/darwin_guest.c:485`），`fork` 共享（码） | — | `memfd` 是一个 tmpfs 文件 |
-| SysV 共享内存、信号量、消息队列 | 实例（IPC 命名空间） | 否：`ENOSYS`（`sysv-shm-fork`、`sysv-sem-fork`、`sysv-msg-fork`） | 否：`ENOSYS`（`core/ipc/sysvipc.c` 只在 `[core-macos]`） | 部分（码）：一个实例共享的宿主文件 `/tmp/.vmia-sysvipc`（`host/darwin/darwin_guest.c:1131`）上的定长区，跨进程可见；阻塞的 `semop`/`msgrcv` 每毫秒轮询（`core/ipc/sysvipc.c:333`），`SEM_UNDO` 不做 | 不存 | `pkg/sentry/kernel/shm`、`semaphore`（`SEM_UNDO` 没做，`semaphore.go:686` 的 TODO） |
+| SysV 共享内存、信号量、消息队列 | 实例（IPC 命名空间） | 是（G7 已修，28-sysv-ipc.md：`sysv-*` 通过） | 是（同左） | 是，同一份 core 实现（码；在实例里时有共享内存） | 存（`SNAPSHOT_SYSV_IPC` 版本 1，段随 tmpfs） | `pkg/sentry/kernel/shm`、`semaphore`（`SEM_UNDO` 没做，`semaphore.go:686` 的 TODO） |
 | `SEM_UNDO` | 进程（undo 记录），作用在实例对象上 | 否（`sysv-sem-undo`） | 否 | 否（码） | — | 没做 |
 | POSIX 消息队列 | 实例 | 否：`ENOSYS`（`mqueue`） | 否 | 否（码） | — | `pkg/sentry/kernel/mq` |
 
@@ -152,7 +152,7 @@
 | G4 | core 自己记的锁 | Linux x86-64 的 tmpfs 和 Windows x64 的 tmpfs、宿主磁盘文件接入实例表。macOS OFD 锁等 G11 | 跨进程互斥 | 探针 |
 | G5 | 宿主描述的状态标志是每个进程的 | Windows x64 | 子进程对继承的管道或文件设 `O_NONBLOCK`/`O_APPEND`，父进程看不到（或者反过来）；少见但难查 | 探针 |
 | G6 | `SCM_RIGHTS` 传不了进程级对象 | Linux、Windows | Linux x86-64 和 Windows x64 已支持 tmpfs 普通文件、eventfd、tmpfs FIFO、timerfd、memfd 和使用实例关注表的 epoll。Linux x86-64 和 Windows x64 已能传递 TCP listener、已连接 TCP 和 UDP。`/dev` 的设备和 signalfd 按 5.6 的"只有身份和状态标志的文件"传递。含进程内关注项的 epoll 返回 `EOPNOTSUPP` | 探针；90-known-defects.md 已列 |
-| G7 | 没有 SysV IPC 和 POSIX 消息队列 | Linux、Windows（macOS 有实例共享的一份，无 `SEM_UNDO`，轮询） | 明确失败（`ENOSYS`），多数程序有退路；macOS 上进程死后信号量不复原 | 探针；macOS 码 |
+| G7 | 没有 POSIX 消息队列（SysV IPC 已修：28-sysv-ipc.md） | Linux、Windows、macOS | 明确失败（`ENOSYS`），多数程序有退路 | 探针 |
 | G8 | 没有 memfd | Linux、Windows | 明确失败（`ENOSYS`）；Chromium、Wayland、systemd 有退路但走慢路径 | 探针 |
 | G9 | 别的进程的属性、rlimit、间隔定时器、pidfd | 全部 | `setrlimit` 悄悄不生效（`ulimit -n` 无效）；`setitimer` `ENOSYS`；`prlimit -p` 失败 | 探针 |
 | G10 | inotify 永不触发 | 全部 | 文件监视的程序（编辑器、构建监视）不刷新，悄悄 | 探针 |
@@ -307,7 +307,7 @@ Linux 宿主文件继续通过宿主内核加锁。Windows x64 的磁盘锁在�
 - **宿主文件的实例描述随 SCM_RIGHTS 传递**：宿主文件经 broker 传的是句柄；描述是实例级的宿主文件（宿主 FIFO 的就绪、Windows 上共享的状态标志和锁、无名文件的最后引用）同时带上它的描述号（`KernelUnixRight.description` 不再和 broker 持有号共用一个 union，任何种类的在途引用都可以带描述，在途和收据的记账统一）。接收方在包装表里找到已有的包装就复用它，否则用句柄造出文件后接入描述（`KernelFileOps.description`、`join_description`）。
 - **宿主目录里的无名文件（`open(O_TMPFILE)`）**：一个原语 `core/host_unnamed.h`，三种宿主各自实现，对 guest 的行为一致：目录里列不出、链接数 0、`/proc/self/fd` 显示 `目录/#INO (deleted)`、能经 fork/exec/SCM_RIGHTS 共享、`linkat` 跟随 `/proc/self/fd/N`（或 `AT_EMPTY_PATH`）给它起名且仍是同一个文件、带 `O_EXCL` 的永远不能起名、最后一个引用关闭时消失。只有 Linux 能给没有名字的文件再起名，所以别的宿主让它在同一卷上留一个暂存名，起名时撤掉：Linux 用宿主的 `O_TMPFILE`；Windows 在目录里建隐藏、临时、关闭即删的文件，宿主名在 namecodec 保留的 `.vu~` 名字空间里（没有 guest 名编码成它，它也解码不成 guest 名，所以列目录和查找天然看不到），崩溃后由宿主删除；macOS 放在目录所在卷的临时项目里（用户临时目录或该卷的 `.TemporaryItems`），最后引用由实例描述的持有者判断。核心的 `linkat` 跟随魔术链接时链接打开的文件本身（`KernelFsOps.link_file`），tmpfs 和 overlayfs 也实现了它。已知偏差：Windows 不保存新文件的权限位（与普通新建文件相同）；macOS 上从别的进程收到的无名文件，`/proc/self/fd` 只显示 `/#INO (deleted)`（不知道原目录）。探针：`tests/linux/tmpfile.c`（Linux worker 对比宿主内核；Windows worker 在 Wine 下手工对比过）。
 - **G8 memfd**：Linux x86-64 和 Windows x64 从实例 tmpfs 创建无名节点，描述关联的标签显示为 `/memfd:NAME (deleted)`。封印位属于 inode，fork 和 SCM_RIGHTS 持有同一描述，最后一个 FD 关闭后共享映射保留节点。macOS 的实例接入见 G11。
-- **G7 SysV**：把 `core/ipc/sysvipc.c` 的定长区搬进 `KernelInstanceShared`（它已经没有指针，只是今天放在 macOS 的宿主文件里），段的内存是 `KOBJ_ANON_SHARED` 对象；`semop`/`msgrcv` 的等待换成门铃（去掉 1 ms 轮询）；`SEM_UNDO` 记录是进程级的，存在进程表的记录旁（进程死时 `kernel_instance_process_gone` 回放），这一点 gVisor 也没做。POSIX 消息队列同理，作为 `mqueue` 文件系统的节点。
+- **G7 SysV**（已完成，做法见 28-sysv-ipc.md：段不是 `KOBJ_ANON_SHARED` 对象而是实例 tmpfs 的无名文件，`SEM_UNDO` 记在 SysV 区里、在进程退出时应用；原计划如下）：把 `core/ipc/sysvipc.c` 的定长区搬进 `KernelInstanceShared`（它已经没有指针，只是今天放在 macOS 的宿主文件里），段的内存是 `KOBJ_ANON_SHARED` 对象；`semop`/`msgrcv` 的等待换成门铃（去掉 1 ms 轮询）；`SEM_UNDO` 记录是进程级的，存在进程表的记录旁（进程死时 `kernel_instance_process_gone` 回放），这一点 gVisor 也没做。POSIX 消息队列同理，作为 `mqueue` 文件系统的节点。
 - **G9**：rlimit 放进进程表的记录（今天只有 `RLIMIT_CORE` 在那里，`kernel_ptable_core_limit`），`prlimit` 别的 pid 就是查表加权限检查；`setpriority` 同样；间隔定时器是进程级的，Windows 和 Linux 共用 core 的定时线程或者 timerfd 的同一套"到期是时间的函数"；pidfd 是一个引用进程表记录（pid 加记录的代数）的描述。
 
 ### 5.7 G11 macOS 的实例

@@ -316,9 +316,8 @@ static void mapped_code(const GuestFdResource *host, uint64_t address, const uin
     x86_shadow_mapped_file(address, (args[1] + mask) & ~mask, args[5], &file);
 }
 
-static int64_t map_file(GuestFdTable *table, const uint64_t args[6]) {
-    const GuestFdResource *file = guest_fd_get(table, (int)(uint32_t)args[4]);
-    if (!file) return -LINUX_EBADF;
+// mmap of open file `file` (args[4], its descriptor, unused here).
+static int64_t map_open_file(const GuestFdResource *file, const uint64_t args[6]) {
     if (kernel_tmpfs_is_memfd(file)) return kernel_tmpfs_memfd_map(file, args, map_memfd, &worker.space);
     // The host file holds the pages (a FUSE passthrough open's is its backing file).
     const GuestFdResource *host = guest_resource_host_file(file);
@@ -344,7 +343,20 @@ static int64_t map_file(GuestFdTable *table, const uint64_t args[6]) {
 }
 
 static int64_t map(GuestFdTable *table, const uint64_t args[6]) {
-    int64_t result = args[3] & MAP_ANONYMOUS ? linux_memory_map(&worker.space, args, NULL) : map_file(table, args);
+    int64_t result;
+    if (args[3] & MAP_ANONYMOUS) result = linux_memory_map(&worker.space, args, NULL);
+    else {
+        const GuestFdResource *file = guest_fd_get(table, (int)(uint32_t)args[4]);
+        result = file ? map_open_file(file, args) : -LINUX_EBADF;
+    }
+    if (result >= 0 && (args[3] & MAP_TYPE) != MAP_PRIVATE) keep_shared_memory();
+    return result;
+}
+
+// GuestHost.map_file: shmat's mapping of a System V segment's file.
+static int64_t map_file(KernelTask *task, const GuestFdResource *file, const uint64_t args[6]) {
+    (void)task;
+    int64_t result = map_open_file(file, args);
     if (result >= 0 && (args[3] & MAP_TYPE) != MAP_PRIVATE) keep_shared_memory();
     return result;
 }
@@ -940,6 +952,7 @@ static const GuestHost host = {
     .kernel_files = &worker.kernel_files,
     .operation = operation,
     .clone_fs_vfork = 1,
+    .map_file = map_file,
 };
 
 // Whether munmap ends the thread: musl's __unmapself unmaps the thread's own stack, then calls
