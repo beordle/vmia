@@ -292,12 +292,16 @@ static void reap_sockets(Instance *instance) {
 
 // A dial ended: its connection becomes the description's data socket, which the holders fetch, and
 // they learn of it from the description's state. With the dial lock held.
-static void dial_done(void *context, KernelObjectId description, uint32_t serial, uintptr_t socket, int error) {
+static void dial_done(void *context, const KernelDialEnd *end) {
     (void)context;
-    if (!error && (error = kernel_broker_socket_install(&broker.sockets, &broker.instance.objects, description,
-                                                       socket, host_socket_close)))
-        host_socket_close(socket);
-    kernel_socket_dial_publish(&broker.instance.instance, description, serial, error);
+    KernelDialEnd ended = *end;
+    // A connection is the description's data socket; a UDP association's, its control socket.
+    KernelBrokerSocketRole role =
+        end->command == KERNEL_SOCKS5_UDP_ASSOCIATE ? KERNEL_BROKER_SOCKET_CONTROL : KERNEL_BROKER_SOCKET_DATA;
+    if (!ended.error && (ended.error = kernel_broker_socket_install(&broker.sockets, &broker.instance.objects,
+                                                                   end->description, role, end->socket, host_socket_close)))
+        host_socket_close(end->socket);
+    kernel_socket_dial_publish(&broker.instance.instance, &ended);
 }
 
 static DWORD WINAPI run_dialer(void *argument) {
@@ -370,7 +374,7 @@ static int serve_dial(const Connection *connection, DWORD pid, KernelObjectId de
     int32_t guest = kernel_ptable_pid_of_host(&broker.instance.processes, pid);
     if (guest <= 0 || !kernel_object_held(&broker.instance.objects, description, guest)) return -LINUX_ESTALE;
     AcquireSRWLockExclusive(&broker.dial_lock);
-    error = kernel_dialer_start(&broker.dialer, description, dial->serial, dial->family, &dial->destination);
+    error = kernel_dialer_start(&broker.dialer, description, dial->serial, dial->command, dial->family, &dial->destination);
     ReleaseSRWLockExclusive(&broker.dial_lock);
     if (!error && broker.wake_out != INVALID_SOCKET) send(broker.wake_out, "d", 1, 0);
     return error;
@@ -727,12 +731,12 @@ static int call(const KernelBrokerRequest *request, KernelBrokerReply *reply) {
     return call_message(request, sizeof(*request), reply);
 }
 
-int windows_broker_dial(Instance *instance, KernelObjectId description, uint32_t serial, unsigned family,
+int windows_broker_dial(Instance *instance, KernelObjectId description, uint32_t serial, unsigned command, unsigned family,
                         const KernelNetEndpoint *destination) {
     (void)instance;
     unsigned char message[sizeof(KernelBrokerRequest) + sizeof(KernelDialRequest)];
     size_t size;
-    kernel_dial_request(description, serial, family, destination, GetCurrentProcessId(), message, &size);
+    kernel_dial_request(description, serial, command, family, destination, GetCurrentProcessId(), message, &size);
     KernelBrokerReply reply;
     int error = call_message(message, (DWORD)size, &reply);
     return error ? error : reply.error;

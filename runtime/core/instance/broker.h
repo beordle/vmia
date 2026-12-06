@@ -142,12 +142,16 @@ int kernel_broker_socket_copy(KernelBrokerSockets *pins, struct KernelObjects *o
                               int (*copy)(uintptr_t socket, void *context), void *context);
 void kernel_broker_socket_reap(KernelBrokerSockets *pins, struct KernelObjects *objects,
                                void (*close_socket)(uintptr_t));
-// The broker's own socket for description `description` as its data socket, which its holders
-// fetch (a dial's connection, core/net/dialer.h): -ESTALE, and nothing kept, when no process holds
+// The broker's own socket for description `description` in `role`: its data socket, which its
+// holders fetch (a dial's connection, core/net/dialer.h), or its control socket (a UDP
+// association's connection to the server, which lives as long as the description): -ESTALE, and nothing kept, when no process holds
 // the description any more.
 int kernel_broker_socket_install(KernelBrokerSockets *pins, struct KernelObjects *objects, KernelObjectId description,
-                                 uintptr_t socket, void (*close_socket)(uintptr_t));
+                                 KernelBrokerSocketRole role, uintptr_t socket, void (*close_socket)(uintptr_t));
 
+// HOLD served in the broker's own process: it keeps its own handle `own` (a connection it made,
+// core/net/dialer.h) for the members to fetch. *id, or -ENOBUFS.
+int kernel_broker_hold_add(KernelBrokerHolds *holds, int64_t own, int64_t *id);
 // RELEASE served in the broker's own process: what it lets go of when its copy of the instance's
 // state drops a message that carried a hold (a dead process's queue).
 int kernel_broker_hold_release(KernelBrokerHolds *holds, const KernelBrokerHost *host, void *context, int64_t id);
