@@ -29,6 +29,11 @@ void kernel_wake_forked(KernelWake *wake) {
     for (KernelWakeWatch *watch = wake->watches; watch; watch = watch->next) kernel_wq_init(&watch->queue);
 }
 
+void kernel_wake_set_self(KernelWake *wake, int32_t pid, int64_t host) {
+    wake->self = pid;
+    wake->self_host = host;
+}
+
 void kernel_wake_destroy(KernelWake *wake) {
     int index = atomic_load(&wake->doorbell);
     if (index >= 0 && wake->area) {
@@ -123,9 +128,9 @@ static void relay_main(void *argument) {
 static int doorbell(KernelWake *wake) {
     int index = atomic_load(&wake->doorbell);
     if (index >= 0) return index;
-    int32_t pid = wake->table ? wake->table->self : 0;
-    KernelPidRecord record;
-    if (!wake->area || pid <= 0 || kernel_ptable_get(wake->table, pid, &record)) return -1;
+    int32_t pid = wake->table ? wake->table->self : wake->self;
+    KernelPidRecord record = {.host = wake->self_host};
+    if (!wake->area || pid <= 0 || (wake->table && kernel_ptable_get(wake->table, pid, &record))) return -1;
     kernel_mutex_lock(&wake->lock);
     wake->pid = pid;
     index = atomic_load(&wake->doorbell);

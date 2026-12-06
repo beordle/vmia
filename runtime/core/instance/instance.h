@@ -21,6 +21,7 @@
 #include "core/fs/fuse/conn.h"
 #include "core/fs/tmpfs.h"
 #include "core/event/futex.h"
+#include "core/perf/perf.h"
 #include "core/event/shared_events.h"
 #include "core/event/shared_pipe.h"
 #include "core/host_sync.h"
@@ -158,6 +159,9 @@ struct Instance {
     int (*pin_socket)(Instance *instance, KernelObjectId description, uintptr_t socket);
     void (*reap_sockets)(Instance *instance);
     KernelSharedFifos *fifos;
+    // This process's view of the instance's perf events (core/perf/perf.h). NULL where the
+    // instance has no shared memory: perf_event_open then answers ENOSYS.
+    KernelPerf *perf;
     const KernelFifoInodeOps *fifo_inodes;
     KernelPipePayloads *pipe_payloads;
     // Optional host commitment of newly used pages in a reserved pipe payload.
@@ -191,6 +195,9 @@ struct Instance {
 // every one of them. A format function that is given memory that held something (a snapshot's
 // table, a test's) is given it zeroed again by its caller.
 typedef struct {
+    // First, on the page the process table's header is on, which every process touches: the
+    // word each system call reads (core/perf/perf.h, kernel_perf_tasks).
+    KernelPerfGate perf_gate;
     KernelPidTable processes;
     _Atomic uint32_t loopback_lock;
     _Atomic uint32_t dns_lock;
@@ -215,6 +222,7 @@ typedef struct {
     KernelSharedSockets inet_sockets;
     KernelCamera camera;
     KernelUevents uevents;
+    KernelPerfShared perf; // transient: a snapshot refuses while it holds an event
     // Transient, and last: see above.
     KernelChannelPayloads payloads;
     // Last so a Windows instance can commit everything before the pipe buffers at startup.
@@ -235,6 +243,7 @@ typedef struct {
     KernelObjects objects;
     KernelFutexShared futexes;
     KernelHostReadyLocal host_ready;
+    KernelPerf perf;
     GuestFileDescription *description_files[KERNEL_OBJECTS];
     KernelTmpFs tmpfs_rights_views[KERNEL_TMPFS_MOUNTS];
 } KernelLocalInstance;

@@ -32,8 +32,10 @@ typedef struct {
 static struct {
     _Atomic uint32_t next_tid, generation;
     uint64_t next_message;
+    KernelPerfGate perf_gate; // read at each system call: on the page the header is on
     Member members[MEMBERS];
     Message messages[MESSAGES];
+    DarwinPerfArea perf; // untouched until the first perf_event_open
 } *mailbox;
 static int lock_fd = -1;
 static _Atomic unsigned alarm_pending;
@@ -138,26 +140,26 @@ static void member_credentials(Member *member, const KernelCredentials *cred) {
     member->cap_permitted = cred->cap_permitted;
 }
 
-int darwin_signal_mailbox_perf_target(KernelTask *observer, int32_t tid, int32_t *pid) {
-    const KernelCredentials *cred = kernel_task_cred(observer);
+void darwin_signal_mailbox_perf(KernelPerfGate **gate, DarwinPerfArea **area) {
+    *gate = &mailbox->perf_gate;
+    *area = &mailbox->perf;
+}
+
+int darwin_signal_mailbox_perf_target(int32_t tid, KernelPerfTarget *out) {
     int result = -LINUX_ESRCH;
     mailbox_lock(F_RDLCK);
     for (size_t i = 0; i < MEMBERS; ++i) {
         const Member *target = &mailbox->members[i];
         if (!target->pid || target->tid != tid) continue;
-        result = -LINUX_EACCES;
-        if (cred->user_namespace != target->user_namespace) break;
-        // The stock tool opens the event on its forked workload before the child execs.
-        // This worker has no cross-process dumpable state. Scope unprivileged events to that
-        // same-credential workload with set-ID exec disabled.
-        int child = target->parent == observer->process->pid && !kernel_identity()->allow_setuid &&
-                    target->uid == cred->uid && target->euid == cred->uid && target->suid == cred->uid &&
-                    target->gid == cred->gid && target->egid == cred->gid && target->sgid == cred->gid &&
-                    !(target->cap_permitted & ~cred->cap_permitted);
-        if (child || kernel_cred_effective_cap(cred, KERNEL_CAP_SYS_PTRACE)) {
-            *pid = target->pid;
-            result = 0;
-        }
+        // This worker keeps no dumpable state across processes: a process is as dumpable as
+        // set-ID programs leave it, which they do not when execve ignores their bits.
+        *out = (KernelPerfTarget){.pid = target->pid, .parent = target->parent,
+                                  .dumpable = !kernel_identity()->allow_setuid,
+                                  .cred = {.uid = target->uid, .euid = target->euid, .suid = target->suid,
+                                           .gid = target->gid, .egid = target->egid, .sgid = target->sgid,
+                                           .user_namespace = target->user_namespace,
+                                           .cap_permitted = target->cap_permitted}};
+        result = 0;
         break;
     }
     mailbox_lock(F_UNLCK);

@@ -14,6 +14,7 @@
 #include "core/guest.h"
 #include "core/host.h"
 #include "core/event/kernel_lock.h"
+#include "core/perf/perf.h"
 #include "core/task/signal.h"
 
 struct GuestAbi;
@@ -35,6 +36,9 @@ typedef struct KernelProcess {
     // The instance owns shared objects. The host may still own guest-visible process control
     // while the instance's membership table tracks object references.
     struct Instance *instance;
+    // The perf events of a process without an instance (core/perf/perf.h): the host's, which
+    // shares them between its processes. NULL with an instance, whose own they are.
+    struct KernelPerf *perf;
     int host_process_control;
     // The worker keeps native PIDs and registers their credentials in the shared table.
     int host_user_namespaces;
@@ -161,6 +165,9 @@ typedef struct KernelTask {
     int secure_exec;
     // Filter chains are immutable. TSYNC installs a descendant atomically in each sibling.
     _Atomic(struct KernelSeccompFilter *) seccomp;
+    // The perf events that count the thread (core/perf/perf.h), as it last looked. Only the
+    // thread itself reads or writes it.
+    KernelPerfTask perf;
     _Atomic unsigned seccomp_sync_nnp;
     LinuxSignalfdSiginfo seccomp_trap;
 } KernelTask;

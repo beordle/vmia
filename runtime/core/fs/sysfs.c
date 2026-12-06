@@ -3,7 +3,7 @@
 #include "kernfs.h"
 #include "../abi_wire.h"
 #include "core/task/cred.h"
-#include "core/event/perf_abi.h"
+#include "core/perf/perf_abi.h"
 #include "core/task/task.h"
 #include "core/instance/camera.h"
 #include "../errno_map.h"
@@ -126,13 +126,14 @@ static const Entry sys_entries[] = {
 };
 enum { SYS_COUNT = sizeof(sys_entries) / sizeof(sys_entries[0]) };
 
+// A fixed node below /sys: a directory, a file of fixed contents, or a symbolic link to `value`.
 typedef struct {
     const char *path, *value;
     uint16_t ino;
     uint8_t type;
-} CameraNode;
+} SysNode;
 
-static const CameraNode camera_nodes[] = {
+static const SysNode camera_nodes[] = {
     {"devices/virtual", NULL, 3400, KERNEL_DT_DIR},
     {"devices/virtual/video4linux", NULL, 3401, KERNEL_DT_DIR},
     {KERNEL_CAMERA_SYSFS_PATH, NULL, 3402, KERNEL_DT_DIR},
@@ -147,26 +148,52 @@ static const CameraNode camera_nodes[] = {
     {"dev/char/81:0", "../../" KERNEL_CAMERA_SYSFS_PATH, 3411, KERNEL_DT_LNK},
 };
 
+// The sources of perf events (core/perf/perf.h), by the `type` their attributes name them with:
+// perf finds the events it can open by listing these.
+#define EVENT_SOURCES "bus/event_source/devices"
+static const SysNode event_source_nodes[] = {
+    {"bus", NULL, 3420, KERNEL_DT_DIR},
+    {"bus/event_source", NULL, 3421, KERNEL_DT_DIR},
+    {EVENT_SOURCES, NULL, 3422, KERNEL_DT_DIR},
+    {EVENT_SOURCES "/software", NULL, 3423, KERNEL_DT_DIR},
+    {EVENT_SOURCES "/software/type", "1\n", 3424, KERNEL_DT_REG},
+    {EVENT_SOURCES "/tracepoint", NULL, 3425, KERNEL_DT_DIR},
+    {EVENT_SOURCES "/tracepoint/type", "2\n", 3426, KERNEL_DT_REG},
+};
+
 static bool camera_present(void) {
     struct Instance *instance = kernel_current && kernel_current->process ? kernel_current->process->instance : NULL;
     return kernel_camera_generation(instance) != 0;
 }
 
-static const CameraNode *camera_node(const char *path) {
-    for (size_t i = 0; i < sizeof(camera_nodes) / sizeof(camera_nodes[0]); ++i)
-        if (!strcmp(path, camera_nodes[i].path)) return camera_present() ? &camera_nodes[i] : NULL;
+static const SysNode *find_node(const SysNode *nodes, size_t count, const char *path) {
+    for (size_t i = 0; i < count; ++i)
+        if (!strcmp(path, nodes[i].path)) return &nodes[i];
     return NULL;
 }
 
-static int camera_listing(const char *path, uint64_t ino, uint64_t kflags, KernelOpened *out) {
-    KernelDirEntry *entries = calloc(2 + sizeof(camera_nodes) / sizeof(camera_nodes[0]), sizeof(*entries));
+// The fixed node at `path`, and the table it is in; the camera's only while there is one.
+static const SysNode *sys_node(const char *path, const SysNode **table, size_t *count) {
+    *table = event_source_nodes;
+    *count = sizeof(event_source_nodes) / sizeof(event_source_nodes[0]);
+    const SysNode *node = find_node(event_source_nodes, *count, path);
+    if (node) return node;
+    *table = camera_nodes;
+    *count = sizeof(camera_nodes) / sizeof(camera_nodes[0]);
+    node = find_node(camera_nodes, *count, path);
+    return node && camera_present() ? node : NULL;
+}
+
+static int node_listing(const SysNode *nodes, size_t count, const char *path, uint64_t ino, uint64_t kflags,
+                        KernelOpened *out) {
+    KernelDirEntry *entries = calloc(3 + count, sizeof(*entries));
     if (!entries) return -LINUX_ENOMEM;
     size_t used = 0, prefix = strlen(path);
     entries[used++] = (KernelDirEntry){".", ino, KERNEL_DT_DIR};
     entries[used++] = (KernelDirEntry){"..", 3000, KERNEL_DT_DIR};
     if (!strcmp(path, "devices")) entries[used++] = (KernelDirEntry){"system", 3000, KERNEL_DT_DIR};
-    for (size_t i = 0; i < sizeof(camera_nodes) / sizeof(camera_nodes[0]); ++i) {
-        const CameraNode *node = &camera_nodes[i];
+    for (size_t i = 0; i < count; ++i) {
+        const SysNode *node = &nodes[i];
         if (strncmp(node->path, path, prefix) || node->path[prefix] != '/') continue;
         const char *child = node->path + prefix + 1;
         if (strchr(child, '/')) continue;
@@ -242,15 +269,17 @@ static int sysfs_open(void *fs, KernelFsNode dir, const char *path, uint64_t kfl
     uint64_t ino;
     int error = kernel_generated_path(dir, path, full, sizeof(full));
     if (error) return error;
-    const CameraNode *camera = camera_node(full);
-    if (camera || (!strcmp(full, "devices") && camera_present())) {
+    const SysNode *nodes;
+    size_t count;
+    const SysNode *fixed = sys_node(full, &nodes, &count);
+    if (fixed || (!strcmp(full, "devices") && camera_present())) {
         if (kflags & KOPEN_CREAT) return -LINUX_EACCES;
-        if (!camera || camera->type == KERNEL_DT_DIR)
-            return camera_listing(full, camera ? camera->ino : 3000, kflags, out);
-        if (camera->type == KERNEL_DT_LNK) return -LINUX_ELOOP;
+        if (!fixed || fixed->type == KERNEL_DT_DIR)
+            return node_listing(nodes, count, full, fixed ? fixed->ino : 3000, kflags, out);
+        if (fixed->type == KERNEL_DT_LNK) return -LINUX_ELOOP;
         size_t length;
-        char *data = copy_text(camera->value, &length);
-        return data ? kernel_blob_open(data, length, camera->ino, LINUX_SYSFS_MAGIC, kflags, out) : -LINUX_ENOMEM;
+        char *data = copy_text(fixed->value, &length);
+        return data ? kernel_blob_open(data, length, fixed->ino, LINUX_SYSFS_MAGIC, kflags, out) : -LINUX_ENOMEM;
     }
     switch (net_node(full, &device, &attribute, &ino)) {
     case NET_DIRECTORY:
@@ -275,13 +304,15 @@ static int sysfs_stat(void *fs, KernelFsNode dir, const char *path, int nofollow
     uint64_t ino;
     int error = kernel_generated_path(dir, path, full, sizeof(full));
     if (error) return error;
-    const CameraNode *camera = camera_node(full);
-    if (camera) {
-        const uint32_t mode = camera->type == KERNEL_DT_DIR ? 0040555u :
-                              camera->type == KERNEL_DT_LNK ? 0120777u : 0100444u;
-        *out = (KernelStat){.ino = camera->ino, .blksize = 4096, .mode = mode,
-                           .nlink = camera->type == KERNEL_DT_DIR ? 2u : 1u,
-                           .size = camera->value ? (int64_t)strlen(camera->value) : 0};
+    const SysNode *nodes;
+    size_t count;
+    const SysNode *fixed = sys_node(full, &nodes, &count);
+    if (fixed) {
+        const uint32_t mode = fixed->type == KERNEL_DT_DIR ? 0040555u :
+                              fixed->type == KERNEL_DT_LNK ? 0120777u : 0100444u;
+        *out = (KernelStat){.ino = fixed->ino, .blksize = 4096, .mode = mode,
+                           .nlink = fixed->type == KERNEL_DT_DIR ? 2u : 1u,
+                           .size = fixed->value ? (int64_t)strlen(fixed->value) : 0};
         return 0;
     }
     NetNode node = net_node(full, &device, &attribute, &ino);
@@ -311,12 +342,14 @@ static int64_t sysfs_readlink(void *fs, KernelFsNode dir, const char *path, char
     char full[KERNEL_PATH_MAX];
     int error = kernel_generated_path(dir, path, full, sizeof(full));
     if (error) return error;
-    const CameraNode *camera = camera_node(full);
-    if (!camera) return -LINUX_ENOENT;
-    if (camera->type != KERNEL_DT_LNK) return -LINUX_EINVAL;
-    size_t size = strlen(camera->value);
+    const SysNode *nodes;
+    size_t count;
+    const SysNode *fixed = sys_node(full, &nodes, &count);
+    if (!fixed) return -LINUX_ENOENT;
+    if (fixed->type != KERNEL_DT_LNK) return -LINUX_EINVAL;
+    size_t size = strlen(fixed->value);
     if (size > cap) size = cap;
-    memcpy(out, camera->value, size);
+    memcpy(out, fixed->value, size);
     return (int64_t)size;
 }
 
@@ -432,7 +465,8 @@ const KernelFsOps kernel_etc_defaults_ops = {
     .node_release = kernel_generated_node_release,
 };
 
-// Tracefs describes exactly the records that the guest perf event source publishes.
+// Tracefs describes exactly the records that the guest perf event source publishes
+// (core/perf/perf.h).
 #define TRACEFS_MAGIC 0x74726163
 #define TRACE_COMMON                                                          \
     "\tfield:unsigned short common_type;\toffset:0;\tsize:2;\tsigned:0;\n"      \
@@ -493,8 +527,10 @@ static int syscall_format(const char *path, char text[2048], size_t *length, uin
     size_t name_len = slash ? (size_t)(slash - start) : strlen(start);
     const char *name = NULL;
     unsigned number;
+    // The names and numbers are the reader's architecture's, as the tracepoints it opens.
+    GuestMachine machine = kernel_current && kernel_current->process ? kernel_current->process->machine : GUEST_X86_64;
     for (number = 0; number < 1024; ++number) {
-        name = linux_syscall_name(GUEST_X86_64, number, NULL);
+        name = linux_syscall_name(machine, number, NULL);
         if (name && strlen(name) == name_len && !memcmp(name, start, name_len)) break;
     }
     if (number == 1024 || !strcmp(name, "unknown")) return -LINUX_ENOENT;

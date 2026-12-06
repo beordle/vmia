@@ -42,6 +42,7 @@ core/task/vdso.c
 core/event/futex.c
 core/event/waiter.c
 core/event/wake.c
+core/perf/perf.c
 core/event/host_ready.c
 core/event/pipe.c
 core/event/shared_pipe.c
@@ -225,6 +226,7 @@ host/darwin/memory_x86_64.c
 host/darwin/shadow_x86_64.c
 host/darwin/signal_mailbox.c
 host/darwin/perf.c
+host/darwin/host_wake.c
 host/darwin/unix_message.c
 host/posix/host_file.c
 host/posix/host_events.c

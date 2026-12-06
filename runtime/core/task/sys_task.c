@@ -128,7 +128,7 @@ KernelCloneArgs kernel_clone_fork(int vfork) {
 
 void kernel_task_clone(KernelTask *child, const KernelTask *parent) {
     *child = (KernelTask){.process = parent->process, .signal_mask = parent->signal_mask, .cred = parent->cred,
-                          .has_cred = parent->has_cred};
+                          .has_cred = parent->has_cred, .perf = parent->perf};
     atomic_store(&child->seccomp, kernel_seccomp_retain(atomic_load(&parent->seccomp)));
     atomic_store(&child->seccomp_sync_nnp, atomic_load(&parent->seccomp_sync_nnp));
 }
