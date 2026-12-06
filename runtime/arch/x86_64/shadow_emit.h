@@ -160,10 +160,11 @@ typedef struct {
 } X86TranslateRequest;
 
 // A block that checks its source (above): the most guest bytes it covers, and how it reads them.
-// It moves RSP down by X86_CHECK_SPILL and keeps guest RCX at [RSP], guest RAX at [RSP + 8] while
-// it reads (X86TranslateResult.check_offset to .check_end), so that a fault there (the guest's
-// code unmapped meanwhile) is the first instruction's once they are put back.
-enum { X86_CHECK_MAX_GUEST_BYTES = 256, X86_CHECK_SPILL = 136 };
+// It moves RSP down by X86_CHECK_SPILL, past the guest's red zone, and keeps guest RCX at [RSP],
+// guest RAX at [RSP + 8] and guest RDX at [RSP + 16] while it reads (X86TranslateResult.check_offset
+// to .check_end), so that a fault there (the guest's code unmapped meanwhile) is the first
+// instruction's once they are put back.
+enum { X86_CHECK_MAX_GUEST_BYTES = 256, X86_CHECK_SPILL = 128 + 24 };
 
 // The most a block's translation takes: its code (header and literals included) and its cells;
 // and the most guest instructions it covers.
