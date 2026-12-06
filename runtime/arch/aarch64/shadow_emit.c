@@ -1315,12 +1315,15 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             emit_wrapped_plain(c, insn, &plan);
             return;
         }
-        if ((insn & 0x9fe0fc00u) == 0x0e000c00u || (insn & 0x9fe0fc00u) == 0x0e001c00u) {
+        // Bit 29 separates vector-to-vector INS from the GPR copies. For
+        // vector INS, bits [14:11] select the source lane, not the opcode.
+        uint32_t copy = insn & 0xbfe0fc00u;
+        if (copy == 0x0e000c00u || copy == 0x0e001c00u) {
             plan_add(&plan, 5, rn, RU_READ);
             emit_wrapped_plain(c, insn, &plan);
             return;
         }
-        if ((insn & 0x9fe0fc00u) == 0x0e002c00u || (insn & 0x9fe0fc00u) == 0x0e003c00u) {
+        if (copy == 0x0e002c00u || copy == 0x0e003c00u) {
             plan_add(&plan, 0, rd, RU_WRITE);
             emit_wrapped_plain(c, insn, &plan);
             return;

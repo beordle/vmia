@@ -185,6 +185,55 @@ static void test_id_register(void) {
     CHECK_EQ(state.virt_x[1], 0x211120);
 }
 
+// A vector-to-vector INS may share opcode bits and register numbers with a
+// vector/GPR copy. Register virtualization must distinguish the two classes.
+static void test_advsimd_copies(void) {
+    static const uint32_t lanes[] = {
+        0x6e092c7au, // ins v26.b[4], v3.b[5]
+        0x6e090f41u, // ins v1.b[4], v26.b[1]
+        0x6e1a365cu, // ins v28.h[6], v18.h[3]
+        0x6e0c479bu, // ins v27.s[1], v28.s[2]
+        0x6e084652u, // ins v18.d[0], v18.d[1]
+    };
+    reset_registers();
+    set_reg(26, 2);
+    state.saved_v[3][5] = 0xa5;
+    state.saved_v[26][1] = 0x6b;
+    const unsigned char halfword[] = {0x38, 0x71};
+    const unsigned char word[] = {0x47, 0x8e, 0xa1, 0xc3};
+    const unsigned char doubleword[] = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80};
+    memcpy(state.saved_v[18] + 6, halfword, sizeof(halfword));
+    memcpy(state.saved_v[28] + 8, word, sizeof(word));
+    memcpy(state.saved_v[18] + 8, doubleword, sizeof(doubleword));
+    CHECK_EQ(run(lanes, sizeof(lanes) / sizeof(lanes[0]), &v8, &enforce_v8), STOPPED_SVC);
+    CHECK_EQ(reg(18), 0x1111 * 18);
+    CHECK_EQ(reg(26), 2);
+    CHECK_EQ(reg(27), 0x1111 * 27);
+    CHECK_EQ(reg(28), 0x1111 * 28);
+    CHECK_EQ(state.saved_nzcv, 0x60000000);
+    CHECK_EQ(state.saved_v[26][4], 0xa5);
+    CHECK_EQ(state.saved_v[1][4], 0x6b);
+    CHECK(!memcmp(state.saved_v[28] + 12, halfword, sizeof(halfword)));
+    CHECK(!memcmp(state.saved_v[27] + 4, word, sizeof(word)));
+    CHECK(!memcmp(state.saved_v[18], doubleword, sizeof(doubleword)));
+    CHECK(!memcmp(state.saved_v[18] + 8, doubleword, sizeof(doubleword)));
+
+    static const uint32_t general[] = {
+        0x4e010f40u, // dup v0.16b, w26
+        0x4e071f52u, // ins v18.b[3], w26
+        0x4e0b2c7au, // smov x26, v3.b[5]
+        0x0e0b3c7cu, // umov w28, v3.b[5]
+    };
+    reset_registers();
+    set_reg(26, 0x53);
+    state.saved_v[3][5] = 0xa5;
+    CHECK_EQ(run(general, 4, &v8, &enforce_v8), STOPPED_SVC);
+    CHECK_EQ(state.saved_v[0][15], 0x53);
+    CHECK_EQ(state.saved_v[18][3], 0x53);
+    CHECK_EQ(reg(26), UINT64_C(0xffffffffffffffa5));
+    CHECK_EQ(reg(28), 0xa5);
+}
+
 // One LSE atomic: its registers and memory before, and what both must be after.
 typedef struct {
     const char *name;
@@ -300,6 +349,7 @@ int main(void) {
     test_forbidden();
     test_hint();
     test_id_register();
+    test_advsimd_copies();
     test_atomics();
     return check_result();
 }
