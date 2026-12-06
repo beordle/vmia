@@ -233,7 +233,7 @@ guest perf 的工作把 `/sys/kernel/tracing` 做成了内建挂载，但没有�
 | # | 做什么 | 说明 |
 | --- | --- | --- |
 | C1 | 系统的压力扫荡 | 这几轮顺带修了三个真实的竞争缺陷（`Mt.java` 偶发崩溃、smoke 偶发挂起、快照失效），每个出现概率都在 2–20%。要用循环脚本把多线程、JIT、进程类负载（`Mt.java`、`jsc_mt.js`、`node_mt.js`、Go 的抢占和压测、`jit.c`、`mt.c`、smoke、spawn）各跑几十到上百次：空闲、并发负载、小代码银行（`ELFRUN_SHADOW_BANKS`，逼代码空间频繁回收）三种条件，记录崩溃、挂起和校验值错误，逐个定位 |
-| C1a | `shadow-jit-churn` 在负载下 worker 崩溃 | 4 个副本并发跑 `jit churn`（`ELFRUN_SHADOW_BANKS=6:65536`，代码区频繁回收）：本项起点 `11e54d3` 失败 5/32，`6bbb303` 12/32，`1c2c818` 14/32；单独跑 12 次全部通过。失败时启动器以 SIGSEGV（偶尔 SIGILL）退出，`ELFRUN_SHADOW_FAULTS` 没有任何输出，说明崩的是 worker 自己而不是 guest 的故障被上报，多半是回收和并发翻译之间的竞争。起点就有，但失败率可能被这一轮的改动推高了，要先定位。最优先 |
+| C1a | ~~`shadow-jit-churn` 在负载下 worker 崩溃~~ 已修（`5f03d18`） | 4 个副本并发跑 `jit churn`（`ELFRUN_SHADOW_BANKS=6:65536`，代码区频繁回收）：本项起点 `11e54d3` 失败 5/32，`6bbb303` 12/32；单独跑不复现。症状是 guest 跳到 0 或 `0x4e20` 这类数据当地址、偶尔 SIGILL：跑到了错的代码上。根因是引擎会把链接写进一个已退役并被复用的 bank，改坏那里的新代码，有两条路：一是 `continue_learning` 先调 `continue_unlocked`，后者把线程的 epoch 改成了当前值，加锁路径再用它判断分支所在的代码是否还在，退役前的代码就总被当成活的；二是 `code_alive` 把退役后紧接着的那个 epoch 跑的代码当成活的，而回收协议本身承认那个 epoch 的线程还可能经过期的表项或单元格进到退役的 bank。现在 `continue_learning` 保留分支所在代码的 epoch，退役记录"可能跑过该 bank 旧代码的最后一个 epoch"（退役时的 epoch + 1）。两处各自都能消掉这个测试的失败（各 0/48），一起 0/64 |
 | C2 | `shadow-spawn` 在负载下偶发失败 | 在 check L 里失败过两次，单独跑 20 次、负载下跑 10 次都通过，原因未查明 |
 | C3 | check L、E 里基线就失败的用例 | shadow-proc-fdinfo、shadow-escape、`test_scope`、`test_snapshot`。不是本项引入的，但一直挂着，会掩盖新的失败 |
 | C4 | smoke 在宿主内核上原生运行（`smoke_pie-host`）偶发失败 | 测试自己的问题 |
