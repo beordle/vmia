@@ -128,6 +128,10 @@ typedef struct {
     // The address of 8 bytes holding the lookup table's address (shadow_abi.h), for the inline
     // probe of indirect branches. Like the trampolines, it lies in the block's bank.
     uintptr_t table_slot;
+    // The address of 8 bytes, in the block's bank too, that are 0 while one thread runs the
+    // process's code and nonzero once several may: a lookup's table hit then makes the block its
+    // site's cell's only when the cell has none (shadow_emit.c, emit_indirect_jump).
+    uintptr_t shared_cells_slot;
     // The block's indirect branch cells (shadow_abi.h): the i-th is the 8 bytes just below
     // cell_top - 8 * i, at most X86_MAX_BLOCK_CELLS of them. The caller points each one it uses
     // to an empty header before the block runs.

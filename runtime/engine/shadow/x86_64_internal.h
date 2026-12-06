@@ -25,7 +25,10 @@ enum {
     X86_STUB_BYTES = 16,
     X86_BANK_TABLE_SLOT = X86_STUB_COUNT * X86_STUB_BYTES,
     X86_BANK_EMPTY_HEADER = X86_BANK_TABLE_SLOT + 8,
-    X86_BANK_HEADER_BYTES = X86_BANK_EMPTY_HEADER + 8,
+    // 0 while one thread runs the process's code, 1 once several may (shadow_emit.h,
+    // X86TranslateRequest.shared_cells_slot). Code reads it; the engine changes it.
+    X86_BANK_SHARED_CELLS = X86_BANK_EMPTY_HEADER + 8,
+    X86_BANK_HEADER_BYTES = X86_BANK_SHARED_CELLS + 16, // blocks start at a 16-byte boundary
     X86_BANK_CELL_GAP = 2 * X86_CODE_COMMIT_STEP,
     // Banks are only ever added (x86_shadow_steer reads them without the lock), but all of them go
     // at once at execve (x86_shadow_reset_all).
