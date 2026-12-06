@@ -152,6 +152,7 @@ CAPABILITIES = {
     'process.clone-fs-fork': '普通 fork 复制调用方的共享文件系统状态',
     'process.inline-procfs': 'vfork 子进程的 procfs 读取私有 FD 槽位和工作目录',
     'process.inline-procfs-shared-fds': 'vfork 子进程的 procfs 读取共享 FD 槽位和私有工作目录',
+    'process.perf-trace': '原装 perf trace 跨进程与线程',
     'objects.scm-tmpfs': 'SCM_RIGHTS · tmpfs',
     'objects.scm-event': 'SCM_RIGHTS · 事件对象',
     'objects.scm-epoll': 'SCM_RIGHTS · epoll',
