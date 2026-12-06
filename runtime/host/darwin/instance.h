@@ -4,7 +4,7 @@
 #include "serial.h"
 
 int instance_serve(const char *worker, const char *rootfs, const char *home, const char *control,
-                   const DarwinSerialConfig *serial);
+                   const DarwinSerialConfig *serial, int external_darwin_root);
 int instance_run(const char *control, char *const arguments[]);
 struct WorkerCheckpointPublisher;
 int instance_run_checkpoint(const char *control, char *const arguments[], int image,

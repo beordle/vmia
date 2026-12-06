@@ -46,11 +46,12 @@ enum {
     KERNEL_PID_TERMINALS = 64,    // terminals bound to sessions
     KERNEL_DARWIN_LOGIN_BYTES = 255,
     KERNEL_HOSTNAME_BYTES = 256,
+    KERNEL_DARWIN_MEMPATH_BYTES = 1024,
     KERNEL_PID_COMM = 16,         // TASK_COMM_LEN
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 14,
+    KERNEL_PID_TABLE_VERSION = 15,
     KERNEL_PID_NS_DEPTH = 32,
     KERNEL_PID_NAMESPACES = 128,
 };
@@ -192,7 +193,7 @@ typedef struct {
 // The table itself: what the shared memory holds.
 typedef struct {
     uint32_t magic, version, size;
-    uint32_t flags;        // KERNEL_PID_TABLE_SETUID
+    uint32_t flags;        // KERNEL_PID_TABLE_*
     _Atomic uint32_t lock; // 0, or the process lock token (process_table.c)
     int32_t last;          // the last id handed out
     uint32_t used;         // records[used..] have never held a record (process_table.c, used_slots)
@@ -211,9 +212,13 @@ typedef struct {
     KernelChildSignal child_signals[KERNEL_PID_SLOTS]; // one pending standard SIGCHLD per recipient
     uint64_t darwin_boot_salt[2]; // generated on the first Mach-O exec in the instance
     char hostname[KERNEL_HOSTNAME_BYTES]; // optional guest hostname
+    char darwin_mempath[KERNEL_DARWIN_MEMPATH_BYTES]; // the guest's Jetsam properties path
 } KernelPidTable;
 
-enum { KERNEL_PID_TABLE_SETUID = 1 }; // execve honors set-user-ID bits (--allow-setuid)
+enum {
+    KERNEL_PID_TABLE_SETUID = 1, // execve honors set-user-ID bits (--allow-setuid)
+    KERNEL_PID_TABLE_DARWIN_EXTERNAL_ROOT = 2, // use Apple's network-root boot path for a broker-mounted root
+};
 
 // A change a parent hears about: wake its waits (`events`), and send it `info` when `signal`.
 typedef struct {
@@ -471,6 +476,8 @@ void kernel_ptable_identity(const KernelProcessTable *table, KernelIdentity *out
 int kernel_ptable_darwin_login(KernelProcessTable *table, int32_t pid,
                               char login[KERNEL_DARWIN_LOGIN_BYTES], int set);
 int kernel_ptable_hostname(KernelProcessTable *table, char hostname[KERNEL_HOSTNAME_BYTES], int set);
+int kernel_ptable_darwin_mempath(KernelProcessTable *table, char mempath[KERNEL_DARWIN_MEMPATH_BYTES], int set);
+int kernel_ptable_darwin_external_root(KernelProcessTable *table);
 void kernel_ptable_darwin_boot_salt(KernelProcessTable *table, uint64_t salt[2]);
 
 // ---- Robust futex lists -------------------------------------------------------------------------

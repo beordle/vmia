@@ -2478,20 +2478,27 @@ static int darwin_sigprocmask(KernelTask *task, const uint64_t args[8]) {
 
 static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t args[6]) {
     const GuestMemory *memory = task->process->memory;
-    enum { BOOTARGS, OSRELEASE, OSVERSION, PAGE_SIZE, MAXPROC, HOSTNAME };
-    const int page_size_mib[] = {6, 7}; // CTL_HW, HW_PAGESIZE
-    const int max_proc_mib[] = {1, 6}; // CTL_KERN, KERN_MAXPROC
-    const int hostname_mib[] = {1, 10}; // CTL_KERN, KERN_HOSTNAME
+    KernelProcessTable *table = kernel_cred_table(task->process);
+    enum { BOOTARGS, OSRELEASE, OSVERSION, PAGE_SIZE, MAXPROC, HOSTNAME, NETBOOT, MEMPATH };
+    static const int guest_mibs[][2] = {
+        [PAGE_SIZE] = {6, 7}, // CTL_HW, HW_PAGESIZE
+        [MAXPROC] = {1, 6},   // CTL_KERN, KERN_MAXPROC
+        [HOSTNAME] = {1, 10}, // CTL_KERN, KERN_HOSTNAME
+        [NETBOOT] = {1, 40},  // CTL_KERN, KERN_NETBOOT
+        [MEMPATH] = {6, 0x10000}, // VMIA's number for the dynamically assigned hw.mempath
+    };
     static const char *const supported[] = {
         [BOOTARGS] = "kern.bootargs", [OSRELEASE] = "kern.osrelease",
         [OSVERSION] = "kern.osversion", [PAGE_SIZE] = "hw.pagesize", [MAXPROC] = "kern.maxproc",
-        [HOSTNAME] = "kern.hostname",
+        [HOSTNAME] = "kern.hostname", [NETBOOT] = "kern.netboot", [MEMPATH] = "hw.mempath",
     };
     int mib[DARWIN_CTL_MAXNAME];
     size_t count = (size_t)args[1];
     if (!count || count > DARWIN_CTL_MAXNAME) return -LINUX_EINVAL;
     if (guest_copy_in(memory, args[0], mib, count * sizeof(*mib))) return -LINUX_EFAULT;
-    uint8_t output[256] = {0};
+    char output[KERNEL_DARWIN_MEMPATH_BYTES] = {0};
+    char mempath[KERNEL_DARWIN_MEMPATH_BYTES] = {0};
+    int set_mempath = 0;
     size_t length = 0;
     int lookup = count == 2 && mib[0] == 0 && mib[1] == 3; // sysctlnametomib
     char name[64] = {0};
@@ -2503,10 +2510,9 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
         if (lookup && strcmp(name, supported[i])) continue;
         int candidate[DARWIN_CTL_MAXNAME];
         size_t size = DARWIN_CTL_MAXNAME;
-        if (i == PAGE_SIZE || i == MAXPROC || i == HOSTNAME) {
+        if (i < sizeof(guest_mibs) / sizeof(guest_mibs[0]) && guest_mibs[i][0]) {
             size = 2;
-            const int *local = i == PAGE_SIZE ? page_size_mib : i == MAXPROC ? max_proc_mib : hostname_mib;
-            memcpy(candidate, local, size * sizeof(*candidate));
+            memcpy(candidate, guest_mibs[i], sizeof(guest_mibs[i]));
         } else if (!darwin->sysctl_mib || darwin->sysctl_mib(supported[i], candidate, &size)) {
             continue;
         }
@@ -2516,9 +2522,8 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
             break;
         }
         if (count != size || memcmp(mib, candidate, size * sizeof(*mib))) continue;
-        if (args[4] && i != HOSTNAME) return -LINUX_EPERM;
+        if (args[4] && i != HOSTNAME && i != MEMPATH) return -LINUX_EPERM;
         if (i == HOSTNAME) {
-            KernelProcessTable *table = kernel_cred_table(task->process);
             char hostname[KERNEL_HOSTNAME_BYTES] = {0};
             kernel_ptable_hostname(table, hostname, 0);
             const char *previous = hostname[0] ? hostname : kernel_net_identity.hostname;
@@ -2532,10 +2537,23 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
                 int error = kernel_ptable_hostname(table, hostname, 1);
                 if (error) return error;
             }
+        } else if (i == MEMPATH) {
+            int error = kernel_ptable_darwin_mempath(table, output, 0);
+            if (error) return error;
+            length = strlen(output) + 1;
+            if (args[4]) {
+                const KernelCredentials *cred = kernel_task_cred(task);
+                if (cred->euid || !kernel_cred_capable(cred, KERNEL_CAP_SYS_ADMIN)) return -LINUX_EPERM;
+                if (args[5] >= sizeof(mempath)) return -LINUX_EINVAL;
+                if (args[5] && guest_copy_in(memory, args[4], mempath, args[5])) return -LINUX_EFAULT;
+                if (*mempath && *mempath != '/') return -LINUX_EINVAL;
+                set_mempath = 1;
+            }
         } else if (i == BOOTARGS) {
             length = 1;
-        } else if (i == PAGE_SIZE || i == MAXPROC) {
-            int value = i == PAGE_SIZE ? (int)memory->page_size : KERNEL_PID_SLOTS;
+        } else if (i == PAGE_SIZE || i == MAXPROC || i == NETBOOT) {
+            int value = i == PAGE_SIZE ? (int)memory->page_size :
+                i == MAXPROC ? KERNEL_PID_SLOTS : kernel_ptable_darwin_external_root(table);
             length = sizeof(value);
             memcpy(output, &value, length);
         } else {
@@ -2547,14 +2565,16 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
         break;
     }
     if (!length) return -LINUX_ENOENT;
-    if (!args[3]) return args[2] ? -LINUX_EFAULT : 0;
+    if (!args[3]) return args[2] ? -LINUX_EFAULT :
+        set_mempath ? kernel_ptable_darwin_mempath(table, mempath, 1) : 0;
     size_t capacity = 0;
     if (args[2] && guest_copy_in(memory, args[3], &capacity, sizeof(capacity))) return -LINUX_EFAULT;
     size_t used = args[2] && capacity < length ? capacity : length;
     if ((args[2] && guest_copy_out(memory, args[2], output, used)) ||
         guest_copy_out(memory, args[3], &used, sizeof(used)))
         return -LINUX_EFAULT;
-    return used < length ? -LINUX_ENOMEM : 0;
+    if (used < length) return -LINUX_ENOMEM;
+    return set_mempath ? kernel_ptable_darwin_mempath(table, mempath, 1) : 0;
 }
 
 GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host,
@@ -2625,6 +2645,17 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         break;
     case -43: result.value = darwin_activity_ids(task, args); break;
     case -47: result.value = darwin_mach_rpc(task, host, darwin, args); break;
+    case -51: { // macx_triggers
+        enum { SWAP_COMPACT_ENABLE = 0x20 };
+        const KernelCredentials *cred = kernel_task_cred(task);
+        result.value = DARWIN_KERN_NOT_SUPPORTED;
+        // In an external-root instance the host already pages the VMIA address space.
+        // The guest can enable that backing policy without changing host swap settings.
+        if (args[2] == SWAP_COMPACT_ENABLE && kernel_ptable_darwin_external_root(kernel_cred_table(task->process)))
+            result.value = cred->euid || !kernel_cred_capable(cred, KERNEL_CAP_SYS_ADMIN) ?
+                DARWIN_KERN_PROTECTION_FAILURE : DARWIN_KERN_SUCCESS;
+        break;
+    }
     case -50:
         if (!kernel_darwin_receive_port(state, task->darwin.special_reply_port))
             task->darwin.special_reply_port = darwin_receive_port(state, 0, 1, 0);
@@ -2691,6 +2722,12 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         }
         break;
     case 6: case 399: call.number = 57; break; // close, close_nocancel
+    case 10:                                // unlink
+        call.args[1] = args[0];
+        call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
+        call.args[2] = 0;
+        call.number = 35;
+        break;
     case 12: call.number = 49; break;          // chdir
     case 20: call.number = 172; break;         // getpid
     case 24: call.number = 174; break;         // getuid
@@ -2724,6 +2761,11 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         }
         break;
     }
+    case 57:                                 // symlink
+        call.args[2] = args[1];
+        call.args[1] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
+        call.number = 36;
+        break;
     case 58:                                 // readlink
         call.args[3] = call.args[2];
         call.args[2] = call.args[1];
@@ -2830,8 +2872,10 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
     case 361: { // bsdthread_terminate
         DarwinAbiThread *thread = &task->darwin;
         result.value = -LINUX_EINVAL;
-        if (!thread->self_port || (args[2] && args[2] != thread->self_port && args[2] != DARWIN_THREAD_SELF)) break;
-        if (args[0] && args[1]) {
+        if (args[2] && args[2] != thread->self_port && args[2] != DARWIN_THREAD_SELF) break;
+        // dispatch_main may exit the initial pthread while its workqueue keeps the process alive.
+        // Its stack is part of the program's address space and can still hold pthread metadata.
+        if (thread->self_port && args[0] && args[1]) {
             GuestSyscall unmap = {.number = 215, .args = {args[0], args[1]}};
             linux_aarch64_syscall(task, host, &unmap);
         }
