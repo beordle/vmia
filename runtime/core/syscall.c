@@ -187,6 +187,10 @@ int64_t kernel_clone_guest(KernelTask *task, const GuestHost *host, KernelCloneA
     if ((flags & KERNEL_CLONE_PARENT_SETTID) && !tid_word(memory, request.parent_tid)) return -LINUX_EFAULT;
     if ((flags & (KERNEL_CLONE_CHILD_SETTID | KERNEL_CLONE_CHILD_CLEARTID)) && !tid_word(memory, request.child_tid))
         return -LINUX_EFAULT;
+    // x86-64 CLONE_SETTLS sets FS.base. Reject an address outside the guest's
+    // low canonical range before reserving a task or creating a host child.
+    if ((flags & KERNEL_CLONE_SETTLS) && task->process->machine == GUEST_X86_64 &&
+        request.tls >= (UINT64_C(1) << 47)) return -LINUX_EPERM;
     if (kernel_process_table(task->process)) {
         CloneHost clone = {host};
         return kernel_clone_task(task, &request, kind, create_task, &clone);
