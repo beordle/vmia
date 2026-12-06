@@ -16,7 +16,6 @@ fail  capget02  -- baseline 2026-12-04: TBROK: Failed to open FILE 'pid_max' for
 fail  chroot03  -- baseline 2026-12-04: TFAIL: chroot(not a directory) expected ENOTDIR: EPERM (N)
 fail  clone02  -- baseline 2026-12-04: TFAIL: clone() failed: TEST_ERRNO=EINVAL(N): Invalid argument
 fail  close_range02  -- baseline 2026-12-04: syscall(N) __NR_close_range not supported on your arch
-fail  connect01  -- baseline 2026-12-04: TFAIL: socket is already connected succeeded
 fail  connect03  -- baseline 2026-12-04: TBROK: chmod(sock_file,N) failed: EPERM (N)
 fail  copy_file_range03  -- baseline 2026-12-04: TBROK: copy_file_range unexpectedly failed: ENOSYS (N)
 fail  creat07  -- baseline 2026-12-04: TFAIL: creat() succeeded unexpectedly
