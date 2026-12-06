@@ -35,6 +35,7 @@ PROC_THREAD_TIMES = 'proc.thread-times'
 PTRACE_TASKS = 'process.ptrace-tasks'
 PTRACE_SYSCALLS = 'process.ptrace-syscalls'
 STRACE_FOLLOW = 'process.strace-follow'
+PERF_TRACE = 'process.perf-trace'
 HOST_LOCK_PEER = 'fd.posix-lock-host-peer'
 TIMERFD_ONE_SHOT = 'fd.timerfd-one-shot'
 TIMERFD_PERIODIC = 'fd.timerfd-periodic'
@@ -155,6 +156,7 @@ PTRACE = Case(FIXTURES / 'ptrace_x86_64.c', freestanding=False,
               stdout=b'ptrace stopped and inspected threads across guest processes\n')
 TRACE_WORKLOAD_STDOUT = (b'trace-fixture-parent\ntrace-fixture-thread\ntrace-fixture-fork\n'
                          b'trace-fixture-exec\ntrace-fixture-vfork\n')
+PERF_SYSCALLS = Case(FIXTURES / 'perf_syscalls.c', freestanding=False)
 PTRACE_TRACE_EVENTS = Case(FIXTURES / 'ptrace_syscalls_x86_64.c', freestanding=False,
                            stdout=TRACE_WORKLOAD_STDOUT + b'ptrace syscall stops and task events OK\n')
 HOST_LOCK_CONTENTION = Case(FIXTURES / 'posix_lock_host_peer.c', freestanding=False,
@@ -200,6 +202,7 @@ def build_fixtures(directory, architecture, zig):
     cases[CLOCK_SLEEP.source] = CLOCK_SLEEP
     cases[LIVE_THREAD_TIMES.source] = LIVE_THREAD_TIMES
     if architecture == 'x86_64':
+        cases[PERF_SYSCALLS.source] = PERF_SYSCALLS
         cases[PTRACE.source] = PTRACE
         cases[PTRACE_TRACE_EVENTS.source] = PTRACE_TRACE_EVENTS
         cases[COMPAT_ATOMICS.source] = COMPAT_ATOMICS
@@ -353,6 +356,44 @@ def check_strace_follow(args, binary):
         check_strace_log(result)
 
 
+def check_perf_log(stdout, stderr):
+    trace = re.sub(rb'\x1b\[[0-9;]*m', b'', stderr)
+    threads = dict(re.findall(rb'perf-fixture (read|futex|epoll_wait) tid=(\d+)', stdout))
+    expected = {b'read': rb'=\s*1\s*$', b'futex': rb'=\s*-1\s+ETIMEDOUT', b'epoll_wait': rb'=\s*0\s*$'}
+    if threads.keys() != expected.keys() or len(set(threads.values())) != 3 or b'perf-fixture ok' not in stdout:
+        raise AssertionError(f'incomplete perf workload: {stdout!r}')
+    durations = {}
+    for syscall, outcome in expected.items():
+        prefix = (rb'\(\s*(\d+\.\d+) ms\):\s+(?:\S+/)?' + threads[syscall] +
+                  rb'\s+(?:\.\.\. \[continued\]:\s+)?' + syscall + rb'\(')
+        matches = [float(match[1]) for line in trace.splitlines()
+                   if (match := re.search(prefix, line)) and re.search(outcome, line)]
+        if not matches or max(matches) < 20:
+            raise AssertionError(f'missing blocking {syscall!r} for TID {threads[syscall]!r}: {trace[-3500:]!r}')
+        durations[syscall.decode()] = max(matches)
+    return ', '.join(f'{name} {elapsed:.1f} ms' for name, elapsed in durations.items())
+
+
+def check_perf_trace(args, binary):
+    options = ['trace', '-e', 'read,futex,epoll_wait', '--']
+    if args.platform == 'linux-native-x86_64':
+        command = ['perf', *options, str(binary)]
+        environment = clean_environment()
+        result = run(command, environment=environment, timeout=90, start_new_session=True)
+    else:
+        with tempfile.TemporaryDirectory(prefix='vmia-perf-') as temporary:
+            tools = Path(temporary) / 'tools'
+            shutil.copytree(args.perf_tools, tools, symlinks=True)
+            shutil.copy2(binary, tools / binary.name)
+            command = [args.vmia, 'run', '--platform', 'linux/amd64', '-v', f'{tools}:/debug:ro',
+                       args.perf_rootfs, '/lib/ld-musl-x86_64.so.1', '--library-path', '/debug/usr/lib',
+                       '/debug/usr/bin/perf', *options, f'/debug/{binary.name}']
+            environment = clean_environment(VMIA_ROSETTA_WORKER=str(args.worker))
+            result = run(command, environment=environment, timeout=90, start_new_session=True)
+    expect(result, 0)
+    return check_perf_log(result.stdout, result.stderr)
+
+
 def run_probes(args):
     system, machine, architecture = TARGETS[args.platform]
     actual = host.machine().lower()
@@ -377,6 +418,14 @@ def run_probes(args):
         if not (args.strace_tools / 'usr/bin/strace').is_file():
             raise ValueError('--strace-tools must contain usr/bin/strace from Alpine')
         cases[STRACE_FOLLOW] = PTRACE_TRACE_EVENTS
+    if args.perf_rootfs or args.perf_tools:
+        if args.platform != 'macos-rosetta' or not args.vmia or not args.perf_rootfs or not args.perf_tools:
+            raise ValueError('Rosetta perf requires --perf-rootfs, --perf-tools and --vmia')
+        if not (args.perf_tools / 'usr/bin/perf').is_file():
+            raise ValueError('--perf-tools must contain usr/bin/perf from Alpine')
+        cases[PERF_TRACE] = PERF_SYSCALLS
+    if args.platform == 'linux-native-x86_64' and PERF_TRACE in (args.case or ()) and shutil.which('perf'):
+        cases[PERF_TRACE] = PERF_SYSCALLS
     if args.platform == 'linux-native-x86_64' and shutil.which('strace'):
         cases[STRACE_FOLLOW] = PTRACE_TRACE_EVENTS
     if args.platform in (*NATIVE, 'macos-rosetta'):
@@ -419,8 +468,8 @@ def run_probes(args):
                 'signal.cross-process-thread', DIRECTORY_COOKIES, PIPE_WAKE, PIPE_SIGNAL, PROC_THREAD_TIMES,
                 PTRACE_TASKS, PTRACE_SYSCALLS) \
         if args.platform == 'macos-rosetta' else tuple(cases)
-    if args.platform == 'macos-rosetta' and STRACE_FOLLOW in cases:
-        selected += (STRACE_FOLLOW,)
+    if args.platform == 'macos-rosetta':
+        selected += tuple(name for name in (STRACE_FOLLOW, PERF_TRACE) if name in cases)
     if isolated:
         selected += ('isolation.host-boundary',)
     if args.wine_rootfs:
@@ -466,6 +515,8 @@ def run_probes(args):
                 row['fixture_sha256'] = file_sha256(binary)
                 if name == STRACE_FOLLOW:
                     check_strace_follow(args, binary)
+                elif name == PERF_TRACE:
+                    row['detail'] = check_perf_trace(args, binary)
                 elif name == DIRECTORY_COOKIES:
                     check_directory_cookies(args, binary, case)
                 elif name == 'devices.serial-pty':
@@ -563,6 +614,9 @@ def main():
     probe.add_argument('--strace-rootfs', type=lambda p: Path(p).resolve(), help='clean Alpine x86-64 rootfs')
     probe.add_argument('--strace-tools', type=lambda p: Path(p).resolve(),
                        help='directory containing Alpine usr/bin/strace and its usr/lib dependencies')
+    probe.add_argument('--perf-rootfs', type=lambda p: Path(p).resolve(), help='clean Alpine x86-64 rootfs')
+    probe.add_argument('--perf-tools', type=lambda p: Path(p).resolve(),
+                       help='directory containing Alpine usr/bin/perf and its usr/lib dependencies')
     probe.add_argument('--crossover-wine', type=lambda p: Path(p).resolve())
     probe.add_argument('--crossover-bottle')
     probe.add_argument('--crossover-serial-prefix', type=lambda p: Path(p).resolve(),

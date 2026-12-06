@@ -927,6 +927,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 232: return (GuestSyscallResult){.value = operate(task, host, GUEST_MINCORE, args)};
     case 233: return (GuestSyscallResult){.value = operate(task, host, GUEST_MADVISE, args)};
     case 240: return (GuestSyscallResult){.value = kernel_rt_tgsigqueueinfo(task, args[0], args[1], args[2], args[3])};
+    case 241: return (GuestSyscallResult){.value = operate(task, host, GUEST_PERF_EVENT_OPEN, args)};
     case 242: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCEPT4, args)};
     case 260: return (GuestSyscallResult){.value = identity(task, host, GUEST_WAIT, args)};
     case 261: {
@@ -1204,6 +1205,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 295: return (GuestSyscallResult){.value = io_vectors_at(task, host, args, 0, 0)};
     case 296: return (GuestSyscallResult){.value = io_vectors_at(task, host, args, 1, 0)};
     case 297: return (GuestSyscallResult){.value = kernel_rt_tgsigqueueinfo(task, args[0], args[1], args[2], args[3])};
+    case 298: return (GuestSyscallResult){.value = operate(task, host, GUEST_PERF_EVENT_OPEN, args)};
     case 302: return (GuestSyscallResult){.value = prlimit_guest(task, host, args)};
     case 316: return (GuestSyscallResult){.value = operate(task, host, GUEST_RENAMEAT, args)};
     case 318: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETRANDOM, args)};
