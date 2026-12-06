@@ -1434,6 +1434,14 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             emit_reg_offset_mem(c, insn, &plan);
             return;
         }
+        if ((insn & 0xff200400u) == 0xf8200400u && (!c->redirect_low_window || rn == 31u)) {
+            // LDRAA/LDRAB authenticate the base before the load and optional writeback.
+            int wb = (insn & 0x800u) != 0;
+            plan_add(&plan, 5, rn, wb ? RU_RW : RU_READ);
+            plan_add(&plan, 0, rd, RU_WRITE);
+            emit_wrapped_mem(c, insn, &plan, rn, wb);
+            return;
+        }
         if ((insn & 0x3a000000u) == 0x28000000u) {
             unsigned vec = (insn >> 26) & 1u;
             unsigned mode = (insn >> 23) & 3u;

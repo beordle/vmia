@@ -24,5 +24,6 @@ void fixed_native_set_pending_exec(GuestAddress sp, GuestAddress entry);
 int fixed_native_start_darwin_thread(struct KernelTask *parent, const DarwinThreadStart *start,
                                       const DarwinAbiThread *thread);
 int fixed_native_subscribe_memory_pressure(void);
+int fixed_native_ingest_mach(uint32_t name, uintptr_t receiver, const void *message, uint32_t capacity);
 
 #endif

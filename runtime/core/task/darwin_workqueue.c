@@ -7,19 +7,25 @@
 enum {
     PTHREAD_FEATURE_DISPATCHFUNC = 1, PTHREAD_FEATURE_FINEPRIO = 2, PTHREAD_FEATURE_BSDTHREADCTL = 4,
     PTHREAD_FEATURE_SETSELF = 8, PTHREAD_FEATURE_QOS_MAINTENANCE = 0x10, PTHREAD_FEATURE_KEVENT = 0x40,
+    PTHREAD_FEATURE_WORKLOOP = 0x80,
     PTHREAD_FEATURE_QOS_DEFAULT = 0x40000000,
     SET_SELF = 0x100, SET_SELF_QOS = 1, SET_SELF_VOUCHER = 2,
     WORKQ_RETURN = 4, WORKQ_NEW_SPI = 0x10, WORKQ_REQUEST = 0x20, WORKQ_KEVENT_RETURN = 0x40,
-    WORKQ_SETUP_DISPATCH = 0x400,
+    WORKQ_WORKLOOP_RETURN = 0x100, WORKQ_SETUP_DISPATCH = 0x400,
     WORKQ_THREAD_PRIORITY_QOS = 0x4000, WORKQ_THREAD_OVERCOMMIT = 0x10000, WORKQ_THREAD_REUSE = 0x20000,
     WORKQ_THREAD_NEW_SPI = 0x40000, WORKQ_THREAD_KEVENT = 0x80000, WORKQ_THREAD_TSD_BASE_SET = 0x200000,
+    WORKQ_THREAD_WORKLOOP = 0x400000,
     PRIORITY_OVERCOMMIT = 0x80000000u, PRIORITY_QOS_MASK = 0x3f00,
     WORKQ_STACK = 512 * 1024, PTHREAD_OFFSET = 12 * 1024, WORKQ_WORKERS_MAX = 8,
-    KEVENT_IMMEDIATE = 1, KEVENT_ERROR_EVENTS = 2, KEVENT_WORKQ = 0x20,
-    EVFILT_USER = -10, EVFILT_MEMORYSTATUS = -14, MEMORY_PRESSURE_NOTES = 7,
+    WORKQ_MAX_EVENTS = 16,
+    KEVENT_IMMEDIATE = 1, KEVENT_ERROR_EVENTS = 2, KEVENT_STACK_DATA = 8, KEVENT_WORKQ = 0x20,
+    KEVENT_WORKLOOP = 0x400, KEVENT_MUST_EXIST = 0x20000, KEVENT_MUST_NOT_EXIST = 0x40000,
+    EVFILT_MACHPORT = -8, EVFILT_USER = -10, EVFILT_MEMORYSTATUS = -14, EVFILT_WORKLOOP = -17,
+    MEMORY_PRESSURE_NOTES = 7,
     EV_ADD = 1, EV_DELETE = 2, EV_ENABLE = 4, EV_DISABLE = 8, EV_ONESHOT = 0x10, EV_CLEAR = 0x20,
     EV_RECEIPT = 0x40, EV_DISPATCH = 0x80, EV_UDATA_SPECIFIC = 0x100, EV_ERROR = 0x4000,
     NOTE_TRIGGER = 0x1000000, NOTE_FFLAGS = 0xffffff,
+    NOTE_WL_COMMANDS = 0x8000000f, NOTE_WL_REQUEST = 1, NOTE_WL_IGNORE_ESTALE = 0x100,
 };
 
 typedef struct DarwinWorkqueueWait {
@@ -63,7 +69,7 @@ static int64_t register_pthread(KernelTask *task, const DarwinHost *darwin, cons
     if (!darwin->thread_start) return 0;
     return PTHREAD_FEATURE_DISPATCHFUNC | PTHREAD_FEATURE_FINEPRIO | PTHREAD_FEATURE_BSDTHREADCTL |
            PTHREAD_FEATURE_SETSELF | PTHREAD_FEATURE_QOS_MAINTENANCE | PTHREAD_FEATURE_QOS_DEFAULT |
-           PTHREAD_FEATURE_KEVENT;
+           PTHREAD_FEATURE_KEVENT | PTHREAD_FEATURE_WORKLOOP;
 }
 
 static int64_t workqueue_configure(KernelTask *task, const uint64_t args[6]) {
@@ -89,35 +95,81 @@ static uint32_t take_job(DarwinWorkqueue *queue) {
     return 0;
 }
 
-static DarwinWorkqueueEvent *pending_event(DarwinWorkqueue *queue) {
+static DarwinWorkqueueEvent *pending_event(KernelProcess *process) {
+    DarwinWorkqueue *queue = &process->darwin.workqueue;
     for (size_t i = 0; i < sizeof(queue->events) / sizeof(queue->events[0]); ++i)
-        if (queue->events[i].enabled && queue->events[i].pending) return &queue->events[i];
+        if (queue->events[i].enabled && queue->events[i].pending) {
+            uint64_t workloop = queue->events[i].workloop;
+            int bound = 0;
+            for (KernelTask *thread = process->tasks; workloop && thread; thread = thread->next_task)
+                if (thread->darwin.workloop == workloop) { bound = 1; break; }
+            if (!bound) return &queue->events[i];
+        }
     return NULL;
 }
 
-static int workqueue_entry(const GuestMemory *memory, const DarwinWorkqueue *queue, const DarwinAbiThread *thread,
+static void receive_event(KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
+                          DarwinKevent *event, uint64_t data, uint32_t capacity) {
+    DarwinPort *port = kernel_darwin_receive_port(&task->process->darwin, (uint32_t)event->ident);
+    if (!(event->fflags & 2)) {
+        event->data = (int64_t)event->ident;
+        return;
+    }
+    uint32_t options = event->fflags, size = 0;
+    if (!event->ext[0]) {
+        event->ext[0] = data;
+        event->ext[1] = capacity;
+    }
+    event->fflags = port ? (uint32_t)kernel_darwin_receive_message(task, host, darwin, port, event->ext[0],
+                                                                 (uint32_t)event->ext[1], options, &size) : 0x10004002;
+    event->ext[1] = size;
+    event->ext[3] = 0;
+    event->data = event->fflags == 0x10004004 && (options & 8) ? (int64_t)event->ident : 0;
+}
+
+static int workqueue_entry(KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
+                           const DarwinWorkqueue *queue, DarwinAbiThread *thread,
                            uint32_t job, unsigned reused, const DarwinWorkqueueEvent *event, DarwinThreadStart *start) {
+    const GuestMemory *memory = task->process->memory;
     *start = (DarwinThreadStart){
         .pc = queue->workqueue_entry, .sp = thread->pthread, .tls = thread->pthread + queue->registration.tsd_offset,
         .registers = {thread->pthread, thread->self_port, thread->stack_bottom, 0,
                       job | WORKQ_THREAD_PRIORITY_QOS | WORKQ_THREAD_NEW_SPI | WORKQ_THREAD_TSD_BASE_SET | reused, 0},
     };
     if (!event) return 0;
-    uint64_t address = (thread->pthread - sizeof(event->event)) & ~UINT64_C(15);
-    int result = guest_copy_out(memory, address, &event->event, sizeof(event->event));
+    DarwinKevent ready = event->event;
+    const uint64_t address = (thread->pthread - sizeof(ready)) & ~UINT64_C(15);
+    uint64_t stack = address;
+    if (event->workloop) {
+        if (guest_copy_out(memory, address - sizeof(event->workloop), &event->workloop, sizeof(event->workloop)))
+            return -LINUX_EFAULT;
+        stack -= 16;
+        start->registers[4] |= WORKQ_THREAD_WORKLOOP;
+    }
+    if (ready.filter == EVFILT_MACHPORT) {
+        const uint32_t capacity = (ready.fflags & 2) && !ready.ext[0] ? 32 * 1024 : 0;
+        stack -= capacity;
+        receive_event(task, host, darwin, &ready, stack, capacity);
+    }
+    int result = guest_copy_out(memory, address, &ready, sizeof(ready));
     if (result) return result;
-    start->sp = address;
+    thread->workloop = event->workloop;
+    start->sp = stack;
     start->registers[3] = address;
     start->registers[4] |= WORKQ_THREAD_KEVENT;
     start->registers[5] = 1;
     return 0;
 }
 
-static void consume_event(DarwinWorkqueueEvent *event) {
+static void consume_event(DarwinAbiState *state, DarwinWorkqueueEvent *event) {
     if (event->event.flags & EV_ONESHOT) *event = (DarwinWorkqueueEvent){0};
     else {
         if (event->event.flags & EV_CLEAR || event->event.filter == EVFILT_MEMORYSTATUS) event->pending = 0;
         if (event->event.filter == EVFILT_MEMORYSTATUS) event->event.fflags = 0;
+        if (event->event.filter == EVFILT_MACHPORT) {
+            const DarwinPort *port = kernel_darwin_receive_port(state, (uint32_t)event->event.ident);
+            event->pending = port && port->message_count;
+        }
         if (event->event.flags & EV_DISPATCH) event->enabled = 0;
     }
 }
@@ -142,7 +194,7 @@ static int spawn_worker(KernelTask *parent, const GuestHost *host, const DarwinH
         if (!thread.self_port) result = -LINUX_ENOMEM;
         else {
             DarwinThreadStart start;
-            result = workqueue_entry(parent->process->memory, queue, &thread, job, 0, event, &start);
+            result = workqueue_entry(parent, host, darwin, queue, &thread, job, 0, event, &start);
             if (!result) result = darwin->thread_start(parent, &start, &thread);
         }
     }
@@ -187,12 +239,14 @@ static int64_t request_workers(KernelTask *task, const GuestHost *host, const Da
     return 0;
 }
 
-static int64_t return_worker(KernelTask *task, const DarwinHost *darwin, DarwinThreadStart *continuation) {
+static int64_t return_worker(KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
+                             DarwinThreadStart *continuation) {
     DarwinAbiThread *thread = &task->darwin;
     DarwinWorkqueue *queue = &task->process->darwin.workqueue;
     if (!thread->pthread || !darwin->unlock_before_wait || !darwin->lock_after_wait) return -LINUX_EINVAL;
 
-    DarwinWorkqueueEvent *event = pending_event(queue);
+    thread->workloop = 0;
+    DarwinWorkqueueEvent *event = pending_event(task->process);
     uint32_t job = event ? 4 : take_job(queue);
     if (!job) {
         DarwinWorkqueueWait wait = {.next = queue->idle};
@@ -203,7 +257,7 @@ static int64_t return_worker(KernelTask *task, const DarwinHost *darwin, DarwinT
             darwin->unlock_before_wait();
             kernel_blocker_wait_until(&wait.blocker, -1);
             darwin->lock_after_wait();
-            event = pending_event(queue);
+            event = pending_event(task->process);
             job = event ? 4 : take_job(queue);
         } while (!job);
         DarwinWorkqueueWait **entry = &queue->idle;
@@ -212,24 +266,50 @@ static int64_t return_worker(KernelTask *task, const DarwinHost *darwin, DarwinT
         kernel_blocker_destroy(&wait.blocker);
     }
     thread->voucher = 0;
-    int result = workqueue_entry(task->process->memory, queue, thread, job, WORKQ_THREAD_REUSE, event, continuation);
-    if (!result && event) consume_event(event);
+    int result = workqueue_entry(task, host, darwin, queue, thread, job, WORKQ_THREAD_REUSE, event, continuation);
+    if (!result && event) consume_event(&task->process->darwin, event);
     if (result) continuation->pc = 0;
     return result;
 }
 
-static int workqueue_event_change(DarwinWorkqueue *queue, const DarwinHost *darwin, DarwinKevent event) {
-    if (event.filter != EVFILT_USER && event.filter != EVFILT_MEMORYSTATUS) return -LINUX_EOPNOTSUPP;
+static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin, uint64_t workloop, DarwinKevent *change) {
+    DarwinKevent event = *change;
+    DarwinAbiState *state = &task->process->darwin;
+    DarwinWorkqueue *queue = &state->workqueue;
+    const DarwinPort *port = NULL;
+    if (event.filter == EVFILT_WORKLOOP) {
+        if (!workloop || event.ident != workloop || (event.fflags & NOTE_WL_COMMANDS) != NOTE_WL_REQUEST)
+            return -LINUX_EOPNOTSUPP;
+        if (event.ext[1] && event.ext[2]) {
+            uint64_t current;
+            if (guest_copy_in(task->process->memory, event.ext[1], &current, sizeof(current))) return -LINUX_EFAULT;
+            change->ext[3] = current;
+            if (((current ^ event.ext[3]) & event.ext[2]) != 0)
+                return event.fflags & NOTE_WL_IGNORE_ESTALE ? 0 : -LINUX_ESTALE;
+        }
+        event.flags |= EV_CLEAR;
+    } else if (event.filter == EVFILT_MACHPORT) {
+        if (event.ident > UINT32_MAX) return -LINUX_ENOENT;
+        port = kernel_darwin_receive_port(state, (uint32_t)event.ident);
+        if (!port && !(event.flags & EV_DELETE)) return -LINUX_ENOENT;
+    } else if (event.filter != EVFILT_USER && event.filter != EVFILT_MEMORYSTATUS) {
+        return -LINUX_EOPNOTSUPP;
+    }
     DarwinWorkqueueEvent *found = NULL, *empty = NULL;
     for (size_t i = 0; i < sizeof(queue->events) / sizeof(queue->events[0]); ++i) {
         DarwinWorkqueueEvent *slot = &queue->events[i];
         if (!slot->event.filter) {
             if (!empty) empty = slot;
-        } else if (slot->event.filter == event.filter && slot->event.ident == event.ident &&
+        } else if (slot->workloop == workloop && slot->event.filter == event.filter && slot->event.ident == event.ident &&
                    (!(slot->event.flags & EV_UDATA_SPECIFIC) || slot->event.udata == event.udata)) {
             found = slot;
             break;
         }
+    }
+    if (event.flags & EV_DELETE) {
+        if (!found) return workloop && (event.flags & EV_ADD) ? 0 : -LINUX_ENOENT;
+        *found = (DarwinWorkqueueEvent){0};
+        return 0;
     }
     if (event.flags & EV_ADD) {
         if (!found) found = empty;
@@ -240,21 +320,25 @@ static int workqueue_event_change(DarwinWorkqueue *queue, const DarwinHost *darw
             if (error) return error;
             queue->memory_pressure_started = 1;
         }
-        uint32_t fflags = found->event.fflags;
+        const uint32_t user_notes = found->event.fflags;
         found->event = event;
+        found->workloop = workloop;
         found->event.flags &= EV_ONESHOT | EV_CLEAR | EV_DISPATCH | EV_UDATA_SPECIFIC;
-        found->event.fflags = fflags;
+        if (event.filter == EVFILT_USER) found->event.fflags = user_notes;
         found->enabled = 1;
     }
     if (!found) return -LINUX_ENOENT;
-    if (event.flags & EV_DELETE) {
-        *found = (DarwinWorkqueueEvent){0};
-        return 0;
-    }
     if (event.flags & EV_ENABLE) found->enabled = 1;
     if (event.flags & EV_DISABLE) found->enabled = 0;
+    if (event.filter == EVFILT_WORKLOOP || event.filter == EVFILT_MACHPORT) {
+        found->pending = event.filter == EVFILT_WORKLOOP || port->message_count;
+        return 0;
+    }
     if (event.filter == EVFILT_MEMORYSTATUS) {
-        if (event.flags & EV_ADD) found->subscribed_notes = event.fflags & MEMORY_PRESSURE_NOTES;
+        if (event.flags & EV_ADD) {
+            found->subscribed_notes = event.fflags & MEMORY_PRESSURE_NOTES;
+            found->event.fflags = 0;
+        }
         return 0;
     }
     if (event.fflags & NOTE_TRIGGER) found->pending = 1;
@@ -267,7 +351,7 @@ static int workqueue_event_change(DarwinWorkqueue *queue, const DarwinHost *darw
     return 0;
 }
 
-static int workqueue_changes(KernelTask *task, const DarwinHost *darwin, uint64_t changes, uint64_t count,
+static int workqueue_changes(KernelTask *task, const DarwinHost *darwin, uint64_t workloop, uint64_t changes, uint64_t count,
                              uint64_t receipts, uint64_t capacity) {
     if (count > 256 || capacity > INT32_MAX ||
         !guest_user_range((GuestAddress){changes}, count * sizeof(DarwinKevent)) ||
@@ -278,10 +362,10 @@ static int workqueue_changes(KernelTask *task, const DarwinHost *darwin, uint64_
         DarwinKevent event;
         if (guest_copy_in(task->process->memory, changes + i * sizeof(event), &event, sizeof(event)))
             return -LINUX_EFAULT;
-        int result = workqueue_event_change(&task->process->darwin.workqueue, darwin, event);
+        int result = workqueue_event_change(task, darwin, workloop, &event);
         if (!result && !(event.flags & EV_RECEIPT)) continue;
         if ((uint64_t)written == capacity) return result ? result : -LINUX_ENOMEM;
-        event.flags = EV_ERROR;
+        event.flags |= EV_ERROR;
         event.data = result ? darwin_abi_errno(-result) : 0;
         if (guest_copy_out(task->process->memory, receipts + (uint64_t)written * sizeof(event), &event, sizeof(event)))
             return -LINUX_EFAULT;
@@ -290,18 +374,61 @@ static int workqueue_changes(KernelTask *task, const DarwinHost *darwin, uint64_
     return written;
 }
 
+static int return_with_changes(KernelTask *task, const GuestHost *host, const DarwinHost *darwin, const uint64_t args[8],
+                               DarwinThreadStart *continuation) {
+    DarwinAbiThread *thread = &task->darwin;
+    uint64_t workloop = thread->workloop;
+    if (!thread->pthread || ((args[0] == WORKQ_WORKLOOP_RETURN) != (workloop != 0)) ||
+        args[2] > WORKQ_MAX_EVENTS) return -LINUX_EINVAL;
+    uint64_t address = (thread->pthread - WORKQ_MAX_EVENTS * sizeof(DarwinKevent)) & ~UINT64_C(15);
+    int count = workqueue_changes(task, darwin, workloop, args[1], args[2], address, WORKQ_MAX_EVENTS);
+    if (count <= 0) return count ? count : return_worker(task, host, darwin, continuation);
+    const DarwinWorkqueue *queue = &task->process->darwin.workqueue;
+    int result = workqueue_entry(task, host, darwin, queue, thread, 4, WORKQ_THREAD_REUSE, NULL, continuation);
+    if (result) return result;
+    continuation->sp = address;
+    if (workloop) {
+        if (guest_copy_out(task->process->memory, address - sizeof(workloop), &workloop, sizeof(workloop))) {
+            continuation->pc = 0;
+            return -LINUX_EFAULT;
+        }
+        continuation->sp -= 16;
+        continuation->registers[4] |= WORKQ_THREAD_WORKLOOP;
+    }
+    continuation->registers[3] = address;
+    continuation->registers[4] |= WORKQ_THREAD_KEVENT;
+    continuation->registers[5] = count;
+    return 0;
+}
+
 static int dispatch_pending_event(KernelTask *task, const GuestHost *host, const DarwinHost *darwin) {
     DarwinWorkqueue *queue = &task->process->darwin.workqueue;
-    DarwinWorkqueueEvent *event = pending_event(queue);
+    DarwinWorkqueueEvent *event = pending_event(task->process);
     if (!event) return 0;
     if (queue->idle) {
         kernel_blocker_signal(&queue->idle->blocker, 0);
     } else if (queue->workers < WORKQ_WORKERS_MAX) {
         int error = spawn_worker(task, host, darwin, 4, event);
         if (error) return error;
-        consume_event(event);
+        consume_event(&task->process->darwin, event);
     }
     return 0;
+}
+
+void kernel_darwin_workqueue_mach_ready(KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
+                                       uint32_t name) {
+    DarwinWorkqueue *queue = &task->process->darwin.workqueue;
+    for (size_t i = 0; i < sizeof(queue->events) / sizeof(queue->events[0]); ++i)
+        if (queue->events[i].event.filter == EVFILT_MACHPORT && queue->events[i].event.ident == name)
+            queue->events[i].pending = 1;
+    dispatch_pending_event(task, host, darwin);
+}
+
+void kernel_darwin_workqueue_mach_removed(DarwinAbiState *state, uint32_t name) {
+    DarwinWorkqueue *queue = &state->workqueue;
+    for (size_t i = 0; i < sizeof(queue->events) / sizeof(queue->events[0]); ++i)
+        if (queue->events[i].event.filter == EVFILT_MACHPORT && queue->events[i].event.ident == name)
+            queue->events[i] = (DarwinWorkqueueEvent){0};
 }
 
 void kernel_darwin_memory_pressure(KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
@@ -318,13 +445,47 @@ void kernel_darwin_memory_pressure(KernelTask *task, const GuestHost *host, cons
 }
 
 static int64_t workqueue_kevent(KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
-                                const uint64_t args[8]) {
+                                int64_t number, const uint64_t args[8]) {
     DarwinWorkqueue *queue = &task->process->darwin.workqueue;
-    if (!queue->opened || !darwin->thread_start || !(args[7] & KEVENT_WORKQ) ||
-        args[7] & ~(uint64_t)(KEVENT_IMMEDIATE | KEVENT_ERROR_EVENTS | KEVENT_WORKQ))
-        return -LINUX_EOPNOTSUPP;
-    int changes = workqueue_changes(task, darwin, args[1], args[2], args[3], args[4]);
+    uint64_t options = args[7], workloop = number == 375 ? args[0] : 0;
+    uint64_t allowed = KEVENT_IMMEDIATE | KEVENT_ERROR_EVENTS | KEVENT_STACK_DATA;
+    allowed |= workloop ? KEVENT_WORKLOOP | KEVENT_MUST_EXIST | KEVENT_MUST_NOT_EXIST : KEVENT_WORKQ;
+    if (!queue->opened || !darwin->thread_start || (number == 375 && (!workloop || workloop == UINT64_MAX)) ||
+        !(options & (workloop ? KEVENT_WORKLOOP : KEVENT_WORKQ)) || (options & ~allowed)) return -LINUX_EOPNOTSUPP;
+    if (workloop && (options & (KEVENT_MUST_EXIST | KEVENT_MUST_NOT_EXIST))) {
+        int exists = 0;
+        for (KernelTask *thread = task->process->tasks; thread; thread = thread->next_task)
+            if (thread->darwin.workloop == workloop) { exists = 1; break; }
+        for (size_t i = 0; i < sizeof(queue->events) / sizeof(queue->events[0]); ++i)
+            if (queue->events[i].workloop == workloop) { exists = 1; break; }
+        if (exists && (options & KEVENT_MUST_NOT_EXIST)) return -LINUX_EEXIST;
+        if (!exists && (options & KEVENT_MUST_EXIST)) return -LINUX_ENOENT;
+    }
+    const int polling = workloop && args[4] && !(options & KEVENT_ERROR_EVENTS);
+    if (polling && task->darwin.workloop != workloop) return -LINUX_EXDEV;
+    int changes = workqueue_changes(task, darwin, workloop, args[1], args[2], args[3], args[4]);
     if (changes < 0) return changes;
+    if (polling && !changes) {
+        const GuestMemory *memory = task->process->memory;
+        for (size_t i = 0; i < sizeof(queue->events) / sizeof(queue->events[0]); ++i) {
+            DarwinWorkqueueEvent *pending = &queue->events[i];
+            if (pending->workloop != workloop || !pending->pending || !pending->enabled) continue;
+            DarwinKevent ready = pending->event;
+            if (ready.filter == EVFILT_MACHPORT) {
+                uint64_t available = 0;
+                if (args[6] && guest_copy_in(memory, args[6], &available, sizeof(available))) return -LINUX_EFAULT;
+                if (available > UINT32_MAX) return -LINUX_EINVAL;
+                receive_event(task, host, darwin, &ready, args[5], (uint32_t)available);
+                if (args[6] && !pending->event.ext[0] && (pending->event.fflags & 2) && ready.ext[1] <= available) {
+                    available -= ready.ext[1];
+                    if (guest_copy_out(memory, args[6], &available, sizeof(available))) return -LINUX_EFAULT;
+                }
+            }
+            if (guest_copy_out(memory, args[3], &ready, sizeof(ready))) return -LINUX_EFAULT;
+            consume_event(&task->process->darwin, pending);
+            return 1;
+        }
+    }
     int result = dispatch_pending_event(task, host, darwin);
     return result ? result : changes;
 }
@@ -346,7 +507,7 @@ int64_t kernel_darwin_workqueue(KernelTask *task, const GuestHost *host, const D
     if (number == 366) return register_pthread(task, darwin, args);
     if (!queue->pthread_size) return -LINUX_EINVAL;
     if (number == 478) return set_thread_self(task, args);
-    if (number == 374) return workqueue_kevent(task, host, darwin, args);
+    if (number == 374 || number == 375) return workqueue_kevent(task, host, darwin, number, args);
     if (number == 367) {
         if (!darwin->thread_start) return -LINUX_ENOSYS;
         queue->opened = 1;
@@ -358,12 +519,9 @@ int64_t kernel_darwin_workqueue(KernelTask *task, const GuestHost *host, const D
         return 0;
     case WORKQ_SETUP_DISPATCH: return workqueue_configure(task, args);
     case WORKQ_REQUEST: return request_workers(task, host, darwin, args);
-    case WORKQ_KEVENT_RETURN: {
-        if (!task->darwin.pthread) return -LINUX_EINVAL;
-        int result = workqueue_changes(task, darwin, args[1], args[2], 0, 0);
-        return result ? result : return_worker(task, darwin, continuation);
-    }
-    case WORKQ_RETURN: return return_worker(task, darwin, continuation);
+    case WORKQ_KEVENT_RETURN: case WORKQ_WORKLOOP_RETURN:
+        return return_with_changes(task, host, darwin, args, continuation);
+    case WORKQ_RETURN: return return_worker(task, host, darwin, continuation);
     default: return -LINUX_EOPNOTSUPP;
     }
 }

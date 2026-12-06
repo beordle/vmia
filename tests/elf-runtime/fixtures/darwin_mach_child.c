@@ -1,0 +1,85 @@
+#include <dispatch/dispatch.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <unistd.h>
+
+extern mach_port_t mk_timer_create(void);
+extern kern_return_t mk_timer_destroy(mach_port_t port);
+extern kern_return_t mk_timer_arm(mach_port_t port, uint64_t deadline);
+
+typedef struct {
+    mach_port_t channel;
+    dispatch_semaphore_t receipt;
+} Fixture;
+
+typedef struct {
+    mach_msg_header_t header;
+    uint32_t value;
+    mach_msg_trailer_t trailer;
+} Message;
+
+static void receive_message(void *context) {
+    Fixture *fixture = context;
+    Message message = {0};
+    if (mach_msg(&message.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof(message), fixture->channel,
+                 0, MACH_PORT_NULL) != KERN_SUCCESS || message.header.msgh_id != 1234 || message.value != 42 ||
+        message.header.msgh_local_port != fixture->channel) _exit(2);
+    dispatch_semaphore_signal(fixture->receipt);
+}
+
+static int verify_port_set(void) {
+    mach_port_t task = mach_task_self(), port, set;
+    if (mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &port) ||
+        mach_port_allocate(task, MACH_PORT_RIGHT_PORT_SET, &set) ||
+        mach_port_insert_right(task, port, port, MACH_MSG_TYPE_MAKE_SEND) ||
+        mach_port_insert_member(task, port, set)) return 1;
+
+    Message message = {
+        .header = {.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0),
+                   .msgh_size = sizeof(mach_msg_header_t) + sizeof(uint32_t),
+                   .msgh_remote_port = port, .msgh_id = 1235},
+        .value = 43,
+    };
+    if (mach_msg_send(&message.header)) return 1;
+    if (mach_msg(&message.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof(message), set,
+                 0, MACH_PORT_NULL) != KERN_SUCCESS || message.header.msgh_id != 1235 ||
+        message.header.msgh_local_port != port || message.value != 43) return 1;
+    if (mach_port_extract_member(task, port, set)) return 1;
+
+    mach_port_t timer = mk_timer_create();
+    mach_timebase_info_data_t timebase;
+    if (!timer || mach_port_insert_member(task, timer, set) || mach_timebase_info(&timebase)) return 1;
+    uint64_t deadline = mach_absolute_time() + UINT64_C(15000000) * timebase.denom / timebase.numer;
+    if (mk_timer_arm(timer, deadline)) return 1;
+    union { mach_msg_header_t header; unsigned char bytes[128]; } expiration;
+    if (mach_msg(&expiration.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof(expiration), set,
+                 500, MACH_PORT_NULL) != KERN_SUCCESS || expiration.header.msgh_local_port != timer ||
+        expiration.header.msgh_id != 0 || mach_absolute_time() < deadline) return 1;
+    return mk_timer_destroy(timer) || mach_port_mod_refs(task, set, MACH_PORT_RIGHT_PORT_SET, -1);
+}
+
+int main(void) {
+    Fixture fixture = {.receipt = dispatch_semaphore_create(0)};
+    if (!fixture.receipt || mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &fixture.channel) != KERN_SUCCESS ||
+        mach_port_insert_right(mach_task_self(), fixture.channel, fixture.channel, MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS)
+        return 1;
+    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+    dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_RECV, fixture.channel, 0, queue);
+    if (!source) return 1;
+    dispatch_set_context(source, &fixture);
+    dispatch_source_set_event_handler_f(source, receive_message);
+    dispatch_activate(source);
+
+    Message message = {
+        .header = {.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0),
+                   .msgh_size = sizeof(mach_msg_header_t) + sizeof(uint32_t),
+                   .msgh_remote_port = fixture.channel, .msgh_id = 1234},
+        .value = 42,
+    };
+    if (mach_msg(&message.header, MACH_SEND_MSG, message.header.msgh_size, 0, MACH_PORT_NULL,
+                 0, MACH_PORT_NULL) != KERN_SUCCESS || dispatch_semaphore_wait(fixture.receipt, DISPATCH_TIME_FOREVER))
+        return 1;
+    if (verify_port_set()) return 3;
+    static const char result[] = "Darwin child wrote this\n";
+    return write(9, result, sizeof(result) - 1) != sizeof(result) - 1;
+}

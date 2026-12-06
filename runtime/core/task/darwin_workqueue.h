@@ -7,5 +7,8 @@ int64_t kernel_darwin_workqueue(struct KernelTask *task, const GuestHost *host, 
                                 int64_t number, const uint64_t args[8], DarwinThreadStart *continuation);
 void kernel_darwin_memory_pressure(struct KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
                                    uint32_t notes);
+void kernel_darwin_workqueue_mach_ready(struct KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
+                                       uint32_t name);
+void kernel_darwin_workqueue_mach_removed(DarwinAbiState *state, uint32_t name);
 
 #endif
