@@ -305,6 +305,10 @@ typedef struct {
     uint64_t inline_sites;
     uint64_t inline_links;
     uint64_t inline_skips;
+    // Translations made outside the engine's lock (translate_locked): waits for another thread's
+    // translation of the same block, and translations made again because they were stale.
+    uint64_t translation_waits;
+    uint64_t translation_retries;
 } X86ShadowStats;
 
 // For a host with X86ShadowHost.pause_thread: brings each thread that is asked to stop at a safe

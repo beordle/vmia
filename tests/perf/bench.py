@@ -161,7 +161,7 @@ def build(out, zig, cc, rootfs, wine):
     host.mkdir(exist_ok=True)
     for name, source in (('hello-glibc', 'hello.c'), ('forks-dynamic', 'forks.c')):
         subprocess.run([cc, '-O2', str(HERE / source), '-o', str(host / name)], check=True)
-    for script in ('pyloop.py', 'php_jit.php'):
+    for script in ('pyloop.py', 'php_jit.php', 'jsc_mt.js'):
         shutil.copy(HERE / script, host / script)
     # jit.java, mt.java: the classes next to the host's programs (no JDK: the cases fail, saying so).
     if shutil.which('javac'):
