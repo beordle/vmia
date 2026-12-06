@@ -26,6 +26,22 @@ python3 tests/elf-runtime/baseline.py work/platform-results \
 
 旧报告可以用 `--record 平台 结果.json` 显式导入。动态链接使用 Alpine `loader.musl` 报告。`baseline_probe.py linux-snapshots` 把黄金快照套件结果收进 Linux worker 的同一张表。
 
+### 原装 perf trace
+
+Rosetta x86-64 用例通过 `./vmia` 运行 Alpine 的原装 `perf trace`。
+它核对两个 pthread 和一个 fork 后 exec 的子进程各自的 TID、系统调用结果与阻塞时间。
+将 Alpine perf 软件包及依赖解到独立目录，让该目录包含 `usr/bin/perf` 与 `usr/lib`。
+
+```sh
+python3 tests/elf-runtime/baseline_probe.py run --platform macos-rosetta \
+  --fixtures work/platform-fixtures --out work/platform-results \
+  --worker work/elfrun-rosetta --vmia ./vmia --perf-rootfs "$alpine_x64" \
+  --perf-tools "$alpine_perf_tools" --case process.perf-trace
+```
+
+Linux x86-64 可以用 `--platform linux-native-x86_64 --case process.perf-trace`
+运行同一个用例。它使用系统的 `perf`，需要 tracefs 和记录 tracepoint 的权限。
+
 ### 快照功能基线
 
 Windows x64 的 CrossOver 路径使用两进程四线程的 `session_process_tree.c`。它先验证发布失败后的原会话可再次保存，再等待源启动器因 `snapshot-exit` 退出。恢复时由宿主创建 `/release` 触发管道和 futex 验证，夹具也检查仅子进程持有的无名共享映射。第二次恢复前把子进程独占的文件换成内容相同的新文件，要求父进程准备完成后，子进程因文件身份变化返回 125。测试确认整个会话未收到放行信号，也未产生 guest 输出或 syscall trace。

@@ -83,6 +83,7 @@ CAPABILITIES = {
     'process.ptrace-tasks': 'ptrace 跨进程与线程',
     'process.ptrace-syscalls': 'ptrace 系统调用与任务事件',
     'process.strace-follow': '原装 strace -f',
+    'process.perf-trace': '原装 perf trace 跨进程与线程',
     'objects.scm-tmpfs': 'SCM_RIGHTS · tmpfs',
     'objects.scm-event': 'SCM_RIGHTS · 事件对象',
     'objects.scm-epoll': 'SCM_RIGHTS · epoll',

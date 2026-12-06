@@ -138,6 +138,7 @@ typedef enum {
     // (Instance.import_handle) as a new descriptor. A worker that does not enable it answers
     // -ENOSYS, and the ioctl goes to the file as any other.
     GUEST_TEST_HANDLE,
+    GUEST_PERF_EVENT_OPEN,
 } GuestOperation;
 
 enum { GUEST_XATTR_PATH, GUEST_XATTR_LINK, GUEST_XATTR_FD };
