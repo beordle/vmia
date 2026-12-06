@@ -859,6 +859,19 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
             }
         }
     }
+    if (engine.trace && number == -47 && message_id == 3403 &&
+        (uint32_t)arch->saved_x[3] == DARWIN_TASK_SELF &&
+        !(arch->saved_x[1] & UINT64_C(0x100000000))) {
+        struct {
+            DarwinMachHeader header;
+            uint32_t count;
+            DarwinMachPortDescriptor ports[3];
+        } request;
+        if ((arch->saved_x[2] >> 32) == sizeof(request) &&
+            !guest_copy_in(engine.memory, arch->saved_x[0], &request, sizeof(request)) && request.count == 3)
+            dprintf(engine.diagnostic_fd, "elfrun Mach register ports=%u,%u,%u worker=%d\n",
+                    request.ports[0].name, request.ports[1].name, request.ports[2].name, getpid());
+    }
     if (engine.trace && number == 220) {
         uint32_t attributes[6];
         char path[1024];
@@ -883,6 +896,19 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
                 (unsigned)(arch->saved_x[4] >> 32), (unsigned)arch->saved_x[3],
                 (unsigned)(arch->saved_x[3] >> 32), (unsigned)(arch->saved_x[5] >> 32),
                 (unsigned)arch->saved_x[6], getpid());
+    if (engine.trace && number == -47 && message_id == 3404 && !result.value &&
+        (uint32_t)arch->saved_x[3] == DARWIN_TASK_SELF &&
+        !(arch->saved_x[1] & UINT64_C(0x100000000))) {
+        struct {
+            DarwinMachHeader header;
+            uint32_t count;
+            DarwinMachPortDescriptor ports[3];
+        } reply;
+        if (arch->saved_x[6] >= sizeof(reply) &&
+            !guest_copy_in(engine.memory, arch->saved_x[0], &reply, sizeof(reply)) && reply.count == 3)
+            dprintf(engine.diagnostic_fd, "elfrun Mach lookup ports=%u,%u,%u worker=%d\n",
+                    reply.ports[0].name, reply.ports[1].name, reply.ports[2].name, getpid());
+    }
     if (engine.trace && number == -24 && result.value) {
         uint32_t options[2];
         if (!guest_copy_in(engine.memory, arch->saved_x[1], options, sizeof(options)))
