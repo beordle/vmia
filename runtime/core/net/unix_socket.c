@@ -645,6 +645,11 @@ static int collect_rights(UnixFile *self, const GuestSockets *sockets, const int
             error = -LINUX_EBADF;
             break;
         }
+        if (guest_file_guard_flags(description) & GUEST_FD_GUARD_SOCKET) {
+            guest_file_release(description);
+            error = -LINUX_EPERM;
+            break;
+        }
         const GuestFdResource *resource = guest_file_resource(description);
         int64_t native = instance && instance->unix_host_handle ? instance->unix_host_handle(resource)
                        : resource->kind == GUEST_FILE_NATIVE ? (int64_t)resource->handle : -1;

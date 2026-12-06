@@ -391,9 +391,11 @@ static int64_t open_tmpfile(KernelFiles *files, const GuestMemory *memory, const
     return error ? error : kernel_files_install(files->table, &opened, kflags);
 }
 
-int64_t kernel_files_openat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
-                            unsigned path_flags) {
+int64_t kernel_files_openat_guarded(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
+                                    unsigned path_flags, uint64_t guard, unsigned guard_flags) {
     uint64_t kflags = args[2];
+    if (guard && (kflags & (KOPEN_ACCMODE | KOPEN_CREAT | KOPEN_TRUNC | KOPEN_TMPFILE_BIT)))
+        return -LINUX_EOPNOTSUPP;
     if (kflags & KOPEN_TMPFILE_BIT)
         return path_flags ? -LINUX_EOPNOTSUPP : open_tmpfile(files, memory, args);
     if (kflags & KOPEN_PATH) kflags &= KOPEN_PATH | KOPEN_DIRECTORY | KOPEN_NOFOLLOW | KOPEN_CLOEXEC;
@@ -440,7 +442,17 @@ int64_t kernel_files_openat(KernelFiles *files, const GuestMemory *memory, const
     // with O_DIRECTORY is a directory: no need to ask (a host fstat per opendir).
     if (!opened.existing && !(kflags & (KOPEN_NOCTTY | KOPEN_PATH | KOPEN_DIRECTORY)))
         kernel_terminal_opened(kernel_current, &opened.resource);
-    return kernel_files_install(files->table, &opened, kflags);
+    if (!guard) return kernel_files_install(files->table, &opened, kflags);
+    if (opened.existing) {
+        kernel_opened_release(&opened);
+        return -LINUX_EPERM;
+    }
+    return guest_fd_add_guarded(files->table, opened.resource, guard, guard_flags);
+}
+
+int64_t kernel_files_openat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
+                            unsigned path_flags) {
+    return kernel_files_openat_guarded(files, memory, args, path_flags, 0, 0);
 }
 
 static int64_t sys_openat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {

@@ -976,13 +976,15 @@ void kernel_files_after_fork(KernelFiles *files, int in_child) {
     if (in_child) guest_fd_table_forked(table); // position locks another thread of the parent held
     size_t count;
     GuestFileDescription **found = descriptions_with(table, 0, &count);
-    if (!found) return;
-    for (size_t index = 0; index < count; ++index) {
-        GuestFileDescription *file = found[index];
-        const GuestFdResource *resource = guest_file_resource(file);
-        if (resource->ops->after_fork(resource->metadata, in_child) < 0 && in_child) close_file(table, file);
+    if (found) {
+        for (size_t index = 0; index < count; ++index) {
+            GuestFileDescription *file = found[index];
+            const GuestFdResource *resource = guest_file_resource(file);
+            if (resource->ops->after_fork(resource->metadata, in_child) < 0 && in_child) close_file(table, file);
+        }
+        free(found);
     }
-    free(found);
+    if (in_child) guest_fd_close_on_fork(table);
 }
 
 // The absolute guest path of `file` when `mount`'s file system describes it: the mount's prefix,

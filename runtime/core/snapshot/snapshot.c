@@ -994,6 +994,10 @@ static int put_files(KernelSnapshotSave *save, SnapshotWriter *out) {
     for (int fd = 0; fd < GUEST_FD_LIMIT && !error; ++fd) {
         const GuestFileDescription *file = guest_fd_file(table, fd);
         if (!file) continue;
+        if (guest_file_guard_flags(file)) {
+            error = FAIL(save, -LINUX_ENOTSUP, "guarded descriptor %d cannot be saved", fd);
+            break;
+        }
         uint32_t index = 0;
         while (index < count && seen[index] != file) ++index;
         if (index == count) {

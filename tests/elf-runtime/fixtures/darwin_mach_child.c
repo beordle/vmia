@@ -1,14 +1,40 @@
 #include <dispatch/dispatch.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/mach_vm.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 extern mach_port_t mk_timer_create(void);
 extern kern_return_t mk_timer_destroy(mach_port_t port);
 extern kern_return_t mk_timer_arm(mach_port_t port, uint64_t deadline);
+extern int guarded_open_np(const char *path, const uint64_t *guard, unsigned guard_flags, int flags, ...);
+extern int guarded_close_np(int fd, const uint64_t *guard);
+
+static int verify_guarded_descriptors(void) {
+    const uint64_t guard = 121, wrong = 122;
+    int fd = guarded_open_np("/usr/bin/true", &guard, 31, O_CLOEXEC);
+    char header[4];
+    if (fd < 0 || read(fd, header, sizeof(header)) != sizeof(header) || fcntl(fd, F_GETFD) != FD_CLOEXEC)
+        return 1;
+    if (guarded_close_np(fd, &wrong) != -1 || errno != EPERM || close(fd) != -1 || errno != EPERM ||
+        dup(fd) != -1 || errno != EPERM || fcntl(fd, F_SETFD, 0) != -1 || errno != EPERM)
+        return 1;
+    pid_t child = fork();
+    if (child < 0) return 1;
+    if (child == 0) _exit(fcntl(fd, F_GETFD) != -1 || errno != EBADF);
+    int status;
+    if (waitpid(child, &status, 0) != child || status || guarded_close_np(fd, &guard)) return 1;
+    fd = guarded_open_np("/usr/bin", &guard, 31, O_EVTONLY | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) || !S_ISDIR(st.st_mode) || !(fcntl(fd, F_GETFL) & O_EVTONLY)) return 1;
+    return guarded_close_np(fd, &guard) != 0;
+}
 
 typedef struct {
     mach_port_t channel;
@@ -187,6 +213,7 @@ int main(void) {
     if (verify_guard_mapping((size_t)page_size)) return 6;
     if (verify_fixed_replace((size_t)page_size)) return 7;
     if (verify_registered_port()) return 8;
+    if (verify_guarded_descriptors()) return 9;
     static const char result[] = "Darwin child wrote this\n";
     return write(9, result, sizeof(result) - 1) != sizeof(result) - 1;
 }

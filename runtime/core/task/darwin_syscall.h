@@ -2,6 +2,7 @@
 #define VMIA_CORE_DARWIN_SYSCALL_H
 
 #include "core/guest.h"
+#include "core/instance/process_table.h"
 #include "abi/darwin/bootstrap.h"
 #include "abi/darwin/wire.h"
 
@@ -55,6 +56,7 @@ typedef struct {
 
 typedef struct {
     uint64_t exec[6];
+    KernelDarwinCoalitionMembership coalitions;
     uint16_t flags;
     uint32_t default_signals, signal_mask;
     uint32_t file_count;
@@ -63,6 +65,7 @@ typedef struct {
 
 typedef struct {
     int64_t (*spawn)(struct KernelTask *task, const DarwinSpawnRequest *request);
+    void (*coalition_write_limit_exceeded)(uint64_t id, uint64_t threshold_bytes);
     int (*sysctl_mib)(const char *name, int *mib, size_t *count);
     int (*sysctl_read)(const char *name, void *data, size_t *size);
     int (*host_priorities)(int32_t result[8]);
