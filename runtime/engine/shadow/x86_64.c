@@ -47,6 +47,7 @@ typedef struct X86Block {
     // A block that is only run this once, by the thread it was translated for: its page could
     // not be watched (translate), so the engine neither keeps nor links it.
     int transient;
+    int forgotten; // on the list of forgotten blocks (forget_block), its code kept until its bank is reused
     // A transient block of one instruction (X86ThreadState.single_rip).
     int single;
     // The guest bytes it was translated from, where the guest's own may differ from them: the copy
@@ -140,6 +141,10 @@ static struct {
 
     X86Block **buckets; // X86_BLOCK_BUCKETS of them, after the lookup table's entries
     X86Block *all_blocks;
+    // The blocks whose code is on each page of each bank, kept and forgotten ones alike, by the
+    // bank's index (NULL until its first block): which block a host PC is in (block_holding_locked),
+    // from the few on its page rather than from every block.
+    struct HostPageBlocks *host_pages[X86_MAX_BANKS];
     // Records of forgotten blocks, kept for as long as their code (forget_block): freed when their
     // bank is reused (reuse_retired_locked).
     X86Block *forgotten;
@@ -808,6 +813,100 @@ void x86_shadow_unlock(void) {
 }
 
 
+// ---- Blocks by host page --------------------------------------------------------------------------
+
+typedef struct HostPageBlocks {
+    X86Block **blocks;
+    uint32_t count, capacity;
+} HostPageBlocks;
+
+enum { X86_BANK_PAGES = X86_BANK_BYTES / X86_PAGE_SIZE };
+
+static long bank_of(uintptr_t address);
+
+static uintptr_t code_start(const X86Block *b) { return b->shadow_pc - X86_BLOCK_HEADER_BYTES; }
+
+// The pages of bank `bank` that block b's code is on: [*first, *last].
+static void host_pages_of(const X86Block *b, long bank, size_t *first, size_t *last) {
+    uintptr_t base = (uintptr_t)engine.banks[bank];
+    *first = (code_start(b) - base) / X86_PAGE_SIZE;
+    *last = (code_start(b) + b->code_bytes - 1 - base) / X86_PAGE_SIZE;
+}
+
+// Lists b on the pages its code is on. 0, or -1 without memory (b is on none then).
+static int index_block(X86Block *b) {
+    long bank = bank_of(code_start(b));
+    if (bank < 0) return -1;
+    if (!engine.host_pages[bank]) {
+        engine.host_pages[bank] = calloc(X86_BANK_PAGES, sizeof(HostPageBlocks));
+        if (!engine.host_pages[bank]) return -1;
+        engine.stats.metadata_bytes += X86_BANK_PAGES * sizeof(HostPageBlocks);
+    }
+    size_t first, last;
+    host_pages_of(b, bank, &first, &last);
+    for (size_t page = first; page <= last; ++page) {
+        HostPageBlocks *list = &engine.host_pages[bank][page];
+        if (list->count == list->capacity) {
+            uint32_t capacity = list->capacity ? 2 * list->capacity : 8;
+            X86Block **grown = realloc(list->blocks, capacity * sizeof(*grown));
+            if (!grown) {
+                while (page-- > first) {
+                    HostPageBlocks *undo = &engine.host_pages[bank][page];
+                    --undo->count;
+                }
+                return -1;
+            }
+            engine.stats.metadata_bytes += (capacity - list->capacity) * sizeof(*grown);
+            list->blocks = grown;
+            list->capacity = capacity;
+        }
+        list->blocks[list->count++] = b;
+    }
+    return 0;
+}
+
+// Takes b off the pages its code is on.
+static void unindex_block(const X86Block *b) {
+    long bank = bank_of(code_start(b));
+    if (bank < 0 || !engine.host_pages[bank]) return;
+    size_t first, last;
+    host_pages_of(b, bank, &first, &last);
+    for (size_t page = first; page <= last; ++page) {
+        HostPageBlocks *list = &engine.host_pages[bank][page];
+        for (uint32_t i = 0; i < list->count; ++i)
+            if (list->blocks[i] == b) {
+                list->blocks[i] = list->blocks[--list->count];
+                break;
+            }
+    }
+}
+
+// Every bank's page lists go (its banks are released).
+static void free_host_pages(void) {
+    for (size_t bank = 0; bank < X86_MAX_BANKS; ++bank) {
+        if (!engine.host_pages[bank]) continue;
+        for (size_t page = 0; page < X86_BANK_PAGES; ++page) {
+            engine.stats.metadata_bytes -= engine.host_pages[bank][page].capacity * sizeof(X86Block *);
+            free(engine.host_pages[bank][page].blocks);
+        }
+        free(engine.host_pages[bank]);
+        engine.stats.metadata_bytes -= X86_BANK_PAGES * sizeof(HostPageBlocks);
+        engine.host_pages[bank] = NULL;
+    }
+}
+
+// The kept block (or, with `forgotten`, also the forgotten one) whose code holds host PC `pc`.
+static X86Block *indexed_block_at(uintptr_t pc, int forgotten) {
+    long bank = bank_of(pc);
+    if (bank < 0 || !engine.host_pages[bank]) return NULL;
+    const HostPageBlocks *list = &engine.host_pages[bank][(pc - (uintptr_t)engine.banks[bank]) / X86_PAGE_SIZE];
+    for (uint32_t i = 0; i < list->count; ++i) {
+        X86Block *b = list->blocks[i];
+        if (pc - code_start(b) < b->code_bytes && (forgotten || !b->forgotten)) return b;
+    }
+    return NULL;
+}
+
 static X86Block *record_block(uint64_t guest_rip, size_t guest_bytes, uintptr_t shadow_pc, size_t code_bytes,
                               int immutable, int checked) {
     X86Block *b = new_record(sizeof(*b));
@@ -819,9 +918,15 @@ static X86Block *record_block(uint64_t guest_rip, size_t guest_bytes, uintptr_t 
     b->immutable = immutable;
     b->checked = checked;
     b->transient = 0;
+    b->forgotten = 0;
     b->single = 0;
     b->source = NULL;
+    if (index_block(b)) {
+        free_record(b, sizeof(*b));
+        return NULL;
+    }
     if (!immutable && list_by_page(b)) {
+        unindex_block(b);
         free_record(b, sizeof(*b));
         return NULL;
     }
@@ -869,11 +974,13 @@ static void forget_block(X86Block *b) {
         b->source = malloc(b->guest_bytes);
         if (b->source) memcpy(b->source, (const void *)(uintptr_t)block_start(b), b->guest_bytes);
     }
+    b->forgotten = 1;
     b->next_all = engine.forgotten;
     engine.forgotten = b;
 }
 
 static void free_block(X86Block *b) {
+    unindex_block(b);
     free(b->source);
     free_record(b, sizeof(*b));
 }
@@ -1914,17 +2021,15 @@ int x86_shadow_catch_exception(X86ThreadState *state, GuestContext *regs, const 
 // X86Block.source, or the guest's code as it is now, which must still be there). Called with the
 // engine's lock held.
 static const X86Block *block_holding_locked(uintptr_t pc, int forgotten) {
-    for (const X86Block *b = engine.all_blocks; b; b = b->next_all)
-        if (pc - (b->shadow_pc - X86_BLOCK_HEADER_BYTES) < b->code_bytes) return b;
+    const X86Block *kept = indexed_block_at(pc, 0);
+    if (kept) return kept;
     const X86Block *transient = &engine.transient;
     if (transient->code_bytes && pc - (transient->shadow_pc - X86_BLOCK_HEADER_BYTES) < transient->code_bytes)
         return transient;
     size_t avail = 0;
     unsigned perms;
-    for (const X86Block *b = engine.forgotten; forgotten && b; b = b->next_all)
-        if (pc - (b->shadow_pc - X86_BLOCK_HEADER_BYTES) < b->code_bytes &&
-            (b->source || (exec_region(b->guest_rip, &avail, &perms) && avail >= b->guest_bytes)))
-            return b;
+    const X86Block *b = forgotten ? indexed_block_at(pc, 1) : NULL;
+    if (b && (b->source || (exec_region(b->guest_rip, &avail, &perms) && avail >= b->guest_bytes))) return b;
     return NULL;
 }
 
@@ -1964,9 +2069,7 @@ static int find_instruction(X86ThreadState *state, uintptr_t pc, int after, uint
     // The check of a block of a checked page read code the guest unmapped meanwhile (the block is
     // forgotten by then): the first instruction's fault, once the guest registers the check set
     // aside are back (X86_CHECK_SPILL).
-    const X86Block *check = found;
-    for (const X86Block *b = engine.forgotten; b && !check; b = b->next_all)
-        if (pc - (b->shadow_pc - X86_BLOCK_HEADER_BYTES) < b->code_bytes) check = b;
+    const X86Block *check = found ? found : indexed_block_at(pc, 1);
     if (check && check->checked && !after &&
         pc - (check->shadow_pc - X86_BLOCK_HEADER_BYTES) - check->check_offset < (uintptr_t)(check->check_end - check->check_offset)) {
         if (x86_rip_compat(check->guest_rip)) { // RCX in r11 (emit_source_check)
@@ -2320,6 +2423,7 @@ static void reset_all_locked(void) {
     // The process runs one thread (execve, its first clone): none looks for blocks without the lock.
     free_blocks(&engine.all_blocks);
     free_blocks(&engine.forgotten);
+    free_host_pages();
     for (size_t i = 0; i < X86_CODE_PAGE_BUCKETS; ++i)
         while (engine.code_pages[i]) {
             CodePage *next = engine.code_pages[i]->next;
@@ -2386,9 +2490,8 @@ static int decode_store(const GuestContext *regs, const unsigned char (*xmm)[16]
 // it. Transient blocks are not looked at: a restarted instruction's (restart_after_write) ends
 // with the instruction, whatever it writes. Called with the engine's lock held.
 static int writes_running_block_locked(uintptr_t pc, uint64_t address) {
-    for (const X86Block *b = engine.all_blocks; b; b = b->next_all)
-        if (pc - (b->shadow_pc - X86_BLOCK_HEADER_BYTES) < b->code_bytes) return address - block_start(b) < b->guest_bytes;
-    return 0;
+    const X86Block *b = indexed_block_at(pc, 0);
+    return b && address - block_start(b) < b->guest_bytes;
 }
 
 // The store at regs->rip wrote the code of its own block (writes_running_block_locked): its page is
