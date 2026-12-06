@@ -51,7 +51,8 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 16,
+    KERNEL_PID_TABLE_VERSION = 17,
+    KERNEL_PROC_WATCHES = 1024,
     KERNEL_DARWIN_COALITION_TYPES = 2,
     KERNEL_DARWIN_COALITIONS = 4096,
     KERNEL_PID_NS_DEPTH = 32,
@@ -209,6 +210,21 @@ typedef struct {
 } KernelPidTerminal;
 
 // The table itself: what the shared memory holds.
+enum { KERNEL_PROC_FORK = 1, KERNEL_PROC_EXEC = 2, KERNEL_PROC_EXIT = 4 };
+
+typedef struct {
+    uint64_t revision;
+    uint32_t events;
+    int32_t status;
+    int ended;
+} KernelProcessLifecycle;
+
+typedef struct {
+    uint64_t observer, target;
+    uint32_t interest;
+    KernelProcessLifecycle pending;
+} KernelProcessWatch;
+
 typedef struct {
     uint32_t magic, version, size;
     uint32_t flags;        // KERNEL_PID_TABLE_*
@@ -231,6 +247,8 @@ typedef struct {
     uint64_t darwin_boot_salt[2]; // generated on the first Mach-O exec in the instance
     char hostname[KERNEL_HOSTNAME_BYTES]; // optional guest hostname
     char darwin_mempath[KERNEL_DARWIN_MEMPATH_BYTES]; // the guest's Jetsam properties path
+    unsigned process_watches_used;
+    KernelProcessWatch process_watches[KERNEL_PROC_WATCHES];
     uint64_t last_darwin_coalition;
     KernelDarwinCoalition darwin_coalitions[KERNEL_DARWIN_COALITIONS];
 } KernelPidTable;
@@ -277,6 +295,8 @@ typedef struct KernelProcessTableHost {
     // with the lock released. A child whose end sends a signal becomes waitable once its notice
     // went out (KERNEL_PID_NOTICE_PENDING).
     void (*notify)(void *context, const KernelPidNotice *notice);
+    // Ring the instance relay after a watched lifecycle event is published.
+    void (*lifecycle)(void *context);
     // Hands this process's kernel the signals that other processes sent it and that the host still
     // holds (the Windows worker's mailbox), or that the table holds for it (child_signal_mailbox:
     // kernel_signal_receive_children, core/task/sys_signal.h), before a wait returns the child it
@@ -372,6 +392,14 @@ int kernel_ptable_take_child_signal(KernelProcessTable *table, int32_t pid, Linu
 int kernel_ptable_new_pid_namespace(KernelProcessTable *table, int32_t child, int32_t creator);
 int32_t kernel_ptable_pid_visible(KernelProcessTable *table, int32_t observer, int32_t target);
 int32_t kernel_ptable_pid_resolve(KernelProcessTable *table, int32_t observer, int32_t visible);
+// A watch binds to the process currently visible as `pid`, and survives its removal until the
+// observer consumes the event. Updating a watch keeps its target. Return a positive watch number.
+int kernel_ptable_watch(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t events,
+                        const KernelCredentials *status_cred, unsigned previous);
+int kernel_ptable_process_events(KernelProcessTable *table, int32_t observer, unsigned watch,
+                                 KernelProcessLifecycle *event);
+void kernel_ptable_ack_process_events(KernelProcessTable *table, int32_t observer, unsigned watch, uint64_t revision);
+void kernel_ptable_unwatch(KernelProcessTable *table, int32_t observer, unsigned watch);
 int32_t kernel_ptable_group_visible(KernelProcessTable *table, int32_t observer, int32_t target, int session);
 int32_t kernel_ptable_group_resolve(KernelProcessTable *table, int32_t observer, int32_t visible);
 uint32_t kernel_ptable_pidns_id(KernelProcessTable *table, int32_t pid);

@@ -227,9 +227,14 @@ static void notify_parent(void *context, const KernelPidNotice *notice) {
     if (notice->mailbox) kernel_wake_notify(&local->wake, &local->shared->events.host_requests, GUEST_EVENT_IN);
 }
 
+static void notify_lifecycle(void *context) {
+    KernelLocalInstance *local = context;
+    kernel_wake_notify(&local->wake, &local->shared->events.host_requests, GUEST_EVENT_IN);
+}
+
 static const KernelProcessTableHost process_host = {
     .child_signal_mailbox = KERNEL_CHILD_MAILBOX_CORE_WAIT,
-    .yield = yield, .alive = alive, .signal = signal_process, .notify = notify_parent,
+    .yield = yield, .alive = alive, .signal = signal_process, .notify = notify_parent, .lifecycle = notify_lifecycle,
 };
 
 int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {

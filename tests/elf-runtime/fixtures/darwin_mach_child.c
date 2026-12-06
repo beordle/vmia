@@ -4,8 +4,11 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/mach_vm.h>
+#include <mach/task_policy.h>
+#include <pthread.h>
 #include <spawn.h>
 #include <stddef.h>
+#include <stdatomic.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -192,6 +195,67 @@ static int verify_registered_port_exec(char *path) {
     return mach_ports_register(task, NULL, 0) || mach_port_mod_refs(task, port, MACH_PORT_RIGHT_RECEIVE, -1);
 }
 
+typedef struct {
+    dispatch_source_t source;
+    dispatch_semaphore_t registered, exited;
+    atomic_ulong events;
+} ProcessEventTest;
+
+static void process_monitor_registered(void *context) {
+    ProcessEventTest *test = context;
+    dispatch_semaphore_signal(test->registered);
+}
+
+static void process_monitor_delivered(void *context) {
+    ProcessEventTest *test = context;
+    unsigned long events = dispatch_source_get_data(test->source);
+    atomic_fetch_or(&test->events, events);
+    if (events & DISPATCH_PROC_EXIT) dispatch_semaphore_signal(test->exited);
+}
+
+static int verify_process_events(void) {
+    atomic_int *gate = mmap(NULL, sizeof(*gate), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+    if (gate == MAP_FAILED) return 1;
+    atomic_init(gate, 0);
+    pid_t child = fork();
+    if (child < 0) return 1;
+    if (!child) {
+        int start;
+        do { start = atomic_load_explicit(gate, memory_order_acquire); } while (!start);
+        if (start < 0) _exit(125);
+        pid_t grandchild = fork();
+        if (grandchild < 0) _exit(124);
+        if (!grandchild) _exit(0);
+        if (waitpid(grandchild, NULL, 0) != grandchild) _exit(123);
+        execl("/usr/bin/true", "true", (char *)NULL);
+        _exit(126);
+    }
+    const unsigned long expected = DISPATCH_PROC_FORK | DISPATCH_PROC_EXEC | DISPATCH_PROC_EXIT;
+    static ProcessEventTest test;
+    test.source = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)child, expected,
+                                         dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0));
+    test.registered = dispatch_semaphore_create(0);
+    test.exited = dispatch_semaphore_create(0);
+    if (!test.source || !test.registered || !test.exited) {
+        atomic_store_explicit(gate, -1, memory_order_release);
+        waitpid(child, NULL, 0);
+        return 1;
+    }
+    dispatch_set_context(test.source, &test);
+    dispatch_source_set_registration_handler_f(test.source, process_monitor_registered);
+    dispatch_source_set_event_handler_f(test.source, process_monitor_delivered);
+    dispatch_activate(test.source);
+    int failed = dispatch_semaphore_wait(test.registered, DISPATCH_TIME_FOREVER) != 0;
+    atomic_store_explicit(gate, failed ? -1 : 1, memory_order_release);
+    int status;
+    if (waitpid(child, &status, 0) != child || status) failed = 1;
+    if (dispatch_semaphore_wait(test.exited, DISPATCH_TIME_FOREVER) != 0 ||
+        (atomic_load(&test.events) & expected) != expected) failed = 1;
+    munmap(gate, sizeof(*gate));
+    // The source can call its handlers until this fixture exits.
+    return failed;
+}
+
 static int verify_shared_remap(size_t page) {
     void *mapping = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     if (mapping == MAP_FAILED) return 1;
@@ -295,6 +359,16 @@ int main(int argc, char **argv) {
     if (verify_registered_port()) return 8;
     if (verify_guarded_descriptors()) return 9;
     if (verify_registered_port_exec(argv[0])) return 10;
+    if (verify_process_events()) return 11;
+    if (pthread_setname_np("VMIA Mach process observer")) return 12;
+    struct task_qos_policy qos = {LATENCY_QOS_TIER_2, THROUGHPUT_QOS_TIER_3};
+    if (task_policy_set(mach_task_self(), TASK_BASE_QOS_POLICY, (task_policy_t)&qos, TASK_QOS_POLICY_COUNT)) return 13;
+    struct task_qos_policy readback = {0};
+    mach_msg_type_number_t count = TASK_QOS_POLICY_COUNT;
+    boolean_t defaults = FALSE;
+    if (task_policy_get(mach_task_self(), TASK_BASE_QOS_POLICY, (task_policy_t)&readback, &count, &defaults) ||
+        count != TASK_QOS_POLICY_COUNT || readback.task_latency_qos_tier != qos.task_latency_qos_tier ||
+        readback.task_throughput_qos_tier != qos.task_throughput_qos_tier) return 14;
     static const char result[] = "Darwin child wrote this\n";
     return write(9, result, sizeof(result) - 1) != sizeof(result) - 1;
 }
