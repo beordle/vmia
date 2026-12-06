@@ -44,6 +44,11 @@ static void reap_unix_descriptions(void *context, unsigned retired_rights) {
         kernel_instance_file_locks_reap(instance, 0);
 }
 
+// A unix endpoint's change, for the shared epolls that watch it (KernelUnix.epoll_changed).
+static void unix_epoll_changed(void *context, uint32_t endpoint, uint32_t events) {
+    kernel_shared_epoll_unix_changed(context, endpoint, events);
+}
+
 // The DNS name table likewise, under a lock word of its own.
 static int64_t local_dns_map(const KernelDnsMapAccess *access, KernelDnsMapOperation operation,
                              KernelDnsMapping *mapping) {
@@ -94,6 +99,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     kernel_host_ready_init(&local->host_ready, &local->instance);
     kernel_unix_attach(&local->unix_sockets, &shared->unix_sockets, &shared->unix_data, &local->processes, &local->wake);
     local->unix_sockets.epoll_wake = &shared->events.changed;
+    local->unix_sockets.epoll_changed = unix_epoll_changed;
     local->unix_sockets.release_hold = release_hold;
     local->unix_sockets.objects = &local->objects;
     local->unix_sockets.reap_descriptions = reap_unix_descriptions;
