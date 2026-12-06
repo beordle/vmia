@@ -1447,7 +1447,7 @@ static int emit_compat(X86Emit *e, const unsigned char *raw, const X86Decoded *d
                        uint64_t next, DirectExit *exits, size_t *exit_count, uint64_t *return_rip) {
     switch (kind) {
     case X86_COMPAT_PUSH_REG:
-        emit_esp32(e, 0x89u, d->opcode & 7u, -4); // PUSH ESP pushes its value before the push
+        emit_esp32(e, 0x89u, d->map == 0 && d->opcode == 0xffu ? d->modrm & 7u : d->opcode & 7u, -4); // PUSH ESP pushes its value before the push
         emit_move_esp(e, -4);
         return 0;
     case X86_COMPAT_PUSH_IMM: {
@@ -1465,7 +1465,7 @@ static int emit_compat(X86Emit *e, const unsigned char *raw, const X86Decoded *d
         emit_move_esp(e, -4);
         return 0;
     case X86_COMPAT_POP_REG: {
-        unsigned reg = d->opcode & 7u;
+        unsigned reg = d->map == 0 && d->opcode == 0x8fu ? d->modrm & 7u : d->opcode & 7u;
         emit_esp32(e, 0x8bu, reg, 0);
         if (reg != 4) emit_move_esp(e, 4); // POP ESP: ESP is the value popped
         return 0;
