@@ -269,7 +269,12 @@ Guest sockets are host sockets. Those on the guest's own addresses (loopback, th
 | fake-ip table of 4096 names | the name used longest ago gives its address up; a guest that kept that address gets `EHOSTUNREACH` | a larger table, or one that grows |
 | No launcher sets the egress audit callback | `KernelEgressConfig.audit` is a core interface | a log or broker sink in the launcher |
 | Credentials in the worker's memory | in-process engines share the address space with the guest | an out-of-process relay, or isolated host memory |
-| Windows AppContainer and a loopback proxy | the container blocks loopback | a proxy on another address; the engine-test build has no container |
+| ~~Windows AppContainer and a loopback proxy~~ | Fixed: the broker, outside the container, makes every connection to the proxy (TCP, UDP associations, DNS over TCP) | |
+| ~~UDP associations and DNS forwarding are the process's~~ | Fixed: both are broker dials (10-network.md, "Who makes a proxied connection") | |
+| ~~Workers hold the proxy's credentials~~ | Fixed where the broker dials: only the broker keeps them. A worker whose broker has no proxy (a Windows `--restore` without `--egress`) uses the snapshot's setting, which has none: such a restore through an authenticating proxy needs `--egress` again | |
+| A DNS query over TCP waits in the guest's call | `remote` over TCP and the stream answer path exchange the query synchronously (with the locks dropped) | an exchange the broker completes, queued as the UDP answers are |
+| macOS dials are compiled, not run | the supervisor dials (10-network.md, "Who makes a proxied connection") with the shared code the Linux broker runs, but no macOS host ran it here | `tests/net` on a Mac |
+| A macOS dial whose description dies first | the supervisor cannot see the instance's objects, so a dial goes on until it ends; when every holder closed the description while its dial was in progress, the connection's hold stays until the instance ends | the supervisor told of the description's end, as the brokers' `REAP_SOCKETS` |
 | ~~Linux worker has no `AF_UNIX` sockets~~ | Fixed: `AF_UNIX` sockets are the instance's own, in its shared memory, named through the guest's mounts (14-unix-sockets.md; section "AF_UNIX" below) | |
 | `connect` to `AF_UNSPEC` | a socket in the instance's loopback network (Linux and Windows x64 workers) dissolves a UDP peer as Linux does; elsewhere `read_address` rejects it with `EAFNOSUPPORT` | with the instance on macOS |
 | macOS guest loopback is the host's | no `Instance`, so no loopback table; the identity's addresses (`10.0.2.15`) are not its sockets' | with the macOS instance |
@@ -293,6 +298,7 @@ What an internet socket's options read back, their defaults, ranges and errors a
 | `TCP_SYNCNT`, `TCP_LINGER2`, `TCP_QUICKACK` | yes | kept only | kept only |
 | `TCP_USER_TIMEOUT` | yes | `TCP_MAXRT`, whole seconds; 0 leaves the host's as it was | `TCP_RXT_CONNDROPTIME`, the same |
 | `IP_TOS`, `IP_TTL`, `IP_MULTICAST_*`, `IP_ADD_MEMBERSHIP`, `IP_DROP_MEMBERSHIP`, `IPV6_TCLASS` | yes | yes | yes |
+| `IP_RECVERR`, `IPV6_RECVERR` | kept only: the socket's error queue (`MSG_ERRQUEUE`) is always empty, so ICMP errors arrive only as the call's errno, as without the option | kept only | kept only |
 | `TCP_INFO` | the host's | made up: the state (only `ESTABLISHED`, `SYN_SENT`, `LISTEN`, `CLOSE`), the host's segment size, Linux's initial window of 10; the rest 0 | the same as Windows |
 
 Also: an interface of the guest's other than `lo` (`IP_MULTICAST_IF`, a membership's) is the host's default interface (`INADDR_ANY`), `lo` the host's loopback; a membership the host refuses fails with its error. Options set on a socket whose host socket is replaced (`renew_handle`, above) are not replayed; a TCP socket whose transport is replaced (`copy_tcp_transport_options` in `core/net/socket.c`) keeps only the host options that function copies (`SO_REUSEADDR`, `SO_KEEPALIVE`, `TCP_NODELAY`, `SO_REUSEPORT`, `TCP_NOPUSH`, `IPV6_V6ONLY` and the buffer sizes), not the others `host_apply` set, though they still read back.

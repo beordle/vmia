@@ -234,7 +234,7 @@ static int configured_dns(const KernelEgress *egress, const uint8_t *query, size
 }
 
 const KernelEgress *kernel_egress_of(const KernelEgressConfig *config) {
-    return config->action == KERNEL_EGRESS_DIRECT && !config->dns ? NULL : &config->egress;
+    return config->action == KERNEL_EGRESS_DIRECT && !config->dns && !config->audit.record ? NULL : &config->egress;
 }
 
 void kernel_egress_release(KernelEgressConfig *config) {
@@ -280,6 +280,7 @@ const char *kernel_egress_set_dns(KernelEgressConfig *config, const char *text, 
 
 const char *kernel_egress_attach(KernelEgressConfig *config, const KernelDnsMapAccess *map) {
     config->dns_map = map;
+    if (!config->audit.record) config->audit = kernel_egress_trace_audit();
     if (!config->dns || !config->dns->needs_map) return NULL;
     if (!map) return "fake-ip needs the instance's name table, which this worker does not have";
     KernelDnsMapping mapping = {0};
@@ -345,4 +346,21 @@ const char *kernel_egress_parse(const char *spec, KernelEgressConfig *config) {
         return "the proxy must be IPV4:PORT or [IPV6]:PORT, with a port of 1..65535";
     config->action = KERNEL_EGRESS_PROXY;
     return NULL;
+}
+
+void kernel_egress_forget_credentials(KernelEgressConfig *config) {
+    volatile char *bytes[] = {config->proxy.username, config->proxy.password};
+    for (size_t i = 0; i < 2; ++i)
+        for (size_t j = 0; j < sizeof(config->proxy.username); ++j) bytes[i][j] = 0;
+}
+
+void kernel_egress_strip_credentials(char *spec) {
+    char *authority = spec ? strstr(spec, "://") : NULL;
+    if (!authority) return;
+    authority += 3;
+    char *at = strrchr(authority, '@');
+    if (!at) return;
+    size_t removed = (size_t)(at + 1 - authority), rest = strlen(at + 1);
+    memmove(authority, at + 1, rest + 1);
+    for (volatile char *tail = authority + rest + 1; removed; --removed) *tail++ = 0;
 }

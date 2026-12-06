@@ -113,12 +113,12 @@ static int configure_egress(Instance *instance) {
     char *setting = getenv("ELFRUN_EGRESS");
     char *proxy = getenv("VMIA_PROXY");
     char *rules = getenv("ELFRUN_DNS");
-    if (!setting && !proxy && !rules) return 0;
     if (setting && proxy) {
         fputs("elfrun: set either ELFRUN_EGRESS or VMIA_PROXY\n", stderr);
         return -1;
     }
     if (!instance) {
+        if (!setting && !proxy && !rules) return 0; // directly, as the host's own sockets go
         fputs("elfrun: egress configuration requires an instance\n", stderr);
         return -1;
     }
@@ -138,6 +138,9 @@ static int configure_egress(Instance *instance) {
     if (!error) error = kernel_egress_set_dns(&darwin_egress, rules, &line);
     unsetenv("ELFRUN_DNS");
     if (!error) error = kernel_egress_attach(&darwin_egress, instance->dns_map);
+    // The supervisor read the same setting and makes every proxied connection (Instance.dial):
+    // the proxy's credentials are its alone.
+    if (!error && instance->dial) kernel_egress_forget_credentials(&darwin_egress);
     if (error) {
         if (line) fprintf(stderr, "elfrun: DNS rule %u: %s\n", line, error);
         else fprintf(stderr, "elfrun: egress: %s\n", error);

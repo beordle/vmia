@@ -2,6 +2,7 @@
 
 #include "core/errno_map.h"
 #include "core/instance/instance.h"
+#include "core/net/dialer.h"
 
 #include <string.h>
 
@@ -166,7 +167,7 @@ static int udp_enqueue(Instance *instance, KernelObjectId id, const KernelNetSoc
             atomic_store_explicit(&packet->destination, udp_destination(id), memory_order_release);
             // Publish while reuse of the description's slot is excluded by the queue lock.
             udp_publish_input(instance, id, 1);
-            kernel_wake_notify(instance->wake, &table->records[id.index].udp_changed, GUEST_EVENT_IN);
+            kernel_wake_notify(instance->wake, &table->records[id.index].changed, GUEST_EVENT_IN);
         }
     }
     kernel_ptable_unlock_word(&table->udp_lock);
@@ -244,7 +245,7 @@ void kernel_udp_reap(Instance *instance) {
                 // The process may have exited after committing a packet but before publishing readiness.
                 notified[id.index] = 1;
                 udp_publish_input(instance, id, 1);
-                kernel_wake_notify(instance->wake, &table->records[id.index].udp_changed, GUEST_EVENT_IN);
+                kernel_wake_notify(instance->wake, &table->records[id.index].changed, GUEST_EVENT_IN);
             }
         }
     }
@@ -258,4 +259,29 @@ void kernel_udp_reap(Instance *instance) {
     while (table->native_used && !table->ingress[table->native_used].native_local.port) --table->native_used;
     udp_trim_pools(table);
     kernel_ptable_unlock_word(&table->udp_lock);
+}
+
+int kernel_socket_dial_publish(Instance *instance, const KernelDialEnd *end) {
+    KernelObjectId id = end->description;
+    uint32_t serial = end->serial;
+    int error = end->error;
+    KernelSharedSockets *table = instance->inet_sockets;
+    if (!table || !id.index || id.index >= KERNEL_OBJECTS) return 0;
+    // Shared memory only says whom to tell: nothing here is decided from it.
+    if (!kernel_object_same(table->ingress[id.index].description, id)) return 0;
+    KernelSocketState *state = &table->records[id.index];
+    if (atomic_load(&state->dial.serial) != serial) return 0;
+    if (!error && end->command == KERNEL_SOCKS5_UDP_ASSOCIATE) {
+        // A relay named by a domain name has no address to send to.
+        if (end->relay.family == KERNEL_NET_NAME) error = -LINUX_EHOSTUNREACH;
+        else state->dial.relay = (KernelNetSockaddr){kernel_net_endpoint_address(&end->relay), end->relay.port};
+    }
+    atomic_store(&state->dial.hold, error ? 0 : end->hold);
+    atomic_store(&state->dial.error, error < 0 ? -error : 0);
+    uint8_t pending = KERNEL_SOCKET_DIAL_PENDING;
+    if (!atomic_compare_exchange_strong(&state->dial.state, &pending,
+                                        error ? KERNEL_SOCKET_DIAL_FAILED : KERNEL_SOCKET_DIAL_READY))
+        return 0;
+    kernel_wake_notify(instance->wake, &state->changed, GUEST_EVENT_IN | GUEST_EVENT_OUT);
+    return 1;
 }

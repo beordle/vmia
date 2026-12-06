@@ -41,6 +41,12 @@ DWORD windows_broker_start_audio(int stats);
 // requests. 0, or a Windows error.
 DWORD windows_broker_admit(HANDLE process);
 
+// The egress setting (core/net/egress.h; NULL: directly), which the broker makes proxied
+// connections with (KERNEL_BROKER_DIAL): the proxy and its credentials are the broker's, never a
+// member's to name. Without one (--restore of a snapshot without --egress), the broker does not
+// dial and members make the handshake themselves. 0, or a Windows error.
+DWORD windows_broker_set_egress(const char *setting);
+
 // ---- In a worker --------------------------------------------------------------------------------
 
 // This worker is a member of the instance whose broker's pipe is `name`, which it reaches on its
@@ -59,6 +65,10 @@ int windows_broker_release(Instance *instance, int64_t id);
 int windows_broker_pin_socket(Instance *instance, KernelObjectId description, uintptr_t socket);
 int windows_broker_export_socket(Instance *instance, KernelObjectId description, uintptr_t socket);
 int windows_broker_fetch_socket(Instance *instance, KernelObjectId description, uintptr_t *socket);
+// KERNEL_BROKER_DIAL: the broker connects the description through the instance's proxy (Instance.dial).
+struct KernelNetEndpoint;
+int windows_broker_dial(Instance *instance, KernelObjectId description, uint32_t serial, unsigned command, unsigned family,
+                        const struct KernelNetEndpoint *destination);
 void windows_broker_reap_sockets(Instance *instance);
 int windows_broker_serial_list(uint64_t *out);
 int windows_broker_serial_open(unsigned port, HANDLE *out);

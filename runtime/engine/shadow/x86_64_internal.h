@@ -35,6 +35,10 @@ enum {
     X86_MAX_BANKS = 256,
 };
 
+// A shared bank is a bank (x86_64.h, X86SharedBanks), whose header is a bank's.
+_Static_assert((size_t)X86_SHARED_BANK_BYTES == (size_t)X86_BANK_BYTES, "a shared bank is a bank");
+_Static_assert((size_t)X86_BANK_HEADER_BYTES <= (size_t)X86_SHARED_HEADER_BYTES, "a shared bank's header");
+
 enum { X86_USER32_CS = 0x23, X86_USER_DS = 0x2b, X86_USER_CS = 0x33, X86_TLS_FIRST = 12 };
 
 const X86ShadowHost *x86_shadow_host(void);

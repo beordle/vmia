@@ -27,6 +27,9 @@
 #include "../../engine/shadow/x86_64.h"
 #include "memory.h"
 
+struct KernelCodeShare;
+struct KernelProcessTable;
+
 // One guest thread. While it runs, the GS base points here, and translated code finds the engine's
 // thread state through `self` and `engine_state`, at the offsets of arch/x86_64/shadow_abi.h
 // (X86_THREAD_BLOCK_*). The worker's own fields fill the bytes below them.
@@ -85,6 +88,11 @@ typedef struct {
     // The worker's handler for the host signals the engine keeps for faults (SIGSEGV, SIGBUS,
     // SIGILL, SIGFPE, SIGTRAP) when a process sent one rather than a fault raised it.
     void (*sent_signal)(int signal, siginfo_t *info, void *context);
+    // The instance's shared translations (core/instance/code_share.h) and the process table whose
+    // lock words guard them: with the shared banks (linux_shadow_share_reserve), the engine shares
+    // translations with the instance's other processes. NULL: it does not.
+    struct KernelCodeShare *code_share;
+    struct KernelProcessTable *processes;
 } LinuxEngineConfig;
 
 // A program loaded into guest memory, ready to start (worker.c, and execve).
@@ -133,6 +141,13 @@ typedef struct {
 } LinuxEngine;
 
 extern const LinuxEngine linux_shadow_engine;
+
+// The banks in which the instance's processes share translations (engine/shadow/x86_64.h,
+// X86SharedBanks), made by the instance's first worker before it forks anything, at the same
+// address in every worker that descends from it; LinuxEngineConfig.code_share then shares through
+// them. Not for a restored process, whose memory may need the addresses. ELFRUN_SHADOW_SHARE=0:
+// none, and the processes translate each for itself.
+void linux_shadow_share_reserve(void);
 
 // Shared by the engines' attach: makes `thread` this host thread's guest thread and gives it a
 // signal stack. Returns 0 or a negative Linux errno.
