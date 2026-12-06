@@ -733,16 +733,19 @@ int kernel_ptable_set_host(KernelProcessTable *table, int32_t id, int64_t host, 
         // kernel_process_forked), in either order: the parent's word, which has no host thread,
         // keeps the thread's.
         // A vfork child that gets a host process of its own no longer runs on its parent's.
+        // A host process of its own is a new one, not gone. The same host told again is not new:
+        // it may have ended already (a vfork child's execve tells its host after the zygote
+        // started it, which can be after it ran and its reaper found it gone,
+        // kernel_ptable_host_exited), and the process must end with it, not live on unwaitable.
         if (host && host != record->host) {
             record->host_thread = host_thread;
-            record->flags &= (uint8_t)~KERNEL_PID_VFORK;
+            record->flags &= (uint8_t)~(KERNEL_PID_VFORK | KERNEL_PID_HOST_GONE);
             record->child_receiver = 0;
         } else if (host_thread) {
             record->host_thread = host_thread;
         }
         if (host) record->host = host;
         else host = record->host;
-        record->flags &= (uint8_t)~KERNEL_PID_HOST_GONE;
         // The process's other threads live in the same host process.
         if (record->kind == KERNEL_PID_PROCESS)
             for (unsigned index = 0; index < used_slots(records); ++index) {
