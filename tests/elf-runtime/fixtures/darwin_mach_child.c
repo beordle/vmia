@@ -30,12 +30,18 @@ static void receive_message(void *context) {
     dispatch_semaphore_signal(fixture->receipt);
 }
 
-static int verify_shared_remap(void) {
-    int page_size;
-    size_t length = sizeof(page_size);
-    if (sysctlbyname("hw.pagesize", &page_size, &length, NULL, 0) || page_size <= 0 ||
-        getpagesize() != page_size) return 1;
-    size_t page = (size_t)page_size;
+static int verify_guard_mapping(size_t page) {
+    mach_port_t task = mach_task_self();
+    mach_vm_address_t guard = 0;
+    if (mach_vm_map(task, &guard, 3 * page, 0, VM_FLAGS_ANYWHERE, MACH_PORT_NULL, 0, FALSE,
+                    VM_PROT_NONE, VM_PROT_NONE, VM_INHERIT_COPY)) return 1;
+    if (mach_vm_protect(task, guard, 3 * page, FALSE, VM_PROT_READ) != KERN_PROTECTION_FAILURE) return 1;
+    if (mach_vm_deallocate(task, guard + page, page)) return 1;
+    if (mach_vm_protect(task, guard + 2 * page, page, FALSE, VM_PROT_WRITE) != KERN_PROTECTION_FAILURE) return 1;
+    return mach_vm_deallocate(task, guard, page) || mach_vm_deallocate(task, guard + 2 * page, page);
+}
+
+static int verify_shared_remap(size_t page) {
     void *mapping = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     if (mapping == MAP_FAILED) return 1;
     volatile unsigned char *original = (volatile unsigned char *)mapping + page;
@@ -127,7 +133,12 @@ int main(void) {
                  0, MACH_PORT_NULL) != KERN_SUCCESS || dispatch_semaphore_wait(fixture.receipt, DISPATCH_TIME_FOREVER))
         return 1;
     if (verify_port_set()) return 3;
-    if (verify_shared_remap()) return 5;
+    int page_size;
+    size_t length = sizeof(page_size);
+    if (sysctlbyname("hw.pagesize", &page_size, &length, NULL, 0) || page_size <= 0 ||
+        getpagesize() != page_size) return 5;
+    if (verify_shared_remap((size_t)page_size)) return 5;
+    if (verify_guard_mapping((size_t)page_size)) return 6;
     static const char result[] = "Darwin child wrote this\n";
     return write(9, result, sizeof(result) - 1) != sizeof(result) - 1;
 }
