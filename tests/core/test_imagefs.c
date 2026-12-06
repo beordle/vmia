@@ -356,7 +356,7 @@ static void test_mounted(void) {
     static GuestFdTable table;
     guest_fd_table_init(&table);
     KernelFiles files;
-    kernel_files_init(&files, &table, GUEST_X86_64, NULL);
+    CHECK_EQ(kernel_files_init(&files, &table, GUEST_X86_64, NULL), 0);
     CHECK(kernel_files_mount(&files, "/", &kernel_indexfs_ops, &fs, kernel_imagefs_root(&fs), KERNEL_MOUNT_READ_ONLY));
 
     KernelFileBytes bytes;
@@ -384,7 +384,7 @@ static void test_mounted(void) {
 
     // The working directory, and readlink of a relative path from it.
     CHECK_EQ(kernel_files_chdir(&files, "/etc/up"), 0);
-    CHECK(!strcmp(files.cwd.path, "/bin"));
+    CHECK(!strcmp(files.fs->cwd.path, "/bin"));
     CHECK_EQ(kernel_path_resolve(&files, KERNEL_AT_FDCWD, "sh", 0, &path), 0);
     char target[64];
     CHECK_EQ(path.mount->ops->readlink(path.mount->fs, path.node, path.rest, target, sizeof(target)), 7);

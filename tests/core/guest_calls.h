@@ -213,7 +213,7 @@ static inline void guest_calls_init(void) {
     memory = (GuestMemory){.regions = &region, .region_count = 1, .page_size = 4096};
     guest_fd_table_init(&table);
     for (int fd = 0; fd < 3; ++fd) guest_fd_install(&table, fd, (GuestFdResource){.kind = GUEST_FILE_NATIVE}, 0);
-    kernel_files_init(&files, &table, GUEST_X86_64, NULL);
+    CHECK_EQ(kernel_files_init(&files, &table, GUEST_X86_64, NULL), 0);
 }
 
 #endif

@@ -87,11 +87,11 @@ typedef enum {
 
 // A lock as a lock set holds it. It is plain data without pointers, so that a set can live in
 // memory that several processes map at different addresses. Two locks have the same owner when
-// their kinds and owners are equal: a process's POSIX locks and its descriptions' OFD locks
+// their kinds and owners are equal: a table's POSIX locks and its descriptions' OFD locks
 // conflict with each other, as on Linux.
 typedef struct {
     KernelFileId file;
-    uint64_t owner;     // the process for KERNEL_LOCK_POSIX, the open file description otherwise
+    uint64_t owner;     // the FD table's owner for KERNEL_LOCK_POSIX, the open file description otherwise
     int64_t start, end; // inclusive byte offsets; INT64_MAX also represents "to the end of the file"
     int32_t pid;        // the holder F_GETLK reports: the process for a POSIX lock, -1 otherwise
     uint8_t kind;       // KernelLockKind
@@ -161,7 +161,7 @@ int kernel_instance_file_lock(struct Instance *instance, const KernelLockRecord 
                               KernelLockMode mode, int type, KernelLockRecord *conflict,
                               const KernelBlockHooks *block);
 void kernel_instance_file_locks_close(struct Instance *instance, KernelFileId file, KernelLockNamespace lock_namespace,
-                                      int32_t pid);
+                                      int32_t table_owner);
 // With a pid, release its POSIX locks. With zero, reap dead descriptions' locks.
 void kernel_instance_file_locks_reap(struct Instance *instance, int32_t pid);
 void kernel_file_locks_close_fd(GuestFdTable *table, const GuestFdResource *resource);

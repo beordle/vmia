@@ -67,11 +67,10 @@ typedef struct {
     char path[KERNEL_PATH_MAX]; // absolute guest path, recorded at chdir
 } KernelCwd;
 
-// The file state of one process: its descriptor table, its view of the mount table, its working
-// directory and umask. Stage 2 makes these members of KernelProcess.
-typedef struct KernelFiles {
-    GuestFdTable *table;
-    GuestMachine machine;
+// Filesystem state shared by CLONE_FS inside a worker. The mount view holds the
+// backend references used by cwd and root. The mount namespace lives in the instance.
+typedef struct KernelFsContext {
+    unsigned refs; // under the worker's filesystem lock
     KernelMount mounts[KERNEL_MOUNT_MAX]; // longest prefix first
     unsigned mount_count;
     KernelCwd cwd;
@@ -79,34 +78,30 @@ typedef struct KernelFiles {
     GuestFileDescription *root_file;
     int root_unavailable; // failure to duplicate a rooted mount must fail closed
     uint32_t umask;
-    // A synchronous CLONE_FS child borrows the parent's filesystem context. Its FD table stays private.
-    struct KernelFiles *fs_owner;
     // The generation of the instance's mount namespace this table last took in (kernel_files_sync).
     uint32_t space_seen;
     // Bit (n % 64) is set when a mount's prefix is (or was) n bytes long: a walk looks for a
     // mount at a path only when its bit is set (one test per component, core/fd/files.c).
     uint64_t prefix_lengths;
+} KernelFsContext;
+
+typedef struct KernelFiles {
+    GuestFdTable *table;
+    GuestMachine machine;
+    KernelFsContext *fs;
     // Drop and retake the process locks around a call that blocks in the host.
     const KernelBlockHooks *block;
 } KernelFiles;
 
-static inline KernelFiles *kernel_files_context(KernelFiles *files) {
-    return files->fs_owner ? files->fs_owner : files;
-}
-
-static inline const KernelFiles *kernel_files_context_const(const KernelFiles *files) {
-    return files->fs_owner ? files->fs_owner : files;
-}
-
 static inline uint32_t kernel_files_umask(const KernelFiles *files) {
-    return kernel_files_context_const(files)->umask;
+    return files->fs->umask;
 }
 
 int kernel_files_cwd_name(const KernelFiles *files, char *out, size_t size);
 int kernel_files_set_root(KernelFiles *files, const KernelMount *mount, KernelOpened *opened);
 
-void kernel_files_init(KernelFiles *files, GuestFdTable *table, GuestMachine machine,
-                       const KernelBlockHooks *block);
+int kernel_files_init(KernelFiles *files, GuestFdTable *table, GuestMachine machine,
+                      const KernelBlockHooks *block);
 // Adds a mount; the root mount "/" sets the working directory to "/". Returns the entry, or NULL
 // when the table is full or the prefix is not a normalized absolute path.
 KernelMount *kernel_files_mount(KernelFiles *files, const char *prefix, const KernelFsOps *ops, void *fs,
@@ -168,12 +163,10 @@ int kernel_files_install(GuestFdTable *table, KernelOpened *opened, uint64_t kfl
 // with the process's files as the child has them. Each open file description is told once,
 // however many descriptors refer to it; in the child, the descriptors of one that fails close.
 void kernel_files_after_fork(KernelFiles *files, int in_child);
-// A process of its own in the same host process (a vfork child: core/task/vfork.h): `copy` gets the
-// mount table, working directory (a reference of its own) and umask of `files`, with descriptor
-// table `table`; the mounts the instance's namespace made it attaches anew. kernel_files_release
-// gives back what a copy holds. kernel_files_move gives `to` (with its own descriptor table) what
-// `from` holds, letting go of what `to` held, and leaves `from` holding nothing.
-void kernel_files_copy(const KernelFiles *files, KernelFiles *copy, GuestFdTable *table);
+// A new process in the same worker retains the context with CLONE_FS. Otherwise
+// it gets private cwd, root, and umask, and reattaches runtime mounts as needed.
+int kernel_files_inherit(const KernelFiles *files, KernelFiles *child, GuestFdTable *table, int share);
+// Release a context reference, or transfer it to another file state with its own descriptor table.
 void kernel_files_release(KernelFiles *files);
 void kernel_files_move(KernelFiles *to, KernelFiles *from);
 // Before the host's fork, in the parent, with the child's guest pid (KernelFileOps.fork_prepare):
