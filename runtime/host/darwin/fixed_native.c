@@ -879,10 +879,10 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     }
     if (engine.trace && number == -47)
         dprintf(engine.diagnostic_fd,
-                "elfrun Mach msg2 id=%u destination=%u reply=%u receive=%u capacity=%u\n",
+                "elfrun Mach msg2 id=%u destination=%u reply=%u receive=%u capacity=%u worker=%d\n",
                 (unsigned)(arch->saved_x[4] >> 32), (unsigned)arch->saved_x[3],
                 (unsigned)(arch->saved_x[3] >> 32), (unsigned)(arch->saved_x[5] >> 32),
-                (unsigned)arch->saved_x[6]);
+                (unsigned)arch->saved_x[6], getpid());
     if (engine.trace && number == -24 && result.value) {
         uint32_t options[2];
         if (!guest_copy_in(engine.memory, arch->saved_x[1], options, sizeof(options)))
@@ -906,16 +906,16 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
                     (unsigned long long)descriptor[8], (unsigned long long)descriptor[10],
                     (unsigned long long)descriptor[12], (unsigned long long)descriptor[14],
                     (unsigned long long)descriptor[16]);
-            uint32_t header[2];
+            DarwinSpawnPortActions header;
             if (descriptor[4] >= sizeof(header) &&
-                !guest_copy_in(engine.memory, descriptor[5], header, sizeof(header)) && header[1] <= 16 &&
-                descriptor[4] == sizeof(header) + UINT64_C(24) * header[1]) {
-                for (uint32_t i = 0; i < header[1]; ++i) {
-                    uint32_t action[6];
+                !guest_copy_in(engine.memory, descriptor[5], &header, sizeof(header)) && header.count <= 16 &&
+                descriptor[4] == sizeof(header) + (uint64_t)header.count * sizeof(DarwinSpawnPortAction)) {
+                for (uint32_t i = 0; i < header.count; ++i) {
+                    DarwinSpawnPortAction action;
                     if (guest_copy_in(engine.memory, descriptor[5] + sizeof(header) + i * sizeof(action),
-                                      action, sizeof(action))) break;
+                                      &action, sizeof(action))) break;
                     dprintf(engine.diagnostic_fd, "elfrun Darwin spawn port action=%u which=%u port=%u\n",
-                            action[0], action[5], action[2]);
+                            action.type, action.which, action.name);
                 }
             }
         }
@@ -940,11 +940,11 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     }
     if (engine.trace)
         dprintf(engine.diagnostic_fd,
-                "elfrun Darwin syscall %lld(%#llx,%#llx,%#llx,%#llx,%#llx,%#llx) pc=%#llx -> %lld\n",
+                "elfrun Darwin syscall %lld(%#llx,%#llx,%#llx,%#llx,%#llx,%#llx) pc=%#llx -> %lld worker=%d\n",
                 (long long)number, (unsigned long long)arch->saved_x[0], (unsigned long long)arch->saved_x[1],
                 (unsigned long long)arch->saved_x[2], (unsigned long long)arch->saved_x[3],
                 (unsigned long long)arch->saved_x[4], (unsigned long long)arch->saved_x[5],
-                (unsigned long long)(next_pc - 4), (long long)result.value);
+                (unsigned long long)(next_pc - 4), (long long)result.value, getpid());
     if (engine.exec_pending) return enter_exec(state);
     if (result.exited == GUEST_EXIT_THREAD) finish_guest_thread(state, (int)result.value);
     if (result.exited) {

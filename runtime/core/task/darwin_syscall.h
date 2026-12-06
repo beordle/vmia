@@ -105,6 +105,10 @@ typedef struct {
 // The guest name and rights are owned by VMIA. Only service entries carry an opaque host endpoint.
 typedef struct {
     uint64_t guard;
+    // A spawn watchport associates this receive right with a child task before
+    // check-in. Its identity distinguishes a later task using the same PID.
+    uint64_t watch_identity;
+    int32_t watch_pid;
     uint32_t name, options, queue_limit, send_refs, send_once_refs;
     uint32_t kind;
     uint32_t endpoint, sequence;

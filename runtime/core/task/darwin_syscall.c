@@ -2503,17 +2503,66 @@ int kernel_darwin_spawn_apply(KernelTask *task, const GuestHost *host, const Dar
     return 0;
 }
 
+static int darwin_spawn_watchports(KernelTask *task, uint64_t address, uint64_t size,
+                                   uint32_t names[DARWIN_SPAWN_WATCHPORT_MAX], uint32_t *count) {
+    const GuestMemory *memory = task->process->memory;
+    DarwinSpawnPortActions header;
+    if (size < sizeof(header)) return -LINUX_EINVAL;
+    if (guest_copy_in(memory, address, &header, sizeof(header))) return -LINUX_EFAULT;
+    if (header.count > header.allocated || header.count > DARWIN_SPAWN_WATCHPORT_MAX ||
+        size != sizeof(header) + (uint64_t)header.count * sizeof(DarwinSpawnPortAction)) return -LINUX_EINVAL;
+
+    DarwinSpawnPortAction actions[DARWIN_SPAWN_WATCHPORT_MAX];
+    if (header.count && guest_copy_in(memory, address + sizeof(header), actions, header.count * sizeof(actions[0])))
+        return -LINUX_EFAULT;
+    DarwinAbiState *state = &task->process->darwin;
+    for (uint32_t i = 0; i < header.count; ++i) {
+        if (actions[i].type != DARWIN_SPAWN_WATCHPORT) return -LINUX_EOPNOTSUPP;
+        uint32_t name = actions[i].name;
+        if (!name || name == UINT32_MAX) continue; // MACH_PORT_NULL or MACH_PORT_DEAD
+        DarwinPort *port = darwin_port(state, name);
+        uint32_t *system = darwin_system_send_refs(state, name);
+        if (!((port && port->send_refs) || (system && *system))) return -LINUX_EINVAL;
+        if (!port || port->kind != DARWIN_PORT_RECEIVE) return -LINUX_EOPNOTSUPP;
+        names[(*count)++] = name;
+    }
+    return 0;
+}
+
+static void darwin_spawn_attach_watchports(KernelTask *task, int32_t child, const uint32_t *names, uint32_t count) {
+    KernelProcessTable *table = kernel_cred_table(task->process);
+    if (!count || !table) return;
+    int32_t pid = kernel_ptable_pid_resolve(table, task->process->pid, child);
+    KernelPidRecord record;
+    if (!pid || kernel_ptable_get(table, pid, &record) || record.state == KERNEL_PID_ZOMBIE ||
+        record.kind != KERNEL_PID_PROCESS || record.parent != task->process->pid) return;
+    DarwinAbiState *state = &task->process->darwin;
+    for (uint32_t i = 0; i < count; ++i) {
+        DarwinPort *port = kernel_darwin_receive_port(state, names[i]);
+        if (port) {
+            port->watch_pid = pid;
+            port->watch_identity = record.identity;
+        }
+    }
+}
+
 static int64_t darwin_spawn(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]) {
     const GuestMemory *memory = task->process->memory;
     if (!darwin->spawn) return -LINUX_ENOSYS;
     if (args[0] && guest_memory_prefix(memory, (GuestAddress){args[0]}, sizeof(int32_t), GUEST_WRITE) != sizeof(int32_t))
         return -LINUX_EFAULT;
-    enum { ATTRIBUTE, FILE_ACTIONS, COALITIONS = 4, SPAWN_DESC_FIELDS = 9 };
+    enum { ATTRIBUTE, FILE_ACTIONS, PORT_ACTIONS, COALITIONS = 4, SPAWN_DESC_FIELDS = 9 };
     struct { uint64_t size, address; } descriptor[SPAWN_DESC_FIELDS] = {0};
     if (args[2] && guest_copy_in(memory, args[2], descriptor, sizeof(descriptor))) return -LINUX_EFAULT;
-    for (unsigned i = 2; i < SPAWN_DESC_FIELDS; ++i)
+    for (unsigned i = PORT_ACTIONS + 1; i < SPAWN_DESC_FIELDS; ++i)
         if (i != COALITIONS && (descriptor[i].size || descriptor[i].address)) return -LINUX_EOPNOTSUPP;
 
+    uint32_t watchports[DARWIN_SPAWN_WATCHPORT_MAX], watchport_count = 0;
+    if (descriptor[PORT_ACTIONS].size || descriptor[PORT_ACTIONS].address) {
+        int error = darwin_spawn_watchports(task, descriptor[PORT_ACTIONS].address, descriptor[PORT_ACTIONS].size,
+                                           watchports, &watchport_count);
+        if (error) return error;
+    }
     DarwinSpawnRequest request = {.exec = {args[1], args[3], args[4]}};
     if (descriptor[COALITIONS].size) {
         struct { uint64_t id; uint32_t role, reserved1; uint64_t reserved2; } membership[KERNEL_DARWIN_COALITION_TYPES];
@@ -2567,12 +2616,10 @@ static int64_t darwin_spawn(KernelTask *task, const DarwinHost *darwin, const ui
     }
     int64_t result = darwin->spawn(task, &request);
     free(request.files);
-    if (result < 0) return result;
-    if (result > 0 && args[0]) {
-        int32_t pid = (int32_t)result;
-        return guest_copy_out(memory, args[0], &pid, sizeof(pid));
-    }
-    return 0;
+    if (result <= 0) return result;
+    int32_t pid = (int32_t)result;
+    darwin_spawn_attach_watchports(task, pid, watchports, watchport_count);
+    return args[0] ? guest_copy_out(memory, args[0], &pid, sizeof(pid)) : 0;
 }
 
 static int darwin_sigprocmask(KernelTask *task, const uint64_t args[8]) {
