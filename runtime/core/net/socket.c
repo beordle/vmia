@@ -1111,7 +1111,15 @@ struct SocketEgress {
     size_t pending_size;
 };
 
+// Whether the host has made the connection of a stream socket whose connect is in progress
+// (KernelSocketState.connecting): writable without an error, which every host's poll says once the
+// connection is up, its send queue being empty until then. The host's getpeername alone is not
+// the answer everywhere: Wine gives the peer of a connection still in progress.
 static int native_stream_connected(const SocketObject *socket) {
+    short returned;
+    if (poll_handle(socket->handle, POLLOUT, 0, &returned) || !(returned & POLLOUT) ||
+        (returned & (POLLERR | POLLNVAL)))
+        return 0;
     struct sockaddr_storage peer;
     SocketLength length = sizeof(peer);
     return !getpeername(socket->handle, (struct sockaddr *)&peer, &length);
@@ -1124,9 +1132,11 @@ static int socket_handoff_ready(const SocketObject *socket) {
     if (socket->type == LINUX_DGRAM) return !egress || (egress->control == BAD_SOCKET && !egress->answers);
     if (socket->type != LINUX_STREAM) return 0;
     if (egress) return egress->state == EGRESS_READY && egress->replies == BAD_SOCKET;
-    // A direct socket can be inherited before bind. Its open description
-    // then carries a later bind or listen back to the other holders.
-    return !socket->state->connecting || socket->state->connected_stream || native_stream_connected(socket);
+    // A direct socket goes in any state, as Linux lets it: before bind (its open description then
+    // carries a later bind or listen back to the other holders), and with its connection in
+    // progress, which the host makes whoever holds it, and whose completion is the description's
+    // (KernelSocketState.connecting, connected_stream).
+    return 1;
 }
 
 static const KernelEgress *egress_handler(void) {
@@ -4800,6 +4810,12 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
         if (op == GUEST_GETPEERNAME) {
             if (udp_zero_peer(object)) return -LINUX_ENOTCONN;
             if (egress && object->type == LINUX_STREAM && egress->state != EGRESS_READY) return -LINUX_ENOTCONN;
+            // A connection in progress has no peer yet (Linux: ENOTCONN until TCP_ESTABLISHED),
+            // whatever the host says of it.
+            if (socket_is_tcp(object) && object->state->connecting && !object->state->connected_stream) {
+                if (!native_stream_connected(object)) return -LINUX_ENOTCONN;
+                object->state->connected_stream = 1;
+            }
             if (socket_peer_native(&object->state->routed_peer, &address))
                 return write_address(sockets, args[1], args[2], capacity, &address, NULL);
         }

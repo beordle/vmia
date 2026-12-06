@@ -32,7 +32,7 @@ server=$!
 trap 'kill "$server" 2>/dev/null || true' EXIT
 tries=0
 while [ ! -s "$out/socks.ready" ] && [ "$tries" -lt 100 ]; do sleep 0.1; tries=$((tries + 1)); done
-read -r socks_port http_port echo_port dns_port http_proxy_port <"$out/socks.ready"
+read -r socks_port http_port echo_port dns_port http_proxy_port slow_port <"$out/socks.ready"
 : "$echo_port"
 proxy="socks5://guest%20user:p%40ss%3Aword@127.0.0.1:$socks_port"
 http_proxy="http://guest%20user:p%40ss%3Aword@127.0.0.1:$http_proxy_port"
@@ -144,6 +144,9 @@ if grep -q ':53$' "$out/socks.log"; then
     failed="$failed direct-log"
 fi
 dns=
+# A connection still in progress goes to another process (SCM_RIGHTS), as Linux lets any open
+# socket go: here directly, which the slow listener holds back until the guest asks.
+net tcp-scm-direct direct tcp-scm 10.0.2.2 "$slow_port" "$http_port"
 # Through an HTTP proxy's CONNECT: connections as through SOCKS5, with the same credentials, and
 # no datagrams.
 for test in tcp tcp-fork nonblock refused; do net "http-$test" "$http_proxy" "$test"; done
