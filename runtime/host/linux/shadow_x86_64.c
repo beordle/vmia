@@ -394,8 +394,12 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
             return;
         }
         // The CPU reports traps (#BP, #DB) past the instruction, faults at it.
+        // The CPU's exception, as the host kernel's sigcontext names it, is the guest's too.
+        const ucontext_t *uc = context;
         X86ShadowSignal fault = {.signal = signal, .code = info->si_code, .address = (uintptr_t)info->si_addr,
-                                 .after = signal == SIGTRAP};
+                                 .after = signal == SIGTRAP, .has_trap = 1,
+                                 .trapno = (uint32_t)uc->uc_mcontext.gregs[REG_TRAPNO],
+                                 .error = (uint32_t)uc->uc_mcontext.gregs[REG_ERR]};
         if (x86_shadow_catch_fault(state, &regs, &fault)) {
             set_host_registers(context, &regs);
             return;
@@ -423,6 +427,7 @@ static void safe_point(X86ThreadState *state, const X86ShadowSignal *signal) {
     LinuxGuestThread *thread = linux_thread_current();
     GuestContext regs;
     worker_context(&regs, thread, state);
+    if (signal) x86_shadow_fault_context(&regs, signal);
     LinuxGuestFault fault;
     if (signal)
         fault = (LinuxGuestFault){.signal = signal->signal, .code = signal->code, .address = signal->address,
