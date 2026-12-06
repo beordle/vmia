@@ -783,3 +783,63 @@ Windows 宿主没有第二视图（`write_guest` 是 NULL），没有重放，�
 x86 专有的只有块记录、单元格与查找表的格式和发射器。
 
 **未做**：aarch64 的同样改造（它按页翻译，`translate_page_locked` 仍在锁内），留到 x86 做完以后连同公共组件一起移植。
+
+## 第 15 步的 aarch64 移植
+
+把上面第 1 项（锁外翻译）搬到 aarch64 引擎。ISA 无关的两部分抽成 `engine/shadow` 的公共组件（与 `watch.c` 同列，`sources.txt` 的 `[shadow-common]` 节），aarch64 先用上；x86 暂未切换（见文末清单），所以目前没有第二份实现，只有 x86 里尚未迁移的原版。
+
+### 公共组件
+
+**`engine/shadow/translation.{h,c}`：正在进行的翻译。** 只认 guest 区间和注入的锁原语，不认任何架构结构。
+
+- `ShadowLockOps { lock, unlock, wait, wake }`：引擎的锁和条件变量（`wait` 在锁内睡、醒来仍持锁；`wake` 唤醒全部）。
+- `shadow_translations_init(t, ops, engine)`。
+- `shadow_translation_wait_for(t, key)`：同 key（aarch64 是 1 KiB 单元地址，x86 将是 rip）已有线程在翻时，先放锁自旋 `SHADOW_TRANSLATION_SPINS`（256）次 `shadow_cpu_relax()`（`yield`/`pause`），看 `finished` 变化，再在条件变量上睡；等过返回 1（调用者重新查表），否则 0。
+- `shadow_translation_begin(t, self, key, start, end)` / `shadow_translation_end(t, self, current)`：登记 / 注销翻译读的 guest 区间。`end` 增加 `finished`，只在有睡眠者时 `wake`，返回 `stale || !current`，即需要重翻（计入 `retries`）。
+- `shadow_translations_stale(t, start, end)`：写、作废、丢弃与区间相交的在翻翻译被标作过时；`shadow_translations_reading(t, start, end)`：是否有在翻翻译读这段（x86 释放临时武装的下一页时用）；`shadow_translations_forked(t)`：fork 子进程里别的线程的翻译不复存在。
+- 统计：`waits`、`retries`。
+
+**`engine/shadow/code_space.{h,c}` 与 `arch/code_space.h`：每线程的代码空间。** `ShadowCodeSpace`（代码向上、单元格向下、bank 下标、序号）放在 `arch/code_space.h`，因为它要进翻译器的线程状态，而 `arch/` 只能包含 `arch/` 与 abi。
+
+- 配置 `ShadowCodeSpaceConfig { commit, space_code, space_cells, gap, code_limit, align }`：`commit` 可选（按用量提交内存的宿主），x86 有单元格与间隔，aarch64 只有代码（`space_code = 64 KiB`、`align = 16`）。
+- bank 记录：`shadow_code_bank_add(s, base, size, header, owner)` 返回下标（复用空记录）；`_retire`、`_empty(s, i, header)`、`_remove` 都改变 bank 的 `serial`，收回它所有的空间；`shadow_code_spaces_reset`（新程序、fork 子进程）；`shadow_code_bank_fits`。
+- 空间：`shadow_code_space_take(s, space, i, code, cells)`（先用备用池里这个 bank 的，否则从未分配处切；0 / 1 无空间 / -1 提交失败），`shadow_code_space_give_back(s, space, code, cells)`（后面没切过就并回 bank，否则留够大的放进 `SHADOW_SPARE_SPACES`（32）个备用），`shadow_code_space_good`（序号未变）、`shadow_code_space_fits`、内联 `shadow_code_space_fill`。
+- 全部在引擎锁内调用；哪个 bank 出空间由引擎决定。
+
+### aarch64 的改动
+
+**锁的顺序。** aarch64 宿主（macOS、Windows ARM64）都是 KERNEL_LOCKS_HOST：宿主锁同时是 `mm` 和引擎锁，"先 `mm` 后引擎锁"天然成立。因为放开引擎锁也就放开了 `mm`，翻译在锁内把 1 KiB 单元拷到私有缓冲，解码时不持任何锁；之后内存的变化通过 invalidate / drop / verify 标记在翻的翻译过时（`shadow_translations_stale`），由 `end` 判重翻。
+
+**`translate_unit_locked`**（`engine/shadow/aarch64.c` 的 "Translating outside the lock"）：武装写监视；按内容复用（未变的单元）；拷贝单元；从线程的空间预留（`reserve_locked`，不可变 bank 与 JIT bank 各一个空间：`AArch64ThreadState.spaces[2]`）；`begin`；`unlock_engine`；需要时算 sha256；`aarch64_translate_page`（新参数 `max_code_bytes`，超出空间返回 1，此时以 64 KiB 重新预留并重翻）；重新拿锁；`end(..., made <= 0 && space_good)`；成功则 `fill`、写代码、登记页记录、桶和查找表。`aarch64_shadow_enter_locked` 循环：可执行检查 → 已发布的查找 → `shadow_translation_wait_for` → 翻译。同一单元的翻译去重，单元被写、被作废、bank 被退役都使翻译作废重来。线程退出调用新的 `aarch64_shadow_thread_exit` 归还两个空间。
+
+**C 侧无锁查找、学习与链接。** `lookup_unlocked(state, pc, advance, &found)` 不拿锁读查找表：
+
+- `advance`（只有间接分支）：先原子存 `shadow_epoch = engine.epoch`，seq_cst fence，再读表；与 `collect_banks` 新增的 seq_cst fence 配对，二者必有一方看到另一方。
+- 不 advance（直接分支、学习内联目标点）：保留旧的 pin，使源 bank 在链接前不会被回收后在同一地址换成别的（审查时发现的问题：先推进纪元再 trylock 链接，源 bank 可能被释放并重用）。
+- 命中置 `seen_gen = next_gen`，`isb` 在 `restore_and_go` 里。直接链接和学习只在 trylock 成功时做（`link_found_locked`、`learn_locked`），否则照常跑；非不可变的直接目标完全不需要锁。`indirect_misses`、`inline_misses` 改为原子计数，新增 `unlocked_hits`。
+
+**保持的不变量。** 每次放锁都经过 `unlock_engine` / `wait_engine`，先 `drop_return_stacks`，`returns_stale` 照旧；内联目标点仍是先 site 后 link；IC IVAU 信任页（`watch.c`）与 1 KiB 单元版本不变；回收纪元的推进未动，只把 `shadow_epoch` 的读写改为原子（退役时 release 存储）。
+
+**bank 记录。** `CodeBank.used` 拆成 `slot`（`ShadowCodeSpaces` 中的下标）与 `filled`（实际填入的字节，`bank_is_sparse` 用它）；分配 / 释放 / 退役对应 `shadow_code_bank_add` / `_remove` / `_retire`。reset 把所有在翻翻译标作过时，fork 子进程调用 `shadow_translations_forked`、`shadow_code_spaces_reset` 并清空本线程的空间。
+
+**宿主接口（`AArch64ShadowHost`）新增**，均为必需：`trylock`、`wait`、`wake`（引擎锁上的条件变量）。macOS `host/darwin/fixed_native.c`：`pthread_mutex_trylock` 与 `pthread_cond_t translated`（fork 子进程重新初始化）；Windows `worker/win32_aarch64.c`：`TryAcquireSRWLockExclusive`、`SleepConditionVariableSRW`、`WakeAllConditionVariable`。两者在线程退出时调用 `aarch64_shadow_thread_exit`。
+
+### 测试
+
+- 新的 `tests/arch/aarch64/engine_threads.c`：4 个线程同时跑新代码（每线程不同起点，经 BLR 调用 192 个函数、跑 32 个单元的直接分支链），一个线程改 RWX 区的 64 个函数（一页 IC IVAU、一页不说），主线程每 3 ms 作废不可变区的全部翻译。检查每轮的和与每次改动后的返回值。测试宿主抽成 `engine_host.h`，与 `engine_sync.c` 共用。
+- qemu 下 `tests/arch/run.sh aarch64`：cortex-a57、neoverse-n1、max 全部通过（24 项，基线 21 项）。`engine_threads` 与 `engine_sync` 在三种 CPU 上各循环 6 次，0 失败。
+- `engine_threads` 一次运行的计数（三种 CPU）：`pages` 15049–16102，`translation_waits` 3382–4609，`translation_retries` 2311–2893，`unlocked_hits` 1255–1592，`direct_patches` 4003–4412，`reclaimed_banks` 2–3。重翻多是测试每 3 ms 作废全区所致，正常程序远少。
+- 构建：Windows ARM64（`build_windows.sh --arch aarch64`）、Windows x64、Linux x86-64 worker 通过；x86 翻译器测试 9 项通过。macOS 构建在本容器里本来就失败（`host/darwin/checkpoint_memory.c` 的 `mach_vm_*`、`host/posix/host_file.c` 的 `sys/syscall.h`），本次改动的 `fixed_native.c`、`aarch64.c`、`translation.c`、`code_space.c` 对 aarch64-macos 编译通过。
+- 只在 qemu 上验证正确性，未在真机上测性能。
+
+### x86 切换到公共组件的清单（`engine/shadow/x86_64.c`，本步未改）
+
+1. `Translation`、`translating`、`translated`、`translation_waiters`、`translations_finished` 与相应统计换成 `ShadowTranslations`；`ShadowLockOps` 包装 `engine.lock` 上的 `kernel_mutex` 与 `engine.translated` 上的 `kernel_cond`。
+2. `translate_locked` 的等待循环改为 `while (shadow_translation_wait_for(&t, rip)) { b = find_block(...); if (b) return b; }`；登记用 `begin(rip, rip, rip + avail)`，结束用 `end(..., shadow_code_space_good(...))`。
+3. `stale_translations_locked` → `shadow_translations_stale`，`translating_locked` → `shadow_translations_reading`，`thread_alone` 中的清理 → `shadow_translations_forked`。
+4. `X86CodeSpace` 改为 `ShadowCodeSpace` 的别名（字段一致）。
+5. `bank_used`、`bank_cells`、`bank_serial`、`serial`、`spare` 换成 `ShadowCodeSpaces`，配置 `{commit = bank_commit 的包装, X86_SPACE_CODE, X86_SPACE_CELLS, X86_BANK_CELL_GAP, bank_code_limit, align 16}`；`adopt_bank` → `shadow_code_bank_add`，`drop_retired` → `_retire`，`reuse_retired` → `_empty(i, X86_BANK_HEADER_BYTES)`，`bank_fits` → `shadow_code_bank_fits`。
+6. `space_good`、`space_has_room`、`spare_of`、`spare_space`、`give_back`、`take_space` 由组件取代（最小值 `X86_MIN_CODE_BYTES`、`X86_SPACE_MIN_CELLS`）；读 `bank_cells` 的地方（`block_request` 的 cell_top、`empty_retired_cells`）改读 `engine.spaces.banks[i].cells`。
+7. 仍归 x86 自己：`nearest_bank`、`bank_for`、`bank_filled`，块记录、单元格、查找表格式和发射器。
+
+无锁查找协议和回收纪元目前仍各自留在两个引擎里（两者的纪元与 pin 方式不同），等分代回收的工作落地后再一起抽出。
