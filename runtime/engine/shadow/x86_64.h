@@ -309,6 +309,10 @@ typedef struct {
     // translation of the same block, and translations made again because they were stale.
     uint64_t translation_waits;
     uint64_t translation_retries;
+    // Pages whose writes faulted so often that they are no longer watched: their code checks its
+    // bytes (engine/shadow/watch.h, "Checked pages"); and entries of such code that found them changed.
+    uint64_t checked_pages;
+    uint64_t stale_entries;
 } X86ShadowStats;
 
 // For a host with X86ShadowHost.pause_thread: brings each thread that is asked to stop at a safe

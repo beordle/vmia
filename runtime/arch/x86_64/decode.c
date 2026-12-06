@@ -247,6 +247,8 @@ int x86_decode(const unsigned char *buf, size_t max_len, X86Decoded *d) {
         else if (d->map == 3) flags = F_MODRM | F_IMM8;
         else return -1;
     } else {
+        // C4, C5 and 62 are always VEX or EVEX in 64-bit mode: here one that max_len cuts short.
+        if (buf[pos] == 0xc4u || buf[pos] == 0xc5u || buf[pos] == 0x62u) return -1;
         if ((buf[pos] & 0xf0u) == 0x40u) {
             d->has_rex = 1;
             d->rex = buf[pos++];

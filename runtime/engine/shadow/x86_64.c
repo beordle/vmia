@@ -44,6 +44,10 @@ typedef struct X86Block {
     uintptr_t shadow_pc; // the entry; the block's code starts X86_BLOCK_HEADER_BYTES before it
     size_t code_bytes;   // its header included
     int immutable;
+    // Code of a checked page (engine/shadow/watch.h): it checks its bytes each time it is entered,
+    // reading them from check_offset to check_end of its code (X86TranslateResult).
+    int checked;
+    uint16_t check_offset, check_end;
     // A block that is only run this once, by the thread it was translated for: its page could
     // not be watched (translate), so the engine neither keeps nor links it.
     int transient;
@@ -435,10 +439,12 @@ static ShadowWatchOps watch_ops = {
     .protect = watch_protect,
     .drop_code = drop_code_locked,
     .now_ns = watch_now,
+    .check = 1, // X86TranslateRequest.check_source
 };
 
-// Watches a page for writes: 1 when it is watched now and was not, 0 when it was already, -1 when
-// it cannot be (no memory for the record, or the host could not make the page read-only).
+// Watches a page for writes: 1 when it is watched now and was not, 0 when it was already,
+// SHADOW_WATCH_CHECK when it is checked instead (its code checks its bytes), -1 when it cannot be
+// (no memory for the record, or the host could not make the page read-only).
 static int watch_page_locked(uint64_t page) { return shadow_watch_arm(&engine.watch, page); }
 
 // The engine stops watching `page` (a block's next page watched for nothing, in translate) and
@@ -732,7 +738,7 @@ void x86_shadow_unlock(void) {
 
 
 static X86Block *record_block(uint64_t guest_rip, size_t guest_bytes, uintptr_t shadow_pc, size_t code_bytes,
-                              int immutable) {
+                              int immutable, int checked) {
     X86Block *b = new_record(sizeof(*b));
     if (!b) return NULL;
     b->guest_rip = guest_rip;
@@ -740,6 +746,7 @@ static X86Block *record_block(uint64_t guest_rip, size_t guest_bytes, uintptr_t 
     b->shadow_pc = shadow_pc;
     b->code_bytes = code_bytes;
     b->immutable = immutable;
+    b->checked = checked;
     b->transient = 0;
     if (!immutable && list_by_page(b)) {
         free_record(b, sizeof(*b));
@@ -846,9 +853,10 @@ static void drop_code_locked(void *unused, uint64_t start, uint64_t size) {
 // The request that translates the block at guest_rip, from guest memory, to `shadow_base` in bank
 // `bank_idx`. The same request translates it the same way again (find_instruction), also where
 // the translation had less room (translate_locked sets max_code_bytes and its cells): it ends where
-// that one did.
+// that one did. `checked`: code of a checked page, which checks its source (translate_locked reads
+// it from a copy).
 static X86TranslateRequest block_request(size_t bank_idx, uintptr_t shadow_base, uint64_t guest_rip, size_t avail,
-                                         int immutable) {
+                                         int immutable, int checked) {
     const unsigned char *bank = engine.banks[bank_idx];
     int divert = immutable && !engine.host.refresh_code && engine.host.pause_thread;
     return (X86TranslateRequest){
@@ -872,6 +880,7 @@ static X86TranslateRequest block_request(size_t bank_idx, uintptr_t shadow_base,
         // Code that does not change unlinks instead, where the host can (x86_shadow_divert_threads).
         .divert = divert,
         .poll_safe_points = engine.host.poll_safe_points && !divert,
+        .check_source = checked,
     };
 }
 
@@ -1067,19 +1076,28 @@ static X86Block *translate_locked(X86ThreadState *state, uint64_t guest_rip, int
     // at most 1024 bytes); that one is watched only for as long as the block turns out to need it,
     // and then released as a page a write unwatched is (another thread may have written it
     // meanwhile). A page that cannot be watched leaves the block transient: run once, never kept or
-    // linked.
+    // linked. Code of a page that is checked instead (engine/shadow/watch.h, "Checked pages"; either
+    // page) is translated from a copy of its bytes, which the block compares the guest's with each
+    // time it is entered: a write any time after the copy is seen there.
     uint64_t first_page = guest_rip & ~(uint64_t)(X86_PAGE_SIZE - 1);
     uint64_t last_page = (guest_rip + avail - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1);
-    int watched[2] = {0, 0}, transient = 0;
+    int watched[2] = {0, 0}, transient = 0, checked = 0;
     for (uint64_t p = first_page; (perms & GUEST_WRITE) && p <= last_page; p += X86_PAGE_SIZE) {
         watched[p != first_page] = watch_page_locked(p);
         transient |= watched[p != first_page] < 0;
+        checked |= watched[p != first_page] == SHADOW_WATCH_CHECK;
     }
     X86CodeSpace *space = &state->space;
     size_t bank_idx = space->bank;
-    X86TranslateRequest req = block_request(bank_idx, space->code, guest_rip, avail, immutable);
+    X86TranslateRequest req = block_request(bank_idx, space->code, guest_rip, avail, immutable, checked);
     req.cell_top = space->cells;
     req.max_code_bytes = space->code_end - space->code;
+    unsigned char source[X86_CHECK_MAX_GUEST_BYTES];
+    if (checked) {
+        req.max_bytes = avail < sizeof(source) ? avail : sizeof(source);
+        memcpy(source, req.bytes, req.max_bytes);
+        req.bytes = source;
+    }
     Translation self = {.rip = guest_rip, .end = guest_rip + avail, .next = engine.translating};
     engine.translating = &self;
     kernel_mutex_unlock(&engine.lock);
@@ -1094,7 +1112,7 @@ static X86Block *translate_locked(X86ThreadState *state, uint64_t guest_rip, int
     int again = self.stale || !space_good(space);
     // A page it watched for nothing, unless other threads translated code of it meanwhile, or
     // translate it now, which found it watched: then it stays watched for them.
-    if (watched[1] > 0 && !*code_page_slot(last_page) && !translating_locked(last_page, last_page + X86_PAGE_SIZE) &&
+    if (watched[1] == 1 && !*code_page_slot(last_page) && !translating_locked(last_page, last_page + X86_PAGE_SIZE) &&
         (bad || again || ((guest_rip + res.guest_bytes - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1)) == first_page))
         release_page_locked(last_page);
     if (bad || again) {
@@ -1122,12 +1140,16 @@ static X86Block *translate_locked(X86ThreadState *state, uint64_t guest_rip, int
         memcpy(writable(dst, sizeof(key)), &key, sizeof(key));
         engine.transient = (X86Block){.guest_rip = guest_rip, .guest_bytes = res.guest_bytes,
                                       .shadow_pc = (uintptr_t)dst + X86_BLOCK_HEADER_BYTES,
-                                      .code_bytes = res.code_bytes, .transient = 1};
+                                      .code_bytes = res.code_bytes, .checked = checked, .transient = 1};
         ++engine.stats.blocks_translated;
         return &engine.transient;
     }
     X86Block *b = record_block(guest_rip, res.guest_bytes, (uintptr_t)dst + X86_BLOCK_HEADER_BYTES,
-                               res.code_bytes, immutable);
+                               res.code_bytes, immutable, checked);
+    if (b) {
+        b->check_offset = (uint16_t)res.check_offset;
+        b->check_end = (uint16_t)res.check_end;
+    }
     if (b) ++engine.stats.blocks_translated;
     else *failed = 1;
     return b;
@@ -1651,6 +1673,16 @@ uintptr_t x86_64_shadow_resolve_learn(X86ThreadState *state, uintptr_t learn_jum
 
 uintptr_t x86_64_shadow_handle_trap(X86ThreadState *state, uint64_t guest_rip, uint64_t info) {
     __atomic_add_fetch(&engine.stats.traps, 1, __ATOMIC_RELAXED);
+    if (x86_trap_class(info) == X86_TRAP_STALE) {
+        // Code of a checked page found its bytes changed when it was entered: it goes, and the
+        // guest's code as it is now is translated in its place.
+        x86_shadow_lock();
+        drop_code_locked(NULL, guest_rip, 1);
+        ++engine.stats.stale_entries;
+        x86_shadow_unlock();
+        state->saved_rip = guest_rip;
+        return continue_at(state, 0);
+    }
     if (x86_trap_class(info) == X86_TRAP_SYSTEM) {
         x86_shadow_system(state, guest_rip, info);
         return continue_at(state, 0);
@@ -1811,7 +1843,7 @@ int x86_shadow_catch_exception(X86ThreadState *state, GuestContext *regs, const 
 // fault was not at the start of an instruction's translation (there the registers need not be the
 // guest's), or when the block is gone. Translates the block again, with the request that made it,
 // to find its instructions.
-static int find_instruction(const X86ThreadState *state, uintptr_t pc, int after, uint64_t *guest_rip) {
+static int find_instruction(X86ThreadState *state, uintptr_t pc, int after, uint64_t *guest_rip) {
     x86_shadow_lock();
     const X86Block *found = NULL;
     // Code the engine emptied for reuse since the thread ran it is gone (recycle_locked).
@@ -1821,6 +1853,22 @@ static int find_instruction(const X86ThreadState *state, uintptr_t pc, int after
     }
     for (const X86Block *b = engine.all_blocks; b && !found; b = b->next_all)
         if (pc - (b->shadow_pc - X86_BLOCK_HEADER_BYTES) < b->code_bytes) found = b;
+    // The check of a block of a checked page read code the guest unmapped meanwhile (the block is
+    // forgotten by then): the first instruction's fault, once the guest registers the check set
+    // aside are back (X86_CHECK_SPILL).
+    const X86Block *check = found;
+    for (const X86Block *b = engine.forgotten; b && !check; b = b->next_all)
+        if (pc - (b->shadow_pc - X86_BLOCK_HEADER_BYTES) < b->code_bytes) check = b;
+    if (check && check->checked && !after &&
+        pc - (check->shadow_pc - X86_BLOCK_HEADER_BYTES) - check->check_offset < (uintptr_t)(check->check_end - check->check_offset)) {
+        const uint64_t *spill = (const uint64_t *)(uintptr_t)state->saved_rsp;
+        state->saved_rcx = spill[0];
+        state->saved_rax = spill[1];
+        state->saved_rsp += X86_CHECK_SPILL;
+        *guest_rip = check->guest_rip;
+        x86_shadow_unlock();
+        return 1;
+    }
     // A block forgotten since the thread entered it (code that changed, forget_block): translated
     // again from the guest's code as it is now, which still holds the instruction unless the change
     // was there; the guest's memory must still hold it all.
@@ -1838,7 +1886,8 @@ static int find_instruction(const X86ThreadState *state, uintptr_t pc, int after
     if (found && bank_idx < engine.bank_count) {
         X86InsnBoundary boundaries[X86_MAX_BLOCK_INSNS + 1];
         uintptr_t base = found->shadow_pc - X86_BLOCK_HEADER_BYTES;
-        X86TranslateRequest req = block_request(bank_idx, base, found->guest_rip, found->guest_bytes, found->immutable);
+        X86TranslateRequest req =
+            block_request(bank_idx, base, found->guest_rip, found->guest_bytes, found->immutable, found->checked);
         req.boundaries = boundaries;
         X86TranslateResult res;
         if (!x86_64_translate_block(&req, &res)) {
@@ -1915,7 +1964,7 @@ static const X86Block *block_at_locked(uintptr_t pc, X86TranslateRequest *req) {
         ++bank_idx;
     if (!found || bank_idx == engine.bank_count) return NULL;
     *req = block_request(bank_idx, found->shadow_pc - X86_BLOCK_HEADER_BYTES, found->guest_rip, found->guest_bytes,
-                         found->immutable);
+                         found->immutable, found->checked);
     return found;
 }
 
@@ -2192,6 +2241,7 @@ X86ShadowStats x86_shadow_stats(void) {
     stats.watch_protections = watch->protections;
     stats.shared_code_drops = watch->shared_drops;
     stats.object_code_drops = watch->object_drops;
+    stats.checked_pages = watch->checked;
     kernel_mutex_unlock(&engine.lock);
     return stats;
 }
@@ -2204,7 +2254,7 @@ void x86_shadow_print_stats(void) {
             "object_drops=%llu traps=%llu lookups=%llu indirect_misses=%llu recycles=%llu "
             "inline_sites=%llu inline_links=%llu inline_skips=%llu diversions=%llu shadow_bytes=%llu "
             "bank_reserved=%llu bank_committed=%llu metadata_bytes=%llu table_bytes=%llu translation_waits=%llu "
-            "translation_retries=%llu\n",
+            "translation_retries=%llu checked_pages=%llu stale_entries=%llu\n",
             (unsigned long long)s.blocks_translated,
             (unsigned long long)s.direct_patches, (unsigned long long)s.invalidations,
             (unsigned long long)s.write_watch_faults, (unsigned long long)s.watch_replays,
@@ -2217,7 +2267,8 @@ void x86_shadow_print_stats(void) {
             (unsigned long long)s.shadow_bytes_used,
             (unsigned long long)s.bank_bytes_reserved, (unsigned long long)s.bank_bytes_committed,
             (unsigned long long)s.metadata_bytes, (unsigned long long)TABLE_ENTRY_BYTES,
-            (unsigned long long)s.translation_waits, (unsigned long long)s.translation_retries);
+            (unsigned long long)s.translation_waits, (unsigned long long)s.translation_retries,
+            (unsigned long long)s.checked_pages, (unsigned long long)s.stale_entries);
 #if X86_SHADOW_COUNTERS
     // The counting build: how each kind of indirect branch found its target (shadow_emit.h).
     static const char *const kinds[X86_SITE_KINDS] = {"ret", "call", "jmp", "exit"};
