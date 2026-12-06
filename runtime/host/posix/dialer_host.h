@@ -7,7 +7,6 @@
 
 #include "core/net/dialer.h"
 
-KernelDialerHost posix_dialer_host(void (*done)(void *context, KernelObjectId description, uint32_t serial,
-                                                uintptr_t socket, int error));
+KernelDialerHost posix_dialer_host(void (*done)(void *context, const KernelDialEnd *end));
 
 #endif

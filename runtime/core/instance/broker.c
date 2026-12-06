@@ -53,14 +53,14 @@ int kernel_broker_socket_pin(KernelBrokerSockets *pins, KernelObjects *objects, 
 }
 
 int kernel_broker_socket_install(KernelBrokerSockets *pins, KernelObjects *objects, KernelObjectId description,
-                                 uintptr_t socket, void (*drop)(uintptr_t)) {
+                                 KernelBrokerSocketRole role, uintptr_t socket, void (*drop)(uintptr_t)) {
     if (!description.index || description.index >= KERNEL_OBJECTS) return -LINUX_EINVAL;
     kernel_ptable_lock_word(objects->processes, &pins->lock);
     if (!kernel_object_live(objects, description)) {
         kernel_ptable_unlock_word(&pins->lock);
         return -LINUX_ESTALE;
     }
-    KernelBrokerSocket *slot = &pins->slots[KERNEL_BROKER_SOCKET_DATA][description.index];
+    KernelBrokerSocket *slot = &pins->slots[role][description.index];
     KernelBrokerSocket replaced = *slot;
     *slot = (KernelBrokerSocket){.description = description, .socket = socket};
     kernel_ptable_unlock_word(&pins->lock);

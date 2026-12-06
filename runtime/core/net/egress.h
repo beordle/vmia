@@ -191,6 +191,14 @@ typedef struct {
 // rules: set those after it.
 const char *kernel_egress_parse(const char *spec, KernelEgressConfig *config);
 
+// Where the broker makes the proxied connections (refactor/10-network.md, "Who makes a proxied
+// connection"), a member routes by the setting but never speaks to the proxy: it keeps no
+// credentials. kernel_egress_forget_credentials wipes them from a configuration;
+// kernel_egress_strip_credentials removes "USER[:PASSWORD]@" from a setting's text in place, and
+// wipes what it removed.
+void kernel_egress_forget_credentials(KernelEgressConfig *config);
+void kernel_egress_strip_credentials(char *spec);
+
 // Reads the DNS setting: the rules of kernel_dns_rules_parse; "": none, and every query is routed
 // as any datagram. NULL: the default of the egress action, the same on every host: none for direct
 // and deny; through a proxy, "localhost answer:127.0.0.1,::1; fake-ip", so that the proxy resolves

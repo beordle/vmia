@@ -1449,20 +1449,21 @@ static int dial_take(SocketObject *socket) {
     return taken < 0 ? taken : 0;
 }
 
-// Waits until the dial ends, with the process locks dropped. 0, -EAGAIN at `deadline`, or -EINTR
-// for a signal the thread must take first (the dial goes on).
-static int dial_wait(const GuestSockets *sockets, SocketObject *socket, int64_t deadline) {
-    dial_watch(socket);
-    KernelWakeWatch *watch = &socket->watch;
-    while (dial_state(socket) == KERNEL_SOCKET_DIAL_PENDING) {
+// Waits until the dial of `state` ends, on `watch` (watching its wake point), with the process locks
+// dropped as `socket`'s calls drop them. 0, -EAGAIN at `deadline`, or -EINTR for a signal the
+// thread must take first (the dial goes on).
+static int dial_wait_on(const GuestSockets *sockets, SocketObject *socket, Instance *instance, KernelWakeWatch *watch,
+                        KernelSocketState *state, int64_t deadline) {
+    _Atomic uint8_t *dialing = &state->dial.state; // a TCP connection's or a UDP association's
+    while (atomic_load(dialing) == KERNEL_SOCKET_DIAL_PENDING) {
         if (deadline >= 0 && kernel_clock_monotonic_ns() >= deadline) return -LINUX_EAGAIN;
         if (!may_wait()) return -LINUX_EINTR;
         KernelThreadBlocker blocker;
         kernel_blocker_init(&blocker);
         KernelWaiter waiter = {.blocker = &blocker, .interest_mask = GUEST_EVENT_OUT};
         kernel_wq_add(&watch->queue, &waiter);
-        kernel_wake_arm(socket->instance->wake, watch->point);
-        if (dial_state(socket) == KERNEL_SOCKET_DIAL_PENDING) {
+        kernel_wake_arm(instance->wake, watch->point);
+        if (atomic_load(dialing) == KERNEL_SOCKET_DIAL_PENDING) {
             socket_before_wait(sockets, socket);
             kernel_blocker_wait_interruptible(&blocker, deadline);
             socket_after_wait(sockets, socket);
@@ -1471,6 +1472,53 @@ static int dial_wait(const GuestSockets *sockets, SocketObject *socket, int64_t 
         kernel_blocker_destroy(&blocker);
     }
     return 0;
+}
+
+// dial_wait_on for the socket's own dial.
+static int dial_wait(const GuestSockets *sockets, SocketObject *socket, int64_t deadline) {
+    dial_watch(socket);
+    return dial_wait_on(sockets, socket, socket->instance, &socket->watch, socket->state, deadline);
+}
+
+// ---- Kernel sockets ---------------------------------------------------------------------------------
+// A TCP connection of the kernel's own through the proxy (a DNS query that goes on over TCP), as
+// Linux's in-kernel users have theirs (sock_create_kern): an open description that no guest
+// descriptor names, which the broker connects as it connects a guest's, and which this process
+// uses and lets go of. On behalf of `socket`, whose call it is (its waits drop the process locks as
+// that call's do).
+
+// The connected host socket in *handle (the caller closes it), or a negative errno; CONNECT_IN_PROCESS
+// when there is no broker that dials.
+static int kernel_dial(const GuestSockets *sockets, SocketObject *socket, unsigned family,
+                       const KernelNetEndpoint *destination, NativeSocket *handle) {
+    KernelTask *task = kernel_current;
+    Instance *instance = task && task->process ? task->process->instance : NULL;
+    if (!instance || !instance->dial || !instance->fetch_socket || !instance->wake || !instance->inet_sockets)
+        return CONNECT_IN_PROCESS;
+    KernelObjectId id;
+    KernelDescriptionStatus *status;
+    int error = kernel_description_status_create(instance->objects, 0, 0, &id, &status);
+    if (error) return error;
+    KernelSocketState initial = {.family = family, .type = LINUX_STREAM,
+                                 .dial = {.serial = 1, .state = KERNEL_SOCKET_DIAL_PENDING}};
+    kernel_socket_state_init(instance, id, &initial);
+    KernelSocketState *state = &instance->inet_sockets->records[id.index];
+    KernelWakeWatch watch = {0};
+    kernel_wake_watch(instance->wake, &watch, &state->changed);
+    error = instance->dial(instance, id, 1, KERNEL_SOCKS5_CONNECT, family, destination);
+    if (!error) error = dial_wait_on(sockets, socket, instance, &watch, state, -1);
+    if (!error && atomic_load(&state->dial.state) != KERNEL_SOCKET_DIAL_READY) {
+        int failed = atomic_load(&state->dial.error);
+        error = -(failed ? failed : LINUX_ECONNREFUSED);
+    }
+    uintptr_t native;
+    if (!error && !(error = instance->fetch_socket(instance, id, &native))) {
+        *handle = (NativeSocket)native;
+        if ((error = configure_handle(*handle))) close_socket(*handle);
+    }
+    kernel_wake_unwatch(instance->wake, &watch);
+    kernel_object_put(instance->objects, id); // the broker lets its connection go with it
+    return error == -LINUX_ENOSYS ? CONNECT_IN_PROCESS : error;
 }
 
 // Where a dial that the guest's connect waits for stands, as connect reports it: 0 once made (the
@@ -1511,7 +1559,7 @@ static int connect_dialed(const GuestSockets *sockets, SocketObject *socket, con
     socket->state->connected_stream = 0;
     set_routed_peer(socket, address, 0);
     dial_watch(socket);
-    int error = instance->dial(instance, socket->description, serial, socket->family, destination);
+    int error = instance->dial(instance, socket->description, serial, KERNEL_SOCKS5_CONNECT, socket->family, destination);
     if (error) {
         atomic_store(&dial->state, KERNEL_SOCKET_DIAL_NONE);
         socket->state->connecting = 0;
@@ -1678,6 +1726,37 @@ static int negotiate_udp(const GuestSockets *sockets, SocketObject *socket, Sock
     return 0;
 }
 
+// A UDP association that the broker makes (Instance.dial, UDP_ASSOCIATE): its connection to the
+// server is the description's control socket at the broker, which lasts as long as the
+// description, and the relay is in the description's state. Made synchronously, as before: the
+// call waits. Sets *relay; CONNECT_IN_PROCESS when the broker does not dial.
+static int associate_dialed(const GuestSockets *sockets, SocketObject *socket, Instance *instance, int64_t deadline,
+                            KernelSocketPeer *relay) {
+    KernelSocketDial *dial = &socket->state->dial;
+    uint32_t serial = atomic_load(&dial->serial) + 1;
+    atomic_store(&dial->error, 0);
+    atomic_store(&dial->serial, serial);
+    atomic_store(&dial->state, KERNEL_SOCKET_DIAL_PENDING);
+    static const KernelNetEndpoint any = {.family = KERNEL_NET_INET};
+    int error = instance->dial(instance, socket->description, serial, KERNEL_SOCKS5_UDP_ASSOCIATE, socket->family, &any);
+    if (error) {
+        atomic_store(&dial->state, KERNEL_SOCKET_DIAL_NONE);
+        return error == -LINUX_ENOSYS ? CONNECT_IN_PROCESS : error;
+    }
+    if ((error = dial_wait(sockets, socket, deadline))) return error;
+    if (atomic_load(&dial->state) != KERNEL_SOCKET_DIAL_READY) {
+        error = dial_take_error(socket);
+        return -(error ? error : LINUX_ECONNREFUSED);
+    }
+    KernelNetEndpoint endpoint = kernel_net_endpoint_at(&dial->relay.address, dial->relay.port);
+    struct sockaddr_storage native;
+    SocketLength length;
+    if ((error = native_of(&endpoint, socket->family, &native, &length))) return error;
+    if ((error = bind_any(socket))) return error;
+    *relay = socket_peer(&native, socket->family, 0);
+    return 0;
+}
+
 static int associate(const GuestSockets *sockets, SocketObject *socket, const KernelEgressProxy *proxy, int64_t deadline) {
     Instance *instance = socket->instance;
     KernelSocketState *state = socket->state;
@@ -1689,6 +1768,23 @@ static int associate(const GuestSockets *sockets, SocketObject *socket, const Ke
     }
     if (atomic_load(&state->association_ready)) return 0;
     state->association_owner = instance ? instance->processes->self : 1;
+
+    KernelTask *task = kernel_current;
+    Instance *current = task && task->process ? task->process->instance : NULL;
+    if (current && current->dial && current->wake && publish_socket_state(socket, current) > 0) {
+        KernelSocketPeer relay;
+        state = socket->state;
+        state->association_owner = current->processes->self;
+        int error = associate_dialed(sockets, socket, current, deadline, &relay);
+        if (error != CONNECT_IN_PROCESS) {
+            if (!error) {
+                state->relay = relay;
+                atomic_store(&state->association_ready, 1);
+            }
+            state->association_owner = 0;
+            return error;
+        }
+    }
 
     unsigned family = proxy->server.family == KERNEL_NET_INET ? LINUX_AF_INET : LINUX_AF_INET6;
     NativeSocket control = BAD_SOCKET;
@@ -1873,9 +1969,15 @@ static int64_t dns_exchange(const GuestSockets *sockets, SocketObject *socket,
     const KernelNetEndpoint *first = route->action == KERNEL_EGRESS_PROXY ? &route->proxy->server : server;
     unsigned family = first->family == KERNEL_NET_INET ? LINUX_AF_INET : LINUX_AF_INET6;
     NativeSocket handle;
-    int64_t error = open_inet_handle(family, LINUX_STREAM, &handle);
-    if (error) return error;
-    if (!(error = configure_handle(handle)) && route->action == KERNEL_EGRESS_PROXY) {
+    int64_t error;
+    int dialed = route->action == KERNEL_EGRESS_PROXY ? kernel_dial(sockets, socket, family, server, &handle)
+                                                      : CONNECT_IN_PROCESS;
+    if (dialed != CONNECT_IN_PROCESS) {
+        if (dialed) return dialed; // the broker connected it, or could not
+        error = 0;
+    } else if ((error = open_inet_handle(family, LINUX_STREAM, &handle))) {
+        return error;
+    } else if (!(error = configure_handle(handle)) && route->action == KERNEL_EGRESS_PROXY) {
         SocketEgress link = {.control = BAD_SOCKET, .replies = BAD_SOCKET};
         error = handshake_start(&link, handle, family, route->proxy, KERNEL_SOCKS5_CONNECT, server);
         while (!error) {

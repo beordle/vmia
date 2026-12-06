@@ -8,6 +8,9 @@
 // process of the instance that is no guest process, makes it: it opens a host socket, connects it
 // to the proxy of its own configuration, and runs the handshake (core/net/tunnel.h) as its host
 // events come; done, it gives the connected socket to the description (KernelDialerHost.done).
+// A UDP socket's association with a SOCKS5 server (UDP ASSOCIATE) is made the same way: its
+// connection to the server is the description's control socket, and the relay it names is where
+// the description's datagrams go.
 //
 // Pure: the host brings the socket calls and the waiting (its broker's event loop asks
 // kernel_dialer_waits what to wait for, and calls kernel_dialer_step when one is ready).
@@ -17,6 +20,8 @@
 
 #include <stddef.h>
 #include <stdint.h>
+
+struct KernelDialEnd;
 
 // What the host does. `context` is its own; each call returns 0 (or a count) or a negative Linux
 // errno.
@@ -33,16 +38,29 @@ typedef struct {
     int64_t (*send)(void *context, uintptr_t socket, const void *bytes, size_t size);
     int64_t (*recv)(void *context, uintptr_t socket, void *bytes, size_t size);
     void (*close)(void *context, uintptr_t socket);
-    // The dial of `description` with `serial` ended: connected (error 0), and then `socket` is the
-    // host's to keep, or failed with the negative errno `error` (the dialer has closed the socket).
-    void (*done)(void *context, KernelObjectId description, uint32_t serial, uintptr_t socket, int error);
+    // A dial ended (KernelDialEnd).
+    void (*done)(void *context, const struct KernelDialEnd *end);
 } KernelDialerHost;
+
+// How a dial ended: made (error 0), and then `socket` is the host's to keep; or failed with the
+// negative errno `error` (the dialer has closed the socket).
+typedef struct KernelDialEnd {
+    KernelObjectId description;
+    uint32_t serial;
+    uint8_t command; // KernelSocks5Command: CONNECT, or UDP_ASSOCIATE
+    uintptr_t socket;
+    int error;
+    // UDP_ASSOCIATE: the relay, where the datagrams go (the server's BND.ADDR and BND.PORT; the
+    // server's own address when it names none, as RFC 1928 servers do).
+    KernelNetEndpoint relay;
+} KernelDialEnd;
 
 enum { KERNEL_DIALS = 256 }; // dials in progress at once; one more is refused (-EAGAIN)
 
 typedef struct {
     KernelObjectId description;
     uint32_t serial;
+    uint8_t command;
     uint8_t used;
     uint8_t connecting; // the connection to the proxy is not made yet
     uintptr_t socket;
@@ -69,12 +87,13 @@ typedef struct {
 void kernel_dialer_init(KernelDialer *dialer, const KernelDialerHost *host, void *context,
                         const KernelEgressProxy *proxy);
 
-// Starts the dial of `description` (attempt `serial`) to `destination`, on a socket of guest family
-// `family`. A dial of the same description already in progress is given up first (a new connect
-// after a failure). 0 when it started (its end comes by `done`, possibly before this returns), or a
-// negative errno when it could not start (no `done` then).
-int kernel_dialer_start(KernelDialer *dialer, KernelObjectId description, uint32_t serial, unsigned family,
-                        const KernelNetEndpoint *destination);
+// Starts the dial of `description` (attempt `serial`) for `command` (KernelSocks5Command) to
+// `destination`, on a socket of guest family `family`. A dial of the same description already in
+// progress is given up first (a new connect after a failure). 0 when it started (its end comes by
+// `done`, possibly before this returns), or a negative errno when it could not start (no `done`
+// then): -ENOSYS when this broker does not dial, -ENETUNREACH for UDP through an HTTP proxy.
+int kernel_dialer_start(KernelDialer *dialer, KernelObjectId description, uint32_t serial, unsigned command,
+                        unsigned family, const KernelNetEndpoint *destination);
 
 // The host sockets the dials in progress wait on, and for what. Returns how many (at most
 // `capacity`).
@@ -95,13 +114,13 @@ void kernel_dialer_reap(KernelDialer *dialer, int (*live)(void *context, KernelO
 // (kernel_broker_socket_key) and `process` the requester. Little-endian, as it travels.
 typedef struct {
     uint32_t serial;
-    uint16_t family; // LINUX_AF_INET or LINUX_AF_INET6
-    uint16_t reserved;
+    uint16_t family;  // LINUX_AF_INET or LINUX_AF_INET6
+    uint16_t command; // KernelSocks5Command: CONNECT, or UDP_ASSOCIATE (`destination` unused)
     KernelNetEndpoint destination;
 } KernelDialRequest;
 
 // The message a member sends.
-void kernel_dial_request(KernelObjectId description, uint32_t serial, unsigned family,
+void kernel_dial_request(KernelObjectId description, uint32_t serial, unsigned command, unsigned family,
                          const KernelNetEndpoint *destination, int64_t requester, void *message, size_t *size);
 // Reads a DIAL message of `size` bytes from `requester`: 1 with *description and *dial, 0 when it
 // is another operation, or a negative errno for a malformed one.

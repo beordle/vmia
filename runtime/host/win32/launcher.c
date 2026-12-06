@@ -332,6 +332,9 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
         DWORD error = windows_broker_open_with_serial(sid, &launch->serial);
         if (error) return report("make the instance's broker", error);
         if ((error = windows_broker_set_egress(worker.egress))) return report("start the broker's dials", error);
+        // The broker makes every proxied connection with the setting's credentials; the worker
+        // routes by the setting and keeps none.
+        if (worker.egress) kernel_egress_strip_credentials((char *)worker.egress);
         worker.instance = windows_broker_section();
         worker.broker = windows_broker_name();
     }
