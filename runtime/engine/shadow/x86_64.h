@@ -146,6 +146,13 @@ typedef struct {
     // under its lock, so it must not wait for that thread. Optional: without it, such a thread is
     // waited for until it leaves translated code by itself.
     void (*kick)(X86ThreadState *state);
+    // Optional, together: stop the thread of `state` where it is (it runs on, unaware, once
+    // resumed) and return its host PC, 0 when it cannot; and let it run again. A host that has them
+    // stops threads in translated code by diverting their way out (x86_shadow_divert_threads), and
+    // the blocks of code that does not change poll for safe points no more (poll_safe_points).
+    // pause_thread is called with the engine's lock held: it must not wait for the thread.
+    uintptr_t (*pause_thread)(X86ThreadState *state);
+    void (*resume_thread)(X86ThreadState *state);
     // Non-zero when the host builds exception frames on the thread's own stack, below the guest's
     // RSP (Windows): X86TranslateRequest.frames_on_stack.
     int frames_on_stack;
@@ -274,7 +281,23 @@ typedef struct {
     uint64_t indirect_misses;
     // How often the banks were full, and emptied for reuse.
     uint64_t recycles;
+    // Threads diverted toward a safe point (x86_shadow_divert_threads).
+    uint64_t diversions;
+    // Inline target sites that learned their first target, of those the ones linked to it, and the
+    // ones that compare no more (their first target could not be linked, or they took others).
+    uint64_t inline_sites;
+    uint64_t inline_links;
+    uint64_t inline_skips;
 } X86ShadowStats;
+
+// For a host with X86ShadowHost.pause_thread: brings each thread that is asked to stop at a safe
+// point (x86_shadow_request_safe_point) and runs translated code on toward it, DynamoRIO's way:
+// the thread is paused, and the exits of the block it is in are unlinked, so that it leaves the
+// block for the engine, where it stops (and no thread links anything until it has). Returns how
+// many threads it could not divert where they were (between two blocks, or in code that changes,
+// whose blocks poll); the host calls it again for those, soon, with no lock held, until it returns
+// 0.
+int x86_shadow_divert_threads(void);
 
 X86ShadowStats x86_shadow_stats(void);
 // Writes the statistics as one line to stderr, starting with "elfrun-x86-shadow: stats ".

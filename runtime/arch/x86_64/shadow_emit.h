@@ -1,6 +1,7 @@
 #ifndef ELF_RUNTIME_ARCH_X86_64_SHADOW_EMIT_H
 #define ELF_RUNTIME_ARCH_X86_64_SHADOW_EMIT_H
 
+#include "../inline_site.h"
 #include "shadow_abi.h"
 
 #include <stddef.h>
@@ -53,6 +54,9 @@ typedef struct X86ThreadState {
     // The engine's own (engine/shadow/x86_64.c): whether the thread single-steps toward a safe
     // point, and a fault of translated code it is to report, at host PC fault_pc (0: none).
     uint32_t stepping;
+    // Set while the engine has diverted the thread's way out of the block it runs, toward its safe
+    // point (engine/shadow/x86_64.c, divert_locked), until it gets there.
+    uint32_t diverted;
     uintptr_t fault_pc;
     int32_t fault_signal, fault_code;
     uint64_t fault_address;
@@ -103,6 +107,10 @@ typedef struct {
     uintptr_t direct_tramp;
     uintptr_t syscall_tramp;
     uintptr_t trap_tramp;
+    // Where an inline target site's stub goes to have the engine learn the site's first target:
+    // x86_64_shadow_learn_trampoline, or a stub that jumps to it (shadow_emit.c,
+    // emit_inline_compare). Only immutable blocks have such sites.
+    uintptr_t learn_tramp;
     // The address of 8 bytes holding the lookup table's address (shadow_abi.h), for the inline
     // probe of indirect branches. Like the trampolines, it lies in the block's bank.
     uintptr_t table_slot;
@@ -122,6 +130,9 @@ typedef struct {
     int frames_on_stack;
     // Check for a safe point in translated code without a host single-step exception.
     int poll_safe_points;
+    // The engine may divert threads out of the block instead (x86_shadow_divert_threads): emit
+    // the stubs that takes (emit_hit_stub, which frames_on_stack wants too).
+    int divert;
     // Optional, X86_MAX_BLOCK_INSNS + 1 entries: where each guest instruction's translation
     // starts, then where the last one ends (X86TranslateResult.boundary_count of them).
     struct X86InsnBoundary *boundaries;
@@ -131,7 +142,7 @@ typedef struct {
 // and the most guest instructions it covers.
 enum {
     X86_MAX_BLOCK_BYTES = 16384,
-    X86_MAX_BLOCK_EXITS = 4,
+    X86_MAX_BLOCK_EXITS = 8,
     X86_MAX_BLOCK_CELLS = X86_MAX_BLOCK_EXITS + 1,
     X86_MAX_BLOCK_INSNS = 64,
 };
@@ -144,11 +155,23 @@ typedef struct X86InsnBoundary {
     uint16_t shadow_offset;
 } X86InsnBoundary;
 
+// An inline target site's compare (shadow_emit.c, emit_inline_compare): its disp32 lies this many
+// bytes before the site's jump A, and holds this until the engine learns the first target. It
+// matches no address user code can run: the compare adds it to the target.
+enum { X86_INLINE_COMPARE_BACK = 7 };
+#define X86_INLINE_UNLEARNED INT32_MAX
+
+// The 4-byte word, at a 4-byte boundary, whose last three bytes are the first ones of the compare
+// of the inline target site whose jumps A and B are at learn_jump and link_jump, and the value
+// that makes them a `jmp rel8` over the compare to the lookup after B (shadow_emit.c,
+// emit_inline_compare), the word's first byte as it is: 0 when the compare is skipped already.
+int x86_64_inline_skip(uintptr_t learn_jump, uintptr_t link_jump, uintptr_t *word, int32_t *value);
+
 // A branch out of the block to a known guest address.
 typedef struct {
     uint64_t target_rip;
-    // For an immutable block: the offset from the block's entry of the `jmp rel32` that
-    // x86_64_shadow_resolve_direct patches to reach the target's translation directly.
+    // For an immutable block: the offset from the block's entry of the rel32 of the `jmp` or
+    // `jcc` that x86_64_shadow_resolve_direct patches to reach the target's translation directly.
     size_t patch_offset;
     int patchable;
 } X86BlockExit;
@@ -168,6 +191,7 @@ typedef enum {
     X86_SITE_KINDS,
 } X86SiteKind;
 typedef enum {
+    X86_FOUND_INLINE, // the site's own target, compared inline
     X86_FOUND_CELL,   // the site's cell
     X86_FOUND_TABLE,  // the lookup table
     X86_FOUND_MISS,   // neither: the dispatcher
@@ -194,6 +218,12 @@ typedef struct {
     // none), then the exit stubs and literals (stub_offset). For profilers only.
     size_t lookup_offset;
     size_t stub_offset;
+    // The inline target site's jumps A and B and the stub for B (emit_inline_compare,
+    // emit_hit_stub), from the code's first byte; 0 when the block has none (the hit stub: when B
+    // leads to the lookup while it is not linked).
+    size_t inline_learn_offset;
+    size_t inline_link_offset;
+    size_t inline_hit_stub_offset;
 } X86TranslateResult;
 
 // Assembly entrypoints in shadow_entry.S
@@ -202,6 +232,7 @@ extern void x86_64_shadow_dispatch_indirect(void);
 extern void x86_64_shadow_direct_trampoline(void);
 extern void x86_64_shadow_syscall_trampoline(void);
 extern void x86_64_shadow_trap_trampoline(void);
+extern void x86_64_shadow_learn_trampoline(void);
 // Where a thread that the engine stopped in translated code continues (x86_shadow_steer): rbx is
 // its X86ThreadState, rsp its dispatch stack, and the state holds its general registers, RFLAGS and
 // guest RIP; the vector registers are still live. It calls x86_64_shadow_safe_point.
@@ -217,6 +248,11 @@ extern const unsigned char x86_64_shadow_restore_check[], x86_64_shadow_restore_
 uintptr_t x86_64_shadow_resolve_indirect(X86ThreadState *state, uint64_t guest_rip);
 uintptr_t x86_64_shadow_resolve_direct(X86ThreadState *state, uintptr_t patch_site, uint64_t target_rip);
 uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip);
+// An inline target site (shadow_emit.c, emit_inline_compare) went to the guest's target_rip
+// before the engine learned the site's first target: `learn_jump` and `link_jump` are the
+// addresses of its jumps A and B. Returns the shadow PC to continue at.
+uintptr_t x86_64_shadow_resolve_learn(X86ThreadState *state, uintptr_t learn_jump, uintptr_t link_jump,
+                                      uint64_t target_rip);
 // A policed instruction at guest_rip that does not run as it is (insn_policy.h). `info` is
 // x86_trap_info. Returns the shadow PC to continue at, normally that of the next instruction.
 uintptr_t x86_64_shadow_handle_trap(X86ThreadState *state, uint64_t guest_rip, uint64_t info);

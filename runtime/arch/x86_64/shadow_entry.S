@@ -167,7 +167,7 @@ X86_SYM(x86_64_shadow_dispatch_indirect):
 //   rdx = X86ThreadState *state
 //   [rdx + X86_SCRATCH0] = guest rax
 //   [rdx + X86_SCRATCH1] = guest rdx
-//   [rdx + X86_SCRATCH3] = patch_site address (pointing to 5-byte `jmp rel32`)
+//   [rdx + X86_SCRATCH3] = patch_site: the address of the rel32 of the exit's `jmp` or `jcc`
 .p2align 4
 .globl X86_SYM(x86_64_shadow_direct_trampoline)
 X86_SYM(x86_64_shadow_direct_trampoline):
@@ -184,6 +184,36 @@ X86_SYM(x86_64_shadow_direct_trampoline):
     sub rsp, X86_CALL_SPACE
     cld
     call X86_SYM(x86_64_shadow_resolve_direct)
+    add rsp, X86_CALL_SPACE
+    jmp L_x86_restore_and_go
+
+// An inline target site whose first target the engine has not learned yet (shadow_emit.c,
+// emit_learn_stub).
+// Entry contract (set up by the site's stub):
+//   rax = target guest RIP
+//   rdx = X86ThreadState *state
+//   [rdx + X86_SCRATCH0] = guest rax
+//   [rdx + X86_SCRATCH1] = guest rdx
+//   [rdx + X86_SCRATCH3] = the site's jump A
+//   [rdx + X86_STAGE] = the site's jump B
+.p2align 4
+.globl X86_SYM(x86_64_shadow_learn_trampoline)
+X86_SYM(x86_64_shadow_learn_trampoline):
+    mov [rdx + X86_SCRATCH2], rsp
+    mov rsp, [rdx + X86_DISPATCH_SP]
+    pushfq
+    pop qword ptr [rdx + X86_SAVED_RFLAGS]
+    push rax                             // target guest RIP
+    push qword ptr [rdx + X86_STAGE]     // jump B; two pushes keep rsp 16-byte aligned
+    x86_save_body
+    mov rbx, rdx                         // callee-saved state ptr
+    pop X86_ARG3                         // uintptr_t link_jump (may be rdx: after the copy above)
+    pop X86_ARG4                         // uint64_t target_rip
+    mov X86_ARG1, rbx                    // X86ThreadState *state
+    mov X86_ARG2, [rbx + X86_SCRATCH3]   // uintptr_t learn_jump
+    sub rsp, X86_CALL_SPACE
+    cld
+    call X86_SYM(x86_64_shadow_resolve_learn)
     add rsp, X86_CALL_SPACE
     jmp L_x86_restore_and_go
 
