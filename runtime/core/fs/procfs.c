@@ -728,6 +728,10 @@ typedef struct {
     char data[128];
 } ProcFdInfo;
 
+// Every user may read an fdinfo file, as Linux's (proc_fdinfo_instantiate: S_IFREG | 0444). Its stat by
+// path and the stat of its open file are the same.
+#define FDINFO_MODE 0100444u
+
 static int fill_fdinfo(ProcFdInfo *info) {
     KernelProcFs *fs = info->fs;
     if (pid_of(fs) != info->pid) return -LINUX_ENOENT;
@@ -812,7 +816,7 @@ static int64_t fdinfo_pread(void *object, void *buffer, size_t length, int64_t o
 
 static int fdinfo_stat(void *object, KernelStat *out) {
     const ProcFdInfo *info = object;
-    *out = (KernelStat){.ino = process_ino(info->tid, INO_FDINFO + (unsigned)info->fd), .mode = 0100444u,
+    *out = (KernelStat){.ino = process_ino(info->tid, INO_FDINFO + (unsigned)info->fd), .mode = FDINFO_MODE,
                         .nlink = 1, .uid = info->uid, .gid = info->gid, .blksize = 4096};
     return 0;
 }
@@ -1156,7 +1160,7 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
         if (!*relative) return directory_stat(out, process_ino(pid, DIR_FDINFO), 0040500u, 2), 0;
         int fd = descriptor_number(relative);
         if (!live || fd < 0 || !guest_fd_get(proc_fds(fs), fd)) return -LINUX_ENOENT;
-        return directory_stat(out, process_ino(pid, INO_FDINFO + (unsigned)fd), 0100400u, 1), 0;
+        return directory_stat(out, process_ino(pid, INO_FDINFO + (unsigned)fd), FDINFO_MODE, 1), 0;
     }
     char path[KERNEL_PATH_MAX];
     int error = kernel_generated_path(dir, relative, path, sizeof(path));
@@ -1222,7 +1226,7 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
     if (what == DIR_FDINFO && slash) {
         int fd = descriptor_number(slash + 1);
         if (!target.own || fd < 0 || !guest_fd_get(proc_fds(fs), fd)) return -LINUX_ENOENT;
-        return directory_stat(out, process_ino(id, INO_FDINFO + (unsigned)fd), 0100400u, 1), 0;
+        return directory_stat(out, process_ino(id, INO_FDINFO + (unsigned)fd), FDINFO_MODE, 1), 0;
     }
     if (slash) return -LINUX_ENOENT;
     switch (what) {

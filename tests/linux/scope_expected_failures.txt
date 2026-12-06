@@ -11,7 +11,7 @@ sysv-msg-fork
 mqueue
 # G9: another process's attributes and per-process limits and timers: prlimit of another pid is EPERM,
 # setpriority is ENOSYS, setrlimit keeps only RLIMIT_CORE, no pidfd, /proc/PID/fd of
-# another process is EACCES.
+# another process is EACCES. (A fork child's ITIMER_REAL, itimer-fork, passes.)
 prlimit-other
 priority-other
 rlimit-fork
