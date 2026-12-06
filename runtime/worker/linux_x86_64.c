@@ -1198,6 +1198,9 @@ static void configure_egress(void) {
         _exit(EXIT_WORKER_FAILURE);
     }
     unsetenv("ELFRUN_DNS");
+    // The broker read the setting before this process did, and makes every proxied connection
+    // (Instance.dial): the proxy's credentials are the broker's alone.
+    if (worker.instance.instance.dial) kernel_egress_forget_credentials(&worker.egress);
     worker.instance.instance.egress = kernel_egress_of(&worker.egress);
 }
 

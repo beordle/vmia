@@ -42,7 +42,7 @@ int linux_broker_export_socket(Instance *instance, KernelObjectId description, u
 int linux_broker_fetch_socket(Instance *instance, KernelObjectId description, uintptr_t *socket);
 // KERNEL_BROKER_DIAL: the broker connects the description through the instance's proxy (Instance.dial).
 struct KernelNetEndpoint;
-int linux_broker_dial(Instance *instance, KernelObjectId description, uint32_t serial, unsigned family,
+int linux_broker_dial(Instance *instance, KernelObjectId description, uint32_t serial, unsigned command, unsigned family,
                       const struct KernelNetEndpoint *destination);
 void linux_broker_reap_sockets(Instance *instance);
 

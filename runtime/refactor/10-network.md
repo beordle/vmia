@@ -375,6 +375,20 @@ guest call is in progress (the realtime clock's changes for timerfd). It dials:
   `ENOTCONN`; a failure is reported once, as `sk_err` is, by `SO_ERROR` or the next call. A new
   `connect` after a failure is a new dial on a new host socket.
 
+Everything else that speaks to the proxy goes the same way, so that a member never needs the
+proxy's credentials (the Linux worker wipes them once it has read the setting; the Windows
+launcher gives the worker the setting without them, `kernel_egress_strip_credentials`):
+
+- A UDP socket's SOCKS5 association is a dial with `UDP ASSOCIATE`: the connection to the server
+  becomes the description's control socket at the broker, which lives as long as the description,
+  and the relay it names (the server's own address when it names none) goes into the
+  description's state, where every holder sends its datagrams. The holder that needs it waits for
+  it, as before.
+- A DNS query that goes on over TCP through the proxy (`remote:SERVER/tcp`, and the stream answer
+  path) uses a kernel socket, as Linux's in-kernel users have theirs (`sock_create_kern`): an open
+  description that no guest descriptor names, which the broker connects, and which the querying
+  process uses for the exchange and lets go of.
+
 The broker trusts nothing the members share: it writes the result but decides nothing from
 shared memory. A member that cannot reach a broker (hosts without one) runs the same handshake
 itself from its system calls, and such a socket cannot leave its process while it runs.
@@ -383,7 +397,9 @@ State: the Linux broker dials in its poll loop (`host/linux/broker.c`, with
 `host/posix/dialer_host.c`); the Windows broker on a thread of its own, woken over a loopback
 connection (`host/win32/broker.c`, `host/win32/dialer_host.c`), with the launcher's egress setting.
 A broker without a proxy (a Windows `--restore` without `--egress`) answers `-ENOSYS`, and the
-member makes the handshake itself. The macOS supervisor does not dial yet.
+member makes the handshake itself. The macOS supervisor does not dial: it keeps no writable mapping
+of the instance's memory by design, and macOS has no socket sharing between processes yet
+(`EXPORT_SOCKET`, `FETCH_SOCKET`), which its dials would need first.
 
 ## SOCKS5 (RFC 1928, RFC 1929)
 

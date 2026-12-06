@@ -14,12 +14,14 @@ typedef struct {
     char sent[2048];
     size_t sent_size;
     const char *reply;
+    size_t reply_size; // 0: strlen(reply)
     size_t replied;
     int done;
     KernelObjectId description;
     uint32_t serial;
     uintptr_t socket;
     int error;
+    KernelNetEndpoint relay;
 } Host;
 
 static int host_open(void *context, unsigned family, uintptr_t *socket) {
@@ -53,8 +55,9 @@ static int64_t host_send(void *context, uintptr_t socket, const void *bytes, siz
 static int64_t host_recv(void *context, uintptr_t socket, void *bytes, size_t size) {
     Host *host = context;
     (void)socket;
-    if (!host->reply || !host->reply[host->replied]) return -LINUX_EAGAIN;
-    size_t left = strlen(host->reply + host->replied);
+    size_t total = host->reply ? host->reply_size ? host->reply_size : strlen(host->reply) : 0;
+    if (host->replied >= total) return -LINUX_EAGAIN;
+    size_t left = total - host->replied;
     if (size > left) size = left;
     memcpy(bytes, host->reply + host->replied, size);
     host->replied += size;
@@ -66,13 +69,14 @@ static void host_close(void *context, uintptr_t socket) {
     ++((Host *)context)->closed;
 }
 
-static void host_done(void *context, KernelObjectId description, uint32_t serial, uintptr_t socket, int error) {
+static void host_done(void *context, const KernelDialEnd *end) {
     Host *host = context;
     ++host->done;
-    host->description = description;
-    host->serial = serial;
-    host->socket = socket;
-    host->error = error;
+    host->description = end->description;
+    host->serial = end->serial;
+    host->socket = end->socket;
+    host->error = end->error;
+    host->relay = end->relay;
 }
 
 static const KernelDialerHost host_calls = {host_open, host_connect, host_error, host_send,
@@ -97,7 +101,7 @@ int main(void) {
     Host host = {0};
     static KernelDialer dialer;
     kernel_dialer_init(&dialer, &host_calls, &host, &config.proxy);
-    CHECK_EQ(kernel_dialer_start(&dialer, description, 5, 2 /* AF_INET */, &destination), 0);
+    CHECK_EQ(kernel_dialer_start(&dialer, description, 5, KERNEL_SOCKS5_CONNECT, 2 /* AF_INET */, &destination), 0);
     unsigned events = 0;
     CHECK_EQ(waits(&dialer, &events), 1u);
     CHECK_EQ(events, (unsigned)KERNEL_DIAL_WAIT_OUT);
@@ -122,7 +126,7 @@ int main(void) {
     // A refused connection to the proxy: done with its error, the socket closed.
     host = (Host){.refuse = 1};
     kernel_dialer_init(&dialer, &host_calls, &host, &config.proxy);
-    CHECK_EQ(kernel_dialer_start(&dialer, description, 6, 2, &destination), 0);
+    CHECK_EQ(kernel_dialer_start(&dialer, description, 6, KERNEL_SOCKS5_CONNECT, 2, &destination), 0);
     kernel_dialer_step(&dialer, 1);
     CHECK_EQ(host.done, 1);
     CHECK_EQ(host.error, -LINUX_ECONNREFUSED);
@@ -131,7 +135,7 @@ int main(void) {
     // A proxy that refuses the destination: the status's errno.
     host = (Host){.connected = 1, .reply = "HTTP/1.1 403 Forbidden\r\n\r\n"};
     kernel_dialer_init(&dialer, &host_calls, &host, &config.proxy);
-    CHECK_EQ(kernel_dialer_start(&dialer, description, 7, 2, &destination), 0);
+    CHECK_EQ(kernel_dialer_start(&dialer, description, 7, KERNEL_SOCKS5_CONNECT, 2, &destination), 0);
     kernel_dialer_step(&dialer, 1);
     CHECK_EQ(host.error, -LINUX_EACCES);
 
@@ -139,8 +143,8 @@ int main(void) {
     // holds any more has its dial cancelled, without `done`.
     host = (Host){0};
     kernel_dialer_init(&dialer, &host_calls, &host, &config.proxy);
-    CHECK_EQ(kernel_dialer_start(&dialer, description, 8, 2, &destination), 0);
-    CHECK_EQ(kernel_dialer_start(&dialer, description, 9, 2, &destination), 0);
+    CHECK_EQ(kernel_dialer_start(&dialer, description, 8, KERNEL_SOCKS5_CONNECT, 2, &destination), 0);
+    CHECK_EQ(kernel_dialer_start(&dialer, description, 9, KERNEL_SOCKS5_CONNECT, 2, &destination), 0);
     CHECK_EQ(host.closed, 1);
     CHECK_EQ(waits(&dialer, &events), 1u);
     kernel_dialer_cancel(&dialer, description);
@@ -148,8 +152,27 @@ int main(void) {
     CHECK_EQ(waits(&dialer, &events), 0u);
     CHECK_EQ(host.done, 0);
 
+    // A UDP association through a SOCKS5 server: the relay it names, or its own address when it
+    // names none; an HTTP proxy has no way for UDP.
+    KernelEgressConfig socks;
+    CHECK(!kernel_egress_parse("socks5://127.0.0.1:3128", &socks));
+    static const char socks_reply[] = {5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0x12, 0x34};
+    host = (Host){.connected = 1, .reply = socks_reply, .reply_size = sizeof(socks_reply)};
+    kernel_dialer_init(&dialer, &host_calls, &host, &socks.proxy);
+    KernelNetEndpoint any = {.family = KERNEL_NET_INET};
+    CHECK_EQ(kernel_dialer_start(&dialer, description, 11, KERNEL_SOCKS5_UDP_ASSOCIATE, 2, &any), 0);
+    kernel_dialer_step(&dialer, 1);
+    CHECK_EQ(host.done, 1);
+    CHECK_EQ(host.error, 0);
+    CHECK_EQ(host.relay.family, KERNEL_NET_INET);
+    CHECK_EQ(host.relay.port, 0x1234);
+    CHECK(!memcmp(host.relay.address, "\x7f\0\0\1", 4));
+    CHECK_EQ(host.closed, 0);
+    kernel_dialer_init(&dialer, &host_calls, &host, &config.proxy);
+    CHECK_EQ(kernel_dialer_start(&dialer, description, 12, KERNEL_SOCKS5_UDP_ASSOCIATE, 2, &any), -LINUX_ENETUNREACH);
+
     // A broker without a proxy does not dial: the member makes the handshake itself.
     kernel_dialer_init(&dialer, &host_calls, &host, NULL);
-    CHECK_EQ(kernel_dialer_start(&dialer, description, 10, 2, &destination), -LINUX_ENOSYS);
+    CHECK_EQ(kernel_dialer_start(&dialer, description, 10, KERNEL_SOCKS5_CONNECT, 2, &destination), -LINUX_ENOSYS);
     return check_result();
 }

@@ -347,3 +347,20 @@ const char *kernel_egress_parse(const char *spec, KernelEgressConfig *config) {
     config->action = KERNEL_EGRESS_PROXY;
     return NULL;
 }
+
+void kernel_egress_forget_credentials(KernelEgressConfig *config) {
+    volatile char *bytes[] = {config->proxy.username, config->proxy.password};
+    for (size_t i = 0; i < 2; ++i)
+        for (size_t j = 0; j < sizeof(config->proxy.username); ++j) bytes[i][j] = 0;
+}
+
+void kernel_egress_strip_credentials(char *spec) {
+    char *authority = spec ? strstr(spec, "://") : NULL;
+    if (!authority) return;
+    authority += 3;
+    char *at = strrchr(authority, '@');
+    if (!at) return;
+    size_t removed = (size_t)(at + 1 - authority), rest = strlen(at + 1);
+    memmove(authority, at + 1, rest + 1);
+    for (volatile char *tail = authority + rest + 1; removed; --removed) *tail++ = 0;
+}
