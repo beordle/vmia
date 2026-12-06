@@ -303,8 +303,25 @@ static int epoll_has_waiter(Instance *instance, const KernelEventRecord *epoll) 
 // watch wakes its epoll, which then looks at what is ready. EPOLLEXCLUSIVE watches go by the
 // source's ready masks (`ready`, indexed by read and write access; NULL treats them as ordinary):
 // idle epolls may receive an event along the way, and a matching sleeper ends a selective wake.
+static void source_notify_depth(Instance *instance, KernelEpollSourceList *source, uint32_t direction,
+                                const uint32_t ready[2], int broadcast, unsigned depth);
+
+// Wakes the waiters of `epoll`, and the epolls that watch it in turn: what makes it readable may
+// make them so. As deep as Linux nests epolls (EP_MAX_NESTS), under the events lock.
+static void wake_epoll(Instance *instance, KernelEventRecord *epoll, unsigned depth) {
+    enum { MAX_NESTS = 4 };
+    kernel_wake_notify(instance->wake, &epoll->wake, GUEST_EVENT_IN);
+    if (depth < MAX_NESTS && atomic_load_explicit(&epoll->watchers.head, memory_order_relaxed))
+        source_notify_depth(instance, &epoll->watchers, GUEST_EVENT_IN, NULL, 0, depth + 1);
+}
+
 static void source_notify(Instance *instance, KernelEpollSourceList *source, uint32_t direction,
                           const uint32_t ready[2], int broadcast) {
+    source_notify_depth(instance, source, direction, ready, broadcast, 0);
+}
+
+static void source_notify_depth(Instance *instance, KernelEpollSourceList *source, uint32_t direction,
+                                const uint32_t ready[2], int broadcast, unsigned depth) {
     KernelSharedEvents *events = instance->events;
     int selective = !broadcast && (events->waits_used < KERNEL_INSTANCE_EPOLL_WAITERS || events->waits_free);
     int delivered = 0;
@@ -316,7 +333,7 @@ static void source_notify(Instance *instance, KernelEpollSourceList *source, uin
         uint32_t interest = watch->event.flags | GUEST_EVENT_HUP | GUEST_EVENT_ERR;
         if (!watch->exclusive || !ready) {
             if ((direction & interest) && watch->armed && kernel_object_same(epoll->id, watch->epoll))
-                kernel_wake_notify(instance->wake, &epoll->wake, GUEST_EVENT_IN);
+                wake_epoll(instance, epoll, depth);
             continue;
         }
         uint32_t mask = (watch->exclusive_access != KOPEN_WRONLY ? ready[0] : 0) |
@@ -327,7 +344,7 @@ static void source_notify(Instance *instance, KernelEpollSourceList *source, uin
         if (!kernel_object_same(epoll->id, watch->epoll)) continue;
         watch->exclusive_queued = 1;
         delivered = selective && epoll_has_waiter(instance, epoll);
-        kernel_wake_notify(instance->wake, &epoll->wake, GUEST_EVENT_IN);
+        wake_epoll(instance, epoll, depth);
     }
 }
 
@@ -1207,9 +1224,9 @@ static int validate_epoll_event(int op, GuestFdResource target, GuestFdEvent *ev
 }
 
 // Puts watch `index` of `epoll` on its source's list (shared_events.h, KernelEpollSourceList), so
-// that the source's changes wake the epoll. A watch of a nested epoll is on none: an epoll's
-// readiness also follows its process-local watches, which no list sees, so a wait that has such a
-// watch still wakes on any change in the instance (EPOLL_WAIT_BROADCAST).
+// that the source's changes wake the epoll. A nested epoll's list hears what wakes it (wake_epoll);
+// its process-local watches, which no list sees, the enclosing wait looks at again after a short
+// sleep (shared_epoll_readable), as it did before.
 static void link_shared_source(KernelEvent *epoll, uint32_t index) {
     KernelSharedEvents *events = epoll->instance->events;
     KernelSharedEpollWatch *watch = &events->watches[index - 1];
@@ -1243,7 +1260,6 @@ static void link_shared_source(KernelEvent *epoll, uint32_t index) {
         break;
     default: {
         KernelEventRecord *record = &events->records[watch->target.index];
-        if (record->kind == KERNEL_EVENT_EPOLL) return;
         watch->source = watch->target;
         list = &record->watchers;
         if (record->kind == KERNEL_EVENT_COUNTER) {
@@ -1312,9 +1328,10 @@ static int shared_epoll_ctl(KernelEvent *ep, int op, int fd, GuestFdResource res
             }
         }
     }
+    // Its waiters look again, and the epolls that watch it: the new watch may make it readable.
+    if (!result) wake_epoll(ep->instance, ep->record, 0);
     event_unlock(ep);
     if (!result) {
-        kernel_wake_notify(ep->instance->wake, &ep->record->wake, GUEST_EVENT_IN);
         kernel_wake_notify(ep->instance->wake, &events->changed, GUEST_EVENT_IN);
         if (kind == KERNEL_EPOLL_HOST)
             kernel_wake_notify(ep->instance->wake, &events->host_requests, GUEST_EVENT_IN);
