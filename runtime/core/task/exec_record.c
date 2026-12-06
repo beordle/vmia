@@ -2,6 +2,7 @@
 #include "core/task/seccomp.h"
 #include "core/errno_map.h"
 #include "core/event/epoll.h"
+#include "core/task/shared_file.h"
 #include "core/fs/tmpfs.h"
 #include "core/host.h"
 #include "core/instance/instance.h"
@@ -41,6 +42,7 @@ enum {
     FILE_SIGNALFD,    // u64 mask and u8 nonblock, reading the child's own signals
     FILE_FIFO,        // a shared FIFO endpoint: u32 index, u32 generation
     FILE_SOCKET,      // a native socket: u32 packet index, then the guest socket state
+    FILE_STATUS,      // a shared file (core/fd/shared_status.h): u32 maker, u32 mount, u32 index, u32 generation
 };
 
 static int emit(void *context, const void *data, size_t size) {
@@ -111,7 +113,18 @@ static int put_file(KernelHandoff *handoff, const KernelFiles *files, const Gues
     if (share_description) {
         int socket = put_socket(handoff, resource);
         if (socket) return socket;
-        if (kernel_signalfd_is_resource(*resource)) {
+        KernelSharedFile shared;
+        int status = kernel_shared_file_of(files, resource, 1, &shared);
+        if (status < 0) return status;
+        if (status) {
+            snapshot_put_u32(out, FILE_STATUS);
+            snapshot_put_u32(out, shared.maker);
+            snapshot_put_u32(out, shared.mount);
+            snapshot_put_u32(out, shared.id.index);
+            snapshot_put_u32(out, shared.id.generation);
+            return 1;
+        }
+        if (kernel_signalfd_is_resource(*resource)) { // a process outside an instance
             snapshot_put_u32(out, FILE_SIGNALFD);
             return kernel_signalfd_handoff_put(resource, out);
         }
@@ -268,6 +281,14 @@ static int get_file(SnapshotReader *in, KernelFiles *files, KernelProcess *proce
     }
     case FILE_SIGNALFD:
         return process ? kernel_signalfd_handoff_get(process, in, out) : -LINUX_EINVAL;
+    case FILE_STATUS: {
+        KernelSharedFile shared;
+        shared.maker = snapshot_get_u32(in);
+        shared.mount = snapshot_get_u32(in);
+        shared.id.index = snapshot_get_u32(in);
+        shared.id.generation = snapshot_get_u32(in);
+        return in->error ? in->error : kernel_shared_file_adopt(files, process, &shared, out);
+    }
     case FILE_EVENT: {
         KernelObjectId id;
         id.index = snapshot_get_u32(in);

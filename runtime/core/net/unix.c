@@ -347,7 +347,8 @@ static void free_chunk(Op *op, uint32_t chunk) {
 
 static int description_right(const KernelUnixRight *right) {
     return right->kind == KERNEL_UNIX_RIGHT_SOCKET || right->kind == KERNEL_UNIX_RIGHT_TMPFS ||
-           right->kind == KERNEL_UNIX_RIGHT_EVENT || right->kind == KERNEL_UNIX_RIGHT_FIFO;
+           right->kind == KERNEL_UNIX_RIGHT_EVENT || right->kind == KERNEL_UNIX_RIGHT_FIFO ||
+           right->kind == KERNEL_UNIX_RIGHT_STATUS;
 }
 
 static void drop_description_right(Op *op, const KernelUnixRight *right) {
