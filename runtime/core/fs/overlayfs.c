@@ -1443,6 +1443,24 @@ static int overlay_link(void *instance, KernelFsNode from, const char *from_path
     return error;
 }
 
+// An open file gets a name: only a file of the upper layer can (one O_TMPFILE made there, or one
+// opened after its copy-up), and the upper layer decides (KernelFsOps.link_file).
+static int overlay_link_file(void *instance, const GuestFdResource *file, KernelFsNode to, const char *to_path) {
+    KernelOverlayFs *fs = instance;
+    const KernelFsLayer *layer = upper(fs);
+    if (!layer->ops->link_file) return -LINUX_EXDEV;
+    Where at;
+    Found existing;
+    int covered;
+    int error = resolve(fs, to, to_path, ENTRY, &at, &existing);
+    if (error) return error;
+    if (existing.layer >= 0) error = -LINUX_EEXIST;
+    else if (!(error = prepare_new(fs, &at, &covered)))
+        error = layer->ops->link_file(layer->fs, file, at.dir.layers[0], at.name);
+    done(fs, &at, &existing);
+    return error;
+}
+
 // What chmod, chown and utimens share: the file is copied up, and the call made on the copy.
 typedef struct {
     int kind; // 0 chmod, 1 chown, 2 utimens
@@ -1597,6 +1615,7 @@ const KernelFsOps kernel_overlayfs_ops = {
     .unlink = overlay_unlink,
     .rename = overlay_rename,
     .link = overlay_link,
+    .link_file = overlay_link_file,
     .symlink = overlay_symlink,
     .chmod = overlay_chmod,
     .chown = overlay_chown,

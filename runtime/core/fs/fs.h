@@ -82,6 +82,12 @@ typedef struct KernelFsOps {
     int (*link)(void *fs, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path,
                 int follow);
     int (*symlink)(void *fs, const char *target, KernelFsNode dir, const char *path);
+    // linkat of an open file, which core/ was given rather than a path (a magic link such as
+    // /proc/self/fd/N followed with AT_SYMLINK_FOLLOW, or AT_EMPTY_PATH): the file gets the name
+    // `path` in `dir`. -LINUX_EXDEV for a file this file system did not open; -LINUX_ENOENT for
+    // one that has no name left, unless open(O_TMPFILE) without O_EXCL made it (Linux's
+    // I_LINKABLE, which the link ends). NULL: EPERM.
+    int (*link_file)(void *fs, const GuestFdResource *file, KernelFsNode dir, const char *path);
     int (*chmod)(void *fs, KernelFsNode dir, const char *path, uint32_t mode, int nofollow);
     // The owner, group and mode bits (07777) of the file: what chown leaves it with, and a new
     // file's owner (refactor/15-credentials.md, section 4). core/ has checked that the caller may.
