@@ -3,6 +3,7 @@
 #include "core/task/sys_process.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_task.h"
+#include "core/task/signalfd.h"
 #include "core/task/vfork.h"
 #include "core/event/waiter.h"
 #include "abi/guest_abi.h"
@@ -457,6 +458,42 @@ int kernel_signal_post(KernelProcess *process, KernelTask *task, HostSignalTarge
         if (task && task->process == process && (!to_thread || !blocked)) interrupt(process, task);
     }
     return 0;
+}
+
+// Whether `task` fits a child's signal: with a handler, it does not block it; with the default
+// action (which drops SIGCHLD unless blocked), it blocks it.
+static int takes_child_signal(const KernelTask *task, int signal, int by_default) {
+    return !task->exiting && ((task->signal_mask & signal_bit(signal)) != 0) == by_default;
+}
+
+void kernel_signal_post_child(KernelProcess *process, KernelTask *fallback, const LinuxSignalfdSiginfo *info) {
+    int signal = (int)info->ssi_signo;
+    if (signal < 1 || signal > 64) return;
+    uint64_t handler = kernel_signal_action(process, signal)->handler;
+    if (handler == KERNEL_SIG_IGN) return;
+    int by_default = handler == KERNEL_SIG_DFL;
+    // As complete_signal: the thread it is for (a wait's, which then sees it pending before it
+    // returns the child), when that one fits; then the first that does; then any.
+    KernelTask *receiver = fallback && takes_child_signal(fallback, signal, by_default) ? fallback : NULL;
+    for (KernelTask *task = process->tasks; task && !receiver; task = task->next_task)
+        if (takes_child_signal(task, signal, by_default)) receiver = task;
+    if (!receiver) receiver = fallback;
+    for (KernelTask *task = process->tasks; task && !receiver; task = task->next_task)
+        if (!task->exiting) receiver = task;
+    kernel_signal_post(process, receiver, HOST_SIGNAL_PROCESS, info);
+    kernel_signalfd_wake(process);
+}
+
+int kernel_signal_receive_children(KernelProcessTable *table, KernelProcess *process, KernelTask *fallback) {
+    LinuxSignalfdSiginfo info;
+    int32_t thread = 0;
+    if (!table || !kernel_ptable_take_child_signal(table, process->pid, &info, &thread)) return 0;
+    // For the child's parent thread while it is one of the process's.
+    KernelTask *receiver = fallback;
+    for (KernelTask *task = process->tasks; task; task = task->next_task)
+        if (task->tid == thread && !task->exiting) receiver = task;
+    kernel_signal_post_child(process, receiver, &info);
+    return 1;
 }
 
 void kernel_signal_broken_pipe(KernelTask *task) {

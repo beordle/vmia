@@ -24,6 +24,8 @@ int64_t darwin_x86_send_signal(struct KernelTask *sender, HostSignalTarget kind,
 void darwin_x86_interrupt_thread(struct KernelTask *thread);
 
 // The worker owns task state and the lock that guards guest mappings.
+void darwin_x86_debug_stop(KernelTask *task);
+int darwin_x86_ptrace_initial_signal(int signal);
 void darwin_x86_deliver_signal(X86ThreadState *state, const X86ShadowSignal *signal);
 void darwin_x86_lock_memory(void);
 void darwin_x86_unlock_memory(void);

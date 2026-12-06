@@ -17,6 +17,7 @@
 // Callers serialize all but kernel_signal_post with the process's SIGNAL locks. Members sharing
 // dispositions use the same locks.
 
+#include "core/instance/process_table.h"
 #include "core/task/task.h"
 
 typedef struct GuestContext GuestContext;
@@ -80,6 +81,26 @@ void kernel_signal_route_all(KernelProcess *process);
 // deliver it, which ends the child alone. 0, or -EAGAIN when a queued signal finds no room.
 // Async-signal-safe: the host's signal handlers call it.
 int kernel_signal_post(KernelProcess *process, KernelTask *task, HostSignalTarget to, const LinuxSignalfdSiginfo *info);
+// A child's signal (its SIGCHLD, or the exit signal a clone asked for) for `process`, from the
+// process table: posted to the process as Linux's complete_signal picks a thread. With a handler,
+// one that does not block it; with the default action (which ignores SIGCHLD), one that blocks
+// it, which keeps it pending for sigwait or a signalfd. `fallback`, the thread it is for (the one
+// that waits for the child, say) when known, comes first if it fits, and takes it when no thread
+// of process->tasks does (a host that keeps no thread list there). An ignored one is dropped. A
+// signalfd reading it wakes. Not async-signal-safe: under the process's SIGNAL locks, which keep
+// the thread list.
+void kernel_signal_post_child(KernelProcess *process, KernelTask *fallback, const LinuxSignalfdSiginfo *info);
+// Takes `process`'s child signal out of the table's mailbox (kernel_ptable_take_child_signal) and
+// posts it (kernel_signal_post_child) for the child's parent thread, or `fallback` when that is not
+// one of process->tasks. The one way a published SIGCHLD reaches the guest, whoever
+// takes it: the host's watch for the mailbox, or a wait that found the child (KernelProcessTableHost
+// .receive). The mailbox holds at most one, as Linux keeps one standard signal pending, and taking
+// empties it, so a change of a child is posted once however many of them look. 1 when one was
+// taken. Under the process's SIGNAL locks (or the host's own, KERNEL_LOCKS_HOST), which every
+// taker holds from the take to the post: a wait that finds the mailbox empty because another
+// taker has it does not return before the signal is pending, as Linux makes it pending before
+// the child can be waited for.
+int kernel_signal_receive_children(KernelProcessTable *table, KernelProcess *process, KernelTask *fallback);
 // Posts SIGPIPE for a guest write whose provider observed a broken pipe.
 void kernel_signal_broken_pipe(KernelTask *task);
 // The process is shown `model` (abi/cpu_model.h): its signal frames are laid out as on that CPU

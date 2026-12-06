@@ -68,6 +68,8 @@ typedef struct KernelProcess {
     // of another thread, or a snapshot's freeze, waits for them to be back (they share memory).
     // Under the locks of the SIGNAL class.
     unsigned vfork_children;
+    // Dumpability for workers without a shared process-table record.
+    int nondumpable;
     // A vfork child's process runs in its parent's memory, under its parent's locks: these, which
     // kernel_lock_acquire takes in place of `locks`. NULL otherwise.
     struct KernelLocks *shared_locks;
@@ -132,6 +134,8 @@ typedef struct KernelTask {
     // kernel_task_interrupt wakes; a spin lock keeps it alive meanwhile.
     struct KernelThreadBlocker *sleeping;
     _Atomic uint32_t sleeping_lock;
+    // The task must reach a debugger safe point. The worker clears it there.
+    _Atomic unsigned debug_stop_requested;
     // The next thread of the process (KernelProcess.tasks).
     struct KernelTask *next_task;
     // Another thread's execve ends this one (kernel_exec_end_threads): the dispatcher, or the

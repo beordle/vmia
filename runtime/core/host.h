@@ -28,6 +28,8 @@ typedef struct HostThread {
     // (kernel_signal_deliver). Returns at once. Async-signal-safe. Optional: without it, a thread
     // takes its signals when its current system call ends.
     void (*interrupt)(struct KernelTask *task);
+    // Optional: park for a debugger while retaining an in-progress guest wait.
+    void (*debug_stop)(struct KernelTask *task);
     // Optional. Makes the host system call `number` (the host's own numbering) with `args` for
     // `task`, the calling thread, so that an interrupt (above) ends it with EINTR wherever it
     // comes: while it sleeps, or before it has begun to. Returns what the call returns, a
@@ -79,6 +81,8 @@ typedef struct HostProc {
     // workers as a signal the receiver catches (HostProc.send_signal), and SIGCONT is caught
     // whatever the guest's disposition (HostProc.route_signal is told to catch it).
     void (*job_stopped)(int signal);
+    // Optional for hosts that keep process state without the instance process table.
+    int (*dumpable)(struct KernelTask *task, int set);
     // Optional. Starts a clean worker of the instance, one that has run no guest code, as guest
     // process `pid`, which the vfork child `task` runs is: it runs the program of exec record
     // `record` (core/task/exec_record.h), with the record's handles. Called with the locks of

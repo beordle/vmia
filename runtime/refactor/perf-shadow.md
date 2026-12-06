@@ -784,6 +784,27 @@ x86 专有的只有块记录、单元格与查找表的格式和发射器。
 
 **未做**：aarch64 的同样改造（它按页翻译，`translate_page_locked` 仍在锁内），留到 x86 做完以后连同公共组件一起移植。
 
+### 第 2 项：按先进先出回收 bank（采纳）
+
+**设计**：bank 满了以后，之前一次退役全部 bank，所有线程的代码都要重译。现在只退役最旧的一个（按 bank 的 `serial`：打开或上次重用最早的，`oldest_bank`），沿用原来的退役、两轮纪元等待、kick、重用：它的块被遗忘，指向它的链接撤销，查找表里指向它的表项和其他 bank 里指向它的单元格清空（表项和单元格都在第一轮等待之后再清一次），然后重用。最近翻译的代码，也就是线程最可能正在跑的代码，留着。
+
+每个 bank 记下自己上次退役的纪元（`code_alive`）：线程在退役之前跑过的代码只有在被退役的那个 bank 里才算没了，别的 bank 里的直接分支照常链接、故障照常对到 guest 指令。`reset_all_locked` 的纪元另记。
+
+**冒烟与计数**（第 1 项的 worker → 第 2 项的 worker）：
+
+| | 第 1 项 | 第 2 项 |
+| --- | --- | --- |
+| `jsc_mt.js`（默认 bank）预热 / 稳态 (ms) | 273 / 138 | 261 / 114 |
+| `mt.recycle`（4 × 1 MiB）回收次数 / 翻译的块 | 37 / 327159 | 72 / 163825 |
+| `mt.recycle` 热线程每次调用 (ns) / 发射线程每个函数 (ns) | 33.2 / 3179 | 20.0 / 6323 |
+| `jsc_mt.js`（4 × 4 MiB）回收次数 / 翻译的块 | 8–9 / 443–457 K | 26–27 / 369–388 K |
+| `jsc_mt.js`（4 × 4 MiB）等同一块的翻译 | 40 K | 73–74 K |
+| `Mt.java`（4 × 4 MiB）回收次数 / 翻译的块 | – | 38 / 474709（10/10 通过） |
+
+每次回收只腾出四分之一，回收次数约为原来的 2–3 倍，重译的块少 15–50%，热线程不再因为整体清空而停顿（`mt.recycle` 热线程快 40%）。代价落在不停生成新代码的线程上：每次回收都要两轮纪元等待（每轮至少睡 1 ms），它等得更频繁（`mt.recycle-emit` 慢一倍）。默认 bank 很大，真实负载里几乎不回收，`jsc_mt.js` 没有变化。
+
+**ISA 无关**：`oldest_bank`（只依赖 serial 和 retired 两个数组）、每 bank 的退役纪元与 `code_alive` 的判定，与第 1 项的纪元推进一起可以搬到公共层。aarch64 的回收是另一套（按页单元的子页版本化），留作后续。
+
 ## 第 15 步的 aarch64 移植
 
 把上面第 1 项（锁外翻译）搬到 aarch64 引擎。ISA 无关的两部分抽成 `engine/shadow` 的公共组件（与 `watch.c` 同列，`sources.txt` 的 `[shadow-common]` 节），aarch64 先用上；x86 暂未切换（见文末清单），所以目前没有第二份实现，只有 x86 里尚未迁移的原版。
@@ -840,6 +861,7 @@ x86 专有的只有块记录、单元格与查找表的格式和发射器。
 4. `X86CodeSpace` 改为 `ShadowCodeSpace` 的别名（字段一致）。
 5. `bank_used`、`bank_cells`、`bank_serial`、`serial`、`spare` 换成 `ShadowCodeSpaces`，配置 `{commit = bank_commit 的包装, X86_SPACE_CODE, X86_SPACE_CELLS, X86_BANK_CELL_GAP, bank_code_limit, align 16}`；`adopt_bank` → `shadow_code_bank_add`，`drop_retired` → `_retire`，`reuse_retired` → `_empty(i, X86_BANK_HEADER_BYTES)`，`bank_fits` → `shadow_code_bank_fits`。
 6. `space_good`、`space_has_room`、`spare_of`、`spare_space`、`give_back`、`take_space` 由组件取代（最小值 `X86_MIN_CODE_BYTES`、`X86_SPACE_MIN_CELLS`）；读 `bank_cells` 的地方（`block_request` 的 cell_top、`empty_retired_cells`）改读 `engine.spaces.banks[i].cells`。
-7. 仍归 x86 自己：`nearest_bank`、`bank_for`、`bank_filled`，块记录、单元格、查找表格式和发射器。
+7. 第 2 项的 `oldest_bank` 改读 `engine.spaces.banks[i].serial`：组件的 serial 与 x86 现在的 `bank_serial` 一样在添加、退役、清空（重用）时取新值，只比较未退役 bank 时次序不变。
+8. 仍归 x86 自己：`nearest_bank`、`bank_for`、`bank_filled`，块记录、单元格、查找表格式和发射器。
 
 无锁查找协议和回收纪元目前仍各自留在两个引擎里（两者的纪元与 pin 方式不同），等分代回收的工作落地后再一起抽出。

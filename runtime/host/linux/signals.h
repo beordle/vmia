@@ -48,7 +48,5 @@ _Noreturn void linux_signals_die(int signal);
 void linux_signals_forked(void);
 // Binds the instance's child notifications to this worker's signal watch.
 int linux_signals_watch_children(KernelProcess *process);
-// Imports an already pending child notification while the worker's signal locks are held.
-void linux_signals_receive_child(KernelProcess *process, KernelTask *fallback);
 
 #endif
