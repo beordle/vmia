@@ -9,12 +9,23 @@
 //                        libraries in its order, so that one's address holds the other's code in
 //                        the other process (strict: it must, as in the worker's layout), and calls
 //                        through a function pointer from shared code
-//   share patch          runs `share sibling` and `share patcher` at once: the patcher makes the
+//   share patch [strict] runs `share sibling` and `share patcher` at once: the patcher makes the
 //                        library's code writable and patches it while a thread of it runs it (it
 //                        leaves sharing, and runs the new code); the sibling runs the library all
-//                        along and sees its own code only
+//                        along and sees its own code only. With `strict` (the worker's layout), the
+//                        patcher has the library where the sibling has it, so that it shares the
+//                        sibling's translations (run.sh checks that it adopted blocks, and left
+//                        sharing)
 //   share reload         the same with a patcher that unloads the library while a thread waits and
 //                        loads the other one where it was
+//   share fixed          the same with a patcher that maps a page of its own over the page of the
+//                        library's code that share_value is on (MAP_FIXED, a part of the library's
+//                        code), with share_value changed there
+//   share rejoin         patches the library as the patcher does (leaving sharing), then runs itself
+//                        anew (execve), where it shares again and patches again (run.sh checks that
+//                        it left sharing twice)
+//   share forkspace      forks right after it translated code, and both processes then translate
+//                        code of their own at once, each into its own part of the shared banks
 //   share fault          runs `share fault-warm`, which calls a function of the program through
 //                        another, then `share fault-run`, which calls it from there again with a null
 //                        pointer: the second process reaches the faulting block by the link the first
@@ -42,7 +53,8 @@
 
 #ifdef LIBRARY_VALUE
 // The library: share_value() is LIBRARY_VALUE through a few calls inside the library, so that its
-// translations link to each other.
+// translations link to each other. Its code spans several pages (share fixed replaces one).
+__attribute__((used)) static void share_padding(void) { __asm__ volatile(".fill 8192, 1, 0x90"); }
 __attribute__((noinline)) int share_step(int x) { return x * 3 + LIBRARY_VALUE; }
 __attribute__((noinline)) int share_value(int x) { return share_step(x) - x * 3; }
 #else
@@ -204,10 +216,23 @@ static int wait_seen(int value) {
     return -1;
 }
 
-static int patcher(const char *how) {
+// Waits until the thread is in none of the library's code (current is NULL): its calls stopped.
+static void quiesce(void) {
+    current = NULL;
+    for (long was = -1; was != calls;) {
+        was = calls;
+        usleep(20000);
+    }
+}
+
+// Loads libshare_a.so, runs it on a thread and changes it meanwhile `how` (patch, reload, fixed); the
+// thread must then run the code as changed. share_value's address in *where.
+static int change_library(const char *how, void **where) {
     void *library = load("libshare_a.so");
     if (!library) return fail(dlerror());
     current = dlsym(library, "share_value");
+    *where = (void *)(uintptr_t)current;
+    stop = 0;
     pthread_t thread;
     if (pthread_create(&thread, NULL, caller, NULL)) return fail("pthread_create");
     wait_calls(100000);
@@ -221,10 +246,26 @@ static int patcher(const char *how) {
         memcpy((void *)start, code, sizeof(code));
         if (mprotect((void *)page, size, PROT_READ | PROT_EXEC)) return fail("mprotect");
         if (wait_seen(7)) return fail("the thread never ran the patched code");
+    } else if (!strcmp(how, "fixed")) {
+        // A page of its own over the library's page that share_value is on, with mov eax, 9; ret
+        // there, once the thread is out of the library.
+        static const unsigned char code[] = {0xb8, 9, 0, 0, 0, 0xc3};
+        int (*value)(int) = current;
+        uintptr_t start = (uintptr_t)value, page = start & ~(uintptr_t)4095;
+        if (start + sizeof(code) > page + 4096) return fail("share_value at the end of a page");
+        static unsigned char copy[4096];
+        memcpy(copy, (const void *)page, sizeof(copy));
+        memcpy(copy + (start - page), code, sizeof(code));
+        quiesce();
+        void *mapped = mmap((void *)page, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (mapped != (void *)page) return fail("mmap");
+        memcpy(mapped, copy, sizeof(copy));
+        if (mprotect(mapped, 4096, PROT_READ | PROT_EXEC)) return fail("mprotect");
+        current = value;
+        if (wait_seen(9)) return fail("the thread never ran the new page");
     } else {
         // The other library where this one was, with the thread waiting meanwhile.
-        current = NULL;
-        usleep(20000);
+        quiesce();
         void *was = (void *)(uintptr_t)dlsym(library, "share_value");
         if (dlclose(library)) return fail("dlclose");
         void *other = load("libshare_b.so");
@@ -237,7 +278,35 @@ static int patcher(const char *how) {
     wait_calls(100000);
     stop = 1;
     pthread_join(thread, NULL);
+    return 0;
+}
+
+// `how@ADDRESS`: changes the library as change_library does, which must be at ADDRESS, the
+// sibling's, unless that is 0.
+static int patcher(const char *argument) {
+    char how[16];
+    void *sibling_has, *where;
+    if (sscanf(argument, "%15[a-z]@%p", how, &sibling_has) != 2) return fail("the patcher's argument");
+    int error = change_library(how, &where);
+    if (error) return error;
+    if (sibling_has && where != sibling_has) {
+        printf("FAILED: the library is at %p, the sibling's at %p\n", where, sibling_has);
+        return 1;
+    }
     printf("patched %s\n", how);
+    return 0;
+}
+
+// `first`: patches the library, and runs itself again, `second`, which does the same.
+static int rejoin(const char *stage) {
+    void *where;
+    int error = change_library("patch", &where);
+    if (error) return error;
+    if (strcmp(stage, "second")) {
+        execl(self, self, "rejoin", "second", (char *)NULL);
+        return fail("execl");
+    }
+    printf("PASSED\n");
     return 0;
 }
 
@@ -245,7 +314,10 @@ static int sibling(void) {
     void *library = load("libshare_a.so");
     if (!library) return fail(dlerror());
     int (*value)(int) = dlsym(library, "share_value");
-    printf("ready\n");
+    // Its translations, in the index before the patcher starts.
+    for (int i = 0; i < 10000; ++i)
+        if (value(i) != 1) return fail("the sibling's value");
+    printf("ready %p\n", (void *)(uintptr_t)value);
     fflush(stdout);
     // Until the parent closes stdin: the library's own code, all along.
     long rounds = 0;
@@ -266,19 +338,66 @@ static int sibling(void) {
     return 0;
 }
 
-static int patch(const char *how) {
+static int patch(const char *how, int strict) {
     FILE *out_sibling, *out_patcher;
     int in;
-    char line_sibling[256], line_patcher[256], ready[64];
+    char line_sibling[256], line_patcher[256], ready[64], argument[64];
+    void *address;
     pid_t sib = start("sibling", NULL, &out_sibling, &in);
-    if (sib < 0 || !fgets(ready, sizeof(ready), out_sibling) || strcmp(ready, "ready\n")) return fail("the sibling");
-    pid_t pat = start("patcher", how, &out_patcher, NULL);
+    if (sib < 0 || !fgets(ready, sizeof(ready), out_sibling) || sscanf(ready, "ready %p", &address) != 1)
+        return fail("the sibling");
+    snprintf(argument, sizeof(argument), "%s@%p", how, strict ? address : NULL);
+    pid_t pat = start("patcher", argument, &out_patcher, NULL);
     if (pat < 0) return fail("the patcher");
     int failed = finish(pat, out_patcher, line_patcher, sizeof(line_patcher));
     close(in);
     failed |= finish(sib, out_sibling, line_sibling, sizeof(line_sibling));
     if (failed || strncmp(line_patcher, "patched", 7) || strncmp(line_sibling, "sibling", 7)) {
         printf("FAILED: %s%s", line_patcher, line_sibling);
+        return 1;
+    }
+    printf("PASSED\n");
+    return 0;
+}
+
+// ---- forkspace ----
+
+// Functions no process ran before: each a block or two of code to translate, and what it returns
+// computed again where it is called, by other code.
+#define FORMULA_F(n, x) ((x) * ((n) + 3) + (n) * 7 - ((x) >> ((n) % 5)))
+#define FORMULA_G(n, x) ((x) * ((n) + 5) - (n) * 11 + ((x) >> ((n) % 3 + 1)))
+#define DEFINE(n)                                                                                    \
+    __attribute__((noinline)) static long f##n(long x) { return FORMULA_F(n, x); }                 \
+    __attribute__((noinline)) static long g##n(long x) { return FORMULA_G(n, x); }
+#define EIGHT(X, a) X(a##0) X(a##1) X(a##2) X(a##3) X(a##4) X(a##5) X(a##6) X(a##7)
+#define SIXTY_FOUR(X) EIGHT(X, 1) EIGHT(X, 2) EIGHT(X, 3) EIGHT(X, 4) EIGHT(X, 5) EIGHT(X, 6) EIGHT(X, 7) EIGHT(X, 8)
+SIXTY_FOUR(DEFINE)
+#define CHECK_F(n) failed |= f##n(x) != FORMULA_F(n, x);
+#define CHECK_G(n) failed |= g##n(x) != FORMULA_G(n, x);
+
+__attribute__((noinline)) static int check_f(long x) {
+    int failed = 0;
+    SIXTY_FOUR(CHECK_F)
+    return failed;
+}
+
+__attribute__((noinline)) static int check_g(long x) {
+    int failed = 0;
+    SIXTY_FOUR(CHECK_G)
+    return failed;
+}
+
+static int forkspace(void) {
+    if (work()) return 1; // the thread translated code (and has a code space of the shared banks)
+    pid_t child = fork();
+    if (child < 0) return fail("fork");
+    int failed = 0;
+    // Each its own functions first, at once, then the other's.
+    for (long x = 1; x < 2000; x += 7) failed |= child ? check_g(x) || check_f(x) : check_f(x) || check_g(x);
+    if (!child) _exit(failed);
+    int status;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) || failed) {
+        printf("FAILED: a process ran code it did not translate\n");
         return 1;
     }
     printf("PASSED\n");
@@ -362,13 +481,15 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "work")) return work();
     if (!strcmp(mode, "hazard")) return hazard(!strcmp(argument, "strict"));
     if (!strcmp(mode, "order")) return order(argument);
-    if (!strcmp(mode, "patch") || !strcmp(mode, "reload")) return patch(mode);
+    if (!strcmp(mode, "patch") || !strcmp(mode, "reload") || !strcmp(mode, "fixed")) return patch(mode, !strcmp(argument, "strict"));
+    if (!strcmp(mode, "rejoin")) return rejoin(argument);
+    if (!strcmp(mode, "forkspace")) return forkspace();
     if (!strcmp(mode, "patcher")) return patcher(argument);
     if (!strcmp(mode, "sibling")) return sibling();
     if (!strcmp(mode, "fault")) return fault();
     if (!strcmp(mode, "fault-warm")) return fault_warm();
     if (!strcmp(mode, "fault-run")) return fault_run();
-    fprintf(stderr, "usage: share adopt|hazard|patch|reload|fault\n");
+    fprintf(stderr, "usage: share adopt|hazard|patch|reload|fixed|rejoin|forkspace|fault\n");
     return 2;
 }
 #endif

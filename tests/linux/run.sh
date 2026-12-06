@@ -305,26 +305,43 @@ fi
 expect share-hazard-host 0 "$out/share" hazard
 expect shadow-share-hazard 0 "$worker" "$out/share" hazard strict
 expect_line shadow-share-hazard stdout PASSED
-# A process changes a library's code (makes it writable and patches it, or unloads it and loads
-# another there) while another of its threads runs it: it leaves sharing and runs the new code, while
-# a sibling that runs the same library all along keeps sharing it and runs its own code. The patcher
-# ends first, then the sibling, then their parent.
-for change in patch reload; do
+# A process changes a library's code (makes it writable and patches it, unloads it and loads another
+# there, or maps a page of its own over part of it) while another of its threads runs it: it leaves
+# sharing and runs the new code, while a sibling that runs the same library all along keeps sharing
+# it and runs its own code. The patcher has the library where the sibling has it, and adopts blocks
+# before it changes it. The patcher ends first, then the sibling, then their parent.
+for change in patch reload fixed; do
     expect share-$change-host 0 "$out/share" $change
-    expect shadow-share-$change 0 env ELFRUN_SHADOW_STATS=1 "$worker" "$out/share" $change
+    expect shadow-share-$change 0 env ELFRUN_SHADOW_STATS=1 "$worker" "$out/share" $change strict
     expect_line shadow-share-$change stdout PASSED
-    share_check shadow-share-$change "the patcher left sharing, the sibling did not" \
+    share_check shadow-share-$change "the patcher shared and left sharing, the sibling did not leave" \
         "[ \$(share_stat shadow-share-$change 1 shared_exits) = $sharing ] &&
-         [ \$(share_stat shadow-share-$change 2 shared_exits) = 0 ]"
+         [ \$(share_stat shadow-share-$change 2 shared_exits) = 0 ] &&
+         [ \$(( \$(share_stat shadow-share-$change 1 shared_adopted) > \$(share_stat shadow-share-$change 3 shared_adopted) )) = $sharing ]"
 done
+# A process that left sharing shares again after execve: it leaves twice.
+expect share-rejoin-host 0 "$out/share" rejoin first
+expect shadow-share-rejoin 0 env ELFRUN_SHADOW_STATS=1 "$worker" "$out/share" rejoin first
+expect_line shadow-share-rejoin stdout PASSED
+share_check shadow-share-rejoin "the process left sharing in both programs" \
+    "[ \$(share_stat shadow-share-rejoin 1 shared_exits) = $((2 * sharing)) ]"
+# A fork child and its parent translate at once, each into its own shared code space.
+expect share-forkspace-host 0 "$out/share" forkspace
+expect shadow-share-forkspace 0 "$worker" "$out/share" forkspace
+expect_line shadow-share-forkspace stdout PASSED
 # A fault in a shared block that a process reached through a link another process made, without
 # looking the block up itself: the guest's handler sees the faulting instruction's address.
 expect share-fault-host 0 "$out/share" fault
-expect shadow-share-fault 0 "$worker" "$out/share" fault
+# The second process found the faulting block through the index's pages (shared_located); the parent
+# ends last.
+expect shadow-share-fault 0 env ELFRUN_SHADOW_STATS=1 "$worker" "$out/share" fault
 expect_line shadow-share-fault stdout PASSED
+share_check shadow-share-fault "the fault was located through the index" \
+    "[ \$(( \$(share_stat shadow-share-fault 2 shared_located) > \$(share_stat shadow-share-fault 3 shared_located) )) = $sharing ]"
 
 # Code space is reused once full (engine/shadow/x86_64.c, recycle_locked): with six banks of 64 KiB
-# of code, which the program's own code shares, every version of the generated code fills them many
+# of code (of the process's own: the program's own code goes to the instance's shared banks, unless
+# ELFRUN_SHADOW_SHARE=0, when it is in them too), every version of the generated code fills them many
 # times over, while two other threads run translated code all the time, one of them without system
 # calls.
 expect "shadow-jit-churn" 0 env ELFRUN_SHADOW_BANKS=6:65536 ELFRUN_SHADOW_STATS=1 \

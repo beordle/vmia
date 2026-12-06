@@ -144,6 +144,9 @@ typedef struct X86ThreadState {
     // The engine's own too: the part of a shared bank the thread translates code every process of
     // the instance may run into (engine/shadow/x86_64.h, X86SharedBanks), beside `space`.
     X86CodeSpace shared_space;
+    // The block identity whose next translation is the process's own, not shared: one that ends
+    // where its shared region does (the engine's own too).
+    uint64_t private_rip;
 } X86ThreadState;
 
 _Static_assert(offsetof(X86ThreadState, fs_base) == X86_FS_BASE, "X86_FS_BASE");

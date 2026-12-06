@@ -297,7 +297,9 @@ static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *
 // writable, and the file was settled as it was mapped (core/mm/image.h, kernel_file_settled), the
 // engine may share its translations with the instance's other processes that map the same file
 // there (engine/shadow/x86_64.h, x86_shadow_mapped_file). Called with the memory locked for writing,
-// as mmap made the change.
+// as mmap made the change. The identity is the file's now: a write(2) into the file later changes the
+// mapping's bytes but not its identity, and processes that adopt translations of it then may run
+// what another process translated from the bytes before (x86_64.h, X86FileIdentity).
 static void mapped_code(const GuestFdResource *host, uint64_t address, const uint64_t args[6]) {
     if ((args[2] & (PROT_EXEC | PROT_WRITE)) != PROT_EXEC || !host->ops->stat) return;
     struct timespec now;
@@ -491,10 +493,15 @@ static int open_handle(Instance *instance, int64_t handle, uint64_t kflags, Gues
 }
 
 // The instance: its process table and loopback network, in memory that the broker and every
-// worker share, which the broker formats before it forks this process, its first.
+// worker share, which the broker formats before it forks this process, its first. A sparse memfd:
+// its pages are taken (and charged, under strict overcommit) only as they are written, where shared
+// anonymous memory is charged whole as it is mapped; most of it (the tables sized for the most an
+// instance may hold, the engine's shared translations) a run never touches.
 static void open_instance(void) {
-    KernelInstanceShared *shared =
-        mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    int fd = memfd_create("elfrun-instance", MFD_CLOEXEC);
+    if (fd < 0 || ftruncate(fd, (off_t)sizeof(KernelInstanceShared))) fail("cannot make the process table");
+    KernelInstanceShared *shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
     if (shared == MAP_FAILED) fail("cannot make the process table");
     linux_broker_start(shared, &linux_process_table_host);
     if (kernel_local_instance_init(&worker.instance, shared, 0, &linux_process_table_host, kernel_wake_host(),

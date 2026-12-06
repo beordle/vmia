@@ -313,6 +313,7 @@ static struct {
     unsigned char *base; // NULL: none
     size_t count;
     unsigned char *code, *cells; // the writable views of the banks' code and of the cells' template
+    uint64_t token;              // drawn as they were made (X86SharedBanks.token)
     X86SharedBanks banks;        // for the engine (shadow_init)
     KernelCodeShare *area;
     KernelProcessTable *processes;
@@ -340,6 +341,28 @@ static void shared_reset_cells(uintptr_t address, size_t size) {
 static void shared_prepare_code(uintptr_t address, size_t size) {
     if (madvise(shared.code + (address - (uintptr_t)shared.base), size, MADV_POPULATE_WRITE)) return;
     (void)madvise((void *)address, size, MADV_POPULATE_READ);
+}
+
+// Pages of cells this process wrote are its own (anonymous) copies of the template's, which
+// /proc/self/pagemap tells from the template's own pages (a file's) and from pages never touched.
+static int shared_written_cells(uintptr_t address, size_t pages, unsigned char *written) {
+    enum { PRESENT = 63, SWAPPED = 62, FILE_OR_SHARED = 61, BATCH = 512 };
+    int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int error = 0;
+    uint64_t entries[BATCH];
+    for (size_t done = 0; done < pages && !error;) {
+        size_t count = pages - done < BATCH ? pages - done : BATCH;
+        off_t at = (off_t)((address / PAGE_BYTES + done) * sizeof(uint64_t));
+        error = pread(fd, entries, count * sizeof(uint64_t), at) != (ssize_t)(count * sizeof(uint64_t));
+        for (size_t i = 0; i < count && !error; ++i) {
+            uint64_t e = entries[i];
+            written[done + i] = (e >> SWAPPED & 1) || ((e >> PRESENT & 1) && !(e >> FILE_OR_SHARED & 1));
+        }
+        done += count;
+    }
+    close(fd);
+    return error ? -1 : 0;
 }
 
 static void shared_lock(void) { kernel_ptable_lock_word(shared.processes, &shared.area->lock); }
@@ -391,6 +414,9 @@ void linux_shadow_share_reserve(void) {
     }
     shared.base = base;
     shared.count = count;
+    // Inherited by every worker that has these banks, and by no other.
+    if (getrandom(&shared.token, sizeof(shared.token), 0) != (ssize_t)sizeof(shared.token) || !shared.token)
+        shared.token = (uint64_t)(uintptr_t)base ^ (uint64_t)getpid() << 32 ^ (uint64_t)time(NULL);
     shared.code = code_view;
     shared.cells = cells_view;
 }
@@ -419,11 +445,11 @@ static const X86SharedBanks *shared_banks(const LinuxEngineConfig *config) {
     shared.area = config->code_share;
     shared.processes = config->processes;
     shared.banks = (X86SharedBanks){
-        .base = (uintptr_t)shared.base, .count = shared.count,
+        .base = (uintptr_t)shared.base, .count = shared.count, .token = shared.token,
         .area = shared.area->area, .area_bytes = sizeof(shared.area->area),
         .lock = shared_lock, .try_lock = shared_try_lock, .unlock = shared_unlock,
         .cells_template = shared_cells_template, .reset_cells = shared_reset_cells,
-        .prepare_code = shared_prepare_code,
+        .prepare_code = shared_prepare_code, .written_cells = shared_written_cells,
     };
     return &shared.banks;
 }
