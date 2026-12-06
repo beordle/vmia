@@ -1041,6 +1041,7 @@ static int open_instance(void *section, const char *broker) {
     worker.instance.instance.pin_socket = windows_broker_pin_socket;
     worker.instance.instance.export_socket = windows_broker_export_socket;
     worker.instance.instance.fetch_socket = windows_broker_fetch_socket;
+    worker.instance.instance.dial = windows_broker_dial;
     worker.instance.instance.reap_sockets = windows_broker_reap_sockets;
     worker.instance.instance.open_handle = open_handle;
     // The tmpfs mounts become the instance's, which all its processes share.

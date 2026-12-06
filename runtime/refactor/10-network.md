@@ -379,8 +379,11 @@ The broker trusts nothing the members share: it writes the result but decides no
 shared memory. A member that cannot reach a broker (hosts without one) runs the same handshake
 itself from its system calls, and such a socket cannot leave its process while it runs.
 
-State: the Linux broker dials (`host/linux/broker.c`, with `host/posix/dialer_host.c`). The
-Windows broker and the macOS supervisor do not yet: there the worker still makes the handshake.
+State: the Linux broker dials in its poll loop (`host/linux/broker.c`, with
+`host/posix/dialer_host.c`); the Windows broker on a thread of its own, woken over a loopback
+connection (`host/win32/broker.c`, `host/win32/dialer_host.c`), with the launcher's egress setting.
+A broker without a proxy (a Windows `--restore` without `--egress`) answers `-ENOSYS`, and the
+member makes the handshake itself. The macOS supervisor does not dial yet.
 
 ## SOCKS5 (RFC 1928, RFC 1929)
 

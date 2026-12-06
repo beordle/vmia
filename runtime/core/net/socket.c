@@ -135,6 +135,7 @@ int guest_socket_is_local(GuestFdResource resource) {
 static int tcp_sync_transport(SocketObject *socket);
 static int tcp_activate_transport(SocketObject *socket);
 static int replace_handle(SocketObject *object, NativeSocket fresh);
+static int replace_handle_in(SocketObject *object, NativeSocket fresh, int relay_locked);
 static int tcp_park_transport(SocketObject *socket);
 
 uintptr_t guest_socket_handle(GuestFdResource resource) {
@@ -1402,6 +1403,11 @@ static int renew_handle(SocketObject *socket) {
     return 0;
 }
 
+// What connect_routed and connect_dialed return besides a call's result: the host socket is to
+// connect to the address itself; or the broker does not dial (it has no proxy of its own), so this
+// process makes the handshake (connect_proxied).
+enum { CONNECT_DIRECTLY = 1, CONNECT_IN_PROCESS = 2 };
+
 // ---- Dials by the broker ----------------------------------------------------------------------------
 // A TCP connection through the proxy is the description's (KernelSocketDial, core/net/dialer.h):
 // where the instance has a broker, the broker makes it, whichever process holds the description and
@@ -1424,13 +1430,13 @@ static void dial_watch(SocketObject *socket) {
 
 // The connection the broker made, in place of this process's host socket: once per dial. 1 when
 // it was taken now, 0 when there was nothing to take, or a negative errno. The readiness relay
-// calls it too, before it samples (tcp_prepare_transport), with its own lock held.
-static int dial_replace(SocketObject *socket) {
+// calls it too, before it samples (tcp_prepare_transport), with its own lock held (`relay_locked`).
+static int dial_replace(SocketObject *socket, int relay_locked) {
     uint32_t serial = atomic_load(&socket->state->dial.serial);
     if (dial_state(socket) != KERNEL_SOCKET_DIAL_READY || atomic_load(&socket->dial_taken) == serial) return 0;
     uintptr_t native;
     int error = socket->instance->fetch_socket(socket->instance, socket->description, &native);
-    if (!error) error = replace_handle(socket, (NativeSocket)native);
+    if (!error) error = replace_handle_in(socket, (NativeSocket)native, relay_locked);
     if (error) return error;
     atomic_store(&socket->dial_taken, serial);
     return 1;
@@ -1438,7 +1444,7 @@ static int dial_replace(SocketObject *socket) {
 
 // dial_replace for a system call: the relay then samples the new host socket.
 static int dial_take(SocketObject *socket) {
-    int taken = dial_replace(socket);
+    int taken = dial_replace(socket, 0);
     if (taken > 0) kernel_host_ready_refresh(&socket->readiness);
     return taken < 0 ? taken : 0;
 }
@@ -1509,7 +1515,7 @@ static int connect_dialed(const GuestSockets *sockets, SocketObject *socket, con
     if (error) {
         atomic_store(&dial->state, KERNEL_SOCKET_DIAL_NONE);
         socket->state->connecting = 0;
-        return error;
+        return error == -LINUX_ENOSYS ? CONNECT_IN_PROCESS : error;
     }
     int64_t deadline = socket_deadline(socket, 1, 0);
     if (deadline && (error = dial_wait(sockets, socket, deadline)))
@@ -2194,24 +2200,29 @@ static int64_t transfer_packet(const GuestSockets *sockets, SocketObject *socket
 }
 
 // Puts `fresh` in the place of the socket's host socket. On POSIX hosts the guest's descriptor stays
-// the same host descriptor.
-static int replace_handle(SocketObject *object, NativeSocket fresh) {
+// the same host descriptor. `relay_locked`: from the readiness relay's prepare hook, which holds
+// the relay's lock.
+static int replace_handle_in(SocketObject *object, NativeSocket fresh, int relay_locked) {
     int error = apply_tcp_options(object, fresh);
     if (error) {
         close_socket(fresh);
         return error;
     }
 #ifdef _WIN32
-    kernel_host_ready_replace(&object->readiness, (uintptr_t)fresh);
+    if (relay_locked) kernel_host_ready_replace_locked(&object->readiness, (uintptr_t)fresh);
+    else kernel_host_ready_replace(&object->readiness, (uintptr_t)fresh);
     host_socket_close((uintptr_t)object->handle);
     object->handle = fresh;
     return 0;
 #else
+    (void)relay_locked;
     int moved = dup2(fresh, object->handle) < 0 ? -linux_error(errno) : configure_handle(object->handle);
     close_socket(fresh);
     return moved;
 #endif
 }
+
+static int replace_handle(SocketObject *object, NativeSocket fresh) { return replace_handle_in(object, fresh, 0); }
 
 static int copy_tcp_option(NativeSocket old, NativeSocket fresh, int level, int option, int divisor) {
     int value = 0;
@@ -2283,7 +2294,7 @@ static int tcp_park_transport(SocketObject *socket) {
 // The relay's KernelHostReadyPrepare of a TCP socket (socket_watch_ready).
 static int tcp_prepare_transport(void *context) {
     SocketObject *socket = context;
-    int taken = dial_replace(socket);
+    int taken = dial_replace(socket, 1);
     if (taken < 0) return taken;
     return socket->instance->hold_guarded_handle ? tcp_attach_transport(socket) : 0;
 }
@@ -2442,9 +2453,7 @@ static int64_t dns_stream_write(const GuestSockets *sockets, SocketObject *socke
 }
 
 // connect through the instance's handler. Returns CONNECT_DIRECTLY when the host socket is to
-
 // connect to `address` itself, or what the call returns.
-enum { CONNECT_DIRECTLY = 1 };
 
 static int connect_routed(const GuestSockets *sockets, SocketObject *socket, const struct sockaddr_storage *address,
                           SocketLength size) {
@@ -2488,8 +2497,10 @@ static int connect_routed(const GuestSockets *sockets, SocketObject *socket, con
     if (name_server) return dns_stream_open(socket, address);
     if (route.action == KERNEL_EGRESS_PROXY) {
         Instance *instance = kernel_current && kernel_current->process ? kernel_current->process->instance : NULL;
-        if (instance && instance->dial && instance->fetch_socket && instance->wake)
-            return connect_dialed(sockets, socket, address, &destination);
+        if (instance && instance->dial && instance->fetch_socket && instance->wake) {
+            int dialed = connect_dialed(sockets, socket, address, &destination);
+            if (dialed != CONNECT_IN_PROCESS) return dialed;
+        }
         return connect_proxied(sockets, socket, address, &destination, route.proxy);
     }
     return CONNECT_DIRECTLY;
