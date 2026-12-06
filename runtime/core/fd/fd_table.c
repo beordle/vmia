@@ -464,6 +464,26 @@ void guest_fd_table_close_all(GuestFdTable *table) {
     for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) guest_fd_close(table, fd);
 }
 
+void guest_fd_table_commit_copy(GuestFdTable *table, GuestFdTable *copy,
+                                const uint64_t replaced[GUEST_FD_BITMAP_WORDS]) {
+    for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1))
+        if (!copy->entries[fd].file || (replaced[fd / 64] & (UINT64_C(1) << (fd % 64))))
+            guest_fd_close(table, fd);
+    for (int fd = guest_fd_next(copy, 0); fd >= 0; fd = guest_fd_next(copy, fd + 1)) {
+        GuestFdEntry next = copy->entries[fd];
+        copy->entries[fd] = (GuestFdEntry){0};
+        table_lock(table);
+        GuestFileDescription *before = publish(table, fd, next.file, next.flags);
+        table_unlock(table);
+        if (before) {
+            if (before != next.file && table->posix_lock_pid)
+                kernel_file_locks_close_fd(table, &before->resource);
+            guest_file_release(before);
+        }
+    }
+    memset(copy->used_bitmap, 0, sizeof(copy->used_bitmap));
+}
+
 void guest_fd_table_restore(GuestFdTable *table, GuestFdTable *saved) {
     guest_fd_table_close_all(table);
     for (int fd = guest_fd_next(saved, 0); fd >= 0; fd = guest_fd_next(saved, fd + 1)) {

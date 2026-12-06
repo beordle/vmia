@@ -408,6 +408,10 @@ int guest_fd_next(const GuestFdTable *table, int fd);
 // `copy`, an empty (zeroed) table, gets the descriptors of `table`, each with a reference of its
 // own: what a new process started with vfork has, until it calls execve or exits.
 void guest_fd_table_copy(const GuestFdTable *table, GuestFdTable *copy);
+// Consume a descriptor-table copy after applying changes while the process's
+// file table is exclusively owned. Keep locks on descriptors that stay open.
+void guest_fd_table_commit_copy(GuestFdTable *table, GuestFdTable *copy,
+                                const uint64_t replaced[GUEST_FD_BITMAP_WORDS]);
 // Closes every descriptor of `table`.
 void guest_fd_table_close_all(GuestFdTable *table);
 // Closes every descriptor of `table` and moves `saved` (a copy) into it.

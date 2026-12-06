@@ -21,7 +21,7 @@ int64_t darwin_inline_child_operation(KernelTask *caller, GuestOperation op, con
 const struct GuestSockets *darwin_guest_sockets(void);
 // Replaces the running program with `program`, prepared (core/task/program.h); returns 0, or a negative
 // Linux errno while the old program is still there. The caller keeps `program`.
-typedef int (*DarwinGuestExec)(KernelProgram *program);
+typedef int (*DarwinGuestExec)(KernelProgram *program, const DarwinSpawnRequest *set_exec);
 
 // A guest thread of this process, which an engine embeds in its own thread object: signals sent
 // to the thread find it by its tid (tkill), and the worker wakes it for the signals it can take.

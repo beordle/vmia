@@ -257,11 +257,12 @@ static void check_version_0(uint32_t table_version) {
     free(data);
 }
 
-static void check_darwin_process_state(void) {
+static void check_darwin_process_state(int responsibility) {
     KernelPidTable *records = empty_table();
     KernelProcessTable table;
     kernel_ptable_attach(&table, records, NULL, NULL);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 501, "/sbin/launchd"), 1);
+    if (responsibility) kernel_ptable_darwin_responsibility_on_exec(&table, 1, 0);
     char login[KERNEL_DARWIN_LOGIN_BYTES] = "root", child_login[KERNEL_DARWIN_LOGIN_BYTES];
     CHECK_EQ(kernel_ptable_darwin_login(&table, 1, login, 1), 0);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 1, SIGCHLD_, 600, 601, NULL), 2);
@@ -269,7 +270,7 @@ static void check_darwin_process_state(void) {
     CHECK(!strcmp(login, child_login));
     char hostname[KERNEL_HOSTNAME_BYTES] = "localhost";
     CHECK_EQ(kernel_ptable_hostname(&table, hostname, 1), 0);
-    CHECK_EQ(kernel_snapshot_process_table_version(records), 4);
+    CHECK_EQ(kernel_snapshot_process_table_version(records), responsibility ? 6 : 4);
     records->flags |= KERNEL_PID_TABLE_DARWIN_EXTERNAL_ROOT;
     char mempath[KERNEL_DARWIN_MEMPATH_BYTES] = "/System/Library/LaunchDaemons/com.apple.jetsamproperties.NonUI.plist";
     CHECK_EQ(kernel_ptable_darwin_mempath(&table, mempath, 1), 0);
@@ -283,7 +284,8 @@ static void check_darwin_process_state(void) {
     SnapshotWriter writer;
     snapshot_writer_init(&writer, collect, &stream);
     snapshot_begin(&writer, SECTION, 0);
-    CHECK_EQ(kernel_snapshot_process_table_version(records), 5);
+    uint32_t version = responsibility ? 6 : 5;
+    CHECK_EQ(kernel_snapshot_process_table_version(records), version);
     kernel_snapshot_put_process_table(&writer, records);
     snapshot_end(&writer);
     CHECK_EQ(snapshot_writer_finish(&writer), 0);
@@ -293,7 +295,7 @@ static void check_darwin_process_state(void) {
     CHECK_EQ(snapshot_reader_init(&reader, stream.data, stream.size), 0);
     CHECK_EQ(snapshot_next(&reader, &type, &flags, &payload), 1);
     int error;
-    KernelPidTable *restored = read_payload(payload.data, payload.size, 5, &error);
+    KernelPidTable *restored = read_payload(payload.data, payload.size, version, &error);
     CHECK_EQ(error, 0);
     CHECK_EQ(restored->darwin_boot_salt[0], 23);
     CHECK_EQ(restored->darwin_boot_salt[1], 47);
@@ -303,13 +305,22 @@ static void check_darwin_process_state(void) {
     CHECK(!strcmp(restored->darwin_mempath, mempath));
     CHECK_EQ(kernel_ptable_darwin_login(&table, 2, child_login, 0), 0);
     CHECK(!strcmp(login, child_login));
+    if (responsibility) {
+        KernelPidRecord init;
+        CHECK_EQ(kernel_ptable_get(&table, 1, &init), 0);
+        uint64_t pid, identity;
+        CHECK_EQ(kernel_ptable_darwin_responsibility(&table, 2, 2, &pid, &identity), 0);
+        CHECK_EQ(pid, 1);
+        CHECK_EQ(identity, init.identity);
+    }
     free(restored);
     free(stream.data);
     free(records);
 }
 
 int main(void) {
-    check_darwin_process_state();
+    check_darwin_process_state(0);
+    check_darwin_process_state(1);
     check_version_1();
     check_version_0(2);
     check_version_0(3);

@@ -51,7 +51,7 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 17,
+    KERNEL_PID_TABLE_VERSION = 18,
     KERNEL_PROC_WATCHES = 1024,
     KERNEL_DARWIN_COALITION_TYPES = 2,
     KERNEL_DARWIN_COALITIONS = 4096,
@@ -159,6 +159,8 @@ typedef struct {
     uint16_t ns_sid[KERNEL_PID_NS_DEPTH];
     char darwin_login[KERNEL_DARWIN_LOGIN_BYTES]; // BSD session login, inherited across fork and exec
     KernelDarwinCoalitionMembership darwin_coalitions;
+    int32_t darwin_responsible_pid;
+    uint64_t darwin_responsible_identity; // attribution survives exit without aliasing a recycled PID
 } KernelPidRecord;
 
 // Identity retained for a native exit observer after the guest stops owning the process.
@@ -393,6 +395,9 @@ int kernel_ptable_take_child_signal(KernelProcessTable *table, int32_t pid, Linu
 int kernel_ptable_new_pid_namespace(KernelProcessTable *table, int32_t child, int32_t creator);
 int32_t kernel_ptable_pid_visible(KernelProcessTable *table, int32_t observer, int32_t target);
 int32_t kernel_ptable_pid_resolve(KernelProcessTable *table, int32_t observer, int32_t visible);
+void kernel_ptable_darwin_responsibility_on_exec(KernelProcessTable *table, int32_t pid, int disclaim);
+int kernel_ptable_darwin_responsibility(KernelProcessTable *table, int32_t observer, int32_t target,
+                                       uint64_t *pid, uint64_t *identity);
 // A watch binds to the process currently visible as `pid`, and survives its removal until the
 // observer consumes the event. Updating a watch keeps its target. Return a positive watch number.
 int kernel_ptable_watch(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t events,

@@ -58,8 +58,15 @@ typedef struct {
 } DarwinSpawnFileAction;
 
 typedef struct {
+    uint32_t channel;
+    int cleared;
+} DarwinBootstrapPort;
+
+typedef struct {
     uint64_t exec[6];
     KernelDarwinCoalitionMembership coalitions;
+    DarwinBootstrapPort bootstrap;
+    int set_bootstrap, set_exec, disclaim_responsibility;
     uint16_t flags;
     uint32_t default_signals, signal_mask;
     uint32_t file_count;
@@ -139,7 +146,8 @@ typedef struct {
 
 typedef struct {
     uint64_t shared_cache_base;
-    uint32_t next_port, host_refs, bootstrap_refs, bootstrap_cleared;
+    uint32_t next_port, host_refs, bootstrap_refs;
+    DarwinBootstrapPort bootstrap;
     uint32_t clock_refs[2];
     uint32_t registered_ports[3];
     struct KernelChannels *channels;

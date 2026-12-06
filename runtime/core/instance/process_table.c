@@ -766,6 +766,8 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
             record->sid = creator->sid;
             memcpy(record->darwin_login, creator->darwin_login, sizeof(record->darwin_login));
             memcpy(record->darwin_coalitions.id, creator->darwin_coalitions.id, sizeof(record->darwin_coalitions.id));
+            record->darwin_responsible_pid = creator->darwin_responsible_pid;
+            record->darwin_responsible_identity = creator->darwin_responsible_identity;
             record->terminal = creator->terminal;
             record->cred = creator->cred;
             record->pid_namespace = creator->pid_namespace;
@@ -935,6 +937,38 @@ int32_t kernel_ptable_pid_resolve(KernelProcessTable *table, int32_t observer, i
     int32_t result = pidns_resolve(table->records, pidns_for(table->records, observer), visible);
     unlock(table);
     return result;
+}
+
+void kernel_ptable_darwin_responsibility_on_exec(KernelProcessTable *table, int32_t pid, int disclaim) {
+    if (!table) return;
+    lock(table);
+    KernelPidRecord *record = live_process(table->records, pid);
+    if (record && (disclaim || !record->darwin_responsible_identity)) {
+        record->darwin_responsible_pid = pid;
+        record->darwin_responsible_identity = record->identity;
+    }
+    unlock(table);
+}
+
+int kernel_ptable_darwin_responsibility(KernelProcessTable *table, int32_t observer, int32_t target,
+                                       uint64_t *pid, uint64_t *identity) {
+    if (!table) return -LINUX_EOPNOTSUPP;
+    if (target <= 0) return -LINUX_ESRCH;
+    lock(table);
+    KernelPidTable *records = table->records;
+    const KernelPidNamespace *ns = pidns_for(records, observer);
+    const KernelPidRecord *process = live_process(records, pidns_resolve(records, ns, target));
+    int error = -LINUX_ESRCH;
+    if (process) {
+        int32_t owner = process->darwin_responsible_pid ? process->darwin_responsible_pid : process->id;
+        *identity = process->darwin_responsible_identity ? process->darwin_responsible_identity : process->identity;
+        const KernelPidRecord *record = live_process(records, owner);
+        *pid = record && record->identity == *identity ? (uint64_t)pidns_visible(records, ns, owner) : 0;
+        if (!*pid) *identity = 0;
+        error = 0;
+    }
+    unlock(table);
+    return error;
 }
 
 static KernelProcessWatch *process_watch(KernelPidTable *records, const KernelPidRecord *owner, unsigned watch) {
