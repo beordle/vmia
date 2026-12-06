@@ -139,6 +139,8 @@ typedef struct {
     // process of the instance.
     uintptr_t base;
     size_t count;
+    // A random number the host drew as it made the banks: the index takes only banks of the same.
+    uint64_t token;
     // The instance's index (core/instance/code_share.h, KernelCodeShare.area) and its size, and its
     // lock word, which the engine takes only with its own lock held (its lock, then this one).
     void *area;
@@ -156,11 +158,22 @@ typedef struct {
     // The engine is about to fill [address, address + size), code of a shared bank that no process
     // has written yet: a host may take its pages in now, as commit_code does for a bank's own code.
     void (*prepare_code)(uintptr_t address, size_t size);
+    // Which of the `pages` pages of cells from `address` this process has written (its own, no longer
+    // the template's): written[i] is nonzero for those. 0, or -1 when the host cannot say (the
+    // engine then reads them all).
+    int (*written_cells)(uintptr_t address, size_t pages, unsigned char *written);
 } X86SharedBanks;
 
 // What a file a process maps privately is, as its stat says (dev, ino, size, mtime, ctime): the
 // same in two processes, the same bytes, when the file's last change was settled as it was mapped
-// (core/mm/image.h, kernel_file_settled).
+// (core/mm/image.h, kernel_file_settled). The identity is taken as the file is mapped. A file
+// written in place (write(2), not a new file renamed over it) while mapped privately changes, in
+// the pages the process has not written, under a mapping whose identity is the old one: a process
+// that adopts a block of it later runs the translation another process made of whichever bytes it
+// read, where a process translating for itself would read the file as it is then. Programs do not
+// write the libraries they run (a package manager writes a new file and renames it), and the
+// engine does not watch immutable code for such writes even for itself; but sharing makes one
+// process's stale translation every later process's.
 typedef struct {
     uint64_t dev, ino, size;
     int64_t mtime_sec, mtime_nsec, ctime_sec, ctime_nsec;
@@ -427,6 +440,11 @@ typedef struct {
     uint64_t shared_published;
     uint64_t shared_exits;
     uint64_t shared_bytes;
+    // Faults and FIPs this process located in shared blocks it keeps no record of, through the
+    // index's pages (another process's link led its thread there); and whether it found the shared
+    // banks or the index full, and so stopped sharing.
+    uint64_t shared_located;
+    uint64_t shared_full;
 } X86ShadowStats;
 
 // For a host with X86ShadowHost.pause_thread: brings each thread that is asked to stop at a safe

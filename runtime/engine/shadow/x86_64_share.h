@@ -87,11 +87,17 @@ typedef struct {
     uint32_t format; // X86_SHARE_FORMAT once the first process set the banks (x86_share_attach)
     uint32_t bank_count;
     uint64_t base;
+    // A random number the banks' host gave them as it made them (X86SharedBanks.token): another
+    // process's banks at the same address are not these.
+    uint64_t token;
+    // Set once the shared banks or the index have no room left: from then on the instance's processes
+    // translate for themselves (x86_64.c, share_quit_locked).
+    uint32_t full;
     // What of each bank is handed out: code from its start (its header included), cells from its end.
     struct {
         uint32_t code, cells;
     } banks[X86_SHARED_MAX_BANKS];
-    uint32_t fingerprint_count, region_count, entry_count, reserved;
+    uint32_t fingerprint_count, region_count, entry_count;
     X86ShareFingerprint fingerprints[X86_SHARE_FINGERPRINTS];
     uint32_t region_heads[X86_SHARE_REGION_BUCKETS];
     X86ShareRegion regions[X86_SHARE_REGIONS];
@@ -100,9 +106,9 @@ typedef struct {
     X86ShareEntry entries[X86_SHARE_ENTRIES];
 } X86ShareArea;
 
-// With the lock: checks that the area is for the banks `base`, `count` (the first process to come
-// sets it so). 0, or -1 when it is not: the process does not share.
-int x86_share_attach(X86ShareArea *area, uint64_t base, uint32_t count);
+// With the lock: checks that the area is for the banks `base`, `count` that the host made with
+// `token` (the first process to come sets it so). 0, or -1 when it is not: the process does not share.
+int x86_share_attach(X86ShareArea *area, uint64_t base, uint32_t count, uint64_t token);
 // With the lock: the number of `fingerprint`, added when the area has none; 0 when it is full.
 uint32_t x86_share_fingerprint(X86ShareArea *area, const X86ShareFingerprint *fingerprint);
 // The number of the region `key`; without the lock, 0 when the area has none (x86_share_find_region),

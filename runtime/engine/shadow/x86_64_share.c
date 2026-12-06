@@ -14,14 +14,18 @@ static uint32_t hash_bits(uint64_t value, unsigned bits) {
 
 static unsigned log2_of(uint32_t power) { return (unsigned)__builtin_ctz(power); }
 
-int x86_share_attach(X86ShareArea *area, uint64_t base, uint32_t count) {
+int x86_share_attach(X86ShareArea *area, uint64_t base, uint32_t count, uint64_t token) {
     if (!area->format) {
         area->base = base;
         area->bank_count = count;
+        area->token = token;
         publish(&area->format, X86_SHARE_FORMAT);
         return 0;
     }
-    return area->format == X86_SHARE_FORMAT && area->base == base && area->bank_count == count ? 0 : -1;
+    return area->format == X86_SHARE_FORMAT && area->base == base && area->bank_count == count &&
+                   area->token == token
+               ? 0
+               : -1;
 }
 
 uint32_t x86_share_fingerprint(X86ShareArea *area, const X86ShareFingerprint *fingerprint) {
