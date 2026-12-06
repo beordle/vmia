@@ -66,6 +66,10 @@ static void check_version_1(void) {
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 3, SIGCHLD_, 700, 701, "/bin/child"), 5);
     CHECK_EQ(kernel_ptable_add_thread(&table, 2, 604), 6);
     kernel_ptable_remove_thread(&table, 6);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 2, SIGCHLD_, 800, 801, NULL), 7);
+    CHECK_EQ(kernel_ptable_host_exited(&table, 800, 0, 123000000, 456000, NULL, NULL), 7);
+    KernelWaitResult used;
+    CHECK_EQ(kernel_ptable_wait_once(&table, 2, 7, KERNEL_WEXITED, &used, NULL), 7);
     records->terminals[0] = (KernelPidTerminal){5, 1, 1, 0};
     records->records[0].flags |= KERNEL_PID_HOST_GONE;
 
@@ -96,6 +100,10 @@ static void check_version_1(void) {
     CHECK(!memcmp(&back->terminals[0], &records->terminals[0], sizeof(back->terminals[0])));
     KernelProcessTable restored;
     kernel_ptable_attach(&restored, back, NULL, NULL);
+    uint64_t user, system;
+    kernel_ptable_children_cpu(&restored, 2, &user, &system);
+    CHECK_EQ(user, 123000000);
+    CHECK_EQ(system, 456000);
     for (int32_t id = 1; id <= 3; ++id) {
         KernelPidRecord was, now;
         CHECK_EQ(kernel_ptable_get(&table, id, &was), 0);
@@ -131,7 +139,7 @@ static void check_version_1(void) {
     size_t before_counter = payload.size - sizeof(uint64_t);
     KernelPidTable *without_counter = read_payload(payload.data, before_counter, kernel_snapshot_process_table_version(records), &error);
     CHECK_EQ(error, 0);
-    CHECK_EQ(without_counter->last_identity, records->last_identity - 1);
+    CHECK_EQ(without_counter->last_identity, child.identity);
     free(without_counter);
     for (size_t size = 0; size < payload.size; size += 7) {
         if (size == before_counter) continue;

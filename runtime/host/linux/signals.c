@@ -8,10 +8,12 @@
 #include "core/fd/fasync.h"
 #include "core/instance/process_table.h"
 #include "core/net/socket.h"
+#include "core/task/signalfd.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
 #include "core/task/sys_task.h"
 #include "core/task/task.h"
+#include "core/task/vfork.h"
 #include "../posix/host_file.h"
 
 #include <errno.h>
@@ -72,8 +74,8 @@ static int engine_signal(int signal) {
 }
 
 // Whether a siginfo of the host names its sender's pid: kill's, tkill's, sigqueue's and a child's.
-static int names_sender(int signal, int code) {
-    return code == SI_USER || code == SI_TKILL || code == SI_QUEUE || (signal == SIGCHLD && code > 0);
+static int names_sender(int code) {
+    return code == SI_USER || code == SI_TKILL || code == SI_QUEUE;
 }
 
 // What a terminal sends its foreground group: the host's line discipline sends it to the host's,
@@ -97,7 +99,7 @@ static uint32_t job_signal_index(int signal) {
 typedef enum { FOR_PROCESS, FOR_THREAD, FOR_RUNNING, FOR_VFORK, FOR_VFORK_THREAD } SignalFor;
 
 // The guest's siginfo of host signal `signal` with `info`, and who it is for.
-static LinuxSignalfdSiginfo guest_record(int signal, const siginfo_t *info, SignalFor *to) {
+static LinuxSignalfdSiginfo guest_record(const siginfo_t *info, SignalFor *to) {
     LinuxSigInfo raw; // the host's siginfo_t is Linux's
     memcpy(&raw, info, sizeof(raw));
     LinuxSignalfdSiginfo record;
@@ -118,7 +120,7 @@ static LinuxSignalfdSiginfo guest_record(int signal, const siginfo_t *info, Sign
     // the host sent this very host process as kill does is what a thread caused (SIGPIPE, SIGXFSZ),
     // for the process it runs.
     kernel_siginfo_decode(&raw, &record);
-    if (names_sender(signal, info->si_code))
+    if (names_sender(info->si_code))
         record.ssi_pid = (uint32_t)kernel_ptable_pid_of_host(host->processes, info->si_pid);
     *to = info->si_code == SI_TKILL ? FOR_THREAD
           : info->si_code == SI_USER && info->si_pid == getpid() ? FOR_RUNNING : FOR_PROCESS;
@@ -131,6 +133,9 @@ static void interrupt_task(KernelTask *task);
 // it was sent to (tkill, tgkill) or the process. Also the handler of kicks, which share the
 // guest's signal 64 (LINUX_KICK_SIGNAL): it sends the kicked thread on toward its safe point.
 void linux_signals_catch(int signal, siginfo_t *info, void *context) {
+    // The reaper supplies the canonical status and guest identity. The host's
+    // raw child signal can arrive after the guest PID has been reaped.
+    if (signal == SIGCHLD && info->si_code > 0) return;
     int saved_errno = errno;
     LinuxGuestThread *thread = linux_thread_current();
     if (signal == LINUX_KICK_SIGNAL && linux_thread_is_kick(thread, info)) {
@@ -143,7 +148,7 @@ void linux_signals_catch(int signal, siginfo_t *info, void *context) {
     }
     KernelTask *task = thread ? host->task(thread) : NULL;
     SignalFor to;
-    LinuxSignalfdSiginfo record = guest_record(signal, info, &to);
+    LinuxSignalfdSiginfo record = guest_record(info, &to);
     // The host's terminal signals its whole foreground group; the guest's foreground group alone
     // takes it: this process, and each vfork child that runs on one of its threads, whose thread
     // is sent it as the child's.
@@ -162,7 +167,7 @@ void linux_signals_catch(int signal, siginfo_t *info, void *context) {
     case FOR_PROCESS:
         // At the thread a vfork child runs on (core/task/vfork.h): the parent's, whose other threads
         // take it. This thread passes it on as it next delivers.
-        kernel_signal_post(host->process, running == host->process ? task : NULL, HOST_SIGNAL_PROCESS, &record);
+        kernel_signal_post(host->process, task, HOST_SIGNAL_PROCESS, &record);
         if (running != host->process) interrupt_task(task);
         break;
     case FOR_THREAD: // for the thread as this process's, which keeps it while it runs a vfork child
@@ -384,6 +389,7 @@ static void *async_main(void *argument) {
     sigaddset(&wanted, ASYNC_SIGNAL);
     sigaddset(&wanted, SIGIO);
     sigaddset(&wanted, SIGURG);
+    sigaddset(&wanted, SIGCHLD);
     kernel_current = &async_task;
     async_watch.tid = gettid();
     sem_post(&async_watch.started);
@@ -391,11 +397,17 @@ static void *async_main(void *argument) {
         siginfo_t info;
         int signal = sigwaitinfo(&wanted, &info);
         if (signal < 0) continue;
+        if (signal == SIGCHLD && (info.si_code == SI_TKILL || info.si_code > 0)) {
+            kernel_lock_acquire(&async_task, KSYS_LOCK_SIGNAL);
+            host->receive_child_signals();
+            kernel_lock_release(&async_task);
+            continue;
+        }
         // One sent to the process, which a thread in sigwaitinfo takes as well as one sent to it:
         // the guest's, posted to a thread that does not block it, as the host would have given it.
         if (info.si_code <= 0) {
             SignalFor to;
-            LinuxSignalfdSiginfo record = guest_record(signal, &info, &to);
+            LinuxSignalfdSiginfo record = guest_record(&info, &to);
             kernel_lock_acquire(&async_task, KSYS_LOCK_SIGNAL);
             KernelTask *receiver = host->process->tasks;
             for (KernelTask *task = host->process->tasks; task; task = task->next_task)
@@ -443,6 +455,35 @@ static pid_t async_thread(void) {
     return tid;
 }
 
+int linux_signals_watch_children(KernelProcess *process) {
+    pid_t receiver = async_thread();
+    if (!receiver) return -LINUX_EAGAIN;
+    pid_t self = getpid();
+    if (kernel_ptable_child_receiver(host->processes, process->pid, self, receiver))
+        syscall(SYS_tgkill, self, receiver, SIGCHLD);
+    return 0;
+}
+
+void linux_signals_receive_child(KernelProcess *process, KernelTask *fallback) {
+    LinuxSignalfdSiginfo info;
+    if (!kernel_ptable_take_child_signal(host->processes, process->pid, &info)) return;
+    uint64_t disposition = kernel_signal_action(process, SIGCHLD)->handler;
+    if (disposition == KERNEL_SIG_IGN) return;
+    uint64_t bit = UINT64_C(1) << (SIGCHLD - 1);
+    KernelTask *receiver = fallback;
+    for (KernelTask *task = process->tasks; task; task = task->next_task) {
+        if (task->exiting) continue;
+        if (!receiver) receiver = task;
+        int blocked = (task->signal_mask & bit) != 0;
+        if (blocked == (disposition == KERNEL_SIG_DFL)) {
+            receiver = task;
+            break;
+        }
+    }
+    kernel_signal_post(process, receiver, HOST_SIGNAL_PROCESS, &info);
+    kernel_signalfd_wake(process);
+}
+
 // HostAsync.watch: the watch thread owns the host file, and gets its changes while `async`.
 static int watch_async(const GuestFdResource *resource, int async) {
     int fd = async_host_fd(resource);
@@ -465,8 +506,9 @@ void linux_signals_inherit(KernelProcess *process) {
         HostSigaction action = {0};
         if (signal == SIGKILL || signal == SIGSTOP || engine_signal(signal)) continue;
         host_sigaction(signal, NULL, &action);
-        if (action.handler == SIG_IGN) kernel_signal_action(process, signal)->handler = KERNEL_SIG_IGN;
+        if (action.handler == SIG_IGN) process->actions[signal - 1].handler = KERNEL_SIG_IGN;
     }
+    kernel_process_sigchld_changed(process);
     kernel_signal_route_all(process);
 }
 
