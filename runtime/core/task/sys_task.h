@@ -1,7 +1,7 @@
 #ifndef ELF_RUNTIME_CORE_SYS_TASK_H
 #define ELF_RUNTIME_CORE_SYS_TASK_H
 
-// clone, fork and vfork as one request (refactor/04-kernel.md, 4d): which kind of task the guest
+// clone, clone3, fork and vfork as one request (refactor/04-kernel.md, 4d): which kind of task the guest
 // asks for, with the arguments in one order whatever the architecture's. The flag checks are made
 // here once; hosts get only requests they can carry out.
 
@@ -47,6 +47,10 @@ typedef enum {
 // this kernel does not carry out (a thread with its own files, a process sharing memory without
 // CLONE_VFORK, namespaces), as a Linux kernel configured without it refuses it.
 int kernel_clone_decode(GuestMachine machine, const uint64_t raw[6], KernelCloneArgs *out);
+// Reads clone3's length-versioned guest structure and normalizes it to the same request.
+int kernel_clone3_decode(const GuestMemory *memory, uint64_t address, uint64_t size, KernelCloneArgs *out);
+// Creates a task from a validated request while the caller holds the clone locks.
+int64_t kernel_clone_guest(KernelTask *task, const GuestHost *host, KernelCloneArgs request, int kind);
 
 // fork and vfork (x86-64 57 and 58) as clone requests.
 KernelCloneArgs kernel_clone_fork(int vfork);

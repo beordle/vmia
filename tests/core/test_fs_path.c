@@ -88,7 +88,7 @@ int main(void) {
     GuestFdTable table;
     guest_fd_table_init(&table);
     KernelFiles files;
-    kernel_files_init(&files, &table, GUEST_X86_64, NULL);
+    CHECK_EQ(kernel_files_init(&files, &table, GUEST_X86_64, NULL), 0);
     FakeFs root = {.name = "root"}, proc = {.name = "proc"}, dev = {.name = "dev"}, shm = {.name = "shm"};
 
     // Mount order does not matter: the deepest prefix wins.
@@ -98,7 +98,7 @@ int main(void) {
     CHECK(kernel_files_mount(&files, "/dev", &fake_ops, &dev, (KernelFsNode){0}, 0));
     CHECK(!kernel_files_mount(&files, "/bad/", &fake_ops, &dev, (KernelFsNode){0}, 0));
     CHECK(!kernel_files_mount(&files, "relative", &fake_ops, &dev, (KernelFsNode){0}, 0));
-    CHECK(files.cwd.mount && !strcmp(files.cwd.mount->prefix, "/"));
+    CHECK(files.fs->cwd.mount && !strcmp(files.fs->cwd.mount->prefix, "/"));
 
     // Absolute paths choose the longest prefix on a component boundary.
     CHECK(resolves(&files, KERNEL_AT_FDCWD, "/dev/shm/x", 0, "shm", "/", "x", 0));
@@ -120,9 +120,9 @@ int main(void) {
     int home = open_dir(&table, &root, "/home");
     KernelFsNode home_node;
     CHECK_EQ(fake_node_of(&root, guest_fd_get(&table, home), &home_node), 0);
-    files.cwd.node = home_node;
-    files.cwd.node_owned = 1;
-    strcpy(files.cwd.path, "/home");
+    files.fs->cwd.node = home_node;
+    files.fs->cwd.node_owned = 1;
+    strcpy(files.fs->cwd.path, "/home");
     CHECK(resolves(&files, KERNEL_AT_FDCWD, "a/b", 0, "root", "/home", "a/b", 0));
     CHECK(resolves(&files, KERNEL_AT_FDCWD, "./a/../c/", 0, "root", "/home", "c", 1));
     CHECK(resolves(&files, KERNEL_AT_FDCWD, "../etc", 0, "root", "/", "etc", 0));
@@ -157,14 +157,29 @@ int main(void) {
     CHECK(fails(&files, KERNEL_AT_FDCWD, long_path, 0, -LINUX_ENAMETOOLONG));
 
     // Adding a mount moves table entries; the working directory follows its mount.
-    const KernelMount *cwd_mount = files.cwd.mount;
+    const KernelMount *cwd_mount = files.fs->cwd.mount;
     FakeFs tmp = {.name = "tmp"};
     CHECK(kernel_files_mount(&files, "/home/tmp", &fake_ops, &tmp, (KernelFsNode){0}, 0));
-    CHECK(files.cwd.mount != cwd_mount && !strcmp(files.cwd.mount->prefix, "/"));
+    CHECK(files.fs->cwd.mount != cwd_mount && !strcmp(files.fs->cwd.mount->prefix, "/"));
     CHECK(resolves(&files, KERNEL_AT_FDCWD, "tmp/x", 0, "tmp", "/", "x", 0));
 
-    // A file system takes back the nodes core/ held.
-    fake_node_release(&root, files.cwd.node);
+    // Sharing filesystem state preserves the cwd after the creator exits. Directory
+    // lookups through an FD still use the caller's own table.
+    GuestFdTable child_table;
+    guest_fd_table_init(&child_table);
+    KernelFiles child;
+    CHECK_EQ(kernel_files_inherit(&files, &child, &child_table, 1), 0);
+    CHECK(fails(&child, usr, "x", 0, -LINUX_EBADF));
+    int child_dir = open_dir(&child_table, &root, "/usr");
+    CHECK_EQ(kernel_files_fchdir(&child, child_dir), 0);
+    CHECK(resolves(&files, KERNEL_AT_FDCWD, "x", 0, "root", "/usr", "x", 0));
+    int released = root.released;
+    kernel_files_release(&files);
+    CHECK_EQ(root.released, released);
+    CHECK(resolves(&child, KERNEL_AT_FDCWD, "x", 0, "root", "/usr", "x", 0));
+    kernel_files_release(&child);
+    CHECK_EQ(root.released, released + 1);
+    guest_fd_close(&child_table, child_dir);
     for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd) guest_fd_close(&table, fd);
     return check_result();
 }
