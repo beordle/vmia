@@ -12,12 +12,11 @@ sysv-sem-undo
 sysv-msg-fork
 mqueue
 # G9: another process's attributes and per-process limits and timers: prlimit of another pid is EPERM,
-# setpriority and setitimer are ENOSYS, setrlimit keeps only RLIMIT_CORE, no pidfd, /proc/PID/fd of
-# another process is EACCES.
+# setpriority is ENOSYS, setrlimit keeps only RLIMIT_CORE, no pidfd, /proc/PID/fd of another process is
+# EACCES. (A fork child's ITIMER_REAL, itimer-fork, passes.)
 prlimit-other
 priority-other
 rlimit-fork
-itimer-fork
 pidfd
 proc-other-fd
 # G10: inotify is an eventfd that never fires.
