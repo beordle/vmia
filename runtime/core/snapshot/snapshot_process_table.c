@@ -53,6 +53,7 @@ static void put_record(SnapshotWriter *out, uint32_t version, const KernelPidRec
     if (version >= 2) snapshot_put_u32(out, record->cred.user_namespace);
     snapshot_put_u64(out, record->identity);
     snapshot_put_u64(out, record->group_identity);
+    if (version >= 4) snapshot_put_string(out, record->darwin_login);
     if (record->parent_tid || record->leader_exited || record->children_user_ns || record->children_system_ns) {
         snapshot_put_u32(out, (uint32_t)record->parent_tid);
         snapshot_put_u32(out, record->leader_exited);
@@ -103,7 +104,10 @@ static void put_user_namespaces(SnapshotWriter *out, const KernelUserNamespaces 
 }
 
 uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table) {
-    return table->user_namespaces.last ? SNAPSHOT_PROCESS_TABLE_VERSION : 1;
+    if (table->darwin_boot_salt[0] || table->darwin_boot_salt[1] || table->hostname[0]) return 4;
+    for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
+        if (table->records[i].darwin_login[0]) return 4;
+    return table->user_namespaces.last ? 3 : 1;
 }
 
 void kernel_snapshot_put_process_table(SnapshotWriter *out, const KernelPidTable *table) {
@@ -131,6 +135,11 @@ void kernel_snapshot_put_process_table(SnapshotWriter *out, const KernelPidTable
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
         if (table->records[i].state != KERNEL_PID_FREE) put_record(out, version, &table->records[i], &table->programs[i]);
     snapshot_put_u64(out, table->last_identity);
+    if (version >= 4) {
+        snapshot_put_u64(out, table->darwin_boot_salt[0]);
+        snapshot_put_u64(out, table->darwin_boot_salt[1]);
+        snapshot_put_string(out, table->hostname);
+    }
     if (version >= 2) put_user_namespaces(out, &table->user_namespaces);
 }
 
@@ -190,6 +199,7 @@ static void get_record(SnapshotReader *in, uint32_t version, KernelPidRecord *re
     if (version != 2 && snapshot_more(in)) {
         record->identity = snapshot_get_u64(in);
         record->group_identity = snapshot_get_u64(in);
+        if (version >= 4) get_field(in, record->darwin_login, sizeof(record->darwin_login));
         if (snapshot_more(in)) {
             record->parent_tid = (int32_t)snapshot_get_u32(in);
             record->leader_exited = snapshot_get_u32(in);
@@ -460,6 +470,12 @@ int kernel_snapshot_get_process_table(SnapshotReader *in, uint32_t version, Kern
     *why = "";
     if (version > SNAPSHOT_PROCESS_TABLE_VERSION) return -LINUX_ENOTSUP;
     int error = version == 0 ? get_raw(in, table, why) : get_records(in, version, table, why);
+    if (!error && version >= 4) {
+        table->darwin_boot_salt[0] = snapshot_get_u64(in);
+        table->darwin_boot_salt[1] = snapshot_get_u64(in);
+        get_field(in, table->hostname, sizeof(table->hostname));
+        if ((error = in->error)) *why = "the guest boot identity is damaged";
+    }
     if (!error && version >= 2 && (error = get_user_namespaces(in, table))) *why = "user namespaces are damaged";
     if (error) return error;
     error = kernel_ptable_restore_identities(table);

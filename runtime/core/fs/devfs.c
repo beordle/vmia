@@ -14,22 +14,23 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef enum { DEVICE_NULL, DEVICE_ZERO, DEVICE_FULL, DEVICE_RANDOM } DeviceKind;
+typedef enum { DEVICE_NULL, DEVICE_ZERO, DEVICE_FULL, DEVICE_RANDOM, DEVICE_CONSOLE } DeviceKind;
 
 static const struct {
     const char *name;
     DeviceKind kind;
-    uint32_t minor; // major 1, the memory devices
+    uint32_t major, minor;
     uint64_t ino;
 } devices[] = {
-    {"null", DEVICE_NULL, 3, 100},   {"zero", DEVICE_ZERO, 5, 101},     {"full", DEVICE_FULL, 7, 102},
-    {"urandom", DEVICE_RANDOM, 9, 103}, {"random", DEVICE_RANDOM, 8, 104},
+    {"null", DEVICE_NULL, 1, 3, 100}, {"zero", DEVICE_ZERO, 1, 5, 101}, {"full", DEVICE_FULL, 1, 7, 102},
+    {"urandom", DEVICE_RANDOM, 1, 9, 103}, {"random", DEVICE_RANDOM, 1, 8, 104},
+    {"console", DEVICE_CONSOLE, 5, 1, 109},
 };
 enum { DEVICE_COUNT = sizeof(devices) / sizeof(devices[0]) };
 
-static int device_index(const char *name) {
+static int device_index(const KernelDevFs *fs, const char *name) {
     for (int i = 0; i < DEVICE_COUNT; ++i)
-        if (!strcmp(name, devices[i].name)) return i;
+        if (!strcmp(name, devices[i].name) && (devices[i].kind != DEVICE_CONSOLE || fs->write_console)) return i;
     return -1;
 }
 
@@ -74,8 +75,8 @@ static int tty_path(const KernelDevFs *fs, const char *name) {
 
 // Whether devfs defines `name` (a path below /dev) itself. The rest of /dev, terminals among
 // them, are the host's devices.
-static int defines(const char *name) {
-    return !*name || device_index(name) >= 0 || magic_link(name) != -1 || tun_path(name) || fuse_path(name);
+static int defines(const KernelDevFs *fs, const char *name) {
+    return !*name || device_index(fs, name) >= 0 || magic_link(name) != -1 || tun_path(name) || fuse_path(name);
 }
 
 // ---- Device files -----------------------------------------------------------------------------
@@ -84,7 +85,7 @@ static int defines(const char *name) {
 // those (core/fd/shared_status.h; the identity is the device's index).
 typedef struct {
     int index;
-    int (*get_random)(void *buffer, size_t length);
+    const KernelDevFs *fs;
     KernelSharedStatus status;
 } Device;
 
@@ -98,15 +99,16 @@ static int64_t device_read(void *object, void *buffer, size_t length, unsigned o
     if (!length) return 0;
     switch (devices[device->index].kind) {
     case DEVICE_NULL:
+    case DEVICE_CONSOLE:
         return 0;
     case DEVICE_ZERO:
     case DEVICE_FULL:
         memset(buffer, 0, length);
         return (int64_t)length;
     case DEVICE_RANDOM: {
-        if (!device->get_random) return -LINUX_EIO;
+        if (!device->fs->get_random) return -LINUX_EIO;
         size_t chunk = length > 256 * 1024 ? 256 * 1024 : length;
-        int error = device->get_random(buffer, chunk);
+        int error = device->fs->get_random(buffer, chunk);
         return error ? error : (int64_t)chunk;
     }
     }
@@ -114,10 +116,11 @@ static int64_t device_read(void *object, void *buffer, size_t length, unsigned o
 }
 
 static int64_t device_write(void *object, const void *buffer, size_t length, unsigned open_flags) {
-    (void)buffer; (void)open_flags;
+    (void)open_flags;
     Device *device = object;
     unsigned flags = device_flags(device);
     if ((flags & KOPEN_PATH) || (flags & KOPEN_ACCMODE) == KOPEN_RDONLY) return -LINUX_EBADF;
+    if (devices[device->index].kind == DEVICE_CONSOLE) return device->fs->write_console(buffer, length);
     return devices[device->index].kind == DEVICE_FULL ? -LINUX_ENOSPC : (int64_t)length;
 }
 
@@ -143,9 +146,9 @@ static int device_set_flags(void *object, unsigned flags) {
 static void device_stat_of(int index, KernelStat *out) {
     memset(out, 0, sizeof(*out));
     out->ino = devices[index].ino;
-    out->mode = 0020666u;
+    out->mode = devices[index].kind == DEVICE_CONSOLE ? 0020600u : 0020666u;
     out->nlink = 1;
-    out->rdev_major = 1;
+    out->rdev_major = devices[index].major;
     out->rdev_minor = devices[index].minor;
     out->rdev = ((uint64_t)out->rdev_major << 8) | out->rdev_minor;
     out->blksize = 4096;
@@ -212,9 +215,10 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         for (unsigned port = 1; port <= KERNEL_SERIAL_PORTS; ++port)
             serial_count += kernel_serial_has(fs->serial.ports, port);
         bool camera = kernel_camera_generation(current_instance()) != 0;
-        KernelDirEntry *entries = malloc((count + serial_count + (unsigned)camera) * sizeof(*entries));
+        KernelDirEntry *entries = malloc((count + serial_count + (unsigned)camera + (fs->write_console != NULL)) * sizeof(*entries));
         if (!entries) return -LINUX_ENOMEM;
         memcpy(entries, fixed, sizeof(fixed));
+        if (fs->write_console) entries[count++] = (KernelDirEntry){"console", 109, KERNEL_DT_CHR};
         for (unsigned port = 1; port <= KERNEL_SERIAL_PORTS; ++port) {
             if (!kernel_serial_has(fs->serial.ports, port)) continue;
             KernelStat info;
@@ -274,12 +278,12 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         *out = (KernelOpened){0};
         return fs->serial.open ? fs->serial.open(fs->serial.context, serial, kflags, &out->resource) : -LINUX_ENODEV;
     }
-    int index = device_index(name);
+    int index = device_index(fs, name);
     if (index < 0) return -LINUX_ENOENT;
     if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
     Device *device = calloc(1, sizeof(*device));
     if (!device) return -LINUX_ENOMEM;
-    *device = (Device){.index = index, .get_random = fs->get_random};
+    *device = (Device){.index = index, .fs = fs};
     kernel_shared_status_init(&device->status,
                               (unsigned)(kflags & (kflags & KOPEN_PATH ? KOPEN_PATH | KOPEN_NOFOLLOW
                                                                      : KOPEN_ACCMODE | KOPEN_NONBLOCK)),
@@ -302,7 +306,7 @@ static int devfs_stat(void *instance, KernelFsNode dir, const char *relative, in
         out->nlink = 2;
         return 0;
     }
-    int index = device_index(name);
+    int index = device_index(fs, name);
     if (index >= 0) {
         device_stat_of(index, out);
         return 0;
@@ -353,7 +357,7 @@ static int64_t devfs_readlink(void *instance, KernelFsNode dir, const char *rela
     if (error) return error;
     int fd = magic_link(name);
     if (fd < 0 || fd > 2) {
-        int defined = defines(name) || kernel_serial_has(fs->serial.ports, kernel_serial_port(name)) ||
+        int defined = defines(fs, name) || kernel_serial_has(fs->serial.ports, kernel_serial_port(name)) ||
                       (!strcmp(name, "video0") && kernel_camera_generation(current_instance()));
         return defined ? -LINUX_EINVAL : -LINUX_ENOENT;
     }
@@ -389,13 +393,14 @@ static int devfs_adopt_description(void *fs_instance, struct Instance *instance,
     if (!device) return -LINUX_ENOMEM;
     int error = kernel_shared_status_adopt(&device->status, instance, id);
     uint64_t index = error ? 0 : kernel_shared_status_identity(&device->status);
-    if (!error && index >= DEVICE_COUNT) error = -LINUX_ESTALE;
+    if (!error && (index >= DEVICE_COUNT || (devices[index].kind == DEVICE_CONSOLE && !fs->write_console)))
+        error = -LINUX_ESTALE;
     if (error) {
         free(device);
         return error;
     }
     device->index = (int)index;
-    device->get_random = fs->get_random;
+    device->fs = fs;
     *out = (GuestFdResource){.metadata = device, .kind = GUEST_FILE_KERNEL, .ops = &device_ops};
     return 0;
 }

@@ -17,14 +17,18 @@
 #include <stdio.h>
 #include <string.h>
 
-int64_t uname_guest(const GuestMemory *memory, GuestAddress address, const char *machine) {
+int64_t uname_guest(KernelTask *task, GuestAddress address, const char *machine) {
+    const GuestMemory *memory = task->process->memory;
     LinuxUtsname fields = {
         .sysname = "Linux",
         .release = "6.6.0",
         .version = "#1",
     };
     // The node and domain names are the guest's network identity's (core/net/identity.h).
-    snprintf(fields.nodename, sizeof(fields.nodename), "%s", kernel_net_identity.hostname);
+    char hostname[KERNEL_HOSTNAME_BYTES] = {0};
+    kernel_ptable_hostname(kernel_cred_table(task->process), hostname, 0);
+    const char *name = hostname[0] ? hostname : kernel_net_identity.hostname;
+    snprintf(fields.nodename, sizeof(fields.nodename), "%.*s", (int)sizeof(fields.nodename) - 1, name);
     snprintf(fields.domainname, sizeof(fields.domainname), "%s", kernel_net_identity.domainname);
     memcpy(fields.machine, machine, strlen(machine) + 1);
     if (guest_memory_prefix(memory, address, sizeof(fields), GUEST_WRITE) != sizeof(fields))

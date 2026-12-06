@@ -257,7 +257,53 @@ static void check_version_0(uint32_t table_version) {
     free(data);
 }
 
+static void check_darwin_process_state(void) {
+    KernelPidTable *records = empty_table();
+    KernelProcessTable table;
+    kernel_ptable_attach(&table, records, NULL, NULL);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 501, "/sbin/launchd"), 1);
+    char login[KERNEL_DARWIN_LOGIN_BYTES] = "root", child_login[KERNEL_DARWIN_LOGIN_BYTES];
+    CHECK_EQ(kernel_ptable_darwin_login(&table, 1, login, 1), 0);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 1, SIGCHLD_, 600, 601, NULL), 2);
+    CHECK_EQ(kernel_ptable_darwin_login(&table, 2, child_login, 0), 0);
+    CHECK(!strcmp(login, child_login));
+    char hostname[KERNEL_HOSTNAME_BYTES] = "localhost";
+    CHECK_EQ(kernel_ptable_hostname(&table, hostname, 1), 0);
+    uint64_t salt[2] = {23, 47}, other[2] = {71, 95};
+    kernel_ptable_darwin_boot_salt(&table, salt);
+    kernel_ptable_darwin_boot_salt(&table, other);
+    CHECK_EQ(other[0], 23);
+    CHECK_EQ(other[1], 47);
+
+    Stream stream = {0};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, collect, &stream);
+    snapshot_begin(&writer, SECTION, 0);
+    CHECK_EQ(kernel_snapshot_process_table_version(records), 4);
+    kernel_snapshot_put_process_table(&writer, records);
+    snapshot_end(&writer);
+    CHECK_EQ(snapshot_writer_finish(&writer), 0);
+    snapshot_writer_release(&writer);
+    SnapshotReader reader, payload;
+    uint32_t type, flags;
+    CHECK_EQ(snapshot_reader_init(&reader, stream.data, stream.size), 0);
+    CHECK_EQ(snapshot_next(&reader, &type, &flags, &payload), 1);
+    int error;
+    KernelPidTable *restored = read_payload(payload.data, payload.size, 4, &error);
+    CHECK_EQ(error, 0);
+    CHECK_EQ(restored->darwin_boot_salt[0], 23);
+    CHECK_EQ(restored->darwin_boot_salt[1], 47);
+    CHECK(!strcmp(restored->hostname, hostname));
+    kernel_ptable_attach(&table, restored, NULL, NULL);
+    CHECK_EQ(kernel_ptable_darwin_login(&table, 2, child_login, 0), 0);
+    CHECK(!strcmp(login, child_login));
+    free(restored);
+    free(stream.data);
+    free(records);
+}
+
 int main(void) {
+    check_darwin_process_state();
     check_version_1();
     check_version_0(2);
     check_version_0(3);

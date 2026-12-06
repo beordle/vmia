@@ -192,6 +192,15 @@ static void set_action(KernelProcess *process, int signal, LinuxSigAction action
     }
 }
 
+void kernel_signal_default_mask(KernelTask *task, uint64_t mask) {
+    mask &= ~KERNEL_SIGNAL_UNBLOCKABLE;
+    while (mask) {
+        int signal = __builtin_ctzll(mask) + 1;
+        set_action(task->process, signal, (LinuxSigAction){0});
+        mask &= mask - 1;
+    }
+}
+
 int64_t kernel_sigaction(KernelTask *task, uint64_t signal, uint64_t act, uint64_t oldact, uint64_t sigsetsize) {
     const GuestMemory *memory = task->process->memory;
     if (sigsetsize != sizeof(uint64_t) || signal < 1 || signal > 64) return -LINUX_EINVAL;
@@ -888,8 +897,12 @@ int64_t kernel_sigsuspend(KernelTask *task, uint64_t mask, uint64_t sigsetsize) 
     uint64_t wait_mask;
     if (sigsetsize != sizeof(uint64_t)) return -LINUX_EINVAL;
     if (guest_copy_in(process->memory, mask, &wait_mask, sizeof(wait_mask))) return -LINUX_EFAULT;
-    task->saved_mask = kernel_signal_swap_mask(task, wait_mask);
-    task->has_saved_mask = 1;
+    return kernel_sigsuspend_mask(task, wait_mask);
+}
+
+int64_t kernel_sigsuspend_mask(KernelTask *task, uint64_t mask) {
+    if (!delivers(task->process)) return -LINUX_ENOSYS;
+    kernel_signal_wait_mask_begin(task, mask);
     return wait_deliverable(task);
 }
 

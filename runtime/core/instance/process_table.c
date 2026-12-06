@@ -112,6 +112,27 @@ void kernel_ptable_unlock_word(_Atomic uint32_t *word) { atomic_store_explicit(w
 static void lock(KernelProcessTable *table) { kernel_ptable_lock_word(table, &table->records->lock); }
 static void unlock(KernelProcessTable *table) { kernel_ptable_unlock_word(&table->records->lock); }
 
+int kernel_ptable_hostname(KernelProcessTable *table, char hostname[KERNEL_HOSTNAME_BYTES], int set) {
+    if (!table) return -LINUX_ENOSYS;
+    lock(table);
+    if (set) memcpy(table->records->hostname, hostname, KERNEL_HOSTNAME_BYTES);
+    else memcpy(hostname, table->records->hostname, KERNEL_HOSTNAME_BYTES);
+    unlock(table);
+    return 0;
+}
+
+void kernel_ptable_darwin_boot_salt(KernelProcessTable *table, uint64_t salt[2]) {
+    lock(table);
+    uint64_t *shared = table->records->darwin_boot_salt;
+    if (!shared[0] && !shared[1]) {
+        shared[0] = salt[0];
+        shared[1] = salt[1];
+    }
+    salt[0] = shared[0];
+    salt[1] = shared[1];
+    unlock(table);
+}
+
 static void signal_group(KernelProcessTable *table, int32_t pgid, int signal);
 
 static void add_hangup(Notices *notices, int32_t pgid, int cont) {
@@ -547,6 +568,7 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
             record->pgid = creator->pgid;
             record->group_identity = creator->group_identity;
             record->sid = creator->sid;
+            memcpy(record->darwin_login, creator->darwin_login, sizeof(record->darwin_login));
             record->terminal = creator->terminal;
             record->cred = creator->cred;
             record->pid_namespace = creator->pid_namespace;
@@ -1934,6 +1956,21 @@ int32_t kernel_ptable_wait(KernelProcessTable *table, struct KernelTask *task, i
 }
 
 // ---- Process groups, sessions and terminals -----------------------------------------------------
+
+int kernel_ptable_darwin_login(KernelProcessTable *table, int32_t pid,
+                              char login[KERNEL_DARWIN_LOGIN_BYTES], int set) {
+    if (!table) return -LINUX_ESRCH;
+    lock(table);
+    KernelPidRecord *process = live_process(table->records, pid);
+    if (process && set) {
+        FOR_EACH_PROCESS(table->records, record)
+            if (record->sid == process->sid) memcpy(record->darwin_login, login, KERNEL_DARWIN_LOGIN_BYTES);
+    } else if (process) {
+        memcpy(login, process->darwin_login, KERNEL_DARWIN_LOGIN_BYTES);
+    }
+    unlock(table);
+    return process ? 0 : -LINUX_ESRCH;
+}
 
 // Makes `process` the leader of a new session and group (setsid).
 static int enter_session(KernelPidTable *records, KernelPidRecord *process) {

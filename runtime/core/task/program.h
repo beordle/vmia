@@ -12,10 +12,11 @@
 #include "core/task/sys_exec.h"
 #include "core/fs/builtin.h"
 #include "core/mm/image.h"
+#include "abi/darwin/macho.h"
 
 typedef struct {
     int darwin_macho; // Darwin exec adapter supplies the image and initial stack.
-    uint8_t darwin_uuid[16];
+    DarwinExecutable darwin_executable;
     KernelExec exec;  // the program file, argv and envp (sys_exec.h)
     ElfImage image;   // planned from exec.contents
     KernelFileBytes interpreter_contents;

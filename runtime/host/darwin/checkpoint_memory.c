@@ -11,6 +11,25 @@
 static const uint64_t base = UINT64_C(0x8000000000);
 static const size_t capacity = UINT64_C(8) << 30;
 static uint64_t next;
+static mach_vm_address_t window;
+static size_t window_size;
+
+// Keep guest fixed addresses distinct from the host allocator's own reservations.
+void *darwin_guest_window_init(size_t size) {
+    mach_vm_address_t address = UINT64_C(512) << 30;
+    if (mach_vm_map(mach_task_self(), &address, size, 0, VM_FLAGS_ANYWHERE, MEMORY_OBJECT_NULL, 0,
+                    FALSE, VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_COPY) != KERN_SUCCESS)
+        return MAP_FAILED;
+    window = address;
+    window_size = size;
+    return (void *)(uintptr_t)address;
+}
+
+void darwin_guest_window_reset(void) {
+    if (window) mach_vm_deallocate(mach_task_self(), window, window_size);
+    window = 0;
+    window_size = 0;
+}
 
 int darwin_checkpoint_memory_init(void) {
     mach_vm_address_t address = base;
@@ -29,7 +48,28 @@ int darwin_checkpoint_memory_contains(uint64_t start, size_t size) {
 }
 
 void *darwin_guest_map(void *hint, size_t size, int protection, int flags, int fd, off_t offset) {
-    if (!next) return mmap(hint, size, protection, flags, fd, offset);
+    if (!next) {
+        if (!window || (flags & MAP_FIXED)) return mmap(hint, size, protection, flags, fd, offset);
+        // Identity-mapped guest allocations, including the stack, must be above the redirected window.
+        mach_vm_address_t address = (uintptr_t)hint >= window_size ? (uintptr_t)hint : window_size;
+        if (mach_vm_map(mach_task_self(), &address, size, 0, VM_FLAGS_ANYWHERE, MEMORY_OBJECT_NULL, 0,
+                        FALSE, VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_COPY) != KERN_SUCCESS) {
+            errno = ENOMEM;
+            return MAP_FAILED;
+        }
+        if (address < window_size) {
+            mach_vm_deallocate(mach_task_self(), address, size);
+            errno = ENOMEM;
+            return MAP_FAILED;
+        }
+        void *mapped = mmap((void *)(uintptr_t)address, size, protection, flags | MAP_FIXED, fd, offset);
+        if (mapped == MAP_FAILED) {
+            int error = errno;
+            mach_vm_deallocate(mach_task_self(), address, size);
+            errno = error;
+        }
+        return mapped;
+    }
     uint64_t start = (uintptr_t)hint;
     if (!(flags & MAP_FIXED)) {
         size_t mask = (size_t)getpagesize() - 1;
@@ -43,7 +83,8 @@ void *darwin_guest_map(void *hint, size_t size, int protection, int flags, int f
 }
 
 int darwin_guest_unmap(void *address, size_t size) {
-    if (!next) return munmap(address, size);
+    if (!next && (!window || (uintptr_t)address - window >= window_size)) return munmap(address, size);
+    // Hold the host backing address even when the corresponding guest mapping goes away.
     return darwin_guest_map(address, size, PROT_NONE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED ? -1 : 0;
 }
 

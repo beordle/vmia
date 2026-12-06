@@ -46,6 +46,8 @@
 enum {
     FN_GUARD_BYTES = 64 * 1024,
     FN_LOW_WINDOW = UINT64_C(1) << 32,
+    FN_DARWIN_WINDOW_BITS = 36,
+    FN_DARWIN_WINDOW_TAIL_BITS = 30, // ARM64 commpage nesting region
     FN_TRANSLATED_STACK_SIZE = 8 << 20,
     FN_DISPATCH_STACK_SIZE = 1 << 18,
     FN_SIGNAL_STACK_SIZE = 1 << 16,
@@ -77,6 +79,7 @@ static struct {
     uintptr_t reservation;
     size_t reservation_size;
     uintptr_t fixed_bias;
+    unsigned fixed_window_bits;
     uint64_t syscalls;
     unsigned next_tid, threads;
     int diagnostic_fd, trace, seccomp_trace, active, watch_enabled;
@@ -211,7 +214,8 @@ const char *fixed_native_install(GuestMemory *memory, const KernelProgram *image
     engine.darwin_image = image->darwin_macho;
     kernel_darwin_reset(&darwin_guest_process()->darwin, &darwin_guest_primitives);
     if (engine.darwin_image)
-        memcpy(darwin_guest_process()->darwin.executable_uuid, image->darwin_uuid, sizeof(image->darwin_uuid));
+        memcpy(darwin_guest_process()->darwin.executable_uuid, image->darwin_executable.uuid,
+               sizeof(image->darwin_executable.uuid));
     size_t page = memory->page_size;
     if (page != FN_PAGE_SIZE) return "fixed native engine requires 16 KiB host pages";
     const unsigned char *program_bytes = program_file.bytes->data;
@@ -281,17 +285,27 @@ const char *fixed_native_install(GuestMemory *memory, const KernelProgram *image
         img_start = memory->fixed_start;
         img_end = memory->fixed_end;
     } else {
+        if (engine.darwin_image && !darwin_checkpoint_memory_active()) {
+            const size_t size = (UINT64_C(1) << FN_DARWIN_WINDOW_BITS) -
+                                (UINT64_C(1) << FN_DARWIN_WINDOW_TAIL_BITS);
+            unsigned char *backing = darwin_guest_window_init(size);
+            if (backing == MAP_FAILED) {
+                free(regions);
+                return "cannot reserve guest fixed-address window";
+            }
+            engine.reservation = (uintptr_t)backing;
+            engine.reservation_size = size;
+            engine.fixed_bias = (uintptr_t)backing;
+            engine.fixed_window_bits = FN_DARWIN_WINDOW_BITS;
+            memory->fixed_start = 0;
+            memory->fixed_end = size;
+            memory->fixed_backing = backing;
+        }
         uint64_t prog_bias = 0;
         const char *err = load_interpreter_segments(memory, program, &program_file, page, regions, &prog_bias);
         if (err) { free(regions); return err; }
         prog_view.entry.value += prog_bias;
         prog_view.phdr.value += prog_bias;
-        engine.reservation = 0;
-        engine.reservation_size = 0;
-        engine.fixed_bias = 0;
-        memory->fixed_start = 0;
-        memory->fixed_end = 0;
-        memory->fixed_backing = NULL;
         img_start = regions[0].start.value;
         GuestRegion last = regions[program->region_count - 1];
         img_end = last.start.value + last.size;
@@ -343,6 +357,12 @@ const char *fixed_native_install(GuestMemory *memory, const KernelProgram *image
     }
     uint64_t random[4];
     arc4random_buf(random, sizeof(random));
+    uint64_t boot_salt[2] = {0};
+    if (engine.darwin_image && image->darwin_executable.has_cdhash) {
+        arc4random_buf(boot_salt, sizeof(boot_salt));
+        KernelProcessTable *table = kernel_cred_table(darwin_guest_process());
+        if (table) kernel_ptable_darwin_boot_salt(table, boot_salt);
+    }
     // The guest is shown the CPU the translator's ID registers also show.
     GuestCpuBaseline baseline = darwin_checkpoint_memory_active() ? GUEST_CPU_ARMV8_CRYPTO_LSE :
                                 guest_cpu_default_baseline(GUEST_AARCH64);
@@ -353,18 +373,24 @@ const char *fixed_native_install(GuestMemory *memory, const KernelProgram *image
     guest_cpu_auxv(&engine.cpu, &cpu_aux);
     const KernelExec *exec = &image->exec;
     int stack_error = engine.darwin_image ? darwin_macho_stack(memory->stack, stack, prog_view.phdr.value, interpreter_file.bytes->data != NULL,
-                           exec->path, exec->argc, exec->argv, exec->envc, exec->envp, page, random, sp) :
+                           exec->path, exec->argc, exec->argv, exec->envc, exec->envp, page, random,
+                           &image->darwin_executable, boot_salt, sp) :
         guest_initial_stack(&prog_view, memory->stack, stack, page, (GuestAddress){loader_bias}, vdso_addr,
                             &cpu_aux, (const unsigned char *)random,
                             exec->path, exec->argc, exec->argv, exec->envc, exec->envp, sp);
     if (stack_error) return "guest arguments exceed stack capacity";
     *entry = interpreter_file.bytes->data ? (GuestAddress){interpreter->entry.value + loader_bias} : prog_view.entry;
     if (engine.darwin_image && engine.trace)
-        dprintf(engine.diagnostic_fd, "elfrun Mach-O header=%#llx dyld_bias=%#llx entry=%#llx\n",
-                (unsigned long long)prog_view.phdr.value, (unsigned long long)loader_bias,
+        dprintf(engine.diagnostic_fd, "elfrun Mach-O path=%s header=%#llx dyld_bias=%#llx entry=%#llx\n",
+                exec->path, (unsigned long long)prog_view.phdr.value, (unsigned long long)loader_bias,
                 (unsigned long long)entry->value);
     darwin_guest_image(img_start, img_end - img_start, img_end);
     return NULL;
+}
+
+int64_t fixed_native_console_write(const void *buffer, size_t length) {
+    ssize_t written = write(engine.diagnostic_fd, buffer, length);
+    return written < 0 ? -darwin_linux_errno(errno) : written;
 }
 
 void fixed_native_set_pending_exec(GuestAddress sp, GuestAddress entry) {
@@ -387,10 +413,12 @@ void fixed_native_reset(GuestMemory *memory) {
         darwin_guest_unmap((void *)(uintptr_t)r.start.value, (size_t)r.size);
     }
     if (engine.reservation) {
-        munmap((void *)engine.reservation, engine.reservation_size);
+        if (engine.fixed_window_bits) darwin_guest_window_reset();
+        else munmap((void *)engine.reservation, engine.reservation_size);
         engine.reservation = 0;
         engine.reservation_size = 0;
         engine.fixed_bias = 0;
+        engine.fixed_window_bits = 0;
     }
     if (memory->stack.size) {
         darwin_guest_unmap((void *)(uintptr_t)(memory->stack.start.value - memory->page_size),
@@ -744,6 +772,8 @@ static int64_t finish_inline_vfork(DarwinThread *state, GuestContext *regs, int6
 void fixed_native_fork_child(int host_writes) {
     DarwinThread *state = running_thread();
     // XNU drops the JIT mappings. Only the calling thread survived the fork.
+    // The inherited dispatch source belongs to the parent's libdispatch queues.
+    engine.memory_pressure_source = NULL;
     pthread_mutex_init(engine.lock, NULL);
     pthread_cond_init(&engine.translated, NULL);
     pthread_mutex_lock(engine.lock);
@@ -807,6 +837,7 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     pthread_mutex_lock(engine.lock);
     aarch64_shadow_leave_locked(arch);
     kernel_current = task;
+    task->syscall_host = &darwin_guest_host;
     ++engine.syscalls;
 
     DarwinThreadStart continuation = {0};
@@ -838,6 +869,11 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     if (number != 59 || engine.threads == 1)
         result = kernel_darwin_syscall(task, &darwin_guest_host, &darwin_guest_primitives,
                                       number, arch->saved_x, &arch->tls, &continuation);
+    if (number == 2 && result.value >= 0) {
+        if (!result.value) fixed_native_fork_child(0);
+        // Darwin's fork wrapper selects the child's zero return using the second result.
+        arch->saved_x[1] = result.value == 0;
+    }
     if (engine.trace && number == -47)
         dprintf(engine.diagnostic_fd,
                 "elfrun Mach msg2 id=%u destination=%u reply=%u receive=%u capacity=%u\n",
@@ -1275,6 +1311,8 @@ static KernelTask *task_of_state(AArch64ThreadState *state) { return &((DarwinTh
 // .memory and .watch are set as the engine starts (fixed_native_run).
 static AArch64ShadowHost shadow_host = {
     .fixed_bias = &engine.fixed_bias,
+    .fixed_window_bits = &engine.fixed_window_bits,
+    .fixed_window_tail_bits = FN_DARWIN_WINDOW_TAIL_BITS,
     .darwin_syscalls = &engine.darwin_image,
     .cpu = &engine.cpu,
     .isa = &engine.isa,

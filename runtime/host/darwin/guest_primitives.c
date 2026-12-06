@@ -2,6 +2,7 @@
 #include "fixed_native.h"
 #include "darwin_guest.h"
 #include "shared_cache.h"
+#include "checkpoint_memory.h"
 #include "core/errno_map.h"
 
 #include <errno.h>
@@ -55,6 +56,24 @@ static int host_remap_private(const GuestMemory *memory, uint64_t target, uint64
     vm_prot_t current, maximum;
     return mach_vm_remap(mach_task_self(), &destination, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
                          mach_task_self(), origin, TRUE, &current, &maximum, VM_INHERIT_SHARE);
+}
+
+static int host_reserve_guard_at(const GuestMemory *memory, uint64_t address, uint64_t size) {
+    if (darwin_checkpoint_memory_active()) return DARWIN_KERN_NOT_SUPPORTED;
+    if (memory->fixed_backing && address < memory->fixed_end) {
+        if (address < memory->fixed_start || size > memory->fixed_end - address)
+            return DARWIN_KERN_NO_SPACE;
+        // Core already verified that this part of the PROT_NONE backing has no guest mappings.
+        return DARWIN_KERN_SUCCESS;
+    }
+    mach_vm_address_t target = address;
+    return mach_vm_map(mach_task_self(), &target, size, 0, VM_FLAGS_FIXED, MEMORY_OBJECT_NULL, 0,
+                       FALSE, VM_PROT_NONE, VM_PROT_NONE, VM_INHERIT_COPY);
+}
+
+static void host_release_guard_at(const GuestMemory *memory, uint64_t address, uint64_t size) {
+    if (memory->fixed_backing && address >= memory->fixed_start && address < memory->fixed_end) return;
+    mach_vm_deallocate(mach_task_self(), address, size);
 }
 
 static int host_remap_shared(const GuestMemory *memory, uint64_t target, uint64_t source, uint64_t size,
@@ -235,6 +254,7 @@ static int host_windowserver_connect(uint32_t server, uint32_t *endpoint) {
 }
 
 const DarwinHost darwin_guest_primitives = {
+    .spawn = darwin_guest_spawn,
     .sysctl_mib = host_mib,
     .sysctl_read = host_sysctl,
     .host_priorities = host_priorities,
@@ -255,6 +275,8 @@ const DarwinHost darwin_guest_primitives = {
     .display_receiver_adopt = host_display_receiver_adopt,
     .display_receiver_close = host_display_receiver_close,
     .map_memory_entry = host_map_memory_entry,
+    .reserve_guard_at = host_reserve_guard_at,
+    .release_guard_at = host_release_guard_at,
     .remap_private = host_remap_private,
     .remap_shared = host_remap_shared,
     .service_release = host_service_release,

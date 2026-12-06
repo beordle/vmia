@@ -48,6 +48,21 @@ typedef struct {
 } DarwinWorkqueue;
 
 typedef struct {
+    int32_t type, fd, flags_or_target;
+    uint16_t mode;
+    char path[1024];
+} DarwinSpawnFileAction;
+
+typedef struct {
+    uint64_t exec[6];
+    uint16_t flags;
+    uint32_t default_signals, signal_mask;
+    uint32_t file_count;
+    DarwinSpawnFileAction *files;
+} DarwinSpawnRequest;
+
+typedef struct {
+    int64_t (*spawn)(struct KernelTask *task, const DarwinSpawnRequest *request);
     int (*sysctl_mib)(const char *name, int *mib, size_t *count);
     int (*sysctl_read)(const char *name, void *data, size_t *size);
     int (*host_priorities)(int32_t result[8]);
@@ -70,6 +85,8 @@ typedef struct {
     void (*display_receiver_close)(uintptr_t receiver);
     int (*map_memory_entry)(uint32_t endpoint, uint64_t address, uint64_t size, uint64_t offset,
                               uint32_t protection, uint32_t maximum);
+    int (*reserve_guard_at)(const GuestMemory *memory, uint64_t address, uint64_t size); // exact, with no replacement
+    void (*release_guard_at)(const GuestMemory *memory, uint64_t address, uint64_t size);
     int (*remap_private)(const GuestMemory *memory, uint64_t target, uint64_t source, uint64_t size);
     int (*remap_shared)(const GuestMemory *memory, uint64_t target, uint64_t source, uint64_t size,
                         uint32_t *maximum);
@@ -110,10 +127,11 @@ typedef struct {
 
 typedef struct {
     uint64_t shared_cache_base;
-    uint32_t next_port, host_refs, bootstrap_refs;
+    uint32_t next_port, host_refs, bootstrap_refs, bootstrap_cleared;
     uint32_t clock_refs[2];
+    uint32_t registered_ports[3];
     uint32_t restartable_count, restartable_sync;
-    uint32_t audit_graphics;
+    uint32_t audit_graphics, audit_refs;
     uint32_t last_activity_id;
     uint8_t executable_uuid[16];
     DarwinRestartableRange restartable[64];
@@ -127,6 +145,7 @@ GuestSyscallResult kernel_darwin_syscall(struct KernelTask *task, const GuestHos
                                         int64_t number, const uint64_t args[8], uint64_t *tls,
                                         DarwinThreadStart *continuation);
 int darwin_abi_errno(int error);
+int kernel_darwin_spawn_apply(struct KernelTask *task, const GuestHost *host, const DarwinSpawnRequest *request);
 uint64_t kernel_darwin_recover_pc(struct KernelTask *task, uint64_t pc);
 void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin);
 uint32_t kernel_darwin_thread_port(DarwinAbiState *state);

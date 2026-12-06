@@ -15,16 +15,16 @@ enum {
     DARWIN_MAP_SHARED = 1, DARWIN_MAP_PRIVATE = 2, DARWIN_MAP_FIXED = 0x10,
     DARWIN_MAP_ANON = 0x1000, DARWIN_MAP_UNIX03 = 0x40000,
     DARWIN_PROT_DEFAULT = 3, DARWIN_PROT_ALL = 7,
-    DARWIN_VM_FLAGS_ANYWHERE = 1, DARWIN_VM_FLAGS_RANDOM_ADDR = 8,
+    DARWIN_VM_FLAGS_ANYWHERE = 1, DARWIN_VM_FLAGS_RANDOM_ADDR = 8, DARWIN_VM_FLAGS_OVERWRITE = 0x4000,
     DARWIN_VM_ALIAS_MASK = 0xff000000u,
     DARWIN_KERN_SUCCESS = 0, DARWIN_KERN_INVALID_ADDRESS = 1,
     DARWIN_KERN_PROTECTION_FAILURE = 2, DARWIN_KERN_NO_SPACE = 3,
     DARWIN_KERN_INVALID_ARGUMENT = 4, DARWIN_KERN_FAILURE = 5, DARWIN_KERN_NOT_SUPPORTED = 46,
     DARWIN_KERN_ALREADY_IN_SET = 11, DARWIN_KERN_NOT_IN_SET = 12,
-    DARWIN_KERN_ABORTED = 14, DARWIN_KERN_INVALID_NAME = 15, DARWIN_KERN_INVALID_RIGHT = 17,
+    DARWIN_KERN_DENIED = 53, DARWIN_KERN_ABORTED = 14, DARWIN_KERN_INVALID_NAME = 15, DARWIN_KERN_INVALID_RIGHT = 17,
     DARWIN_KERN_ALREADY_WAITING = 30, DARWIN_KERN_TERMINATED = 37, DARWIN_KERN_OPERATION_TIMED_OUT = 49,
     DARWIN_MACH_SEND_INVALID_DEST = 0x10000003, DARWIN_MACH_PORT_NULL = 0,
-    DARWIN_TASK_SELF = 0x103, DARWIN_HOST_SELF = 0x104, DARWIN_THREAD_SELF = 0x10b,
+    DARWIN_TASK_SELF = 0x103, DARWIN_HOST_SELF = 0x104, DARWIN_THREAD_SELF = 0x10b, DARWIN_AUDIT_SESSION = 0x10c,
     DARWIN_SYSTEM_CLOCK = 0x106, DARWIN_CALENDAR_CLOCK = 0x107,
     DARWIN_BOOTSTRAP = 0x108,
     DARWIN_CTL_MAXNAME = 12, DARWIN_PATH_MAX = 1024,
@@ -81,6 +81,23 @@ typedef struct {
 } DarwinProcUniqueInfo;
 
 _Static_assert(sizeof(DarwinProcUniqueInfo) == 56, "Darwin proc unique identifier info");
+
+typedef struct {
+    uint32_t flags, status, exit_status, pid, parent_pid;
+    uint32_t uid, gid, real_uid, real_gid, saved_uid, saved_gid, reserved;
+    char comm[16], name[32];
+    uint32_t open_files, pgid, job_count, terminal, foreground_pgid;
+    int32_t nice;
+    uint64_t start_seconds, start_microseconds;
+} DarwinProcBsdInfo;
+
+typedef struct {
+    DarwinProcBsdInfo bsd;
+    DarwinProcUniqueInfo unique;
+} DarwinProcBsdUniqueInfo;
+
+_Static_assert(sizeof(DarwinProcBsdInfo) == 136 && sizeof(DarwinProcBsdUniqueInfo) == 192,
+               "Darwin proc BSD info layout");
 
 typedef struct {
     uint64_t version, dispatch_queue_offset, main_qos;
