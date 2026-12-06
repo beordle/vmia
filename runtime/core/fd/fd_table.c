@@ -183,6 +183,80 @@ GuestFileDescription *guest_file_retain(GuestFileDescription *file) {
     return file;
 }
 
+GuestFileDescription *guest_file_try_retain(GuestFileDescription *file) {
+    unsigned count = __atomic_load_n(&file->references, __ATOMIC_RELAXED);
+    while (count)
+        if (__atomic_compare_exchange_n(&file->references, &count, count + 1, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return file;
+    return NULL;
+}
+
+// ---- A process's wrappers of the instance's open file descriptions ---------------------------------
+
+static void spin_lock(uint32_t *word) {
+    while (__atomic_exchange_n(word, 1, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(word, __ATOMIC_RELAXED)) {
+#if defined(__x86_64__) || defined(__i386__)
+            __asm__ volatile("pause");
+#elif defined(__aarch64__)
+            __asm__ volatile("yield");
+#endif
+        }
+    }
+}
+
+static void spin_unlock(uint32_t *word) { __atomic_store_n(word, 0, __ATOMIC_RELEASE); }
+
+void guest_description_files_init(GuestDescriptionFiles *files, GuestFileDescription **entries, uint32_t capacity) {
+    *files = (GuestDescriptionFiles){.entries = entries, .capacity = capacity};
+    kernel_mutex_init(&files->adopting);
+}
+
+void guest_description_files_forked(GuestDescriptionFiles *files) {
+    files->lock = 0;
+    kernel_mutex_init(&files->adopting);
+}
+
+void guest_description_files_destroy(GuestDescriptionFiles *files) { kernel_mutex_destroy(&files->adopting); }
+
+void guest_description_publish(GuestDescriptionFiles *files, uint32_t index, GuestFileDescription *wrapper) {
+    if (index >= files->capacity) return;
+    spin_lock(&files->lock);
+    files->entries[index] = wrapper;
+    spin_unlock(&files->lock);
+}
+
+void guest_description_forget(GuestDescriptionFiles *files, uint32_t index, const GuestFileDescription *wrapper) {
+    if (index >= files->capacity) return;
+    spin_lock(&files->lock);
+    if (files->entries[index] == wrapper) files->entries[index] = NULL;
+    spin_unlock(&files->lock);
+}
+
+// The entry goes (forget) before its wrapper is freed (release_file), and both under `lock` here:
+// a wrapper found under it is still memory, if perhaps one whose count reached zero.
+GuestFileDescription *guest_description_find(GuestDescriptionFiles *files, uint32_t index) {
+    if (index >= files->capacity) return NULL;
+    spin_lock(&files->lock);
+    GuestFileDescription *wrapper = files->entries[index];
+    if (wrapper) wrapper = guest_file_try_retain(wrapper);
+    spin_unlock(&files->lock);
+    return wrapper;
+}
+
+GuestFileDescription *guest_description_peek(const GuestDescriptionFiles *files, uint32_t index) {
+    return index < files->capacity ? __atomic_load_n(&files->entries[index], __ATOMIC_RELAXED) : NULL;
+}
+
+void guest_description_adopt_lock(GuestDescriptionFiles *files) {
+    if (kernel_mutex_trylock(&files->adopting)) return;
+    kernel_block_begin_current();
+    kernel_mutex_lock(&files->adopting);
+    kernel_block_end_current();
+}
+
+void guest_description_adopt_unlock(GuestDescriptionFiles *files) { kernel_mutex_unlock(&files->adopting); }
+
 static int written(int length, size_t cap) {
     return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
 }

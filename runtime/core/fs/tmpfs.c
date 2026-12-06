@@ -1150,7 +1150,7 @@ static void file_description_created(void *object, GuestFileDescription *wrapper
     file->wrapper = wrapper;
     Instance *instance = file->fs->instance;
     if (instance && instance->description_files && kernel_object_valid(file->description))
-        instance->description_files[file->description.index] = wrapper;
+        guest_description_publish(instance->description_files, file->description.index, wrapper);
 }
 
 // The description takes over the wrapper's existing inode and name references. The wrapper
@@ -1235,8 +1235,8 @@ static void file_release_locked(TmpFile *file) {
     file->released = 1;
     KernelTmpFs *fs = file->fs;
     if (kernel_object_valid(file->description)) {
-        GuestFileDescription **wrappers = fs->instance->description_files;
-        if (wrappers && wrappers[file->description.index] == file->wrapper) wrappers[file->description.index] = NULL;
+        if (fs->instance->description_files)
+            guest_description_forget(fs->instance->description_files, file->description.index, file->wrapper);
         kernel_object_put(fs->instance->objects, file->description);
         reap_descriptions(fs);
     } else if (!fs->table || fs->holder == fs->table->self) {
@@ -2340,11 +2340,11 @@ int kernel_tmpfs_adopt_description(Instance *instance, KernelObjectId id, const 
     return error;
 }
 
-int kernel_tmpfs_install_right(Instance *instance, GuestFdTable *files, KernelObjectId id, unsigned fd_flags) {
-    if (!instance || !instance->description_files || !id.index || id.index >= KERNEL_OBJECTS) return -LINUX_EINVAL;
+// Under the process's adopt lock (core/fd/fd_table.h).
+static int install_right_adopting(Instance *instance, GuestFdTable *files, KernelObjectId id, unsigned fd_flags) {
     // The receiver's receipt keeps this generation live. Use one local wrapper and one process hold.
-    GuestFileDescription *wrapper = instance->description_files[id.index];
-    if (wrapper) return guest_fd_add_file(files, guest_file_retain(wrapper), fd_flags);
+    GuestFileDescription *wrapper = guest_description_find(instance->description_files, id.index);
+    if (wrapper) return guest_fd_add_file(files, wrapper, fd_flags);
 
     KernelObjects *objects = instance->objects;
     int error = kernel_object_hold(objects, id, objects->processes->self, 0);
@@ -2356,6 +2356,14 @@ int kernel_tmpfs_install_right(Instance *instance, GuestFdTable *files, KernelOb
         return error;
     }
     return guest_fd_add(files, resource, fd_flags);
+}
+
+int kernel_tmpfs_install_right(Instance *instance, GuestFdTable *files, KernelObjectId id, unsigned fd_flags) {
+    if (!instance || !instance->description_files || !id.index || id.index >= KERNEL_OBJECTS) return -LINUX_EINVAL;
+    guest_description_adopt_lock(instance->description_files);
+    int fd = install_right_adopting(instance, files, id, fd_flags);
+    guest_description_adopt_unlock(instance->description_files);
+    return fd;
 }
 
 const char *kernel_tmpfs_name(const KernelTmpFs *fs) { return mount_of(fs)->name; }

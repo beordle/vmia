@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "core/host_sync.h"
 #include "core/scope.h"
 #include "core/types.h"
 
@@ -77,11 +78,12 @@ typedef struct KernelFileOps {
     uint8_t waits;
     // Nonzero: what KSYS_LOCK_PATH and KSYS_LOCK_FILE calls do with the open file (fstat, fstatfs,
     // getdents under the position lock, a path resolved from it as a directory; read, write, their
-    // vector and positioned forms, lseek) may run beside each other, as KernelFsOps.concurrent says
-    // of a file system: threads of one process then call these operations at once, on this object
-    // or another, and the object keeps its own state under locks of its own, as a Linux file does.
-    // Its release (close, the last reference) may then come in any of these calls. Without it, such
-    // a call runs again holding the tables alone (KERNEL_RESTART_EXCLUSIVE).
+    // vector and positioned forms, lseek, send and receive) may run beside each other, as
+    // KernelFsOps.concurrent says of a file system: threads of one process then call these
+    // operations at once, on this object or another, and the object keeps its own state under locks
+    // of its own, as a Linux file does. Its release (close, the last reference) may then come in
+    // any of these calls. Without it, such a call runs again holding the tables alone
+    // (KERNEL_RESTART_EXCLUSIVE).
     uint8_t concurrent;
     // Which calls on one open file description core/ runs one at a time, under its position lock
     // (guest_file_position_lock), as Linux's f_pos_lock does for the files it marks
@@ -231,12 +233,12 @@ typedef struct {
 // Locking. The table's contents (which open file a descriptor names) are under the process's
 // KernelLocks.files. A call that holds it for writing (KSYS_LOCK_FD: dup2, epoll_ctl, execve) has
 // the table to itself. Those that hold it for reading (KSYS_LOCK_PATH: open, stat, getdents, close,
-// the descriptor commands of fcntl; KSYS_LOCK_FILE: read, write) run beside each other, and `lock`,
-// a spin lock held for a few loads and stores, orders what they change: a descriptor is filled in
-// whole, then published (its entry's file, by an atomic store), so that a reader sees either
-// nothing or all of it; one is taken away with its flags. Such a call may close a descriptor
-// another of them is using, so one that uses an open file, not only looks whether it is there,
-// holds a reference (guest_fd_acquire, which takes the lock) and gives it back with
+// the descriptor commands of fcntl; KSYS_LOCK_FILE: read, write, send, receive) run beside each
+// other, and `lock`, a spin lock held for a few loads and stores, orders what they change: a
+// descriptor is filled in whole, then published (its entry's file, by an atomic store), so that a
+// reader sees either nothing or all of it; one is taken away with its flags. Such a call may close
+// a descriptor another of them is using, so one that uses an open file, not only looks whether it
+// is there, holds a reference (guest_fd_acquire, which takes the lock) and gives it back with
 // guest_file_release; the last reference may then go in that call. Only an open file whose
 // KernelFileOps.concurrent says so is closed under the read side (guest_fd_close_concurrent); any
 // other is closed holding the table alone.
@@ -302,6 +304,52 @@ uint32_t guest_file_drained(const GuestFileDescription *file, int writing);
 GuestFileDescription *guest_file_create(GuestFdTable *table, GuestFdResource resource);
 GuestFileDescription *guest_file_retain(GuestFileDescription *file);
 void guest_file_release(GuestFileDescription *file);
+
+// ---- A process's wrappers of the instance's open file descriptions ------------------------------
+//
+// An open file description the instance shares (an eventfd, a FIFO end, a socket, a tmpfs file:
+// one SCM_RIGHTS or fork carries between processes) is one GuestFileDescription in each process
+// that holds it, however many descriptors name it there: the process's wrapper, which owns the
+// process's one hold of the description (core/instance/object.h). The process finds it by the
+// description's object index, to share it when the description comes back to it. An entry is
+// weak: the wrapper's object publishes it when the wrapper is made (description_created) and
+// forgets it as the wrapper's last reference goes (close).
+//
+// Threads of a process use these beside each other (KSYS_LOCK_FILE: a receive that installs a
+// right, the last reference of a wrapper going in a read), so the entries are under `lock`, a spin
+// lock held for a load or a store; a finder takes a reference only of a wrapper whose count has
+// not yet reached zero (guest_file_try_retain). Finding a description's wrapper or else making
+// one is one step under `adopting` (guest_description_adopt_lock): two receivers of one
+// description would otherwise make two wrappers, the first of which would let go of the
+// process's one hold while the second still needs it.
+typedef struct {
+    GuestFileDescription **entries; // `capacity` of them, by object index
+    uint32_t capacity;
+    uint32_t lock;
+    KernelMutex adopting;
+} GuestDescriptionFiles;
+
+void guest_description_files_init(GuestDescriptionFiles *files, GuestFileDescription **entries, uint32_t capacity);
+// In a fork child: the locks another thread of the parent may have held.
+void guest_description_files_forked(GuestDescriptionFiles *files);
+void guest_description_files_destroy(GuestDescriptionFiles *files);
+// `wrapper` is the process's wrapper of description `index` from now on.
+void guest_description_publish(GuestDescriptionFiles *files, uint32_t index, GuestFileDescription *wrapper);
+// `wrapper`, whose last reference has gone, is no longer the wrapper of `index`, if it still was.
+void guest_description_forget(GuestDescriptionFiles *files, uint32_t index, const GuestFileDescription *wrapper);
+// The process's wrapper of `index` with a reference for the caller, or NULL when it has none or its
+// wrapper is on its way out.
+GuestFileDescription *guest_description_find(GuestDescriptionFiles *files, uint32_t index);
+// The wrapper of `index` without a reference, or NULL, for a caller that holds the process's files
+// for writing (KSYS_LOCK_FD): no thread of the process is in a call that could let it go.
+GuestFileDescription *guest_description_peek(const GuestDescriptionFiles *files, uint32_t index);
+// Around a find and the making of a wrapper when there is none. A thread that waits lets go of
+// the process's locks meanwhile (kernel_block_begin), as guest_file_position_lock does.
+void guest_description_adopt_lock(GuestDescriptionFiles *files);
+void guest_description_adopt_unlock(GuestDescriptionFiles *files);
+// A reference to `file` unless its last one has gone already: `file`, or NULL. For a finder that
+// keeps `file` from being freed by other means (a lock its release takes).
+GuestFileDescription *guest_file_try_retain(GuestFileDescription *file);
 // Linux's name for an open file that no path names, from what `stat` (its KernelFileOps.stat)
 // says of `obj`: "pipe:[ino]" for a FIFO, "socket:[ino]" for a socket. -LINUX_ENOENT for any
 // other type, -LINUX_ENAMETOOLONG when the name does not fit in `cap` bytes.
