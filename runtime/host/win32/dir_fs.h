@@ -18,7 +18,7 @@
 // Not yet: symbolic links (symlink is EPERM, readlink EINVAL), mknod, and ownership: every file
 // belongs to the guest's default user.
 
-#include "core/fs/fs.h"
+#include "core/fd/files.h"
 #include "core/event/waiter.h"
 
 typedef struct {

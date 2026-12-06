@@ -8,6 +8,7 @@
 #include "core/net/loopback.h"
 #include "core/net/egress.h"
 #include "core/net/socks5.h"
+#include "core/net/sockopt.h"
 #include "core/net/unix_socket.h"
 #include "core/net/netlink.h"
 #include "core/snapshot/snapshot.h"
@@ -59,7 +60,7 @@ typedef struct pollfd NativePoll;
 enum {
     LINUX_AF_UNIX = 1, LINUX_AF_INET = 2, LINUX_AF_INET6 = 10, LINUX_STREAM = 1, LINUX_TCP = 6, LINUX_IPV6 = 41,
     LINUX_DGRAM = 2, LINUX_UDP = 17,
-    LINUX_SOL_SOCKET = 1, LINUX_TCP_INQ = 36,
+    LINUX_SOL_SOCKET = 1, LINUX_TCP_INFO = 11, LINUX_TCP_INQ = 36,
     LINUX_SO_TIMESTAMP = 29, LINUX_SO_TIMESTAMPNS = 35,
     LINUX_SO_TIMESTAMP_NEW = 63, LINUX_SO_TIMESTAMPNS_NEW = 64,
     LINUX_MSG_OOB = 1, LINUX_MSG_PEEK = 2, LINUX_MSG_CTRUNC = 0x8,
@@ -713,6 +714,7 @@ static int wrap_socket(const GuestSockets *sockets, NativeSocket handle, unsigne
     if (!object) { close_socket(handle); return -12; }
     *object = (SocketObject){.handle = handle, .inode = (uint64_t)handle, .sockets = sockets, .flags = flags,
                              .family = family, .type = type, .state = &object->local_state, .tcp_lifetime = -1};
+    kernel_inet_options_init(&object->local_state.options);
     if (socket_is_tcp(object)) kernel_wq_init(&object->tcp_waiters);
     configure_udp_timestamp(object);
     // Publish UDP egress state before the first send or wait can create a local queue/association.
@@ -2886,6 +2888,7 @@ static int64_t inet_socket_message(const GuestSockets *sockets, SocketObject *so
     unsigned allowed = LINUX_MSG_DONTWAIT | (writing ? LINUX_MSG_NOSIGNAL :
                             LINUX_MSG_PEEK | LINUX_MSG_TRUNC | LINUX_MSG_WAITALL | LINUX_MSG_CMSG_CLOEXEC);
     uint64_t flags = args[2];
+    if ((uint32_t)flags & 0x80000000u) return -LINUX_EINVAL; // MSG_CMSG_COMPAT, a 32-bit call's
     if (!packet) allowed |= LINUX_MSG_OOB | LINUX_MSG_CTRUNC;
     if (!writing && socket->family != LINUX_AF_UNIX) allowed |= LINUX_MSG_ERRQUEUE;
     if (flags & ~(uint64_t)allowed) return -95;
@@ -2895,6 +2898,7 @@ static int64_t inet_socket_message(const GuestSockets *sockets, SocketObject *so
     int error = read_value(sockets, address, &message, sizeof(message));
     if (error) return error;
     if (!writing && !writable(sockets, address, sizeof(message))) return -14;
+    if (message.name && (int32_t)message.name_length < 0) return -LINUX_EINVAL; // __copy_msghdr
     if (writing && message.control_length) return -95;
     if (message.vector_count > GUEST_SOCKET_IOV_MAX) return -LINUX_EMSGSIZE;
     GuestIOVec vectors[GUEST_SOCKET_IOV_MAX];
@@ -4111,6 +4115,8 @@ static int accept_guest(const GuestSockets *sockets, GuestFdResource resource, c
         socket->state->send_timeout = object->state->send_timeout;
         socket->state->receive_inq = object->state->receive_inq;
         socket->state->receive_timestamp = object->state->receive_timestamp;
+        // A connection takes its listener's options (sk_clone_lock).
+        kernel_inet_options_clone(&socket->state->options, &object->state->options);
         if (instance) {
             accepted.bound = accepted.connected = 1;
             socket->state->net = accepted;
@@ -4184,6 +4190,209 @@ int guest_socket_timeout_write(const GuestSockets *sockets, const uint64_t args[
     return error ? error : write_output(sockets, args[3], args[4], capacity, &timeout, capacity);
 }
 
+// ---- Socket options -----------------------------------------------------------------------------
+// What an internet socket's options are, as Linux has them, is core/net/sockopt.c's. Here is the
+// one place they become the host socket's own: each host's option for each, its unit and its type.
+// A host that has none for one leaves it as kept (refactor/90-known-defects.md, "Socket options").
+
+// The host's address of the guest's interface `ifindex` (sockopt.h): the host's loopback for the
+// guest's lo, else whatever interface the host routes by (INADDR_ANY), the guest's other
+// interfaces being names of the instance's own.
+static void host_interface(const KernelSockApply *apply, struct in_addr *out) {
+    static const uint8_t loopback[4] = {127, 0, 0, 1};
+    memset(out, 0, sizeof(*out));
+    if (apply->ifindex == 1 || apply->local[0] == 127) memcpy(out, loopback, 4);
+}
+
+static int host_apply(NativeSocket handle, const KernelSockApply *apply) {
+    int level = SOL_SOCKET, option = -1, value = apply->value;
+    const void *data = &value;
+    SocketLength size = sizeof(value);
+    struct linger linger;
+    struct in_addr address;
+    struct ip_mreq request;
+#ifdef __APPLE__
+    unsigned char byte = (unsigned char)apply->value; // Darwin's IP_MULTICAST_TTL and _LOOP
+#endif
+    switch (apply->what) {
+    case KERNEL_SOCKOPT_APPLY_NONE: return 0;
+    case KERNEL_SOCKOPT_APPLY_KEEPALIVE: option = SO_KEEPALIVE; break;
+    case KERNEL_SOCKOPT_APPLY_OOBINLINE: option = SO_OOBINLINE; break;
+    case KERNEL_SOCKOPT_APPLY_DONTROUTE: option = SO_DONTROUTE; break;
+    case KERNEL_SOCKOPT_APPLY_LINGER: {
+#ifdef _WIN32
+        linger = (struct linger){.l_onoff = (u_short)apply->value,
+                                 .l_linger = (u_short)(apply->value2 > 0xffff ? 0xffff : apply->value2)};
+        option = SO_LINGER;
+#else
+        linger = (struct linger){.l_onoff = apply->value, .l_linger = apply->value2};
+#ifdef SO_LINGER_SEC
+        option = SO_LINGER_SEC; // Darwin's SO_LINGER counts ticks
+#else
+        option = SO_LINGER;
+#endif
+#endif
+        data = &linger;
+        size = sizeof(linger);
+        break;
+    }
+    case KERNEL_SOCKOPT_APPLY_RCVLOWAT:
+#ifndef _WIN32
+        option = SO_RCVLOWAT;
+#endif
+        break;
+    case KERNEL_SOCKOPT_APPLY_PRIORITY:
+#ifdef SO_PRIORITY
+        option = SO_PRIORITY;
+#endif
+        break;
+    case KERNEL_SOCKOPT_APPLY_TCP_CORK:
+        level = IPPROTO_TCP;
+#if defined(TCP_CORK)
+        option = TCP_CORK;
+#elif defined(TCP_NOPUSH)
+        option = TCP_NOPUSH;
+#endif
+        break;
+    case KERNEL_SOCKOPT_APPLY_TCP_KEEPIDLE:
+        level = IPPROTO_TCP;
+#if defined(TCP_KEEPIDLE)
+        option = TCP_KEEPIDLE;
+#elif defined(TCP_KEEPALIVE)
+        option = TCP_KEEPALIVE; // Darwin's name
+#endif
+        break;
+    case KERNEL_SOCKOPT_APPLY_TCP_KEEPINTVL:
+        level = IPPROTO_TCP;
+#ifdef TCP_KEEPINTVL
+        option = TCP_KEEPINTVL;
+#endif
+        break;
+    case KERNEL_SOCKOPT_APPLY_TCP_KEEPCNT:
+        level = IPPROTO_TCP;
+#ifdef TCP_KEEPCNT
+        option = TCP_KEEPCNT;
+#endif
+        break;
+    case KERNEL_SOCKOPT_APPLY_TCP_SYNCNT:
+        level = IPPROTO_TCP;
+#ifdef TCP_SYNCNT
+        option = TCP_SYNCNT;
+#endif
+        break;
+    case KERNEL_SOCKOPT_APPLY_TCP_LINGER2:
+        level = IPPROTO_TCP;
+#ifdef TCP_LINGER2
+        option = TCP_LINGER2;
+#endif
+        break;
+    case KERNEL_SOCKOPT_APPLY_TCP_QUICKACK:
+        level = IPPROTO_TCP;
+#ifdef TCP_QUICKACK
+        option = TCP_QUICKACK;
+#endif
+        break;
+    case KERNEL_SOCKOPT_APPLY_TCP_USER_TIMEOUT:
+        level = IPPROTO_TCP;
+#if defined(TCP_USER_TIMEOUT)
+        option = TCP_USER_TIMEOUT;
+#elif defined(TCP_MAXRT) || defined(TCP_RXT_CONNDROPTIME)
+        // Seconds, and no way back to the system's own: 0 leaves the host's as it is.
+        if (!value) return 0;
+        value = (int)(((int64_t)value + 999) / 1000);
+#ifdef TCP_MAXRT
+        option = TCP_MAXRT;
+#else
+        option = TCP_RXT_CONNDROPTIME;
+#endif
+#endif
+        break;
+    case KERNEL_SOCKOPT_APPLY_IP_TOS: level = IPPROTO_IP, option = IP_TOS; break;
+    case KERNEL_SOCKOPT_APPLY_IP_TTL: level = IPPROTO_IP, option = IP_TTL; break;
+    case KERNEL_SOCKOPT_APPLY_IP_MULTICAST_TTL: case KERNEL_SOCKOPT_APPLY_IP_MULTICAST_LOOP:
+        level = IPPROTO_IP;
+        option = apply->what == KERNEL_SOCKOPT_APPLY_IP_MULTICAST_TTL ? IP_MULTICAST_TTL : IP_MULTICAST_LOOP;
+#ifdef __APPLE__
+        data = &byte;
+        size = sizeof(byte);
+#endif
+        break;
+    case KERNEL_SOCKOPT_APPLY_IP_MULTICAST_IF: {
+        host_interface(apply, &address);
+        level = IPPROTO_IP, option = IP_MULTICAST_IF, data = &address, size = sizeof(address);
+        break;
+    }
+    case KERNEL_SOCKOPT_APPLY_IP_ADD_MEMBERSHIP: case KERNEL_SOCKOPT_APPLY_IP_DROP_MEMBERSHIP: {
+        memcpy(&request.imr_multiaddr, apply->group, 4);
+        host_interface(apply, &request.imr_interface);
+        level = IPPROTO_IP;
+        option = apply->what == KERNEL_SOCKOPT_APPLY_IP_ADD_MEMBERSHIP ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP;
+        data = &request, size = sizeof(request);
+        break;
+    }
+    case KERNEL_SOCKOPT_APPLY_IPV6_TCLASS: level = IPPROTO_IPV6, option = IPV6_TCLASS; break;
+    }
+    if (option < 0) return 0;
+    return setsockopt(handle, level, option, (const char *)data, size) ? -linux_error(net_error()) : 0;
+}
+
+// TCP_INFO: a Linux host's own; elsewhere what the socket knows of its state (TCP_ESTABLISHED,
+// TCP_SYN_SENT, TCP_LISTEN, TCP_CLOSE), the host's segment size and Linux's initial window
+// (refactor/90-known-defects.md).
+static int tcp_info(const GuestSockets *sockets, SocketObject *socket, NativeSocket handle, const uint64_t args[6]) {
+    enum { LINUX_TCP_INFO_BYTES = 232, STATE = 0, CA_STATE = 1, SND_MSS = 16, RCV_MSS = 20, SND_CWND = 80 };
+    uint8_t info[512] = {0};
+    uint32_t capacity;
+    int error = output_capacity(sockets, args[4], sizeof(info), &capacity);
+    if (error) return error;
+#ifdef __linux__
+    (void)socket;
+    SocketLength size = capacity;
+    if (getsockopt(handle, IPPROTO_TCP, TCP_INFO, info, &size)) return -linux_error(net_error());
+    return write_output(sockets, args[3], args[4], capacity, info, (uint32_t)size);
+#else
+    struct sockaddr_storage peer;
+    SocketLength peer_size = sizeof(peer);
+    info[STATE] = socket->state->listening ? 10
+                : !getpeername(handle, (struct sockaddr *)&peer, &peer_size) ? 1
+                : socket->state->connecting ? 2 : 7;
+    info[CA_STATE] = 0; // TCP_CA_Open
+    int32_t mss = 0;
+    SocketLength mss_size = sizeof(mss);
+    if (info[STATE] == 1 && getsockopt(handle, IPPROTO_TCP, TCP_MAXSEG, (char *)&mss, &mss_size)) mss = 0;
+    if (info[STATE] != 1 || mss <= 0) mss = 536; // TCP_MSS_DEFAULT
+    uint32_t window = 10; // TCP_INIT_CWND
+    memcpy(info + SND_MSS, &mss, 4);
+    memcpy(info + RCV_MSS, &mss, 4);
+    memcpy(info + SND_CWND, &window, 4);
+    return write_output(sockets, args[3], args[4], capacity, info,
+                        capacity < LINUX_TCP_INFO_BYTES ? capacity : LINUX_TCP_INFO_BYTES);
+#endif
+}
+
+// The options of an internet socket that core/net/sockopt.c keeps: 1 with the call's result in
+// *result; 0 for the others.
+static int inet_option(const GuestSockets *sockets, SocketObject *socket, NativeSocket handle, const uint64_t args[6],
+                       int reading, int *result) {
+    // The options are the open file description's (KernelSocketState): the caller holds its lock
+    // (guest_socket_operation), as for every call on the socket that moves no data.
+    KernelInetOptions kept = socket->state->options;
+    KernelSockApply apply;
+    int64_t outcome;
+    if (!kernel_inet_option(&socket->state->options, sockets->memory, socket->family, socket->type, reading, args,
+                            &outcome, &apply))
+        return 0;
+    *result = (int)outcome;
+    if (!outcome && apply.what != KERNEL_SOCKOPT_APPLY_NONE) {
+        int error = host_apply(handle, &apply);
+        if (error && apply.strict) {
+            socket->state->options = kept;
+            *result = error;
+        }
+    }
+    return 1;
+}
+
 static int socket_option(const GuestSockets *sockets, SocketObject *socket, NativeSocket handle,
                          const uint64_t args[6], int reading) {
 #ifndef _WIN32
@@ -4234,6 +4443,22 @@ static int socket_option(const GuestSockets *sockets, SocketObject *socket, Nati
         if (value != 0 && value != 1) return -LINUX_EINVAL;
         socket->state->receive_inq = (uint8_t)value;
         return 0;
+    }
+    // An internet socket's options are core/net/sockopt.c's, but for those kept here, which the
+    // send, receive and close paths act on: the timeouts, SO_LINGER, SO_RCVLOWAT, SO_SNDLOWAT,
+    // the timestamps, SO_DOMAIN and SO_PROTOCOL.
+    int kept_here = args[1] == LINUX_SOL_SOCKET &&
+                    (args[2] == LINUX_SO_RCVTIMEO_OLD || args[2] == LINUX_SO_RCVTIMEO_NEW ||
+                     args[2] == LINUX_SO_SNDTIMEO_OLD || args[2] == LINUX_SO_SNDTIMEO_NEW ||
+                     args[2] == LINUX_SO_LINGER || args[2] == LINUX_SO_SNDLOWAT || args[2] == LINUX_SO_RCVLOWAT ||
+                     args[2] == LINUX_SO_TIMESTAMP || args[2] == LINUX_SO_TIMESTAMPNS ||
+                     args[2] == LINUX_SO_TIMESTAMP_NEW || args[2] == LINUX_SO_TIMESTAMPNS_NEW ||
+                     args[2] == LINUX_SO_DOMAIN || args[2] == LINUX_SO_PROTOCOL);
+    int result;
+    if (socket->family != LINUX_AF_UNIX && !kept_here) {
+        if (inet_option(sockets, socket, handle, args, reading, &result)) return result;
+        if (args[1] == LINUX_TCP && args[2] == LINUX_TCP_INFO)
+            return reading ? tcp_info(sockets, socket, handle, args) : -LINUX_ENOPROTOOPT;
     }
     int level, option;
     if (args[1] == LINUX_SOL_SOCKET) {

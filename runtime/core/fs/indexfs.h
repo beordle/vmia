@@ -32,7 +32,7 @@
 // calls that change names have no slot (a mount of it is read-only; an overlay changes only its
 // upper layer).
 
-#include "core/fs/fs.h"
+#include "core/fd/files.h"
 
 #include <stdatomic.h>
 #include <stddef.h>

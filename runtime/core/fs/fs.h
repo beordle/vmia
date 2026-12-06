@@ -1,9 +1,10 @@
-#ifndef ELF_RUNTIME_CORE_FS_H
-#define ELF_RUNTIME_CORE_FS_H
+#ifndef ELF_RUNTIME_CORE_FS_FS_H
+#define ELF_RUNTIME_CORE_FS_FS_H
 
 // Interface implemented by each virtual or host-backed file system. Process-local mount views
 // and resolution through them are in core/fd/files.h.
 
+#include "core/event/waiter.h"
 #include "core/fd/fd_table.h"
 #include "core/types.h"
 
@@ -29,6 +30,10 @@ typedef struct {
     GuestFdResource resource;
     GuestFileDescription *existing;
 } KernelOpened;
+
+// The open file that open produced, and giving it back without installing it.
+const GuestFdResource *kernel_opened_resource(const KernelOpened *opened);
+void kernel_opened_release(KernelOpened *opened);
 
 // What a mounted file system is, for a restore to check that the process it continues finds the
 // same one there (KernelFsOps.snapshot, core/snapshot/snapshot.h).
@@ -123,6 +128,12 @@ typedef struct KernelFsOps {
     // when its state cannot be recorded (-LINUX_ENOTSUP), with the reason in out->identity when it
     // has one to give. NULL: no snapshot of a process that mounts it.
     int (*snapshot)(void *fs, KernelFsSnapshot *out);
+    // Nonzero: its operations may run beside each other in one process, under KernelLocks.files
+    // held for reading (KSYS_LOCK_PATH), the way they already run beside other processes'; its
+    // state is the host's or under locks of its own. A process that has a file system mounted
+    // without it runs every such call holding the tables alone (core/fs/mount_space.h,
+    // kernel_files_concurrent).
+    uint8_t concurrent;
 } KernelFsOps;
 
 // A file system with the node of the directory that stands for its root: a layer of an overlay

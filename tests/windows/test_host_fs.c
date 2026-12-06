@@ -153,9 +153,9 @@ static void setup(void) {
     CHECK(CreateDirectoryW(host_root, NULL));
     CHECK_EQ(windows_dir_fs_init(&fs, host_root, NULL), 0);
     guest_fd_table_init(&table);
-    kernel_files_init(&files, &table, GUEST_X86_64, NULL);
+    CHECK_EQ(kernel_files_init(&files, &table, GUEST_X86_64, NULL), 0);
     CHECK(kernel_files_mount(&files, "/", &windows_dir_fs_ops, &fs, windows_dir_fs_root(&fs), 0) != NULL);
-    files.umask = 022;
+    files.fs->umask = 022;
 }
 
 // ---- Cases ------------------------------------------------------------------------------------

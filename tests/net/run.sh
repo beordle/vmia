@@ -91,7 +91,7 @@ one_association() {
     fi
 }
 
-for test in tcp tcp-fork nonblock refused udp environment; do net "$test" "$proxy" "$test"; done
+for test in tcp tcp-fork nonblock refused udp environment options; do net "$test" "$proxy" "$test"; done
 one_association udp-fork
 one_association udp-fork-late
 # IPv6 destinations, where the host has IPv6.

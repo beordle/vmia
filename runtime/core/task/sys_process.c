@@ -332,8 +332,11 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
         // A vfork child's one thread, on a thread of its parent's host process.
         LinuxSignalfdSiginfo delivery = *info;
         delivery.ssi_pid = (uint32_t)kernel_ptable_pid_visible(table, thread.tgid, (int32_t)info->ssi_pid);
-        return proc->send_signal(sender, thread.vfork ? HOST_SIGNAL_VFORK_THREAD : kind, (int32_t)thread.host_thread,
-                                 (int32_t)thread.host, &delivery);
+        error = proc->send_signal(sender, thread.vfork ? HOST_SIGNAL_VFORK_THREAD : kind, (int32_t)thread.host_thread,
+                                  (int32_t)thread.host, &delivery);
+        // A thread whose host thread is gone is dying: Linux's do_send_specific pretends it died
+        // after the signal came.
+        return error == -LINUX_ESRCH ? 0 : error;
     }
     // One process, or a group or everyone (a table's worth).
     KernelSignalTarget one, *targets = &one;
@@ -358,6 +361,11 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
                                                                (int32_t)targets[index].host, &delivery)
                                          : proc->send_signal(sender, kind, (int32_t)targets[index].host, 0, &delivery);
         }
+        // The table still has the process, but its host process is gone: it is ending, and the
+        // table hears of it once its reaper does (kernel_ptable_host_exited). Linux's kill
+        // finds a process until its parent reaps it, and a signal to one that is exiting, or a
+        // zombie, succeeds and does nothing.
+        if (error == -LINUX_ESRCH) error = 0;
         if (!error) sent = 1;
         else result = error;
     }

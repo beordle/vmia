@@ -23,7 +23,7 @@
 // One lock word guards every record of a store (kernel_ptable_lock_word, so that a process that
 // died holding it does not wedge the instance); the store of a process of its own has a mutex.
 
-#include "core/fs/fs.h"
+#include "core/fd/files.h"
 #include "../host_sync.h"
 #include "core/instance/instance_limits.h"
 #include "../types.h"
