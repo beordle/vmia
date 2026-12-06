@@ -5,7 +5,7 @@ enum {
     N_READ = 0, N_WRITE = 1, N_CLOSE = 3, N_IOCTL = 16, N_WRITEV = 20, N_DUP = 32,
     N_SOCKET = 41, N_CONNECT = 42, N_SENDTO = 44, N_RECVFROM = 45, N_SHUTDOWN = 48,
     N_BIND = 49, N_LISTEN = 50, N_GETSOCKNAME = 51, N_GETPEERNAME = 52, N_GETSOCKOPT = 55,
-    N_FCNTL = 72, N_EXIT = 231, N_WAIT = 232, N_CTL = 233, N_ACCEPT4 = 288, N_EPOLL = 291,
+    N_FCNTL = 72, N_EXIT = 231, N_WAIT = 232, N_CTL = 233, N_PPOLL = 271, N_ACCEPT4 = 288, N_EPOLL = 291,
 };
 typedef struct __attribute__((packed)) { uint32_t flags; uint64_t token; } Event;
 __asm__(".text\n.global _start\n_start: call run_tests\nud2\n");
@@ -21,7 +21,7 @@ static long syscall6(long number, long a, long b, long c, long d, long e, long f
 #else
 enum {
     N_EPOLL = 20, N_CTL = 21, N_WAIT = 22, N_DUP = 23, N_FCNTL = 25, N_IOCTL = 29,
-    N_CLOSE = 57, N_READ = 63, N_WRITE = 64, N_WRITEV = 66, N_EXIT = 94,
+    N_CLOSE = 57, N_READ = 63, N_WRITE = 64, N_WRITEV = 66, N_PPOLL = 73, N_EXIT = 94,
     N_SOCKET = 198, N_BIND = 200, N_LISTEN = 201, N_CONNECT = 203, N_GETSOCKNAME = 204,
     N_GETPEERNAME = 205, N_SENDTO = 206, N_RECVFROM = 207, N_GETSOCKOPT = 209, N_SHUTDOWN = 210,
     N_ACCEPT4 = 242,
@@ -166,7 +166,42 @@ static void refused_connection(void) {
     CHECK(call(N_CLOSE, client, 0, 0) == 0 && call(N_CLOSE, queue, 0, 0) == 0, 133);
 }
 
+#ifdef SOCKS_FIN_PROBE
+static void socks_fin(void) {
+    const Address target = {.family = 2, .bytes = {0, 80, 192, 0, 2, 14}};
+    int client = (int)call(N_SOCKET, 2, 1 | NONBLOCK | CLOEXEC, 6);
+    int epoll = (int)call(N_EPOLL, CLOEXEC, 0, 0);
+    CHECK(client >= 0 && epoll >= 0, 140);
+    long connecting = call(N_CONNECT, client, PTR(&target), 16);
+    CHECK(connecting == -115 || connecting == 0, 141);
+
+    // Observe the actual receive-side FIN before checking write readiness.
+    struct { int32_t fd; int16_t events, revents; } poll_fd = {.fd = client, .events = RDHUP};
+    int64_t remaining[] = {3, 0};
+    CHECK(call(N_PPOLL, PTR(&poll_fd), 1, PTR(remaining)) == 1 && poll_fd.revents == RDHUP, 142);
+    poll_fd.events = OUT;
+    remaining[0] = 3;
+    remaining[1] = 0;
+    CHECK(call(N_PPOLL, PTR(&poll_fd), 1, PTR(remaining)) == 1 && poll_fd.revents == OUT, 143);
+    CHECK(socket_error(client) == 0, 144);
+
+    add_watch(epoll, client, IN | OUT | RDHUP, 51);
+    CHECK(wait_watch(epoll, 51) == (IN | OUT | RDHUP), 145);
+    char data;
+    CHECK(call(N_READ, client, PTR(&data), 1) == 1 && data == 'f', 146);
+    CHECK(call(N_READ, client, PTR(&data), 1) == 0, 147);
+    CHECK(call(N_WRITE, client, PTR("a"), 1) == 1, 148);
+    CHECK(call(N_CLOSE, client, 0, 0) == 0 && call(N_CLOSE, epoll, 0, 0) == 0, 149);
+}
+#endif
+
 __attribute__((used)) static _Noreturn void run_tests(void) {
+#ifdef SOCKS_FIN_PROBE
+    socks_fin();
+    const char socks_ok[] = "SOCKS5 FIN preserves writable readiness and delivers EOF\n";
+    CHECK(call(N_WRITE, 1, PTR(socks_ok), sizeof(socks_ok) - 1) == sizeof(socks_ok) - 1, 150);
+    finish(0);
+#endif
     exchange(2);
     exchange(10);
     refused_connection();

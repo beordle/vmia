@@ -48,9 +48,14 @@ static void notify_parent(void *context, const KernelPidNotice *notice) {
         linux_signals_queue(HOST_SIGNAL_PROCESS, (pid_t)notice->host, 0, &notice->info);
 }
 
+// Under the process's SIGNAL locks, which the watch thread holds as it hands the signal over: a
+// wait that finds the mailbox empty because the watch thread took it returns once it is posted.
+// The wait returns next, so the call holds them only to its end, as one that delivers a signal.
 static void receive_children(void *context) {
-    (void)context;
-    if (kernel_current) linux_signals_receive_child(kernel_current->process, kernel_current);
+    LinuxProcessHost *host = context;
+    if (!host || !kernel_current) return;
+    kernel_lock_acquire(kernel_current, KSYS_LOCK_SIGNAL);
+    kernel_signal_receive_children(host->instance->processes, kernel_current->process, kernel_current);
 }
 
 // This worker's host children, reaped as they end, stop or continue: what the table learns from
