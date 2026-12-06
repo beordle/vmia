@@ -72,6 +72,9 @@ static struct {
     WindowsMounts mounts;     // what the guest's file systems are made of
     KernelProgram program;    // the program that runs now: /proc/self shows it
     SRWLOCK lock;
+    // What a thread that waits for another's translation sleeps on, with `lock`
+    // (AArch64ShadowHost.wait).
+    CONDITION_VARIABLE translated;
     KernelFutexTable futex;
     // Guest addresses below 4 GiB are at fixed_bias + address on the host when redirect_low_window
     // is set: a fixed-address program whose own addresses Windows has taken runs from the
@@ -126,6 +129,9 @@ static int protect(uint64_t guest_address, size_t size, int writable) {
 
 static void lock_engine(void) { AcquireSRWLockExclusive(&win_engine.lock); }
 static void unlock_engine(void) { ReleaseSRWLockExclusive(&win_engine.lock); }
+static int trylock_engine(void) { return TryAcquireSRWLockExclusive(&win_engine.lock) != 0; }
+static void wait_engine(void) { SleepConditionVariableSRW(&win_engine.translated, &win_engine.lock, INFINITE, 0); }
+static void wake_engine(void) { WakeAllConditionVariable(&win_engine.translated); }
 
 static KernelTask *task_of_state(AArch64ThreadState *state) { return &((WinThread *)state)->guest.task; }
 
@@ -151,6 +157,9 @@ static const AArch64ShadowHost shadow_host = {
     .protect = protect,
     .lock = lock_engine,
     .unlock = unlock_engine,
+    .trylock = trylock_engine,
+    .wait = wait_engine,
+    .wake = wake_engine,
     .task = task_of_state,
     .fatal = fatal_signal,
 };
@@ -504,6 +513,7 @@ static _Noreturn void exit_guest(WinThread *thread, GuestSyscallResult result) {
         dump_stats_if_enabled();
         ExitProcess((UINT)result.value);
     }
+    aarch64_shadow_thread_exit(&thread->arch);
     windows_thread_clear_tid(&thread->guest, &win_engine.futex);
     if (!windows_thread_remove(&thread->guest)) {
         dump_stats_if_enabled();
