@@ -92,6 +92,14 @@ typedef struct {
     const struct GuestFileDescription *file;
 } KernelImageFile;
 
+// Whether `status`, a file's stat, names one version of its bytes for good, as the table above
+// asks of an image: every change to the file was more than one tick of its clock (`tick`,
+// KernelFileOps.time_granularity: 0 for a file that never changes, negative where the file system
+// does not say) before `read_ns`, on the host's wall clock, when its bytes began to be read. A
+// later write then changes the stat. Also what the engine asks of a file whose code processes
+// share (refactor/27-shared-translations.md).
+int kernel_file_settled(const KernelStat *status, int64_t read_ns, int64_t tick);
+
 // [low, high): the pages of `plan` in the file's addresses. 0, or -LINUX_ENOEXEC for segments
 // that overlap, are out of order or end past the address space.
 int kernel_image_span(const ElfImage *plan, uint64_t page_size, uint64_t *low, uint64_t *high);

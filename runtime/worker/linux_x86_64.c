@@ -101,6 +101,7 @@
 #include "../core/guest.h"
 #include "../core/host.h"
 #include "core/instance/instance.h"
+#include "core/mm/image.h"
 #include "core/mm/mm.h"
 #include "../core/net/dns.h"
 #include "../core/net/egress.h"
@@ -294,6 +295,27 @@ static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *
     return linux_memory_map(context, args, source);
 }
 
+// A private mapping of host file `host` at `address` (mmap's `args`): when it is executable and not
+// writable, and the file was settled as it was mapped (core/mm/image.h, kernel_file_settled), the
+// engine may share its translations with the instance's other processes that map the same file
+// there (engine/shadow/x86_64.h, x86_shadow_mapped_file). Called with the memory locked for writing,
+// as mmap made the change. The identity is the file's now: a write(2) into the file later changes the
+// mapping's bytes but not its identity, and processes that adopt translations of it then may run
+// what another process translated from the bytes before (x86_64.h, X86FileIdentity).
+static void mapped_code(const GuestFdResource *host, uint64_t address, const uint64_t args[6]) {
+    if ((args[2] & (PROT_EXEC | PROT_WRITE)) != PROT_EXEC || !host->ops->stat) return;
+    struct timespec now;
+    KernelStat status;
+    if (clock_gettime(CLOCK_REALTIME, &now) || host->ops->stat(host->metadata, &status)) return;
+    int64_t tick = host->ops->time_granularity ? host->ops->time_granularity(host->metadata) : -1;
+    if (!kernel_file_settled(&status, (int64_t)now.tv_sec * 1000000000 + now.tv_nsec, tick)) return;
+    X86FileIdentity file = {.dev = status.dev, .ino = status.ino, .size = (uint64_t)status.size,
+                            .mtime_sec = status.mtime.sec, .mtime_nsec = status.mtime.nsec,
+                            .ctime_sec = status.ctime.sec, .ctime_nsec = status.ctime.nsec};
+    uint64_t mask = guest_abi_x86_64.page_size - 1;
+    x86_shadow_mapped_file(address, (args[1] + mask) & ~mask, args[5], &file);
+}
+
 static int64_t map_file(GuestFdTable *table, const uint64_t args[6]) {
     const GuestFdResource *file = guest_fd_get(table, (int)(uint32_t)args[4]);
     if (!file) return -LINUX_EBADF;
@@ -301,7 +323,7 @@ static int64_t map_file(GuestFdTable *table, const uint64_t args[6]) {
     // The host file holds the pages (a FUSE passthrough open's is its backing file).
     const GuestFdResource *host = guest_resource_host_file(file);
     MmSource source = {.host_file = host_file_fd(host)};
-    int shared = (args[3] & MAP_TYPE) != MAP_PRIVATE;
+    int shared = (args[3] & MAP_TYPE) != MAP_PRIVATE, host_backed = source.host_file >= 0;
     KernelStat status;
     // A file whose bytes are a memory object (a tmpfs file) maps the object: a memfd.
     if (source.host_file < 0 && file->ops && file->ops->memory_object) {
@@ -316,7 +338,9 @@ static int64_t map_file(GuestFdTable *table, const uint64_t args[6]) {
         source.object = kernel_object_host_file_key(&status);
     }
     if (source.host_file < 0) return -LINUX_ENODEV;
-    return linux_memory_map(&worker.space, args, &source);
+    int64_t address = linux_memory_map(&worker.space, args, &source);
+    if (address >= 0 && !shared && host_backed) mapped_code(host, (uint64_t)address, args);
+    return address;
 }
 
 static int64_t map(GuestFdTable *table, const uint64_t args[6]) {
@@ -471,10 +495,15 @@ static int open_handle(Instance *instance, int64_t handle, uint64_t kflags, Gues
 }
 
 // The instance: its process table and loopback network, in memory that the broker and every
-// worker share, which the broker formats before it forks this process, its first.
+// worker share, which the broker formats before it forks this process, its first. A sparse memfd:
+// its pages are taken (and charged, under strict overcommit) only as they are written, where shared
+// anonymous memory is charged whole as it is mapped; most of it (the tables sized for the most an
+// instance may hold, the engine's shared translations) a run never touches.
 static void open_instance(void) {
-    KernelInstanceShared *shared =
-        mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    int fd = memfd_create("elfrun-instance", MFD_CLOEXEC);
+    if (fd < 0 || ftruncate(fd, (off_t)sizeof(KernelInstanceShared))) fail("cannot make the process table");
+    KernelInstanceShared *shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
     if (shared == MAP_FAILED) fail("cannot make the process table");
     linux_broker_start(shared, &linux_process_table_host);
     if (kernel_local_instance_init(&worker.instance, shared, 0, &linux_process_table_host, kernel_wake_host(),
@@ -1573,6 +1602,8 @@ int main(int argc, char **argv) {
         .space = &worker.space,
         .safe_point = safe_point,
         .sent_signal = linux_signals_catch,
+        .code_share = &worker.instance.shared->code_share,
+        .processes = &worker.instance.processes,
     };
     configure_engine(&config, restore);
     GuestVdsoCounter counter = x86_shadow_vdso_counter(&config.insn_policy, NULL, host_keeps_time_on_tsc());
@@ -1581,6 +1612,9 @@ int main(int argc, char **argv) {
     // give it), which the zygote's workers close: the zygote is forked, and a worker it starts goes
     // on from here.
     if (!restore) install_standard_streams();
+    // The banks the instance's processes share translations in, before anything forks (not for a
+    // restored process, whose memory may need their addresses).
+    if (!restore) linux_shadow_share_reserve();
     const LinuxZygoteStart *started = linux_zygote_start(processes(), zygote_fork);
     if (started) restore = 0;
     if (restore) {
