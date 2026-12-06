@@ -191,6 +191,10 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
 int64_t kernel_futex_op(KernelFutexTable *table, const GuestMemory *memory,
                         const uint64_t args[6], const KernelFutexHooks *hooks);
 
+int kernel_futex_wait_private(KernelFutexTable *table, const GuestMemory *memory, uint64_t address,
+                              uint32_t expected, const KernelTimespec *deadline,
+                              const KernelFutexHooks *hooks, uint32_t tid);
+
 // Whether futex's operation `op` is a PI command: FUTEX_LOCK_PI, FUTEX_LOCK_PI2,
 // FUTEX_TRYLOCK_PI, FUTEX_UNLOCK_PI, FUTEX_WAIT_REQUEUE_PI or FUTEX_CMP_REQUEUE_PI.
 int kernel_futex_is_pi(uint64_t op);

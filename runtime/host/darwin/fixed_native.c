@@ -449,6 +449,12 @@ static void fatal_guest_stop(uint64_t guest_pc, uint64_t fault_addr, int linux_s
 static void fatal_guest_stop(uint64_t guest_pc, uint64_t fault_addr, int linux_sig, const char *reason) {
     dprintf(engine.diagnostic_fd, "elfrun: translated ARM64 stopped at %#llx (address %#llx): %s\n",
             (unsigned long long)guest_pc, (unsigned long long)fault_addr, reason);
+    if (engine.trace && engine.darwin_image) {
+        DarwinThread *thread = running_thread();
+        if (thread) dprintf(engine.diagnostic_fd, "elfrun Darwin stop tid=%d lr=%#llx tls=%#llx\n",
+                            thread->thread.tid, (unsigned long long)thread->arch.saved_x[30],
+                            (unsigned long long)thread->arch.tls);
+    }
     report_stats();
     _exit(128 + linux_sig);
 }
@@ -776,6 +782,24 @@ static uintptr_t enter_exec(DarwinThread *state) {
     return shadow;
 }
 
+static _Noreturn void finish_guest_thread(DarwinThread *state, int status) {
+    if (state->robust_list_head)
+        darwin_futex_exit_robust_list(engine.memory, state->robust_list_head, (uint32_t)state->thread.tid);
+    if (state->clear_tid && writable_tid(engine.memory, state->clear_tid)) {
+        publish_tid(engine.memory, state->clear_tid, 0);
+        darwin_futex_wake_word(engine.memory, state->clear_tid, 1);
+    }
+    aarch64_shadow_thread_exit(&state->arch);
+    darwin_guest_thread_detach(&state->thread);
+    if (--engine.threads == 0) {
+        darwin_guest_on_exit(status);
+        report_stats();
+        _exit(status);
+    }
+    pthread_mutex_unlock(engine.lock);
+    pthread_exit(NULL);
+}
+
 static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     AArch64ThreadState *arch = &state->arch;
     KernelTask *task = &state->thread.task;
@@ -786,7 +810,8 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     ++engine.syscalls;
 
     DarwinThreadStart continuation = {0};
-    if (engine.trace && number == -47 && (uint32_t)(arch->saved_x[4] >> 32) == DARWIN_BOOTSTRAP_LOOKUP &&
+    uint32_t message_id = (uint32_t)(arch->saved_x[4] >> 32);
+    if (engine.trace && number == -47 && (message_id == DARWIN_BOOTSTRAP_LOOKUP || message_id == 0x40000324) &&
         !(arch->saved_x[1] & UINT64_C(0x100000000))) {
         char buffer[DARWIN_BOOTSTRAP_MESSAGE_MAX];
         uint32_t length = (uint32_t)(arch->saved_x[2] >> 32);
@@ -799,6 +824,14 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
                 break;
             }
         }
+    }
+    if (engine.trace && number == 220) {
+        uint32_t attributes[6];
+        char path[1024];
+        if (!guest_copy_in(engine.memory, arch->saved_x[1], attributes, sizeof(attributes)) &&
+            !guest_copy_string(engine.memory, arch->saved_x[0], path, sizeof(path)))
+            dprintf(engine.diagnostic_fd, "elfrun getattrlist common=%#x volume=%#x directory=%#x file=%#x fork=%#x %s\n",
+                    attributes[1], attributes[2], attributes[3], attributes[4], attributes[5], path);
     }
     // A guest exec can replace the address space once the caller is the only guest thread.
     GuestSyscallResult result = {.value = -LINUX_EOPNOTSUPP};
@@ -828,6 +861,17 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
                     event.filter, (unsigned long long)event.ident, (unsigned)event.flags, event.fflags,
                     (unsigned long long)arch->saved_x[7]);
     }
+    if (engine.trace && number == 368 && (arch->saved_x[0] == 0x40 || arch->saved_x[0] == 0x100) &&
+        continuation.pc) {
+        for (uint64_t i = 0; i < continuation.registers[5]; ++i) {
+            DarwinKevent event;
+            if (guest_copy_in(engine.memory, continuation.registers[3] + i * sizeof(event), &event, sizeof(event)))
+                break;
+            dprintf(engine.diagnostic_fd, "elfrun workqueue event filter=%d ident=%#llx flags=%#x note=%#x data=%lld\n",
+                    event.filter, (unsigned long long)event.ident, (unsigned)event.flags, event.fflags,
+                    (long long)event.data);
+        }
+    }
     if (engine.trace)
         dprintf(engine.diagnostic_fd,
                 "elfrun Darwin syscall %lld(%#llx,%#llx,%#llx,%#llx,%#llx,%#llx) pc=%#llx -> %lld\n",
@@ -836,6 +880,7 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
                 (unsigned long long)arch->saved_x[4], (unsigned long long)arch->saved_x[5],
                 (unsigned long long)(next_pc - 4), (long long)result.value);
     if (engine.exec_pending) return enter_exec(state);
+    if (result.exited == GUEST_EXIT_THREAD) finish_guest_thread(state, (int)result.value);
     if (result.exited) {
         darwin_guest_on_exit((int)result.value);
         report_stats();
@@ -1053,21 +1098,7 @@ syscall_exit:
             report_stats();
             _exit(status);
         }
-        if (state->robust_list_head)
-            darwin_futex_exit_robust_list(engine.memory, state->robust_list_head, (uint32_t)state->thread.tid);
-        if (state->clear_tid && writable_tid(engine.memory, state->clear_tid)) {
-            publish_tid(engine.memory, state->clear_tid, 0);
-            darwin_futex_wake_word(engine.memory, state->clear_tid, 1);
-        }
-        aarch64_shadow_thread_exit(arch_state);
-        darwin_guest_thread_detach(&state->thread);
-        if (--engine.threads == 0) {
-            darwin_guest_on_exit(status);
-            report_stats();
-            _exit(status);
-        }
-        pthread_mutex_unlock(engine.lock);
-        pthread_exit(NULL);
+        finish_guest_thread(state, status);
     }
 
     // The engine answers some calls itself: the registers go to core/ whoever answered.
@@ -1180,6 +1211,31 @@ static void request_reentry(AArch64ThreadState *state) {
     if (!pthread_equal(thread->host, pthread_self())) darwin_guest_kick(thread);
 }
 
+int fixed_native_darwin_rendezvous(KernelTask *caller) {
+    const uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + UINT64_C(1000000000);
+    const struct timespec retry = {.tv_nsec = 1000000};
+    for (;;) {
+        int waiting = 0;
+        for (KernelTask *task = caller->process->tasks; task; task = task->next_task) {
+            if (task == caller || !task->darwin.restart_pending) continue;
+            DarwinThread *thread = find_thread_by_tid_locked(task->tid);
+            // A thread already outside translated code cannot access guest data from the range.
+            // The shadow engine applies its pending PC change before it resumes guest code.
+            if (!thread || !thread->arch.shadow_link) continue;
+            atomic_store_explicit(&thread->arch.shadow_reentry, 1, memory_order_relaxed);
+            request_reentry(&thread->arch);
+            waiting = 1;
+        }
+        if (!waiting) return DARWIN_KERN_SUCCESS;
+        if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) return DARWIN_KERN_OPERATION_TIMED_OUT;
+        pthread_cond_timedwait_relative_np(&engine.translated, engine.lock, &retry);
+    }
+}
+
+static uint64_t guest_recovery_pc(AArch64ThreadState *state, uint64_t pc) {
+    return engine.darwin_image ? kernel_darwin_recover_pc(&((DarwinThread *)state)->thread.task, pc) : pc;
+}
+
 static void *allocate_code(size_t size) {
     void *code = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE | MAP_JIT, -1, 0);
     return code == MAP_FAILED ? NULL : code;
@@ -1201,6 +1257,11 @@ static int protect(uint64_t guest_address, size_t size, int writable) {
 
 static void protect_shared(uint64_t guest_address, size_t size, int writable) {
     mprotect(guest_memory_data(engine.memory, guest_address), size, PROT_READ | (writable ? PROT_WRITE : 0));
+}
+
+int fixed_native_darwin_futex_wait_until(const GuestMemory *memory, uint64_t address, uint32_t expected,
+                                        const KernelTimespec *deadline, uint32_t tid) {
+    return darwin_futex_wait_until(memory, engine.lock, address, expected, deadline, tid);
 }
 
 static void lock_engine(void) { pthread_mutex_lock(engine.lock); }
@@ -1230,6 +1291,7 @@ static AArch64ShadowHost shadow_host = {
     .wait = wait_engine,
     .wake = wake_engine,
     .request_reentry = request_reentry,
+    .recover_pc = guest_recovery_pc,
     .task = task_of_state,
     .fatal = fatal_guest_stop,
 };

@@ -5,7 +5,7 @@ set -eu
 unset ELFRUN_WRITABLE_ROOT
 
 if [ "$#" -ne 3 ]; then
-    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|session|bootstrap|windowserver|mach|notify|screens|appkit|overlay|launchd" >&2
+    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|session|bootstrap|windowserver|mach|notify|screens|appkit|appkit-auto|overlay|launchd" >&2
     exit 2
 fi
 elfrun=$1
@@ -63,8 +63,11 @@ screens)
         -o "$out/root/screens-child"
     exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/screens-child"
     ;;
-appkit)
-    xcrun clang -arch arm64 -fobjc-arc "$fixtures/darwin_appkit_child.m" -framework AppKit \
+appkit|appkit-auto)
+    automated=0
+    [ "$mode" != appkit-auto ] || automated=1
+    xcrun clang -arch arm64 -fobjc-arc -DVMIA_APPKIT_SMOKE_EVENTS="$automated" \
+        "$fixtures/darwin_appkit_child.m" -framework AppKit -framework CoreGraphics \
         -o "$out/root/appkit-child"
     exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/appkit-child"
     ;;

@@ -98,6 +98,7 @@ typedef struct {
     // Optional. Interrupt a thread still pinning retired code so the host can send it through its
     // usual asynchronous trampoline at an exact guest instruction boundary.
     void (*request_reentry)(AArch64ThreadState *state);
+    uint64_t (*recover_pc)(AArch64ThreadState *state, uint64_t pc);
     // The task of the thread whose state is `state`.
     KernelTask *(*task)(AArch64ThreadState *state);
     // The guest cannot go on at `guest_pc`: the process dies as of the Linux signal `signal`, with

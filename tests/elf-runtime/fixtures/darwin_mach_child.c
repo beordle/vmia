@@ -29,10 +29,20 @@ static void receive_message(void *context) {
 
 static int verify_port_set(void) {
     mach_port_t task = mach_task_self(), port, set;
+    mach_port_t fillers[64];
+    for (size_t i = 0; i < sizeof(fillers) / sizeof(fillers[0]); ++i)
+        if (mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &fillers[i])) return 1;
     if (mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &port) ||
         mach_port_allocate(task, MACH_PORT_RIGHT_PORT_SET, &set) ||
         mach_port_insert_right(task, port, port, MACH_MSG_TYPE_MAKE_SEND) ||
         mach_port_insert_member(task, port, set)) return 1;
+
+    mach_port_context_t context;
+    const mach_port_context_t guard = UINT64_C(0x0123456789abcdef);
+    if (mach_port_guard(task, port, guard, 0) || mach_port_get_context(task, port, &context) ||
+        context != guard || mach_port_unguard(task, port, guard)) return 1;
+    if (mach_port_guard(task, port, guard, 1) || mach_port_get_context(task, port, &context) ||
+        context != 0 || mach_port_unguard(task, port, guard)) return 1;
 
     Message message = {
         .header = {.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0),
@@ -55,10 +65,18 @@ static int verify_port_set(void) {
     if (mach_msg(&expiration.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof(expiration), set,
                  500, MACH_PORT_NULL) != KERN_SUCCESS || expiration.header.msgh_local_port != timer ||
         expiration.header.msgh_id != 0 || mach_absolute_time() < deadline) return 1;
-    return mk_timer_destroy(timer) || mach_port_mod_refs(task, set, MACH_PORT_RIGHT_PORT_SET, -1);
+    if (mk_timer_destroy(timer) || mach_port_mod_refs(task, set, MACH_PORT_RIGHT_PORT_SET, -1)) return 1;
+    for (size_t i = 0; i < sizeof(fillers) / sizeof(fillers[0]); ++i)
+        if (mach_port_mod_refs(task, fillers[i], MACH_PORT_RIGHT_RECEIVE, -1)) return 1;
+    return 0;
 }
 
 int main(void) {
+    semaphore_t semaphore;
+    mach_port_t task = mach_task_self();
+    if (semaphore_create(task, &semaphore, SYNC_POLICY_FIFO, 1) || semaphore_wait(semaphore) ||
+        semaphore_destroy(task, semaphore) || semaphore_signal(semaphore) == KERN_SUCCESS) return 4;
+
     Fixture fixture = {.receipt = dispatch_semaphore_create(0)};
     if (!fixture.receipt || mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &fixture.channel) != KERN_SUCCESS ||
         mach_port_insert_right(mach_task_self(), fixture.channel, fixture.channel, MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS)
