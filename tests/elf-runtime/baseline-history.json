@@ -184,13 +184,17 @@
       "process.strace-follow": {
         "result": "PASS",
         "time": 1796528151.753124
+      },
+      "process.perf-trace": {
+        "result": "PASS",
+        "time": 1796533096.293909
       }
     },
     "last_pass": {
-      "time": 1796528151.753124,
-      "finished_at": "2026-12-06T03:35:51+00:00",
-      "commit": "57f667cb6268ee351218692bd3a425dcba3fe159",
-      "checks": 2
+      "time": 1796533096.293909,
+      "finished_at": "2026-12-06T04:58:16+00:00",
+      "commit": "-",
+      "checks": 1
     }
   },
   "linux-native-aarch64": {
@@ -701,22 +705,26 @@
       },
       "process.ptrace-tasks": {
         "result": "PASS",
-        "time": 1796528220.962019
+        "time": 1796537016.995474
       },
       "process.ptrace-syscalls": {
         "result": "PASS",
-        "time": 1796528220.962019
+        "time": 1796537016.995474
       },
       "process.strace-follow": {
         "result": "PASS",
-        "time": 1796528220.962019
+        "time": 1796537016.995474
+      },
+      "process.perf-trace": {
+        "result": "PASS",
+        "time": 1796537016.995474
       }
     },
     "last_pass": {
-      "time": 1796528220.962019,
-      "finished_at": "2026-12-06T03:37:00+00:00",
-      "commit": "57f667cb6268ee351218692bd3a425dcba3fe159",
-      "checks": 3
+      "time": 1796537016.995474,
+      "finished_at": "2026-12-06T06:03:36+00:00",
+      "commit": "18901a21abc18ef6eb2dc286e770a80b57ed0e96",
+      "checks": 4
     }
   },
   "windows-crossover": {
