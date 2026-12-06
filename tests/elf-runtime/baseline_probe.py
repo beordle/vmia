@@ -242,6 +242,9 @@ COMMON = {
                                                 stdout=b'clone and clone3 check namespace permissions before creating a child\n'),
     'process.clone-parent': Case(FIXTURES / 'clone_parent.c', freestanding=False, timeout=20,
                                  stdout=b'CLONE_PARENT separates the creator from the parent, wait owner, and exit signal\n'),
+    'process.clone-parent-pid-namespace': Case(FIXTURES / 'clone_parent_pid_namespace.c', freestanding=False,
+                                               stdout=b'PID namespace init rejects CLONE_PARENT and waits for siblings '
+                                                      b'created by its children\n'),
     'process.clone-parent-job-control': Case(FIXTURES / 'clone_parent_job_control.c', freestanding=False, timeout=25,
                                              stdout=b'CLONE_PARENT reports stop, continue, and exit to the guest parent\n'),
     'process.clone-parent-orphan-job-control': Case(FIXTURES / 'clone_parent_job_control.c', ('orphan',),
@@ -311,6 +314,8 @@ def cases_for(architecture):
             'rewrite.generated-code': Case(FIXTURES / 'generated_code_x86_64.S'),
             'signal.cross-process-thread': Case(FIXTURES / 'thread_signals_x86_64.c',
                                                stdout=b'real-time signals reached local and peer guest threads\n'),
+            'process.clone-tls-x86-64': Case(FIXTURES / 'clone_tls_x86_64.c', freestanding=False,
+                                             stdout=b'x86-64 clone and clone3 reject invalid TLS before creating a child\n'),
         })
     else:
         cases.update({
@@ -433,7 +438,8 @@ def check_case(args, name, case, binary):
                                                       'process.fork-sigchld-policy',
                                                       'process.clone3-abi', 'process.clone3-clear-sighand',
                                                       'process.clone-namespace-permission',
-                                                      'process.clone-parent', 'process.clone-parent-job-control',
+                                                      'process.clone-parent', 'process.clone-parent-pid-namespace',
+                                                      'process.clone-parent-job-control',
                                                       'process.clone-parent-orphan-job-control',
                                                       'process.wait-rusage',
                                                       'process.children-rusage', 'process.wait-clone-filter',
@@ -529,7 +535,8 @@ def run_probes(args):
     isolated = args.platform in ('windows-x64', 'windows-arm64')
     # The Rosetta worker has its own, smaller syscall surface. Report the unprobed cases as unknown.
     selected = ('loader.static-pie', 'loader.vdso', 'clock.sleep', 'memory.red-zone-x86-64', MMAP_NOREPLACE, 'rewrite.generated-code',
-                'signal.cross-process-thread', DIRECTORY_COOKIES, PIPE_WAKE, PIPE_SIGNAL, PROC_THREAD_TIMES) \
+                'signal.cross-process-thread', 'process.clone-tls-x86-64', DIRECTORY_COOKIES,
+                PIPE_WAKE, PIPE_SIGNAL, PROC_THREAD_TIMES) \
         if args.platform == 'macos-rosetta' else tuple(cases)
     if isolated:
         selected += ('isolation.host-boundary',)
