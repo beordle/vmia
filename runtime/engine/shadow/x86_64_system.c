@@ -422,6 +422,59 @@ static uint32_t mxcsr_mask(void) {
     return mask ? mask : 0xffbf; // 0: the default mask
 }
 
+// In 32-bit code, xmm8 to xmm15, the upper halves of ymm8-15 and zmm8-15, and zmm16-31 are the
+// 64-bit code's (Wine's): an image the CPU loaded into the thread state (load_extended) keeps
+// theirs from `before`, the state as it was. A component the load left in its initial state
+// (XSTATE_BV clear) whose wide registers are not zero is written out whole, zeros and theirs: it is
+// then in use (XINUSE) where the CPU, which tracks it apart from the registers' values, has it in
+// its initial state until 32-bit code writes the component again (an XSAVE in between writes it).
+static void keep_wide_registers(unsigned char *saved, const unsigned char *before, uint64_t load) {
+    static const struct { unsigned c, from, to; } wide[] = {{1, 288, 416}, {2, 128, 256}, {6, 256, 512}, {7, 0, 1024}};
+    uint64_t old_bv, new_bv;
+    memcpy(&old_bv, before + 512, 8);
+    memcpy(&new_bv, saved + 512, 8);
+    for (size_t k = 0; k < sizeof(wide) / sizeof(wide[0]); ++k) {
+        unsigned c = wide[k].c;
+        if (!(load >> c & 1) || !((old_bv | new_bv) >> c & 1)) continue;
+        uint64_t offset = 0, size = 416;
+        if (c > 1) xstate_place(c, 0, &offset, &size);
+        if (!size) continue;
+        size_t from = wide[k].from, length = wide[k].to - wide[k].from;
+        int wide_values = 0;
+        for (size_t i = 0; (old_bv >> c & 1) && i < length; ++i) wide_values |= before[offset + from + i];
+        if (!(new_bv >> c & 1)) { // the component in its initial state: so it stays, if theirs are zeros
+            if (!wide_values) continue;
+            if (c == 1) memset(saved + 160, 0, 256);
+            else memset(saved + offset, 0, size);
+            new_bv |= UINT64_C(1) << c;
+        }
+        if (old_bv >> c & 1) memcpy(saved + offset + from, before + offset + from, length);
+        else memset(saved + offset + from, 0, length);
+    }
+    memcpy(saved + 512, &new_bv, 8);
+}
+
+// Loads the components `load` of the XSAVE image at `area` (REX.W's format with rex_w, else the
+// 32-bit one) into the thread state's (x86_xsave_area). The CPU reads the image: XRSTOR loads only
+// `load`, and XSAVE stores only those into the thread state's, so the live registers in between,
+// the engine's, are the engine's to clobber (the dispatcher loads the state's).
+static void load_extended(X86ThreadState *state, const void *area, uint64_t load, int rex_w) {
+    unsigned char *saved = x86_xsave_area(state);
+    unsigned char before[X86_XSAVE_BYTES];
+    int compat = in_compat(state);
+    if (compat) memcpy(before, saved, X86_XSAVE_BYTES);
+    uint32_t load_low = (uint32_t)load, load_high = (uint32_t)(load >> 32);
+#define VECTOR_CLOBBERS                                                                                         \
+    "memory", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", \
+        "xmm12", "xmm13", "xmm14", "xmm15", "st", "st(1)", "st(2)", "st(3)", "st(4)", "st(5)", "st(6)", "st(7)"
+    if (rex_w)
+        __asm__ volatile("xrstor64 (%0)\n\txsave64 (%1)" : : "r"(area), "r"(saved), "a"(load_low), "d"(load_high) : VECTOR_CLOBBERS);
+    else
+        __asm__ volatile("xrstor (%0)\n\txsave64 (%1)" : : "r"(area), "r"(saved), "a"(load_low), "d"(load_high) : VECTOR_CLOBBERS);
+#undef VECTOR_CLOBBERS
+    if (compat) keep_wide_registers(saved, before, load);
+}
+
 static void restore_extended_state(Insn *insn) {
     X86ThreadState *state = insn->state;
     const X86Decoded *d = &insn->d;
@@ -452,7 +505,10 @@ static void restore_extended_state(Insn *insn) {
         bad = (xstate_bv & ~xcr0) || xcomp_bv || header[2];
     }
     uint64_t rfbm = requested & xcr0;
-    if (!bad && (rfbm & 6) && (mxcsr & ~mxcsr_mask())) bad = 1;
+    // MXCSR comes from the area with SSE or AVX state; in the compacted form only when the area has
+    // SSE state (as the CPU does it: an area of AVX state alone has none).
+    uint64_t mxcsr_from = xcomp_bv >> 63 ? rfbm & xstate_bv & 2 : rfbm & 6;
+    if (!bad && mxcsr_from && (mxcsr & ~mxcsr_mask())) bad = 1;
     if (bad) {
         general_protection(insn);
         return;
@@ -473,21 +529,7 @@ static void restore_extended_state(Insn *insn) {
     const GuestMemory *memory = x86_shadow_host()->memory;
     lock_memory();
     size_t readable = guest_memory_prefix(memory, (GuestAddress){address}, extent, GUEST_READ);
-    if (readable == extent) {
-        const void *area = guest_memory_data(memory, address);
-        unsigned char *saved = x86_xsave_area(state);
-        uint32_t load_low = (uint32_t)load, load_high = (uint32_t)(load >> 32);
-#define VECTOR_CLOBBERS                                                                                         \
-    "memory", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", \
-        "xmm12", "xmm13", "xmm14", "xmm15", "st", "st(1)", "st(2)", "st(3)", "st(4)", "st(5)", "st(6)", "st(7)"
-        if (d->ext & 8u)
-            __asm__ volatile("xrstor64 (%0)\n\txsave64 (%1)"
-                             : : "r"(area), "r"(saved), "a"(load_low), "d"(load_high) : VECTOR_CLOBBERS);
-        else
-            __asm__ volatile("xrstor (%0)\n\txsave64 (%1)"
-                             : : "r"(area), "r"(saved), "a"(load_low), "d"(load_high) : VECTOR_CLOBBERS);
-#undef VECTOR_CLOBBERS
-    }
+    if (readable == extent) load_extended(state, guest_memory_data(memory, address), load, (d->ext & 8u) != 0);
     unlock_memory();
     if (readable < extent) {
         unsigned char byte;
@@ -655,6 +697,87 @@ static void push_selector32(Insn *insn, uint16_t selector) {
     state->saved_rip = insn->next;
 }
 
+// ---- FXSAVE, FXRSTOR and XSAVE's family in 32-bit code (X86_COMPAT_EMULATED) ---------------------
+//
+// In 32-bit code these see xmm0 to xmm7 (and ymm0-7, zmm0-7) alone: FXSAVE and XSAVE leave the
+// image's bytes for the others as they were, FXRSTOR (as XRSTOR, restore_extended_state) leaves
+// the registers, which are the 64-bit code's. 64-bit mode's instructions see all of them, so the
+// engine runs them: the CPU stores the guest's registers, loaded from the thread state, into a copy
+// of the guest's image, which makes XINUSE, the init optimization, the compacted format and the rest
+// the CPU's own, and the engine puts back the bytes 32-bit code does not write before the copy goes
+// to the guest. The x87 instruction pointer in an image is where the translated code was (FIP), not
+// the guest's instruction.
+
+enum { IMAGE_FXSAVE, IMAGE_XSAVE, IMAGE_XSAVEOPT, IMAGE_XSAVEC };
+
+// The CPU stores the thread state's registers into `out` with FXSAVE, or XSAVE, XSAVEOPT, XSAVEC of
+// components `rfbm`.
+static void store_extended(X86ThreadState *state, int kind, uint64_t rfbm, unsigned char *out) {
+    const unsigned char *saved = x86_xsave_area(state);
+    uint32_t mxcsr, mask_low = (uint32_t)state->xsave_mask, mask_high = (uint32_t)(state->xsave_mask >> 32);
+#define STORE_AS(insn)                                                                                          \
+    __asm__ volatile("stmxcsr %[m]\n\tmov %[ml], %%eax\n\tmov %[mh], %%edx\n\txrstor64 (%[img])\n\t"         \
+                     "mov %[rl], %%eax\n\tmov %[rh], %%edx\n\t" insn " (%[out])\n\tfninit\n\tldmxcsr %[m]"     \
+                     : [m] "+m"(mxcsr)                                                                          \
+                     : [img] "r"(saved), [out] "r"(out), [ml] "r"(mask_low), [mh] "r"(mask_high),              \
+                       [rl] "r"((uint32_t)rfbm), [rh] "r"((uint32_t)(rfbm >> 32))                               \
+                     : "eax", "edx", "memory", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", \
+                       "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "st", "st(1)",     \
+                       "st(2)", "st(3)", "st(4)", "st(5)", "st(6)", "st(7)")
+    switch (kind) {
+    case IMAGE_FXSAVE: STORE_AS("fxsave"); break;
+    case IMAGE_XSAVE: STORE_AS("xsave"); break;
+    case IMAGE_XSAVEOPT: STORE_AS("xsaveopt"); break;
+    default: STORE_AS("xsavec"); break;
+    }
+#undef STORE_AS
+}
+
+// FXSAVE (0F AE /0), FXRSTOR (/1), XSAVE (/4), XSAVEOPT (/6), XSAVEC (0F C7 /4) in 32-bit code.
+static void vector_image(Insn *insn, unsigned group, int xsavec) {
+    enum { SSE = 1u << 1, AVX = 1u << 2, ZMM_HI256 = 1u << 6, HI16_ZMM = 1u << 7 };
+    X86ThreadState *state = insn->state;
+    uint64_t address = x86_insn_operand_address(&insn->d, insn->raw, state, insn->next);
+    int fx = group <= 1;
+    if (address & (fx ? 15u : 63u)) { // aligned, else #GP
+        general_protection(insn);
+        return;
+    }
+    _Alignas(64) unsigned char image[X86_XSAVE_BYTES];
+    if (group == 1) { // FXRSTOR: XRSTOR of x87 and SSE from the 512 bytes, with MXCSR's #GP
+        if (read_guest(insn, address, image, 512)) return;
+        uint32_t mxcsr;
+        memcpy(&mxcsr, image + 24, 4);
+        if (mxcsr & ~mxcsr_mask()) {
+            general_protection(insn);
+            return;
+        }
+        uint64_t header[8] = {3};
+        memcpy(image + 512, header, sizeof(header));
+        load_extended(state, image, 3, 0);
+        state->saved_rip = insn->next;
+        return;
+    }
+    uint64_t rfbm = (state->saved_rdx << 32 | (uint32_t)state->saved_rax) & state->xsave_mask;
+    size_t size = fx ? 512 : (size_t)xrstor_extent(rfbm, xsavec ? rfbm | UINT64_C(1) << 63 : 0);
+    unsigned char original[X86_XSAVE_BYTES];
+    if (read_guest(insn, address, image, size)) return;
+    memcpy(original, image, size);
+    store_extended(state, fx ? IMAGE_FXSAVE : xsavec ? IMAGE_XSAVEC : group == 6 ? IMAGE_XSAVEOPT : IMAGE_XSAVE, rfbm,
+                   image);
+    // What 32-bit code's leaves as it was: xmm8-15, the upper halves of ymm8-15 and zmm8-15, zmm16-31.
+    uint64_t xcomp_bv = 0, offset, bytes;
+    if (!fx) memcpy(&xcomp_bv, image + 520, 8);
+    if (fx || rfbm & SSE) memcpy(image + 288, original + 288, 128);
+    if (!fx && rfbm & AVX && (xstate_place(2, xcomp_bv, &offset, &bytes), bytes))
+        memcpy(image + offset + 128, original + offset + 128, 128);
+    if (!fx && rfbm & ZMM_HI256 && (xstate_place(6, xcomp_bv, &offset, &bytes), bytes))
+        memcpy(image + offset + 256, original + offset + 256, 256);
+    if (!fx && rfbm & HI16_ZMM && (xstate_place(7, xcomp_bv, &offset, &bytes), bytes))
+        memcpy(image + offset, original + offset, 1024);
+    if (access_guest(insn, address, image, size, 1)) return;
+    state->saved_rip = insn->next;
+}
 static void compat_instruction(Insn *insn) {
     X86ThreadState *state = insn->state;
     const X86Decoded *d = &insn->d;
@@ -666,6 +789,11 @@ static void compat_instruction(Insn *insn) {
     if (d->map == 1) {
         if (op == 0xa0 || op == 0xa8) { // PUSH FS, PUSH GS
             push_selector32(insn, state->segment_selectors[op == 0xa0 ? 4 : 5]);
+            return;
+        }
+        unsigned group = (d->modrm >> 3) & 7u;
+        if (op == 0xae || op == 0xc7) { // FXSAVE FXRSTOR XSAVE XRSTOR XSAVEOPT, XSAVEC (compat.c)
+            vector_image(insn, group, op == 0xc7);
             return;
         }
         if (op == 0xb2) { // LSS r32, m16:32
