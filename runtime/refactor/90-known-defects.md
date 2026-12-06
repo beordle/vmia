@@ -457,6 +457,7 @@ Alpine rootfs 里的 Wine 11.8（新式 WoW64），由 Linux worker 运行 32 �
 | 嵌套层大于 1 的 ENTER 复制了旧内存 | 引擎模拟先读后写（见 05-engine.md"差分测试"） | vmia，已修；compat_fuzz 找到，QQ 未必用到 |
 | 页面"无法访问该页面"，`ELFRUN_TRACE=net` 显示所有拨号 `ECONNREFUSED` | 容器的代理换了端口，测试脚本写死了旧端口 | 测试环境；从 `$HTTPS_PROXY` 取。rootfs 的 CA 包另补上容器代理的根证书 |
 | 页面加载后约每 2–3 次启动崩溃一次，`qbcore.dll+0x20DF3F2` 的 `mov byte [0], 0` | Blink 的 `FontFallbackIterator` 用尽候选（页面里有现有字体都没有的字符，推荐内容每次不同所以时有时无）后取 `GetLastResortFallbackFont`：依次试系统界面字体、"Sans"、"Arial"、"MS UI Gothic"、"Microsoft Sans Serif"，Skia 的 GDI 字体管理器要求 GDI 实际选中的字体名与请求的相同；Wine 前缀里没有这些字体，GDI 给的是替代字体（如 Liberation Sans），名字对不上，全部算作没找到，Blink 主动崩溃。崩溃的线程没有一次 DirectWrite 调用，GDI 跟踪（`trace+font`）看得到整条候选链 | 测试环境，不是 vmia：Wine 前缀缺 Windows 的核心字体名。用 Wine 的字体替换（`HKCU\Software\Wine\Fonts\Replacements`：`Arial`、`Microsoft Sans Serif` → `Liberation Sans`，字体放进 rootfs 的 `/usr/share/fonts`）后，GDI 以请求的名字报告这个字体；修前 9 次崩 4 次，修后 8 次 0 次 |
+| X11 截图里主窗口、登录框外一圈黑边，左上角一个小窗口 | Xvfb 没有合成器：QQ 的分层窗口（半透明阴影、桌面歌词）的透明部分画成黑色；小窗口是 Wine 在没有系统托盘时放托盘图标的窗口。不经 vmia 的原生 Wine 一样 | 测试环境。guest 里换成无头 sway（wlroots，pixman 渲染）加 Wine 的 Wayland 驱动后合成正常，登录框截图在同一分支的 `evidence/qqmusic-wine-wayland-login.png`；点击用 wlr 虚拟指针，移动和按键须在同一个虚拟设备上（`wlrctl` 每条命令一个设备，按键没有焦点窗口） |
 | 后台网络模块 QMNetwork 的临界区等待超时（`RtlpWaitForCriticalSection ... wait timed out`），持锁线程每 10 ms 轮询 AFD | 未查清。214 次拨号都成功；最可能是容器的 TLS 拦截代理与 QQ 静态链接的 OpenSSL、WNS 二进制协议不合（非 TLS 流约 7 秒后被重置） | 未确认，不影响登录界面；在不拦截 TLS 的出口上复查 |
 
 ### Windows x64 worker（wine 下，`apps.py --wine-worker`）
