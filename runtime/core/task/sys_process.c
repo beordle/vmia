@@ -118,6 +118,7 @@ static void exec_credentials(KernelTask *task, const KernelExec *program) {
 }
 
 void kernel_process_exec(KernelTask *task, const KernelExec *program) {
+    kernel_perf_exec(task); // enable_on_exec (core/perf/perf.h)
     KernelProcessTable *table = kernel_process_table(task->process);
     if (!table) {
         exec_credentials(task, program);
@@ -131,6 +132,7 @@ void kernel_process_exec(KernelTask *task, const KernelExec *program) {
 }
 
 void kernel_task_exit(KernelTask *task) {
+    kernel_perf_task_exit(task); // the thread's last share of its counters, and its events' end
     KernelProcessTable *table = kernel_process_table(task->process);
     if (!table) return;
     robust_exit(task);

@@ -4,6 +4,7 @@
 #include "../../core/task/task.h"
 
 #include <limits.h>
+#include <sys/resource.h>
 #include <linux/futex.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -87,4 +88,17 @@ int64_t host_clock_realtime_ns(void) {
     int64_t ns;
     host_sync_clock_ns(CLOCK_REALTIME, &ns);
     return ns;
+}
+
+int64_t host_thread_cpu_ns(void) {
+    int64_t ns;
+    host_sync_clock_ns(CLOCK_THREAD_CPUTIME_ID, &ns);
+    return ns;
+}
+
+void host_thread_faults(uint64_t *minor, uint64_t *major) {
+    struct rusage usage;
+    if (getrusage(RUSAGE_THREAD, &usage)) return;
+    *minor = (uint64_t)usage.ru_minflt;
+    *major = (uint64_t)usage.ru_majflt;
 }

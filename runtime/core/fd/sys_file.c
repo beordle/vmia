@@ -1,6 +1,6 @@
 // File system calls of a process on the mount table (sys_file.h).
 
-#include "core/event/perf_abi.h"
+#include "core/perf/perf_abi.h"
 #include "core/fd/sys_file.h"
 #include "core/task/sys_process.h"
 #include "core/abi_wire.h"
@@ -1475,6 +1475,7 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         {LINUX_PERF_IOC_ENABLE, 0, 0}, {LINUX_PERF_IOC_DISABLE, 0, 0},
         {LINUX_PERF_IOC_RESET, 0, 0}, {LINUX_PERF_IOC_SET_OUTPUT, 0, 0},
         {LINUX_PERF_IOC_SET_FILTER, 0, 0}, {LINUX_PERF_IOC_ID, 8, 1},
+        {LINUX_PERF_IOC_REFRESH, 0, 0}, {LINUX_PERF_IOC_PERIOD, 8, 0}, {LINUX_PERF_IOC_PAUSE_OUTPUT, 0, 0},
         {KERNEL_FUSE_DEV_IOC_CLONE, 4, 0}, {KERNEL_FUSE_DEV_IOC_BACKING_OPEN, 16, 0},
         {KERNEL_FUSE_DEV_IOC_BACKING_CLOSE, 4, 0},
         {KERNEL_NS_GET_USERNS, 0, 0}, {KERNEL_NS_GET_PARENT, 0, 0},

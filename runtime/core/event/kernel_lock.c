@@ -135,6 +135,7 @@ void kernel_lock_release(KernelTask *task) {
 void kernel_block_begin(KernelTask *task) {
     if (!task || task->block_depth++) return;
     kernel_task_sleeping(task, 1);
+    kernel_perf_block(task); // a context switch, for perf's software counters (core/perf/perf.h)
     unsigned held = task->locks_held;
     task->locks_slept = held;
     if (!held) return;
