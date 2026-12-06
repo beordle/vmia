@@ -39,5 +39,12 @@ if ! objects=$(objects_compile "$build_dir/obj" "$cc" -std=c11 -D_GNU_SOURCE -O2
     objects_failed "$build_dir/obj" $sources >&2
     exit 1
 fi
+# The no-vector zone's objects keep to its rules (core/no_vector.h).
+zone=
+for source in $sources; do
+    if grep -q '^#include "core/no_vector.h"' "$source"; then zone="$zone $(objects_name "$build_dir/obj" "$source")"; fi
+done
+# shellcheck disable=SC2086
+sh "$runtime/tools/check_no_vector.sh" $zone
 # shellcheck disable=SC2086
 "$cc" -static-pie $objects -lpthread -o "$build_dir/elfrun-linux"

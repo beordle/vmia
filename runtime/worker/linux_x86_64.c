@@ -542,6 +542,7 @@ static int64_t clone_thread(LinuxGuestThread *parent, const uint64_t args[6]) {
     child->task.tid = (int32_t)args[5]; // the table's (kernel_clone_task)
     if (request.flags & KERNEL_CLONE_CHILD_CLEARTID)
         child->guest.clear_child_tid = (uint32_t *)(uintptr_t)request.child_tid;
+    child->guest.task = &child->task;
     int error = worker.engine->clone(parent, &child->guest, request.stack);
     if (error) {
         kernel_seccomp_clear(&child->task);
@@ -992,6 +993,7 @@ static __attribute__((noinline)) _Noreturn void run_on_dispatch_stack(WorkerThre
                                                                       const LinuxProgram *program,
                                                                       ThreadStart *start) {
     _Alignas(16) unsigned char dispatch[DISPATCH_STACK_BYTES];
+    thread->guest.task = &thread->task;
     int error = worker.engine->attach(&thread->guest, dispatch + sizeof(dispatch));
     if (!error && thread->restored) {
         error = worker.engine->restore(&thread->guest, thread->restored, thread->restored_size);

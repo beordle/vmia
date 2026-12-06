@@ -86,6 +86,11 @@ typedef struct X86ThreadState {
     int32_t fault_signal, fault_code;
     uint64_t fault_address;
     int fault_after;
+    // Set by the syscall trampoline, which leaves the guest's vector registers live for the
+    // no-vector zone (core/no_vector.h): xsave_buffer is stale until the engine saves them
+    // (x86_64_shadow_save_vector), which clears it, as every other way out of translated code
+    // does; the way back loads them from the buffer only while it is clear.
+    uint32_t vector_live;
     // The engine's list of threads (x86_shadow_thread_exit), and the engine's epoch when the
     // thread last left it (running).
     struct X86ThreadState *next_thread;
@@ -101,6 +106,10 @@ typedef struct X86ThreadState {
     // The engine's own (engine/shadow/x86_64.c, "Translating outside the lock"): the part of a
     // code bank the thread translates into.
     X86CodeSpace space;
+    // The kernel's task of the thread, whose system calls the engine may answer in the no-vector
+    // zone (core/syscall_fast.h); NULL: every call goes to the host (x86_shadow_host_syscall).
+    // The host's to set; a new or cloned state has none.
+    struct KernelTask *task;
 } X86ThreadState;
 
 _Static_assert(offsetof(X86ThreadState, fs_base) == X86_FS_BASE, "X86_FS_BASE");
@@ -115,6 +124,7 @@ _Static_assert(offsetof(X86ThreadState, xsave_buffer) == X86_XSAVE_BUFFER, "X86_
 _Static_assert(offsetof(X86ThreadState, safe_point) == X86_SAFE_POINT, "X86_SAFE_POINT");
 _Static_assert(offsetof(X86ThreadState, running) == X86_RUNNING, "X86_RUNNING");
 _Static_assert(offsetof(X86ThreadState, stage) == X86_STAGE, "X86_STAGE");
+_Static_assert(offsetof(X86ThreadState, vector_live) == X86_VECTOR_LIVE, "X86_VECTOR_LIVE");
 _Static_assert(offsetof(X86ThreadState, use_xsaveopt) == X86_USE_XSAVEOPT, "X86_USE_XSAVEOPT");
 _Static_assert(offsetof(X86ThreadState, gs_base) == X86_GS_BASE, "X86_GS_BASE");
 
@@ -310,10 +320,16 @@ extern void x86_64_shadow_interrupt_trampoline(void);
 // a block entry.
 extern const unsigned char x86_64_shadow_restore_check[], x86_64_shadow_restore_guest_flags[],
     x86_64_shadow_restore_end[];
+// Saves the guest's vector registers into `state` while they are live after the syscall
+// trampoline (X86ThreadState.vector_live), nothing otherwise: the no-vector zone's way out
+// (core/no_vector.h). Uses only what a C call may change.
+extern void x86_64_shadow_save_vector(X86ThreadState *state);
 
 // Host callbacks implemented by Windows (or other OS) worker
 uintptr_t x86_64_shadow_resolve_indirect(X86ThreadState *state, uint64_t guest_rip);
 uintptr_t x86_64_shadow_resolve_direct(X86ThreadState *state, uintptr_t patch_site, uint64_t target_rip);
+// A system call (the syscall trampoline), with the guest's vector registers still live and the
+// thread still running (engine/shadow/x86_64_syscall.c, in the no-vector zone).
 uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip);
 // An inline target site (shadow_emit.c, emit_inline_compare) went to the guest's target_rip
 // before the engine learned the site's first target: `learn_jump` and `link_jump` are the

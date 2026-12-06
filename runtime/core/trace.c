@@ -8,6 +8,7 @@
 
 static _Atomic int trace_initialized;
 static _Atomic unsigned trace_active_mask;
+_Atomic int linux_trace_silent;
 
 unsigned linux_trace_parse_env(const char *env_value) {
     // Bare "1" is preserved for legacy worker.trace format; categorized names enable [trace:<cat>].
@@ -36,6 +37,7 @@ unsigned linux_trace_parse_env(const char *env_value) {
 
 void linux_trace_set_mask(unsigned mask) {
     atomic_store_explicit(&trace_active_mask, mask, memory_order_relaxed);
+    atomic_store_explicit(&linux_trace_silent, !mask, memory_order_relaxed);
     atomic_store_explicit(&trace_initialized, 1, memory_order_release);
 }
 
@@ -43,6 +45,7 @@ unsigned linux_trace_mask(void) {
     if (!atomic_load_explicit(&trace_initialized, memory_order_acquire)) {
         unsigned m = linux_trace_parse_env(getenv("ELFRUN_TRACE"));
         atomic_store_explicit(&trace_active_mask, m, memory_order_relaxed);
+        atomic_store_explicit(&linux_trace_silent, !m, memory_order_relaxed);
         atomic_store_explicit(&trace_initialized, 1, memory_order_release);
     }
     return atomic_load_explicit(&trace_active_mask, memory_order_relaxed);
