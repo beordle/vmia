@@ -333,6 +333,48 @@ static void test_same_source(void) {
     free(snapshot);
 }
 
+// Every vector INS lane selector must remain a vector operand, even when
+// the same bits would select a GPR copy under the other encoding of bit 29.
+static void test_vector_lane_encoding(void) {
+    static const unsigned vector_pairs[][2] = {{26, 3}, {1, 26}};
+    for (unsigned size = 0; size < 4; ++size) {
+        unsigned lanes = 16u >> size;
+        unsigned count = lanes * lanes;
+        for (unsigned pair = 0; pair < sizeof(vector_pairs) / sizeof(vector_pairs[0]); ++pair) {
+            for (unsigned word = 0; word < FN_CODE_WORDS; ++word) source[word] = NOP;
+            for (unsigned word = 0; word < count; ++word) {
+                unsigned destination_lane = word / lanes;
+                unsigned source_lane = word % lanes;
+                unsigned imm5 = (2u * destination_lane + 1u) << size;
+                unsigned imm4 = source_lane << size;
+                source[word] = 0x6e000400u | imm5 << 16 | imm4 << 11 |
+                               vector_pairs[pair][1] << 5 | vector_pairs[pair][0];
+            }
+
+            AArch64TranslateRequest request = {
+                .source = source,
+                .guest_page = UINT64_C(0x400000),
+                .bank_base = (uintptr_t)UINT64_C(0x100000000),
+                .shadow_base = (uintptr_t)UINT64_C(0x100010000),
+                .immutable = 1,
+            };
+            AArch64TranslateResult result;
+            int status = aarch64_translate_page(&request, &result);
+            CHECK_EQ(status, 0);
+            if (status) return;
+            const uint32_t *code = result.code;
+            for (unsigned word = 0; word < count; ++word) {
+                uint32_t offset = aarch64_offset_bytes(&result.offsets, word);
+                CHECK_EQ(offset, word * 4);
+                CHECK_EQ(code[offset / 4], source[word]);
+            }
+            free(result.code);
+            aarch64_offset_map_free(result.offsets);
+            free(result.stub_pcs);
+        }
+    }
+}
+
 int main(void) {
     test_offset_map();
     test_expanded_word_offsets();
@@ -341,5 +383,6 @@ int main(void) {
     test_inline_sites();
     test_test_branches();
     test_same_source();
+    test_vector_lane_encoding();
     return check_result();
 }

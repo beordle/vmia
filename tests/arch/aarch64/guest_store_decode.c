@@ -95,7 +95,7 @@ __asm__(".section .rodata\n"
         "cases_end:\n"
         ".text\n");
 
-enum { MEMORY = 8192, MIDDLE = 4096 };
+enum { MEMORY = 8192, MIDDLE = 4096, CODE_BYTES = 4096, SLOT_WORDS = 6 };
 static uint32_t *code;
 static unsigned char *memory;
 
@@ -116,17 +116,10 @@ static AArch64StoreRegs decoder_regs(void) {
     return regs;
 }
 
-static void run_case(uint32_t insn, uint64_t seed) {
+static void run_case(uint32_t insn, uint64_t seed, const uint32_t *entry) {
     set_registers(seed);
     memset(memory, 0xa5, MEMORY);
-    // insn; ldr x17, #8; br x17; .quad store_back
-    code[0] = insn;
-    code[1] = 0x58000051u;
-    code[2] = 0xd61f0220u;
-    uint64_t back = (uintptr_t)store_back;
-    memcpy(code + 3, &back, 8);
-    __builtin___clear_cache((char *)code, (char *)(code + 6));
-    store_entry = (uintptr_t)code;
+    store_entry = (uintptr_t)entry;
 
     AArch64StoreRegs regs = decoder_regs();
     ArchStore store;
@@ -166,12 +159,27 @@ static void run_case(uint32_t insn, uint64_t seed) {
 }
 
 int main(void) {
-    code = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    code = mmap(NULL, CODE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     memory = mmap(NULL, MEMORY, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (code == MAP_FAILED || memory == MAP_FAILED) return 2;
+    // Give every native store its own slot. Reusing a just-executed address
+    // made the CPU reference intermittently report the preceding store.
+    uint32_t *next = code;
+    for (const uint32_t *insn = cases; insn < cases_refused; ++insn) {
+        if ((size_t)(next - code) + SLOT_WORDS > CODE_BYTES / sizeof(*code)) return 2;
+        next[0] = *insn;
+        next[1] = 0x58000071u; // ldr x17, #12 (the aligned literal at word 4)
+        next[2] = 0xd61f0220u; // br x17
+        uint64_t back = (uintptr_t)store_back;
+        memcpy(next + 4, &back, sizeof(back));
+        next += SLOT_WORDS;
+    }
+    __builtin___clear_cache((char *)code, (char *)next);
+    if (mprotect(code, CODE_BYTES, PROT_READ | PROT_EXEC)) return 2;
+
     int taken = 0, refused = 0;
     for (const uint32_t *insn = cases; insn < cases_refused; ++insn, ++taken)
-        for (uint64_t seed = 0; seed < 4; ++seed) run_case(*insn, seed);
+        for (uint64_t seed = 0; seed < 4; ++seed) run_case(*insn, seed, code + taken * SLOT_WORDS);
     for (const uint32_t *insn = cases_refused; insn < cases_end; ++insn, ++refused) {
         set_registers(0);
         AArch64StoreRegs regs = decoder_regs();

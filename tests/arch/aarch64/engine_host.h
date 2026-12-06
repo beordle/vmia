@@ -20,7 +20,7 @@
 #include <ucontext.h>
 #include <unistd.h>
 
-static uint32_t movz_w0(unsigned value) { return 0x52800000u | (value & 0xffffu) << 5; }
+static inline uint32_t movz_w0(unsigned value) { return 0x52800000u | (value & 0xffffu) << 5; }
 static const uint32_t RET = 0xd65f03c0u;
 
 static unsigned char *code;  // the guest's view (guest address == host address)
@@ -71,7 +71,10 @@ static KernelTask *task_of(AArch64ThreadState *state) {
     (void)state;
     return NULL;
 }
+static void (*stop_on_breakpoint)(uint64_t pc);
+
 static __attribute__((noreturn)) void fatal(uint64_t pc, uint64_t address, int signal, const char *reason) {
+    if (signal == SIGTRAP && stop_on_breakpoint) stop_on_breakpoint(pc);
     fprintf(stderr, ENGINE_TEST_NAME ": guest died at %#llx (%#llx), signal %d: %s\n", (unsigned long long)pc,
             (unsigned long long)address, signal, reason);
     _exit(1);
@@ -121,13 +124,11 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *state, uint64_t next
     longjmp(current->back, 1);
 }
 
-// Runs guest code at `entry` with x1..x5 as given; returns its x0.
-static uint64_t run(GuestThread *thread, uint64_t entry, uint64_t x1, uint64_t x2, uint64_t x3, uint64_t x5) {
+// Enter the engine with the caller's complete architectural register state.
+static void run_configured(GuestThread *thread, uint64_t entry) {
     current = thread;
     AArch64ThreadState *state = &thread->state;
-    state->saved_x[1] = x1, state->saved_x[2] = x2, state->saved_x[3] = x3, state->saved_x[5] = x5;
     state->dispatch_sp = thread->dispatch_stack + sizeof(thread->dispatch_stack);
-    state->saved_sp = (uintptr_t)(thread->guest_stack + sizeof(thread->guest_stack));
     state->table_base = aarch64_shadow_table();
     if (!setjmp(thread->back)) {
         lock();
@@ -136,6 +137,14 @@ static uint64_t run(GuestThread *thread, uint64_t entry, uint64_t x1, uint64_t x
         if (!shadow) unexpected("entry");
         aarch64_shadow_enter_asm(state, shadow);
     }
+}
+
+// Runs guest code at `entry` with x1..x5 as given; returns its x0.
+static inline uint64_t run(GuestThread *thread, uint64_t entry, uint64_t x1, uint64_t x2, uint64_t x3, uint64_t x5) {
+    AArch64ThreadState *state = &thread->state;
+    state->saved_x[1] = x1, state->saved_x[2] = x2, state->saved_x[3] = x3, state->saved_x[5] = x5;
+    state->saved_sp = (uintptr_t)(thread->guest_stack + sizeof(thread->guest_stack));
+    run_configured(thread, entry);
     return state->saved_x[0];
 }
 
@@ -185,7 +194,7 @@ static void engine_host_start(const GuestRegion *regions, size_t count) {
 }
 
 // A field of the engine's statistics line (aarch64_shadow_format_stats), `name` with its " " and "=".
-static uint64_t engine_stat(const char *line, const char *name) {
+static inline uint64_t engine_stat(const char *line, const char *name) {
     const char *at = strstr(line, name);
     return at ? strtoull(at + strlen(name), NULL, 10) : 0;
 }

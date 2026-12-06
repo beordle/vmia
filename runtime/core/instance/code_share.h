@@ -8,10 +8,13 @@
 // shared memory (core/instance/instance.h, KernelInstanceShared) with the lock word that guards its
 // changes, and knows nothing of what it holds.
 //
+// Two parts: KernelCodeShare, small, with the instance's other records, which every process can
+// read (Windows commits them as the instance starts); and KernelCodeShareArea, the engine's index,
+// last in the instance's memory, whose pages are taken only as translations are published (Windows
+// reserves it, and commits it only for an instance that shares, host/win32's worker).
+//
 // Host state, as the image table is: no snapshot saves it, and a restored process does not share.
-// Zeroed is empty. Pointer-free. Its pages are touched only as translations are published, so the
-// size is address space, not memory, on the hosts that share (Linux); Windows reserves it
-// without committing it.
+// Zeroed is empty. Pointer-free.
 
 #include <stdatomic.h>
 #include <stdint.h>
@@ -19,9 +22,16 @@
 enum { KERNEL_CODE_SHARE_BYTES = 32 << 20 };
 
 typedef struct KernelCodeShare {
-    _Atomic uint32_t lock; // kernel_ptable_lock_word
+    _Atomic uint32_t lock; // kernel_ptable_lock_word: the area's changes, and `host`
     uint32_t reserved;
-    _Alignas(64) unsigned char area[KERNEL_CODE_SHARE_BYTES];
+    // The host's own record of the banks: where a host that cannot hand them to its processes by
+    // inheritance says how each process finds them (Windows: the broker's holds of their sections,
+    // and their address).
+    uint64_t host[8];
 } KernelCodeShare;
+
+typedef struct KernelCodeShareArea {
+    _Alignas(64) unsigned char bytes[KERNEL_CODE_SHARE_BYTES];
+} KernelCodeShareArea;
 
 #endif

@@ -92,6 +92,10 @@ static struct {
     KernelProgram program; // the program that runs now: /proc/self shows it
     int trace;
     int stats;
+    // Whether the process shares translations with the instance's other processes (shared_banks):
+    // the instance's first makes the banks, its fork children and execve's new workers join them,
+    // and a restored process does neither.
+    enum { WORKER_SHARE_NONE, WORKER_SHARE_CREATE, WORKER_SHARE_JOIN } share;
     GuestCpuModel cpu; // what the guest is shown of its CPU (configure_engine)
     // The engine's instruction policy (configure_engine), which shows the guest `cpu` and holds it
     // to its instruction set.
@@ -236,8 +240,12 @@ static int shadow_commit_code(void *address, size_t size, int cells) {
                : -1;
 }
 
+static unsigned char *shared_code(const void *address);
+
 static unsigned char *shadow_writable_code(void *address, size_t size) {
     (void)size;
+    unsigned char *shared_view = shared_code(address);
+    if (shared_view) return shared_view;
     long index = code_bank_of(address);
     if (index < 0) ExitProcess(125);
     return code_banks.list[index].write + ((unsigned char *)address - code_banks.list[index].exec);
@@ -251,6 +259,327 @@ static void shadow_release_code(void *address, size_t size) {
     UnmapViewOfFile(code_banks.list[index].write);
     UnmapViewOfFile(address);
     __atomic_store_n(&code_banks.list[index].size, 0, __ATOMIC_RELEASE);
+}
+
+// ---- Shared banks (engine/shadow/x86_64.h, X86SharedBanks; refactor/27-shared-translations.md) ----
+//
+// The instance's processes share translations of code that is the same in all of them, in banks
+// at the same address in each. Windows has no fork that copies them, so they are sections the
+// instance's broker holds (Instance.hold_handle), which the instance's first worker makes
+// (shared_create) and records, with their address, in the instance's memory (KernelCodeShare.host);
+// every later worker, a fork child or an execve's new worker, fetches its own handles of them
+// (Instance.fetch_handle) and maps them there as it starts its engine (shared_join), before it has
+// any bank of its own. A worker that finds the address taken, or cannot map them, shares nothing
+// and translates as before. Each bank, from its address:
+//
+// - its header: a section of the process's own, mapped twice as a bank of its own is (code_banks);
+// - its code: a view of the instance's code section, read-execute, and the process's one writable
+//   view of all of it elsewhere, where the engine writes code and links;
+// - its cells: a copy-on-write view of the instance's template section, whose pages the engine
+//   fills as it hands them out (shared_cells_template); reset_cells maps it anew.
+//
+// Both sections are reserved only (SEC_RESERVE); a page is committed once, by the process that
+// hands it out (shared_prepare_code, shared_cells_template), and then every view sees it, as
+// commit is the section's. The banks go at the end of the arena, where shadow_allocate_code puts
+// a process's own banks for the code of the guest's libraries and interpreter, which the arena
+// fills from its end: within reach of their code (a RIP-relative operand keeps its disp32) and of
+// the process's own banks. The program image at MM_ARENA_PROGRAMS is out of reach of any bank, as
+// on Linux: the arena holds guest memory only.
+
+// Fewer banks than Linux's: Windows charges a copy-on-write view's commit for all of it as it is
+// mapped (each page may become the process's own), X86_SHARED_CELL_BYTES a bank in each process
+// that shares. SHARED_PLACES: where shared_create tries, every bank's size from the arena's end.
+enum { SHARED_BANKS = 4, SHARED_PLACES = 64, SHARED_READY = 1 };
+
+// What the instance's first worker records in KernelCodeShare.host, under its lock word.
+typedef struct {
+    uint64_t state; // SHARED_READY once the rest is set
+    uint64_t base, count, token;
+    int64_t code, cells; // the broker's holds of the code section and of the cells' template
+} SharedRecord;
+_Static_assert(sizeof(SharedRecord) <= sizeof(((KernelCodeShare *)0)->host), "the host's record of the banks");
+
+typedef struct {
+    unsigned char *base; // NULL: the process shares nothing
+    size_t count;
+    // The code's section only while the views are made (shared_map); the template's for good
+    // (shared_reset_cells maps its views anew).
+    HANDLE code_section, cells_section;
+    unsigned char *code, *cells; // the writable views of the code and of the template
+    unsigned char cells_gone[SHARED_BANKS]; // shared_reset_cells
+    KernelCodeShare *area;
+    X86SharedBanks banks;
+} SharedBanks;
+
+static SharedBanks shared;
+
+// The writable view of shared code at `address`, NULL when it is not a shared bank's code.
+static unsigned char *shared_code(const void *address) {
+    size_t offset = (uintptr_t)address - (uintptr_t)shared.base;
+    if (!shared.base || offset >= shared.count * X86_SHARED_BANK_BYTES) return NULL;
+    size_t in_bank = offset % X86_SHARED_BANK_BYTES;
+    return in_bank >= X86_SHARED_HEADER_BYTES && in_bank < X86_SHARED_CODE_END ? shared.code + offset : NULL;
+}
+
+static unsigned char *shared_cells_template(uintptr_t address, size_t size) {
+    unsigned char *at = shared.cells + (address - (uintptr_t)shared.base);
+    return VirtualAlloc(at, size, MEM_COMMIT, PAGE_READWRITE) == at ? at : NULL;
+}
+
+static int shared_prepare_code(uintptr_t address, size_t size) {
+    unsigned char *write = shared.code + (address - (uintptr_t)shared.base);
+    return VirtualAlloc(write, size, MEM_COMMIT, PAGE_READWRITE) == write &&
+                   VirtualAlloc((void *)address, size, MEM_COMMIT, PAGE_EXECUTE_READ) == (void *)address
+               ? 0
+               : -1;
+}
+
+// Maps [at, at + size) of `section` from `offset` with `protection` (`access` without placeholders)
+// at `at`, which is a placeholder of its own (with them) or free. 0, or -1.
+static int shared_view(HANDLE section, unsigned char *at, uint64_t offset, size_t size, DWORD protection, DWORD access) {
+    const WindowsPlaceholders *api = windows_placeholders();
+    void *mapped = api ? api->map(section, GetCurrentProcess(), at, offset, size, MEM_REPLACE_PLACEHOLDER, protection,
+                                  NULL, 0)
+                       : MapViewOfFileEx(section, access, (DWORD)(offset >> 32), (DWORD)offset, size, at);
+    if (mapped == at) return 0;
+    if (mapped) UnmapViewOfFile(mapped);
+    return -1;
+}
+
+// The cells of a shared bank, its template's again: its copy-on-write view mapped anew, which
+// drops the pages the process wrote. A view of the same elsewhere first takes the commit the new
+// one needs (a copy-on-write view is charged in full as it is mapped): without it, the old view
+// stays. The new one may still not come (without placeholders another thread may have taken the
+// address meanwhile, or the commit went to another process): the bank then has no cells, which
+// the engine touches no more, and is never reset again (shared.cells_gone).
+static int shared_reset_cells(uintptr_t address, size_t size) {
+    const WindowsPlaceholders *api = windows_placeholders();
+    unsigned char *at = (unsigned char *)address;
+    uint64_t offset = address - (uintptr_t)shared.base;
+    size_t bank = (size_t)(offset / X86_SHARED_BANK_BYTES);
+    if (shared.cells_gone[bank]) return -1;
+    void *trial = MapViewOfFileEx(shared.cells_section, FILE_MAP_COPY, (DWORD)(offset >> 32), (DWORD)offset, size, NULL);
+    if (!trial) return -1;
+    UnmapViewOfFile(trial);
+    if (api) api->unmap(GetCurrentProcess(), at, MEM_PRESERVE_PLACEHOLDER);
+    else UnmapViewOfFile(at);
+    if (!shared_view(shared.cells_section, at, offset, size, PAGE_WRITECOPY, FILE_MAP_COPY)) return 0;
+    shared.cells_gone[bank] = 1;
+    return -1;
+}
+
+// Which pages a process wrote is not asked of the host here: the engine reads them all.
+static int shared_written_cells(uintptr_t address, size_t pages, unsigned char *written) {
+    (void)address, (void)pages, (void)written;
+    return -1;
+}
+
+static void shared_lock(void) { kernel_ptable_lock_word(&worker.instance.processes, &shared.area->lock); }
+static int shared_try_lock(void) { return kernel_ptable_try_lock_word(&worker.instance.processes, &shared.area->lock); }
+static void shared_unlock(void) { kernel_ptable_unlock_word(&shared.area->lock); }
+
+// Lists a shared bank's header, a section of the process's own of X86_SHARED_HEADER_BYTES mapped at
+// `at`, as a bank of the process's own (code_banks), which the engine commits and writes as one.
+// Its slot of the list stays taken while the process lives, as a bank's does: the banks are never
+// unmapped once the engine has them (shared_unmap empties the slots of banks that never got there).
+static int shared_header(unsigned char *at) {
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0,
+                                        X86_SHARED_HEADER_BYTES, NULL);
+    if (!section) return -1;
+    int error = shared_view(section, at, 0, X86_SHARED_HEADER_BYTES, PAGE_EXECUTE_READWRITE,
+                            FILE_MAP_WRITE | FILE_MAP_EXECUTE);
+    unsigned char *write = error ? NULL : MapViewOfFileEx(section, FILE_MAP_WRITE, 0, 0, X86_SHARED_HEADER_BYTES, NULL);
+    CloseHandle(section); // the views keep it
+    AcquireSRWLockExclusive(&code_banks.lock);
+    size_t index = code_banks.count;
+    int listed = write && index < MAX_CODE_BANKS;
+    if (listed) {
+        code_banks.list[index].exec = at;
+        code_banks.list[index].write = write;
+        __atomic_store_n(&code_banks.list[index].size, (size_t)X86_SHARED_HEADER_BYTES, __ATOMIC_RELEASE);
+        __atomic_store_n(&code_banks.count, index + 1, __ATOMIC_RELEASE);
+    }
+    ReleaseSRWLockExclusive(&code_banks.lock);
+    if (listed) return 0;
+    if (write) UnmapViewOfFile(write);
+    if (!error) UnmapViewOfFile(at);
+    return -1;
+}
+
+// Gives back what shared_map mapped of the banks at `base` and the address space under them.
+static void shared_unmap(unsigned char *base, size_t size) {
+    const WindowsPlaceholders *api = windows_placeholders();
+    MEMORY_BASIC_INFORMATION run;
+    for (unsigned char *at = base; at < base + size; at += run.RegionSize) {
+        if (!VirtualQuery(at, &run, sizeof(run))) break;
+        if (run.Type == MEM_MAPPED) {
+            // A header's: off the list of the process's banks (it is the last ones added).
+            for (size_t i = 0; i < code_banks.count; ++i)
+                if (code_banks.list[i].exec == at && code_banks.list[i].size) {
+                    UnmapViewOfFile(code_banks.list[i].write);
+                    __atomic_store_n(&code_banks.list[i].size, 0, __ATOMIC_RELEASE);
+                }
+            if (api) api->unmap(GetCurrentProcess(), at, MEM_PRESERVE_PLACEHOLDER);
+            else UnmapViewOfFile(at);
+        }
+    }
+    if (api)
+        for (unsigned char *at = base; at < base + size; at += run.RegionSize) {
+            if (!VirtualQuery(at, &run, sizeof(run))) break;
+            if (run.State == MEM_RESERVE) VirtualFree(at, 0, MEM_RELEASE);
+        }
+}
+
+// Maps the banks the sections hold at `base` (shared.code_section, shared.cells_section), with the
+// writable views: 0, or -1 with nothing left mapped (the address is taken, or the host has no
+// memory for the views).
+static int shared_map(unsigned char *base, size_t count) {
+    const WindowsPlaceholders *api = windows_placeholders();
+    size_t size = count * X86_SHARED_BANK_BYTES;
+    if (api) {
+        if (!api->reserve(NULL, base, size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0)) return -1;
+    } else {
+        MEMORY_BASIC_INFORMATION run;
+        if (!VirtualQuery(base, &run, sizeof(run)) || run.State != MEM_FREE ||
+            (uintptr_t)run.BaseAddress + run.RegionSize < (uintptr_t)base + size)
+            return -1;
+    }
+    int error = 0;
+    for (size_t i = 0; i < count && !error; ++i) {
+        unsigned char *bank = base + i * X86_SHARED_BANK_BYTES;
+        size_t offset = i * X86_SHARED_BANK_BYTES, cells = X86_SHARED_BANK_BYTES - X86_SHARED_CELL_BYTES;
+        // Each part of the bank a placeholder of its own: header, code, the gap (which stays one), cells.
+        if (api)
+            error = !VirtualFree(bank, X86_SHARED_HEADER_BYTES, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) ||
+                    !VirtualFree(bank + X86_SHARED_HEADER_BYTES, X86_SHARED_CODE_END - X86_SHARED_HEADER_BYTES,
+                                 MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) ||
+                    !VirtualFree(bank + X86_SHARED_CODE_END, cells - X86_SHARED_CODE_END,
+                                 MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) ||
+                    (i + 1 < count &&
+                     !VirtualFree(bank + cells, X86_SHARED_CELL_BYTES, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
+        if (!error) error = shared_header(bank);
+        if (!error)
+            error = shared_view(shared.code_section, bank + X86_SHARED_HEADER_BYTES, offset + X86_SHARED_HEADER_BYTES,
+                                X86_SHARED_CODE_END - X86_SHARED_HEADER_BYTES, PAGE_EXECUTE_READ,
+                                FILE_MAP_READ | FILE_MAP_EXECUTE);
+        if (!error)
+            error = shared_view(shared.cells_section, bank + cells, offset + cells, X86_SHARED_CELL_BYTES, PAGE_WRITECOPY,
+                                FILE_MAP_COPY);
+    }
+    shared.code = error ? NULL : MapViewOfFileEx(shared.code_section, FILE_MAP_WRITE, 0, 0, size, NULL);
+    shared.cells = shared.code ? MapViewOfFileEx(shared.cells_section, FILE_MAP_WRITE, 0, 0, size, NULL) : NULL;
+    if (shared.cells) {
+        shared.base = base;
+        shared.count = count;
+        return 0;
+    }
+    if (shared.code) UnmapViewOfFile(shared.code);
+    shared.code = NULL;
+    shared_unmap(base, size);
+    return -1;
+}
+
+// The index of the instance's translations (KernelCodeShareArea), which the instance's memory holds
+// reserved (host/win32/broker.c): committed, in the process's view of it, by each process that
+// shares, as pipe buffers are (commit_pipe_payload). Committing pages another process committed
+// keeps what they hold.
+static int shared_commit_index(void) {
+    KernelCodeShareArea *index = &worker.instance.shared->code_share_area;
+    return VirtualAlloc(index, sizeof(*index), MEM_COMMIT, PAGE_READWRITE) != NULL; // from the page it starts on
+}
+
+// The instance's first worker: makes the banks' sections, maps them at the first free place from
+// the arena's end, and records them for the instance's later workers, whose broker holds them.
+// ELFRUN_SHADOW_SHARE=0: none, and no process of the instance shares.
+static void shared_create(void) {
+    const char *setting = getenv("ELFRUN_SHADOW_SHARE");
+    Instance *instance = &worker.instance.instance;
+    KernelCodeShare *area = &worker.instance.shared->code_share;
+    if ((setting && !strcmp(setting, "0")) || !instance->hold_handle) return;
+    if (!shared_commit_index()) return;
+    size_t size = SHARED_BANKS * (size_t)X86_SHARED_BANK_BYTES;
+    shared.code_section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE | SEC_RESERVE,
+                                             (DWORD)((uint64_t)size >> 32), (DWORD)size, NULL);
+    shared.cells_section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_RESERVE,
+                                              (DWORD)((uint64_t)size >> 32), (DWORD)size, NULL);
+    SharedRecord record = {.count = SHARED_BANKS};
+    int error = !shared.code_section || !shared.cells_section || windows_get_random(&record.token, sizeof(record.token));
+    for (size_t place = 0; !error && place < SHARED_PLACES && !shared.base; ++place)
+        shared_map((unsigned char *)(uintptr_t)(MM_ARENA_END + place * X86_SHARED_BANK_BYTES), SHARED_BANKS);
+    if (!error && shared.base) {
+        error = instance->hold_handle(instance, (int64_t)(uintptr_t)shared.code_section, &record.code);
+        if (!error && (error = instance->hold_handle(instance, (int64_t)(uintptr_t)shared.cells_section, &record.cells)))
+            instance->release_handle(instance, record.code);
+        record.base = (uint64_t)(uintptr_t)shared.base;
+        record.state = SHARED_READY;
+    }
+    if (error || !shared.base) {
+        if (shared.base) {
+            UnmapViewOfFile(shared.code);
+            UnmapViewOfFile(shared.cells);
+            shared_unmap(shared.base, size);
+        }
+        if (shared.code_section) CloseHandle(shared.code_section);
+        if (shared.cells_section) CloseHandle(shared.cells_section);
+        shared = (SharedBanks){0};
+        return;
+    }
+    kernel_ptable_lock_word(&worker.instance.processes, &area->lock);
+    memcpy(area->host, &record, sizeof(record));
+    kernel_ptable_unlock_word(&area->lock);
+    CloseHandle(shared.code_section); // the views and the broker's hold keep it
+    shared.code_section = NULL;
+    shared.area = area;
+}
+
+// A later worker of the instance (a fork child, an execve's new worker): maps the banks the first
+// one recorded, where it did, with handles of its own from the broker.
+static void shared_join(void) {
+    Instance *instance = &worker.instance.instance;
+    KernelCodeShare *area = &worker.instance.shared->code_share;
+    SharedRecord record;
+    kernel_ptable_lock_word(&worker.instance.processes, &area->lock);
+    memcpy(&record, area->host, sizeof(record));
+    kernel_ptable_unlock_word(&area->lock);
+    int64_t code, cells;
+    if (!instance->fetch_handle || record.state != SHARED_READY || record.count > SHARED_BANKS ||
+        !shared_commit_index() || instance->fetch_handle(instance, record.code, 0, &code))
+        return;
+    if (instance->fetch_handle(instance, record.cells, 0, &cells)) {
+        CloseHandle((HANDLE)(uintptr_t)code);
+        return;
+    }
+    shared.code_section = (HANDLE)(uintptr_t)code;
+    shared.cells_section = (HANDLE)(uintptr_t)cells;
+    int error = shared_map((unsigned char *)(uintptr_t)record.base, (size_t)record.count);
+    CloseHandle(shared.code_section); // the views keep it
+    shared.code_section = NULL;
+    if (error) {
+        CloseHandle(shared.cells_section);
+        shared.cells_section = NULL;
+        return;
+    }
+    shared.area = area;
+}
+
+// The banks for the engine (start_engine): made by the instance's first worker, joined by its later
+// ones. NULL for a process that does not share: a restored one (worker.share is none), whose memory
+// may need their address, or where they could not be mapped.
+static const X86SharedBanks *shared_banks(void) {
+    if (worker.share == WORKER_SHARE_CREATE) shared_create();
+    else if (worker.share == WORKER_SHARE_JOIN) shared_join();
+    if (!shared.base) return NULL;
+    SharedRecord record;
+    memcpy(&record, shared.area->host, sizeof(record));
+    shared.banks = (X86SharedBanks){
+        .base = (uintptr_t)shared.base, .count = shared.count, .token = record.token,
+        .area = worker.instance.shared->code_share_area.bytes,
+        .area_bytes = sizeof(worker.instance.shared->code_share_area.bytes),
+        .lock = shared_lock, .try_lock = shared_try_lock, .unlock = shared_unlock,
+        .cells_template = shared_cells_template, .reset_cells = shared_reset_cells,
+        .prepare_code = shared_prepare_code, .written_cells = shared_written_cells,
+    };
+    return &shared.banks;
 }
 
 static void *shadow_allocate_tables(size_t size) {
@@ -284,6 +613,12 @@ static void shadow_lock_memory(void) {
 
 static void shadow_unlock_memory(void) {
     if (!shadow_holds_memory()) kernel_rwlock_read_unlock(&worker.process.locks.mm);
+}
+
+// X86ShadowHost.try_lock_memory, for the diverter: the read side, if no thread holds or awaits the
+// write side.
+static int shadow_try_lock_memory(void) {
+    return shadow_holds_memory() || TryAcquireSRWLockShared(&worker.process.locks.mm);
 }
 
 static _Noreturn void shadow_fault(uint64_t guest_rip, X86ShadowFault fault) {
@@ -484,6 +819,22 @@ static uintptr_t shadow_pause_thread(X86ThreadState *state) {
 }
 
 static void shadow_resume_thread(X86ThreadState *state) { ResumeThread(thread_of_state(state)->host); }
+
+// X86ShadowHost.paused_registers and set_paused_registers, of a thread shadow_pause_thread stopped.
+static int shadow_paused_registers(X86ThreadState *state, GuestContext *regs) {
+    _Alignas(16) CONTEXT context = {.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER};
+    if (!GetThreadContext(thread_of_state(state)->host, &context)) return -1;
+    host_registers(regs, &context);
+    return 0;
+}
+
+static int shadow_set_paused_registers(X86ThreadState *state, const GuestContext *regs) {
+    _Alignas(16) CONTEXT context = {.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER};
+    HANDLE host = thread_of_state(state)->host;
+    if (!GetThreadContext(host, &context)) return -1;
+    set_host_registers(&context, regs);
+    return SetThreadContext(host, &context) ? 0 : -1;
+}
 
 // windows_threads_set_kick: request a safe point without generating a host exception.
 static void kick_thread(WindowsGuestThread *guest) {
@@ -1232,7 +1583,14 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_ARCH_PRCTL: return arch_prctl(args[0], args[1]);
     case GUEST_CLONE_THREAD: return clone_thread(args);
     case GUEST_FUTEX: return futex_guest(args);
-    case GUEST_MMAP: return windows_image_mmap(&loader, &worker.image, files, args);
+    case GUEST_MMAP: {
+        int64_t address = windows_image_mmap(&loader, &worker.image, files, args);
+        // A library the loader mapped is an image (host/win32/image.c, map_library), whose code the
+        // instance's processes share.
+        enum { MAP_ANONYMOUS = 0x20 };
+        if (address >= 0 && !(args[3] & MAP_ANONYMOUS)) x86_shadow_mapped_images((uint64_t)address, args[1]);
+        return address;
+    }
     case GUEST_MPROTECT:
         return windows_mprotect(&worker.image.memory, &worker.image.allocations, args[0], args[1], args[2]);
     case GUEST_MSYNC: return windows_msync(&worker.image.memory, &worker.image.allocations, args[0], args[1], args[2]);
@@ -1397,17 +1755,21 @@ static int start_engine(void) {
         .protect_page = shadow_protect_page,
         .lock_memory = shadow_lock_memory,
         .unlock_memory = shadow_unlock_memory,
+        .try_lock_memory = shadow_try_lock_memory,
         .fault = shadow_fault,
         .safe_point = shadow_safe_point,
         .kick = shadow_kick,
         .pause_thread = shadow_pause_thread,
         .resume_thread = shadow_resume_thread,
+        .paused_registers = shadow_paused_registers,
+        .set_paused_registers = shadow_set_paused_registers,
         // Windows dispatches exceptions on the thread's stack (Wine below the red zone).
         .frames_on_stack = 1,
         .poll_safe_points = 1, // in blocks of code that changes (the rest is diverted)
         .policy = worker.policy,
         .insn = {.random = windows_get_random},
         .trace = worker.trace,
+        .shared = shared_banks(),
     };
     if (x86_shadow_init(&shadow_host))
         return reject("cannot initialize x86-64 shadow engine");
@@ -1593,8 +1955,10 @@ static int start_guest(const WindowsWorkerOptions *options) {
     GuestAddress entry, sp;
     worker.process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &worker.image.memory};
     if (kernel_signal_set_cpu(&worker.process, &worker.cpu)) return reject("the guest's CPU has no signal frame layout");
-    // The instance first: its processes share the program's image (core/mm/image.h).
+    // The instance first: its processes share the program's image (core/mm/image.h), and the
+    // translations of its code, in banks this process makes (shared_banks).
     if (join_instance(options->instance, options->broker, 0)) return reject("cannot set up the process's instance");
+    worker.share = WORKER_SHARE_CREATE;
     int error = build_first_program(&entry, &sp);
     if (error == -LINUX_ENOMEM) {
         if (!worker.image.memory.stack.size) return reject("cannot allocate the guest stack");
@@ -1643,6 +2007,7 @@ int windows_run_fork(HANDLE section) {
     _Alignas(16) unsigned char dispatch_stack[DISPATCH_STACK_BYTES];
     WindowsSnapshotView view;
     if (windows_snapshot_open(section, &view)) return reject("invalid fork snapshot");
+    worker.share = WORKER_SHARE_JOIN; // the instance's banks, where its first process made them
     kernel_futex_init(&worker.futex);
     const ForkThread *thread;
     const char *failure = windows_image_set_page_size(&worker.image, &guest_abi_x86_64);
