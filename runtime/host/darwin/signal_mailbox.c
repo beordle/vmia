@@ -88,6 +88,15 @@ void darwin_mailbox_wait(uint32_t seen, uint64_t timeout_ns) {
     __ulock_wait2(UL_COMPARE_AND_WAIT_SHARED, &mailbox->generation, seen, timeout_ns, 0);
 }
 
+void darwin_signal_mailbox_wake_waiters(void) { darwin_mailbox_changed(); }
+
+static void catch_child(int signal) {
+    (void)signal;
+    int saved_errno = errno;
+    darwin_signal_mailbox_wake_waiters();
+    errno = saved_errno;
+}
+
 int darwin_signal_mailbox_init(void) {
     char path[] = "/private/tmp/elfrun-signals.XXXXXX";
     lock_fd = mkstemp(path);
@@ -109,10 +118,13 @@ int darwin_signal_mailbox_init(void) {
     struct sigaction action = {.sa_handler = catch_alarm, .sa_flags = SA_RESTART};
     sigemptyset(&action.sa_mask);
     if (sigaction(SIGALRM, &action, NULL)) return -linux_errno_from_posix(errno);
-    sigset_t alarm;
-    sigemptyset(&alarm);
-    sigaddset(&alarm, SIGALRM);
-    int error = pthread_sigmask(SIG_UNBLOCK, &alarm, NULL);
+    action.sa_handler = catch_child;
+    if (sigaction(SIGCHLD, &action, NULL)) return -linux_errno_from_posix(errno);
+    sigset_t unblocked;
+    sigemptyset(&unblocked);
+    sigaddset(&unblocked, SIGALRM);
+    sigaddset(&unblocked, SIGCHLD);
+    int error = pthread_sigmask(SIG_UNBLOCK, &unblocked, NULL);
     if (error) return -linux_errno_from_posix(error);
     return 0;
 }
@@ -245,7 +257,10 @@ int darwin_signal_mailbox_post(KernelTask *sender, int32_t session, HostSignalTa
     if (chosen && !(kill(chosen->pid, 0) < 0 && errno == ESRCH)) {
         result = kernel_cred_may_signal(kernel_task_cred(sender), chosen->credentials.uid, chosen->credentials.suid,
                                         (int)info->ssi_signo, session == chosen->session);
-        if (!result) result = enqueue(chosen, process_signal ? 0 : chosen->tid, info);
+        if (!result) {
+            result = enqueue(chosen, process_signal ? 0 : chosen->tid, info);
+            if (result >= 0 && info->ssi_signo == 18) (void)kill(chosen->pid, SIGCONT);
+        }
     }
     darwin_mailbox_unlock();
     if (result == 1) {

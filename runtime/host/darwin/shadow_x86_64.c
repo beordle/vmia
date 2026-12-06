@@ -2,6 +2,7 @@
 #include "shadow_x86_64.h"
 #include "guest_services.h"
 #include "memory_x86_64.h"
+#include "signal_mailbox.h"
 
 #include <cpuid.h>
 #include <errno.h>
@@ -216,6 +217,7 @@ static int wait_signal(KernelProcess *waiting, uint32_t seen, int64_t *timeout_n
 
 static void signal_posted(KernelProcess *posted) {
     __ulock_wake(UL_COMPARE_AND_WAIT | ULF_WAKE_ALL, &posted->signal_events, 0);
+    darwin_signal_mailbox_wake_waiters();
 }
 
 // The signal handler covers the instructions between the last interrupt check
@@ -264,8 +266,18 @@ static long host_call(KernelTask *task, long number, const uint64_t args[6]) {
     }
 }
 
+static void default_signal(int signal_number) {
+    if (signal_number < 19 || signal_number > 22) darwin_x86_default_signal(signal_number);
+    if (darwin_ptrace_active() && darwin_x86_ptrace_initial_signal(signal_number)) return;
+    // The parent sees the native stop via wait4. SIGCONT resumes this worker
+    // before its relay can deliver the guest's queued continue signal.
+    kernel_block_begin_current();
+    raise(darwin_linux_to_darwin_sig(signal_number));
+    kernel_block_end_current();
+}
+
 static const HostProc process_signals = {
-    .default_action = darwin_x86_default_signal, .send_signal = darwin_x86_send_signal,
+    .default_action = default_signal, .send_signal = darwin_x86_send_signal,
     .dumpable = darwin_ptrace_dumpable,
 };
 static const HostThread thread_signals = {

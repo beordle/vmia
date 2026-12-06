@@ -29,7 +29,24 @@ void darwin_ptrace_release(DarwinMailboxMember *target) {
     darwin_mailbox_changed();
 }
 
-static int seize(KernelTask *task, int32_t tid) {
+static int traceme(KernelTask *task) {
+    darwin_mailbox_lock();
+    DarwinMailboxMember *target = darwin_mailbox_member(task->tid);
+    DarwinMailboxMember *parent = target ? darwin_mailbox_member(target->parent) : NULL;
+    int result = -LINUX_EPERM;
+    if (parent && !target->trace.owner && parent->trace.phase != KERNEL_PTRACE_EXITED &&
+        parent->credentials.user_namespace == target->credentials.user_namespace &&
+        (!(target->credentials.permitted & ~parent->credentials.permitted) ||
+         (parent->credentials.effective & KERNEL_CAP_BIT(KERNEL_CAP_SYS_PTRACE)))) {
+        target->trace = (KernelPtraceStop){.owner = parent->identity};
+        darwin_mailbox_tracees_changed(1);
+        result = 0;
+    }
+    darwin_mailbox_unlock();
+    return result;
+}
+
+static int seize(KernelTask *task, int32_t tid, uint32_t options) {
     darwin_mailbox_lock();
     DarwinMailboxMember *target = darwin_mailbox_member(tid);
     DarwinMailboxMember *tracer = darwin_mailbox_member(task->tid);
@@ -40,7 +57,7 @@ static int seize(KernelTask *task, int32_t tid) {
         if (!target->trace.owner && target->pid != tracer->pid)
             result = kernel_ptrace_may_attach(kernel_task_cred(task), &target->credentials, target->dumpable);
         if (!result) {
-            target->trace = (KernelPtraceStop){.owner = tracer->identity};
+            target->trace = (KernelPtraceStop){.owner = tracer->identity, .options = options, .seized = 1};
             darwin_mailbox_tracees_changed(1);
         }
     }
@@ -63,14 +80,16 @@ static int interrupt(KernelTask *task, int32_t tid) {
     return result;
 }
 
-static int resume(KernelTask *task, int32_t tid, int detach) {
+static int resume(KernelTask *task, int32_t tid, int detach, int syscall) {
     darwin_mailbox_lock();
     DarwinMailboxMember *target = owner_of(task, tid);
     int result = -LINUX_ESRCH;
     if (target && target->trace.phase == KERNEL_PTRACE_STOPPED) {
         if (detach) darwin_ptrace_release(target);
         else {
-            target->trace = (KernelPtraceStop){.owner = target->trace.owner};
+            target->trace.phase = KERNEL_PTRACE_RUNNING;
+            target->trace.report = 0;
+            target->trace.syscall = syscall;
             target->read.phase = DARWIN_PTRACE_READ_IDLE;
             darwin_mailbox_changed();
         }
@@ -79,6 +98,76 @@ static int resume(KernelTask *task, int32_t tid, int detach) {
     darwin_mailbox_unlock();
     return result;
 }
+
+static int set_options(KernelTask *task, int32_t tid, uint32_t options) {
+    darwin_mailbox_lock();
+    DarwinMailboxMember *target = owner_of(task, tid);
+    int result = -LINUX_ESRCH;
+    if (target && target->trace.phase == KERNEL_PTRACE_STOPPED) {
+        target->trace.options = options;
+        result = 0;
+    }
+    darwin_mailbox_unlock();
+    return result;
+}
+
+static int event_message(KernelTask *task, int32_t tid, uint64_t *message) {
+    darwin_mailbox_lock();
+    DarwinMailboxMember *target = owner_of(task, tid);
+    int result = -LINUX_ESRCH;
+    if (target && target->trace.phase == KERNEL_PTRACE_STOPPED) {
+        *message = target->trace.event_message;
+        result = 0;
+    }
+    darwin_mailbox_unlock();
+    return result;
+}
+
+static int syscall_info(KernelTask *task, int32_t tid, KernelPtraceSyscallInfo *info) {
+    darwin_mailbox_lock();
+    DarwinMailboxMember *target = owner_of(task, tid);
+    int result = -LINUX_ESRCH;
+    if (target && target->trace.phase == KERNEL_PTRACE_STOPPED) {
+        const LinuxX86PtraceRegs *regs = &target->registers;
+        info->arch = UINT32_C(0xc000003e); // AUDIT_ARCH_X86_64
+        info->ip = regs->rip;
+        info->sp = regs->rsp;
+        if (((target->trace.status >> 8) & 0xff) == (5 | 0x80)) {
+            if (target->trace.point == KERNEL_PTRACE_SYSCALL_ENTRY) {
+                info->op = 1;
+                info->entry.number = regs->orig_rax;
+                info->entry.args[0] = regs->rdi;
+                info->entry.args[1] = regs->rsi;
+                info->entry.args[2] = regs->rdx;
+                info->entry.args[3] = regs->r10;
+                info->entry.args[4] = regs->r8;
+                info->entry.args[5] = regs->r9;
+            } else if (target->trace.point == KERNEL_PTRACE_SYSCALL_EXIT) {
+                info->op = 2;
+                info->exit.result = (int64_t)regs->rax;
+                info->exit.is_error = regs->rax >= (uint64_t)-4095;
+            }
+        }
+        result = 0;
+    }
+    darwin_mailbox_unlock();
+    return result;
+}
+
+void darwin_ptrace_inherit(int32_t parent_tid, int32_t child_tid, KernelPtraceEvent event) {
+    if (!darwin_mailbox_has_tracees()) return;
+    darwin_mailbox_lock();
+    DarwinMailboxMember *parent = darwin_mailbox_member(parent_tid);
+    DarwinMailboxMember *child = darwin_mailbox_member(child_tid);
+    if (parent && child && !child->trace.owner && kernel_ptrace_traces_event(&parent->trace, event)) {
+        child->trace = (KernelPtraceStop){.owner = parent->trace.owner, .options = parent->trace.options,
+                                        .seized = parent->trace.seized, .newborn = 1};
+        darwin_mailbox_tracees_changed(1);
+    }
+    darwin_mailbox_unlock();
+}
+
+int darwin_ptrace_active(void) { return darwin_mailbox_has_tracees(); }
 
 static int registers(KernelTask *task, int32_t tid, void *out) {
     darwin_mailbox_lock();
@@ -94,7 +183,7 @@ static int registers(KernelTask *task, int32_t tid, void *out) {
 
 void darwin_ptrace_wait_change(KernelTask *task, uint32_t seen) {
     kernel_block_begin(task);
-    darwin_mailbox_wait(seen, PTRACE_WAIT_NS);
+    darwin_mailbox_wait(seen, darwin_mailbox_has_tracees() ? PTRACE_WAIT_NS : 0);
     kernel_block_end(task);
 }
 
@@ -132,7 +221,8 @@ static int peek(KernelTask *task, int32_t tid, uint64_t address, uint64_t *word)
 }
 
 const KernelPtraceOps darwin_ptrace_ops = {
-    .seize = seize, .interrupt = interrupt, .resume = resume, .registers = registers, .peek = peek,
+    .traceme = traceme, .seize = seize, .options = set_options, .interrupt = interrupt, .resume = resume,
+    .registers = registers, .peek = peek, .event_message = event_message, .syscall_info = syscall_info,
     .register_bytes = sizeof(LinuxX86PtraceRegs),
 };
 
@@ -175,8 +265,9 @@ static void read_word(KernelTask *access, uint64_t id, int32_t tid, uint64_t add
     kernel_lock_release(access);
 }
 
-void darwin_ptrace_stop(KernelTask *task, const LinuxX86PtraceRegs *regs) {
-    if (!atomic_exchange_explicit(&task->debug_stop_requested, 0, memory_order_acq_rel)) return;
+int darwin_ptrace_stop(KernelTask *task, const LinuxX86PtraceRegs *regs,
+                      KernelPtracePoint point, KernelPtraceEvent event, uint64_t message) {
+    if (!darwin_mailbox_has_tracees()) return 0;
 
     kernel_block_begin(task);
     KernelTask access = {.process = task->process};
@@ -185,12 +276,12 @@ void darwin_ptrace_stop(KernelTask *task, const LinuxX86PtraceRegs *regs) {
     DarwinMailboxMember *target = darwin_mailbox_member(task->tid);
     uint64_t id = target ? target->identity : 0;
     uint64_t owner = target ? target->trace.owner : 0;
-    if (target && target->trace.phase == KERNEL_PTRACE_STOP_REQUESTED) {
+    int published = target && kernel_ptrace_publish(&target->trace, point, event, message);
+    if (published) {
         target->registers = *regs;
-        kernel_ptrace_interrupt_stop(&target->trace);
         darwin_mailbox_changed();
     }
-    while ((target = darwin_mailbox_member(task->tid)) && target->identity == id &&
+    while (published && (target = darwin_mailbox_member(task->tid)) && target->identity == id &&
            target->trace.owner == owner && target->trace.phase == KERNEL_PTRACE_STOPPED &&
            !(kernel_signal_deliverable(task) & (UINT64_C(1) << (LINUX_SIGKILL - 1)))) {
         int read = target->read.phase == DARWIN_PTRACE_READ_REQUESTED;
@@ -210,11 +301,14 @@ void darwin_ptrace_stop(KernelTask *task, const LinuxX86PtraceRegs *regs) {
     darwin_mailbox_unlock();
     kernel_lock_release(&access);
     kernel_block_end(task);
+    return published;
 }
 
 int darwin_ptrace_wait(KernelTask *task, int32_t tid, int options, int *status, int *has_tracees, uint32_t *seen) {
     *has_tracees = 0;
-    *seen = 0;
+    // Snapshot before the checks. Native child status and synthetic ptrace
+    // stops both advance the doorbell, even before a tracer has attached.
+    *seen = darwin_mailbox_generation();
     if (!darwin_mailbox_has_tracees()) return 0;
     kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
     darwin_mailbox_lock();
