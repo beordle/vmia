@@ -22,6 +22,7 @@ target linux-host-tests: core abi host-linux host-linux-services abi-x86_64
 target win32-host-tests: core abi host-win32 host-win32-services abi-x86_64
 target arch-x86_64-tests: arch-x86_64 abi shadow-watch test-support
 target arch-aarch64-tests: arch-aarch64 abi shadow-watch test-support
+target arch-aarch64-engine-tests: arch-aarch64 abi shadow-watch shadow-aarch64 engine-test-support
 
 [core]
 core/task/elf.c
@@ -120,6 +121,13 @@ abi/signal_layout.c
 # What tests need beyond the sections they test.
 [test-support]
 core/util/sha256.c
+
+# What a test of a whole shadow engine needs of core/ (tests/arch/aarch64/engine_*.c); the rest of
+# what the engine calls, the test provides.
+[engine-test-support]
+include host/posix
+core/util/sha256.c
+core/mm/guest_memory.c
 
 # Core files that only the macOS worker builds today.
 [core-macos]

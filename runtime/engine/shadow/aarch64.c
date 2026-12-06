@@ -260,14 +260,20 @@ static void pin_entry(AArch64ThreadState *state) {
     engine.active = state;
 }
 
+static void flush_synced(AArch64ThreadState *state);
+
 void aarch64_shadow_leave_locked(AArch64ThreadState *state) {
+    flush_synced(state);
 #if AARCH64_SHADOW_COUNTERS
     for (int kind = 0; kind < AARCH64_COUNT_KINDS; ++kind) {
         aarch64_shadow_stats.counts[kind] += state->counts[kind];
         state->counts[kind] = 0;
     }
 #endif
-    if (!state->shadow_link) return;
+    if (!state->shadow_link) {
+        drop_return_stacks();
+        return;
+    }
     *state->shadow_link = state->shadow_next;
     if (state->shadow_next) state->shadow_next->shadow_link = state->shadow_link;
     state->shadow_link = NULL;
@@ -355,13 +361,41 @@ static void drop_code(void *unused, uint64_t start, uint64_t size) {
     }
 }
 
+// ShadowWatchOps.verify: the translations of [start, start + size) the table still has whose
+// snapshot is no longer the guest's bytes leave it (code of a trusted page that changed without an
+// IC IVAU). The guest names its code by line (FN_ICACHE_LINE), the watch counts by them.
+_Static_assert(FN_ICACHE_LINE == SHADOW_WATCH_LINE, "the watch's line is the one the guest is shown");
+
+static int verify_code(void *unused, uint64_t start, uint64_t size) {
+    (void)unused;
+    int changed = 0;
+    for (uint64_t unit = start & ~(uint64_t)(FN_CODE_SIZE - 1); unit - start < size; unit += FN_CODE_SIZE) {
+        AArch64ShadowPage *page = atomic_load_explicit(&shadow_table[table_index(unit)], memory_order_relaxed);
+        if (!page || page->guest_page != unit || page->immutable || !page->snapshot) continue;
+        if (!memcmp(page->snapshot, guest_memory_data(engine.host->memory, unit), FN_CODE_SIZE)) continue;
+        evict_page_from_table(unit);
+        changed = 1;
+    }
+    return changed;
+}
+
 static int64_t watch_now(void) { return kernel_clock_monotonic_ns(); }
 
 static ShadowWatchOps watch_ops = {
     .protect = watch_protect,
     .drop_code = drop_code,
+    .verify = verify_code,
     .now_ns = watch_now,
 };
+
+// The code the thread named with IC IVAU (arch/aarch64/shadow_emit.c, "Cache maintenance") goes,
+// and counts toward trusting its pages.
+static void flush_synced(AArch64ThreadState *state) {
+    if (!state->sync_hi) return;
+    uint64_t start = FN_SYNC_EMPTY - state->sync_flo, end = state->sync_hi;
+    state->sync_flo = state->sync_hi = 0;
+    if (end > start) shadow_watch_synced(&engine.watch, start, end - start);
+}
 
 void aarch64_shadow_invalidate(uint64_t start, size_t size) {
     if (size) {
@@ -746,10 +780,13 @@ uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_p
     engine.host->lock();
     aarch64_shadow_leave_locked(state);
     uintptr_t shadow = 0;
-    if (!aarch64_shadow_trap_signal(engine.host->task(state), state, guest_pc, kind, &pc))
+    if (kind == FN_TRAP_SYNC) // leaving dropped what the thread named: on after the barrier
+        shadow = aarch64_shadow_enter_locked(state, guest_pc + 4);
+    else if (!aarch64_shadow_trap_signal(engine.host->task(state), state, guest_pc, kind, &pc))
         shadow = aarch64_shadow_enter_locked(state, pc);
     engine.host->unlock();
     if (shadow) return shadow;
+    if (kind == FN_TRAP_SYNC) engine.host->fatal(guest_pc + 4, guest_pc + 4, LINUX_SIGSEGV_, "invalid instruction fetch");
     if (kind == FN_TRAP_RAW_SVC) engine.host->fatal(guest_pc, 0, LINUX_SIGILL_, "expected Linux SVC");
     if (kind == FN_TRAP_BRK) engine.host->fatal(guest_pc, guest_pc, LINUX_SIGTRAP_, "guest BRK");
     if (kind == FN_TRAP_ILLEGAL)
@@ -830,14 +867,16 @@ size_t aarch64_shadow_format_stats(char *out, size_t size) {
                         "pages=%llu indirect_misses=%llu direct_patches=%llu inline_sites=%llu inline_misses=%llu "
                         "inline_skips=%llu reclaimed_banks=%llu rwx_write_faults=%llu watch_replays=%llu "
                         "watch_bursts=%llu watch_protections=%llu invalidated_pages=%llu shared_drops=%llu "
-                        "object_drops=%llu",
+                        "object_drops=%llu watch_syncs=%llu watch_trusts=%llu watch_distrusts=%llu",
                         (unsigned long long)s->translated_pages, (unsigned long long)s->indirect_misses,
                         (unsigned long long)s->direct_patches, (unsigned long long)s->inline_sites,
                         (unsigned long long)s->inline_misses, (unsigned long long)s->inline_skips,
                         (unsigned long long)s->reclaimed_banks, (unsigned long long)w->faults,
                         (unsigned long long)w->replays, (unsigned long long)w->bursts,
                         (unsigned long long)w->protections, (unsigned long long)s->invalidated_pages,
-                        (unsigned long long)w->shared_drops, (unsigned long long)w->object_drops);
+                        (unsigned long long)w->shared_drops, (unsigned long long)w->object_drops,
+                        (unsigned long long)w->syncs, (unsigned long long)w->trusts,
+                        (unsigned long long)w->distrusts);
 #if AARCH64_SHADOW_COUNTERS
     static const char *const kinds[AARCH64_COUNT_KINDS] = {
         "ret_stack", "ret_lookup", "ret_bank", "jump_inline", "jump_lookup", "jump_bank",

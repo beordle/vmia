@@ -3,9 +3,10 @@
 // second view, which code is dropped. Checked: a replayed write leaves its page read-only and drops
 // only the code of the bytes it wrote; a burst of writes takes the release and holds it; a
 // translation from the page ends a burst; refused and cross-page stores take the release; a write
-// to a released page is retried, and to a page whose mapping changed is the guest's; an
-// architecture that says which code it changed keeps the code at a release and checks it when the
-// page is watched again; shared code is dropped by object, and only where a view of it was written.
+// to a released page is retried, and to a page whose mapping changed is the guest's; with an
+// architecture whose guests name the code they change, a page is trusted once its writes have been
+// named SHADOW_WATCH_TRUST times, then audited, and distrusted for good when its code changed
+// without a word; shared code is dropped by object, and only where a view of it was written.
 
 #include "engine/shadow/watch.h"
 #include "check.h"
@@ -17,7 +18,7 @@ enum { PAGE = 4096, PAGES = 64, BASE = 0x100000 };
 static unsigned char memory_bytes[PAGES * PAGE];
 static int read_only[PAGES];
 static int64_t clock_ns;
-static int verified, drops, write_fails;
+static int verified, verify_result, drops, write_fails;
 static uint64_t dropped_start[64], dropped_size[64];
 
 static int fake_protect(void *engine, uint64_t address, size_t size, int writable, int shared) {
@@ -42,9 +43,10 @@ static void fake_drop(void *engine, uint64_t start, uint64_t size) {
     ++drops;
 }
 
-static void fake_verify(void *engine, uint64_t start, uint64_t size) {
+static int fake_verify(void *engine, uint64_t start, uint64_t size) {
     (void)engine, (void)start, (void)size;
     ++verified;
+    return verify_result;
 }
 
 static int64_t fake_now(void) { return clock_ns; }
@@ -60,7 +62,7 @@ static ShadowWatch watch;
 static void start(int with_verify) {
     memset(read_only, 0, sizeof(read_only));
     memset(memory_bytes, 0, sizeof(memory_bytes));
-    drops = verified = write_fails = 0;
+    drops = verified = verify_result = write_fails = 0;
     clock_ns = 1000000000;
     ops.verify = with_verify ? fake_verify : NULL;
     shadow_watch_reset(&watch);
@@ -156,28 +158,106 @@ static void bursts(void) {
     ops.write_through = fake_write_through;
 }
 
-static void verify(void) {
-    start(1);
-    uint64_t page = BASE + PAGE;
-    shadow_watch_arm(&watch, page);
-    ArchStore store = store_at(page, 4, 9);
-    CHECK_EQ(shadow_watch_fault(&watch, page, &store), SHADOW_WATCH_REPLAYED);
-    CHECK_EQ(drops, 1);
-    // Released: the code stays, for the guest's own signal to drop.
-    CHECK_EQ(shadow_watch_fault(&watch, page, NULL), SHADOW_WATCH_RETRY);
-    CHECK_EQ(drops, 1);
-    CHECK_EQ(verified, 0);
-    // Watched again: what was kept is checked.
-    CHECK_EQ(shadow_watch_arm(&watch, page), 1);
-    CHECK_EQ(verified, 1);
-    CHECK_EQ(shadow_watch_arm(&watch, page), 0);
-    CHECK_EQ(verified, 1);
-}
-
 static int dropped(uint64_t start, uint64_t size) {
     for (int i = 0; i < drops && i < 64; ++i)
         if (dropped_start[i] == start && dropped_size[i] == size) return 1;
     return 0;
+}
+
+// Writes four bytes at `address` of a watched page, replayed.
+static void patch(uint64_t address) {
+    ArchStore store = store_at(address, 4, 9);
+    clock_ns += 1000 * 1000;
+    CHECK_EQ(shadow_watch_fault(&watch, address, &store), SHADOW_WATCH_REPLAYED);
+}
+
+static void trust(void) {
+    start(1);
+    // Writes never named: never trusted (their lines stay pending).
+    uint64_t silent = BASE;
+    shadow_watch_arm(&watch, silent);
+    for (int i = 0; i < 2 * SHADOW_WATCH_TRUST; ++i) {
+        patch(silent + 64 * (unsigned)i);
+        shadow_watch_arm(&watch, silent);
+    }
+    shadow_watch_synced(&watch, silent + 4000, 64);
+    CHECK_EQ(shadow_watch_page_state(&watch, silent), 1);
+    // Each write named before its code runs: trusted the SHADOW_WATCH_TRUST-th time.
+    uint64_t page = BASE + 2 * PAGE;
+    shadow_watch_arm(&watch, page);
+    for (int i = 0; i < SHADOW_WATCH_TRUST; ++i) {
+        CHECK_EQ(shadow_watch_page_state(&watch, page), 1);
+        patch(page + 128 * (unsigned)i + 8);
+        drops = 0;
+        shadow_watch_synced(&watch, page + 128 * (unsigned)i, 64);
+        CHECK(dropped(page + 128 * (unsigned)i, 64));
+        CHECK_EQ(shadow_watch_arm(&watch, page), 0);
+    }
+    CHECK_EQ(shadow_watch_page_state(&watch, page), 3);
+    CHECK(!read_only[2]);
+    CHECK_EQ(watch.stats.trusts, 1);
+    CHECK_EQ(watch.stats.syncs, 1 + SHADOW_WATCH_TRUST);
+    // Trusted: watched without protection; a write that faulted before is retried.
+    CHECK_EQ(shadow_watch_arm(&watch, page), 0);
+    CHECK(!read_only[2]);
+    ArchStore late = store_at(page + 8, 4, 1);
+    CHECK_EQ(shadow_watch_fault(&watch, page + 8, &late), SHADOW_WATCH_RETRY);
+    // Named code goes; the rest is checked at most every SHADOW_WATCH_AUDIT_NS.
+    drops = 0;
+    shadow_watch_synced(&watch, page + 1024, 128);
+    CHECK(dropped(page + 1024, 128));
+    CHECK_EQ(verified, 0);
+    clock_ns += SHADOW_WATCH_AUDIT_NS;
+    shadow_watch_synced(&watch, page + 1024, 128);
+    CHECK_EQ(verified, 1);
+    CHECK_EQ(shadow_watch_page_state(&watch, page), 3);
+    // Code changed without a word: the trust ends, the page's code goes, and it is watched again.
+    clock_ns += SHADOW_WATCH_AUDIT_NS;
+    verify_result = 1;
+    drops = 0;
+    shadow_watch_synced(&watch, page + 1024, 128);
+    CHECK_EQ(watch.stats.distrusts, 1);
+    CHECK(dropped(page, PAGE));
+    CHECK_EQ(shadow_watch_page_state(&watch, page), 2);
+    CHECK_EQ(shadow_watch_arm(&watch, page), 1);
+    CHECK(read_only[2]);
+    // Never trusted again while its record lives.
+    for (int i = 0; i < 2 * SHADOW_WATCH_TRUST; ++i) {
+        patch(page + 64 * (unsigned)i);
+        shadow_watch_synced(&watch, page + 64 * (unsigned)i, 64);
+    }
+    CHECK_EQ(shadow_watch_page_state(&watch, page), 1);
+    CHECK_EQ(watch.stats.trusts, 1);
+    // Two writes, named one at a time: one more confirmation, once both are.
+    uint64_t pair = BASE + 4 * PAGE;
+    shadow_watch_arm(&watch, pair);
+    for (int i = 0; i < SHADOW_WATCH_TRUST - 1; ++i) {
+        patch(pair + 64);
+        patch(pair + 512);
+        shadow_watch_synced(&watch, pair + 64, 64);
+        CHECK_EQ(shadow_watch_page_state(&watch, pair), 1);
+        shadow_watch_synced(&watch, pair + 512, 64);
+    }
+    CHECK_EQ(shadow_watch_page_state(&watch, pair), 1);
+    patch(pair + 64);
+    patch(pair + 512);
+    shadow_watch_synced(&watch, pair, 1024); // one range over both: the last confirmation
+    CHECK_EQ(shadow_watch_page_state(&watch, pair), 3);
+    // A host write scope drops a trusted page's code too; a change of memory ends the trust.
+    drops = 0;
+    shadow_watch_host_enter(&watch);
+    CHECK(dropped(pair, PAGE));
+    shadow_watch_host_leave(&watch);
+    shadow_watch_changed(&watch, pair, PAGE, 1);
+    CHECK_EQ(shadow_watch_page_state(&watch, pair), 0);
+    // Without verify (an architecture whose guests do not say), synced does nothing.
+    start(0);
+    shadow_watch_arm(&watch, page);
+    patch(page);
+    drops = 0;
+    shadow_watch_synced(&watch, page, 64);
+    CHECK_EQ(drops, 0);
+    CHECK_EQ(watch.stats.syncs, 0);
 }
 
 static void shared(void) {
@@ -284,7 +364,7 @@ static void host_scopes(void) {
 int main(void) {
     replay();
     bursts();
-    verify();
+    trust();
     shared();
     large_pages();
     host_scopes();

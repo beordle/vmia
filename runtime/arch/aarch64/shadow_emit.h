@@ -95,6 +95,7 @@ typedef struct AArch64ThreadState {
     uint64_t ret_top;                  // FN_RET_TOP
     uint64_t ret_stack[FN_RET_SLOTS][2]; // FN_RET_STACK: guest return address, host address
     uint64_t counts[FN_COUNT_SLOTS];     // FN_COUNTS: the counting build's (AArch64CountKind)
+    uint64_t sync_flo, sync_hi;          // FN_SYNC_FLO, FN_SYNC_HI: code named by IC IVAU
     // Protected by the engine lock: the engine's return generation the thread's return stack is of
     // (engine/shadow/aarch64.c, drop_return_stacks), and the guest pc of the thread's last
     // aarch64_shadow_save_context.
@@ -129,6 +130,8 @@ _Static_assert(offsetof(AArch64ThreadState, branch_target) == FN_BRANCH_TARGET, 
 _Static_assert(offsetof(AArch64ThreadState, ret_top) == FN_RET_TOP, "FN_RET_TOP");
 _Static_assert(offsetof(AArch64ThreadState, ret_stack) == FN_RET_STACK, "FN_RET_STACK");
 _Static_assert(offsetof(AArch64ThreadState, counts) == FN_COUNTS, "FN_COUNTS");
+_Static_assert(offsetof(AArch64ThreadState, sync_flo) == FN_SYNC_FLO, "FN_SYNC_FLO");
+_Static_assert(offsetof(AArch64ThreadState, sync_hi) == FN_SYNC_HI, "FN_SYNC_HI");
 _Static_assert(FN_RET_STACK + 16 * FN_RET_SLOTS + 8 < 32768 && (FN_RET_SLOTS & (FN_RET_SLOTS - 1)) == 0,
                "the return stack is a power of two of entries in reach of a scaled 12-bit offset");
 _Static_assert(FN_COUNTS + 8 * FN_COUNT_SLOTS < 32768, "the counts are in reach of a scaled 12-bit offset");
