@@ -64,6 +64,7 @@ void kernel_shared_status_close(KernelSharedStatus *status);
 enum {
     KERNEL_REMADE_BY_MOUNT = 1,
     KERNEL_REMADE_BY_SIGNALFD = 2,
+    KERNEL_REMADE_BY_NETLINK = 3, // core/net/netlink.c: the instance's socket record
 };
 
 #endif

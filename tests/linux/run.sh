@@ -239,6 +239,12 @@ expect scope-generated-rights-host 0 "$out/scope" --generated-rights
 expect_line scope-generated-rights-host stdout DONE
 expect shadow-scope-generated-rights 0 "$worker" "$out/scope" --generated-rights
 expect_line shadow-scope-generated-rights stdout DONE
+# Netlink sockets: ports unique per protocol, and one queue however many processes hold a socket
+# (runtime/core/net/netlink.c, the instance's records).
+expect scope-netlink-host 0 "$out/scope" --netlink
+expect_line scope-netlink-host stdout DONE
+expect shadow-scope-netlink 0 "$worker" "$out/scope" --netlink
+expect_line shadow-scope-netlink stdout DONE
 if selected shadow-scope; then
     . "$here/known_failures.sh"
     status=0

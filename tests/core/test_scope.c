@@ -37,8 +37,6 @@ static const char *const exemptions[][2] = {
                                         "copy lists the same entries; only the offset is not shared"},
     {"core/fs/overlayfs.c:directory_ops", "an open directory of an overlay is its path and a listing taken at the "
                                           "first read: a copy lists the same tree; only the offset is not shared"},
-    {"core/net/netlink.c:netlink_ops", "route replies and the hotplug subscription's read cursor stay local; the "
-                                     "instance owns the hotplug events"},
     {"core/event/pipe.c:pipe_ops", "the in-memory pipe (tmpfs FIFOs, socketpair-less hosts); guest pipes of forking "
                              "workers are host pipes (decision D2, 7.3)"},
 };

@@ -138,7 +138,8 @@ int kernel_object_get(KernelObjects *view, const KernelObjectKey *key, KernelObj
     lock(view);
     int unkeyed = key->kind == KERNEL_OBJECT_ANONYMOUS || key->kind == KERNEL_OBJECT_TMPFS_DESCRIPTION ||
                   key->kind == KERNEL_OBJECT_HOST_DESCRIPTION || key->kind == KERNEL_OBJECT_EVENT ||
-                  key->kind == KERNEL_OBJECT_FIFO_END || key->kind == KERNEL_OBJECT_TMPFS_FIFO_END;
+                  key->kind == KERNEL_OBJECT_FIFO_END || key->kind == KERNEL_OBJECT_TMPFS_FIFO_END ||
+                  key->kind == KERNEL_OBJECT_NETLINK;
     KernelObjectRecord *record = unkeyed ? NULL : find(table, key);
     int made = !record;
     if (made) record = new_record(table, key);

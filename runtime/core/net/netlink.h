@@ -9,9 +9,21 @@ enum {
     LINUX_NETLINK_KOBJECT_UEVENT = 15,
 };
 
-// Create an in-memory AF_NETLINK socket (NETLINK_ROUTE / NETLINK_KOBJECT_UEVENT)
-// installed as a GUEST_FILE_KERNEL FD.
-int kernel_netlink_create(GuestFdTable *table, int protocol, unsigned open_flags, uint32_t default_pid);
+// AF_NETLINK sockets (NETLINK_ROUTE, NETLINK_KOBJECT_UEVENT), kept by the kernel: their records are
+// the instance's (core/net/uevent.h, KernelNetlinkShared), so that every holder of a socket's open
+// description (fork, SCM_RIGHTS, exec) reads its one queue, and ports are unique in the instance.
+
+struct Instance;
+
+// A new socket of the calling process, installed as a GUEST_FILE_KERNEL descriptor. It has no port
+// until it binds or sends: then the process's pid when free (Linux's autobind).
+int kernel_netlink_create(GuestFdTable *table, int protocol, unsigned open_flags);
+// This process's socket of shared description `id` (KERNEL_REMADE_BY_NETLINK, core/fd/shared_status.h),
+// which it holds already.
+int kernel_netlink_adopt(struct Instance *instance, KernelObjectId id, GuestFdResource *out);
+// The records of sockets that no process holds any more (a right that was dropped, a process that
+// ended) let go of what they keep. Making or closing a socket does it too.
+void kernel_netlink_reap(struct Instance *instance);
 // The socket's immutable protocol, or -ENOPROTOOPT for a different kind of resource.
 int kernel_netlink_protocol(const GuestFdResource *file);
 // For NETLINK_KOBJECT_UEVENT. With value < 0, query the existing setting.
