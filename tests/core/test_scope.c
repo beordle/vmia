@@ -31,6 +31,9 @@ static const char *const exemptions[][2] = {
     {"core/fs/kernfs.c:listing_ops", "a directory listing taken at open: as blob_ops"},
     {"core/fs/procfs.c:fdinfo_ops", "the worker can inspect only its own table; an inherited locator stays bound to "
                                   "the parent and cannot read the child's table"},
+    {"core/fs/procfs.c:fd_path_ops", "an O_PATH locator of a /proc/PID/fd entry: what it names, its status and its "
+                                    "flags are fixed at open and it has no offset, so a copy is the same file; a "
+                                    "readlink through it reads the parent's table, as fdinfo_ops"},
     {"core/fs/devfs.c:device_ops", "null, zero, full and random have no state of their own to share"},
     {"core/fs/camera.c:camera_ops", "a copied handle still names the same device generation; its synthetic frame "
                                   "counter stays local to the reader"},
