@@ -58,6 +58,7 @@ sh "$runtime/tools/build_linux.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/escape.c" -o "$out/escape"
 # 32-bit code in a 64-bit process (arch/x86_64/compat.h): fixed-address, below 4 GiB.
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/compat.c" -o "$out/compat"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/compat_fuzz.c" -o "$out/compat_fuzz"
 # Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
 # Process creation under load: fork, exec, vfork and posix_spawn, many times over.
@@ -389,6 +390,24 @@ for cpu in '' x86-64-v2; do
         failed="$failed $test_name-output"
     fi
 done
+# Random 32-bit code (tests/linux/compat_fuzz.c): registers, flags, x87 and vector state, memory and
+# the signals it raises, against the host kernel's, case by case, with the vector instructions the
+# host's CPU has. Not yet: FXSAVE and XSAVE images (fpenv, xsave), TF (tf), INT 0x80 system calls
+# other than set_thread_area (int80); and code that writes the rest of its own block once its page
+# is checked (smc; engine/shadow/watch.h).
+fuzz_isa=sse
+grep -qw avx2 /proc/cpuinfo && fuzz_isa=avx2
+grep -qw avx512f /proc/cpuinfo && fuzz_isa=avx512
+fuzz_args="seed=1 count=400 isa=$fuzz_isa skip=fpenv,xsave,tf,int80,smc"
+# shellcheck disable=SC2086
+expect shadow-compat-fuzz-native 0 "$out/compat_fuzz" $fuzz_args
+# shellcheck disable=SC2086
+expect shadow-compat-fuzz 0 "$worker" "$out/compat_fuzz" $fuzz_args
+if selected shadow-compat-fuzz && ! cmp -s "$out/shadow-compat-fuzz-native.out" "$out/shadow-compat-fuzz.out"; then
+    printf 'shadow-compat-fuzz: FAILED (output differs from the host kernel'"'"'s)\n'
+    diff "$out/shadow-compat-fuzz-native.out" "$out/shadow-compat-fuzz.out" | head -n 10 | sed 's/^/    /'
+    failed="$failed shadow-compat-fuzz-output"
+fi
 
 # A root file system of the guest's own, which its paths, ".." and symbolic links cannot leave.
 root=$out/root
