@@ -362,6 +362,17 @@ static void emit_wrapped_mem(EmitCtx *c, uint32_t insn, const RegPlan *plan, uns
     emit_vreg_epilogue(c, &wrap);
 }
 
+// Translate the effective guest address in x26, using a caller-saved temporary.
+static void emit_effective_address_redirect(EmitCtx *c, uint32_t avoid) {
+    unsigned tmp = 9;
+    while (avoid & (1u << tmp)) ++tmp;
+    emit(c, str_x28(tmp, FN_SCRATCH3));
+    emit_window_test(c, tmp, 26);
+    emit(c, 0xb5000040u | tmp); // cbnz past the bias
+    emit(c, 0x8b1b035au);      // add x26, x26, x27
+    emit(c, ldr_x28(tmp, FN_SCRATCH3));
+}
+
 static void emit_reg_offset_mem(EmitCtx *c, uint32_t insn, const RegPlan *plan) {
     if (!c->fixed_window_bits) {
         emit_wrapped_plain(c, insn, plan);
@@ -382,21 +393,43 @@ static void emit_reg_offset_mem(EmitCtx *c, uint32_t insn, const RegPlan *plan) 
     unsigned shift = s_bit ? scale : 0u;
 
     uint32_t avoid = (n > 0 ? wrap.used_mask : 0u) | (1u << rn) | (1u << rm) | (vec ? 0u : (1u << rt));
-    unsigned tmp = 9;
-    for (unsigned cand = 9; cand <= 15; ++cand) {
-        if (!(avoid & (1u << cand))) { tmp = cand; break; }
-    }
-
     if (n > 0) emit_vreg_prologue(c, &wrap);
     emit(c, 0x8b200000u | (rm << 16) | (option << 13) | (shift << 10) | (rn << 5) | 26u);
-    emit(c, str_x28(tmp, FN_SCRATCH3));
-    emit_window_test(c, tmp, 26);
-    emit(c, 0xb5000040u | tmp);
-    emit(c, 0x8b1b035au);
-    emit(c, ldr_x28(tmp, FN_SCRATCH3));
+    emit_effective_address_redirect(c, avoid);
     uint32_t uimm0 = (rw & 0xc4c0001fu) | 0x39000000u | (26u << 5);
     emit(c, uimm0);
     if (n > 0) emit_vreg_epilogue(c, &wrap);
+}
+
+static void emit_authenticated_load(EmitCtx *c, uint32_t insn, unsigned rn, unsigned rt) {
+    // When writeback overlaps the destination, ARM permits suppressing writeback.
+    int writeback = (insn & 0x800u) && rn != rt;
+    RegPlan plan = {0};
+    plan_add(&plan, 5, rn, writeback ? RU_RW : RU_READ);
+    plan_add(&plan, 0, rt, RU_WRITE);
+    if (!c->fixed_window_bits || rn == 31) {
+        emit_wrapped_plain(c, insn, &plan);
+        return;
+    }
+    VregWrap wrap;
+    prepare_vreg_wrap(&plan, &wrap);
+    uint32_t rewritten = rewrite_vregs(insn, &plan, &wrap);
+    rn = (rewritten >> 5) & 31u;
+    rt = rewritten & 31u;
+    // Authentication and writeback use the guest address. Only the memory access uses the bias.
+    emit_vreg_prologue(c, &wrap);
+    emit(c, mov_reg64(26, rn));
+    emit(c, 0xdac13bfau | ((insn >> 13) & 0x400u)); // AUTDZA/AUTDZB x26
+    unsigned immediate = ((insn >> 13) & 0x200u) | ((insn >> 12) & 0x1ffu);
+    int64_t offset = sign_ext(immediate, 10) * 8;
+    if (offset == -4096) emit(c, 0xd140075au); // sub x26, x26, #1, lsl #12
+    else if (offset < 0) emit(c, 0xd100035au | ((uint32_t)-offset << 10));
+    else if (offset) emit(c, 0x9100035au | ((uint32_t)offset << 10));
+    if (writeback) emit(c, str_x28(26, FN_SCRATCH2));
+    emit_effective_address_redirect(c, (1u << rn) | (1u << rt));
+    emit(c, 0xf9400340u | rt); // ldr Xt, [x26]
+    if (writeback) emit(c, ldr_x28(rn, FN_SCRATCH2));
+    emit_vreg_epilogue(c, &wrap);
 }
 
 static void patch(EmitCtx *c, size_t at, uint32_t insn) {
@@ -1341,7 +1374,8 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
         } else if ((insn & 0x1fe00c10u) == 0x1a400800u) {
             plan_add(&plan, 5, rn, RU_READ);
         } else if ((insn & 0x5fe00000u) == 0x5ac00000u) {
-            plan_add(&plan, 0, rd, RU_WRITE);
+            // PAC, AUT and XPAC modify their destination's existing pointer.
+            plan_add(&plan, 0, rd, (insn & 0xffff8000u) == 0xdac10000u ? RU_RW : RU_WRITE);
             plan_add(&plan, 5, rn, RU_READ);
         } else if ((insn & 0x1f000000u) == 0x1b000000u) {
             plan_add(&plan, 0, rd, RU_WRITE);
@@ -1448,12 +1482,8 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             emit_reg_offset_mem(c, insn, &plan);
             return;
         }
-        if ((insn & 0xff200400u) == 0xf8200400u && (!c->fixed_window_bits || rn == 31u)) {
-            // LDRAA/LDRAB authenticate the base before the load and optional writeback.
-            int wb = (insn & 0x800u) != 0;
-            plan_add(&plan, 5, rn, wb ? RU_RW : RU_READ);
-            plan_add(&plan, 0, rd, RU_WRITE);
-            emit_wrapped_mem(c, insn, &plan, rn, wb);
+        if ((insn & 0xff200400u) == 0xf8200400u) {
+            emit_authenticated_load(c, insn, rn, rd);
             return;
         }
         if ((insn & 0x3a000000u) == 0x28000000u) {

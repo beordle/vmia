@@ -381,8 +381,8 @@ const char *fixed_native_install(GuestMemory *memory, const KernelProgram *image
     if (stack_error) return "guest arguments exceed stack capacity";
     *entry = interpreter_file.bytes->data ? (GuestAddress){interpreter->entry.value + loader_bias} : prog_view.entry;
     if (engine.darwin_image && engine.trace)
-        dprintf(engine.diagnostic_fd, "elfrun Mach-O path=%s header=%#llx dyld_bias=%#llx entry=%#llx\n",
-                exec->path, (unsigned long long)prog_view.phdr.value, (unsigned long long)loader_bias,
+        dprintf(engine.diagnostic_fd, "elfrun Mach-O path=%s worker=%d header=%#llx dyld_bias=%#llx entry=%#llx\n",
+                exec->path, getpid(), (unsigned long long)prog_view.phdr.value, (unsigned long long)loader_bias,
                 (unsigned long long)entry->value);
     darwin_guest_image(img_start, img_end - img_start, img_end);
     return NULL;
@@ -482,6 +482,9 @@ static void fatal_guest_stop(uint64_t guest_pc, uint64_t fault_addr, int linux_s
         if (thread) dprintf(engine.diagnostic_fd, "elfrun Darwin stop tid=%d lr=%#llx tls=%#llx\n",
                             thread->thread.tid, (unsigned long long)thread->arch.saved_x[30],
                             (unsigned long long)thread->arch.tls);
+        uint32_t instruction;
+        if (!guest_copy_in(engine.memory, guest_pc, &instruction, sizeof(instruction)))
+            dprintf(engine.diagnostic_fd, "elfrun Darwin stop worker=%d instruction=%#010x\n", getpid(), instruction);
     }
     report_stats();
     _exit(128 + linux_sig);
