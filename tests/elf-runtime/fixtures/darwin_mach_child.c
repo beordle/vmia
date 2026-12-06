@@ -33,7 +33,8 @@ static void receive_message(void *context) {
 static int verify_shared_remap(void) {
     int page_size;
     size_t length = sizeof(page_size);
-    if (sysctlbyname("hw.pagesize", &page_size, &length, NULL, 0) || page_size <= 0) return 1;
+    if (sysctlbyname("hw.pagesize", &page_size, &length, NULL, 0) || page_size <= 0 ||
+        getpagesize() != page_size) return 1;
     size_t page = (size_t)page_size;
     void *mapping = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     if (mapping == MAP_FAILED) return 1;
