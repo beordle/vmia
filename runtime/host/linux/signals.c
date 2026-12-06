@@ -25,6 +25,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -288,8 +289,14 @@ static long host_call(KernelTask *task, long number, const uint64_t args[6]) {
     return result < 0 ? -(long)errno : result;
 }
 
-static const HostThread host_thread = {
-    .wait_signal = wait_signal, .signal_posted = signal_posted, .interrupt = interrupt_task, .host_call = host_call};
+// HostThread.named: the calling thread takes the guest thread's name.
+static void named(KernelTask *task, const char *name) {
+    (void)task;
+    prctl(PR_SET_NAME, name, 0, 0, 0);
+}
+
+static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted,
+                                       .interrupt = interrupt_task, .host_call = host_call, .named = named};
 // Queues the guest's signal `info` for host process `target`, or for its thread `target` of
 // process `group` (GUEST_SIGINFO_TAG). Every guest signal one worker sends a worker goes this way.
 long linux_signals_queue(HostSignalTarget kind, pid_t target, pid_t group, const LinuxSignalfdSiginfo *info) {

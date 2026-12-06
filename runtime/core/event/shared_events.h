@@ -9,10 +9,15 @@
 enum { KERNEL_EVENT_COUNTER = 1, KERNEL_EVENT_TIMER, KERNEL_EVENT_EPOLL };
 enum { KERNEL_EPOLL_EVENT, KERNEL_EPOLL_HOST, KERNEL_EPOLL_FIFO, KERNEL_EPOLL_UNIX };
 
+// The epoll watches of one source (an eventfd or timerfd, a FIFO, a unix endpoint, a host file),
+// across every epoll of the instance, chained through KernelSharedEpollWatch.source_prev and
+// source_next under the events lock: whom a change of the source wakes. An epoll_wait whose
+// watches are all on such lists sleeps on its own epoll's wake point alone, and a change elsewhere
+// in the instance does not wake it. `head` is read without the lock to skip a source no one watches.
 typedef struct {
     _Atomic uint32_t head;
     uint32_t tail;
-} KernelEpollExclusiveList;
+} KernelEpollSourceList;
 
 typedef struct {
     int creation_clockid;
@@ -31,7 +36,7 @@ typedef struct {
     unsigned kind;
     unsigned flags;
     uint32_t watch_head;
-    KernelEpollExclusiveList exclusive_waiters;
+    KernelEpollSourceList watchers; // the watches of this event as a source
     uint32_t wait_head; // Blocking epoll_wait calls on this epoll description.
     union {
         GuestEventCounter counter;
@@ -52,11 +57,13 @@ typedef struct {
     GuestFdEvent event;
     KernelEpollObservation delivered;
     KernelEpollObservation nested; // Readiness reported to enclosing epolls.
-    KernelObjectId exclusive_epoll;
-    KernelObjectId exclusive_source;
-    uint32_t exclusive_prev, exclusive_next;
+    KernelObjectId epoll;  // the epoll it belongs to
+    KernelObjectId source; // the list it is on (KernelEpollSourceList): for a FIFO the queue, else the target
+    uint32_t source_prev, source_next;
     uint8_t armed, initial_edge, exclusive, target_kind;
     uint8_t exclusive_queued, exclusive_access;
+    uint8_t linked;    // on its source's list: changes of the source wake its epoll
+    uint8_t selective; // EPOLLEXCLUSIVE on a source that reports its ready masks (a FIFO, an eventfd)
 } KernelSharedEpollWatch;
 
 typedef struct {
@@ -66,9 +73,15 @@ typedef struct {
 } KernelSharedEpollWait;
 
 typedef struct {
-    KernelEpollExclusiveList waiters;
+    KernelEpollSourceList watchers;
     uint32_t generation;
 } KernelEpollFifoSource;
+
+// A unix endpoint's or host file's list, which is valid while `generation` is its target's.
+typedef struct {
+    KernelEpollSourceList watchers;
+    uint32_t generation;
+} KernelEpollTargetSource;
 
 typedef struct {
     _Atomic uint32_t lock;
@@ -81,6 +94,8 @@ typedef struct {
     KernelEventRecord records[KERNEL_OBJECTS];
     KernelHostReady host_ready[KERNEL_OBJECTS];
     KernelEpollFifoSource fifo_sources[KERNEL_INSTANCE_FIFOS];
+    KernelEpollTargetSource unix_sources[KERNEL_UNIX_ENDPOINTS]; // by endpoint
+    KernelEpollTargetSource host_sources[KERNEL_OBJECTS];        // by host_ready index
     KernelSharedEpollWatch watches[KERNEL_INSTANCE_EPOLL_WATCHES];
     KernelSharedEpollWait waits[KERNEL_INSTANCE_EPOLL_WAITERS];
 } KernelSharedEvents;
@@ -90,6 +105,11 @@ void kernel_shared_epoll_host_closed(struct Instance *instance, KernelObjectId t
 // A shared queue changed after its lock was released. Zero direction refreshes readiness.
 void kernel_shared_epoll_fifo_changed(struct Instance *instance, KernelObjectId source, uint32_t direction,
                                       int broadcast);
+// Unix endpoint `endpoint`'s readiness rose by `events` (GUEST_EVENT_*): the epolls that watch it
+// wake. Without the events lock held.
+void kernel_shared_epoll_unix_changed(struct Instance *instance, uint32_t endpoint, uint32_t events);
+// The same for a host file's shared readiness (KernelHostReady `id`), with the events lock held.
+void kernel_shared_epoll_host_changed_locked(struct Instance *instance, KernelObjectId id, uint32_t events);
 // The instance's host broker has subscribed to discontinuous wall-clock changes.
 void kernel_timerfd_monitor_realtime(struct Instance *instance);
 void kernel_timerfd_realtime_changed(struct Instance *instance);
