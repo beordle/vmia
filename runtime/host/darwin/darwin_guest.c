@@ -824,6 +824,7 @@ static int mount_file_systems(void) {
         vfs.shm.track_regular_opens = 1;
     }
     vfs.proc.describe_host_fd = darwin_file_describe;
+    vfs.dev.write_console = fixed_native_console_write;
     if (kernel_builtin_mount(&vfs, files)) return -1;
     // The table is complete, so its entries stay where they are.
     const char *rest;
@@ -2222,6 +2223,37 @@ static int64_t fork_guest(KernelTask *caller, uint64_t flags) {
         if (registration.exit_identity) darwin_instance_ack_exit(child, child, registration.exit_identity);
     }
     return result < 0 ? result : kernel_ptable_pid_visible(&shared_instance.processes, process.pid, child);
+}
+
+int64_t darwin_guest_spawn(KernelTask *caller, const DarwinSpawnRequest *request) {
+    if (darwin_checkpoint_memory_active()) return -LINUX_EOPNOTSUPP;
+    int outcome[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, outcome)) return -darwin_linux_errno(errno);
+    int64_t pid = fork_guest(caller, 17); // Linux SIGCHLD, in the existing process table
+    if (!pid) {
+        close(outcome[0]);
+        fixed_native_fork_child(0);
+        int error = kernel_darwin_spawn_apply(caller, &darwin_guest_host, request);
+        if (!error) error = (int)exec_guest(caller, request->exec);
+        ssize_t written;
+        do { written = send(outcome[1], &error, sizeof(error), MSG_NOSIGNAL); }
+        while (written < 0 && errno == EINTR);
+        close(outcome[1]);
+        if (error || written != sizeof(error)) _exit(126);
+        return 0;
+    }
+    close(outcome[1]);
+    int error;
+    ssize_t received = 0;
+    if (pid > 0) {
+        do { received = recv(outcome[0], &error, sizeof(error), MSG_WAITALL); }
+        while (received < 0 && errno == EINTR);
+    }
+    close(outcome[0]);
+    if (pid < 0) return pid;
+    if (received == sizeof(error) && !error) return pid;
+    wait_guest((int)pid, 0, 0, 0);
+    return received == sizeof(error) ? error : -LINUX_EIO;
 }
 
 static void release_inline_copy(void *saved, KernelVforkChild *child) {

@@ -8,15 +8,15 @@
 #include <unistd.h>
 
 int main(void) {
-    // The clone3 argument block, with VMIA's existing Linux PID and user namespaces.
-    uint64_t request[11] = {[0] = CLONE_NEWUSER | CLONE_NEWPID, [4] = SIGCHLD};
+    // The boot instance already has its own credentials. Place launchd in a new PID namespace.
+    uint64_t request[11] = {[0] = CLONE_NEWPID, [4] = SIGCHLD};
     pid_t init = (pid_t)syscall(SYS_clone3, request, sizeof(request));
     if (init < 0) {
         perror("clone3 for guest PID 1");
         return 1;
     }
     if (!init) {
-        if (getpid() != 1 || getppid() != 0) _exit(2);
+        if (getpid() != 1 || getppid() != 0 || geteuid() != 0) _exit(2);
         execl("/sbin/launchd", "/sbin/launchd", (char *)NULL);
         perror("guest exec /sbin/launchd");
         _exit(3);

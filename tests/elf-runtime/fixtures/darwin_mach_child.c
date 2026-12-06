@@ -38,7 +38,44 @@ static int verify_guard_mapping(size_t page) {
     if (mach_vm_protect(task, guard, 3 * page, FALSE, VM_PROT_READ) != KERN_PROTECTION_FAILURE) return 1;
     if (mach_vm_deallocate(task, guard + page, page)) return 1;
     if (mach_vm_protect(task, guard + 2 * page, page, FALSE, VM_PROT_WRITE) != KERN_PROTECTION_FAILURE) return 1;
-    return mach_vm_deallocate(task, guard, page) || mach_vm_deallocate(task, guard + 2 * page, page);
+    mach_vm_address_t middle = guard + page, occupied = guard;
+    if (mach_vm_map(task, &occupied, page, 0, VM_FLAGS_FIXED, MACH_PORT_NULL, 0, FALSE,
+                    VM_PROT_NONE, VM_PROT_NONE, VM_INHERIT_COPY) != KERN_NO_SPACE) return 1;
+    if (mach_vm_map(task, &middle, page, 0, VM_FLAGS_FIXED, MACH_PORT_NULL, 0, FALSE,
+                    VM_PROT_NONE, VM_PROT_NONE, VM_INHERIT_COPY) || middle != guard + page) return 1;
+    return mach_vm_deallocate(task, guard, 3 * page) != KERN_SUCCESS;
+}
+
+static int verify_fixed_replace(size_t page) {
+    mach_port_t task = mach_task_self();
+    // This is above the original 4 GiB redirection window and below libmalloc's fixed range.
+    const mach_vm_address_t base = UINT64_C(8) << 30;
+    mach_vm_address_t reservation = base;
+    if (mach_vm_map(task, &reservation, page, 0, VM_FLAGS_FIXED, MACH_PORT_NULL, 0, FALSE,
+                    VM_PROT_NONE, VM_PROT_NONE, VM_INHERIT_COPY) || reservation != base) return 1;
+    mach_vm_address_t target = base;
+    if (mach_vm_map(task, &target, page, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, MACH_PORT_NULL, 0, FALSE,
+                    VM_PROT_DEFAULT, VM_PROT_ALL, VM_INHERIT_COPY) || target != base) return 1;
+    volatile unsigned char *byte = (volatile unsigned char *)(uintptr_t)base;
+    byte[0] = 42;
+    if (byte[0] != 42) return 1;
+    target = base;
+    if (mach_vm_map(task, &target, page, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, MACH_PORT_NULL, 0, FALSE,
+                    VM_PROT_DEFAULT, VM_PROT_ALL, VM_INHERIT_COPY) || target != base || byte[0] != 0) return 1;
+    return mach_vm_deallocate(task, base, page) != KERN_SUCCESS;
+}
+
+static int verify_registered_port(void) {
+    mach_port_t task = mach_task_self(), port;
+    if (mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &port) ||
+        mach_port_insert_right(task, port, port, MACH_MSG_TYPE_MAKE_SEND) ||
+        mach_ports_register(task, &port, 1) || mach_port_deallocate(task, port)) return 1;
+    mach_port_array_t inherited;
+    mach_msg_type_number_t count;
+    if (mach_ports_lookup(task, &inherited, &count) || !count || inherited[0] != port) return 1;
+    if (mach_port_deallocate(task, inherited[0]) ||
+        mach_vm_deallocate(task, (uintptr_t)inherited, count * sizeof(*inherited))) return 1;
+    return mach_ports_register(task, NULL, 0) || mach_port_mod_refs(task, port, MACH_PORT_RIGHT_RECEIVE, -1);
 }
 
 static int verify_shared_remap(size_t page) {
@@ -139,6 +176,8 @@ int main(void) {
         getpagesize() != page_size) return 5;
     if (verify_shared_remap((size_t)page_size)) return 5;
     if (verify_guard_mapping((size_t)page_size)) return 6;
+    if (verify_fixed_replace((size_t)page_size)) return 7;
+    if (verify_registered_port()) return 8;
     static const char result[] = "Darwin child wrote this\n";
     return write(9, result, sizeof(result) - 1) != sizeof(result) - 1;
 }

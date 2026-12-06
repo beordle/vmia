@@ -1,6 +1,7 @@
 #include "macho.h"
 #include "wire.h"
 #include "core/errno_map.h"
+#include "core/util/sha256.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,7 +14,7 @@
 enum {
     CPU_TYPE_ARM64 = 0x0100000c,
     ARM_THREAD_STATE64 = 6, ARM_THREAD_STATE64_COUNT = 68,
-    LC_SEGMENT_64 = 0x19, LC_UNIXTHREAD = 5, LC_LOAD_DYLINKER = 0xe,
+    LC_SEGMENT_64 = 0x19, LC_UNIXTHREAD = 5, LC_LOAD_DYLINKER = 0xe, LC_CODE_SIGNATURE = 0x1d,
     VM_PROT_READ = 1, VM_PROT_WRITE = 2, VM_PROT_EXECUTE = 4,
 };
 
@@ -48,6 +49,36 @@ static uint32_t word(const unsigned char *data) {
     uint32_t value;
     memcpy(&value, data, sizeof(value));
     return value;
+}
+
+static int code_directory_hash(const unsigned char *data, size_t size, uint8_t hash[DARWIN_CDHASH_BYTES]) {
+    enum { CODE_DIRECTORY = 0xfade0c02u, EMBEDDED_SIGNATURE = 0xfade0cc0u };
+    enum { SUPER_HEADER = 12, SLOT_BYTES = 8, HASH_TYPE = 37, SHA256_HASH = 2, SHA256_TRUNCATED = 3 };
+    if (size < SUPER_HEADER || __builtin_bswap32(word(data)) != EMBEDDED_SIGNATURE) return 0;
+    uint32_t length = __builtin_bswap32(word(data + 4));
+    uint32_t count = __builtin_bswap32(word(data + 8));
+    if (length < SUPER_HEADER || length > size || count > (length - SUPER_HEADER) / SLOT_BYTES) return 0;
+    const unsigned char *best = NULL;
+    uint32_t best_size = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const unsigned char *slot = data + SUPER_HEADER + i * SLOT_BYTES;
+        uint32_t type = __builtin_bswap32(word(slot)), offset = __builtin_bswap32(word(slot + 4));
+        if ((type && (type < 0x1000 || type >= 0x1005)) || offset < SUPER_HEADER + count * SLOT_BYTES ||
+            !in_file(offset, HASH_TYPE + 1, length)) continue;
+        const unsigned char *directory = data + offset;
+        uint32_t directory_size = __builtin_bswap32(word(directory + 4));
+        if (__builtin_bswap32(word(directory)) != CODE_DIRECTORY || directory_size <= HASH_TYPE ||
+            !in_file(offset, directory_size, length)) continue;
+        if (directory[HASH_TYPE] != SHA256_HASH && directory[HASH_TYPE] != SHA256_TRUNCATED) continue;
+        best = directory;
+        best_size = directory_size;
+        if (directory[HASH_TYPE] == SHA256_HASH) break;
+    }
+    if (!best) return 0;
+    unsigned char digest[SHA256_DIGEST_BYTES];
+    sha256(best, best_size, digest);
+    memcpy(hash, digest, DARWIN_CDHASH_BYTES);
+    return 1;
 }
 
 int darwin_macho_candidate(const unsigned char *bytes, size_t length) {
@@ -94,7 +125,8 @@ static int arm64_slice(const unsigned char *data, size_t size, size_t *start, si
 
 // Plan Mach-O segments in the existing image loader's format. phdr holds the Mach header address;
 // unlike an ELF phdr, it is the start of the file-backed __TEXT mapping.
-int darwin_macho_plan(const unsigned char *bytes, size_t length, unsigned type, ElfImage *plan, uint8_t uuid[16]) {
+int darwin_macho_plan(const unsigned char *bytes, size_t length, unsigned type, ElfImage *plan,
+                      DarwinExecutable *executable) {
     size_t offset, size;
     if (!arm64_slice(bytes, length, &offset, &size) || size < sizeof(MachHeader))
         return -LINUX_ENOEXEC;
@@ -144,7 +176,11 @@ int darwin_macho_plan(const unsigned char *bytes, size_t length, unsigned type, 
             }
         } else if (lc.cmd == 0x1b) { // LC_UUID
             if (lc.cmdsize != sizeof(lc) + 16) return -LINUX_ENOEXEC;
-            if (uuid) memcpy(uuid, cursor + sizeof(lc), 16);
+            if (executable) memcpy(executable->uuid, cursor + sizeof(lc), sizeof(executable->uuid));
+        } else if (lc.cmd == LC_CODE_SIGNATURE && executable && lc.cmdsize == 16) {
+            uint32_t signature = word(cursor + 8), length = word(cursor + 12);
+            if (in_file(signature, length, size))
+                executable->has_cdhash = code_directory_hash(data + signature, length, executable->cdhash);
         } else if (lc.cmd == LC_MAIN) {
             EntryCommand entry;
             if (lc.cmdsize < sizeof(entry) || have_entry || type != DARWIN_MH_EXECUTE) return -LINUX_ENOEXEC;
@@ -208,9 +244,10 @@ static uint64_t push_string(GuestRegion stack, unsigned char *storage, size_t *c
 
 int darwin_macho_stack(GuestRegion stack, unsigned char *storage, uint64_t header, int dynamic,
                        const char *path, size_t argc, char *const argv[], size_t envc, char *const envp[],
-                       size_t guard_size, const uint64_t random[4], GuestAddress *sp) {
+                       size_t guard_size, const uint64_t random[4], const DarwinExecutable *executable,
+                       const uint64_t boot_salt[2], GuestAddress *sp) {
     size_t cursor = (size_t)stack.size;
-    const size_t extra = 10 + (size_t)dynamic;
+    const size_t extra = 10 + (size_t)dynamic + (executable->has_cdhash ? 2 : 0);
     const size_t available_words = cursor / sizeof(uint64_t);
     if (extra > available_words || argc > available_words - extra ||
         envc > available_words - extra - argc) return -1;
@@ -243,6 +280,23 @@ int darwin_macho_stack(GuestRegion stack, unsigned char *storage, uint64_t heade
     };
     for (size_t i = 0; i < sizeof(apple) / sizeof(apple[0]); ++i)
         if (!(*entry++ = push_string(stack, storage, &cursor, apple[i].key, apple[i].value))) error = -1;
+    if (executable->has_cdhash) {
+        // Give libmalloc an executable identity salted for this VMIA boot. The hash of the
+        // embedded CodeDirectory identifies its bytes without asserting a signing decision.
+        Sha256 hash;
+        unsigned char digest[SHA256_DIGEST_BYTES];
+        sha256_init(&hash);
+        sha256_update(&hash, boot_salt, 2 * sizeof(*boot_salt));
+        sha256_update(&hash, executable->cdhash, DARWIN_CDHASH_BYTES);
+        sha256_final(&hash, digest);
+        char cdhash[2 * DARWIN_CDHASH_BYTES + 1], boothash[sizeof(cdhash)];
+        for (size_t i = 0; i < DARWIN_CDHASH_BYTES; ++i) {
+            snprintf(cdhash + 2 * i, 3, "%02x", (unsigned)executable->cdhash[i]);
+            snprintf(boothash + 2 * i, 3, "%02x", (unsigned)digest[i]);
+        }
+        if (!(*entry++ = push_string(stack, storage, &cursor, "executable_cdhash=", cdhash))) error = -1;
+        if (!(*entry++ = push_string(stack, storage, &cursor, "executable_boothash=", boothash))) error = -1;
+    }
     if (!error && table_bytes <= cursor) {
         sp->value = stack.start.value + ((cursor - table_bytes) & ~(size_t)15);
         memcpy(storage + (sp->value - stack.start.value), table, table_bytes);

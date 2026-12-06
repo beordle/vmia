@@ -178,6 +178,8 @@ typedef struct {
     uintptr_t fixed_bias;        // host_bias for guest addresses < 4 GiB (when redirect_low_window != 0)
     int darwin_syscalls;         // Darwin uses SVC #0x80 instead of Linux SVC #0.
     int redirect_low_window;     // non-zero to redirect < 4 GiB memory accesses via x27 (fixed_bias)
+    unsigned fixed_window_bits; // optional window size as a power of two, default 32
+    unsigned fixed_window_tail_bits; // optional unredirected tail, as a power of two
     int immutable;               // non-zero for read-only RX code pages (enables direct cross-page patching)
     const GuestCpuModel *cpu;    // what MRS of the CPU ID registers reads; NULL for the armv8 baseline
     const GuestIsaPolicy *isa;   // the instruction set the guest is held to (insn_isa.h); NULL: none

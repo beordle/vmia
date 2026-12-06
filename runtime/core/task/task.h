@@ -48,6 +48,7 @@ typedef struct KernelProcess {
     GuestMemory *memory;
     // Mach names belong to the process. Exec installs a fresh namespace for the new image.
     DarwinAbiState darwin;
+    DarwinAuditInfo darwin_audit; // the guest audit session survives exec
     // Where the waiters of its futex words sleep for the futexes whose words hold tids, PI
     // futexes and robust lists, which core/ keeps in the process table's tids (core/task/sys_process.h,
     // core/event/futex.h): the process's own futex table, or the host's futexes (Linux). NULL, or no

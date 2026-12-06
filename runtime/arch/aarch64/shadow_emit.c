@@ -5,7 +5,6 @@
 #include <string.h>
 
 enum {
-    FN_LOW_WINDOW = UINT64_C(1) << 32,
     FN_MAX_STUBS = FN_CODE_WORDS + 1,
     FN_NOP = 0xd503201fu,
     FN_LINUX_SVC = 0xd4000001u,
@@ -89,7 +88,7 @@ typedef struct {
     uintptr_t shadow_base;
     uintptr_t fixed_bias;
     int darwin_syscalls;
-    int redirect_low_window;
+    unsigned fixed_window_bits, fixed_window_tail_bits;
     int immutable;
     int overflow;
     int full; // the code did not fit in `cap` words (part of overflow)
@@ -316,13 +315,26 @@ static void emit_wrapped_plain(EmitCtx *c, uint32_t insn, const RegPlan *plan) {
     emit_vreg_epilogue(c, &wrap);
 }
 
+// Produce zero if address is in the redirected window, without changing NZCV.
+static void emit_window_test(EmitCtx *c, unsigned result, unsigned address) {
+    unsigned shift = c->fixed_window_bits;
+    unsigned tail = c->fixed_window_tail_bits;
+    if (tail) {
+        emit(c, 0xd340fc00u | (tail << 16) | (address << 5) | result); // lsr
+        emit(c, 0x91000400u | (result << 5) | result); // add #1 to exclude the top chunk
+        address = result;
+        shift -= tail;
+    }
+    emit(c, 0xd340fc00u | (shift << 16) | (address << 5) | result); // lsr
+}
+
 static void emit_mem_redirect(EmitCtx *c, uint32_t insn, unsigned rn, int writeback) {
-    if (!c->redirect_low_window || rn == 31) {
+    if (!c->fixed_window_bits || rn == 31) {
         emit(c, insn);
         return;
     }
     uint32_t low_insn = (insn & ~(31u << 5)) | (26u << 5);
-    emit(c, 0xd360fc00u | (rn << 5) | 26u); // lsr x26, x<rn>, #32
+    emit_window_test(c, 26, rn);
     uint32_t cbz_idx = (uint32_t)c->len;
     emit(c, FN_NOP); // Patched to `cbz x26, Llow_stub`
     emit(c, insn);   // High-address fast path (straight-line)
@@ -351,7 +363,7 @@ static void emit_wrapped_mem(EmitCtx *c, uint32_t insn, const RegPlan *plan, uns
 }
 
 static void emit_reg_offset_mem(EmitCtx *c, uint32_t insn, const RegPlan *plan) {
-    if (!c->redirect_low_window) {
+    if (!c->fixed_window_bits) {
         emit_wrapped_plain(c, insn, plan);
         return;
     }
@@ -378,7 +390,7 @@ static void emit_reg_offset_mem(EmitCtx *c, uint32_t insn, const RegPlan *plan) 
     if (n > 0) emit_vreg_prologue(c, &wrap);
     emit(c, 0x8b200000u | (rm << 16) | (option << 13) | (shift << 10) | (rn << 5) | 26u);
     emit(c, str_x28(tmp, FN_SCRATCH3));
-    emit(c, 0xd360ff40u | tmp);
+    emit_window_test(c, tmp, 26);
     emit(c, 0xb5000040u | tmp);
     emit(c, 0x8b1b035au);
     emit(c, ldr_x28(tmp, FN_SCRATCH3));
@@ -966,13 +978,13 @@ static void emit_lse(EmitCtx *c, uint32_t insn) {
         emit(c, 0xd53b4200u | flags); // mrs flags, nzcv
     }
 
-    // x26 = the address, redirected as every other access below 4 GiB.
+    // x26 = the address, redirected as every other access in the fixed window.
     int slot = vreg_slot(rn);
     if (rn == 31) emit(c, 0x910003fau); // mov x26, sp
     else if (slot >= 0) emit(c, ldr_x28(26, (unsigned)slot * 8));
     else emit(c, mov_reg64(26, rn));
-    if (c->redirect_low_window && rn != 31) {
-        emit(c, 0xd360ff40u | status); // lsr status, x26, #32
+    if (c->fixed_window_bits && rn != 31) {
+        emit_window_test(c, status, 26);
         emit(c, 0xb5000040u | status); // cbnz status, 1f
         emit(c, 0x8b1b035au);          // add x26, x26, x27
     }
@@ -1294,9 +1306,9 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
                 if (slot >= 0) emit(c, ldr_x28(26, (unsigned)slot * 8));
                 else if (rd == 31) emit_mov_imm64(c, 26, 0);
                 else emit(c, mov_reg64(26, rd));
-                if (c->redirect_low_window) {
+                if (c->fixed_window_bits) {
                     emit(c, str_x28(9, FN_SCRATCH3));
-                    emit(c, 0xd360ff49u);
+                    emit_window_test(c, 9, 26);
                     emit(c, 0xb5000049u);
                     emit(c, 0x8b1b035au);
                     emit(c, ldr_x28(9, FN_SCRATCH3));
@@ -1382,7 +1394,9 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             unsigned opc = insn >> 30;
             if (!vec && opc == 3u) { emit(c, FN_NOP); return; }
             uint64_t gaddr = pc + (uint64_t)(sign_ext((insn >> 5) & 0x7ffffu, 19) * 4);
-            uint64_t haddr = (c->redirect_low_window && gaddr < FN_LOW_WINDOW) ? (gaddr + c->fixed_bias) : gaddr;
+            uint64_t window = UINT64_C(1) << c->fixed_window_bits;
+            if (c->fixed_window_tail_bits) window -= UINT64_C(1) << c->fixed_window_tail_bits;
+            uint64_t haddr = c->fixed_window_bits && gaddr < window ? gaddr + c->fixed_bias : gaddr;
             static const uint32_t lit_ldr[2][4] = {
                 {0xb9400000u, 0xf9400000u, 0xb9800000u, 0},
                 {0xbd400000u, 0xfd400000u, 0x3dc00000u, 0},
@@ -1434,7 +1448,7 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             emit_reg_offset_mem(c, insn, &plan);
             return;
         }
-        if ((insn & 0xff200400u) == 0xf8200400u && (!c->redirect_low_window || rn == 31u)) {
+        if ((insn & 0xff200400u) == 0xf8200400u && (!c->fixed_window_bits || rn == 31u)) {
             // LDRAA/LDRAB authenticate the base before the load and optional writeback.
             int wb = (insn & 0x800u) != 0;
             plan_add(&plan, 5, rn, wb ? RU_RW : RU_READ);
@@ -1647,7 +1661,8 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
         .stub_pcs = stub_pcs_tmp, .stub_pc_count = 0,
         .guest_page = req->guest_page, .bank_base = req->bank_base,
         .shadow_base = req->shadow_base, .fixed_bias = req->fixed_bias,
-        .redirect_low_window = req->redirect_low_window, .immutable = req->immutable,
+        .fixed_window_bits = req->redirect_low_window ? (req->fixed_window_bits ? req->fixed_window_bits : 32) : 0,
+        .fixed_window_tail_bits = req->fixed_window_tail_bits, .immutable = req->immutable,
         .darwin_syscalls = req->darwin_syscalls,
         .overflow = 0, .cpu = req->cpu, .isa = req->isa,
     };

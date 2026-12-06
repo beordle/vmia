@@ -101,7 +101,11 @@ overlay|launchd)
     fi
     instance=$(mktemp -d /tmp/vmia-overlay.XXXXXX)
     control="$instance/control"
-    ELFRUN_ROOT_UPPER="$out/root" "$elfrun" instance --rootfs "$macos_root" "$control" &
+    if [ "$mode" = launchd ]; then
+        ELFRUN_USER=0:0 ELFRUN_ROOT_UPPER="$out/root" "$elfrun" instance --rootfs "$macos_root" "$control" &
+    else
+        ELFRUN_ROOT_UPPER="$out/root" "$elfrun" instance --rootfs "$macos_root" "$control" &
+    fi
     launcher=$!
     stop_instance() {
         "$elfrun" instance-stop "$control" || kill "$launcher" 2>/dev/null || :

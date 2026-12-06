@@ -892,7 +892,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 157: return (GuestSyscallResult){.value = job_control(task, host, GUEST_SETSID, args)};
     case 158: return (GuestSyscallResult){.value = kernel_sys_getgroups(task, args[0], args[1])};
     case 159: return (GuestSyscallResult){.value = kernel_sys_setgroups(task, args[0], args[1])};
-    case 160: return (GuestSyscallResult){.value = uname_guest(memory, (GuestAddress){args[0]}, "aarch64")};
+    case 160: return (GuestSyscallResult){.value = uname_guest(task, (GuestAddress){args[0]}, "aarch64")};
     case 163: { // getrlimit
         if ((uint32_t)args[0] == LINUX_RLIMIT_CORE && kernel_process_table(task->process))
             return (GuestSyscallResult){.value = core_limit(task, 0, args[1])};
@@ -1061,7 +1061,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 61: return (GuestSyscallResult){.value = identity(task, host, GUEST_WAIT, args)};
     case 101: return (GuestSyscallResult){.value = operate(task, host, GUEST_PTRACE, args)};
     case 62: return (GuestSyscallResult){.value = kernel_kill(task, args[0], args[1])};
-    case 63: return (GuestSyscallResult){.value = uname_guest(memory, (GuestAddress){args[0]}, "x86_64")};
+    case 63: return (GuestSyscallResult){.value = uname_guest(task, (GuestAddress){args[0]}, "x86_64")};
     case 72: return (GuestSyscallResult){.value = fcntl_guest(task, host, GUEST_X86_64, args)};
     case 73: return (GuestSyscallResult){.value = operate(task, host, GUEST_FLOCK, args)};
     case 74: case 75: return (GuestSyscallResult){.value = operate(task, host, GUEST_FSYNC, args)};

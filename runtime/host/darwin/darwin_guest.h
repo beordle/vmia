@@ -9,6 +9,7 @@
 #include "core/snapshot/snapshot.h"
 
 extern GuestHost darwin_guest_host;
+int64_t darwin_guest_spawn(KernelTask *caller, const DarwinSpawnRequest *request);
 void darwin_guest_unlock_for_wait(void);
 void darwin_guest_lock_after_wait(void);
 void darwin_guest_child_notice(void *context, const KernelPidNotice *notice);

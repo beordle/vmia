@@ -44,11 +44,13 @@ enum {
     KERNEL_PID_SLOTS = 1024,      // records: processes, threads and zombies together
     KERNEL_PID_MAX = 32768,       // ids are 1 .. KERNEL_PID_MAX - 1, then wrap around
     KERNEL_PID_TERMINALS = 64,    // terminals bound to sessions
+    KERNEL_DARWIN_LOGIN_BYTES = 255,
+    KERNEL_HOSTNAME_BYTES = 256,
     KERNEL_PID_COMM = 16,         // TASK_COMM_LEN
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 13,
+    KERNEL_PID_TABLE_VERSION = 14,
     KERNEL_PID_NS_DEPTH = 32,
     KERNEL_PID_NAMESPACES = 128,
 };
@@ -136,6 +138,7 @@ typedef struct {
     uint16_t ns_pid[KERNEL_PID_NS_DEPTH];
     uint16_t ns_pgid[KERNEL_PID_NS_DEPTH];
     uint16_t ns_sid[KERNEL_PID_NS_DEPTH];
+    char darwin_login[KERNEL_DARWIN_LOGIN_BYTES]; // BSD session login, inherited across fork and exec
 } KernelPidRecord;
 
 // Identity retained for a native exit observer after the guest stops owning the process.
@@ -206,6 +209,8 @@ typedef struct {
     unsigned native_exits_used;
     KernelNativeExit native_exits[KERNEL_PID_SLOTS];
     KernelChildSignal child_signals[KERNEL_PID_SLOTS]; // one pending standard SIGCHLD per recipient
+    uint64_t darwin_boot_salt[2]; // generated on the first Mach-O exec in the instance
+    char hostname[KERNEL_HOSTNAME_BYTES]; // optional guest hostname
 } KernelPidTable;
 
 enum { KERNEL_PID_TABLE_SETUID = 1 }; // execve honors set-user-ID bits (--allow-setuid)
@@ -463,6 +468,10 @@ void kernel_ptable_ns_file_close_locked(KernelProcessTable *table, int32_t pid, 
 // and a restore find there.
 void kernel_ptable_set_identity(KernelProcessTable *table, const KernelIdentity *identity);
 void kernel_ptable_identity(const KernelProcessTable *table, KernelIdentity *out);
+int kernel_ptable_darwin_login(KernelProcessTable *table, int32_t pid,
+                              char login[KERNEL_DARWIN_LOGIN_BYTES], int set);
+int kernel_ptable_hostname(KernelProcessTable *table, char hostname[KERNEL_HOSTNAME_BYTES], int set);
+void kernel_ptable_darwin_boot_salt(KernelProcessTable *table, uint64_t salt[2]);
 
 // ---- Robust futex lists -------------------------------------------------------------------------
 
