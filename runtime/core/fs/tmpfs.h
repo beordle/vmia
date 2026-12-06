@@ -64,6 +64,7 @@ typedef struct {
     uint32_t next_free;      // free list, or the list of memfds held only by a mapping
     uint32_t seals;
     uint8_t memfd;
+    uint8_t linkable;        // open(O_TMPFILE) without O_EXCL made it, and no link yet (I_LINKABLE)
     KernelObjectId mapping;  // a memfd's shared memory object
     uint64_t ino;            // unique in the store, never reused
     int64_t next_cookie;     // a directory's next getdents position

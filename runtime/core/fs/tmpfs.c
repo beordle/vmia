@@ -1499,6 +1499,7 @@ static int tmpfs_tmpfile(void *instance, KernelFsNode dir, const char *path, uin
         // Never linked: its name is what /proc/self/fd shows, as Linux's "#inode".
         char name[32];
         snprintf(name, sizeof(name), "#%llu", (unsigned long long)node_at(fs, index)->ino);
+        node_at(fs, index)->linkable = !(kflags & KOPEN_EXCL);
         uint32_t entry = entry_new(fs, parent, name);
         error = entry ? file_new(fs, index, entry, kflags & ~(uint64_t)KOPEN_DIRECTORY, out) : -LINUX_ENOSPC;
         if (entry) entry_unref(fs, entry);
@@ -1709,6 +1710,23 @@ static int tmpfs_link(void *instance, KernelFsNode from, const char *from_path, 
     return error;
 }
 
+// An open file of this mount gets a name (KernelFsOps.link_file).
+static int tmpfs_link_file(void *instance, const GuestFdResource *file, KernelFsNode to, const char *to_path) {
+    KernelTmpFs *fs = instance;
+    if (file->ops != &file_ops) return -LINUX_EXDEV;
+    const TmpFile *open = file->metadata;
+    if (open->fs->store != fs->store || open->fs->mount != fs->mount) return -LINUX_EXDEV;
+    lock(fs);
+    Node *node = node_at(fs, open->node);
+    TmpLookup found;
+    int error = is_directory(node) ? -LINUX_EPERM : lookup_new(fs, to, to_path, &found);
+    if (!error && !node->links && !node->linkable) error = -LINUX_ENOENT;
+    if (!error && !link_node(fs, found.dir, found.walk.name, open->node)) error = -LINUX_ENOSPC;
+    if (!error) node->linkable = 0;
+    unlock(fs);
+    return error;
+}
+
 static int tmpfs_chmod(void *instance, KernelFsNode dir, const char *path, uint32_t mode, int nofollow) {
     KernelTmpFs *fs = instance;
     lock(fs);
@@ -1817,6 +1835,7 @@ const KernelFsOps kernel_tmpfs_ops = {
     .unlink = tmpfs_unlink,
     .rename = tmpfs_rename,
     .link = tmpfs_link,
+    .link_file = tmpfs_link_file,
     .symlink = tmpfs_symlink,
     .chmod = tmpfs_chmod,
     .chown = tmpfs_chown,
