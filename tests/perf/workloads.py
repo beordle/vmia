@@ -85,6 +85,13 @@ def mt(name, threads=4, env=None):
                 'ns/op', key=name, column=1, pin='all', env=env or {})
 
 
+
+def mtio(name, threads=4):
+    """A case of mtio.c with THREADS threads (`-1t`: one, the reference mt.io's threads should stay near)."""
+    suffix = '' if threads == 4 else f'-{threads}t'
+    return Case(f'{name}{suffix}', 'bench', [f'{RUN}/mtio', '-b', '{budget}', '-t', str(threads), name], 'self',
+                'ns/op', key=name, column=1, pin='all')
+
 CASES = [
     # Startup
     Case('start.static', 'bench', [f'{RUN}/hello'], 'start', 'ms', wine=True),
@@ -177,6 +184,9 @@ CASES += [
     mt('mt.poly-warmup'), mt('mt.poly'), mt('mt.poly-warmup', 1), mt('mt.poly', 1),
     # A few small code banks, so that the translator's code space fills and is reused meanwhile.
     *[mt(name, env={'ELFRUN_SHADOW_BANKS': '4:1048576'}) for name in ('mt.recycle', 'mt.recycle-emit')],
+    # Descriptor I/O of threads of one process (mtio.c): whether the runtime runs it in parallel.
+    *[mtio(name, threads) for name in ('mt.io', 'mt.io-file', 'mt.io-blocked', 'mt.io-pingpong') for threads in (4, 1)
+      if threads == 4 or name in ('mt.io', 'mt.io-file')],
     *[Case(f'mt.java{phase}', 'host', ['/usr/bin/java', '-cp', HOST_RUN, 'Mt'], 'self', 'ms',
            key=f'java-mt{phase}', column=1, pin='all', timeout=300, repeat=3) for phase in ('-warmup', '')],
     *[Case(f'mt.node{phase}', 'alpine', ['/usr/bin/node', '/bench/node_mt.js'], 'self', 'ms',
