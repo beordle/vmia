@@ -18,6 +18,7 @@ enum {
     GUEST_ANONYMOUS = 8, GUEST_DONTFORK = 16, GUEST_WIPEONFORK = 32, GUEST_SHARED = 64, GUEST_LOCKED = 128,
     GUEST_SHARED_NO_WRITE = 256, // a shared view that cannot be upgraded to writable
     GUEST_SYSV_SHARED = 512,    // a view of a System V IPC shared-memory segment
+    GUEST_NO_ACCESS = 1024,    // a reservation whose maximum protection is none
 };
 
 typedef struct {

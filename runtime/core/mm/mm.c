@@ -594,6 +594,7 @@ int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t p
     int stack = stack_overlap(memory, start, size);
     if (stack < 0) return -LINUX_EINVAL;
     unsigned permissions = guest_permissions(protection);
+    if (permissions && touches(memory, start, size, GUEST_NO_ACCESS)) return -LINUX_EACCES;
     if ((permissions & GUEST_WRITE) && touches(memory, start, size, GUEST_SHARED_NO_WRITE)) return -LINUX_EACCES;
     exec_invalidate(start, (size_t)size);
     int error = space->host->protect(space, start, size, mm_host_access(permissions));

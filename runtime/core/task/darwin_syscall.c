@@ -1374,20 +1374,62 @@ _Static_assert(sizeof(DarwinMemoryEntryReply) == 52, "Darwin mach_vm_map reply")
 _Static_assert(sizeof(DarwinRemapRequest) == 92, "Darwin mach_vm_remap request");
 _Static_assert(sizeof(DarwinRemapReply) == 60, "Darwin mach_vm_remap reply");
 
+static int darwin_map_guard(KernelTask *task, const GuestHost *host, const DarwinMemoryEntryRequest *request,
+                            DarwinMemoryEntryReply *reply) {
+    enum { VM_INHERIT_COPY = 1 };
+    const uint64_t mask = task->process->memory->page_size - 1;
+    const uint32_t flags = request->flags & ~(uint32_t)DARWIN_VM_ALIAS_MASK;
+    if (flags != DARWIN_VM_FLAGS_ANYWHERE || request->mask || request->offset || request->copy ||
+        request->protection || request->maximum || request->inheritance != VM_INHERIT_COPY)
+        return DARWIN_KERN_NOT_SUPPORTED;
+    if (!request->size || request->size > INT64_MAX - mask) return DARWIN_KERN_INVALID_ARGUMENT;
+    const uint64_t size = (request->size + mask) & ~mask;
+    GuestSyscall map = {.number = 222, .args = {request->address, size, 0,
+                                              2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
+    int64_t address = linux_aarch64_syscall(task, host, &map).value;
+    if (address < 0) return DARWIN_KERN_NO_SPACE;
+    if (mm_record_map(task->process->memory, (uint64_t)address, size, GUEST_ANONYMOUS | GUEST_NO_ACCESS)) {
+        darwin_mach_unmap(task, host, (uint64_t)address, size);
+        return DARWIN_KERN_NO_SPACE;
+    }
+    reply->address = (uint64_t)address;
+    return DARWIN_KERN_SUCCESS;
+}
+
 static int darwin_memory_entry_rpc(KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
                                     uint64_t request_address, uint64_t response_address, uint32_t local,
                                     uint32_t sent, uint32_t capacity) {
-    if (!darwin->map_memory_entry || sent != sizeof(DarwinMemoryEntryRequest) || capacity < sizeof(DarwinMemoryEntryReply))
+    if (sent != sizeof(DarwinMemoryEntryRequest) || capacity < sizeof(DarwinMemoryEntryReply))
         return DARWIN_KERN_NOT_SUPPORTED;
     const GuestMemory *memory = task->process->memory;
     DarwinMemoryEntryRequest request;
     if (guest_copy_in(memory, request_address, &request, sizeof(request)) ||
         guest_memory_prefix(memory, (GuestAddress){response_address}, sizeof(DarwinMemoryEntryReply), GUEST_WRITE) !=
             sizeof(DarwinMemoryEntryReply)) return DARWIN_KERN_INVALID_ADDRESS;
-    DarwinPort *entry = darwin_port(&task->process->darwin, request.entry.name);
-    if (request.descriptors != 1 || request.entry.type || request.entry.disposition != MACH_COPY_SEND ||
-        !entry || !entry->send_refs || entry->kind != DARWIN_PORT_SERVICE) return MACH_SEND_INVALID_RIGHT;
+    if (request.descriptors != 1 || request.entry.type || request.entry.disposition != MACH_COPY_SEND)
+        return MACH_SEND_INVALID_RIGHT;
     const uint64_t page = memory->page_size;
+    DarwinMemoryEntryReply reply = {
+        .header = {.bits = 18u << 8, .size = offsetof(DarwinMemoryEntryReply, trailer_type),
+                   .local_port = local, .id = request.header.id + 100},
+        .ndr = {[4] = 1}, .result = DARWIN_KERN_NO_SPACE, .trailer_size = 8,
+    };
+    if (!request.entry.name) {
+        reply.result = darwin_map_guard(task, host, &request, &reply);
+        if (reply.result) {
+            reply.header.size = offsetof(DarwinMachStatusReply, trailer_type);
+            DarwinMachStatusReply error = {.header = reply.header, .ndr = {[4] = 1}, .result = reply.result,
+                                           .trailer_size = 8};
+            return guest_copy_out(memory, response_address, &error, sizeof(error))
+                ? DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
+        }
+        if (!guest_copy_out(memory, response_address, &reply, sizeof(reply))) return DARWIN_KERN_SUCCESS;
+        darwin_mach_unmap(task, host, reply.address, request.size);
+        return DARWIN_KERN_INVALID_ADDRESS;
+    }
+    if (!darwin->map_memory_entry) return DARWIN_KERN_NOT_SUPPORTED;
+    DarwinPort *entry = darwin_port(&task->process->darwin, request.entry.name);
+    if (!entry || !entry->send_refs || entry->kind != DARWIN_PORT_SERVICE) return MACH_SEND_INVALID_RIGHT;
     const uint32_t allowed = entry->service == DARWIN_DISPLAY_WINDOWSERVER_CONNECTION ? DARWIN_PROT_DEFAULT : 1u;
     if (!request.size || request.size > 64 * 1024 * 1024 || request.mask ||
         request.flags != DARWIN_VM_FLAGS_ANYWHERE || request.copy || (request.maximum & ~allowed) ||
@@ -1397,11 +1439,6 @@ static int darwin_memory_entry_rpc(KernelTask *task, const GuestHost *host, cons
     GuestSyscall call = {.number = 222, .args = {request.address, size, request.protection,
                                                 1 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
     int64_t mapped = linux_aarch64_syscall(task, host, &call).value;
-    DarwinMemoryEntryReply reply = {
-        .header = {.bits = 18u << 8, .size = offsetof(DarwinMemoryEntryReply, trailer_type),
-                   .local_port = local, .id = request.header.id + 100},
-        .ndr = {[4] = 1}, .result = DARWIN_KERN_NO_SPACE, .trailer_size = 8,
-    };
     if (mapped >= 0) {
         reply.result = darwin->map_memory_entry(entry->endpoint, (uint64_t)mapped, size, request.offset,
                                                 request.protection, request.maximum);

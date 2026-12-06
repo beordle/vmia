@@ -1864,7 +1864,8 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
         uint64_t to = high < end ? high : end;
         if (low < from) updated[used++] = region_slice(region, low, from - low);
         if (change == MEMORY_PROTECT) {
-            if ((protection & 2) && (region.permissions & GUEST_SHARED_NO_WRITE)) {
+            if ((protection && (region.permissions & GUEST_NO_ACCESS)) ||
+                ((protection & 2) && (region.permissions & GUEST_SHARED_NO_WRITE))) {
                 free(updated);
                 return -LINUX_EACCES;
             }
