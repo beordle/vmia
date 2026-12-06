@@ -75,6 +75,8 @@ void kernel_host_ready_replace(KernelHostReadySource *source, uintptr_t native) 
     kernel_mutex_unlock(&local->lock);
 }
 
+void kernel_host_ready_replace_locked(KernelHostReadySource *source, uintptr_t native) { source->native = native; }
+
 // Called with the local lock held so a wrapper cannot close or replace the handle during a query.
 static int sample_source(KernelHostReadyLocal *local, const KernelHostReadySource *source, int *changed) {
     Instance *instance = local->instance;
