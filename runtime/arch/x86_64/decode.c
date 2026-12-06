@@ -352,7 +352,7 @@ static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, int c
                         (compat && d->map == 1 && d->opcode >= 0x80u && d->opcode <= 0x8fu)))
                           ? 2 : 4; // a 66 branch is rel16 only in 32-bit code
     else if (flags & F_IMM64) d->imm_size = (d->ext & 8u) ? 8 : (d->has_66 ? 2 : 4);
-    else if (flags & F_MOFFS) d->imm_size = d->has_67 ? 4 : 8;
+    else if (flags & F_MOFFS) d->imm_size = d->has_67 || compat ? 4 : 8;
     else if (flags & F_ENTER) d->imm_size = 3;
     // AMD's EXTRQ (66 0F 78 /0 ib ib) and INSERTQ (F2 0F 78 /r ib ib); without either prefix,
     // 0F 78 is VMREAD, which takes none.

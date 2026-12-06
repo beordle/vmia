@@ -181,6 +181,8 @@ uint64_t x86_insn_operand_address(const X86Decoded *d, const unsigned char *raw,
     if (d->has_67) address = (uint32_t)address;
     if (d->has_fs) address += state->fs_base;
     if (d->has_gs) address += state->gs_base;
+    // 32-bit code's addresses, the segment's base included, wrap at 4 GiB.
+    if (d->compat) address = (uint32_t)address;
     return address;
 }
 

@@ -126,6 +126,10 @@ typedef struct X86ThreadState {
     // zone (core/syscall_fast.h); NULL: every call goes to the host (x86_shadow_host_syscall).
     // The host's to set; a new or cloned state has none.
     struct KernelTask *task;
+    // While the thread runs 32-bit code (CS 0x23): the guest's r8 to r15, which 32-bit code cannot
+    // name and its translation uses (compat.h). The engine sets them aside when the thread enters
+    // 32-bit code and gives them back when it leaves (engine/shadow/x86_64_system.c).
+    uint64_t compat_high[8];
 } X86ThreadState;
 
 _Static_assert(offsetof(X86ThreadState, fs_base) == X86_FS_BASE, "X86_FS_BASE");
@@ -143,6 +147,7 @@ _Static_assert(offsetof(X86ThreadState, stage) == X86_STAGE, "X86_STAGE");
 _Static_assert(offsetof(X86ThreadState, vector_live) == X86_VECTOR_LIVE, "X86_VECTOR_LIVE");
 _Static_assert(offsetof(X86ThreadState, use_xsaveopt) == X86_USE_XSAVEOPT, "X86_USE_XSAVEOPT");
 _Static_assert(offsetof(X86ThreadState, gs_base) == X86_GS_BASE, "X86_GS_BASE");
+_Static_assert(offsetof(X86ThreadState, segment_selectors) + 2 == X86_CODE_SEGMENT, "X86_CODE_SEGMENT");
 
 // Where in its buffer a thread's XSAVE area is: XSAVE needs 64-byte alignment, which the thread
 // state itself need not have.

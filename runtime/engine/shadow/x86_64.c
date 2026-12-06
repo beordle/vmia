@@ -476,15 +476,25 @@ static void release_page_locked(uint64_t page) { shadow_watch_release(&engine.wa
 
 // ---- Blocks by page ---------------------------------------------------------------------------
 
+// Where a block's guest bytes start: its identity is its RIP, or for 32-bit code its EIP with
+// X86_COMPAT_KEY_BIT (shadow_emit.h), which lookups, links and the table use. Guest memory, pages
+// and ranges go by the address.
+static uint64_t block_start(const X86Block *b) { return x86_rip_address(b->guest_rip); }
+
+// The identity of the block the thread goes on at: its RIP, by its code segment's mode.
+static uint64_t thread_block_id(const X86ThreadState *state) {
+    return state->segment_selectors[1] == X86_USER32_CS ? x86_compat_id(state->saved_rip) : state->saved_rip;
+}
+
 static CodePage **code_page_slot(uint64_t page) {
     CodePage **slot = &engine.code_pages[code_page_bucket(page)];
     while (*slot && (*slot)->page != page) slot = &(*slot)->next;
     return slot;
 }
 
-static uint64_t first_page_of(const X86Block *b) { return b->guest_rip & ~(uint64_t)(X86_PAGE_SIZE - 1); }
+static uint64_t first_page_of(const X86Block *b) { return block_start(b) & ~(uint64_t)(X86_PAGE_SIZE - 1); }
 static uint64_t last_page_of(const X86Block *b) {
-    return (b->guest_rip + b->guest_bytes - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1);
+    return (block_start(b) + b->guest_bytes - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1);
 }
 
 // The link of block b in the list of `page`, one of its pages.
@@ -522,9 +532,10 @@ static int list_by_page(X86Block *b) {
     }
 }
 
-// Whether guest_rip is in executable guest memory, and how much of it follows.
+// Whether the block identity guest_rip is in executable guest memory, and how much of it follows.
 static int exec_region(uint64_t guest_rip, size_t *avail_bytes, unsigned *perms_out) {
     const GuestMemory *mem = engine.host.memory;
+    guest_rip = x86_rip_address(guest_rip);
     for (size_t i = 0; i < mem->region_count; ++i) {
         GuestRegion r = mem->regions[i];
         if (guest_rip >= r.start.value && guest_rip - r.start.value < r.size) {
@@ -810,10 +821,10 @@ static X86Block *record_block(uint64_t guest_rip, size_t guest_bytes, uintptr_t 
     b->next_all = engine.all_blocks;
     if (engine.all_blocks) engine.all_blocks->prev_all = b;
     engine.all_blocks = b;
-    if (engine.min_block_rip == 0 || b->guest_rip < engine.min_block_rip)
-        engine.min_block_rip = b->guest_rip;
-    if (b->guest_rip + b->guest_bytes > engine.max_block_end)
-        engine.max_block_end = b->guest_rip + b->guest_bytes;
+    if (engine.min_block_rip == 0 || block_start(b) < engine.min_block_rip)
+        engine.min_block_rip = block_start(b);
+    if (block_start(b) + b->guest_bytes > engine.max_block_end)
+        engine.max_block_end = block_start(b) + b->guest_bytes;
 
     publish_table_slot(guest_rip, b->shadow_pc);
     return b;
@@ -844,7 +855,7 @@ static void forget_block(X86Block *b) {
     unsigned permissions;
     if (!b->source && exec_region(b->guest_rip, &avail, &permissions) && avail >= b->guest_bytes) {
         b->source = malloc(b->guest_bytes);
-        if (b->source) memcpy(b->source, (const void *)(uintptr_t)b->guest_rip, b->guest_bytes);
+        if (b->source) memcpy(b->source, (const void *)(uintptr_t)block_start(b), b->guest_bytes);
     }
     b->next_all = engine.forgotten;
     engine.forgotten = b;
@@ -866,7 +877,7 @@ static void free_blocks(X86Block **list) {
 // Whether a block listed on cp's page has bytes in [start, end).
 static int page_holds_range(const CodePage *cp, uint64_t start, uint64_t end) {
     for (X86Block *b = cp->blocks; b; b = *page_link(b, cp->page))
-        if (b->guest_rip < end && b->guest_rip + b->guest_bytes > start) return 1;
+        if (block_start(b) < end && block_start(b) + b->guest_bytes > start) return 1;
     return 0;
 }
 
@@ -876,7 +887,7 @@ static void drop_page_locked(uint64_t page, uint64_t start, uint64_t end) {
     // forget_block may free the page's record: look it up again after each.
     for (X86Block *b = cp ? cp->blocks : NULL; b;) {
         X86Block *next = *page_link(b, page);
-        if (b->guest_rip < end && b->guest_rip + b->guest_bytes > start) {
+        if (block_start(b) < end && block_start(b) + b->guest_bytes > start) {
             forget_block(b);
             ++engine.stats.invalidations;
             if (!*code_page_slot(page)) break;
@@ -927,7 +938,7 @@ static X86TranslateRequest block_request(size_t bank_idx, uintptr_t shadow_base,
     int divert = immutable && !engine.host.refresh_code && engine.host.pause_thread;
     return (X86TranslateRequest){
         .guest_rip = guest_rip,
-        .bytes = (const unsigned char *)(uintptr_t)guest_rip,
+        .bytes = (const unsigned char *)(uintptr_t)x86_rip_address(guest_rip),
         .max_bytes = avail,
         .shadow_base = shadow_base,
         .indirect_tramp = stub(bank, X86_STUB_INDIRECT),
@@ -1025,7 +1036,8 @@ static X86Block *translate_locked(X86ThreadState *state, uint64_t guest_rip, int
     }
     size_t avail = 0;
     unsigned perms = 0;
-    int reserved = reserve_locked(&state->space, guest_rip);
+    uint64_t start = x86_rip_address(guest_rip); // the guest bytes' address (block_start)
+    int reserved = reserve_locked(&state->space, start);
     if (reserved > 0 && recycle_locked()) return NULL;
     if (reserved || !exec_region(guest_rip, &avail, &perms)) {
         *failed = 1;
@@ -1035,8 +1047,8 @@ static X86Block *translate_locked(X86ThreadState *state, uint64_t guest_rip, int
     int immutable = !(perms & (GUEST_WRITE | GUEST_SHARED));
     // Shared code: the writable views of the pages it may come from are watched (by object where the
     // memory says it), the next page's too (as below).
-    if ((perms & GUEST_SHARED) && (shadow_watch_arm_shared(&engine.watch, guest_rip) ||
-                                   shadow_watch_arm_shared(&engine.watch, guest_rip + avail - 1))) {
+    if ((perms & GUEST_SHARED) && (shadow_watch_arm_shared(&engine.watch, start) ||
+                                   shadow_watch_arm_shared(&engine.watch, start + avail - 1))) {
         *failed = 1;
         return NULL;
     }
@@ -1049,8 +1061,8 @@ static X86Block *translate_locked(X86ThreadState *state, uint64_t guest_rip, int
     // linked. Code of a page that is checked instead (engine/shadow/watch.h, "Checked pages"; either
     // page) is translated from a copy of its bytes, which the block compares the guest's with each
     // time it is entered: a write any time after the copy is seen there.
-    uint64_t first_page = guest_rip & ~(uint64_t)(X86_PAGE_SIZE - 1);
-    uint64_t last_page = (guest_rip + avail - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1);
+    uint64_t first_page = start & ~(uint64_t)(X86_PAGE_SIZE - 1);
+    uint64_t last_page = (start + avail - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1);
     int watched[2] = {0, 0}, transient = 0, checked = 0;
     for (uint64_t p = first_page; (perms & GUEST_WRITE) && p <= last_page; p += X86_PAGE_SIZE) {
         watched[p != first_page] = watch_page_locked(p);
@@ -1069,7 +1081,7 @@ static X86Block *translate_locked(X86ThreadState *state, uint64_t guest_rip, int
         req.bytes = source;
     }
     ShadowTranslation self;
-    shadow_translation_begin(&engine.translations, &self, guest_rip, guest_rip, guest_rip + avail);
+    shadow_translation_begin(&engine.translations, &self, guest_rip, start, start + avail);
     kernel_mutex_unlock(&engine.lock);
     X86TranslateResult res = {0};
     int bad = x86_64_translate_block(&req, &res);
@@ -1078,7 +1090,7 @@ static X86Block *translate_locked(X86ThreadState *state, uint64_t guest_rip, int
     // A page it watched for nothing, unless other threads translated code of it meanwhile, or
     // translate it now, which found it watched: then it stays watched for them.
     if (watched[1] == 1 && !*code_page_slot(last_page) && !shadow_translations_reading(&engine.translations, last_page, last_page + X86_PAGE_SIZE) &&
-        (bad || again || ((guest_rip + res.guest_bytes - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1)) == first_page))
+        (bad || again || ((start + res.guest_bytes - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1)) == first_page))
         release_page_locked(last_page);
     if (bad || again) {
         if (!bad) free(res.code);
@@ -1425,7 +1437,7 @@ static void link_block(uintptr_t patch_site, const X86Block *b) {
     if (__atomic_load_n(&engine.diverting, __ATOMIC_SEQ_CST)) return; // x86_shadow_divert_threads
     int32_t orig_rel, new_rel;
     if (!rel32_to(patch_site, b->shadow_pc, &orig_rel, &new_rel) ||
-        add_patch(patch_site, orig_rel, b->guest_rip, b->guest_bytes))
+        add_patch(patch_site, orig_rel, block_start(b), b->guest_bytes))
         return;
     set_code32(patch_site, new_rel);
     ++engine.stats.direct_patches;
@@ -1474,7 +1486,7 @@ static void learn_site(uintptr_t learn_jump, uintptr_t link_jump, const X86Block
         ++engine.stats.inline_sites;
         if (b && !b->transient && b->immutable && (c.wide || (compare >= INT32_MIN && compare <= INT32_MAX)) &&
             rel32_to(link_jump + 1, b->shadow_pc, &orig_rel, &new_rel) &&
-            !add_patch(link_jump + 1, orig_rel, b->guest_rip, b->guest_bytes)) {
+            !add_patch(link_jump + 1, orig_rel, block_start(b), b->guest_bytes)) {
             // D at a boundary of its size: one store, which the compare reads whole.
             if (c.wide) __atomic_store_n((int64_t *)(void *)writable((unsigned char *)c.d, 8), compare, __ATOMIC_RELAXED);
             else set_code32(c.d, (int32_t)compare);
@@ -1496,7 +1508,7 @@ static void learn_site(uintptr_t learn_jump, uintptr_t link_jump, const X86Block
         const X86Block *to = b && b->guest_rip == first ? b : find_block(first);
         int32_t orig_rel, new_rel;
         if (to && !to->transient && to->immutable && rel32_to(link_jump + 1, to->shadow_pc, &orig_rel, &new_rel) &&
-            !add_patch(link_jump + 1, orig_rel, to->guest_rip, to->guest_bytes)) {
+            !add_patch(link_jump + 1, orig_rel, block_start(to), to->guest_bytes)) {
             set_rel32(link_jump, new_rel);
         } else {
             skip_compare(learn_jump, link_jump);
@@ -1532,7 +1544,7 @@ static void learn_site(uintptr_t learn_jump, uintptr_t link_jump, const X86Block
 // may wait for a recycling, which must not wait for it.
 static uintptr_t continue_unlocked(X86ThreadState *state) {
     if (!state->listed) return 0;
-    uint64_t rip = state->saved_rip, key = x86_table_key(rip);
+    uint64_t rip = thread_block_id(state), key = x86_table_key(rip);
     __atomic_store_n(&state->epoch, __atomic_load_n(&engine.epoch, __ATOMIC_ACQUIRE), __ATOMIC_RELAXED);
     __atomic_store_n(&state->running, 1, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -1571,35 +1583,43 @@ static void link_if_free(uint64_t ran, uint64_t rip, uintptr_t pc, uintptr_t pat
     kernel_mutex_unlock(&engine.lock);
 }
 
+// Whether the thread runs 32-bit code on the host's compatibility CPU (X86ShadowHost.run_compat)
+// rather than translated to 64-bit code (arch/x86_64/compat.h).
+static int on_compat_cpu(const X86ThreadState *state) {
+    return engine.host.run_compat && state->segment_selectors[1] == X86_USER32_CS;
+}
+
 static uintptr_t continue_learning(X86ThreadState *state, uintptr_t patch_site, uintptr_t learn_jump,
                                    uintptr_t link_jump) {
-    if (state->segment_selectors[1] != X86_USER32_CS) {
+    if (!on_compat_cpu(state)) {
         uint64_t ran = state->epoch; // of the code the branch is in
         uintptr_t pc = continue_unlocked(state);
-        if (pc && (patch_site || learn_jump)) link_if_free(ran, state->saved_rip, pc, patch_site, learn_jump, link_jump);
+        if (pc && (patch_site || learn_jump))
+            link_if_free(ran, thread_block_id(state), pc, patch_site, learn_jump, link_jump);
         if (pc) return pc;
     }
     for (;;) {
-        if (state->segment_selectors[1] == X86_USER32_CS) {
+        if (on_compat_cpu(state)) {
             if (__atomic_exchange_n(&state->safe_point, 0, __ATOMIC_SEQ_CST)) {
                 arrived(state);
                 if (engine.host.safe_point) engine.host.safe_point(state, NULL);
             }
-            if (state->segment_selectors[1] == X86_USER32_CS) engine.host.run_compat(state);
+            if (on_compat_cpu(state)) engine.host.run_compat(state);
             patch_site = learn_jump = 0;
             continue;
         }
-        uint64_t rip = state->saved_rip;
+        uint64_t rip = thread_block_id(state);
         size_t avail;
         unsigned permissions;
         x86_shadow_lock();
         ++engine.stats.lookups;
         if (engine.host.safe_point && !find_block(rip) &&
             !exec_region(rip, &avail, &permissions)) {
-            int mapped = guest_mapped(rip);
+            int mapped = guest_mapped(state->saved_rip);
             x86_shadow_unlock();
             raise_guest_signal(state, (X86ShadowSignal){
-                .signal = LINUX_SIGSEGV, .code = mapped ? LINUX_SEGV_ACCERR : LINUX_SEGV_MAPERR, .address = rip});
+                .signal = LINUX_SIGSEGV, .code = mapped ? LINUX_SEGV_ACCERR : LINUX_SEGV_MAPERR,
+                .address = state->saved_rip});
             patch_site = learn_jump = 0; // the thread continues in its handler now
             continue;
         }
@@ -1625,12 +1645,12 @@ uintptr_t x86_shadow_continue(X86ThreadState *state) { return continue_at(state,
 
 uintptr_t x86_64_shadow_resolve_indirect(X86ThreadState *state, uint64_t guest_rip) {
     __atomic_add_fetch(&engine.stats.indirect_misses, 1, __ATOMIC_RELAXED);
-    state->saved_rip = guest_rip;
+    state->saved_rip = x86_rip_address(guest_rip); // a block identity (32-bit code's has its bit)
     return continue_at(state, 0);
 }
 
 uintptr_t x86_64_shadow_resolve_direct(X86ThreadState *state, uintptr_t patch_site, uint64_t target_rip) {
-    state->saved_rip = target_rip;
+    state->saved_rip = x86_rip_address(target_rip);
     return continue_at(state, patch_site);
 }
 
@@ -1697,16 +1717,18 @@ static int block_entry(uintptr_t pc, uint64_t *guest_rip) {
     if (self != pc) return 0;
     uint64_t key = __atomic_load_n((const uint64_t *)(pc - X86_BLOCK_HEADER_BYTES), __ATOMIC_ACQUIRE);
     if (key == X86_TABLE_EMPTY_KEY) return 0; // evicted: the thread runs it out and steps on
-    *guest_rip = 0 - key;
+    *guest_rip = x86_rip_address(0 - key);
     return 1;
 }
 
 // Sends the thread, interrupted at `regs`, to x86_64_shadow_interrupt_trampoline with its general
 // registers and RFLAGS in `state`, and guest_rip as its RIP.
+static void load_host_registers(X86ThreadState *state, const GuestContext *regs);
+
 static void stop_at(X86ThreadState *state, GuestContext *regs, uint64_t guest_rip) {
     regs->rflags &= ~(uint64_t)RFLAGS_TF;
     state->stepping = 0;
-    x86_shadow_load_context(state, regs);
+    load_host_registers(state, regs);
     state->saved_rip = guest_rip;
     regs->rip = (uintptr_t)x86_64_shadow_interrupt_trampoline;
     regs->rsp = (uintptr_t)state->dispatch_sp;
@@ -1835,7 +1857,7 @@ static int find_instruction(X86ThreadState *state, uintptr_t pc, int after, uint
         state->saved_rax = spill[1];
         state->saved_rdx = spill[2];
         state->saved_rsp += X86_CHECK_SPILL;
-        *guest_rip = check->guest_rip;
+        *guest_rip = block_start(check);
         x86_shadow_unlock();
         return 1;
     }
@@ -1871,12 +1893,12 @@ static int find_instruction(X86ThreadState *state, uintptr_t pc, int after, uint
                 const X86InsnBoundary *at = &boundaries[i], *next = &boundaries[i + 1];
                 size_t guest_length = (size_t)next->guest_offset - at->guest_offset;
                 if (!after && at->shadow_offset == offset) {
-                    *guest_rip = found->guest_rip + at->guest_offset;
+                    *guest_rip = block_start(found) + at->guest_offset;
                     precise = 1;
                 } else if (after && at->shadow_offset + guest_length == offset &&
                            (size_t)next->shadow_offset - at->shadow_offset == guest_length) {
                     // A trap of an instruction copied as it is: the guest's registers are past it.
-                    *guest_rip = found->guest_rip + next->guest_offset;
+                    *guest_rip = block_start(found) + next->guest_offset;
                     precise = 1;
                 }
             }
@@ -1894,7 +1916,7 @@ static int find_instruction(X86ThreadState *state, uintptr_t pc, int after, uint
                     regs[from->reg] = value;
                 }
                 state->saved_rsp += (uint64_t)(int64_t)f->rsp_adjust;
-                *guest_rip = found->guest_rip + f->guest_offset;
+                *guest_rip = block_start(found) + f->guest_offset;
                 precise = 1;
             }
         }
@@ -2089,7 +2111,7 @@ static void invalidate_range_locked(uint64_t start, uint64_t size, int fixed) {
         // Cells that point to a block miss from now on (forget_block empties its key).
         for (X86Block *b = engine.all_blocks, *next; b; b = next) {
             next = b->next_all;
-            if (b->guest_rip < end && b->guest_rip + b->guest_bytes > start) {
+            if (block_start(b) < end && block_start(b) + b->guest_bytes > start) {
                 forget_block(b);
                 ++engine.stats.invalidations;
             }
@@ -2296,15 +2318,17 @@ void x86_shadow_print_stats(void) {
 }
 
 void x86_shadow_save_context(GuestContext *regs, X86ThreadState *state) {
+    // In 32-bit code r8 to r15 are the translation's; the guest's wait in compat_high.
+    const uint64_t *high = state->segment_selectors[1] == X86_USER32_CS ? state->compat_high : &state->saved_r8;
     *regs = (GuestContext){
-        .r8 = state->saved_r8, .r9 = state->saved_r9, .r10 = state->saved_r10, .r11 = state->saved_r11,
-        .r12 = state->saved_r12, .r13 = state->saved_r13, .r14 = state->saved_r14, .r15 = state->saved_r15,
+        .r8 = high[0], .r9 = high[1], .r10 = high[2], .r11 = high[3],
+        .r12 = high[4], .r13 = high[5], .r14 = high[6], .r15 = high[7],
         .rdi = state->saved_rdi, .rsi = state->saved_rsi, .rbp = state->saved_rbp, .rbx = state->saved_rbx,
         .rdx = state->saved_rdx, .rax = state->saved_rax, .rcx = state->saved_rcx, .rsp = state->saved_rsp,
         .rip = state->saved_rip, .rflags = state->saved_rflags,
         .cs = state->segment_selectors[1], .ss = state->segment_selectors[2],
         .fs = state->segment_selectors[4], .gs = state->segment_selectors[5],
-        .compat_mode = engine.host.run_compat != NULL,
+        .compat_mode = 1,
         .xsave = x86_xsave_area(state), .xsave_size = X86_XSAVE_BYTES, .xsave_features = state->xsave_mask,
     };
 }
@@ -2329,4 +2353,16 @@ void x86_shadow_load_context(X86ThreadState *state, const GuestContext *regs) {
     state->saved_rip = regs->rip;
     state->saved_rflags = regs->rflags;
     if (regs->cs) state->segment_selectors[1] = regs->cs;
+    if (state->segment_selectors[1] == X86_USER32_CS) memcpy(state->compat_high, &regs->r8, sizeof(state->compat_high));
+}
+
+// The registers of a thread interrupted in translated code (regs, the host's): its general
+// registers and RFLAGS, but not its code segment, which is the host's 64-bit one there; nor, in
+// 32-bit code, r8 to r15, which hold the translation's values (compat_high keeps the guest's).
+static void load_host_registers(X86ThreadState *state, const GuestContext *regs) {
+    uint16_t cs = state->segment_selectors[1];
+    GuestContext guest = *regs;
+    guest.cs = cs;
+    if (cs == X86_USER32_CS) memcpy(&guest.r8, state->compat_high, sizeof(state->compat_high));
+    x86_shadow_load_context(state, &guest);
 }
