@@ -372,18 +372,19 @@ static void signal_posted(KernelProcess *posted) {
     __ulock_wake(UL_COMPARE_AND_WAIT | ULF_WAKE_ALL, &posted->signal_events, 0);
 }
 
+// The thread a child's signal `signo` falls back to (kernel_signal_post_child): one that blocks it,
+// else the running one. Under threads_lock.
+static KernelTask *child_signal_recipient(uint32_t signo) {
+    uint64_t bit = UINT64_C(1) << (signo - 1);
+    for (DarwinGuestThread *thread = threads; thread; thread = thread->next)
+        if (kernel_vfork_thread_mask(&thread->task, &process) & bit) return &thread->task;
+    return current_thread ? &current_thread->task : NULL;
+}
+
 static void post_child_signal(const LinuxSignalfdSiginfo *info) {
     if (!info->ssi_signo || info->ssi_signo > 64) return;
-    uint64_t bit = UINT64_C(1) << (info->ssi_signo - 1);
-    KernelTask *recipient = current_thread ? &current_thread->task : NULL;
     pthread_mutex_lock(&threads_lock);
-    for (DarwinGuestThread *thread = threads; thread; thread = thread->next) {
-        if (kernel_vfork_thread_mask(&thread->task, &process) & bit) {
-            recipient = &thread->task;
-            break;
-        }
-    }
-    kernel_signal_post(&process, recipient, HOST_SIGNAL_PROCESS, info);
+    kernel_signal_post_child(&process, child_signal_recipient(info->ssi_signo), info);
     pthread_mutex_unlock(&threads_lock);
 }
 
@@ -1042,8 +1043,7 @@ static void post_native_autoreap(DarwinWaitChild *child) {
     };
     int send = kernel_ptable_take_native_exit(&shared_instance.processes, process.pid, child->exit_watch, &info);
     child->exit_watch = 0;
-    if (!send || kernel_signal_action(&process, signal)->handler == KERNEL_SIG_IGN) return;
-    post_child_signal(&info);
+    if (send) post_child_signal(&info);
 }
 
 static uint64_t usage_ns(struct timeval time) {
@@ -1060,11 +1060,13 @@ static void reap_core_child(pid_t pid) {
     }
 }
 
+// The SIGCHLD the table published for this process, handed over by core as on the Linux worker.
 static void receive_child_signals(void) {
     if (!task.in_instance) return;
-    LinuxSignalfdSiginfo info;
-    while (kernel_ptable_take_child_signal(&shared_instance.processes, process.pid, &info))
-        post_child_signal(&info);
+    enum { LINUX_SIGCHLD = 17 };
+    pthread_mutex_lock(&threads_lock);
+    kernel_signal_receive_children(&shared_instance.processes, &process, child_signal_recipient(LINUX_SIGCHLD));
+    pthread_mutex_unlock(&threads_lock);
 }
 
 // XNU waitid supplies job-control transitions while this worker is

@@ -1317,7 +1317,7 @@ static void take_snapshot(const char *path, int then_exit) {
     SnapshotWriter writer;
     snapshot_writer_init(&writer, write_all, &fd);
     kernel_snapshot_freeze(&control_task);
-    linux_signals_receive_child(&worker.process, NULL);
+    kernel_signal_receive_children(processes(), &worker.process, NULL);
     int error = kernel_snapshot_capture(&control_task, &save, &writer);
     snapshot_writer_release(&writer);
     if (!error && fsync(fd)) error = kernel_snapshot_fail(save.message, sizeof(save.message), -errno, "cannot write %s", partial);
@@ -1509,9 +1509,9 @@ static void receive_child_signals(void) {
         KernelTask *task = child->child.process.tasks;
         if (!task) continue;
         for (KernelProcess *process = task->process; process; process = kernel_vfork_parent(process))
-            linux_signals_receive_child(process, task);
+            kernel_signal_receive_children(processes(), process, task);
     }
-    linux_signals_receive_child(&worker.process, NULL);
+    kernel_signal_receive_children(processes(), &worker.process, NULL);
 }
 
 static const LinuxSignalsHost signals_host = {.process = &worker.process,
