@@ -11,6 +11,7 @@
 
 #include "abi/signal_layout.h"
 #include "core/task/cred.h"
+#include "core/task/darwin_syscall.h"
 #include "core/guest.h"
 #include "core/host.h"
 #include "core/event/kernel_lock.h"
@@ -45,6 +46,8 @@ typedef struct KernelProcess {
     // The address space as the kernel sees it. The host owns the mappings behind it and changes
     // both together (HostMem; host/linux/memory.h, host/win32/memory.c, macOS's execution memory).
     GuestMemory *memory;
+    // Mach names belong to the process. Exec installs a fresh namespace for the new image.
+    DarwinAbiState darwin;
     // Where the waiters of its futex words sleep for the futexes whose words hold tids, PI
     // futexes and robust lists, which core/ keeps in the process table's tids (core/task/sys_process.h,
     // core/event/futex.h): the process's own futex table, or the host's futexes (Linux). NULL, or no

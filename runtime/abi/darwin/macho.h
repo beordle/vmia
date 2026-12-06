@@ -1,0 +1,14 @@
+#ifndef VMIA_GUEST_DARWIN_MACHO_H
+#define VMIA_GUEST_DARWIN_MACHO_H
+
+#include "core/guest.h"
+
+enum { DARWIN_MH_EXECUTE = 2, DARWIN_MH_DYLINKER = 7 };
+
+int darwin_macho_candidate(const unsigned char *bytes, size_t length);
+int darwin_macho_plan(const unsigned char *bytes, size_t length, unsigned type, ElfImage *plan);
+int darwin_macho_stack(GuestRegion stack, unsigned char *storage, uint64_t header, int dynamic,
+                       const char *path, size_t argc, char *const argv[], size_t envc, char *const envp[],
+                       size_t guard_size, const uint64_t random[4], GuestAddress *sp);
+
+#endif

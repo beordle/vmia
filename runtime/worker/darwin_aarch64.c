@@ -39,6 +39,7 @@ static int report(const char *what) {
 
 // Checks a program core/ prepared (core/task/program.h). Returns NULL, or what keeps it from running.
 static const char *check_program(const KernelProgram *program) {
+    if (program->darwin_macho && darwin_checkpoint_memory_active()) return "Mach-O checkpoint is unsupported";
     if (program->image.interpreter && (program->interpreter.fixed || program->interpreter.interpreter))
         return "dynamic ELF requires an ET_DYN interpreter without PT_INTERP";
     return NULL;
@@ -56,12 +57,7 @@ static int replace_program(KernelProgram *program) {
     if (kernel_cred_current()->user_namespace) kernel_process_exec(kernel_current, &program->exec);
     darwin_guest_on_exec();
     GuestAddress sp = {0}, entry = {0};
-    KernelImageFile program_file = kernel_program_image(program);
-    KernelImageFile interpreter_file = kernel_program_interpreter_image(program);
-    error = fixed_native_install(&execution.memory, &program->image, &program_file, &program->interpreter,
-                                 program->interpreter_contents.data ? &interpreter_file : NULL, program->exec.path,
-                                 program->exec.argc,
-                                 program->exec.argv, program->exec.envc, program->exec.envp, &sp, &entry);
+    error = fixed_native_install(&execution.memory, program, &sp, &entry);
     if (error) _exit(report(error));
     fixed_native_set_pending_exec(sp, entry);
     return 0;
@@ -129,12 +125,7 @@ int main(int argc, char **argv) {
     GuestAddress sp, entry;
     if (!error) {
         darwin_guest_show_program(&program);
-        KernelImageFile program_file = kernel_program_image(&program);
-        KernelImageFile interpreter_file = kernel_program_interpreter_image(&program);
-        error = fixed_native_install(&execution.memory, &program.image, &program_file, &program.interpreter,
-                                     program.interpreter_contents.data ? &interpreter_file : NULL, program.exec.path,
-                                     program.exec.argc, program.exec.argv,
-                                     program.exec.envc, program.exec.envp, &sp, &entry);
+        error = fixed_native_install(&execution.memory, &program, &sp, &entry);
     }
     if (!failure) kernel_program_release(&program);
     pthread_mutex_unlock(&process_lock);

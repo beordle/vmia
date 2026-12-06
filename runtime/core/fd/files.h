@@ -137,6 +137,7 @@ enum {
     // The call works on the last component's name in its directory (mkdir, unlink, rename, link's
     // new name, symlink, mknod): a link there is never followed, even before a trailing slash.
     KERNEL_PATH_ENTRY = 4,
+    KERNEL_PATH_NO_SYMLINKS = 8,
 };
 
 // The absolute guest path of `file`, an open file of any mount's file system, or of a mount's

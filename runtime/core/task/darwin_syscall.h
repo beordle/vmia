@@ -1,0 +1,44 @@
+#ifndef VMIA_CORE_DARWIN_SYSCALL_H
+#define VMIA_CORE_DARWIN_SYSCALL_H
+
+#include "core/guest.h"
+#include "abi/darwin/wire.h"
+
+struct DarwinSemaphoreWait;
+
+typedef struct {
+    int (*sysctl_mib)(const char *name, int *mib, size_t *count);
+    int (*sysctl_read)(const char *name, void *data, size_t *size);
+    int (*host_priorities)(int32_t result[8]);
+    int (*timebase)(uint32_t result[2]);
+    void (*entropy)(void *data, size_t size);
+    int (*register_signature)(const GuestMemory *memory, int fd, uint64_t address);
+    int (*map_shared_cache)(GuestMemory *memory, const uint64_t args[6], uint64_t *base);
+    void (*unlock_before_wait)(void);
+    void (*lock_after_wait)(void);
+} DarwinHost;
+
+// These are names owned by a VMIA guest task, with no host Mach port behind them.
+typedef struct {
+    uint64_t guard;
+    uint32_t name, options, queue_limit, send_refs;
+    uint32_t semaphore;
+    int32_t count;
+    struct DarwinSemaphoreWait *waiters;
+} DarwinPort;
+
+typedef struct {
+    uint64_t shared_cache_base;
+    uint32_t next_port, host_refs;
+    uint32_t clock_refs[2];
+    uint32_t restartable_count;
+    DarwinRestartableRange restartable[64];
+    DarwinPort ports[64];
+} DarwinAbiState;
+
+GuestSyscallResult kernel_darwin_syscall(struct KernelTask *task, const GuestHost *host,
+                                        const DarwinHost *darwin,
+                                        int64_t number, const uint64_t args[8], uint64_t *tls);
+int darwin_abi_errno(int error);
+
+#endif

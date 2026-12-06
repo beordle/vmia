@@ -25,6 +25,10 @@ enum { KERNEL_TIMES_TIMESPEC = 0, KERNEL_TIMES_TIMEVAL = 1, KERNEL_TIMES_UTIMBUF
 int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, GuestOperation op,
                                const uint64_t args[6]);
 
+// openat with an optional prohibition on following links in any path component.
+int64_t kernel_files_openat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
+                            unsigned path_flags);
+
 // Creates an instance-shared pipe owned by the caller's filesystem credentials.
 struct Instance;
 int kernel_files_pipe(struct Instance *instance, GuestFdTable *files, const GuestMemory *memory,
@@ -75,5 +79,7 @@ int kernel_file_load(GuestFileDescription *file, KernelFileBytes *bytes);
 void kernel_file_bytes_release(KernelFileBytes *bytes);
 // The stat of an open file, as fstat reports it.
 int kernel_file_stat(const GuestFileDescription *file, KernelStat *out);
+int kernel_files_stat_at(KernelFiles *files, const GuestMemory *memory, int dirfd, uint64_t address,
+                         unsigned flags, KernelStat *out);
 
 #endif

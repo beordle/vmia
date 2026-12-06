@@ -1,4 +1,6 @@
 #include "fixed_native.h"
+#include "abi/darwin/macho.h"
+#include "guest_primitives.h"
 #include "../../arch/aarch64/insn_isa.h"
 #include "../../engine/shadow/aarch64.h"
 #include "core/task/exec_hooks.h"
@@ -76,7 +78,7 @@ static struct {
     uint64_t syscalls;
     unsigned next_tid, threads;
     int diagnostic_fd, trace, seccomp_trace, active, watch_enabled;
-    int exec_pending;
+    int exec_pending, darwin_image;
     GuestAddress pending_sp, pending_entry;
     // The CPU the guest is shown and the instruction set it is held to (abi/isa_policy.h): the
     // default baseline, as far as the translator carries the host's features (guest_isa_choose).
@@ -198,13 +200,16 @@ static const char *load_interpreter_segments(GuestMemory *memory, const ElfImage
     return NULL;
 }
 
-const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, const KernelImageFile *program_file,
-                                 const ElfImage *interpreter, const KernelImageFile *interpreter_file,
-                                 const char *path, size_t argc, char **argv, size_t envc, char **envp,
+const char *fixed_native_install(GuestMemory *memory, const KernelProgram *image,
                                  GuestAddress *sp, GuestAddress *entry) {
+    const ElfImage *program = &image->image, *interpreter = &image->interpreter;
+    KernelImageFile program_file = kernel_program_image(image);
+    KernelImageFile interpreter_file = kernel_program_interpreter_image(image);
+    engine.darwin_image = image->darwin_macho;
+    darwin_guest_process()->darwin = (DarwinAbiState){0};
     size_t page = memory->page_size;
     if (page != FN_PAGE_SIZE) return "fixed native engine requires 16 KiB host pages";
-    const unsigned char *program_bytes = program_file->bytes->data;
+    const unsigned char *program_bytes = program_file.bytes->data;
     if (program->fixed && darwin_checkpoint_memory_active()) return "checkpoint requires a PIE guest";
     uint64_t mask = page - 1;
     size_t count = program->region_count + interpreter->region_count;
@@ -272,7 +277,7 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
         img_end = memory->fixed_end;
     } else {
         uint64_t prog_bias = 0;
-        const char *err = load_interpreter_segments(memory, program, program_file, page, regions, &prog_bias);
+        const char *err = load_interpreter_segments(memory, program, &program_file, page, regions, &prog_bias);
         if (err) { free(regions); return err; }
         prog_view.entry.value += prog_bias;
         prog_view.phdr.value += prog_bias;
@@ -290,14 +295,16 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
     memory->region_count = count;
 
     uint64_t loader_bias = 0;
-    if (interpreter_file) {
-        const char *err = load_interpreter_segments(memory, interpreter, interpreter_file, page,
+    if (interpreter_file.bytes->data) {
+        const char *err = load_interpreter_segments(memory, interpreter, &interpreter_file, page,
                                                     regions + program->region_count, &loader_bias);
         if (err) return err;
     }
 
     GuestAddress vdso_addr = {0};
-    unsigned char *vdso_page = darwin_guest_map(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    unsigned char *vdso_page = engine.darwin_image ? MAP_FAILED :
+        darwin_guest_map(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    darwin_guest_process()->vdso_sigreturn = 0;
     if (vdso_page != MAP_FAILED) {
         if (guest_vdso_build(vdso_page, page, GUEST_AARCH64, 0xd4000001u) == 0) {
             uint64_t freq = 0, cnt = 0;
@@ -329,7 +336,7 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
                                                        .permissions = GUEST_ANONYMOUS};
         qsort(regions, memory->region_count, sizeof(*regions), compare_regions);
     }
-    unsigned char random[16];
+    uint64_t random[4];
     arc4random_buf(random, sizeof(random));
     // The guest is shown the CPU the translator's ID registers also show.
     GuestCpuBaseline baseline = darwin_checkpoint_memory_active() ? GUEST_CPU_ARMV8_CRYPTO_LSE :
@@ -339,10 +346,18 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
     engine.cpu_chosen = 1;
     GuestCpuAux cpu_aux;
     guest_cpu_auxv(&engine.cpu, &cpu_aux);
-    if (guest_initial_stack(&prog_view, memory->stack, stack, page, (GuestAddress){loader_bias}, vdso_addr,
-                            &cpu_aux, random, path, argc, argv, envc, envp, sp))
-        return "guest arguments exceed stack capacity";
-    *entry = interpreter_file ? (GuestAddress){interpreter->entry.value + loader_bias} : prog_view.entry;
+    const KernelExec *exec = &image->exec;
+    int stack_error = engine.darwin_image ? darwin_macho_stack(memory->stack, stack, prog_view.phdr.value, interpreter_file.bytes->data != NULL,
+                           exec->path, exec->argc, exec->argv, exec->envc, exec->envp, page, random, sp) :
+        guest_initial_stack(&prog_view, memory->stack, stack, page, (GuestAddress){loader_bias}, vdso_addr,
+                            &cpu_aux, (const unsigned char *)random,
+                            exec->path, exec->argc, exec->argv, exec->envc, exec->envp, sp);
+    if (stack_error) return "guest arguments exceed stack capacity";
+    *entry = interpreter_file.bytes->data ? (GuestAddress){interpreter->entry.value + loader_bias} : prog_view.entry;
+    if (engine.darwin_image && engine.trace)
+        dprintf(engine.diagnostic_fd, "elfrun Mach-O header=%#llx dyld_bias=%#llx entry=%#llx\n",
+                (unsigned long long)prog_view.phdr.value, (unsigned long long)loader_bias,
+                (unsigned long long)entry->value);
     darwin_guest_image(img_start, img_end - img_start, img_end);
     return NULL;
 }
@@ -658,7 +673,58 @@ void fixed_native_fork_child(int host_writes) {
     darwin_guest_after_fork_ready();
 }
 
+static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
+    AArch64ThreadState *arch = &state->arch;
+    KernelTask *task = &state->thread.task;
+    int64_t number = (int64_t)arch->saved_x[16];
+    pthread_mutex_lock(engine.lock);
+    aarch64_shadow_leave_locked(arch);
+    kernel_current = task;
+    ++engine.syscalls;
+
+    GuestSyscallResult result = kernel_darwin_syscall(task, &darwin_guest_host, &darwin_guest_primitives,
+                                                     number, arch->saved_x, &arch->tls);
+    if (engine.trace && number == -47)
+        dprintf(engine.diagnostic_fd,
+                "elfrun Mach msg2 id=%u destination=%u reply=%u receive=%u capacity=%u\n",
+                (unsigned)(arch->saved_x[4] >> 32), (unsigned)arch->saved_x[3],
+                (unsigned)(arch->saved_x[3] >> 32), (unsigned)(arch->saved_x[5] >> 32),
+                (unsigned)arch->saved_x[6]);
+    if (engine.trace && number == 521) {
+        char reason[512];
+        if (!guest_copy_string(engine.memory, arch->saved_x[4], reason, sizeof(reason)))
+            dprintf(engine.diagnostic_fd, "elfrun Darwin abort: %s\n", reason);
+    }
+    if (engine.trace)
+        dprintf(engine.diagnostic_fd,
+                "elfrun Darwin syscall %lld(%#llx,%#llx,%#llx,%#llx,%#llx,%#llx) pc=%#llx -> %lld\n",
+                (long long)number, (unsigned long long)arch->saved_x[0], (unsigned long long)arch->saved_x[1],
+                (unsigned long long)arch->saved_x[2], (unsigned long long)arch->saved_x[3],
+                (unsigned long long)arch->saved_x[4], (unsigned long long)arch->saved_x[5],
+                (unsigned long long)(next_pc - 4), (long long)result.value);
+    if (result.exited) {
+        darwin_guest_on_exit((int)result.value);
+        report_stats();
+        _exit((int)result.value);
+    }
+    const uint64_t carry = UINT64_C(1) << 29;
+    if (number < 0) {
+        arch->saved_x[0] = result.value < 0 ? KERN_NOT_SUPPORTED : (uint64_t)result.value;
+    } else if (result.value < 0) {
+        arch->saved_nzcv |= carry;
+        arch->saved_x[0] = (uint64_t)darwin_abi_errno((int)-result.value);
+    } else {
+        arch->saved_nzcv &= ~carry;
+        arch->saved_x[0] = (uint64_t)result.value;
+    }
+    uintptr_t shadow = aarch64_shadow_enter_locked(arch, next_pc);
+    pthread_mutex_unlock(engine.lock);
+    if (!shadow) fatal_guest_stop(next_pc, next_pc, SIGSEGV, "invalid Darwin syscall continuation PC");
+    return shadow;
+}
+
 uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t next_pc) {
+    if (engine.darwin_image) return darwin_syscall((DarwinThread *)arch_state, next_pc);
     DarwinThread *state = (DarwinThread *)arch_state;
     KernelTask *task = &state->thread.task;
     GuestSyscall call = {.number = arch_state->saved_x[8]};
@@ -1025,6 +1091,7 @@ static KernelTask *task_of_state(AArch64ThreadState *state) { return &((DarwinTh
 // .memory and .watch are set as the engine starts (fixed_native_run).
 static AArch64ShadowHost shadow_host = {
     .fixed_bias = &engine.fixed_bias,
+    .darwin_syscalls = &engine.darwin_image,
     .cpu = &engine.cpu,
     .isa = &engine.isa,
     .restore_on_invalidate = 0,

@@ -50,6 +50,7 @@ typedef struct {
     const GuestMemory *memory;
     const uintptr_t *fixed_bias;
     const int *redirect_low_window;
+    const int *darwin_syscalls; // optional, changes only when the worker resets translations on exec
     // The CPU the guest is shown and the instruction set it is held to (abi/isa_policy.h).
     const GuestCpuModel *cpu;
     const GuestIsaPolicy *isa;
