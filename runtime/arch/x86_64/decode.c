@@ -162,8 +162,9 @@ static int has_implicit_memory_operand(const X86Decoded *d) {
            op == 0xd7u;
 }
 
-int x86_decode(const unsigned char *buf, size_t max_len, X86Decoded *d) {
+static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, int compat) {
     memset(d, 0, sizeof(*d));
+    d->compat = (uint8_t)compat;
     size_t pos = 0;
     uint8_t last_rep = X86_PP_NONE;
     // 1. Legacy prefixes. A REX byte followed by one of them is not right before the opcode, and
@@ -180,7 +181,7 @@ int x86_decode(const unsigned char *buf, size_t max_len, X86Decoded *d) {
             if (b == 0xf3) last_rep = X86_PP_F3;
             if (b == 0xf2) last_rep = X86_PP_F2;
             ++pos;
-        } else if ((b & 0xf0u) == 0x40u && pos + 1 < max_len && x86_is_legacy_prefix(buf[pos + 1])) {
+        } else if (!compat && (b & 0xf0u) == 0x40u && pos + 1 < max_len && x86_is_legacy_prefix(buf[pos + 1])) {
             ++pos;
         } else {
             break;
@@ -188,10 +189,14 @@ int x86_decode(const unsigned char *buf, size_t max_len, X86Decoded *d) {
     }
     d->prefix_end = pos;
     if (pos >= max_len) return -1;
+    if (compat && d->has_67) return -1; // 16-bit addressing
+    // In 32-bit code C4, C5 and 62 are VEX or EVEX only when the next byte's top bits are 11 (what
+    // would be LES's, LDS's and BOUND's register operand, which they do not have).
+    int vex_form = !compat || (pos + 1 < max_len && (buf[pos + 1] & 0xc0u) == 0xc0u);
 
     uint8_t flags = F_NONE;
     // 2. VEX / XOP / EVEX / REX / Opcode
-    if (buf[pos] == 0xc5 && pos + 2 < max_len) {
+    if (buf[pos] == 0xc5 && pos + 2 < max_len && vex_form) {
         // 2-byte VEX (map = 0F): inverted R and vvvv; X and B are 0.
         uint8_t b1 = buf[pos + 1];
         d->has_vex = 2;
@@ -204,7 +209,7 @@ int x86_decode(const unsigned char *buf, size_t max_len, X86Decoded *d) {
         d->opcode_pos = pos;
         d->opcode = buf[pos++];
         flags = op2_flags[d->opcode];
-    } else if (buf[pos] == 0xc4 && pos + 3 < max_len) {
+    } else if (buf[pos] == 0xc4 && pos + 3 < max_len && vex_form) {
         // 3-byte VEX
         d->has_vex = 3;
         decode_vex_fields(d, buf[pos + 1], buf[pos + 2]);
@@ -228,7 +233,7 @@ int x86_decode(const unsigned char *buf, size_t max_len, X86Decoded *d) {
         else if (d->map == 9) flags = F_MODRM;
         else if (d->map == 10) flags = F_MODRM | F_IMM32;
         else return -1;
-    } else if (buf[pos] == 0x62 && pos + 4 < max_len) {
+    } else if (buf[pos] == 0x62 && pos + 4 < max_len && vex_form) {
         // EVEX (AVX-512): 62 is never BOUND in 64-bit mode. P0 is R X B R' 0 m m m, with the
         // register bits inverted as in VEX; P1 holds W, vvvv and pp, P2 masking and vector
         // length. A disp8 is scaled by the operand size, but it is still one byte.
@@ -248,8 +253,8 @@ int x86_decode(const unsigned char *buf, size_t max_len, X86Decoded *d) {
         else return -1;
     } else {
         // C4, C5 and 62 are always VEX or EVEX in 64-bit mode: here one that max_len cuts short.
-        if (buf[pos] == 0xc4u || buf[pos] == 0xc5u || buf[pos] == 0x62u) return -1;
-        if ((buf[pos] & 0xf0u) == 0x40u) {
+        if (vex_form && (buf[pos] == 0xc4u || buf[pos] == 0xc5u || buf[pos] == 0x62u)) return -1;
+        if (!compat && (buf[pos] & 0xf0u) == 0x40u) {
             d->has_rex = 1;
             d->rex = buf[pos++];
             d->ext = d->rex & 15u;
@@ -283,10 +288,15 @@ int x86_decode(const unsigned char *buf, size_t max_len, X86Decoded *d) {
             }
         } else {
             // AAM and AAD are #UD in 64-bit mode, and D5 is APX's REX2 prefix where it is not.
-            if (op == 0xd4u || op == 0xd5u) return -1;
+            if (!compat && (op == 0xd4u || op == 0xd5u)) return -1;
             d->map = 0;
             d->opcode = op;
             flags = op1_flags[op];
+            if (compat) {
+                if (op == 0xd4u || op == 0xd5u) flags = F_IMM8;              // AAM, AAD
+                if (op == 0xc4u || op == 0xc5u || op == 0x62u) flags = F_MODRM; // LES, LDS, BOUND
+                if (op == 0x9au || op == 0xeau) flags = F_IMM32 | F_IMM16;   // ptr16:32
+            }
         }
     }
 
@@ -312,7 +322,7 @@ int x86_decode(const unsigned char *buf, size_t max_len, X86Decoded *d) {
                 else if (mod == 2) d->disp_size = 4;
             } else if (mod == 0 && rm == 5) {
                 d->disp_size = 4;
-                d->is_rip_rel = 1;
+                d->is_rip_rel = !compat; // 32-bit code: an absolute address
             } else if (mod == 1) {
                 d->disp_size = 1;
             } else if (mod == 2) {
@@ -333,11 +343,16 @@ int x86_decode(const unsigned char *buf, size_t max_len, X86Decoded *d) {
 
     // 4. Immediate
     d->imm_pos = pos;
-    if (flags & F_IMM8) d->imm_size = 1;
+    if ((flags & (F_IMM32 | F_IMM16)) == (F_IMM32 | F_IMM16)) d->imm_size = d->has_66 ? 4 : 6; // ptr16:16, ptr16:32
+    else if (flags & F_IMM8) d->imm_size = 1;
     else if (flags & F_IMM16) d->imm_size = 2;
-    else if (flags & F_IMM32) d->imm_size = (d->has_66 && !(d->ext & 8u) && d->map == 0 && d->opcode != 0xe8 && d->opcode != 0xe9) ? 2 : 4;
+    else if (flags & F_IMM32)
+        d->imm_size = (d->has_66 && !(d->ext & 8u) &&
+                       ((d->map == 0 && ((d->opcode != 0xe8 && d->opcode != 0xe9) || compat)) ||
+                        (compat && d->map == 1 && d->opcode >= 0x80u && d->opcode <= 0x8fu)))
+                          ? 2 : 4; // a 66 branch is rel16 only in 32-bit code
     else if (flags & F_IMM64) d->imm_size = (d->ext & 8u) ? 8 : (d->has_66 ? 2 : 4);
-    else if (flags & F_MOFFS) d->imm_size = d->has_67 ? 4 : 8;
+    else if (flags & F_MOFFS) d->imm_size = d->has_67 || compat ? 4 : 8;
     else if (flags & F_ENTER) d->imm_size = 3;
     // AMD's EXTRQ (66 0F 78 /0 ib ib) and INSERTQ (F2 0F 78 /r ib ib); without either prefix,
     // 0F 78 is VMREAD, which takes none.
@@ -347,7 +362,14 @@ int x86_decode(const unsigned char *buf, size_t max_len, X86Decoded *d) {
     if (pos + d->imm_size > max_len) return -1;
     pos += d->imm_size;
     if (pos > 15) return -1;
-    if ((d->has_fs || d->has_gs) && has_implicit_memory_operand(d)) return -1;
+    // 32-bit code reads its TEB with MOV and an fs: moffs (64 A1 18 00 00 00): the lowering
+    // (compat.c) gives it a ModRM operand, which the segment rewrite handles.
+    int moffs = !d->has_vex && d->map == 0 && d->opcode >= 0xa0u && d->opcode <= 0xa3u;
+    if ((d->has_fs || d->has_gs) && has_implicit_memory_operand(d) && !(compat && moffs)) return -1;
     d->len = pos;
     return 0;
 }
+
+int x86_decode(const unsigned char *buf, size_t max_len, X86Decoded *d) { return decode(buf, max_len, d, 0); }
+
+int x86_decode_compat(const unsigned char *buf, size_t max_len, X86Decoded *d) { return decode(buf, max_len, d, 1); }

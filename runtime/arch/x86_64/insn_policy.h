@@ -87,6 +87,10 @@ typedef enum {
     X86_SYSTEM_WRPKRU,   // 0F 01 EF
     X86_SYSTEM_XRSTOR,   // XRSTOR (0F AE /5): may load PKRU
     X86_SYSTEM_SEGMENT_BRANCH, // near indirect CALL/JMP through an FS or GS memory operand
+    // 32-bit code only (arch/x86_64/compat.h):
+    X86_SYSTEM_FAR_CALL_PTR,   // CALL ptr16:32 (9A)
+    X86_SYSTEM_FAR_JMP_PTR,    // JMP ptr16:32 (EA)
+    X86_SYSTEM_COMPAT,         // what 64-bit mode lacks (X86_COMPAT_EMULATED), and ENTER with nesting
 } X86SystemOp;
 
 // The system instruction the translator decoded, or X86_SYSTEM_NONE.

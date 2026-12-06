@@ -42,6 +42,15 @@ static inline size_t x86_table_index(uint64_t rip) {
     return (size_t)((low + (__builtin_bswap32(low) & 0xffffu)) & 0xffffu);
 }
 static inline uint64_t x86_table_key(uint64_t rip) { return 0 - rip; }
+
+// The identity of a block of 32-bit code (compatibility mode, CS 0x23): its address with this bit,
+// which no 64-bit RIP has (it is not canonical). Blocks, lookups and branches between blocks use the
+// identity, so that 32-bit and 64-bit code at one address are different blocks; the guest's EIP is
+// the address alone (arch/x86_64/compat.h).
+#define X86_COMPAT_KEY_BIT (UINT64_C(1) << 63)
+static inline int x86_rip_compat(uint64_t id) { return (id & X86_COMPAT_KEY_BIT) != 0; }
+static inline uint64_t x86_rip_address(uint64_t id) { return id & ~X86_COMPAT_KEY_BIT; }
+static inline uint64_t x86_compat_id(uint64_t eip) { return (uint32_t)eip | X86_COMPAT_KEY_BIT; }
 // The entry of way `way` of the RIP's index: entries are by index, then by way (shadow_abi.h).
 static inline size_t x86_table_slot(uint64_t rip, unsigned way) { return x86_table_index(rip) * X86_TABLE_WAYS + way; }
 
@@ -117,6 +126,10 @@ typedef struct X86ThreadState {
     // zone (core/syscall_fast.h); NULL: every call goes to the host (x86_shadow_host_syscall).
     // The host's to set; a new or cloned state has none.
     struct KernelTask *task;
+    // While the thread runs 32-bit code (CS 0x23): the guest's r8 to r15, which 32-bit code cannot
+    // name and its translation uses (compat.h). The engine sets them aside when the thread enters
+    // 32-bit code and gives them back when it leaves (engine/shadow/x86_64_system.c).
+    uint64_t compat_high[8];
 } X86ThreadState;
 
 _Static_assert(offsetof(X86ThreadState, fs_base) == X86_FS_BASE, "X86_FS_BASE");
@@ -134,6 +147,7 @@ _Static_assert(offsetof(X86ThreadState, stage) == X86_STAGE, "X86_STAGE");
 _Static_assert(offsetof(X86ThreadState, vector_live) == X86_VECTOR_LIVE, "X86_VECTOR_LIVE");
 _Static_assert(offsetof(X86ThreadState, use_xsaveopt) == X86_USE_XSAVEOPT, "X86_USE_XSAVEOPT");
 _Static_assert(offsetof(X86ThreadState, gs_base) == X86_GS_BASE, "X86_GS_BASE");
+_Static_assert(offsetof(X86ThreadState, segment_selectors) + 2 == X86_CODE_SEGMENT, "X86_CODE_SEGMENT");
 
 // Where in its buffer a thread's XSAVE area is: XSAVE needs 64-byte alignment, which the thread
 // state itself need not have.
@@ -144,7 +158,9 @@ static inline unsigned char *x86_xsave_area(X86ThreadState *state) {
 typedef struct {
     const unsigned char *bytes; // Guest bytes starting at guest_rip
     size_t max_bytes;           // Valid executable bytes available starting at guest_rip
-    uint64_t guest_rip;         // Logical guest entry RIP
+    // The block's identity: its guest RIP, or with X86_COMPAT_KEY_BIT the EIP of 32-bit code, which
+    // is then translated as such (compat.h). Exits and return addresses are identities too.
+    uint64_t guest_rip;
     uintptr_t shadow_base;      // Target host address where emitted block will be placed
     // Where the block's exits jump: x86_64_shadow_dispatch_indirect, _direct_trampoline,
     // _syscall_trampoline and _trap_trampoline, or stubs that jump to them.
