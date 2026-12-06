@@ -74,9 +74,9 @@ windowserver)
     xcrun clang -arch arm64 -O2 "$fixtures/darwin_windowserver_child.c" -o "$out/root/windowserver-child"
     exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/windowserver-child"
     ;;
-mach|notify)
-    xcrun clang -arch arm64 -O2 "$fixtures/darwin_${mode}_child.c" -o "$out/root/$mode-child"
-    exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/$mode-child"
+notify)
+    xcrun clang -arch arm64 -O2 "$fixtures/darwin_notify_child.c" -o "$out/root/notify-child"
+    exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/notify-child"
     ;;
 screens)
     xcrun clang -arch arm64 -O2 "$fixtures/darwin_screens_child.c" -framework CoreGraphics \
@@ -91,8 +91,10 @@ appkit|appkit-auto)
         -o "$out/root/appkit-child"
     exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/appkit-child"
     ;;
-overlay|launchd)
-    if [ "$mode" = overlay ]; then
+mach|overlay|launchd)
+    if [ "$mode" = mach ]; then
+        xcrun clang -arch arm64 -O2 "$fixtures/darwin_mach_child.c" -o "$out/root/mach-child"
+    elif [ "$mode" = overlay ]; then
         xcrun clang -arch arm64 -O2 "$fixtures/darwin_workqueue_child.c" -o "$out/root/workqueue-child"
     else
         # PID 1 tries the system cache path before the OS Cryptex has been set up in the guest.
@@ -136,6 +138,8 @@ overlay|launchd)
     done
     if [ "$mode" = launchd ]; then
         "$elfrun" run --instance "$control" /parent
+    elif [ "$mode" = mach ]; then
+        "$elfrun" run --instance "$control" /parent /mach-child
     else
         "$elfrun" run --instance "$control" /bin/sh -c 'printf "Apple shell entered\n" > /vmia-boot-ok'
         [ "$(cat "$out/root/vmia-boot-ok")" = "Apple shell entered" ]

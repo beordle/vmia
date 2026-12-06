@@ -191,6 +191,8 @@ int64_t kernel_channel_call(KernelChannels *channels, uint32_t channel, uint64_t
 // A message without a reply. 0, -ENOTCONN, -EMSGSIZE.
 int kernel_channel_send(KernelChannels *channels, uint32_t channel, uint64_t id, uint32_t priority,
                         const KernelChannelPart *parts, size_t count);
+// The same one-way send without waiting for a slot. Returns -EAGAIN if all slots are in use.
+int kernel_channel_try_send(KernelChannels *channels, uint32_t channel, const KernelChannelPart *parts, size_t count);
 // A message whose receiver replies, with nobody waiting for the reply: it frees the slot (FUSE's
 // RELEASE, which Linux sends in the background). 0, -ENOTCONN, -EMSGSIZE. Never sleeps on the
 // receiver, only for a free slot.
