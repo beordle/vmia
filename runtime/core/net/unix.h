@@ -92,6 +92,7 @@ typedef struct {
     // is in flight: every instance-backed object's, and a host file's (HANDLE) whose description is
     // the instance's (KernelFileOps.description); {0, 0} for none.
     KernelObjectId description;
+    uint64_t identity; // STATUS: what the file is, where its description does not say (KernelFileOps.share)
 } KernelUnixRight;
 
 // ---- The shared records -----------------------------------------------------------------------

@@ -618,7 +618,7 @@ static int collect_description(const GuestSockets *sockets, const GuestFdResourc
     if (status < 0) return status;
     if (status) {
         *right = (KernelUnixRight){.kind = KERNEL_UNIX_RIGHT_STATUS, .maker = (uint8_t)shared.maker,
-                                   .mount = shared.mount, .description = shared.id};
+                                   .mount = shared.mount, .description = shared.id, .identity = shared.identity};
         return 0;
     }
     if (kernel_event_file_id(resource, &id)) kind = KERNEL_UNIX_RIGHT_EVENT;
@@ -714,7 +714,7 @@ static int adopt_description(const GuestSockets *sockets, Instance *instance, co
     case KERNEL_UNIX_RIGHT_EVENT: return kernel_event_file_adopt(instance, sockets->files->epolls, id, out);
     case KERNEL_UNIX_RIGHT_FIFO: return kernel_shared_fifo_adopt(instance, id, out);
     case KERNEL_UNIX_RIGHT_STATUS: {
-        KernelSharedFile file = {.maker = right->maker, .mount = right->mount, .id = id};
+        KernelSharedFile file = {.maker = right->maker, .mount = right->mount, .id = id, .identity = right->identity};
         KernelTask *task = kernel_current;
         return sockets->kernel_files ? kernel_shared_file_adopt(sockets->kernel_files, task ? task->process : NULL,
                                                                 &file, out)

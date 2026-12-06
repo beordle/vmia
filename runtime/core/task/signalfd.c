@@ -120,8 +120,9 @@ static int signalfd_set_flags(void *object, unsigned open_flags) {
     return 0;
 }
 
-static int signalfd_share(void *object, int create, KernelObjectId *id) {
+static int signalfd_share(void *object, int create, KernelObjectId *id, uint64_t *identity) {
     KernelSignalfd *signalfd = object;
+    *identity = 0; // the description's: the mask
     return kernel_shared_status_share(&signalfd->status, signalfd->process->instance, create, id);
 }
 

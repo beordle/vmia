@@ -13,6 +13,7 @@
 //   scope --event-rights check eventfd, FIFO and timerfd transfer through AF_UNIX
 //   scope --epoll-rights check epoll transfer through AF_UNIX
 //   scope --status-rights check /dev device and signalfd transfer through AF_UNIX
+//   scope --generated-rights check /proc and /sys files and directories through AF_UNIX, fork and execve
 //   scope --memfd        checks anonymous files and seals
 //   scope waiter P   (internal) the unrelated process of the futex-exec check: map the POSIX shared
 //                    memory object P and wait on its futex word
@@ -1005,6 +1006,180 @@ static void check_status_rights(void) {
     sigprocmask(SIG_SETMASK, &old, NULL);
     close(pair[0]);
     close(pair[1]);
+}
+
+// Generated files (/proc, /sys): one open file description, whose offset every holder moves, and
+// whose text is about the process that opened it, whoever reads it.
+static int read_six_received(void *argument) {
+    int fd = receive_fd(*(int *)argument);
+    char bytes[6];
+    return fd >= 0 && read(fd, bytes, 6) == 6;
+}
+
+static int read_one_received(void *argument) {
+    int fd = receive_fd(*(int *)argument);
+    char byte;
+    return fd >= 0 && read(fd, &byte, 1) == 1;
+}
+
+static int read_six(void *argument) {
+    char bytes[6];
+    return read(*(int *)argument, bytes, 6) == 6;
+}
+
+// The child opens its own /proc/self/status, sends it and waits until the parent has read it.
+static int send_own_status(void *argument) {
+    int *pair = argument;
+    int fd = open("/proc/self/status", O_RDONLY);
+    char go;
+    return fd >= 0 && send_fd(pair[1], fd) == 0 && read(pair[1], &go, 1) == 1;
+}
+
+static int status_pid(int fd) {
+    char text[4096];
+    ssize_t length = pread(fd, text, sizeof(text) - 1, 0);
+    if (length <= 0) return -1;
+    text[length] = 0;
+    const char *line = strstr(text, "\nPid:");
+    return line ? atoi(line + 6) : -1;
+}
+
+static void check_generated_rights(void) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair)) {
+        report("generated-scm-offset", 0, "no rights channel");
+        return;
+    }
+    int fd = open("/proc/self/status", O_RDONLY);
+    char bytes[6];
+    pid_t pid = start(read_six_received, &pair[1]);
+    int ok = fd >= 0 && read(fd, bytes, 6) == 6 && send_fd(pair[0], fd) == 0 && reap(pid) == 0 &&
+             lseek(fd, 0, SEEK_CUR) == 12;
+    report("generated-scm-offset", ok, "the receiver's read did not move the sender's offset");
+    if (fd >= 0) close(fd);
+
+    pid = start(send_own_status, pair);
+    fd = pid > 0 ? receive_fd(pair[0]) : -1;
+    int shown = fd >= 0 ? status_pid(fd) : -1;
+    ok = fd >= 0 && shown == pid && shown != getpid();
+    if (pid > 0) write(pair[0], "g", 1);
+    ok = reap(pid) == 0 && ok;
+    char detail[96];
+    snprintf(detail, sizeof(detail), "the received /proc/self/status shows pid %d, not its opener %d", shown, (int)pid);
+    report("generated-scm-opener", ok, detail);
+    if (fd >= 0) close(fd);
+
+    fd = open("/sys/devices/system/cpu/online", O_RDONLY);
+    pid = start(read_one_received, &pair[1]);
+    int sent = fd >= 0 ? send_fd(pair[0], fd) : -1;
+    ok = sent == 0 && reap(pid) == 0;
+    if (sent) reap(pid);
+    report("generated-scm-sysfs", ok, "a /sys file did not travel");
+    if (fd >= 0) close(fd);
+    close(pair[0]);
+    close(pair[1]);
+
+    fd = open("/proc/self/status", O_RDONLY);
+    ok = fd >= 0 && run(read_six, &fd) && lseek(fd, 0, SEEK_CUR) == 6 && fcntl(fd, F_SETFL, O_NONBLOCK) == 0 &&
+         run(read_six, &fd) && lseek(fd, 0, SEEK_CUR) == 12;
+    report("generated-fork-offset", ok, "the fork child's read did not move the parent's offset");
+    if (fd >= 0) close(fd);
+
+    fd = open("/proc/self/status", O_RDONLY);
+    char number[16];
+    snprintf(number, sizeof(number), "%d", fd);
+    pid = fd >= 0 ? vfork() : -1;
+    if (pid == 0) {
+        execl("/proc/self/exe", "scope", "ofd-reader", number, (char *)NULL);
+        _exit(127);
+    }
+    ok = pid > 0 && reap(pid) == 0 && lseek(fd, 0, SEEK_CUR) == 3;
+    report("generated-vfork-exec-offset", ok, "the exec'd vfork child's read did not move the parent's offset");
+    if (fd >= 0) close(fd);
+}
+
+// Generated directories: their position is the description's too, and a received one is a
+// directory to open names in.
+static int list_some(int fd) {
+    char buffer[128];
+    return syscall(SYS_getdents64, fd, buffer, sizeof(buffer)) > 0;
+}
+
+static int list_some_received(void *argument) {
+    int fd = receive_fd(*(int *)argument);
+    return fd >= 0 && list_some(fd);
+}
+
+static int list_some_inherited(void *argument) { return list_some(*(int *)argument); }
+
+static int open_in_received(void *argument) {
+    int fd = receive_fd(*(int *)argument);
+    int file = fd >= 0 ? openat(fd, "online", O_RDONLY) : -1;
+    char byte;
+    return file >= 0 && read(file, &byte, 1) == 1;
+}
+
+static void check_generated_directories(void) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair)) {
+        report("generated-dir-scm-position", 0, "no rights channel");
+        return;
+    }
+    int fd = open("/proc", O_RDONLY | O_DIRECTORY);
+    off_t before = fd >= 0 && list_some(fd) ? lseek(fd, 0, SEEK_CUR) : -1;
+    pid_t pid = start(list_some_received, &pair[1]);
+    int ok = before > 0 && send_fd(pair[0], fd) == 0 && reap(pid) == 0 && lseek(fd, 0, SEEK_CUR) > before;
+    report("generated-dir-scm-position", ok, "the receiver's getdents did not move the sender's position");
+    if (fd >= 0) close(fd);
+
+    fd = open("/sys/devices/system/cpu", O_RDONLY | O_DIRECTORY);
+    pid = start(open_in_received, &pair[1]);
+    int sent = fd >= 0 ? send_fd(pair[0], fd) : -1;
+    ok = sent == 0 && reap(pid) == 0;
+    if (sent) reap(pid);
+    report("generated-dir-scm-openat", ok, "a received /sys directory does not open its names");
+    if (fd >= 0) close(fd);
+    close(pair[0]);
+    close(pair[1]);
+
+    fd = open("/proc", O_RDONLY | O_DIRECTORY);
+    before = fd >= 0 && list_some(fd) ? lseek(fd, 0, SEEK_CUR) : -1;
+    ok = before > 0 && run(list_some_inherited, &fd) && lseek(fd, 0, SEEK_CUR) > before;
+    report("generated-dir-fork-position", ok, "the fork child's getdents did not move the parent's position");
+    if (fd >= 0) close(fd);
+}
+
+static int read_fdinfo_rest(void *argument) {
+    int fd = receive_fd(*(int *)argument);
+    char byte;
+    return fd >= 0 && read(fd, &byte, 1) == 1 && byte == '0';
+}
+
+// procfs's fdinfo: what the sender's descriptor was, read on where the sender stopped.
+static void check_generated_fdinfo(void) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair)) {
+        report("generated-fdinfo-scm", 0, "no rights channel");
+        return;
+    }
+    int target = open("/dev/null", O_RDONLY);
+    char path[64], bytes[5];
+    snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", target);
+    int fd = open(path, O_RDONLY);
+    pid_t pid = start(read_fdinfo_rest, &pair[1]);
+    int ok = fd >= 0 && read(fd, bytes, 5) == 5 && !memcmp(bytes, "pos:\t", 5) && send_fd(pair[0], fd) == 0 &&
+             reap(pid) == 0 && lseek(fd, 0, SEEK_CUR) == 6;
+    report("generated-fdinfo-scm", ok, "the receiver did not read on in the sender's fdinfo");
+    if (fd >= 0) close(fd);
+    if (target >= 0) close(target);
+    close(pair[0]);
+    close(pair[1]);
+}
+
+static void check_generated(void) {
+    check_generated_rights();
+    check_generated_directories();
+    check_generated_fdinfo();
 }
 
 static void check_queued_events(void) {
@@ -2318,6 +2493,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--tmpfs-rights")) focused = check_tmpfs_rights;
     if (argc == 2 && !strcmp(argv[1], "--fifo-rights")) focused = check_fifo_rights;
     if (argc == 2 && !strcmp(argv[1], "--status-rights")) focused = check_status_rights;
+    if (argc == 2 && !strcmp(argv[1], "--generated-rights")) focused = check_generated;
     if (focused) {
         focused();
         rmdir(host_dir);
@@ -2332,6 +2508,7 @@ int main(int argc, char **argv) {
     check_events();
     check_queued_events();
     check_status_rights();
+    check_generated();
     check_epoll_rights();
     check_inotify();
     check_sockets();
