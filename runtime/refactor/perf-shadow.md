@@ -883,7 +883,7 @@ x86 专有的只有块记录、单元格与查找表的格式和发射器。
 - 构建：Windows ARM64（`build_windows.sh --arch aarch64`）、Windows x64、Linux x86-64 worker 通过；x86 翻译器测试 9 项通过。macOS 构建在本容器里本来就失败（`host/darwin/checkpoint_memory.c` 的 `mach_vm_*`、`host/posix/host_file.c` 的 `sys/syscall.h`），本次改动的 `fixed_native.c`、`aarch64.c`、`translation.c`、`code_space.c` 对 aarch64-macos 编译通过。
 - 只在 qemu 上验证正确性，未在真机上测性能。
 
-### x86 切换到公共组件的清单（`engine/shadow/x86_64.c`，本步未改）
+### x86 切换到公共组件的清单（`engine/shadow/x86_64.c`，已在下一节完成）
 
 1. `Translation`、`translating`、`translated`、`translation_waiters`、`translations_finished` 与相应统计换成 `ShadowTranslations`；`ShadowLockOps` 包装 `engine.lock` 上的 `kernel_mutex` 与 `engine.translated` 上的 `kernel_cond`。
 2. `translate_locked` 的等待循环改为 `while (shadow_translation_wait_for(&t, rip)) { b = find_block(...); if (b) return b; }`；登记用 `begin(rip, rip, rip + avail)`，结束用 `end(..., shadow_code_space_good(...))`。
@@ -895,3 +895,23 @@ x86 专有的只有块记录、单元格与查找表的格式和发射器。
 8. 仍归 x86 自己：`nearest_bank`、`bank_for`、`bank_filled`，块记录、单元格、查找表格式和发射器。
 
 无锁查找协议和回收纪元目前仍各自留在两个引擎里（两者的纪元与 pin 方式不同），等分代回收的工作落地后再一起抽出。
+
+## 第 15 步：x86 切换到公共组件
+
+按上面的清单，x86 引擎改用 `engine/shadow/translation.{h,c}` 和 `code_space.{h,c}`，`x86_64.c` 里对应的私有实现删掉了（净减约 110 行）。现在两个引擎的"正在翻译"和代码空间只有一份代码。
+
+- `Translation`、`translating`、`translation_waiters`、`translations_finished`、`wait_for_translation_locked` 换成 `engine.translations`（`ShadowTranslations`，key 是块的 guest RIP，区间是 `[rip, rip + avail)`）。`ShadowLockOps` 只包装引擎的 `kernel_mutex` 和 `engine.translated` 条件变量；`mm` 读锁在等待和翻译期间都一直持有，这一点与原来相同。`thread_alone` 调用 `shadow_translations_forked`，并重新初始化条件变量。统计里的 `translation_waits`、`translation_retries` 改从组件读取。
+- `X86CodeSpace` 改成 `ShadowCodeSpace` 的 typedef（`arch/x86_64/shadow_emit.h` 包含 `arch/code_space.h`）。`bank_used`、`bank_cells`、`bank_serial`、`serial`、`spare` 换成 `engine.spaces`，配置为 `{commit = bank_commit, 64 KiB, 8 KiB, X86_BANK_CELL_GAP, bank_code_limit, align 16}`。bank 只增加、只在 `reset_all_locked` 时一起清空，所以组件里的下标就是 `engine.banks` 的下标（`adopt_bank` 会核对）。`engine.banks` 和 `engine.bank_count` 仍归 x86 自己，因为信号处理和 `in_bank` 不拿锁读它们，而组件的数组会 realloc。
+- `reserve_locked`：先从最近的 bank 取（它的备用空间，或从未分配处切），取不到再用 `bank_for` 选 bank 或开新 bank。`oldest_bank` 改为读 `engine.spaces.banks[i].serial`。`drop_retired` → `shadow_code_bank_retire`，`reuse_retired` → `shadow_code_bank_empty`，`reset_all` → `shadow_code_spaces_reset`。`block_request` 的 cell_top、`empty_retired_cells` 和 `decode_store` 改读 `banks[i].cells` 和 `.used`。
+
+**无锁查找协议和回收纪元没有合并**，原因：
+
+- 两边的回收模型不同。x86 是同步回收：bank 满了以后退役最旧的一个，退役线程放锁等两轮纪元（踢醒还在跑旧代码的线程），然后原地重用这个 bank；第二轮等待是因为无锁查找和单元格可能把退役块重新放回查找表和单元格。aarch64 是惰性回收：退役按稀疏度和存活字节数触发，bank 被摘下后等最老的纪元过去才释放（不重用），信号处理不拿锁遍历 bank 链表，因此还要计读者数；它不等待，只是定期请求线程重入。
+- 线程的声明也不同。x86 用 `running` 加 `epoch`：线程回到引擎时 `running` 清零，不算持有任何纪元。aarch64 用 `shadow_epoch` 加 pin：线程常驻 active 链表，还有返回栈代数（`seen_gen`、`ret_gen`）。两边的 fence 配对点也不同：x86 是 `continue_unlocked` 对 `wait_for_threads_locked`，aarch64 是 `lookup_unlocked` 对 `collect_banks`。
+- 真正共有的只是"线程声明纪元，fence，然后读表"和"求最老纪元"这几行。现在把它们抽出来，要么让组件迁就两种模型（多出回调和标志），要么先统一回收模型。后者就是清单末尾说的分代回收，应当在那时一起抽出。所以这次两边都保持原样，aarch64 也没有改。
+
+**验证**（单次，同一台机器）：构建；`check_build.sh --only X,L`；Go 抢占和压测；小 bank 下的 `mt.*` 3 次；`Mt.java` 20 次；`jsc_mt.js` 冒烟；`tests/arch/run.sh aarch64`（qemu）。
+
+- 构建通过；check X 通过；check L 只剩容器环境导致的已知失败（mqueue、sysv、pidfd、inotify-other-process 等；`signal-sigchld` 已由 main 上的修复解决）；Go 两项通过；`mt.*` 3/3 通过；`Mt.java` 0/20 失败；Windows x64、ARM64 都能链接（check C、D）；`tests/arch/run.sh aarch64` 24 项全部通过。
+- `jsc_mt.js` 冒烟：预热 229 ms、稳态 116 ms，`blocks` 90368，`lookups` 99151，`translation_waits` 7184，`translation_retries` 14，回收 0。这些计数与切换前处于同一范围。
+

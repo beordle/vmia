@@ -456,8 +456,11 @@ static int unix_socket_error(void *obj, int error) {
     return result ? result : (int)pending;
 }
 
+// The endpoint's state is the instance's, under its area's lock (core/net/unix.c), and the
+// process's own under locals_lock or atomic: threads of a process use one socket at once.
 static const KernelFileOps unix_file_ops = {
     .scope = KSCOPE_INSTANCE,
+    .concurrent = 1,
     .after_fork = unix_after_fork,
     .fork_prepare = unix_fork_prepare,
     .transfer_limit = 512 * 1024, // a datagram written whole: larger than any SO_SNDBUF allows
@@ -684,12 +687,13 @@ static void release_rights(const KernelUnixRight *rights, unsigned count) {
 
 // The receipt keeps the record live while a fresh process hold is installed. A local
 // alias shares the existing wrapper, which already owns the process's single hold.
-static int install_event_or_fifo(Instance *instance, GuestFdTable *files, const KernelUnixRight *right,
-                                 unsigned flags) {
+// Under the process's adopt lock (core/fd/fd_table.h).
+static int install_event_or_fifo_adopting(Instance *instance, GuestFdTable *files, const KernelUnixRight *right,
+                                          unsigned flags) {
     KernelObjectId id = right->description;
-    GuestFileDescription *wrapper = instance->description_files[id.index];
+    GuestFileDescription *wrapper = guest_description_find(instance->description_files, id.index);
     if (wrapper) {
-        int fd = guest_fd_add_file(files, guest_file_retain(wrapper), flags);
+        int fd = guest_fd_add_file(files, wrapper, flags);
         if (fd >= 0) kernel_object_right_installed(instance->objects, id);
         return fd;
     }
@@ -705,6 +709,14 @@ static int install_event_or_fifo(Instance *instance, GuestFdTable *files, const 
     }
     int fd = guest_fd_add(files, resource, flags);
     if (fd >= 0) kernel_object_right_installed(objects, id);
+    return fd;
+}
+
+static int install_event_or_fifo(Instance *instance, GuestFdTable *files, const KernelUnixRight *right,
+                                 unsigned flags) {
+    guest_description_adopt_lock(instance->description_files);
+    int fd = install_event_or_fifo_adopting(instance, files, right, flags);
+    guest_description_adopt_unlock(instance->description_files);
     return fd;
 }
 
@@ -894,6 +906,15 @@ static int64_t write_control(UnixFile *file, const GuestSockets *sockets, uint64
     unsigned given = transfer->info.right_count, installed = 0;
     int peek = (transfer->flags & LINUX_MSG_PEEK) != 0, cloexec = (transfer->flags & LINUX_MSG_CMSG_CLOEXEC) != 0;
     int32_t fds[KERNEL_UNIX_SCM_MAX];
+    // Where the descriptors' numbers go is checked before any is installed, as Linux's
+    // scm_detach_fds writes each number before it installs the file: a descriptor installed and
+    // then closed again would be one another thread of the process may already use (a receive
+    // runs beside the process's other descriptor calls, KSYS_LOCK_FILE).
+    uint64_t rights_size = CMSG_HEADER + 4 * (uint64_t)given;
+    if (!error && given && (length < used + rights_size ||
+                            guest_memory_prefix(sockets->memory, (GuestAddress){control + used}, (size_t)rights_size,
+                                                GUEST_WRITE) != rights_size))
+        error = -LINUX_EFAULT;
     for (unsigned index = 0; index < given; ++index) {
         if (error) kernel_unix_right_drop(file->view, &transfer->received[index], peek);
         int fd = error ? error : install_right(file, sockets, &transfer->received[index], peek, cloexec);
@@ -915,7 +936,12 @@ static int64_t write_control(UnixFile *file, const GuestSockets *sockets, uint64
         memcpy(buffer + 12, &type, 4);
         memcpy(buffer + CMSG_HEADER, fds, 4 * (size_t)installed);
         if (guest_copy_out(sockets->memory, control + used, buffer, (size_t)size)) {
-            for (unsigned index = 0; index < installed; ++index) guest_fd_close(sockets->files, fds[index]);
+            // Another thread unmapped the buffer while an install slept: the descriptors go again,
+            // but under the read side only those of KernelFileOps.concurrent files may (core/fd/
+            // fd_table.h, "Locking"); any other stays installed.
+            for (unsigned index = 0; index < installed; ++index)
+                if (kernel_lock_files_shared(kernel_current)) guest_fd_close_concurrent(sockets->files, fds[index]);
+                else guest_fd_close(sockets->files, fds[index]);
             *flags |= LINUX_MSG_CTRUNC;
         } else {
             used += cmsg_space_used((size_t)size, length - used);

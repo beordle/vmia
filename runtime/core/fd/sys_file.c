@@ -151,25 +151,10 @@ static int stat_resolved(const KernelPath *path, int nofollow, KernelStat *out) 
 
 // stat of a path argument, with AT_EMPTY_PATH and a trailing slash. `mount` is where the path
 // led, NULL for an open file.
-// Whether a call that holds the tables only for reading (KSYS_LOCK_PATH) must run again holding
-// them alone to use the open file `resource` (KernelFileOps.concurrent): it then returns
-// KERNEL_RESTART_EXCLUSIVE before it has done anything.
-static int exclusive_needed(const GuestFdResource *resource) {
-    return kernel_lock_files_shared(kernel_current) && !(resource->ops && resource->ops->concurrent);
-}
-
-// Open file `fd` for a call that uses it, with a reference it gives back with guest_file_release
-// (a close beside a KSYS_LOCK_PATH call may let it go, core/fd/fd_table.h): 0, -LINUX_EBADF, or
-// KERNEL_RESTART_EXCLUSIVE (exclusive_needed).
+// Open file `fd` for a call that uses it (guest_fd_use): a reference it gives back with
+// guest_file_release, -LINUX_EBADF, or KERNEL_RESTART_EXCLUSIVE.
 static int use_file(KernelFiles *files, int fd, GuestFileDescription **out) {
-    GuestFileDescription *file = guest_fd_acquire(files->table, fd);
-    if (!file) return -LINUX_EBADF;
-    if (exclusive_needed(guest_file_resource(file))) {
-        guest_file_release(file);
-        return KERNEL_RESTART_EXCLUSIVE;
-    }
-    *out = file;
-    return 0;
+    return guest_fd_use(files->table, fd, out);
 }
 
 static int stat_file(KernelFiles *files, int fd, KernelStat *out) {
@@ -1080,9 +1065,22 @@ static int64_t sys_getdents(KernelFiles *files, const GuestMemory *memory, const
 }
 
 static int64_t sys_lseek(KernelFiles *files, const uint64_t args[6]) {
-    if (args[2] > 4) return -LINUX_EINVAL; // SEEK_SET .. SEEK_HOLE
-    WITH_SLOT(files, args[0], lseek, -LINUX_ESPIPE)
-    return resource->ops->lseek(object, (int64_t)args[1], (int)args[2]);
+    GuestFileDescription *file;
+    int64_t result = use_file(files, (int)args[0], &file);
+    if (result) return result;
+    const GuestFdResource *resource = guest_file_resource(file);
+    const KernelFileOps *ops = resource->ops;
+    if (args[2] > 4) result = -LINUX_EINVAL; // SEEK_SET .. SEEK_HOLE
+    else if (!ops || !ops->lseek) result = -LINUX_ESPIPE;
+    else if (guest_file_atomic_position(file) & KERNEL_POSITION_ATOMIC) {
+        guest_file_position_lock(file);
+        result = ops->lseek(resource->metadata, (int64_t)args[1], (int)args[2]);
+        guest_file_position_unlock(file);
+    } else {
+        result = ops->lseek(resource->metadata, (int64_t)args[1], (int)args[2]);
+    }
+    guest_file_release(file);
+    return result;
 }
 
 int kernel_file_positioned_error(const GuestFdResource *resource, int writing) {
@@ -1098,8 +1096,20 @@ int kernel_file_positioned_error(const GuestFdResource *resource, int writing) {
     return (writing ? access == KOPEN_RDONLY : access == KOPEN_WRONLY) ? -LINUX_EBADF : 0;
 }
 
-int64_t kernel_files_transfer_at(const GuestMemory *memory, GuestFdResource resource, const GuestIOVec *vectors,
+static int64_t transfer_at(const GuestMemory *memory, GuestFdResource resource, const GuestIOVec *vectors,
+                           size_t count, int writing, int64_t offset);
+
+int64_t kernel_files_transfer_at(GuestFileDescription *file, const GuestMemory *memory, const GuestIOVec *vectors,
                                  size_t count, int writing, int64_t offset) {
+    int atomic = guest_file_atomic_position(file) & KERNEL_POSITION_PREAD;
+    if (atomic) guest_file_position_lock(file);
+    int64_t result = transfer_at(memory, *guest_file_resource(file), vectors, count, writing, offset);
+    if (atomic) guest_file_position_unlock(file);
+    return result;
+}
+
+static int64_t transfer_at(const GuestMemory *memory, GuestFdResource resource, const GuestIOVec *vectors,
+                           size_t count, int writing, int64_t offset) {
     size_t total = 0;
     for (size_t index = 0; index < count; ++index) total += (size_t)vectors[index].length;
     if (!total) return 0;
@@ -1131,10 +1141,11 @@ int64_t kernel_files_transfer_at(const GuestMemory *memory, GuestFdResource reso
 static int64_t sys_pread_pwrite(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6], int writing) {
     int64_t offset = (int64_t)args[3];
     if (offset < 0) return -LINUX_EINVAL;
-    GuestFileDescription *file = guest_fd_acquire(files->table, (int)(uint32_t)args[0]);
-    if (!file) return -LINUX_EBADF;
+    GuestFileDescription *file;
+    int64_t result = use_file(files, (int)(uint32_t)args[0], &file);
+    if (result) return result;
     const GuestFdResource *resource = guest_file_resource(file);
-    int64_t result = kernel_file_positioned_error(resource, writing);
+    result = kernel_file_positioned_error(resource, writing);
     if (!result) {
         size_t max_count = (size_t)INT32_MAX & ~(memory->page_size - 1);
         size_t requested = args[2] > max_count ? max_count : (size_t)args[2];
@@ -1143,7 +1154,7 @@ static int64_t sys_pread_pwrite(KernelFiles *files, const GuestMemory *memory, c
             ? guest_memory_prefix(memory, address, requested, writing ? GUEST_READ : GUEST_WRITE) : 0;
         GuestIOVec vector = {address, valid};
         result = requested && !valid ? -LINUX_EFAULT
-                                     : kernel_files_transfer_at(memory, *resource, &vector, 1, writing, offset);
+                                     : kernel_files_transfer_at(file, memory, &vector, 1, writing, offset);
     }
     guest_file_release(file);
     return result;
@@ -1702,11 +1713,24 @@ static int64_t stream_transfer(const void *context, GuestFdResource resource, vo
     return written;
 }
 
-int64_t kernel_files_transfer(KernelFiles *files, const GuestMemory *memory, GuestFdResource resource,
+static int64_t transfer_at_position(KernelFiles *files, GuestFdResource resource, const GuestMemory *memory,
+                                    const GuestIOVec *vectors, size_t count, int writing, int scalar);
+
+int64_t kernel_files_transfer(KernelFiles *files, GuestFileDescription *file, const GuestMemory *memory,
                               const GuestIOVec *vectors, size_t count, int writing, int scalar) {
+    GuestFdResource resource = *guest_file_resource(file);
     // A background group's read or write on its terminal (core/task/sys_process.h, "Terminals").
     int error = kernel_terminal_access(kernel_current, &resource, writing ? KERNEL_TERMINAL_WRITE : KERNEL_TERMINAL_READ);
     if (error) return error;
+    int atomic = guest_file_atomic_position(file) & KERNEL_POSITION_ATOMIC;
+    if (atomic) guest_file_position_lock(file);
+    int64_t result = transfer_at_position(files, resource, memory, vectors, count, writing, scalar);
+    if (atomic) guest_file_position_unlock(file);
+    return result;
+}
+
+static int64_t transfer_at_position(KernelFiles *files, GuestFdResource resource, const GuestMemory *memory,
+                                    const GuestIOVec *vectors, size_t count, int writing, int scalar) {
     if (scalar && !vectors[0].length && resource.ops &&
         (writing ? resource.ops->check_empty_write : resource.ops->check_empty_read)) {
         unsigned char unused;
