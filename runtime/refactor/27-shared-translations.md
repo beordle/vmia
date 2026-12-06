@@ -75,8 +75,14 @@
 
 ## 8. 步骤
 
-1. Linux：共享银行（zygote 之前建好）、实例共享的分配器和索引、资格和污染、共享代码里的写规则、退出共享。
-2. Windows，用 wine 验证。
+1. Linux：共享银行（zygote 之前建好）、实例共享的分配器和索引、资格和污染、共享代码里的写规则、退出共享。已完成，见第 10 节。
+2. Windows，用 wine 验证。设计如下（第一步里 Windows 只是能编译，`X86ShadowHost.shared` 为 NULL，不共享）：
+   - **银行**：broker 建实例时用 `CreateFileMappingW(SEC_RESERVE)` 建两个 section：共享代码（`count × 64 MiB`）和单元格模板（同样大小，只用每个银行最后 8 MiB）。第一个 worker 在 arena 末尾（`MM_ARENA_END` 起，与 Linux 同一位置规则）选一个地址，把地址和 section 句柄记进 `KernelCodeShare`（另加几个字段，或在 `area` 前另留一个头）。其他 worker 启动早期、映射任何 guest 内存之前，用 `MapViewOfFile3`（`MEM_REPLACE_PLACEHOLDER`）把代码 section 以 `PAGE_EXECUTE_READ` 映射到那里，另映射一个 `PAGE_READWRITE` 视图给引擎写；单元格用模板 section 的 `FILE_MAP_COPY` 视图（写时复制），`reset_cells` 用 `VirtualFree(MEM_DECOMMIT)` 之后重新映射那一段视图来丢掉私有页。任何一步失败，这个进程就不共享（`shared` 为 NULL），不影响别的进程。
+   - **私有头**：Windows 的 fork 是新开进程，没有继承关系：每个进程在头的位置自己建一个小 section（与现在的私有银行同样的双视图），不需要 `make_own`。跳板地址各进程不同（worker 的装载地址不同），这正是头必须私有的原因；共享代码只经头里的桩到跳板，所以不受影响。
+   - **锁**：实例锁字照用 `kernel_ptable_lock_word`；锁序与 Linux 相同。
+   - **转向（第 9 节第 8 条）**：`divert_locked` 会改正在跑的块的出口，共享块的出口改了就是所有进程都改。做法：共享块不转向，`divert_locked` 遇到共享块返回 0（与可变块一样等线程走到别的块）；同时共享块的指纹里 `poll_safe_points` 为真，即 Windows 的共享块像可变块一样在入口轮询安全点。代价是共享块入口多一次比较；先测 `cpu.*`，不可接受再改为"实例级转向计数 + 共享块入口检查"。
+   - **文件身份**：Windows 的 `mapped_code` 对应处是 `host/win32/image.c` 的 `map_memfd`/文件映射：用 `GetFileInformationByHandleEx(FileIdInfo)` 的卷序号和文件号代替 dev/ino，时间戳用 `ChangeTime`/`LastWriteTime`，粒度规则同 `kernel_file_settled`。
+   - **验证**：wine 下跑 tests/windows 全套两遍（共享开、关），另加与 tests/linux 第 10 节同样的四个测试。
 
 ## 9. 评审的结论（已并入设计，优先于上文）
 
@@ -95,3 +101,33 @@
 **性能上的结论**：共享代码里学到私有目标时不学（也不放弃比较），每进程另有"别再问"的办法，免得一个进程把内联点为所有进程关掉；共享银行要放在 guest 代码 ±2 GiB 以内（程序区和库区各一组），否则 RIP 相对操作数多用远形式，私有银行到共享银行的 rel32 也可能够不着；每进程的统计（`shadow_bytes_used`）要分开记共享部分。
 
 **评审确认没问题的**：所有写者持同一把锁时同一站点的并发改写是安全的（都是对齐的 4 或 8 字节写，先 D 后 B）；窄比较和宽比较只取决于 guest RIP，RIP 相对的近远形式只取决于块的固定地址和 RIP；块边界取决于剩余空间但 `guest_bytes` 有记录；Linux 上退出时持内存写锁等待不会死锁；排除检查块、一次性块、单步块、32 位块是对的。
+
+## 10. 第一步的实现（Linux）
+
+代码：`engine/shadow/x86_64.c`（"Shared translations"、"Leaving" 两节）、`engine/shadow/x86_64_share.{h,c}`（实例共享的索引）、`core/instance/code_share.h`（`KernelInstanceShared.code_share`）、`host/linux/shadow_x86_64.c`（共享银行）、`worker/linux_x86_64.c`（zygote 之前预留；文件映射报给引擎）。`ELFRUN_SHADOW_SHARE=0` 关掉共享，行为与以前相同。测试：tests/linux `shadow-share-*`（`tests/linux/share.c`）。
+
+与上文不同或上文没说的地方：
+
+- **银行的位置**：只有一组，在 arena 末尾（`MM_ARENA_END` 起，8 个 64 MiB 银行）。第 9 节说程序区和库区各一组，但 `MM_ARENA_PROGRAMS` 周围 ±2 GiB 全在 `[space->low, space->shared_low)` 里，那是 guest 独占的地址（快照要能在任何宿主把映射放回原址），引擎自己的私有银行也从不放在那里。所以 PIE 程序（Electron 的主程序）的代码今天就是远形式，共享以后一样；库和解释器在 arena 顶部往下放，离共享银行与离私有银行一样近；私有银行也在这附近，私有块到共享块的 rel32 都够得着。要给程序区一组，得先改 core/mm 的布局（在 arena 里给宿主开一个洞），那是另一件事。
+- **区域的键包括范围**：`(身份, origin, start, end)`。第 9 节第 1 条的"区域＝内容身份加映射位置"在两个进程映射了同一文件同一位置、但其中一个的范围被裁掉一段（那段里是别的内容）时不够：同一区域里的链接可能把后者带进那段。范围也进键，两个进程的区域相同就是整段字节相同。
+- **"污染"的实现**：进程记下可以共享的代码段（`ShareRecord`）：程序映像在 execve 后第一次查找时从区域表里取（那时装载器已放好、还没有东西改过），私有文件映射在 mmap 当时由 worker 报给引擎（`x86_shadow_mapped_file`：可执行、不可写、文件 settled）。任何内存变化（exec 钩子）碰到的部分从记录里去掉，直到那里重新映射。这就是按页、到解除映射为止的污染。
+- **跨区域的内联点**：第一个目标在别的区域（典型是 PLT 调用、跨库返回）时，共享代码里放弃比较（与未命中计数一样是启发式，各进程都可以写），之后走单元格，与第 9 节第 1 条一致；不放弃的话每次执行都要进引擎。目标是本进程私有的代码时既不学也不放弃，本进程"别再问"（`share_quiet`，一个无锁的有损表）。
+- **退出共享要三轮**：共享块的键从不清空，所以"桶 → 查找表 → 单元格 → 运行"每一步都可能晚一个纪元才断：每轮清查找表和单元格、推进纪元、等线程，三轮（`recycle_locked` 因为清了键，两轮就够）。
+- **线程的共享代码空间**（`X86ThreadState.shared_space`）：每次从实例切 64 KiB 代码加一页单元格；guest fork 的子进程不继承（否则父子会往同一段写）。没用完的部分丢掉，只占地址空间。单元格模板每切一次填一页。
+- **统计**：`shared_adopted`、`shared_published`、`shared_exits`、`shared_bytes`（实例已切出的共享银行字节）；`shadow_bytes` 不含共享部分。与原有统计一样，fork 出的进程的计数包含父进程 fork 之前的。
+- **索引的大小**：一项 24 字节（区域内偏移代替 RIP，指纹与区域编号同一个字），2^18 个桶；Electron 一次运行约 29 万项，实例共享内存里多用约 10 MB。发布前只在桶头变了时才再找一遍。
+- **启动的代价**：一个只有一个进程的实例（`node -e 0`）没有东西可采用，多出的是发布（查索引、实例锁、复制代码）和索引的页。共享代码空间切出时像私有银行提交时一样预先映射两个视图的页（`X86SharedBanks.prepare_code`），不然每页要缺页两次（约 10 ms）；代价是线程没填满的空间也占内存（Electron 约 10 MB）。头的内容没变时不重写（execve 紧跟 fork 时不必把 8 个头都变成自己的）。
+
+测量（同一台 4 核虚拟机，开 / 关交替，各两次；最终版本）：
+
+| | 共享开 | 共享关 |
+| --- | --- | --- |
+| Electron（`rus.py`）墙钟 / user / sys | 4.07 / 3.98 / 1.06 s；3.98 / 3.83 / 0.93 s | 3.94 / 3.76 / 1.03 s；4.09 / 3.95 / 1.13 s |
+| Electron total-ms，loaded-ms | 3287, 792；3224, 697 | 3237, 827；3331, 874 |
+| Electron PSS 合计（IPC_ONLY，14 s，8 个 worker） | 601.3；606.2 MB | 646.0；651.7 MB |
+| 其中 memfd:elfrun-code / elfrun-cells | 141.9 / 18.5；142.4 / 18.5 MB | 172.2 / –；172.5 / – MB |
+| 其中 [heap] / [anon] / 文件（含实例共享内存） | 87.0 / 101.2 / 102.6；87.4 / 105.5 / 102.3 MB | 116.4 / 114.7 / 92.6；116.6 / 119.9 / 92.6 MB |
+| `node -e 0` ×10（新实例，无可采用）墙钟 | 1.65；1.71 s | 1.62；1.66 s |
+| `cpu.*`（bench.py，5 次中位数） | 与关闭相同，±1% 以内；`cpu.py-dicts` 10 次：71.35 ms | `cpu.py-dicts` 10 次：70.5 ms |
+
+PSS 少 45 MB（7%）：重复的代码少了 30 MB，引擎的堆少了 29 MB（采用的块不必翻译），私有单元格少了约 14 MB，加上共享单元格 18.5 MB、索引约 10 MB。CPU 与墙钟在噪声以内：Electron 的进程翻译的代码大多各不相同（浏览器、渲染器、工具进程各跑各的），而 Linux 的 fork 原本就共享 fork 出的子进程的代码。没有出现退出共享（`shared_exits=0`）。
