@@ -39,12 +39,13 @@ typedef struct {
     int frames_on_stack; // X86TranslateRequest.frames_on_stack
     int overflow;
     // 8-byte constants the block reads RIP-relative, placed after its code: where each disp32 is
-    // and the value it addresses.
-    struct { size_t disp_pos; uint64_t value; } literals[X86_MAX_BLOCK_LITERALS];
+    // and the value it addresses, or the earlier literal it addresses too (same_as, else -1).
+    struct { size_t disp_pos; uint64_t value; int same_as; } literals[X86_MAX_BLOCK_LITERALS];
     size_t literal_count;
     size_t lookup_offset; // X86TranslateResult.lookup_offset
     // The block's inline target site (emit_inline_compare), whose stub goes with the exits'.
-    struct { size_t learn_jump, link_jump, hit_stub; int32_t target_disp; } inline_site;
+    // narrow: its compare's D is a disp32 (emit_inline_compare), else an 8-byte literal.
+    struct { size_t learn_jump, link_jump, hit_stub; int32_t target_disp; int target_literal; int narrow; } inline_site;
     int has_inline_site;
 } X86Emit;
 
@@ -155,6 +156,23 @@ static void emit_jmp_abs_via_disp_tramp(X86Emit *e, uintptr_t target) {
     }
 }
 
+// The disp32 of a RIP-relative operand, here, that addresses the 8-byte literal `value` (same_as
+// -1) or the earlier literal `same_as` (emit_literals places them after the code): the literal's
+// index, -1 when the block has no room for another.
+static int emit_literal_disp(X86Emit *e, uint64_t value, int same_as) {
+    if (e->literal_count == X86_MAX_BLOCK_LITERALS) {
+        e->overflow = 1;
+        eu32(e, 0);
+        return -1;
+    }
+    int index = (int)e->literal_count++;
+    e->literals[index].disp_pos = e->len;
+    e->literals[index].value = value;
+    e->literals[index].same_as = same_as;
+    eu32(e, 0);
+    return index;
+}
+
 // Pushes the guest return address of a call, without touching RFLAGS or any register: one 8-byte
 // store, so the callee's `ret`, which reads it back with one 8-byte load, gets it by store
 // forwarding (two 4-byte stores would make that load wait for them to reach the cache).
@@ -163,22 +181,25 @@ static void emit_push_guest_ret(X86Emit *e, uint64_t ret_rip) {
         eb(e, 0x68u); eu32(e, (uint32_t)ret_rip); // push imm32 (sign-extended)
         return;
     }
-    if (e->literal_count == X86_MAX_BLOCK_LITERALS) {
-        e->overflow = 1;
-        return;
-    }
     eb(e, 0xffu); eb(e, 0x35u); // push qword ptr [rip + disp32], placed by emit_literals
-    e->literals[e->literal_count].disp_pos = e->len;
-    e->literals[e->literal_count++].value = ret_rip;
-    eu32(e, 0);
+    emit_literal_disp(e, ret_rip, -1);
 }
 
+// Each literal at an 8-byte boundary, so that the engine can change one with a single store that
+// other threads read whole (the compare of an inline target site, emit_inline_compare).
 static void emit_literals(X86Emit *e) {
     while ((e->shadow_base + e->len) % 8) eb(e, 0xccu);
+    size_t placed[X86_MAX_BLOCK_LITERALS];
     for (size_t i = 0; i < e->literal_count; ++i) {
+        int same_as = e->literals[i].same_as;
+        if (same_as < 0) {
+            placed[i] = e->len;
+            eu64(e, e->literals[i].value);
+        } else {
+            placed[i] = placed[same_as];
+        }
         size_t at = e->literals[i].disp_pos;
-        int32_t disp = (int32_t)(e->len - (at + 4));
-        eu64(e, e->literals[i].value);
+        int32_t disp = (int32_t)(placed[i] - (at + 4));
         if (!e->overflow) memcpy(e->buf + at, &disp, 4);
     }
 }
@@ -278,15 +299,9 @@ static int emit_store_guest_ret(X86Emit *e, uint64_t ret_rip, int32_t disp) {
         eu32(e, (uint32_t)ret_rip);
         return 0;
     }
-    if (e->literal_count == X86_MAX_BLOCK_LITERALS) {
-        e->overflow = 1;
-        return 0;
-    }
     emit_store_rsp(e, 1, stage_slot(e, STAGE_RCX));
     eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x0du); // mov rcx, qword ptr [rip + disp32], placed by emit_literals
-    e->literals[e->literal_count].disp_pos = e->len;
-    e->literals[e->literal_count++].value = ret_rip;
-    eu32(e, 0);
+    emit_literal_disp(e, ret_rip, -1);
     emit_store_rsp(e, 1, disp);
     return 1;
 }
@@ -414,21 +429,36 @@ static void emit_align_ahead(X86Emit *e, size_t ahead) {
 // `jmp rel32` the engine links (refactor/perf-shadow.md, step 9), before the lookup of
 // emit_indirect_jump, which every other target goes on to. Entry contract: rcx = the guest
 // target RIP, guest rcx in its staging slot, RSP stage_lowering below the guest's; every other
-// register and RFLAGS are the guest's. The code, from a 4-byte boundary that the NOPs before it
-// set:
+// register and RFLAGS are the guest's. The compare has two forms (x86_64_inline_compare). A
+// block whose guest code lies below 2 GiB (a program linked at a fixed low address, whose targets
+// are nearly all its own) compares with a disp32 D in the `lea`, as the step introduced it:
 //
-//       lea rcx, [rcx + D]    D: the negated first target, once learned (the compare's disp32)
+//       lea rcx, [rcx + D]    D: the negated first target, once learned (disp32, 4-byte boundary)
 //       jrcxz hit
 //       nop
+//   A:  ...                   as below
+//
+// A target above 2 GiB has no disp32 to compare with, and such a site's compare is skipped once it
+// takes one. Any other block (a PIE's, a shared library's, a JIT's) compares with an 8-byte D,
+// from a 4-byte boundary that the NOPs before it set, X86_INLINE_WIDE_BACK bytes before A:
+//
+//   S:  mov [stage rax], rax  (8 bytes)
+//       mov rax, [rip + D]    D: an 8-byte literal, the negated first target once learned
+//       lea rcx, [rcx + rax]
+//       mov rax, [stage rax]  (8 bytes)
+//       jrcxz hit
+//       nop (2 bytes)
 //   A:  jmp learn             the site's stub (emit_learn_stub); once skipped, jmp lookup
 //   hit:
 //       mov rcx, [stage]      guest rcx back (and RSP, where lowered)
 //   B:  jmp hit_stub          once learned, jmp <the first target's block>
 //   lookup:
 //
-// D's disp32 and the rel32s of A and B lie at 4-byte boundaries, so that the engine rewrites each
-// with one 4-byte store while other threads run the code (engine/shadow/x86_64.c, learn_site, as
-// set_rel32 does a direct exit's): a thread sees each whole, old or new. D starts as
+// There D is a literal (refactor/perf-jsc.md): a target anywhere compares, for two more accesses
+// to the stack, which the narrow form saves where it serves. Each D lies at a boundary of its size
+// and the rel32s of A and B at 4-byte ones, so that the
+// engine rewrites each with one store while other threads run the code (engine/shadow/x86_64.c,
+// learn_site, as set_rel32 does a direct exit's): a thread sees each whole, old or new. D starts as
 // X86_INLINE_UNLEARNED, which matches no address user code can run, so no thread gets to B before
 // the engine sets D, and B leads to its stub (emit_hit_stub) until the engine links it, after D.
 // The engine sets D once and never again: a thread may be anywhere between the compare and B for
@@ -443,11 +473,26 @@ static void emit_align_ahead(X86Emit *e, size_t ahead) {
 // the lookup, for a thread that was past the jump already. A site of many targets then costs a
 // jump more than the lookup alone, not a compare and a branch the host mispredicts.
 static void emit_inline_compare(X86Emit *e, X86SiteKind kind) {
-    emit_align_ahead(e, 3);
-    eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x89u); // lea rcx, [rcx + disp32]
-    eu32(e, (uint32_t)X86_INLINE_UNLEARNED);
-    size_t hit = emit_jrcxz(e);
-    eb(e, 0x90u);
+    size_t hit;
+    if (e->inline_site.narrow) {
+        emit_align_ahead(e, 3);
+        eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x89u); // lea rcx, [rcx + D]
+        eu32(e, (uint32_t)X86_INLINE_UNLEARNED_NARROW);
+        hit = emit_jrcxz(e);
+        eb(e, 0x90u);
+    } else {
+        while ((e->shadow_base + e->len) % 4) eb(e, 0x90u);
+        size_t start = e->len;
+        int32_t rax_slot = stage_slot(e, STAGE_RAX);
+        eb(e, 0x48u); eb(e, 0x89u); eb(e, 0x84u); eb(e, 0x24u); eu32(e, (uint32_t)rax_slot); // mov [rsp + slot], rax
+        eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x05u);                                           // mov rax, [rip + D]
+        e->inline_site.target_literal = emit_literal_disp(e, (uint64_t)X86_INLINE_UNLEARNED, -1);
+        eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x01u);                             // lea rcx, [rcx + rax]
+        eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x84u); eb(e, 0x24u); eu32(e, (uint32_t)rax_slot); // mov rax, [rsp + slot]
+        hit = emit_jrcxz(e);
+        eb(e, 0x66u); eb(e, 0x90u);
+        if (e->len - start != X86_INLINE_WIDE_BACK) e->overflow = 1; // cannot happen: fixed encodings
+    }
     e->inline_site.learn_jump = e->len;
     eb(e, 0xe9u);
     eu32(e, 0); // emit_learn_stub points it to the stub
@@ -498,15 +543,31 @@ static void emit_learn_stub(X86Emit *e) {
     emit_jmp_abs_via_disp_tramp(e, e->learn_tramp);
 }
 
+// The narrow form ends `jrcxz hit; nop` before A, the wide one `jrcxz hit; nop; nop`: the byte two
+// before A is the narrow jrcxz's rel8 (6: past the nop and A) or the wide's first nop (0x66).
+X86InlineCompare x86_64_inline_compare(uintptr_t learn_jump) {
+    if (*(const unsigned char *)(learn_jump - 2) != 0x66u)
+        return (X86InlineCompare){.word = learn_jump - X86_INLINE_NARROW_D_BACK - 4,
+                                  .d = learn_jump - X86_INLINE_NARROW_D_BACK};
+    uintptr_t word = learn_jump - X86_INLINE_WIDE_BACK, load = word + 8; // mov rax, [rip + disp32]
+    int32_t disp;
+    memcpy(&disp, (const void *)(load + 3), 4);
+    return (X86InlineCompare){.word = word, .d = load + 7 + (uintptr_t)(intptr_t)disp, .wide = 1};
+}
+
 int x86_64_inline_skip(uintptr_t learn_jump, uintptr_t link_jump, uintptr_t *word, int32_t *value) {
-    uintptr_t at = learn_jump - X86_INLINE_COMPARE_BACK - 4;
-    int64_t rel = (int64_t)(link_jump + 5) - (int64_t)(at + 3);
+    X86InlineCompare c = x86_64_inline_compare(learn_jump);
+    // The compare starts at the word's second byte (narrow: `lea`, after the NOP that aligns its
+    // disp32) or at its first (wide: `mov`); a `jmp rel8` replaces its first two bytes.
+    static const unsigned char starts[2][3] = {{0x48u, 0x8du, 0x89u}, {0x48u, 0x89u, 0x84u}};
+    size_t first = c.wide ? 0 : 1;
+    int64_t rel = (int64_t)(link_jump + 5) - (int64_t)(c.word + first + 2);
     unsigned char bytes[4];
-    memcpy(bytes, (const void *)at, 4);
-    if (rel > 127 || bytes[1] != 0x48u || bytes[2] != 0x8du || bytes[3] != 0x89u) return 0;
-    bytes[1] = 0xebu;
-    bytes[2] = (unsigned char)rel;
-    *word = at;
+    memcpy(bytes, (const void *)c.word, 4);
+    if (rel > 127 || memcmp(bytes + first, starts[c.wide], 3)) return 0;
+    bytes[first] = 0xebu;
+    bytes[first + 1] = (unsigned char)rel;
+    *word = c.word;
     memcpy(value, bytes, 4);
     return 1;
 }
@@ -528,7 +589,12 @@ static void emit_hit_stub(X86Emit *e) {
     emit_store_mem_disp8(e, 2, X86_SCRATCH3, 0);
     emit_movabs(e, 0, e->shadow_base + e->inline_site.link_jump);
     emit_mem_disp32(e, 0x89u, 0, 2, X86_STAGE);
-    emit_rip_mem(e, 0x63u, 0, e->shadow_base + e->inline_site.learn_jump - X86_INLINE_COMPARE_BACK); // movsxd rax, D
+    if (e->inline_site.narrow) {
+        emit_rip_mem(e, 0x63u, 0, e->shadow_base + e->inline_site.learn_jump - X86_INLINE_NARROW_D_BACK); // movsxd rax, D
+    } else {
+        eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x05u);          // mov rax, [rip + D]
+        emit_literal_disp(e, 0, e->inline_site.target_literal);
+    }
     eb(e, 0x48u); eb(e, 0xf7u); eb(e, 0xd0u);             // not rax
     eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x40u); eb(e, 0x01u); // lea rax, [rax + 1]
     emit_jmp_abs_via_disp_tramp(e, e->learn_tramp);
@@ -1151,6 +1217,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .immutable = req->immutable,
         .frames_on_stack = req->frames_on_stack,
         .overflow = 0,
+        .inline_site = {.narrow = req->guest_rip < X86_INLINE_NARROW_LIMIT},
     };
 
     // The block's header (shadow_abi.h): its key, then the address of its entry.
