@@ -55,7 +55,12 @@ static int read_rights(const GuestSockets *sockets, const GuestSocketMessage *ms
             const GuestFdResource *resource = guest_file_resource(file);
             rights->files[rights->count] = file;
             if (resource->kind == GUEST_FILE_SOCKET) {
-                rights->native[rights->count++] = (int)guest_socket_handle(*resource);
+                int64_t handle = guest_socket_export_native(*resource);
+                if (handle < 0) {
+                    guest_file_release(file);
+                    return (int)handle;
+                }
+                rights->native[rights->count++] = (int)handle;
             } else if (kernel_tmpfs_is_memfd(resource)) {
                 // The internal backing handle is writable. Native SCM_RIGHTS cannot
                 // carry a guest-only access mode with it.

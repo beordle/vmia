@@ -66,6 +66,7 @@ int guest_socket_resource(GuestFdResource resource);
 int guest_socket_kernel(GuestFdResource resource);
 int guest_socket_is_local(GuestFdResource resource);
 uintptr_t guest_socket_handle(GuestFdResource resource);
+int64_t guest_socket_export_native(GuestFdResource resource);
 int guest_socket_passcred(GuestFdResource resource);
 int guest_socket_import(const GuestSockets *sockets, uintptr_t handle, unsigned flags);
 int guest_socket_wrap_native(const GuestSockets *sockets, uintptr_t handle, unsigned flags, GuestFdResource *out);
@@ -73,6 +74,8 @@ struct Instance;
 struct SnapshotReader;
 // Same-build process handoff. The host transfers the native socket separately.
 int guest_socket_handoff_put(const GuestFdResource *resource, struct SnapshotWriter *out, uintptr_t *handle);
+// Publish the description before fork copies the native socket wrapper.
+int guest_socket_prepare_native_fork(GuestFdResource resource);
 int guest_socket_handoff_get(const GuestSockets *sockets, struct Instance *instance, uintptr_t handle,
                              struct SnapshotReader *in, GuestFdResource *out);
 // AF_UNIX transport. Export is called while the sender holds its local file. Install is

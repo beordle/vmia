@@ -15,7 +15,8 @@
 
 // shadow_entry.S is aarch64 assembly, not built here. Only aarch64_build_bank_header refers to it,
 // which no test calls.
-const unsigned char aarch64_shadow_bank_indirect[1], aarch64_shadow_bank_direct[1], aarch64_shadow_bank_indirect_end[1];
+const unsigned char aarch64_shadow_bank_indirect[1], aarch64_shadow_bank_direct[1], aarch64_shadow_bank_hit[1],
+    aarch64_shadow_bank_miss[1], aarch64_shadow_bank_indirect_end[1];
 void aarch64_shadow_dispatch_indirect(void) { abort(); }
 void aarch64_shadow_direct_trampoline(void) { abort(); }
 void aarch64_shadow_syscall_trampoline(void) { abort(); }
@@ -291,12 +292,16 @@ static void test_translation(void) {
     const uint32_t *code;
     size_t count;
 
-    // Forbidden: x26 = FN_TRAP_ILLEGAL, saved as the trap's argument; then the guest pc; then the
-    // trap's bank stub. Nothing of the instruction runs.
+    // Forbidden: a B to the instruction's stub after the page's code, where x26 = FN_TRAP_ILLEGAL,
+    // saved as the trap's argument; then the guest pc; then a B to the bank's trap stub. Nothing of
+    // the instruction runs.
     AArch64TranslateResult r = translate(0x9ac24c20, &v8, &forbid, 0, &code, &count); // crc32x
-    CHECK_EQ(code[0], 0xd2800000u | FN_TRAP_ILLEGAL << 5 | 26u);
-    CHECK(!contains(code, count, 0xffffffffu, 0x9ac24c20));
-    CHECK(contains(code, count, 0xfc000000u, 0x14000000u)); // b to the bank's trap stub
+    CHECK_EQ(count, 1);
+    CHECK_EQ(code[0] & 0xfc000000u, 0x14000000u);
+    const uint32_t *stub = code + (code[0] & 0x03ffffffu);
+    CHECK_EQ(stub[0], 0xd2800000u | FN_TRAP_ILLEGAL << 5 | 26u);
+    CHECK(!contains(code, r.code_bytes / 4, 0xffffffffu, 0x9ac24c20));
+    CHECK(contains(stub, (size_t)(code + r.code_bytes / 4 - stub), 0xfc000000u, 0x14000000u)); // b to the bank's trap stub
     release(&r);
     // The same instruction where the model has it.
     r = translate(0x9ac24c20, &lse, &run, 0, &code, &count);
