@@ -388,7 +388,7 @@ static LONG WINAPI shadow_exception(EXCEPTION_POINTERS *pointers) {
     WindowsThread *thread = active;
     GuestContext regs;
     if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2 &&
-        record->ExceptionInformation[0] == 1 && x86_shadow_write_fault((uint64_t)record->ExceptionInformation[1]))
+        record->ExceptionInformation[0] == 1 && x86_shadow_write_fault((uint64_t)record->ExceptionInformation[1], NULL, NULL))
         return EXCEPTION_CONTINUE_EXECUTION;
     if (!thread) return EXCEPTION_CONTINUE_SEARCH;
     X86ThreadState *state = &thread->shadow;

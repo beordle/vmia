@@ -27,6 +27,7 @@
 #include "../../abi/aarch64/context.h"
 #include "../../abi/guest_abi.h"
 #include "../../arch/aarch64/shadow_emit.h"
+#include "../../arch/aarch64/store_decode.h"
 #include "core/event/kernel_lock.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
@@ -71,6 +72,11 @@ typedef struct {
     // Makes [guest_address, guest_address + size), whole pages of guest memory, read-only or
     // writable again. Returns 0, or -1 when the host could not.
     int (*protect)(uint64_t guest_address, size_t size, int writable);
+    // Writes `size` bytes at guest address `guest_address`, within one page that protect made
+    // read-only, through another view of the memory, which this process can write meanwhile: what
+    // the engine replays a store to a watched page with (engine/shadow/watch.h). 0, or -1 when it
+    // could not. Optional: without it, a write to a watched page makes the page writable again.
+    int (*write_guest)(uint64_t guest_address, const void *bytes, size_t size);
     // The same for a shared mapping. Optional: with it, code translated from a shared executable
     // mapping is watched through every writable shared mapping (the guest may write it through
     // another mapping of the same object); without, shared code counts as code of a private
@@ -92,7 +98,8 @@ typedef struct {
 // What the engine counts, for the host's statistics.
 typedef struct {
     uint64_t translated_pages, indirect_misses, direct_patches;
-    uint64_t rwx_write_faults, invalidated_pages, shared_code_drops, reclaimed_banks;
+    // The write watches' counts are the watch's own (engine/shadow/watch.h), in the formatted line.
+    uint64_t invalidated_pages, reclaimed_banks;
     // Inline target sites (arch/aarch64/shadow_emit.c): those that learned a first target, the
     // times one missed it (the engine's learn stub), those whose compare is skipped.
     uint64_t inline_sites, inline_misses, inline_skips;
@@ -124,11 +131,26 @@ void aarch64_shadow_invalidate(uint64_t start, size_t size);
 // affected executable pages (including aliases of the same backing object) are unpublished.
 size_t aarch64_shadow_copy_out(const GuestMemory *memory, const GuestRegion *region, GuestAddress dst,
                                const void *src, size_t size);
-// A write fault at guest address `guest_addr`: 1 when it was a watched page's or a shared
-// mapping's, whose watch ended (the write is to be retried), 0 when it is the guest's.
-int aarch64_shadow_write_fault(uint64_t guest_addr);
-// Ends the watch of guest page `guest_page` if it is protected: 1, or 0 when there is none.
-int aarch64_shadow_unwatch(uint64_t guest_page);
+// The store a write fault is at, as the host saw it, for the engine to replay it (write_guest): the
+// instruction at the faulting host pc, the host's registers there (arch/aarch64/store_decode.h;
+// `regs.v` NULL when the host does not have the SIMD&FP registers), and the fault's address as the
+// host has it. A replayed store's base register writeback comes back in `writeback` (-1: none) and
+// `writeback_value`.
+typedef struct {
+    uint32_t insn;
+    AArch64StoreRegs regs;
+    uint64_t host_address;
+    int writeback;
+    uint64_t writeback_value;
+} AArch64WriteFault;
+// A write fault at guest address `guest_addr`, at the store `fault` describes (NULL: not known),
+// with the host's lock held: when the page is one the engine watches, or a writable view of shared
+// code, the engine either replays the store and drops only the translations of the bytes it wrote
+// (AARCH64_WRITE_REPLAYED: the host goes on after the instruction, with its writeback), or drops
+// the page's translations and makes it writable again (AARCH64_WRITE_RETRY: the host runs the
+// store again). 0: the fault is the guest's.
+enum { AARCH64_WRITE_RETRY = 1, AARCH64_WRITE_REPLAYED = 2 };
+int aarch64_shadow_write_fault(uint64_t guest_addr, AArch64WriteFault *fault);
 // Host write scopes (core/task/exec_hooks.h, host_block and host_unblock): while a host thread writes
 // guest memory itself, no page is watched.
 void aarch64_shadow_host_enter(void);

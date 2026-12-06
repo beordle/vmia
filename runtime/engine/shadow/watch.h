@@ -110,6 +110,8 @@ typedef struct {
     int anonymous_armed;
     // Host threads in a host write scope (shadow_watch_host_enter): nothing is protected.
     size_t host_writers;
+    // Whether there are records at all (shadow_watch_idle), set with the engine's lock held.
+    int busy;
     ShadowWatchStats stats;
 } ShadowWatch;
 
@@ -131,8 +133,15 @@ int shadow_watch_arm(ShadowWatch *w, uint64_t page);
 // The engine stops watching `page` (it read it for nothing): writable again, and a write that
 // faulted on it meanwhile is retried. 0, or -1 when the host could not make it writable.
 int shadow_watch_release(ShadowWatch *w, uint64_t page);
-// Whether the engine watches `page` now (protected).
-int shadow_watch_protected(const ShadowWatch *w, uint64_t page);
+// Whether the engine watches `page` now: 1 protected, 2 released (a write that faults on it is
+// retried), 0 neither.
+int shadow_watch_page_state(const ShadowWatch *w, uint64_t page);
+// Whether there is nothing to do for a change of guest memory (shadow_watch_changed): no page
+// recorded and no shared code. Without the engine's lock, for a host that calls the engine on every
+// change: records are only added under the engine's lock by translation, which the change excludes
+// (it holds the guest memory's lock for writing, translation for reading), or by a fault on a page
+// recorded already.
+static inline int shadow_watch_idle(const ShadowWatch *w) { return !__atomic_load_n(&w->busy, __ATOMIC_ACQUIRE); }
 
 // Code at `address`, in a shared mapping, is about to be translated: watches the writable views of
 // the object page it comes from. 0, or -1 when they cannot be watched (the translation must not be
@@ -146,11 +155,16 @@ ShadowWatchResult shadow_watch_fault(ShadowWatch *w, uint64_t address, const Arc
 // Guest memory [start, start + size) is about to change (ExecHooks.invalidate, with the region list
 // as it is before the change): the watches there end (made writable again when `restore`, else the
 // change sets the pages' protection), and shared code the change may make writable through another
-// view is dropped. The engine drops its own translations of the range itself.
+// view is dropped. The engine drops its own translations of the range itself, before this: a page
+// is never writable while code translated from it can still be found.
 void shadow_watch_changed(ShadowWatch *w, uint64_t start, uint64_t size, int restore);
 // Every watch ends without a protection change (a new program, or a fork child that starts over),
 // and all shared code is forgotten. Frees what the watches hold.
 void shadow_watch_reset(ShadowWatch *w);
+// In a fork child whose private memory has the guest's own protection again: the pages of shared
+// mappings, which the fork kept as they were, are made writable again, and every watch ends
+// (shadow_watch_reset).
+void shadow_watch_forked(ShadowWatch *w);
 // Every protected page is made writable again (released), its code dropped: a host thread writes
 // guest memory itself, as in a host write scope.
 void shadow_watch_release_all(ShadowWatch *w);

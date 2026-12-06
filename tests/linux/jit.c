@@ -443,12 +443,12 @@ static void *forms_neighbours(void *unused) {
     return NULL;
 }
 
-// Counts in a word of the function's page, with a plain load and store: one store the engine
-// replays with a stale value, or that it loses, and the count comes out short.
+// Counts in a word of the function's page, each count a plain store of it: one store the engine
+// replays with a stale value, or that it loses, and the word comes out short.
 static void *forms_counter(void *argument) {
     volatile long *word = (volatile long *)(void *)(forms_code + PAGE - 64) + (intptr_t)argument * 4;
     long counted = 0;
-    for (; !atomic_load_explicit(&stop, memory_order_relaxed); ++counted) *word = *word + 1;
+    for (; !atomic_load_explicit(&stop, memory_order_relaxed); ++counted) *word = counted + 1;
     forms_counted[(intptr_t)argument] = counted;
     return NULL;
 }

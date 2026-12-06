@@ -374,11 +374,8 @@ static void report_stats(void) {
             (unsigned long long)engine.syscalls);
     dprintf(engine.diagnostic_fd, "elfrun reclaimed JIT banks=%llu\n",
             (unsigned long long)aarch64_shadow_stats.reclaimed_banks);
-    dprintf(engine.diagnostic_fd,
-            "elfrun translated RWX writes=%llu invalidated_blocks=%llu shared_drops=%llu\n",
-            (unsigned long long)aarch64_shadow_stats.rwx_write_faults,
-            (unsigned long long)aarch64_shadow_stats.invalidated_pages,
-            (unsigned long long)aarch64_shadow_stats.shared_code_drops);
+    dprintf(engine.diagnostic_fd, "elfrun translated invalidated_blocks=%llu\n",
+            (unsigned long long)aarch64_shadow_stats.invalidated_pages);
     char line[1024];
     aarch64_shadow_format_stats(line, sizeof(line));
     dprintf(engine.diagnostic_fd, "elfrun shadow %s\n", line);
@@ -887,7 +884,7 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
 
     if ((sig == SIGSEGV || sig == SIGBUS) && ec == 0x24 && (esr & 0x40) && (esr & 0x3c) == 0x0c) {
         pthread_mutex_lock(engine.lock);
-        int handled = aarch64_shadow_write_fault(guest_addr);
+        int handled = aarch64_shadow_write_fault(guest_addr, NULL);
         pthread_mutex_unlock(engine.lock);
         if (handled) return;
     }

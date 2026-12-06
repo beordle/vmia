@@ -3,6 +3,8 @@
 // keep them current, and the entries translated code calls (arch/aarch64/shadow_emit.h). What the
 // host provides is in AArch64ShadowHost; the engine holds no host system call of its own.
 #include "aarch64.h"
+#include "watch.h"
+#include "../../arch/aarch64/store_decode.h"
 #include "core/util/sha256.h"
 #include "core/task/clock.h"
 
@@ -10,8 +12,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-enum { SHARED_NONE, SHARED_ARMED, SHARED_DROPPED };
 
 enum {
     STATIC_BANK_BYTES = 64 << 20,
@@ -37,11 +37,6 @@ typedef struct AArch64CodeBank {
     _Atomic(struct AArch64CodeBank *) next;
     struct AArch64CodeBank *detached_next;
 } CodeBank;
-
-typedef struct {
-    uintptr_t page;
-    int protected;
-} Watch;
 
 typedef struct {
     uintptr_t patch_site;
@@ -77,29 +72,23 @@ static struct {
     // return_gen counts those drops: a thread's stack is of the one in its ret_gen.
     uint64_t return_gen;
     int returns_stale;
-    Watch *watches;
-    size_t watch_count, watch_capacity;
     DirectPatch *patches;
     size_t patch_count, patch_capacity;
-    // Host threads in a host write scope (aarch64_shadow_host_enter): the watches stay released.
-    size_t host_writers;
-    // Shared code: pages translated from a shared executable mapping, which another mapping of the
-    // same object may write at another address (a dual-mapped JIT). While the engine holds such
-    // pages (SHARED_ARMED) every writable shared mapping is read-only on the host, and a write to
-    // one, a host write scope or any change of guest memory drops all of shared code. `shared`
-    // holds the shared mappings as they were when it was armed; after a write dropped it
-    // (SHARED_DROPPED) it tells a write another thread made at the same time to retry. Only with
-    // AArch64ShadowHost.protect_shared.
-    GuestRegion *shared;
-    size_t shared_count;
-    int shared_state;
+    // The write watches on pages the guest can write (engine/shadow/watch.h), shared code by object
+    // (with AArch64ShadowHost.protect_shared), and the host write scopes, in which nothing is watched.
+    ShadowWatch watch;
 } engine;
 
 static _Thread_local size_t host_scopes, blocked_scopes;
 
+static ShadowWatchOps watch_ops;
+static int watch_write_through(void *unused, uint64_t address, const void *bytes, size_t size);
+
 void aarch64_shadow_init(const AArch64ShadowHost *host) {
     engine.host = host;
     engine.return_gen = 1; // the threads' states start zeroed, their ret_gen 0
+    if (host->write_guest) watch_ops.write_through = watch_write_through;
+    shadow_watch_init(&engine.watch, &watch_ops, NULL, host->memory, FN_PAGE_SIZE);
 }
 
 // Every thread's return stack forgets what it holds: the pinned threads' now, which may be running
@@ -329,108 +318,61 @@ static void remove_cached_range(uint64_t start, size_t size) {
     }
 }
 
-static void evict_watched_page(uint64_t page) {
-    for (size_t offset = 0; offset < FN_PAGE_SIZE; offset += FN_CODE_SIZE)
-        evict_page_from_table(page + offset);
-}
-
-static int release_watch(Watch *watch) {
-    if (!watch->protected) return 0;
-    evict_watched_page(watch->page);
-    if (engine.host->protect(watch->page, FN_PAGE_SIZE, 1)) return -1;
-    watch->protected = 0;
-    return 0;
-}
-
-// The watches of the pages of [start, start + size) end: with restore_on_invalidate their pages are
-// writable again, otherwise the change of guest memory that invalidates them sets their protection.
-static void drop_watch_range(uint64_t start, size_t size) {
-    uint64_t mask = FN_PAGE_SIZE - 1;
-    uint64_t first = start & ~mask;
-    uint64_t last = (size - 1 > UINT64_MAX - start ? UINT64_MAX : start + size - 1) & ~mask;
-    for (size_t i = 0; i < engine.watch_count; ++i)
-        if (engine.watches[i].page >= first && engine.watches[i].page <= last) {
-            if (engine.host->restore_on_invalidate) {
-                if (!engine.watches[i].protected) continue;
-                engine.host->protect(engine.watches[i].page, FN_PAGE_SIZE, 1);
-            }
-            engine.watches[i].protected = 0;
-        }
-}
-
-static void invalidate_locked(uint64_t start, size_t size);
 static void invalidate_code_locked(uint64_t start, size_t size);
 
-static void protect_shared(GuestRegion region, int writable) {
-    engine.host->protect_shared(region.start.value, (size_t)region.size, writable);
-}
+// ---- Write watches (engine/shadow/watch.h) ------------------------------------------------------
 
-// Shared code is about to be translated: makes every writable shared mapping read-only, unless
-// that is done already or a thread is in a host write scope (as arm_watch). 0, or -1 without
-// memory for the list.
-//
-// Mirror: engine/shadow/x86_64.c arm_shared_locked; the same scheme on the x86-64 engine.
-static int arm_shared_locked(void) {
-    if (engine.shared_state == SHARED_ARMED || !engine.host->watch || engine.host_writers) return 0;
-    const GuestMemory *memory = engine.host->memory;
-    size_t count = 0;
-    for (size_t i = 0; i < memory->region_count; ++i) count += !!(memory->regions[i].permissions & GUEST_SHARED);
-    GuestRegion *list = realloc(engine.shared, count * sizeof(*list));
-    if (!list) return -1;
-    engine.shared = list;
-    engine.shared_count = 0;
-    for (size_t i = 0; i < memory->region_count; ++i) {
-        GuestRegion region = memory->regions[i];
-        if (!(region.permissions & GUEST_SHARED)) continue;
-        list[engine.shared_count++] = region;
-        if (region.permissions & GUEST_WRITE) protect_shared(region, 0);
+static int watch_protect(void *unused, uint64_t address, size_t size, int writable, int shared) {
+    (void)unused;
+    if (shared && engine.host->protect_shared) {
+        engine.host->protect_shared(address, size, writable);
+        return 0;
     }
-    engine.shared_state = SHARED_ARMED;
-    return 0;
+    return engine.host->protect(address, size, writable);
 }
 
-// Makes the writable shared mappings writable again.
-static void unprotect_shared_locked(void) {
-    if (engine.shared_state != SHARED_ARMED) return;
-    for (size_t i = 0; i < engine.shared_count; ++i)
-        if (engine.shared[i].permissions & GUEST_WRITE) protect_shared(engine.shared[i], 1);
+static int watch_write_through(void *unused, uint64_t address, const void *bytes, size_t size) {
+    (void)unused;
+    return engine.host->write_guest(address, bytes, size);
 }
 
-// Makes the writable shared mappings writable again and drops every page of shared code. `keep`:
-// the list stays, to retry writes that faulted at the same time; otherwise guest memory is about to
-// change and the list goes.
-static void drop_shared_locked(int keep) {
-    if (engine.shared_state == SHARED_ARMED) {
-        unprotect_shared_locked();
-        for (size_t i = 0; i < engine.shared_count; ++i)
-            if (engine.shared[i].permissions & GUEST_EXEC)
-                invalidate_locked(engine.shared[i].start.value, (size_t)engine.shared[i].size);
-        ++aarch64_shadow_stats.shared_code_drops;
+// ShadowWatchOps.drop_code: the translations of the 1 KiB units with bytes in [start, start + size)
+// leave the table, which is all a write needs: the pages of code that changes are never what a
+// direct branch is linked to (linkable). A unit whose bytes did not change is found again by its
+// snapshot (aarch64_page_same_source) when it runs next.
+static void drop_code(void *unused, uint64_t start, uint64_t size) {
+    (void)unused;
+    if (!size) return;
+    uint64_t first = start & ~(uint64_t)(FN_CODE_SIZE - 1);
+    uint64_t last = (size - 1 > UINT64_MAX - start ? UINT64_MAX : start + size - 1) & ~(uint64_t)(FN_CODE_SIZE - 1);
+    if ((last - first) / FN_CODE_SIZE >= FN_TABLE_SIZE) {
+        invalidate_code_locked(start, (size_t)size);
+        return;
     }
-    if (!keep) engine.shared_count = 0;
-    engine.shared_state = keep && engine.shared_count ? SHARED_DROPPED : SHARED_NONE;
+    for (uint64_t unit = first;; unit += FN_CODE_SIZE) {
+        evict_page_from_table(unit);
+        if (unit == last) break;
+    }
 }
 
-static int in_shared_locked(uint64_t address) {
-    for (size_t i = 0; i < engine.shared_count; ++i) {
-        GuestRegion region = engine.shared[i];
-        if ((region.permissions & GUEST_WRITE) && address - region.start.value < region.size) return 1;
-    }
-    return 0;
-}
+static int64_t watch_now(void) { return kernel_clock_monotonic_ns(); }
+
+static ShadowWatchOps watch_ops = {
+    .protect = watch_protect,
+    .drop_code = drop_code,
+    .now_ns = watch_now,
+};
 
 void aarch64_shadow_invalidate(uint64_t start, size_t size) {
-    // Any change may add or remove a mapping of the objects shared code comes from.
-    if (engine.shared_state != SHARED_NONE) drop_shared_locked(0);
-    invalidate_locked(start, size);
-    if (size) remove_cached_range(start, size);
+    if (size) {
+        invalidate_code_locked(start, size);
+        // The watches of the range end: with restore_on_invalidate their pages are writable again,
+        // otherwise the change of guest memory sets their protection. Shared code that the change
+        // may make writable through another view goes.
+        shadow_watch_changed(&engine.watch, start, size, engine.host->restore_on_invalidate);
+        remove_cached_range(start, size);
+    }
     drop_return_stacks();
-}
-
-static void invalidate_locked(uint64_t start, size_t size) {
-    if (!size) return;
-    drop_watch_range(start, size);
-    invalidate_code_locked(start, size);
 }
 
 static void invalidate_code_locked(uint64_t start, size_t size) {
@@ -499,7 +441,8 @@ size_t aarch64_shadow_copy_out(const GuestMemory *memory, const GuestRegion *reg
     uint64_t first = dst.value & ~(uint64_t)(FN_PAGE_SIZE - 1);
     uint64_t last = (dst.value + size - 1) & ~(uint64_t)(FN_PAGE_SIZE - 1);
     size_t page_bytes = (size_t)(last - first) + FN_PAGE_SIZE;
-    int guarded = (permissions & GUEST_SHARED) && engine.shared_state == SHARED_ARMED;
+    int guarded = (permissions & GUEST_SHARED) && !shadow_watch_idle(&engine.watch) &&
+                  shadow_watch_page_state(&engine.watch, first) == 1;
     if (permissions & GUEST_SHARED) invalidate_copy_aliases(memory, *region, first, page_bytes);
     else invalidate_code_locked(first, page_bytes);
     drop_return_stacks();
@@ -508,9 +451,12 @@ size_t aarch64_shadow_copy_out(const GuestMemory *memory, const GuestRegion *reg
         // Any byte in the reopened pages may be written by another guest thread during the copy.
         if (engine.host->protect(first, page_bytes, 1)) return 0;
     } else if (permissions & GUEST_EXEC) {
-        for (size_t i = 0; i < engine.watch_count; ++i) {
-            Watch *watch = &engine.watches[i];
-            if (watch->page >= first && watch->page <= last && release_watch(watch)) return 0;
+        // The watched pages the copy writes are writable again (their code went above): a write of
+        // another thread that faulted on one meanwhile is retried.
+        for (uint64_t page = first;; page += FN_PAGE_SIZE) {
+            if (shadow_watch_page_state(&engine.watch, page) == 1 && shadow_watch_release(&engine.watch, page))
+                return 0;
+            if (page == last) break;
         }
     }
     memcpy(guest_memory_data(memory, dst.value), src, size);
@@ -518,95 +464,51 @@ size_t aarch64_shadow_copy_out(const GuestMemory *memory, const GuestRegion *reg
     return size;
 }
 
+// A host write scope opens: every watched page is writable again, its code gone, and stays so
+// while the scope is open (ShadowWatch.host_writers).
 void aarch64_shadow_host_enter(void) {
     ++host_scopes;
-    ++engine.host_writers;
-    if (engine.shared_state == SHARED_ARMED) drop_shared_locked(1);
-    for (size_t i = 0; i < engine.watch_count; ++i)
-        if (release_watch(&engine.watches[i])) abort();
+    shadow_watch_host_enter(&engine.watch);
     drop_return_stacks();
 }
 
 void aarch64_shadow_host_leave(void) {
-    if (!engine.host_writers || !host_scopes) abort();
+    if (!engine.watch.host_writers || !host_scopes) abort();
     --host_scopes;
-    --engine.host_writers;
+    shadow_watch_host_leave(&engine.watch);
 }
 
 void aarch64_shadow_host_block(void) {
     if (blocked_scopes) abort();
     blocked_scopes = host_scopes;
-    engine.host_writers -= host_scopes;
+    engine.watch.host_writers -= host_scopes;
     host_scopes = 0;
 }
 
 void aarch64_shadow_host_unblock(void) {
     host_scopes = blocked_scopes;
-    engine.host_writers += blocked_scopes;
+    engine.watch.host_writers += blocked_scopes;
     blocked_scopes = 0;
     if (!host_scopes) return;
-    if (engine.shared_state == SHARED_ARMED) drop_shared_locked(1);
-    for (size_t i = 0; i < engine.watch_count; ++i)
-        if (release_watch(&engine.watches[i])) abort();
+    shadow_watch_release_all(&engine.watch);
     drop_return_stacks();
 }
 
-static int arm_watch(uint64_t guest_page) {
-    if (!engine.host->watch || engine.host_writers) return 0;
-    size_t i;
-    for (i = 0; i < engine.watch_count; ++i)
-        if (engine.watches[i].page == guest_page) break;
-    if (i == engine.watch_count) {
-        if (engine.watch_count == engine.watch_capacity) {
-            size_t cap = engine.watch_capacity ? engine.watch_capacity * 2 : 32;
-            Watch *next = realloc(engine.watches, cap * sizeof(*next));
-            if (!next) return 0;
-            engine.watches = next;
-            engine.watch_capacity = cap;
-        }
-        engine.watches[engine.watch_count++] = (Watch){.page = guest_page, .protected = 0};
+int aarch64_shadow_write_fault(uint64_t guest_addr, AArch64WriteFault *fault) {
+    ArchStore store;
+    int decoded = fault && engine.host->write_guest && !aarch64_store_decode(fault->insn, &fault->regs, &store);
+    if (decoded) {
+        // The store's address as the host has it, in guest memory.
+        store.address = guest_addr - (fault->host_address - store.address);
     }
-    Watch *watch = &engine.watches[i];
-    if (!watch->protected) {
-        if (engine.host->protect(guest_page, FN_PAGE_SIZE, 0)) return 0;
-        watch->protected = 1;
+    ShadowWatchResult result = shadow_watch_fault(&engine.watch, guest_addr, decoded ? &store : NULL);
+    drop_return_stacks();
+    if (result == SHADOW_WATCH_REPLAYED) {
+        fault->writeback = store.writeback;
+        fault->writeback_value = store.writeback_value;
+        return AARCH64_WRITE_REPLAYED;
     }
-    return 1;
-}
-
-int aarch64_shadow_write_fault(uint64_t guest_addr) {
-    if (engine.shared_state != SHARED_NONE && in_shared_locked(guest_addr)) {
-        // A write to a writable shared mapping (or a retry of one that faulted with it).
-        drop_shared_locked(1);
-        drop_return_stacks();
-        return 1;
-    }
-    uint64_t guest_page = guest_addr & ~(uint64_t)(FN_PAGE_SIZE - 1);
-    for (size_t i = 0; i < engine.watch_count; ++i) {
-        if (engine.watches[i].page != guest_page) continue;
-        if (guest_memory_prefix(engine.host->memory, (GuestAddress){guest_addr}, 1, GUEST_WRITE) != 1)
-            return 0;
-        if (!engine.watches[i].protected) return 1;
-        int failed = release_watch(&engine.watches[i]);
-        drop_return_stacks();
-        if (failed) return 0;
-        ++aarch64_shadow_stats.rwx_write_faults;
-        return 1;
-    }
-    return 0;
-}
-
-int aarch64_shadow_unwatch(uint64_t guest_page) {
-    for (size_t i = 0; i < engine.watch_count; ++i) {
-        if (engine.watches[i].page == guest_page && engine.watches[i].protected) {
-            evict_watched_page(guest_page);
-            drop_return_stacks();
-            engine.host->protect(guest_page, FN_PAGE_SIZE, 1);
-            engine.watches[i].protected = 0;
-            return 1;
-        }
-    }
-    return 0;
+    return result == SHADOW_WATCH_RETRY ? AARCH64_WRITE_RETRY : 0;
 }
 
 static int page_is_immutable(const GuestMemory *memory, uint64_t guest_page) {
@@ -627,9 +529,10 @@ static AArch64ShadowPage *translate_page_locked(uint64_t guest_page) {
     const uint32_t *source = guest_memory_data(memory, guest_page);
     int immutable = page_is_immutable(memory, guest_page);
     int writable = guest_memory_prefix(memory, (GuestAddress){guest_page}, FN_CODE_SIZE, GUEST_WRITE) == FN_CODE_SIZE;
-    if (writable) arm_watch(guest_page & ~(uint64_t)(FN_PAGE_SIZE - 1));
-    if (engine.host->protect_shared &&
-        guest_memory_prefix(memory, (GuestAddress){guest_page}, 1, GUEST_SHARED) == 1 && arm_shared_locked())
+    if (writable && engine.host->watch) shadow_watch_arm(&engine.watch, guest_page & ~(uint64_t)(FN_PAGE_SIZE - 1));
+    if (engine.host->protect_shared && engine.host->watch &&
+        guest_memory_prefix(memory, (GuestAddress){guest_page}, 1, GUEST_SHARED) == 1 &&
+        shadow_watch_arm_shared(&engine.watch, guest_page))
         return NULL;
 
     size_t bucket = page_bucket_index(guest_page);
@@ -888,9 +791,7 @@ void aarch64_shadow_reset(void) {
     for (size_t i = 0; i < FN_TABLE_SIZE; ++i)
         atomic_store_explicit(&shadow_table[i], NULL, memory_order_release);
     memset(page_buckets, 0, sizeof(page_buckets));
-    engine.watch_count = 0;
-    engine.shared_count = 0;
-    engine.shared_state = SHARED_NONE;
+    shadow_watch_reset(&engine.watch);
     engine.static_bank = engine.jit_bank = NULL;
     for (CodeBank *bank = atomic_load(&engine.banks); bank; bank = atomic_load(&bank->next))
         retire_bank(bank);
@@ -899,12 +800,12 @@ void aarch64_shadow_reset(void) {
 }
 
 void aarch64_shadow_forked(int host_writes) {
-    engine.host_writers = host_writes ? 1 : 0;
+    // Shared mappings stay what they were across the fork: their watches are undone. The child's
+    // private memory has the guest's own protection.
+    shadow_watch_forked(&engine.watch);
+    engine.watch.host_writers = host_writes ? 1 : 0;
     host_scopes = host_writes ? 1 : 0;
     blocked_scopes = 0;
-    unprotect_shared_locked();
-    engine.shared_count = 0;
-    engine.shared_state = SHARED_NONE;
     for (size_t i = 0; i < FN_TABLE_SIZE; ++i)
         atomic_store_explicit(&shadow_table[i], NULL, memory_order_release);
     memset(page_buckets, 0, sizeof(page_buckets));
@@ -915,7 +816,6 @@ void aarch64_shadow_forked(int host_writes) {
     engine.sparse_pending = 0;
     engine.next_kick_ns = 0;
     engine.active = NULL;
-    engine.watch_count = 0;
     engine.patch_count = 0;
     // The forking thread's return stack holds the parent's banks: it starts over when the thread
     // enters translated code again.
@@ -925,15 +825,19 @@ void aarch64_shadow_forked(int host_writes) {
 
 size_t aarch64_shadow_format_stats(char *out, size_t size) {
     const AArch64ShadowStats *s = &aarch64_shadow_stats;
+    const ShadowWatchStats *w = &engine.watch.stats;
     int used = snprintf(out, size,
                         "pages=%llu indirect_misses=%llu direct_patches=%llu inline_sites=%llu inline_misses=%llu "
-                        "inline_skips=%llu reclaimed_banks=%llu rwx_write_faults=%llu invalidated_pages=%llu "
-                        "shared_drops=%llu",
+                        "inline_skips=%llu reclaimed_banks=%llu rwx_write_faults=%llu watch_replays=%llu "
+                        "watch_bursts=%llu watch_protections=%llu invalidated_pages=%llu shared_drops=%llu "
+                        "object_drops=%llu",
                         (unsigned long long)s->translated_pages, (unsigned long long)s->indirect_misses,
                         (unsigned long long)s->direct_patches, (unsigned long long)s->inline_sites,
                         (unsigned long long)s->inline_misses, (unsigned long long)s->inline_skips,
-                        (unsigned long long)s->reclaimed_banks, (unsigned long long)s->rwx_write_faults,
-                        (unsigned long long)s->invalidated_pages, (unsigned long long)s->shared_code_drops);
+                        (unsigned long long)s->reclaimed_banks, (unsigned long long)w->faults,
+                        (unsigned long long)w->replays, (unsigned long long)w->bursts,
+                        (unsigned long long)w->protections, (unsigned long long)s->invalidated_pages,
+                        (unsigned long long)w->shared_drops, (unsigned long long)w->object_drops);
 #if AARCH64_SHADOW_COUNTERS
     static const char *const kinds[AARCH64_COUNT_KINDS] = {
         "ret_stack", "ret_lookup", "ret_bank", "jump_inline", "jump_lookup", "jump_bank",

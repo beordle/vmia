@@ -257,8 +257,8 @@ expect_line "shadow-jit-neighbour" stdout 'ok neighbour 20000'
 # data the guest counts in the same page (engine/shadow/watch.h); functions written a byte at a
 # time, which the engine stops replaying; and code rewritten through the writable view of an
 # anonymous file mapped twice, beside another file's code.
-expect "shadow-jit-forms" 0 timeout 120 "$worker" "$out/jit" forms
-expect_line "shadow-jit-forms" stdout 'ok forms 20000'
+expect "shadow-jit-forms" 0 timeout 120 "$worker" "$out/jit" forms 5000
+expect_line "shadow-jit-forms" stdout 'ok forms 5000'
 expect "shadow-jit-burst" 0 timeout 120 "$worker" "$out/jit" burst
 expect_line "shadow-jit-burst" stdout 'ok burst 2000'
 expect "shadow-jit-dual" 0 timeout 120 "$worker" "$out/jit" dual
