@@ -7,7 +7,12 @@
 
 struct DarwinSemaphoreWait;
 struct DarwinWorkqueueWait;
-enum { DARWIN_PORT_RECEIVE, DARWIN_PORT_SEMAPHORE, DARWIN_PORT_VOUCHER, DARWIN_PORT_SERVICE, DARWIN_PORT_THREAD };
+struct DarwinMachPacket;
+struct DarwinMachWait;
+enum {
+    DARWIN_PORT_RECEIVE, DARWIN_PORT_SEMAPHORE, DARWIN_PORT_VOUCHER, DARWIN_PORT_SERVICE,
+    DARWIN_PORT_THREAD, DARWIN_PORT_SET,
+};
 
 typedef struct {
     uint64_t pc, sp, tls, registers[6];
@@ -15,11 +20,13 @@ typedef struct {
 
 typedef struct {
     uint64_t stack_bottom, pthread;
+    uint64_t workloop;
     uint32_t self_port, special_reply_port, priority, voucher;
 } DarwinAbiThread;
 
 typedef struct {
     DarwinKevent event;
+    uint64_t workloop;
     unsigned enabled, pending, subscribed_notes;
 } DarwinWorkqueueEvent;
 
@@ -31,7 +38,7 @@ typedef struct {
     unsigned memory_pressure_started;
     uint32_t pending[2][7];
     struct DarwinWorkqueueWait *idle;
-    DarwinWorkqueueEvent events[32];
+    DarwinWorkqueueEvent events[128];
 } DarwinWorkqueue;
 
 typedef struct {
@@ -39,14 +46,23 @@ typedef struct {
     int (*sysctl_read)(const char *name, void *data, size_t *size);
     int (*host_priorities)(int32_t result[8]);
     int (*timebase)(uint32_t result[2]);
+    uint64_t (*absolute_ticks)(void); // Same clock and units as the guest's mach_absolute_time.
     void (*entropy)(void *data, size_t size);
     int (*register_signature)(const GuestMemory *memory, int fd, uint64_t address);
     int (*root_device_status)(uint64_t *status);
     int (*map_shared_cache)(GuestMemory *memory, const uint64_t args[6], uint64_t *base);
     void (*unlock_before_wait)(void);
     void (*lock_after_wait)(void);
+    // Optional service transport. VMIA owns guest Mach names, rights, queues, and wakeups.
     int (*display_service_lookup)(enum DarwinDisplayService service, uint32_t *endpoint);
     int (*windowserver_connect)(uint32_t server, uint32_t *endpoint);
+    int (*display_exchange)(uint32_t endpoint, void *message, uint32_t sent, uint32_t capacity, uint32_t options);
+    void (*display_discard)(void *message);
+    int (*display_receiver_open)(uint32_t name, uint32_t *endpoint, uintptr_t *receiver);
+    int (*display_receiver_adopt)(uint32_t name, uint32_t endpoint, uintptr_t *receiver);
+    void (*display_receiver_close)(uintptr_t receiver);
+    int (*map_memory_entry)(uint32_t endpoint, uint64_t address, uint64_t size, uint64_t offset,
+                              uint32_t protection, uint32_t maximum);
     void (*service_release)(uint32_t endpoint);
     int (*thread_start)(struct KernelTask *parent, const DarwinThreadStart *start,
                         const DarwinAbiThread *thread);
@@ -56,12 +72,21 @@ typedef struct {
 // The guest name and rights are owned by VMIA. Only service entries carry an opaque host endpoint.
 typedef struct {
     uint64_t guard;
-    uint32_t name, options, queue_limit, send_refs;
+    uint32_t name, options, queue_limit, send_refs, send_once_refs;
     uint32_t kind;
     uint32_t endpoint, sequence;
+    uint64_t members; // Port sets hold one bit per slot in DarwinAbiState.ports.
+    uint32_t sets;    // Receive rights count the sets that contain them.
+    uint32_t timer;
+    uint64_t timer_expiration;
+    int64_t timer_deadline;
+    uintptr_t receiver;
     enum DarwinDisplayService service;
     int32_t count;
     struct DarwinSemaphoreWait *waiters;
+    struct DarwinMachPacket *messages, *last_message;
+    struct DarwinMachWait *receivers;
+    unsigned message_count, make_send_count;
 } DarwinPort;
 
 typedef struct {
@@ -85,5 +110,11 @@ void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin);
 uint32_t kernel_darwin_thread_port(DarwinAbiState *state);
 void kernel_darwin_discard_thread_port(DarwinAbiState *state, uint32_t name);
 int kernel_darwin_voucher_valid(DarwinAbiState *state, uint32_t name);
+DarwinPort *kernel_darwin_receive_port(DarwinAbiState *state, uint32_t name);
+int kernel_darwin_receive_message(struct KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
+                                   DarwinPort *port, uint64_t address,
+                                   uint32_t capacity, uint32_t options, uint32_t *size);
+int kernel_darwin_ingest_mach(struct KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
+                              uint32_t name, uintptr_t receiver, const void *message, uint32_t capacity);
 
 #endif

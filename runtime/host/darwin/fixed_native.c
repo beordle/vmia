@@ -614,6 +614,20 @@ int fixed_native_subscribe_memory_pressure(void) {
     return 0;
 }
 
+int fixed_native_ingest_mach(uint32_t name, uintptr_t receiver, const void *message, uint32_t capacity) {
+    int accepted = 0;
+    pthread_mutex_lock(engine.lock);
+    KernelTask *task = darwin_guest_process()->tasks;
+    if (task && engine.darwin_image) {
+        kernel_current = task;
+        accepted = kernel_darwin_ingest_mach(task, &darwin_guest_host, &darwin_guest_primitives,
+                                            name, receiver, message, capacity);
+        kernel_current = NULL;
+    }
+    pthread_mutex_unlock(engine.lock);
+    return accepted;
+}
+
 static int64_t fn_clone_thread(DarwinThread *parent, uint64_t next_pc, const KernelCloneArgs *request) {
     uint64_t flags = request->flags;
     const GuestMemory *memory = engine.memory;
@@ -772,6 +786,20 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     ++engine.syscalls;
 
     DarwinThreadStart continuation = {0};
+    if (engine.trace && number == -47 && (uint32_t)(arch->saved_x[4] >> 32) == DARWIN_BOOTSTRAP_LOOKUP &&
+        !(arch->saved_x[1] & UINT64_C(0x100000000))) {
+        char buffer[DARWIN_BOOTSTRAP_MESSAGE_MAX];
+        uint32_t length = (uint32_t)(arch->saved_x[2] >> 32);
+        if (length <= sizeof(buffer) && !guest_copy_in(engine.memory, arch->saved_x[0], buffer, length)) {
+            for (uint32_t i = 0; i + 10 < length; ++i) {
+                if (memcmp(buffer + i, "com.apple.", 10)) continue;
+                const char *end = memchr(buffer + i, 0, length - i);
+                if (end) dprintf(engine.diagnostic_fd, "elfrun guest bootstrap lookup %.*s\n",
+                                 (int)(end - (buffer + i)), buffer + i);
+                break;
+            }
+        }
+    }
     // A guest exec can replace the address space once the caller is the only guest thread.
     GuestSyscallResult result = {.value = -LINUX_EOPNOTSUPP};
     if (number != 59 || engine.threads == 1)
@@ -783,6 +811,11 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
                 (unsigned)(arch->saved_x[4] >> 32), (unsigned)arch->saved_x[3],
                 (unsigned)(arch->saved_x[3] >> 32), (unsigned)(arch->saved_x[5] >> 32),
                 (unsigned)arch->saved_x[6]);
+    if (engine.trace && number == -24 && result.value) {
+        uint32_t options[2];
+        if (!guest_copy_in(engine.memory, arch->saved_x[1], options, sizeof(options)))
+            dprintf(engine.diagnostic_fd, "elfrun Mach port construct flags=%#x qlimit=%u\n", options[0], options[1]);
+    }
     if (engine.trace && number == 521) {
         char reason[512];
         if (!guest_copy_string(engine.memory, arch->saved_x[4], reason, sizeof(reason)))
@@ -811,6 +844,10 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     const uint64_t carry = UINT64_C(1) << 29;
     if (number < 0) {
         arch->saved_x[0] = result.value < 0 ? KERN_NOT_SUPPORTED : (uint64_t)result.value;
+    } else if ((number == 515 || number == 516 || number == 544) && (arch->saved_x[0] & 0x1000000u)) {
+        arch->saved_nzcv &= ~carry;
+        arch->saved_x[0] = result.value < 0 ? (uint64_t)-(int64_t)darwin_abi_errno((int)-result.value) :
+                                             (uint64_t)result.value;
     } else if (result.value < 0) {
         arch->saved_nzcv |= carry;
         arch->saved_x[0] = (uint64_t)darwin_abi_errno((int)-result.value);

@@ -19,11 +19,12 @@ enum {
     DARWIN_VM_ALIAS_MASK = 0xff000000u,
     DARWIN_KERN_SUCCESS = 0, DARWIN_KERN_INVALID_ADDRESS = 1,
     DARWIN_KERN_PROTECTION_FAILURE = 2, DARWIN_KERN_NO_SPACE = 3,
-    DARWIN_KERN_INVALID_ARGUMENT = 4, DARWIN_KERN_NOT_SUPPORTED = 46,
-    DARWIN_KERN_ABORTED = 14, DARWIN_KERN_INVALID_NAME = 15,
+    DARWIN_KERN_INVALID_ARGUMENT = 4, DARWIN_KERN_FAILURE = 5, DARWIN_KERN_NOT_SUPPORTED = 46,
+    DARWIN_KERN_ALREADY_IN_SET = 11, DARWIN_KERN_NOT_IN_SET = 12,
+    DARWIN_KERN_ABORTED = 14, DARWIN_KERN_INVALID_NAME = 15, DARWIN_KERN_INVALID_RIGHT = 17,
     DARWIN_KERN_TERMINATED = 37, DARWIN_KERN_OPERATION_TIMED_OUT = 49,
     DARWIN_MACH_SEND_INVALID_DEST = 0x10000003, DARWIN_MACH_PORT_NULL = 0,
-    DARWIN_TASK_SELF = 0x103, DARWIN_HOST_SELF = 0x104, DARWIN_THREAD_SELF = 0x105,
+    DARWIN_TASK_SELF = 0x103, DARWIN_HOST_SELF = 0x104, DARWIN_THREAD_SELF = 0x10b,
     DARWIN_SYSTEM_CLOCK = 0x106, DARWIN_CALENDAR_CLOCK = 0x107,
     DARWIN_BOOTSTRAP = 0x108,
     DARWIN_CTL_MAXNAME = 12, DARWIN_PATH_MAX = 1024,
@@ -104,6 +105,23 @@ typedef struct {
     uint32_t bits, size, remote_port, local_port, voucher;
     int32_t id;
 } DarwinMachHeader;
+
+#pragma pack(push, 4)
+typedef struct {
+    uint32_t name, pad;
+    uint16_t reserved;
+    uint8_t disposition, type;
+} DarwinMachPortDescriptor;
+
+typedef struct {
+    uint64_t address;
+    uint8_t deallocate, copy, pad, type;
+    uint32_t size;
+} DarwinMachOolDescriptor;
+#pragma pack(pop)
+
+_Static_assert(sizeof(DarwinMachPortDescriptor) == 12, "Darwin Mach port descriptor");
+_Static_assert(sizeof(DarwinMachOolDescriptor) == 16, "Darwin Mach OOL descriptor");
 
 typedef struct {
     DarwinMachHeader header;

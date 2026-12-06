@@ -5,7 +5,7 @@ set -eu
 unset ELFRUN_WRITABLE_ROOT
 
 if [ "$#" -ne 3 ]; then
-    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|bootstrap|windowserver|screens|appkit|overlay|launchd" >&2
+    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|bootstrap|windowserver|mach|notify|screens|appkit|overlay|launchd" >&2
     exit 2
 fi
 elfrun=$1
@@ -48,6 +48,10 @@ bootstrap)
 windowserver)
     xcrun clang -arch arm64 -O2 "$fixtures/darwin_windowserver_child.c" -o "$out/root/windowserver-child"
     exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/windowserver-child"
+    ;;
+mach|notify)
+    xcrun clang -arch arm64 -O2 "$fixtures/darwin_${mode}_child.c" -o "$out/root/$mode-child"
+    exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/$mode-child"
     ;;
 screens)
     xcrun clang -arch arm64 -O2 "$fixtures/darwin_screens_child.c" -framework CoreGraphics \

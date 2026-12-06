@@ -131,7 +131,7 @@ KernelCloneArgs kernel_clone_fork(int vfork) {
 
 void kernel_task_clone(KernelTask *child, const KernelTask *parent) {
     *child = (KernelTask){.process = parent->process, .signal_mask = parent->signal_mask, .cred = parent->cred,
-                          .has_cred = parent->has_cred, .perf = parent->perf};
+                          .has_cred = parent->has_cred, .secure_exec = parent->secure_exec, .perf = parent->perf};
     memcpy(child->comm, parent->comm, sizeof(child->comm)); // the host's new thread has its creator's too
     atomic_store(&child->seccomp, kernel_seccomp_retain(atomic_load(&parent->seccomp)));
     atomic_store(&child->seccomp_sync_nnp, atomic_load(&parent->seccomp_sync_nnp));

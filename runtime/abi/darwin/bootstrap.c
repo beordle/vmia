@@ -27,12 +27,13 @@ const char *darwin_display_service_name(enum DarwinDisplayService service) {
     case DARWIN_DISPLAY_WINDOWSERVER_ACTIVE: return "com.apple.windowserver.active";
     case DARWIN_DISPLAY_WINDOWSERVER: return "com.apple.windowserver";
     case DARWIN_DISPLAY_CA_RENDER_SERVER: return "com.apple.CARenderServer";
+    case DARWIN_DISPLAY_NOTIFICATION: return "com.apple.system.notification_center";
     default: return NULL;
     }
 }
 
 static enum DarwinDisplayService display_service(const char *name) {
-    for (int service = DARWIN_DISPLAY_WINDOWSERVER_ACTIVE; service <= DARWIN_DISPLAY_CA_RENDER_SERVER; ++service)
+    for (int service = DARWIN_DISPLAY_WINDOWSERVER_ACTIVE; service <= DARWIN_DISPLAY_NOTIFICATION; ++service)
         if (!strcmp(name, darwin_display_service_name((enum DarwinDisplayService)service)))
             return (enum DarwinDisplayService)service;
     return DARWIN_DISPLAY_NONE;

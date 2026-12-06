@@ -6,9 +6,12 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/mach_vm.h>
 #include <servers/bootstrap.h>
+#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include <sys/sysctl.h>
@@ -54,6 +57,8 @@ static int host_display_service_lookup(enum DarwinDisplayService service, uint32
     if (!name) return DARWIN_BOOTSTRAP_UNKNOWN_SERVICE;
     mach_port_t port = MACH_PORT_NULL;
     kern_return_t result = bootstrap_look_up(bootstrap_port, name, &port);
+    const char *trace = getenv("ELFRUN_TRACE");
+    if (trace && !strcmp(trace, "1")) fprintf(stderr, "elfrun host bootstrap %s -> %d\n", name, result);
     if (result != KERN_SUCCESS) return result;
     if (!MACH_PORT_VALID(port)) return DARWIN_BOOTSTRAP_UNKNOWN_SERVICE;
     *endpoint = port;
@@ -62,6 +67,102 @@ static int host_display_service_lookup(enum DarwinDisplayService service, uint32
 
 static void host_service_release(uint32_t endpoint) {
     mach_port_deallocate(mach_task_self(), endpoint);
+}
+
+static int host_display_exchange(uint32_t endpoint, void *message, uint32_t sent, uint32_t capacity,
+                                 uint32_t options) {
+    mach_msg_header_t *header = message;
+    mach_port_t reply = MACH_PORT_NULL;
+    mach_port_options_t allocation = {.flags = MPO_REPLY_PORT};
+    kern_return_t result;
+    if (capacity) {
+        result = mach_port_construct(mach_task_self(), &allocation, 0, &reply);
+        if (result) return result;
+    }
+
+    header->msgh_bits = (header->msgh_bits & MACH_MSGH_BITS_COMPLEX) |
+                        MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, capacity ? MACH_MSG_TYPE_MAKE_SEND_ONCE : 0);
+    header->msgh_remote_port = endpoint;
+    header->msgh_local_port = reply;
+    header->msgh_voucher_port = MACH_PORT_NULL;
+    if (!capacity) return mach_msg(header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sent, 0, 0, 1000, MACH_PORT_NULL);
+    mach_msg_option_t trailer = options & MACH_RCV_TRAILER_MASK;
+    result = mach_msg(header, MACH_SEND_MSG | MACH_RCV_MSG | MACH_SEND_TIMEOUT | MACH_RCV_TIMEOUT | trailer,
+                      sent, capacity, reply, 1000, MACH_PORT_NULL);
+    mach_port_destruct(mach_task_self(), reply, 0, 0);
+    if (!result) header->msgh_local_port = MACH_PORT_NULL;
+    return result;
+}
+
+static void host_display_discard(void *message) {
+    mach_msg_destroy(message);
+}
+
+typedef struct {
+    dispatch_source_t source;
+    mach_port_t endpoint;
+    uint32_t guest_name;
+} DisplayReceiver;
+
+static void display_receive(void *context) {
+    DisplayReceiver *receiver = context;
+    const size_t capacity = 64 * 1024 + sizeof(mach_msg_max_trailer_t);
+    mach_msg_header_t *header = malloc(capacity);
+    if (!header) return;
+    while (!dispatch_source_testcancel(receiver->source)) {
+        mach_msg_option_t options = MACH_RCV_MSG | MACH_RCV_TIMEOUT | MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT);
+        if (mach_msg(header, options, 0, (mach_msg_size_t)capacity, receiver->endpoint, 0, MACH_PORT_NULL)) break;
+        if (!fixed_native_ingest_mach(receiver->guest_name, (uintptr_t)receiver, header, (uint32_t)capacity))
+            mach_msg_destroy(header);
+    }
+    free(header);
+}
+
+static void display_receiver_cancelled(void *context) {
+    DisplayReceiver *receiver = context;
+    mach_port_destruct(mach_task_self(), receiver->endpoint, 0, 0);
+    dispatch_release(receiver->source);
+    free(receiver);
+}
+
+static int host_display_receiver_adopt(uint32_t name, uint32_t endpoint, uintptr_t *handle) {
+    DisplayReceiver *receiver = calloc(1, sizeof(*receiver));
+    if (!receiver) return KERN_RESOURCE_SHORTAGE;
+    receiver->endpoint = endpoint;
+    receiver->source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_RECV, receiver->endpoint, 0,
+                                              dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0));
+    if (!receiver->source) {
+        free(receiver);
+        return KERN_RESOURCE_SHORTAGE;
+    }
+    receiver->guest_name = name;
+    dispatch_set_context(receiver->source, receiver);
+    dispatch_source_set_event_handler_f(receiver->source, display_receive);
+    dispatch_source_set_cancel_handler_f(receiver->source, display_receiver_cancelled);
+    *handle = (uintptr_t)receiver;
+    dispatch_activate(receiver->source);
+    return KERN_SUCCESS;
+}
+
+static int host_display_receiver_open(uint32_t name, uint32_t *endpoint, uintptr_t *handle) {
+    mach_port_options_t allocation = {0};
+    kern_return_t result = mach_port_construct(mach_task_self(), &allocation, 0, endpoint);
+    if (result) return result;
+    result = host_display_receiver_adopt(name, *endpoint, handle);
+    if (result) mach_port_destruct(mach_task_self(), *endpoint, 0, 0);
+    return result;
+}
+
+static void host_display_receiver_close(uintptr_t handle) {
+    DisplayReceiver *receiver = (DisplayReceiver *)handle;
+    dispatch_source_cancel(receiver->source);
+}
+
+static int host_map_memory_entry(uint32_t endpoint, uint64_t address, uint64_t size, uint64_t offset,
+                                   uint32_t protection, uint32_t maximum) {
+    mach_vm_address_t target = address;
+    return mach_vm_map(mach_task_self(), &target, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                       endpoint, offset, FALSE, (vm_prot_t)protection, (vm_prot_t)maximum, VM_INHERIT_SHARE);
 }
 
 static int host_windowserver_connect(uint32_t server, uint32_t *endpoint) {
@@ -103,6 +204,7 @@ const DarwinHost darwin_guest_primitives = {
     .sysctl_read = host_sysctl,
     .host_priorities = host_priorities,
     .timebase = host_timebase,
+    .absolute_ticks = mach_absolute_time,
     .entropy = arc4random_buf,
     .register_signature = host_register_signature,
     .root_device_status = darwin_guest_root_device_status,
@@ -111,6 +213,12 @@ const DarwinHost darwin_guest_primitives = {
     .lock_after_wait = darwin_guest_lock_after_wait,
     .display_service_lookup = host_display_service_lookup,
     .windowserver_connect = host_windowserver_connect,
+    .display_exchange = host_display_exchange,
+    .display_discard = host_display_discard,
+    .display_receiver_open = host_display_receiver_open,
+    .display_receiver_adopt = host_display_receiver_adopt,
+    .display_receiver_close = host_display_receiver_close,
+    .map_memory_entry = host_map_memory_entry,
     .service_release = host_service_release,
     .thread_start = fixed_native_start_darwin_thread,
     .memory_pressure_subscribe = fixed_native_subscribe_memory_pressure,
