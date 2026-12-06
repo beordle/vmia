@@ -4,6 +4,7 @@
 #include "control.h"
 #include "broker.h"
 #include "dir_fs.h"
+#include "fork.h"
 #include "snapshot.h"
 #include "../../core/net/dns.h"
 
@@ -23,9 +24,14 @@ typedef struct {
     size_t length;
 } CommandLine;
 
+// The sandbox `elfrun run` starts the worker in (--sandbox): an AppContainer, the default, or
+// none, which the caller asks for by name.
+typedef enum { SANDBOX_APPCONTAINER, SANDBOX_NONE } SandboxMode;
+
 // What `elfrun run` starts: the worker's options, and the sandbox the worker runs in.
 typedef struct {
     WindowsWorkerOptions worker;
+    SandboxMode sandbox;
     int network;
     int audio;
     WindowsSerialConfig serial;
@@ -72,8 +78,8 @@ static HANDLE open_readonly(const wchar_t *path, BOOL inherit) {
     return CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, &security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 }
 
-// Whether this process, a worker, runs in the sandbox its launcher made: an AppContainer, or none
-// in the engine-test build.
+// Whether this process, a worker, runs in an AppContainer; always, in the engine-test build, which
+// runs its workers in none.
 static int in_sandbox(void) {
 #ifdef ELF_RUNTIME_ENGINE_TEST
     return 1;
@@ -105,10 +111,13 @@ static int read_handle(const wchar_t *text, HANDLE *out) {
     return 1;
 }
 
-// The instance's first worker, or a probe, which the launcher started in its sandbox.
+// The instance's first worker, or a probe, which the launcher started in its sandbox: an
+// AppContainer, unless the worker's options say the launcher started it in none.
 static int sandbox_worker(int argc, wchar_t **argv) {
-    if (!in_sandbox()) return report("worker requires an AppContainer token", ERROR_ACCESS_DENIED);
-    if (argc == 3 && !wcscmp(argv[1], L"--probe")) return probe_file(argv[2]);
+    if (argc == 3 && !wcscmp(argv[1], L"--probe")) {
+        if (!in_sandbox()) return report("worker requires an AppContainer token", ERROR_ACCESS_DENIED);
+        return probe_file(argv[2]);
+    }
     HANDLE section;
     if (argc != 3 || wcscmp(argv[1], L"--worker") || !read_handle(argv[2], &section) ||
         section == INVALID_HANDLE_VALUE)
@@ -116,6 +125,8 @@ static int sandbox_worker(int argc, wchar_t **argv) {
     WindowsWorkerOptions options;
     DWORD error = windows_worker_options_read(section, &options);
     if (error) return report("read worker options", error);
+    if (!options.unsandboxed && !in_sandbox()) return report("worker requires an AppContainer token", ERROR_ACCESS_DENIED);
+    windows_snapshot_set_unsandboxed(options.unsandboxed);
     return windows_run_worker(&options);
 }
 
@@ -169,10 +180,10 @@ static void worker_environment(wchar_t block[WORKER_ENVIRONMENT_CHARS]) {
     if (!used) block[1] = 0; // an empty block ends in two NULs
 }
 
-// Starts the worker in the AppContainer `sid` (NULL: in none, the engine-test build): with
-// `launch`, to run a guest as the first process of a new instance, whose broker this process is
-// (host/win32/broker.h) for as long as the worker runs; without, to probe that it cannot open the
-// host file `probe`.
+// Starts the worker in the AppContainer `sid` (NULL: in none, as --sandbox=none and the engine-test
+// build do): with `launch`, to run a guest as the first process of a new instance, whose broker
+// this process is (host/win32/broker.h) for as long as the worker runs; without, to probe that it
+// cannot open the host file `probe`.
 static int spawn_worker(PSID sid, wchar_t *folder, wchar_t *program, const Launch *launch,
                         const WindowsWorkerOptions *settings, const wchar_t *probe, HANDLE *started) {
     HANDLE options = NULL;
@@ -307,6 +318,7 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
     int grouped = 0;
     if (launch) {
         worker = launch->worker;
+        worker.unsandboxed = sid == NULL;
         if (worker.snapshot != INVALID_HANDLE_VALUE) {
             const void *data;
             size_t size;
@@ -389,12 +401,16 @@ static int run_sandbox(const Launch *launch, const wchar_t *probe) {
     return result;
 }
 
-// A fork child (host/win32/fork.h), which its parent worker started, in the parent's sandbox.
+// A fork child (host/win32/fork.h), which its parent worker started, in the parent's sandbox: an
+// AppContainer, unless the parent's snapshot says it ran in none.
 static int fork_worker(int argc, wchar_t **argv) {
-    if (!in_sandbox()) return report("worker requires an AppContainer token", ERROR_ACCESS_DENIED);
     HANDLE section;
     if (argc != 3 || !read_handle(argv[2], &section) || section == INVALID_HANDLE_VALUE)
         return report("invalid fork arguments", ERROR_INVALID_PARAMETER);
+    int unsandboxed = windows_snapshot_unsandboxed(section);
+    if (unsandboxed < 0) return report("read fork snapshot", ERROR_INVALID_DATA);
+    if (!unsandboxed && !in_sandbox()) return report("worker requires an AppContainer token", ERROR_ACCESS_DENIED);
+    windows_snapshot_set_unsandboxed(unsandboxed);
     return windows_run_fork(section);
 }
 
@@ -607,7 +623,7 @@ static int parse_dns(const wchar_t *value, WindowsWorkerOptions *worker) {
 static const char USAGE[] =
     "usage: elfrun run [--network] [--egress SETTING] [--dns RULES] [--cpu=BASELINE]\n"
     "                  [--insn-policy POLICY] [--rootfs PACK [--rootfs-writable | --rootfs-upper HOST_DIR]]\n"
-    "                  [--user UID[:GID]] [--allow-setuid]\n"
+    "                  [--user UID[:GID]] [--allow-setuid] [--sandbox=appcontainer|none]\n"
     "                  [--interp GUEST_PATH HOST_ELF] [--argv0 NAME] [--exec GUEST_PATH HOST_ELF] [--env-clear]\n"
     "                  [--env NAME[=VALUE]]... [--mount /GUEST=HOST_DIR[:ro|:immutable]] [--trace[=CATEGORIES]]\n"
     "                  [--audio] [--stats] [--serial COMn /dev/ttyUSBn]...\n"
@@ -642,7 +658,10 @@ static const char USAGE[] =
     "file system at /GUEST here (such as the --rootfs pack at /) for the snapshot's, whatever it was.\n"
     "--user runs the guest as UID (and GID, by default the same) instead of root, and is the owner of the\n"
     "host's files that record none (%ELFRUN_USER% by default); --allow-setuid lets execve honor set-user-ID\n"
-    "and set-group-ID bits (%ELFRUN_ALLOW_SETUID%=1 by default).\n";
+    "and set-group-ID bits (%ELFRUN_ALLOW_SETUID%=1 by default).\n"
+    "--sandbox says where the worker runs: in a new AppContainer (appcontainer, the default; elfrun\n"
+    "fails when Windows cannot make one), or in none, with this user's access to the host, for a\n"
+    "Windows without AppContainers; only a guest you trust should run that way.\n";
 
 // The identity options' defaults, from this process's environment: ELFRUN_USER and
 // ELFRUN_ALLOW_SETUID, as the Linux and macOS workers read them. Returns 0, or the status to exit
@@ -670,7 +689,7 @@ static int parse_run(RunRequest *request, int argc, wchar_t **argv) {
         .instance = INVALID_HANDLE_VALUE, .snapshot = INVALID_HANDLE_VALUE,
         .control = INVALID_HANDLE_VALUE,
     };
-    int program = 2, clear_environment = 0;
+    int program = 2, clear_environment = 0, sandbox_given = 0;
     wchar_t *guest_name = NULL;
     // The --env options apply after the caller's environment, in their order.
     const wchar_t **env_options = calloc((size_t)argc, sizeof(*env_options));
@@ -693,6 +712,13 @@ static int parse_run(RunRequest *request, int argc, wchar_t **argv) {
             }
         } else if (!wcscmp(option, L"--stats")) {
             worker->stats = 1;
+        } else if (!wcsncmp(option, L"--sandbox=", 10)) {
+            const wchar_t *mode = option + 10;
+            if (sandbox_given) error = report("expected one --sandbox", ERROR_INVALID_PARAMETER);
+            else if (!wcscmp(mode, L"appcontainer")) request->launch.sandbox = SANDBOX_APPCONTAINER;
+            else if (!wcscmp(mode, L"none")) request->launch.sandbox = SANDBOX_NONE;
+            else error = report("--sandbox must be appcontainer or none", ERROR_INVALID_PARAMETER);
+            sandbox_given = 1;
         } else if (!wcscmp(option, L"--rootfs-writable")) {
             worker->rootfs_writable = 1;
         } else if (!wcscmp(option, L"--allow-setuid")) {
@@ -830,16 +856,14 @@ static int parse_run(RunRequest *request, int argc, wchar_t **argv) {
     return 0;
 }
 
-#ifdef ELF_RUNTIME_ENGINE_TEST
-// The engine-test build starts the worker as the sandboxed build does, but without a sandbox:
-// this executable, in no AppContainer.
+// Starts the worker as run_sandbox does, but without a sandbox: this executable, in no
+// AppContainer. For --sandbox=none, and for every run of the engine-test build.
 static int run_unsandboxed(const Launch *launch) {
     wchar_t program[ARGUMENT_LIMIT];
     DWORD count = GetModuleFileNameW(NULL, program, ARGUMENT_LIMIT);
     if (!count || count == ARGUMENT_LIMIT) return report("locate launcher executable", GetLastError());
     return launch_worker(NULL, NULL, program, launch, NULL);
 }
-#endif
 
 int wmain(int argc, wchar_t **argv) {
     if (argc >= 2 && !wcscmp(argv[1], L"--fork")) return fork_worker(argc, argv);
@@ -864,7 +888,14 @@ int wmain(int argc, wchar_t **argv) {
 #ifdef ELF_RUNTIME_ENGINE_TEST
     if (!result) result = run_unsandboxed(&request.launch);
 #else
-    if (!result) result = run_sandbox(&request.launch, NULL);
+    if (!result && request.launch.sandbox == SANDBOX_NONE) {
+        fputs("elfrun: --sandbox=none: the worker runs without an AppContainer; the guest has this "
+              "user's access to the host\n", stderr);
+        fflush(stderr);
+        result = run_unsandboxed(&request.launch);
+    } else if (!result) {
+        result = run_sandbox(&request.launch, NULL);
+    }
 #endif
     close_request(&request);
     return result;
