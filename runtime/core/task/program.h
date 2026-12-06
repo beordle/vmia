@@ -14,6 +14,7 @@
 #include "core/mm/image.h"
 
 typedef struct {
+    int darwin_macho; // Darwin exec adapter supplies the image and initial stack.
     KernelExec exec;  // the program file, argv and envp (sys_exec.h)
     ElfImage image;   // planned from exec.contents
     KernelFileBytes interpreter_contents;
@@ -34,6 +35,7 @@ static inline KernelImageFile kernel_program_interpreter_image(const KernelProgr
 // -LINUX_ENOEXEC for a program that is not a `machine` ELF executable, -LINUX_ELIBBAD for such an
 // interpreter, or the errno of reading it. The caller releases `program` either way.
 int kernel_program_prepare(KernelFiles *files, GuestMachine machine, KernelProgram *program);
+int kernel_program_prepare_darwin(KernelFiles *files, KernelProgram *program);
 void kernel_program_release(KernelProgram *program);
 
 // The host has loaded `program`: the files' contents go (and the interpreter's file), while what

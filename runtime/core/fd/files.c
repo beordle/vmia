@@ -590,6 +590,7 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
             continue;
         }
         if (!error && type == 0120000) {
+            if (flags & KERNEL_PATH_NO_SYMLINKS) return -LINUX_ELOOP;
             // A magic link opens what it names, which only its file system can do.
             if (last && !by_node && ask_stat(at, name, 0, &status) == KERNEL_FS_STAT_OPENED) {
                 if ((error = push(at, name))) return error;

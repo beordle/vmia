@@ -1,0 +1,59 @@
+#include "cache.h"
+#include "core/errno_map.h"
+
+#include <string.h>
+
+typedef struct {
+    uint32_t version, page_size, page_count;
+    uint64_t value_add;
+    uint16_t page_start[];
+} CacheSlideV5;
+
+_Static_assert(sizeof(CacheFile) == 12, "Darwin shared_file_np");
+_Static_assert(sizeof(CacheMapping) == 48, "Darwin shared_file_mapping_slide_np");
+_Static_assert(offsetof(CacheSlideV5, page_start) == 24, "dyld cache v5 slide info");
+
+int darwin_cache_rebase_v5(unsigned char *segment, size_t size, const unsigned char *info, size_t info_size,
+                          uint64_t first, uintptr_t mapped, uint64_t span,
+                           DarwinCacheSign sign) {
+    CacheSlideV5 header;
+    const size_t prefix = offsetof(CacheSlideV5, page_start);
+    if (info_size < prefix) return -LINUX_ENOEXEC;
+    // Apple packs the successive slide records at two-byte boundaries in __LINKEDIT.
+    memcpy(&header, info, prefix);
+    if (header.version != 5 || (header.page_size != 4096 && header.page_size != 16384) ||
+        header.page_count > (info_size - prefix) / sizeof(uint16_t) ||
+        header.page_count > size / header.page_size || header.value_add < first ||
+        header.value_add - first >= span)
+        return -LINUX_ENOEXEC;
+    for (uint32_t page = 0; page < header.page_count; ++page) {
+        uint16_t start_offset;
+        memcpy(&start_offset, info + prefix + page * sizeof(start_offset), sizeof(start_offset));
+        if (start_offset == UINT16_MAX) continue;
+        size_t offset = start_offset;
+        unsigned char *start = segment + (size_t)page * header.page_size;
+        for (;;) {
+            if (offset > header.page_size - sizeof(uint64_t)) return -LINUX_ENOEXEC;
+            unsigned char *location = start + offset;
+            uint64_t word;
+            memcpy(&word, location, sizeof(word));
+            uint64_t target_off = header.value_add - first + (word & ((UINT64_C(1) << 34) - 1));
+            if (target_off >= span) return -LINUX_ENOEXEC;
+            uint64_t target = mapped + target_off;
+            if (word >> 63) {
+                uint64_t diversity = (word >> 34) & 0xffff;
+                uint64_t modifier = diversity;
+                if (word & (UINT64_C(1) << 50))
+                    modifier = ((uintptr_t)location & UINT64_C(0x0000ffffffffffff)) | (diversity << 48);
+                target = sign(target, modifier, (word >> 51) & 1);
+            } else {
+                target |= ((word >> 34) & 0xff) << 56;
+            }
+            memcpy(location, &target, sizeof(target));
+            size_t next = (size_t)((word >> 52) & 0x7ff);
+            if (!next) break;
+            offset += next * sizeof(uint64_t);
+        }
+    }
+    return 0;
+}

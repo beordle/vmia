@@ -9,6 +9,8 @@
 #include "core/snapshot/snapshot.h"
 
 extern GuestHost darwin_guest_host;
+void darwin_guest_unlock_for_wait(void);
+void darwin_guest_lock_after_wait(void);
 void darwin_guest_child_notice(void *context, const KernelPidNotice *notice);
 void darwin_guest_service_children(void);
 void darwin_guest_after_fork_ready(void);

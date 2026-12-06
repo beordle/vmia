@@ -1,0 +1,251 @@
+#include "macho.h"
+#include "wire.h"
+#include "core/errno_map.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define MH_MAGIC_64 0xfeedfacfu
+#define FAT_CIGAM 0xbebafecau
+#define FAT_CIGAM_64 0xbfbafecau
+#define LC_MAIN 0x80000028u
+enum {
+    CPU_TYPE_ARM64 = 0x0100000c,
+    ARM_THREAD_STATE64 = 6, ARM_THREAD_STATE64_COUNT = 68,
+    LC_SEGMENT_64 = 0x19, LC_UNIXTHREAD = 5, LC_LOAD_DYLINKER = 0xe,
+    VM_PROT_READ = 1, VM_PROT_WRITE = 2, VM_PROT_EXECUTE = 4,
+};
+
+typedef struct { uint32_t magic, count; } FatHeader;
+typedef struct { uint32_t cpu, subtype, offset, size, align; } FatArch;
+typedef struct {
+    uint32_t cpu, subtype;
+    uint64_t offset, size;
+    uint32_t align, reserved;
+} FatArch64;
+typedef struct {
+    uint32_t magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved;
+} MachHeader;
+typedef struct { uint32_t cmd, cmdsize; } LoadCommand;
+typedef struct {
+    uint32_t cmd, cmdsize;
+    char name[16];
+    uint64_t vmaddr, vmsize, fileoff, filesize;
+    uint32_t maxprot, initprot, nsects, flags;
+} SegmentCommand;
+typedef struct { uint32_t cmd, cmdsize; uint64_t entryoff, stacksize; } EntryCommand;
+typedef struct { uint32_t cmd, cmdsize, name_offset; } DylinkerCommand;
+
+_Static_assert(sizeof(MachHeader) == 32 && sizeof(SegmentCommand) == 72, "Mach-O wire sizes");
+_Static_assert(sizeof(FatArch) == 20 && sizeof(FatArch64) == 32, "Mach-O fat slice sizes");
+
+static int in_file(uint64_t off, uint64_t len, size_t size) {
+    return off <= size && len <= size - off;
+}
+
+static uint32_t word(const unsigned char *data) {
+    uint32_t value;
+    memcpy(&value, data, sizeof(value));
+    return value;
+}
+
+int darwin_macho_candidate(const unsigned char *bytes, size_t length) {
+    if (length < sizeof(uint32_t)) return 0;
+    uint32_t magic = word(bytes);
+    return magic == MH_MAGIC_64 || magic == FAT_CIGAM || magic == FAT_CIGAM_64;
+}
+
+static int arm64_slice(const unsigned char *data, size_t size, size_t *start, size_t *length) {
+    if (size < sizeof(uint32_t)) return 0;
+    uint32_t magic = word(data);
+    if (magic == MH_MAGIC_64) {
+        *start = 0;
+        *length = size;
+        return 1;
+    }
+    if (magic != FAT_CIGAM && magic != FAT_CIGAM_64) return 0;
+    if (size < sizeof(FatHeader)) return 0;
+    size_t stride = magic == FAT_CIGAM ? sizeof(FatArch) : sizeof(FatArch64);
+    uint32_t count = __builtin_bswap32(word(data + sizeof(uint32_t)));
+    if (count > (size - sizeof(FatHeader)) / stride) return 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const unsigned char *record = data + sizeof(FatHeader) + i * stride;
+        if (__builtin_bswap32(word(record)) != CPU_TYPE_ARM64) continue;
+        uint64_t offset, slice_size;
+        if (magic == FAT_CIGAM) {
+            FatArch arch;
+            memcpy(&arch, record, sizeof(arch));
+            offset = __builtin_bswap32(arch.offset);
+            slice_size = __builtin_bswap32(arch.size);
+        } else {
+            FatArch64 arch;
+            memcpy(&arch, record, sizeof(arch));
+            offset = __builtin_bswap64(arch.offset);
+            slice_size = __builtin_bswap64(arch.size);
+        }
+        if (!in_file(offset, slice_size, size)) return 0;
+        *start = (size_t)offset;
+        *length = (size_t)slice_size;
+        return 1;
+    }
+    return 0;
+}
+
+// Plan Mach-O segments in the existing image loader's format. phdr holds the Mach header address;
+// unlike an ELF phdr, it is the start of the file-backed __TEXT mapping.
+int darwin_macho_plan(const unsigned char *bytes, size_t length, unsigned type, ElfImage *plan) {
+    size_t offset, size;
+    if (!arm64_slice(bytes, length, &offset, &size) || size < sizeof(MachHeader))
+        return -LINUX_ENOEXEC;
+    const unsigned char *data = bytes + offset;
+    MachHeader header;
+    memcpy(&header, data, sizeof(header));
+    if (header.magic != MH_MAGIC_64 || header.cputype != CPU_TYPE_ARM64 || header.filetype != type ||
+        !in_file(sizeof(header), header.sizeofcmds, size) ||
+        !header.ncmds || header.ncmds > header.sizeofcmds / sizeof(LoadCommand))
+        return -LINUX_ENOEXEC;
+
+    plan->regions = calloc(header.ncmds, sizeof(*plan->regions));
+    plan->file_segments = calloc(header.ncmds, sizeof(*plan->file_segments));
+    if (!plan->regions || !plan->file_segments) return -LINUX_ENOMEM;
+    const unsigned char *cursor = data + sizeof(header);
+    const unsigned char *end = cursor + header.sizeofcmds;
+    uint64_t previous_end = 0, entry_offset = 0;
+    int have_header = 0, have_entry = 0, entry_in_file = 0;
+    for (uint32_t i = 0; i < header.ncmds; ++i) {
+        LoadCommand lc;
+        if ((size_t)(end - cursor) < sizeof(lc)) return -LINUX_ENOEXEC;
+        memcpy(&lc, cursor, sizeof(lc));
+        if (lc.cmdsize < sizeof(lc) || lc.cmdsize > (size_t)(end - cursor) || (lc.cmdsize & 7))
+            return -LINUX_ENOEXEC;
+        if (lc.cmd == LC_SEGMENT_64) {
+            SegmentCommand seg;
+            if (lc.cmdsize < sizeof(seg)) return -LINUX_ENOEXEC;
+            memcpy(&seg, cursor, sizeof(seg));
+            if (seg.vmsize && seg.initprot) {
+                const uint64_t mask = 16383;
+                if (seg.initprot & ~(VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE) ||
+                    (seg.vmaddr & mask) || seg.vmaddr < previous_end ||
+                    seg.vmsize > INT64_MAX - mask || seg.vmaddr > INT64_MAX - mask - seg.vmsize ||
+                    seg.filesize > seg.vmsize || !in_file(seg.fileoff, seg.filesize, size))
+                    return -LINUX_ENOEXEC;
+                size_t j = plan->region_count++;
+                unsigned access = (seg.initprot & VM_PROT_READ ? GUEST_READ : 0) |
+                                  (seg.initprot & VM_PROT_WRITE ? GUEST_WRITE : 0) |
+                                  (seg.initprot & VM_PROT_EXECUTE ? GUEST_EXEC : 0);
+                plan->regions[j] = (GuestRegion){.start = {seg.vmaddr}, .size = seg.vmsize, .permissions = access};
+                plan->file_segments[j] = (struct ElfFileSegment){offset + seg.fileoff, seg.filesize};
+                previous_end = (seg.vmaddr + seg.vmsize + mask) & ~mask;
+                if (!seg.fileoff && seg.filesize >= sizeof(header) + header.sizeofcmds) {
+                    plan->phdr.value = seg.vmaddr;
+                    have_header = 1;
+                }
+            }
+        } else if (lc.cmd == LC_MAIN) {
+            EntryCommand entry;
+            if (lc.cmdsize < sizeof(entry) || have_entry || type != DARWIN_MH_EXECUTE) return -LINUX_ENOEXEC;
+            memcpy(&entry, cursor, sizeof(entry));
+            entry_offset = entry.entryoff;
+            have_entry = entry_in_file = 1;
+        } else if (lc.cmd == LC_UNIXTHREAD) {
+            // arm_thread_state64_t places PC after x0..x28, fp, lr and sp.
+            const size_t pc_offset = sizeof(lc) + 2 * sizeof(uint32_t) + 32 * sizeof(uint64_t);
+            if (lc.cmdsize < pc_offset + sizeof(uint64_t) || have_entry ||
+                word(cursor + sizeof(lc)) != ARM_THREAD_STATE64 ||
+                word(cursor + sizeof(lc) + sizeof(uint32_t)) != ARM_THREAD_STATE64_COUNT)
+                return -LINUX_ENOEXEC;
+            memcpy(&plan->entry.value, cursor + pc_offset, sizeof(plan->entry.value));
+            have_entry = 1;
+        } else if (lc.cmd == LC_LOAD_DYLINKER) {
+            DylinkerCommand linker;
+            if (lc.cmdsize < sizeof(linker) || plan->interpreter || type != DARWIN_MH_EXECUTE)
+                return -LINUX_ENOEXEC;
+            memcpy(&linker, cursor, sizeof(linker));
+            if (linker.name_offset < sizeof(linker) || linker.name_offset >= lc.cmdsize)
+                return -LINUX_ENOEXEC;
+            const char *path = (const char *)cursor + linker.name_offset;
+            if (*path != '/' || !memchr(path, 0, lc.cmdsize - linker.name_offset))
+                return -LINUX_ENOEXEC;
+            size_t path_size = strlen(path) + 1;
+            plan->interpreter = malloc(path_size);
+            if (!plan->interpreter) return -LINUX_ENOMEM;
+            memcpy(plan->interpreter, path, path_size);
+        }
+        cursor += lc.cmdsize;
+    }
+    if (cursor != end || !have_header || !have_entry || !plan->region_count) return -LINUX_ENOEXEC;
+    for (size_t i = 0; i < plan->region_count; ++i) {
+        const GuestRegion *segment = &plan->regions[i];
+        const struct ElfFileSegment *file_segment = &plan->file_segments[i];
+        if (!(segment->permissions & GUEST_EXEC)) continue;
+        if (entry_in_file) {
+            uint64_t start = file_segment->offset - offset;
+            if (entry_offset < start || entry_offset - start >= file_segment->size) continue;
+            plan->entry.value = segment->start.value + entry_offset - start;
+            return plan->entry.value & 3 ? -LINUX_ENOEXEC : 0;
+        }
+        if (plan->entry.value >= segment->start.value &&
+            plan->entry.value - segment->start.value < file_segment->size)
+            return plan->entry.value & 3 ? -LINUX_ENOEXEC : 0;
+    }
+    return -LINUX_ENOEXEC;
+}
+
+static uint64_t push_string(GuestRegion stack, unsigned char *storage, size_t *cursor, const char *prefix, const char *string) {
+    size_t prefix_length = strlen(prefix);
+    size_t length = strlen(string) + 1;
+    if (prefix_length > *cursor || length > *cursor - prefix_length) return 0;
+    *cursor -= prefix_length + length;
+    char *destination = (char *)storage + *cursor;
+    memcpy(destination, prefix, prefix_length);
+    memcpy(destination + prefix_length, string, length);
+    return stack.start.value + *cursor;
+}
+
+int darwin_macho_stack(GuestRegion stack, unsigned char *storage, uint64_t header, int dynamic,
+                       const char *path, size_t argc, char *const argv[], size_t envc, char *const envp[],
+                       size_t guard_size, const uint64_t random[4], GuestAddress *sp) {
+    size_t cursor = (size_t)stack.size;
+    const size_t extra = 10 + (size_t)dynamic;
+    const size_t available_words = cursor / sizeof(uint64_t);
+    if (extra > available_words || argc > available_words - extra ||
+        envc > available_words - extra - argc) return -1;
+    const size_t words = argc + envc + extra;
+    const size_t table_bytes = words * sizeof(uint64_t);
+    uint64_t *table = calloc(words, sizeof(*table));
+    if (!table) return -1;
+    uint64_t *entry = table;
+    if (dynamic) *entry++ = header;
+    *entry++ = argc;
+    int error = 0;
+    for (size_t i = 0; i < argc; ++i)
+        if (!(*entry++ = push_string(stack, storage, &cursor, "", argv[i]))) error = -1;
+    ++entry; // argv terminator
+    for (size_t i = 0; i < envc; ++i)
+        if (!(*entry++ = push_string(stack, storage, &cursor, "", envp[i]))) error = -1;
+    ++entry; // envp terminator
+    char main_stack[76], thread_port[19], ptr_munge[19], stack_guard[19], malloc_entropy[38];
+    snprintf(main_stack, sizeof(main_stack), "0x%llx,0x%llx,0x%llx,0x%llx",
+             (unsigned long long)(stack.start.value + stack.size), (unsigned long long)stack.size,
+             (unsigned long long)(stack.start.value - guard_size), (unsigned long long)(stack.size + guard_size));
+    snprintf(thread_port, sizeof(thread_port), "0x%x", (unsigned)DARWIN_THREAD_SELF);
+    snprintf(ptr_munge, sizeof(ptr_munge), "0x%llx", (unsigned long long)(random[0] ? random[0] : 1));
+    snprintf(stack_guard, sizeof(stack_guard), "0x%llx", (unsigned long long)(random[1] & ~UINT64_C(0xff00)));
+    snprintf(malloc_entropy, sizeof(malloc_entropy), "0x%llx,0x%llx",
+             (unsigned long long)random[2], (unsigned long long)random[3]);
+    const struct { const char *key, *value; } apple[] = {
+        {"executable_path=", path}, {"main_stack=", main_stack}, {"th_port=", thread_port},
+        {"ptr_munge=", ptr_munge}, {"stack_guard=", stack_guard}, {"malloc_entropy=", malloc_entropy},
+    };
+    for (size_t i = 0; i < sizeof(apple) / sizeof(apple[0]); ++i)
+        if (!(*entry++ = push_string(stack, storage, &cursor, apple[i].key, apple[i].value))) error = -1;
+    if (!error && table_bytes <= cursor) {
+        sp->value = stack.start.value + ((cursor - table_bytes) & ~(size_t)15);
+        memcpy(storage + (sp->value - stack.start.value), table, table_bytes);
+    } else {
+        error = -1;
+    }
+    free(table);
+    return error;
+}

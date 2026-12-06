@@ -748,6 +748,7 @@ static int translate_unit_locked(AArch64ThreadState *state, uint64_t unit, size_
         .source = copy, .guest_page = unit,
         .bank_base = (uintptr_t)bank->base, .shadow_base = space->code,
         .fixed_bias = fixed_bias(), .redirect_low_window = redirect_low_window(),
+        .darwin_syscalls = engine.host->darwin_syscalls && *engine.host->darwin_syscalls,
         .immutable = immutable, .cpu = engine.host->cpu, .isa = engine.host->isa,
         .max_code_bytes = space->code_end - space->code,
     };

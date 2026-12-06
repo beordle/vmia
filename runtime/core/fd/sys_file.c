@@ -189,6 +189,11 @@ static int stat_at(KernelFiles *files, const GuestMemory *memory, uint64_t dirfd
     return error;
 }
 
+int kernel_files_stat_at(KernelFiles *files, const GuestMemory *memory, int dirfd, uint64_t address,
+                         unsigned flags, KernelStat *out) {
+    return stat_at(files, memory, (uint64_t)(int64_t)dirfd, address, flags, out, NULL);
+}
+
 // ---- Permissions (refactor/15-credentials.md, section 6) ----------------------------------------
 //
 // core/ decides who may do what to a file, from the stat its file system gives (owner, group and
@@ -386,16 +391,18 @@ static int64_t open_tmpfile(KernelFiles *files, const GuestMemory *memory, const
     return error ? error : kernel_files_install(files->table, &opened, kflags);
 }
 
-static int64_t sys_openat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
+int64_t kernel_files_openat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
+                            unsigned path_flags) {
     uint64_t kflags = args[2];
-    if (kflags & KOPEN_TMPFILE_BIT) return open_tmpfile(files, memory, args);
+    if (kflags & KOPEN_TMPFILE_BIT)
+        return path_flags ? -LINUX_EOPNOTSUPP : open_tmpfile(files, memory, args);
     if (kflags & KOPEN_PATH) kflags &= KOPEN_PATH | KOPEN_DIRECTORY | KOPEN_NOFOLLOW | KOPEN_CLOEXEC;
     uint32_t mode = kflags & KOPEN_CREAT ? (uint32_t)args[3] & 07777 & ~kernel_files_umask(files) : 0;
     // O_CREAT with O_EXCL makes the name, so a link there is not followed, as O_NOFOLLOW.
     int exclusive = (kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL);
     unsigned follow = (kflags & KOPEN_NOFOLLOW) || exclusive ? 0 : KERNEL_PATH_FOLLOW;
     KernelPath path;
-    int error = resolve_at(files, memory, args[0], args[1], follow, &path);
+    int error = resolve_at(files, memory, args[0], args[1], follow | path_flags, &path);
     if (error) return error;
     if (path.trailing_slash) {
         if (kflags & KOPEN_CREAT) error = -LINUX_EISDIR;
@@ -435,6 +442,11 @@ static int64_t sys_openat(KernelFiles *files, const GuestMemory *memory, const u
         kernel_terminal_opened(kernel_current, &opened.resource);
     return kernel_files_install(files->table, &opened, kflags);
 }
+
+static int64_t sys_openat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
+    return kernel_files_openat(files, memory, args, 0);
+}
+
 
 static int64_t sys_statat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     if (args[3] & ~(uint64_t)(KERNEL_AT_SYMLINK_NOFOLLOW | KERNEL_AT_EMPTY_PATH | KERNEL_AT_NO_AUTOMOUNT))

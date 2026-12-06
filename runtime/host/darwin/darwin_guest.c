@@ -184,21 +184,21 @@ static int64_t darwin_vfs_ppid(void) {
     return getpid() == task.initial_pid ? 1 : (int64_t)getppid();
 }
 
-static void unlock_sockets(void) {
+void darwin_guest_unlock_for_wait(void) {
     exec_host_block();
     pthread_mutex_unlock(task.lock);
 }
-static void lock_sockets(void) {
+void darwin_guest_lock_after_wait(void) {
     pthread_mutex_lock(task.lock);
     exec_host_unblock();
 }
 static void darwin_block_unlock(void *ctx) {
     (void)ctx;
-    unlock_sockets();
+    darwin_guest_unlock_for_wait();
 }
 static void darwin_block_lock(void *ctx) {
     (void)ctx;
-    lock_sockets();
+    darwin_guest_lock_after_wait();
 }
 static const KernelBlockHooks darwin_io_hooks = {
     .unlock_before_sleep = darwin_block_unlock,
@@ -756,7 +756,8 @@ static int64_t exec_guest(KernelTask *caller, const uint64_t args[6]) {
     KernelProgram program = {0};
     KernelFiles *files = caller->syscall_host->kernel_files;
     int64_t result = kernel_exec_copy(files, task.memory, args[0], args[1], args[2], &program.exec);
-    if (!result) result = kernel_program_prepare(files, GUEST_AARCH64, &program);
+    if (!result) result = kernel_program_prepare_darwin(files, &program);
+    if (!result && program.darwin_macho && kernel_seccomp_mode(caller)) result = -LINUX_ENOEXEC;
     // The loader can only relocate an ET_DYN interpreter with no interpreter of its own.
     if (!result && program.image.interpreter && (program.interpreter.fixed || program.interpreter.interpreter))
         result = -LINUX_ENOEXEC;
@@ -789,7 +790,7 @@ int darwin_guest_first_program(int elf, size_t argc, char *const argv[], size_t 
         if (!error && !file) error = -LINUX_ENOMEM;
         if (!error) error = kernel_exec_file(&task.kernel_files, file, argv[0], argc, argv, envc, envp, &program->exec);
     }
-    return error ? error : kernel_program_prepare(&task.kernel_files, GUEST_AARCH64, program);
+    return error ? error : kernel_program_prepare_darwin(&task.kernel_files, program);
 }
 
 void darwin_guest_show_program(const KernelProgram *program) {
@@ -895,7 +896,7 @@ int darwin_guest_init(GuestMemory *memory, int broker, int in_instance, DarwinGu
     kernel_process_sigchld_changed(&process);
     kernel_signal_route_all(&process);
     if (start_relay()) return -1;
-    sockets = (GuestSockets){.memory = memory, .files = &task.files, .unlock = unlock_sockets, .lock = lock_sockets,
+    sockets = (GuestSockets){.memory = memory, .files = &task.files, .unlock = darwin_guest_unlock_for_wait, .lock = darwin_guest_lock_after_wait,
                              .local_path = in_instance ? local_socket_path : NULL,
                              .local_inode = in_instance ? local_socket_inode : NULL, .kernel_files = &task.kernel_files};
     host_events_init_with_fd(&task.files, &darwin_io_hooks, darwin_file_poll_fd);
@@ -1351,10 +1352,10 @@ static int wait_guest(int pid, uint64_t address, uint32_t options, uint64_t usag
         } else if (owned || task.core_wait_children) {
             result = wait4_sample_owned(caller, owned ? caller->tid : 0, pid, probe_flags, &status, usage ? &ru : NULL);
         } else {
-            if (!(probe_flags & WNOHANG)) unlock_sockets();
+            if (!(probe_flags & WNOHANG)) darwin_guest_unlock_for_wait();
             result = wait4(pid, &status, probe_flags, usage ? &ru : NULL);
             if (result < 0) result = -darwin_linux_errno(errno);
-            if (!(probe_flags & WNOHANG)) lock_sockets();
+            if (!(probe_flags & WNOHANG)) darwin_guest_lock_after_wait();
         }
         if (result == -LINUX_ECHILD) {
             collect_child_events();
@@ -1474,9 +1475,9 @@ static int waitid_select(KernelTask *caller, idtype_t type, id_t id, int32_t own
     if (owner || task.core_wait_children || !(flags & WEXITED) || (type != P_PID && (flags & WCONTINUED)))
         return waitid_events(caller, type, id, owner, flags, status);
     for (;;) {
-        if (!(flags & WNOHANG)) unlock_sockets();
+        if (!(flags & WNOHANG)) darwin_guest_unlock_for_wait();
         int error = waitid_native(type, id, flags, status);
-        if (!(flags & WNOHANG)) lock_sockets();
+        if (!(flags & WNOHANG)) darwin_guest_lock_after_wait();
         if (error != -LINUX_EINTR || kernel_signal_deliverable(caller)) return error;
     }
 }
@@ -2300,9 +2301,9 @@ static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *ins
     ssize_t sent;
     do sent = send(ready[0], &byte, sizeof(byte), MSG_NOSIGNAL); while (sent < 0 && errno == EINTR);
     if (sent == sizeof(byte)) {
-        unlock_sockets();
+        darwin_guest_unlock_for_wait();
         while (read(ready[0], &byte, sizeof(byte)) < 0 && errno == EINTR) {}
-        lock_sockets();
+        darwin_guest_lock_after_wait();
     }
     close(ready[0]);
     return host;

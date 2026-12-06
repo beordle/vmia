@@ -88,6 +88,7 @@ typedef struct {
     uintptr_t bank_base;
     uintptr_t shadow_base;
     uintptr_t fixed_bias;
+    int darwin_syscalls;
     int redirect_low_window;
     int immutable;
     int overflow;
@@ -731,6 +732,40 @@ static void add_site(EmitCtx *c, int kind, uint64_t pc, TargetSrc target, uint64
     emit(c, FN_NOP); // a branch to the stub (emit_site_stubs)
 }
 
+// Apple arm64e uses authenticated branches to guest addresses. Authenticate with the host CPU,
+// then give the resulting guest PC to the usual shadow lookup. The signed guest register is
+// untouched, including LR on RETAA/RETAB.
+static int emit_authenticated_branch(EmitCtx *c, uint32_t insn, uint64_t pc) {
+    int ret = (insn & ~0x400u) == 0xd65f0bffu;
+    int zero = (insn & 0xffdff81fu) == 0xd61f081fu;
+    int reg = (insn & 0xffdff800u) == 0xd71f0800u;
+    if (!ret && !zero && !reg) return 0;
+    unsigned target = ret ? 30u : (insn >> 5) & 31u;
+    unsigned modifier = ret ? 31u : insn & 31u;
+    uint32_t key = insn & 0x400u;
+    if (target == 31) return 0;
+    int target_slot = vreg_slot(target);
+    if (target_slot >= 0) emit(c, ldr_x28(26, (unsigned)target_slot * 8));
+    else emit(c, mov_reg64(26, target));
+
+    if (zero) {
+        emit(c, 0xdac133fau | key); // AUTIZA/AUTIZB x26
+    } else {
+        int modifier_slot = vreg_slot(modifier);
+        if (modifier_slot >= 0) {
+            emit(c, str_x28(16, FN_SCRATCH2));
+            emit(c, ldr_x28(16, (unsigned)modifier_slot * 8));
+            modifier = 16;
+        }
+        emit(c, 0xdac1101au | key | (modifier << 5)); // AUTIA/AUTIB x26, Xn|SP
+        if (modifier_slot >= 0) emit(c, ldr_x28(16, FN_SCRATCH2));
+    }
+    emit(c, str_x28(26, FN_BRANCH_TARGET));
+    int kind = ret ? SITE_RET : ((insn & 0x200000u) ? SITE_BLR : SITE_BR);
+    add_site(c, kind, pc, (TargetSrc){.slot = FN_BRANCH_TARGET}, 0);
+    return 1;
+}
+
 static void emit_trap_insn(EmitCtx *c, uint64_t guest_pc, uint64_t kind) {
     add_site(c, SITE_TRAP, guest_pc, (TargetSrc){.slot = -1}, kind);
 }
@@ -1151,6 +1186,7 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             }
             return;
         }
+        if (c->darwin_syscalls && emit_authenticated_branch(c, insn, pc)) return;
         uint32_t ind = insn & 0xfffffc1fu;
         if (ind == 0xd61f0000u || ind == 0xd63f0000u || ind == 0xd65f0000u) { // BR, BLR, RET
             int slot = vreg_slot(rn);
@@ -1164,7 +1200,7 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             return;
         }
         if ((insn & 0xffe0001fu) == 0xd4000001u) {
-            if (insn == FN_LINUX_SVC) {
+            if (insn == (c->darwin_syscalls ? 0xd4001001u : FN_LINUX_SVC)) {
                 add_site(c, SITE_SVC, pc, (TargetSrc){.slot = -1}, 0);
             } else {
                 emit_trap_insn(c, pc, FN_TRAP_RAW_SVC);
@@ -1182,7 +1218,7 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
                 emit_barrier(c, insn, pc);
                 return;
             }
-            if (sysop == 0xd53bd040u) {
+            if (sysop == 0xd53bd040u || (c->darwin_syscalls && sysop == 0xd53bd060u)) {
                 if (rd == 31) return;
                 int slot = vreg_slot(rd);
                 if (slot >= 0) {
@@ -1594,6 +1630,7 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
         .guest_page = req->guest_page, .bank_base = req->bank_base,
         .shadow_base = req->shadow_base, .fixed_bias = req->fixed_bias,
         .redirect_low_window = req->redirect_low_window, .immutable = req->immutable,
+        .darwin_syscalls = req->darwin_syscalls,
         .overflow = 0, .cpu = req->cpu, .isa = req->isa,
     };
 
