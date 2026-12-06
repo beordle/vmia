@@ -47,6 +47,8 @@ typedef struct X86Block {
     // A block that is only run this once, by the thread it was translated for: its page could
     // not be watched (translate), so the engine neither keeps nor links it.
     int transient;
+    // A transient block of one instruction (X86ThreadState.single_rip).
+    int single;
     // The guest bytes it was translated from, where the guest's own may differ from them: the copy
     // a block of a checked page was made from, and, once a block is forgotten (forget_block, before
     // the write or the change of memory that forgets it lands), its bytes as they were. NULL: the
@@ -814,6 +816,7 @@ static X86Block *record_block(uint64_t guest_rip, size_t guest_bytes, uintptr_t 
     b->immutable = immutable;
     b->checked = checked;
     b->transient = 0;
+    b->single = 0;
     b->source = NULL;
     if (!immutable && list_by_page(b)) {
         free_record(b, sizeof(*b));
@@ -1075,9 +1078,13 @@ static X86Block *translate_locked(X86ThreadState *state, uint64_t guest_rip, int
         transient |= watched[p != first_page] < 0;
         checked |= watched[p != first_page] == SHADOW_WATCH_CHECK;
     }
+    // An instruction restarted after it wrote the code after it in its block: it runs alone, once.
+    int single = state->single_rip == guest_rip;
+    if (single) state->single_rip = 0, transient = 1;
     X86CodeSpace *space = &state->space;
     size_t bank_idx = space->bank;
     X86TranslateRequest req = block_request(bank_idx, space->code, guest_rip, avail, immutable, checked);
+    req.single_instruction = single;
     req.cell_top = space->cells;
     req.max_code_bytes = space->code_end - space->code;
     unsigned char source[X86_CHECK_MAX_GUEST_BYTES];
@@ -1122,7 +1129,8 @@ static X86Block *translate_locked(X86ThreadState *state, uint64_t guest_rip, int
         memcpy(writable(dst, sizeof(key)), &key, sizeof(key));
         engine.transient = (X86Block){.guest_rip = guest_rip, .guest_bytes = res.guest_bytes,
                                       .shadow_pc = (uintptr_t)dst + X86_BLOCK_HEADER_BYTES,
-                                      .code_bytes = res.code_bytes, .checked = checked, .transient = 1};
+                                      .code_bytes = res.code_bytes, .checked = checked, .transient = 1,
+                                      .single = single};
         ++engine.stats.blocks_translated;
         return &engine.transient;
     }
@@ -1629,9 +1637,10 @@ static uintptr_t continue_learning(X86ThreadState *state, uintptr_t patch_site, 
             !exec_region(rip, &avail, &permissions)) {
             int mapped = guest_mapped(state->saved_rip);
             x86_shadow_unlock();
+            // A page fault of the instruction fetch: user mode, I/D, present when mapped.
             raise_guest_signal(state, (X86ShadowSignal){
                 .signal = LINUX_SIGSEGV, .code = mapped ? LINUX_SEGV_ACCERR : LINUX_SEGV_MAPERR,
-                .address = state->saved_rip});
+                .address = state->saved_rip, .has_trap = 1, .trapno = 14, .error = 0x14u | (mapped ? 1u : 0)});
             patch_site = learn_jump = 0; // the thread continues in its handler now
             continue;
         }
@@ -1834,6 +1843,10 @@ void x86_shadow_fault_context(GuestContext *regs, const X86ShadowSignal *signal)
         regs->trapno = signal->code == LINUX_FPE_INTDIV || signal->code == LINUX_FPE_INTOVF ? TRAP_DE : TRAP_MF;
     }
     if (regs->trapno == TRAP_PF) regs->cr2 = signal->address;
+    // The CPU sets RF in the EFLAGS it saves for a fault (the frame shows the instruction), not
+    // for a trap (past it: #DB, #BP, #OF).
+    enum { RFLAGS_RF = 0x10000, TRAP_OF = 4 };
+    if (regs->trapno != TRAP_DB && regs->trapno != TRAP_BP && regs->trapno != TRAP_OF) regs->rflags |= RFLAGS_RF;
 }
 
 static X86ShadowSignal exception_signal(const X86Exception *exception, uintptr_t pc) {
@@ -1886,6 +1899,9 @@ static int find_instruction(X86ThreadState *state, uintptr_t pc, int after, uint
     }
     for (const X86Block *b = engine.all_blocks; b && !found; b = b->next_all)
         if (pc - (b->shadow_pc - X86_BLOCK_HEADER_BYTES) < b->code_bytes) found = b;
+    const X86Block *transient = &engine.transient;
+    if (!found && transient->code_bytes && pc - (transient->shadow_pc - X86_BLOCK_HEADER_BYTES) < transient->code_bytes)
+        found = transient;
     // The check of a block of a checked page read code the guest unmapped meanwhile (the block is
     // forgotten by then): the first instruction's fault, once the guest registers the check set
     // aside are back (X86_CHECK_SPILL).
@@ -1894,11 +1910,15 @@ static int find_instruction(X86ThreadState *state, uintptr_t pc, int after, uint
         if (pc - (b->shadow_pc - X86_BLOCK_HEADER_BYTES) < b->code_bytes) check = b;
     if (check && check->checked && !after &&
         pc - (check->shadow_pc - X86_BLOCK_HEADER_BYTES) - check->check_offset < (uintptr_t)(check->check_end - check->check_offset)) {
-        const uint64_t *spill = (const uint64_t *)(uintptr_t)state->saved_rsp;
-        state->saved_rcx = spill[0];
-        state->saved_rax = spill[1];
-        state->saved_rdx = spill[2];
-        state->saved_rsp += X86_CHECK_SPILL;
+        if (x86_rip_compat(check->guest_rip)) { // RCX in r11 (emit_source_check)
+            state->saved_rcx = state->saved_r11;
+        } else {
+            const uint64_t *spill = (const uint64_t *)(uintptr_t)state->saved_rsp;
+            state->saved_rcx = spill[0];
+            state->saved_rax = spill[1];
+            state->saved_rdx = spill[2];
+            state->saved_rsp += X86_CHECK_SPILL;
+        }
         *guest_rip = block_start(check);
         x86_shadow_unlock();
         return 1;
@@ -1925,6 +1945,7 @@ static int find_instruction(X86ThreadState *state, uintptr_t pc, int after, uint
         X86TranslateRequest req =
             block_request(bank_idx, base, found->guest_rip, found->guest_bytes, found->immutable, found->checked);
         if (found->source) req.bytes = found->source;
+        req.single_instruction = found->single;
         req.boundaries = boundaries;
         req.fixups = fixups;
         X86TranslateResult res;
@@ -2297,8 +2318,50 @@ static int decode_store(const GuestContext *regs, const unsigned char (*xmm)[16]
     return x86_store_decode((const unsigned char *)pc, available < 15 ? available : 15, &store_regs, store);
 }
 
-int x86_shadow_write_fault(uint64_t address, GuestContext *regs, const unsigned char (*xmm)[16]) {
+// Whether a write at `address` lands in the guest code of the block the thread runs at host PC `pc`:
+// the block goes on as it was translated, but the CPU runs what follows the store as it is after
+// it. Transient blocks are not looked at: a restarted instruction's (restart_after_write) ends
+// with the instruction, whatever it writes. Called with the engine's lock held.
+static int writes_running_block_locked(uintptr_t pc, uint64_t address) {
+    for (const X86Block *b = engine.all_blocks; b; b = b->next_all)
+        if (pc - (b->shadow_pc - X86_BLOCK_HEADER_BYTES) < b->code_bytes) return address - block_start(b) < b->guest_bytes;
+    return 0;
+}
+
+// The store at regs->rip wrote the code of its own block (writes_running_block_locked): its page is
+// released, and with it its code, and the thread starts the store's instruction again from its
+// first byte, as a fault there would (find_instruction), in a block of that instruction alone
+// (X86ThreadState.single_rip); what follows it is translated from the bytes the store leaves.
+// 1 when regs now lead there, 0 when the store goes on as any other (its instruction cannot be
+// found again).
+static int restart_after_write(X86ThreadState *state, uint64_t address, GuestContext *regs) {
+    uintptr_t pc = regs->rip;
+    load_host_registers(state, regs);
+    uint64_t rip;
+    if (!find_instruction(state, pc, 0, &rip)) return 0;
     lock_engine(NULL);
+    ShadowWatchResult result = shadow_watch_fault(&engine.watch, address, NULL);
+    kernel_mutex_unlock(&engine.lock);
+    if (result != SHADOW_WATCH_RETRY) return 0;
+    regs->rflags &= ~(uint64_t)RFLAGS_TF;
+    state->stepping = 0;
+    state->saved_rip = rip;
+    state->single_rip = thread_block_id(state);
+    regs->rip = (uintptr_t)x86_64_shadow_interrupt_trampoline;
+    regs->rsp = (uintptr_t)state->dispatch_sp;
+    regs->rbx = (uintptr_t)state;
+    return 1;
+}
+
+int x86_shadow_write_fault(X86ThreadState *state, uint64_t address, GuestContext *regs,
+                           const unsigned char (*xmm)[16]) {
+    lock_engine(NULL);
+    if (state && regs && engine.host.safe_point && in_bank(regs->rip) &&
+        writes_running_block_locked(regs->rip, address)) {
+        kernel_mutex_unlock(&engine.lock);
+        if (restart_after_write(state, address, regs)) return X86_WRITE_REPLAYED;
+        lock_engine(NULL);
+    }
     ArchStore store;
     int decoded = regs && engine.host.write_guest && !decode_store(regs, xmm, &store);
     ShadowWatchResult result = shadow_watch_fault(&engine.watch, address, decoded ? &store : NULL);

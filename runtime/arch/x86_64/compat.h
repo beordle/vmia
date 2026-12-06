@@ -12,7 +12,8 @@
 // an absolute disp32 (mod 00, r/m 101: RIP-relative in 64-bit mode) becomes a SIB without base
 // or index; a MOV with a moffs operand becomes the ModRM form; INC and DEC (40 to 4F, REX in
 // 64-bit mode) become FF /0 and FF /1; 82 becomes 80; a VEX, XOP or EVEX prefix names only the
-// registers 32-bit code has. Registers keep their numbers: 32-bit code never names r8 to r15, which
+// registers 32-bit code has, and its W is clear where W1 would make a general register operand
+// 64-bit (32-bit code ignores W there: BMI1, BMI2, VMOVD, VPINSRD, VPEXTRD, the conversions). Registers keep their numbers: 32-bit code never names r8 to r15, which
 // the translation of 32-bit code is therefore free to use.
 
 #include "decode.h"
@@ -41,8 +42,13 @@ typedef enum {
     X86_COMPAT_CALL_RM,     // FF /2
     X86_COMPAT_JMP_RM,      // FF /4
     X86_COMPAT_SYSTEM,      // x86_insn_system's (far branches, INT, segment loads of FS and GS)
+    // VEX 0F 77: VZEROUPPER, VZEROALL, which in 32-bit code clear ymm0 to ymm7 alone (64-bit mode's
+    // clear ymm8 to ymm15 too, which are the 64-bit code's).
+    X86_COMPAT_VZERO,
     // The engine carries it out (engine/shadow/x86_64_system.c): DAA, DAS, AAA, AAS, AAM, AAD, SALC,
-    // INTO, BOUND, ARPL, LES, LDS, LSS, PUSH and POP of a segment register, ENTER with nesting.
+    // INTO, BOUND, ARPL, LES, LDS, LSS, PUSH and POP of a segment register, ENTER with nesting;
+    // FXSAVE, FXRSTOR, XSAVE, XSAVEOPT, XSAVEC, XRSTOR, whose images in 32-bit code hold xmm0 to
+    // xmm7 only (and ymm0 to ymm7, zmm0 to zmm7), and which leave the others alone.
     X86_COMPAT_EMULATED,
     X86_COMPAT_INVALID,     // not one the translator runs: SIGILL
 } X86CompatKind;
