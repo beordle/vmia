@@ -167,8 +167,16 @@ static int blob_restore(KernelSnapshotRestore *restore, uint32_t version, Snapsh
 
 const KernelSnapshotFileKind kernel_generated_snapshot_kind = {KERNEL_SNAPSHOT_FILE_GENERATED, 0, blob_restore, NULL};
 
+// A blob's offset and a listing's position are fields of the object, under no lock of their own:
+// core/ moves them one call at a time per description (KernelFileOps.atomic_position).
+static unsigned position_in_object(void *object) {
+    (void)object;
+    return KERNEL_POSITION_ATOMIC;
+}
+
 static const KernelFileOps blob_ops = {
     .concurrent = 1,
+    .atomic_position = position_in_object,
     .scope = KSCOPE_PROCESS,
     .snapshot = blob_snapshot,
     .read = blob_read,
@@ -275,6 +283,7 @@ static void listing_close(void *object) {
 
 static const KernelFileOps listing_ops = {
     .concurrent = 1,
+    .atomic_position = position_in_object,
     .scope = KSCOPE_PROCESS,
     .read = listing_read,
     .getdents = listing_getdents,

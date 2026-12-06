@@ -1266,8 +1266,16 @@ static void file_close(void *object) {
 
 static int file_reopen(void *object, uint64_t flags, GuestFdResource *out);
 
+// Each read, write and seek moves the offset under the store's lock, but one guest read or writev
+// is several of them (core/fd/file_io.h): one at a time per description, as Linux's f_pos_lock.
+static unsigned file_atomic_position(void *object) {
+    (void)object;
+    return KERNEL_POSITION_ATOMIC;
+}
+
 static const KernelFileOps file_ops = {
     .concurrent = 1,
+    .atomic_position = file_atomic_position,
     .scope = KSCOPE_INSTANCE,
     .description_created = file_description_created,
     .after_fork = file_after_fork,

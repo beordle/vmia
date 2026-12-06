@@ -73,7 +73,7 @@ static void check_against_switch(const char *source, const char *function, Guest
                     listed ? "in the table but not in the switch" : "in the switch without a lock class");
             ++check_failures;
         }
-        if (listed) CHECK(info.lock <= KSYS_LOCK_PATH);
+        if (listed) CHECK(info.lock <= KSYS_LOCK_FILE);
     }
     CHECK(!(kernel_syscall_info(machine, NUMBERS).flags & KSYS_LISTED));
     CHECK(!(kernel_syscall_info(machine, UINT64_MAX).flags & KSYS_LISTED));
@@ -218,6 +218,9 @@ static void check_dispatch(void) {
 
     // A PATH call of a host that keeps no mount table of core/'s runs holding the tables alone.
     CHECK_EQ(dispatched(4, &task), KERNEL_HELD_FILES); // stat
+    // The calls that use an open file through a reference hold the tables only for reading.
+    CHECK_EQ(kernel_syscall_info(GUEST_X86_64, 0).lock, KSYS_LOCK_FILE);   // read
+    CHECK_EQ(kernel_syscall_info(GUEST_AARCH64, 64).lock, KSYS_LOCK_FILE); // write
 
     // A zeroed process leaves the locking to its host.
     process.locks.mode = KERNEL_LOCKS_HOST;

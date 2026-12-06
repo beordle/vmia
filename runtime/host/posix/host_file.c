@@ -41,7 +41,7 @@ typedef struct {
     int has_pipe_owner;
     uint32_t pipe_uid, pipe_gid;
     const KernelBlockHooks *block;
-    int positioned_state; // 0 before classifying the FD, 1 for positioned I/O, -ESPIPE for streams
+    int positioned_state; // atomic: 0 before classifying the FD, 1 for positioned I/O, -ESPIPE for streams
     KernelObjects *objects;
     KernelObjectId poll_id;
     KernelHostReadySource readiness;
@@ -134,15 +134,27 @@ static int64_t file_pread(void *object, void *buffer, size_t length, int64_t off
     return result_of(pread(((HostFile *)object)->fd, buffer, length, (off_t)offset));
 }
 
+// Asked by threads of a process at once (KernelFileOps.concurrent): each finds the same answer.
 static int file_positioned_io(void *object) {
     HostFile *file = object;
-    if (!file->positioned_state) {
+    int state = __atomic_load_n(&file->positioned_state, __ATOMIC_RELAXED);
+    if (!state) {
         struct stat status;
         if (fstat(file->fd, &status) < 0) return (int)result_of(-1);
-        file->positioned_state = S_ISFIFO(status.st_mode) || S_ISSOCK(status.st_mode) ||
-                                 (S_ISCHR(status.st_mode) && isatty(file->fd)) ? -LINUX_ESPIPE : 1;
+        state = S_ISFIFO(status.st_mode) || S_ISSOCK(status.st_mode) ||
+                (S_ISCHR(status.st_mode) && isatty(file->fd)) ? -LINUX_ESPIPE : 1;
+        __atomic_store_n(&file->positioned_state, state, __ATOMIC_RELAXED);
     }
-    return file->positioned_state < 0 ? file->positioned_state : 0;
+    return state < 0 ? state : 0;
+}
+
+// The host keeps a regular file's offset, but core/ moves it in more than one host call (a read
+// in chunks), and a directory's listing is this object's: both one at a time per description.
+// A pipe, socket or terminal has no position.
+static unsigned file_atomic_position(void *object) {
+    struct stat status;
+    if (fstat(((HostFile *)object)->fd, &status) < 0) return KERNEL_POSITION_ATOMIC;
+    return S_ISREG(status.st_mode) || S_ISDIR(status.st_mode) ? KERNEL_POSITION_ATOMIC : 0;
 }
 
 // The page cache's pages, copy-on-write, of which the loader touches only those it reads: an
@@ -1117,6 +1129,7 @@ const KernelFileOps host_file_ops = {
     .pread = file_pread,
     .pwrite = file_pwrite,
     .positioned_io = file_positioned_io,
+    .atomic_position = file_atomic_position,
     .lseek = file_lseek,
     .getdents = file_getdents,
     .ftruncate = file_ftruncate,
