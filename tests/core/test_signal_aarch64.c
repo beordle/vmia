@@ -42,7 +42,7 @@ static GuestContext at_syscall(uint64_t number) {
 }
 
 static void handle(int signal, uint64_t flags) {
-    *kernel_signal_action(&process, signal) = (LinuxSigAction){
+    process.actions[signal - 1] = (LinuxSigAction){
         .handler = HANDLER, .flags = flags, .restorer = flags & LINUX_SA_RESTORER ? RESTORER : 0};
 }
 

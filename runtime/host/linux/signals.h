@@ -27,6 +27,7 @@ typedef struct {
     const LinuxEngine *const *engine;
     KernelTask *(*task)(LinuxGuestThread *thread);
     LinuxGuestThread *(*thread)(KernelTask *task);
+    void (*receive_child_signals)(void); // with the worker's signal locks held
 } LinuxSignalsHost;
 
 extern const Host linux_host_system;
@@ -45,5 +46,9 @@ long linux_signals_queue(HostSignalTarget kind, pid_t target, pid_t group, const
 _Noreturn void linux_signals_die(int signal);
 // In a fork child: the watch thread of signal-driven I/O did not survive the fork.
 void linux_signals_forked(void);
+// Binds the instance's child notifications to this worker's signal watch.
+int linux_signals_watch_children(KernelProcess *process);
+// Imports an already pending child notification while the worker's signal locks are held.
+void linux_signals_receive_child(KernelProcess *process, KernelTask *fallback);
 
 #endif

@@ -56,7 +56,7 @@ wine 是 Linux 上的 Win32，它的系统调用和进程创建都不是 Windows
 
 ### 3.1 vfork 模型（`core/task/vfork.c`）
 
-`kernel_vfork_start` 给子进程一个 `KernelProcess`（`KernelVforkChild`，宿主可以把它嵌进自己的结构，Windows 是 `WindowsVfork`），调用线程从父进程的线程表移到子进程上：子进程有自己的 pid（`kernel_clone_task` 在进程表里给出，标 `KERNEL_PID_VFORK`）、描述符表和文件状态的副本（`guest_fd_table_copy`、`kernel_files_copy`）、处理方式的副本、空的待决信号。父线程的寄存器、信号掩码、备用栈、凭据和待决信号存进 `KernelVfork`，`kernel_vfork_join` 时还给父线程。子进程结束有三条路：`kernel_vfork_exit`（只在进程表里结束）、宿主让它变成自己的进程（`execve`）、信号的默认动作（`kernel_vfork_kill`，在线程投递信号时生效）。推测式 fork 原样复用这些。
+`kernel_vfork_start` 给子进程一个 `KernelProcess`（`KernelVforkChild`，宿主可以把它嵌进自己的结构，Windows 是 `WindowsVfork`），调用线程从父进程的线程表移到子进程上：子进程有自己的 pid（`kernel_clone_task` 在进程表里给出，标 `KERNEL_PID_VFORK`）、描述符表和文件状态的副本（`guest_fd_table_copy`、`kernel_files_inherit`）、处理方式的副本、空的待决信号。父线程的寄存器、信号掩码、备用栈、凭据和待决信号存进 `KernelVfork`，`kernel_vfork_join` 时还给父线程。子进程结束有三条路：`kernel_vfork_exit`（只在进程表里结束）、宿主让它变成自己的进程（`execve`）、信号的默认动作（`kernel_vfork_kill`，在线程投递信号时生效）。推测式 fork 原样复用这些。
 
 vfork 和推测的两点不同：vfork 子进程的写入父进程要看见（`posix_spawn` 的错误码就是这样传回的），推测子进程的写入要撤销；vfork 时父进程的其他线程照常运行（父子共享内存，Linux 也如此），推测时它们必须停住，否则回滚会抹掉它们的写入，它们也会看到子进程的写入。
 
@@ -287,7 +287,7 @@ fork 子进程做的事高度重复：同一个 shell 每次 `fork` 都写同一
 | 发给父进程的信号 | 留在父进程的队列里，回滚、放行之后投递。默认动作是结束进程的信号不能当场执行（`arrives()` 今天会立刻 `default_action`，即 `TerminateProcess`，子进程跟着死）：推测中 `arrives()` 把它留作待决，并触发物化 | 父进程晚死一点；子进程活下来，与 Linux 相同 |
 | 发给子进程的信号 | vfork 的路由：进程表标 `KERNEL_PID_VFORK`，其他进程经本线程的 vfork 信箱（`windows_signals_vfork_begin`）发来，本进程内的直接进子进程的队列；默认动作结束子进程时走"被信号杀死"出口；停止信号在 Windows 上不生效（今天就是） | 同 vfork 今天 |
 | 子进程的身份 | 自己的 pid 和 tid（`kernel_clone_task`），`getppid` 是父进程，`/proc/self` 是子进程（`win_vfs_pid` 用 `kernel_current->process->pid`） | 无 |
-| 描述符表、工作目录、umask | 副本（`guest_fd_table_copy`、`kernel_files_copy`）；打开文件描述共享 | 无 |
+| 描述符表、工作目录、umask | 副本（`guest_fd_table_copy`、`kernel_files_inherit`）；打开文件描述共享 | 无 |
 | 信号处理方式、掩码、备用栈、待决信号 | 处理方式是副本；掩码和备用栈随线程，join 时还原；子进程开始时没有待决信号（`kernel_signal_on_fork` 的语义） | 无 |
 | 凭据 | `setuid` 等改子进程自己的（`KernelVfork.cred` 保存父线程的） | 无 |
 | `MAP_SHARED` | 不保护，不记录：写入对父进程可见，与 Linux 一致 | 无 |

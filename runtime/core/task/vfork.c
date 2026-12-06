@@ -83,22 +83,60 @@ static void *release_record(KernelVfork *record) {
     return saved;
 }
 
+static void use_descriptors(KernelVforkChild *child, GuestFdTable *table) {
+    child->host.files = table;
+    child->sockets.files = table;
+    child->kernel_files.table = table;
+}
+
+GuestFdTable *kernel_vfork_unshare_files(KernelVforkChild *child) {
+    GuestFdTable *shared = child->host.files;
+    if (shared == &child->files) return NULL;
+    guest_fd_table_copy(shared, &child->files);
+    use_descriptors(child, &child->files);
+    return shared;
+}
+
+void kernel_vfork_rejoin_files(KernelVforkChild *child, GuestFdTable *shared) {
+    if (!shared) return;
+    guest_fd_table_close_all(&child->files);
+    use_descriptors(child, shared);
+}
+
 int kernel_vfork_start(KernelTask *task, KernelVforkChild *child, const GuestHost *host, const GuestSockets *sockets,
-                       void *saved) {
+                       uint64_t flags, void *saved) {
     KernelProcess *parent = task->process;
+    KernelProcess *process = &child->process;
     KernelVfork *record = save_parent(task, saved);
     if (!record) return -LINUX_ENOMEM;
-    // Its descriptors and file state, copies of the parent's, which its calls use.
-    guest_fd_table_copy(host->files, &child->files);
-    kernel_files_copy(host->kernel_files, &child->kernel_files, &child->files);
+    if (flags & KERNEL_CLONE_SIGHAND) {
+        int error = kernel_signal_share_actions(parent, process);
+        if (error) {
+            release_record(record);
+            return error;
+        }
+    } else {
+        kernel_signal_inherit_actions(process, parent);
+    }
+    // FD slots and filesystem context have independent lifetimes and sharing rules.
+    GuestFdTable *table = flags & KERNEL_CLONE_FILES ? host->files : &child->files;
+    int error = kernel_files_inherit(host->kernel_files, &child->kernel_files, table, !!(flags & KERNEL_CLONE_FS));
+    if (error) {
+        kernel_signal_unshare_actions(process);
+        release_record(record);
+        return error;
+    }
+    if (flags & KERNEL_CLONE_FILES) {
+        table->shared_owner_pid = guest_fd_lock_owner(table, parent->pid);
+    } else {
+        guest_fd_table_copy(host->files, table);
+    }
     child->sockets = *sockets;
-    child->sockets.files = &child->files;
     child->sockets.kernel_files = &child->kernel_files;
     child->host = *host;
-    child->host.files = &child->files;
     child->host.kernel_files = &child->kernel_files;
+    use_descriptors(child, table);
     // What it runs in is the parent's; what it does with signals starts as the parent's.
-    KernelProcess *process = &child->process;
     process->machine = parent->machine;
     process->pid = parent->pid; // the table's own once kernel_clone_task has it
     process->abi = parent->abi;
@@ -106,7 +144,6 @@ int kernel_vfork_start(KernelTask *task, KernelVforkChild *child, const GuestHos
     process->instance = parent->instance;
     process->memory = parent->memory;
     process->futex_words = parent->futex_words;
-    memcpy(process->actions, parent->actions, sizeof(process->actions));
     process->vdso_sigreturn = parent->vdso_sigreturn;
     process->signal_layout = parent->signal_layout;
     atomic_store(&process->ignored, atomic_load(&parent->ignored));
@@ -125,11 +162,6 @@ int kernel_vfork_start(KernelTask *task, KernelVforkChild *child, const GuestHos
 
 int kernel_vfork_killed(const KernelProcess *process) { return process->vfork ? process->vfork->killed : 0; }
 
-void kernel_vfork_share_fs(KernelVforkChild *child, const GuestHost *parent) {
-    kernel_files_release(&child->kernel_files);
-    child->kernel_files.fs_owner = kernel_files_context(parent->kernel_files);
-}
-
 void kernel_vfork_kill(KernelProcess *process, int signal) {
     if (process->vfork && !process->vfork->killed) process->vfork->killed = signal;
 }
@@ -139,7 +171,7 @@ void kernel_vfork_exit(KernelTask *task, int32_t status) {
     if (!child) return;
     KernelProcessTable *table = kernel_process_table(&child->process);
     if (table) kernel_ptable_begin_exit(table, child->process.pid);
-    // Its files close before its parent can find it ended (sys_process.h, kernel_process_exit).
+    // Private files close before the parent can reap it. A shared table stays with its owner.
     guest_fd_table_close_all(&child->files);
     if (table) kernel_ptable_flag(table, child->process.pid, KERNEL_PID_VFORK, 0);
     kernel_process_exit(&child->process, status);
@@ -176,6 +208,7 @@ void *kernel_vfork_join(KernelTask *task, int64_t *result) {
     record->seccomp = NULL;
     atomic_store(&task->seccomp_sync_nnp, record->seccomp_sync_nnp);
     child->vfork = NULL;
+    kernel_signal_unshare_actions(child);
     // The host caught every signal meanwhile; the parent's dispositions say again.
     kernel_signal_route_all(parent);
     kernel_signal_stop_woken(parent); // an execve or a freeze that waits for the thread
@@ -184,9 +217,17 @@ void *kernel_vfork_join(KernelTask *task, int64_t *result) {
 }
 
 int kernel_vfork_release(KernelVforkChild *child) {
+    kernel_signal_unshare_actions(&child->process);
     kernel_files_release(&child->kernel_files);
     guest_fd_table_close_all(&child->files);
     return child->process.signalfds == NULL;
+}
+
+int kernel_vfork_abandon(KernelVforkChild *child) {
+    KernelVfork *record = child->process.vfork;
+    child->process.vfork = NULL;
+    release_record(record);
+    return kernel_vfork_release(child);
 }
 
 void kernel_vfork_become(KernelTask *task, KernelProcess *own, void (*release)(void *saved, KernelVforkChild *child)) {
@@ -194,12 +235,13 @@ void kernel_vfork_become(KernelTask *task, KernelProcess *own, void (*release)(v
     // The others' vfork children are gone with their threads.
     int routed = own->vfork_children != 0;
     own->vfork_children = 0;
+    kernel_signal_unshare_actions(own);
     if (child == own) {
         if (routed) kernel_signal_route_all(own);
         return;
     }
     own->pid = child->pid;
-    memcpy(own->actions, child->actions, sizeof(own->actions));
+    kernel_signal_inherit_actions(own, child);
     memcpy(&own->shared_pending, &child->shared_pending, sizeof(own->shared_pending));
     own->signalfds = child->signalfds;
     child->signalfds = NULL;
@@ -230,9 +272,20 @@ void kernel_vfork_become(KernelTask *task, KernelProcess *own, void (*release)(v
     kernel_signal_route_all(own);
 }
 
+static KernelVfork *parent_record(const KernelTask *task, const KernelProcess *process) {
+    for (const KernelProcess *child = task->process; child->vfork; child = child->vfork->parent)
+        if (child->vfork->parent == process) return child->vfork;
+    return NULL;
+}
+
 KernelSignalQueue *kernel_vfork_thread_pending(KernelTask *task, const KernelProcess *process) {
     if (task->process == process) return &task->pending;
-    for (const KernelProcess *child = task->process; child->vfork; child = child->vfork->parent)
-        if (child->vfork->parent == process) return &child->vfork->pending;
-    return NULL;
+    KernelVfork *record = parent_record(task, process);
+    return record ? &record->pending : NULL;
+}
+
+uint64_t kernel_vfork_thread_mask(const KernelTask *task, const KernelProcess *process) {
+    if (task->process == process) return task->signal_mask;
+    const KernelVfork *record = parent_record(task, process);
+    return record ? record->signal_mask : 0;
 }

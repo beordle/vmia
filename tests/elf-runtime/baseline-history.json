@@ -364,11 +364,79 @@
       "process.wait-owner": {
         "result": "PASS",
         "time": 1796514847.139552
+      },
+      "process.wait-rusage": {
+        "result": "PASS",
+        "time": 1796515560.51599
+      },
+      "process.children-rusage": {
+        "result": "PASS",
+        "time": 1796516428.092172
+      },
+      "process.wait-clone-filter": {
+        "result": "PASS",
+        "time": 1796516844.305527
+      },
+      "process.clone-exit-signal": {
+        "result": "PASS",
+        "time": 1796516844.305527
+      },
+      "process.clone-sighand": {
+        "result": "PASS",
+        "time": 1796517570.485753
+      },
+      "process.clone-files": {
+        "result": "PASS",
+        "time": 1796518238.304938
+      },
+      "process.clone-fs": {
+        "result": "PASS",
+        "time": 1796518995.065385
+      },
+      "process.clone-fs-fork": {
+        "result": "PASS",
+        "time": 1796518995.065385
+      },
+      "process.inline-procfs": {
+        "result": "PASS",
+        "time": 1796519753.015625
+      },
+      "process.inline-procfs-shared-fds": {
+        "result": "PASS",
+        "time": 1796519753.015625
+      },
+      "process.clone-fd-resources": {
+        "result": "PASS",
+        "time": 1796519753.015625
+      },
+      "process.wait-inline": {
+        "result": "PASS",
+        "time": 1796520322.262786
+      },
+      "process.inline-sigchld": {
+        "result": "PASS",
+        "time": 1796520947.209388
+      },
+      "process.vfork-exec": {
+        "result": "PASS",
+        "time": 1796524389.480787
+      },
+      "process.vfork-exec-autoreap": {
+        "result": "PASS",
+        "time": 1796524389.480787
+      },
+      "process.fork-sigchld-policy": {
+        "result": "PASS",
+        "time": 1796524389.480787
+      },
+      "process.clone3-abi": {
+        "result": "PASS",
+        "time": 1796528555.877476
       }
     },
     "last_pass": {
-      "time": 1796514847.139552,
-      "finished_at": "2026-12-05T23:54:07+00:00",
+      "time": 1796528555.877476,
+      "finished_at": "2026-12-06T03:42:35+00:00",
       "commit": "-",
       "checks": 1
     }
@@ -586,11 +654,79 @@
       "process.wait-owner": {
         "result": "PASS",
         "time": 1796514808.489074
+      },
+      "process.wait-rusage": {
+        "result": "PASS",
+        "time": 1796515511.566134
+      },
+      "process.children-rusage": {
+        "result": "PASS",
+        "time": 1796516421.167624
+      },
+      "process.wait-clone-filter": {
+        "result": "PASS",
+        "time": 1796516800.033117
+      },
+      "process.clone-exit-signal": {
+        "result": "PASS",
+        "time": 1796516800.033117
+      },
+      "process.clone-sighand": {
+        "result": "PASS",
+        "time": 1796517543.769905
+      },
+      "process.clone-files": {
+        "result": "PASS",
+        "time": 1796518191.925728
+      },
+      "process.clone-fs": {
+        "result": "PASS",
+        "time": 1796518847.816078
+      },
+      "process.clone-fs-fork": {
+        "result": "PASS",
+        "time": 1796518847.816078
+      },
+      "process.inline-procfs": {
+        "result": "PASS",
+        "time": 1796519726.123353
+      },
+      "process.inline-procfs-shared-fds": {
+        "result": "PASS",
+        "time": 1796519726.123353
+      },
+      "process.clone-fd-resources": {
+        "result": "PASS",
+        "time": 1796519726.123353
+      },
+      "process.wait-inline": {
+        "result": "PASS",
+        "time": 1796520315.518712
+      },
+      "process.inline-sigchld": {
+        "result": "PASS",
+        "time": 1796520798.950418
+      },
+      "process.vfork-exec": {
+        "result": "PASS",
+        "time": 1796524362.60998
+      },
+      "process.vfork-exec-autoreap": {
+        "result": "PASS",
+        "time": 1796524362.60998
+      },
+      "process.fork-sigchld-policy": {
+        "result": "PASS",
+        "time": 1796524362.60998
+      },
+      "process.clone3-abi": {
+        "result": "PASS",
+        "time": 1796528440.107239
       }
     },
     "last_pass": {
-      "time": 1796514808.489074,
-      "finished_at": "2026-12-05T23:53:28+00:00",
+      "time": 1796528440.107239,
+      "finished_at": "2026-12-06T03:40:40+00:00",
       "commit": "-",
       "checks": 1
     }
@@ -944,11 +1080,79 @@
       "process.wait-owner": {
         "result": "PASS",
         "time": 1796514847.139552
+      },
+      "process.wait-rusage": {
+        "result": "PASS",
+        "time": 1796515560.51599
+      },
+      "process.children-rusage": {
+        "result": "PASS",
+        "time": 1796516428.092172
+      },
+      "process.wait-clone-filter": {
+        "result": "PASS",
+        "time": 1796516844.305527
+      },
+      "process.clone-exit-signal": {
+        "result": "PASS",
+        "time": 1796516844.305527
+      },
+      "process.clone-sighand": {
+        "result": "PASS",
+        "time": 1796517570.485753
+      },
+      "process.clone-files": {
+        "result": "PASS",
+        "time": 1796518238.304938
+      },
+      "process.clone-fs": {
+        "result": "PASS",
+        "time": 1796518995.065385
+      },
+      "process.clone-fs-fork": {
+        "result": "PASS",
+        "time": 1796518995.065385
+      },
+      "process.inline-procfs": {
+        "result": "PASS",
+        "time": 1796519753.015625
+      },
+      "process.inline-procfs-shared-fds": {
+        "result": "PASS",
+        "time": 1796519753.015625
+      },
+      "process.clone-fd-resources": {
+        "result": "PASS",
+        "time": 1796519753.015625
+      },
+      "process.wait-inline": {
+        "result": "PASS",
+        "time": 1796520322.262786
+      },
+      "process.inline-sigchld": {
+        "result": "PASS",
+        "time": 1796520947.209388
+      },
+      "process.vfork-exec": {
+        "result": "PASS",
+        "time": 1796524389.480787
+      },
+      "process.vfork-exec-autoreap": {
+        "result": "PASS",
+        "time": 1796524389.480787
+      },
+      "process.fork-sigchld-policy": {
+        "result": "PASS",
+        "time": 1796524389.480787
+      },
+      "process.clone3-abi": {
+        "result": "PASS",
+        "time": 1796528555.877476
       }
     },
     "last_pass": {
-      "time": 1796514847.139552,
-      "finished_at": "2026-12-05T23:54:07+00:00",
+      "time": 1796528555.877476,
+      "finished_at": "2026-12-06T03:42:35+00:00",
       "commit": "-",
       "checks": 1
     }
@@ -999,7 +1203,7 @@
       },
       "process.fork-exec": {
         "result": "PASS",
-        "time": 1796436202.083331
+        "time": 1796521732.77938
       },
       "objects.scm-tmpfs": {
         "result": "PASS",
@@ -1240,11 +1444,79 @@
       "process.wait-owner": {
         "result": "PASS",
         "time": 1796514842.193538
+      },
+      "process.wait-rusage": {
+        "result": "PASS",
+        "time": 1796515783.601191
+      },
+      "process.children-rusage": {
+        "result": "PASS",
+        "time": 1796516421.294439
+      },
+      "process.wait-clone-filter": {
+        "result": "PASS",
+        "time": 1796516888.452576
+      },
+      "process.clone-exit-signal": {
+        "result": "FAIL",
+        "time": 1796516888.727915
+      },
+      "process.clone-sighand": {
+        "result": "FAIL",
+        "time": 1796517566.424984
+      },
+      "process.clone-files": {
+        "result": "FAIL",
+        "time": 1796518232.910123
+      },
+      "process.clone-fs": {
+        "result": "PASS",
+        "time": 1796519860.804226
+      },
+      "process.clone-fs-fork": {
+        "result": "FAIL",
+        "time": 1796518982.395023
+      },
+      "process.inline-procfs": {
+        "result": "PASS",
+        "time": 1796519860.804226
+      },
+      "process.inline-procfs-shared-fds": {
+        "result": "PASS",
+        "time": 1796519860.804226
+      },
+      "process.clone-fd-resources": {
+        "result": "PASS",
+        "time": 1796519860.804226
+      },
+      "process.wait-inline": {
+        "result": "PASS",
+        "time": 1796521732.781913
+      },
+      "process.inline-sigchld": {
+        "result": "PASS",
+        "time": 1796521732.781913
+      },
+      "process.vfork-exec": {
+        "result": "PASS",
+        "time": 1796524485.421369
+      },
+      "process.vfork-exec-autoreap": {
+        "result": "PASS",
+        "time": 1796524485.421369
+      },
+      "process.fork-sigchld-policy": {
+        "result": "PASS",
+        "time": 1796524485.421369
+      },
+      "process.clone3-abi": {
+        "result": "PASS",
+        "time": 1796528553.327037
       }
     },
     "last_pass": {
-      "time": 1796514842.193538,
-      "finished_at": "2026-12-05T23:54:02+00:00",
+      "time": 1796528553.327037,
+      "finished_at": "2026-12-06T03:42:33+00:00",
       "commit": "-",
       "checks": 1
     }
@@ -1325,7 +1597,7 @@
       },
       "clock.sleep": {
         "result": "PASS",
-        "time": 1796483478.954311
+        "time": 1796519080.491775
       },
       "fd.timerfd-one-shot": {
         "result": "PASS",
@@ -1337,18 +1609,18 @@
       },
       "clock.nanosleep": {
         "result": "PASS",
-        "time": 1796460666.593022
+        "time": 1796519080.491775
       },
       "clock.nanosleep-absolute": {
         "result": "PASS",
-        "time": 1796460666.593022
+        "time": 1796519080.491775
       }
     },
     "last_pass": {
-      "time": 1796483905.476377,
-      "finished_at": "2026-12-05T15:18:25+00:00",
-      "commit": "1e6e5e87ccce335c5e49e7b83d3498c84059182f",
-      "checks": 1
+      "time": 1796519080.491775,
+      "finished_at": "2026-12-06T01:04:40+00:00",
+      "commit": "-",
+      "checks": 3
     }
   },
   "windows-crossover": {
@@ -1732,11 +2004,79 @@
       "process.wait-owner": {
         "result": "PASS",
         "time": 1796514847.644879
+      },
+      "process.wait-rusage": {
+        "result": "PASS",
+        "time": 1796515619.89377
+      },
+      "process.children-rusage": {
+        "result": "PASS",
+        "time": 1796516426.803063
+      },
+      "process.wait-clone-filter": {
+        "result": "PASS",
+        "time": 1796516842.947921
+      },
+      "process.clone-exit-signal": {
+        "result": "PASS",
+        "time": 1796516842.947921
+      },
+      "process.clone-sighand": {
+        "result": "PASS",
+        "time": 1796517568.7116
+      },
+      "process.clone-files": {
+        "result": "PASS",
+        "time": 1796518236.866258
+      },
+      "process.clone-fs": {
+        "result": "PASS",
+        "time": 1796518995.684392
+      },
+      "process.clone-fs-fork": {
+        "result": "PASS",
+        "time": 1796518995.684392
+      },
+      "process.inline-procfs": {
+        "result": "PASS",
+        "time": 1796519709.976832
+      },
+      "process.inline-procfs-shared-fds": {
+        "result": "PASS",
+        "time": 1796519709.976832
+      },
+      "process.clone-fd-resources": {
+        "result": "PASS",
+        "time": 1796519709.976832
+      },
+      "process.wait-inline": {
+        "result": "PASS",
+        "time": 1796520321.893638
+      },
+      "process.inline-sigchld": {
+        "result": "PASS",
+        "time": 1796520974.001813
+      },
+      "process.vfork-exec": {
+        "result": "PASS",
+        "time": 1796524461.268778
+      },
+      "process.vfork-exec-autoreap": {
+        "result": "PASS",
+        "time": 1796524461.268778
+      },
+      "process.fork-sigchld-policy": {
+        "result": "PASS",
+        "time": 1796524461.268778
+      },
+      "process.clone3-abi": {
+        "result": "PASS",
+        "time": 1796528559.014502
       }
     },
     "last_pass": {
-      "time": 1796514847.644879,
-      "finished_at": "2026-12-05T23:54:07+00:00",
+      "time": 1796528559.014502,
+      "finished_at": "2026-12-06T03:42:39+00:00",
       "commit": "-",
       "checks": 1
     }
