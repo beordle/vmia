@@ -104,6 +104,13 @@ for test in $guests; do
         flags=$(runtime_target_cflags "$runtime" "arch-$arch-engine-tests")
         ;;
     esac
+    qemu_flags=
+    if [ "$name" = engine_jit_thread_diff ] && [ -n "$runner" ]; then
+        # QEMU linux-user 9.0 can take a stale chained block in the native
+        # reference after another thread patches the next instruction.
+        # Leave Shadow's own block links and return cache enabled.
+        qemu_flags="-d nochain"
+    fi
     # shellcheck disable=SC2086 # one path per word; paths contain no spaces
     if ! "$zig" cc -target "$arch-linux-musl" "$@" $flags "$test" $sources -o "$out/$name" \
         2>"$out/$name.build.log"; then
@@ -114,7 +121,7 @@ for test in $guests; do
     fi
     for cpu in $cpus; do
         # shellcheck disable=SC2086 # runner and its option are words, or none
-        if ${runner:+$runner -cpu $cpu} "$out/$name" >"$out/$name.$cpu.log" 2>&1; then
+        if ${runner:+$runner -cpu $cpu $qemu_flags} "$out/$name" >"$out/$name.$cpu.log" 2>&1; then
             passed=$((passed + 1))
             printf '%s (%s): ok\n' "$name" "$cpu"
             sed 's/^/    /' "$out/$name.$cpu.log"
