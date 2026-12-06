@@ -183,7 +183,7 @@ static void check_after_fork(void) {
     GuestFdTable table;
     guest_fd_table_init(&table);
     KernelFiles files;
-    kernel_files_init(&files, &table, GUEST_X86_64, NULL);
+    CHECK_EQ(kernel_files_init(&files, &table, GUEST_X86_64, NULL), 0);
     Probe shared = {0}, failing = {.fail = 1};
     int first = guest_fd_add(&table, probe_resource(&shared), 0);
     int second = guest_fd_dup(&table, first, 10, 0); // the same description twice

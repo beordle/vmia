@@ -36,8 +36,8 @@ enum {
 
 // ---- Host processes -----------------------------------------------------------------------------
 
-// The state and the parent of host process `pid`, from /proc/PID/stat. 0, or -1 when it is gone.
-static int read_stat(pid_t pid, char *state, pid_t *parent) {
+// The state, parent and optional host-reaped child CPU ticks from /proc/PID/stat.
+static int read_stat(pid_t pid, char *state, pid_t *parent, long long children[2]) {
     char path[64], text[512];
     snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -50,7 +50,12 @@ static int read_stat(pid_t pid, char *state, pid_t *parent) {
     // from its last parenthesis.
     char *end = strrchr(text, ')');
     int ppid;
-    if (!end || sscanf(end + 1, " %c %d", state, &ppid) != 2) return -1;
+    if (!end) return -1;
+    if (children) {
+        // Fields 16 and 17 (cutime and cstime), after state, ppid, and fields 5 through 15.
+        if (sscanf(end + 1, " %c %d %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %lld %lld",
+                   state, &ppid, &children[0], &children[1]) != 4) return -1;
+    } else if (sscanf(end + 1, " %c %d", state, &ppid) != 2) return -1;
     *parent = (pid_t)ppid;
     return 0;
 }
@@ -61,16 +66,24 @@ int linux_host_alive(void *context, int64_t pid) {
     char state;
     pid_t parent;
     // Without /proc, what kill says.
-    return read_stat((pid_t)pid, &state, &parent) || (state != 'Z' && state != 'X');
+    return read_stat((pid_t)pid, &state, &parent, NULL) || (state != 'Z' && state != 'X');
 }
 
 pid_t linux_host_parent(pid_t pid) {
     char state;
     pid_t parent;
-    return read_stat(pid, &state, &parent) ? -1 : parent;
+    return read_stat(pid, &state, &parent, NULL) ? -1 : parent;
 }
 
 // ---- Reaping ------------------------------------------------------------------------------------
+
+static struct timeval without_host_children(struct timeval usage, long long child_ticks, long ticks_per_sec) {
+    if (child_ticks <= 0 || ticks_per_sec <= 0) return usage;
+    int64_t us = (int64_t)usage.tv_sec * 1000000 + usage.tv_usec;
+    int64_t children_us = child_ticks / ticks_per_sec * 1000000 + child_ticks % ticks_per_sec * 1000000 / ticks_per_sec;
+    int64_t self_us = us > children_us ? us - children_us : 0;
+    return (struct timeval){.tv_sec = self_us / 1000000, .tv_usec = self_us % 1000000};
+}
 
 pid_t linux_reap_child(Instance *instance, int *status, struct rusage *usage) {
     for (;;) {
@@ -80,10 +93,23 @@ pid_t linux_reap_child(Instance *instance, int *status, struct rusage *usage) {
         memset(&info, 0, sizeof(info));
         if (waitid(P_ALL, 0, &info, WEXITED | WSTOPPED | WCONTINUED | WNOHANG | WNOWAIT | __WALL) || !info.si_pid)
             return 0;
-        if (info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED)
+        long long children[2] = {0};
+        int have_children_ticks = 0;
+        if (info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED) {
             kernel_instance_process_ending(instance, info.si_pid);
+            char state;
+            pid_t parent;
+            have_children_ticks = !read_stat(info.si_pid, &state, &parent, children);
+        }
         pid_t pid = wait4(info.si_pid, status, WNOHANG | WUNTRACED | WCONTINUED | __WALL, usage);
-        if (pid > 0) return pid;
+        if (pid <= 0) continue;
+        if (have_children_ticks && (children[0] || children[1])) {
+            // wait4 includes everything reaped on the host. Core adds only guest-consumed descendants.
+            long ticks_per_sec = sysconf(_SC_CLK_TCK);
+            usage->ru_utime = without_host_children(usage->ru_utime, children[0], ticks_per_sec);
+            usage->ru_stime = without_host_children(usage->ru_stime, children[1], ticks_per_sec);
+        }
+        return pid;
     }
 }
 

@@ -301,6 +301,7 @@ static void release(KernelPidTable *records, KernelPidRecord *record) {
     if (record->kind == KERNEL_PID_PROCESS) ns_files_exit(records, record->id);
     if (record->cred.user_namespace) kernel_userns_release(&records->user_namespaces, record->cred.user_namespace);
     pidns_put(records, record->pid_namespace);
+    records->child_signals[record - records->records].ssi_signo = 0;
     memset(program_of(records, record), 0, sizeof(KernelPidProgram));
     memset(record, 0, sizeof(*record));
 }
@@ -387,25 +388,47 @@ static KernelPidNotice *wake_parent(KernelPidTable *records, Notices *notices, i
     for (unsigned index = 0; index < notices->count; ++index)
         if (notices->notices[index].pid == parent->id) notice = &notices->notices[index];
     if (!notice && notices->count < NOTICES) notice = &notices->notices[notices->count++];
-    if (notice) *notice = (KernelPidNotice){.pid = parent->id, .host = parent->host, .events = &parent->events};
+    if (notice) {
+        int64_t child_receiver = notice->child_receiver;
+        *notice = (KernelPidNotice){.pid = parent->id, .host = parent->host, .events = &parent->events,
+                                    .child_receiver = child_receiver};
+    }
     return notice;
 }
 
 // The SIGCHLD that says how child `child` changed: `code` and the exit code or signal. A zombie it
 // announces stays hidden from its parent's waits until the notice is sent (deliver).
-static void notice_parent(KernelPidTable *records, Notices *notices, int32_t parent_id, KernelPidRecord *child,
+static void notice_parent(KernelProcessTable *table, Notices *notices, int32_t parent_id, KernelPidRecord *child,
                           int code, int value) {
+    KernelPidTable *records = table->records;
     KernelPidNotice *notice = wake_parent(records, notices, parent_id);
     if (!notice) return;
+    const KernelPidRecord *parent = find_process(records, parent_id);
+    uint32_t uid = kernel_userns_from_canonical(&records->user_namespaces, parent->cred.user_namespace,
+                                                KERNEL_UID_MAP, child->cred.uid);
+    notice->child_host = child->host;
     notice->signal = child->exit_signal;
     // Stops and continues are always reported with SIGCHLD, whatever the exit signal.
-    if (code == CLD_STOPPED || code == CLD_CONTINUED) notice->signal = LINUX_SIGCHLD;
+    int job_change = code == CLD_STOPPED || code == CLD_CONTINUED;
+    if (job_change) notice->signal = LINUX_SIGCHLD;
+    if (notice->signal == LINUX_SIGCHLD &&
+        ((parent->sigchld_policy & KERNEL_SIGCHLD_IGNORE) ||
+         (job_change && (parent->sigchld_policy & KERNEL_SIGCHLD_NOSTOP)))) {
+        notice->signal = 0;
+        return;
+    }
     notice->info = (LinuxSignalfdSiginfo){
         .ssi_signo = (uint32_t)notice->signal, .ssi_code = code,
         .ssi_pid = (uint32_t)pidns_visible(records, pidns_for(records, parent_id), child->id),
-        .ssi_uid = child->cred.uid, .ssi_status = value,
+        .ssi_uid = uid == UINT32_MAX ? KERNEL_OVERFLOW_ID : uid, .ssi_status = value,
         .ssi_utime = child->user_ns / 10000000, .ssi_stime = child->system_ns / 10000000, // clock ticks
     };
+    if (notice->signal == LINUX_SIGCHLD && table->host && table->host->child_signal_mailbox) {
+        LinuxSignalfdSiginfo *pending = &records->child_signals[parent - records->records];
+        if (!pending->ssi_signo) *pending = notice->info; // standard signals coalesce
+        notice->child_receiver = parent->child_receiver;
+        return;
+    }
     if (child->state == KERNEL_PID_ZOMBIE && notice->signal && notices->pending_count < PENDING) {
         child->flags |= KERNEL_PID_NOTICE_PENDING;
         notices->pending[notices->pending_count++] = child->id;
@@ -470,7 +493,12 @@ int32_t kernel_ptable_add_process(KernelProcessTable *table, int32_t pid, int32_
     if (parent_tid && !parent) result = -LINUX_ESRCH;
     else if (pid < 0) result = -LINUX_EINVAL;
     else if (pid && find(records, pid)) result = -LINUX_EEXIST;
-    else result = pid ? pid : allocate(records);
+    else {
+        result = pid ? pid : allocate(records);
+        // PID 1 is reserved for the instance's first process. Some hosts
+        // register that process with its native PID.
+        if (!pid && parent && result == 1) result = allocate(records);
+    }
     KernelPidRecord *record = result > 0 ? free_slot(records, result) : NULL;
     if (result > 0 && !record) result = -LINUX_EAGAIN;
     uint16_t ids[KERNEL_PID_NS_DEPTH] = {0};
@@ -500,6 +528,8 @@ int32_t kernel_ptable_add_process(KernelProcessTable *table, int32_t pid, int32_
             record->cred = parent->cred;
             record->pid_namespace = parent->pid_namespace;
             record->caught_signals = parent->caught_signals;
+            record->sigchld_policy = parent->sigchld_policy;
+            record->flags |= parent->flags & KERNEL_PID_NOCLDWAIT;
             KernelPidNamespace *ns = pidns_find(records, record->pid_namespace);
             if (ns) ++ns->references;
             memcpy(record->ns_pid, ids, sizeof(ids));
@@ -669,6 +699,7 @@ int kernel_ptable_set_host(KernelProcessTable *table, int32_t id, int64_t host, 
         if (host && host != record->host) {
             record->host_thread = host_thread;
             record->flags &= (uint8_t)~KERNEL_PID_VFORK;
+            record->child_receiver = 0;
         } else if (host_thread) {
             record->host_thread = host_thread;
         }
@@ -794,6 +825,7 @@ int32_t kernel_ptable_exec(KernelProcessTable *table, int32_t pid, int32_t tid, 
         FOR_EACH_PROCESS(records, child)
             if (child->parent == pid) child->parent_tid = 0;
         process->leader_exited = 0;
+        process->exit_signal = LINUX_SIGCHLD;
         process->flags |= KERNEL_PID_EXECED;
         __atomic_store_n(&process->robust_list, 0, __ATOMIC_RELAXED); // the old program's
         // Linux's begin_new_exec: dumpable again, unless the program runs with another identity
@@ -1042,10 +1074,77 @@ static int32_t reaper_of(KernelPidTable *records, const KernelPidRecord *process
     return first && first != process ? 1 : 0;
 }
 
-// Whether a zombie child of `parent_id` is reaped as it ends, with nobody to wait for it.
-static int reaped_at_once(KernelPidTable *records, int32_t parent_id) {
-    const KernelPidRecord *parent = live_process(records, parent_id);
-    return !parent || (parent->flags & KERNEL_PID_NOCLDWAIT);
+// The parent's SIGCHLD disposition controls automatic reaping only for SIGCHLD children.
+static int reaped_at_once(KernelPidTable *records, const KernelPidRecord *child) {
+    const KernelPidRecord *parent = live_process(records, child->parent);
+    return !parent || (child->exit_signal == LINUX_SIGCHLD && (parent->flags & KERNEL_PID_NOCLDWAIT));
+}
+
+static void native_exit_identity(KernelPidTable *records, KernelNativeExit *watch,
+                                 const KernelPidRecord *parent, const KernelPidRecord *child) {
+    uint32_t uid = kernel_userns_from_canonical(&records->user_namespaces, parent->cred.user_namespace,
+                                                KERNEL_UID_MAP, child->cred.uid);
+    watch->uid = uid == UINT32_MAX ? KERNEL_OVERFLOW_ID : uid;
+    watch->pid = (uint32_t)pidns_visible(records, pidns_for(records, parent->id), child->id);
+    watch->ignored = (parent->sigchld_policy & KERNEL_SIGCHLD_IGNORE) != 0;
+}
+
+int kernel_ptable_watch_native_exit(KernelProcessTable *table, int32_t parent_id, int32_t child_id, int64_t host,
+                                  uint64_t *identity) {
+    KernelPidTable *records = table->records;
+    lock(table);
+    KernelPidRecord *parent = live_process(records, parent_id);
+    KernelPidRecord *child = live_process(records, child_id);
+    int result = -LINUX_ESRCH;
+    if (parent && child && child->parent == parent_id && host && (!child->host || child->host == host)) {
+        unsigned index = 0;
+        while (index < records->native_exits_used && records->native_exits[index].identity) ++index;
+        result = -LINUX_EAGAIN;
+        if (index < KERNEL_PID_SLOTS) {
+            if (index == records->native_exits_used) ++records->native_exits_used;
+            KernelNativeExit *watch = &records->native_exits[index];
+            *watch = (KernelNativeExit){.identity = child->identity, .parent = parent_id, .child = child_id};
+            native_exit_identity(records, watch, parent, child);
+            *identity = watch->identity;
+            result = 0;
+        }
+    }
+    unlock(table);
+    return result;
+}
+
+int kernel_ptable_take_native_exit(KernelProcessTable *table, int32_t parent_id, uint64_t identity,
+                                 LinuxSignalfdSiginfo *info) {
+    if (!identity) return 0;
+    KernelPidTable *records = table->records;
+    lock(table);
+    int send = 0;
+    for (unsigned index = 0; index < records->native_exits_used; ++index) {
+        KernelNativeExit *watch = &records->native_exits[index];
+        if (watch->identity != identity || watch->parent != parent_id) continue;
+        if (info) {
+            KernelPidRecord *parent = live_process(records, parent_id);
+            KernelPidRecord *child = live_process(records, watch->child);
+            if (parent && child && child->identity == identity)
+                native_exit_identity(records, watch, parent, child);
+            info->ssi_pid = watch->pid;
+            info->ssi_uid = watch->uid;
+            send = !watch->ignored;
+        }
+        watch->identity = 0;
+        break;
+    }
+    unlock(table);
+    return send;
+}
+
+static void native_exit_record(KernelPidTable *records, const KernelPidRecord *child, const KernelPidRecord *parent) {
+    for (unsigned index = 0; index < records->native_exits_used; ++index) {
+        KernelNativeExit *watch = &records->native_exits[index];
+        if (watch->parent == child->id) watch->identity = 0;
+        if (parent && watch->identity == child->identity && watch->parent == parent->id)
+            native_exit_identity(records, watch, parent, child);
+    }
 }
 
 // Whether `signal`'s default action dumps core (Linux's SIG_KERNEL_COREDUMP_MASK).
@@ -1069,7 +1168,8 @@ static int32_t with_core_bit(const KernelPidRecord *process, int32_t status) {
     return (status & ~0x80) | (dumped ? 0x80 : 0);
 }
 
-static void end_process(KernelPidTable *records, KernelPidRecord *process, int32_t status, Notices *notices) {
+static void end_process(KernelProcessTable *table, KernelPidRecord *process, int32_t status, Notices *notices) {
+    KernelPidTable *records = table->records;
     KernelPidNamespace *ns = pidns_find(records, process->pid_namespace);
     if (ns && ns->init == process->id) {
         int was_dead = ns->dead;
@@ -1099,6 +1199,8 @@ static void end_process(KernelPidTable *records, KernelPidRecord *process, int32
         if (child->parent != process->id) continue;
         child->parent = reaper;
         child->parent_tid = reaper_tid == reaper ? 0 : reaper_tid;
+        // The process doing the adopting has not agreed to the old parent's exit signal.
+        child->exit_signal = LINUX_SIGCHLD;
         if (child->state != KERNEL_PID_ZOMBIE) {
             unsigned index = 0;
             while (index < group_count && groups[index] != child->pgid) ++index;
@@ -1106,28 +1208,27 @@ static void end_process(KernelPidTable *records, KernelPidRecord *process, int32
                 groups[group_count++] = child->pgid;
             continue;
         }
-        // A zombie the new parent hears of, or that nobody will wait for.
-        if (reaped_at_once(records, reaper)) release(records, child);
-        else {
-            int value, code = status_code(child->status, &value);
-            notice_parent(records, notices, reaper, child, code, value);
-        }
+        // The adopting parent's SIGCHLD policy also applies to an already dead child.
+        int value, code = status_code(child->status, &value);
+        notice_parent(table, notices, reaper, child, code, value);
+        if (reaped_at_once(records, child)) release(records, child);
     }
     // The groups this end may orphan: its own, which its parent may have been the last to
     // connect, and its children's, which it may have been.
     KernelPidRecord *parent = live_process(records, process->parent);
+    native_exit_record(records, process, parent);
     if (parent && parent->sid == process->sid) check_orphaned(records, process->pgid, parent, notices);
     for (unsigned index = 0; index < group_count; ++index) check_orphaned(records, groups[index], process, notices);
     int value, code = status_code(status, &value);
-    notice_parent(records, notices, process->parent, process, code, value);
-    if (reaped_at_once(records, process->parent)) release(records, process);
+    notice_parent(table, notices, process->parent, process, code, value);
+    if (reaped_at_once(records, process)) release(records, process);
 }
 
 void kernel_ptable_exit(KernelProcessTable *table, int32_t pid, int32_t status) {
     Notices notices = {.count = 0};
     lock(table);
     KernelPidRecord *process = live_process(table->records, pid);
-    if (process) end_process(table->records, process, status, &notices);
+    if (process) end_process(table, process, status, &notices);
     unlock(table);
     deliver(table, &notices);
 }
@@ -1148,15 +1249,16 @@ int32_t kernel_ptable_host_exited(KernelProcessTable *table, int64_t host, int32
         if (process->host != host || (process->flags & KERNEL_PID_HOST_GONE)) continue;
         if (!found) found = process->id;
         process->flags |= KERNEL_PID_HOST_GONE;
-        process->user_ns = user_ns;
-        process->system_ns = system_ns;
+        // Some hosts undercount after death. Keep the best counters observed for this process.
+        if (user_ns > process->user_ns) process->user_ns = user_ns;
+        if (system_ns > process->system_ns) process->system_ns = system_ns;
         if (process->state != KERNEL_PID_ZOMBIE) {
             exiting[count++] = (struct ExitingProcess){process->id, process->identity};
         } else if (process->flags & KERNEL_PID_NOTICE_PENDING) {
             // It ended itself (kernel_ptable_exit), and its host process went before the notice
             // was out: the notice goes now, and the zombie becomes waitable with it.
             int value, code = status_code(process->status, &value);
-            notice_parent(table->records, &notices, process->parent, process, code, value);
+            notice_parent(table, &notices, process->parent, process, code, value);
         }
     }
     unlock(table);
@@ -1168,7 +1270,7 @@ int32_t kernel_ptable_host_exited(KernelProcessTable *table, int64_t host, int32
     for (size_t i = 0; i < count; ++i) {
         KernelPidRecord *process = live_process(table->records, exiting[i].pid);
         if (process && process->identity == exiting[i].identity && (process->flags & KERNEL_PID_HOST_GONE))
-            end_process(table->records, process, status, &notices);
+            end_process(table, process, status, &notices);
     }
     unlock(table);
     deliver(table, &notices);
@@ -1191,15 +1293,73 @@ void kernel_ptable_stopped(KernelProcessTable *table, int32_t pid, int signal) {
         process->state = KERNEL_PID_STOPPED;
         process->status = (signal << 8) | 0x7f;
         process->flags = (uint8_t)((process->flags & ~KERNEL_PID_REPORT_CONT) | KERNEL_PID_REPORT_STOP);
-        notice_parent(table->records, &notices, process->parent, process, CLD_STOPPED, signal);
+        notice_parent(table, &notices, process->parent, process, CLD_STOPPED, signal);
     } else if (process && process->state == KERNEL_PID_STOPPED) {
         process->state = KERNEL_PID_RUNNING;
         process->status = 0xffff;
         process->flags = (uint8_t)((process->flags & ~KERNEL_PID_REPORT_STOP) | KERNEL_PID_REPORT_CONT);
-        notice_parent(table->records, &notices, process->parent, process, CLD_CONTINUED, 18); // SIGCONT
+        notice_parent(table, &notices, process->parent, process, CLD_CONTINUED, 18); // SIGCONT
     }
     unlock(table);
     deliver(table, &notices);
+}
+
+void kernel_ptable_sigchld(KernelProcessTable *table, int32_t pid, unsigned policy) {
+    lock(table);
+    KernelPidRecord *process = live_process(table->records, pid);
+    if (process) {
+        process->sigchld_policy = (uint8_t)policy;
+        if (policy & (KERNEL_SIGCHLD_IGNORE | KERNEL_SIGCHLD_AUTOREAP)) process->flags |= KERNEL_PID_NOCLDWAIT;
+        else process->flags &= (uint8_t)~KERNEL_PID_NOCLDWAIT;
+        if (policy & KERNEL_SIGCHLD_IGNORE)
+            table->records->child_signals[process - table->records->records].ssi_signo = 0;
+    }
+    unlock(table);
+}
+
+int kernel_ptable_needs_child_receiver(KernelProcessTable *table, int32_t pid) {
+    KernelPidTable *records = table->records;
+    lock(table);
+    const KernelPidRecord *parent = live_process(records, pid);
+    int needed = parent && records->child_signals[parent - records->records].ssi_signo;
+    if (parent && !needed) {
+        FOR_EACH_PROCESS(records, child) {
+            if (child->parent == pid) {
+                needed = 1;
+                break;
+            }
+        }
+    }
+    unlock(table);
+    return needed;
+}
+
+int kernel_ptable_child_receiver(KernelProcessTable *table, int32_t pid, int64_t host, int64_t receiver) {
+    KernelPidTable *records = table->records;
+    lock(table);
+    KernelPidRecord *parent = live_process(records, pid);
+    int pending = 0;
+    if (parent && parent->host == host) {
+        parent->child_receiver = receiver;
+        pending = records->child_signals[parent - records->records].ssi_signo != 0;
+    }
+    unlock(table);
+    return pending;
+}
+
+int kernel_ptable_take_child_signal(KernelProcessTable *table, int32_t pid, LinuxSignalfdSiginfo *info) {
+    KernelPidTable *records = table->records;
+    lock(table);
+    const KernelPidRecord *parent = live_process(records, pid);
+    int local = parent && (!table->lock_host || parent->host == table->lock_host);
+    LinuxSignalfdSiginfo *slot = local ? &records->child_signals[parent - records->records] : NULL;
+    int found = slot && slot->ssi_signo;
+    if (found) {
+        *info = *slot;
+        slot->ssi_signo = 0;
+    }
+    unlock(table);
+    return found;
 }
 
 int kernel_ptable_flag(KernelProcessTable *table, int32_t pid, unsigned flag, int set) {
@@ -1219,6 +1379,16 @@ void kernel_ptable_begin_exit(KernelProcessTable *table, int32_t pid) {
     unlock(table);
 }
 
+void kernel_ptable_exit_usage(KernelProcessTable *table, int32_t pid, uint64_t user_ns, uint64_t system_ns) {
+    lock(table);
+    KernelPidRecord *record = live_process(table->records, pid);
+    if (record && !(record->flags & KERNEL_PID_HOST_GONE)) {
+        record->user_ns = user_ns;
+        record->system_ns = system_ns;
+    }
+    unlock(table);
+}
+
 // ---- Questions ----------------------------------------------------------------------------------
 
 int32_t kernel_ptable_parent(KernelProcessTable *table, int32_t pid) {
@@ -1227,6 +1397,14 @@ int32_t kernel_ptable_parent(KernelProcessTable *table, int32_t pid) {
     int32_t parent = process ? process->parent : -LINUX_ESRCH;
     unlock(table);
     return parent;
+}
+
+void kernel_ptable_children_cpu(KernelProcessTable *table, int32_t pid, uint64_t *user_ns, uint64_t *system_ns) {
+    lock(table);
+    const KernelPidRecord *process = find_process(table->records, pid);
+    *user_ns = process ? process->children_user_ns : 0;
+    *system_ns = process ? process->children_system_ns : 0;
+    unlock(table);
 }
 
 int kernel_ptable_get(KernelProcessTable *table, int32_t id, KernelPidRecord *out) {
@@ -1586,9 +1764,10 @@ int kernel_ptable_thread_target(KernelProcessTable *table, int32_t tgid, int32_t
 
 // ---- wait4 and waitid ---------------------------------------------------------------------------
 
-static int selected(const KernelPidRecord *caller, const KernelPidRecord *child, int32_t pid, int options) {
-    if (pid > 0 ? child->id != pid : pid == 0 ? child->pgid != caller->pgid : pid < -1 && child->pgid != -pid)
-        return 0;
+static int selected(const KernelPidRecord *caller, const KernelPidRecord *child, KernelWaitSelector selector,
+                     int options) {
+    if (selector.kind == KERNEL_WAIT_PID && child->id != selector.id) return 0;
+    if (selector.kind == KERNEL_WAIT_PGID && child->pgid != (selector.id ? selector.id : caller->pgid)) return 0;
     if (options & KERNEL_WALL) return 1;
     // A "clone" child is one that sends its parent something other than SIGCHLD.
     int clone = child->exit_signal != LINUX_SIGCHLD;
@@ -1599,14 +1778,14 @@ static void report(const KernelPidRecord *child, int32_t status, KernelWaitResul
     int value;
     int code = status_code(status, &value);
     *out = (KernelWaitResult){.pid = child->id, .status = status, .uid = (int32_t)child->cred.uid, .code = code,
-                              .value = value, .user_ns = child->user_ns,
-                              .system_ns = child->system_ns};
+                              .value = value, .user_ns = child->user_ns + child->children_user_ns,
+                              .system_ns = child->system_ns + child->children_system_ns};
 }
 
 // One look; also hands out the caller's event counter and its value before the look, and whether
 // a zombie it selects is not ready only because its notice is still going out (`*in_flight`).
-static int32_t look(KernelProcessTable *table, int32_t caller_id, int32_t pid, int options, KernelWaitResult *out,
-                    _Atomic uint32_t **events, uint32_t *seen, int *in_flight) {
+static int32_t look(KernelProcessTable *table, int32_t caller_id, KernelWaitSelector selector, int options,
+                    int hostless, KernelWaitResult *out, _Atomic uint32_t **events, uint32_t *seen, int *in_flight) {
     KernelPidTable *records = table->records;
     int32_t result = -LINUX_ECHILD;
     if (in_flight) *in_flight = 0;
@@ -1614,10 +1793,10 @@ static int32_t look(KernelProcessTable *table, int32_t caller_id, int32_t pid, i
     KernelPidRecord *waiter = find(records, caller_id);
     KernelPidRecord *caller = waiter ? find_process(records, waiter->tgid) : NULL;
     const KernelPidNamespace *ns = caller ? pidns_for(records, caller->id) : NULL;
-    if (ns && (pid > 0 || pid < -1)) {
-        int32_t canonical = pid > 0 ? pidns_resolve(records, ns, pid) : pidns_group(records, ns, -pid, 0, 1);
-        if (!canonical) { unlock(table); return -LINUX_ECHILD; }
-        pid = pid > 0 ? canonical : -canonical;
+    if (ns && selector.id) {
+        selector.id = selector.kind == KERNEL_WAIT_PID ? pidns_resolve(records, ns, selector.id)
+                                                        : pidns_group(records, ns, selector.id, 0, 1);
+        if (!selector.id) { unlock(table); return -LINUX_ECHILD; }
     }
     if (caller) {
         if (events) *events = &caller->events;
@@ -1625,7 +1804,8 @@ static int32_t look(KernelProcessTable *table, int32_t caller_id, int32_t pid, i
     }
     int keep = options & KERNEL_WNOWAIT;
     FOR_EACH_PROCESS(records, child) {
-        if (!caller || child->parent != caller->id || !selected(caller, child, pid, options)) continue;
+        if (!caller || child->parent != caller->id || (hostless && child->host) ||
+            !selected(caller, child, selector, options)) continue;
         if ((options & KERNEL_WNOTHREAD) && wait_parent_tid(child) != caller_id) continue;
         int32_t visible = pidns_visible(records, ns, child->id);
         if (!visible) continue;
@@ -1638,7 +1818,11 @@ static int32_t look(KernelProcessTable *table, int32_t caller_id, int32_t pid, i
                 continue;
             }
             report(child, child->status, out);
-            if (!keep) release(records, child);
+            if (!keep) {
+                caller->children_user_ns += out->user_ns;
+                caller->children_system_ns += out->system_ns;
+                release(records, child);
+            }
         } else if (child->state == KERNEL_PID_STOPPED && (child->flags & KERNEL_PID_REPORT_STOP) &&
                    (options & KERNEL_WUNTRACED)) {
             report(child, child->status, out);
@@ -1658,20 +1842,29 @@ static int32_t look(KernelProcessTable *table, int32_t caller_id, int32_t pid, i
 
 int32_t kernel_ptable_wait_once(KernelProcessTable *table, int32_t caller, int32_t pid, int options,
                                 KernelWaitResult *out, uint32_t *events) {
-    return look(table, caller, pid, options, out, NULL, events, NULL);
+    if (pid == INT32_MIN) return -LINUX_ESRCH;
+    return look(table, caller, kernel_wait4_selector(pid), options, 0, out, NULL, events, NULL);
 }
 
-int32_t kernel_ptable_wait(KernelProcessTable *table, struct KernelTask *task, int32_t caller, int32_t pid,
+int32_t kernel_ptable_wait_hostless(KernelProcessTable *table, int32_t caller, KernelWaitSelector selector,
+                                    int options, KernelWaitResult *out) {
+    return look(table, caller, selector, options, 1, out, NULL, NULL, NULL);
+}
+
+int32_t kernel_ptable_wait(KernelProcessTable *table, struct KernelTask *task, int32_t caller, KernelWaitSelector selector,
                            int options, KernelWaitResult *out) {
+    int interrupted = 0;
     for (unsigned looks = 0;; ++looks) {
         _Atomic uint32_t *events = NULL;
         uint32_t seen = 0;
         int in_flight;
         if (table->host && table->host->collect) table->host->collect(table->context);
-        int32_t result = look(table, caller, pid, options, out, &events, &seen, &in_flight);
+        int32_t result = look(table, caller, selector, options, 0, out, &events, &seen, &in_flight);
         // What the child's change sent this process is out of the host's hands before the wait
         // returns: it went out before the child could be found (deliver).
-        if (result > 0 && table->host && table->host->receive) table->host->receive(table->context);
+        if (table->host && table->host->receive &&
+            (result > 0 || (result == -LINUX_ECHILD && table->host->child_signal_mailbox)))
+            table->host->receive(table->context);
         // A zombie whose SIGCHLD may already have reached this process is waitable as soon as its
         // ender finishes delivering: a WNOHANG wait waits for that rather than answer 0, which a
         // shell that reaps from its SIGCHLD handler (busybox ash) takes as "none ended" and then
@@ -1682,9 +1875,13 @@ int32_t kernel_ptable_wait(KernelProcessTable *table, struct KernelTask *task, i
             continue;
         }
         if (result || (options & KERNEL_WNOHANG)) return result;
+        // A child event and the signal announcing it can wake the same wait. Check the
+        // table once after that interrupt before returning it to the guest.
+        if (interrupted) return -LINUX_EINTR;
         if (!table->host || !table->host->wait) return -LINUX_ECHILD; // nothing to sleep on
         int error = table->host->wait(table->context, task, events, seen);
-        if (error) return error;
+        if (error && error != -LINUX_EINTR) return error;
+        interrupted = (error == -LINUX_EINTR);
     }
 }
 

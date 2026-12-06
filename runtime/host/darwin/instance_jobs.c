@@ -6,7 +6,9 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <libproc.h>
 #include <limits.h>
+#include <mach/mach_time.h>
 #include <os/os_sync_wait_on_address.h>
 #include <sched.h>
 #include <signal.h>
@@ -14,6 +16,7 @@
 #include <string.h>
 #include <sys/event.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -60,6 +63,29 @@ int instance_job_call(int broker, JobRequest request, int argument, JobReply *re
     if (ipc_call(broker, &request, sizeof(request), argument, reply, sizeof(*reply), file)) return errno;
     if (reply->error && *file >= 0) { close(*file); *file = -1; }
     return reply->error;
+}
+
+static int child_cpu_times(pid_t child, DarwinChildCpuTimes *times) {
+    struct rusage_info_v1 sample;
+    if (proc_pid_rusage(child, RUSAGE_INFO_V1, (rusage_info_t *)&sample)) return errno;
+    mach_timebase_info_data_t scale;
+    if (mach_timebase_info(&scale) != KERN_SUCCESS || !scale.denom) return EIO;
+    // libproc reports CPU time in Mach absolute-time units, including for zombies.
+    __uint128_t user = (__uint128_t)sample.ri_user_time + sample.ri_child_user_time;
+    __uint128_t system = (__uint128_t)sample.ri_system_time + sample.ri_child_system_time;
+    *times = (DarwinChildCpuTimes){.user_ns = (uint64_t)(user * scale.numer / scale.denom),
+                                    .system_ns = (uint64_t)(system * scale.numer / scale.denom)};
+    return 0;
+}
+
+int darwin_child_cpu_times(int broker, pid_t child, DarwinChildCpuTimes *times) {
+    if (broker < 0) return child_cpu_times(child, times);
+    JobReply reply;
+    int file = -1;
+    int error = instance_job_call(broker, (JobRequest){.operation = JOB_WAIT_USAGE, .target = child}, -1, &reply, &file);
+    if (file >= 0) close(file);
+    if (!error) *times = reply.child_times;
+    return error;
 }
 
 // Format on the trusted side before the descriptor is offered to any worker.
@@ -366,19 +392,43 @@ static int matches_terminal(const InstancePty *terminal, int fd, int master) {
            supplied.st_dev == replica.st_dev && supplied.st_ino == replica.st_ino;
 }
 
+static int native_child(pid_t parent, pid_t child, struct timeval *started) {
+    int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, child};
+    struct kinfo_proc info;
+    size_t size = sizeof(info);
+    if (child <= 1 || sysctl(mib, 4, &info, &size, NULL, 0) || size != sizeof(info) || info.kp_eproc.e_ppid != parent)
+        return ESRCH;
+    *started = info.kp_proc.p_starttime;
+    return 0;
+}
+
+static int sample_native_child(pid_t parent, pid_t child, DarwinChildCpuTimes *times) {
+    struct timeval before, after;
+    int error = native_child(parent, child, &before);
+    if (error) return error;
+    error = child_cpu_times(child, times);
+    if (error) return error;
+    // The parent can reap the child in parallel. Check that the sample is still for the same child.
+    error = native_child(parent, child, &after);
+    if (error || before.tv_sec != after.tv_sec || before.tv_usec != after.tv_usec) return ESRCH;
+    return 0;
+}
+
 static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request, int argument,
                    JobReply *reply, int *file) {
     enum GuestJobOperation operation = request->operation;
     int32_t sender = kernel_ptable_pid_of_host(&instance->table, host);
     if (!sender) return ESRCH;
     if (operation == JOB_FORK) {
-        int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, request->target};
-        struct kinfo_proc info;
-        size_t bytes = sizeof(info);
-        if (request->target <= 1 || sysctl(mib, 4, &info, &bytes, NULL, 0) ||
-            bytes != sizeof(info) || info.kp_eproc.e_ppid != host) return ESRCH;
-        return register_process(instance, request->target, request->target, sender);
+        struct timeval started;
+        int error = native_child(host, request->target, &started);
+        if (error) return error;
+        int32_t guest = request->argument ? request->argument : request->target;
+        return register_process(instance, request->target, guest, sender);
     }
+    // The sandboxed worker may wait for its own children but cannot query their CPU accounting.
+    if (request->operation == JOB_WAIT_USAGE)
+        return sample_native_child(host, request->target, &reply->child_times);
     int32_t ignored;
     int error = jobs_apply(instance, sender, JOB_GET_PARENT, 0, 0, 0, &ignored);
     if (error) return error;
@@ -469,7 +519,7 @@ void instance_jobs_serve(InstanceJobs *instance, const JobRequest *request, int 
         static const int actions[] = {TCSANOW, TCSADRAIN, TCSAFLUSH};
         if (argument >= 0 && request->argument >= 0 && request->argument < 3)
             response.error = darwin_tty_set_mode(argument, &request->mode, actions[request->argument]);
-    } else if (instance && request->operation <= JOB_CHECKPOINT_REJECTED) {
+    } else if (instance && (request->operation <= JOB_CHECKPOINT_REJECTED || request->operation == JOB_WAIT_USAGE)) {
         pid_t sender;
         socklen_t size = sizeof(sender);
         if (getsockopt(reply, SOL_LOCAL, LOCAL_PEERPID, &sender, &size)) response.error = errno;

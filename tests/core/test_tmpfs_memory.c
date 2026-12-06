@@ -246,8 +246,8 @@ static void test_description_handoff(void) {
     CHECK_EQ(kernel_tmpfs_attach(&child_fs, &child.instance, "/dev/shm"), 0);
     guest_fd_table_init(&parent_table);
     guest_fd_table_init(&child_table);
-    kernel_files_init(&parent_files, &parent_table, GUEST_X86_64, NULL);
-    kernel_files_init(&child_files, &child_table, GUEST_X86_64, NULL);
+    CHECK_EQ(kernel_files_init(&parent_files, &parent_table, GUEST_X86_64, NULL), 0);
+    CHECK_EQ(kernel_files_init(&child_files, &child_table, GUEST_X86_64, NULL), 0);
     CHECK(kernel_files_mount(&parent_files, "/dev/shm", &kernel_tmpfs_ops, &parent_fs, (KernelFsNode){0}, 0));
     CHECK(kernel_files_mount(&child_files, "/dev/shm", &kernel_tmpfs_ops, &child_fs, (KernelFsNode){0}, 0));
 

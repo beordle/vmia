@@ -218,12 +218,18 @@ typedef struct KernelMount {
     const struct KernelMount *fallback;   // 主文件系统返回 ENOENT 时再问它；只支持只读的下层
 } KernelMount;
 
-typedef struct KernelFiles {           // 一个进程的文件状态；阶段 2 成为 KernelProcess 的成员
-    GuestFdTable *table;
+typedef struct KernelFsContext {       // CLONE_FS 共享，在最后一个引用释放时回收
     KernelMount mounts[KERNEL_MOUNT_MAX];   // 最长前缀在前
     unsigned mount_count;
     KernelCwd cwd;                     // { mount, node, 记录的绝对路径 }
+    KernelCwd root;
     uint32_t umask;
+    ...
+} KernelFsContext;
+
+typedef struct KernelFiles {
+    GuestFdTable *table;               // 由 CLONE_FILES 独立决定是否共享
+    KernelFsContext *fs;
     const KernelBlockHooks *block;     // 在宿主里阻塞时释放进程锁
     ...
 } KernelFiles;
