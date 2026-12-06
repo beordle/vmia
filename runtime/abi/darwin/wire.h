@@ -128,7 +128,10 @@ typedef struct {
 
 _Static_assert(sizeof(DarwinKevent) == 72, "Darwin kevent_qos record");
 
-enum { DARWIN_SPAWN_WATCHPORT = 3, DARWIN_SPAWN_WATCHPORT_MAX = 128 };
+enum {
+    DARWIN_TASK_BOOTSTRAP_PORT = 4,
+    DARWIN_SPAWN_SPECIAL_PORT = 0, DARWIN_SPAWN_WATCHPORT = 3, DARWIN_SPAWN_PORT_ACTION_MAX = 128,
+};
 
 typedef struct {
     uint32_t allocated, count;
@@ -139,6 +142,19 @@ typedef struct {
 } DarwinSpawnPortAction;
 
 _Static_assert(sizeof(DarwinSpawnPortAction) == 24, "Darwin spawn port action wire size");
+
+typedef struct {
+    char policy[128];
+    uint64_t data, size;
+} DarwinSpawnMacExtension;
+
+typedef struct {
+    uint32_t version, size, disclaim;
+    uint32_t reserved[3];
+} DarwinSpawnResponsibility;
+
+_Static_assert(sizeof(DarwinSpawnMacExtension) == 144, "Darwin spawn MAC extension wire size");
+_Static_assert(sizeof(DarwinSpawnResponsibility) == 24, "Darwin spawn responsibility wire size");
 
 typedef struct {
     uint32_t bits, size, remote_port, local_port, voucher;

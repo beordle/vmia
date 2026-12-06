@@ -54,6 +54,10 @@ static void put_record(SnapshotWriter *out, uint32_t version, const KernelPidRec
     snapshot_put_u64(out, record->identity);
     snapshot_put_u64(out, record->group_identity);
     if (version >= 4) snapshot_put_string(out, record->darwin_login);
+    if (version >= 6) {
+        snapshot_put_u32(out, (uint32_t)record->darwin_responsible_pid);
+        snapshot_put_u64(out, record->darwin_responsible_identity);
+    }
     if (record->parent_tid || record->leader_exited || record->children_user_ns || record->children_system_ns) {
         snapshot_put_u32(out, (uint32_t)record->parent_tid);
         snapshot_put_u32(out, record->leader_exited);
@@ -104,6 +108,8 @@ static void put_user_namespaces(SnapshotWriter *out, const KernelUserNamespaces 
 }
 
 uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table) {
+    for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
+        if (table->records[i].darwin_responsible_identity) return 6;
     if (table->darwin_mempath[0]) return 5;
     if (table->darwin_boot_salt[0] || table->darwin_boot_salt[1] || table->hostname[0]) return 4;
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
@@ -205,6 +211,13 @@ static void get_record(SnapshotReader *in, uint32_t version, KernelPidRecord *re
         record->identity = snapshot_get_u64(in);
         record->group_identity = snapshot_get_u64(in);
         if (version >= 4) get_field(in, record->darwin_login, sizeof(record->darwin_login));
+        if (version >= 6) {
+            record->darwin_responsible_pid = (int32_t)snapshot_get_u32(in);
+            record->darwin_responsible_identity = snapshot_get_u64(in);
+            if (record->darwin_responsible_pid < 0 ||
+                !!record->darwin_responsible_pid != !!record->darwin_responsible_identity)
+                in->error = -LINUX_EINVAL;
+        }
         if (snapshot_more(in)) {
             record->parent_tid = (int32_t)snapshot_get_u32(in);
             record->leader_exited = snapshot_get_u32(in);

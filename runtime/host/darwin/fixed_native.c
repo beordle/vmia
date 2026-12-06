@@ -381,6 +381,10 @@ const char *fixed_native_install(GuestMemory *memory, const KernelProgram *image
                             exec->path, exec->argc, exec->argv, exec->envc, exec->envp, sp);
     if (stack_error) return "guest arguments exceed stack capacity";
     *entry = interpreter_file.bytes->data ? (GuestAddress){interpreter->entry.value + loader_bias} : prog_view.entry;
+    if (engine.darwin_image) {
+        KernelProcess *process = darwin_guest_process();
+        kernel_ptable_darwin_responsibility_on_exec(kernel_cred_table(process), process->pid, 0);
+    }
     if (engine.darwin_image && engine.trace)
         dprintf(engine.diagnostic_fd, "elfrun Mach-O path=%s worker=%d header=%#llx dyld_bias=%#llx entry=%#llx\n",
                 exec->path, getpid(), (unsigned long long)prog_view.phdr.value, (unsigned long long)loader_bias,
@@ -398,6 +402,10 @@ void fixed_native_set_pending_exec(GuestAddress sp, GuestAddress entry) {
     engine.pending_sp = sp;
     engine.pending_entry = entry;
     engine.exec_pending = 1;
+}
+
+int fixed_native_exec_ready(void) {
+    return engine.threads == 1;
 }
 
 void fixed_native_reset(GuestMemory *memory) {
@@ -914,7 +922,7 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
                 message_id, (unsigned)arch->saved_x[3], (unsigned)(arch->saved_x[3] >> 32), getpid());
     // A guest exec can replace the address space once the caller is the only guest thread.
     GuestSyscallResult result = {.value = -LINUX_EOPNOTSUPP};
-    if (number != 59 || engine.threads == 1)
+    if (number != 59 || fixed_native_exec_ready())
         result = kernel_darwin_syscall(task, &darwin_guest_host, &darwin_guest_primitives,
                                       number, arch->saved_x, &arch->tls, &continuation);
     if (number == 2 && result.value >= 0) {
@@ -998,7 +1006,7 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
                             action.type, action.which, action.name);
                 }
             }
-            struct { char policy[128]; uint64_t data, size; } extension;
+            DarwinSpawnMacExtension extension;
             if (descriptor[6] >= sizeof(header) &&
                 !guest_copy_in(engine.memory, descriptor[7], &header, sizeof(header)) && header.count <= 8 &&
                 descriptor[6] == sizeof(header) + (uint64_t)header.count * sizeof(extension)) {

@@ -47,11 +47,15 @@ static const char *check_program(const KernelProgram *program) {
 
 // execve's DarwinGuestExec (darwin_guest.h): the running engine restarts itself on the new program,
 // which starts once the system call returns.
-static int replace_program(KernelProgram *program) {
+static int replace_program(KernelProgram *program, const DarwinSpawnRequest *set_exec) {
     const char *error = check_program(program);
     if (error) {
         if (execution.trace) dprintf(execution.diagnostic_fd, "elfrun exec %s: %s\n", program->exec.path, error);
         return -LINUX_ENOEXEC;
+    }
+    if (set_exec) {
+        int result = kernel_darwin_spawn_apply(kernel_current, kernel_current->syscall_host, set_exec);
+        if (result) return result;
     }
     fixed_native_reset(&execution.memory);
     if (kernel_cred_current()->user_namespace) kernel_process_exec(kernel_current, &program->exec);

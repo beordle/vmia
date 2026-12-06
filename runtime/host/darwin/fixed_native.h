@@ -22,6 +22,7 @@ void fixed_native_reset(GuestMemory *memory);
 void fixed_native_fork_child(int host_writes);
 int64_t fixed_native_console_write(const void *buffer, size_t length);
 void fixed_native_set_pending_exec(GuestAddress sp, GuestAddress entry);
+int fixed_native_exec_ready(void);
 int fixed_native_start_darwin_thread(struct KernelTask *parent, const DarwinThreadStart *start,
                                       const DarwinAbiThread *thread);
 int fixed_native_darwin_rendezvous(struct KernelTask *caller);

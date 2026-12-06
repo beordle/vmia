@@ -753,7 +753,7 @@ static int memfd_create_guest(uint64_t name_addr, uint64_t flags) {
 // loaded by the engine's exec, which replaces the old program only once everything else is done.
 static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *ready);
 
-static int64_t exec_guest(KernelTask *caller, const uint64_t args[6]) {
+static int64_t exec_guest(KernelTask *caller, const uint64_t args[6], const DarwinSpawnRequest *set_exec) {
     KernelProgram program = {0};
     KernelFiles *files = caller->syscall_host->kernel_files;
     int64_t result = kernel_exec_copy(files, task.memory, args[0], args[1], args[2], &program.exec);
@@ -764,7 +764,7 @@ static int64_t exec_guest(KernelTask *caller, const uint64_t args[6]) {
         result = -LINUX_ENOEXEC;
     int ready = -1;
     if (!result && kernel_vfork_active(caller->process)) result = fork_inline_exec(caller, files, &ready);
-    if (!result) result = task.exec(&program);
+    if (!result) result = task.exec(&program, set_exec);
     if (!result) darwin_guest_show_program(&program);
     kernel_program_release(&program);
     if (ready >= 0) {
@@ -2228,6 +2228,10 @@ static int64_t fork_guest(KernelTask *caller, uint64_t flags) {
 
 int64_t darwin_guest_spawn(KernelTask *caller, const DarwinSpawnRequest *request) {
     if (darwin_checkpoint_memory_active()) return -LINUX_EOPNOTSUPP;
+    if (request->set_exec) {
+        if (!fixed_native_exec_ready() || kernel_vfork_active(caller->process)) return -LINUX_EOPNOTSUPP;
+        return exec_guest(caller, request->exec, request);
+    }
     int outcome[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, outcome)) return -darwin_linux_errno(errno);
     int64_t pid = fork_guest(caller, 17); // Linux SIGCHLD, in the existing process table
@@ -2235,7 +2239,7 @@ int64_t darwin_guest_spawn(KernelTask *caller, const DarwinSpawnRequest *request
         close(outcome[0]);
         fixed_native_fork_child(0);
         int error = kernel_darwin_spawn_apply(caller, &darwin_guest_host, request);
-        if (!error) error = (int)exec_guest(caller, request->exec);
+        if (!error) error = (int)exec_guest(caller, request->exec, NULL);
         ssize_t written;
         do { written = send(outcome[1], &error, sizeof(error), MSG_NOSIGNAL); }
         while (written < 0 && errno == EINTR);
@@ -2663,7 +2667,7 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
         if (flags != vfork && flags != (vfork | KERNEL_CLONE_VM)) return -LINUX_EINVAL;
         return fork_guest(kernel_task, args[0]);
     }
-    case GUEST_EXECVE: return exec_guest(kernel_task, args);
+    case GUEST_EXECVE: return exec_guest(kernel_task, args, NULL);
     case GUEST_WAIT: return wait_guest(fd, args[1], (uint32_t)args[2], args[3]);
     case GUEST_WAITID: return waitid_guest(kernel_task, args);
     case GUEST_ITIMER: {

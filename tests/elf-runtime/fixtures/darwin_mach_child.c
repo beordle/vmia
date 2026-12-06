@@ -9,6 +9,7 @@
 #include <spawn.h>
 #include <stddef.h>
 #include <stdatomic.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -20,6 +21,8 @@ extern kern_return_t mk_timer_destroy(mach_port_t port);
 extern kern_return_t mk_timer_arm(mach_port_t port, uint64_t deadline);
 extern int guarded_open_np(const char *path, const uint64_t *guard, unsigned guard_flags, int flags, ...);
 extern int guarded_close_np(int fd, const uint64_t *guard);
+extern int responsibility_spawnattrs_setdisclaim(posix_spawnattr_t *attr, int disclaim);
+extern pid_t responsibility_get_pid_responsible_for_pid(pid_t pid);
 
 static int verify_guarded_descriptors(void) {
     const uint64_t guard = 121, wrong = 122;
@@ -134,16 +137,13 @@ typedef struct {
 
 enum { REGISTERED_PORT_REQUEST = 801, REGISTERED_PORT_REPLY = 802, REGISTERED_PORT_FOLLOWUP = 803 };
 
-static int registered_port_client(void) {
+static int port_client(mach_port_t server) {
     mach_port_t task = mach_task_self(), reply;
-    mach_port_array_t registered;
-    mach_msg_type_number_t count;
-    if (mach_ports_lookup(task, &registered, &count) || !count || !MACH_PORT_VALID(registered[0]) ||
-        mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &reply)) return 1;
+    if (!MACH_PORT_VALID(server) || mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &reply)) return 1;
     RegisteredPortRequest request = {
         .header = {.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE) |
                                MACH_MSGH_BITS_COMPLEX,
-                   .msgh_size = offsetof(RegisteredPortRequest, trailer), .msgh_remote_port = registered[0],
+                   .msgh_size = offsetof(RegisteredPortRequest, trailer), .msgh_remote_port = server,
                    .msgh_local_port = reply, .msgh_id = REGISTERED_PORT_REQUEST},
         .body = {.msgh_descriptor_count = 1},
         .port = {.name = reply, .disposition = MACH_MSG_TYPE_MAKE_SEND, .type = MACH_MSG_PORT_DESCRIPTOR},
@@ -157,16 +157,64 @@ static int registered_port_client(void) {
     return result || message.header.msgh_id != REGISTERED_PORT_FOLLOWUP || message.value != 44;
 }
 
-static int verify_registered_port_exec(char *path) {
+static int registered_port_client(void) {
+    mach_port_array_t registered;
+    mach_msg_type_number_t count;
+    if (mach_ports_lookup(mach_task_self(), &registered, &count) || !count) return 1;
+    return port_client(registered[0]);
+}
+
+static int bootstrap_client(void) {
+    mach_port_t server;
+    if (fcntl(8, F_GETFD) != 0 || fcntl(9, F_GETFD) != -1 || errno != EBADF ||
+        responsibility_get_pid_responsible_for_pid(getpid()) != getpid() ||
+        task_get_special_port(mach_task_self(), TASK_BOOTSTRAP_PORT, &server)) return 1;
+    return port_client(server);
+}
+
+static int bootstrap_proxy(char *path) {
+    enum { SETEXEC = 0x0040, CLOEXEC_DEFAULT = 0x4000 };
+    mach_port_t original, current;
+    posix_spawnattr_t attr;
+    posix_spawn_file_actions_t actions;
+    char *const args[] = {path, "bootstrap-client", NULL};
+    char *const env[] = {NULL};
+    if (responsibility_get_pid_responsible_for_pid(getpid()) != getppid() ||
+        task_get_special_port(mach_task_self(), TASK_BOOTSTRAP_PORT, &original) || !MACH_PORT_VALID(original) ||
+        posix_spawnattr_init(&attr) || posix_spawnattr_setflags(&attr, SETEXEC | CLOEXEC_DEFAULT) ||
+        responsibility_spawnattrs_setdisclaim(&attr, 1) ||
+        posix_spawnattr_setspecialport_np(&attr, MACH_PORT_NULL, TASK_BOOTSTRAP_PORT) ||
+        posix_spawn_file_actions_init(&actions) || posix_spawn_file_actions_adddup2(&actions, 9, 8) ||
+        posix_spawn_file_actions_addopen(&actions, 7, "/vmia-missing-spawn-file", O_RDONLY, 0)) return 1;
+    int original_flags = fcntl(9, F_GETFD);
+    if (original_flags < 0 || posix_spawn(NULL, path, &actions, &attr, args, env) != ENOENT ||
+        fcntl(9, F_GETFD) != original_flags || fcntl(8, F_GETFD) != -1 || errno != EBADF ||
+        responsibility_get_pid_responsible_for_pid(getpid()) != getppid() ||
+        task_get_special_port(mach_task_self(), TASK_BOOTSTRAP_PORT, &current) || current != original) return 1;
+    if (posix_spawn_file_actions_destroy(&actions) || posix_spawnattr_destroy(&attr) ||
+        posix_spawnattr_init(&attr) || posix_spawnattr_setflags(&attr, SETEXEC | CLOEXEC_DEFAULT) ||
+        responsibility_spawnattrs_setdisclaim(&attr, 1) ||
+        posix_spawnattr_setspecialport_np(&attr, original, TASK_BOOTSTRAP_PORT) ||
+        posix_spawn_file_actions_init(&actions) || posix_spawn_file_actions_adddup2(&actions, 9, 8)) return 1;
+    posix_spawn(NULL, path, &actions, &attr, args, env);
+    return 1;
+}
+
+static int verify_port_exec(char *path, int bootstrap) {
     mach_port_t task = mach_task_self(), port;
     if (mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &port) ||
-        mach_port_insert_right(task, port, port, MACH_MSG_TYPE_MAKE_SEND) ||
-        mach_ports_register(task, &port, 1)) return 1;
+        mach_port_insert_right(task, port, port, MACH_MSG_TYPE_MAKE_SEND)) return 1;
 
-    char *const args[] = {path, "registered-port-client", NULL};
+    posix_spawnattr_t attr;
+    if (posix_spawnattr_init(&attr)) return 1;
+    if (bootstrap ? posix_spawnattr_setspecialport_np(&attr, port, TASK_BOOTSTRAP_PORT) :
+        mach_ports_register(task, &port, 1)) return 1;
+    char *const args[] = {path, bootstrap ? "bootstrap-proxy" : "registered-port-client", NULL};
     char *const env[] = {NULL};
     pid_t child;
-    if (posix_spawn(&child, path, NULL, NULL, args, env)) return 1;
+    int spawn_error = posix_spawn(&child, path, NULL, &attr, args, env);
+    posix_spawnattr_destroy(&attr);
+    if (spawn_error) return 1;
     RegisteredPortRequest request;
     mach_msg_return_t result = mach_msg(&request.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT |
         MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT), 0, sizeof(request), port, 5000, MACH_PORT_NULL);
@@ -192,7 +240,8 @@ static int verify_registered_port_exec(char *path) {
     }
     int status;
     if (waitpid(child, &status, 0) != child || status || result) return 1;
-    return mach_ports_register(task, NULL, 0) || mach_port_mod_refs(task, port, MACH_PORT_RIGHT_RECEIVE, -1);
+    return (!bootstrap && mach_ports_register(task, NULL, 0)) ||
+           mach_port_mod_refs(task, port, MACH_PORT_RIGHT_RECEIVE, -1);
 }
 
 typedef struct {
@@ -322,7 +371,11 @@ static int verify_port_set(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 2) return registered_port_client();
+    if (argc == 2) {
+        if (!strcmp(argv[1], "bootstrap-proxy")) return bootstrap_proxy(argv[0]);
+        if (!strcmp(argv[1], "bootstrap-client")) return bootstrap_client();
+        return registered_port_client();
+    }
     semaphore_t semaphore;
     mach_port_t task = mach_task_self();
     if (semaphore_create(task, &semaphore, SYNC_POLICY_FIFO, 1) || semaphore_wait(semaphore) ||
@@ -358,7 +411,8 @@ int main(int argc, char **argv) {
     if (verify_fixed_replace((size_t)page_size)) return 7;
     if (verify_registered_port()) return 8;
     if (verify_guarded_descriptors()) return 9;
-    if (verify_registered_port_exec(argv[0])) return 10;
+    if (verify_port_exec(argv[0], 0)) return 10;
+    if (verify_port_exec(argv[0], 1)) return 15;
     if (verify_process_events()) return 11;
     if (pthread_setname_np("VMIA Mach process observer")) return 12;
     struct task_qos_policy qos = {LATENCY_QOS_TIER_2, THROUGHPUT_QOS_TIER_3};
