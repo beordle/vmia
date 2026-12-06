@@ -542,7 +542,7 @@ static void socket_description_created(void *obj, GuestFileDescription *file) {
 static int publish_socket_state(SocketObject *socket, Instance *instance) {
     if (socket->status) return 1;
     if (!instance || !instance->objects || !instance->inet_sockets) return 0;
-    int error = kernel_description_status_create(instance->objects, socket->flags, &socket->description,
+    int error = kernel_description_status_create(instance->objects, socket->flags, 0, &socket->description,
                                                  &socket->status);
     if (error) return error;
     socket->description_objects = instance->objects;

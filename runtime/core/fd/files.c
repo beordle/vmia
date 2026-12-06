@@ -860,7 +860,7 @@ uint32_t kernel_files_mount_key(const KernelFiles *files, const GuestFdResource 
     const KernelFsContext *context = files->fs;
     for (unsigned i = 0; context && i < context->mount_count; ++i) {
         const KernelMount *mount = &context->mounts[i];
-        if (!mount->detached && mount->ops->owns && mount->ops->adopt && mount->ops->owns(mount->fs, file))
+        if (!mount->detached && mount->ops->owns && mount->ops->owns(mount->fs, file))
             return mount_key(mount, i);
     }
     return 0;
@@ -874,6 +874,17 @@ int kernel_files_adopt(const KernelFiles *files, uint32_t key, int64_t handle, u
             return mount->ops->adopt(mount->fs, handle, kflags, out);
     }
     return -LINUX_ENOENT;
+}
+
+int kernel_files_adopt_description(const KernelFiles *files, uint32_t key, Instance *instance, KernelObjectId id,
+                                   GuestFdResource *out) {
+    const KernelFsContext *context = files->fs;
+    for (unsigned i = 0; key && context && i < context->mount_count; ++i) {
+        const KernelMount *mount = &context->mounts[i];
+        if (mount_key(mount, i) == key && !mount->detached && mount->ops->adopt_description)
+            return mount->ops->adopt_description(mount->fs, instance, id, out);
+    }
+    return -LINUX_ESTALE;
 }
 
 int kernel_files_fchdir(KernelFiles *files, int fd) {

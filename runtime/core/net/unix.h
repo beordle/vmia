@@ -76,13 +76,17 @@ enum {
     KERNEL_UNIX_RIGHT_TMPFS = 4,
     KERNEL_UNIX_RIGHT_EVENT = 5,
     KERNEL_UNIX_RIGHT_FIFO = 6,
+    // A file that is nothing but what it is and its status flags (core/fd/shared_status.h).
+    KERNEL_UNIX_RIGHT_STATUS = 7,
 };
 typedef struct {
     uint8_t kind;
-    uint8_t reserved[3];
+    uint8_t maker;       // STATUS: what makes the file again (KERNEL_REMADE_BY_*)
+    uint8_t reserved[2];
     uint32_t open_flags; // the open file's status flags (O_ACCMODE, O_APPEND, O_NONBLOCK)
     uint32_t endpoint;   // ENDPOINT: the socket
-    uint32_t mount;      // HANDLE: the mount whose file system opened it (kernel_files_mount_key), or 0
+    // HANDLE, STATUS: the mount whose file system opened it (kernel_files_mount_key), or 0
+    uint32_t mount;
     union {
         int64_t hold;               // HANDLE: the broker's hold (core/instance/broker.h)
         KernelObjectId description; // instance-backed objects: their open description

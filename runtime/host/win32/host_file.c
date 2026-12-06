@@ -92,7 +92,7 @@ static int promote_status_in(WindowsFile *file, Instance *instance) {
     if (!objects) return 0;
     KernelObjectId id;
     KernelDescriptionStatus *status;
-    int error = kernel_description_status_create(objects, (uint32_t)flags_of(file), &id, &status);
+    int error = kernel_description_status_create(objects, (uint32_t)flags_of(file), 0, &id, &status);
     if (!error) bind_status(file, instance, id, status);
     return error;
 }

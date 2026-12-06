@@ -226,6 +226,12 @@ expect scope-inet-rights-host 0 "$out/scope" --inet-rights
 expect_line scope-inet-rights-host stdout DONE
 expect shadow-scope-inet-rights 0 "$worker" "$out/scope" --inet-rights
 expect_line shadow-scope-inet-rights stdout DONE
+# Devices of /dev and signalfds in SCM_RIGHTS and across a vfork child's execve: the description
+# the instance shares is the file's status flags and what it is (runtime/core/fd/shared_status.h).
+expect scope-status-rights-host 0 "$out/scope" --status-rights
+expect_line scope-status-rights-host stdout DONE
+expect shadow-scope-status-rights 0 "$worker" "$out/scope" --status-rights
+expect_line shadow-scope-status-rights stdout DONE
 if selected shadow-scope; then
     . "$here/known_failures.sh"
     status=0

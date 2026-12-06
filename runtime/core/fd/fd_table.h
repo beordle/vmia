@@ -125,6 +125,12 @@ typedef struct KernelFileOps {
     struct KernelWaiterQueue *(*wait_queue)(void *obj, int for_write);
     // An instance identity for a pollable host description. A lookup never creates it.
     int (*poll_description)(void *obj, int create, KernelObjectId *id);
+    // A file that is nothing but what it is and its status flags (core/fd/shared_status.h): the
+    // instance's open file description of it, made when it has none and `create` is set (1 with
+    // *id, 0 without one, or a negative errno), and what makes the file again in a process the
+    // description goes to (KERNEL_REMADE_BY_*). Optional: such a file stays its process's own.
+    int (*share)(void *obj, int create, KernelObjectId *id);
+    uint8_t remade_by;
     // Next time the requested readiness can change, in monotonic nanoseconds, or -1.
     int64_t (*next_deadline_ns)(void *obj, uint32_t interest);
     int (*set_flags)(void *obj, unsigned open_flags);
