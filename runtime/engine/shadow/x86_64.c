@@ -42,6 +42,12 @@ typedef struct X86Block {
     // A block that is only run this once, by the thread it was translated for: its page could
     // not be watched (translate), so the engine neither keeps nor links it.
     int transient;
+    // The guest bytes it was translated from, where the guest's own may differ from them: the copy
+    // a block of a checked page was made from, and, once a block is forgotten (forget_block, before
+    // the write or the change of memory that forgets it lands), its bytes as they were. NULL: the
+    // guest's bytes at guest_rip are the block's. find_instruction translates the block again from
+    // them, for the same boundaries.
+    unsigned char *source;
     struct X86Block *next_bucket;
     // The list of all blocks; once the block is forgotten, the list of forgotten ones
     // (engine.forgotten).
@@ -774,6 +780,7 @@ static X86Block *record_block(uint64_t guest_rip, size_t guest_bytes, uintptr_t 
     b->immutable = immutable;
     b->checked = checked;
     b->transient = 0;
+    b->source = NULL;
     if (!immutable && list_by_page(b)) {
         free_record(b, sizeof(*b));
         return NULL;
@@ -814,14 +821,27 @@ static void forget_block(X86Block *b) {
         unlist_from_page(b, first_page_of(b));
         if (last_page_of(b) != first_page_of(b)) unlist_from_page(b, last_page_of(b));
     }
+    // A thread may still run it, and fault there (find_instruction): its bytes as they are now,
+    // which the change that forgets it has yet to change.
+    size_t avail;
+    unsigned permissions;
+    if (!b->source && exec_region(b->guest_rip, &avail, &permissions) && avail >= b->guest_bytes) {
+        b->source = malloc(b->guest_bytes);
+        if (b->source) memcpy(b->source, (const void *)(uintptr_t)b->guest_rip, b->guest_bytes);
+    }
     b->next_all = engine.forgotten;
     engine.forgotten = b;
+}
+
+static void free_block(X86Block *b) {
+    free(b->source);
+    free_record(b, sizeof(*b));
 }
 
 static void free_blocks(X86Block **list) {
     while (*list) {
         X86Block *next = (*list)->next_all;
-        free_record(*list, sizeof(X86Block));
+        free_block(*list);
         *list = next;
     }
 }
@@ -1073,6 +1093,7 @@ static X86Block *translate_locked(X86ThreadState *state, uint64_t guest_rip, int
     }
     X86Block *b = record_block(guest_rip, res.guest_bytes, (uintptr_t)dst + X86_BLOCK_HEADER_BYTES,
                                res.code_bytes, immutable, checked);
+    if (b && checked && (b->source = malloc(res.guest_bytes))) memcpy(b->source, source, res.guest_bytes);
     if (b) {
         b->check_offset = (uint16_t)res.check_offset;
         b->check_end = (uint16_t)res.check_end;
@@ -1228,7 +1249,7 @@ static size_t reuse_retired_locked(void) {
         X86Block *b = *link;
         if (in_retired(b->shadow_pc)) {
             *link = b->next_all;
-            free_record(b, sizeof(*b));
+            free_block(b);
         } else {
             link = &b->next_all;
         }
@@ -1801,13 +1822,14 @@ static int find_instruction(X86ThreadState *state, uintptr_t pc, int after, uint
         return 1;
     }
     // A block forgotten since the thread entered it (code that changed, forget_block): translated
-    // again from the guest's code as it is now, which still holds the instruction unless the change
-    // was there; the guest's memory must still hold it all.
+    // again from the bytes it was made from (X86Block.source), which forget_block kept; without
+    // them (no memory), from the guest's code as it is now, which must still be there, and gives
+    // the block's boundaries only where the change left the bytes before the instruction alone.
     size_t avail = 0;
     unsigned perms;
     for (const X86Block *b = engine.forgotten; b && !found; b = b->next_all)
-        if (pc - (b->shadow_pc - X86_BLOCK_HEADER_BYTES) < b->code_bytes && exec_region(b->guest_rip, &avail, &perms) &&
-            avail >= b->guest_bytes)
+        if (pc - (b->shadow_pc - X86_BLOCK_HEADER_BYTES) < b->code_bytes &&
+            (b->source || (exec_region(b->guest_rip, &avail, &perms) && avail >= b->guest_bytes)))
             found = b;
     size_t bank_idx = 0;
     while (found && bank_idx < engine.bank_count &&
@@ -1819,6 +1841,7 @@ static int find_instruction(X86ThreadState *state, uintptr_t pc, int after, uint
         uintptr_t base = found->shadow_pc - X86_BLOCK_HEADER_BYTES;
         X86TranslateRequest req =
             block_request(bank_idx, base, found->guest_rip, found->guest_bytes, found->immutable, found->checked);
+        if (found->source) req.bytes = found->source;
         req.boundaries = boundaries;
         X86TranslateResult res;
         if (!x86_64_translate_block(&req, &res)) {
@@ -1896,6 +1919,7 @@ static const X86Block *block_at_locked(uintptr_t pc, X86TranslateRequest *req) {
     if (!found || bank_idx == engine.bank_count) return NULL;
     *req = block_request(bank_idx, found->shadow_pc - X86_BLOCK_HEADER_BYTES, found->guest_rip, found->guest_bytes,
                          found->immutable, found->checked);
+    if (found->source) req->bytes = found->source;
     return found;
 }
 

@@ -100,7 +100,8 @@ typedef struct {
     // then takes the release). Optional: without it, every write takes the release.
     int (*write_through)(void *engine, uint64_t address, const void *bytes, size_t size);
     // Drops the translations of the guest code in [start, start + size): the code only, not its
-    // watches.
+    // watches. The guest's bytes there are still the ones it was translated from (a write is
+    // replayed, a page released, only after its code went).
     void (*drop_code)(void *engine, uint64_t start, uint64_t size);
     // Optional (see above, "Trust"): the guest says which code it changed. The engine checks the
     // code it keeps (that can still run) of [start, start + size), a trusted page, against the

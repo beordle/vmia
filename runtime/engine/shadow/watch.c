@@ -442,12 +442,17 @@ static ShadowWatchResult fault(ShadowWatch *w, uint64_t address, const ArchStore
     if (!p->protected_) return SHADOW_WATCH_RETRY; // released meanwhile: the write goes through now
     ++w->stats.faults;
     if (p->alias) ++w->stats.alias_faults;
-    if (!takes_release(w, p, store, page) &&
-        !w->ops->write_through(w->engine, store->address, store->bytes, store->size)) {
-        ++w->stats.replays;
+    if (!takes_release(w, p, store, page)) {
+        // The code of the bytes goes before they change, as the page's does before it is writable
+        // (below): an engine keeps a dropped translation's bytes as they were (to tell where in it
+        // a thread still running it faults), which it reads now. When the write cannot go through,
+        // the release drops the page's code anyway.
         drop_written(w, p, store->address, store->size, 0);
-        if (may_trust(w, p)) mark_lines(w, p, store->address, store->address + store->size, 1);
-        return SHADOW_WATCH_REPLAYED;
+        if (!w->ops->write_through(w->engine, store->address, store->bytes, store->size)) {
+            ++w->stats.replays;
+            if (may_trust(w, p)) mark_lines(w, p, store->address, store->address + store->size, 1);
+            return SHADOW_WATCH_REPLAYED;
+        }
     }
     // The code goes before the page is writable: a thread that wrote it then, and told another,
     // must not have the other run the old code.
