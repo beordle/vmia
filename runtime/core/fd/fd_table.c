@@ -61,6 +61,11 @@ void guest_fd_table_init(GuestFdTable *table) {
     table->soft_limit = GUEST_FD_LIMIT;
 }
 
+void guest_fd_table_after_fork(GuestFdTable *table) {
+    table->posix_lock_pid = 0;
+    table->shared_owner_pid = 0;
+}
+
 void guest_fd_set_limit(GuestFdTable *table, int limit) {
     if (limit < 0) limit = 0;
     if (limit > GUEST_FD_LIMIT) limit = GUEST_FD_LIMIT;
@@ -229,7 +234,7 @@ int guest_fd_next(const GuestFdTable *table, int fd) {
 void guest_fd_table_copy(const GuestFdTable *table, GuestFdTable *copy) {
     memcpy(copy->used_bitmap, table->used_bitmap, sizeof(copy->used_bitmap));
     copy->soft_limit = table->soft_limit;
-    copy->posix_lock_pid = 0;
+    guest_fd_table_after_fork(copy);
     copy->epolls = table->epolls;
     copy->on_file_destroy = table->on_file_destroy;
     for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) {
@@ -252,6 +257,7 @@ void guest_fd_table_restore(GuestFdTable *table, GuestFdTable *saved) {
     memset(saved->used_bitmap, 0, sizeof(saved->used_bitmap));
     table->soft_limit = saved->soft_limit;
     table->posix_lock_pid = saved->posix_lock_pid;
+    table->shared_owner_pid = saved->shared_owner_pid;
     table->epolls = saved->epolls;
     table->on_file_destroy = saved->on_file_destroy;
 }
