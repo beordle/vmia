@@ -10,13 +10,40 @@
 
 _Static_assert(X86_TABLE_BITS == 16, "translated code indexes the table with 16-bit movzx");
 
-// The lookup table's index and key for a guest RIP (shadow_abi.h); translated code computes the
-// same (shadow_emit.c, emit_indirect_jump).
+// The lookup table's index for a guest RIP (shadow_abi.h): a hash of its low 32 bits, which the
+// engine and translated code (shadow_emit.c, emit_indirect_jump) compute alike, both with the
+// hash the process chose before it translated anything (x86_64_table_hash_select).
+//
+// - X86_TABLE_HASH_CRC32C, where the host has SSE4.2: the low 16 bits of the CRC32C of the RIP's
+//   low 32 bits, from a constant seed (a CRC is linear in its seed and its data together: seeded
+//   with the data itself, every RIP would hash alike): `mov ecx, seed; crc32 ecx, eax; movzx ecx,
+//   cx`, which leave RFLAGS alone.
+// - X86_TABLE_HASH_SWAP otherwise: the RIP's low 16 bits plus its byte-swapped bits 16..31. It is
+//   linear, so code laid out at regular strides (a JIT's: 0x...194000 and 0x...154400) lands in the
+//   same entry in pairs, which keep evicting each other: in jsc_mt.js 91% of the lookups that went
+//   to the dispatcher were of blocks it had (refactor/perf-jsc.md).
+typedef enum { X86_TABLE_HASH_SWAP, X86_TABLE_HASH_CRC32C } X86TableHash;
+#define X86_TABLE_CRC32C_SEED 0xffffffffu
+extern X86TableHash x86_table_hash;
+// Chooses the hash: CRC32C where the host has it and `allow_crc32c`. Before anything is
+// translated or published in the table: it changes the index of every RIP.
+void x86_64_table_hash_select(int allow_crc32c);
+// The instruction translated code runs (shadow_emit.c, emit_table_probe), as it is: run only where
+// the host has it (x86_64_table_hash_select), whatever the compiler targets. A general register
+// instruction, which the no-vector zone may use (core/no_vector.h).
+static inline uint32_t x86_64_table_crc32c(uint32_t low) {
+    uint32_t crc = X86_TABLE_CRC32C_SEED;
+    __asm__("crc32l %1, %0" : "+r"(crc) : "rm"(low));
+    return crc;
+}
 static inline size_t x86_table_index(uint64_t rip) {
     uint32_t low = (uint32_t)rip;
+    if (x86_table_hash == X86_TABLE_HASH_CRC32C) return (size_t)(x86_64_table_crc32c(low) & 0xffffu);
     return (size_t)((low + (__builtin_bswap32(low) & 0xffffu)) & 0xffffu);
 }
 static inline uint64_t x86_table_key(uint64_t rip) { return 0 - rip; }
+// The entry of way `way` of the RIP's index: entries are by index, then by way (shadow_abi.h).
+static inline size_t x86_table_slot(uint64_t rip, unsigned way) { return x86_table_index(rip) * X86_TABLE_WAYS + way; }
 
 // The part of a code bank one thread translates into (arch/code_space.h; engine/shadow/x86_64.c,
 // "Translating outside the lock"): code upward, the blocks' cells downward.
@@ -66,6 +93,11 @@ typedef struct X86ThreadState {
     int32_t fault_signal, fault_code;
     uint64_t fault_address;
     int fault_after;
+    // Set by the syscall trampoline, which leaves the guest's vector registers live for the
+    // no-vector zone (core/no_vector.h): xsave_buffer is stale until the engine saves them
+    // (x86_64_shadow_save_vector), which clears it, as every other way out of translated code
+    // does; the way back loads them from the buffer only while it is clear.
+    uint32_t vector_live;
     // The engine's list of threads (x86_shadow_thread_exit), and the engine's epoch when the
     // thread last left it (running).
     struct X86ThreadState *next_thread;
@@ -81,6 +113,10 @@ typedef struct X86ThreadState {
     // The engine's own (engine/shadow/x86_64.c, "Translating outside the lock"): the part of a
     // code bank the thread translates into.
     X86CodeSpace space;
+    // The kernel's task of the thread, whose system calls the engine may answer in the no-vector
+    // zone (core/syscall_fast.h); NULL: every call goes to the host (x86_shadow_host_syscall).
+    // The host's to set; a new or cloned state has none.
+    struct KernelTask *task;
 } X86ThreadState;
 
 _Static_assert(offsetof(X86ThreadState, fs_base) == X86_FS_BASE, "X86_FS_BASE");
@@ -95,6 +131,7 @@ _Static_assert(offsetof(X86ThreadState, xsave_buffer) == X86_XSAVE_BUFFER, "X86_
 _Static_assert(offsetof(X86ThreadState, safe_point) == X86_SAFE_POINT, "X86_SAFE_POINT");
 _Static_assert(offsetof(X86ThreadState, running) == X86_RUNNING, "X86_RUNNING");
 _Static_assert(offsetof(X86ThreadState, stage) == X86_STAGE, "X86_STAGE");
+_Static_assert(offsetof(X86ThreadState, vector_live) == X86_VECTOR_LIVE, "X86_VECTOR_LIVE");
 _Static_assert(offsetof(X86ThreadState, use_xsaveopt) == X86_USE_XSAVEOPT, "X86_USE_XSAVEOPT");
 _Static_assert(offsetof(X86ThreadState, gs_base) == X86_GS_BASE, "X86_GS_BASE");
 
@@ -290,10 +327,16 @@ extern void x86_64_shadow_interrupt_trampoline(void);
 // a block entry.
 extern const unsigned char x86_64_shadow_restore_check[], x86_64_shadow_restore_guest_flags[],
     x86_64_shadow_restore_end[];
+// Saves the guest's vector registers into `state` while they are live after the syscall
+// trampoline (X86ThreadState.vector_live), nothing otherwise: the no-vector zone's way out
+// (core/no_vector.h). Uses only what a C call may change.
+extern void x86_64_shadow_save_vector(X86ThreadState *state);
 
 // Host callbacks implemented by Windows (or other OS) worker
 uintptr_t x86_64_shadow_resolve_indirect(X86ThreadState *state, uint64_t guest_rip);
 uintptr_t x86_64_shadow_resolve_direct(X86ThreadState *state, uintptr_t patch_site, uint64_t target_rip);
+// A system call (the syscall trampoline), with the guest's vector registers still live and the
+// thread still running (engine/shadow/x86_64_syscall.c, in the no-vector zone).
 uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip);
 // An inline target site (shadow_emit.c, emit_inline_compare) went to the guest's target_rip
 // before the engine learned the site's first target: `learn_jump` and `link_jump` are the

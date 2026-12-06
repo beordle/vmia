@@ -154,8 +154,13 @@ static GuestFdTable *files_of(const KernelTask *task) { return host_of(task)->fi
 static KernelFiles *kernel_files_of(const KernelTask *task) { return host_of(task)->kernel_files; }
 static const GuestSockets *sockets_of(const KernelTask *task) { return kernel_vfork_sockets(task->process, &sockets); }
 
+// The kernel task whose system calls the engine may answer itself (X86ThreadState.task): none while
+// every call is traced (handle_syscall).
+static KernelTask *engine_task(WindowsThread *thread) { return worker.trace ? NULL : &thread->guest.task; }
+
 static void set_entry_state(X86ThreadState *state, GuestAddress entry, GuestAddress sp) {
     x86_shadow_thread_init(state, state->dispatch_sp, entry.value, sp.value);
+    state->task = engine_task(active); // the state is the active thread's
 }
 
 // The Win32 side of the shadow engine (engine/shadow/x86_64.h). The TEB is the thread block.
@@ -586,6 +591,7 @@ static unsigned __stdcall enter_child(void *argument) {
     CloseHandle(thread->ready);
     if (thread->snapshot_staged && windows_snapshot_wait_release()) ExitProcess(125);
     active = thread;
+    thread->shadow.task = engine_task(thread);
     uintptr_t shadow_pc = x86_shadow_continue(&thread->shadow);
     x86_64_shadow_enter_asm(&thread->shadow, shadow_pc);
     ExitProcess(125);
@@ -1349,7 +1355,7 @@ static int handle_syscall(GuestContext *regs) {
     return replaced;
 }
 
-uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip) {
+uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
     state->saved_rip = next_rip;
     active->fs_base = state->fs_base; // the engine's (a guest load of FS changes it)
     GuestContext regs;
@@ -1415,6 +1421,7 @@ static int start_engine(void) {
 
 // Runs the guest on the first thread, from the registers it was given. Returns only if it cannot.
 static int enter_guest(void) {
+    active->shadow.task = engine_task(active);
     uintptr_t shadow_pc = x86_shadow_continue(&active->shadow);
     x86_64_shadow_enter_asm(&active->shadow, shadow_pc);
     return reject("guest context did not take control");

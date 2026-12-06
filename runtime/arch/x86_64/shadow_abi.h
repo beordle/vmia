@@ -35,14 +35,13 @@ extern uint32_t x86_darwin_state_offset;
 #define X86_CALL_SPACE 0
 #endif
 
-// Lock-free block lookup table: 2^16 entries of 8 bytes, each a block's header (below), as a cell
-// holds one. The header's key, not the entry's place, says which guest RIP the block is for: a key
+// Lock-free block lookup table: 2^16 indexes of X86_TABLE_WAYS entries of 8 bytes, each a block's
+// header (below), as a cell holds one. The header's key, not the entry's place, says which guest RIP the block is for: a key
 // is the two's complement negation of the guest RIP, so that `lea rcx, [rcx + rip]` is zero on a
 // match and translated code can test it with `jrcxz` without touching RFLAGS. So an entry is one
 // 8-byte store, which other threads see whole, and a lookup that loads it while the engine refills
-// it for another RIP finds that RIP's key and misses. The index is the low 16 bits of the RIP plus
-// its byte-swapped bits 16..31 (x86_table_index), which `bswap`, `movzx` and `lea` compute without
-// touching RFLAGS either.
+// it for another RIP finds that RIP's key and misses. The index is a hash of the RIP's low 32 bits
+// (x86_table_index, shadow_emit.h), which translated code computes without touching RFLAGS either.
 //
 // An entry holds the header's distance from the table's address, where an empty header lies, with
 // X86_TABLE_EMPTY_KEY, the key of RIP 2^64 - 1, which no user-space code has; the entries follow
@@ -50,6 +49,8 @@ extern uint32_t x86_darwin_state_offset;
 // giving its pages back zero, without writing them (x86_shadow_reset_all), and translated code
 // finds the header with one more `lea`.
 #define X86_TABLE_BITS 16
+// Entries for each index: a lookup probes them in turn, the most recently published first.
+#define X86_TABLE_WAYS 2
 #define X86_TABLE_SIZE (1 << X86_TABLE_BITS)
 #define X86_TABLE_ENTRIES 16
 
@@ -90,6 +91,9 @@ extern uint32_t x86_darwin_state_offset;
 #define X86_RUNNING 3340
 // Two slots for guest registers translated code keeps aside (X86ThreadState.stage).
 #define X86_STAGE 3344
+// Non-zero while the guest's vector registers are live and the XSAVE buffer stale
+// (X86ThreadState.vector_live).
+#define X86_VECTOR_LIVE 3396
 // Whether to save vector state with XSAVEOPT instead of XSAVE.
 #define X86_USE_XSAVEOPT 3428
 #define X86_GS_BASE 3432

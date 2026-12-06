@@ -539,6 +539,7 @@ static int shadow_attach(LinuxGuestThread *thread, void *dispatch_top) {
     shadow->dispatch_top = dispatch_top;
     shadow->thread = thread;
     shadow->state.dispatch_sp = dispatch_top;
+    shadow->state.task = thread->task;
     thread->engine_state = &shadow->state;
     return 0;
 }
@@ -547,6 +548,7 @@ static _Noreturn void shadow_enter(LinuxGuestThread *thread, const LinuxProgram 
     ShadowThread *shadow = shadow_of(thread);
     x86_shadow_thread_init(&shadow->state, shadow->dispatch_top, program->entry, program->sp);
     shadow->state.fs_base = thread->guest_fs;
+    shadow->state.task = thread->task;
     x86_64_shadow_enter_asm(&shadow->state, x86_shadow_continue(&shadow->state));
 }
 
@@ -556,6 +558,7 @@ static int shadow_clone(LinuxGuestThread *parent, LinuxGuestThread *child, uint6
     x86_shadow_thread_clone(&shadow->state, &shadow_of(parent)->state, NULL, stack);
     shadow->thread = child;
     shadow->state.fs_base = child->guest_fs;
+    shadow->state.task = child->task;
     child->engine_state = &shadow->state;
     return 0;
 }
@@ -567,7 +570,9 @@ static _Noreturn void shadow_resume(LinuxGuestThread *thread) {
 
 static int shadow_restore(LinuxGuestThread *thread, const unsigned char *record, size_t size) {
     ShadowThread *shadow = shadow_of(thread);
-    return x86_shadow_thread_restore(&shadow->state, shadow->dispatch_top, record, size, thread->guest_fs);
+    int error = x86_shadow_thread_restore(&shadow->state, shadow->dispatch_top, record, size, thread->guest_fs);
+    shadow->state.task = thread->task;
+    return error;
 }
 
 static void shadow_detach(LinuxGuestThread *thread) {
@@ -577,9 +582,9 @@ static void shadow_detach(LinuxGuestThread *thread) {
     thread->engine_state = NULL;
 }
 
-// Called by the syscall trampoline of translated code (arch/x86_64/shadow_entry.S), on the
+// The engine's system calls that core/ does not answer itself (engine/shadow/x86_64.h), on the
 // thread's dispatch stack.
-uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip) {
+uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
     LinuxGuestThread *thread = linux_thread_current();
     state->saved_rip = next_rip;
     GuestContext regs;
