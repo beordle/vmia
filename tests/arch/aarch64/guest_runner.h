@@ -20,6 +20,7 @@ static AArch64ShadowPage *table[FN_TABLE_SIZE];
 static _Alignas(FN_CODE_SIZE) uint32_t guest[FN_CODE_WORDS];
 static unsigned char *bank;
 static size_t bank_used, bank_capacity;
+static uintptr_t guest_fixed_bias;
 static jmp_buf back;
 static uint64_t stop_pc, stop_kind;
 enum { STOPPED_SVC = 1, STOPPED_TRAP = 2 };
@@ -101,6 +102,7 @@ static uintptr_t translate(const uint32_t *code, size_t count, const GuestCpuMod
     AArch64TranslateRequest request = {
         .source = guest, .guest_page = (uintptr_t)guest, .bank_base = (uintptr_t)bank, .shadow_base = shadow,
         .immutable = 1, .cpu = cpu, .isa = policy,
+        .fixed_bias = guest_fixed_bias, .redirect_low_window = guest_fixed_bias != 0,
     };
     AArch64TranslateResult result;
     if (aarch64_translate_page(&request, &result)) unexpected("translation failure");
@@ -118,6 +120,7 @@ static uintptr_t translate(const uint32_t *code, size_t count, const GuestCpuMod
 static int run_translated(uintptr_t entry) {
     state.dispatch_sp = dispatch_stack + sizeof(dispatch_stack);
     state.table_base = (uintptr_t)table;
+    state.fixed_bias = guest_fixed_bias;
     int stopped = setjmp(back);
     if (!stopped) aarch64_shadow_enter_asm(&state, entry);
     return stopped;
