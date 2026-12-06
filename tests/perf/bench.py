@@ -160,7 +160,8 @@ def build(out, zig, cc, rootfs, wine):
     host.mkdir(exist_ok=True)
     for name, source in (('hello-glibc', 'hello.c'), ('forks-dynamic', 'forks.c')):
         subprocess.run([cc, '-O2', str(HERE / source), '-o', str(host / name)], check=True)
-    shutil.copy(HERE / 'pyloop.py', host / 'pyloop.py')
+    for script in ('pyloop.py', 'php_jit.php'):
+        shutil.copy(HERE / script, host / script)
     # jit.java: the classes next to the host's programs (no JDK: the case fails, saying so).
     if shutil.which('javac'):
         subprocess.run(['javac', '-d', str(host), str(HERE / 'Jit.java')], check=True, stdout=subprocess.DEVNULL,
@@ -170,7 +171,7 @@ def build(out, zig, cc, rootfs, wine):
         shutil.rmtree(rootfs / 'bench/run', ignore_errors=True)
         shutil.copytree(run_dir, rootfs / 'bench/run')
         (rootfs / 'bench/work').mkdir(exist_ok=True)
-        for script in ('app.sh', 'pyloop.py', 'node_loop.js', 'node_jit.js'):
+        for script in ('app.sh', 'pyloop.py', 'node_loop.js', 'node_jit.js', 'node_wasm.js'):
             shutil.copy(HERE / script, rootfs / 'bench' / script)
     built = {'worker': out / 'build/elfrun-linux', 'root': root, 'host': host}
     if wine:

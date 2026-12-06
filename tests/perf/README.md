@@ -206,6 +206,8 @@ itself costs the host.
 | `jit.dual` | `jit.patch` with two memfds, each mapped read-write and read-execute: the stubs written through one object's read-write mapping and run through its read-execute one; the unchanging functions in the other object | a dual-mapped JIT, and whether a write to one object costs the code of another |
 | `jit.node` | `node_jit.js` on Alpine's node: rounds of new functions from source, each run until V8's optimizing tiers compile it, and a call site that sees many object shapes (ms per round) | V8: its compilers' code and its inline caches |
 | `jit.java` | `Jit.java` on the host's JDK (`javac` at build time; the case fails without one): rounds of new hidden classes run until HotSpot compiles them, and a call site that sees one more class each round (ms per round) | HotSpot: C1 and C2 code, inline caches, deoptimization |
+| `jit.wasm` | `node_wasm.js` on Alpine's node: rounds of a new WebAssembly module (32 functions), compiled by Liftoff and again by TurboFan as its functions get hot (ms per round) | V8's WebAssembly tiers: code written by background threads and patched into a jump table |
+| `jit.php` | `php_jit.php` on the host's PHP with OPcache's tracing JIT: rounds of a new included file of functions run until their loops are traced and compiled, and a function that sees values of more types each round (ms per round) | PHP's JIT: its code buffer is shared memory, made writable and executable in turn |
 
 `jit.c` is built for x86-64 here; built for AArch64 (`zig cc -target aarch64-linux-musl -O2
 -static tests/perf/jit.c -o jit`) it makes its code visible as the architecture requires
