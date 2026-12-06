@@ -313,6 +313,42 @@ Python `pyloop` 的静态改写计数（12 万条普通指令，40,132 个显式
 
 所以如果单进程要做，hypervisor 才是没有"每条指令的税"和"4 GiB 上限"的版本。窗口只在没有 hypervisor 的 Windows 机器上有意义，而那里的代价正是测出来最大的。
 
+### 10.1 定位：加速器，不是第二个内核
+
+- **core 是唯一的 Linux 语义实现。** 影子引擎和 hypervisor 都只是执行底座：决定 guest 代码怎么跑、syscall 怎么进 core，不碰语义。hypervisor 可用时用它，不可用时自动退回影子引擎，guest 看到的行为一样，只是快慢不同。
+- **一致性靠测试保证。** LTP、gVisor 的 syscall 测试和 rootfs 测试在两种底座上都跑，失败名单必须相同；不同就是底座漏了语义，按缺陷处理。
+- **VM 里新写的只有"裸机运行时"**：启动、页表、陷入和中断、退出到宿主的调用约定和批量化，规模相当于一个小内核的 arch 层，每种架构几千行。它和影子引擎的翻译器处在同一位置，不实现任何 Linux 语义。
+- **不用"VM 里跑真 Linux 内核"（microVM）。** 那样语义有两份（没有 hypervisor 时仍要 core），行为会分叉，也失去按进程的粒度和宿主文件、socket 的直接集成。
+
+### 10.2 结构：core 进 VM，宿主调用批量化
+
+上面"每次宿主调用一次 VM exit"的估算假设 core 留在 VM 外。按 gVisor KVM 平台的做法，core 应在 VM 里：
+
+- **guest 在 ring 3（EL0），core 在 ring 0（EL1）。** syscall 由硬件在 VM 内从 ring 3 切到 ring 0（x86 的 `LSTAR`，aarch64 的异常向量），缺页也由 core 管的 guest 页表在 VM 内处理，都不产生 VM exit。guest 页不带 supervisor 权限位，碰不到 core 的内存。
+- **同址映射，同一份 core 代码。** 把 worker 自己的映像和数据按原地址映射进 VM（KVM 的 user memory region、HVF 的 `hv_vm_map`、WHP 的 `WHvMapGpaRange` 都能映射宿主进程内存），core 在 VM 内外看到同一份内存，不需要为 VM 另编一个版本。宿主收到退出后在同一块内存上执行请求，不拷贝。这是 gVisor bluepill 的简化版，不依赖 KVM 特有的"信号处理函数里切入 VM"。
+- **只有宿主原语才退出。** 退出点就是 core 和宿主之间已有的薄接口（`HostThread`、宿主文件、socket、`KernelBlockHooks`）；`getpid`、futex 快路径、内存管理、tmpfs、管道留在 VM 内。
+- **批量化，按普通虚拟机的 virtio 方式。** 宿主请求经共享内存环形队列提交，一次退出处理一批，不是一次调用一次退出；前提是阻塞的宿主调用能异步提交（io_uring、IOCP、kqueue 或线程池，即第 11.2 节 `HostThread.host_call` 的改造）。guest 内存大块、预先映射；宿主文件的 `MAP_SHARED` 是唯一需要按需改 EPT/stage-2 的地方，要粗粒度。嵌套虚拟化下单次退出贵约一个数量级，改 EPT 更贵（外层要影子一份）；gVisor 因此建议 KVM 平台只在物理机上用。批量和粗粒度映射正是让嵌套下也不至于崩的手段。
+- **线程 1:1。** 一个 guest 线程一个 vCPU 一个宿主线程，今天的 kick 变成给 vCPU 打中断。HVF 的 vCPU 绑定创建它的线程、数量有上限，WHP 要用户启用可选功能，各自要验证。
+
+### 10.3 约束：CPU 模型和时间与影子引擎一致
+
+快照要在两种底座之间、Linux 和 Windows 之间（同一架构）互相还原，所以 guest 看到的硬件由引擎强制，不透传宿主：
+
+- **CPUID** 由 VMM 按 `abi/cpu_model.h`、`abi/isa_policy.h` 给出；**XCR0** 掩掉基线以外的状态（AVX、AVX-512 等），guest 不问 CPUID 直接用也会 #UD；**TSC** 用硬件偏移和缩放，与影子引擎 `insn_policy` 的 `rdtsc=emulate` 同一语义；`rdrand`/`rdseed` 按策略可设成退出。
+- 影子引擎已由翻译器管住这些指令（`arch/x86_64/insn_policy.c` 的 run、emulate、forbid），两种底座由同一份配置驱动。
+
+### 10.4 不做：原生执行加截获 syscall
+
+Linux 上可以让 guest 原生运行、用 Syscall User Dispatch 或 seccomp 截获 syscall（gVisor systrap 的做法），零翻译开销。**不做**，因为它管不住 guest 看到的硬件：ifunc、JIT 按宿主 CPU 选了 AVX-512 之类的代码路径，写进了内存，快照换到没有这些特性的机器上就 SIGILL；`rdtsc` 读宿主 TSC，还原后时间跳变。gVisor 用同一机制，靠"同一个二进制、同构机群、还原时检查 CPU 特性集"规避，不满足跨宿主、跨异构 CPU 的还原。macOS 和 Windows ARM64 上这条路本来也不通：没有 seccomp 一类机制，guest 的 `svc` 直接进宿主内核，宿主还保留 x18（Darwin 随时改写，Windows 放 TEB），Linux 代码把它当普通寄存器用。所以那两个宿主上接近原生速度只有 HVF、WHP，加速器在那里的价值反而更大。
+
+| 宿主 | 底座 |
+| --- | --- |
+| 所有宿主（默认） | 影子引擎 |
+| 有 KVM、HVF 或 WHP | hypervisor 加速器：core 在 VM 里，CPU 模型同影子引擎 |
+| ~~Linux 原生截获 syscall~~ | 不做：破坏跨宿主快照 |
+
+第一步仍是第 12 节第 4 项：在有 `/dev/kvm` 的物理机上测 VM exit 往返和 ring 切换，再测 `sys.getpid`、`io.walk`、`cpu.*`。
+
 ## 11. 执行上下文：先 1:1，M:N 以后
 
 ### 11.1 线程创建：先修我们自己的开销
