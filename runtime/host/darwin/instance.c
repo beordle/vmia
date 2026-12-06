@@ -41,8 +41,7 @@ static void checkpoint_signal(int signal) {
 }
 
 static void interrupt(int signal) {
-    (void)signal;
-    interrupted = 1;
+    interrupted = signal;
 }
 
 static int failure(const char *message, int error) {
@@ -240,6 +239,26 @@ static int snapshot_pid(int fd, pid_t *pid) {
     return error;
 }
 
+static int spawn_member(Member *member, const char *worker, char *const args[], int broker, int reply,
+                        int image, int gate, const int streams[3], unsigned options, pid_t guest, InstanceJobs *jobs) {
+    // The worker opens the program itself, through the instance's mounts.
+    int lifetime[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, lifetime)) return errno;
+    pid_t pid;
+    int error = worker_spawn(&pid, worker, args, -1, broker, lifetime[1], image, gate, streams, options);
+    close(lifetime[1]);
+    if (!error) {
+        error = instance_jobs_start(jobs, pid, guest);
+        if (error) {
+            kill(-pid, SIGKILL);
+            while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        }
+    }
+    if (error) close(lifetime[0]);
+    else *member = (Member){.leader = pid, .lifetime = lifetime[0], .reply = reply};
+    return error;
+}
+
 static int start_member(Member *member, const char *worker, int broker, int fds[START_FDS], const Request *request,
                         InstanceJobs *jobs) {
     struct stat info;
@@ -261,22 +280,7 @@ static int start_member(Member *member, const char *worker, int broker, int fds[
     if (request->operation == START_RESTORE && (error = snapshot_pid(fds[5], &guest))) return error;
     int image = request->operation == START ? -1 : fds[5];
     int gate = request->operation == START_CHECKPOINT ? fds[6] : -1;
-    // The worker opens the program itself, through the instance's mounts.
-    int lifetime[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, lifetime)) return errno;
-    pid_t pid;
-    error = worker_spawn(&pid, worker, args, -1, broker, lifetime[1], image, gate, fds + 2, request->options);
-    close(lifetime[1]);
-    if (!error) {
-        error = instance_jobs_start(jobs, pid, guest);
-        if (error) {
-            kill(-pid, SIGKILL);
-            while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
-        }
-    }
-    if (error) close(lifetime[0]);
-    else *member = (Member){.leader = pid, .lifetime = lifetime[0], .reply = fds[0]};
-    return error;
+    return spawn_member(member, worker, args, broker, fds[0], image, gate, fds + 2, request->options, guest, jobs);
 }
 
 static void request_member(int control, const char *worker, int broker, Member *members, int *stop, InstanceJobs *jobs) {
@@ -324,12 +328,13 @@ static void request_member(int control, const char *worker, int broker, Member *
     for (size_t i = 1; i < count; ++i) close(fds[i]);
 }
 
-static void reap_finished(Member *member) {
-    if (!member->leader) return;
+static int reap_finished(Member *member) {
+    if (!member->leader) return -1;
+    int code = -1;
     if (!member->exited) {
         siginfo_t status = {0};
-        if (waitid(P_PID, (id_t)member->leader, &status, WEXITED | WNOHANG | WNOWAIT) || !status.si_pid) return;
-        int code = status.si_code == CLD_EXITED ? status.si_status : 128 + status.si_status;
+        if (waitid(P_PID, (id_t)member->leader, &status, WEXITED | WNOHANG | WNOWAIT) || !status.si_pid) return -1;
+        code = status.si_code == CLD_EXITED ? status.si_status : 128 + status.si_status;
         reply_and_close(member->reply, 0, code);
         member->reply = -1;
         member->exited = 1;
@@ -337,11 +342,12 @@ static void reap_finished(Member *member) {
     // Native fork descendants inherit the lifetime endpoint. Keep the group
     // leader waitable until they leave so its process-group ID stays reserved.
     char byte;
-    if (recv(member->lifetime, &byte, sizeof(byte), MSG_DONTWAIT) != 0) return;
+    if (recv(member->lifetime, &byte, sizeof(byte), MSG_DONTWAIT) != 0) return code;
     int status;
     while (waitpid(member->leader, &status, 0) < 0 && errno == EINTR) {}
     close(member->lifetime);
     *member = (Member){0};
+    return code;
 }
 
 static void terminate_members(Member *members) {
@@ -362,10 +368,16 @@ static void terminate_members(Member *members) {
     }
 }
 
-int instance_serve(const char *worker, const char *rootfs, const char *home, const char *path,
-                   const DarwinSerialConfig *serial, int external_darwin_root) {
+static int serve_instance(const char *worker, const char *rootfs, const char *home, const char *path,
+                          const DarwinSerialConfig *serial, int external_darwin_root) {
+    int boot_darwin = path == NULL;
+    int streams[] = {-1, -1, -1};
+    if (boot_darwin)
+        for (int fd = 0; fd < 3; ++fd)
+            if (fcntl(fd, F_GETFD) >= 0) streams[fd] = fd;
     Rootfs root;
-    if (rootfs_init(&root, rootfs, home, 1, getenv("ELFRUN_INSTANCE_TMP")))
+    if (boot_darwin ? rootfs_boot_darwin(&root, rootfs) :
+        rootfs_init(&root, rootfs, home, 1, getenv("ELFRUN_INSTANCE_TMP")))
         return failure("open instance mounts", errno);
     if (external_darwin_root && !root.mounts[ROOT_UPPER_MOUNT].present) {
         rootfs_destroy(&root);
@@ -396,15 +408,24 @@ int instance_serve(const char *worker, const char *rootfs, const char *home, con
     struct sigaction stop_signal = {.sa_handler = interrupt}, child_signal = {.sa_handler = SIG_DFL};
     if (!error && (sigaction(SIGINT, &stop_signal, NULL) || sigaction(SIGTERM, &stop_signal, NULL) ||
                    sigaction(SIGCHLD, &child_signal, NULL))) error = errno;
-    if (!error && (control = control_socket(path, 1)) < 0) error = errno;
+    if (!error && path && (control = control_socket(path, 1)) < 0) error = errno;
     Member members[MEMBER_LIMIT] = {0};
-    while (!error && !interrupted && stop < 0) {
+    if (!error && boot_darwin && !interrupted) {
+        char *args[] = {(char *)worker, "/sbin/launchd", NULL};
+        error = spawn_member(&members[0], worker, args, broker[1], -1, -1, -1, streams,
+                             worker_options() | WORKER_DARWIN_INIT, 0, &jobs);
+    }
+    int boot_status = -1;
+    while (!error && !interrupted && stop < 0 && boot_status < 0) {
         struct pollfd pollers[] = {{control, POLLIN, 0}, {broker[0], POLLIN, 0}};
         if (poll(pollers, 2, 20) < 0 && errno != EINTR) { error = errno; break; }
         instance_jobs_reap(&jobs);
         if (pollers[1].revents & POLLIN) rootfs_serve(&root, broker[0], &local, &jobs);
         if (pollers[0].revents & POLLIN) request_member(control, worker, broker[1], members, &stop, &jobs);
-        for (size_t i = 0; i < MEMBER_LIMIT; ++i) reap_finished(&members[i]);
+        for (size_t i = 0; i < MEMBER_LIMIT; ++i) {
+            int code = reap_finished(&members[i]);
+            if (boot_darwin && i == 0) boot_status = code;
+        }
     }
     if (control >= 0) close(control);
     terminate_members(members);
@@ -415,5 +436,16 @@ int instance_serve(const char *worker, const char *rootfs, const char *home, con
     if (local_ready) local_namespace_destroy(&local);
     rootfs_destroy(&root);
     reply_and_close(stop, error, 0);
-    return error ? failure("serve instance", error) : 0;
+    if (error) return failure("serve instance", error);
+    if (boot_darwin) return boot_status >= 0 ? boot_status : 128 + interrupted;
+    return 0;
+}
+
+int instance_boot_darwin(const char *worker, const char *rootfs) {
+    return serve_instance(worker, rootfs, NULL, NULL, NULL, 1);
+}
+
+int instance_serve(const char *worker, const char *rootfs, const char *home, const char *path,
+                   const DarwinSerialConfig *serial, int external_darwin_root) {
+    return serve_instance(worker, rootfs, home, path, serial, external_darwin_root);
 }

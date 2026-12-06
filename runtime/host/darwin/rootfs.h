@@ -108,7 +108,7 @@ typedef struct {
 
 typedef struct {
     RootfsMount mounts[ROOTFS_MOUNT_COUNT];
-    char scratch[64]; // broker-owned /tmp, removed at teardown
+    char scratch[64]; // broker-owned mounts, removed at teardown
 } Rootfs;
 
 // Mount the guest root, optional /root, and in an instance, /tmp. ELFRUN_ROOT_UPPER names a
@@ -118,6 +118,7 @@ typedef struct {
 // ELFRUN_ROOT_CACHE=immutable instead, nothing changes it while the guest runs. Returns 0, or
 // -1 with errno set.
 int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance, const char *scratch_directory);
+int rootfs_boot_darwin(Rootfs *fs, const char *root);
 void rootfs_destroy(Rootfs *fs);
 
 // Answers the file system queries; `nodes` are checked already. Returns 0 or a negative Linux errno.

@@ -847,7 +847,9 @@ int kernel_ptable_new_pid_namespace(KernelProcessTable *table, int32_t child, in
     for (unsigned i = 0; i < KERNEL_PID_NAMESPACES && !slot; ++i)
         if (!records->pid_namespaces[i].id) slot = &records->pid_namespaces[i];
     int error;
-    if (!process || !creator || process->pid_namespace != creator->pid_namespace) error = -LINUX_EINVAL;
+    if (!process ||
+        (creator_pid && (!creator || process->pid_namespace != creator->pid_namespace)) ||
+        (!creator_pid && (process->parent || process->pid_namespace))) error = -LINUX_EINVAL;
     else if (!kernel_cred_effective_cap(&process->cred, KERNEL_CAP_SYS_ADMIN)) error = -LINUX_EPERM;
     else if (!slot || records->last_pid_namespace == UINT32_MAX || (parent && parent->depth == KERNEL_PID_NS_DEPTH))
         error = -LINUX_ENOSPC;
@@ -861,6 +863,12 @@ int kernel_ptable_new_pid_namespace(KernelProcessTable *table, int32_t child, in
                                      .init = child, .last = 1, .depth = parent ? parent->depth + 1 : 1};
         process->pid_namespace = slot->id;
         process->ns_pid[slot->depth - 1] = 1;
+        if (!creator_pid) {
+            // A directly loaded init has no parent session to inherit. Its first
+            // setsid creates the guest session and process group.
+            process->pgid = process->sid = 0;
+            process->group_identity = 0;
+        }
         __atomic_store_n(&records->last_pid_namespace, id, __ATOMIC_RELEASE);
     }
     unlock(table);

@@ -15,6 +15,16 @@ The Apple Silicon macOS worker runs AArch64 Linux code through its shadow transl
 
 The packaged desktop and native Linux checkpoint builds use the [compatibility runtime](legacy/README.md) and its [regression suite](../tests/legacy/elf-runtime/README.md).
 
+## Experimental Darwin boot on Apple Silicon
+
+```sh
+elfrun boot-darwin --rootfs /path/to/macos-rootfs
+```
+
+Pass a mounted macOS root with its matching dyld cache and system files. On the validation Mac, `/` selects its installed macOS root. The launcher mounts the root read-only, creates a temporary upper layer, and loads the supplied root's original `/sbin/launchd` as PID 1 in the VMIA core. Ctrl+C stops the instance and removes its temporary layer.
+
+Use `ELFRUN_TRACE=1` to trace guest system calls and child program loads. Early Apple boot tasks run. Launching the regular XPC service set still requires additional Darwin spawn support.
+
 ## Native macOS x86-64 worker
 
 `darwin-x86_64` is the macOS x86-64 host platform for Linux x86-64 guests. It shares the Linux ELF planner, initial stack, guest ABI, syscall dispatcher and x86-64 shadow engine with the other x86-64 workers. The Darwin adapter supplies guest mappings, executable code banks, pthread thread state and the host vector-state probe. On Apple Silicon, Rosetta runs the x86-64 worker directly as a macOS process.
