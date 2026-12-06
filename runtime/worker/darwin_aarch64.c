@@ -56,8 +56,11 @@ static int replace_program(KernelProgram *program) {
     if (kernel_cred_current()->user_namespace) kernel_process_exec(kernel_current, &program->exec);
     darwin_guest_on_exec();
     GuestAddress sp = {0}, entry = {0};
-    error = fixed_native_install(&execution.memory, &program->image, program->exec.contents.data, &program->interpreter,
-                                 program->interpreter_contents.data, program->exec.path, program->exec.argc,
+    KernelImageFile program_file = kernel_program_image(program);
+    KernelImageFile interpreter_file = kernel_program_interpreter_image(program);
+    error = fixed_native_install(&execution.memory, &program->image, &program_file, &program->interpreter,
+                                 program->interpreter_contents.data ? &interpreter_file : NULL, program->exec.path,
+                                 program->exec.argc,
                                  program->exec.argv, program->exec.envc, program->exec.envp, &sp, &entry);
     if (error) _exit(report(error));
     fixed_native_set_pending_exec(sp, entry);
@@ -126,8 +129,11 @@ int main(int argc, char **argv) {
     GuestAddress sp, entry;
     if (!error) {
         darwin_guest_show_program(&program);
-        error = fixed_native_install(&execution.memory, &program.image, program.exec.contents.data, &program.interpreter,
-                                     program.interpreter_contents.data, program.exec.path, program.exec.argc, program.exec.argv,
+        KernelImageFile program_file = kernel_program_image(&program);
+        KernelImageFile interpreter_file = kernel_program_interpreter_image(&program);
+        error = fixed_native_install(&execution.memory, &program.image, &program_file, &program.interpreter,
+                                     program.interpreter_contents.data ? &interpreter_file : NULL, program.exec.path,
+                                     program.exec.argc, program.exec.argv,
                                      program.exec.envc, program.exec.envp, &sp, &entry);
     }
     if (!failure) kernel_program_release(&program);

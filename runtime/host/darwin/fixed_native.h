@@ -2,12 +2,15 @@
 #define ELF_RUNTIME_MACOS_FIXED_NATIVE_H
 
 #include "../../core/guest.h"
+#include "core/mm/image.h"
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 
-const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, const unsigned char *program_bytes,
-                                 const ElfImage *interpreter, const unsigned char *interpreter_bytes,
+// Loads `program` and its interpreter (`interpreter_file` NULL: none) from their files, through the
+// images the instance's processes share where they can (core/mm/image.h).
+const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, const KernelImageFile *program_file,
+                                 const ElfImage *interpreter, const KernelImageFile *interpreter_file,
                                  const char *path, size_t argc, char **argv, size_t envc, char **envp,
                                  GuestAddress *sp, GuestAddress *entry);
 

@@ -10,6 +10,8 @@
 #include "core/task/seccomp.h"
 #include "core/task/vdso.h"
 #include "core/task/vfork.h"
+#include "core/host_memory.h"
+#include "core/instance/object.h"
 #include "darwin_guest.h"
 #include "checkpoint_channel.h"
 #include "checkpoint_memory.h"
@@ -115,8 +117,12 @@ static void copy_segment(void *destination, const void *source, size_t size, siz
     memcpy(destination, source, size);
 }
 
-static const char *load_interpreter_segments(const ElfImage *image, const unsigned char *bytes, size_t page,
-                                             GuestRegion *regions, uint64_t *bias) {
+// Loads position-independent `image` from `file` anywhere: the instance's copy of it mapped
+// copy-on-write where there is one (core/mm/image.h), else its segments copied in. Fills in
+// `regions` with its pages and *bias with its load bias.
+static const char *load_interpreter_segments(GuestMemory *memory, const ElfImage *image, const KernelImageFile *file,
+                                             size_t page, GuestRegion *regions, uint64_t *bias) {
+    const unsigned char *bytes = file->bytes->data;
     uint64_t mask = page - 1;
     uint64_t bottom = UINT64_MAX, top = 0;
     for (size_t i = 0; i < image->region_count; ++i) {
@@ -138,20 +144,49 @@ static const char *load_interpreter_segments(const ElfImage *image, const unsign
         return "interpreter image cannot be placed at usable address";
     }
     uint64_t load_bias = (uintptr_t)storage - bottom;
+    int64_t handle;
+    KernelObjectId object;
+    int shared = !kernel_image_acquire(memory, darwin_guest_process()->instance, file, image, &handle, &object);
+    if (shared) {
+        void *view = darwin_guest_map(storage, top - bottom, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED,
+                                      (int)handle, 0);
+        host_memory_close(handle);
+        if (view == MAP_FAILED) {
+            kernel_objects_unlisted(memory, object);
+            shared = 0;
+            // The reservation again, which the failed map may have taken.
+            if (darwin_guest_map(storage, top - bottom, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) ==
+                MAP_FAILED)
+                return "cannot reserve interpreter backing";
+        }
+    }
+    // The pages between segments are not the guest's.
+    uint64_t previous_end = bottom;
+    for (size_t i = 0; shared && i < image->region_count; ++i) {
+        if (regions[i].start.value > previous_end &&
+            mprotect(storage + (previous_end - bottom), regions[i].start.value - previous_end, PROT_NONE)) {
+            darwin_guest_unmap(storage, top - bottom);
+            kernel_objects_unlisted(memory, object);
+            return "cannot protect the gap between interpreter segments";
+        }
+        previous_end = regions[i].start.value + regions[i].size;
+    }
     for (size_t i = 0; i < image->region_count; ++i) {
         GuestRegion *region = &regions[i];
         uint64_t delta = image->regions[i].start.value - region->start.value;
-        const struct ElfFileSegment *file = &image->file_segments[i];
+        const struct ElfFileSegment *segment = &image->file_segments[i];
         unsigned char *page_bytes = storage + (region->start.value - bottom);
-        if (mprotect(page_bytes, region->size, PROT_READ | PROT_WRITE)) {
+        if (shared) {
+            region->object = object;
+            region->offset = region->start.value - bottom;
+        } else if (mprotect(page_bytes, region->size, PROT_READ | PROT_WRITE)) {
             darwin_guest_unmap(storage, top - bottom);
             return "cannot prepare interpreter segment";
-        }
-        if (file->size) {
-            if (file->offset >= delta && (file->offset & mask) == delta)
-                copy_segment(page_bytes, bytes + (file->offset - delta), file->size + delta, page);
+        } else if (segment->size) {
+            if (segment->offset >= delta && (segment->offset & mask) == delta)
+                copy_segment(page_bytes, bytes + (segment->offset - delta), segment->size + delta, page);
             else
-                copy_segment(page_bytes + delta, bytes + file->offset, file->size, page);
+                copy_segment(page_bytes + delta, bytes + segment->offset, segment->size, page);
         }
         if (mprotect(page_bytes, region->size, host_permissions(region->permissions))) {
             darwin_guest_unmap(storage, top - bottom);
@@ -163,12 +198,13 @@ static const char *load_interpreter_segments(const ElfImage *image, const unsign
     return NULL;
 }
 
-const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, const unsigned char *program_bytes,
-                                 const ElfImage *interpreter, const unsigned char *interpreter_bytes,
+const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, const KernelImageFile *program_file,
+                                 const ElfImage *interpreter, const KernelImageFile *interpreter_file,
                                  const char *path, size_t argc, char **argv, size_t envc, char **envp,
                                  GuestAddress *sp, GuestAddress *entry) {
     size_t page = memory->page_size;
     if (page != FN_PAGE_SIZE) return "fixed native engine requires 16 KiB host pages";
+    const unsigned char *program_bytes = program_file->bytes->data;
     if (program->fixed && darwin_checkpoint_memory_active()) return "checkpoint requires a PIE guest";
     uint64_t mask = page - 1;
     size_t count = program->region_count + interpreter->region_count;
@@ -236,7 +272,7 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
         img_end = memory->fixed_end;
     } else {
         uint64_t prog_bias = 0;
-        const char *err = load_interpreter_segments(program, program_bytes, page, regions, &prog_bias);
+        const char *err = load_interpreter_segments(memory, program, program_file, page, regions, &prog_bias);
         if (err) { free(regions); return err; }
         prog_view.entry.value += prog_bias;
         prog_view.phdr.value += prog_bias;
@@ -254,8 +290,8 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
     memory->region_count = count;
 
     uint64_t loader_bias = 0;
-    if (interpreter_bytes) {
-        const char *err = load_interpreter_segments(interpreter, interpreter_bytes, page,
+    if (interpreter_file) {
+        const char *err = load_interpreter_segments(memory, interpreter, interpreter_file, page,
                                                     regions + program->region_count, &loader_bias);
         if (err) return err;
     }
@@ -306,7 +342,7 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
     if (guest_initial_stack(&prog_view, memory->stack, stack, page, (GuestAddress){loader_bias}, vdso_addr,
                             &cpu_aux, random, path, argc, argv, envc, envp, sp))
         return "guest arguments exceed stack capacity";
-    *entry = interpreter_bytes ? (GuestAddress){interpreter->entry.value + loader_bias} : prog_view.entry;
+    *entry = interpreter_file ? (GuestAddress){interpreter->entry.value + loader_bias} : prog_view.entry;
     darwin_guest_image(img_start, img_end - img_start, img_end);
     return NULL;
 }

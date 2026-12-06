@@ -21,11 +21,22 @@ int kernel_image_span(const ElfImage *plan, uint64_t page_size, uint64_t *low, u
     return 0;
 }
 
-// The segments of `plan` laid out from `to`, which is the image's first page (`low`) and zeroed.
-static void copy_segments(unsigned char *to, const KernelImageFile *file, const ElfImage *plan, uint64_t low) {
-    for (size_t i = 0; i < plan->region_count; ++i)
-        memcpy(to + (plan->regions[i].start.value - low), file->bytes->data + plan->file_segments[i].offset,
-               (size_t)plan->file_segments[i].size);
+// The segments of `plan` laid out from `to`, which is the image's first page (`low`) and zeroed: as
+// Linux maps them, each from the start of the file page its first byte is on, so that the bytes
+// before it on that page are the file's too (the ELF header and program headers, before the first).
+static void copy_segments(unsigned char *to, const KernelImageFile *file, const ElfImage *plan, uint64_t low,
+                          uint64_t page_size) {
+    uint64_t mask = page_size - 1;
+    for (size_t i = 0; i < plan->region_count; ++i) {
+        uint64_t address = plan->regions[i].start.value, offset = plan->file_segments[i].offset;
+        uint64_t size = plan->file_segments[i].size, lead = address & mask;
+        if (size && (offset & mask) == lead) {
+            address -= lead;
+            offset -= lead;
+            size += lead;
+        }
+        memcpy(to + (address - low), file->bytes->data + offset, (size_t)size);
+    }
 }
 
 // ---- The instance's table ------------------------------------------------------------------------
@@ -156,37 +167,43 @@ static int publish(Instance *instance, const KernelImageKey *key, int64_t hold, 
 }
 
 // A new host memory object holding `plan`'s image (*handle). 0 or a negative Linux errno.
-static int build(const KernelImageFile *file, const ElfImage *plan, uint64_t low, uint64_t span, int64_t *handle) {
+static int build(const KernelImageFile *file, const ElfImage *plan, uint64_t low, uint64_t span, uint64_t page_size,
+                 int64_t *handle) {
     int error = host_memory_create(span, handle);
     if (error) return error;
     unsigned char *view = host_memory_map(*handle, span);
     if (!view) error = -LINUX_ENOMEM;
     if (!error) error = host_memory_grow(*handle, view, 0, span);
-    if (!error) copy_segments(view, file, plan, low);
+    if (!error) copy_segments(view, file, plan, low, page_size);
     if (view) host_memory_unmap(view, span);
     if (error) host_memory_close(*handle);
     return error;
 }
 
-// A handle of the instance's image of `file` (*handle), and a hold of its object (*object, none
-// for an image of this process's own). 0, or a negative Linux errno: the caller copies then.
-static int image_of(const MmSpace *space, Instance *instance, const KernelImageFile *file, const ElfImage *plan,
-                    uint64_t low, uint64_t span, int64_t *handle, KernelObjectId *object) {
+int kernel_image_acquire(GuestMemory *memory, Instance *instance, const KernelImageFile *file, const ElfImage *plan,
+                         int64_t *handle, KernelObjectId *object) {
+    *object = (KernelObjectId){0};
+    if (!instance || !instance->images || !instance->objects || memory->objects != instance->objects ||
+        !instance->hold_handle || !instance->fetch_handle || !instance->release_handle || !file->file)
+        return -LINUX_ENOTSUP;
+    uint64_t low, high;
+    int error = kernel_image_span(plan, memory->page_size, &low, &high);
+    if (error) return error;
+    uint64_t span = high - low;
     KernelStat status;
     // The file must be what was planned.
-    int error = kernel_file_stat(file->file, &status);
-    if (error) return error;
+    if ((error = kernel_file_stat(file->file, &status))) return error;
     if (!same_file(&status, &file->bytes->status)) return -LINUX_ESTALE;
-    KernelImageKey key = key_of(&status, space->memory->page_size, span);
+    KernelImageKey key = key_of(&status, memory->page_size, span);
     int64_t hold;
     if (!lookup(instance, &key, object, &hold)) {
         if (!(error = instance->fetch_handle(instance, hold, 0, handle))) return 0;
-        kernel_objects_unlisted(space->memory, *object);
+        kernel_objects_unlisted(memory, *object);
         *object = (KernelObjectId){0};
         return error;
     }
     // None yet: this process copies it, and publishes the copy when it is the file's.
-    if ((error = build(file, plan, low, span, handle))) return error;
+    if ((error = build(file, plan, low, span, memory->page_size, handle))) return error;
     if (kernel_file_stat(file->file, &status) || !same_file(&status, &file->bytes->status) ||
         !settled(&status, file->bytes->read_ns) ||
         instance->hold_handle(instance, *handle, &hold))
@@ -206,10 +223,8 @@ int kernel_image_fill(const MmSpace *space, Instance *instance, const KernelImag
     if (!mm_find_region(memory, base, &index)) return -LINUX_EINVAL;
     unsigned permissions = memory->regions[index].permissions;
     int64_t handle = -1;
-    KernelObjectId object = {0};
-    int shares = instance && instance->images && instance->objects && memory->objects == instance->objects &&
-                 instance->hold_handle && instance->fetch_handle && instance->release_handle && file->file;
-    if (shares && !image_of(space, instance, file, plan, low, span, &handle, &object)) {
+    KernelObjectId object;
+    if (!kernel_image_acquire(memory, instance, file, plan, &handle, &object)) {
         MmSource source = {.host_file = handle, .length = span, .writable = 1};
         int mapped = !space->host->map(space, base, span, mm_host_access(permissions), MM_REPLACE, &source, 0);
         host_memory_close(handle);
@@ -221,6 +236,42 @@ int kernel_image_fill(const MmSpace *space, Instance *instance, const KernelImag
         if ((error = space->host->map(space, base, span, mm_host_access(permissions), MM_REPLACE, NULL, 0)))
             return error;
     }
-    copy_segments(guest_memory_data(memory, base), file, plan, low);
+    kernel_image_copy(guest_memory_data(memory, base), file, plan, memory->page_size);
     return 0;
+}
+
+void kernel_image_copy(void *to, const KernelImageFile *file, const ElfImage *plan, uint64_t page_size) {
+    copy_segments(to, file, plan, plan->regions[0].start.value & ~(page_size - 1), page_size);
+}
+
+static uint64_t linux_protection(unsigned permissions) {
+    return (permissions & GUEST_READ ? 1 : 0) | (permissions & GUEST_WRITE ? 2 : 0) | (permissions & GUEST_EXEC ? 4 : 0);
+}
+
+int64_t kernel_image_load(const MmSpace *space, Instance *instance, const KernelImageFile *file, ElfImage *plan,
+                          uint64_t hint, int exact) {
+    uint64_t mask = space->memory->page_size - 1, low, high;
+    int error = kernel_image_span(plan, space->memory->page_size, &low, &high);
+    if (error) return error;
+    int64_t base = mm_place(space, plan->fixed ? low : hint, high - low, GUEST_READ | GUEST_WRITE, plan->fixed || exact);
+    if (base < 0) return base;
+    if ((error = kernel_image_fill(space, instance, file, plan, (uint64_t)base))) goto failure;
+    uint64_t bias = (uint64_t)base - low, previous_end = (uint64_t)base;
+    for (size_t i = 0; i < plan->region_count; ++i) {
+        uint64_t start = (plan->regions[i].start.value & ~mask) + bias;
+        if (start > previous_end && (error = mm_unmap(space, previous_end, start - previous_end))) goto failure;
+        previous_end = ((plan->regions[i].start.value + plan->regions[i].size + mask) & ~mask) + bias;
+    }
+    for (size_t i = 0; i < plan->region_count; ++i) {
+        uint64_t start = (plan->regions[i].start.value & ~mask) + bias;
+        uint64_t end = ((plan->regions[i].start.value + plan->regions[i].size + mask) & ~mask) + bias;
+        if ((error = mm_protect(space, start, end - start, linux_protection(plan->regions[i].permissions))))
+            goto failure;
+    }
+    plan->entry.value += bias;
+    plan->phdr.value += bias;
+    return (int64_t)bias;
+failure:
+    mm_unmap(space, (uint64_t)base, high - low);
+    return error;
 }
