@@ -3831,12 +3831,162 @@ static int run_stdio(void) {
     return used != 0;
 }
 
+// ---- Vector registers across system calls (`smoke vectors`) ---------------------------------------
+//
+// The worker answers some calls without saving the guest's vector registers (getpid and gettid:
+// runtime/core/syscall_fast.h) and the rest with them saved; signals are delivered at either. Each
+// round loads every vector register the CPU has (XMM0-15, their YMM upper halves with AVX, and
+// ZMM0-31 with AVX-512F) with a pattern, makes a run of one system call, and stores them back;
+// another thread meanwhile sends the round's thread SIGUSR1, whose handler sets every vector
+// register to all ones. What a round stores must be what it loaded.
+
+#define VECTOR_FILL(load) ".irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\n\t" load "\n\t.endr\n\t"
+#define VECTOR_FILL32(load)                                                                            \
+    ".irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n\t" \
+    load "\n\t.endr\n\t"
+// smoke_vector_LEVEL(number, count, in, out): `count` system calls `number` with the registers
+// loaded from `in` (64 bytes a register), then stored to `out` (SYSCALL changes RCX).
+#define VECTOR_ROUND(name, fill, load, store, end)                                                     \
+    __asm__(".text\n\t.globl " #name "\n\t.type " #name ",@function\n" #name ":\n\t"                   \
+            "mov %rdx, %r8\n\tmov %rcx, %r9\n\t" fill(load) "1:\n\tmov %rdi, %rax\n\tsyscall\n\tdec %rsi\n\tjnz 1b\n\t"   \
+            fill(store) end "ret\n\t.size " #name ", .-" #name "\n\t.previous");
+VECTOR_ROUND(smoke_vector_xmm, VECTOR_FILL, "movdqu \\i*64(%r8), %xmm\\i", "movdqu %xmm\\i, \\i*64(%r9)", "")
+VECTOR_ROUND(smoke_vector_ymm, VECTOR_FILL, "vmovdqu \\i*64(%r8), %ymm\\i", "vmovdqu %ymm\\i, \\i*64(%r9)",
+             "vzeroupper\n\t")
+VECTOR_ROUND(smoke_vector_zmm, VECTOR_FILL32, "vmovdqu64 \\i*64(%r8), %zmm\\i", "vmovdqu64 %zmm\\i, \\i*64(%r9)",
+             "vzeroupper\n\t")
+void smoke_vector_xmm(long number, long count, const void *in, void *out);
+void smoke_vector_ymm(long number, long count, const void *in, void *out);
+void smoke_vector_zmm(long number, long count, const void *in, void *out);
+// smoke_vector_clobber_LEVEL(): every register of the level set to all ones.
+#define VECTOR_CLOBBER(name, fill, insn, end)                                                          \
+    __asm__(".text\n\t.globl " #name "\n\t.type " #name ",@function\n" #name ":\n\t" fill(insn) end   \
+            "ret\n\t.size " #name ", .-" #name "\n\t.previous");
+VECTOR_CLOBBER(smoke_vector_clobber_xmm, VECTOR_FILL, "pcmpeqd %xmm\\i, %xmm\\i", "")
+VECTOR_CLOBBER(smoke_vector_clobber_ymm, VECTOR_FILL, "vpcmpeqd %ymm\\i, %ymm\\i, %ymm\\i", "vzeroupper\n\t")
+VECTOR_CLOBBER(smoke_vector_clobber_zmm, VECTOR_FILL32, "vpternlogd $0xff, %zmm\\i, %zmm\\i, %zmm\\i",
+               "vzeroupper\n\t")
+void smoke_vector_clobber_xmm(void);
+void smoke_vector_clobber_ymm(void);
+void smoke_vector_clobber_zmm(void);
+
+static int vector_level; // 0: XMM, 1: YMM, 2: ZMM
+static volatile int vector_signals;
+static volatile int vector_done;
+
+static void on_vector_signal(int signal) {
+    (void)signal;
+    ++vector_signals;
+    if (vector_level == 2) smoke_vector_clobber_zmm();
+    else if (vector_level == 1) smoke_vector_clobber_ymm();
+    else smoke_vector_clobber_xmm();
+}
+
+static volatile long vector_sender_tid;
+
+static void *vector_sender(void *target) {
+    vector_sender_tid = syscall(SYS_gettid);
+    while (!vector_done) {
+        pthread_kill(*(pthread_t *)target, SIGUSR1);
+        sched_yield();
+    }
+    return NULL;
+}
+
+// Rounds of system call `number` for about `ms` milliseconds, with SIGUSR1 arriving when
+// `signals`; the number of rounds whose registers came back wrong.
+static int vector_rounds(long number, int signals, long ms) {
+    static unsigned char in[32][64] __attribute__((aligned(64))), out[32][64] __attribute__((aligned(64)));
+    pthread_t self = pthread_self(), sender;
+    vector_done = 0;
+    if (signals && pthread_create(&sender, NULL, vector_sender, &self)) return -1;
+    int bad = 0;
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (unsigned round = 0;; ++round) {
+        for (unsigned r = 0; r < 32; ++r)
+            for (unsigned b = 0; b < 64; ++b) in[r][b] = (unsigned char)(round * 131 + r * 17 + b);
+        memset(out, 0, sizeof(out));
+        size_t bytes = vector_level == 2 ? 64 : vector_level == 1 ? 32 : 16;
+        unsigned registers = vector_level == 2 ? 32 : 16;
+        if (vector_level == 2) smoke_vector_zmm(number, 64, in, out);
+        else if (vector_level == 1) smoke_vector_ymm(number, 64, in, out);
+        else smoke_vector_xmm(number, 64, in, out);
+        for (unsigned r = 0; r < registers; ++r)
+            if (memcmp(in[r], out[r], bytes)) {
+                if (!bad) printf("vectors FAIL: call %ld round %u register %u\n", number, round, r);
+                ++bad;
+                break;
+            }
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if ((now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000 >= ms) break;
+    }
+    vector_done = 1;
+    if (signals) pthread_join(sender, NULL);
+    return bad;
+}
+
+static int run_vector_calls(void) {
+    unsigned regs[4];
+    xstate_cpuid(1, 0, regs);
+    int osxsave = regs[2] >> 27 & 1, avx = regs[2] >> 28 & 1;
+    uint64_t xcr0 = 0;
+    if (osxsave) {
+        uint32_t low, high;
+        __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
+        xcr0 = (uint64_t)high << 32 | low;
+    }
+    xstate_cpuid(7, 0, regs);
+    int avx512f = regs[1] >> 16 & 1;
+    vector_level = avx512f && (xcr0 & 0xe6) == 0xe6 ? 2 : avx && (xcr0 & 6) == 6 ? 1 : 0;
+    struct sigaction action = {.sa_handler = on_vector_signal};
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGUSR1, &action, NULL)) return 1;
+    int bad = 0;
+    // getpid and gettid (answered without a save), getppid (with one).
+    const long calls[] = {SYS_getpid, SYS_gettid, SYS_getppid};
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); ++i) {
+        bad += vector_rounds(calls[i], 0, 50) != 0;
+        bad += vector_rounds(calls[i], 1, 200) != 0;
+    }
+    if (!vector_signals) {
+        printf("vectors FAIL: no signal arrived\n");
+        bad = 1;
+    }
+    // What the calls answer: a fork child's pid is what fork returned, its tid its pid; another
+    // thread's tid is not the process's pid.
+    int pipe_fds[2];
+    if (pipe(pipe_fds)) return 1;
+    pid_t child = fork();
+    if (child == 0) {
+        long ids[2] = {syscall(SYS_getpid), syscall(SYS_gettid)};
+        _exit(write(pipe_fds[1], ids, sizeof(ids)) == sizeof(ids) ? 0 : 1);
+    }
+    long ids[2] = {0, 0};
+    int status;
+    if (child < 0 || read(pipe_fds[0], ids, sizeof(ids)) != sizeof(ids) || waitpid(child, &status, 0) != child ||
+        ids[0] != child || ids[1] != child) {
+        printf("vectors FAIL: fork child's ids %ld %ld, fork returned %d\n", ids[0], ids[1], (int)child);
+        bad = 1;
+    }
+    close(pipe_fds[0]);
+    close(pipe_fds[1]);
+    if (syscall(SYS_gettid) != getpid() || syscall(SYS_getpid) != getpid() || vector_sender_tid == getpid() ||
+        vector_sender_tid <= 0) {
+        printf("vectors FAIL: the main thread's ids\n");
+        bad = 1;
+    }
+    printf("vectors %s %d\n", vector_level == 2 ? "zmm" : vector_level == 1 ? "ymm" : "xmm", bad);
+    return bad != 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "exit")) return atoi(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "stdio")) return run_stdio();
     if (argc == 3 && !strcmp(argv[1], "sigchld")) return run_sigchld_race(atoi(argv[2]));
     if (argc == 2 && !strcmp(argv[1], "isa")) return run_isa_instructions();
     if (argc == 2 && !strcmp(argv[1], "xstate")) return run_xstate();
+    if (argc == 2 && !strcmp(argv[1], "vectors")) return run_vector_calls();
     if (argc == 2 && !strcmp(argv[1], "insn")) return run_policed_instructions();
     if (argc == 3 && !strcmp(argv[1], "child")) return run_child(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "pause")) return pause();

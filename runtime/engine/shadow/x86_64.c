@@ -424,6 +424,7 @@ static int allocate_tables(void) {
     unsigned char *memory = engine.host.allocate_tables(TABLE_PAGE_BYTES + TABLE_ENTRY_BYTES + TABLE_BUCKET_BYTES);
     if (!memory) return -1;
     engine.table = memory + TABLE_PAGE_BYTES - X86_TABLE_ENTRIES;
+    x86_shadow_lookup_table = engine.table;
     engine.table_entries = (uintptr_t *)(memory + TABLE_PAGE_BYTES);
     engine.buckets = (X86Block **)(memory + TABLE_PAGE_BYTES + TABLE_ENTRY_BYTES);
     const uint64_t empty_header[2] = {X86_TABLE_EMPTY_KEY, 0};
@@ -702,6 +703,7 @@ void x86_shadow_thread_clone(X86ThreadState *child, const X86ThreadState *parent
     child->next_thread = NULL;
     child->listed = 0;
     child->space = (X86CodeSpace){0}; // the parent's to fill
+    child->task = NULL; // the host's to give
 }
 
 // The thread got to its safe point, or went away: what diverted it is no longer needed.

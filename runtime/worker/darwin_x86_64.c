@@ -673,7 +673,9 @@ static int updates_credentials(uint64_t number) {
     }
 }
 
-uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip) {
+// The engine's system calls (engine/shadow/x86_64.h): all of them, for the thread states have no
+// kernel task (X86ThreadState.task), since ptrace's stops at system calls are this worker's.
+uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
     KernelTask *current = kernel_current;
     active_state = state;
     state->saved_rip = next_rip;

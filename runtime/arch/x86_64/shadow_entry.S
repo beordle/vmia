@@ -3,7 +3,9 @@
 .intel_syntax noprefix
 .text
 
-// The guest's RFLAGS are already saved in both paths that use this macro.
+// Saves the guest's vector registers into the state, whose buffer then holds them (clears
+// X86_VECTOR_LIVE). Uses rax, rdx, r8 and RFLAGS: the guest's RFLAGS are already saved in every
+// path that uses this macro.
 .macro x86_save_vector state
     lea r8, [\state + X86_XSAVE_BUFFER + 63]
     and r8, -64
@@ -16,16 +18,16 @@
 .Lxsaveopt\@:
     xsaveopt64 [r8]
 .Lxsave_done\@:
+    mov dword ptr [\state + X86_VECTOR_LIVE], 0
 .endm
 
-// Macro: save guest GPRs and vector state into X86ThreadState pointed to by rdx.
+// Macro: save guest GPRs into X86ThreadState pointed to by rdx.
 // Assumes:
 //   [rdx + X86_SCRATCH0] holds guest rax
 //   [rdx + X86_SCRATCH1] holds guest rdx
 //   [rdx + X86_SCRATCH2] holds guest rsp
 //   rsp is currently on host dispatch_sp with guest RFLAGS already saved in [rdx + X86_SAVED_RFLAGS]
-.macro x86_save_body
-    mov dword ptr [rdx + X86_RUNNING], 0 // out of translated code
+.macro x86_save_gprs
     mov rax, [rdx + X86_SCRATCH0]
     mov [rdx + X86_SAVED_RAX], rax
     mov rax, [rdx + X86_SCRATCH1]
@@ -45,6 +47,13 @@
     mov [rdx + X86_SAVED_R13], r13
     mov [rdx + X86_SAVED_R14], r14
     mov [rdx + X86_SAVED_R15], r15
+.endm
+
+// Macro: the thread leaves translated code; save its GPRs and vector state into X86ThreadState
+// pointed to by rdx, as x86_save_gprs assumes.
+.macro x86_save_body
+    mov dword ptr [rdx + X86_RUNNING], 0 // out of translated code
+    x86_save_gprs
     mov rcx, rdx
     x86_save_vector rcx
     mov rdx, rcx
@@ -65,11 +74,15 @@ X86_SYM(x86_64_shadow_restore_check):
     mov rsp, [rbx + X86_DISPATCH_SP]
     cmp dword ptr [rbx + X86_SAFE_POINT], 0
     jne L_x86_safe_point
+    // Vector registers still live (a system call the no-vector zone answered) are the guest's.
+    cmp dword ptr [rbx + X86_VECTOR_LIVE], 0
+    jne L_x86_vector_live
     lea rcx, [rbx + X86_XSAVE_BUFFER + 63]
     and rcx, -64
     mov eax, [rbx + X86_XSAVE_MASK]
     mov edx, [rbx + X86_XSAVE_MASK + 4]
     xrstor64 [rcx]
+L_x86_vector_live:
     push qword ptr [rbx + X86_SAVED_RFLAGS]
     popfq                                // restore guest RFLAGS while still on host dispatch_sp!
 .globl X86_SYM(x86_64_shadow_restore_guest_flags)
@@ -113,8 +126,13 @@ X86_SYM(x86_64_shadow_restore_end):
 .globl X86_SYM(x86_64_shadow_interrupt_trampoline)
 X86_SYM(x86_64_shadow_interrupt_trampoline):
     x86_save_vector rbx
-// A safe point with every guest register in the state (rbx), on the dispatch stack.
+// A safe point with every guest register in the state (rbx), on the dispatch stack; the vector
+// registers maybe still live, after a system call the no-vector zone answered.
 L_x86_safe_point:
+    cmp dword ptr [rbx + X86_VECTOR_LIVE], 0
+    je L_x86_vector_saved
+    x86_save_vector rbx
+L_x86_vector_saved:
     mov dword ptr [rbx + X86_RUNNING], 0 // out of translated code
     mov X86_ARG1, rbx                    // X86ThreadState *state
     sub rsp, X86_CALL_SPACE
@@ -249,6 +267,9 @@ X86_SYM(x86_64_shadow_trap_trampoline):
 //   rcx = next_guest_rip (Linux syscall ABI sets RCX = RIP + 2)
 //   r11 = clobbered (Linux syscall ABI sets R11 = RFLAGS)
 //   All other GPRs, RSP, RFLAGS and vector registers are LIVE guest state!
+// The vector registers stay live (X86_VECTOR_LIVE), and the thread stays running: the call goes
+// to the no-vector zone (engine/shadow/x86_64_syscall.c), which saves them and leaves translated
+// code only where its way leaves the zone.
 .p2align 4
 .globl X86_SYM(x86_64_shadow_syscall_trampoline)
 X86_SYM(x86_64_shadow_syscall_trampoline):
@@ -266,9 +287,10 @@ X86_SYM(x86_64_shadow_syscall_trampoline):
     pushfq
     pop rax
     mov [r11 + X86_SAVED_RFLAGS], rax
-    mov rdx, r11                         // rdx = state for x86_save_body
+    mov rdx, r11                         // rdx = state for x86_save_gprs
     mov r11, rax                         // Linux syscall ABI: R11 = RFLAGS!
-    x86_save_body
+    x86_save_gprs
+    mov dword ptr [rdx + X86_VECTOR_LIVE], 1
     mov rbx, rdx                         // callee-saved state ptr
     mov X86_ARG1, rbx                    // X86ThreadState *state
     mov X86_ARG2, [rbx + X86_SAVED_RCX]  // uint64_t next_rip
@@ -277,6 +299,18 @@ X86_SYM(x86_64_shadow_syscall_trampoline):
     call X86_SYM(x86_64_shadow_handle_syscall)
     add rsp, X86_CALL_SPACE
     jmp L_x86_restore_and_go
+
+// x86_64_shadow_save_vector(X86ThreadState *state): the way out of the no-vector zone. Saves the
+// guest's vector registers into the state while they are live (X86_VECTOR_LIVE); nothing
+// otherwise. A C function as far as its callers know: it uses only registers a call may change.
+.p2align 4
+.globl X86_SYM(x86_64_shadow_save_vector)
+X86_SYM(x86_64_shadow_save_vector):
+    cmp dword ptr [X86_ARG1 + X86_VECTOR_LIVE], 0
+    je L_x86_save_vector_done
+    x86_save_vector X86_ARG1
+L_x86_save_vector_done:
+    ret
 
 #if defined(__linux__) && defined(__ELF__)
     .section .note.GNU-stack,"",@progbits
