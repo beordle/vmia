@@ -572,7 +572,10 @@ GuestVdsoCounter x86_shadow_vdso_counter(const X86InsnPolicy *policy, uint64_t (
 
 // The engine's lock, as a thread that waits for another's translation lets go of it
 // (engine/shadow/translation.h): the memory's lock stays held (translate_locked).
-static void lock_engine(void *unused) { (void)unused, kernel_mutex_lock(&engine.lock); }
+static int try_engine_mutex(void *unused) { return (void)unused, kernel_mutex_trylock(&engine.lock); }
+static void block_on_engine_mutex(void *unused) { (void)unused, kernel_mutex_lock(&engine.lock); }
+// The engine's lock (shadow_lock_briefly: its holders hold it briefly).
+static void lock_engine(void *unused) { shadow_lock_briefly(try_engine_mutex, block_on_engine_mutex, unused); }
 static void unlock_engine(void *unused) { (void)unused, kernel_mutex_unlock(&engine.lock); }
 static void wait_engine(void *unused) { (void)unused, kernel_cond_wait(&engine.translated, &engine.lock); }
 static void wake_engine(void *unused) { (void)unused, kernel_cond_broadcast(&engine.translated); }
@@ -710,7 +713,7 @@ static void unlist_locked(X86ThreadState *state) {
 
 void x86_shadow_thread_exit(X86ThreadState *state) {
     if (!state->listed && !state->space.serial) return;
-    kernel_mutex_lock(&engine.lock);
+    lock_engine(NULL);
     shadow_code_space_give_back(&engine.spaces, &state->space, X86_MIN_CODE_BYTES, X86_SPACE_MIN_CELLS);
     if (state->listed) unlist_locked(state);
     kernel_mutex_unlock(&engine.lock);
@@ -762,7 +765,7 @@ const X86ShadowHost *x86_shadow_host(void) { return &engine.host; }
 
 void x86_shadow_lock(void) {
     if (engine.host.lock_memory) engine.host.lock_memory();
-    kernel_mutex_lock(&engine.lock);
+    lock_engine(NULL);
 }
 
 void x86_shadow_unlock(void) {
@@ -1058,7 +1061,7 @@ static X86Block *translate_locked(X86ThreadState *state, uint64_t guest_rip, int
     kernel_mutex_unlock(&engine.lock);
     X86TranslateResult res = {0};
     int bad = x86_64_translate_block(&req, &res);
-    kernel_mutex_lock(&engine.lock);
+    lock_engine(NULL);
     int again = shadow_translation_end(&engine.translations, &self, shadow_code_space_good(&engine.spaces, space));
     // A page it watched for nothing, unless other threads translated code of it meanwhile, or
     // translate it now, which found it watched: then it stays watched for them.
@@ -2092,7 +2095,7 @@ static void compat_mapping_changed_locked(uint64_t start, uint64_t end) {
 
 size_t x86_shadow_compat_mapping_changes(uint64_t *epoch, X86CompatMappingChange *changes) {
     if (*epoch == __atomic_load_n(&compat_memory_epoch, __ATOMIC_ACQUIRE)) return 0;
-    kernel_mutex_lock(&engine.lock);
+    lock_engine(NULL);
     uint64_t current = __atomic_load_n(&compat_memory_epoch, __ATOMIC_RELAXED);
     uint64_t count = current - *epoch;
     // A thread that missed the retained history must discard all of its cached mappings.
@@ -2113,7 +2116,7 @@ size_t x86_shadow_compat_mapping_changes(uint64_t *epoch, X86CompatMappingChange
 static void invalidate_range(uint64_t start, size_t size) {
     if (engine.host.run_compat && size && start < COMPAT_ADDRESS_LIMIT) {
         uint64_t end = size < COMPAT_ADDRESS_LIMIT - start ? start + size : COMPAT_ADDRESS_LIMIT;
-        kernel_mutex_lock(&engine.lock);
+        lock_engine(NULL);
         compat_mapping_changed_locked(start, end);
         kernel_mutex_unlock(&engine.lock);
     }
@@ -2122,7 +2125,7 @@ static void invalidate_range(uint64_t start, size_t size) {
     int watched = !shadow_watch_idle(&engine.watch);
     unsigned code = holds_code(start, size);
     if (!watched && !code) return;
-    kernel_mutex_lock(&engine.lock);
+    lock_engine(NULL);
     if (code) invalidate_range_locked(start, size, (code & HOLDS_FIXED_CODE) != 0);
     if (watched) shadow_watch_changed(&engine.watch, start, size, 1);
     kernel_mutex_unlock(&engine.lock);
@@ -2160,13 +2163,13 @@ static void reset_all_locked(void) {
 }
 
 void x86_shadow_reset_all(void) {
-    kernel_mutex_lock(&engine.lock);
+    lock_engine(NULL);
     reset_all_locked();
     kernel_mutex_unlock(&engine.lock);
 }
 
 void x86_shadow_reset_with_polling(int enabled) {
-    kernel_mutex_lock(&engine.lock);
+    lock_engine(NULL);
     // The first clone changes how code is generated while retaining the current guest address space.
     shadow_watch_changed(&engine.watch, 0, UINT64_MAX, 1); // every watched page writable again
     reset_all_locked();
@@ -2197,7 +2200,7 @@ static int decode_store(const GuestContext *regs, const unsigned char (*xmm)[16]
 }
 
 int x86_shadow_write_fault(uint64_t address, GuestContext *regs, const unsigned char (*xmm)[16]) {
-    kernel_mutex_lock(&engine.lock);
+    lock_engine(NULL);
     ArchStore store;
     int decoded = regs && engine.host.write_guest && !decode_store(regs, xmm, &store);
     ShadowWatchResult result = shadow_watch_fault(&engine.watch, address, decoded ? &store : NULL);
@@ -2207,7 +2210,7 @@ int x86_shadow_write_fault(uint64_t address, GuestContext *regs, const unsigned 
 }
 
 X86ShadowStats x86_shadow_stats(void) {
-    kernel_mutex_lock(&engine.lock);
+    lock_engine(NULL);
     X86ShadowStats stats = engine.stats;
     const ShadowWatchStats *watch = &engine.watch.stats;
     stats.write_watch_faults = watch->faults;
