@@ -309,14 +309,6 @@ static int emit_store_guest_ret(X86Emit *e, uint64_t ret_rip, int32_t disp) {
 
 X86TableHash x86_table_hash = X86_TABLE_HASH_SWAP;
 
-// The instruction translated code runs (emit_table_probe), as it is: called only where the host
-// has it (x86_64_table_hash_select), whatever the compiler was told to target.
-uint32_t x86_64_table_crc32c(uint32_t low) {
-    uint32_t crc = X86_TABLE_CRC32C_SEED;
-    __asm__("crc32l %1, %0" : "+r"(crc) : "rm"(low));
-    return crc;
-}
-
 void x86_64_table_hash_select(int allow_crc32c) {
     unsigned eax, ebx, ecx = 0, edx;
     int crc32c = allow_crc32c && __get_cpuid(1, &eax, &ebx, &ecx, &edx) && (ecx & bit_SSE4_2);

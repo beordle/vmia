@@ -28,7 +28,14 @@ extern X86TableHash x86_table_hash;
 // Chooses the hash: CRC32C where the host has it and `allow_crc32c`. Before anything is
 // translated or published in the table: it changes the index of every RIP.
 void x86_64_table_hash_select(int allow_crc32c);
-uint32_t x86_64_table_crc32c(uint32_t low);
+// The instruction translated code runs (shadow_emit.c, emit_table_probe), as it is: run only where
+// the host has it (x86_64_table_hash_select), whatever the compiler targets. A general register
+// instruction, which the no-vector zone may use (core/no_vector.h).
+static inline uint32_t x86_64_table_crc32c(uint32_t low) {
+    uint32_t crc = X86_TABLE_CRC32C_SEED;
+    __asm__("crc32l %1, %0" : "+r"(crc) : "rm"(low));
+    return crc;
+}
 static inline size_t x86_table_index(uint64_t rip) {
     uint32_t low = (uint32_t)rip;
     if (x86_table_hash == X86_TABLE_HASH_CRC32C) return (size_t)(x86_64_table_crc32c(low) & 0xffffu);
