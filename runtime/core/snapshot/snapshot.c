@@ -552,7 +552,7 @@ static void put_header(KernelSnapshotSave *save, SnapshotWriter *out) {
 
 // The tmpfs mount `index` of `files` is, itself or as its overlay's upper layer; NULL for another.
 static KernelTmpFs *tmpfs_of(const KernelFiles *files, unsigned index) {
-    const KernelMount *mount = &files->mounts[index];
+    const KernelMount *mount = &files->fs->mounts[index];
     if (mount->ops == &kernel_tmpfs_ops) return mount->fs;
     if (mount->ops == &kernel_overlayfs_ops) {
         const KernelOverlayFs *overlay = mount->fs;
@@ -563,7 +563,7 @@ static KernelTmpFs *tmpfs_of(const KernelFiles *files, unsigned index) {
 
 // (core/snapshot/snapshot.h)
 struct KernelTmpFs *kernel_snapshot_tmpfs_named(const KernelFiles *files, const char *name) {
-    for (unsigned index = 0; index < files->mount_count; ++index) {
+    for (unsigned index = 0; index < files->fs->mount_count; ++index) {
         KernelTmpFs *fs = tmpfs_of(files, index);
         if (fs && !strcmp(kernel_tmpfs_name(fs), name)) return fs;
     }
@@ -571,7 +571,7 @@ struct KernelTmpFs *kernel_snapshot_tmpfs_named(const KernelFiles *files, const 
 }
 
 void kernel_snapshot_finish_session_tmpfs(const KernelFiles *files) {
-    for (unsigned index = 0; index < files->mount_count; ++index) {
+    for (unsigned index = 0; index < files->fs->mount_count; ++index) {
         KernelTmpFs *fs = tmpfs_of(files, index);
         if (fs && fs->restored_count) kernel_tmpfs_snapshot_finish(fs);
     }
@@ -585,7 +585,7 @@ static KernelTmpFs *tmpfs_of_object(const KernelFiles *files, const GuestMemory 
     if (!kernel_object_valid(object) || !memory->objects || kernel_object_key(memory->objects, object, &key) ||
         key.kind != KERNEL_OBJECT_TMPFS_NODE)
         return NULL;
-    for (unsigned index = 0; index < files->mount_count; ++index) {
+    for (unsigned index = 0; index < files->fs->mount_count; ++index) {
         KernelTmpFs *fs = tmpfs_of(files, index);
         if (fs && !kernel_tmpfs_identity_ino(fs, key.key[0], ino)) return fs;
     }
@@ -594,7 +594,7 @@ static KernelTmpFs *tmpfs_of_object(const KernelFiles *files, const GuestMemory 
 
 static int put_tmpfs(KernelSnapshotSave *save, SnapshotWriter *out) {
     const KernelFiles *files = save->files;
-    for (unsigned index = 0; index < files->mount_count; ++index) {
+    for (unsigned index = 0; index < files->fs->mount_count; ++index) {
         KernelTmpFs *fs = tmpfs_of(files, index);
         int seen = 0; // one tmpfs mounted twice is saved once
         for (unsigned before = 0; fs && before < index; ++before) seen |= tmpfs_of(files, before) == fs;
@@ -789,15 +789,15 @@ static void put_process(KernelSnapshotSave *save, SnapshotWriter *out) {
     snapshot_put_u32(out, (uint32_t)process->pid);
     snapshot_put_u64(out, process->vdso_sigreturn);
     for (int signal = 0; signal < 64; ++signal) {
-        const LinuxSigAction *action = &process->actions[signal];
+        const LinuxSigAction *action = kernel_signal_action(process, signal + 1);
         snapshot_put_u64(out, action->handler);
         snapshot_put_u64(out, action->flags);
         snapshot_put_u64(out, action->restorer);
         snapshot_put_u64(out, action->mask);
     }
     put_signal_queue(out, &process->shared_pending);
-    snapshot_put_u32(out, files->umask);
-    snapshot_put_string(out, files->cwd.path);
+    snapshot_put_u32(out, files->fs->umask);
+    snapshot_put_string(out, files->fs->cwd.path);
     snapshot_put_u64(out, save->brk_start);
     snapshot_put_u64(out, save->brk);
     char comm[16];
@@ -879,8 +879,8 @@ static int put_mounts(KernelSnapshotSave *save, SnapshotWriter *out) {
                     type ? type->name : "runtime", record.prefix);
     }
     const KernelFiles *files = save->files;
-    for (unsigned i = 0; i < files->mount_count; ++i) {
-        const KernelMount *mount = &files->mounts[i];
+    for (unsigned i = 0; i < files->fs->mount_count; ++i) {
+        const KernelMount *mount = &files->fs->mounts[i];
         KernelFsSnapshot what = {0};
         if (!mount->ops->snapshot)
             return FAIL(save, -LINUX_ENOTSUP, "the file system mounted at %s cannot be saved: its kind has no snapshot",
@@ -1037,8 +1037,8 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     for (KernelTask *task = process->tasks; task; task = task->next_task)
         if (kernel_seccomp_mode(task))
             return FAIL(save, -LINUX_ENOTSUP, "the snapshot format cannot save seccomp filters");
-    const KernelFiles *files = save->files ? kernel_files_context_const(save->files) : NULL;
-    if (files && (files->root.mount || files->root_unavailable))
+    const KernelFsContext *context = save->files ? save->files->fs : NULL;
+    if (context && (context->root.mount || context->root_unavailable))
         return FAIL(save, -LINUX_ENOTSUP, "the snapshot format cannot save a changed filesystem root");
     if (!save->cpu || (save->cpu->baseline == GUEST_CPU_HOST && !save->same_cpu_only))
         return FAIL(save, -LINUX_ENOTSUP,
@@ -1519,7 +1519,7 @@ static int restore_process(KernelSnapshotRestore *restore, RestoreState *state, 
         action->mask = snapshot_get_u64(in);
     }
     int error = get_signal_queue(in, &process->shared_pending);
-    files->umask = snapshot_get_u32(in) & 0777;
+    files->fs->umask = snapshot_get_u32(in) & 0777;
     char path[KERNEL_PATH_MAX];
     snapshot_get_string(in, path, sizeof(path));
     restore->brk_start = snapshot_get_u64(in);
@@ -1656,8 +1656,8 @@ static int restore_mount(KernelSnapshotRestore *restore, RestoreState *state, ui
     recorded.rebind = snapshot_get_u8(in) != 0;
     if (in->error) return FAIL(restore, in->error, "the snapshot's mount table is damaged");
     const KernelFiles *files = restore->files;
-    for (unsigned i = 0; i < files->mount_count; ++i) {
-        const KernelMount *mount = &files->mounts[i];
+    for (unsigned i = 0; i < files->fs->mount_count; ++i) {
+        const KernelMount *mount = &files->fs->mounts[i];
         if (strcmp(mount->prefix, prefix)) continue;
         if (remapped(restore->remap, prefix)) return 0;
         KernelFsSnapshot here = {0};
@@ -1725,8 +1725,8 @@ static const KernelSnapshotFileKind path_kind = {KERNEL_SNAPSHOT_FILE_PATH, 0, N
 static int file_remapped(const KernelSnapshotRestore *restore, const char *path) {
     const KernelMount *best = NULL;
     size_t longest = 0;
-    for (unsigned i = 0; i < restore->files->mount_count; ++i) {
-        const KernelMount *mount = &restore->files->mounts[i];
+    for (unsigned i = 0; i < restore->files->fs->mount_count; ++i) {
+        const KernelMount *mount = &restore->files->fs->mounts[i];
         size_t length = strlen(mount->prefix);
         if (length > longest && !strncmp(mount->prefix, path, length) &&
             (length == 1 || path[length] == '/' || !path[length])) {
@@ -1988,6 +1988,7 @@ int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, si
         for (size_t i = 0; i < state.tmpfs_count; ++i) kernel_tmpfs_snapshot_finish(state.tmpfs[i]);
     free(state.tmpfs);
     if (!error) error = finish_memory(restore, &state);
+    if (!error) kernel_process_sigchld_changed(restore->process);
     free(state.files);
     free(state.regions);
     free(state.gaps);

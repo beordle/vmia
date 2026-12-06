@@ -362,10 +362,10 @@ static void put_process(SnapshotWriter *out, const KernelTask *task, const Kerne
     snapshot_put_u32(out, (uint32_t)process->pid);
     snapshot_put_u32(out, (uint32_t)task->secure_exec);
     snapshot_put_u64(out, task->signal_mask);
-    snapshot_put_u32(out, files->umask);
-    snapshot_put_string(out, files->cwd.path);
+    snapshot_put_u32(out, files->fs->umask);
+    snapshot_put_string(out, files->fs->cwd.path);
     for (int signal = 0; signal < 64; ++signal) {
-        const LinuxSigAction *action = &process->actions[signal];
+        const LinuxSigAction *action = kernel_signal_action(process, signal + 1);
         snapshot_put_u64(out, action->handler);
         snapshot_put_u64(out, action->flags);
         snapshot_put_u64(out, action->restorer);
@@ -380,8 +380,9 @@ int64_t kernel_exec_record_start(KernelTask *task, const KernelProgram *program,
     KernelVforkChild *child = kernel_vfork_child(process);
     const HostProc *proc = process->host ? process->host->proc : NULL;
     if (!child || !proc || !proc->start_exec || kernel_seccomp_mode(task)) return -LINUX_ENOTSUP;
-    const KernelFiles *files = kernel_files_context_const(&child->kernel_files);
-    if (child->kernel_files.fs_owner || files->root.mount || files->root_unavailable) return -LINUX_ENOTSUP;
+    const KernelFsContext *context = child->kernel_files.fs;
+    if (context->refs > 1 || context->root.mount || context->root_unavailable) return -LINUX_ENOTSUP;
+    GuestFdTable *shared = kernel_vfork_unshare_files(child);
     KernelHandoff record;
     kernel_handoff_init(&record, host);
     // What can fail without the host comes first: until the point of no return, the host may still
@@ -390,6 +391,7 @@ int64_t kernel_exec_record_start(KernelTask *task, const KernelProgram *program,
     if (!error) error = put_program(&record, &child->kernel_files, &program->exec);
     if (error) {
         kernel_handoff_release(&record);
+        kernel_vfork_rejoin_files(child, shared);
         return error;
     }
     kernel_process_exec(task, &program->exec);
@@ -472,7 +474,7 @@ static int get_process(SnapshotReader *in, KernelTask *task, KernelFiles *files)
     if ((int32_t)snapshot_get_u32(in) != process->pid) return -LINUX_EINVAL;
     task->secure_exec = (int)snapshot_get_u32(in);
     task->signal_mask = snapshot_get_u64(in) & ~KERNEL_SIGNAL_UNBLOCKABLE;
-    files->umask = snapshot_get_u32(in);
+    files->fs->umask = snapshot_get_u32(in);
     snapshot_get_string(in, cwd, sizeof(cwd));
     for (int signal = 0; signal < 64; ++signal) {
         LinuxSigAction *action = &process->actions[signal];

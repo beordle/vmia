@@ -234,17 +234,24 @@ struct GuestFdTable {
     uint64_t used_bitmap[GUEST_FD_BITMAP_WORDS];
     uint32_t lock;
     int soft_limit; // RLIMIT_NOFILE soft cap (0 or > GUEST_FD_LIMIT means GUEST_FD_LIMIT)
-    int32_t posix_lock_pid; // the guest process that may hold POSIX locks through this table
+    int32_t posix_lock_pid; // the table owner, when POSIX locks may exist through this table
+    int32_t shared_owner_pid; // the process retaining the table for synchronous CLONE_FILES children
     struct KernelEpollRegistry *epolls;
     // Set by the event subsystem before installing the first descriptor.
     void (*on_file_destroy)(const GuestFileDescription *file);
 };
+
+static inline int32_t guest_fd_lock_owner(const GuestFdTable *table, int32_t caller) {
+    return table->shared_owner_pid ? table->shared_owner_pid : caller;
+}
 
 // See "Locking" above; references to an open file are atomic.
 void guest_fd_table_init(GuestFdTable *table);
 // In a fork child whose memory the host's fork copied: the position locks its open files' copies
 // may have been held with (guest_file_position_lock).
 void guest_fd_table_forked(GuestFdTable *table);
+// In a native fork's private copy, the new process starts without its parent's POSIX locks.
+void guest_fd_table_after_fork(GuestFdTable *table);
 void guest_fd_set_limit(GuestFdTable *table, int limit);
 GuestFileDescription *guest_fd_file(const GuestFdTable *table, int fd);
 const GuestFdResource *guest_fd_get(const GuestFdTable *table, int fd);

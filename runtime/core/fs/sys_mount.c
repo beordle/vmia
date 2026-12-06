@@ -34,14 +34,13 @@ static struct Instance *instance_of_caller(void) {
 // The normalized absolute path of mount(2)'s or umount2(2)'s target, which must fit
 // KernelMount.prefix.
 static int target_of(KernelFiles *files, const GuestMemory *memory, uint64_t address, char *out, size_t cap) {
-    files = kernel_files_context(files);
     // The mount table currently publishes paths in the instance's root coordinates.
     // Refuse a mutation until it can carry the rooted lookup's dentry into that table.
-    if (files->root.mount || files->root_unavailable) return -LINUX_ENOTSUP;
+    if (files->fs->root.mount || files->fs->root_unavailable) return -LINUX_ENOTSUP;
     char name[KERNEL_PATH_MAX];
     char normalized[KERNEL_PATH_MAX];
     int error = guest_copy_string(memory, address, name, sizeof(name));
-    if (!error) error = kernel_path_normalize(files->cwd.path, name, normalized, sizeof(normalized), NULL);
+    if (!error) error = kernel_path_normalize(files->fs->cwd.path, name, normalized, sizeof(normalized), NULL);
     if (error) return error;
     if (strlen(normalized) >= cap) return -LINUX_ENAMETOOLONG;
     strcpy(out, normalized);
@@ -121,8 +120,8 @@ int64_t kernel_sys_umount(KernelFiles *files, const GuestMemory *memory, const u
     KernelMountRecord record;
     if (kernel_mount_space_find(instance, prefix, &record)) {
         // One of the worker's own mounts, or no mount at all.
-        for (unsigned i = 0; i < files->mount_count; ++i)
-            if (!files->mounts[i].runtime_id && !strcmp(files->mounts[i].prefix, prefix)) return -LINUX_EBUSY;
+        for (unsigned i = 0; i < files->fs->mount_count; ++i)
+            if (!files->fs->mounts[i].runtime_id && !strcmp(files->fs->mounts[i].prefix, prefix)) return -LINUX_EBUSY;
         return -LINUX_EINVAL;
     }
     const KernelCredentials *cred = kernel_cred_current();

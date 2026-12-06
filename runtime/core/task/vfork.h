@@ -75,15 +75,20 @@ const GuestSockets *kernel_vfork_sockets(const KernelProcess *process, const Gue
 KernelProcess *kernel_vfork_parent(const KernelProcess *process);
 
 // The calling thread's clone(CLONE_VM | CLONE_VFORK): the task moves to `child`, zeroed storage,
-// which becomes the child's process with a copy of the parent's dispositions and nothing pending,
-// and copies of the descriptor table and file state of `host` (GuestHost.files, .kernel_files:
-// those the parent's calls use), with `host` and `sockets` over them. The registers, signal mask
+// which becomes the child's process with its own pending queue and dispositions copied or shared
+// according to `flags`,
+// and its file state, with `host` and `sockets` over it. CLONE_FILES borrows the parent's FD
+// table for the lifetime of the synchronous child. The registers, signal mask
 // and credentials of the thread are saved for the parent, with `saved`, the host's own state,
 // which kernel_vfork_join hands back. The thread goes on as the child: its stack and TLS are the
 // caller's to set. 0 or -ENOMEM, with nothing left to release.
 int kernel_vfork_start(KernelTask *task, KernelVforkChild *child, const GuestHost *host, const GuestSockets *sockets,
-                       void *saved);
-void kernel_vfork_share_fs(KernelVforkChild *child, const GuestHost *parent);
+                       uint64_t flags, void *saved);
+// Give a child its own FD slots before exec closes FD_CLOEXEC descriptors, or while installing
+// its file state after a native fork. Returns the previously shared table, if any, for rollback
+// when exec handoff preparation fails. The descriptions keep their existing identity.
+GuestFdTable *kernel_vfork_unshare_files(KernelVforkChild *child);
+void kernel_vfork_rejoin_files(KernelVforkChild *child, GuestFdTable *shared);
 
 // The signal whose default action ended the child `process` (core/task/sys_signal.c delivers it), 0
 // while it runs.
@@ -107,6 +112,8 @@ void *kernel_vfork_join(KernelTask *task, int64_t *result);
 // Lets go of what the child `child` holds, its descriptors last (they may be signalfds on its
 // process). Returns 1 when its storage is the host's again, 0 when a signalfd still names it.
 int kernel_vfork_release(KernelVforkChild *child);
+// Discard another thread's copied child in a native fork.
+int kernel_vfork_abandon(KernelVforkChild *child);
 
 // In the host process that a vfork child became (the only thread left is the calling task): `own`,
 // the host process's KernelProcess, which its first program started with, takes over the child's
@@ -120,5 +127,7 @@ void kernel_vfork_become(KernelTask *task, KernelProcess *own, void (*release)(v
 // child of it (or of a child of it), which kernel_vfork_join gives back; NULL when the task is
 // none of `process`'s.
 KernelSignalQueue *kernel_vfork_thread_pending(KernelTask *task, const KernelProcess *process);
+// The mask of this thread as part of the signal's target process.
+uint64_t kernel_vfork_thread_mask(const KernelTask *task, const KernelProcess *process);
 
 #endif
