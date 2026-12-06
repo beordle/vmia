@@ -53,6 +53,10 @@ enum {
     KERNEL_IMAGES = 64,
 };
 #define KERNEL_IMAGE_IDLE_BYTES (UINT64_C(256) << 20)
+// How much older than the read a file's last change must be for its image to be published: more
+// than the coarsest file system clock's tick (FAT's mtime, 2 s; ext4's is about 4 ms, NTFS's
+// 100 ns), so that any later write changes ctime. Too long costs nothing but a cache miss: a file
+// changed this lately is copied for its process alone, as every image was before.
 #define KERNEL_IMAGE_SETTLED_NS (INT64_C(3) * 1000000000)
 
 // What an image is: its file's identity and its layout. Equal keys, equal bytes.
