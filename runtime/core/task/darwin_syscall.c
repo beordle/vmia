@@ -1974,6 +1974,7 @@ static int darwin_mach_vm(KernelTask *task, const GuestHost *host, int64_t numbe
 // Only publish system-image properties used by the loader. Boot arguments belong to the
 // guest instance, and an instance started here has none.
 static int darwin_sysctl(const DarwinHost *darwin, const GuestMemory *memory, const uint64_t args[6]) {
+    const int page_size_mib[] = {6, 7}; // Darwin CTL_HW, HW_PAGESIZE (also used directly by getpagesize).
     static const char *const supported[] = {
         "kern.bootargs", "kern.osrelease", "kern.osversion", "hw.pagesize",
     };
@@ -1993,7 +1994,13 @@ static int darwin_sysctl(const DarwinHost *darwin, const GuestMemory *memory, co
         if (lookup && strcmp(name, supported[i])) continue;
         int candidate[DARWIN_CTL_MAXNAME];
         size_t size = DARWIN_CTL_MAXNAME;
-        if (!darwin->sysctl_mib || darwin->sysctl_mib(supported[i], candidate, &size)) continue;
+        if (i == 3 && (lookup || (count == sizeof(page_size_mib) / sizeof(*page_size_mib) &&
+                                  !memcmp(mib, page_size_mib, sizeof(page_size_mib))))) {
+            size = sizeof(page_size_mib) / sizeof(*page_size_mib);
+            memcpy(candidate, page_size_mib, sizeof(page_size_mib));
+        } else if (!darwin->sysctl_mib || darwin->sysctl_mib(supported[i], candidate, &size)) {
+            continue;
+        }
         if (lookup) {
             length = size * sizeof(*candidate);
             memcpy(output, candidate, length);
