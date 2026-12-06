@@ -74,6 +74,10 @@ class Runner:
         """Environment that makes the engine print its statistics, or None."""
         return None
 
+    def profile_env(self):
+        """Environment for a run sampled by perf, or None."""
+        return None
+
     def launch(self, argv, root, cwd, env=None):
         raise NotImplementedError
 
@@ -113,9 +117,11 @@ class Vmia(Runner):
     """The Linux x86-64 worker (runtime/tools/build_linux.sh)."""
     family = 'vmia'
 
-    def __init__(self, worker, roots, cpu):
-        super().__init__('vmia-shadow' + ('' if cpu == 'host' else f'-{cpu}'),
-                         {'comparator': 'vmia', 'backend': 'linux', 'engine': 'shadow', 'cpu': cpu})
+    def __init__(self, worker, roots, cpu, name=None):
+        # `name`: another build of the worker, compared with the run's own (bench.py --worker).
+        super().__init__(f'vmia-{name}' if name else 'vmia-shadow' + ('' if cpu == 'host' else f'-{cpu}'),
+                         {'comparator': 'vmia', 'backend': 'linux', 'engine': 'shadow', 'cpu': cpu,
+                          **({'build': name} if name else {})})
         self.worker = worker
         self.root_dirs = roots
 
@@ -124,6 +130,10 @@ class Vmia(Runner):
 
     def stats_env(self):
         return {'ELFRUN_SHADOW_STATS': '1'}
+
+    def profile_env(self):
+        # The engine names its translated code for perf (/tmp/perf-PID.map).
+        return {'ELFRUN_SHADOW_PERFMAP': '1'}
 
     def launch(self, argv, root, cwd, env=None):
         environment = {**ENVIRONMENT, **(env or {}), 'ELFRUN_CPU': self.config['cpu']}
@@ -151,9 +161,10 @@ class VmiaWine(Runner):
     family = 'vmia-wine'
     indicative = True
 
-    def __init__(self, worker, wine, prefix, roots, cpu):
-        super().__init__('vmia-wine-shadow' + ('' if cpu == 'host' else f'-{cpu}'),
-                         {'comparator': 'vmia', 'backend': 'windows-wine', 'engine': 'shadow', 'cpu': cpu})
+    def __init__(self, worker, wine, prefix, roots, cpu, name=None):
+        super().__init__(f'vmia-wine-{name}' if name else 'vmia-wine-shadow' + ('' if cpu == 'host' else f'-{cpu}'),
+                         {'comparator': 'vmia', 'backend': 'windows-wine', 'engine': 'shadow', 'cpu': cpu,
+                          **({'build': name} if name else {})})
         self.worker = worker
         self.wine = wine
         self.prefix = prefix
