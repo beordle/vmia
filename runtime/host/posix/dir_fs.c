@@ -614,6 +614,14 @@ static int fs_node_of(void *opaque, const GuestFdResource *file, KernelFsNode *o
     return 0;
 }
 
+static int fs_owns(void *opaque, const GuestFdResource *file) { return host_file_owner(file) == opaque; }
+
+static int fs_adopt(void *opaque, int64_t handle, uint64_t kflags, GuestFdResource *out) {
+    (void)kflags; // the descriptor's own status flags say how it reads and writes
+    DirFs *fs = opaque;
+    return host_file_open((int)handle, fs, fs->block, out);
+}
+
 static void fs_node_release(void *opaque, KernelFsNode node) {
     if ((int)node.handle != ((DirFs *)opaque)->root) close((int)node.handle);
 }
@@ -663,6 +671,8 @@ const KernelFsOps dir_fs_ops = {
     .describe_file = fs_describe_file,
     .node_of = fs_node_of,
     .node_release = fs_node_release,
+    .owns = fs_owns,
+    .adopt = fs_adopt,
     .snapshot = fs_snapshot,
 };
 
