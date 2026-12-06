@@ -108,7 +108,7 @@ typedef struct {
 } Loaded;
 
 // Loads guest file `path` as a loader does, through `with` (NULL: no instance), and checks that the
-// memory holds its segments, with zeros between and after them.
+// memory holds its segments, each from the start of its first file page, with zeros elsewhere.
 static Loaded load(const char *path, Instance *with, int change_after_read) {
     KernelFileBytes bytes;
     GuestFileDescription *file = NULL;
@@ -134,9 +134,13 @@ static Loaded load(const char *path, Instance *with, int change_after_read) {
     const unsigned char *memory = (const unsigned char *)(uintptr_t)base;
     uint64_t at = 0;
     for (size_t i = 0; i < plan.region_count; ++i) {
-        uint64_t start = plan.regions[i].start.value - low, filled = plan.file_segments[i].size;
+        // From the start of the file page the segment begins on, as Linux maps it.
+        uint64_t address = plan.regions[i].start.value, offset = plan.file_segments[i].offset;
+        uint64_t filled = plan.file_segments[i].size, lead = address & (guest.page_size - 1);
+        if (filled && (offset & (guest.page_size - 1)) == lead) address -= lead, offset -= lead, filled += lead;
+        uint64_t start = address - low;
         for (; at < start; ++at) CHECK_EQ(memory[at], 0);
-        CHECK_EQ(memcmp(memory + start, bytes.data + plan.file_segments[i].offset, (size_t)filled), 0);
+        CHECK_EQ(memcmp(memory + start, bytes.data + offset, (size_t)filled), 0);
         at = start + filled;
     }
     for (; at < high - low; ++at) CHECK_EQ(memory[at], 0);

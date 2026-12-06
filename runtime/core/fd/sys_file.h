@@ -74,6 +74,6 @@ int kernel_files_load(KernelFiles *files, const char *path, KernelFileBytes *byt
 int kernel_file_load(GuestFileDescription *file, KernelFileBytes *bytes);
 void kernel_file_bytes_release(KernelFileBytes *bytes);
 // The stat of an open file, as fstat reports it.
-int kernel_file_stat(GuestFileDescription *file, KernelStat *out);
+int kernel_file_stat(const GuestFileDescription *file, KernelStat *out);
 
 #endif

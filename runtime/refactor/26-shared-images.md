@@ -1,6 +1,6 @@
 # 实例共享的程序映像
 
-代码：`core/mm/image.{h,c}`（表、键、构建、映射、退路）、`core/fd/sys_file.c` 的 `kernel_file_load`（读文件前记下 stat 和时间）、`core/task/program.{h,c}`（程序和解释器的文件）、`core/instance/object.h` 的 `KERNEL_OBJECT_IMAGE`、`host/linux/program.c` 的 `load_elf`。测试：`tests/core/test_image.c`。
+代码：`core/mm/image.{h,c}`（表、键、构建、映射、退路，以及统一的装载器 `kernel_image_load`）、`core/fd/sys_file.c` 的 `kernel_file_load`（读文件前记下 stat 和时间）、`core/task/program.{h,c}`（程序和解释器的文件）、`core/instance/object.h` 的 `KERNEL_OBJECT_IMAGE`；宿主：`host/linux/program.c`、`host/win32/image.c` 和 `host/win32/memory.c`（写时复制视图）、`host/darwin/fixed_native.c`。测试：`tests/core/test_image.c`，Windows 在 wine 下的 `runtime/tools/wine_smoke.sh`。
 
 ## 1. 问题
 
@@ -14,7 +14,11 @@ Linux 内核没有这个问题：映像是文件的私有映射，没写过的�
 
 **一个映像一个对象，整体映射。** 对象从映像的第一页开始，整体映射一次，再由装载器按段设权限、拆掉段之间的空隙。所以只要装载基址按宿主的映射粒度对齐（布局规则保证，`core/mm/mm.h`），Windows 的 64 KiB 粒度不成问题；对象和装载偏移无关，同一个对象可以装在任何基址。
 
-**策略全在 core，宿主只给一个原语。** 宿主只需要 `MmHost.map` 能私有映射一个宿主内存对象的句柄（Linux、macOS 的 `mmap(MAP_PRIVATE, fd)` 本来就能）。做不到的宿主返回错误，core 退回原来的拷贝：结果在每个宿主上都一样，只是拿不到收益。装载器只是把"逐段 `memcpy`"换成一次 `kernel_image_fill`。
+**策略全在 core，宿主只给一个原语。** 宿主只需要 `MmHost.map` 能私有映射一个宿主内存对象的句柄（Linux、macOS 的 `mmap(MAP_PRIVATE, fd)` 本来就能，Windows 是写时复制视图，见第 6 节）。做不到的宿主返回错误，core 退回原来的拷贝：结果在每个宿主上都一样，只是拿不到收益。
+
+**装载器只有一份。** `kernel_image_load` 按 Linux 的 ELF 装载器做完整件事：为整个映像占一段地址（固定地址的映像在它自己的地址，否则按布局规则），填充（共享映像或拷贝），拆掉段之间的空隙，按段设权限，全部经过 `MmSpace`。Linux 和 Windows 的装载器都只是调它；不走 `MmSpace` 的装载器（macOS ARM64 的默认模式）用下一层的 `kernel_image_acquire`（拿映像句柄和对象持有）自己映射，用 `kernel_image_copy` 退回拷贝。
+
+**布局和 Linux 内核一致。** 每个段从它首字节所在的文件页的页首开始填，所以页首到段起点之间也是文件内容（第一个段前面就是 ELF 头和程序头）。以前 Linux 和 Windows 的装载器在这里填零，macOS ARM64 的装载器已经是这样。
 
 ## 3. 什么时候映像就是文件的内容
 
@@ -42,12 +46,21 @@ Linux 内核没有这个问题：映像是文件的私有映射，没写过的�
 
 ## 6. 各平台
 
-| 平台 | 状态 |
-| --- | --- |
-| Linux x86-64 | 已接入：`load_elf` 用 `kernel_image_fill`，memfd 私有映射 |
-| Windows x64 | core 已就绪；待做两件宿主的事：装载器（`host/win32/image.c` 的 `map_elf`，今天绕开 `MmSpace` 直接 `VirtualAlloc`）改用 `kernel_image_fill`；`host/win32/memory.c` 的 `host_map` 支持私有映射 section 句柄（`FILE_MAP_COPY` 视图，部分 `munmap` 时保留已写的页）。在此之前照旧拷贝 |
-| macOS x86-64 | worker 没有实例，照旧拷贝 |
-| macOS、Windows 的 aarch64 | 各自的装载器（`host/darwin/fixed_native.c` 等），照旧拷贝 |
+| 平台 | 状态 | 验证 |
+| --- | --- | --- |
+| Linux x86-64 | `load_elf` 调 `kernel_image_load`；memfd 私有映射 | 本机全部测试 |
+| Windows x64 | `map_elf` 调 `kernel_image_load`（固定地址的 ET_EXEC 仍走 `place_fixed` 的拷贝）；ld.so 整体映射的共享库（`map_library`）同样共享；写时复制视图 | wine：冒烟测试与改动前一致，另有专门的 fork、切分、exec 检查 |
+| Windows ARM64 | 同一个装载器；这个 worker 没有实例，照旧拷贝 | 只编译 |
+| macOS ARM64 | `fixed_native.c` 的位置无关映像用 `kernel_image_acquire`，`mmap(MAP_PRIVATE \| MAP_FIXED)` 映射；固定地址的照旧拷贝 | zig 交叉编译加桩头文件做类型检查，未运行 |
+| macOS x86-64 | 不考虑 | — |
+
+**Windows 的写时复制视图**（`host/win32/memory.c`，`WindowsAllocation.copy`）：
+
+- 映射：内存对象的 section 句柄的视图，可写的页用 `PAGE_WRITECOPY`（`view_protection`），没有 placeholder 的宿主用 `FILE_MAP_COPY`。它和共享视图一样占满它碰到的 64 KiB 粒度。
+- fork：Windows 的 fork 按 section 重新映射共享视图，那样会丢掉已写的页。所以写时复制视图不进继承清单（`windows_allocations_list`），它的区域是私有区域，子进程按内容拿到父进程的页（`host/win32/fork.c`），结果正确，只是子进程那份不共享。
+- 部分 `munmap`：切开视图要重新映射剩下的几段。重新映射前先存下可能写过的页（保护不是 `PAGE_WRITECOPY` 的，`may_be_written`），映射后写回。只读的页分不清是否写过（比如 RELRO），一律写回：正确，那几段不再共享。
+- 堆：映像最后一个粒度归视图所有，堆从下一个粒度开始（Linux 的堆起点本来就不紧贴映像）。
+- 第一个程序：worker 先加入实例再装载（`start_guest`），所以第一个程序也共享。
 
 ## 7. 测量
 

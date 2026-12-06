@@ -1775,7 +1775,7 @@ static int64_t transfer_at_position(KernelFiles *files, GuestFdResource resource
     return (int64_t)moved;
 }
 
-int kernel_file_stat(GuestFileDescription *file, KernelStat *out) {
+int kernel_file_stat(const GuestFileDescription *file, KernelStat *out) {
     const GuestFdResource *resource = guest_file_resource(file);
     return resource ? stat_resource(resource, out) : -LINUX_EBADF;
 }
