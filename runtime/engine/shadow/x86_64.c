@@ -1408,18 +1408,22 @@ static void skip_compare(uintptr_t learn_jump, uintptr_t link_jump) {
 static void learn_site(uintptr_t learn_jump, uintptr_t link_jump, const X86Block *b) {
     if (__atomic_load_n(&engine.diverting, __ATOMIC_SEQ_CST)) return; // x86_shadow_divert_threads
     const unsigned char *a = (const unsigned char *)learn_jump;
-    int32_t a_rel, lookup_rel = (int32_t)(link_jump - learn_jump), learned;
+    int32_t a_rel, lookup_rel = (int32_t)(link_jump - learn_jump);
     memcpy(&a_rel, a + 1, 4);
     if (a[0] != 0xe9u || a_rel == lookup_rel) return; // skipped already, for another thread
-    memcpy(&learned, (const void *)(learn_jump - X86_INLINE_COMPARE_BACK), 4);
-    if (learned == X86_INLINE_UNLEARNED) {
+    X86InlineCompare c = x86_64_inline_compare(learn_jump);
+    int64_t learned = c.wide ? __atomic_load_n((const int64_t *)c.d, __ATOMIC_RELAXED)
+                             : (int64_t)__atomic_load_n((const int32_t *)c.d, __ATOMIC_RELAXED);
+    if (learned == (c.wide ? X86_INLINE_UNLEARNED : X86_INLINE_UNLEARNED_NARROW)) {
         int32_t orig_rel, new_rel;
         int64_t compare = -(int64_t)(b ? b->guest_rip : 0);
         ++engine.stats.inline_sites;
-        if (b && !b->transient && b->immutable && compare >= INT32_MIN && compare <= INT32_MAX &&
+        if (b && !b->transient && b->immutable && (c.wide || (compare >= INT32_MIN && compare <= INT32_MAX)) &&
             rel32_to(link_jump + 1, b->shadow_pc, &orig_rel, &new_rel) &&
             !add_patch(link_jump + 1, orig_rel, b->guest_rip, b->guest_bytes)) {
-            set_code32(learn_jump - X86_INLINE_COMPARE_BACK, (int32_t)compare);
+            // D at a boundary of its size: one store, which the compare reads whole.
+            if (c.wide) __atomic_store_n((int64_t *)(void *)writable((unsigned char *)c.d, 8), compare, __ATOMIC_RELAXED);
+            else set_code32(c.d, (int32_t)compare);
             set_rel32(link_jump, new_rel);
             ++engine.stats.inline_links;
         } else {
@@ -1909,7 +1913,7 @@ static int divert_locked(X86ThreadState *state, uintptr_t pc) {
             memcpy(&made, res.code + res.inline_learn_offset + 1, 4);
             set_code32(base + res.inline_learn_offset + 1, made);
             set_code32(base + res.inline_link_offset + 1, to_stub);
-            size_t compare = res.inline_learn_offset - X86_INLINE_COMPARE_BACK - 4;
+            size_t compare = x86_64_inline_compare((uintptr_t)res.code + res.inline_learn_offset).word - (uintptr_t)res.code;
             memcpy(&made, res.code + compare, 4);
             if (memcmp(&made, (const void *)(base + compare), 4)) set_code32(base + compare, made);
         }
