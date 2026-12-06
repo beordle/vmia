@@ -67,6 +67,10 @@ KernelCloneArgs kernel_clone_fork(int vfork);
 // The KernelTask of a thread `parent` creates: in the parent's process, with what Linux passes on
 // to a new thread (the signal mask, the credentials).
 void kernel_task_clone(KernelTask *child, const KernelTask *parent);
+// Names `task` (KernelTask.comm) `name`, cut to 15 bytes: what /proc/PID/task/TID/comm shows other
+// processes (its process table record) and what the host calls its thread (HostThread.named). On
+// the thread itself.
+void kernel_task_set_comm(KernelTask *task, const char *name);
 
 // The process's thread list (KernelProcess.tasks), which a host that interrupts threads
 // (HostThread.interrupt) keeps under the locks of the SIGNAL class: a thread joins once it can be
