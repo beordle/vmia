@@ -15,7 +15,7 @@
 // it may use.
 //
 //   compat_fuzz [seed=N] [count=N] [first=N] [units=N] [trunc=N] [isa=sse|avx2|avx512]
-//               [only=CAT,...] [skip=CAT,...] [dump]
+//               [only=CAT,...] [skip=CAT,...] [add=CAT,...] [slots=N] [xhigh=zero] [dump] [data]
 //
 // trunc=N keeps the first N units of each case (the narrowing); dump prints each case's code in
 // hex, with the offset of each unit, for objdump -D -b binary -mi386.
@@ -832,35 +832,46 @@ static int u_x87(void) {
 
 // x87 and SSE state in memory: FNSTENV, FLDENV, FNSAVE, FRSTOR, FXSAVE, FXRSTOR. The images hold
 // the last x87 instruction's address (FIP), which is the guest's own on Linux.
+static uint32_t image_address(unsigned size, unsigned align) {
+    return (DATA_BASE + 0x1000u + below(0xe000u - size)) & ~(align - 1);
+}
 static int u_fpenv(void) {
-    Mem m;
+    uint32_t addr;
     switch (below(3)) {
     case 0:
-        make_mem(&m, 28, 4, 1, 1, 0);
-        b(0xd9), put_mem(&m, 6); // FNSTENV
-        if (chance(50)) b(0xd9), put_mem(&m, 4);
+        addr = image_address(28, 4);
+        b(0xd9), b(0x35), d32(addr); // FNSTENV
+        if (chance(50)) b(0xd9), b(0x25), d32(addr); // FLDENV
         return 1;
     case 1:
-        make_mem(&m, 108, 4, 1, 1, 0);
-        b(0xdd), put_mem(&m, 6); // FNSAVE
-        if (chance(50)) b(0xdd), put_mem(&m, 4);
+        addr = image_address(108, 4);
+        b(0xdd), b(0x35), d32(addr); // FNSAVE
+        if (chance(50)) b(0xdd), b(0x25), d32(addr); // FRSTOR
         return 1;
     default:
-        make_mem(&m, 512, 16, 1, 1, 0);
-        b(0x0f), b(0xae), put_mem(&m, 0); // FXSAVE
-        if (chance(50)) b(0x0f), b(0xae), put_mem(&m, 1);
+        addr = image_address(512, 16);
+        b(0x0f), b(0xae), b(0x05), d32(addr); // FXSAVE
+        if (chance(50)) b(0x0f), b(0xae), b(0x0d), d32(addr); // FXRSTOR
         return 1;
     }
 }
 
-static int u_xsave(void) { // XSAVE, XRSTOR of x87 and SSE (EDX:EAX = 3)
+// XSAVE, XSAVEOPT, XSAVEC and XRSTOR, of a random choice of the components the generator's ISA has
+// (x87, SSE, AVX, AVX-512's opmask, ZMM_Hi256 and Hi16_ZMM).
+static int u_xsave(void) {
     if (!is_free(EAX) || !is_free(EDX)) return 0;
+    uint32_t all = isa == 2 ? 0xe7u : isa == 1 ? 7u : 3u;
+    uint32_t addr = image_address(4096, 64);
     // XSAVE writes only the bits of XSTATE_BV it was asked for; XRSTOR wants the rest of the header 0.
-    uint32_t addr = (DATA_BASE + 0x1000u + below(0xc000u)) & ~63u;
     for (unsigned i = 0; i < 16; ++i) b(0xc7), b(0x05), d32(addr + 512 + i * 4), d32(0);
-    mov_imm(EAX, isa ? 7 : 3), mov_imm(EDX, 0);
-    b(0x0f), b(0xae), b(0x25), d32(addr);
-    if (chance(60)) b(0x0f), b(0xae), b(0x2d), d32(addr);
+    mov_imm(EAX, chance(30) ? all : rnd() & all), mov_imm(EDX, 0);
+    unsigned kind = below(3);
+    if (kind == 2) b(0x0f), b(0xc7), b(0x25), d32(addr); // XSAVEC
+    else b(0x0f), b(0xae), b(kind ? 0x35 : 0x25), d32(addr); // XSAVEOPT, XSAVE
+    if (chance(60)) {
+        if (chance(30)) mov_imm(EAX, rnd() & all);
+        b(0x0f), b(0xae), b(0x2d), d32(addr); // XRSTOR
+    }
     return 1;
 }
 
@@ -1727,6 +1738,7 @@ static struct {
     int sig, code;
     uint64_t addr, trapno, err, rip, flags, cs, gpr[8], high[8];
     uint8_t xhigh[8][16];
+    uint64_t fip; // the x87's last instruction pointer in the frame
 } fz_fault;
 
 static void on_signal(int sig, siginfo_t *info, void *context) {
@@ -1744,8 +1756,10 @@ static void on_signal(int sig, siginfo_t *info, void *context) {
     for (int i = 0; i < 8; ++i) fz_fault.gpr[i] = (uint64_t)g[order[i]];
     static const int high[8] = {REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
     for (int i = 0; i < 8; ++i) fz_fault.high[i] = (uint64_t)g[high[i]];
-    if (uc->uc_mcontext.fpregs)
+    if (uc->uc_mcontext.fpregs) {
         for (int i = 0; i < 8; ++i) memcpy(fz_fault.xhigh[i], &uc->uc_mcontext.fpregs->_xmm[8 + i], 16);
+        fz_fault.fip = uc->uc_mcontext.fpregs->rip;
+    }
     fz_running = 0;
     siglongjmp(fz_jump, 1);
 }
@@ -1761,7 +1775,7 @@ static void fill(void *p, size_t n) {
 }
 
 static unsigned opt_units = 24, opt_trunc = ~0u, opt_slots = CODE_SLOTS;
-static int opt_dump;
+static int opt_dump, opt_data, opt_xhigh_zero; // data=1: the data window's words, for a byte-wise comparison
 
 static void run_case(uint64_t seed, unsigned index) {
     // The data, the stack and the initial vector state from one stream, the code from another, so
@@ -1774,6 +1788,7 @@ static void run_case(uint64_t seed, unsigned index) {
     memset((void *)(uintptr_t)OUT_BASE, 0xa5, OUT_SIZE);
     for (int i = 0; i < 8; ++i) fz_high[i] = 0x8000000000000000ull | (uint64_t)rnd() << 16 | (uint64_t)i;
     fill(fz_xhigh, sizeof fz_xhigh);
+    if (opt_xhigh_zero) memset(fz_xhigh, 0, sizeof fz_xhigh);
 
     rng ^= 0x7f4a7c159e3779b9ull;
     slot = (uint8_t *)(uintptr_t)(CODE_BASE + (index % opt_slots) * CODE_SLOT);
@@ -1814,6 +1829,9 @@ static void run_case(uint64_t seed, unsigned index) {
     uint32_t esp = fz_fault.sig ? (uint32_t)fz_fault.gpr[ESP] : ((const uint32_t *)(uintptr_t)OUT(OUT_GPR))[ESP];
     if (esp < STACK_BASE || esp > STACK_BASE + STACK_SIZE) esp = STACK_BASE;
     uint64_t data = fnv((void *)(uintptr_t)DATA_BASE, DATA_SIZE, 0xcbf29ce484222325ull);
+    if (opt_data)
+        for (uint32_t at = 0; at < DATA_SIZE; at += 4)
+            printf("c%u data %05x %08x\n", index, at, *(uint32_t *)(uintptr_t)(DATA_BASE + at));
     uint64_t stack = fnv((void *)(uintptr_t)esp, STACK_BASE + STACK_SIZE - esp, 0xcbf29ce484222325ull);
     if (fz_fault.sig) {
         uint32_t eip = (uint32_t)fz_fault.rip;
@@ -1828,13 +1846,14 @@ static void run_case(uint64_t seed, unsigned index) {
                    : eip,
                (unsigned long)fz_fault.cs, (unsigned long)fz_fault.flags);
         for (int i = 0; i < 8; ++i) printf(" %08x", (uint32_t)fz_fault.gpr[i]);
-        printf(" d %016llx s %016llx hi %#x\n", (unsigned long long)data, (unsigned long long)stack, bad);
+        uint32_t fip = (uint32_t)fz_fault.fip, base = (uint32_t)(uintptr_t)slot;
+        printf(" d %016llx s %016llx hi %#x fip %s%#x\n", (unsigned long long)data, (unsigned long long)stack, bad,
+               fip >= base && fip < base + CODE_SLOT ? "+" : "", fip >= base && fip < base + CODE_SLOT ? fip - base : fip);
         return;
     }
     const uint32_t *gpr = (const uint32_t *)(uintptr_t)OUT(OUT_GPR);
     uint8_t fx[0x74];
     memcpy(fx, (void *)(uintptr_t)OUT(OUT_FX), sizeof fx);
-    memset(fx + 12, 0, 16); // FIP, FCS, FOP, FDP, FDS: where the last x87 instruction was
     uint64_t fxh = fnv(fx, sizeof fx, 0xcbf29ce484222325ull);
     uint64_t vec = fnv((void *)(uintptr_t)OUT(OUT_VEC), 0x240, 0xcbf29ce484222325ull);
     unsigned bad = 0;
@@ -1908,6 +1927,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "isa=avx2")) isa = 1;
         else if (!strcmp(a, "isa=avx512")) isa = 2;
         else if (!strcmp(a, "dump")) opt_dump = 1;
+        else if (!strcmp(a, "data")) opt_data = 1;
+        // xmm8-15 of the 64-bit code zero: an XRSTOR that leaves SSE or AVX state initial in 32-bit
+        // code leaves it so in the worker only then (keep_wide_registers, engine/shadow).
+        else if (!strcmp(a, "xhigh=zero")) opt_xhigh_zero = 1;
         else {
             fprintf(stderr, "unknown argument %s\n", a);
             return 2;

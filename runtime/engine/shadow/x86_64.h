@@ -301,6 +301,10 @@ int x86_shadow_catch_exception(X86ThreadState *state, GuestContext *regs, const 
 // The guest's registers at a system call (GuestSyscall.regs), which the kernel reads and changes,
 // and back. The XSAVE area is the thread state's own.
 void x86_shadow_save_context(GuestContext *regs, X86ThreadState *state);
+// The x87's last instruction pointer in the thread state becomes the guest instruction's whose
+// translation the CPU recorded (the guest's images and signal frames show it). Takes the engine's
+// lock when it is the translated code's.
+void x86_shadow_guest_fip(X86ThreadState *state);
 void x86_shadow_load_context(X86ThreadState *state, const GuestContext *regs);
 
 typedef struct {

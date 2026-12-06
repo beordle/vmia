@@ -12,9 +12,10 @@ X86CompatKind x86_compat_kind(const X86Decoded *d) {
     uint8_t op = d->opcode;
     if (d->map == 1) {
         unsigned group = modrm_reg_field(d);
-        // FXSAVE, FXRSTOR, XSAVE, XRSTOR, XSAVEOPT (0F AE /0 /1 /4 /5 /6), XSAVEC (0F C7 /4)
+        // FXSAVE, FXRSTOR, XSAVE, XSAVEOPT (0F AE /0 /1 /4 /6), XSAVEC (0F C7 /4); XRSTOR is a
+        // system instruction (x86_insn_system), which the engine makes 32-bit code's there.
         if (has_memory_operand(d) && !d->has_66 && d->pp != X86_PP_F3 && d->pp != X86_PP_F2 &&
-            ((op == 0xaeu && (group <= 1 || (group >= 4 && group <= 6))) || (op == 0xc7u && group == 4)))
+            ((op == 0xaeu && (group <= 1 || group == 4 || group == 6)) || (op == 0xc7u && group == 4)))
             return X86_COMPAT_EMULATED;
         if (op == 0xa0u || op == 0xa8u) return X86_COMPAT_EMULATED; // PUSH FS, PUSH GS
         if (op >= 0x80u && op <= 0x8fu) return d->has_66 ? X86_COMPAT_INVALID : X86_COMPAT_JCC;

@@ -133,6 +133,7 @@ X86SystemOp x86_insn_system(const X86Decoded *d) {
             if (memory && group == 5) return X86_SYSTEM_FAR_JMP;
             return X86_SYSTEM_NONE;
         case 0x8c: case 0x8e: return X86_SYSTEM_SEGMENT;
+        case 0xd9: case 0xdd: return memory && group == 6 ? X86_SYSTEM_FPENV : X86_SYSTEM_NONE;
         default: return X86_SYSTEM_NONE;
         }
     }
