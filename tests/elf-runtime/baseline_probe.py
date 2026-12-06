@@ -32,6 +32,9 @@ MMAP_NOREPLACE = 'memory.mmap-noreplace'
 X86_COMPAT_ATOMICS = 'thread.x86-compat-atomics'
 X86_COMPAT_MUTABLE_CODE = 'rewrite.x86-compat-mutable-code'
 PROC_THREAD_TIMES = 'proc.thread-times'
+PTRACE_TASKS = 'process.ptrace-tasks'
+PTRACE_SYSCALLS = 'process.ptrace-syscalls'
+STRACE_FOLLOW = 'process.strace-follow'
 PERF_TRACE = 'process.perf-trace'
 HOST_LOCK_PEER = 'fd.posix-lock-host-peer'
 TIMERFD_ONE_SHOT = 'fd.timerfd-one-shot'
@@ -295,7 +298,13 @@ COMPAT_ATOMICS = Case(FIXTURES / 'rosetta_compat_atomic_x86_64.S')
 COMPAT_MUTABLE_CODE = Case(FIXTURES / 'rosetta_compat_mutable_code_x86_64.S')
 LIVE_THREAD_TIMES = Case(FIXTURES / 'proc_thread_times.c', freestanding=False,
                          stdout=b'live thread CPU time advanced in /proc\n')
+PTRACE = Case(FIXTURES / 'ptrace_x86_64.c', freestanding=False,
+              stdout=b'ptrace stopped and inspected threads across guest processes\n')
+TRACE_WORKLOAD_STDOUT = (b'trace-fixture-parent\ntrace-fixture-thread\ntrace-fixture-fork\n'
+                         b'trace-fixture-exec\ntrace-fixture-vfork\n')
 PERF_SYSCALLS = Case(FIXTURES / 'perf_syscalls.c', freestanding=False)
+PTRACE_TRACE_EVENTS = Case(FIXTURES / 'ptrace_syscalls_x86_64.c', freestanding=False,
+                           stdout=TRACE_WORKLOAD_STDOUT + b'ptrace syscall stops and task events OK\n')
 HOST_LOCK_CONTENTION = Case(FIXTURES / 'posix_lock_host_peer.c', freestanding=False,
                            stdout=b'native and guest POSIX and OFD locks contended on one inode\n')
 SERIAL = {
@@ -342,6 +351,8 @@ def build_fixtures(directory, architecture, zig):
     cases[LIVE_THREAD_TIMES.source] = LIVE_THREAD_TIMES
     if architecture == 'x86_64':
         cases[PERF_SYSCALLS.source] = PERF_SYSCALLS
+        cases[PTRACE.source] = PTRACE
+        cases[PTRACE_TRACE_EVENTS.source] = PTRACE_TRACE_EVENTS
         cases[COMPAT_ATOMICS.source] = COMPAT_ATOMICS
         cases[COMPAT_MUTABLE_CODE.source] = COMPAT_MUTABLE_CODE
     cases[HOST_LOCK_CONTENTION.source] = HOST_LOCK_CONTENTION
@@ -373,7 +384,7 @@ def command_for(args, binary, case):
         return [binary]
     if platform == 'linux-worker-x86_64':
         return [args.worker, binary]
-    if platform == 'macos-rosetta' and case is LIVE_THREAD_TIMES:
+    if platform == 'macos-rosetta' and case in (LIVE_THREAD_TIMES, PTRACE_TRACE_EVENTS):
         return [args.worker, 'run', '--rootfs', binary.parent, '/' + binary.name]
     worker = (CrossOver(args.crossover_wine, args.crossover_bottle, args.worker)
               if platform == 'windows-crossover' else args.worker)
@@ -486,6 +497,41 @@ def check_case(args, name, case, binary):
             raise AssertionError(f'missing completion marker, stdout={result.stdout[-400:]!r}')
 
 
+def check_strace_log(result):
+    expect(result, 0, TRACE_WORKLOAD_STDOUT)
+    trace = result.stderr
+    markers = {}
+    for line in trace.splitlines():
+        found = re.search(rb'write\(1, "trace-fixture-(parent|thread|fork|exec|vfork)\\n"', line)
+        if found:
+            pid = re.match(rb'\[pid\s+(\d+)\]', line)
+            markers[found[1]] = pid[1] if pid else None
+    child_pids = [markers.get(role) for role in (b'thread', b'fork', b'vfork')]
+    if (set(markers) != {b'parent', b'thread', b'fork', b'exec', b'vfork'} or
+            any(pid is None for pid in child_pids) or len(set(child_pids)) != 3 or
+            markers[b'exec'] != markers[b'fork'] or
+            b'CLONE_THREAD' not in trace or b'vfork(' not in trace or
+            not re.search(rb'execve\(.*"workload"\].* = 0', trace) or
+            len(re.findall(rb'\+\+\+ exited with 0 \+\+\+', trace)) != 4 or b'Stray PTRACE' in trace):
+        raise AssertionError(f'incomplete strace -f output, markers={markers!r}, trace={trace[-3500:]!r}')
+
+
+def check_strace_follow(args, binary):
+    if args.platform == 'linux-native-x86_64':
+        check_strace_log(run(['strace', '-f', binary, 'workload'], timeout=60, start_new_session=True))
+        return
+    with tempfile.TemporaryDirectory(prefix='vmia-strace-') as temporary:
+        tools = Path(temporary) / 'tools'
+        shutil.copytree(args.strace_tools, tools, symlinks=True)
+        shutil.copy2(binary, tools / binary.name)
+        command = [args.vmia, 'run', '--platform', 'linux/amd64', '-v', f'{tools}:/debug:ro',
+                   '-e', 'LD_LIBRARY_PATH=/debug/usr/lib', args.strace_rootfs, '/debug/usr/bin/strace',
+                   '-f', f'/debug/{binary.name}', 'workload']
+        result = run(command, environment=clean_environment(VMIA_ROSETTA_WORKER=str(args.worker)),
+                     timeout=90, start_new_session=True)
+        check_strace_log(result)
+
+
 def check_perf_log(stdout, stderr):
     trace = re.sub(rb'\x1b\[[0-9;]*m', b'', stderr)
     threads = dict(re.findall(rb'perf-fixture (read|futex|epoll_wait) tid=(\d+)', stdout))
@@ -538,8 +584,16 @@ def run_probes(args):
     starting_revision = clean_revision()
     cases = cases_for(architecture)
     if args.platform in ('linux-native-x86_64', 'macos-rosetta'):
+        cases[PTRACE_TASKS] = PTRACE
+        cases[PTRACE_SYSCALLS] = PTRACE_TRACE_EVENTS
         cases[X86_COMPAT_ATOMICS] = COMPAT_ATOMICS
         cases[X86_COMPAT_MUTABLE_CODE] = COMPAT_MUTABLE_CODE
+    if args.strace_rootfs or args.strace_tools:
+        if args.platform != 'macos-rosetta' or not args.vmia or not args.strace_rootfs or not args.strace_tools:
+            raise ValueError('Rosetta strace requires --strace-rootfs, --strace-tools and --vmia')
+        if not (args.strace_tools / 'usr/bin/strace').is_file():
+            raise ValueError('--strace-tools must contain usr/bin/strace from Alpine')
+        cases[STRACE_FOLLOW] = PTRACE_TRACE_EVENTS
     if args.perf_rootfs or args.perf_tools:
         if args.platform != 'macos-rosetta' or not args.vmia or not args.perf_rootfs or not args.perf_tools:
             raise ValueError('Rosetta perf requires --perf-rootfs, --perf-tools and --vmia')
@@ -548,6 +602,8 @@ def run_probes(args):
         cases[PERF_TRACE] = PERF_SYSCALLS
     if args.platform == 'linux-native-x86_64' and PERF_TRACE in (args.case or ()) and shutil.which('perf'):
         cases[PERF_TRACE] = PERF_SYSCALLS
+    if args.platform == 'linux-native-x86_64' and shutil.which('strace'):
+        cases[STRACE_FOLLOW] = PTRACE_TRACE_EVENTS
     if args.platform in (*NATIVE, 'macos-rosetta'):
         cases[PROC_THREAD_TIMES] = LIVE_THREAD_TIMES
         cases['clock.sleep'] = CLOCK_SLEEP
@@ -586,10 +642,11 @@ def run_probes(args):
     # The Rosetta worker has its own, smaller syscall surface. Report the unprobed cases as unknown.
     selected = ('loader.static-pie', 'loader.vdso', 'clock.sleep', 'memory.red-zone-x86-64', MMAP_NOREPLACE, 'rewrite.generated-code',
                 'signal.cross-process-thread', 'process.clone-tls-x86-64', DIRECTORY_COOKIES,
-                PIPE_WAKE, PIPE_SIGNAL, PROC_THREAD_TIMES) \
+                PIPE_WAKE, PIPE_SIGNAL, PROC_THREAD_TIMES,
+                PTRACE_TASKS, PTRACE_SYSCALLS) \
         if args.platform == 'macos-rosetta' else tuple(cases)
-    if args.platform == 'macos-rosetta' and PERF_TRACE in cases:
-        selected += (PERF_TRACE,)
+    if args.platform == 'macos-rosetta':
+        selected += tuple(name for name in (STRACE_FOLLOW, PERF_TRACE) if name in cases)
     if isolated:
         selected += ('isolation.host-boundary',)
     if args.wine_rootfs:
@@ -633,7 +690,9 @@ def run_probes(args):
                 case = cases[name]
                 binary = binary_for(name)
                 row['fixture_sha256'] = file_sha256(binary)
-                if name == PERF_TRACE:
+                if name == STRACE_FOLLOW:
+                    check_strace_follow(args, binary)
+                elif name == PERF_TRACE:
                     row['detail'] = check_perf_trace(args, binary)
                 elif name == DIRECTORY_COOKIES:
                     check_directory_cookies(args, binary, case)
@@ -728,7 +787,10 @@ def main():
     probe.add_argument('--wine-home', type=Path, help='prepared Wine home for the WoW64 probe')
     probe.add_argument('--wine-locale', type=Path, help='glibc locale directory containing C.utf8')
     probe.add_argument('--wine-rootfs', type=lambda p: Path(p).resolve(), help='clean Rosetta Alpine image with Wine')
-    probe.add_argument('--vmia', type=lambda p: Path(p).resolve(), help='native macOS CLI for Wine and perf probes')
+    probe.add_argument('--vmia', type=lambda p: Path(p).resolve(), help='native macOS CLI for Wine, strace and perf probes')
+    probe.add_argument('--strace-rootfs', type=lambda p: Path(p).resolve(), help='clean Alpine x86-64 rootfs')
+    probe.add_argument('--strace-tools', type=lambda p: Path(p).resolve(),
+                       help='directory containing Alpine usr/bin/strace and its usr/lib dependencies')
     probe.add_argument('--perf-rootfs', type=lambda p: Path(p).resolve(), help='clean Alpine x86-64 rootfs')
     probe.add_argument('--perf-tools', type=lambda p: Path(p).resolve(),
                        help='directory containing Alpine usr/bin/perf and its usr/lib dependencies')

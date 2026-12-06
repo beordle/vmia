@@ -83,9 +83,17 @@ typedef struct {
     // another mapping of the same object); without, shared code counts as code of a private
     // mapping. (Windows does not provide it yet; runtime/refactor/19-layout.md 2.1.)
     void (*protect_shared)(uint64_t guest_address, size_t size, int writable);
-    // The host's lock, around the entries of translated code.
+    // The host's lock, around the entries of translated code; trylock takes it only when it is
+    // free (nonzero: taken). The host's lock keeps guest memory as it is (the hosts' process lock,
+    // KERNEL_LOCKS_HOST): it is the `mm` lock and the engine's lock in one.
     void (*lock)(void);
     void (*unlock)(void);
+    int (*trylock)(void);
+    // Sleeps with the host's lock let go until `wake`, or spuriously, and returns with it held
+    // (a condition variable of the lock); wakes every thread that sleeps so. What a thread that
+    // waits for another's translation of the same code does (engine/shadow/translation.h).
+    void (*wait)(void);
+    void (*wake)(void);
     // Optional. Interrupt a thread still pinning retired code so the host can send it through its
     // usual asynchronous trampoline at an exact guest instruction boundary.
     void (*request_reentry)(AArch64ThreadState *state);
@@ -104,6 +112,9 @@ typedef struct {
     // Inline target sites (arch/aarch64/shadow_emit.c): those that learned a first target, the
     // times one missed it (the engine's learn stub), those whose compare is skipped.
     uint64_t inline_sites, inline_misses, inline_skips;
+    // Lookups that found a translation without the host's lock, of the indirect misses and of the
+    // learn and link ways (aarch64.c, lookup_unlocked).
+    uint64_t unlocked_hits;
     // The counting build's counts (AARCH64_SHADOW_COUNTERS), of the threads that left translated
     // code since.
     uint64_t counts[AARCH64_COUNT_KINDS];
@@ -120,7 +131,13 @@ void aarch64_shadow_init(const AArch64ShadowHost *host);
 uintptr_t aarch64_shadow_table(void);
 // The translation of guest pc `guest_pc`, translating its page if need be, with the host's lock
 // held; 0 when it is not guest code. With `state`, the thread has seen every translation so far.
+// A translation is made with the host's lock let go (engine/shadow/aarch64.c, "Translating outside
+// the lock"): what the caller found out under the lock before the call is to be found out again
+// after it.
 uintptr_t aarch64_shadow_enter_locked(AArch64ThreadState *state, uint64_t guest_pc);
+// The thread exits, with the host's lock held: the engine takes back what it kept for it (its code
+// spaces). It must not enter translated code again.
+void aarch64_shadow_thread_exit(AArch64ThreadState *state);
 // The thread is at a host continuation that will return via a fresh guest-PC lookup. Call with
 // the engine lock held before a syscall or signal handler can block. Faults that resume the host
 // PC and direct misses that still hold a patch site are still pinned.

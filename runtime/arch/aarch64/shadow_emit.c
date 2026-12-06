@@ -91,6 +91,7 @@ typedef struct {
     int redirect_low_window;
     int immutable;
     int overflow;
+    int full; // the code did not fit in `cap` words (part of overflow)
     const GuestCpuModel *cpu;
     const GuestIsaPolicy *isa;
 } EmitCtx;
@@ -143,7 +144,7 @@ int aarch64_build_bank_header(void *header_buf, size_t header_bytes) {
 
 static inline void emit(EmitCtx *c, uint32_t insn) {
     if (c->len < c->cap) c->out[c->len++] = insn;
-    else c->overflow = 1;
+    else c->overflow = c->full = 1;
 }
 
 static inline int vreg_slot(unsigned reg) {
@@ -1568,6 +1569,8 @@ static AArch64OffsetMap save_word_offsets(const uint32_t words[FN_CODE_WORDS]) {
 }
 
 int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateResult *out) {
+    size_t cap = FN_MAX_TRANSLATION_WORDS;
+    if (req->max_code_bytes && req->max_code_bytes / 4 < cap) cap = req->max_code_bytes / 4;
     uint32_t *buf = malloc(FN_MAX_TRANSLATION_WORDS * sizeof(uint32_t));
     IntraFixup *intra = malloc(FN_CODE_WORDS * sizeof(IntraFixup));
     CrossStub *cross = malloc(FN_MAX_STUBS * sizeof(CrossStub));
@@ -1582,7 +1585,7 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
     }
 
     EmitCtx ctx = {
-        .out = buf, .len = 0, .cap = FN_MAX_TRANSLATION_WORDS,
+        .out = buf, .len = 0, .cap = cap,
         .sites = sites, .misses = misses,
         .intra = intra, .intra_count = 0,
         .cross = cross, .cross_count = 0,
@@ -1613,7 +1616,7 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
     free(misses);
     if (ctx.overflow) {
         free(buf); free(stub_pcs_tmp);
-        return -1;
+        return ctx.full && cap < FN_MAX_TRANSLATION_WORDS ? 1 : -1;
     }
 
     AArch64OffsetMap offsets = save_word_offsets(ctx.word_offsets);

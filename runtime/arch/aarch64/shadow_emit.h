@@ -4,6 +4,7 @@
 #include "shadow_abi.h"
 #include "../inline_site.h"
 #include "../../abi/isa_policy.h"
+#include "../code_space.h"
 
 #include <stdatomic.h>
 #include <stddef.h>
@@ -101,11 +102,18 @@ typedef struct AArch64ThreadState {
     // aarch64_shadow_save_context.
     uint64_t ret_gen;
     uint64_t context_pc;
-    // Protected by the engine lock. An entry stays pinned until the thread leaves translated code.
+    // The engine's epoch the thread may run code of (engine/shadow/aarch64.c, collect_banks):
+    // written by the thread, under the engine lock or as it looks a translation up without it
+    // (lookup_unlocked), and read by others under the lock. An entry stays pinned until the
+    // thread leaves translated code.
     uint64_t shadow_epoch;
     _Atomic(int) shadow_reentry;
     struct AArch64ThreadState *shadow_next;
     struct AArch64ThreadState **shadow_link;
+    // Protected by the engine lock: the code spaces the thread translates into
+    // (engine/shadow/code_space.h), in a bank for code the guest cannot change ([0]) and in one for
+    // code it can ([1]). A new thread's are zero (no space).
+    ShadowCodeSpace spaces[2];
 } AArch64ThreadState;
 // saved_x and the rest from saved_sp on hold the guest's registers only from a trampoline to the
 // return into translated code: meanwhile translated code may use saved_x[n] to keep xn while it
@@ -172,6 +180,9 @@ typedef struct {
     int immutable;               // non-zero for read-only RX code pages (enables direct cross-page patching)
     const GuestCpuModel *cpu;    // what MRS of the CPU ID registers reads; NULL for the armv8 baseline
     const GuestIsaPolicy *isa;   // the instruction set the guest is held to (insn_isa.h); NULL: none
+    // The bytes of code there is room for at shadow_base; 0: FN_MAX_TRANSLATION_WORDS words, what
+    // any page fits in.
+    size_t max_code_bytes;
 } AArch64TranslateRequest;
 
 typedef struct {
@@ -250,6 +261,8 @@ int aarch64_build_bank_header(void *header_buf, size_t header_bytes);
 // inline lookups read it, and freed. aarch64_page_free_offsets frees what the page then holds.
 void aarch64_page_take_offsets(AArch64ShadowPage *page, AArch64OffsetMap offsets, uint64_t generation);
 void aarch64_page_free_offsets(AArch64ShadowPage *page);
+// 0; 1 when the code does not fit in req->max_code_bytes, though it may in more room (at most
+// FN_MAX_TRANSLATION_WORDS words); -1 when the page cannot be translated.
 int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateResult *out);
 // Whether `page` was translated from a guest page that holds `source` and is as immutable as
 // `immutable`. `digest` is the SHA-256 digest of source when immutable is set (unused otherwise):
