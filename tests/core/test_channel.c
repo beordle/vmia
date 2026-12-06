@@ -302,11 +302,15 @@ static void check_abort(void) {
 
 static void check_capacities(void) {
     fresh_area();
-    // Every channel in use: ENFILE.
+    // Record-backed and message-only channels reserve space independently.
     int64_t opened[KERNEL_CHANNELS];
-    for (int i = 0; i < KERNEL_CHANNELS; ++i) opened[i] = kernel_channel_open(&channels, table.self, getpid());
-    CHECK(opened[KERNEL_CHANNELS - 1] > 0);
+    for (int i = 0; i < KERNEL_CHANNEL_USER_SLOTS; ++i) opened[i] = kernel_channel_open(&channels, table.self, getpid());
+    CHECK(opened[KERNEL_CHANNEL_USER_SLOTS - 1] > 0);
     CHECK_EQ(kernel_channel_open(&channels, table.self, getpid()), -LINUX_ENFILE);
+    for (int i = KERNEL_CHANNEL_USER_SLOTS; i < KERNEL_CHANNELS; ++i)
+        opened[i] = kernel_channel_open_message(&channels, table.self, getpid());
+    CHECK(opened[KERNEL_CHANNELS - 1] > 0);
+    CHECK_EQ(kernel_channel_open_message(&channels, table.self, getpid()), -LINUX_ENFILE);
     for (int i = 1; i < KERNEL_CHANNELS; ++i) kernel_channel_release(&channels, (uint32_t)opened[i], table.self);
     uint32_t channel = (uint32_t)opened[0];
     // Every holder record in use: ENFILE.
@@ -316,6 +320,8 @@ static void check_capacities(void) {
     CHECK_EQ(kernel_channel_hold(&channels, channel, 100, getpid()), 0); // a holder holds again
     // Every slot in use: a sender sleeps until a receive frees one.
     for (int i = 0; i < KERNEL_CHANNEL_SLOTS; ++i) CHECK_EQ(send_text(channel, (uint64_t)i, 0, "fill"), 0);
+    const KernelChannelPart part = {"try", sizeof("try")};
+    CHECK_EQ(kernel_channel_try_send(&channels, channel, &part, 1), -LINUX_EAGAIN);
     Caller blocked = {.channel = channel, .id = 1000};
     pthread_t calling;
     pthread_create(&calling, NULL, caller_main, &blocked);

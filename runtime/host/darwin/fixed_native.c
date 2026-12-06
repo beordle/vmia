@@ -614,6 +614,18 @@ static void darwin_thread_upcall(AArch64ThreadState *arch, const DarwinThreadSta
     arch->ret_top = 0;
 }
 
+static void trace_kevent_messages(uint64_t address, uint64_t count) {
+    for (uint64_t i = 0; i < count && i < 16; ++i) {
+        DarwinKevent event;
+        if (guest_copy_in(engine.memory, address + i * sizeof(event), &event, sizeof(event))) break;
+        if (event.filter != -8 || event.fflags || event.ext[1] < sizeof(DarwinMachHeader)) continue;
+        DarwinMachHeader header;
+        if (guest_copy_in(engine.memory, event.ext[0], &header, sizeof(header))) continue;
+        dprintf(engine.diagnostic_fd, "elfrun kevent Mach delivery id=%#x port=%u reply=%u size=%u worker=%d\n",
+                (uint32_t)header.id, header.local_port, header.remote_port, header.size, getpid());
+    }
+}
+
 int fixed_native_start_darwin_thread(KernelTask *parent, const DarwinThreadStart *start,
                                       const DarwinAbiThread *thread) {
     if (engine.next_tid >= INT32_MAX) return -LINUX_EAGAIN;
@@ -622,7 +634,10 @@ int fixed_native_start_darwin_thread(KernelTask *parent, const DarwinThreadStart
     darwin_thread_upcall(&child->arch, start);
     child->start_pc = start->pc;
     int result = start_guest_thread(child, parent);
-    if (!result) child->thread.task.darwin = *thread;
+    if (!result) {
+        child->thread.task.darwin = *thread;
+        if (engine.trace) trace_kevent_messages(start->registers[3], start->registers[5]);
+    }
     return result;
 }
 
@@ -889,6 +904,9 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
             dprintf(engine.diagnostic_fd, "elfrun getattrlist common=%#x volume=%#x directory=%#x file=%#x fork=%#x %s\n",
                     attributes[1], attributes[2], attributes[3], attributes[4], attributes[5], path);
     }
+    if (engine.trace && number == -47 && (message_id & 0xff000000u) == 0x40000000u)
+        dprintf(engine.diagnostic_fd, "elfrun XPC msg2 begin id=%#x destination=%u reply=%u worker=%d\n",
+                message_id, (unsigned)arch->saved_x[3], (unsigned)(arch->saved_x[3] >> 32), getpid());
     // A guest exec can replace the address space once the caller is the only guest thread.
     GuestSyscallResult result = {.value = -LINUX_EOPNOTSUPP};
     if (number != 59 || engine.threads == 1)
@@ -974,8 +992,11 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
                     event.filter, (unsigned long long)event.ident, (unsigned)event.flags, event.fflags,
                     (unsigned long long)arch->saved_x[7]);
     }
+    if (engine.trace && (number == 374 || number == 375) && result.value > 0)
+        trace_kevent_messages(arch->saved_x[3], (uint64_t)result.value);
     if (engine.trace && number == 368 && (arch->saved_x[0] == 0x40 || arch->saved_x[0] == 0x100) &&
         continuation.pc) {
+        trace_kevent_messages(continuation.registers[3], continuation.registers[5]);
         for (uint64_t i = 0; i < continuation.registers[5]; ++i) {
             DarwinKevent event;
             if (guest_copy_in(engine.memory, continuation.registers[3] + i * sizeof(event), &event, sizeof(event)))

@@ -7,9 +7,10 @@
 // matching resource of its own runs out (refactor/12-fuse.md, "Capacities").
 
 enum {
-    // Message channels (core/instance/channel.h), one per FUSE connection: opening /dev/fuse beyond this
-    // fails with ENFILE (the system's table of open files is full).
-    KERNEL_CHANNELS = 16,
+    // Shared message channels (core/instance/channel.h) for FUSE connections and exported Mach
+    // receive ports. Darwin boot can have dozens of workers with their own reply channels.
+    KERNEL_CHANNEL_USER_SLOTS = 16,
+    KERNEL_CHANNELS = 128,
     // Messages in flight across all channels. A caller waits for a free one (Linux's requests
     // wait for the connection's background slots too); never an error.
     KERNEL_CHANNEL_SLOTS = 64,
