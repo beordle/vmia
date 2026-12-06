@@ -23,6 +23,7 @@ enum {
     KERNEL_BUILTIN_IDENTITY = 1u << 5,
     // Use the guest's generated /etc/hosts when the image omits it or leaves an empty placeholder.
     KERNEL_BUILTIN_DEFAULT_HOSTS = 1u << 6,
+    KERNEL_BUILTIN_TRACE = 1u << 8,
     KERNEL_BUILTIN_UDEV = 1u << 7, // instance-local /run/udev state
 };
 
