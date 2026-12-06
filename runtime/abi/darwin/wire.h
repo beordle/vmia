@@ -31,6 +31,16 @@ enum {
 };
 
 typedef struct {
+    uint32_t uid, success_mask, failure_mask;
+    uint32_t terminal_port, terminal_type, terminal_address[4];
+    int32_t session;
+    uint64_t flags;
+} DarwinAuditInfo;
+
+_Static_assert(sizeof(DarwinAuditInfo) == 48 && offsetof(DarwinAuditInfo, session) == 36,
+               "Darwin auditinfo_addr layout");
+
+typedef struct {
     int64_t sec, nsec;
 } DarwinTimespec;
 

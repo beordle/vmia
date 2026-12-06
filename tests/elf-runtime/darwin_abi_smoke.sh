@@ -5,7 +5,7 @@ set -eu
 unset ELFRUN_WRITABLE_ROOT
 
 if [ "$#" -ne 3 ]; then
-    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|bootstrap|windowserver|mach|notify|screens|appkit|overlay|launchd" >&2
+    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|session|bootstrap|windowserver|mach|notify|screens|appkit|overlay|launchd" >&2
     exit 2
 fi
 elfrun=$1
@@ -40,6 +40,11 @@ static)
 libsystem)
     xcrun clang -arch arm64 -O2 "$fixtures/darwin_libsystem_child.c" -o "$out/root/libsystem-child"
     exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/libsystem-child"
+    ;;
+session)
+    xcrun clang -arch arm64 -O2 -Wno-deprecated-declarations "$fixtures/darwin_session_child.c" -framework Security \
+        -o "$out/root/session-child"
+    exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/session-child"
     ;;
 bootstrap)
     xcrun clang -arch arm64 -O2 "$fixtures/darwin_bootstrap_child.c" -o "$out/root/bootstrap-child"
