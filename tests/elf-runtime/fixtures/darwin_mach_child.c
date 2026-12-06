@@ -4,6 +4,8 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/mach_vm.h>
+#include <spawn.h>
+#include <stddef.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -113,6 +115,61 @@ static int verify_registered_port(void) {
     return mach_ports_register(task, NULL, 0) || mach_port_mod_refs(task, port, MACH_PORT_RIGHT_RECEIVE, -1);
 }
 
+typedef struct {
+    mach_msg_header_t header;
+    uint32_t value;
+    mach_msg_audit_trailer_t trailer;
+} RegisteredPortMessage;
+
+enum { REGISTERED_PORT_REQUEST = 801, REGISTERED_PORT_REPLY = 802 };
+
+static int registered_port_client(void) {
+    mach_port_t task = mach_task_self(), reply;
+    mach_port_array_t registered;
+    mach_msg_type_number_t count;
+    if (mach_ports_lookup(task, &registered, &count) || !count || !MACH_PORT_VALID(registered[0]) ||
+        mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &reply)) return 1;
+    RegisteredPortMessage message = {
+        .header = {.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
+                   .msgh_size = offsetof(RegisteredPortMessage, trailer), .msgh_remote_port = registered[0],
+                   .msgh_local_port = reply, .msgh_id = REGISTERED_PORT_REQUEST},
+        .value = 42,
+    };
+    mach_msg_return_t result = mach_msg(&message.header, MACH_SEND_MSG | MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                                        message.header.msgh_size, sizeof(message), reply, 5000, MACH_PORT_NULL);
+    return result || message.header.msgh_id != REGISTERED_PORT_REPLY || message.value != 43;
+}
+
+static int verify_registered_port_exec(char *path) {
+    mach_port_t task = mach_task_self(), port;
+    if (mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &port) ||
+        mach_port_insert_right(task, port, port, MACH_MSG_TYPE_MAKE_SEND) ||
+        mach_ports_register(task, &port, 1)) return 1;
+
+    char *const args[] = {path, "registered-port-client", NULL};
+    char *const env[] = {NULL};
+    pid_t child;
+    if (posix_spawn(&child, path, NULL, NULL, args, env)) return 1;
+    RegisteredPortMessage message;
+    mach_msg_return_t result = mach_msg(&message.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT |
+        MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT), 0, sizeof(message), port, 5000, MACH_PORT_NULL);
+    if (!result && message.header.msgh_id == REGISTERED_PORT_REQUEST && message.value == 42 &&
+        message.trailer.msgh_audit.val[5] == (uint32_t)child) {
+        message.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
+        message.header.msgh_size = offsetof(RegisteredPortMessage, trailer);
+        message.header.msgh_local_port = MACH_PORT_NULL;
+        message.header.msgh_id = REGISTERED_PORT_REPLY;
+        message.value = 43;
+        result = mach_msg(&message.header, MACH_SEND_MSG, message.header.msgh_size, 0,
+                          MACH_PORT_NULL, 0, MACH_PORT_NULL);
+    } else {
+        result = KERN_FAILURE;
+    }
+    int status;
+    if (waitpid(child, &status, 0) != child || status || result) return 1;
+    return mach_ports_register(task, NULL, 0) || mach_port_mod_refs(task, port, MACH_PORT_RIGHT_RECEIVE, -1);
+}
+
 static int verify_shared_remap(size_t page) {
     void *mapping = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     if (mapping == MAP_FAILED) return 1;
@@ -178,7 +235,8 @@ static int verify_port_set(void) {
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 2) return registered_port_client();
     semaphore_t semaphore;
     mach_port_t task = mach_task_self();
     if (semaphore_create(task, &semaphore, SYNC_POLICY_FIFO, 1) || semaphore_wait(semaphore) ||
@@ -214,6 +272,7 @@ int main(void) {
     if (verify_fixed_replace((size_t)page_size)) return 7;
     if (verify_registered_port()) return 8;
     if (verify_guarded_descriptors()) return 9;
+    if (verify_registered_port_exec(argv[0])) return 10;
     static const char result[] = "Darwin child wrote this\n";
     return write(9, result, sizeof(result) - 1) != sizeof(result) - 1;
 }

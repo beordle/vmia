@@ -1091,6 +1091,7 @@ void darwin_guest_service_children(void) {
     pthread_mutex_lock(task.lock);
     collect_core_child_jobs();
     receive_child_signals();
+    fixed_native_poll_mach_locked();
     pthread_mutex_unlock(task.lock);
 }
 

@@ -212,7 +212,7 @@ const char *fixed_native_install(GuestMemory *memory, const KernelProgram *image
     KernelImageFile program_file = kernel_program_image(image);
     KernelImageFile interpreter_file = kernel_program_interpreter_image(image);
     engine.darwin_image = image->darwin_macho;
-    kernel_darwin_reset(&darwin_guest_process()->darwin, &darwin_guest_primitives);
+    kernel_darwin_reset(&darwin_guest_process()->darwin, &darwin_guest_primitives, image->darwin_macho);
     if (engine.darwin_image)
         memcpy(darwin_guest_process()->darwin.executable_uuid, image->darwin_executable.uuid,
                sizeof(image->darwin_executable.uuid));
@@ -651,6 +651,14 @@ int fixed_native_subscribe_memory_pressure(void) {
     return 0;
 }
 
+void fixed_native_poll_mach_locked(void) {
+    KernelTask *task = darwin_guest_process()->tasks;
+    if (!task || !engine.active || !engine.darwin_image) return;
+    kernel_current = task;
+    kernel_darwin_poll_mach(task, &darwin_guest_host, &darwin_guest_primitives);
+    kernel_current = NULL;
+}
+
 int fixed_native_ingest_mach(uint32_t name, uintptr_t receiver, const void *message, uint32_t capacity) {
     int accepted = 0;
     pthread_mutex_lock(engine.lock);
@@ -786,6 +794,7 @@ void fixed_native_fork_child(int host_writes) {
     state->clear_tid = state->robust_list_head = 0;
     stack_t alt = {.ss_sp = state->signal_stack, .ss_size = FN_SIGNAL_STACK_SIZE};
     sigaltstack(&alt, NULL);
+    if (engine.darwin_image) kernel_darwin_fork(&darwin_guest_process()->darwin);
     // The instance service takes the process lock rebuilt above.
     darwin_guest_after_fork_ready();
 }
@@ -908,6 +917,18 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
             !guest_copy_in(engine.memory, arch->saved_x[0], &reply, sizeof(reply)) && reply.count == 3)
             dprintf(engine.diagnostic_fd, "elfrun Mach lookup ports=%u,%u,%u worker=%d\n",
                     reply.ports[0].name, reply.ports[1].name, reply.ports[2].name, getpid());
+    }
+    if (engine.trace && number == -47 && result.value && (arch->saved_x[2] & UINT64_C(0x80000000)) &&
+        !(arch->saved_x[1] & UINT64_C(0x100000000))) {
+        struct {
+            DarwinMachHeader header;
+            uint32_t count;
+            DarwinMachPortDescriptor first;
+        } message;
+        if ((arch->saved_x[2] >> 32) >= sizeof(message) &&
+            !guest_copy_in(engine.memory, arch->saved_x[0], &message, sizeof(message)) && message.count)
+            dprintf(engine.diagnostic_fd, "elfrun Mach send descriptors=%u first_type=%u disposition=%u worker=%d\n",
+                    message.count, message.first.type, message.first.disposition, getpid());
     }
     if (engine.trace && number == -24 && result.value) {
         uint32_t options[2];

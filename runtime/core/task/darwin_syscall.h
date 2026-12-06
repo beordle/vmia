@@ -10,12 +10,13 @@ struct DarwinSemaphoreWait;
 struct DarwinWorkqueueWait;
 struct DarwinMachPacket;
 struct DarwinMachWait;
+struct KernelChannels;
 struct DarwinMutexWait;
 struct KernelThreadBlocker;
 enum { DARWIN_PORT_WORDS = 4, DARWIN_PORTS = 64 * DARWIN_PORT_WORDS };
 enum {
     DARWIN_PORT_RECEIVE, DARWIN_PORT_SEMAPHORE, DARWIN_PORT_VOUCHER, DARWIN_PORT_SERVICE,
-    DARWIN_PORT_THREAD, DARWIN_PORT_SET,
+    DARWIN_PORT_THREAD, DARWIN_PORT_SET, DARWIN_PORT_REMOTE,
 };
 
 typedef struct {
@@ -112,6 +113,8 @@ typedef struct {
     uint32_t name, options, queue_limit, send_refs, send_once_refs;
     uint32_t kind;
     uint32_t endpoint, sequence;
+    uint32_t channel;
+    int32_t channel_owner;
     uint64_t members[DARWIN_PORT_WORDS]; // One bit per slot in DarwinAbiState.ports.
     uint32_t sets;    // Receive rights count the sets that contain them.
     uint32_t timer;
@@ -137,6 +140,8 @@ typedef struct {
     uint32_t next_port, host_refs, bootstrap_refs, bootstrap_cleared;
     uint32_t clock_refs[2];
     uint32_t registered_ports[3];
+    struct KernelChannels *channels;
+    unsigned polling_mach;
     uint32_t restartable_count, restartable_sync;
     uint32_t audit_graphics, audit_refs;
     uint32_t last_activity_id;
@@ -154,7 +159,9 @@ GuestSyscallResult kernel_darwin_syscall(struct KernelTask *task, const GuestHos
 int darwin_abi_errno(int error);
 int kernel_darwin_spawn_apply(struct KernelTask *task, const GuestHost *host, const DarwinSpawnRequest *request);
 uint64_t kernel_darwin_recover_pc(struct KernelTask *task, uint64_t pc);
-void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin);
+void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int preserve_registered);
+void kernel_darwin_fork(DarwinAbiState *state);
+void kernel_darwin_poll_mach(struct KernelTask *task, const GuestHost *host, const DarwinHost *darwin);
 uint32_t kernel_darwin_thread_port(DarwinAbiState *state);
 void kernel_darwin_discard_thread_port(DarwinAbiState *state, uint32_t name);
 int kernel_darwin_voucher_valid(DarwinAbiState *state, uint32_t name);

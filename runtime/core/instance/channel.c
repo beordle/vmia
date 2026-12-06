@@ -301,7 +301,7 @@ static int64_t self_host(KernelChannels *channels) {
 // Takes a free slot for a message to `handle`, sleeping while none is free; under the lock on
 // entry and on return. NULL with *error set when the channel is gone or aborted, or a signal came.
 static KernelChannelSlot *take_free_slot(KernelChannels *channels, uint32_t handle, struct KernelTask *task,
-                                         int *error) {
+                                         int nonblock, int *error) {
     KernelChannelArea *area = channels->area;
     int64_t host = 0;
     int waiting = 0;
@@ -313,7 +313,7 @@ static KernelChannelSlot *take_free_slot(KernelChannels *channels, uint32_t hand
         else {
             for (unsigned index = 0; index < KERNEL_CHANNEL_SLOTS && !found; ++index)
                 if (area->slots[index].state == KERNEL_SLOT_FREE) found = &area->slots[index];
-            if (!found) *error = 0;
+            if (!found) *error = nonblock ? -LINUX_EAGAIN : 0;
         }
         if (found || *error) {
             if (waiting) slot_waiter(area, host, -1);
@@ -378,12 +378,12 @@ static int queue_message(KernelChannels *channels, uint32_t handle, KernelChanne
 }
 
 static int send_without_waiting(KernelChannels *channels, uint32_t handle, uint64_t id, uint32_t priority,
-                                const KernelChannelPart *parts, size_t count, int kind) {
+                                const KernelChannelPart *parts, size_t count, int kind, int nonblock) {
     size_t length = parts_length(parts, count);
     if (length > KERNEL_CHANNEL_PAYLOAD) return -LINUX_EMSGSIZE;
     int error = 0;
     kernel_channel_lock(channels);
-    KernelChannelSlot *slot = take_free_slot(channels, handle, NULL, &error);
+    KernelChannelSlot *slot = take_free_slot(channels, handle, NULL, nonblock, &error);
     if (!slot) {
         kernel_channel_unlock(channels);
         return error;
@@ -393,12 +393,16 @@ static int send_without_waiting(KernelChannels *channels, uint32_t handle, uint6
 
 int kernel_channel_send(KernelChannels *channels, uint32_t handle, uint64_t id, uint32_t priority,
                         const KernelChannelPart *parts, size_t count) {
-    return send_without_waiting(channels, handle, id, priority, parts, count, MESSAGE_ONE_WAY);
+    return send_without_waiting(channels, handle, id, priority, parts, count, MESSAGE_ONE_WAY, 0);
+}
+
+int kernel_channel_try_send(KernelChannels *channels, uint32_t handle, const KernelChannelPart *parts, size_t count) {
+    return send_without_waiting(channels, handle, 0, 0, parts, count, MESSAGE_ONE_WAY, 1);
 }
 
 int kernel_channel_post(KernelChannels *channels, uint32_t handle, uint64_t id, uint32_t priority,
                         const KernelChannelPart *parts, size_t count) {
-    return send_without_waiting(channels, handle, id, priority, parts, count, MESSAGE_POSTED);
+    return send_without_waiting(channels, handle, id, priority, parts, count, MESSAGE_POSTED, 0);
 }
 
 int64_t kernel_channel_call(KernelChannels *channels, uint32_t handle, uint64_t id, uint32_t priority,
@@ -408,7 +412,7 @@ int64_t kernel_channel_call(KernelChannels *channels, uint32_t handle, uint64_t 
     if (length > KERNEL_CHANNEL_PAYLOAD) return -LINUX_EMSGSIZE;
     int error = 0;
     kernel_channel_lock(channels);
-    KernelChannelSlot *slot = take_free_slot(channels, handle, task, &error);
+    KernelChannelSlot *slot = take_free_slot(channels, handle, task, 0, &error);
     if (!slot) {
         kernel_channel_unlock(channels);
         return error;
