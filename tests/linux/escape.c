@@ -39,7 +39,7 @@ CASE(mov_gs) CASE(gs_store) CASE(mov_fs) CASE(rdfsbase) CASE(wrgsbase) CASE(rdpk
 extern long case_wrpkru(long value);
 unsigned long escape_saved[7]; // far_jmp_compat's registers while 32-bit code runs
 unsigned long escape_low_stack; // the top of its stack, below 4 GiB
-CASE(fault_gs) CASE(fault_call) CASE(fault_jmp)
+CASE(fault_gs) CASE(fault_call) CASE(fault_jmp) CASE(ud2) CASE(read_fault)
 long fault_rsp; // RSP at the faulting instruction of a fault_* case
 
 __asm__(
@@ -115,7 +115,9 @@ __asm__(
     ".endm\n"
     "case_fault_gs:\n fault_regs\n at_fault_gs: mov %rcx, %gs:0x28\n ret\n"
     "case_fault_call:\n fault_regs\n at_fault_call: call *8(%rax)\n ret\n"
-    "case_fault_jmp:\n fault_regs\n at_fault_jmp: jmp *16(%rax, %rcx, 2)\n");
+    "case_fault_jmp:\n fault_regs\n at_fault_jmp: jmp *16(%rax, %rcx, 2)\n"
+    "case_ud2:\n at_ud2: ud2\n ret\n"
+    "case_read_fault:\n mov $0x20, %eax\n at_read_fault: mov (%rax), %rax\n ret\n");
 
 static sigjmp_buf jump;
 static struct {
@@ -384,10 +386,32 @@ static void test_fault_registers(const char *name, long (*fn)(void), const void 
     }
 }
 
+// The processor's exception in the signal's sigcontext (trapno, err), as Linux gives it: Wine tells
+// page faults from other faults, and writes from reads, by them.
+static void expect_trap(const char *name, long (*fn)(void), int signal, long trapno, long error) {
+    long result;
+    if (!run(fn, &result) || caught.signal != signal) {
+        fail(name, "no signal %d", signal);
+        return;
+    }
+    if (caught.gregs[REG_TRAPNO] != trapno || (error >= 0 && caught.gregs[REG_ERR] != error))
+        fail(name, "trapno %ld err %#lx, expected trapno %ld err %#lx", (long)caught.gregs[REG_TRAPNO],
+             (long)caught.gregs[REG_ERR], trapno, error);
+}
+
+static void test_trap_context(const char *name) {
+    expect_trap(name, case_read_fault, SIGSEGV, 14, 4);  // #PF: user, read, not present
+    expect_trap(name, case_fault_gs, SIGSEGV, 14, 6);    // #PF: user, write (a rewritten gs: store)
+    expect_trap(name, case_fault_call, SIGSEGV, 14, 4);  // #PF: the target of call [mem]
+    expect_trap(name, case_ud2, SIGILL, 6, -1);          // #UD
+    expect_trap(name, case_int3, SIGTRAP, 3, -1);        // #BP
+    expect_trap(name, case_sysret, SIGSEGV, 13, 0);      // #GP
+}
+
 static const char *const names[] = {
     "int3", "int_3", "int_4", "int_0x81", "int1", "int_0x80", "sysenter", "sysret", "far_jmp", "far_call",
     "far_jmp_data", "far_jmp_compat", "retf", "iretq", "iretq_bad", "mov_gs", "gs_store", "mov_fs", "rdfsbase",
-    "wrgsbase", "rdpkru", "wrpkru_bad", "xrstor", "fork_code", "arch_gs", "fault_gs", "fault_call", "fault_jmp",
+    "wrgsbase", "rdpkru", "wrpkru_bad", "xrstor", "fork_code", "arch_gs", "fault_gs", "fault_call", "fault_jmp", "trap_context",
 };
 
 static void test(const char *name) {
@@ -400,6 +424,7 @@ static void test(const char *name) {
     if (!strcmp(name, "arch_gs")) test_arch_gs(name);
     if (!strcmp(name, "fault_gs")) test_fault_registers(name, case_fault_gs, at_fault_gs, 0x28);
     if (!strcmp(name, "fault_call")) test_fault_registers(name, case_fault_call, at_fault_call, 0x48);
+    if (!strcmp(name, "trap_context")) test_trap_context(name);
     if (!strcmp(name, "fault_jmp")) test_fault_registers(name, case_fault_jmp, at_fault_jmp, 0x40 + 16 + 2 * 0x5101);
 }
 

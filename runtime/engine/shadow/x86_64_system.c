@@ -33,6 +33,7 @@
 #include "../../core/guest.h"
 #include "../../core/errno_map.h"
 #include "../../arch/x86_64/compat.h"
+#include "../../abi/guest_abi.h"
 
 #include <string.h>
 
@@ -520,7 +521,7 @@ out:
 // block. Called from a system call, whose class (MMR) holds the address space's lock already.
 int64_t x86_shadow_arch_prctl(X86ThreadState *state, uint64_t code, uint64_t argument) {
     enum { SET_GS = 0x1001, SET_FS = 0x1002, GET_FS = 0x1003, GET_GS = 0x1004 };
-    const uint64_t task_size_max = (UINT64_C(1) << 47) - 4096;
+    const uint64_t task_size_max = guest_abi_x86_64.task_size;
     switch (code) {
     case SET_FS:
     case SET_GS:

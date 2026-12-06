@@ -151,12 +151,15 @@ enum {
     HOST_THREAD_STACK_BYTES = DISPATCH_STACK_BYTES + (256 << 10),
     EXIT_WORKER_FAILURE = 125,
 };
-// The guest's window is [GUEST_BASE, MM_ARENA_END): core/mm/mm.h's arena, where the guest's memory
-// goes unless it names an address, and below it room for fixed-address programs and MAP_FIXED.
+// The guest's window is [GUEST_BASE, GuestAbi.task_size), Linux's user address space. Below MM_ARENA_END
+// it is the guest's alone: core/mm/mm.h's arena, where the guest's memory goes unless it names an
+// address, and below it room for fixed-address programs and MAP_FIXED. Above, the worker's own
+// memory lies too, and the guest gets what it names an address for where the worker has none
+// (MmSpace.shared_low): 64-bit Wine, for one, puts its DLLs below 0x700000000000.
 // The layout is core's, the same on every run and every host: the stack, the program and every
 // mapping land at the same addresses, so a run can be reproduced, and a snapshot can be restored
 // on another host. The worker itself lies above the
-// window: Linux loads a PIE at two thirds of the 47-bit space (0x555555554000 and up, wherever
+// arena: Linux loads a PIE at two thirds of the 47-bit space (0x555555554000 and up, wherever
 // ASLR puts it) with its brk heap right after it, and its libraries, thread stacks and other
 // mappings higher still, top-down from below the stack.
 static const uint64_t GUEST_BASE = 0x10000; // the usual vm.mmap_min_addr
@@ -1528,7 +1531,7 @@ int main(int argc, char **argv) {
     worker.process = (KernelProcess){
         .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .host = &linux_host_system, .memory = &worker.space.memory};
     kernel_locks_init(&worker.process.locks, KERNEL_LOCKS_FINE);
-    linux_memory_init(&worker.space, guest_abi_x86_64.page_size, GUEST_BASE, MM_ARENA_END,
+    linux_memory_init(&worker.space, guest_abi_x86_64.page_size, GUEST_BASE, guest_abi_x86_64.task_size, MM_ARENA_END,
                       &worker.process.locks.mm);
     open_instance();
     worker.main_thread.task = (KernelTask){.process = &worker.process};

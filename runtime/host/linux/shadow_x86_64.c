@@ -155,8 +155,10 @@ static void close_memfd(const CodeBank *bank) {
 
 // Code banks are reserved without access and without commit charge (MAP_NORESERVE).
 static void *allocate_code(uintptr_t address, size_t size) {
-    // Code banks never go inside the guest's address range: the guest could map over them.
-    if (address && address + size > engine.space->low && address < engine.space->high) return NULL;
+    // Code banks never go in the part of the guest's window that is the guest's alone: the guest
+    // could map over them. Above it, the guest maps only where the worker has nothing
+    // (MmSpace.shared_low).
+    if (address && address + size > engine.space->low && address < engine.space->shared_low) return NULL;
     if (size > (size_t)BANK_PAGES * PAGE_BYTES) return NULL;
     void *code = mmap((void *)address, size, PROT_NONE,
                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (address ? MAP_FIXED_NOREPLACE : 0), -1, 0);
@@ -409,8 +411,12 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
             return;
         }
         // The CPU reports traps (#BP, #DB) past the instruction, faults at it.
+        // The CPU's exception, as the host kernel's sigcontext names it, is the guest's too.
+        const ucontext_t *uc = context;
         X86ShadowSignal fault = {.signal = signal, .code = info->si_code, .address = (uintptr_t)info->si_addr,
-                                 .after = signal == SIGTRAP};
+                                 .after = signal == SIGTRAP, .has_trap = 1,
+                                 .trapno = (uint32_t)uc->uc_mcontext.gregs[REG_TRAPNO],
+                                 .error = (uint32_t)uc->uc_mcontext.gregs[REG_ERR]};
         if (x86_shadow_catch_fault(state, &regs, &fault)) {
             set_host_registers(context, &regs);
             return;
@@ -438,6 +444,7 @@ static void safe_point(X86ThreadState *state, const X86ShadowSignal *signal) {
     LinuxGuestThread *thread = linux_thread_current();
     GuestContext regs;
     worker_context(&regs, thread, state);
+    if (signal) x86_shadow_fault_context(&regs, signal);
     LinuxGuestFault fault;
     if (signal)
         fault = (LinuxGuestFault){.signal = signal->signal, .code = signal->code, .address = signal->address,

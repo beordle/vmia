@@ -1373,6 +1373,7 @@ enum {
     LINUX_SI_KERNEL = 0x80,
     LINUX_ILL_ILLOPN = 2,
     LINUX_FPE_INTDIV = 1,
+    LINUX_FPE_INTOVF = 2,
     LINUX_FPE_FLTDIV = 3,
     LINUX_FPE_FLTOVF = 4,
     LINUX_FPE_FLTUND = 5,
@@ -1782,6 +1783,9 @@ int x86_shadow_catch_fault(X86ThreadState *state, GuestContext *regs, const X86S
     state->fault_code = signal->code;
     state->fault_address = signal->address;
     state->fault_after = signal->after;
+    state->fault_has_trap = signal->has_trap;
+    state->fault_trapno = signal->trapno;
+    state->fault_error = signal->error;
     stop_at(state, regs, 0);
     return 1;
 }
@@ -1799,6 +1803,32 @@ static int32_t fp_code(uint32_t raised) {
 // The guest's signal for a processor exception at host PC `pc`, as Linux's trap handlers send it
 // (arch/x86/kernel/traps.c, fault.c). A fault whose si_addr is the instruction's address names
 // `pc` here; x86_64_shadow_safe_point puts the guest's address there.
+void x86_shadow_fault_context(GuestContext *regs, const X86ShadowSignal *signal) {
+    enum { TRAP_DE = 0, TRAP_DB = 1, TRAP_BP = 3, TRAP_UD = 6, TRAP_GP = 13, TRAP_PF = 14, TRAP_MF = 16, TRAP_AC = 17,
+           PF_PROTECTION = 1, PF_USER = 4 };
+    regs->trapno = regs->error = regs->cr2 = 0;
+    int page_fault = (signal->signal == LINUX_SIGSEGV && signal->code != LINUX_SI_KERNEL) ||
+                     (signal->signal == LINUX_SIGBUS && signal->code != LINUX_BUS_ADRALN);
+    if (signal->has_trap) {
+        regs->trapno = signal->trapno;
+        regs->error = signal->error;
+    } else if (page_fault) {
+        regs->trapno = TRAP_PF;
+        regs->error = PF_USER | (signal->code == LINUX_SEGV_ACCERR ? PF_PROTECTION : 0);
+    } else if (signal->signal == LINUX_SIGSEGV) {
+        regs->trapno = TRAP_GP;
+    } else if (signal->signal == LINUX_SIGBUS) {
+        regs->trapno = TRAP_AC;
+    } else if (signal->signal == LINUX_SIGILL) {
+        regs->trapno = TRAP_UD;
+    } else if (signal->signal == LINUX_SIGTRAP) {
+        regs->trapno = signal->code == LINUX_SI_KERNEL ? TRAP_BP : TRAP_DB;
+    } else if (signal->signal == LINUX_SIGFPE) {
+        regs->trapno = signal->code == LINUX_FPE_INTDIV || signal->code == LINUX_FPE_INTOVF ? TRAP_DE : TRAP_MF;
+    }
+    if (regs->trapno == TRAP_PF) regs->cr2 = signal->address;
+}
+
 static X86ShadowSignal exception_signal(const X86Exception *exception, uintptr_t pc) {
     switch (exception->kind) {
     case X86_EXCEPTION_DIVIDE:
@@ -1813,8 +1843,9 @@ static X86ShadowSignal exception_signal(const X86Exception *exception, uintptr_t
         if (engine.host.lock_memory) engine.host.lock_memory();
         int mapped = guest_mapped(exception->address);
         if (engine.host.unlock_memory) engine.host.unlock_memory();
+        unsigned error = 4u | (mapped ? 1u : 0) | (exception->write ? 2u : 0) | (exception->fetch ? 16u : 0);
         return (X86ShadowSignal){.signal = LINUX_SIGSEGV, .code = mapped ? LINUX_SEGV_ACCERR : LINUX_SEGV_MAPERR,
-                                 .address = exception->address};
+                                 .address = exception->address, .has_trap = 1, .trapno = 14, .error = error};
     }
     case X86_EXCEPTION_ALIGNMENT:
         return (X86ShadowSignal){.signal = LINUX_SIGBUS, .code = LINUX_BUS_ADRALN, .address = exception->address};
@@ -2063,7 +2094,9 @@ int x86_shadow_divert_threads(void) {
 uintptr_t x86_64_shadow_safe_point(X86ThreadState *state) {
     if (state->fault_pc) {
         X86ShadowSignal signal = {.signal = state->fault_signal, .code = state->fault_code,
-                                  .address = state->fault_address, .after = state->fault_after};
+                                  .address = state->fault_address, .after = state->fault_after,
+                                  .has_trap = state->fault_has_trap, .trapno = state->fault_trapno,
+                                  .error = state->fault_error};
         uintptr_t pc = state->fault_pc;
         state->fault_pc = 0;
         signal.precise = find_instruction(state, pc, signal.after, &state->saved_rip);

@@ -15,3 +15,11 @@ async-socket
 async-socket-rt
 async-urgent
 async-urgent-ahead
+# The Windows x64 worker's guest window is core's arena (host/win32/memory.c): addresses the guest
+# names above it are refused, where the Linux worker shares the rest of the user address space with
+# the guest (core/mm/mm.h, MmSpace.shared_low).
+mmap-high-hint
+mmap-high-hint-write
+mmap-high-noreplace
+mmap-high-fixed
+munmap-high

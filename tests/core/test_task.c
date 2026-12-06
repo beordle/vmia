@@ -93,27 +93,27 @@ static void check_clone3(void) {
         .fixed_backing = (unsigned char *)wire,
     };
     KernelCloneArgs args;
-    CHECK_EQ(kernel_clone3_decode(&memory, base, 64, &args), KERNEL_TASK_THREAD);
+    CHECK_EQ(kernel_clone3_decode(&memory, UINT64_C(1) << 47, base, 64, &args), KERNEL_TASK_THREAD);
     CHECK_EQ(args.flags, PTHREAD);
     CHECK_EQ(args.stack, 0x9000);
     CHECK_EQ(args.child_tid, 0x2000);
     CHECK_EQ(args.parent_tid, 0x3000);
     CHECK_EQ(args.tls, 0x6000);
     wire[4] = SIGCHLD_;
-    CHECK_EQ(kernel_clone3_decode(&memory, base, 88, &args), -LINUX_EINVAL);
+    CHECK_EQ(kernel_clone3_decode(&memory, UINT64_C(1) << 47, base, 88, &args), -LINUX_EINVAL);
     wire[0] = KERNEL_CLONE_PARENT;
-    CHECK_EQ(kernel_clone3_decode(&memory, base, 88, &args), -LINUX_EINVAL);
+    CHECK_EQ(kernel_clone3_decode(&memory, UINT64_C(1) << 47, base, 88, &args), -LINUX_EINVAL);
     wire[4] = 0;
-    CHECK_EQ(kernel_clone3_decode(&memory, base, 88, &args), KERNEL_TASK_PROCESS);
+    CHECK_EQ(kernel_clone3_decode(&memory, UINT64_C(1) << 47, base, 88, &args), KERNEL_TASK_PROCESS);
     CHECK_EQ(args.flags, KERNEL_CLONE_PARENT);
     wire[4] = SIGCHLD_;
     wire[0] = KERNEL_CLONE_VM | KERNEL_CLONE_VFORK;
-    CHECK_EQ(kernel_clone3_decode(&memory, base, sizeof(wire), &args), KERNEL_TASK_PROCESS);
+    CHECK_EQ(kernel_clone3_decode(&memory, UINT64_C(1) << 47, base, sizeof(wire), &args), KERNEL_TASK_PROCESS);
     CHECK_EQ(args.flags, KERNEL_CLONE_VM | KERNEL_CLONE_VFORK | SIGCHLD_);
     wire[0] |= KERNEL_CLONE_DETACHED;
-    CHECK_EQ(kernel_clone3_decode(&memory, base, 88, &args), -LINUX_EINVAL);
+    CHECK_EQ(kernel_clone3_decode(&memory, UINT64_C(1) << 47, base, 88, &args), -LINUX_EINVAL);
     wire[0] = SIGCHLD_;
-    CHECK_EQ(kernel_clone3_decode(&memory, base, 88, &args), -LINUX_EINVAL);
+    CHECK_EQ(kernel_clone3_decode(&memory, UINT64_C(1) << 47, base, 88, &args), -LINUX_EINVAL);
 }
 
 static int shebang(const char *head, const char *interpreter, const char *argument) {
