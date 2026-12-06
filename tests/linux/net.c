@@ -25,6 +25,9 @@
 //                      over TCP to the name server gets the same answers
 //   net resolved       DNS rules that send queries to the fixture name server (remote, direct):
 //                      example.test is 192.0.2.10, example.invalid does not exist
+//   net options        socket options as Linux has them on the instance's loopback (the defaults,
+//                      the ranges, what reads back), SO_RCVTIMEO ending waits, TCP_INFO, sendmsg
+//                      and recvmsg of TCP, sendmmsg and recvmmsg
 //
 // Prints "ok NAME" for each check and exits 1 after the first failure.
 
@@ -34,6 +37,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,7 +45,9 @@
 #include <sys/epoll.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static void fail(const char *what) {
@@ -151,6 +157,8 @@ static void nonblock(void) {
     check(epoll_wait(queue, &ready, 1, 5000) == 1 && (ready.events & EPOLLOUT) && !(ready.events & EPOLLERR),
           "nonblock-writable");
     check(socket_error(fd) == 0, "nonblock-so-error");
+    check(connect(fd, (struct sockaddr *)&to, sizeof(to)) == 0, "nonblock-connect-completed");
+    check(connect(fd, (struct sockaddr *)&to, sizeof(to)) == -1 && errno == EISCONN, "nonblock-connected");
     struct sockaddr_in peer;
     socklen_t size = sizeof(peer);
     check(getpeername(fd, (struct sockaddr *)&peer, &size) == 0 && peer.sin_addr.s_addr == to.sin_addr.s_addr,
@@ -549,6 +557,182 @@ static void environment(void) {
     check(size >= 0 && !memmem(buffer, (size_t)size, "socks5", 6), "environment-proc");
 }
 
+static int int_option(int fd, int level, int option) {
+    int value = -12345;
+    socklen_t size = sizeof(value);
+    return getsockopt(fd, level, option, &value, &size) ? -errno : value;
+}
+
+static int set_int(int fd, int level, int option, int value) {
+    return setsockopt(fd, level, option, &value, sizeof(value)) ? -errno : 0;
+}
+
+static long long now_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+// A connected TCP pair on the instance's loopback: *client, *server. The listener's SO_RCVTIMEO
+// passes to the connection it accepts.
+static void tcp_pair(int *client, int *server) {
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in address = inet("127.0.0.1", 0);
+    socklen_t size = sizeof(address);
+    if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) || listen(listener, 1) ||
+        getsockname(listener, (struct sockaddr *)&address, &size))
+        fail("options-listener");
+    struct timeval wait = {.tv_sec = 7};
+    if (setsockopt(listener, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof(wait))) fail("options-listener-timeout");
+    *client = socket(AF_INET, SOCK_STREAM, 0);
+    if (*client < 0 || connect(*client, (struct sockaddr *)&address, sizeof(address))) fail("options-connect");
+    *server = accept(listener, NULL, NULL);
+    if (*server < 0) fail("options-accept");
+    struct timeval inherited = {0};
+    socklen_t length = sizeof(inherited);
+    check(!getsockopt(*server, SOL_SOCKET, SO_RCVTIMEO, &inherited, &length) && inherited.tv_sec == 7,
+          "options-accept-inherits");
+    close(listener);
+}
+
+static void options(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int udp = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0 || udp < 0) fail("options-socket");
+
+    struct linger linger = {0};
+    socklen_t size = sizeof(linger);
+    check(!getsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, &size) && size == sizeof(linger) && !linger.l_onoff,
+          "options-linger-default");
+    linger = (struct linger){.l_onoff = 1, .l_linger = 5};
+    check(!setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)), "options-linger-set");
+    linger = (struct linger){0};
+    check(!getsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, &size) && linger.l_onoff == 1 && linger.l_linger == 5,
+          "options-linger-get");
+    linger = (struct linger){.l_onoff = 0, .l_linger = 9};
+    setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger));
+    check(!getsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, &size) && !linger.l_onoff && linger.l_linger == 5,
+          "options-linger-off-keeps-time");
+
+    check(int_option(fd, SOL_TCP, TCP_KEEPIDLE) == 7200 && int_option(fd, SOL_TCP, TCP_KEEPINTVL) == 75 &&
+              int_option(fd, SOL_TCP, TCP_KEEPCNT) == 9, "options-keepalive-defaults");
+    check(set_int(fd, SOL_TCP, TCP_KEEPIDLE, 0) == -EINVAL && set_int(fd, SOL_TCP, TCP_KEEPCNT, 128) == -EINVAL,
+          "options-keepalive-range");
+    check(!set_int(fd, SOL_TCP, TCP_KEEPCNT, 4) && int_option(fd, SOL_TCP, TCP_KEEPCNT) == 4, "options-keepcnt");
+    check(int_option(fd, SOL_TCP, TCP_LINGER2) == 60 && !set_int(fd, SOL_TCP, TCP_LINGER2, 500) &&
+              int_option(fd, SOL_TCP, TCP_LINGER2) == 120 && !set_int(fd, SOL_TCP, TCP_LINGER2, -5) &&
+              int_option(fd, SOL_TCP, TCP_LINGER2) == -1, "options-linger2");
+    check(int_option(fd, SOL_TCP, TCP_USER_TIMEOUT) == 0 && set_int(fd, SOL_TCP, TCP_USER_TIMEOUT, -1) == -EINVAL &&
+              !set_int(fd, SOL_TCP, TCP_USER_TIMEOUT, 3000) && int_option(fd, SOL_TCP, TCP_USER_TIMEOUT) == 3000,
+          "options-user-timeout");
+    check(int_option(fd, SOL_IP, IP_TTL) == 64 && set_int(fd, SOL_IP, IP_TTL, 0) == -EINVAL &&
+              !set_int(fd, SOL_IP, IP_TTL, 10) && int_option(fd, SOL_IP, IP_TTL) == 10 &&
+              !set_int(fd, SOL_IP, IP_TTL, -1) && int_option(fd, SOL_IP, IP_TTL) == 64, "options-ttl");
+    check(set_int(fd, SOL_IP, IP_MULTICAST_TTL, 3) == -EINVAL && int_option(udp, SOL_IP, IP_MULTICAST_TTL) == 1 &&
+              !set_int(udp, SOL_IP, IP_MULTICAST_TTL, 3) && int_option(udp, SOL_IP, IP_MULTICAST_TTL) == 3,
+          "options-multicast-ttl");
+    struct in_addr interface = {0};
+    size = sizeof(interface);
+    check(!getsockopt(udp, SOL_IP, IP_MULTICAST_IF, &interface, &size) && size == sizeof(interface) &&
+              !interface.s_addr, "options-multicast-if");
+    struct ip_mreqn request = {.imr_address.s_addr = htonl(INADDR_LOOPBACK)};
+    inet_pton(AF_INET, "224.0.0.251", &request.imr_multiaddr);
+    check(setsockopt(fd, SOL_IP, IP_ADD_MEMBERSHIP, &request, sizeof(request)) == -1 && errno == EPROTO,
+          "options-membership-tcp");
+    inet_pton(AF_INET, "10.1.2.3", &request.imr_multiaddr);
+    check(setsockopt(udp, SOL_IP, IP_ADD_MEMBERSHIP, &request, sizeof(request)) == -1 && errno == EINVAL,
+          "options-membership-unicast");
+    check(int_option(udp, SOL_TCP, TCP_NODELAY) == -EOPNOTSUPP && set_int(udp, SOL_TCP, TCP_NODELAY, 1) == -ENOPROTOOPT &&
+              int_option(fd, SOL_SOCKET, SO_SNDLOWAT) == 1 &&
+              int_option(fd, SOL_SOCKET, SO_PROTOCOL) == IPPROTO_TCP, "options-levels");
+
+    // Timeouts: they read back, a receive gives up with EAGAIN once one passes, and a negative one
+    // does not wait at all.
+    struct sockaddr_in address = inet("127.0.0.1", 0);
+    socklen_t address_size = sizeof(address);
+    if (bind(udp, (struct sockaddr *)&address, sizeof(address)) ||
+        getsockname(udp, (struct sockaddr *)&address, &address_size))
+        fail("options-udp-bind");
+    struct timeval timeout = {.tv_sec = 0, .tv_usec = 300000}, read_back = {0};
+    size = sizeof(read_back);
+    check(!setsockopt(udp, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) &&
+              !getsockopt(udp, SOL_SOCKET, SO_RCVTIMEO, &read_back, &size) && read_back.tv_usec == 300000,
+          "options-rcvtimeo-get");
+    char byte;
+    long long start = now_ms();
+    errno = 0;
+    check(recv(udp, &byte, 1, 0) == -1 && errno == EAGAIN && now_ms() - start >= 250, "options-rcvtimeo-waits");
+    timeout = (struct timeval){.tv_sec = -1};
+    setsockopt(udp, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    start = now_ms();
+    check(recv(udp, &byte, 1, 0) == -1 && errno == EAGAIN && now_ms() - start < 250, "options-rcvtimeo-negative");
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) fail("options-unix-pair");
+    setsockopt(pair[0], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    start = now_ms();
+    errno = 0;
+    check(recv(pair[0], &byte, 1, 0) == -1 && errno == EAGAIN && now_ms() - start < 250, "options-unix-rcvtimeo-negative");
+    close(pair[0]);
+    close(pair[1]);
+    timeout = (struct timeval){.tv_usec = 1000000};
+    check(setsockopt(udp, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == -1 && errno == EDOM,
+          "options-rcvtimeo-edom");
+
+    // sendmmsg and recvmmsg, to itself.
+    char payload[3][4] = {"one", "two", "six"}, received[5][8];
+    struct iovec out[3], in[5];
+    struct mmsghdr messages[5];
+    memset(messages, 0, sizeof(messages));
+    for (int index = 0; index < 3; ++index) {
+        out[index] = (struct iovec){payload[index], 3};
+        messages[index].msg_hdr = (struct msghdr){.msg_name = &address, .msg_namelen = sizeof(address),
+                                                  .msg_iov = &out[index], .msg_iovlen = 1};
+    }
+    check(sendmmsg(udp, messages, 3, 0) == 3 && messages[2].msg_len == 3, "options-sendmmsg");
+    memset(messages, 0, sizeof(messages));
+    for (int index = 0; index < 5; ++index) {
+        in[index] = (struct iovec){received[index], sizeof(received[index])};
+        messages[index].msg_hdr = (struct msghdr){.msg_iov = &in[index], .msg_iovlen = 1};
+    }
+    timeout = (struct timeval){0};
+    setsockopt(udp, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    check(recvmmsg(udp, messages, 5, MSG_WAITFORONE, NULL) == 3 && messages[1].msg_len == 3 &&
+              !memcmp(received[2], "six", 3), "options-recvmmsg");
+    struct timespec bad = {.tv_nsec = -1};
+    check(recvmmsg(udp, messages, 5, 0, &bad) == -1 && errno == EINVAL, "options-recvmmsg-timeout");
+    check(recvmmsg(udp, messages, 5, MSG_DONTWAIT, NULL) == -1 && errno == EAGAIN, "options-recvmmsg-empty");
+
+    // TCP: TCP_INFO of a connection, sendmsg and recvmsg, SO_RCVTIMEO.
+    int client, server;
+    tcp_pair(&client, &server);
+    struct tcp_info info = {0};
+    size = sizeof(info);
+    check(!getsockopt(client, SOL_TCP, TCP_INFO, &info, &size) && info.tcpi_state == 1 && info.tcpi_snd_mss > 0,
+          "options-tcp-info");
+    struct iovec pieces[2] = {{payload[0], 3}, {payload[1], 3}};
+    struct msghdr message = {.msg_iov = pieces, .msg_iovlen = 2};
+    check(sendmsg(client, &message, 0) == 6, "options-tcp-sendmsg");
+    char text[8] = {0};
+    struct iovec whole;
+    ssize_t got = 0;
+    while (got < 6) {
+        whole = (struct iovec){text + got, sizeof(text) - (size_t)got};
+        message = (struct msghdr){.msg_iov = &whole, .msg_iovlen = 1};
+        ssize_t count = recvmsg(server, &message, 0);
+        if (count <= 0) break;
+        got += count;
+    }
+    check(got == 6 && !memcmp(text, "onetwo", 6), "options-tcp-recvmsg");
+    timeout = (struct timeval){.tv_usec = 200000};
+    setsockopt(server, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    start = now_ms();
+    check(recv(server, &byte, 1, 0) == -1 && errno == EAGAIN && now_ms() - start >= 150, "options-tcp-rcvtimeo");
+    close(client);
+    close(server);
+    close(fd);
+    close(udp);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     const char *test = argc > 1 ? argv[1] : "";
@@ -570,9 +754,10 @@ int main(int argc, char **argv) {
     else if (!strcmp(test, "environment")) environment();
     else if (!strcmp(test, "fake-ip")) fake_ip();
     else if (!strcmp(test, "resolved")) resolved();
+    else if (!strcmp(test, "options")) options();
     else {
         fprintf(stderr, "usage: net tcp|tcp-fork|tcp6|nonblock|refused|udp|udp-fork|udp-fork-late|udp-exec|udp-scm|dns-fork|"
-                        "loopback PORT|denied|auth-denied|environment|fake-ip|resolved\n");
+                        "loopback PORT|denied|auth-denied|environment|fake-ip|resolved|options\n");
         return 2;
     }
     printf("PASSED\n");

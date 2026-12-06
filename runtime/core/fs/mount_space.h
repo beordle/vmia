@@ -15,7 +15,7 @@
 //
 // Every operation returns 0 or a negative Linux errno.
 
-#include "core/fs/fs.h"
+#include "core/fd/files.h"
 #include "core/instance/instance_limits.h"
 
 #include <stdint.h>
@@ -83,7 +83,13 @@ int kernel_mount_space_find(struct Instance *instance, const char *prefix, Kerne
 int kernel_mount_space_any(struct Instance *instance, KernelMountRecord *out);
 
 // Brings `files` up to date with the instance's mount namespace: attaches the records it has not
-// seen, and takes away the mounts whose records are gone. Cheap when nothing changed.
+// seen, and takes away the mounts whose records are gone. Cheap when nothing changed. Nothing
+// under KSYS_LOCK_PATH, which may not change the table.
 void kernel_files_sync(struct KernelFiles *files, struct Instance *instance);
+
+// Whether calls that hold `files` only for reading (KSYS_LOCK_PATH) may run beside each other in
+// it: it is up to date with the instance's mount namespace (`instance` NULL: it has none), and
+// every file system mounted in it, a detached one too, is KernelFsOps.concurrent.
+int kernel_files_concurrent(const KernelFiles *files, struct Instance *instance);
 
 #endif

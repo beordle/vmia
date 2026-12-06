@@ -11,10 +11,12 @@
 
 // ============================================================================
 // Global 8-Level Monotonic Lock Hierarchy (strictly Level i -> Level j, i < j)
-//   Level 1: ProcessLock      (KernelLocks.big: every system call in coarse mode)
+//   Level 1: ProcessLock      (KernelLocks.host: the host's own, KERNEL_LOCKS_HOST only)
 //   Level 2: MemoryLock       (KernelLocks.mm: GuestMemory / shadow code translation)
 //   Level 3: VfsMountLock     (VFS mount table)
-//   Level 4: FdTableLock      (KernelLocks.files: GuestFdTable, mounts, cwd, dispositions)
+//   Level 4: FdTableLock      (KernelLocks.files, read or write: GuestFdTable, mounts, cwd; then
+//                              KernelLocks.signals: dispositions, thread list; then
+//                              GuestFdTable.lock and a directory's position lock)
 //   Level 5: FileObjLock      (KernelPipe / Eventfd / Timerfd / Epoll / Socket)
 //   Level 6: FutexBucketLock  (KernelFutexBucket[64])
 //   Level 7: WaiterQueueLock  (KernelWaiterQueue)
@@ -84,6 +86,8 @@ typedef struct KernelWaiterQueue {
 } KernelWaiterQueue;
 
 void kernel_wq_init(KernelWaiterQueue *q);
+// An inherited process-local queue keeps its edge generations and loses the parent's waiters.
+void kernel_wq_forked(KernelWaiterQueue *q);
 void kernel_wq_destroy(KernelWaiterQueue *q);
 void kernel_wq_add(KernelWaiterQueue *q, KernelWaiter *w);
 void kernel_wq_remove(KernelWaiterQueue *q, KernelWaiter *w);

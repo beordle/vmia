@@ -5,7 +5,9 @@
 #include "core/event/futex.h"
 #include "core/instance/instance.h"
 #include "core/mm/mm.h"
+#include "core/fs/mount_space.h"
 #include "net/identity.h"
+#include "core/net/socket.h"
 #include "core/task/sys_cred.h"
 #include "core/fd/sys_file.h"
 #include "sys_misc.h"
@@ -66,7 +68,10 @@ static int64_t operate(KernelTask *task, const GuestHost *host, GuestOperation o
     const GuestMemory *memory = task->process->memory;
     if (host->kernel_files && kernel_files_handles(op))
         return kernel_files_operation(host->kernel_files, memory, op, args);
-    if (op == GUEST_EXECVE && host->kernel_files && host->kernel_files->fs_owner) return -LINUX_ENOTSUP;
+    // An inline child would leave the worker on exec. Its filesystem context
+    // cannot yet follow it while other processes still share it here.
+    if (op == GUEST_EXECVE && kernel_vfork_active(task->process) &&
+        host->kernel_files && host->kernel_files->fs->refs > 1) return -LINUX_ENOTSUP;
     return host->operation ? host->operation(task, op, args) : -LINUX_ENOSYS;
 }
 
@@ -173,18 +178,24 @@ static int64_t create_task(KernelTask *task, int kind, const uint64_t args[6], v
 // with KernelCloneArgs) and core/ writes the tids: the process table's (kernel_clone_task), or,
 // without one, the host's. A new thread runs no guest code before this returns in its parent, so
 // it finds them written; a new process writes its own CHILD_SETTID.
-static int64_t clone_guest(KernelTask *task, const GuestHost *host, KernelCloneArgs request, int kind) {
+int64_t kernel_clone_guest(KernelTask *task, const GuestHost *host, KernelCloneArgs request, int kind) {
     const GuestMemory *memory = task->process->memory;
     uint64_t flags = request.flags;
+    int error = kernel_clone_check_namespaces(task, flags);
+    if (error) return error;
     if (kind == KERNEL_TASK_PROCESS && (flags & KERNEL_CLONE_FS) && !host->clone_fs_vfork) return -LINUX_EINVAL;
-    if ((flags & (KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWPID)) && !kernel_cred_table(task->process)) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_PARENT_SETTID) && !tid_word(memory, request.parent_tid)) return -LINUX_EFAULT;
     if ((flags & (KERNEL_CLONE_CHILD_SETTID | KERNEL_CLONE_CHILD_CLEARTID)) && !tid_word(memory, request.child_tid))
         return -LINUX_EFAULT;
+    // x86-64 CLONE_SETTLS sets FS.base. Reject an address outside the guest's
+    // low canonical range before reserving a task or creating a host child.
+    if ((flags & KERNEL_CLONE_SETTLS) && task->process->machine == GUEST_X86_64 &&
+        request.tls >= (UINT64_C(1) << 47)) return -LINUX_EPERM;
     if (kernel_process_table(task->process)) {
         CloneHost clone = {host};
         return kernel_clone_task(task, &request, kind, create_task, &clone);
     }
+    if ((flags & KERNEL_CLONE_PARENT) && !kernel_cred_table(task->process)) return -LINUX_EINVAL;
     const uint64_t args[6] = {flags, request.stack, request.parent_tid, request.child_tid, request.tls};
     int64_t tid = operate(task, host, kind == KERNEL_TASK_THREAD ? GUEST_CLONE_THREAD : GUEST_FORK, args);
     if (tid < 0) return tid;
@@ -200,7 +211,13 @@ static int64_t clone_syscall(KernelTask *task, const GuestHost *host, GuestMachi
                              const uint64_t args[6]) {
     KernelCloneArgs request;
     int kind = kernel_clone_decode(machine, args, &request);
-    return kind < 0 ? kind : clone_guest(task, host, request, kind);
+    return kind < 0 ? kind : kernel_clone_guest(task, host, request, kind);
+}
+
+static int64_t clone3_syscall(KernelTask *task, const GuestHost *host, const uint64_t args[6]) {
+    KernelCloneArgs request;
+    int kind = kernel_clone3_decode(task->process->memory, args[0], args[1], &request);
+    return kind < 0 ? kind : kernel_clone_guest(task, host, request, kind);
 }
 
 static int stream_fd_error(const GuestFdTable *table, int fd, int writing) {
@@ -300,6 +317,12 @@ static int64_t io_vectors(KernelTask *task, const GuestHost *host, const uint64_
         if (guest_memory_prefix(memory, address, bytes, GUEST_READ) != bytes) return -LINUX_EFAULT;
         memcpy(vectors, guest_memory_data(memory, address.value), bytes);
     }
+    // The range check applies to the imported array, even to empty vectors and
+    // entries after the byte-count limit. A mapping fault is handled separately.
+    for (size_t index = 0; index < args[2]; ++index) {
+        if (vectors[index].length > INT64_MAX) return -LINUX_EINVAL;
+        if (!guest_user_range(vectors[index].base, vectors[index].length)) return -LINUX_EFAULT;
+    }
     size_t count = 0;
     size_t maximum = (size_t)INT32_MAX & ~(memory->page_size - 1);
     const GuestFdResource *target = guest_fd_get(host->files, fd);
@@ -366,8 +389,23 @@ static int dup3_guest(GuestFdTable *files, const uint64_t args[6]) {
     return guest_fd_dup_exact(files, fd, (int)args[1], flags);
 }
 
+// close: beside the other KSYS_LOCK_PATH calls where the open file allows it (fd_table.h, "Locking").
+static int64_t close_guest(KernelTask *task, const GuestHost *host, int fd) {
+    if (!kernel_lock_files_shared(task)) return guest_socket_close_fd(host->files, fd);
+    int result = guest_fd_close_concurrent(host->files, fd);
+    return result == 1 ? KERNEL_RESTART_EXCLUSIVE : result;
+}
+
+// fcntl runs under KSYS_LOCK_PATH: the descriptor commands and F_GETFL there, every other one
+// again holding the descriptor table alone.
 static int64_t fcntl_guest(KernelTask *task, const GuestHost *host, GuestMachine machine, const uint64_t args[6]) {
     int fd = (int)(uint32_t)args[0];
+    switch (args[1]) {
+    case LINUX_F_DUPFD: case LINUX_F_DUPFD_CLOEXEC: case LINUX_F_GETFD: case LINUX_F_SETFD: case LINUX_F_GETFL:
+        break;
+    default:
+        if (kernel_lock_files_shared(task)) return KERNEL_RESTART_EXCLUSIVE;
+    }
     switch (args[1]) {
     case LINUX_F_DUPFD:
     case LINUX_F_DUPFD_CLOEXEC:
@@ -783,7 +821,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 55: return (GuestSyscallResult){.value = operate(task, host, GUEST_FCHOWN, args)};
     case 56: return (GuestSyscallResult){.value = operate(task, host, GUEST_OPENAT,
         (const uint64_t[6]){args[0], args[1], kernel_open_flags_from_aarch64(args[2]), args[3]})};
-    case 57: return (GuestSyscallResult){.value = guest_fd_close(host->files, (int)(uint32_t)args[0])};
+    case 57: return (GuestSyscallResult){.value = close_guest(task, host, (int)(uint32_t)args[0])};
     case 59: return (GuestSyscallResult){.value = operate(task, host, GUEST_PIPE, args)};
     case 61: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETDENTS,
         (const uint64_t[6]){args[0], args[1], args[2]})};
@@ -913,6 +951,8 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 210: return (GuestSyscallResult){.value = operate(task, host, GUEST_SHUTDOWN, args)};
     case 211: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDMSG, args)};
     case 212: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVMSG, args)};
+    case 243: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVMMSG, args)};
+    case 269: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDMMSG, args)};
     case 214: return (GuestSyscallResult){.value = operate(task, host, GUEST_BRK, args)};
     case 215: return (GuestSyscallResult){.value = operate(task, host, GUEST_MUNMAP, args)};
     case 216: return (GuestSyscallResult){.value = operate(task, host, GUEST_MREMAP, args)};
@@ -942,6 +982,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 278: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETRANDOM, args)};
     case 279: return (GuestSyscallResult){.value = memfd_create(task, host, args)};
     case 291: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATX, args)};
+    case 435: return (GuestSyscallResult){.value = clone3_syscall(task, host, args)};
     case 439: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCESSAT, args)};
     case 441: return (GuestSyscallResult){.value = epoll_wait_guest(task, host, args, 8, EPOLL_PWAIT2)};
     case 452: return (GuestSyscallResult){.value = operate(task, host, GUEST_FCHMODAT, args)};
@@ -949,7 +990,6 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 283: // membarrier
     case 293: // rseq
     case 425: // io_uring_setup
-    case 435: // clone3
     case 437: // openat2
     default:
         return (GuestSyscallResult){.value = -LINUX_ENOSYS};
@@ -966,7 +1006,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 2:  return (GuestSyscallResult){.value = operate(task, host, GUEST_OPENAT,
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0],
                             kernel_open_flags_from_x86_64(args[1]), args[2]})};
-    case 3:  return (GuestSyscallResult){.value = guest_fd_close(host->files, (int)(uint32_t)args[0])};
+    case 3:  return (GuestSyscallResult){.value = close_guest(task, host, (int)(uint32_t)args[0])};
     case 4: case 6: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATAT,
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], args[1],
                             call->number == 6 ? KERNEL_AT_SYMLINK_NOFOLLOW : 0})};
@@ -1011,6 +1051,8 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 45: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVFROM, args)};
     case 46: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDMSG, args)};
     case 47: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVMSG, args)};
+    case 299: return (GuestSyscallResult){.value = operate(task, host, GUEST_RECVMMSG, args)};
+    case 307: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDMMSG, args)};
     case 48: return (GuestSyscallResult){.value = operate(task, host, GUEST_SHUTDOWN, args)};
     case 49: return (GuestSyscallResult){.value = operate(task, host, GUEST_BIND, args)};
     case 50: return (GuestSyscallResult){.value = operate(task, host, GUEST_LISTEN, args)};
@@ -1021,7 +1063,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 55: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETSOCKOPT, args)};
     case 56: return (GuestSyscallResult){.value = clone_syscall(task, host, GUEST_X86_64, args)};
     case 57: case 58:
-        return (GuestSyscallResult){.value = clone_guest(task, host, kernel_clone_fork(call->number == 58),
+        return (GuestSyscallResult){.value = kernel_clone_guest(task, host, kernel_clone_fork(call->number == 58),
                                                          KERNEL_TASK_PROCESS)};
     case 59: return (GuestSyscallResult){.value = operate(task, host, GUEST_EXECVE, args)};
     case 60: return (GuestSyscallResult){.value = args[0] & 255, .exited = GUEST_EXIT_THREAD};
@@ -1213,6 +1255,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 327: return (GuestSyscallResult){.value = io_vectors_at(task, host, args, 0, 1)};
     case 328: return (GuestSyscallResult){.value = io_vectors_at(task, host, args, 1, 1)};
     case 332: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATX, args)};
+    case 435: return (GuestSyscallResult){.value = clone3_syscall(task, host, args)};
     case 439: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCESSAT, args)};
     case 441: return (GuestSyscallResult){.value = epoll_wait_guest(task, host, args, 4, EPOLL_PWAIT2)};
     case 452: return (GuestSyscallResult){.value = operate(task, host, GUEST_FCHMODAT, args)};
@@ -1220,7 +1263,6 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 324: // membarrier
     case 334: // rseq
     case 425: // io_uring_setup
-    case 435: // clone3
     case 437: // openat2
     default:
         return (GuestSyscallResult){.value = -LINUX_ENOSYS};
@@ -1282,7 +1324,23 @@ static GuestSyscallResult run_syscall(KernelTask *task, const GuestHost *host, c
     }
     kernel_lock_acquire(task, cls);
     kernel_seccomp_sync_creds(task);
+    // KSYS_LOCK_PATH runs beside the others of its class only where every file system it may
+    // reach allows it, and the mount table is the namespace's as it is now; otherwise, and when
+    // the call finds an open file that does not allow it, it runs again holding the tables alone.
+    if (cls == KSYS_LOCK_PATH && kernel_lock_files_shared(task) &&
+        (!host->kernel_files || !kernel_files_concurrent(host->kernel_files, process ? process->instance : NULL))) {
+        kernel_lock_release(task);
+        kernel_lock_acquire(task, cls = KSYS_LOCK_FD);
+    }
+    const GuestHost *previous = task->syscall_host;
+    task->syscall_host = host;
     result = task->exiting ? (GuestSyscallResult){0} : dispatch(task, host, call);
+    if (cls == KSYS_LOCK_PATH && result.value == KERNEL_RESTART_EXCLUSIVE && !result.exited) {
+        kernel_lock_release(task);
+        kernel_lock_acquire(task, KSYS_LOCK_FD);
+        result = task->exiting ? (GuestSyscallResult){0} : dispatch(task, host, call);
+    }
+    task->syscall_host = previous;
     if (task->exiting && result.exited != GUEST_EXIT_PROCESS)
         result = (GuestSyscallResult){.value = 0, .exited = GUEST_EXIT_THREAD};
     if (result.value == -LINUX_EAGAIN || result.value == -LINUX_EINPROGRESS) note_drained(task, host, machine, call);

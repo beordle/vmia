@@ -3,6 +3,8 @@
 #include "core/fs/mount_space.h"
 #include "core/fd/files.h"
 #include "core/errno_map.h"
+#include "core/event/kernel_lock.h"
+#include "core/task/task.h"
 #include "core/fs/fuse/fusefs.h"
 #include "core/instance/instance.h"
 
@@ -105,9 +107,10 @@ int kernel_mount_space_any(struct Instance *instance, KernelMountRecord *out) {
 // ---- A process's view ---------------------------------------------------------------------------
 
 // Takes entry `index` out of the table: its file system is given back to its type.
-static void remove_entry(KernelFiles *files, unsigned index) {
+static void remove_entry(KernelFsContext *files, unsigned index) {
     KernelMount *gone = &files->mounts[index];
     if (gone->type && gone->type->detach) gone->type->detach(gone->fs);
+    files->exclusive_mounts -= !gone->ops->concurrent;
     memmove(gone, gone + 1, (files->mount_count - index - 1) * sizeof(KernelMount));
     --files->mount_count;
     for (unsigned i = 0; i < files->mount_count; ++i) {
@@ -119,7 +122,7 @@ static void remove_entry(KernelFiles *files, unsigned index) {
 }
 
 // Gives back the detached mounts that the working directory is not in.
-static void purge_detached(KernelFiles *files) {
+static void purge_detached(KernelFsContext *files) {
     for (unsigned i = files->mount_count; i-- > 0;)
         if (files->mounts[i].detached && files->cwd.mount != &files->mounts[i] && files->root.mount != &files->mounts[i])
             remove_entry(files, i);
@@ -131,17 +134,29 @@ static int seen(const KernelMountRecord *records, uint32_t id) {
     return 0;
 }
 
-static int attached(const KernelFiles *files, uint32_t id) {
+static int attached(const KernelFsContext *files, uint32_t id) {
     for (unsigned i = 0; i < files->mount_count; ++i)
         if (files->mounts[i].runtime_id == id && !files->mounts[i].detached) return 1;
     return 0;
 }
 
-void kernel_files_sync(KernelFiles *files, struct Instance *instance) {
-    files = kernel_files_context(files);
+int kernel_files_concurrent(const KernelFiles *state, struct Instance *instance) {
+    const KernelFsContext *files = state->fs;
+    if (instance && instance->mounts && instance->processes &&
+        atomic_load_explicit(&instance->mounts->generation, memory_order_acquire) != files->space_seen)
+        return 0;
+    return !files->exclusive_mounts;
+}
+
+void kernel_files_sync(KernelFiles *state, struct Instance *instance) {
+    KernelFsContext *files = state->fs;
     if (!instance || !instance->mounts || !instance->processes) return;
     KernelMountSpace *space = instance->mounts;
     if (atomic_load_explicit(&space->generation, memory_order_acquire) == files->space_seen) return;
+    // A call that holds the table only for reading (KSYS_LOCK_PATH) resolves in it as it is: the
+    // dispatcher let it run so only when the table was up to date as it began (kernel_files_concurrent),
+    // so it ends as if before the change.
+    if (kernel_lock_files_shared(kernel_current)) return;
     KernelMountRecord records[KERNEL_RUNTIME_MOUNTS];
     lock(instance);
     memcpy(records, space->records, sizeof(records));
@@ -166,7 +181,7 @@ void kernel_files_sync(KernelFiles *files, struct Instance *instance) {
         // A record this process cannot attach is left out of its view, as the mounts of another
         // namespace are; the next change of the table tries again.
         if (!type || type->attach(instance, record, &fs, &ops, &root)) continue;
-        KernelMount *mount = kernel_files_mount(files, record->prefix, ops, fs, root, record->flags);
+        KernelMount *mount = kernel_files_mount(state, record->prefix, ops, fs, root, record->flags);
         if (!mount) {
             if (type->detach) type->detach(fs);
             continue;

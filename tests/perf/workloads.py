@@ -45,6 +45,12 @@ class Case:
     # The comparator configurations beyond the main ones (bench.py: SWEEP_GROUPS); a case is in
     # the wine and CPU-baseline sweeps when its group is.
     wine: bool = False
+    # The unmeasured statistics run also counts the host's mprotect calls, signals and page faults
+    # of the whole process tree (bench.py, host_counts): what a write watch costs the host.
+    host_counts: bool = False
+    # Environment the case's program runs with, on top of the runner's (every comparator gets it;
+    # the ones it does not concern ignore it).
+    env: dict = field(default_factory=dict)
 
     @property
     def group(self):
@@ -63,6 +69,20 @@ def micro(name, pin='single', unit='ns/op', na=None, wine=False, throughput=Fals
     return Case(name, 'bench', [f'{RUN}/micro', '-b', '{budget}', '-d', WORK, '-x', f'{RUN}/hello', name], 'self',
                 unit, 'higher' if throughput else 'lower', key=name, column=1, throughput=throughput, pin=pin,
                 na=na or {}, wine=wine)
+
+
+def jit(name, phase, pin='single'):
+    """A case of jit.c: its steady state (phase '') or its first operations ('-warmup')."""
+    return Case(f'jit.{name}{phase}', 'bench', [f'{RUN}/jit', '-b', '{budget}', f'jit.{name}'], 'self', 'ns/op',
+                key=f'jit.{name}{phase}', column=1, pin=pin, wine=True, host_counts=True)
+
+
+def mt(name, threads=4, env=None):
+    """A case of mt.c with THREADS threads; one thread runs the program's `name` as the reference."""
+    suffix = '' if threads == 4 else f'-{threads}t'
+    program = name.split('-')[0]
+    return Case(f'{name}{suffix}', 'bench', [f'{RUN}/mt', '-b', '{budget}', '-t', str(threads), program], 'self',
+                'ns/op', key=name, column=1, pin='all', env=env or {})
 
 
 CASES = [
@@ -95,6 +115,9 @@ CASES = [
     # Translator-bound CPU
     *[Case(f'cpu.{name}', 'bench', [f'{RUN}/calls', name, '1'], 'self', 'ms', key=name, column=-2, wine=True)
       for name in ('fib', 'dispatch', 'interp', 'unwind')],
+    # Mechanism benchmarks (calls.c): each isolates one kind of branch the translator handles.
+    *[Case(f'cpu.{name}', 'bench', [f'{RUN}/calls', name, '1'], 'self', 'ms', key=name, column=-2, wine=True)
+      for name in ('ret-mono', 'ret-poly', 'ind-fixed', 'ind-rotate', 'jcc')],
     *[Case(f'cpu.{name}', 'host', ['/usr/bin/python3', '-S', f'{HOST_RUN}/pyloop.py'], 'self', 'ms', key=name,
            column=-2) for name in ('py-calls', 'py-dicts')],
     # I/O
@@ -129,10 +152,39 @@ CASES = [
          timeout=300, repeat=5),
     Case('app.python', 'alpine', ['/usr/bin/python3', '/bench/pyloop.py'], 'wall', 'ms', timeout=300),
     Case('app.node', 'alpine', ['/usr/bin/node', '/bench/node_loop.js'], 'wall', 'ms', timeout=300, repeat=5),
+    # Code written at run time (README, "JIT"): each program times its first operations from fresh
+    # code memory (the warm-up, CASE-warmup) apart from the steady state after them (CASE).
+    *[jit(name, phase, pin='pair' if name == 'patch-mt' else 'single')
+      for name in ('patch', 'patch-mt', 'emit', 'dual') for phase in ('-warmup', '')],
+    *[Case(f'jit.node{phase}', 'alpine', ['/usr/bin/node', '/bench/node_jit.js'], 'self', 'ms',
+           key=f'node-jit{phase}', column=1, timeout=300, repeat=5, host_counts=True) for phase in ('-warmup', '')],
+    *[Case(f'jit.java{phase}', 'host', ['/usr/bin/java', '-cp', HOST_RUN, 'Jit'], 'self', 'ms',
+           key=f'java-jit{phase}', column=1, timeout=300, repeat=5, host_counts=True) for phase in ('-warmup', '')],
+    *[Case(f'jit.wasm{phase}', 'alpine', ['/usr/bin/node', '/bench/node_wasm.js'], 'self', 'ms',
+           key=f'wasm-jit{phase}', column=1, timeout=300, repeat=5, host_counts=True) for phase in ('-warmup', '')],
+    # PHP's tracing JIT; file_update_protection=0 lets OPcache cache (and so the JIT compile) the
+    # files the script has just written.
+    *[Case(f'jit.php{phase}', 'host',
+           ['/usr/bin/php', '-d', 'opcache.enable_cli=1', '-d', 'opcache.jit=tracing', '-d', 'opcache.jit_buffer_size=64M',
+            '-d', 'opcache.file_update_protection=0', f'{HOST_RUN}/php_jit.php'], 'self', 'ms',
+           key=f'php-jit{phase}', column=1, timeout=300, repeat=5, host_counts=True) for phase in ('-warmup', '')],
+]
+
+# Threads of one process that need the translator at once (README, "Threads"): mt.c, then real
+# programs whose threads do.
+CASES += [
+    mt('mt.cold-first'), mt('mt.cold'), mt('mt.cold-first', 1), mt('mt.cold', 1),
+    mt('mt.poly-warmup'), mt('mt.poly'), mt('mt.poly-warmup', 1), mt('mt.poly', 1),
+    # A few small code banks, so that the translator's code space fills and is reused meanwhile.
+    *[mt(name, env={'ELFRUN_SHADOW_BANKS': '4:1048576'}) for name in ('mt.recycle', 'mt.recycle-emit')],
+    *[Case(f'mt.java{phase}', 'host', ['/usr/bin/java', '-cp', HOST_RUN, 'Mt'], 'self', 'ms',
+           key=f'java-mt{phase}', column=1, pin='all', timeout=300, repeat=5) for phase in ('-warmup', '')],
+    *[Case(f'mt.node{phase}', 'alpine', ['/usr/bin/node', '/bench/node_mt.js'], 'self', 'ms',
+           key=f'node-mt{phase}', column=1, pin='all', timeout=300, repeat=5) for phase in ('-warmup', '')],
 ]
 
 BY_NAME = {case.name: case for case in CASES}
-GROUPS = ('start', 'sys', 'proc', 'mem', 'cpu', 'io', 'net', 'app')
+GROUPS = ('start', 'sys', 'proc', 'mem', 'cpu', 'io', 'net', 'app', 'jit', 'mt')
 
 # The CPU-baseline sweep covers the groups the baseline can change (README, "Matrix").
 SWEEP_GROUPS = ('start', 'cpu')

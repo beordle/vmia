@@ -240,7 +240,7 @@ typedef struct KernelCloneArgs {
 } KernelCloneArgs;
 ```
 
-2. `sys_clone` 的判定：带 `CLONE_VM | CLONE_THREAD` 时校验标志组合（接受的集合取三份实现的并集，逐位说明每个标志由谁负责），调用 `host->spawn_task`；不带线程标志时走 4f 的 `fork_process`。`clone3` 继续返回 `ENOSYS`。
+2. `sys_clone` 在 core 校验标志组合，线程和进程分别走现有宿主创建路径。`clone3` 也在 core 解码，接收按长度版本化的参数，把栈基址和长度转换为栈顶，并把退出信号和 TID 指针转换为同一份 clone 请求。`CLONE_CLEAR_SIGHAND` 由 core 重置子进程的私有信号处置和进程表里的 `SIGCHLD` 策略，保留显式的 `SIG_IGN`。宿主在子进程开始运行前完成复制和信号路由。core 在分配子进程之前检查其他命名空间所需的 `CAP_SYS_ADMIN`。同时请求新 user 和 PID 命名空间时，进程表先建立子进程的新 user 命名空间，再按新凭据检查 PID 命名空间权限。pidfd、指定 TID 和 cgroup 放置等扩展仍返回 `EINVAL`。
 3. `core/` 负责：分配 tid；初始化子线程的 `KernelTask`（复制掩码和 `comm`，清空待决信号和备用栈）；`CLONE_PARENT_SETTID`、`CLONE_CHILD_SETTID`、`CLONE_CHILD_CLEARTID` 的写入和保存。宿主的 `spawn_task` 只负责创建宿主线程、设置 TLS 寄存器和栈指针、从 `clone` 返回 0 处开始执行。
 4. `sys_exit`：处理 robust list（取自 `fixed_native.c:1503-1522`）、写 `clear_child_tid` 并唤醒 futex，然后调用 `host->exit_task`。`sys_exit_group` 调用进程退出。`GuestSyscallResult.exited` 和 `GUEST_EXIT_PROCESS`、`GUEST_EXIT_THREAD` 随之删除。
 5. `sys_set_tid_address`、`sys_set_robust_list`、`sys_get_robust_list` 直接读写 `KernelTask`。

@@ -4,6 +4,7 @@
 #include "../../core/host_sync.h"
 #include "core/instance/process_table.h"
 #include "core/task/sys_signal.h"
+#include "core/task/vfork.h"
 #include "core/event/waiter.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -113,11 +114,16 @@ static void signal_posted(KernelProcess *process) {
 
 // ---- HostProc -----------------------------------------------------------------------------------
 
-// Windows cannot stop a process: the stop signals do nothing. Any other default action ends it.
+// The kernel handles job stops at guest safe points.
 static void default_action(int signal) {
     if (signal == SIGSTOP_ || signal == SIGTSTP_ || signal == SIGTTIN_ || signal == SIGTTOU_) return;
     fflush(NULL);
     TerminateProcess(GetCurrentProcess(), windows_signal_exit_code(signal));
+}
+
+static void job_stopped(int signal) {
+    // Guest threads park cooperatively. The host broker stays runnable.
+    (void)signal;
 }
 
 // Posts `info` to the queue at `offset` in `mapping`, a mailbox of `size` bytes of the worker with
@@ -239,16 +245,21 @@ static void post_to_thread(KernelTask *task, void *context) {
     posting->result = kernel_signal_post(posting->process, task, HOST_SIGNAL_THREAD, posting->info);
 }
 
-// A process-directed signal goes to a thread that does not block it, the poster when it can take
-// it, as Linux's complete_signal chooses: one that comes from another process has no poster, and
-// with no receiver the kernel would carry out its default action even while every thread blocks
-// it. A thread that runs a vfork child (core/task/vfork.h) is none of the process's meanwhile. The
-// choice and the posting are made with the registry locked, so the receiver stays.
+// Prefer a thread running the target process, then an unblocked signal. A
+// suspended thread still represents the parent's mask when no other thread
+// can receive the signal. The registry lock protects the vfork records.
 static void choose_receiver(KernelTask *task, void *context) {
     Posting *posting = context;
+    KernelProcess *process = posting->process;
+    if (!kernel_vfork_thread_pending(task, process)) return;
+    KernelTask *chosen = posting->chosen;
+    int running = task->process == process;
+    int chosen_running = chosen && chosen->process == process;
     uint64_t bit = UINT64_C(1) << (posting->info->ssi_signo - 1);
-    if (task->process != posting->process) return;
-    if (!posting->chosen || ((posting->chosen->signal_mask & bit) && !(task->signal_mask & bit))) posting->chosen = task;
+    if (!chosen || running > chosen_running ||
+        (running == chosen_running && (kernel_vfork_thread_mask(chosen, process) & bit) &&
+         !(kernel_vfork_thread_mask(task, process) & bit)))
+        posting->chosen = task;
 }
 
 static void post_to_chosen(KernelTask *task, void *context) {
@@ -330,7 +341,9 @@ int64_t windows_signal_post_to(int64_t host, const LinuxSignalfdSiginfo *info) {
 // passes on to them and for execve, which ends them (core/task/sys_process.h).
 static const HostThread host_thread = {
     .wait_signal = wait_signal, .signal_posted = signal_posted, .interrupt = windows_thread_interrupt};
-static HostProc host_proc = {.default_action = default_action, .send_signal = send_signal}; // and start_exec
+static HostProc host_proc = {
+    .default_action = default_action, .send_signal = send_signal, .job_stopped = job_stopped,
+}; // and start_exec
 static const Host host = {.thread = &host_thread, .proc = &host_proc};
 
 // ---- The mailbox --------------------------------------------------------------------------------

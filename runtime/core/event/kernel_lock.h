@@ -12,7 +12,8 @@
 // sleep can never release a lock that was not taken, nor keep one that was.
 //
 // Hosts provide only the primitives (core/host_sync.h). The order in which the locks are taken
-// is the hierarchy of core/event/waiter.h: big (level 1), then mm (level 2), then files (level 4).
+// is the hierarchy of core/event/waiter.h: the host's own lock (level 1, KERNEL_LOCKS_HOST only),
+// then mm (level 2), then files (level 4), then signals.
 
 #include <stdint.h>
 
@@ -25,35 +26,53 @@ struct KernelProcess;
 // What a system call needs to hold while it runs. The class says what the call touches, not
 // which lock covers it: KernelLocks.mode turns a class into locks.
 typedef enum {
-    KSYS_LOCK_NONE,     // nothing shared: ids, constants, sched_yield, exit
+    KSYS_LOCK_NONE,     // nothing shared: ids, constants, sched_yield, exit; futex, whose word what
+                        // reads it takes a lock for (core/syscall_table.c)
     KSYS_LOCK_MM_READ,  // reads or writes guest memory; the address space must not change
     KSYS_LOCK_MM_WRITE, // changes the address space (mprotect, munmap, brk, mremap, madvise)
     KSYS_LOCK_FD,       // guest memory, and the descriptor table, mount table, cwd or umask
-    KSYS_LOCK_SIGNAL,   // guest memory, and the signal dispositions (rt_sigaction, delivery)
+    KSYS_LOCK_SIGNAL,   // guest memory, and the signal dispositions and thread list (rt_sigaction,
+                        // delivery)
     KSYS_LOCK_ALL,      // the whole process: fork, clone, execve, mmap of a file
+    // Guest memory, and the mount table, cwd, umask and descriptor table as they are: a call that
+    // resolves a path or looks at an open file without changing what the process's file state
+    // names (stat, open, getdents, getcwd), which runs beside others of its class. What it
+    // changes has locks of its own: a descriptor it adds takes the table's (GuestFdTable.lock),
+    // a directory's position its open file's (guest_file_position_lock), the caches theirs. A
+    // call of this class that finds what it may not do so (the mount namespace changed since
+    // the process last took it in, a file system or open file that is not KernelFsOps.concurrent
+    // or KernelFileOps.concurrent) returns KERNEL_RESTART_EXCLUSIVE: the dispatcher runs it again
+    // as KSYS_LOCK_FD.
+    KSYS_LOCK_PATH,
 } KernelLockClass;
+
+// What a KSYS_LOCK_PATH call returns to be run again as KSYS_LOCK_FD (no Linux errno is so large).
+enum { KERNEL_RESTART_EXCLUSIVE = -0x7fff };
 
 typedef enum {
     // The host takes its own locks around system calls; the dispatcher takes none and
     // kernel_block_begin releases nothing. A zeroed KernelProcess is in this mode, which is how
     // the workers that have not adopted KernelLocks yet run (Windows ARM64, macOS).
     KERNEL_LOCKS_HOST,
-    // Every class takes `big`: one system call runs at a time (the Linux worker; macOS's single
-    // process lock once it adopts this). `mm` is then for code that reads guest memory without
-    // `big`, such as an engine translating guest code: the host's mapping code takes it for
-    // writing around each change to the address space.
-    KERNEL_LOCKS_COARSE,
-    // Classes take `mm` (read for MM_READ, FD and SIGNAL; write for MM_WRITE and ALL) and
-    // `files` (FD, SIGNAL and ALL), each held for the whole call (the Windows x64 worker). The
-    // host's mapping code takes no lock of its own: the dispatcher holds `mm` for writing.
+    // Classes take, each for the whole call (the Linux x86-64 and Windows x64 workers):
+    //   mm       read for MM_READ and SIGNAL; write for MM_WRITE and ALL
+    //   files    read for PATH; write for FD, MM_WRITE and ALL
+    //   signals  SIGNAL and ALL
+    // `files` stands in for the read side of `mm`: everything that changes the address space
+    // holds it for writing too, so a call that holds `files` either way finds the address space
+    // as it is without taking `mm` (KERNEL_HELD_MEMORY). A path call then costs one lock, as the
+    // single process lock did, not two: two atomic operations fewer for each stat. Which calls
+    // exclude which is the same as with `mm` taken too.
+    // The host's mapping code takes no lock of its own: the dispatcher holds `mm` for writing.
     KERNEL_LOCKS_FINE,
 } KernelLocksMode;
 
 typedef struct KernelLocks {
     KernelLocksMode mode;
-    KernelMutex big;   // level 1 of core/event/waiter.h
-    KernelRwLock mm;   // level 2: the address space
-    KernelMutex files; // level 4: the descriptor and mount tables, cwd, umask, dispositions
+    KernelRwLock mm;      // level 2 of core/event/waiter.h: the address space
+    KernelRwLock files;   // level 4: the mount table, cwd, umask, and the descriptor table's
+                          // contents (what a descriptor names; GuestFdTable.lock adds one)
+    KernelMutex signals;  // after files: the signal dispositions and the thread list
     // KERNEL_LOCKS_HOST: the host's own process lock, which its threads hold around every system
     // call, as the hooks that let go of it and take it back (the ones it hands core/ objects that
     // sleep). Optional; with it, a worker thread that runs no system call (a snapshot's control
@@ -63,12 +82,20 @@ typedef struct KernelLocks {
 
 // The locks a task holds, as KernelTask.locks_held records them.
 enum {
-    KERNEL_HELD_BIG = 1u << 0,
     KERNEL_HELD_MM_READ = 1u << 1,
     KERNEL_HELD_MM_WRITE = 1u << 2,
-    KERNEL_HELD_FILES = 1u << 3,
-    KERNEL_HELD_HOST = 1u << 4, // KernelLocks.host, at level 1 like `big`
+    KERNEL_HELD_FILES = 1u << 3, // for writing
+    KERNEL_HELD_HOST = 1u << 4,  // KernelLocks.host, at level 1
+    KERNEL_HELD_FILES_READ = 1u << 5,
+    KERNEL_HELD_SIGNALS = 1u << 6,
+    // Any of these keeps the address space as it is (KERNEL_LOCKS_FINE: whatever changes it holds
+    // `files` for writing too): a thread that holds one reads guest memory without taking `mm`.
+    KERNEL_HELD_MEMORY = KERNEL_HELD_MM_READ | KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES | KERNEL_HELD_FILES_READ,
 };
+
+// Whether the task's system call holds the descriptor table and mount table only for reading
+// (KSYS_LOCK_PATH): what it may not change, it hands back with KERNEL_RESTART_EXCLUSIVE.
+int kernel_lock_files_shared(const struct KernelTask *task);
 
 // Initializes the locks of a process in `mode`, before any of its threads runs.
 void kernel_locks_init(KernelLocks *locks, KernelLocksMode mode);

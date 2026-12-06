@@ -41,6 +41,11 @@ uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *s, uintptr_t site, u
     return target->shadow_base + aarch64_offset_bytes(&target->offsets, 1);
 }
 
+uintptr_t aarch64_shadow_resolve_learn(AArch64ThreadState *s, uintptr_t site, uint64_t pc) {
+    (void)s, (void)site, (void)pc;
+    unexpected("indirect branch");
+    return 0;
+}
 uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *s, uint64_t pc, uint64_t kind) {
     (void)s, (void)pc, (void)kind;
     unexpected("trap");
@@ -59,8 +64,9 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *s, uint64_t next_pc)
     longjmp(back, 1);
 }
 
-static AArch64ShadowPage translate(uintptr_t bank, uintptr_t shadow, uint64_t guest_pc, int immutable,
-                                   uint64_t generation, const uint32_t *instructions, size_t count) {
+// The page keeps its compact offset map in itself (aarch64_page_take_offsets), so it is filled in place.
+static void translate(AArch64ShadowPage *page, uintptr_t bank, uintptr_t shadow, uint64_t guest_pc, int immutable,
+                      uint64_t generation, const uint32_t *instructions, size_t count) {
     uint32_t guest[FN_CODE_WORDS];
     for (size_t i = 0; i < FN_CODE_WORDS; ++i) guest[i] = 0xd503201fu; // nop
     memcpy(guest, instructions, count * sizeof(*instructions));
@@ -73,8 +79,8 @@ static AArch64ShadowPage translate(uintptr_t bank, uintptr_t shadow, uint64_t gu
     __builtin___clear_cache((char *)shadow, (char *)shadow + result.code_bytes);
     free(result.code);
     free(result.stub_pcs);
-    return (AArch64ShadowPage){.guest_page = guest_pc, .shadow_base = shadow, .offsets = result.offsets,
-                               .generation = generation, .immutable = immutable};
+    *page = (AArch64ShadowPage){.guest_page = guest_pc, .shadow_base = shadow, .immutable = immutable};
+    aarch64_page_take_offsets(page, result.offsets, generation);
 }
 
 static void run(uint64_t result, unsigned expected_calls) {
@@ -110,14 +116,18 @@ int main(void) {
     uint32_t branch[] = {aarch64_encode_b((GUEST_TARGET + 4 - GUEST_SOURCE) / 4)};
     uint32_t return_42[] = {0xd4200000u, 0xd2800540u, 0xd4000001u}; // brk; mov x0, #42; svc
     uint32_t return_43[] = {0xd4200000u, 0xd2800560u, 0xd4000001u}; // brk; mov x0, #43; svc
-    AArch64ShadowPage source = translate(bank, bank + FN_PAGE_SIZE, GUEST_SOURCE, 1, 1, branch, 1);
-    AArch64ShadowPage near = translate(bank, bank + 3 * FN_PAGE_SIZE, GUEST_TARGET, 0, 2, return_42, 3);
-    AArch64ShadowPage distant = translate(far, far + 3 * FN_PAGE_SIZE, GUEST_TARGET, 1, 3, return_43, 3);
+    static AArch64ShadowPage source, near, distant;
+    translate(&source, bank, bank + FN_PAGE_SIZE, GUEST_SOURCE, 1, 1, branch, 1);
+    translate(&near, bank, bank + 3 * FN_PAGE_SIZE, GUEST_TARGET, 0, 2, return_42, 3);
+    translate(&distant, far, far + 3 * FN_PAGE_SIZE, GUEST_TARGET, 1, 3, return_43, 3);
     // Exercise the 32-bit offset layout in the far case as well as the common compact layout.
-    uint32_t wide[FN_CODE_WORDS] = {0};
+    uint32_t *wide = calloc(FN_CODE_WORDS, sizeof(*wide));
+    if (!wide) unexpected("allocation");
     wide[1] = aarch64_offset_bytes(&distant.offsets, 1) / 4;
-    aarch64_offset_map_free(distant.offsets);
-    distant.offsets = (AArch64OffsetMap){.words32 = wide};
+    aarch64_page_free_offsets(&distant);
+    aarch64_page_take_offsets(&distant, (AArch64OffsetMap){.words32 = wide}, 3);
+    CHECK_EQ(distant.lookup_gen, FN_LOOKUP_GEN_NEVER);
+    CHECK_EQ(source.lookup_gen, 1);
 
     patch_site = source.shadow_base + aarch64_offset_bytes(&source.offsets, 0);
     state.saved_sp = (uintptr_t)(guest_stack + sizeof(guest_stack));
@@ -141,8 +151,9 @@ int main(void) {
     state.seen_gen = 1;
     run(42, 4); // warm immutable target close enough for the resolver to chain
 
-    aarch64_offset_map_free(source.offsets);
-    aarch64_offset_map_free(near.offsets);
+    aarch64_page_free_offsets(&source);
+    aarch64_page_free_offsets(&near);
+    aarch64_page_free_offsets(&distant);
     munmap(mapping, reserved);
     return check_result();
 }

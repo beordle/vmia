@@ -244,8 +244,7 @@ static void *start_thread(void *argument) {
 }
 
 static int64_t clone_thread(KernelTask *current, const uint64_t args[6]) {
-    if (!active_state || !args[1] || (args[0] & KERNEL_CLONE_SETTLS && args[4] >= (UINT64_C(1) << 47)))
-        return -LINUX_EINVAL;
+    if (!active_state || !args[1]) return -LINUX_EINVAL;
     int32_t tid = darwin_signal_mailbox_tid();
     if (tid < 0) return tid;
     DarwinGuestThread *thread = calloc(1, sizeof(*thread));
@@ -295,7 +294,7 @@ static int local_socket_path(enum GuestLocalOperation op, int fd, const char *pa
         int length = snprintf(name, GUEST_UNIX_PATH, "/%s", relative);
         return length < 0 || length >= GUEST_UNIX_PATH ? ENAMETOOLONG : 0;
     }
-    if (!files.cwd.mount) return EOPNOTSUPP;
+    if (!files.fs->cwd.mount) return EOPNOTSUPP;
     // The standalone worker has no abstract listeners. Clients such as libxcb
     // fall back to pathname sockets when the abstract name has no listener.
     if (path[0] == '@') return op == GUEST_LOCAL_CONNECT ? ECONNREFUSED : EOPNOTSUPP;
@@ -404,11 +403,19 @@ static int64_t fork_guest(KernelTask *current, const uint64_t args[6]) {
     if (pipe(ready)) return -linux_errno_from_posix(errno);
     DarwinPerfTask inherited = {0};
     darwin_perf_inherit(&inherited, perf_task(current), parent_tid);
+    int clear_sighand = (args[0] & KERNEL_CLONE_CLEAR_SIGHAND) != 0;
+    sigset_t previous;
+    if (clear_sighand) {
+        sigset_t all;
+        sigfillset(&all);
+        pthread_sigmask(SIG_SETMASK, &all, &previous);
+    }
     x86_shadow_lock();
     pid_t child = fork();
     int fork_error = errno;
     if (!child) x86_shadow_thread_alone(active_state);
     x86_shadow_unlock();
+    if (child && clear_sighand) pthread_sigmask(SIG_SETMASK, &previous, NULL);
     if (child < 0) {
         close(ready[0]);
         close(ready[1]);
@@ -428,11 +435,12 @@ static int64_t fork_guest(KernelTask *current, const uint64_t args[6]) {
         process.locks = (KernelLocks){.mode = KERNEL_LOCKS_FINE};
         kernel_locks_after_fork(current);
         kernel_futex_reset_after_fork(&futexes);
-        kernel_signal_on_fork(current);
+        kernel_signal_on_fork(current, args[0]);
         kernel_files_after_fork(&files, 1);
         reset_shadow(1);
         if (darwin_signal_mailbox_start(current, guest_session, guest_group)) _exit(126);
         darwin_ptrace_inherit(parent_tid, current->tid, event);
+        if (clear_sighand) pthread_sigmask(SIG_SETMASK, &previous, NULL);
         fork_child = 1;
         // A child is visible to peer signal senders before fork returns in the parent.
         char ready_byte = 1;
@@ -609,7 +617,7 @@ static int64_t operation(KernelTask *current, GuestOperation op, const uint64_t 
         if (resource && guest_socket_is_local(*resource))
             return darwin_unix_message(&sockets, op, args, import_unix_file);
     }
-    if (op >= GUEST_SOCKET && op <= GUEST_RECVMSG) return guest_socket_operation(&sockets, op, args);
+    if (op >= GUEST_SOCKET && op <= GUEST_SENDMMSG) return guest_socket_operation(&sockets, op, args);
     switch (op) {
     case GUEST_ARCH_PRCTL: return darwin_x86_arch_prctl(current->process->memory, args[0], args[1]);
     case GUEST_EXECVE: return exec_program(current, args);
@@ -775,7 +783,8 @@ static const char *init_files(const char *root_path, int writable) {
     if (darwin_perf_init()) return "cannot initialize guest perf events";
     guest_fd_table_init(&descriptors);
     host_events_init(&descriptors, &kernel_block_hooks);
-    kernel_files_init(&files, &descriptors, GUEST_X86_64, &kernel_block_hooks);
+    if (kernel_files_init(&files, &descriptors, GUEST_X86_64, &kernel_block_hooks))
+        return "cannot allocate the filesystem context";
     unsigned mount_flags = KERNEL_MOUNT_NODEV | KERNEL_MOUNT_NOSUID;
     if (!writable) mount_flags |= KERNEL_MOUNT_READ_ONLY;
     if (root_path && *root_path &&

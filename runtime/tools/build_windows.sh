@@ -44,7 +44,7 @@ runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 
 . "$runtime/tools/sources.sh"
 sources=$(runtime_target_sources "$runtime" "$target")
-cflags=$(runtime_target_cflags "$runtime" "$target")
+cflags="$(runtime_target_cflags "$runtime" "$target") ${EXTRA_CFLAGS:-}" # as build_linux.sh
 
 # shellcheck disable=SC2086 # one path per word; paths contain no spaces
 set -- "$zig_bin" cc -target "$arch-windows-gnu" -municode \

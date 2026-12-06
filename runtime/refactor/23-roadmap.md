@@ -34,20 +34,21 @@
 
 ### 1.2 并发：拆进程大锁
 
-今天 `KernelLocks`（`core/event/kernel_lock.h`）有三种模式：Linux worker 是 `COARSE`，每个 syscall 全程持有 `big`；Windows x64 是 `FINE`，但文件类调用全程持有 `files`；macOS 和 Windows ARM64 是 `HOST`，用宿主自己的锁。量出来的后果：4 个线程同时遍历目录，每项 7042 ns，单线程 1562 ns，原生 1034 ns（[18-path-resolution.md](18-path-resolution.md) 第 10 节）。
+**状态：已做（拆到路径调用并行为止，余下见下表和 90 的 "Process locks"）。** 拆之前 `KernelLocks`（`core/event/kernel_lock.h`）有三种模式：Linux worker 是 `COARSE`，每个 syscall 全程持有 `big`；Windows x64 是 `FINE`，但文件类调用全程持有 `files`；macOS 和 Windows ARM64 是 `HOST`，用宿主自己的锁。量出来的后果：4 个线程同时遍历目录，每项 7042 ns，单线程 1562 ns，原生 1034 ns（[18-path-resolution.md](18-path-resolution.md) 第 10 节）。
 
-目标：分发器不再按类别持有整段锁，改成各对象自己加锁：
+现在 `COARSE` 和 `big` 删了，Linux x86-64、Windows x64 和 macOS x86-64 是同一个 `FINE`（macOS x86-64 没有在真机上验证）；macOS ARM64 和 Windows ARM64 仍是 `HOST`；新的锁类别 `KSYS_LOCK_PATH`（路径调用、看打开文件的调用、close、fcntl 的描述符命令）只拿 `files` 的读侧，彼此并行；遇到不能并行的（不是 `concurrent` 的文件系统或打开文件、挂载命名空间变了）返回 `KERNEL_RESTART_EXCLUSIVE`，分发器放锁、按 FD 重跑。改地址空间的类别（MM_WRITE、ALL）同时拿 `files` 的写侧，所以持有 `files`（读或写）就等于持有 `mm` 的读侧（`KERNEL_HELD_MEMORY`）：PATH、FD 各只拿一把锁，单线程的系统调用和原来的一把大锁一样只做一对原子操作。Linux 上 `KernelRwLock` 是自己的 futex 读写锁（`host/posix/host_sync_host.h`，写者优先），读侧一次比较交换、一次减法，内联。数字见 18 第 10 节。
 
-| 状态 | 今天的保护 | 目标 |
-| --- | --- | --- |
-| fd 表 | `files` 或 `big` | fd 表自己的读写锁；查找无锁（引用计数加代数） |
-| 挂载表 | `files` 或 `big` | 写少读多：发布新版本，读者不加锁 |
-| cwd、umask、root | `files` 或 `big` | 原子读的小结构（cwd 是一个持有引用的路径对象） |
-| 信号处置 | `files` 或 `big` | `KernelProcess` 里一把信号锁 |
-| 地址空间 | `mm` 读写锁 | 保留 |
-| 描述的偏移和标志 | 随 fd 表 | 描述自己的锁（和 1.1 步骤 2 的记录一起做） |
+| 状态 | 拆之前的保护 | 目标 | 现在 |
+| --- | --- | --- | --- |
+| fd 表 | `files` 或 `big` | fd 表自己的读写锁；查找无锁（引用计数加代数） | 表自己的自旋锁（`GuestFdTable.lock`）管发布、关闭和标志；用打开文件的读者持引用（`guest_fd_acquire`）。替换描述符的调用（dup2、execve）仍拿 `files` 的写侧 |
+| 挂载表 | `files` 或 `big` | 写少读多：发布新版本，读者不加锁 | **偏离**：`files` 的读写锁的读侧（写者优先），不是不可变版本 |
+| cwd、umask、root | `files` 或 `big` | 原子读的小结构（cwd 是一个持有引用的路径对象） | 同上，读侧；cwd 和根的身份缓存用认领协议原子发布 |
+| 信号处置 | `files` 或 `big` | `KernelProcess` 里一把信号锁 | 已做：`KernelLocks.signals`（`files` 之后） |
+| 地址空间 | `mm` 读写锁 | 保留 | 保留 |
+| 描述的偏移和标志 | 随 fd 表 | 描述自己的锁（和 1.1 步骤 2 的记录一起做） | 被第二个进程持有的描述按种类有实例记录（1.1 步骤 2、4），偏移和标志在记录所在表的锁下读写（tmpfs 的锁、对象记录的锁字）；目录位置另有一把锁（`guest_file_position_lock`，getdents）；read、write、lseek 仍是 FD 类 |
+| dcache | 一把全局自旋锁 | — | 64 条带的桶锁，引用计数原子，`put`、`hold` 无锁 |
 
-结构改动在 `KernelLocks`、`KernelProcess`、`KernelFiles`（`core/fd/files.h`）、`core/syscall_table.c` 的 `lock` 列。和 1.1 的步骤 2 改的是同一批结构，应当一起做。
+还没做的列在 [90-known-defects.md](90-known-defects.md) 的 "Process locks"。
 
 ### 1.3 worker 瘦身
 
@@ -103,7 +104,7 @@ flowchart LR
 
 建议的执行顺序：
 
-1. **打开文件描述进实例，同时拆进程大锁**（1.1-2、1.2）。改的是同一批结构，一起做只改一次。
+1. ~~**打开文件描述进实例，同时拆进程大锁**~~（1.1-2、1.2）：已做。描述按种类进实例（tmpfs 描述、宿主描述、事件对象、FIFO 端，见 1.1）；大锁拆到路径调用并行为止，余下见 1.2。
 2. **锁表和事件对象**（1.1-4、1.1-5），然后 Windows fork 继承（1.1-3）。
 3. **快照格式 1**（1.5）。
 4. **macOS 实例**（1.1-8），需要 Mac 上配合验证；可以和 1–3 并行。

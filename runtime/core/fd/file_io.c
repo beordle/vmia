@@ -64,6 +64,9 @@ int64_t guest_stream_writev(const GuestMemory *memory, GuestFdResource resource,
 
 int64_t guest_stream_readv(const GuestMemory *memory, GuestFdResource resource, const GuestIOVec *vectors,
                            size_t count, GuestStreamTransfer transfer, const void *context) {
+    int64_t result;
+    if (resource.ops && resource.ops->read_guest &&
+        resource.ops->read_guest(resource.metadata, memory, vectors, count, &result)) return result;
     size_t bytes = 0, limit = guest_stream_limit(resource);
     for (size_t index = 0; index < count && bytes < limit; ++index) {
         size_t remaining = limit - bytes;
@@ -72,7 +75,7 @@ int64_t guest_stream_readv(const GuestMemory *memory, GuestFdResource resource, 
     if (!bytes) return 0;
     unsigned char *buffer = malloc(bytes);
     if (!buffer) return -LINUX_ENOMEM;
-    int64_t result = transfer(context, resource, buffer, bytes, 0);
+    result = transfer(context, resource, buffer, bytes, 0);
     size_t copied = 0;
     for (size_t index = 0; result > 0 && copied < (size_t)result && index < count; ++index) {
         size_t remaining = (size_t)result - copied;

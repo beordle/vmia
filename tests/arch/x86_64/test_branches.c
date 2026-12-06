@@ -37,7 +37,8 @@ static void check_xbegin(const unsigned char *insn, size_t len, int64_t rel) {
 
 // Translates the branch (`len` bytes) after `cmp rcx, 1`, at `offset` in the code buffer, then
 // runs it with `rcx`: the block leaves for `expected`, with every register the guest's. Each
-// `jmp` the engine may link (every direct exit of an immutable block but XBEGIN's) has its rel32
+// `jmp` or `jcc` the engine may link (every direct exit of an immutable block but XBEGIN's; a
+// conditional branch goes on in the block, as a superblock, and leaves with a `jcc`) has its rel32
 // at a 4-byte boundary, whatever the offset: the engine rewrites it while other threads run it,
 // with one 4-byte store, which another CPU's instruction fetch sees whole only there
 // (engine/shadow/x86_64.c, set_rel32). It once could straddle two cache lines, and a thread that
@@ -53,9 +54,9 @@ static void check_branch(const unsigned char *insn, size_t len, size_t offset, u
     CHECK_EQ(result.guest_bytes, 4 + len);
     free(result.code);
     for (size_t i = 0; i < result.exit_count; ++i) {
-        const unsigned char *site = entry + result.exits[i].patch_offset;
-        CHECK(result.exits[i].patchable && site[0] == 0xe9);
-        CHECK_EQ(((uintptr_t)site + 1) % 4, 0);
+        const unsigned char *rel = entry + result.exits[i].patch_offset;
+        CHECK(result.exits[i].patchable && (rel[-1] == 0xe9 || (rel[-2] == 0x0f && (rel[-1] & 0xf0) == 0x80)));
+        CHECK_EQ((uintptr_t)rel % 4, 0);
     }
     test_regs_in.gpr[RCX] = rcx;
     test_entry = (uintptr_t)entry;

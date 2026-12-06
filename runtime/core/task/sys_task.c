@@ -1,7 +1,12 @@
 #include "core/task/sys_task.h"
 #include "core/task/seccomp.h"
 #include "core/errno_map.h"
+#include "core/mm/mm.h"
+#include "core/task/sys_cred.h"
 #include "core/task/sys_signal.h"
+
+#include <stddef.h>
+#include <string.h>
 
 _Thread_local KernelTask *kernel_current;
 
@@ -16,23 +21,21 @@ enum {
     THREAD_REQUIRED = KERNEL_CLONE_VM | KERNEL_CLONE_FS | KERNEL_CLONE_FILES | KERNEL_CLONE_SIGHAND |
                       KERNEL_CLONE_THREAD,
     THREAD_ALLOWED = THREAD_REQUIRED | KERNEL_CLONE_SYSVSEM | KERNEL_CLONE_DETACHED | TID_FLAGS,
+    UNIMPLEMENTED_NAMESPACES = KERNEL_CLONE_NEWNS | KERNEL_CLONE_NEWCGROUP | KERNEL_CLONE_NEWUTS |
+                               KERNEL_CLONE_NEWIPC | KERNEL_CLONE_NEWNET,
+    ADMIN_NAMESPACES = UNIMPLEMENTED_NAMESPACES | KERNEL_CLONE_NEWPID,
     // A process gets copies; CLONE_VM only with CLONE_VFORK.
     PROCESS_ALLOWED = KERNEL_CSIGNAL | KERNEL_CLONE_VM | KERNEL_CLONE_VFORK | KERNEL_CLONE_SYSVSEM | KERNEL_CLONE_FS |
-                      KERNEL_CLONE_DETACHED | KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWPID | TID_FLAGS,
+                      KERNEL_CLONE_FILES | KERNEL_CLONE_SIGHAND | KERNEL_CLONE_PARENT |
+                      KERNEL_CLONE_DETACHED | KERNEL_CLONE_NEWUSER | ADMIN_NAMESPACES | TID_FLAGS,
 };
 
-int kernel_clone_decode(GuestMachine machine, const uint64_t raw[6], KernelCloneArgs *out) {
-    uint64_t flags = raw[0];
-    *out = (KernelCloneArgs){
-        .flags = flags,
-        .stack = raw[1],
-        .parent_tid = raw[2],
-        .child_tid = machine == GUEST_AARCH64 ? raw[4] : raw[3],
-        .tls = machine == GUEST_AARCH64 ? raw[3] : raw[4],
-    };
+static int clone_kind(uint64_t flags) {
     // Linux's own rules (kernel/fork.c, copy_process).
+    if ((flags & KERNEL_CSIGNAL) > 64) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_THREAD) && !(flags & KERNEL_CLONE_SIGHAND)) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_SIGHAND) && !(flags & KERNEL_CLONE_VM)) return -LINUX_EINVAL;
+    if ((flags & KERNEL_CLONE_FS) && (flags & (KERNEL_CLONE_NEWNS | KERNEL_CLONE_NEWUSER))) return -LINUX_EINVAL;
     // What this kernel does not carry out fails as what a Linux kernel built without it fails:
     // EINVAL, as copy_namespaces answers a namespace the configuration lacks. clone itself exists,
     // so ENOSYS would be wrong.
@@ -43,10 +46,78 @@ int kernel_clone_decode(GuestMachine machine, const uint64_t raw[6], KernelClone
     }
     if (flags & ~(uint64_t)PROCESS_ALLOWED) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_VM) && !(flags & KERNEL_CLONE_VFORK)) return -LINUX_EINVAL;
-    if ((flags & KERNEL_CLONE_FS) && !(flags & KERNEL_CLONE_VM)) return -LINUX_EINVAL;
+    if ((flags & (KERNEL_CLONE_FILES | KERNEL_CLONE_FS)) && !(flags & KERNEL_CLONE_VM)) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_NEWUSER) && (flags & (KERNEL_CLONE_VM | KERNEL_CLONE_VFORK))) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_NEWPID) && (flags & KERNEL_CLONE_VM)) return -LINUX_EINVAL;
     return KERNEL_TASK_PROCESS;
+}
+
+int kernel_clone_check_namespaces(const KernelTask *task, uint64_t flags) {
+    // Linux checks against the child's user namespace. When CLONE_NEWUSER is
+    // requested, creation of that namespace installs the child's credentials
+    // before the process table checks permission to create the PID namespace.
+    if ((flags & ADMIN_NAMESPACES) && !(flags & KERNEL_CLONE_NEWUSER) &&
+        !kernel_cred_effective_cap(kernel_task_cred(task), KERNEL_CAP_SYS_ADMIN))
+        return -LINUX_EPERM;
+    if (flags & UNIMPLEMENTED_NAMESPACES) return -LINUX_EINVAL;
+    if ((flags & (KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWPID)) && !kernel_cred_table(task->process))
+        return -LINUX_EINVAL;
+    return 0;
+}
+
+int kernel_clone_decode(GuestMachine machine, const uint64_t raw[6], KernelCloneArgs *out) {
+    *out = (KernelCloneArgs){
+        .flags = raw[0],
+        .stack = raw[1],
+        .parent_tid = raw[2],
+        .child_tid = machine == GUEST_AARCH64 ? raw[4] : raw[3],
+        .tls = machine == GUEST_AARCH64 ? raw[3] : raw[4],
+    };
+    return clone_kind(out->flags);
+}
+
+typedef struct {
+    uint64_t flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls;
+    uint64_t set_tid, set_tid_size, cgroup;
+} LinuxClone3Args;
+
+_Static_assert(offsetof(LinuxClone3Args, set_tid) == 64, "clone3 version 0 size");
+_Static_assert(offsetof(LinuxClone3Args, cgroup) == 80, "clone3 version 1 size");
+_Static_assert(sizeof(LinuxClone3Args) == 88, "clone3 version 2 size");
+
+int kernel_clone3_decode(const GuestMemory *memory, uint64_t address, uint64_t size, KernelCloneArgs *out) {
+    if (size > memory->page_size) return -LINUX_E2BIG;
+    if (size < offsetof(LinuxClone3Args, set_tid)) return -LINUX_EINVAL;
+    if (size > UINT64_MAX - address) return -LINUX_EFAULT;
+    LinuxClone3Args args = {0};
+    // Longer versions are accepted when every byte beyond this implementation is zero.
+    for (size_t offset = sizeof(args); offset < size;) {
+        unsigned char tail[64];
+        static const unsigned char zero[sizeof(tail)];
+        size_t count = size - offset < sizeof(tail) ? (size_t)(size - offset) : sizeof(tail);
+        if (guest_copy_in(memory, address + offset, tail, count)) return -LINUX_EFAULT;
+        if (memcmp(tail, zero, count)) return -LINUX_E2BIG;
+        offset += count;
+    }
+    size_t known = size < sizeof(args) ? (size_t)size : sizeof(args);
+    if (guest_copy_in(memory, address, &args, known)) return -LINUX_EFAULT;
+    if (args.flags & (KERNEL_CSIGNAL | KERNEL_CLONE_DETACHED)) return -LINUX_EINVAL;
+    const uint64_t conflicting = KERNEL_CLONE_SIGHAND | KERNEL_CLONE_CLEAR_SIGHAND;
+    if ((args.flags & conflicting) == conflicting) return -LINUX_EINVAL;
+    if (args.exit_signal > 64 ||
+        ((args.flags & (KERNEL_CLONE_PARENT | KERNEL_CLONE_THREAD)) && args.exit_signal)) return -LINUX_EINVAL;
+    if (args.set_tid || args.set_tid_size) return -LINUX_EINVAL;
+    if (!!args.stack != !!args.stack_size || args.stack > MM_ARENA_END ||
+        args.stack_size > MM_ARENA_END - args.stack)
+        return -LINUX_EINVAL;
+    *out = (KernelCloneArgs){
+        .flags = args.flags | args.exit_signal,
+        .stack = args.stack + args.stack_size,
+        .parent_tid = args.parent_tid,
+        .child_tid = args.child_tid,
+        .tls = args.tls,
+    };
+    return clone_kind(out->flags & ~KERNEL_CLONE_CLEAR_SIGHAND);
 }
 
 KernelCloneArgs kernel_clone_fork(int vfork) {

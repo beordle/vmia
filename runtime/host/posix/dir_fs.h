@@ -17,7 +17,7 @@
 // this walk is what keeps a path inside the directory whatever the host changes under it.
 
 #include "core/fs/dcache.h"
-#include "core/fs/fs.h"
+#include "core/fd/files.h"
 #include "core/event/waiter.h"
 
 #include <sys/types.h>

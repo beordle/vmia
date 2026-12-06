@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/wait.h>
 
 // The broker channel is inherited by fork, and each call has its own reply socket.
 static int broker_channel;
@@ -24,6 +25,19 @@ static int member_job(unsigned operation, pid_t target, JobReply *reply) {
                                   -1, reply, &file);
     if (file >= 0) close(file);
     return error;
+}
+
+static int exit_job(unsigned operation, int32_t pid, int32_t host, uint64_t identity, JobReply *reply) {
+    int file = -1;
+    int error = instance_job_call(broker_channel, (JobRequest){.operation = operation, .target = pid,
+                                 .argument = host, .exit_identity = identity}, -1, reply, &file);
+    if (file >= 0) close(file);
+    return error;
+}
+
+void darwin_instance_ack_exit(int32_t pid, int32_t host, uint64_t identity) {
+    JobReply reply;
+    (void)exit_job(JOB_INSTANCE_EXIT_ACK, pid, host, identity, &reply);
 }
 
 static int handle_call(unsigned operation, int64_t handle, int flag, int argument,
@@ -66,6 +80,36 @@ static int release_handle(Instance *instance, int64_t id) {
     return error;
 }
 
+static int hold_guarded_handle(Instance *instance, int64_t handle, int64_t *id, int64_t *lifetime) {
+    (void)instance;
+    KernelBrokerReply reply;
+    int file = -1;
+    int error = handle_call(KERNEL_BROKER_HOLD_GUARDED, handle, 0, (int)handle, &reply, &file);
+    if (error || file < 0) {
+        if (file >= 0) close(file);
+        return error ? error : -LINUX_EIO;
+    }
+    *id = reply.handle;
+    *lifetime = file;
+    return 0;
+}
+
+static int replace_guarded_handle(Instance *instance, int64_t id, int64_t handle) {
+    (void)instance;
+    KernelBrokerReply reply;
+    int file = -1;
+    int error = handle_call(KERNEL_BROKER_REPLACE_GUARDED, id, 0, (int)handle, &reply, &file);
+    if (file >= 0) close(file);
+    return error;
+}
+
+static int reap_guarded_handles(Instance *instance) {
+    (void)instance;
+    JobReply reply;
+    // The supervisor drains lifetime events before servicing broker requests.
+    return member_job(JOB_INSTANCE_DEATH_EPOCH, 0, &reply);
+}
+
 static void yield(void) { sched_yield(); }
 
 static int alive(void *context, int64_t host) {
@@ -76,10 +120,30 @@ static int alive(void *context, int64_t host) {
     return !kill((pid_t)host, 0) || errno != ESRCH;
 }
 
-// The relay publishes native readiness and applies deaths attested by the supervisor's private
-// kqueue. The supervisor never follows data from the instance mapping.
+static int import_child_exit(KernelLocalInstance *local, const KernelPidRecord *record) {
+    if (record->flags & KERNEL_PID_HOST_GONE) {
+        darwin_instance_ack_exit(record->id, (int32_t)record->host, record->identity);
+        return 0;
+    }
+    JobReply exit;
+    int error = exit_job(JOB_INSTANCE_EXIT, record->id, (int32_t)record->host, record->identity, &exit);
+    if (error) return error != EAGAIN && error != ESRCH;
+    // Import in the guest parent's worker so signal delivery can use its live
+    // threads and masks. A pending death remains available after reparenting.
+    if (record->parent && record->parent != local->processes.self) return 1;
+    int status = exit.value;
+    if (WIFSIGNALED(status)) status = (status & 0x80) | darwin_darwin_to_linux_sig(WTERMSIG(status));
+    if (darwin_guest_import_child_exit(record->id, record->host, record->identity, status,
+                                       exit.child_times.user_ns, exit.child_times.system_ns)) return 1;
+    darwin_instance_ack_exit(record->id, (int32_t)record->host, record->identity);
+    return 0;
+}
+
+// The relay publishes native readiness and imports deaths attested by the supervisor's kqueue.
+// The supervisor never follows data from the instance mapping.
 static int service_instance(void *context) {
     KernelLocalInstance *local = context;
+    darwin_guest_service_children();
     JobReply reply;
     if (!member_job(JOB_INSTANCE_DEATH_EPOCH, 0, &reply) && (uint32_t)reply.value != death_epoch) {
         int32_t ids[32], after = 0;
@@ -88,9 +152,15 @@ static int service_instance(void *context) {
         while ((count = kernel_ptable_list(&local->processes, after, 0, ids, 32)) > 0) {
             for (int i = 0; i < count; ++i) {
                 if (ids[i] == local->processes.self) continue;
+                KernelPidRecord record;
+                if (kernel_ptable_get(&local->processes, ids[i], &record) || !record.host) continue;
+                if (record.core_wait) {
+                    retry |= import_child_exit(local, &record);
+                    continue;
+                }
                 JobReply member;
                 int error = member_job(JOB_INSTANCE_MEMBER, ids[i], &member);
-                if (error == ESRCH) darwin_instance_shared_exited(local, ids[i], 0);
+                if (error == ESRCH) darwin_instance_shared_exited(local, (int32_t)record.host, 0);
                 else if (error) retry = 1;
             }
             after = ids[count - 1];
@@ -151,7 +221,16 @@ static void signal_process(void *context, int64_t host, int64_t thread, int sign
     (void)kill((pid_t)host, darwin_linux_to_darwin_sig(signal));
 }
 
-static const KernelProcessTableHost process_host = {.yield = yield, .alive = alive, .signal = signal_process};
+static void notify_parent(void *context, const KernelPidNotice *notice) {
+    KernelLocalInstance *local = context;
+    darwin_guest_child_notice(context, notice);
+    if (notice->mailbox) kernel_wake_notify(&local->wake, &local->shared->events.host_requests, GUEST_EVENT_IN);
+}
+
+static const KernelProcessTableHost process_host = {
+    .child_signal_mailbox = KERNEL_CHILD_MAILBOX_CORE_WAIT,
+    .yield = yield, .alive = alive, .signal = signal_process, .notify = notify_parent,
+};
 
 int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
     JobReply reply;
@@ -179,21 +258,25 @@ int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
     local->instance.hold_handle = hold_handle;
     local->instance.fetch_handle = fetch_handle;
     local->instance.release_handle = release_handle;
+    local->instance.hold_guarded_handle = hold_guarded_handle;
+    local->instance.replace_guarded_handle = replace_guarded_handle;
+    local->instance.reap_guarded_handles = reap_guarded_handles;
     kernel_host_ready_set_poll(&local->host_ready, host_events_poll_ready);
     kernel_wake_set_service(&local->wake, &shared->events.host_requests, service_instance, local);
     return 0;
 }
 
-void darwin_instance_shared_exited(KernelLocalInstance *local, int32_t pid, int status) {
+void darwin_instance_shared_exited(KernelLocalInstance *local, int32_t host, int status) {
     if (!local->shared) return;
-    int32_t reaped = kernel_instance_process_gone(&local->instance, pid, status, 0, 0);
-    // A namespaced child still needs its alias when its parent collects the host wait status.
-    if (reaped > 0 && !kernel_ptable_pidns_id(&local->processes, reaped))
+    int32_t reaped = kernel_instance_process_gone(&local->instance, host, status, 0, 0);
+    // Keep aliases for native wait results and SIGCHLD until the parent collects the child.
+    if (reaped == host && !kernel_ptable_pidns_id(&local->processes, reaped))
         kernel_ptable_discard(&local->processes, reaped);
 }
 
-void darwin_instance_shared_reaped(KernelLocalInstance *local, int32_t pid, int status) {
+void darwin_instance_shared_reaped(KernelLocalInstance *local, int32_t host, int status) {
     if (!local->shared) return;
-    darwin_instance_shared_exited(local, pid, status);
-    kernel_ptable_discard(&local->processes, pid);
+    int32_t guest = kernel_ptable_pid_of_host(&local->processes, host);
+    darwin_instance_shared_exited(local, host, status);
+    if (guest) kernel_ptable_discard(&local->processes, guest);
 }

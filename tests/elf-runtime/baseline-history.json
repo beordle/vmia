@@ -75,11 +75,11 @@
       },
       "fd.timerfd-one-shot": {
         "result": "PASS",
-        "time": 1796459902.379682
+        "time": 1796495301.0
       },
       "fd.timerfd-periodic": {
         "result": "PASS",
-        "time": 1796459902.379682
+        "time": 1796495301.0
       },
       "clock.nanosleep": {
         "result": "PASS",
@@ -171,7 +171,299 @@
       },
       "fd.opath-ioctl-getdents": {
         "result": "PASS",
-        "time": 1796486142.681726
+        "time": 1796489691.0
+      },
+      "net.unix-address-types": {
+        "result": "PASS",
+        "time": 1796488102.0
+      },
+      "net.unix-cmsg-truncation": {
+        "result": "PASS",
+        "time": 1796488852.0
+      },
+      "net.unix-passcred-capture": {
+        "result": "PASS",
+        "time": 1796488552.0
+      },
+      "net.unix-empty-rights": {
+        "result": "PASS",
+        "time": 1796488301.0
+      },
+      "net.unix-peercred": {
+        "result": "PASS",
+        "time": 1796488552.0
+      },
+      "net.unix-zero-recv": {
+        "result": "PASS",
+        "time": 1796494808.0
+      },
+      "net.unix-queue-ioctl": {
+        "result": "PASS",
+        "time": 1796489127.0
+      },
+      "net.unix-procfd-open": {
+        "result": "PASS",
+        "time": 1796489691.0
+      },
+      "net.unix-recvmmsg": {
+        "result": "PASS",
+        "time": 1796494808.0
+      },
+      "net.udp-recvmmsg": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.tcp-recvmmsg": {
+        "result": "PASS",
+        "time": 1796508330.13647
+      },
+      "net.inet-socket-timeout": {
+        "result": "PASS",
+        "time": 1796494808.0
+      },
+      "net.unix-socket-timeout": {
+        "result": "PASS",
+        "time": 1796494808.0
+      },
+      "net.sendmmsg": {
+        "result": "PASS",
+        "time": 1796494808.0
+      },
+      "net.socket-low-water": {
+        "result": "PASS",
+        "time": 1796495860.0
+      },
+      "net.tcp-low-water": {
+        "result": "PASS",
+        "time": 1796498809.0
+      },
+      "net.tcp-low-water-local": {
+        "result": "PASS",
+        "time": 1796495301.0
+      },
+      "net.socket-identity": {
+        "result": "PASS",
+        "time": 1796496551.0
+      },
+      "net.socket-linger": {
+        "result": "PASS",
+        "time": 1796498360.0
+      },
+      "net.tcp-queued-bytes": {
+        "result": "PASS",
+        "time": 1796499325.0
+      },
+      "net.tcp-reset-error": {
+        "result": "PASS",
+        "time": 1796499325.0
+      },
+      "net.tcp-reset-buffered": {
+        "result": "PASS",
+        "time": 1796498360.0
+      },
+      "net.tcp-inq": {
+        "result": "PASS",
+        "time": 1796508330.13647
+      },
+      "net.tcp-timestamp": {
+        "result": "PASS",
+        "time": 1796500226.0
+      },
+      "net.udp-timestamp": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-queued-datagram": {
+        "result": "PASS",
+        "time": 1796500762.0
+      },
+      "net.udp-shutdown": {
+        "result": "PASS",
+        "time": 1796501976.0
+      },
+      "net.udp-destination": {
+        "result": "PASS",
+        "time": 1796502666.0
+      },
+      "net.udp-error-ready": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-error-queued": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-queued-peer": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-rcvbuf": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-rcvbuf-maximum": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.tcp-trunc": {
+        "result": "PASS",
+        "time": 1796508764.716279
+      },
+      "net.tcp-trunc-large": {
+        "result": "PASS",
+        "time": 1796508764.716279
+      },
+      "net.tcp-receive-large": {
+        "result": "PASS",
+        "time": 1796508764.716279
+      },
+      "net.tcp-read-large": {
+        "result": "PASS",
+        "time": 1796508764.716279
+      },
+      "net.tcp-connect-state": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-connect-refusal": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-bind-lifecycle": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-refused-bind-release": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-inherited-bind-release": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-refusal-disconnect": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-inherited-listener": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-inherited-death": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-inherited-kill": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "process.waitid-events": {
+        "result": "PASS",
+        "time": 1796514254.615981
+      },
+      "process.wait-owner": {
+        "result": "PASS",
+        "time": 1796514847.139552
+      },
+      "process.wait-rusage": {
+        "result": "PASS",
+        "time": 1796515560.51599
+      },
+      "process.children-rusage": {
+        "result": "PASS",
+        "time": 1796516428.092172
+      },
+      "process.wait-clone-filter": {
+        "result": "PASS",
+        "time": 1796516844.305527
+      },
+      "process.clone-exit-signal": {
+        "result": "PASS",
+        "time": 1796516844.305527
+      },
+      "process.clone-sighand": {
+        "result": "PASS",
+        "time": 1796517570.485753
+      },
+      "process.clone-files": {
+        "result": "PASS",
+        "time": 1796518238.304938
+      },
+      "process.clone-fs": {
+        "result": "PASS",
+        "time": 1796518995.065385
+      },
+      "process.clone-fs-fork": {
+        "result": "PASS",
+        "time": 1796518995.065385
+      },
+      "process.inline-procfs": {
+        "result": "PASS",
+        "time": 1796519753.015625
+      },
+      "process.inline-procfs-shared-fds": {
+        "result": "PASS",
+        "time": 1796519753.015625
+      },
+      "process.clone-fd-resources": {
+        "result": "PASS",
+        "time": 1796519753.015625
+      },
+      "process.wait-inline": {
+        "result": "PASS",
+        "time": 1796520322.262786
+      },
+      "process.inline-sigchld": {
+        "result": "PASS",
+        "time": 1796520947.209388
+      },
+      "process.vfork-exec": {
+        "result": "PASS",
+        "time": 1796524389.480787
+      },
+      "process.vfork-exec-autoreap": {
+        "result": "PASS",
+        "time": 1796524389.480787
+      },
+      "process.fork-sigchld-policy": {
+        "result": "PASS",
+        "time": 1796524389.480787
+      },
+      "process.clone3-abi": {
+        "result": "PASS",
+        "time": 1796528555.877476
+      },
+      "process.clone3-clear-sighand": {
+        "result": "PASS",
+        "time": 1796529228.295155
+      },
+      "process.clone-namespace-permission": {
+        "result": "PASS",
+        "time": 1796529592.41598
+      },
+      "process.clone-parent": {
+        "result": "PASS",
+        "time": 1796531135.830482
+      },
+      "process.clone-parent-job-control": {
+        "result": "PASS",
+        "time": 1796533088.583033
+      },
+      "process.clone-parent-orphan-job-control": {
+        "result": "PASS",
+        "time": 1796533088.583033
+      },
+      "process.clone-parent-pid-namespace": {
+        "result": "PASS",
+        "time": 1796536992.48711
+      },
+      "process.clone-tls-x86-64": {
+        "result": "PASS",
+        "time": 1796537301.126397
+      },
+      "process.perf-trace": {
+        "result": "PASS",
+        "time": 1796537777.512305
       },
       "process.ptrace-tasks": {
         "result": "PASS",
@@ -184,15 +476,11 @@
       "process.strace-follow": {
         "result": "PASS",
         "time": 1796528151.753124
-      },
-      "process.perf-trace": {
-        "result": "PASS",
-        "time": 1796533096.293909
       }
     },
     "last_pass": {
-      "time": 1796533096.293909,
-      "finished_at": "2026-12-06T04:58:16+00:00",
+      "time": 1796537777.512305,
+      "finished_at": "2026-12-06T06:16:17+00:00",
       "commit": "-",
       "checks": 1
     }
@@ -278,13 +566,237 @@
       "core.memfd-reopen": {
         "result": "PASS",
         "time": 1796485244.062615
+      },
+      "net.tcp-reset-error": {
+        "result": "PASS",
+        "time": 1796499315.0
+      },
+      "net.tcp-reset-buffered": {
+        "result": "PASS",
+        "time": 1796498325.0
+      },
+      "net.tcp-queued-bytes": {
+        "result": "PASS",
+        "time": 1796499315.0
+      },
+      "net.socket-linger": {
+        "result": "PASS",
+        "time": 1796498325.0
+      },
+      "net.tcp-low-water": {
+        "result": "PASS",
+        "time": 1796498796.0
+      },
+      "net.tcp-inq": {
+        "result": "PASS",
+        "time": 1796508253.719847
+      },
+      "net.tcp-timestamp": {
+        "result": "PASS",
+        "time": 1796500204.0
+      },
+      "net.udp-timestamp": {
+        "result": "PASS",
+        "time": 1796505839.772046
+      },
+      "net.udp-recvmmsg": {
+        "result": "PASS",
+        "time": 1796505839.772046
+      },
+      "net.udp-queued-datagram": {
+        "result": "PASS",
+        "time": 1796500675.0
+      },
+      "net.udp-shutdown": {
+        "result": "PASS",
+        "time": 1796501953.0
+      },
+      "net.udp-destination": {
+        "result": "PASS",
+        "time": 1796502648.0
+      },
+      "net.udp-error-ready": {
+        "result": "PASS",
+        "time": 1796505839.772046
+      },
+      "net.udp-error-queued": {
+        "result": "PASS",
+        "time": 1796505839.772046
+      },
+      "net.udp-queued-peer": {
+        "result": "PASS",
+        "time": 1796505839.772046
+      },
+      "net.udp-rcvbuf": {
+        "result": "PASS",
+        "time": 1796505839.772046
+      },
+      "net.udp-rcvbuf-maximum": {
+        "result": "PASS",
+        "time": 1796505839.772046
+      },
+      "net.tcp-trunc": {
+        "result": "PASS",
+        "time": 1796508739.720087
+      },
+      "net.tcp-trunc-large": {
+        "result": "PASS",
+        "time": 1796508739.720087
+      },
+      "net.tcp-receive-large": {
+        "result": "PASS",
+        "time": 1796508739.720087
+      },
+      "net.tcp-recvmmsg": {
+        "result": "PASS",
+        "time": 1796508253.719847
+      },
+      "net.tcp-read-large": {
+        "result": "PASS",
+        "time": 1796508739.720087
+      },
+      "net.tcp-connect-state": {
+        "result": "PASS",
+        "time": 1796513331.74117
+      },
+      "net.tcp-connect-refusal": {
+        "result": "PASS",
+        "time": 1796513331.74117
+      },
+      "net.tcp-bind-lifecycle": {
+        "result": "PASS",
+        "time": 1796513331.74117
+      },
+      "net.tcp-refused-bind-release": {
+        "result": "PASS",
+        "time": 1796513331.74117
+      },
+      "net.tcp-inherited-bind-release": {
+        "result": "PASS",
+        "time": 1796513331.74117
+      },
+      "net.tcp-refusal-disconnect": {
+        "result": "PASS",
+        "time": 1796513331.74117
+      },
+      "net.tcp-inherited-listener": {
+        "result": "PASS",
+        "time": 1796513331.74117
+      },
+      "net.tcp-inherited-death": {
+        "result": "PASS",
+        "time": 1796513331.74117
+      },
+      "net.tcp-inherited-kill": {
+        "result": "PASS",
+        "time": 1796513331.74117
+      },
+      "process.waitid-events": {
+        "result": "PASS",
+        "time": 1796514248.477782
+      },
+      "process.wait-owner": {
+        "result": "PASS",
+        "time": 1796514808.489074
+      },
+      "process.wait-rusage": {
+        "result": "PASS",
+        "time": 1796515511.566134
+      },
+      "process.children-rusage": {
+        "result": "PASS",
+        "time": 1796516421.167624
+      },
+      "process.wait-clone-filter": {
+        "result": "PASS",
+        "time": 1796516800.033117
+      },
+      "process.clone-exit-signal": {
+        "result": "PASS",
+        "time": 1796516800.033117
+      },
+      "process.clone-sighand": {
+        "result": "PASS",
+        "time": 1796517543.769905
+      },
+      "process.clone-files": {
+        "result": "PASS",
+        "time": 1796518191.925728
+      },
+      "process.clone-fs": {
+        "result": "PASS",
+        "time": 1796518847.816078
+      },
+      "process.clone-fs-fork": {
+        "result": "PASS",
+        "time": 1796518847.816078
+      },
+      "process.inline-procfs": {
+        "result": "PASS",
+        "time": 1796519726.123353
+      },
+      "process.inline-procfs-shared-fds": {
+        "result": "PASS",
+        "time": 1796519726.123353
+      },
+      "process.clone-fd-resources": {
+        "result": "PASS",
+        "time": 1796519726.123353
+      },
+      "process.wait-inline": {
+        "result": "PASS",
+        "time": 1796520315.518712
+      },
+      "process.inline-sigchld": {
+        "result": "PASS",
+        "time": 1796520798.950418
+      },
+      "process.vfork-exec": {
+        "result": "PASS",
+        "time": 1796524362.60998
+      },
+      "process.vfork-exec-autoreap": {
+        "result": "PASS",
+        "time": 1796524362.60998
+      },
+      "process.fork-sigchld-policy": {
+        "result": "PASS",
+        "time": 1796524362.60998
+      },
+      "process.clone3-abi": {
+        "result": "PASS",
+        "time": 1796528440.107239
+      },
+      "process.clone3-clear-sighand": {
+        "result": "PASS",
+        "time": 1796529218.65937
+      },
+      "process.clone-namespace-permission": {
+        "result": "PASS",
+        "time": 1796529585.096281
+      },
+      "process.clone-parent": {
+        "result": "PASS",
+        "time": 1796531102.90395
+      },
+      "process.clone-parent-job-control": {
+        "result": "PASS",
+        "time": 1796531885.446851
+      },
+      "process.clone-parent-orphan-job-control": {
+        "result": "PASS",
+        "time": 1796531885.446851
+      },
+      "process.clone-parent-pid-namespace": {
+        "result": "PASS",
+        "time": 1796537024.314567
       }
     },
     "last_pass": {
-      "time": 1796485244.062615,
-      "finished_at": "2026-12-05T15:40:44+00:00",
-      "commit": "bb8b3fb0aa2f197d4a2e3838332e50b5eebfa9a5",
-      "checks": 5
+      "time": 1796537024.314567,
+      "finished_at": "2026-12-06T06:03:44+00:00",
+      "commit": "-",
+      "checks": 1
     }
   },
   "linux-worker-x86_64": {
@@ -343,11 +855,11 @@
       },
       "fd.timerfd-one-shot": {
         "result": "PASS",
-        "time": 1796459902.379682
+        "time": 1796495301.0
       },
       "fd.timerfd-periodic": {
         "result": "PASS",
-        "time": 1796459902.379682
+        "time": 1796495301.0
       },
       "clock.nanosleep": {
         "result": "PASS",
@@ -443,12 +955,300 @@
       },
       "fd.opath-ioctl-getdents": {
         "result": "PASS",
-        "time": 1796486142.681726
+        "time": 1796489691.0
+      },
+      "net.unix-address-types": {
+        "result": "PASS",
+        "time": 1796488102.0
+      },
+      "net.unix-cmsg-truncation": {
+        "result": "PASS",
+        "time": 1796488852.0
+      },
+      "net.unix-passcred-capture": {
+        "result": "PASS",
+        "time": 1796488552.0
+      },
+      "net.unix-empty-rights": {
+        "result": "PASS",
+        "time": 1796488301.0
+      },
+      "net.unix-peercred": {
+        "result": "PASS",
+        "time": 1796488552.0
+      },
+      "net.unix-zero-recv": {
+        "result": "PASS",
+        "time": 1796494808.0
+      },
+      "net.unix-queue-ioctl": {
+        "result": "PASS",
+        "time": 1796489127.0
+      },
+      "net.unix-procfd-open": {
+        "result": "PASS",
+        "time": 1796489691.0
+      },
+      "net.unix-recvmmsg": {
+        "result": "PASS",
+        "time": 1796494808.0
+      },
+      "net.udp-recvmmsg": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.tcp-recvmmsg": {
+        "result": "PASS",
+        "time": 1796508330.13647
+      },
+      "net.inet-socket-timeout": {
+        "result": "PASS",
+        "time": 1796494808.0
+      },
+      "net.unix-socket-timeout": {
+        "result": "PASS",
+        "time": 1796494808.0
+      },
+      "net.sendmmsg": {
+        "result": "PASS",
+        "time": 1796494808.0
+      },
+      "net.socket-low-water": {
+        "result": "PASS",
+        "time": 1796495860.0
+      },
+      "net.tcp-low-water": {
+        "result": "PASS",
+        "time": 1796498809.0
+      },
+      "net.tcp-low-water-local": {
+        "result": "PASS",
+        "time": 1796495301.0
+      },
+      "net.socket-identity": {
+        "result": "PASS",
+        "time": 1796496551.0
+      },
+      "net.socket-linger": {
+        "result": "PASS",
+        "time": 1796498360.0
+      },
+      "net.tcp-queued-bytes": {
+        "result": "PASS",
+        "time": 1796499325.0
+      },
+      "net.tcp-reset-error": {
+        "result": "PASS",
+        "time": 1796499325.0
+      },
+      "net.tcp-reset-buffered": {
+        "result": "PASS",
+        "time": 1796498360.0
+      },
+      "net.tcp-inq": {
+        "result": "PASS",
+        "time": 1796508330.13647
+      },
+      "net.tcp-timestamp": {
+        "result": "PASS",
+        "time": 1796500226.0
+      },
+      "net.udp-timestamp": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-queued-datagram": {
+        "result": "PASS",
+        "time": 1796500762.0
+      },
+      "net.udp-shutdown": {
+        "result": "PASS",
+        "time": 1796501976.0
+      },
+      "net.udp-destination": {
+        "result": "PASS",
+        "time": 1796502666.0
+      },
+      "net.udp-error-ready": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-error-queued": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-queued-peer": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-rcvbuf": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.udp-rcvbuf-maximum": {
+        "result": "PASS",
+        "time": 1796506239.439325
+      },
+      "net.tcp-trunc": {
+        "result": "PASS",
+        "time": 1796508764.716279
+      },
+      "net.tcp-trunc-large": {
+        "result": "PASS",
+        "time": 1796508764.716279
+      },
+      "net.tcp-receive-large": {
+        "result": "PASS",
+        "time": 1796508764.716279
+      },
+      "net.tcp-read-large": {
+        "result": "PASS",
+        "time": 1796508764.716279
+      },
+      "net.tcp-connect-state": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-connect-refusal": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-bind-lifecycle": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-refused-bind-release": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-inherited-bind-release": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-refusal-disconnect": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-inherited-listener": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-inherited-death": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "net.tcp-inherited-kill": {
+        "result": "PASS",
+        "time": 1796513349.034975
+      },
+      "process.waitid-events": {
+        "result": "PASS",
+        "time": 1796514254.615981
+      },
+      "process.wait-owner": {
+        "result": "PASS",
+        "time": 1796514847.139552
+      },
+      "process.wait-rusage": {
+        "result": "PASS",
+        "time": 1796515560.51599
+      },
+      "process.children-rusage": {
+        "result": "PASS",
+        "time": 1796516428.092172
+      },
+      "process.wait-clone-filter": {
+        "result": "PASS",
+        "time": 1796516844.305527
+      },
+      "process.clone-exit-signal": {
+        "result": "PASS",
+        "time": 1796516844.305527
+      },
+      "process.clone-sighand": {
+        "result": "PASS",
+        "time": 1796517570.485753
+      },
+      "process.clone-files": {
+        "result": "PASS",
+        "time": 1796518238.304938
+      },
+      "process.clone-fs": {
+        "result": "PASS",
+        "time": 1796518995.065385
+      },
+      "process.clone-fs-fork": {
+        "result": "PASS",
+        "time": 1796518995.065385
+      },
+      "process.inline-procfs": {
+        "result": "PASS",
+        "time": 1796519753.015625
+      },
+      "process.inline-procfs-shared-fds": {
+        "result": "PASS",
+        "time": 1796519753.015625
+      },
+      "process.clone-fd-resources": {
+        "result": "PASS",
+        "time": 1796519753.015625
+      },
+      "process.wait-inline": {
+        "result": "PASS",
+        "time": 1796520322.262786
+      },
+      "process.inline-sigchld": {
+        "result": "PASS",
+        "time": 1796520947.209388
+      },
+      "process.vfork-exec": {
+        "result": "PASS",
+        "time": 1796524389.480787
+      },
+      "process.vfork-exec-autoreap": {
+        "result": "PASS",
+        "time": 1796524389.480787
+      },
+      "process.fork-sigchld-policy": {
+        "result": "PASS",
+        "time": 1796524389.480787
+      },
+      "process.clone3-abi": {
+        "result": "PASS",
+        "time": 1796528555.877476
+      },
+      "process.clone3-clear-sighand": {
+        "result": "PASS",
+        "time": 1796529228.295155
+      },
+      "process.clone-namespace-permission": {
+        "result": "PASS",
+        "time": 1796529592.41598
+      },
+      "process.clone-parent": {
+        "result": "PASS",
+        "time": 1796531135.830482
+      },
+      "process.clone-parent-job-control": {
+        "result": "PASS",
+        "time": 1796533088.583033
+      },
+      "process.clone-parent-orphan-job-control": {
+        "result": "PASS",
+        "time": 1796533088.583033
+      },
+      "process.clone-parent-pid-namespace": {
+        "result": "PASS",
+        "time": 1796536992.48711
+      },
+      "process.clone-tls-x86-64": {
+        "result": "PASS",
+        "time": 1796537301.126397
       }
     },
     "last_pass": {
-      "time": 1796486142.681726,
-      "finished_at": "2026-12-05T15:55:42+00:00",
+      "time": 1796537301.126397,
+      "finished_at": "2026-12-06T06:08:21+00:00",
       "commit": "-",
       "checks": 1
     }
@@ -483,11 +1283,11 @@
       },
       "fd.epoll-eventfd": {
         "result": "PASS",
-        "time": 1796485239.191892
+        "time": 1796495298.987131
       },
       "net.tcp-http": {
         "result": "PASS",
-        "time": 1796485239.191892
+        "time": 1796495298.987131
       },
       "thread.pthread-tls-join": {
         "result": "PASS",
@@ -499,7 +1299,7 @@
       },
       "process.fork-exec": {
         "result": "PASS",
-        "time": 1796436202.083331
+        "time": 1796521732.77938
       },
       "objects.scm-tmpfs": {
         "result": "PASS",
@@ -511,7 +1311,7 @@
       },
       "objects.scm-epoll": {
         "result": "PASS",
-        "time": 1796436202.083331
+        "time": 1796495298.987131
       },
       "isolation.host-boundary": {
         "result": "PASS",
@@ -587,11 +1387,11 @@
       },
       "fd.timerfd-one-shot": {
         "result": "PASS",
-        "time": 1796459946.215337
+        "time": 1796495298.987131
       },
       "fd.timerfd-periodic": {
         "result": "PASS",
-        "time": 1796459946.215337
+        "time": 1796495298.987131
       },
       "clock.nanosleep": {
         "result": "PASS",
@@ -600,13 +1400,245 @@
       "clock.nanosleep-absolute": {
         "result": "PASS",
         "time": 1796460677.894715
+      },
+      "net.tcp-low-water": {
+        "result": "PASS",
+        "time": 1796498797.533959
+      },
+      "net.tcp-low-water-local": {
+        "result": "PASS",
+        "time": 1796495867.311077
+      },
+      "net.socket-identity": {
+        "result": "PASS",
+        "time": 1796496552.012767
+      },
+      "net.socket-linger": {
+        "result": "PASS",
+        "time": 1796498350.975287
+      },
+      "net.tcp-queued-bytes": {
+        "result": "PASS",
+        "time": 1796499316.796815
+      },
+      "net.tcp-reset-error": {
+        "result": "PASS",
+        "time": 1796499316.796815
+      },
+      "net.tcp-reset-buffered": {
+        "result": "PASS",
+        "time": 1796498350.975287
+      },
+      "net.tcp-inq": {
+        "result": "PASS",
+        "time": 1796508337.655484
+      },
+      "net.tcp-timestamp": {
+        "result": "FAIL",
+        "time": 1796500228.241331
+      },
+      "net.udp-timestamp": {
+        "result": "PASS",
+        "time": 1796506199.216871
+      },
+      "net.udp-recvmmsg": {
+        "result": "PASS",
+        "time": 1796506199.216871
+      },
+      "net.udp-queued-datagram": {
+        "result": "PASS",
+        "time": 1796500691.17969
+      },
+      "net.udp-shutdown": {
+        "result": "PASS",
+        "time": 1796501969.058363
+      },
+      "net.udp-destination": {
+        "result": "PASS",
+        "time": 1796502660.897818
+      },
+      "net.udp-error-ready": {
+        "result": "PASS",
+        "time": 1796506199.216871
+      },
+      "net.udp-error-queued": {
+        "result": "PASS",
+        "time": 1796506199.216871
+      },
+      "net.udp-queued-peer": {
+        "result": "PASS",
+        "time": 1796506199.216871
+      },
+      "net.udp-rcvbuf": {
+        "result": "PASS",
+        "time": 1796506199.216871
+      },
+      "net.udp-rcvbuf-maximum": {
+        "result": "PASS",
+        "time": 1796506199.216871
+      },
+      "net.tcp-trunc": {
+        "result": "PASS",
+        "time": 1796508757.765349
+      },
+      "net.tcp-trunc-large": {
+        "result": "PASS",
+        "time": 1796508757.765349
+      },
+      "net.tcp-receive-large": {
+        "result": "PASS",
+        "time": 1796508757.765349
+      },
+      "net.tcp-recvmmsg": {
+        "result": "PASS",
+        "time": 1796508337.655484
+      },
+      "net.tcp-read-large": {
+        "result": "PASS",
+        "time": 1796508757.765349
+      },
+      "net.tcp-connect-state": {
+        "result": "PASS",
+        "time": 1796513333.867306
+      },
+      "net.tcp-connect-refusal": {
+        "result": "PASS",
+        "time": 1796513333.867306
+      },
+      "net.tcp-bind-lifecycle": {
+        "result": "PASS",
+        "time": 1796513333.867306
+      },
+      "net.tcp-refused-bind-release": {
+        "result": "PASS",
+        "time": 1796513333.867306
+      },
+      "net.tcp-inherited-bind-release": {
+        "result": "PASS",
+        "time": 1796513333.867306
+      },
+      "net.tcp-refusal-disconnect": {
+        "result": "PASS",
+        "time": 1796513333.867306
+      },
+      "net.tcp-inherited-listener": {
+        "result": "PASS",
+        "time": 1796513333.867306
+      },
+      "net.tcp-inherited-death": {
+        "result": "PASS",
+        "time": 1796513333.867306
+      },
+      "net.tcp-inherited-kill": {
+        "result": "PASS",
+        "time": 1796513333.867306
+      },
+      "process.waitid-events": {
+        "result": "PASS",
+        "time": 1796514294.909312
+      },
+      "process.wait-owner": {
+        "result": "PASS",
+        "time": 1796514842.193538
+      },
+      "process.wait-rusage": {
+        "result": "PASS",
+        "time": 1796531282.095123
+      },
+      "process.children-rusage": {
+        "result": "PASS",
+        "time": 1796531282.095123
+      },
+      "process.wait-clone-filter": {
+        "result": "PASS",
+        "time": 1796516888.452576
+      },
+      "process.clone-exit-signal": {
+        "result": "FAIL",
+        "time": 1796516888.727915
+      },
+      "process.clone-sighand": {
+        "result": "FAIL",
+        "time": 1796517566.424984
+      },
+      "process.clone-files": {
+        "result": "FAIL",
+        "time": 1796518232.910123
+      },
+      "process.clone-fs": {
+        "result": "PASS",
+        "time": 1796519860.804226
+      },
+      "process.clone-fs-fork": {
+        "result": "FAIL",
+        "time": 1796518982.395023
+      },
+      "process.inline-procfs": {
+        "result": "PASS",
+        "time": 1796519860.804226
+      },
+      "process.inline-procfs-shared-fds": {
+        "result": "PASS",
+        "time": 1796519860.804226
+      },
+      "process.clone-fd-resources": {
+        "result": "PASS",
+        "time": 1796519860.804226
+      },
+      "process.wait-inline": {
+        "result": "PASS",
+        "time": 1796521732.781913
+      },
+      "process.inline-sigchld": {
+        "result": "PASS",
+        "time": 1796521732.781913
+      },
+      "process.vfork-exec": {
+        "result": "PASS",
+        "time": 1796531283.002508
+      },
+      "process.vfork-exec-autoreap": {
+        "result": "PASS",
+        "time": 1796524485.421369
+      },
+      "process.fork-sigchld-policy": {
+        "result": "PASS",
+        "time": 1796531283.002508
+      },
+      "process.clone3-abi": {
+        "result": "PASS",
+        "time": 1796531283.002508
+      },
+      "process.clone3-clear-sighand": {
+        "result": "PASS",
+        "time": 1796529220.400679
+      },
+      "process.clone-namespace-permission": {
+        "result": "PASS",
+        "time": 1796529586.830225
+      },
+      "process.clone-parent": {
+        "result": "PASS",
+        "time": 1796531274.161174
+      },
+      "process.clone-parent-job-control": {
+        "result": "PASS",
+        "time": 1796532874.989612
+      },
+      "process.clone-parent-orphan-job-control": {
+        "result": "FAIL",
+        "time": 1796532874.989612
+      },
+      "process.clone-parent-pid-namespace": {
+        "result": "PASS",
+        "time": 1796536983.018218
       }
     },
     "last_pass": {
-      "time": 1796485239.191892,
-      "finished_at": "2026-12-05T15:40:39+00:00",
-      "commit": "bb8b3fb0aa2f197d4a2e3838332e50b5eebfa9a5",
-      "checks": 6
+      "time": 1796536983.018218,
+      "finished_at": "2026-12-06T06:03:03+00:00",
+      "commit": "-",
+      "checks": 1
     }
   },
   "macos-rosetta": {
@@ -685,7 +1717,7 @@
       },
       "clock.sleep": {
         "result": "PASS",
-        "time": 1796483478.954311
+        "time": 1796519080.491775
       },
       "fd.timerfd-one-shot": {
         "result": "PASS",
@@ -697,11 +1729,39 @@
       },
       "clock.nanosleep": {
         "result": "PASS",
-        "time": 1796460666.593022
+        "time": 1796519080.491775
       },
       "clock.nanosleep-absolute": {
         "result": "PASS",
-        "time": 1796460666.593022
+        "time": 1796519080.491775
+      },
+      "process.clone3-clear-sighand": {
+        "result": "PASS",
+        "time": 1796529313.493065
+      },
+      "process.clone-namespace-permission": {
+        "result": "PASS",
+        "time": 1796529586.355922
+      },
+      "process.clone-parent": {
+        "result": "FAIL",
+        "time": 1796531207.460435
+      },
+      "process.clone-parent-job-control": {
+        "result": "FAIL",
+        "time": 1796531887.044912
+      },
+      "process.clone-parent-orphan-job-control": {
+        "result": "FAIL",
+        "time": 1796531887.044912
+      },
+      "process.clone-tls-x86-64": {
+        "result": "PASS",
+        "time": 1796537866.669172
+      },
+      "process.perf-trace": {
+        "result": "PASS",
+        "time": 1796537866.669172
       },
       "process.ptrace-tasks": {
         "result": "PASS",
@@ -714,17 +1774,13 @@
       "process.strace-follow": {
         "result": "PASS",
         "time": 1796537016.995474
-      },
-      "process.perf-trace": {
-        "result": "PASS",
-        "time": 1796537016.995474
       }
     },
     "last_pass": {
-      "time": 1796537016.995474,
-      "finished_at": "2026-12-06T06:03:36+00:00",
-      "commit": "18901a21abc18ef6eb2dc286e770a80b57ed0e96",
-      "checks": 4
+      "time": 1796537866.669172,
+      "finished_at": "2026-12-06T06:17:46+00:00",
+      "commit": "d68ea0894bd79ec1f43a6cab0f378d2337ce6636",
+      "checks": 2
     }
   },
   "windows-crossover": {
@@ -819,11 +1875,11 @@
       },
       "fd.timerfd-one-shot": {
         "result": "PASS",
-        "time": 1796459905.667417
+        "time": 1796495256.021859
       },
       "fd.timerfd-periodic": {
         "result": "PASS",
-        "time": 1796459905.667417
+        "time": 1796495256.021859
       },
       "clock.nanosleep": {
         "result": "PASS",
@@ -915,12 +1971,300 @@
       },
       "fd.opath-ioctl-getdents": {
         "result": "PASS",
-        "time": 1796486169.839257
+        "time": 1796489618.312564
+      },
+      "net.unix-address-types": {
+        "result": "PASS",
+        "time": 1796488083.485038
+      },
+      "net.unix-cmsg-truncation": {
+        "result": "PASS",
+        "time": 1796488793.065666
+      },
+      "net.unix-passcred-capture": {
+        "result": "PASS",
+        "time": 1796488528.321852
+      },
+      "net.unix-empty-rights": {
+        "result": "PASS",
+        "time": 1796488289.904398
+      },
+      "net.unix-peercred": {
+        "result": "PASS",
+        "time": 1796488528.321852
+      },
+      "net.unix-zero-recv": {
+        "result": "PASS",
+        "time": 1796494802.076086
+      },
+      "net.unix-queue-ioctl": {
+        "result": "PASS",
+        "time": 1796489107.728227
+      },
+      "net.unix-procfd-open": {
+        "result": "PASS",
+        "time": 1796489618.312564
+      },
+      "net.unix-recvmmsg": {
+        "result": "PASS",
+        "time": 1796494802.076086
+      },
+      "net.udp-recvmmsg": {
+        "result": "PASS",
+        "time": 1796506245.459273
+      },
+      "net.tcp-recvmmsg": {
+        "result": "PASS",
+        "time": 1796508343.140581
+      },
+      "net.inet-socket-timeout": {
+        "result": "PASS",
+        "time": 1796494802.076086
+      },
+      "net.unix-socket-timeout": {
+        "result": "PASS",
+        "time": 1796494802.076086
+      },
+      "net.sendmmsg": {
+        "result": "PASS",
+        "time": 1796494802.076086
+      },
+      "net.socket-low-water": {
+        "result": "PASS",
+        "time": 1796495854.274739
+      },
+      "net.tcp-low-water": {
+        "result": "PASS",
+        "time": 1796498803.442001
+      },
+      "net.tcp-low-water-local": {
+        "result": "PASS",
+        "time": 1796495256.021859
+      },
+      "net.socket-identity": {
+        "result": "PASS",
+        "time": 1796496541.669548
+      },
+      "net.socket-linger": {
+        "result": "PASS",
+        "time": 1796498343.108691
+      },
+      "net.tcp-queued-bytes": {
+        "result": "PASS",
+        "time": 1796499322.355102
+      },
+      "net.tcp-reset-error": {
+        "result": "PASS",
+        "time": 1796499322.355102
+      },
+      "net.tcp-reset-buffered": {
+        "result": "FAIL",
+        "time": 1796498343.108691
+      },
+      "net.tcp-inq": {
+        "result": "PASS",
+        "time": 1796508343.140581
+      },
+      "net.tcp-timestamp": {
+        "result": "FAIL",
+        "time": 1796500214.148242
+      },
+      "net.udp-timestamp": {
+        "result": "PASS",
+        "time": 1796506245.459273
+      },
+      "net.udp-queued-datagram": {
+        "result": "PASS",
+        "time": 1796500708.264398
+      },
+      "net.udp-shutdown": {
+        "result": "PASS",
+        "time": 1796501973.57569
+      },
+      "net.udp-destination": {
+        "result": "PASS",
+        "time": 1796502664.931728
+      },
+      "net.udp-error-ready": {
+        "result": "PASS",
+        "time": 1796506245.459273
+      },
+      "net.udp-error-queued": {
+        "result": "PASS",
+        "time": 1796506245.459273
+      },
+      "net.udp-queued-peer": {
+        "result": "PASS",
+        "time": 1796506245.459273
+      },
+      "net.udp-rcvbuf": {
+        "result": "PASS",
+        "time": 1796506245.459273
+      },
+      "net.udp-rcvbuf-maximum": {
+        "result": "PASS",
+        "time": 1796506245.459273
+      },
+      "net.tcp-trunc": {
+        "result": "PASS",
+        "time": 1796508768.186641
+      },
+      "net.tcp-trunc-large": {
+        "result": "PASS",
+        "time": 1796508768.186641
+      },
+      "net.tcp-receive-large": {
+        "result": "PASS",
+        "time": 1796508768.186641
+      },
+      "net.tcp-read-large": {
+        "result": "PASS",
+        "time": 1796508768.186641
+      },
+      "net.tcp-connect-state": {
+        "result": "PASS",
+        "time": 1796513334.896281
+      },
+      "net.tcp-connect-refusal": {
+        "result": "PASS",
+        "time": 1796513334.896281
+      },
+      "net.tcp-bind-lifecycle": {
+        "result": "PASS",
+        "time": 1796513334.896281
+      },
+      "net.tcp-refused-bind-release": {
+        "result": "PASS",
+        "time": 1796513334.896281
+      },
+      "net.tcp-inherited-bind-release": {
+        "result": "PASS",
+        "time": 1796513334.896281
+      },
+      "net.tcp-refusal-disconnect": {
+        "result": "PASS",
+        "time": 1796513334.896281
+      },
+      "net.tcp-inherited-listener": {
+        "result": "PASS",
+        "time": 1796513334.896281
+      },
+      "net.tcp-inherited-death": {
+        "result": "PASS",
+        "time": 1796513334.896281
+      },
+      "net.tcp-inherited-kill": {
+        "result": "PASS",
+        "time": 1796513334.896281
+      },
+      "process.waitid-events": {
+        "result": "PASS",
+        "time": 1796514250.684136
+      },
+      "process.wait-owner": {
+        "result": "PASS",
+        "time": 1796514847.644879
+      },
+      "process.wait-rusage": {
+        "result": "PASS",
+        "time": 1796515619.89377
+      },
+      "process.children-rusage": {
+        "result": "PASS",
+        "time": 1796516426.803063
+      },
+      "process.wait-clone-filter": {
+        "result": "PASS",
+        "time": 1796516842.947921
+      },
+      "process.clone-exit-signal": {
+        "result": "PASS",
+        "time": 1796516842.947921
+      },
+      "process.clone-sighand": {
+        "result": "PASS",
+        "time": 1796517568.7116
+      },
+      "process.clone-files": {
+        "result": "PASS",
+        "time": 1796518236.866258
+      },
+      "process.clone-fs": {
+        "result": "PASS",
+        "time": 1796518995.684392
+      },
+      "process.clone-fs-fork": {
+        "result": "PASS",
+        "time": 1796518995.684392
+      },
+      "process.inline-procfs": {
+        "result": "PASS",
+        "time": 1796519709.976832
+      },
+      "process.inline-procfs-shared-fds": {
+        "result": "PASS",
+        "time": 1796519709.976832
+      },
+      "process.clone-fd-resources": {
+        "result": "PASS",
+        "time": 1796519709.976832
+      },
+      "process.wait-inline": {
+        "result": "PASS",
+        "time": 1796520321.893638
+      },
+      "process.inline-sigchld": {
+        "result": "PASS",
+        "time": 1796520974.001813
+      },
+      "process.vfork-exec": {
+        "result": "PASS",
+        "time": 1796524461.268778
+      },
+      "process.vfork-exec-autoreap": {
+        "result": "PASS",
+        "time": 1796524461.268778
+      },
+      "process.fork-sigchld-policy": {
+        "result": "PASS",
+        "time": 1796524461.268778
+      },
+      "process.clone3-abi": {
+        "result": "PASS",
+        "time": 1796528559.014502
+      },
+      "process.clone3-clear-sighand": {
+        "result": "PASS",
+        "time": 1796529252.521042
+      },
+      "process.clone-namespace-permission": {
+        "result": "PASS",
+        "time": 1796529612.604457
+      },
+      "process.clone-parent": {
+        "result": "PASS",
+        "time": 1796531126.470129
+      },
+      "process.clone-parent-job-control": {
+        "result": "PASS",
+        "time": 1796533026.084895
+      },
+      "process.clone-parent-orphan-job-control": {
+        "result": "PASS",
+        "time": 1796533026.084895
+      },
+      "process.clone-parent-pid-namespace": {
+        "result": "PASS",
+        "time": 1796536979.362417
+      },
+      "process.clone-tls-x86-64": {
+        "result": "PASS",
+        "time": 1796537487.929712
       }
     },
     "last_pass": {
-      "time": 1796486169.839257,
-      "finished_at": "2026-12-05T15:56:09+00:00",
+      "time": 1796537487.929712,
+      "finished_at": "2026-12-06T06:11:27+00:00",
       "commit": "-",
       "checks": 1
     }

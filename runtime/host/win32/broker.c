@@ -7,6 +7,7 @@
 #include "socket_handoff.h"
 #include "snapshot.h"
 #include "core/instance/broker.h"
+#include "core/net/socket.h"
 #include "../../core/errno_map.h"
 
 #include <bcrypt.h>
@@ -132,8 +133,9 @@ static uint64_t time_ns(FILETIME time) {
 }
 
 // Member `pid` ended. Its guest process ends in the table with the wait status its exit code
-// says, unless its worker ended it there itself. A member the broker could not open in time (it
-// ended before the port's message was read, and no handle kept it) is reported killed.
+// says. The table keeps any larger CPU counters sampled while the worker was alive. A member
+// the broker could not open in time (it ended before the port's message was read, and no handle
+// kept it) is reported killed.
 static void member_ended(DWORD pid) {
     AcquireSRWLockExclusive(&broker.lock);
     Member *member = find(pid);
@@ -264,10 +266,8 @@ static int copy_socket(uintptr_t socket, void *context) {
                ? -linux_errno_from_wsa(WSAGetLastError()) : 0;
 }
 
-static void drop_socket(uintptr_t socket) { closesocket((SOCKET)socket); }
-
 static void reap_sockets(Instance *instance) {
-    kernel_broker_socket_reap(&broker.sockets, instance->objects, drop_socket);
+    kernel_broker_socket_reap(&broker.sockets, instance->objects, host_socket_close);
 }
 
 typedef struct {
@@ -361,8 +361,8 @@ static DWORD WINAPI serve_connection(void *argument) {
                     KernelBrokerSocketRole role = request.operation == KERNEL_BROKER_PIN_SOCKET
                                                       ? KERNEL_BROKER_SOCKET_CONTROL : KERNEL_BROKER_SOCKET_DATA;
                     error = kernel_broker_socket_pin(&broker.sockets, &broker.instance.objects, request.handle,
-                                                     guest, role, socket, drop_socket);
-                    if (error) drop_socket(socket);
+                                                     guest, role, socket, host_socket_close);
+                    if (error) host_socket_close(socket);
                 }
             }
             response.reply = (KernelBrokerReply){.error = error, .handle = -1};

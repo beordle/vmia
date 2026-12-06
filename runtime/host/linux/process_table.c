@@ -36,19 +36,21 @@ static int wait_children(void *context, KernelTask *task, _Atomic uint32_t *even
     return host->blocking_syscall(task, SYS_futex, args) == -LINUX_EINTR ? -LINUX_EINTR : 0;
 }
 
-// Wakes the parent's waits, and sends it the notice's SIGCHLD unless the host has: the host sends
-// it to a process's host parent, which is the one reporting the change when it is the guest
-// parent too. Otherwise (an orphan the broker reaped, whose guest parent is pid 1 or a subreaper)
-// the table's siginfo goes as it is, but for its code, which travels in si_errno: the host queues
-// a signal for another process only with a negative si_code (linux_signals_catch undoes it). Called by
-// the workers and the broker alike.
+// Core has already made SIGCHLD pending. The native signal wakes the recipient's
+// watch thread, even when the guest and host parents are different.
 static void notify_parent(void *context, const KernelPidNotice *notice) {
     (void)context;
     syscall(SYS_futex, (uint32_t *)notice->events, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
-    if (!notice->signal || notice->host == getpid() || notice->host <= 0) return;
-    LinuxSignalfdSiginfo info = notice->info;
-    info.ssi_signo = (uint32_t)notice->signal;
-    linux_signals_queue(HOST_SIGNAL_PROCESS, (pid_t)notice->host, 0, &info);
+    if (notice->host <= 0) return;
+    if (notice->child_receiver)
+        syscall(SYS_tgkill, notice->host, notice->child_receiver, SIGCHLD);
+    if (notice->signal && notice->signal != SIGCHLD)
+        linux_signals_queue(HOST_SIGNAL_PROCESS, (pid_t)notice->host, 0, &notice->info);
+}
+
+static void receive_children(void *context) {
+    (void)context;
+    if (kernel_current) linux_signals_receive_child(kernel_current->process, kernel_current);
 }
 
 // This worker's host children, reaped as they end, stop or continue: what the table learns from
@@ -121,7 +123,8 @@ static pid_t fork_host(KernelFiles *files) {
 // one sent to it as soon as the parent has its pid: the host's signals stay blocked until the
 // child's queues are cleared (kernel_signal_on_fork), so such a signal reaches the child's after
 // that. `files` are the open files the child inherits, which hear of the fork, or NULL.
-pid_t linux_process_fork(LinuxProcessHost *process_host, KernelFiles *files, KernelTask *task, int32_t pid) {
+pid_t linux_process_fork(LinuxProcessHost *process_host, KernelFiles *files, KernelTask *task, int32_t pid,
+                         uint64_t flags) {
     sigset_t all, previous;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &previous);
@@ -129,10 +132,11 @@ pid_t linux_process_fork(LinuxProcessHost *process_host, KernelFiles *files, Ker
     pid_t host = fork_host(files);
     int error = errno;
     if (!host) {
+        process_host->instance->processes->lock_host = getpid();
         pthread_mutex_init(&reaper.lock, NULL);
         pthread_cond_init(&reaper.forked, NULL);
         reaper.running = reaper.forked_since = 0;
-        kernel_signal_on_fork(task);
+        kernel_signal_on_fork(task, flags);
     } else if (host > 0) {
         kernel_ptable_set_host(process_host->instance->processes, pid, host, 0);
         reaper.forked_since = 1;
@@ -171,5 +175,7 @@ static int64_t post_signal(const KernelSignalTarget *target, int to_thread, cons
 }
 
 const KernelProcessTableHost linux_process_table_host = {
-    .yield = yield_host, .alive = linux_host_alive, .wait = wait_children, .collect = reap_host_children,
-    .notify = notify_parent, .signal = send_kernel_signal, .post_signal = post_signal};
+    .child_signal_mailbox = KERNEL_CHILD_MAILBOX_ALL, .yield = yield_host, .alive = linux_host_alive,
+    .wait = wait_children,
+    .collect = reap_host_children, .notify = notify_parent, .receive = receive_children,
+    .signal = send_kernel_signal, .post_signal = post_signal};

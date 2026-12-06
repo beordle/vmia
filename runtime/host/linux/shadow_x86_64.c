@@ -18,10 +18,13 @@
 #include "../../abi/x86_64/context.h"
 #include "../../arch/x86_64/shadow_abi.h"
 #include "../../core/errno_map.h"
+#include "core/event/kernel_lock.h"
+#include "core/task/task.h"
 #include "../../engine/shadow/x86_64.h"
 
 #include <asm/prctl.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <ucontext.h>
@@ -263,6 +266,43 @@ static int protect_page(uint64_t page, int writable) {
     return mprotect((void *)(uintptr_t)page, PAGE_BYTES, PROT_READ | (writable ? PROT_WRITE : 0)) ? -1 : 0;
 }
 
+// The view of guest memory the engine replays stores to watched pages through
+// (X86ShadowHost.write_guest): /proc/self/mem, whose writes reach pages this process mapped
+// read-only (the kernel's FOLL_FORCE), without a protection change. Opened again in a forked
+// child, whose own memory the parent's file does not show. The engine calls write_guest with its
+// lock held, which a fork holds too (shadow_init). A single aligned write of up to 8 bytes was
+// not seen torn by a concurrent reader (refactor/perf-shadow.md, "JIT"), though the kernel does not
+// promise it.
+static struct {
+    int fd;
+    pid_t pid;
+} self_mem = {-1, 0};
+
+static int open_self_mem(void) {
+    if (self_mem.fd >= 0) close(self_mem.fd);
+    self_mem.fd = open("/proc/self/mem", O_RDWR | O_CLOEXEC);
+    self_mem.pid = getpid();
+    return self_mem.fd >= 0 ? 0 : -1;
+}
+
+static int write_guest(uint64_t address, const void *bytes, size_t size) {
+    if (self_mem.pid != getpid() && open_self_mem()) return -1;
+    return pwrite(self_mem.fd, bytes, size, (off_t)address) == (ssize_t)size ? 0 : -1;
+}
+
+// Whether write_guest writes a read-only page here: some kernels refuse /proc/self/mem's writes
+// (proc_mem.force_override=never), and some environments have no /proc.
+static int write_guest_works(void) {
+    unsigned char *page = mmap(NULL, PAGE_BYTES, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED) return 0;
+    const uint64_t probe = 0x0123456789abcdefu;
+    uint64_t seen = 0;
+    int works = !open_self_mem() && !write_guest((uintptr_t)page + 8, &probe, sizeof(probe));
+    if (works) memcpy(&seen, page + 8, sizeof(seen));
+    munmap(page, PAGE_BYTES);
+    return works && seen == probe;
+}
+
 static _Noreturn void fault(uint64_t guest_rip, X86ShadowFault kind) {
     (void)guest_rip;
     if (kind == X86_SHADOW_FAULT_INTERNAL) _exit(EXIT_WORKER_FAILURE);
@@ -277,8 +317,24 @@ static int random_bytes(void *buffer, size_t size) {
     return getrandom(buffer, size, 0) == (ssize_t)size ? 0 : -1;
 }
 
-static void lock_memory(void) { linux_memory_read_lock(engine.space); }
-static void unlock_memory(void) { linux_memory_read_unlock(engine.space); }
+// The engine reads guest memory under the address space's lock, which a thread inside a system call
+// holds already when its class took it (core/event/kernel_lock.h): the engine's own lock on a
+// fork (pthread_atfork, below) and code invalidated by a change to the address space. Taking it
+// again there would be a read lock of a lock the thread holds for writing, or one taken after
+// `files`, which stands in for it (KERNEL_HELD_MEMORY), out of order. Whether the thread
+// holds it does not change between a lock and its unlock.
+static int holds_memory(void) {
+    const KernelTask *task = kernel_current;
+    return task && (task->locks_held & KERNEL_HELD_MEMORY);
+}
+
+static void lock_memory(void) {
+    if (!holds_memory()) linux_memory_read_lock(engine.space);
+}
+
+static void unlock_memory(void) {
+    if (!holds_memory()) linux_memory_read_unlock(engine.space);
+}
 
 // A host signal handler's interrupted registers, which struct sigcontext lists in GuestContext's
 // order, and back.
@@ -300,8 +356,17 @@ static X86ThreadState *thread_state(LinuxGuestThread *thread) {
 
 static void on_fault(int signal, siginfo_t *info, void *context) {
     enum { RFLAGS_TF = 0x100, RFLAGS_AC = 0x40000 };
-    if (signal == SIGSEGV && info->si_code == SEGV_ACCERR && x86_shadow_write_fault((uintptr_t)info->si_addr))
-        return; // a write watch: the write is retried on a writable page
+    if (signal == SIGSEGV && info->si_code == SEGV_ACCERR) {
+        // A write watch: the engine did the store (the thread goes on after it), or the write is
+        // retried on a writable page.
+        GuestContext regs;
+        host_registers(&regs, context);
+        fpregset_t fp = ((const ucontext_t *)context)->uc_mcontext.fpregs;
+        const unsigned char(*xmm)[16] = fp ? (const unsigned char(*)[16])(const void *)fp->_xmm : NULL;
+        int watch = x86_shadow_write_fault((uintptr_t)info->si_addr, &regs, xmm);
+        if (watch == X86_WRITE_REPLAYED) set_host_registers(context, &regs);
+        if (watch) return;
+    }
     // Guest code that sets RFLAGS.AC with POPF (HotSpot's 486 test toggles it and reads it back)
     // turns on alignment checks for the engine's code too, which then faults with #AC on its
     // first unaligned access. The engine does not check alignment for the guest: AC is cleared
@@ -369,6 +434,36 @@ static void shadow_kick(LinuxGuestThread *thread);
 // X86ShadowHost.kick. The engine only kicks threads it lists, which have not detached yet.
 static void shadow_kick_state(X86ThreadState *state) { shadow_kick(((ShadowThread *)state)->thread); }
 
+// ELFRUN_SHADOW_PERFMAP: perf's map of translated code (X86ShadowHost.name_code), which perf reads
+// for code that no file backs: /tmp/perf-PID.map of the worker's process, opened as the engine
+// starts. A forked child opens its own as it names code; where it cannot, its names go on to the
+// parent's map.
+static struct {
+    int fd;
+    pid_t pid;
+} perf_map = {.fd = -1};
+
+static void perf_map_open(void) {
+    char path[64];
+    pid_t pid = getpid();
+    snprintf(path, sizeof(path), "/tmp/perf-%d.map", (int)pid);
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    if (perf_map.fd >= 0) close(perf_map.fd);
+    perf_map.fd = fd;
+    perf_map.pid = pid;
+}
+
+static void name_code(uintptr_t start, size_t size, const char *name) {
+    if (perf_map.pid != getpid()) perf_map_open();
+    if (perf_map.fd < 0) return;
+    char line[128];
+    int length = snprintf(line, sizeof(line), "%lx %zx %s\n", (unsigned long)start, size, name);
+    if (length > 0 && (size_t)length < sizeof(line) && write(perf_map.fd, line, (size_t)length) < 0) {
+        // A profile only misses the name.
+    }
+}
+
 // After a guest fork, in the child: the forking thread is the only one, and the engine's lock,
 // which it took for the fork, is let go.
 static void fork_child(void) {
@@ -382,6 +477,7 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
     engine.safe_point = config->safe_point;
     engine.sent_signal = config->sent_signal;
     engine.print_stats = getenv("ELFRUN_SHADOW_STATS") != NULL;
+    if (getenv("ELFRUN_SHADOW_PERFMAP")) perf_map_open();
     const X86ShadowHost host = {
         .memory = &config->space->memory,
         .lock_memory = lock_memory,
@@ -393,12 +489,14 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
         .commit_code = commit_code,
         .writable_code = writable_code,
         .protect_page = protect_page,
+        .write_guest = write_guest_works() ? write_guest : NULL,
         .fault = fault,
         .safe_point = config->safe_point ? safe_point : NULL,
         .kick = config->safe_point ? shadow_kick_state : NULL,
         .policy = config->insn_policy,
         .insn = {.random = random_bytes},
         .trace = getenv("ELFRUN_SHADOW_TRACE") != NULL,
+        .name_code = perf_map.fd >= 0 ? name_code : NULL,
     };
     if (x86_shadow_init(&host)) return "cannot start the shadow engine";
     // The worker forks (guest fork): the child must not inherit the engine's lock held. Both

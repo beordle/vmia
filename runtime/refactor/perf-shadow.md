@@ -19,7 +19,7 @@
   - （`run.sh`）每项跑 3 次取最快值。AOT 先跑一遍填缓存（不计时），之后的运行从缓存加载。
   - `forks.c`：父进程 fork N 个（默认 16）子进程，每个跑一点 C 库代码后挂起；全部就绪后对整个进程树求和（`tests/perf/memory.py`）：`rss`、`pss`、`private`（私有页）和 `commit`（私有可写映射的大小，即 Linux 计入 `Committed_AS` 的部分）。`committed_delta` 是启动前后系统 `Committed_AS` 的差，受机器上其他进程干扰，只作旁证。
 - **引擎统计**：`X86ShadowStats` 新增 `bank_bytes_reserved`、`bank_bytes_committed`、`metadata_bytes`（块、链接、写监视页记录占用的堆内存；查找表另有固定 1 MiB）、`lookups`（引擎 C 代码里的查找次数）和 `indirect_misses`（翻译代码的内联探测落空、进入 `x86_64_shadow_dispatch_indirect` 的次数）。`x86_shadow_print_stats` 打印一行；Linux worker 在 `ELFRUN_SHADOW_STATS` 设置时于 guest 调用 `exit_group` 前打印，Windows worker 的 `--stats` 改为调用同一函数。
-- 内联探测命中（单元格命中、查找表命中）不计数：计数要在翻译代码里加内存写，会改变被测对象。这台虚拟机不暴露硬件 PMU（`perf` 只有 `cpu-clock` 采样，`bench.py run --perf-record` 用它），分支预测失败率无法直接读到，下文的结论来自对照实验。
+- 正常构建不数内联探测的命中（单元格命中、查找表命中）：计数要在翻译代码里加内存写，会改变被测对象。单独的计数版构建数它们，只用来读命中率（第 8 步）。这台虚拟机不暴露硬件 PMU（`perf` 只有 `cpu-clock` 采样，`bench.py run --perf-record` 用它，第 8 步起它按 perf map 把样本分到块体、查找和桩），分支预测失败率无法直接读到，下文的结论来自对照实验。
 
 测量机器：4 核 Intel Xeon 2.3 GHz 虚拟机，16 GiB 内存。同一机器上还有其他任务在跑，时间有约 ±10% 的噪声；下面每组数字都是同一时段内连续测得的。
 
@@ -78,7 +78,8 @@
 - **代码银行 64 MiB 预先 RWX 提交**：属实，Windows worker（`VirtualAlloc(MEM_RESERVE|MEM_COMMIT)`）和 Linux worker（`mmap` 匿名 RWX）都是如此；第 1 步已改。
 - **fork 快照**：`windows/fork.c` 只快照 guest 区域，不含银行（见上）。
 - **"每个 RET 和间接分支都走一个共享的查找分发器，宿主返回地址预测永远不命中"**：与现在的代码不符。RET 和间接跳转先探测本站点的内联单元格（银行尾部，每个站点一个），落空再以无标志位的 `lea`/`jrcxz` 探测 64K 项的无锁查找表，二者都在翻译代码里内联，最后以 `jmp [rsp-160]` 跳到目标块；只有两者都落空才进 `x86_64_shadow_dispatch_indirect`。`indirect_misses` 在 `calls` 全部四个负载上只有 98 次（共约 5000 万次返回和间接调用）。`jmp [mem]` 走的是间接分支预测器（BTB），不是返回栈，但对单态或少态站点预测得很好。实测 fib（每个节点一次 call/ret）的额外开销约 0.5 ns 每对 call/ret。
-- **aarch64 每页 16 KiB 的 `offset_map`**、**AOT 缓存读回私有内存**：属实，见第 3、4 步。
+- **aarch64 每页 16 KiB 的 `offset_map`**、**AOT 缓存读回私有内存**：当时属实，见第 3、4 步（aarch64 现在按 1 KiB 区域翻译，偏移表通常是 288 字节的紧凑布局）。
+- 上面那条"共享的查找分发器"对 x86-64 不成立，对 aarch64 当时成立：BR、BLR、RET 都经 bank 头里共用的一条 `br`。第 7 步已改。
 
 ## 第 2 步：返回预测（实验，未采纳）
 
@@ -149,17 +150,23 @@
 
 ## 第 4 步：aarch64 页元数据
 
-aarch64 引擎（macOS 的 `fixed_native.c`、Windows ARM64 的 `aarch64_worker.c`）每翻译一个 16 KiB guest 页，除代码外还分配：4096 项 `uint32_t` 的 `offset_map`（16 KiB）、冷桩的 `stub_pcs`（每个桩 8 字节）和 guest 页的完整副本 `snapshot`（16 KiB）。副本有两个用途：翻译从副本读（guest 可能同时改写页），以及以后再翻译同一页时判断内容是否没变、可以复用旧翻译。
+（本节按现在的代码重写；最初的版本写于两套 aarch64 引擎还各自独立、按 16 KiB 页翻译的时候，那里的数字和"offset_map 没有缩小"的结论都已过时。）
 
-- **不可写页不再保留副本**：guest 不能写的页（`immutable`：整页可执行、不可写，也不是共享映射）直接从 guest 内存翻译，只保留 32 字节的 SHA-256 摘要用于复用判断；可写页照旧。判断集中在 `aarch64_page_same_source`，两个 worker 共用。每个代码页（几乎都是只读的库和程序代码）省 16 KiB，页元数据从约 32 KiB 降到约 16 KiB。macOS 当时的另一套 `guest_code.c`（逐字槽位翻译，已随原地执行删除）有自己的副本。
-- **offset_map 没有缩小**：`shadow_entry.S` 的间接分支查找直接用 `ldr w17, [offset_map, 页内偏移]` 取 4 字节字节偏移。一页翻译最多 `FN_MAX_PAGE_WORDS` = 98304 个字，字节偏移和字偏移都超出 `uint16_t`，单纯换类型不行。可行的设计是两级表：每 64 个 guest 字一个 `uint32_t` 基址（64 项，256 字节），加 4096 项 `uint16_t` 的组内字偏移（64 条 guest 指令最多展开成 64 × 24 个字，远小于 65536），共 8.25 KiB，省一半；代价是查找路径多三四条指令和一个寄存器，以及 `aarch64_shadow_guest_pc` 和 macOS 故障路径里的二分查找改成按组查找。这要改汇编热路径，而这里只能编译检查（check B/D/G/H），不能运行，所以只记录设计。新的单元测试 `tests/arch/aarch64/test_page_metadata.c`（check X 运行）已经固定了它依赖的不变量：`offset_map` 严格递增、以 0 开始、都在主代码区内，并且 `aarch64_shadow_guest_pc` 能把每个偏移映射回原 guest 字。
+现在 macOS（`host/darwin/fixed_native.c`）和 Windows ARM64（`worker/win32_aarch64.c`）共用一个引擎 `engine/shadow/aarch64.c`，翻译单位是 1 KiB 的区域（`FN_CODE_SHIFT` = 10，256 条 guest 指令；页保护仍按宿主页，macOS 上是 16 KiB）。每个翻译区域（`AArch64ShadowPage`）除代码外有：
 
-内存（按页计算，未能在 aarch64 上实测）：
+- **偏移表**（guest 字 → 翻译里的字偏移，`AArch64OffsetMap`）：三种布局只取一种。紧凑布局 `AArch64CompactOffsets` 每 16 个 guest 字一个 `uint16_t` 基址加每字一个 `uint8_t` 组内增量，共 288 字节，只要每组 16 条指令的翻译不超过 255 个字（几乎总是）；否则整表 `uint16_t`（512 字节），翻译超过 65535 个字时 `uint32_t`（1 KiB）。紧凑表直接嵌在 `AArch64ShadowPage` 开头（`aarch64_page_take_offsets`，见第 7 步），翻译代码里的查找按页地址读它，不再多一次指针加载；另两种布局单独分配，由 bank 头里的查找（`shadow_entry.S` 的 `fn_bank_offset`）读取。`aarch64_shadow_guest_pc` 和 `aarch64_shadow_guest_pc_exact` 对三种布局都按 `aarch64_offset_bytes` 二分。
+- **冷桩表** `stub_pcs`：每个冷桩 8 字节（起始偏移、guest 字），故障和信号时把桩里的宿主 pc 映射回 guest 指令。第 7 步之后调用、返回、间接分支、系统调用和陷入的桩也登记在这里。
+- **来源**：guest 不能写的区域（`immutable`：整区可执行、不可写，也不是可被别处写的共享映射）直接从 guest 内存翻译，只保留 32 字节 SHA-256 摘要，用于以后判断能否复用旧翻译；可写区域保留 1 KiB 副本，从副本翻译（guest 可能同时改写）。判断在 `aarch64_page_same_source`。
 
-| 每个翻译页 | 之前 | 之后 |
-| --- | --- | --- |
-| 不可写页 | offset_map 16 KiB + 副本 16 KiB + stub_pcs | offset_map 16 KiB + 32 字节摘要 + stub_pcs |
-| 可写页 | 同上 | 不变 |
+内存（按 1 KiB 区域计算，未能在 aarch64 硬件上实测）：
+
+| 每个翻译区域 | 元数据 |
+| --- | --- |
+| 不可写，紧凑偏移表（常见情况） | 结构体约 450 字节（含嵌入的 288 字节偏移表和 32 字节摘要）+ stub_pcs |
+| 可写，紧凑偏移表 | 同上 + 1 KiB 副本 |
+| 非紧凑偏移表 | 再加 512 字节或 1 KiB 的偏移表 |
+
+`tests/arch/aarch64/test_page_metadata.c`（check X）固定了这些不变量：偏移严格递增、以 0 开始、都在主代码区内，`aarch64_shadow_guest_pc` 能把每个偏移和每个桩映射回原 guest 字，展开过大的区域退回 `uint16_t` 布局。
 
 ## 第 5 步：映射的每个镜像都提前翻译
 
@@ -203,6 +210,404 @@ aarch64 引擎（macOS 的 `fixed_native.c`、Windows ARM64 的 `aarch64_worker.
 
 剩下的：python 的之后两行；冷启动仍比 shadow 多约一倍（glibc 21 对 10 ms），多出的是为后台作业复制和哈希镜像代码、与 guest 争 CPU 的后台线程和退出时 fork 副本；Windows 没有 `run_apart`，退出时等后台翻译做完。
 
+## 第 7 步：aarch64 的调用、返回和间接分支
+
+对应分析报告《动态二进制翻译性能优化》（`reports/动态二进制翻译性能优化.md`）的第 1、4 项和第 8 项的 aarch64 部分。**只验证了正确性（编译检查和 qemu-aarch64 下的单元测试），还没有在真实 ARM 硬件（Apple Silicon、Windows ARM64）上计时**；下面的"预期"都是推断。
+
+之前：guest 的 BR、BLR、RET 都把目标放进 x26，跳到所在 bank 头部共用的查找（`FN_BANK_INDIRECT`），以同一条 `br x16` 结束，所有间接分支共用一个预测项；BL 和 BLR 先用 `movz/movk` 把 guest 返回地址写进 x30 再跳转，RET 也走那条 `br`，宿主的返回地址栈完全用不上。
+
+寄存器沿用现有约定（`shadow_abi.h` 开头有完整说明）：x18 是平台寄存器，从不碰，guest 的 x18 在线程状态里（虚拟）；x26 是引擎的临时寄存器；x27 是 `fixed_bias`；x28 指向 `AArch64ThreadState`；guest 的 x26–x28 也是虚拟的。查找借用 x16、x17，先存进 `FN_SCRATCH0/1`。宿主不能为线程打开 Arm 的影子栈（GCS），因为翻译代码的 `ret` 不回到它自己的 `bl`。
+
+**每个分支自己的查找（第 1 项）**。BR、BLR、RET 在页代码里只是一条分支，跳到页代码之后它自己的桩（`shadow_emit.c` 的 `emit_site_stubs`）。桩内联查找（`emit_lookup`，约 24 条指令，注释里有完整序列）：按 `FN_TABLE_BASE` 取区域指针（地址依赖保证看到发布前写入的页内容，不需要 `ldar`）、比较 guest 区域、比较页的 `lookup_gen` 和线程的 `seen_gen`、从嵌在页开头的紧凑偏移表算出目标、加上 `shadow_base`，最后以它自己的 `br x26`（RET 是 `ret x26`）结束。少见情况仍交给 bank 头：`FN_BANK_HIT`（线程还没和这页同步过，要先 `isb`；或页的偏移表不紧凑，此时 `lookup_gen` 是 `FN_LOOKUP_GEN_NEVER`，永远走这里），`FN_BANK_MISS`（表里没有，交给引擎）。
+
+**调用变成宿主调用（第 1 项）**。guest 的 BL 和 BLR 在页代码里是一条宿主 `bl`，跳到自己的桩，于是宿主 x30 和硬件返回地址栈里是 `bl` 的下一条，也就是 guest 下一条指令翻译的开头。桩把 x30 改成 guest 返回地址（guest 在 x30 里看到的永远是它自己的返回地址：宿主地址只在 `bl` 和桩的头几条指令之间存在，那里不是安全点，异步信号不会在那里停下），然后 BL 直接跳到目标（不可写页的页内目标是页内分支，否则经交叉桩，可链接），BLR 做上面的内联查找。`BLR x30` 的目标在 `bl` 之前存进 `FN_BRANCH_TARGET`。guest 的 RET 以宿主 `ret` 结束，返回到 guest 返回地址的翻译，正好是硬件返回地址栈预测的地址。
+
+**返回栈（第 4 项，参照 Box64 和 FEX）**。每个线程在 `AArch64ThreadState` 里有 64 项的环（`FN_RET_STACK`，每项 16 字节：guest 返回地址、它的翻译的宿主地址；`FN_RET_TOP` 是最新一项的字节偏移，所以线程状态不需要特别对齐）。调用的桩在改 x30 之前把这一对压进环（8 条指令加 `movz/movk`）。`RET xN` 的桩先比较环顶的 guest 地址和 xN（`orr x26, x26, xN, lsl #63` 让奇数的 xN 永远不匹配，奇数 guest 地址因此可作"作废"标记）：相同就弹出并 `ret` 到环里的宿主地址（15 条指令，两次依赖加载）；不同就把环顶标为作废（不弹出，作废项不会被任何返回弹过，所以更早的项也一并失效，等于 O(1) 清空），再做内联查找。经虚拟寄存器或 xzr 的 RET 只查找。正确性不依赖环与 guest 栈同步：每一项都是"guest 地址 → 它的翻译"，只要这个翻译还在就是对的。所以失配（被调用者返回到别处、经别的寄存器返回、longjmp 越过多层栈帧）只是走查找，递归深于 64 层时环回绕，留下的项仍然是对的。
+
+环里的宿主地址在引擎丢弃或替换翻译、退役 bank 时过期：这些地方设置 `returns_stale`，在本次操作释放引擎锁之前 `drop_return_stacks` 把所有正在翻译代码里运行（pinned）的线程的环全部标为作废，并把 `return_gen` 加一；其他线程下次进入翻译代码时（`pin_entry`）比较自己的 `ret_gen` 后清空。这和页表项的失效同在一次加锁操作里完成，所以与 guest 通过内存同步的线程不会再返回进旧代码；bank 只在所有线程重新进入之后才释放，那时它们的环已经清空。fork 的子进程同样重来。另外，恢复的上下文如果不是从上次保存处继续（信号处理函数、sigreturn、重启的系统调用、新线程、新程序，见 `aarch64_shadow_load_context`），环也清空：这时 guest 的栈或调用关系变了。
+
+**出口移出热代码，分支可达性（第 8 项的 aarch64 部分）**。系统调用（`SVC #0`）和各种陷入（BRK、非 Linux 的 SVC、翻译器不支持或 guest CPU 没有的指令）原来在页代码里展开成最多七个字，现在也只是一条 `b` 到自己的桩。翻译代码到 bank 头的每条 `b` 都检查 ±128 MiB，超出则翻译失败而不是跳错；引擎在编译期断言 bank（不可写代码 64 MiB、可写代码 1 MiB）在 `b` 的范围内、一次翻译的预留（`FN_MAX_TRANSLATION_WORDS`，每条 guest 指令 64 个字，RET 的桩最长，47 个字）在 CBZ/B.cond 的 ±1 MiB 内，所以不需要跳板（veneer）。链接直接分支本来就检查 `b` 的范围。
+
+**翻译器版本**。aarch64 的翻译从不持久化（没有 AOT 缓存，快照也不保存引擎的翻译，见 `core/snapshot/snapshot.h`），所以没有翻译器版本或构建标识需要递增；改变的只是同一次运行里的代码格式。
+
+测试（check X，`tests/arch/run.sh aarch64`，guest 程序在 qemu-aarch64 的 cortex-a57、neoverse-n1、max 三种 CPU 上运行）：
+
+- `tests/arch/aarch64/guest_call_return.c`：测试自带一个最小引擎，按需翻译用汇编写的 guest 程序，分三种页（不可写、可写、非紧凑偏移表）各跑一遍：匹配的调用和返回、3000 层的递归（跨两个区域互相调用）、被调用者返回到别处和经别的寄存器返回、setjmp 之后 50 层深的 longjmp 再继续调用、在调用链最深处丢弃全部翻译（旧代码覆盖成 UDF，环若没清空就会执行 UDF 而崩溃；去掉清空确实崩溃）、经 x9、x16、x17、x18、x26、x30 的 BLR 跳到 256 个目标、经 x16、x17、x26、x30 的 BR 跳表；检查结果、x30 里的 guest 返回地址（BL 和 BLR x30 之后）、x15–x17、NZCV、sp，以及热身后不再调用引擎；清空页表后，60 层和 1000 层的递归只有一次引擎调用（返回到没有对应调用的 `guest_exit`），即返回全部由环完成。
+- `tests/arch/aarch64/test_page_metadata.c`：调用点在页代码里是一条宿主 `bl`、其余是一条 `b`，桩的开头（压环、弹环、虚拟寄存器的读取）和结尾（`ret x26`/`br x26`），桩能映射回 guest 指令；系统调用和陷入是一条 `b`；bank 头超出 ±128 MiB 时翻译失败。
+- 原有的 `guest_branch_dispatch.c`（bank 头的直接分支路径，含 `uint32_t` 偏移表）、`guest_isa.c`（陷入在自己的 pc 停下）、`guest_safe_point.c` 照常通过。
+
+在真实硬件上计时（尚未做）。在第 7 步之前的提交（`f0ce8a3`）和之后各构建一次 worker，用 `zig cc -target aarch64-linux-musl -O2 -static tests/perf/calls.c -o calls` 构建 guest 程序：
+
+- Apple Silicon：`sh runtime/build.sh OUT`，然后 `hyperfine --warmup 3 -N 'OUT/elfrun run calls fib' 'OUT/elfrun run calls dispatch' 'OUT/elfrun run calls interp' 'OUT/elfrun run calls unwind'`（`calls` 自己也打印各负载的耗时）；`ELFRUN_SYSCALL_STATS=1` 打出 `indirect_misses`，应与之前相同。分支失配用 Instruments 的 CPU Counters 对比 `BRANCH_INDIR_MISPRED_NONSPEC`、`BRANCH_RET_INDIR_MISPRED_NONSPEC`。
+- Windows ARM64：`sh runtime/tools/build_windows.sh OUT --arch aarch64 --zig ZIG`，在 Windows ARM64 上 `hyperfine --warmup 3 -N 'OUT\elfrun-arm64.exe run calls fib'`（其余负载同上），失配用 WPR 的 PMU 源（`wpr -pmcsources` 列出的 `BranchMispredictions`）。
+- 预期（未验证）：`fib`、`unwind`（大量 call/ret）和 `dispatch`、`interp`（间接调用、跳表）获益；`unwind` 的 longjmp 会让环失配，退回查找，不应比之前慢。
+
+## 第 8 步：分支的测量工具、基线和命中率
+
+依据分析报告《动态二进制翻译性能优化》（`reports/动态二进制翻译性能优化.md`，下称"报告"；aarch64 部分见第 7 步）第 0 项，先补测量手段，再按它的 x86-64 各项逐项 A/B。
+
+- **perf map**：`ELFRUN_SHADOW_PERFMAP=1` 时 Linux worker 写 `/tmp/perf-PID.map`，把每个块的块体、内联查找、出口桩和银行桩分别命名为 `shadow.KIND.RIP`（`X86ShadowHost.name_code`）。银行是 memfd 映射，perf 不会对它套用 map，所以 `bench.py run --perf-record` 自己按 map 归类样本，报告各类所占比例。
+- **计数版**：`EXTRA_CFLAGS=-DX86_SHADOW_COUNTERS=1` 构建的引擎在翻译代码里数每个 ret、间接 call、间接 jmp 和可变块出口是怎么找到目标的（内联比较、单元格、查找表、调度器），`ELFRUN_SHADOW_STATS` 打印一行 `counts`。只用来读命中率，它的时间没有意义；正常构建生成的代码不变。
+- **机制微基准**（`calls.c`）：`ret-mono`（一个叶函数只从一处调用）、`ret-poly`（同一个叶函数轮流从 8 处调用）、`ind-fixed`（目标不变的间接调用）、`ind-rotate`（8 个目标固定轮转的间接调用）、`jcc`（只有可预测条件分支、没有调用的循环）。两两之差隔离一种机制。
+- **A/B**：`bench.py run --worker LABEL=PATH`、`--wine-worker LABEL=PATH` 把别的构建加成配置 `vmia-LABEL`、`vmia-wine-LABEL`，`--configs` 只留指定的配置；各配置的重复交错进行。每一轮是一次 `bench.py run --matrix main --cases cpu`，所有被比较的构建同在一轮里，至少 3 轮；整个运行持有检查用的 `flock` 锁，与同一机器上其他任务的检查错开。采纳的标准：在目标负载上每一轮都赢，且差超过两倍噪声（CV）；**以真实程序（python 等应用负载）的数据为准**，机制微基准只用来定位原因。真实负载变快时，个别微基准的退步记录在案、作为后续优化的方向，不构成回退的理由；真实负载变慢才回退（第 11 步起按此执行）。
+
+**基线**（`f0ce8a3` 加上测量工具，毫秒，3 轮中位数的中位数；wine 一列是 Windows worker 的 engine-test 构建在 wine 下运行）：
+
+| 负载 | native | Linux | wine |
+| --- | --- | --- | --- |
+| fib | 18.4 | 34.6 | 59.2 |
+| dispatch | 130.2 | 210.8 | 239.6 |
+| interp | 132.6 | 150.7 | 250.7 |
+| unwind | 44.8 | 103.2 | 172.9 |
+| ret-mono | 43.8 | 58.2 | 114.6 |
+| ret-poly | 56.6 | 115.0 | 122.6 |
+| ind-fixed | 50.2 | 93.8 | 148.8 |
+| ind-rotate | 62.8 | 131.6 | 201.4 |
+| jcc | 136.3 | 229.6 | 519.2 |
+
+**命中率**（计数版，基线；每项是次数）：
+
+| 负载 | ret 单元格 | ret 查表 | call 单元格 | call 查表 | jmp 单元格 | jmp 查表 | 进调度器 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| fib | 14.93M | 0 | | | | | 69 |
+| dispatch | 20.00M | 0 | 4.38M | 15.62M | | | 74 |
+| interp | 8.00M | 0 | | | 0 | 68.00M | 80 |
+| unwind | 33.00M | 2.00M | | | 1.00M | 0 | 74 |
+| ret-poly | 0 | 50.00M | | | | | 80 |
+| python（pyloop） | 6.94M | 1.93M | 2.81M | 0.32M | 4.99M | 1.93M | 9709 |
+
+读法：
+
+- 查找几乎从不落空（进调度器的次数可以忽略），开销在命中路径本身：每次 ret 和间接分支都要经单元格或查表，最后以 `jmp [rsp-160]` 间接跳转。单态站点（fib、ret-mono、ind-fixed）的单元格命中率是 100%，这正是第 9 步要变成直接跳转的部分。
+- python 的 ret 有 22% 落到查表（多态返回），jmp 有 28%（解释器的分派）。报告第 7 项的"ret 二路单元格"最多能把这 1.93M 次查表变成单元格命中，按每次约 2 ns 算省 4 ms，不到 py-dicts 的 5%。
+- **代码摆放的敏感度**：第 12 步的第一版给每个有内联目标站点的块多发了一个从不执行的桩（几十字节，只改变后面块的位置）。Linux 上这一改动在两轮里都让 `jcc` 慢 30–33%、`ind-rotate` 慢 24%，`unwind` 快 6–7%，每轮 CV 都在 5% 以内；而代码完全相同的两个构建（第 12 步改成只在需要它的宿主上发这个桩之后，Linux 上的第 11、12 步）实测在 ±1% 以内。也就是说，这台机器上同一段热代码换个位置，单个微基准就能差出 ±30%，与这里要测的效应同一量级。所以下文只把多轮一致、且有机制解释（计数版或指令序列能说明）的变化当作改动的效果；单个负载上 10% 以内的变化，若方向随无关的布局改动翻转，就当作布局噪声。
+
+## 第 9 步：首个目标内联比较（报告第 2 项，采纳）
+
+不可变块里的每个 `ret`、间接 `call` 和间接 `jmp`，在单元格探测之前先把目标与该站点第一次去过的目标比较（`shadow_emit.c` 的 `emit_inline_compare`）：
+
+```
+      lea rcx, [rcx + D]    D：首个目标取负，学到之前是 X86_INLINE_UNLEARNED
+      jrcxz hit
+      nop
+  A:  jmp learn             站点的学习桩
+  hit:
+      mov rcx, [stage]      恢复 guest rcx（和 RSP）
+  B:  jmp <首个目标的块>     未链接时指向命中桩（Linux：查找）
+  lookup:                   原来的单元格和查表
+```
+
+命中时是一条引擎打补丁的直接 `jmp rel32`，没有间接跳转。D 和 A、B 的 rel32 都在 4 字节边界上，各由一次 4 字节存储改写；D 只在学到时写一次，且先于 B，所以任何线程看到的新旧组合都不会跳错（引擎 `learn_site`）。B 的链接与直接出口一样登记 `DirectPatch`，失效时撤回到翻译时的去处：RSP 下移的宿主（Windows）是命中桩，它带着首个目标进引擎，引擎再链接一次；Linux 是查找。一路改了三版，第三版没有采纳。
+
+**第一版**：学到之后 A 改指向查找。两轮（毫秒，括号里是每轮相对之前的变化）：
+
+Linux：
+
+| 负载 | 之前 | 第一版 |
+| --- | --- | --- |
+| fib | 35.1 | 36.6 (+6/+3%) |
+| dispatch | 210.6 | 189.1 (-10/-10%) |
+| interp | 152.3 | 181.8 (+21/+18%) |
+| unwind | 103.7 | 87.5 (-15/-16%) |
+| ret-mono | 58.1 | 44.9 (-23/-23%) |
+| ret-poly | 117.2 | 95.7 (-18/-19%) |
+| ind-fixed | 96.6 | 67.8 (-27/-32%) |
+| ind-rotate | 133.7 | 118.5 (-12/-11%) |
+| jcc | 231.4 | 218.5 (-5/-6%) |
+| py-calls | 12.4 | 12.4 (-0/+0%) |
+| py-dicts | 108.2 | 112.2 (+3/+4%) |
+
+wine：
+
+| 负载 | 之前 | 第一版 |
+| --- | --- | --- |
+| fib | 60.2 | 57.6 (-4/-4%) |
+| dispatch | 239.1 | 221.1 (-7/-8%) |
+| interp | 248.8 | 266.9 (+8/+7%) |
+| unwind | 176.1 | 157.3 (-11/-10%) |
+| ret-mono | 115.2 | 101.7 (-11/-12%) |
+| ret-poly | 122.6 | 149.5 (+21/+22%) |
+| ind-fixed | 149.3 | 122.6 (-18/-18%) |
+| ind-rotate | 205.7 | 184.9 (-9/-11%) |
+| jcc | 520.9 | 472.2 (-9/-10%) |
+
+单态的 ret 和间接调用快了 10–30%，但 interp 在 Linux 上慢 18–21%，ret-poly 在 wine 上慢 22%。interp 的分派 `jmp` 和 ret-poly 的 `ret` 是多态站点：每次都多做一次比较、一个难预测的 `jrcxz` 和一次跳转。
+
+**第二版，多态站点跳过比较**：A 一直指向学习桩，引擎在桩前的一个字里数"不是首个目标"的次数，到 `SHADOW_INLINE_MISSES`（4，`arch/inline_site.h`）次，或首个目标无法链接时，把比较的前两个字节一次写成 `jmp rel8`，直接跳到查找（`x86_64_inline_skip`；这两个字节与前一字节同在一个对齐的 4 字节字里，仍是一次 4 字节存储）。3 轮：
+
+Linux：
+
+| 负载 | 之前 | 第二版 |
+| --- | --- | --- |
+| fib | 34.6 | 32.2 (-8/-7/-8%) |
+| dispatch | 210.8 | 201.2 (-4/-5/-5%) |
+| interp | 150.7 | 171.1 (+14/+14/+12%) |
+| unwind | 103.2 | 114.1 (+10/+10/+11%) |
+| ret-mono | 58.2 | 45.3 (-22/-24/-22%) |
+| ret-poly | 115.0 | 87.0 (-25/-24/-25%) |
+| ind-fixed | 93.8 | 67.2 (-28/-29/-28%) |
+| ind-rotate | 131.6 | 111.3 (-15/-16/-15%) |
+| jcc | 229.6 | 237.6 (+2/+3/+4%) |
+| py-calls | 12.1 | 12.4 (+2/+5/+4%) |
+| py-dicts | 97.3 | 103.1 (+0/+7/+6%) |
+
+wine：
+
+| 负载 | 之前 | 第二版 |
+| --- | --- | --- |
+| fib | 59.2 | 55.5 (-6/-6/-7%) |
+| dispatch | 239.6 | 233.8 (-2/-2/-3%) |
+| interp | 250.7 | 239.8 (-2/-5/-4%) |
+| unwind | 172.9 | 161.2 (-7/-6/-7%) |
+| ret-mono | 114.6 | 102.2 (-11/-11/-11%) |
+| ret-poly | 122.6 | 137.4 (+13/+12/+12%) |
+| ind-fixed | 148.8 | 124.3 (-16/-16/-17%) |
+| ind-rotate | 201.4 | 183.7 (-10/-9/-8%) |
+| jcc | 519.2 | 510.4 (-1/-2/-1%) |
+
+interp 的分派站点被跳过了（计数版 `jmp_inline=1`），interp 仍慢 12–14%，unwind 慢 10%，wine 的 ret-poly 慢 12%。跳过路径上，查找从暂存槽（或 guest 栈）重新读目标，这次读夹在目标和单元格比较之间，正好在多态站点会预测失败的那条分支的依赖链上。
+
+**第三版，目标留在 rcx（未采纳）**：跳过路径直接 `mov rax, rcx`，不再从暂存槽重新读目标；同时所有宿主都发命中桩，B 未链接时一律指向它。相对第二版（与第 11、12 步叠在一起测，3 轮）：
+
+Linux：
+
+| 负载 | 第二版 | 第三版 |
+| --- | --- | --- |
+| fib | 23.0 | 23.3 (+2/+2/+1%) |
+| dispatch | 198.6 | 199.9 (+1/+1/+0%) |
+| interp | 149.9 | 150.6 (+0/+0/+0%) |
+| unwind | 73.7 | 62.6 (-15/-15/-15%) |
+| ret-mono | 44.3 | 44.3 (-0/+0/+0%) |
+| ret-poly | 93.8 | 96.7 (+3/+3/+3%) |
+| ind-fixed | 67.1 | 67.4 (+0/+1/+0%) |
+| ind-rotate | 116.6 | 134.1 (+14/+15/+15%) |
+| jcc | 146.2 | 148.1 (+1/+2/+2%) |
+| py-calls | 9.4 | 9.5 (+0/+0/+1%) |
+| py-dicts | 68.6 | 70.3 (-0/-1/+3%) |
+
+wine：
+
+| 负载 | 第二版 | 第三版 |
+| --- | --- | --- |
+| fib | 21.7 | 24.6 (+14/+13/+13%) |
+| dispatch | 197.6 | 197.6 (+0/+1/+1%) |
+| interp | 159.9 | 161.6 (+1/+0/+0%) |
+| unwind | 73.8 | 79.5 (+8/+8/+8%) |
+| ret-mono | 46.1 | 46.0 (-0/+0/-0%) |
+| ret-poly | 93.6 | 107.1 (+15/+14/+14%) |
+| ind-fixed | 67.7 | 67.4 (+0/+0/-0%) |
+| ind-rotate | 123.7 | 131.2 (+7/+6/+6%) |
+| jcc | 127.0 | 113.6 (-12/-10/-11%) |
+
+它要改的那条路径（ret-poly 的站点都被跳过）没有变快：Linux 慢 3%，wine 慢 14–15%。其余的变化落在不经过改动指令的负载上：wine 的 fib（单态，比较命中）慢 13%、jcc（热循环里没有内联站点）快 11%，Linux 的 unwind 快 15%、ind-rotate 慢 15%，都是第 8 步说的布局效应。第二版叠上第 11 步之后，interp 已与基线持平（149.9 对 149.6 ms），第三版要追回的退步不复存在。不采纳。
+
+**一个潜伏错误（修正，采纳）**：第二版的 B 撤链后回到查找，但查找假设 RSP 已下移，并按 RSP 重新读目标，而到 B 时 RSP 已恢复。Linux 的 `stage_lowering` 是 0，这样没有问题；Windows（160）上会读错槽，跳到错误的地址。现在 RSP 下移的宿主和做解链的宿主都发命中桩，B 未链接时指向它；引擎撤链时回到它，从它重新链接，不能链接就跳过比较。Linux 上生成的代码与第二版逐字节相同，Windows 上只有 B 的初值不同（命中桩本来就有），所以性能沿用第二版的数字。翻译器测试新增"学到首个目标、B 未链接"的情形；去掉命中桩，它在栈上有宿主帧的情形下失败。
+
+python（pyloop）里 4450 个站点学到首个目标，3112 个链接，2431 个后来被跳过；计数版的内联命中率：ret 12%、call 30%、jmp 6%。
+
+## 第 10 步：缩短命中路径（报告第 5 项，未采纳）
+
+原型：每个块前加 8 字节前缀 `mov rdx, [rsp+stageRDX]`，命中后 `lea rdx, [rdx+16]` 再 `jmp rdx` 跳到前缀，省掉目标存储和 `jmp [rsp-160]` 前的那次加载。两轮（相对第 9 步第一版，毫秒）：
+
+| 负载 | 第 9 步第一版 | 原型 |
+| --- | --- | --- |
+| fib | 36.6 | 37.2 (+2/+1%) |
+| dispatch | 189.1 | 188.1 (-1/-0%) |
+| interp | 181.8 | 182.4 (+0/+0%) |
+| unwind | 87.5 | 95.4 (+9/+9%) |
+| ret-mono | 44.9 | 45.4 (+1/+1%) |
+| ret-poly | 95.7 | 96.2 (+0/+1%) |
+| ind-fixed | 67.8 | 68.1 (-0/+1%) |
+| ind-rotate | 118.5 | 107.6 (-11/-8%) |
+| jcc | 218.5 | 252.0 (+15/+15%) |
+| py-calls | 12.4 | 12.8 (+4/+2%) |
+| py-dicts | 112.2 | 116.4 (+4/+4%) |
+
+只有 ind-rotate 稳定快约 9%，jcc 慢 15%、unwind 慢 9%，其余在噪声内。原型还不完整：Linux 的单步引导（`x86_64_staging_jump`）不认识新序列；Windows 上 `frames_on_stack` 的暂存槽在 RSP 下方 160 字节，前缀读它之前宿主可能已经在那里建了异常帧，要另找位置。收益不一致，风险不小，不采纳。
+
+## 第 11 步：跨 Jcc 的超块（报告第 3 项，采纳）
+
+块在条件分支处不再结束：只要块里还有出口的余地（`X86_MAX_BLOCK_EXITS` 从 4 放宽到 8），Jcc 翻成一条 4 字节对齐的 `jcc rel32` 指向被跳转出口的桩，然后继续翻译落空路径（`shadow_emit.c` 的 `emit_exit_jcc`）。引擎像链接出口的 `jmp` 一样链接它：`DirectPatch` 的位置改为 rel32 字段的地址（`0f 8x` 和 `e9` 都对齐在 4 字节边界上），链接和撤销仍是一次 4 字节存储。以前每个 Jcc 都是"反转的短 Jcc 跳过一条 `jmp rel32`，加另一条 `jmp rel32`"，落空方向要多走一次跳转。
+
+Linux（毫秒，括号里是每轮的变化）：
+
+| 负载 | 第 9 步 | 超块 |
+| --- | --- | --- |
+| fib | 32.2 | 23.3 (-27/-28/-28%) |
+| dispatch | 201.2 | 203.0 (+1/+1/+1%) |
+| interp | 171.1 | 150.6 (-12/-12/-12%) |
+| unwind | 114.1 | 75.2 (-34/-34/-34%) |
+| ret-mono | 45.3 | 44.1 (-3/-2/-2%) |
+| ret-poly | 87.0 | 93.3 (+8/+8/+7%) |
+| ind-fixed | 67.2 | 67.2 (+1/-0/-0%) |
+| ind-rotate | 111.3 | 118.7 (+7/+6/+7%) |
+| jcc | 237.6 | 146.6 (-38/-38/-38%) |
+| py-calls | 12.4 | 9.4 (-23/-26/-25%) |
+| py-dicts | 103.1 | 70.3 (-30/-33/-32%) |
+
+wine：
+
+| 负载 | 第 9 步 | 超块 |
+| --- | --- | --- |
+| fib | 55.5 | 44.5 (-20/-20/-19%) |
+| dispatch | 233.8 | 233.8 (-0/-1/+0%) |
+| interp | 239.8 | 192.1 (-21/-20/-20%) |
+| unwind | 161.2 | 128.9 (-20/-20/-20%) |
+| ret-mono | 102.2 | 102.4 (+0/+0/+0%) |
+| ret-poly | 137.4 | 159.6 (+17/+16/+15%) |
+| ind-fixed | 124.3 | 121.2 (-3/-3/-2%) |
+| ind-rotate | 183.7 | 189.8 (+4/+3/+2%) |
+| jcc | 510.4 | 277.4 (-46/-45/-46%) |
+
+ret-poly 和 ind-rotate 三轮都变慢：Linux 上 7–8% 和 6–7%，wine 上 15–17% 和 2–4%。这两个微基准的目标轮转，靠分支历史预测；超块去掉了落空方向上的那条 `jmp`，间接分支预测器看到的历史随之改变（推断：没有 PMU，无法证实）。按原来"其他负载不退步"的标准，这一步不该采纳。它在目标负载上快 12–46%，真实的多态程序（python）快 24–32%，所以保留：采纳标准由此改为以真实负载为准（见第 8 步"A/B"），这两项微基准的退步记在这里，留给多目标分支的后续工作。
+
+python 的块数从 38652 降到 19548，翻译代码 7.08 MB → 6.68 MB，块元数据 3.9 MB → 2.1 MB。无条件 `jmp` 的"追进去"没有做：它要求目标的翻译与块共存亡（目标被改写时要失效整个块），收益已被 Jcc 的部分拿到大半（报告引 HDTrans 的结论）。
+
+## 第 12 步：Windows 用解链代替块入口轮询（报告第 6 项，采纳）
+
+Windows 上翻译代码不能单步到安全点（单步异常的帧建在 guest RSP 下方），所以每个块入口都轮询一个标志。**上界**：把轮询编译掉（只能跑单线程基准）：
+
+| 负载 | 轮询 | 不轮询（上界） |
+| --- | --- | --- |
+| fib | 59.2 | 41.2 (-30/-31/-31%) |
+| dispatch | 239.6 | 214.8 (-10/-10/-11%) |
+| interp | 250.7 | 164.1 (-34/-35/-34%) |
+| unwind | 172.9 | 107.4 (-38/-38/-38%) |
+| ret-mono | 114.6 | 63.7 (-44/-44/-45%) |
+| ret-poly | 122.6 | 84.0 (-31/-32/-31%) |
+| ind-fixed | 148.8 | 96.2 (-35/-35/-35%) |
+| ind-rotate | 201.4 | 130.4 (-35/-35/-35%) |
+| jcc | 519.2 | 262.2 (-49/-50/-50%) |
+
+轮询本身占 wine 下 30–48%，远超噪声，所以做了。做法是 DynamoRIO 的解链：宿主提供 `pause_thread`/`resume_thread`（Windows：`SuspendThread` 加 `GetThreadContext` 取 RIP），每次 kick 唤醒一个 diverter 线程，它在引擎锁下暂停每个被要求停下、正在翻译代码里的线程，找到它所在的块，按重新翻译的结果把块的每个出口 `jmp`/`jcc` 改回指向桩，内联站点的 B 改回命中桩，被跳过的比较恢复成比较，然后让它继续。线程离开这个块的每条路都进引擎，在那里停到安全点。被分流的线程到达之前（`engine.diverting`），引擎不链接任何东西，免得别的线程把出口又链回去。线程正在查找序列里（B 之后，已经过了块的出口）、在两个块之间、或在可变块里时，稍后再暂停一次；可变块仍然轮询。不可变代码的块在这样的宿主上不再轮询。
+
+wine（3 轮，相对第 11 步）：
+
+| 负载 | 第 11 步 | 解链 |
+| --- | --- | --- |
+| fib | 44.5 | 22.4 (-49/-49/-50%) |
+| dispatch | 233.8 | 204.8 (-12/-12/-13%) |
+| interp | 192.1 | 166.4 (-13/-14/-13%) |
+| unwind | 128.9 | 76.8 (-40/-41/-40%) |
+| ret-mono | 102.4 | 47.2 (-54/-54/-54%) |
+| ret-poly | 159.6 | 96.8 (-40/-39/-39%) |
+| ind-fixed | 121.2 | 69.2 (-43/-43/-43%) |
+| ind-rotate | 189.8 | 127.0 (-32/-33/-33%) |
+| jcc | 277.4 | 130.2 (-53/-54/-53%) |
+
+Linux 上这一步的代码与第 11 步相同（`pause_thread` 只有 Windows worker 提供），实测差在 ±1.5% 以内。
+
+kick 相关的 wine 冒烟用例（`kick-pthread-kill`、`kick-process-signal`、`kick-blocked-reader`、jit churn）都通过。
+
+**macOS 不适用**：macOS 的 x86-64 worker 由 Rosetta 运行，引擎在那里用 `refresh_code`，所有块都按可变块翻译、不做在位链接（对 Rosetta 来说改写已执行的代码就是自修改代码），没有可解的链，块入口轮询只在首次 clone 之后打开（`x86_shadow_reset_with_polling`）。要去掉它得换一种机制（例如只在回边和查找未命中处轮询），这里没有做，也无法在这台机器上测。
+
+## 第 13 步：报告第 7、8 项（未做）
+
+- **第 7 项，翻译跳转表和 ret 二路单元格**：第 11 步之后 interp 是原生的 1.1 倍，最多可省约 15 ms；翻译跳转表把单元格和查表换成"越界检查、取表项、比较键"，指令数与现在的查表相当，省的是一次单元格探测，按计数版（第 11 步之后 interp 每轮 56M 次查表）估计在 5% 以内。ret 二路单元格见第 8 步：python 上最多省约 4 ms（不到 5%）。两者都在第 8 步发现的布局噪声之内，测不出来，不做。
+- **第 8 项，冷桩外置和 32 字节分支规则**：x86-64 的出口桩已经在块体之后（块体里只有对齐的 `jmp`/`jcc`），链接后不执行。第 8 步的布局敏感度说明摆放确实重要，但正因为如此，在这台没有 PMU 的虚拟机上无法区分"规则起效"和"恰好换了个位置"：同一改动在不同负载上可以是 ±30%。应当在能读前端计数（DSB、分支重定向）的裸机上做。**可写（JIT）代码的链接**要在写监视失效时撤链，涉及可变块的整个失效路径，属于下面"JIT 和自修改代码"一节的范围，这里不做。
+
+翻译器没有版本号要升：AOT 引擎和它的缓存退役后，翻译结果不再落盘，也就没有需要随格式变化的构建标识。
+
+## 第 8–13 步合计
+
+采纳的是第 9 步（第二版加上面的修正）、第 11 步和第 12 步。相对第 8 步的基线（3 轮，与第 9 步第三版的对照同一批测得，毫秒）：
+
+Linux：
+
+| 负载 | native | 之前 | 之后 |
+| --- | --- | --- | --- |
+| fib | 18.0 | 33.9 | 23.0 (-32/-32/-32%) |
+| dispatch | 126.5 | 205.8 | 198.6 (-3/-3/-3%) |
+| interp | 132.3 | 149.6 | 149.9 (+0/+1/-1%) |
+| unwind | 43.7 | 101.0 | 73.7 (-27/-27/-27%) |
+| ret-mono | 43.7 | 58.2 | 44.3 (-24/-24/-24%) |
+| ret-poly | 56.5 | 115.0 | 93.8 (-19/-18/-18%) |
+| ind-fixed | 50.0 | 93.5 | 67.1 (-28/-28/-30%) |
+| ind-rotate | 61.8 | 129.0 | 116.6 (-8/-10/-10%) |
+| jcc | 136.8 | 229.4 | 146.2 (-36/-36/-37%) |
+| py-calls | 6.2 | 11.9 | 9.4 (-22/-21/-21%) |
+| py-dicts | 51.5 | 95.6 | 68.6 (-29/-27/-28%) |
+
+wine：
+
+| 负载 | native | 之前 | 之后 |
+| --- | --- | --- | --- |
+| fib | 18.0 | 57.4 | 21.7 (-62/-62/-62%) |
+| dispatch | 126.5 | 229.1 | 197.6 (-14/-15/-15%) |
+| interp | 132.3 | 242.4 | 159.9 (-34/-32/-33%) |
+| unwind | 43.7 | 165.7 | 73.8 (-56/-55/-56%) |
+| ret-mono | 43.7 | 112.7 | 46.1 (-59/-59/-59%) |
+| ret-poly | 56.5 | 118.7 | 93.6 (-21/-22/-21%) |
+| ind-fixed | 50.0 | 144.4 | 67.7 (-54/-53/-53%) |
+| ind-rotate | 61.8 | 192.3 | 123.7 (-36/-36/-36%) |
+| jcc | 136.8 | 502.5 | 127.0 (-75/-75/-75%) |
+
+Linux 上除 interp 持平外都变快，单态的 ret 和间接调用快 24–32%，python 快 21–29%；wine 上全部变快，块入口不再轮询，fib、ret-mono、jcc 快 59–75%，fib 和 jcc 已接近原生。剩下的差距主要在多态站点（ret-poly、ind-rotate、dispatch），它们仍走单元格和查表的间接跳转。
+
+## 第 14 步：第 8–13 步移到 aarch64
+
+x86-64 引擎在第 8–13 步（提交 `d6f06d9..1f755ef`）做了五件事，收益见"第 8–13 步合计"：超块贡献了 jcc 和 fib 的大头；首个目标比较单独做会让个别负载变慢，要和超块一起才划算；多目标的 dispatch、ind-rotate 收益很小；Windows 上去掉轮询收益最大。本步逐项判断它们在 aarch64 上是否适用。与第 7 步一样，**只验证了正确性（qemu-aarch64 下的单元测试）和结构性计数，没有在 ARM 硬件上计时**。qemu 下的计时不能当作性能结论，下面也没有用。
+
+| x86-64 的做法 | aarch64 原来的情况 | 结论 |
+| --- | --- | --- |
+| 超级块：块穿过条件分支，`jcc rel32` 出口（`cadb7c2`） | 翻译单位是整个 1 KiB 区域，条件分支从不结束翻译。页内的 B.cond、CBZ、CBNZ 直接跳到目标的翻译；页外的是反转条件跳过一条 B，这条 B 到冷桩，引擎把它链接到目标的翻译。无论走哪边，行内都只有一条分支 | **已覆盖**。唯一缺口是页内的 TBZ、TBNZ：它们只有 ±32 KiB 的范围，以前一律写成"反转的 TBZ 跳过一条 B"，向目标走时要经过两条分支。**已改**：能够到目标时（实际上总能）写 TBZ 本身加一条 NOP，够不到时仍用反转形式（`patch_intra_branches`），不需要 veneer |
+| 返回和间接分支先与第一个目标比较，命中走链接好的直接跳转（`2604fe4`） | 每个 BR、BLR、RET 都有自己的内联查找，以自己的 `br`/`ret` 结束，所以每个点在预测器里有自己的项（第 7 步）。但是查找本身约 24 条指令，有一串相依的 load：`table_base` → 表项 → 页的 guest 地址和 `lookup_gen`（加上线程的 `seen_gen`）→ 紧凑偏移表的基址和增量 → `shadow_base`。x86 原来是每点一个 cell，只有一次 load，所以这一项在 ARM 上省得更多 | per-site 查找只覆盖了"每点有自己的预测项"，没有覆盖"命中时省掉查找"。**BR、BLR 已做**（见下文"内联目标点"）。**RET 不做**：返回环已经让单一目标的返回走宿主 `ret`，由硬件返回栈预测，x86 的 ret-mono 收益在 ARM 上已经由第 7 步得到 |
+| 连续 4 次 miss 后跳过比较（`X86_INLINE_MISSES`） | 没有比较可跳 | **已做**，阈值放在两个翻译器共用的 `arch/inline_site.h`（`SHADOW_INLINE_MISSES` = 4）。跳过后的点只比原来多一条 NOP（x86 多一条 `jmp`） |
+| 被跳过的目标经 rcx 交出，加命中桩（`1f755ef`） | 目标本来就在 guest 的 xN 里 | rcx 交接在 ARM 上不需要：查找直接 `mov x26, xN`。命中桩**已采用**：未链接的 B 走点自己的命中桩，经 `FN_BANK_DIRECT` 由引擎重新链接，链接和撤销与直接分支是同一套（`DirectPatch`） |
+| Windows 线程用 `pause_thread` 加转移线程解链，不再轮询（`1e736ee`） | aarch64 的翻译代码从不轮询。Windows 上 `kick_thread` 用 SuspendThread 和 GetThreadContext，macOS 上用宿主信号；线程停在某条 guest 指令翻译的起点（`aarch64_shadow_guest_pc_exact`）时，直接把 PC 改到 async 蹦床，否则过一会儿重试 | **已覆盖**，不改。x86 需要轮询，是因为在 Windows 上不能在任意点转向：异常帧会落到 guest RSP 之下。ARM64 上 SetThreadContext 只改 PC，不碰 guest 栈，主代码里几乎每个字都是 guest 指令的起点。DynamoRIO 式的解链在 ARM 上没有用处，所以也没有和 x86 共用、需要抽到 engine 的部分（x86 的转移线程只解决 x86 Windows 的问题） |
+| perf map（`d6f06d9`） | aarch64 引擎只在 macOS 和 Windows ARM64 上运行 | **跳过**：perf map 只给 Linux `perf` 用，Instruments 和 WPR 不读它 |
+| 计数构建（`X86_SHADOW_COUNTERS`，`d6f06d9`） | 没有 | **已做** `AARCH64_SHADOW_COUNTERS`，形式与 x86 相同，见下文 |
+| `calls.c` 的机制用例，`build_windows.sh` 的 `EXTRA_CFLAGS`（`d6f06d9`） | | **复用**：`d6f06d9` 以原提交合并进来（merge，不是 cherry-pick），以后合并 x86 分支时它是共同祖先，不会出现两份实现。macOS 的 `runtime/build.sh` 也加了 `EXTRA_CFLAGS` |
+
+合并 x86 分支时，x86 的 `X86_INLINE_MISSES` 改成了 `arch/inline_site.h` 的 `SHADOW_INLINE_MISSES`，阈值只在一处定义。
+
+**内联目标点**（`shadow_emit.c` 的"Inline target sites"有完整序列）。只对不可写页里、经 guest 自己的寄存器（不是虚拟寄存器 x18、x26–x28，也不是 BLR x30 的 `FN_BRANCH_TARGET`）的 BR 和 BLR 生效。在 BLR 压环之后，点的桩依次是：
+
+- 入口：一条 B 跳到比较段。跳过之后改成 NOP，直接落进下一部分。
+- 原来的内联查找：`mov x26, xN`，然后是查找序列。
+- 比较段：`ldr x26, first`（PC 相对的 8 字节字面量）、`eor x26, x26, xN`、`cbnz x26, learn`、`link: b hit`。`hit` 经 `FN_BANK_DIRECT` 让引擎链接 `link`。`learn` 经新的 bank 头入口 `FN_BANK_LEARN`，交给 `aarch64_shadow_resolve_learn`。
+
+命中时的路径是：B、load、EOR、CBNZ、B 到目标的翻译，其中只有一次 load，而且不依赖 x28。
+
+- **与 MAMBO 的对照**：这就是 MAMBO 的单项 AIBI（PC 相对 load、SUB、CBNZ，ICPE'18 §4.2），比较不改 NZCV；不做多项比较链，MAMBO 在 ARM 上测得比较链的误预测更多。差别在于第一个目标由引擎学习，学一次之后不再改。MAMBO 在每次 miss 时就地覆写（SPC, TPC）这对数据字，得到"最近一次目标"预测器。vmia 做不到：macOS 的 MAP_JIT 代码页按线程 W^X，翻译代码不能写代码库；翻译又是线程共享的（MAMBO 的码缓存是每线程一份），两个字的无锁更新会被别的线程看到撕裂的组合。另外，命中时 vmia 到目标是一条链接好的直接 B，MAMBO 是 `ldr` 加 `br` 的间接分支。
+- **阈值的取舍**：Frida Stalker 的每点 inline cache 可以配置成 1–32 项。这里只用一项，加上 miss 计数，理由是 x86 实测多目标收益很小，MAMBO 的数据也说明比较链更差。
+- **并发**：引擎在锁内工作，`first` 只写一次（两次 4 字节存储，先写），然后才链接 `link`。别的线程可能看到这些字的任意组合，包括 `first` 的半新半旧：取指和这次 load 之间没有顺序保证。除了学到的目标之外，`first` 可能显示的每个值都是奇数，或者落在用户地址空间之外（初值 `AARCH64_INLINE_UNLEARNED` 是全 1），没有 BR 能在那里执行。代码运行期间被改写的指令只在 B 和 NOP 之间变化，符合架构对"并发修改和执行"的限制；其余被改写的都是数据字。
+- **失效**：目标的翻译失效或 bank 退役时，`link` 恢复成 `b hit`，`first` 不变。下一次命中经命中桩，由引擎链接到新的翻译。
+- **跳过**：学不到（目标页可写、超出 B 的范围、源 bank 已退役）时立即跳过；否则累计 `SHADOW_INLINE_MISSES` 次别的目标后跳过。已经越过入口的线程仍会走到 `learn`，引擎发现该点已跳过，什么也不做。
+
+**计数构建**（`EXTRA_CFLAGS=-DAARCH64_SHADOW_COUNTERS=1`，Windows 用 `build_windows.sh --arch aarch64`，macOS 用 `runtime/build.sh`）。翻译代码在线程自己的 `AArch64ThreadState.counts`（`FN_COUNTS`）里计数，每次 3 条指令，用一个在该处空闲的寄存器，不改标志。计数项：RET 经返回环、经内联查找、经 bank 头的少见路径；BR/BLR 命中第一目标、经内联查找、经 bank 头。线程离开翻译代码时，引擎把它的计数加进 `aarch64_shadow_stats`。不论是否计数构建，统计都由引擎格式化成一行（`aarch64_shadow_format_stats`）：macOS 在 `ELFRUN_SYSCALL_STATS=1` 时打印 `elfrun shadow ...`，原有的三行保留，因为测试会解析它们；Windows 在 `--stats` 时打印 `elfrun-win-arm64 stats: ...`。两种构建都计入 `inline_sites`、`inline_misses`、`inline_skips`。
+
+**结构性指标**（qemu-aarch64，计数构建，`guest_call_return` 的小规模 `calls.c` 负载，不可写页，第二遍运行）：
+
+| 负载 | 学到 / 跳过的点 | ret_stack | ret_lookup | jump_inline | jump_lookup |
+| --- | --- | --- | --- | --- | --- |
+| fib 18 | 0 / 0 | 4180 | 1 | 0 | 0 |
+| dispatch 20000 | 1 / 1 | 20000 | 1 | 0 | 20000 |
+| interp 3000 | 0 / 0 | 6000 | 1 | 0 | 0 |
+| unwind 500 | 1 / 0 | 17500 | 1 | 500 | 0 |
+| ret-mono、ret-poly 20000 | 0 / 0 | 20000 | 1 | 0 | 0 |
+| ind-fixed 20000 | 1 / 0 | 20000 | 1 | 20000 | 0 |
+| ind-rotate 20000 | 1 / 1 | 20000 | 1 | 0 | 20000 |
+| jcc 40000 | 0 / 0 | 0 | 1 | 0 | 0 |
+
+表里没列的 `ret_bank`、`jump_bank` 都是 0；第二遍运行进引擎的次数也都是 0。每行唯一的 `ret_lookup` 是回到测试框架出口的那次返回，没有调用压过它。`ind-fixed` 和 `unwind`（`longjmp` 的 BR）每次都命中第一目标；`dispatch`、`ind-rotate` 的点在热身时跳过，第二遍每次只多走一条 NOP 进查找；zig 把 `interp` 的 switch 编成了比较分支，没有 BR。可写页上没有内联点，同样的负载全部是 `jump_lookup`；宽偏移模式下查找走 bank 头（`jump_bank`），学到和跳过的点与上表相同。这些是 qemu 下的结构性计数，不是性能结论。
+
+**测试**（check X，`tests/arch/run.sh aarch64`，cortex-a57、neoverse-n1、max）：
+
+- `test_page_metadata.c`：内联目标点的布局（入口、紧跟的查找、8 字节对齐的 `first`、指向命中桩的 `link`）；学习、命中不变、计数、到阈值跳过（入口变成 NOP）、学不到时立即跳过；可写页和虚拟寄存器的点没有比较。页内 TBZ、TBNZ 是本身加一条 NOP，页外的是反转条件跳过一条到桩的 B。
+- `guest_call_return.c`：原有程序之外，新增：
+  - 单一目标的 BLR x9 和 BR x17（类似 PLT）：学到并链接；热身后不再进引擎。
+  - 只丢弃目标区域的翻译（代码覆盖成 UDF，链接恢复）：再次运行结果正确，B 经命中桩重新链接。
+  - 256 个目标的点：3 次 miss 后跳过。
+  - 页内和页外的 TBZ、TBNZ（经虚拟寄存器 x26）、B.EQ、CBZ、CBNZ。
+  - `calls.c` 的九个负载作为编译出的 guest 代码，在三种页上运行，结果必须与原生相同。
+
+真机计时（尚未做）。用 `zig cc -target aarch64-linux-musl -O2 -static tests/perf/calls.c -o calls` 构建 guest，在第 14 步之前的提交（`25abd7e`）和之后各构建一次 worker：
+
+- Apple Silicon：`sh runtime/build.sh OUT`，然后 `hyperfine --warmup 3 -N 'OUT/elfrun run calls ind-fixed' 'OUT/elfrun run calls dispatch' 'OUT/elfrun run calls interp' 'OUT/elfrun run calls jcc' 'OUT/elfrun run calls fib' 'OUT/elfrun run calls unwind'`。计数用 `EXTRA_CFLAGS=-DAARCH64_SHADOW_COUNTERS=1 sh runtime/build.sh OUT-count`，再运行 `ELFRUN_SYSCALL_STATS=1 OUT-count/elfrun run calls ind-fixed`。
+- Windows ARM64：`sh runtime/tools/build_windows.sh OUT --arch aarch64 --zig ZIG`，`hyperfine --warmup 3 -N 'OUT\elfrun-arm64.exe run calls ind-fixed'`（其余负载同上）。计数构建是 `EXTRA_CFLAGS=-DAARCH64_SHADOW_COUNTERS=1 sh runtime/tools/build_windows.sh OUT-count --arch aarch64 --zig ZIG`，再运行 `OUT-count\elfrun-arm64.exe run --stats calls ind-fixed`。
+- 预期（未验证）：`ind-fixed` 和经 PLT 的库调用（单一目标的 BR x17）获益最多；`dispatch`、`ind-rotate`、`interp` 的点在 4 次 miss 后跳过，只比原来多一条 NOP，应当持平；`jcc` 只受 TBZ 改动的影响（编译器生成的 TBZ 不多），应当持平；`fib`、`unwind` 不受影响（返回走返回环）。若 `dispatch`、`interp` 变慢，先看 `inline_skips` 是否等于点数。
+
 ## 小结
 
 | 项 | 之前 | 之后 |
@@ -218,5 +623,109 @@ aarch64 引擎（macOS 的 `fixed_native.c`、Windows ARM64 的 `aarch64_worker.
 | python3 启动的 AOT 私有元数据 | 4.8 MB | 0.6 MB |
 | glibc hello 冷启动（aot） | 87 ms | 21 ms |
 | 库换了加载地址后的缓存命中 | 不命中 | 命中 |
+| x86-64 单态 ret、间接调用（Linux，ret-mono、ind-fixed） | 58.2、93.5 ms | 44.3、67.1 ms |
+| x86-64 python3 py-calls、py-dicts（Linux，shadow） | 11.9、95.6 ms | 9.4、68.6 ms |
+| wine 下 fib、jcc（Windows worker，块入口不再轮询） | 57.4、502.5 ms | 21.7、127.0 ms |
 
-调用和返回路径（第 2 步）经实测不是瓶颈，没有改动。
+x86-64 的调用和返回路径（第 2 步）经实测不是瓶颈，没有改动；第 8–13 步按外部报告逐项 A/B，采纳了首个目标内联比较、跨 Jcc 的超块和 Windows 的解链。aarch64 的调用、返回和间接分支见第 7 步，第 8–13 步在 aarch64 上的对应见第 14 步，都尚待真实硬件计时。
+
+## JIT 和自修改代码
+
+背景见 01-engines.md"JIT 改写代码的代价"和 05-engine.md 5.5 节的后续项。之前两个引擎各自实现写监视：被翻译的代码页在宿主上只读，guest 对它的写引发故障，引擎把整页设回可写、丢掉整页（x86 扫描全部块和补丁）的翻译，下次从这页翻译时再设只读。代价随写的模式变化：
+
+- 零星打补丁（内联缓存、重链接）：每次补丁两次 `mprotect`（每次在多线程进程里都是一次 TLB 击落）、一次信号、整页翻译作废后重译；aarch64 的 16 KiB 页上，补丁旁边三个 4 KiB 的不相干代码也一起重译。
+- 成批生成（JIT 一次写几 KB 新函数）：写到已翻译的页上时同上，之后的写在页可写期间不再故障。
+- 双映射（同一对象一处可写、一处可执行）：任何共享映射的写都丢掉全部共享代码；任何内存变化（`mmap`、`mprotect`、`munmap`）也都丢掉全部共享代码。
+
+### 基准
+
+`tests/perf/jit.c`（`jit.*` 用例，见 `tests/perf/README.md`）：
+
+- `jit.patch`：4 个 16 KiB 页，每页前 4 KiB 有 8 个桩（`mov eax, imm; ret`），后 12 KiB 各有一个不变的函数；一次操作改一个桩、调用它、再调用三个不变函数。度量补丁的直接代价和"无关代码陪葬"的代价。
+- `jit.patch-mt`：同上，另一线程一直调用不变函数（`mprotect` 的 TLB 击落落在它身上）。
+- `jit.emit`：1 MiB RWX 区，每次逐字节写 4 KiB（64 个函数）再各调用一次，轮转覆盖。
+- `jit.dual`：两个 memfd 各映射一处可写、一处可执行；桩在 A，不变函数在 B。
+- `jit.node`（`node_jit.js`，`new Function` 和多形调用点）、`jit.java`（隐藏类和 `MethodHandle`）：真实 JIT。
+
+每项分开报告预热（前 256 次操作，或第一轮）和稳态；`bench.py` 对标了 `host_counts` 的用例另在 `perf stat` 下跑一次，记 `mprotect` 次数、信号数和缺页数，与 `ELFRUN_SHADOW_STATS` 的 `watch_faults`、`invalidations` 一起列在报告的"Host counts"表里。
+
+### 设计
+
+1. **公共写监视模块** `engine/shadow/watch.{h,c}`：页记录（受保护/已释放）、突发计数、共享代码按对象页的记录、无对象内存的旧方案、宿主写作用域，两个引擎共用。引擎只提供操作表 `ShadowWatchOps`：`protect`（宿主改保护）、`write_through`（经第二个可写视图写）、`drop_code`（丢掉一个字节范围的翻译）、可选的 `verify`、时钟。宿主原语只剩这几个薄函数。
+2. **重放写**：故障的存储指令由各架构的小解码器解出地址、宽度和数据（`arch/guest_store.h`，`arch/x86_64/store_decode.c`、`arch/aarch64/store_decode.c`），经第二视图写入，页保持只读，只丢掉被写字节的翻译，跳过该指令（aarch64 还要写回基址）。不认识的存储、跨页的存储、没有第二视图的宿主走原来的释放路径。自适应：同一页连续超过 `SHADOW_WATCH_BURST`（8）次故障、相邻两次间隔不超过 200 µs、其间没有从该页翻译，就算突发（在生成代码），该页 100 ms 内的写都走释放路径。常数定义在公共层。重放在引擎锁下进行，与翻译互斥；释放后仍有记录，期间故障的写重试。
+3. **按子范围作废**：重放只丢掉与写入字节重叠的翻译；aarch64 的翻译单元是 1 KiB，16 KiB 页上的补丁不再波及其余 15 KiB。
+4. **双映射按对象作废**：共享映射里的代码按（对象，页偏移）记录，同一对象页的可写共享视图作为别名受保护；写别名只丢掉该对象页（重放时只丢被写字节）的翻译。内存变化只丢掉它碰到的对象的共享代码；新映射（变化前的区域表里是空洞）对象未知，丢掉全部。没有对象的内存保留旧方案。
+5. **aarch64 的 `IC IVAU`（信任页）**：引擎给 guest 看的 `CTR_EL0`（`FN_CTR_EL0`）里 DIC=0、IDC=0，守规矩的软件改完代码必然执行 `DC CVAU`、`IC IVAU` 并用 DSB 完成。翻译器把 `IC IVAU` 变成线程状态里一段范围的扩大（`FN_SYNC_FLO`/`FN_SYNC_HI`，行内、不碰标志位、不进引擎），DSB 或 ISB 时范围非空才进一次引擎（`FN_TRAP_SYNC`），线程下次离开翻译代码时也会交出范围；一整个 `IC IVAU` 循环只进一次引擎。引擎把范围交给公共层的 `shadow_watch_synced`：丢掉范围内的翻译，并推进每页的状态机（全部在 `watch.c`）：
+   - 默认是写监视。监视页上每次被看到（故障、重放）的写按 64 字节行记为"待说明"；某次 `IC IVAU` 让这一页的待说明行全部清空，算一次确认。确认满 `SHADOW_WATCH_TRUST`（4）次，这一页就被信任：撤掉写保护，之后它的写不再故障，翻译只靠 `IC IVAU` 精确失效。
+   - 从不发 `IC IVAU` 的程序，它写过的行永远待说明，页永远不会被信任，照旧靠写监视兜底。
+   - 信任页的后备：每次 guest 说明了这一页的代码（最多每 `SHADOW_WATCH_AUDIT_NS` 10 ms 一次），引擎把它还保留的、这一页上的翻译与快照比对（`ShadowWatchOps.verify`）。发现没说就改了的代码，信任结束：这一页的翻译全部丢掉，页回到写监视，并且在它的记录存在期间不再信任。内存变化（`mmap`/`mprotect`/`munmap`）结束记录，也就结束信任；宿主写作用域会连信任页的翻译一起丢掉。
+   - 多线程下，被丢掉的旧翻译还可能被别的线程执行着：子页版本化（按 1 KiB 单元从表里摘掉，旧代码留在银行里直到所有线程离开，由银行的纪元回收）保证这一点，与写监视时相同。
+
+### 结果（x86-64 Linux worker，A/B）
+
+一轮 `bench.py run --cases jit`，各配置的重复交错进行，每次运行都持共享的检查锁（`bench.py run --lock`）。配置如下，每一个都在前一个的基础上多做一项：
+
+- base：`1b4ec07`。
+- v1：只有公共模块，包括 x86 按页索引的可变块和"先丢代码再开页"。
+- v2p：重放，但仍丢整页。
+- v2：重放，只丢写到的字节。
+- shadow：再加双映射按对象作废，即 `82afdde` 时的 main。
+
+单位：真实负载是每轮毫秒，微基准是每次操作纳秒。每格写"预热 / 稳态"。
+
+| 负载 | native | base | v1 | v2p | v2 | shadow |
+| --- | --- | --- | --- | --- | --- | --- |
+| jit.node（V8） | 42.2 / 35.8 | 208.4 / 159.5 | 161.0 / 97.5 | 162.7 / 98.3 | 162.7 / 98.8 | 163.0 / 100.0 |
+| jit.java（HotSpot） | 72.1 / 27.7 | 1350 / 395.7 | 337.1 / 115.2 | 332.0 / 114.0 | 337.6 / 115.2 | 317.0 / 115.4 |
+| jit.wasm（V8 Liftoff/TurboFan） | 12.6 / 9.2 | 104.8 / 153.0 | 44.8 / 15.3 | 45.0 / 15.4 | 45.4 / 15.3 | 45.8 / 15.2 |
+| jit.php（OPcache tracing JIT） | 8.8 / 11.6 | 2548 / 1625 | 2524 / 1649 | 2537 / 1654 | 2540 / 1626 | 169.9 / 72.6 |
+| jit.patch | 181 / 221 | 7430 / 7521 | 4971 / 4406 | 3132 / 2569 | 3187 / 2650 | 3259 / 2654 |
+| jit.patch-mt | 237 / 170 | 39290 / 39080 | 36470 / 35860 | 4069 / 2834 | 4117 / 2969 | 4342 / 2929 |
+| jit.emit | 2904 / 1870 | 98070 / 162800 | 100600 / 101600 | 100800 / 105200 | 101500 / 107200 | 102800 / 107400 |
+| jit.dual | 306 / 166 | 45440 / 43510 | 43730 / 41150 | 43150 / 41140 | 43210 / 41210 | 6380 / 5016 |
+
+宿主计数（稳态那次运行，整个进程树，`perf stat`）：
+
+- jit.patch 的 `mprotect` 从 57,946 降到 290。重放以后页一直只读，只剩信号。
+- jit.patch-mt 的 `mprotect` 从 16,921 降到 268；同样时间里完成的补丁多了 8 倍，所以信号反而多了。
+- jit.dual 的 `mprotect` 从 539,924 降到 82,567，`shared_drops` 从 8,431 降到 0。
+- jit.php 的 `mprotect` 从 152,705,865 降到 5,513：PHP 的 JIT 缓冲区是共享内存，旧方案每改一次就把所有共享映射整体保护、丢掉全部共享代码。现在 `object_drops` 是 2,331，`shared_drops` 是 0。
+- jit.node、jit.java、jit.wasm 的写故障里有七成以上被重放（例如 java 15,006 次故障中 11,641 次重放），突发判定把 274–715 页送去释放路径；`mprotect` 少了 20–30%。
+
+逐项结论。按第 8 步"A/B"的规则，以真实负载为准：
+
+1. **公共模块（v1 对 base）：采纳。** 四个真实负载都大幅变快：node 稳态 159.5→97.5，java 稳态 395.7→115.2，wasm 稳态 153.0→15.3，java 预热 1350→337。主要来自 x86 按页索引可变块：一次写不再扫描全部块和补丁。php 不变，它的瓶颈在第 4 项。
+2. **重放（v2p 对 v1）：采纳。** 真实负载持平，差别在噪声以内：node 98.3 对 97.5，java 114.0 对 115.2，wasm 15.4 对 15.3。微基准上 patch 4406→2569，patch-mt 35860→2834：不改保护，就没有落在其他线程身上的 TLB 击落。真实负载既然没有变慢，按规则不回退。
+3. **只丢写到的字节（v2 对 v2p）：采纳。** 真实负载和微基准都在噪声以内。x86 上这一项的价值是正确地缩小作废范围，不靠它提速。aarch64 上它就是 16 KiB 页里按 1 KiB 单元作废，也是第 5 项的前提。
+4. **双映射按对象作废（shadow 对 v2）：采纳。** php 稳态 1626→72.6（22 倍），预热 2540→170；dual 41210→5016。其余真实负载持平。
+5. **aarch64 的 `IC IVAU`（信任页）：采纳，只验证了正确性和结构性指标，没有计时。** 这台机器上没有 aarch64 宿主能运行 aarch64 worker，用户已决定不做真机计时。`tests/arch/aarch64/engine_sync.c` 在 qemu-aarch64 上跑真实引擎，结构性指标见下表。
+
+jit.emit 的预热四个配置一样（约 10 万 ns）。稳态从 base 的 16.3 万降到 v1 的 10.2 万，之后各项持平：每 4 KiB 新代码的开销主要是 64 个函数的首次翻译（`blocks` 约 14.7 万），写监视已经不是主要部分。
+
+**wine 下的 Windows x64 worker**（engine-test 构建 `elfrun-engine-test.exe`；base 是 `1b4ec07`，new 是 `8a72b9d`；只作参考）：
+
+| 负载 | base | new |
+| --- | --- | --- |
+| jit.patch | 10200 / 9928 | 7725 / 6640 |
+| jit.patch-mt | 45370 / 44050 | 43350 / 40740 |
+| jit.emit | 135100 / 209800 | 135900 / 117100 |
+| jit.dual | 269500 / 270600 | 15700 / 14340 |
+
+Windows 宿主没有第二视图（`write_guest` 是 NULL），没有重放，所以 patch-mt 基本不变。按对象作废（dual 19 倍）和按页索引的块（emit）在 Windows 上同样有效。
+
+**aarch64 结构性指标**（`engine_sync`，qemu-aarch64，各 64 次补丁）：
+
+| 阶段 | 写故障 | 改保护 | 重译单元 | IC 同步 |
+| --- | --- | --- | --- | --- |
+| 说明了的补丁，信任之前（5 次） | 4 | 3 | 6 | 5 |
+| 说明了的补丁，已信任 | 0 | 0 | 64 | 64 |
+| 已信任，另一线程同时调用 | 0 | 0 | 65 | 65 |
+| 从不说明的补丁（写监视、重放） | 63 | 1 | 64 | 0 |
+| 从不说明，另一线程同时调用 | 65 | 0 | 65 | 0 |
+| 撤销信任以后，从不说明 | 64 | 0 | 64 | 0 |
+
+**未验证的部分**：
+
+- aarch64 的重放：Linux 以外的 aarch64 宿主（macOS、Windows ARM64）还没有 `write_guest`。macOS 可以用 `mach_vm_remap` 建第二视图，留作后续。在那之前，aarch64 的写监视页只走释放路径；信任页不受影响。
+- macOS 和 Windows ARM64 worker 都只验证了能编译（检查 B 与基线相同，`build_windows.sh --arch aarch64` 通过），没有在真机上跑过。
+- Linux 的重放经 `/proc/self/mem` 写入，靠的是内核 FOLL_FORCE 路径对 1、2、4、8 字节对齐写的单次访问。实测 200 万次对齐 8 字节写没有撕裂，但这不是内核的文档承诺。

@@ -10,7 +10,7 @@
 // string), so one set of node operations serves all of them. tmpfs keeps a tree of nodes in
 // memory and its directory nodes are those nodes.
 
-#include "core/fs/fs.h"
+#include "core/fd/files.h"
 #include "../guest.h"
 #include "core/event/waiter.h"
 #include "core/fd/serial.h"

@@ -24,6 +24,8 @@ struct SnapshotWriter;
 struct GuestSockets;
 struct KernelEpollRegistry;
 struct GuestFdResource;
+struct GuestMemory;
+struct GuestIOVec;
 typedef struct GuestFdTable GuestFdTable;
 typedef struct GuestFileDescription GuestFileDescription;
 typedef struct GuestFdResource GuestFdResource;
@@ -73,6 +75,11 @@ typedef struct KernelFileOps {
     // Nonzero: read and write use their own open-file flags and handle blocking.
     // kernel_file_read and kernel_file_write pass no extra flags and return -EAGAIN as given.
     uint8_t waits;
+    // Nonzero: what KSYS_LOCK_PATH calls do with the open file (fstat, fstatfs, getdents under the
+    // position lock, a path resolved from it as a directory) may run beside each other, as
+    // KernelFsOps.concurrent says of a file system. Without it, such a call runs again holding
+    // the tables alone (KERNEL_RESTART_EXCLUSIVE).
+    uint8_t concurrent;
     // Snapshots (core/snapshot/snapshot.h): records the object so that a restore can make it again, first
     // its kind's id (KERNEL_SNAPSHOT_FILE_*) and then what that kind's restore reads. Returns 0 or
     // a negative Linux errno; -LINUX_ENOTSUP when this object cannot be recorded. Optional: a file
@@ -80,6 +87,10 @@ typedef struct KernelFileOps {
     // snapshot.
     int (*snapshot)(void *obj, struct SnapshotWriter *out);
     int64_t (*read)(void *obj, void *buf, size_t len, unsigned open_flags);
+    // Optional read/readv path for a description that owns its blocking and guest
+    // copy. Return nonzero with the syscall result, or zero to use the staged read.
+    int (*read_guest)(void *obj, const struct GuestMemory *memory, const struct GuestIOVec *vectors,
+                      size_t count, int64_t *result);
     int64_t (*write)(void *obj, const void *buf, size_t len, unsigned open_flags);
     int64_t (*pread)(void *obj, void *buf, size_t len, int64_t offset);
     int64_t (*pwrite)(void *obj, const void *buf, size_t len, int64_t offset);
@@ -111,6 +122,8 @@ typedef struct KernelFileOps {
     // An enable only records the fd when it changes from off to on.
     void (*async_state)(void *obj, GuestFileAsync *state, unsigned fields);
     int (*stat)(void *obj, KernelStat *out);
+    // Read the target of a symlink itself when opened with O_PATH | O_NOFOLLOW.
+    int64_t (*readlink)(void *obj, char *out, size_t cap);
     int (*statfs)(void *obj, KernelStatfs *out);
     int (*fsync)(void *obj, int data_only);
     int (*chmod)(void *obj, uint32_t mode);
@@ -149,6 +162,12 @@ typedef struct KernelFileOps {
     // guest_socket_operation; `operation` is a GuestOperation): a socket that core/ keeps whole
     // (AF_UNIX, core/net/unix_socket.c). When set, the slots above are not used.
     int64_t (*socket_call)(void *obj, const struct GuestSockets *sockets, unsigned operation, const uint64_t args[6]);
+    // Single sendmsg on a socket that takes socket calls whole, with optional short-send status.
+    int64_t (*socket_sendmsg)(void *obj, const struct GuestSockets *sockets, uint64_t address, uint32_t flags,
+                              int *short_send);
+    // Pending SO_ERROR for batched receives. Zero takes and clears it. A positive Linux errno
+    // stores it and returns 0. A negative result means the operation itself failed.
+    int (*socket_error)(void *obj, int error);
     // The name readlink("/proc/self/fd/N") shows for an open file that no file system names
     // (KernelFsOps.describe_file names the others): Linux's "pipe:[ino]", "socket:[ino]" or
     // "anon_inode:[eventfd]", written NUL-terminated (kernel_file_inode_name,
@@ -198,18 +217,41 @@ typedef struct {
     unsigned flags;
 } GuestFdEntry;
 
+// Locking. The table's contents (which open file a descriptor names) are under the process's
+// KernelLocks.files. A call that holds it for writing (KSYS_LOCK_FD: dup2, read, execve) has the
+// table to itself. Those that hold it for reading (KSYS_LOCK_PATH: open, stat, getdents, close
+// and the descriptor commands of fcntl) run beside each other, and `lock`, a spin lock held for a
+// few loads and stores, orders what they change: a descriptor is filled in whole, then published
+// (its entry's file, by an atomic store), so that a reader sees either nothing or all of it; one
+// is taken away with its flags. Such a call may close a descriptor another of them is using, so
+// one that uses an open file, not only looks whether it is there, holds a reference
+// (guest_fd_acquire, which takes the lock) and gives it back with guest_file_release; the last
+// reference may then go in that call. Only an open file whose KernelFileOps.concurrent says so
+// is closed under the read side (guest_fd_close_concurrent); any other is closed holding the
+// table alone.
 struct GuestFdTable {
     GuestFdEntry entries[GUEST_FD_LIMIT];
     uint64_t used_bitmap[GUEST_FD_BITMAP_WORDS];
+    uint32_t lock;
     int soft_limit; // RLIMIT_NOFILE soft cap (0 or > GUEST_FD_LIMIT means GUEST_FD_LIMIT)
-    int32_t posix_lock_pid; // the guest process that may hold POSIX locks through this table
+    int32_t posix_lock_pid; // the table owner, when POSIX locks may exist through this table
+    int32_t shared_owner_pid; // the process retaining the table for synchronous CLONE_FILES children
     struct KernelEpollRegistry *epolls;
     // Set by the event subsystem before installing the first descriptor.
     void (*on_file_destroy)(const GuestFileDescription *file);
 };
 
-// Serialize table access and file reference changes with the process's FD lock (Level 4).
+static inline int32_t guest_fd_lock_owner(const GuestFdTable *table, int32_t caller) {
+    return table->shared_owner_pid ? table->shared_owner_pid : caller;
+}
+
+// See "Locking" above; references to an open file are atomic.
 void guest_fd_table_init(GuestFdTable *table);
+// In a fork child whose memory the host's fork copied: the position locks its open files' copies
+// may have been held with (guest_file_position_lock).
+void guest_fd_table_forked(GuestFdTable *table);
+// In a native fork's private copy, the new process starts without its parent's POSIX locks.
+void guest_fd_table_after_fork(GuestFdTable *table);
 void guest_fd_set_limit(GuestFdTable *table, int limit);
 GuestFileDescription *guest_fd_file(const GuestFdTable *table, int fd);
 const GuestFdResource *guest_fd_get(const GuestFdTable *table, int fd);
@@ -218,6 +260,12 @@ GuestFileDescription *guest_fd_acquire(const GuestFdTable *table, int fd);
 const GuestFdResource *guest_file_resource(const GuestFileDescription *file);
 // Its signal-driven I/O state, zero at first. Under the process's FD lock.
 GuestFileAsync *guest_file_async(GuestFileDescription *file);
+// The lock of a directory's position, which getdents holds while it reads on from it, as Linux's
+// f_pos_lock: two calls under KSYS_LOCK_PATH may run on one open directory at once. One that
+// finds it held waits with the process's locks let go (kernel_block_begin), so that nobody waits
+// for it while holding them.
+void guest_file_position_lock(GuestFileDescription *file);
+void guest_file_position_unlock(GuestFileDescription *file);
 // A read (`writing` 0) or write of the file that found it not ready (EAGAIN): the end of a
 // readiness that epoll's edge-triggered watches of a host file cannot see in the host's level
 // readiness (core/event/epoll.c). guest_file_drained counts them. Atomic: under no lock.
@@ -249,6 +297,11 @@ int guest_fd_add_file(GuestFdTable *table, GuestFileDescription *file, unsigned 
 // The same at descriptor `fd`, closing what it held.
 int guest_fd_install_file(GuestFdTable *table, int fd, GuestFileDescription *file, unsigned flags);
 int guest_fd_close(GuestFdTable *table, int fd);
+// The same for a call that holds the table only for reading (see "Locking"): 1, having done
+// nothing, when the open file is not KernelFileOps.concurrent.
+int guest_fd_close_concurrent(GuestFdTable *table, int fd);
+// Detaches the descriptor before final_close can block. Used for an explicit socket close.
+int guest_fd_close_with(GuestFdTable *table, int fd, void (*final_close)(GuestFdResource));
 void guest_fd_close_on_exec(GuestFdTable *table);
 // The lowest descriptor in use that is `fd` or above; -1 when there is none.
 int guest_fd_next(const GuestFdTable *table, int fd);

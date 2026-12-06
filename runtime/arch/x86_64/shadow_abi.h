@@ -25,11 +25,13 @@ extern uint32_t x86_darwin_state_offset;
 #define X86_ARG1 rcx
 #define X86_ARG2 rdx
 #define X86_ARG3 r8
+#define X86_ARG4 r9
 #define X86_CALL_SPACE 32
 #else
 #define X86_ARG1 rdi
 #define X86_ARG2 rsi
 #define X86_ARG3 rdx
+#define X86_ARG4 rcx
 #define X86_CALL_SPACE 0
 #endif
 

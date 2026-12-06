@@ -6,7 +6,9 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <libproc.h>
 #include <limits.h>
+#include <mach/mach_time.h>
 #include <os/os_sync_wait_on_address.h>
 #include <sched.h>
 #include <signal.h>
@@ -14,6 +16,7 @@
 #include <string.h>
 #include <sys/event.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -25,6 +28,22 @@ struct InstancePty {
     uint32_t id;
     int lifetime, locked;
     char path[PATH_MAX];
+};
+
+struct InstanceGuardedHold {
+    InstanceGuardedHold *next;
+    int64_t id;
+    int watch;
+};
+
+struct InstanceExitWatch {
+    InstanceExitWatch *next;
+    int32_t pid;
+    pid_t host;
+    uint64_t identity;
+    int exited, status;
+    struct timeval started;
+    DarwinChildCpuTimes times;
 };
 
 enum { LINUX_SIGCHLD = 17 };
@@ -54,6 +73,33 @@ int instance_job_call(int broker, JobRequest request, int argument, JobReply *re
     if (ipc_call(broker, &request, sizeof(request), argument, reply, sizeof(*reply), file)) return errno;
     if (reply->error && *file >= 0) { close(*file); *file = -1; }
     return reply->error;
+}
+
+static int child_cpu_times(pid_t child, int include_children, DarwinChildCpuTimes *times) {
+    struct rusage_info_v1 sample;
+    if (proc_pid_rusage(child, RUSAGE_INFO_V1, (rusage_info_t *)&sample)) return errno;
+    mach_timebase_info_data_t scale;
+    if (mach_timebase_info(&scale) != KERN_SUCCESS || !scale.denom) return EIO;
+    // libproc reports CPU time in Mach absolute-time units, including for zombies.
+    __uint128_t user = sample.ri_user_time;
+    __uint128_t system = sample.ri_system_time;
+    if (include_children) {
+        user += sample.ri_child_user_time;
+        system += sample.ri_child_system_time;
+    }
+    *times = (DarwinChildCpuTimes){.user_ns = (uint64_t)(user * scale.numer / scale.denom),
+                                    .system_ns = (uint64_t)(system * scale.numer / scale.denom)};
+    return 0;
+}
+
+int darwin_child_cpu_times(int broker, pid_t child, DarwinChildCpuTimes *times) {
+    if (broker < 0) return child_cpu_times(child, 1, times);
+    JobReply reply;
+    int file = -1;
+    int error = instance_job_call(broker, (JobRequest){.operation = JOB_WAIT_USAGE, .target = child}, -1, &reply, &file);
+    if (file >= 0) close(file);
+    if (!error) *times = reply.child_times;
+    return error;
 }
 
 // Format on the trusted side before the descriptor is offered to any worker.
@@ -136,8 +182,23 @@ static void close_pty(InstanceJobs *instance, InstancePty **entry) {
     free(terminal);
 }
 
+static int64_t remove_guarded_hold(InstanceGuardedHold **entry) {
+    InstanceGuardedHold *hold = *entry;
+    int64_t id = hold->id;
+    *entry = hold->next;
+    close(hold->watch);
+    free(hold);
+    return id;
+}
+
 void instance_jobs_destroy(InstanceJobs *instance) {
     while (instance->terminals) close_pty(instance, &instance->terminals);
+    while (instance->guarded_holds) remove_guarded_hold(&instance->guarded_holds);
+    while (instance->exit_watches) {
+        InstanceExitWatch *watch = instance->exit_watches;
+        instance->exit_watches = watch->next;
+        free(watch);
+    }
     free(instance->records);
     instance->records = NULL;
     if (instance->holds) {
@@ -174,22 +235,95 @@ static void broker_drop(void *context, int64_t own) {
     close((int)own);
 }
 
+static const KernelBrokerHost broker_host = {
+    .member = broker_member, .take = broker_take, .give = broker_give, .drop = broker_drop,
+};
+
+static InstanceGuardedHold **guarded_hold(InstanceJobs *jobs, int64_t id) {
+    InstanceGuardedHold **entry = &jobs->guarded_holds;
+    while (*entry && (*entry)->id != id) entry = &(*entry)->next;
+    return entry;
+}
+
+static int guard_hold(InstanceJobs *jobs, int64_t id, int64_t *lifetime) {
+    InstanceGuardedHold *hold = malloc(sizeof(*hold));
+    if (!hold) return -LINUX_ENOMEM;
+    int pipe_fds[2] = {-1, -1};
+    struct kevent change;
+    int error = 0;
+    if (pipe(pipe_fds) || fcntl(pipe_fds[0], F_SETFD, FD_CLOEXEC) ||
+        fcntl(pipe_fds[1], F_SETFD, FD_CLOEXEC)) error = errno;
+    if (!error) {
+        EV_SET(&change, (uintptr_t)pipe_fds[0], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
+        if (kevent(jobs->events, &change, 1, NULL, 0, NULL)) error = errno;
+    }
+    if (error) {
+        if (pipe_fds[0] >= 0) close(pipe_fds[0]);
+        if (pipe_fds[1] >= 0) close(pipe_fds[1]);
+        free(hold);
+        return -linux_errno_from_posix(error);
+    }
+    *hold = (InstanceGuardedHold){.next = jobs->guarded_holds, .id = id, .watch = pipe_fds[0]};
+    jobs->guarded_holds = hold;
+    *lifetime = pipe_fds[1];
+    return 0;
+}
+
+static int replace_guarded_hold(InstanceJobs *jobs, const KernelBrokerRequest *request, pid_t sender, int argument) {
+    if (request->version != KERNEL_BROKER_VERSION || request->reserved) return -LINUX_EINVAL;
+    if (request->process != sender || broker_member(jobs, sender)) return -LINUX_EPERM;
+    if (!*guarded_hold(jobs, request->handle)) return -LINUX_EBADF;
+    int64_t replacement;
+    int error = broker_take(jobs, sender, -1, argument, &replacement);
+    if (error) return error;
+    error = kernel_broker_hold_replace(jobs->holds, &broker_host, jobs, request->handle, replacement);
+    if (error) broker_drop(jobs, replacement);
+    return error;
+}
+
 void instance_jobs_broker(InstanceJobs *jobs, const KernelBrokerRequest *request, int reply, int argument) {
-    static const KernelBrokerHost host = {
-        .member = broker_member, .take = broker_take, .give = broker_give, .drop = broker_drop,
-    };
     KernelBrokerReply response = {.error = -LINUX_ENOSYS, .handle = -1};
     int64_t handle = -1;
     pid_t sender;
     socklen_t size = sizeof(sender);
     if (getsockopt(reply, SOL_LOCAL, LOCAL_PEERPID, &sender, &size)) response.error = -LINUX_EPERM;
-    else if (request->operation != KERNEL_BROKER_IMPORT)
-        kernel_broker_serve(&host, jobs, jobs->holds, sender, request, sizeof(*request), argument, &response, &handle);
+    else if (request->operation == KERNEL_BROKER_REPLACE_GUARDED)
+        response.error = replace_guarded_hold(jobs, request, sender, argument);
+    else if (request->operation != KERNEL_BROKER_IMPORT) {
+        KernelBrokerRequest shared = *request;
+        if (shared.operation == KERNEL_BROKER_HOLD_GUARDED) shared.operation = KERNEL_BROKER_HOLD;
+        kernel_broker_serve(&broker_host, jobs, jobs->holds, sender, &shared, sizeof(shared), argument, &response, &handle);
+        if (!response.error && request->operation == KERNEL_BROKER_HOLD_GUARDED) {
+            response.error = guard_hold(jobs, response.handle, &handle);
+            if (response.error) kernel_broker_hold_release(jobs->holds, &broker_host, jobs, response.handle);
+        }
+        if (!response.error && (shared.operation == KERNEL_BROKER_RELEASE ||
+            (shared.operation == KERNEL_BROKER_FETCH && shared.reserved == KERNEL_BROKER_FETCH_RELEASE))) {
+            InstanceGuardedHold **entry = guarded_hold(jobs, shared.handle);
+            if (*entry) remove_guarded_hold(entry);
+        }
+    }
     int fd = (int)handle;
     int sent = ipc_send(reply, &response, sizeof(response), &fd, fd >= 0 ? 1 : 0, MSG_DONTWAIT);
     if (fd >= 0) close(fd);
     if (sent && !response.error && request->operation == KERNEL_BROKER_HOLD)
-        kernel_broker_hold_release(jobs->holds, &host, jobs, response.handle);
+        kernel_broker_hold_release(jobs->holds, &broker_host, jobs, response.handle);
+}
+
+static int native_child(pid_t parent, pid_t child, struct timeval *started);
+
+static int same_start(struct timeval left, struct timeval right) {
+    return left.tv_sec == right.tv_sec && left.tv_usec == right.tv_usec;
+}
+
+static void record_exit(InstanceExitWatch *watch, const struct kevent *event) {
+    watch->status = (int)event->data;
+    watch->exited = 1;
+    struct timeval before, after;
+    DarwinChildCpuTimes times;
+    if (!native_child(0, watch->host, &before) && same_start(before, watch->started) &&
+        !child_cpu_times(watch->host, 0, &times) && !native_child(0, watch->host, &after) &&
+        same_start(before, after)) watch->times = times;
 }
 
 void instance_jobs_reap(InstanceJobs *instance) {
@@ -199,25 +333,51 @@ void instance_jobs_reap(InstanceJobs *instance) {
     while ((count = kevent(instance->events, NULL, 0, ready, 32, &now)) > 0) {
         for (int i = 0; i < count; ++i) {
             if (ready[i].filter == EVFILT_PROC) {
+                InstanceExitWatch *watch = ready[i].udata;
+                if (watch && (ready[i].fflags & NOTE_EXITSTATUS)) record_exit(watch, &ready[i]);
                 int32_t guest = kernel_ptable_pid_of_host(&instance->table, (int64_t)ready[i].ident);
                 if (guest) jobs_exit(instance, guest);
             } else if (ready[i].flags & EV_EOF) {
                 InstancePty **entry = &instance->terminals;
                 while (*entry && (*entry)->lifetime != (int)ready[i].ident) entry = &(*entry)->next;
-                if (*entry) close_pty(instance, entry);
+                if (*entry) {
+                    close_pty(instance, entry);
+                } else {
+                    InstanceGuardedHold **hold = &instance->guarded_holds;
+                    while (*hold && (*hold)->watch != (int)ready[i].ident) hold = &(*hold)->next;
+                    if (*hold) kernel_broker_hold_release(instance->holds, &broker_host, instance,
+                                                         remove_guarded_hold(hold));
+                }
             }
         }
     }
 }
 
-static int register_process(InstanceJobs *instance, pid_t host, int32_t guest, int32_t parent) {
+static int register_process(InstanceJobs *instance, pid_t host, int32_t guest, int32_t creator,
+                             unsigned options, uint64_t identity, struct timeval started) {
     if (host <= 1 || guest <= 1) return EEXIST;
-    int32_t added = kernel_ptable_add_process(&instance->table, guest, parent, LINUX_SIGCHLD, host, 0, NULL);
+    if (identity && instance->exit_watch_count == KERNEL_PID_SLOTS) return EAGAIN;
+    int32_t added = kernel_ptable_add_child(&instance->table, guest, creator, LINUX_SIGCHLD, host, options);
     if (added < 0) return darwin_error(added);
+    InstanceExitWatch *watch = identity ? calloc(1, sizeof(*watch)) : NULL;
+    if (identity && !watch) {
+        kernel_ptable_discard(&instance->table, guest);
+        return ENOMEM;
+    }
     struct kevent change;
-    EV_SET(&change, (uintptr_t)host, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
-    if (!kevent(instance->events, &change, 1, NULL, 0, NULL)) return 0;
+    EV_SET(&change, (uintptr_t)host, EVFILT_PROC, EV_ADD | EV_ONESHOT,
+           NOTE_EXIT | (watch ? NOTE_EXITSTATUS : 0), 0, watch);
+    if (!kevent(instance->events, &change, 1, NULL, 0, NULL)) {
+        if (watch) {
+            *watch = (InstanceExitWatch){.next = instance->exit_watches, .pid = guest, .host = host,
+                                         .identity = identity, .started = started};
+            instance->exit_watches = watch;
+            ++instance->exit_watch_count;
+        }
+        return 0;
+    }
     int error = errno;
+    free(watch);
     kernel_ptable_discard(&instance->table, guest);
     return error;
 }
@@ -228,7 +388,7 @@ int instance_jobs_start(InstanceJobs *instance, pid_t host, int32_t guest) {
         int32_t member;
         if (kernel_ptable_list(&instance->table, 0, 0, &member, 1)) return EBUSY;
     }
-    int error = register_process(instance, host, guest ? guest : host, 0);
+    int error = register_process(instance, host, guest ? guest : host, 0, 0, 0, (struct timeval){0});
     if (!error && guest) instance->restoring = guest;
     return error;
 }
@@ -286,19 +446,63 @@ static int matches_terminal(const InstancePty *terminal, int fd, int master) {
            supplied.st_dev == replica.st_dev && supplied.st_ino == replica.st_ino;
 }
 
+static int native_child(pid_t parent, pid_t child, struct timeval *started) {
+    int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, child};
+    struct kinfo_proc info;
+    size_t size = sizeof(info);
+    if (child <= 1 || sysctl(mib, 4, &info, &size, NULL, 0) || size != sizeof(info) ||
+        (parent && info.kp_eproc.e_ppid != parent))
+        return ESRCH;
+    *started = info.kp_proc.p_starttime;
+    return 0;
+}
+
+static int sample_native_child(pid_t parent, pid_t child, DarwinChildCpuTimes *times) {
+    struct timeval before, after;
+    int error = native_child(parent, child, &before);
+    if (error) return error;
+    error = child_cpu_times(child, 1, times);
+    if (error) return error;
+    // The parent can reap the child in parallel. Check that the sample is still for the same child.
+    error = native_child(parent, child, &after);
+    if (error || !same_start(before, after)) return ESRCH;
+    return 0;
+}
+
 static int operate(InstanceJobs *instance, pid_t host, const JobRequest *request, int argument,
                    JobReply *reply, int *file) {
     enum GuestJobOperation operation = request->operation;
     int32_t sender = kernel_ptable_pid_of_host(&instance->table, host);
     if (!sender) return ESRCH;
     if (operation == JOB_FORK) {
-        int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, request->target};
-        struct kinfo_proc info;
-        size_t bytes = sizeof(info);
-        if (request->target <= 1 || sysctl(mib, 4, &info, &bytes, NULL, 0) ||
-            bytes != sizeof(info) || info.kp_eproc.e_ppid != host) return ESRCH;
-        return register_process(instance, request->target, request->target, sender);
+        if (request->fork_options & ~(unsigned)JOB_FORK_INHERIT_PARENT) return EINVAL;
+        struct timeval started;
+        int error = native_child(host, request->target, &started);
+        if (error) return error;
+        int32_t guest = request->argument ? request->argument : request->target;
+        unsigned options = request->fork_options & JOB_FORK_INHERIT_PARENT ? KERNEL_CHILD_INHERIT_PARENT : 0;
+        return register_process(instance, request->target, guest, sender, options, request->exit_identity, started);
     }
+    if (request->operation == JOB_INSTANCE_EXIT || request->operation == JOB_INSTANCE_EXIT_ACK) {
+        InstanceExitWatch **link = &instance->exit_watches;
+        while (*link && ((*link)->pid != request->target || (*link)->host != request->argument ||
+                          (*link)->identity != request->exit_identity)) link = &(*link)->next;
+        InstanceExitWatch *watch = *link;
+        if (!watch) return ESRCH;
+        if (!watch->exited) return EAGAIN;
+        if (request->operation == JOB_INSTANCE_EXIT) {
+            reply->value = watch->status;
+            reply->child_times = watch->times;
+        } else {
+            *link = watch->next;
+            free(watch);
+            --instance->exit_watch_count;
+        }
+        return 0;
+    }
+    // The sandboxed worker may wait for its own children but cannot query their CPU accounting.
+    if (request->operation == JOB_WAIT_USAGE)
+        return sample_native_child(host, request->target, &reply->child_times);
     int32_t ignored;
     int error = jobs_apply(instance, sender, JOB_GET_PARENT, 0, 0, 0, &ignored);
     if (error) return error;
@@ -389,7 +593,8 @@ void instance_jobs_serve(InstanceJobs *instance, const JobRequest *request, int 
         static const int actions[] = {TCSANOW, TCSADRAIN, TCSAFLUSH};
         if (argument >= 0 && request->argument >= 0 && request->argument < 3)
             response.error = darwin_tty_set_mode(argument, &request->mode, actions[request->argument]);
-    } else if (instance && request->operation <= JOB_CHECKPOINT_REJECTED) {
+    } else if (instance && (request->operation <= JOB_CHECKPOINT_REJECTED || request->operation == JOB_WAIT_USAGE ||
+                            request->operation == JOB_INSTANCE_EXIT || request->operation == JOB_INSTANCE_EXIT_ACK)) {
         pid_t sender;
         socklen_t size = sizeof(sender);
         if (getsockopt(reply, SOL_LOCAL, LOCAL_PEERPID, &sender, &size)) response.error = errno;

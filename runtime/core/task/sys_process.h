@@ -77,7 +77,13 @@ int64_t kernel_getpid(KernelTask *task);
 int64_t kernel_getppid(KernelTask *task);
 int64_t kernel_gettid(KernelTask *task);
 int64_t kernel_wait4(KernelTask *task, const uint64_t args[6]);
+int kernel_waitid_selector(uint64_t type, int32_t id, KernelWaitSelector *selector);
+int64_t kernel_wait4_output(const GuestMemory *memory, uint64_t status, uint64_t usage, const KernelWaitResult *got);
+// A null result clears siginfo and leaves rusage untouched.
+int64_t kernel_waitid_output(const GuestMemory *memory, uint64_t address, uint64_t usage, const KernelWaitResult *got);
 int64_t kernel_waitid(KernelTask *task, const uint64_t args[6]);
+// Fill the user and system timevals at the start of the Linux rusage layout.
+void kernel_children_usage(KernelProcess *process, int64_t timevals[4]);
 // prctl(PR_SET_CHILD_SUBREAPER, value) and prctl(PR_GET_CHILD_SUBREAPER, address).
 int64_t kernel_child_subreaper(KernelTask *task, int set, uint64_t argument);
 // setpgid, getpgid, getsid and setsid as JOB_SET_GROUP, JOB_GET_GROUP, JOB_GET_SESSION and
