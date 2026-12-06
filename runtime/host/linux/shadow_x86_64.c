@@ -382,7 +382,7 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
         host_registers(&regs, context);
         fpregset_t fp = ((const ucontext_t *)context)->uc_mcontext.fpregs;
         const unsigned char(*xmm)[16] = fp ? (const unsigned char(*)[16])(const void *)fp->_xmm : NULL;
-        int watch = x86_shadow_write_fault((uintptr_t)info->si_addr, &regs, xmm);
+        int watch = x86_shadow_write_fault(thread_state(linux_thread_current()), (uintptr_t)info->si_addr, &regs, xmm);
         if (watch == X86_WRITE_REPLAYED) set_host_registers(context, &regs);
         if (watch) return;
     }

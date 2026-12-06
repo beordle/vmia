@@ -69,15 +69,31 @@ static void raise_at(Insn *insn, int signal, int32_t code, uint64_t address, int
     x86_shadow_raise(insn->state, (X86ShadowSignal){.signal = signal, .code = code, .address = address});
 }
 
+// #OF (INTO, INT 4) and #BR (BOUND): SIGSEGV, as Linux sends them (do_trap), with their own vector
+// in the signal frame's trapno.
+enum { TRAP_OF = 4, TRAP_BR = 5 };
+static void raise_trap(Insn *insn, uint32_t trapno, int after) {
+    insn->state->saved_rip = after ? insn->next : insn->rip;
+    x86_shadow_raise(insn->state, (X86ShadowSignal){.signal = LINUX_SIGSEGV, .code = LINUX_SI_KERNEL,
+                                                    .has_trap = 1, .trapno = trapno});
+}
+
 // #GP, and #UD: what Linux sends for them.
 static void general_protection(Insn *insn) { raise_at(insn, LINUX_SIGSEGV, LINUX_SI_KERNEL, 0, 0); }
 static void invalid_opcode(Insn *insn) { raise_at(insn, LINUX_SIGILL, LINUX_ILL_ILLOPN, insn->rip, 0); }
+
+// #GP for a selector the instruction may not load: its error code is the selector without its RPL.
+static void selector_fault(Insn *insn, uint16_t selector) {
+    insn->state->saved_rip = insn->rip;
+    x86_shadow_raise(insn->state, (X86ShadowSignal){.signal = LINUX_SIGSEGV, .code = LINUX_SI_KERNEL,
+                                                    .has_trap = 1, .trapno = 13, .error = selector & 0xfffcu});
+}
 
 static void invalid_code_selector(Insn *insn, uint16_t selector) {
     const X86ShadowHost *host = x86_shadow_host();
     if (selector == USER32_CS && host->unsupported_compat_mode)
         host->unsupported_compat_mode(insn->rip);
-    general_protection(insn);
+    selector_fault(insn, selector);
 }
 
 // Linux's user code segments, at RPL 3: 64-bit code, and 32-bit code, which the engine translates
@@ -266,7 +282,7 @@ static int load_segment(Insn *insn, uint64_t selector, unsigned index) {
         return -1;
     }
     if (index == 2 && selector != USER_DS) {
-        general_protection(insn);
+        selector_fault(insn, (uint16_t)selector);
         return -1;
     }
     if (selector & 0xfffcu) {
@@ -276,7 +292,7 @@ static int load_segment(Insn *insn, uint64_t selector, unsigned index) {
         default: {
             unsigned slot = (selector >> 3) - X86_TLS_FIRST;
             if ((selector & 4u) || slot >= 3 || !insn->state->compat_tls[slot][2]) {
-                general_protection(insn);
+                selector_fault(insn, (uint16_t)selector);
                 return -1;
             }
             base = insn->state->compat_tls[slot][0];
@@ -549,12 +565,16 @@ static void interrupt(Insn *insn) {
     uint8_t vector = insn->raw[insn->d.imm_pos];
     switch (vector) {
     case 3: raise_at(insn, LINUX_SIGTRAP, LINUX_SI_KERNEL, 0, 1); return;
-    case 4: raise_at(insn, LINUX_SIGSEGV, LINUX_SI_KERNEL, 0, 1); return;
+    case 4: raise_trap(insn, TRAP_OF, 1); return;
     case 0x80:
         insn->state->saved_rax = x86_shadow_compat_syscall(insn->state);
         insn->state->saved_rip = insn->next;
         return;
-    default: general_protection(insn); return;
+    default: // a gate user mode may not use: #GP whose error code names the IDT entry
+        insn->state->saved_rip = insn->rip;
+        x86_shadow_raise(insn->state, (X86ShadowSignal){.signal = LINUX_SIGSEGV, .code = LINUX_SI_KERNEL,
+                                                        .has_trap = 1, .trapno = 13, .error = (uint32_t)vector << 3 | 2u});
+        return;
     }
 }
 
@@ -578,8 +598,12 @@ static uint8_t get_ah(const X86ThreadState *s) { return (uint8_t)(s->saved_rax >
 static void set_al(X86ThreadState *s, uint8_t v) { s->saved_rax = (s->saved_rax & ~UINT64_C(0xff)) | v; }
 static void set_ah(X86ThreadState *s, uint8_t v) { s->saved_rax = (s->saved_rax & ~UINT64_C(0xff00)) | (uint64_t)v << 8; }
 
-// DAA (27), DAS (2F), AAA (37), AAS (3F), as the SDM's pseudocode has them.
+// DAA (27), DAS (2F), AAA (37), AAS (3F), as the SDM's pseudocode has them. The flags the SDM
+// leaves undefined are what the CPU gives them (measured exhaustively on Intel, against Linux's
+// compatibility mode): DAA and DAS clear OF; AAA and AAS clear OF and set SF, ZF and PF by the
+// AL they leave.
 static void decimal_adjust(X86ThreadState *state, uint8_t op) {
+    set_flag(state, FLAG_OF, 0);
     uint8_t al = get_al(state), old_al = al;
     int cf = (int)(state->saved_rflags & FLAG_CF), af = (state->saved_rflags & FLAG_AF) != 0;
     if (op == 0x27 || op == 0x2f) {
@@ -614,12 +638,19 @@ static void decimal_adjust(X86ThreadState *state, uint8_t op) {
     }
     set_flag(state, FLAG_AF, af);
     set_flag(state, FLAG_CF, cf);
+    result_flags8(state, get_al(state));
 }
 
-static void push32(Insn *insn, uint32_t value) {
+// PUSH of a segment register with a 32-bit operand: ESP moves by 4, and the selector is written
+// with a 16-bit store, which leaves the slot's upper half as it was (as current Intel CPUs do; the
+// SDM allows that or a zero extension).
+static void push_selector32(Insn *insn, uint16_t selector) {
     X86ThreadState *state = insn->state;
     uint64_t rsp = stack_address(state, state->saved_rsp - 4);
-    if (access_guest(insn, rsp, &value, 4, 1)) return;
+    uint32_t slot;
+    if (read_guest(insn, rsp, &slot, 4)) return;
+    slot = (slot & 0xffff0000u) | selector;
+    if (access_guest(insn, rsp, &slot, 4, 1)) return;
     state->saved_rsp = rsp;
     state->saved_rip = insn->next;
 }
@@ -634,7 +665,7 @@ static void compat_instruction(Insn *insn) {
     uint8_t op = d->opcode;
     if (d->map == 1) {
         if (op == 0xa0 || op == 0xa8) { // PUSH FS, PUSH GS
-            push32(insn, state->segment_selectors[op == 0xa0 ? 4 : 5]);
+            push_selector32(insn, state->segment_selectors[op == 0xa0 ? 4 : 5]);
             return;
         }
         if (op == 0xb2) { // LSS r32, m16:32
@@ -653,7 +684,7 @@ static void compat_instruction(Insn *insn) {
     }
     switch (op) {
     case 0x06: case 0x0e: case 0x16: case 0x1e: // PUSH ES, CS, SS, DS
-        push32(insn, state->segment_selectors[op >> 3]);
+        push_selector32(insn, state->segment_selectors[op >> 3]);
         return;
     case 0x07: case 0x17: case 0x1f: { // POP ES, SS, DS
         uint64_t selector;
@@ -675,13 +706,20 @@ static void compat_instruction(Insn *insn) {
         set_ah(state, al / base);
         set_al(state, al % base);
         result_flags8(state, get_al(state));
+        set_flag(state, FLAG_CF, 0); // undefined in the SDM: the CPU clears them
+        set_flag(state, FLAG_AF, 0);
+        set_flag(state, FLAG_OF, 0);
         state->saved_rip = insn->next;
         return;
     }
-    case 0xd5: { // AAD imm8
-        uint8_t al = (uint8_t)(get_al(state) + get_ah(state) * insn->raw[d->imm_pos]);
+    case 0xd5: { // AAD imm8: the CPU adds AH * imm8 to AL, and CF, AF and OF are that addition's
+        uint8_t low = get_al(state), product = (uint8_t)(get_ah(state) * insn->raw[d->imm_pos]);
+        uint8_t al = (uint8_t)(low + product);
         state->saved_rax = (state->saved_rax & ~UINT64_C(0xffff)) | al;
         result_flags8(state, al);
+        set_flag(state, FLAG_CF, low + product > 0xff);
+        set_flag(state, FLAG_AF, (low ^ product ^ al) & 0x10u);
+        set_flag(state, FLAG_OF, ~(low ^ product) & (low ^ al) & 0x80u);
         state->saved_rip = insn->next;
         return;
     }
@@ -690,7 +728,7 @@ static void compat_instruction(Insn *insn) {
         state->saved_rip = insn->next;
         return;
     case 0xce: // INTO: #OF, which Linux reports as INT 4 does
-        if (state->saved_rflags & FLAG_OF) raise_at(insn, LINUX_SIGSEGV, LINUX_SI_KERNEL, 0, 1);
+        if (state->saved_rflags & FLAG_OF) raise_trap(insn, TRAP_OF, 1);
         else state->saved_rip = insn->next;
         return;
     case 0x62: { // BOUND r32, m32&32: #BR, SIGSEGV as Linux sends it, at the instruction
@@ -700,7 +738,7 @@ static void compat_instruction(Insn *insn) {
         uint64_t value = *gpr(state, (d->modrm >> 3) & 7u);
         int64_t v = width == 2 ? (int16_t)value : (int32_t)value;
         int64_t lo = width == 2 ? (int16_t)low : (int32_t)low, hi = width == 2 ? (int16_t)high : (int32_t)high;
-        if (v < lo || v > hi) raise_at(insn, LINUX_SIGSEGV, LINUX_SI_KERNEL, 0, 0);
+        if (v < lo || v > hi) raise_trap(insn, TRAP_BR, 0);
         else state->saved_rip = insn->next;
         return;
     }
