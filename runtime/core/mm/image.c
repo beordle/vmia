@@ -1,0 +1,226 @@
+#include "core/mm/image.h"
+#include "core/errno_map.h"
+#include "core/fd/sys_file.h"
+#include "core/host_memory.h"
+#include "core/instance/instance.h"
+#include "core/instance/object.h"
+#include "core/mm/mm.h"
+
+#include <string.h>
+
+int kernel_image_span(const ElfImage *plan, uint64_t page_size, uint64_t *low, uint64_t *high) {
+    uint64_t mask = page_size - 1;
+    if (!plan->region_count) return -LINUX_ENOEXEC;
+    *low = *high = plan->regions[0].start.value & ~mask;
+    for (size_t i = 0; i < plan->region_count; ++i) {
+        uint64_t start = plan->regions[i].start.value & ~mask;
+        uint64_t end = plan->regions[i].start.value + plan->regions[i].size;
+        if (start < *high || end < start || end > UINT64_MAX - mask) return -LINUX_ENOEXEC;
+        *high = (end + mask) & ~mask;
+    }
+    return 0;
+}
+
+// The segments of `plan` laid out from `to`, which is the image's first page (`low`) and zeroed.
+static void copy_segments(unsigned char *to, const KernelImageFile *file, const ElfImage *plan, uint64_t low) {
+    for (size_t i = 0; i < plan->region_count; ++i)
+        memcpy(to + (plan->regions[i].start.value - low), file->bytes->data + plan->file_segments[i].offset,
+               (size_t)plan->file_segments[i].size);
+}
+
+// ---- The instance's table ------------------------------------------------------------------------
+
+static int same_file(const KernelStat *a, const KernelStat *b) {
+    return a->dev == b->dev && a->ino == b->ino && a->size == b->size && a->mtime.sec == b->mtime.sec &&
+           a->mtime.nsec == b->mtime.nsec && a->ctime.sec == b->ctime.sec && a->ctime.nsec == b->ctime.nsec;
+}
+
+static KernelImageKey key_of(const KernelStat *status, uint64_t page_size, uint64_t span) {
+    return (KernelImageKey){.dev = status->dev, .ino = status->ino, .size = (uint64_t)status->size,
+                            .mtime_sec = status->mtime.sec, .mtime_nsec = status->mtime.nsec,
+                            .ctime_sec = status->ctime.sec, .ctime_nsec = status->ctime.nsec,
+                            .page_size = page_size, .span = span};
+}
+
+static int same_key(const KernelImageKey *a, const KernelImageKey *b) {
+    return a->dev == b->dev && a->ino == b->ino && a->size == b->size && a->mtime_sec == b->mtime_sec &&
+           a->mtime_nsec == b->mtime_nsec && a->ctime_sec == b->ctime_sec && a->ctime_nsec == b->ctime_nsec &&
+           a->page_size == b->page_size && a->span == b->span;
+}
+
+static int64_t nanoseconds(KernelTimespec time) { return time.sec * 1000000000 + time.nsec; }
+
+// Whether every change to the file was KERNEL_IMAGE_SETTLED_NS before `read` (when its bytes began
+// to be read, on the host's wall clock, which file times are of): a later write then has a later
+// ctime however coarse the file system's clock, so the identity tells this version from every other.
+static int settled(const KernelStat *status, int64_t read) {
+    if (status->ctime.sec > INT64_MAX / 1000000000 - 1 || status->mtime.sec > INT64_MAX / 1000000000 - 1)
+        return 0;
+    int64_t limit = read - KERNEL_IMAGE_SETTLED_NS;
+    return nanoseconds(status->ctime) <= limit && nanoseconds(status->mtime) <= limit;
+}
+
+static KernelObjectKey object_key(const KernelImageTable *table, const KernelImageSlot *slot) {
+    return (KernelObjectKey){.kind = KERNEL_OBJECT_IMAGE,
+                             .key = {(uint64_t)(slot - table->slots), slot->generation}};
+}
+
+static void lock(Instance *instance) { kernel_ptable_lock_word(instance->processes, &instance->images->lock); }
+static void unlock(Instance *instance) { kernel_ptable_unlock_word(&instance->images->lock); }
+
+static KernelImageSlot *find(KernelImageTable *table, const KernelImageKey *key) {
+    for (size_t i = 0; i < KERNEL_IMAGES; ++i)
+        if (table->slots[i].used && same_key(&table->slots[i].key, key)) return &table->slots[i];
+    return NULL;
+}
+
+// Whether no process maps the image in `slot`. Under the lock, which every new hold of an image
+// is taken under (but a fork's, of an image its parent holds): an idle image stays idle.
+static int idle(Instance *instance, const KernelImageSlot *slot) {
+    KernelObjectKey key = object_key(instance->images, slot);
+    return !kernel_object_valid(kernel_object_lookup(instance->objects, &key));
+}
+
+// The idle slot mapped longest ago, or NULL.
+static KernelImageSlot *oldest_idle(Instance *instance, uint64_t *idle_bytes) {
+    KernelImageTable *table = instance->images;
+    KernelImageSlot *oldest = NULL;
+    *idle_bytes = 0;
+    for (size_t i = 0; i < KERNEL_IMAGES; ++i) {
+        KernelImageSlot *slot = &table->slots[i];
+        if (!slot->used || !idle(instance, slot)) continue;
+        *idle_bytes += slot->key.span;
+        if (!oldest || slot->last_use < oldest->last_use) oldest = slot;
+    }
+    return oldest;
+}
+
+// Frees `slot`, whose broker hold goes into `released` (the caller gives it back once unlocked).
+static void evict(KernelImageSlot *slot, int64_t *released, size_t *count) {
+    released[(*count)++] = slot->handle;
+    slot->used = 0;
+    slot->handle = 0;
+}
+
+// The image of `key`, with a hold of its object (*object) and its broker hold (*hold). 0, or
+// -LINUX_ENOENT when the table has none.
+static int lookup(Instance *instance, const KernelImageKey *key, KernelObjectId *object, int64_t *hold) {
+    KernelImageTable *table = instance->images;
+    lock(instance);
+    KernelImageSlot *slot = find(table, key);
+    int error = slot ? 0 : -LINUX_ENOENT;
+    if (slot) {
+        KernelObjectKey object_name = object_key(table, slot);
+        error = kernel_object_get(instance->objects, &object_name, object);
+        if (!error) {
+            slot->last_use = ++table->clock;
+            *hold = slot->handle;
+        }
+    }
+    unlock(instance);
+    return error;
+}
+
+// Puts the image the broker holds as `hold` in the table under `key`, with a hold of its object
+// (*object; none when the object table is full: the image is published all the same). Images no
+// process maps make room. 0, or -LINUX_EEXIST when another process published it first, or
+// -LINUX_ENOSPC when every slot's image is mapped.
+static int publish(Instance *instance, const KernelImageKey *key, int64_t hold, KernelObjectId *object) {
+    KernelImageTable *table = instance->images;
+    int64_t released[KERNEL_IMAGES];
+    size_t released_count = 0;
+    int error = 0;
+    lock(instance);
+    KernelImageSlot *slot = NULL;
+    if (find(table, key)) error = -LINUX_EEXIST;
+    for (size_t i = 0; !error && !slot && i < KERNEL_IMAGES; ++i)
+        if (!table->slots[i].used) slot = &table->slots[i];
+    // The images no process maps stay for later processes, up to KERNEL_IMAGE_IDLE_BYTES.
+    for (;;) {
+        uint64_t idle_bytes;
+        KernelImageSlot *oldest = error ? NULL : oldest_idle(instance, &idle_bytes);
+        if (!oldest || (slot && idle_bytes <= KERNEL_IMAGE_IDLE_BYTES)) break;
+        evict(oldest, released, &released_count);
+        if (!slot) slot = oldest;
+    }
+    if (!error && !slot) error = -LINUX_ENOSPC;
+    if (!error) {
+        *slot = (KernelImageSlot){.used = 1, .generation = slot->generation + 1, .handle = hold,
+                                  .last_use = ++table->clock, .key = *key};
+        KernelObjectKey object_name = object_key(table, slot);
+        if (kernel_object_get(instance->objects, &object_name, object)) *object = (KernelObjectId){0};
+    }
+    unlock(instance);
+    for (size_t i = 0; i < released_count; ++i) instance->release_handle(instance, released[i]);
+    return error;
+}
+
+// A new host memory object holding `plan`'s image (*handle). 0 or a negative Linux errno.
+static int build(const KernelImageFile *file, const ElfImage *plan, uint64_t low, uint64_t span, int64_t *handle) {
+    int error = host_memory_create(span, handle);
+    if (error) return error;
+    unsigned char *view = host_memory_map(*handle, span);
+    if (!view) error = -LINUX_ENOMEM;
+    if (!error) error = host_memory_grow(*handle, view, 0, span);
+    if (!error) copy_segments(view, file, plan, low);
+    if (view) host_memory_unmap(view, span);
+    if (error) host_memory_close(*handle);
+    return error;
+}
+
+// A handle of the instance's image of `file` (*handle), and a hold of its object (*object, none
+// for an image of this process's own). 0, or a negative Linux errno: the caller copies then.
+static int image_of(const MmSpace *space, Instance *instance, const KernelImageFile *file, const ElfImage *plan,
+                    uint64_t low, uint64_t span, int64_t *handle, KernelObjectId *object) {
+    KernelStat status;
+    // The file must be what was planned.
+    int error = kernel_file_stat(file->file, &status);
+    if (error) return error;
+    if (!same_file(&status, &file->bytes->status)) return -LINUX_ESTALE;
+    KernelImageKey key = key_of(&status, space->memory->page_size, span);
+    int64_t hold;
+    if (!lookup(instance, &key, object, &hold)) {
+        if (!(error = instance->fetch_handle(instance, hold, 0, handle))) return 0;
+        kernel_objects_unlisted(space->memory, *object);
+        *object = (KernelObjectId){0};
+        return error;
+    }
+    // None yet: this process copies it, and publishes the copy when it is the file's.
+    if ((error = build(file, plan, low, span, handle))) return error;
+    if (kernel_file_stat(file->file, &status) || !same_file(&status, &file->bytes->status) ||
+        !settled(&status, file->bytes->read_ns) ||
+        instance->hold_handle(instance, *handle, &hold))
+        return 0;
+    if (publish(instance, &key, hold, object)) instance->release_handle(instance, hold);
+    return 0;
+}
+
+int kernel_image_fill(const MmSpace *space, Instance *instance, const KernelImageFile *file, const ElfImage *plan,
+                      uint64_t base) {
+    GuestMemory *memory = space->memory;
+    uint64_t low, high;
+    int error = kernel_image_span(plan, memory->page_size, &low, &high);
+    if (error) return error;
+    uint64_t span = high - low;
+    size_t index;
+    if (!mm_find_region(memory, base, &index)) return -LINUX_EINVAL;
+    unsigned permissions = memory->regions[index].permissions;
+    int64_t handle = -1;
+    KernelObjectId object = {0};
+    int shares = instance && instance->images && instance->objects && memory->objects == instance->objects &&
+                 instance->hold_handle && instance->fetch_handle && instance->release_handle && file->file;
+    if (shares && !image_of(space, instance, file, plan, low, span, &handle, &object)) {
+        MmSource source = {.host_file = handle, .length = span, .writable = 1};
+        int mapped = !space->host->map(space, base, span, mm_host_access(permissions), MM_REPLACE, &source, 0);
+        host_memory_close(handle);
+        if (mapped && !(error = mm_record_map_object(memory, base, span, permissions, object, 0))) return 0;
+        kernel_objects_unlisted(memory, object); // a hold no region names goes
+        if (mapped) return error;
+        // A host that maps no private view of a host handle (or not this one): the copy as before,
+        // into memory as the caller made it, which a failed map may have taken.
+        if ((error = space->host->map(space, base, span, mm_host_access(permissions), MM_REPLACE, NULL, 0)))
+            return error;
+    }
+    copy_segments(guest_memory_data(memory, base), file, plan, low);
+    return 0;
+}
