@@ -2,6 +2,7 @@
 #include "decode.h"
 #include "insn_policy.h"
 
+#include <cpuid.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -306,6 +307,22 @@ static int emit_store_guest_ret(X86Emit *e, uint64_t ret_rip, int32_t disp) {
     return 1;
 }
 
+X86TableHash x86_table_hash = X86_TABLE_HASH_SWAP;
+
+// The instruction translated code runs (emit_table_probe), as it is: called only where the host
+// has it (x86_64_table_hash_select), whatever the compiler was told to target.
+uint32_t x86_64_table_crc32c(uint32_t low) {
+    uint32_t crc = X86_TABLE_CRC32C_SEED;
+    __asm__("crc32l %1, %0" : "+r"(crc) : "rm"(low));
+    return crc;
+}
+
+void x86_64_table_hash_select(int allow_crc32c) {
+    unsigned eax, ebx, ecx = 0, edx;
+    int crc32c = allow_crc32c && __get_cpuid(1, &eax, &ebx, &ecx, &edx) && (ecx & bit_SSE4_2);
+    x86_table_hash = crc32c ? X86_TABLE_HASH_CRC32C : X86_TABLE_HASH_SWAP;
+}
+
 // An indirect branch whose lookup missed (emit_indirect_jump) goes on in the dispatcher, with its
 // entry contract: rdx = state, scratch0/1 = guest rax/rdx, the guest's RSP, rax = the target.
 static void emit_lookup_miss(X86Emit *e) {
@@ -341,8 +358,36 @@ static void emit_lookup_miss(X86Emit *e) {
 // cell's cache line between their CPUs every time (refactor/perf-jsc.md); the table, which only
 // the engine writes, finds those targets without a store.
 //
-// Layout: the miss is last (a `jmp rel32` away; it goes on to the dispatcher anyway), and filling
-// the cell falls through to the code both hits share, so that every `jrcxz` stays in reach.
+// The table has X86_TABLE_WAYS entries for each index (shadow_abi.h), which the lookup probes in
+// turn; it reads them only (the engine fills them, engine/shadow/x86_64.c, publish_table_slot).
+//
+// Layout: the cell's probe, the ways', filling the cell and the code both hits share follow one
+// another, so that a hit in either takes no jump but its `jrcxz`; the miss is last, a `jmp rel32`
+// away (it goes on to the dispatcher anyway). The cell's `jrcxz` reaches over both ways and the
+// filling, 121 bytes; the counting build counts on a way of its own.
+// Way `way` of the table's entry for the target in rax: rdx = the header it leads to, rcx = 0 when
+// its key is the target's.
+static size_t emit_table_probe(X86Emit *e, unsigned way) {
+    emit_rip_mem(e, 0x8bu, 2, e->table_slot);          // rdx = table
+    if (x86_table_hash == X86_TABLE_HASH_CRC32C) {
+        eb(e, 0xb9u); eu32(e, X86_TABLE_CRC32C_SEED);  // mov ecx, seed
+        eb(e, 0xf2u); eb(e, 0x0fu); eb(e, 0x38u); eb(e, 0xf1u); eb(e, 0xc8u); // crc32 ecx, eax
+    } else {
+        eb(e, 0x89u); eb(e, 0xc1u);                    // mov ecx, eax
+        eb(e, 0x0fu); eb(e, 0xc9u);                    // bswap ecx
+        eb(e, 0x0fu); eb(e, 0xb7u); eb(e, 0xc9u);      // movzx ecx, cx
+        eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x01u);      // lea ecx, [rcx + rax]
+    }
+    eb(e, 0x0fu); eb(e, 0xb7u); eb(e, 0xc9u);          // movzx ecx, cx: x86_table_index
+    _Static_assert(X86_TABLE_WAYS == 2, "an index's ways are 16 bytes");
+    eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x09u);          // lea ecx, [rcx + rcx]
+    eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x4cu); eb(e, 0xcau); eb(e, (uint8_t)(X86_TABLE_ENTRIES + 8 * way)); // mov rcx, [rdx + rcx * 8 + 16 + 8 * way]
+    eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x14u); eb(e, 0x0au); // lea rdx, [rdx + rcx]: its header
+    eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x0au);          // mov rcx, [rdx]: its key
+    eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x01u); // lea rcx, [rcx + rax]
+    return emit_jrcxz(e);
+}
+
 static void emit_indirect_jump(X86Emit *e, int rcx_staged, X86SiteKind kind) {
     _Static_assert(X86_TABLE_EMPTY_KEY > 0 && X86_TABLE_EMPTY_KEY <= 128, "the key's negation is a disp8");
     if (e->cell_count == X86_MAX_BLOCK_CELLS) {
@@ -357,35 +402,30 @@ static void emit_indirect_jump(X86Emit *e, int rcx_staged, X86SiteKind kind) {
     eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x01u); // lea rcx, [rcx + rax]: 0 on a match
     size_t cell_hit = emit_jrcxz(e);
 
-    emit_rip_mem(e, 0x8bu, 2, e->table_slot);          // rdx = table
-    eb(e, 0x89u); eb(e, 0xc1u);                        // mov ecx, eax
-    eb(e, 0x0fu); eb(e, 0xc9u);                        // bswap ecx
-    eb(e, 0x0fu); eb(e, 0xb7u); eb(e, 0xc9u);          // movzx ecx, cx
-    eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x01u);          // lea ecx, [rcx + rax]
-    eb(e, 0x0fu); eb(e, 0xb7u); eb(e, 0xc9u);          // movzx ecx, cx: x86_table_index
-    eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x4cu); eb(e, 0xcau); eb(e, X86_TABLE_ENTRIES); // mov rcx, [rdx + rcx * 8 + 16]: the entry
-    eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x14u); eb(e, 0x0au); // lea rdx, [rdx + rcx]: its header
-    eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x0au);          // mov rcx, [rdx]: its key
-    eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x01u); // lea rcx, [rcx + rax]
-    size_t table_hit = emit_jrcxz(e);
+    // The counting build counts a cell's hit on a way of its own, out of the way of the probes.
+    size_t cell_counted = 0;
+    if (X86_SHADOW_COUNTERS) {
+        eb(e, 0xebu);
+        size_t probes = e->len;
+        eb(e, 0);
+        patch_rel8(e, cell_hit);
+        emit_count(e, kind, X86_FOUND_CELL);
+        eb(e, 0xe9u);
+        cell_counted = e->len;
+        eu32(e, 0);
+        patch_rel8(e, probes);
+    }
+
+    size_t way_hit[X86_TABLE_WAYS];
+    for (unsigned way = 0; way < X86_TABLE_WAYS; ++way) way_hit[way] = emit_table_probe(e, way);
     eb(e, 0xe9u);                                      // jmp miss
     size_t miss_jump = e->len;
     eu32(e, 0);
 
-    // The counting build's cell hit, counted on its own, then on to the hit.
-    size_t cell_counted = 0;
-    if (X86_SHADOW_COUNTERS) {
-        patch_rel8(e, cell_hit);
-        emit_count(e, kind, X86_FOUND_CELL);
-        eb(e, 0xebu);
-        cell_counted = e->len;
-        eb(e, 0);
-    }
-
     // Table hit, rax and rcx free: the cell takes the block while one thread runs, or when it
     // holds none (the key of its header is empty; both are in the cache, the cell's lookup read
-    // them).
-    patch_rel8(e, table_hit);
+    // them). One 8-byte store, so other threads see the old header or the new one.
+    for (unsigned way = 0; way < X86_TABLE_WAYS; ++way) patch_rel8(e, way_hit[way]);
     emit_count(e, kind, X86_FOUND_TABLE);
     emit_rip_mem(e, 0x8bu, 1, e->shared_cells_slot);  // rcx = 0 while one thread runs
     size_t alone = emit_jrcxz(e);
@@ -396,7 +436,6 @@ static void emit_indirect_jump(X86Emit *e, int rcx_staged, X86SiteKind kind) {
     eb(e, 0xebu);                                      // jmp hit, the cell kept
     size_t kept = e->len;
     eb(e, 0);
-    // One 8-byte store, so other threads see the old header or the new one.
     patch_rel8(e, alone);
     patch_rel8(e, empty);
     emit_rip_mem(e, 0x89u, 2, cell);
@@ -404,7 +443,12 @@ static void emit_indirect_jump(X86Emit *e, int rcx_staged, X86SiteKind kind) {
     // Hit: rdx = the block's header. Restore the guest's rax, rcx and rdx and RSP, and jump to the
     // entry through the target's slot.
     patch_rel8(e, kept);
-    patch_rel8(e, X86_SHADOW_COUNTERS ? cell_counted : cell_hit);
+    if (X86_SHADOW_COUNTERS) {
+        int32_t rel = (int32_t)(e->len - (cell_counted + 4));
+        if (!e->overflow) memcpy(e->buf + cell_counted, &rel, 4);
+    } else {
+        patch_rel8(e, cell_hit);
+    }
     eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x52u); eb(e, X86_BLOCK_HEADER_BYTES); // lea rdx, [rdx + 16]
     emit_store_rsp(e, 2, stage_slot(e, STAGE_TARGET));
     emit_load_rsp(e, 0, stage_slot(e, STAGE_RAX));

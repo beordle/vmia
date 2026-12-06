@@ -16,7 +16,7 @@ static _Alignas(4096) unsigned char guest[4096];
 // the cells, which point to the table's empty header.
 static struct {
     uint64_t empty[2];
-    uintptr_t entries[X86_TABLE_SIZE];
+    uintptr_t entries[X86_TABLE_SIZE * X86_TABLE_WAYS];
 } table = {.empty = {X86_TABLE_EMPTY_KEY, 0}};
 enum { TABLE_SLOT = CODE_BYTES - 64, SHARED_CELLS = CODE_BYTES - 56, CELLS = CODE_BYTES - 48 };
 
