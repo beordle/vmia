@@ -59,6 +59,8 @@ sh "$runtime/tools/build_linux.sh" "$out"
 # 32-bit code in a 64-bit process (arch/x86_64/compat.h): fixed-address, below 4 GiB.
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/compat.c" -o "$out/compat"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/compat_fuzz.c" -o "$out/compat_fuzz"
+# Single steps with the guest's TF, in 64-bit and in 32-bit code: fixed-address, below 4 GiB.
+"$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/step.c" -o "$out/step"
 # Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
 # Process creation under load: fork, exec, vfork and posix_spawn, many times over.
@@ -392,14 +394,14 @@ for cpu in '' x86-64-v2; do
 done
 # Random 32-bit code (tests/linux/compat_fuzz.c): registers, flags, x87 and vector state, memory and
 # the signals it raises, against the host kernel's, case by case, with the vector instructions the
-# host's CPU has. Not yet: TF (tf), INT 0x80 system calls other than set_thread_area (int80); and
-# code that writes the rest of its own block once its page is checked (smc; engine/shadow/watch.h).
+# host's CPU has. Not yet: INT 0x80 system calls other than set_thread_area (int80); and code that
+# writes the rest of its own block once its page is checked (smc; engine/shadow/watch.h).
 fuzz_isa=sse
 grep -qw avx2 /proc/cpuinfo && fuzz_isa=avx2
 grep -qw avx512f /proc/cpuinfo && fuzz_isa=avx512
 # XSAVE's family apart, with the 64-bit code's xmm8-15 zero: where an XRSTOR leaves SSE or AVX
 # state initial, the worker keeps it in use for the 64-bit code's registers that are not zero.
-for fuzz in "shadow-compat-fuzz seed=1 count=400 isa=$fuzz_isa skip=tf,int80,smc,xsave" \
+for fuzz in "shadow-compat-fuzz seed=1 count=400 isa=$fuzz_isa skip=int80,smc,xsave" \
     "shadow-compat-fuzz-xsave seed=2 count=300 isa=$fuzz_isa only=fpenv,xsave xhigh=zero"; do
     # shellcheck disable=SC2086
     set -- $fuzz
@@ -413,6 +415,16 @@ for fuzz in "shadow-compat-fuzz seed=1 count=400 isa=$fuzz_isa skip=tf,int80,smc
         failed="$failed $test_name-output"
     fi
 done
+
+# The guest's TF (tests/linux/step.c): a SIGTRAP after each instruction, in 64-bit and 32-bit code,
+# as the host kernel sends them.
+expect shadow-step-native 0 "$out/step"
+expect shadow-step 0 "$worker" "$out/step"
+if selected shadow-step && ! cmp -s "$out/shadow-step-native.out" "$out/shadow-step.out"; then
+    printf 'shadow-step: FAILED (output differs from the host kernel'"'"'s)\n'
+    diff "$out/shadow-step-native.out" "$out/shadow-step.out" | head -n 10 | sed 's/^/    /'
+    failed="$failed shadow-step-output"
+fi
 
 # A root file system of the guest's own, which its paths, ".." and symbolic links cannot leave.
 root=$out/root
