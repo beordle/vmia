@@ -386,6 +386,8 @@ KernelFutexWords *kernel_futex_words(const KernelProcess *process) {
 
 int64_t kernel_futex_pi_call(KernelTask *task, const uint64_t args[6]) {
     KernelProcess *process = task->process;
+    // core/ reads and writes the word itself: futex's class takes no lock (core/syscall_table.c).
+    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
     return kernel_futex_pi(kernel_futex_words(process), task, process->memory, args, (uint32_t)task->tid,
                            kernel_process_table(process));
 }

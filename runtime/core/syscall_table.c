@@ -12,6 +12,12 @@
 // replaces the process. BLOCK marks the calls that may sleep, VFORK the ones that may end a
 // vfork child (KSYS_ENDS_VFORK). Two names for one number make the build fail (an initializer
 // overrides another).
+// futex is NONE: what reads its word takes what that needs. core/event/futex.c's table and the PI
+// commands core/ keeps take the address space for reading (kernel_futex_op_tid,
+// kernel_futex_pi_call); where the host's kernel keeps the futexes (the Linux worker), that kernel
+// reads the word and faults safely, and the call holds no lock of the process, as a futex on Linux
+// takes no mmap_lock. Otherwise every waker and waiter of the process would wait behind a call
+// that changes the address space, and take the lock again after its sleep only to let go of it.
 #define SYSCALLS(BOTH, X86, A64)                                                   \
     /* Files and descriptors */                                                    \
     BOTH(read, 0, 63, FD, BLOCK)                                                   \
@@ -244,7 +250,7 @@
     BOTH(clock_gettime, 228, 113, MMR, 0)                                          \
     BOTH(clock_getres, 229, 114, MMR, 0)                                           \
     BOTH(clock_nanosleep, 230, 115, MMR, BLOCK)                                    \
-    BOTH(futex, 202, 98, MMR, BLOCK)                                               \
+    BOTH(futex, 202, 98, NONE, BLOCK) /* see above */                              \
     /* Signals */                                                                  \
     BOTH(rt_sigaction, 13, 134, SIGNAL, 0)                                         \
     BOTH(rt_sigprocmask, 14, 135, MMR, 0)                                          \

@@ -26,7 +26,8 @@ struct KernelProcess;
 // What a system call needs to hold while it runs. The class says what the call touches, not
 // which lock covers it: KernelLocks.mode turns a class into locks.
 typedef enum {
-    KSYS_LOCK_NONE,     // nothing shared: ids, constants, sched_yield, exit
+    KSYS_LOCK_NONE,     // nothing shared: ids, constants, sched_yield, exit; futex, whose word what
+                        // reads it takes a lock for (core/syscall_table.c)
     KSYS_LOCK_MM_READ,  // reads or writes guest memory; the address space must not change
     KSYS_LOCK_MM_WRITE, // changes the address space (mprotect, munmap, brk, mremap, madvise)
     KSYS_LOCK_FD,       // guest memory, and the descriptor table, mount table, cwd or umask

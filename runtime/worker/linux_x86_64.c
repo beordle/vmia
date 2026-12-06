@@ -376,6 +376,9 @@ static int64_t blocking_until(KernelTask *task, long number, const uint64_t args
     struct timespec at;
     if (!args[slot] || !kernel_clock_is_monotonic(clock) || !kernel_clock_offset_ns())
         return blocking_syscall(task, number, args);
+    // The time is read from guest memory here, which a futex's class does not hold
+    // (core/syscall_table.c).
+    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
     if (guest_copy_in(memory(), args[slot], &at, sizeof(at))) return -LINUX_EFAULT;
     if (at.tv_nsec < 0 || at.tv_nsec >= 1000000000) return -LINUX_EINVAL;
     int64_t host = kernel_clock_to_host(clock, (int64_t)at.tv_sec * 1000000000 + at.tv_nsec);
@@ -387,7 +390,8 @@ static int64_t blocking_until(KernelTask *task, long number, const uint64_t args
     return blocking_syscall(task, number, host_args);
 }
 
-// futex: the waits whose timeout is an absolute time of CLOCK_MONOTONIC.
+// futex: the host's own, under no lock of the process (core/syscall_table.c); the waits whose
+// timeout is an absolute time of CLOCK_MONOTONIC as blocking_until says.
 static int64_t futex(KernelTask *task, const uint64_t args[6]) {
     enum { WAIT_BITSET = 9, WAIT_REQUEUE_PI = 11, LOCK_PI2 = 13, COMMAND = 127, CLOCK_REALTIME_FLAG = 256 };
     unsigned command = (unsigned)args[1] & COMMAND;
