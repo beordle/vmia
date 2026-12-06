@@ -915,3 +915,7 @@ x86 专有的只有块记录、单元格与查找表的格式和发射器。
 - 构建通过；check X 通过；check L 只剩容器环境导致的已知失败（mqueue、sysv、pidfd、inotify-other-process 等；`signal-sigchld` 已由 main 上的修复解决）；Go 两项通过；`mt.*` 3/3 通过；`Mt.java` 0/20 失败；Windows x64、ARM64 都能链接（check C、D）；`tests/arch/run.sh aarch64` 24 项全部通过。
 - `jsc_mt.js` 冒烟：预热 229 ms、稳态 116 ms，`blocks` 90368，`lookups` 99151，`translation_waits` 7184，`translation_retries` 14，回收 0。这些计数与切换前处于同一范围。
 
+
+## JavaScriptCore
+
+jsc 在多线程下的开销拆解和随后的修复（多线程时只填空单元格、2 GiB 以上代码的内联比较、按页作废、8 字节校验、重放先丢后写）另见 `perf-jsc.md`。
