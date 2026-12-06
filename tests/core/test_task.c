@@ -2,6 +2,7 @@
 
 #include "check.h"
 #include "errno_map.h"
+#include "core/instance/instance.h"
 #include "core/task/sys_exec.h"
 #include "core/task/sys_task.h"
 
@@ -50,13 +51,32 @@ static void check_clone(void) {
     CHECK_EQ(decode(GUEST_X86_64, PTHREAD & ~(uint64_t)KERNEL_CLONE_SIGHAND, &args), -LINUX_EINVAL);
     CHECK_EQ(decode(GUEST_X86_64, KERNEL_CLONE_SIGHAND, &args), -LINUX_EINVAL);
     // What this kernel does not do (a thread with its own files, memory shared without vfork, a
-    // namespace) is EINVAL, as from a Linux kernel built without it; never ENOSYS (LTP clone02).
+    // namespace) is EINVAL after any applicable capability check.
     CHECK_EQ(decode(GUEST_X86_64, PTHREAD & ~(uint64_t)KERNEL_CLONE_FILES, &args), -LINUX_EINVAL);
     CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_VM, &args), -LINUX_EINVAL);
     CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_VM | KERNEL_CLONE_FS | KERNEL_CLONE_FILES |
                                       KERNEL_CLONE_SIGHAND, &args), -LINUX_EINVAL);
     CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_NEWPID, &args), KERNEL_TASK_PROCESS);
-    CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | 0x04000000 /* CLONE_NEWUTS */, &args), -LINUX_EINVAL);
+    CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_NEWUTS, &args), KERNEL_TASK_PROCESS);
+    CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_VM | KERNEL_CLONE_VFORK |
+                                      KERNEL_CLONE_NEWNS | KERNEL_CLONE_FS, &args), -LINUX_EINVAL);
+    KernelProcess process = {0};
+    KernelTask task = {.process = &process, .has_cred = 1};
+    CHECK_EQ(kernel_clone_check_namespaces(&task, KERNEL_CLONE_NEWUTS), -LINUX_EPERM);
+    CHECK_EQ(kernel_clone_check_namespaces(&task, KERNEL_CLONE_NEWPID), -LINUX_EPERM);
+    CHECK_EQ(kernel_clone_check_namespaces(&task, KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWUTS), -LINUX_EINVAL);
+    task.cred.user_namespace = 1;
+    task.cred.cap_effective = KERNEL_CAP_BIT(KERNEL_CAP_SYS_ADMIN);
+    CHECK_EQ(kernel_clone_check_namespaces(&task, KERNEL_CLONE_NEWUTS), -LINUX_EINVAL);
+    CHECK_EQ(kernel_clone_check_namespaces(&task, KERNEL_CLONE_NEWPID), -LINUX_EINVAL); // No process table.
+    KernelProcessTable table = {0};
+    Instance instance = {.processes = &table};
+    process.instance = &instance;
+    process.host_user_namespaces = 1;
+    CHECK_EQ(kernel_clone_check_namespaces(&task, KERNEL_CLONE_NEWPID), 0);
+    task.cred.cap_effective = 0;
+    CHECK_EQ(kernel_clone_check_namespaces(&task, KERNEL_CLONE_NEWPID), -LINUX_EPERM);
+    CHECK_EQ(kernel_clone_check_namespaces(&task, KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWPID), 0);
 }
 
 static void check_clone3(void) {
@@ -81,6 +101,12 @@ static void check_clone3(void) {
     CHECK_EQ(args.tls, 0x6000);
     wire[4] = SIGCHLD_;
     CHECK_EQ(kernel_clone3_decode(&memory, base, 88, &args), -LINUX_EINVAL);
+    wire[0] = KERNEL_CLONE_PARENT;
+    CHECK_EQ(kernel_clone3_decode(&memory, base, 88, &args), -LINUX_EINVAL);
+    wire[4] = 0;
+    CHECK_EQ(kernel_clone3_decode(&memory, base, 88, &args), KERNEL_TASK_PROCESS);
+    CHECK_EQ(args.flags, KERNEL_CLONE_PARENT);
+    wire[4] = SIGCHLD_;
     wire[0] = KERNEL_CLONE_VM | KERNEL_CLONE_VFORK;
     CHECK_EQ(kernel_clone3_decode(&memory, base, sizeof(wire), &args), KERNEL_TASK_PROCESS);
     CHECK_EQ(args.flags, KERNEL_CLONE_VM | KERNEL_CLONE_VFORK | SIGCHLD_);

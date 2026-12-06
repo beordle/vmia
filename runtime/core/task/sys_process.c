@@ -57,8 +57,11 @@ int64_t kernel_clone_task(KernelTask *task, const KernelCloneArgs *request, int 
     const GuestMemory *memory = process->memory;
     uint64_t flags = request->flags;
     int thread = kind == KERNEL_TASK_THREAD;
+    unsigned child_options = 0;
+    if (flags & KERNEL_CLONE_CLEAR_SIGHAND) child_options |= KERNEL_CHILD_CLEAR_SIGHAND;
+    if (flags & KERNEL_CLONE_PARENT) child_options |= KERNEL_CHILD_INHERIT_PARENT;
     int32_t id = thread ? kernel_ptable_add_thread(table, process->pid, 0)
-                        : kernel_ptable_add_process(table, 0, task->tid, (int)(flags & KERNEL_CSIGNAL), 0, 0, NULL);
+                        : kernel_ptable_add_child(table, 0, task->tid, (int)(flags & KERNEL_CSIGNAL), 0, child_options);
     if (id < 0) return id;
     // The child's credentials are the calling thread's, which may differ from its process's.
     int error = kernel_ptable_set_cred(table, id, kernel_task_cred(task));
@@ -66,7 +69,7 @@ int64_t kernel_clone_task(KernelTask *task, const KernelCloneArgs *request, int 
         KernelCredentials child;
         error = kernel_ptable_new_user_namespace(table, id, &child);
     }
-    if (!error && (flags & KERNEL_CLONE_NEWPID)) error = kernel_ptable_new_pid_namespace(table, id);
+    if (!error && (flags & KERNEL_CLONE_NEWPID)) error = kernel_ptable_new_pid_namespace(table, id, process->pid);
     const uint64_t args[6] = {flags, request->stack, request->parent_tid, request->child_tid, request->tls,
                               (uint64_t)id};
     int64_t made = error ? error : create(task, kind, args, context);
