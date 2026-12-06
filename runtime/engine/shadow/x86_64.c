@@ -111,7 +111,8 @@ static struct {
     size_t bank_limit;
     size_t bank_code_limit;
     // The bank the engine is emptying for reuse (recycle_locked), which takes no code meanwhile,
-    // and the last epoch whose code of each bank was retired (code_alive), 0 for none.
+    // and the last epoch in which a thread may have run code of each bank since retired
+    // (code_alive), 0 for none.
     unsigned char bank_retired[X86_MAX_BANKS];
     uint64_t bank_retired_epoch[X86_MAX_BANKS];
 
@@ -1173,7 +1174,8 @@ static long bank_of(uintptr_t address) {
 }
 
 // Whether code at `address` that a thread ran in `epoch` is still there: its bank was neither
-// released (reset_all_locked) nor retired since.
+// released (reset_all_locked) nor retired since (bank_retired_epoch: the last epoch whose threads
+// may have run the bank's code before it was retired).
 static int code_alive(uint64_t epoch, uintptr_t address) {
     long bank = bank_of(address);
     return epoch > engine.reset_epoch && bank >= 0 && epoch > engine.bank_retired_epoch[bank];
@@ -1315,7 +1317,9 @@ static int recycle_locked(void) {
     __atomic_store_n(&engine.recycling, 1, __ATOMIC_RELAXED);
     uint64_t epoch = engine.epoch;
     __atomic_store_n(&engine.epoch, epoch + 1, __ATOMIC_RELEASE);
-    engine.bank_retired_epoch[oldest] = epoch;
+    // Threads that enter translated code in epoch + 1 may still reach the bank's blocks (a stale
+    // table entry or cell, below): code run in either epoch may be the bank's old code.
+    engine.bank_retired_epoch[oldest] = epoch + 1;
     drop_retired_locked();
     wait_for_threads_locked(epoch);
     // A thread that found a retired block in its bucket before it was forgotten may have put it
@@ -1589,8 +1593,10 @@ static int on_compat_cpu(const X86ThreadState *state) {
 
 static uintptr_t continue_learning(X86ThreadState *state, uintptr_t patch_site, uintptr_t learn_jump,
                                    uintptr_t link_jump) {
+    // The epoch of the code the branch is in, which the thread ran since it last left the engine:
+    // continue_unlocked, and leave_locked, give the thread the current one.
+    uint64_t ran = state->epoch;
     if (!on_compat_cpu(state)) {
-        uint64_t ran = state->epoch; // of the code the branch is in
         uintptr_t pc = continue_unlocked(state);
         if (pc && (patch_site || learn_jump))
             link_if_free(ran, thread_block_id(state), pc, patch_site, learn_jump, link_jump);
@@ -1623,11 +1629,11 @@ static uintptr_t continue_learning(X86ThreadState *state, uintptr_t patch_site, 
         }
         X86Block *b = find_or_translate_locked(state, rip, patch_site ? "direct branch" : "jump");
         if (!b) continue; // look again
-        // The branch is in code the thread ran since it last left the engine, which may have been
-        // emptied for reuse since (recycle_locked).
+        // The branch is in code the thread ran in epoch `ran`, which may have been emptied for
+        // reuse since (recycle_locked).
         if (!b->transient) publish_table_slot(rip, b->shadow_pc);
-        if (patch_site && code_alive(state->epoch, patch_site) && !b->transient) link_block(patch_site, b);
-        if (learn_jump && code_alive(state->epoch, learn_jump)) learn_site(learn_jump, link_jump, b);
+        if (patch_site && code_alive(ran, patch_site) && !b->transient) link_block(patch_site, b);
+        if (learn_jump && code_alive(ran, learn_jump)) learn_site(learn_jump, link_jump, b);
         uintptr_t pc = b->shadow_pc;
         leave_locked(state);
         x86_shadow_unlock();
