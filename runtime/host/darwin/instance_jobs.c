@@ -27,6 +27,12 @@ struct InstancePty {
     char path[PATH_MAX];
 };
 
+struct InstanceGuardedHold {
+    InstanceGuardedHold *next;
+    int64_t id;
+    int watch;
+};
+
 enum { LINUX_SIGCHLD = 17 };
 
 // The table's errors are Linux's; the reply carries Darwin's, which are the same numbers for all
@@ -136,8 +142,18 @@ static void close_pty(InstanceJobs *instance, InstancePty **entry) {
     free(terminal);
 }
 
+static int64_t remove_guarded_hold(InstanceGuardedHold **entry) {
+    InstanceGuardedHold *hold = *entry;
+    int64_t id = hold->id;
+    *entry = hold->next;
+    close(hold->watch);
+    free(hold);
+    return id;
+}
+
 void instance_jobs_destroy(InstanceJobs *instance) {
     while (instance->terminals) close_pty(instance, &instance->terminals);
+    while (instance->guarded_holds) remove_guarded_hold(&instance->guarded_holds);
     free(instance->records);
     instance->records = NULL;
     if (instance->holds) {
@@ -174,22 +190,79 @@ static void broker_drop(void *context, int64_t own) {
     close((int)own);
 }
 
+static const KernelBrokerHost broker_host = {
+    .member = broker_member, .take = broker_take, .give = broker_give, .drop = broker_drop,
+};
+
+static InstanceGuardedHold **guarded_hold(InstanceJobs *jobs, int64_t id) {
+    InstanceGuardedHold **entry = &jobs->guarded_holds;
+    while (*entry && (*entry)->id != id) entry = &(*entry)->next;
+    return entry;
+}
+
+static int guard_hold(InstanceJobs *jobs, int64_t id, int64_t *lifetime) {
+    InstanceGuardedHold *hold = malloc(sizeof(*hold));
+    if (!hold) return -LINUX_ENOMEM;
+    int pipe_fds[2] = {-1, -1};
+    struct kevent change;
+    int error = 0;
+    if (pipe(pipe_fds) || fcntl(pipe_fds[0], F_SETFD, FD_CLOEXEC) ||
+        fcntl(pipe_fds[1], F_SETFD, FD_CLOEXEC)) error = errno;
+    if (!error) {
+        EV_SET(&change, (uintptr_t)pipe_fds[0], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
+        if (kevent(jobs->events, &change, 1, NULL, 0, NULL)) error = errno;
+    }
+    if (error) {
+        if (pipe_fds[0] >= 0) close(pipe_fds[0]);
+        if (pipe_fds[1] >= 0) close(pipe_fds[1]);
+        free(hold);
+        return -linux_errno_from_posix(error);
+    }
+    *hold = (InstanceGuardedHold){.next = jobs->guarded_holds, .id = id, .watch = pipe_fds[0]};
+    jobs->guarded_holds = hold;
+    *lifetime = pipe_fds[1];
+    return 0;
+}
+
+static int replace_guarded_hold(InstanceJobs *jobs, const KernelBrokerRequest *request, pid_t sender, int argument) {
+    if (request->version != KERNEL_BROKER_VERSION || request->reserved) return -LINUX_EINVAL;
+    if (request->process != sender || broker_member(jobs, sender)) return -LINUX_EPERM;
+    if (!*guarded_hold(jobs, request->handle)) return -LINUX_EBADF;
+    int64_t replacement;
+    int error = broker_take(jobs, sender, -1, argument, &replacement);
+    if (error) return error;
+    error = kernel_broker_hold_replace(jobs->holds, &broker_host, jobs, request->handle, replacement);
+    if (error) broker_drop(jobs, replacement);
+    return error;
+}
+
 void instance_jobs_broker(InstanceJobs *jobs, const KernelBrokerRequest *request, int reply, int argument) {
-    static const KernelBrokerHost host = {
-        .member = broker_member, .take = broker_take, .give = broker_give, .drop = broker_drop,
-    };
     KernelBrokerReply response = {.error = -LINUX_ENOSYS, .handle = -1};
     int64_t handle = -1;
     pid_t sender;
     socklen_t size = sizeof(sender);
     if (getsockopt(reply, SOL_LOCAL, LOCAL_PEERPID, &sender, &size)) response.error = -LINUX_EPERM;
-    else if (request->operation != KERNEL_BROKER_IMPORT)
-        kernel_broker_serve(&host, jobs, jobs->holds, sender, request, sizeof(*request), argument, &response, &handle);
+    else if (request->operation == KERNEL_BROKER_REPLACE_GUARDED)
+        response.error = replace_guarded_hold(jobs, request, sender, argument);
+    else if (request->operation != KERNEL_BROKER_IMPORT) {
+        KernelBrokerRequest shared = *request;
+        if (shared.operation == KERNEL_BROKER_HOLD_GUARDED) shared.operation = KERNEL_BROKER_HOLD;
+        kernel_broker_serve(&broker_host, jobs, jobs->holds, sender, &shared, sizeof(shared), argument, &response, &handle);
+        if (!response.error && request->operation == KERNEL_BROKER_HOLD_GUARDED) {
+            response.error = guard_hold(jobs, response.handle, &handle);
+            if (response.error) kernel_broker_hold_release(jobs->holds, &broker_host, jobs, response.handle);
+        }
+        if (!response.error && (shared.operation == KERNEL_BROKER_RELEASE ||
+            (shared.operation == KERNEL_BROKER_FETCH && shared.reserved == KERNEL_BROKER_FETCH_RELEASE))) {
+            InstanceGuardedHold **entry = guarded_hold(jobs, shared.handle);
+            if (*entry) remove_guarded_hold(entry);
+        }
+    }
     int fd = (int)handle;
     int sent = ipc_send(reply, &response, sizeof(response), &fd, fd >= 0 ? 1 : 0, MSG_DONTWAIT);
     if (fd >= 0) close(fd);
     if (sent && !response.error && request->operation == KERNEL_BROKER_HOLD)
-        kernel_broker_hold_release(jobs->holds, &host, jobs, response.handle);
+        kernel_broker_hold_release(jobs->holds, &broker_host, jobs, response.handle);
 }
 
 void instance_jobs_reap(InstanceJobs *instance) {
@@ -204,7 +277,14 @@ void instance_jobs_reap(InstanceJobs *instance) {
             } else if (ready[i].flags & EV_EOF) {
                 InstancePty **entry = &instance->terminals;
                 while (*entry && (*entry)->lifetime != (int)ready[i].ident) entry = &(*entry)->next;
-                if (*entry) close_pty(instance, entry);
+                if (*entry) {
+                    close_pty(instance, entry);
+                } else {
+                    InstanceGuardedHold **hold = &instance->guarded_holds;
+                    while (*hold && (*hold)->watch != (int)ready[i].ident) hold = &(*hold)->next;
+                    if (*hold) kernel_broker_hold_release(instance->holds, &broker_host, instance,
+                                                         remove_guarded_hold(hold));
+                }
             }
         }
     }

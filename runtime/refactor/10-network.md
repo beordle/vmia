@@ -94,9 +94,15 @@ A private TCP bind takes a guest address lease owned by the open description. Co
 host socket when it starts listening or finds a listener for an outgoing connection. A refusal
 before that point releases the lease even when another process holds the description.
 `getsockname` can still report the old address. Published ports bind the host at `bind` time.
-Releasing an already attached native binding can require replacing the dormant host transport,
-which requires a single process holding that handle. File aliases and socket settings stay
-with the description.
+File aliases and socket settings stay with the description.
+
+For native loopback in a macOS instance, core moves a dormant TCP transport into a broker hold
+before native fork. Workers inherit the guard and borrow the transport for operations such as
+`bind`, `getsockname` and socket options. The broker can replace an exclusively retained
+transport after a synthetic refusal to release the real port. Connect, listen and native FD export
+make the transport available to each wrapper and to the readiness relay. The host broker drops the
+transport at last close, with the guard's EOF providing cleanup after worker exit. Established
+sockets and sockets using an egress handler keep their existing transport path.
 
 TCP `recvfrom` and `recvmsg` use the same stream receive loop for `MSG_TRUNC`. The receive
 counts bytes without copying payload into guest memory. `MSG_PEEK` preserves the queue, and
@@ -570,8 +576,9 @@ is gone.
   `MAP_SHARED | MAP_ANONYMOUS` mapping the first worker makes before the guest starts, which
   `fork` passes on.
 - **Windows x64 worker**: the shared state is the section a fork child inherits
-  (`windows/children.c`), so parent and child are one loopback network, as on Linux. A private
-  TCP lease can follow a socket through handoff before its native port is assigned.
+  (`windows/children.c`), so parent and child are one loopback network, as on Linux. A direct
+  TCP socket can be inherited before bind. A later private lease and listener are shared with
+  the other holders of that description.
 - **macOS** uses `KernelLocalInstance` with native loopback addresses and ports. Eligible
   intra-instance UDP datagrams use the shared receive queue.
 

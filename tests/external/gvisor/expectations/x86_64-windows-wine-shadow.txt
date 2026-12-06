@@ -2123,7 +2123,6 @@ fail  unlink_test:UnlinkTest.ParentDegradedPermissions  -- baseline 2026-12-04: 
 fail  unshare_test:*  -- baseline 2026-12-04: Value of: InForkedProcess([&] { do { do { if (!((syscall_ut()) == -N)) { ::test_logging_detail::CheckFailure("(syscall_ut()) == -N", sizeof("(syscall_ut()) == -N") - N, nullptr, N, (*__errno_location())); } } while (N); do { if (!((*__errno_location()) == (want_errno))) { ::test_logging_detail::Chec
 fail  vdso_test:VvarTest.WriteVvar  -- baseline 2026-12-04: it == maps.end()
 fail  wait_test:WaitTest.Wait4Rusage  -- baseline 2026-12-04: Expected: (RusageCpuTime(rusage)) >= (kSpin), actual: N vs 3s
-fail  wait_test:WaitTest.WaitidNoWEXITED  -- baseline 2026-12-04: timeout
 fail  wait_test:WaitTest.WaitidRusage  -- baseline 2026-12-04: Expected: (RusageCpuTime(rusage)) >= (kSpin), actual: N vs 3s
 fail  wait_test:Waiters/WaitAnyChildTest.CloneSIGCHLD/0  -- baseline 2026-12-04: Value of: child = CloneAndExit(N, stack, N) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=EINVAL N)
 fail  wait_test:Waiters/WaitAnyChildTest.CloneSIGCHLD/1  -- baseline 2026-12-04: Value of: child = CloneAndExit(N, stack, N) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=EINVAL N)
@@ -2141,7 +2140,5 @@ fail  wait_test:Waiters/WaitSpecificChildTest.CloneSIGCHLD/0  -- baseline 2026-1
 fail  wait_test:Waiters/WaitSpecificChildTest.CloneSIGCHLD/1  -- baseline 2026-12-04: Value of: child = CloneAndExit(N, stack, N) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=EINVAL N)
 fail  wait_test:Waiters/WaitSpecificChildTest.CloneWCLONE/0  -- baseline 2026-12-04: Value of: child = CloneAndExit(N, stack, N) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=EINVAL N)
 fail  wait_test:Waiters/WaitSpecificChildTest.CloneWCLONE/1  -- baseline 2026-12-04: Value of: child = CloneAndExit(N, stack, N) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=EINVAL N)
-fail  wait_test:Waiters/WaitSpecificChildTest.SiblingChildrenWNOTHREAD/0  -- baseline 2026-12-04: Value of: WaitForWithOptions(child, ADDR, N) Expected: has an errno value that is equal to N, and has an error message that is anything Actual: No Error (of type gvisor::testing::PosixError) wait.cc:N: Failure Value of: WaitForWithOptions(child, ADDR, N)
-fail  wait_test:Waiters/WaitSpecificChildTest.SiblingChildrenWNOTHREAD/1  -- baseline 2026-12-04: Value of: WaitForWithOptions(child, ADDR, N) Expected: has an errno value that is equal to N, and has an error message that is anything Actual: No Error (of type gvisor::testing::PosixError) wait.cc:N: Failure Value of: WaitForWithOptions(child, ADDR, N)
 fail  wait_test:Waiters/WaitSpecificChildTest.WALL/0  -- baseline 2026-12-04: Value of: child = CloneAndExit(N, stack, N) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=EINVAL N)
 fail  wait_test:Waiters/WaitSpecificChildTest.WALL/1  -- baseline 2026-12-04: Value of: child = CloneAndExit(N, stack, N) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=EINVAL N)

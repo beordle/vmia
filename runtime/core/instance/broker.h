@@ -50,6 +50,10 @@ enum {
     KERNEL_BROKER_AUDIO_ROUTE = 11,
     // Select an endpoint. The host transport carries its ID after the request.
     KERNEL_BROKER_AUDIO_SELECT = 12,
+    // HOLD with a second reply handle, whose last close also retires the hold.
+    KERNEL_BROKER_HOLD_GUARDED = 13,
+    // Replace the transport of a guarded hold. The new native handle travels with the request.
+    KERNEL_BROKER_REPLACE_GUARDED = 14,
 };
 
 enum { KERNEL_BROKER_FETCH_RELEASE = 1 };
@@ -138,6 +142,9 @@ void kernel_broker_socket_reap(KernelBrokerSockets *pins, struct KernelObjects *
 // RELEASE served in the broker's own process: what it lets go of when its copy of the instance's
 // state drops a message that carried a hold (a dead process's queue).
 int kernel_broker_hold_release(KernelBrokerHolds *holds, const KernelBrokerHost *host, void *context, int64_t id);
+// Takes ownership of replacement on success and closes the previous handle.
+int kernel_broker_hold_replace(KernelBrokerHolds *holds, const KernelBrokerHost *host, void *context,
+                               int64_t id, int64_t replacement);
 
 // A request as the requester sends it.
 KernelBrokerRequest kernel_broker_request(unsigned operation, int64_t process, int64_t handle);
