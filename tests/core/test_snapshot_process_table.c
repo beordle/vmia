@@ -63,6 +63,9 @@ static void check_version_1(void) {
     cred.ngroups = 2;
     cred.groups[0] = 10, cred.groups[1] = 20;
     CHECK_EQ(kernel_ptable_set_cred(&table, 3, &cred), 0);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 3, SIGCHLD_, 700, 701, "/bin/child"), 5);
+    CHECK_EQ(kernel_ptable_add_thread(&table, 2, 604), 6);
+    kernel_ptable_remove_thread(&table, 6);
     records->terminals[0] = (KernelPidTerminal){5, 1, 1, 0};
     records->records[0].flags |= KERNEL_PID_HOST_GONE;
 
@@ -111,6 +114,13 @@ static void check_version_1(void) {
         // The old host's: its identities, and whether its process is gone.
         CHECK(now.host == 0 && now.host_thread == 0 && !(now.flags & KERNEL_PID_HOST_GONE));
     }
+    KernelPidRecord child;
+    CHECK_EQ(kernel_ptable_get(&restored, 5, &child), 0);
+    CHECK_EQ(child.parent, 2);
+    KernelWaitResult pending;
+    CHECK_EQ(kernel_ptable_wait_once(&restored, 2, 5, KERNEL_WEXITED | KERNEL_WNOTHREAD, &pending, NULL),
+             -LINUX_ECHILD);
+    CHECK_EQ(kernel_ptable_wait_once(&restored, 3, 5, KERNEL_WEXITED | KERNEL_WNOTHREAD, &pending, NULL), 0);
     KernelPidView view;
     CHECK_EQ(kernel_ptable_view(&restored, 2, &view), 0);
     CHECK(!strcmp(view.program.exe, "/bin/sh"));

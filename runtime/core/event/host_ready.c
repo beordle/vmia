@@ -36,6 +36,24 @@ void kernel_host_ready_register(Instance *instance, KernelHostReadySource *sourc
     kernel_mutex_unlock(&local->lock);
 }
 
+void kernel_host_ready_set_prepare(KernelHostReadySource *source, KernelHostReadyPrepare prepare, void *context) {
+    KernelHostReadyLocal *local = source->local;
+    if (!local) return;
+    kernel_mutex_lock(&local->lock);
+    source->prepare = prepare;
+    source->prepare_context = context;
+    kernel_mutex_unlock(&local->lock);
+}
+
+int kernel_host_ready_prepare(KernelHostReadySource *source) {
+    KernelHostReadyLocal *local = source->local;
+    if (!local) return 0;
+    kernel_mutex_lock(&local->lock);
+    int result = source->prepare ? source->prepare(source->prepare_context) : 0;
+    kernel_mutex_unlock(&local->lock);
+    return result;
+}
+
 Instance *kernel_host_ready_unregister(KernelHostReadySource *source) {
     KernelHostReadyLocal *local = source->local;
     if (!local) return NULL;
@@ -69,6 +87,7 @@ static int sample_source(KernelHostReadyLocal *local, const KernelHostReadySourc
         sample = ++events->host_poll_epoch;
     kernel_ptable_unlock_word(&events->lock);
     if (!sample) return 0;
+    if (source->prepare && source->prepare(source->prepare_context)) return 1;
 
     uint32_t mask = local->poll(source->native, source->kind);
     if (source->filter) mask = source->filter(source->native, mask, source->context);

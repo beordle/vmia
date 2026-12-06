@@ -69,6 +69,41 @@ TCP `read` and `readv` enter the same receive loop through the open description'
 read operation. Core validates the address ranges of all imported iovecs, including empty
 entries. The stream loop checks writable mappings as it copies incoming bytes.
 
+The shared TCP description tracks whether `connect` has reported success to the guest.
+Poll can observe the transport's completion before the application checks `SO_ERROR` or
+retries `connect`. A successful retry reports completion once, even through an alias.
+A zero-length TCP receive checks data, EOF or an error with a non-consuming host probe.
+A zero-length file `read` or `readv` completes before entering the receive loop.
+
+When the instance loopback table has no matching TCP listener, core completes a nonblocking
+connection attempt with a refusal held in the open description. The first `connect` returns
+`EINPROGRESS`; poll and epoll report the completion. `SO_ERROR`, stream I/O, or a `connect`
+retry can consume `ECONNREFUSED` once. Reads see EOF after consumption until a `connect` retry
+acknowledges the failed attempt and returns `ECONNABORTED`. An acknowledged attempt leaves
+the description ready for a new connection. `connect(AF_UNSPEC)` can end the failed attempt
+explicitly. A refusal that has yet to be read remains available once, and subsequent reads on
+the disconnected socket report `ENOTCONN`. A new connection can begin immediately.
+An instance using host loopback also records its
+explicit, exclusive loopback binds until they start listening, initiate a host connection,
+enable address sharing, or lose the last reference. Core uses a live record to complete the
+same refusal for a bound port that has no listener. The host handles unmatched destinations
+and native data I/O. The reservation is keyed by the description generation, so another
+process in the instance can find it and a later listener can reuse the port.
+
+A private TCP bind takes a guest address lease owned by the open description. Core binds the
+host socket when it starts listening or finds a listener for an outgoing connection. A refusal
+before that point releases the lease even when another process holds the description.
+`getsockname` can still report the old address. Published ports bind the host at `bind` time.
+File aliases and socket settings stay with the description.
+
+For native loopback in a macOS instance, core moves a dormant TCP transport into a broker hold
+before native fork. Workers inherit the guard and borrow the transport for operations such as
+`bind`, `getsockname` and socket options. The broker can replace an exclusively retained
+transport after a synthetic refusal to release the real port. Connect, listen and native FD export
+make the transport available to each wrapper and to the readiness relay. The host broker drops the
+transport at last close, with the guard's EOF providing cleanup after worker exit. Established
+sockets and sockets using an egress handler keep their existing transport path.
+
 TCP `recvfrom` and `recvmsg` use the same stream receive loop for `MSG_TRUNC`. The receive
 counts bytes without copying payload into guest memory. `MSG_PEEK` preserves the queue, and
 `MSG_CTRUNC` on input does not affect payload copying. `recvmsg` can still return ancillary
@@ -499,12 +534,10 @@ instance has (Guest network identity). There is still no stack: the data path is
 
 ### Transport
 
-A guest TCP or UDP socket on one of these addresses is a host socket on the host's loopback
-(`127.0.0.1`, or `::1` for an IPv6 name the host can carry), bound to a port the host picks. The
-instance's table (`core/net/loopback.h`, `KernelLoopbackTable`) holds, for each such socket, its
-guest name (address and port, the protocol, `SO_REUSEADDR`, `SO_REUSEPORT`, `IPV6_V6ONLY`, whether
-it listens) and the host address that carries it. `core/net/socket.c` turns guest names into host
-addresses on the way in and back on the way out:
+The instance table (`core/net/loopback.h`, `KernelLoopbackTable`) records the guest name, protocol,
+binding options, whether it listens, and the host address once the transport has a port. The host
+carries private traffic over `127.0.0.1` or `::1`. `core/net/socket.c` translates the guest and host
+addresses at the socket interface.
 
 | Call | What the table does |
 | --- | --- |
@@ -517,16 +550,14 @@ addresses on the way in and back on the way out:
 | `getsockname`, `getpeername` | the guest names |
 | close | frees the name |
 
-Everything else is the host socket's own: `read`, `write`, `shutdown`, `SO_ERROR`, nonblocking
-`connect` with `EINPROGRESS`, and readiness in `poll`, `select` and `epoll`. `SO_REUSEADDR`,
-`SO_REUSEPORT` and `IPV6_V6ONLY` are kept as the guest's and not set on the host socket (an IPv6
-host socket stays dual-stack), since the table applies them. A host TCP listener does get
-`SO_REUSEADDR` on POSIX hosts, so connections it accepted, left in `TIME_WAIT`, do not hold its host
-port.
+The host carries socket data and reports transport events. Core also supplies readiness and
+`SO_ERROR` for refusals produced by the instance table. The table applies the guest's
+`SO_REUSEADDR`, `SO_REUSEPORT` and `IPV6_V6ONLY`. A TCP listener on a POSIX host enables host
+`SO_REUSEADDR` so connections it accepted can enter `TIME_WAIT` and the host port can be reused.
 
-A TCP socket bound to a guest address binds its host socket there and then, so `listen` and
-`connect` find it. If it then connects outside, it leaves the instance (`loopback_leave`): a new
-host socket takes its place (`dup2` on POSIX, a handle swap on Windows) and its name is freed.
+Private TCP binds attach a host address at `listen` or when `connect` finds a destination. A TCP
+socket that connects outside releases its guest name. If it already carries a host loopback
+address, `loopback_leave` replaces the transport (`dup2` on POSIX or a handle swap on Windows).
 A UDP socket bound to the wildcard or to eth0's address binds the host's wildcard address, so the
 same socket can also send outside; a datagram from outside then reaches it as from any host.
 
@@ -545,17 +576,15 @@ is gone.
   `MAP_SHARED | MAP_ANONYMOUS` mapping the first worker makes before the guest starts, which
   `fork` passes on.
 - **Windows x64 worker**: the shared state is the section a fork child inherits
-  (`windows/children.c`), so parent and child are one loopback network, as on Linux. The child's
-  sockets do not come with it (`90-known-defects.md`), but the names its parent's sockets hold stay
-  the parent's, and the child reaches the parent's listeners by them.
+  (`windows/children.c`), so parent and child are one loopback network, as on Linux. A direct
+  TCP socket can be inherited before bind. A later private lease and listener are shared with
+  the other holders of that description.
 - **macOS** uses `KernelLocalInstance` with native loopback addresses and ports. Eligible
   intra-instance UDP datagrams use the shared receive queue.
 
-A name lasts until its host socket is gone. A socket may be shared after `fork`, so close frees the
-name only when no host socket holds its host address any more (`host_name_free`, which binds the
-address to find out; a TCP client's name is freed at once, its host port being its own). A process
-that ends without closing leaves names whose host addresses are free: `bind` checks the name in its
-way before it gives `EADDRINUSE`, and a full table is swept.
+TCP names follow the description's lifetime across `fork`. Closing the last reference frees its
+lease. When a process exits, conflicting binds and table sweeps can remove entries whose
+description generation has retired. UDP cleanup can probe whether the host address is available.
 
 ### Published ports
 

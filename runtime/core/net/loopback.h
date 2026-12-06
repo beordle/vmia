@@ -45,7 +45,7 @@ typedef struct {
     uint8_t family;    // guest socket family, including v4-mapped addresses on AF_INET6
     KernelNetSockaddr guest; // the guest's name for it
     KernelNetSockaddr host;  // where the host socket is reached; port 0 until ATTACH
-    KernelObjectId description; // UDP queue owner, when backed by a shared description
+    KernelObjectId description; // lifetime of a guest binding, and the receive queue owner for UDP
 } KernelLoopbackName;
 
 typedef enum {

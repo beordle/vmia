@@ -156,6 +156,24 @@ COMMON = {
                                   stdout=b'TCP large reads preserve payload, scatter order, peek and a protected tail\n'),
     'net.tcp-read-large': Case(FIXTURES / 'tcp_receive.c', ('files',), network=True, freestanding=False,
                                stdout=b'TCP file reads preserve large transfers, vector order and shared nonblocking state\n'),
+    'net.tcp-connect-state': Case(FIXTURES / 'tcp_connect_state.c', network=True, freestanding=False,
+                                  stdout=b'TCP connect reports completion once and empty receives preserve readiness and data\n'),
+    'net.tcp-connect-refusal': Case(FIXTURES / 'tcp_connect_refusal.c', network=True, freestanding=False,
+                                    stdout=b'TCP refused connections publish readiness and report one shared error per attempt\n'),
+    'net.tcp-bind-lifecycle': Case(FIXTURES / 'tcp_connect_refusal.c', ('lifecycle',), network=True, freestanding=False,
+                                   stdout=b'TCP binding lifetime follows the open description across processes and releases the port for listen\n'),
+    'net.tcp-refused-bind-release': Case(FIXTURES / 'tcp_connect_refusal.c', ('release',), network=True, freestanding=False,
+                                         stdout=b'TCP refusal releases the bind and preserves the reported address, aliases, and options\n'),
+    'net.tcp-inherited-bind-release': Case(FIXTURES / 'tcp_connect_refusal.c', ('inherited',), network=True, freestanding=False,
+                                           stdout=b'TCP refusal releases an inherited bind while the shared description can still connect\n'),
+    'net.tcp-inherited-listener': Case(FIXTURES / 'tcp_connect_refusal.c', ('inherited-listener',), network=True, freestanding=False,
+                                       stdout=b'TCP bind and listen after fork share the native transport and epoll readiness\n'),
+    'net.tcp-inherited-death': Case(FIXTURES / 'tcp_connect_refusal.c', ('inherited-death',), network=True, freestanding=False,
+                                     stdout=b'TCP last-holder death releases the inherited port for immediate rebind\n'),
+    'net.tcp-inherited-kill': Case(FIXTURES / 'tcp_connect_refusal.c', ('inherited-kill',), network=True, freestanding=False,
+                                     stdout=b'TCP last-holder SIGKILL releases the inherited port for immediate rebind\n'),
+    'net.tcp-refusal-disconnect': Case(FIXTURES / 'tcp_connect_refusal.c', ('disconnect',), network=True, freestanding=False,
+                                      stdout=b'TCP AF_UNSPEC cancels a refused attempt, preserves unread errors, and permits reconnect\n'),
     'net.tcp-timestamp': Case(FIXTURES / 'tcp_timestamp.c', network=True, freestanding=False,
                               stdout=b'TCP receive timestamps describe packet arrival and precede TCP_INQ\n'),
     'net.udp-timestamp': Case(FIXTURES / 'udp_timestamp.c', network=True, freestanding=False,
@@ -203,6 +221,10 @@ COMMON = {
                                     stdout=b'directed handler rescued busy thread OK\n'),
     'process.fork-exec': Case(REPOSITORY / 'tests/linux/spawn.c', ('--baseline',), suffix=b'PASSED\n',
                              freestanding=False),
+    'process.waitid-events': Case(FIXTURES / 'waitid_events.c', freestanding=False,
+                                  stdout=b'waitid distinguishes live children, stop and continue events, and preserved exit status\n'),
+    'process.wait-owner': Case(FIXTURES / 'wait_owner.c', freestanding=False,
+                                 stdout=b'wait ownership follows the creating thread and moves to its surviving sibling\n'),
     'objects.scm-tmpfs': Case(SCOPE, ('--tmpfs-rights',), freestanding=False,
                               stdout=(b'ok ofd-state-scm-tmpfs\n'
                                       b'ok ofd-directory-scm-tmpfs\n'
@@ -284,7 +306,8 @@ def build_fixtures(directory, architecture, zig):
                 subprocess.run([zig, 'ld.lld', '-m', machine, '-pie', '--no-dynamic-linker', '-z',
                                 f'max-page-size={page_size}', obj, '-o', output], check=True, timeout=90)
         else:
-            subprocess.run([*command, '-O1', '-static', '-pie', f'-Wl,-z,max-page-size={page_size}',
+            # Zig defines NDEBUG at -O1. Hosted fixtures use assert to run and check syscalls.
+            subprocess.run([*command, '-O1', '-UNDEBUG', '-static', '-pie', f'-Wl,-z,max-page-size={page_size}',
                             '-pthread', source, '-o', output], check=True, timeout=240)
         print(f'Built {output}', flush=True)
 
@@ -358,11 +381,16 @@ def check_case(args, name, case, binary):
                 directory = 'Z:' + directory.replace('/', '\\')
             command[-1:-1] = ['--mount', f'/baseline={directory}', '--argv0', f'/baseline/{binary.name}']
         if args.platform == 'macos-arm64' and name in ('fd.epoll-eventfd', PIPE_WAKE, 'objects.scm-tmpfs',
+                                                      'process.waitid-events', 'process.wait-owner',
                                                       'objects.scm-event', 'objects.scm-epoll', 'net.tcp-low-water',
                                                       'net.socket-identity', 'net.socket-linger',
                                                       'net.tcp-reset-error', 'net.tcp-reset-buffered',
                                                       'net.tcp-inq', 'net.tcp-trunc', 'net.tcp-trunc-large', 'net.tcp-timestamp',
-                                                      'net.tcp-receive-large', 'net.tcp-read-large',
+                                                      'net.tcp-receive-large', 'net.tcp-read-large', 'net.tcp-connect-state',
+                                                      'net.tcp-connect-refusal', 'net.tcp-bind-lifecycle',
+                                                      'net.tcp-refused-bind-release', 'net.tcp-inherited-bind-release',
+                                                      'net.tcp-inherited-listener', 'net.tcp-inherited-death', 'net.tcp-inherited-kill',
+                                                      'net.tcp-refusal-disconnect',
                                                       'net.udp-recvmmsg', 'net.udp-timestamp', 'net.udp-queued-datagram',
                                                       'net.udp-shutdown', 'net.udp-destination',
                                                       'net.udp-error-ready', 'net.udp-error-queued', 'net.udp-queued-peer',
