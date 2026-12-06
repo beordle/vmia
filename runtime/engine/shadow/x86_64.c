@@ -3,7 +3,9 @@
 // instructions are in x86_64_system.c.
 
 #include "x86_64_internal.h"
+#include "watch.h"
 #include "../../abi/guest_abi.h"
+#include "../../arch/x86_64/store_decode.h"
 #include "core/task/clock.h"
 #include "core/task/exec_hooks.h"
 #include "../../core/host_sync.h"
@@ -14,10 +16,8 @@
 
 enum {
     X86_BLOCK_BUCKETS = 1u << 16,    // 65536 hash buckets for exact block lookup
-    X86_WATCH_BUCKETS = 1u << 12,    // 4096 hash buckets for write-watched guest code pages
+    X86_CODE_PAGE_BUCKETS = 1u << 12, // 4096 hash buckets for the pages of code that may change
 };
-
-enum { SHARED_NONE, SHARED_ARMED, SHARED_DROPPED };
 
 typedef struct X86Block {
     uint64_t guest_rip;
@@ -29,7 +29,10 @@ typedef struct X86Block {
     // not be watched (translate), so the engine neither keeps nor links it.
     int transient;
     struct X86Block *next_bucket;
-    struct X86Block *next_all;
+    struct X86Block *next_all, *prev_all;
+    // A block of code that may change (not immutable) is listed by each page it has bytes in
+    // (CodePage): its first page's list through next_on_page[0], the next page's through [1].
+    struct X86Block *next_on_page[2];
 } X86Block;
 
 // A direct branch linked to a block, and how to undo it: patch_site is the address of the rel32 of
@@ -42,10 +45,13 @@ typedef struct DirectPatch {
     struct DirectPatch *next;
 } DirectPatch;
 
-typedef struct WatchPage {
+// The blocks of code that may change with bytes in one guest page: what a write the engine
+// replays there drops (drop_code), without looking at any other block.
+typedef struct CodePage {
     uint64_t page;
-    struct WatchPage *next;
-} WatchPage;
+    X86Block *blocks;
+    struct CodePage *next;
+} CodePage;
 
 // The engine's tables, in memory the host empties without writing it (X86ShadowHost.allocate_tables):
 // a page whose last X86_TABLE_ENTRIES bytes are the lookup table's empty header, the table's
@@ -96,26 +102,12 @@ static struct {
     X86Block **buckets; // X86_BLOCK_BUCKETS of them, after the lookup table's entries
     X86Block *all_blocks;
     DirectPatch *patches;
-    WatchPage *watch[X86_WATCH_BUCKETS];
-    size_t watched_count;
-    // Pages the engine watched and made writable again (release_page_locked): a write another
-    // thread made while the page was read-only faulted, and is retried (x86_shadow_write_fault),
-    // however long ago that was. A new watch or a change of the page (invalidate_range_locked)
-    // takes a page out.
-    WatchPage *released[X86_WATCH_BUCKETS];
-    size_t released_count;
+    CodePage *code_pages[X86_CODE_PAGE_BUCKETS];
+    // The write watches on code that may change (engine/shadow/watch.h): which pages are read-only
+    // while code translated from them lives, what a write to one drops, and shared code by object.
+    ShadowWatch watch;
     // What translate hands out for a block it does not keep (X86Block.transient).
     X86Block transient;
-    // Shared code: blocks translated from a shared executable mapping, which another mapping of
-    // the same object may write at another address (a dual-mapped JIT writes through an RW view
-    // and runs an RX one). The engine does not know which mappings share an object, so while it
-    // holds such blocks (SHARED_ARMED) every writable shared mapping is write-protected, and a
-    // write to one, or any change of guest memory, drops all of shared code (drop_shared_locked).
-    // `shared` holds the shared mappings as they were when it was armed; after a write dropped it
-    // (SHARED_DROPPED) it still tells a write another thread made at the same time to retry.
-    GuestRegion *shared;
-    size_t shared_count;
-    int shared_state;
     uint64_t min_block_rip;
     uint64_t max_block_end;
 
@@ -139,8 +131,8 @@ static inline size_t block_bucket(uint64_t guest_rip) {
     return (size_t)((guest_rip ^ (guest_rip >> 11) ^ (guest_rip >> 23)) & (X86_BLOCK_BUCKETS - 1));
 }
 
-static inline size_t watch_bucket(uint64_t page) {
-    return (size_t)(((page >> 12) ^ (page >> 24)) & (X86_WATCH_BUCKETS - 1));
+static inline size_t code_page_bucket(uint64_t page) {
+    return (size_t)(((page >> 12) ^ (page >> 24)) & (X86_CODE_PAGE_BUCKETS - 1));
 }
 
 // Where the engine writes [address, address + size) of a bank's committed code
@@ -347,89 +339,91 @@ static int allocate_tables(void) {
     return 0;
 }
 
-// Sets of pages (the watched ones, the released ones): a hash of WatchPage records.
-static WatchPage **page_slot(WatchPage **set, uint64_t page) {
-    WatchPage **slot = &set[watch_bucket(page)];
+// ---- Write watches (engine/shadow/watch.h) ------------------------------------------------------
+
+static int watch_protect(void *unused, uint64_t address, size_t size, int writable, int shared) {
+    (void)unused, (void)shared;
+    int failed = 0;
+    for (uint64_t page = address; page - address < size; page += X86_PAGE_SIZE)
+        failed |= engine.host.protect_page(page, writable);
+    if (failed && engine.host.trace)
+        fprintf(stderr, "elfrun-x86-shadow: cannot make %#llx %s\n", (unsigned long long)address,
+                writable ? "writable again" : "read-only");
+    return failed ? -1 : 0;
+}
+
+static int watch_write_through(void *unused, uint64_t address, const void *bytes, size_t size) {
+    (void)unused;
+    return engine.host.write_guest(address, bytes, size);
+}
+
+static void drop_code_locked(void *unused, uint64_t start, uint64_t size);
+
+static int64_t watch_now(void) { return kernel_clock_monotonic_ns(); }
+
+static ShadowWatchOps watch_ops = {
+    .protect = watch_protect,
+    .drop_code = drop_code_locked,
+    .now_ns = watch_now,
+};
+
+// Watches a page for writes: 1 when it is watched now and was not, 0 when it was already, -1 when
+// it cannot be (no memory for the record, or the host could not make the page read-only).
+static int watch_page_locked(uint64_t page) { return shadow_watch_arm(&engine.watch, page); }
+
+// The engine stops watching `page` (a block's next page watched for nothing, in translate) and
+// makes it writable again. Any thread may have written it while it was read-only, and faulted: its
+// fault handler may run only now, or much later, and the write is then retried, not the guest's
+// fault, so the page stays recorded as released. One that forgot the page sent HotSpot's compiler
+// threads, which write code next to code that runs, SIGSEGV with SEGV_ACCERR.
+static void release_page_locked(uint64_t page) { shadow_watch_release(&engine.watch, page); }
+
+// ---- Blocks by page ---------------------------------------------------------------------------
+
+static CodePage **code_page_slot(uint64_t page) {
+    CodePage **slot = &engine.code_pages[code_page_bucket(page)];
     while (*slot && (*slot)->page != page) slot = &(*slot)->next;
     return slot;
 }
 
-// 1 when the page was not in the set and is now, 0 when it was, -1 without memory.
-static int page_add(WatchPage **set, size_t *count, uint64_t page) {
-    WatchPage **slot = page_slot(set, page);
-    if (*slot) return 0;
-    WatchPage *w = new_record(sizeof(*w));
-    if (!w) return -1;
-    w->page = page;
-    w->next = NULL;
-    *slot = w;
-    ++*count;
-    return 1;
+static uint64_t first_page_of(const X86Block *b) { return b->guest_rip & ~(uint64_t)(X86_PAGE_SIZE - 1); }
+static uint64_t last_page_of(const X86Block *b) {
+    return (b->guest_rip + b->guest_bytes - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1);
 }
 
-// Whether the page was in the set.
-static int page_remove(WatchPage **set, size_t *count, uint64_t page) {
-    WatchPage **slot = page_slot(set, page);
-    WatchPage *victim = *slot;
-    if (!victim) return 0;
-    *slot = victim->next;
-    free_record(victim, sizeof(*victim));
-    --*count;
-    return 1;
+// The link of block b in the list of `page`, one of its pages.
+static X86Block **page_link(X86Block *b, uint64_t page) { return &b->next_on_page[page != first_page_of(b)]; }
+
+static void unlist_from_page(X86Block *b, uint64_t page) {
+    CodePage **slot = code_page_slot(page), *cp = *slot;
+    if (!cp) return;
+    X86Block **link = &cp->blocks;
+    while (*link && *link != b) link = page_link(*link, page);
+    if (*link) *link = *page_link(b, page);
+    if (!cp->blocks) {
+        *slot = cp->next;
+        free_record(cp, sizeof(*cp));
+    }
 }
 
-// Takes the pages of [start, end) out of the set, in O(its size), calling `each` (when not NULL)
-// for each.
-static void page_remove_range(WatchPage **set, size_t *count, uint64_t start, uint64_t end, void (*each)(uint64_t)) {
-    if (!*count || end <= start) return;
-    uint64_t p0 = start & ~(uint64_t)(X86_PAGE_SIZE - 1), p1 = (end - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1);
-    for (size_t b = 0; b < X86_WATCH_BUCKETS; ++b) {
-        WatchPage **slot = &set[b];
-        while (*slot) {
-            WatchPage *w = *slot;
-            if (w->page >= p0 && w->page <= p1) {
-                if (each) each(w->page);
-                *slot = w->next;
-                free_record(w, sizeof(*w));
-                --*count;
-            } else {
-                slot = &w->next;
+// Lists a block of code that may change by its pages. 0, or -1 without memory.
+static int list_by_page(X86Block *b) {
+    uint64_t first = first_page_of(b), last = last_page_of(b);
+    for (uint64_t page = first;; page += X86_PAGE_SIZE) {
+        CodePage **slot = code_page_slot(page);
+        if (!*slot) {
+            CodePage *cp = new_record(sizeof(*cp));
+            if (!cp) {
+                if (page != first) unlist_from_page(b, first);
+                return -1;
             }
+            *cp = (CodePage){.page = page, .blocks = NULL, .next = NULL};
+            *slot = cp;
         }
+        *page_link(b, page) = (*slot)->blocks;
+        (*slot)->blocks = b;
+        if (page == last) return 0;
     }
-}
-
-static void page_remove_all(WatchPage **set, size_t *count) { page_remove_range(set, count, 0, UINT64_MAX, NULL); }
-
-// Watches a page for writes: 1 when it is watched now and was not, 0 when it was already, -1 when
-// it cannot be (no memory for the record, or the host could not make the page read-only).
-static int watch_page_locked(uint64_t page) {
-    page_remove(engine.released, &engine.released_count, page);
-    int added = page_add(engine.watch, &engine.watched_count, page);
-    if (added > 0 && engine.host.protect_page(page, 0)) {
-        page_remove(engine.watch, &engine.watched_count, page);
-        if (engine.host.trace)
-            fprintf(stderr, "elfrun-x86-shadow: cannot watch page %#llx for writes\n", (unsigned long long)page);
-        return -1;
-    }
-    return added;
-}
-
-static int unwatch_page_locked(uint64_t page) { return page_remove(engine.watch, &engine.watched_count, page); }
-
-// The engine stops watching `page` and makes it writable again. Any thread may have written it
-// while it was read-only, and faulted: its fault handler may run only now, or much later, and
-// the write is then retried, not the guest's fault, so the page is remembered as released. Every
-// way out of a watch but a change of the guest's mapping goes through here: one that forgot the
-// page (a block's next page watched for nothing, in translate) sent HotSpot's compiler threads,
-// which write code next to code that runs, SIGSEGV with SEGV_ACCERR. 0, or -1 when the host
-// cannot make the page writable again: such a write then faults for the guest, which is what the
-// page is like now, rather than forever.
-static int release_page_locked(uint64_t page) {
-    unwatch_page_locked(page);
-    if (engine.host.protect_page(page, 1)) return -1;
-    page_add(engine.released, &engine.released_count, page);
-    return 0;
 }
 
 // Whether guest_rip is in executable guest memory, and how much of it follows.
@@ -450,11 +444,6 @@ static int exec_region(uint64_t guest_rip, size_t *avail_bytes, unsigned *perms_
 
 static void invalidate_range(uint64_t start, size_t size);
 
-// A page the engine no longer watches: writable again, as the guest's memory is.
-static void make_writable(uint64_t page) {
-    if (engine.host.protect_page(page, 1) && engine.host.trace)
-        fprintf(stderr, "elfrun-x86-shadow: cannot make page %#llx writable again\n", (unsigned long long)page);
-}
 static void no_op(void) {}
 
 // The XSAVE components the engine keeps for guest code while its own C code runs: x87, SSE, AVX
@@ -524,6 +513,8 @@ int x86_shadow_init(const X86ShadowHost *host) {
     engine.host = with;
     engine.trace_faults = getenv("ELFRUN_SHADOW_FAULTS") != NULL;
     if (allocate_tables()) return -1;
+    if (engine.host.write_guest) watch_ops.write_through = watch_write_through;
+    shadow_watch_init(&engine.watch, &watch_ops, NULL, engine.host.memory, X86_PAGE_SIZE);
     kernel_mutex_init(&engine.lock);
     kernel_mutex_init(&engine.pause_lock);
     kernel_cond_init(&engine.pause);
@@ -668,11 +659,17 @@ static X86Block *record_block(uint64_t guest_rip, size_t guest_bytes, uintptr_t 
     b->code_bytes = code_bytes;
     b->immutable = immutable;
     b->transient = 0;
+    if (!immutable && list_by_page(b)) {
+        free_record(b, sizeof(*b));
+        return NULL;
+    }
 
     size_t bkt = block_bucket(guest_rip);
     b->next_bucket = engine.buckets[bkt];
     engine.buckets[bkt] = b;
+    b->prev_all = NULL;
     b->next_all = engine.all_blocks;
+    if (engine.all_blocks) engine.all_blocks->prev_all = b;
     engine.all_blocks = b;
     if (engine.min_block_rip == 0 || b->guest_rip < engine.min_block_rip)
         engine.min_block_rip = b->guest_rip;
@@ -681,6 +678,61 @@ static X86Block *record_block(uint64_t guest_rip, size_t guest_bytes, uintptr_t 
 
     publish_table_slot(guest_rip, b->shadow_pc);
     return b;
+}
+
+// Block b goes: no lookup finds it any more, nor a cell (its key is emptied), and its record is
+// freed. A thread in it runs it out; its code stays until its bank is reused (recycle_locked).
+// Links into it are the caller's to undo.
+static void forget_block(X86Block *b) {
+    evict_table_slot(b->guest_rip, b->shadow_pc);
+    __atomic_store_n((uint64_t *)writable((unsigned char *)(b->shadow_pc - X86_BLOCK_HEADER_BYTES), 8),
+                     (uint64_t)X86_TABLE_EMPTY_KEY, __ATOMIC_RELEASE);
+    X86Block **bslot = &engine.buckets[block_bucket(b->guest_rip)];
+    while (*bslot && *bslot != b) bslot = &(*bslot)->next_bucket;
+    if (*bslot == b) *bslot = b->next_bucket;
+    if (b->prev_all) b->prev_all->next_all = b->next_all;
+    else engine.all_blocks = b->next_all;
+    if (b->next_all) b->next_all->prev_all = b->prev_all;
+    if (!b->immutable) {
+        unlist_from_page(b, first_page_of(b));
+        if (last_page_of(b) != first_page_of(b)) unlist_from_page(b, last_page_of(b));
+    }
+    free_record(b, sizeof(*b));
+}
+
+// ShadowWatchOps.drop_code: the blocks with bytes in [start, start + size) go, found by their pages.
+// They are all of code that may change, which no direct branch is ever linked to (link_block,
+// learn_site): there is nothing to undo.
+static void drop_code_locked(void *unused, uint64_t start, uint64_t size) {
+    (void)unused;
+    if (!size) return;
+    uint64_t end = start + size < start ? UINT64_MAX : start + size;
+    uint64_t first = start & ~(uint64_t)(X86_PAGE_SIZE - 1), last = (end - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1);
+    if ((last - first) / X86_PAGE_SIZE >= X86_CODE_PAGE_BUCKETS) {
+        // A large range (all of a shared mapping): every block of code that may change, once.
+        for (X86Block *b = engine.all_blocks, *next; b; b = next) {
+            next = b->next_all;
+            if (!b->immutable && b->guest_rip < end && b->guest_rip + b->guest_bytes > start) {
+                forget_block(b);
+                ++engine.stats.invalidations;
+            }
+        }
+        return;
+    }
+    for (uint64_t page = first;; page += X86_PAGE_SIZE) {
+        CodePage *cp = *code_page_slot(page);
+        // forget_block may free the page's record: look it up again after each.
+        for (X86Block *b = cp ? cp->blocks : NULL; b;) {
+            X86Block *next = *page_link(b, page);
+            if (b->guest_rip < end && b->guest_rip + b->guest_bytes > start) {
+                forget_block(b);
+                ++engine.stats.invalidations;
+                if (!*code_page_slot(page)) break;
+            }
+            b = next;
+        }
+        if (page == last) break;
+    }
 }
 
 
@@ -714,60 +766,6 @@ static X86TranslateRequest block_request(size_t bank_idx, uintptr_t shadow_base,
 
 static void invalidate_range_locked(uint64_t start, uint64_t size);
 
-static void protect_pages(GuestRegion region, int writable) {
-    for (uint64_t page = region.start.value; page - region.start.value < region.size; page += X86_PAGE_SIZE)
-        engine.host.protect_page(page, writable);
-}
-
-// Shared code is about to be translated: write-protects every writable shared mapping, unless
-// that is done already. 0, or -1 without memory for the list.
-//
-// Mirror: engine/shadow/aarch64.c arm_shared_locked; the same scheme on the aarch64 engine.
-static int arm_shared_locked(void) {
-    if (engine.shared_state == SHARED_ARMED) return 0;
-    const GuestMemory *memory = engine.host.memory;
-    size_t count = 0;
-    for (size_t i = 0; i < memory->region_count; ++i) count += !!(memory->regions[i].permissions & GUEST_SHARED);
-    GuestRegion *list = realloc(engine.shared, count * sizeof(*list));
-    if (!list) return -1;
-    engine.shared = list;
-    engine.shared_count = 0;
-    for (size_t i = 0; i < memory->region_count; ++i) {
-        GuestRegion region = memory->regions[i];
-        if (!(region.permissions & GUEST_SHARED)) continue;
-        list[engine.shared_count++] = region;
-        if (region.permissions & GUEST_WRITE) protect_pages(region, 0);
-    }
-    __atomic_store_n(&engine.shared_state, SHARED_ARMED, __ATOMIC_RELEASE);
-    return 0;
-}
-
-// Makes the writable shared mappings writable again and drops every block of shared code.
-// `keep`: the list stays, to retry writes that faulted at the same time (a write dropped it);
-// otherwise guest memory is about to change and the list goes.
-static void drop_shared_locked(int keep) {
-    if (engine.shared_state == SHARED_ARMED) {
-        for (size_t i = 0; i < engine.shared_count; ++i)
-            if (engine.shared[i].permissions & GUEST_WRITE) protect_pages(engine.shared[i], 1);
-        for (size_t i = 0; i < engine.shared_count; ++i)
-            if (engine.shared[i].permissions & GUEST_EXEC)
-                invalidate_range_locked(engine.shared[i].start.value, engine.shared[i].size);
-        ++engine.stats.shared_code_drops;
-    }
-    if (!keep) engine.shared_count = 0;
-    __atomic_store_n(&engine.shared_state, keep && engine.shared_count ? SHARED_DROPPED : SHARED_NONE,
-                     __ATOMIC_RELEASE);
-}
-
-// Whether `address` is in a writable shared mapping of the list.
-static int in_shared_locked(uint64_t address) {
-    for (size_t i = 0; i < engine.shared_count; ++i) {
-        GuestRegion region = engine.shared[i];
-        if ((region.permissions & GUEST_WRITE) && address - region.start.value < region.size) return 1;
-    }
-    return 0;
-}
-
 // Names the parts of a block's code for profilers (X86ShadowHost.name_code).
 static void name_block(uintptr_t code, uint64_t guest_rip, const X86TranslateResult *res) {
     const struct { const char *kind; size_t from, to; } parts[] = {
@@ -795,7 +793,11 @@ static X86Block *translate(uint64_t guest_rip, int *full) {
     if (!exec_region(guest_rip, &avail, &perms)) return NULL;
     // Shared code can change through another mapping, so it is never immutable.
     int immutable = !(perms & (GUEST_WRITE | GUEST_SHARED));
-    if ((perms & GUEST_SHARED) && arm_shared_locked()) return NULL;
+    // Shared code: the writable views of the pages it may come from are watched (by object where the
+    // memory says it), the next page's too (as below).
+    if ((perms & GUEST_SHARED) && (shadow_watch_arm_shared(&engine.watch, guest_rip) ||
+                                   shadow_watch_arm_shared(&engine.watch, guest_rip + avail - 1)))
+        return NULL;
     // The translator needs the block's address before it emits it: the end of the bank's code.
     if (!bank_fits(bank_idx, X86_MAX_BLOCK_BYTES, 8 * X86_MAX_BLOCK_CELLS)) return NULL;
     // Code that may change is watched before its bytes are read: a write after that faults and
@@ -897,20 +899,9 @@ static void empty_retired_cells_locked(void) {
 // Step 1, for the banks marked retired.
 static void drop_retired_locked(void) {
     empty_table();
-    X86Block **aslot = &engine.all_blocks;
-    while (*aslot) {
-        X86Block *b = *aslot;
-        if (!in_retired(b->shadow_pc)) {
-            aslot = &b->next_all;
-            continue;
-        }
-        __atomic_store_n((uint64_t *)writable((unsigned char *)(b->shadow_pc - X86_BLOCK_HEADER_BYTES), 8),
-                         (uint64_t)X86_TABLE_EMPTY_KEY, __ATOMIC_RELEASE);
-        X86Block **bslot = &engine.buckets[block_bucket(b->guest_rip)];
-        while (*bslot && *bslot != b) bslot = &(*bslot)->next_bucket;
-        if (*bslot == b) *bslot = b->next_bucket;
-        *aslot = b->next_all;
-        free_record(b, sizeof(*b));
+    for (X86Block *b = engine.all_blocks, *next; b; b = next) {
+        next = b->next_all;
+        if (in_retired(b->shadow_pc)) forget_block(b);
     }
     // Links into retired blocks are undone, also those between two of them, so that a thread still
     // in them leaves; links out of them are only forgotten.
@@ -1501,7 +1492,7 @@ static int find_instruction(const X86ThreadState *state, uintptr_t pc, int after
 static void trace_fault(const X86ThreadState *state, uintptr_t pc, const X86ShadowSignal *signal) {
     uint64_t page = signal->address & ~(uint64_t)(X86_PAGE_SIZE - 1);
     x86_shadow_lock();
-    int watched = page_slot(engine.watch, page)[0] != NULL, released = page_slot(engine.released, page)[0] != NULL;
+    int watch = shadow_watch_page_state(&engine.watch, page), watched = watch == 1, released = watch == 2;
     const GuestMemory *memory = engine.host.memory;
     unsigned permissions = 0;
     int mapped = 0;
@@ -1666,32 +1657,15 @@ static void invalidate_range_locked(uint64_t start, uint64_t size) {
         }
 
         // 2. Evict all blocks overlapping [start, end) from exact map and lock-free table.
-        X86Block **aslot = &engine.all_blocks;
-        while (*aslot) {
-            X86Block *b = *aslot;
-            uint64_t b_end = b->guest_rip + b->guest_bytes;
-            if (b->guest_rip < end && b_end > start) {
-                evict_table_slot(b->guest_rip, b->shadow_pc);
-                // Cells that point to the block miss from now on.
-                __atomic_store_n(
-                    (uint64_t *)writable((unsigned char *)(b->shadow_pc - X86_BLOCK_HEADER_BYTES), 8),
-                    (uint64_t)X86_TABLE_EMPTY_KEY, __ATOMIC_RELEASE);
-                size_t bkt = block_bucket(b->guest_rip);
-                X86Block **bslot = &engine.buckets[bkt];
-                while (*bslot && *bslot != b) bslot = &(*bslot)->next_bucket;
-                if (*bslot == b) *bslot = b->next_bucket;
-                *aslot = b->next_all;
-                free_record(b, sizeof(*b));
+        // Cells that point to a block miss from now on (forget_block empties its key).
+        for (X86Block *b = engine.all_blocks, *next; b; b = next) {
+            next = b->next_all;
+            if (b->guest_rip < end && b->guest_rip + b->guest_bytes > start) {
+                forget_block(b);
                 ++engine.stats.invalidations;
-            } else {
-                aslot = &b->next_all;
             }
         }
     }
-
-    page_remove_range(engine.released, &engine.released_count, start, end, NULL);
-    // 3. Remove any write-watched pages in [start, end) in O(watched_count), NOT O(size/4096)!
-    page_remove_range(engine.watch, &engine.watched_count, start, end, make_writable);
 }
 
 // Whether [start, start + size) holds executable guest memory. The callers of the hook (core/mm/mm.c)
@@ -1743,15 +1717,13 @@ static void invalidate_range(uint64_t start, size_t size) {
         compat_mapping_changed_locked(start, end);
         kernel_mutex_unlock(&engine.lock);
     }
-    // Any change may add or remove a mapping of the objects shared code comes from.
-    if (__atomic_load_n(&engine.shared_state, __ATOMIC_ACQUIRE) != SHARED_NONE) {
-        kernel_mutex_lock(&engine.lock);
-        drop_shared_locked(0);
-        kernel_mutex_unlock(&engine.lock);
-    }
-    if (!holds_code(start, size)) return;
+    // The watches of the range end, and shared code a view of which the change may make writable
+    // goes (shadow_watch_changed).
+    int watched = !shadow_watch_idle(&engine.watch), code = holds_code(start, size);
+    if (!watched && !code) return;
     kernel_mutex_lock(&engine.lock);
-    invalidate_range_locked(start, size);
+    if (code) invalidate_range_locked(start, size);
+    if (watched) shadow_watch_changed(&engine.watch, start, size, 1);
     kernel_mutex_unlock(&engine.lock);
 }
 
@@ -1764,15 +1736,18 @@ static void reset_all_locked(void) {
         free_record(engine.all_blocks, sizeof(X86Block));
         engine.all_blocks = next;
     }
+    for (size_t i = 0; i < X86_CODE_PAGE_BUCKETS; ++i)
+        while (engine.code_pages[i]) {
+            CodePage *next = engine.code_pages[i]->next;
+            free_record(engine.code_pages[i], sizeof(CodePage));
+            engine.code_pages[i] = next;
+        }
     while (engine.patches) {
         DirectPatch *next = engine.patches->next;
         free_record(engine.patches, sizeof(DirectPatch));
         engine.patches = next;
     }
-    page_remove_all(engine.watch, &engine.watched_count);
-    page_remove_all(engine.released, &engine.released_count);
-    engine.shared_count = 0;
-    engine.shared_state = SHARED_NONE;
+    shadow_watch_reset(&engine.watch);
     engine.min_block_rip = 0;
     engine.max_block_end = 0;
     // The banks go whole: the next program opens its own near its code, and a process a host fork
@@ -1793,37 +1768,53 @@ void x86_shadow_reset_all(void) {
 void x86_shadow_reset_with_polling(int enabled) {
     kernel_mutex_lock(&engine.lock);
     // The first clone changes how code is generated while retaining the current guest address space.
-    drop_shared_locked(0);
-    page_remove_range(engine.watch, &engine.watched_count, 0, UINT64_MAX, make_writable);
+    shadow_watch_changed(&engine.watch, 0, UINT64_MAX, 1); // every watched page writable again
     reset_all_locked();
     engine.host.poll_safe_points = enabled;
     kernel_mutex_unlock(&engine.lock);
 }
 
-int x86_shadow_write_fault(uint64_t address) {
-    uint64_t page = address & ~(uint64_t)(X86_PAGE_SIZE - 1);
+// The store at regs->rip, in translated code, decoded (arch/x86_64/store_decode.h): 0, or -1 when
+// it is not one the engine can replay. Called with the engine's lock held.
+static int decode_store(const GuestContext *regs, const unsigned char (*xmm)[16], ArchStore *store) {
+    uintptr_t pc = (uintptr_t)regs->rip;
+    size_t bank = 0;
+    while (bank < engine.bank_count && pc - (uintptr_t)engine.banks[bank] >= X86_BANK_BYTES) ++bank;
+    // Only translated code: the engine's and the host's own C code take the release. The bytes after
+    // the instruction may be past the bank's committed code.
+    if (bank == engine.bank_count || engine.bank_retired[bank]) return -1;
+    size_t offset = pc - (uintptr_t)engine.banks[bank];
+    if (offset >= engine.bank_used[bank]) return -1;
+    size_t available = engine.bank_used[bank] - offset;
+    X86StoreRegs store_regs = {
+        .gpr = {regs->rax, regs->rcx, regs->rdx, regs->rbx, regs->rsp, regs->rbp, regs->rsi, regs->rdi,
+                regs->r8, regs->r9, regs->r10, regs->r11, regs->r12, regs->r13, regs->r14, regs->r15},
+        .rip = regs->rip,
+        .xmm = xmm,
+    };
+    return x86_store_decode((const unsigned char *)pc, available < 15 ? available : 15, &store_regs, store);
+}
+
+int x86_shadow_write_fault(uint64_t address, GuestContext *regs, const unsigned char (*xmm)[16]) {
     kernel_mutex_lock(&engine.lock);
-    if (engine.shared_state != SHARED_NONE && in_shared_locked(address)) {
-        // A write to a writable shared mapping (or a retry of one that faulted with it).
-        drop_shared_locked(1);
-        kernel_mutex_unlock(&engine.lock);
-        return 1;
-    }
-    int retry;
-    if (unwatch_page_locked(page)) {
-        invalidate_range_locked(page, X86_PAGE_SIZE);
-        ++engine.stats.write_watch_faults;
-        retry = !release_page_locked(page);
-    } else {
-        retry = page_slot(engine.released, page)[0] != NULL;
-    }
+    ArchStore store;
+    int decoded = regs && engine.host.write_guest && !decode_store(regs, xmm, &store);
+    ShadowWatchResult result = shadow_watch_fault(&engine.watch, address, decoded ? &store : NULL);
+    if (result == SHADOW_WATCH_REPLAYED) regs->rip += store.length;
     kernel_mutex_unlock(&engine.lock);
-    return retry;
+    return result == SHADOW_WATCH_REPLAYED ? X86_WRITE_REPLAYED : result == SHADOW_WATCH_RETRY ? X86_WRITE_RETRY : 0;
 }
 
 X86ShadowStats x86_shadow_stats(void) {
     kernel_mutex_lock(&engine.lock);
     X86ShadowStats stats = engine.stats;
+    const ShadowWatchStats *watch = &engine.watch.stats;
+    stats.write_watch_faults = watch->faults;
+    stats.watch_replays = watch->replays;
+    stats.watch_bursts = watch->bursts;
+    stats.watch_protections = watch->protections;
+    stats.shared_code_drops = watch->shared_drops;
+    stats.object_code_drops = watch->object_drops;
     kernel_mutex_unlock(&engine.lock);
     return stats;
 }
@@ -1832,12 +1823,15 @@ void x86_shadow_print_stats(void) {
     X86ShadowStats s = x86_shadow_stats();
     fprintf(stderr,
             "elfrun-x86-shadow: stats blocks=%llu direct_patches=%llu invalidations=%llu "
-            "watch_faults=%llu shared_drops=%llu traps=%llu lookups=%llu indirect_misses=%llu recycles=%llu "
+            "watch_faults=%llu watch_replays=%llu watch_bursts=%llu watch_protections=%llu shared_drops=%llu "
+            "object_drops=%llu traps=%llu lookups=%llu indirect_misses=%llu recycles=%llu "
             "inline_sites=%llu inline_links=%llu inline_skips=%llu diversions=%llu shadow_bytes=%llu "
             "bank_reserved=%llu bank_committed=%llu metadata_bytes=%llu table_bytes=%llu\n",
             (unsigned long long)s.blocks_translated,
             (unsigned long long)s.direct_patches, (unsigned long long)s.invalidations,
-            (unsigned long long)s.write_watch_faults, (unsigned long long)s.shared_code_drops,
+            (unsigned long long)s.write_watch_faults, (unsigned long long)s.watch_replays,
+            (unsigned long long)s.watch_bursts, (unsigned long long)s.watch_protections,
+            (unsigned long long)s.shared_code_drops, (unsigned long long)s.object_code_drops,
             (unsigned long long)s.traps, (unsigned long long)s.lookups,
             (unsigned long long)s.indirect_misses, (unsigned long long)s.recycles,
             (unsigned long long)s.inline_sites, (unsigned long long)s.inline_links,

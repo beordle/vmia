@@ -50,6 +50,11 @@ static ShadowWatchPage *find_page(const ShadowWatch *w, uint64_t page) {
     return p;
 }
 
+static void update_busy(ShadowWatch *w) {
+    int busy = w->page_count || w->shared_count || w->anonymous_shared_count || w->anonymous_armed;
+    __atomic_store_n(&w->busy, busy, __ATOMIC_RELEASE);
+}
+
 static int protect(ShadowWatch *w, ShadowWatchPage *p, int writable) {
     ++w->stats.protections;
     return w->ops->protect(w->engine, p->page, (size_t)w->page_size, writable, p->shared);
@@ -112,6 +117,7 @@ static ShadowWatchPage *watch(ShadowWatch *w, uint64_t page, int shared, int *ad
 int shadow_watch_arm(ShadowWatch *w, uint64_t page) {
     int added;
     ShadowWatchPage *p = watch(w, page, 0, &added);
+    update_busy(w);
     if (!p) return -1;
     p->burst = 0;
     return added;
@@ -126,6 +132,7 @@ int shadow_watch_release(ShadowWatch *w, uint64_t page) {
         p->page = page;
         *slot = p;
         ++w->page_count;
+        update_busy(w);
         return 0;
     }
     if (!p->protected_) return 0;
@@ -134,10 +141,11 @@ int shadow_watch_release(ShadowWatch *w, uint64_t page) {
     return 0;
 }
 
-int shadow_watch_protected(const ShadowWatch *w, uint64_t page) {
+int shadow_watch_page_state(const ShadowWatch *w, uint64_t page) {
     const ShadowWatchPage *p = find_page(w, page);
-    return p && p->protected_;
+    return !p ? 0 : p->protected_ ? 1 : 2;
 }
+
 
 // ---- Shared code ------------------------------------------------------------------------------
 
@@ -231,7 +239,15 @@ static int in_anonymous_list(const ShadowWatch *w, uint64_t address) {
     return 0;
 }
 
+static int arm_shared(ShadowWatch *w, uint64_t address);
+
 int shadow_watch_arm_shared(ShadowWatch *w, uint64_t address) {
+    int result = arm_shared(w, address);
+    update_busy(w);
+    return result;
+}
+
+static int arm_shared(ShadowWatch *w, uint64_t address) {
     const GuestRegion *code = region_at(w, address);
     if (!code || !(code->permissions & GUEST_SHARED)) return 0;
     if (!kernel_object_valid(code->object)) return arm_anonymous(w);
@@ -296,7 +312,24 @@ static void drop_written(ShadowWatch *w, ShadowWatchPage *p, uint64_t address, u
     w->ops->drop_code(w->engine, address, size);
 }
 
+static ShadowWatchResult fault(ShadowWatch *w, uint64_t address, const ArchStore *store);
+
+// Whether the guest can write at `address`, and all of the store when it is known.
+static int writable_at(const ShadowWatch *w, uint64_t address, const ArchStore *store) {
+    const GuestRegion *r = region_at(w, address);
+    if (!r || !(r->permissions & GUEST_WRITE)) return 0;
+    if (!store) return 1;
+    const GuestRegion *first = region_at(w, store->address), *last = region_at(w, store->address + store->size - 1);
+    return first && last && (first->permissions & last->permissions & GUEST_WRITE);
+}
+
 ShadowWatchResult shadow_watch_fault(ShadowWatch *w, uint64_t address, const ArchStore *store) {
+    ShadowWatchResult result = fault(w, address, store);
+    update_busy(w);
+    return result;
+}
+
+static ShadowWatchResult fault(ShadowWatch *w, uint64_t address, const ArchStore *store) {
     uint64_t page = page_of(w, address);
     ShadowWatchPage *p = find_page(w, page);
     if (!p) {
@@ -307,6 +340,10 @@ ShadowWatchResult shadow_watch_fault(ShadowWatch *w, uint64_t address, const Arc
         }
         return SHADOW_WATCH_GUEST;
     }
+    // A host page larger than the guest's holds guest pages the guest cannot write, which the
+    // host page's protection does not tell apart: a write to one is the guest's fault.
+    if (w->memory->page_size && w->page_size > w->memory->page_size && !writable_at(w, address, store))
+        return SHADOW_WATCH_GUEST;
     if (!p->protected_) return SHADOW_WATCH_RETRY; // released meanwhile: the write goes through now
     ++w->stats.faults;
     if (p->alias) ++w->stats.alias_faults;
@@ -316,15 +353,17 @@ ShadowWatchResult shadow_watch_fault(ShadowWatch *w, uint64_t address, const Arc
         drop_written(w, p, store->address, store->size, 0);
         return SHADOW_WATCH_REPLAYED;
     }
-    if (protect(w, p, 1)) return SHADOW_WATCH_GUEST; // the page cannot be written: the guest's fault, not a retry forever
-    p->protected_ = 0;
-    ++w->stats.releases;
+    // The code goes before the page is writable: a thread that wrote it then, and told another,
+    // must not have the other run the old code.
     if (p->alias) {
         // The object page's code goes with its records: its next translation watches the views again.
         drop_object_page(w, p->object, p->object_offset, 0, w->page_size, 1);
     }
     if (w->ops->verify && !p->alias) p->unverified = 1; // the guest's signal drops what it changes
     else w->ops->drop_code(w->engine, page, w->page_size);
+    if (protect(w, p, 1)) return SHADOW_WATCH_GUEST; // the page cannot be written: the guest's fault, not a retry forever
+    p->protected_ = 0;
+    ++w->stats.releases;
     return SHADOW_WATCH_RETRY;
 }
 
@@ -397,6 +436,7 @@ void shadow_watch_changed(ShadowWatch *w, uint64_t start, uint64_t size, int res
         }
     }
     remove_pages(w, start, end, restore);
+    update_busy(w);
 }
 
 void shadow_watch_reset(ShadowWatch *w) {
@@ -417,6 +457,16 @@ void shadow_watch_reset(ShadowWatch *w) {
     w->anonymous_shared = NULL;
     w->anonymous_shared_count = 0;
     w->anonymous_armed = 0;
+    update_busy(w);
+}
+
+void shadow_watch_forked(ShadowWatch *w) {
+    if (w->anonymous_armed) protect_regions(w, w->anonymous_shared, w->anonymous_shared_count, 1);
+    w->anonymous_armed = 0;
+    for (size_t b = 0; b < SHADOW_WATCH_BUCKETS; ++b)
+        for (ShadowWatchPage *p = w->pages[b]; p; p = p->next)
+            if (p->shared && p->protected_) protect(w, p, 1);
+    shadow_watch_reset(w);
 }
 
 void shadow_watch_release_all(ShadowWatch *w) {
@@ -428,6 +478,7 @@ void shadow_watch_release_all(ShadowWatch *w) {
             w->ops->drop_code(w->engine, p->page, w->page_size);
             if (!protect(w, p, 1)) p->protected_ = 0;
         }
+    update_busy(w);
 }
 
 void shadow_watch_host_enter(ShadowWatch *w) {

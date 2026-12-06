@@ -242,6 +242,29 @@ static void shared(void) {
     memory.region_count = 0;
 }
 
+// A host page of four guest pages, one of which the guest cannot write: a write there is the
+// guest's fault, both ways, and a store into it from the next guest page too.
+static void large_pages(void) {
+    regions[0] = (GuestRegion){{BASE}, 3 * PAGE, GUEST_READ | GUEST_WRITE | GUEST_EXEC, {0, 0}, 0};
+    regions[1] = (GuestRegion){{BASE + 3 * PAGE}, PAGE, GUEST_READ | GUEST_EXEC, {0, 0}, 0};
+    memory.region_count = 2;
+    memory.page_size = PAGE;
+    start(0);
+    shadow_watch_init(&watch, &ops, NULL, &memory, 4 * PAGE);
+    CHECK_EQ(shadow_watch_arm(&watch, BASE), 1);
+    ArchStore store = store_at(BASE + 100, 4, 1);
+    CHECK_EQ(shadow_watch_fault(&watch, store.address, &store), SHADOW_WATCH_REPLAYED);
+    ArchStore denied = store_at(BASE + 3 * PAGE + 8, 4, 1);
+    CHECK_EQ(shadow_watch_fault(&watch, denied.address, &denied), SHADOW_WATCH_GUEST);
+    CHECK_EQ(shadow_watch_fault(&watch, denied.address, NULL), SHADOW_WATCH_GUEST);
+    ArchStore across = store_at(BASE + 3 * PAGE - 4, 8, 1);
+    CHECK_EQ(shadow_watch_fault(&watch, across.address, &across), SHADOW_WATCH_GUEST);
+    CHECK(read_only[0]);
+    shadow_watch_reset(&watch);
+    memory.region_count = 0;
+    memory.page_size = 0;
+}
+
 static void host_scopes(void) {
     start(0);
     shadow_watch_arm(&watch, BASE);
@@ -263,6 +286,7 @@ int main(void) {
     bursts();
     verify();
     shared();
+    large_pages();
     host_scopes();
     shadow_watch_reset(&watch);
     return check_result();

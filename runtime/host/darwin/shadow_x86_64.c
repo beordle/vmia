@@ -289,7 +289,7 @@ static void on_fault(int signal_number, siginfo_t *info, void *context) {
                     (uc->uc_mcontext->__es.__err & 2);
     if ((signal_number == SIGSEGV && info->si_code == SEGV_ACCERR) || write_bus) {
         uint64_t address = (uintptr_t)info->si_addr;
-        int watched = x86_shadow_write_fault(address);
+        int watched = x86_shadow_write_fault(address, NULL, NULL);
         DarwinPrivateFault fault = darwin_x86_private_write_fault(kernel_current, address);
         if (fault == DARWIN_PRIVATE_COPIED) {
             private_retry_pc = 0;

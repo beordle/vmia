@@ -560,11 +560,10 @@ static LONG CALLBACK win_veh_handler(PEXCEPTION_POINTERS info) {
         uint64_t gaddr = (win_engine.redirect_low_window && raw >= win_engine.reservation &&
                           raw < win_engine.reservation + win_engine.reservation_size)
                          ? (uint64_t)(raw - win_engine.fixed_bias) : (uint64_t)raw;
-        uint64_t gpage = gaddr & ~(uint64_t)(FN_PAGE_SIZE - 1);
         AcquireSRWLockExclusive(&win_engine.lock);
-        int unwatched = aarch64_shadow_unwatch(gpage);
+        int watched = aarch64_shadow_write_fault(gaddr, NULL);
         ReleaseSRWLockExclusive(&win_engine.lock);
-        if (unwatched) return EXCEPTION_CONTINUE_EXECUTION;
+        if (watched) return EXCEPTION_CONTINUE_EXECUTION;
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }

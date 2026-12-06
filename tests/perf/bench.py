@@ -924,7 +924,8 @@ def report(document):
         lines.append('')
     count_rows = [r for r in results if r.get('host_counts') and 'error' not in r['host_counts']]
     if count_rows:
-        engine_keys = ('blocks', 'invalidations', 'watch_faults', 'shared_drops')
+        engine_keys = ('blocks', 'invalidations', 'watch_faults', 'watch_replays', 'watch_bursts', 'shared_drops',
+                       'object_drops')
         host_keys = tuple(HOST_COUNTS.values())
         lines += ['## Host counts', '',
                   'From one unmeasured run per configuration under `perf stat` (the whole process tree; '

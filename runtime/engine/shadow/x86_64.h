@@ -125,6 +125,11 @@ typedef struct {
     // Makes one guest page read-only while code translated from it is live, and writable again.
     // Returns 0, or -1 when the host could not (Linux: the map count limit).
     int (*protect_page)(uint64_t page, int writable);
+    // Writes `size` bytes at guest address `address`, within one page that protect_page made
+    // read-only, through another view of the memory, which this process can write meanwhile: what
+    // the engine replays a store to a watched page with (engine/shadow/watch.h). 0, or -1 when it
+    // could not. Optional: without it, a write to a watched page makes the page writable again.
+    int (*write_guest)(uint64_t address, const void *bytes, size_t size);
     // Held around translation, so the guest memory map does not change meanwhile. Optional.
     void (*lock_memory)(void);
     void (*unlock_memory)(void);
@@ -212,9 +217,15 @@ void x86_shadow_reset_all(void);
 // With only one host thread running the engine, drop old translations and set whether new blocks
 // poll for cross-thread safe points.
 void x86_shadow_reset_with_polling(int enabled);
-// A write to a watched page faulted: drops the translations from that page and makes it
-// writable again. Returns 1 when the fault was the engine's (retry the write), 0 otherwise.
-int x86_shadow_write_fault(uint64_t address);
+// A write to guest address `address` faulted with its page read-only, at host registers `regs` (the
+// vector fields unused) and XMM registers `xmm` (NULL when not known; or `regs` NULL): when the page
+// is one the engine watches, the engine either replays the store for the thread (the host's
+// write_guest) and drops only the translations of the bytes it wrote, moving regs->rip past it
+// (X86_WRITE_REPLAYED: the host goes on at `regs`), or drops the page's translations and makes it
+// writable again (X86_WRITE_RETRY: the host runs the store again). 0: the fault is not the engine's.
+// Takes the engine's lock: a host signal handler, not async-signal-safe beyond that.
+enum { X86_WRITE_RETRY = 1, X86_WRITE_REPLAYED = 2 };
+int x86_shadow_write_fault(uint64_t address, GuestContext *regs, const unsigned char (*xmm)[16]);
 // Sets up a thread's state to start at `rip` with stack `rsp`. dispatch_sp is the host stack the
 // engine's own code runs on for this thread; it must be 16-byte aligned.
 void x86_shadow_thread_init(X86ThreadState *state, void *dispatch_sp, uint64_t rip, uint64_t rsp);
@@ -265,8 +276,14 @@ typedef struct {
     uint64_t blocks_translated; // when the guest first jumped there (ELFRUN_SHADOW_TRACE lists them)
     uint64_t direct_patches;
     uint64_t invalidations;
+    // Writes that faulted on a watched page; of those, the ones replayed, and the pages a burst of
+    // writes made writable for a while (engine/shadow/watch.h); protection changes asked of the host.
     uint64_t write_watch_faults;
+    uint64_t watch_replays;
+    uint64_t watch_bursts;
+    uint64_t watch_protections;
     uint64_t shared_code_drops; // a write or a change of memory dropped all code of shared mappings
+    uint64_t object_code_drops; // a change of memory dropped the shared code of one object
     uint64_t shadow_bytes_used; // code and cells in the banks
     uint64_t traps;
     uint64_t bank_bytes_reserved;  // address space of the banks
