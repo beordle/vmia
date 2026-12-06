@@ -8,6 +8,7 @@
 #include "../../core/fs/kernfs.h"
 #include "../../core/fs/listing.h"
 #include "../../core/guest.h"
+#include "../../core/host_unnamed.h"
 #include "core/fd/owner.h"
 #include "core/instance/instance.h"
 #include "core/snapshot/snapshot.h"
@@ -45,8 +46,12 @@ typedef struct {
     uint32_t pipe_uid, pipe_gid;
     const KernelBlockHooks *block;
     int positioned_state; // atomic: 0 before classifying the FD, 1 for positioned I/O, -ESPIPE for streams
+    // The instance's open file description, once it is one (bind_description), and this process's
+    // wrapper of it (KernelFileOps.description_created), which the process's wrappers find by it.
     KernelObjects *objects;
     KernelObjectId poll_id;
+    GuestDescriptionFiles *wrappers;
+    GuestFileDescription *wrapper;
     KernelHostReadySource readiness;
     // A directory's listing (core/fs/listing.h), from the first getdents on.
     KernelListing listing;
@@ -60,6 +65,10 @@ typedef struct {
     // Linux: which terminal it is (file_terminal), once looked at.
     int terminal_known, master;
     uint32_t terminal;
+    // An unnamed file that keeps a staging name (core/host_unnamed.h), and the directory it was
+    // made in, when this process made it.
+    int unnamed;
+    char *origin;
 } HostFile;
 
 static int64_t result_of(int64_t value) { return value < 0 ? -(int64_t)linux_errno_from_posix(errno) : value; }
@@ -657,6 +666,7 @@ static int file_stat(void *object, KernelStat *out) {
     struct stat host;
     if (fstat(fd, &host)) return (int)result_of(-1);
     host_stat_to_kernel(&host, out);
+    if (file->unnamed && out->nlink && host_unnamed_staged(fd)) --out->nlink; // the staging name
     if (file->has_pipe_owner) {
         out->uid = file->pipe_uid;
         out->gid = file->pipe_gid;
@@ -892,16 +902,44 @@ static int64_t file_pipe_capacity(void *object, uint32_t size) {
     return capacity;
 }
 
+// The file's description is the instance's description `id` from now on, which this process holds.
+static void bind_description(HostFile *file, Instance *instance, KernelObjectId id) {
+    file->objects = instance->objects;
+    file->poll_id = id;
+    file->wrappers = instance->description_files;
+    if (file->wrapper && file->wrappers) guest_description_publish(file->wrappers, id.index, file->wrapper);
+}
+
+static void file_description_created(void *object, GuestFileDescription *wrapper) {
+    HostFile *file = object;
+    file->wrapper = wrapper;
+    if (file->wrappers && kernel_object_valid(file->poll_id))
+        guest_description_publish(file->wrappers, file->poll_id.index, wrapper);
+}
+
 static int file_poll_description(void *object, int create, KernelObjectId *id) {
     HostFile *file = object;
+    // An unnamed file that keeps a staging name: the description's holders say when its last
+    // reference goes (file_close).
+    if (create && !kernel_object_valid(file->poll_id) && file->unnamed) {
+        Instance *instance = kernel_current && kernel_current->process ? kernel_current->process->instance : NULL;
+        KernelDescriptionStatus *state;
+        KernelObjectId made;
+        if (instance && instance->objects) {
+            int error = kernel_description_status_create(instance->objects, 0, 0, &made, &state);
+            if (error) return error;
+            bind_description(file, instance, made);
+        }
+    }
     if (create && !kernel_object_valid(file->poll_id) && !file->owner) {
         Instance *instance = kernel_current && kernel_current->process ? kernel_current->process->instance : NULL;
         struct stat status;
         if (instance && instance->objects && !fstat(file->fd, &status) && S_ISFIFO(status.st_mode)) {
             KernelDescriptionStatus *state;
-            int error = kernel_description_status_create(instance->objects, 0, 0, &file->poll_id, &state);
+            KernelObjectId made;
+            int error = kernel_description_status_create(instance->objects, 0, 0, &made, &state);
             if (error) return error;
-            file->objects = instance->objects;
+            bind_description(file, instance, made);
             kernel_host_ready_register(instance, &file->readiness, file->poll_id, (uintptr_t)file->fd,
                                        KERNEL_HOST_READY_FILE, NULL, NULL);
 #ifdef __linux__
@@ -913,6 +951,20 @@ static int file_poll_description(void *object, int create, KernelObjectId *id) {
     }
     *id = file->poll_id;
     return kernel_object_valid(*id);
+}
+
+// A file another process sent (SCM_RIGHTS), of the instance's description `id`: what that
+// description is to every holder, its readiness for a pipe or FIFO, and an unnamed file's last
+// reference.
+static int file_join_description(void *object, Instance *instance, KernelObjectId id) {
+    HostFile *file = object;
+    if (!instance || !instance->objects || kernel_object_valid(file->poll_id)) return -LINUX_EINVAL;
+    bind_description(file, instance, id);
+    struct stat status;
+    if (!file->unnamed && !fstat(file->fd, &status) && S_ISFIFO(status.st_mode))
+        kernel_host_ready_register(instance, &file->readiness, id, (uintptr_t)file->fd, KERNEL_HOST_READY_FILE, NULL,
+                                   NULL);
+    return 0;
 }
 
 static int file_fork_prepare(void *object, int32_t child, int undo) {
@@ -930,6 +982,11 @@ static void file_close(void *object) {
     if (file->entries) closedir(file->entries);
     free(file->entry_checkpoints);
 #endif
+    if (file->unnamed && (!kernel_object_valid(file->poll_id) || kernel_object_exclusive(file->objects, file->poll_id)))
+        host_unnamed_release(file->fd);
+    if (file->wrapper && file->wrappers && kernel_object_valid(file->poll_id))
+        guest_description_forget(file->wrappers, file->poll_id.index, file->wrapper);
+    free(file->origin);
     close(file->fd);
     kernel_object_put(file->objects, file->poll_id);
     kernel_shared_epoll_host_closed(instance, file->poll_id);
@@ -1193,6 +1250,9 @@ const KernelFileOps host_file_ops = {
     .flock = file_flock,
     .lock = file_lock,
     .poll_description = file_poll_description,
+    .description = file_poll_description,
+    .join_description = file_join_description,
+    .description_created = file_description_created,
     .fork_prepare = file_fork_prepare,
     .describe = file_describe,
     .view = file_view,
@@ -1225,6 +1285,23 @@ const void *host_file_owner(const GuestFdResource *resource) {
 
 int host_file_fd(const GuestFdResource *resource) {
     return resource->ops == &host_file_ops ? ((const HostFile *)resource->metadata)->fd : -1;
+}
+
+void host_file_note_unnamed(GuestFdResource *resource, const char *origin) {
+    if (resource->ops != &host_file_ops) return;
+    HostFile *file = resource->metadata;
+    file->unnamed = host_unnamed_staged(file->fd);
+    if (file->unnamed && origin && strcmp(origin, "/")) file->origin = strdup(origin);
+}
+
+int host_file_unnamed_describe(const GuestFdResource *resource, char *out, size_t cap) {
+    if (resource->ops != &host_file_ops) return 0;
+    const HostFile *file = resource->metadata;
+    struct stat status;
+    if (!file->unnamed || !host_unnamed_staged(file->fd) || fstat(file->fd, &status)) return 0;
+    int length = snprintf(out, cap, "%s/#%llu (deleted)", file->origin ? file->origin : "",
+                          (unsigned long long)status.st_ino);
+    return length > 0 && (size_t)length < cap ? 1 : -LINUX_ENAMETOOLONG;
 }
 
 static int handoff_put(const KernelFiles *files, const GuestFdResource *resource, int share_description,
@@ -1278,15 +1355,16 @@ static int handoff_get(KernelFiles *files, struct Instance *instance, int64_t ha
     }
     int error = host_file_open((int)handle, owner, files->block, out);
     if (error) return error;
+    host_file_note_unnamed(out, NULL);
     HostFile *file = out->metadata;
     file->has_pipe_owner = has_pipe_owner;
     file->pipe_uid = pipe_uid;
     file->pipe_gid = pipe_gid;
     if (kernel_object_valid(id)) {
-        file->objects = instance->objects;
-        file->poll_id = id;
-        kernel_host_ready_register(instance, &file->readiness, id, (uintptr_t)file->fd,
-                                   KERNEL_HOST_READY_FILE, NULL, NULL);
+        bind_description(file, instance, id);
+        if (!file->unnamed) // a regular file has no readiness to watch
+            kernel_host_ready_register(instance, &file->readiness, id, (uintptr_t)file->fd,
+                                       KERNEL_HOST_READY_FILE, NULL, NULL);
     }
     return 0;
 }

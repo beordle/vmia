@@ -1992,6 +1992,50 @@ int kernel_tmpfs_memfd_create(Instance *instance, GuestFdTable *files, const Gue
     return error ? error : guest_fd_add(files, resource, flags & MEMFD_CLOEXEC ? GUEST_FD_CLOEXEC : 0);
 }
 
+int kernel_tmpfs_text_create(Instance *instance, const void *text, size_t size, unsigned flags, int64_t offset,
+                             GuestFdResource *out, KernelObjectId *id) {
+    if (!instance || !instance->tmpfs || !instance->tmpfs_rights_views || !instance->objects) return 0;
+    KernelTmpFs view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance};
+    lock(&view);
+    int mount = find_mount(&view, "/dev/shm", 1, 0), error = mount < 0 ? mount : 0;
+    KernelTmpFs *fs = error ? NULL : &instance->tmpfs_rights_views[mount];
+    if (fs && !fs->store) {
+        *fs = view;
+        fs->mount = (uint32_t)mount;
+    }
+    uint32_t index = error ? 0 : node_new(fs, (uint32_t)mount + 1, MODE_REGULAR | 0444, 0);
+    if (!error && !index) error = -LINUX_ENOSPC;
+    TmpFile *file = NULL;
+    if (!error) {
+        // Unnamed and read by no name: a memfd's detached label keeps it a file of no directory.
+        Node *node = node_at(fs, index);
+        node->memfd = 1;
+        node->seals = SEAL_SEAL;
+        node->entry = entry_new(fs, root_of(fs), "kernfs");
+        KernelOpened opened;
+        error = node->entry ? file_new(fs, index, 0, KOPEN_RDWR, &opened) : -LINUX_ENOSPC;
+        if (!error) file = opened.resource.metadata;
+        node_unref(fs, index); // the open file owns its own reference
+    }
+    int64_t written = file && size ? file_pwrite_locked(file, text, size, 0) : 0;
+    if (written < 0) error = (int)written;
+    if (file && !error) {
+        // The text is in it: the file is the one the caller had, its access and position.
+        node_at(fs, file->node)->seals |= SEAL_WRITE | SEAL_GROW | SEAL_SHRINK;
+        file->access_flags = flags & (KOPEN_ACCMODE | KOPEN_PATH);
+        file->state.flags = flags;
+        file->state.offset = offset;
+        error = promote_file(file);
+    }
+    GuestFdResource resource = file ? file_resource(file) : (GuestFdResource){0};
+    if (!error) *id = file->description;
+    unlock(&view);
+    if (error && file) file_close(file);
+    if (error) return error;
+    *out = resource;
+    return 1;
+}
+
 void kernel_tmpfs_process_exit(KernelTmpFs *fs) {
     if (!fs->store) return;
     lock(fs);

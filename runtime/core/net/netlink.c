@@ -1,4 +1,5 @@
 #include "core/net/netlink.h"
+#include "core/fd/shared_status.h"
 #include "core/errno_map.h"
 #include "core/fd/fd_events.h"
 #include "core/net/identity.h"
@@ -97,26 +98,96 @@ typedef struct {
 } LinuxRtAttr;
 _Static_assert(sizeof(LinuxRtAttr) == 4, "Linux rtattr size");
 
-typedef struct NlPacket {
-    struct NlPacket *next;
-    size_t len;
-    uint8_t data[];
-} NlPacket;
-
+// A netlink socket (core/net/uevent.h): its record, in the instance's table, which every holder of
+// its open description shares (fork, SCM_RIGHTS, exec: the record's object), or in the process's
+// own table for a process without an instance. Its replies wait in the record; hotplug events are
+// the instance's queues (KernelUevents, the camera's), which the record's cursors read.
 typedef struct {
-    KernelMutex lock;
-    KernelWaiterQueue waiters;
-    int protocol;
-    uint32_t pid;
-    uint32_t groups;
-    unsigned open_flags;
-    NlPacket *head;
-    NlPacket *tail;
-    Instance *instance;
-    KernelWakeWatch uevent_watch;
-    uint64_t camera_cursor, udev_cursor;
-    bool passcred;
+    Instance *instance; // NULL: a process without one
+    KernelNetlinkShared *table;
+    KernelObjectId id;
+    KernelNetlinkRecord *record;
+    KernelWakeWatch watch;      // with an instance's wake: what wakes its readers
+    KernelWaiterQueue waiters;  // without one
+    GuestFileDescription *wrapper;
+    int overflow; // during a request: the pool had no packet left
 } NetlinkSocket;
+
+static KernelNetlinkShared *private_table; // a process without an instance
+
+static void table_lock(const NetlinkSocket *nl) {
+    if (nl->instance) {
+        kernel_ptable_lock_word(nl->instance->processes, &nl->table->lock);
+        return;
+    }
+    uint32_t idle = 0;
+    while (!atomic_compare_exchange_weak(&nl->table->lock, &idle, 1)) idle = 0;
+}
+
+static void table_unlock(const NetlinkSocket *nl) {
+    if (nl->instance) kernel_ptable_unlock_word(&nl->table->lock);
+    else atomic_store(&nl->table->lock, 0);
+}
+
+static int waking(const NetlinkSocket *nl) { return nl->instance && nl->instance->wake; }
+
+static uint32_t *packet_next(KernelNetlinkShared *table, uint32_t index) { return &table->packets[index - 1].next; }
+
+// Under the table's lock.
+static void free_replies(KernelNetlinkShared *table, KernelNetlinkRecord *record) {
+    while (record->head) {
+        uint32_t index = record->head;
+        record->head = *packet_next(table, index);
+        *packet_next(table, index) = table->free_packet;
+        table->free_packet = index;
+    }
+    record->tail = 0;
+}
+
+static int port_taken(const KernelNetlinkShared *table, uint32_t protocol, uint32_t port, const KernelNetlinkRecord *self) {
+    for (uint32_t index = table->used; index; index = table->records[index - 1].next_used) {
+        const KernelNetlinkRecord *record = &table->records[index - 1];
+        if (record != self && record->protocol == protocol && record->port == port) return 1;
+    }
+    return 0;
+}
+
+// Linux's autobind: the process's pid when no socket of the protocol has it, else a port of its own.
+static uint32_t autobind(KernelNetlinkShared *table, uint32_t protocol, uint32_t preferred,
+                         const KernelNetlinkRecord *self) {
+    if (preferred && !port_taken(table, protocol, preferred, self)) return preferred;
+    uint32_t port;
+    do port = UINT32_C(0x80000000) | (++table->next_port & INT32_MAX);
+    while (port_taken(table, protocol, port, self));
+    return port;
+}
+
+// Under the lock: a socket that has no port gets one (autobind), as Linux binds one at its first
+// bind with port 0, send or connect: the calling process's pid when free.
+static void bind_locked(NetlinkSocket *nl) {
+    KernelNetlinkRecord *record = nl->record;
+    if (record->port) return;
+    uint32_t pid = kernel_current && kernel_current->process ? (uint32_t)kernel_current->process->pid : 0;
+    record->port = autobind(nl->table, record->protocol, pid, record);
+}
+
+// Under the lock: the records whose object is gone (the last holder closed it, or its process
+// ended) let go of their replies and their ports.
+static void reap_locked(NetlinkSocket *nl) {
+    KernelNetlinkShared *table = nl->table;
+    uint32_t *link = &table->used;
+    while (*link) {
+        KernelNetlinkRecord *record = &table->records[*link - 1];
+        int gone = nl->instance ? !kernel_object_live(nl->instance->objects, record->id) : !kernel_object_valid(record->id);
+        if (!gone) {
+            link = &record->next_used;
+            continue;
+        }
+        *link = record->next_used;
+        free_replies(table, record);
+        *record = (KernelNetlinkRecord){0};
+    }
+}
 
 static inline size_t nl_align4(size_t n) { return (n + 3u) & ~(size_t)3u; }
 
@@ -147,15 +218,29 @@ static void nlb_add_attr(NlBuilder *b, uint16_t type, const void *val, size_t vl
     nlb_pad4(b);
 }
 
+// Under the lock: one reply on the socket's queue. A pool with no packet left marks the request
+// (overflow), which then fails with ENOBUFS as a full receive buffer does.
 static void nl_enqueue(NetlinkSocket *nl, const void *data, size_t len) {
-    NlPacket *pkt = malloc(sizeof(*pkt) + len);
-    if (!pkt) return;
-    pkt->next = NULL;
-    pkt->len = len;
-    memcpy(pkt->data, data, len);
-    if (nl->tail) nl->tail->next = pkt;
-    else nl->head = pkt;
-    nl->tail = pkt;
+    KernelNetlinkShared *table = nl->table;
+    if (nl->overflow || len > KERNEL_NETLINK_PACKET) {
+        nl->overflow = 1;
+        return;
+    }
+    uint32_t index = table->free_packet;
+    if (index) table->free_packet = *packet_next(table, index);
+    else if (table->packets_used < KERNEL_NETLINK_PACKETS) index = ++table->packets_used;
+    if (!index) {
+        nl->overflow = 1;
+        return;
+    }
+    KernelNetlinkPacket *packet = &table->packets[index - 1];
+    packet->next = 0;
+    packet->length = (uint32_t)len;
+    memcpy(packet->bytes, data, len);
+    KernelNetlinkRecord *record = nl->record;
+    if (record->tail) *packet_next(table, record->tail) = index;
+    else record->head = index;
+    record->tail = index;
 }
 
 // The guest's interfaces, addresses and routes are its network identity's (core/net/identity.h).
@@ -271,15 +356,23 @@ static void emit_done(NetlinkSocket *nl, uint32_t seq, uint32_t pid) {
     nl_enqueue(nl, &done, sizeof(done));
 }
 
+static void notify_readers(NetlinkSocket *nl) {
+    if (waking(nl)) kernel_wake_notify(nl->instance->wake, &nl->record->readable, GUEST_EVENT_IN);
+    else kernel_wq_notify(&nl->waiters, GUEST_EVENT_IN);
+}
+
 static int nl_handle_request(NetlinkSocket *nl, const void *buf, size_t len) {
     if (len < sizeof(LinuxNlMsgHdr)) return -LINUX_EINVAL;
     LinuxNlMsgHdr req;
     memcpy(&req, buf, sizeof(req));
     uint32_t seq = req.nlmsg_seq;
-    uint32_t pid = nl->pid;
 
-    kernel_mutex_lock(&nl->lock);
-    if (nl->protocol == LINUX_NETLINK_ROUTE) {
+    table_lock(nl);
+    bind_locked(nl);
+    KernelNetlinkRecord *record = nl->record;
+    uint32_t pid = record->port, tail = record->tail;
+    nl->overflow = 0;
+    if (record->protocol == LINUX_NETLINK_ROUTE) {
         // The family a dump asks for (struct rtgen_family, or the first byte of the message
         // that takes its place); AF_UNSPEC is every family.
         uint8_t family = len > sizeof(req) ? ((const uint8_t *)buf)[sizeof(req)] : 0;
@@ -301,8 +394,24 @@ static int nl_handle_request(NetlinkSocket *nl, const void *buf, size_t len) {
             emit_done(nl, seq, pid);
         }
     }
-    kernel_mutex_unlock(&nl->lock);
-    kernel_wq_notify(&nl->waiters, GUEST_EVENT_IN);
+    int overflow = nl->overflow;
+    if (overflow) {
+        // What this request queued goes again: the replies before it stay.
+        KernelNetlinkShared *table = nl->table;
+        uint32_t first = tail ? *packet_next(table, tail) : record->head;
+        if (tail) *packet_next(table, tail) = 0;
+        else record->head = 0;
+        record->tail = tail;
+        while (first) {
+            uint32_t next = *packet_next(table, first);
+            *packet_next(table, first) = table->free_packet;
+            table->free_packet = first;
+            first = next;
+        }
+    }
+    table_unlock(nl);
+    if (overflow) return -LINUX_ENOBUFS;
+    notify_readers(nl);
     return (int)len;
 }
 
@@ -314,9 +423,12 @@ static uint64_t udev_head(Instance *instance) {
     return head;
 }
 
+static int hotplug(const NetlinkSocket *nl) {
+    return nl->instance && nl->instance->uevents && nl->record->protocol == LINUX_NETLINK_KOBJECT_UEVENT;
+}
+
 static int udev_publish(NetlinkSocket *nl, const void *data, size_t len, const void *addr, uint32_t addrlen) {
-    if (!nl->instance || !nl->instance->uevents || !addr || addrlen < sizeof(LinuxSockaddrNl))
-        return -LINUX_EOPNOTSUPP;
+    if (!hotplug(nl) || !addr || addrlen < sizeof(LinuxSockaddrNl)) return -LINUX_EOPNOTSUPP;
     LinuxSockaddrNl address;
     memcpy(&address, addr, sizeof(address));
     if (address.nl_family != LINUX_AF_NETLINK ||
@@ -327,11 +439,15 @@ static int udev_publish(NetlinkSocket *nl, const void *data, size_t len, const v
         return -LINUX_EPERM;
     if (len < 40 || len > KERNEL_UDEV_MESSAGE_MAX || memcmp(data, "libudev", 8))
         return -LINUX_EINVAL;
+    table_lock(nl);
+    bind_locked(nl);
+    uint32_t port = nl->record->port;
+    table_unlock(nl);
     Instance *instance = nl->instance;
     KernelUevents *queue = instance->uevents;
     kernel_ptable_lock_word(instance->processes, &queue->lock);
     KernelUdevPacket *packet = &queue->packets[queue->head % KERNEL_UDEV_PACKETS];
-    packet->port = nl->pid;
+    packet->port = port;
     packet->pid = (uint32_t)kernel_current->process->pid;
     packet->destination = address.nl_pid;
     packet->length = (uint32_t)len;
@@ -342,45 +458,50 @@ static int udev_publish(NetlinkSocket *nl, const void *data, size_t len, const v
     return (int)len;
 }
 
-// Under queue->lock. A private daemon-to-worker message is invisible to other sockets.
-static int udev_next_locked(NetlinkSocket *nl, const KernelUevents *queue) {
-    if (queue->head - nl->udev_cursor > KERNEL_UDEV_PACKETS) {
-        nl->udev_cursor = queue->head - KERNEL_UDEV_PACKETS;
+// Under the socket's lock and queue->lock. A private daemon-to-worker message is invisible to
+// other sockets.
+static int udev_next_locked(KernelNetlinkRecord *record, const KernelUevents *queue) {
+    if (queue->head - record->udev_cursor > KERNEL_UDEV_PACKETS) {
+        record->udev_cursor = queue->head - KERNEL_UDEV_PACKETS;
         return -LINUX_ENOBUFS;
     }
-    while (nl->udev_cursor < queue->head) {
-        const KernelUdevPacket *packet = &queue->packets[nl->udev_cursor % KERNEL_UDEV_PACKETS];
-        if (packet->destination ? packet->destination == nl->pid : (nl->groups & 2) != 0) return 0;
-        ++nl->udev_cursor;
+    while (record->udev_cursor < queue->head) {
+        const KernelUdevPacket *packet = &queue->packets[record->udev_cursor % KERNEL_UDEV_PACKETS];
+        if (packet->destination ? packet->destination == record->port : (record->groups & 2) != 0) return 0;
+        ++record->udev_cursor;
     }
     return -LINUX_EAGAIN;
 }
 
+// Under the socket's lock.
 static bool udev_pending(NetlinkSocket *nl) {
     Instance *instance = nl->instance;
     KernelUevents *queue = instance->uevents;
+    KernelNetlinkRecord *record = nl->record;
     kernel_ptable_lock_word(instance->processes, &queue->lock);
-    uint64_t cursor = nl->udev_cursor;
-    bool pending = udev_next_locked(nl, queue) != -LINUX_EAGAIN;
-    if (queue->head - cursor > KERNEL_UDEV_PACKETS) nl->udev_cursor = cursor;
+    uint64_t cursor = record->udev_cursor;
+    bool pending = udev_next_locked(record, queue) != -LINUX_EAGAIN;
+    if (queue->head - cursor > KERNEL_UDEV_PACKETS) record->udev_cursor = cursor;
     kernel_ptable_unlock_word(&queue->lock);
     return pending;
 }
 
+// Under the socket's lock.
 static int udev_receive(NetlinkSocket *nl, void *buf, size_t len, bool peek, size_t *full_len,
                         uint32_t *sender, uint32_t *groups, uint32_t *credential_pid) {
     Instance *instance = nl->instance;
     KernelUevents *queue = instance->uevents;
+    KernelNetlinkRecord *record = nl->record;
     kernel_ptable_lock_word(instance->processes, &queue->lock);
-    int error = udev_next_locked(nl, queue);
+    int error = udev_next_locked(record, queue);
     if (!error) {
-        const KernelUdevPacket *packet = &queue->packets[nl->udev_cursor % KERNEL_UDEV_PACKETS];
+        const KernelUdevPacket *packet = &queue->packets[record->udev_cursor % KERNEL_UDEV_PACKETS];
         *full_len = packet->length;
         *sender = packet->port;
         *groups = packet->destination ? 0 : 2;
         if (credential_pid) *credential_pid = packet->pid;
         if (len) memcpy(buf, packet->bytes, *full_len < len ? *full_len : len);
-        if (!peek) ++nl->udev_cursor;
+        if (!peek) ++record->udev_cursor;
     }
     kernel_ptable_unlock_word(&queue->lock);
     return error;
@@ -388,26 +509,28 @@ static int udev_receive(NetlinkSocket *nl, void *buf, size_t len, bool peek, siz
 
 static int64_t nl_read_pkt(NetlinkSocket *nl, void *buf, size_t len, uint32_t flags,
                            void *addr, uint32_t *addrlen, uint32_t *credential_pid) {
-    kernel_mutex_lock(&nl->lock);
-    NlPacket *pkt = nl->head;
+    table_lock(nl);
+    KernelNetlinkRecord *record = nl->record;
+    KernelNetlinkShared *table = nl->table;
+    uint32_t index = record->head;
     size_t full_len = 0, copy = 0;
     uint32_t groups = 0, sender = 0;
-    if (!pkt && nl->uevent_watch.point &&
-        (!(nl->groups & 1) || !kernel_camera_event_pending(nl->instance, nl->camera_cursor))) {
+    if (!index && hotplug(nl) &&
+        (!(record->groups & 1) || !kernel_camera_event_pending(nl->instance, record->camera_cursor))) {
         int error = udev_receive(nl, buf, len, (flags & 2u) != 0, &full_len, &sender, &groups, credential_pid);
         if (error) {
-            kernel_mutex_unlock(&nl->lock);
+            table_unlock(nl);
             return error;
         }
         copy = full_len < len ? full_len : len;
-    } else if (!pkt) {
+    } else if (!index) {
         uint64_t sequence;
         bool present;
-        int error = nl->uevent_watch.point && (nl->groups & 1)
-            ? kernel_camera_event_read(nl->instance, &nl->camera_cursor, &sequence, &present, (flags & 2u) != 0)
+        int error = hotplug(nl) && (record->groups & 1)
+            ? kernel_camera_event_read(nl->instance, &record->camera_cursor, &sequence, &present, (flags & 2u) != 0)
             : -LINUX_EAGAIN;
         if (error) {
-            kernel_mutex_unlock(&nl->lock);
+            table_unlock(nl);
             return error;
         }
         static const char device[] = "/" KERNEL_CAMERA_SYSFS_PATH;
@@ -418,7 +541,7 @@ static int64_t nl_read_pkt(NetlinkSocket *nl, void *buf, size_t len, uint32_t fl
             "MAJOR=81%cMINOR=0%cDRIVER=uvcvideo%cSEQNUM=%" PRIu64,
             action, device, 0, action, 0, device, 0, 0, 0, 0, 0, 0, sequence);
         if (size < 0 || (size_t)size >= sizeof(frame)) {
-            kernel_mutex_unlock(&nl->lock);
+            table_unlock(nl);
             return -LINUX_EOVERFLOW;
         }
         full_len = (size_t)size + 1;
@@ -426,16 +549,18 @@ static int64_t nl_read_pkt(NetlinkSocket *nl, void *buf, size_t len, uint32_t fl
         if (copy) memcpy(buf, frame, copy);
         groups = 1;
     } else {
-        full_len = pkt->len;
+        KernelNetlinkPacket *packet = &table->packets[index - 1];
+        full_len = packet->length;
         copy = full_len < len ? full_len : len;
-        if (copy) memcpy(buf, pkt->data, copy);
+        if (copy) memcpy(buf, packet->bytes, copy);
         if (!(flags & 2u)) { // !MSG_PEEK
-            nl->head = pkt->next;
-            if (!nl->head) nl->tail = NULL;
-            free(pkt);
+            record->head = packet->next;
+            if (!record->head) record->tail = 0;
+            packet->next = table->free_packet;
+            table->free_packet = index;
         }
     }
-    kernel_mutex_unlock(&nl->lock);
+    table_unlock(nl);
     if (addr && addrlen) {
         LinuxSockaddrNl src = {.nl_family = LINUX_AF_NETLINK, .nl_pid = sender, .nl_groups = groups};
         uint32_t cap = *addrlen < sizeof(src) ? *addrlen : (uint32_t)sizeof(src);
@@ -459,8 +584,8 @@ static int nl_sendto(void *obj, const void *buf, size_t len, uint32_t flags,
                      const void *addr, uint32_t addrlen) {
     (void)flags;
     NetlinkSocket *nl = obj;
-    return nl->protocol == LINUX_NETLINK_KOBJECT_UEVENT ? udev_publish(nl, buf, len, addr, addrlen)
-                                                       : nl_handle_request(nl, buf, len);
+    return nl->record->protocol == LINUX_NETLINK_KOBJECT_UEVENT ? udev_publish(nl, buf, len, addr, addrlen)
+                                                               : nl_handle_request(nl, buf, len);
 }
 
 static int64_t nl_recvfrom(void *obj, void *buf, size_t len, uint32_t flags,
@@ -474,21 +599,33 @@ static int nl_bind(void *obj, const void *addr, uint32_t addrlen) {
     memcpy(&sa, addr, sizeof(sa));
     if (sa.nl_family != LINUX_AF_NETLINK) return -LINUX_EAFNOSUPPORT;
     NetlinkSocket *nl = obj;
-    kernel_mutex_lock(&nl->lock);
-    if (sa.nl_pid) nl->pid = sa.nl_pid;
-    if (nl->uevent_watch.point && (sa.nl_groups & 1) && !(nl->groups & 1))
-        nl->camera_cursor = kernel_camera_event_head(nl->instance);
-    if (nl->uevent_watch.point && (sa.nl_groups & 2) && !(nl->groups & 2))
-        nl->udev_cursor = udev_head(nl->instance);
-    nl->groups = sa.nl_groups;
-    kernel_mutex_unlock(&nl->lock);
-    return 0;
+    uint64_t camera = hotplug(nl) ? kernel_camera_event_head(nl->instance) : 0;
+    uint64_t udev = hotplug(nl) ? udev_head(nl->instance) : 0;
+    table_lock(nl);
+    KernelNetlinkRecord *record = nl->record;
+    int error = 0;
+    // A port of the instance's is one socket's (Linux's port ids are unique per protocol).
+    if (!sa.nl_pid) bind_locked(nl);
+    else if (sa.nl_pid != record->port) {
+        if (record->port) error = -LINUX_EINVAL; // bound already, to another port
+        else if (port_taken(nl->table, record->protocol, sa.nl_pid, record)) error = -LINUX_EADDRINUSE;
+        else record->port = sa.nl_pid;
+    }
+    if (!error) {
+        if (hotplug(nl) && (sa.nl_groups & 1) && !(record->groups & 1)) record->camera_cursor = camera;
+        if (hotplug(nl) && (sa.nl_groups & 2) && !(record->groups & 2)) record->udev_cursor = udev;
+        record->groups = sa.nl_groups;
+    }
+    table_unlock(nl);
+    return error;
 }
 
 static int nl_getsockname(void *obj, void *addr, uint32_t *addrlen) {
     if (!addr || !addrlen) return -LINUX_EFAULT;
     NetlinkSocket *nl = obj;
-    LinuxSockaddrNl sa = {.nl_family = LINUX_AF_NETLINK, .nl_pid = nl->pid, .nl_groups = nl->groups};
+    table_lock(nl);
+    LinuxSockaddrNl sa = {.nl_family = LINUX_AF_NETLINK, .nl_pid = nl->record->port, .nl_groups = nl->record->groups};
+    table_unlock(nl);
     uint32_t copy = *addrlen < sizeof(sa) ? *addrlen : (uint32_t)sizeof(sa);
     if (copy) memcpy(addr, &sa, copy);
     *addrlen = sizeof(sa);
@@ -497,50 +634,90 @@ static int nl_getsockname(void *obj, void *addr, uint32_t *addrlen) {
 
 static uint32_t nl_poll_mask(void *obj) {
     NetlinkSocket *nl = obj;
-    if (nl->uevent_watch.point) kernel_wake_arm(nl->instance->wake, nl->uevent_watch.point);
-    kernel_mutex_lock(&nl->lock);
-    bool camera = nl->uevent_watch.point && (nl->groups & 1) &&
-                  kernel_camera_event_pending(nl->instance, nl->camera_cursor);
-    bool udev = nl->uevent_watch.point && udev_pending(nl);
+    if (waking(nl)) kernel_wake_arm(nl->instance->wake, nl->watch.point);
+    table_lock(nl);
+    KernelNetlinkRecord *record = nl->record;
+    bool camera = hotplug(nl) && (record->groups & 1) &&
+                  kernel_camera_event_pending(nl->instance, record->camera_cursor);
+    bool udev = hotplug(nl) && udev_pending(nl);
     uint32_t mask = GUEST_EVENT_OUT | GUEST_EVENT_WRNORM;
-    if (nl->head || camera || udev) mask |= GUEST_EVENT_IN | GUEST_EVENT_RDNORM;
-    kernel_mutex_unlock(&nl->lock);
+    if (record->head || camera || udev) mask |= GUEST_EVENT_IN | GUEST_EVENT_RDNORM;
+    table_unlock(nl);
     return mask;
 }
 
 static KernelWaiterQueue *nl_wait_queue(void *obj, int for_write) {
     (void)for_write;
     NetlinkSocket *nl = obj;
-    return nl->uevent_watch.point ? &nl->uevent_watch.queue : &nl->waiters;
+    return waking(nl) ? &nl->watch.queue : &nl->waiters;
 }
 
-static int nl_get_flags(void *obj) { return (int)((NetlinkSocket *)obj)->open_flags; }
+static int nl_get_flags(void *obj) {
+    NetlinkSocket *nl = obj;
+    table_lock(nl);
+    int flags = (int)nl->record->flags;
+    table_unlock(nl);
+    return flags;
+}
+
 static int nl_set_flags(void *obj, unsigned flags) {
     NetlinkSocket *nl = obj;
-    nl->open_flags = KOPEN_RDWR | (flags & KOPEN_NONBLOCK);
+    table_lock(nl);
+    nl->record->flags = KOPEN_RDWR | (flags & KOPEN_NONBLOCK);
+    table_unlock(nl);
     return 0;
 }
 
 static int nl_stat(void *obj, KernelStat *out) {
+    NetlinkSocket *nl = obj;
     memset(out, 0, sizeof(*out));
-    out->ino = (uint64_t)(uintptr_t)obj;
+    // One inode per socket, whichever process looks: its object's.
+    out->ino = nl->instance ? (uint64_t)nl->id.index << 32 | nl->id.generation : (uint64_t)(uintptr_t)nl->record;
     out->mode = 0140777u;
     out->nlink = 1;
     out->blksize = 4096;
     return 0;
 }
 
+static void nl_description_created(void *obj, GuestFileDescription *wrapper) {
+    NetlinkSocket *nl = obj;
+    nl->wrapper = wrapper;
+    if (nl->instance && nl->instance->description_files)
+        guest_description_publish(nl->instance->description_files, nl->id.index, wrapper);
+}
+
+static int nl_fork_prepare(void *obj, int32_t child, int undo) {
+    NetlinkSocket *nl = obj;
+    return nl->instance ? kernel_object_hold(nl->instance->objects, nl->id, child, undo) : 0;
+}
+
+// A process of the instance's: the socket's description is the instance's from the start
+// (KernelFileOps.share, KERNEL_REMADE_BY_NETLINK).
+static int nl_share(void *obj, int create, KernelObjectId *id, uint64_t *identity) {
+    (void)create;
+    NetlinkSocket *nl = obj;
+    if (!nl->instance) return 0;
+    *id = nl->id;
+    *identity = 0;
+    return 1;
+}
+
 static void nl_close(void *obj) {
     NetlinkSocket *nl = obj;
-    if (nl->uevent_watch.point) kernel_wake_unwatch(nl->instance->wake, &nl->uevent_watch);
-    NlPacket *p = nl->head;
-    while (p) {
-        NlPacket *next = p->next;
-        free(p);
-        p = next;
+    if (waking(nl)) kernel_wake_unwatch(nl->instance->wake, &nl->watch);
+    if (nl->instance) {
+        if (nl->wrapper && nl->instance->description_files)
+            guest_description_forget(nl->instance->description_files, nl->id.index, nl->wrapper);
+        kernel_object_put(nl->instance->objects, nl->id);
+    } else {
+        table_lock(nl);
+        nl->record->id = (KernelObjectId){0}; // gone: reaped below
+        table_unlock(nl);
     }
+    table_lock(nl);
+    reap_locked(nl);
+    table_unlock(nl);
     kernel_wq_destroy(&nl->waiters);
-    kernel_mutex_destroy(&nl->lock);
     free(nl);
 }
 
@@ -550,18 +727,21 @@ static int nl_describe(void *obj, char *out, size_t cap) {
 
 static int nl_snapshot(void *obj, SnapshotWriter *out) {
     NetlinkSocket *nl = obj;
-    if (nl->protocol == LINUX_NETLINK_KOBJECT_UEVENT) {
+    table_lock(nl);
+    KernelNetlinkRecord record = *nl->record;
+    table_unlock(nl);
+    if (record.protocol == LINUX_NETLINK_KOBJECT_UEVENT) {
         snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_UEVENT);
-        snapshot_put_u32(out, nl->pid);
-        snapshot_put_u32(out, nl->groups);
-        snapshot_put_u8(out, nl->passcred);
+        snapshot_put_u32(out, record.port);
+        snapshot_put_u32(out, record.groups);
+        snapshot_put_u8(out, (uint8_t)record.passcred);
     } else snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_CLOSED);
-    snapshot_put_u32(out, nl->open_flags);
+    snapshot_put_u32(out, record.flags);
     return out->error;
 }
 
 static const KernelFileOps netlink_ops = {
-    .scope = KSCOPE_PROCESS,
+    .scope = KSCOPE_INSTANCE,
     .read = nl_read,
     .write = nl_write,
     .poll_mask = nl_poll_mask,
@@ -575,22 +755,27 @@ static const KernelFileOps netlink_ops = {
     .getsockname = nl_getsockname,
     .describe = nl_describe,
     .snapshot = nl_snapshot,
+    .description_created = nl_description_created,
+    .fork_prepare = nl_fork_prepare,
+    .share = nl_share,
+    .remade_by = KERNEL_REMADE_BY_NETLINK,
     .close = nl_close,
 };
 
 int kernel_netlink_protocol(const GuestFdResource *file) {
     if (file->ops != &netlink_ops) return -LINUX_ENOPROTOOPT;
-    return ((const NetlinkSocket *)file->metadata)->protocol;
+    const NetlinkSocket *nl = file->metadata;
+    return (int)nl->record->protocol; // set once, when the socket is made
 }
 
 int kernel_netlink_passcred(const GuestFdResource *file, int value) {
     if (file->ops != &netlink_ops) return -LINUX_ENOPROTOOPT;
     NetlinkSocket *nl = file->metadata;
-    if (nl->protocol != LINUX_NETLINK_KOBJECT_UEVENT) return -LINUX_ENOPROTOOPT;
-    kernel_mutex_lock(&nl->lock);
-    if (value >= 0) nl->passcred = value != 0;
-    int enabled = nl->passcred;
-    kernel_mutex_unlock(&nl->lock);
+    if (nl->record->protocol != LINUX_NETLINK_KOBJECT_UEVENT) return -LINUX_ENOPROTOOPT;
+    table_lock(nl);
+    if (value >= 0) nl->record->passcred = value != 0;
+    int enabled = (int)nl->record->passcred;
+    table_unlock(nl);
     return enabled;
 }
 
@@ -600,30 +785,85 @@ int64_t kernel_netlink_recvmsg(const GuestFdResource *file, void *buf, size_t le
     return nl_read_pkt(file->metadata, buf, len, flags, addr, addrlen, pid);
 }
 
-static int nl_open(Instance *instance, int protocol, unsigned open_flags, uint32_t pid,
-                   uint32_t groups, GuestFdResource *out) {
+// This process's socket of record `id` of `table`, which it holds; what wakes its readers.
+static NetlinkSocket *nl_wrap(Instance *instance, KernelNetlinkShared *table, KernelObjectId id) {
     NetlinkSocket *nl = calloc(1, sizeof(*nl));
-    if (!nl) return -LINUX_ENOMEM;
-    kernel_mutex_init(&nl->lock);
+    if (!nl) return NULL;
+    *nl = (NetlinkSocket){.instance = instance, .table = table, .id = id, .record = &table->records[id.index]};
     kernel_wq_init(&nl->waiters);
-    nl->protocol = protocol;
-    nl->pid = pid;
-    nl->groups = groups;
-    nl->open_flags = KOPEN_RDWR | (open_flags & KOPEN_NONBLOCK);
-    if (protocol == LINUX_NETLINK_KOBJECT_UEVENT && instance && instance->uevents && instance->wake) {
-        nl->instance = instance;
-        KernelUevents *queue = instance->uevents;
-        kernel_ptable_lock_word(instance->processes, &queue->lock);
-        if (!pid) nl->pid = UINT32_C(0x80000000) | ++queue->next_port;
-        else if ((pid & UINT32_C(0x80000000)) && (pid & INT32_MAX) > queue->next_port)
-            queue->next_port = pid & INT32_MAX;
-        nl->udev_cursor = queue->head;
-        kernel_ptable_unlock_word(&queue->lock);
-        nl->camera_cursor = kernel_camera_event_head(instance);
-        kernel_wake_watch(instance->wake, &nl->uevent_watch, &instance->uevents->changed);
+    if (waking(nl)) {
+        KernelWakePoint *point = hotplug(nl) ? &instance->uevents->changed : &nl->record->readable;
+        kernel_wake_watch(instance->wake, &nl->watch, point);
+    }
+    return nl;
+}
+
+// A new socket: its record, its port (`port`, a restored one, or 0: none until it binds), its
+// cursors at the queues' heads.
+static int nl_open(Instance *instance, int protocol, unsigned open_flags, uint32_t port, uint32_t groups,
+                   uint32_t passcred, GuestFdResource *out) {
+    if (!instance || !instance->netlink || !instance->objects) instance = NULL;
+    KernelNetlinkShared *table = instance ? instance->netlink : private_table;
+    if (!table && !(table = private_table = calloc(1, sizeof(*private_table)))) return -LINUX_ENOMEM;
+    KernelObjectId id = {0};
+    if (instance) {
+        const KernelObjectKey key = {.kind = KERNEL_OBJECT_NETLINK};
+        int error = kernel_object_get(instance->objects, &key, &id);
+        if (error) return error;
+    }
+    int hotplug_events = instance && instance->uevents && protocol == LINUX_NETLINK_KOBJECT_UEVENT;
+    uint64_t camera = hotplug_events ? kernel_camera_event_head(instance) : 0;
+    uint64_t udev = hotplug_events ? udev_head(instance) : 0;
+    NetlinkSocket probe = {.instance = instance, .table = table};
+    table_lock(&probe);
+    reap_locked(&probe);
+    if (!instance) {
+        // A process's own table: the first free record.
+        for (uint32_t index = 1; index < KERNEL_OBJECTS && !id.index; ++index)
+            if (!kernel_object_valid(table->records[index].id)) id = (KernelObjectId){.index = index, .generation = 1};
+    }
+    int error = id.index ? 0 : -LINUX_ENFILE;
+    if (!error) {
+        KernelNetlinkRecord *record = &table->records[id.index];
+        *record = (KernelNetlinkRecord){.id = id, .protocol = (uint32_t)protocol, .groups = groups,
+                                        .flags = KOPEN_RDWR | (open_flags & KOPEN_NONBLOCK), .passcred = passcred,
+                                        .udev_cursor = udev, .camera_cursor = camera, .next_used = table->used};
+        record->port = port && !port_taken(table, (uint32_t)protocol, port, record) ? port : 0;
+        table->used = id.index + 1;
+    }
+    table_unlock(&probe);
+    NetlinkSocket *nl = error ? NULL : nl_wrap(instance, table, id);
+    if (!error && !nl) error = -LINUX_ENOMEM;
+    if (error) {
+        if (instance && id.index) kernel_object_put(instance->objects, id);
+        else if (id.index) table->records[id.index].id = (KernelObjectId){0};
+        return error;
     }
     *out = (GuestFdResource){.metadata = nl, .kind = GUEST_FILE_KERNEL, .ops = &netlink_ops};
     return 0;
+}
+
+int kernel_netlink_adopt(Instance *instance, KernelObjectId id, GuestFdResource *out) {
+    if (!instance || !instance->netlink || !instance->objects || !id.index || id.index >= KERNEL_OBJECTS ||
+        !kernel_object_held(instance->objects, id, instance->processes->self))
+        return -LINUX_ESTALE;
+    KernelNetlinkShared *table = instance->netlink;
+    NetlinkSocket probe = {.instance = instance, .table = table};
+    table_lock(&probe);
+    int same = kernel_object_same(table->records[id.index].id, id);
+    table_unlock(&probe);
+    NetlinkSocket *nl = same ? nl_wrap(instance, table, id) : NULL;
+    if (!nl) return same ? -LINUX_ENOMEM : -LINUX_ESTALE;
+    *out = (GuestFdResource){.metadata = nl, .kind = GUEST_FILE_KERNEL, .ops = &netlink_ops};
+    return 0;
+}
+
+void kernel_netlink_reap(Instance *instance) {
+    if (!instance || !instance->netlink || !instance->objects) return;
+    NetlinkSocket probe = {.instance = instance, .table = instance->netlink};
+    table_lock(&probe);
+    reap_locked(&probe);
+    table_unlock(&probe);
 }
 
 static int uevent_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, GuestFdResource *out) {
@@ -632,19 +872,16 @@ static int uevent_restore(KernelSnapshotRestore *restore, uint32_t version, Snap
     uint8_t passcred = snapshot_get_u8(in);
     uint32_t flags = snapshot_get_u32(in);
     if (in->error || passcred > 1 || (flags & ~(KOPEN_RDWR | KOPEN_NONBLOCK))) return -LINUX_EINVAL;
-    int error = nl_open(restore->process->instance, LINUX_NETLINK_KOBJECT_UEVENT, flags, pid, groups, out);
-    if (!error) ((NetlinkSocket *)out->metadata)->passcred = passcred;
-    return error;
+    return nl_open(restore->process->instance, LINUX_NETLINK_KOBJECT_UEVENT, flags, pid, groups, passcred, out);
 }
 
 const KernelSnapshotFileKind kernel_uevent_snapshot_kind = {KERNEL_SNAPSHOT_FILE_UEVENT, 0, uevent_restore, NULL};
 
-int kernel_netlink_create(GuestFdTable *table, int protocol, unsigned open_flags, uint32_t default_pid) {
+int kernel_netlink_create(GuestFdTable *table, int protocol, unsigned open_flags) {
     if (protocol != LINUX_NETLINK_ROUTE && protocol != LINUX_NETLINK_KOBJECT_UEVENT)
         return -LINUX_EPROTONOSUPPORT;
-    Instance *instance = kernel_current && kernel_current->process ? kernel_current->process->instance : NULL;
+    KernelProcess *process = kernel_current ? kernel_current->process : NULL;
     GuestFdResource resource;
-    uint32_t pid = protocol == LINUX_NETLINK_KOBJECT_UEVENT && instance ? 0 : default_pid ? default_pid : 1;
-    int error = nl_open(instance, protocol, open_flags, pid, 0, &resource);
+    int error = nl_open(process ? process->instance : NULL, protocol, open_flags, 0, 0, 0, &resource);
     return error ? error : guest_fd_add(table, resource, (open_flags & KOPEN_CLOEXEC) ? GUEST_FD_CLOEXEC : 0);
 }

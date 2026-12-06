@@ -73,6 +73,7 @@ struct Instance {
     KernelProcessTable *processes;
     KernelCamera *camera;
     KernelUevents *uevents;
+    KernelNetlinkShared *netlink; // its netlink sockets (core/net/uevent.h); NULL: each process's own
     // One operation on the instance's loopback network (core/net/loopback.h), which the
     // implementation applies to its table (kernel_loopback_apply) under its lock. NULL where the
     // instance has none: internet sockets are then the host's as they are, on its loopback.
@@ -227,6 +228,7 @@ typedef struct {
     KernelSharedSockets inet_sockets;
     KernelCamera camera;
     KernelUevents uevents;
+    KernelNetlinkShared netlink; // transient, as the uevents
     KernelPerfShared perf; // transient: a snapshot refuses while it holds an event
     // Transient, and last: see above.
     KernelChannelPayloads payloads;

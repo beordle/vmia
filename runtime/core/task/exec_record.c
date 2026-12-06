@@ -42,7 +42,7 @@ enum {
     FILE_SIGNALFD,    // u64 mask and u8 nonblock, reading the child's own signals
     FILE_FIFO,        // a shared FIFO endpoint: u32 index, u32 generation
     FILE_SOCKET,      // a native socket: u32 packet index, then the guest socket state
-    FILE_STATUS,      // a shared file (core/fd/shared_status.h): u32 maker, u32 mount, u32 index, u32 generation
+    FILE_STATUS,      // a shared file (KernelFileOps.share): u32 maker, u32 mount, u32 index, u32 generation, u64 identity
 };
 
 static int emit(void *context, const void *data, size_t size) {
@@ -122,6 +122,7 @@ static int put_file(KernelHandoff *handoff, const KernelFiles *files, const Gues
             snapshot_put_u32(out, shared.mount);
             snapshot_put_u32(out, shared.id.index);
             snapshot_put_u32(out, shared.id.generation);
+            snapshot_put_u64(out, shared.identity);
             return 1;
         }
         if (kernel_signalfd_is_resource(*resource)) { // a process outside an instance
@@ -287,6 +288,7 @@ static int get_file(SnapshotReader *in, KernelFiles *files, KernelProcess *proce
         shared.mount = snapshot_get_u32(in);
         shared.id.index = snapshot_get_u32(in);
         shared.id.generation = snapshot_get_u32(in);
+        shared.identity = snapshot_get_u64(in);
         return in->error ? in->error : kernel_shared_file_adopt(files, process, &shared, out);
     }
     case FILE_EVENT: {

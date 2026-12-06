@@ -27,6 +27,7 @@ struct KernelEpollRegistry;
 struct GuestFdResource;
 struct GuestMemory;
 struct GuestIOVec;
+struct Instance;
 typedef struct GuestFdTable GuestFdTable;
 typedef struct GuestFileDescription GuestFileDescription;
 typedef struct GuestFdResource GuestFdResource;
@@ -125,12 +126,24 @@ typedef struct KernelFileOps {
     struct KernelWaiterQueue *(*wait_queue)(void *obj, int for_write);
     // An instance identity for a pollable host description. A lookup never creates it.
     int (*poll_description)(void *obj, int create, KernelObjectId *id);
-    // A file that is nothing but what it is and its status flags (core/fd/shared_status.h): the
-    // instance's open file description of it, made when it has none and `create` is set (1 with
-    // *id, 0 without one, or a negative errno), and what makes the file again in a process the
+    // A file that another process makes again from its instance description and what it is (core/
+    // fd/shared_status.h: a device of /dev, a signalfd; core/fs/kernfs.c: a generated file): the
+    // description, made when it has none and `create` is set (1 with *id, 0 without one, or a
+    // negative errno), what the file is where its description does not say (*identity: a generated
+    // file's inode number; 0 for the others), and what makes the file again in a process the
     // description goes to (KERNEL_REMADE_BY_*). Optional: such a file stays its process's own.
-    int (*share)(void *obj, int create, KernelObjectId *id);
+    int (*share)(void *obj, int create, KernelObjectId *id, uint64_t *identity);
     uint8_t remade_by;
+    // A host file travels in SCM_RIGHTS as its host handle (core/net/unix_socket.c) and, where its
+    // open file description is the instance's (core/instance/object.h: what fork shares, flags and
+    // readiness that every holder sees, an unnamed file's last reference), with that description, so
+    // that the receiver's file is that description again. `description` gives it, made with
+    // `create` when the file keeps one (1 with *id; 0 for a file whose description stays its
+    // process's; or a negative errno); `join_description` makes the file the receiver made of the
+    // handle this process's file of description `id`, which the process holds now (0, or a negative
+    // errno with nothing changed). Optional, together.
+    int (*description)(void *obj, int create, KernelObjectId *id);
+    int (*join_description)(void *obj, struct Instance *instance, KernelObjectId id);
     // Next time the requested readiness can change, in monotonic nanoseconds, or -1.
     int64_t (*next_deadline_ns)(void *obj, uint32_t interest);
     int (*set_flags)(void *obj, unsigned open_flags);

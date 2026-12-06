@@ -1,8 +1,10 @@
-// open(O_TMPFILE) and giving the unnamed file a name, in tmpfs (/dev/shm). Host directories follow
-// once their unnamed files have a model on every host. The host kernel runs it natively, which gives the expected
+// open(O_TMPFILE) and giving the unnamed file a name, in each directory the arguments name (by
+// default a host directory, /tmp, which is the Linux worker's host's, and tmpfs, /dev/shm): host
+// directories have them on every host (core/host_unnamed.h), tmpfs in core/. The host kernel runs it natively, which gives the expected
 // lines (tests/linux/run.sh compares them with the worker's).
 //
-// What it checks, per directory: the file is regular with no link and the mode asked; readlink of
+// What it checks, per directory: the file is in no listing of the directory; it is regular with no
+// link and the mode asked; readlink of
 // its magic link names the directory and "#" (an inode number, not printed) with " (deleted)";
 // linkat of /proc/self/fd/N with AT_SYMLINK_FOLLOW names it, with what was written; a second link
 // of it works too (it has a name now); AT_EMPTY_PATH links it for a caller with
@@ -12,6 +14,7 @@
 // child, which reads it.
 
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -49,11 +52,23 @@ static int receive_fd(int channel) {
 
 static int result(int value) { return value < 0 ? -errno : value; }
 
+// How many entries the directory lists.
+static int entries(const char *dir) {
+    DIR *listing = opendir(dir);
+    int count = 0;
+    if (!listing) return -1;
+    while (readdir(listing)) ++count;
+    closedir(listing);
+    return count;
+}
+
 static void check(const char *dir) {
     printf("%s:\n", dir);
+    int before = entries(dir);
     int fd = open(dir, O_TMPFILE | O_RDWR, 0640);
     printf("  open %s\n", fd >= 0 ? "ok" : strerror(errno));
     if (fd < 0) return;
+    printf("  listed the same %d\n", entries(dir) == before);
     struct stat status;
     fstat(fd, &status);
     printf("  write %zd nlink %lu mode %o\n", write(fd, "hello", 5), (unsigned long)status.st_nlink,
@@ -107,10 +122,14 @@ static void check(const char *dir) {
     printf("  creat %d\n", result(open(dir, O_TMPFILE | O_CREAT | O_RDWR, 0600)));
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     umask(022);
-    check("/dev/shm");
+    if (argc < 2) {
+        check("/tmp");
+        check("/dev/shm");
+    }
+    for (int i = 1; i < argc; ++i) check(argv[i]);
     printf("notdir %d\n", result(open("/proc/self/exe", O_TMPFILE | O_RDWR, 0600)));
     printf("DONE\n");
     return 0;

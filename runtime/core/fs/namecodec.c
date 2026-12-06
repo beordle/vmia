@@ -32,6 +32,7 @@ static int needs_encoding(const char *name, size_t len) {
         return 0;
     if (len >= 4 && !memcmp(name, ".vx~", 4)) return 1;
     if (len >= 4 && !memcmp(name, ".vc~", 4)) return 1;
+    if (namecodec_is_unnamed(name, len)) return 1;
     if (name[len - 1] == '.' || name[len - 1] == ' ') return 1;
     if (is_win_reserved(name, len)) return 1;
     for (size_t i = 0; i < len; ++i) {
@@ -111,8 +112,13 @@ int namecodec_encode(const char *guest_name, size_t guest_len, char *host_out, s
     return (int)pos;
 }
 
+int namecodec_is_unnamed(const char *host_name, size_t host_len) {
+    return host_len >= 4 && !memcmp(host_name, NAMECODEC_UNNAMED, 4);
+}
+
 int namecodec_decode(const char *host_name, size_t host_len, char *guest_out, size_t guest_cap) {
     if (!host_name || !guest_out || !guest_cap) return -LINUX_EINVAL;
+    if (namecodec_is_unnamed(host_name, host_len)) return -LINUX_ENOENT;
     if (host_len >= 4 && !memcmp(host_name, ".vx~", 4)) {
         size_t hex_len = host_len - 4;
         if (hex_len & 1) goto literal;
