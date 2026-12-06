@@ -15,12 +15,14 @@
 // the retired AOT engine's, run it too, with a warning.
 //
 // ELFRUN_EGRESS is where the guest's network traffic goes (core/net/egress.h): direct (the
-// default), deny, or socks5://[USER[:PASSWORD]@]HOST:PORT. The guest's loopback is the instance's
+// default), deny, or through a proxy, socks5://[USER[:PASSWORD]@]HOST:PORT or
+// http://[USER[:PASSWORD]@]HOST:PORT. The guest's loopback is the instance's
 // own (core/net/loopback.h); ELFRUN_PUBLISH lists the ports the host reaches it at, as docker -p
 // takes them: [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp], separated by commas. ELFRUN_DNS is what
 // becomes of the guest's DNS queries (core/net/dns.h), for example
-// ELFRUN_DNS='*.ads.example nxdomain; fake-ip:198.18.0.0/15', or rules:FILE; unset, none is
-// intercepted (configure_egress).
+// ELFRUN_DNS='*.ads.example nxdomain; fake-ip:198.18.0.0/15', or rules:FILE; unset, the egress
+// setting's default (kernel_egress_set_dns: through a proxy, fake-ip; otherwise none), and empty,
+// none (configure_egress).
 //
 // ELFRUN_ROOT is the host directory that is the guest's root file system, the host's own root
 // when unset. The guest cannot leave it (host/posix/dir_fs.h). /proc, /sys and /dev are the
@@ -1168,7 +1170,7 @@ static char *read_dns_rules(const char *path) {
 // starts with, and its text is wiped from the worker's memory.
 //
 // ELFRUN_DNS is the DNS rules (kernel_egress_set_dns, core/net/dns.h), or rules:FILE for a file of
-// them; unset, every query is routed as any datagram. fake-ip's names go in the instance's table,
+// them; unset, the egress setting's default (kernel_egress_set_dns). fake-ip's names go in the instance's table,
 // which every worker of the instance shares (open_process_table).
 static void configure_egress(void) {
     char *spec = getenv("ELFRUN_EGRESS");

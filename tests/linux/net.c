@@ -537,6 +537,27 @@ static void fake_ip(void) {
     check(tcp_query("blocked.test", &streamed) == 3, "blocked-tcp-nxdomain");
 }
 
+// What a proxy setting gives without DNS rules (kernel_egress_set_dns's default): names the proxy
+// resolves, as fake-ip addresses, and localhost the guest's own.
+static void default_names(void) {
+    in_addr_t address = lookup("example.test");
+    check(address && in_fake_pool(address), "default-fake-ip");
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(80), .sin_addr.s_addr = address};
+    check(connect(fd, (struct sockaddr *)&to, sizeof(to)) == 0 && http_exchange(fd), "default-http");
+    close(fd);
+    check(lookup("localhost") == htonl(INADDR_LOOPBACK), "default-localhost");
+}
+
+// An HTTP proxy carries no datagrams: they have no route.
+static void udp_unreachable(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in to = inet("192.0.2.10", 7);
+    errno = 0;
+    check(sendto(fd, "x", 1, 0, (struct sockaddr *)&to, sizeof(to)) == -1 && errno == ENETUNREACH, "udp-unreachable");
+    close(fd);
+}
+
 // getaddrinfo answered by the fixture name server, wherever the rules send the queries: every
 // name under .test is 192.0.2.10, which the proxy serves; any other name does not exist.
 static void resolved(void) {
@@ -754,10 +775,12 @@ int main(int argc, char **argv) {
     else if (!strcmp(test, "environment")) environment();
     else if (!strcmp(test, "fake-ip")) fake_ip();
     else if (!strcmp(test, "resolved")) resolved();
+    else if (!strcmp(test, "default-names")) default_names();
+    else if (!strcmp(test, "udp-unreachable")) udp_unreachable();
     else if (!strcmp(test, "options")) options();
     else {
         fprintf(stderr, "usage: net tcp|tcp-fork|tcp6|nonblock|refused|udp|udp-fork|udp-fork-late|udp-exec|udp-scm|dns-fork|"
-                        "loopback PORT|denied|auth-denied|environment|fake-ip|resolved|options\n");
+                        "loopback PORT|denied|auth-denied|environment|fake-ip|resolved|default-names|udp-unreachable|options\n");
         return 2;
     }
     printf("PASSED\n");

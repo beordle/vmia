@@ -30,12 +30,7 @@ xcrun clang -O2 -Wall -Wextra -Werror -I "$source_dir" $launcher_cflags $launche
 sh "$source_dir/macos/build_cli.sh" "$build_dir/vmia"
 # shellcheck disable=SC2086
 xcrun clang -O2 -Wall -Wextra -Werror -I "$source_dir" $worker_cflags $worker_sources -o "$bundle/Contents/MacOS/ELFRuntimeWorker"
-entitlements="$source_dir/host/darwin/sandbox.plist"
-if [ "${ELFRUN_BUILD_NETWORK:-0}" = 1 ]; then
-    entitlements="$build_dir/network-sandbox.plist"
-    cp "$source_dir/host/darwin/sandbox.plist" "$entitlements"
-    /usr/libexec/PlistBuddy -c 'Add :com.apple.security.network.client bool true' \
-        -c 'Add :com.apple.security.network.server bool true' "$entitlements"
-fi
-codesign --force --sign - --options runtime --entitlements "$entitlements" "$bundle"
+# The sandbox grants the network on every build: whether the guest has one is the instance's egress
+# setting (ELFRUN_EGRESS, core/net/egress.h; deny keeps it off), the same on every host.
+codesign --force --sign - --options runtime --entitlements "$source_dir/host/darwin/sandbox.plist" "$bundle"
 codesign --verify --strict "$bundle"

@@ -8,6 +8,7 @@
 #include "core/net/loopback.h"
 #include "core/net/egress.h"
 #include "core/net/socks5.h"
+#include "core/net/tunnel.h"
 #include "core/net/sockopt.h"
 #include "core/net/unix_socket.h"
 #include "core/net/netlink.h"
@@ -1099,7 +1100,7 @@ struct SocketEgress {
     int state;      // of the SOCKS5 handshake: EGRESS_*
     int connecting; // the TCP connection to the server is not confirmed yet
     int error;      // FAILED: what the guest is still to learn (SO_ERROR, or its next call), or 0
-    KernelSocks5 socks;
+    KernelTunnel tunnel; // the handshake with the proxy (core/net/tunnel.h)
     NativeSocket control; // UDP: the association's connection to the server; BAD_SOCKET otherwise
     EgressAnswer *answers; // UDP: what KernelEgress.dns_query answered, oldest first
     // TCP to a name server (the stream answer path, below): the kernel's end of the host stream
@@ -1270,49 +1271,50 @@ static void egress_route(KernelEgressTransport transport, KernelNetEndpoint *des
 // socket's state when it ends.
 static void handshake_step(SocketEgress *egress, NativeSocket handle) {
     if (egress->state != EGRESS_PENDING) return;
-    KernelSocks5 *socks = &egress->socks;
+    KernelTunnel *tunnel = &egress->tunnel;
     if (egress->connecting) {
         short returned;
         if (poll_handle(handle, POLLOUT, 0, &returned) || !(returned & (POLLOUT | POLLERR | POLLHUP))) return;
         int error = 0;
         SocketLength length = sizeof(error);
         if (getsockopt(handle, SOL_SOCKET, SO_ERROR, (char *)&error, &length)) error = net_error();
-        if (error) kernel_socks5_fail(socks, linux_error(error));
+        if (error) kernel_tunnel_fail(tunnel, linux_error(error));
         egress->connecting = 0;
     }
-    while (socks->want == KERNEL_SOCKS5_WRITE || socks->want == KERNEL_SOCKS5_READ) {
+    KernelTunnelWant want;
+    while ((want = kernel_tunnel_want(tunnel)) == KERNEL_TUNNEL_WRITE || want == KERNEL_TUNNEL_READ) {
         size_t size;
         int64_t count;
-        if (socks->want == KERNEL_SOCKS5_WRITE) {
-            const uint8_t *bytes = kernel_socks5_output(socks, &size);
+        if (want == KERNEL_TUNNEL_WRITE) {
+            const uint8_t *bytes = kernel_tunnel_output(tunnel, &size);
             count = send(handle, (const char *)bytes, (int)size, SEND_FLAGS);
         } else {
-            uint8_t *bytes = kernel_socks5_input(socks, &size);
+            uint8_t *bytes = kernel_tunnel_input(tunnel, &size);
             count = recv(handle, (char *)bytes, (int)size, 0);
         }
         if (count < 0) {
             int error = linux_error(net_error());
             if (error == LINUX_EAGAIN) return;
-            if (error != LINUX_EINTR) kernel_socks5_fail(socks, error);
-        } else if (socks->want == KERNEL_SOCKS5_WRITE) {
-            kernel_socks5_sent(socks, (size_t)count);
+            if (error != LINUX_EINTR) kernel_tunnel_fail(tunnel, error);
+        } else if (want == KERNEL_TUNNEL_WRITE) {
+            kernel_tunnel_sent(tunnel, (size_t)count);
         } else {
-            kernel_socks5_received(socks, (size_t)count);
+            kernel_tunnel_received(tunnel, (size_t)count);
         }
     }
-    if (socks->want == KERNEL_SOCKS5_DONE) {
+    if (want == KERNEL_TUNNEL_DONE) {
         egress->state = EGRESS_READY;
         return;
     }
     egress->state = EGRESS_FAILED;
-    egress->error = socks->error;
+    egress->error = kernel_tunnel_error(tunnel);
     // A TCP socket is not connected after all: its connection to the server ends.
     if (egress->control == BAD_SOCKET) shutdown(handle, 2 /* SHUT_RDWR, SD_BOTH */);
 }
 
 // The host events the handshake waits for.
 static short handshake_events(const SocketEgress *egress) {
-    return egress->connecting || egress->socks.want == KERNEL_SOCKS5_WRITE ? POLLOUT : POLLIN;
+    return egress->connecting || kernel_tunnel_want(&egress->tunnel) == KERNEL_TUNNEL_WRITE ? POLLOUT : POLLIN;
 }
 
 static NativeSocket handshake_handle(const SocketObject *socket) {
@@ -1338,13 +1340,13 @@ static int handshake_wait(const GuestSockets *sockets, SocketObject *socket, int
 
 // Connects `handle` (of guest family `family`) to the server of `proxy`, and starts the handshake
 // for `command` there. 0, or the negative errno the connection failed with at once.
-static int handshake_start(SocketEgress *egress, NativeSocket handle, unsigned family, const KernelSocksProxy *proxy,
+static int handshake_start(SocketEgress *egress, NativeSocket handle, unsigned family, const KernelEgressProxy *proxy,
                            KernelSocks5Command command, const KernelNetEndpoint *destination) {
     struct sockaddr_storage server;
     SocketLength size;
     int error = native_of(&proxy->server, family, &server, &size);
     if (error) return error;
-    kernel_socks5_start(&egress->socks, proxy, command, destination);
+    kernel_tunnel_start(&egress->tunnel, proxy, command, destination);
     egress->state = EGRESS_PENDING;
     egress->connecting = 0;
     egress->error = 0;
@@ -1382,7 +1384,7 @@ static int renew_handle(SocketObject *socket) {
 // handshake as connect waits for a connection: a nonblocking socket returns EINPROGRESS, and is
 // writable (with SO_ERROR set) when the server has answered.
 static int connect_proxied(const GuestSockets *sockets, SocketObject *socket, const struct sockaddr_storage *address,
-                           const KernelNetEndpoint *destination, const KernelSocksProxy *proxy) {
+                           const KernelNetEndpoint *destination, const KernelEgressProxy *proxy) {
     SocketEgress *egress = egress_of(socket);
     if (!egress) return -LINUX_ENOMEM;
     set_routed_peer(socket, address, 0);
@@ -1490,7 +1492,7 @@ static int wait_for_association(const GuestSockets *sockets, SocketObject *socke
 }
 
 static int negotiate_udp(const GuestSockets *sockets, SocketObject *socket, SocketEgress *link, NativeSocket control,
-                         unsigned family, const KernelSocksProxy *proxy, KernelSocketPeer *peer, int64_t deadline) {
+                         unsigned family, const KernelEgressProxy *proxy, KernelSocketPeer *peer, int64_t deadline) {
     static const KernelNetEndpoint unknown = {.family = KERNEL_NET_INET};
     int error = handshake_start(link, control, family, proxy, KERNEL_SOCKS5_UDP_ASSOCIATE, &unknown);
     if (error) return error;
@@ -1507,7 +1509,7 @@ static int negotiate_udp(const GuestSockets *sockets, SocketObject *socket, Sock
 
     // An unspecified relay address means the server's own address.
     static const uint8_t unspecified[16];
-    KernelNetEndpoint relay = link->socks.bound;
+    KernelNetEndpoint relay = *kernel_tunnel_bound(&link->tunnel);
     if (relay.family != KERNEL_NET_NAME &&
         !memcmp(relay.address, unspecified, relay.family == KERNEL_NET_INET ? 4 : 16)) {
         uint16_t port = relay.port;
@@ -1522,7 +1524,7 @@ static int negotiate_udp(const GuestSockets *sockets, SocketObject *socket, Sock
     return 0;
 }
 
-static int associate(const GuestSockets *sockets, SocketObject *socket, const KernelSocksProxy *proxy, int64_t deadline) {
+static int associate(const GuestSockets *sockets, SocketObject *socket, const KernelEgressProxy *proxy, int64_t deadline) {
     Instance *instance = socket->instance;
     KernelSocketState *state = socket->state;
     while (state->association_owner && !atomic_load(&state->association_ready)) {

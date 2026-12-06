@@ -111,6 +111,8 @@ core/fs/sys_mount.c
 core/task/sys_process.c
 core/net/egress.c
 core/net/socks5.c
+core/net/http_connect.c
+core/net/tunnel.c
 core/net/dns_wire.c
 core/net/dns_map.c
 core/net/dns.c

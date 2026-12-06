@@ -269,7 +269,7 @@ Guest sockets are host sockets. Those on the guest's own addresses (loopback, th
 | fake-ip table of 4096 names | the name used longest ago gives its address up; a guest that kept that address gets `EHOSTUNREACH` | a larger table, or one that grows |
 | No launcher sets the egress audit callback | `KernelEgressConfig.audit` is a core interface | a log or broker sink in the launcher |
 | Credentials in the worker's memory | in-process engines share the address space with the guest | an out-of-process relay, or isolated host memory |
-| Windows AppContainer and a loopback SOCKS5 server | the container needs `--network` and blocks loopback | a server on another address; the engine-test build has no container |
+| Windows AppContainer and a loopback proxy | the container blocks loopback | a proxy on another address; the engine-test build has no container |
 | ~~Linux worker has no `AF_UNIX` sockets~~ | Fixed: `AF_UNIX` sockets are the instance's own, in its shared memory, named through the guest's mounts (14-unix-sockets.md; section "AF_UNIX" below) | |
 | `connect` to `AF_UNSPEC` | a socket in the instance's loopback network (Linux and Windows x64 workers) dissolves a UDP peer as Linux does; elsewhere `read_address` rejects it with `EAFNOSUPPORT` | with the instance on macOS |
 | macOS guest loopback is the host's | no `Instance`, so no loopback table; the identity's addresses (`10.0.2.15`) are not its sockets' | with the macOS instance |

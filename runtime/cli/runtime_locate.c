@@ -186,7 +186,6 @@ void ensure_macos_elfrun(char out[PATH_MAX]) {
     if (!needs_build) return;
 
     fprintf(stderr, "[vmia] Building universal zero-Python ARM64 runtime...\n");
-    setenv("ELFRUN_BUILD_NETWORK", "1", 1);
     char *argv[] = {"sh", build_sh, dir, NULL};
     if (run_wait(argv, 0) != 0 || !path_is_file(out))
         die("failed to build macOS elfrun runtime via %s", build_sh);

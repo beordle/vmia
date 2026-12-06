@@ -10,7 +10,7 @@
 
 ```sh
 python3 tests/elf-runtime/baseline_probe.py build work/platform-fixtures --arch aarch64 --arch x86_64
-ELFRUN_BUILD_NETWORK=1 sh runtime/build.sh work/macos-worker
+sh runtime/build.sh work/macos-worker
 python3 tests/elf-runtime/baseline_probe.py run --platform macos-arm64 \
   --worker work/macos-worker/elfrun --fixtures work/platform-fixtures --out work/platform-results \
   --markdown tests/elf-runtime/BASELINE.md
@@ -330,7 +330,7 @@ python tests/elf-runtime/suite.py --backend windows-runtime --windows-dir work/w
 
 `--case loader.vdso` 可以单独跑 vDSO。`--vdso-elf` 可将同一个预编译的 ELF 用于 macOS worker 和 Linux 对照，报告会记录其 SHA-256。
 
-用 `--case net.tcp-http` 跑原始 socket ABI。Mac 和 Linux 可以用 `--tcp-elf` 复用同一个预编译 ELF。加上各架构的 `node.http-*` 用例可跑原版 Node，需要装有 Node 的对应 Alpine rootfs，Windows 构建需要 `--nodejs`。测试会为 macOS worker 签入网络权限，并给 Windows launcher 传入 `--network`。
+用 `--case net.tcp-http` 跑原始 socket ABI。Mac 和 Linux 可以用 `--tcp-elf` 复用同一个预编译 ELF。加上各架构的 `node.http-*` 用例可跑原版 Node，需要装有 Node 的对应 Alpine rootfs，Windows 构建需要 `--nodejs`。各平台默认直接出网，不用另加参数。
 
 新版框架的测试入口会在 `/private/tmp` 构建并签名 worker。Mac 需要 Xcode Command Line Tools 和提供 `rust-lld` 的 Rust 工具链来编译测试 ELF。用 `--static-elf` 在 Linux 和 Mac 传入同一个 PIE，结果记录 ELF 的 SHA-256。
 

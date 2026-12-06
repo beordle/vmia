@@ -34,12 +34,12 @@ typedef struct {
         int immutable;             // nothing changes it while the instance runs (core/fs/indexfs.h); read-only
     } mount;
     const char *trace;             // ELFRUN_TRACE syntax: "1", or categories such as "sys,fs"; NULL: off
-    // Where the guest's network traffic goes (kernel_egress_parse, core/net/egress.h): "deny", or
-    // "socks5://[USER[:PASSWORD]@]HOST:PORT"; NULL: directly. It may hold credentials, which the
+    // Where the guest's network traffic goes (kernel_egress_parse, core/net/egress.h): "deny",
+    // "socks5://[USER[:PASSWORD]@]HOST:PORT" or "http://[USER[:PASSWORD]@]HOST:PORT"; NULL: directly. It may hold credentials, which the
     // guest never sees.
     const char *egress;
     // The DNS rules (kernel_egress_set_dns, core/net/dns.h), as text: the launcher reads a rules
-    // file (--dns rules:FILE) and passes its contents. NULL: no query is intercepted.
+    // file (--dns rules:FILE) and passes its contents. NULL: the egress setting's default; "": none.
     const char *dns;
     int stats;                    // print system call statistics when the guest exits
     const char *cpu;               // the CPU baseline the guest is shown (abi/cpu_model.h), such as

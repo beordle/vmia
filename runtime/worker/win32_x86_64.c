@@ -1066,7 +1066,7 @@ static int join_instance(void *section, const char *broker, int32_t pid) {
 }
 
 // Reads the egress setting (core/net/egress.h; NULL: directly) and the DNS rules (core/net/dns.h;
-// NULL: none), and keeps both for a fork child. Returns NULL or what is wrong.
+// NULL: the egress setting's default), and keeps both for a fork child. Returns NULL or what is wrong.
 static const char *configure_egress(const char *setting, const char *dns) {
     const char *message = kernel_egress_parse(setting, &worker.egress);
     if (!message && setting && !(worker.egress_setting = _strdup(setting))) message = "cannot keep the egress setting";
