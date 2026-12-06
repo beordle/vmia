@@ -551,7 +551,7 @@ void aarch64_shadow_fork_child(void);    // 仅当 flags 有 FORK_DROPS_CODE；�
 AArch64ShadowStats aarch64_shadow_stats(void);  // pages、reused_pages、indirect_misses、direct_patches、invalidated_pages、write_watch_faults、bank_bytes
 ```
 
-引擎定义汇编需要的 `aarch64_shadow_resolve_indirect`、`_resolve_direct`、`_handle_trap`、`_handle_async_signal`。worker 定义 `aarch64_shadow_handle_syscall`，和 x86 的 `x86_64_shadow_handle_syscall` 一样：保存上下文、取锁、交给 kernel、处理退出和 execve、`kernel_syscall_exit`、`aarch64_shadow_enter_pc_locked`。fork 子进程里重新初始化锁是宿主的事（锁是宿主的），`aarch64_shadow_fork_child` 只管引擎自己的状态和宿主作用域计数。
+引擎定义汇编需要的 `aarch64_shadow_resolve_indirect`、`_resolve_direct`、`_handle_trap`、`_handle_async_signal`。worker 定义 `aarch64_shadow_handle_syscall`，和 x86 worker 的 `x86_shadow_host_syscall` 一样（x86 的跳板先进引擎的 `x86_64_shadow_handle_syscall`，getpid、gettid 在那里由 `core/syscall_fast.c` 直接回答，见 `refactor/perf-syscall.md`，其余才交给 worker）：保存上下文、取锁、交给 kernel、处理退出和 execve、`kernel_syscall_exit`、`aarch64_shadow_enter_pc_locked`。fork 子进程里重新初始化锁是宿主的事（锁是宿主的），`aarch64_shadow_fork_child` 只管引擎自己的状态和宿主作用域计数。
 
 #### 从两个 worker 搬走的东西
 

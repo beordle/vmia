@@ -30,6 +30,7 @@ core/mm/guest_memory.c
 core/mm/pager.c
 core/task/exec_hooks.c
 core/syscall.c
+core/syscall_fast.c
 core/trace.c
 core/sys_misc.c
 core/task/clock.c
@@ -315,6 +316,7 @@ worker/win32_x86_64.c
 engine/shadow/x86_64.c
 engine/shadow/x86_64_system.c
 engine/shadow/x86_64_config.c
+engine/shadow/x86_64_syscall.c
 
 # The parts both shadow engines share: write watches on guest code (engine/shadow/watch.h),
 # translations under way with the engine's lock let go (translation.h), and the threads' code

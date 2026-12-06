@@ -6,7 +6,7 @@
 // runs from there. This file is the host-independent part: the code banks, the guest-RIP to
 // translation tables, direct-branch patching, write watches on writable code and invalidation.
 // A host supplies the few primitives it needs in X86ShadowHost, reports write faults on watched
-// pages with x86_shadow_write_fault, and answers system calls (x86_64_shadow_handle_syscall).
+// pages with x86_shadow_write_fault, and answers system calls (x86_shadow_host_syscall).
 //
 // Nothing is translated before the guest first jumps there, and nothing is kept between runs or
 // shared between processes: each process translates the code it runs. No guest instruction runs
@@ -200,6 +200,13 @@ GuestVdsoCounter x86_shadow_vdso_counter(const X86InsnPolicy *policy, uint64_t (
 const char *x86_shadow_configure(const char *insn_policy, const char *cpu, X86InsnPolicy *policy,
                                  GuestCpuModel *model);
 
+// A system call of the guest thread of `state`: the host answers it, with every guest register in
+// `state` (the vector registers in its XSAVE area), guest RIP `next_rip` after the instruction,
+// and returns the translation to go on at (x86_shadow_continue). Each host defines it; the engine
+// calls it on the thread's dispatch stack for every call core/ does not answer itself
+// (core/syscall_fast.h), for the thread's kernel task (X86ThreadState.task) when the host gave it
+// one.
+uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip);
 // The translation of the block at state->saved_rip, translating it first if needed, for the thread
 // to go on there, as after a system call or when it starts: where the guest cannot execute, the
 // host's safe_point gets SIGSEGV for it (when there is one). From then on the engine lists the
