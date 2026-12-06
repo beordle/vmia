@@ -38,6 +38,7 @@ flowchart LR
 | `core/fd/` | fd 表、打开文件描述、文件 I/O、锁 | `fd_table.*`、`files.*`（原 `fs.*` 的 `KernelFiles` 部分）、`file_io.*`、`sys_file.*`、`file_lock.*`、`fasync.*`、`owner.*`、`fd_events.*`、`serial.*` 已归入 | 1.1-2、1.1-5、1.2 |
 | `core/event/` | 等待和事件对象 | `epoll.*`（含 eventfd、timerfd 和实例级的 `KernelSharedEvents`）、`shared_events.h`、`shared_pipe.*`（`KernelSharedFifos`）、`host_ready.*`、`waiter.*`、`kernel_lock.*`、`wake.*`、`futex.*`、`pipe.*` 已归入 | 1.1-4 |
 | `core/ipc/` | SysV、POSIX 消息队列 | 现有 `sysvipc.*` 已归入 | 1.1-7 |
+| `core/perf/` | perf 事件：计数器、系统调用 tracepoint、环（perf-events.md） | `perf.*`、`perf_abi.h` | — |
 | `core/instance/` | 实例共享内存和它的表 | `instance.h`、`instance_local.c`、`instance_limits.h`、`object.*`、`process_table.*`、`channel.*`、`lease.*`、`broker.*` | 1.1 全部 |
 | `core/snapshot/` | 快照格式和各对象的记录 | `snapshot.*`、`snapshot_process_table.*` 已归入 | 1.5 |
 | `core/fs/` | 文件系统（已有） | `mount_space.*`、`sys_mount.*`、`dcache.*`、`namecodec.*` 已归入 | — |
