@@ -6,6 +6,7 @@
 //   net tcp            blocking connect, an HTTP exchange, getpeername
 //   net tcp-fork       the child uses an established SOCKS connection after the parent closes it
 //   net udp-scm        a receiver takes over a UDP association and a queued synthetic DNS reply
+//   net many-epoll     twenty connections in progress at once in one epoll all become writable
 //   net tcp-scm ADDRESS PORT [RELEASE]
 //                      a TCP connection still in progress goes to another process (SCM_RIGHTS),
 //                      which sees it made and talks HTTP over it; with RELEASE, the server at
@@ -435,6 +436,36 @@ static void tcp_scm(const char *address, int port, int release) {
     child_exited(child, "tcp-scm-child-connected");
 }
 
+static long long now_ms(void);
+
+// Many connections in progress at once in one epoll, as a server's event loop has them (Wine's
+// wineserver makes its clients' connections so): each becomes writable when it is made, whichever
+// order they are made in.
+static void many_epoll(void) {
+    enum { COUNT = 20 };
+    int queue = epoll_create1(EPOLL_CLOEXEC), fds[COUNT], made = 0;
+    for (int i = 0; i < COUNT; ++i) {
+        fds[i] = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        struct sockaddr_in to = inet(i % 2 ? "192.0.2.11" : "192.0.2.10", 80); // half of them held back 300 ms
+        connect(fds[i], (struct sockaddr *)&to, sizeof(to));
+        struct epoll_event event = {.events = EPOLLOUT, .data.u32 = (uint32_t)i};
+        epoll_ctl(queue, EPOLL_CTL_ADD, fds[i], &event);
+    }
+    long long deadline = now_ms() + 5000;
+    while (made < COUNT && now_ms() < deadline) {
+        struct epoll_event ready[COUNT];
+        int n = epoll_wait(queue, ready, COUNT, 100);
+        for (int i = 0; i < n; ++i) {
+            if (!(ready[i].events & EPOLLOUT) || socket_error(fds[ready[i].data.u32])) continue;
+            epoll_ctl(queue, EPOLL_CTL_DEL, fds[ready[i].data.u32], NULL);
+            ++made;
+        }
+    }
+    check(made == COUNT, "many-epoll-all-made");
+    for (int i = 0; i < COUNT; ++i) close(fds[i]);
+    close(queue);
+}
+
 static void udp_exec_receiver(int fd, int gate) {
     char go;
     check(read(gate, &go, 1) == 1 && read_blocked_dns(fd, 7, 0) && udp_echo_read(fd, "echo:queued") &&
@@ -816,6 +847,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(test, "udp-fork-late")) udp_fork(1);
     else if (!strcmp(test, "udp-exec")) udp_exec();
     else if (!strcmp(test, "udp-scm")) udp_scm();
+    else if (!strcmp(test, "many-epoll")) many_epoll();
     else if (!strcmp(test, "tcp-scm") && argc >= 4) tcp_scm(argv[2], atoi(argv[3]), argc > 4 ? atoi(argv[4]) : 0);
     else if (!strcmp(test, "udp-exec-receiver") && argc == 4) udp_exec_receiver(atoi(argv[2]), atoi(argv[3]));
     else if (!strcmp(test, "dns-fork")) dns_fork();

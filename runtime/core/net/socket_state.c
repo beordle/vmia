@@ -261,7 +261,7 @@ void kernel_udp_reap(Instance *instance) {
     kernel_ptable_unlock_word(&table->udp_lock);
 }
 
-int kernel_socket_dial_publish(Instance *instance, const KernelDialEnd *end) {
+static int dial_publish(Instance *instance, const KernelDialEnd *end) {
     KernelObjectId id = end->description;
     uint32_t serial = end->serial;
     int error = end->error;
@@ -284,4 +284,10 @@ int kernel_socket_dial_publish(Instance *instance, const KernelDialEnd *end) {
         return 0;
     kernel_wake_notify(instance->wake, &state->changed, GUEST_EVENT_IN | GUEST_EVENT_OUT);
     return 1;
+}
+
+int kernel_socket_dial_publish(Instance *instance, const KernelDialEnd *end) {
+    int published = dial_publish(instance, end);
+    kernel_egress_trace_dial(end, published);
+    return published;
 }

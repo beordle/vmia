@@ -6,6 +6,7 @@
 //   [trace:egress] tcp 198.18.0.5:443 (example.com) proxy -> example.com:443
 
 #include "egress.h"
+#include "dialer.h"
 #include "../guest.h"
 
 #include <stdio.h>
@@ -36,6 +37,15 @@ static void trace_record(void *context, const KernelEgressAuditEvent *event) {
     fprintf(stderr, "[trace:egress] dns %s %s @%s/%s %s -> %s\n", type ? type : number, event->name ? event->name : "",
             destination, transport, event->decision[0] ? event->decision : "(no rule)",
             mapped[0] ? mapped : answers[0] ? answers : event->address_count ? "" : "-");
+}
+
+void kernel_egress_trace_dial(const KernelDialEnd *end, int published) {
+    if (!(linux_trace_mask() & TRACE_CAT_NET)) return;
+    fprintf(stderr, "[trace:egress] dial %s description %u.%u serial %u: %s%s\n",
+            end->command == KERNEL_SOCKS5_UDP_ASSOCIATE ? "associate" : "connect", end->description.index,
+            end->description.generation, end->serial, end->error ? "failed " : "made",
+            published ? "" : " (the attempt is over)");
+    if (end->error) fprintf(stderr, "[trace:egress]   errno %d\n", -end->error);
 }
 
 KernelEgressAudit kernel_egress_trace_audit(void) {

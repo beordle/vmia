@@ -148,6 +148,8 @@ dns=
 # socket go: directly (the slow listener holds it back until the guest asks), and through each
 # kind of proxy while the proxy holds its answer back (the broker makes those connections).
 net tcp-scm-direct direct tcp-scm 10.0.2.2 "$slow_port" "$http_port"
+net many-epoll "$proxy" many-epoll
+net http-many-epoll "$http_proxy" many-epoll
 net tcp-scm "$proxy" tcp-scm 192.0.2.11 80
 net http-tcp-scm "$http_proxy" tcp-scm 192.0.2.11 80
 # Through an HTTP proxy's CONNECT: connections as through SOCKS5, with the same credentials, and
