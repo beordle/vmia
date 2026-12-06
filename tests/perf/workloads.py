@@ -149,6 +149,14 @@ CASES = [
            key=f'node-jit{phase}', column=1, timeout=300, repeat=5, host_counts=True) for phase in ('-warmup', '')],
     *[Case(f'jit.java{phase}', 'host', ['/usr/bin/java', '-cp', HOST_RUN, 'Jit'], 'self', 'ms',
            key=f'java-jit{phase}', column=1, timeout=300, repeat=5, host_counts=True) for phase in ('-warmup', '')],
+    *[Case(f'jit.wasm{phase}', 'alpine', ['/usr/bin/node', '/bench/node_wasm.js'], 'self', 'ms',
+           key=f'wasm-jit{phase}', column=1, timeout=300, repeat=5, host_counts=True) for phase in ('-warmup', '')],
+    # PHP's tracing JIT; file_update_protection=0 lets OPcache cache (and so the JIT compile) the
+    # files the script has just written.
+    *[Case(f'jit.php{phase}', 'host',
+           ['/usr/bin/php', '-d', 'opcache.enable_cli=1', '-d', 'opcache.jit=tracing', '-d', 'opcache.jit_buffer_size=64M',
+            '-d', 'opcache.file_update_protection=0', f'{HOST_RUN}/php_jit.php'], 'self', 'ms',
+           key=f'php-jit{phase}', column=1, timeout=300, repeat=5, host_counts=True) for phase in ('-warmup', '')],
 ]
 
 BY_NAME = {case.name: case for case in CASES}
