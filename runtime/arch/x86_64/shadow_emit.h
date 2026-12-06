@@ -141,6 +141,12 @@ typedef struct X86ThreadState {
     // and the engine runs the guest's instructions one at a time while it is set, with a SIGTRAP
     // after each (step_pending: one ran since TF was set at its start).
     uint32_t guest_tf, step_pending;
+    // The engine's own too: the part of a shared bank the thread translates code every process of
+    // the instance may run into (engine/shadow/x86_64.h, X86SharedBanks), beside `space`.
+    X86CodeSpace shared_space;
+    // The block identity whose next translation is the process's own, not shared: one that ends
+    // where its shared region does (the engine's own too).
+    uint64_t private_rip;
 } X86ThreadState;
 
 _Static_assert(offsetof(X86ThreadState, fs_base) == X86_FS_BASE, "X86_FS_BASE");

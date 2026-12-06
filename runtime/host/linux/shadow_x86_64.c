@@ -19,6 +19,9 @@
 #include "../../arch/x86_64/shadow_abi.h"
 #include "../../core/errno_map.h"
 #include "core/event/kernel_lock.h"
+#include "core/instance/code_share.h"
+#include "core/instance/process_table.h"
+#include "core/mm/mm.h"
 #include "core/task/task.h"
 #include "../../engine/shadow/x86_64.h"
 
@@ -264,7 +267,11 @@ static int commit_code(void *address, size_t size, int cells) {
     return 0;
 }
 
+static unsigned char *shared_code(const void *address);
+
 static unsigned char *writable_code(void *address, size_t size) {
+    unsigned char *shared = shared_code(address);
+    if (shared) return shared;
     CodeBank *bank = bank_of(address);
     if (!bank) code_failure("not a bank");
     make_own(bank);
@@ -277,6 +284,174 @@ static unsigned char *writable_code(void *address, size_t size) {
         set_own(bank, page);
     }
     return bank->write + offset;
+}
+
+// ---- Shared banks (engine/shadow/x86_64.h, X86SharedBanks) -------------------------------------------
+//
+// The instance's processes share translations of code that is the same in all of them
+// (refactor/27-shared-translations.md) in banks at the same address in each: the first worker makes
+// them before it forks the zygote (linux_shadow_share_reserve), and every worker of the instance
+// descends from it, a guest fork's child as one the zygote started. Each bank, in one reservation:
+//
+// - Its header: the process's own, a bank of its own for the code above (CodeBank), which the engine
+//   commits as it starts, so that a fork makes it the child's own as any bank's code.
+// - Its code: one memfd for all the banks (elfrun-code), mapped shared and read-execute in full,
+//   and once more shared and read-write in full where the engine writes it. A fork does not make it
+//   the process's own: it is the instance's.
+// - Its cells: a private, copy-on-write mapping of the template, another memfd (elfrun-cells), whose
+//   pages the engine fills with empty cells as it hands them out: a cell is the template's until the
+//   process writes it, and the template's again once the engine gives its page back (reset_cells).
+//
+// They are reserved at the end of the guest's arena, where the engine opens its own banks for the
+// guest's libraries and its interpreter (allocate_bank): within reach of their code and of every
+// other bank. A program image at MM_ARENA_PROGRAMS is far from any bank, shared or not: the part of
+// the window around it is the guest's alone (MmSpace.shared_low).
+
+enum { SHARED_BANKS = 8, SHARED_PLACES = 64 };
+
+static struct {
+    unsigned char *base; // NULL: none
+    size_t count;
+    unsigned char *code, *cells; // the writable views of the banks' code and of the cells' template
+    uint64_t token;              // drawn as they were made (X86SharedBanks.token)
+    X86SharedBanks banks;        // for the engine (shadow_init)
+    KernelCodeShare *area;
+    KernelProcessTable *processes;
+} shared;
+
+// The writable view of shared code at `address`, NULL when it is not in a shared bank's code.
+static unsigned char *shared_code(const void *address) {
+    size_t offset = (uintptr_t)address - (uintptr_t)shared.base;
+    if (!shared.base || offset >= shared.count * X86_SHARED_BANK_BYTES) return NULL;
+    size_t in_bank = offset % X86_SHARED_BANK_BYTES;
+    return in_bank >= X86_SHARED_HEADER_BYTES && in_bank < X86_SHARED_CODE_END ? shared.code + offset : NULL;
+}
+
+static unsigned char *shared_cells_template(uintptr_t address, size_t size) {
+    (void)size;
+    return shared.cells + (address - (uintptr_t)shared.base);
+}
+
+static void shared_reset_cells(uintptr_t address, size_t size) {
+    if (madvise((void *)address, size, MADV_DONTNEED)) code_failure("cannot empty shared cells");
+}
+
+// As populate_code: the engine writes the pages through the writable view, and this process runs
+// them where they are; another process that runs them later takes each page in once.
+static void shared_prepare_code(uintptr_t address, size_t size) {
+    if (madvise(shared.code + (address - (uintptr_t)shared.base), size, MADV_POPULATE_WRITE)) return;
+    (void)madvise((void *)address, size, MADV_POPULATE_READ);
+}
+
+// Pages of cells this process wrote are its own (anonymous) copies of the template's, which
+// /proc/self/pagemap tells from the template's own pages (a file's) and from pages never touched.
+static int shared_written_cells(uintptr_t address, size_t pages, unsigned char *written) {
+    enum { PRESENT = 63, SWAPPED = 62, FILE_OR_SHARED = 61, BATCH = 512 };
+    int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int error = 0;
+    uint64_t entries[BATCH];
+    for (size_t done = 0; done < pages && !error;) {
+        size_t count = pages - done < BATCH ? pages - done : BATCH;
+        off_t at = (off_t)((address / PAGE_BYTES + done) * sizeof(uint64_t));
+        error = pread(fd, entries, count * sizeof(uint64_t), at) != (ssize_t)(count * sizeof(uint64_t));
+        for (size_t i = 0; i < count && !error; ++i) {
+            uint64_t e = entries[i];
+            written[done + i] = (e >> SWAPPED & 1) || ((e >> PRESENT & 1) && !(e >> FILE_OR_SHARED & 1));
+        }
+        done += count;
+    }
+    close(fd);
+    return error ? -1 : 0;
+}
+
+static void shared_lock(void) { kernel_ptable_lock_word(shared.processes, &shared.area->lock); }
+static int shared_try_lock(void) { return kernel_ptable_try_lock_word(shared.processes, &shared.area->lock); }
+static void shared_unlock(void) { kernel_ptable_unlock_word(&shared.area->lock); }
+
+// A memfd of `size` bytes, sparse. -1 when there is none.
+static int sparse_memfd(const char *name, size_t size) {
+    int fd = memfd_create(name, MFD_CLOEXEC);
+    if (fd >= 0 && ftruncate(fd, (off_t)size)) {
+        close(fd);
+        fd = -1;
+    }
+    return fd;
+}
+
+void linux_shadow_share_reserve(void) {
+    const char *setting = getenv("ELFRUN_SHADOW_SHARE");
+    if (setting && !strcmp(setting, "0")) return;
+    size_t count = SHARED_BANKS, size = count * X86_SHARED_BANK_BYTES;
+    unsigned char *base = NULL;
+    for (size_t place = 0; place < SHARED_PLACES && !base; ++place) {
+        void *want = (void *)(uintptr_t)(MM_ARENA_END + place * X86_SHARED_BANK_BYTES);
+        void *got = mmap(want, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+        if (got == want) base = got;
+        else if (got != MAP_FAILED) munmap(got, size); // a kernel without MAP_FIXED_NOREPLACE
+    }
+    if (!base) return;
+    int code = sparse_memfd("elfrun-code", size), cells = sparse_memfd("elfrun-cells", size);
+    void *code_view = code < 0 ? MAP_FAILED : mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, code, 0);
+    void *cells_view = cells < 0 ? MAP_FAILED : mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, cells, 0);
+    int failed = code_view == MAP_FAILED || cells_view == MAP_FAILED;
+    for (size_t i = 0; i < count && !failed; ++i) {
+        size_t bank = i * X86_SHARED_BANK_BYTES, at = bank + X86_SHARED_HEADER_BYTES;
+        size_t cells_at = bank + X86_SHARED_BANK_BYTES - X86_SHARED_CELL_BYTES;
+        failed = mmap(base + at, X86_SHARED_CODE_END - X86_SHARED_HEADER_BYTES, PROT_READ | PROT_EXEC,
+                      MAP_SHARED | MAP_FIXED, code, (off_t)at) == MAP_FAILED ||
+                 mmap(base + cells_at, X86_SHARED_CELL_BYTES, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE, cells, (off_t)cells_at) == MAP_FAILED;
+    }
+    // The mappings keep the memfds.
+    if (code >= 0) close(code);
+    if (cells >= 0) close(cells);
+    if (failed) {
+        if (code_view != MAP_FAILED) munmap(code_view, size);
+        if (cells_view != MAP_FAILED) munmap(cells_view, size);
+        munmap(base, size);
+        return;
+    }
+    shared.base = base;
+    shared.count = count;
+    // Inherited by every worker that has these banks, and by no other.
+    if (getrandom(&shared.token, sizeof(shared.token), 0) != (ssize_t)sizeof(shared.token) || !shared.token)
+        shared.token = (uint64_t)(uintptr_t)base ^ (uint64_t)getpid() << 32 ^ (uint64_t)time(NULL);
+    shared.code = code_view;
+    shared.cells = cells_view;
+}
+
+// The shared banks' headers, each a bank of this process's own (above), and the banks for the
+// engine. NULL when the process has none, or no instance memory to share them through.
+static const X86SharedBanks *shared_banks(const LinuxEngineConfig *config) {
+    if (!shared.base || !config->code_share || !config->processes) return NULL;
+    for (size_t i = 0; i < shared.count; ++i) {
+        CodeBank header = {.exec = shared.base + i * X86_SHARED_BANK_BYTES, .size = X86_SHARED_HEADER_BYTES, .fd = -1,
+                           .generation = fork_count()};
+        void *write = code_memfd(&header) ? MAP_FAILED : mmap(NULL, header.size, PROT_NONE, MAP_SHARED, header.fd, 0);
+        CodeBank *bank = write == MAP_FAILED || banks.count == MAX_CODE_BANKS ? NULL : malloc(sizeof(*bank));
+        if (!bank) {
+            if (write != MAP_FAILED) munmap(write, header.size);
+            if (header.fd >= 0) close(header.fd);
+            return NULL; // the headers made so far stay, unused
+        }
+        header.write = write;
+        *bank = header;
+        pthread_mutex_lock(&banks.lock);
+        __atomic_store_n(&banks.list[banks.count], bank, __ATOMIC_RELAXED);
+        __atomic_store_n(&banks.count, banks.count + 1, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&banks.lock);
+    }
+    shared.area = config->code_share;
+    shared.processes = config->processes;
+    shared.banks = (X86SharedBanks){
+        .base = (uintptr_t)shared.base, .count = shared.count, .token = shared.token,
+        .area = shared.area->area, .area_bytes = sizeof(shared.area->area),
+        .lock = shared_lock, .try_lock = shared_try_lock, .unlock = shared_unlock,
+        .cells_template = shared_cells_template, .reset_cells = shared_reset_cells,
+        .prepare_code = shared_prepare_code, .written_cells = shared_written_cells,
+    };
+    return &shared.banks;
 }
 
 static int protect_page(uint64_t page, int writable) {
@@ -521,6 +696,7 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
         .insn = {.random = random_bytes},
         .trace = getenv("ELFRUN_SHADOW_TRACE") != NULL,
         .name_code = perf_map.fd >= 0 ? name_code : NULL,
+        .shared = shared_banks(config),
     };
     if (x86_shadow_init(&host)) return "cannot start the shadow engine";
     // The worker forks (guest fork): the child must not inherit the engine's lock held. Both

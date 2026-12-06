@@ -15,6 +15,7 @@
 #include "abi/cpu_model.h"
 #include "core/instance/channel.h"
 #include "core/instance/camera.h"
+#include "core/instance/code_share.h"
 #include "core/fs/dcache.h"
 #include "core/fd/fd_table.h"
 #include "core/fd/file_lock.h"
@@ -191,7 +192,8 @@ struct Instance {
 // as the process table is: Linux maps it MAP_SHARED before the first fork, Windows puts it in the
 // section each fork child inherits.
 //
-// Layout: every record first, then the channel and pipe payloads. The channels' message bytes
+// Layout: every record first, then the channel and pipe payloads, then the engine's shared
+// translations, which are host state too and no snapshot saves. The channels' message bytes
 // (KernelChannelPayloads) are attached separately by kernel_channels_attach. Both payload areas
 // are transient: no snapshot ever saves them. Today a snapshot saves `processes`, `dns` and the
 // files of the tmpfs mounts of `tmpfs` (not the records' bytes), and refuses while a runtime mount
@@ -242,6 +244,9 @@ typedef struct {
     KernelChannelPayloads payloads;
     // Last so a Windows instance can commit everything before the pipe buffers at startup.
     KernelPipePayloads pipe_payloads;
+    // Host state, after the pipe buffers so that a Windows instance, which does not share
+    // translations, leaves it reserved: the engine's shared translations (core/instance/code_share.h).
+    KernelCodeShare code_share;
 } KernelInstanceShared;
 
 // An instance whose state this process reaches directly: what is in `shared`, which the host maps
