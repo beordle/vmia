@@ -484,6 +484,8 @@ static void open_instance(void) {
     worker.instance.instance.fetch_handle = linux_broker_fetch;
     worker.instance.instance.release_handle = linux_broker_release;
     worker.instance.instance.pin_socket = linux_broker_pin_socket;
+    worker.instance.instance.export_socket = linux_broker_export_socket;
+    worker.instance.instance.fetch_socket = linux_broker_fetch_socket;
     worker.instance.instance.reap_sockets = linux_broker_reap_sockets;
     worker.instance.instance.open_handle = open_handle;
     worker.process.instance = &worker.instance.instance;
