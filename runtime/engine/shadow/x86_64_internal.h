@@ -56,5 +56,8 @@ void x86_shadow_raise(X86ThreadState *state, X86ShadowSignal signal);
 uint64_t x86_shadow_xsave_mask(void);
 // Linux's PKRU for a new process: every protection key but 0 denies access.
 enum { X86_INIT_PKRU = 0x55555554 };
+// The lookup table's address (shadow_abi.h), from x86_shadow_init on: the no-vector zone probes it
+// as translated code does (x86_64_syscall.c).
+extern const unsigned char *x86_shadow_lookup_table;
 
 #endif

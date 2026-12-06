@@ -47,6 +47,10 @@ typedef struct LinuxGuestThread {
     void *engine_state;
     struct LinuxGuestThread *self;
     stack_t signal_stack;
+    // The kernel's task of the thread, whose system calls the engine may answer without the
+    // handler (core/syscall_fast.h): the worker's to set before attach or clone hands the thread
+    // to the engine.
+    struct KernelTask *task;
 } LinuxGuestThread;
 
 // Answers one guest system call on the guest thread, on a host stack. The engine hands over the

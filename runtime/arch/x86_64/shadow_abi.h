@@ -90,6 +90,9 @@ extern uint32_t x86_darwin_state_offset;
 #define X86_RUNNING 3340
 // Two slots for guest registers translated code keeps aside (X86ThreadState.stage).
 #define X86_STAGE 3344
+// Non-zero while the guest's vector registers are live and the XSAVE buffer stale
+// (X86ThreadState.vector_live).
+#define X86_VECTOR_LIVE 3396
 // Whether to save vector state with XSAVEOPT instead of XSAVE.
 #define X86_USE_XSAVEOPT 3428
 #define X86_GS_BASE 3432

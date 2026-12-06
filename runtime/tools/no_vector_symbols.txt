@@ -1,0 +1,15 @@
+# What the no-vector zone (core/no_vector.h) may need besides its own symbols, checked by
+# tools/check_no_vector.sh. Each line: a symbol, then what it is. A function the zone calls
+# either uses no vector register (it says how that is known) or is called only after the zone's
+# way out (x86_64_shadow_save_vector) in the same function, which review keeps so.
+
+# The way out: assembly that touches no vector register but to save them (shadow_entry.S).
+x86_64_shadow_save_vector
+# Called only after x86_64_shadow_save_vector (engine/shadow/x86_64_syscall.c).
+x86_shadow_continue
+x86_shadow_host_syscall
+# Ends the process (a smashed stack): what it does to the registers does not matter.
+__stack_chk_fail
+# Data the zone reads.
+kernel_perf_local
+linux_trace_silent
