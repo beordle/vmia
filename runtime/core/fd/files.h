@@ -157,14 +157,17 @@ int kernel_files_set_cwd(KernelFiles *files, const KernelMount *mount, KernelFsN
 int kernel_files_set_cwd_path(KernelFiles *files, KernelPath *path);
 // Makes the directory open as `fd` the working directory.
 int kernel_files_fchdir(KernelFiles *files, int fd);
-// A file that travels between processes of the instance as a host handle (KernelFsOps.owns and
-// .adopt): the key of the mount whose file system opened `file`, which the receiving process finds
-// its own copy of the mount by (0: none), and the receiver's side, which makes `handle` that
-// mount's open file again (it takes `handle`; -LINUX_ENOENT, `handle` untouched, when this
-// process has no such mount or it adopts nothing). Mounts of the worker's start-up table have the
+// A file that travels between processes of the instance (KernelFsOps.owns): the key of the mount
+// whose file system opened `file`, which the receiving process finds its own copy of the mount by
+// (0: none), and the receiver's side, which makes that mount's open file again: of `handle`, the
+// host's copy of the file (.adopt; it takes `handle`; -LINUX_ENOENT, `handle` untouched, when this
+// process has no such mount or it adopts nothing), or of a shared description it holds
+// (.adopt_description, core/fd/shared_status.h; -LINUX_ESTALE when there is no such mount). Mounts of the worker's start-up table have the
 // same place in every process of the instance; those of the instance's mount namespace their id.
 uint32_t kernel_files_mount_key(const KernelFiles *files, const GuestFdResource *file);
 int kernel_files_adopt(const KernelFiles *files, uint32_t key, int64_t handle, uint64_t kflags, GuestFdResource *out);
+int kernel_files_adopt_description(const KernelFiles *files, uint32_t key, struct Instance *instance, KernelObjectId id,
+                                   uint64_t identity, GuestFdResource *out);
 // Gives what open produced the lowest free descriptor (O_CLOEXEC from kflags), taking it over
 // in every case. Returns the descriptor or a negative errno.
 int kernel_files_install(GuestFdTable *table, KernelOpened *opened, uint64_t kflags);

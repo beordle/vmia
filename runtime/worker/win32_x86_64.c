@@ -125,6 +125,7 @@ static const WindowsLoader loader = {
     .machine = GUEST_X86_64,
     .cpu = &worker.cpu,
     .vdso_trap = GUEST_VDSO_X86_SYSCALL,
+    .instance = &worker.instance.instance,
 };
 
 static int mapped(uint64_t address, size_t size, unsigned permissions);
@@ -395,7 +396,7 @@ static LONG WINAPI shadow_exception(EXCEPTION_POINTERS *pointers) {
     WindowsThread *thread = active;
     GuestContext regs;
     if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2 &&
-        record->ExceptionInformation[0] == 1 && x86_shadow_write_fault((uint64_t)record->ExceptionInformation[1], NULL, NULL))
+        record->ExceptionInformation[0] == 1 && x86_shadow_write_fault(NULL, (uint64_t)record->ExceptionInformation[1], NULL, NULL))
         return EXCEPTION_CONTINUE_EXECUTION;
     if (!thread) return EXCEPTION_CONTINUE_SEARCH;
     X86ThreadState *state = &thread->shadow;
@@ -1065,7 +1066,7 @@ static int join_instance(void *section, const char *broker, int32_t pid) {
 }
 
 // Reads the egress setting (core/net/egress.h; NULL: directly) and the DNS rules (core/net/dns.h;
-// NULL: none), and keeps both for a fork child. Returns NULL or what is wrong.
+// NULL: the egress setting's default), and keeps both for a fork child. Returns NULL or what is wrong.
 static const char *configure_egress(const char *setting, const char *dns) {
     const char *message = kernel_egress_parse(setting, &worker.egress);
     if (!message && setting && !(worker.egress_setting = _strdup(setting))) message = "cannot keep the egress setting";
@@ -1589,6 +1590,10 @@ static int run_first_program(GuestAddress entry, GuestAddress sp, HANDLE control
 static int start_guest(const WindowsWorkerOptions *options) {
     _Alignas(16) unsigned char dispatch_stack[DISPATCH_STACK_BYTES];
     GuestAddress entry, sp;
+    worker.process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &worker.image.memory};
+    if (kernel_signal_set_cpu(&worker.process, &worker.cpu)) return reject("the guest's CPU has no signal frame layout");
+    // The instance first: its processes share the program's image (core/mm/image.h).
+    if (join_instance(options->instance, options->broker, 0)) return reject("cannot set up the process's instance");
     int error = build_first_program(&entry, &sp);
     if (error == -LINUX_ENOMEM) {
         if (!worker.image.memory.stack.size) return reject("cannot allocate the guest stack");
@@ -1598,9 +1603,6 @@ static int start_guest(const WindowsWorkerOptions *options) {
     }
     if (error == -LINUX_E2BIG) return reject("guest arguments exceed stack capacity");
     if (error) return reject("cannot load the program into the x86-64 guest");
-    worker.process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &worker.image.memory};
-    if (kernel_signal_set_cpu(&worker.process, &worker.cpu)) return reject("the guest's CPU has no signal frame layout");
-    if (join_instance(options->instance, options->broker, 0)) return reject("cannot set up the process's instance");
     if ((error = open_process(dispatch_stack + sizeof(dispatch_stack)))) return error;
     return run_first_program(entry, sp, options->control);
 }

@@ -10,6 +10,8 @@
 #include "core/task/sys_exec.h"
 #include "core/task/sys_signal.h"
 #include "core/task/vdso.h"
+#include "core/task/clock.h"
+#include "core/mm/image.h"
 
 #include <bcrypt.h>
 #include <stdlib.h>
@@ -56,12 +58,11 @@ static void free_image_pages(unsigned char *host, size_t size, int placed) {
     else VirtualFree(host, 0, MEM_RELEASE);
 }
 
-// Maps planned ELF file `data` into `image`: its segments
-// get regions, its entry and program headers guest addresses, and *bias (when given) its load bias.
+// Maps fixed-address ELF file `data` into `image` (WindowsLoader.place_fixed): its segments get
+// regions, its entry and program headers guest addresses, and *bias (when given) its load bias.
 // 0 or a negative Linux errno.
-static int map_elf(const WindowsLoader *loader, const unsigned char *data, ElfImage *plan, WindowsImage *image,
-                   uint64_t hint, GuestAddress *bias) {
-    if (image->mapped_count == WINDOWS_IMAGE_ELF_LIMIT) return -LINUX_ENOMEM;
+static int map_fixed_elf(const WindowsLoader *loader, const unsigned char *data, ElfImage *plan, WindowsImage *image,
+                         uint64_t hint, GuestAddress *bias) {
     size_t previous_count = image->memory.region_count;
     size_t total = previous_count + plan->region_count;
     GuestRegion *regions = realloc(image->memory.regions, total * sizeof(*regions));
@@ -111,6 +112,36 @@ failure:
     return -LINUX_ENOEXEC;
 }
 
+// Maps planned ELF file `file` into `image`, as core loads an image (core/mm/image.h: the instance's
+// copy of it where there is one), where core/mm/mm.h's layout puts it (`hint`); a fixed-address one
+// as map_fixed_elf does. Sets *bias (when given) to its load bias. 0 or a negative Linux errno.
+static int map_elf(const WindowsLoader *loader, const KernelImageFile *file, ElfImage *plan, WindowsImage *image,
+                   uint64_t hint, GuestAddress *bias) {
+    if (image->mapped_count == WINDOWS_IMAGE_ELF_LIMIT) return -LINUX_ENOMEM;
+    if (plan->fixed) return map_fixed_elf(loader, file->bytes->data, plan, image, hint, bias);
+    uint64_t low, high;
+    int error = kernel_image_span(plan, image->memory.page_size, &low, &high);
+    if (error) return error;
+    // Free address space where the layout puts it, which no other image of this process holds (an
+    // execve builds the new image beside the old one), for core to place the image at.
+    void *free_space = windows_guest_alloc(&image->memory, hint, (size_t)(high - low), MEM_RESERVE, PAGE_NOACCESS);
+    if (!free_space) return -LINUX_ENOMEM;
+    VirtualFree(free_space, 0, MEM_RELEASE);
+    MmSpace space = windows_memory_space(&image->memory, &image->allocations);
+    int64_t moved = kernel_image_load(&space, loader->instance, file, plan, (uintptr_t)free_space, 1);
+    if (moved < 0) return (int)moved;
+    uint64_t base = low + (uint64_t)moved;
+    image->mapped[image->mapped_count++] = (WindowsMappedElf){
+        .base = (unsigned char *)(uintptr_t)base, .low = low, .size = (size_t)(high - low), .allocated = 1,
+    };
+    // The heap starts past the image's last granule, which a view of the image owns whole
+    // (host/win32/memory.h): Linux places the heap anywhere above the image too.
+    if (image->mapped_count == 1)
+        image->brk = image->brk_start = (base + (high - low) + MM_GRANULE - 1) & ~(uint64_t)(MM_GRANULE - 1);
+    if (bias) bias->value = (uint64_t)moved;
+    return 0;
+}
+
 static int install_vdso(const WindowsLoader *loader, WindowsImage *image) {
     size_t page = image->memory.page_size;
     void *address = windows_guest_alloc(&image->memory, 0, page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -142,11 +173,13 @@ int windows_image_build(const WindowsLoader *loader, KernelProgram *program, Win
                         unsigned char *stack, GuestAddress *entry, GuestAddress *sp) {
     const KernelExec *exec = &program->exec;
     // The program goes where the layout puts programs (core/mm/mm.h), its interpreter anywhere.
-    int error = map_elf(loader, exec->contents.data, &program->image, image, MM_ARENA_PROGRAMS, NULL);
+    KernelImageFile program_file = kernel_program_image(program);
+    int error = map_elf(loader, &program_file, &program->image, image, MM_ARENA_PROGRAMS, NULL);
     GuestAddress interpreter_base = {0};
     *entry = program->image.entry;
     if (!error && program->image.interpreter) {
-        error = map_elf(loader, program->interpreter_contents.data, &program->interpreter, image, 0, &interpreter_base);
+        KernelImageFile interpreter_file = kernel_program_interpreter_image(program);
+        error = map_elf(loader, &interpreter_file, &program->interpreter, image, 0, &interpreter_base);
         *entry = program->interpreter.entry;
     }
     if (!error) error = install_vdso(loader, image);
@@ -237,7 +270,7 @@ void windows_image_release(WindowsImage *image) {
     if (image->vdso.value) VirtualFree((void *)(uintptr_t)image->vdso.value, 0, MEM_RELEASE);
     for (size_t index = 0; index < image->mapped_count; ++index) {
         WindowsMappedElf *elf = &image->mapped[index];
-        free_image_pages(elf->placed ? elf->placed : elf->base, elf->size, elf->placed != NULL);
+        if (!elf->allocated) free_image_pages(elf->placed ? elf->placed : elf->base, elf->size, elf->placed != NULL);
         elf_plan_destroy(&elf->segments);
     }
     kernel_objects_forget(&image->memory);
@@ -260,6 +293,7 @@ typedef struct {
     const unsigned char *bytes;
     size_t size;
     void *owned;
+    KernelFileBytes loaded; // `bytes` with the file's stat before they were read (core/mm/image.h)
 } FileContents;
 
 static int file_contents(GuestFdTable *files, int fd, FileContents *out) {
@@ -267,14 +301,17 @@ static int file_contents(GuestFdTable *files, int fd, FileContents *out) {
     const GuestFdResource *file = guest_fd_get(files, fd);
     if (!file) return -LINUX_EBADF;
     out->identity = guest_fd_file(files, fd);
+    KernelStat status;
+    int64_t read_ns = kernel_clock_realtime_ns();
+    int stated = file->ops && file->ops->stat && !file->ops->stat(file->metadata, &status);
     const void *bytes;
     if (!kernel_imagefs_contents(file, &bytes, &out->size)) {
         out->bytes = bytes;
+        out->loaded = (KernelFileBytes){.data = bytes, .size = out->size, .status = stated ? status : (KernelStat){0},
+                                        .read_ns = read_ns};
         return 0;
     }
-    KernelStat status;
-    if (!file->ops || !file->ops->stat || !file->ops->pread || file->ops->stat(file->metadata, &status))
-        return -LINUX_ENODEV;
+    if (!stated || !file->ops->pread) return -LINUX_ENODEV;
     if ((status.mode & 0170000) != 0100000) return -LINUX_ENODEV;
     unsigned char *copy = malloc(status.size ? (size_t)status.size : 1);
     if (!copy) return -LINUX_ENOMEM;
@@ -288,7 +325,8 @@ static int file_contents(GuestFdTable *files, int fd, FileContents *out) {
         if (!count) break;
         done += (size_t)count;
     }
-    *out = (FileContents){.identity = out->identity, .bytes = copy, .size = done, .owned = copy};
+    *out = (FileContents){.identity = out->identity, .bytes = copy, .size = done, .owned = copy,
+                          .loaded = {.data = copy, .size = done, .status = status, .read_ns = read_ns}};
     return 0;
 }
 
@@ -308,7 +346,8 @@ static int64_t map_library(const WindowsLoader *loader, WindowsImage *image, con
         elf_plan_destroy(&plan);
         return 0;
     }
-    int result = map_elf(loader, file->bytes, &plan, image, 0, NULL);
+    KernelImageFile image_file = {.bytes = &file->loaded, .file = file->identity};
+    int result = map_elf(loader, &image_file, &plan, image, 0, NULL);
     if (result) {
         elf_plan_destroy(&plan);
         return result;

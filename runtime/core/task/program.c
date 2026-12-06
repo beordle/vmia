@@ -10,7 +10,8 @@ int kernel_program_prepare(KernelFiles *files, GuestMachine machine, KernelProgr
     KernelExec *exec = &program->exec;
     if (elf_plan_executable(exec->contents.data, exec->contents.size, machine, &program->image)) return -LINUX_ENOEXEC;
     if (!program->image.interpreter) return 0;
-    int error = kernel_files_load(files, program->image.interpreter, &program->interpreter_contents, NULL);
+    int error = kernel_files_load(files, program->image.interpreter, &program->interpreter_contents,
+                                  &program->interpreter_file);
     if (error) return error;
     if (elf_plan_library(program->interpreter_contents.data, program->interpreter_contents.size, machine,
                          &program->interpreter))
@@ -23,12 +24,15 @@ void kernel_program_release(KernelProgram *program) {
     elf_plan_destroy(&program->image);
     elf_plan_destroy(&program->interpreter);
     kernel_file_bytes_release(&program->interpreter_contents);
+    if (program->interpreter_file) guest_file_release(program->interpreter_file);
     *program = (KernelProgram){0};
 }
 
 void kernel_program_loaded(KernelProgram *program) {
     kernel_file_bytes_release(&program->exec.contents);
     kernel_file_bytes_release(&program->interpreter_contents);
+    if (program->interpreter_file) guest_file_release(program->interpreter_file);
+    program->interpreter_file = NULL;
 }
 
 void kernel_program_show(KernelBuiltinMounts *vfs, const KernelProgram *program) {

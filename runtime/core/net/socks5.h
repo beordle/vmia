@@ -30,7 +30,7 @@ typedef struct {
     int error;
     KernelNetEndpoint destination;
     KernelNetEndpoint bound;
-    const KernelSocksProxy *proxy;
+    const KernelEgressProxy *proxy;
     uint8_t buffer[515]; // the message being sent, or the reply being read
     uint16_t length;     // bytes of it to send or read
     uint16_t done;       // bytes of it sent or read
@@ -38,7 +38,7 @@ typedef struct {
 
 // Starts the handshake for `command` to `destination` (an address or a name) on a connection to
 // proxy->server that the caller has just made. `proxy` must outlive the machine.
-void kernel_socks5_start(KernelSocks5 *socks, const KernelSocksProxy *proxy, KernelSocks5Command command,
+void kernel_socks5_start(KernelSocks5 *socks, const KernelEgressProxy *proxy, KernelSocks5Command command,
                          const KernelNetEndpoint *destination);
 
 // WRITE: the bytes still to send. The caller sends some and says how many.

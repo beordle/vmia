@@ -43,6 +43,10 @@
 // steady state with pages checked after 10 faults). Not for pages of shared mappings or their
 // views, whose code is watched by object page through every view (below), and not with
 // ShadowWatchOps.verify: there trust (above) is the way out of the faults, on the guest's word.
+// A checked page's code sees a write when it is entered next, so a store into the rest of the block
+// it runs in would be missed: a guest seen doing that on a watched page (the x86 engine restarts the
+// store there) has no checked pages from then on (shadow_watch_no_check), nor one whose user set
+// ELFRUN_SHADOW_CHECKED=0. A guest that does it first on a checked page is not seen.
 //
 // Every store a decoder does not take, a store across two pages, a host without a second view and a
 // page in its hold take the release. Both are correct for any interleaving of threads: the replay
@@ -151,6 +155,9 @@ typedef struct {
     size_t host_writers;
     // Whether there are records at all (shadow_watch_idle), set with the engine's lock held.
     int busy;
+    // No page is checked (shadow_watch_no_check): code that writes the rest of the block it runs in
+    // runs as the CPU runs it only on pages that are watched.
+    int no_check;
     ShadowWatchStats stats;
 } ShadowWatch;
 
@@ -205,6 +212,10 @@ void shadow_watch_synced(ShadowWatch *w, uint64_t start, uint64_t size);
 // view is dropped. The engine drops its own translations of the range itself, before this: a page
 // is never writable while code translated from it can still be found.
 void shadow_watch_changed(ShadowWatch *w, uint64_t start, uint64_t size, int restore);
+// Checked pages end, for good: their code goes, and their next translation watches them again; no
+// page is checked from now on. For a guest whose store wrote the rest of the block it ran in (which
+// a checked page's code would see only on its next entry), or one the user wants watched alone.
+void shadow_watch_no_check(ShadowWatch *w);
 // Every watch ends without a protection change (a new program, or a fork child that starts over),
 // and all shared code is forgotten. Frees what the watches hold.
 void shadow_watch_reset(ShadowWatch *w);

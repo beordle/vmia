@@ -345,9 +345,9 @@ static void free_chunk(Op *op, uint32_t chunk) {
     op->area->free_chunk = chunk;
 }
 
+// A right that carries an open file description (KernelUnixRight.description).
 static int description_right(const KernelUnixRight *right) {
-    return right->kind == KERNEL_UNIX_RIGHT_SOCKET || right->kind == KERNEL_UNIX_RIGHT_TMPFS ||
-           right->kind == KERNEL_UNIX_RIGHT_EVENT || right->kind == KERNEL_UNIX_RIGHT_FIFO;
+    return right->kind != KERNEL_UNIX_RIGHT_ENDPOINT && kernel_object_valid(right->description);
 }
 
 static void drop_description_right(Op *op, const KernelUnixRight *right) {
@@ -369,13 +369,15 @@ static void drop_right(Op *op, uint32_t index) {
         }
         record->next = area->free_right;
         area->free_right = index;
-    } else if (description_right(&record->right)) {
-        drop_description_right(op, &record->right);
-        record->next = area->free_right;
-        area->free_right = index;
-    } else { // the broker's copy goes once the lock is released (end)
-        record->next = area->release;
-        area->release = index;
+    } else {
+        if (description_right(&record->right)) drop_description_right(op, &record->right);
+        if (record->right.kind == KERNEL_UNIX_RIGHT_HANDLE) { // the broker's copy goes once the lock is released (end)
+            record->next = area->release;
+            area->release = index;
+        } else {
+            record->next = area->free_right;
+            area->free_right = index;
+        }
     }
 }
 
@@ -1334,9 +1336,11 @@ static void take_rights(Op *op, KernelUnixMessage *message, int peek, KernelUnix
                 record->next = area->free_right;
                 area->free_right = right;
             } else if (fits && record->right.kind == KERNEL_UNIX_RIGHT_HANDLE) {
-                // A broker hold: the caller fetches and lets go of it.
+                // A broker hold: the caller fetches and lets go of it; its description's receipt
+                // stands in for the queue's reference.
                 KernelUnixUser *user = user_of(area, record->uid, 0);
                 if (user && user->inflight) --user->inflight;
+                if (description_right(&record->right)) drop_description_right(op, &record->right);
                 record->next = area->free_right;
                 area->free_right = right;
             } else {
@@ -1448,15 +1452,16 @@ int64_t kernel_unix_receive(KernelUnix *view, uint32_t ref, const KernelUnixIove
     return result;
 }
 
-void kernel_unix_right_drop(KernelUnix *view, const KernelUnixRight *right, int peeked) {
+void kernel_unix_right_drop(KernelUnix *view, const KernelUnixRight *right, int hold_taken) {
     if (right->kind == KERNEL_UNIX_RIGHT_ENDPOINT) {
         kernel_unix_drop(view, right->endpoint, view->table->self);
-    } else if (description_right(right)) {
-        if (kernel_object_receipt_drop(view->objects, right->description) && view->reap_descriptions)
-            view->reap_descriptions(view->context, 1u << right->kind);
-    } else if (!peeked && view->release_hold) {
-        view->release_hold(view->context, right->hold);
+        return;
     }
+    if (description_right(right) && kernel_object_receipt_drop(view->objects, right->description) &&
+        view->reap_descriptions)
+        view->reap_descriptions(view->context, 1u << right->kind);
+    if (right->kind == KERNEL_UNIX_RIGHT_HANDLE && !hold_taken && view->release_hold)
+        view->release_hold(view->context, right->hold);
 }
 
 // ---- A process gone -----------------------------------------------------------------------------

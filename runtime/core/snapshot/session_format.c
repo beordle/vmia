@@ -73,9 +73,9 @@ int snapshot_session_write(SnapshotWriter *writer, const SnapshotMember *members
                 if (object_count == SNAPSHOT_SESSION_OBJECT_LIMIT) { error = -LINUX_ENOSPC; break; }
                 Object *entry = &objects[object_count++];
                 *entry = (Object){.key = key, .object = {type, record}};
-                uint32_t kind = snapshot_get_u32(&record); // KERNEL_SNAPSHOT_KIND: id, then version
-                if ((kind & 0xffff) == KERNEL_SNAPSHOT_FILE_HOST_PIPE) {
-                    error = kernel_snapshot_get_host_pipe(&record, kind >> 16, &entry->pipe);
+                uint32_t kind = snapshot_get_u32(&record); // KERNEL_SNAPSHOT_KIND: an id and a version
+                if (kernel_snapshot_kind_id(kind) == KERNEL_SNAPSHOT_FILE_HOST_PIPE) {
+                    error = kernel_snapshot_get_host_pipe(&record, kernel_snapshot_kind_version(kind), &entry->pipe);
                     if (!error) error = add_pipe(objects, &object_count, &entry->pipe, &entry->pipe_id);
                 }
             }

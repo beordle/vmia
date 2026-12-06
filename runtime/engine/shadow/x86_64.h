@@ -245,10 +245,14 @@ void x86_shadow_reset_with_polling(int enabled);
 // is one the engine watches, the engine either replays the store for the thread (the host's
 // write_guest) and drops only the translations of the bytes it wrote, moving regs->rip past it
 // (X86_WRITE_REPLAYED: the host goes on at `regs`), or drops the page's translations and makes it
-// writable again (X86_WRITE_RETRY: the host runs the store again). 0: the fault is not the engine's.
+// writable again (X86_WRITE_RETRY: the host runs the store again). A store that wrote the code after
+// it in the block it runs is started again by itself in the thread `state` (NULL: the host cannot
+// say), and the code after it translated anew (X86_WRITE_REPLAYED, with regs leading there), as the
+// CPU runs the bytes the store leaves. 0: the fault is not the engine's.
 // Takes the engine's lock: a host signal handler, not async-signal-safe beyond that.
 enum { X86_WRITE_RETRY = 1, X86_WRITE_REPLAYED = 2 };
-int x86_shadow_write_fault(uint64_t address, GuestContext *regs, const unsigned char (*xmm)[16]);
+int x86_shadow_write_fault(X86ThreadState *state, uint64_t address, GuestContext *regs,
+                           const unsigned char (*xmm)[16]);
 // Sets up a thread's state to start at `rip` with stack `rsp`. dispatch_sp is the host stack the
 // engine's own code runs on for this thread; it must be 16-byte aligned.
 void x86_shadow_thread_init(X86ThreadState *state, void *dispatch_sp, uint64_t rip, uint64_t rsp);
@@ -297,6 +301,10 @@ int x86_shadow_catch_exception(X86ThreadState *state, GuestContext *regs, const 
 // The guest's registers at a system call (GuestSyscall.regs), which the kernel reads and changes,
 // and back. The XSAVE area is the thread state's own.
 void x86_shadow_save_context(GuestContext *regs, X86ThreadState *state);
+// The x87's last instruction pointer in the thread state becomes the guest instruction's whose
+// translation the CPU recorded (the guest's images and signal frames show it). Takes the engine's
+// lock when it is the translated code's.
+void x86_shadow_guest_fip(X86ThreadState *state);
 void x86_shadow_load_context(X86ThreadState *state, const GuestContext *regs);
 
 typedef struct {

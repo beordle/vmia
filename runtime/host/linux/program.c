@@ -13,46 +13,12 @@ void linux_program_release(LinuxPreparedProgram *prepared) {
     *prepared = (LinuxPreparedProgram){0};
 }
 
-static unsigned host_protection(unsigned permissions) {
-    return (permissions & GUEST_READ ? PROT_READ : 0) | (permissions & GUEST_WRITE ? PROT_WRITE : 0) |
-           (permissions & GUEST_EXEC ? PROT_EXEC : 0);
-}
-
-// Maps an ELF image planned by elf_plan: one reservation for its whole span, segments copied in,
-// the gaps between them unmapped, then each segment given its permissions. A position-independent
-// image goes at `preferred` when that is free. Returns the load bias, or a negative Linux errno.
-static int64_t load_elf(LinuxAddressSpace *space, const unsigned char *data, ElfImage *image, uint64_t preferred) {
-    uint64_t mask = space->memory.page_size - 1;
-    uint64_t low = image->regions[0].start.value & ~mask, high = low;
-    for (size_t i = 0; i < image->region_count; ++i) {
-        uint64_t start = image->regions[i].start.value & ~mask;
-        uint64_t end = image->regions[i].start.value + image->regions[i].size;
-        if (start < high || end > UINT64_MAX - mask) return -LINUX_ENOEXEC;
-        high = (end + mask) & ~mask;
-    }
-    int64_t base = linux_memory_reserve(space, image->fixed ? low : preferred, high - low, image->fixed);
-    if (base < 0) return base;
-    uint64_t bias = (uint64_t)base - low, previous_end = (uint64_t)base;
-    for (size_t i = 0; i < image->region_count; ++i) {
-        GuestRegion region = image->regions[i];
-        memcpy((void *)(uintptr_t)(region.start.value + bias), data + image->file_segments[i].offset,
-               (size_t)image->file_segments[i].size);
-        uint64_t start = (region.start.value & ~mask) + bias;
-        uint64_t end = ((region.start.value + region.size + mask) & ~mask) + bias;
-        if (start > previous_end && linux_memory_unmap(space, previous_end, start - previous_end))
-            return -LINUX_ENOMEM;
-        previous_end = end;
-    }
-    for (size_t i = 0; i < image->region_count; ++i) {
-        GuestRegion region = image->regions[i];
-        uint64_t start = (region.start.value & ~mask) + bias;
-        uint64_t end = ((region.start.value + region.size + mask) & ~mask) + bias;
-        int error = linux_memory_protect(space, start, end - start, host_protection(region.permissions));
-        if (error) return error;
-    }
-    image->entry.value += bias;
-    image->phdr.value += bias;
-    return (int64_t)bias;
+// An ELF image where core/mm/mm.h's layout puts it, from the instance's copy where there is one
+// (core/mm/image.h). Returns the load bias, or a negative Linux errno.
+static int64_t load_elf(LinuxAddressSpace *space, Instance *instance, const KernelImageFile *file, ElfImage *image,
+                        uint64_t preferred) {
+    MmSpace view = linux_memory_view(space);
+    return kernel_image_load(&view, instance, file, image, preferred, 0);
 }
 
 // The first address after an image loaded with `bias`: where its heap starts.
@@ -76,8 +42,8 @@ static int64_t install_vdso(LinuxAddressSpace *space) {
     return address;
 }
 
-int linux_program_install(LinuxAddressSpace *space, LinuxPreparedProgram *prepared, const GuestCpuAux *cpu,
-                          LinuxProgram *out) {
+int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPreparedProgram *prepared,
+                          const GuestCpuAux *cpu, LinuxProgram *out) {
     KernelProgram *program = &prepared->program;
     KernelExec *exec = &program->exec;
     // The layout every worker uses (core/mm/mm.h), in its order: the stack at the top of the arena, a
@@ -85,7 +51,8 @@ int linux_program_install(LinuxAddressSpace *space, LinuxPreparedProgram *prepar
     // interpreter and the vDSO top-down below the stack.
     int64_t stack = linux_memory_map_stack(space, MM_STACK_BYTES);
     if (stack < 0) return (int)stack;
-    int64_t bias = load_elf(space, exec->contents.data, &program->image, MM_ARENA_PROGRAMS);
+    KernelImageFile file = kernel_program_image(program);
+    int64_t bias = load_elf(space, instance, &file, &program->image, MM_ARENA_PROGRAMS);
     if (bias < 0) return (int)bias;
     *out = (LinuxProgram){.entry = program->image.entry.value};
     space->brk_start = space->brk = image_end(space, &program->image, (uint64_t)bias);
@@ -93,7 +60,8 @@ int linux_program_install(LinuxAddressSpace *space, LinuxPreparedProgram *prepar
     // A dynamically linked program starts in its interpreter, which loads the rest.
     GuestAddress interpreter_base = {0};
     if (program->image.interpreter) {
-        int64_t interpreter_bias = load_elf(space, program->interpreter_contents.data, &program->interpreter, 0);
+        KernelImageFile interpreter = kernel_program_interpreter_image(program);
+        int64_t interpreter_bias = load_elf(space, instance, &interpreter, &program->interpreter, 0);
         if (interpreter_bias < 0) return (int)interpreter_bias;
         out->entry = program->interpreter.entry.value;
         uint64_t mask = space->memory.page_size - 1;

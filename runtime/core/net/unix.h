@@ -76,17 +76,23 @@ enum {
     KERNEL_UNIX_RIGHT_TMPFS = 4,
     KERNEL_UNIX_RIGHT_EVENT = 5,
     KERNEL_UNIX_RIGHT_FIFO = 6,
+    // A file that is nothing but what it is and its status flags (core/fd/shared_status.h).
+    KERNEL_UNIX_RIGHT_STATUS = 7,
 };
 typedef struct {
     uint8_t kind;
-    uint8_t reserved[3];
+    uint8_t maker;       // STATUS: what makes the file again (KERNEL_REMADE_BY_*)
+    uint8_t reserved[2];
     uint32_t open_flags; // the open file's status flags (O_ACCMODE, O_APPEND, O_NONBLOCK)
     uint32_t endpoint;   // ENDPOINT: the socket
-    uint32_t mount;      // HANDLE: the mount whose file system opened it (kernel_files_mount_key), or 0
-    union {
-        int64_t hold;               // HANDLE: the broker's hold (core/instance/broker.h)
-        KernelObjectId description; // instance-backed objects: their open description
-    };
+    // HANDLE, STATUS: the mount whose file system opened it (kernel_files_mount_key), or 0
+    uint32_t mount;
+    int64_t hold;               // HANDLE: the broker's hold (core/instance/broker.h)
+    // The open file description the file is, which the queue holds a reference to while the right
+    // is in flight: every instance-backed object's, and a host file's (HANDLE) whose description is
+    // the instance's (KernelFileOps.description); {0, 0} for none.
+    KernelObjectId description;
+    uint64_t identity; // STATUS: what the file is, where its description does not say (KernelFileOps.share)
 } KernelUnixRight;
 
 // ---- The shared records -----------------------------------------------------------------------
@@ -317,8 +323,10 @@ int64_t kernel_unix_receive(KernelUnix *unix_view, uint32_t ref, const KernelUni
                             size_t total, unsigned flags, KernelUnixRight *rights, unsigned capacity,
                             const KernelUnixReceived *previous, KernelUnixReceived *out);
 
-// Drops a file the caller got from a receive and cannot install.
-void kernel_unix_right_drop(KernelUnix *unix_view, const KernelUnixRight *right, int peeked);
+// Drops a file the caller got from a receive and cannot install, or that it installed: the receipt
+// of its description goes, and a HANDLE's broker hold unless `hold_taken` (a peek leaves it to the
+// message; a fetch that took it, to the caller).
+void kernel_unix_right_drop(KernelUnix *unix_view, const KernelUnixRight *right, int hold_taken);
 
 // Process `pid` is gone: its holds go, and what only it held closes.
 void kernel_unix_process_gone(KernelUnix *unix_view, int32_t pid);

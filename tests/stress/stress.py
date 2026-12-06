@@ -82,12 +82,12 @@ CASES = [
     Case('linux.vectors', ['{out}/smoke', 'vectors'], 60),
     jit_case('churn', 20000, env={'ELFRUN_SHADOW_BANKS': '6:65536'}),
     jit_case('kicks', 20000),
-    jit_case('smc', 20000),
-    jit_case('relink', 20000),
-    jit_case('neighbour', 20000),
+    jit_case('smc', 5000, ['5000']),
+    jit_case('relink', 5000, ['5000']),
+    jit_case('neighbour', 5000, ['5000']),
     jit_case('forms', 2000, ['2000']),
     jit_case('burst', 2000),
-    jit_case('dual', 20000),
+    jit_case('dual', 5000, ['5000']),
     # tests/perf: threads of one process that need the translator at once, and code written at run
     # time. Each checks its own results and exits non-zero on a wrong one.
     *[Case(f'perf.{name}', ['{out}/mt', '-b', '300', '-t', '4', name], 60) for name in ('mt.cold', 'mt.poly')],

@@ -87,6 +87,12 @@ typedef enum {
     X86_SYSTEM_WRPKRU,   // 0F 01 EF
     X86_SYSTEM_XRSTOR,   // XRSTOR (0F AE /5): may load PKRU
     X86_SYSTEM_SEGMENT_BRANCH, // near indirect CALL/JMP through an FS or GS memory operand
+    // The guest's TF (X86ThreadState.guest_tf), which translated code never runs with: PUSHF while
+    // it is set, POPF of a value that has it or while it is set (the translator's, not
+    // x86_insn_system's).
+    X86_SYSTEM_FPENV,          // FNSTENV (D9 /6), FNSAVE (DD /6): their FIP is the guest's instruction
+    X86_SYSTEM_PUSHF,          // PUSHF (9C)
+    X86_SYSTEM_POPF,           // POPF (9D)
     // 32-bit code only (arch/x86_64/compat.h):
     X86_SYSTEM_FAR_CALL_PTR,   // CALL ptr16:32 (9A)
     X86_SYSTEM_FAR_JMP_PTR,    // JMP ptr16:32 (EA)

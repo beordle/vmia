@@ -110,6 +110,7 @@ static KernelObjectRecord *new_record(KernelObjectTable *table, const KernelObje
     if (key->kind == KERNEL_OBJECT_HOST_DESCRIPTION) {
         atomic_init(&record->status.lock, 0);
         atomic_init(&record->status.flags, (uint32_t)key->key[0]);
+        atomic_init(&record->status.identity, key->key[1]);
     }
     return record;
 }
@@ -137,7 +138,8 @@ int kernel_object_get(KernelObjects *view, const KernelObjectKey *key, KernelObj
     lock(view);
     int unkeyed = key->kind == KERNEL_OBJECT_ANONYMOUS || key->kind == KERNEL_OBJECT_TMPFS_DESCRIPTION ||
                   key->kind == KERNEL_OBJECT_HOST_DESCRIPTION || key->kind == KERNEL_OBJECT_EVENT ||
-                  key->kind == KERNEL_OBJECT_FIFO_END || key->kind == KERNEL_OBJECT_TMPFS_FIFO_END;
+                  key->kind == KERNEL_OBJECT_FIFO_END || key->kind == KERNEL_OBJECT_TMPFS_FIFO_END ||
+                  key->kind == KERNEL_OBJECT_NETLINK;
     KernelObjectRecord *record = unkeyed ? NULL : find(table, key);
     int made = !record;
     if (made) record = new_record(table, key);
@@ -148,9 +150,9 @@ int kernel_object_get(KernelObjects *view, const KernelObjectKey *key, KernelObj
     return error;
 }
 
-int kernel_description_status_create(KernelObjects *view, uint32_t flags, KernelObjectId *id,
+int kernel_description_status_create(KernelObjects *view, uint32_t flags, uint64_t identity, KernelObjectId *id,
                                      KernelDescriptionStatus **status) {
-    const KernelObjectKey key = {.kind = KERNEL_OBJECT_HOST_DESCRIPTION, .key = {flags, 0}};
+    const KernelObjectKey key = {.kind = KERNEL_OBJECT_HOST_DESCRIPTION, .key = {flags, identity}};
     int error = kernel_object_get(view, &key, id);
     if (!error) *status = &view->table->records[id->index].status;
     return error;

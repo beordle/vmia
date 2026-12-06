@@ -5,6 +5,7 @@
 #include "../abi_wire.h"
 #include "../errno_map.h"
 #include "core/fd/fd_events.h"
+#include "core/fd/shared_status.h"
 #include "core/instance/camera.h"
 #include "core/task/sys_process.h"
 #include "core/task/task.h"
@@ -79,16 +80,21 @@ static int defines(const char *name) {
 
 // ---- Device files -----------------------------------------------------------------------------
 
+// A device file is its device and its status flags: SCM_RIGHTS and exec share its description by
+// those (core/fd/shared_status.h; the identity is the device's index).
 typedef struct {
     int index;
     int (*get_random)(void *buffer, size_t length);
-    unsigned open_flags;
+    KernelSharedStatus status;
 } Device;
+
+static unsigned device_flags(const Device *device) { return kernel_shared_status_flags(&device->status); }
 
 static int64_t device_read(void *object, void *buffer, size_t length, unsigned open_flags) {
     (void)open_flags;
     Device *device = object;
-    if ((device->open_flags & KOPEN_PATH) || (device->open_flags & KOPEN_ACCMODE) == KOPEN_WRONLY) return -LINUX_EBADF;
+    unsigned flags = device_flags(device);
+    if ((flags & KOPEN_PATH) || (flags & KOPEN_ACCMODE) == KOPEN_WRONLY) return -LINUX_EBADF;
     if (!length) return 0;
     switch (devices[device->index].kind) {
     case DEVICE_NULL:
@@ -110,13 +116,14 @@ static int64_t device_read(void *object, void *buffer, size_t length, unsigned o
 static int64_t device_write(void *object, const void *buffer, size_t length, unsigned open_flags) {
     (void)buffer; (void)open_flags;
     Device *device = object;
-    if ((device->open_flags & KOPEN_PATH) || (device->open_flags & KOPEN_ACCMODE) == KOPEN_RDONLY) return -LINUX_EBADF;
+    unsigned flags = device_flags(device);
+    if ((flags & KOPEN_PATH) || (flags & KOPEN_ACCMODE) == KOPEN_RDONLY) return -LINUX_EBADF;
     return devices[device->index].kind == DEVICE_FULL ? -LINUX_ENOSPC : (int64_t)length;
 }
 
 static int64_t device_lseek(void *object, int64_t offset, int whence) {
     (void)offset; (void)whence;
-    return ((Device *)object)->open_flags & KOPEN_PATH ? -LINUX_EBADF : 0;
+    return device_flags(object) & KOPEN_PATH ? -LINUX_EBADF : 0;
 }
 
 static uint32_t device_poll_mask(void *object) {
@@ -124,11 +131,12 @@ static uint32_t device_poll_mask(void *object) {
     return GUEST_EVENT_DEFAULT_POLL;
 }
 
-static int device_get_flags(void *object) { return (int)((Device *)object)->open_flags; }
+static int device_get_flags(void *object) { return (int)device_flags(object); }
 
+// F_SETFL's flags a device keeps, as Linux keeps them for a file without direct I/O or O_NOATIME's
+// owner check: they say how the descriptor is used, and the device does what it does either way.
 static int device_set_flags(void *object, unsigned flags) {
-    Device *device = object;
-    device->open_flags = (device->open_flags & KOPEN_ACCMODE) | (flags & KOPEN_NONBLOCK);
+    kernel_shared_status_set_flags(&((Device *)object)->status, KOPEN_APPEND | KOPEN_NONBLOCK | KOPEN_FASYNC, flags);
     return 0;
 }
 
@@ -148,7 +156,23 @@ static int device_stat(void *object, KernelStat *out) {
     return 0;
 }
 
-static void device_close(void *object) { free(object); }
+static int device_share(void *object, int create, KernelObjectId *id, uint64_t *identity) {
+    *identity = 0; // the description's: the device
+    return kernel_shared_status_share(&((Device *)object)->status, current_instance(), create, id);
+}
+
+static void device_description_created(void *object, GuestFileDescription *file) {
+    kernel_shared_status_created(&((Device *)object)->status, file);
+}
+
+static int device_fork_prepare(void *object, int32_t child, int undo) {
+    return kernel_shared_status_fork_prepare(&((Device *)object)->status, current_instance(), child, undo);
+}
+
+static void device_close(void *object) {
+    kernel_shared_status_close(&((Device *)object)->status);
+    free(object);
+}
 
 static const KernelFileOps device_ops = {
     .concurrent = 1,
@@ -160,6 +184,10 @@ static const KernelFileOps device_ops = {
     .get_flags = device_get_flags,
     .set_flags = device_set_flags,
     .stat = device_stat,
+    .description_created = device_description_created,
+    .fork_prepare = device_fork_prepare,
+    .share = device_share,
+    .remade_by = KERNEL_REMADE_BY_MOUNT,
     .close = device_close,
 };
 
@@ -199,7 +227,7 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
             kernel_camera_stat(&info);
             entries[count++] = (KernelDirEntry){"video0", info.ino, KERNEL_DT_CHR};
         }
-        return kernel_listing_open(fs, "", entries, count, 10, LINUX_TMPFS_MAGIC, kflags, out);
+        return kernel_listing_open(&kernel_devfs_ops, fs, "", entries, count, 10, LINUX_TMPFS_MAGIC, kflags, out);
     }
     int fd = magic_link(name);
     if (fd != -1) {
@@ -214,7 +242,7 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         entries[0] = (KernelDirEntry){".", TUN_DIRECTORY_INO, KERNEL_DT_DIR};
         entries[1] = (KernelDirEntry){"..", 10, KERNEL_DT_DIR};
         entries[2] = (KernelDirEntry){"tun", TUN_INO, KERNEL_DT_CHR};
-        return kernel_listing_open(fs, name, entries, 3, TUN_DIRECTORY_INO, LINUX_TMPFS_MAGIC, kflags, out);
+        return kernel_listing_open(&kernel_devfs_ops, fs, name, entries, 3, TUN_DIRECTORY_INO, LINUX_TMPFS_MAGIC, kflags, out);
     }
     if (tun_path(name) == 2) return -LINUX_ENODEV;
     if (tty_path(fs, name)) {
@@ -251,12 +279,11 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
     if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
     Device *device = calloc(1, sizeof(*device));
     if (!device) return -LINUX_ENOMEM;
-    *device = (Device){
-        .index = index,
-        .get_random = fs->get_random,
-        .open_flags = (unsigned)(kflags & (kflags & KOPEN_PATH ? KOPEN_PATH | KOPEN_NOFOLLOW
-                                                             : KOPEN_ACCMODE | KOPEN_NONBLOCK)),
-    };
+    *device = (Device){.index = index, .get_random = fs->get_random};
+    kernel_shared_status_init(&device->status,
+                              (unsigned)(kflags & (kflags & KOPEN_PATH ? KOPEN_PATH | KOPEN_NOFOLLOW
+                                                                     : KOPEN_ACCMODE | KOPEN_NONBLOCK)),
+                              (uint64_t)index);
     *out = (KernelOpened){.resource = {.metadata = device, .kind = GUEST_FILE_KERNEL, .ops = &device_ops}};
     return 0;
 }
@@ -348,6 +375,31 @@ static int devfs_describe_file(void *instance, const GuestFdResource *file, char
     return 0;
 }
 
+static int devfs_owns(void *instance, const GuestFdResource *file) {
+    return file->ops == &device_ops || kernel_generated_owns(&kernel_devfs_ops, instance, file);
+}
+
+// A device file another process shared: the device its description names.
+static int devfs_adopt_description(void *fs_instance, struct Instance *instance, KernelObjectId id, uint64_t identity,
+                                   GuestFdResource *out) {
+    // A directory has an identity (core/fs/kernfs.c); a device's description says which it is.
+    if (identity) return kernel_generated_adopt(&kernel_devfs_ops, fs_instance, instance, id, identity, LINUX_TMPFS_MAGIC, out);
+    KernelDevFs *fs = fs_instance;
+    Device *device = calloc(1, sizeof(*device));
+    if (!device) return -LINUX_ENOMEM;
+    int error = kernel_shared_status_adopt(&device->status, instance, id);
+    uint64_t index = error ? 0 : kernel_shared_status_identity(&device->status);
+    if (!error && index >= DEVICE_COUNT) error = -LINUX_ESTALE;
+    if (error) {
+        free(device);
+        return error;
+    }
+    device->index = (int)index;
+    device->get_random = fs->get_random;
+    *out = (GuestFdResource){.metadata = device, .kind = GUEST_FILE_KERNEL, .ops = &device_ops};
+    return 0;
+}
+
 static int devfs_snapshot(void *instance, KernelFsSnapshot *out) {
     (void)instance;
     strcpy(out->kind, "devfs");
@@ -372,6 +424,8 @@ const KernelFsOps kernel_devfs_ops = {
     .readlink = devfs_readlink,
     .describe = kernel_generated_describe,
     .describe_file = devfs_describe_file,
+    .owns = devfs_owns,
+    .adopt_description = devfs_adopt_description,
     .node_of = kernel_generated_node_of,
     .node_release = kernel_generated_node_release,
     .snapshot = devfs_snapshot,

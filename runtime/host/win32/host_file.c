@@ -45,6 +45,7 @@ typedef struct {
     _Atomic(KernelDescriptionStatus *) shared_status;
     Instance *status_instance;
     KernelObjectId status_id;
+    GuestFileDescription *wrapper; // this process's (KernelFileOps.description_created)
     KernelHostReadySource readiness;
     unsigned properties; // WINDOWS_FILE_*
     DWORD type;          // FILE_TYPE_DISK, FILE_TYPE_PIPE or FILE_TYPE_CHAR
@@ -78,6 +79,8 @@ static void bind_status(WindowsFile *file, Instance *instance, KernelObjectId id
     file->status_instance = instance;
     file->status_id = id;
     atomic_store(&file->shared_status, status);
+    if (file->wrapper && instance->description_files)
+        guest_description_publish(instance->description_files, id.index, file->wrapper);
     if (file->serial_port || file->type == FILE_TYPE_PIPE) {
         unsigned kind = file->serial_port ? KERNEL_HOST_READY_SERIAL :
                         (flags_of(file) & KOPEN_ACCMODE) == KOPEN_WRONLY ?
@@ -92,7 +95,7 @@ static int promote_status_in(WindowsFile *file, Instance *instance) {
     if (!objects) return 0;
     KernelObjectId id;
     KernelDescriptionStatus *status;
-    int error = kernel_description_status_create(objects, (uint32_t)flags_of(file), &id, &status);
+    int error = kernel_description_status_create(objects, (uint32_t)flags_of(file), 0, &id, &status);
     if (!error) bind_status(file, instance, id, status);
     return error;
 }
@@ -100,6 +103,31 @@ static int promote_status_in(WindowsFile *file, Instance *instance) {
 static int promote_status(WindowsFile *file) {
     KernelTask *task = kernel_current;
     return promote_status_in(file, task && task->process ? task->process->instance : NULL);
+}
+
+static void file_description_created(void *object, GuestFileDescription *wrapper) {
+    WindowsFile *file = object;
+    file->wrapper = wrapper;
+    if (file->status_instance && file->status_instance->description_files)
+        guest_description_publish(file->status_instance->description_files, file->status_id.index, wrapper);
+}
+
+// SCM_RIGHTS (KernelFileOps.description): the description every holder shares, flags and locks.
+static int file_description(void *object, int create, KernelObjectId *id) {
+    WindowsFile *file = object;
+    int error = create ? promote_status(file) : 0;
+    if (error) return error;
+    if (!file->status_instance) return 0;
+    *id = file->status_id;
+    return 1;
+}
+
+static int file_join_description(void *object, Instance *instance, KernelObjectId id) {
+    WindowsFile *file = object;
+    KernelDescriptionStatus *status = instance ? kernel_description_status(instance->objects, id) : NULL;
+    if (!status || atomic_load(&file->shared_status)) return -LINUX_ESTALE;
+    bind_status(file, instance, id, status);
+    return 0;
 }
 
 static int file_fork_prepare(void *object, int32_t child, int undo) {
@@ -397,6 +425,28 @@ static int file_stat(void *object, KernelStat *out) {
     return nt_stat(file->handle, file->type, out);
 }
 
+// How coarse the volume keeps change times (KernelFileOps.time_granularity): NTFS and ReFS stamp
+// them from the system time, which moves in steps of the clock interrupt; FAT's are 2 s. -1 for
+// another file system (a network share): core/ assumes the coarsest.
+static int64_t file_time_granularity(void *object) {
+    WindowsFile *file = object;
+    const int64_t millisecond = 1000000, second = 1000000000;
+    wchar_t name[MAX_PATH + 1];
+    if (file->type != FILE_TYPE_DISK || file->serial_port ||
+        !GetVolumeInformationByHandleW(file->handle, NULL, 0, NULL, NULL, NULL, name, MAX_PATH + 1))
+        return -1;
+    if (!wcscmp(name, L"NTFS") || !wcscmp(name, L"ReFS")) {
+        DWORD adjustment, increment;
+        BOOL disabled;
+        int64_t tick = GetSystemTimeAdjustment(&adjustment, &increment, &disabled) ? (int64_t)increment * 100
+                                                                                  : 16 * millisecond;
+        return tick > 100 ? tick : 100;
+    }
+    if (!wcscmp(name, L"exFAT")) return 10 * millisecond;
+    if (!wcscmp(name, L"FAT") || !wcscmp(name, L"FAT32")) return 2 * second;
+    return -1;
+}
+
 static int file_statfs(void *object, KernelStatfs *out) {
     WindowsFile *file = object;
     if (file->type == FILE_TYPE_DISK) return nt_statfs(file->handle, out);
@@ -615,6 +665,8 @@ static void file_close(void *object) {
     kernel_listing_release(&file->listing);
     free(file->batch);
     if (file->status_instance) {
+        if (file->wrapper && file->status_instance->description_files)
+            guest_description_forget(file->status_instance->description_files, file->status_id.index, file->wrapper);
         kernel_object_put(file->status_instance->objects, file->status_id);
         kernel_shared_epoll_host_closed(poll_instance, file->status_id);
         kernel_instance_file_locks_reap(file->status_instance, 0);
@@ -710,6 +762,7 @@ const KernelFileOps windows_file_ops = {
     .set_flags = file_set_flags,
     .get_flags = file_get_flags,
     .stat = file_stat,
+    .time_granularity = file_time_granularity,
     .pipe_capacity = file_pipe_capacity,
     .statfs = file_statfs,
     .fsync = file_fsync,
@@ -721,6 +774,9 @@ const KernelFileOps windows_file_ops = {
     .lock = file_lock,
     .lock_description = file_lock_description,
     .poll_description = file_poll_description,
+    .description = file_description,
+    .join_description = file_join_description,
+    .description_created = file_description_created,
     .close = file_close,
 };
 

@@ -51,6 +51,8 @@ typedef struct {
 // readlink returns the length of the target. A NULL member means the file system does not support
 // the operation, which then fails with EPERM (readlink: EINVAL). A file system without stat is
 // resolved lexically: core/ cannot see its links, and takes every component as a directory.
+struct Instance;
+
 typedef struct KernelFsOps {
     int (*open)(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
                 KernelOpened *out);
@@ -80,6 +82,12 @@ typedef struct KernelFsOps {
     int (*link)(void *fs, KernelFsNode from, const char *from_path, KernelFsNode to, const char *to_path,
                 int follow);
     int (*symlink)(void *fs, const char *target, KernelFsNode dir, const char *path);
+    // linkat of an open file, which core/ was given rather than a path (a magic link such as
+    // /proc/self/fd/N followed with AT_SYMLINK_FOLLOW, or AT_EMPTY_PATH): the file gets the name
+    // `path` in `dir`. -LINUX_EXDEV for a file this file system did not open; -LINUX_ENOENT for
+    // one that has no name left, unless open(O_TMPFILE) without O_EXCL made it (Linux's
+    // I_LINKABLE, which the link ends). NULL: EPERM.
+    int (*link_file)(void *fs, const GuestFdResource *file, KernelFsNode dir, const char *path);
     int (*chmod)(void *fs, KernelFsNode dir, const char *path, uint32_t mode, int nofollow);
     // The owner, group and mode bits (07777) of the file: what chown leaves it with, and a new
     // file's owner (refactor/15-credentials.md, section 4). core/ has checked that the caller may.
@@ -104,6 +112,12 @@ typedef struct KernelFsOps {
     // as Linux does. NULL: the file arrives as a plain host file.
     int (*owns)(void *fs, const GuestFdResource *file);
     int (*adopt)(void *fs, int64_t handle, uint64_t kflags, GuestFdResource *out);
+    // A file of this file system that travels as its shared open file description
+    // (KERNEL_REMADE_BY_MOUNT, core/fd/shared_status.h): the file of description `id` for a process
+    // of `instance` that holds it already, from the identity the description keeps or `identity`
+    // (KernelFileOps.share). NULL: no such files.
+    int (*adopt_description)(void *fs, struct Instance *instance, KernelObjectId id, uint64_t identity,
+                             GuestFdResource *out);
     // The path inside this file system of `file`, any open file, for readlink("/proc/self/fd/N"):
     // "/" for its root, else "/a/b", the name it was opened by (or renamed to since). A file
     // whose name was removed answers its last path followed by " (deleted)", as Linux does.

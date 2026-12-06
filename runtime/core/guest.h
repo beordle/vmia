@@ -26,8 +26,10 @@ typedef struct {
     unsigned permissions;
     // A shared mapping (GUEST_SHARED) of an object of the instance (core/instance/object.h): shared
     // anonymous memory, a tmpfs file, a host file; and the offset in it of `start`. What a shared
-    // futex's key is (core/event/futex.h), and what a snapshot records of a tmpfs file's mapping. None,
-    // and 0, for every other mapping, and where the memory has no objects (GuestMemory.objects).
+    // futex's key is (core/event/futex.h), and what a snapshot records of a tmpfs file's mapping. For
+    // a private mapping, the program image its pages started as (core/mm/image.h), which only says
+    // who holds the image: its pages are the process's own as any private mapping's. None, and 0,
+    // for every other mapping, and where the memory has no objects (GuestMemory.objects).
     KernelObjectId object;
     uint64_t offset;
 } GuestRegion;

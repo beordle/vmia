@@ -93,7 +93,7 @@
 | eventfd | 描述 | 否：`core/epoll.c` 的进程内计数器（`KSCOPE_PROCESS`，`tests/core/test_scope.c` 的豁免），`fork` 复制（`eventfd-fork`）；`SCM_RIGHTS` 拒绝（`eventfd-scm`） | 否：子进程里不存在（`eventfd-fork`） | 码：`host/darwin/fd_events.c` 的计数器，进程内 | EVENTFD 记录，每个描述一次；跨宿主可以 | `eventfd.EventFileDescription` |
 | timerfd | 描述 | 否（`timerfd-fork`） | 否，子进程里不存在 | 码：进程内 | TIMERFD 记录，到期时间在 guest 时钟上，跨宿主可以 | `timerfd.TimerFileDescription` |
 | epoll | 描述（关注项按被关注的描述和 FD 标识） | 实例关注表随 fork、exec 和 SCM_RIGHTS 共享。接收方可在只持有 epoll FD 时等待远端目标 | 同左，由持有宿主目标句柄的进程发布就绪 | 码：kqueue 在 `fork` 后重建（`darwin_fd_events_after_fork`），关注表复制 | EPOLL 记录，关注项按 FILES 序号在全部文件建好后关联 | `vfs.EpollInstance`，`epollInterest` 按 (文件, fd) |
-| signalfd | 进程（读的是读者的信号）、描述（掩码） | 子进程的副本读子进程的信号，语义对（`signalfd-fork`） | 否：子进程里不存在（`signalfd-fork`） | 码：同 Linux worker | SIGNALFD 记录 | `signalfd.SignalFileDescription` |
+| signalfd | 进程（读的是读者的信号）、描述（掩码） | 子进程的副本读子进程的信号，语义对（`signalfd-fork`）；`SCM_RIGHTS` 和 vfork + exec 共享掩码和状态标志，接收方读自己的信号（`signalfd-scm`，见 5.6"只有身份和状态标志的文件"） | 否：子进程里不存在（`signalfd-fork`） | 码：同 Linux worker | SIGNALFD 记录 | `signalfd.SignalFileDescription` |
 | inotify | inode（监视）加描述（队列） | 否：一个永远不触发的 eventfd（`core/sys_misc.c:160`），同一进程里也不触发（`inotify-other-process`） | 同左 | 同左 | 当作 eventfd 存 | `vfs.Inotify`，监视挂在 inode 上 |
 
 ### 2.4 锁和租约
@@ -151,7 +151,7 @@
 | G3 | tmpfs 打开文件描述和 FIFO | Linux x86-64 和 Windows x64 已共享普通文件的偏移、标志和 FIFO 的缓冲。macOS 等 G11 | 跨进程 I/O | 探针 |
 | G4 | core 自己记的锁 | Linux x86-64 的 tmpfs 和 Windows x64 的 tmpfs、宿主磁盘文件接入实例表。macOS OFD 锁等 G11 | 跨进程互斥 | 探针 |
 | G5 | 宿主描述的状态标志是每个进程的 | Windows x64 | 子进程对继承的管道或文件设 `O_NONBLOCK`/`O_APPEND`，父进程看不到（或者反过来）；少见但难查 | 探针 |
-| G6 | `SCM_RIGHTS` 传不了进程级对象 | Linux、Windows | Linux x86-64 和 Windows x64 已支持 tmpfs 普通文件、eventfd、tmpfs FIFO、timerfd、memfd 和使用实例关注表的 epoll。Linux x86-64 和 Windows x64 已能传递 TCP listener、已连接 TCP 和 UDP。含进程内关注项的 epoll 返回 `EOPNOTSUPP` | 探针；90-known-defects.md 已列 |
+| G6 | `SCM_RIGHTS` 传不了进程级对象 | Linux、Windows | Linux x86-64 和 Windows x64 已支持 tmpfs 普通文件、eventfd、tmpfs FIFO、timerfd、memfd 和使用实例关注表的 epoll。Linux x86-64 和 Windows x64 已能传递 TCP listener、已连接 TCP 和 UDP。`/dev` 的设备和 signalfd 按 5.6 的"只有身份和状态标志的文件"传递。含进程内关注项的 epoll 返回 `EOPNOTSUPP` | 探针；90-known-defects.md 已列 |
 | G7 | 没有 SysV IPC 和 POSIX 消息队列 | Linux、Windows（macOS 有实例共享的一份，无 `SEM_UNDO`，轮询） | 明确失败（`ENOSYS`），多数程序有退路；macOS 上进程死后信号量不复原 | 探针；macOS 码 |
 | G8 | 没有 memfd | Linux、Windows | 明确失败（`ENOSYS`）；Chromium、Wayland、systemd 有退路但走慢路径 | 探针 |
 | G9 | 别的进程的属性、rlimit、间隔定时器、pidfd | 全部 | `setrlimit` 悄悄不生效（`ulimit -n` 无效）；`setitimer` `ENOSYS`；`prlimit -p` 失败 | 探针 |
@@ -303,6 +303,9 @@ Linux 宿主文件继续通过宿主内核加锁。Windows x64 的磁盘锁在�
 ### 5.6 G6、G7、G8、G9
 
 - **G6**：Linux x86-64 和 Windows x64 的 tmpfs 普通文件、eventfd、tmpfs FIFO、timerfd、memfd 和实例级 epoll，以及 TCP listener、已连接 TCP 和 UDP，已按 5.2 的描述号传递。AF_UNIX 队列持有在途引用，取出时先为接收 PID 建立临时引用。FD 表复用本进程已有的描述。epoll 的关注项和边沿、单次通知状态保存在共享表中，接收进程可单独持有 epoll FD。tmpfs 描述持有 inode 和原目录项，broker 保管 internet socket 的宿主副本（Windows 是 Winsock 副本，Linux 是发送方 FD 的 dup，接收方取出时再 dup 一份）。其他对象逐类接入。
+- **只有身份和状态标志的文件**（`core/fd/shared_status.h`）：`/dev` 的设备（null、zero、full、random、urandom）和 signalfd 除了"是什么"和打开描述的状态标志外没有别的状态。描述第一次被第二个进程持有（`fork`、`SCM_RIGHTS`、vfork 子进程的 `execve` 交接）时才提升成实例的 `KernelDescriptionStatus`：标志加 64 位身份（设备是设备序号，signalfd 是掩码，`signalfd4` 改它）。接收方按 `KernelFileOps.remade_by` 重建文件：设备由打开它的文件系统按挂载键重建（`KernelFsOps.adopt_description`），signalfd 绑定到接收进程（读接收者的信号，和 Linux 一样）。在途引用是 `KERNEL_UNIX_RIGHT_STATUS`，exec 交接是 `FILE_STATUS`，两者走同一条路由（`core/task/shared_file.h`）。`fork` 同样提升（5.2 的原则：描述第一次被第二个进程持有时），父子的 `F_SETFL` 共享；只在一个进程里用的描述不提升，没有额外开销。探针：`device-scm-exit`、`device-scm-flags`、`device-vfork-exec-flags`、`device-fork-flags`、`signalfd-scm`（`scope --status-rights`）。
+- **宿主文件的实例描述随 SCM_RIGHTS 传递**：宿主文件经 broker 传的是句柄；描述是实例级的宿主文件（宿主 FIFO 的就绪、Windows 上共享的状态标志和锁、无名文件的最后引用）同时带上它的描述号（`KernelUnixRight.description` 不再和 broker 持有号共用一个 union，任何种类的在途引用都可以带描述，在途和收据的记账统一）。接收方在包装表里找到已有的包装就复用它，否则用句柄造出文件后接入描述（`KernelFileOps.description`、`join_description`）。
+- **宿主目录里的无名文件（`open(O_TMPFILE)`）**：一个原语 `core/host_unnamed.h`，三种宿主各自实现，对 guest 的行为一致：目录里列不出、链接数 0、`/proc/self/fd` 显示 `目录/#INO (deleted)`、能经 fork/exec/SCM_RIGHTS 共享、`linkat` 跟随 `/proc/self/fd/N`（或 `AT_EMPTY_PATH`）给它起名且仍是同一个文件、带 `O_EXCL` 的永远不能起名、最后一个引用关闭时消失。只有 Linux 能给没有名字的文件再起名，所以别的宿主让它在同一卷上留一个暂存名，起名时撤掉：Linux 用宿主的 `O_TMPFILE`；Windows 在目录里建隐藏、临时、关闭即删的文件，宿主名在 namecodec 保留的 `.vu~` 名字空间里（没有 guest 名编码成它，它也解码不成 guest 名，所以列目录和查找天然看不到），崩溃后由宿主删除；macOS 放在目录所在卷的临时项目里（用户临时目录或该卷的 `.TemporaryItems`），最后引用由实例描述的持有者判断。核心的 `linkat` 跟随魔术链接时链接打开的文件本身（`KernelFsOps.link_file`），tmpfs 和 overlayfs 也实现了它。已知偏差：Windows 不保存新文件的权限位（与普通新建文件相同）；macOS 上从别的进程收到的无名文件，`/proc/self/fd` 只显示 `/#INO (deleted)`（不知道原目录）。探针：`tests/linux/tmpfile.c`（Linux worker 对比宿主内核；Windows worker 在 Wine 下手工对比过）。
 - **G8 memfd**：Linux x86-64 和 Windows x64 从实例 tmpfs 创建无名节点，描述关联的标签显示为 `/memfd:NAME (deleted)`。封印位属于 inode，fork 和 SCM_RIGHTS 持有同一描述，最后一个 FD 关闭后共享映射保留节点。macOS 的实例接入见 G11。
 - **G7 SysV**：把 `core/ipc/sysvipc.c` 的定长区搬进 `KernelInstanceShared`（它已经没有指针，只是今天放在 macOS 的宿主文件里），段的内存是 `KOBJ_ANON_SHARED` 对象；`semop`/`msgrcv` 的等待换成门铃（去掉 1 ms 轮询）；`SEM_UNDO` 记录是进程级的，存在进程表的记录旁（进程死时 `kernel_instance_process_gone` 回放），这一点 gVisor 也没做。POSIX 消息队列同理，作为 `mqueue` 文件系统的节点。
 - **G9**：rlimit 放进进程表的记录（今天只有 `RLIMIT_CORE` 在那里，`kernel_ptable_core_limit`），`prlimit` 别的 pid 就是查表加权限检查；`setpriority` 同样；间隔定时器是进程级的，Windows 和 Linux 共用 core 的定时线程或者 timerfd 的同一套"到期是时间的函数"；pidfd 是一个引用进程表记录（pid 加记录的代数）的描述。

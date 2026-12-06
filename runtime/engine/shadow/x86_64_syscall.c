@@ -37,11 +37,17 @@ static void leave_zone(X86ThreadState *state) {
 
 uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip) {
     int64_t value;
+    // A guest that single-steps: R11 has its TF, as SYSCALL saves RFLAGS, and the instruction has no
+    // trap after it (Linux's SYSRET or IRET brings TF back, which traps after the next one).
+    if (state->guest_tf) {
+        state->saved_r11 |= 0x100;
+        state->step_pending = 0;
+    }
     if (state->task && kernel_syscall_fast(state->task, GUEST_X86_64, state->saved_rax, &value)) {
         state->saved_rax = (uint64_t)value;
         state->saved_rip = next_rip;
         // Compatibility-mode code is found by the engine's lookup alone (x86_64.c, continue_learning).
-        uintptr_t pc = state->segment_selectors[1] != X86_USER32_CS ? lookup(next_rip) : 0;
+        uintptr_t pc = state->segment_selectors[1] != X86_USER32_CS && !state->guest_tf ? lookup(next_rip) : 0;
         if (pc) return pc;
         leave_zone(state);
         return x86_shadow_continue(state);

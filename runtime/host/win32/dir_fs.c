@@ -4,15 +4,14 @@
 #include "host_file.h"
 #include "nt.h"
 #include "../../core/errno_map.h"
+#include "../../core/fs/namecodec.h"
+#include "../../core/host_unnamed.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 enum {
-    // FILE_DISPOSITION_INFORMATION_EX flags.
-    DISPOSITION_DELETE = 0x1,
-    DISPOSITION_POSIX_SEMANTICS = 0x2,
-    DISPOSITION_IGNORE_READONLY_ATTRIBUTE = 0x10,
     // The longest host path describe reads, in UTF-16 units.
     HOST_PATH_MAX = 32768,
 };
@@ -80,40 +79,6 @@ static int is_directory(HANDLE handle, int *directory) {
 
 // ---- Names of open files ----------------------------------------------------------------------
 
-// Removes the name of the file open as `handle` (with DELETE access). With POSIX semantics the
-// name goes at once, while the file stays open elsewhere, and a read-only file goes as Linux lets
-// it; a host without them removes the name when the last handle closes, and a read-only file
-// loses its attribute first (which needs FILE_WRITE_ATTRIBUTES).
-static int remove_name(HANDLE handle) {
-    ULONG flags = DISPOSITION_DELETE | DISPOSITION_POSIX_SEMANTICS | DISPOSITION_IGNORE_READONLY_ATTRIBUTE;
-    NtStatus status = nt_set_information(handle, &flags, sizeof(flags), NT_FILE_DISPOSITION_INFORMATION_EX);
-    if (status < 0 && nt_unsupported(status)) {
-        nt_set_mode(handle, 0200);
-        BOOLEAN remove = TRUE;
-        status = nt_set_information(handle, &remove, sizeof(remove), NT_FILE_DISPOSITION_INFORMATION);
-    }
-    return status < 0 ? -nt_errno(status) : 0;
-}
-
-// FILE_LINK_INFORMATION: a name relative to a directory handle.
-typedef struct {
-    union {
-        BOOLEAN replace;
-        ULONG flags;
-    };
-    HANDLE root;
-    ULONG size;
-    wchar_t name[NT_NAME_MAX];
-} NameInformation;
-
-// Gives the file open as `handle` the name the walk `target` ended at, through `information_class`.
-// The whole structure goes to the host, which may insist on its declared size even for short names.
-static NtStatus give_name(HANDLE handle, const Walk *target, ULONG flags, ULONG information_class) {
-    NameInformation information = {.flags = flags, .root = target->parent, .size = (ULONG)(target->length * sizeof(wchar_t))};
-    memcpy(information.name, target->leaf, information.size);
-    return nt_set_information(handle, &information, sizeof(information), information_class);
-}
-
 // Before a rename replaces `target`, as Linux renames: a directory replaces only an empty
 // directory, which goes first, and anything else only what is not a directory. Sets *same when
 // both names are of one file, which Linux leaves as they are.
@@ -132,7 +97,7 @@ static int prepare_replace(const Walk *target, HANDLE source, int *same) {
                 from.nFileIndexLow == to.nFileIndexLow;
         if (*same) error = 0;
         else if (directory != replaced_directory) error = directory ? -LINUX_ENOTDIR : -LINUX_EISDIR;
-        else if (directory) error = remove_name(existing);
+        else if (directory) error = nt_remove_name(existing);
     }
     CloseHandle(existing);
     return error;
@@ -181,6 +146,35 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
         return error;
     }
     return windows_file_open(handle, kflags, 0, fs, fs->block, &out->resource);
+}
+
+// open(O_TMPFILE): an unnamed file of the host's in the directory `path` names (core/host_unnamed.h).
+static int fs_tmpfile(void *opaque, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
+                      KernelOpened *out) {
+    WindowsDirFs *fs = opaque;
+    *out = (KernelOpened){0};
+    HANDLE directory = NULL;
+    int error = open_path(dir, path, FILE_TRAVERSE | FILE_READ_ATTRIBUTES, NT_FILE_DIRECTORY_FILE, &directory);
+    int64_t file;
+    if (!error) error = host_unnamed_create((int64_t)(intptr_t)directory, kflags, mode, &file);
+    if (directory) CloseHandle(directory);
+    if (error) return error;
+    return windows_file_open((HANDLE)(intptr_t)file, kflags & ~(uint64_t)(KOPEN_CREAT | KOPEN_EXCL | KOPEN_DIRECTORY), 0,
+                             fs, fs->block, &out->resource);
+}
+
+// An open file of this file system gets a name (KernelFsOps.link_file, core/host_unnamed.h).
+static int fs_link_file(void *opaque, const GuestFdResource *file, KernelFsNode to, const char *to_path) {
+    if (windows_file_owner(file) != opaque) return -LINUX_EXDEV;
+    Walk walk;
+    int error = walk_path(to, to_path, &walk);
+    if (!error && !walk.length) error = -LINUX_EEXIST;
+    const char *last = strrchr(to_path, '/');
+    if (!error)
+        error = host_unnamed_link((int64_t)(intptr_t)windows_file_handle(file), (int64_t)(intptr_t)walk.parent,
+                                  last ? last + 1 : to_path);
+    walk_close(&walk);
+    return error;
 }
 
 static int fs_stat(void *opaque, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
@@ -286,7 +280,7 @@ static int fs_unlink(void *opaque, KernelFsNode dir, const char *path, int remov
                           remove_directory ? NT_FILE_DIRECTORY_FILE : NT_FILE_NON_DIRECTORY_FILE, &handle);
     walk_close(&walk);
     if (error) return error;
-    error = remove_name(handle);
+    error = nt_remove_name(handle);
     CloseHandle(handle);
     return error;
 }
@@ -329,7 +323,7 @@ static int fs_link(void *opaque, KernelFsNode from, const char *from_path, Kerne
     if (!error) error = open_leaf(&source, FILE_WRITE_ATTRIBUTES, 0, NT_FILE_OPEN, NT_FILE_NON_DIRECTORY_FILE, &handle);
     if (error == -LINUX_EISDIR) error = -LINUX_EPERM; // Linux links no directory
     if (!error) {
-        NtStatus status = give_name(handle, &target, 0, NT_FILE_LINK_INFORMATION);
+        NtStatus status = nt_link(handle, target.parent, target.leaf, target.length);
         if (status < 0) error = -nt_errno(status);
     }
     if (handle) CloseHandle(handle);
@@ -393,6 +387,13 @@ static int describe_handle(const WindowsDirFs *fs, HANDLE handle, char *out, siz
         size_t count = wcscspn(cursor, L"\\");
         char name[256];
         int size = nt_decode_name(cursor, count, name);
+        if (size == -LINUX_ENOENT && !cursor[count]) {
+            // An unnamed file's staging name (core/host_unnamed.h): Linux's "#INO (deleted)".
+            KernelStat identity;
+            size = nt_stat_identity(handle, &identity) ? -LINUX_ENOENT
+                                                       : snprintf(name, sizeof(name), "#%llu (deleted)",
+                                                                  (unsigned long long)identity.ino);
+        }
         if (size < 0) error = -LINUX_ENOENT; // no guest name
         else if (used + 1 + (size_t)size + 1 > cap) error = -LINUX_ENAMETOOLONG;
         else {
@@ -466,6 +467,8 @@ const KernelFsOps windows_dir_fs_ops = {
     .unlink = fs_unlink,
     .rename = fs_rename,
     .link = fs_link,
+    .tmpfile = fs_tmpfile,
+    .link_file = fs_link_file,
     .chmod = fs_chmod,
     .chown = fs_chown,
     .utimens = fs_utimens,

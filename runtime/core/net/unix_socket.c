@@ -10,6 +10,7 @@
 #include "../errno_map.h"
 #include "core/fd/fd_events.h"
 #include "core/fd/files.h"
+#include "core/task/shared_file.h"
 #include "core/fd/sys_file.h"
 #include "core/fs/tmpfs.h"
 #include "core/instance/instance.h"
@@ -608,9 +609,18 @@ static Instance *instance_of(void) {
     return task && task->process ? task->process->instance : NULL;
 }
 
-static int collect_description(const GuestFdResource *resource, KernelUnixRight *right) {
+static int collect_description(const GuestSockets *sockets, const GuestFdResource *resource,
+                               KernelUnixRight *right) {
     KernelObjectId id;
     unsigned kind;
+    KernelSharedFile shared;
+    int status = sockets->kernel_files ? kernel_shared_file_of(sockets->kernel_files, resource, 1, &shared) : 0;
+    if (status < 0) return status;
+    if (status) {
+        *right = (KernelUnixRight){.kind = KERNEL_UNIX_RIGHT_STATUS, .maker = (uint8_t)shared.maker,
+                                   .mount = shared.mount, .description = shared.id, .identity = shared.identity};
+        return 0;
+    }
     if (kernel_event_file_id(resource, &id)) kind = KERNEL_UNIX_RIGHT_EVENT;
     else if (kernel_shared_fifo_file_id(resource, &id)) kind = KERNEL_UNIX_RIGHT_FIFO;
     else {
@@ -648,13 +658,21 @@ static int collect_rights(UnixFile *self, const GuestSockets *sockets, const int
             int64_t hold;
             int open_flags = resource->ops && resource->ops->get_flags ? resource->ops->get_flags(resource->metadata)
                                                                        : KOPEN_RDWR;
-            error = instance->hold_handle(instance, native, &hold);
+            // Its description, where the instance keeps it (KernelFileOps.description).
+            KernelObjectId shared = {0};
+            if (resource->ops && resource->ops->description && instance->description_files) {
+                int described = resource->ops->description(resource->metadata, 1, &shared);
+                if (described < 0) error = described;
+                else if (!described) shared = (KernelObjectId){0};
+            }
+            if (!error) error = instance->hold_handle(instance, native, &hold);
             if (!error)
                 rights[index] = (KernelUnixRight){
                     .kind = KERNEL_UNIX_RIGHT_HANDLE,
                     .open_flags = open_flags < 0 ? KOPEN_RDWR : (unsigned)open_flags,
                     .mount = sockets->kernel_files ? kernel_files_mount_key(sockets->kernel_files, resource) : 0,
-                    .hold = hold};
+                    .hold = hold,
+                    .description = shared};
         } else if (resource->kind == GUEST_FILE_SOCKET) {
             KernelObjectId id;
             error = guest_socket_right_export(resource, &id);
@@ -664,7 +682,7 @@ static int collect_rights(UnixFile *self, const GuestSockets *sockets, const int
             }
         } else {
             error = instance && instance->description_files && self->view == instance->unix_sockets
-                        ? collect_description(resource, &rights[index]) : -LINUX_EOPNOTSUPP;
+                        ? collect_description(sockets, resource, &rights[index]) : -LINUX_EOPNOTSUPP;
             if (!error) source_files[index] = description;
         }
         if (!source_files[index]) guest_file_release(description);
@@ -687,15 +705,34 @@ static void release_rights(const KernelUnixRight *rights, unsigned count) {
             instance->release_handle(instance, rights[index].hold);
 }
 
+// This process's file of a received description, from its kind of right; the process holds the
+// description.
+static int adopt_description(const GuestSockets *sockets, Instance *instance, const KernelUnixRight *right,
+                             GuestFdResource *out) {
+    KernelObjectId id = right->description;
+    switch (right->kind) {
+    case KERNEL_UNIX_RIGHT_EVENT: return kernel_event_file_adopt(instance, sockets->files->epolls, id, out);
+    case KERNEL_UNIX_RIGHT_FIFO: return kernel_shared_fifo_adopt(instance, id, out);
+    case KERNEL_UNIX_RIGHT_STATUS: {
+        KernelSharedFile file = {.maker = right->maker, .mount = right->mount, .id = id, .identity = right->identity};
+        KernelTask *task = kernel_current;
+        return sockets->kernel_files ? kernel_shared_file_adopt(sockets->kernel_files, task ? task->process : NULL,
+                                                                &file, out)
+                                     : -LINUX_EOPNOTSUPP;
+    }
+    default: return -LINUX_EOPNOTSUPP;
+    }
+}
+
 // The receipt keeps the record live while a fresh process hold is installed. A local
 // alias shares the existing wrapper, which already owns the process's single hold.
 // Under the process's adopt lock (core/fd/fd_table.h).
-static int install_event_or_fifo_adopting(Instance *instance, GuestFdTable *files, const KernelUnixRight *right,
-                                          unsigned flags) {
+static int install_description_adopting(const GuestSockets *sockets, Instance *instance,
+                                        const KernelUnixRight *right, unsigned flags) {
     KernelObjectId id = right->description;
     GuestFileDescription *wrapper = guest_description_find(instance->description_files, id.index);
     if (wrapper) {
-        int fd = guest_fd_add_file(files, wrapper, flags);
+        int fd = guest_fd_add_file(sockets->files, wrapper, flags);
         if (fd >= 0) kernel_object_right_installed(instance->objects, id);
         return fd;
     }
@@ -703,22 +740,60 @@ static int install_event_or_fifo_adopting(Instance *instance, GuestFdTable *file
     int error = kernel_object_hold(objects, id, objects->processes->self, 0);
     if (error) return error;
     GuestFdResource resource;
-    error = right->kind == KERNEL_UNIX_RIGHT_EVENT ? kernel_event_file_adopt(instance, files->epolls, id, &resource)
-                                                    : kernel_shared_fifo_adopt(instance, id, &resource);
+    error = adopt_description(sockets, instance, right, &resource);
     if (error) {
         kernel_object_put(objects, id);
         return error;
     }
-    int fd = guest_fd_add(files, resource, flags);
+    int fd = guest_fd_add(sockets->files, resource, flags);
     if (fd >= 0) kernel_object_right_installed(objects, id);
     return fd;
 }
 
-static int install_event_or_fifo(Instance *instance, GuestFdTable *files, const KernelUnixRight *right,
-                                 unsigned flags) {
+static int install_description(const GuestSockets *sockets, Instance *instance, const KernelUnixRight *right,
+                               unsigned flags) {
     guest_description_adopt_lock(instance->description_files);
-    int fd = install_event_or_fifo_adopting(instance, files, right, flags);
+    int fd = install_description_adopting(sockets, instance, right, flags);
     guest_description_adopt_unlock(instance->description_files);
+    return fd;
+}
+
+// A host file in flight (KERNEL_UNIX_RIGHT_HANDLE): the broker's copy of its handle, this process's
+// file of the mount that opened it in the sender again, and, with `wrappers`, of the description it
+// was there (KernelFileOps.join_description): this process's file of that description when it has
+// one already, whose handle the broker's copy is not needed for.
+static int install_host_file(KernelUnix *view, const GuestSockets *sockets, Instance *instance,
+                             const KernelUnixRight *right, int peek, unsigned flags, GuestDescriptionFiles *wrappers) {
+    KernelObjectId id = right->description;
+    KernelObjects *objects = instance->objects;
+    GuestFileDescription *wrapper = wrappers ? guest_description_find(wrappers, id.index) : NULL;
+    if (wrapper) {
+        int fd = guest_fd_add_file(sockets->files, wrapper, flags);
+        if (fd >= 0) kernel_object_right_installed(objects, id);
+        kernel_unix_right_drop(view, right, peek);
+        return fd;
+    }
+    int64_t handle;
+    int error = instance->fetch_handle(instance, right->hold, !peek, &handle);
+    if (error) {
+        kernel_unix_right_drop(view, right, peek); // the broker's copy goes too, if it is still there
+        return error;
+    }
+    GuestFdResource resource;
+    // A file of a mount: that mount's file again, as it was in the sender.
+    error = right->mount && sockets->kernel_files
+                ? kernel_files_adopt(sockets->kernel_files, right->mount, handle, right->open_flags, &resource)
+                : -LINUX_ENOENT;
+    if (error == -LINUX_ENOENT) error = instance->open_handle(instance, handle, right->open_flags, &resource);
+    int joined = 0;
+    if (!error && wrappers && resource.ops && resource.ops->join_description &&
+        !kernel_object_hold(objects, id, objects->processes->self, 0)) {
+        joined = !resource.ops->join_description(resource.metadata, instance, id);
+        if (!joined) kernel_object_put(objects, id);
+    }
+    int fd = error ? error : guest_fd_add(sockets->files, resource, flags);
+    if (fd >= 0 && joined) kernel_object_right_installed(objects, id);
+    kernel_unix_right_drop(view, right, 1); // the fetch took the broker's copy
     return fd;
 }
 
@@ -742,7 +817,7 @@ static int install_right(UnixFile *self, const GuestSockets *sockets, const Kern
             break;
         default:
             fd = instance && instance->description_files
-                     ? install_event_or_fifo(instance, sockets->files, right, flags) : -LINUX_EOPNOTSUPP;
+                     ? install_description(sockets, instance, right, flags) : -LINUX_EOPNOTSUPP;
             break;
         }
         kernel_unix_right_drop(view, right, peek);
@@ -752,20 +827,14 @@ static int install_right(UnixFile *self, const GuestSockets *sockets, const Kern
         kernel_unix_right_drop(view, right, peek);
         return -LINUX_EOPNOTSUPP;
     }
-    int64_t handle;
-    int error = instance->fetch_handle(instance, right->hold, !peek, &handle);
-    if (error) {
-        kernel_unix_right_drop(view, right, peek); // the broker's copy goes too, if it is still there
-        return error;
-    }
-    GuestFdResource resource;
-    // A file of a mount: that mount's file again, as it was in the sender.
-    error = right->mount && sockets->kernel_files
-                ? kernel_files_adopt(sockets->kernel_files, right->mount, handle, right->open_flags, &resource)
-                : -LINUX_ENOENT;
-    if (error == -LINUX_ENOENT) error = instance->open_handle(instance, handle, right->open_flags, &resource);
-    if (error) return error;
-    return guest_fd_add(sockets->files, resource, cloexec ? GUEST_FD_CLOEXEC : 0);
+    unsigned flags = cloexec ? GUEST_FD_CLOEXEC : 0;
+    // A host file whose description is the instance's: finding this process's file of it, or else
+    // making one, is one step (core/fd/fd_table.h, guest_description_adopt_lock).
+    GuestDescriptionFiles *wrappers = kernel_object_valid(right->description) ? instance->description_files : NULL;
+    if (wrappers) guest_description_adopt_lock(wrappers);
+    int fd = install_host_file(view, sockets, instance, right, peek, flags, wrappers);
+    if (wrappers) guest_description_adopt_unlock(wrappers);
+    return fd;
 }
 
 // ---- Messages -----------------------------------------------------------------------------------

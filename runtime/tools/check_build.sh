@@ -34,7 +34,7 @@
 # S  Windows x64 worker runs the guest smoke test under wine (tools/wine_smoke.sh), with
 #    the failures tests/windows/smoke_expected_failures.txt lists, and the Windows host layer
 #    tests (tests/windows) run under wine. Skipped where wine is missing.
-# N  Windows x64 worker sends guest sockets through a SOCKS5 server under wine
+# N  Windows x64 worker sends guest sockets through SOCKS5 and HTTP CONNECT proxies under wine
 #    (tests/net/run.sh; L runs the same cases with the Linux worker). Skipped where wine or
 #    python3 is missing.
 # M  Snapshots cross hosts: the Linux x86-64 worker's go on in the Windows x64 worker under

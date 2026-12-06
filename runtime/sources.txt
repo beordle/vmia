@@ -49,8 +49,10 @@ core/event/pipe.c
 core/event/shared_pipe.c
 core/event/epoll.c
 core/mm/mm.c
+core/mm/image.c
 core/instance/object.c
 core/task/signal.c
+core/task/shared_file.c
 core/task/signalfd.c
 core/task/vfork.c
 core/task/exec_record.c
@@ -82,6 +84,7 @@ core/net/sockopt.c
 core/fd/fd_table.c
 core/fd/file_lock.c
 core/fd/files.c
+core/fd/shared_status.c
 core/fs/fs.c
 core/fs/dcache.c
 core/fd/sys_file.c
@@ -108,6 +111,8 @@ core/fs/sys_mount.c
 core/task/sys_process.c
 core/net/egress.c
 core/net/socks5.c
+core/net/http_connect.c
+core/net/tunnel.c
 core/net/dns_wire.c
 core/net/dns_map.c
 core/net/dns.c
@@ -170,6 +175,7 @@ host/posix/host_file.c
 host/posix/host_events.c
 host/posix/interval_timer.c
 host/posix/dir_fs.c
+host/linux/unnamed.c
 host/posix/ipc.c
 
 [host-win32]
@@ -191,6 +197,7 @@ host/win32/nt.c
 host/win32/host_file.c
 host/win32/file_locks.c
 host/win32/dir_fs.c
+host/win32/unnamed.c
 host/win32/host_pipe.c
 host/win32/threads.c
 host/win32/signals.c
@@ -237,6 +244,7 @@ host/posix/host_file.c
 host/posix/host_events.c
 host/posix/interval_timer.c
 host/posix/dir_fs.c
+host/darwin/unnamed.c
 host/posix/ipc.c
 
 [arch-x86_64]
@@ -268,6 +276,7 @@ host/darwin/tty_mode.c
 host/darwin/serial_broker.c
 host/posix/host_file.c
 host/posix/dir_fs.c
+host/darwin/unnamed.c
 
 # The launcher holds the guest's host directories as DirFs (host/darwin/rootfs.h), and is built with the
 # core section for them.
@@ -285,6 +294,7 @@ host/darwin/serial_discovery.c
 host/posix/ipc.c
 host/posix/host_file.c
 host/posix/dir_fs.c
+host/darwin/unnamed.c
 
 [macos-cli]
 cli/vmia.c

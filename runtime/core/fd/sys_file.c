@@ -18,6 +18,7 @@
 #include "core/task/sys_cred.h"
 #include "core/event/kernel_lock.h"
 #include "core/task/task.h"
+#include "core/task/clock.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -292,6 +293,20 @@ static void stamp_owner(const KernelPath *path, int nofollow, const KernelStat *
     (void)mount->ops->chown(mount->fs, path->node, path->rest, uid, gid, mode & 07777, nofollow);
 }
 
+// stamp_owner of a file made with no name (open(O_TMPFILE)), through the open file itself.
+static void stamp_file_owner(const KernelPath *dir_path, const GuestFdResource *file, const KernelStat *dir,
+                             int have_dir) {
+    if (decides_itself(dir_path) || !file->ops || !file->ops->chown || !file->ops->stat) return;
+    const KernelCredentials *cred = caller();
+    if (plain_owner(cred) && !(have_dir && (dir->mode & MODE_SETGID))) return;
+    KernelStat status;
+    if (file->ops->stat(file->metadata, &status)) return;
+    uint32_t mode = status.mode, uid, gid;
+    kernel_cred_new_owner(cred, have_dir ? dir : NULL, &mode, &uid, &gid);
+    if (uid != status.uid || gid != status.gid || mode != status.mode)
+        (void)file->ops->chown(file->metadata, uid, gid, mode & 07777);
+}
+
 // Removing the entry `path` names (unlink, rmdir, rename's source or the entry it replaces): write
 // and search in its directory, and the sticky bit's rule. A missing entry is the call's to report.
 static int check_delete(const KernelPath *path) {
@@ -352,10 +367,13 @@ static int64_t open_tmpfile(KernelFiles *files, const GuestMemory *memory, const
     if (error) return error;
     const KernelMount *mount = path.mount;
     KernelOpened opened;
-    // Making a file in the directory: write and search there.
+    // A directory (O_TMPFILE has O_DIRECTORY), and making a file in it: write and search there.
     KernelStat dir;
-    if (!unchecked(&path, 0) && !stat_resolved(&path, 0, &dir) &&
-        (error = kernel_cred_permission(caller(), dir.mode, dir.uid, dir.gid, KERNEL_MAY_WRITE | KERNEL_MAY_EXECUTE))) {
+    int have_dir = !stat_resolved(&path, 0, &dir);
+    if (have_dir && !is_directory(&dir)) error = -LINUX_ENOTDIR;
+    else if (have_dir && !unchecked(&path, 0))
+        error = kernel_cred_permission(caller(), dir.mode, dir.uid, dir.gid, KERNEL_MAY_WRITE | KERNEL_MAY_EXECUTE);
+    if (error) {
         kernel_path_release(&path);
         return error;
     }
@@ -363,6 +381,7 @@ static int64_t open_tmpfile(KernelFiles *files, const GuestMemory *memory, const
             : !mount->ops->tmpfile ? -LINUX_EOPNOTSUPP
                                    : mount->ops->tmpfile(mount->fs, path.node, path.rest, kflags & ~(uint64_t)KOPEN_TMPFILE,
                                                          (uint32_t)args[3] & 07777 & ~kernel_files_umask(files), &opened);
+    if (!error) stamp_file_owner(&path, kernel_opened_resource(&opened), &dir, have_dir);
     kernel_path_release(&path);
     return error ? error : kernel_files_install(files->table, &opened, kflags);
 }
@@ -698,17 +717,78 @@ static int64_t sys_renameat(KernelFiles *files, const GuestMemory *memory, const
     return error;
 }
 
+// linkat of open file `file`, to the path (args[2], args[3]) names (KernelFsOps.link_file).
+static int link_open_file(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
+                          const GuestFdResource *file) {
+    KernelPath to;
+    int error = resolve_change(files, memory, args[2], args[3], KERNEL_PATH_ENTRY, &to);
+    if (error) return error;
+    const KernelMount *mount = to.mount;
+    KernelStat dir;
+    int have_dir;
+    KernelStat status;
+    error = to.trailing_slash ? -LINUX_ENOENT : check_create(&to, &dir, &have_dir);
+    if (!error && !stat_resource(file, &status) && is_directory(&status)) error = -LINUX_EPERM;
+    if (!error) error = mount->ops->link_file ? mount->ops->link_file(mount->fs, file, to.node, to.rest) : -LINUX_EPERM;
+    if (!error) kernel_path_changed(&to);
+    kernel_path_release(&to);
+    return error;
+}
+
+// Whether `path`, resolved following its last component, is a magic link (/proc/self/fd/N): what
+// it names is an open file, which open gives (*opened).
+static int magic_link_open(const KernelPath *path, KernelOpened *opened) {
+    const KernelMount *mount = path->mount;
+    KernelStat status;
+    if (!mount->ops->stat || mount->ops->stat(mount->fs, path->node, path->rest, 0, &status) != KERNEL_FS_STAT_OPENED)
+        return 0;
+    return open_resolved(path, KOPEN_PATH, 0, opened) ? 0 : 1;
+}
+
 static int64_t sys_linkat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     if (args[4] & ~(uint64_t)(KERNEL_AT_SYMLINK_FOLLOW | KERNEL_AT_EMPTY_PATH)) return -LINUX_EINVAL;
-    if (args[4] & KERNEL_AT_EMPTY_PATH) return -LINUX_ENOENT; // needs CAP_DAC_READ_SEARCH
-    KernelPath from, to;
     int follow = (args[4] & KERNEL_AT_SYMLINK_FOLLOW) != 0;
-    int error = resolve_pair(files, memory, args, follow ? KERNEL_PATH_FOLLOW : KERNEL_PATH_ENTRY, &from, &to);
+    if (args[4] & KERNEL_AT_EMPTY_PATH) {
+        char name[2];
+        int error = guest_copy_string(memory, args[1], name, sizeof(name));
+        if (error && error != -LINUX_ENAMETOOLONG) return error;
+        if (!error && !*name) {
+            // The open file olddirfd is: what Linux lets only CAP_DAC_READ_SEARCH do.
+            if (!kernel_cred_capable(caller(), KERNEL_CAP_DAC_READ_SEARCH)) return -LINUX_ENOENT;
+            GuestFileDescription *file;
+            if ((error = use_file(files, (int)args[0], &file))) return error;
+            error = link_open_file(files, memory, args, guest_file_resource(file));
+            guest_file_release(file);
+            return error;
+        }
+    }
+    KernelPath from, to;
+    if (follow) {
+        int error = resolve_at(files, memory, args[0], args[1], KERNEL_PATH_FOLLOW, &from);
+        if (error) return error;
+        KernelOpened opened;
+        int magic = magic_link_open(&from, &opened);
+        kernel_path_release(&from);
+        if (magic) {
+            error = link_open_file(files, memory, args, kernel_opened_resource(&opened));
+            kernel_opened_release(&opened);
+            return error;
+        }
+    }
+    int error = resolve_change(files, memory, args[0], args[1], follow ? KERNEL_PATH_FOLLOW : KERNEL_PATH_ENTRY, &from);
     if (error) return error;
+    error = resolve_change(files, memory, args[2], args[3], KERNEL_PATH_ENTRY, &to);
+    if (error) {
+        kernel_path_release(&from);
+        return error;
+    }
     const KernelMount *mount = from.mount;
     KernelStat dir;
     int have_dir;
+    // As Linux: the new name first (EEXIST), then whether both are of one mount.
+    KernelStat existing;
     error = to.trailing_slash ? -LINUX_ENOENT : check_create(&to, &dir, &have_dir);
+    if (!error && from.mount != to.mount) error = stat_resolved(&to, 1, &existing) ? -LINUX_EXDEV : -LINUX_EEXIST;
     if (!error)
         error = mount->ops->link ? mount->ops->link(mount->fs, from.node, from.rest, to.node, to.rest, follow)
                                  : -LINUX_EPERM;
@@ -1774,13 +1854,15 @@ static int64_t transfer_at_position(KernelFiles *files, GuestFdResource resource
     return (int64_t)moved;
 }
 
-int kernel_file_stat(GuestFileDescription *file, KernelStat *out) {
+int kernel_file_stat(const GuestFileDescription *file, KernelStat *out) {
     const GuestFdResource *resource = guest_file_resource(file);
     return resource ? stat_resource(resource, out) : -LINUX_EBADF;
 }
 
 int kernel_file_load(GuestFileDescription *file, KernelFileBytes *bytes) {
     *bytes = (KernelFileBytes){0};
+    // Before the stat: a write after it then comes after this time (core/mm/image.h).
+    int64_t read_ns = kernel_clock_realtime_ns();
     const GuestFdResource *resource = guest_file_resource(file);
     KernelStat status;
     int error = stat_resource(resource, &status);
@@ -1792,7 +1874,8 @@ int kernel_file_load(GuestFileDescription *file, KernelFileBytes *bytes) {
     const unsigned char *view = length && resource->ops->view && resource->ops->unview ?
         resource->ops->view(resource->metadata, length) : NULL;
     if (view) {
-        *bytes = (KernelFileBytes){.data = view, .size = length, .unview = resource->ops->unview};
+        *bytes = (KernelFileBytes){.data = view, .size = length, .unview = resource->ops->unview,
+                                   .status = status, .read_ns = read_ns};
         return 0;
     }
     unsigned char *copy = malloc(length ? length : 1);
@@ -1806,7 +1889,7 @@ int kernel_file_load(GuestFileDescription *file, KernelFileBytes *bytes) {
         if (!result) length = done; // shorter than it was
         else done += (size_t)result;
     }
-    *bytes = (KernelFileBytes){.data = copy, .size = length};
+    *bytes = (KernelFileBytes){.data = copy, .size = length, .status = status, .read_ns = read_ns};
     return 0;
 }
 
