@@ -82,7 +82,7 @@ typedef struct {
     uint8_t reserved[3];
     uint32_t open_flags; // the open file's status flags (O_ACCMODE, O_APPEND, O_NONBLOCK)
     uint32_t endpoint;   // ENDPOINT: the socket
-    uint32_t reserved2;
+    uint32_t mount;      // HANDLE: the mount whose file system opened it (kernel_files_mount_key), or 0
     union {
         int64_t hold;               // HANDLE: the broker's hold (core/instance/broker.h)
         KernelObjectId description; // instance-backed objects: their open description
