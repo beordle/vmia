@@ -69,7 +69,7 @@ int kernel_dialer_start(KernelDialer *dialer, KernelObjectId description, uint32
                         const KernelNetEndpoint *destination) {
     KernelDial *dial = find_description(dialer, description);
     if (dial) discard(dialer, dial); // the description starts over
-    if (!dialer->proxy) return -LINUX_ENETUNREACH;
+    if (!dialer->proxy) return -LINUX_ENOSYS; // this broker does not dial (dialer.h)
     for (size_t i = 0; i < KERNEL_DIALS && !dial; ++i)
         if (!dialer->dials[i].used) dial = &dialer->dials[i];
     if (!dial) return -LINUX_EAGAIN;

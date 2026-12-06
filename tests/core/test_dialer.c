@@ -148,8 +148,8 @@ int main(void) {
     CHECK_EQ(waits(&dialer, &events), 0u);
     CHECK_EQ(host.done, 0);
 
-    // Without a proxy there is nothing to dial.
+    // A broker without a proxy does not dial: the member makes the handshake itself.
     kernel_dialer_init(&dialer, &host_calls, &host, NULL);
-    CHECK_EQ(kernel_dialer_start(&dialer, description, 10, 2, &destination), -LINUX_ENETUNREACH);
+    CHECK_EQ(kernel_dialer_start(&dialer, description, 10, 2, &destination), -LINUX_ENOSYS);
     return check_result();
 }
