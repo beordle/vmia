@@ -302,8 +302,11 @@ _Static_assert(sizeof(SharedRecord) <= sizeof(((KernelCodeShare *)0)->host), "th
 typedef struct {
     unsigned char *base; // NULL: the process shares nothing
     size_t count;
+    // The code's section only while the views are made (shared_map); the template's for good
+    // (shared_reset_cells maps its views anew).
     HANDLE code_section, cells_section;
     unsigned char *code, *cells; // the writable views of the code and of the template
+    unsigned char cells_gone[SHARED_BANKS]; // shared_reset_cells
     KernelCodeShare *area;
     X86SharedBanks banks;
 } SharedBanks;
@@ -344,14 +347,25 @@ static int shared_view(HANDLE section, unsigned char *at, uint64_t offset, size_
 }
 
 // The cells of a shared bank, its template's again: its copy-on-write view mapped anew, which
-// drops the pages the process wrote. Without its cells the process could run none of its code.
-static void shared_reset_cells(uintptr_t address, size_t size) {
+// drops the pages the process wrote. A view of the same elsewhere first takes the commit the new
+// one needs (a copy-on-write view is charged in full as it is mapped): without it, the old view
+// stays. The new one may still not come (without placeholders another thread may have taken the
+// address meanwhile, or the commit went to another process): the bank then has no cells, which
+// the engine touches no more, and is never reset again (shared.cells_gone).
+static int shared_reset_cells(uintptr_t address, size_t size) {
     const WindowsPlaceholders *api = windows_placeholders();
     unsigned char *at = (unsigned char *)address;
+    uint64_t offset = address - (uintptr_t)shared.base;
+    size_t bank = (size_t)(offset / X86_SHARED_BANK_BYTES);
+    if (shared.cells_gone[bank]) return -1;
+    void *trial = MapViewOfFileEx(shared.cells_section, FILE_MAP_COPY, (DWORD)(offset >> 32), (DWORD)offset, size, NULL);
+    if (!trial) return -1;
+    UnmapViewOfFile(trial);
     if (api) api->unmap(GetCurrentProcess(), at, MEM_PRESERVE_PLACEHOLDER);
     else UnmapViewOfFile(at);
-    if (shared_view(shared.cells_section, at, address - (uintptr_t)shared.base, size, PAGE_WRITECOPY, FILE_MAP_COPY))
-        ExitProcess(125);
+    if (!shared_view(shared.cells_section, at, offset, size, PAGE_WRITECOPY, FILE_MAP_COPY)) return 0;
+    shared.cells_gone[bank] = 1;
+    return -1;
 }
 
 // Which pages a process wrote is not asked of the host here: the engine reads them all.
@@ -366,6 +380,8 @@ static void shared_unlock(void) { kernel_ptable_unlock_word(&shared.area->lock);
 
 // Lists a shared bank's header, a section of the process's own of X86_SHARED_HEADER_BYTES mapped at
 // `at`, as a bank of the process's own (code_banks), which the engine commits and writes as one.
+// Its slot of the list stays taken while the process lives, as a bank's does: the banks are never
+// unmapped once the engine has them (shared_unmap empties the slots of banks that never got there).
 static int shared_header(unsigned char *at) {
     HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0,
                                         X86_SHARED_HEADER_BYTES, NULL);
@@ -511,6 +527,8 @@ static void shared_create(void) {
     kernel_ptable_lock_word(&worker.instance.processes, &area->lock);
     memcpy(area->host, &record, sizeof(record));
     kernel_ptable_unlock_word(&area->lock);
+    CloseHandle(shared.code_section); // the views and the broker's hold keep it
+    shared.code_section = NULL;
     shared.area = area;
 }
 
@@ -524,7 +542,7 @@ static void shared_join(void) {
     memcpy(&record, area->host, sizeof(record));
     kernel_ptable_unlock_word(&area->lock);
     int64_t code, cells;
-    if (!instance->fetch_handle || record.state != SHARED_READY || record.count > X86_SHARED_MAX_BANKS ||
+    if (!instance->fetch_handle || record.state != SHARED_READY || record.count > SHARED_BANKS ||
         !shared_commit_index() || instance->fetch_handle(instance, record.code, 0, &code))
         return;
     if (instance->fetch_handle(instance, record.cells, 0, &cells)) {
@@ -533,9 +551,12 @@ static void shared_join(void) {
     }
     shared.code_section = (HANDLE)(uintptr_t)code;
     shared.cells_section = (HANDLE)(uintptr_t)cells;
-    if (shared_map((unsigned char *)(uintptr_t)record.base, (size_t)record.count)) {
-        CloseHandle(shared.code_section);
+    int error = shared_map((unsigned char *)(uintptr_t)record.base, (size_t)record.count);
+    CloseHandle(shared.code_section); // the views keep it
+    shared.code_section = NULL;
+    if (error) {
         CloseHandle(shared.cells_section);
+        shared.cells_section = NULL;
         return;
     }
     shared.area = area;
@@ -592,6 +613,12 @@ static void shadow_lock_memory(void) {
 
 static void shadow_unlock_memory(void) {
     if (!shadow_holds_memory()) kernel_rwlock_read_unlock(&worker.process.locks.mm);
+}
+
+// X86ShadowHost.try_lock_memory, for the diverter: the read side, if no thread holds or awaits the
+// write side.
+static int shadow_try_lock_memory(void) {
+    return shadow_holds_memory() || TryAcquireSRWLockShared(&worker.process.locks.mm);
 }
 
 static _Noreturn void shadow_fault(uint64_t guest_rip, X86ShadowFault fault) {
@@ -1728,6 +1755,7 @@ static int start_engine(void) {
         .protect_page = shadow_protect_page,
         .lock_memory = shadow_lock_memory,
         .unlock_memory = shadow_unlock_memory,
+        .try_lock_memory = shadow_try_lock_memory,
         .fault = shadow_fault,
         .safe_point = shadow_safe_point,
         .kick = shadow_kick,

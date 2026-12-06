@@ -31,6 +31,13 @@
 //                        pointer: the second process reaches the faulting block by the link the first
 //                        one made, never looked up by itself, and its SIGSEGV handler must see the
 //                        faulting instruction's address
+//   share linked         runs `share linked-warm`, whose thread loops in a function of the program
+//                        it calls from another until told to stop, then `share linked-run`, whose
+//                        thread does the same, reaching the loop only by the links the first process
+//                        made (it never looks it up), while its main thread changes the loop's page
+//                        (mprotect): the process leaves sharing, and must stop the thread in a
+//                        shared block it has no record of (run.sh and wine_share.sh check that it
+//                        left, and found the block through the index)
 //
 // Each prints PASSED, or why not, and exits 0 when it passed. The program runs itself by the path
 // /proc/self/exe names, or by SHARE_SELF's where that is not one the guest can run (the Windows
@@ -469,6 +476,54 @@ static int fault(void) {
     return 0;
 }
 
+// ---- linked ----
+
+static volatile int linked_stop;
+static volatile long linked_loops;
+
+__attribute__((noinline)) static void linked_loop(void) {
+    while (!linked_stop) ++linked_loops;
+}
+
+__attribute__((noinline)) static void *linked_thread(void *unused) {
+    (void)unused;
+    linked_loop();
+    return NULL;
+}
+
+// The thread loops; with `leave`, the program's page that the loop is on is made writable and not
+// again meanwhile, which makes the process leave sharing.
+static int linked_process(int leave) {
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, linked_thread, NULL)) return fail("pthread_create");
+    while (linked_loops < 1000000) usleep(1000);
+    if (leave) {
+        uintptr_t page = (uintptr_t)linked_loop & ~(uintptr_t)4095;
+        if (mprotect((void *)page, 4096, PROT_READ | PROT_WRITE | PROT_EXEC) ||
+            mprotect((void *)page, 4096, PROT_READ | PROT_EXEC))
+            return fail("mprotect");
+    }
+    linked_stop = 1;
+    pthread_join(thread, NULL);
+    printf(leave ? "left\n" : "warm\n");
+    return 0;
+}
+
+static int linked(void) {
+    const char *modes[] = {"linked-warm", "linked-run"}, *expected[] = {"warm\n", "left\n"};
+    for (int i = 0; i < 2; ++i) {
+        FILE *out;
+        char line[256];
+        pid_t pid = start(modes[i], NULL, &out, NULL);
+        if (pid < 0 || finish(pid, out, line, sizeof(line)) || strcmp(line, expected[i])) {
+            printf("FAILED: %s: %s", modes[i], line);
+            return 1;
+        }
+    }
+    printf("PASSED\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *named = getenv("SHARE_SELF");
     ssize_t length = named ? (ssize_t)snprintf(self, sizeof(self), "%s", named)
@@ -493,7 +548,10 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "fault")) return fault();
     if (!strcmp(mode, "fault-warm")) return fault_warm();
     if (!strcmp(mode, "fault-run")) return fault_run();
-    fprintf(stderr, "usage: share adopt|hazard|patch|reload|fixed|rejoin|forkspace|fault\n");
+    if (!strcmp(mode, "linked")) return linked();
+    if (!strcmp(mode, "linked-warm")) return linked_process(0);
+    if (!strcmp(mode, "linked-run")) return linked_process(1);
+    fprintf(stderr, "usage: share adopt|hazard|patch|reload|fixed|rejoin|forkspace|fault|linked\n");
     return 2;
 }
 #endif

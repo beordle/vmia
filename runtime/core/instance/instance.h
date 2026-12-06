@@ -191,8 +191,12 @@ struct Instance {
 // as the process table is: Linux maps it MAP_SHARED before the first fork, Windows puts it in the
 // section each fork child inherits.
 //
-// Layout: every record first, then the channel and pipe payloads, then the engine's shared
-// translations, which are host state too and no snapshot saves. The channels' message bytes
+// Layout: every record first (among them the engine's shared translations' lock word and host
+// record, KernelCodeShare), then the channel and pipe payloads, then the index of those
+// translations (KernelCodeShareArea). Both are host state of the live instance: no snapshot saves
+// or restores them, so they never hold another instance's lock word or the broker's hold ids of
+// another broker; a restored process does not share, and its fork children find what this
+// instance's own processes recorded, or nothing. The channels' message bytes
 // (KernelChannelPayloads) are attached separately by kernel_channels_attach. Both payload areas
 // are transient: no snapshot ever saves them. Today a snapshot saves `processes`, `dns` and the
 // files of the tmpfs mounts of `tmpfs` (not the records' bytes), and refuses while a runtime mount

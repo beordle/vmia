@@ -332,8 +332,9 @@ static unsigned char *shared_cells_template(uintptr_t address, size_t size) {
     return shared.cells + (address - (uintptr_t)shared.base);
 }
 
-static void shared_reset_cells(uintptr_t address, size_t size) {
+static int shared_reset_cells(uintptr_t address, size_t size) {
     if (madvise((void *)address, size, MADV_DONTNEED)) code_failure("cannot empty shared cells");
+    return 0;
 }
 
 // As populate_code: the engine writes the pages through the writable view, and this process runs

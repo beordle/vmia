@@ -338,6 +338,13 @@ expect shadow-share-fault 0 env ELFRUN_SHADOW_STATS=1 "$worker" "$out/share" fau
 expect_line shadow-share-fault stdout PASSED
 share_check shadow-share-fault "the fault was located through the index" \
     "[ \$(( \$(share_stat shadow-share-fault 2 shared_located) > \$(share_stat shadow-share-fault 3 shared_located) )) = $sharing ]"
+# A process leaves sharing while a thread of it loops in a shared block it reached only by the
+# links another process made: the thread must still be stopped (on Windows, through the index).
+expect share-linked-host 0 "$out/share" linked
+expect shadow-share-linked 0 env ELFRUN_SHADOW_STATS=1 "$worker" "$out/share" linked
+expect_line shadow-share-linked stdout PASSED
+share_check shadow-share-linked "the second process left sharing" \
+    "[ \$(share_stat shadow-share-linked 2 shared_exits) = $sharing ]"
 
 # Code space is reused once full (engine/shadow/x86_64.c, recycle_locked): with six banks of 64 KiB
 # of code (of the process's own: the program's own code goes to the instance's shared banks, unless
