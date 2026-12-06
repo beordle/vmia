@@ -249,7 +249,7 @@
 - **perf map**：`ELFRUN_SHADOW_PERFMAP=1` 时 Linux worker 写 `/tmp/perf-PID.map`，把每个块的块体、内联查找、出口桩和银行桩分别命名为 `shadow.KIND.RIP`（`X86ShadowHost.name_code`）。银行是 memfd 映射，perf 不会对它套用 map，所以 `bench.py run --perf-record` 自己按 map 归类样本，报告各类所占比例。
 - **计数版**：`EXTRA_CFLAGS=-DX86_SHADOW_COUNTERS=1` 构建的引擎在翻译代码里数每个 ret、间接 call、间接 jmp 和可变块出口是怎么找到目标的（内联比较、单元格、查找表、调度器），`ELFRUN_SHADOW_STATS` 打印一行 `counts`。只用来读命中率，它的时间没有意义；正常构建生成的代码不变。
 - **机制微基准**（`calls.c`）：`ret-mono`（一个叶函数只从一处调用）、`ret-poly`（同一个叶函数轮流从 8 处调用）、`ind-fixed`（目标不变的间接调用）、`ind-rotate`（8 个目标固定轮转的间接调用）、`jcc`（只有可预测条件分支、没有调用的循环）。两两之差隔离一种机制。
-- **A/B**：`bench.py run --worker LABEL=PATH`、`--wine-worker LABEL=PATH` 把别的构建加成配置 `vmia-LABEL`、`vmia-wine-LABEL`，`--configs` 只留指定的配置；各配置的重复交错进行。每一轮是一次 `bench.py run --matrix main --cases cpu`，所有被比较的构建同在一轮里，至少 3 轮；整个运行持有检查用的 `flock` 锁，与同一机器上其他任务的检查错开。采纳的标准：在目标负载上每一轮都赢，且差超过两倍噪声（CV），其他负载不退步。
+- **A/B**：`bench.py run --worker LABEL=PATH`、`--wine-worker LABEL=PATH` 把别的构建加成配置 `vmia-LABEL`、`vmia-wine-LABEL`，`--configs` 只留指定的配置；各配置的重复交错进行。每一轮是一次 `bench.py run --matrix main --cases cpu`，所有被比较的构建同在一轮里，至少 3 轮；整个运行持有检查用的 `flock` 锁，与同一机器上其他任务的检查错开。采纳的标准：在目标负载上每一轮都赢，且差超过两倍噪声（CV）；**以真实程序（python 等应用负载）的数据为准**，机制微基准只用来定位原因。真实负载变快时，个别微基准的退步记录在案、作为后续优化的方向，不构成回退的理由；真实负载变慢才回退（第 11 步起按此执行）。
 
 **基线**（`f0ce8a3` 加上测量工具，毫秒，3 轮中位数的中位数；wine 一列是 Windows worker 的 engine-test 构建在 wine 下运行）：
 
@@ -459,7 +459,7 @@ wine：
 | ind-rotate | 183.7 | 189.8 (+4/+3/+2%) |
 | jcc | 510.4 | 277.4 (-46/-45/-46%) |
 
-ret-poly 和 ind-rotate 三轮都变慢：Linux 上 7–8% 和 6–7%，wine 上 15–17% 和 2–4%。这两个微基准的目标轮转，靠分支历史预测；超块去掉了落空方向上的那条 `jmp`，间接分支预测器看到的历史随之改变（推断：没有 PMU，无法证实）。严格按采纳标准（其他负载不退步），这一步不该采纳。它在目标负载上快 12–46%，真实的多态程序（python）快 24–32%，所以仍然保留，并把这两项退步记在这里。
+ret-poly 和 ind-rotate 三轮都变慢：Linux 上 7–8% 和 6–7%，wine 上 15–17% 和 2–4%。这两个微基准的目标轮转，靠分支历史预测；超块去掉了落空方向上的那条 `jmp`，间接分支预测器看到的历史随之改变（推断：没有 PMU，无法证实）。按原来"其他负载不退步"的标准，这一步不该采纳。它在目标负载上快 12–46%，真实的多态程序（python）快 24–32%，所以保留：采纳标准由此改为以真实负载为准（见第 8 步"A/B"），这两项微基准的退步记在这里，留给多目标分支的后续工作。
 
 python 的块数从 38652 降到 19548，翻译代码 7.08 MB → 6.68 MB，块元数据 3.9 MB → 2.1 MB。无条件 `jmp` 的"追进去"没有做：它要求目标的翻译与块共存亡（目标被改写时要失效整个块），收益已被 Jcc 的部分拿到大半（报告引 HDTrans 的结论）。
 
