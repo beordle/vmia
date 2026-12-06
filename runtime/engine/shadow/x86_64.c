@@ -1573,8 +1573,13 @@ static void link_if_free(uint64_t ran, uint64_t rip, uintptr_t pc, uintptr_t pat
 
 static uintptr_t continue_learning(X86ThreadState *state, uintptr_t patch_site, uintptr_t learn_jump,
                                    uintptr_t link_jump) {
+    // The epoch of the code the branch is in: the thread's when it last left the engine, before
+    // anything here says it runs code of a later one (continue_unlocked, which may fail and leave
+    // the locked way to link). Whether that code is still there is a question about that epoch:
+    // with a later one, a branch of code in a bank emptied and reused since would look alive, and
+    // linking it would write into whatever block holds its bytes now.
+    uint64_t ran = state->epoch;
     if (state->segment_selectors[1] != X86_USER32_CS) {
-        uint64_t ran = state->epoch; // of the code the branch is in
         uintptr_t pc = continue_unlocked(state);
         if (pc && (patch_site || learn_jump)) link_if_free(ran, state->saved_rip, pc, patch_site, learn_jump, link_jump);
         if (pc) return pc;
@@ -1605,11 +1610,11 @@ static uintptr_t continue_learning(X86ThreadState *state, uintptr_t patch_site, 
         }
         X86Block *b = find_or_translate_locked(state, rip, patch_site ? "direct branch" : "jump");
         if (!b) continue; // look again
-        // The branch is in code the thread ran since it last left the engine, which may have been
-        // emptied for reuse since (recycle_locked).
+        // The branch is in code the thread ran in epoch `ran`, which may have been emptied for reuse
+        // since (recycle_locked).
         if (!b->transient) publish_table_slot(rip, b->shadow_pc);
-        if (patch_site && code_alive(state->epoch, patch_site) && !b->transient) link_block(patch_site, b);
-        if (learn_jump && code_alive(state->epoch, learn_jump)) learn_site(learn_jump, link_jump, b);
+        if (patch_site && code_alive(ran, patch_site) && !b->transient) link_block(patch_site, b);
+        if (learn_jump && code_alive(ran, learn_jump)) learn_site(learn_jump, link_jump, b);
         uintptr_t pc = b->shadow_pc;
         leave_locked(state);
         x86_shadow_unlock();
