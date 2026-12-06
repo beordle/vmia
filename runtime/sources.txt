@@ -121,6 +121,8 @@ abi/signal_layout.c
 
 # What tests need beyond the sections they test.
 [test-support]
+# core/ headers that the tests include need a host_sync_host.h (core/host_sync.h).
+include host/posix
 core/util/sha256.c
 
 # What a test of a whole shadow engine needs of core/ (tests/arch/aarch64/engine_*.c); the rest of
