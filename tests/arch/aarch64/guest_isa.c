@@ -10,122 +10,13 @@
 // The kernel's part (the SIGILL frame the workers build from these registers through
 // aarch64_shadow_trap_signal and kernel_signal_fault) is tests/core/test_signal_aarch64.c's.
 
-#include "arch/aarch64/insn_isa.h"
-#include "arch/aarch64/shadow_emit.h"
+#include "guest_runner.h"
 #include "check.h"
 
-#include <setjmp.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/auxv.h>
-#include <sys/mman.h>
 
-enum { NOP = 0xd503201fu, SVC = 0xd4000001u, BANK_BYTES = 1 << 20 };
-
-static AArch64ThreadState state;
-static _Alignas(16) unsigned char dispatch_stack[1 << 16];
-static _Alignas(16) uint64_t guest_stack[1024];
-static AArch64ShadowPage *table[FN_TABLE_SIZE];
-static _Alignas(FN_CODE_SIZE) uint32_t guest[FN_CODE_WORDS];
-static unsigned char *bank;
-static size_t bank_used;
-static jmp_buf back;
-static uint64_t stop_pc, stop_kind;
-enum { STOPPED_SVC = 1, STOPPED_TRAP = 2 };
-
-static void unexpected(const char *what) {
-    fprintf(stderr, "guest_isa: unexpected %s\n", what);
-    exit(2);
-}
-
-uintptr_t aarch64_shadow_resolve_indirect(AArch64ThreadState *s, uint64_t pc) {
-    (void)s, (void)pc;
-    unexpected("indirect branch");
-    return 0;
-}
-uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *s, uintptr_t site, uint64_t pc) {
-    (void)s, (void)site, (void)pc;
-    unexpected("branch out of the page");
-    return 0;
-}
-uintptr_t aarch64_shadow_resolve_learn(AArch64ThreadState *s, uintptr_t site, uint64_t pc) {
-    (void)s, (void)site, (void)pc;
-    unexpected("indirect branch");
-    return 0;
-}
-uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *s, uint64_t pc) {
-    (void)s, (void)pc;
-    unexpected("signal");
-    return 0;
-}
-uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *s, uint64_t next_pc) {
-    (void)s;
-    stop_pc = next_pc;
-    longjmp(back, STOPPED_SVC);
-}
-uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *s, uint64_t pc, uint64_t kind) {
-    (void)s;
-    stop_pc = pc;
-    stop_kind = kind;
-    longjmp(back, STOPPED_TRAP);
-}
-
-// The guest's registers before each run: x_n = 0x1111 * n, a stack, NZCV = Z C.
-static void reset_registers(void) {
-    memset(&state, 0, sizeof(state));
-    for (int n = 0; n < 31; ++n) state.saved_x[n] = UINT64_C(0x1111) * (uint64_t)n;
-    state.virt_x[0] = UINT64_C(0x1111) * 18;
-    state.virt_x[1] = UINT64_C(0x1111) * 26;
-    state.virt_x[2] = UINT64_C(0x1111) * 27;
-    state.virt_x[3] = UINT64_C(0x1111) * 28;
-    state.saved_sp = (uint64_t)(uintptr_t)(guest_stack + 512);
-    state.saved_nzcv = 0x60000000;
-}
-
-static uint64_t reg(int n) {
-    switch (n) {
-    case 18: return state.virt_x[0];
-    case 26: return state.virt_x[1];
-    case 27: return state.virt_x[2];
-    case 28: return state.virt_x[3];
-    default: return state.saved_x[n];
-    }
-}
-static void set_reg(int n, uint64_t value) {
-    switch (n) {
-    case 18: state.virt_x[0] = value; break;
-    case 26: state.virt_x[1] = value; break;
-    case 27: state.virt_x[2] = value; break;
-    case 28: state.virt_x[3] = value; break;
-    default: state.saved_x[n] = value; break;
-    }
-}
-
-// Runs `code` (then svc #0) translated for `cpu` and `policy`, from the registers in `state`.
 static int run(const uint32_t *code, size_t count, const GuestCpuModel *cpu, const GuestIsaPolicy *policy) {
-    for (size_t w = 0; w < FN_CODE_WORDS; ++w) guest[w] = NOP;
-    memcpy(guest, code, count * sizeof(code[0]));
-    guest[count] = SVC;
-    uintptr_t shadow = (uintptr_t)bank + bank_used;
-    AArch64TranslateRequest request = {
-        .source = guest, .guest_page = (uintptr_t)guest, .bank_base = (uintptr_t)bank, .shadow_base = shadow,
-        .immutable = 1, .cpu = cpu, .isa = policy,
-    };
-    AArch64TranslateResult result;
-    if (aarch64_translate_page(&request, &result)) unexpected("translation failure");
-    if (bank_used + result.code_bytes > BANK_BYTES) unexpected("full bank");
-    memcpy((void *)shadow, result.code, result.code_bytes);
-    __builtin___clear_cache((char *)shadow, (char *)shadow + result.code_bytes);
-    bank_used += (result.code_bytes + 15) & ~(size_t)15;
-    uintptr_t entry = shadow + aarch64_offset_bytes(&result.offsets, 0);
-    free(result.code);
-    aarch64_offset_map_free(result.offsets);
-    free(result.stub_pcs);
-    state.dispatch_sp = dispatch_stack + sizeof(dispatch_stack);
-    state.table_base = (uintptr_t)table;
-    int stopped = setjmp(back);
-    if (!stopped) aarch64_shadow_enter_asm(&state, entry);
-    return stopped;
+    return run_translated(translate(code, count, cpu, policy));
 }
 
 static uint64_t guest_pc(size_t word) { return (uint64_t)(uintptr_t)&guest[word]; }
@@ -334,9 +225,7 @@ static void test_atomics(void) {
 }
 
 int main(void) {
-    bank = mmap(NULL, BANK_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (bank == MAP_FAILED || aarch64_build_bank_header(bank, FN_BANK_HEADER_SIZE)) unexpected("bank");
-    bank_used = FN_BANK_HEADER_SIZE;
+    init_bank(BANK_BYTES);
     if (guest_cpu_host(GUEST_AARCH64, &host)) unexpected("host CPU");
     CHECK(guest_cpu_words_have(host.words, GUEST_A64_CPUID));
     CHECK(!guest_cpu_model_init(&v8, GUEST_AARCH64, GUEST_CPU_ARMV8, &host, NULL));
