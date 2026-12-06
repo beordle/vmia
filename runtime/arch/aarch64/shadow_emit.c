@@ -1101,8 +1101,12 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
                 };
                 emit(c, FN_NOP);
             } else {
-                uint32_t inv = (insn & 0xff00001fu) ^ 1u;
-                emit(c, inv | (2u << 5));
+                // AL and NV are both always true in A64. Only a predicate
+                // with a real inverse can skip the cross-block jump.
+                if ((insn & 0x0eu) != 0x0eu) {
+                    uint32_t inv = (insn & 0xff00001fu) ^ 1u;
+                    emit(c, inv | (2u << 5));
+                }
                 emit_cross_branch_stub_ref(c, target);
             }
             return;
