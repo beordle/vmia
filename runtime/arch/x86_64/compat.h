@@ -47,8 +47,9 @@ typedef enum {
     X86_COMPAT_VZERO,
     // The engine carries it out (engine/shadow/x86_64_system.c): DAA, DAS, AAA, AAS, AAM, AAD, SALC,
     // INTO, BOUND, ARPL, LES, LDS, LSS, PUSH and POP of a segment register, ENTER with nesting;
-    // FXSAVE, FXRSTOR, XSAVE, XSAVEOPT, XSAVEC, XRSTOR, whose images in 32-bit code hold xmm0 to
-    // xmm7 only (and ymm0 to ymm7, zmm0 to zmm7), and which leave the others alone.
+    // FXSAVE, FXRSTOR, XSAVE, XSAVEOPT, XSAVEC, whose images in 32-bit code hold xmm0 to xmm7 only
+    // (and ymm0 to ymm7, zmm0 to zmm7), and which leave the others alone (as XRSTOR, a system
+    // instruction, does).
     X86_COMPAT_EMULATED,
     X86_COMPAT_INVALID,     // not one the translator runs: SIGILL
 } X86CompatKind;

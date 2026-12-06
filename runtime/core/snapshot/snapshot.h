@@ -201,6 +201,8 @@ struct KernelTmpFs *kernel_snapshot_tmpfs_named(const KernelFiles *files, const 
 // is the plain id. A kind that changes its record other than by growing at the end writes a new
 // version, and its restore reads every older one (KernelSnapshotFileKind.version says which).
 #define KERNEL_SNAPSHOT_KIND(id, version) ((uint32_t)(id) | (uint32_t)(version) << 16)
+static inline uint32_t kernel_snapshot_kind_id(uint32_t word) { return word & 0xffff; }
+static inline uint32_t kernel_snapshot_kind_version(uint32_t word) { return word >> 16; }
 enum {
     KERNEL_SNAPSHOT_FILE_PATH = 1,
     KERNEL_SNAPSHOT_FILE_CLOSED = 2,

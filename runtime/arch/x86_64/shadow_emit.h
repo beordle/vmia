@@ -137,6 +137,10 @@ typedef struct X86ThreadState {
     // The block identity the thread's next translation makes one instruction of, transient
     // (X86TranslateRequest.single_instruction); 0 for none.
     uint64_t single_rip;
+    // The guest's TF (RFLAGS bit 8), which saved_rflags never has: translated code runs without it,
+    // and the engine runs the guest's instructions one at a time while it is set, with a SIGTRAP
+    // after each (step_pending: one ran since TF was set at its start).
+    uint32_t guest_tf, step_pending;
 } X86ThreadState;
 
 _Static_assert(offsetof(X86ThreadState, fs_base) == X86_FS_BASE, "X86_FS_BASE");
@@ -224,6 +228,9 @@ typedef struct {
     // One instruction only, then an exit to the next: the block of an instruction restarted after it
     // wrote the code that follows it in its own block (x86_shadow_write_fault).
     int single_instruction;
+    // The guest single-steps (its TF, X86ThreadState.guest_tf): the one instruction's PUSHF and POPF
+    // go to the engine, which knows its TF.
+    int step;
 } X86TranslateRequest;
 
 // A block that checks its source (above): the most guest bytes it covers, and how it reads them.
