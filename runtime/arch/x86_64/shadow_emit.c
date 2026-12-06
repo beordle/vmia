@@ -53,6 +53,12 @@ typedef struct {
     X86FaultFixup *fixups;
     size_t fixup_count;
     uint16_t guest_offset;
+    // 32-bit code (X86TranslateRequest.guest_rip has X86_COMPAT_KEY_BIT): guest registers wait in
+    // r8 to r11 rather than below RSP (stage_store), which 32-bit code never names.
+    int compat;
+    // Added to each fixup's rsp_adjust (emit_fixup): where the translation of a 32-bit instruction
+    // has moved RSP already when it emits a rewritten access.
+    int32_t fixup_rsp_bias;
 } X86Emit;
 
 // Records that the host instruction emitted next may fault for the guest instruction being
@@ -62,7 +68,8 @@ static X86FaultFixup *emit_fixup(X86Emit *e, int32_t rsp_adjust) {
     static X86FaultFixup ignored;
     if (!e->fixups || e->fixup_count == X86_MAX_BLOCK_FIXUPS) return &ignored;
     X86FaultFixup *f = &e->fixups[e->fixup_count++];
-    *f = (X86FaultFixup){.guest_offset = e->guest_offset, .shadow_offset = (uint16_t)e->len, .rsp_adjust = rsp_adjust};
+    *f = (X86FaultFixup){.guest_offset = e->guest_offset, .shadow_offset = (uint16_t)e->len,
+                         .rsp_adjust = rsp_adjust + e->fixup_rsp_bias};
     return f;
 }
 
@@ -236,9 +243,30 @@ static void emit_literals(X86Emit *e) {
 enum { STAGE_BYTES = 160, STAGE_TARGET = 0, STAGE_RDX = 8, STAGE_RCX = 16, STAGE_RAX = 24 };
 
 // How far RSP is below the guest's while an indirect branch looks up its target.
-static int32_t stage_lowering(const X86Emit *e) { return e->frames_on_stack ? STAGE_BYTES : 0; }
+static int32_t stage_lowering(const X86Emit *e) { return e->frames_on_stack && !e->compat ? STAGE_BYTES : 0; }
 // A staging slot, from RSP meanwhile.
 static int32_t stage_slot(const X86Emit *e, int32_t slot) { return slot - STAGE_BYTES + stage_lowering(e); }
+
+// Emit: mov dst, src (64-bit).
+static void emit_mov_rr(X86Emit *e, unsigned dst, unsigned src) {
+    eb(e, (uint8_t)(0x48u | ((src >> 3) << 2) | (dst >> 3)));
+    eb(e, 0x89u);
+    eb(e, (uint8_t)(0xc0u | ((src & 7u) << 3) | (dst & 7u)));
+}
+
+// The register a staging slot is in 32-bit code: r8 to r11 (STAGE_TARGET to STAGE_RAX).
+static unsigned stage_register(int32_t slot) { return 8u + (unsigned)slot / 8u; }
+
+// Sets aside `reg` in staging slot `slot` (STAGE_*), and has it back: below RSP, or in its
+// register in 32-bit code.
+static void stage_store(X86Emit *e, unsigned reg, int32_t slot) {
+    if (e->compat) emit_mov_rr(e, stage_register(slot), reg);
+    else emit_store_rsp(e, reg, stage_slot(e, slot));
+}
+static void stage_load(X86Emit *e, unsigned reg, int32_t slot) {
+    if (e->compat) emit_mov_rr(e, reg, stage_register(slot));
+    else emit_load_rsp(e, reg, stage_slot(e, slot));
+}
 
 // Emit: lea rsp, [rsp + STAGE_BYTES] (frames_on_stack); jmp [rsp - STAGE_BYTES]: back to the
 // guest's RSP, and to the target in the staging area. Always these bytes, which
@@ -247,6 +275,10 @@ static const unsigned char STAGING_LEA[] = {0x48, 0x8d, 0xa4, 0x24, 0xa0, 0x00, 
 static const unsigned char STAGING_JMP[] = {0xff, 0xa4, 0x24, 0x60, 0xff, 0xff, 0xff};
 _Static_assert(STAGE_BYTES == 0xa0 && STAGE_TARGET == 0, "STAGING_LEA and STAGING_JMP encode them");
 static void emit_staging_jump(X86Emit *e) {
+    if (e->compat) { // jmp r8, the target's register
+        eb(e, 0x41u); eb(e, 0xffu); eb(e, (uint8_t)(0xe0u | (stage_register(STAGE_TARGET) & 7u)));
+        return;
+    }
     if (e->frames_on_stack) ebytes(e, STAGING_LEA, sizeof STAGING_LEA);
     ebytes(e, STAGING_JMP, sizeof STAGING_JMP);
 }
@@ -340,11 +372,11 @@ void x86_64_table_hash_select(int allow_crc32c) {
 // entry contract: rdx = state, scratch0/1 = guest rax/rdx, the guest's RSP, rax = the target.
 static void emit_lookup_miss(X86Emit *e) {
     emit_load_thread_state(e, 2);
-    emit_load_rsp(e, 1, stage_slot(e, STAGE_RAX));
+    stage_load(e, 1, STAGE_RAX);
     emit_store_mem_disp8(e, 2, X86_SCRATCH0, 1);
-    emit_load_rsp(e, 1, stage_slot(e, STAGE_RDX));
+    stage_load(e, 1, STAGE_RDX);
     emit_store_mem_disp8(e, 2, X86_SCRATCH1, 1);
-    emit_load_rsp(e, 1, stage_slot(e, STAGE_RCX));
+    stage_load(e, 1, STAGE_RCX);
     emit_move_rsp(e, stage_lowering(e));
     emit_jmp_abs_via_disp_tramp(e, e->indirect_tramp);
 }
@@ -408,8 +440,8 @@ static void emit_indirect_jump(X86Emit *e, int rcx_staged, X86SiteKind kind) {
         return;
     }
     uintptr_t cell = e->cell_top - 8 * ++e->cell_count;
-    if (!rcx_staged) emit_store_rsp(e, 1, stage_slot(e, STAGE_RCX));
-    emit_store_rsp(e, 2, stage_slot(e, STAGE_RDX));
+    if (!rcx_staged) stage_store(e, 1, STAGE_RCX);
+    stage_store(e, 2, STAGE_RDX);
     emit_rip_mem(e, 0x8bu, 2, cell);                   // rdx = the cell's block header
     eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x0au);          // mov rcx, [rdx]: its key
     eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x01u); // lea rcx, [rcx + rax]: 0 on a match
@@ -463,10 +495,10 @@ static void emit_indirect_jump(X86Emit *e, int rcx_staged, X86SiteKind kind) {
         patch_rel8(e, cell_hit);
     }
     eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x52u); eb(e, X86_BLOCK_HEADER_BYTES); // lea rdx, [rdx + 16]
-    emit_store_rsp(e, 2, stage_slot(e, STAGE_TARGET));
-    emit_load_rsp(e, 0, stage_slot(e, STAGE_RAX));
-    emit_load_rsp(e, 1, stage_slot(e, STAGE_RCX));
-    emit_load_rsp(e, 2, stage_slot(e, STAGE_RDX));
+    stage_store(e, 2, STAGE_TARGET);
+    stage_load(e, 0, STAGE_RAX);
+    stage_load(e, 1, STAGE_RCX);
+    stage_load(e, 2, STAGE_RDX);
     emit_staging_jump(e);
 
     int32_t rel = (int32_t)(e->len - (miss_jump + 4));
@@ -703,7 +735,7 @@ static DirectExit emit_exit_jcc(X86Emit *e, uint8_t cc, uint64_t target_rip) {
 
 static void emit_indirect_exit_const(X86Emit *e, uint64_t target_rip) {
     emit_move_rsp(e, -stage_lowering(e));
-    emit_store_rsp(e, 0, stage_slot(e, STAGE_RAX));
+    stage_store(e, 0, STAGE_RAX);
     emit_movabs(e, 0, target_rip);
     emit_indirect_jump(e, 0, X86_SITE_EXIT);
 }
@@ -712,6 +744,13 @@ static void emit_indirect_exit_const(X86Emit *e, uint64_t target_rip) {
 // thread state, scratch0/1 = guest rax/rdx. Guest rdx waits below the red zone meanwhile, above
 // RSP where the host builds exception frames there (as in emit_indirect_jump).
 static void emit_exit_handover(X86Emit *e) {
+    if (e->compat) { // guest rdx waits in r9
+        emit_mov_rr(e, 9, 2);
+        emit_load_thread_state(e, 2);
+        emit_store_mem_disp8(e, 2, X86_SCRATCH0, 0);
+        emit_store_mem_disp8(e, 2, X86_SCRATCH1, 9);
+        return;
+    }
     int32_t lowering = e->frames_on_stack ? 136 : 0;
     emit_move_rsp(e, -lowering);
     emit_store_rsp(e, 2, lowering - 136);
@@ -727,6 +766,19 @@ static void emit_exit_handover(X86Emit *e) {
 // on its own stack before reentering the block.
 static void emit_safe_point_poll(X86Emit *e, uint64_t guest_rip) {
     enum { RCX_SPILL = 136 };
+    if (e->compat) { // guest rcx waits in r10
+        emit_mov_rr(e, 10, 1);
+        emit_load_thread_state(e, 1);
+        eb(e, 0x8bu); eb(e, 0x89u); eu32(e, X86_SAFE_POINT); // mov ecx, [rcx + X86_SAFE_POINT]
+        size_t clear = emit_jrcxz(e);
+        emit_mov_rr(e, 1, 10);
+        emit_exit_handover(e);
+        emit_movabs(e, 0, guest_rip);
+        emit_jmp_abs_via_disp_tramp(e, e->indirect_tramp);
+        patch_rel8(e, clear);
+        emit_mov_rr(e, 1, 10);
+        return;
+    }
     emit_move_rsp(e, -RCX_SPILL);
     emit_store_rsp(e, 1, 0);
     emit_load_thread_state(e, 1);
