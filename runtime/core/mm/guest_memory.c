@@ -31,6 +31,17 @@ static uint64_t accessible(const GuestMemory *memory, uint64_t address, unsigned
     return bytes;
 }
 
+int guest_memory_region_near(const GuestMemory *memory, uint64_t address, size_t *index) {
+    if (*index < memory->region_count && address - memory->regions[*index].start.value < memory->regions[*index].size)
+        return 1;
+    for (size_t i = 0; i < memory->region_count; ++i)
+        if (address - memory->regions[i].start.value < memory->regions[i].size) {
+            *index = i;
+            return 1;
+        }
+    return 0;
+}
+
 size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t requested,
                            unsigned required) {
     uint64_t address = start.value;

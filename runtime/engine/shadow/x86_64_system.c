@@ -32,6 +32,8 @@
 #include "x86_64_internal.h"
 #include "../../core/guest.h"
 #include "../../core/errno_map.h"
+#include "../../arch/x86_64/compat.h"
+#include "../../abi/guest_abi.h"
 
 #include <string.h>
 
@@ -78,8 +80,30 @@ static void invalid_code_selector(Insn *insn, uint16_t selector) {
     general_protection(insn);
 }
 
-static int valid_code_selector(uint16_t selector) {
-    return selector == USER_CS || (selector == USER32_CS && x86_shadow_host()->run_compat);
+// Linux's user code segments, at RPL 3: 64-bit code, and 32-bit code, which the engine translates
+// (arch/x86_64/compat.h) or the host's compatibility CPU runs (X86ShadowHost.run_compat).
+static int valid_code_selector(uint16_t selector) { return selector == USER_CS || selector == USER32_CS; }
+
+static int in_compat(const X86ThreadState *state) { return state->segment_selectors[1] == USER32_CS; }
+
+// A stack address of the thread: 32-bit code's wraps at 4 GiB.
+static uint64_t stack_address(const X86ThreadState *state, uint64_t rsp) {
+    return in_compat(state) ? (uint32_t)rsp : rsp;
+}
+
+// Has the thread go on at cs:rip after a far branch. Entering 32-bit code, the guest's r8 to r15
+// wait in compat_high (its translation uses the registers) and the other registers keep their low
+// halves, which is all 32-bit code sees of them; leaving it, r8 to r15 are back.
+static void set_code_segment(X86ThreadState *state, uint16_t cs, uint64_t rip) {
+    int was = in_compat(state), will = cs == USER32_CS;
+    if (!was && will) {
+        memcpy(state->compat_high, &state->saved_r8, sizeof(state->compat_high));
+        for (uint64_t *r = &state->saved_rax; r <= &state->saved_rdi; ++r) *r = (uint32_t)*r;
+    } else if (was && !will) {
+        memcpy(&state->saved_r8, state->compat_high, sizeof(state->compat_high));
+    }
+    state->segment_selectors[1] = cs;
+    state->saved_rip = will ? (uint32_t)rip : rip;
 }
 
 static void lock_memory(void) {
@@ -125,9 +149,15 @@ static int decode_at(Insn *insn, uint64_t rip, size_t length, X86SystemOp op) {
     int readable = guest_memory_prefix(memory, (GuestAddress){rip}, length, GUEST_EXEC) == length;
     if (readable) memcpy(insn->raw, guest_memory_data(memory, rip), length);
     unlock_memory();
-    if (!readable || x86_decode(insn->raw, length, &insn->d) || insn->d.len != length) return -1;
+    int compat = in_compat(insn->state);
+    if (!readable || (compat ? x86_decode_compat : x86_decode)(insn->raw, length, &insn->d) || insn->d.len != length)
+        return -1;
     insn->rip = rip;
-    insn->next = rip + length;
+    insn->next = compat ? (uint32_t)(rip + length) : rip + length;
+    if (op == X86_SYSTEM_COMPAT) {
+        X86CompatKind kind = compat ? x86_compat_kind(&insn->d) : X86_COMPAT_INVALID;
+        return kind == X86_COMPAT_EMULATED || kind == X86_COMPAT_ENTER ? 0 : -1;
+    }
     return x86_insn_system(&insn->d) == op ? 0 : -1;
 }
 
@@ -137,13 +167,9 @@ static unsigned operand_width(const X86Decoded *d) { return d->ext & 8u ? 8 : d-
 
 static uint64_t *gpr(X86ThreadState *state, unsigned index) { return &state->saved_rax + index; }
 
-// A far CALL or JMP to a supported user code segment, at any RPL its DPL 3 allows.
-static void far_call_or_jump(Insn *insn, int call) {
+// A far CALL or JMP to selector:offset, a supported user code segment at any RPL its DPL 3 allows.
+static void far_branch(Insn *insn, int call, unsigned width, uint64_t offset, uint64_t selector) {
     X86ThreadState *state = insn->state;
-    unsigned width = operand_width(&insn->d);
-    uint64_t address = x86_insn_operand_address(&insn->d, insn->raw, state, insn->next);
-    uint64_t offset, selector;
-    if (read_value(insn, address, width, &offset) || read_value(insn, address + width, 2, &selector)) return;
     if (!valid_code_selector(selector | 3u)) {
         invalid_code_selector(insn, selector);
         return;
@@ -151,14 +177,32 @@ static void far_call_or_jump(Insn *insn, int call) {
     if (call) {
         // Pushes CS, then the return address, each `width` bytes.
         unsigned char frame[16];
-        uint64_t cs = USER_CS, rsp = state->saved_rsp - 2 * width;
+        uint64_t cs = state->segment_selectors[1], rsp = stack_address(state, state->saved_rsp - 2 * width);
         memcpy(frame, &insn->next, width);
         memcpy(frame + width, &cs, width);
         if (access_guest(insn, rsp, frame, 2 * width, 1)) return;
         state->saved_rsp = rsp;
     }
-    state->segment_selectors[1] = selector | 3u;
-    state->saved_rip = state->segment_selectors[1] == USER32_CS ? (uint32_t)offset : offset;
+    set_code_segment(state, (uint16_t)(selector | 3u), offset);
+}
+
+static void far_call_or_jump(Insn *insn, int call) {
+    unsigned width = operand_width(&insn->d);
+    uint64_t address = x86_insn_operand_address(&insn->d, insn->raw, insn->state, insn->next);
+    uint64_t offset, selector;
+    if (read_value(insn, address, width, &offset) || read_value(insn, address + width, 2, &selector)) return;
+    far_branch(insn, call, width, offset, selector);
+}
+
+// CALL ptr16:32 and JMP ptr16:32 (9A, EA) of 32-bit code: the offset, then the selector, in the
+// immediate.
+static void far_pointer(Insn *insn, int call) {
+    unsigned width = operand_width(&insn->d);
+    uint64_t offset = 0;
+    uint16_t selector;
+    memcpy(&offset, insn->raw + insn->d.imm_pos, width);
+    memcpy(&selector, insn->raw + insn->d.imm_pos + width, 2);
+    far_branch(insn, call, width, offset, selector);
 }
 
 static void far_return(Insn *insn) {
@@ -173,39 +217,43 @@ static void far_return(Insn *insn) {
     }
     uint16_t release = 0;
     if (insn->d.opcode == 0xca) memcpy(&release, insn->raw + insn->d.imm_pos, 2);
-    state->saved_rsp = rsp + 2 * width + release;
-    state->segment_selectors[1] = (uint16_t)cs;
-    state->saved_rip = state->segment_selectors[1] == USER32_CS ? (uint32_t)rip : rip;
+    state->saved_rsp = stack_address(state, rsp + 2 * width + release);
+    set_code_segment(state, (uint16_t)cs, rip);
 }
 
 static void interrupt_return(Insn *insn) {
     X86ThreadState *state = insn->state;
     unsigned width = operand_width(&insn->d);
+    // 64-bit mode's IRET pops RIP, CS, RFLAGS, RSP and SS; 32-bit code's, which stays at its
+    // privilege level, only EIP, CS and EFLAGS.
+    int compat = in_compat(state);
+    unsigned count = compat ? 3 : 5;
     uint64_t frame[5]; // RIP, CS, RFLAGS, RSP, SS
-    for (unsigned i = 0; i < 5; ++i)
-        if (read_value(insn, state->saved_rsp + i * width, width, &frame[i])) return;
+    for (unsigned i = 0; i < count; ++i)
+        if (read_value(insn, stack_address(state, state->saved_rsp + i * width), width, &frame[i])) return;
     if (!valid_code_selector(frame[1])) {
         invalid_code_selector(insn, frame[1]);
         return;
     }
-    if ((frame[4] & 0xffffu) != USER_DS) {
+    if (!compat && (frame[4] & 0xffffu) != USER_DS) {
         general_protection(insn);
         return;
     }
-    state->segment_selectors[1] = (uint16_t)frame[1];
-    state->saved_rip = state->segment_selectors[1] == USER32_CS ? (uint32_t)frame[0] : frame[0];
+    uint64_t rsp = compat ? stack_address(state, state->saved_rsp + 3 * width) : frame[3];
     state->saved_rflags = (state->saved_rflags & ~(uint64_t)USER_FLAGS) | (frame[2] & USER_FLAGS);
-    state->saved_rsp = frame[3];
+    set_code_segment(state, (uint16_t)frame[1], frame[0]);
+    state->saved_rsp = rsp;
 }
 
 static void segment_branch(Insn *insn) {
     X86ThreadState *state = insn->state;
+    unsigned width = in_compat(state) ? 4 : 8;
     uint64_t address = x86_insn_operand_address(&insn->d, insn->raw, state, insn->next);
     uint64_t target;
-    if (read_value(insn, address, 8, &target)) return;
+    if (read_value(insn, address, width, &target)) return;
     if (((insn->d.modrm >> 3) & 7u) == 2) {
-        uint64_t rsp = state->saved_rsp - 8;
-        if (access_guest(insn, rsp, &insn->next, 8, 1)) return;
+        uint64_t rsp = stack_address(state, state->saved_rsp - width);
+        if (access_guest(insn, rsp, &insn->next, width, 1)) return;
         state->saved_rsp = rsp;
     }
     state->saved_rip = target;
@@ -268,10 +316,10 @@ static void segment(Insn *insn) {
         state->saved_rip = insn->next;
         return;
     }
-    if (d->opcode == 0xa1 || d->opcode == 0xa9) { // POP FS, POP GS: 64 bits, or 16 with 66
-        unsigned width = d->has_66 ? 2 : 8;
+    if (d->opcode == 0xa1 || d->opcode == 0xa9) { // POP FS, POP GS: 64 (32-bit code: 32) bits, or 16 with 66
+        unsigned width = d->has_66 ? 2 : in_compat(state) ? 4 : 8;
         if (read_value(insn, state->saved_rsp, 2, &selector) || load_segment(insn, selector, d->opcode == 0xa9 ? 5 : 4)) return;
-        state->saved_rsp += width;
+        state->saved_rsp = stack_address(state, state->saved_rsp + width);
         state->saved_rip = insn->next;
         return;
     }
@@ -473,7 +521,7 @@ out:
 // block. Called from a system call, whose class (MMR) holds the address space's lock already.
 int64_t x86_shadow_arch_prctl(X86ThreadState *state, uint64_t code, uint64_t argument) {
     enum { SET_GS = 0x1001, SET_FS = 0x1002, GET_FS = 0x1003, GET_GS = 0x1004 };
-    const uint64_t task_size_max = (UINT64_C(1) << 47) - 4096;
+    const uint64_t task_size_max = guest_abi_x86_64.task_size;
     switch (code) {
     case SET_FS:
     case SET_GS:
@@ -492,7 +540,7 @@ int64_t x86_shadow_arch_prctl(X86ThreadState *state, uint64_t code, uint64_t arg
 }
 
 int64_t x86_shadow_compat_syscall(X86ThreadState *state) {
-    if (x86_shadow_host()->run_compat && (uint32_t)state->saved_rax == 243)
+    if ((uint32_t)state->saved_rax == 243)
         return set_thread_area(state, (uint32_t)state->saved_rbx);
     return -LINUX_ENOSYS;
 }
@@ -510,6 +558,212 @@ static void interrupt(Insn *insn) {
     }
 }
 
+// ---- What 32-bit code has and 64-bit mode lacks (X86_SYSTEM_COMPAT, arch/x86_64/compat.h) --------
+
+enum { FLAG_CF = 0x1, FLAG_PF = 0x4, FLAG_AF = 0x10, FLAG_ZF = 0x40, FLAG_SF = 0x80, FLAG_OF = 0x800 };
+
+static void set_flag(X86ThreadState *state, uint64_t flag, int on) {
+    state->saved_rflags = on ? state->saved_rflags | flag : state->saved_rflags & ~flag;
+}
+
+// SF, ZF and PF of an 8-bit result.
+static void result_flags8(X86ThreadState *state, uint8_t value) {
+    set_flag(state, FLAG_SF, value & 0x80u);
+    set_flag(state, FLAG_ZF, !value);
+    set_flag(state, FLAG_PF, !(__builtin_popcount(value) & 1));
+}
+
+static uint8_t get_al(const X86ThreadState *s) { return (uint8_t)s->saved_rax; }
+static uint8_t get_ah(const X86ThreadState *s) { return (uint8_t)(s->saved_rax >> 8); }
+static void set_al(X86ThreadState *s, uint8_t v) { s->saved_rax = (s->saved_rax & ~UINT64_C(0xff)) | v; }
+static void set_ah(X86ThreadState *s, uint8_t v) { s->saved_rax = (s->saved_rax & ~UINT64_C(0xff00)) | (uint64_t)v << 8; }
+
+// DAA (27), DAS (2F), AAA (37), AAS (3F), as the SDM's pseudocode has them.
+static void decimal_adjust(X86ThreadState *state, uint8_t op) {
+    uint8_t al = get_al(state), old_al = al;
+    int cf = (int)(state->saved_rflags & FLAG_CF), af = (state->saved_rflags & FLAG_AF) != 0;
+    if (op == 0x27 || op == 0x2f) {
+        int sub = op == 0x2f, new_cf = 0;
+        if ((al & 0x0fu) > 9 || af) {
+            al = (uint8_t)(sub ? al - 6 : al + 6);
+            new_cf = cf || (sub ? old_al < 6 : old_al > 0xf9);
+            af = 1;
+        } else {
+            af = 0;
+        }
+        if (old_al > 0x99 || cf) {
+            al = (uint8_t)(sub ? al - 0x60 : al + 0x60);
+            new_cf = 1;
+        }
+        set_al(state, al);
+        set_flag(state, FLAG_CF, new_cf);
+        set_flag(state, FLAG_AF, af);
+        result_flags8(state, al);
+        return;
+    }
+    int sub = op == 0x3f;
+    if ((al & 0x0fu) > 9 || af) {
+        uint16_t ax = (uint16_t)state->saved_rax;
+        ax = (uint16_t)(sub ? ax - 6 : ax + 6);
+        uint8_t ah = (uint8_t)((ax >> 8) + (sub ? -1 : 1));
+        state->saved_rax = (state->saved_rax & ~UINT64_C(0xffff)) | ((uint64_t)ah << 8) | (ax & 0x0fu);
+        af = cf = 1;
+    } else {
+        set_al(state, al & 0x0fu);
+        af = cf = 0;
+    }
+    set_flag(state, FLAG_AF, af);
+    set_flag(state, FLAG_CF, cf);
+}
+
+static void push32(Insn *insn, uint32_t value) {
+    X86ThreadState *state = insn->state;
+    uint64_t rsp = stack_address(state, state->saved_rsp - 4);
+    if (access_guest(insn, rsp, &value, 4, 1)) return;
+    state->saved_rsp = rsp;
+    state->saved_rip = insn->next;
+}
+
+static void compat_instruction(Insn *insn) {
+    X86ThreadState *state = insn->state;
+    const X86Decoded *d = &insn->d;
+    if (!in_compat(state)) {
+        invalid_opcode(insn);
+        return;
+    }
+    uint8_t op = d->opcode;
+    if (d->map == 1) {
+        if (op == 0xa0 || op == 0xa8) { // PUSH FS, PUSH GS
+            push32(insn, state->segment_selectors[op == 0xa0 ? 4 : 5]);
+            return;
+        }
+        if (op == 0xb2) { // LSS r32, m16:32
+            unsigned width = operand_width(d);
+            uint64_t address = x86_insn_operand_address(d, insn->raw, state, insn->next), offset, selector;
+            if (read_value(insn, address, width, &offset) || read_value(insn, address + width, 2, &selector) ||
+                load_segment(insn, selector, 2))
+                return;
+            uint64_t *reg = gpr(state, (d->modrm >> 3) & 7u);
+            *reg = width == 2 ? (*reg & ~UINT64_C(0xffff)) | offset : offset;
+            state->saved_rip = insn->next;
+            return;
+        }
+        invalid_opcode(insn);
+        return;
+    }
+    switch (op) {
+    case 0x06: case 0x0e: case 0x16: case 0x1e: // PUSH ES, CS, SS, DS
+        push32(insn, state->segment_selectors[op >> 3]);
+        return;
+    case 0x07: case 0x17: case 0x1f: { // POP ES, SS, DS
+        uint64_t selector;
+        if (read_value(insn, state->saved_rsp, 2, &selector) || load_segment(insn, selector, op >> 3)) return;
+        state->saved_rsp = stack_address(state, state->saved_rsp + 4);
+        state->saved_rip = insn->next;
+        return;
+    }
+    case 0x27: case 0x2f: case 0x37: case 0x3f:
+        decimal_adjust(state, op);
+        state->saved_rip = insn->next;
+        return;
+    case 0xd4: { // AAM imm8
+        uint8_t base = insn->raw[d->imm_pos], al = get_al(state);
+        if (!base) {
+            raise_at(insn, 8, 1, insn->rip, 0); // #DE: SIGFPE, FPE_INTDIV
+            return;
+        }
+        set_ah(state, al / base);
+        set_al(state, al % base);
+        result_flags8(state, get_al(state));
+        state->saved_rip = insn->next;
+        return;
+    }
+    case 0xd5: { // AAD imm8
+        uint8_t al = (uint8_t)(get_al(state) + get_ah(state) * insn->raw[d->imm_pos]);
+        state->saved_rax = (state->saved_rax & ~UINT64_C(0xffff)) | al;
+        result_flags8(state, al);
+        state->saved_rip = insn->next;
+        return;
+    }
+    case 0xd6: // SALC
+        set_al(state, state->saved_rflags & FLAG_CF ? 0xff : 0);
+        state->saved_rip = insn->next;
+        return;
+    case 0xce: // INTO: #OF, which Linux reports as INT 4 does
+        if (state->saved_rflags & FLAG_OF) raise_at(insn, LINUX_SIGSEGV, LINUX_SI_KERNEL, 0, 1);
+        else state->saved_rip = insn->next;
+        return;
+    case 0x62: { // BOUND r32, m32&32: #BR, SIGSEGV as Linux sends it, at the instruction
+        uint64_t address = x86_insn_operand_address(d, insn->raw, state, insn->next), low, high;
+        unsigned width = operand_width(d);
+        if (read_value(insn, address, width, &low) || read_value(insn, address + width, width, &high)) return;
+        uint64_t value = *gpr(state, (d->modrm >> 3) & 7u);
+        int64_t v = width == 2 ? (int16_t)value : (int32_t)value;
+        int64_t lo = width == 2 ? (int16_t)low : (int32_t)low, hi = width == 2 ? (int16_t)high : (int32_t)high;
+        if (v < lo || v > hi) raise_at(insn, LINUX_SIGSEGV, LINUX_SI_KERNEL, 0, 0);
+        else state->saved_rip = insn->next;
+        return;
+    }
+    case 0x63: { // ARPL r/m16, r16
+        uint16_t src = (uint16_t)*gpr(state, (d->modrm >> 3) & 7u), dst;
+        int direct = d->modrm >> 6 == 3;
+        uint64_t address = direct ? 0 : x86_insn_operand_address(d, insn->raw, state, insn->next), value = 0;
+        if (direct) dst = (uint16_t)*gpr(state, d->modrm & 7u);
+        else if (read_value(insn, address, 2, &value)) return;
+        else dst = (uint16_t)value;
+        int adjust = (dst & 3u) < (src & 3u);
+        if (adjust) {
+            dst = (uint16_t)((dst & ~3u) | (src & 3u));
+            if (direct) {
+                uint64_t *r = gpr(state, d->modrm & 7u);
+                *r = (*r & ~UINT64_C(0xffff)) | dst;
+            } else if (access_guest(insn, address, &dst, 2, 1)) {
+                return;
+            }
+        }
+        set_flag(state, FLAG_ZF, adjust);
+        state->saved_rip = insn->next;
+        return;
+    }
+    case 0xc4: case 0xc5: { // LES, LDS r32, m16:32
+        unsigned width = operand_width(d);
+        uint64_t address = x86_insn_operand_address(d, insn->raw, state, insn->next), offset, selector;
+        if (read_value(insn, address, width, &offset) || read_value(insn, address + width, 2, &selector) ||
+            load_segment(insn, selector, op == 0xc4 ? 0 : 3))
+            return;
+        uint64_t *reg = gpr(state, (d->modrm >> 3) & 7u);
+        *reg = width == 2 ? (*reg & ~UINT64_C(0xffff)) | offset : offset;
+        state->saved_rip = insn->next;
+        return;
+    }
+    case 0xc8: { // ENTER imm16, imm8 with a nesting level above 1 (the translation does 0 and 1)
+        uint16_t size;
+        memcpy(&size, insn->raw + d->imm_pos, 2);
+        unsigned level = insn->raw[d->imm_pos + 2] & 31u;
+        uint32_t ebp = (uint32_t)state->saved_rbp, esp = (uint32_t)state->saved_rsp;
+        uint32_t frame[34];
+        unsigned n = 0;
+        frame[n++] = ebp;
+        uint32_t frame_ptr = esp - 4;
+        for (unsigned i = 1; i < level; ++i) {
+            uint32_t value;
+            if (read_guest(insn, (uint32_t)(ebp - 4 * i), &value, 4)) return;
+            frame[n++] = value;
+        }
+        if (level) frame[n++] = frame_ptr;
+        for (unsigned i = 0; i < n; ++i)
+            if (access_guest(insn, (uint32_t)(esp - 4 * (i + 1)), &frame[i], 4, 1)) return;
+        state->saved_rbp = frame_ptr;
+        state->saved_rsp = (uint32_t)(esp - 4 * n - size);
+        state->saved_rip = insn->next;
+        return;
+    }
+    default:
+        invalid_opcode(insn);
+        return;
+    }
+}
+
 void x86_shadow_system(X86ThreadState *state, uint64_t guest_rip, uint64_t info) {
     Insn insn = {.state = state};
     X86SystemOp op = (X86SystemOp)x86_trap_op(info);
@@ -524,6 +778,9 @@ void x86_shadow_system(X86ThreadState *state, uint64_t guest_rip, uint64_t info)
     case X86_SYSTEM_SYSENTER: general_protection(&insn); return;
     case X86_SYSTEM_FAR_CALL: far_call_or_jump(&insn, 1); return;
     case X86_SYSTEM_FAR_JMP: far_call_or_jump(&insn, 0); return;
+    case X86_SYSTEM_FAR_CALL_PTR: far_pointer(&insn, 1); return;
+    case X86_SYSTEM_FAR_JMP_PTR: far_pointer(&insn, 0); return;
+    case X86_SYSTEM_COMPAT: compat_instruction(&insn); return;
     case X86_SYSTEM_RETF: far_return(&insn); return;
     case X86_SYSTEM_IRET: interrupt_return(&insn); return;
     case X86_SYSTEM_SEGMENT_BRANCH: segment_branch(&insn); return;

@@ -347,6 +347,80 @@ static uint64_t lead_of(unsigned permissions, uint64_t offset) {
     return permissions & GUEST_SHARED ? offset & (MM_GRANULE - 1) : 0;
 }
 
+// ---- The part of the window the host shares (MmSpace.shared_low) ----------------------------------
+
+// Whether [start, start + size) reaches into the part of the window where the host has memory too.
+static int reaches_shared(const MmSpace *space, uint64_t start, uint64_t size) {
+    return space->shared_low && start + size > space->shared_low;
+}
+
+// Calls `each` on every piece of [start, start + size) above shared_low that is (`owned`) or is not
+// the guest's, in address order, until it returns nonzero, which it returns. The main thread's
+// stack counts as the guest's.
+typedef int (*MmPiece)(const MmSpace *space, uint64_t start, uint64_t size, void *context);
+static int each_shared_piece(const MmSpace *space, uint64_t start, uint64_t size, int owned, MmPiece each,
+                             void *context) {
+    const GuestMemory *memory = space->memory;
+    uint64_t end = start + size, at = start > space->shared_low ? start : space->shared_low;
+    while (at < end) {
+        // The guest's mapping that ends past `at` and starts first: a region, or the stack.
+        uint64_t next = end, next_end = end;
+        for (size_t i = 0; i < memory->region_count; ++i) {
+            uint64_t from = memory->regions[i].start.value, to = from + memory->regions[i].size;
+            if (to > at && from < next) next = from, next_end = to;
+        }
+        uint64_t stack = memory->stack.start.value, stack_end = stack + memory->stack.size;
+        if (memory->stack.size && stack_end > at && stack < next) next = stack, next_end = stack_end;
+        if (next < at) next = at;
+        if (next_end > end) next_end = end;
+        int error = 0;
+        if (!owned && next > at) error = each(space, at, next - at, context);
+        else if (owned && next < end && next_end > next) error = each(space, next, next_end - next, context);
+        if (error) return error;
+        at = next < end ? next_end : end;
+    }
+    return 0;
+}
+
+static int host_unmap_piece(const MmSpace *space, uint64_t start, uint64_t size, void *context) {
+    const uint64_t *before = context; // NULL: every piece
+    if (before && start >= *before) return 1;
+    return space->host->unmap(space, start, size);
+}
+
+// A placeholder where the guest has nothing: the host's map without replacing, inaccessible, so
+// that what follows replaces it. Where the host has memory of its own, -LINUX_ENOMEM, with where
+// that piece starts in *context.
+static int claim_piece(const MmSpace *space, uint64_t start, uint64_t size, void *context) {
+    int error = space->host->map(space, start, size, 0, 0, NULL, 0);
+    if (error) *(uint64_t *)context = start;
+    return error == -LINUX_EEXIST ? -LINUX_ENOMEM : error;
+}
+
+// Unmaps on the host what of [start, start + size) is the guest's: all of it below shared_low, and
+// above it the guest's own mappings only, never the host's memory between them.
+static int host_unmap_guest(const MmSpace *space, uint64_t start, uint64_t size) {
+    if (!reaches_shared(space, start, size)) return space->host->unmap(space, start, size);
+    int error = start < space->shared_low ? space->host->unmap(space, start, space->shared_low - start) : 0;
+    return error ? error : each_shared_piece(space, start, size, 1, host_unmap_piece, NULL);
+}
+
+// Before a mapping that replaces whatever is in [start, start + size) (MAP_FIXED, MREMAP_FIXED):
+// above shared_low, claims each piece the guest has nothing in, so the host's own memory is never
+// replaced. 0, or the error with the pieces claimed before the one that failed given back.
+static int claim_unowned(const MmSpace *space, uint64_t start, uint64_t size) {
+    if (!reaches_shared(space, start, size)) return 0;
+    uint64_t failed = 0;
+    int error = each_shared_piece(space, start, size, 0, claim_piece, &failed);
+    if (error) each_shared_piece(space, start, size, 0, host_unmap_piece, &failed);
+    return error;
+}
+
+// After the mapping claim_unowned prepared failed: gives back the placeholders, all of them.
+static void release_unowned(const MmSpace *space, uint64_t start, uint64_t size) {
+    if (reaches_shared(space, start, size)) each_shared_piece(space, start, size, 0, host_unmap_piece, NULL);
+}
+
 // Maps without replacing anything, at `hint` when that range is free and inside [low, high), else
 // as high as possible there, `lead` bytes past a multiple of `alignment`; a range the host reports
 // taken is skipped. Records nothing. Returns the address or a negative Linux errno.
@@ -354,6 +428,16 @@ static int64_t place(const MmSpace *space, uint64_t hint, uint64_t low, uint64_t
                      uint64_t alignment, uint64_t lead, unsigned access, unsigned flags, const MmSource *source,
                      uint64_t offset) {
     NewMapping mapping = {space, access, flags, source, offset};
+    // A hint in the part of the window above the arena that the host shares (MmSpace.shared_low)
+    // is taken where it is free, as Linux takes any hint in the address space; where the host has
+    // memory of its own, the mapping goes where the layout puts it. Below the arena a hint is not
+    // taken: Windows has no room there, and the layout is the same on every host (mm.h).
+    uint64_t span = size > UINT64_MAX - lead ? 0 : span_of(size + lead, alignment), at = hint & ~(alignment - 1);
+    if (hint && span && space->shared_low && at >= space->shared_low && at >= high && at <= space->high &&
+        span <= space->high - at && find_free(space->memory, at, at + span, span, alignment) == at) {
+        int error = take_new(&mapping, at + lead, size);
+        if (error != -LINUX_EEXIST) return error ? error : (int64_t)(at + lead);
+    }
     return seek(space->memory, hint, low, high, size, alignment, lead, take_new, &mapping);
 }
 
@@ -394,11 +478,15 @@ static int64_t map_new(const MmSpace *space, uint64_t start, uint64_t size, uint
     unsigned host_flags = permissions & GUEST_SHARED ? MM_SHARED : 0;
     if (flags & (MAP_FIXED | LINUX_MAP_FIXED_NOREPLACE)) {
         // MAP_FIXED_NOREPLACE wins over MAP_FIXED, as on Linux.
-        if (!(flags & LINUX_MAP_FIXED_NOREPLACE)) {
+        int replace = !(flags & LINUX_MAP_FIXED_NOREPLACE);
+        if (replace) {
+            int claimed = claim_unowned(space, start, size);
+            if (claimed) return claimed;
             host_flags |= MM_REPLACE;
             exec_invalidate(start, (size_t)size);
         }
         int error = space->host->map(space, start, size, access, host_flags, source, offset);
+        if (error && replace) release_unowned(space, start, size);
         return error ? error : record_object(space, start, size, permissions, object, offset);
     }
     uint64_t low, high;
@@ -477,7 +565,7 @@ int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *sou
 static int unmap_range(const MmSpace *space, uint64_t start, uint64_t size) {
     int stack = stack_overlap(space->memory, start, size);
     exec_invalidate(start, (size_t)size);
-    int error = space->host->unmap(space, start, size);
+    int error = host_unmap_guest(space, start, size);
     if (error) return error;
     if (stack) space->memory->stack.size = 0;
     return mm_record_unmap(space->memory, start, size);
@@ -527,7 +615,12 @@ static int64_t relocate(const MmSpace *space, uint64_t old, uint64_t old_size, u
     uint64_t destination = target, low, high, alignment = alignment_of(space, permissions);
     arena_of(space, &low, &high);
     int error;
-    if (fixed) exec_invalidate(target, (size_t)new_size);
+    if (fixed) {
+        // The old range is the guest's, and the target may overlap it.
+        error = claim_unowned(space, target, new_size);
+        if (error) return error;
+        exec_invalidate(target, (size_t)new_size);
+    }
     if (host->move) {
         // A shared mapping keeps its place in its granule, as one of a file starts in mm_map.
         uint64_t lead = lead_of(permissions, old);
@@ -554,6 +647,7 @@ static int64_t relocate(const MmSpace *space, uint64_t old, uint64_t old_size, u
         }
         if (error && fixed) mm_record_unmap(memory, destination, new_size);
     }
+    if (error && fixed) release_unowned(space, target, new_size);
     if (error) return error;
     // The destination is recorded before the old range goes, so that the host sees it in use.
     int64_t result = record_object(space, destination, new_size, permissions, object, offset);

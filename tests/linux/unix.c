@@ -400,7 +400,9 @@ static int receive_fds(int socket, int *fds, int room, int receive_flags, int *f
     return count;
 }
 
-// A host file, a socket and a pipe go to another process, whose sender ends before it receives.
+// A host file, a socket, a pipe and a directory go to another process, whose sender ends before
+// it receives. The directory is the same directory there: fchdir enters it, and names resolve in it
+// (Wine's server hands its clients directory descriptors so).
 static void check_rights(void) {
     int before = failures;
     int channel[2];
@@ -416,16 +418,17 @@ static void check_rights(void) {
         int pair[2], pipe_ends[2];
         ok = ok && socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0 && pipe(pipe_ends) == 0;
         ok = ok && write(pair[1], "via socket", 10) == 10 && write(pipe_ends[1], "via pipe", 8) == 8;
-        int fds[3] = {file, pair[0], pipe_ends[0]};
-        ok = ok && send_fds(channel[0], fds, 3, "R") == 1;
+        int folder = open(directory, O_RDONLY | O_DIRECTORY);
+        int fds[4] = {file, pair[0], pipe_ends[0], folder};
+        ok = ok && folder >= 0 && send_fds(channel[0], fds, 4, "R") == 1;
         _exit(ok ? 0 : 1); // closes every descriptor: the ones in flight stay open
     }
     close(channel[0]);
     wait_child(child, 0);
-    int fds[8] = {-1, -1, -1};
+    int fds[8] = {-1, -1, -1, -1};
     char data[16];
     int flags = 0;
-    CHECK(receive_fds(channel[1], fds, 3, MSG_CMSG_CLOEXEC, &flags, data, sizeof(data)) == 3);
+    CHECK(receive_fds(channel[1], fds, 4, MSG_CMSG_CLOEXEC, &flags, data, sizeof(data)) == 4);
     CHECK(!(flags & MSG_CTRUNC));
     CHECK(fds[0] >= 0 && (fcntl(fds[0], F_GETFD) & FD_CLOEXEC));
     char buffer[32] = {0};
@@ -435,7 +438,15 @@ static void check_rights(void) {
     CHECK(read(fds[2], buffer, sizeof(buffer)) == 8 && !memcmp(buffer, "via pipe", 8));
     // The socket's other end went with the sender: the end of its stream.
     CHECK(read(fds[1], buffer, sizeof(buffer)) == 0);
-    for (int index = 0; index < 3; ++index) close(fds[index]);
+    // The directory: a name in it, then the working directory, as its path.
+    char cwd[512], here[512], real[512];
+    int named = openat(fds[3], "sent-file", O_RDONLY);
+    CHECK(named >= 0 && read(named, buffer, 4) == 4 && !memcmp(buffer, "file", 4));
+    if (named >= 0) close(named);
+    CHECK(getcwd(here, sizeof(here)) != NULL);
+    CHECK(fchdir(fds[3]) == 0 && getcwd(cwd, sizeof(cwd)) && realpath(directory, real) && !strcmp(cwd, real));
+    CHECK(chdir(here) == 0);
+    for (int index = 0; index < 4; ++index) close(fds[index]);
     unlink(path);
 
     // Room for one of three: MSG_CTRUNC, and the rest are closed. MSG_PEEK installs copies and

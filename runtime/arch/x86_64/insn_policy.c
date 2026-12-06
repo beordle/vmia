@@ -120,6 +120,8 @@ X86SystemOp x86_insn_system(const X86Decoded *d) {
     int memory = d->has_modrm && d->modrm >> 6 != 3;
     if (d->map == 0) {
         switch (d->opcode) {
+        case 0x9a: return d->compat ? X86_SYSTEM_FAR_CALL_PTR : X86_SYSTEM_NONE;
+        case 0xea: return d->compat ? X86_SYSTEM_FAR_JMP_PTR : X86_SYSTEM_NONE;
         case 0xcd: return X86_SYSTEM_INT;
         case 0xf1: return X86_SYSTEM_INT1;
         case 0xca: case 0xcb: return X86_SYSTEM_RETF;
@@ -172,13 +174,15 @@ uint64_t x86_insn_operand_address(const X86Decoded *d, const unsigned char *raw,
             unsigned index = ((d->sib >> 3) & 7u) | ((d->ext & 2u) << 2);
             if (!(mod == 0 && (base & 7u) == 5)) address += regs[base];
             if (index != 4) address += regs[index] << (d->sib >> 6);
-        } else {
+        } else if (!(mod == 0 && (d->modrm & 7u) == 5)) { // 32-bit code's [disp32] has no base
             address += regs[(d->modrm & 7u) | ((d->ext & 1u) << 3)];
         }
     }
     if (d->has_67) address = (uint32_t)address;
     if (d->has_fs) address += state->fs_base;
     if (d->has_gs) address += state->gs_base;
+    // 32-bit code's addresses, the segment's base included, wrap at 4 GiB.
+    if (d->compat) address = (uint32_t)address;
     return address;
 }
 

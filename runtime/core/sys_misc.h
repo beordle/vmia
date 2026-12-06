@@ -9,7 +9,7 @@
 
 int64_t uname_guest(const GuestMemory *memory, GuestAddress address, const char *machine);
 int64_t sysinfo_guest(const GuestMemory *memory, uint64_t address);
-int64_t prctl_guest(const GuestMemory *memory, const uint64_t args[6]);
+int64_t prctl_guest(const uint64_t args[6]);
 int64_t prctl_task(KernelTask *task, const uint64_t args[6]);
 int64_t sched_getaffinity_guest(const GuestMemory *memory, const uint64_t args[6]);
 int64_t sched_getparam_guest(const GuestMemory *memory, uint64_t address);

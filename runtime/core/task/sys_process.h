@@ -50,6 +50,11 @@ int64_t kernel_clone_task(KernelTask *task, const KernelCloneArgs *request, int 
 // it.
 int kernel_exec_end_threads(KernelTask *task);
 
+// Names `task` after the program it starts, as Linux's execve does: the last component of the path
+// it was given (kernel_task_set_comm). kernel_process_start and kernel_process_exec do it; a host
+// that shows a process's first program by itself (kernel_process_show) calls it.
+void kernel_task_name_after(KernelTask *task, const KernelExec *program);
+
 // execve went past the point of no return in `task`: the process runs `program` now
 // (kernel_process_show), and the thread is its first one, whose tid is the pid.
 void kernel_process_exec(KernelTask *task, const KernelExec *program);
