@@ -9,6 +9,9 @@ struct DarwinSemaphoreWait;
 struct DarwinWorkqueueWait;
 struct DarwinMachPacket;
 struct DarwinMachWait;
+struct DarwinMutexWait;
+struct KernelThreadBlocker;
+enum { DARWIN_PORT_WORDS = 4, DARWIN_PORTS = 64 * DARWIN_PORT_WORDS };
 enum {
     DARWIN_PORT_RECEIVE, DARWIN_PORT_SEMAPHORE, DARWIN_PORT_VOUCHER, DARWIN_PORT_SERVICE,
     DARWIN_PORT_THREAD, DARWIN_PORT_SET,
@@ -22,12 +25,15 @@ typedef struct {
     uint64_t stack_bottom, pthread;
     uint64_t workloop;
     uint32_t self_port, special_reply_port, priority, voucher;
+    unsigned restart_pending;
 } DarwinAbiThread;
 
 typedef struct {
     DarwinKevent event;
     uint64_t workloop;
     unsigned enabled, pending, subscribed_notes;
+    uint32_t owner;
+    struct KernelThreadBlocker *sync_waiter;
 } DarwinWorkqueueEvent;
 
 typedef struct {
@@ -49,6 +55,7 @@ typedef struct {
     uint64_t (*absolute_ticks)(void); // Same clock and units as the guest's mach_absolute_time.
     void (*entropy)(void *data, size_t size);
     int (*register_signature)(const GuestMemory *memory, int fd, uint64_t address);
+    int (*validate_library)(const GuestMemory *memory, int fd, uint64_t address);
     int (*root_device_status)(uint64_t *status);
     int (*map_shared_cache)(GuestMemory *memory, const uint64_t args[6], uint64_t *base);
     void (*unlock_before_wait)(void);
@@ -63,9 +70,13 @@ typedef struct {
     void (*display_receiver_close)(uintptr_t receiver);
     int (*map_memory_entry)(uint32_t endpoint, uint64_t address, uint64_t size, uint64_t offset,
                               uint32_t protection, uint32_t maximum);
+    int (*remap_private)(const GuestMemory *memory, uint64_t target, uint64_t source, uint64_t size);
     void (*service_release)(uint32_t endpoint);
     int (*thread_start)(struct KernelTask *parent, const DarwinThreadStart *start,
                         const DarwinAbiThread *thread);
+    int (*thread_rendezvous)(struct KernelTask *caller);
+    int (*futex_wait_until)(const GuestMemory *memory, uint64_t address, uint32_t expected,
+                            const KernelTimespec *deadline, uint32_t tid);
     int (*memory_pressure_subscribe)(void);
 } DarwinHost;
 
@@ -75,7 +86,7 @@ typedef struct {
     uint32_t name, options, queue_limit, send_refs, send_once_refs;
     uint32_t kind;
     uint32_t endpoint, sequence;
-    uint64_t members; // Port sets hold one bit per slot in DarwinAbiState.ports.
+    uint64_t members[DARWIN_PORT_WORDS]; // One bit per slot in DarwinAbiState.ports.
     uint32_t sets;    // Receive rights count the sets that contain them.
     uint32_t timer;
     uint64_t timer_expiration;
@@ -90,14 +101,22 @@ typedef struct {
 } DarwinPort;
 
 typedef struct {
+    uint64_t address;
+    struct DarwinMutexWait *waiters;
+    uint32_t grant, grants;
+} DarwinMutexQueue;
+
+typedef struct {
     uint64_t shared_cache_base;
     uint32_t next_port, host_refs, bootstrap_refs;
     uint32_t clock_refs[2];
-    uint32_t restartable_count;
+    uint32_t restartable_count, restartable_sync;
+    uint32_t audit_graphics;
     uint32_t last_activity_id;
     uint8_t executable_uuid[16];
     DarwinRestartableRange restartable[64];
-    DarwinPort ports[64];
+    DarwinMutexQueue mutexes[64];
+    DarwinPort ports[DARWIN_PORTS];
     DarwinWorkqueue workqueue;
 } DarwinAbiState;
 
@@ -106,6 +125,7 @@ GuestSyscallResult kernel_darwin_syscall(struct KernelTask *task, const GuestHos
                                         int64_t number, const uint64_t args[8], uint64_t *tls,
                                         DarwinThreadStart *continuation);
 int darwin_abi_errno(int error);
+uint64_t kernel_darwin_recover_pc(struct KernelTask *task, uint64_t pc);
 void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin);
 uint32_t kernel_darwin_thread_port(DarwinAbiState *state);
 void kernel_darwin_discard_thread_port(DarwinAbiState *state, uint32_t name);

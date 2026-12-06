@@ -635,6 +635,16 @@ static int wait_key(KernelFutexTable *table, KernelFutexKey key, const uint32_t 
     return private_wait(table, word, key.offset, expected, mask, tid, deadline, realtime, hooks, interruptible);
 }
 
+int kernel_futex_wait_private(KernelFutexTable *table, const GuestMemory *memory, uint64_t address,
+                              uint32_t expected, const KernelTimespec *deadline,
+                              const KernelFutexHooks *hooks, uint32_t tid) {
+    if (address & 3) return -LINUX_EINVAL;
+    if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(expected), GUEST_READ) != sizeof(expected))
+        return -LINUX_EFAULT;
+    return wait_key(table, key_of(table, memory, address, 1), (const uint32_t *)guest_memory_data(memory, address),
+                    expected, UINT32_MAX, tid, deadline, 0, hooks, 1);
+}
+
 int kernel_futex_wake_word(KernelFutexTable *table, const GuestMemory *memory, uint64_t address, int count) {
     if (!table->initialized || count <= 0) return 0;
     return wake_key(table, key_of(table, memory, address, 0), count, UINT32_MAX, NULL, 0);

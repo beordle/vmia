@@ -2,7 +2,14 @@
 #include <bsm/audit.h>
 #include <errno.h>
 #include <mach/mach.h>
+#include <pthread.h>
 #include <unistd.h>
+
+static void *check_thread_session(void *argument) {
+    const SecuritySessionId expected = *(const SecuritySessionId *)argument;
+    SecuritySessionId session = 0;
+    return !SessionGetInfo(callerSecuritySession, &session, NULL) && session == expected ? argument : NULL;
+}
 
 int main(void) {
     SecuritySessionId session = 0;
@@ -24,6 +31,10 @@ int main(void) {
     if (task_info(mach_task_self(), TASK_AUDIT_TOKEN, (task_info_t)&token, &count) != KERN_SUCCESS ||
         token.val[0] != info.ai_auid || token.val[5] != (uint32_t)getpid() || token.val[6] != session)
         return 5;
+    pthread_t thread;
+    void *joined = NULL;
+    if (pthread_create(&thread, NULL, check_thread_session, &session) || pthread_join(thread, &joined) || joined != &session)
+        return 6;
 
     static const char message[] = "Darwin child wrote this\n";
     return write(9, message, sizeof(message) - 1) != sizeof(message) - 1;

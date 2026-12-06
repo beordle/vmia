@@ -813,7 +813,16 @@ static int translate_unit_locked(AArch64ThreadState *state, uint64_t unit, size_
     return 0;
 }
 
+static uint64_t recover_pc(AArch64ThreadState *state, uint64_t pc) {
+    if (!state || !engine.host->recover_pc) return pc;
+    uint64_t recovered = engine.host->recover_pc(state, pc);
+    if (recovered != pc) aarch64_return_stack_clear(state);
+    return recovered;
+}
+
 uintptr_t aarch64_shadow_enter_locked(AArch64ThreadState *state, uint64_t guest_pc) {
+retry:
+    guest_pc = recover_pc(state, guest_pc);
     // A direct resolver can still be using its old patch site. Collect before moving its
     // pin, and before looking up the next entry, which might be in a sparse bank.
     collect_banks();
@@ -834,6 +843,11 @@ uintptr_t aarch64_shadow_enter_locked(AArch64ThreadState *state, uint64_t guest_
     return 0;
 found:
     if (state) {
+        uint64_t recovered = recover_pc(state, guest_pc);
+        if (recovered != guest_pc) {
+            guest_pc = recovered;
+            goto retry;
+        }
         pin_entry(state);
         state->seen_gen = atomic_load_explicit(&engine.next_gen, memory_order_acquire);
     }
@@ -1007,6 +1021,7 @@ uintptr_t aarch64_shadow_resolve_learn(AArch64ThreadState *state, uintptr_t site
 uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t guest_pc) {
     lock_engine(NULL);
     aarch64_shadow_leave_locked(state);
+    guest_pc = recover_pc(state, guest_pc);
     guest_pc = aarch64_shadow_safe_point(engine.host->task(state), state, guest_pc);
     uintptr_t shadow = aarch64_shadow_enter_locked(state, guest_pc);
     engine.host->unlock();

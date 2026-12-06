@@ -60,3 +60,10 @@ int64_t darwin_futex_tid(const GuestMemory *memory, pthread_mutex_t *lock, const
     };
     return kernel_futex_op_tid(&darwin_futex_table, memory, args, &hooks, tid);
 }
+
+int darwin_futex_wait_until(const GuestMemory *memory, pthread_mutex_t *lock, uint64_t address, uint32_t expected,
+                            const KernelTimespec *deadline, uint32_t tid) {
+    ensure_initialized();
+    const KernelFutexHooks hooks = {unlock_process_lock, lock_process_lock, lock};
+    return kernel_futex_wait_private(&darwin_futex_table, memory, address, expected, deadline, &hooks, tid);
+}

@@ -33,6 +33,30 @@ static int host_register_signature(const GuestMemory *memory, int guest_fd, uint
     return guest_copy_out(memory, address, &signature, sizeof(signature));
 }
 
+static int host_validate_library(const GuestMemory *memory, int guest_fd, uint64_t address) {
+    int fd = darwin_guest_file(guest_fd);
+    fchecklv_t check;
+    if (fd < 0) return -LINUX_EBADF;
+    if (guest_copy_in(memory, address, &check, sizeof(check))) return -LINUX_EFAULT;
+    char message[4096] = {0};
+    uint64_t guest_message = (uintptr_t)check.lv_error_message;
+    if (check.lv_error_message_size > sizeof(message)) check.lv_error_message_size = sizeof(message);
+    check.lv_error_message = check.lv_error_message_size ? message : NULL;
+    if (fcntl(fd, F_CHECK_LV, &check) >= 0) return 0;
+    int error = -darwin_linux_errno(errno);
+    if (check.lv_error_message_size && guest_copy_out(memory, guest_message, message, check.lv_error_message_size))
+        return -LINUX_EFAULT;
+    return error;
+}
+
+static int host_remap_private(const GuestMemory *memory, uint64_t target, uint64_t source, uint64_t size) {
+    mach_vm_address_t destination = (uintptr_t)guest_memory_data(memory, target);
+    mach_vm_address_t origin = (uintptr_t)guest_memory_data(memory, source);
+    vm_prot_t current, maximum;
+    return mach_vm_remap(mach_task_self(), &destination, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                         mach_task_self(), origin, TRUE, &current, &maximum, VM_INHERIT_SHARE);
+}
+
 static int host_priorities(int32_t values[8]) {
     host_priority_info_data_t priorities;
     mach_msg_type_number_t count = HOST_PRIORITY_INFO_COUNT;
@@ -207,6 +231,7 @@ const DarwinHost darwin_guest_primitives = {
     .absolute_ticks = mach_absolute_time,
     .entropy = arc4random_buf,
     .register_signature = host_register_signature,
+    .validate_library = host_validate_library,
     .root_device_status = darwin_guest_root_device_status,
     .map_shared_cache = darwin_shared_cache_map,
     .unlock_before_wait = darwin_guest_unlock_for_wait,
@@ -219,7 +244,10 @@ const DarwinHost darwin_guest_primitives = {
     .display_receiver_adopt = host_display_receiver_adopt,
     .display_receiver_close = host_display_receiver_close,
     .map_memory_entry = host_map_memory_entry,
+    .remap_private = host_remap_private,
     .service_release = host_service_release,
     .thread_start = fixed_native_start_darwin_thread,
+    .thread_rendezvous = fixed_native_darwin_rendezvous,
+    .futex_wait_until = fixed_native_darwin_futex_wait_until,
     .memory_pressure_subscribe = fixed_native_subscribe_memory_pressure,
 };
