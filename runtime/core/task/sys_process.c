@@ -153,11 +153,14 @@ void kernel_task_sleeping(KernelTask *task, int sleeping) {
 }
 
 void kernel_process_sigchld_changed(KernelProcess *process) {
-    KernelProcessTable *table = kernel_process_table(process);
+    KernelProcessTable *table = kernel_cred_table(process);
     if (!table) return;
     const LinuxSigAction *action = kernel_signal_action(process, LINUX_SIGCHLD);
-    kernel_ptable_flag(table, process->pid, KERNEL_PID_NOCLDWAIT,
-                       action->handler == KERNEL_SIG_IGN || (action->flags & LINUX_SA_NOCLDWAIT));
+    unsigned policy = 0;
+    if (action->handler == KERNEL_SIG_IGN) policy |= KERNEL_SIGCHLD_IGNORE;
+    if (action->flags & LINUX_SA_NOCLDWAIT) policy |= KERNEL_SIGCHLD_AUTOREAP;
+    if (action->flags & LINUX_SA_NOCLDSTOP) policy |= KERNEL_SIGCHLD_NOSTOP;
+    kernel_ptable_sigchld(table, process->pid, policy);
 }
 
 // ---- Identity -----------------------------------------------------------------------------------
@@ -211,12 +214,60 @@ int32_t kernel_current_pid(void) { return kernel_current ? kernel_current->proce
 // ---- wait4 and waitid ---------------------------------------------------------------------------
 
 // struct rusage: the CPU times as two timevals, and fourteen counters this kernel leaves at 0.
+static void usage_timevals(int64_t dest[4], uint64_t user_ns, uint64_t system_ns) {
+    dest[0] = (int64_t)(user_ns / 1000000000);
+    dest[1] = (int64_t)(user_ns % 1000000000 / 1000);
+    dest[2] = (int64_t)(system_ns / 1000000000);
+    dest[3] = (int64_t)(system_ns % 1000000000 / 1000);
+}
+
+void kernel_children_usage(KernelProcess *process, int64_t timevals[4]) {
+    uint64_t user = 0, system = 0;
+    KernelProcessTable *table = kernel_cred_table(process);
+    if (table) kernel_ptable_children_cpu(table, process->pid, &user, &system);
+    usage_timevals(timevals, user, system);
+}
+
 static int put_usage(const GuestMemory *memory, uint64_t address, const KernelWaitResult *got) {
-    int64_t usage[RUSAGE_WORDS] = {
-        (int64_t)(got->user_ns / 1000000000), (int64_t)(got->user_ns % 1000000000 / 1000),
-        (int64_t)(got->system_ns / 1000000000), (int64_t)(got->system_ns % 1000000000 / 1000),
-    };
+    int64_t usage[RUSAGE_WORDS] = {0};
+    usage_timevals(usage, got->user_ns, got->system_ns);
     return guest_copy_out(memory, address, usage, sizeof(usage)) ? -LINUX_EFAULT : 0;
+}
+
+int64_t kernel_wait4_output(const GuestMemory *memory, uint64_t status, uint64_t usage, const KernelWaitResult *got) {
+    if (status && guest_copy_out(memory, status, &got->status, sizeof(got->status))) return -LINUX_EFAULT;
+    if (usage && put_usage(memory, usage, got)) return -LINUX_EFAULT;
+    return got->pid;
+}
+
+int64_t kernel_waitid_output(const GuestMemory *memory, uint64_t address, uint64_t usage, const KernelWaitResult *got) {
+    if (got && usage && put_usage(memory, usage, got)) return -LINUX_EFAULT;
+    if (address) {
+        LinuxSignalfdSiginfo info = {0};
+        if (got)
+            info = (LinuxSignalfdSiginfo){.ssi_signo = LINUX_SIGCHLD, .ssi_code = got->code, .ssi_pid = (uint32_t)got->pid,
+                                          .ssi_uid = (uint32_t)got->uid, .ssi_status = got->value,
+                                          .ssi_utime = got->user_ns / 10000000, .ssi_stime = got->system_ns / 10000000};
+        LinuxSigInfo out;
+        kernel_siginfo_encode(&info, &out);
+        if (guest_copy_out(memory, address, &out, sizeof(out))) return -LINUX_EFAULT;
+    }
+    return 0;
+}
+
+int kernel_waitid_selector(uint64_t type, int32_t id, KernelWaitSelector *selector) {
+    switch (type) {
+    case LINUX_P_ALL: *selector = (KernelWaitSelector){KERNEL_WAIT_ANY, 0}; return 0;
+    case LINUX_P_PID:
+        if (id <= 0) return -LINUX_EINVAL;
+        *selector = (KernelWaitSelector){KERNEL_WAIT_PID, id};
+        return 0;
+    case LINUX_P_PGID:
+        if (id < 0) return -LINUX_EINVAL;
+        *selector = (KernelWaitSelector){KERNEL_WAIT_PGID, id};
+        return 0;
+    default: return -LINUX_EINVAL;
+    }
 }
 
 int64_t kernel_wait4(KernelTask *task, const uint64_t args[6]) {
@@ -229,12 +280,9 @@ int64_t kernel_wait4(KernelTask *task, const uint64_t args[6]) {
     if (pid == INT32_MIN) return -LINUX_ESRCH;
     KernelWaitResult got;
     int32_t caller = options & KERNEL_WNOTHREAD ? task->tid : process->pid;
-    int32_t found = kernel_ptable_wait(kernel_cred_table(process), task, caller, pid,
+    int32_t found = kernel_ptable_wait(kernel_cred_table(process), task, caller, kernel_wait4_selector(pid),
                                        options | KERNEL_WEXITED, &got);
-    if (found <= 0) return found;
-    if (args[1] && guest_copy_out(process->memory, args[1], &got.status, sizeof(got.status))) return -LINUX_EFAULT;
-    if (args[3] && put_usage(process->memory, args[3], &got)) return -LINUX_EFAULT;
-    return found;
+    return found <= 0 ? found : kernel_wait4_output(process->memory, args[1], args[3], &got);
 }
 
 int64_t kernel_waitid(KernelTask *task, const uint64_t args[6]) {
@@ -245,36 +293,13 @@ int64_t kernel_waitid(KernelTask *task, const uint64_t args[6]) {
                     KERNEL_WNOTHREAD | KERNEL_WCLONE | KERNEL_WALL))
         return -LINUX_EINVAL;
     if (!(options & (KERNEL_WEXITED | KERNEL_WUNTRACED | KERNEL_WCONTINUED))) return -LINUX_EINVAL;
-    int32_t pid;
-    switch (args[0]) {
-    case LINUX_P_ALL: pid = -1; break;
-    case LINUX_P_PID:
-        if (id <= 0) return -LINUX_EINVAL;
-        pid = id;
-        break;
-    case LINUX_P_PGID:
-        if (id < 0) return -LINUX_EINVAL;
-        pid = -id; // 0: the caller's group, as wait4's 0
-        break;
-    default: return -LINUX_EINVAL; // P_PIDFD: there are no pidfds
-    }
-    KernelWaitResult got = {0};
+    KernelWaitSelector selector;
+    int error = kernel_waitid_selector(args[0], id, &selector);
+    if (error) return error;
+    KernelWaitResult got;
     int32_t caller = options & KERNEL_WNOTHREAD ? task->tid : process->pid;
-    int32_t found = kernel_ptable_wait(kernel_cred_table(process), task, caller, pid, options, &got);
-    if (found < 0) return found;
-    if (args[2]) {
-        // Without a child ready (WNOHANG), si_signo and si_pid read 0.
-        LinuxSignalfdSiginfo info = {0};
-        if (found)
-            info = (LinuxSignalfdSiginfo){.ssi_signo = LINUX_SIGCHLD, .ssi_code = got.code, .ssi_pid = (uint32_t)got.pid,
-                                          .ssi_uid = (uint32_t)got.uid, .ssi_status = got.value,
-                                          .ssi_utime = got.user_ns / 10000000, .ssi_stime = got.system_ns / 10000000};
-        LinuxSigInfo out;
-        kernel_siginfo_encode(&info, &out);
-        if (guest_copy_out(process->memory, args[2], &out, sizeof(out))) return -LINUX_EFAULT;
-    }
-    if (args[4] && put_usage(process->memory, args[4], &got)) return -LINUX_EFAULT;
-    return 0;
+    int32_t found = kernel_ptable_wait(kernel_cred_table(process), task, caller, selector, options, &got);
+    return found < 0 ? found : kernel_waitid_output(process->memory, args[2], args[4], found ? &got : NULL);
 }
 
 // ---- Signals ------------------------------------------------------------------------------------

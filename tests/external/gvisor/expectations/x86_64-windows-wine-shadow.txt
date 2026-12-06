@@ -53,12 +53,10 @@ fail  fcntl_test:FcntlLockTest.SetLockSymlink  -- baseline 2026-12-04: Value of:
 fail  fcntl_test:FcntlTest.SetFlags  -- baseline 2026-12-04: Expected equality of these values: rflags Which is: N expected Which is: N
 fail  fifo_test:*  -- baseline 2026-12-04: Value of: mknod(fifo.c_str(), N | N | N, N) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=EPERM N)
 fail  fork_test:CloneTest.Clone3AsClone  -- baseline 2026-12-04: Value of: child_pid = clone3(&ca, sizeof(ca)) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N) fork.cc:N: Failure Value of: waitpid(child_pid, &status, N)
-fail  fork_test:CloneTest.Clone3Basic  -- baseline 2026-12-04: Value of: child_pid = clone3(&ca, sizeof(ca)) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N) fork.cc:N: Failure Expected equality of these values:
 fail  fork_test:CloneTest.Clone3ClearSighand  -- baseline 2026-12-04: Value of: child_pid = clone3(&ca, sizeof(ca)) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N) fork.cc:N: Failure Value of: waitpid(child_pid, &status, N)
 fail  fork_test:CloneTest.Clone3ClearSighandIncompatible  -- baseline 2026-12-04: Value of: clone3(&ca, sizeof(ca)) Expected: -N (failure), with errno PosixError(errno=EINVAL N) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
 fail  fork_test:CloneTest.Clone3NewNamespaceWithoutCapSysAdmin  -- baseline 2026-12-04: Expected equality of these values: err Which is: N N flag = N
 fail  fork_test:CloneTest.Clone3NewUserAndNewNamespaceWithoutCapSysAdmin  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=EINVAL N) clone(CLONE_NEWUSER)
-fail  fork_test:CloneTest.Clone3UnknownFlag  -- baseline 2026-12-04: Value of: clone3(&ca, sizeof(ca)) Expected: -N (failure), with errno PosixError(errno=EINVAL N) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
 fail  fork_test:CloneTest.CloneParent  -- baseline 2026-12-04: Expected equality of these values: (((status) & ADDR) >> N) Which is: N N fork.cc:N: Failure
 fail  fork_test:CloneTest.CloneParentInitProcessFails  -- baseline 2026-12-04: Value of: pid Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
 fail  fork_test:CloneTest.CloneParentOrThreadWithExitSignalFails  -- baseline 2026-12-04: Value of: clone3(&ca, sizeof(ca)) Expected: -N (failure), with errno PosixError(errno=EINVAL N) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N) fork.cc:N: Failure Value of: clone3(&ca, sizeof(ca))
@@ -2056,14 +2054,10 @@ fail  unlink_test:UnlinkTest.ChdirProcSelfFdParentDeleted  -- baseline 2026-12-0
 fail  unlink_test:UnlinkTest.ParentDegradedPermissions  -- baseline 2026-12-04: Value of: stat(file.path().c_str(), &st) Expected: -N (failure), with errno PosixError(errno=EACCES N) Actual: N (of type int)
 fail  unshare_test:*  -- baseline 2026-12-04: Value of: InForkedProcess([&] { do { do { if (!((syscall_ut()) == -N)) { ::test_logging_detail::CheckFailure("(syscall_ut()) == -N", sizeof("(syscall_ut()) == -N") - N, nullptr, N, (*__errno_location())); } } while (N); do { if (!((*__errno_location()) == (want_errno))) { ::test_logging_detail::Chec
 fail  vdso_test:VvarTest.WriteVvar  -- baseline 2026-12-04: it == maps.end()
-fail  wait_test:WaitTest.Wait4Rusage  -- baseline 2026-12-04: Expected: (RusageCpuTime(rusage)) >= (kSpin), actual: N vs 3s
-fail  wait_test:WaitTest.WaitidRusage  -- baseline 2026-12-04: Expected: (RusageCpuTime(rusage)) >= (kSpin), actual: N vs 3s
 fail  wait_test:Waiters/WaitAnyChildTest.CloneSIGCHLD/0  -- baseline 2026-12-04: Value of: child = CloneAndExit(N, stack, N) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=EINVAL N)
 fail  wait_test:Waiters/WaitAnyChildTest.CloneSIGCHLD/1  -- baseline 2026-12-04: Value of: child = CloneAndExit(N, stack, N) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=EINVAL N)
 fail  wait_test:Waiters/WaitAnyChildTest.ForkAndClone/0  -- baseline 2026-12-04: Value of: thread = CloneAndExit(N, stack, N) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=EINVAL N)
 fail  wait_test:Waiters/WaitAnyChildTest.ForkAndClone/1  -- baseline 2026-12-04: Value of: thread = CloneAndExit(N, stack, N) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=EINVAL N)
-fail  wait_test:Waiters/WaitAnyChildTest.WaitedChildRusage/0  -- baseline 2026-12-05: Expected: (RusageCpuTime(after) - RusageCpuTime(before)) >= (kSpin), actual: N vs 3s
-fail  wait_test:Waiters/WaitAnyChildTest.WaitedChildRusage/1  -- baseline 2026-12-05: Expected: (RusageCpuTime(after) - RusageCpuTime(before)) >= (kSpin), actual: N vs 3s
 fail  wait_test:Waiters/WaitSpecificChildTest.CloneAfterExit/0  -- baseline 2026-12-04: Value of: child = CloneAndExit(N, stack, N) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=EINVAL N)
 fail  wait_test:Waiters/WaitSpecificChildTest.CloneAfterExit/1  -- baseline 2026-12-04: Value of: child = CloneAndExit(N, stack, N) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=EINVAL N)
 fail  wait_test:Waiters/WaitSpecificChildTest.CloneNoSIGCHLD/0  -- baseline 2026-12-04: Value of: child = CloneAndExit(N, stack, N) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=EINVAL N)

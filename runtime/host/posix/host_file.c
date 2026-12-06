@@ -1173,8 +1173,8 @@ static int handoff_put(const KernelFiles *files, const GuestFdResource *resource
     if (resource->ops != &host_file_ops) return 0;
     const HostFile *file = resource->metadata;
     const char *mount = "";
-    for (unsigned index = 0; file->owner && !*mount && index < files->mount_count; ++index)
-        if (files->mounts[index].fs == file->owner) mount = files->mounts[index].prefix;
+    for (unsigned index = 0; file->owner && !*mount && index < files->fs->mount_count; ++index)
+        if (files->fs->mounts[index].fs == file->owner) mount = files->fs->mounts[index].prefix;
     if (file->owner && !*mount) return 0;
     *handle = file->fd;
     snapshot_put_string(out, mount);
@@ -1194,7 +1194,7 @@ static int handoff_put(const KernelFiles *files, const GuestFdResource *resource
 
 static int handoff_get(KernelFiles *files, struct Instance *instance, int64_t handle, SnapshotReader *in,
                        GuestFdResource *out) {
-    char prefix[sizeof(files->mounts[0].prefix)];
+    char prefix[sizeof(files->fs->mounts[0].prefix)];
     snapshot_get_string(in, prefix, sizeof(prefix));
     KernelObjectId id;
     id.index = snapshot_get_u32(in);
@@ -1206,8 +1206,8 @@ static int handoff_get(KernelFiles *files, struct Instance *instance, int64_t ha
         pipe_gid = snapshot_get_u32(in);
     }
     const void *owner = NULL;
-    for (unsigned index = 0; *prefix && !owner && index < files->mount_count; ++index)
-        if (!strcmp(files->mounts[index].prefix, prefix)) owner = files->mounts[index].fs;
+    for (unsigned index = 0; *prefix && !owner && index < files->fs->mount_count; ++index)
+        if (!strcmp(files->fs->mounts[index].prefix, prefix)) owner = files->fs->mounts[index].fs;
     if (in->error || (*prefix && !owner)) {
         close((int)handle);
         return in->error ? in->error : -LINUX_ENOENT;

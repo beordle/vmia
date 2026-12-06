@@ -20,6 +20,7 @@ struct GuestAbi;
 struct Instance;
 struct KernelStopWait;
 struct KernelThreadBlocker;
+struct KernelSignalDispositions;
 
 typedef struct KernelProcess {
     GuestMachine machine;
@@ -45,14 +46,16 @@ typedef struct KernelProcess {
     // core/event/futex.h): the process's own futex table, or the host's futexes (Linux). NULL, or no
     // process table, leaves them to the worker's operations.
     struct KernelFutexWords *futex_words;
-    // Signals (core/task/sys_signal.h): the dispositions, by signal number minus one; the signals sent
-    // to the process rather than one of its threads; and a counter of signals posted, which
-    // threads waiting for one watch (HostThread.wait_signal).
+    // The private dispositions, or the handler cache for asynchronous posting while the
+    // complete dispositions are in a table shared by CLONE_SIGHAND.
     LinuxSigAction actions[64];
+    struct KernelSignalDispositions *shared_dispositions;
+    struct KernelProcess *disposition_next;
     uint64_t vdso_sigreturn; // where handlers without SA_RESTORER return: the vDSO's trampoline, or 0
     // What its signal frames hold, from the CPU it is shown (kernel_signal_set_cpu; unset, the
     // default model's: guest_cpu_model_default).
     GuestSignalLayout signal_layout;
+    // Pending signals and the wake counter belong to this process even if it shares dispositions.
     KernelSignalQueue shared_pending;
     _Atomic uint32_t signal_events;
     // Its signalfds (core/task/signalfd.h), which take its signals; a spin lock guards the list.
@@ -110,6 +113,8 @@ typedef struct KernelTask {
     int32_t tid;
     // During a system call, its GuestSyscall.regs: the guest's registers, or NULL.
     struct GuestContext *regs;
+    // The caller's active descriptor table and filesystem view during syscall dispatch.
+    const GuestHost *syscall_host;
     int syscall_no_restart; // an interrupted operation with a finite socket timeout
     // Signals (core/task/sys_signal.h): the ones this thread blocks, the ones sent to it, and its
     // alternate stack. A call that runs with a temporary mask (sigsuspend, ppoll) keeps the

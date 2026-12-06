@@ -263,12 +263,18 @@ static int writable(uint64_t address, size_t size) {
 }
 
 // getrusage: the host's numbers for this worker, which is the guest process (its translation
-// included), its reaped children, which are its guest children's workers, or the calling thread.
+// included) or the calling thread. Core supplies the CPU time consumed by guest waits.
 // The host is x86-64 Linux, so its struct rusage is the guest's.
-static int64_t resource_usage(int32_t who, uint64_t output) {
+static int64_t resource_usage(KernelTask *task, int32_t who, uint64_t output) {
     if (who != RUSAGE_SELF && who != RUSAGE_CHILDREN && who != RUSAGE_THREAD) return -LINUX_EINVAL;
     struct rusage usage;
     if (getrusage(who, &usage)) return -errno;
+    if (who == RUSAGE_CHILDREN) {
+        int64_t times[4];
+        kernel_children_usage(task->process, times);
+        usage.ru_utime = (struct timeval){times[0], times[1]};
+        usage.ru_stime = (struct timeval){times[2], times[3]};
+    }
     if (!writable(output, sizeof(usage))) return -LINUX_EFAULT;
     memcpy(guest_memory_data(memory(), output), &usage, sizeof(usage));
     return 0;
@@ -481,6 +487,7 @@ static void open_instance(void) {
     if (kernel_local_instance_init(&worker.instance, shared, 0, &linux_process_table_host, kernel_wake_host(),
                                    &process_host))
         fail("cannot open the process table");
+    processes()->lock_host = getpid();
     kernel_host_ready_set_poll(&worker.instance.host_ready, host_events_poll_ready);
     worker.instance.instance.import_handle = linux_broker_import;
     worker.instance.instance.hold_handle = linux_broker_hold;
@@ -624,9 +631,7 @@ static int64_t start_vfork(KernelTask *task, const KernelCloneArgs *request) {
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &previous);
     const GuestHost *parent_host = host_of(task);
-    int error = kernel_vfork_start(task, &child->child, parent_host, sockets_of(task), NULL);
-    if (!error && (request->flags & KERNEL_CLONE_FS))
-        kernel_vfork_share_fs(&child->child, parent_host);
+    int error = kernel_vfork_start(task, &child->child, parent_host, sockets_of(task), request->flags, NULL);
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
     if (error) {
         free(child);
@@ -680,6 +685,7 @@ static void end_killed_vfork(KernelTask *task, GuestContext *regs) {
 // process's by then.
 static void release_vfork_chain(void *saved, KernelVforkChild *child) {
     (void)saved;
+    guest_fd_table_after_fork(&child->files);
     release_vfork_child((WorkerVfork *)child);
 }
 
@@ -693,6 +699,7 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     // Discarding copies of the parent's descriptors must only touch the child's holds.
     kernel_local_instance_forked(&worker.instance);
     processes()->self = pid;
+    guest_fd_table_after_fork(&worker.files);
     // What the other threads' sleeping waits held would keep their descriptions open here.
     kernel_epoll_forked(host_events_registry());
     // The vfork children of the other threads are not in this process: their descriptors go.
@@ -705,12 +712,16 @@ static void become_child_process(KernelTask *task, int32_t pid) {
             continue;
         }
         *link = other->next_running;
+        kernel_signal_unshare_actions(&other->child.process);
+        guest_fd_table_after_fork(&other->child.files);
+        kernel_files_release(&other->child.kernel_files);
         guest_fd_table_close_all(&other->child.files);
     }
     task_thread(task)->guest.tid = (uint32_t)gettid();
     worker.live_threads = 1;
     KernelVforkChild *child = kernel_vfork_child(task->process);
     if (child) {
+        kernel_vfork_unshare_files(child);
         guest_fd_table_restore(&worker.files, &child->files);
         kernel_files_move(&worker.kernel_files, &child->kernel_files);
     }
@@ -723,6 +734,8 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     kernel_process_forked(task, pid, getpid(), gettid());
     kernel_files_after_fork(&worker.kernel_files, 1);
     kernel_host_ready_resume(&worker.instance.host_ready);
+    if (kernel_ptable_needs_child_receiver(processes(), pid) && linux_signals_watch_children(&worker.process))
+        fail("cannot watch the worker's children");
 }
 
 // A new process (GUEST_FORK, with KernelCloneArgs and the guest pid): with CLONE_VM, a vfork child
@@ -733,6 +746,8 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
     KernelCloneArgs request = {args[0], args[1], args[2], args[3], args[4]};
     if ((request.flags & KERNEL_CLONE_SETTLS) && request.tls >= worker.space.high) return -LINUX_EPERM;
     if (!task->regs) return -LINUX_ENOSYS; // the engine always hands them over
+    int error = linux_signals_watch_children(task->process);
+    if (error) return error;
     if (request.flags & KERNEL_CLONE_VM) return start_vfork(task, &request);
     pid_t pid = fork_child(task, (int32_t)args[5]);
     if (pid < 0) return -errno;
@@ -881,7 +896,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_FUTEX: return futex(task, args);
     case GUEST_GETRANDOM: return blocking_syscall(task, SYS_getrandom, args);
     case GUEST_YIELD: return host_result(sched_yield());
-    case GUEST_GETRUSAGE: return resource_usage((int32_t)args[0], args[1]);
+    case GUEST_GETRUSAGE: return resource_usage(task, (int32_t)args[0], args[1]);
     case GUEST_TEST_HANDLE: return test_handle(files_of(task), args);
     default:
         if (op >= GUEST_SOCKET && op <= GUEST_SENDMMSG) return guest_socket_operation(sockets_of(task), op, args);
@@ -1079,7 +1094,8 @@ static int root_cache_policy(int confined) {
 
 static void mount_file_systems(void) {
     KernelFiles *files = &worker.kernel_files;
-    kernel_files_init(files, &worker.files, GUEST_X86_64, &kernel_block_hooks);
+    if (kernel_files_init(files, &worker.files, GUEST_X86_64, &kernel_block_hooks))
+        fail("cannot allocate the filesystem context");
     const char *root = getenv("ELFRUN_ROOT");
     if (!root || !*root) root = "/";
     if (dir_fs_init(&worker.root, root, &kernel_block_hooks)) fail("cannot open the root directory (ELFRUN_ROOT)");
@@ -1117,8 +1133,8 @@ static void mount_file_systems(void) {
     if (dir_fs_init(&worker.devices, "/dev", &kernel_block_hooks)) fail("cannot open the host's /dev");
     worker.host_devices = (KernelMount){
         .prefix = "/dev", .ops = &dir_fs_ops, .fs = &worker.devices, .root = dir_fs_root(&worker.devices)};
-    for (unsigned i = 0; i < files->mount_count; ++i) {
-        KernelMount *mount = &files->mounts[i];
+    for (unsigned i = 0; i < files->fs->mount_count; ++i) {
+        KernelMount *mount = &files->fs->mounts[i];
         if (!strcmp(mount->prefix, "/")) mount->fallback = &worker.vfs.etc;
         else if (!strcmp(mount->prefix, worker.host_devices.prefix)) mount->fallback = &worker.host_devices;
     }
@@ -1296,7 +1312,9 @@ static void take_snapshot(const char *path, int then_exit) {
         .proc = &worker.vfs.proc, .untouched = untouched_pages, .thread_state = thread_state};
     SnapshotWriter writer;
     snapshot_writer_init(&writer, write_all, &fd);
-    int error = kernel_snapshot_take(&control_task, &save, &writer);
+    kernel_snapshot_freeze(&control_task);
+    linux_signals_receive_child(&worker.process, NULL);
+    int error = kernel_snapshot_capture(&control_task, &save, &writer);
     snapshot_writer_release(&writer);
     if (!error && fsync(fd)) error = kernel_snapshot_fail(save.message, sizeof(save.message), -errno, "cannot write %s", partial);
     close(fd);
@@ -1442,6 +1460,8 @@ static void start_restored_threads(void) {
     // The process, then its first thread here, which is not the process's own when that one ended.
     kernel_ptable_set_host(processes(), worker.process.pid, getpid(), 0);
     kernel_ptable_set_host(processes(), worker.main_thread.task.tid, getpid(), gettid());
+    if (kernel_ptable_needs_child_receiver(processes(), worker.process.pid) && linux_signals_watch_children(&worker.process))
+        fail("cannot watch the restored worker's children");
     for (size_t i = 1; i < restoring.count; ++i) {
         int32_t tid = restoring.threads[i]->task.tid;
         int64_t host = start_thread(restoring.threads[i]);
@@ -1477,13 +1497,27 @@ static void start_record(const LinuxZygoteStart *start, LinuxProgram *program) {
 // The worker's side of its signals (host/linux/signals.h).
 static KernelTask *thread_task(LinuxGuestThread *thread) { return &worker_thread(thread)->task; }
 static LinuxGuestThread *task_guest(KernelTask *task) { return &task_thread(task)->guest; }
+
+static void receive_child_signals(void) {
+    // An inline vfork parent may have lent its only thread to another child.
+    // Its saved mask still applies to notifications received during the suspension.
+    for (WorkerVfork *child = running_vforks; child; child = child->next_running) {
+        KernelTask *task = child->child.process.tasks;
+        if (!task) continue;
+        for (KernelProcess *process = task->process; process; process = kernel_vfork_parent(process))
+            linux_signals_receive_child(process, task);
+    }
+    linux_signals_receive_child(&worker.process, NULL);
+}
+
 static const LinuxSignalsHost signals_host = {.process = &worker.process,
                                               .files = &worker.files,
                                               .processes = &worker.instance.processes,
                                               .host_terminal = &worker.host_terminal,
                                               .engine = &worker.engine,
                                               .task = thread_task,
-                                              .thread = task_guest};
+                                              .thread = task_guest,
+                                              .receive_child_signals = receive_child_signals};
 
 int main(int argc, char **argv) {
     int restore = argc == 3 && !strcmp(argv[1], "--restore");
@@ -1538,7 +1572,7 @@ int main(int argc, char **argv) {
     // give it), which the zygote's workers close: the zygote is forked, and a worker it starts goes
     // on from here.
     if (!restore) install_standard_streams();
-    const LinuxZygoteStart *started = linux_zygote_start(zygote_fork);
+    const LinuxZygoteStart *started = linux_zygote_start(processes(), zygote_fork);
     if (started) restore = 0;
     if (restore) {
         restore_snapshot(argv[2], &config.insn_policy);
@@ -1575,6 +1609,8 @@ int main(int argc, char **argv) {
     worker.main_thread.guest.tid = (uint32_t)gettid();
     worker.live_threads = 1;
     kernel_task_link(&worker.main_thread.task);
+    if (kernel_ptable_needs_child_receiver(processes(), worker.process.pid) && linux_signals_watch_children(&worker.process))
+        fail("cannot watch the worker's children");
     // The control FIFO is the first worker's alone, as a host fork's child has no control thread.
     if (!started) start_control();
 

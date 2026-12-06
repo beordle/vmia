@@ -107,7 +107,7 @@ static void setup(void) {
     CHECK(root != NULL);
     CHECK(kernel_files_mount(&files, "/tmp", &kernel_tmpfs_ops, &tmp_fs, (KernelFsNode){0}, 0) != NULL);
     CHECK_EQ(kernel_dcache_policy(root, &shared->dcache), KERNEL_FS_CACHE_TRUST);
-    CHECK_EQ(kernel_dcache_policy(&files.mounts[0], &shared->dcache), KERNEL_FS_CACHE_TRUST); // /tmp
+    CHECK_EQ(kernel_dcache_policy(&files.fs->mounts[0], &shared->dcache), KERNEL_FS_CACHE_TRUST); // /tmp
 }
 
 static KernelDcacheStats stats(void) {

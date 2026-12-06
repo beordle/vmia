@@ -91,6 +91,17 @@ int main(void) {
     assert(guest_fd_get(&files, 5) == guest_fd_get(&files, 0));
     assert(guest_fd_get(&files, 5)->metadata == &marker && guest_fd_get(&files, 5)->handle == 0);
     assert(guest_fd_get_flags(&files, 5) == 0 && guest_fd_get_flags(&files, 0) == GUEST_FD_CLOEXEC);
+    GuestFdTable private_files;
+    guest_fd_table_init(&private_files);
+    files.shared_owner_pid = files.posix_lock_pid = 13;
+    guest_fd_table_copy(&files, &private_files);
+    assert(guest_fd_lock_owner(&files, 17) == 13);
+    assert(guest_fd_lock_owner(&private_files, 17) == 17 && !private_files.posix_lock_pid);
+    assert(guest_fd_file(&private_files, 0) == guest_fd_file(&files, 0));
+    guest_fd_close_on_exec(&private_files);
+    assert(!guest_fd_get(&private_files, 0) && guest_fd_get(&files, 0));
+    guest_fd_table_close_all(&private_files);
+    guest_fd_table_after_fork(&files);
     assert(guest_fd_dup_exact(&files, 0, 0, 0) == -22);
     assert(guest_fd_dup_exact(&files, 0, 1, 2) == -22);
     assert(guest_fd_get(&files, 1)->handle == 1 && !closes);
