@@ -42,6 +42,9 @@ python3 tests/elf-runtime/baseline_probe.py run --platform macos-rosetta \
 
 Linux x86-64 可以用 `--platform linux-native-x86_64 --case process.perf-trace`
 运行同一个用例。它使用系统的 `perf`，需要 tracefs 和记录 tracepoint 的权限。
+Linux worker 用 `--platform linux-worker-x86_64 --worker work/elfrun-linux --perf <perf 可执行文件>`
+把同一个 `perf` 当作 guest 程序运行（例如发行版 linux-tools 包里的 `perf`），不需要宿主的权限。
+guest 内 perf 事件的实现见 `runtime/refactor/perf-events.md`。
 
 ### 快照功能基线
 
