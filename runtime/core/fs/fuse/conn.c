@@ -79,13 +79,13 @@ int kernel_fuse_conn_hold(KernelFuseConn *conn) {
 static void sweep_backing(KernelFuseConn *conn) {
     Instance *instance = conn->instance;
     if (!instance->release_handle) return;
-    for (unsigned index = 0; index < KERNEL_CHANNELS; ++index) {
+    for (unsigned index = 0; index < KERNEL_CHANNEL_USER_SLOTS; ++index) {
         int64_t holds[KERNEL_FUSE_BACKING];
         unsigned count = 0;
         kernel_channel_lock(conn->channels);
         KernelChannel *channel = &conn->channels->area->channels[index];
         if (channel->state != KERNEL_CHANNEL_OPEN) {
-            KernelFuseConnRecord *record = (KernelFuseConnRecord *)channel->user;
+            KernelFuseConnRecord *record = (KernelFuseConnRecord *)conn->channels->area->users[index];
             for (unsigned i = 0; i < KERNEL_FUSE_BACKING; ++i)
                 if (record->backing[i].id) {
                     holds[count++] = record->backing[i].hold;

@@ -121,7 +121,15 @@ typedef struct {
     mach_msg_audit_trailer_t trailer;
 } RegisteredPortMessage;
 
-enum { REGISTERED_PORT_REQUEST = 801, REGISTERED_PORT_REPLY = 802 };
+typedef struct {
+    mach_msg_header_t header;
+    mach_msg_body_t body;
+    mach_msg_port_descriptor_t port;
+    uint32_t value;
+    mach_msg_audit_trailer_t trailer;
+} RegisteredPortRequest;
+
+enum { REGISTERED_PORT_REQUEST = 801, REGISTERED_PORT_REPLY = 802, REGISTERED_PORT_FOLLOWUP = 803 };
 
 static int registered_port_client(void) {
     mach_port_t task = mach_task_self(), reply;
@@ -129,15 +137,21 @@ static int registered_port_client(void) {
     mach_msg_type_number_t count;
     if (mach_ports_lookup(task, &registered, &count) || !count || !MACH_PORT_VALID(registered[0]) ||
         mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &reply)) return 1;
-    RegisteredPortMessage message = {
-        .header = {.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
-                   .msgh_size = offsetof(RegisteredPortMessage, trailer), .msgh_remote_port = registered[0],
+    RegisteredPortRequest request = {
+        .header = {.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE) |
+                               MACH_MSGH_BITS_COMPLEX,
+                   .msgh_size = offsetof(RegisteredPortRequest, trailer), .msgh_remote_port = registered[0],
                    .msgh_local_port = reply, .msgh_id = REGISTERED_PORT_REQUEST},
+        .body = {.msgh_descriptor_count = 1},
+        .port = {.name = reply, .disposition = MACH_MSG_TYPE_MAKE_SEND, .type = MACH_MSG_PORT_DESCRIPTOR},
         .value = 42,
     };
-    mach_msg_return_t result = mach_msg(&message.header, MACH_SEND_MSG | MACH_RCV_MSG | MACH_RCV_TIMEOUT,
-                                        message.header.msgh_size, sizeof(message), reply, 5000, MACH_PORT_NULL);
-    return result || message.header.msgh_id != REGISTERED_PORT_REPLY || message.value != 43;
+    mach_msg_return_t result = mach_msg(&request.header, MACH_SEND_MSG | MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                                        request.header.msgh_size, sizeof(request), reply, 5000, MACH_PORT_NULL);
+    RegisteredPortMessage message;
+    if (result || request.header.msgh_id != REGISTERED_PORT_REPLY) return 1;
+    result = mach_msg(&message.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof(message), reply, 5000, MACH_PORT_NULL);
+    return result || message.header.msgh_id != REGISTERED_PORT_FOLLOWUP || message.value != 44;
 }
 
 static int verify_registered_port_exec(char *path) {
@@ -150,18 +164,26 @@ static int verify_registered_port_exec(char *path) {
     char *const env[] = {NULL};
     pid_t child;
     if (posix_spawn(&child, path, NULL, NULL, args, env)) return 1;
-    RegisteredPortMessage message;
-    mach_msg_return_t result = mach_msg(&message.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT |
-        MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT), 0, sizeof(message), port, 5000, MACH_PORT_NULL);
-    if (!result && message.header.msgh_id == REGISTERED_PORT_REQUEST && message.value == 42 &&
-        message.trailer.msgh_audit.val[5] == (uint32_t)child) {
-        message.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
-        message.header.msgh_size = offsetof(RegisteredPortMessage, trailer);
-        message.header.msgh_local_port = MACH_PORT_NULL;
-        message.header.msgh_id = REGISTERED_PORT_REPLY;
-        message.value = 43;
-        result = mach_msg(&message.header, MACH_SEND_MSG, message.header.msgh_size, 0,
-                          MACH_PORT_NULL, 0, MACH_PORT_NULL);
+    RegisteredPortRequest request;
+    mach_msg_return_t result = mach_msg(&request.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT |
+        MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT), 0, sizeof(request), port, 5000, MACH_PORT_NULL);
+    if (!result && request.header.msgh_id == REGISTERED_PORT_REQUEST && request.value == 42 &&
+        request.trailer.msgh_audit.val[5] == (uint32_t)child && request.body.msgh_descriptor_count == 1 &&
+        request.port.disposition == MACH_MSG_TYPE_MOVE_SEND && MACH_PORT_VALID(request.port.name)) {
+        RegisteredPortMessage reply = {
+            .header = {.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+                       .msgh_size = offsetof(RegisteredPortMessage, trailer),
+                       .msgh_remote_port = request.header.msgh_remote_port, .msgh_id = REGISTERED_PORT_REPLY},
+            .value = 43,
+        };
+        result = mach_msg(&reply.header, MACH_SEND_MSG, reply.header.msgh_size, 0, MACH_PORT_NULL, 0, MACH_PORT_NULL);
+        if (!result) {
+            reply.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND, 0);
+            reply.header.msgh_remote_port = request.port.name;
+            reply.header.msgh_id = REGISTERED_PORT_FOLLOWUP;
+            reply.value = 44;
+            result = mach_msg(&reply.header, MACH_SEND_MSG, reply.header.msgh_size, 0, MACH_PORT_NULL, 0, MACH_PORT_NULL);
+        }
     } else {
         result = KERN_FAILURE;
     }

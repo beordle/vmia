@@ -101,8 +101,6 @@ typedef struct {
     int32_t shut_error;   // what receive answers once shut or aborted and empty; 0 while open
     uint32_t reserved;
     KernelChannelHolder holders[KERNEL_CHANNEL_HOLDERS];
-    // The user's record (core/fs/fuse/conn.h), under the area's lock (kernel_channel_lock).
-    uint64_t user[KERNEL_CHANNEL_USER / 8];
 } KernelChannel;
 
 typedef struct {
@@ -113,6 +111,8 @@ typedef struct {
     _Atomic uint32_t change_event;
     uint64_t sequence;
     KernelChannel channels[KERNEL_CHANNELS];
+    // Only the channels opened with a user record consume this space (core/fs/fuse/conn.h).
+    uint64_t users[KERNEL_CHANNEL_USER_SLOTS][KERNEL_CHANNEL_USER / 8];
     KernelChannelSlot slots[KERNEL_CHANNEL_SLOTS];
     struct {
         int64_t host;
@@ -142,7 +142,7 @@ typedef struct {
     size_t length;
 } KernelChannelPart;
 
-enum { KERNEL_CHANNEL_AREA_MAGIC = 0x4e48434b, KERNEL_CHANNEL_AREA_VERSION = 1 }; // "KCHN"
+enum { KERNEL_CHANNEL_AREA_MAGIC = 0x4e48434b, KERNEL_CHANNEL_AREA_VERSION = 2 }; // "KCHN"
 
 // Formats zeroed memory as an empty area: writes the header only (core/instance/instance.h, "Zeroed is
 // empty").
@@ -151,9 +151,11 @@ int kernel_channel_check(const KernelChannelArea *area);
 void kernel_channels_attach(KernelChannels *channels, KernelChannelArea *area, KernelChannelPayloads *payloads,
                             KernelProcessTable *table);
 
-// A new channel, with process `pid` (host `host`) holding its receiving end once. Returns the
-// channel's handle (> 0), or -ENFILE when every channel is in use.
+// A new channel with a user record and a receiving hold from `pid` (host `host`).
+// Returns a handle (> 0), or -ENFILE when every channel of this kind is in use.
 int64_t kernel_channel_open(KernelChannels *channels, int32_t pid, int64_t host);
+// A receiving hold on a message-only channel, which requires no user record.
+int64_t kernel_channel_open_message(KernelChannels *channels, int32_t pid, int64_t host);
 // Another hold of the receiving end by `pid` (a dup, a fork child): 0, -ENFILE when the channel
 // has KERNEL_CHANNEL_HOLDERS holders, -EBADF for a channel that is gone.
 int kernel_channel_hold(KernelChannels *channels, uint32_t channel, int32_t pid, int64_t host);
@@ -219,7 +221,7 @@ void kernel_channel_listen(KernelChannels *channels, void (*listener)(void *cont
 // aborted), its queued calls are withdrawn and its received ones abandoned.
 void kernel_channel_process_gone(KernelChannels *channels, int32_t pid, int64_t host);
 
-// The area's lock, for the user's record in KernelChannel.user, and that record.
+// The area's lock, for the channel's user record, and the user record itself (NULL if absent).
 void kernel_channel_lock(KernelChannels *channels);
 void kernel_channel_unlock(KernelChannels *channels);
 void *kernel_channel_user(KernelChannels *channels, uint32_t channel);

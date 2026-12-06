@@ -8,6 +8,8 @@
 
 enum { HANDLE_INDEX_BITS = 8, HANDLE_INDEX_MASK = (1u << HANDLE_INDEX_BITS) - 1 };
 
+_Static_assert((unsigned)KERNEL_CHANNELS <= HANDLE_INDEX_MASK, "channel index fits into a handle");
+
 // ---- Records ------------------------------------------------------------------------------------
 
 void kernel_channel_format(KernelChannelArea *area) {
@@ -42,7 +44,8 @@ static KernelChannel *channel_of(KernelChannels *channels, uint32_t handle) {
 
 void *kernel_channel_user(KernelChannels *channels, uint32_t handle) {
     KernelChannel *channel = channel_of(channels, handle);
-    return channel ? channel->user : NULL;
+    uint32_t index = (handle & HANDLE_INDEX_MASK) - 1;
+    return channel && index < KERNEL_CHANNEL_USER_SLOTS ? channels->area->users[index] : NULL;
 }
 
 static unsigned holders_of(const KernelChannel *channel) {
@@ -105,15 +108,16 @@ static int32_t self_pid(const KernelChannels *channels) { return channels->table
 
 // ---- Opening and holding ------------------------------------------------------------------------
 
-int64_t kernel_channel_open(KernelChannels *channels, int32_t pid, int64_t host) {
+static int64_t open_channel(KernelChannels *channels, int32_t pid, int64_t host, unsigned first, unsigned limit) {
     kernel_channel_lock(channels);
     KernelChannelArea *area = channels->area;
-    for (unsigned index = 0; index < KERNEL_CHANNELS; ++index) {
+    for (unsigned index = first; index < limit; ++index) {
         KernelChannel *channel = &area->channels[index];
         if (channel->state != KERNEL_CHANNEL_FREE) continue;
         uint32_t generation = (channel->generation + 1) & 0xffffff;
         if (!generation) generation = 1;
         memset(channel, 0, sizeof(*channel));
+        if (index < KERNEL_CHANNEL_USER_SLOTS) memset(area->users[index], 0, sizeof(area->users[index]));
         channel->state = KERNEL_CHANNEL_OPEN;
         channel->generation = generation;
         channel->holders[0] = (KernelChannelHolder){.pid = pid, .count = 1, .host = host};
@@ -122,6 +126,14 @@ int64_t kernel_channel_open(KernelChannels *channels, int32_t pid, int64_t host)
     }
     kernel_channel_unlock(channels);
     return -LINUX_ENFILE;
+}
+
+int64_t kernel_channel_open(KernelChannels *channels, int32_t pid, int64_t host) {
+    return open_channel(channels, pid, host, 0, KERNEL_CHANNEL_USER_SLOTS);
+}
+
+int64_t kernel_channel_open_message(KernelChannels *channels, int32_t pid, int64_t host) {
+    return open_channel(channels, pid, host, KERNEL_CHANNEL_USER_SLOTS, KERNEL_CHANNELS);
 }
 
 int kernel_channel_hold(KernelChannels *channels, uint32_t handle, int32_t pid, int64_t host) {
@@ -583,7 +595,9 @@ int kernel_channel_wait_user(KernelChannels *channels, uint32_t handle, int (*re
         KernelChannel *channel = channel_of(channels, handle);
         if (!channel) { result = -LINUX_EBADF; break; }
         if (channel->state == KERNEL_CHANNEL_ABORTED) { result = -LINUX_ENOTCONN; break; }
-        if (ready(channel->user)) { result = 0; break; }
+        const void *user = kernel_channel_user(channels, handle);
+        if (!user) { result = -LINUX_EINVAL; break; }
+        if (ready(user)) { result = 0; break; }
         if (!registered) {
             slot_waiter(area, host, 1);
             registered = 1;
