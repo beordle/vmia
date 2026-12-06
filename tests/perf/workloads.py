@@ -48,6 +48,9 @@ class Case:
     # The unmeasured statistics run also counts the host's mprotect calls, signals and page faults
     # of the whole process tree (bench.py, host_counts): what a write watch costs the host.
     host_counts: bool = False
+    # Environment the case's program runs with, on top of the runner's (every comparator gets it;
+    # the ones it does not concern ignore it).
+    env: dict = field(default_factory=dict)
 
     @property
     def group(self):
@@ -72,6 +75,14 @@ def jit(name, phase, pin='single'):
     """A case of jit.c: its steady state (phase '') or its first operations ('-warmup')."""
     return Case(f'jit.{name}{phase}', 'bench', [f'{RUN}/jit', '-b', '{budget}', f'jit.{name}'], 'self', 'ns/op',
                 key=f'jit.{name}{phase}', column=1, pin=pin, wine=True, host_counts=True)
+
+
+def mt(name, threads=4, env=None):
+    """A case of mt.c with THREADS threads; one thread runs the program's `name` as the reference."""
+    suffix = '' if threads == 4 else f'-{threads}t'
+    program = name.split('-')[0]
+    return Case(f'{name}{suffix}', 'bench', [f'{RUN}/mt', '-b', '{budget}', '-t', str(threads), program], 'self',
+                'ns/op', key=name, column=1, pin='all', env=env or {})
 
 
 CASES = [
@@ -159,8 +170,21 @@ CASES = [
            key=f'php-jit{phase}', column=1, timeout=300, repeat=5, host_counts=True) for phase in ('-warmup', '')],
 ]
 
+# Threads of one process that need the translator at once (README, "Threads"): mt.c, then real
+# programs whose threads do.
+CASES += [
+    mt('mt.cold-first'), mt('mt.cold'), mt('mt.cold-first', 1), mt('mt.cold', 1),
+    mt('mt.poly-warmup'), mt('mt.poly'), mt('mt.poly-warmup', 1), mt('mt.poly', 1),
+    # A few small code banks, so that the translator's code space fills and is reused meanwhile.
+    *[mt(name, env={'ELFRUN_SHADOW_BANKS': '4:1048576'}) for name in ('mt.recycle', 'mt.recycle-emit')],
+    *[Case(f'mt.java{phase}', 'host', ['/usr/bin/java', '-cp', HOST_RUN, 'Mt'], 'self', 'ms',
+           key=f'java-mt{phase}', column=1, pin='all', timeout=300, repeat=5) for phase in ('-warmup', '')],
+    *[Case(f'mt.node{phase}', 'alpine', ['/usr/bin/node', '/bench/node_mt.js'], 'self', 'ms',
+           key=f'node-mt{phase}', column=1, pin='all', timeout=300, repeat=5) for phase in ('-warmup', '')],
+]
+
 BY_NAME = {case.name: case for case in CASES}
-GROUPS = ('start', 'sys', 'proc', 'mem', 'cpu', 'io', 'net', 'app', 'jit')
+GROUPS = ('start', 'sys', 'proc', 'mem', 'cpu', 'io', 'net', 'app', 'jit', 'mt')
 
 # The CPU-baseline sweep covers the groups the baseline can change (README, "Matrix").
 SWEEP_GROUPS = ('start', 'cpu')
