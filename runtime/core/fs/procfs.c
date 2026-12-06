@@ -718,6 +718,9 @@ static int forbidden(const Target *target, int entry) { return process_entries[e
 
 // fdinfo identifies a slot in this process's table. Its open file holds no reference to
 // the description in that slot. Even an unread fdinfo sees what next occupies the slot.
+// Its mode, which every way of looking at it gives: a regular file anyone may read, as Linux's
+// (fs/proc/fd.c, proc_fdinfo_instantiate).
+enum { FDINFO_MODE = 0100444u };
 typedef struct {
     KernelProcFs *fs;
     int32_t pid, tid;
