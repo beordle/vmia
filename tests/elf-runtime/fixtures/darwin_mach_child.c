@@ -59,6 +59,15 @@ static int verify_fixed_replace(size_t page) {
     volatile unsigned char *byte = (volatile unsigned char *)(uintptr_t)base;
     byte[0] = 42;
     if (byte[0] != 42) return 1;
+    volatile uint64_t *words = (volatile uint64_t *)(uintptr_t)base;
+    words[5] = 55;
+    uint64_t loaded, address = base;
+    __asm__ volatile ("pacdza %1\n\tldraa %0, [%1, #40]!"
+                      : "=&r"(loaded), "+r"(address) :: "memory");
+    if (loaded != 55 || address != base + 40) return 1;
+    __asm__ volatile ("mov x26, %1\n\tpacdzb x26\n\tldrab %0, [x26, #-4096]"
+                      : "=&r"(loaded) : "r"(base + 4096 + 40) : "x26", "memory");
+    if (loaded != 55) return 1;
     target = base;
     if (mach_vm_map(task, &target, page, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, MACH_PORT_NULL, 0, FALSE,
                     VM_PROT_DEFAULT, VM_PROT_ALL, VM_INHERIT_COPY) || target != base || byte[0] != 0) return 1;
