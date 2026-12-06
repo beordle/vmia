@@ -7,6 +7,8 @@
 #include "abi/guest_abi.h"
 
 #include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
 
 enum { SIG_BLOCK_, SIG_UNBLOCK_, SIG_SETMASK_ };
 enum { SIGSEGV_ = 11, SIGPIPE_ = 13, SIGCHLD_ = 17, SIGCONT_ = 18, SIGTSTP_ = 20, SIGTTIN_ = 21, SIGTTOU_ = 22,
@@ -18,6 +20,71 @@ static uint64_t signal_bit(int signal) { return UINT64_C(1) << (signal - 1); }
 // The signals whose default action is to do nothing.
 static int ignored_by_default(int signal) {
     return signal == SIGCHLD_ || signal == SIGCONT_ || signal == SIGURG_ || signal == SIGWINCH_;
+}
+
+// All members run under the same address-space locks. Each has its own pending signals
+// and its own atomic handler cache, which the host can read without those locks.
+typedef struct KernelSignalDispositions {
+    LinuxSigAction actions[64];
+    KernelProcess *members;
+} KernelSignalDispositions;
+
+const LinuxSigAction *kernel_signal_action(const KernelProcess *process, int signal) {
+    const KernelSignalDispositions *shared = process->shared_dispositions;
+    const LinuxSigAction *actions = shared ? shared->actions : process->actions;
+    return &actions[signal - 1];
+}
+
+void kernel_signal_copy_actions(const KernelProcess *process, LinuxSigAction actions[64]) {
+    memcpy(actions, kernel_signal_action(process, 1), sizeof(process->actions));
+}
+
+static void store_private_action(LinuxSigAction *slot, LinuxSigAction action) {
+    slot->flags = action.flags;
+    slot->mask = action.mask;
+    slot->restorer = action.restorer;
+    __atomic_store_n(&slot->handler, action.handler, __ATOMIC_RELEASE);
+}
+
+void kernel_signal_inherit_actions(KernelProcess *process, const KernelProcess *parent) {
+    const LinuxSigAction *actions = kernel_signal_action(parent, 1);
+    for (int index = 0; index < 64; ++index)
+        store_private_action(&process->actions[index], actions[index]);
+}
+
+int kernel_signal_share_actions(KernelProcess *parent, KernelProcess *child) {
+    KernelSignalDispositions *shared = parent->shared_dispositions;
+    if (!shared) {
+        shared = calloc(1, sizeof(*shared));
+        if (!shared) return -LINUX_ENOMEM;
+        kernel_signal_copy_actions(parent, shared->actions);
+        shared->members = parent;
+        parent->shared_dispositions = shared;
+    }
+    kernel_signal_inherit_actions(child, parent);
+    child->disposition_next = shared->members;
+    shared->members = child;
+    child->shared_dispositions = shared;
+    return 0;
+}
+
+static void make_dispositions_private(KernelProcess *process, const KernelSignalDispositions *shared) {
+    process->disposition_next = NULL;
+    for (int index = 0; index < 64; ++index)
+        store_private_action(&process->actions[index], shared->actions[index]);
+    process->shared_dispositions = NULL;
+}
+
+void kernel_signal_unshare_actions(KernelProcess *process) {
+    KernelSignalDispositions *shared = process->shared_dispositions;
+    if (!shared) return;
+    KernelProcess **member = &shared->members;
+    while (*member != process) member = &(*member)->disposition_next;
+    *member = process->disposition_next;
+    make_dispositions_private(process, shared);
+    if (shared->members && shared->members->disposition_next) return;
+    if (shared->members) make_dispositions_private(shared->members, shared);
+    free(shared);
 }
 
 // ---- What the host catches ----------------------------------------------------------------------
@@ -94,20 +161,39 @@ void kernel_signal_route_all(KernelProcess *process) {
         if (signal != KERNEL_SIGKILL && signal != KERNEL_SIGSTOP) route(process, signal);
 }
 
+static void disposition_changed(KernelProcess *process, int signal, LinuxSigAction action) {
+    kernel_ptable_caught_signal(kernel_cred_table(process), process->pid, signal,
+                                action.handler != KERNEL_SIG_DFL && action.handler != KERNEL_SIG_IGN);
+    if (signal == SIGCHLD_) kernel_process_sigchld_changed(process);
+    route(process, signal);
+}
+
+static void set_action(KernelProcess *process, int signal, LinuxSigAction action) {
+    KernelSignalDispositions *shared = process->shared_dispositions;
+    int index = signal - 1;
+    if (!shared) {
+        store_private_action(&process->actions[index], action);
+        disposition_changed(process, signal, action);
+        return;
+    }
+    shared->actions[index] = action;
+    for (KernelProcess *member = shared->members; member; member = member->disposition_next) {
+        __atomic_store_n(&member->actions[index].handler, action.handler, __ATOMIC_RELEASE);
+        disposition_changed(member, signal, action);
+    }
+}
+
 int64_t kernel_sigaction(KernelTask *task, uint64_t signal, uint64_t act, uint64_t oldact, uint64_t sigsetsize) {
     const GuestMemory *memory = task->process->memory;
     if (sigsetsize != sizeof(uint64_t) || signal < 1 || signal > 64) return -LINUX_EINVAL;
     if (act && (signal == KERNEL_SIGKILL || signal == KERNEL_SIGSTOP)) return -LINUX_EINVAL;
-    LinuxSigAction *action = kernel_signal_action(task->process, (int)signal), update;
+    const LinuxSigAction *action = kernel_signal_action(task->process, (int)signal);
+    LinuxSigAction update;
     if (act && guest_copy_in(memory, act, &update, sizeof(update))) return -LINUX_EFAULT;
     if (oldact && guest_copy_out(memory, oldact, action, sizeof(*action))) return -LINUX_EFAULT;
     if (act) {
         update.mask &= ~KERNEL_SIGNAL_UNBLOCKABLE;
-        *action = update;
-        kernel_ptable_caught_signal(kernel_cred_table(task->process), task->process->pid, (int)signal,
-                                    action->handler != KERNEL_SIG_DFL && action->handler != KERNEL_SIG_IGN);
-        route(task->process, (int)signal);
-        if (signal == SIGCHLD_) kernel_process_sigchld_changed(task->process);
+        set_action(task->process, (int)signal, update);
     }
     return 0;
 }
@@ -137,15 +223,14 @@ uint64_t kernel_signal_swap_mask(KernelTask *task, uint64_t mask) {
 
 void kernel_signal_on_exec(KernelTask *task) {
     KernelProcess *process = task->process;
+    kernel_signal_unshare_actions(process);
     for (int signal = 1; signal <= 64; ++signal) {
-        LinuxSigAction *action = kernel_signal_action(process, signal);
+        LinuxSigAction *action = &process->actions[signal - 1];
         if (action->handler == KERNEL_SIG_IGN) continue;
         int handled = action->handler != KERNEL_SIG_DFL;
-        *action = (LinuxSigAction){0};
-        if (handled) {
-            kernel_ptable_caught_signal(kernel_cred_table(process), process->pid, signal, 0);
-            route(process, signal);
-        }
+        int auto_reap = signal == SIGCHLD_ && (action->flags & LINUX_SA_NOCLDWAIT);
+        if (handled || auto_reap) set_action(process, signal, (LinuxSigAction){0});
+        else store_private_action(action, (LinuxSigAction){0});
     }
     kernel_process_sigchld_changed(process);
     task->altstack = (LinuxStackT){0};
@@ -309,9 +394,9 @@ static int report_stopped(KernelProcess *process) {
 // thread may take it with sigtimedwait or unblock it once its handler is back; an ignored one is
 // dropped; one whose default action ends or stops the process does so at once. Whatever is left
 // waits to be delivered. 1 when the signal is to be pending.
-static int arrives(KernelProcess *process, const KernelTask *receiver, int signal) {
-    if (!delivers(process) || (receiver && (receiver->signal_mask & signal_bit(signal)))) return 1;
-    uint64_t handler = kernel_signal_action(process, signal)->handler;
+static int arrives(KernelProcess *process, uint64_t mask, int signal) {
+    if (!delivers(process) || (mask & signal_bit(signal))) return 1;
+    uint64_t handler = __atomic_load_n(&process->actions[signal - 1].handler, __ATOMIC_ACQUIRE);
     if (handler == KERNEL_SIG_IGN) return 0;
     if (handler != KERNEL_SIG_DFL) return 1;
     // A stop waits for a safe point ("Stops"), and so does the end of a vfork child, which only
@@ -342,7 +427,8 @@ int kernel_signal_post(KernelProcess *process, KernelTask *task, HostSignalTarge
                                   memory_order_release);
         }
     }
-    if (!arrives(process, task, signal)) return 0;
+    uint64_t mask = task ? kernel_vfork_thread_mask(task, process) : 0;
+    if (!arrives(process, mask, signal)) return 0;
     int to_thread = task && to == HOST_SIGNAL_THREAD;
     KernelSignalQueue *queue = to_thread ? &task->pending : &process->shared_pending;
     int posted = kernel_signal_queue_post(queue, info);
@@ -353,9 +439,9 @@ int kernel_signal_post(KernelProcess *process, KernelTask *task, HostSignalTarge
         signals_changed(process);
         // The receiving thread takes it; when it blocks a process-directed one, it passes it on
         // (forward) once it is interrupted. A thread-directed one it blocks waits for it.
-        int blocked = !task || (task->signal_mask & signal_bit(signal));
+        int blocked = !task || (mask & signal_bit(signal));
         if (!to_thread && blocked) atomic_store_explicit(&process->forward_signals, 1, memory_order_release);
-        if (!to_thread || !blocked) interrupt(process, task);
+        if (task && task->process == process && (!to_thread || !blocked)) interrupt(process, task);
     }
     return 0;
 }
@@ -413,7 +499,7 @@ static const GuestSignalLayout *signal_layout(KernelProcess *process) {
 // Returns 0, or -EFAULT when the frame does not fit.
 static int enter_handler(KernelTask *task, GuestContext *regs, int signal, const LinuxSignalfdSiginfo *info) {
     KernelProcess *process = task->process;
-    LinuxSigAction *action = kernel_signal_action(process, signal);
+    const LinuxSigAction *action = kernel_signal_action(process, signal);
     KernelSignalDelivery delivery = {
         .signal = signal,
         .action = *action,
@@ -441,9 +527,9 @@ static int enter_handler(KernelTask *task, GuestContext *regs, int signal, const
     // SA_RESETHAND resets only the handler, as Linux's get_signal does: the flags (SA_SIGINFO,
     // SA_RESETHAND itself), the mask and the restorer stay what sigaction reports.
     if (action->flags & LINUX_SA_RESETHAND) {
-        action->handler = KERNEL_SIG_DFL;
-        kernel_ptable_caught_signal(kernel_cred_table(process), process->pid, signal, 0);
-        route(process, signal);
+        LinuxSigAction reset = *action;
+        reset.handler = KERNEL_SIG_DFL;
+        set_action(process, signal, reset);
     }
     return 0;
 }
@@ -497,7 +583,7 @@ static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int i
         }
         if (enter_handler(task, regs, signal, &info)) {
             // Linux's force_sigsegv: a thread that cannot take a signal ends with SIGSEGV.
-            *kernel_signal_action(process, SIGSEGV_) = (LinuxSigAction){0};
+            set_action(process, SIGSEGV_, (LinuxSigAction){0});
             default_action(process, SIGSEGV_);
             if (kernel_vfork_killed(process)) return;
         }
@@ -560,17 +646,15 @@ static void force_signal(KernelTask *task, const LinuxSignalfdSiginfo *info) {
     GuestContext *regs = task->regs;
     if (!regs || !delivers(process) || signal < 1 || signal > 64 || task->exiting) return;
     task->regs = NULL;
-    LinuxSigAction *action = kernel_signal_action(process, signal);
     int blocked = (task->signal_mask & signal_bit(signal)) != 0;
-    if (blocked || action->handler == KERNEL_SIG_IGN) {
-        *action = (LinuxSigAction){0};
-        route(process, signal);
+    if (blocked || kernel_signal_action(process, signal)->handler == KERNEL_SIG_IGN) {
+        set_action(process, signal, (LinuxSigAction){0});
         if (blocked) kernel_signal_swap_mask(task, task->signal_mask & ~signal_bit(signal));
     }
-    if (action->handler == KERNEL_SIG_DFL) {
+    if (kernel_signal_action(process, signal)->handler == KERNEL_SIG_DFL) {
         default_action(process, signal);
     } else if (enter_handler(task, regs, signal, info)) {
-        *kernel_signal_action(process, SIGSEGV_) = (LinuxSigAction){0};
+        set_action(process, SIGSEGV_, (LinuxSigAction){0});
         default_action(process, SIGSEGV_);
     }
     deliver(task, regs, 0, 0, GUEST_RESTART_NEVER);
@@ -728,7 +812,7 @@ int64_t kernel_sigreturn(KernelTask *task) {
     if (process->abi->signal_frame_pop(process->memory, signal_layout(process), regs, &mask, &altstack)) {
         // A frame that cannot be read back (or holds state the CPU would refuse) ends the thread;
         // what it says of the mask and the alternate stack is not to be trusted either.
-        *kernel_signal_action(process, SIGSEGV_) = (LinuxSigAction){0};
+        set_action(process, SIGSEGV_, (LinuxSigAction){0});
         default_action(process, SIGSEGV_);
         return process->abi->syscall_value(regs);
     }
