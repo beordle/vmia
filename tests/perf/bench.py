@@ -146,7 +146,7 @@ def build(out, zig, cc, rootfs, wine):
     for directory in (run_dir, root / 'bench/work', root / 'proc', root / 'dev', root / 'tmp'):
         directory.mkdir(parents=True, exist_ok=True)
     static = [('micro', 'micro.c', []), ('hello', 'hello.c', []), ('hello-pie', 'hello.c', ['-fPIE', '-pie']),
-              ('calls', 'calls.c', []), ('forks', 'forks.c', [])]
+              ('calls', 'calls.c', []), ('forks', 'forks.c', []), ('jit', 'jit.c', [])]
     for name, source, flags in static:
         subprocess.run([zig, 'cc', '-target', 'x86_64-linux-musl', '-O2', '-static', *flags, str(HERE / source),
                         '-o', str(run_dir / name)], check=True)
@@ -159,12 +159,16 @@ def build(out, zig, cc, rootfs, wine):
     for name, source in (('hello-glibc', 'hello.c'), ('forks-dynamic', 'forks.c')):
         subprocess.run([cc, '-O2', str(HERE / source), '-o', str(host / name)], check=True)
     shutil.copy(HERE / 'pyloop.py', host / 'pyloop.py')
+    # jit.java: the classes next to the host's programs (no JDK: the case fails, saying so).
+    if shutil.which('javac'):
+        subprocess.run(['javac', '-d', str(host), str(HERE / 'Jit.java')], check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
     if rootfs:
         # The rootfs gets the same /bench/run and the current workload scripts.
         shutil.rmtree(rootfs / 'bench/run', ignore_errors=True)
         shutil.copytree(run_dir, rootfs / 'bench/run')
         (rootfs / 'bench/work').mkdir(exist_ok=True)
-        for script in ('app.sh', 'pyloop.py', 'node_loop.js'):
+        for script in ('app.sh', 'pyloop.py', 'node_loop.js', 'node_jit.js'):
             shutil.copy(HERE / script, rootfs / 'bench' / script)
     built = {'worker': out / 'build/elfrun-linux', 'root': root, 'host': host}
     if wine:
@@ -244,10 +248,13 @@ def expand(case, ctx, work):
     return [arg.format(**values) for arg in case.argv]
 
 
-def start(runner, case, ctx, argv, env=None, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, profile=None):
+def start(runner, case, ctx, argv, env=None, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, profile=None,
+          wrap=None):
     cwd = '/' if case.root != 'host' else str(ctx.host_dir)
     launch = runner.launch(argv, case.root, cwd, env)
     cpus = ctx.pins[runner.pin or case.pin]
+    if wrap:
+        launch.argv = [*wrap, *launch.argv]
     if profile:
         # Time sampling only: this VM exposes no hardware PMU (README, "Profiles").
         launch.argv = [perf_binary(), 'record', '-q', '-e', 'cpu-clock', '-F', '4000', '-o', str(profile), '--',
@@ -298,14 +305,40 @@ def parse_stats(stderr):
     return stats
 
 
-def measure(case, runner, ctx, env=None, profile=None):
+# The host's counts of a run (Case.host_counts): perf's tracepoints, for the whole process tree.
+HOST_COUNTS = {'syscalls:sys_enter_mprotect': 'host_mprotect', 'signal:signal_deliver': 'host_signals',
+               'page-faults': 'host_page_faults'}
+
+
+def host_counts(case, runner, ctx, env):
+    """One unmeasured run of CASE under `perf stat` counting HOST_COUNTS: {name: count}, or {'error': text}."""
+    directory = Path(ctx.host_dir).parent / 'state'
+    directory.mkdir(parents=True, exist_ok=True)
+    output = directory / f'counts-{uuid.uuid4().hex[:8]}.csv'
+    prefix = [perf_binary(), 'stat', '-x', ',', '-o', str(output), '-e', ','.join(HOST_COUNTS), '--']
+    try:
+        measure(case, runner, ctx, env=env, wrap=prefix)
+        counts = {}
+        for line in output.read_text().splitlines():
+            fields = line.split(',')
+            if len(fields) > 2 and fields[2] in HOST_COUNTS and fields[0].isdigit():
+                counts[HOST_COUNTS[fields[2]]] = int(fields[0])
+        return counts or {'error': 'perf stat counted nothing'}
+    except (CaseFailed, OSError) as error:
+        return {'error': str(error)}
+    finally:
+        output.unlink(missing_ok=True)
+
+
+def measure(case, runner, ctx, env=None, profile=None, wrap=None):
     """One run of CASE under RUNNER: {'value': number in case.unit, 'extra': {...}, 'stderr': text}.
-    With PROFILE, the run is sampled by perf into that file."""
+    With PROFILE, the run is sampled by perf into that file; WRAP is a command the run's host command
+    is started under (perf stat)."""
     guest_work, host_work = work_dir(case, ctx) if case.timing == 'wall' else (None, None)
     argv = expand(case, ctx, guest_work)
     try:
         if case.timing == 'self':
-            process, launch = start(runner, case, ctx, argv, env, profile=profile)
+            process, launch = start(runner, case, ctx, argv, env, profile=profile, wrap=wrap)
             out, err = finish(process, launch, case.timeout)
             for line in out.splitlines():
                 words = line.split()
@@ -526,6 +559,9 @@ def run_case(case, configs, ctx, args, log):
                 record['engine_stats'] = parse_stats(got['stderr']) or {}
             except CaseFailed as error:
                 record['engine_stats'] = {'error': str(error)}
+        if record['result'] == 'PASS' and case.host_counts:
+            with ctx.quiet():
+                record['host_counts'] = host_counts(case, runner, ctx, runner.stats_env())
         if record['result'] == 'PASS' and runner.label in (getattr(args, 'perf_record', None) or ()):
             record['profile'] = profile(case, runner, ctx, Path(args.out).resolve() / 'profiles')
     native = records.get('native')
@@ -816,6 +852,22 @@ def report(document):
             s = record['engine_stats']
             lines.append(f'| `{record["case"]}` | {record["label"]} | ' + ' | '.join(
                 f'{s.get(k, 0):,}' for k in keys) + ' |')
+        lines.append('')
+    count_rows = [r for r in results if r.get('host_counts') and 'error' not in r['host_counts']]
+    if count_rows:
+        engine_keys = ('blocks', 'invalidations', 'watch_faults', 'shared_drops')
+        host_keys = tuple(HOST_COUNTS.values())
+        lines += ['## Host counts', '',
+                  'From one unmeasured run per configuration under `perf stat` (the whole process tree; '
+                  '`host_signals` counts every signal delivered, write watches included), with the engine '
+                  'statistics of the vmia configurations beside them.', '',
+                  '| case | config | ' + ' | '.join(host_keys + engine_keys) + ' |',
+                  '| --- | --- | ' + ' | '.join('---' for _ in host_keys + engine_keys) + ' |']
+        for record in count_rows:
+            counts, stats = record['host_counts'], record.get('engine_stats') or {}
+            cells = [f'{counts.get(k, 0):,}' for k in host_keys]
+            cells += [f'{stats[k]:,}' if k in stats else '' for k in engine_keys]
+            lines.append(f'| `{record["case"]}` | {record["label"]} | ' + ' | '.join(cells) + ' |')
         lines.append('')
     if sweep:
         lines += ['## CPU baselines', '',
