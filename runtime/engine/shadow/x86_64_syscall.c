@@ -19,10 +19,13 @@ const unsigned char *x86_shadow_lookup_table;
 static uintptr_t lookup(uint64_t rip) {
     const unsigned char *table = x86_shadow_lookup_table;
     const uintptr_t *entries = (const uintptr_t *)(table + X86_TABLE_ENTRIES);
-    uintptr_t entry = __atomic_load_n(&entries[x86_table_index(rip)], __ATOMIC_ACQUIRE);
-    const uint64_t *header = (const uint64_t *)(table + entry);
-    if (!entry || __atomic_load_n(header, __ATOMIC_ACQUIRE) != x86_table_key(rip)) return 0;
-    return (uintptr_t)header + X86_BLOCK_HEADER_BYTES;
+    for (unsigned way = 0; way < X86_TABLE_WAYS; ++way) {
+        uintptr_t entry = __atomic_load_n(&entries[x86_table_slot(rip, way)], __ATOMIC_ACQUIRE);
+        const uint64_t *header = (const uint64_t *)(table + entry);
+        if (entry && __atomic_load_n(header, __ATOMIC_ACQUIRE) == x86_table_key(rip))
+            return (uintptr_t)header + X86_BLOCK_HEADER_BYTES;
+    }
+    return 0;
 }
 
 // The thread leaves translated code (as the other trampolines do) and the zone: from here on, its
