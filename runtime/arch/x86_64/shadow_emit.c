@@ -390,7 +390,7 @@ static void emit_align_ahead(X86Emit *e, size_t ahead) {
 }
 
 // The first target an indirect branch site takes, compared inline and reached with a direct
-// `jmp rel32` the engine links (refactor/perf-shadow.md, step 8), before the lookup of
+// `jmp rel32` the engine links (refactor/perf-shadow.md, step 9), before the lookup of
 // emit_indirect_jump, which every other target goes on to. Entry contract: rcx = the guest
 // target RIP, guest rcx in its staging slot, RSP stage_lowering below the guest's; every other
 // register and RFLAGS are the guest's. The code, from a 4-byte boundary that the NOPs before it
@@ -1200,7 +1200,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             else { int32_t r32; memcpy(&r32, raw + d.imm_pos, 4); rel = r32; }
             uint64_t taken = g_next + (uint64_t)rel;
             // While the block has room for more exits, it goes on with the fallthrough: a `jcc`
-            // to the taken exit (a superblock; refactor/perf-shadow.md, step 10).
+            // to the taken exit (a superblock; refactor/perf-shadow.md, step 11).
             if (exit_count + 3 <= X86_MAX_BLOCK_EXITS) {
                 exits[exit_count++] = emit_exit_jcc(&e, cc, taken);
                 continue;
