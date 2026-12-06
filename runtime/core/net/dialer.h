@@ -53,6 +53,8 @@ typedef struct KernelDialEnd {
     // UDP_ASSOCIATE: the relay, where the datagrams go (the server's BND.ADDR and BND.PORT; the
     // server's own address when it names none, as RFC 1928 servers do).
     KernelNetEndpoint relay;
+    // Set by a host that keeps the connection as a hold (KernelSocketDial.hold): its id.
+    int64_t hold;
 } KernelDialEnd;
 
 enum { KERNEL_DIALS = 256 }; // dials in progress at once; one more is refused (-EAGAIN)

@@ -397,9 +397,14 @@ State: the Linux broker dials in its poll loop (`host/linux/broker.c`, with
 `host/posix/dialer_host.c`); the Windows broker on a thread of its own, woken over a loopback
 connection (`host/win32/broker.c`, `host/win32/dialer_host.c`), with the launcher's egress setting.
 A broker without a proxy (a Windows `--restore` without `--egress`) answers `-ENOSYS`, and the
-member makes the handshake itself. The macOS supervisor does not dial: it keeps no writable mapping
-of the instance's memory by design, and macOS has no socket sharing between processes yet
-(`EXPORT_SOCKET`, `FETCH_SOCKET`), which its dials would need first.
+member makes the handshake itself. The macOS supervisor dials in its poll loop
+(`host/darwin/instance_jobs.c`, `host/darwin/instance.c`) with the same `host/posix/dialer_host.c`.
+macOS moves sockets between processes as held host descriptors (`HOLD`, `FETCH`) rather than as
+the description's socket at the broker, so the supervisor keeps a connection it made as a hold,
+whose id the description's state carries (`KernelSocketDial.hold`) and the last holder releases;
+and since it keeps no writable mapping of the instance, it maps the instance to publish the result
+and lets go of the mapping, as it sets the camera's state. The macOS paths are checked by
+compilation only here.
 
 ## SOCKS5 (RFC 1928, RFC 1929)
 

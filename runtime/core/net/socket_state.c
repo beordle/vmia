@@ -261,25 +261,27 @@ void kernel_udp_reap(Instance *instance) {
     kernel_ptable_unlock_word(&table->udp_lock);
 }
 
-void kernel_socket_dial_publish(Instance *instance, const KernelDialEnd *end) {
+int kernel_socket_dial_publish(Instance *instance, const KernelDialEnd *end) {
     KernelObjectId id = end->description;
     uint32_t serial = end->serial;
     int error = end->error;
     KernelSharedSockets *table = instance->inet_sockets;
-    if (!table || !id.index || id.index >= KERNEL_OBJECTS) return;
+    if (!table || !id.index || id.index >= KERNEL_OBJECTS) return 0;
     // Shared memory only says whom to tell: nothing here is decided from it.
-    if (!kernel_object_same(table->ingress[id.index].description, id)) return;
+    if (!kernel_object_same(table->ingress[id.index].description, id)) return 0;
     KernelSocketState *state = &table->records[id.index];
-    if (atomic_load(&state->dial.serial) != serial) return;
+    if (atomic_load(&state->dial.serial) != serial) return 0;
     if (!error && end->command == KERNEL_SOCKS5_UDP_ASSOCIATE) {
         // A relay named by a domain name has no address to send to.
         if (end->relay.family == KERNEL_NET_NAME) error = -LINUX_EHOSTUNREACH;
         else state->dial.relay = (KernelNetSockaddr){kernel_net_endpoint_address(&end->relay), end->relay.port};
     }
+    atomic_store(&state->dial.hold, error ? 0 : end->hold);
     atomic_store(&state->dial.error, error < 0 ? -error : 0);
     uint8_t pending = KERNEL_SOCKET_DIAL_PENDING;
     if (!atomic_compare_exchange_strong(&state->dial.state, &pending,
                                         error ? KERNEL_SOCKET_DIAL_FAILED : KERNEL_SOCKET_DIAL_READY))
-        return;
+        return 0;
     kernel_wake_notify(instance->wake, &state->changed, GUEST_EVENT_IN | GUEST_EVENT_OUT);
+    return 1;
 }

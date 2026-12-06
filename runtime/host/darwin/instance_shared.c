@@ -5,6 +5,7 @@
 #include "../posix/ipc.h"
 #include "core/errno_map.h"
 #include "core/host_memory.h"
+#include "core/net/dialer.h"
 
 #include <errno.h>
 #include <os/os_sync_wait_on_address.h>
@@ -47,6 +48,20 @@ static int handle_call(unsigned operation, int64_t handle, int flag, int argumen
     if (ipc_call(broker_channel, &request, sizeof(request), argument, reply, sizeof(*reply), file))
         return -linux_errno_from_posix(errno);
     return reply->error;
+}
+
+// KERNEL_BROKER_DIAL: the supervisor connects the description through the instance's proxy.
+static int dial(Instance *instance, KernelObjectId description, uint32_t serial, unsigned command, unsigned family,
+                const KernelNetEndpoint *destination) {
+    (void)instance;
+    unsigned char message[sizeof(KernelBrokerRequest) + sizeof(KernelDialRequest)];
+    size_t size;
+    kernel_dial_request(description, serial, command, family, destination, getpid(), message, &size);
+    KernelBrokerReply reply;
+    int file = -1;
+    if (ipc_call(broker_channel, message, size, -1, &reply, sizeof(reply), &file)) return -linux_errno_from_posix(errno);
+    if (file >= 0) close(file);
+    return reply.error;
 }
 
 static int hold_handle(Instance *instance, int64_t handle, int64_t *id) {
@@ -261,6 +276,7 @@ int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
     local->instance.hold_guarded_handle = hold_guarded_handle;
     local->instance.replace_guarded_handle = replace_guarded_handle;
     local->instance.reap_guarded_handles = reap_guarded_handles;
+    local->instance.dial = dial;
     kernel_host_ready_set_poll(&local->host_ready, host_events_poll_ready);
     kernel_wake_set_service(&local->wake, &shared->events.host_requests, service_instance, local);
     return 0;
