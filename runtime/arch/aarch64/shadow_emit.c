@@ -316,12 +316,14 @@ static void emit_wrapped_plain(EmitCtx *c, uint32_t insn, const RegPlan *plan) {
 }
 
 static void emit_mem_redirect(EmitCtx *c, uint32_t insn, unsigned rn, int writeback) {
-    if (!c->redirect_low_window || rn == 31) {
+    if (!c->redirect_low_window) {
         emit(c, insn);
         return;
     }
     uint32_t low_insn = (insn & ~(31u << 5)) | (26u << 5);
-    emit(c, 0xd360fc00u | (rn << 5) | 26u); // lsr x26, x<rn>, #32
+    // The memory base value 31 denotes SP. LSR's register 31 denotes ZR.
+    if (rn == 31) emit(c, 0x910003fau); // mov x26, sp
+    emit(c, 0xd360fc00u | ((rn == 31 ? 26u : rn) << 5) | 26u); // lsr x26, x<base>, #32
     uint32_t cbz_idx = (uint32_t)c->len;
     emit(c, FN_NOP); // Patched to `cbz x26, Llow_stub`
     emit(c, insn);   // High-address fast path (straight-line)
@@ -1472,9 +1474,14 @@ static void emit_low_mem_stubs(EmitCtx *c) {
         };
         int64_t delta = (int64_t)stub_idx - (int64_t)s.cbz_word_idx;
         c->out[s.cbz_word_idx] = 0xb4000000u | (((uint32_t)delta & 0x7ffffu) << 5) | 26u;
-        emit(c, 0x8b1b0000u | ((uint32_t)s.rn << 5) | 26u);
+        // Extended ADD/SUB encode SP for register 31, unlike their shifted forms.
+        if (s.rn == 31) emit(c, 0x8b3b63fau); // add x26, sp, x27
+        else emit(c, 0x8b1b0000u | ((uint32_t)s.rn << 5) | 26u);
         emit(c, s.low_insn);
-        if (s.writeback) emit(c, 0xcb1b0340u | (uint32_t)s.rn);
+        if (s.writeback) {
+            if (s.rn == 31) emit(c, 0xcb3b635fu); // sub sp, x26, x27
+            else emit(c, 0xcb1b0340u | (uint32_t)s.rn);
+        }
         emit(c, aarch64_encode_b((int64_t)s.resume_word_idx - (int64_t)c->len));
     }
 }
