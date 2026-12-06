@@ -269,7 +269,10 @@ Guest sockets are host sockets. Those on the guest's own addresses (loopback, th
 | fake-ip table of 4096 names | the name used longest ago gives its address up; a guest that kept that address gets `EHOSTUNREACH` | a larger table, or one that grows |
 | No launcher sets the egress audit callback | `KernelEgressConfig.audit` is a core interface | a log or broker sink in the launcher |
 | Credentials in the worker's memory | in-process engines share the address space with the guest | an out-of-process relay, or isolated host memory |
-| Windows AppContainer and a loopback proxy | the container blocks loopback | a proxy on another address; the engine-test build has no container |
+| Windows AppContainer and a loopback proxy | TCP: fixed, the broker dials outside the container. UDP associations and DNS forwarding are still the worker's, which the container keeps off the loopback | with the two rows below |
+| UDP associations and DNS forwarding are the process's | a UDP socket with a SOCKS5 association, or with DNS answers queued, cannot leave its process; `remote` DNS waits in the guest's call | move them into the broker as dials are (10-network.md, "Who makes a proxied connection") |
+| Workers still hold the proxy's credentials | the worker parses the egress setting for its routing, credentials included, though the broker now makes the TCP connections | a member's copy of the setting without credentials; only the broker keeps them |
+| The macOS supervisor does not dial | macOS workers make the handshake themselves; such a socket cannot leave its process while it runs | `host/posix/dialer_host.c` in the supervisor's loop |
 | ~~Linux worker has no `AF_UNIX` sockets~~ | Fixed: `AF_UNIX` sockets are the instance's own, in its shared memory, named through the guest's mounts (14-unix-sockets.md; section "AF_UNIX" below) | |
 | `connect` to `AF_UNSPEC` | a socket in the instance's loopback network (Linux and Windows x64 workers) dissolves a UDP peer as Linux does; elsewhere `read_address` rejects it with `EAFNOSUPPORT` | with the instance on macOS |
 | macOS guest loopback is the host's | no `Instance`, so no loopback table; the identity's addresses (`10.0.2.15`) are not its sockets' | with the macOS instance |
