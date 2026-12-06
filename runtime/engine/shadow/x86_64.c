@@ -658,6 +658,9 @@ int x86_shadow_init(const X86ShadowHost *host) {
     if (allocate_tables()) return -1;
     if (engine.host.write_guest) watch_ops.write_through = watch_write_through;
     shadow_watch_init(&engine.watch, &watch_ops, NULL, engine.host.memory, X86_PAGE_SIZE);
+    // ELFRUN_SHADOW_CHECKED=0: no page is checked (engine/shadow/watch.h), whatever the guest does.
+    const char *checked = getenv("ELFRUN_SHADOW_CHECKED");
+    if (checked && !strcmp(checked, "0")) engine.watch.no_check = 1;
     kernel_mutex_init(&engine.lock);
     kernel_mutex_init(&engine.pause_lock);
     kernel_cond_init(&engine.pause);
@@ -2401,6 +2404,14 @@ static int restart_after_write(X86ThreadState *state, uint64_t address, GuestCon
     if (!find_instruction(state, pc, 0, &rip)) return 0;
     lock_engine(NULL);
     ShadowWatchResult result = shadow_watch_fault(&engine.watch, address, NULL);
+    // A guest whose code writes the rest of the block it runs in: on a checked page the write would
+    // be seen only on the block's next entry, so none is checked from now on.
+    if (result == SHADOW_WATCH_RETRY && !engine.watch.no_check) {
+        shadow_watch_no_check(&engine.watch);
+        if (engine.host.trace)
+            fprintf(stderr, "elfrun-x86-shadow: code writes the block it runs in (guest RIP %#llx): pages are "
+                            "watched, not checked, from now on\n", (unsigned long long)rip);
+    }
     kernel_mutex_unlock(&engine.lock);
     if (result != SHADOW_WATCH_RETRY) return 0;
     regs->rflags &= ~(uint64_t)RFLAGS_TF;

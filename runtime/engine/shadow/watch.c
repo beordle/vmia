@@ -464,12 +464,25 @@ static ShadowWatchResult fault(ShadowWatch *w, uint64_t address, const ArchStore
     if (protect(w, p, 1)) return SHADOW_WATCH_GUEST; // the page cannot be written: the guest's fault, not a retry forever
     p->protected_ = 0;
     ++w->stats.releases;
-    if (++p->releases >= SHADOW_WATCH_HOT && w->ops->check && !w->ops->verify && !p->shared && !p->alias) {
+    if (++p->releases >= SHADOW_WATCH_HOT && w->ops->check && !w->ops->verify && !p->shared && !p->alias &&
+        !w->no_check) {
         // Hot: checked from now on (its code, which does not check its bytes, is gone already).
         p->checked = 1;
         ++w->stats.checked;
     }
     return SHADOW_WATCH_RETRY;
+}
+
+void shadow_watch_no_check(ShadowWatch *w) {
+    if (w->no_check) return;
+    w->no_check = 1;
+    for (size_t i = 0; i < SHADOW_WATCH_BUCKETS; ++i)
+        for (ShadowWatchPage *p = w->pages[i]; p; p = p->next) {
+            if (!p->checked) continue;
+            p->checked = 0;
+            p->releases = 0;
+            w->ops->drop_code(w->engine, p->page, w->page_size);
+        }
 }
 
 // ---- Changes of guest memory -------------------------------------------------------------------

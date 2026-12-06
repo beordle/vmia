@@ -394,15 +394,17 @@ for cpu in '' x86-64-v2; do
 done
 # Random 32-bit code (tests/linux/compat_fuzz.c): registers, flags, x87 and vector state, memory and
 # the signals it raises, against the host kernel's, case by case, with the vector instructions the
-# host's CPU has. Not yet: INT 0x80 system calls other than set_thread_area (int80); and code that
-# writes the rest of its own block once its page is checked (smc; engine/shadow/watch.h).
+# host's CPU has. Not yet: INT 0x80 system calls other than set_thread_area (int80). Code that writes
+# itself also on pages written over and over (slots=4), which would be checked (engine/shadow/watch.h)
+# if it did not write the rest of the block it runs in.
 fuzz_isa=sse
 grep -qw avx2 /proc/cpuinfo && fuzz_isa=avx2
 grep -qw avx512f /proc/cpuinfo && fuzz_isa=avx512
 # XSAVE's family apart, with the 64-bit code's xmm8-15 zero: where an XRSTOR leaves SSE or AVX
 # state initial, the worker keeps it in use for the 64-bit code's registers that are not zero.
-for fuzz in "shadow-compat-fuzz seed=1 count=400 isa=$fuzz_isa skip=int80,smc,xsave" \
-    "shadow-compat-fuzz-xsave seed=2 count=300 isa=$fuzz_isa only=fpenv,xsave xhigh=zero"; do
+for fuzz in "shadow-compat-fuzz seed=1 count=400 isa=$fuzz_isa skip=int80,xsave" \
+    "shadow-compat-fuzz-xsave seed=2 count=300 isa=$fuzz_isa only=fpenv,xsave xhigh=zero" \
+    "shadow-compat-fuzz-smc seed=3 count=300 isa=$fuzz_isa only=smc slots=4"; do
     # shellcheck disable=SC2086
     set -- $fuzz
     test_name=$1
