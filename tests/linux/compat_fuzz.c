@@ -835,29 +835,22 @@ static int u_x87(void) {
 static uint32_t image_address(unsigned size, unsigned align) {
     return (DATA_BASE + 0x1000u + below(0xe000u - size)) & ~(align - 1);
 }
-// Clears the x87 instruction pointer an image holds at `at` (FIP, the address of the last x87
-// instruction): the worker's is where the translated code was, a deviation of its own
-// (runtime/refactor/05-engine.md).
-static void clear_fip(uint32_t at) { b(0xc7), b(0x05), d32(at), d32(0); }
 static int u_fpenv(void) {
     uint32_t addr;
     switch (below(3)) {
     case 0:
         addr = image_address(28, 4);
         b(0xd9), b(0x35), d32(addr); // FNSTENV
-        clear_fip(addr + 12);
         if (chance(50)) b(0xd9), b(0x25), d32(addr); // FLDENV
         return 1;
     case 1:
         addr = image_address(108, 4);
         b(0xdd), b(0x35), d32(addr); // FNSAVE
-        clear_fip(addr + 12);
         if (chance(50)) b(0xdd), b(0x25), d32(addr); // FRSTOR
         return 1;
     default:
         addr = image_address(512, 16);
         b(0x0f), b(0xae), b(0x05), d32(addr); // FXSAVE
-        clear_fip(addr + 8);
         if (chance(50)) b(0x0f), b(0xae), b(0x0d), d32(addr); // FXRSTOR
         return 1;
     }
@@ -875,7 +868,6 @@ static int u_xsave(void) {
     unsigned kind = below(3);
     if (kind == 2) b(0x0f), b(0xc7), b(0x25), d32(addr); // XSAVEC
     else b(0x0f), b(0xae), b(kind ? 0x35 : 0x25), d32(addr); // XSAVEOPT, XSAVE
-    clear_fip(addr + 8);
     if (chance(60)) {
         if (chance(30)) mov_imm(EAX, rnd() & all);
         b(0x0f), b(0xae), b(0x2d), d32(addr); // XRSTOR
@@ -1746,6 +1738,7 @@ static struct {
     int sig, code;
     uint64_t addr, trapno, err, rip, flags, cs, gpr[8], high[8];
     uint8_t xhigh[8][16];
+    uint64_t fip; // the x87's last instruction pointer in the frame
 } fz_fault;
 
 static void on_signal(int sig, siginfo_t *info, void *context) {
@@ -1763,8 +1756,10 @@ static void on_signal(int sig, siginfo_t *info, void *context) {
     for (int i = 0; i < 8; ++i) fz_fault.gpr[i] = (uint64_t)g[order[i]];
     static const int high[8] = {REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
     for (int i = 0; i < 8; ++i) fz_fault.high[i] = (uint64_t)g[high[i]];
-    if (uc->uc_mcontext.fpregs)
+    if (uc->uc_mcontext.fpregs) {
         for (int i = 0; i < 8; ++i) memcpy(fz_fault.xhigh[i], &uc->uc_mcontext.fpregs->_xmm[8 + i], 16);
+        fz_fault.fip = uc->uc_mcontext.fpregs->rip;
+    }
     fz_running = 0;
     siglongjmp(fz_jump, 1);
 }
@@ -1851,13 +1846,14 @@ static void run_case(uint64_t seed, unsigned index) {
                    : eip,
                (unsigned long)fz_fault.cs, (unsigned long)fz_fault.flags);
         for (int i = 0; i < 8; ++i) printf(" %08x", (uint32_t)fz_fault.gpr[i]);
-        printf(" d %016llx s %016llx hi %#x\n", (unsigned long long)data, (unsigned long long)stack, bad);
+        uint32_t fip = (uint32_t)fz_fault.fip, base = (uint32_t)(uintptr_t)slot;
+        printf(" d %016llx s %016llx hi %#x fip %s%#x\n", (unsigned long long)data, (unsigned long long)stack, bad,
+               fip >= base && fip < base + CODE_SLOT ? "+" : "", fip >= base && fip < base + CODE_SLOT ? fip - base : fip);
         return;
     }
     const uint32_t *gpr = (const uint32_t *)(uintptr_t)OUT(OUT_GPR);
     uint8_t fx[0x74];
     memcpy(fx, (void *)(uintptr_t)OUT(OUT_FX), sizeof fx);
-    memset(fx + 12, 0, 16); // FIP, FCS, FOP, FDP, FDS: where the last x87 instruction was
     uint64_t fxh = fnv(fx, sizeof fx, 0xcbf29ce484222325ull);
     uint64_t vec = fnv((void *)(uintptr_t)OUT(OUT_VEC), 0x240, 0xcbf29ce484222325ull);
     unsigned bad = 0;

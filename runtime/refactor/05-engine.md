@@ -244,7 +244,8 @@ the whole of it, and what is still missing:
 - **偏差**：段界限和 FS、GS 以外的段基址不起作用，DS 为空选择子时照常访问；16 位寻址（32 位代码里的 0x67）和 66 前缀的栈操作、近转移是 SIGILL。
 - **32 位代码看不到的寄存器**：xmm8–15、ymm8–15 与 zmm8–15 的高位、zmm16–31 属于 64 位代码（Wine 的）。VZEROUPPER、VZEROALL 降为 xmm0–7 上的 VEX.128 指令；FXSAVE、XSAVE、XSAVEOPT、XSAVEC 由引擎让 CPU 对镜像副本执行，再还原 32 位代码不写的字节；FXRSTOR、XRSTOR 加载后保留这些寄存器（`keep_wide_registers`）。VEX/EVEX 的 W 在 32 位代码里对通用寄存器宽度无效的指令（BMI1/2、VMOVD、VPINSRD、VPEXTRD、转换）降低时清掉 W。
 - **自修改代码**：写到正在执行的块中当前指令之后的代码时，该页的代码作废，写指令从头单独重跑（`X86ThreadState.single_rip`），之后的代码按新字节翻译，与 CPU 一致。已转为"进入时校验"的页（watch.h）不触发写故障，这种写要到下次进入块才生效。
-- **已知差别**：FNSTENV、FNSAVE、FXSAVE、XSAVE 镜像里的 FIP 是翻译后代码的地址；PUSHFD、POPFD 经 PUSHFQ、POPFQ，会多写 ESP 以下 4 字节（Linux 语义下 ESP 以下不归程序，只在 ESP 恰在页首上方 4 字节时可能多一次缺页）；XRSTOR 把 SSE/AVX 状态初始化而 64 位代码的宽寄存器非零时，该部件记为在用（CPU 记为初始），之后的 XSAVE 会写出这个部件；TF 单步不支持（引擎丢弃客户设的 TF）；`INT 0x80` 只答 set_thread_area。
+- **已知差别**：64 位代码原样执行的 FXSAVE、XSAVE（glibc 惰性绑定每次都用，留在快路径上）镜像里的 FIP 是翻译后代码的地址（信号帧、FNSTENV、FNSAVE 和 32 位代码的这些镜像是客户指令的地址：`x86_shadow_guest_fip`）；PUSHFD、POPFD 经 PUSHFQ、POPFQ，会多写 ESP 以下 4 字节（Linux 语义下 ESP 以下不归程序，只在 ESP 恰在页首上方 4 字节时可能多一次缺页）；XRSTOR 把 SSE/AVX 状态初始化而 64 位代码的宽寄存器非零时，该部件记为在用（CPU 记为初始），之后的 XSAVE 会写出这个部件；`INT 0x80` 只答 set_thread_area。
+- **TF 单步**：客户的 TF 在 `X86ThreadState.guest_tf`，翻译后的代码不带 TF 运行（POPF 弹出带 TF 的值时交给引擎）。TF 置位时引擎一次翻译一条指令（瞬时块），执行完发 SIGTRAP（TRAP_TRACE，trapno 1，si_addr 为下一条），PUSHF、POPF 由引擎读写 TF，REP 串指令每次迭代陷阱一次，SYSCALL 和 INT 0x80 之后不陷阱（与 Linux 一致）；64 位和 32 位代码相同（`tests/linux/step.c`）。
 - **差分测试**：`tests/linux/compat_fuzz.c` 按种子生成随机 32 位代码，宿主内核原生执行与 worker 翻译执行逐例比对寄存器、标志、x87/向量状态、写过的内存、64 位侧寄存器与信号帧；`trunc=`、`dump`、`data` 把差别缩小到一个单元。
 - **测试**：`tests/linux/compat.c`（算术、栈、间接转移、字符串、老指令、x87/SSE、LOOP、经 FS 的 TLS、32 位代码里的故障和信号、自修改代码、32 位与 64 位互调）先在宿主内核上原生跑，worker 的输出逐行比对（`tests/linux/run.sh` 的 `shadow-compat`，宿主 CPU 和 x86-64-v2 各一遍）；`tests/linux/escape.c` 的 `far_jmp_compat` 现在是一次往返。
 

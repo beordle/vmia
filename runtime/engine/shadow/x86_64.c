@@ -1039,7 +1039,7 @@ static int recycle_locked(void);
 static X86Block *translate_locked(X86ThreadState *state, uint64_t guest_rip, int *failed) {
     *failed = 0;
     // Another thread translates it: the block, once there, with the memory as it was.
-    while (shadow_translation_wait_for(&engine.translations, guest_rip)) {
+    while (state->single_rip != guest_rip && shadow_translation_wait_for(&engine.translations, guest_rip)) {
         X86Block *b = find_block(guest_rip);
         if (b) return b;
     }
@@ -1085,6 +1085,7 @@ static X86Block *translate_locked(X86ThreadState *state, uint64_t guest_rip, int
     size_t bank_idx = space->bank;
     X86TranslateRequest req = block_request(bank_idx, space->code, guest_rip, avail, immutable, checked);
     req.single_instruction = single;
+    req.step = single && state->guest_tf;
     req.cell_top = space->cells;
     req.max_code_bytes = space->code_end - space->code;
     unsigned char source[X86_CHECK_MAX_GUEST_BYTES];
@@ -1352,7 +1353,7 @@ static int recycle_locked(void) {
 // The block at guest_rip, translated if needed, for `state`. A guest fault when guest_rip is not
 // executable. NULL, with the locks let go, to look again (translate_locked).
 static X86Block *find_or_translate_locked(X86ThreadState *state, uint64_t guest_rip, const char *how) {
-    X86Block *b = find_block(guest_rip);
+    X86Block *b = state->single_rip == guest_rip ? NULL : find_block(guest_rip); // one instruction, anew
     if (b) return b;
     size_t avail = 0;
     unsigned perms = 0;
@@ -1382,6 +1383,7 @@ static X86Block *find_or_translate_locked(X86ThreadState *state, uint64_t guest_
 enum {
     LINUX_SIGILL = 4,
     LINUX_SIGTRAP = 5,
+    LINUX_TRAP_TRACE = 2,
     LINUX_SIGBUS = 7,
     LINUX_SIGFPE = 8,
     LINUX_SIGSEGV = 11,
@@ -1412,6 +1414,7 @@ static int guest_mapped(uint64_t address) {
 // state holds, to the host, which enters the guest's handler or ends the process.
 static void raise_guest_signal(X86ThreadState *state, X86ShadowSignal signal) {
     signal.precise = 1;
+    x86_shadow_guest_fip(state); // as the signal frame shows it
     engine.host.safe_point(state, &signal);
 }
 
@@ -1612,7 +1615,21 @@ static uintptr_t continue_learning(X86ThreadState *state, uintptr_t patch_site, 
     // The epoch of the code the branch is in, which the thread ran since it last left the engine:
     // continue_unlocked, and leave_locked, give the thread the current one.
     uint64_t ran = state->epoch;
-    if (!on_compat_cpu(state)) {
+    // The guest single-steps (its TF): a SIGTRAP after each instruction that ran with TF set at its
+    // start, as Linux sends it for the CPU's #DB (si_addr the next instruction's), then the next
+    // instruction alone (X86ThreadState.single_rip, X86TranslateRequest.step).
+    if (state->step_pending) {
+        state->step_pending = 0;
+        raise_guest_signal(state, (X86ShadowSignal){.signal = LINUX_SIGTRAP, .code = LINUX_TRAP_TRACE,
+                                                    .address = state->saved_rip, .has_trap = 1, .trapno = 1});
+        patch_site = learn_jump = 0;
+    }
+    if (state->guest_tf && !on_compat_cpu(state)) {
+        state->step_pending = 1;
+        state->single_rip = thread_block_id(state);
+        patch_site = learn_jump = 0;
+    }
+    if (!on_compat_cpu(state) && !state->single_rip) {
         uintptr_t pc = continue_unlocked(state);
         if (pc && (patch_site || learn_jump))
             link_if_free(ran, thread_block_id(state), pc, patch_site, learn_jump, link_jump);
@@ -1889,19 +1906,58 @@ int x86_shadow_catch_exception(X86ThreadState *state, GuestContext *regs, const 
 // fault was not at the start of an instruction's translation (there the registers need not be the
 // guest's), or when the block is gone. Translates the block again, with the request that made it,
 // to find its instructions.
+// The block whose code holds host PC `pc`: a kept one, the transient one, or (`forgotten`) one
+// forgotten since a thread entered it that can be translated again (from the bytes it was made from,
+// X86Block.source, or the guest's code as it is now, which must still be there). Called with the
+// engine's lock held.
+static const X86Block *block_holding_locked(uintptr_t pc, int forgotten) {
+    for (const X86Block *b = engine.all_blocks; b; b = b->next_all)
+        if (pc - (b->shadow_pc - X86_BLOCK_HEADER_BYTES) < b->code_bytes) return b;
+    const X86Block *transient = &engine.transient;
+    if (transient->code_bytes && pc - (transient->shadow_pc - X86_BLOCK_HEADER_BYTES) < transient->code_bytes)
+        return transient;
+    size_t avail = 0;
+    unsigned perms;
+    for (const X86Block *b = engine.forgotten; forgotten && b; b = b->next_all)
+        if (pc - (b->shadow_pc - X86_BLOCK_HEADER_BYTES) < b->code_bytes &&
+            (b->source || (exec_region(b->guest_rip, &avail, &perms) && avail >= b->guest_bytes)))
+            return b;
+    return NULL;
+}
+
+// Translates `found` again, with the request that made it, for its instructions' boundaries and
+// its fault fixups (either may be NULL): 0, or -1.
+static int translate_again_locked(const X86Block *found, X86InsnBoundary *boundaries, X86FaultFixup *fixups,
+                                  X86TranslateResult *res) {
+    size_t bank_idx = 0;
+    while (bank_idx < engine.bank_count && found->shadow_pc - (uintptr_t)engine.banks[bank_idx] >= X86_BANK_BYTES)
+        ++bank_idx;
+    if (bank_idx == engine.bank_count) return -1;
+    uintptr_t base = found->shadow_pc - X86_BLOCK_HEADER_BYTES;
+    X86TranslateRequest req =
+        block_request(bank_idx, base, found->guest_rip, found->guest_bytes, found->immutable, found->checked);
+    if (found->source) req.bytes = found->source;
+    req.single_instruction = found->single;
+    req.boundaries = boundaries;
+    req.fixups = fixups;
+    if (x86_64_translate_block(&req, res)) return -1;
+    free(res->code);
+    return 0;
+}
+
+// The guest instruction whose translation faulted at host PC `pc`, and the guest RIP the fault is
+// reported at: the instruction's, or the next one's for a trap reported `after` it. 0 when the
+// fault was not at the start of an instruction's translation (there the registers need not be the
+// guest's), or when the block is gone. Translates the block again, with the request that made it,
+// to find its instructions.
 static int find_instruction(X86ThreadState *state, uintptr_t pc, int after, uint64_t *guest_rip) {
     x86_shadow_lock();
-    const X86Block *found = NULL;
     // Code the engine emptied for reuse since the thread ran it is gone (recycle_locked).
     if (!code_alive(state->epoch, pc)) {
         x86_shadow_unlock();
         return 0;
     }
-    for (const X86Block *b = engine.all_blocks; b && !found; b = b->next_all)
-        if (pc - (b->shadow_pc - X86_BLOCK_HEADER_BYTES) < b->code_bytes) found = b;
-    const X86Block *transient = &engine.transient;
-    if (!found && transient->code_bytes && pc - (transient->shadow_pc - X86_BLOCK_HEADER_BYTES) < transient->code_bytes)
-        found = transient;
+    const X86Block *found = block_holding_locked(pc, 0);
     // The check of a block of a checked page read code the guest unmapped meanwhile (the block is
     // forgotten by then): the first instruction's fault, once the guest registers the check set
     // aside are back (X86_CHECK_SPILL).
@@ -1924,68 +1980,72 @@ static int find_instruction(X86ThreadState *state, uintptr_t pc, int after, uint
         return 1;
     }
     // A block forgotten since the thread entered it (code that changed, forget_block): translated
-    // again from the bytes it was made from (X86Block.source), which forget_block kept; without
-    // them (no memory), from the guest's code as it is now, which must still be there, and gives
-    // the block's boundaries only where the change left the bytes before the instruction alone.
-    size_t avail = 0;
-    unsigned perms;
-    for (const X86Block *b = engine.forgotten; b && !found; b = b->next_all)
-        if (pc - (b->shadow_pc - X86_BLOCK_HEADER_BYTES) < b->code_bytes &&
-            (b->source || (exec_region(b->guest_rip, &avail, &perms) && avail >= b->guest_bytes)))
-            found = b;
-    size_t bank_idx = 0;
-    while (found && bank_idx < engine.bank_count &&
-           found->shadow_pc - (uintptr_t)engine.banks[bank_idx] >= X86_BANK_BYTES)
-        ++bank_idx;
+    // again from the bytes it was made from, which gives the block's boundaries only where the
+    // change left the bytes before the instruction alone.
+    if (!found) found = block_holding_locked(pc, 1);
     int precise = 0;
-    if (found && bank_idx < engine.bank_count) {
-        X86InsnBoundary boundaries[X86_MAX_BLOCK_INSNS + 1];
-        X86FaultFixup fixups[X86_MAX_BLOCK_FIXUPS];
-        uintptr_t base = found->shadow_pc - X86_BLOCK_HEADER_BYTES;
-        X86TranslateRequest req =
-            block_request(bank_idx, base, found->guest_rip, found->guest_bytes, found->immutable, found->checked);
-        if (found->source) req.bytes = found->source;
-        req.single_instruction = found->single;
-        req.boundaries = boundaries;
-        req.fixups = fixups;
-        X86TranslateResult res;
-        if (!x86_64_translate_block(&req, &res)) {
-            free(res.code);
-            size_t offset = pc - base;
-            for (size_t i = 0; i + 1 < res.boundary_count && !precise; ++i) {
-                const X86InsnBoundary *at = &boundaries[i], *next = &boundaries[i + 1];
-                size_t guest_length = (size_t)next->guest_offset - at->guest_offset;
-                if (!after && at->shadow_offset == offset) {
-                    *guest_rip = block_start(found) + at->guest_offset;
-                    precise = 1;
-                } else if (after && at->shadow_offset + guest_length == offset &&
-                           (size_t)next->shadow_offset - at->shadow_offset == guest_length) {
-                    // A trap of an instruction copied as it is: the guest's registers are past it.
-                    *guest_rip = block_start(found) + next->guest_offset;
-                    precise = 1;
-                }
-            }
-            // Inside an instruction's translation, where it accesses the guest's memory with guest
-            // registers set aside (X86FaultFixup): those come back, and RSP is the guest's.
-            for (size_t i = 0; i < res.fixup_count && !precise && !after; ++i) {
-                const X86FaultFixup *f = &fixups[i];
-                if (f->shadow_offset != offset) continue;
-                uint64_t *regs = &state->saved_rax; // rax to r15, in encoding order
-                for (unsigned r = 0; r < f->restore_count; ++r) {
-                    const X86FixupRestore *from = &f->restore[r];
-                    uint64_t value;
-                    if (from->in_stage) value = state->stage[from->disp];
-                    else memcpy(&value, (const void *)(uintptr_t)(state->saved_rsp + (uint64_t)(int64_t)from->disp), 8);
-                    regs[from->reg] = value;
-                }
-                state->saved_rsp += (uint64_t)(int64_t)f->rsp_adjust;
-                *guest_rip = block_start(found) + f->guest_offset;
+    X86InsnBoundary boundaries[X86_MAX_BLOCK_INSNS + 1];
+    X86FaultFixup fixups[X86_MAX_BLOCK_FIXUPS];
+    X86TranslateResult res;
+    if (found && !translate_again_locked(found, boundaries, fixups, &res)) {
+        size_t offset = pc - (found->shadow_pc - X86_BLOCK_HEADER_BYTES);
+        for (size_t i = 0; i + 1 < res.boundary_count && !precise; ++i) {
+            const X86InsnBoundary *at = &boundaries[i], *next = &boundaries[i + 1];
+            size_t guest_length = (size_t)next->guest_offset - at->guest_offset;
+            if (!after && at->shadow_offset == offset) {
+                *guest_rip = block_start(found) + at->guest_offset;
+                precise = 1;
+            } else if (after && at->shadow_offset + guest_length == offset &&
+                       (size_t)next->shadow_offset - at->shadow_offset == guest_length) {
+                // A trap of an instruction copied as it is: the guest's registers are past it.
+                *guest_rip = block_start(found) + next->guest_offset;
                 precise = 1;
             }
+        }
+        // Inside an instruction's translation, where it accesses the guest's memory with guest
+        // registers set aside (X86FaultFixup): those come back, and RSP is the guest's.
+        for (size_t i = 0; i < res.fixup_count && !precise && !after; ++i) {
+            const X86FaultFixup *f = &fixups[i];
+            if (f->shadow_offset != offset) continue;
+            uint64_t *regs = &state->saved_rax; // rax to r15, in encoding order
+            for (unsigned r = 0; r < f->restore_count; ++r) {
+                const X86FixupRestore *from = &f->restore[r];
+                uint64_t value;
+                if (from->in_stage) value = state->stage[from->disp];
+                else memcpy(&value, (const void *)(uintptr_t)(state->saved_rsp + (uint64_t)(int64_t)from->disp), 8);
+                regs[from->reg] = value;
+            }
+            state->saved_rsp += (uint64_t)(int64_t)f->rsp_adjust;
+            *guest_rip = block_start(found) + f->guest_offset;
+            precise = 1;
         }
     }
     x86_shadow_unlock();
     return precise;
+}
+
+// The x87's last instruction pointer (FIP) in the thread state's image, which the CPU set to the
+// translated code's address, becomes the guest instruction's whose translation that is (the last
+// that starts at or before it), as the guest's images and signal frames show it. An FIP that is
+// not translated code's (the guest's own, loaded with FLDENV or FXRSTOR, or none) stays.
+void x86_shadow_guest_fip(X86ThreadState *state) {
+    unsigned char *image = x86_xsave_area(state);
+    uint64_t xstate_bv, fip;
+    memcpy(&xstate_bv, image + 512, 8);
+    memcpy(&fip, image + 8, 8); // FXSAVE64's layout: a 64-bit FIP
+    if (!(xstate_bv & 1) || !in_bank((uintptr_t)fip)) return;
+    x86_shadow_lock();
+    const X86Block *found = block_holding_locked((uintptr_t)fip, 1);
+    X86InsnBoundary boundaries[X86_MAX_BLOCK_INSNS + 1];
+    X86TranslateResult res;
+    uint64_t guest = 0;
+    if (found && !translate_again_locked(found, boundaries, NULL, &res)) {
+        size_t offset = (uintptr_t)fip - (found->shadow_pc - X86_BLOCK_HEADER_BYTES);
+        for (size_t i = 0; i + 1 < res.boundary_count && boundaries[i].shadow_offset <= offset; ++i)
+            guest = block_start(found) + boundaries[i].guest_offset;
+    }
+    x86_shadow_unlock();
+    if (guest) memcpy(image + 8, &guest, 8);
 }
 
 // ELFRUN_SHADOW_FAULTS: each fault of translated code the engine hands to the guest goes to stderr,
@@ -2031,9 +2091,8 @@ static void trace_fault(const X86ThreadState *state, uintptr_t pc, const X86Shad
 
 // The block whose code holds `pc`, and the request that made it (find_instruction).
 static const X86Block *block_at_locked(uintptr_t pc, X86TranslateRequest *req) {
-    const X86Block *found = NULL;
-    for (const X86Block *b = engine.all_blocks; b && !found; b = b->next_all)
-        if (pc - (b->shadow_pc - X86_BLOCK_HEADER_BYTES) < b->code_bytes) found = b;
+    const X86Block *found = block_holding_locked(pc, 0);
+    if (found && found->transient) found = NULL;
     size_t bank_idx = 0;
     while (found && bank_idx < engine.bank_count &&
            found->shadow_pc - (uintptr_t)engine.banks[bank_idx] >= X86_BANK_BYTES)
@@ -2120,6 +2179,7 @@ int x86_shadow_divert_threads(void) {
 }
 
 uintptr_t x86_64_shadow_safe_point(X86ThreadState *state) {
+    x86_shadow_guest_fip(state); // as a signal frame the host may build shows it
     if (state->fault_pc) {
         X86ShadowSignal signal = {.signal = state->fault_signal, .code = state->fault_code,
                                   .address = state->fault_address, .after = state->fault_after,
@@ -2432,7 +2492,7 @@ void x86_shadow_save_context(GuestContext *regs, X86ThreadState *state) {
         .r12 = high[4], .r13 = high[5], .r14 = high[6], .r15 = high[7],
         .rdi = state->saved_rdi, .rsi = state->saved_rsi, .rbp = state->saved_rbp, .rbx = state->saved_rbx,
         .rdx = state->saved_rdx, .rax = state->saved_rax, .rcx = state->saved_rcx, .rsp = state->saved_rsp,
-        .rip = state->saved_rip, .rflags = state->saved_rflags,
+        .rip = state->saved_rip, .rflags = state->saved_rflags | (state->guest_tf ? RFLAGS_TF : 0),
         .cs = state->segment_selectors[1], .ss = state->segment_selectors[2],
         .fs = state->segment_selectors[4], .gs = state->segment_selectors[5],
         .compat_mode = 1,
@@ -2457,8 +2517,12 @@ void x86_shadow_load_context(X86ThreadState *state, const GuestContext *regs) {
     state->saved_rax = regs->rax;
     state->saved_rcx = regs->rcx;
     state->saved_rsp = regs->rsp;
+    // A context elsewhere (a signal's handler, a sigreturn) is not after the instruction the guest
+    // stepped. TF is the guest's own (guest_tf), which translated code runs without.
+    if (regs->rip != state->saved_rip) state->step_pending = 0;
     state->saved_rip = regs->rip;
-    state->saved_rflags = regs->rflags;
+    state->guest_tf = (regs->rflags & RFLAGS_TF) != 0;
+    state->saved_rflags = regs->rflags & ~(uint64_t)RFLAGS_TF;
     if (regs->cs) state->segment_selectors[1] = regs->cs;
     if (state->segment_selectors[1] == X86_USER32_CS) memcpy(state->compat_high, &regs->r8, sizeof(state->compat_high));
 }
@@ -2470,6 +2534,8 @@ static void load_host_registers(X86ThreadState *state, const GuestContext *regs)
     uint16_t cs = state->segment_selectors[1];
     GuestContext guest = *regs;
     guest.cs = cs;
+    // The host's TF is the engine's (x86_shadow_steer): the guest's stays.
+    guest.rflags = (guest.rflags & ~(uint64_t)RFLAGS_TF) | (state->guest_tf ? RFLAGS_TF : 0);
     if (cs == X86_USER32_CS) memcpy(&guest.r8, state->compat_high, sizeof(state->compat_high));
     x86_shadow_load_context(state, &guest);
 }

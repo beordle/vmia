@@ -54,6 +54,9 @@ enum {
     // RFLAGS bits a 64-bit process changes with IRET or POPF: CF PF AF ZF SF DF OF NT AC ID. TF is
     // the engine's (it drops the guest's), the rest the kernel's.
     USER_FLAGS = 0x244dd5,
+    RFLAGS_TF = 0x100,
+    RFLAGS_RF = 0x10000,
+    RFLAGS_VM = 0x20000,
     XSTATE_PKRU = 1 << 9,
 };
 
@@ -174,6 +177,8 @@ static int decode_at(Insn *insn, uint64_t rip, size_t length, X86SystemOp op) {
         X86CompatKind kind = compat ? x86_compat_kind(&insn->d) : X86_COMPAT_INVALID;
         return kind == X86_COMPAT_EMULATED || kind == X86_COMPAT_ENTER ? 0 : -1;
     }
+    if (op == X86_SYSTEM_PUSHF || op == X86_SYSTEM_POPF)
+        return !insn->d.has_vex && insn->d.map == 0 && insn->d.opcode == (op == X86_SYSTEM_PUSHF ? 0x9cu : 0x9du) ? 0 : -1;
     return x86_insn_system(&insn->d) == op ? 0 : -1;
 }
 
@@ -257,6 +262,7 @@ static void interrupt_return(Insn *insn) {
     }
     uint64_t rsp = compat ? stack_address(state, state->saved_rsp + 3 * width) : frame[3];
     state->saved_rflags = (state->saved_rflags & ~(uint64_t)USER_FLAGS) | (frame[2] & USER_FLAGS);
+    state->guest_tf = (frame[2] & RFLAGS_TF) != 0;
     set_code_segment(state, (uint16_t)frame[1], frame[0]);
     state->saved_rsp = rsp;
 }
@@ -608,7 +614,8 @@ static void interrupt(Insn *insn) {
     switch (vector) {
     case 3: raise_at(insn, LINUX_SIGTRAP, LINUX_SI_KERNEL, 0, 1); return;
     case 4: raise_trap(insn, TRAP_OF, 1); return;
-    case 0x80:
+    case 0x80: // as SYSCALL, no single-step trap after it (x86_64_shadow_handle_syscall)
+        insn->state->step_pending = 0;
         insn->state->saved_rax = x86_shadow_compat_syscall(insn->state);
         insn->state->saved_rip = insn->next;
         return;
@@ -763,6 +770,7 @@ static void vector_image(Insn *insn, unsigned group, int xsavec) {
     unsigned char original[X86_XSAVE_BYTES];
     if (read_guest(insn, address, image, size)) return;
     memcpy(original, image, size);
+    x86_shadow_guest_fip(state);
     store_extended(state, fx ? IMAGE_FXSAVE : xsavec ? IMAGE_XSAVEC : group == 6 ? IMAGE_XSAVEOPT : IMAGE_XSAVE, rfbm,
                    image);
     // What 32-bit code's leaves as it was: xmm8-15, the upper halves of ymm8-15 and zmm8-15, zmm16-31.
@@ -930,6 +938,61 @@ static void compat_instruction(Insn *insn) {
     }
 }
 
+// FNSTENV (D9 /6) and FNSAVE (DD /6), 14 or 28 and 94 or 108 bytes: the CPU stores the thread
+// state's x87 environment, its instruction pointer the guest's (x86_shadow_guest_fip), and then masks
+// the exceptions (FNSTENV) or initializes the FPU (FNSAVE), which the thread state then has, once
+// the guest's memory took the image.
+static void store_fpu_environment(Insn *insn) {
+    X86ThreadState *state = insn->state;
+    int save = insn->d.opcode == 0xdd, o16 = insn->d.has_66;
+    size_t size = save ? (o16 ? 94 : 108) : (o16 ? 14 : 28);
+    uint64_t address = x86_insn_operand_address(&insn->d, insn->raw, state, insn->next);
+    x86_shadow_guest_fip(state);
+    _Alignas(64) unsigned char after[X86_XSAVE_BYTES];
+    unsigned char image[108];
+    memcpy(after, x86_xsave_area(state), X86_XSAVE_BYTES);
+    uint32_t mxcsr, mask_low = (uint32_t)state->xsave_mask, mask_high = (uint32_t)(state->xsave_mask >> 32);
+#define STORE_AS(insn_text)                                                                                     \
+    __asm__ volatile("stmxcsr %[m]\n\tmov %[ml], %%eax\n\tmov %[mh], %%edx\n\txrstor64 (%[img])\n\t" insn_text  \
+                     " (%[out])\n\tmov %[ml], %%eax\n\tmov %[mh], %%edx\n\txsave64 (%[img])\n\tfninit\n\tldmxcsr %[m]" \
+                     : [m] "+m"(mxcsr)                                                                          \
+                     : [img] "r"(after), [out] "r"(image), [ml] "r"(mask_low), [mh] "r"(mask_high)             \
+                     : "eax", "edx", "memory", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", \
+                       "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "st", "st(1)",     \
+                       "st(2)", "st(3)", "st(4)", "st(5)", "st(6)", "st(7)")
+    if (save && o16) STORE_AS(".byte 0x66\n\tfnsave");
+    else if (save) STORE_AS("fnsave");
+    else if (o16) STORE_AS(".byte 0x66\n\tfnstenv");
+    else STORE_AS("fnstenv");
+#undef STORE_AS
+    if (access_guest(insn, address, image, size, 1)) return;
+    memcpy(x86_xsave_area(state), after, X86_XSAVE_BYTES);
+    state->saved_rip = insn->next;
+}
+
+// PUSHF and POPF with the guest's TF (X86ThreadState.guest_tf): 16 bits with 66, else 32 in 32-bit
+// code and 64 in 64-bit code. POPF changes the flags a user may (USER_FLAGS) and TF, of which a
+// 16-bit one has the low 16; PUSHF's image has RF and VM clear.
+static void push_or_pop_flags(Insn *insn, int pop) {
+    X86ThreadState *state = insn->state;
+    unsigned width = insn->d.has_66 ? 2 : in_compat(state) ? 4 : 8;
+    uint64_t value = 0;
+    if (pop) {
+        if (read_guest(insn, stack_address(state, state->saved_rsp), &value, width)) return;
+        uint64_t mask = (uint64_t)USER_FLAGS | RFLAGS_TF;
+        if (width == 2) mask &= 0xffff;
+        state->saved_rflags = (state->saved_rflags & ~mask) | (value & mask & ~(uint64_t)RFLAGS_TF);
+        state->guest_tf = (value & RFLAGS_TF) != 0;
+        state->saved_rsp = stack_address(state, state->saved_rsp + width);
+    } else {
+        value = (state->saved_rflags & ~(uint64_t)(RFLAGS_RF | RFLAGS_VM)) | (state->guest_tf ? RFLAGS_TF : 0);
+        uint64_t rsp = stack_address(state, state->saved_rsp - width);
+        if (access_guest(insn, rsp, &value, width, 1)) return;
+        state->saved_rsp = rsp;
+    }
+    state->saved_rip = insn->next;
+}
+
 void x86_shadow_system(X86ThreadState *state, uint64_t guest_rip, uint64_t info) {
     Insn insn = {.state = state};
     X86SystemOp op = (X86SystemOp)x86_trap_op(info);
@@ -955,6 +1018,9 @@ void x86_shadow_system(X86ThreadState *state, uint64_t guest_rip, uint64_t info)
     case X86_SYSTEM_RDPKRU: protection_keys(&insn, 0); return;
     case X86_SYSTEM_WRPKRU: protection_keys(&insn, 1); return;
     case X86_SYSTEM_XRSTOR: restore_extended_state(&insn); return;
+    case X86_SYSTEM_FPENV: store_fpu_environment(&insn); return;
+    case X86_SYSTEM_PUSHF: push_or_pop_flags(&insn, 0); return;
+    case X86_SYSTEM_POPF: push_or_pop_flags(&insn, 1); return;
     default: invalid_opcode(&insn); return;
     }
 }
