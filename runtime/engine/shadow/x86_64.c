@@ -1521,7 +1521,7 @@ static void trace_fault(const X86ThreadState *state, uintptr_t pc, const X86Shad
 
 // ---- Diverting threads toward safe points (x86_shadow_divert_threads) ------------------------
 //
-// (refactor/perf-shadow.md, step 11.)
+// (refactor/perf-shadow.md, step 12.)
 //
 // A host whose threads cannot be single-stepped (Windows: a single step builds an exception frame
 // below the guest's RSP) and whose blocks therefore polled for safe points at every entry pauses
