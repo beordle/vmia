@@ -610,7 +610,6 @@ static int64_t clone_thread(const uint64_t args[6]) {
     enum { SETTLS = KERNEL_CLONE_SETTLS, CHILD_CLEARTID = KERNEL_CLONE_CHILD_CLEARTID };
     uint64_t flags = args[0];
     if (args[1] < 4096 || !mapped(args[1] - 4096, 4096, GUEST_WRITE)) return -14;
-    if ((flags & SETTLS) && !user_base(args[4])) return -1;
 
     WindowsThread *child = calloc(1, sizeof(*child));
     if (!child) return -12;
@@ -1004,7 +1003,6 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
     KernelCloneArgs request = {args[0], args[1], args[2], args[3], args[4]};
     GuestContext *regs = task->regs;
     if (!regs) return -LINUX_ENOSYS;
-    if ((request.flags & KERNEL_CLONE_SETTLS) && !user_base(request.tls)) return -LINUX_EPERM;
     if (request.flags & KERNEL_CLONE_VM) return start_vfork(task, &request);
     // The fork handoff has no filter record. Refuse creating an unfiltered child.
     if (kernel_seccomp_mode(task)) return -LINUX_ENOTSUP;

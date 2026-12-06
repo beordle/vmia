@@ -35,6 +35,7 @@
 #include "core/task/task.h"
 #include "host/darwin/guest_services.h"
 #include "host/darwin/program_x86_64.h"
+#include "host/darwin/perf.h"
 #include "host/darwin/shadow_x86_64.h"
 #include "host/darwin/signal_mailbox.h"
 #include "host/darwin/unix_message.h"
@@ -63,10 +64,12 @@ static pid_t guest_session, guest_group;
 static KernelProcess process = {.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &memory};
 static KernelTask task = {.process = &process};
 static pthread_t main_thread;
+static DarwinPerfTask main_perf;
 
 typedef struct {
     KernelTask task;
     pthread_t native;
+    DarwinPerfTask perf;
     X86ThreadState state;
     DarwinX86ThreadStacks stacks;
     sigjmp_buf exit;
@@ -82,6 +85,10 @@ static void reset_shadow(int polling) {
 
 static pthread_t *native_thread(KernelTask *thread) {
     return thread == &task ? &main_thread : &((DarwinGuestThread *)thread)->native;
+}
+
+static DarwinPerfTask *perf_task(KernelTask *thread) {
+    return thread == &task ? &main_perf : &((DarwinGuestThread *)thread)->perf;
 }
 
 void darwin_x86_interrupt_thread(KernelTask *thread) {
@@ -176,6 +183,7 @@ static void end_guest_thread(KernelTask *current) {
     if (clear_child_tid && !guest_copy_out(&memory, clear_child_tid, &zero, sizeof(zero)))
         kernel_futex_wake_word(&futexes, &memory, clear_child_tid, 1);
     darwin_signal_mailbox_remove(process.pid, current->tid);
+    darwin_perf_exit(process.pid, current->tid);
     kernel_task_unlink(current);
     kernel_seccomp_clear(current);
 }
@@ -199,14 +207,14 @@ static void *start_thread(void *argument) {
 }
 
 static int64_t clone_thread(KernelTask *current, const uint64_t args[6]) {
-    if (!active_state || !args[1] || (args[0] & KERNEL_CLONE_SETTLS && args[4] >= (UINT64_C(1) << 47)))
-        return -LINUX_EINVAL;
+    if (!active_state || !args[1]) return -LINUX_EINVAL;
     int32_t tid = darwin_signal_mailbox_tid();
     if (tid < 0) return tid;
     DarwinGuestThread *thread = calloc(1, sizeof(*thread));
     if (!thread) return -LINUX_ENOMEM;
     kernel_task_clone(&thread->task, current);
     thread->task.tid = tid;
+    darwin_perf_inherit(&thread->perf, perf_task(current), current->tid);
     thread->clear_tid = args[0] & KERNEL_CLONE_CHILD_CLEARTID ? args[3] : 0;
     x86_shadow_thread_clone(&thread->state, active_state, NULL, args[1]);
     if (args[0] & KERNEL_CLONE_SETTLS) thread->state.fs_base = args[4];
@@ -352,6 +360,8 @@ static int64_t fork_guest(KernelTask *current, const uint64_t args[6]) {
     int wait_exec = (args[0] & KERNEL_CLONE_VFORK) != 0;
     int ready[2];
     if (pipe(ready)) return -linux_errno_from_posix(errno);
+    DarwinPerfTask inherited = {0};
+    darwin_perf_inherit(&inherited, perf_task(current), current->tid);
     int clear_sighand = (args[0] & KERNEL_CLONE_CLEAR_SIGHAND) != 0;
     sigset_t previous;
     if (clear_sighand) {
@@ -374,6 +384,8 @@ static int64_t fork_guest(KernelTask *current, const uint64_t args[6]) {
         if (vfork_done >= 0) close(vfork_done);
         close(ready[0]);
         vfork_done = wait_exec ? ready[1] : -1;
+        darwin_perf_after_fork();
+        *perf_task(current) = inherited;
         process.pid = current->tid = getpid();
         *native_thread(current) = pthread_self();
         kernel_seccomp_after_fork(&process, current);
@@ -497,6 +509,7 @@ static int64_t wait_guest(const uint64_t args[6]) {
     if (WIFEXITED(status) || WIFSIGNALED(status)) {
         kernel_lock_acquire(kernel_current, KSYS_LOCK_SIGNAL);
         darwin_signal_mailbox_remove(child, 0);
+        darwin_perf_exit(child, 0);
     }
     if (WIFCONTINUED(status)) status = 0xffff;
     else if (WIFSIGNALED(status)) status = darwin_darwin_to_linux_sig(WTERMSIG(status)) | (WCOREDUMP(status) ? 128 : 0);
@@ -545,6 +558,7 @@ static int64_t operation(KernelTask *current, GuestOperation op, const uint64_t 
     case GUEST_CLONE_THREAD: return clone_thread(current, args);
     case GUEST_FORK: return fork_guest(current, args);
     case GUEST_WAIT: return wait_guest(args);
+    case GUEST_PERF_EVENT_OPEN: return darwin_perf_open(current, &descriptors, args);
     case GUEST_GETRUSAGE: return resource_usage((int32_t)args[0], args[1]);
     case GUEST_YIELD: return sched_yield() < 0 ? -linux_errno_from_posix(errno) : 0;
     case GUEST_PIPE: return pipe_guest(args[0], args[1]);
@@ -601,7 +615,9 @@ uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip)
                  state->saved_r10, state->saved_r8, state->saved_r9},
         .regs = &regs,
     };
+    darwin_perf_syscall(perf_task(current), current, &call, 1, 0);
     GuestSyscallResult result = linux_x86_64_syscall(current, &host, &call);
+    darwin_perf_syscall(perf_task(current), current, &call, 0, result.value);
     if (!result.value && !result.seccomp_blocked &&
         (call.number == 59 || call.number == 105 || call.number == 113 || call.number == 117)) {
         kernel_lock_acquire(current, KSYS_LOCK_SIGNAL);
@@ -619,11 +635,13 @@ uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip)
                 siglongjmp(*guest_exit, 1);
             }
         }
+        darwin_perf_exit(process.pid, 0);
         _exit((int)result.value);
     }
     kernel_lock_release(current);
     current->regs = NULL;
     if (exec_entry.value) {
+        darwin_perf_exec(current->tid);
         x86_shadow_thread_exit(state);
         x86_shadow_thread_init(state, state->dispatch_sp, exec_entry.value, exec_stack.value);
         exec_entry.value = 0;
@@ -649,6 +667,7 @@ static const char *init_files(const char *root_path, int writable) {
     kernel_cred_start(&task);
     if (darwin_signal_mailbox_init() || darwin_signal_mailbox_start(&task, guest_session))
         return "cannot initialize cross-process Linux signals";
+    if (darwin_perf_init()) return "cannot initialize guest perf events";
     guest_fd_table_init(&descriptors);
     host_events_init(&descriptors, &kernel_block_hooks);
     if (kernel_files_init(&files, &descriptors, GUEST_X86_64, &kernel_block_hooks))
@@ -659,7 +678,7 @@ static const char *init_files(const char *root_path, int writable) {
         (dir_fs_init(&root, root_path, &kernel_block_hooks) ||
          !kernel_files_mount(&files, "/", &dir_fs_ops, &root, dir_fs_root(&root), mount_flags)))
         return "cannot mount the Linux root directory";
-    unsigned builtins = KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS;
+    unsigned builtins = KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE;
     if (root_path && *root_path) builtins |= KERNEL_BUILTIN_DEFAULT_HOSTS;
     kernel_builtin_init(&builtin, GUEST_X86_64, builtins,
                         &memory, &descriptors, random_bytes, process_id, parent_id);

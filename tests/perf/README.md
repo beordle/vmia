@@ -213,6 +213,25 @@ itself costs the host.
 -static tests/perf/jit.c -o jit`) it makes its code visible as the architecture requires
 (`DC CVAU`, `IC IVAU`) and runs the same cases on an AArch64 worker.
 
+### Threads (`mt.*`): several threads that need the translator at once
+
+What a translator that serves the threads of one process costs them when they need it together:
+new code needed by several threads, lookups its tables miss, code space that runs out. `mt.c`'s
+cases run four threads (pinned to all CPUs); the `-1t` cases run the same with one thread, the
+reference a translator that does not serialize its threads should stay near. Each is timed by the
+guest. `refactor/perf-shadow.md` step 15 has the numbers.
+
+| Case | What runs | Isolates |
+| --- | --- | --- |
+| `mt.cold`, `mt.cold-first` | `mt.c`: each round a new region of 1024 generated functions (three blocks each, code that does not change), which every thread calls once, each from a different function on; ns per function of a round (`-first`: the first round) | translation of new code that every thread needs at once |
+| `mt.poly`, `mt.poly-warmup` | `mt.c`: 131072 small functions (`-warmup`: the first call of each), then every thread calls them at random through a table of pointers; ns per call of each thread | the dispatcher's lookup of targets that the inline lookups miss |
+| `mt.recycle`, `mt.recycle-emit` | `mt.c` with four code banks of 1 MiB (`ELFRUN_SHADOW_BANKS=4:1048576`): three threads call 64 functions that never change in a loop (ns per call), one makes new regions as `mt.cold` does and runs each once (`-emit`: ns per function) | code space that fills and is reused while other threads run hot code |
+| `mt.java`, `mt.java-warmup` | `Mt.java` on the host's JDK: rounds of four pool threads running a mix of library code (formatting, regular expressions, big numbers, collections, streams); ms per round (`-warmup`: the first) | a JVM whose threads need its code, and its compilers', together |
+| `mt.node`, `mt.node-warmup` | `node_mt.js` on Alpine's node: rounds of four `worker_threads` workers running a mix of JSON, regular expressions, strings and sorting; ms per round | V8 isolates on threads of one process, each compiling its own code |
+
+A case may give its program environment of its own (`Case.env` in `workloads.py`); the
+comparators it does not concern ignore it.
+
 ## Comparators
 
 The **ratio** reported everywhere is *comparator / native* for the same case on the same machine

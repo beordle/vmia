@@ -18,6 +18,11 @@
 
 typedef struct WindowsSnapshot WindowsSnapshot;
 
+// A fork child runs in its parent's sandbox: an AppContainer, or none when the launcher started the
+// first worker in none (WindowsWorkerOptions.unsandboxed). Each snapshot records which, so that the
+// child knows what to require of itself and tells its own children.
+void windows_snapshot_set_unsandboxed(int unsandboxed);
+
 // ---- In the parent ------------------------------------------------------------------------------
 
 WindowsSnapshot *windows_snapshot_new(void);
@@ -48,6 +53,10 @@ typedef struct {
     const unsigned char *base;
     size_t size;
 } WindowsSnapshotView;
+
+// Whether the parent that wrote the snapshot in `section` ran in no sandbox: 1 or 0, or -1 when it
+// is not a snapshot. `section` stays open.
+int windows_snapshot_unsandboxed(void *section);
 
 // Maps the section the command line named. 0, or -1 when it is not a snapshot.
 int windows_snapshot_open(void *section, WindowsSnapshotView *view);

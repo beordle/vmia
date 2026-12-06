@@ -65,6 +65,9 @@ typedef struct {
     unsigned snapshot_index;
     const char *remap;
     HANDLE control;
+    // The launcher started the worker in no AppContainer (--sandbox=none), which the worker then
+    // does not require of itself or its fork children; 0: it must run in one.
+    int unsandboxed;
 } WindowsWorkerOptions;
 
 // The worker's entry points, which the launcher (host/win32/launcher.c) calls. Each worker build

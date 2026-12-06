@@ -187,6 +187,10 @@ int64_t kernel_clone_guest(KernelTask *task, const GuestHost *host, KernelCloneA
     if ((flags & KERNEL_CLONE_PARENT_SETTID) && !tid_word(memory, request.parent_tid)) return -LINUX_EFAULT;
     if ((flags & (KERNEL_CLONE_CHILD_SETTID | KERNEL_CLONE_CHILD_CLEARTID)) && !tid_word(memory, request.child_tid))
         return -LINUX_EFAULT;
+    // x86-64 CLONE_SETTLS sets FS.base. Reject an address outside the guest's
+    // low canonical range before reserving a task or creating a host child.
+    if ((flags & KERNEL_CLONE_SETTLS) && task->process->machine == GUEST_X86_64 &&
+        request.tls >= (UINT64_C(1) << 47)) return -LINUX_EPERM;
     if (kernel_process_table(task->process)) {
         CloneHost clone = {host};
         return kernel_clone_task(task, &request, kind, create_task, &clone);
@@ -963,6 +967,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 232: return (GuestSyscallResult){.value = operate(task, host, GUEST_MINCORE, args)};
     case 233: return (GuestSyscallResult){.value = operate(task, host, GUEST_MADVISE, args)};
     case 240: return (GuestSyscallResult){.value = kernel_rt_tgsigqueueinfo(task, args[0], args[1], args[2], args[3])};
+    case 241: return (GuestSyscallResult){.value = operate(task, host, GUEST_PERF_EVENT_OPEN, args)};
     case 242: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCEPT4, args)};
     case 260: return (GuestSyscallResult){.value = identity(task, host, GUEST_WAIT, args)};
     case 261: {
@@ -1241,6 +1246,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 295: return (GuestSyscallResult){.value = io_vectors_at(task, host, args, 0, 0)};
     case 296: return (GuestSyscallResult){.value = io_vectors_at(task, host, args, 1, 0)};
     case 297: return (GuestSyscallResult){.value = kernel_rt_tgsigqueueinfo(task, args[0], args[1], args[2], args[3])};
+    case 298: return (GuestSyscallResult){.value = operate(task, host, GUEST_PERF_EVENT_OPEN, args)};
     case 302: return (GuestSyscallResult){.value = prlimit_guest(task, host, args)};
     case 316: return (GuestSyscallResult){.value = operate(task, host, GUEST_RENAMEAT, args)};
     case 318: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETRANDOM, args)};
