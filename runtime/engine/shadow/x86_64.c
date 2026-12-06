@@ -115,15 +115,17 @@ static struct {
     // bank, unless a test asks for less (ELFRUN_SHADOW_BANKS, x86_shadow_init) to run out soon.
     size_t bank_limit;
     size_t bank_code_limit;
-    // The banks the engine is emptying for reuse (recycle_locked), which take no code meanwhile.
+    // The bank the engine is emptying for reuse (recycle_locked), which takes no code meanwhile,
+    // and the last epoch whose code of each bank was retired (code_alive), 0 for none.
     unsigned char bank_retired[X86_MAX_BANKS];
+    uint64_t bank_retired_epoch[X86_MAX_BANKS];
 
     // Reuse of code space. Threads leave the engine for translated code with the epoch they
     // may run code of (X86ThreadState.epoch, .running, set under the lock); retiring code
     // advances the epoch, and its space is reused once no thread runs code of an epoch that saw it.
     X86ThreadState *threads; // every thread that ran translated code, until x86_shadow_thread_exit
     uint64_t epoch;
-    uint64_t retired_epoch; // the last epoch whose code was retired, 0 for none
+    uint64_t reset_epoch; // the last epoch whose code all went with its banks (reset_all_locked)
     int recycling;
     // Threads diverted toward a safe point that have not got there (X86ThreadState.diverted):
     // while there are any, the engine links nothing, so that a thread's way out stays unlinked.
@@ -290,6 +292,7 @@ static long adopt_bank(void *mem, uintptr_t home) {
     if (engine.host.name_code) engine.host.name_code((uintptr_t)mem, X86_BANK_HEADER_BYTES, "shadow.bank.0");
     engine.bank_used[index] = engine.bank_filled[index] = X86_BANK_HEADER_BYTES;
     engine.bank_serial[index] = ++engine.serial;
+    engine.bank_retired_epoch[index] = 0;
     engine.bank_home[index] = home;
     engine.stats.bank_bytes_reserved += X86_BANK_BYTES;
     engine.stats.shadow_bytes_used += X86_BANK_HEADER_BYTES;
@@ -1134,25 +1137,50 @@ static X86Block *translate_locked(X86ThreadState *state, uint64_t guest_rip, int
 //
 // Translations of code that changes (a JIT's) are dropped and made again, and the space of the
 // dropped ones stays used: an engine that runs long enough fills every bank. Then the engine
-// empties every bank and reuses them, once no
-// thread can still be in that code or reach it:
+// empties the oldest bank (the one opened or last reused first, oldest_bank: first in, first
+// out, so that the code translated last, which threads most likely run now, stays) and reuses
+// it, once no thread can still be in its code or reach it:
 //
-// 1. Retire: the banks take no code (the code spaces cut from them are taken back, and a
-//    translation into one is made again), and every way into their blocks goes (their keys are emptied,
-//    the table is cleared, links to them are undone, cells that point to them are emptied), so a
-//    thread that leaves the engine from now on never reaches them. The epoch advances.
+// 1. Retire: the bank takes no code (the code spaces cut from it are taken back, and a
+//    translation into one is made again), and every way into its blocks goes (their keys are
+//    emptied, the table's entries for them are cleared, links to them are undone, cells that point
+//    to them are emptied), so a thread that leaves the engine from now on never reaches them. The
+//    epoch advances.
 // 2. Wait until no thread runs code of the epoch before (X86ThreadState.running and .epoch),
 //    kicking those that do (X86ShadowHost.kick: a thread in a loop of linked blocks never leaves
 //    it on its own). Threads of that epoch may have put a retired block back into a cell (they loaded it
 //    before step 1 emptied it), or into the table (they found it in its bucket before step 1 forgot
-//    it, continue_unlocked): empty the table and those cells again, which nothing fills any more,
+//    it, continue_unlocked): empty those entries and cells again, which nothing fills any more,
 //    and advance the epoch.
 // 3. Wait the same for that epoch: a thread may have loaded such a cell before it was emptied
 //    again, and read the header it points to only once the space holds other code.
-// 4. The banks are empty and take code again.
+// 4. The bank is empty and takes code again.
 //
-// The thread that does it waits with no lock held. A fault in retired code cannot be found again:
-// it is reported as not at a guest instruction (find_instruction).
+// The thread that does it waits with no lock held. Code a thread ran in an epoch before the bank's
+// retirement may be gone (code_alive): a direct branch there is not linked, and a fault there is
+// reported as not at a guest instruction (find_instruction).
+
+// The oldest of `count` banks that are not retired, by serial (bank_serial: they grow as banks are
+// opened and reused), -1 when there is none.
+static long oldest_bank(const uint64_t *serial, const unsigned char *retired, size_t count) {
+    long oldest = -1;
+    for (size_t i = 0; i < count; ++i)
+        if (!retired[i] && (oldest < 0 || serial[i] < serial[oldest])) oldest = (long)i;
+    return oldest;
+}
+
+static long bank_of(uintptr_t address) {
+    for (size_t i = 0; i < engine.bank_count; ++i)
+        if (address - (uintptr_t)engine.banks[i] < X86_BANK_BYTES) return (long)i;
+    return -1;
+}
+
+// Whether code at `address` that a thread ran in `epoch` is still there: its bank was neither
+// released (reset_all_locked) nor retired since.
+static int code_alive(uint64_t epoch, uintptr_t address) {
+    long bank = bank_of(address);
+    return epoch > engine.reset_epoch && bank >= 0 && epoch > engine.bank_retired_epoch[bank];
+}
 
 // Whether `address` is in a bank being emptied.
 static int in_retired(uintptr_t address) {
@@ -1175,12 +1203,26 @@ static void empty_retired_cells_locked(void) {
     }
 }
 
-// Step 1, for the banks marked retired.
+// Empties the lookup table's entries for blocks in a bank being emptied.
+static void empty_retired_entries_locked(void) {
+    for (size_t b = 0; b < engine.bank_count; ++b) {
+        if (!engine.bank_retired[b]) continue;
+        // Entries are distances from the table (table_entry).
+        uintptr_t from = (uintptr_t)engine.banks[b] - (uintptr_t)engine.table;
+        for (size_t i = 0; i < X86_TABLE_SIZE; ++i) {
+            uintptr_t entry = __atomic_load_n(&engine.table_entries[i], __ATOMIC_RELAXED);
+            if (entry && entry - from < X86_BANK_BYTES)
+                __atomic_compare_exchange_n(&engine.table_entries[i], &entry, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+        }
+    }
+}
+
+// Step 1, for the bank marked retired.
 static void drop_retired_locked(void) {
-    // The code spaces cut from them are taken back (space_good).
+    // The code spaces cut from it are taken back (space_good).
     for (size_t i = 0; i < engine.bank_count; ++i)
         if (engine.bank_retired[i]) engine.bank_serial[i] = ++engine.serial;
-    empty_table();
+    empty_retired_entries_locked();
     for (X86Block *b = engine.all_blocks, *next; b; b = next) {
         next = b->next_all;
         if (in_retired(b->shadow_pc)) forget_block(b);
@@ -1257,7 +1299,7 @@ static size_t reuse_retired_locked(void) {
     return freed;
 }
 
-// Every bank is full: empties them all for reuse, or waits for the thread that does so. Returns 1
+// Every bank is full: empties the oldest for reuse, or waits for the thread that does so. Returns 1
 // when there may be room now, 0 when there are no banks. Lets go of the locks meanwhile, so what
 // the caller found out under them is to be found out again.
 static int recycle_locked(void) {
@@ -1269,25 +1311,26 @@ static int recycle_locked(void) {
         }
         return 1;
     }
-    size_t retired = engine.bank_count, freed = 0;
-    if (!retired) return 0;
-    memset(engine.bank_retired, 1, retired);
+    long oldest = oldest_bank(engine.bank_serial, engine.bank_retired, engine.bank_count);
+    if (oldest < 0) return 0;
+    size_t freed = 0;
+    engine.bank_retired[oldest] = 1;
     // Atomic stores: threads read these without the lock (continue_unlocked).
     __atomic_store_n(&engine.recycling, 1, __ATOMIC_RELAXED);
     uint64_t epoch = engine.epoch;
     __atomic_store_n(&engine.epoch, epoch + 1, __ATOMIC_RELEASE);
-    engine.retired_epoch = epoch;
+    engine.bank_retired_epoch[oldest] = epoch;
     drop_retired_locked();
     wait_for_threads_locked(epoch);
     // A thread that found a retired block in its bucket before it was forgotten may have put it
     // back into the table (continue_unlocked), as one may have into a cell.
-    empty_table();
+    empty_retired_entries_locked();
     empty_retired_cells_locked();
     __atomic_store_n(&engine.epoch, epoch + 2, __ATOMIC_RELEASE);
     wait_for_threads_locked(epoch + 1);
     freed = reuse_retired_locked();
     if (engine.host.trace)
-        fprintf(stderr, "elfrun-x86-shadow: %zu banks emptied for reuse (%zu bytes)\n", retired, freed);
+        fprintf(stderr, "elfrun-x86-shadow: bank %ld emptied for reuse (%zu bytes)\n", oldest, freed);
     return 1;
 }
 
@@ -1530,7 +1573,7 @@ static void link_if_free(uint64_t ran, uint64_t rip, uintptr_t pc, uintptr_t pat
     if (!kernel_mutex_trylock(&engine.lock)) return;
     X86Block *b = find_block(rip);
     // The block may have gone meanwhile, and the branch's code with its bank (recycle_locked).
-    if (b && b->shadow_pc == pc && ran > engine.retired_epoch) {
+    if (b && b->shadow_pc == pc && code_alive(ran, patch_site ? patch_site : learn_jump)) {
         if (patch_site) link_block(patch_site, b);
         else learn_site(learn_jump, link_jump, b);
     }
@@ -1574,8 +1617,8 @@ static uintptr_t continue_learning(X86ThreadState *state, uintptr_t patch_site, 
         // The branch is in code the thread ran since it last left the engine, which may have been
         // emptied for reuse since (recycle_locked).
         if (!b->transient) publish_table_slot(rip, b->shadow_pc);
-        if (patch_site && state->epoch > engine.retired_epoch && !b->transient) link_block(patch_site, b);
-        if (learn_jump && state->epoch > engine.retired_epoch) learn_site(learn_jump, link_jump, b);
+        if (patch_site && code_alive(state->epoch, patch_site) && !b->transient) link_block(patch_site, b);
+        if (learn_jump && code_alive(state->epoch, learn_jump)) learn_site(learn_jump, link_jump, b);
         uintptr_t pc = b->shadow_pc;
         leave_locked(state);
         x86_shadow_unlock();
@@ -1772,7 +1815,7 @@ static int find_instruction(const X86ThreadState *state, uintptr_t pc, int after
     x86_shadow_lock();
     const X86Block *found = NULL;
     // Code the engine emptied for reuse since the thread ran it is gone (recycle_locked).
-    if (state->epoch <= engine.retired_epoch) {
+    if (!code_alive(state->epoch, pc)) {
         x86_shadow_unlock();
         return 0;
     }
@@ -1882,7 +1925,7 @@ static int divert_locked(X86ThreadState *state, uintptr_t pc) {
     // It got there meanwhile, or it is in the engine's code, which checks before it runs code again.
     if (!__atomic_load_n(&state->safe_point, __ATOMIC_SEQ_CST) || !__atomic_load_n(&state->running, __ATOMIC_SEQ_CST))
         return 1;
-    if (!in_bank(pc) || state->epoch <= engine.retired_epoch) return 0;
+    if (!in_bank(pc) || !code_alive(state->epoch, pc)) return 0;
     X86TranslateRequest req;
     const X86Block *b = block_at_locked(pc, &req);
     if (!b || !b->immutable || req.poll_safe_points) return 0;
@@ -2089,7 +2132,7 @@ static void reset_all_locked(void) {
     for (size_t i = 0; i < engine.bank_count; ++i) engine.host.release_code(engine.banks[i], X86_BANK_BYTES);
     __atomic_store_n(&engine.bank_count, 0, __ATOMIC_RELEASE);
     engine.stats.shadow_bytes_used = engine.stats.bank_bytes_reserved = engine.stats.bank_bytes_committed = 0;
-    engine.retired_epoch = engine.epoch;
+    engine.reset_epoch = engine.epoch;
     __atomic_store_n(&engine.epoch, engine.epoch + 1, __ATOMIC_RELEASE);
 }
 

@@ -1,10 +1,11 @@
 // A per-VMIA-run perf event source for the shadow workers. The control table and ring backing
 // are inherited by the native fork. Guest mappings expose only the selected event's ring.
 #include "perf.h"
-#include "signal_mailbox.h"
+#include "signal_mailbox_internal.h"
 #include "abi/x86_64/context.h"
 #include "core/event/perf_abi.h"
 #include "core/errno_map.h"
+#include "core/task/sys_cred.h"
 #include "core/fs/kernfs.h"
 #include "core/task/task.h"
 #include "core/task/clock.h"
@@ -459,7 +460,13 @@ static int allowed_target(KernelTask *task, int32_t tid, int32_t *pid) {
         *pid = task->process->pid;
         return 0;
     }
-    return darwin_signal_mailbox_perf_target(task, tid, pid);
+    darwin_mailbox_lock();
+    const DarwinMailboxMember *target = darwin_mailbox_member(tid);
+    int error = target ? kernel_ptrace_may_attach(kernel_task_cred(task), &target->credentials, target->dumpable)
+                       : -LINUX_ESRCH;
+    if (!error) *pid = target->pid;
+    darwin_mailbox_unlock();
+    return error;
 }
 
 int64_t darwin_perf_open(KernelTask *task, GuestFdTable *files, const uint64_t args[6]) {

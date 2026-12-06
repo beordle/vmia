@@ -2,6 +2,7 @@
 """Regression tests for the Linux ELF runtime and its host process boundary."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import errno
 import hashlib
@@ -15,6 +16,7 @@ import re
 import select
 import shutil
 import signal
+import socket
 import statistics
 import struct
 import subprocess
@@ -45,6 +47,7 @@ X86_FD_EVENTS_CASE = 'fd.epoll-eventfd-x86-64'
 VDSO_CASE = 'loader.vdso'
 GVISOR_COMMON_CASE = 'gvisor.common'
 TCP_HTTP_CASE = 'net.tcp-http'
+SOCKS_FIN_CASE = 'net.socks5-connect-fin'
 DNS_CACHE_CASE = 'net.dns-cache'
 DESKTOP_CHECKPOINT_CASES = {
     'desktop.checkpoint': 'checkpoint',
@@ -70,7 +73,7 @@ NODE_HTTP_OUTPUT = b'Linux Node HTTP loopback returned 42\n'
 PYTHON_CASES = ('python.eval', 'python.script', 'python.stdlib')
 CLI_CASES = ('cli.rg', 'cli.vim', 'cli.tmux-version', 'cli.tmux-session')
 RUNTIME_MAC_CASES = (('core.fd-table', SECCOMP_CASE, MEMFD_REOPEN_CASE, 'loader.static-pie', 'isolation.raw-open', 'isolation.inherited-fd')
-                     + ELF_JIT_CASES + (ELF_JIT_SHADOW, ELF_JIT_BATCH, ELF_JIT_READBACK, ELF_JIT_RECLAIM, FD_EVENTS_CASE, VDSO_CASE))
+                     + ELF_JIT_CASES + (ELF_JIT_SHADOW, ELF_JIT_BATCH, ELF_JIT_READBACK, ELF_JIT_RECLAIM, FD_EVENTS_CASE, VDSO_CASE, SOCKS_FIN_CASE))
 X86_TLS_CASES = {
     'thread.tls-x86-64': ('single', b'x86-64 TLS preserved\n'),
     'thread.clone-tls-x86-64': ('multi', b'x86-64 thread TLS and join OK\n'),
@@ -488,6 +491,33 @@ def run_instance_probe(binary, launcher, *arguments, environment=None):
             return run([launcher, 'run', '--instance', control, '/probe', *arguments], environment=environment)
         finally:
             clean_instances(supervisors)
+
+
+def check_socks_fin(binary, launcher):
+    def serve(listener):
+        connection, _ = listener.accept()
+        with connection, connection.makefile('rb') as incoming:
+            connection.settimeout(8)
+            require(incoming.read(3) == b'\x05\x01\x00', 'unexpected SOCKS5 greeting')
+            connection.sendall(b'\x05\x00')
+            require(incoming.read(10) == b'\x05\x01\x00\x01\xc0\x00\x02\x0e\x00\x50',
+                    'SOCKS5 CONNECT did not target the guest destination')
+            connection.sendall(b'\x05\x00\x00\x01' + bytes(6) + b'f')
+            connection.shutdown(socket.SHUT_WR)
+            require(incoming.read(1) == b'a', 'guest lost the tunnel write side after FIN')
+
+    with socket.socket() as listener, ThreadPoolExecutor(1) as workers:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(1)
+        listener.settimeout(12)
+        port = listener.getsockname()[1]
+        environment = clean_environment(VMIA_PROXY=f'socks5h://127.0.0.1:{port}')
+        for name in ('ELFRUN_EGRESS', 'ELFRUN_DNS'):
+            environment.pop(name, None)
+        server = workers.submit(serve, listener)
+        result = run_instance_probe(binary, launcher, environment=environment)
+        expect(result, 0, b'SOCKS5 FIN preserves writable readiness and delivers EOF\n')
+        server.result()
 
 
 def check_macos_tmux_session(launcher, root, timeout):
@@ -931,6 +961,10 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         expect(run(command), 0, b'UDP IPv4/IPv6 datagrams OK\n')
                     elif case == CLAUDE_INSTALL_CASE:
                         record.update(check_claude_install(worker, args.rootfs, args.dns_config))
+                    elif case == SOCKS_FIN_CASE:
+                        binary = cross_compile_pie('tcp_http.c', defines=('SOCKS_FIN_PROBE',))
+                        record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
+                        check_socks_fin(binary, worker)
                     elif case == TCP_HTTP_CASE:
                         if windows:
                             binary = args.windows_dir / 'tcp_http_x86_64.elf'
@@ -1470,7 +1504,7 @@ def main():
                                  + (ELF_JIT_SHADOW, ELF_JIT_BATCH, ELF_JIT_READBACK, ELF_JIT_RECLAIM,
                                     FIXED_ELF_CASE, CLAUDE_VERSION_CASE)
                                  + NODE_CASES + WINDOWS_NODE_CASES + PYTHON_CASES + CLI_CASES
-                                 + (FD_EVENTS_CASE, TCP_HTTP_CASE, DNS_CACHE_CASE, *DESKTOP_CHECKPOINT_CASES,
+                                 + (FD_EVENTS_CASE, TCP_HTTP_CASE, SOCKS_FIN_CASE, DNS_CACHE_CASE, *DESKTOP_CHECKPOINT_CASES,
                                     UDP_CASE, INSTANCE_CASE, VFS_INSTALL_CASE, GVISOR_COMMON_CASE, WINDOWS_ISOLATION_CASE,
                                     *GO_WORKLOADS, WINDOWS_GO_PREEMPT_CASE,
                                     CLAUDE_INSTALL_CASE,
@@ -1482,6 +1516,7 @@ def main():
     args = parser.parse_args()
     if args.list:
         print(f'{TCP_HTTP_CASE}\tlinux-native, macos-runtime, windows-runtime')
+        print(f'{SOCKS_FIN_CASE}\tmacos-runtime (AArch64)')
         print(f'{DNS_CACHE_CASE}\tdesktop-runtime (macOS, Linux VMIA worker, Windows x64 via CrossOver)')
         for case in DESKTOP_CHECKPOINT_CASES:
             print(f'{case}\tdesktop-runtime (Apple Silicon macOS with a graphical session)')
@@ -1642,7 +1677,7 @@ def main():
     else:
         runtime_only = (ALPINE_MAC_ONLY
                         + ('isolation.raw-open', 'isolation.inherited-fd', WINDOWS_ISOLATION_CASE, 'loader.interpreter-handle-x86-64',
-                           ELF_JIT_THREADS, ELF_JIT_RECLAIM, WINDOWS_GO_PREEMPT_CASE))
+                           ELF_JIT_THREADS, ELF_JIT_RECLAIM, WINDOWS_GO_PREEMPT_CASE, SOCKS_FIN_CASE))
         if set(args.case or ()) & set(runtime_only):
             parser.error('the selected tests require a macOS or Windows runtime backend')
         if set(X86_LINUX_CASES) & set(args.case or ()) and host_arch != 'x86_64':
@@ -1672,7 +1707,7 @@ def main():
             results = execute_desktop(args, crossover, cases)
         elif args.backend == 'macos-runtime':
             with runtime_launcher(args.runtime_dir,
-                                  network=bool(set(cases) & {TCP_HTTP_CASE, NODE_HTTP_CASE, UDP_CASE,
+                                  network=bool(set(cases) & {TCP_HTTP_CASE, NODE_HTTP_CASE, UDP_CASE, SOCKS_FIN_CASE,
                                                              CLAUDE_INSTALL_CASE, GO_STRESS})) as launcher:
                 if fixed_selected:
                     check_worker_sandbox(launcher)

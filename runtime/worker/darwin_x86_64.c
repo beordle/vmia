@@ -17,7 +17,6 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
 
 #include "abi/guest_abi.h"
@@ -35,6 +34,7 @@
 #include "core/task/task.h"
 #include "host/darwin/guest_services.h"
 #include "host/darwin/program_x86_64.h"
+#include "host/darwin/ptrace.h"
 #include "host/darwin/perf.h"
 #include "host/darwin/shadow_x86_64.h"
 #include "host/darwin/signal_mailbox.h"
@@ -58,6 +58,8 @@ static int vfork_done = -1;
 static _Thread_local GuestAddress exec_entry, exec_stack;
 static _Thread_local uint64_t clear_child_tid;
 static _Thread_local X86ThreadState *active_state;
+static _Thread_local KernelPtraceEvent created_task_event;
+static _Thread_local int fork_child;
 static KernelFutexTable futexes;
 static int thread_polling;
 static pid_t guest_session, guest_group;
@@ -141,6 +143,32 @@ void darwin_x86_unlock_memory(void) {
         kernel_rwlock_read_unlock(&process.locks.mm);
 }
 
+static int trace_boundary(KernelTask *task, X86ThreadState *state, const GuestContext *regs, uint64_t syscall,
+                          KernelPtracePoint point, KernelPtraceEvent event, uint64_t message) {
+    if (!darwin_ptrace_active()) return 0;
+    LinuxX86PtraceRegs out = linux_x86_ptrace_regs(regs, state->fs_base, state->gs_base,
+                                                 state->segment_selectors[3], state->segment_selectors[0]);
+    out.orig_rax = syscall;
+    if (point == KERNEL_PTRACE_SYSCALL_ENTRY) out.rax = (uint64_t)-LINUX_ENOSYS;
+    return darwin_ptrace_stop(task, &out, point, event, message);
+}
+
+static void debug_stop(KernelTask *task, X86ThreadState *state, const GuestContext *regs, uint64_t syscall) {
+    if (atomic_load_explicit(&task->debug_stop_requested, memory_order_acquire))
+        trace_boundary(task, state, regs, syscall, KERNEL_PTRACE_INTERRUPT, 0, 0);
+}
+
+void darwin_x86_debug_stop(KernelTask *task) {
+    if (task->regs && active_state) debug_stop(task, active_state, task->regs, task->regs->rax);
+}
+
+int darwin_x86_ptrace_initial_signal(int signal) {
+    KernelTask *task = kernel_current;
+    return task && task->regs && active_state &&
+           trace_boundary(task, active_state, task->regs, task->regs->rax,
+                          KERNEL_PTRACE_INITIAL_SIGNAL, 0, signal);
+}
+
 void darwin_x86_deliver_signal(X86ThreadState *state, const X86ShadowSignal *event) {
     KernelTask *current = kernel_current;
     if (!current) return;
@@ -151,6 +179,7 @@ void darwin_x86_deliver_signal(X86ThreadState *state, const X86ShadowSignal *eve
     }
     GuestContext regs;
     x86_shadow_save_context(&regs, state);
+    debug_stop(current, state, &regs, UINT64_MAX);
     kernel_lock_acquire(current, KSYS_LOCK_SIGNAL);
     current->regs = &regs;
     if (event) {
@@ -178,12 +207,12 @@ void darwin_x86_deliver_signal(X86ThreadState *state, const X86ShadowSignal *eve
 static void futex_block(void *context) { kernel_block_begin(context); }
 static void futex_resume(void *context) { kernel_block_end(context); }
 
-static void end_guest_thread(KernelTask *current) {
+static void end_guest_thread(KernelTask *current, int status) {
     uint32_t zero = 0;
     if (clear_child_tid && !guest_copy_out(&memory, clear_child_tid, &zero, sizeof(zero)))
         kernel_futex_wake_word(&futexes, &memory, clear_child_tid, 1);
-    darwin_signal_mailbox_remove(process.pid, current->tid);
     darwin_perf_exit(process.pid, current->tid);
+    darwin_signal_mailbox_exit(process.pid, current->tid, status);
     kernel_task_unlink(current);
     kernel_seccomp_clear(current);
 }
@@ -197,10 +226,18 @@ static void *start_thread(void *argument) {
     // The parent's clone syscall writes the tid words while holding these same locks.
     kernel_lock_acquire(&thread->task, KSYS_LOCK_ALL);
     // A signal can already be queued while the host thread is installing its stacks.
-    if (kernel_signal_deliverable(&thread->task)) x86_shadow_request_safe_point(&thread->state);
+    if (kernel_signal_deliverable(&thread->task) ||
+        atomic_load_explicit(&thread->task.debug_stop_requested, memory_order_acquire))
+        x86_shadow_request_safe_point(&thread->state);
     kernel_lock_release(&thread->task);
-    if (!sigsetjmp(thread->exit, 0))
+    if (!sigsetjmp(thread->exit, 0)) {
+        if (darwin_ptrace_active()) {
+            GuestContext regs;
+            x86_shadow_save_context(&regs, &thread->state);
+            trace_boundary(&thread->task, &thread->state, &regs, UINT64_MAX, KERNEL_PTRACE_CHILD, 0, 0);
+        }
         darwin_x86_shadow_run_thread(&thread->state);
+    }
     darwin_x86_shadow_release_stacks(&thread->stacks);
     free(thread);
     return NULL;
@@ -218,7 +255,7 @@ static int64_t clone_thread(KernelTask *current, const uint64_t args[6]) {
     thread->clear_tid = args[0] & KERNEL_CLONE_CHILD_CLEARTID ? args[3] : 0;
     x86_shadow_thread_clone(&thread->state, active_state, NULL, args[1]);
     if (args[0] & KERNEL_CLONE_SETTLS) thread->state.fs_base = args[4];
-    int error = darwin_signal_mailbox_add(&thread->task, guest_session);
+    int error = darwin_signal_mailbox_add(&thread->task, guest_session, guest_group);
     if (error) {
         kernel_seccomp_clear(&thread->task);
         free(thread);
@@ -234,6 +271,8 @@ static int64_t clone_thread(KernelTask *current, const uint64_t args[6]) {
         return -linux_errno_from_posix(error);
     }
     pthread_detach(thread->native);
+    darwin_ptrace_inherit(current->tid, tid, KERNEL_PTRACE_EVENT_CLONE);
+    created_task_event = KERNEL_PTRACE_EVENT_CLONE;
     // The new thread must acquire the clone syscall's locks before it can enter translated code.
     // Until the first clone, self-signals take effect on syscall return.
     if (!thread_polling) reset_shadow(1);
@@ -358,10 +397,12 @@ static int64_t exec_program(KernelTask *current, const uint64_t args[6]) {
 static int64_t fork_guest(KernelTask *current, const uint64_t args[6]) {
     if (!current->regs || (args[0] & KERNEL_CSIGNAL) != 17) return -LINUX_ENOSYS;
     int wait_exec = (args[0] & KERNEL_CLONE_VFORK) != 0;
+    KernelPtraceEvent event = wait_exec ? KERNEL_PTRACE_EVENT_VFORK : KERNEL_PTRACE_EVENT_FORK;
+    int32_t parent_tid = current->tid;
     int ready[2];
     if (pipe(ready)) return -linux_errno_from_posix(errno);
     DarwinPerfTask inherited = {0};
-    darwin_perf_inherit(&inherited, perf_task(current), current->tid);
+    darwin_perf_inherit(&inherited, perf_task(current), parent_tid);
     int clear_sighand = (args[0] & KERNEL_CLONE_CLEAR_SIGHAND) != 0;
     sigset_t previous;
     if (clear_sighand) {
@@ -387,6 +428,7 @@ static int64_t fork_guest(KernelTask *current, const uint64_t args[6]) {
         darwin_perf_after_fork();
         *perf_task(current) = inherited;
         process.pid = current->tid = getpid();
+        atomic_store_explicit(&current->debug_stop_requested, 0, memory_order_relaxed);
         *native_thread(current) = pthread_self();
         kernel_seccomp_after_fork(&process, current);
         kernel_task_alone(current);
@@ -396,8 +438,10 @@ static int64_t fork_guest(KernelTask *current, const uint64_t args[6]) {
         kernel_signal_on_fork(current, args[0]);
         kernel_files_after_fork(&files, 1);
         reset_shadow(1);
-        if (darwin_signal_mailbox_start(current, guest_session)) _exit(126);
+        if (darwin_signal_mailbox_start(current, guest_session, guest_group)) _exit(126);
+        darwin_ptrace_inherit(parent_tid, current->tid, event);
         if (clear_sighand) pthread_sigmask(SIG_SETMASK, &previous, NULL);
+        fork_child = 1;
         // A child is visible to peer signal senders before fork returns in the parent.
         char ready_byte = 1;
         while (write(ready[1], &ready_byte, 1) < 0 && errno == EINTR) {}
@@ -414,9 +458,14 @@ static int64_t fork_guest(KernelTask *current, const uint64_t args[6]) {
     ssize_t count;
     kernel_block_begin(current);
     do count = read(ready[0], &byte, 1); while (count < 0 && errno == EINTR);
-    if (count > 0 && wait_exec)
-        while (read(ready[0], &byte, 1) < 0 && errno == EINTR) {}
     kernel_block_end(current);
+    if (count > 0 && wait_exec) {
+        trace_boundary(current, active_state, current->regs, current->regs->rax, KERNEL_PTRACE_EVENT, event, child);
+        kernel_block_begin(current);
+        while (read(ready[0], &byte, 1) < 0 && errno == EINTR) {}
+        kernel_block_end(current);
+        created_task_event = KERNEL_PTRACE_EVENT_VFORK_DONE;
+    } else if (count > 0) created_task_event = event;
     close(ready[0]);
     return child;
 }
@@ -489,34 +538,51 @@ static int resource_usage(int32_t who, uint64_t address) {
     return copy_resource_usage(address, &usage);
 }
 
-static int64_t wait_guest(const uint64_t args[6]) {
-    if (args[2] & ~UINT64_C(0x4000000b)) return -LINUX_EINVAL;
+static int64_t wait_guest(KernelTask *task, const uint64_t args[6]) {
+    int options = (int)args[2];
+    if ((uint32_t)options & ~UINT32_C(0xe000000b)) return -LINUX_EINVAL;
+    int32_t pid = (int32_t)args[0];
+    if (pid == INT32_MIN) return -LINUX_ESRCH;
     int flags = 0, status;
     size_t usage_size = RUSAGE_WORDS * sizeof(int64_t);
     if ((args[1] && guest_memory_prefix(&memory, (GuestAddress){args[1]}, sizeof(status), GUEST_WRITE) != sizeof(status)) ||
         (args[3] && guest_memory_prefix(&memory, (GuestAddress){args[3]}, usage_size, GUEST_WRITE) != usage_size))
         return -LINUX_EFAULT;
-    if (args[2] & 1) flags |= WNOHANG;
-    if (args[2] & 2) flags |= WUNTRACED;
-    if (args[2] & 8) flags |= WCONTINUED;
-    struct rusage ru = {0};
-    kernel_block_begin_current();
-    pid_t child = wait4((pid_t)args[0], &status, flags, args[3] ? &ru : NULL);
-    int error = errno;
-    kernel_block_end_current();
-    if (child < 0) return -linux_errno_from_posix(error);
-    if (!child) return 0;
-    if (WIFEXITED(status) || WIFSIGNALED(status)) {
-        kernel_lock_acquire(kernel_current, KSYS_LOCK_SIGNAL);
-        darwin_signal_mailbox_remove(child, 0);
-        darwin_perf_exit(child, 0);
+    if (options & 1) flags |= WNOHANG;
+    if (options & 2) flags |= WUNTRACED;
+    if (options & 8) flags |= WCONTINUED;
+
+    for (;;) {
+        struct rusage usage = {0};
+        int has_tracees;
+        uint32_t seen;
+        pid_t child = darwin_ptrace_wait(task, pid, options, &status, &has_tracees, &seen);
+        if (!child) {
+            child = wait4(pid, &status, flags | WNOHANG, args[3] ? &usage : NULL);
+            int error = errno;
+            if (child < 0 && (!has_tracees || error != ECHILD)) return -linux_errno_from_posix(error);
+            if (child <= 0) {
+                if (flags & WNOHANG) return 0;
+                darwin_x86_debug_stop(task);
+                if (kernel_signal_deliverable(task)) return -LINUX_EINTR;
+                darwin_ptrace_wait_change(task, seen);
+                continue;
+            }
+            int exited = WIFEXITED(status) || WIFSIGNALED(status);
+            if (WIFCONTINUED(status)) status = 0xffff;
+            else if (WIFSIGNALED(status))
+                status = darwin_darwin_to_linux_sig(WTERMSIG(status)) | (WCOREDUMP(status) ? 128 : 0);
+            else if (WIFSTOPPED(status)) status = (darwin_darwin_to_linux_sig(WSTOPSIG(status)) << 8) | 0x7f;
+            if (exited) {
+                kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+                darwin_perf_exit(child, 0);
+                darwin_signal_mailbox_exit(child, 0, status);
+            }
+        }
+        if (args[1]) guest_copy_out(&memory, args[1], &status, sizeof(status));
+        if (args[3]) copy_resource_usage(args[3], &usage);
+        return child;
     }
-    if (WIFCONTINUED(status)) status = 0xffff;
-    else if (WIFSIGNALED(status)) status = darwin_darwin_to_linux_sig(WTERMSIG(status)) | (WCOREDUMP(status) ? 128 : 0);
-    else if (WIFSTOPPED(status)) status = (darwin_darwin_to_linux_sig(WSTOPSIG(status)) << 8) | 0x7f;
-    if (args[1]) guest_copy_out(&memory, args[1], &status, sizeof(status));
-    if (args[3]) copy_resource_usage(args[3], &ru);
-    return child;
 }
 
 static int64_t pipe_guest(uint64_t address, uint64_t flags) {
@@ -557,8 +623,9 @@ static int64_t operation(KernelTask *current, GuestOperation op, const uint64_t 
     case GUEST_EXECVE: return exec_program(current, args);
     case GUEST_CLONE_THREAD: return clone_thread(current, args);
     case GUEST_FORK: return fork_guest(current, args);
-    case GUEST_WAIT: return wait_guest(args);
+    case GUEST_WAIT: return wait_guest(current, args);
     case GUEST_PERF_EVENT_OPEN: return darwin_perf_open(current, &descriptors, args);
+    case GUEST_PTRACE: return kernel_ptrace(current, &darwin_ptrace_ops, args);
     case GUEST_GETRUSAGE: return resource_usage((int32_t)args[0], args[1]);
     case GUEST_YIELD: return sched_yield() < 0 ? -linux_errno_from_posix(errno) : 0;
     case GUEST_PIPE: return pipe_guest(args[0], args[1]);
@@ -603,6 +670,20 @@ static const GuestHost host = {
     .mmap_noreplace_collision = mmap_noreplace_collision,
 };
 
+static int updates_credentials(uint64_t number) {
+    switch (number) {
+    case 59: // execve
+    case 105: case 106: // setuid, setgid
+    case 113: case 114: // setreuid, setregid
+    case 117: case 119: // setresuid, setresgid
+    case 122: case 123: // setfsuid, setfsgid
+    case 126: case 157: // capset, prctl
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip) {
     KernelTask *current = kernel_current;
     active_state = state;
@@ -615,29 +696,51 @@ uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip)
                  state->saved_r10, state->saved_r8, state->saved_r9},
         .regs = &regs,
     };
+    fork_child = 0;
+    created_task_event = 0;
+    int traced_entry = trace_boundary(current, state, &regs, call.number, KERNEL_PTRACE_SYSCALL_ENTRY, 0, 0);
     darwin_perf_syscall(perf_task(current), current, &call, 1, 0);
     GuestSyscallResult result = linux_x86_64_syscall(current, &host, &call);
     darwin_perf_syscall(perf_task(current), current, &call, 0, result.value);
-    if (!result.value && !result.seccomp_blocked &&
-        (call.number == 59 || call.number == 105 || call.number == 113 || call.number == 117)) {
+    if (result.value >= 0 && !result.seccomp_blocked && updates_credentials(call.number)) {
         kernel_lock_acquire(current, KSYS_LOCK_SIGNAL);
         darwin_signal_mailbox_update(current);
     }
-    if (!result.exited) kernel_syscall_exit(current, call.number, result.value);
     if (result.exited) {
+        trace_boundary(current, state, &regs, call.number, KERNEL_PTRACE_EVENT, KERNEL_PTRACE_EVENT_EXIT,
+                       (uint64_t)result.value << 8);
         if (result.exited == GUEST_EXIT_THREAD) {
             kernel_lock_acquire(current, KSYS_LOCK_ALL);
-            end_guest_thread(current);
+            end_guest_thread(current, (int)result.value << 8);
             int remaining_threads = process.tasks != NULL;
             kernel_lock_release(current);
             if (remaining_threads) {
                 x86_shadow_thread_exit(state);
                 siglongjmp(*guest_exit, 1);
             }
+        } else {
+            kernel_lock_acquire(current, KSYS_LOCK_SIGNAL);
+            darwin_perf_exit(process.pid, 0);
+            darwin_signal_mailbox_exit(process.pid, 0, (int)result.value << 8);
         }
-        darwin_perf_exit(process.pid, 0);
         _exit((int)result.value);
     }
+    if (!exec_entry.value && darwin_ptrace_active()) {
+        GuestContext stopped = regs;
+        stopped.rax = (uint64_t)result.value;
+        // SEIZE+INTERRUPT can race the return from a native SIGSTOP.
+        trace_boundary(current, state, &stopped, call.number, KERNEL_PTRACE_INTERRUPT, 0, 0);
+        if (created_task_event)
+            trace_boundary(current, state, &stopped, call.number, KERNEL_PTRACE_EVENT, created_task_event, result.value);
+        if (fork_child)
+            trace_boundary(current, state, &stopped, call.number, KERNEL_PTRACE_CHILD, 0, 0);
+        // A stop can enable syscall tracing in the middle of an existing
+        // call, for example when strace resumes a child from its initial stop.
+        else if (traced_entry)
+            trace_boundary(current, state, &stopped, call.number, KERNEL_PTRACE_SYSCALL_EXIT, 0, 0);
+    }
+    kernel_syscall_exit(current, call.number, result.value);
+    if (!exec_entry.value) debug_stop(current, state, &regs, call.number);
     kernel_lock_release(current);
     current->regs = NULL;
     if (exec_entry.value) {
@@ -645,6 +748,16 @@ uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip)
         x86_shadow_thread_exit(state);
         x86_shadow_thread_init(state, state->dispatch_sp, exec_entry.value, exec_stack.value);
         exec_entry.value = 0;
+        if (darwin_ptrace_active()) {
+            GuestContext stopped;
+            x86_shadow_save_context(&stopped, state);
+            trace_boundary(current, state, &stopped, call.number, KERNEL_PTRACE_EVENT, KERNEL_PTRACE_EVENT_EXEC,
+                           current->tid);
+            if (traced_entry) {
+                stopped.rax = 0;
+                trace_boundary(current, state, &stopped, call.number, KERNEL_PTRACE_SYSCALL_EXIT, 0, 0);
+            }
+        }
         return x86_shadow_continue(state);
     }
     x86_shadow_load_context(state, &regs);
@@ -665,7 +778,7 @@ static const char *init_files(const char *root_path, int writable) {
     if (kernel_identity_setup(getenv("ELFRUN_USER"), getenv("ELFRUN_ALLOW_SETUID")))
         return "invalid Linux identity";
     kernel_cred_start(&task);
-    if (darwin_signal_mailbox_init() || darwin_signal_mailbox_start(&task, guest_session))
+    if (darwin_signal_mailbox_init() || darwin_signal_mailbox_start(&task, guest_session, guest_group))
         return "cannot initialize cross-process Linux signals";
     if (darwin_perf_init()) return "cannot initialize guest perf events";
     guest_fd_table_init(&descriptors);
