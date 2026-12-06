@@ -17,6 +17,7 @@ python3 tests/elf-runtime/baseline_probe.py run --platform macos-arm64 \
 ```
 
 用 `baseline_probe.py run --help` 查看其它路径和可选的 `--go-fixtures`。本地也可以用与 CI 相同的入口批量导入 `suite.py --json` 报告并更新仓库里的 Markdown。
+共享 C 夹具使用断言执行并验证系统调用，手工用 Zig 编译时需保留 `-UNDEBUG`。
 
 ```sh
 python3 tests/elf-runtime/baseline.py work/platform-results \

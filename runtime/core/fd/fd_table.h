@@ -24,6 +24,8 @@ struct SnapshotWriter;
 struct GuestSockets;
 struct KernelEpollRegistry;
 struct GuestFdResource;
+struct GuestMemory;
+struct GuestIOVec;
 typedef struct GuestFdTable GuestFdTable;
 typedef struct GuestFileDescription GuestFileDescription;
 typedef struct GuestFdResource GuestFdResource;
@@ -80,6 +82,10 @@ typedef struct KernelFileOps {
     // snapshot.
     int (*snapshot)(void *obj, struct SnapshotWriter *out);
     int64_t (*read)(void *obj, void *buf, size_t len, unsigned open_flags);
+    // Optional read/readv path for a description that owns its blocking and guest
+    // copy. Return nonzero with the syscall result, or zero to use the staged read.
+    int (*read_guest)(void *obj, const struct GuestMemory *memory, const struct GuestIOVec *vectors,
+                      size_t count, int64_t *result);
     int64_t (*write)(void *obj, const void *buf, size_t len, unsigned open_flags);
     int64_t (*pread)(void *obj, void *buf, size_t len, int64_t offset);
     int64_t (*pwrite)(void *obj, const void *buf, size_t len, int64_t offset);
@@ -111,6 +117,8 @@ typedef struct KernelFileOps {
     // An enable only records the fd when it changes from off to on.
     void (*async_state)(void *obj, GuestFileAsync *state, unsigned fields);
     int (*stat)(void *obj, KernelStat *out);
+    // Read the target of a symlink itself when opened with O_PATH | O_NOFOLLOW.
+    int64_t (*readlink)(void *obj, char *out, size_t cap);
     int (*statfs)(void *obj, KernelStatfs *out);
     int (*fsync)(void *obj, int data_only);
     int (*chmod)(void *obj, uint32_t mode);
@@ -149,6 +157,12 @@ typedef struct KernelFileOps {
     // guest_socket_operation; `operation` is a GuestOperation): a socket that core/ keeps whole
     // (AF_UNIX, core/net/unix_socket.c). When set, the slots above are not used.
     int64_t (*socket_call)(void *obj, const struct GuestSockets *sockets, unsigned operation, const uint64_t args[6]);
+    // Single sendmsg on a socket that takes socket calls whole, with optional short-send status.
+    int64_t (*socket_sendmsg)(void *obj, const struct GuestSockets *sockets, uint64_t address, uint32_t flags,
+                              int *short_send);
+    // Pending SO_ERROR for batched receives. Zero takes and clears it. A positive Linux errno
+    // stores it and returns 0. A negative result means the operation itself failed.
+    int (*socket_error)(void *obj, int error);
     // The name readlink("/proc/self/fd/N") shows for an open file that no file system names
     // (KernelFsOps.describe_file names the others): Linux's "pipe:[ino]", "socket:[ino]" or
     // "anon_inode:[eventfd]", written NUL-terminated (kernel_file_inode_name,
@@ -249,6 +263,8 @@ int guest_fd_add_file(GuestFdTable *table, GuestFileDescription *file, unsigned 
 // The same at descriptor `fd`, closing what it held.
 int guest_fd_install_file(GuestFdTable *table, int fd, GuestFileDescription *file, unsigned flags);
 int guest_fd_close(GuestFdTable *table, int fd);
+// Detaches the descriptor before final_close can block. Used for an explicit socket close.
+int guest_fd_close_with(GuestFdTable *table, int fd, void (*final_close)(GuestFdResource));
 void guest_fd_close_on_exec(GuestFdTable *table);
 // The lowest descriptor in use that is `fd` or above; -1 when there is none.
 int guest_fd_next(const GuestFdTable *table, int fd);

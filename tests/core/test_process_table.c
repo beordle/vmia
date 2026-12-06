@@ -122,6 +122,9 @@ static void check_exit_and_wait(void) {
     CHECK_EQ(seen.notices[0].info.ssi_pid, child);
     CHECK_EQ(seen.notices[0].info.ssi_code, CLD_EXITED_);
     CHECK_EQ(seen.notices[0].info.ssi_status, 3);
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WUNTRACED, &got, NULL), -LINUX_ECHILD);
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WCONTINUED | KERNEL_WNOHANG, &got, NULL), -LINUX_ECHILD);
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, -1, KERNEL_WUNTRACED | KERNEL_WNOHANG, &got, NULL), 0);
     // WNOWAIT leaves the zombie; the next wait reaps it.
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, -1, KERNEL_WEXITED | KERNEL_WNOWAIT, &got, NULL), child);
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WEXITED, &got, NULL), child);
@@ -182,6 +185,31 @@ static void check_stop_and_continue(void) {
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, -1, KERNEL_WEXITED | KERNEL_WCONTINUED, &got, NULL), child);
     CHECK_EQ(got.status, 0xffff);
     CHECK_EQ(got.value, 18);
+    free(records);
+}
+
+static void check_wait_owner(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, &recording);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, NULL), 1);
+    int32_t creator = kernel_ptable_add_thread(&table, 1, 501);
+    int32_t survivor = kernel_ptable_add_thread(&table, 1, 502);
+    int32_t child = fork_of(&table, creator);
+    CHECK_EQ(kernel_ptable_parent(&table, child), 1);
+    kernel_ptable_exit(&table, child, EXITED_3);
+    KernelWaitResult got;
+    int owned = KERNEL_WEXITED | KERNEL_WNOTHREAD | KERNEL_WNOWAIT;
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, owned, &got, NULL), -LINUX_ECHILD);
+    CHECK_EQ(kernel_ptable_wait_once(&table, creator, child, owned, &got, NULL), child);
+    CHECK_EQ(kernel_ptable_wait_once(&table, survivor, child, owned & ~KERNEL_WNOTHREAD, &got, NULL), child);
+    kernel_ptable_remove_thread(&table, creator);
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, owned, &got, NULL), child);
+    kernel_ptable_remove_thread(&table, 1);
+    CHECK_EQ(kernel_ptable_wait_once(&table, survivor, child, owned, &got, NULL), child);
+    CHECK_EQ(kernel_ptable_exec(&table, 1, survivor, "/bin/exec"), 1);
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, owned, &got, NULL), child);
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WEXITED | KERNEL_WNOTHREAD, &got, NULL), child);
+    CHECK_EQ(got.status, EXITED_3);
     free(records);
 }
 
@@ -808,6 +836,7 @@ int main(void) {
     check_allocation();
     check_exit_and_wait();
     check_stop_and_continue();
+    check_wait_owner();
     check_reparenting();
     check_job_control();
     check_terminals();

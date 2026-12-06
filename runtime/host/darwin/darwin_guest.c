@@ -9,7 +9,6 @@
 #include "darwin_guest.h"
 #include "checkpoint_memory.h"
 #include "darwin_file.h"
-#include "fd_events.h"
 #include "guest_futex.h"
 #include "guest_services.h"
 #include "instance_jobs.h"
@@ -59,6 +58,12 @@ enum {
 
 static KernelProcess process;
 
+typedef struct DarwinWaitChild {
+    struct DarwinWaitChild *next;
+    pid_t pid, pgid;
+    int32_t owner;
+} DarwinWaitChild;
+
 // What the macOS worker still keeps for the process itself; moves into `process` as its system
 // calls move into core/ (refactor/02-context.md, 2.2).
 static struct {
@@ -74,6 +79,8 @@ static struct {
     size_t image_size;
     DarwinGuestExec exec;
     pthread_mutex_t *lock;
+    DarwinWaitChild *wait_children; // direct native children whose host wait status is still available
+    int may_auto_reap_children;
     uint64_t rlimits[16][2];
     pid_t initial_pid;
 } task;
@@ -137,7 +144,7 @@ static int configure_egress(Instance *instance) {
 
 static int64_t unix_host_handle(const GuestFdResource *resource) {
     switch (resource->kind) {
-    case GUEST_FILE_SOCKET: return (int64_t)guest_socket_handle(*resource);
+    case GUEST_FILE_SOCKET: return guest_socket_export_native(*resource);
     case GUEST_FILE_NATIVE: case GUEST_FILE_STREAM: case GUEST_FILE_PTY_SLAVE:
         return (int64_t)resource->handle;
     default: return -1;
@@ -255,9 +262,14 @@ void darwin_guest_thread_detach(DarwinGuestThread *thread) {
             break;
         }
     pthread_mutex_unlock(&threads_lock);
+    int32_t owner = process.pid;
+    for (DarwinGuestThread *live = threads; live; live = live->next)
+        if (!live->task.exiting) owner = live->tid;
+    for (DarwinWaitChild *child = task.wait_children; child; child = child->next)
+        if (child->owner == thread->tid) child->owner = owner;
     kernel_task_unlink(&thread->task);
     kernel_seccomp_clear(&thread->task);
-    if (process.host_user_namespaces && thread->tid != process.pid)
+    if (process.host_user_namespaces)
         kernel_ptable_remove_thread(kernel_cred_table(&process), thread->tid);
     if (current_thread == thread) current_thread = NULL;
 }
@@ -346,7 +358,10 @@ static void route_signal(int signal, HostSignalRoute route) {
     // whether the guest's call does too. The worker's kicks come as SIGURG: it stays caught.
     struct sigaction action = {.sa_sigaction = catch_signal, .sa_flags = SA_SIGINFO | SA_ONSTACK};
     sigfillset(&action.sa_mask);
-    if (route == HOST_SIGNAL_IGNORE && host != SIGURG) action = (struct sigaction){.sa_handler = SIG_IGN};
+    if (route == HOST_SIGNAL_IGNORE && host != SIGURG) {
+        action = (struct sigaction){.sa_handler = SIG_IGN};
+        if (host == SIGCHLD) task.may_auto_reap_children = 1;
+    }
     sigaction(host, &action, NULL);
 }
 
@@ -527,6 +542,8 @@ static int64_t job_call(JobRequest request, int argument, int *output) {
 }
 
 void darwin_guest_on_exec(void) {
+    for (DarwinWaitChild *child = task.wait_children; child; child = child->next)
+        child->owner = process.pid;
     if (task.in_instance) job_call((JobRequest){.operation = JOB_EXEC}, -1, NULL);
     guest_fd_close_on_exec(&task.files);
     kernel_sysvipc_on_exec();
@@ -777,9 +794,8 @@ int darwin_guest_init(GuestMemory *memory, int broker, int in_instance, DarwinGu
         memory->objects = process.instance->objects;
         process.instance->unix_host_handle = unix_host_handle;
         process.instance->open_handle = open_held_handle;
-        // Keep existing Darwin implementations until these services opt into the instance.
+        // The instance shares open socket descriptions. Addresses still use host loopback.
         process.instance->loopback = NULL;
-        process.instance->inet_sockets = NULL;
         if (!restoring) kernel_wake_service_arm(&shared_instance.wake, 1);
     }
     if (configure_egress(process.instance)) return -1;
@@ -789,13 +805,7 @@ int darwin_guest_init(GuestMemory *memory, int broker, int in_instance, DarwinGu
     sockets = (GuestSockets){.memory = memory, .files = &task.files, .unlock = unlock_sockets, .lock = lock_sockets,
                              .local_path = in_instance ? local_socket_path : NULL,
                              .local_inode = in_instance ? local_socket_inode : NULL, .kernel_files = &task.kernel_files};
-    if (in_instance) {
-        host_events_init_with_fd(&task.files, &darwin_io_hooks, darwin_file_poll_fd);
-        darwin_guest_host.events = &host_events;
-    } else {
-        darwin_fd_events_init(&task.files, memory, process_lock);
-        darwin_guest_host.events = &darwin_fd_events;
-    }
+    host_events_init_with_fd(&task.files, &darwin_io_hooks, darwin_file_poll_fd);
     darwin_files_init(&(DarwinFileHost){.table = &task.files, .block = &darwin_io_hooks, .broker = broker,
                                         .in_instance = in_instance, .broken_pipe = broken_pipe});
     darwin_guest_host.native_memfd = !in_instance;
@@ -887,8 +897,8 @@ void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore) {
     restore->mapped_file_handle = checkpoint_mapping_handle;
     restore->restore_sysv = restore_sysv_checkpoint;
     restore->sysv_source = kernel_sysvipc_snapshot_source;
+    restore->epolls = host_events_registry();
     if (task.in_instance) {
-        restore->epolls = host_events_registry();
         restore->required_pid = process.pid;
         restore->process_host = getpid();
     }
@@ -904,8 +914,93 @@ void darwin_guest_checkpoint_rejected(void) {
     if (task.in_instance) (void)job_call((JobRequest){.operation = JOB_CHECKPOINT_REJECTED}, -1, NULL);
 }
 
+static void forget_wait_child(pid_t pid) {
+    DarwinWaitChild **entry = &task.wait_children;
+    while (*entry && (*entry)->pid != pid) entry = &(*entry)->next;
+    if (*entry) {
+        DarwinWaitChild *child = *entry;
+        *entry = child->next;
+        free(child);
+    }
+}
+
+static void prune_wait_children(void) {
+    DarwinWaitChild **entry = &task.wait_children;
+    while (*entry) {
+        DarwinWaitChild *child = *entry;
+        siginfo_t status = {0};
+        if (waitid(P_PID, (id_t)child->pid, &status, WEXITED | WNOWAIT | WNOHANG) && errno == ECHILD) {
+            *entry = child->next;
+            free(child);
+        } else {
+            entry = &child->next;
+        }
+    }
+}
+
+static pid_t fork_wait_child(int32_t owner) {
+    if (task.may_auto_reap_children) prune_wait_children();
+    DarwinWaitChild *child = malloc(sizeof(*child));
+    if (!child) { errno = ENOMEM; return -1; }
+    pid_t pid = fork();
+    int error = errno;
+    if (pid > 0) {
+        *child = (DarwinWaitChild){.next = task.wait_children, .pid = pid, .pgid = getpgrp(), .owner = owner};
+        task.wait_children = child;
+    } else {
+        free(child);
+        if (!pid) {
+            // The parent's direct children do not become children of its fork.
+            while (task.wait_children) forget_wait_child(task.wait_children->pid);
+        }
+        errno = error;
+    }
+    return pid;
+}
+
+static int wait_child_matches(DarwinWaitChild *child, idtype_t type, id_t id, int32_t owner) {
+    if (owner && child->owner != owner) return 0;
+    if (type == P_ALL) return 1;
+    if (type == P_PID) return child->pid == (pid_t)id;
+    pid_t pgid = getpgid(child->pid);
+    if (pgid >= 0) child->pgid = pgid;
+    return child->pgid == (pid_t)id;
+}
+
+static int wait_recheck(KernelTask *caller, uint32_t seen) {
+    if (kernel_signal_deliverable(caller)) return -LINUX_EINTR;
+    // SIGCHLD normally wakes the waiter. Resample when the signal is ignored.
+    int64_t recheck_ns = 20000000;
+    wait_signal(&process, seen, &recheck_ns);
+    return 0;
+}
+
+static int wait4_owned(KernelTask *caller, int pid, int flags, int *status, struct rusage *usage) {
+    if (pid == INT32_MIN) return -LINUX_ESRCH;
+    idtype_t type = pid > 0 ? P_PID : pid == -1 ? P_ALL : P_PGID;
+    id_t id = (id_t)(pid == 0 ? getpgrp() : pid < -1 ? -pid : pid);
+    for (;;) {
+        uint32_t seen = atomic_load(&process.signal_events);
+        int found = 0;
+        for (DarwinWaitChild *child = task.wait_children; child; child = child->next) {
+            if (!wait_child_matches(child, type, id, caller->tid)) continue;
+            pid_t result = wait4(child->pid, status, flags | WNOHANG, usage);
+            if (result > 0) return result;
+            if (!result) found = 1;
+            else if (errno != ECHILD) {
+                if (errno != EINTR || kernel_signal_deliverable(caller)) return -darwin_linux_errno(errno);
+                found = 1;
+            }
+        }
+        if (!found) return -LINUX_ECHILD;
+        if (flags & WNOHANG) return 0;
+        int error = wait_recheck(caller, seen);
+        if (error) return error;
+    }
+}
+
 static int wait_guest(int pid, uint64_t address, uint64_t options, uint64_t usage) {
-    if (options & ~UINT64_C(0x4000000b)) return -22;
+    if (options & ~(UINT64_C(0x4000000b) | KERNEL_WNOTHREAD)) return -22;
     KernelProcessTable *table = kernel_cred_table(&process);
     int32_t requested = pid;
     if (pid > 0 && !(pid = kernel_ptable_pid_resolve(table, process.pid, pid))) return -LINUX_ECHILD;
@@ -934,7 +1029,10 @@ static int wait_guest(int pid, uint64_t address, uint64_t options, uint64_t usag
     memset(&ru, 0, sizeof(ru));
     pid_t result;
     int error = 0;
-    if (!(flags & WNOHANG)) {
+    if (options & KERNEL_WNOTHREAD) {
+        result = wait4_owned(kernel_current, pid, flags, &status, usage ? &ru : NULL);
+        if (result < 0) return result;
+    } else if (!(flags & WNOHANG)) {
         for (;;) {
             exec_host_block();
             pthread_mutex_unlock(task.lock);
@@ -951,8 +1049,10 @@ static int wait_guest(int pid, uint64_t address, uint64_t options, uint64_t usag
     }
     if (result < 0) return -darwin_linux_errno(error);
     int32_t visible = kernel_ptable_pid_visible(table, process.pid, result);
-    if (result && (WIFEXITED(status) || WIFSIGNALED(status)))
+    if (result && (WIFEXITED(status) || WIFSIGNALED(status))) {
+        forget_wait_child(result);
         darwin_instance_shared_reaped(&shared_instance, result, status);
+    }
     if (result && address) {
         int guest_status = 0;
         if (WIFEXITED(status)) guest_status = WEXITSTATUS(status) << 8;
@@ -981,10 +1081,90 @@ static int wait_guest(int pid, uint64_t address, uint64_t options, uint64_t usag
     return visible;
 }
 
+// XNU still counts an unreaped zombie in a stop/continue-only wait. Peek
+// at exit status to check eligibility without taking the later exit report.
+static int waitid_live_children(idtype_t type, id_t id) {
+    const int peek = WEXITED | WNOHANG | WNOWAIT;
+    siginfo_t exited = {0};
+    if (waitid(type, id, &exited, peek)) return -darwin_linux_errno(errno);
+    if (!exited.si_pid) return 1;
+    if (type == P_PID) return 0;
+
+    for (DarwinWaitChild *child = task.wait_children; child; child = child->next) {
+        if (!wait_child_matches(child, type, id, 0)) continue;
+        exited = (siginfo_t){0};
+        if (waitid(P_PID, (id_t)child->pid, &exited, peek)) {
+            if (errno == ECHILD) continue; // another waiter collected it
+            return -darwin_linux_errno(errno);
+        }
+        if (!exited.si_pid) return 1;
+    }
+    return 0;
+}
+
+static int waitid_native(idtype_t type, id_t id, int flags, siginfo_t *status) {
+    if (waitid(type, id, status, flags)) return -darwin_linux_errno(errno);
+    if (type == P_PID && status->si_code == CLD_CONTINUED) status->si_pid = (pid_t)id;
+    return 0;
+}
+
+static int waitid_sample(idtype_t type, id_t id, int flags, siginfo_t *status) {
+    flags |= WNOHANG;
+    if (!(flags & WCONTINUED) || type == P_PID) return waitid_native(type, id, flags, status);
+    if (flags & (WSTOPPED | WEXITED)) {
+        int error = waitid_native(type, id, flags & ~WCONTINUED, status);
+        if (error || status->si_pid) return error;
+    }
+    // XNU's CLD_CONTINUED payload does not always identify the resumed child.
+    // Query each candidate by PID so its identity is known at the host boundary.
+    int continued = WCONTINUED | WNOHANG | (flags & WNOWAIT);
+    for (DarwinWaitChild *child = task.wait_children; child; child = child->next) {
+        if (!wait_child_matches(child, type, id, 0)) continue;
+        int error = waitid_native(P_PID, (id_t)child->pid, continued, status);
+        if (error == -LINUX_ECHILD) continue;
+        if (error || status->si_pid) return error;
+    }
+    return 0;
+}
+
+static int waitid_sample_owned(idtype_t type, id_t id, int32_t owner, int flags, siginfo_t *status) {
+    int found = 0;
+    for (DarwinWaitChild *child = task.wait_children; child; child = child->next) {
+        if (!wait_child_matches(child, type, id, owner)) continue;
+        int error = waitid_native(P_PID, (id_t)child->pid, flags | WNOHANG, status);
+        if (error == -LINUX_ECHILD) continue;
+        if (error || status->si_pid) return error;
+        int live = flags & WEXITED ? 1 : waitid_live_children(P_PID, (id_t)child->pid);
+        if (live < 0 && live != -LINUX_ECHILD) return live;
+        if (live > 0) found = 1;
+    }
+    return found ? 0 : -LINUX_ECHILD;
+}
+
+static int waitid_events(KernelTask *caller, idtype_t type, id_t id, int32_t owner, int flags, siginfo_t *status) {
+    for (;;) {
+        uint32_t seen = atomic_load(&process.signal_events);
+        int result = owner ? waitid_sample_owned(type, id, owner, flags, status)
+                           : waitid_sample(type, id, flags, status);
+        if (!result) {
+            if (status->si_pid) return 0;
+            result = owner || (flags & WEXITED) ? 1 : waitid_live_children(type, id);
+            if (!result) return -LINUX_ECHILD;
+        }
+        if (result < 0) {
+            if (result != -LINUX_EINTR || kernel_signal_deliverable(caller)) return result;
+            continue;
+        }
+        if (flags & WNOHANG) return 0;
+        int error = wait_recheck(caller, seen);
+        if (error) return error;
+    }
+}
+
 static int waitid_guest(KernelTask *caller, const uint64_t args[6]) {
     uint64_t options = args[3];
     const unsigned kinds = KERNEL_WEXITED | KERNEL_WUNTRACED | KERNEL_WCONTINUED;
-    if (!(options & kinds) || (options & ~(uint64_t)(kinds | KERNEL_WNOHANG | KERNEL_WNOWAIT)))
+    if (!(options & kinds) || (options & ~(uint64_t)(kinds | KERNEL_WNOHANG | KERNEL_WNOWAIT | KERNEL_WNOTHREAD)))
         return -LINUX_EINVAL;
     if (args[4]) return -LINUX_ENOTSUP; // Darwin waitid has no rusage output
     if (args[2] && guest_memory_prefix(task.memory, (GuestAddress){args[2]}, sizeof(LinuxSigInfo), GUEST_WRITE)
@@ -1015,26 +1195,26 @@ static int waitid_guest(KernelTask *caller, const uint64_t args[6]) {
                 (options & KERNEL_WEXITED ? WEXITED : 0) | (options & KERNEL_WUNTRACED ? WSTOPPED : 0) |
                 (options & KERNEL_WCONTINUED ? WCONTINUED : 0);
     siginfo_t status = {0};
-    for (;;) {
-        if (!(flags & WNOHANG)) {
-            exec_host_block();
-            pthread_mutex_unlock(task.lock);
+    int32_t owner = options & KERNEL_WNOTHREAD ? caller->tid : 0;
+    if (owner || !(flags & WEXITED) || (type != P_PID && (flags & WCONTINUED))) {
+        int error = waitid_events(caller, type, (id_t)id, owner, flags, &status);
+        if (error) return error;
+    } else {
+        for (;;) {
+            if (!(flags & WNOHANG)) unlock_sockets();
+            int error = waitid_native(type, (id_t)id, flags, &status);
+            if (!(flags & WNOHANG)) lock_sockets();
+            if (!error) break;
+            if (error != -LINUX_EINTR || kernel_signal_deliverable(caller)) return error;
         }
-        int result = waitid(type, (id_t)id, &status, flags);
-        int error = errno;
-        if (!(flags & WNOHANG)) {
-            pthread_mutex_lock(task.lock);
-            exec_host_unblock();
-        }
-        if (!result) break;
-        if (error != EINTR || kernel_signal_deliverable(caller)) return -darwin_linux_errno(error);
     }
     LinuxSignalfdSiginfo info = {0};
     if (status.si_pid) {
-        enum { LINUX_SIGCHLD = 17 };
+        enum { LINUX_SIGCHLD = 17, LINUX_SIGCONT = 18 };
         int32_t visible = kernel_ptable_pid_visible(table, process.pid, status.si_pid);
         int value = status.si_status;
-        if (status.si_code != CLD_EXITED && status.si_code != CLD_CONTINUED)
+        if (status.si_code == CLD_CONTINUED) value = LINUX_SIGCONT;
+        else if (status.si_code != CLD_EXITED)
             value = darwin_darwin_to_linux_sig(value);
         info = (LinuxSignalfdSiginfo){.ssi_signo = LINUX_SIGCHLD, .ssi_code = status.si_code, .ssi_pid = (uint32_t)visible,
                                      .ssi_status = value};
@@ -1044,6 +1224,7 @@ static int waitid_guest(KernelTask *caller, const uint64_t args[6]) {
         if (!(flags & WNOWAIT) && (status.si_code == CLD_EXITED || status.si_code == CLD_KILLED ||
                                    status.si_code == CLD_DUMPED)) {
             int wait_status = status.si_code == CLD_EXITED ? value << 8 : value | (status.si_code == CLD_DUMPED ? 128 : 0);
+            forget_wait_child(status.si_pid);
             darwin_instance_shared_reaped(&shared_instance, status.si_pid, wait_status);
         }
     }
@@ -1536,13 +1717,14 @@ static int64_t guest_nanosleep(uint64_t request, uint64_t remainder) {
 }
 
 static int prepare_fork_poll_descriptions(void) {
-    // A host fork copies the wrappers. Give both copies the same pipe identity
-    // before kernel_files_fork_prepare can add the child's hold.
+    // A host fork copies the wrappers. Promote pipe and socket descriptions before copying
+    // the wrappers so both processes use the identity that receives the child's hold.
     for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd) {
         const GuestFdResource *file = guest_fd_get(&task.files, fd);
-        if (!file || file->ops != &darwin_file_ops) continue;
+        if (!file || (file->ops != &darwin_file_ops && !guest_socket_resource(*file))) continue;
         KernelObjectId id;
-        int error = file->ops->poll_description(file->metadata, 1, &id);
+        int error = guest_socket_resource(*file) ? guest_socket_prepare_native_fork(*file)
+                                                : file->ops->poll_description(file->metadata, 1, &id);
         if (error < 0) return error;
     }
     return 0;
@@ -1550,11 +1732,12 @@ static int prepare_fork_poll_descriptions(void) {
 
 static int64_t fork_guest(KernelTask *caller, uint64_t flags) {
     if (!task.in_instance) {
-        pid_t child = fork();
+        pid_t child = fork_wait_child(caller->tid);
         if (!child) {
+            kernel_files_after_fork(&task.kernel_files, 1);
+            kernel_epoll_forked(host_events_registry());
             darwin_futex_reset_after_fork();
             signals_after_fork();
-            darwin_fd_events_after_fork();
             kernel_sysvipc_after_fork();
         }
         return child < 0 ? -darwin_linux_errno(errno) : child;
@@ -1563,7 +1746,7 @@ static int64_t fork_guest(KernelTask *caller, uint64_t flags) {
     if (prepared) return prepared;
     int ready[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, ready)) return -darwin_linux_errno(errno);
-    pid_t child = fork();
+    pid_t child = fork_wait_child(caller->tid);
     if (!child) {
         close(ready[1]);
         char byte;
@@ -1574,7 +1757,7 @@ static int64_t fork_guest(KernelTask *caller, uint64_t flags) {
         shared_instance.processes.self = getpid();
         shared_instance.processes.lock_host = shared_instance.processes.self;
         kernel_local_instance_forked(&shared_instance);
-        kernel_epoll_forked();
+        kernel_epoll_forked(host_events_registry());
         kernel_files_after_fork(&task.kernel_files, 1);
         kernel_wake_service_arm(&shared_instance.wake, 1);
         darwin_futex_reset_after_fork();
@@ -1588,7 +1771,7 @@ static int64_t fork_guest(KernelTask *caller, uint64_t flags) {
         job_call((JobRequest){.operation = JOB_FORK, .target = child}, -1, NULL);
     int registered = 0;
     if (!result) {
-        int added = kernel_ptable_add_process(&shared_instance.processes, child, process.pid, 17, child, 0, NULL);
+        int added = kernel_ptable_add_process(&shared_instance.processes, child, caller->tid, 17, child, 0, NULL);
         if (added < 0) result = added;
         else {
             registered = 1;
@@ -1613,6 +1796,7 @@ static int64_t fork_guest(KernelTask *caller, uint64_t flags) {
     close(ready[1]);
     if (child > 0 && result < 0) {
         while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
+        forget_wait_child(child);
         if (registered) darwin_instance_shared_reaped(&shared_instance, child, 0);
     }
     return result < 0 ? result : kernel_ptable_pid_visible(&shared_instance.processes, process.pid, child);
@@ -1833,18 +2017,15 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
         const GuestFdResource *resource = guest_fd_get(&task.files, (int)(uint32_t)args[0]);
         if (resource && guest_socket_is_local(*resource)) return darwin_unix_message(&sockets, op, args, import_unix_file);
     }
-    if (op >= GUEST_SOCKET && op <= GUEST_RECVMSG) return guest_socket_operation(&sockets, op, args);
+    if (op >= GUEST_SOCKET && op <= GUEST_SENDMMSG) return guest_socket_operation(&sockets, op, args);
     int fd = (int)(uint32_t)args[0];
     switch (op) {
     case GUEST_TIMERFD_CREATE:
-        return task.in_instance ? kernel_timerfd_create(&task.files, (int)(uint32_t)args[0], (unsigned)args[1])
-                                : darwin_timerfd_create(args[0], args[1]);
+        return kernel_timerfd_create(&task.files, (int)(uint32_t)args[0], (unsigned)args[1]);
     case GUEST_TIMERFD_SET:
-        return task.in_instance ? kernel_timerfd_settime_guest(&task.files, task.memory, args)
-                                : darwin_timerfd_set(fd, args[1], args[2], args[3]);
+        return kernel_timerfd_settime_guest(&task.files, task.memory, args);
     case GUEST_TIMERFD_GET:
-        return task.in_instance ? kernel_timerfd_gettime_guest(&task.files, task.memory, args)
-                                : darwin_timerfd_get(fd, args[1]);
+        return kernel_timerfd_gettime_guest(&task.files, task.memory, args);
     case GUEST_GETRANDOM: return darwin_guest_random(task.memory, args);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY:
         return linux_clock_operation(task.memory, op, args, darwin_sample_clock);
@@ -1974,7 +2155,7 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
 }
 
 GuestHost darwin_guest_host = {
-    .files = &task.files, .kernel_files = &task.kernel_files, .operation = operation, .events = &darwin_fd_events,
+    .files = &task.files, .kernel_files = &task.kernel_files, .operation = operation, .events = &host_events,
     .native_memfd = 1,
 };
 

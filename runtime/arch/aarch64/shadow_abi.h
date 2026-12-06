@@ -1,6 +1,41 @@
 #ifndef ELF_RUNTIME_ARCH_AARCH64_SHADOW_ABI_H
 #define ELF_RUNTIME_ARCH_AARCH64_SHADOW_ABI_H
 
+// Registers. Translated code runs the guest's registers in the host's own, but for four:
+//
+//   x18  the host platform's register (Darwin and Windows reserve it): never touched; the guest's
+//        x18 is virtual, in AArch64ThreadState (FN_VIRT_X18).
+//   x26  the engine's scratch: any sequence of translated code may clobber it, and every entry
+//        into the bank header and the trampolines passes a guest pc in it. The guest's x26 is
+//        virtual (FN_VIRT_X26).
+//   x27  fixed_bias (FN_FIXED_BIAS): where guest addresses below 4 GiB are on the host. Virtual
+//        guest x27.
+//   x28  the thread's AArch64ThreadState. Virtual guest x28.
+//
+// A sequence that needs more borrows guest registers and keeps their values in the thread state
+// meanwhile: the indirect branch lookup x16 and x17 (FN_SCRATCH0, FN_SCRATCH1, where the bank
+// header and the miss trampoline expect them), the bank header's shared tail x15 as well
+// (FN_SCRATCH2), the LSE emulation the saved_x slots of the registers it takes.
+//
+// Calls and returns (shadow_emit.c, "Indirect branches, calls and returns"). The host's return
+// address predictor is used as the guest's would be: a guest BL or BLR is a host `bl` to a stub of
+// its own, so that the host's x30 and the return address stack hold the host address after the
+// `bl`, which is where the translation of the guest's next instruction starts. The stub pushes the
+// pair (guest return address, that host address) on the thread's return stack (FN_RET_STACK), sets
+// x30 to the guest's return address, which is all the guest ever sees in it, and branches to the
+// target. A guest RET is a host `ret`, to the translation of the guest's return address, which the
+// predictor has: taken from the return stack when its newest entry is for that address, looked up
+// otherwise. x30 is the guest's x30 at the start of every guest instruction's translation; the
+// host's return address lives in it only between the `bl` and the stub's first instructions.
+// No host shadow stack (Arm GCS) may be enabled for the thread: its `ret`s do not return to its
+// `bl`s.
+//
+// Indirect branches. Each BR, BLR and RET looks its target up in code of its own (a stub after
+// the page's code), which ends in its own `br`, `ret` (RET) or `br` after the BLR's `bl`, so each
+// branch has its own entry in the host's branch predictor. Only rare cases go on in the bank header
+// (FN_BANK_HIT: a page the thread must first synchronise with, or one whose offsets are not
+// compact) or to the engine (FN_BANK_MISS: no translation yet).
+
 #ifdef __APPLE__
 #define FN_SYM(name) _##name
 #define FN_PAGE_SHIFT 14
@@ -22,6 +57,11 @@
 // Keep the fast lookup's alias distance at 64 MiB as translation regions shrink.
 #define FN_TABLE_BITS (26 - FN_CODE_SHIFT)
 #define FN_TABLE_SIZE (1 << FN_TABLE_BITS)
+// The most code one region's translation takes, its stubs included: 64 words per guest
+// instruction (an LSE emulation takes at most 24 in line, a RET's stub 47). The bank keeps this
+// much free for each translation, and every branch within one, down to the ±1 MiB of CBZ, CBNZ
+// and B.cond, reaches.
+#define FN_MAX_TRANSLATION_WORDS (FN_CODE_WORDS * 64)
 
 // Offsets inside AArch64ThreadState (pointed to by host x28).
 #define FN_VIRT_X18 0
@@ -47,20 +87,44 @@
 #define FN_OFFSET_TARGET 392
 // 16-byte aligned SIMD register save area (32 * 16 = 512 bytes -> ends at 912).
 #define FN_SAVED_V 400
+// The target of a BLR x30 between its `bl` and its stub, which the `bl` overwrites x30 for.
+#define FN_BRANCH_TARGET 912
+// The thread's return stack (shadow_emit.c, "The return stack"): FN_RET_SLOTS entries of 16 bytes
+// from FN_RET_STACK, a ring, each the guest's return address of a call and the host address that
+// translates it; FN_RET_TOP is the byte offset of the newest entry from FN_RET_STACK, a multiple of
+// 16 below FN_RET_MASK + 16. An entry whose guest address is odd (FN_RET_DEAD) matches no return.
+#define FN_RET_TOP 920
+#define FN_RET_STACK 928
+#define FN_RET_SLOTS 64
+#define FN_RET_MASK (16 * FN_RET_SLOTS - 16)
+#define FN_RET_DEAD 1
 
-// Offsets inside AArch64ShadowPage.
-#define FN_PAGE_GUEST 0
-#define FN_PAGE_SHADOW 8
-#define FN_PAGE_COMPACT_OFFSETS 16
-#define FN_PAGE_OFFSETS16 24
-#define FN_PAGE_OFFSETS32 32
-#define FN_PAGE_GEN 40
-#define FN_PAGE_IMMUTABLE 120
+// Offsets inside AArch64ShadowPage. The compact offset map is the page's first member, so that the
+// inline lookup reads it at the page's own address (FN_PAGE_COMPACT_OFFSETS points at it then).
+#define FN_PAGE_COMPACT 0
+#define FN_PAGE_GUEST 288
+#define FN_PAGE_SHADOW 296
+#define FN_PAGE_COMPACT_OFFSETS 304
+#define FN_PAGE_OFFSETS16 312
+#define FN_PAGE_OFFSETS32 320
+#define FN_PAGE_GEN 328
+// The generation the inline lookup compares with the thread's seen_gen: the page's own when its
+// offset map is compact, FN_LOOKUP_GEN_NEVER otherwise, which no thread has seen, so that the
+// lookup goes on in the bank header.
+#define FN_PAGE_LOOKUP_GEN 336
+#define FN_PAGE_IMMUTABLE 416
+#define FN_LOOKUP_GEN_NEVER 0x7fffffffffffffff
 
 // Trampoline offsets inside the header page of each executable code bank.
 #define FN_BANK_DIRECT 0
 #define FN_BANK_SYSCALL 32
 #define FN_BANK_TRAP 64
+// The inline lookup's rare cases: x26 = guest target, x16 = its page, guest x16 and x17 in
+// FN_SCRATCH0 and FN_SCRATCH1.
+#define FN_BANK_HIT 96
+// The inline lookup found no translation: x26 = guest target, guest x16 and x17 saved.
+#define FN_BANK_MISS 100
+// The whole lookup, for a direct branch of a page the guest can write to another region.
 #define FN_BANK_INDIRECT 128
 #define FN_BANK_HEADER_SIZE FN_PAGE_SIZE
 

@@ -101,6 +101,12 @@ void kernel_ptable_lock_word(KernelProcessTable *table, _Atomic uint32_t *word) 
     }
 }
 
+int kernel_ptable_try_lock_word(KernelProcessTable *table, _Atomic uint32_t *word) {
+    uint32_t holder = 0;
+    return atomic_compare_exchange_strong_explicit(word, &holder, holder_token(table), memory_order_acquire,
+                                                    memory_order_relaxed);
+}
+
 void kernel_ptable_unlock_word(_Atomic uint32_t *word) { atomic_store_explicit(word, 0, memory_order_release); }
 
 static void lock(KernelProcessTable *table) { kernel_ptable_lock_word(table, &table->records->lock); }
@@ -454,13 +460,14 @@ static int status_code(int32_t status, int *value) {
 
 // ---- Processes and threads ----------------------------------------------------------------------
 
-int32_t kernel_ptable_add_process(KernelProcessTable *table, int32_t pid, int32_t parent_id, int exit_signal,
+int32_t kernel_ptable_add_process(KernelProcessTable *table, int32_t pid, int32_t parent_tid, int exit_signal,
                                   int64_t host, int64_t host_thread, const char *comm) {
     KernelPidTable *records = table->records;
     int32_t result;
     lock(table);
-    KernelPidRecord *parent = parent_id ? live_process(records, parent_id) : NULL;
-    if (parent_id && !parent) result = -LINUX_ESRCH;
+    KernelPidRecord *creator = parent_tid ? find(records, parent_tid) : NULL;
+    KernelPidRecord *parent = creator ? live_process(records, creator->tgid) : NULL;
+    if (parent_tid && !parent) result = -LINUX_ESRCH;
     else if (pid < 0) result = -LINUX_EINVAL;
     else if (pid && find(records, pid)) result = -LINUX_EEXIST;
     else result = pid ? pid : allocate(records);
@@ -478,7 +485,8 @@ int32_t kernel_ptable_add_process(KernelProcessTable *table, int32_t pid, int32_
     if (record) {
         uint64_t identity = ++records->last_identity;
         *record = (KernelPidRecord){
-            .id = result, .tgid = result, .parent = parent_id, .pgid = result, .sid = result,
+            .id = result, .tgid = result, .parent = parent ? parent->id : 0, .pgid = result, .sid = result,
+            .parent_tid = parent && parent_tid != parent->id ? parent_tid : 0,
             .state = KERNEL_PID_RUNNING, .kind = KERNEL_PID_PROCESS, .exit_signal = (uint8_t)exit_signal,
             .host = host, .host_thread = host_thread, .start_ns = (uint64_t)kernel_clock_monotonic_ns(),
             .identity = identity, .group_identity = identity,
@@ -686,11 +694,44 @@ void kernel_ptable_discard(KernelProcessTable *table, int32_t pid) {
     unlock(table);
 }
 
+static int32_t wait_parent_tid(const KernelPidRecord *child) {
+    return child->parent_tid ? child->parent_tid : child->parent;
+}
+
+static int32_t surviving_thread(KernelPidTable *records, int32_t pid) {
+    KernelPidRecord *leader = live_process(records, pid);
+    if (!leader) return pid;
+    if (!leader->leader_exited) return pid;
+    const KernelPidRecord *first = NULL;
+    for (unsigned i = 0; i < used_slots(records); ++i) {
+        const KernelPidRecord *thread = &records->records[i];
+        if (thread->state == KERNEL_PID_FREE || thread->kind != KERNEL_PID_THREAD || thread->tgid != pid ||
+            thread->exiting) continue;
+        if (!first || thread->identity < first->identity) first = thread;
+    }
+    return first ? first->id : pid;
+}
+
 void kernel_ptable_remove_thread(KernelProcessTable *table, int32_t tid) {
+    Notices notices = {.count = 0};
     lock(table);
-    KernelPidRecord *record = find(table->records, tid);
-    if (record && record->kind == KERNEL_PID_THREAD) release(table->records, record);
+    KernelPidTable *records = table->records;
+    KernelPidRecord *record = find(records, tid);
+    if (record) {
+        int32_t pid = record->tgid;
+        if (record->kind == KERNEL_PID_THREAD) release(records, record);
+        else record->leader_exited = 1;
+        int32_t next = surviving_thread(records, pid);
+        int moved = 0;
+        FOR_EACH_PROCESS(records, child) {
+            if (child->parent != pid || wait_parent_tid(child) != tid || next == tid) continue;
+            child->parent_tid = next == pid ? 0 : next;
+            moved = 1;
+        }
+        if (moved) wake_parent(records, &notices, pid);
+    }
     unlock(table);
+    deliver(table, &notices);
 }
 
 // The threads of process `pid` other than the first.
@@ -750,6 +791,9 @@ int32_t kernel_ptable_exec(KernelProcessTable *table, int32_t pid, int32_t tid, 
             thread->cred.user_namespace = 0;
         }
         remove_threads(records, pid);
+        FOR_EACH_PROCESS(records, child)
+            if (child->parent == pid) child->parent_tid = 0;
+        process->leader_exited = 0;
         process->flags |= KERNEL_PID_EXECED;
         __atomic_store_n(&process->robust_list, 0, __ATOMIC_RELAXED); // the old program's
         // Linux's begin_new_exec: dumpable again, unless the program runs with another identity
@@ -1048,11 +1092,13 @@ static void end_process(KernelPidTable *records, KernelPidRecord *process, int32
     process->flags &= (uint8_t)~(KERNEL_PID_REPORT_STOP | KERNEL_PID_REPORT_CONT);
     if (process->sid == process->id && process->terminal) leader_hangup(records, process->terminal, 1, notices);
     int32_t reaper = reaper_of(records, process);
+    int32_t reaper_tid = surviving_thread(records, reaper);
     int32_t groups[HANGUPS]; // the children's groups in its session, which it may have orphaned
     unsigned group_count = 0;
     FOR_EACH_PROCESS(records, child) {
         if (child->parent != process->id) continue;
         child->parent = reaper;
+        child->parent_tid = reaper_tid == reaper ? 0 : reaper_tid;
         if (child->state != KERNEL_PID_ZOMBIE) {
             unsigned index = 0;
             while (index < group_count && groups[index] != child->pgid) ++index;
@@ -1565,8 +1611,9 @@ static int32_t look(KernelProcessTable *table, int32_t caller_id, int32_t pid, i
     int32_t result = -LINUX_ECHILD;
     if (in_flight) *in_flight = 0;
     lock(table);
-    KernelPidRecord *caller = find_process(records, caller_id);
-    const KernelPidNamespace *ns = pidns_for(records, caller_id);
+    KernelPidRecord *waiter = find(records, caller_id);
+    KernelPidRecord *caller = waiter ? find_process(records, waiter->tgid) : NULL;
+    const KernelPidNamespace *ns = caller ? pidns_for(records, caller->id) : NULL;
     if (ns && (pid > 0 || pid < -1)) {
         int32_t canonical = pid > 0 ? pidns_resolve(records, ns, pid) : pidns_group(records, ns, -pid, 0, 1);
         if (!canonical) { unlock(table); return -LINUX_ECHILD; }
@@ -1578,15 +1625,18 @@ static int32_t look(KernelProcessTable *table, int32_t caller_id, int32_t pid, i
     }
     int keep = options & KERNEL_WNOWAIT;
     FOR_EACH_PROCESS(records, child) {
-        if (!caller || child->parent != caller_id || !selected(caller, child, pid, options)) continue;
+        if (!caller || child->parent != caller->id || !selected(caller, child, pid, options)) continue;
+        if ((options & KERNEL_WNOTHREAD) && wait_parent_tid(child) != caller_id) continue;
         int32_t visible = pidns_visible(records, ns, child->id);
         if (!visible) continue;
+        int exited = child->state == KERNEL_PID_ZOMBIE;
+        if (exited && !(options & KERNEL_WEXITED)) continue;
         result = 0;
-        if (child->state == KERNEL_PID_ZOMBIE && (options & KERNEL_WEXITED) &&
-            (child->flags & KERNEL_PID_NOTICE_PENDING) && in_flight)
-            *in_flight = 1;
-        if (child->state == KERNEL_PID_ZOMBIE && (options & KERNEL_WEXITED) &&
-            !(child->flags & KERNEL_PID_NOTICE_PENDING)) {
+        if (exited) {
+            if (child->flags & KERNEL_PID_NOTICE_PENDING) {
+                if (in_flight) *in_flight = 1;
+                continue;
+            }
             report(child, child->status, out);
             if (!keep) release(records, child);
         } else if (child->state == KERNEL_PID_STOPPED && (child->flags & KERNEL_PID_REPORT_STOP) &&

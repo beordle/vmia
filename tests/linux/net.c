@@ -151,6 +151,8 @@ static void nonblock(void) {
     check(epoll_wait(queue, &ready, 1, 5000) == 1 && (ready.events & EPOLLOUT) && !(ready.events & EPOLLERR),
           "nonblock-writable");
     check(socket_error(fd) == 0, "nonblock-so-error");
+    check(connect(fd, (struct sockaddr *)&to, sizeof(to)) == 0, "nonblock-connect-completed");
+    check(connect(fd, (struct sockaddr *)&to, sizeof(to)) == -1 && errno == EISCONN, "nonblock-connected");
     struct sockaddr_in peer;
     socklen_t size = sizeof(peer);
     check(getpeername(fd, (struct sockaddr *)&peer, &size) == 0 && peer.sin_addr.s_addr == to.sin_addr.s_addr,

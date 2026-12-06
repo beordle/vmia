@@ -24,15 +24,34 @@ void kernel_host_ready_resume(KernelHostReadyLocal *local) {
 }
 
 void kernel_host_ready_register(Instance *instance, KernelHostReadySource *source, KernelObjectId id,
-                                uintptr_t native, unsigned kind) {
+                                uintptr_t native, unsigned kind, KernelHostReadyFilter filter, void *context) {
     KernelHostReadyLocal *local = instance ? instance->host_ready : NULL;
     if (!local || source->local) return;
     kernel_mutex_lock(&local->lock);
-    *source = (KernelHostReadySource){.local = local, .next = local->sources, .id = id, .native = native, .kind = kind};
+    *source = (KernelHostReadySource){.local = local, .next = local->sources, .id = id, .native = native, .kind = kind,
+                                      .filter = filter, .context = context};
     if (local->sources) local->sources->previous = source;
     local->sources = source;
     kernel_wake_service_arm(instance->wake, 1);
     kernel_mutex_unlock(&local->lock);
+}
+
+void kernel_host_ready_set_prepare(KernelHostReadySource *source, KernelHostReadyPrepare prepare, void *context) {
+    KernelHostReadyLocal *local = source->local;
+    if (!local) return;
+    kernel_mutex_lock(&local->lock);
+    source->prepare = prepare;
+    source->prepare_context = context;
+    kernel_mutex_unlock(&local->lock);
+}
+
+int kernel_host_ready_prepare(KernelHostReadySource *source) {
+    KernelHostReadyLocal *local = source->local;
+    if (!local) return 0;
+    kernel_mutex_lock(&local->lock);
+    int result = source->prepare ? source->prepare(source->prepare_context) : 0;
+    kernel_mutex_unlock(&local->lock);
+    return result;
 }
 
 Instance *kernel_host_ready_unregister(KernelHostReadySource *source) {
@@ -68,8 +87,10 @@ static int sample_source(KernelHostReadyLocal *local, const KernelHostReadySourc
         sample = ++events->host_poll_epoch;
     kernel_ptable_unlock_word(&events->lock);
     if (!sample) return 0;
+    if (source->prepare && source->prepare(source->prepare_context)) return 1;
 
     uint32_t mask = local->poll(source->native, source->kind);
+    if (source->filter) mask = source->filter(source->native, mask, source->context);
     kernel_ptable_lock_word(instance->processes, &events->lock);
     // A newer sample or a drain may have arrived while the host was being queried.
     if (ready->generation == source->id.generation && ready->watchers && sample > ready->sampled) {
@@ -166,6 +187,10 @@ void kernel_host_ready_drained(Instance *instance, KernelObjectId id, int writin
 void kernel_host_ready_input(Instance *instance, KernelObjectId id, int readable) {
     KernelSharedEvents *events = instance->events;
     kernel_ptable_lock_word(instance->processes, &events->lock);
+    if (!kernel_object_live(instance->objects, id)) {
+        kernel_ptable_unlock_word(&events->lock);
+        return;
+    }
     KernelHostReady *ready = &events->host_ready[id.index];
     if (ready->generation != id.generation) *ready = (KernelHostReady){.generation = id.generation};
     uint32_t old = ready->mask | ready->synthetic;

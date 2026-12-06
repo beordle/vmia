@@ -216,7 +216,7 @@ int main(void) {
     GuestFdEvent events[2];
     CHECK_EQ(host_events.wait(epoll_fd, events, 2, 0), 0);
     pthread_create(&thread, NULL, write_pipe_later, NULL);
-    CHECK_EQ(host_events.wait(epoll_fd, events, 2, 2000), 1);
+    CHECK_EQ(host_events.wait(epoll_fd, events, 2, kernel_clock_monotonic_ns() + 2000 * MS), 1);
     CHECK_EQ(events[0].data, 7);
     pthread_join(thread, NULL);
     char path[] = "/tmp/test_host_events.XXXXXX";

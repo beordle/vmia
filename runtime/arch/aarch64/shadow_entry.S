@@ -140,15 +140,22 @@ FN_SYM(aarch64_shadow_enter_asm):
 3:
 .endm
 
-// Position-independent dispatchers copied into each code bank header.
-// Entry: x26 = guest target PC, x28 = AArch64ThreadState*, x27 = fixed_bias. Preserves NZCV.
+// Position-independent code copied into each code bank header: what translated code's own lookups
+// (shadow_emit.c, emit_lookup) leave to it, and the lookup of the direct branches that are not
+// chained. Entry: x26 = guest target PC, x28 = AArch64ThreadState*, x27 = fixed_bias. Preserves
+// NZCV.
 .p2align 3
 .globl FN_SYM(aarch64_shadow_bank_indirect), FN_SYM(aarch64_shadow_bank_direct)
+.globl FN_SYM(aarch64_shadow_bank_hit), FN_SYM(aarch64_shadow_bank_miss)
 .globl FN_SYM(aarch64_shadow_bank_indirect_end)
 FN_SYM(aarch64_shadow_bank_indirect):
     str x16, [x28, #FN_SCRATCH0]
     str x17, [x28, #FN_SCRATCH1]
     fn_bank_lookup L_bank_miss
+// FN_BANK_HIT: x16 = the target's page, guest x16 and x17 saved. The thread synchronises with the
+// page's code if it has not yet (an `isb` once it sees a newer generation), and goes on at the
+// translation of x26 through whichever offset map the page has.
+FN_SYM(aarch64_shadow_bank_hit):
 L_bank_hit:
     str x15, [x28, #FN_SCRATCH2]
     ldr x17, [x16, #FN_PAGE_GEN]
@@ -167,6 +174,8 @@ L_bank_isb:
     str x17, [x28, #FN_SEEN_GEN]
     isb
     b L_bank_go
+// FN_BANK_MISS: guest x16 and x17 saved, x26 has no translation the lookup can find.
+FN_SYM(aarch64_shadow_bank_miss):
 L_bank_miss:
     ldr x16, L_bank_miss_target
     br x16
