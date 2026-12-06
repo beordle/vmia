@@ -43,6 +43,23 @@
 
 typedef struct WindowsAllocation WindowsAllocation;
 
+// The placeholder calls (Windows 10 1803 and later, and wine): VirtualAlloc2, MapViewOfFile3 and
+// UnmapViewOfFile2, which map views into address space reserved beforehand and give it back
+// reserved, so that nothing else takes it meanwhile. NULL where the host has none, or with
+// ELFRUN_WINDOWS_PLACEHOLDERS=0.
+typedef void *(__stdcall *WindowsVirtualAlloc2)(void *process, void *address, size_t size, unsigned long type,
+                                                unsigned long protection, void *parameters, unsigned long count);
+typedef void *(__stdcall *WindowsMapViewOfFile3)(void *section, void *process, void *address, unsigned long long offset,
+                                                 size_t size, unsigned long type, unsigned long protection,
+                                                 void *parameters, unsigned long count);
+typedef int(__stdcall *WindowsUnmapViewOfFile2)(void *process, void *address, unsigned long flags);
+typedef struct {
+    WindowsVirtualAlloc2 reserve;
+    WindowsMapViewOfFile3 map;
+    WindowsUnmapViewOfFile2 unmap;
+} WindowsPlaceholders;
+const WindowsPlaceholders *windows_placeholders(void);
+
 // The guest's address space as core/mm/mm.h's memory system calls see it, with the arena as its
 // window, for what maps memory at addresses it chooses itself (a snapshot's restore).
 MmSpace windows_memory_space(GuestMemory *memory, WindowsAllocation **allocations);

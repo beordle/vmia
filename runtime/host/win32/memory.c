@@ -268,17 +268,9 @@ static int may_be_written(DWORD protection) {
 // ELFRUN_WINDOWS_PLACEHOLDERS=0) the view goes into free address space, and its pieces are mapped
 // there again when it is split.
 
-typedef PVOID(WINAPI *VirtualAlloc2Call)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void *, ULONG);
-typedef PVOID(WINAPI *MapViewOfFile3Call)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, void *, ULONG);
-typedef BOOL(WINAPI *UnmapViewOfFile2Call)(HANDLE, PVOID, ULONG);
+typedef WindowsPlaceholders Placeholders;
 
-typedef struct {
-    VirtualAlloc2Call reserve;
-    MapViewOfFile3Call map;
-    UnmapViewOfFile2Call unmap;
-} Placeholders;
-
-static const Placeholders *placeholders(void) {
+const WindowsPlaceholders *windows_placeholders(void) {
     static Placeholders found;
     static volatile LONG state; // 0: not looked for yet, 1: found, 2: none
     if (!state) {
@@ -287,9 +279,9 @@ static const Placeholders *placeholders(void) {
         DWORD length = GetEnvironmentVariableW(L"ELFRUN_WINDOWS_PLACEHOLDERS", setting, 4);
         Placeholders api = {0};
         if (module && !(length == 1 && setting[0] == L'0')) {
-            api.reserve = (VirtualAlloc2Call)(void *)GetProcAddress(module, "VirtualAlloc2");
-            api.map = (MapViewOfFile3Call)(void *)GetProcAddress(module, "MapViewOfFile3");
-            api.unmap = (UnmapViewOfFile2Call)(void *)GetProcAddress(module, "UnmapViewOfFile2");
+            api.reserve = (WindowsVirtualAlloc2)(void *)GetProcAddress(module, "VirtualAlloc2");
+            api.map = (WindowsMapViewOfFile3)(void *)GetProcAddress(module, "MapViewOfFile3");
+            api.unmap = (WindowsUnmapViewOfFile2)(void *)GetProcAddress(module, "UnmapViewOfFile2");
         }
         if (api.reserve && api.map && api.unmap) found = api;
         InterlockedExchange(&state, found.reserve ? 1 : 2);
@@ -301,7 +293,7 @@ static const Placeholders *placeholders(void) {
 // placeholder. -LINUX_EEXIST when it is not free.
 static int span_claim(uint64_t base, uint64_t size) {
     void *address = (void *)(uintptr_t)base;
-    const Placeholders *api = placeholders();
+    const Placeholders *api = windows_placeholders();
     if (api)
         return api->reserve(NULL, address, (SIZE_T)size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0)
                ? 0 : -LINUX_EEXIST;
@@ -338,7 +330,7 @@ static int view_map(const WindowsAllocation *view, DWORD protection) {
     // reports as ERROR_ACCESS_DENIED): a file's section ends with the file, inside its last page.
     // The view still covers that whole page, as the guest's mapping does.
     SIZE_T bytes = (SIZE_T)lesser(view->mapped, view->section_size - view->offset);
-    const Placeholders *api = placeholders();
+    const Placeholders *api = windows_placeholders();
     if (api) {
         int error = carve(view->base, view->base + view->mapped);
         if (error) return error;
@@ -364,7 +356,7 @@ static void close_view_handles(const WindowsAllocation *view) {
 // Gives `view`'s granules and handles back, and frees it.
 static void view_release(WindowsAllocation *view) {
     if (view->mapped) UnmapViewOfFile((void *)(uintptr_t)view->base);
-    if (placeholders()) release_placeholders(view->base, view->base + view->size);
+    if (windows_placeholders()) release_placeholders(view->base, view->base + view->size);
     close_view_handles(view);
     free(view);
 }
@@ -437,7 +429,7 @@ static int cut_view(const GuestMemory *memory, WindowsAllocation **slot, uint64_
         *next = &view->next;
         return gone_from < gone_to ? set_protection(gone_from, gone_to, PAGE_NOACCESS, 0) : 0;
     }
-    const Placeholders *api = placeholders();
+    const Placeholders *api = windows_placeholders();
     size_t saved_count = 0;
     SavedRun *saved = count ? save_protections(view, &saved_count) : NULL;
     if (count && !saved) {

@@ -32,7 +32,9 @@
 //                        one made, never looked up by itself, and its SIGSEGV handler must see the
 //                        faulting instruction's address
 //
-// Each prints PASSED, or why not, and exits 0 when it passed.
+// Each prints PASSED, or why not, and exits 0 when it passed. The program runs itself by the path
+// /proc/self/exe names, or by SHARE_SELF's where that is not one the guest can run (the Windows
+// worker names the host's file there: runtime/tools/wine_share.sh).
 
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -468,8 +470,10 @@ static int fault(void) {
 }
 
 int main(int argc, char **argv) {
-    ssize_t length = readlink("/proc/self/exe", self, sizeof(self) - 1);
-    if (length <= 0) return fail("readlink");
+    const char *named = getenv("SHARE_SELF");
+    ssize_t length = named ? (ssize_t)snprintf(self, sizeof(self), "%s", named)
+                           : readlink("/proc/self/exe", self, sizeof(self) - 1);
+    if (length <= 0 || (size_t)length >= sizeof(self)) return fail("readlink");
     self[length] = 0;
     snprintf(directory, sizeof(directory), "%s", self);
     char *slash = strrchr(directory, '/');
