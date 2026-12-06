@@ -46,7 +46,7 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 8,
+    KERNEL_PID_TABLE_VERSION = 9,
     KERNEL_PID_NS_DEPTH = 32,
     KERNEL_PID_NAMESPACES = 128,
 };
@@ -88,6 +88,7 @@ typedef struct {
     int32_t id;         // pid or tid; 0 in a free record
     int32_t tgid;       // the process: `id` for a process record
     int32_t parent;     // process: the parent's pid, 0 for one without a parent in the instance
+    int32_t parent_tid; // process: which thread may wait with __WNOTHREAD, 0 for the group leader
     int32_t pgid, sid;  // process: its group and session
     uint32_t terminal;  // process: its controlling terminal (a KernelPidTerminal id), 0 for none
     uint8_t state;      // KernelPidState
@@ -118,6 +119,7 @@ typedef struct {
     uint64_t core_limit[2];
     uint32_t dumpable;
     uint32_t exiting; // signal delivery has stopped, but object teardown still precedes wait
+    uint32_t leader_exited; // the first thread ended, but this record still represents its group
     // The thread's credentials (core/task/cred.h; refactor/15-credentials.md): a process record holds
     // its first thread's. Only the thread itself changes them (kernel_cred_commit), under the lock.
     KernelCredentials cred;
@@ -266,12 +268,12 @@ void kernel_ptable_unlock_word(_Atomic uint32_t *word);
 // ---- Processes and threads ----------------------------------------------------------------------
 
 // A new process: `pid` (0 hands out a free one; one a host chose, such as a supervisor whose ids
-// are host pids, may lie above the range handed out), child of `parent`, whose group, session and
-// terminal it joins, or, with `parent` 0, a process without a parent in the instance that leads a
+// are host pids, may lie above the range handed out), child of `parent_tid`, whose group, session and
+// terminal it joins, or, with `parent_tid` 0, a process without a parent in the instance that leads a
 // session of its own (an instance's first process). `host` may be 0 until the host process
 // exists (kernel_ptable_set_host). Returns the pid, -EAGAIN when the table is full, -EEXIST, or
 // -ESRCH for an unknown parent.
-int32_t kernel_ptable_add_process(KernelProcessTable *table, int32_t pid, int32_t parent, int exit_signal,
+int32_t kernel_ptable_add_process(KernelProcessTable *table, int32_t pid, int32_t parent_tid, int exit_signal,
                                   int64_t host, int64_t host_thread, const char *comm);
 // A new thread of process `tgid`: its tid, or -EAGAIN, -ESRCH.
 int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int64_t host_thread);
@@ -458,10 +460,12 @@ typedef struct {
     uint64_t user_ns, system_ns;
 } KernelWaitResult;
 
-// One look for a child of `caller` that `pid` selects (as wait4's: >0, -1, 0, -pgid) in a state
+// One look for a child of the thread `caller` (or its group without __WNOTHREAD) that `pid`
+// selects (as wait4's: >0, -1, 0, -pgid) in a state
 // `options` asks for (KERNEL_WEXITED for ended ones; wait4 always asks for it). A zombie found is
 // reaped unless KERNEL_WNOWAIT; one whose SIGCHLD is still on its way (KERNEL_PID_NOTICE_PENDING)
-// is not ready yet. Returns the child's pid, 0 when children qualify but none is ready, or -ECHILD.
+// is not ready yet. Returns the child's pid, 0 when children can still match but none is ready,
+// or -ECHILD when no child can supply a requested event.
 // `*events` (may be NULL) is the caller's event counter as it was before the look, for
 // kernel_ptable_wait.
 int32_t kernel_ptable_wait_once(KernelProcessTable *table, int32_t caller, int32_t pid, int options,

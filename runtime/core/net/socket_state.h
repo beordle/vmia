@@ -66,6 +66,9 @@ typedef struct {
     uint8_t udp_native_connected; // a native UDP association can exist with a peer port of zero
     uint8_t udp_native_loopback_bound; // an exclusive bind to a host loopback address
     uint8_t tcp_native_reserved; // an exclusive host-loopback bind that has yet to listen or connect
+    uint8_t tcp_native_exported; // a native recipient can hold the transport beyond our wrappers
+    _Atomic int tcp_native_active;
+    int64_t tcp_native_hold; // broker transport, replaceable while unused by local wrappers
     uint8_t receive_inq;
     uint8_t receive_timestamp;
     uint8_t packet_stamp_valid;

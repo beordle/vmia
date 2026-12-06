@@ -561,7 +561,7 @@ static int64_t start_fs_vfork(DarwinThread *state, GuestContext *regs, const uin
     DarwinFsVfork *state_save = calloc(1, sizeof(*state_save));
     if (!state_save) return -LINUX_ENOMEM;
     KernelProcessTable *table = kernel_cred_table(parent);
-    int32_t pid = kernel_ptable_add_process(table, 0, parent->pid, 17, 0, 0, NULL);
+    int32_t pid = kernel_ptable_add_process(table, 0, task->tid, 17, 0, 0, NULL);
     int error = pid < 0 ? pid : kernel_ptable_set_cred(table, pid, kernel_task_cred(task));
     state_save->tls = state->arch.tls;
     state_save->clear_tid = state->clear_tid;

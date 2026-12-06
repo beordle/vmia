@@ -149,6 +149,16 @@ siginfo (guest `si_pid`). On Linux the counter is a shared futex and the host se
 itself; on Windows a manual-reset event named after the waiter's Windows process id and a post
 to its signal mailbox.
 
+The table keeps an exited child eligible only for waits that request `WEXITED`. An event-only
+wait can still block on a matching live child. Windows reports stops and continues after the
+guest threads park or resume through core's signal handling. Darwin obtains native events from
+the host and tracks its own direct fork children to check whether a stop or continue can still
+occur while an earlier child's exit remains available for reaping.
+Each child also records its creating thread for `__WNOTHREAD`. A surviving thread takes over
+when that thread leaves, while the parent's process ID still supplies `getppid` and SIGCHLD
+routing. The process table records ownership in snapshots. The Darwin adapter tracks the same
+ownership for its direct native children, which remain waitable on the host after guest exit.
+
 **Ownership of host processes.** A host process belongs to the worker that started it.
 - Linux: the first worker is the host's child subreaper, so host parentage mirrors guest
   parentage (orphans included). Each worker reaps its own host children on a thread of its own
