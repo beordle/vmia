@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""A small SOCKS5 server for tests (RFC 1928, with the username and password of RFC 1929).
+"""A small SOCKS5 and HTTP CONNECT proxy for tests (RFC 1928 with RFC 1929's username and password;
+RFC 9110's CONNECT with the Basic scheme of RFC 7617).
 
     python3 socks5_server.py [--user USER --password PASSWORD] [--map DEST=TARGET]...
                              [--fixtures] [--ready FILE] [--log FILE]
 
 It serves CONNECT and UDP ASSOCIATE (BIND is refused, reply 7) on 127.0.0.1 at a port of its own,
-which it writes to the --ready file once it accepts connections, with the ports of its fixtures.
+and HTTP CONNECT at another, with the same destinations and credentials; it writes the ports to
+the --ready file once it accepts connections, with the ports of its fixtures. Over HTTP a refused
+destination is 502 and one not allowed 403; wrong credentials are 407.
 Each request is logged as one line: "CONNECT 192.0.2.10:80", "UDP 192.0.2.10:7", or
 "AUTH-FAILED". --map sends a destination elsewhere (DEST and TARGET are HOST:PORT, IPv6 in
 brackets), so that tests can name addresses no host route reaches and still be served.
@@ -19,10 +22,13 @@ brackets), so that tests can name addresses no host route reaches and still be s
     192.0.2.53:53, 8.8.8.8:53, 1.1.1.1:53               a name server, over UDP and TCP: every name
                                                         under .test has the A record 192.0.2.10,
                                                         no other name exists
-The name server is also on 127.0.0.1 itself, at the --ready file's fourth port.
+The name server is also on 127.0.0.1 itself, at the --ready file's fourth port. The HTTP server
+is also at the sixth port, slow to accept: a connection there stays in progress until a request
+for /release to the HTTP server (then about a second more, until the client sends its SYN again).
 """
 
 import argparse
+import base64
 import ipaddress
 import os
 import select
@@ -241,10 +247,54 @@ class Server:
             relay_socket.close()
             outbound.close()
 
-    def serve(self, listener):
+    def handle_http(self, conn):
+        args = self.args
+        try:
+            header = b''
+            while not header.endswith(b'\r\n\r\n'):
+                byte = conn.recv(1)  # nothing after the header is the proxy's
+                if not byte:
+                    return
+                header += byte
+            lines = header.decode('latin-1').split('\r\n')
+            method, authority, _ = lines[0].split(' ', 2)
+            if method != 'CONNECT':
+                conn.sendall(b'HTTP/1.1 405 Method Not Allowed\r\n\r\n')
+                return
+            if args.user is not None:
+                expected = 'Basic ' + base64.b64encode(('%s:%s' % (args.user, args.password)).encode()).decode()
+                given = [line.split(':', 1)[1].strip() for line in lines[1:]
+                         if line.lower().startswith('proxy-authorization:')]
+                if given != [expected]:
+                    log(args, 'AUTH-FAILED')
+                    conn.sendall(b'HTTP/1.1 407 Proxy Authentication Required\r\n'
+                                 b'Proxy-Authenticate: Basic realm="test"\r\n\r\n')
+                    return
+            host, port = parse_hostport(authority)
+            name = canonical(host, port)
+            log(args, 'CONNECT ' + name)
+            time.sleep(self.delay.get(name, 0))
+            target = self.target(host, port)
+            if isinstance(target, int):
+                conn.sendall(b'HTTP/1.1 403 Forbidden\r\n\r\n' if target == 2 else b'HTTP/1.1 502 Bad Gateway\r\n\r\n')
+                return
+            try:
+                upstream = socket.create_connection(target, timeout=5)
+            except OSError:
+                conn.sendall(b'HTTP/1.1 502 Bad Gateway\r\n\r\n')
+                return
+            upstream.settimeout(None)
+            conn.sendall(b'HTTP/1.1 200 Connection established\r\n\r\n')
+            relay(conn, upstream)
+        except (ConnectionError, OSError, ValueError):
+            pass
+        finally:
+            conn.close()
+
+    def serve(self, listener, handle):
         while True:
             conn, _ = listener.accept()
-            threading.Thread(target=self.handle, args=(conn,), daemon=True).start()
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
 
 
 def udp_socket():
@@ -266,22 +316,65 @@ def start_fixtures(server):
     http.bind(('127.0.0.1', 0))
     http.listen(16)
 
-    def serve_http():
-        while True:
-            conn, _ = http.accept()
+    def answer(conn):
+        try:
+            request = b''
+            while b'\r\n\r\n' not in request:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                request += chunk
+            if request.startswith(b'GET /release '):
+                release.set()
+            conn.sendall(b'HTTP/1.0 200 OK\r\nContent-Length: 7\r\n\r\nproxied')
+        finally:
+            conn.close()
 
-            def answer(conn=conn):
+    def serve_http(listener):
+        while True:
+            conn, _ = listener.accept()
+            threading.Thread(target=answer, args=(conn,), daemon=True).start()
+
+    # The same HTTP server, slow to accept: its accept queue is full of connections of its own, so
+    # a client's connection stays in progress (the host drops its SYN) until the HTTP server is
+    # asked for /release: then the queue drains, and the SYN the client sends again gets through.
+    # Two seconds later the queue is full again.
+    slow = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    slow.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    slow.bind(('127.0.0.1', 0))
+    slow.listen(0)
+    release = threading.Event()
+
+    def fill_slow():
+        fillers = []
+        for _ in range(2):
+            filler = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            filler.setblocking(False)
+            filler.connect_ex(slow.getsockname())
+            fillers.append(filler)
+        time.sleep(0.1)
+        return fillers
+
+    def serve_slow():
+        while True:
+            fillers = fill_slow()
+            release.wait()
+            release.clear()
+            names = {filler.getsockname() for filler in fillers}
+            deadline = time.monotonic() + 2
+            slow.settimeout(0.05)
+            while time.monotonic() < deadline:
                 try:
-                    request = b''
-                    while b'\r\n\r\n' not in request:
-                        chunk = conn.recv(4096)
-                        if not chunk:
-                            break
-                        request += chunk
-                    conn.sendall(b'HTTP/1.0 200 OK\r\nContent-Length: 7\r\n\r\nproxied')
-                finally:
+                    conn, peer = slow.accept()
+                except (socket.timeout, BlockingIOError):
+                    continue
+                if peer in names:
                     conn.close()
-            threading.Thread(target=answer, daemon=True).start()
+                else:
+                    conn.settimeout(None)
+                    threading.Thread(target=answer, args=(conn,), daemon=True).start()
+            for filler in fillers:
+                filler.close()
 
     echo = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     echo.bind(('127.0.0.1', 0))
@@ -291,7 +384,8 @@ def start_fixtures(server):
             data, source = echo.recvfrom(65536)
             echo.sendto(b'echo:' + data, source)
 
-    threading.Thread(target=serve_http, daemon=True).start()
+    threading.Thread(target=serve_http, args=(http,), daemon=True).start()
+    threading.Thread(target=serve_slow, daemon=True).start()
     threading.Thread(target=serve_echo, daemon=True).start()
     dns_port = start_dns()
     http_target = ('127.0.0.1', http.getsockname()[1])
@@ -303,7 +397,7 @@ def start_fixtures(server):
     for dest in ('192.0.2.53', '8.8.8.8', '1.1.1.1'):
         server.map[canonical(dest, 53)] = ('127.0.0.1', dns_port)
     server.delay[canonical('192.0.2.11', 80)] = 0.3
-    return http.getsockname()[1], echo.getsockname()[1], dns_port
+    return http.getsockname()[1], echo.getsockname()[1], dns_port, slow.getsockname()[1]
 
 
 def dns_answer(query):
@@ -379,16 +473,21 @@ def main():
     parser.add_argument('--password', default='')
     parser.add_argument('--map', action='append', default=[])
     parser.add_argument('--fixtures', action='store_true')
-    parser.add_argument('--ready', help='file to write "SOCKS_PORT HTTP_PORT ECHO_PORT DNS_PORT" to')
+    parser.add_argument('--ready',
+                        help='file to write "SOCKS_PORT HTTP_PORT ECHO_PORT DNS_PORT HTTP_PROXY_PORT SLOW_PORT" to')
     parser.add_argument('--log')
     args = parser.parse_args()
     server = Server(args)
-    ports = start_fixtures(server) if args.fixtures else (0, 0, 0)
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    listener.bind(('127.0.0.1', 0))
-    listener.listen(64)
-    line = '%d %d %d %d\n' % ((listener.getsockname()[1],) + tuple(ports))
+    ports = start_fixtures(server) if args.fixtures else (0, 0, 0, 0)
+    listeners = []
+    for _ in range(2):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(64)
+        listeners.append(listener)
+    socks, http = listeners
+    line = '%d %d %d %d %d %d\n' % ((socks.getsockname()[1],) + tuple(ports[:3]) + (http.getsockname()[1], ports[3]))
     if args.ready:
         with open(args.ready + '.tmp', 'w') as out:
             out.write(line)
@@ -396,8 +495,9 @@ def main():
     else:
         sys.stdout.write(line)
         sys.stdout.flush()
+    threading.Thread(target=server.serve, args=(http, server.handle_http), daemon=True).start()
     try:
-        server.serve(listener)
+        server.serve(socks, server.handle)
     except KeyboardInterrupt:
         pass
 

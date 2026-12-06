@@ -54,6 +54,10 @@ enum {
     KERNEL_BROKER_HOLD_GUARDED = 13,
     // Replace the transport of a guarded hold. The new native handle travels with the request.
     KERNEL_BROKER_REPLACE_GUARDED = 14,
+    // Connect the description `handle` (kernel_broker_socket_key) through the instance's proxy:
+    // a KernelDialRequest (core/net/dialer.h) follows the request. The reply says the dial
+    // started; its end comes in the description's shared socket state.
+    KERNEL_BROKER_DIAL = 15,
 };
 
 enum { KERNEL_BROKER_FETCH_RELEASE = 1 };
@@ -138,6 +142,11 @@ int kernel_broker_socket_copy(KernelBrokerSockets *pins, struct KernelObjects *o
                               int (*copy)(uintptr_t socket, void *context), void *context);
 void kernel_broker_socket_reap(KernelBrokerSockets *pins, struct KernelObjects *objects,
                                void (*close_socket)(uintptr_t));
+// The broker's own socket for description `description` as its data socket, which its holders
+// fetch (a dial's connection, core/net/dialer.h): -ESTALE, and nothing kept, when no process holds
+// the description any more.
+int kernel_broker_socket_install(KernelBrokerSockets *pins, struct KernelObjects *objects, KernelObjectId description,
+                                 uintptr_t socket, void (*close_socket)(uintptr_t));
 
 // RELEASE served in the broker's own process: what it lets go of when its copy of the instance's
 // state drops a message that carried a hold (a dead process's queue).

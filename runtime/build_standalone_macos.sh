@@ -9,7 +9,7 @@ mkdir -p "$out_dir"
 stage=$(mktemp -d "${TMPDIR:-/tmp}/vmia-standalone.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 
-ELFRUN_BUILD_NETWORK=1 sh "$source_dir/build.sh" "$stage/rt"
+sh "$source_dir/build.sh" "$stage/rt"
 
 elfrun="$stage/rt/elfrun"
 bundle="$stage/rt/ELFRuntimeWorker.app"

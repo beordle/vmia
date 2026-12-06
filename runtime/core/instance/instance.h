@@ -42,6 +42,7 @@
 #include <stdint.h>
 
 struct KernelEgress;
+struct KernelNetEndpoint;
 
 // ---- Keepers ------------------------------------------------------------------------------------
 //
@@ -161,6 +162,12 @@ struct Instance {
     GuestDescriptionFiles *description_files; // this process's wrappers by object index (core/fd/fd_table.h)
     int (*export_socket)(Instance *instance, KernelObjectId description, uintptr_t socket);
     int (*fetch_socket)(Instance *instance, KernelObjectId description, uintptr_t *socket);
+    // Asks the broker to connect description `description`'s socket (guest family `family`) to
+    // `destination` through the instance's proxy, as attempt `serial` (core/net/dialer.h); the end
+    // comes in the description's shared state. NULL where there is no broker: the process makes
+    // the handshake itself.
+    int (*dial)(Instance *instance, KernelObjectId description, uint32_t serial, unsigned family,
+                const struct KernelNetEndpoint *destination);
     // Native transports retained by the broker for an open socket description's lifetime.
     int (*pin_socket)(Instance *instance, KernelObjectId description, uintptr_t socket);
     void (*reap_sockets)(Instance *instance);

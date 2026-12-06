@@ -270,7 +270,9 @@ and `accept`: incoming connections come only from the instance and from publishe
 For each destination `route` answers one of:
 
 - `KERNEL_EGRESS_DIRECT`: the plain host socket, as without a handler.
-- `KERNEL_EGRESS_PROXY`: through the SOCKS5 server `route.proxy`.
+- `KERNEL_EGRESS_PROXY`: through the proxy `route.proxy`: a SOCKS5 server, or an HTTP proxy's
+  `CONNECT` (below), which has no way for datagrams: the configured handler refuses UDP through
+  one (`ENETUNREACH`).
 - `KERNEL_EGRESS_REFUSE`: the call fails with `route.error`, a Linux errno the handler picks. The
   configured `deny` uses `ENETUNREACH`, what a host with no route outside returns (Docker's
   `--network none` does the same); a policy that wants the guest to see an administrative block
@@ -291,18 +293,33 @@ A launcher passes one setting, which `kernel_egress_parse` reads into a `KernelE
 direct                                  every destination directly (the default)
 deny                                    every non-local destination refused (ENETUNREACH)
 socks5://[USER[:PASSWORD]@]HOST:PORT    every non-local destination through this server
+http://[USER[:PASSWORD]@]HOST:PORT      every non-local TCP destination through this HTTP proxy's
+                                        CONNECT; UDP refused (ENETUNREACH)
 ```
 
 `HOST` is a numeric IPv4 address or a bracketed IPv6 one; `USER` and `PASSWORD` may use `%XX`
-escapes. A richer handler (per-destination rules) implements `KernelEgress` itself; nothing in
+escapes; a trailing `/` is allowed, as proxy URLs often have one.
+
+**One model on every host.** The setting alone says whether the guest has a network and how it
+leaves: unset, the guest reaches the network directly, with no proxy to set up, on Linux, Windows
+and macOS alike. No host has a second switch for it: the macOS worker is always signed with the
+network entitlements (`host/darwin/sandbox.plist`), and the Windows launcher gives the worker's
+AppContainer its network capabilities unless the setting is `deny`
+(`kernel_egress_reaches_outside`), where the container then keeps the worker off the network as
+well as the handler refusing it. Every host reads the same variables, `ELFRUN_EGRESS` and
+`ELFRUN_DNS` (the Windows launcher's `--egress` and `--dns` take precedence over them), and
+without DNS rules a proxy setting gets the same default everywhere (`kernel_egress_set_dns`, DNS
+below): `localhost answer:127.0.0.1,::1; fake-ip`, so the proxy resolves the guest's names; `""`
+asks for no rules. A richer handler (per-destination rules) implements `KernelEgress` itself; nothing in
 `core/net/socket.c` assumes the configured one.
 
 - Linux worker: `ELFRUN_EGRESS`. The worker reads it, overwrites the value in its own memory and
   removes it from the environment before the guest starts, so the guest's `environ` and
   `/proc/self/environ` never hold it.
-- Windows launcher: `elfrun run --egress SETTING`, passed to the worker in the options section
-  (`windows/worker_options.c`), not on a command line.
-- macOS: not wired yet (see the limits).
+- Windows launcher: `elfrun run --egress SETTING`, or `ELFRUN_EGRESS` from its environment,
+  passed to the worker in the options section (`windows/worker_options.c`), not on a command line.
+- macOS worker: `ELFRUN_EGRESS`, or `VMIA_PROXY`, the desktop app's name for it (which also takes
+  `socks5h://`).
 
 A setting the worker cannot read stops it before the guest runs (status 125).
 
@@ -311,6 +328,59 @@ engines is the guest's address space too: a guest that reads arbitrary host memo
 They are not in any guest-visible file, environment variable, argument or socket option. A proxy
 whose credentials must not be exposed to the guest at all needs an out-of-process proxy (a
 `localhost` relay that adds them) or an engine that isolates host memory.
+
+## HTTP CONNECT (RFC 9110 section 9.3.6, RFC 7617)
+
+For a network that offers only an HTTP proxy (a corporate one, a sandbox's), `core/net/http_connect.h`
+is the same kind of pure state machine as SOCKS5's: it writes `CONNECT HOST:PORT HTTP/1.1` with a
+`Host` header and, when the setting has a username, `Proxy-Authorization: Basic`, then reads the
+reply's header a byte at a time up to its empty line, so that nothing of the tunnel (a server that
+speaks first) is taken from the socket. A `2xx` status makes the socket a plain host socket, as a
+SOCKS5 success does; anything else becomes the errno a SOCKS5 reply would give: `403` (the proxy's
+rules) and `407` (credentials) `EACCES`, `504` `ETIMEDOUT`, others `ECONNREFUSED` (`502` and `503`
+are what proxies answer for a refused destination); a reply that is not HTTP is `EPROTO`.
+
+`core/net/tunnel.h` puts both behind one interface, which `core/net/socket.c` drives: the
+blocking and nonblocking connect, polling and `SO_ERROR` below hold for either. The destination is
+an address or a name (fake-ip's), which the proxy resolves. HTTP has no UDP association, so a UDP
+socket's datagrams have no route through it; DNS needs the default rules (fake-ip) or `direct:`,
+and `remote` needs a SOCKS5 server.
+
+## Who makes a proxied connection: the broker
+
+A TCP connection is the open socket description's, not a process's. On Linux the `struct sock`
+holds its state (`sk_state`, `sk_err`), the kernel makes the connection in the background
+whichever process waits, and any holder may pass the descriptor on in any state (`fork`,
+`SCM_RIGHTS`): Wine's server makes a client's nonblocking connect and hands the descriptor over at
+once. A direct connection is made by the host's kernel the same way, so it needs nothing of the
+runtime. A proxied one needs the handshake above, which is the runtime's own protocol layer: it
+must belong to the description, and something must move it along when no guest call does.
+
+That something is the instance broker (13-broker.md): the one host process of the instance that
+is no guest process and outlives every one of them, which already acts for the instance where no
+guest call is in progress (the realtime clock's changes for timerfd). It dials:
+
+- A member asks with `KERNEL_BROKER_DIAL` (the description, a serial for this attempt, the
+  socket's family and the destination); the reply only says the dial started.
+- The broker opens a host socket, connects it to the proxy of its own configuration (it reads
+  the egress setting itself; a member never names the proxy or its credentials), and runs the
+  handshake in its event loop (`core/net/dialer.h`: pure, the host brings the socket calls).
+- Done, it keeps the connected socket as the description's data socket (the same pin that
+  `EXPORT_SOCKET` makes, reaped when no process holds the description), and publishes the result
+  in the description's shared state (`KernelSocketDial`: state, error, serial), then notifies the
+  description's wake point.
+- Each holder takes the connection when it next looks (`FETCH_SOCKET`) in place of its host
+  socket: from then on reads and writes go to the host socket, as for a direct connection.
+- Until then the socket is neither readable nor writable, `SO_ERROR` is 0, `getpeername` is
+  `ENOTCONN`; a failure is reported once, as `sk_err` is, by `SO_ERROR` or the next call. A new
+  `connect` after a failure is a new dial on a new host socket.
+
+The broker trusts nothing the members share: it writes the result but decides nothing from
+shared memory. A member that cannot reach a broker (hosts without one) runs the same handshake
+itself from its system calls, and such a socket cannot leave its process while it runs.
+
+State: the Linux broker dials (`host/linux/broker.c`, with `host/posix/dialer_host.c`). The
+Windows broker and the macOS supervisor do not yet: there the worker still makes the handshake.
 
 ## SOCKS5 (RFC 1928, RFC 1929)
 
@@ -476,7 +546,8 @@ table (`core/net/dns_map.h`): one index per name, the IPv4 address the IPv4 pool
 index, the IPv6 address likewise. `route` maps a connection to such an address back to the name and
 hands the proxy the name (SOCKS ATYP 3), which the proxy resolves; the guest goes on seeing the
 fake address. An address of the pool that no name has (any more) is refused, `EHOSTUNREACH`. So
-fake-ip needs egress through a SOCKS5 server (the setting is refused otherwise), as does `remote`.
+fake-ip needs egress through a proxy, either kind (the setting is refused otherwise); `remote`
+needs a SOCKS5 server, which carries its queries.
 
 The table holds 4096 names; when it is full, the name used longest ago gives its index up. It is
 instance state, plain memory without pointers, so it lives in `KernelInstanceShared` beside the
@@ -704,9 +775,9 @@ Egress:
 - The macOS ARM64 worker accepts egress rules in instance mode. Its POSIX event adapter can
   wait for a SOCKS5 handshake through the core socket's readiness provider.
 - The Windows ARM64 worker has no `Instance` and no egress yet.
-- Windows: the AppContainer the launcher runs the guest in needs `--network` to reach anything,
-  and blocks loopback, so a SOCKS5 server on `127.0.0.1` is unreachable from a contained worker;
-  use a server on another address, or the engine-test build, which runs without a container.
+- Windows: the AppContainer the launcher runs the guest in blocks loopback, so a proxy on
+  `127.0.0.1` is unreachable from a contained worker; use a proxy on another address, or the
+  engine-test build, which runs without a container.
 - The credentials live in the worker's memory, which an in-process engine shares with the guest
   (above).
 

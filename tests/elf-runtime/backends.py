@@ -71,11 +71,11 @@ def run(command, payload=b'', environment=None, cwd=None, timeout=30, start_new_
 
 
 @contextmanager
-def runtime_launcher(runtime, network=False):
+def runtime_launcher(runtime):
     """Builds the macOS worker and launcher for one run (macos/build.sh) and yields the launcher."""
     with tempfile.TemporaryDirectory(prefix='elf-runtime-build-', dir='/private/tmp') as temporary:
         command = ['/bin/sh', runtime / 'build.sh', temporary]
-        environment = clean_environment(ELFRUN_BUILD_NETWORK='1' if network else '0')
+        environment = clean_environment()
         result = run(command, environment=environment, timeout=120)
         if result.returncode:
             raise AssertionError(f'macOS build failed: exit={result.returncode}, stderr={result.stderr[-700:]!r}')

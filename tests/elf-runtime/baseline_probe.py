@@ -14,7 +14,7 @@ import sys
 import tempfile
 
 from baseline import atomic_write, record_report, render
-from go_fixtures import GO_ENV, GO_STRESS, GO_WORKLOADS, fixture_path as go_fixture_path
+from go_fixtures import GO_ENV, GO_WORKLOADS, fixture_path as go_fixture_path
 from macos_x64_wine import cold_start_timeout
 from provenance import REPOSITORY, clean_revision, finished_run
 from serial_probe import check_serial_hardware, check_serial_pair, check_serial_pty
@@ -64,7 +64,6 @@ class Case:
     stdout: bytes | None = None
     suffix: bytes | None = None
     freestanding: bool = True
-    network: bool = False
     timeout: int = 60
     windows_host_scratch: bool = False
 
@@ -125,82 +124,82 @@ COMMON = {
                                   stdout=b'AF_UNIX kept POSIX and OFD lock ownership across fork and rights transfer\n'),
     'fd.tmpfs-dir-record-locks': Case(FIXTURES / 'tmpfs_dir_record_locks.c', freestanding=False,
                                        stdout=b'tmpfs directory locks and offsets followed their owners\n'),
-    'net.tcp-http': Case(FIXTURES / 'tcp_http.c', network=True,
+    'net.tcp-http': Case(FIXTURES / 'tcp_http.c',
                          stdout=b'TCP HTTP over IPv4 and IPv6, epoll and half-close OK\n'),
-    'net.tcp-recvmmsg': Case(FIXTURES / 'tcp_recvmmsg.c', network=True, freestanding=False,
+    'net.tcp-recvmmsg': Case(FIXTURES / 'tcp_recvmmsg.c', freestanding=False,
                              stdout=b'TCP message I/O preserves vectors, short reads, pending errors and half-close\n'),
-    'net.sendmmsg': Case(FIXTURES / 'socket_sendmmsg.c', network=True, freestanding=False,
+    'net.sendmmsg': Case(FIXTURES / 'socket_sendmmsg.c', freestanding=False,
                          stdout=b'sendmmsg preserves message counts, partial sends and descriptor delivery\n'),
-    'net.inet-socket-timeout': Case(FIXTURES / 'socket_timeout.c', network=True, freestanding=False,
+    'net.inet-socket-timeout': Case(FIXTURES / 'socket_timeout.c', freestanding=False,
                                     stdout=b'INET socket deadlines cover receive, send, accept and signal interruption\n'),
     'net.unix-socket-timeout': Case(FIXTURES / 'socket_timeout.c', ('unix',), freestanding=False,
                                     stdout=b'AF_UNIX socket deadlines preserve immediate attempts, wait budgets and signal restarts\n'),
-    'net.socket-low-water': Case(FIXTURES / 'socket_low_water.c', network=True, freestanding=False,
+    'net.socket-low-water': Case(FIXTURES / 'socket_low_water.c', freestanding=False,
                                   stdout=b'Socket receive low-water settings preserve Unix readiness and datagram boundaries\n'),
-    'net.tcp-low-water': Case(FIXTURES / 'tcp_low_water.c', network=True, freestanding=False,
+    'net.tcp-low-water': Case(FIXTURES / 'tcp_low_water.c', freestanding=False,
                               stdout=b'TCP receive low-water governs stream reads and local and remote readiness\n'),
-    'net.tcp-low-water-local': Case(FIXTURES / 'tcp_low_water.c', ('--local',), network=True, freestanding=False,
+    'net.tcp-low-water-local': Case(FIXTURES / 'tcp_low_water.c', ('--local',), freestanding=False,
                                     stdout=b'TCP receive low-water governs stream reads and local readiness\n'),
-    'net.socket-identity': Case(FIXTURES / 'socket_identity.c', network=True, freestanding=False,
+    'net.socket-identity': Case(FIXTURES / 'socket_identity.c', freestanding=False,
                                 stdout=b'Socket identity survives accept, dup and fork and reports the guest ABI\n'),
-    'net.socket-linger': Case(FIXTURES / 'socket_linger.c', network=True, freestanding=False,
+    'net.socket-linger': Case(FIXTURES / 'socket_linger.c', freestanding=False,
                               stdout=b'Socket linger preserves Linux options and acts on the final TCP close\n'),
-    'net.tcp-queued-bytes': Case(FIXTURES / 'tcp_queued_bytes.c', network=True, freestanding=False,
+    'net.tcp-queued-bytes': Case(FIXTURES / 'tcp_queued_bytes.c', freestanding=False,
                                  stdout=b'TCP FIONREAD observes the shared receive queue without consuming it\n'),
-    'net.tcp-reset-error': Case(FIXTURES / 'tcp_reset_error.c', network=True, freestanding=False,
+    'net.tcp-reset-error': Case(FIXTURES / 'tcp_reset_error.c', freestanding=False,
                                 stdout=b'TCP reset errors are consumed once and preserve EOF after FIN\n'),
-    'net.tcp-reset-buffered': Case(FIXTURES / 'tcp_reset_error.c', ('buffered',), network=True, freestanding=False,
+    'net.tcp-reset-buffered': Case(FIXTURES / 'tcp_reset_error.c', ('buffered',), freestanding=False,
                                    stdout=b'TCP reset preserves queued bytes and notifies an epoll holder with no socket FD\n'),
-    'net.tcp-inq': Case(FIXTURES / 'tcp_inq.c', network=True, freestanding=False,
+    'net.tcp-inq': Case(FIXTURES / 'tcp_inq.c', freestanding=False,
                          stdout=b'TCP_INQ reports queue bytes, preserves peek and distinguishes FIN from reset\n'),
-    'net.tcp-trunc': Case(FIXTURES / 'tcp_trunc.c', network=True, freestanding=False,
+    'net.tcp-trunc': Case(FIXTURES / 'tcp_trunc.c', freestanding=False,
                            stdout=b'TCP MSG_TRUNC counts bytes without copying and preserves peek, TCP_INQ and EOF\n'),
-    'net.tcp-trunc-large': Case(FIXTURES / 'tcp_trunc.c', ('large',), network=True, freestanding=False,
+    'net.tcp-trunc-large': Case(FIXTURES / 'tcp_trunc.c', ('large',), freestanding=False,
                                  stdout=b'TCP MSG_TRUNC crosses staging windows and preserves large peek and short WAITALL\n'),
-    'net.tcp-receive-large': Case(FIXTURES / 'tcp_receive.c', network=True, freestanding=False,
+    'net.tcp-receive-large': Case(FIXTURES / 'tcp_receive.c', freestanding=False,
                                   stdout=b'TCP large reads preserve payload, scatter order, peek and a protected tail\n'),
-    'net.tcp-read-large': Case(FIXTURES / 'tcp_receive.c', ('files',), network=True, freestanding=False,
+    'net.tcp-read-large': Case(FIXTURES / 'tcp_receive.c', ('files',), freestanding=False,
                                stdout=b'TCP file reads preserve large transfers, vector order and shared nonblocking state\n'),
-    'net.tcp-connect-state': Case(FIXTURES / 'tcp_connect_state.c', network=True, freestanding=False,
+    'net.tcp-connect-state': Case(FIXTURES / 'tcp_connect_state.c', freestanding=False,
                                   stdout=b'TCP connect reports completion once and empty receives preserve readiness and data\n'),
-    'net.tcp-connect-refusal': Case(FIXTURES / 'tcp_connect_refusal.c', network=True, freestanding=False,
+    'net.tcp-connect-refusal': Case(FIXTURES / 'tcp_connect_refusal.c', freestanding=False,
                                     stdout=b'TCP refused connections publish readiness and report one shared error per attempt\n'),
-    'net.tcp-bind-lifecycle': Case(FIXTURES / 'tcp_connect_refusal.c', ('lifecycle',), network=True, freestanding=False,
+    'net.tcp-bind-lifecycle': Case(FIXTURES / 'tcp_connect_refusal.c', ('lifecycle',), freestanding=False,
                                    stdout=b'TCP binding lifetime follows the open description across processes and releases the port for listen\n'),
-    'net.tcp-refused-bind-release': Case(FIXTURES / 'tcp_connect_refusal.c', ('release',), network=True, freestanding=False,
+    'net.tcp-refused-bind-release': Case(FIXTURES / 'tcp_connect_refusal.c', ('release',), freestanding=False,
                                          stdout=b'TCP refusal releases the bind and preserves the reported address, aliases, and options\n'),
-    'net.tcp-inherited-bind-release': Case(FIXTURES / 'tcp_connect_refusal.c', ('inherited',), network=True, freestanding=False,
+    'net.tcp-inherited-bind-release': Case(FIXTURES / 'tcp_connect_refusal.c', ('inherited',), freestanding=False,
                                            stdout=b'TCP refusal releases an inherited bind while the shared description can still connect\n'),
-    'net.tcp-inherited-listener': Case(FIXTURES / 'tcp_connect_refusal.c', ('inherited-listener',), network=True, freestanding=False,
+    'net.tcp-inherited-listener': Case(FIXTURES / 'tcp_connect_refusal.c', ('inherited-listener',), freestanding=False,
                                        stdout=b'TCP bind and listen after fork share the native transport and epoll readiness\n'),
-    'net.tcp-inherited-death': Case(FIXTURES / 'tcp_connect_refusal.c', ('inherited-death',), network=True, freestanding=False,
+    'net.tcp-inherited-death': Case(FIXTURES / 'tcp_connect_refusal.c', ('inherited-death',), freestanding=False,
                                      stdout=b'TCP last-holder death releases the inherited port for immediate rebind\n'),
-    'net.tcp-inherited-kill': Case(FIXTURES / 'tcp_connect_refusal.c', ('inherited-kill',), network=True, freestanding=False,
+    'net.tcp-inherited-kill': Case(FIXTURES / 'tcp_connect_refusal.c', ('inherited-kill',), freestanding=False,
                                      stdout=b'TCP last-holder SIGKILL releases the inherited port for immediate rebind\n'),
-    'net.tcp-refusal-disconnect': Case(FIXTURES / 'tcp_connect_refusal.c', ('disconnect',), network=True, freestanding=False,
+    'net.tcp-refusal-disconnect': Case(FIXTURES / 'tcp_connect_refusal.c', ('disconnect',), freestanding=False,
                                       stdout=b'TCP AF_UNSPEC cancels a refused attempt, preserves unread errors, and permits reconnect\n'),
-    'net.tcp-timestamp': Case(FIXTURES / 'tcp_timestamp.c', network=True, freestanding=False,
+    'net.tcp-timestamp': Case(FIXTURES / 'tcp_timestamp.c', freestanding=False,
                               stdout=b'TCP receive timestamps describe packet arrival and precede TCP_INQ\n'),
-    'net.udp-timestamp': Case(FIXTURES / 'udp_timestamp.c', network=True, freestanding=False,
+    'net.udp-timestamp': Case(FIXTURES / 'udp_timestamp.c', freestanding=False,
                               stdout=b'UDP arrival timestamps survive peek and fork and keep the ioctl history\n'),
-    'net.udp-queued-datagram': Case(FIXTURES / 'udp_queued_datagram.c', network=True, freestanding=False,
+    'net.udp-queued-datagram': Case(FIXTURES / 'udp_queued_datagram.c', freestanding=False,
                                    stdout=b'UDP FIONREAD reports the next datagram without consuming it\n'),
-    'net.udp-shutdown': Case(FIXTURES / 'udp_shutdown.c', network=True, freestanding=False,
+    'net.udp-shutdown': Case(FIXTURES / 'udp_shutdown.c', freestanding=False,
                             stdout=b'UDP shutdown preserves datagrams and wakes shared description waiters\n'),
-    'net.udp-destination': Case(FIXTURES / 'udp_destination.c', network=True, freestanding=False,
+    'net.udp-destination': Case(FIXTURES / 'udp_destination.c', freestanding=False,
                                stdout=b'UDP destination validation preserves autobind and shared connected errors\n'),
-    'net.udp-error-ready': Case(FIXTURES / 'udp_error_ready.c', network=True, freestanding=False,
+    'net.udp-error-ready': Case(FIXTURES / 'udp_error_ready.c', freestanding=False,
                                stdout=b'UDP errors notify FD-less epoll holders and are consumed once\n'),
-    'net.udp-error-queued': Case(FIXTURES / 'udp_error_ready.c', ('queued',), network=True, freestanding=False,
+    'net.udp-error-queued': Case(FIXTURES / 'udp_error_ready.c', ('queued',), freestanding=False,
                                 stdout=b'A UDP error leaves an empty datagram queued after its sender closes\n'),
-    'net.udp-queued-peer': Case(FIXTURES / 'udp_queued_peer.c', network=True, freestanding=False,
+    'net.udp-queued-peer': Case(FIXTURES / 'udp_queued_peer.c', freestanding=False,
                                stdout=b'Queued UDP datagrams preserve source identity and receive admission across socket changes\n'),
-    'net.udp-rcvbuf': Case(FIXTURES / 'udp_rcvbuf.c', network=True, freestanding=False,
+    'net.udp-rcvbuf': Case(FIXTURES / 'udp_rcvbuf.c', freestanding=False,
                            stdout=b'UDP receive-buffer bounds and fork-shared settings work\n'),
-    'net.udp-rcvbuf-maximum': Case(FIXTURES / 'udp_rcvbuf.c', ('maximum',), network=True,
+    'net.udp-rcvbuf-maximum': Case(FIXTURES / 'udp_rcvbuf.c', ('maximum',),
                                   freestanding=False,
                                   stdout=b'An empty UDP receive queue admits the maximum IPv4 datagram\n'),
-    'net.udp-recvmmsg': Case(FIXTURES / 'udp_recvmmsg.c', network=True, freestanding=False,
+    'net.udp-recvmmsg': Case(FIXTURES / 'udp_recvmmsg.c', freestanding=False,
                              stdout=b'UDP recvmmsg preserves sender addresses, truncation and shared pending errors\n'),
     'net.unix-address-types': Case(FIXTURES / 'unix_address_types.c', freestanding=False,
                                    stdout=b'AF_UNIX abstract names route by socket type and pathname names keep inode identity\n'),
@@ -333,7 +332,7 @@ def cases_for(architecture):
         })
     else:
         cases.update({
-            'net.udp': Case(FIXTURES / 'udp_aarch64.c', network=True, stdout=b'UDP IPv4/IPv6 datagrams OK\n'),
+            'net.udp': Case(FIXTURES / 'udp_aarch64.c', stdout=b'UDP IPv4/IPv6 datagrams OK\n'),
             'thread.clone-set-clear-tid': Case(FIXTURES / 'clone_tid.c', freestanding=False,
                                               stdout=b'clone set and clear TID OK\n'),
         })
@@ -391,8 +390,7 @@ def command_for(args, binary, case):
         return [args.worker, 'run', '--rootfs', binary.parent, '/' + binary.name]
     worker = (CrossOver(args.crossover_wine, args.crossover_bottle, args.worker)
               if platform == 'windows-crossover' else args.worker)
-    flags = ['--network'] if platform.startswith('windows-') and case.network else []
-    return [worker, 'run', *flags, binary]
+    return [worker, 'run', binary]
 
 
 def run_macos_instance_probe(launcher, binary, case, environment):
@@ -642,8 +640,7 @@ def run_probes(args):
     if args.serial_loopback and 'devices.serial-usb' not in cases:
         raise ValueError(f'{args.platform}: serial loopback probe is not connected to this backend')
     if args.go_fixtures:
-        cases.update((name, Case(workload.source, stdout=workload.stdout, timeout=workload.timeout,
-                                 network=name == GO_STRESS)) for name, workload in GO_WORKLOADS.items())
+        cases.update((name, Case(workload.source, stdout=workload.stdout, timeout=workload.timeout)) for name, workload in GO_WORKLOADS.items())
 
     def binary_for(name):
         if name in GO_WORKLOADS:

@@ -968,7 +968,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                     elif case == TCP_HTTP_CASE:
                         if windows:
                             binary = args.windows_dir / 'tcp_http_x86_64.elf'
-                            command = [*windows, 'run', '--network', binary]
+                            command = [*windows, 'run', binary]
                         elif args.backend == 'macos-runtime':
                             binary = args.tcp_elf or cross_compile_pie('tcp_http.c')
                             command = [worker, 'run', binary]
@@ -1160,8 +1160,7 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         require(digest == '450418725e4129ba7b7d9cef72fd4f2dcfc5302c4a12af67f3a08832a0aeb7c1',
                                 'expected the stock Alpine x86-64 Node.js 22.23.5 ELF')
                         record['fixture_sha256'] = digest
-                        network_option = ['--network'] if case == WINDOWS_NODE_HTTP_CASE else []
-                        command = [*windows, 'run', *network_option, '--rootfs', args.windows_dir / 'node-rootfs.bin',
+                        command = [*windows, 'run', '--rootfs', args.windows_dir / 'node-rootfs.bin',
                                    '--interp', X86_MUSL_PATH, fixture.interpreter, '--argv0', '/usr/bin/node', binary]
                         if case == WINDOWS_NODE_CASES[0]:
                             expect(run([*command, '--version'], timeout=120), 0, b'v22.23.5\n')
@@ -1317,8 +1316,6 @@ def execute(args, cases, fixture, host_arch, worker=None):
                         record['fixture_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
                         if windows:
                             command = [*windows, 'run']
-                            if go_case == GO_STRESS:
-                                command.append('--network')
                             for name, value in GO_ENV.items():
                                 command += ['--env', f'{name}={value}']
                             command.append(binary)
@@ -1706,9 +1703,7 @@ def main():
         if desktop:
             results = execute_desktop(args, crossover, cases)
         elif args.backend == 'macos-runtime':
-            with runtime_launcher(args.runtime_dir,
-                                  network=bool(set(cases) & {TCP_HTTP_CASE, NODE_HTTP_CASE, UDP_CASE, SOCKS_FIN_CASE,
-                                                             CLAUDE_INSTALL_CASE, GO_STRESS})) as launcher:
+            with runtime_launcher(args.runtime_dir) as launcher:
                 if fixed_selected:
                     check_worker_sandbox(launcher)
                 results = execute(args, cases, fixture, host_arch, launcher)
