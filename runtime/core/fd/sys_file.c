@@ -353,10 +353,13 @@ static int64_t open_tmpfile(KernelFiles *files, const GuestMemory *memory, const
     if (error) return error;
     const KernelMount *mount = path.mount;
     KernelOpened opened;
-    // Making a file in the directory: write and search there.
+    // A directory (O_TMPFILE has O_DIRECTORY), and making a file in it: write and search there.
     KernelStat dir;
-    if (!unchecked(&path, 0) && !stat_resolved(&path, 0, &dir) &&
-        (error = kernel_cred_permission(caller(), dir.mode, dir.uid, dir.gid, KERNEL_MAY_WRITE | KERNEL_MAY_EXECUTE))) {
+    int have_dir = !stat_resolved(&path, 0, &dir);
+    if (have_dir && !is_directory(&dir)) error = -LINUX_ENOTDIR;
+    else if (have_dir && !unchecked(&path, 0))
+        error = kernel_cred_permission(caller(), dir.mode, dir.uid, dir.gid, KERNEL_MAY_WRITE | KERNEL_MAY_EXECUTE);
+    if (error) {
         kernel_path_release(&path);
         return error;
     }
@@ -699,17 +702,78 @@ static int64_t sys_renameat(KernelFiles *files, const GuestMemory *memory, const
     return error;
 }
 
+// linkat of open file `file`, to the path (args[2], args[3]) names (KernelFsOps.link_file).
+static int link_open_file(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
+                          const GuestFdResource *file) {
+    KernelPath to;
+    int error = resolve_change(files, memory, args[2], args[3], KERNEL_PATH_ENTRY, &to);
+    if (error) return error;
+    const KernelMount *mount = to.mount;
+    KernelStat dir;
+    int have_dir;
+    KernelStat status;
+    error = to.trailing_slash ? -LINUX_ENOENT : check_create(&to, &dir, &have_dir);
+    if (!error && !stat_resource(file, &status) && is_directory(&status)) error = -LINUX_EPERM;
+    if (!error) error = mount->ops->link_file ? mount->ops->link_file(mount->fs, file, to.node, to.rest) : -LINUX_EPERM;
+    if (!error) kernel_path_changed(&to);
+    kernel_path_release(&to);
+    return error;
+}
+
+// Whether `path`, resolved following its last component, is a magic link (/proc/self/fd/N): what
+// it names is an open file, which open gives (*opened).
+static int magic_link_open(const KernelPath *path, KernelOpened *opened) {
+    const KernelMount *mount = path->mount;
+    KernelStat status;
+    if (!mount->ops->stat || mount->ops->stat(mount->fs, path->node, path->rest, 0, &status) != KERNEL_FS_STAT_OPENED)
+        return 0;
+    return open_resolved(path, KOPEN_PATH, 0, opened) ? 0 : 1;
+}
+
 static int64_t sys_linkat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     if (args[4] & ~(uint64_t)(KERNEL_AT_SYMLINK_FOLLOW | KERNEL_AT_EMPTY_PATH)) return -LINUX_EINVAL;
-    if (args[4] & KERNEL_AT_EMPTY_PATH) return -LINUX_ENOENT; // needs CAP_DAC_READ_SEARCH
-    KernelPath from, to;
     int follow = (args[4] & KERNEL_AT_SYMLINK_FOLLOW) != 0;
-    int error = resolve_pair(files, memory, args, follow ? KERNEL_PATH_FOLLOW : KERNEL_PATH_ENTRY, &from, &to);
+    if (args[4] & KERNEL_AT_EMPTY_PATH) {
+        char name[2];
+        int error = guest_copy_string(memory, args[1], name, sizeof(name));
+        if (error && error != -LINUX_ENAMETOOLONG) return error;
+        if (!error && !*name) {
+            // The open file olddirfd is: what Linux lets only CAP_DAC_READ_SEARCH do.
+            if (!kernel_cred_capable(caller(), KERNEL_CAP_DAC_READ_SEARCH)) return -LINUX_ENOENT;
+            GuestFileDescription *file;
+            if ((error = use_file(files, (int)args[0], &file))) return error;
+            error = link_open_file(files, memory, args, guest_file_resource(file));
+            guest_file_release(file);
+            return error;
+        }
+    }
+    KernelPath from, to;
+    if (follow) {
+        int error = resolve_at(files, memory, args[0], args[1], KERNEL_PATH_FOLLOW, &from);
+        if (error) return error;
+        KernelOpened opened;
+        int magic = magic_link_open(&from, &opened);
+        kernel_path_release(&from);
+        if (magic) {
+            error = link_open_file(files, memory, args, kernel_opened_resource(&opened));
+            kernel_opened_release(&opened);
+            return error;
+        }
+    }
+    int error = resolve_change(files, memory, args[0], args[1], follow ? KERNEL_PATH_FOLLOW : KERNEL_PATH_ENTRY, &from);
     if (error) return error;
+    error = resolve_change(files, memory, args[2], args[3], KERNEL_PATH_ENTRY, &to);
+    if (error) {
+        kernel_path_release(&from);
+        return error;
+    }
     const KernelMount *mount = from.mount;
     KernelStat dir;
     int have_dir;
+    // As Linux: the new name first (EEXIST), then whether both are of one mount.
+    KernelStat existing;
     error = to.trailing_slash ? -LINUX_ENOENT : check_create(&to, &dir, &have_dir);
+    if (!error && from.mount != to.mount) error = stat_resolved(&to, 1, &existing) ? -LINUX_EXDEV : -LINUX_EEXIST;
     if (!error)
         error = mount->ops->link ? mount->ops->link(mount->fs, from.node, from.rest, to.node, to.rest, follow)
                                  : -LINUX_EPERM;
