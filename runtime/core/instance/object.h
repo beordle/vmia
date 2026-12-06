@@ -58,9 +58,13 @@ typedef struct {
     uint64_t key[2];
 } KernelObjectKey;
 
+// An open file description the instance shares (KERNEL_OBJECT_HOST_DESCRIPTION): its status flags,
+// and for a file that is nothing but what it is and those flags (a device of /dev, a signalfd:
+// core/fd/shared_status.h) what it is, from which any process of the instance makes it again.
 typedef struct {
     _Atomic uint32_t lock;
     _Atomic uint32_t flags;
+    _Atomic uint64_t identity;
 } KernelDescriptionStatus;
 
 typedef struct {
@@ -112,9 +116,9 @@ void kernel_objects_attach(KernelObjects *view, KernelObjectTable *table, Kernel
 int kernel_object_get(KernelObjects *view, const KernelObjectKey *key, KernelObjectId *out);
 // Resolves a keyed object without adding a hold. Its generation protects against reuse.
 KernelObjectId kernel_object_lookup(KernelObjects *view, const KernelObjectKey *key);
-// Creates an unkeyed open description, or borrows its flags under this process's existing hold.
-// The returned state is valid while the process retains that hold.
-int kernel_description_status_create(KernelObjects *view, uint32_t flags, KernelObjectId *id,
+// Creates an unkeyed open description with `flags` and `identity`, held by this process. The
+// returned state is valid while the process retains that hold.
+int kernel_description_status_create(KernelObjects *view, uint32_t flags, uint64_t identity, KernelObjectId *id,
                                      KernelDescriptionStatus **status);
 KernelDescriptionStatus *kernel_description_status(KernelObjects *view, KernelObjectId id);
 // This process holds `id` no more (nothing when it did not); the object goes once nobody does.

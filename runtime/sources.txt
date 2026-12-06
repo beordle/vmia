@@ -52,6 +52,7 @@ core/mm/mm.c
 core/mm/image.c
 core/instance/object.c
 core/task/signal.c
+core/task/shared_file.c
 core/task/signalfd.c
 core/task/vfork.c
 core/task/exec_record.c
@@ -83,6 +84,7 @@ core/net/sockopt.c
 core/fd/fd_table.c
 core/fd/file_lock.c
 core/fd/files.c
+core/fd/shared_status.c
 core/fs/fs.c
 core/fs/dcache.c
 core/fd/sys_file.c

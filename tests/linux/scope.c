@@ -12,6 +12,7 @@
 //   scope --tmpfs-rights check tmpfs description transfer through AF_UNIX
 //   scope --event-rights check eventfd, FIFO and timerfd transfer through AF_UNIX
 //   scope --epoll-rights check epoll transfer through AF_UNIX
+//   scope --status-rights check /dev device and signalfd transfer through AF_UNIX
 //   scope --memfd        checks anonymous files and seals
 //   scope waiter P   (internal) the unrelated process of the futex-exec check: map the POSIX shared
 //                    memory object P and wait on its futex word
@@ -50,6 +51,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/sysmacros.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/timerfd.h>
@@ -909,6 +911,100 @@ static void check_timer_rights(void) {
     if (ep >= 0) close(ep);
     if (fd >= 0) close(fd);
     if (alias >= 0) close(alias);
+}
+
+// Files that are nothing but what they are and their status flags: a device of /dev and a
+// signalfd. The received file is the device, and its description's flags are one with the
+// sender's; a received signalfd reads the receiver's signals, with the description's mask, which
+// signalfd4 on any descriptor of it changes.
+static int send_device_right(void *argument) {
+    int *pair = argument;
+    close(pair[0]);
+    int fd = open("/dev/zero", O_RDWR);
+    return fd >= 0 && send_fd(pair[1], fd) == 0;
+}
+
+static int set_nonblock_received(void *argument) {
+    int fd = receive_fd(*(int *)argument);
+    return fd >= 0 && fcntl(fd, F_SETFL, O_NONBLOCK) == 0;
+}
+
+static int read_received_signal(void *argument) {
+    int fd = receive_fd(*(int *)argument);
+    raise(SIGUSR1); // blocked, inherited mask
+    struct signalfd_siginfo info;
+    struct pollfd ready = {fd, POLLIN, 0};
+    sigset_t other;
+    sigemptyset(&other);
+    sigaddset(&other, SIGUSR2);
+    return fd >= 0 && poll(&ready, 1, 2000) == 1 && read(fd, &info, sizeof(info)) == sizeof(info) &&
+           info.ssi_signo == SIGUSR1 && info.ssi_pid == (uint32_t)getpid() && signalfd(fd, &other, 0) == fd;
+}
+
+static void check_status_rights(void) {
+    int alias = -1;
+    int fd = receive_after_sender_exit(send_device_right, &alias);
+    struct stat status;
+    char bytes[4] = {1, 1, 1, 1};
+    int ok = fd >= 0 && fstat(fd, &status) == 0 && S_ISCHR(status.st_mode) && status.st_rdev == makedev(1, 5) &&
+             (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDWR && read(fd, bytes, 4) == 4 && !bytes[0] && !bytes[3] &&
+             write(fd, bytes, 4) == 4 && fcntl(alias, F_SETFL, O_NONBLOCK) == 0 && (fcntl(fd, F_GETFL) & O_NONBLOCK);
+    report("device-scm-exit", ok, "the received device is not /dev/zero, or its aliases' flags are not one");
+    if (fd >= 0) close(fd);
+    if (alias >= 0) close(alias);
+
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair)) {
+        report("device-scm-flags", 0, "no rights channel");
+        return;
+    }
+    fd = open("/dev/null", O_WRONLY);
+    pid_t pid = start(set_nonblock_received, &pair[1]);
+    ok = fd >= 0 && send_fd(pair[0], fd) == 0 && reap(pid) == 0 && (fcntl(fd, F_GETFL) & O_NONBLOCK) &&
+         (fcntl(fd, F_GETFL) & O_ACCMODE) == O_WRONLY;
+    report("device-scm-flags", ok, "the receiver's F_SETFL is not the sender's description's");
+    if (fd >= 0) close(fd);
+
+    // execve in a vfork child: the new program's descriptor is the parent's description still.
+    fd = open("/dev/null", O_RDWR);
+    char number[16];
+    snprintf(number, sizeof(number), "%d", fd);
+    pid = fd >= 0 ? vfork() : -1;
+    if (pid == 0) {
+        execl("/proc/self/exe", "scope", "ofd-set-flags", number, (char *)NULL);
+        _exit(127);
+    }
+    int changed = O_APPEND | O_NONBLOCK;
+    ok = pid > 0 && reap(pid) == 0 && (fcntl(fd, F_GETFL) & changed) == changed && write(fd, "x", 1) == 1;
+    report("device-vfork-exec-flags", ok, "the exec'd child's F_SETFL is not the parent's description's");
+    if (fd >= 0) close(fd);
+
+    fd = open("/dev/null", O_RDONLY);
+    ok = fd >= 0 && run(set_append, &fd) && (fcntl(fd, F_GETFL) & changed) == changed;
+    report("device-fork-flags", ok, "the fork child's F_SETFL is not the parent's");
+    if (fd >= 0) close(fd);
+
+    sigset_t set, old, other;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    sigemptyset(&other);
+    sigaddset(&other, SIGUSR2);
+    sigprocmask(SIG_BLOCK, &set, &old);
+    sigprocmask(SIG_BLOCK, &other, NULL);
+    fd = signalfd(-1, &set, SFD_NONBLOCK);
+    pid = start(read_received_signal, &pair[1]);
+    struct signalfd_siginfo info;
+    ok = fd >= 0 && send_fd(pair[0], fd) == 0 && reap(pid) == 0 && raise(SIGUSR1) == 0 && raise(SIGUSR2) == 0 &&
+         read(fd, &info, sizeof(info)) == sizeof(info) && info.ssi_signo == SIGUSR2 &&
+         info.ssi_pid == (uint32_t)getpid() && read(fd, &info, sizeof(info)) == -1 && errno == EAGAIN;
+    report("signalfd-scm", ok, "the receiver did not read its own signal, or its signalfd4 did not change the mask");
+    if (fd >= 0) close(fd);
+    struct timespec none = {0, 0};
+    sigaddset(&set, SIGUSR2);
+    while (sigtimedwait(&set, NULL, &none) > 0) {}
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    close(pair[0]);
+    close(pair[1]);
 }
 
 static void check_queued_events(void) {
@@ -2221,6 +2317,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--epoll-rights")) focused = check_epoll_rights;
     if (argc == 2 && !strcmp(argv[1], "--tmpfs-rights")) focused = check_tmpfs_rights;
     if (argc == 2 && !strcmp(argv[1], "--fifo-rights")) focused = check_fifo_rights;
+    if (argc == 2 && !strcmp(argv[1], "--status-rights")) focused = check_status_rights;
     if (focused) {
         focused();
         rmdir(host_dir);
@@ -2234,6 +2331,7 @@ int main(int argc, char **argv) {
     check_fifo("host", host_dir);
     check_events();
     check_queued_events();
+    check_status_rights();
     check_epoll_rights();
     check_inotify();
     check_sockets();

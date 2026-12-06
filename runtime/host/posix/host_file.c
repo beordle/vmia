@@ -854,7 +854,7 @@ static int file_poll_description(void *object, int create, KernelObjectId *id) {
         struct stat status;
         if (instance && instance->objects && !fstat(file->fd, &status) && S_ISFIFO(status.st_mode)) {
             KernelDescriptionStatus *state;
-            int error = kernel_description_status_create(instance->objects, 0, &file->poll_id, &state);
+            int error = kernel_description_status_create(instance->objects, 0, 0, &file->poll_id, &state);
             if (error) return error;
             file->objects = instance->objects;
             kernel_host_ready_register(instance, &file->readiness, file->poll_id, (uintptr_t)file->fd,

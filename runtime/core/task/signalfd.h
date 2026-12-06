@@ -19,6 +19,8 @@ int kernel_signalfd_is_resource(GuestFdResource resource);
 struct SnapshotReader;
 int kernel_signalfd_handoff_put(const GuestFdResource *resource, struct SnapshotWriter *out);
 int kernel_signalfd_handoff_get(KernelProcess *process, struct SnapshotReader *in, GuestFdResource *out);
+// `process`'s signalfd of shared description `id` (core/fd/shared_status.h), which it holds already.
+int kernel_signalfd_adopt(KernelProcess *process, KernelObjectId id, GuestFdResource *out);
 
 // How a restore makes a signalfd again (core/snapshot/snapshot.h), for KernelSnapshotRestore.process.
 struct KernelSnapshotFileKind;
