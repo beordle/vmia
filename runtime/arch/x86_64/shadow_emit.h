@@ -153,7 +153,19 @@ typedef struct {
     // Optional, X86_MAX_BLOCK_INSNS + 1 entries: where each guest instruction's translation
     // starts, then where the last one ends (X86TranslateResult.boundary_count of them).
     struct X86InsnBoundary *boundaries;
+    // Non-zero for code nothing watches for writes (engine/shadow/watch.h, "Checked pages"): the
+    // block covers at most X86_CHECK_MAX_GUEST_BYTES and, each time it is entered, compares the guest
+    // bytes at guest_rip with the ones it was translated from (`bytes`, a copy the caller made) before
+    // it runs any of them. When they differ it leaves for x86_64_shadow_handle_trap, with an
+    // X86_TRAP_STALE at guest_rip and every guest register intact.
+    int check_source;
 } X86TranslateRequest;
+
+// A block that checks its source (above): the most guest bytes it covers, and how it reads them.
+// It moves RSP down by X86_CHECK_SPILL and keeps guest RCX at [RSP], guest RAX at [RSP + 8] while
+// it reads (X86TranslateResult.check_offset to .check_end), so that a fault there (the guest's
+// code unmapped meanwhile) is the first instruction's once they are put back.
+enum { X86_CHECK_MAX_GUEST_BYTES = 256, X86_CHECK_SPILL = 136 };
 
 // The most a block's translation takes: its code (header and literals included) and its cells;
 // and the most guest instructions it covers.
@@ -242,6 +254,9 @@ typedef struct {
     size_t inline_learn_offset;
     size_t inline_link_offset;
     size_t inline_hit_stub_offset;
+    // A block that checks its source: where it reads the guest's bytes, from the code's first byte
+    // (X86_CHECK_SPILL); 0 for others.
+    size_t check_offset, check_end;
 } X86TranslateResult;
 
 // Assembly entrypoints in shadow_entry.S

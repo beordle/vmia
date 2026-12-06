@@ -30,6 +30,20 @@
 // watched again and never trusted again while its record lives. A guest that does not say what it
 // changed is no worse off: its pages are never trusted, and stay watched.
 //
+// Checked pages (hot). A page of code and data mixed (a JIT's code next to the data it writes all
+// the time: its counters, its literal pools, its patched call sites) keeps faulting, and each
+// release costs two protection changes and all of the page's code. An architecture whose
+// translations can check their own bytes (x86: each block compares the guest bytes it was made
+// from before it runs, and leaves for the engine when they changed) sets ShadowWatchOps.check: a
+// page released SHADOW_WATCH_HOT times is checked from then on, writable for good. Code translated
+// from it later checks its bytes (shadow_watch_arm returns SHADOW_WATCH_CHECK), and its writes
+// never fault again. The count is of releases, not of faults: the check costs every entry of the
+// page's code, which pays only where the page would otherwise lose its code again and again (a
+// JIT's pages fault often while it fills them, then rarely: HotSpot ran 30-80% slower in its
+// steady state with pages checked after 10 faults). Not for pages of shared mappings or their
+// views, whose code is watched by object page through every view (below), and not with
+// ShadowWatchOps.verify: there trust (above) is the way out of the faults, on the guest's word.
+//
 // Every store a decoder does not take, a store across two pages, a host without a second view and a
 // page in its hold take the release. Both are correct for any interleaving of threads: the replay
 // happens under the engine's lock, as translation does, and a write that faulted on a page the
@@ -72,6 +86,8 @@ enum {
     SHADOW_WATCH_LINE = 64,
 };
 #define SHADOW_WATCH_AUDIT_NS ((int64_t)10 * 1000 * 1000)
+// Checked pages (above): the releases that make a page checked.
+enum { SHADOW_WATCH_HOT = 10 };
 
 typedef struct {
     // Makes [address, address + size), whole watched pages of guest memory, read-only (writable 0)
@@ -92,6 +108,8 @@ typedef struct {
     int (*verify)(void *engine, uint64_t start, uint64_t size);
     // The guest's monotonic clock, in nanoseconds.
     int64_t (*now_ns)(void);
+    // Nonzero when the engine's translations can check their own bytes (above, "Checked pages").
+    int check;
 } ShadowWatchOps;
 
 typedef struct {
@@ -106,6 +124,7 @@ typedef struct {
     uint64_t syncs;         // batches of code the guest said it changed (shadow_watch_synced)
     uint64_t trusts;        // pages trusted
     uint64_t distrusts;     // trusted pages whose code changed without a word
+    uint64_t checked;       // pages checked (hot)
 } ShadowWatchStats;
 
 typedef struct ShadowWatchPage ShadowWatchPage;
@@ -145,15 +164,18 @@ void shadow_watch_init(ShadowWatch *w, const ShadowWatchOps *ops, void *engine, 
                        uint64_t page_size);
 
 // Before code is read from `page` (page-aligned) to be translated: watches it. 1 when it is
-// watched now and was not, 0 when it was already, -1 when it cannot be (no memory, or the host
-// could not protect it) and the translation must not be kept. Also ends a burst of the page's
-// writes: its code is about to run.
+// watched now and was not, 0 when it was already, SHADOW_WATCH_CHECK when it is checked (not
+// watched: the translation checks the bytes it read from the page, above), -1 when it cannot be
+// watched (no memory, or the host could not protect it) and the translation must not be kept. Also
+// ends a burst of the page's writes: its code is about to run.
+enum { SHADOW_WATCH_CHECK = 2 };
 int shadow_watch_arm(ShadowWatch *w, uint64_t page);
 // The engine stops watching `page` (it read it for nothing): writable again, and a write that
 // faulted on it meanwhile is retried. 0, or -1 when the host could not make it writable.
 int shadow_watch_release(ShadowWatch *w, uint64_t page);
 // Whether the engine watches `page` now: 1 protected, 2 released (a write that faults on it is
-// retried), 3 trusted (writable, its code dropped by the guest's word), 0 none of these.
+// retried), 3 trusted (writable, its code dropped by the guest's word), 4 checked (writable, its
+// code checks its bytes), 0 none of these.
 int shadow_watch_page_state(const ShadowWatch *w, uint64_t page);
 // Whether there is nothing to do for a change of guest memory (shadow_watch_changed): no page
 // recorded and no shared code. Without the engine's lock, for a host that calls the engine on every

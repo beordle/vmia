@@ -12,6 +12,9 @@ enum {
     // probe when the block is mutable, and an inline target site's.
     X86_BLOCK_TAIL_BYTES = 256 * (X86_MAX_BLOCK_EXITS + 1),
     X86_MAX_BLOCK_LITERALS = 4,
+    // Room kept for the check of a block that checks its source (emit_source_check): at most 19
+    // bytes for each 4 of X86_CHECK_MAX_GUEST_BYTES and one more 4, and its way in and out.
+    X86_CHECK_TAIL_BYTES = 19 * (X86_CHECK_MAX_GUEST_BYTES / 4 + 1) + 256,
 };
 
 #if X86_SHADOW_COUNTERS
@@ -598,6 +601,62 @@ static void emit_safe_point_poll(X86Emit *e, uint64_t guest_rip) {
     emit_move_rsp(e, RCX_SPILL);
 }
 
+static void emit_trap_exit(X86Emit *e, uint64_t guest_rip, uint64_t info);
+
+// The check of a block that checks its source (X86TranslateRequest.check_source), after the rest of
+// its code: the block's entry jumps here (its `jmp rel32` at `entry`), and here back to after that
+// jump when the guest's `size` bytes at guest_rip are still `bytes`. Leaves every guest register
+// and RFLAGS as they were: each 4 bytes (the last 4 may overlap the ones before; fewer than 4, one
+// at a time) are loaded into ECX and the expected value taken off with `lea`, which JRCXZ tests.
+// Returns where it reads the guest's bytes (X86TranslateResult.check_offset, .check_end).
+static void emit_source_check(X86Emit *e, size_t entry, uint64_t guest_rip, const unsigned char *bytes, size_t size,
+                              size_t *check_offset, size_t *check_end) {
+    int32_t rel = (int32_t)(e->len - (entry + 5));
+    memcpy(e->buf + entry + 1, &rel, 4);
+    emit_move_rsp(e, -X86_CHECK_SPILL);
+    emit_store_rsp(e, 1, 0);
+    emit_store_rsp(e, 0, 8);
+    emit_movabs(e, 0, guest_rip);
+    *check_offset = e->len;
+    size_t stale[X86_CHECK_MAX_GUEST_BYTES / 4 + 4], stale_count = 0;
+    size_t step = size >= 4 ? 4 : 1;
+    for (size_t at = 0; at < size && stale_count < sizeof(stale) / sizeof(stale[0]); at += step) {
+        size_t from = at + step > size ? size - step : at;
+        uint32_t expected = 0;
+        memcpy(&expected, bytes + from, step);
+        if (step == 4) {
+            eb(e, 0x8bu); // mov ecx, dword ptr [rax + disp]
+        } else {
+            eb(e, 0x0fu); eb(e, 0xb6u); // movzx ecx, byte ptr [rax + disp]
+        }
+        if (from < 128) {
+            eb(e, 0x48u);
+            eb(e, (uint8_t)from);
+        } else {
+            eb(e, 0x88u);
+            eu32(e, (uint32_t)from);
+        }
+        eb(e, 0x8du); eb(e, 0x89u); eu32(e, 0u - expected); // lea ecx, [rcx - expected]
+        eb(e, 0xe3u); eb(e, 5);                             // jrcxz past the jmp
+        eb(e, 0xe9u); eu32(e, 0);                           // jmp to `stale`, placed below
+        stale[stale_count++] = e->len - 4;
+    }
+    *check_end = e->len;
+    emit_load_rsp(e, 1, 0);
+    emit_load_rsp(e, 0, 8);
+    emit_move_rsp(e, X86_CHECK_SPILL);
+    eb(e, 0xe9u);
+    eu32(e, (uint32_t)(int32_t)((int64_t)(entry + 5) - (int64_t)(e->len + 4)));
+    for (size_t i = 0; i < stale_count && !e->overflow; ++i) {
+        rel = (int32_t)(e->len - (stale[i] + 4));
+        memcpy(e->buf + stale[i], &rel, 4);
+    }
+    emit_load_rsp(e, 1, 0);
+    emit_load_rsp(e, 0, 8);
+    emit_move_rsp(e, X86_CHECK_SPILL);
+    emit_trap_exit(e, guest_rip, x86_trap_info(X86_TRAP_STALE, 0, 0, 0));
+}
+
 static void emit_direct_exit_stub(X86Emit *e, DirectExit ex) {
     // Point the exit's `jmp` or `jcc` here:
     int32_t rel = (int32_t)((int64_t)e->len - (int64_t)(ex.rel_pos + 4));
@@ -1052,7 +1111,8 @@ static int drop_segment_overrides(const unsigned char *raw, X86Decoded *d, unsig
 }
 
 int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *out) {
-    _Static_assert(X86_MIN_CODE_BYTES > X86_BLOCK_TAIL_BYTES + 4096, "room for a block's instructions and its tail");
+    _Static_assert(X86_MIN_CODE_BYTES > X86_BLOCK_TAIL_BYTES + X86_CHECK_TAIL_BYTES + 4096,
+                   "room for a block's instructions and its tail");
     size_t cap = req->max_code_bytes && req->max_code_bytes < X86_MAX_BLOCK_BYTES ? req->max_code_bytes
                                                                                   : X86_MAX_BLOCK_BYTES;
     if (cap < X86_MIN_CODE_BYTES) return -1;
@@ -1078,6 +1138,16 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
     _Static_assert(X86_BLOCK_HEADER_BYTES == 16, "block header");
     eu64(&e, x86_table_key(req->guest_rip));
     eu64(&e, req->shadow_base + X86_BLOCK_HEADER_BYTES);
+    // A block that checks its source: its entry jumps to the check (emit_source_check), which
+    // comes back here.
+    size_t check_entry = e.len;
+    size_t max_bytes = req->max_bytes, tail = X86_BLOCK_TAIL_BYTES;
+    if (req->check_source) {
+        eb(&e, 0xe9u);
+        eu32(&e, 0);
+        if (max_bytes > X86_CHECK_MAX_GUEST_BYTES) max_bytes = X86_CHECK_MAX_GUEST_BYTES;
+        tail += X86_CHECK_TAIL_BYTES;
+    }
     if (req->poll_safe_points) emit_safe_point_poll(&e, req->guest_rip);
     size_t boundary_count = 0;
 
@@ -1087,17 +1157,22 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
 
     size_t pos = 0;
     size_t insn_count = 0;
+    // The guest bytes the translation depends on, which a block that checks its source checks: its
+    // instructions', and all the decoder looked at when the first is not one (an instruction is at
+    // most 15 bytes: the CPU's SIGILL needs them all as they are).
+    size_t source_bytes = 0;
     int terminated = 0;
 
-    while (pos < req->max_bytes && insn_count < X86_MAX_BLOCK_INSNS && e.len < cap - X86_BLOCK_TAIL_BYTES) {
+    while (pos < max_bytes && insn_count < X86_MAX_BLOCK_INSNS && e.len < cap - tail) {
         X86Decoded d;
-        if (x86_decode(req->bytes + pos, req->max_bytes - pos, &d)) {
+        if (x86_decode(req->bytes + pos, max_bytes - pos, &d)) {
             // Unrecognized or truncated at buffer edge: stop block here (if we emitted anything), else emit ud2.
             if (insn_count == 0) {
                 // SIGILL at the guest instruction, as the CPU would raise it.
                 if (req->boundaries) req->boundaries[boundary_count++] = (X86InsnBoundary){0, (uint16_t)e.len};
                 eb(&e, 0x0fu); eb(&e, 0x0bu);
                 pos += 1;
+                source_bytes = max_bytes < 15 ? max_bytes : 15;
                 terminated = 1;
             }
             break;
@@ -1323,6 +1398,10 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         if (hit_stub) emit_hit_stub(&e);
     }
     emit_literals(&e);
+    size_t check_offset = 0, check_end = 0;
+    if (source_bytes < pos) source_bytes = pos;
+    if (req->check_source)
+        emit_source_check(&e, check_entry, req->guest_rip, req->bytes, source_bytes, &check_offset, &check_end);
 
     if (e.overflow) {
         free(buf);
@@ -1342,6 +1421,8 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .inline_learn_offset = e.has_inline_site ? e.inline_site.learn_jump : 0,
         .inline_link_offset = e.has_inline_site ? e.inline_site.link_jump : 0,
         .inline_hit_stub_offset = e.has_inline_site && hit_stub ? e.inline_site.hit_stub : 0,
+        .check_offset = check_offset,
+        .check_end = check_end,
     };
     for (size_t i = 0; i < exit_count; ++i)
         out->exits[i] = (X86BlockExit){.target_rip = exits[i].target_rip,
