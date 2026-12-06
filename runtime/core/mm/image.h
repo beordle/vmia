@@ -22,10 +22,11 @@
 //
 // When an image is the file's. A slot's bytes are what the file held when it was copied; they are
 // the file's for as long as its identity does not change, which a write changes (ctime). A write
-// in the same tick of a coarse file system clock as the one before it would not, so an image is
-// published only when the file's last change is KERNEL_IMAGE_SETTLED_NS older than the copy (as
-// git treats a "racily clean" index entry), and only when its identity is the same before and
-// after the copy (no write raced it). Otherwise the process maps its copy alone, as before.
+// in the same tick of the file system's clock as the one before it would not, so an image is
+// published only when the file's last change is older than its bytes' read by more than that tick
+// (KernelFileOps.time_granularity, which the file system reports; as git treats a "racily clean"
+// index entry), and only when its identity is the same before and after the copy (no write raced
+// it). Otherwise the process maps its copy alone, as before.
 //
 // Ownership. A process holds an image's object (core/instance/object.h, KERNEL_OBJECT_IMAGE) while
 // a region of its memory maps it: GuestRegion.object of a private mapping names the image its
@@ -53,7 +54,11 @@ enum {
     KERNEL_IMAGES = 64,
 };
 #define KERNEL_IMAGE_IDLE_BYTES (UINT64_C(256) << 20)
-#define KERNEL_IMAGE_SETTLED_NS (INT64_C(3) * 1000000000)
+// How coarse the change times of a file whose file system does not say are taken to be
+// (KernelFileOps.time_granularity): more than the coarsest clock of a file system that keeps them
+// (FAT's, 2 s). Too long costs nothing but a cache miss: a file changed that lately is copied for
+// its process alone, as every image was before.
+#define KERNEL_IMAGE_UNKNOWN_GRANULARITY_NS (INT64_C(3) * 1000000000)
 
 // What an image is: its file's identity and its layout. Equal keys, equal bytes.
 typedef struct {
@@ -84,12 +89,25 @@ typedef struct KernelImageTable {
 // image is not shared).
 typedef struct {
     const KernelFileBytes *bytes;
-    struct GuestFileDescription *file;
+    const struct GuestFileDescription *file;
 } KernelImageFile;
 
 // [low, high): the pages of `plan` in the file's addresses. 0, or -LINUX_ENOEXEC for segments
 // that overlap, are out of order or end past the address space.
 int kernel_image_span(const ElfImage *plan, uint64_t page_size, uint64_t *low, uint64_t *high);
+
+// The instance's image of `file` for `plan`, laid out for `memory`'s pages, made now when it has
+// none: a host handle of it (*handle: the caller maps it privately, copy-on-write, from the image's
+// first page, then closes it, host_memory_close) and a hold of its object (*object, none for an
+// image this process made for itself alone), which the regions that map it name
+// (GuestRegion.object; a hold no region names goes with kernel_objects_unlisted). 0, or a negative
+// Linux errno: the caller copies the image (kernel_image_copy) instead. For a loader that maps
+// memory itself; kernel_image_fill does it all through MmHost.
+int kernel_image_acquire(GuestMemory *memory, struct Instance *instance, const KernelImageFile *file,
+                         const ElfImage *plan, int64_t *handle, KernelObjectId *object);
+// `plan`'s image laid out from `to`, its first page, which is zeroed: each segment from the start
+// of the file page it begins on, as Linux maps it.
+void kernel_image_copy(void *to, const KernelImageFile *file, const ElfImage *plan, uint64_t page_size);
 
 // Fills [base, base + high - low) (kernel_image_span) with `plan`'s segments from `file`: the
 // range is mapped and recorded readable and writable already (mm_place), and stays so. Replaces it
@@ -98,5 +116,14 @@ int kernel_image_span(const ElfImage *plan, uint64_t page_size, uint64_t *low, u
 // `instance` is NULL for a process without one. 0 or a negative Linux errno.
 int kernel_image_fill(const struct MmSpace *space, struct Instance *instance, const KernelImageFile *file,
                       const ElfImage *plan, uint64_t base);
+
+// Loads `plan` from `file` into `space` as Linux's ELF loader does: one placement for its whole span
+// (a fixed-address image at its own addresses; with `exact`, any other at `hint`, which must be
+// free; else where the layout puts what a loader places, from `hint`: core/mm/mm.h), filled
+// (kernel_image_fill), the gaps between segments unmapped, and each segment given its permissions.
+// Moves plan's entry and phdr by the load bias, which it returns, or a negative Linux errno with
+// nothing left mapped.
+int64_t kernel_image_load(const struct MmSpace *space, struct Instance *instance, const KernelImageFile *file,
+                          ElfImage *plan, uint64_t hint, int exact);
 
 #endif

@@ -1,6 +1,6 @@
 # 实例共享的程序映像
 
-代码：`core/mm/image.{h,c}`（表、键、构建、映射、退路）、`core/fd/sys_file.c` 的 `kernel_file_load`（读文件前记下 stat 和时间）、`core/task/program.{h,c}`（程序和解释器的文件）、`core/instance/object.h` 的 `KERNEL_OBJECT_IMAGE`、`host/linux/program.c` 的 `load_elf`。测试：`tests/core/test_image.c`。
+代码：`core/mm/image.{h,c}`（表、键、构建、映射、退路，以及统一的装载器 `kernel_image_load`）、`core/fd/sys_file.c` 的 `kernel_file_load`（读文件前记下 stat 和时间）、`core/task/program.{h,c}`（程序和解释器的文件）、`core/instance/object.h` 的 `KERNEL_OBJECT_IMAGE`；宿主：`host/linux/program.c`、`host/win32/image.c` 和 `host/win32/memory.c`（写时复制视图）、`host/darwin/fixed_native.c`。测试：`tests/core/test_image.c`，Windows 在 wine 下的 `runtime/tools/wine_smoke.sh`。
 
 ## 1. 问题
 
@@ -14,14 +14,31 @@ Linux 内核没有这个问题：映像是文件的私有映射，没写过的�
 
 **一个映像一个对象，整体映射。** 对象从映像的第一页开始，整体映射一次，再由装载器按段设权限、拆掉段之间的空隙。所以只要装载基址按宿主的映射粒度对齐（布局规则保证，`core/mm/mm.h`），Windows 的 64 KiB 粒度不成问题；对象和装载偏移无关，同一个对象可以装在任何基址。
 
-**策略全在 core，宿主只给一个原语。** 宿主只需要 `MmHost.map` 能私有映射一个宿主内存对象的句柄（Linux、macOS 的 `mmap(MAP_PRIVATE, fd)` 本来就能）。做不到的宿主返回错误，core 退回原来的拷贝：结果在每个宿主上都一样，只是拿不到收益。装载器只是把"逐段 `memcpy`"换成一次 `kernel_image_fill`。
+**策略全在 core，宿主只给一个原语。** 宿主只需要 `MmHost.map` 能私有映射一个宿主内存对象的句柄（Linux、macOS 的 `mmap(MAP_PRIVATE, fd)` 本来就能，Windows 是写时复制视图，见第 6 节）。做不到的宿主返回错误，core 退回原来的拷贝：结果在每个宿主上都一样，只是拿不到收益。
+
+**装载器只有一份。** `kernel_image_load` 按 Linux 的 ELF 装载器做完整件事：为整个映像占一段地址（固定地址的映像在它自己的地址，否则按布局规则），填充（共享映像或拷贝），拆掉段之间的空隙，按段设权限，全部经过 `MmSpace`。Linux 和 Windows 的装载器都只是调它；不走 `MmSpace` 的装载器（macOS ARM64 的默认模式）用下一层的 `kernel_image_acquire`（拿映像句柄和对象持有）自己映射，用 `kernel_image_copy` 退回拷贝。
+
+**布局和 Linux 内核一致。** 每个段从它首字节所在的文件页的页首开始填，所以页首到段起点之间也是文件内容（第一个段前面就是 ELF 头和程序头）。以前 Linux 和 Windows 的装载器在这里填零，macOS ARM64 的装载器已经是这样。
 
 ## 3. 什么时候映像就是文件的内容
 
 这是共享的正确性所在：一个进程拿到的映像必须是它 `execve` 时文件的内容。
 
 - **键。** 文件的 dev、ino、size、mtime、ctime，加上布局（页大小、映像跨度）。任何写入都改 ctime，所以文件变了，键就变了，查不到旧映像。
-- **时钟太粗时的竞争。** 文件系统的时间戳可能很粗（ext4 是内核的 jiffies 粒度，FAT 更粗）：同一个时间刻度内写两次，ctime 不变。所以只在文件最后一次改动**早于开始读它 3 秒**（`KERNEL_IMAGE_SETTLED_NS`）时才发布映像：此后的任何写入，ctime 都必然大于记录的 ctime，键必然不同。这是 git 处理"racily clean"索引项的办法。刚写出来就运行的文件（编译后立即运行）照旧各拷各的。
+- **时钟太粗时的竞争。** 不读文件内容算摘要（Electron 177 MB，每次 exec 都读一遍和拷贝差不多贵），只看时间戳变没变。但时间戳有刻度：同一个刻度内写两次，ctime 不变。所以只在文件最后一次改动**早于开始读它超过一个刻度**时才发布映像：此后的任何写入，ctime 都必然大于记录的 ctime，键必然不同（git 处理"racily clean"索引项的办法）。读的时刻在 stat 之前取（`kernel_file_load`），所以 stat 之后的写入也必然在这个时刻之后。
+- **刻度由文件系统报告**（`KernelFileOps.time_granularity`，纳秒）：
+
+| 文件 | 刻度 | 依据 |
+| --- | --- | --- |
+| 我们的 tmpfs | 1 ns | 时间取自 guest 时钟（`kernel_clock_realtime_ns`），精确到纳秒 |
+| 镜像文件系统（imagefs） | 0 | 文件从不改变，总是可以发布 |
+| Linux 宿主：ext2/3/4、xfs、btrfs、f2fs、tmpfs、zfs、ntfs3 | 内核粗时钟的刻度（`clock_getres(CLOCK_REALTIME_COARSE)`，常见 1–4 ms） | 这些文件系统用内核的粗时钟打时间戳 |
+| Linux 宿主：exfat / vfat / hfsplus、iso9660 | 10 ms / 2 s / 1 s | 格式本身的精度 |
+| macOS 宿主：apfs / exfat / hfs / msdos | 1 µs / 10 ms / 1 s / 2 s | 同上 |
+| Windows 宿主：NTFS、ReFS / exFAT / FAT | 系统时间的步长（`GetSystemTimeAdjustment`，常见 15.6 ms） / 10 ms / 2 s | NTFS 用系统时间打时间戳 |
+| 其他（NFS、SMB、FUSE、9p 等） | 未知，按 3 秒（`KERNEL_IMAGE_UNKNOWN_GRANULARITY_NS`） | 比最粗的 FAT 2 秒再多一点；设长了只是没缓存 |
+
+  刚写出来、一个刻度内就运行的文件（编译后立即运行）照旧各拷各的。
 - **读的过程中被改。** stat 在读文件之前记下（`KernelFileBytes.status`、`read_ns`），拷完再 stat 一次；不一致就不发布。装载时再 stat 一次，和规划 ELF 时的不一致（规划之后文件被换了）就不共享，照旧拷贝。
 - 文件系统自己的身份不可靠时（FUSE 守护进程报假的 ctime）和 Linux 页缓存一样信任它报的属性。
 
@@ -42,12 +59,21 @@ Linux 内核没有这个问题：映像是文件的私有映射，没写过的�
 
 ## 6. 各平台
 
-| 平台 | 状态 |
-| --- | --- |
-| Linux x86-64 | 已接入：`load_elf` 用 `kernel_image_fill`，memfd 私有映射 |
-| Windows x64 | core 已就绪；待做两件宿主的事：装载器（`host/win32/image.c` 的 `map_elf`，今天绕开 `MmSpace` 直接 `VirtualAlloc`）改用 `kernel_image_fill`；`host/win32/memory.c` 的 `host_map` 支持私有映射 section 句柄（`FILE_MAP_COPY` 视图，部分 `munmap` 时保留已写的页）。在此之前照旧拷贝 |
-| macOS x86-64 | worker 没有实例，照旧拷贝 |
-| macOS、Windows 的 aarch64 | 各自的装载器（`host/darwin/fixed_native.c` 等），照旧拷贝 |
+| 平台 | 状态 | 验证 |
+| --- | --- | --- |
+| Linux x86-64 | `load_elf` 调 `kernel_image_load`；memfd 私有映射 | 本机全部测试 |
+| Windows x64 | `map_elf` 调 `kernel_image_load`（固定地址的 ET_EXEC 仍走 `place_fixed` 的拷贝）；ld.so 整体映射的共享库（`map_library`）同样共享；写时复制视图 | wine：冒烟测试与改动前一致，另有专门的 fork、切分、exec 检查 |
+| Windows ARM64 | 同一个装载器；这个 worker 没有实例，照旧拷贝 | 只编译 |
+| macOS ARM64 | `fixed_native.c` 的位置无关映像用 `kernel_image_acquire`，`mmap(MAP_PRIVATE \| MAP_FIXED)` 映射；固定地址的照旧拷贝 | zig 交叉编译加桩头文件做类型检查，未运行 |
+| macOS x86-64 | 不考虑 | — |
+
+**Windows 的写时复制视图**（`host/win32/memory.c`，`WindowsAllocation.copy`）：
+
+- 映射：内存对象的 section 句柄的视图，可写的页用 `PAGE_WRITECOPY`（`view_protection`），没有 placeholder 的宿主用 `FILE_MAP_COPY`。它和共享视图一样占满它碰到的 64 KiB 粒度。
+- fork：Windows 的 fork 按 section 重新映射共享视图，那样会丢掉已写的页。所以写时复制视图不进继承清单（`windows_allocations_list`），它的区域是私有区域，子进程按内容拿到父进程的页（`host/win32/fork.c`），结果正确，只是子进程那份不共享。
+- 部分 `munmap`：切开视图要重新映射剩下的几段。重新映射前先存下可能写过的页（保护不是 `PAGE_WRITECOPY` 的，`may_be_written`），映射后写回。只读的页分不清是否写过（比如 RELRO），一律写回：正确，那几段不再共享。
+- 堆：映像最后一个粒度归视图所有，堆从下一个粒度开始（Linux 的堆起点本来就不紧贴映像）。
+- 第一个程序：worker 先加入实例再装载（`start_guest`），所以第一个程序也共享。
 
 ## 7. 测量
 
