@@ -113,12 +113,12 @@ static int configure_egress(Instance *instance) {
     char *setting = getenv("ELFRUN_EGRESS");
     char *proxy = getenv("VMIA_PROXY");
     char *rules = getenv("ELFRUN_DNS");
-    if (!setting && !proxy && !rules) return 0;
     if (setting && proxy) {
         fputs("elfrun: set either ELFRUN_EGRESS or VMIA_PROXY\n", stderr);
         return -1;
     }
     if (!instance) {
+        if (!setting && !proxy && !rules) return 0; // directly, as the host's own sockets go
         fputs("elfrun: egress configuration requires an instance\n", stderr);
         return -1;
     }

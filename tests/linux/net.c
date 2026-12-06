@@ -652,6 +652,16 @@ static void options(void) {
     check(set_int(fd, SOL_IP, IP_MULTICAST_TTL, 3) == -EINVAL && int_option(udp, SOL_IP, IP_MULTICAST_TTL) == 1 &&
               !set_int(udp, SOL_IP, IP_MULTICAST_TTL, 3) && int_option(udp, SOL_IP, IP_MULTICAST_TTL) == 3,
           "options-multicast-ttl");
+    // IP_RECVERR, which glibc's resolver sets on its name server sockets: read back, and an empty
+    // error queue.
+    char none;
+    check(int_option(udp, SOL_IP, IP_RECVERR) == 0 && !set_int(udp, SOL_IP, IP_RECVERR, 1) &&
+              int_option(udp, SOL_IP, IP_RECVERR) == 1 && recv(udp, &none, 1, MSG_ERRQUEUE | MSG_DONTWAIT) == -1 &&
+              errno == EAGAIN, "options-recverr");
+    int udp6 = socket(AF_INET6, SOCK_DGRAM, 0);
+    check(udp6 < 0 || (!set_int(udp6, SOL_IPV6, IPV6_RECVERR, 1) && int_option(udp6, SOL_IPV6, IPV6_RECVERR) == 1),
+          "options-recverr6");
+    if (udp6 >= 0) close(udp6);
     struct in_addr interface = {0};
     size = sizeof(interface);
     check(!getsockopt(udp, SOL_IP, IP_MULTICAST_IF, &interface, &size) && size == sizeof(interface) &&

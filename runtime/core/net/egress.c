@@ -234,7 +234,7 @@ static int configured_dns(const KernelEgress *egress, const uint8_t *query, size
 }
 
 const KernelEgress *kernel_egress_of(const KernelEgressConfig *config) {
-    return config->action == KERNEL_EGRESS_DIRECT && !config->dns ? NULL : &config->egress;
+    return config->action == KERNEL_EGRESS_DIRECT && !config->dns && !config->audit.record ? NULL : &config->egress;
 }
 
 void kernel_egress_release(KernelEgressConfig *config) {
@@ -280,6 +280,7 @@ const char *kernel_egress_set_dns(KernelEgressConfig *config, const char *text, 
 
 const char *kernel_egress_attach(KernelEgressConfig *config, const KernelDnsMapAccess *map) {
     config->dns_map = map;
+    if (!config->audit.record) config->audit = kernel_egress_trace_audit();
     if (!config->dns || !config->dns->needs_map) return NULL;
     if (!map) return "fake-ip needs the instance's name table, which this worker does not have";
     KernelDnsMapping mapping = {0};
