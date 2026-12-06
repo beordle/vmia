@@ -146,10 +146,18 @@ __asm__(
     " ljmp $0x33, $compat_back\n"
     ".code64\n"
     "c64_double:\n mov %eax, %eax\n shl $33, %rax\n shr $32, %rax\n lretl\n"
+    // The same through an m16:32 operand at an absolute address (FF 2D disp32, mod 00 r/m 101,
+    // which has no base register in 32-bit code), as Wine's WoW64 thunks branch: a far call, then a
+    // far jump back to compat_back, with EBP holding a value that must not count in the address.
+    ".code32\n"
+    "c32_far_mem:\n"
+    " mov $0x1000, %ebp\n mov $3, %eax\n"
+    " movl $c64_double, compat_table\n movw $0x33, compat_table+4\n lcall *compat_table\n"
+    " movl $compat_back, compat_table+8\n movw $0x33, compat_table+12\n ljmp *compat_table+8\n"
     ".code64\n");
 
 extern char c32_arith[], c32_stack[], c32_indirect[], c32_string[], c32_legacy[], c32_float[], c32_loop[],
-    c32_fs[], c32_fault[], c32_fault_at[], c32_fault_resume[], c32_smc[], c32_call64[];
+    c32_fs[], c32_fault[], c32_fault_at[], c32_fault_resume[], c32_smc[], c32_call64[], c32_far_mem[];
 
 static uint32_t stack_top;
 
@@ -225,7 +233,7 @@ static const struct {
     {"arith", c32_arith, NULL},     {"stack", c32_stack, NULL},   {"indirect", c32_indirect, NULL},
     {"string", c32_string, NULL},   {"legacy", c32_legacy, NULL}, {"float", c32_float, NULL},
     {"loop", c32_loop, NULL},       {"fs", NULL, case_fs},        {"fault", NULL, case_fault},
-    {"smc", NULL, case_smc},        {"call64", c32_call64, NULL},
+    {"smc", NULL, case_smc},        {"call64", c32_call64, NULL}, {"far_mem", c32_far_mem, NULL},
 };
 
 static void run_case(size_t i) {

@@ -174,7 +174,7 @@ uint64_t x86_insn_operand_address(const X86Decoded *d, const unsigned char *raw,
             unsigned index = ((d->sib >> 3) & 7u) | ((d->ext & 2u) << 2);
             if (!(mod == 0 && (base & 7u) == 5)) address += regs[base];
             if (index != 4) address += regs[index] << (d->sib >> 6);
-        } else {
+        } else if (!(mod == 0 && (d->modrm & 7u) == 5)) { // 32-bit code's [disp32] has no base
             address += regs[(d->modrm & 7u) | ((d->ext & 1u) << 3)];
         }
     }
