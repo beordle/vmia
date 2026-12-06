@@ -186,6 +186,31 @@ harness copies that manifest into each result; when the mirror has replaced a pi
 Alpine's edge/testing, not in 3.21 main or community, so the compile case uses gcc. Without network
 (no rootfs), the `app.*` and rootfs-based `start.*` cases SKIP with that reason.
 
+### JIT (`jit.*`): code the guest writes and then runs
+
+What a JIT's code costs a translator that watches the code it translated for writes
+(`runtime/refactor/perf-shadow.md`, "JIT"). Every case is reported twice: `CASE-warmup` is the
+first operations from fresh code memory (everything translated for the first time), `CASE` the
+steady state after them. Both are timed by the guest. The unmeasured statistics run of each
+configuration also runs under `perf stat` and records, for the whole host process tree, the
+`mprotect` calls, the signals delivered (a write watch's fault is one) and the page faults
+(`host_counts` in `results.json`; the report's "Host counts" table puts them beside the engine's
+`blocks`, `invalidations`, `watch_faults` and `shared_drops`). Native runs show what the program
+itself costs the host.
+
+| Case | What runs | Isolates |
+| --- | --- | --- |
+| `jit.patch` | `jit.c`: four 16 KiB pages of code; an operation changes the immediate of one of eight stubs in the first 4 KiB of a page, calls it, and calls the three functions in the page's other 4 KiB, which never change (ns per operation) | an inline cache: a few bytes changed and run at once, next to code that does not change |
+| `jit.patch-mt` | `jit.patch` while a second thread calls the unchanging functions of the same pages in a loop (pinned to two CPUs) | what changing the protection of a page costs the other threads that run code in it |
+| `jit.emit` | `jit.c`: 4 KiB of new code (64 functions of 64 bytes) written into a 1 MiB region, round robin, then each function called once (ns per 4 KiB) | a JIT that writes whole functions, and reuses its code space |
+| `jit.dual` | `jit.patch` with two memfds, each mapped read-write and read-execute: the stubs written through one object's read-write mapping and run through its read-execute one; the unchanging functions in the other object | a dual-mapped JIT, and whether a write to one object costs the code of another |
+| `jit.node` | `node_jit.js` on Alpine's node: rounds of new functions from source, each run until V8's optimizing tiers compile it, and a call site that sees many object shapes (ms per round) | V8: its compilers' code and its inline caches |
+| `jit.java` | `Jit.java` on the host's JDK (`javac` at build time; the case fails without one): rounds of new hidden classes run until HotSpot compiles them, and a call site that sees one more class each round (ms per round) | HotSpot: C1 and C2 code, inline caches, deoptimization |
+
+`jit.c` is built for x86-64 here; built for AArch64 (`zig cc -target aarch64-linux-musl -O2
+-static tests/perf/jit.c -o jit`) it makes its code visible as the architecture requires
+(`DC CVAU`, `IC IVAU`) and runs the same cases on an AArch64 worker.
+
 ## Comparators
 
 The **ratio** reported everywhere is *comparator / native* for the same case on the same machine

@@ -27,6 +27,20 @@
 //                   the next page all the time: the engine watches that page too while it
 //                   translates the function (a block may run into it), and a write that faulted
 //                   meanwhile must be retried, never reach the guest as SIGSEGV.
+//   jit forms [N]   smc with every store form the engine can replay (engine/shadow/watch.h): byte,
+//                   word, dword and qword moves from registers and immediates, MOVNTI, and 8 and
+//                   16 bytes from XMM registers, N rewrites (default 20000), while three threads
+//                   call the function, a fourth calls a function in each other 4 KiB of the same
+//                   16 KiB, and two more count, each in a word of its own, in the page the function
+//                   is in: a write the engine does for the guest must never be lost, nor run as it
+//                   was before.
+//   jit burst [N]   writes N functions (default 2000) of 4 KiB each, a byte at a time, into a page
+//                   the program runs code from, and runs each: a page written that fast is made
+//                   writable for a while, and code written then must still never run stale.
+//   jit dual [N]    two anonymous files, each mapped writable at one address and executable at
+//                   another: rewrites a function in one through its writable view N times (default
+//                   20000) while threads call it and a function of the other file, and the main
+//                   thread changes the protection of memory of neither now and then.
 
 #define _GNU_SOURCE
 #include <pthread.h>
@@ -37,6 +51,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -398,6 +413,218 @@ static int run_neighbour(long rounds) {
     return 0;
 }
 
+// ---- forms ------------------------------------------------------------------------------------
+
+enum { FORMS_CALLERS = 3, FORMS_COUNTERS = 2, FORMS_SPAN = 4 * PAGE };
+
+// 16 KiB: the function at the start, the counters at the end of its 4 KiB, a function at the start
+// of each other 4 KiB (each returns its index).
+static unsigned char *forms_code;
+static atomic_long forms_version, forms_done[FORMS_CALLERS], forms_stale, forms_wrong;
+static long forms_counted[FORMS_COUNTERS];
+
+static void *forms_caller(void *argument) {
+    long index = (long)(intptr_t)argument;
+    while (!atomic_load_explicit(&stop, memory_order_relaxed)) {
+        long version = atomic_load_explicit(&forms_version, memory_order_acquire);
+        int got = call_site((Generated)forms_code);
+        if (got < version && !atomic_fetch_add(&forms_stale, 1))
+            printf("forms: caller %ld saw version %ld published and ran %d\n", index, version, got);
+        atomic_store_explicit(&forms_done[index], version, memory_order_release);
+    }
+    return NULL;
+}
+
+static void *forms_neighbours(void *unused) {
+    (void)unused;
+    while (!atomic_load_explicit(&stop, memory_order_relaxed))
+        for (int i = 1; i < FORMS_SPAN / PAGE; ++i)
+            if (call_site((Generated)(void *)(forms_code + i * PAGE)) != i) atomic_fetch_add(&forms_wrong, 1);
+    return NULL;
+}
+
+// Counts in a word of the function's page, with a plain load and store: one store the engine
+// replays with a stale value, or that it loses, and the count comes out short.
+static void *forms_counter(void *argument) {
+    volatile long *word = (volatile long *)(void *)(forms_code + PAGE - 64) + (intptr_t)argument * 4;
+    long counted = 0;
+    for (; !atomic_load_explicit(&stop, memory_order_relaxed); ++counted) *word = *word + 1;
+    forms_counted[(intptr_t)argument] = counted;
+    return NULL;
+}
+
+// Writes version `v` of `mov eax, v; ret` at `code` (16 bytes, the rest NOPs) by store form `form`.
+static void forms_write(unsigned char *code, int v, int form) {
+    unsigned char bytes[16];
+    emit_return(bytes, v);
+    memset(bytes + 6, 0x90, 10);
+    uint64_t low, high;
+    memcpy(&low, bytes, 8);
+    memcpy(&high, bytes + 8, 8);
+    uint32_t imm = (uint32_t)v;
+    switch (form) {
+    case 0: // MOV r/m32, r32
+        __asm__ volatile("movl %1, %0" : "=m"(*(uint32_t *)(void *)(code + 1)) : "r"(imm));
+        break;
+    // Stores of parts go from the most significant: a caller in between runs a version between
+    // the old one and the new, or later, never an older one.
+    case 1: // byte stores, MOV r/m8, r8
+        for (int i = 3; i >= 0; --i)
+            __asm__ volatile("movb %1, %0" : "=m"(code[1 + i]) : "q"((unsigned char)(imm >> 8 * i)));
+        break;
+    case 2: // MOV r/m16, r16, twice
+        __asm__ volatile("movw %1, %0" : "=m"(*(uint16_t *)(void *)(code + 3)) : "r"((uint16_t)(imm >> 16)));
+        __asm__ volatile("movw %1, %0" : "=m"(*(uint16_t *)(void *)(code + 1)) : "r"((uint16_t)imm));
+        break;
+    case 3: // MOV r/m64, r64: the whole instruction and two NOPs
+        __asm__ volatile("movq %1, %0" : "=m"(*(uint64_t *)(void *)code) : "r"(low));
+        break;
+    case 4: // MOVNTI
+        __asm__ volatile("movnti %1, %0; sfence" : "=m"(*(uint32_t *)(void *)(code + 1)) : "r"(imm));
+        break;
+    case 5: // MOVQ from XMM
+        __asm__ volatile("movq %1, %%xmm1; movq %%xmm1, %0" : "=m"(*(uint64_t *)(void *)code) : "r"(low) : "xmm1");
+        break;
+    case 6: // MOVDQU from XMM: all 16 bytes
+        __asm__ volatile("movq %1, %%xmm1; movq %2, %%xmm2; punpcklqdq %%xmm2, %%xmm1; movdqu %%xmm1, %0"
+                         : "=m"(*(unsigned char(*)[16])(void *)code)
+                         : "r"(low), "r"(high)
+                         : "xmm1", "xmm2");
+        break;
+    default: // MOV r/m8, imm8 and MOV r/m32, imm32 (the top byte, which stays 0, and the RET), then r32
+        __asm__ volatile("movb $0, %0" : "=m"(code[4]));
+        __asm__ volatile("movl $0x909090c3, %0" : "=m"(*(uint32_t *)(void *)(code + 5)));
+        __asm__ volatile("movl %1, %0" : "=m"(*(uint32_t *)(void *)(code + 1)) : "r"(imm));
+        break;
+    }
+}
+
+static int run_forms(long rounds) {
+    if (!(forms_code = map_code(FORMS_SPAN))) return failed("forms", "mmap", 0);
+    emit_return(forms_code, 0);
+    for (int i = 1; i < FORMS_SPAN / PAGE; ++i) emit_return(forms_code + i * PAGE, i);
+    pthread_t callers[FORMS_CALLERS], neighbours, counters[FORMS_COUNTERS];
+    for (long i = 0; i < FORMS_CALLERS; ++i)
+        if (pthread_create(&callers[i], NULL, forms_caller, (void *)(intptr_t)i)) return failed("forms", "pthread_create", i);
+    if (pthread_create(&neighbours, NULL, forms_neighbours, NULL)) return failed("forms", "pthread_create", 0);
+    for (long i = 0; i < FORMS_COUNTERS; ++i)
+        if (pthread_create(&counters[i], NULL, forms_counter, (void *)(intptr_t)i)) return failed("forms", "pthread_create", i);
+    for (long v = 1; v <= rounds; ++v) {
+        forms_write(forms_code, (int)v, (int)(v % 8));
+        atomic_store_explicit(&forms_version, v, memory_order_release);
+        for (int i = 0; i < FORMS_CALLERS; ++i)
+            while (atomic_load_explicit(&forms_done[i], memory_order_acquire) < v - 1) sched_yield();
+    }
+    atomic_store(&stop, 1);
+    for (int i = 0; i < FORMS_CALLERS; ++i) pthread_join(callers[i], NULL);
+    pthread_join(neighbours, NULL);
+    for (int i = 0; i < FORMS_COUNTERS; ++i) {
+        pthread_join(counters[i], NULL);
+        long word = *((volatile long *)(void *)(forms_code + PAGE - 64) + i * 4);
+        if (word != forms_counted[i]) {
+            printf("forms: counter %d counted %ld, its word says %ld\n", i, forms_counted[i], word);
+            return failed("forms", "a write was lost", i);
+        }
+    }
+    if (atomic_load(&forms_stale)) return failed("forms", "a caller ran an older version than it saw published", atomic_load(&forms_stale));
+    if (atomic_load(&forms_wrong)) return failed("forms", "a function in another 4 KiB went wrong", atomic_load(&forms_wrong));
+    printf("ok forms %ld\n", rounds);
+    return 0;
+}
+
+// ---- burst ------------------------------------------------------------------------------------
+
+// Writes a function of `size` bytes at `code`, a byte at a time: `add eax, step` until it returns
+// `value`, from `xor eax, eax`. Returns what it returns.
+static int burst_write(volatile unsigned char *code, size_t size, int step) {
+    size_t at = 0;
+    int value = 0;
+    code[at++] = 0x31, code[at++] = 0xc0; // xor eax, eax
+    while (at + 3 + 1 <= size) {
+        code[at++] = 0x83, code[at++] = 0xc0, code[at++] = (unsigned char)step; // add eax, step
+        value += step;
+    }
+    while (at < size - 1) code[at++] = 0x90;
+    code[at] = 0xc3;
+    return value;
+}
+
+static int run_burst(long rounds) {
+    unsigned char *code = map_code(2 * PAGE);
+    if (!code) return failed("burst", "mmap", 0);
+    // The page is code already (and watched) before the first burst.
+    emit_return(code, 7);
+    if (call_site((Generated)code) != 7) return failed("burst", "first call", 0);
+    for (long i = 0; i < rounds; ++i) {
+        unsigned char *at = code + (i & 1) * PAGE;
+        int step = (int)(i % 100) + 1;
+        int expected = burst_write(at, PAGE, step);
+        int got = call_site((Generated)at);
+        if (got != expected) {
+            printf("burst: function %ld returned %d, not %d\n", i, got, expected);
+            return failed("burst", "stale code ran", i);
+        }
+    }
+    printf("ok burst %ld\n", rounds);
+    return 0;
+}
+
+// ---- dual -------------------------------------------------------------------------------------
+
+enum { DUAL_CALLERS = 2 };
+
+static unsigned char *dual_write_a, *dual_run_a, *dual_run_b;
+static atomic_long dual_version, dual_done[DUAL_CALLERS], dual_stale, dual_wrong;
+
+static void *dual_caller(void *argument) {
+    long index = (long)(intptr_t)argument;
+    while (!atomic_load_explicit(&stop, memory_order_relaxed)) {
+        long version = atomic_load_explicit(&dual_version, memory_order_acquire);
+        if (call_site((Generated)dual_run_a) < version) atomic_fetch_add(&dual_stale, 1);
+        if (call_site((Generated)dual_run_b) != 99) atomic_fetch_add(&dual_wrong, 1);
+        atomic_store_explicit(&dual_done[index], version, memory_order_release);
+    }
+    return NULL;
+}
+
+// An anonymous file of `size` bytes mapped writable at *writable and executable at *executable.
+static int dual_map(size_t size, unsigned char **writable, unsigned char **executable) {
+    int fd = (int)syscall(SYS_memfd_create, "jit-dual", 0);
+    if (fd < 0 || ftruncate(fd, (off_t)size)) return -1;
+    void *w = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void *x = mmap(NULL, size, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+    close(fd);
+    if (w == MAP_FAILED || x == MAP_FAILED) return -1;
+    *writable = w;
+    *executable = x;
+    return 0;
+}
+
+static int run_dual(long rounds) {
+    unsigned char *write_b, *other = map_code(PAGE);
+    if (dual_map(PAGE, &dual_write_a, &dual_run_a) || dual_map(PAGE, &write_b, &dual_run_b) || !other)
+        return failed("dual", "mmap", 0);
+    emit_return(dual_write_a, 0);
+    emit_return(write_b, 99);
+    pthread_t callers[DUAL_CALLERS];
+    for (long i = 0; i < DUAL_CALLERS; ++i)
+        if (pthread_create(&callers[i], NULL, dual_caller, (void *)(intptr_t)i)) return failed("dual", "pthread_create", i);
+    for (long v = 1; v <= rounds; ++v) {
+        __atomic_store_n((int *)(void *)(dual_write_a + 1), (int)v, __ATOMIC_RELAXED);
+        atomic_store_explicit(&dual_version, v, memory_order_release);
+        if (v % 64 == 0 && mprotect(other, PAGE, v % 128 ? PROT_READ : PROT_READ | PROT_WRITE | PROT_EXEC))
+            return failed("dual", "mprotect", v);
+        for (int i = 0; i < DUAL_CALLERS; ++i)
+            while (atomic_load_explicit(&dual_done[i], memory_order_acquire) < v - 1) sched_yield();
+    }
+    atomic_store(&stop, 1);
+    for (int i = 0; i < DUAL_CALLERS; ++i) pthread_join(callers[i], NULL);
+    if (atomic_load(&dual_stale)) return failed("dual", "a caller ran an older version", atomic_load(&dual_stale));
+    if (atomic_load(&dual_wrong)) return failed("dual", "the other file's function went wrong", atomic_load(&dual_wrong));
+    printf("ok dual %ld\n", rounds);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     long count = argc > 2 ? atol(argv[2]) : 20000;
@@ -406,6 +633,9 @@ int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "smc")) return run_smc(count);
     if (argc >= 2 && !strcmp(argv[1], "relink")) return run_relink(count);
     if (argc >= 2 && !strcmp(argv[1], "neighbour")) return run_neighbour(count);
-    fprintf(stderr, "usage: jit churn|kicks|smc|relink|neighbour [N]\n");
+    if (argc >= 2 && !strcmp(argv[1], "forms")) return run_forms(count);
+    if (argc >= 2 && !strcmp(argv[1], "burst")) return run_burst(argc > 2 ? count : 2000);
+    if (argc >= 2 && !strcmp(argv[1], "dual")) return run_dual(count);
+    fprintf(stderr, "usage: jit churn|kicks|smc|relink|neighbour|forms|burst|dual [N]\n");
     return 2;
 }
