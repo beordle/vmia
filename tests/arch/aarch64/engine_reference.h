@@ -4,7 +4,7 @@
 #include "engine_host.h"
 #include "guest_reference.h"
 
-static uint64_t breakpoint_pc;
+static _Thread_local uint64_t breakpoint_pc;
 
 static void checkpoint(uint64_t pc) {
     breakpoint_pc = pc;
