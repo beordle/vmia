@@ -73,6 +73,11 @@ sh "$runtime/tools/build_linux.sh" "$out"
 # A program that loads a library with dlopen, and the library.
 "${CC:-cc}" -O1 "$here/dlopen.c" -o "$out/dlopen" -ldl
 "${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE=2 "$here/dlopen.c" -o "$out/libdlopen.so"
+# Translations the instance's processes share, and two libraries of the same size to load in either
+# order (runtime/refactor/27-shared-translations.md).
+"${CC:-cc}" -O1 -pthread "$here/share.c" -o "$out/share" -ldl
+"${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE=1 "$here/share.c" -o "$out/libshare_a.so"
+"${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE=2 "$here/share.c" -o "$out/libshare_b.so"
 # A program built for x86-64-v3.
 "${CC:-cc}" -O3 -march=x86-64-v3 "$here/march.c" -o "$out/march_v3"
 # Snapshots, FUSE and AF_UNIX sockets in the guest.
@@ -260,6 +265,63 @@ fi
 # A library the program loads with dlopen.
 expect shadow-dlopen 0 "$worker" "$out/dlopen" "$out/libdlopen.so"
 expect_line shadow-dlopen stdout 'value 2'
+
+# Translations the instance's processes share (runtime/refactor/27-shared-translations.md;
+# runtime/engine/shadow/x86_64.c, "Shared translations"), unless ELFRUN_SHADOW_SHARE=0 runs the tests:
+# then no process shares anything, and the same programs pass.
+sharing=1
+[ "${ELFRUN_SHADOW_SHARE:-}" = 0 ] && sharing=0
+# Statistic FIELD of the Nth process of test NAME to end (the engine's statistics, one line each):
+# a process's own and those of the process it forked from, before its fork.
+share_stat() { # name n field
+    sed -n 's/^elfrun-x86-shadow: stats //p' "$out/$1.err" | sed -n "$2p" | tr ' ' '\n' | sed -n "s/^$3=//p"
+}
+# Checks CONDITION, a shell expression, for test NAME.
+share_check() { # name description condition
+    selected "$1" || return 0
+    if eval "$3"; then
+        passed=$((passed + 1))
+    else
+        printf '%s: FAILED (%s)\n' "$1" "$2"
+        sed 's/^/    /' "$out/$1.out" "$out/$1.err" | tail -n 30
+        failed="$failed $1-stats"
+    fi
+}
+# Two processes run the same dynamic program one after the other (forked and exec'd by a third): the
+# second finds the blocks the first one translated in the index, and translates next to none of its own.
+# Its statistics count its parent's until the fork, and the parent ends last.
+expect shadow-share-adopt 0 env ELFRUN_SHADOW_STATS=1 "$worker" "$out/share" adopt
+expect_line shadow-share-adopt stdout PASSED
+if [ "$sharing" = 1 ]; then
+    share_check shadow-share-adopt "the second process adopted the first one's blocks" \
+        '[ $(( $(share_stat shadow-share-adopt 2 shared_adopted) - $(share_stat shadow-share-adopt 3 shared_adopted) )) -ge 200 ] &&
+         [ $(( $(share_stat shadow-share-adopt 2 blocks) - $(share_stat shadow-share-adopt 3 blocks) )) -le 50 ]'
+else
+    share_check shadow-share-adopt "no process shares" \
+        '! sed -n "s/^elfrun-x86-shadow: stats //p" "$out/shadow-share-adopt.err" | grep -qv " shared_adopted=0 "'
+fi
+# The same guest address holds one library's code in one process and the other's in another, at once:
+# shared code links only within the region it was translated from, so each calls its own.
+expect share-hazard-host 0 "$out/share" hazard
+expect shadow-share-hazard 0 "$worker" "$out/share" hazard strict
+expect_line shadow-share-hazard stdout PASSED
+# A process changes a library's code (makes it writable and patches it, or unloads it and loads
+# another there) while another of its threads runs it: it leaves sharing and runs the new code, while
+# a sibling that runs the same library all along keeps sharing it and runs its own code. The patcher
+# ends first, then the sibling, then their parent.
+for change in patch reload; do
+    expect share-$change-host 0 "$out/share" $change
+    expect shadow-share-$change 0 env ELFRUN_SHADOW_STATS=1 "$worker" "$out/share" $change
+    expect_line shadow-share-$change stdout PASSED
+    share_check shadow-share-$change "the patcher left sharing, the sibling did not" \
+        "[ \$(share_stat shadow-share-$change 1 shared_exits) = $sharing ] &&
+         [ \$(share_stat shadow-share-$change 2 shared_exits) = 0 ]"
+done
+# A fault in a shared block that a process reached through a link another process made, without
+# looking the block up itself: the guest's handler sees the faulting instruction's address.
+expect share-fault-host 0 "$out/share" fault
+expect shadow-share-fault 0 "$worker" "$out/share" fault
+expect_line shadow-share-fault stdout PASSED
 
 # Code space is reused once full (engine/shadow/x86_64.c, recycle_locked): with six banks of 64 KiB
 # of code, which the program's own code shares, every version of the generated code fills them many
