@@ -1794,6 +1794,7 @@ static int find_instruction(X86ThreadState *state, uintptr_t pc, int after, uint
         const uint64_t *spill = (const uint64_t *)(uintptr_t)state->saved_rsp;
         state->saved_rcx = spill[0];
         state->saved_rax = spill[1];
+        state->saved_rdx = spill[2];
         state->saved_rsp += X86_CHECK_SPILL;
         *guest_rip = check->guest_rip;
         x86_shadow_unlock();
