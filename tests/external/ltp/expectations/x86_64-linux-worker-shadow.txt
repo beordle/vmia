@@ -323,6 +323,5 @@ fail  vmsplice04  -- baseline 2026-12-04: TBROK: Initial vmsplice() to fill pipe
 fail  wait402  -- baseline 2026-12-04: TBROK: Failed to open FILE 'pid_max' for reading: ENOENT (N)
 fail  wait403  -- baseline 2026-12-04: TBROK: Failed to open FILE 'tainted' for reading: ENOENT (N)
 fail  waitid10  -- baseline 2026-12-04: TBROK: Failed to open FILE 'core_pattern' for reading: ENOENT (N)
-fail  writev01  -- baseline 2026-12-04: TFAIL: invalid iov_len, expected: -N (EINVAL), got: N (SUCCESS)
 fail  clock_gettime04  -- baseline 2026-12-04: TFAIL: CLOCK_REALTIME: Time travelled backwards (N): -N ns
 flaky  pause01  -- times out in some runs: the parent sees the child in state S (TST_PROCESS_STATE_WAIT) before it is in pause(), so SIGINT may come first and pause() then waits for ever (as futex_wait07)

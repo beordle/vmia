@@ -411,6 +411,5 @@ fail  waitid08  -- baseline 2026-12-04: TBROK: tst_checkpoint_wait(N, N) failed:
 fail  waitid10  -- baseline 2026-12-04: TBROK: Failed to open FILE 'core_pattern' for reading: ENOENT (N)
 fail  write04  -- baseline 2026-12-04: TBROK: mknod() failed: EPERM (N)
 fail  write05  -- baseline 2026-12-04: TFAIL: sigpipe_cnt = N
-fail  writev01  -- baseline 2026-12-04: TFAIL: invalid iov_len, expected: -N (EINVAL), got: N (SUCCESS)
 flaky  kill11  -- passes about 3 times in 4: the core dump bit is set (each signal reports "dumped core"), but the test forks a child for each of its signals and under wine may run out of time before the last
 fail  clock_gettime04  -- baseline 2026-12-04: TFAIL: CLOCK_REALTIME: Time travelled backwards (N): -N ns
