@@ -4,6 +4,7 @@
 #include "core/event/kernel_lock.h"
 #include "core/host_sync.h"
 #include "core/instance/lease.h"
+#include "core/task/task.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,7 +17,12 @@ struct GuestFileDescription {
     KernelMutex position; // guest_file_position_lock
     GuestFileAsync async;
     uint32_t drained[2]; // guest_file_note_drained, for reading and for writing
+    // guest_file_atomic_position: 0 not asked yet, else POSITION_KNOWN and the file's answer. Every
+    // thread that asks computes the same, so a race only asks twice.
+    uint8_t atomic_position; // atomic
 };
+
+enum { POSITION_KNOWN = 0x80 };
 
 static inline int in_range(int fd) {
     return fd >= 0 && fd < GUEST_FD_LIMIT;
@@ -110,6 +116,15 @@ void guest_file_position_lock(GuestFileDescription *file) {
 
 void guest_file_position_unlock(GuestFileDescription *file) { kernel_mutex_unlock(&file->position); }
 
+unsigned guest_file_atomic_position(GuestFileDescription *file) {
+    unsigned known = __atomic_load_n(&file->atomic_position, __ATOMIC_RELAXED);
+    if (known) return known & ~(unsigned)POSITION_KNOWN;
+    const KernelFileOps *ops = file->resource.ops;
+    unsigned rules = ops && ops->atomic_position ? ops->atomic_position(file->resource.metadata) : 0;
+    __atomic_store_n(&file->atomic_position, (uint8_t)(rules | POSITION_KNOWN), __ATOMIC_RELAXED);
+    return rules;
+}
+
 const GuestFdResource *guest_file_resource(const GuestFileDescription *file) {
     return file ? &file->resource : NULL;
 }
@@ -137,6 +152,18 @@ GuestFileDescription *guest_fd_acquire(const GuestFdTable *table, int fd) {
     if (file) __atomic_fetch_add(&file->references, 1, __ATOMIC_RELAXED);
     table_unlock(locked);
     return file;
+}
+
+int guest_fd_use(const GuestFdTable *table, int fd, GuestFileDescription **out) {
+    GuestFileDescription *file = guest_fd_acquire(table, fd);
+    if (!file) return -LINUX_EBADF;
+    const KernelFileOps *ops = file->resource.ops;
+    if (kernel_lock_files_shared(kernel_current) && !(ops && ops->concurrent)) {
+        guest_file_release(file);
+        return KERNEL_RESTART_EXCLUSIVE;
+    }
+    *out = file;
+    return 0;
 }
 
 GuestFileDescription *guest_file_create(GuestFdTable *table, GuestFdResource resource) {

@@ -180,12 +180,9 @@ struct KernelTask;
 
 typedef struct {
     GuestFdTable *files;
-    // When set, the process's files are on the mount table: core/ answers every file operation
-    // itself (core/fd/sys_file.h), and rw, readv and writev are not used.
+    // The process's files on the mount table: core/ answers every file operation itself
+    // (core/fd/sys_file.h). Every worker sets it; without it the file calls fail with ENOSYS.
     struct KernelFiles *kernel_files;
-    int64_t (*rw)(GuestFdResource resource, GuestAddress start, size_t size, int writing);
-    int64_t (*writev)(GuestFdResource resource, const GuestIOVec *vectors, size_t count);
-    int64_t (*readv)(GuestFdResource resource, const GuestIOVec *vectors, size_t count);
     // For the calls core/ does not answer itself, on behalf of `task` (core/task/task.h).
     int64_t (*operation)(struct KernelTask *task, GuestOperation operation, const uint64_t args[6]);
     const GuestFdEventOps *events; // each member optional: a NULL one makes its calls ENOSYS
