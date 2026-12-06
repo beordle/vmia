@@ -217,6 +217,12 @@ expect_line "shadow-shm" stdout PASSED
 # holds on the host kernel; with the worker, the checks that fail must be the known gaps
 # (scope_expected_failures.txt), which stay visible there.
 expect scope-host 0 "$out/scope"
+# TCP and UDP sockets in SCM_RIGHTS, to a process that did not inherit them (Wine's clients hand
+# their sockets to its server so): the broker keeps the sender's descriptor for the receiver.
+expect scope-inet-rights-host 0 "$out/scope" --inet-rights
+expect_line scope-inet-rights-host stdout DONE
+expect shadow-scope-inet-rights 0 "$worker" "$out/scope" --inet-rights
+expect_line shadow-scope-inet-rights stdout DONE
 if selected shadow-scope; then
     . "$here/known_failures.sh"
     status=0
