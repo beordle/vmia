@@ -60,7 +60,7 @@ typedef struct {
 typedef struct KernelWakeWatch {
     struct KernelWakeWatch *next, *prev;
     KernelWakePoint *point;
-    uint32_t in_seen, out_seen;
+    _Atomic uint32_t in_seen, out_seen; // what the point's counts were when last fanned out
     KernelWaiterQueue queue;
 } KernelWakeWatch;
 
@@ -75,7 +75,10 @@ typedef struct {
     const KernelWakeHost *host;
     void *context;
     int32_t pid;   // the guest pid its doorbell is under; 0 until its first arm
-    KernelMutex lock; // the watches (below the file locks, above the waiter queues' locks)
+    // The list of watches (below the file locks, above the waiter queues' locks): written by watch
+    // and unwatch and the relay's pass, read by the fan out that ends every notification, which
+    // the threads of a process do beside each other (a send on one socket, a receive on another).
+    KernelRwLock lock;
     KernelWakeWatch *watches;
     // An optional process-local service on the same relay. The callback returns the delay until
     // its next check, or -1 when it only needs to run on the next notification.
