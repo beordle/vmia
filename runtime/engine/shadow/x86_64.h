@@ -234,6 +234,10 @@ void x86_shadow_thread_init(X86ThreadState *state, void *dispatch_sp, uint64_t r
 // for a record this CPU cannot hold.
 int x86_shadow_thread_restore(X86ThreadState *state, void *dispatch_sp, const unsigned char *record, size_t size,
                               uint64_t fs_base);
+// arch_prctl(2)'s ARCH_SET_FS, ARCH_GET_FS, ARCH_SET_GS and ARCH_GET_GS on the thread's state, as
+// Linux answers them (engine/shadow/x86_64_system.c); EINVAL for other codes. Every worker's
+// arch_prctl goes here.
+int64_t x86_shadow_arch_prctl(X86ThreadState *state, uint64_t code, uint64_t argument);
 // The engine's lock, which translation and invalidation hold. A host that forks holds it across
 // the fork, so the child does not inherit it held by a thread the child does not have.
 void x86_shadow_lock(void);

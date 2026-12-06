@@ -310,10 +310,42 @@ static void test_fork_code(const char *name) {
     close(to_child[1]);
 }
 
+// arch_prctl(ARCH_SET_GS) gives gs: operands the base it sets (64-bit Wine keeps its TEB there),
+// ARCH_GET_GS reads it back, a fork child keeps it, a base past TASK_SIZE_MAX is EPERM, and MOV to
+// GS (mov_gs) loads base 0 again.
+static long read_gs_8(void) {
+    long value;
+    __asm__ volatile("mov %%gs:8, %0" : "=r"(value));
+    return value;
+}
+
+static void test_arch_gs(const char *name) {
+    enum { SET_GS = 0x1001, GET_GS = 0x1004 };
+    static long block[2] = {0, 0x5a5a1234};
+    unsigned long base = 0;
+    if (syscall(158, SET_GS, (unsigned long)block)) {
+        fail(name, "ARCH_SET_GS failed");
+        return;
+    }
+    long value = read_gs_8();
+    if (syscall(158, GET_GS, &base) || base != (unsigned long)block)
+        fail(name, "ARCH_GET_GS gave %#lx, expected %p", base, (void *)block);
+    if (value != 0x5a5a1234) fail(name, "gs:8 read %#lx, expected 0x5a5a1234", value);
+    pid_t child = fork();
+    if (!child) _exit(read_gs_8() == 0x5a5a1234 ? 0 : 1);
+    int status = 0;
+    waitpid(child, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status)) fail(name, "the fork child lost the GS base (status %#x)", status);
+    if (syscall(158, SET_GS, 1UL << 47) != -1) fail(name, "a base past TASK_SIZE_MAX was taken");
+    if (case_mov_gs() != getpid()) fail(name, "mov to gs did not answer as mov_gs");
+    base = 1;
+    if (syscall(158, GET_GS, &base) || base) fail(name, "mov to gs left base %#lx, expected 0", base);
+}
+
 static const char *const names[] = {
     "int3", "int_3", "int_4", "int_0x81", "int1", "int_0x80", "sysenter", "sysret", "far_jmp", "far_call",
     "far_jmp_data", "far_jmp_compat", "retf", "iretq", "iretq_bad", "mov_gs", "gs_store", "mov_fs", "rdfsbase",
-    "wrgsbase", "rdpkru", "wrpkru_bad", "xrstor", "fork_code",
+    "wrgsbase", "rdpkru", "wrpkru_bad", "xrstor", "fork_code", "arch_gs",
 };
 
 static void test(const char *name) {
@@ -323,6 +355,7 @@ static void test(const char *name) {
     test_pkru(name);
     if (!strcmp(name, "xrstor")) test_xrstor(name);
     if (!strcmp(name, "fork_code")) test_fork_code(name);
+    if (!strcmp(name, "arch_gs")) test_arch_gs(name);
 }
 
 int main(int argc, char **argv) {
