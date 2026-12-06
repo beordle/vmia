@@ -301,7 +301,7 @@ static void release(KernelPidTable *records, KernelPidRecord *record) {
     if (record->kind == KERNEL_PID_PROCESS) ns_files_exit(records, record->id);
     if (record->cred.user_namespace) kernel_userns_release(&records->user_namespaces, record->cred.user_namespace);
     pidns_put(records, record->pid_namespace);
-    records->child_signals[record - records->records].ssi_signo = 0;
+    records->child_signals[record - records->records].info.ssi_signo = 0;
     memset(program_of(records, record), 0, sizeof(KernelPidProgram));
     memset(record, 0, sizeof(*record));
 }
@@ -396,6 +396,12 @@ static KernelPidNotice *wake_parent(KernelPidTable *records, Notices *notices, i
     return notice;
 }
 
+// The thread of its parent that a child belongs to: the one that waits for it with __WNOTHREAD,
+// and that its SIGCHLD is for.
+static int32_t wait_parent_tid(const KernelPidRecord *child) {
+    return child->parent_tid ? child->parent_tid : child->parent;
+}
+
 // The SIGCHLD that says how child `child` changed: `code` and the exit code or signal. A zombie it
 // announces stays hidden from its parent's waits until the notice is sent (deliver).
 static void notice_parent(KernelProcessTable *table, Notices *notices, int32_t parent_id, KernelPidRecord *child,
@@ -427,8 +433,10 @@ static void notice_parent(KernelProcessTable *table, Notices *notices, int32_t p
     int mailbox = table->host ? table->host->child_signal_mailbox : 0;
     if (notice->signal == LINUX_SIGCHLD &&
         (mailbox == KERNEL_CHILD_MAILBOX_ALL || (mailbox == KERNEL_CHILD_MAILBOX_CORE_WAIT && child->core_wait))) {
-        LinuxSignalfdSiginfo *pending = &records->child_signals[parent - records->records];
-        if (!pending->ssi_signo) *pending = notice->info; // standard signals coalesce
+        KernelChildSignal *pending = &records->child_signals[parent - records->records];
+        int32_t thread = child->parent == parent_id ? wait_parent_tid(child) : parent_id;
+        if (!pending->info.ssi_signo) // standard signals coalesce
+            *pending = (KernelChildSignal){.info = notice->info, .thread = thread};
         notice->child_receiver = parent->child_receiver;
         notice->mailbox = 1;
         return;
@@ -752,10 +760,6 @@ void kernel_ptable_discard(KernelProcessTable *table, int32_t pid) {
     KernelPidRecord *record = find_process(table->records, pid);
     if (record) release(table->records, record);
     unlock(table);
-}
-
-static int32_t wait_parent_tid(const KernelPidRecord *child) {
-    return child->parent_tid ? child->parent_tid : child->parent;
 }
 
 static int32_t surviving_thread(KernelPidTable *records, int32_t pid) {
@@ -1351,7 +1355,7 @@ void kernel_ptable_sigchld(KernelProcessTable *table, int32_t pid, unsigned poli
         if (policy & (KERNEL_SIGCHLD_IGNORE | KERNEL_SIGCHLD_AUTOREAP)) process->flags |= KERNEL_PID_NOCLDWAIT;
         else process->flags &= (uint8_t)~KERNEL_PID_NOCLDWAIT;
         if (policy & KERNEL_SIGCHLD_IGNORE)
-            table->records->child_signals[process - table->records->records].ssi_signo = 0;
+            table->records->child_signals[process - table->records->records].info.ssi_signo = 0;
     }
     unlock(table);
 }
@@ -1360,7 +1364,7 @@ int kernel_ptable_needs_child_receiver(KernelProcessTable *table, int32_t pid) {
     KernelPidTable *records = table->records;
     lock(table);
     const KernelPidRecord *parent = live_process(records, pid);
-    int needed = parent && records->child_signals[parent - records->records].ssi_signo;
+    int needed = parent && records->child_signals[parent - records->records].info.ssi_signo;
     if (parent && !needed) {
         FOR_EACH_PROCESS(records, child) {
             if (child->parent == pid) {
@@ -1380,22 +1384,24 @@ int kernel_ptable_child_receiver(KernelProcessTable *table, int32_t pid, int64_t
     int pending = 0;
     if (parent && parent->host == host) {
         parent->child_receiver = receiver;
-        pending = records->child_signals[parent - records->records].ssi_signo != 0;
+        pending = records->child_signals[parent - records->records].info.ssi_signo != 0;
     }
     unlock(table);
     return pending;
 }
 
-int kernel_ptable_take_child_signal(KernelProcessTable *table, int32_t pid, LinuxSignalfdSiginfo *info) {
+int kernel_ptable_take_child_signal(KernelProcessTable *table, int32_t pid, LinuxSignalfdSiginfo *info,
+                                    int32_t *thread) {
     KernelPidTable *records = table->records;
     lock(table);
     const KernelPidRecord *parent = live_process(records, pid);
     int local = parent && (!table->lock_host || parent->host == table->lock_host);
-    LinuxSignalfdSiginfo *slot = local ? &records->child_signals[parent - records->records] : NULL;
-    int found = slot && slot->ssi_signo;
+    KernelChildSignal *slot = local ? &records->child_signals[parent - records->records] : NULL;
+    int found = slot && slot->info.ssi_signo;
     if (found) {
-        *info = *slot;
-        slot->ssi_signo = 0;
+        *info = slot->info;
+        if (thread) *thread = slot->thread;
+        slot->info.ssi_signo = 0;
     }
     unlock(table);
     return found;
