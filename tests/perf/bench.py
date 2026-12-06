@@ -149,7 +149,7 @@ def build(out, zig, cc, rootfs, wine):
         directory.mkdir(parents=True, exist_ok=True)
     static = [('micro', 'micro.c', []), ('hello', 'hello.c', []), ('hello-pie', 'hello.c', ['-fPIE', '-pie']),
               ('calls', 'calls.c', []), ('forks', 'forks.c', []), ('jit', 'jit.c', []),
-              ('mt', 'mt.c', [])]
+              ('mt', 'mt.c', []), ('mtio', 'mtio.c', [])]
     for name, source, flags in static:
         subprocess.run([zig, 'cc', '-target', 'x86_64-linux-musl', '-O2', '-static', *flags, str(HERE / source),
                         '-o', str(run_dir / name)], check=True)
