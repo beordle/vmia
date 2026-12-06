@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform as host
+import re
 import shutil
 import subprocess
 import sys
@@ -31,6 +32,7 @@ MMAP_NOREPLACE = 'memory.mmap-noreplace'
 X86_COMPAT_ATOMICS = 'thread.x86-compat-atomics'
 X86_COMPAT_MUTABLE_CODE = 'rewrite.x86-compat-mutable-code'
 PROC_THREAD_TIMES = 'proc.thread-times'
+PERF_TRACE = 'process.perf-trace'
 HOST_LOCK_PEER = 'fd.posix-lock-host-peer'
 TIMERFD_ONE_SHOT = 'fd.timerfd-one-shot'
 TIMERFD_PERIODIC = 'fd.timerfd-periodic'
@@ -242,6 +244,9 @@ COMMON = {
                                                 stdout=b'clone and clone3 check namespace permissions before creating a child\n'),
     'process.clone-parent': Case(FIXTURES / 'clone_parent.c', freestanding=False, timeout=20,
                                  stdout=b'CLONE_PARENT separates the creator from the parent, wait owner, and exit signal\n'),
+    'process.clone-parent-pid-namespace': Case(FIXTURES / 'clone_parent_pid_namespace.c', freestanding=False,
+                                               stdout=b'PID namespace init rejects CLONE_PARENT and waits for siblings '
+                                                      b'created by its children\n'),
     'process.clone-parent-job-control': Case(FIXTURES / 'clone_parent_job_control.c', freestanding=False, timeout=25,
                                              stdout=b'CLONE_PARENT reports stop, continue, and exit to the guest parent\n'),
     'process.clone-parent-orphan-job-control': Case(FIXTURES / 'clone_parent_job_control.c', ('orphan',),
@@ -290,6 +295,7 @@ COMPAT_ATOMICS = Case(FIXTURES / 'rosetta_compat_atomic_x86_64.S')
 COMPAT_MUTABLE_CODE = Case(FIXTURES / 'rosetta_compat_mutable_code_x86_64.S')
 LIVE_THREAD_TIMES = Case(FIXTURES / 'proc_thread_times.c', freestanding=False,
                          stdout=b'live thread CPU time advanced in /proc\n')
+PERF_SYSCALLS = Case(FIXTURES / 'perf_syscalls.c', freestanding=False)
 HOST_LOCK_CONTENTION = Case(FIXTURES / 'posix_lock_host_peer.c', freestanding=False,
                            stdout=b'native and guest POSIX and OFD locks contended on one inode\n')
 SERIAL = {
@@ -311,6 +317,8 @@ def cases_for(architecture):
             'rewrite.generated-code': Case(FIXTURES / 'generated_code_x86_64.S'),
             'signal.cross-process-thread': Case(FIXTURES / 'thread_signals_x86_64.c',
                                                stdout=b'real-time signals reached local and peer guest threads\n'),
+            'process.clone-tls-x86-64': Case(FIXTURES / 'clone_tls_x86_64.c', freestanding=False,
+                                             stdout=b'x86-64 clone and clone3 reject invalid TLS before creating a child\n'),
         })
     else:
         cases.update({
@@ -333,6 +341,7 @@ def build_fixtures(directory, architecture, zig):
     cases[CLOCK_SLEEP.source] = CLOCK_SLEEP
     cases[LIVE_THREAD_TIMES.source] = LIVE_THREAD_TIMES
     if architecture == 'x86_64':
+        cases[PERF_SYSCALLS.source] = PERF_SYSCALLS
         cases[COMPAT_ATOMICS.source] = COMPAT_ATOMICS
         cases[COMPAT_MUTABLE_CODE.source] = COMPAT_MUTABLE_CODE
     cases[HOST_LOCK_CONTENTION.source] = HOST_LOCK_CONTENTION
@@ -433,7 +442,8 @@ def check_case(args, name, case, binary):
                                                       'process.fork-sigchld-policy',
                                                       'process.clone3-abi', 'process.clone3-clear-sighand',
                                                       'process.clone-namespace-permission',
-                                                      'process.clone-parent', 'process.clone-parent-job-control',
+                                                      'process.clone-parent', 'process.clone-parent-pid-namespace',
+                                                      'process.clone-parent-job-control',
                                                       'process.clone-parent-orphan-job-control',
                                                       'process.wait-rusage',
                                                       'process.children-rusage', 'process.wait-clone-filter',
@@ -476,6 +486,44 @@ def check_case(args, name, case, binary):
             raise AssertionError(f'missing completion marker, stdout={result.stdout[-400:]!r}')
 
 
+def check_perf_log(stdout, stderr):
+    trace = re.sub(rb'\x1b\[[0-9;]*m', b'', stderr)
+    threads = dict(re.findall(rb'perf-fixture (read|futex|epoll_wait) tid=(\d+)', stdout))
+    expected = {b'read': rb'=\s*1\s*$', b'futex': rb'=\s*-1\s+ETIMEDOUT', b'epoll_wait': rb'=\s*0\s*$'}
+    if threads.keys() != expected.keys() or len(set(threads.values())) != 3 or b'perf-fixture ok' not in stdout:
+        raise AssertionError(f'incomplete perf workload: {stdout!r}')
+    durations = {}
+    for syscall, outcome in expected.items():
+        prefix = (rb'\(\s*(\d+\.\d+) ms\):\s+(?:\S+/)?' + threads[syscall] +
+                  rb'\s+(?:\.\.\. \[continued\]:\s+)?' + syscall + rb'\(')
+        matches = [float(match[1]) for line in trace.splitlines()
+                   if (match := re.search(prefix, line)) and re.search(outcome, line)]
+        if not matches or max(matches) < 20:
+            raise AssertionError(f'missing blocking {syscall!r} for TID {threads[syscall]!r}: {trace[-3500:]!r}')
+        durations[syscall.decode()] = max(matches)
+    return ', '.join(f'{name} {elapsed:.1f} ms' for name, elapsed in durations.items())
+
+
+def check_perf_trace(args, binary):
+    options = ['trace', '-e', 'read,futex,epoll_wait', '--']
+    if args.platform == 'linux-native-x86_64':
+        command = ['perf', *options, str(binary)]
+        environment = clean_environment()
+        result = run(command, environment=environment, timeout=90, start_new_session=True)
+    else:
+        with tempfile.TemporaryDirectory(prefix='vmia-perf-') as temporary:
+            tools = Path(temporary) / 'tools'
+            shutil.copytree(args.perf_tools, tools, symlinks=True)
+            shutil.copy2(binary, tools / binary.name)
+            command = [args.vmia, 'run', '--platform', 'linux/amd64', '-v', f'{tools}:/debug:ro',
+                       args.perf_rootfs, '/lib/ld-musl-x86_64.so.1', '--library-path', '/debug/usr/lib',
+                       '/debug/usr/bin/perf', *options, f'/debug/{binary.name}']
+            environment = clean_environment(VMIA_ROSETTA_WORKER=str(args.worker))
+            result = run(command, environment=environment, timeout=90, start_new_session=True)
+    expect(result, 0)
+    return check_perf_log(result.stdout, result.stderr)
+
+
 def run_probes(args):
     system, machine, architecture = TARGETS[args.platform]
     actual = host.machine().lower()
@@ -492,6 +540,14 @@ def run_probes(args):
     if args.platform in ('linux-native-x86_64', 'macos-rosetta'):
         cases[X86_COMPAT_ATOMICS] = COMPAT_ATOMICS
         cases[X86_COMPAT_MUTABLE_CODE] = COMPAT_MUTABLE_CODE
+    if args.perf_rootfs or args.perf_tools:
+        if args.platform != 'macos-rosetta' or not args.vmia or not args.perf_rootfs or not args.perf_tools:
+            raise ValueError('Rosetta perf requires --perf-rootfs, --perf-tools and --vmia')
+        if not (args.perf_tools / 'usr/bin/perf').is_file():
+            raise ValueError('--perf-tools must contain usr/bin/perf from Alpine')
+        cases[PERF_TRACE] = PERF_SYSCALLS
+    if args.platform == 'linux-native-x86_64' and PERF_TRACE in (args.case or ()) and shutil.which('perf'):
+        cases[PERF_TRACE] = PERF_SYSCALLS
     if args.platform in (*NATIVE, 'macos-rosetta'):
         cases[PROC_THREAD_TIMES] = LIVE_THREAD_TIMES
         cases['clock.sleep'] = CLOCK_SLEEP
@@ -529,8 +585,11 @@ def run_probes(args):
     isolated = args.platform in ('windows-x64', 'windows-arm64')
     # The Rosetta worker has its own, smaller syscall surface. Report the unprobed cases as unknown.
     selected = ('loader.static-pie', 'loader.vdso', 'clock.sleep', 'memory.red-zone-x86-64', MMAP_NOREPLACE, 'rewrite.generated-code',
-                'signal.cross-process-thread', DIRECTORY_COOKIES, PIPE_WAKE, PIPE_SIGNAL, PROC_THREAD_TIMES) \
+                'signal.cross-process-thread', 'process.clone-tls-x86-64', DIRECTORY_COOKIES,
+                PIPE_WAKE, PIPE_SIGNAL, PROC_THREAD_TIMES) \
         if args.platform == 'macos-rosetta' else tuple(cases)
+    if args.platform == 'macos-rosetta' and PERF_TRACE in cases:
+        selected += (PERF_TRACE,)
     if isolated:
         selected += ('isolation.host-boundary',)
     if args.wine_rootfs:
@@ -574,7 +633,9 @@ def run_probes(args):
                 case = cases[name]
                 binary = binary_for(name)
                 row['fixture_sha256'] = file_sha256(binary)
-                if name == DIRECTORY_COOKIES:
+                if name == PERF_TRACE:
+                    row['detail'] = check_perf_trace(args, binary)
+                elif name == DIRECTORY_COOKIES:
                     check_directory_cookies(args, binary, case)
                 elif name == 'devices.serial-pty':
                     check_serial_pty(args.worker if args.platform == 'macos-arm64' else None,
@@ -667,7 +728,10 @@ def main():
     probe.add_argument('--wine-home', type=Path, help='prepared Wine home for the WoW64 probe')
     probe.add_argument('--wine-locale', type=Path, help='glibc locale directory containing C.utf8')
     probe.add_argument('--wine-rootfs', type=lambda p: Path(p).resolve(), help='clean Rosetta Alpine image with Wine')
-    probe.add_argument('--vmia', type=lambda p: Path(p).resolve(), help='native macOS CLI for the Wine probe')
+    probe.add_argument('--vmia', type=lambda p: Path(p).resolve(), help='native macOS CLI for Wine and perf probes')
+    probe.add_argument('--perf-rootfs', type=lambda p: Path(p).resolve(), help='clean Alpine x86-64 rootfs')
+    probe.add_argument('--perf-tools', type=lambda p: Path(p).resolve(),
+                       help='directory containing Alpine usr/bin/perf and its usr/lib dependencies')
     probe.add_argument('--crossover-wine', type=lambda p: Path(p).resolve())
     probe.add_argument('--crossover-bottle')
     probe.add_argument('--crossover-serial-prefix', type=lambda p: Path(p).resolve(),

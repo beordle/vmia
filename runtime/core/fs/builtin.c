@@ -53,6 +53,7 @@ int kernel_builtin_mount(KernelBuiltinMounts *vfs, KernelFiles *files) {
         {KERNEL_BUILTIN_PROC, "/proc", &kernel_procfs_ops, &vfs->proc},
         {KERNEL_BUILTIN_DEV, "/dev", &kernel_devfs_ops, &vfs->dev},
         {KERNEL_BUILTIN_SYS, "/sys", &kernel_sysfs_ops, NULL},
+        {KERNEL_BUILTIN_TRACE, "/sys/kernel/tracing", &kernel_tracefs_ops, NULL},
         {KERNEL_BUILTIN_TMP, "/tmp", &kernel_tmpfs_ops, &vfs->tmp},
         {KERNEL_BUILTIN_DEV, "/dev/shm", &kernel_tmpfs_ops, &vfs->shm},
         {KERNEL_BUILTIN_UDEV, "/run/udev", &kernel_tmpfs_ops, &vfs->udev},

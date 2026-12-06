@@ -48,7 +48,6 @@ fail  fcntl_test:FcntlTest.GetOpathFlag  -- baseline 2026-12-04: Expected equali
 fail  fcntl_test:FcntlTest.SetFlags  -- baseline 2026-12-04: Expected equality of these values: rflags Which is: N expected Which is: N
 fail  fifo_test:FifoTest.OpenBlockedAndInterrupted  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) timer_create
 fail  fork_test:CloneTest.Clone3NewUserAndNewNamespaceWithoutCapSysAdmin  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=EINVAL N) clone(CLONE_NEWUSER)
-fail  fork_test:CloneTest.CloneParentInitProcessFails  -- baseline 2026-12-04: Value of: pid Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
 fail  fork_test:CloneTest.NewUserNamespacePermitsAllOtherNamespaces  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=EINVAL N) clone(CLONE_NEWUSER)
 fail  fork_test:ForkTest.Affinity  -- baseline 2026-12-04: Value of: Wait(child) Expected: is equal to N Actual: N (of type int)
 fail  fork_test:ForkTest.Alarm  -- baseline 2026-12-04: Value of: Wait(child) Expected: is equal to N Actual: N (of type int)

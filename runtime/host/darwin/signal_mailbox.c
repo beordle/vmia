@@ -17,8 +17,10 @@ extern int __ulock_wait2(uint32_t operation, void *address, uint64_t value, uint
 extern int __ulock_wake(uint32_t operation, void *address, uint64_t value);
 
 typedef struct {
-    int32_t pid, tid, session;
-    uint32_t uid, suid;
+    int32_t pid, tid, session, parent;
+    uint32_t uid, euid, suid, gid, egid, sgid;
+    KernelUserNamespaceId user_namespace;
+    uint64_t cap_permitted;
 } Member;
 
 typedef struct {
@@ -125,12 +127,50 @@ static Member *free_member(void) {
     return NULL;
 }
 
+static void member_credentials(Member *member, const KernelCredentials *cred) {
+    member->uid = cred->uid;
+    member->euid = cred->euid;
+    member->suid = cred->suid;
+    member->gid = cred->gid;
+    member->egid = cred->egid;
+    member->sgid = cred->sgid;
+    member->user_namespace = cred->user_namespace;
+    member->cap_permitted = cred->cap_permitted;
+}
+
+int darwin_signal_mailbox_perf_target(KernelTask *observer, int32_t tid, int32_t *pid) {
+    const KernelCredentials *cred = kernel_task_cred(observer);
+    int result = -LINUX_ESRCH;
+    mailbox_lock(F_RDLCK);
+    for (size_t i = 0; i < MEMBERS; ++i) {
+        const Member *target = &mailbox->members[i];
+        if (!target->pid || target->tid != tid) continue;
+        result = -LINUX_EACCES;
+        if (cred->user_namespace != target->user_namespace) break;
+        // The stock tool opens the event on its forked workload before the child execs.
+        // This worker has no cross-process dumpable state. Scope unprivileged events to that
+        // same-credential workload with set-ID exec disabled.
+        int child = target->parent == observer->process->pid && !kernel_identity()->allow_setuid &&
+                    target->uid == cred->uid && target->euid == cred->uid && target->suid == cred->uid &&
+                    target->gid == cred->gid && target->egid == cred->gid && target->sgid == cred->gid &&
+                    !(target->cap_permitted & ~cred->cap_permitted);
+        if (child || kernel_cred_effective_cap(cred, KERNEL_CAP_SYS_PTRACE)) {
+            *pid = target->pid;
+            result = 0;
+        }
+        break;
+    }
+    mailbox_lock(F_UNLCK);
+    return result;
+}
+
 int darwin_signal_mailbox_add(KernelTask *task, int32_t session) {
     const KernelCredentials *cred = kernel_task_cred(task);
     mailbox_lock(F_WRLCK);
     Member *member = free_member();
     if (member) {
-        *member = (Member){.tid = task->tid, .session = session, .uid = cred->uid, .suid = cred->suid};
+        *member = (Member){.tid = task->tid, .session = session, .parent = getppid()};
+        member_credentials(member, cred);
         member->pid = task->process->pid;
     }
     mailbox_lock(F_UNLCK);
@@ -143,8 +183,7 @@ void darwin_signal_mailbox_update(KernelTask *task) {
     for (size_t i = 0; i < MEMBERS; ++i) {
         Member *member = &mailbox->members[i];
         if (member->pid != task->process->pid || member->tid != task->tid) continue;
-        member->uid = cred->uid;
-        member->suid = cred->suid;
+        member_credentials(member, cred);
         break;
     }
     mailbox_lock(F_UNLCK);
