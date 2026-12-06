@@ -121,6 +121,8 @@ static struct {
     X86ThreadState *threads; // every thread that ran translated code, until x86_shadow_thread_exit
     uint64_t epoch;
     uint64_t reset_epoch; // the last epoch whose code all went with its banks (reset_all_locked)
+    // The guest region exec_region found last, where it looks first (guest_memory_region_near).
+    size_t last_region;
     int recycling;
     // Threads diverted toward a safe point that have not got there (X86ThreadState.diverted):
     // while there are any, the engine links nothing, so that a thread's way out stays unlinked.
@@ -525,17 +527,13 @@ static int list_by_page(X86Block *b) {
 // Whether guest_rip is in executable guest memory, and how much of it follows.
 static int exec_region(uint64_t guest_rip, size_t *avail_bytes, unsigned *perms_out) {
     const GuestMemory *mem = engine.host.memory;
-    for (size_t i = 0; i < mem->region_count; ++i) {
-        GuestRegion r = mem->regions[i];
-        if (guest_rip >= r.start.value && guest_rip - r.start.value < r.size) {
-            if (!(r.permissions & GUEST_EXEC)) return 0;
-            uint64_t rem = r.size - (guest_rip - r.start.value);
-            *avail_bytes = rem > 1024 ? 1024 : (size_t)rem;
-            *perms_out = r.permissions;
-            return 1;
-        }
-    }
-    return 0;
+    if (!guest_memory_region_near(mem, guest_rip, &engine.last_region)) return 0;
+    const GuestRegion *r = &mem->regions[engine.last_region];
+    if (!(r->permissions & GUEST_EXEC)) return 0;
+    uint64_t rem = r->size - (guest_rip - r->start.value);
+    *avail_bytes = rem > 1024 ? 1024 : (size_t)rem;
+    *perms_out = r->permissions;
+    return 1;
 }
 
 static void invalidate_range(uint64_t start, size_t size);
