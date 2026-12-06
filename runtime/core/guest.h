@@ -211,6 +211,9 @@ int64_t linux_clock_operation(const GuestMemory *memory, GuestOperation op, cons
 unsigned linux_trace_parse_env(const char *env_value);
 void linux_trace_set_mask(unsigned mask);
 unsigned linux_trace_mask(void);
+// Set once the mask is known (linux_trace_set_mask, or the first linux_trace_mask) when it traces
+// nothing: what code that answers a call without linux_trace_syscall reads (core/syscall_fast.h).
+extern _Atomic int linux_trace_silent;
 // The process's name (prctl PR_SET_NAME, /proc/self/comm), NUL-terminated in 16 bytes.
 void kernel_comm_get(char out[16]);
 void kernel_comm_set(const char *name);

@@ -16,7 +16,7 @@
 // entries after it, each a header's distance from the table, 0 when empty.
 static struct {
     uint64_t empty[2];
-    uintptr_t entries[X86_TABLE_SIZE];
+    uintptr_t entries[X86_TABLE_SIZE * X86_TABLE_WAYS];
 } table = {.empty = {X86_TABLE_EMPTY_KEY, 0}};
 _Static_assert(offsetof(__typeof__(table), entries) == X86_TABLE_ENTRIES, "the table's entries");
 
@@ -48,7 +48,7 @@ static uintptr_t make_block(size_t offset, uint64_t rip, uint64_t tag) {
 
 // What publish_table_slot stores.
 static void publish(uint64_t rip, uintptr_t entry) {
-    __atomic_store_n(&table.entries[x86_table_index(rip)], entry - X86_BLOCK_HEADER_BYTES - (uintptr_t)&table,
+    __atomic_store_n(&table.entries[x86_table_slot(rip, 0)], entry - X86_BLOCK_HEADER_BYTES - (uintptr_t)&table,
                      __ATOMIC_RELEASE);
 }
 
@@ -71,8 +71,10 @@ static double now(void) {
     return (double)t.tv_sec + t.tv_nsec / 1e9;
 }
 
-int main(void) {
-    if (harness_init(NULL)) return 1;
+// The race with the table hashed as `hash` (x86_64_table_hash_select), the RIPs and the block
+// made anew for it.
+static void race(const char *hash) {
+    atomic_store(&stop, 0);
     uintptr_t table_address = (uintptr_t)&table;
     memcpy(code + TABLE_SLOT, &table_address, 8);
     uint64_t empty_key = X86_TABLE_EMPTY_KEY;
@@ -126,6 +128,16 @@ int main(void) {
     CHECK_EQ(test_regs_out.gpr[RCX], test_regs_in.gpr[RCX]);
     CHECK_EQ(test_regs_out.gpr[RDX], test_regs_in.gpr[RDX]);
 
+    // rip_a in its index's second way, behind rip_b in the first: found there.
+    reset();
+    test_regs_in.gpr[RAX] = rip_a;
+    memcpy((void *)cell, &empty_header, 8);
+    table.entries[x86_table_slot(rip_a, 1)] = entry_a - X86_BLOCK_HEADER_BYTES - (uintptr_t)&table;
+    publish(rip_b, entry_b);
+    test_run_block();
+    CHECK_EQ(test_exit_rip, TAG_A);
+    table.entries[x86_table_slot(rip_a, 1)] = 0;
+
     // With it: every lookup of rip_a goes to block A or to the dispatcher, never to block B.
     pthread_t thread;
     CHECK_EQ(pthread_create(&thread, NULL, writer, NULL), 0);
@@ -143,8 +155,18 @@ int main(void) {
     }
     atomic_store(&stop, 1);
     pthread_join(thread, NULL);
-    printf("lookup race: %lu runs, %lu hits, %lu misses, %lu to the wrong block\n", runs, hits, misses, wrong);
+    printf("lookup race (%s): %lu runs, %lu hits, %lu misses, %lu to the wrong block\n", hash, runs, hits, misses,
+           wrong);
     CHECK_EQ(wrong, 0);
     CHECK(hits > 0);
+}
+
+int main(void) {
+    if (harness_init(NULL)) return 1;
+    x86_64_table_hash_select(0);
+    race("swap");
+    x86_64_table_hash_select(1);
+    if (x86_table_hash == X86_TABLE_HASH_CRC32C) race("crc32c");
+    else printf("lookup race (crc32c) skipped: the host has no SSE4.2\n");
     return check_result();
 }

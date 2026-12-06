@@ -80,7 +80,7 @@ typedef struct CodePage {
 // address (shadow_abi.h); the lookup table's entries after it; then the block buckets.
 enum {
     TABLE_PAGE_BYTES = 4096,
-    TABLE_ENTRY_BYTES = X86_TABLE_SIZE * 8,
+    TABLE_ENTRY_BYTES = X86_TABLE_SIZE * X86_TABLE_WAYS * 8,
     TABLE_BUCKET_BYTES = X86_BLOCK_BUCKETS * sizeof(void *),
 };
 
@@ -393,16 +393,26 @@ static uintptr_t table_entry(uintptr_t shadow_pc) {
 }
 
 // An entry leads to the block's header, which translated code checks the key in: one 8-byte
-// store, which every thread sees whole.
+// store, which every thread sees whole. The block takes its index's first way; the block there
+// moves to the second, unless the first was empty (or the block's already), and what was in the
+// second goes: the two most recently published blocks of an index stay. Threads that publish at
+// once may lose one of theirs (a later lookup misses it and publishes it again), never put a block
+// where its key does not lead: every entry is one store of a whole entry.
 static void publish_table_slot(uint64_t guest_rip, uintptr_t shadow_pc) {
-    __atomic_store_n(&engine.table_entries[x86_table_index(guest_rip)], table_entry(shadow_pc), __ATOMIC_RELEASE);
+    uintptr_t *ways = &engine.table_entries[x86_table_slot(guest_rip, 0)], entry = table_entry(shadow_pc);
+    uintptr_t first = __atomic_load_n(&ways[0], __ATOMIC_ACQUIRE);
+    if (first == entry) return;
+    if (first && __atomic_load_n(&ways[1], __ATOMIC_ACQUIRE) != first) __atomic_store_n(&ways[1], first, __ATOMIC_RELEASE);
+    __atomic_store_n(&ways[0], entry, __ATOMIC_RELEASE);
 }
 
-// Empties the block's entry, if it is the block's.
+// Empties the block's entries, where they are the block's.
 static void evict_table_slot(uint64_t guest_rip, uintptr_t shadow_pc) {
-    uintptr_t entry = table_entry(shadow_pc);
-    __atomic_compare_exchange_n(&engine.table_entries[x86_table_index(guest_rip)], &entry, 0, 0, __ATOMIC_ACQ_REL,
-                                __ATOMIC_ACQUIRE);
+    for (unsigned way = 0; way < X86_TABLE_WAYS; ++way) {
+        uintptr_t entry = table_entry(shadow_pc);
+        __atomic_compare_exchange_n(&engine.table_entries[x86_table_slot(guest_rip, way)], &entry, 0, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE);
+    }
 }
 
 // Empties every entry of the lookup table, without writing them.
@@ -414,6 +424,7 @@ static int allocate_tables(void) {
     unsigned char *memory = engine.host.allocate_tables(TABLE_PAGE_BYTES + TABLE_ENTRY_BYTES + TABLE_BUCKET_BYTES);
     if (!memory) return -1;
     engine.table = memory + TABLE_PAGE_BYTES - X86_TABLE_ENTRIES;
+    x86_shadow_lookup_table = engine.table;
     engine.table_entries = (uintptr_t *)(memory + TABLE_PAGE_BYTES);
     engine.buckets = (X86Block **)(memory + TABLE_PAGE_BYTES + TABLE_ENTRY_BYTES);
     const uint64_t empty_header[2] = {X86_TABLE_EMPTY_KEY, 0};
@@ -623,6 +634,8 @@ int x86_shadow_init(const X86ShadowHost *host) {
     shadow_code_spaces_init(&engine.spaces, &spaces, NULL);
     shadow_translations_init(&engine.translations, &lock_ops, NULL);
     engine.trace_faults = getenv("ELFRUN_SHADOW_FAULTS") != NULL;
+    // Before anything is translated (x86_table_index).
+    x86_64_table_hash_select(1);
     if (allocate_tables()) return -1;
     if (engine.host.write_guest) watch_ops.write_through = watch_write_through;
     shadow_watch_init(&engine.watch, &watch_ops, NULL, engine.host.memory, X86_PAGE_SIZE);
@@ -690,6 +703,7 @@ void x86_shadow_thread_clone(X86ThreadState *child, const X86ThreadState *parent
     child->next_thread = NULL;
     child->listed = 0;
     child->space = (X86CodeSpace){0}; // the parent's to fill
+    child->task = NULL; // the host's to give
 }
 
 // The thread got to its safe point, or went away: what diverted it is no longer needed.
@@ -1182,7 +1196,7 @@ static void empty_retired_entries_locked(void) {
         if (!engine.bank_retired[b]) continue;
         // Entries are distances from the table (table_entry).
         uintptr_t from = (uintptr_t)engine.banks[b] - (uintptr_t)engine.table;
-        for (size_t i = 0; i < X86_TABLE_SIZE; ++i) {
+        for (size_t i = 0; i < X86_TABLE_SIZE * X86_TABLE_WAYS; ++i) {
             uintptr_t entry = __atomic_load_n(&engine.table_entries[i], __ATOMIC_RELAXED);
             if (entry && entry - from < X86_BANK_BYTES)
                 __atomic_compare_exchange_n(&engine.table_entries[i], &entry, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
@@ -1524,11 +1538,12 @@ static uintptr_t continue_unlocked(X86ThreadState *state) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     uintptr_t pc = 0;
     if (!__atomic_load_n(&engine.recycling, __ATOMIC_RELAXED)) {
-        uintptr_t entry = __atomic_load_n(&engine.table_entries[x86_table_index(rip)], __ATOMIC_ACQUIRE);
-        const uint64_t *header = (const uint64_t *)(engine.table + entry);
-        if (entry && __atomic_load_n(header, __ATOMIC_ACQUIRE) == key) {
-            pc = (uintptr_t)header + X86_BLOCK_HEADER_BYTES;
-        } else {
+        for (unsigned way = 0; way < X86_TABLE_WAYS && !pc; ++way) {
+            uintptr_t entry = __atomic_load_n(&engine.table_entries[x86_table_slot(rip, way)], __ATOMIC_ACQUIRE);
+            const uint64_t *header = (const uint64_t *)(engine.table + entry);
+            if (entry && __atomic_load_n(header, __ATOMIC_ACQUIRE) == key) pc = (uintptr_t)header + X86_BLOCK_HEADER_BYTES;
+        }
+        if (!pc) {
             const X86Block *b = find_block_unlocked(rip);
             if (b && __atomic_load_n((const uint64_t *)(b->shadow_pc - X86_BLOCK_HEADER_BYTES), __ATOMIC_ACQUIRE) == key) {
                 publish_table_slot(rip, b->shadow_pc);

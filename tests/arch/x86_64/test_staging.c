@@ -33,7 +33,7 @@ static const uint64_t TAG_A = 0xa0a0a0a0;
 // entries after it, each a header's distance from the table, 0 when empty.
 static struct {
     uint64_t empty[2];
-    uintptr_t entries[X86_TABLE_SIZE];
+    uintptr_t entries[X86_TABLE_SIZE * X86_TABLE_WAYS];
 } table = {.empty = {X86_TABLE_EMPTY_KEY, 0}};
 _Static_assert(offsetof(__typeof__(table), entries) == X86_TABLE_ENTRIES, "the table's entries");
 static uint64_t seen[3]; // rax, rcx and rdx as block A found them
@@ -354,7 +354,7 @@ int main(void) {
     rip_a = wide ? 0x4fffe0402000 : 0x402000;
     site = wide ? 0x4fffe0401000 : 0x401000;
     uintptr_t entry_a = make_block(BLOCK_A, rip_a);
-    table.entries[x86_table_index(rip_a)] = entry_a - X86_BLOCK_HEADER_BYTES - (uintptr_t)&table;
+    table.entries[x86_table_slot(rip_a, 0)] = entry_a - X86_BLOCK_HEADER_BYTES - (uintptr_t)&table;
     for (frames_on_stack = 1; frames_on_stack >= 0; --frames_on_stack) {
         // With frames on the stack: on the guest's stack, after what on_step scribbles there.
         struct sigaction action = {.sa_sigaction = on_step, .sa_flags = SA_SIGINFO | (frames_on_stack ? 0 : SA_ONSTACK)};

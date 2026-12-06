@@ -777,6 +777,19 @@ if [ "$host_v3" = 1 ]; then
     done
 fi
 
+# The guest's vector registers across system calls the kernel answers without saving them
+# (runtime/core/syscall_fast.h) and the others, with signals arriving at both, on each CPU baseline
+# the host has.
+expect vectors-host 0 "$out/smoke" vectors
+expect shadow-vectors 0 "$worker" "$out/smoke" vectors
+expect shadow-vectors-dynamic 0 "$worker" "$out/smoke_dynamic" vectors
+expect shadow-vectors-v2 0 env ELFRUN_CPU=x86-64-v2 "$worker" "$out/smoke" vectors
+expect_line shadow-vectors-v2 stdout 'vectors xmm 0'
+if [ "$host_v3" = 1 ]; then
+    expect shadow-vectors-v3 0 env ELFRUN_CPU=x86-64-v3 "$worker" "$out/smoke" vectors
+    expect_line shadow-vectors-v3 stdout 'vectors ymm 0'
+fi
+
 # The signal frame follows the guest's CPU (abi/signal_layout.h): its fpstate holds the components
 # the guest's XCR0 has, where its CPUID puts them, and AT_MINSIGSTKSZ is Linux's for that CPU. The
 # program checks the frame against CPUID itself; the lines are the baselines' sizes. A 2048-byte

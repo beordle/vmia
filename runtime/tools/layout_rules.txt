@@ -28,7 +28,7 @@ from abi: abi core/guest.h core/task/signal.h core/errno_map.h core/types.h
 from arch: arch/*.h abi
 from arch/x86_64: arch/x86_64 arch/*.h abi
 from arch/aarch64: arch/aarch64 arch/*.h abi
-from engine: engine arch abi core/task/task.h core/task/sys_signal.h core/event/kernel_lock.h core/guest.h core/task/clock.h core/host_sync.h core/task/exec_hooks.h core/util/sha256.h
+from engine: engine arch abi core/task/task.h core/task/sys_signal.h core/event/kernel_lock.h core/guest.h core/task/clock.h core/host_sync.h core/task/exec_hooks.h core/util/sha256.h core/no_vector.h core/syscall_fast.h
 from host/posix: host/posix core abi
 from host/linux: host/linux host/posix core abi arch engine
 from host/darwin: host/darwin host/posix core abi arch engine
