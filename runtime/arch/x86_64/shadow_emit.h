@@ -153,6 +153,30 @@ typedef struct {
     int patchable;
 } X86BlockExit;
 
+// The counting build (X86_SHADOW_COUNTERS=1, tests/perf/README.md): translated code counts how
+// each indirect branch found its target, by the kind of branch. The counts are global and their
+// increments plain (a thread's may overwrite another's): they give hit rates, not exact numbers.
+// Translated code of a counting build is slower; it measures nothing but these.
+#ifndef X86_SHADOW_COUNTERS
+#define X86_SHADOW_COUNTERS 0
+#endif
+typedef enum {
+    X86_SITE_RET,  // ret, ret imm16
+    X86_SITE_CALL, // call r/m64
+    X86_SITE_JMP,  // jmp r/m64
+    X86_SITE_EXIT, // a direct branch out of a mutable block, which is looked up as an indirect one
+    X86_SITE_KINDS,
+} X86SiteKind;
+typedef enum {
+    X86_FOUND_CELL,   // the site's cell
+    X86_FOUND_TABLE,  // the lookup table
+    X86_FOUND_MISS,   // neither: the dispatcher
+    X86_FOUND_WAYS,
+} X86FoundWay;
+#if X86_SHADOW_COUNTERS
+extern uint64_t x86_64_site_counts[X86_SITE_KINDS][X86_FOUND_WAYS];
+#endif
+
 typedef struct {
     // Emitted x86-64 shadow block (caller frees): its header (X86_BLOCK_HEADER_BYTES), then the
     // code its entry starts.
@@ -165,6 +189,11 @@ typedef struct {
     uint64_t return_rip;
     size_t cell_count; // how many of the request's cells the block uses
     size_t boundary_count; // filled in request->boundaries
+    // Where the parts of the code start, from its first byte: the guest's instructions from 0,
+    // then the inline lookup of the indirect branch that ends the block (lookup_offset; 0 when
+    // none), then the exit stubs and literals (stub_offset). For profilers only.
+    size_t lookup_offset;
+    size_t stub_offset;
 } X86TranslateResult;
 
 // Assembly entrypoints in shadow_entry.S

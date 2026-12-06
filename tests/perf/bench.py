@@ -16,6 +16,7 @@ static musl guest programs (ZIG) and a host C compiler (CC, default cc).
 """
 
 import argparse
+import bisect
 import contextlib
 import fcntl
 import hashlib
@@ -46,6 +47,7 @@ SCHEMA = 'vmia-perf/1'
 BASELINE = HERE / 'baseline' / 'linux-x86_64.json'
 DEFAULT_CACHE = Path.home() / '.cache' / 'vmia-perf'
 STATS_PREFIX = 'elfrun-x86-shadow: stats '
+COUNTS_PREFIX = 'elfrun-x86-shadow: counts '
 PROBE_EVERY = 4        # cases between noise probes
 PROBE_DRIFT = 0.05     # probe drift that marks the results in between noisy
 # The gate (README, "Regression gate").
@@ -293,6 +295,10 @@ def parse_stats(stderr):
     if not lines:
         return None
     stats = dict(pair.split('=', 1) for pair in lines[-1][len(STATS_PREFIX):].split())
+    # The counting build's line follows the statistics (README, "Comparing builds").
+    counts = [line for line in stderr.splitlines() if line.startswith(COUNTS_PREFIX)]
+    if counts:
+        stats.update(pair.split('=', 1) for pair in counts[-1][len(COUNTS_PREFIX):].split())
     stats = {k: int(v) for k, v in stats.items()}
     stats['processes_reporting'] = len(lines)
     return stats
@@ -394,6 +400,12 @@ def make_runners(args, built, roots, state):
     extra = []
     if args.matrix == 'gate':
         return main, extra
+    # Other builds of the workers, for A/B comparisons interleaved within one run (README,
+    # "Comparing builds").
+    for name, path in named_paths(getattr(args, 'worker', None)):
+        main.append(runners.Vmia(path, roots, 'host', name=name))
+    for name, path in named_paths(getattr(args, 'wine_worker', None)):
+        extra.append(runners.VmiaWine(path, args.wine, args.wineprefix, roots, 'host', name=name))
     main += [runners.Runsc(args.runsc, 'systrap', roots, state / 'runsc'),
              runners.Runsc(args.runsc, 'ptrace', roots, state / 'runsc'),
              runners.Qemu(args.qemu, roots)]
@@ -404,7 +416,23 @@ def make_runners(args, built, roots, state):
             extra.append(runners.Vmia(worker, roots, cpu))
         if 'wine_worker' in built:
             extra.append(runners.VmiaWine(built['wine_worker'], args.wine, args.wineprefix, roots, 'host'))
+    if getattr(args, 'configs', None):
+        # native stays: every ratio is to it.
+        keep = set(args.configs) | {'native'}
+        main = [runner for runner in main if runner.label in keep]
+        extra = [runner for runner in extra if runner.label in keep]
     return main, extra
+
+
+def named_paths(values):
+    """LABEL=PATH arguments as (label, absolute path) pairs."""
+    pairs = []
+    for value in values or ():
+        name, _, path = value.partition('=')
+        if not name or not path:
+            raise SystemExit(f'bench: {value!r} is not LABEL=PATH')
+        pairs.append((name, Path(path).resolve()))
+    return pairs
 
 
 def configs_for(case, main, extra):
@@ -562,7 +590,7 @@ def profile(case, runner, ctx, directory):
     data = directory / f'{case.name}.{runner.label}.data'
     try:
         with ctx.quiet():
-            measure(case, runner, ctx, profile=data)
+            measure(case, runner, ctx, env=runner.profile_env(), profile=data)
     except CaseFailed as error:
         return [{'error': str(error)}]
     if case.timing == 'memory':
@@ -575,7 +603,48 @@ def profile(case, runner, ctx, directory):
         words = line.split()
         if len(words) >= 3 and words[0].endswith('%') and not line.startswith('#'):
             rows.append({'share': float(words[0][:-1]), 'object': words[1], 'symbol': ' '.join(words[2:])})
-    return rows[:12]
+    kinds = translated_shares(run_text([perf_binary(), 'script', '-i', str(data), '-F', 'pid,ip']))
+    if kinds:
+        rows.insert(0, {'translated': kinds})
+    return rows[:13]
+
+
+def translated_shares(script_text):
+    """The shares (percent of all samples) of samples in translated code by the part of a block
+    they fell in, from the names the engine gave its code in perf's map (ELFRUN_SHADOW_PERFMAP:
+    /tmp/perf-PID.map, shadow.KIND.RIP with KIND one of body, lookup, stub, bank), and the share
+    elsewhere ('other'). perf itself does not read the map for a bank, which is a memfd's mapping,
+    not anonymous memory, so the samples' addresses are looked up here; the maps are removed."""
+    samples = []
+    for line in script_text.splitlines():
+        words = line.split()
+        if len(words) == 2:
+            try:
+                samples.append((int(words[0]), int(words[1], 16)))
+            except ValueError:
+                pass
+    maps = {}
+    for pid in {pid for pid, _ in samples}:
+        path = Path(f'/tmp/perf-{pid}.map')
+        ranges = []
+        if path.exists():
+            for entry in path.read_text().splitlines():
+                start, size, name = entry.split(maxsplit=2)
+                ranges.append((int(start, 16), int(size, 16), name))
+            path.unlink()
+        ranges.sort()
+        maps[pid] = ranges
+    if not any(maps.values()):
+        return {}
+    counts = {}
+    for pid, ip in samples:
+        ranges = maps.get(pid, [])
+        at = bisect.bisect_right(ranges, (ip, float('inf'))) - 1
+        kind = 'other'
+        if at >= 0 and ip < ranges[at][0] + ranges[at][1] and ranges[at][2].startswith('shadow.'):
+            kind = ranges[at][2].split('.')[1]
+        counts[kind] = counts.get(kind, 0) + 1
+    return {kind: round(100.0 * n / len(samples), 2) for kind, n in sorted(counts.items())}
 
 
 def describe(record):
@@ -953,6 +1022,13 @@ def main():
     run.add_argument('--kernel')
     run.add_argument('--perf-record', nargs='*', metavar='LABEL',
                      help='also sample one run of these configurations (e.g. vmia-shadow) with perf')
+    run.add_argument('--worker', action='append', metavar='LABEL=PATH',
+                     help='also run this build of the Linux worker, as configuration vmia-LABEL')
+    run.add_argument('--wine-worker', action='append', metavar='LABEL=PATH',
+                     help='also run this build of the Windows worker (engine-test) under wine, as '
+                          'vmia-wine-LABEL, on the cases of the wine sweep')
+    run.add_argument('--configs', nargs='*', metavar='LABEL',
+                     help='run only these configurations (and native)')
     rep = commands.add_parser('report')
     rep.add_argument('results')
     rep.add_argument('--out')
