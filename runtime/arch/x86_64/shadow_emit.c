@@ -32,6 +32,7 @@ typedef struct {
     uintptr_t trap_tramp;
     uintptr_t learn_tramp;
     uintptr_t table_slot;
+    uintptr_t shared_cells_slot;
     uintptr_t cell_top;
     size_t cell_count;
     int immutable;
@@ -309,14 +310,26 @@ static void emit_lookup_miss(X86Emit *e) {
 // guest's.
 //
 // Two lookups, inline and with instructions that leave RFLAGS alone (keys compare with `lea` and
-// `jrcxz`, shadow_abi.h): first the site's cell, the header of the block the site last went to;
-// then the lookup table, whose address the bank holds, and whose entry leads to a block's header too.
+// `jrcxz`, shadow_abi.h): first the site's cell, the header of a block the site went to; then the
+// lookup table, whose address the bank holds, and whose entry leads to a block's header too.
 // Either way the key in the header decides, so a block the engine evicted (its key emptied), or
-// an entry the engine refills for another RIP meanwhile, is a miss and never a wrong block. A hit
-// in the table becomes the cell's new block. Neither touches the thread state or the host stack.
+// an entry the engine refills for another RIP meanwhile, is a miss and never a wrong block.
 // A miss in both goes to the dispatcher (x86_64_shadow_dispatch_indirect), which translates the
-// target and publishes it in the table.
+// target and publishes it in the table. Neither lookup touches the thread state or the host stack.
+//
+// A hit in the table becomes the cell's block, so that a site whose target changes now and then
+// finds the new one in its cell, while one thread runs the process's code (the bank's
+// shared_cells_slot holds 0). Once several may, only a cell that holds no block takes one: it
+// was never set, was emptied when its bank was reused, or its block was evicted (the key of the
+// header it points to is X86_TABLE_EMPTY_KEY, as the bank's empty header's is). Threads that ran
+// one site to targets of their own each wrote its cell on nearly every pass, which moved the
+// cell's cache line between their CPUs every time (refactor/perf-jsc.md); the table, which only
+// the engine writes, finds those targets without a store.
+//
+// Layout: the miss is last (a `jmp rel32` away; it goes on to the dispatcher anyway), and filling
+// the cell falls through to the code both hits share, so that every `jrcxz` stays in reach.
 static void emit_indirect_jump(X86Emit *e, int rcx_staged, X86SiteKind kind) {
+    _Static_assert(X86_TABLE_EMPTY_KEY > 0 && X86_TABLE_EMPTY_KEY <= 128, "the key's negation is a disp8");
     if (e->cell_count == X86_MAX_BLOCK_CELLS) {
         e->overflow = 1;
         return;
@@ -340,36 +353,43 @@ static void emit_indirect_jump(X86Emit *e, int rcx_staged, X86SiteKind kind) {
     eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x0au);          // mov rcx, [rdx]: its key
     eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x01u); // lea rcx, [rcx + rax]
     size_t table_hit = emit_jrcxz(e);
+    eb(e, 0xe9u);                                      // jmp miss
+    size_t miss_jump = e->len;
+    eu32(e, 0);
 
-    // The counting build puts the miss after the hits, so that their counts leave the cell's
-    // `jrcxz` in reach.
-    size_t miss_jump = 0;
+    // The counting build's cell hit, counted on its own, then on to the hit.
+    size_t cell_counted = 0;
     if (X86_SHADOW_COUNTERS) {
-        eb(e, 0xe9u);
-        miss_jump = e->len;
-        eu32(e, 0);
-    } else {
-        emit_lookup_miss(e);
-    }
-
-    // Table hit: the cell takes the block (one 8-byte store, so other threads see the old header
-    // or the new one).
-    patch_rel8(e, table_hit);
-    emit_rip_mem(e, 0x89u, 2, cell);
-    if (X86_SHADOW_COUNTERS) {
-        emit_count(e, kind, X86_FOUND_TABLE);
-        eb(e, 0xebu); // jmp past the cell hit's count
-        size_t counted = e->len;
-        eb(e, 0);
         patch_rel8(e, cell_hit);
         emit_count(e, kind, X86_FOUND_CELL);
-        patch_rel8(e, counted);
-    } else {
-        patch_rel8(e, cell_hit);
+        eb(e, 0xebu);
+        cell_counted = e->len;
+        eb(e, 0);
     }
+
+    // Table hit, rax and rcx free: the cell takes the block while one thread runs, or when it
+    // holds none (the key of its header is empty; both are in the cache, the cell's lookup read
+    // them).
+    patch_rel8(e, table_hit);
+    emit_count(e, kind, X86_FOUND_TABLE);
+    emit_rip_mem(e, 0x8bu, 1, e->shared_cells_slot);  // rcx = 0 while one thread runs
+    size_t alone = emit_jrcxz(e);
+    emit_rip_mem(e, 0x8bu, 0, cell);                   // rax = the cell's block header
+    eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x08u);          // mov rcx, [rax]: its key
+    eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x49u); eb(e, (uint8_t)-X86_TABLE_EMPTY_KEY); // lea rcx, [rcx - empty]
+    size_t empty = emit_jrcxz(e);
+    eb(e, 0xebu);                                      // jmp hit, the cell kept
+    size_t kept = e->len;
+    eb(e, 0);
+    // One 8-byte store, so other threads see the old header or the new one.
+    patch_rel8(e, alone);
+    patch_rel8(e, empty);
+    emit_rip_mem(e, 0x89u, 2, cell);
 
     // Hit: rdx = the block's header. Restore the guest's rax, rcx and rdx and RSP, and jump to the
     // entry through the target's slot.
+    patch_rel8(e, kept);
+    patch_rel8(e, X86_SHADOW_COUNTERS ? cell_counted : cell_hit);
     eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x52u); eb(e, X86_BLOCK_HEADER_BYTES); // lea rdx, [rdx + 16]
     emit_store_rsp(e, 2, stage_slot(e, STAGE_TARGET));
     emit_load_rsp(e, 0, stage_slot(e, STAGE_RAX));
@@ -377,12 +397,10 @@ static void emit_indirect_jump(X86Emit *e, int rcx_staged, X86SiteKind kind) {
     emit_load_rsp(e, 2, stage_slot(e, STAGE_RDX));
     emit_staging_jump(e);
 
-    if (X86_SHADOW_COUNTERS) {
-        int32_t rel = (int32_t)(e->len - (miss_jump + 4));
-        if (!e->overflow) memcpy(e->buf + miss_jump, &rel, 4);
-        emit_count(e, kind, X86_FOUND_MISS);
-        emit_lookup_miss(e);
-    }
+    int32_t rel = (int32_t)(e->len - (miss_jump + 4));
+    if (!e->overflow) memcpy(e->buf + miss_jump, &rel, 4);
+    emit_count(e, kind, X86_FOUND_MISS);
+    emit_lookup_miss(e);
 }
 
 // NOPs that put the 4 bytes `ahead` bytes on at a 4-byte boundary.
@@ -1128,6 +1146,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .trap_tramp = req->trap_tramp,
         .learn_tramp = req->learn_tramp,
         .table_slot = req->table_slot,
+        .shared_cells_slot = req->shared_cells_slot,
         .cell_top = req->cell_top,
         .immutable = req->immutable,
         .frames_on_stack = req->frames_on_stack,

@@ -97,6 +97,7 @@ static struct {
     uintptr_t *table_entries;
 
     unsigned char *banks[X86_MAX_BANKS];
+    uint64_t shared_cells; // what every bank's X86_BANK_SHARED_CELLS holds (count_threads_locked)
     // Bytes from the bank's start that code takes, and bytes of cells at its end, both handed out
     // (to threads' code spaces, X86ThreadState.space, which fill them) or used.
     size_t bank_used[X86_MAX_BANKS];
@@ -218,6 +219,22 @@ static void write_header(unsigned char *bank) {
     memcpy(bank + X86_BANK_TABLE_SLOT, &table, sizeof(table));
     const uint64_t empty = X86_TABLE_EMPTY_KEY;
     memcpy(bank + X86_BANK_EMPTY_HEADER, &empty, sizeof(empty));
+    const uint64_t shared = engine.shared_cells;
+    memcpy(bank + X86_BANK_SHARED_CELLS, &shared, sizeof(shared));
+}
+
+// Whether more than one thread is listed (runs the process's code) is what each bank's
+// X86_BANK_SHARED_CELLS says (shadow_emit.c, emit_indirect_jump): its lookups' table hits then
+// fill only empty cells. One 8-byte store each, which code reads whole, old or new; either is
+// right for any thread, the difference is only what a table hit costs.
+static void count_threads_locked(void) {
+    uint64_t shared = engine.threads && engine.threads->next_thread;
+    if (shared == engine.shared_cells) return;
+    engine.shared_cells = shared;
+    for (size_t i = 0; i < engine.bank_count; ++i)
+        if (engine.banks[i])
+            __atomic_store_n((uint64_t *)(void *)writable(engine.banks[i] + X86_BANK_SHARED_CELLS, 8), shared,
+                             __ATOMIC_RELAXED);
 }
 
 // Points the cells at [from, to) from the bank's start to its empty header, which no key matches.
@@ -671,6 +688,7 @@ static void unlist_locked(X86ThreadState *state) {
         }
     state->next_thread = NULL;
     state->listed = 0;
+    count_threads_locked();
 }
 
 static void give_back_locked(X86CodeSpace *s);
@@ -694,6 +712,7 @@ void x86_shadow_thread_alone(X86ThreadState *state) {
         state->next_thread = NULL;
         engine.threads = state;
     }
+    count_threads_locked();
     // The fork came while another thread emptied banks for reuse (recycle_locked waits with the
     // lock let go): that thread is not in the child, where no other thread runs code any more.
     if (engine.recycling) {
@@ -713,6 +732,7 @@ static void leave_locked(X86ThreadState *state) {
         state->next_thread = engine.threads;
         engine.threads = state;
         state->listed = 1;
+        count_threads_locked();
     }
     __atomic_store_n(&state->epoch, engine.epoch, __ATOMIC_RELAXED);
     __atomic_store_n(&state->running, 1, __ATOMIC_RELAXED); // read under the lock (wait_for_threads_locked)
@@ -870,6 +890,7 @@ static X86TranslateRequest block_request(size_t bank_idx, uintptr_t shadow_base,
         .trap_tramp = stub(bank, X86_STUB_TRAP),
         .learn_tramp = stub(bank, X86_STUB_LEARN),
         .table_slot = (uintptr_t)bank + X86_BANK_TABLE_SLOT,
+        .shared_cells_slot = (uintptr_t)bank + X86_BANK_SHARED_CELLS,
         // Cells in the bank: a translation again for the block's boundaries and exits makes the same
         // code wherever they are.
         .cell_top = (uintptr_t)bank + X86_BANK_BYTES - engine.bank_cells[bank_idx],

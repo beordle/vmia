@@ -23,6 +23,7 @@
 
 enum {
     TABLE_SLOT = 0x100,  // holds the table's address
+    SHARED_CELLS = 0x108, // 0: one thread runs the code (X86TranslateRequest.shared_cells_slot)
     EMPTY_HEADER = 0x110, // a header no key matches, where an unused cell points
     BLOCK_A = 0x200,
     TESTED = 0x1000, // the block under test
@@ -157,6 +158,7 @@ static void run_stepped(const char *what, const unsigned char *insn, size_t len,
         .trap_tramp = (uintptr_t)test_exit,
         .learn_tramp = (uintptr_t)test_learn,
         .table_slot = (uintptr_t)code + TABLE_SLOT,
+        .shared_cells_slot = (uintptr_t)code + SHARED_CELLS,
         .cell_top = (uintptr_t)code + CODE_BYTES,
         .immutable = immutable,
         .frames_on_stack = frames_on_stack,
