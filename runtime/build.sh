@@ -21,7 +21,9 @@ cp "$source_dir/host/darwin/Info.plist" "$bundle/Contents/Info.plist"
 launcher_sources=$(runtime_target_sources "$source_dir" darwin-launcher)
 launcher_cflags=$(runtime_target_cflags "$source_dir" darwin-launcher)
 worker_sources=$(runtime_target_sources "$source_dir" darwin-worker)
-worker_cflags=$(runtime_target_cflags "$source_dir" darwin-worker)
+# EXTRA_CFLAGS adds options to the worker's compilation (such as -DAARCH64_SHADOW_COUNTERS=1, the
+# engine's counting build: refactor/perf-shadow.md), as tools/build_linux.sh does.
+worker_cflags="$(runtime_target_cflags "$source_dir" darwin-worker) ${EXTRA_CFLAGS:-}"
 # shellcheck disable=SC2086 # one path or flag per word; paths contain no spaces
 xcrun clang -O2 -Wall -Wextra -Werror -I "$source_dir" $launcher_cflags $launcher_sources \
     -framework IOKit -framework CoreFoundation -o "$build_dir/elfrun"

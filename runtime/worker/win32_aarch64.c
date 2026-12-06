@@ -492,10 +492,9 @@ static int64_t clone_thread(WinThread *parent, const uint64_t args[6]) {
 
 static void dump_stats_if_enabled(void) {
     if (!win_engine.stats) return;
-    fprintf(stderr, "elfrun-win-arm64 stats: syscalls=%llu pages=%llu indirect_misses=%llu direct_patches=%llu\n",
-            (unsigned long long)win_engine.syscalls, (unsigned long long)aarch64_shadow_stats.translated_pages,
-            (unsigned long long)aarch64_shadow_stats.indirect_misses,
-            (unsigned long long)aarch64_shadow_stats.direct_patches);
+    char line[1024];
+    aarch64_shadow_format_stats(line, sizeof(line));
+    fprintf(stderr, "elfrun-win-arm64 stats: syscalls=%llu %s\n", (unsigned long long)win_engine.syscalls, line);
 }
 
 // exit and exit_group, with win_engine.lock held. The thread's state stays allocated: its

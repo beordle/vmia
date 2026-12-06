@@ -19,6 +19,7 @@ const unsigned char aarch64_shadow_bank_indirect[1], aarch64_shadow_bank_direct[
     aarch64_shadow_bank_miss[1], aarch64_shadow_bank_indirect_end[1];
 void aarch64_shadow_dispatch_indirect(void) { abort(); }
 void aarch64_shadow_direct_trampoline(void) { abort(); }
+void aarch64_shadow_learn_trampoline(void) { abort(); }
 void aarch64_shadow_syscall_trampoline(void) { abort(); }
 void aarch64_shadow_trap_trampoline(void) { abort(); }
 
@@ -168,6 +169,108 @@ static void test_call_sites(void) {
     free(result.stub_pcs);
 }
 
+static void store_word(uint32_t *word, uint32_t value) { *word = value; }
+
+static AArch64TranslateResult translate(uint32_t first, uint32_t second, int immutable) {
+    for (size_t w = 0; w < FN_CODE_WORDS; ++w) source[w] = w == 0 ? first : w == 1 ? second : NOP;
+    AArch64TranslateRequest request = {
+        .source = source,
+        .guest_page = UINT64_C(0x400000),
+        .bank_base = (uintptr_t)UINT64_C(0x100000000),
+        .shadow_base = (uintptr_t)UINT64_C(0x100010000),
+        .immutable = immutable,
+    };
+    AArch64TranslateResult result;
+    CHECK_EQ(aarch64_translate_page(&request, &result), 0);
+    return result;
+}
+
+static void release(AArch64TranslateResult *result) {
+    free(result->code);
+    aarch64_offset_map_free(result->offsets);
+    free(result->stub_pcs);
+}
+
+// The stub of guest word `w`, which branches to it in line.
+static uint32_t *stub_of(const AArch64TranslateResult *result, size_t w) {
+    size_t at = aarch64_offset_bytes(&result->offsets, w) / 4;
+    return result->code + at + (result->code[at] & 0x03ffffffu);
+}
+
+// Inline target sites (shadow_emit.c, "Inline target sites"): a BR or BLR through one of the
+// guest's own registers in an immutable page compares with its first target, which the engine
+// learns once (where it can link to it), then counts the others until it skips the compare: the
+// site's entry is a NOP then. Not in a page the guest can write, nor through a virtual register.
+static void test_inline_sites(void) {
+    enum { BLR_X5 = 0xd63f00a0u, BR_X17 = 0xd61f0220u, BR_X26 = 0xd61f0340u, MOV_X26_X17 = 0xaa1103fau };
+    AArch64TranslateResult result = translate(BLR_X5, BR_X17, 1);
+    AArch64InlineSite blr, br;
+    CHECK(aarch64_inline_site((uintptr_t)(stub_of(&result, 0) + 9), &blr)); // after the push
+    uint32_t *entry = stub_of(&result, 1);
+    CHECK(aarch64_inline_site((uintptr_t)entry, &br));
+    CHECK_EQ(entry[1], MOV_X26_X17); // the lookup, right after the entry
+    CHECK_EQ(((uintptr_t)br.first - (uintptr_t)result.code) % 8, 0);
+    CHECK_EQ(br.first[0], 0xffffffffu);
+    CHECK_EQ(br.first[1], 0xffffffffu);
+    CHECK_EQ(*br.misses, 0);
+    CHECK_EQ(*br.link, aarch64_encode_b(1)); // to its hit stub
+    CHECK(br.first > br.link && (uint32_t *)result.code + result.code_bytes / 4 > br.misses);
+
+    uint64_t first = UINT64_C(0x412340), other = UINT64_C(0x500000);
+    CHECK_EQ(aarch64_inline_site_learn(&br, first, 1, store_word), AARCH64_SITE_LEARNED);
+    CHECK_EQ((uint64_t)br.first[1] << 32 | br.first[0], first);
+    CHECK_EQ(aarch64_inline_site_learn(&br, first, 1, store_word), AARCH64_SITE_KEPT);
+    for (int miss = 1; miss < SHADOW_INLINE_MISSES; ++miss) {
+        CHECK_EQ(aarch64_inline_site_learn(&br, other + 4 * (uint64_t)miss, 1, store_word), AARCH64_SITE_MISSED);
+        CHECK_EQ(*br.misses, (uint32_t)miss);
+    }
+    CHECK_EQ(aarch64_inline_site_learn(&br, other, 1, store_word), AARCH64_SITE_SKIPPED);
+    CHECK_EQ(*entry, NOP);
+    CHECK(!aarch64_inline_site((uintptr_t)entry, &br));
+    // A first target the engine cannot link to: skipped at once.
+    CHECK_EQ(aarch64_inline_site_learn(&blr, first, 0, store_word), AARCH64_SITE_SKIPPED);
+    release(&result);
+
+    result = translate(BR_X17, BR_X26, 0);
+    CHECK_EQ(stub_of(&result, 0)[0], MOV_X26_X17);
+    release(&result);
+    result = translate(BR_X26, NOP, 1);
+    CHECK(!aarch64_inline_site((uintptr_t)stub_of(&result, 0), &br));
+    release(&result);
+}
+
+// TBZ and TBNZ to their own page are themselves, and a NOP; out of it, the inverted test over a B
+// to a stub.
+static void test_test_branches(void) {
+    enum { TBZ_X0_3_8 = 0x36180100u, TBNZ_X1_63_MINUS_4 = 0xb7f80000u | (0x3ffcu << 5) | 1u };
+    for (size_t w = 0; w < FN_CODE_WORDS; ++w) source[w] = NOP;
+    source[2] = TBZ_X0_3_8;          // to word 10
+    source[20] = TBNZ_X1_63_MINUS_4; // to word 16
+    source[30] = 0x36180000u | (uint32_t)(0x3fffu & (uint32_t)-100) << 5; // tbz x0, #3, out of the page
+    AArch64TranslateRequest request = {
+        .source = source,
+        .guest_page = UINT64_C(0x400000),
+        .bank_base = (uintptr_t)UINT64_C(0x100000000),
+        .shadow_base = (uintptr_t)UINT64_C(0x100010000),
+        .immutable = 1,
+    };
+    AArch64TranslateResult result;
+    CHECK_EQ(aarch64_translate_page(&request, &result), 0);
+    static const struct { size_t from, to; uint32_t insn; } in_page[] = {{2, 10, TBZ_X0_3_8}, {20, 16, TBNZ_X1_63_MINUS_4}};
+    for (size_t i = 0; i < 2; ++i) {
+        size_t at = aarch64_offset_bytes(&result.offsets, in_page[i].from) / 4;
+        size_t to = aarch64_offset_bytes(&result.offsets, in_page[i].to) / 4;
+        CHECK_EQ(aarch64_offset_bytes(&result.offsets, in_page[i].from + 1) / 4, at + 2);
+        CHECK_EQ(result.code[at], (in_page[i].insn & 0xfff8001fu) | ((uint32_t)(to - at) & 0x3fffu) << 5);
+        CHECK_EQ(result.code[at + 1], NOP);
+    }
+    size_t at = aarch64_offset_bytes(&result.offsets, 30) / 4;
+    CHECK_EQ(result.code[at], 0x37180040u); // tbnz x0, #3, over the B
+    CHECK_EQ(result.code[at + 1] & 0xfc000000u, 0x14000000u);
+    CHECK((at + 1 + (result.code[at + 1] & 0x03ffffffu)) * 4 >= result.main_code_bytes);
+    release(&result);
+}
+
 // The ways out to the engine (a system call, a trap) are a B in line to a stub of their own, which
 // reaches the bank header with a B: a translation whose header is out of B's ±128 MiB fails.
 static void test_cold_exits(void) {
@@ -235,6 +338,8 @@ int main(void) {
     test_expanded_word_offsets();
     test_call_sites();
     test_cold_exits();
+    test_inline_sites();
+    test_test_branches();
     test_same_source();
     return check_result();
 }

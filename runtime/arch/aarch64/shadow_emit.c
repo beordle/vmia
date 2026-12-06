@@ -14,15 +14,21 @@ enum {
 };
 
 // Every branch within a translation is a B, a BL, or a CBZ, CBNZ, B.cond (±1 MiB) or TBZ, TBNZ
-// (±32 KiB) whose target is a few instructions away; branches to the bank header are B (±128 MiB)
-// from code in the same bank. No branch needs a veneer.
+// (±32 KiB) whose target is a few instructions away, but a guest's TBZ or TBNZ to its own page,
+// which falls back to an inverted TBZ over a B where its target is further (patch_intra_branches);
+// branches to the bank header are B (±128 MiB) from code in the same bank. No branch needs a veneer.
+//
+// Conditional branches do not end a translation (the x86-64 translator's superblocks): a page is
+// translated whole, a conditional branch within it is one in line to its target's translation, and
+// one out of it the inverted condition over a B that the engine links to the target's translation
+// (emit_cross_stubs), so that either way the guest goes costs one branch in line.
 _Static_assert(FN_MAX_TRANSLATION_WORDS * 4 < (1 << 20), "a translation is within CBZ's reach");
 
 typedef struct {
     uint32_t branch_word_idx;
     uint32_t target_guest_word;
     uint32_t orig_insn;
-    int kind; // 0=B, 1=B.cond, 2=CBZ/CBNZ
+    int kind; // 0=B, 1=B.cond, 2=CBZ/CBNZ, 3=TBZ/TBNZ (two words)
 } IntraFixup;
 
 typedef struct {
@@ -107,6 +113,8 @@ int aarch64_build_bank_header(void *header_buf, size_t header_bytes) {
     uint32_t *words = header_buf;
     emit_bank_stub(words + FN_BANK_SYSCALL / 4, 16, FN_SCRATCH0, (uintptr_t)aarch64_shadow_syscall_trampoline);
     emit_bank_stub(words + FN_BANK_TRAP / 4, 16, FN_SCRATCH0, (uintptr_t)aarch64_shadow_trap_trampoline);
+    // x16 holds the site's entry word: the stub branches through x17, guest x17 saved.
+    emit_bank_stub(words + FN_BANK_LEARN / 4, 17, FN_SCRATCH1, (uintptr_t)aarch64_shadow_learn_trampoline);
     size_t dispatch_bytes = (size_t)(aarch64_shadow_bank_indirect_end - aarch64_shadow_bank_indirect);
     const uintptr_t miss_targets[] = {
         (uintptr_t)aarch64_shadow_dispatch_indirect,
@@ -177,6 +185,23 @@ static inline uint32_t str_x28(unsigned reg, unsigned byte_off) {
 
 static inline uint32_t mov_reg64(unsigned dst, unsigned src) {
     return 0xaa0003e0u | (src << 16) | dst;
+}
+
+// The counting build (shadow_emit.h, AARCH64_SHADOW_COUNTERS): adds one to the thread's count of
+// `kind` through `reg`, which the code around does not need. Flag-free. Nothing otherwise.
+enum { COUNT_WORDS = AARCH64_SHADOW_COUNTERS ? 3 : 0 };
+
+static void emit_count(EmitCtx *c, unsigned reg, AArch64CountKind kind) {
+    if (!AARCH64_SHADOW_COUNTERS) return;
+    emit(c, ldr_x28(reg, FN_COUNTS + 8 * kind));
+    emit(c, 0x91000400u | reg << 5 | reg); // add reg, reg, #1
+    emit(c, str_x28(reg, FN_COUNTS + 8 * kind));
+}
+
+// ADR x16, word `at` of the translation.
+static uint32_t adr_x16(const EmitCtx *c, size_t at) {
+    uint32_t imm = (uint32_t)(((int64_t)at - (int64_t)c->len) * 4) & 0x1fffffu;
+    return 0x10000000u | (imm & 3u) << 29 | (imm >> 2) << 5 | 16u;
 }
 
 static int64_t sign_ext(uint64_t val, unsigned bits) {
@@ -448,8 +473,9 @@ static void emit_lookup_miss(EmitCtx *c, uint32_t insn) {
     emit(c, insn);
 }
 
-// The target is in x26, and in `target` too.
-static void emit_lookup(EmitCtx *c, TargetSrc target, uint32_t final) {
+// The target is in x26, and in `target` too. `found`: the count of a hit in line, the one of the
+// rare case next to it.
+static void emit_lookup(EmitCtx *c, TargetSrc target, uint32_t final, AArch64CountKind found) {
     const unsigned s0 = FN_SCRATCH0 / 8;
     emit(c, 0xa9000000u | s0 << 15 | 17u << 10 | 28u << 5 | 16u);           // stp x16, x17, [x28, #S0]
     emit(c, ldr_x28(16, FN_TABLE_BASE));
@@ -474,10 +500,12 @@ static void emit_lookup(EmitCtx *c, TargetSrc target, uint32_t final) {
     emit(c, 0x0b000000u | 26u << 16 | 17u << 5 | 17u);                       // add w17, w17, w26
     emit(c, 0xf9400000u | (FN_PAGE_SHADOW / 8) << 10 | 16u << 5 | 16u);      // ldr x16, [x16, #SHADOW]
     emit(c, 0x8b000000u | 17u << 16 | 2u << 10 | 16u << 5 | 26u);            // add x26, x16, x17, lsl #2
+    emit_count(c, 17, found);
     emit(c, 0xa9400000u | s0 << 15 | 17u << 10 | 28u << 5 | 16u);           // ldp x16, x17, [x28, #S0]
     emit(c, final);
     // tbnz x26, #63, here
     patch(c, rare, 0xb7f80000u | (((uint32_t)(c->len - rare) & 0x3fffu) << 5) | 26u);
+    emit_count(c, 17, (AArch64CountKind)(found + 1)); // FN_BANK_HIT reads x16 and x26, not x17
     emit_target(c, target, 1);
     emit_branch_to_bank(c, FN_BANK_HIT);
 }
@@ -556,6 +584,7 @@ static void emit_ret_pop(EmitCtx *c, unsigned reg) {
     emit(c, 0xaa000000u | reg << 16 | 63u << 10 | 26u << 5 | 26u);     // orr x26, x26, xN, lsl #63
     size_t check = c->len;
     emit(c, FN_NOP);
+    emit_count(c, 26, AARCH64_COUNT_RET_STACK);
     emit(c, ldr_x28(26, FN_RET_TOP));
     emit(c, 0xd1000000u | 16u << 10 | 26u << 5 | 26u);                 // sub x26, x26, #16
     emit(c, ret_ring_and());
@@ -571,6 +600,126 @@ static void emit_ret_pop(EmitCtx *c, unsigned reg) {
     emit(c, 0x91000000u | FN_RET_STACK << 10 | 26u << 5 | 26u);        // add x26, x26, #STACK
     emit(c, 0x91000400u | 26u << 5 | 26u);                             // add x26, x26, #1
     emit(c, 0xf81ff000u | 26u << 5 | 26u);                             // stur x26, [x26, #-1]
+}
+
+// ---- Inline target sites ------------------------------------------------------------------------
+//
+// (../inline_site.h has the policy, refactor/perf-shadow.md step 9 the measurements behind it.) A
+// BR or BLR xN of a page the guest cannot write, xN one of the guest's own registers, compares its
+// target with the first one it took before its lookup: where it matches, a direct B, which the
+// engine links to that target's translation as it links a direct branch out of the page, takes the
+// thread there without the lookup's chain of dependent loads. One target compared with a literal
+// of the site's own (an 8-byte PC-relative load, an EOR and a CBNZ, flag-free) is MAMBO's adaptive
+// inline (AIBI) on ARM; a chain of compares mispredicts more. The site's stub, after a BLR's push
+// on the return stack:
+//
+//  entry:  b    compare                 // a NOP once the compare is skipped
+//          mov  x26, xN
+//          <the lookup of xN>           // emit_lookup, its own `br x26`
+//  compare:
+//          ldr  x26, first
+//          eor  x26, x26, xN
+//          cbnz x26, learn
+//  link:   b    hit                     // linked: b <the first target's translation>
+//  hit:    mov  x26, xN                 // FN_BANK_DIRECT links `link`, as a direct branch's
+//          str  x16, [x28, #FN_SCRATCH0]
+//          adr  x16, link
+//          b    FN_BANK_DIRECT
+//  learn:  mov  x26, xN                 // FN_BANK_LEARN: aarch64_inline_site_learn
+//          str  x16, [x28, #FN_SCRATCH0]
+//          adr  x16, entry
+//          b    FN_BANK_LEARN
+//  first:  .quad AARCH64_INLINE_UNLEARNED  // 8-byte aligned
+//  misses: .word 0
+//
+// The engine writes `first` once, with two 4-byte stores, and only then links `link`. A thread
+// may see any mix of them, and of the halves of `first` (an instruction fetch is not ordered with
+// the load): every value `first` can show but the learned target is odd or above the user address
+// space, an address no BR runs at. Undoing the link (the target's translation goes) points `link`
+// back to `hit`, from where the engine links it again; `first` stays. Skipping makes `entry` a NOP,
+// so that the lookup follows it straight: a skipped site costs a NOP more than a lookup alone. A
+// thread past `entry` meanwhile compares still and goes to `learn`, where the engine finds the site
+// skipped. Every word the engine rewrites is a B or a NOP while the code may run, or data.
+//
+// Only BR and BLR: a RET has the return stack. Not through a virtual register (x18, x26..x28) or
+// BLR x30's FN_BRANCH_TARGET, which the compare would need a second register for, nor in a page
+// the guest can write, whose branches the engine does not link.
+
+static int inline_site_wanted(const EmitCtx *c, const SiteStub *site) {
+    return c->immutable && (site->kind == SITE_BR || site->kind == SITE_BLR) && site->target.slot < 0 &&
+           site->target.reg != 31;
+}
+
+// The way out of the site to the bank header at `bank_offset`, with x26 = xN and x16 = the word `at`.
+static void emit_site_exit(EmitCtx *c, unsigned reg, size_t at, size_t bank_offset) {
+    emit(c, mov_reg64(26, reg));
+    emit(c, str_x28(16, FN_SCRATCH0));
+    emit(c, adr_x16(c, at));
+    emit_branch_to_bank(c, bank_offset);
+}
+
+enum {
+    SITE_LDR_FIRST = 0x58000000u | 26u, // ldr x26, <literal>
+    SITE_EOR = 0xca000000u | 26u << 5 | 26u,
+    SITE_CBNZ = 0xb5000000u | 26u,
+    // From `compare`: the LDR, the EOR, the CBNZ, the counting build's count, then `link`.
+    SITE_LINK_WORD = 3 + COUNT_WORDS,
+};
+
+static void emit_inline_site(EmitCtx *c, unsigned reg) {
+    TargetSrc target = {.reg = reg, .slot = -1};
+    size_t entry = c->len;
+    emit(c, FN_NOP); // b compare
+    emit(c, mov_reg64(26, reg));
+    emit_lookup(c, target, FN_BR_X26, AARCH64_COUNT_JUMP_LOOKUP);
+    size_t compare = c->len;
+    patch(c, entry, aarch64_encode_b((int64_t)(compare - entry)));
+    emit(c, FN_NOP); // ldr x26, first
+    emit(c, SITE_EOR | reg << 16);
+    emit(c, FN_NOP); // cbnz x26, learn
+    emit_count(c, 26, AARCH64_COUNT_JUMP_INLINE);
+    size_t link = c->len;
+    emit(c, aarch64_encode_b(1));
+    emit_site_exit(c, reg, link, FN_BANK_DIRECT);
+    patch(c, compare + 2, SITE_CBNZ | ((uint32_t)(c->len - (compare + 2)) & 0x7ffffu) << 5);
+    emit_site_exit(c, reg, entry, FN_BANK_LEARN);
+    if ((c->shadow_base + c->len * 4) & 7) emit(c, FN_NOP);
+    patch(c, compare, SITE_LDR_FIRST | ((uint32_t)(c->len - compare) & 0x7ffffu) << 5);
+    emit(c, (uint32_t)AARCH64_INLINE_UNLEARNED);
+    emit(c, (uint32_t)(AARCH64_INLINE_UNLEARNED >> 32));
+    emit(c, 0); // misses
+}
+
+int aarch64_inline_site(uintptr_t site, AArch64InlineSite *out) {
+    uint32_t *entry = (uint32_t *)site;
+    uint32_t b = __atomic_load_n(entry, __ATOMIC_RELAXED);
+    if ((b & 0xfc000000u) != 0x14000000u) return 0; // skipped: a NOP
+    uint32_t *compare = entry + sign_ext(b & 0x03ffffffu, 26);
+    if ((compare[0] & 0xff00001fu) != SITE_LDR_FIRST || (compare[1] & ~(31u << 16)) != SITE_EOR ||
+        (compare[2] & 0xff00001fu) != SITE_CBNZ)
+        return 0;
+    uint32_t *first = compare + sign_ext((compare[0] >> 5) & 0x7ffffu, 19);
+    *out = (AArch64InlineSite){.entry = entry, .first = first, .misses = first + 2, .link = compare + SITE_LINK_WORD};
+    return 1;
+}
+
+AArch64SiteLearn aarch64_inline_site_learn(const AArch64InlineSite *site, uint64_t target, int linkable,
+                                           void (*patch_word)(uint32_t *word, uint32_t value)) {
+    uint64_t first = (uint64_t)__atomic_load_n(&site->first[1], __ATOMIC_RELAXED) << 32 |
+                     __atomic_load_n(&site->first[0], __ATOMIC_RELAXED);
+    if (first == AARCH64_INLINE_UNLEARNED && linkable) {
+        patch_word(&site->first[0], (uint32_t)target);
+        patch_word(&site->first[1], (uint32_t)(target >> 32));
+        return AARCH64_SITE_LEARNED;
+    }
+    if (first == target) return AARCH64_SITE_KEPT;
+    uint32_t misses = __atomic_load_n(site->misses, __ATOMIC_RELAXED) + 1;
+    if (first != AARCH64_INLINE_UNLEARNED && misses < SHADOW_INLINE_MISSES) {
+        patch_word(site->misses, misses);
+        return AARCH64_SITE_MISSED;
+    }
+    patch_word(site->entry, FN_NOP);
+    return AARCH64_SITE_SKIPPED;
 }
 
 static void add_site(EmitCtx *c, int kind, uint64_t pc, TargetSrc target, uint64_t target_pc) {
@@ -620,8 +769,13 @@ static void emit_site_stubs(EmitCtx *c) {
             }
             continue;
         }
+        if (inline_site_wanted(c, &site)) {
+            emit_inline_site(c, site.target.reg);
+            continue;
+        }
         emit_target(c, site.target, 0);
-        emit_lookup(c, site.target, site.kind == SITE_RET ? FN_RET_X26 : FN_BR_X26);
+        if (site.kind == SITE_RET) emit_lookup(c, site.target, FN_RET_X26, AARCH64_COUNT_RET_LOOKUP);
+        else emit_lookup(c, site.target, FN_BR_X26, AARCH64_COUNT_JUMP_LOOKUP);
     }
     if (!c->miss_count) return;
     size_t miss = c->len;
@@ -911,16 +1065,18 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
                 emit(c, ldr_x28(26, (unsigned)slot * 8));
                 test_insn = (insn & ~31u) | 26u;
             }
-            uint32_t inv = (test_insn & 0xfff8001fu) ^ (1u << 24);
-            emit(c, inv | (2u << 5));
             if (target - c->guest_page < FN_CODE_SIZE) {
+                // Two words: the TBZ itself and a NOP where it reaches its target, as it nearly
+                // always does, else the inverted TBZ over a B (patch_intra_branches).
                 c->intra[c->intra_count++] = (IntraFixup){
                     .branch_word_idx = (uint32_t)c->len,
                     .target_guest_word = (uint32_t)((target - c->guest_page) / 4),
-                    .orig_insn = 0x14000000u, .kind = 0,
+                    .orig_insn = test_insn, .kind = 3,
                 };
                 emit(c, FN_NOP);
+                emit(c, FN_NOP);
             } else {
+                emit(c, ((test_insn & 0xfff8001fu) ^ (1u << 24)) | (2u << 5));
                 emit_cross_branch_stub_ref(c, target);
             }
             return;
@@ -1247,9 +1403,7 @@ static void emit_cross_stubs(EmitCtx *c) {
         c->out[stub.hot_branch_idx] = aarch64_encode_b((int64_t)stub_idx - (int64_t)stub.hot_branch_idx);
         if (c->immutable) {
             emit(c, str_x28(16, FN_SCRATCH0));
-            int64_t adr_delta = ((int64_t)stub.hot_branch_idx - (int64_t)c->len) * 4;
-            uint32_t imm = (uint32_t)adr_delta & 0x1fffffu;
-            emit(c, 0x10000000u | ((imm & 3u) << 29) | ((imm >> 2) << 5) | 16u);
+            emit(c, adr_x16(c, stub.hot_branch_idx));
             emit_mov_imm64(c, 26, stub.target_guest_pc);
             emit_branch_to_bank(c, FN_BANK_DIRECT);
         } else {
@@ -1269,6 +1423,12 @@ static void patch_intra_branches(EmitCtx *c) {
         } else if (f.kind == 1 || f.kind == 2) {
             uint32_t imm19 = (uint32_t)delta & 0x7ffffu;
             c->out[f.branch_word_idx] = (f.orig_insn & 0xff00001fu) | (imm19 << 5);
+        } else if (delta >= -(1 << 13) && delta < 1 << 13) { // TBZ, TBNZ: ±32 KiB
+            c->out[f.branch_word_idx] = (f.orig_insn & 0xfff8001fu) | ((uint32_t)delta & 0x3fffu) << 5;
+            c->out[f.branch_word_idx + 1] = FN_NOP;
+        } else {
+            c->out[f.branch_word_idx] = ((f.orig_insn & 0xfff8001fu) ^ (1u << 24)) | (2u << 5);
+            c->out[f.branch_word_idx + 1] = aarch64_encode_b(delta - 1);
         }
     }
 }

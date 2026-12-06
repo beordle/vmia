@@ -223,11 +223,14 @@ FN_SYM(aarch64_shadow_dispatch_indirect):
     mov x26, x0
     b L_fn_restore_and_go
 
-// Entry: x26 = target guest PC, x16 = patch_site address,
-// [x28, #FN_SCRATCH0] = guest x16, [x28, #FN_SCRATCH1] = guest x17.
+// A way out of translated code that names a word of it to the engine: handler(state, x16, x26), the
+// symbols as FN_SYM spells them.
+// Entry: x26 = target guest PC, x16 = the word, [x28, #FN_SCRATCH0] = guest x16,
+// [x28, #FN_SCRATCH1] = guest x17.
+.macro fn_site_trampoline name, handler
 .p2align 2
-.globl FN_SYM(aarch64_shadow_direct_trampoline)
-FN_SYM(aarch64_shadow_direct_trampoline):
+.globl \name
+\name:
     str x16, [x28, #FN_SCRATCH2]
     fn_save_guest
     ldr x0, [x28, #FN_DISPATCH_SP]
@@ -235,9 +238,15 @@ FN_SYM(aarch64_shadow_direct_trampoline):
     mov x0, x28
     ldr x1, [x28, #FN_SCRATCH2]
     mov x2, x26
-    bl FN_SYM(aarch64_shadow_resolve_direct)
+    bl \handler
     mov x26, x0
     b L_fn_restore_and_go
+.endm
+
+// x16 = the direct branch to link (FN_BANK_DIRECT).
+fn_site_trampoline FN_SYM(aarch64_shadow_direct_trampoline), FN_SYM(aarch64_shadow_resolve_direct)
+// x16 = the entry word of an inline target site whose compare missed (FN_BANK_LEARN).
+fn_site_trampoline FN_SYM(aarch64_shadow_learn_trampoline), FN_SYM(aarch64_shadow_resolve_learn)
 
 // Entry: x26 = next guest PC (pc + 4), [x28, #FN_SCRATCH0] = guest x16.
 .p2align 2
