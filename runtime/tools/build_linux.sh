@@ -4,13 +4,15 @@
 #
 #   sh runtime/tools/build_linux.sh BUILD_DIR
 #
-# CC selects the compiler (default: cc). The worker must be a position-independent executable:
-# every host mapping stays above the guest's address range. It is linked static-pie against the
-# C library: a process's start then maps one file and runs no dynamic linker (its loading and
-# relocations were about a twentieth of a start, refactor/08-periphery.md "启动预算"), and a fork
-# copies fewer dirty pages. Linking against musl instead would also drop glibc's CPU feature
-# probing, which costs dozens of CPUID instructions in a virtual machine, but it costs more than
-# it saves: threads, mmap and pipes were 5-40% slower measured.
+# CC selects the compiler (default: cc); EXTRA_CFLAGS adds options to every compilation (such as
+# -DX86_SHADOW_COUNTERS=1, the engine's counting build: tests/perf/README.md). The worker must be
+# a position-independent executable: every host mapping stays above the guest's address range.
+# It is linked static-pie against the C library: a process's start then maps one file and runs no
+# dynamic linker (its loading and relocations were about a twentieth of a start,
+# refactor/08-periphery.md "启动预算"), and a fork copies fewer dirty pages. Linking against musl
+# instead would also drop glibc's CPU feature probing, which costs dozens of CPUID instructions in
+# a virtual machine, but it costs more than it saves: threads, mmap and pipes were 5-40% slower
+# measured.
 set -eu
 
 if [ "$#" -ne 1 ]; then
@@ -24,7 +26,7 @@ cc=${CC:-cc}
 
 . "$runtime/tools/sources.sh"
 sources=$(runtime_target_sources "$runtime" linux-x86_64-worker)
-cflags=$(runtime_target_cflags "$runtime" linux-x86_64-worker)
+cflags="$(runtime_target_cflags "$runtime" linux-x86_64-worker) ${EXTRA_CFLAGS:-}"
 
 # Each source compiles on its own, many at once, through the shared cache of objects
 # (tools/objects.sh), into BUILD_DIR/obj.
