@@ -85,7 +85,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .unix_sockets = &local->unix_sockets, .wake = &local->wake, .keepers = &shared->keepers,
                      .leases = &shared->leases, .dcache = &shared->dcache,
                      .tmpfs = &shared->tmpfs, .tmpfs_rights_views = local->tmpfs_rights_views,
-                     .objects = &local->objects, .futexes = &local->futexes,
+                     .objects = &local->objects, .images = &shared->images, .futexes = &local->futexes,
                      .description_files = &local->description_files,
                      .file_locks = &shared->file_locks, .events = &shared->events, .host_ready = &local->host_ready,
                      .fifos = &shared->fifos, .fifo_inodes = &kernel_tmpfs_fifo_inodes,

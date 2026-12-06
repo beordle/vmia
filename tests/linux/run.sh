@@ -261,15 +261,18 @@ expect_line "shadow-jit-churn" stderr '.* recycles=[1-9][0-9]* .*'
 # watched before its bytes are read).
 expect "shadow-jit-kicks" 0 "$worker" "$out/jit" kicks
 expect_line "shadow-jit-kicks" stdout 'ok kicks 20000'
-expect "shadow-jit-smc" 0 "$worker" "$out/jit" smc
-expect_line "shadow-jit-smc" stdout 'ok smc 20000'
+# smc, relink, neighbour and dual wait for the other threads each round, so their time grows with
+# the CPUs' load as natively (several hundred times on a loaded machine): 5000 rounds keep them in
+# the limit there; tests/stress repeats them for more.
+expect "shadow-jit-smc" 0 "$worker" "$out/jit" smc 5000
+expect_line "shadow-jit-smc" stdout 'ok smc 5000'
 # Jumps the engine links and unlinks while other threads run them (each rel32 changes whole),
 # and writes into a page the engine watches only while it translates the code before it (a write
 # that faulted meanwhile is retried). Each failed within a second on several CPUs before.
-expect "shadow-jit-relink" 0 timeout 120 "$worker" "$out/jit" relink
-expect_line "shadow-jit-relink" stdout 'ok relink 20000'
-expect "shadow-jit-neighbour" 0 timeout 120 "$worker" "$out/jit" neighbour
-expect_line "shadow-jit-neighbour" stdout 'ok neighbour 20000'
+expect "shadow-jit-relink" 0 timeout 120 "$worker" "$out/jit" relink 5000
+expect_line "shadow-jit-relink" stdout 'ok relink 5000'
+expect "shadow-jit-neighbour" 0 timeout 120 "$worker" "$out/jit" neighbour 5000
+expect_line "shadow-jit-neighbour" stdout 'ok neighbour 5000'
 # Code rewritten by every store form the engine replays, with other code in the same 16 KiB and
 # data the guest counts in the same page (engine/shadow/watch.h); functions written a byte at a
 # time, which the engine stops replaying; and code rewritten through the writable view of an
@@ -278,8 +281,8 @@ expect "shadow-jit-forms" 0 timeout 120 "$worker" "$out/jit" forms 5000
 expect_line "shadow-jit-forms" stdout 'ok forms 5000'
 expect "shadow-jit-burst" 0 timeout 120 "$worker" "$out/jit" burst
 expect_line "shadow-jit-burst" stdout 'ok burst 2000'
-expect "shadow-jit-dual" 0 timeout 120 "$worker" "$out/jit" dual
-expect_line "shadow-jit-dual" stdout 'ok dual 20000'
+expect "shadow-jit-dual" 0 timeout 120 "$worker" "$out/jit" dual 5000
+expect_line "shadow-jit-dual" stdout 'ok dual 5000'
 
 # The host's own programs, through its dynamic linker.
 expect "shadow-host-echo" 0 "$worker" /bin/echo dynamic echo
