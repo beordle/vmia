@@ -38,7 +38,7 @@ typedef struct {
 // The zygote itself never returns. `fork_child` forks for guest process `pid` and returns as fork
 // does. Ends the process with a message when the host refuses: every worker of the instance has
 // the zygote.
-const LinuxZygoteStart *linux_zygote_start(pid_t (*fork_child)(int32_t pid));
+const LinuxZygoteStart *linux_zygote_start(KernelProcessTable *processes, pid_t (*fork_child)(int32_t pid));
 
 // HostProc.start_exec: asks the zygote for a worker that runs `record` as guest process `pid`.
 int64_t linux_zygote_exec(struct KernelTask *task, int32_t pid, const KernelHandoff *record);

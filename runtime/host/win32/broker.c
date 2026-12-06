@@ -133,8 +133,9 @@ static uint64_t time_ns(FILETIME time) {
 }
 
 // Member `pid` ended. Its guest process ends in the table with the wait status its exit code
-// says, unless its worker ended it there itself. A member the broker could not open in time (it
-// ended before the port's message was read, and no handle kept it) is reported killed.
+// says. The table keeps any larger CPU counters sampled while the worker was alive. A member
+// the broker could not open in time (it ended before the port's message was read, and no handle
+// kept it) is reported killed.
 static void member_ended(DWORD pid) {
     AcquireSRWLockExclusive(&broker.lock);
     Member *member = find(pid);

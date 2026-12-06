@@ -9,6 +9,8 @@
 #include "core/snapshot/snapshot.h"
 
 extern GuestHost darwin_guest_host;
+void darwin_guest_child_notice(void *context, const KernelPidNotice *notice);
+int64_t darwin_inline_child_operation(KernelTask *caller, GuestOperation op, const uint64_t args[6]);
 const struct GuestSockets *darwin_guest_sockets(void);
 // Replaces the running program with `program`, prepared (core/task/program.h); returns 0, or a negative
 // Linux errno while the old program is still there. The caller keeps `program`.

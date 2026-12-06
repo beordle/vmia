@@ -11,8 +11,12 @@ enum {
     INSTANCE_JOB_MAGIC = 0x32464c45, JOB_TTY_SET_STREAM_MODE = JOB_TTY_IDENTIFY + 1,
     JOB_INSTANCE_SHARE, JOB_INSTANCE_MEMBER, JOB_INSTANCE_DEATH_EPOCH,
     JOB_SERIAL_LIST, JOB_SERIAL_OPEN, JOB_SERIAL_IDENTIFY, JOB_SERIAL_CONTROL, JOB_CHECKPOINT_RESTORED,
-    JOB_CHECKPOINT_REJECTED, JOB_INSTANCE_HOST_MEMBER,
+    JOB_CHECKPOINT_REJECTED, JOB_INSTANCE_HOST_MEMBER, JOB_WAIT_USAGE,
 };
+
+typedef struct {
+    uint64_t user_ns, system_ns;
+} DarwinChildCpuTimes;
 
 typedef struct {
     uint32_t magic, operation;
@@ -30,6 +34,7 @@ typedef struct {
     union {
         LinuxTermios mode;
         uint64_t serial_ports;
+        DarwinChildCpuTimes child_times;
     };
 } JobReply;
 
@@ -62,5 +67,6 @@ int instance_jobs_camera(InstanceJobs *instance, int present);
 void instance_jobs_serve(InstanceJobs *instance, const JobRequest *request, int reply, int argument);
 void instance_jobs_broker(InstanceJobs *instance, const KernelBrokerRequest *request, int reply, int argument);
 int instance_job_call(int broker, JobRequest request, int argument, JobReply *reply, int *file);
+int darwin_child_cpu_times(int broker, pid_t child, DarwinChildCpuTimes *times);
 
 #endif

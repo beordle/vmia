@@ -345,7 +345,7 @@ int kernel_instance_file_lock(Instance *instance, const KernelLockRecord *reques
 }
 
 void kernel_instance_file_locks_close(Instance *instance, KernelFileId file, KernelLockNamespace lock_namespace,
-                                      int32_t pid) {
+                                      int32_t table_owner) {
     KernelInstanceLocks *locks = instance ? instance->file_locks : NULL;
     if (!locks || !atomic_load(&locks->used)) return;
     kernel_ptable_lock_word(instance->processes, &locks->lock);
@@ -354,7 +354,8 @@ void kernel_instance_file_locks_close(Instance *instance, KernelFileId file, Ker
     const KernelLockRecord closed = {.file = file, .lock_namespace = (uint16_t)lock_namespace};
     for (uint32_t i = 0; i < used; ++i) {
         KernelLockRecord *record = &locks->records[i];
-        if (record->kind == KERNEL_LOCK_POSIX && record->pid == pid && same_file(record, &closed)) continue;
+        if (record->kind == KERNEL_LOCK_POSIX && record->owner == (uint64_t)table_owner && same_file(record, &closed))
+            continue;
         locks->records[keep++] = *record;
     }
     atomic_store(&locks->used, keep);
@@ -374,7 +375,7 @@ void kernel_instance_file_locks_reap(Instance *instance, int32_t pid) {
     for (uint32_t i = 0; i < used; ++i) {
         KernelLockRecord *record = &locks->records[i];
         if (record->kind == KERNEL_LOCK_POSIX) {
-            if (pid && record->pid == pid) continue;
+            if (pid && record->owner == (uint64_t)pid) continue;
         } else if (!pid) {
             KernelObjectId id = {(uint32_t)record->owner, (uint32_t)(record->owner >> 32)};
             int live = record->lock_namespace == KERNEL_LOCK_NAMESPACE_UNIX
@@ -391,7 +392,9 @@ void kernel_instance_file_locks_reap(Instance *instance, int32_t pid) {
 void kernel_file_locks_close_fd(GuestFdTable *table, const GuestFdResource *resource) {
     KernelProcess *process = kernel_current ? kernel_current->process : NULL;
     const KernelFileOps *ops = resource->ops;
-    if (!process || table->posix_lock_pid != process->pid || !ops || (!ops->lock && !ops->lock_description)) return;
+    if (!process || !ops || (!ops->lock && !ops->lock_description)) return;
+    int32_t owner = guest_fd_lock_owner(table, process->pid);
+    if (table->posix_lock_pid != owner) return;
     int flags = guest_resource_open_flags(resource);
     if (flags >= 0 && (flags & KOPEN_PATH)) return;
     Instance *instance = process->instance;
@@ -408,5 +411,5 @@ void kernel_file_locks_close_fd(GuestFdTable *table, const GuestFdResource *reso
         ops->lock_description(resource->metadata, NULL) <= 0) return;
     KernelStat stat;
     if (!ops->stat(resource->metadata, &stat))
-        kernel_instance_file_locks_close(instance, (KernelFileId){stat.dev, stat.ino}, ops->lock_namespace, process->pid);
+        kernel_instance_file_locks_close(instance, (KernelFileId){stat.dev, stat.ino}, ops->lock_namespace, owner);
 }
