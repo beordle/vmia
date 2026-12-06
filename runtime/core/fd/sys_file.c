@@ -18,6 +18,7 @@
 #include "core/task/sys_cred.h"
 #include "core/event/kernel_lock.h"
 #include "core/task/task.h"
+#include "core/task/clock.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -1788,11 +1789,13 @@ int kernel_file_load(GuestFileDescription *file, KernelFileBytes *bytes) {
     if (!error) error = permitted(&status, ACCESS_EXECUTE);
     if (!error && (!resource->ops || !resource->ops->pread)) error = -LINUX_EACCES;
     if (error) return error;
+    int64_t read_ns = kernel_clock_realtime_ns();
     size_t length = (size_t)status.size;
     const unsigned char *view = length && resource->ops->view && resource->ops->unview ?
         resource->ops->view(resource->metadata, length) : NULL;
     if (view) {
-        *bytes = (KernelFileBytes){.data = view, .size = length, .unview = resource->ops->unview};
+        *bytes = (KernelFileBytes){.data = view, .size = length, .unview = resource->ops->unview,
+                                   .status = status, .read_ns = read_ns};
         return 0;
     }
     unsigned char *copy = malloc(length ? length : 1);
@@ -1806,7 +1809,7 @@ int kernel_file_load(GuestFileDescription *file, KernelFileBytes *bytes) {
         if (!result) length = done; // shorter than it was
         else done += (size_t)result;
     }
-    *bytes = (KernelFileBytes){.data = copy, .size = length};
+    *bytes = (KernelFileBytes){.data = copy, .size = length, .status = status, .read_ns = read_ns};
     return 0;
 }
 

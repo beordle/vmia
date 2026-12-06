@@ -1,0 +1,102 @@
+#ifndef ELF_RUNTIME_CORE_IMAGE_H
+#define ELF_RUNTIME_CORE_IMAGE_H
+
+// Program images the processes of an instance share (refactor/26-shared-images.md).
+//
+// A loader lays an ELF file out in memory as the guest sees it: each PT_LOAD segment at its
+// address, zero between and after (bss). Without sharing, every process makes that copy itself,
+// all of it, as it starts: a large program's startup is mostly that copy, and each process keeps
+// its own. Here the copy is made once per instance, into a host memory object (core/host_memory.h),
+// and every process maps the object copy-on-write at its image's address: pages a process never
+// writes (code, read-only data) are one copy for the whole instance; the few the guest writes
+// (relocations, .data) become its own as Linux's private file mappings do. One object per file
+// image, mapped whole from the image's first page, so that a host that maps in larger granules
+// than a page (Windows, 64 KiB) maps it as one view; the mapping is independent of the load bias.
+//
+// The table. Every process of the instance finds an image by what the file is: the identity its
+// stat reports (dev, ino, size, mtime, ctime) and the layout (the page size and the span). The
+// object's handle is the broker's (Instance.hold_handle), so that it outlives the process that
+// made it. A slot is reused once no process maps its image and the table needs room, or the
+// images no process maps hold more than KERNEL_IMAGE_IDLE_BYTES: until then a later process of
+// the same program maps it again without copying anything.
+//
+// When an image is the file's. A slot's bytes are what the file held when it was copied; they are
+// the file's for as long as its identity does not change, which a write changes (ctime). A write
+// in the same tick of a coarse file system clock as the one before it would not, so an image is
+// published only when the file's last change is KERNEL_IMAGE_SETTLED_NS older than the copy (as
+// git treats a "racily clean" index entry), and only when its identity is the same before and
+// after the copy (no write raced it). Otherwise the process maps its copy alone, as before.
+//
+// Ownership. A process holds an image's object (core/instance/object.h, KERNEL_OBJECT_IMAGE) while
+// a region of its memory maps it: GuestRegion.object of a private mapping names the image its
+// pages started as. Forks, unmaps and process ends let go of it as they do of shared mappings. A
+// snapshot does not record it: the pages of a private mapping are saved by content, and restore
+// as anonymous memory (core/snapshot/snapshot.c), so a snapshot stays the same on every host.
+//
+// Every host gets the same result: a host that cannot map the object copy-on-write
+// (MmHost.map returns an error for a private mapping of a host handle) copies the image into
+// the process, as every host did before.
+
+#include "core/fd/sys_file.h"
+#include "core/guest.h"
+#include "core/types.h"
+
+#include <stdatomic.h>
+#include <stdint.h>
+
+struct Instance;
+struct MmSpace;
+struct GuestFileDescription;
+
+enum {
+    // Images the table holds at once.
+    KERNEL_IMAGES = 64,
+};
+#define KERNEL_IMAGE_IDLE_BYTES (UINT64_C(256) << 20)
+#define KERNEL_IMAGE_SETTLED_NS (INT64_C(3) * 1000000000)
+
+// What an image is: its file's identity and its layout. Equal keys, equal bytes.
+typedef struct {
+    uint64_t dev, ino, size;
+    int64_t mtime_sec, mtime_nsec, ctime_sec, ctime_nsec;
+    uint64_t page_size, span;
+} KernelImageKey;
+
+typedef struct {
+    uint32_t used;
+    uint32_t generation; // bumped each time the slot is used again: the image object's key has it
+    int64_t handle;      // the broker's hold of the host memory object (Instance.hold_handle)
+    uint64_t last_use;   // KernelImageTable.clock when a process last mapped it
+    KernelImageKey key;
+} KernelImageSlot;
+
+// In the instance's shared memory (core/instance/instance.h); zeroed is empty. Host state: no
+// snapshot saves it.
+typedef struct KernelImageTable {
+    _Atomic uint32_t lock; // kernel_ptable_lock_word
+    uint32_t reserved;
+    uint64_t clock;
+    KernelImageSlot slots[KERNEL_IMAGES];
+} KernelImageTable;
+
+// The file a loader loads an image from: its bytes, with the stat it had when they were read
+// (KernelFileBytes.status), which the image must still match, and the file open (NULL: the
+// image is not shared).
+typedef struct {
+    const KernelFileBytes *bytes;
+    struct GuestFileDescription *file;
+} KernelImageFile;
+
+// [low, high): the pages of `plan` in the file's addresses. 0, or -LINUX_ENOEXEC for segments
+// that overlap, are out of order or end past the address space.
+int kernel_image_span(const ElfImage *plan, uint64_t page_size, uint64_t *low, uint64_t *high);
+
+// Fills [base, base + high - low) (kernel_image_span) with `plan`'s segments from `file`: the
+// range is mapped and recorded readable and writable already (mm_place), and stays so. Replaces it
+// with a copy-on-write view of the instance's image of `file` where it can, else copies the
+// segments in. The caller then unmaps what lies between segments and gives each its permissions.
+// `instance` is NULL for a process without one. 0 or a negative Linux errno.
+int kernel_image_fill(const struct MmSpace *space, struct Instance *instance, const KernelImageFile *file,
+                      const ElfImage *plan, uint64_t base);
+
+#endif
