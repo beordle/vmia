@@ -99,6 +99,7 @@ static void end(Op *op) {
             uint64_t mask = (uint64_t)1 << bit;
             uint32_t events = ((op->in[word] & mask) ? GUEST_EVENT_IN : 0) | ((op->out[word] & mask) ? GUEST_EVENT_OUT : 0);
             kernel_wake_notify(op->view->wake, &area->endpoints[word * 64 + bit].wake, events);
+            if (op->view->epoll_changed) op->view->epoll_changed(op->view->context, word * 64 + bit, events);
             epoll_events |= events;
         }
     }

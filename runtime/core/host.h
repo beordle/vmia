@@ -37,6 +37,10 @@ typedef struct HostThread {
     // of a pipe) is made as it is, and an interrupt that comes just before it starts to sleep is
     // not seen until it returns by itself.
     long (*host_call)(struct KernelTask *task, long number, const uint64_t args[6]);
+    // Optional. `task`'s name changed to `name` (KernelTask.comm, at most 15 bytes and a NUL), on
+    // the host thread that runs it: the host names the calling thread so, so that the host's own
+    // tools (top, ps, a debugger, a profiler) show the guest's threads by their names.
+    void (*named)(struct KernelTask *task, const char *name);
 } HostThread;
 
 typedef enum {

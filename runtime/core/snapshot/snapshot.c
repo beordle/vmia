@@ -21,6 +21,7 @@
 #include "core/task/sys_cred.h"
 #include "core/fd/sys_file.h"
 #include "core/task/sys_process.h"
+#include "core/task/sys_task.h"
 #include "core/task/sys_signal.h"
 #include "core/task/vdso.h"
 
@@ -802,9 +803,11 @@ static void put_process(KernelSnapshotSave *save, SnapshotWriter *out) {
     snapshot_put_string(out, files->fs->cwd.path);
     snapshot_put_u64(out, save->brk_start);
     snapshot_put_u64(out, save->brk);
-    char comm[16];
-    kernel_comm_get(comm);
-    snapshot_put_string(out, comm);
+    // The process's name: its first thread's (each thread's own is in the process table).
+    const KernelTask *first = process->tasks;
+    for (const KernelTask *task = process->tasks; task; task = task->next_task)
+        if (task->tid == process->pid) first = task;
+    snapshot_put_string(out, first ? first->comm : "");
     snapshot_put_string(out, save->proc ? save->proc->exe_path : "");
     size_t cmdline = save->proc ? save->proc->cmdline_len : 0;
     snapshot_put_u32(out, (uint32_t)cmdline);
@@ -1223,6 +1226,7 @@ typedef struct {
     bool camera_held;
     KernelTmpFs **tmpfs; // the tmpfs the snapshot filled, to finish (kernel_tmpfs_snapshot_finish)
     size_t tmpfs_count, tmpfs_capacity;
+    char comm[16]; // the process's name (its first thread's), for threads the process table does not name
 } RestoreState;
 
 static int grow(void **array, size_t *capacity, size_t count, size_t element) {
@@ -1530,8 +1534,7 @@ static int restore_process(KernelSnapshotRestore *restore, RestoreState *state, 
     snapshot_get_string(in, path, sizeof(path));
     restore->brk_start = snapshot_get_u64(in);
     restore->brk = snapshot_get_u64(in);
-    char comm[16];
-    snapshot_get_string(in, comm, sizeof(comm));
+    snapshot_get_string(in, state->comm, sizeof(state->comm));
     char exe[KERNEL_PATH_MAX];
     snapshot_get_string(in, exe, sizeof(exe));
     uint32_t cmdline = snapshot_get_u32(in);
@@ -1551,7 +1554,6 @@ static int restore_process(KernelSnapshotRestore *restore, RestoreState *state, 
     kernel_signal_route_all(process);
     if ((error = kernel_files_chdir(files, path)))
         return FAIL(restore, error, "the working directory %s is not there", path);
-    kernel_comm_set(comm);
     guest_fd_set_limit(files->table, (int)limit);
     if (restore->proc && cmdline <= sizeof(restore->proc->cmdline)) {
         snprintf(restore->proc->exe_path, sizeof(restore->proc->exe_path), "%s", exe);
@@ -1872,7 +1874,7 @@ static int finish_files(KernelSnapshotRestore *restore, RestoreState *state) {
 }
 
 static int restore_thread(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
-    (void)state, (void)version;
+    (void)version;
     KernelSnapshotThreadRecord record = {.tid = snapshot_get_u32(in)};
     record.tls = snapshot_get_u64(in);
     record.clear_child_tid = snapshot_get_u64(in);
@@ -1893,6 +1895,12 @@ static int restore_thread(KernelSnapshotRestore *restore, RestoreState *state, u
     }
     task->tid = (int32_t)record.tid; // the process table's (restore_process_table)
     kernel_cred_adopt(task);          // its credentials, and the instance's identity, likewise
+    // Its name likewise, where the table keeps one; the process's otherwise. The host thread that
+    // will run it takes the name as it starts (not this one, which restores every thread).
+    KernelProcessTable *table = kernel_process_table(task->process);
+    KernelPidRecord named;
+    const char *name = table && !kernel_ptable_get(table, task->tid, &named) && named.comm[0] ? named.comm : state->comm;
+    snprintf(task->comm, sizeof(task->comm), "%s", name);
     task->signal_mask = 0;
     kernel_signal_swap_mask(task, mask); // the host catches what it blocks and the guest ignores
     task->saved_mask = saved_mask;
