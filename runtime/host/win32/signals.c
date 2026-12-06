@@ -113,11 +113,16 @@ static void signal_posted(KernelProcess *process) {
 
 // ---- HostProc -----------------------------------------------------------------------------------
 
-// Windows cannot stop a process: the stop signals do nothing. Any other default action ends it.
+// The kernel handles job stops at guest safe points.
 static void default_action(int signal) {
     if (signal == SIGSTOP_ || signal == SIGTSTP_ || signal == SIGTTIN_ || signal == SIGTTOU_) return;
     fflush(NULL);
     TerminateProcess(GetCurrentProcess(), windows_signal_exit_code(signal));
+}
+
+static void job_stopped(int signal) {
+    // Guest threads park cooperatively. The host broker stays runnable.
+    (void)signal;
 }
 
 // Posts `info` to the queue at `offset` in `mapping`, a mailbox of `size` bytes of the worker with
@@ -330,7 +335,9 @@ int64_t windows_signal_post_to(int64_t host, const LinuxSignalfdSiginfo *info) {
 // passes on to them and for execve, which ends them (core/task/sys_process.h).
 static const HostThread host_thread = {
     .wait_signal = wait_signal, .signal_posted = signal_posted, .interrupt = windows_thread_interrupt};
-static HostProc host_proc = {.default_action = default_action, .send_signal = send_signal}; // and start_exec
+static HostProc host_proc = {
+    .default_action = default_action, .send_signal = send_signal, .job_stopped = job_stopped,
+}; // and start_exec
 static const Host host = {.thread = &host_thread, .proc = &host_proc};
 
 // ---- The mailbox --------------------------------------------------------------------------------

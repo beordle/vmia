@@ -66,6 +66,7 @@ int guest_socket_resource(GuestFdResource resource);
 int guest_socket_kernel(GuestFdResource resource);
 int guest_socket_is_local(GuestFdResource resource);
 uintptr_t guest_socket_handle(GuestFdResource resource);
+int64_t guest_socket_export_native(GuestFdResource resource);
 int guest_socket_passcred(GuestFdResource resource);
 int guest_socket_import(const GuestSockets *sockets, uintptr_t handle, unsigned flags);
 int guest_socket_wrap_native(const GuestSockets *sockets, uintptr_t handle, unsigned flags, GuestFdResource *out);

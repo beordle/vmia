@@ -34,6 +34,7 @@ typedef struct {
 } JobReply;
 
 typedef struct InstancePty InstancePty;
+typedef struct InstanceGuardedHold InstanceGuardedHold;
 // The supervisor's part of an instance: its processes' groups, sessions and controlling terminals
 // in a process table of its own (core/instance/process_table.h), which only it reads and writes. The
 // table records both a logical guest PID and the process that currently runs it.
@@ -45,6 +46,7 @@ typedef struct InstanceJobs {
     int events;
     int shared_fd; // the supervisor holds the backing, with no writable mapping after formatting
     KernelBrokerHolds *holds;
+    InstanceGuardedHold *guarded_holds;
     uint32_t death_epoch;
     int32_t restoring;
     int restored;
