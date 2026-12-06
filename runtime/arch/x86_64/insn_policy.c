@@ -120,6 +120,8 @@ X86SystemOp x86_insn_system(const X86Decoded *d) {
     int memory = d->has_modrm && d->modrm >> 6 != 3;
     if (d->map == 0) {
         switch (d->opcode) {
+        case 0x9a: return d->compat ? X86_SYSTEM_FAR_CALL_PTR : X86_SYSTEM_NONE;
+        case 0xea: return d->compat ? X86_SYSTEM_FAR_JMP_PTR : X86_SYSTEM_NONE;
         case 0xcd: return X86_SYSTEM_INT;
         case 0xf1: return X86_SYSTEM_INT1;
         case 0xca: case 0xcb: return X86_SYSTEM_RETF;
