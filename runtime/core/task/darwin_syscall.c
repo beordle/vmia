@@ -154,6 +154,56 @@ static int64_t darwin_entropy(const DarwinHost *darwin, const GuestMemory *memor
     return guest_copy_out(memory, address, bytes, (size_t)count);
 }
 
+static DarwinAuditInfo darwin_audit_info(const KernelTask *task) {
+    enum { INITIAL_SESSION_ID = 100000, INITIAL_SESSION = 1, TERMINAL_IPV4 = 4 };
+    // The experimental instance has one initial audit session. Its identity is the instance's
+    // launch identity, shared through fork and exec and independent of POSIX session changes.
+    DarwinAuditInfo info = {
+        .uid = kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_identity()->uid),
+        .session = INITIAL_SESSION_ID, .flags = INITIAL_SESSION, .terminal_type = TERMINAL_IPV4,
+    };
+    if (kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0)
+        info.success_mask = info.failure_mask = UINT32_MAX;
+    return info;
+}
+
+static int darwin_auditon(KernelTask *task, const uint64_t args[8]) {
+    enum { GET_SESSION_INFO = 32, GET_SESSION_FLAGS = 39 };
+    const GuestMemory *memory = task->process->memory;
+    DarwinAuditInfo info = darwin_audit_info(task);
+    switch (args[0]) {
+    case GET_SESSION_INFO: {
+        DarwinAuditInfo query;
+        if (args[2] != sizeof(query)) return -LINUX_EINVAL;
+        int error = guest_copy_in(memory, args[1], &query, sizeof(query));
+        if (error) return error;
+        if (query.session != info.session) return -LINUX_EINVAL;
+        return guest_copy_out(memory, args[1], &info, sizeof(info));
+    }
+    case GET_SESSION_FLAGS:
+        if (args[2] != sizeof(info.flags)) return -LINUX_EINVAL;
+        return guest_copy_out(memory, args[1], &info.flags, sizeof(info.flags));
+    default:
+        return -LINUX_ENOSYS;
+    }
+}
+
+static uint64_t darwin_process_identity(KernelProcessTable *table, int32_t pid);
+static uint32_t darwin_pid_version(uint64_t identity);
+
+static void darwin_audit_token(KernelTask *task, uint32_t token[8]) {
+    DarwinAuditInfo info = darwin_audit_info(task);
+    KernelProcessTable *table = kernel_cred_table(task->process);
+    token[0] = info.uid;
+    token[1] = (uint32_t)kernel_sys_getid(task, KERNEL_GETEUID);
+    token[2] = (uint32_t)kernel_sys_getid(task, KERNEL_GETEGID);
+    token[3] = (uint32_t)kernel_sys_getid(task, KERNEL_GETUID);
+    token[4] = (uint32_t)kernel_sys_getid(task, KERNEL_GETGID);
+    token[5] = (uint32_t)kernel_getpid(task);
+    token[6] = (uint32_t)info.session;
+    token[7] = darwin_pid_version(darwin_process_identity(table, task->process->pid));
+}
+
 static DarwinPort *darwin_port(DarwinAbiState *state, uint32_t name) {
     if (name) {
         for (size_t i = 0; i < sizeof(state->ports) / sizeof(state->ports[0]); ++i)
@@ -452,12 +502,7 @@ static int darwin_mach_send_local(KernelTask *task, const GuestHost *host, const
         packet->header.remote_port = reply->name;
         packet->header.bits |= MACH_MOVE_SEND_ONCE;
     }
-    packet->audit[0] = UINT32_MAX;
-    packet->audit[1] = (uint32_t)kernel_sys_getid(task, KERNEL_GETEUID);
-    packet->audit[2] = (uint32_t)kernel_sys_getid(task, KERNEL_GETEGID);
-    packet->audit[3] = (uint32_t)kernel_sys_getid(task, KERNEL_GETUID);
-    packet->audit[4] = (uint32_t)kernel_sys_getid(task, KERNEL_GETGID);
-    packet->audit[5] = (uint32_t)kernel_getpid(task);
+    darwin_audit_token(task, packet->audit);
     if (disposition == MACH_MOVE_SEND) --port->send_refs;
     if (disposition == MACH_MOVE_SEND_ONCE) --port->send_once_refs;
     darwin_mach_enqueue(task, host, darwin, port, packet);
@@ -885,20 +930,12 @@ static int darwin_task_info(KernelTask *task, uint64_t address, uint32_t local, 
     if (guest_copy_in(memory, address, &request, sizeof(request))) return DARWIN_KERN_INVALID_ADDRESS;
     if (request.flavor != 15 || request.count < 8) return DARWIN_KERN_NOT_SUPPORTED; // TASK_AUDIT_TOKEN
 
-    uint32_t pid = (uint32_t)kernel_getpid(task);
-    KernelProcessTable *table = kernel_cred_table(task->process);
-    uint32_t version = darwin_pid_version(darwin_process_identity(table, task->process->pid));
     DarwinTaskAuditReply reply = {
         .header = {.bits = 18u << 8, .size = offsetof(DarwinTaskAuditReply, trailer_type),
                    .local_port = local, .id = 3505},
         .ndr = {[4] = 1}, .count = 8, .trailer_size = 8,
-        // This token identifies the guest process inside VMIA. Native services use the
-        // audit trailer supplied by the host kernel for the client of their own port.
-        .token = {UINT32_MAX, (uint32_t)kernel_sys_getid(task, KERNEL_GETEUID),
-                  (uint32_t)kernel_sys_getid(task, KERNEL_GETEGID),
-                  (uint32_t)kernel_sys_getid(task, KERNEL_GETUID),
-                  (uint32_t)kernel_sys_getid(task, KERNEL_GETGID), pid, 0, version},
     };
+    darwin_audit_token(task, reply.token);
     return guest_copy_out(memory, address, &reply, sizeof(reply)) ?
            DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
 }
@@ -1696,6 +1733,19 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         result.value = darwin_stat(host, memory, call.args, number);
         break;
     case 345: result.value = darwin_statfs(host, memory, args[0], args[1]); break;
+    case 351: result.value = darwin_auditon(task, args); break;
+    case 353: {
+        DarwinAuditInfo info = darwin_audit_info(task);
+        result.value = guest_copy_out(memory, args[0], &info.uid, sizeof(info.uid));
+        break;
+    }
+    case 357: {
+        DarwinAuditInfo info = darwin_audit_info(task);
+        size_t length = (uint32_t)args[1];
+        if (length > sizeof(info)) length = sizeof(info);
+        result.value = length ? guest_copy_out(memory, args[0], &info, length) : 0;
+        break;
+    }
     case 372: result.value = kernel_gettid(task); break;
     case 366: case 367: case 368: case 374: case 375: case 478:
         result.value = kernel_darwin_workqueue(task, host, darwin, number, args, continuation);
