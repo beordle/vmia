@@ -232,6 +232,22 @@ static void make_own(CodeBank *bank) {
     memset(bank->own, 0, sizeof(bank->own));
 }
 
+#ifndef MADV_POPULATE_READ
+#define MADV_POPULATE_READ 22
+#endif
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE 23
+#endif
+
+// Code the engine commits it is about to fill: each page would fault twice, once as the engine
+// writes it (the write view) and once as a thread first runs it (where it runs, another mapping
+// with page tables of its own). One request for each view takes the pages in at once. Only a
+// speed-up: a kernel without MADV_POPULATE_* (before Linux 5.14) faults them in as before.
+static void populate_code(CodeBank *bank, size_t offset, size_t size) {
+    if (madvise(bank->write + offset, size, MADV_POPULATE_WRITE)) return;
+    (void)madvise(bank->exec + offset, size, MADV_POPULATE_READ);
+}
+
 static int commit_code(void *address, size_t size, int cells) {
     if (cells) return mprotect(address, size, PROT_READ | PROT_WRITE) ? -1 : 0;
     CodeBank *bank = bank_of(address);
@@ -244,6 +260,7 @@ static int commit_code(void *address, size_t size, int cells) {
         return -1;
     for (size_t page = offset / PAGE_BYTES; page < end / PAGE_BYTES; ++page) set_own(bank, page);
     bank->mapped = end;
+    populate_code(bank, offset, end - offset);
     return 0;
 }
 
