@@ -10,6 +10,10 @@
 
 extern GuestHost darwin_guest_host;
 void darwin_guest_child_notice(void *context, const KernelPidNotice *notice);
+void darwin_guest_service_children(void);
+void darwin_guest_after_fork_ready(void);
+int darwin_guest_import_child_exit(int32_t pid, int64_t host, uint64_t identity, int status,
+                                    uint64_t user_ns, uint64_t system_ns);
 int64_t darwin_inline_child_operation(KernelTask *caller, GuestOperation op, const uint64_t args[6]);
 const struct GuestSockets *darwin_guest_sockets(void);
 // Replaces the running program with `program`, prepared (core/task/program.h); returns 0, or a negative

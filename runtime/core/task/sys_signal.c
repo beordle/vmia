@@ -2,6 +2,7 @@
 #include "core/errno_map.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_cred.h"
+#include "core/task/sys_task.h"
 #include "core/task/vfork.h"
 #include "core/event/waiter.h"
 #include "abi/guest_abi.h"
@@ -44,6 +45,13 @@ static void store_private_action(LinuxSigAction *slot, LinuxSigAction action) {
     slot->mask = action.mask;
     slot->restorer = action.restorer;
     __atomic_store_n(&slot->handler, action.handler, __ATOMIC_RELEASE);
+}
+
+void kernel_signal_clear_actions(LinuxSigAction actions[64]) {
+    for (int index = 0; index < 64; ++index) {
+        uint64_t handler = actions[index].handler == KERNEL_SIG_IGN ? KERNEL_SIG_IGN : KERNEL_SIG_DFL;
+        store_private_action(&actions[index], (LinuxSigAction){.handler = handler});
+    }
 }
 
 void kernel_signal_inherit_actions(KernelProcess *process, const KernelProcess *parent) {
@@ -237,7 +245,12 @@ void kernel_signal_on_exec(KernelTask *task) {
     task->has_saved_mask = 0;
 }
 
-void kernel_signal_on_fork(KernelTask *task) {
+void kernel_signal_on_fork(KernelTask *task, uint64_t flags) {
+    if (flags & KERNEL_CLONE_CLEAR_SIGHAND) {
+        kernel_signal_unshare_actions(task->process);
+        kernel_signal_clear_actions(task->process->actions);
+    }
+    atomic_store(&task->process->routes_lock, 0);
     kernel_signal_queue_clear(&task->pending);
     kernel_signal_queue_clear(&task->process->shared_pending);
     atomic_store(&task->process->job_stop, 0u);
@@ -931,7 +944,7 @@ static int64_t queue_info(KernelTask *task, HostSignalTarget kind, int64_t tgid,
     // (check_permission's rule for rt_sigqueueinfo).
     if ((in.code >= 0 || in.code == LINUX_SI_TKILL) && (int32_t)tgid != task->process->pid) return -LINUX_EPERM;
     LinuxSignalfdSiginfo queued;
-    kernel_siginfo_decode(&in, &queued);
+    kernel_siginfo_decode(&in, &queued, 0);
     return send_from(task, kind, kind == HOST_SIGNAL_THREAD ? (int32_t)tid : (int32_t)tgid,
                 kind == HOST_SIGNAL_THREAD ? (int32_t)tgid : 0, signal, &queued);
 }

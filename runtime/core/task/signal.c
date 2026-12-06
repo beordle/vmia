@@ -40,7 +40,7 @@ void kernel_siginfo_encode(const LinuxSignalfdSiginfo *in, LinuxSigInfo *out) {
     out->signo = (int32_t)in->ssi_signo;
     out->error = in->ssi_errno;
     out->code = in->ssi_code;
-    switch (layout_of((int)in->ssi_signo, in->ssi_code)) {
+    switch (in->child_event ? SIGINFO_CHILD : layout_of((int)in->ssi_signo, in->ssi_code)) {
     case SIGINFO_CHILD:
         out->child.pid = (int32_t)in->ssi_pid;
         out->child.uid = in->ssi_uid;
@@ -75,12 +75,13 @@ void kernel_siginfo_encode(const LinuxSignalfdSiginfo *in, LinuxSigInfo *out) {
     }
 }
 
-void kernel_siginfo_decode(const LinuxSigInfo *in, LinuxSignalfdSiginfo *out) {
+void kernel_siginfo_decode(const LinuxSigInfo *in, LinuxSignalfdSiginfo *out, int child_event) {
     memset(out, 0, sizeof(*out));
     out->ssi_signo = (uint32_t)in->signo;
     out->ssi_errno = in->error;
     out->ssi_code = in->code;
-    switch (layout_of(in->signo, in->code)) {
+    out->child_event = !!child_event;
+    switch (child_event ? SIGINFO_CHILD : layout_of(in->signo, in->code)) {
     case SIGINFO_CHILD:
         out->ssi_pid = (uint32_t)in->child.pid;
         out->ssi_uid = in->child.uid;

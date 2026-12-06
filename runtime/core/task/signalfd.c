@@ -77,8 +77,16 @@ static int64_t signalfd_read(void *object, void *buffer, size_t size, unsigned o
     size_t count = 0, most = size / sizeof(LinuxSignalfdSiginfo);
     LinuxSignalfdSiginfo info;
     while (count < most && ((reader && kernel_signal_queue_take(&reader->pending, signalfd->mask, &info)) ||
-                            kernel_signal_queue_take(&signalfd->process->shared_pending, signalfd->mask, &info)))
+                            kernel_signal_queue_take(&signalfd->process->shared_pending, signalfd->mask, &info))) {
+        // signalfd projects the siginfo union by signal number and code, even
+        // when a custom child exit signal carries a child payload.
+        if (info.child_event) {
+            LinuxSigInfo raw;
+            kernel_siginfo_encode(&info, &raw);
+            kernel_siginfo_decode(&raw, &info, 0);
+        }
         memcpy((unsigned char *)buffer + count++ * sizeof(info), &info, sizeof(info));
+    }
     if (count) kernel_signalfd_wake(signalfd->process);
     return count ? (int64_t)(count * sizeof(info)) : -LINUX_EAGAIN;
 }

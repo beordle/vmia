@@ -17,16 +17,23 @@ enum {
     KERNEL_CLONE_FILES = 0x400,
     KERNEL_CLONE_SIGHAND = 0x800,
     KERNEL_CLONE_VFORK = 0x4000,
+    KERNEL_CLONE_PARENT = 0x8000,
     KERNEL_CLONE_THREAD = 0x10000,
+    KERNEL_CLONE_NEWNS = 0x20000,
     KERNEL_CLONE_SYSVSEM = 0x40000,
     KERNEL_CLONE_SETTLS = 0x80000,
     KERNEL_CLONE_PARENT_SETTID = 0x100000,
     KERNEL_CLONE_CHILD_CLEARTID = 0x200000,
     KERNEL_CLONE_DETACHED = 0x400000,
     KERNEL_CLONE_CHILD_SETTID = 0x1000000,
+    KERNEL_CLONE_NEWCGROUP = 0x02000000,
+    KERNEL_CLONE_NEWUTS = 0x04000000,
+    KERNEL_CLONE_NEWIPC = 0x08000000,
     KERNEL_CLONE_NEWUSER = 0x10000000,
     KERNEL_CLONE_NEWPID = 0x20000000,
+    KERNEL_CLONE_NEWNET = 0x40000000,
 };
+#define KERNEL_CLONE_CLEAR_SIGHAND UINT64_C(0x100000000)
 
 // What GUEST_CLONE_THREAD and GUEST_FORK receive, in this order, as their uint64_t args[6].
 typedef struct {
@@ -49,6 +56,8 @@ typedef enum {
 int kernel_clone_decode(GuestMachine machine, const uint64_t raw[6], KernelCloneArgs *out);
 // Reads clone3's length-versioned guest structure and normalizes it to the same request.
 int kernel_clone3_decode(const GuestMemory *memory, uint64_t address, uint64_t size, KernelCloneArgs *out);
+// Check namespace permissions and availability before allocating a child or calling its host.
+int kernel_clone_check_namespaces(const KernelTask *task, uint64_t flags);
 // Creates a task from a validated request while the caller holds the clone locks.
 int64_t kernel_clone_guest(KernelTask *task, const GuestHost *host, KernelCloneArgs request, int kind);
 

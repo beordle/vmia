@@ -181,8 +181,9 @@ static int64_t create_task(KernelTask *task, int kind, const uint64_t args[6], v
 int64_t kernel_clone_guest(KernelTask *task, const GuestHost *host, KernelCloneArgs request, int kind) {
     const GuestMemory *memory = task->process->memory;
     uint64_t flags = request.flags;
+    int error = kernel_clone_check_namespaces(task, flags);
+    if (error) return error;
     if (kind == KERNEL_TASK_PROCESS && (flags & KERNEL_CLONE_FS) && !host->clone_fs_vfork) return -LINUX_EINVAL;
-    if ((flags & (KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWPID)) && !kernel_cred_table(task->process)) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_PARENT_SETTID) && !tid_word(memory, request.parent_tid)) return -LINUX_EFAULT;
     if ((flags & (KERNEL_CLONE_CHILD_SETTID | KERNEL_CLONE_CHILD_CLEARTID)) && !tid_word(memory, request.child_tid))
         return -LINUX_EFAULT;
@@ -190,6 +191,7 @@ int64_t kernel_clone_guest(KernelTask *task, const GuestHost *host, KernelCloneA
         CloneHost clone = {host};
         return kernel_clone_task(task, &request, kind, create_task, &clone);
     }
+    if ((flags & KERNEL_CLONE_PARENT) && !kernel_cred_table(task->process)) return -LINUX_EINVAL;
     const uint64_t args[6] = {flags, request.stack, request.parent_tid, request.child_tid, request.tls};
     int64_t tid = operate(task, host, kind == KERNEL_TASK_THREAD ? GUEST_CLONE_THREAD : GUEST_FORK, args);
     if (tid < 0) return tid;
