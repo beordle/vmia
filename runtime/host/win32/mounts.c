@@ -120,7 +120,7 @@ const char *windows_mounts_mount(WindowsMounts *mounts, KernelFiles *files, Gues
     // /tmp is a tmpfs where the root cannot hold it: a pack, or the root's own tmpfs. A host
     // directory at "/" holds it, as the Linux worker's root does.
     kernel_builtin_init(&mounts->vfs, machine,
-                        KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS |
+                        KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE |
                         (host_root(mounts) ? 0 : KERNEL_BUILTIN_TMP) | KERNEL_BUILTIN_IDENTITY,
                         memory, table, windows_get_random, get_pid, get_ppid);
     if (kernel_builtin_mount(&mounts->vfs, files)) return "cannot mount the kernel's file systems";

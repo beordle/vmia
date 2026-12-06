@@ -1036,6 +1036,10 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     if (!process->abi || !process->abi->context_encode)
         return FAIL(save, -LINUX_ENOTSUP, "this worker cannot save a guest's registers");
     if (process->vfork) return FAIL(save, -LINUX_EBUSY, "a vfork child is running in the process");
+    // A perf event counts and samples live tasks into host memory: nothing a restore could make
+    // again (refactor/perf-events.md).
+    if (kernel_perf_busy(process))
+        return FAIL(save, -LINUX_EBUSY, "perf events are open in the instance: close them before taking a snapshot");
     for (KernelTask *task = process->tasks; task; task = task->next_task)
         if (kernel_seccomp_mode(task))
             return FAIL(save, -LINUX_ENOTSUP, "the snapshot format cannot save seccomp filters");

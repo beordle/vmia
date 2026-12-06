@@ -38,6 +38,11 @@ int64_t kernel_clock_realtime_ns(void);
 // monotonic clock does not advance while the host is asleep.
 int64_t host_clock_monotonic_ns(void);
 int64_t host_clock_realtime_ns(void);
+// The CPU time the calling host thread has used, in nanoseconds, and the page faults the host took
+// for it (minor, major), as perf's software counters count them (core/perf/perf.h). A host that
+// does not count faults per thread leaves them 0.
+int64_t host_thread_cpu_ns(void);
+void host_thread_faults(uint64_t *minor, uint64_t *major);
 // The host's cheapest monotonic clock, as of its last tick (Linux CLOCK_MONOTONIC_COARSE, macOS
 // CLOCK_UPTIME_RAW_APPROX, Windows' tick count): for deadlines checked often that may be late by
 // a tick, such as whether the vDSO's page is due for a refresh at every system call.

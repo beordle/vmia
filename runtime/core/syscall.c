@@ -3,6 +3,7 @@
 #include "core/task/clock.h"
 #include "errno_map.h"
 #include "core/event/futex.h"
+#include "core/perf/perf.h"
 #include "core/instance/instance.h"
 #include "core/mm/mm.h"
 #include "core/fs/mount_space.h"
@@ -967,7 +968,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 232: return (GuestSyscallResult){.value = operate(task, host, GUEST_MINCORE, args)};
     case 233: return (GuestSyscallResult){.value = operate(task, host, GUEST_MADVISE, args)};
     case 240: return (GuestSyscallResult){.value = kernel_rt_tgsigqueueinfo(task, args[0], args[1], args[2], args[3])};
-    case 241: return (GuestSyscallResult){.value = operate(task, host, GUEST_PERF_EVENT_OPEN, args)};
+    case 241: return (GuestSyscallResult){.value = kernel_perf_open(task, host->files, args)};
     case 242: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCEPT4, args)};
     case 260: return (GuestSyscallResult){.value = identity(task, host, GUEST_WAIT, args)};
     case 261: {
@@ -1246,7 +1247,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 295: return (GuestSyscallResult){.value = io_vectors_at(task, host, args, 0, 0)};
     case 296: return (GuestSyscallResult){.value = io_vectors_at(task, host, args, 1, 0)};
     case 297: return (GuestSyscallResult){.value = kernel_rt_tgsigqueueinfo(task, args[0], args[1], args[2], args[3])};
-    case 298: return (GuestSyscallResult){.value = operate(task, host, GUEST_PERF_EVENT_OPEN, args)};
+    case 298: return (GuestSyscallResult){.value = kernel_perf_open(task, host->files, args)};
     case 302: return (GuestSyscallResult){.value = prlimit_guest(task, host, args)};
     case 316: return (GuestSyscallResult){.value = operate(task, host, GUEST_RENAMEAT, args)};
     case 318: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETRANDOM, args)};
@@ -1299,16 +1300,11 @@ static void note_drained(KernelTask *task, const GuestHost *host, GuestMachine m
 // (kernel_lock_release). A number the table does not list fails with ENOSYS under no lock. A
 // thread that another thread's execve ends (KernelTask.exiting) ends instead of running the call
 // or returning from it.
-static GuestSyscallResult run_syscall(KernelTask *task, const GuestHost *host, const GuestSyscall *call,
-                                      GuestMachine machine, Dispatch dispatch) {
-    task->regs = call->regs;
-    kernel_current = task;
+static inline __attribute__((always_inline)) GuestSyscallResult run_call(KernelTask *task, const GuestHost *host,
+                                                                         const GuestSyscall *call,
+                                                                         GuestMachine machine, Dispatch dispatch) {
     KernelProcess *process = task->process;
     GuestSyscallResult result;
-    if (!call->seccomp_checked && kernel_seccomp_check(task, machine, call, &result)) {
-        result.seccomp_blocked = 1;
-        return result;
-    }
     KernelSyscallInfo info = kernel_syscall_info(machine, call->number);
     if (!(info.flags & KSYS_LISTED)) return (GuestSyscallResult){.value = -LINUX_ENOSYS};
     KernelLockClass cls = (info.flags & KSYS_ENDS_VFORK) && kernel_vfork_active(process)
@@ -1348,10 +1344,53 @@ static GuestSyscallResult run_syscall(KernelTask *task, const GuestHost *host, c
     return result;
 }
 
+// Runs a system call (run_call). Seccomp's filters see it first; perf's tracepoints
+// (core/perf/perf.h), for a call they count, then see it enter and, unless it ended the thread,
+// return.
+static inline __attribute__((always_inline)) GuestSyscallResult run_checked(KernelTask *task, const GuestHost *host,
+                                                                            const GuestSyscall *call,
+                                                                            GuestMachine machine, Dispatch dispatch,
+                                                                            int counted) {
+    task->regs = call->regs;
+    kernel_current = task;
+    GuestSyscallResult result;
+    if (!call->seccomp_checked && kernel_seccomp_check(task, machine, call, &result)) {
+        result.seccomp_blocked = 1;
+        return result;
+    }
+    if (counted) kernel_perf_syscall_enter(task, call);
+    result = run_call(task, host, call, machine, dispatch);
+    if (counted && !result.exited) kernel_perf_syscall_exit(task, call, result.value);
+    return result;
+}
+
+static __attribute__((noinline)) GuestSyscallResult run_syscall(KernelTask *task, const GuestHost *host,
+                                                                const GuestSyscall *call, GuestMachine machine,
+                                                                Dispatch dispatch) {
+    return run_checked(task, host, call, machine, dispatch, 0);
+}
+
+// While perf events count tasks: between the tracepoints, if they may count this one.
+static __attribute__((noinline, cold)) GuestSyscallResult run_gated(KernelTask *task, const GuestHost *host,
+                                                                    const GuestSyscall *call, GuestMachine machine,
+                                                                    Dispatch dispatch) {
+    if (!kernel_perf_counted(&task->perf, task->tid)) return run_syscall(task, host, call, machine, dispatch);
+    return run_checked(task, host, call, machine, dispatch, 1);
+}
+
+// Which runs a call: the perf events of the instance cost it a word read before it, and nothing
+// in it, unless they count tasks.
+static inline __attribute__((always_inline)) GuestSyscallResult run_any(KernelTask *task, const GuestHost *host,
+                                                                        const GuestSyscall *call,
+                                                                        GuestMachine machine, Dispatch dispatch) {
+    if (__builtin_expect(kernel_perf_tasks() != 0, 0)) return run_gated(task, host, call, machine, dispatch);
+    return run_syscall(task, host, call, machine, dispatch);
+}
+
 GuestSyscallResult linux_aarch64_syscall(KernelTask *task, const GuestHost *host, const GuestSyscall *call) {
-    return linux_trace_syscall(GUEST_AARCH64, call, run_syscall(task, host, call, GUEST_AARCH64, dispatch_aarch64));
+    return linux_trace_syscall(GUEST_AARCH64, call, run_any(task, host, call, GUEST_AARCH64, dispatch_aarch64));
 }
 
 GuestSyscallResult linux_x86_64_syscall(KernelTask *task, const GuestHost *host, const GuestSyscall *call) {
-    return linux_trace_syscall(GUEST_X86_64, call, run_syscall(task, host, call, GUEST_X86_64, dispatch_x86_64));
+    return linux_trace_syscall(GUEST_X86_64, call, run_any(task, host, call, GUEST_X86_64, dispatch_x86_64));
 }

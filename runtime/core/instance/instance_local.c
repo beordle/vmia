@@ -100,17 +100,24 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     local->unix_sockets.context = &local->instance;
     kernel_objects_attach(&local->objects, &shared->objects, &local->processes);
     kernel_futex_shared_attach(&local->futexes, &shared->futexes, &local->processes, &local->wake);
+    // Attaching writes nothing to the shared records: until the first perf_event_open, its pages
+    // stay untouched but the gate's (core/perf/perf.h).
+    kernel_perf_attach(&local->perf, &shared->perf_gate, &shared->perf, &kernel_perf_instance_host, &local->instance,
+                       &local->processes, &local->wake);
+    local->instance.perf = &local->perf;
     return 0;
 }
 
 void kernel_local_instance_destroy(KernelLocalInstance *local) {
     kernel_tmpfs_rights_destroy(&local->instance);
+    kernel_perf_detach(&local->perf);
     kernel_wake_destroy(&local->wake);
     kernel_mutex_destroy(&local->host_ready.lock);
 }
 
 void kernel_local_instance_forked(KernelLocalInstance *local) {
     kernel_wake_forked(&local->wake);
+    kernel_perf_forked(&local->perf);
     kernel_host_ready_forked(&local->host_ready);
     kernel_unix_forked(&local->unix_sockets);
     kernel_dcache_forked();
@@ -205,6 +212,7 @@ int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int statu
     if (instance->unix_sockets) kernel_unix_process_gone(instance->unix_sockets, pid);
     kernel_futex_shared_process_gone(instance->futexes, pid);
     kernel_objects_process_gone(instance->objects, pid);
+    kernel_perf_process_gone(instance->perf, pid);
     kernel_udp_reap(instance);
     if (instance->reap_sockets) instance->reap_sockets(instance);
     kernel_shared_epoll_reap(instance);

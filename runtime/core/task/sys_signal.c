@@ -12,8 +12,8 @@
 #include <string.h>
 
 enum { SIG_BLOCK_, SIG_UNBLOCK_, SIG_SETMASK_ };
-enum { SIGSEGV_ = 11, SIGPIPE_ = 13, SIGCHLD_ = 17, SIGCONT_ = 18, SIGTSTP_ = 20, SIGTTIN_ = 21, SIGTTOU_ = 22,
-       SIGURG_ = 23, SIGWINCH_ = 28 };
+enum { SIGBUS_ = 7, SIGSEGV_ = 11, SIGPIPE_ = 13, SIGCHLD_ = 17, SIGCONT_ = 18, SIGTSTP_ = 20, SIGTTIN_ = 21,
+       SIGTTOU_ = 22, SIGURG_ = 23, SIGWINCH_ = 28 };
 enum { SS_AUTODISARM_ = (int32_t)(1u << 31) };
 
 static uint64_t signal_bit(int signal) { return UINT64_C(1) << (signal - 1); }
@@ -675,6 +675,7 @@ static void force_signal(KernelTask *task, const LinuxSignalfdSiginfo *info) {
 
 void kernel_signal_fault(KernelTask *task, int signal, int32_t code, uint64_t address) {
     LinuxSignalfdSiginfo info = {.ssi_signo = (uint32_t)signal, .ssi_code = code, .ssi_addr = address};
+    if (signal == SIGSEGV_ || signal == SIGBUS_) kernel_perf_fault(task); // a page fault, to perf
     force_signal(task, &info);
 }
 
