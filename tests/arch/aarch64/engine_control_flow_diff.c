@@ -3,8 +3,7 @@
 // branch/call/return, so no temporary register is borrowed to take snapshots.
 
 #define ENGINE_TEST_NAME "engine_control_flow_diff"
-#include "engine_host.h"
-#include "guest_reference.h"
+#include "engine_reference.h"
 
 enum { SLOT_BYTES = FN_PAGE_SIZE * 3, MODE_SLOTS = 192, MODE_BYTES = SLOT_BYTES * MODE_SLOTS };
 enum { SLOTS = MODE_SLOTS * 2, NO_REGISTER = 32 };
@@ -23,12 +22,6 @@ typedef struct {
 static Program programs[SLOTS];
 static unsigned slots[2], count;
 static GuestThread thread;
-static uint64_t breakpoint_pc;
-
-static void checkpoint(uint64_t pc) {
-    breakpoint_pc = pc;
-    longjmp(thread.back, 1);
-}
 
 static uint32_t *guest_word(const Program *p, unsigned word) {
     return (uint32_t *)(code + p->base) + word;
@@ -214,40 +207,6 @@ static void seed_program(const Program *p, unsigned seed) {
         initial.x[p->return_register] = (uintptr_t)guest_word(p, p->return_target);
 }
 
-static Registers run_in_shadow(const Program *p, const uint32_t *stop) {
-    AArch64ThreadState *state = &thread.state;
-    memcpy(state->saved_x, initial.x, sizeof(initial.x));
-    state->virt_x[0] = initial.x[18];
-    state->virt_x[1] = initial.x[26];
-    state->virt_x[2] = initial.x[27];
-    state->virt_x[3] = initial.x[28];
-    state->saved_sp = initial.sp;
-    state->saved_nzcv = initial.nzcv;
-    state->saved_fpcr = initial.fpcr;
-    state->saved_fpsr = initial.fpsr;
-    memcpy(state->saved_v, initial.v, sizeof(initial.v));
-
-    breakpoint_pc = 0;
-    run_configured(&thread, (uintptr_t)guest_word(p, p->entry));
-    if (breakpoint_pc != (uintptr_t)stop) {
-        fprintf(stderr, "%s (%s): .inst 0x%08" PRIx32 ", expected checkpoint %+td, reached %+td bytes from entry\n",
-                p->name, comparison_path, *guest_word(p, p->entry),
-                (ptrdiff_t)((uintptr_t)stop - (uintptr_t)guest_word(p, p->entry)),
-                (ptrdiff_t)(breakpoint_pc - (uintptr_t)guest_word(p, p->entry)));
-        exit(1);
-    }
-
-    Registers out = {.sp = state->saved_sp, .nzcv = state->saved_nzcv,
-                     .fpcr = state->saved_fpcr, .fpsr = state->saved_fpsr};
-    memcpy(out.x, state->saved_x, sizeof(out.x));
-    out.x[18] = state->virt_x[0];
-    out.x[26] = state->virt_x[1];
-    out.x[27] = state->virt_x[2];
-    out.x[28] = state->virt_x[3];
-    memcpy(out.v, state->saved_v, sizeof(out.v));
-    return out;
-}
-
 int main(void) {
     engine_host_map(2 * MODE_BYTES);
     init_programs();
@@ -257,8 +216,7 @@ int main(void) {
          .permissions = GUEST_READ | GUEST_EXEC | GUEST_WRITE},
     };
     engine_host_start(regions, sizeof(regions) / sizeof(regions[0]));
-    stop_on_breakpoint = checkpoint;
-    init_reference();
+    init_engine_reference();
 
     unsigned checkpoints = 0;
     for (unsigned i = 0; i < count; ++i) {
@@ -279,7 +237,7 @@ int main(void) {
                                           (j < visits ? "immutable, first pass" : "immutable, warm");
             describe_case(p->name, path, *entry);
             run_native(*entry, entry, stop);
-            Registers shadow = run_in_shadow(p, stop);
+            Registers shadow = run_in_shadow(&thread, entry, stop);
             compare_registers(p->name, *entry, seed, p->writes, &shadow);
             ++checkpoints;
         }
