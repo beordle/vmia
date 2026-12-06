@@ -148,7 +148,8 @@ def build(out, zig, cc, rootfs, wine):
     for directory in (run_dir, root / 'bench/work', root / 'proc', root / 'dev', root / 'tmp'):
         directory.mkdir(parents=True, exist_ok=True)
     static = [('micro', 'micro.c', []), ('hello', 'hello.c', []), ('hello-pie', 'hello.c', ['-fPIE', '-pie']),
-              ('calls', 'calls.c', []), ('forks', 'forks.c', []), ('jit', 'jit.c', [])]
+              ('calls', 'calls.c', []), ('forks', 'forks.c', []), ('jit', 'jit.c', []),
+              ('mt', 'mt.c', [])]
     for name, source, flags in static:
         subprocess.run([zig, 'cc', '-target', 'x86_64-linux-musl', '-O2', '-static', *flags, str(HERE / source),
                         '-o', str(run_dir / name)], check=True)
@@ -162,16 +163,16 @@ def build(out, zig, cc, rootfs, wine):
         subprocess.run([cc, '-O2', str(HERE / source), '-o', str(host / name)], check=True)
     for script in ('pyloop.py', 'php_jit.php'):
         shutil.copy(HERE / script, host / script)
-    # jit.java: the classes next to the host's programs (no JDK: the case fails, saying so).
+    # jit.java, mt.java: the classes next to the host's programs (no JDK: the cases fail, saying so).
     if shutil.which('javac'):
-        subprocess.run(['javac', '-d', str(host), str(HERE / 'Jit.java')], check=True, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL)
+        subprocess.run(['javac', '-d', str(host), str(HERE / 'Jit.java'), str(HERE / 'Mt.java')], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if rootfs:
         # The rootfs gets the same /bench/run and the current workload scripts.
         shutil.rmtree(rootfs / 'bench/run', ignore_errors=True)
         shutil.copytree(run_dir, rootfs / 'bench/run')
         (rootfs / 'bench/work').mkdir(exist_ok=True)
-        for script in ('app.sh', 'pyloop.py', 'node_loop.js', 'node_jit.js', 'node_wasm.js'):
+        for script in ('app.sh', 'pyloop.py', 'node_loop.js', 'node_jit.js', 'node_wasm.js', 'node_mt.js'):
             shutil.copy(HERE / script, rootfs / 'bench' / script)
     built = {'worker': out / 'build/elfrun-linux', 'root': root, 'host': host}
     if wine:
@@ -254,7 +255,7 @@ def expand(case, ctx, work):
 def start(runner, case, ctx, argv, env=None, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, profile=None,
           wrap=None):
     cwd = '/' if case.root != 'host' else str(ctx.host_dir)
-    launch = runner.launch(argv, case.root, cwd, env)
+    launch = runner.launch(argv, case.root, cwd, {**case.env, **(env or {})})
     cpus = ctx.pins[runner.pin or case.pin]
     if wrap:
         launch.argv = [*wrap, *launch.argv]
