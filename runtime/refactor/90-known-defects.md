@@ -280,7 +280,7 @@ What an internet socket's options read back, their defaults, ranges and errors a
 | `IP_TOS`, `IP_TTL`, `IP_MULTICAST_*`, `IP_ADD_MEMBERSHIP`, `IP_DROP_MEMBERSHIP`, `IPV6_TCLASS` | yes | yes | yes |
 | `TCP_INFO` | the host's | made up: the state (only `ESTABLISHED`, `SYN_SENT`, `LISTEN`, `CLOSE`), the host's segment size, Linux's initial window of 10; the rest 0 | the same as Windows |
 
-Also: an interface of the guest's other than `lo` (`IP_MULTICAST_IF`, a membership's) is the host's default interface (`INADDR_ANY`), `lo` the host's loopback; a membership the host refuses fails with its error. Options set on a socket whose host socket is replaced (`renew_handle`, above) are not replayed.
+Also: an interface of the guest's other than `lo` (`IP_MULTICAST_IF`, a membership's) is the host's default interface (`INADDR_ANY`), `lo` the host's loopback; a membership the host refuses fails with its error. Options set on a socket whose host socket is replaced (`renew_handle`, above) are not replayed; a TCP socket whose transport is replaced (`copy_tcp_transport_options` in `core/net/socket.c`) keeps only the host options that function copies (`SO_REUSEADDR`, `SO_KEEPALIVE`, `TCP_NODELAY`, `SO_REUSEPORT`, `TCP_NOPUSH`, `IPV6_V6ONLY` and the buffer sizes), not the others `host_apply` set, though they still read back.
 
 ## AF_UNIX (14-unix-sockets.md)
 
