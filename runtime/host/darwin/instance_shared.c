@@ -118,9 +118,11 @@ static int service_instance(void *context) {
         while ((count = kernel_ptable_list(&local->processes, after, 0, ids, 32)) > 0) {
             for (int i = 0; i < count; ++i) {
                 if (ids[i] == local->processes.self) continue;
+                KernelPidRecord record;
+                if (kernel_ptable_get(&local->processes, ids[i], &record) || !record.host) continue;
                 JobReply member;
                 int error = member_job(JOB_INSTANCE_MEMBER, ids[i], &member);
-                if (error == ESRCH) darwin_instance_shared_exited(local, ids[i], 0);
+                if (error == ESRCH) darwin_instance_shared_exited(local, (int32_t)record.host, 0);
                 else if (error) retry = 1;
             }
             after = ids[count - 1];
@@ -181,7 +183,9 @@ static void signal_process(void *context, int64_t host, int64_t thread, int sign
     (void)kill((pid_t)host, darwin_linux_to_darwin_sig(signal));
 }
 
-static const KernelProcessTableHost process_host = {.yield = yield, .alive = alive, .signal = signal_process};
+static const KernelProcessTableHost process_host = {
+    .yield = yield, .alive = alive, .signal = signal_process, .notify = darwin_guest_child_notice,
+};
 
 int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
     JobReply reply;
@@ -217,16 +221,17 @@ int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
     return 0;
 }
 
-void darwin_instance_shared_exited(KernelLocalInstance *local, int32_t pid, int status) {
+void darwin_instance_shared_exited(KernelLocalInstance *local, int32_t host, int status) {
     if (!local->shared) return;
-    int32_t reaped = kernel_instance_process_gone(&local->instance, pid, status, 0, 0);
-    // A namespaced child still needs its alias when its parent collects the host wait status.
-    if (reaped > 0 && !kernel_ptable_pidns_id(&local->processes, reaped))
+    int32_t reaped = kernel_instance_process_gone(&local->instance, host, status, 0, 0);
+    // Keep aliases for native wait results and SIGCHLD until the parent collects the child.
+    if (reaped == host && !kernel_ptable_pidns_id(&local->processes, reaped))
         kernel_ptable_discard(&local->processes, reaped);
 }
 
-void darwin_instance_shared_reaped(KernelLocalInstance *local, int32_t pid, int status) {
+void darwin_instance_shared_reaped(KernelLocalInstance *local, int32_t host, int status) {
     if (!local->shared) return;
-    darwin_instance_shared_exited(local, pid, status);
-    kernel_ptable_discard(&local->processes, pid);
+    int32_t guest = kernel_ptable_pid_of_host(&local->processes, host);
+    darwin_instance_shared_exited(local, host, status);
+    if (guest) kernel_ptable_discard(&local->processes, guest);
 }

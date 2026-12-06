@@ -1193,7 +1193,7 @@ static int lock_in_instance(KernelFiles *files, const GuestFdResource *resource,
     int error = stat_resource(resource, &stat);
     if (error) return error;
     KernelLockRecord request = {.file = {stat.dev, stat.ino}, .start = start, .end = end, .kind = kind,
-                                .owner = kind == KERNEL_LOCK_POSIX ? (uint64_t)process->pid :
+                                .owner = kind == KERNEL_LOCK_POSIX ? (uint64_t)guest_fd_lock_owner(files->table, process->pid) :
                                          kernel_lock_description_owner(id),
                                 .pid = kind == KERNEL_LOCK_POSIX ? process->pid : -1,
                                 .lock_namespace = (uint16_t)resource->ops->lock_namespace};
@@ -1302,7 +1302,7 @@ static int64_t sys_fcntl_lock(KernelFiles *files, const GuestMemory *memory, int
         result = lock_in_core(files, resource, file, command, &answer, &instance_pid);
     }
     if (!result && !testing && command < LINUX_F_OFD_GETLK && request.type != LINUX_F_UNLCK && kernel_current) {
-        files->table->posix_lock_pid = kernel_current->process->pid;
+        files->table->posix_lock_pid = guest_fd_lock_owner(files->table, kernel_current->process->pid);
         // A blocking request can complete after another thread closed or replaced its FD.
         if (guest_fd_file(files->table, fd) != file) {
             kernel_file_locks_close_fd(files->table, resource);
@@ -1609,9 +1609,8 @@ int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, Gu
     case GUEST_MKDIRAT: return sys_mkdirat(files, memory, args);
     case GUEST_MKNODAT: return sys_mknodat(files, memory, args);
     case GUEST_UMASK: {
-        files = kernel_files_context(files);
-        uint32_t previous = files->umask;
-        files->umask = (uint32_t)args[0] & 0777;
+        uint32_t previous = files->fs->umask;
+        files->fs->umask = (uint32_t)args[0] & 0777;
         return previous;
     }
     case GUEST_RENAMEAT: return sys_renameat(files, memory, args);

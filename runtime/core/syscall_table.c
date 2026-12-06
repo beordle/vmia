@@ -156,6 +156,7 @@
     BOTH(getrandom, 318, 278, MMR, BLOCK)                                          \
     /* Processes and threads */                                                    \
     BOTH(clone, 56, 220, ALL, 0)                                                   \
+    BOTH(clone3, 435, 435, ALL, 0)                                                 \
     BOTH(unshare, 272, 97, ALL, 0)                                                 \
     X86(fork, 57, ALL, 0)                                                          \
     X86(vfork, 58, ALL, 0)                                                         \
@@ -259,7 +260,6 @@
     BOTH(membarrier, 324, 283, NONE, 0)                                            \
     BOTH(rseq, 334, 293, NONE, 0)                                                  \
     BOTH(io_uring_setup, 425, 425, NONE, 0)                                        \
-    BOTH(clone3, 435, 435, NONE, 0)                                                \
     BOTH(openat2, 437, 437, NONE, 0)
 
 enum { NONE = KSYS_LOCK_NONE, MMR = KSYS_LOCK_MM_READ, MMW = KSYS_LOCK_MM_WRITE, FD = KSYS_LOCK_FD,
