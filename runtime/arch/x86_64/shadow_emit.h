@@ -183,16 +183,31 @@ typedef struct X86InsnBoundary {
     uint16_t shadow_offset;
 } X86InsnBoundary;
 
-// An inline target site's compare (shadow_emit.c, emit_inline_compare): its disp32 lies this many
-// bytes before the site's jump A, and holds this until the engine learns the first target. It
-// matches no address user code can run: the compare adds it to the target.
-enum { X86_INLINE_COMPARE_BACK = 7 };
-#define X86_INLINE_UNLEARNED INT32_MAX
+// An inline target site's compare (shadow_emit.c, emit_inline_compare) adds D to the target: D
+// holds an unlearned value, which matches no address user code can run, until the engine learns
+// the site's first target, and then that target negated. The compare of a block below
+// X86_INLINE_NARROW_LIMIT is narrow, its D the disp32 of a `lea`, X86_INLINE_NARROW_D_BACK bytes
+// before the site's jump A; any other's is wide, its D an 8-byte literal, its code from
+// X86_INLINE_WIDE_BACK bytes before A. Each D lies at a boundary of its size, so that one store
+// changes it whole for the threads that read it.
+enum { X86_INLINE_NARROW_D_BACK = 7, X86_INLINE_WIDE_BACK = 31 };
+#define X86_INLINE_UNLEARNED_NARROW INT32_MAX
+#define X86_INLINE_UNLEARNED INT64_MIN
+#define X86_INLINE_NARROW_LIMIT (UINT64_C(1) << 31)
 
-// The 4-byte word, at a 4-byte boundary, whose last three bytes are the first ones of the compare
-// of the inline target site whose jumps A and B are at learn_jump and link_jump, and the value
-// that makes them a `jmp rel8` over the compare to the lookup after B (shadow_emit.c,
-// emit_inline_compare), the word's first byte as it is: 0 when the compare is skipped already.
+// The compare of the inline target site whose jump A is at learn_jump: the 4-byte word, at a
+// 4-byte boundary, that holds its first two bytes (x86_64_inline_skip), and its D, 8 bytes if
+// wide, else 4.
+typedef struct {
+    uintptr_t word;
+    uintptr_t d;
+    int wide;
+} X86InlineCompare;
+X86InlineCompare x86_64_inline_compare(uintptr_t learn_jump);
+
+// The value of that word that makes its first two bytes a `jmp rel8` over the compare to the
+// lookup after B (whose jump is at link_jump), its other bytes as they are, and the word's
+// address: 0 when the compare is skipped already.
 int x86_64_inline_skip(uintptr_t learn_jump, uintptr_t link_jump, uintptr_t *word, int32_t *value);
 
 // A branch out of the block to a known guest address.

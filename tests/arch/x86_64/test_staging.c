@@ -92,7 +92,12 @@ static void on_step(int signal, siginfo_t *info, void *context) {
     ++scribbled;
 }
 
-static const uint64_t rip_a = 0x402000;
+// Block A's guest RIP, and where the block under test is: below 2 GiB, as a program's linked at a
+// fixed low address is, whose inline sites compare narrow; or above, as a PIE's or a shared
+// library's is, whose sites compare wide (shadow_emit.h, X86InlineCompare).
+static int wide;
+static uint64_t rip_a, site;
+static uint64_t stepped_rip; // the block under test's (run_stepped)
 
 // The block left for the stub of its inline target site, whose jumps are at learn_jump and
 // link_jump, with the target in test_exit_rip: settles the site as `learn` says, and runs the block
@@ -102,8 +107,12 @@ static void settle_site(uintptr_t learn_jump, uintptr_t link_jump) {
     int32_t lookup = (int32_t)(link_jump - learn_jump);
     memcpy((void *)(learn_jump + 1), &lookup, 4);
     if ((learn == LEARN_LINK || learn == LEARN_HIT) && test_exit_rip == rip_a) {
-        int32_t compare = (int32_t)(0 - rip_a), link = (int32_t)(BLOCK_A + X86_BLOCK_HEADER_BYTES - (link_jump + 5 - (uintptr_t)code));
-        memcpy((void *)(learn_jump - X86_INLINE_COMPARE_BACK), &compare, 4);
+        int64_t compare = -(int64_t)rip_a;
+        int32_t link = (int32_t)(BLOCK_A + X86_BLOCK_HEADER_BYTES - (link_jump + 5 - (uintptr_t)code));
+        X86InlineCompare c = x86_64_inline_compare(learn_jump);
+        CHECK_EQ(c.wide, stepped_rip >= X86_INLINE_NARROW_LIMIT);
+        if (c.wide) memcpy((void *)c.d, &compare, 8);
+        else memcpy((void *)c.d, &(int32_t){(int32_t)compare}, 4);
         if (learn == LEARN_HIT && frames_on_stack) {
             // The block has a hit stub (the lookup expects RSP lowered, which B has back up).
             test_learned = 0;
@@ -145,6 +154,7 @@ static const unsigned char SET_TF[] = {0x9c, 0x48, 0x81, 0x0c, 0x24, 0x00, 0x01,
 // Translates SET_TF and then `insn` as a block at guest_rip, copies it to TESTED, and runs it.
 static void run_stepped(const char *what, const unsigned char *insn, size_t len, uint64_t guest_rip, int immutable) {
     unsigned char bytes[32];
+    stepped_rip = guest_rip;
     memcpy(bytes, SET_TF, sizeof SET_TF);
     memcpy(bytes + sizeof SET_TF, insn, len);
     X86TranslateRequest req = {
@@ -214,34 +224,34 @@ static void run_cases(void) {
     for (int round = 0; round < 2; ++round) {
         reset();
         test_regs_in.gpr[RAX] = rip_a;
-        run_stepped("jmp rax", BYTES(0xff, 0xe0), 0x401000, 1);
+        run_stepped("jmp rax", BYTES(0xff, 0xe0), site, 1);
         check_seen("jmp rax", rip_a);
     }
     // Missed: to the dispatcher with the guest's registers.
     reset();
     test_regs_in.gpr[RAX] = rip_a + 0x10;
-    run_stepped("jmp rax (miss)", BYTES(0xff, 0xe0), 0x401000, 1);
+    run_stepped("jmp rax (miss)", BYTES(0xff, 0xe0), site, 1);
     CHECK_EQ(test_exit_rip, rip_a + 0x10);
     check_kept("jmp rax (miss)", 1u << R11);
 
     // ret: rax is the guest's own.
     reset();
     guest_rsp()[0] = rip_a;
-    run_stepped("ret", BYTES(0xc3), 0x401000, 1);
+    run_stepped("ret", BYTES(0xc3), site, 1);
     check_seen("ret", test_regs_in.gpr[RAX]);
     // ret 0x100, which moves RSP past the staging area.
     reset();
     guest_rsp()[0] = rip_a;
-    run_stepped("ret 0x100", BYTES(0xc2, 0x00, 0x01), 0x401000, 1);
+    run_stepped("ret 0x100", BYTES(0xc2, 0x00, 0x01), site, 1);
     check_seen("ret 0x100", test_regs_in.gpr[RAX]);
 
     // call [rsp + 8]: the target as the guest's RSP addressed it before the call, and the return
     // address pushed.
     reset();
     guest_rsp()[1] = rip_a;
-    run_stepped("call [rsp + 8]", BYTES(0xff, 0x54, 0x24, 0x08), 0x401000, 1);
+    run_stepped("call [rsp + 8]", BYTES(0xff, 0x54, 0x24, 0x08), site, 1);
     check_seen("call [rsp + 8]", test_regs_in.gpr[RAX]);
-    CHECK_EQ(guest_rsp()[-1], 0x401000 + sizeof SET_TF + 4);
+    CHECK_EQ(guest_rsp()[-1], site + sizeof SET_TF + 4);
     // call r9, whose return address is no sign-extended imm32.
     reset();
     const uint64_t high_rip = 0x7f0000001000;
@@ -340,6 +350,9 @@ int main(void) {
     memcpy(code + TABLE_SLOT, &table_address, 8);
     uint64_t empty_key = X86_TABLE_EMPTY_KEY;
     memcpy(code + EMPTY_HEADER, &empty_key, 8);
+    for (wide = 0; wide <= 1; ++wide) {
+    rip_a = wide ? 0x4fffe0402000 : 0x402000;
+    site = wide ? 0x4fffe0401000 : 0x401000;
     uintptr_t entry_a = make_block(BLOCK_A, rip_a);
     table.entries[x86_table_index(rip_a)] = entry_a - X86_BLOCK_HEADER_BYTES - (uintptr_t)&table;
     for (frames_on_stack = 1; frames_on_stack >= 0; --frames_on_stack) {
@@ -350,11 +363,13 @@ int main(void) {
         for (learn = LEARN_LOOKUP; learn <= LEARN_HIT; ++learn) {
             unsigned long before = steps;
             run_cases();
-            printf("frames on the stack %s, inline sites %s: %lu single steps\n", frames_on_stack ? "yes" : "no",
+            printf("%s sites, frames on the stack %s, inline sites %s: %lu single steps\n", wide ? "wide" : "narrow",
+                   frames_on_stack ? "yes" : "no",
                    learn == LEARN_LINK ? "linked" : learn == LEARN_SKIP ? "skipped" :
                    learn == LEARN_HIT ? "learned, B not linked" : "to the lookup",
                    steps - before);
         }
+    }
     }
     return check_result();
 }

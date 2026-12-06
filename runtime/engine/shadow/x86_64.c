@@ -826,6 +826,28 @@ static void free_blocks(X86Block **list) {
     }
 }
 
+// Whether a block listed on cp's page has bytes in [start, end).
+static int page_holds_range(const CodePage *cp, uint64_t start, uint64_t end) {
+    for (X86Block *b = cp->blocks; b; b = *page_link(b, cp->page))
+        if (b->guest_rip < end && b->guest_rip + b->guest_bytes > start) return 1;
+    return 0;
+}
+
+// The blocks listed on `page` with bytes in [start, end) go.
+static void drop_page_locked(uint64_t page, uint64_t start, uint64_t end) {
+    CodePage *cp = *code_page_slot(page);
+    // forget_block may free the page's record: look it up again after each.
+    for (X86Block *b = cp ? cp->blocks : NULL; b;) {
+        X86Block *next = *page_link(b, page);
+        if (b->guest_rip < end && b->guest_rip + b->guest_bytes > start) {
+            forget_block(b);
+            ++engine.stats.invalidations;
+            if (!*code_page_slot(page)) break;
+        }
+        b = next;
+    }
+}
+
 // ShadowWatchOps.drop_code: the blocks with bytes in [start, start + size) go, found by their pages.
 // They are all of code that may change, which no direct branch is ever linked to (link_block,
 // learn_site): there is nothing to undo.
@@ -835,30 +857,24 @@ static void drop_code_locked(void *unused, uint64_t start, uint64_t size) {
     uint64_t end = start + size < start ? UINT64_MAX : start + size;
     shadow_translations_stale(&engine.translations, start, end);
     uint64_t first = start & ~(uint64_t)(X86_PAGE_SIZE - 1), last = (end - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1);
-    if ((last - first) / X86_PAGE_SIZE >= X86_CODE_PAGE_BUCKETS) {
-        // A large range (all of a shared mapping): every block of code that may change, once.
-        for (X86Block *b = engine.all_blocks, *next; b; b = next) {
-            next = b->next_all;
-            if (!b->immutable && b->guest_rip < end && b->guest_rip + b->guest_bytes > start) {
-                forget_block(b);
-                ++engine.stats.invalidations;
-            }
+    if ((last - first) / X86_PAGE_SIZE < X86_CODE_PAGE_BUCKETS) {
+        for (uint64_t page = first;; page += X86_PAGE_SIZE) {
+            drop_page_locked(page, start, end);
+            if (page == last) break;
         }
         return;
     }
-    for (uint64_t page = first;; page += X86_PAGE_SIZE) {
-        CodePage *cp = *code_page_slot(page);
-        // forget_block may free the page's record: look it up again after each.
-        for (X86Block *b = cp ? cp->blocks : NULL; b;) {
-            X86Block *next = *page_link(b, page);
-            if (b->guest_rip < end && b->guest_rip + b->guest_bytes > start) {
-                forget_block(b);
-                ++engine.stats.invalidations;
-                if (!*code_page_slot(page)) break;
-            }
-            b = next;
+    // A large range (all of a shared mapping, or of a JIT's code space): the pages that hold code
+    // that may change, by their records, not page by page. Dropping a page's blocks may free its
+    // record and the record of the next page (a block on both), so each bucket is looked at again
+    // until none of its pages in the range holds a block of the range.
+    for (size_t i = 0; i < X86_CODE_PAGE_BUCKETS; ++i) {
+        for (;;) {
+            const CodePage *cp = engine.code_pages[i];
+            while (cp && !(cp->page >= first && cp->page <= last && page_holds_range(cp, start, end))) cp = cp->next;
+            if (!cp) break;
+            drop_page_locked(cp->page, start, end);
         }
-        if (page == last) break;
     }
 }
 
@@ -898,7 +914,7 @@ static X86TranslateRequest block_request(size_t bank_idx, uintptr_t shadow_base,
     };
 }
 
-static void invalidate_range_locked(uint64_t start, uint64_t size);
+static void invalidate_range_locked(uint64_t start, uint64_t size, int fixed);
 
 // Names the parts of a block's code for profilers (X86ShadowHost.name_code).
 static void name_block(uintptr_t code, uint64_t guest_rip, const X86TranslateResult *res) {
@@ -1408,18 +1424,22 @@ static void skip_compare(uintptr_t learn_jump, uintptr_t link_jump) {
 static void learn_site(uintptr_t learn_jump, uintptr_t link_jump, const X86Block *b) {
     if (__atomic_load_n(&engine.diverting, __ATOMIC_SEQ_CST)) return; // x86_shadow_divert_threads
     const unsigned char *a = (const unsigned char *)learn_jump;
-    int32_t a_rel, lookup_rel = (int32_t)(link_jump - learn_jump), learned;
+    int32_t a_rel, lookup_rel = (int32_t)(link_jump - learn_jump);
     memcpy(&a_rel, a + 1, 4);
     if (a[0] != 0xe9u || a_rel == lookup_rel) return; // skipped already, for another thread
-    memcpy(&learned, (const void *)(learn_jump - X86_INLINE_COMPARE_BACK), 4);
-    if (learned == X86_INLINE_UNLEARNED) {
+    X86InlineCompare c = x86_64_inline_compare(learn_jump);
+    int64_t learned = c.wide ? __atomic_load_n((const int64_t *)c.d, __ATOMIC_RELAXED)
+                             : (int64_t)__atomic_load_n((const int32_t *)c.d, __ATOMIC_RELAXED);
+    if (learned == (c.wide ? X86_INLINE_UNLEARNED : X86_INLINE_UNLEARNED_NARROW)) {
         int32_t orig_rel, new_rel;
         int64_t compare = -(int64_t)(b ? b->guest_rip : 0);
         ++engine.stats.inline_sites;
-        if (b && !b->transient && b->immutable && compare >= INT32_MIN && compare <= INT32_MAX &&
+        if (b && !b->transient && b->immutable && (c.wide || (compare >= INT32_MIN && compare <= INT32_MAX)) &&
             rel32_to(link_jump + 1, b->shadow_pc, &orig_rel, &new_rel) &&
             !add_patch(link_jump + 1, orig_rel, b->guest_rip, b->guest_bytes)) {
-            set_code32(learn_jump - X86_INLINE_COMPARE_BACK, (int32_t)compare);
+            // D at a boundary of its size: one store, which the compare reads whole.
+            if (c.wide) __atomic_store_n((int64_t *)(void *)writable((unsigned char *)c.d, 8), compare, __ATOMIC_RELAXED);
+            else set_code32(c.d, (int32_t)compare);
             set_rel32(link_jump, new_rel);
             ++engine.stats.inline_links;
         } else {
@@ -1909,7 +1929,7 @@ static int divert_locked(X86ThreadState *state, uintptr_t pc) {
             memcpy(&made, res.code + res.inline_learn_offset + 1, 4);
             set_code32(base + res.inline_learn_offset + 1, made);
             set_code32(base + res.inline_link_offset + 1, to_stub);
-            size_t compare = res.inline_learn_offset - X86_INLINE_COMPARE_BACK - 4;
+            size_t compare = x86_64_inline_compare((uintptr_t)res.code + res.inline_learn_offset).word - (uintptr_t)res.code;
             memcpy(&made, res.code + compare, 4);
             if (memcmp(&made, (const void *)(base + compare), 4)) set_code32(base + compare, made);
         }
@@ -1972,8 +1992,18 @@ uintptr_t x86_64_shadow_safe_point(X86ThreadState *state) {
     return continue_at(state, 0);
 }
 
-static void invalidate_range_locked(uint64_t start, uint64_t size) {
+// The blocks with bytes in [start, start + size) go, and the direct branches linked to them are
+// undone. `fixed`: the range holds code that cannot change (holds_code), the only code blocks of
+// which are immutable (translate_locked), and so the only code links lead to (link_block,
+// learn_site). Without it, the range's blocks are all of code that may change, listed by page: a
+// JIT that gives its code space back (madvise, mprotect) costs what its pages hold, not a walk of
+// every block and link.
+static void invalidate_range_locked(uint64_t start, uint64_t size, int fixed) {
     if (!size) return;
+    if (!fixed) {
+        drop_code_locked(NULL, start, size);
+        return;
+    }
     uint64_t end = start + size;
     if (end < start) end = UINT64_MAX;
     shadow_translations_stale(&engine.translations, start, end);
@@ -2007,14 +2037,20 @@ static void invalidate_range_locked(uint64_t start, uint64_t size) {
 
 // Whether [start, start + size) holds executable guest memory. The callers of the hook (core/mm/mm.c)
 // hold the memory locked for writing, with the region list as it was before the change.
-static int holds_code(uint64_t start, size_t size) {
+// CODE when it does, and FIXED_CODE too when some of it cannot change (neither writable nor
+// shared: what immutable blocks come from, translate_locked).
+enum { HOLDS_CODE = 1, HOLDS_FIXED_CODE = 2 };
+static unsigned holds_code(uint64_t start, size_t size) {
     const GuestMemory *memory = engine.host.memory;
+    unsigned holds = 0;
     for (size_t i = 0; i < memory->region_count; ++i) {
         const GuestRegion *r = &memory->regions[i];
-        if ((r->permissions & GUEST_EXEC) && r->start.value < start + size && start < r->start.value + r->size)
-            return 1;
+        if ((r->permissions & GUEST_EXEC) && r->start.value < start + size && start < r->start.value + r->size) {
+            holds |= HOLDS_CODE;
+            if (!(r->permissions & (GUEST_WRITE | GUEST_SHARED))) return HOLDS_CODE | HOLDS_FIXED_CODE;
+        }
     }
-    return 0;
+    return holds;
 }
 
 #define COMPAT_ADDRESS_LIMIT (UINT64_C(1) << 32)
@@ -2056,10 +2092,11 @@ static void invalidate_range(uint64_t start, size_t size) {
     }
     // The watches of the range end, and shared code a view of which the change may make writable
     // goes (shadow_watch_changed).
-    int watched = !shadow_watch_idle(&engine.watch), code = holds_code(start, size);
+    int watched = !shadow_watch_idle(&engine.watch);
+    unsigned code = holds_code(start, size);
     if (!watched && !code) return;
     kernel_mutex_lock(&engine.lock);
-    if (code) invalidate_range_locked(start, size);
+    if (code) invalidate_range_locked(start, size, (code & HOLDS_FIXED_CODE) != 0);
     if (watched) shadow_watch_changed(&engine.watch, start, size, 1);
     kernel_mutex_unlock(&engine.lock);
 }
