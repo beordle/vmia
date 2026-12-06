@@ -255,6 +255,14 @@ static int64_t positional(WindowsFile *file, void *buffer, size_t length, int64_
     return result;
 }
 
+// A disk file's pointer and a directory's listing are moved in more than one step (a read in
+// chunks; pread and pwrite save and restore the pointer, see positional): one at a time per
+// description. Pipes and consoles have no position.
+static unsigned file_atomic_position(void *object) {
+    WindowsFile *file = object;
+    return file->type == FILE_TYPE_DISK ? KERNEL_POSITION_ATOMIC | KERNEL_POSITION_PREAD : 0;
+}
+
 static int64_t file_pread(void *object, void *buffer, size_t length, int64_t offset) {
     return positional(object, buffer, length, offset, 0);
 }
@@ -685,6 +693,7 @@ const KernelSnapshotFileKind windows_file_snapshot_kinds[2] = {
 
 const KernelFileOps windows_file_ops = {
     .concurrent = 1,
+    .atomic_position = file_atomic_position,
     .scope = KSCOPE_DESCRIPTION,
     .fork_prepare = file_fork_prepare,
     .snapshot = file_snapshot,

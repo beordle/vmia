@@ -1,6 +1,7 @@
 #ifndef ELF_RUNTIME_ARCH_X86_64_SHADOW_EMIT_H
 #define ELF_RUNTIME_ARCH_X86_64_SHADOW_EMIT_H
 
+#include "../code_space.h"
 #include "../inline_site.h"
 #include "shadow_abi.h"
 
@@ -17,16 +18,9 @@ static inline size_t x86_table_index(uint64_t rip) {
 }
 static inline uint64_t x86_table_key(uint64_t rip) { return 0 - rip; }
 
-// The part of a code bank one thread translates into, so that threads translate at once without
-// waiting for each other (engine/shadow/x86_64.c, "Translating outside the lock"): code upward
-// from `code` to `code_end`, cells downward from `cells` to `cells_end`, in bank `bank` for as long
-// as the bank's serial is `serial` (0: none).
-typedef struct {
-    uintptr_t code, code_end;
-    uintptr_t cells, cells_end;
-    uint64_t serial;
-    size_t bank;
-} X86CodeSpace;
+// The part of a code bank one thread translates into (arch/code_space.h; engine/shadow/x86_64.c,
+// "Translating outside the lock"): code upward, the blocks' cells downward.
+typedef ShadowCodeSpace X86CodeSpace;
 
 typedef struct X86ThreadState {
     uint64_t fs_base;

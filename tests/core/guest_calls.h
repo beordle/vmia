@@ -65,10 +65,12 @@ static inline int64_t open_path(const char *path, uint64_t flags, uint32_t mode)
 }
 
 static inline int64_t transfer(int64_t fd, uint64_t address, size_t size, int writing) {
-    const GuestFdResource *resource = guest_fd_get(&table, (int)fd);
-    if (!resource) return -LINUX_EBADF;
+    GuestFileDescription *file = guest_fd_acquire(&table, (int)fd);
+    if (!file) return -LINUX_EBADF;
     GuestIOVec vector = {{address}, size};
-    return kernel_files_transfer(&files, &memory, *resource, &vector, 1, writing, 1);
+    int64_t result = kernel_files_transfer(&files, file, &memory, &vector, 1, writing, 1);
+    guest_file_release(file);
+    return result;
 }
 
 static inline int64_t write_text(int64_t fd, const char *text) {

@@ -81,7 +81,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .leases = &shared->leases, .dcache = &shared->dcache,
                      .tmpfs = &shared->tmpfs, .tmpfs_rights_views = local->tmpfs_rights_views,
                      .objects = &local->objects, .futexes = &local->futexes,
-                     .description_files = local->description_files,
+                     .description_files = &local->description_files,
                      .file_locks = &shared->file_locks, .events = &shared->events, .host_ready = &local->host_ready,
                      .fifos = &shared->fifos, .fifo_inodes = &kernel_tmpfs_fifo_inodes,
                      .pipe_payloads = &shared->pipe_payloads, .inet_sockets = &shared->inet_sockets,
@@ -99,6 +99,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     local->unix_sockets.reap_descriptions = reap_unix_descriptions;
     local->unix_sockets.context = &local->instance;
     kernel_objects_attach(&local->objects, &shared->objects, &local->processes);
+    guest_description_files_init(&local->description_files, local->description_entries, KERNEL_OBJECTS);
     kernel_futex_shared_attach(&local->futexes, &shared->futexes, &local->processes, &local->wake);
     return 0;
 }
@@ -107,12 +108,14 @@ void kernel_local_instance_destroy(KernelLocalInstance *local) {
     kernel_tmpfs_rights_destroy(&local->instance);
     kernel_wake_destroy(&local->wake);
     kernel_mutex_destroy(&local->host_ready.lock);
+    guest_description_files_destroy(&local->description_files);
 }
 
 void kernel_local_instance_forked(KernelLocalInstance *local) {
     kernel_wake_forked(&local->wake);
     kernel_host_ready_forked(&local->host_ready);
     kernel_unix_forked(&local->unix_sockets);
+    guest_description_files_forked(&local->description_files);
     kernel_dcache_forked();
 }
 
