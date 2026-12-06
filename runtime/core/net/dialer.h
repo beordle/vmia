@@ -52,7 +52,10 @@ typedef struct {
 typedef struct {
     const KernelDialerHost *host;
     void *context;
-    const KernelEgressProxy *proxy; // the broker's own configuration; NULL: no proxy, every dial fails
+    // The broker's own configuration. NULL: it has no proxy (the launcher did not give it the
+    // setting), and does not dial: kernel_dialer_start says -ENOSYS, and the member makes the
+    // handshake itself.
+    const KernelEgressProxy *proxy;
     KernelDial dials[KERNEL_DIALS];
 } KernelDialer;
 

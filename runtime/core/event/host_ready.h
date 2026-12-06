@@ -68,6 +68,8 @@ void kernel_host_ready_set_prepare(KernelHostReadySource *source, KernelHostRead
 int kernel_host_ready_prepare(KernelHostReadySource *source);
 struct Instance *kernel_host_ready_unregister(KernelHostReadySource *source);
 void kernel_host_ready_replace(KernelHostReadySource *source, uintptr_t native);
+// The same from a KernelHostReadyPrepare, which runs with the source's lock held.
+void kernel_host_ready_replace_locked(KernelHostReadySource *source, uintptr_t native);
 void kernel_host_ready_refresh(const KernelHostReadySource *source);
 void kernel_host_ready_set_pipe_writer(struct Instance *instance, KernelObjectId id, uint64_t device, uint64_t inode);
 void kernel_host_ready_pipe_resized(struct Instance *instance, uint64_t device, uint64_t inode);
