@@ -188,6 +188,10 @@ typedef struct {
     // Optional, X86_MAX_BLOCK_INSNS + 1 entries: where each guest instruction's translation
     // starts, then where the last one ends (X86TranslateResult.boundary_count of them).
     struct X86InsnBoundary *boundaries;
+    // Optional, X86_MAX_BLOCK_FIXUPS entries: the host instructions inside an instruction's
+    // translation that may fault on the guest's behalf, and how to have the guest's registers back
+    // there (X86FaultFixup; X86TranslateResult.fixup_count of them).
+    struct X86FaultFixup *fixups;
     // Non-zero for code nothing watches for writes (engine/shadow/watch.h, "Checked pages"): the
     // block covers at most X86_CHECK_MAX_GUEST_BYTES and, each time it is entered, compares the guest
     // bytes at guest_rip with the ones it was translated from (`bytes`, a copy the caller made) before
@@ -220,6 +224,26 @@ typedef struct X86InsnBoundary {
     uint16_t guest_offset;
     uint16_t shadow_offset;
 } X86InsnBoundary;
+
+// A host instruction past the start of a guest instruction's translation that accesses the
+// guest's memory for it (the operand of an fs: or gs: access, a far RIP-relative one, the target
+// of `call [mem]` or `jmp [mem]`), where the translation has guest registers set aside: a fault
+// there is the guest instruction's, with these registers put back. guest RSP = host RSP +
+// rsp_adjust; each restore is a guest register whose value waits at [host RSP + disp] or, with
+// in_stage, in X86ThreadState.stage[disp]. A fault at the start of a translation needs none.
+enum { X86_MAX_BLOCK_FIXUPS = 2 * X86_MAX_BLOCK_INSNS, X86_FIXUP_RESTORES = 2 };
+typedef struct {
+    uint8_t reg; // 0 rax ... 15 r15
+    uint8_t in_stage;
+    int32_t disp;
+} X86FixupRestore;
+typedef struct X86FaultFixup {
+    uint16_t guest_offset;
+    uint16_t shadow_offset;
+    int32_t rsp_adjust;
+    uint8_t restore_count;
+    X86FixupRestore restore[X86_FIXUP_RESTORES];
+} X86FaultFixup;
 
 // An inline target site's compare (shadow_emit.c, emit_inline_compare) adds D to the target: D
 // holds an unlearned value, which matches no address user code can run, until the engine learns
@@ -294,6 +318,7 @@ typedef struct {
     uint64_t return_rip;
     size_t cell_count; // how many of the request's cells the block uses
     size_t boundary_count; // filled in request->boundaries
+    size_t fixup_count;    // filled in request->fixups
     // Where the parts of the code start, from its first byte: the guest's instructions from 0,
     // then the inline lookup of the indirect branch that ends the block (lookup_offset; 0 when
     // none), then the exit stubs and literals (stub_offset). For profilers only.

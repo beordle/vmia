@@ -36,6 +36,8 @@ CASE(int3) CASE(int_3) CASE(int_4) CASE(int_0x81) CASE(int1) CASE(int_0x80) CASE
 CASE(far_jmp) CASE(far_call) CASE(far_jmp_data) CASE(far_jmp_compat) CASE(retf) CASE(iretq) CASE(iretq_bad)
 CASE(mov_gs) CASE(gs_store) CASE(mov_fs) CASE(rdfsbase) CASE(wrgsbase) CASE(rdpkru) CASE(wrpkru_bad)
 extern long case_wrpkru(long value);
+CASE(fault_gs) CASE(fault_call) CASE(fault_jmp)
+long fault_rsp; // RSP at the faulting instruction of a fault_* case
 
 __asm__(
     ".text\n"
@@ -86,12 +88,26 @@ __asm__(
     "case_wrgsbase:\n xor %eax, %eax\n at_wrgsbase: wrgsbase %rax\n ret\n"
     "case_rdpkru:\n xor %ecx, %ecx\n at_rdpkru: rdpkru\n ret\n"
     "case_wrpkru:\n mov %edi, %eax\n xor %ecx, %ecx\n xor %edx, %edx\n wrpkru\n ret\n"
-    "case_wrpkru_bad:\n xor %ecx, %ecx\n rdpkru\n mov $1, %ecx\n xor %edx, %edx\n at_wrpkru_bad: wrpkru\n ret\n");
+    "case_wrpkru_bad:\n xor %ecx, %ecx\n rdpkru\n mov $1, %ecx\n xor %edx, %edx\n at_wrpkru_bad: wrpkru\n ret\n"
+    // Faults inside the translation of an instruction the engine rewrites (a gs: operand, the
+    // target of call [mem] and jmp [mem]), with every general register holding 0x5100 + its number
+    // (rax a bad address): the handler must see them all, and RSP, as at the instruction. The
+    // callee-saved ones come back through siglongjmp.
+    ".macro fault_regs\n"
+    " mov $0x5101, %ecx\n mov $0x5102, %edx\n mov $0x5103, %ebx\n mov $0x5105, %ebp\n"
+    " mov $0x5106, %esi\n mov $0x5107, %edi\n mov $0x5108, %r8d\n mov $0x5109, %r9d\n"
+    " mov $0x510a, %r10d\n mov $0x510b, %r11d\n mov $0x510c, %r12d\n mov $0x510d, %r13d\n"
+    " mov $0x510e, %r14d\n mov $0x510f, %r15d\n mov %rsp, fault_rsp(%rip)\n mov $0x40, %eax\n"
+    ".endm\n"
+    "case_fault_gs:\n fault_regs\n at_fault_gs: mov %rcx, %gs:0x28\n ret\n"
+    "case_fault_call:\n fault_regs\n at_fault_call: call *8(%rax)\n ret\n"
+    "case_fault_jmp:\n fault_regs\n at_fault_jmp: jmp *16(%rax, %rcx, 2)\n");
 
 static sigjmp_buf jump;
 static struct {
     int signal, code;
     uintptr_t rip, address;
+    greg_t gregs[NGREG];
 } caught;
 static int host, failures;
 
@@ -101,6 +117,7 @@ static void on_signal(int signal, siginfo_t *info, void *context) {
     caught.code = info->si_code;
     caught.address = (uintptr_t)info->si_addr;
     caught.rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+    memcpy(caught.gregs, uc->uc_mcontext.gregs, sizeof(caught.gregs));
     siglongjmp(jump, 1);
 }
 
@@ -342,10 +359,22 @@ static void test_arch_gs(const char *name) {
     if (syscall(158, GET_GS, &base) || base) fail(name, "mov to gs left base %#lx, expected 0", base);
 }
 
+// A fault_* case: SIGSEGV at the instruction, with every register as fault_regs set it.
+static void test_fault_registers(const char *name, long (*fn)(void), const void *rip, long address) {
+    expect_signal(name, fn, SIGSEGV, SEGV_MAPERR_CODE, rip, address);
+    static const int order[16] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
+                                  REG_R8,  REG_R9,  REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
+    for (int i = 0; i < 16; ++i) {
+        long expected = i == 0 ? 0x40 : i == 4 ? fault_rsp : 0x5100 + i;
+        if (caught.gregs[order[i]] != expected)
+            fail(name, "register %d is %#lx, expected %#lx", i, (long)caught.gregs[order[i]], expected);
+    }
+}
+
 static const char *const names[] = {
     "int3", "int_3", "int_4", "int_0x81", "int1", "int_0x80", "sysenter", "sysret", "far_jmp", "far_call",
     "far_jmp_data", "far_jmp_compat", "retf", "iretq", "iretq_bad", "mov_gs", "gs_store", "mov_fs", "rdfsbase",
-    "wrgsbase", "rdpkru", "wrpkru_bad", "xrstor", "fork_code", "arch_gs",
+    "wrgsbase", "rdpkru", "wrpkru_bad", "xrstor", "fork_code", "arch_gs", "fault_gs", "fault_call", "fault_jmp",
 };
 
 static void test(const char *name) {
@@ -356,6 +385,9 @@ static void test(const char *name) {
     if (!strcmp(name, "xrstor")) test_xrstor(name);
     if (!strcmp(name, "fork_code")) test_fork_code(name);
     if (!strcmp(name, "arch_gs")) test_arch_gs(name);
+    if (!strcmp(name, "fault_gs")) test_fault_registers(name, case_fault_gs, at_fault_gs, 0x28);
+    if (!strcmp(name, "fault_call")) test_fault_registers(name, case_fault_call, at_fault_call, 0x48);
+    if (!strcmp(name, "fault_jmp")) test_fault_registers(name, case_fault_jmp, at_fault_jmp, 0x40 + 16 + 2 * 0x5101);
 }
 
 int main(int argc, char **argv) {
