@@ -140,6 +140,14 @@ typedef struct {
 
 // Identity retained for a native exit observer after the guest stops owning the process.
 // This runtime-only entry neither reserves the guest PID nor makes it waitable.
+// A SIGCHLD published for a process (KernelProcessTableHost.child_signal_mailbox), and the thread
+// it is for: the child's parent thread (KernelPidRecord.parent_tid, or the leader), which Linux's
+// do_notify_parent signals and complete_signal tries first.
+typedef struct {
+    LinuxSignalfdSiginfo info; // ssi_signo 0: none
+    int32_t thread;
+} KernelChildSignal;
+
 typedef struct {
     uint64_t identity;
     int32_t parent, child;
@@ -197,7 +205,7 @@ typedef struct {
     KernelPidNamespace pid_namespaces[KERNEL_PID_NAMESPACES];
     unsigned native_exits_used;
     KernelNativeExit native_exits[KERNEL_PID_SLOTS];
-    LinuxSignalfdSiginfo child_signals[KERNEL_PID_SLOTS]; // one pending standard SIGCHLD per recipient
+    KernelChildSignal child_signals[KERNEL_PID_SLOTS]; // one pending standard SIGCHLD per recipient
 } KernelPidTable;
 
 enum { KERNEL_PID_TABLE_SETUID = 1 }; // execve honors set-user-ID bits (--allow-setuid)
@@ -218,7 +226,10 @@ typedef struct {
 struct KernelSignalTarget;
 enum { KERNEL_CHILD_MAILBOX_ALL = 1, KERNEL_CHILD_MAILBOX_CORE_WAIT = 2 };
 typedef struct KernelProcessTableHost {
-    int child_signal_mailbox; // scope of SIGCHLD publication in the shared mailbox
+    // Scope of SIGCHLD publication in the shared mailbox (KernelPidTable.child_signals): a
+    // published signal's notice only wakes the recipient (KernelPidNotice.mailbox), whose host
+    // hands it over with kernel_signal_receive_children, never as a signal of its own.
+    int child_signal_mailbox;
     // Lets other threads run while this one waits for the lock.
     void (*yield)(void);
     // Whether host process `host` is still there; a lock whose holder is gone is taken over.
@@ -237,8 +248,10 @@ typedef struct KernelProcessTableHost {
     // went out (KERNEL_PID_NOTICE_PENDING).
     void (*notify)(void *context, const KernelPidNotice *notice);
     // Hands this process's kernel the signals that other processes sent it and that the host still
-    // holds (the Windows worker's mailbox), before a wait returns the child it found: the child's
-    // SIGCHLD, which went out before the child became waitable, is then pending, as on Linux.
+    // holds (the Windows worker's mailbox), or that the table holds for it (child_signal_mailbox:
+    // kernel_signal_receive_children, core/task/sys_signal.h), before a wait returns the child it
+    // found: the child's SIGCHLD, which went out before the child became waitable, is then
+    // pending, as on Linux.
     // NULL where the host hands signals over as they arrive.
     void (*receive)(void *context);
     // Sends `signal` from the kernel (si_code SI_KERNEL, no sender) to host process `host`: what a
@@ -319,7 +332,10 @@ void kernel_ptable_sigchld(KernelProcessTable *table, int32_t pid, unsigned poli
 int kernel_ptable_needs_child_receiver(KernelProcessTable *table, int32_t pid);
 // Sets a native wake target and returns whether a notice is already queued for it.
 int kernel_ptable_child_receiver(KernelProcessTable *table, int32_t pid, int64_t host, int64_t receiver);
-int kernel_ptable_take_child_signal(KernelProcessTable *table, int32_t pid, LinuxSignalfdSiginfo *info);
+// Takes the SIGCHLD published for `pid` in this host process, and the tid of the thread it is for
+// (`thread`, may be NULL), emptying the mailbox: 1, or 0 when it is empty.
+int kernel_ptable_take_child_signal(KernelProcessTable *table, int32_t pid, LinuxSignalfdSiginfo *info,
+                                    int32_t *thread);
 
 // Create a namespace for a new child before its first instruction. IDs supplied to the
 // process table are canonical. These lookups translate at guest ABI boundaries.

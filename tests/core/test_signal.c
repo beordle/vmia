@@ -5,12 +5,14 @@
 #include "check.h"
 #include "errno_map.h"
 #include "core/task/sys_signal.h"
+#include "core/instance/process_table.h"
 #include "core/task/sys_task.h"
 #include "abi/guest_abi.h"
 #include "abi/x86_64/context.h"
 
 #include <pthread.h>
 #include <sched.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum { SIGINT_ = 2, SIGUSR1_ = 10, SIGUSR2_ = 12, SIGTERM_ = 15, SIGCHLD_ = 17, SET = 8 };
@@ -733,6 +735,67 @@ static void check_ignored_routes(void) {
     CHECK_EQ(atomic_load(&ignoring.ignored), 0);
 }
 
+// ---- Child signals the process table publishes (child_signal_mailbox) ----
+
+static KernelTask *interrupted_task;
+static void record_interrupt(KernelTask *task) { interrupted_task = task; }
+static const HostThread interrupting_thread = {.wait_signal = no_wait, .signal_posted = count_posted,
+                                               .interrupt = record_interrupt};
+static const Host interrupting_host = {.thread = &interrupting_thread, .proc = &fake_proc};
+
+// A child's SIGCHLD reaches its parent once, however many takers look for it (the host's watch for
+// the mailbox, a wait that found the child), and children that end before it is taken send one, as
+// a standard signal does not queue. It is for the thread that forked them, when that one can take
+// it; with the default action, for a thread that blocks it, which keeps it pending.
+static void check_child_mailbox(void) {
+    static const KernelProcessTableHost mailbox_host = {.child_signal_mailbox = KERNEL_CHILD_MAILBOX_ALL};
+    KernelPidTable *records = calloc(1, sizeof(*records));
+    kernel_ptable_format(records);
+    KernelProcessTable table;
+    kernel_ptable_attach(&table, records, &mailbox_host, NULL);
+    CHECK_EQ(kernel_ptable_add_process(&table, 1, 0, SIGCHLD_, 500, 500, NULL), 1);
+    int32_t forker = kernel_ptable_add_thread(&table, 1, 501);
+    KernelProcess parent = {.machine = GUEST_X86_64, .memory = &memory, .abi = &guest_abi_x86_64,
+                            .host = &interrupting_host, .pid = 1};
+    KernelTask leader = {.process = &parent, .tid = 1}, other = {.process = &parent, .tid = forker};
+    parent.tasks = &leader;
+    leader.next_task = &other;
+    parent.actions[SIGCHLD_ - 1].handler = HANDLER;
+
+    int32_t first = kernel_ptable_add_process(&table, 0, forker, SIGCHLD_, 600, 600, NULL);
+    int32_t second = kernel_ptable_add_process(&table, 0, forker, SIGCHLD_, 601, 601, NULL);
+    kernel_ptable_exit(&table, first, 0);
+    kernel_ptable_exit(&table, second, 0);
+    interrupted_task = NULL;
+    CHECK_EQ(kernel_signal_receive_children(&table, &parent, &leader), 1);
+    CHECK_EQ(kernel_signal_receive_children(&table, &parent, NULL), 0);
+    CHECK(interrupted_task == &other);
+    LinuxSignalfdSiginfo info;
+    CHECK_EQ(kernel_signal_queue_take(&parent.shared_pending, ~UINT64_C(0), &info), SIGCHLD_);
+    CHECK_EQ(info.ssi_pid, (uint32_t)first);
+    CHECK_EQ(info.ssi_code, 1); // CLD_EXITED
+    CHECK_EQ(kernel_signal_queue_take(&parent.shared_pending, ~UINT64_C(0), &info), 0);
+
+    // The default action: the thread that blocks it keeps it, which the forker does not.
+    parent.actions[SIGCHLD_ - 1].handler = KERNEL_SIG_DFL;
+    leader.signal_mask = bit(SIGCHLD_);
+    int32_t third = kernel_ptable_add_process(&table, 0, forker, SIGCHLD_, 602, 602, NULL);
+    kernel_ptable_exit(&table, third, 0);
+    interrupted_task = NULL;
+    CHECK_EQ(kernel_signal_receive_children(&table, &parent, &other), 1);
+    CHECK_EQ(kernel_signal_queue_pending(&parent.shared_pending), bit(SIGCHLD_));
+    CHECK(interrupted_task == &leader);
+    kernel_signal_queue_clear(&parent.shared_pending);
+
+    // Ignored: dropped.
+    parent.actions[SIGCHLD_ - 1].handler = KERNEL_SIG_IGN;
+    int32_t fourth = kernel_ptable_add_process(&table, 0, forker, SIGCHLD_, 603, 603, NULL);
+    kernel_ptable_exit(&table, fourth, 0);
+    CHECK_EQ(kernel_signal_receive_children(&table, &parent, &other), 1);
+    CHECK_EQ(kernel_signal_queue_pending(&parent.shared_pending), 0);
+    free(records);
+}
+
 int main(void) {
     check_queue();
     check_queue_concurrency();
@@ -750,5 +813,6 @@ int main(void) {
     check_frames(&task);
     check_arrival_and_sending(&task);
     check_ignored_routes();
+    check_child_mailbox();
     return check_result();
 }
