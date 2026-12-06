@@ -416,6 +416,6 @@ target win32-host-tests:     core host-win32 abi-x86_64
 
 ### 5.5 发现的问题
 
-- **Windows ARM64 的写监视有一个竞争。** 两个线程同时写同一个受监视的页时，第二个线程的异常到 VEH 时监视已经被第一个解除，`aarch64_shadow_unwatch` 返回 0，VEH 把它当作 guest 的故障，进程结束；macOS 的 `aarch64_shadow_write_fault` 在这种情况下返回 1，让写重试。合并引擎时保持了两边各自的行为（第 10、11 步只搬不改），修正（Windows 也走 `aarch64_shadow_write_fault`）要在真机上验证，和第 12 步一起做。
+- **Windows ARM64 的写监视有一个竞争。** 两个线程同时写同一个受监视的页时，第二个线程的异常到 VEH 时监视已经被第一个解除，`aarch64_shadow_unwatch` 返回 0，VEH 把它当作 guest 的故障，进程结束；macOS 的 `aarch64_shadow_write_fault` 在这种情况下返回 1，让写重试。合并引擎时保持了两边各自的行为（第 10、11 步只搬不改），修正（Windows 也走 `aarch64_shadow_write_fault`）要在真机上验证，和第 12 步一起做。（已改：写监视合并进 `engine/shadow/watch.c` 时 `aarch64_shadow_unwatch` 删去，Windows VEH 也调 `aarch64_shadow_write_fault`；仍待 Windows ARM64 真机验证。）
 - **检查 N 偶发失败。** wine 下 `net-refused` 的 `refused-einprogress` 用例在一次运行里失败（`Connection refused`），重跑两次都通过，和本文的改动无关（那次提交只改了名字）。
 - **`claude/ext-suites` 分支的 `tests/external/README.md`** 提到旧路径 `runtime/linux/`、`windows/build_x86_64_shadow.sh`，只是说明文字；那个分支合并时改成 `worker/linux_x86_64.c`、`tools/build_windows.sh`。
