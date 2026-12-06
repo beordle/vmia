@@ -6,10 +6,12 @@
 #include "code_space.h"
 #include "translation.h"
 #include "watch.h"
+#include "x86_64_share.h"
 #include "../../abi/guest_abi.h"
 #include "../../arch/x86_64/store_decode.h"
 #include "core/task/clock.h"
 #include "core/task/exec_hooks.h"
+#include "core/instance/object.h"
 #include "../../core/host_sync.h"
 
 #include <stdio.h>
@@ -30,6 +32,10 @@ enum {
     X86_SPACE_CODE = 64 * 1024,
     X86_SPACE_CELLS = 8 * 1024,
     X86_SPACE_MIN_CELLS = 8 * X86_MAX_BLOCK_CELLS,
+    // A thread's shared code space takes one page of cells (share_reserve_locked): a block has a cell
+    // for each of its indirect branches, about one, so a page holds the cells of far more blocks
+    // than its X86_SPACE_CODE does; and each page handed out is a page of the template.
+    X86_SHARED_SPACE_CELLS = X86_PAGE_SIZE,
 };
 
 // A block the engine keeps. The fields lookups read without the lock (find_block_unlocked) never
@@ -50,6 +56,11 @@ typedef struct X86Block {
     int forgotten; // on the list of forgotten blocks (forget_block), its code kept until its bank is reused
     // A transient block of one instruction (X86ThreadState.single_rip).
     int single;
+    // A block of a shared bank (x86_64.h, X86SharedBanks), of the instance's region `region`
+    // (x86_64_share.h): every process that has the region may run it, so the engine never empties
+    // its key, and links into it only from its region's blocks ("Shared translations").
+    int shared;
+    uint32_t region;
     // The guest bytes it was translated from, where the guest's own may differ from them: the copy
     // a block of a checked page was made from, and, once a block is forgotten (forget_block, before
     // the write or the change of memory that forgets it lands), its bytes as they were. NULL: the
@@ -164,6 +175,29 @@ static struct {
 
     X86ShadowStats stats;
     int trace_faults; // ELFRUN_SHADOW_FAULTS (trace_fault)
+
+    // Translations the processes of the instance share ("Shared translations" below).
+    struct {
+        const X86SharedBanks *banks; // NULL: the process does not share
+        X86ShareArea *area;          // the instance's index
+        size_t count;                // engine.banks[0, count) are the shared banks; 0 without them
+        // The process left sharing (share_leave_locked), until its next program: it looks nothing up
+        // in the index and translates nothing into the shared banks.
+        int out;
+        // The program's images are yet to be recorded (share_scan_images_locked): from execve until
+        // the first block is looked for, when the loader has laid them out and nothing changed them.
+        int scan_images;
+        X86ShareFingerprint fingerprint;
+        uint32_t fingerprint_number; // in the index; 0 until a block needs it
+        int fingerprint_refused;     // the index has no room for it
+        // The code this process may share, by guest address (ShareRecord): sorted, disjoint.
+        struct ShareRecord *records;
+        size_t record_count, record_capacity;
+        // Sites of shared code this process asks the engine to link no more (share_quiet).
+        uintptr_t quiet[4096];
+        // Where block_holding_locked describes a block of a shared bank the process has no record of.
+        X86Block found;
+    } share;
 } engine;
 
 // The engine's records come from the heap; metadata_bytes counts what they hold.
@@ -212,20 +246,23 @@ static void write_header(unsigned char *bank) {
         [X86_STUB_LEARN] = (uintptr_t)x86_64_shadow_learn_trampoline,
     };
     _Static_assert(X86_BANK_TABLE_SLOT + 8 <= X86_BANK_HEADER_BYTES, "bank header");
-    bank = writable(bank, X86_BANK_HEADER_BYTES);
+    unsigned char header[X86_BANK_HEADER_BYTES] = {0};
     for (size_t i = 0; i < X86_STUB_COUNT; ++i) {
-        unsigned char *stub = bank + i * X86_STUB_BYTES;
+        unsigned char *stub = header + i * X86_STUB_BYTES;
         static const unsigned char jump[6] = {0xff, 0x25, 0, 0, 0, 0};
         memcpy(stub, jump, sizeof(jump));
         memcpy(stub + 6, &targets[i], 8);
         stub[14] = stub[15] = 0xcc;
     }
     const uintptr_t table = (uintptr_t)engine.table;
-    memcpy(bank + X86_BANK_TABLE_SLOT, &table, sizeof(table));
+    memcpy(header + X86_BANK_TABLE_SLOT, &table, sizeof(table));
     const uint64_t empty = X86_TABLE_EMPTY_KEY;
-    memcpy(bank + X86_BANK_EMPTY_HEADER, &empty, sizeof(empty));
+    memcpy(header + X86_BANK_EMPTY_HEADER, &empty, sizeof(empty));
     const uint64_t shared = engine.shared_cells;
-    memcpy(bank + X86_BANK_SHARED_CELLS, &shared, sizeof(shared));
+    memcpy(header + X86_BANK_SHARED_CELLS, &shared, sizeof(shared));
+    // A header that is right already stays as it is: a shared bank's at execve, which a fork child
+    // need then not make its own (X86ShadowHost.writable_code).
+    if (memcmp(bank, header, sizeof(header))) memcpy(writable(bank, sizeof(header)), header, sizeof(header));
 }
 
 // Whether more than one thread is listed (runs the process's code) is what each bank's
@@ -331,7 +368,7 @@ static long adopt_bank(void *mem, uintptr_t home) {
 
 // Adds a new, empty bank whose home is `hint`, preferably near it. Returns its index, or -1.
 static long open_bank(uintptr_t hint_addr) {
-    if (engine.bank_count >= engine.bank_limit) return -1;
+    if (engine.bank_count - engine.share.count >= engine.bank_limit) return -1;
     void *mem = allocate_bank(hint_addr);
     if (!mem) return -1;
     return adopt_bank(mem, hint_addr);
@@ -343,11 +380,11 @@ static int bank_has_space(size_t index) {
 }
 
 // The newest of the banks whose home is nearest guest_rip, -1 when there is none. Banks being
-// emptied for reuse take nothing.
+// emptied for reuse take nothing, and the shared banks take only shared code (share_reserve_locked).
 static long nearest_bank(uint64_t guest_rip) {
     long best = -1;
     uint64_t best_distance = 0;
-    for (size_t i = 0; i < engine.bank_count; ++i) {
+    for (size_t i = engine.share.count; i < engine.bank_count; ++i) {
         uint64_t home = engine.bank_home[i], distance = guest_rip > home ? guest_rip - home : home - guest_rip;
         if (!engine.bank_retired[i] && (best < 0 || distance <= best_distance)) {
             best = (long)i;
@@ -364,7 +401,7 @@ static long nearest_bank(uint64_t guest_rip) {
 static long bank_for(uint64_t guest_rip) {
     long best = nearest_bank(guest_rip), roomy = -1;
     uint64_t roomy_distance = 0;
-    for (size_t i = 0; i < engine.bank_count; ++i) {
+    for (size_t i = engine.share.count; i < engine.bank_count; ++i) {
         if (engine.bank_retired[i]) continue;
         uint64_t home = engine.bank_home[i];
         uint64_t distance = guest_rip > home ? guest_rip - home : home - guest_rip;
@@ -377,7 +414,7 @@ static long bank_for(uint64_t guest_rip) {
     long opened = -1;
     if (best < 0) {
         opened = open_bank((uintptr_t)guest_rip);
-    } else if (engine.bank_count < engine.bank_limit) {
+    } else if (engine.bank_count - engine.share.count < engine.bank_limit) {
         uintptr_t full = (uintptr_t)engine.banks[best], home = engine.bank_home[best];
         void *mem = engine.host.allocate_code(full + X86_BANK_BYTES, X86_BANK_BYTES);
         if (!mem && full >= X86_BANK_BYTES) mem = engine.host.allocate_code(full - X86_BANK_BYTES, X86_BANK_BYTES);
@@ -604,6 +641,10 @@ GuestVdsoCounter x86_shadow_vdso_counter(const X86InsnPolicy *policy, uint64_t (
     }
 }
 
+static void share_start(void);
+static void share_reset_locked(void);
+static void share_quiet_clear(void);
+
 // The engine's lock, as a thread that waits for another's translation lets go of it
 // (engine/shadow/translation.h): the memory's lock stays held (translate_locked).
 static int try_engine_mutex(void *unused) { return (void)unused, kernel_mutex_trylock(&engine.lock); }
@@ -635,7 +676,8 @@ int x86_shadow_init(const X86ShadowHost *host) {
     engine.bank_limit = X86_MAX_BANKS;
     engine.bank_code_limit = X86_BANK_BYTES;
     engine.epoch = 1;
-    // ELFRUN_SHADOW_BANKS=COUNT[:BYTES], for tests: at most COUNT banks (at least 2), each with at
+    // ELFRUN_SHADOW_BANKS=COUNT[:BYTES], for tests: at most COUNT banks of the process's own (the
+    // shared banks are the instance's, and not counted; at least 2), each with at
     // most BYTES of code, so that a test runs out of code space soon.
     const char *limit = getenv("ELFRUN_SHADOW_BANKS");
     if (limit && *limit) {
@@ -661,6 +703,7 @@ int x86_shadow_init(const X86ShadowHost *host) {
     // Before anything is translated (x86_table_index).
     x86_64_table_hash_select(1);
     if (allocate_tables()) return -1;
+    if (engine.host.shared) share_start();
     if (engine.host.write_guest) watch_ops.write_through = watch_write_through;
     shadow_watch_init(&engine.watch, &watch_ops, NULL, engine.host.memory, X86_PAGE_SIZE);
     // ELFRUN_SHADOW_CHECKED=0: no page is checked (engine/shadow/watch.h), whatever the guest does.
@@ -683,11 +726,12 @@ void x86_shadow_thread_init(X86ThreadState *state, void *dispatch_sp, uint64_t r
     // A state the engine lists (execve) stays listed.
     X86ThreadState *next = state->next_thread;
     int listed = state->listed;
-    X86CodeSpace space = state->space;
+    X86CodeSpace space = state->space, shared_space = state->shared_space;
     memset(state, 0, sizeof(*state));
     state->next_thread = next;
     state->listed = listed;
     state->space = space;
+    state->shared_space = shared_space;
     state->dispatch_sp = dispatch_sp;
     state->saved_rflags = 0x202;
     state->segment_selectors[1] = 0x33;
@@ -729,7 +773,7 @@ void x86_shadow_thread_clone(X86ThreadState *child, const X86ThreadState *parent
     child->running = 0;
     child->next_thread = NULL;
     child->listed = 0;
-    child->space = (X86CodeSpace){0}; // the parent's to fill
+    child->space = child->shared_space = (X86CodeSpace){0}; // the parent's to fill
     child->task = NULL; // the host's to give
 }
 
@@ -765,6 +809,8 @@ void x86_shadow_thread_alone(X86ThreadState *state) {
     engine.threads = NULL;
     engine.diverting = 0; // the other threads are not in the child
     if (state) state->diverted = 0;
+    // The parent goes on filling the thread's shared code space: the child takes its own.
+    if (state) state->shared_space = (X86CodeSpace){0};
     if (state && state->listed) {
         state->next_thread = NULL;
         engine.threads = state;
@@ -920,6 +966,8 @@ static X86Block *record_block(uint64_t guest_rip, size_t guest_bytes, uintptr_t 
     b->transient = 0;
     b->forgotten = 0;
     b->single = 0;
+    b->shared = 0;
+    b->region = 0;
     b->source = NULL;
     if (index_block(b)) {
         free_record(b, sizeof(*b));
@@ -1098,6 +1146,36 @@ static void name_block(uintptr_t code, uint64_t guest_rip, const X86TranslateRes
     }
 }
 
+enum { X86_LONGEST_INSN = 15 };
+
+// Shared translations ("Shared translations", below): where a block the process shares goes, its
+// region and where the region's code ends.
+typedef struct {
+    uint32_t region;
+    uint64_t end;
+    // The head of the block's bucket in the index when the process found the block missing there
+    // (share_adopt_locked): publishing it looks again only when another entry joined the bucket.
+    uint32_t head;
+} ShareTarget;
+// Whether the block at guest_rip, which the process does not have, is code it shares, and where.
+static int share_target_locked(X86ThreadState *state, uint64_t guest_rip, ShareTarget *target);
+// The instance's shared banks or its index are full: the process leaves sharing.
+static void share_quit_locked(void);
+// The block at guest_rip of `target` from the index, when another process translated it; NULL when
+// none did.
+static X86Block *share_adopt_locked(uint64_t guest_rip, ShareTarget *target);
+// Makes the thread's shared code space one with room for a translation: 0, or 1 when the shared
+// banks have no room left (the process publishes nothing more). What was left of the space before
+// stays unused: the instance never hands out the same bytes twice.
+static int share_reserve_locked(X86CodeSpace *space);
+// The block the thread translated at guest_rip of `target` into its shared code space (`res`): its
+// code goes into place, then into the index; or, when another process published the same block
+// meanwhile, the thread keeps that one, and its own translation goes. NULL when the process has no
+// memory for the block's record, or (*full) when the index is full: the block is then the
+// process's own to translate.
+static X86Block *share_publish_locked(X86CodeSpace *space, uint64_t guest_rip, const ShareTarget *target,
+                                      const X86TranslateResult *res, int *full);
+
 // ---- Translating outside the lock --------------------------------------------------------------
 //
 // A thread translates with the engine's lock let go, so that threads that need new code at once
@@ -1156,12 +1234,28 @@ static X86Block *translate_locked(X86ThreadState *state, uint64_t guest_rip, int
     size_t avail = 0;
     unsigned perms = 0;
     uint64_t start = x86_rip_address(guest_rip); // the guest bytes' address (block_start)
-    int reserved = reserve_locked(&state->space, start);
+    // Code every process of the instance has the same: from the index, when another process
+    // translated it, else into the thread's shared code space, while the shared banks have room.
+    ShareTarget target;
+    int shared = share_target_locked(state, guest_rip, &target);
+    if (shared) {
+        X86Block *b = share_adopt_locked(guest_rip, &target);
+        if (b) return b;
+        // The instance has no room for more: the process leaves sharing (share_quit_locked), with the
+        // locks let go meanwhile, and looks again.
+        if (__atomic_load_n(&engine.share.area->full, __ATOMIC_ACQUIRE) || share_reserve_locked(&state->shared_space)) {
+            share_quit_locked();
+            return NULL;
+        }
+    }
+    int reserved = shared ? 0 : reserve_locked(&state->space, start);
     if (reserved > 0 && recycle_locked()) return NULL;
     if (reserved || !exec_region(guest_rip, &avail, &perms)) {
         *failed = 1;
         return NULL;
     }
+    // A shared block ends with its region: the bytes after it may be another's in another process.
+    if (shared && avail > target.end - start) avail = (size_t)(target.end - start);
     // Shared code can change through another mapping, so it is never immutable.
     int immutable = !(perms & (GUEST_WRITE | GUEST_SHARED));
     // Shared code: the writable views of the pages it may come from are watched (by object where the
@@ -1191,7 +1285,7 @@ static X86Block *translate_locked(X86ThreadState *state, uint64_t guest_rip, int
     // An instruction restarted after it wrote the code after it in its block: it runs alone, once.
     int single = state->single_rip == guest_rip;
     if (single) state->single_rip = 0, transient = 1;
-    X86CodeSpace *space = &state->space;
+    X86CodeSpace *space = shared ? &state->shared_space : &state->space;
     size_t bank_idx = space->bank;
     X86TranslateRequest req = block_request(bank_idx, space->code, guest_rip, avail, immutable, checked);
     req.single_instruction = single;
@@ -1220,6 +1314,24 @@ static X86Block *translate_locked(X86ThreadState *state, uint64_t guest_rip, int
         if (!bad) free(res.code);
         *failed = bad && !again;
         return NULL;
+    }
+    // A block whose last instruction may have been cut short by its region's end (an instruction is
+    // at most X86_LONGEST_INSN bytes): the translator ends it there, or makes the instruction a
+    // SIGILL, where another process may have bytes past the end that continue it. Such a block is the
+    // process's own, translated again for it alone.
+    if (shared && start + res.guest_bytes + X86_LONGEST_INSN > target.end) {
+        free(res.code);
+        state->private_rip = guest_rip;
+        return NULL;
+    }
+    if (shared) {
+        int full;
+        X86Block *b = share_publish_locked(space, guest_rip, &target, &res, &full);
+        free(res.code);
+        // An index that filled up meanwhile: the process leaves sharing and looks again.
+        if (full) share_quit_locked();
+        *failed = !b && !full;
+        return b;
     }
 
     // The block goes where it was translated for, the start of the code space, which had room.
@@ -1285,10 +1397,11 @@ static X86Block *translate_locked(X86ThreadState *state, uint64_t guest_rip, int
 // reported as not at a guest instruction (find_instruction).
 
 // The oldest of the banks that are not retired, by serial (ShadowCodeBank.serial: they grow as banks
-// are opened, retired and reused), -1 when there is none.
-static long oldest_bank(const ShadowCodeSpaces *spaces, const unsigned char *retired) {
+// are opened, retired and reused), -1 when there is none. The shared banks, the first `shared`, are
+// never reused.
+static long oldest_bank(const ShadowCodeSpaces *spaces, const unsigned char *retired, size_t shared) {
     long oldest = -1;
-    for (size_t i = 0; i < spaces->bank_count; ++i)
+    for (size_t i = shared; i < spaces->bank_count; ++i)
         if (!retired[i] && (oldest < 0 || spaces->banks[i].serial < spaces->banks[oldest].serial)) oldest = (long)i;
     return oldest;
 }
@@ -1314,19 +1427,40 @@ static int in_retired(uintptr_t address) {
     return 0;
 }
 
-// Points every cell that points into a bank being emptied, of the banks that are not, to its own
-// bank's empty header.
-static void empty_retired_cells_locked(void) {
-    for (size_t i = 0; i < engine.bank_count; ++i) {
-        if (engine.bank_retired[i]) continue;
+static size_t share_cells_used(size_t bank);
+
+// Points every cell that points to code `gone` names, of the banks it does not name (and of the
+// shared banks too unless `private_only`), to its own bank's empty header: the cells of the bank's
+// code spaces, and of a shared bank all the instance handed out, which this process's code may
+// have written (a shared block's cell is the process's own, and may lead to its private code).
+static void empty_cells_locked(int (*gone)(uintptr_t address), int private_only) {
+    for (size_t i = private_only ? engine.share.count : 0; i < engine.bank_count; ++i) {
         unsigned char *bank = engine.banks[i];
+        if (gone((uintptr_t)bank)) continue;
         uintptr_t empty = (uintptr_t)bank + X86_BANK_EMPTY_HEADER;
-        for (size_t at = X86_BANK_BYTES - engine.spaces.banks[i].cells; at < X86_BANK_BYTES; at += 8) {
+        size_t cells = i < engine.share.count ? share_cells_used(i) : engine.spaces.banks[i].cells;
+        // Of a shared bank, only the pages this process wrote: the others are the template's, empty.
+        enum { PAGES = X86_SHARED_CELL_BYTES / X86_PAGE_SIZE };
+        unsigned char written[PAGES];
+        size_t pages = cells / X86_PAGE_SIZE;
+        if (i < engine.share.count &&
+            (pages > PAGES || engine.share.banks->written_cells((uintptr_t)bank + X86_BANK_BYTES - cells, pages, written)))
+            memset(written, 1, PAGES);
+        for (size_t at = X86_BANK_BYTES - cells; at < X86_BANK_BYTES; at += 8) {
+            size_t page = (at - (X86_BANK_BYTES - cells)) / X86_PAGE_SIZE;
+            if (i < engine.share.count && !written[page]) {
+                at += X86_PAGE_SIZE - 8;
+                continue;
+            }
             uintptr_t *cell = (uintptr_t *)(bank + at);
-            if (in_retired(__atomic_load_n(cell, __ATOMIC_RELAXED))) __atomic_store_n(cell, empty, __ATOMIC_RELEASE);
+            if (gone(__atomic_load_n(cell, __ATOMIC_RELAXED))) __atomic_store_n(cell, empty, __ATOMIC_RELEASE);
         }
     }
 }
+
+// Points every cell that points into a bank being emptied, of the banks that are not, to its own
+// bank's empty header.
+static void empty_retired_cells_locked(void) { empty_cells_locked(in_retired, 0); }
 
 // Empties the lookup table's entries for blocks in a bank being emptied.
 static void empty_retired_entries_locked(void) {
@@ -1435,7 +1569,7 @@ static int recycle_locked(void) {
         }
         return 1;
     }
-    long oldest = oldest_bank(&engine.spaces, engine.bank_retired);
+    long oldest = oldest_bank(&engine.spaces, engine.bank_retired, engine.share.count);
     if (oldest < 0) return 0;
     size_t freed = 0;
     engine.bank_retired[oldest] = 1;
@@ -1458,6 +1592,592 @@ static int recycle_locked(void) {
     if (engine.host.trace)
         fprintf(stderr, "elfrun-x86-shadow: bank %ld emptied for reuse (%zu bytes)\n", oldest, freed);
     return 1;
+}
+
+// ---- Shared translations (refactor/27-shared-translations.md) ---------------------------------------
+//
+// Code that is the same in every process of the instance that maps it is translated once for all
+// of them, into the shared banks (x86_64.h, X86SharedBanks), and the instance's index says where
+// each of its blocks is (x86_64_share.h). A process that misses a block looks there before it
+// translates it, and takes the block from there when another process translated it already (it
+// adopts it); one that translates such a block puts it there.
+//
+// What is the same everywhere. A block is shared only when all of its bytes lie in a region
+// (x86_64_share.h): code mapped from a program image (core/mm/image.h), or privately from a file
+// that was settled as it was mapped (x86_shadow_mapped_file); executable, not writable, and
+// unchanged since it was mapped. The process records such code as it is mapped (ShareRecord), the
+// program's images once the loader laid them out (share_scan_images_locked), and forgets every part
+// that any change of memory touches (share_changed_locked) until something is mapped there anew:
+// that is the engine's taint of a page. A process joins a region whole, the first time it looks
+// one of its blocks up (share_join_locked): from then on any of the region's blocks may run in it,
+// whoever translated them. Everything else the process translates for itself, as it does checked,
+// transient and single-step blocks, 32-bit code, and all of its code once it left sharing.
+//
+// What is written into shared code. Translated code changes after it is published (links, inline
+// sites), and what changes in shared code changes for every process. So a branch of a shared block
+// is linked only to a shared block of the same region (share_link_locked, learn_site): the target
+// is then the same translation at the same address in every process that runs the branch. A
+// direct branch to another region or to a block the process keeps to itself is not linked, and the
+// process asks the engine no more for it (share_quiet). An inline site whose first target is in
+// another region (a call through the PLT, for one) compares no more, for every process, as a site
+// of many targets does: the miss counts and skipped compares are heuristics, which any process may
+// write; the site then goes to its cell. One whose first target is the process's own code is left
+// alone, and asks this process's engine no more, so that one process does not turn a site off for
+// all. A shared block's key is never emptied: a process that may not run its shared blocks any more
+// leaves sharing whole ("Leaving", below). Each write is one aligned store, as every write to code
+// that runs is, under the instance's lock word, which the engine only tries (it holds its own lock
+// already; a site that finds it taken asks again later).
+//
+// Where the code goes. A thread translates shared code into a shared code space of its own
+// (X86ThreadState.shared_space), cut from what the instance hands out (share_reserve_locked), and
+// publishes the block once its code is in place; when another process published the same block
+// meanwhile, the thread adopts that one and its own translation goes. What is handed out stays
+// used for as long as the instance lives: what a thread does not fill is lost with its thread, its
+// program or the process's sharing, which costs address space only (a page of the banks takes memory
+// once written). The cells of a shared block are each process's own, at the same address in all of
+// them: the instance's template holds every one empty (X86SharedBanks.cells_template), whole pages,
+// filled as they are handed out, so that a process finds them so wherever another's link leads it.
+
+static int rel32_to(uintptr_t field, uintptr_t target, int32_t *orig_rel32, int32_t *rel32);
+
+// Code this process may share: one region (key) as this process maps it.
+typedef struct ShareRecord {
+    X86ShareRegionKey key; // what it is; key.start and key.end are its guest addresses
+    uint32_t region;       // its number in the index once the process joined it, 0 before
+    int refused;           // it cannot be joined (the index is full, or it is not as recorded)
+} ShareRecord;
+
+static int in_shared(uintptr_t address) {
+    return engine.share.count && address - engine.share.banks->base < engine.share.count * X86_BANK_BYTES;
+}
+
+static size_t share_cells_used(size_t bank) {
+    return __atomic_load_n(&engine.share.area->banks[bank].cells, __ATOMIC_RELAXED);
+}
+
+// The index of the first record that ends after `address`.
+static size_t record_after(uint64_t address) {
+    size_t low = 0, high = engine.share.record_count;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        if (engine.share.records[middle].key.end <= address) low = middle + 1;
+        else high = middle;
+    }
+    return low;
+}
+
+static ShareRecord *record_at(uint64_t address) {
+    size_t at = record_after(address);
+    ShareRecord *record = at < engine.share.record_count ? &engine.share.records[at] : NULL;
+    return record && record->key.start <= address ? record : NULL;
+}
+
+// Whether two records are of the same bytes at the same place (their extents aside).
+static int same_content(const X86ShareRegionKey *a, const X86ShareRegionKey *b) {
+    return a->kind == b->kind && !memcmp(a->identity, b->identity, sizeof(a->identity)) && a->origin == b->origin;
+}
+
+// Whether `record`, which the process has not joined, may grow by `key`, of the same bytes next to it.
+static int joins(const ShareRecord *record, const X86ShareRegionKey *key) {
+    return !record->region && !record->refused && same_content(&record->key, key);
+}
+
+// Records `key`, which no record overlaps. A record of the same bytes at the same place right before
+// or after it, which the process has not joined, takes it in: one region, as two mappings of
+// neighbouring parts of a file, or a mapping split by a change elsewhere, are where the guest's
+// memory is one region, which a block may span. Without memory for it, its code is not shared.
+static void add_record_locked(const X86ShareRegionKey *key) {
+    if (key->start >= key->end) return;
+    size_t next = record_after(key->start);
+    ShareRecord *before = next ? &engine.share.records[next - 1] : NULL;
+    ShareRecord *after = next < engine.share.record_count ? &engine.share.records[next] : NULL;
+    if (before && before->key.end == key->start && joins(before, key)) {
+        before->key.end = key->end;
+        if (after && after->key.start == key->end && joins(after, key)) {
+            before->key.end = after->key.end;
+            memmove(after, after + 1, (engine.share.record_count - next - 1) * sizeof(ShareRecord));
+            --engine.share.record_count;
+        }
+        return;
+    }
+    if (after && after->key.start == key->end && joins(after, key)) {
+        after->key.start = key->start;
+        return;
+    }
+    if (engine.share.record_count == engine.share.record_capacity) {
+        size_t capacity = engine.share.record_capacity ? 2 * engine.share.record_capacity : 64;
+        ShareRecord *records = realloc(engine.share.records, capacity * sizeof(*records));
+        if (!records) return;
+        engine.stats.metadata_bytes += (capacity - engine.share.record_capacity) * sizeof(*records);
+        engine.share.records = records;
+        engine.share.record_capacity = capacity;
+    }
+    size_t at = record_after(key->start);
+    memmove(&engine.share.records[at + 1], &engine.share.records[at],
+            (engine.share.record_count - at) * sizeof(ShareRecord));
+    engine.share.records[at] = (ShareRecord){.key = *key};
+    ++engine.share.record_count;
+}
+
+// What of the records lies in [start, end) goes. A record that straddles a bound keeps its part
+// outside, a region of its own: the same bytes, mapped where they were.
+static void trim_records_locked(uint64_t start, uint64_t end) {
+    size_t first = record_after(start), last = first;
+    while (last < engine.share.record_count && engine.share.records[last].key.start < end) ++last;
+    if (first == last) return;
+    X86ShareRegionKey left = engine.share.records[first].key, right = engine.share.records[last - 1].key;
+    memmove(&engine.share.records[first], &engine.share.records[last],
+            (engine.share.record_count - last) * sizeof(ShareRecord));
+    engine.share.record_count -= last - first;
+    left.end = start;
+    right.start = end;
+    if (left.start < left.end) add_record_locked(&left);
+    if (right.start < right.end) add_record_locked(&right);
+}
+
+// The program's images as the loader laid them out, which nothing has changed since: each region of
+// a private mapping of an image that is executable and not writable.
+static void share_scan_images_locked(void) {
+    engine.share.scan_images = 0;
+    const GuestMemory *memory = engine.host.memory;
+    for (size_t i = 0; memory->objects && i < memory->region_count; ++i) {
+        const GuestRegion *r = &memory->regions[i];
+        KernelObjectKey object;
+        if (!(r->permissions & GUEST_EXEC) || (r->permissions & (GUEST_WRITE | GUEST_SHARED)) ||
+            !kernel_object_valid(r->object) || kernel_object_key(memory->objects, r->object, &object) ||
+            object.kind != KERNEL_OBJECT_IMAGE)
+            continue;
+        X86ShareRegionKey key = {.kind = X86_SHARE_IMAGE, .identity = {object.key[0], object.key[1]},
+                                 .origin = r->start.value - r->offset, .start = r->start.value,
+                                 .end = r->start.value + r->size};
+        trim_records_locked(key.start, key.end);
+        add_record_locked(&key);
+    }
+}
+
+void x86_shadow_mapped_file(uint64_t start, uint64_t size, uint64_t offset, const X86FileIdentity *file) {
+    if (!engine.share.count || !size || start + size < start) return;
+    lock_engine(NULL);
+    if (!engine.share.out) {
+        X86ShareRegionKey key = {
+            .kind = X86_SHARE_FILE,
+            .identity = {file->dev, file->ino, file->size, (uint64_t)file->mtime_sec, (uint64_t)file->mtime_nsec,
+                         (uint64_t)file->ctime_sec, (uint64_t)file->ctime_nsec},
+            .origin = start - offset, .start = start, .end = start + size,
+        };
+        trim_records_locked(key.start, key.end);
+        add_record_locked(&key);
+    }
+    kernel_mutex_unlock(&engine.lock);
+}
+
+// Joins the region of `record`: all of it is mapped as it was recorded, and it gets its number in
+// the index. 1, or 0 when it cannot be shared.
+static int share_join_locked(ShareRecord *record) {
+    const GuestMemory *memory = engine.host.memory;
+    size_t index = engine.last_region;
+    for (uint64_t at = record->key.start; at < record->key.end;) {
+        if (!guest_memory_region_near(memory, at, &index)) return 0;
+        const GuestRegion *r = &memory->regions[index];
+        if (!(r->permissions & GUEST_EXEC) || (r->permissions & (GUEST_WRITE | GUEST_SHARED))) return 0;
+        at = r->start.value + r->size;
+    }
+    uint32_t number = x86_share_find_region(engine.share.area, &record->key);
+    if (!number) {
+        engine.share.banks->lock();
+        number = x86_share_add_region(engine.share.area, &record->key);
+        engine.share.banks->unlock();
+    }
+    record->region = number;
+    return number != 0;
+}
+
+// What the translator's code depends on but a block's bytes and address (x86_64_share.h), as this
+// process's engine translates now.
+static void share_fingerprint_set(void) {
+    X86ShareFingerprint *f = &engine.share.fingerprint;
+    memset(f, 0, sizeof(*f));
+    f->format = X86_SHARE_FORMAT;
+    // As block_request makes them for shared code, which is immutable.
+    f->immutable = !engine.host.refresh_code;
+    f->frames_on_stack = engine.host.frames_on_stack != 0;
+    f->divert = !engine.host.refresh_code && engine.host.pause_thread;
+    f->poll_safe_points = engine.host.poll_safe_points && !f->divert;
+    f->table_hash = (uint8_t)x86_table_hash;
+    f->table_size = X86_TABLE_SIZE;
+    f->counting = X86_SHADOW_COUNTERS;
+#if X86_SHADOW_COUNTERS
+    f->counts = (uintptr_t)x86_64_site_counts;
+#endif
+    memcpy(f->actions, engine.host.policy.actions, sizeof(f->actions));
+    f->isa = engine.host.policy.isa;
+    engine.share.fingerprint_number = 0;
+    engine.share.fingerprint_refused = 0;
+}
+
+// The shared banks become the first banks again, which take only shared code: their code spaces are
+// cut by the instance (share_reserve_locked), never from engine.spaces, where they are full.
+static void share_add_banks(void) {
+    for (size_t i = 0; i < engine.share.count; ++i) {
+        long index = shadow_code_bank_add(&engine.spaces, (uintptr_t)engine.banks[i], X86_BANK_BYTES,
+                                          X86_SHARED_HEADER_BYTES, NULL);
+        // The first records are free (code_space.h): the shared banks take the first indexes.
+        if (index == (long)i) engine.spaces.banks[i].used = X86_BANK_BYTES;
+    }
+}
+
+// The shared banks, at x86_shadow_init: the instance's index takes this process's banks (every
+// process of the instance has the same: the host made them before its first fork), and each bank's
+// header is committed and written for this process. Without them, the process shares nothing.
+static void share_start(void) {
+    const X86SharedBanks *banks = engine.host.shared;
+    if (!banks->count || banks->count > X86_SHARED_MAX_BANKS || banks->area_bytes < sizeof(X86ShareArea)) return;
+    banks->lock();
+    int attached = !x86_share_attach(banks->area, banks->base, (uint32_t)banks->count, banks->token);
+    banks->unlock();
+    if (!attached) return;
+    for (size_t i = 0; i < banks->count; ++i) {
+        unsigned char *bank = (unsigned char *)(banks->base + i * X86_BANK_BYTES);
+        if (engine.host.commit_code(bank, X86_SHARED_HEADER_BYTES, 0)) return;
+        engine.banks[i] = bank;
+    }
+    engine.share.banks = banks;
+    engine.share.area = banks->area;
+    engine.share.count = banks->count;
+    share_add_banks();
+    for (size_t i = 0; i < banks->count; ++i) {
+        write_header(engine.banks[i]);
+        if (engine.host.name_code)
+            engine.host.name_code((uintptr_t)engine.banks[i], X86_BANK_HEADER_BYTES, "shadow.bank.0");
+    }
+    // Published after the banks: x86_shadow_steer reads them without the lock.
+    __atomic_store_n(&engine.bank_count, banks->count, __ATOMIC_RELEASE);
+    share_fingerprint_set();
+    engine.share.scan_images = 1;
+}
+
+// A new program (reset_all_locked): the process shares again, from its first block on; the shared
+// banks' headers are written for it and their cells are empty.
+static void share_reset_locked(void) {
+    if (!engine.share.count) return;
+    share_add_banks();
+    for (size_t i = 0; i < engine.share.count; ++i) {
+        write_header(engine.banks[i]);
+        engine.share.banks->reset_cells((uintptr_t)engine.banks[i] + X86_BANK_BYTES - X86_SHARED_CELL_BYTES,
+                                        X86_SHARED_CELL_BYTES);
+    }
+    engine.share.out = 0;
+    engine.share.record_count = 0;
+    engine.share.scan_images = 1;
+    share_quiet_clear();
+}
+
+static int share_target_locked(X86ThreadState *state, uint64_t guest_rip, ShareTarget *target) {
+    if (state->private_rip == guest_rip) {
+        state->private_rip = 0;
+        return 0;
+    }
+    if (!engine.share.count || engine.share.out || x86_rip_compat(guest_rip) || state->single_rip == guest_rip)
+        return 0;
+    if (engine.share.scan_images) share_scan_images_locked();
+    ShareRecord *record = record_at(guest_rip);
+    if (!record || record->refused) return 0;
+    if (!record->region && !share_join_locked(record)) {
+        record->refused = 1;
+        return 0;
+    }
+    if (!engine.share.fingerprint_number) {
+        if (engine.share.fingerprint_refused) return 0;
+        engine.share.banks->lock();
+        engine.share.fingerprint_number = x86_share_fingerprint(engine.share.area, &engine.share.fingerprint);
+        engine.share.banks->unlock();
+        engine.share.fingerprint_refused = !engine.share.fingerprint_number;
+        if (!engine.share.fingerprint_number) return 0;
+    }
+    *target = (ShareTarget){.region = record->region, .end = record->key.end};
+    return 1;
+}
+
+// Keeps the shared block of `target` at guest_rip that `entry` describes. NULL without memory.
+static X86Block *share_keep_locked(uint64_t guest_rip, const ShareTarget *target, const X86ShareEntry *entry) {
+    X86Block *b = record_block(guest_rip, entry->guest_bytes,
+                               engine.share.banks->base + entry->code + X86_BLOCK_HEADER_BYTES, entry->code_bytes, 1,
+                               0);
+    if (b) {
+        b->shared = 1;
+        b->region = target->region;
+    }
+    return b;
+}
+
+static X86Block *share_adopt_locked(uint64_t guest_rip, ShareTarget *target) {
+    const X86ShareEntry *entry = x86_share_find(engine.share.area, target->region, guest_rip,
+                                                engine.share.fingerprint_number, &target->head);
+    if (!entry || entry->guest_bytes > target->end - guest_rip) return NULL;
+    X86Block *b = share_keep_locked(guest_rip, target, entry);
+    if (b) ++engine.stats.shared_adopted;
+    return b;
+}
+
+static int share_reserve_locked(X86CodeSpace *space) {
+    if (shadow_code_space_fits(&engine.spaces, space, X86_MIN_CODE_BYTES, X86_SPACE_MIN_CELLS)) return 0;
+    *space = (X86CodeSpace){0};
+    X86ShareArea *area = engine.share.area;
+    engine.share.banks->lock();
+    for (size_t i = 0; i < engine.share.count && !space->serial; ++i) {
+        size_t code = area->banks[i].code, cells = area->banks[i].cells;
+        if (code < X86_SHARED_HEADER_BYTES) code = X86_SHARED_HEADER_BYTES;
+        if (code + X86_SPACE_CODE > X86_SHARED_CODE_END || cells + X86_SHARED_SPACE_CELLS > X86_SHARED_CELL_BYTES)
+            continue;
+        uintptr_t bank = (uintptr_t)engine.banks[i], top = bank + X86_BANK_BYTES - cells;
+        uintptr_t bottom = top - X86_SHARED_SPACE_CELLS;
+        // The page of the space's cells holds empty cells in the template before any block has a cell
+        // there.
+        unsigned char *template = engine.share.banks->cells_template(bottom, X86_SHARED_SPACE_CELLS);
+        const uintptr_t empty = bank + X86_BANK_EMPTY_HEADER;
+        for (size_t at = 0; at < X86_SHARED_SPACE_CELLS; at += sizeof(empty)) memcpy(template + at, &empty, sizeof(empty));
+        // Each count only grows, by one store: a holder that dies meanwhile loses what it took.
+        __atomic_store_n(&area->banks[i].code, (uint32_t)(code + X86_SPACE_CODE), __ATOMIC_RELAXED);
+        __atomic_store_n(&area->banks[i].cells, (uint32_t)(cells + X86_SHARED_SPACE_CELLS), __ATOMIC_RELAXED);
+        *space = (X86CodeSpace){.code = bank + code, .code_end = bank + code + X86_SPACE_CODE, .cells = top,
+                                .cells_end = bottom, .serial = engine.spaces.banks[i].serial, .bank = i};
+    }
+    if (!space->serial) __atomic_store_n(&area->full, 1, __ATOMIC_RELEASE);
+    engine.share.banks->unlock();
+    if (space->serial) engine.share.banks->prepare_code(space->code, space->code_end - space->code);
+    return !space->serial;
+}
+
+static X86Block *share_publish_locked(X86CodeSpace *space, uint64_t guest_rip, const ShareTarget *target,
+                                      const X86TranslateResult *res, int *full) {
+    uintptr_t base = engine.share.banks->base, code = space->code;
+    X86ShareEntry entry = {
+        .region = target->region & 0xffffff, .fingerprint = engine.share.fingerprint_number & 0xff,
+        .code = (uint32_t)(code - base), .code_bytes = (uint16_t)res->code_bytes,
+        .guest_bytes = (uint16_t)res->guest_bytes,
+    };
+    engine.share.banks->lock();
+    const X86ShareEntry *found = NULL;
+    if (!x86_share_unchanged(engine.share.area, target->region, guest_rip, entry.fingerprint, target->head))
+        found = x86_share_find(engine.share.area, target->region, guest_rip, entry.fingerprint, NULL);
+    if (!found) {
+        // The code first: a process may run it as soon as it finds the entry.
+        memcpy(writable((unsigned char *)code, res->code_bytes), res->code, res->code_bytes);
+        found = x86_share_publish(engine.share.area, guest_rip, &entry);
+        if (!found) __atomic_store_n(&engine.share.area->full, 1, __ATOMIC_RELEASE);
+    }
+    engine.share.banks->unlock();
+    *full = !found;
+    if (!found) return NULL;
+    int own = found->code == entry.code;
+    if (own) {
+        shadow_code_space_fill(space, (res->code_bytes + 15u) & ~(size_t)15u, 8 * res->cell_count);
+        ++engine.stats.blocks_translated;
+        ++engine.stats.shared_published;
+        if (engine.host.name_code) name_block(code, guest_rip, res);
+    }
+    X86Block *b = share_keep_locked(guest_rip, target, found);
+    if (b && !own) ++engine.stats.shared_adopted;
+    return b;
+}
+
+// The region of the shared block whose code holds `site`: this process's record of the block, or
+// the index's (a link another process wrote may have led the thread into a block this one never
+// looked up). 0 when there is none.
+static uint32_t share_site_region(uintptr_t site) {
+    const X86Block *b = indexed_block_at(site, 0);
+    if (b) return b->shared ? b->region : 0;
+    const X86ShareEntry *entry = x86_share_entry_at(engine.share.area, (uint32_t)(site - engine.share.banks->base));
+    return entry ? entry->region : 0;
+}
+
+// Whether guest_rip is code of region `region` as this process has it.
+static int share_in_region(uint64_t guest_rip, uint32_t region) {
+    const ShareRecord *record = record_at(guest_rip);
+    return record && record->region == region;
+}
+
+// Sites of shared code this process asks the engine nothing more for: a direct branch it may not
+// link, an inline site whose first target is its own code. Their translations go on to the lookup,
+// but to link them would be wrong for other processes, and so would be to stop them comparing. A
+// table read without the lock: a slot holds one site, and a site that lost its slot to another
+// asks again.
+static size_t quiet_slot(uintptr_t site) {
+    enum { SLOTS = sizeof(engine.share.quiet) / sizeof(engine.share.quiet[0]) };
+    _Static_assert((SLOTS & (SLOTS - 1)) == 0, "a power of two");
+    return (size_t)((site * UINT64_C(0x9e3779b97f4a7c15)) >> 40) & (SLOTS - 1);
+}
+
+static int share_quiet(uintptr_t site) {
+    return in_shared(site) && __atomic_load_n(&engine.share.quiet[quiet_slot(site)], __ATOMIC_RELAXED) == site;
+}
+
+static void share_quiet_add(uintptr_t site) {
+    __atomic_store_n(&engine.share.quiet[quiet_slot(site)], site, __ATOMIC_RELAXED);
+}
+
+static void share_quiet_clear(void) {
+    for (size_t i = 0; i < sizeof(engine.share.quiet) / sizeof(engine.share.quiet[0]); ++i)
+        __atomic_store_n(&engine.share.quiet[i], 0, __ATOMIC_RELAXED);
+}
+
+// A block of a shared bank that this process keeps no record of, for block_holding_locked: the
+// index's, which find_instruction translates again from the guest's bytes (its region's, which the
+// process joined: a link within the region led the thread there). NULL when there is none, and once
+// the process left sharing: its regions may have changed since, and the bytes with them (the blocks
+// it kept records of keep theirs, share_leave_locked).
+static const X86Block *share_block_at_locked(uintptr_t pc) {
+    if (!in_shared(pc) || engine.share.out) return NULL;
+    const X86ShareEntry *entry = x86_share_entry_at(engine.share.area, (uint32_t)(pc - engine.share.banks->base));
+    size_t avail;
+    unsigned permissions;
+    uint64_t rip = entry ? x86_share_rip(engine.share.area, entry) : 0;
+    if (!entry || !exec_region(rip, &avail, &permissions) || avail < entry->guest_bytes) return NULL;
+    engine.share.found = (X86Block){
+        .guest_rip = rip, .guest_bytes = entry->guest_bytes,
+        .shadow_pc = engine.share.banks->base + entry->code + X86_BLOCK_HEADER_BYTES, .code_bytes = entry->code_bytes,
+        .immutable = 1, .shared = 1, .region = entry->region,
+    };
+    ++engine.stats.shared_located;
+    return &engine.share.found;
+}
+
+// ---- Leaving ----------------------------------------------------------------------------------------
+//
+// A link in shared code cannot be undone for one process, so a process that may no longer run some
+// shared block (a change of its memory touched a region it joined) runs none any more
+// (refactor/27-shared-translations.md, section 5, as section 9 amends it):
+//
+// 1. It looks nothing up in the index and translates nothing into the shared banks any more: the
+//    threads' shared code spaces are taken back (a translation into one is made again, privately).
+// 2. Every way into shared code goes: its records of shared blocks leave the block buckets and the
+//    list of blocks (no lookup finds them), the lookup table's entries and the cells that lead
+//    there are emptied, and the links from its own code into shared blocks are undone. Its links in
+//    shared code are other processes' too: they stay, and so does what the process learned there.
+// 3. Its threads leave shared code. Each round empties the table and the cells again, advances the
+//    epoch and waits until no thread runs code of the one before, kicking those that do
+//    (wait_for_threads_locked, as recycle_locked does): a thread of that epoch may have found a
+//    shared block in a bucket before step 2 and put it back into the table, one of the next round's
+//    may have found that in the table and put it into a cell, and one of the round after may have
+//    loaded such a cell and run the block. Shared blocks keep their keys, so it takes a round for
+//    each.
+// 4. Its records of shared blocks go, once no thread can be reading one, and the shared cells it
+//    wrote are given back. Those of blocks with bytes in the change that made the process leave stay
+//    as forgotten blocks do (forget_block), with a copy of their bytes as they were, until the next
+//    program: a thread that faulted in one before it left and has yet to say where
+//    (find_instruction, which waits for the memory the change holds) finds the instruction in the
+//    bytes the code was made from.
+//
+// From then on the process translates its code for itself, until its next program; other processes
+// are not affected. A change of memory leaves with the memory locked for writing, so no thread
+// translates meanwhile.
+
+static void share_empty_ways_locked(void) {
+    uintptr_t from = engine.share.banks->base - (uintptr_t)engine.table;
+    for (size_t i = 0; i < X86_TABLE_SIZE * X86_TABLE_WAYS; ++i) {
+        uintptr_t entry = __atomic_load_n(&engine.table_entries[i], __ATOMIC_RELAXED);
+        if (entry && entry - from < engine.share.count * X86_BANK_BYTES)
+            __atomic_compare_exchange_n(&engine.table_entries[i], &entry, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    }
+    empty_cells_locked(in_shared, 1);
+}
+
+// [start, end): what changed (none for a process that leaves because the instance is full).
+static void share_leave_locked(uint64_t start, uint64_t end) {
+    if (engine.share.out) return; // another thread of the process leaves already
+    engine.share.out = 1;
+    ++engine.stats.shared_exits;
+    if (engine.host.trace) fprintf(stderr, "elfrun-x86-shadow: the process leaves shared code\n");
+    for (size_t i = 0; i < engine.share.count; ++i) shadow_code_bank_retire(&engine.spaces, i);
+    X86Block *leaving = NULL;
+    for (X86Block *b = engine.all_blocks, *next; b; b = next) {
+        next = b->next_all;
+        if (!b->shared) continue;
+        X86Block **slot = &engine.buckets[block_bucket(b->guest_rip)];
+        while (*slot != b) slot = &(*slot)->next_bucket;
+        __atomic_store_n(slot, b->next_bucket, __ATOMIC_RELEASE); // find_block_unlocked
+        if (b->prev_all) b->prev_all->next_all = b->next_all;
+        else engine.all_blocks = b->next_all;
+        if (b->next_all) b->next_all->prev_all = b->prev_all;
+        if (block_start(b) < end && block_start(b) + b->guest_bytes > start &&
+            (b->source = malloc(b->guest_bytes))) {
+            // Its bytes as they are now, which the change is yet to make (step 4).
+            memcpy(b->source, (const void *)(uintptr_t)block_start(b), b->guest_bytes);
+            b->forgotten = 1;
+            b->next_all = engine.forgotten;
+            engine.forgotten = b;
+        } else {
+            b->next_all = leaving;
+            leaving = b;
+        }
+    }
+    for (DirectPatch **slot = &engine.patches; *slot;) {
+        DirectPatch *p = *slot;
+        int32_t rel;
+        memcpy(&rel, (const void *)p->patch_site, 4);
+        if (in_shared(p->patch_site + 4 + (uintptr_t)(intptr_t)rel)) {
+            set_code32(p->patch_site, p->orig_rel32);
+            *slot = p->next;
+            free_record(p, sizeof(*p));
+        } else {
+            slot = &p->next;
+        }
+    }
+    engine.share.record_count = 0;
+    share_quiet_clear();
+    for (int round = 0; round < 3; ++round) {
+        share_empty_ways_locked();
+        uint64_t epoch = engine.epoch;
+        __atomic_store_n(&engine.epoch, epoch + 1, __ATOMIC_RELEASE);
+        wait_for_threads_locked(epoch);
+    }
+    free_blocks(&leaving);
+    for (size_t i = 0; i < engine.share.count; ++i)
+        engine.share.banks->reset_cells((uintptr_t)engine.banks[i] + X86_BANK_BYTES - X86_SHARED_CELL_BYTES,
+                                        X86_SHARED_CELL_BYTES);
+}
+
+static void share_quit_locked(void) {
+    if (engine.share.out) return;
+    __atomic_store_n(&engine.share.area->full, 1, __ATOMIC_RELEASE);
+    if (!engine.stats.shared_full && engine.host.trace)
+        fprintf(stderr, "elfrun-x86-shadow: the instance's shared banks are full: the process translates for "
+                        "itself from now on\n");
+    engine.stats.shared_full = 1;
+    // A branch of its shared code to code it can no longer share could not be linked, and would go
+    // to the engine every time: the process leaves sharing, and so links all of its code again.
+    share_leave_locked(0, 0);
+}
+
+// Guest memory [start, start + size) changes: what the records hold there goes, and the process
+// leaves sharing when it had joined one of them.
+static void share_changed_locked(uint64_t start, uint64_t size) {
+    uint64_t end = start + size < start ? UINT64_MAX : start + size;
+    for (size_t at = record_after(start); at < engine.share.record_count && engine.share.records[at].key.start < end;
+         ++at)
+        if (engine.share.records[at].region) {
+            share_leave_locked(start, end);
+            return;
+        }
+    trim_records_locked(start, end);
+}
+
+// Links the direct branch of shared code whose rel32 is at patch_site to block b when b is a shared
+// block of the branch's region: then b is the same translation at the same address in every process
+// that runs the branch. Otherwise this process asks no more (share_quiet).
+static void share_link_locked(uintptr_t patch_site, const X86Block *b) {
+    uint32_t region = share_site_region(patch_site);
+    if (!region || !b->shared || b->region != region) {
+        share_quiet_add(patch_site);
+        return;
+    }
+    if (!engine.share.banks->try_lock()) return;
+    int32_t orig_rel, new_rel;
+    if (rel32_to(patch_site, b->shadow_pc, &orig_rel, &new_rel)) {
+        set_code32(patch_site, new_rel);
+        ++engine.stats.direct_patches;
+    }
+    engine.share.banks->unlock();
 }
 
 // The block at guest_rip, translated if needed, for `state`. A guest fault when guest_rip is not
@@ -1562,10 +2282,15 @@ static int rel32_to(uintptr_t field, uintptr_t target, int32_t *orig_rel32, int3
     return *orig_rel32 != *rel32;
 }
 
-// Points the branch whose rel32 is at patch_site to block b, remembering how to undo it.
+// Points the branch whose rel32 is at patch_site to block b, remembering how to undo it. A branch of
+// shared code is linked only within its region, and never undone (share_link_locked).
 static void link_block(uintptr_t patch_site, const X86Block *b) {
     if (!b->immutable) return; // a mutable target can go away without its page being watched
     if (__atomic_load_n(&engine.diverting, __ATOMIC_SEQ_CST)) return; // x86_shadow_divert_threads
+    if (in_shared(patch_site)) {
+        share_link_locked(patch_site, b);
+        return;
+    }
     int32_t orig_rel, new_rel;
     if (!rel32_to(patch_site, b->shadow_pc, &orig_rel, &new_rel) ||
         add_patch(patch_site, orig_rel, block_start(b), b->guest_bytes))
@@ -1602,8 +2327,24 @@ static void skip_compare(uintptr_t learn_jump, uintptr_t link_jump) {
 // A site the engine diverted a thread out of (divert_locked) asks again, from A or from B's hit
 // stub: D stays, and B leads to the translation of D's target again where there is one; where
 // there is none, the compare is skipped.
-static void learn_site(uintptr_t learn_jump, uintptr_t link_jump, const X86Block *b) {
-    if (__atomic_load_n(&engine.diverting, __ATOMIC_SEQ_CST)) return; // x86_shadow_divert_threads
+//
+// A site of shared code (in_shared) learns, links and is relinked only to a shared block of its own
+// region (learn_choice); its other writes are heuristics, which any process makes. Each is made
+// under the instance's lock word, which the engine only tries: a site that finds it taken asks
+// again later.
+enum { LEARN_LINK, LEARN_SKIP, LEARN_QUIET };
+
+// What the site, of shared code of `region` (0: of the process's own code), does with target `to`:
+// link to it; stop comparing; or, at a site of shared code whose target is code of its own region
+// that this process keeps to itself, neither, and this process asks no more (share_quiet): another
+// process may link the site, and the site compares for it.
+static int learn_choice(uint32_t region, const X86Block *to) {
+    if (!region) return to && !to->transient && to->immutable ? LEARN_LINK : LEARN_SKIP;
+    if (to && to->shared && to->region == region) return LEARN_LINK;
+    return to && share_in_region(to->guest_rip, region) ? LEARN_QUIET : LEARN_SKIP;
+}
+
+static void learn_site_in(uintptr_t learn_jump, uintptr_t link_jump, const X86Block *b, uint32_t region) {
     const unsigned char *a = (const unsigned char *)learn_jump;
     int32_t a_rel, lookup_rel = (int32_t)(link_jump - learn_jump);
     memcpy(&a_rel, a + 1, 4);
@@ -1614,15 +2355,19 @@ static void learn_site(uintptr_t learn_jump, uintptr_t link_jump, const X86Block
     if (learned == (c.wide ? X86_INLINE_UNLEARNED : X86_INLINE_UNLEARNED_NARROW)) {
         int32_t orig_rel, new_rel;
         int64_t compare = -(int64_t)(b ? b->guest_rip : 0);
+        int choice = learn_choice(region, b);
         ++engine.stats.inline_sites;
-        if (b && !b->transient && b->immutable && (c.wide || (compare >= INT32_MIN && compare <= INT32_MAX)) &&
+        // A link in shared code is never undone (share_leave_locked): it has no DirectPatch.
+        if (choice == LEARN_LINK && (c.wide || (compare >= INT32_MIN && compare <= INT32_MAX)) &&
             rel32_to(link_jump + 1, b->shadow_pc, &orig_rel, &new_rel) &&
-            !add_patch(link_jump + 1, orig_rel, block_start(b), b->guest_bytes)) {
+            (region || !add_patch(link_jump + 1, orig_rel, block_start(b), b->guest_bytes))) {
             // D at a boundary of its size: one store, which the compare reads whole.
             if (c.wide) __atomic_store_n((int64_t *)(void *)writable((unsigned char *)c.d, 8), compare, __ATOMIC_RELAXED);
             else set_code32(c.d, (int32_t)compare);
             set_rel32(link_jump, new_rel);
             ++engine.stats.inline_links;
+        } else if (choice == LEARN_QUIET) {
+            share_quiet_add(learn_jump);
         } else {
             skip_compare(learn_jump, link_jump);
         }
@@ -1638,11 +2383,13 @@ static void learn_site(uintptr_t learn_jump, uintptr_t link_jump, const X86Block
         // cannot take its threads where the block has a hit stub (shadow_emit.c, emit_hit_stub).
         const X86Block *to = b && b->guest_rip == first ? b : find_block(first);
         int32_t orig_rel, new_rel;
-        if (to && !to->transient && to->immutable && rel32_to(link_jump + 1, to->shadow_pc, &orig_rel, &new_rel) &&
-            !add_patch(link_jump + 1, orig_rel, block_start(to), to->guest_bytes)) {
+        int choice = learn_choice(region, to);
+        if (choice == LEARN_LINK && rel32_to(link_jump + 1, to->shadow_pc, &orig_rel, &new_rel) &&
+            (region || !add_patch(link_jump + 1, orig_rel, block_start(to), to->guest_bytes))) {
             set_rel32(link_jump, new_rel);
         } else {
-            skip_compare(learn_jump, link_jump);
+            if (choice == LEARN_QUIET) share_quiet_add(learn_jump);
+            else skip_compare(learn_jump, link_jump);
             return;
         }
     }
@@ -1654,6 +2401,18 @@ static void learn_site(uintptr_t learn_jump, uintptr_t link_jump, const X86Block
     if (count >= SHADOW_INLINE_MISSES) {
         skip_compare(learn_jump, link_jump);
     }
+}
+
+static void learn_site(uintptr_t learn_jump, uintptr_t link_jump, const X86Block *b) {
+    if (__atomic_load_n(&engine.diverting, __ATOMIC_SEQ_CST)) return; // x86_shadow_divert_threads
+    if (!in_shared(learn_jump)) {
+        learn_site_in(learn_jump, link_jump, b, 0);
+        return;
+    }
+    uint32_t region = share_site_region(learn_jump);
+    if (!region || !engine.share.banks->try_lock()) return;
+    learn_site_in(learn_jump, link_jump, b, region);
+    engine.share.banks->unlock();
 }
 
 // The translation to continue the thread at, at state->saved_rip, linking the direct branch at
@@ -1725,6 +2484,8 @@ static uintptr_t continue_learning(X86ThreadState *state, uintptr_t patch_site, 
     // The epoch of the code the branch is in, which the thread ran since it last left the engine:
     // continue_unlocked, and leave_locked, give the thread the current one.
     uint64_t ran = state->epoch;
+    // A site of shared code this process may not link goes on to its target alone (share_quiet).
+    if (share_quiet(patch_site ? patch_site : learn_jump)) patch_site = learn_jump = 0;
     // The guest single-steps (its TF): a SIGTRAP after each instruction that ran with TF set at its
     // start, as Linux sends it for the CPU's #DB (si_addr the next instruction's), then the next
     // instruction alone (X86ThreadState.single_rip, X86TranslateRequest.step).
@@ -2018,7 +2779,8 @@ int x86_shadow_catch_exception(X86ThreadState *state, GuestContext *regs, const 
 // to find its instructions.
 // The block whose code holds host PC `pc`: a kept one, the transient one, or (`forgotten`) one
 // forgotten since a thread entered it that can be translated again (from the bytes it was made from,
-// X86Block.source, or the guest's code as it is now, which must still be there). Called with the
+// X86Block.source, or the guest's code as it is now, which must still be there); or a block of a
+// shared bank that this process keeps no record of (share_block_at_locked). Called with the
 // engine's lock held.
 static const X86Block *block_holding_locked(uintptr_t pc, int forgotten) {
     const X86Block *kept = indexed_block_at(pc, 0);
@@ -2030,7 +2792,7 @@ static const X86Block *block_holding_locked(uintptr_t pc, int forgotten) {
     unsigned perms;
     const X86Block *b = forgotten ? indexed_block_at(pc, 1) : NULL;
     if (b && (b->source || (exec_region(b->guest_rip, &avail, &perms) && avail >= b->guest_bytes))) return b;
-    return NULL;
+    return share_block_at_locked(pc);
 }
 
 // Translates `found` again, with the request that made it, for its instructions' boundaries and
@@ -2411,7 +3173,12 @@ static void invalidate_range(uint64_t start, size_t size) {
     unsigned code = holds_code(start, size);
     if (!watched && !code) return;
     lock_engine(NULL);
-    if (code) invalidate_range_locked(start, size, (code & HOLDS_FIXED_CODE) != 0);
+    if (code) {
+        // Code this process shares changes first: the process leaves sharing before any of its
+        // blocks would be forgotten (share_changed_locked).
+        share_changed_locked(start, size);
+        invalidate_range_locked(start, size, (code & HOLDS_FIXED_CODE) != 0);
+    }
     if (watched) shadow_watch_changed(&engine.watch, start, size, 1);
     kernel_mutex_unlock(&engine.lock);
 }
@@ -2439,13 +3206,16 @@ static void reset_all_locked(void) {
     engine.min_block_rip = 0;
     engine.max_block_end = 0;
     // The banks go whole: the next program opens its own near its code, and a process a host fork
-    // made copies none of the old ones' pages.
-    for (size_t i = 0; i < engine.bank_count; ++i) engine.host.release_code(engine.banks[i], X86_BANK_BYTES);
-    __atomic_store_n(&engine.bank_count, 0, __ATOMIC_RELEASE);
+    // made copies none of the old ones' pages. The shared banks are the instance's and stay; their
+    // headers are this process's again, and their cells empty.
+    for (size_t i = engine.share.count; i < engine.bank_count; ++i)
+        engine.host.release_code(engine.banks[i], X86_BANK_BYTES);
+    __atomic_store_n(&engine.bank_count, engine.share.count, __ATOMIC_RELEASE);
     shadow_code_spaces_reset(&engine.spaces);
     engine.stats.shadow_bytes_used = engine.stats.bank_bytes_reserved = engine.stats.bank_bytes_committed = 0;
     engine.reset_epoch = engine.epoch;
     __atomic_store_n(&engine.epoch, engine.epoch + 1, __ATOMIC_RELEASE);
+    share_reset_locked();
 }
 
 void x86_shadow_reset_all(void) {
@@ -2460,6 +3230,7 @@ void x86_shadow_reset_with_polling(int enabled) {
     shadow_watch_changed(&engine.watch, 0, UINT64_MAX, 1); // every watched page writable again
     reset_all_locked();
     engine.host.poll_safe_points = enabled;
+    share_fingerprint_set();
     kernel_mutex_unlock(&engine.lock);
 }
 
@@ -2557,6 +3328,8 @@ X86ShadowStats x86_shadow_stats(void) {
     stats.checked_pages = watch->checked;
     stats.translation_waits = engine.translations.stats.waits;
     stats.translation_retries = engine.translations.stats.retries;
+    for (size_t i = 0; i < engine.share.count; ++i)
+        stats.shared_bytes += __atomic_load_n(&engine.share.area->banks[i].code, __ATOMIC_RELAXED) + share_cells_used(i);
     kernel_mutex_unlock(&engine.lock);
     return stats;
 }
@@ -2569,7 +3342,8 @@ void x86_shadow_print_stats(void) {
             "object_drops=%llu traps=%llu lookups=%llu indirect_misses=%llu recycles=%llu "
             "inline_sites=%llu inline_links=%llu inline_skips=%llu diversions=%llu shadow_bytes=%llu "
             "bank_reserved=%llu bank_committed=%llu metadata_bytes=%llu table_bytes=%llu translation_waits=%llu "
-            "translation_retries=%llu checked_pages=%llu stale_entries=%llu\n",
+            "translation_retries=%llu checked_pages=%llu stale_entries=%llu shared_adopted=%llu "
+            "shared_published=%llu shared_exits=%llu shared_bytes=%llu shared_located=%llu shared_full=%llu\n",
             (unsigned long long)s.blocks_translated,
             (unsigned long long)s.direct_patches, (unsigned long long)s.invalidations,
             (unsigned long long)s.write_watch_faults, (unsigned long long)s.watch_replays,
@@ -2583,7 +3357,10 @@ void x86_shadow_print_stats(void) {
             (unsigned long long)s.bank_bytes_reserved, (unsigned long long)s.bank_bytes_committed,
             (unsigned long long)s.metadata_bytes, (unsigned long long)TABLE_ENTRY_BYTES,
             (unsigned long long)s.translation_waits, (unsigned long long)s.translation_retries,
-            (unsigned long long)s.checked_pages, (unsigned long long)s.stale_entries);
+            (unsigned long long)s.checked_pages, (unsigned long long)s.stale_entries,
+            (unsigned long long)s.shared_adopted, (unsigned long long)s.shared_published,
+            (unsigned long long)s.shared_exits, (unsigned long long)s.shared_bytes,
+            (unsigned long long)s.shared_located, (unsigned long long)s.shared_full);
 #if X86_SHADOW_COUNTERS
     // The counting build: how each kind of indirect branch found its target (shadow_emit.h).
     static const char *const kinds[X86_SITE_KINDS] = {"ret", "call", "jmp", "exit"};

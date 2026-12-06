@@ -104,10 +104,11 @@ typedef struct {
     KernelDescriptionStatus *status;
     Instance *instance;
     KernelHostReadySource readiness;
-    KernelWakeWatch udp_watch;
+    KernelWakeWatch watch;
     KernelWaiterQueue tcp_waiters;
     int64_t tcp_lifetime;
     _Atomic int tcp_attached;
+    _Atomic uint32_t dial_taken; // the dial whose connection this process's host socket is (KernelSocketDial)
 #ifndef _WIN32
     char local_name[GUEST_UNIX_PATH + 1];
     int32_t pair_creator;
@@ -133,6 +134,8 @@ int guest_socket_is_local(GuestFdResource resource) {
 }
 static int tcp_sync_transport(SocketObject *socket);
 static int tcp_activate_transport(SocketObject *socket);
+static int replace_handle(SocketObject *object, NativeSocket fresh);
+static int replace_handle_in(SocketObject *object, NativeSocket fresh, int relay_locked);
 static int tcp_park_transport(SocketObject *socket);
 
 uintptr_t guest_socket_handle(GuestFdResource resource) {
@@ -210,7 +213,7 @@ static void close_socket_description(GuestFdResource resource, int explicit_clos
     Instance *instance = socket->instance;
     if (instance && instance->fetch_socket && socket->file && instance->description_files)
         guest_description_forget(instance->description_files, socket->description.index, socket->file);
-    if (socket->udp_watch.point) kernel_wake_unwatch(instance->wake, &socket->udp_watch);
+    if (socket->watch.point) kernel_wake_unwatch(instance->wake, &socket->watch);
     if (socket_is_tcp(socket)) kernel_wq_destroy(&socket->tcp_waiters);
     kernel_host_ready_unregister(&socket->readiness);
     egress_free(socket);
@@ -226,6 +229,8 @@ static void close_socket_description(GuestFdResource resource, int explicit_clos
     if (!native_reserved && !tcp_hold) kernel_object_put(socket->description_objects, socket->description);
     kernel_shared_epoll_host_closed(instance, socket->description);
     if (!socket->description_objects || !kernel_object_live(socket->description_objects, socket->description)) {
+        int64_t dialed = socket->status ? atomic_exchange(&socket->state->dial.hold, 0) : 0;
+        if (dialed && instance->release_handle) instance->release_handle(instance, dialed);
         if (pinned && instance->reap_sockets) {
             if (may_linger) kernel_block_begin_current();
             instance->reap_sockets(instance);
@@ -457,6 +462,7 @@ static int inet_protocol(unsigned type) { return type == LINUX_DGRAM ? LINUX_UDP
 
 static uint32_t filter_stream_readiness(uintptr_t native, uint32_t ready, void *context);
 static int tcp_attach_transport(void *context);
+static int tcp_prepare_transport(void *context);
 
 static uint32_t udp_shutdown_ready(const KernelSocketState *state) {
     unsigned closed = atomic_load(&state->udp_shutdown);
@@ -468,8 +474,8 @@ static uint32_t udp_shutdown_ready(const KernelSocketState *state) {
 static int udp_latch_error(SocketObject *socket, int error) {
     int empty = 0;
     if (!atomic_compare_exchange_strong(&socket->state->udp_error, &empty, error)) return 0;
-    if (socket->udp_watch.point)
-        kernel_wake_notify(socket->instance->wake, socket->udp_watch.point, GUEST_EVENT_ERR);
+    if (socket->watch.point)
+        kernel_wake_notify(socket->instance->wake, socket->watch.point, GUEST_EVENT_ERR);
     return 1;
 }
 
@@ -526,10 +532,11 @@ static void socket_watch_ready(SocketObject *socket, unsigned kind) {
     if (socket_is_udp(socket)) filter = filter_udp_readiness;
     kernel_host_ready_register(instance, &socket->readiness, socket->description, (uintptr_t)socket->handle,
                                kind, filter, socket_is_udp(socket) ? (void *)socket : (void *)socket->state);
-    if (socket_is_tcp(socket) && instance->hold_guarded_handle)
-        kernel_host_ready_set_prepare(&socket->readiness, tcp_attach_transport, socket);
+    // Before the relay samples the host socket, it is made the description's current one: the
+    // broker's connection once a dial made it, the guarded transport once activated.
+    if (socket_is_tcp(socket)) kernel_host_ready_set_prepare(&socket->readiness, tcp_prepare_transport, socket);
     if (socket_is_udp(socket))
-        kernel_wake_watch(instance->wake, &socket->udp_watch, &socket->state->udp_changed);
+        kernel_wake_watch(instance->wake, &socket->watch, &socket->state->changed);
 }
 
 static void socket_description_created(void *obj, GuestFileDescription *file) {
@@ -968,6 +975,14 @@ static uint32_t tcp_refusal_ready(const KernelSocketState *state) {
 static uint32_t filter_stream_readiness(uintptr_t native, uint32_t ready, void *context) {
     KernelSocketState *state = context;
     if (atomic_load(&state->listening)) return ready;
+    // A dial's: nothing until it ends, then a failed connect's (dial_readiness); the host socket in
+    // its place is not connected to anything.
+    switch (atomic_load(&state->dial.state)) {
+    case KERNEL_SOCKET_DIAL_PENDING: return 0;
+    case KERNEL_SOCKET_DIAL_FAILED:
+        return GUEST_EVENT_OUT | GUEST_EVENT_HUP | (atomic_load(&state->dial.error) ? GUEST_EVENT_ERR : 0);
+    default: break;
+    }
     uint32_t refusal = tcp_refusal_ready(state);
     if (refusal) return refusal;
     uint8_t terminal = atomic_load(&state->tcp_close);
@@ -1111,7 +1126,15 @@ struct SocketEgress {
     size_t pending_size;
 };
 
+// Whether the host has made the connection of a stream socket whose connect is in progress
+// (KernelSocketState.connecting): writable without an error, which every host's poll says once the
+// connection is up, its send queue being empty until then. The host's getpeername alone is not
+// the answer everywhere: Wine gives the peer of a connection still in progress.
 static int native_stream_connected(const SocketObject *socket) {
+    short returned;
+    if (poll_handle(socket->handle, POLLOUT, 0, &returned) || !(returned & POLLOUT) ||
+        (returned & (POLLERR | POLLNVAL)))
+        return 0;
     struct sockaddr_storage peer;
     SocketLength length = sizeof(peer);
     return !getpeername(socket->handle, (struct sockaddr *)&peer, &length);
@@ -1124,9 +1147,11 @@ static int socket_handoff_ready(const SocketObject *socket) {
     if (socket->type == LINUX_DGRAM) return !egress || (egress->control == BAD_SOCKET && !egress->answers);
     if (socket->type != LINUX_STREAM) return 0;
     if (egress) return egress->state == EGRESS_READY && egress->replies == BAD_SOCKET;
-    // A direct socket can be inherited before bind. Its open description
-    // then carries a later bind or listen back to the other holders.
-    return !socket->state->connecting || socket->state->connected_stream || native_stream_connected(socket);
+    // A direct socket goes in any state, as Linux lets it: before bind (its open description then
+    // carries a later bind or listen back to the other holders), and with its connection in
+    // progress, which the host makes whoever holds it, and whose completion is the description's
+    // (KernelSocketState.connecting, connected_stream).
+    return 1;
 }
 
 static const KernelEgress *egress_handler(void) {
@@ -1380,6 +1405,191 @@ static int renew_handle(SocketObject *socket) {
     return 0;
 }
 
+// What connect_routed and connect_dialed return besides a call's result: the host socket is to
+// connect to the address itself; or the broker does not dial (it has no proxy of its own), so this
+// process makes the handshake (connect_proxied).
+enum { CONNECT_DIRECTLY = 1, CONNECT_IN_PROCESS = 2 };
+
+// ---- Dials by the broker ----------------------------------------------------------------------------
+// A TCP connection through the proxy is the description's (KernelSocketDial, core/net/dialer.h):
+// where the instance has a broker, the broker makes it, whichever process holds the description and
+// whether or not a call waits, and the description goes to other processes in any state. Each
+// holder takes the connection in place of its host socket once it is made; from then on the
+// socket is a plain host socket. Until then it is neither readable nor writable, and its waiters
+// sleep on the description's wake point, which the broker notifies.
+
+static unsigned dial_state(const SocketObject *socket) {
+    return socket_is_tcp(socket) ? atomic_load(&socket->state->dial.state) : KERNEL_SOCKET_DIAL_NONE;
+}
+
+// What a failed dial ended with, once (Linux's sk_err): 0 when the guest learned it already.
+static int dial_take_error(SocketObject *socket) { return atomic_exchange(&socket->state->dial.error, 0); }
+
+// Watches the description's wake point (KernelSocketState.changed) in this process.
+static void dial_watch(SocketObject *socket) {
+    if (!socket->watch.point) kernel_wake_watch(socket->instance->wake, &socket->watch, &socket->state->changed);
+}
+
+// A copy of the connection a dial made, from the broker: the description's socket, or its hold.
+static int dial_fetch(Instance *instance, KernelObjectId description, const KernelSocketDial *dial, int release,
+                      uintptr_t *native) {
+    int64_t hold = atomic_load(&dial->hold);
+    if (!hold) return instance->fetch_socket ? instance->fetch_socket(instance, description, native) : -LINUX_ENOSYS;
+    int64_t out;
+    int error = instance->fetch_handle(instance, hold, release, &out);
+    if (!error) *native = (uintptr_t)out;
+    return error;
+}
+
+// Whether `instance` can have the broker dial: it asks, and fetches what the broker made.
+static int dial_available(const Instance *instance) {
+    return instance && instance->dial && instance->wake && (instance->fetch_socket || instance->fetch_handle);
+}
+
+// The connection the broker made, in place of this process's host socket: once per dial. 1 when
+// it was taken now, 0 when there was nothing to take, or a negative errno. The readiness relay
+// calls it too, before it samples (tcp_prepare_transport), with its own lock held (`relay_locked`).
+static int dial_replace(SocketObject *socket, int relay_locked) {
+    uint32_t serial = atomic_load(&socket->state->dial.serial);
+    if (dial_state(socket) != KERNEL_SOCKET_DIAL_READY || atomic_load(&socket->dial_taken) == serial) return 0;
+    uintptr_t native;
+    int error = dial_fetch(socket->instance, socket->description, &socket->state->dial, 0, &native);
+    if (!error) error = replace_handle_in(socket, (NativeSocket)native, relay_locked);
+    if (error) return error;
+    atomic_store(&socket->dial_taken, serial);
+    return 1;
+}
+
+// dial_replace for a system call: the relay then samples the new host socket.
+static int dial_take(SocketObject *socket) {
+    int taken = dial_replace(socket, 0);
+    if (taken > 0) kernel_host_ready_refresh(&socket->readiness);
+    return taken < 0 ? taken : 0;
+}
+
+// Waits until the dial of `state` ends, on `watch` (watching its wake point), with the process locks
+// dropped as `socket`'s calls drop them. 0, -EAGAIN at `deadline`, or -EINTR for a signal the
+// thread must take first (the dial goes on).
+static int dial_wait_on(const GuestSockets *sockets, SocketObject *socket, Instance *instance, KernelWakeWatch *watch,
+                        KernelSocketState *state, int64_t deadline) {
+    _Atomic uint8_t *dialing = &state->dial.state; // a TCP connection's or a UDP association's
+    while (atomic_load(dialing) == KERNEL_SOCKET_DIAL_PENDING) {
+        if (deadline >= 0 && kernel_clock_monotonic_ns() >= deadline) return -LINUX_EAGAIN;
+        if (!may_wait()) return -LINUX_EINTR;
+        KernelThreadBlocker blocker;
+        kernel_blocker_init(&blocker);
+        KernelWaiter waiter = {.blocker = &blocker, .interest_mask = GUEST_EVENT_OUT};
+        kernel_wq_add(&watch->queue, &waiter);
+        kernel_wake_arm(instance->wake, watch->point);
+        if (atomic_load(dialing) == KERNEL_SOCKET_DIAL_PENDING) {
+            socket_before_wait(sockets, socket);
+            kernel_blocker_wait_interruptible(&blocker, deadline);
+            socket_after_wait(sockets, socket);
+        }
+        kernel_wq_remove(&watch->queue, &waiter);
+        kernel_blocker_destroy(&blocker);
+    }
+    return 0;
+}
+
+// dial_wait_on for the socket's own dial.
+static int dial_wait(const GuestSockets *sockets, SocketObject *socket, int64_t deadline) {
+    dial_watch(socket);
+    return dial_wait_on(sockets, socket, socket->instance, &socket->watch, socket->state, deadline);
+}
+
+// ---- Kernel sockets ---------------------------------------------------------------------------------
+// A TCP connection of the kernel's own through the proxy (a DNS query that goes on over TCP), as
+// Linux's in-kernel users have theirs (sock_create_kern): an open description that no guest
+// descriptor names, which the broker connects as it connects a guest's, and which this process
+// uses and lets go of. On behalf of `socket`, whose call it is (its waits drop the process locks as
+// that call's do).
+
+// The connected host socket in *handle (the caller closes it), or a negative errno; CONNECT_IN_PROCESS
+// when there is no broker that dials.
+static int kernel_dial(const GuestSockets *sockets, SocketObject *socket, unsigned family,
+                       const KernelNetEndpoint *destination, NativeSocket *handle) {
+    KernelTask *task = kernel_current;
+    Instance *instance = task && task->process ? task->process->instance : NULL;
+    if (!dial_available(instance) || !instance->inet_sockets) return CONNECT_IN_PROCESS;
+    KernelObjectId id;
+    KernelDescriptionStatus *status;
+    int error = kernel_description_status_create(instance->objects, 0, 0, &id, &status);
+    if (error) return error;
+    KernelSocketState initial = {.family = family, .type = LINUX_STREAM,
+                                 .dial = {.serial = 1, .state = KERNEL_SOCKET_DIAL_PENDING}};
+    kernel_socket_state_init(instance, id, &initial);
+    KernelSocketState *state = &instance->inet_sockets->records[id.index];
+    KernelWakeWatch watch = {0};
+    kernel_wake_watch(instance->wake, &watch, &state->changed);
+    error = instance->dial(instance, id, 1, KERNEL_SOCKS5_CONNECT, family, destination);
+    if (!error) error = dial_wait_on(sockets, socket, instance, &watch, state, -1);
+    if (!error && atomic_load(&state->dial.state) != KERNEL_SOCKET_DIAL_READY) {
+        int failed = atomic_load(&state->dial.error);
+        error = -(failed ? failed : LINUX_ECONNREFUSED);
+    }
+    uintptr_t native;
+    if (!error && !(error = dial_fetch(instance, id, &state->dial, 1, &native))) {
+        *handle = (NativeSocket)native;
+        if ((error = configure_handle(*handle))) close_socket(*handle);
+    }
+    kernel_wake_unwatch(instance->wake, &watch);
+    kernel_object_put(instance->objects, id); // the broker lets its connection go with it
+    if (instance->reap_sockets) instance->reap_sockets(instance);
+    return error == -LINUX_ENOSYS ? CONNECT_IN_PROCESS : error;
+}
+
+// Where a dial that the guest's connect waits for stands, as connect reports it: 0 once made (the
+// connection taken), EINPROGRESS while it goes on, or the error it failed with.
+static int dial_settle(SocketObject *socket) {
+    switch (dial_state(socket)) {
+    case KERNEL_SOCKET_DIAL_PENDING: return -LINUX_EINPROGRESS;
+    case KERNEL_SOCKET_DIAL_READY: {
+        int error = dial_take(socket);
+        if (error) return error;
+        socket->state->connecting = 0;
+        socket->state->connected_stream = 1;
+        return 0;
+    }
+    default: {
+        socket->state->connecting = 0;
+        int error = dial_take_error(socket);
+        return -(error ? error : LINUX_ECONNREFUSED);
+    }
+    }
+}
+
+// connect of a TCP socket that the broker connects through the proxy (Instance.dial). As connect
+// waits for a connection: a nonblocking socket returns EINPROGRESS, and is writable (SO_ERROR set)
+// when the dial has ended.
+static int connect_dialed(const GuestSockets *sockets, SocketObject *socket, const struct sockaddr_storage *address,
+                          const KernelNetEndpoint *destination) {
+    KernelTask *task = kernel_current;
+    Instance *instance = task && task->process ? task->process->instance : NULL;
+    int shared = publish_socket_state(socket, instance);
+    if (shared <= 0) return shared ? shared : -LINUX_ENETUNREACH;
+    KernelSocketDial *dial = &socket->state->dial;
+    uint32_t serial = atomic_load(&dial->serial) + 1;
+    atomic_store(&dial->error, 0);
+    atomic_store(&dial->serial, serial);
+    atomic_store(&dial->state, KERNEL_SOCKET_DIAL_PENDING);
+    socket->state->pin_attempted = 1; // the broker keeps what it makes: the last holder has it reaped
+    socket->state->connecting = 1;
+    socket->state->connected_stream = 0;
+    set_routed_peer(socket, address, 0);
+    dial_watch(socket);
+    int error = instance->dial(instance, socket->description, serial, KERNEL_SOCKS5_CONNECT, socket->family, destination);
+    if (error) {
+        atomic_store(&dial->state, KERNEL_SOCKET_DIAL_NONE);
+        socket->state->connecting = 0;
+        return error == -LINUX_ENOSYS ? CONNECT_IN_PROCESS : error;
+    }
+    int64_t deadline = socket_deadline(socket, 1, 0);
+    if (deadline && (error = dial_wait(sockets, socket, deadline)))
+        return error == -LINUX_EAGAIN ? -LINUX_EINPROGRESS : error;
+    return dial_settle(socket);
+}
+
 // connect of a TCP socket whose destination the handler sends through `proxy`. Waits for the
 // handshake as connect waits for a connection: a nonblocking socket returns EINPROGRESS, and is
 // writable (with SO_ERROR set) when the server has answered.
@@ -1405,6 +1615,17 @@ static int connect_proxied(const GuestSockets *sockets, SocketObject *socket, co
 // the call may not wait for it, the error the connection failed with (once), then ENOTCONN, or
 // EPIPE for a write.
 static int stream_ready(const GuestSockets *sockets, SocketObject *socket, int64_t deadline, int writing) {
+    unsigned dial = dial_state(socket);
+    if (dial == KERNEL_SOCKET_DIAL_PENDING) {
+        int error = deadline ? dial_wait(sockets, socket, deadline) : -LINUX_EAGAIN;
+        if (error) return error;
+        dial = dial_state(socket);
+    }
+    if (dial == KERNEL_SOCKET_DIAL_READY) return dial_take(socket);
+    if (dial == KERNEL_SOCKET_DIAL_FAILED) {
+        int error = dial_take_error(socket);
+        return -(error ? error : writing ? LINUX_EPIPE : LINUX_ENOTCONN);
+    }
     SocketEgress *egress = socket->egress;
     if (!egress || egress->state == EGRESS_READY) return 0;
     if (egress->state == EGRESS_PENDING) {
@@ -1446,7 +1667,7 @@ enum { UDP_RECHECK_MS = 5 };
 static int wait_packet_events(const GuestSockets *sockets, SocketObject *socket, int writing, int64_t deadline) {
     int udp = socket_is_udp(socket);
     if (udp && !socket->status && share_socket(socket) > 0) socket_state_lock(socket);
-    KernelWakeWatch *watch = &socket->udp_watch;
+    KernelWakeWatch *watch = &socket->watch;
     if (!watch->point) {
         NativeSocket handle = socket->handle;
         short returned;
@@ -1524,6 +1745,38 @@ static int negotiate_udp(const GuestSockets *sockets, SocketObject *socket, Sock
     return 0;
 }
 
+// A UDP association that the broker makes (Instance.dial, UDP_ASSOCIATE): its connection to the
+// server is the description's control socket at the broker, which lasts as long as the
+// description, and the relay is in the description's state. Made synchronously, as before: the
+// call waits. Sets *relay; CONNECT_IN_PROCESS when the broker does not dial.
+static int associate_dialed(const GuestSockets *sockets, SocketObject *socket, Instance *instance, int64_t deadline,
+                            KernelSocketPeer *relay) {
+    KernelSocketDial *dial = &socket->state->dial;
+    uint32_t serial = atomic_load(&dial->serial) + 1;
+    atomic_store(&dial->error, 0);
+    atomic_store(&dial->serial, serial);
+    atomic_store(&dial->state, KERNEL_SOCKET_DIAL_PENDING);
+    socket->state->pin_attempted = 1;
+    static const KernelNetEndpoint any = {.family = KERNEL_NET_INET};
+    int error = instance->dial(instance, socket->description, serial, KERNEL_SOCKS5_UDP_ASSOCIATE, socket->family, &any);
+    if (error) {
+        atomic_store(&dial->state, KERNEL_SOCKET_DIAL_NONE);
+        return error == -LINUX_ENOSYS ? CONNECT_IN_PROCESS : error;
+    }
+    if ((error = dial_wait(sockets, socket, deadline))) return error;
+    if (atomic_load(&dial->state) != KERNEL_SOCKET_DIAL_READY) {
+        error = dial_take_error(socket);
+        return -(error ? error : LINUX_ECONNREFUSED);
+    }
+    KernelNetEndpoint endpoint = kernel_net_endpoint_at(&dial->relay.address, dial->relay.port);
+    struct sockaddr_storage native;
+    SocketLength length;
+    if ((error = native_of(&endpoint, socket->family, &native, &length))) return error;
+    if ((error = bind_any(socket))) return error;
+    *relay = socket_peer(&native, socket->family, 0);
+    return 0;
+}
+
 static int associate(const GuestSockets *sockets, SocketObject *socket, const KernelEgressProxy *proxy, int64_t deadline) {
     Instance *instance = socket->instance;
     KernelSocketState *state = socket->state;
@@ -1535,6 +1788,23 @@ static int associate(const GuestSockets *sockets, SocketObject *socket, const Ke
     }
     if (atomic_load(&state->association_ready)) return 0;
     state->association_owner = instance ? instance->processes->self : 1;
+
+    KernelTask *task = kernel_current;
+    Instance *current = task && task->process ? task->process->instance : NULL;
+    if (dial_available(current) && publish_socket_state(socket, current) > 0) {
+        KernelSocketPeer relay;
+        state = socket->state;
+        state->association_owner = current->processes->self;
+        int error = associate_dialed(sockets, socket, current, deadline, &relay);
+        if (error != CONNECT_IN_PROCESS) {
+            if (!error) {
+                state->relay = relay;
+                atomic_store(&state->association_ready, 1);
+            }
+            state->association_owner = 0;
+            return error;
+        }
+    }
 
     unsigned family = proxy->server.family == KERNEL_NET_INET ? LINUX_AF_INET : LINUX_AF_INET6;
     NativeSocket control = BAD_SOCKET;
@@ -1719,9 +1989,15 @@ static int64_t dns_exchange(const GuestSockets *sockets, SocketObject *socket,
     const KernelNetEndpoint *first = route->action == KERNEL_EGRESS_PROXY ? &route->proxy->server : server;
     unsigned family = first->family == KERNEL_NET_INET ? LINUX_AF_INET : LINUX_AF_INET6;
     NativeSocket handle;
-    int64_t error = open_inet_handle(family, LINUX_STREAM, &handle);
-    if (error) return error;
-    if (!(error = configure_handle(handle)) && route->action == KERNEL_EGRESS_PROXY) {
+    int64_t error;
+    int dialed = route->action == KERNEL_EGRESS_PROXY ? kernel_dial(sockets, socket, family, server, &handle)
+                                                      : CONNECT_IN_PROCESS;
+    if (dialed != CONNECT_IN_PROCESS) {
+        if (dialed) return dialed; // the broker connected it, or could not
+        error = 0;
+    } else if ((error = open_inet_handle(family, LINUX_STREAM, &handle))) {
+        return error;
+    } else if (!(error = configure_handle(handle)) && route->action == KERNEL_EGRESS_PROXY) {
         SocketEgress link = {.control = BAD_SOCKET, .replies = BAD_SOCKET};
         error = handshake_start(&link, handle, family, route->proxy, KERNEL_SOCKS5_CONNECT, server);
         while (!error) {
@@ -1924,7 +2200,7 @@ static int64_t receive_packet(const GuestSockets *sockets, SocketObject *socket,
             int error = udp_io_error(socket);
             if (error) { result = -error; break; }
         }
-        if (dns || socket->udp_watch.point) {
+        if (dns || socket->watch.point) {
             result = read_queued_datagram(socket, data, size, peer, peer_size, mode & MSG_PEEK, arrival);
             if (result != -LINUX_EAGAIN) break;
         }
@@ -2046,24 +2322,29 @@ static int64_t transfer_packet(const GuestSockets *sockets, SocketObject *socket
 }
 
 // Puts `fresh` in the place of the socket's host socket. On POSIX hosts the guest's descriptor stays
-// the same host descriptor.
-static int replace_handle(SocketObject *object, NativeSocket fresh) {
+// the same host descriptor. `relay_locked`: from the readiness relay's prepare hook, which holds
+// the relay's lock.
+static int replace_handle_in(SocketObject *object, NativeSocket fresh, int relay_locked) {
     int error = apply_tcp_options(object, fresh);
     if (error) {
         close_socket(fresh);
         return error;
     }
 #ifdef _WIN32
-    kernel_host_ready_replace(&object->readiness, (uintptr_t)fresh);
+    if (relay_locked) kernel_host_ready_replace_locked(&object->readiness, (uintptr_t)fresh);
+    else kernel_host_ready_replace(&object->readiness, (uintptr_t)fresh);
     host_socket_close((uintptr_t)object->handle);
     object->handle = fresh;
     return 0;
 #else
+    (void)relay_locked;
     int moved = dup2(fresh, object->handle) < 0 ? -linux_error(errno) : configure_handle(object->handle);
     close_socket(fresh);
     return moved;
 #endif
 }
+
+static int replace_handle(SocketObject *object, NativeSocket fresh) { return replace_handle_in(object, fresh, 0); }
 
 static int copy_tcp_option(NativeSocket old, NativeSocket fresh, int level, int option, int divisor) {
     int value = 0;
@@ -2132,6 +2413,14 @@ static int tcp_park_transport(SocketObject *socket) {
     return 0;
 }
 
+// The relay's KernelHostReadyPrepare of a TCP socket (socket_watch_ready).
+static int tcp_prepare_transport(void *context) {
+    SocketObject *socket = context;
+    int taken = dial_replace(socket, 1);
+    if (taken < 0) return taken;
+    return socket->instance->hold_guarded_handle ? tcp_attach_transport(socket) : 0;
+}
+
 static int tcp_attach_transport(void *context) {
     SocketObject *socket = context;
 #ifndef _WIN32
@@ -2153,6 +2442,10 @@ static int tcp_attach_transport(void *context) {
 }
 
 static int tcp_sync_transport(SocketObject *socket) {
+    if (dial_state(socket) == KERNEL_SOCKET_DIAL_READY) {
+        int error = dial_take(socket);
+        if (error) return error;
+    }
     if (!atomic_load(&socket->state->tcp_native_active) || atomic_load(&socket->tcp_attached)) return 0;
     return socket->readiness.local ? kernel_host_ready_prepare(&socket->readiness) : tcp_attach_transport(socket);
 }
@@ -2282,9 +2575,7 @@ static int64_t dns_stream_write(const GuestSockets *sockets, SocketObject *socke
 }
 
 // connect through the instance's handler. Returns CONNECT_DIRECTLY when the host socket is to
-
 // connect to `address` itself, or what the call returns.
-enum { CONNECT_DIRECTLY = 1 };
 
 static int connect_routed(const GuestSockets *sockets, SocketObject *socket, const struct sockaddr_storage *address,
                           SocketLength size) {
@@ -2315,6 +2606,7 @@ static int connect_routed(const GuestSockets *sockets, SocketObject *socket, con
     }
     if (egress && egress->state == EGRESS_PENDING) return -LINUX_EALREADY;
     if (egress && egress->state == EGRESS_READY) return -LINUX_EISCONN;
+    if (dial_state(socket) == KERNEL_SOCKET_DIAL_PENDING) return -LINUX_EALREADY;
     route = (KernelEgressRoute){.action = KERNEL_EGRESS_DIRECT};
     if (!name_server) egress_route(KERNEL_EGRESS_STREAM, &destination, &route);
     if (route.action == KERNEL_EGRESS_REFUSE) return -route.error;
@@ -2325,16 +2617,25 @@ static int connect_routed(const GuestSockets *sockets, SocketObject *socket, con
         socket->state->routed_peer = (KernelSocketPeer){0};
     }
     if (name_server) return dns_stream_open(socket, address);
-    if (route.action == KERNEL_EGRESS_PROXY) return connect_proxied(sockets, socket, address, &destination, route.proxy);
+    if (route.action == KERNEL_EGRESS_PROXY) {
+        Instance *instance = kernel_current && kernel_current->process ? kernel_current->process->instance : NULL;
+        if (dial_available(instance)) {
+            int dialed = connect_dialed(sockets, socket, address, &destination);
+            if (dialed != CONNECT_IN_PROCESS) return dialed;
+        }
+        return connect_proxied(sockets, socket, address, &destination, route.proxy);
+    }
     return CONNECT_DIRECTLY;
 }
 
 uint32_t guest_socket_wait_events(GuestFdResource resource, uint32_t requested, int *recheck) {
     const SocketObject *object = resource.metadata;
+    // A dial in progress: its host socket has nothing to say; the broker wakes the description.
+    if (dial_state(object) == KERNEL_SOCKET_DIAL_PENDING) return 0;
     const SocketEgress *egress = object->egress;
     if (!egress || object->type != LINUX_STREAM || egress->state != EGRESS_PENDING) {
         const uint32_t read_events = GUEST_EVENT_IN | GUEST_EVENT_RDNORM | GUEST_EVENT_RDHUP;
-        if (recheck && socket_is_udp(object) && !object->udp_watch.point) *recheck = 1;
+        if (recheck && socket_is_udp(object) && !object->watch.point) *recheck = 1;
 #ifdef __APPLE__
         if (socket_is_udp(object) && !(requested & (GUEST_EVENT_IN | GUEST_EVENT_RDNORM))) {
             // An error also wakes native read interest. If genuine input is already ready,
@@ -2361,11 +2662,27 @@ uint32_t guest_socket_wait_events(GuestFdResource resource, uint32_t requested, 
     return handshake_events(egress) == POLLOUT ? GUEST_EVENT_OUT : GUEST_EVENT_IN;
 }
 
+// A dial's readiness, whatever the host socket in its place says: nothing until it ends; then as
+// a failed connect. 1 with *ready while the dial decides it; 0 once its connection is this
+// process's host socket.
+static int dial_readiness(SocketObject *object, uint32_t *ready) {
+    switch (dial_state(object)) {
+    case KERNEL_SOCKET_DIAL_PENDING: *ready = 0; return 1;
+    case KERNEL_SOCKET_DIAL_FAILED:
+        *ready = GUEST_EVENT_OUT | GUEST_EVENT_HUP | (atomic_load(&object->state->dial.error) ? GUEST_EVENT_ERR : 0);
+        return 1;
+    case KERNEL_SOCKET_DIAL_READY: return dial_take(object) ? (*ready = GUEST_EVENT_ERR, 1) : 0;
+    default: return 0;
+    }
+}
+
 static uint32_t socket_poll_result(SocketObject *object, uint32_t events, short returned) {
     uint32_t refusal = tcp_refusal_ready(object->state);
     if (refusal) return refusal;
+    uint32_t dialed;
+    if (dial_readiness(object, &dialed)) return dialed;
     SocketEgress *egress = object->egress;
-    int queued = object->udp_watch.point ? kernel_udp_pending(object->instance, object->description)
+    int queued = object->watch.point ? kernel_udp_pending(object->instance, object->description)
                                          : egress && egress->answers;
     uint32_t pending = object->state->pending_error ? GUEST_EVENT_ERR : 0;
     uint32_t flags = 0;
@@ -2403,6 +2720,8 @@ static uint32_t socket_poll(SocketObject *object, uint32_t events) {
     uint32_t refusal = tcp_refusal_ready(object->state);
     if (refusal) return refusal;
     if (tcp_sync_transport(object)) return GUEST_EVENT_ERR;
+    uint32_t dialed;
+    if (dial_readiness(object, &dialed)) return dialed;
     SocketEgress *egress = object->egress;
     if (egress && object->type == LINUX_STREAM && egress->state != EGRESS_READY) {
         // A proxied connection: nothing until the server has answered; then as a failed connect.
@@ -2805,6 +3124,8 @@ static int64_t datagram(const GuestSockets *sockets, SocketObject *socket, const
     uint64_t flags = args[3];
     unsigned allowed = LINUX_MSG_DONTWAIT |
                        (writing ? LINUX_MSG_NOSIGNAL : LINUX_MSG_PEEK | LINUX_MSG_TRUNC | LINUX_MSG_WAITALL);
+    // The error queue (IP_RECVERR) is always empty, as recvmsg finds it (inet_socket_message).
+    if (!writing && (flags & LINUX_MSG_ERRQUEUE) && socket->family != LINUX_AF_UNIX) return -LINUX_EAGAIN;
     if (flags & ~(uint64_t)allowed) return -95;
     if (writing && args[2] > GUEST_STREAM_CHUNK) return -90;
     size_t size = (size_t)(args[2] <= GUEST_STREAM_CHUNK ? args[2] : GUEST_STREAM_CHUNK);
@@ -3119,11 +3440,16 @@ static int64_t socket_write(void *obj, const void *buffer, size_t size, unsigned
 static KernelWaiterQueue *socket_wait_queue(void *obj, int writing) {
     SocketObject *socket = obj;
     (void)writing;
+    if (socket_is_tcp(socket) && dial_state(socket) == KERNEL_SOCKET_DIAL_PENDING) {
+        dial_watch(socket);
+        kernel_wake_arm(socket->instance->wake, socket->watch.point);
+        return &socket->watch.queue;
+    }
     if (socket_is_tcp(socket)) return &socket->tcp_waiters;
     if (!socket_is_udp(socket)) return NULL;
-    if (!socket->udp_watch.point && share_socket(socket) <= 0) return NULL;
-    kernel_wake_arm(socket->instance->wake, socket->udp_watch.point);
-    return &socket->udp_watch.queue;
+    if (!socket->watch.point && share_socket(socket) <= 0) return NULL;
+    kernel_wake_arm(socket->instance->wake, socket->watch.point);
+    return &socket->watch.queue;
 }
 
 static uint32_t socket_poll_mask(void *obj) {
@@ -3193,6 +3519,9 @@ static int socket_take_error(SocketObject *socket) {
     if (socket_is_udp(socket) && (pending = udp_take_error(socket))) return pending;
     int error = tcp_sync_transport(socket);
     if (error) return error;
+    unsigned dial = dial_state(socket);
+    if (dial == KERNEL_SOCKET_DIAL_PENDING) return 0;
+    if (dial == KERNEL_SOCKET_DIAL_FAILED) return dial_take_error(socket);
     SocketEgress *egress = socket->egress;
     if (socket->type == LINUX_STREAM && egress && (!socket->status || egress->state != EGRESS_READY)) {
         // An established shared tunnel gets SO_ERROR from the host in every holder.
@@ -4668,10 +4997,10 @@ static int udp_shutdown(SocketObject *socket, unsigned how) {
     unsigned previous = atomic_fetch_or(&socket->state->udp_shutdown, closed);
     if (closed & ~previous) {
         kernel_host_ready_refresh(&socket->readiness);
-        if (socket->udp_watch.point) {
+        if (socket->watch.point) {
             uint32_t events = (closed & KERNEL_UDP_SHUT_READ ? GUEST_EVENT_IN : 0) |
                               (closed & KERNEL_UDP_SHUT_WRITE ? GUEST_EVENT_OUT : 0);
-            kernel_wake_notify(socket->instance->wake, socket->udp_watch.point, events);
+            kernel_wake_notify(socket->instance->wake, socket->watch.point, events);
         }
     }
     return connected ? 0 : -LINUX_ENOTCONN;
@@ -4688,6 +5017,9 @@ static int tcp_connect_retry(SocketObject *socket) {
         return refusal == KERNEL_TCP_REFUSAL_PENDING ? -LINUX_ECONNREFUSED : -LINUX_ECONNABORTED;
     }
     if (!state->connecting) return state->connected_stream || state->listening ? -LINUX_EISCONN : CONNECT_DIRECTLY;
+    unsigned dial = dial_state(socket);
+    // A dial that ended: connect reports it as it reports a connection made or failed.
+    if (dial == KERNEL_SOCKET_DIAL_READY || dial == KERNEL_SOCKET_DIAL_FAILED) return dial_settle(socket);
     int ready = socket->egress ? socket->egress->state == EGRESS_READY
                                : state->connected_stream || native_stream_connected(socket);
     if (!ready) return CONNECT_DIRECTLY;
@@ -4798,6 +5130,14 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
         if (op == GUEST_GETPEERNAME) {
             if (udp_zero_peer(object)) return -LINUX_ENOTCONN;
             if (egress && object->type == LINUX_STREAM && egress->state != EGRESS_READY) return -LINUX_ENOTCONN;
+            unsigned dial = dial_state(object);
+            if (dial == KERNEL_SOCKET_DIAL_PENDING || dial == KERNEL_SOCKET_DIAL_FAILED) return -LINUX_ENOTCONN;
+            // A connection in progress has no peer yet (Linux: ENOTCONN until TCP_ESTABLISHED),
+            // whatever the host says of it.
+            if (socket_is_tcp(object) && object->state->connecting && !object->state->connected_stream) {
+                if (!native_stream_connected(object)) return -LINUX_ENOTCONN;
+                object->state->connected_stream = 1;
+            }
             if (socket_peer_native(&object->state->routed_peer, &address))
                 return write_address(sockets, args[1], args[2], capacity, &address, NULL);
         }

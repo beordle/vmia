@@ -8,8 +8,10 @@
 // A host supplies the few primitives it needs in X86ShadowHost, reports write faults on watched
 // pages with x86_shadow_write_fault, and answers system calls (x86_shadow_host_syscall).
 //
-// Nothing is translated before the guest first jumps there, and nothing is kept between runs or
-// shared between processes: each process translates the code it runs. No guest instruction runs
+// Nothing is translated before the guest first jumps there, and nothing is kept between runs. The
+// processes of an instance share the translations of code that is the same in all of them, where
+// the host gives them banks at the same address (X86SharedBanks); the rest each process translates
+// for itself. No guest instruction runs
 // untranslated, so the instruction policy (insn_policy.h) holds for all of them, and every guest
 // register is in the engine's X86ThreadState whenever the engine's own code runs (system calls,
 // traps, lookups): the safe points a snapshot stops threads at.
@@ -103,6 +105,80 @@ typedef struct {
 // The granularity in which the engine commits code memory (X86ShadowHost.commit_code).
 enum { X86_CODE_COMMIT_STEP = 64 * 1024 };
 
+// ---- Shared banks (refactor/27-shared-translations.md) ----------------------------------------------
+//
+// The processes of an instance share the code the engine translates from code that is the same in
+// all of them: a program image or a file mapped privately, unchanged since it was mapped. Such code
+// goes into shared banks, which every process of the instance has at the same host address, and
+// the instance's index (core/instance/code_share.h) says where each block is; a process that misses
+// a block looks there before it translates. A shared bank is a bank as any other, in three parts:
+//
+// - its header, the first X86_SHARED_HEADER_BYTES: the process's own (the stubs to its
+//   trampolines, its lookup table's address, whether it runs several threads), committed and
+//   written through commit_code and writable_code as a bank's code is, and the process's alone
+//   after a fork as that is;
+// - its code, up to X86_SHARED_CODE_END: one copy for the instance, read-execute in every process
+//   from the start (a link another process wrote may lead anywhere in it), which writable_code
+//   writes for all of them (a fork does not make it the process's own);
+// - its cells, the last X86_SHARED_CELL_BYTES: the process's own, each a pointer to the bank's
+//   empty header until the process writes it, also where the process never wrote anything
+//   (cells_template), as any other process's code may lead there too.
+//
+// Between code and cells, X86_SHARED_GAP_BYTES stay unused.
+enum {
+    X86_SHARED_BANK_BYTES = 64 << 20,
+    X86_SHARED_HEADER_BYTES = X86_CODE_COMMIT_STEP,
+    X86_SHARED_CELL_BYTES = 8 << 20,
+    X86_SHARED_GAP_BYTES = 2 * X86_CODE_COMMIT_STEP,
+    X86_SHARED_CODE_END = X86_SHARED_BANK_BYTES - X86_SHARED_CELL_BYTES - X86_SHARED_GAP_BYTES,
+    X86_SHARED_MAX_BANKS = 16,
+};
+
+typedef struct {
+    // The banks: `count` of X86_SHARED_BANK_BYTES each from `base`, at the same address in every
+    // process of the instance.
+    uintptr_t base;
+    size_t count;
+    // A random number the host drew as it made the banks: the index takes only banks of the same.
+    uint64_t token;
+    // The instance's index (core/instance/code_share.h, KernelCodeShare.area) and its size, and its
+    // lock word, which the engine takes only with its own lock held (its lock, then this one).
+    void *area;
+    size_t area_bytes;
+    void (*lock)(void);
+    int (*try_lock)(void); // 1 when it took the lock
+    void (*unlock)(void);
+    // Where the engine writes what the cells [address, address + size) of a shared bank hold in every
+    // process that has not written them: whole pages, which it fills once, before any block has a
+    // cell there.
+    unsigned char *(*cells_template)(uintptr_t address, size_t size);
+    // The cells [address, address + size), whole pages of a shared bank's, are what the template
+    // holds again in this process, without writing them.
+    void (*reset_cells)(uintptr_t address, size_t size);
+    // The engine is about to fill [address, address + size), code of a shared bank that no process
+    // has written yet: a host may take its pages in now, as commit_code does for a bank's own code.
+    void (*prepare_code)(uintptr_t address, size_t size);
+    // Which of the `pages` pages of cells from `address` this process has written (its own, no longer
+    // the template's): written[i] is nonzero for those. 0, or -1 when the host cannot say (the
+    // engine then reads them all).
+    int (*written_cells)(uintptr_t address, size_t pages, unsigned char *written);
+} X86SharedBanks;
+
+// What a file a process maps privately is, as its stat says (dev, ino, size, mtime, ctime): the
+// same in two processes, the same bytes, when the file's last change was settled as it was mapped
+// (core/mm/image.h, kernel_file_settled). The identity is taken as the file is mapped. A file
+// written in place (write(2), not a new file renamed over it) while mapped privately changes, in
+// the pages the process has not written, under a mapping whose identity is the old one: a process
+// that adopts a block of it later runs the translation another process made of whichever bytes it
+// read, where a process translating for itself would read the file as it is then. Programs do not
+// write the libraries they run (a package manager writes a new file and renames it), and the
+// engine does not watch immutable code for such writes even for itself; but sharing makes one
+// process's stale translation every later process's.
+typedef struct {
+    uint64_t dev, ino, size;
+    int64_t mtime_sec, mtime_nsec, ctime_sec, ctime_nsec;
+} X86FileIdentity;
+
 // Code memory is never writable and executable at once (refactor/05-engine.md, "Isolation"). A
 // bank (allocate_code) has two parts: code from its start, which the CPU runs and which is only
 // ever read-execute where it runs, and indirect branch cells at its end, which translated code
@@ -190,6 +266,8 @@ typedef struct {
     X86InsnPolicy policy;
     X86InsnHost insn;
     int trace;
+    // The instance's shared banks (above), NULL where the process does not share translations.
+    const X86SharedBanks *shared;
 } X86ShadowHost;
 
 // Once per process, before any other call. Also registers this engine's ExecHooks
@@ -256,6 +334,12 @@ int x86_shadow_write_fault(X86ThreadState *state, uint64_t address, GuestContext
 // Sets up a thread's state to start at `rip` with stack `rsp`. dispatch_sp is the host stack the
 // engine's own code runs on for this thread; it must be 16-byte aligned.
 void x86_shadow_thread_init(X86ThreadState *state, void *dispatch_sp, uint64_t rip, uint64_t rsp);
+// Guest memory [start, start + size), page aligned, is now a new private mapping of `file` from
+// `offset` on, executable and not writable: code whose translations the processes of the instance
+// may share (X86ShadowHost.shared) for as long as the mapping stays as it is. The host says so
+// right after it mapped it, with the guest memory locked for writing, as the change was made. Does
+// nothing where the process does not share.
+void x86_shadow_mapped_file(uint64_t start, uint64_t size, uint64_t offset, const X86FileIdentity *file);
 // Sets up a thread of a snapshot (core/snapshot/snapshot.h) to go on where `record`, the registers
 // GuestAbi.context_encode recorded, says, with FS base `fs_base`. 0, or a negative Linux errno
 // for a record this CPU cannot hold.
@@ -348,6 +432,19 @@ typedef struct {
     // bytes (engine/shadow/watch.h, "Checked pages"); and entries of such code that found them changed.
     uint64_t checked_pages;
     uint64_t stale_entries;
+    // Shared translations (X86SharedBanks): blocks this process took from the instance's index
+    // rather than translate them, and blocks it put there; how often it left sharing (a change to
+    // code it shared, x86_64.c, "Leaving"); and the bytes of the shared banks the instance has
+    // handed out, code and cells (shadow_bytes_used counts none of them).
+    uint64_t shared_adopted;
+    uint64_t shared_published;
+    uint64_t shared_exits;
+    uint64_t shared_bytes;
+    // Faults and FIPs this process located in shared blocks it keeps no record of, through the
+    // index's pages (another process's link led its thread there); and whether it found the shared
+    // banks or the index full, and so stopped sharing.
+    uint64_t shared_located;
+    uint64_t shared_full;
 } X86ShadowStats;
 
 // For a host with X86ShadowHost.pause_thread: brings each thread that is asked to stop at a safe
