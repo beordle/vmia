@@ -203,17 +203,6 @@ fail  mremap06  -- baseline 2026-12-04: TBROK: mremap() failed
 fail  mremap07  -- baseline 2026-12-04: TBROK: Cannot parse kernel .config
 fail  mseal01  -- baseline 2026-12-04: syscall(N) __NR_mseal not supported on your arch
 fail  mseal02  -- baseline 2026-12-04: syscall(N) __NR_mseal not supported on your arch
-fail  msgctl01  -- baseline 2026-12-04: TBROK: msgget(N, 7b0) failed: ENOSYS (N)
-fail  msgctl02  -- baseline 2026-12-04: TBROK: msgget(N, 7b0) failed: ENOSYS (N)
-fail  msgctl03  -- baseline 2026-12-04: TBROK: msgget(N, N) failed: ENOSYS (N)
-fail  msgctl12  -- baseline 2026-12-04: TBROK: msgget(N, N) failed: ENOSYS (N)
-fail  msgget01  -- baseline 2026-12-04: TFAIL: msgget() failed: ENOSYS (N)
-fail  msgrcv01  -- baseline 2026-12-04: TBROK: msgget(N, N) failed: ENOSYS (N)
-fail  msgrcv05  -- baseline 2026-12-04: TBROK: msgget(N, N) failed: ENOSYS (N)
-fail  msgrcv06  -- baseline 2026-12-04: TBROK: msgget(N, N) failed: ENOSYS (N)
-fail  msgrcv07  -- baseline 2026-12-04: TBROK: msgget(N, N) failed: ENOSYS (N)
-fail  msgrcv08  -- baseline 2026-12-04: TBROK: msgget(N, N) failed: ENOSYS (N)
-fail  msgsnd01  -- baseline 2026-12-04: TBROK: msgget(N, N) failed: ENOSYS (N)
 fail  munlockall01  -- baseline 2026-12-04: TBROK: Expected N conversions got N FILE 'status'
 fail  name_to_handle_at02  -- baseline 2026-12-04: TFAIL: invalid-dfd: name_to_handle_at() should fail with EBADF: ENOSYS (N)
 fail  name_to_handle_at03  -- baseline 2026-12-04: TFAIL: test-file: name_to_handle_at() failed: ENOSYS (N)
@@ -308,16 +297,6 @@ fail  sched_setparam04  -- baseline 2026-12-04: TBROK: Failed to open FILE 'pid_
 fail  sched_setscheduler01  -- baseline 2026-12-04: TBROK: Failed to open FILE 'pid_max' for reading: ENOENT (N)
 flaky  select01  -- mkfifo of its file in the test directory fails EPERM in most runs (TBROK) and succeeds in some: it passed in one check U run of 2026-12-05 and failed in the next, the same build; cause not found
 fail  select04  -- baseline 2026-12-04: TFAIL: No space to write: select() should have timed out
-fail  semctl01  -- baseline 2026-12-04: TBROK: semget(N, N, N) failed: ENOSYS (N)
-fail  semctl03  -- baseline 2026-12-04: TBROK: semget(N, N, N) failed: ENOSYS (N)
-fail  semctl05  -- baseline 2026-12-04: TBROK: semget(N, N, N) failed: ENOSYS (N)
-fail  semctl07  -- baseline 2026-12-04: TBROK: semget(N, N, N) failed: ENOSYS (N)
-fail  semget01  -- baseline 2026-12-04: TFAIL: semget() failed: ENOSYS (N)
-fail  semget05  -- baseline 2026-12-04: Path not found: sem: ENOENT (N)
-fail  semop01  -- baseline 2026-12-04: Test not supported on kernel/platform
-fail  semop03  -- baseline 2026-12-04: Test not supported on kernel/platform
-fail  semop04  -- baseline 2026-12-04: TBROK: semget(N, N, 3b6) failed: ENOSYS (N)
-fail  semop05  -- baseline 2026-12-03: fail
 fail  send01  -- baseline 2026-12-04: TBROK: connect(N, N.N.N.N:N, N) failed: errno=ECONNREFUSED(N): Connection refused
 fail  send02  -- baseline 2026-12-04: TBROK: send(N, ADDR, N, N) failed: EOPNOTSUPP (N)
 fail  sendfile02  -- baseline 2026-12-04: TFAIL: sendfile() failed to return expected value, expected: N, got: -N
@@ -348,14 +327,8 @@ fail  setsockopt07  -- baseline 2026-12-04: TBROK: Cannot parse kernel .config
 fail  setsockopt08  -- baseline 2026-12-04: TBROK: Cannot parse kernel .config
 fail  setsockopt09  -- baseline 2026-12-04: TBROK: Cannot parse kernel .config
 fail  settimeofday02  -- baseline 2026-12-04: TFAIL: settimeofday(&tc->tv, NULL) expected EINVAL: ENOSYS (N)
-fail  shmat04  -- baseline 2026-12-04: TBROK: shmget(N, N, N) failed: ENOSYS (N)
-fail  shmctl01  -- baseline 2026-12-04: TBROK: shmget(N, N, N) failed: ENOSYS (N)
-fail  shmctl03  -- baseline 2026-12-04: TFAIL: shmctl(N, IPC_INFO, ...) returned -N: ENOSYS (N)
-fail  shmctl05  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
-fail  shmctl07  -- baseline 2026-12-04: TBROK: shmget(N, N, N) failed: ENOSYS (N)
-fail  shmctl08  -- baseline 2026-12-04: TBROK: shmget(N, N, 3b6) failed: ENOSYS (N)
-fail  shmdt02  -- baseline 2026-12-04: TBROK: shmget(N, N, N) failed: ENOSYS (N)
-fail  shmget03  -- baseline 2026-12-03: TBROK: mmap(N,N,PROT_READ | PROT_WRITE(N),N,N,N) failed: ENODEV (N)
+flaky  shmctl01  -- 2026-12-06: it reads shm_nattch once its children show S in /proc/PID/stat, which a signal clears only once the child runs (Linux: as the sender wakes it), so it may count children that have not yet shmdt
+fail  shmctl05  -- 2026-12-06: remap_file_pages is not implemented (ENOSYS), not System V
 fail  shutdown01  -- baseline 2026-12-04: TBROK: bind(N, socket, N) failed: EPERM (N)
 fail  sigsuspend01  -- baseline 2026-12-04: timeout
 fail  socket01  -- baseline 2026-12-04: TFAIL: expected EINVAL(N): ESOCKTNOSUPPORT (N)

@@ -1,56 +1,260 @@
 #ifndef ELF_RUNTIME_CORE_SYSVIPC_H
 #define ELF_RUNTIME_CORE_SYSVIPC_H
 
+// System V IPC: message queues, semaphore sets and shared memory segments, as objects of the
+// instance (refactor/28-sysv-ipc.md). Every process of an instance sees the same ones: their
+// records are in the memory all of them map (KernelInstanceShared.sysv), under one lock word
+// (kernel_ptable_lock_word: a holder that died does not wedge the instance), and a process that
+// sleeps for one (msgsnd, msgrcv, semop) sleeps on a wake point of the instance (core/event/wake.h),
+// which any process wakes. A segment's bytes are an unnamed file of the instance's tmpfs, which a
+// process maps as it maps any tmpfs file; how many attach it is the instance's object table's
+// (KernelObjectHold.attaches). A process without an instance's shared memory keeps records of its
+// own.
+//
+// The records hold no pointers and zeroed records are empty: formatting writes the headers only.
+
+#include "core/event/wake.h"
 #include "core/guest.h"
+#include "core/types.h"
+
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 
-// Sub-operation codes matching Linux AArch64 syscall numbers minus 186.
-enum {
-    SYSV_OP_MSGGET     = 0,
-    SYSV_OP_MSGCTL     = 1,
-    SYSV_OP_MSGRCV     = 2,
-    SYSV_OP_MSGSND     = 3,
-    SYSV_OP_SEMGET     = 4,
-    SYSV_OP_SEMCTL     = 5,
-    SYSV_OP_SEMTIMEDOP = 6,
-    SYSV_OP_SEMOP      = 7,
-    SYSV_OP_SHMGET     = 8,
-    SYSV_OP_SHMCTL     = 9,
-    SYSV_OP_SHMAT      = 10,
-    SYSV_OP_SHMDT      = 11,
-};
-
-typedef struct {
-    GuestMemory *memory;
-    int (*open_backing)(size_t total_size);
-    void (*unlock)(void);
-    void (*lock)(void);
-    int (*map_add)(uint64_t addr, uint64_t size, unsigned perms);
-    int (*map_remove)(uint64_t addr, uint64_t size);
-    // Used by checkpoint-capable workers to keep attachments in the guest address window.
-    int64_t (*map_shared)(size_t size, unsigned perms, int fd, uint64_t offset);
-    int (*unmap_shared)(uint64_t addr, uint64_t size);
-} KernelSysvIpcHost;
-
+struct Instance;
+struct KernelTask;
 struct SnapshotWriter;
 struct SnapshotReader;
+struct GuestMemory;
+
+enum {
+    // Linux's defaults (include/uapi/linux/{msg,sem,shm}.h): what IPC_INFO reports, and, but for
+    // the pools below, what is enforced.
+    KERNEL_SYSV_MSGMNI = 32000,  // queues
+    KERNEL_SYSV_MSGMAX = 8192,   // bytes in one message
+    KERNEL_SYSV_MSGMNB = 16384,  // a queue's default capacity in bytes (msg_qbytes)
+    KERNEL_SYSV_SEMMNI = 32000,  // semaphore sets
+    KERNEL_SYSV_SEMMSL = 32000,  // semaphores in a set
+    KERNEL_SYSV_SEMOPM = 500,    // operations in one semop
+    KERNEL_SYSV_SEMVMX = 32767,  // a semaphore's largest value
+    KERNEL_SYSV_SEMAEM = 32767,  // the largest adjustment SEM_UNDO keeps
+    KERNEL_SYSV_SHMMNI = 4096,   // segments
+    // The pools: what this implementation holds at once, below Linux's limits. Beyond, semget
+    // fails with ENOSPC, semop with SEM_UNDO with ENOMEM, and msgsnd waits as for a full queue.
+    KERNEL_SYSV_SEMS = 1 << 19,      // semaphores of every set (LTP's semget05 fills SEMMNI sets of 10)
+    KERNEL_SYSV_UNDO_VALUES = 65536, // SEM_UNDO adjustments of every (set, process)
+    KERNEL_SYSV_UNDOS = 4096,        // (set, process) pairs with SEM_UNDO adjustments
+    KERNEL_SYSV_MESSAGES = 65536,    // messages on every queue
+    KERNEL_SYSV_UNIT = 64,           // message bytes are kept in units of this many
+    KERNEL_SYSV_UNITS = 65536,       // 4 MiB of message bytes
+    KERNEL_SYSV_WAITERS = 1024,      // semop sleepers counted for GETNCNT and GETZCNT
+    KERNEL_SYSV_WAKES = 256,         // wake points, shared by the objects whose index they hash
+    KERNEL_SYSV_MAGIC = 0x56535953,  // "SYSV"
+    KERNEL_SYSV_VERSION = 1,
+};
+
+// Linux's 64-bit layouts, the same for x86-64 and aarch64 (struct ipc64_perm, msqid64_ds,
+// semid64_ds, shmid64_ds).
+typedef struct {
+    int32_t key;
+    uint32_t uid, gid, cuid, cgid;
+    uint32_t mode;
+    uint16_t seq;
+    uint16_t pad;
+    uint64_t unused[2];
+} LinuxIpcPerm;
+
+typedef struct {
+    LinuxIpcPerm msg_perm;
+    int64_t msg_stime, msg_rtime, msg_ctime;
+    uint64_t msg_cbytes, msg_qnum, msg_qbytes;
+    int32_t msg_lspid, msg_lrpid;
+    uint64_t unused[2];
+} LinuxMsqidDs;
+
+typedef struct {
+    LinuxIpcPerm sem_perm;
+    int64_t sem_otime, sem_ctime;
+    uint64_t sem_nsems;
+    uint64_t unused[2];
+} LinuxSemidDs;
+
+typedef struct {
+    LinuxIpcPerm shm_perm;
+    uint64_t shm_segsz;
+    int64_t shm_atime, shm_dtime, shm_ctime;
+    int32_t shm_cpid, shm_lpid;
+    uint64_t shm_nattch;
+    uint64_t unused[2];
+} LinuxShmidDs;
+
+// A buddy allocator over `units` units (a power of two): blocks of 2^order units, each free one on
+// its order's list. Its metadata is in the caller's arrays, one entry per unit, which zeroed say
+// nothing: kernel_sysv_buddy_format puts the whole range on the list of the largest order.
+enum { KERNEL_SYSV_BUDDY_ORDERS = 20 }; // up to 2^19 units
+typedef struct {
+    uint32_t units;
+    uint32_t heads[KERNEL_SYSV_BUDDY_ORDERS]; // first free block of each order (index + 1)
+} KernelSysvBuddy;
+typedef struct {
+    uint32_t next, prev; // a free block's neighbours on its list (index + 1)
+    uint8_t order;       // of the block that starts here
+    uint8_t free;
+    uint16_t reserved;
+} KernelSysvBuddyUnit;
+
+void kernel_sysv_buddy_format(KernelSysvBuddy *buddy, KernelSysvBuddyUnit *unit, uint32_t units);
+// The first unit of a block of at least `count` units, or -1 when there is none.
+int64_t kernel_sysv_buddy_alloc(KernelSysvBuddy *buddy, KernelSysvBuddyUnit *unit, uint32_t count);
+void kernel_sysv_buddy_free(KernelSysvBuddy *buddy, KernelSysvBuddyUnit *unit, uint32_t first, uint32_t count);
+
+// The records. Free when `used` is 0. A record's `seq` is the sequence number in its id
+// (kernel_sysv_id), which changes each time the record is used again.
+typedef struct {
+    uint8_t used;
+    uint8_t reserved[3];
+    LinuxMsqidDs ds;
+    uint32_t first, last; // its messages, oldest first (index + 1 in KernelSysvArea.messages)
+} KernelSysvQueue;
+
+typedef struct {
+    uint8_t used;
+    uint8_t reserved[3];
+    uint32_t base;  // its semaphores in KernelSysvArea.sems
+    uint32_t undos; // its SEM_UNDO records (index + 1 in KernelSysvArea.undos)
+    LinuxSemidDs ds;
+} KernelSysvSet;
+
+typedef struct {
+    uint8_t used;      // a record still being made has no identity yet, and is found by nothing
+    uint8_t destroyed; // IPC_RMID came while it was attached (SHM_DEST): it goes with its last attach
+    uint8_t held;      // the record holds its node (until IPC_RMID); after, the attaches' mappings do
+    uint8_t reserved;
+    uint32_t mount;    // the tmpfs store mount its node is in
+    uint64_t node;     // its node's inode number
+    uint64_t identity; // what a mapping of the node names (KernelFileOps.memory_object's inode)
+    LinuxShmidDs ds;   // shm_nattch is the object table's
+} KernelSysvSegment;
+
+typedef struct {
+    int32_t val, pid; // its value, and the last process that changed it (sempid)
+} KernelSysvSem;
+
+typedef struct {
+    uint32_t next;    // the next message of its queue, or the next free one (index + 1)
+    uint32_t first;   // its first unit (index + 1 in KernelSysvArea.units), 0 for an empty one
+    int64_t type;
+    uint32_t size;
+    uint32_t reserved;
+} KernelSysvMessage;
+
+typedef struct {
+    uint32_t set;   // the set (index + 1), 0 in a free record
+    uint32_t next;  // the set's next record, or the next free one (index + 1)
+    int32_t pid;
+    uint32_t base;  // its adjustments in KernelSysvArea.undo_values, one per semaphore of the set
+    uint16_t seq;   // the set's when made
+    uint16_t reserved;
+} KernelSysvUndo;
+
+typedef struct {
+    uint32_t set;  // the set (index + 1) whose semaphore a semop sleeps for; 0 in a free record
+    uint16_t sem;
+    uint8_t zero;  // for it to be zero (GETZCNT), else for it to grow (GETNCNT)
+    uint8_t reserved;
+    int32_t pid;
+} KernelSysvWaiter;
+
+typedef struct {
+    uint32_t magic, version, size, reserved;
+    _Atomic uint32_t lock;
+    uint16_t queue_seq, set_seq, segment_seq; // the next sequence number of each kind
+    uint16_t reserved2;
+    uint32_t queues_used, sets_used, segments_used;      // records above these were never used
+    uint32_t queues_in_use, sets_in_use, segments_in_use; // records in use now
+    uint32_t sems_in_use;     // semaphores of the sets in use (SEM_INFO's semaem)
+    uint32_t messages_in_use; // MSG_INFO's msgmap
+    uint64_t message_bytes;   // MSG_INFO's msgtql
+    uint32_t free_message, messages_used; // free list, and never used above
+    uint32_t free_unit, units_used;
+    uint32_t free_undo, undos_used;
+    KernelSysvBuddy sem_buddy, undo_buddy;
+    // Which records are in use, for the lowest free one (Linux's idr_alloc).
+    uint64_t queue_bits[(KERNEL_SYSV_MSGMNI + 63) / 64];
+    uint64_t set_bits[(KERNEL_SYSV_SEMMNI + 63) / 64];
+    uint64_t segment_bits[(KERNEL_SYSV_SHMMNI + 63) / 64];
+    KernelWakePoint wakes[KERNEL_SYSV_WAKES];
+    KernelSysvWaiter waiters[KERNEL_SYSV_WAITERS];
+    KernelSysvQueue queues[KERNEL_SYSV_MSGMNI];
+    KernelSysvSet sets[KERNEL_SYSV_SEMMNI];
+    KernelSysvSegment segments[KERNEL_SYSV_SHMMNI];
+    KernelSysvMessage messages[KERNEL_SYSV_MESSAGES];
+    uint32_t unit_next[KERNEL_SYSV_UNITS]; // a message's next unit, or the next free one (index + 1)
+    unsigned char units[KERNEL_SYSV_UNITS][KERNEL_SYSV_UNIT];
+    KernelSysvUndo undos[KERNEL_SYSV_UNDOS];
+    KernelSysvSem sems[KERNEL_SYSV_SEMS];
+    KernelSysvBuddyUnit sem_units[KERNEL_SYSV_SEMS];
+    int16_t undo_values[KERNEL_SYSV_UNDO_VALUES];
+    KernelSysvBuddyUnit undo_units[KERNEL_SYSV_UNDO_VALUES];
+} KernelSysvArea;
+
+void kernel_sysv_format(KernelSysvArea *area);
+// 0 when `area` is one kernel_sysv_format made, else -LINUX_EINVAL.
+int kernel_sysv_check(const KernelSysvArea *area);
+
+// Linux's ids: the record's index and its sequence number (ipc_buildid, IPCMNI_SHIFT 15).
+static inline int32_t kernel_sysv_id(uint32_t index, uint16_t seq) {
+    return (int32_t)(((uint32_t)(seq & 0xffff) << 15) + index);
+}
+
+// The System V IPC system calls of `task`'s process, by the aarch64 numbers less 186 (msgget 0 ...
+// shmdt 11; core/syscall.c maps x86-64's onto them). `memory` is the guest's; shmat and shmdt map
+// through `map` (GuestHost.map_file) and `unmap` (munmap of the range). The result, or a negative
+// Linux errno.
+enum {
+    KERNEL_SYSV_MSGGET, KERNEL_SYSV_MSGCTL, KERNEL_SYSV_MSGRCV, KERNEL_SYSV_MSGSND,
+    KERNEL_SYSV_SEMGET, KERNEL_SYSV_SEMCTL, KERNEL_SYSV_SEMTIMEDOP, KERNEL_SYSV_SEMOP,
+    KERNEL_SYSV_SHMGET, KERNEL_SYSV_SHMCTL, KERNEL_SYSV_SHMAT, KERNEL_SYSV_SHMDT,
+};
+struct GuestFdResource;
+typedef struct {
+    int64_t (*map)(void *context, const struct GuestFdResource *file, const uint64_t args[6]);
+    int64_t (*unmap)(void *context, uint64_t address, uint64_t size);
+    void *context;
+} KernelSysvMapper;
+int64_t kernel_sysv_call(struct KernelTask *task, const struct GuestMemory *memory, const KernelSysvMapper *mapper,
+                         unsigned operation, const uint64_t args[5]);
+
+// /proc/sysvipc/msg, sem and shm (kind 0, 1, 2): every object, as Linux lists them. A string of
+// *length bytes the caller frees, or NULL.
+char *kernel_sysv_render_proc(struct Instance *instance, unsigned kind, size_t *length);
+
+// Process `pid` of `instance` is ending (its exit, or its death as reported): its SEM_UNDO
+// adjustments are applied and its semop sleeps are forgotten, before its parent can wait for it,
+// as Linux's exit_sem does.
+void kernel_sysv_process_exit(struct Instance *instance, int32_t pid);
+
+// ---- Snapshots ------------------------------------------------------------------------------------
+//
+// The records of the instance (SNAPSHOT_SYSV_IPC): queues and their messages, sets with their
+// values and SEM_UNDO records, and segments by their tmpfs node, whose bytes the tmpfs section
+// saves (kernel_sysv_segment_nodes). A restore comes after the tmpfs's, into an instance without
+// records.
+// Writes nothing when there is no record.
+int kernel_sysv_snapshot_save(struct Instance *instance, struct SnapshotWriter *out);
+int kernel_sysv_snapshot_restore(struct Instance *instance, struct SnapshotReader *in);
+// A version 0 section (the macOS worker's before these records): its sets and segments, at their
+// ids, the segments' bytes into new tmpfs nodes; and its attaches, which its memory's
+// REGION_SYSV_SHM regions then map (kernel_sysv_snapshot_legacy_source: the segment's object, and
+// the offset in it of the region's start).
+int kernel_sysv_snapshot_restore_legacy(struct Instance *instance, const GuestMemory *memory,
+                                        struct SnapshotReader *in);
 struct MmSource;
-
-int kernel_sysvipc_snapshot_save(struct SnapshotWriter *out);
-int kernel_sysvipc_snapshot_restore(const KernelSysvIpcHost *host, struct SnapshotReader *in,
-                                    uint64_t low, uint64_t high);
-// Describes or remaps a region belonging to a saved attachment, including mprotect splits.
-int kernel_sysvipc_snapshot_source(const GuestRegion *region, struct MmSource *source, uint64_t *offset);
-
-
-// Dispatch a Linux System V IPC syscall (`op` = SYSV_OP_*).
-int64_t kernel_sysvipc_op(const KernelSysvIpcHost *host, uint64_t op, const uint64_t args[5]);
-
-// Detach process-local shared memory attachments on execve (decrements shm_nattch).
-void kernel_sysvipc_on_exec(void);
-
-// Account for inherited shared memory attachments in a forked child.
-void kernel_sysvipc_after_fork(void);
+int kernel_sysv_snapshot_legacy_source(struct Instance *instance, const GuestRegion *region, struct MmSource *source,
+                                       uint64_t *offset);
+void kernel_sysv_snapshot_legacy_attached(struct Instance *instance, const GuestRegion *region);
+// A restored process's memory is back: each region that maps a segment from its start is an attach
+// of this process again (shm_nattch, KernelObjectHold.attaches).
+void kernel_sysv_snapshot_attached(struct Instance *instance, const GuestMemory *memory);
 
 #endif
