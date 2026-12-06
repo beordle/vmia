@@ -850,12 +850,19 @@ static void emit_ic_ivau(EmitCtx *c, unsigned rt) {
     emit(c, ldr_x28(15, FN_SCRATCH2));
 }
 
-// A DSB or ISB: to the engine first when the thread has named code.
-static void emit_barrier(EmitCtx *c, uint32_t insn, uint64_t pc) {
+// A DSB or ISB: to the engine first when the thread has named code. After an
+// ISB, fetch the next guest instruction through the translation table. A writer
+// on another thread can evict this unit while the reader is still executing it
+// and publish completion without setting the reader's own FN_SYNC_HI.
+static void emit_barrier(EmitCtx *c, uint32_t insn, uint64_t pc, int is_isb) {
     emit(c, ldr_x28(26, FN_SYNC_HI));
     emit(c, 0xb4000000u | 2u << 5 | 26u); // cbz x26, the barrier
     emit_trap_insn(c, pc, FN_TRAP_SYNC);
     emit(c, insn);
+    if (is_isb) {
+        emit_mov_imm64(c, 26, pc + 4);
+        emit_branch_to_bank(c, FN_BANK_INDIRECT);
+    }
 }
 
 // ---- LSE atomics as LL/SC loops (insn_isa.h, AARCH64_ISA_OP_LSE) ----------------------------------
@@ -1184,8 +1191,9 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
         if ((insn & 0xffc00000u) == 0xd5000000u) {
             uint32_t sysop = insn & ~31u;
             // DSB (SSBB and PSSBB among them) and ISB (Cache maintenance).
-            if ((insn & 0xfffff0ffu) == 0xd503309fu || (insn & 0xfffff0ffu) == 0xd50330dfu) {
-                emit_barrier(c, insn, pc);
+            uint32_t barrier = insn & 0xfffff0ffu;
+            if (barrier == 0xd503309fu || barrier == 0xd50330dfu) {
+                emit_barrier(c, insn, pc, barrier == 0xd50330dfu);
                 return;
             }
             if (sysop == 0xd53bd040u) {
