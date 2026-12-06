@@ -8,9 +8,15 @@ static unsigned modrm_reg_field(const X86Decoded *d) { return (d->modrm >> 3) & 
 static int has_memory_operand(const X86Decoded *d) { return d->has_modrm && (d->modrm >> 6) != 3; }
 
 X86CompatKind x86_compat_kind(const X86Decoded *d) {
-    if (d->has_vex) return X86_COMPAT_PLAIN;
+    if (d->has_vex) return d->has_vex != 4 && d->map == 1 && d->opcode == 0x77u ? X86_COMPAT_VZERO : X86_COMPAT_PLAIN;
     uint8_t op = d->opcode;
     if (d->map == 1) {
+        unsigned group = modrm_reg_field(d);
+        // FXSAVE, FXRSTOR, XSAVE, XSAVEOPT (0F AE /0 /1 /4 /6), XSAVEC (0F C7 /4); XRSTOR is a
+        // system instruction (x86_insn_system), which the engine makes 32-bit code's there.
+        if (has_memory_operand(d) && !d->has_66 && d->pp != X86_PP_F3 && d->pp != X86_PP_F2 &&
+            ((op == 0xaeu && (group <= 1 || group == 4 || group == 6)) || (op == 0xc7u && group == 4)))
+            return X86_COMPAT_EMULATED;
         if (op == 0xa0u || op == 0xa8u) return X86_COMPAT_EMULATED; // PUSH FS, PUSH GS
         if (op >= 0x80u && op <= 0x8fu) return d->has_66 ? X86_COMPAT_INVALID : X86_COMPAT_JCC;
         if (op == 0x05u || op == 0x07u) return X86_COMPAT_INVALID; // SYSCALL, SYSRET: #UD outside 64-bit mode
@@ -67,6 +73,29 @@ static int implicit_memory(const X86Decoded *d) {
                            (op >= 0x6cu && op <= 0x6fu));
 }
 
+// Whether the W bit of a VEX or EVEX instruction makes a general register operand 64-bit: its W1 form
+// is 64-bit mode's alone, and 32-bit code ignores W there (the operation is the W0 one). Elsewhere
+// W chooses what 32-bit code has too (PS or PD, D or Q elements).
+static int w_widens_gpr(const X86Decoded *d) {
+    int evex = d->has_vex == 4, f2_f3 = d->pp == X86_PP_F2 || d->pp == X86_PP_F3;
+    switch (d->map) {
+    case 1:
+        switch (d->opcode) {
+        case 0x6e: case 0x7e: return d->pp == X86_PP_66;          // VMOVD xmm, r/m32 and r/m32, xmm
+        case 0x2a: case 0x2c: case 0x2d: return f2_f3;            // VCVTSI2SS/SD, VCVT(T)SS/SD2SI
+        case 0x78: case 0x79: case 0x7b: return evex && f2_f3;    // VCVT(T)SS/SD2USI, VCVTUSI2SS/SD
+        default: return 0;
+        }
+    case 2: // ANDN, BLSR/BLSMSK/BLSI, BZHI/PEXT/PDEP, MULX, BEXTR/SHLX/SARX/SHRX
+        return !evex && d->opcode >= 0xf2 && d->opcode <= 0xf7 && d->opcode != 0xf4;
+    case 3:
+        if (d->opcode == 0xf0) return !evex;                      // RORX
+        return (d->opcode == 0x16 || d->opcode == 0x22) && d->pp == X86_PP_66; // VPEXTRD, VPINSRD
+    default:
+        return 0;
+    }
+}
+
 int x86_compat_lower(const unsigned char *raw, const X86Decoded *d, unsigned char out[16], X86Decoded *lowered) {
     if (x86_compat_kind(d) != X86_COMPAT_PLAIN) return -1;
     unsigned char bytes[20];
@@ -103,11 +132,11 @@ int x86_compat_lower(const unsigned char *raw, const X86Decoded *d, unsigned cha
         } else if (d->has_vex == 3) {
             bytes[n++] = lead[0];
             bytes[n++] = lead[1] | 0xe0u; // R, X, B clear (inverted)
-            bytes[n++] = lead[2] | 0x40u;
+            bytes[n++] = (lead[2] | 0x40u) & (w_widens_gpr(d) ? 0x7fu : 0xffu);
         } else if (d->has_vex == 4) {
             bytes[n++] = lead[0];
             bytes[n++] = lead[1] | 0xf0u; // R, X, B, R' clear
-            bytes[n++] = lead[2] | 0x40u;
+            bytes[n++] = (lead[2] | 0x40u) & (w_widens_gpr(d) ? 0x7fu : 0xffu);
             bytes[n++] = lead[3] | 0x08u; // V' clear
         }
         // The opcode bytes, with 82 as 80 (its 64-bit mode is #UD).

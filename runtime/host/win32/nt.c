@@ -1,6 +1,7 @@
 // The NT native calls and conversions host/win32/host_file.c and host/win32/dir_fs.c share (nt.h).
 
 #include "nt.h"
+#include "core/host_unnamed.h"
 #include "../../core/abi_wire.h"
 #include "core/task/cred.h"
 #include "../../core/errno_map.h"
@@ -133,6 +134,31 @@ NtStatus nt_rename(HANDLE handle, HANDLE root, const wchar_t *name, size_t lengt
         status = nt_set_information(handle, &information, sizeof(information), NT_FILE_RENAME_INFORMATION);
     }
     return status;
+}
+
+NtStatus nt_link(HANDLE handle, HANDLE root, const wchar_t *name, size_t length) {
+    // FILE_LINK_INFORMATION, whole, as nt_rename sends its structure.
+    struct {
+        ULONG flags;
+        HANDLE root;
+        ULONG size;
+        wchar_t name[NT_NAME_MAX];
+    } information = {.root = root, .size = (ULONG)(length * sizeof(wchar_t))};
+    if (length >= NT_NAME_MAX) return STATUS_NAME_TOO_LONG_;
+    memcpy(information.name, name, information.size);
+    return nt_set_information(handle, &information, sizeof(information), NT_FILE_LINK_INFORMATION);
+}
+
+int nt_remove_name(HANDLE handle) {
+    enum { DELETE_ = 0x1, POSIX_SEMANTICS = 0x2, IGNORE_READONLY_ATTRIBUTE = 0x10 };
+    ULONG flags = DELETE_ | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE;
+    NtStatus status = nt_set_information(handle, &flags, sizeof(flags), NT_FILE_DISPOSITION_INFORMATION_EX);
+    if (status < 0 && nt_unsupported(status)) {
+        nt_set_mode(handle, 0200);
+        BOOLEAN remove = TRUE;
+        status = nt_set_information(handle, &remove, sizeof(remove), NT_FILE_DISPOSITION_INFORMATION);
+    }
+    return status < 0 ? -nt_errno(status) : 0;
 }
 
 int nt_unsupported(NtStatus status) {
@@ -363,6 +389,12 @@ int nt_stat(HANDLE handle, DWORD type, KernelStat *out) {
     out->dev_minor = (stat.serial & 0xff) | (stat.serial >> 12 & ~0xffu);
     out->ino = (uint64_t)stat.id.QuadPart;
     out->nlink = stat.links ? stat.links : 1;
+    // An unnamed file's staging name (core/host_unnamed.h) is no link the guest has: a hidden file
+    // until it is named, and one with another name too after, while a host without POSIX deletes
+    // keeps the staging name until the file's last handle closes.
+    if (!directory && ((stat.attributes & FILE_ATTRIBUTE_HIDDEN) || stat.links > 1) &&
+        host_unnamed_staged((int64_t)(intptr_t)handle))
+        --out->nlink;
     out->size = directory ? 4096 : stat.end.QuadPart;
     out->blocks = (directory ? 4096 : stat.allocated.QuadPart) / 512;
     out->atime = unix_time(stat.accessed);

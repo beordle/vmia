@@ -54,11 +54,15 @@ int kernel_files_mknod(const KernelPath *path, uint32_t mode, uint64_t device);
 int kernel_files_open(KernelFiles *files, const char *path, uint64_t kflags, GuestFileDescription **file);
 
 // The whole contents of a file that execve loads: a view the host mapped (KernelFileOps.view),
-// or a copy. Read-only either way.
+// or a copy. Read-only either way. With what the file was before any of it was read: its stat,
+// and the host's wall clock taken just before that stat, by which core/mm/image.h tells whether
+// the bytes are still the file's.
 typedef struct {
     const unsigned char *data;
     size_t size;
     void (*unview)(const unsigned char *view, size_t size); // NULL for a copy (malloc'ed)
+    KernelStat status;
+    int64_t read_ns; // kernel_clock_realtime_ns
 } KernelFileBytes;
 
 // The whole contents of the regular file at guest path `path`, which the guest may execute, for
@@ -70,6 +74,6 @@ int kernel_files_load(KernelFiles *files, const char *path, KernelFileBytes *byt
 int kernel_file_load(GuestFileDescription *file, KernelFileBytes *bytes);
 void kernel_file_bytes_release(KernelFileBytes *bytes);
 // The stat of an open file, as fstat reports it.
-int kernel_file_stat(GuestFileDescription *file, KernelStat *out);
+int kernel_file_stat(const GuestFileDescription *file, KernelStat *out);
 
 #endif

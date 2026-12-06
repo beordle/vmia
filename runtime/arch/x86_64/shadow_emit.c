@@ -799,22 +799,40 @@ static void emit_trap_exit(X86Emit *e, uint64_t guest_rip, uint64_t info);
 
 // The check of a block that checks its source (X86TranslateRequest.check_source), after the rest of
 // its code: the block's entry jumps here (its `jmp rel32` at `entry`), and here back to after that
-// jump when the guest's `size` bytes at guest_rip are still `bytes`. Leaves every guest register
-// and RFLAGS as they were, and the guest's red zone: RCX, RAX and RDX wait below it
-// (X86_CHECK_SPILL). Each 8 bytes (the last 8 may overlap the ones before) are loaded into RCX and
-// the expected value, negated in a table after the check, added with `lea` (into RDX first), which
-// JRCXZ tests; fewer than 8 bytes, 4 at a time, the expected value in the `lea` itself, and fewer
-// than 4, one at a time. Returns where it reads the guest's bytes (X86TranslateResult.check_offset,
-// .check_end).
-static void emit_source_check(X86Emit *e, size_t entry, uint64_t guest_rip, const unsigned char *bytes, size_t size,
+// jump when the guest's `size` bytes at `address` are still `bytes`. Leaves every guest register
+// and RFLAGS as they were. 64-bit code's RCX, RAX and RDX wait below its red zone
+// (X86_CHECK_SPILL); 32-bit code, which has no red zone, keeps its stack, and its RCX waits in r11,
+// r8 and r10 taking RAX's and RDX's parts (the translation's registers there). Each 8 bytes (the
+// last 8 may overlap the ones before) are loaded into RCX and the expected value, negated in a table
+// after the check, added with `lea` (into RDX first), which JRCXZ tests; fewer than 8 bytes, 4 at a
+// time, the expected value in the `lea` itself, and fewer than 4, one at a time. Returns where it
+// reads the guest's bytes (X86TranslateResult.check_offset, .check_end).
+static void emit_check_registers(X86Emit *e, int save) {
+    if (e->compat) {
+        if (save) emit_mov_rr(e, 11, 1);
+        else emit_mov_rr(e, 1, 11);
+        return;
+    }
+    if (save) {
+        emit_move_rsp(e, -X86_CHECK_SPILL);
+        emit_store_rsp(e, 1, 0);
+        emit_store_rsp(e, 0, 8);
+        emit_store_rsp(e, 2, 16);
+    } else {
+        emit_load_rsp(e, 1, 0);
+        emit_load_rsp(e, 0, 8);
+        emit_load_rsp(e, 2, 16);
+        emit_move_rsp(e, X86_CHECK_SPILL);
+    }
+}
+static void emit_source_check(X86Emit *e, size_t entry, uint64_t address, const unsigned char *bytes, size_t size,
                               size_t *check_offset, size_t *check_end) {
     int32_t rel = (int32_t)(e->len - (entry + 5));
     memcpy(e->buf + entry + 1, &rel, 4);
-    emit_move_rsp(e, -X86_CHECK_SPILL);
-    emit_store_rsp(e, 1, 0);
-    emit_store_rsp(e, 0, 8);
-    emit_store_rsp(e, 2, 16);
-    emit_movabs(e, 0, guest_rip);
+    emit_check_registers(e, 1);
+    // The source's address in rax (r8 for 32-bit code), the expected value in rdx (r10: REX.R, REX.X).
+    unsigned base_rex = e->compat ? 0x01u : 0, value_rex = e->compat ? 0x04u : 0;
+    emit_movabs(e, e->compat ? 8 : 0, address);
     *check_offset = e->len;
     enum { MOST = X86_CHECK_MAX_GUEST_BYTES / 4 + 4 };
     size_t stale[MOST], stale_count = 0;
@@ -825,10 +843,12 @@ static void emit_source_check(X86Emit *e, size_t entry, uint64_t guest_rip, cons
         size_t from = at + step > size ? size - step : at;
         // mov rcx, qword [rax + disp] / mov ecx, dword [rax + disp] / movzx ecx, byte [rax + disp]
         if (step == 8) {
-            eb(e, 0x48u); eb(e, 0x8bu);
+            eb(e, (uint8_t)(0x48u | base_rex)); eb(e, 0x8bu);
         } else if (step == 4) {
+            if (base_rex) eb(e, (uint8_t)(0x40u | base_rex));
             eb(e, 0x8bu);
         } else {
+            if (base_rex) eb(e, (uint8_t)(0x40u | base_rex));
             eb(e, 0x0fu); eb(e, 0xb6u);
         }
         if (from < 128) {
@@ -841,11 +861,11 @@ static void emit_source_check(X86Emit *e, size_t entry, uint64_t guest_rip, cons
         if (step == 8) {
             uint64_t expected;
             memcpy(&expected, bytes + from, 8);
-            eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x15u);          // mov rdx, [rip + disp32]: the table's
+            eb(e, (uint8_t)(0x48u | value_rex)); eb(e, 0x8bu); eb(e, 0x15u); // mov rdx, [rip + disp32]: the table's
             table[table_count].disp_pos = e->len;
             table[table_count++].negated = 0 - expected;
             eu32(e, 0);
-            eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x11u); // lea rcx, [rcx + rdx]
+            eb(e, (uint8_t)(0x48u | value_rex >> 1)); eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x11u); // lea rcx, [rcx + rdx]
         } else {
             uint32_t expected = 0;
             memcpy(&expected, bytes + from, step);
@@ -856,21 +876,15 @@ static void emit_source_check(X86Emit *e, size_t entry, uint64_t guest_rip, cons
         stale[stale_count++] = e->len - 4;
     }
     *check_end = e->len;
-    emit_load_rsp(e, 1, 0);
-    emit_load_rsp(e, 0, 8);
-    emit_load_rsp(e, 2, 16);
-    emit_move_rsp(e, X86_CHECK_SPILL);
+    emit_check_registers(e, 0);
     eb(e, 0xe9u);
     eu32(e, (uint32_t)(int32_t)((int64_t)(entry + 5) - (int64_t)(e->len + 4)));
     for (size_t i = 0; i < stale_count && !e->overflow; ++i) {
         rel = (int32_t)(e->len - (stale[i] + 4));
         memcpy(e->buf + stale[i], &rel, 4);
     }
-    emit_load_rsp(e, 1, 0);
-    emit_load_rsp(e, 0, 8);
-    emit_load_rsp(e, 2, 16);
-    emit_move_rsp(e, X86_CHECK_SPILL);
-    emit_trap_exit(e, guest_rip, x86_trap_info(X86_TRAP_STALE, 0, 0, 0));
+    emit_check_registers(e, 0);
+    emit_trap_exit(e, address, x86_trap_info(X86_TRAP_STALE, 0, 0, 0)); // the guest's code is dropped by address
     if (!table_count) return;
     while ((e->shadow_base + e->len) % 8) eb(e, 0xccu);
     for (size_t i = 0; i < table_count; ++i) {
@@ -1492,8 +1506,17 @@ static int emit_compat(X86Emit *e, const unsigned char *raw, const X86Decoded *d
         emit_esp32(e, 0x89u, 8, -4);
         emit_move_esp(e, -4);
         return 0;
-    case X86_COMPAT_POPF:
+    case X86_COMPAT_POPF: {
         emit_esp32(e, 0x8bu, 8, 0);
+        // A value with TF goes to the engine (X86_SYSTEM_POPF): translated code never runs with
+        // the guest's TF. TEST changes only flags the POPF replaces.
+        eb(e, 0x41u); eb(e, 0xf7u); eb(e, 0xc0u); eu32(e, 0x100u); // test r8d, 0x100
+        eb(e, 0x0fu); eb(e, 0x84u);                                 // jz past the exit
+        size_t over = e->len;
+        eu32(e, 0);
+        emit_trap_exit(e, eip, x86_trap_info_system((unsigned)d->len, X86_SYSTEM_POPF));
+        int32_t skip = (int32_t)(e->len - (over + 4));
+        memcpy(e->buf + over, &skip, 4);
         emit_move_esp(e, 4);
         e->fixup_rsp_bias = -4;
         emit_fixup(e, 0);
@@ -1501,6 +1524,7 @@ static int emit_compat(X86Emit *e, const unsigned char *raw, const X86Decoded *d
         eb(e, 0x41u); eb(e, 0x50u); // push r8
         eb(e, 0x9du);              // popfq
         return 0;
+    }
     case X86_COMPAT_ENTER: {
         uint16_t size;
         memcpy(&size, raw + d->imm_pos, 2);
@@ -1596,6 +1620,21 @@ static int emit_compat(X86Emit *e, const unsigned char *raw, const X86Decoded *d
         emit_indirect_jump(e, 0, kind == X86_COMPAT_CALL_RM ? X86_SITE_CALL : X86_SITE_JMP);
         return 1;
     }
+    case X86_COMPAT_VZERO:
+        // VEX.128 writes clear their register up to its full width: VMOVAPS xmm, xmm for
+        // VZEROUPPER, VXORPS xmm, xmm, xmm for VZEROALL, of xmm0 to xmm7.
+        for (unsigned i = 0; i < 8; ++i) {
+            eb(e, 0xc5u);
+            if (d->vl) {
+                eb(e, (uint8_t)(0x80u | (~i & 15u) << 3));
+                eb(e, 0x57u);
+            } else {
+                eb(e, 0xf8u);
+                eb(e, 0x28u);
+            }
+            eb(e, (uint8_t)(0xc0u | i << 3 | i));
+        }
+        return 0;
     case X86_COMPAT_EMULATED:
         emit_trap_exit(e, eip, x86_trap_info_system((unsigned)d->len, X86_SYSTEM_COMPAT));
         return 1;
@@ -1603,6 +1642,63 @@ static int emit_compat(X86Emit *e, const unsigned char *raw, const X86Decoded *d
         eb(e, 0x0fu); eb(e, 0x0bu);
         return 1;
     }
+}
+
+// For a guest that single-steps (X86TranslateRequest.step): a REP MOVS, STOS, LODS, CMPS or SCAS as
+// one iteration, which the CPU traps after: none when (E)CX is 0, else the instruction without its
+// REP, (E)CX less one, and an exit to the instruction again while (E)CX is not 0 (and CMPS or
+// SCAS's ZF says go on), else to the next. Returns 1 when it emitted it, 0 for another instruction.
+static int emit_rep_iteration(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t g_rip,
+                              uint64_t g_next, DirectExit *exits, size_t *exit_count) {
+    uint8_t op = d->opcode, rep = 0;
+    if (d->has_vex || d->map != 0 || !((op >= 0xa4u && op <= 0xa7u) || (op >= 0xaau && op <= 0xafu))) return 0;
+    unsigned char bytes[16], lowered[16], normalized[16];
+    size_t n = 0;
+    for (size_t i = 0; i < d->len; ++i) {
+        if (i < d->prefix_end && (raw[i] == 0xf2u || raw[i] == 0xf3u)) {
+            rep = raw[i];
+            continue;
+        }
+        bytes[n++] = raw[i];
+    }
+    if (!rep) return 0;
+    X86Decoded once;
+    if ((e->compat ? x86_decode_compat : x86_decode)(bytes, n, &once)) return 0;
+    const unsigned char *code = bytes;
+    if (e->compat) {
+        X86Decoded lowered_d;
+        if (x86_compat_lower(bytes, &once, lowered, &lowered_d)) return 0;
+        code = lowered;
+        once = lowered_d;
+    }
+    if (has_fs_gs_prefix(code, &once)) {
+        if (drop_segment_overrides(code, &once, normalized)) return 0;
+        code = normalized;
+    }
+    int ecx = e->compat || d->has_67, compare = op == 0xa6u || op == 0xa7u || op == 0xaeu || op == 0xafu;
+    if (ecx) eb(e, 0x67u);
+    eb(e, 0xe3u); // jrcxz (jecxz) to the next instruction
+    size_t none = e->len;
+    eb(e, 0);
+    emit_plain(e, code, &once, g_next);
+    if (!ecx) eb(e, 0x48u);
+    eb(e, 0x8du); eb(e, 0x49u); eb(e, 0xffu); // lea (e)cx, [rcx - 1]: RFLAGS stay the instruction's
+    size_t stop = 0;
+    if (compare) {
+        eb(e, rep == 0xf3u ? 0x75u : 0x74u); // REPE ends at NZ, REPNE at Z
+        stop = e->len;
+        eb(e, 0);
+    }
+    if (ecx) eb(e, 0x67u);
+    eb(e, 0xe3u);
+    size_t last = e->len;
+    eb(e, 0);
+    exits[(*exit_count)++] = emit_exit_jmp(e, e->compat ? compat_target(g_rip) : g_rip);
+    patch_rel8(e, none);
+    if (stop) patch_rel8(e, stop);
+    patch_rel8(e, last);
+    exits[(*exit_count)++] = emit_exit_jmp(e, e->compat ? compat_target(g_next) : g_next);
+    return 1;
 }
 
 int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *out) {
@@ -1664,7 +1760,8 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
     size_t source_bytes = 0;
     int terminated = 0;
 
-    while (pos < max_bytes && insn_count < X86_MAX_BLOCK_INSNS && e.len < cap - tail) {
+    size_t max_insns = req->single_instruction ? 1 : X86_MAX_BLOCK_INSNS;
+    while (pos < max_bytes && insn_count < max_insns && e.len < cap - tail) {
         X86Decoded d;
         if ((e.compat ? x86_decode_compat : x86_decode)(req->bytes + pos, max_bytes - pos, &d)) {
             // Unrecognized or truncated at buffer edge: stop block here (if we emitted anything), else emit ud2.
@@ -1686,6 +1783,17 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         uint64_t g_next = e.compat ? (uint32_t)(g_rip + d.len) : g_rip + d.len;
         pos += d.len;
         ++insn_count;
+        // A guest that single-steps: PUSHF and POPF read and write its TF, which the engine keeps.
+        if (req->step && !d.has_vex && d.map == 0 && (d.opcode == 0x9cu || d.opcode == 0x9du)) {
+            emit_trap_exit(&e, g_rip, x86_trap_info_system((unsigned)d.len, d.opcode == 0x9cu ? X86_SYSTEM_PUSHF : X86_SYSTEM_POPF));
+            terminated = 1;
+            break;
+        }
+        // ... and a REP string instruction traps after each iteration, at itself until the last.
+        if (req->step && emit_rep_iteration(&e, raw, &d, g_rip, g_next, exits, &exit_count)) {
+            terminated = 1;
+            break;
+        }
         // 32-bit code: what is not plain here (compat.h), the rest lowered to its 64-bit form, which
         // goes on below as 64-bit code does.
         unsigned char lowered[16];
@@ -1700,6 +1808,16 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             X86Decoded lowered_d;
             if (kind == X86_COMPAT_PLAIN && x86_compat_lower(raw, &d, lowered, &lowered_d)) kind = X86_COMPAT_INVALID;
             if (kind != X86_COMPAT_PLAIN) {
+                // What the guest's CPU lacks raises SIGILL here as below (1c): VZEROUPPER without
+                // AVX, XSAVE without XSAVE.
+                if (req->isa && req->isa->enforced) {
+                    GuestIsaRequirement need = x86_isa_requirement(&d);
+                    if (guest_isa_action(req->isa, &need) == GUEST_ISA_FORBID) {
+                        emit_trap_exit(&e, g_rip, x86_trap_info(X86_TRAP_ISA_MISSING, (unsigned)(g_next - g_rip), 0, 0));
+                        terminated = 1;
+                        break;
+                    }
+                }
                 if (emit_compat(&e, raw, &d, kind, g_rip, g_next, exits, &exit_count, &return_rip)) {
                     terminated = 1;
                     break;
@@ -1771,6 +1889,18 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
                 }
                 continue;
             }
+        }
+
+        // 1d. POPF of a value with TF goes to the engine (X86_SYSTEM_POPF): translated code never
+        //     runs with the guest's TF. TEST changes only flags the POPF replaces.
+        if (!e.compat && d.map == 0 && d.opcode == 0x9du && !d.has_vex) {
+            eb(&e, 0xf6u); eb(&e, 0x44u); eb(&e, 0x24u); eb(&e, 0x01u); eb(&e, 0x01u); // test byte [rsp + 1], 1
+            eb(&e, 0x0fu); eb(&e, 0x84u);                                               // jz past the exit
+            size_t over = e.len;
+            eu32(&e, 0);
+            emit_trap_exit(&e, g_rip, x86_trap_info_system((unsigned)d.len, X86_SYSTEM_POPF));
+            int32_t skip = (int32_t)(e.len - (over + 4));
+            memcpy(e.buf + over, &skip, 4);
         }
 
         // 2. Unconditional direct JMP rel8 (EB) / rel32 (E9)
@@ -1931,7 +2061,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
     size_t check_offset = 0, check_end = 0;
     if (source_bytes < pos) source_bytes = pos;
     if (req->check_source)
-        emit_source_check(&e, check_entry, req->guest_rip, req->bytes, source_bytes, &check_offset, &check_end);
+        emit_source_check(&e, check_entry, guest_start, req->bytes, source_bytes, &check_offset, &check_end);
 
     if (e.overflow) {
         free(buf);

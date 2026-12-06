@@ -15,12 +15,14 @@
 // the retired AOT engine's, run it too, with a warning.
 //
 // ELFRUN_EGRESS is where the guest's network traffic goes (core/net/egress.h): direct (the
-// default), deny, or socks5://[USER[:PASSWORD]@]HOST:PORT. The guest's loopback is the instance's
+// default), deny, or through a proxy, socks5://[USER[:PASSWORD]@]HOST:PORT or
+// http://[USER[:PASSWORD]@]HOST:PORT. The guest's loopback is the instance's
 // own (core/net/loopback.h); ELFRUN_PUBLISH lists the ports the host reaches it at, as docker -p
 // takes them: [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp], separated by commas. ELFRUN_DNS is what
 // becomes of the guest's DNS queries (core/net/dns.h), for example
-// ELFRUN_DNS='*.ads.example nxdomain; fake-ip:198.18.0.0/15', or rules:FILE; unset, none is
-// intercepted (configure_egress).
+// ELFRUN_DNS='*.ads.example nxdomain; fake-ip:198.18.0.0/15', or rules:FILE; unset, the egress
+// setting's default (kernel_egress_set_dns: through a proxy, fake-ip; otherwise none), and empty,
+// none (configure_egress).
 //
 // ELFRUN_ROOT is the host directory that is the guest's root file system, the host's own root
 // when unset. The guest cannot leave it (host/posix/dir_fs.h). /proc, /sys and /dev are the
@@ -818,7 +820,8 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     linux_program_release(&current_program);
     current_program = prepared;
     LinuxProgram program;
-    if (linux_program_install(&worker.space, &current_program, &worker.cpu_aux, &program)) linux_signals_die(SIGSEGV);
+    if (linux_program_install(&worker.space, &worker.instance.instance, &current_program, &worker.cpu_aux, &program))
+        linux_signals_die(SIGSEGV);
     set_process_info();
     kernel_lock_release(task);
     worker.engine->enter(thread, &program);
@@ -1167,7 +1170,7 @@ static char *read_dns_rules(const char *path) {
 // starts with, and its text is wiped from the worker's memory.
 //
 // ELFRUN_DNS is the DNS rules (kernel_egress_set_dns, core/net/dns.h), or rules:FILE for a file of
-// them; unset, every query is routed as any datagram. fake-ip's names go in the instance's table,
+// them; unset, the egress setting's default (kernel_egress_set_dns). fake-ip's names go in the instance's table,
 // which every worker of the instance shares (open_process_table).
 static void configure_egress(void) {
     char *spec = getenv("ELFRUN_EGRESS");
@@ -1488,7 +1491,9 @@ static void start_record(const LinuxZygoteStart *start, LinuxProgram *program) {
     kernel_files_after_fork(&worker.kernel_files, 1);
     if (!error) error = kernel_program_prepare(&worker.kernel_files, GUEST_X86_64, &current_program.program);
     kernel_current = task; // the credentials and AT_SECURE the auxiliary vector shows
-    if (!error) error = linux_program_install(&worker.space, &current_program, &worker.cpu_aux, program);
+    if (!error)
+        error = linux_program_install(&worker.space, &worker.instance.instance, &current_program, &worker.cpu_aux,
+                                      program);
     kernel_current = NULL;
     if (error) linux_signals_die(SIGSEGV);
     free((void *)start->record);
@@ -1600,7 +1605,8 @@ int main(int argc, char **argv) {
         }
         kernel_process_show(&worker.process, &current_program.program.exec);
         kernel_task_name_after(&worker.main_thread.task, &current_program.program.exec);
-        if ((error = linux_program_install(&worker.space, &current_program, &worker.cpu_aux, &program))) {
+        if ((error = linux_program_install(&worker.space, &worker.instance.instance, &current_program,
+                                           &worker.cpu_aux, &program))) {
             fprintf(stderr, "elfrun-linux: cannot load %s: %s\n", argv[1], strerror(-error));
             _exit(EXIT_WORKER_FAILURE);
         }

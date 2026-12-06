@@ -58,6 +58,10 @@ sh "$runtime/tools/build_linux.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/escape.c" -o "$out/escape"
 # 32-bit code in a 64-bit process (arch/x86_64/compat.h): fixed-address, below 4 GiB.
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/compat.c" -o "$out/compat"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/compat_fuzz.c" -o "$out/compat_fuzz"
+# Single steps with the guest's TF, in 64-bit and in 32-bit code: fixed-address, below 4 GiB.
+"$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/step.c" -o "$out/step"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/tmpfile.c" -o "$out/tmpfile"
 # Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
 # Process creation under load: fork, exec, vfork and posix_spawn, many times over.
@@ -223,6 +227,24 @@ expect scope-inet-rights-host 0 "$out/scope" --inet-rights
 expect_line scope-inet-rights-host stdout DONE
 expect shadow-scope-inet-rights 0 "$worker" "$out/scope" --inet-rights
 expect_line shadow-scope-inet-rights stdout DONE
+# Devices of /dev and signalfds in SCM_RIGHTS and across a vfork child's execve: the description
+# the instance shares is the file's status flags and what it is (runtime/core/fd/shared_status.h).
+expect scope-status-rights-host 0 "$out/scope" --status-rights
+expect_line scope-status-rights-host stdout DONE
+expect shadow-scope-status-rights 0 "$worker" "$out/scope" --status-rights
+expect_line shadow-scope-status-rights stdout DONE
+# Generated files (/proc, /sys) in SCM_RIGHTS, fork and a vfork child's execve: their text moves into
+# the instance's tmpfs, whose description holds the offset (runtime/core/fs/kernfs.c).
+expect scope-generated-rights-host 0 "$out/scope" --generated-rights
+expect_line scope-generated-rights-host stdout DONE
+expect shadow-scope-generated-rights 0 "$worker" "$out/scope" --generated-rights
+expect_line shadow-scope-generated-rights stdout DONE
+# Netlink sockets: ports unique per protocol, and one queue however many processes hold a socket
+# (runtime/core/net/netlink.c, the instance's records).
+expect scope-netlink-host 0 "$out/scope" --netlink
+expect_line scope-netlink-host stdout DONE
+expect shadow-scope-netlink 0 "$worker" "$out/scope" --netlink
+expect_line shadow-scope-netlink stdout DONE
 if selected shadow-scope; then
     . "$here/known_failures.sh"
     status=0
@@ -252,15 +274,18 @@ expect_line "shadow-jit-churn" stderr '.* recycles=[1-9][0-9]* .*'
 # watched before its bytes are read).
 expect "shadow-jit-kicks" 0 "$worker" "$out/jit" kicks
 expect_line "shadow-jit-kicks" stdout 'ok kicks 20000'
-expect "shadow-jit-smc" 0 "$worker" "$out/jit" smc
-expect_line "shadow-jit-smc" stdout 'ok smc 20000'
+# smc, relink, neighbour and dual wait for the other threads each round, so their time grows with
+# the CPUs' load as natively (several hundred times on a loaded machine): 5000 rounds keep them in
+# the limit there; tests/stress repeats them for more.
+expect "shadow-jit-smc" 0 "$worker" "$out/jit" smc 5000
+expect_line "shadow-jit-smc" stdout 'ok smc 5000'
 # Jumps the engine links and unlinks while other threads run them (each rel32 changes whole),
 # and writes into a page the engine watches only while it translates the code before it (a write
 # that faulted meanwhile is retried). Each failed within a second on several CPUs before.
-expect "shadow-jit-relink" 0 timeout 120 "$worker" "$out/jit" relink
-expect_line "shadow-jit-relink" stdout 'ok relink 20000'
-expect "shadow-jit-neighbour" 0 timeout 120 "$worker" "$out/jit" neighbour
-expect_line "shadow-jit-neighbour" stdout 'ok neighbour 20000'
+expect "shadow-jit-relink" 0 timeout 120 "$worker" "$out/jit" relink 5000
+expect_line "shadow-jit-relink" stdout 'ok relink 5000'
+expect "shadow-jit-neighbour" 0 timeout 120 "$worker" "$out/jit" neighbour 5000
+expect_line "shadow-jit-neighbour" stdout 'ok neighbour 5000'
 # Code rewritten by every store form the engine replays, with other code in the same 16 KiB and
 # data the guest counts in the same page (engine/shadow/watch.h); functions written a byte at a
 # time, which the engine stops replaying; and code rewritten through the writable view of an
@@ -269,8 +294,8 @@ expect "shadow-jit-forms" 0 timeout 120 "$worker" "$out/jit" forms 5000
 expect_line "shadow-jit-forms" stdout 'ok forms 5000'
 expect "shadow-jit-burst" 0 timeout 120 "$worker" "$out/jit" burst
 expect_line "shadow-jit-burst" stdout 'ok burst 2000'
-expect "shadow-jit-dual" 0 timeout 120 "$worker" "$out/jit" dual
-expect_line "shadow-jit-dual" stdout 'ok dual 20000'
+expect "shadow-jit-dual" 0 timeout 120 "$worker" "$out/jit" dual 5000
+expect_line "shadow-jit-dual" stdout 'ok dual 5000'
 
 # The host's own programs, through its dynamic linker.
 expect "shadow-host-echo" 0 "$worker" /bin/echo dynamic echo
@@ -389,6 +414,51 @@ for cpu in '' x86-64-v2; do
         failed="$failed $test_name-output"
     fi
 done
+# Random 32-bit code (tests/linux/compat_fuzz.c): registers, flags, x87 and vector state, memory and
+# the signals it raises, against the host kernel's, case by case, with the vector instructions the
+# host's CPU has. Not yet: INT 0x80 system calls other than set_thread_area (int80). Code that writes
+# itself also on pages written over and over (slots=4), which would be checked (engine/shadow/watch.h)
+# if it did not write the rest of the block it runs in.
+fuzz_isa=sse
+grep -qw avx2 /proc/cpuinfo && fuzz_isa=avx2
+grep -qw avx512f /proc/cpuinfo && fuzz_isa=avx512
+# XSAVE's family apart, with the 64-bit code's xmm8-15 zero: where an XRSTOR leaves SSE or AVX
+# state initial, the worker keeps it in use for the 64-bit code's registers that are not zero.
+for fuzz in "shadow-compat-fuzz seed=1 count=400 isa=$fuzz_isa skip=int80,xsave" \
+    "shadow-compat-fuzz-xsave seed=2 count=300 isa=$fuzz_isa only=fpenv,xsave xhigh=zero" \
+    "shadow-compat-fuzz-smc seed=3 count=300 isa=$fuzz_isa only=smc slots=4"; do
+    # shellcheck disable=SC2086
+    set -- $fuzz
+    test_name=$1
+    shift
+    expect "$test_name-native" 0 "$out/compat_fuzz" "$@"
+    expect "$test_name" 0 "$worker" "$out/compat_fuzz" "$@"
+    if selected "$test_name" && ! cmp -s "$out/$test_name-native.out" "$out/$test_name.out"; then
+        printf '%s: FAILED (output differs from the host kernel'"'"'s)\n' "$test_name"
+        diff "$out/$test_name-native.out" "$out/$test_name.out" | head -n 10 | sed 's/^/    /'
+        failed="$failed $test_name-output"
+    fi
+done
+
+# The guest's TF (tests/linux/step.c): a SIGTRAP after each instruction, in 64-bit and 32-bit code,
+# as the host kernel sends them.
+expect shadow-step-native 0 "$out/step"
+expect shadow-step 0 "$worker" "$out/step"
+if selected shadow-step && ! cmp -s "$out/shadow-step-native.out" "$out/shadow-step.out"; then
+    printf 'shadow-step: FAILED (output differs from the host kernel'"'"'s)\n'
+    diff "$out/shadow-step-native.out" "$out/shadow-step.out" | head -n 10 | sed 's/^/    /'
+    failed="$failed shadow-step-output"
+fi
+
+# open(O_TMPFILE) in a host directory and in tmpfs, the file in SCM_RIGHTS, and linkat of its
+# magic link (tests/linux/tmpfile.c), as the host kernel does them.
+expect shadow-tmpfile-native 0 "$out/tmpfile"
+expect shadow-tmpfile 0 "$worker" "$out/tmpfile"
+if selected shadow-tmpfile && ! cmp -s "$out/shadow-tmpfile-native.out" "$out/shadow-tmpfile.out"; then
+    printf 'shadow-tmpfile: FAILED (output differs from the host kernel'"'"'s)\n'
+    diff "$out/shadow-tmpfile-native.out" "$out/shadow-tmpfile.out" | head -n 10 | sed 's/^/    /'
+    failed="$failed shadow-tmpfile-output"
+fi
 
 # A root file system of the guest's own, which its paths, ".." and symbolic links cannot leave.
 root=$out/root

@@ -133,7 +133,8 @@ futex 的类别从 MMR 改成 NONE。读 futex 字的地方自己拿需要的锁
 
 - 每个共享 watch 加入它的源的链表：eventfd、timerfd 是事件记录的 `watchers`，FIFO 是队列的 `fifo_sources`，AF_UNIX 是端点的 `unix_sources`（按端点下标和代，`kernel_unix_ref_endpoint`），宿主文件是 `host_sources`（按 `host_ready` 的下标和代）。删 watch、MOD、源的槽位被重用时都摘下或作废。
 - 源的就绪上升时（`source_notify`），只唤醒 watch 它、关心这个方向的那些 epoll 自己的唤醒点：eventfd 和 timerfd 在 `event_notify`，FIFO 在 `kernel_shared_epoll_fifo_changed`，AF_UNIX 在 `end()` 按端点回调（`KernelUnix.epoll_changed`），宿主文件在 `host_ready.c` 的采样、`input`、管道容量变化处。`EPOLLEXCLUSIVE` 的"只交给一个"语义保留在同一条链表上（`selective`）。
-- `epoll_wait` 的 watch 全在链表上时，只等自己 epoll 的唤醒点，不再订阅 `changed`；有不在链表上的 watch（嵌套的 epoll：它的就绪还取决于进程内的 watch）时照旧订阅。全局通知仍然发，给 poll、嵌套等还在广播模式的等待者。
+- 嵌套的 epoll 也是源：一个 epoll 被唤醒时（`wake_epoll`，含它自己的 `epoll_ctl`），沿它的链表再唤醒外层，最多 4 层（Linux 的 EP_MAX_NESTS）。内层进程内 watch 的变化外层看不到，仍由外层每 5 ms 的重查兜底（`shared_epoll_readable`），和以前一样。Electron 里这很常见：Node 集成把 libuv 的 epoll fd 挂进 Chromium 消息循环的 epoll。
+- `epoll_wait` 的 watch 全在链表上时，只等自己 epoll 的唤醒点，不再订阅 `changed`；有不在链表上的 watch 时照旧订阅。全局通知仍然发，给 poll 等还在广播模式的等待者。
 
 改动都在 core，Linux、Windows、macOS worker 共用，没有宿主代码。
 
@@ -141,16 +142,16 @@ futex 的类别从 MMR 改成 NONE。读 futex 字的地方自己拿需要的锁
 
 同一台机器，改动前后交替（`rus.py`，Electron 整次运行）：
 
-| | 原生 | 改前 | 改后 |
-| --- | --- | --- | --- |
-| 自愿切换 | 0.7 万 | 41.3 万 | 8.1–8.3 万（−80%） |
-| sys CPU | 0.15 s | 4.6 s | 1.65–1.75 s |
-| CPU 合计 | 0.45 s | 10.4 s | 6.3–6.6 s |
-| 墙钟 | 1.9 s | 6.0 s | 4.6–4.8 s |
-| IPC 2000 次往返 | 263 ms | 2592 ms | 1322–1468 ms |
-| 页面加载完 | 155 ms | 974 ms | 895 ms |
+| | 原生 | 改前 | 源链表（`3277558`） | 加上嵌套 epoll |
+| --- | --- | --- | --- | --- |
+| 自愿切换 | 0.7 万 | 41.3 万 | 8.1–8.3 万 | 4.4–4.7 万（−89%） |
+| sys CPU | 0.15 s | 4.6 s | 1.65–1.75 s | 1.25 s |
+| CPU 合计 | 0.45 s | 10.4 s | 6.3–6.6 s | 5.45 s |
+| 墙钟 | 1.9 s | 6.0 s | 4.6–4.8 s | 4.25 s |
+| IPC 2000 次往返 | 263 ms | 2592 ms | 1322–1468 ms | 926–1017 ms |
+| 页面加载完 | 155 ms | 974 ms | 895 ms | 867–904 ms |
 
-改后按线程看，原来的空闲线程已不在前列。剩下切换最多的是每个进程里一个 guest 线程（未命名，`Chrome_IOThread` 之外的事件循环），睡在 `epoll_wait` 里仍然每秒被叫醒约 1600 次：它的 epoll 还有不在链表上的 watch，或者睡在别的全局点上，见下一步。
+第一步之后还剩每个进程一个事件循环线程每秒被叫醒约 1600 次：调试打印显示它的 epoll 只 watch 了另一个 epoll，也就是上面的嵌套，于是接上嵌套。之后按线程看，排在前面的都是真正在干活的线程（浏览器主线程、`Chrome_IOThread`、渲染进程的 IO 线程、合成器），唤醒次数和收发的消息量相称。剩下的差距在每条消息本身的代价上：一次 IPC 往返要经过 AF_UNIX 的实例锁、几次跨进程唤醒（门铃加中继线程）和重拿进程锁。
 
 ## 测试
 

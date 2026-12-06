@@ -12,6 +12,9 @@
 //   scope --tmpfs-rights check tmpfs description transfer through AF_UNIX
 //   scope --event-rights check eventfd, FIFO and timerfd transfer through AF_UNIX
 //   scope --epoll-rights check epoll transfer through AF_UNIX
+//   scope --status-rights check /dev device and signalfd transfer through AF_UNIX
+//   scope --generated-rights check /proc and /sys files and directories through AF_UNIX, fork and execve
+//   scope --netlink  check netlink sockets: ports, and one queue through AF_UNIX and fork
 //   scope --memfd        checks anonymous files and seals
 //   scope waiter P   (internal) the unrelated process of the futex-exec check: map the POSIX shared
 //                    memory object P and wait on its futex word
@@ -50,6 +53,9 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/sysmacros.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/timerfd.h>
@@ -909,6 +915,389 @@ static void check_timer_rights(void) {
     if (ep >= 0) close(ep);
     if (fd >= 0) close(fd);
     if (alias >= 0) close(alias);
+}
+
+// Files that are nothing but what they are and their status flags: a device of /dev and a
+// signalfd. The received file is the device, and its description's flags are one with the
+// sender's; a received signalfd reads the receiver's signals, with the description's mask, which
+// signalfd4 on any descriptor of it changes.
+static int send_device_right(void *argument) {
+    int *pair = argument;
+    close(pair[0]);
+    int fd = open("/dev/zero", O_RDWR);
+    return fd >= 0 && send_fd(pair[1], fd) == 0;
+}
+
+static int set_nonblock_received(void *argument) {
+    int fd = receive_fd(*(int *)argument);
+    return fd >= 0 && fcntl(fd, F_SETFL, O_NONBLOCK) == 0;
+}
+
+static int read_received_signal(void *argument) {
+    int fd = receive_fd(*(int *)argument);
+    raise(SIGUSR1); // blocked, inherited mask
+    struct signalfd_siginfo info;
+    struct pollfd ready = {fd, POLLIN, 0};
+    sigset_t other;
+    sigemptyset(&other);
+    sigaddset(&other, SIGUSR2);
+    return fd >= 0 && poll(&ready, 1, 2000) == 1 && read(fd, &info, sizeof(info)) == sizeof(info) &&
+           info.ssi_signo == SIGUSR1 && info.ssi_pid == (uint32_t)getpid() && signalfd(fd, &other, 0) == fd;
+}
+
+static void check_status_rights(void) {
+    int alias = -1;
+    int fd = receive_after_sender_exit(send_device_right, &alias);
+    struct stat status;
+    char bytes[4] = {1, 1, 1, 1};
+    int ok = fd >= 0 && fstat(fd, &status) == 0 && S_ISCHR(status.st_mode) && status.st_rdev == makedev(1, 5) &&
+             (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDWR && read(fd, bytes, 4) == 4 && !bytes[0] && !bytes[3] &&
+             write(fd, bytes, 4) == 4 && fcntl(alias, F_SETFL, O_NONBLOCK) == 0 && (fcntl(fd, F_GETFL) & O_NONBLOCK);
+    report("device-scm-exit", ok, "the received device is not /dev/zero, or its aliases' flags are not one");
+    if (fd >= 0) close(fd);
+    if (alias >= 0) close(alias);
+
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair)) {
+        report("device-scm-flags", 0, "no rights channel");
+        return;
+    }
+    fd = open("/dev/null", O_WRONLY);
+    pid_t pid = start(set_nonblock_received, &pair[1]);
+    ok = fd >= 0 && send_fd(pair[0], fd) == 0 && reap(pid) == 0 && (fcntl(fd, F_GETFL) & O_NONBLOCK) &&
+         (fcntl(fd, F_GETFL) & O_ACCMODE) == O_WRONLY;
+    report("device-scm-flags", ok, "the receiver's F_SETFL is not the sender's description's");
+    if (fd >= 0) close(fd);
+
+    // execve in a vfork child: the new program's descriptor is the parent's description still.
+    fd = open("/dev/null", O_RDWR);
+    char number[16];
+    snprintf(number, sizeof(number), "%d", fd);
+    pid = fd >= 0 ? vfork() : -1;
+    if (pid == 0) {
+        execl("/proc/self/exe", "scope", "ofd-set-flags", number, (char *)NULL);
+        _exit(127);
+    }
+    int changed = O_APPEND | O_NONBLOCK;
+    ok = pid > 0 && reap(pid) == 0 && (fcntl(fd, F_GETFL) & changed) == changed && write(fd, "x", 1) == 1;
+    report("device-vfork-exec-flags", ok, "the exec'd child's F_SETFL is not the parent's description's");
+    if (fd >= 0) close(fd);
+
+    fd = open("/dev/null", O_RDONLY);
+    ok = fd >= 0 && run(set_append, &fd) && (fcntl(fd, F_GETFL) & changed) == changed;
+    report("device-fork-flags", ok, "the fork child's F_SETFL is not the parent's");
+    if (fd >= 0) close(fd);
+
+    sigset_t set, old, other;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    sigemptyset(&other);
+    sigaddset(&other, SIGUSR2);
+    sigprocmask(SIG_BLOCK, &set, &old);
+    sigprocmask(SIG_BLOCK, &other, NULL);
+    fd = signalfd(-1, &set, SFD_NONBLOCK);
+    pid = start(read_received_signal, &pair[1]);
+    struct signalfd_siginfo info;
+    ok = fd >= 0 && send_fd(pair[0], fd) == 0 && reap(pid) == 0 && raise(SIGUSR1) == 0 && raise(SIGUSR2) == 0 &&
+         read(fd, &info, sizeof(info)) == sizeof(info) && info.ssi_signo == SIGUSR2 &&
+         info.ssi_pid == (uint32_t)getpid() && read(fd, &info, sizeof(info)) == -1 && errno == EAGAIN;
+    report("signalfd-scm", ok, "the receiver did not read its own signal, or its signalfd4 did not change the mask");
+    if (fd >= 0) close(fd);
+    struct timespec none = {0, 0};
+    sigaddset(&set, SIGUSR2);
+    while (sigtimedwait(&set, NULL, &none) > 0) {}
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    close(pair[0]);
+    close(pair[1]);
+}
+
+// Generated files (/proc, /sys): one open file description, whose offset every holder moves, and
+// whose text is about the process that opened it, whoever reads it.
+static int read_six_received(void *argument) {
+    int fd = receive_fd(*(int *)argument);
+    char bytes[6];
+    return fd >= 0 && read(fd, bytes, 6) == 6;
+}
+
+static int read_one_received(void *argument) {
+    int fd = receive_fd(*(int *)argument);
+    char byte;
+    return fd >= 0 && read(fd, &byte, 1) == 1;
+}
+
+static int read_six(void *argument) {
+    char bytes[6];
+    return read(*(int *)argument, bytes, 6) == 6;
+}
+
+// The child opens its own /proc/self/status, sends it and waits until the parent has read it.
+static int send_own_status(void *argument) {
+    int *pair = argument;
+    int fd = open("/proc/self/status", O_RDONLY);
+    char go;
+    return fd >= 0 && send_fd(pair[1], fd) == 0 && read(pair[1], &go, 1) == 1;
+}
+
+static int status_pid(int fd) {
+    char text[4096];
+    ssize_t length = pread(fd, text, sizeof(text) - 1, 0);
+    if (length <= 0) return -1;
+    text[length] = 0;
+    const char *line = strstr(text, "\nPid:");
+    return line ? atoi(line + 6) : -1;
+}
+
+static void check_generated_rights(void) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair)) {
+        report("generated-scm-offset", 0, "no rights channel");
+        return;
+    }
+    int fd = open("/proc/self/status", O_RDONLY);
+    char bytes[6];
+    pid_t pid = start(read_six_received, &pair[1]);
+    int ok = fd >= 0 && read(fd, bytes, 6) == 6 && send_fd(pair[0], fd) == 0 && reap(pid) == 0 &&
+             lseek(fd, 0, SEEK_CUR) == 12;
+    report("generated-scm-offset", ok, "the receiver's read did not move the sender's offset");
+    if (fd >= 0) close(fd);
+
+    pid = start(send_own_status, pair);
+    fd = pid > 0 ? receive_fd(pair[0]) : -1;
+    int shown = fd >= 0 ? status_pid(fd) : -1;
+    ok = fd >= 0 && shown == pid && shown != getpid();
+    if (pid > 0) write(pair[0], "g", 1);
+    ok = reap(pid) == 0 && ok;
+    char detail[96];
+    snprintf(detail, sizeof(detail), "the received /proc/self/status shows pid %d, not its opener %d", shown, (int)pid);
+    report("generated-scm-opener", ok, detail);
+    if (fd >= 0) close(fd);
+
+    fd = open("/sys/devices/system/cpu/online", O_RDONLY);
+    pid = start(read_one_received, &pair[1]);
+    int sent = fd >= 0 ? send_fd(pair[0], fd) : -1;
+    ok = sent == 0 && reap(pid) == 0;
+    if (sent) reap(pid);
+    report("generated-scm-sysfs", ok, "a /sys file did not travel");
+    if (fd >= 0) close(fd);
+    close(pair[0]);
+    close(pair[1]);
+
+    fd = open("/proc/self/status", O_RDONLY);
+    ok = fd >= 0 && run(read_six, &fd) && lseek(fd, 0, SEEK_CUR) == 6 && fcntl(fd, F_SETFL, O_NONBLOCK) == 0 &&
+         run(read_six, &fd) && lseek(fd, 0, SEEK_CUR) == 12;
+    report("generated-fork-offset", ok, "the fork child's read did not move the parent's offset");
+    if (fd >= 0) close(fd);
+
+    fd = open("/proc/self/status", O_RDONLY);
+    char number[16];
+    snprintf(number, sizeof(number), "%d", fd);
+    pid = fd >= 0 ? vfork() : -1;
+    if (pid == 0) {
+        execl("/proc/self/exe", "scope", "ofd-reader", number, (char *)NULL);
+        _exit(127);
+    }
+    ok = pid > 0 && reap(pid) == 0 && lseek(fd, 0, SEEK_CUR) == 3;
+    report("generated-vfork-exec-offset", ok, "the exec'd vfork child's read did not move the parent's offset");
+    if (fd >= 0) close(fd);
+}
+
+// Generated directories: their position is the description's too, and a received one is a
+// directory to open names in.
+static int list_some(int fd) {
+    char buffer[128];
+    return syscall(SYS_getdents64, fd, buffer, sizeof(buffer)) > 0;
+}
+
+static int list_some_received(void *argument) {
+    int fd = receive_fd(*(int *)argument);
+    return fd >= 0 && list_some(fd);
+}
+
+static int list_some_inherited(void *argument) { return list_some(*(int *)argument); }
+
+static int open_in_received(void *argument) {
+    int fd = receive_fd(*(int *)argument);
+    int file = fd >= 0 ? openat(fd, "online", O_RDONLY) : -1;
+    char byte;
+    return file >= 0 && read(file, &byte, 1) == 1;
+}
+
+static void check_generated_directories(void) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair)) {
+        report("generated-dir-scm-position", 0, "no rights channel");
+        return;
+    }
+    int fd = open("/proc", O_RDONLY | O_DIRECTORY);
+    off_t before = fd >= 0 && list_some(fd) ? lseek(fd, 0, SEEK_CUR) : -1;
+    pid_t pid = start(list_some_received, &pair[1]);
+    int ok = before > 0 && send_fd(pair[0], fd) == 0 && reap(pid) == 0 && lseek(fd, 0, SEEK_CUR) > before;
+    report("generated-dir-scm-position", ok, "the receiver's getdents did not move the sender's position");
+    if (fd >= 0) close(fd);
+
+    fd = open("/sys/devices/system/cpu", O_RDONLY | O_DIRECTORY);
+    pid = start(open_in_received, &pair[1]);
+    int sent = fd >= 0 ? send_fd(pair[0], fd) : -1;
+    ok = sent == 0 && reap(pid) == 0;
+    if (sent) reap(pid);
+    report("generated-dir-scm-openat", ok, "a received /sys directory does not open its names");
+    if (fd >= 0) close(fd);
+    close(pair[0]);
+    close(pair[1]);
+
+    fd = open("/proc", O_RDONLY | O_DIRECTORY);
+    before = fd >= 0 && list_some(fd) ? lseek(fd, 0, SEEK_CUR) : -1;
+    ok = before > 0 && run(list_some_inherited, &fd) && lseek(fd, 0, SEEK_CUR) > before;
+    report("generated-dir-fork-position", ok, "the fork child's getdents did not move the parent's position");
+    if (fd >= 0) close(fd);
+}
+
+static int read_fdinfo_rest(void *argument) {
+    int fd = receive_fd(*(int *)argument);
+    char byte;
+    return fd >= 0 && read(fd, &byte, 1) == 1 && byte == '0';
+}
+
+// procfs's fdinfo: what the sender's descriptor was, read on where the sender stopped.
+static void check_generated_fdinfo(void) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair)) {
+        report("generated-fdinfo-scm", 0, "no rights channel");
+        return;
+    }
+    int target = open("/dev/null", O_RDONLY);
+    char path[64], bytes[5];
+    snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", target);
+    int fd = open(path, O_RDONLY);
+    pid_t pid = start(read_fdinfo_rest, &pair[1]);
+    int ok = fd >= 0 && read(fd, bytes, 5) == 5 && !memcmp(bytes, "pos:\t", 5) && send_fd(pair[0], fd) == 0 &&
+             reap(pid) == 0 && lseek(fd, 0, SEEK_CUR) == 6;
+    report("generated-fdinfo-scm", ok, "the receiver did not read on in the sender's fdinfo");
+    if (fd >= 0) close(fd);
+    if (target >= 0) close(target);
+    close(pair[0]);
+    close(pair[1]);
+}
+
+// Netlink: one socket however many processes hold it (its queue, its flags), and ports unique per
+// protocol, the process's pid first.
+static int netlink_route(void) { return socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE); }
+
+static uint32_t netlink_port(int fd) {
+    struct sockaddr_nl address;
+    socklen_t length = sizeof(address);
+    return getsockname(fd, (struct sockaddr *)&address, &length) ? UINT32_MAX : address.nl_pid;
+}
+
+static int netlink_bind(int fd, uint32_t port) {
+    struct sockaddr_nl address = {.nl_family = AF_NETLINK, .nl_pid = port};
+    return bind(fd, (struct sockaddr *)&address, sizeof(address)) ? -errno : 0;
+}
+
+static int netlink_dump_links(int fd) {
+    struct {
+        struct nlmsghdr header;
+        struct rtgenmsg body;
+    } request = {.header = {.nlmsg_len = sizeof(request), .nlmsg_type = RTM_GETLINK,
+                            .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP, .nlmsg_seq = 7},
+                 .body = {.rtgen_family = AF_UNSPEC}};
+    return send(fd, &request, sizeof(request), 0) == sizeof(request);
+}
+
+// The messages left, through NLMSG_DONE; -1 when one is not what a dump of links answers.
+static int netlink_drain(int fd) {
+    int count = 0;
+    for (;;) {
+        char buffer[16384];
+        ssize_t length = recv(fd, buffer, sizeof(buffer), MSG_DONTWAIT);
+        if (length <= 0) return -1;
+        for (struct nlmsghdr *header = (struct nlmsghdr *)buffer; NLMSG_OK(header, (size_t)length);
+             header = NLMSG_NEXT(header, length)) {
+            ++count;
+            if (header->nlmsg_type == NLMSG_DONE) return count;
+            if (header->nlmsg_type != RTM_NEWLINK) return -1;
+        }
+    }
+}
+
+// One datagram off the socket: 1 when it holds a link (or the end), else 0.
+static int netlink_take_one(int fd) {
+    char buffer[16384];
+    ssize_t length = recv(fd, buffer, sizeof(buffer), MSG_DONTWAIT);
+    struct nlmsghdr *header = (struct nlmsghdr *)buffer;
+    return length > 0 && NLMSG_OK(header, (size_t)length) &&
+           (header->nlmsg_type == RTM_NEWLINK || header->nlmsg_type == NLMSG_DONE);
+}
+
+static int netlink_take_received(void *argument) {
+    int fd = receive_fd(*(int *)argument);
+    return fd >= 0 && netlink_take_one(fd);
+}
+
+static int netlink_take_inherited(void *argument) { return netlink_take_one(*(int *)argument); }
+
+static int netlink_set_nonblock(void *argument) { return fcntl(*(int *)argument, F_SETFL, O_NONBLOCK) == 0; }
+
+static void check_netlink(void) {
+    int first = netlink_route(), second = netlink_route(), third = netlink_route();
+    int ok = first >= 0 && second >= 0 && third >= 0 && netlink_port(first) == 0 && netlink_bind(first, 0) == 0 &&
+             netlink_port(first) == (uint32_t)getpid() && netlink_bind(second, 0) == 0 &&
+             netlink_port(second) != (uint32_t)getpid() && netlink_port(second) != 0 &&
+             netlink_bind(third, netlink_port(second)) == -EADDRINUSE;
+    report("netlink-ports", ok, "autobind did not give the pid first and a port of its own then, or a taken port bound");
+    if (first >= 0) close(first);
+    if (second >= 0) close(second);
+    if (third >= 0) close(third);
+
+    // How many datagrams a dump of links is, read alone.
+    int fd = netlink_route();
+    int whole = fd >= 0 && netlink_dump_links(fd) ? netlink_drain(fd) : -1;
+    if (fd >= 0) close(fd);
+    int datagrams = 0;
+    fd = netlink_route();
+    if (fd >= 0 && netlink_dump_links(fd)) {
+        while (netlink_take_one(fd)) ++datagrams;
+    }
+    if (fd >= 0) close(fd);
+
+    int pair[2];
+    if (whole <= 0 || datagrams < 2 || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair)) {
+        report("netlink-scm-queue", 0, "no dump to read, or no rights channel");
+        return;
+    }
+    fd = netlink_route();
+    pid_t pid = start(netlink_take_received, &pair[1]);
+    int left = -1;
+    ok = fd >= 0 && netlink_dump_links(fd) && send_fd(pair[0], fd) == 0 && reap(pid) == 0;
+    if (ok) {
+        left = 0;
+        while (netlink_take_one(fd)) ++left;
+    }
+    char detail[96];
+    snprintf(detail, sizeof(detail), "the sender read %d datagrams of %d after the receiver took one", left, datagrams);
+    report("netlink-scm-queue", ok && left == datagrams - 1, detail);
+    if (fd >= 0) close(fd);
+    close(pair[0]);
+    close(pair[1]);
+
+    fd = netlink_route();
+    left = -1;
+    ok = fd >= 0 && netlink_dump_links(fd) && run(netlink_take_inherited, &fd);
+    if (ok) {
+        left = 0;
+        while (netlink_take_one(fd)) ++left;
+    }
+    snprintf(detail, sizeof(detail), "the parent read %d datagrams of %d after the child took one", left, datagrams);
+    report("netlink-fork-queue", ok && left == datagrams - 1, detail);
+    ok = fd >= 0 && run(netlink_set_nonblock, &fd) && (fcntl(fd, F_GETFL) & O_NONBLOCK);
+    report("netlink-fork-flags", ok, "the child's F_SETFL is not the parent's");
+    if (fd >= 0) close(fd);
+}
+
+static void check_generated(void) {
+    check_generated_rights();
+    check_generated_directories();
+    check_generated_fdinfo();
 }
 
 static void check_queued_events(void) {
@@ -2221,6 +2610,9 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--epoll-rights")) focused = check_epoll_rights;
     if (argc == 2 && !strcmp(argv[1], "--tmpfs-rights")) focused = check_tmpfs_rights;
     if (argc == 2 && !strcmp(argv[1], "--fifo-rights")) focused = check_fifo_rights;
+    if (argc == 2 && !strcmp(argv[1], "--status-rights")) focused = check_status_rights;
+    if (argc == 2 && !strcmp(argv[1], "--generated-rights")) focused = check_generated;
+    if (argc == 2 && !strcmp(argv[1], "--netlink")) focused = check_netlink;
     if (focused) {
         focused();
         rmdir(host_dir);
@@ -2234,6 +2626,9 @@ int main(int argc, char **argv) {
     check_fifo("host", host_dir);
     check_events();
     check_queued_events();
+    check_status_rights();
+    check_generated();
+    check_netlink();
     check_epoll_rights();
     check_inotify();
     check_sockets();

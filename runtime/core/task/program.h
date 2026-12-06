@@ -11,13 +11,23 @@
 
 #include "core/task/sys_exec.h"
 #include "core/fs/builtin.h"
+#include "core/mm/image.h"
 
 typedef struct {
     KernelExec exec;  // the program file, argv and envp (sys_exec.h)
     ElfImage image;   // planned from exec.contents
     KernelFileBytes interpreter_contents;
+    GuestFileDescription *interpreter_file; // open, with a reference, until loaded
     ElfImage interpreter; // planned when image.interpreter is set
 } KernelProgram;
+
+// The files a host loads the program's images from (core/mm/image.h, kernel_image_fill).
+static inline KernelImageFile kernel_program_image(const KernelProgram *program) {
+    return (KernelImageFile){.bytes = &program->exec.contents, .file = program->exec.file};
+}
+static inline KernelImageFile kernel_program_interpreter_image(const KernelProgram *program) {
+    return (KernelImageFile){.bytes = &program->interpreter_contents, .file = program->interpreter_file};
+}
 
 // Plans the program in `program->exec`, filled by kernel_exec_open, kernel_exec_file or
 // kernel_exec_copy, for `machine`, and reads and plans its interpreter through `files`. Returns 0,
@@ -26,7 +36,7 @@ typedef struct {
 int kernel_program_prepare(KernelFiles *files, GuestMachine machine, KernelProgram *program);
 void kernel_program_release(KernelProgram *program);
 
-// The host has loaded `program`: the files' contents go, while what
+// The host has loaded `program`: the files' contents go (and the interpreter's file), while what
 // /proc shows of it stays (kernel_program_show). A running process holds no copy of its program
 // file, and its fork children none either.
 void kernel_program_loaded(KernelProgram *program);

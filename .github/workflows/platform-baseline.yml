@@ -87,7 +87,7 @@ jobs:
               probe --platform "$LANE"
               ;;
             macos-arm64)
-              ELFRUN_BUILD_NETWORK=1 sh runtime/build.sh "$RUNNER_TEMP/darwin-worker"
+              sh runtime/build.sh "$RUNNER_TEMP/darwin-worker"
               probe --platform "$LANE" --worker "$RUNNER_TEMP/darwin-worker/elfrun"
               mkdir -p "$RUNNER_TEMP/baseline-control"
               python tests/elf-runtime/suite.py --backend macos-runtime --case isolation.raw-open \

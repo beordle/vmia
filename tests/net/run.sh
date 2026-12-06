@@ -1,7 +1,7 @@
 #!/bin/sh
 # Guest sockets through the instance's egress handler (runtime/core/net/egress.h), end to end: a
-# SOCKS5 server with its fixtures (socks5_server.py) serves test addresses that no host route
-# reaches, and the guest program tests/linux/net.c checks what a worker makes of them.
+# SOCKS5 server and an HTTP CONNECT proxy with their fixtures (socks5_server.py) serve test
+# addresses that no host route reaches, and the guest program tests/linux/net.c checks what a worker makes of them.
 #
 #   sh tests/net/run.sh linux WORKER OUT_DIR       the Linux worker, configured by ELFRUN_EGRESS
 #   sh tests/net/run.sh wine WORKER_EXE OUT_DIR    the Windows x64 worker under wine, by --egress
@@ -32,13 +32,14 @@ server=$!
 trap 'kill "$server" 2>/dev/null || true' EXIT
 tries=0
 while [ ! -s "$out/socks.ready" ] && [ "$tries" -lt 100 ]; do sleep 0.1; tries=$((tries + 1)); done
-read -r socks_port http_port echo_port dns_port <"$out/socks.ready"
+read -r socks_port http_port echo_port dns_port http_proxy_port <"$out/socks.ready"
 : "$echo_port"
 proxy="socks5://guest%20user:p%40ss%3Aword@127.0.0.1:$socks_port"
+http_proxy="http://guest%20user:p%40ss%3Aword@127.0.0.1:$http_proxy_port"
 
 # guest NAME SETTING PROGRAM ARG...: runs PROGRAM with egress SETTING, and the DNS rules in $dns
-# (ELFRUN_DNS, --dns; none when empty); its output goes to OUT_DIR/NAME.out, and its exit status
-# to $status.
+# (ELFRUN_DNS, --dns; none when empty, the setting's default when "default"); its output goes to
+# OUT_DIR/NAME.out, and its exit status to $status.
 dns=
 windows_path() { printf 'Z:%s' "$1" | tr / '\\'; }
 guest() {
@@ -46,13 +47,13 @@ guest() {
     shift 2
     status=0
     if [ "$kind" = linux ]; then
-        env ELFRUN_EGRESS="$setting" ELFRUN_DNS="$dns" timeout 60 "$worker" "$@" >"$out/$name.out" 2>&1 </dev/null ||
-            status=$?
+        if [ "$dns" = default ]; then set -- env -u ELFRUN_DNS "$worker" "$@"; else set -- env ELFRUN_DNS="$dns" "$worker" "$@"; fi
+        env ELFRUN_EGRESS="$setting" timeout 60 "$@" >"$out/$name.out" 2>&1 </dev/null || status=$?
     else
         # As tools/wine_smoke.sh runs the worker: on a terminal, with only what the run needs.
         command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='${WINEPREFIX:-$out/wineprefix}' WINEDEBUG=-all"
         command="$command '${WINE:-wine}' '$(windows_path "$worker")' run --egress '$setting'"
-        if [ -n "$dns" ]; then command="$command --dns '$dns'"; fi
+        if [ "$dns" != default ]; then command="$command --dns '$dns'"; fi
         program=$(windows_path "$1")
         shift
         command="$command '$program' $*"
@@ -142,6 +143,18 @@ if grep -q ':53$' "$out/socks.log"; then
     printf 'net-direct: FAILED (a query went through the server)\n'
     failed="$failed direct-log"
 fi
+dns=
+# Through an HTTP proxy's CONNECT: connections as through SOCKS5, with the same credentials, and
+# no datagrams.
+for test in tcp tcp-fork nonblock refused; do net "http-$test" "$http_proxy" "$test"; done
+net http-udp "$http_proxy" udp-unreachable
+net http-auth-denied "http://guest%20user:wrong@127.0.0.1:$http_proxy_port" auth-denied
+# Without DNS rules, a proxy resolves the guest's names (fake-ip), either kind of proxy.
+dns=default
+: >"$out/socks.log"
+net http-default-names "$http_proxy" default-names
+logged http-default-names 'CONNECT example.test:80'
+net socks-default-names "$proxy" default-names
 dns=
 if [ "$kind" = linux ]; then
     # Rules the egress setting cannot serve stop the worker before the guest starts.

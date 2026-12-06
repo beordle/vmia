@@ -982,6 +982,12 @@ static int file_stat(void *object, KernelStat *out) {
     return 0;
 }
 
+// A tmpfs file's times are the guest clock's to the nanosecond (now).
+static int64_t file_time_granularity(void *object) {
+    (void)object;
+    return 1;
+}
+
 static int file_statfs(void *object, KernelStatfs *out) {
     TmpFile *file = object;
     lock(file->fs);
@@ -1292,6 +1298,7 @@ static const KernelFileOps file_ops = {
     .reopen = file_reopen,
     .set_flags = file_set_flags,
     .stat = file_stat,
+    .time_granularity = file_time_granularity,
     .statfs = file_statfs,
     .fsync = file_fsync,
     .fcntl = file_fcntl,
@@ -1492,6 +1499,7 @@ static int tmpfs_tmpfile(void *instance, KernelFsNode dir, const char *path, uin
         // Never linked: its name is what /proc/self/fd shows, as Linux's "#inode".
         char name[32];
         snprintf(name, sizeof(name), "#%llu", (unsigned long long)node_at(fs, index)->ino);
+        node_at(fs, index)->linkable = !(kflags & KOPEN_EXCL);
         uint32_t entry = entry_new(fs, parent, name);
         error = entry ? file_new(fs, index, entry, kflags & ~(uint64_t)KOPEN_DIRECTORY, out) : -LINUX_ENOSPC;
         if (entry) entry_unref(fs, entry);
@@ -1702,6 +1710,23 @@ static int tmpfs_link(void *instance, KernelFsNode from, const char *from_path, 
     return error;
 }
 
+// An open file of this mount gets a name (KernelFsOps.link_file).
+static int tmpfs_link_file(void *instance, const GuestFdResource *file, KernelFsNode to, const char *to_path) {
+    KernelTmpFs *fs = instance;
+    if (file->ops != &file_ops) return -LINUX_EXDEV;
+    const TmpFile *open = file->metadata;
+    if (open->fs->store != fs->store || open->fs->mount != fs->mount) return -LINUX_EXDEV;
+    lock(fs);
+    Node *node = node_at(fs, open->node);
+    TmpLookup found;
+    int error = is_directory(node) ? -LINUX_EPERM : lookup_new(fs, to, to_path, &found);
+    if (!error && !node->links && !node->linkable) error = -LINUX_ENOENT;
+    if (!error && !link_node(fs, found.dir, found.walk.name, open->node)) error = -LINUX_ENOSPC;
+    if (!error) node->linkable = 0;
+    unlock(fs);
+    return error;
+}
+
 static int tmpfs_chmod(void *instance, KernelFsNode dir, const char *path, uint32_t mode, int nofollow) {
     KernelTmpFs *fs = instance;
     lock(fs);
@@ -1810,6 +1835,7 @@ const KernelFsOps kernel_tmpfs_ops = {
     .unlink = tmpfs_unlink,
     .rename = tmpfs_rename,
     .link = tmpfs_link,
+    .link_file = tmpfs_link_file,
     .symlink = tmpfs_symlink,
     .chmod = tmpfs_chmod,
     .chown = tmpfs_chown,
@@ -1964,6 +1990,50 @@ int kernel_tmpfs_memfd_create(Instance *instance, GuestFdTable *files, const Gue
     }
     unlock(&view);
     return error ? error : guest_fd_add(files, resource, flags & MEMFD_CLOEXEC ? GUEST_FD_CLOEXEC : 0);
+}
+
+int kernel_tmpfs_text_create(Instance *instance, const void *text, size_t size, unsigned flags, int64_t offset,
+                             GuestFdResource *out, KernelObjectId *id) {
+    if (!instance || !instance->tmpfs || !instance->tmpfs_rights_views || !instance->objects) return 0;
+    KernelTmpFs view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance};
+    lock(&view);
+    int mount = find_mount(&view, "/dev/shm", 1, 0), error = mount < 0 ? mount : 0;
+    KernelTmpFs *fs = error ? NULL : &instance->tmpfs_rights_views[mount];
+    if (fs && !fs->store) {
+        *fs = view;
+        fs->mount = (uint32_t)mount;
+    }
+    uint32_t index = error ? 0 : node_new(fs, (uint32_t)mount + 1, MODE_REGULAR | 0444, 0);
+    if (!error && !index) error = -LINUX_ENOSPC;
+    TmpFile *file = NULL;
+    if (!error) {
+        // Unnamed and read by no name: a memfd's detached label keeps it a file of no directory.
+        Node *node = node_at(fs, index);
+        node->memfd = 1;
+        node->seals = SEAL_SEAL;
+        node->entry = entry_new(fs, root_of(fs), "kernfs");
+        KernelOpened opened;
+        error = node->entry ? file_new(fs, index, 0, KOPEN_RDWR, &opened) : -LINUX_ENOSPC;
+        if (!error) file = opened.resource.metadata;
+        node_unref(fs, index); // the open file owns its own reference
+    }
+    int64_t written = file && size ? file_pwrite_locked(file, text, size, 0) : 0;
+    if (written < 0) error = (int)written;
+    if (file && !error) {
+        // The text is in it: the file is the one the caller had, its access and position.
+        node_at(fs, file->node)->seals |= SEAL_WRITE | SEAL_GROW | SEAL_SHRINK;
+        file->access_flags = flags & (KOPEN_ACCMODE | KOPEN_PATH);
+        file->state.flags = flags;
+        file->state.offset = offset;
+        error = promote_file(file);
+    }
+    GuestFdResource resource = file ? file_resource(file) : (GuestFdResource){0};
+    if (!error) *id = file->description;
+    unlock(&view);
+    if (error && file) file_close(file);
+    if (error) return error;
+    *out = resource;
+    return 1;
 }
 
 void kernel_tmpfs_process_exit(KernelTmpFs *fs) {
