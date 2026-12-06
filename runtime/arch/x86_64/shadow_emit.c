@@ -1052,11 +1052,15 @@ static int drop_segment_overrides(const unsigned char *raw, X86Decoded *d, unsig
 }
 
 int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *out) {
-    unsigned char *buf = malloc(X86_MAX_BLOCK_BYTES);
+    _Static_assert(X86_MIN_CODE_BYTES > X86_BLOCK_TAIL_BYTES + 4096, "room for a block's instructions and its tail");
+    size_t cap = req->max_code_bytes && req->max_code_bytes < X86_MAX_BLOCK_BYTES ? req->max_code_bytes
+                                                                                  : X86_MAX_BLOCK_BYTES;
+    if (cap < X86_MIN_CODE_BYTES) return -1;
+    unsigned char *buf = malloc(cap);
     if (!buf) return -1;
 
     X86Emit e = {
-        .buf = buf, .len = 0, .cap = X86_MAX_BLOCK_BYTES,
+        .buf = buf, .len = 0, .cap = cap,
         .shadow_base = req->shadow_base,
         .indirect_tramp = req->indirect_tramp,
         .direct_tramp = req->direct_tramp,
@@ -1085,7 +1089,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
     size_t insn_count = 0;
     int terminated = 0;
 
-    while (pos < req->max_bytes && insn_count < X86_MAX_BLOCK_INSNS && e.len < X86_MAX_BLOCK_BYTES - X86_BLOCK_TAIL_BYTES) {
+    while (pos < req->max_bytes && insn_count < X86_MAX_BLOCK_INSNS && e.len < cap - X86_BLOCK_TAIL_BYTES) {
         X86Decoded d;
         if (x86_decode(req->bytes + pos, req->max_bytes - pos, &d)) {
             // Unrecognized or truncated at buffer edge: stop block here (if we emitted anything), else emit ud2.

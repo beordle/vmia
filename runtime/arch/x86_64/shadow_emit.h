@@ -17,6 +17,17 @@ static inline size_t x86_table_index(uint64_t rip) {
 }
 static inline uint64_t x86_table_key(uint64_t rip) { return 0 - rip; }
 
+// The part of a code bank one thread translates into, so that threads translate at once without
+// waiting for each other (engine/shadow/x86_64.c, "Translating outside the lock"): code upward
+// from `code` to `code_end`, cells downward from `cells` to `cells_end`, in bank `bank` for as long
+// as the bank's serial is `serial` (0: none).
+typedef struct {
+    uintptr_t code, code_end;
+    uintptr_t cells, cells_end;
+    uint64_t serial;
+    size_t bank;
+} X86CodeSpace;
+
 typedef struct X86ThreadState {
     uint64_t fs_base;
     void *dispatch_sp;
@@ -73,6 +84,9 @@ typedef struct X86ThreadState {
     uint64_t gs_base;
     uint16_t segment_selectors[6]; // ES, CS, SS, DS, FS, GS
     uint32_t compat_tls[3][3]; // Linux GDT entries 12–14: base, limit, flags
+    // The engine's own (engine/shadow/x86_64.c, "Translating outside the lock"): the part of a
+    // code bank the thread translates into.
+    X86CodeSpace space;
 } X86ThreadState;
 
 _Static_assert(offsetof(X86ThreadState, fs_base) == X86_FS_BASE, "X86_FS_BASE");
@@ -118,6 +132,9 @@ typedef struct {
     // cell_top - 8 * i, at most X86_MAX_BLOCK_CELLS of them. The caller points each one it uses
     // to an empty header before the block runs.
     uintptr_t cell_top;
+    // At most this many bytes of code (header, stubs and literals included), at least
+    // X86_MIN_CODE_BYTES; 0 for X86_MAX_BLOCK_BYTES. A block that would need more ends sooner.
+    size_t max_code_bytes;
     // X86InsnAction for each X86InsnClass (arch/x86_64/insn_policy.h); NULL runs every instruction.
     const uint8_t *insn_actions;
     // The instruction set the guest is held to (abi/isa_policy.h); NULL holds it to none.
@@ -142,6 +159,7 @@ typedef struct {
 // and the most guest instructions it covers.
 enum {
     X86_MAX_BLOCK_BYTES = 16384,
+    X86_MIN_CODE_BYTES = 8192, // the least X86TranslateRequest.max_code_bytes may be
     X86_MAX_BLOCK_EXITS = 8,
     X86_MAX_BLOCK_CELLS = X86_MAX_BLOCK_EXITS + 1,
     X86_MAX_BLOCK_INSNS = 64,

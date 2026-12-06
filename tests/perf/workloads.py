@@ -178,9 +178,12 @@ CASES += [
     # A few small code banks, so that the translator's code space fills and is reused meanwhile.
     *[mt(name, env={'ELFRUN_SHADOW_BANKS': '4:1048576'}) for name in ('mt.recycle', 'mt.recycle-emit')],
     *[Case(f'mt.java{phase}', 'host', ['/usr/bin/java', '-cp', HOST_RUN, 'Mt'], 'self', 'ms',
-           key=f'java-mt{phase}', column=1, pin='all', timeout=300, repeat=5) for phase in ('-warmup', '')],
+           key=f'java-mt{phase}', column=1, pin='all', timeout=300, repeat=3) for phase in ('-warmup', '')],
     *[Case(f'mt.node{phase}', 'alpine', ['/usr/bin/node', '/bench/node_mt.js'], 'self', 'ms',
-           key=f'node-mt{phase}', column=1, pin='all', timeout=300, repeat=5) for phase in ('-warmup', '')],
+           key=f'node-mt{phase}', column=1, pin='all', timeout=300, repeat=3) for phase in ('-warmup', '')],
+    # JavaScriptCore's shell (Debian/Ubuntu: libjavascriptcoregtk-bin), threads by test262 agents.
+    *[Case(f'mt.jsc{phase}', 'host', ['/usr/bin/jsc', f'{HOST_RUN}/jsc_mt.js'], 'self', 'ms',
+           key=f'jsc-mt{phase}', column=1, pin='all', timeout=300, repeat=3) for phase in ('-warmup', '')],
 ]
 
 BY_NAME = {case.name: case for case in CASES}
