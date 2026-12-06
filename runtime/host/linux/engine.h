@@ -88,10 +88,11 @@ typedef struct {
     // The worker's handler for the host signals the engine keeps for faults (SIGSEGV, SIGBUS,
     // SIGILL, SIGFPE, SIGTRAP) when a process sent one rather than a fault raised it.
     void (*sent_signal)(int signal, siginfo_t *info, void *context);
-    // The instance's shared translations (core/instance/code_share.h) and the process table whose
-    // lock words guard them: with the shared banks (linux_shadow_share_reserve), the engine shares
-    // translations with the instance's other processes. NULL: it does not.
+    // The instance's shared translations (core/instance/code_share.h), their index, and the process
+    // table whose lock words guard them: with the shared banks (linux_shadow_share_reserve), the
+    // engine shares translations with the instance's other processes. NULL: it does not.
     struct KernelCodeShare *code_share;
+    struct KernelCodeShareArea *code_share_area;
     struct KernelProcessTable *processes;
 } LinuxEngineConfig;
 
