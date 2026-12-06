@@ -13,43 +13,12 @@ void linux_program_release(LinuxPreparedProgram *prepared) {
     *prepared = (LinuxPreparedProgram){0};
 }
 
-static unsigned host_protection(unsigned permissions) {
-    return (permissions & GUEST_READ ? PROT_READ : 0) | (permissions & GUEST_WRITE ? PROT_WRITE : 0) |
-           (permissions & GUEST_EXEC ? PROT_EXEC : 0);
-}
-
-// Maps an ELF image planned by elf_plan: one reservation for its whole span, filled with its
-// segments (core/mm/image.h: the instance's copy of the image where there is one), the gaps between
-// them unmapped, then each segment given its permissions. A position-independent image goes at
-// `preferred` when that is free. Returns the load bias, or a negative Linux errno.
+// An ELF image where core/mm/mm.h's layout puts it, from the instance's copy where there is one
+// (core/mm/image.h). Returns the load bias, or a negative Linux errno.
 static int64_t load_elf(LinuxAddressSpace *space, Instance *instance, const KernelImageFile *file, ElfImage *image,
                         uint64_t preferred) {
-    uint64_t mask = space->memory.page_size - 1, low, high;
-    int error = kernel_image_span(image, space->memory.page_size, &low, &high);
-    if (error) return error;
-    int64_t base = linux_memory_reserve(space, image->fixed ? low : preferred, high - low, image->fixed);
-    if (base < 0) return base;
     MmSpace view = linux_memory_view(space);
-    if ((error = kernel_image_fill(&view, instance, file, image, (uint64_t)base))) return error;
-    uint64_t bias = (uint64_t)base - low, previous_end = (uint64_t)base;
-    for (size_t i = 0; i < image->region_count; ++i) {
-        GuestRegion region = image->regions[i];
-        uint64_t start = (region.start.value & ~mask) + bias;
-        uint64_t end = ((region.start.value + region.size + mask) & ~mask) + bias;
-        if (start > previous_end && linux_memory_unmap(space, previous_end, start - previous_end))
-            return -LINUX_ENOMEM;
-        previous_end = end;
-    }
-    for (size_t i = 0; i < image->region_count; ++i) {
-        GuestRegion region = image->regions[i];
-        uint64_t start = (region.start.value & ~mask) + bias;
-        uint64_t end = ((region.start.value + region.size + mask) & ~mask) + bias;
-        if ((error = linux_memory_protect(space, start, end - start, host_protection(region.permissions))))
-            return error;
-    }
-    image->entry.value += bias;
-    image->phdr.value += bias;
-    return (int64_t)bias;
+    return kernel_image_load(&view, instance, file, image, preferred, 0);
 }
 
 // The first address after an image loaded with `bias`: where its heap starts.

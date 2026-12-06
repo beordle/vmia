@@ -397,6 +397,28 @@ static int file_stat(void *object, KernelStat *out) {
     return nt_stat(file->handle, file->type, out);
 }
 
+// How coarse the volume keeps change times (KernelFileOps.time_granularity): NTFS and ReFS stamp
+// them from the system time, which moves in steps of the clock interrupt; FAT's are 2 s. -1 for
+// another file system (a network share): core/ assumes the coarsest.
+static int64_t file_time_granularity(void *object) {
+    WindowsFile *file = object;
+    const int64_t millisecond = 1000000, second = 1000000000;
+    wchar_t name[MAX_PATH + 1];
+    if (file->type != FILE_TYPE_DISK || file->serial_port ||
+        !GetVolumeInformationByHandleW(file->handle, NULL, 0, NULL, NULL, NULL, name, MAX_PATH + 1))
+        return -1;
+    if (!wcscmp(name, L"NTFS") || !wcscmp(name, L"ReFS")) {
+        DWORD adjustment, increment;
+        BOOL disabled;
+        int64_t tick = GetSystemTimeAdjustment(&adjustment, &increment, &disabled) ? (int64_t)increment * 100
+                                                                                  : 16 * millisecond;
+        return tick > 100 ? tick : 100;
+    }
+    if (!wcscmp(name, L"exFAT")) return 10 * millisecond;
+    if (!wcscmp(name, L"FAT") || !wcscmp(name, L"FAT32")) return 2 * second;
+    return -1;
+}
+
 static int file_statfs(void *object, KernelStatfs *out) {
     WindowsFile *file = object;
     if (file->type == FILE_TYPE_DISK) return nt_statfs(file->handle, out);
@@ -710,6 +732,7 @@ const KernelFileOps windows_file_ops = {
     .set_flags = file_set_flags,
     .get_flags = file_get_flags,
     .stat = file_stat,
+    .time_granularity = file_time_granularity,
     .pipe_capacity = file_pipe_capacity,
     .statfs = file_statfs,
     .fsync = file_fsync,

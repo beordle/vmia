@@ -44,6 +44,9 @@ typedef struct {
     unsigned char *(*place_fixed)(uint64_t low, size_t size);
     // Fills in a new vDSO page (core/task/vdso.h), such as its clock, before it gets its protection.
     void (*prepare_vdso)(void *page, size_t size);
+    // The instance whose processes share program images (core/mm/image.h); NULL: each process
+    // copies its images.
+    struct Instance *instance;
 } WindowsLoader;
 
 // An ELF image in the process.
@@ -52,6 +55,7 @@ typedef struct {
     uint64_t low;        // the address of that page in the ELF file's own terms
     size_t size;
     unsigned char *placed; // where `base` is on the host when place_fixed put it elsewhere, else NULL
+    int allocated;         // its memory is the image's allocations' (core loaded it), not its own
     // A library mapped whole: the open file it was mapped from, which identifies it, its plan, and
     // the segments (bit i: segment i) whose MAP_FIXED file and bss mappings were already asked for.
     const GuestFileDescription *file;

@@ -253,6 +253,12 @@ static int file_stat(void *object, KernelStat *out) {
     return 0;
 }
 
+// An image's files never change.
+static int64_t file_time_granularity(void *object) {
+    (void)object;
+    return 0;
+}
+
 static int file_statfs(void *object, KernelStatfs *out) {
     fill_statfs(((ImageFile *)object)->fs, out);
     return 0;
@@ -280,6 +286,7 @@ static const KernelFileOps file_ops = {
     .get_flags = file_get_flags,
     .set_flags = file_set_flags,
     .stat = file_stat,
+    .time_granularity = file_time_granularity,
     .statfs = file_statfs,
     .close = file_close,
 };

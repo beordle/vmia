@@ -30,6 +30,11 @@ struct WindowsAllocation {
     size_t size;
     WindowsAllocation *next;
     int shared;
+    // A copy-on-write view (shared too, for the granules it holds): a private mapping of a memory
+    // object, a program image's (core/mm/image.h). The pages the guest writes are the process's
+    // own, so a fork child gets them by content (host/win32/fork.c) rather than by mapping the
+    // section again, and a split keeps them (cut_view).
+    int copy;
     unsigned access;
     HANDLE section, file;
     // The view: `mapped` bytes from `offset`, whole guest pages. `section_size` is the section's
@@ -234,6 +239,20 @@ static DWORD host_protection(unsigned access) {
     return access & GUEST_READ ? PAGE_READONLY : PAGE_NOACCESS;
 }
 
+// What a view's pages get for guest access `access`: on a copy-on-write view, writing copies.
+static DWORD view_protection(const WindowsAllocation *view, unsigned access) {
+    DWORD protection = host_protection(access);
+    if (!view->copy) return protection;
+    if (protection == PAGE_READWRITE) return PAGE_WRITECOPY;
+    return protection == PAGE_EXECUTE_READWRITE ? PAGE_EXECUTE_WRITECOPY : protection;
+}
+
+// Whether pages with `protection` in a copy-on-write view may hold what the guest wrote: all but
+// those still to be copied (and those without access, which hold nothing the guest can see).
+static int may_be_written(DWORD protection) {
+    return protection != PAGE_WRITECOPY && protection != PAGE_EXECUTE_WRITECOPY && protection != PAGE_NOACCESS;
+}
+
 // ---- Shared mappings ----------------------------------------------------------------------------
 //
 // A shared mapping is a view of a section: of the file's for a host file, of the paging file for
@@ -326,8 +345,9 @@ static int view_map(const WindowsAllocation *view, DWORD protection) {
         at = api->map(view->section, GetCurrentProcess(), base, view->offset, bytes, MEM_REPLACE_PLACEHOLDER,
                       protection, NULL, 0);
     } else {
-        DWORD access = FILE_MAP_READ | (view->access & GUEST_WRITE ? FILE_MAP_WRITE : 0) |
-                       (view->access & GUEST_EXEC ? FILE_MAP_EXECUTE : 0);
+        DWORD access = view->copy ? FILE_MAP_COPY
+                                  : FILE_MAP_READ | (view->access & GUEST_WRITE ? FILE_MAP_WRITE : 0);
+        if (view->access & GUEST_EXEC) access |= FILE_MAP_EXECUTE;
         at = MapViewOfFileEx(view->section, access, (DWORD)(view->offset >> 32), (DWORD)view->offset, bytes, base);
     }
     if (at == base) return 0;
@@ -424,6 +444,25 @@ static int cut_view(const GuestMemory *memory, WindowsAllocation **slot, uint64_
         free(runs);
         return -LINUX_ENOMEM;
     }
+    // A copy-on-write view's pieces map the section again: what the guest wrote goes back in after.
+    unsigned char **written = view->copy && saved_count ? calloc(saved_count, sizeof(*written)) : NULL;
+    if (view->copy && saved_count && !written) {
+        free(saved);
+        free(runs);
+        return -LINUX_ENOMEM;
+    }
+    for (size_t at = 0; written && at < saved_count; ++at) {
+        if (!may_be_written(saved[at].protection)) continue;
+        size_t length = (size_t)(saved[at].end - saved[at].start);
+        if (!(written[at] = malloc(length))) {
+            while (at) free(written[--at]);
+            free(written);
+            free(saved);
+            free(runs);
+            return -LINUX_ENOMEM;
+        }
+        memcpy(written[at], (const void *)(uintptr_t)saved[at].start, length);
+    }
     // The view goes; with placeholders its granules stay one placeholder meanwhile.
     if (view->mapped) {
         if (api) api->unmap(GetCurrentProcess(), (void *)(uintptr_t)low, MEM_PRESERVE_PLACEHOLDER);
@@ -447,7 +486,8 @@ static int cut_view(const GuestMemory *memory, WindowsAllocation **slot, uint64_
             continue;
         }
         *piece = (WindowsAllocation){
-            .base = (uintptr_t)run_low, .size = (size_t)(run_high - run_low), .shared = 1, .access = view->access,
+            .base = (uintptr_t)run_low, .size = (size_t)(run_high - run_low), .shared = 1, .copy = view->copy,
+            .access = view->access,
             .section = inheritable_copy(view->section), .file = inheritable_copy(view->file),
             .offset = view->offset + (run_low - low), .section_size = view->section_size,
             .mapped = mapped_end > run_low ? lesser(mapped_end, run_high) - run_low : 0,
@@ -455,8 +495,13 @@ static int cut_view(const GuestMemory *memory, WindowsAllocation **slot, uint64_
         *tail = piece;
         tail = &piece->next;
         if (api && (error = carve(run_low, run_high))) continue;
-        if ((error = view_map(piece, host_protection(view->access)))) continue;
+        if ((error = view_map(piece, view_protection(view, view->access)))) continue;
         uint64_t piece_end = run_low + piece->mapped;
+        for (size_t at = 0; written && at < saved_count; ++at) {
+            uint64_t from = greater(saved[at].start, run_low), to = lesser(saved[at].end, piece_end);
+            if (written[at] && from < to)
+                memcpy((void *)(uintptr_t)from, written[at] + (from - saved[at].start), (size_t)(to - from));
+        }
         for (size_t at = 0; !error && at < saved_count; ++at) {
             uint64_t from = greater(saved[at].start, run_low), to = lesser(saved[at].end, piece_end);
             if (from < to) error = set_protection(from, to, saved[at].protection, 0);
@@ -468,6 +513,8 @@ static int cut_view(const GuestMemory *memory, WindowsAllocation **slot, uint64_
     *next = tail == &pieces ? slot : tail;
     *tail = view->next;
     *slot = pieces;
+    for (size_t at = 0; written && at < saved_count; ++at) free(written[at]);
+    free(written);
     close_view_handles(view);
     free(view);
     free(saved);
@@ -516,15 +563,16 @@ static int open_section(WindowsAllocation *view, const MmSource *source, uint64_
                                            (DWORD)(view->mapped >> 32), (DWORD)view->mapped, NULL);
         return view->section ? 0 : -LINUX_ENOMEM;
     }
-    if (source->object.kind == KERNEL_OBJECT_TMPFS_NODE) {
-        // A memory object's section (a tmpfs file's): a copy of the handle, which fork children
-        // inherit; its pages are committed as far as the file reaches (core/host_memory.h).
+    if (source->object.kind == KERNEL_OBJECT_TMPFS_NODE || view->copy) {
+        // A memory object's section (a tmpfs file's, a program image's): a copy of the handle,
+        // which fork children inherit; its pages are committed as far as the file reaches
+        // (core/host_memory.h).
         HANDLE process = GetCurrentProcess();
         uint64_t page = host_page();
         view->offset = offset;
         view->section_size = source->length;
         view->mapped = source->length > offset ? lesser(view->mapped, (source->length - offset + page - 1) & ~(page - 1)) : 0;
-        view->access = source->writable ? GUEST_READ | GUEST_WRITE | GUEST_EXEC : GUEST_READ | GUEST_EXEC;
+        view->access = source->writable || view->copy ? GUEST_READ | GUEST_WRITE | GUEST_EXEC : GUEST_READ | GUEST_EXEC;
         if (!view->mapped) return 0;
         if (!DuplicateHandle(process, (HANDLE)(uintptr_t)source->host_file, process, &view->section, 0, TRUE,
                              DUPLICATE_SAME_ACCESS))
@@ -558,32 +606,34 @@ static int open_section(WindowsAllocation *view, const MmSource *source, uint64_
 
 static int host_unmap(const MmSpace *space, uint64_t start, uint64_t size);
 
-// A shared mapping (MM_SHARED) of [start, start + size), a host_map.
-static int map_shared(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
-                      const MmSource *source, uint64_t offset) {
+// A shared mapping (MM_SHARED) of [start, start + size), a host_map; with `copy`, a private one of
+// a memory object's section, a copy-on-write view.
+static int map_view(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
+                    const MmSource *source, uint64_t offset, int copy) {
     uint64_t end = start + size, lead = start & (MM_GRANULE - 1);
     uint64_t base = start - lead, span_end = granule_up(end);
     int file = source && !source->contents;
     // A view of a file starts on a granule of the file.
     if (file && (offset & (MM_GRANULE - 1)) != lead) return -LINUX_EINVAL;
-    if (source && (access & GUEST_WRITE) && !source->writable) return -LINUX_EACCES;
+    if (source && (access & GUEST_WRITE) && !source->writable && !copy) return -LINUX_EACCES;
     // The granules the view covers must not hold other guest memory.
     if (holds_mapping(space->memory, base, span_end, start, end)) return flags & MM_REPLACE ? -LINUX_EINVAL : -LINUX_EEXIST;
     WindowsAllocation *view = calloc(1, sizeof(*view));
     if (!view) return -LINUX_ENOMEM;
-    *view = (WindowsAllocation){.base = (uintptr_t)base, .size = (size_t)(span_end - base), .shared = 1};
+    *view = (WindowsAllocation){.base = (uintptr_t)base, .size = (size_t)(span_end - base), .shared = 1, .copy = copy};
     int error = open_section(view, source, file ? offset - lead : 0, end);
     if (!error && (access & ~view->access)) error = -LINUX_EACCES;
     if (!error && (flags & MM_REPLACE)) error = host_unmap(space, start, size);
     int claimed = !error && !(error = span_claim(base, span_end - base));
     // A copy is written in before the view gets the guest's access.
-    if (!error) error = view_map(view, host_protection(view->access | (source && source->contents ? GUEST_WRITE : 0)));
+    if (!error)
+        error = view_map(view, view_protection(view, view->access | (source && source->contents ? GUEST_WRITE : 0)));
     uint64_t mapped_end = base + view->mapped;
     if (!error && source && source->contents && offset < source->length && start < mapped_end)
         memcpy((void *)(uintptr_t)start, (const unsigned char *)source->contents + offset,
                (size_t)lesser(source->length - offset, mapped_end - start));
     if (!error && lead) error = set_protection(base, lesser(start, mapped_end), PAGE_NOACCESS, 0);
-    if (!error && start < mapped_end) error = set_protection(start, mapped_end, host_protection(access), 0);
+    if (!error && start < mapped_end) error = set_protection(start, mapped_end, view_protection(view, access), 0);
     if (error) {
         if (claimed) {
             view_release(view);
@@ -628,8 +678,9 @@ static int host_unmap(const MmSpace *space, uint64_t start, uint64_t size) {
 
 static int host_map(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
                     const MmSource *source, uint64_t offset) {
-    if (flags & MM_SHARED) return map_shared(space, start, size, access, flags, source, offset);
-    if (source && !source->contents) return -LINUX_ENODEV;
+    if (flags & MM_SHARED) return map_view(space, start, size, access, flags, source, offset, 0);
+    // A private mapping of a memory object (core/mm/image.h); any other file's is a copy.
+    if (source && !source->contents) return map_view(space, start, size, access, flags, source, offset, 1);
     uint64_t end = start + size;
     if (!private_fits(space, start, end)) return flags & MM_REPLACE ? -LINUX_EINVAL : -LINUX_EEXIST;
     DWORD protection = host_protection(access);
@@ -676,7 +727,7 @@ static int host_protect(const MmSpace *space, uint64_t start, uint64_t size, uns
             // Only the view has pages: past the end of the file there is nothing to protect.
             to = lesser(end, view->base + view->size);
             uint64_t mapped_end = lesser(to, view->base + view->mapped);
-            if (at < mapped_end) error = set_protection(at, mapped_end, protection, 0);
+            if (at < mapped_end) error = set_protection(at, mapped_end, view_protection(view, access), 0);
             continue;
         }
         to = end;
@@ -821,7 +872,8 @@ size_t windows_allocations_list(const WindowsAllocation *allocations, const Gues
                                 WindowsAllocationRecord *out, size_t capacity) {
     size_t count = 0;
     for (; allocations; allocations = allocations->next) {
-        if (!forked(memory, allocations->base, allocations->size)) continue;
+        // A copy-on-write view's pages are private memory, which the child gets by content.
+        if (allocations->copy || !forked(memory, allocations->base, allocations->size)) continue;
         if (count++ < capacity)
             out[count - 1] = (WindowsAllocationRecord){
                 .base = allocations->base, .size = allocations->size, .offset = allocations->offset,
