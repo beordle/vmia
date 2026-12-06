@@ -105,7 +105,7 @@ jobs:
               probe --platform "$LANE" --worker "$binaries/windows-arm64/elfrun-arm64.exe"
               ;;
           esac
-      - name: Run the native FD table regression
+      - name: Run FD table and socket regressions
         if: ${{ !cancelled() && (startsWith(matrix.lane, 'linux-native-') || matrix.lane == 'macos-arm64') }}
         shell: bash
         env:
@@ -114,8 +114,12 @@ jobs:
           out="$RUNNER_TEMP/platform-results/raw"
           mkdir -p "$out"
           backend=linux-native
-          if [ "$LANE" = macos-arm64 ]; then backend=macos-runtime; fi
-          python tests/elf-runtime/suite.py --backend "$backend" --case core.fd-table \
+          cases=(--case core.fd-table)
+          if [ "$LANE" = macos-arm64 ]; then
+            backend=macos-runtime
+            cases+=(--case net.socks5-connect-fin)
+          fi
+          python tests/elf-runtime/suite.py --backend "$backend" "${cases[@]}" \
             --json "$out/$LANE-fd-table.json"
       - uses: actions/upload-artifact@v4
         if: always()
