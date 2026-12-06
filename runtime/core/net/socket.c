@@ -967,6 +967,13 @@ static uint32_t filter_stream_readiness(uintptr_t native, uint32_t ready, void *
         else if (host_socket_stream_close_wait(native)) {
             atomic_fetch_or(&state->tcp_close, KERNEL_TCP_PEER_FIN);
             ready = (ready & ~GUEST_EVENT_HUP) | GUEST_EVENT_IN | GUEST_EVENT_RDHUP;
+            // Darwin can suppress POLLOUT when the same poll reports the peer's FIN.
+            // Sample the still-open write side separately so TCP backpressure is preserved.
+            if (!(ready & (GUEST_EVENT_OUT | GUEST_EVENT_ERR))) {
+                short writable;
+                if (!poll_handle((NativeSocket)native, POLLOUT, 0, &writable) && (writable & POLLOUT))
+                    ready |= GUEST_EVENT_OUT;
+            }
         }
     }
 #else
