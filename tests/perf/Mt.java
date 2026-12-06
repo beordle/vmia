@@ -3,7 +3,7 @@
 // regular expressions, big numbers, collections, streams and lambdas), each with its own data: the
 // first round finds all of it new (the interpreter's code, then the compilers' as it gets hot,
 // needed by four threads together), the later ones run what the compilers made. Prints the first
-// round's milliseconds (the warm-up) and the median of the rounds after the third (the steady
+// round's milliseconds (the warm-up) and the median of the rounds after the second (the steady
 // state).
 
 import java.math.BigInteger;
@@ -22,7 +22,7 @@ import java.util.stream.IntStream;
 
 public class Mt {
     static final int THREADS = 4;
-    static final int ROUNDS = 12;
+    static final int ROUNDS = 6;
     static final Pattern WORD = Pattern.compile("([a-z]+)-(\\d+)");
 
     static long work(int seed) {
@@ -61,7 +61,7 @@ public class Mt {
             times[r] = System.nanoTime() - start;
         }
         pool.shutdown();
-        long[] steady = Arrays.copyOfRange(times, 3, ROUNDS);
+        long[] steady = Arrays.copyOfRange(times, 2, ROUNDS);
         Arrays.sort(steady);
         System.out.printf("java-mt-warmup %.2f%n", times[0] / 1e6);
         System.out.printf("java-mt %.2f%n", steady[steady.length / 2] / 1e6);

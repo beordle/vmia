@@ -228,6 +228,7 @@ guest. `refactor/perf-shadow.md` step 15 has the numbers.
 | `mt.recycle`, `mt.recycle-emit` | `mt.c` with four code banks of 1 MiB (`ELFRUN_SHADOW_BANKS=4:1048576`): three threads call 64 functions that never change in a loop (ns per call), one makes new regions as `mt.cold` does and runs each once (`-emit`: ns per function) | code space that fills and is reused while other threads run hot code |
 | `mt.java`, `mt.java-warmup` | `Mt.java` on the host's JDK: rounds of four pool threads running a mix of library code (formatting, regular expressions, big numbers, collections, streams); ms per round (`-warmup`: the first) | a JVM whose threads need its code, and its compilers', together |
 | `mt.node`, `mt.node-warmup` | `node_mt.js` on Alpine's node: rounds of four `worker_threads` workers running a mix of JSON, regular expressions, strings and sorting; ms per round | V8 isolates on threads of one process, each compiling its own code |
+| `mt.jsc`, `mt.jsc-warmup` | `jsc_mt.js` on the host's JavaScriptCore shell (`jsc`, Debian/Ubuntu package `libjavascriptcoregtk-bin`): rounds of four test262 agents (`$262.agent`, the shell's threads; it has no Worker) running an Octane-style mix (objects and virtual calls, propagation, integer arithmetic, regular expressions, sorting); ms per round | WebKit's engine and JITs on threads of one process, each agent a VM of its own |
 
 A case may give its program environment of its own (`Case.env` in `workloads.py`); the
 comparators it does not concern ignore it.
