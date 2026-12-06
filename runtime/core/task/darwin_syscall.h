@@ -35,6 +35,8 @@ typedef struct {
     uint64_t workloop;
     unsigned enabled, pending, subscribed_notes;
     uint32_t owner;
+    unsigned process_watch;
+    KernelProcessLifecycle lifecycle;
     struct KernelThreadBlocker *sync_waiter;
 } DarwinWorkqueueEvent;
 
@@ -157,6 +159,7 @@ GuestSyscallResult kernel_darwin_syscall(struct KernelTask *task, const GuestHos
                                         int64_t number, const uint64_t args[8], uint64_t *tls,
                                         DarwinThreadStart *continuation);
 int darwin_abi_errno(int error);
+int32_t kernel_darwin_wait_status(int32_t status);
 int kernel_darwin_spawn_apply(struct KernelTask *task, const GuestHost *host, const DarwinSpawnRequest *request);
 uint64_t kernel_darwin_recover_pc(struct KernelTask *task, uint64_t pc);
 void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int preserve_registered);

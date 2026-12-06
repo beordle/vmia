@@ -47,6 +47,7 @@ typedef struct {
     unsigned hangup_count;
     int64_t namespace_members[KERNEL_PID_SLOTS];
     unsigned namespace_member_count;
+    int lifecycle;
 } Notices;
 
 // ---- The lock -----------------------------------------------------------------------------------
@@ -481,8 +482,39 @@ static void ns_files_exit(KernelPidTable *records, int32_t pid) {
     }
 }
 
+static void forget_process_watches(KernelPidTable *records, uint64_t observer) {
+    for (unsigned i = 0; i < records->process_watches_used; ++i) {
+        KernelProcessWatch *watch = &records->process_watches[i];
+        if (watch->observer == observer) *watch = (KernelProcessWatch){0};
+    }
+}
+
+static int publish_process_event(KernelPidTable *records, const KernelPidRecord *target, uint32_t event, int status) {
+    int published = 0;
+    for (unsigned i = 0; i < records->process_watches_used; ++i) {
+        KernelProcessWatch *watch = &records->process_watches[i];
+        if (watch->target != target->identity || (!(watch->interest & event) && event != KERNEL_PROC_EXIT))
+            continue;
+        watch->pending.events |= watch->interest & event;
+        if (event == KERNEL_PROC_EXIT) {
+            watch->pending.ended = 1;
+            watch->pending.status = status;
+        }
+        ++watch->pending.revision;
+        published = 1;
+    }
+    return published;
+}
+
+static void wake_lifecycle(KernelProcessTable *table, int published) {
+    if (published && table->host && table->host->lifecycle) table->host->lifecycle(table->context);
+}
+
 static void release(KernelPidTable *records, KernelPidRecord *record) {
-    if (record->kind == KERNEL_PID_PROCESS) ns_files_exit(records, record->id);
+    if (record->kind == KERNEL_PID_PROCESS) {
+        ns_files_exit(records, record->id);
+        forget_process_watches(records, record->identity);
+    }
     if (record->cred.user_namespace) kernel_userns_release(&records->user_namespaces, record->cred.user_namespace);
     pidns_put(records, record->pid_namespace);
     records->child_signals[record - records->records].info.ssi_signo = 0;
@@ -635,6 +667,7 @@ static void notice_parent(KernelProcessTable *table, Notices *notices, int32_t p
 // waitable, and their parents' waits look again: a wait never returns a child before the signal
 // its end sent has gone out to the parent.
 static void deliver(KernelProcessTable *table, const Notices *notices) {
+    wake_lifecycle(table, notices->lifecycle);
     if (table->host && table->host->signal)
         for (unsigned i = 0; i < notices->namespace_member_count; ++i)
             table->host->signal(table->context, notices->namespace_members[i], 0, 9);
@@ -756,7 +789,9 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
         }
         if (comm) copy_comm(record->comm, comm);
     }
+    int published = record && creator ? publish_process_event(records, creator, KERNEL_PROC_FORK, 0) : 0;
     unlock(table);
+    wake_lifecycle(table, published);
     return result;
 }
 
@@ -894,6 +929,81 @@ int32_t kernel_ptable_pid_resolve(KernelProcessTable *table, int32_t observer, i
     return result;
 }
 
+static KernelProcessWatch *process_watch(KernelPidTable *records, const KernelPidRecord *owner, unsigned watch) {
+    if (!owner || !watch || watch > records->process_watches_used) return NULL;
+    KernelProcessWatch *record = &records->process_watches[watch - 1];
+    return record->observer == owner->identity ? record : NULL;
+}
+
+int kernel_ptable_watch(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t events,
+                        const KernelCredentials *status_cred, unsigned previous) {
+    if (!table || pid <= 0) return -LINUX_ESRCH;
+    lock(table);
+    KernelPidTable *records = table->records;
+    const KernelPidRecord *owner = live_process(records, observer);
+    int32_t target_id = pidns_resolve(records, pidns_for(records, observer), pid);
+    const KernelPidRecord *target = find_process(records, target_id);
+    int status_allowed = !status_cred || (target && (target->parent == observer ||
+                         !kernel_cred_may_signal(status_cred, target->cred.uid, target->cred.suid, 0, 0)));
+    int result = -LINUX_ESRCH;
+    if (previous) {
+        KernelProcessWatch *watch = process_watch(records, owner, previous);
+        if (watch) {
+            if (!status_allowed || (status_cred && target->identity != watch->target))
+                result = -LINUX_EPERM;
+            else {
+                watch->interest = events;
+                watch->pending.events &= events;
+                result = (int)previous;
+            }
+        }
+    } else if (owner && target) {
+        if (!status_allowed) result = -LINUX_EPERM;
+        else {
+            result = -LINUX_ENOSPC;
+            for (unsigned i = 0; i < KERNEL_PROC_WATCHES; ++i) {
+                KernelProcessWatch *watch = &records->process_watches[i];
+                if (watch->observer) continue;
+                *watch = (KernelProcessWatch){.observer = owner->identity, .target = target->identity, .interest = events};
+                if (target->state == KERNEL_PID_ZOMBIE)
+                    watch->pending = (KernelProcessLifecycle){.revision = 1, .events = events & KERNEL_PROC_EXIT,
+                                                               .status = target->status, .ended = 1};
+                if (records->process_watches_used <= i) records->process_watches_used = i + 1;
+                result = (int)i + 1;
+                break;
+            }
+        }
+    }
+    unlock(table);
+    return result;
+}
+
+int kernel_ptable_process_events(KernelProcessTable *table, int32_t observer, unsigned watch,
+                                 KernelProcessLifecycle *event) {
+    if (!table) return -LINUX_ESRCH;
+    lock(table);
+    const KernelProcessWatch *record = process_watch(table->records, live_process(table->records, observer), watch);
+    if (record) *event = record->pending;
+    unlock(table);
+    return record ? 0 : -LINUX_ESRCH;
+}
+
+void kernel_ptable_ack_process_events(KernelProcessTable *table, int32_t observer, unsigned watch, uint64_t revision) {
+    if (!table) return;
+    lock(table);
+    KernelProcessWatch *record = process_watch(table->records, live_process(table->records, observer), watch);
+    if (record && record->pending.revision == revision) record->pending.events = 0;
+    unlock(table);
+}
+
+void kernel_ptable_unwatch(KernelProcessTable *table, int32_t observer, unsigned watch) {
+    if (!table) return;
+    lock(table);
+    KernelProcessWatch *record = process_watch(table->records, live_process(table->records, observer), watch);
+    if (record) *record = (KernelProcessWatch){0};
+    unlock(table);
+}
+
 int32_t kernel_ptable_group_visible(KernelProcessTable *table, int32_t observer, int32_t target, int session) {
     if (target <= 0 || !have_pid_namespaces(table)) return target;
     lock(table);
@@ -1016,7 +1126,9 @@ int kernel_ptable_set_program(KernelProcessTable *table, int32_t pid, const char
         *program_of(table->records, process) = program;
         if (comm) copy_comm(process->comm, comm);
     }
+    int published = process ? publish_process_event(table->records, process, KERNEL_PROC_EXEC, 0) : 0;
     unlock(table);
+    wake_lifecycle(table, published);
     return process ? 0 : -LINUX_ESRCH;
 }
 
@@ -1411,6 +1523,8 @@ static void end_process(KernelProcessTable *table, KernelPidRecord *process, int
     process->state = KERNEL_PID_ZOMBIE;
     process->status = with_core_bit(process, status);
     status = process->status;
+    forget_process_watches(records, process->identity);
+    notices->lifecycle |= publish_process_event(records, process, KERNEL_PROC_EXIT, status);
     process->flags &= (uint8_t)~(KERNEL_PID_REPORT_STOP | KERNEL_PID_REPORT_CONT);
     if (process->sid == process->id && process->terminal) leader_hangup(records, process->terminal, 1, notices);
     int32_t reaper = reaper_of(records, process);

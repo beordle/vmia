@@ -212,6 +212,7 @@ const char *fixed_native_install(GuestMemory *memory, const KernelProgram *image
     KernelImageFile program_file = kernel_program_image(image);
     KernelImageFile interpreter_file = kernel_program_interpreter_image(image);
     engine.darwin_image = image->darwin_macho;
+    kernel_darwin_workqueue_proc_reset(darwin_guest_process());
     kernel_darwin_reset(&darwin_guest_process()->darwin, &darwin_guest_primitives, image->darwin_macho);
     if (engine.darwin_image)
         memcpy(darwin_guest_process()->darwin.executable_uuid, image->darwin_executable.uuid,
@@ -614,10 +615,13 @@ static void darwin_thread_upcall(AArch64ThreadState *arch, const DarwinThreadSta
     arch->ret_top = 0;
 }
 
-static void trace_kevent_messages(uint64_t address, uint64_t count) {
+static void trace_kevents(uint64_t address, uint64_t count) {
     for (uint64_t i = 0; i < count && i < 16; ++i) {
         DarwinKevent event;
         if (guest_copy_in(engine.memory, address + i * sizeof(event), &event, sizeof(event))) break;
+        if (event.filter == -5)
+            dprintf(engine.diagnostic_fd, "elfrun kevent proc pid=%llu flags=%#x notes=%#x status=%lld worker=%d\n",
+                    (unsigned long long)event.ident, event.flags, event.fflags, (long long)event.data, getpid());
         if (event.filter != -8 || event.fflags || event.ext[1] < sizeof(DarwinMachHeader)) continue;
         DarwinMachHeader header;
         if (guest_copy_in(engine.memory, event.ext[0], &header, sizeof(header))) continue;
@@ -636,7 +640,7 @@ int fixed_native_start_darwin_thread(KernelTask *parent, const DarwinThreadStart
     int result = start_guest_thread(child, parent);
     if (!result) {
         child->thread.task.darwin = *thread;
-        if (engine.trace) trace_kevent_messages(start->registers[3], start->registers[5]);
+        if (engine.trace) trace_kevents(start->registers[3], start->registers[5]);
     }
     return result;
 }
@@ -671,6 +675,7 @@ void fixed_native_poll_mach_locked(void) {
     if (!task || !engine.active || !engine.darwin_image) return;
     kernel_current = task;
     kernel_darwin_poll_mach(task, &darwin_guest_host, &darwin_guest_primitives);
+    kernel_darwin_workqueue_proc_ready(task, &darwin_guest_host, &darwin_guest_primitives);
     kernel_current = NULL;
 }
 
@@ -957,6 +962,16 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
         char reason[512];
         if (!guest_copy_string(engine.memory, arch->saved_x[4], reason, sizeof(reason)))
             dprintf(engine.diagnostic_fd, "elfrun Darwin abort: %s\n", reason);
+        uint64_t frame = arch->saved_x[29];
+        for (unsigned depth = 0; frame && depth < 12; ++depth) {
+            uint64_t record[2];
+            if ((frame & 15) || guest_copy_in(engine.memory, frame, record, sizeof(record))) break;
+            uint64_t link = record[1] & UINT64_C(0x0000ffffffffffff);
+            dprintf(engine.diagnostic_fd, "elfrun Darwin abort frame=%u lr=%#llx worker=%d\n",
+                    depth, (unsigned long long)link, getpid());
+            if (record[0] <= frame) break;
+            frame = record[0];
+        }
     }
     if (engine.trace && number == 244 && result.value < 0) {
         char path[DARWIN_PATH_MAX];
@@ -993,10 +1008,10 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
                     (unsigned long long)arch->saved_x[7]);
     }
     if (engine.trace && (number == 374 || number == 375) && result.value > 0)
-        trace_kevent_messages(arch->saved_x[3], (uint64_t)result.value);
+        trace_kevents(arch->saved_x[3], (uint64_t)result.value);
     if (engine.trace && number == 368 && (arch->saved_x[0] == 0x40 || arch->saved_x[0] == 0x100) &&
         continuation.pc) {
-        trace_kevent_messages(continuation.registers[3], continuation.registers[5]);
+        trace_kevents(continuation.registers[3], continuation.registers[5]);
         for (uint64_t i = 0; i < continuation.registers[5]; ++i) {
             DarwinKevent event;
             if (guest_copy_in(engine.memory, continuation.registers[3] + i * sizeof(event), &event, sizeof(event)))
