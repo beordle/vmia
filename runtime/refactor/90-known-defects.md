@@ -162,7 +162,7 @@
 | `mmap` 不检查偏移，`MAP_PRIVATE` 和只读映射（overwrite 模式）不拒绝 | `core/perf/perf.c` 的 `file_memory_object` | 单独修 |
 | Windows 的 fork 和经新 worker 的 `execve` 不带 perf 描述符，新进程也拿不到任务的事件列表（`inherit` 不跟过去） | 描述符表的序列化（`worker/win32_x86_64.c`） | 单独修；未在 Windows 上运行验证 |
 | macOS 和 Windows 没有逐线程缺页数，`page-faults` 只含 guest 自己的 `SIGSEGV`/`SIGBUS`；`context-switches` 只计阻塞 | `host/*/host_sync.c` 的 `host_thread_faults` | 单独修 |
-| macOS x86-64 的环是具名共享内存，worker 崩溃时名字会留下；进程间没有 dumpable 状态，只对父进程近似成 dumpable | `host/darwin/perf.c` | 单独修 |
+| macOS x86-64 的环是具名共享内存，worker 崩溃时名字会留下 | `host/darwin/perf.c` | 单独修 |
 | `__ulock` 唤醒在 `host/darwin/host_wake.c` 和 `host/darwin/instance_shared.c` 各有一份 | 两个文件 | 后者的工作完成后合并 |
 | macOS 代码只用 zig 对 x86_64-macos 编译过，没有在 Mac 上链接或运行 | `host/darwin/perf.c`、`host_wake.c`、`signal_mailbox.c`、`worker/darwin_x86_64.c` | 在 Mac 上跑 `process.perf-trace` 和 `process.perf-events` |
 

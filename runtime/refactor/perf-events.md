@@ -28,7 +28,7 @@ macOS x86-64 worker 原来的实现（`host/darwin/perf.c`、`worker/darwin_x86_
 | `core/instance/instance_local.c` | 有实例的宿主（Linux worker、Windows、macOS aarch64）在这里接上 perf，宿主一行代码都不用写 |
 | `host/darwin/perf.c`、`host_wake.c` | macOS x86-64 worker 的进程没有实例，这里是它的适配层：锁、guest pid、目标线程的身份、具名共享内存做环、`__ulock` 做唤醒 |
 
-宿主原语（`KernelPerfHost`）：记录的锁（默认用进程表的锁字，持锁者被杀后可以接管）、自己的 guest pid、目标线程的身份（pid、父进程、凭据、dumpable）、环的创建/按名打开/释放名字。有实例的宿主用 `kernel_perf_instance_host`：环是 `host_memory_create` 建的宿主内存对象，由 broker 持有（`Instance.hold_handle`），别的进程按名字取（`fetch_handle`）。
+宿主原语（`KernelPerfHost`）：记录的锁（默认用进程表的锁字，持锁者被杀后可以接管）、自己的 guest pid、目标线程的身份（pid、ptrace 凭据、dumpable）、环的创建/按名打开/释放名字。有实例的宿主用 `kernel_perf_instance_host`：环是 `host_memory_create` 建的宿主内存对象，由 broker 持有（`Instance.hold_handle`），别的进程按名字取（`fetch_handle`）。
 
 ## 数据放在哪里
 
@@ -71,11 +71,9 @@ return run_syscall(...);                                                    // �
 
 ## 权限
 
-在 core 的 `check_target` 里判断，与 Linux 的 `ptrace_may_access`（`PTRACE_MODE_READ_REALCREDS`）一致：
+在 core 的 `check_target` 里判断，与 Linux 的 `ptrace_may_access`（`PTRACE_MODE_READ_REALCREDS`）一致：自己的进程直接允许，别的线程交给 core 的 `kernel_ptrace_may_attach`（与 `ptrace` 共用同一条规则）：同一个用户命名空间里有 `CAP_SYS_PTRACE` 即可；否则目标的 uid/euid/suid 都等于调用者的 uid，gid 同理，目标的能力集是调用者的子集，目标是 dumpable。不允许时 `perf_event_open` 返回 `EACCES`。
 
-- 同一进程，或者调用者在有效集里有 `CAP_SYS_PTRACE`，都允许。
-- 否则下面几条都要满足：同一个用户命名空间；目标的 uid/euid/suid 都等于调用者的 uid，gid 同理；目标的能力集是调用者的子集；目标是 dumpable。有实例的宿主上，dumpable 取自进程表。
-- macOS x86-64 的 worker 之间没有 dumpable 状态。适配层这样近似：只有 `execve` 忽略 set-ID 位时目标才算 dumpable，而且只对它的父进程（perf 自己 fork 出的负载）成立。规则本身仍然在 core。
+目标的身份由宿主给：有实例的宿主取自进程表（凭据和 dumpable），macOS x86-64 的 worker 取自信箱成员（`DarwinMailboxMember` 的 `credentials` 和 `dumpable`，`prctl(PR_SET_DUMPABLE)` 和凭据变化都会更新）。规则本身只在 core。
 
 pid -1（计整个 CPU）需要 `CAP_PERFMON` 或 `CAP_SYS_ADMIN`，只计时间或恒为 0 的计数器除外。
 
