@@ -4,6 +4,9 @@
 #include "core/mm/mm.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_signal.h"
+#include "core/task/sys_process.h"
+#include "core/instance/process_table.h"
+#include "core/host.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -129,8 +132,19 @@ KernelCloneArgs kernel_clone_fork(int vfork) {
 void kernel_task_clone(KernelTask *child, const KernelTask *parent) {
     *child = (KernelTask){.process = parent->process, .signal_mask = parent->signal_mask, .cred = parent->cred,
                           .has_cred = parent->has_cred, .perf = parent->perf};
+    memcpy(child->comm, parent->comm, sizeof(child->comm)); // the host's new thread has its creator's too
     atomic_store(&child->seccomp, kernel_seccomp_retain(atomic_load(&parent->seccomp)));
     atomic_store(&child->seccomp_sync_nnp, atomic_load(&parent->seccomp_sync_nnp));
+}
+
+void kernel_task_set_comm(KernelTask *task, const char *name) {
+    size_t length = strnlen(name, sizeof(task->comm) - 1);
+    memcpy(task->comm, name, length);
+    memset(task->comm + length, 0, sizeof(task->comm) - length);
+    KernelProcessTable *table = kernel_process_table(task->process);
+    if (table && task->tid > 0) kernel_ptable_set_comm(table, task->tid, task->comm);
+    const Host *host = task->process->host;
+    if (host && host->thread && host->thread->named) host->thread->named(task, task->comm);
 }
 
 void kernel_task_link(KernelTask *task) {
