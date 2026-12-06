@@ -402,17 +402,19 @@ static void emit_align_ahead(X86Emit *e, size_t ahead) {
 //   A:  jmp learn             the site's stub (emit_learn_stub); once skipped, jmp lookup
 //   hit:
 //       mov rcx, [stage]      guest rcx back (and RSP, where lowered)
-//   B:  jmp lookup            once learned, jmp <the first target's block>
+//   B:  jmp hit_stub          once learned, jmp <the first target's block>
 //   lookup:
 //
 // D's disp32 and the rel32s of A and B lie at 4-byte boundaries, so that the engine rewrites each
 // with one 4-byte store while other threads run the code (engine/shadow/x86_64.c, learn_site, as
 // set_rel32 does a direct exit's): a thread sees each whole, old or new. D starts as
-// X86_INLINE_UNLEARNED, which matches no address user code can run, and B as the lookup, so a
-// thread that sees any mix of old and new D and B either goes to the lookup or to the first
-// target's block with the first target in hand. The engine sets D once and never again: a thread
-// may be anywhere between the compare and B for as long as it likes, so B only ever leads to a
-// translation of that target.
+// X86_INLINE_UNLEARNED, which matches no address user code can run, so no thread gets to B before
+// the engine sets D, and B leads to its stub (emit_hit_stub) until the engine links it, after D.
+// The engine sets D once and never again: a thread may be anywhere between the compare and B for
+// as long as it likes, so B only ever leads to a translation of that target, or back to its stub
+// when the link is undone (DirectPatch). Where RSP is not lowered (stage_lowering 0) and the
+// engine diverts no threads, the block has no hit stub and B leads to the lookup instead, which
+// finds the target and the registers there as it wants them.
 //
 // A takes the other targets to the stub too, so that the engine counts them: a site that takes
 // others X86_INLINE_MISSES times (or whose first target cannot be linked) has its compare skipped,
@@ -435,7 +437,7 @@ static void emit_inline_compare(X86Emit *e, X86SiteKind kind) {
     emit_align_ahead(e, 1);
     e->inline_site.link_jump = e->len;
     eb(e, 0xe9u);
-    eu32(e, 0); // to the lookup, right after it
+    eu32(e, 0); // to the lookup, right after it, or to the hit stub (emit_hit_stub)
     e->has_inline_site = 1;
 }
 
@@ -490,12 +492,16 @@ int x86_64_inline_skip(uintptr_t learn_jump, uintptr_t link_jump, uintptr_t *wor
 
 static void emit_exit_handover(X86Emit *e);
 
-// The other stub of an inline target site, where the engine points B while it diverts the thread
-// in the block (engine/shadow/x86_64.c, divert_locked): B's way to the first target, the one the
-// compare's D names, with every guest register as B finds them, to the engine as the learn stub
-// goes, which then links B again (learn_site). rax = -D: not and lea, which leave RFLAGS.
+// The other stub of an inline target site, where B leads while it is not linked: B's way to the
+// first target, the one the compare's D names, with every guest register as B finds them, to the
+// engine as the learn stub goes, which then links B (learn_site). rax = -D: not and lea, which
+// leave RFLAGS. A block has it where RSP is lowered (stage_lowering), since B's threads have it
+// back up and the lookup expects it lowered, and where the engine diverts threads out of the block
+// (engine/shadow/x86_64.c, divert_locked); elsewhere B leads to the lookup.
 static void emit_hit_stub(X86Emit *e) {
     e->inline_site.hit_stub = e->len;
+    int32_t rel = (int32_t)((int64_t)e->len - (int64_t)(e->inline_site.link_jump + 5));
+    if (!e->overflow) memcpy(e->buf + e->inline_site.link_jump + 1, &rel, 4);
     emit_exit_handover(e);
     emit_movabs(e, 0, e->shadow_base + e->inline_site.learn_jump);
     emit_store_mem_disp8(e, 2, X86_SCRATCH3, 0);
@@ -1305,11 +1311,12 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
     }
 
     size_t stub_offset = e.len;
+    int hit_stub = req->divert || stage_lowering(&e); // emit_hit_stub
     for (size_t i = 0; i < exit_count; ++i)
         emit_direct_exit_stub(&e, exits[i]);
     if (e.has_inline_site) {
         emit_learn_stub(&e);
-        if (req->divert) emit_hit_stub(&e);
+        if (hit_stub) emit_hit_stub(&e);
     }
     emit_literals(&e);
 
@@ -1330,7 +1337,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .stub_offset = stub_offset,
         .inline_learn_offset = e.has_inline_site ? e.inline_site.learn_jump : 0,
         .inline_link_offset = e.has_inline_site ? e.inline_site.link_jump : 0,
-        .inline_hit_stub_offset = e.has_inline_site && req->divert ? e.inline_site.hit_stub : 0,
+        .inline_hit_stub_offset = e.has_inline_site && hit_stub ? e.inline_site.hit_stub : 0,
     };
     for (size_t i = 0; i < exit_count; ++i)
         out->exits[i] = (X86BlockExit){.target_rip = exits[i].target_rip,

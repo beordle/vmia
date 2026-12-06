@@ -1129,16 +1129,17 @@ static void skip_compare(uintptr_t learn_jump, uintptr_t link_jump) {
 // b's translation and the compare's D to b's RIP, when b is immutable and the two reach. D changes
 // only once, from X86_INLINE_UNLEARNED, and before B: a thread that sees the new B with the old D
 // compares with an address no code runs at, and goes to b's block only with b's RIP in hand. B's
-// link is undone as a direct exit's is (DirectPatch); then the site goes to the lookup for every
-// target. A site whose block is mutable has none (its code is never rewritten).
+// link is undone as a direct exit's is (DirectPatch), back to where the translator made it lead:
+// its hit stub, where the block has one, which asks the engine to link B again, or the lookup.
+// A site whose block is mutable has none (its code is never rewritten).
 //
 // Every other target the site takes is a miss, which the engine counts in the word before the
 // site's stub (emit_learn_stub). At X86_INLINE_MISSES, or at once when the first target cannot be
 // linked, the site's compare is skipped, and A leads to the lookup: the site never asks again.
 //
 // A site the engine diverted a thread out of (divert_locked) asks again, from A or from B's hit
-// stub: D stays, and B leads to the translation of D's target again where there is one, or to the
-// lookup.
+// stub: D stays, and B leads to the translation of D's target again where there is one; where
+// there is none, the compare is skipped.
 static void learn_site(uintptr_t learn_jump, uintptr_t link_jump, const X86Block *b) {
     if (__atomic_load_n(&engine.diverting, __ATOMIC_SEQ_CST)) return; // x86_shadow_divert_threads
     const unsigned char *a = (const unsigned char *)learn_jump;
@@ -1166,14 +1167,18 @@ static void learn_site(uintptr_t learn_jump, uintptr_t link_jump, const X86Block
     memcpy(&b_rel, (const void *)(link_jump + 1), 4);
     uintptr_t b_to = link_jump + 5 + (uintptr_t)(intptr_t)b_rel;
     if (!b_rel || *(const uintptr_t *)(b_to - 8) != b_to) {
-        // B leads to the lookup (the link was undone) or to the hit stub (diverted): link it again.
+        // B leads where the translator made it (the link was undone, or the thread diverted):
+        // link it again, to undo back to there, or stop comparing. B itself stays: the lookup
+        // cannot take its threads where the block has a hit stub (shadow_emit.c, emit_hit_stub).
         const X86Block *to = b && b->guest_rip == first ? b : find_block(first);
-        int32_t orig_rel, new_rel = 0;
+        int32_t orig_rel, new_rel;
         if (to && !to->transient && to->immutable && rel32_to(link_jump + 1, to->shadow_pc, &orig_rel, &new_rel) &&
-            !add_patch(link_jump + 1, 0, to->guest_rip, to->guest_bytes))
+            !add_patch(link_jump + 1, orig_rel, to->guest_rip, to->guest_bytes)) {
             set_rel32(link_jump, new_rel);
-        else if (b_rel)
-            set_rel32(link_jump, 0);
+        } else {
+            skip_compare(learn_jump, link_jump);
+            return;
+        }
     }
     if (b && b->guest_rip == first) return; // it compared before D was set, or came by B
     uintptr_t misses = learn_jump + 5 + (uintptr_t)(intptr_t)a_rel - 4;

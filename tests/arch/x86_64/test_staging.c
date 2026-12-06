@@ -41,8 +41,10 @@ static unsigned long steps, scribbled;
 static int frames_on_stack;
 // How run_stepped settles the first target of an inline target site (shadow_emit.c,
 // emit_inline_compare), as the engine's learn_site does: the site goes to the lookup for every
-// target, or to block A for rip_a (below), or skips the compare (x86_64_inline_skip).
-static enum { LEARN_LOOKUP, LEARN_LINK, LEARN_SKIP } learn;
+// target, or to block A for rip_a (below), or skips the compare (x86_64_inline_skip); or it learns
+// rip_a with B not linked, which leads to the site's hit stub where the block has one (the stub
+// leaves for the engine with the first target, which then links B), and to the lookup elsewhere.
+static enum { LEARN_LOOKUP, LEARN_LINK, LEARN_SKIP, LEARN_HIT } learn;
 // The engine's learn trampoline here: notes that the block left for it, then leaves as test_exit.
 void test_learn(void);
 unsigned char test_learned;
@@ -98,10 +100,30 @@ static unsigned char stack_before[sizeof guest_stack];
 static void settle_site(uintptr_t learn_jump, uintptr_t link_jump) {
     int32_t lookup = (int32_t)(link_jump - learn_jump);
     memcpy((void *)(learn_jump + 1), &lookup, 4);
-    if (learn == LEARN_LINK && test_exit_rip == rip_a) {
+    if ((learn == LEARN_LINK || learn == LEARN_HIT) && test_exit_rip == rip_a) {
         int32_t compare = (int32_t)(0 - rip_a), link = (int32_t)(BLOCK_A + X86_BLOCK_HEADER_BYTES - (link_jump + 5 - (uintptr_t)code));
         memcpy((void *)(learn_jump - X86_INLINE_COMPARE_BACK), &compare, 4);
-        memcpy((void *)(link_jump + 1), &link, 4);
+        if (learn == LEARN_HIT && frames_on_stack) {
+            // The block has a hit stub (the lookup expects RSP lowered, which B has back up).
+            test_learned = 0;
+            memcpy(guest_stack, stack_before, sizeof guest_stack);
+            test_run_block();
+            CHECK_EQ(test_learned, 1);
+            CHECK_EQ(test_exit_rip, rip_a);
+            CHECK_EQ(state.scratch[3], learn_jump);
+            CHECK_EQ(state.stage[0], link_jump);
+            TestRegs at_stub = test_regs_out;
+            memcpy((void *)(link_jump + 1), &link, 4);
+            test_learned = 0;
+            memcpy(guest_stack, stack_before, sizeof guest_stack);
+            test_run_block();
+            CHECK_EQ(test_learned, 0);
+            CHECK_EQ(seen[0], at_stub.gpr[RAX]);
+            CHECK_EQ(seen[1], at_stub.gpr[RCX]);
+            CHECK_EQ(seen[2], at_stub.gpr[RDX]);
+        } else if (learn == LEARN_LINK) {
+            memcpy((void *)(link_jump + 1), &link, 4);
+        }
     }
     uintptr_t word;
     int32_t value;
@@ -323,11 +345,12 @@ int main(void) {
         struct sigaction action = {.sa_sigaction = on_step, .sa_flags = SA_SIGINFO | (frames_on_stack ? 0 : SA_ONSTACK)};
         sigemptyset(&action.sa_mask);
         sigaction(SIGTRAP, &action, NULL);
-        for (learn = LEARN_LOOKUP; learn <= LEARN_SKIP; ++learn) {
+        for (learn = LEARN_LOOKUP; learn <= LEARN_HIT; ++learn) {
             unsigned long before = steps;
             run_cases();
             printf("frames on the stack %s, inline sites %s: %lu single steps\n", frames_on_stack ? "yes" : "no",
-                   learn == LEARN_LINK ? "linked" : learn == LEARN_SKIP ? "skipped" : "to the lookup",
+                   learn == LEARN_LINK ? "linked" : learn == LEARN_SKIP ? "skipped" :
+                   learn == LEARN_HIT ? "learned, B not linked" : "to the lookup",
                    steps - before);
         }
     }
