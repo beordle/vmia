@@ -2,7 +2,7 @@
 // binds may share a port.
 
 #include "loopback.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 
 #include <stdio.h>
 #include <stdlib.h>

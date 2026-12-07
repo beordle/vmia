@@ -1,7 +1,7 @@
 // The kernel's own file systems of one process (core/fs/builtin.h).
 
 #include "builtin.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 
 #include <stdio.h>
 #include <string.h>

@@ -1,5 +1,5 @@
 #include "core/event/epoll.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/instance/instance.h"
 #include "core/snapshot/snapshot.h"
 #include "core/net/socket.h"

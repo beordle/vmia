@@ -1,7 +1,7 @@
 #include "core/task/exec_record.h"
 #include "core/task/timer.h"
 #include "core/task/seccomp.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/event/epoll.h"
 #include "core/task/shared_file.h"
 #include "core/fs/tmpfs.h"

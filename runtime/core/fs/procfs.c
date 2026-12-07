@@ -4,7 +4,7 @@
 #include "core/fd/shared_status.h"
 #include "core/fs/proc_userns.h"
 #include "../abi_wire.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 #include "core/event/kernel_lock.h"
 #include "core/event/pipe.h"
 #include "core/fd/files.h"

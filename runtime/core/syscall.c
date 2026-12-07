@@ -2,7 +2,7 @@
 #include "abi/guest_abi.h"
 #include "abi_wire.h"
 #include "core/task/clock.h"
-#include "errno_map.h"
+#include "linux_errno.h"
 #include "core/event/futex.h"
 #include "core/perf/perf.h"
 #include "core/instance/instance.h"

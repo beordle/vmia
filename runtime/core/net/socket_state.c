@@ -1,6 +1,6 @@
 #include "core/net/socket_state.h"
 
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/instance/instance.h"
 #include "core/net/dialer.h"
 

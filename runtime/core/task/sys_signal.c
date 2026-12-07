@@ -1,6 +1,6 @@
 #include "core/task/sys_signal.h"
 #include "core/task/timer.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/instance/instance.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_cred.h"

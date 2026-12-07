@@ -1,6 +1,6 @@
 #include "core/task/ptrace.h"
 
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/task/task.h"
 
 enum {

@@ -2,7 +2,7 @@
 // fork, exit, wait, reparenting, process groups, sessions and controlling terminals.
 
 #include "core/instance/process_table.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/host_sync.h"
 
 #include <string.h>

@@ -1,7 +1,7 @@
 // The guest's clocks (core/task/clock.h).
 
 #include "core/task/clock.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/event/waiter.h"
 #include "core/task/task.h"
 

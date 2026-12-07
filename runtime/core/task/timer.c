@@ -1,7 +1,7 @@
 // A process's timers (core/task/timer.h, refactor/31-timers.md).
 
 #include "core/task/timer.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/event/kernel_lock.h"
 #include "core/host.h"
 #include "core/host_sync.h"

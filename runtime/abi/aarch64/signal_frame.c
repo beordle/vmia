@@ -4,7 +4,7 @@
 
 #include "context.h"
 #include "../guest_abi.h"
-#include "../../core/errno_map.h"
+#include "../../core/linux_errno.h"
 
 #include <stddef.h>
 #include <stdlib.h>

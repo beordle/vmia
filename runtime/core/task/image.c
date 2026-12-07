@@ -1,5 +1,5 @@
 #include "core/task/image.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/fd/sys_file.h"
 #include "core/host_memory.h"
 #include "core/instance/instance.h"

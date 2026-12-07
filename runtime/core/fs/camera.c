@@ -1,6 +1,6 @@
 #include "core/instance/camera.h"
 #include "core/instance/instance.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 #include "core/fd/fd_events.h"
 #include "core/snapshot/snapshot.h"
 

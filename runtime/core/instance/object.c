@@ -1,7 +1,7 @@
 // Kernel objects with an identity across the processes of an instance (core/instance/object.h).
 
 #include "core/instance/object.h"
-#include "core/errno_map.h"
+#include "core/linux_errno.h"
 
 #include <string.h>
 

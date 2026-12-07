@@ -7,7 +7,7 @@
 // again on every try, since another thread may have unmapped it meanwhile.
 
 #include "unix_socket.h"
-#include "../errno_map.h"
+#include "../linux_errno.h"
 #include "core/fd/fd_events.h"
 #include "core/fd/files.h"
 #include "core/task/shared_file.h"
