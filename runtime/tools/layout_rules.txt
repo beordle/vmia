@@ -28,7 +28,7 @@ from core/perf: core/perf core/event core/fd/fd_events.h core/fd/fd_table.h core
 # System V IPC is an object of the instance (refactor/28-sysv-ipc.md): its records in the instance's
 # memory, its sleeps on wake points, its segments tmpfs files mapped as any, its attaches the object
 # table's.
-from core/ipc: core/ipc core/linux_errno.h core/guest.h core/types.h core/event/kernel_lock.h core/event/waiter.h core/event/wake.h core/fd/fd_table.h core/fs/tmpfs.h core/instance core/mm/mm.h core/snapshot/snapshot.h core/task/clock.h core/task/sys_cred.h core/task/task.h
+from core/ipc: core/ipc core/linux_errno.h core/guest.h core/types.h core/event/kernel_lock.h core/event/park.h core/event/waiter.h core/event/wake.h core/fd/fd_table.h core/fs/tmpfs.h core/instance core/mm/mm.h core/snapshot/snapshot.h core/task/clock.h core/task/sys_cred.h core/task/task.h
 from core/util: core/util
 from abi: abi core/guest.h core/task/signal.h core/linux_errno.h core/types.h
 from arch: arch/*.h abi

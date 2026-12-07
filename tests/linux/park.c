@@ -5,7 +5,9 @@
 // do not stretch, the temporary signal mask); epoll_wait and epoll_pwait the same; and the blocking open of a FIFO. Prints the same
 // lines natively and under the worker. Also flock and fcntl F_SETLKW that wait for another holder,
 // woken and cut short by signals, waitpid for a child that takes its time, nanosleep and
-// clock_nanosleep, and sigsuspend, pause and sigtimedwait.
+// clock_nanosleep, sigsuspend, pause and sigtimedwait, and the System V waits: msgrcv, msgsnd on a
+// full queue, semop and semtimedop (woken from a thread and from another process, cut by a signal
+// whatever SA_RESTART says, counted by GETNCNT while they wait, timed out, ended by IPC_RMID).
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -19,6 +21,9 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/file.h>
+#include <sys/ipc.h>
+#include <sys/msg.h>
+#include <sys/sem.h>
 #include <sys/wait.h>
 #include <sys/select.h>
 #include <sys/stat.h>
@@ -754,6 +759,141 @@ static void children(void) {
     }
 }
 
+// ---- System V IPC ----
+
+static int sysv_queue, sysv_set;
+
+typedef struct {
+    long type;
+    char text[16];
+} Message;
+
+static void *send_later(void *arg) {
+    (void)arg;
+    pause_ms(50);
+    Message m = {.type = 1, .text = "hello"};
+    return (void *)(intptr_t)msgsnd(sysv_queue, &m, sizeof(m.text), 0);
+}
+
+static void *receive_later(void *arg) {
+    (void)arg;
+    pause_ms(50);
+    Message m;
+    return (void *)(intptr_t)msgrcv(sysv_queue, &m, sizeof(m.text), 0, 0);
+}
+
+static void *post_later(void *arg) {
+    (void)arg;
+    pause_ms(50);
+    // While the other thread waits, GETNCNT counts it.
+    intptr_t waiting = semctl(sysv_set, 0, GETNCNT);
+    struct sembuf give = {.sem_num = 0, .sem_op = 1};
+    semop(sysv_set, &give, 1);
+    return (void *)waiting;
+}
+
+static void *remove_later(void *arg) {
+    (void)arg;
+    pause_ms(50);
+    return (void *)(intptr_t)msgctl(sysv_queue, IPC_RMID, NULL);
+}
+
+static void sysv(void) {
+    sysv_queue = msgget(IPC_PRIVATE, IPC_CREAT | 0600);
+    sysv_set = semget(IPC_PRIVATE, 1, IPC_CREAT | 0600);
+    if (sysv_queue < 0 || sysv_set < 0) {
+        printf("System V IPC: %s\n", strerror(errno));
+        return;
+    }
+    pthread_t thread;
+    void *other;
+    Message m;
+
+    pthread_create(&thread, NULL, send_later, NULL);
+    long got = msgrcv(sysv_queue, &m, sizeof(m.text), 0, 0);
+    pthread_join(thread, &other);
+    printf("msgrcv woken: %ld %s, msgsnd %d\n", got, got > 0 ? m.text : "", (int)(intptr_t)other);
+
+    // A full queue: msgsnd waits for a receiver.
+    struct msqid_ds ds;
+    msgctl(sysv_queue, IPC_STAT, &ds);
+    ds.msg_qbytes = sizeof(m.text);
+    msgctl(sysv_queue, IPC_SET, &ds);
+    m = (Message){.type = 2, .text = "first"};
+    msgsnd(sysv_queue, &m, sizeof(m.text), 0);
+    pthread_create(&thread, NULL, receive_later, NULL);
+    m = (Message){.type = 3, .text = "second"};
+    int sent = msgsnd(sysv_queue, &m, sizeof(m.text), 0);
+    pthread_join(thread, &other);
+    got = msgrcv(sysv_queue, &m, sizeof(m.text), 0, IPC_NOWAIT);
+    printf("msgsnd on a full queue waited: %d, the receiver took %d, then %ld %s\n", sent, (int)(intptr_t)other,
+           got, got > 0 ? m.text : "");
+
+    // A signal ends msgrcv and semop with EINTR, SA_RESTART or not (signal(7)).
+    for (int restart = 0; restart < 2; ++restart) {
+        catch_alarm(restart);
+        Later l = {.delay = 50, .target = pthread_self(), .signal_first = 1};
+        thread = start(&l);
+        got = msgrcv(sysv_queue, &m, sizeof(m.text), 0, 0);
+        int error = got < 0 ? errno : 0;
+        pthread_join(thread, NULL);
+        struct sembuf take = {.sem_num = 0, .sem_op = -1};
+        thread = start(&l);
+        int taken = semop(sysv_set, &take, 1);
+        int sem_error = taken < 0 ? errno : 0;
+        pthread_join(thread, NULL);
+        printf("signal, %s: msgrcv %s, semop %s, GETNCNT then %d\n", restart ? "SA_RESTART" : "no restart",
+               strerror(error), strerror(sem_error), semctl(sysv_set, 0, GETNCNT));
+    }
+
+    // semop waits for another thread's post, counted meanwhile.
+    pthread_create(&thread, NULL, post_later, NULL);
+    struct sembuf take = {.sem_num = 0, .sem_op = -1};
+    int taken = semop(sysv_set, &take, 1);
+    pthread_join(thread, &other);
+    printf("semop woken: %d, GETNCNT while it waited %d, after %d\n", taken, (int)(intptr_t)other,
+           semctl(sysv_set, 0, GETNCNT));
+
+    // semtimedop times out with EAGAIN, when it should, signals the thread blocks notwithstanding.
+    struct sigaction quiet = {.sa_handler = handler};
+    sigaction(SIGUSR2, &quiet, NULL);
+    sigset_t usr2, old;
+    sigemptyset(&usr2);
+    sigaddset(&usr2, SIGUSR2);
+    pthread_sigmask(SIG_BLOCK, &usr2, &old);
+    Kicker k = {.target = pthread_self()};
+    pthread_create(&thread, NULL, kick, &k);
+    struct timespec began, limit = {0, 100000000};
+    clock_gettime(CLOCK_MONOTONIC, &began);
+    taken = semtimedop(sysv_set, &take, 1, &limit);
+    int error = taken < 0 ? errno : 0;
+    long took = elapsed_ms(&began);
+    k.stop = 1;
+    pthread_join(thread, NULL);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    printf("semtimedop: %s, %s\n", strerror(error), took >= 100 && took < 1000 ? "on time" : "not on time");
+
+    // Another process posts: the wait crosses processes.
+    pid_t child = fork();
+    if (!child) {
+        pause_ms(50);
+        struct sembuf give = {.sem_num = 0, .sem_op = 1};
+        _exit(semop(sysv_set, &give, 1) == 0 ? 0 : 1);
+    }
+    taken = semop(sysv_set, &take, 1);
+    int status;
+    waitpid(child, &status, 0);
+    printf("semop woken by another process: %d, it exited %d\n", taken, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+
+    // IPC_RMID ends a waiter with EIDRM.
+    pthread_create(&thread, NULL, remove_later, NULL);
+    got = msgrcv(sysv_queue, &m, sizeof(m.text), 0, 0);
+    error = got < 0 ? errno : 0;
+    pthread_join(thread, &other);
+    printf("msgrcv of a removed queue: %s, IPC_RMID %d\n", strerror(error), (int)(intptr_t)other);
+    semctl(sysv_set, 0, IPC_RMID);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     woken_read();
@@ -776,5 +916,6 @@ int main(void) {
     children();
     sleeps();
     signal_waits();
+    sysv();
     return 0;
 }
