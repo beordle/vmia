@@ -16,6 +16,7 @@
 // Prints what each phase cost the host: write faults, protection changes, translations.
 
 #define ENGINE_TEST_NAME "engine_sync"
+#include "engine_tier.h"
 #include "engine_host.h"
 #include "engine/shadow/watch.h"
 
@@ -103,6 +104,7 @@ static void race(uint64_t function, unsigned first, unsigned last, uint64_t patc
 }
 
 int main(void) {
+    engine_tier_start();
     engine_host_map(CODE_BYTES);
     static GuestRegion region;
     region = (GuestRegion){{(uintptr_t)code}, CODE_BYTES, GUEST_READ | GUEST_WRITE | GUEST_EXEC, {0, 0}, 0, NULL, 0};

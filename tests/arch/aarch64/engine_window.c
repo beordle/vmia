@@ -26,6 +26,7 @@
 // Then what only a chunked window does: a load at an address of a chunk without a slot faults
 // there, even where the host has memory at that very address.
 
+#include "engine_tier.h"
 #include "engine/shadow/aarch64.h"
 #include "arch/aarch64/insn_isa.h"
 #include "core/errno_map.h"
@@ -646,6 +647,7 @@ static void test_host_only(void) {
 }
 
 int main(void) {
+    engine_tier_start();
     if (guest_cpu_host(GUEST_AARCH64, &host_cpu)) unexpected("host CPU");
     if (guest_cpu_model_init(&lse_cpu, GUEST_AARCH64, GUEST_CPU_ARMV8_CRYPTO_LSE, &host_cpu,
                              aarch64_isa_translator.emulated))
