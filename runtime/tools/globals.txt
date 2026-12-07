@@ -9,7 +9,7 @@ arch/x86_64/shadow_emit.c ignored host  a sink for discarded bytes
 arch/x86_64/shadow_emit.c x86_table_hash host  the lookup table's hash, chosen for the host CPU
 arch/x86_64/window.c x86_window_state_offset host  where the host's thread-local state pointer is from its FS base
 core/fd/file_io.c none host  the byte of an empty write
-core/fd/file_lock.c table process  all of the process's file locks
+core/fd/file_lock.c table host  the flock and OFD locks of this host process's descriptions, which the guest processes it runs share as Linux's share one table
 core/fd/files.c resolve_spares host  spare path resolutions, a cache
 core/fd/files.c threads host  which spare a thread starts at
 core/fd/owner.c owners host  a cache of owners' answers
@@ -32,7 +32,7 @@ host/linux/broker.c broker host  this process's connection to the instance's bro
 host/linux/broker.c channel host  this process's connection to the instance's broker
 host/linux/broker.c followed host  this process's connection to the instance's broker
 host/linux/broker.c watch host  this process's connection to the instance's broker
-host/linux/host_process.c keeper process  the keeper of the process's open files after it ends
+host/linux/host_process.c keeper host  the keeper of this host process's address space, which the instance knows by host pid (KernelKeepers)
 host/linux/process_table.c reaper host  the thread that reaps host children
 host/linux/shadow_x86_64.c banks host  the code banks, host memory of every engine space
 host/linux/shadow_x86_64.c engine host  the engine's settings and its spaces
