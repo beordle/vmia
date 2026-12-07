@@ -138,7 +138,7 @@ mach|overlay|file-flags|sandbox-files|sandbox-mmap|shm|launchd)
     elif [ "$mode" = file-flags ]; then
         xcrun clang -arch arm64 -O2 "$fixtures/darwin_file_flags_child.c" -o "$out/root/file-flags-child"
     elif [ "$mode" = sandbox-files ]; then
-        touch "$out/root/vmia-xattr-open" "$out/root/vmia-xattr-restricted"
+        touch "$out/root/vmia-xattr-open" "$out/root/vmia-xattr-restricted" "$out/root/vmia-xattr-pattern"
         xattr -w com.example.vmia.attribute sample "$out/root/vmia-xattr-open"
         xattr -w com.example.vmia.attribute restricted "$out/root/vmia-xattr-restricted"
         xattr -w user.vmia.vfs-fixture private "$out/root/vmia-xattr-open"

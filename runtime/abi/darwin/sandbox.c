@@ -6,7 +6,8 @@
 
 enum {
     HEADER_SIZE = 16, NODE_SIZE = 8, BRANCH = 0, TERMINAL = 1,
-    MATCH_END = 0x00, LONG_LITERAL = 0x04, LONG_ALTERNATIVE = 0x08, ACCEPT = 0x0a,
+    MATCH_END = 0x00, SEARCH_BYTE = 0x03, LONG_LITERAL = 0x04,
+    NEXT_GROUP = 0x05, GROUPS = 0x06, LONG_ALTERNATIVE = 0x08, ACCEPT = 0x0a,
     BYTE_CLASS = 0x0b, CONCAT = 0x0f,
     LITERAL_BASE = 0x40, ALTERNATIVE_BASE = 0x80, MAX_PATTERN_DEPTH = 16,
     SYSTEM_ATTRIBUTE = 26, APPLE_INTERNAL = 0, VNODE_TYPE = 29, LAST_VNODE_TYPE = 7,
@@ -81,8 +82,7 @@ static int match_literal(const uint8_t *code, size_t size, const PatternInput *i
 
 // A fixed-width character class consumes one byte from the path. The compiler emits
 // case-folded bounds and may encode a negated class as several ranges.
-static int match_byte_class(const uint8_t *code, size_t size, const PatternInput *input, PatternMatch *match) {
-    if (!size || 2u * (code[0] + 1) > size - 1) return -LINUX_EINVAL;
+static int match_byte_class(const uint8_t *code, const PatternInput *input, PatternMatch *match) {
     unsigned count = code[0] + 1;
     int available = match->matched && match->consumed < input->length;
     unsigned byte = available ? ascii_lower(input->bytes[match->consumed]) : 0;
@@ -94,19 +94,69 @@ static int match_byte_class(const uint8_t *code, size_t size, const PatternInput
     }
     match->matched = available && matched;
     if (match->matched) ++match->consumed;
-    return 1 + 2 * count;
+    return 0;
+}
+
+typedef struct {
+    unsigned opcode;
+    const uint8_t *operand, *next;
+} PatternInstruction;
+
+static int pattern_instruction(const uint8_t *code, const uint8_t *end, PatternInstruction *out) {
+    unsigned opcode = *code++;
+    size_t size = 0;
+    if (opcode >= ALTERNATIVE_BASE || opcode == LONG_ALTERNATIVE) {
+        if (opcode == LONG_ALTERNATIVE) {
+            if (end - code < 2) return -LINUX_EINVAL;
+            size = 129 + read16(code);
+            code += 2;
+        } else {
+            size = opcode - ALTERNATIVE_BASE + 1;
+        }
+        opcode = ALTERNATIVE_BASE;
+    } else if (opcode >= LITERAL_BASE || opcode == LONG_LITERAL) {
+        if (opcode == LONG_LITERAL) {
+            if (code == end) return -LINUX_EINVAL;
+            size = 65 + *code++;
+        } else {
+            size = opcode - LITERAL_BASE + 1;
+        }
+        opcode = LITERAL_BASE;
+    } else if (opcode == BYTE_CLASS) {
+        if (code == end) return -LINUX_EINVAL;
+        if (*code & 0x80) return -LINUX_EOPNOTSUPP;
+        size = 1 + 2 * (*code + 1);
+    } else if (opcode == SEARCH_BYTE) {
+        size = 1;
+    } else if (opcode != MATCH_END && opcode != CONCAT && opcode != ACCEPT && opcode != NEXT_GROUP) {
+        return -LINUX_EOPNOTSUPP;
+    }
+    if (size > (size_t)(end - code)) return -LINUX_EINVAL;
+    *out = (PatternInstruction){opcode, code, code + size};
+    return 0;
 }
 
 // A branch tests its suffix after the pending literal. When it falls through to its sibling,
 // the sibling starts from the last prefix committed by CONCAT.
-static int match_pattern(const uint8_t *code, size_t size, const PatternInput *input,
-                         PatternMatch prefix, unsigned depth) {
+static int match_pattern(const uint8_t *code, const uint8_t *end, const uint8_t *group_end,
+                         const PatternInput *input, PatternMatch prefix, unsigned depth) {
     if (depth >= MAX_PATTERN_DEPTH) return -LINUX_EOPNOTSUPP;
     PatternMatch pending = prefix;
-    int has_pending = 0, matched = 0;
-    for (size_t i = 0; i < size;) {
-        unsigned opcode = code[i++];
-        if (opcode == ACCEPT) return i == size ? matched || pending.matched : -LINUX_EOPNOTSUPP;
+    int has_pending = 0, matched = 0, ended_on_alternative = 0;
+    while (code < end) {
+        PatternInstruction step;
+        int error = pattern_instruction(code, group_end ? group_end : end, &step);
+        if (error) return error;
+        unsigned opcode = step.opcode;
+        code = step.next;
+        // A branch in a group may skip to the next group on failure. Its local body
+        // still ends where the enclosing branch's sibling starts.
+        if (code > end) {
+            if (opcode != ALTERNATIVE_BASE || code != group_end || step.operand >= end) return -LINUX_EINVAL;
+            code = end;
+        }
+        ended_on_alternative = opcode == ALTERNATIVE_BASE;
+        if (opcode == ACCEPT) return code == end ? matched || pending.matched : -LINUX_EOPNOTSUPP;
         if (opcode == CONCAT) {
             prefix = pending;
             has_pending = 0;
@@ -117,50 +167,67 @@ static int match_pattern(const uint8_t *code, size_t size, const PatternInput *i
             has_pending = 1;
             continue;
         }
-        if (opcode >= ALTERNATIVE_BASE || opcode == LONG_ALTERNATIVE) {
-            size_t span;
-            if (opcode == LONG_ALTERNATIVE) {
-                if (size - i < 2) return -LINUX_EINVAL;
-                // The length follows the 1 to 128 byte lengths of the inline opcode family.
-                span = 129 + read16(code + i);
-                i += 2;
-            } else {
-                span = opcode - ALTERNATIVE_BASE + 1;
-            }
-            if (span > size - i) return -LINUX_EINVAL;
-            int result = match_pattern(code + i, span, input, pending, depth + 1);
+        if (opcode == ALTERNATIVE_BASE) {
+            int result = match_pattern(step.operand, code, group_end, input, pending, depth + 1);
             if (result < 0) return result;
             matched |= result;
-            i += span;
             pending = prefix;
             has_pending = 0;
             continue;
         }
         if (has_pending) return -LINUX_EOPNOTSUPP;
         if (opcode == BYTE_CLASS) {
-            if (i == size) return -LINUX_EINVAL;
-            if (!input->case_insensitive || (code[i] & 0x80)) return -LINUX_EOPNOTSUPP;
-            int length = match_byte_class(code + i, size - i, input, &pending);
-            if (length < 0) return length;
-            i += (size_t)length;
-            has_pending = 1;
-            continue;
-        }
-        if (opcode < LITERAL_BASE && opcode != LONG_LITERAL) return -LINUX_EOPNOTSUPP;
-        size_t span;
-        if (opcode == LONG_LITERAL) {
-            if (i == size) return -LINUX_EINVAL;
-            span = 65 + code[i++];
+            if (!input->case_insensitive) return -LINUX_EOPNOTSUPP;
+            error = match_byte_class(step.operand, input, &pending);
+        } else if (opcode == LITERAL_BASE) {
+            error = match_literal(step.operand, (size_t)(code - step.operand), input, &pending);
         } else {
-            span = opcode - LITERAL_BASE + 1;
+            return -LINUX_EOPNOTSUPP;
         }
-        if (span > size - i) return -LINUX_EINVAL;
-        int result = match_literal(code + i, span, input, &pending);
-        if (result < 0) return result;
-        i += span;
+        if (error) return error;
         has_pending = 1;
     }
-    return -LINUX_EINVAL;
+    return group_end && ended_on_alternative ? matched : -LINUX_EINVAL;
+}
+
+static int match_group(const uint8_t *code, const uint8_t *end, int grouped, const PatternInput *input) {
+    const uint8_t *group_end = grouped ? end : NULL;
+    if (code == end) return -LINUX_EINVAL;
+    if (*code != SEARCH_BYTE) return match_pattern(code, end, group_end, input, (PatternMatch){0, 1}, 0);
+    if (end - code < 2) return -LINUX_EINVAL;
+    if (!input->case_insensitive || (code[1] & 0x80)) return -LINUX_EOPNOTSUPP;
+    // An unanchored group scans for its first byte. Each suffix evaluation has fixed
+    // starting position; nested searches are not accepted by match_pattern.
+    unsigned wanted = ascii_lower(code[1]);
+    for (size_t i = 0; i < input->length; ++i) {
+        if (ascii_lower(input->bytes[i]) != wanted) continue;
+        int result = match_pattern(code + 2, end, group_end, input, (PatternMatch){i + 1, 1}, 0);
+        if (result) return result;
+    }
+    // Validate the suffix even on paths that have no possible starting byte.
+    return match_pattern(code + 2, end, group_end, input, (PatternMatch){0, 0}, 0);
+}
+
+static int match_pattern_program(const uint8_t *code, size_t size, const PatternInput *input) {
+    const uint8_t *end = code + size;
+    if (!size || *code != GROUPS) return match_group(code, end, 0, input);
+    if (!input->case_insensitive) return -LINUX_EOPNOTSUPP;
+    int matched = 0;
+    for (const uint8_t *group = code + 1;;) {
+        // Find group boundaries along the top-level skip targets, past nested alternatives.
+        const uint8_t *next = group;
+        while (next < end && *next != NEXT_GROUP) {
+            PatternInstruction step;
+            int error = pattern_instruction(next, end, &step);
+            if (error) return error;
+            next = step.next;
+        }
+        int result = match_group(group, next, 1, input);
+        if (result < 0) return result;
+        matched |= result;
+        if (next == end) return matched;
+        group = next + 1;
+    }
 }
 
 static int terminal_decision(const uint8_t *node) {
@@ -175,7 +242,7 @@ static int check_pattern(const DarwinSandboxProfile *profile, const uint8_t *nod
     if (offset >= profile->size || profile->size - offset < 2) return -LINUX_EINVAL;
     unsigned size = read16(profile->bytes + offset);
     if (size > profile->size - offset - 2) return -LINUX_EINVAL;
-    return match_pattern(profile->bytes + offset + 2, size, input, (PatternMatch){0, 1}, 0);
+    return match_pattern_program(profile->bytes + offset + 2, size, input);
 }
 
 unsigned darwin_sandbox_mach_operation(const char *name) {
