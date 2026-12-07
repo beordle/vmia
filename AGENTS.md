@@ -83,8 +83,11 @@ the sockets of named instances and the translations kept between runs.
 | macOS Apple Silicon | AArch64, and x86-64 through Rosetta | `runtime/build.sh`, `runtime/macos/build_cli.sh` (needs Xcode) | runs on a Mac only; from Linux it can be compiled, not run |
 | Windows x64 | x86-64 | `runtime/tools/build_windows.sh` (zig) | runs under wine from Linux; native Windows results are not recorded yet |
 | Windows ARM64 | AArch64 | `runtime/tools/build_windows.sh --arch aarch64` | links; has not been run |
+| iOS (in an app) | AArch64 | check G (`ios-aarch64-worker`, a static library; `worker/ios_aarch64.h`) | compiles for aarch64-ios against zig's Darwin headers; has not been run, and needs the threaded tier to run on a device (`runtime/refactor/06-hosts.md` section 6.4) |
 
-Per-capability results: `tests/elf-runtime/BASELINE.md`. There is no iOS or Android host.
+Per-capability results: `tests/elf-runtime/BASELINE.md`. There is no Android host. macOS and iOS are one
+Darwin host (`host/darwin/`): what differs is what the host lets the worker do (create processes,
+generate code), decided at run time (`host/darwin/host_abilities.h`), not `#if TARGET_OS_*`.
 
 Two trees exist. `runtime/` is the current runtime, and all new work goes there. `runtime/legacy/`
 is the compatibility runtime behind the packaged desktop builds in `README.md` (the `vmia`

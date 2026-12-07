@@ -99,6 +99,22 @@ void darwin_guest_process_free(KernelProcess *process);
 int32_t darwin_guest_thread_id(const KernelTask *task);
 int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, const DarwinGuestEngine *engine,
                       pthread_mutex_t *process_lock, int restoring);
+// What darwin_guest_init otherwise takes from the worker's process: the guest's standard streams
+// (host descriptors; -1: closed), instead of the worker's own 0, 1 and 2; its egress setting and
+// DNS rules (core/net/egress.h; NULL: direct, and the setting's default), instead of ELFRUN_EGRESS,
+// VMIA_PROXY and ELFRUN_DNS. For a worker that is a library in another program's process (the
+// iOS one), which reads no environment and whose standard streams are not the guest's. Set once,
+// before darwin_guest_init; `settings` must stay valid.
+typedef struct {
+    int streams[3];
+    const char *egress, *dns;
+} DarwinGuestSettings;
+void darwin_guest_set_settings(const DarwinGuestSettings *settings);
+// The guest's terminal sent `signal` (a Linux signal: SIGWINCH as its size changed, SIGINT for a
+// typed ^C), as a host terminal does: posted to every guest process of this host process
+// (kernel_signal_from_terminal, without a terminal to test the foreground group by). From any
+// thread, and from a signal handler.
+void darwin_guest_terminal_signal(int signal);
 // The worker has a checkpoint channel (process.h, WORKER_CHECKPOINT_FD): the process keeps to what a
 // snapshot can hold (no fork, its standard streams as files a snapshot records, a named CPU
 // baseline), whichever memory it is in (window_memory.h). Set once, before darwin_guest_init.
