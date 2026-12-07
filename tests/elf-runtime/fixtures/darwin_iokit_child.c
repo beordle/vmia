@@ -3,6 +3,7 @@
 #include <IOSurface/IOSurface.h>
 #include <mach/mach.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 static int verify_iterator(io_iterator_t iterator, uint64_t expected) {
@@ -58,6 +59,56 @@ static int verify_surface_service(mach_port_t main_port) {
            IOSurfaceGetPropertyAlignment(kIOSurfacePlaneOffset) != (size_t)vm_page_size;
 }
 
+static IOSurfaceRef create_surface(int row) {
+    const void *keys[] = {
+        kIOSurfaceName, kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfacePixelFormat,
+        kIOSurfaceBytesPerRow,
+    };
+    const int data[] = {97, 33, 4, 0x42475241, row}; // BGRA
+    const void *values[sizeof(keys) / sizeof(keys[0])] = {CFSTR("VMIA pixel buffer")};
+    CFIndex count = row ? 6 : 5;
+    for (CFIndex i = 1; i < count; ++i) values[i] = CFNumberCreate(NULL, kCFNumberIntType, &data[i - 1]);
+    CFDictionaryRef properties = CFDictionaryCreate(NULL, keys, values, count,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    for (CFIndex i = 1; i < count; ++i) CFRelease(values[i]);
+    IOSurfaceRef surface = IOSurfaceCreate(properties);
+    CFRelease(properties);
+    return surface;
+}
+
+static int verify_surface_pixels(void) {
+    IOSurfaceRef surface = create_surface(0), second = create_surface(397);
+    if (!surface || !second || !IOSurfaceGetID(surface) || IOSurfaceGetID(surface) == IOSurfaceGetID(second) ||
+        IOSurfaceGetWidth(surface) != 97 || IOSurfaceGetHeight(surface) != 33 ||
+        IOSurfaceGetBytesPerRow(surface) != 512 || IOSurfaceGetAllocSize(surface) != 32768 ||
+        IOSurfaceGetBytesPerElement(surface) != 4 || IOSurfaceGetPixelFormat(surface) != 0x42475241 ||
+        IOSurfaceGetBytesPerRow(second) != 397 || IOSurfaceGetAllocSize(second) != 16384 ||
+        create_surface(387)) return 1;
+    uint32_t seed;
+    if (IOSurfaceGetSeed(surface) || IOSurfaceLock(surface, 0, &seed) || seed != 1 || IOSurfaceGetSeed(surface) != seed)
+        return 1;
+    unsigned char *pixels = IOSurfaceGetBaseAddress(surface);
+    unsigned char *other = IOSurfaceGetBaseAddress(second);
+    if (!pixels || !other || pixels == other || (uintptr_t)pixels % vm_page_size || *pixels || *other) return 1;
+    pixels[0] = 42;
+    pixels[32 * 512 + 96 * 4] = 73;
+    if (IOSurfaceLock(surface, 0, &seed) || seed != 2 ||
+        IOSurfaceUnlock(surface, 0, &seed) || seed != 2 ||
+        IOSurfaceUnlock(surface, 0, &seed) || seed != 2 ||
+        IOSurfaceLock(surface, kIOSurfaceLockReadOnly, &seed) || seed != 2 ||
+        pixels[0] != 42 || pixels[32 * 512 + 96 * 4] != 73 || *other ||
+        IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, &seed) || seed != 2) return 1;
+
+    // Retiring a surface must leave unrelated mappings at its former address intact.
+    unsigned char *replacement = mmap(pixels, vm_page_size, PROT_READ | PROT_WRITE,
+                                       MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    if (replacement != pixels) return 1;
+    *replacement = 92;
+    CFRelease(surface);
+    CFRelease(second);
+    return *replacement != 92 || munmap(replacement, vm_page_size);
+}
+
 int main(void) {
     mach_port_t main_port;
     if (IOMainPort(MACH_PORT_NULL, &main_port) || !main_port) return 1;
@@ -97,6 +148,7 @@ int main(void) {
     CFDictionarySetValue(resource_match, CFSTR("IOResourceMatch"), CFSTR("VMIAAbsentResource"));
     if (IOServiceGetMatchingService(main_port, resource_match)) return 9;
     if (verify_surface_service(main_port)) return 11;
+    if (verify_surface_pixels()) return 12;
     if (IOObjectRelease(root) || IOObjectRelease(platform) || IOObjectRelease(path_entry) ||
         mach_port_deallocate(mach_task_self(), main_port)) return 10;
 

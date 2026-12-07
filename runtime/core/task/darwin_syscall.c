@@ -1,6 +1,7 @@
 #include "core/task/darwin_syscall.h"
 #include "abi/darwin/iokit.h"
 #include "abi/darwin/sandbox.h"
+#include "core/task/darwin_surface.h"
 #include "core/task/darwin_workqueue.h"
 #include "core/errno_map.h"
 #include "core/event/waiter.h"
@@ -3053,10 +3054,11 @@ static int darwin_iokit_reply(const GuestMemory *memory, uint64_t address, uint3
         DarwinMachHeader header;
         uint8_t ndr[8];
         uint32_t status;
-        uint8_t data[8 + DARWIN_IO_PATH_MAX + 8];
+        uint8_t data[DARWIN_IO_INBAND_MAX + 32];
     } reply = {.header = header, .ndr = {[4] = 1}, .status = status};
-    if (size) memcpy(reply.data, data, size);
     const uint32_t trailer[] = {0, 8};
+    if (size > sizeof(reply.data) - sizeof(trailer)) return DARWIN_KERN_INVALID_ARGUMENT;
+    if (size) memcpy(reply.data, data, size);
     memcpy(reply.data + size, trailer, sizeof(trailer));
     reply.header.size = sizeof(DarwinMachHeader) + sizeof(reply.ndr) + sizeof(reply.status) + (uint32_t)size;
     size_t total = reply.header.size + sizeof(trailer);
@@ -3137,28 +3139,55 @@ static int darwin_iokit_open(KernelTask *task, uint64_t address, uint32_t sent, 
     return DARWIN_KERN_INVALID_ADDRESS;
 }
 
-static int darwin_surface_client_rpc(const GuestMemory *memory, DarwinPort *port, uint64_t address, uint32_t capacity,
-                                     DarwinMachHeader header, uint32_t id, const uint8_t *args, size_t size) {
+static int darwin_surface_create_rpc(KernelTask *task, const GuestHost *host, uint32_t connection, uint64_t address,
+                                     uint32_t capacity, DarwinMachHeader header, const DarwinIOMethod *request) {
+    const GuestMemory *memory = task->process->memory;
+    uint64_t options;
+    if (request->scalar_count != 1 || request->output_scalars || request->output_size < DARWIN_SURFACE_INFO_SIZE)
+        return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+    memcpy(&options, request->scalars, sizeof(options));
+    if (options) return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
+    DarwinSurfaceLayout layout;
+    uint32_t status = darwin_iokit_surface_layout(request->input, request->input_size, memory->page_size, &layout);
+    if (status) return darwin_iokit_reply(memory, address, capacity, header, status, NULL, 0);
+    struct {
+        uint32_t size;
+        DarwinSurfaceInfo info;
+        uint32_t scalar_count, ool_size[2];
+    } body = {.size = sizeof(body.info)};
+    status = kernel_darwin_surface_create(task, host, connection, &layout, &body.info);
+    if (status) return darwin_iokit_reply(memory, address, capacity, header, status, NULL, 0);
+    int result = darwin_iokit_reply(memory, address, capacity, header, 0, &body, sizeof(body));
+    if (result) kernel_darwin_surface_drop(task, host, connection, body.info.id);
+    return result;
+}
+
+static int darwin_surface_client_rpc(KernelTask *task, const GuestHost *host, DarwinPort *port, uint64_t address,
+                                     uint32_t capacity, DarwinMachHeader header, uint32_t id,
+                                     const uint8_t *args, size_t size) {
+    const GuestMemory *memory = task->process->memory;
     if (id == DARWIN_IO_SERVICE_CLOSE && !size && port->iokit_object == IO_SURFACE_CLIENT) {
+        if (capacity < sizeof(DarwinMachStatusReply)) return 0x10004004; // MACH_RCV_TOO_LARGE
+        if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(DarwinMachStatusReply), GUEST_WRITE) !=
+            sizeof(DarwinMachStatusReply)) return DARWIN_KERN_INVALID_ADDRESS;
+        uint32_t status = kernel_darwin_surface_drop(task, host, port->name, 0);
+        if (status) return darwin_iokit_reply(memory, address, capacity, header, status, NULL, 0);
         int result = darwin_iokit_reply(memory, address, capacity, header, 0, NULL, 0);
         if (!result) port->iokit_object = IO_CLOSED_CLIENT;
         return result;
     }
-    enum { GET_SURFACE_LIMITS = 13, LIMIT_WORDS = 10 };
-    typedef struct {
-        uint32_t selector, scalar_count, struct_size;
-        uint32_t ool_input[2], ool_input_size[2];
-        uint32_t max_struct_size, max_scalars;
-        uint32_t ool_output[2], ool_output_size[2];
-    } EmptyMethod;
-    if (port->iokit_object != IO_SURFACE_CLIENT || id != DARWIN_IO_CONNECT_METHOD || size != sizeof(EmptyMethod))
+    if (port->iokit_object != IO_SURFACE_CLIENT || id != DARWIN_IO_CONNECT_METHOD)
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
-    EmptyMethod request;
-    memcpy(&request, args, sizeof(request));
-    if (request.selector != GET_SURFACE_LIMITS)
+    DarwinIOMethod request;
+    if (!darwin_iokit_method(args, size, &request))
+        return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+    if (request.selector == DARWIN_SURFACE_CREATE)
+        return darwin_surface_create_rpc(task, host, port->name, address, capacity, header, &request);
+    if (request.selector != DARWIN_SURFACE_LIMITS)
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
-    const EmptyMethod expected = {.selector = GET_SURFACE_LIMITS, .max_struct_size = LIMIT_WORDS * sizeof(uint32_t)};
-    if (memcmp(&request, &expected, sizeof(request)))
+    enum { LIMIT_WORDS = 10 };
+    if (request.scalar_count || request.input_size || request.output_scalars ||
+        request.output_size < LIMIT_WORDS * sizeof(uint32_t))
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
 
     // IOSurface encodes limits and alignment masks in its v1.0 connection information.
@@ -3166,7 +3195,8 @@ static int darwin_surface_client_rpc(const GuestMemory *memory, DarwinPort *port
     uint32_t page = (uint32_t)memory->page_size;
     const struct {
         uint32_t size, limits[LIMIT_WORDS], scalar_count, ool_size[2];
-    } body = {.size = sizeof(body.limits), .limits = {16384 - 1, 128 - 1, 32768, 0, page, 0, page, 0, 65536, 0}};
+    } body = {.size = sizeof(body.limits), .limits = {DARWIN_SURFACE_MAX_DIMENSION - 1, DARWIN_SURFACE_ROW_ALIGNMENT - 1,
+        DARWIN_SURFACE_MAX_ROW, 0, page, 0, page, 0, 65536, 0}};
     return darwin_iokit_reply(memory, address, capacity, header, 0, &body, sizeof(body));
 }
 
@@ -3265,7 +3295,7 @@ static int darwin_iokit_rpc(KernelTask *task, const GuestHost *host, DarwinPort 
     if (sent != HEADER && (sent < HEADER + NDR || memcmp(request + HEADER, darwin_iokit_ndr, NDR)))
         return DARWIN_KERN_INVALID_ARGUMENT;
     if (object == IO_SURFACE_CLIENT || object == IO_CLOSED_CLIENT)
-        return darwin_surface_client_rpc(memory, port, address, capacity, header, id, args, arg_size);
+        return darwin_surface_client_rpc(task, host, port, address, capacity, header, id, args, arg_size);
     uint32_t status = DARWIN_IO_RETURN_BAD_ARGUMENT;
     if (object == IO_MAIN) {
         if (id == DARWIN_IO_GET_ROOT_ENTRY && sent == HEADER)
@@ -3475,6 +3505,17 @@ static int64_t darwin_mach_unmap(KernelTask *task, const GuestHost *host, uint64
     if (!size) return 0;
     GuestSyscall call = {.number = 215, .args = {start, size}};
     return linux_aarch64_syscall(task, host, &call).value;
+}
+
+static int darwin_iokit_port_mod_refs(KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
+                                     const uint64_t args[6]) {
+    DarwinAbiState *state = &task->process->darwin;
+    const DarwinPort *port = darwin_port(state, (uint32_t)args[1]);
+    if (args[0] == DARWIN_TASK_SELF && !args[2] && port && port->send_refs &&
+        port->kind == DARWIN_PORT_IOKIT && port->iokit_object == IO_SURFACE_CLIENT &&
+        (int32_t)args[3] == -(int32_t)port->send_refs &&
+        kernel_darwin_surface_drop(task, host, port->name, 0)) return DARWIN_KERN_FAILURE;
+    return darwin_port_mod_refs(state, darwin, args);
 }
 
 typedef struct DarwinMutexWait {
@@ -4262,11 +4303,11 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         const DarwinPort *port = darwin_port(state, (uint32_t)args[1]);
         const uint64_t drop[] = {args[0], args[1], port && !port->send_refs && port->send_once_refs ? 2 : 0,
                                  UINT32_MAX, 0, 0};
-        result.value = darwin_port_mod_refs(state, darwin, drop);
+        result.value = darwin_iokit_port_mod_refs(task, host, darwin, drop);
         break;
     }
     case -19:
-        result.value = darwin_port_mod_refs(state, darwin, call.args);
+        result.value = darwin_iokit_port_mod_refs(task, host, darwin, call.args);
         if (!result.value && args[1] == task->darwin.special_reply_port && args[2] == 1)
             task->darwin.special_reply_port = 0;
         break;
@@ -4309,6 +4350,13 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
     case -91: case -92: case -93: case -94: case -95:
         result.value = darwin_timer_trap(task, host, darwin, number, args);
         break;
+    case -100: { // iokit_user_client_trap
+        const DarwinPort *port = darwin_port(state, (uint32_t)args[0]);
+        result.value = port && port->send_refs && port->kind == DARWIN_PORT_IOKIT &&
+                       port->iokit_object == IO_SURFACE_CLIENT ?
+                       kernel_darwin_surface_trap(task, host, port->name, args) : DARWIN_IO_RETURN_NOT_PERMITTED;
+        break;
+    }
     case -10: case -12: case -14: case -15:
         result.value = darwin_mach_vm(task, host, number, call.args);
         break;
@@ -4748,6 +4796,7 @@ static void darwin_restore_registered(DarwinAbiState *state, KernelChannels *cha
     }
     for (size_t i = 0; i < (state->port_slots + DARWIN_PORT_PAGE - 1) / DARWIN_PORT_PAGE; ++i)
         free(state->port_pages[i]);
+    kernel_darwin_surface_forget(state);
     *state = (DarwinAbiState){.channels = channels};
     for (size_t i = 0; i < 3; ++i)
         if (handles[i]) state->registered_ports[i] = darwin_mach_import(state, handles[i], 0);

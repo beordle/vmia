@@ -95,11 +95,6 @@ libsystem)
     xcrun clang -arch arm64 -O2 "$fixtures/darwin_libsystem_child.c" -o "$out/root/libsystem-child"
     exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/libsystem-child"
     ;;
-iokit)
-    xcrun clang -arch arm64 -O2 "$fixtures/darwin_iokit_child.c" -framework IOKit -framework CoreFoundation -framework IOSurface \
-        -o "$out/root/iokit-child"
-    exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/iokit-child"
-    ;;
 session)
     xcrun clang -arch arm64 -O2 -Wno-deprecated-declarations "$fixtures/darwin_session_child.c" -framework Security \
         -o "$out/root/session-child"
@@ -130,9 +125,12 @@ appkit|appkit-auto)
         -o "$out/root/appkit-child"
     exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/appkit-child"
     ;;
-mach|overlay|file-flags|sandbox-files|sandbox-mmap|shm|launchd)
+mach|iokit|overlay|file-flags|sandbox-files|sandbox-mmap|shm|launchd)
     if [ "$mode" = mach ]; then
         xcrun clang -arch arm64 -O2 "$fixtures/darwin_mach_child.c" -o "$out/root/mach-child"
+    elif [ "$mode" = iokit ]; then
+        xcrun clang -arch arm64 -O2 "$fixtures/darwin_iokit_child.c" -framework IOKit -framework CoreFoundation \
+            -framework IOSurface -o "$out/root/iokit-child"
     elif [ "$mode" = overlay ]; then
         xcrun clang -arch arm64 -O2 "$fixtures/darwin_workqueue_child.c" -o "$out/root/workqueue-child"
     elif [ "$mode" = file-flags ]; then
@@ -196,6 +194,8 @@ mach|overlay|file-flags|sandbox-files|sandbox-mmap|shm|launchd)
         "$elfrun" run --instance "$control" /parent
     elif [ "$mode" = mach ]; then
         "$elfrun" run --instance "$control" /parent /mach-child
+    elif [ "$mode" = iokit ]; then
+        "$elfrun" run --instance "$control" /parent /iokit-child
     elif [ "$mode" = file-flags ]; then
         "$elfrun" run --instance "$control" /parent /file-flags-child
     elif [ "$mode" = sandbox-files ]; then

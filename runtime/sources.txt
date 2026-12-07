@@ -231,6 +231,7 @@ abi/darwin/iokit.c
 abi/darwin/macho.c
 abi/darwin/cache.c
 core/task/darwin_program.c
+core/task/darwin_surface.c
 core/task/darwin_syscall.c
 core/task/darwin_workqueue.c
 
