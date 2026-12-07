@@ -7,6 +7,7 @@
 #include <mach/mach_time.h>
 #include <mach/mach_vm.h>
 #include <mach/memory_object_types.h>
+#include <mach/notify.h>
 #include <mach/task_policy.h>
 #include <pthread.h>
 #include <spawn.h>
@@ -210,6 +211,60 @@ static mach_msg_return_t send_port_value_with_timeout(mach_port_t destination, u
 
 static mach_msg_return_t send_port_value(mach_port_t destination, uint32_t value) {
     return send_port_value_with_timeout(destination, value, 0, MACH_MSG_TIMEOUT_NONE);
+}
+
+static int accept_backup_port(void) {
+    mach_port_t task = mach_task_self(), reply;
+    mach_port_array_t ports;
+    mach_msg_type_number_t count;
+    if (mach_ports_lookup(task, &ports, &count) || !count || !MACH_PORT_VALID(ports[0]) ||
+        mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &reply)) return 1;
+    RegisteredPortRequest message = {
+        .header = {.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
+                   .msgh_size = sizeof(mach_msg_header_t), .msgh_remote_port = ports[0],
+                   .msgh_local_port = reply, .msgh_id = REGISTERED_PORT_REQUEST},
+    };
+    if (mach_msg(&message.header, MACH_SEND_MSG | MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                 message.header.msgh_size, sizeof(message), reply, 5000, MACH_PORT_NULL)) return 2;
+    return message.header.msgh_id != REGISTERED_PORT_REPLY || message.body.msgh_descriptor_count != 1 ||
+           message.port.disposition != MACH_MSG_TYPE_MOVE_RECEIVE || !MACH_PORT_VALID(message.port.name);
+}
+
+static int verify_receive_backup(void) {
+    mach_port_t task = mach_task_self(), port, carrier, previous;
+    if (mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &port) ||
+        mach_port_insert_right(task, port, port, MACH_MSG_TYPE_MAKE_SEND) ||
+        mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &carrier) ||
+        mach_port_insert_right(task, carrier, carrier, MACH_MSG_TYPE_MAKE_SEND) ||
+        mach_ports_register(task, &carrier, 1) ||
+        mach_port_request_notification(task, port, MACH_NOTIFY_PORT_DESTROYED, 0, carrier,
+                                        MACH_MSG_TYPE_MAKE_SEND_ONCE, &previous) || previous) return 1;
+    pid_t child = fork();
+    if (child < 0) return 2;
+    if (!child) _exit(accept_backup_port());
+    RegisteredPortRequest message;
+    if (mach_msg(&message.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof(message), carrier, 5000, MACH_PORT_NULL) ||
+        message.header.msgh_id != REGISTERED_PORT_REQUEST) return 3;
+    message = (RegisteredPortRequest){
+        .header = {.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0) | MACH_MSGH_BITS_COMPLEX,
+                   .msgh_size = offsetof(RegisteredPortRequest, value), .msgh_remote_port = message.header.msgh_remote_port,
+                   .msgh_id = REGISTERED_PORT_REPLY},
+        .body = {.msgh_descriptor_count = 1},
+        .port = {.name = port, .disposition = MACH_MSG_TYPE_MOVE_RECEIVE, .type = MACH_MSG_PORT_DESCRIPTOR},
+    };
+    if (mach_msg_send(&message.header)) return 4;
+    int status;
+    if (waitpid(child, &status, 0) != child || status) return 5;
+    if (mach_msg(&message.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof(message), carrier, 5000, MACH_PORT_NULL) ||
+        message.header.msgh_id != MACH_NOTIFY_PORT_DESTROYED || message.body.msgh_descriptor_count != 1 ||
+        message.port.disposition != MACH_MSG_TYPE_MOVE_RECEIVE || message.port.name != port) return 6;
+    RegisteredPortMessage value;
+    if (send_port_value(port, 42) ||
+        mach_msg(&value.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof(value), port, 100, MACH_PORT_NULL) ||
+        value.value != 42) return 7;
+    return mach_ports_register(task, NULL, 0) ||
+           mach_port_mod_refs(task, port, MACH_PORT_RIGHT_RECEIVE, -1) || mach_port_deallocate(task, port) ||
+           mach_port_mod_refs(task, carrier, MACH_PORT_RIGHT_RECEIVE, -1) || mach_port_deallocate(task, carrier);
 }
 
 static int fill_remote_queue(int ready, int proceed) {
@@ -894,6 +949,11 @@ int main(int argc, char **argv) {
     if (verify_fixed_replace((size_t)page_size)) return 7;
     if (verify_registered_port()) return 8;
     if (verify_shared_send_wait()) return 22;
+    int backup_error = verify_receive_backup();
+    if (backup_error) {
+        fprintf(stderr, "Mach receive backup failed at step %d\n", backup_error);
+        return 23;
+    }
     if (verify_guarded_descriptors()) return 9;
     if (verify_port_exec(argv[0], 0)) return 10;
     if (verify_port_exec(argv[0], 1)) return 15;
