@@ -164,6 +164,7 @@ void kernel_task_set_comm(KernelTask *task, const char *name) {
 
 void kernel_task_release(KernelTask *task) {
     kernel_seccomp_clear(task);
+    kernel_park_release(task);
     free(task->transfer_buffer);
     task->transfer_buffer = NULL;
     task->transfer_capacity = 0;

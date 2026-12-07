@@ -225,6 +225,17 @@ static int64_t clone3_syscall(KernelTask *task, const GuestHost *host, const uin
 // again, so that a close or dup2 beside it on another thread cannot change the file under it; a
 // file that is not KernelFileOps.concurrent sends the call back to run with the tables alone.
 
+// read, write and their vector forms may park (core/event/park.h) where they wait for a pipe or
+// another kernel file: until the call is over, the park keeps the open file its waiter is queued
+// on, whatever a close beside it does.
+static void release_file(void *file) { guest_file_release(file); }
+
+static int64_t park_close_file(KernelTask *task, int was_open, GuestFileDescription *file, int64_t result) {
+    kernel_park_close(task, was_open);
+    if (result == KERNEL_PARK) kernel_park_keep(task, guest_file_retain(file), release_file);
+    return result;
+}
+
 static int stream_error(const GuestFdResource *resource, int writing) {
     return writing && resource->ops && resource->ops->no_stream_write ? -LINUX_EINVAL : 0;
 }
@@ -252,7 +263,9 @@ static int64_t read_write(KernelTask *task, const GuestHost *host,
     if (!result) {
         size_t max_count = (size_t)INT32_MAX & ~(memory->page_size - 1);
         size_t requested = call->args[2] > max_count ? max_count : (size_t)call->args[2];
+        int was_open = kernel_park_open(task);
         result = transfer_scalar(task, host, file, (GuestAddress){call->args[1]}, requested, writing);
+        result = park_close_file(task, was_open, file, result);
     }
     guest_file_release(file);
     return result;
@@ -279,6 +292,8 @@ static int64_t write_iovec_elements(KernelTask *task, const GuestHost *host, Gue
     for (size_t i = 0; i < count && done < total; ++i) {
         size_t room = total - done;
         size_t length = vectors[i].length < room ? (size_t)vectors[i].length : room;
+        // Only the first element may park: a later one would write the earlier again.
+        if (i) kernel_park_close(task, 0);
         int64_t written = transfer_scalar(task, host, file, vectors[i].base, length, 1);
         if (written < 0) return done ? (int64_t)done : written;
         done += (size_t)written;
@@ -347,7 +362,9 @@ static int64_t io_vectors(KernelTask *task, const GuestHost *host, const uint64_
     GuestFileDescription *file;
     int64_t result = guest_fd_use(host->files, (int)(uint32_t)args[0], &file);
     if (result) return result;
+    int was_open = kernel_park_open(task);
     result = file_vectors(task, host, file, args, writing, offset, flags);
+    result = park_close_file(task, was_open, file, result);
     guest_file_release(file);
     return result;
 }
@@ -1387,9 +1404,23 @@ static inline __attribute__((always_inline)) GuestSyscallResult run_call(KernelT
     if ((cls == KSYS_LOCK_PATH || cls == KSYS_LOCK_FILE) && result.value == KERNEL_RESTART_EXCLUSIVE &&
         !result.exited) {
         kernel_lock_release(task);
-        kernel_lock_acquire(task, KSYS_LOCK_FD);
+        kernel_lock_acquire(task, cls = KSYS_LOCK_FD);
         result = task->exiting ? (GuestSyscallResult){0} : dispatch(task, host, call);
     }
+    // The call waits without its locks and runs again (core/event/park.h); a signal ends the wait
+    // with EINTR, or with what the call did before it parked, as Linux's interrupted wait returns.
+    while (result.value == KERNEL_PARK && !result.exited) {
+        kernel_lock_release(task);
+        int woke = kernel_park_wait(task);
+        kernel_lock_acquire(task, cls);
+        if (woke < 0) {
+            int64_t done = kernel_park_redo(task);
+            result = (GuestSyscallResult){.value = done > 0 ? done : woke};
+            break;
+        }
+        result = task->exiting ? (GuestSyscallResult){0} : dispatch(task, host, call);
+    }
+    if (kernel_park_busy(&task->park)) kernel_park_done(task);
     task->syscall_host = previous;
     if (task->exiting && result.exited != GUEST_EXIT_PROCESS)
         result = (GuestSyscallResult){.value = 0, .exited = GUEST_EXIT_THREAD};

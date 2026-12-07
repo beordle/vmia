@@ -14,6 +14,7 @@
 #include "core/guest.h"
 #include "core/host.h"
 #include "core/event/kernel_lock.h"
+#include "core/event/park.h"
 #include "core/perf/perf.h"
 #include "core/task/signal.h"
 
@@ -162,6 +163,9 @@ typedef struct KernelTask {
     // kernel_task_interrupt wakes; a spin lock keeps it alive meanwhile.
     struct KernelThreadBlocker *sleeping;
     _Atomic uint32_t sleeping_lock;
+    // The call of this thread's that waits without sleeping where it found it had to
+    // (core/event/park.h); zero until its first park.
+    KernelPark park;
     // The next thread of the process (KernelProcess.tasks).
     struct KernelTask *next_task;
     // Another thread's execve ends this one (kernel_exec_end_threads): the dispatcher, or the

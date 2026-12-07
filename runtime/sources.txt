@@ -55,6 +55,7 @@ core/event/waiter.c
 core/event/wake.c
 core/perf/perf.c
 core/event/host_ready.c
+core/event/park.c
 core/event/pipe.c
 core/event/shared_pipe.c
 core/event/epoll.c
