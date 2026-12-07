@@ -579,9 +579,21 @@ int32_t kernel_ptable_parent(KernelProcessTable *table, int32_t pid);
 void kernel_ptable_children_cpu(KernelProcessTable *table, int32_t pid, uint64_t *user_ns, uint64_t *system_ns);
 // A copy of the record of `id`: 0, or -ESRCH.
 int kernel_ptable_get(KernelProcessTable *table, int32_t id, KernelPidRecord *out);
-// Resolve and read a process in the observer's namespace. Returned id, parent and pgid are visible IDs.
-int kernel_ptable_visible_process(KernelProcessTable *table, int32_t observer, int32_t pid, int include_zombie,
-                                  const KernelCredentials *same_user, KernelPidRecord *out);
+// Darwin proc_info uses ids in the caller's PID namespace.
+int kernel_ptable_darwin_pidinfo(KernelProcessTable *table, int32_t observer, int32_t pid, int include_zombie,
+                                 const KernelCredentials *same_user, KernelPidRecord *out);
+enum KernelDarwinProcList {
+    KERNEL_DARWIN_PROC_ALL = 1,
+    KERNEL_DARWIN_PROC_PGRP = 2,
+    KERNEL_DARWIN_PROC_UID = 4,
+    KERNEL_DARWIN_PROC_RUID = 5,
+    KERNEL_DARWIN_PROC_PPID = 6,
+};
+int kernel_ptable_darwin_listpids(KernelProcessTable *table, int32_t observer, unsigned type, uint32_t filter,
+                                  int32_t *ids, unsigned capacity);
+// Policy check for guest operations that already resolved their canonical process ids.
+int kernel_ptable_darwin_proc_access(KernelProcessTable *table, int32_t observer, int32_t target,
+                                     unsigned operation);
 // The ids of the processes (threads too with `threads`) from `after` up, in order, at most `max`:
 // how many. For /proc.
 int kernel_ptable_list(KernelProcessTable *table, int32_t after, int threads, int32_t *ids, int max);

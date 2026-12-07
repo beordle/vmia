@@ -2,6 +2,7 @@
 // process's name, sched_getaffinity, sched_getparam, getcpu, splice's answer, chroot, signalfd's
 // arguments, and inotify's stand-in (sys_misc.h).
 #include "sys_misc.h"
+#include "abi/darwin/sandbox.h"
 #include "core/task/seccomp.h"
 #include "errno_map.h"
 #include "fs/kernfs.h"
@@ -96,6 +97,10 @@ static int64_t thread_name(KernelTask *task, int setting, uint64_t address) {
         memcpy(guest_memory_data(memory, address), task->comm, sizeof(task->comm));
         return 0;
     }
+    int32_t pid = task->process->pid;
+    int error = kernel_ptable_darwin_proc_access(kernel_cred_table(task->process), pid, pid,
+                                                DARWIN_SANDBOX_PROCESS_SETCONTROL);
+    if (error) return error;
     char name[sizeof(task->comm)] = {0};
     size_t readable = guest_memory_prefix(memory, (GuestAddress){address}, sizeof(name) - 1, GUEST_READ);
     if (!readable) return -LINUX_EFAULT;
