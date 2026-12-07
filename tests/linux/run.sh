@@ -277,6 +277,10 @@ expect shadow-inprocess-window 0 timeout 300 $run --debug window=chunked --root 
 expect_line shadow-inprocess-window stdout PASSED
 expect shadow-inprocess-window-linear 0 timeout 300 $run --debug window=linear --root / "$out/inprocess" "$out/inprocess"
 expect_line shadow-inprocess-window-linear stdout PASSED
+# The same with the base in r15, Windows' variant (--debug window-variant=reg, arch/x86_64/window.h).
+expect shadow-inprocess-window-reg 0 timeout 300 $run --debug window=linear --debug window-variant=reg --root / \
+    "$out/inprocess" "$out/inprocess"
+expect_line shadow-inprocess-window-reg stdout PASSED
 expect shadow-inprocess-window-spawn 0 timeout 300 $run --debug window=chunked --root / "$out/spawn"
 expect_line shadow-inprocess-window-spawn stdout PASSED
 # A fork child's private file mappings (written, dropped, protected, moved pages, a file written after
@@ -778,15 +782,20 @@ if selected shadow-step && ! cmp -s "$out/shadow-step-native.out" "$out/shadow-s
 fi
 
 # Faults inside the code a guest window rewrites an instruction into (tests/linux/window_fault.c,
-# arch/window.h): the guest's handler sees what the host kernel shows, in the ordinary mode and in
-# both windows (which need FSGSBASE).
+# arch/window.h): the guest's handler sees what the host kernel shows, in the ordinary mode, in both
+# windows (which need FSGSBASE), and in the linear window's slot and reg variants (Windows', which
+# do not).
 for program in window_fault window_fault_pie; do
     base=shadow-$(echo "$program" | tr _ -)
     expect "$base-native" 0 "$out/$program"
-    for mode in plain linear chunked; do
+    for mode in plain linear chunked slot reg; do
         test_name=$base-$mode
-        if [ "$mode" = plain ]; then window=; else window="--debug window=$mode"; fi
-        if [ -n "$window" ] && ! grep -qw fsgsbase /proc/cpuinfo; then continue; fi
+        case $mode in
+        plain) window= ;;
+        slot | reg) window="--debug window=linear --debug window-variant=$mode" ;;
+        *) window="--debug window=$mode" ;;
+        esac
+        if [ "$mode" = linear ] || [ "$mode" = chunked ] && ! grep -qw fsgsbase /proc/cpuinfo; then continue; fi
         expect "$test_name" 0 $run $window --root / "$out/$program"
         if selected "$test_name" && ! cmp -s "$out/$base-native.out" "$out/$test_name.out"; then
             printf '%s: FAILED (output differs from the host kernel'"'"'s)\n' "$test_name"

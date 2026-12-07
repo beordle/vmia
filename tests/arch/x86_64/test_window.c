@@ -3,10 +3,11 @@
 // guest memory at the guest's own addresses, and once as a block of a guest window, with the same
 // memory at the window's base + those addresses, GS at the base and RSP the host address of the
 // guest's stack (arch/window.h); in the slot mode (X86_WINDOW_SLOT, Windows') the same memory, with
-// GS the thread block as outside a window and the base in its slot. Both runs start from the same
-// registers and memory, and must end
-// with the same registers (RSP the guest's, from the window's host address), the same memory, or
-// the same fault.
+// GS the thread block as outside a window and the base in its slot; in the reg mode (X86_WINDOW_REG)
+// the same, with the base in r15 and the guest's r15 in its word of the thread block. Both runs
+// start from the same registers and memory, and must end with the same registers (RSP the guest's,
+// from the window's host address; r15 the guest's, from its word), the same memory, or the same
+// fault.
 //
 // Needs FSGSBASE (rdgsbase and wrgsbase in user mode): skipped, and said so, without it.
 
@@ -28,11 +29,12 @@ static const uintptr_t WINDOW = (uintptr_t)UINT64_C(0x7e0000000000); // the line
 // The chunked window's: chunks of 16 MiB, GUEST's and FAR's each at a host slot of its own, far from
 // the guest's address and from each other, and every other chunk at a slot that faults.
 enum { SHIFT = 24 };
-// Each mode's memory (X86_WINDOW_NONE, _LINEAR, _CHUNKED, _SLOT): GUEST's region and FAR's, where
-// the guest's stack is on the host (RSP's delta), and GS.
-static unsigned char *memory_of[4], *far_of[4];
-static int64_t stack_delta[4];
-static uintptr_t gs_of[4];
+// Each mode's memory (X86_WINDOW_NONE, _LINEAR, _CHUNKED, _SLOT, _REG): GUEST's region and FAR's,
+// where the guest's stack is on the host (RSP's delta), and GS.
+enum { MODES = X86_WINDOW_REG + 1 };
+static unsigned char *memory_of[MODES], *far_of[MODES];
+static int64_t stack_delta[MODES];
+static uintptr_t gs_of[MODES];
 static unsigned char *ordinary, *ordinary_far;
 static unsigned char *windowed, *windowed_far; // the mode's that runs
 
@@ -189,6 +191,88 @@ static const struct {
     {"mov [rip->far], rsp", 7, {0x48, 0x89, 0x25, 0x79, 0xf0, 0xff, 0x77}},
     {"cmp [rip->far], rsp", 7, {0x48, 0x39, 0x25, 0x79, 0xf0, 0xff, 0x77}},
     {"mov rsp, [rip->far]", 7, {0x48, 0x8b, 0x25, 0x79, 0xf0, 0xff, 0x77}},
+    // r15, which a reg window keeps its base in: named as a value, a base, an index, in vvvv and in
+    // the opcode, with others that are vector registers in the same fields.
+    {"mov rax, [r15]", 3, {0x49, 0x8b, 0x07}},
+    {"mov [r15+8], rcx", 4, {0x49, 0x89, 0x4f, 0x08}},
+    {"mov r15, [rbx]", 3, {0x4c, 0x8b, 0x3b}},
+    {"mov r15, [r15+r15*2+4]", 5, {0x4f, 0x8b, 0x7c, 0x7f, 0x04}},
+    {"add qword ptr [r15+r15*4+0x40], 5", 6, {0x4f, 0x83, 0x44, 0xbf, 0x40, 0x05}},
+    {"add r15, rax", 3, {0x49, 0x01, 0xc7}},
+    {"mov rax, r15", 3, {0x4c, 0x89, 0xf8}},
+    {"cmp r15, rbx", 3, {0x49, 0x39, 0xdf}},
+    {"lea r15, [r15+8]", 4, {0x4d, 0x8d, 0x7f, 0x08}},
+    {"lea rax, [rbx+r15*8]", 4, {0x4a, 0x8d, 0x04, 0xfb}},
+    {"push r15", 2, {0x41, 0x57}},
+    {"pop r15", 2, {0x41, 0x5f}},
+    {"push r15; pop rax", 3, {0x41, 0x57, 0x58}},
+    {"mov [rsp+8], r15", 5, {0x4c, 0x89, 0x7c, 0x24, 0x08}},
+    {"mov r15, [rsp+r15*1-0x40000]", 8, {0x4e, 0x8b, 0xbc, 0x3c, 0x00, 0x00, 0xfc, 0xff}},
+    {"mov r15, rsp", 3, {0x49, 0x89, 0xe7}},
+    {"mov rsp, r15", 3, {0x4c, 0x89, 0xfc}},
+    {"lea rsp, [r15+8]", 4, {0x49, 0x8d, 0x67, 0x08}},
+    {"lea r15, [rsp+16]", 5, {0x4c, 0x8d, 0x7c, 0x24, 0x10}},
+    {"mov [r15], rsp", 3, {0x49, 0x89, 0x27}},
+    {"xchg r15, rax", 2, {0x49, 0x97}},
+    {"xchg [r15], r15", 3, {0x4d, 0x87, 0x3f}},
+    {"bswap r15", 3, {0x49, 0x0f, 0xcf}},
+    {"mov r15, imm64", 10, {0x49, 0xbf, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80}},
+    {"mov r15b, 5", 3, {0x41, 0xb7, 0x05}},
+    {"imul r15, [r15], 3", 4, {0x4d, 0x6b, 0x3f, 0x03}},
+    {"cmp rax, rax; cmovz r15, [r15]", 7, {0x48, 0x39, 0xc0, 0x4d, 0x0f, 0x44, 0x3f}},
+    {"movzx r15d, byte ptr [r15]", 4, {0x45, 0x0f, 0xb6, 0x3f}},
+    {"crc32 r15, qword ptr [r15]", 6, {0xf2, 0x4d, 0x0f, 0x38, 0xf1, 0x3f}},
+    {"cmp r15, [rip+0x200]", 7, {0x4c, 0x3b, 0x3d, 0x00, 0x02, 0x00, 0x00}},
+    {"mov r15, [rip->far]", 7, {0x4c, 0x8b, 0x3d, 0x09, 0xf0, 0xff, 0x77}},
+    {"push qword ptr [r15]", 3, {0x41, 0xff, 0x37}},
+    {"pop qword ptr [r15+8]", 4, {0x41, 0x8f, 0x47, 0x08}},
+    {"movq xmm15, r15", 5, {0x66, 0x4d, 0x0f, 0x6e, 0xff}},
+    {"movaps xmm15, [r15]", 4, {0x45, 0x0f, 0x28, 0x3f}},
+    {"pextrq r15, xmm1, 1", 7, {0x66, 0x49, 0x0f, 0x3a, 0x16, 0xcf, 0x01}},
+    {"vmovdqu ymm15, [r15+r15]", 6, {0xc4, 0x01, 0x7e, 0x6f, 0x3c, 0x3f}},
+    {"shlx r15, [r15], r15", 5, {0xc4, 0x42, 0x81, 0xf7, 0x3f}},
+    {"andn rax, r15, [rbx]", 5, {0xc4, 0xe2, 0x80, 0xf2, 0x03}},
+    {"rorx r15, r15, 3", 6, {0xc4, 0x43, 0xfb, 0xf0, 0xff, 0x03}},
+    {"mulx r15, rax, r15", 5, {0xc4, 0x42, 0xfb, 0xf6, 0xff}},
+    {"blsr r15, r15", 5, {0xc4, 0xc2, 0x80, 0xf3, 0xcf}},
+    {"div r15", 3, {0x49, 0xf7, 0xf7}},
+    {"mov r15d, eax", 3, {0x41, 0x89, 0xc7}},
+    {"add r15d, 1", 4, {0x41, 0x83, 0xc7, 0x01}},
+    {"inc r15d", 3, {0x41, 0xff, 0xc7}},
+    {"neg r15", 3, {0x49, 0xf7, 0xdf}},
+    {"shl r15, cl", 3, {0x49, 0xd3, 0xe7}},
+    {"cmp rax, rax; sete r15b", 7, {0x48, 0x39, 0xc0, 0x41, 0x0f, 0x94, 0xc7}},
+    {"imul rax, r15, 5", 4, {0x49, 0x6b, 0xc7, 0x05}},
+    {"cmp rax, rax; cmovz rax, r15", 7, {0x48, 0x39, 0xc0, 0x49, 0x0f, 0x44, 0xc7}},
+    {"add r15, rax (03)", 3, {0x4c, 0x03, 0xf8}},
+    {"sub r15w, ax", 4, {0x66, 0x41, 0x29, 0xc7}},
+    {"test r15d, r15d", 3, {0x45, 0x85, 0xff}},
+    {"xor r15d, r15d", 3, {0x45, 0x31, 0xff}},
+    {"lea r15, [rax+1]", 4, {0x4c, 0x8d, 0x78, 0x01}},
+    {"mov r15d, 0x80000000", 6, {0x41, 0xbf, 0x00, 0x00, 0x00, 0x80}},
+    {"movd r15d, xmm1", 5, {0x66, 0x41, 0x0f, 0x7e, 0xcf}},
+    {"pextrd r15d, xmm1, 1", 7, {0x66, 0x41, 0x0f, 0x3a, 0x16, 0xcf, 0x01}},
+    {"pinsrq xmm1, r15, 1", 7, {0x66, 0x49, 0x0f, 0x3a, 0x22, 0xcf, 0x01}},
+    {"cvtsi2sd xmm1, r15", 5, {0xf2, 0x49, 0x0f, 0x2a, 0xcf}},
+    {"bts r15, 40", 5, {0x49, 0x0f, 0xba, 0xef, 0x28}},
+    {"bt r15, rax", 4, {0x49, 0x0f, 0xa3, 0xc7}},
+    {"shld r15, rax, 5", 5, {0x49, 0x0f, 0xa4, 0xc7, 0x05}},
+    {"xadd r15d, eax", 4, {0x41, 0x0f, 0xc1, 0xc7}},
+    {"call r15", 3, {0x41, 0xff, 0xd7}},
+    {"jmp qword ptr [r15+8]", 4, {0x41, 0xff, 0x67, 0x08}},
+    {"call qword ptr [rbx+r15*8]", 4, {0x42, 0xff, 0x14, 0xfb}},
+    {"jmp qword ptr [rsp+r15*1-0x40000]", 8, {0x42, 0xff, 0xa4, 0x3c, 0x00, 0x00, 0xfc, 0xff}},
+    // The reg window's operands: with a REX they had not (none can be added to AH .. BH), a SIB, a
+    // VEX of three bytes, or through a borrowed register.
+    {"mov ah, [rbx]", 2, {0x8a, 0x23}},
+    {"mov [rbx], ch", 2, {0x88, 0x2b}},
+    {"mov al, [rbx+rcx*2]", 3, {0x8a, 0x04, 0x4b}},
+    {"mov rax, [r12]", 4, {0x49, 0x8b, 0x04, 0x24}},
+    {"mov rax, [r13]", 4, {0x49, 0x8b, 0x45, 0x00}},
+    {"mov rax, [rcx*8+0x10040000]", 8, {0x48, 0x8b, 0x04, 0xcd, 0x00, 0x00, 0x04, 0x10}},
+    {"mov eax, [ebx+8]", 4, {0x67, 0x8b, 0x43, 0x08}},
+    {"vmovdqu ymm0, [rbx+rcx*8+32]", 6, {0xc5, 0xfe, 0x6f, 0x44, 0xcb, 0x20}},
+    {"vmovdqu ymm8, [rbx]", 4, {0xc5, 0x7e, 0x6f, 0x03}},
 };
 
 static uint64_t rdfsbase(void) {
@@ -209,9 +293,12 @@ static unsigned char *translate_case(const unsigned char *insn, size_t len, int 
         .syscall_tramp = (uintptr_t)test_exit,
         .trap_tramp = (uintptr_t)test_exit,
         .learn_tramp = (uintptr_t)test_exit,
-        // A window's block finds the thread's state without GS (window.h), but a slot window's.
-        .exit_tramp = window && window != X86_WINDOW_SLOT ? harness_exit_window_tramp() : harness_exit_tramp(),
-        .trap_exit_tramp = window && window != X86_WINDOW_SLOT ? harness_trap_exit_window_tramp() : harness_trap_exit_tramp(),
+        // A window's block finds the thread's state without GS (window.h), but a slot or reg window's.
+        .exit_tramp = window == X86_WINDOW_LINEAR || window == X86_WINDOW_CHUNKED ? harness_exit_window_tramp()
+                                                                                  : harness_exit_tramp(),
+        .trap_exit_tramp = window == X86_WINDOW_LINEAR || window == X86_WINDOW_CHUNKED
+                               ? harness_trap_exit_window_tramp()
+                               : harness_trap_exit_tramp(),
         .table_slot = (uintptr_t)code + CODE_BYTES - 8,
         .shared_cells_slot = (uintptr_t)code + CODE_BYTES - 8,
         .cell_top = (uintptr_t)code + CODE_BYTES - 8,
@@ -271,10 +358,22 @@ static void run_bytes(const unsigned char *bytes, size_t len, int window, Outcom
     // The ordinary run's memory is out of reach meanwhile: a window's access that missed the window
     // faults rather than finding the same bytes there.
     if (window) protect_ordinary(PROT_NONE), wrgsbase(gs_of[window]);
+    // The reg window's r15 is the base, the guest's in its word (the dispatcher's way in).
+    if (window == X86_WINDOW_REG) {
+        thread_block.window_words[X86_WINDOW_WORD_R15 / 8] = test_regs_in.gpr[R15];
+        test_regs_in.gpr[R15] = WINDOW;
+    }
     test_run_block();
     if (window) wrgsbase((uintptr_t)&thread_block), protect_ordinary(PROT_READ | PROT_WRITE);
     out->exit_rip = test_exit_rip;
     out->regs = test_regs_out;
+    if (window == X86_WINDOW_REG) {
+        if (out->regs.gpr[R15] != WINDOW) {
+            fprintf(stderr, "the reg window's block left r15 %#llx, not the base\n", (unsigned long long)out->regs.gpr[R15]);
+            ++check_failures;
+        }
+        out->regs.gpr[R15] = thread_block.window_words[X86_WINDOW_WORD_R15 / 8];
+    }
     out->regs.gpr[RSP] = (uint64_t)((int64_t)out->regs.gpr[RSP] - stack_delta[window]);
 }
 
@@ -327,7 +426,7 @@ static int same_memory(uint64_t rsp) {
     return !memcmp(ordinary_far, windowed_far, FAR_BYTES);
 }
 
-static const char *const mode_names[4] = {"", " (linear)", " (chunked)", " (slot)"};
+static const char *const mode_names[MODES] = {"", " (linear)", " (chunked)", " (slot)", " (reg)"};
 
 static void check_case_in(size_t i, int mode) {
     Outcome plain, window;
@@ -357,6 +456,7 @@ static void check_case(size_t i) {
     check_case_in(i, X86_WINDOW_LINEAR);
     check_case_in(i, X86_WINDOW_CHUNKED);
     check_case_in(i, X86_WINDOW_SLOT);
+    check_case_in(i, X86_WINDOW_REG);
 }
 
 // ---- Random instructions -------------------------------------------------------------------------
@@ -417,7 +517,10 @@ static int usable(const unsigned char *b, const X86Decoded *d) {
     return 1;
 }
 
-static void fuzz(size_t count) {
+// With `r15`, the bytes favour r15 (the reg window's, X86_WINDOW_REG): a REX first, whose R, X and B
+// are mostly set, and a ModRM whose reg, r/m and a SIB's base and index are mostly 7; only in the
+// modes from first_mode to last_mode.
+static void fuzz(size_t count, int r15, int first_mode, int last_mode) {
     unsigned char bytes[16];
     size_t tried = 0, run = 0;
     while (run < count && tried < count * 1000) {
@@ -425,6 +528,18 @@ static void fuzz(size_t count) {
         for (size_t i = 0; i < sizeof bytes; i += 8) {
             uint64_t word = next_random();
             memcpy(bytes + i, &word, 8);
+        }
+        if (r15) {
+            uint64_t bits = next_random();
+            bytes[0] = (unsigned char)(0x40u | (bits & 8u) | ((bits >> 4) & 3u ? 7u : (unsigned)(bits >> 8) & 7u));
+            X86Decoded first;
+            if (!x86_decode(bytes, sizeof bytes, &first) && first.has_modrm) {
+                if ((bits >> 12) & 1u) bytes[first.modrm_pos] |= 0x38u;
+                if (((bits >> 13) & 3u) && (bytes[first.modrm_pos] & 7u) != 4u && (bytes[first.modrm_pos] & 0xc7u) != 5u)
+                    bytes[first.modrm_pos] |= 7u;
+                if (first.has_sib && ((bits >> 15) & 1u)) bytes[first.modrm_pos + 1] |= 0x07u;
+                if (first.has_sib && ((bits >> 16) & 1u)) bytes[first.modrm_pos + 1] |= 0x38u;
+            }
         }
         X86Decoded d;
         if (x86_decode(bytes, sizeof bytes, &d) || !usable(bytes, &d)) continue;
@@ -434,7 +549,7 @@ static void fuzz(size_t count) {
         memcpy(block + 5, bytes, d.len);
         Outcome plain, window;
         run_bytes(block, 5 + d.len, 0, &plain);
-        for (int mode = X86_WINDOW_LINEAR; mode <= X86_WINDOW_SLOT; ++mode) {
+        for (int mode = first_mode; mode <= last_mode; ++mode) {
             run_bytes(block, 5 + d.len, mode, &window);
             if (plain.faulted == window.faulted && plain.exit_rip == window.exit_rip &&
                 !memcmp(&plain.regs, &window.regs, sizeof plain.regs) &&
@@ -486,7 +601,11 @@ int main(void) {
     memory_of[X86_WINDOW_SLOT] = windowed, far_of[X86_WINDOW_SLOT] = windowed_far;
     stack_delta[X86_WINDOW_SLOT] = (int64_t)WINDOW;
     gs_of[X86_WINDOW_SLOT] = (uintptr_t)&thread_block;
-    thread_block.window_base = WINDOW;
+    thread_block.window_words[X86_WINDOW_WORD_BASE / 8] = WINDOW;
+    // The reg window's: the same, with GS the thread block.
+    memory_of[X86_WINDOW_REG] = windowed, far_of[X86_WINDOW_REG] = windowed_far;
+    stack_delta[X86_WINDOW_REG] = (int64_t)WINDOW;
+    gs_of[X86_WINDOW_REG] = (uintptr_t)&thread_block;
     if (chunked_window()) {
         perror("chunked window");
         return 1;
@@ -494,7 +613,8 @@ int main(void) {
     init_start_memory();
     x86_window_state_offset = (int32_t)((intptr_t)&window_state - (intptr_t)rdfsbase());
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) check_case(i);
-    fuzz(5000);
+    fuzz(5000, 0, X86_WINDOW_LINEAR, X86_WINDOW_REG);
+    fuzz(5000, 1, X86_WINDOW_REG, X86_WINDOW_REG);
     printf("%zu instructions\n", sizeof(cases) / sizeof(cases[0]));
     return check_result();
 }
