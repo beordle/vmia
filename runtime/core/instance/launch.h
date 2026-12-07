@@ -10,7 +10,7 @@
 
 #include <stddef.h>
 
-// Starts the instance `spec` describes and stays with it: returns the status its first process
+// Starts the instance `spec` describes, which run_spec_check passed, and stays with it: returns the status its first process
 // ended with, as a shell reports one (128 plus the signal for a death by signal), or does not
 // return and ends with that status. INSTANCE_FAILED when the instance could not start, with why
 // on stderr.
@@ -42,7 +42,12 @@ int instance_list_devices(void);
 // `buffer`, or NULL when the host has no place for it.
 const char *instance_default_state_dir(char *buffer, size_t size);
 
-// The debugging switches of this host's instances (core/util/debug_options.h).
+// What this host's instances can be started with (core/instance/run_spec.h). The command line
+// refuses what it rules out (run_spec_check) before instance_run is called.
+extern const RunHost instance_host;
+
+// The debugging switches of this host's instances (core/util/debug_options.h). The command line
+// sets the ones the specification names before instance_run is called, in this process.
 extern const DebugOptionInfo *const instance_debug_options[];
 
 #endif

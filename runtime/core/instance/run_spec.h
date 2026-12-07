@@ -109,9 +109,43 @@ int run_strings_add(RunStrings *strings, const char *item);
 int run_spec_add_mount(RunSpec *spec, const RunMount *mount);
 int run_spec_add_serial(RunSpec *spec, const RunSerial *serial);
 
-// The CPU setting that holds: spec->cpu, or the default for it (see RunSpec.cpu) given the
-// architecture's portable baseline. NULL stands for the host's own CPU.
-const char *run_spec_cpu(const RunSpec *spec, const char *portable_baseline);
+// What the instances of one host can be started with: the settings of a specification that not
+// every host has, and the defaults that are a host's. Each host states it once
+// (core/instance/launch.h's instance_host); what follows from it is decided here, for every host
+// alike, so that a host holds no rule of the command line.
+typedef struct {
+    const char *platform;         // the guest platform its workers run, as --platform names it
+    const char *portable_cpu;     // that architecture's portable baseline (RunSpec.cpu)
+    const char *const *sandboxes; // the values of --sandbox, the default first, ended by NULL
+    // An empty root in memory: the image `scratch`, and a restore that names no root.
+    bool empty_root;
+    bool cache_policy; // --root and -v take cache=
+    bool publish;      // -p
+    bool detach;       // -d
+    bool gui, audio, serial;
+} RunHost;
+
+// The name of the image that is an empty root.
+extern const char run_image_scratch[];
+
+// Whether `host` can start the instance `spec` describes. Returns 0, or -1 with one line in
+// `message` that names the setting it cannot take, and why. What only the host can tell (whether
+// a path is there, whether a baseline is one of its architecture's) is the host's to report.
+int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size_t capacity);
+
+// The CPU setting that holds: spec->cpu, or the default for it (see RunSpec.cpu) given the host's
+// portable baseline. NULL stands for the host's own CPU.
+const char *run_spec_cpu(const RunSpec *spec, const RunHost *host);
+// The system call trace's categories (core/trace.h): NULL without --trace, "all" for all of them.
+const char *run_spec_trace(const RunSpec *spec);
+// The sandbox that holds: spec->sandbox, or the host's default.
+const char *run_spec_sandbox(const RunSpec *spec, const RunHost *host);
+// Whether the root is the empty one (RunHost.empty_root).
+bool run_spec_empty_root(const RunSpec *spec);
+// The mounts that stand for a snapshot's whatever they are (--remap), as a restore takes them
+// (KernelSnapshotRestore.remap): one list with commas between, in *out, which the caller frees;
+// NULL for none. Returns 0, or -1 when memory runs out.
+int run_spec_remap(const RunSpec *spec, char **out);
 
 // The environment the guest's first program starts with, as "NAME=VALUE" strings in *out, which
 // the caller frees (the array, not the strings): the caller's whole environment with --env-host,

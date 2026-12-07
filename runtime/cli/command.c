@@ -191,7 +191,8 @@ static int apply(const Report *report, const Option *option, char **values, RunS
         if (!strcmp(value, "help")) command->debug_help = true;
         else failed = run_strings_add(&spec->debug, value);
     } else if (!strcmp(name, "--remap")) {
-        if (*value != '/') return wrong(report, "--remap: expected an absolute guest path");
+        // A snapshot's restore takes them as one list with commas between (run_spec_remap).
+        if (*value != '/' || strchr(value, ',')) return wrong(report, "--remap: expected an absolute guest path without a comma");
         failed = run_strings_add(&spec->remap, value);
     }
     return failed ? no_memory(report) : 0;

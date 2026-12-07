@@ -236,6 +236,11 @@ const char *kernel_dns_rules_file(const char *setting) {
     return setting && !strncmp(setting, prefix, sizeof(prefix) - 1) ? setting + sizeof(prefix) - 1 : NULL;
 }
 
+const char *kernel_dns_rules_file_wrong(const char *text, size_t size) {
+    if (size > KERNEL_DNS_RULES_FILE_MAX) return "larger than 1 MiB";
+    return memchr(text, 0, size) ? "not text" : NULL;
+}
+
 static int pattern_byte(char c) {
     return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '*' || c == '?';
 }

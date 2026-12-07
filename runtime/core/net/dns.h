@@ -142,6 +142,10 @@ void kernel_dns_rules_free(KernelDnsRules *rules);
 // The path of a setting that names a rules file ("rules:FILE"), which the launcher reads and
 // hands kernel_dns_rules_parse; NULL for a setting that is the rules themselves.
 const char *kernel_dns_rules_file(const char *setting);
+// What a rules file may be: the launcher reads at most one byte more than KERNEL_DNS_RULES_FILE_MAX
+// of it and asks what is wrong with the `size` bytes it read. NULL for a file of rules.
+enum { KERNEL_DNS_RULES_FILE_MAX = 1 << 20 };
+const char *kernel_dns_rules_file_wrong(const char *text, size_t size);
 
 // The first rule that matches `query` (its name in any case, its type), or NULL.
 const KernelDnsRule *kernel_dns_match(const KernelDnsRules *rules, const KernelDnsQuery *query);

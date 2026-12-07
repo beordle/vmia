@@ -486,8 +486,6 @@ static char **caller_environment(void) {
 // AppContainer access, which the launcher does not do yet. An immutable one is read-only, and its
 // names and stats are kept in the worker (core/fs/indexfs.h).
 static int add_mount(WindowsWorkerOptions *worker, const RunMount *mount) {
-    if (mount->cache != RUN_CACHE_DEFAULT) return fail("%s: cache= is not available on this host yet", mount->host);
-    if (mount->guest[0] != '/') return fail("-v %s:%s: the guest path must be absolute", mount->host, mount->guest);
     if (worker->mount_count == WINDOWS_WORKER_MOUNTS)
         return fail("an instance takes at most %d host directories", (int)WINDOWS_WORKER_MOUNTS);
     HANDLE root = open_host(mount->host, 1);
@@ -512,19 +510,13 @@ static int is_file(const char *path) {
 // :ro the root is the pack alone. Of the images, this host has only `scratch` yet, an empty root
 // in memory.
 static int set_root(WindowsWorkerOptions *worker, const RunSpec *spec) {
-    if (spec->root_kind == RUN_ROOT_UNNAMED) return 0;
-    if (spec->root_kind == RUN_ROOT_IMAGE) {
-        if (spec->image && !strcmp(spec->image, "scratch")) return 0;
-        return fail("%s%sthis vmia carries no images yet: give --root a directory or a rootfs pack, or run scratch "
-                    "for an empty root", spec->image ? spec->image : "", spec->image ? ": " : "");
-    }
+    if (run_spec_empty_root(spec)) return 0;
     const RunMount *root = &spec->root;
     if (!is_file(root->host)) {
         if (spec->upper) return fail("--upper over a directory is not available on this host yet: it goes with a rootfs pack");
         return add_mount(worker, root);
     }
-    if (root->cache != RUN_CACHE_DEFAULT || root->immutable)
-        return fail("--root %s: a rootfs pack never changes, and takes no cache policy", root->host);
+    if (root->immutable) return fail("--root %s: a rootfs pack never changes; :ro is the pack alone", root->host);
     if (root->read_only && spec->upper) return fail("--upper takes what the guest changes of the root, which :ro forbids");
     if ((worker->rootfs = open_host(root->host, 0)) == INVALID_HANDLE_VALUE)
         return fail("cannot open the rootfs pack %s (0x%lx)", root->host, GetLastError());
@@ -539,24 +531,20 @@ static int set_root(WindowsWorkerOptions *worker, const RunSpec *spec) {
 // The DNS rules for the worker (--dns): the rules themselves, or, for rules:FILE, the file's text,
 // which the worker cannot open from its sandbox.
 static int set_dns(Request *request, const char *setting) {
-    enum { RULES_MAX = 1 << 20 };
     const char *path = kernel_dns_rules_file(setting);
     if (!path) {
         request->launch.worker.dns = setting;
         return 0;
     }
-    SetLastError(ERROR_SUCCESS);
     HANDLE file = open_host(path, 0);
-    if (file == INVALID_HANDLE_VALUE) return fail("cannot open the DNS rules file %s (0x%lx)", path, GetLastError());
-    LARGE_INTEGER size;
+    if (file == INVALID_HANDLE_VALUE) return fail("--dns: cannot open the rules file %s (0x%lx)", path, GetLastError());
     DWORD read = 0, error = ERROR_SUCCESS;
-    if (!GetFileSizeEx(file, &size)) error = GetLastError();
-    else if (size.QuadPart > RULES_MAX) error = ERROR_FILE_TOO_LARGE;
-    else if (!(request->dns = malloc((size_t)size.QuadPart + 1))) error = ERROR_NOT_ENOUGH_MEMORY;
-    else if (!ReadFile(file, request->dns, (DWORD)size.QuadPart, &read, NULL)) error = GetLastError();
-    else if (read != (DWORD)size.QuadPart || memchr(request->dns, 0, read)) error = ERROR_INVALID_DATA;
+    if (!(request->dns = malloc(KERNEL_DNS_RULES_FILE_MAX + 2))) error = ERROR_NOT_ENOUGH_MEMORY;
+    else if (!ReadFile(file, request->dns, KERNEL_DNS_RULES_FILE_MAX + 1, &read, NULL)) error = GetLastError();
     CloseHandle(file);
-    if (error) return fail("cannot read the DNS rules file %s (0x%lx)", path, error);
+    if (error) return fail("--dns: cannot read the rules file %s (0x%lx)", path, error);
+    const char *wrong = kernel_dns_rules_file_wrong(request->dns, read);
+    if (wrong) return fail("--dns: cannot read the rules file %s: %s", path, wrong);
     request->dns[read] = 0;
     request->launch.worker.dns = request->dns;
     return 0;
@@ -574,24 +562,6 @@ static int set_egress(Request *request, const char *setting) {
     if (message) return fail("--egress: %s", message);
     request->launch.network = kernel_egress_reaches_outside(&egress);
     SecureZeroMemory(&egress.proxy, sizeof(egress.proxy));
-    return 0;
-}
-
-// The mounts of the specification that stand for the snapshot's whatever they are (--remap), as
-// the worker takes them: one comma-separated list (KernelSnapshotRestore.remap).
-static int set_remap(Request *request, const RunStrings *remap) {
-    size_t size = 1;
-    for (size_t index = 0; index < remap->count; ++index) {
-        if (strchr(remap->items[index], ',')) return fail("--remap %s: a guest path without a comma", remap->items[index]);
-        size += strlen(remap->items[index]) + 1;
-    }
-    if (!remap->count) return 0;
-    if (!(request->remap = calloc(1, size))) return fail("out of memory");
-    for (size_t index = 0; index < remap->count; ++index) {
-        if (index) strcat(request->remap, ",");
-        strcat(request->remap, remap->items[index]);
-    }
-    request->launch.worker.remap = request->remap;
     return 0;
 }
 
@@ -619,21 +589,7 @@ static int read_spec(const RunSpec *spec, Request *request) {
         .snapshot = INVALID_HANDLE_VALUE, .control = INVALID_HANDLE_VALUE,
     };
     request->name = (WindowsControlName){INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE};
-#ifdef __aarch64__
-    static const char platform[] = "linux/arm64";
-    if (spec->audio) return fail("--audio needs the x86-64 worker");
-#else
-    static const char platform[] = "linux/amd64";
-#endif
-    if (spec->platform && strcmp(spec->platform, platform)) return fail("--platform: this vmia runs %s", platform);
-    if (spec->detach) return fail("-d is not available on this host yet");
-    if (spec->publish.count) return fail("-p is not available on this host yet");
-    if (spec->gui) return fail("--gui is not available on this host yet");
-    if (!spec->sandbox || !strcmp(spec->sandbox, "appcontainer")) launch->sandbox = SANDBOX_APPCONTAINER;
-    else if (!strcmp(spec->sandbox, "none")) launch->sandbox = SANDBOX_NONE;
-    else return fail("--sandbox must be appcontainer or none");
-    const char *unknown = debug_options_set(spec->debug.items, spec->debug.count, instance_debug_options);
-    if (unknown) return fail("--debug %s: no such switch, or its value is missing or not wanted (--debug help lists them)", unknown);
+    launch->sandbox = strcmp(run_spec_sandbox(spec, &instance_host), "none") ? SANDBOX_APPCONTAINER : SANDBOX_NONE;
     worker->debugc = spec->debug.count;
     worker->debug = (char **)spec->debug.items;
     launch->audio = spec->audio;
@@ -644,8 +600,9 @@ static int read_spec(const RunSpec *spec, Request *request) {
     if (!error) error = set_serials(launch, spec);
     if (!error) error = set_egress(request, spec->egress);
     if (!error && spec->dns) error = set_dns(request, spec->dns);
-    if (!error) error = set_remap(request, &spec->remap);
+    if (!error && run_spec_remap(spec, &request->remap)) error = fail("out of memory");
     if (error) return error;
+    worker->remap = request->remap;
     for (size_t index = 0; launch->audio && index < worker->mount_count; ++index) {
         const char *mount = worker->mounts[index].guest_path;
         if (!strcmp(mount, "/") || !strcmp(mount, "/tmp") || !strcmp(mount, "/tmp/.vmia-audio") ||
@@ -653,7 +610,7 @@ static int read_spec(const RunSpec *spec, Request *request) {
             return fail("--audio needs the instance's own /tmp, which %s is in the place of", mount);
     }
     worker->cwd = spec->cwd;
-    worker->trace = !spec->trace ? NULL : *spec->trace ? spec->trace : "all";
+    worker->trace = run_spec_trace(spec);
     worker->user = spec->user; // the worker checks the ids (kernel_identity_setup)
     worker->allow_setuid = spec->allow_setuid;
     worker->insn_policy = spec->insn_policy; // and the policy (x86_shadow_configure)
@@ -663,9 +620,8 @@ static int read_spec(const RunSpec *spec, Request *request) {
         if ((worker->snapshot = open_host(spec->restore, 0)) == INVALID_HANDLE_VALUE)
             return fail("cannot open the snapshot %s (0x%lx)", spec->restore, GetLastError());
     } else {
-        if (!spec->argv.count) return fail("run needs a program: no image of this host has a command of its own");
         // The worker checks the name, against its own architecture's baselines.
-        worker->cpu = run_spec_cpu(spec, windows_worker_portable_cpu);
+        worker->cpu = run_spec_cpu(spec, &instance_host);
         if (!(request->caller = caller_environment()) ||
             run_spec_environment(spec, request->caller, &request->environment))
             return fail("out of memory");
