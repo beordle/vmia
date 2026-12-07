@@ -174,20 +174,23 @@ static void wait_native(KernelHostWait *waits, size_t count, KernelThreadBlocker
 
 static void on_file_destroy(const GuestFileDescription *file) { kernel_epoll_on_file_destroy(&registry, file); }
 
-static int64_t create(unsigned flags) { return kernel_epoll_create(&registry, flags); }
+// The calling process's descriptors are `files`; the registry is the host process's.
+static int64_t create(GuestFdTable *files, unsigned flags) { return kernel_epoll_create(&registry, files, flags); }
 
-static int64_t counter(uint32_t initial, unsigned flags) { return kernel_eventfd_create(registry.files, initial, flags); }
-
-static int64_t control(int epfd, int operation, int fd, GuestFdEvent event) {
-    return kernel_epoll_ctl(&registry, epfd, operation, fd, event);
+static int64_t counter(GuestFdTable *files, uint32_t initial, unsigned flags) {
+    return kernel_eventfd_create(files, initial, flags);
 }
 
-static int64_t wait_events(int epfd, GuestFdEvent *events, size_t capacity, int64_t deadline_ns) {
-    return kernel_epoll_wait(&registry, epfd, events, capacity, deadline_ns);
+static int64_t control(GuestFdTable *files, int epfd, int operation, int fd, GuestFdEvent event) {
+    return kernel_epoll_ctl(&registry, files, epfd, operation, fd, event);
 }
 
-static int64_t poll_files(GuestPollFd *fds, size_t count, int64_t *remaining_ns) {
-    return kernel_poll_fds(&registry, fds, count, remaining_ns);
+static int64_t wait_events(GuestFdTable *files, int epfd, GuestFdEvent *events, size_t capacity, int64_t deadline_ns) {
+    return kernel_epoll_wait(&registry, files, epfd, events, capacity, deadline_ns);
+}
+
+static int64_t poll_files(GuestFdTable *files, GuestPollFd *fds, size_t count, int64_t *remaining_ns) {
+    return kernel_poll_fds(&registry, files, fds, count, remaining_ns);
 }
 
 const GuestFdEventOps host_events = {

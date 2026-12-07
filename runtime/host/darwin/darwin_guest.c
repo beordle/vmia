@@ -2063,10 +2063,6 @@ int darwin_guest_process_new(const KernelProcess *creator, GuestMemory *memory, 
     self->host = darwin_guest_host;
     self->host.files = &self->files;
     self->host.kernel_files = &self->kernel_files;
-    // The event registry (host/posix/host_events.c) is the host process's, bound to the root's
-    // descriptor table: this process's poll goes through core's descriptor view, as a vfork child's
-    // with a table of its own does (fixed_native.c), and it has no epoll or eventfd.
-    self->host.events = NULL;
     self->sockets = root.sockets;
     self->sockets.memory = memory;
     self->sockets.files = &self->files;

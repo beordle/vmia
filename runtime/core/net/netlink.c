@@ -686,9 +686,8 @@ static int nl_share(void *obj, int create, KernelObjectId *id, uint64_t *identit
 static void nl_close(void *obj) {
     NetlinkSocket *nl = obj;
     kernel_wake_unwatch(nl->instance->wake, &nl->watch);
-    if (nl->wrapper && nl->instance->description_files)
-        guest_description_forget(nl->instance->description_files, nl->id.index, nl->wrapper);
-    kernel_object_put(nl->instance->objects, nl->id);
+    guest_description_put(nl->wrapper ? nl->instance->description_files : NULL, nl->instance->objects, nl->id,
+                          nl->wrapper);
     table_lock(nl);
     reap_locked(nl);
     table_unlock(nl);
