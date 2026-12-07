@@ -52,6 +52,7 @@ sh "$runtime/tools/build_windows.sh" "$out/build" --zig "$zig" --engine-test >"$
     exit 1
 }
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/smoke.c" -o "$out/smoke_pie"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$repository/tests/linux/smoke.c" -o "$out/smoke_fixed"
 
 # Wine sees the Linux file system as drive Z:.
 windows_path() { printf 'Z:%s' "$1" | tr / '\\'; }
@@ -220,6 +221,19 @@ for line in 'isa avx2 sigill' 'isa bmi2 sigill' 'isa movbe sigill' 'isa avx512 s
     sed 's/^/    /' "$out/isa.out"
     problems=1
 done
+
+# A fixed-address program (ET_EXEC) at its own addresses, as on Linux: it changes its image's
+# protection and grows its brk heap (host/win32/image.c, map_elf; the window, host/win32/memory.c).
+fixed_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+fixed_command="$fixed_command '$wine' '$worker' run '$(windows_path "$out/smoke_fixed")' fixed-image"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$fixed_command") >"$out/fixed-image.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/fixed-image.raw" >"$out/fixed-image.out"
+if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/fixed-image.out"; then
+    printf 'wine smoke: a fixed-address program failed (status %s):\n' "$status"
+    sed 's/^/    /' "$out/fixed-image.out"
+    problems=1
+fi
 
 # The signal frame follows the guest's CPU (abi/signal_layout.h), as tests/linux/run.sh checks
 # with the Linux worker: the fpstate's components, sizes and AT_MINSIGSTKSZ of x86-64-v2 and
