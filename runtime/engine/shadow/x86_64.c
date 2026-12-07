@@ -1762,9 +1762,13 @@ static void share_add_images_locked(uint64_t start, uint64_t end) {
             !kernel_object_valid(r->object) || kernel_object_key(memory->objects, r->object, &object) ||
             object.kind != KERNEL_OBJECT_IMAGE)
             continue;
-        X86ShareRegionKey key = {.kind = X86_SHARE_IMAGE, .identity = {object.key[0], object.key[1]},
-                                 .origin = r->start.value - r->offset, .start = r->start.value,
-                                 .end = r->start.value + r->size};
+        X86ShareRegionKey key = {.kind = X86_SHARE_IMAGE, .origin = r->start.value - r->offset,
+                                 .start = r->start.value, .end = r->start.value + r->size};
+        int persistent = 0;
+        if (!engine.share.banks->image_identity ||
+            engine.share.banks->image_identity(object.key[0], object.key[1], key.identity, &persistent))
+            continue;
+        if (persistent) key.flags = X86_SHARE_PERSISTENT;
         // Recorded already (a mapping of a library's segment where its loader had it: no change):
         // the record stays as it is, joined or not.
         const ShareRecord *recorded = record_at(key.start);
@@ -1792,8 +1796,10 @@ void x86_shadow_mapped_file(uint64_t start, uint64_t size, uint64_t offset, cons
     if (!engine.share.count || !size || start + size < start) return;
     lock_engine(NULL);
     if (!engine.share.out) {
+        // The worker reports private mappings of host files only: their stat is the host's.
         X86ShareRegionKey key = {
             .kind = X86_SHARE_FILE,
+            .flags = X86_SHARE_PERSISTENT,
             .identity = {file->dev, file->ino, file->size, (uint64_t)file->mtime_sec, (uint64_t)file->mtime_nsec,
                          (uint64_t)file->ctime_sec, (uint64_t)file->ctime_nsec},
             .origin = start - offset, .start = start, .end = start + size,

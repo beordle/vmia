@@ -127,3 +127,89 @@ const X86ShareEntry *x86_share_entry_at(const X86ShareArea *area, uint32_t offse
         }
     return NULL;
 }
+
+// ---- Kept for later instances (refactor/30-persistent-translations.md) ----------------------------
+
+size_t x86_share_export(const X86ShareArea *area, unsigned char *out, size_t size) {
+    X86ShareCounts counts = {.fingerprint_count = area->fingerprint_count, .bank_count = area->bank_count};
+    for (uint32_t i = 0; i < area->bank_count && i < X86_SHARED_MAX_BANKS; ++i) {
+        counts.banks[i].code = area->banks[i].code;
+        counts.banks[i].cells = area->banks[i].cells;
+    }
+    // A region's number in the export, 0 for one that stays behind.
+    static uint32_t renumbered[X86_SHARE_REGIONS];
+    for (uint32_t r = 0; r < area->region_count; ++r)
+        renumbered[r] = area->regions[r].key.flags & X86_SHARE_PERSISTENT ? ++counts.region_count : 0;
+    for (uint32_t e = 0; e < area->entry_count; ++e)
+        if (renumbered[area->entries[e].region - 1]) ++counts.entry_count;
+    size_t total = sizeof(counts) + counts.fingerprint_count * sizeof(X86ShareFingerprint) +
+                   counts.region_count * sizeof(X86ShareRegionKey) + counts.entry_count * sizeof(X86ShareEntry);
+    if (!out || size < total) return total;
+    unsigned char *at = out;
+    memcpy(at, &counts, sizeof(counts));
+    at += sizeof(counts);
+    memcpy(at, area->fingerprints, counts.fingerprint_count * sizeof(X86ShareFingerprint));
+    at += counts.fingerprint_count * sizeof(X86ShareFingerprint);
+    for (uint32_t r = 0; r < area->region_count; ++r) {
+        if (!renumbered[r]) continue;
+        memcpy(at, &area->regions[r].key, sizeof(X86ShareRegionKey));
+        at += sizeof(X86ShareRegionKey);
+    }
+    for (uint32_t e = 0; e < area->entry_count; ++e) {
+        X86ShareEntry entry = area->entries[e];
+        if (!renumbered[entry.region - 1]) continue;
+        entry.region = renumbered[entry.region - 1];
+        entry.next = entry.next_on_page = 0;
+        memcpy(at, &entry, sizeof(entry));
+        at += sizeof(entry);
+    }
+    return total;
+}
+
+int x86_share_import(X86ShareArea *area, const unsigned char *in, size_t size, uint32_t bank_count) {
+    X86ShareCounts counts;
+    if (size < sizeof(counts)) return -1;
+    memcpy(&counts, in, sizeof(counts));
+    if (counts.bank_count != bank_count || bank_count > X86_SHARED_MAX_BANKS ||
+        counts.fingerprint_count > X86_SHARE_FINGERPRINTS || counts.region_count > X86_SHARE_REGIONS ||
+        counts.entry_count > X86_SHARE_ENTRIES ||
+        size != sizeof(counts) + counts.fingerprint_count * sizeof(X86ShareFingerprint) +
+                    counts.region_count * sizeof(X86ShareRegionKey) + counts.entry_count * sizeof(X86ShareEntry))
+        return -1;
+    for (uint32_t i = 0; i < bank_count; ++i)
+        if (counts.banks[i].code > X86_SHARED_CODE_END || counts.banks[i].cells > X86_SHARED_CELL_BYTES) return -1;
+    const unsigned char *at = in + sizeof(counts);
+    for (uint32_t f = 0; f < counts.fingerprint_count; ++f, at += sizeof(X86ShareFingerprint)) {
+        memcpy(&area->fingerprints[f], at, sizeof(X86ShareFingerprint));
+        if (area->fingerprints[f].format != X86_SHARE_FORMAT) return -1;
+    }
+    area->fingerprint_count = counts.fingerprint_count;
+    for (uint32_t r = 0; r < counts.region_count; ++r, at += sizeof(X86ShareRegionKey)) {
+        X86ShareRegionKey key;
+        memcpy(&key, at, sizeof(key));
+        // Each region once, of less than 4 GiB: as x86_share_add_region numbers them.
+        if (key.end < key.start || key.end - key.start > UINT32_MAX || x86_share_find_region(area, &key) ||
+            x86_share_add_region(area, &key) != r + 1)
+            return -1;
+    }
+    for (uint32_t e = 0; e < counts.entry_count; ++e, at += sizeof(X86ShareEntry)) {
+        X86ShareEntry entry;
+        memcpy(&entry, at, sizeof(entry));
+        if (!entry.region || entry.region > counts.region_count || !entry.fingerprint ||
+            entry.fingerprint > counts.fingerprint_count || !entry.code_bytes || !entry.guest_bytes)
+            return -1;
+        const X86ShareRegionKey *key = &area->regions[entry.region - 1].key;
+        uint64_t rip = key->start + entry.offset;
+        // The block lies in its region, and its code in what its bank handed out.
+        uint32_t bank = entry.code / X86_SHARED_BANK_BYTES, in_bank = entry.code % X86_SHARED_BANK_BYTES;
+        if (rip < key->start || rip + entry.guest_bytes > key->end || bank >= bank_count ||
+            in_bank < X86_SHARED_HEADER_BYTES || in_bank + entry.code_bytes > counts.banks[bank].code ||
+            x86_share_find(area, entry.region, rip, entry.fingerprint, NULL) || !x86_share_publish(area, rip, &entry))
+            return -1;
+    }
+    for (uint32_t i = 0; i < bank_count; ++i) {
+        area->banks[i].code = counts.banks[i].code;
+        area->banks[i].cells = counts.banks[i].cells;
+    }
+    return 0;
+}

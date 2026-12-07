@@ -333,6 +333,7 @@ engine/shadow/x86_64_system.c
 engine/shadow/x86_64_config.c
 engine/shadow/x86_64_syscall.c
 engine/shadow/x86_64_share.c
+engine/shadow/x86_64_cache.c
 
 # The parts both shadow engines share: write watches on guest code (engine/shadow/watch.h),
 # translations under way with the engine's lock let go (translation.h), and the threads' code

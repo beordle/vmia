@@ -169,7 +169,7 @@
   - fork 子进程是新进程，它的引擎从空开始（不像 Linux 那样继承父进程的块），共享块从索引里采用。`windows_run_fork` 把它标为加入者。
   - 进程内的 execve 与 Linux 相同：`reset_all_locked` → `share_reset_locked`，重写头、重置单元格、清掉退出标志。
   - 快照恢复的进程既不建银行也不加入（`worker.share` 为 none），因为快照的映射可能要用到那段地址。它的 fork 子进程经 `windows_run_fork` 加入，但恢复出来的实例没有第一个 worker 来建银行，记录是空的，所以同样不共享。
-- **库的代码**：Windows 的装载器把 glibc 的 ld.so 要映射的库整个当作映像来装（`host/win32/image.c` 的 `map_library`，即 `core/mm/image.h` 的映像对象），不经过 Linux 那样的 `x86_shadow_mapped_file`。所以第 8 节说的文件身份（`FileIdInfo`）用不上：库就是映像，身份是映像对象的键。
+- **库的代码**：Windows 的装载器把 glibc 的 ld.so 要映射的库整个当作映像来装（`host/win32/image.c` 的 `map_library`，即 `core/mm/image.h` 的映像对象），不经过 Linux 那样的 `x86_shadow_mapped_file`。所以第 8 节说的文件身份（`FileIdInfo`）用不上：库就是映像。映像区域的身份原来是映像对象的键（槽位和代次），30-persistent-translations.md 把它改成了映像表记下的文件身份（`kernel_image_identity`），以便跨实例保留。
   - 原来引擎只在 execve 之后第一次查找时扫一遍映像。之后 dlopen 进来的库（以及 ld.so 装的 libc）都不在记录里，不会共享。
   - 新增 `x86_shadow_mapped_images`：worker 在每次非匿名 mmap 之后报给引擎，引擎把这段里的映像区域加进记录。已有相同记录的区域不动，因为在装载器已经放好的段上再 `MAP_FIXED` 一次并不算变化。
   - 其他私有文件映射在 Windows 上是拷贝，不共享。

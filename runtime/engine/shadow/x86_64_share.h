@@ -38,13 +38,18 @@ enum {
     X86_SHARE_PAGES = X86_SHARED_MAX_BANKS * (X86_SHARED_BANK_BYTES / 4096),
 };
 
-// What a region's bytes are. Kinds: X86_SHARE_IMAGE, identity the image's object key
-// (core/instance/object.h, KERNEL_OBJECT_IMAGE: its slot and generation); X86_SHARE_FILE, identity
-// the file's (X86FileIdentity, in its order).
+// What a region's bytes are. Kinds: X86_SHARE_IMAGE, a program image (core/mm/image.h), identity
+// its key's file identity (KernelImageKey: dev, ino, size, mtime, ctime; its layout is the region's
+// place and extent); X86_SHARE_FILE, a private mapping of a file, identity the file's
+// (X86FileIdentity, in its order). Flags: X86_SHARE_PERSISTENT, the identity names the same bytes
+// in another instance too (a host file's stat), so that the region's translations may be kept for
+// later instances (refactor/30-persistent-translations.md). Flags are not part of what a region is:
+// two keys of the same identity have the same.
 enum { X86_SHARE_IMAGE = 1, X86_SHARE_FILE = 2 };
+enum { X86_SHARE_PERSISTENT = 1 };
 typedef struct {
     uint32_t kind;
-    uint32_t reserved;
+    uint32_t flags;
     uint64_t identity[7];
     uint64_t origin, start, end;
 } X86ShareRegionKey;
@@ -132,5 +137,25 @@ uint64_t x86_share_rip(const X86ShareArea *area, const X86ShareEntry *entry);
 // Without the lock: the entry whose code holds `offset` (from the first bank's address), NULL when
 // none does.
 const X86ShareEntry *x86_share_entry_at(const X86ShareArea *area, uint32_t offset);
+
+// The part of the index a later instance may take (refactor/30-persistent-translations.md): every
+// fingerprint, the regions of X86_SHARE_PERSISTENT (numbered anew, in their order) and their
+// entries, and what each bank handed out. In this order: X86ShareCounts, the fingerprints, the
+// regions' keys, the entries (their lists' links 0). The code is not in it: an entry's `code` says
+// where it lies in the banks, which hold it as they did.
+typedef struct {
+    uint32_t fingerprint_count, region_count, entry_count, bank_count;
+    struct {
+        uint32_t code, cells;
+    } banks[X86_SHARED_MAX_BANKS];
+} X86ShareCounts;
+
+// With the lock: writes the export into `out` when it has room for it (`size` bytes), and returns
+// its size either way.
+size_t x86_share_export(const X86ShareArea *area, unsigned char *out, size_t size);
+// Fills `area`, empty (zeroed), with the export `in` of `size` bytes, for banks `bank_count`, each
+// holding the code its counts say: 0, or -1 when `in` is not such an export (the area may then hold
+// part of it: the caller zeroes it again).
+int x86_share_import(X86ShareArea *area, const unsigned char *in, size_t size, uint32_t bank_count);
 
 #endif
