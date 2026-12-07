@@ -104,6 +104,7 @@ sh "$runtime/tools/build_linux.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie -pthread "$fixtures/poll_normal_readiness.c" -o "$out/poll_normal_readiness"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/select_fdset_words.c" -o "$out/select_fdset_words"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/select_timeval.c" -o "$out/select_timeval"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/madvise_discard.c" -o "$out/madvise_discard"
 # Code that changes as it runs, as a JIT compiler's.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit.c" -o "$out/jit"
 # The instance broker and the worker's system call filter (host/linux/syscall_filter.h) in real host
@@ -228,6 +229,9 @@ expect shadow-poll-revents-copyout 0 $run --root / "$out/poll_revents_copyout"
 expect shadow-poll-normal-readiness 0 $run --root / "$out/poll_normal_readiness"
 expect shadow-select-fdset-words 0 $run --root / "$out/select_fdset_words"
 expect shadow-select-timeval 0 $run --root / "$out/select_timeval"
+# madvise and mincore as Linux's (core/mm/mm.h, MmHost.advise), natively too: the oracle.
+expect native-madvise-discard 0 "$out/madvise_discard"
+expect shadow-madvise-discard 0 $run --root / "$out/madvise_discard"
 for program in smoke smoke_pie smoke_dynamic; do
     test_name=shadow-$program
     # The broker checks import a sibling's descriptor through the worker's test-only ioctls.
@@ -1165,6 +1169,32 @@ for program in snapshot snapshot_dynamic; do
         printf '%s: FAILED (the restored process started over)\n' "$test_name"
         failed="$failed $test_name-continued"
     fi
+done
+# A snapshot holds the guest's state only, never how its memory lies on the host: one taken without
+# a guest window, in a linear one or in a chunked one (refactor/22-single-process.md, ELFRUN_WINDOW)
+# goes on in each of the three, from where it was.
+window_mode() { # normal | linear | chunked
+    case $1 in
+    normal) unset ELFRUN_WINDOW ;;
+    linear) ELFRUN_WINDOW=1 && export ELFRUN_WINDOW ;;
+    chunked) ELFRUN_WINDOW=chunked && export ELFRUN_WINDOW ;;
+    esac
+}
+for from in normal linear chunked; do
+    for to in normal linear chunked; do
+        test_name=shadow-snapshot-window-$from-$to
+        window_mode "$from"
+        snapshot_run "$test_name" 'count 10' --cpu x86-64-v2 --root / "$out/snapshot_dynamic" counter 60
+        window_mode "$to"
+        expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
+        window_mode normal
+        expect_line "$test_name" stdout 'count 59'
+        expect_line "$test_name" stdout done
+        if selected "$test_name" && grep -qx 'count 0' "$out/$test_name.out"; then
+            printf '%s: FAILED (the restored process started over)\n' "$test_name"
+            failed="$failed $test_name-continued"
+        fi
+    done
 done
 # A pipe with bytes in it, an eventfd, a timerfd, an epoll instance and a thread blocked in read().
 test_name=shadow-snapshot-state

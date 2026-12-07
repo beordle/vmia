@@ -460,6 +460,93 @@ static void large_guest_pages(void) {
     free(search.regions);
 }
 
+// mm_advise_discarding: what a host whose madvise only advises (macOS, Windows) is asked to discard,
+// by the mapping there, and what Linux refuses before anything is discarded.
+typedef struct {
+    uint64_t start, size;
+    unsigned kind, access;
+} Discarded;
+static Discarded discarded[8];
+static unsigned discard_count;
+
+static int record_discard(const MmSpace *space, uint64_t start, uint64_t size, unsigned kind, unsigned access,
+                          void *context) {
+    (void)space, (void)context;
+    if (discard_count < 8) discarded[discard_count] = (Discarded){start, size, kind, access};
+    ++discard_count;
+    return 0;
+}
+
+static int discarding_advise(const MmSpace *space, uint64_t start, uint64_t size, uint64_t advice) {
+    return mm_advise_discarding(space, start, size, advice, record_discard, NULL);
+}
+
+static void advise_discarding(void) {
+    enum { DONTNEED = 4, FREE = 8, REMOVE = 9, DONTFORK = 10, WILLNEED = 3, DONTNEED_LOCKED = 24 };
+    static const MmHost host = {.map = fake_map, .unmap = fake_change, .protect = fake_protect,
+                                .advise = discarding_advise};
+    GuestMemory memory = empty();
+    MmSpace space = {.memory = &memory, .low = LOW, .high = HIGH, .host = &host};
+    // Private anonymous, a private file mapping (read-only), shared memory, the stack, side by side.
+    uint64_t anonymous = LOW, file = LOW + 2 * PAGE, shared = LOW + 4 * PAGE, stack = LOW + 6 * PAGE;
+    CHECK_EQ(mm_record_map(&memory, anonymous, 2 * PAGE, RW | GUEST_ANONYMOUS), 0);
+    CHECK_EQ(mm_record_map(&memory, file, 2 * PAGE, GUEST_READ), 0);
+    CHECK_EQ(mm_record_map(&memory, shared, 2 * PAGE, RW | GUEST_SHARED | GUEST_ANONYMOUS), 0);
+    memory.stack = (GuestRegion){.start = {stack}, .size = 2 * PAGE, .permissions = RW};
+
+    // MADV_DONTNEED across all four: each private part once, in order; the shared one not at all.
+    discard_count = 0;
+    CHECK_EQ(mm_advise(&space, anonymous + PAGE, 6 * PAGE, DONTNEED), 0);
+    CHECK_EQ(discard_count, 3);
+    CHECK_EQ(discarded[0].start, anonymous + PAGE);
+    CHECK_EQ(discarded[0].size, PAGE);
+    CHECK_EQ(discarded[0].kind, MM_DISCARD_ANONYMOUS);
+    CHECK_EQ(discarded[0].access, mm_host_access(RW | GUEST_ANONYMOUS));
+    CHECK_EQ(discarded[1].start, file);
+    CHECK_EQ(discarded[1].size, 2 * PAGE);
+    CHECK_EQ(discarded[1].kind, MM_DISCARD_FILE);
+    CHECK_EQ(discarded[1].access, mm_host_access(GUEST_READ));
+    CHECK_EQ(discarded[2].start, stack);
+    CHECK_EQ(discarded[2].size, PAGE);
+    CHECK_EQ(discarded[2].kind, MM_DISCARD_ANONYMOUS);
+    // MADV_DONTNEED_LOCKED the same.
+    discard_count = 0;
+    CHECK_EQ(mm_advise(&space, file, PAGE, DONTNEED_LOCKED), 0);
+    CHECK_EQ(discard_count, 1);
+    CHECK_EQ(discarded[0].kind, MM_DISCARD_FILE);
+
+    // MADV_FREE: private anonymous memory only, and nothing discarded when any of the range is not.
+    discard_count = 0;
+    CHECK_EQ(mm_advise(&space, anonymous, 2 * PAGE, FREE), 0);
+    CHECK_EQ(discard_count, 1);
+    discard_count = 0;
+    CHECK_EQ(mm_advise(&space, anonymous, 3 * PAGE, FREE), -LINUX_EINVAL);
+    CHECK_EQ(mm_advise(&space, shared, PAGE, FREE), -LINUX_EINVAL);
+    CHECK_EQ(mm_advise(&space, stack, PAGE, FREE), 0);
+    CHECK_EQ(discard_count, 1);
+
+    // MADV_REMOVE: not on private memory; a shared object's pages this host cannot free.
+    discard_count = 0;
+    CHECK_EQ(mm_advise(&space, anonymous, PAGE, REMOVE), -LINUX_EINVAL);
+    CHECK_EQ(mm_advise(&space, file, PAGE, REMOVE), -LINUX_EACCES);
+    CHECK_EQ(mm_advise(&space, shared, PAGE, REMOVE), -LINUX_EOPNOTSUPP);
+    // Advice that only advises discards nothing, nor does fork advice (core keeps its flags).
+    CHECK_EQ(mm_advise(&space, anonymous, 8 * PAGE, WILLNEED), 0);
+    CHECK_EQ(mm_advise(&space, anonymous, 2 * PAGE, DONTFORK), 0);
+    CHECK_EQ(discard_count, 0);
+    CHECK_EQ(permissions_at(&memory, anonymous), RW | GUEST_ANONYMOUS | GUEST_DONTFORK);
+
+    // Locked memory: MADV_DONTNEED refused by mm_advise, MADV_DONTNEED_LOCKED discards it.
+    CHECK_EQ(mm_record_map(&memory, anonymous, 2 * PAGE, RW | GUEST_ANONYMOUS | GUEST_LOCKED), 0);
+    CHECK_EQ(mm_advise(&space, anonymous, PAGE, DONTNEED), -LINUX_EINVAL);
+    CHECK_EQ(mm_advise(&space, anonymous, PAGE, DONTNEED_LOCKED), 0);
+    CHECK_EQ(discard_count, 1);
+    // A hole is ENOMEM, before the host hears of it.
+    CHECK_EQ(mm_advise(&space, stack, 4 * PAGE, DONTNEED), -LINUX_ENOMEM);
+    CHECK_EQ(discard_count, 1);
+    free(memory.regions);
+}
+
 int main(void) {
     GuestMemory memory = empty();
 
@@ -531,6 +618,7 @@ int main(void) {
     free(memory.regions);
     free(search.regions);
     system_calls();
+    advise_discarding();
     shared_window();
     layout();
     abi_page_sizes();

@@ -172,8 +172,13 @@ typedef struct {
     int (*unmap)(const MmSpace *space, uint64_t start, uint64_t size);
     // The mapped range [start, start + size) allows `access` afterwards; contents stay.
     int (*protect)(const MmSpace *space, uint64_t start, uint64_t size, unsigned access);
-    // madvise(2) on the mapped range [start, start + size): `advice` is one Linux knows. After
-    // MADV_DONTNEED, MADV_DONTNEED_LOCKED and MADV_FREE private anonymous memory reads as zero.
+    // madvise(2) on the mapped range [start, start + size), with Linux's semantics: `advice` is one
+    // Linux knows. After MADV_DONTNEED, MADV_DONTNEED_LOCKED and MADV_FREE private anonymous memory
+    // reads as zero, and a private file mapping's pages read what the file holds again; a shared
+    // mapping's pages keep what the shared object holds. Advice that only advises (the access
+    // pattern, MADV_DONTFORK and the other fork advice, whose bookkeeping core keeps) changes no
+    // contents. A host whose own madvise does not discard as Linux's does implements this with
+    // mm_advise_discarding below.
     int (*advise)(const MmSpace *space, uint64_t start, uint64_t size, uint64_t advice);
     // Optional (NULL: the caller maps, copies and unmaps instead, and a shared mapping, which a
     // copy would not share, cannot grow or move: -LINUX_ENOMEM). Moves the mapping
@@ -231,6 +236,24 @@ int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t p
 // mremap(2) with Linux's argument order. Returns the address or a negative Linux errno.
 int64_t mm_remap(const MmSpace *space, const uint64_t args[6]);
 int mm_advise(const MmSpace *space, uint64_t start, uint64_t length, uint64_t advice);
+
+// MmHost.advise for a host whose madvise(2) does not discard as Linux's does (macOS's MADV_DONTNEED
+// and MADV_FREE only advise; Windows has none): Linux's rules here, the host's mappings changed
+// through `discard` on [start, start + size) (what mm_advise passes MmHost.advise). Advice that
+// only advises does nothing. MADV_DONTNEED, MADV_DONTNEED_LOCKED and MADV_FREE call `discard` on
+// each private mapping's part of the range in address order, with `kind` MM_DISCARD_ANONYMOUS for
+// private anonymous memory (the stack among it), which reads as zero afterwards, or MM_DISCARD_FILE
+// for a private file mapping, whose pages read what the file holds again, and with `access`, what
+// the host mapping allows there (mm_host_access); a shared mapping keeps its contents. MADV_FREE of
+// anything but private anonymous memory is -LINUX_EINVAL, as Linux's; MADV_REMOVE is, as Linux's,
+// -LINUX_EINVAL on private anonymous memory and -LINUX_EACCES on a private or never writable file
+// mapping, and -LINUX_EOPNOTSUPP on a shared one, whose object's pages such a host cannot free. A
+// refusal comes before anything is discarded. 0, or the first error.
+enum { MM_DISCARD_ANONYMOUS = 1, MM_DISCARD_FILE = 2 };
+typedef int (*MmDiscard)(const MmSpace *space, uint64_t start, uint64_t size, unsigned kind, unsigned access,
+                         void *context);
+int mm_advise_discarding(const MmSpace *space, uint64_t start, uint64_t size, uint64_t advice, MmDiscard discard,
+                         void *context);
 // msync(2): the arguments as Linux checks them, then MmHost.sync on each shared file mapping in
 // the range.
 int mm_sync(const MmSpace *space, uint64_t start, uint64_t length, uint64_t flags);

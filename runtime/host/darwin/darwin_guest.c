@@ -1821,8 +1821,14 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     case GUEST_MMAP:
         return darwin_guest_memory_managed() ? map_checkpoint_guest(args)
                                                  : map_guest(kernel_task->syscall_host->files, args);
-    case GUEST_MADVISE: return guest_madvise(args[0], args[1], args[2]);
-    case GUEST_MINCORE: return guest_mincore(args[0], args[1], args[2]);
+    case GUEST_MADVISE: case GUEST_MINCORE:
+        if (darwin_guest_memory_managed()) { // core/mm's, on the host's pieces of the range (guest_advice.h)
+            MmSpace space = darwin_checkpoint_memory_space(task.memory);
+            if (op == GUEST_MADVISE) return mm_advise(&space, args[0], args[1], args[2]);
+            return mm_mincore(&space, args[0], args[1], args[2]);
+        }
+        if (op == GUEST_MADVISE) return guest_madvise(args[0], args[1], args[2]);
+        return guest_mincore(args[0], args[1], args[2]);
     case GUEST_MPROTECT: case GUEST_MUNMAP: case GUEST_MREMAP: {
         if (darwin_guest_memory_managed()) {
             MmSpace space = darwin_checkpoint_memory_space(task.memory);

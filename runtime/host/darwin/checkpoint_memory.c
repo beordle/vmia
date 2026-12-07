@@ -1,5 +1,6 @@
 #include "checkpoint_memory.h"
 #include "window_memory.h"
+#include "guest_advice.h"
 #include "core/errno_map.h"
 
 #include <errno.h>
@@ -47,7 +48,17 @@ void *darwin_guest_map(void *hint, size_t size, int protection, int flags, int f
     }
     if (!darwin_checkpoint_memory_contains(start, size)) { errno = ENOMEM; return MAP_FAILED; }
     void *result = mmap((void *)(uintptr_t)start, size, protection, flags | MAP_FIXED, fd, offset);
-    if (result != MAP_FAILED && start < next) next = start;
+    if (result == MAP_FAILED) return result;
+    // A private file mapping's file, kept for madvise (guest_advice.h).
+    int error = darwin_advice_mapped(start, size, (flags & MAP_ANON) ? -1 : fd, !(flags & MAP_SHARED),
+                                     (uint64_t)offset);
+    if (error) {
+        int host_error = error == -LINUX_ENOMEM ? ENOMEM : errno; // else fstat's or fcntl's
+        mmap(result, size, PROT_NONE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0);
+        errno = host_error;
+        return MAP_FAILED;
+    }
+    if (start < next) next = start;
     return result;
 }
 
@@ -89,9 +100,15 @@ static int protect_region(const MmSpace *space, uint64_t start, uint64_t size, u
     return mprotect((void *)(uintptr_t)start, size, native_protection(access)) ? -linux_errno_from_posix(errno) : 0;
 }
 
+static int advise_region(const MmSpace *space, uint64_t start, uint64_t size, uint64_t advice) {
+    static const GuestWindow identity; // guest addresses are the host's
+    return darwin_advice_advise(&identity, space, start, size, advice);
+}
+
 MmSpace darwin_checkpoint_memory_space(GuestMemory *memory) {
     if (darwin_window()) return darwin_window_space(memory);
-    static const MmHost host = {.map = map_region, .unmap = unmap_region, .protect = protect_region};
+    static const MmHost host = {.map = map_region, .unmap = unmap_region, .protect = protect_region,
+                                .advise = advise_region};
     return (MmSpace){.memory = memory, .low = base, .high = base + capacity, .use_window_arena = 1, .host = &host};
 }
 
