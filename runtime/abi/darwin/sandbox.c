@@ -334,6 +334,8 @@ static int sandbox_operation_group(unsigned operation) {
     case 134: // process-iopolicy*
     case 137: // process-legacy-codesigning*
     case 143: // process-legacy-codesigning-status*
+    case 152: // socket-option*
+    case 155: // syscall*
     case 162: // system*
     case 171: // system-kext*
     case 175: // system-mac*
@@ -465,6 +467,8 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         if (action >= 0 && (i == DARWIN_SANDBOX_HOST_SPECIAL_PORT_SET ||
                             i == DARWIN_SANDBOX_SETUGID || i == DARWIN_SANDBOX_PROCESS_FORK ||
                             i == DARWIN_SANDBOX_IOPOLICY_GET || i == DARWIN_SANDBOX_IOPOLICY_SET ||
+                            i == DARWIN_SANDBOX_NETWORK_INBOUND || i == DARWIN_SANDBOX_SYSTEM_SOCKET ||
+                            i == DARWIN_SANDBOX_SOCKET_OPTION_GET || i == DARWIN_SANDBOX_SOCKET_OPTION_SET ||
                             i == DARWIN_SANDBOX_CS_DER_GET || i == DARWIN_SANDBOX_CS_STATUS_GET)) continue;
         // Guest appleeventsd, authd and launchd enforce these rules through
         // sandbox_check_by_audit_token. Admit complete unconditional rules.

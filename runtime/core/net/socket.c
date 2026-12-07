@@ -1,4 +1,5 @@
 #include "core/net/socket.h"
+#include "abi/darwin/sandbox.h"
 #include "core/errno_map.h"
 #include "core/event/kernel_lock.h"
 #include "core/fd/file_io.h"
@@ -277,7 +278,7 @@ static int writable(const GuestSockets *sockets, uint64_t address, size_t size) 
     return guest_memory_prefix(sockets->memory, (GuestAddress){address}, size, GUEST_WRITE) == size;
 }
 
-int guest_socket_sandbox_address(int bind, const KernelPath *path) {
+static int socket_sandbox(unsigned operation, const KernelPath *path) {
     if (!kernel_current || !kernel_current->process) return 0;
     KernelProcess *process = kernel_current->process;
     KernelProcessTable *table = kernel_cred_table(process);
@@ -293,8 +294,16 @@ int guest_socket_sandbox_address(int bind, const KernelPath *path) {
             return applied ? -LINUX_EPERM : 0;
         }
     }
-    int decision = kernel_ptable_darwin_sandbox_socket(table, process->pid, bind, path ? name : NULL);
+    int decision = kernel_ptable_darwin_sandbox_socket(table, process->pid, operation, path ? name : NULL);
     return decision > 0 ? -LINUX_EPERM : decision;
+}
+
+int guest_socket_sandbox_address(int bind, const KernelPath *path) {
+    return socket_sandbox(bind ? DARWIN_SANDBOX_NETWORK_BIND : DARWIN_SANDBOX_NETWORK_OUTBOUND, path);
+}
+
+int guest_socket_sandbox_inbound(void) {
+    return socket_sandbox(DARWIN_SANDBOX_NETWORK_INBOUND, NULL);
 }
 
 static int read_address(const GuestSockets *sockets, uint64_t address, uint32_t length,
@@ -836,6 +845,8 @@ static int open_inet_handle(unsigned family, unsigned kind, NativeSocket *out) {
 
 static int make_socket(const GuestSockets *sockets, uint32_t family, uint32_t type, uint32_t protocol) {
     if (family == LINUX_AF_NETLINK) {
+        int error = socket_sandbox(DARWIN_SANDBOX_SYSTEM_SOCKET, NULL);
+        if (error) return error;
         unsigned kind = type & ~(GUEST_EVENT_NONBLOCK | GUEST_EVENT_CLOEXEC);
         if (kind != LINUX_DGRAM && kind != 3u) return -LINUX_ESOCKTNOSUPPORT; // SOCK_DGRAM or SOCK_RAW
         unsigned of = ((type & GUEST_EVENT_NONBLOCK) ? KOPEN_NONBLOCK : 0) |
@@ -2050,11 +2061,34 @@ static int64_t socket_queued_datagram(SocketObject *socket) {
     }
 }
 
+enum SocketPacketOperation { PACKET_READ, PACKET_RECV, PACKET_SEND };
+
+static int packet_receive_policy(SocketObject *socket) {
+    int error = guest_socket_sandbox_inbound();
+    if (!error || udp_connected(socket)) return 0;
+    if (socket->family == LINUX_AF_UNIX) {
+        struct sockaddr_storage peer;
+        SocketLength length = sizeof(peer);
+        if (!getpeername(socket->handle, (struct sockaddr *)&peer, &length)) return 0;
+    }
+    return error;
+}
+
 static int64_t transfer_packet(const GuestSockets *sockets, SocketObject *socket, void *data, size_t size,
                                struct sockaddr_storage *peer, SocketLength *peer_size,
-                               unsigned flags, int writing, SocketReceiveTimestamp *timestamp) {
+                               unsigned flags, enum SocketPacketOperation operation, SocketReceiveTimestamp *timestamp) {
+    int writing = operation == PACKET_SEND;
     int mode = flags & LINUX_MSG_PEEK ? MSG_PEEK : 0;
     socket_state_lock(socket);
+    // Darwin applies the receive rule to recv* on unconnected datagram sockets.
+    // An ordinary read or a receive from an established peer uses the existing descriptor.
+    if (operation == PACKET_RECV) {
+        int error = packet_receive_policy(socket);
+        if (error) {
+            socket_state_unlock(socket);
+            return error;
+        }
+    }
     int64_t deadline = socket_deadline(socket, writing, (flags & LINUX_MSG_DONTWAIT) != 0);
     KernelTimespec arrival = {.nsec = -1};
     int pending = writing ? 0 : socket_take_pending_error(socket);
@@ -2822,7 +2856,8 @@ static int64_t transfer(const void *context, GuestFdResource resource, void *buf
     if (object->type == LINUX_DGRAM) {
         struct sockaddr_storage peer;
         SocketLength peer_size = 0;
-        return transfer_packet(transfer->sockets, object, buffer, size, &peer, &peer_size, transfer->flags, writing, NULL);
+        return transfer_packet(transfer->sockets, object, buffer, size, &peer, &peer_size, transfer->flags,
+                               writing ? PACKET_SEND : PACKET_READ, NULL);
     }
     socket_state_lock(object);
     int64_t result = transfer_stream(transfer->sockets, object, buffer, size, transfer->flags, writing, NULL, NULL);
@@ -2830,7 +2865,9 @@ static int64_t transfer(const void *context, GuestFdResource resource, void *buf
     return result;
 }
 
-static int64_t datagram(const GuestSockets *sockets, SocketObject *socket, const uint64_t args[6], int writing) {
+static int64_t datagram(const GuestSockets *sockets, SocketObject *socket, const uint64_t args[6],
+                        enum SocketPacketOperation operation) {
+    int writing = operation == PACKET_SEND;
     uint64_t flags = args[3];
     unsigned allowed = LINUX_MSG_DONTWAIT |
                        (writing ? LINUX_MSG_NOSIGNAL : LINUX_MSG_PEEK | LINUX_MSG_TRUNC | LINUX_MSG_WAITALL);
@@ -2861,7 +2898,7 @@ static int64_t datagram(const GuestSockets *sockets, SocketObject *socket, const
     if (!staged) return -12;
     if (writing && size) memcpy(staged, guest_memory_data(sockets->memory, buffer.value), size);
     int64_t result = transfer_packet(sockets, socket, staged, staging_size, &peer, &peer_size,
-                                     (unsigned)flags, writing, NULL);
+                                     (unsigned)flags, operation, NULL);
     if (!writing && result >= 0) {
         size_t count = (size_t)result < size ? (size_t)result : size;
         if (guest_memory_prefix(sockets->memory, buffer, count, GUEST_WRITE) != count) result = -14;
@@ -3012,8 +3049,8 @@ static int64_t inet_socket_message(const GuestSockets *sockets, SocketObject *so
     int32_t inq = -1;
     SocketReceiveTimestamp timestamp = {0};
     if (packet) {
-        result = transfer_packet(sockets, socket, staged, staging_size, &peer, &peer_size, (unsigned)flags, writing,
-                                 writing ? NULL : &timestamp);
+        result = transfer_packet(sockets, socket, staged, staging_size, &peer, &peer_size, (unsigned)flags,
+                                 writing ? PACKET_SEND : PACKET_RECV, writing ? NULL : &timestamp);
     } else {
         socket_state_lock(socket);
         result = transfer_stream(sockets, socket, staged, staging_size, (unsigned)flags, writing,
@@ -3083,7 +3120,8 @@ static int64_t transfer_guest(const GuestSockets *sockets, GuestFdResource resou
                               size_t size, int writing, unsigned flags) {
     SocketObject *socket = resource.metadata;
     if (socket->type == LINUX_DGRAM && (size || writing))
-        return datagram(sockets, socket, (const uint64_t[6]){0, address.value, size, flags}, writing);
+        return datagram(sockets, socket, (const uint64_t[6]){0, address.value, size, flags},
+                        writing ? PACKET_SEND : PACKET_READ);
     if (!writing && socket_is_tcp(socket)) {
         GuestIOVec vector = {.base = address, .length = size};
         SocketReadCursor output = {.memory = sockets->memory, .vectors = &vector, .count = 1};
@@ -4877,7 +4915,7 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
         return inet_socket_message(sockets, object, args, op == GUEST_SENDMSG, NULL);
     case GUEST_SENDTO: case GUEST_RECVFROM: {
         int writing = op == GUEST_SENDTO;
-        if (object->type == LINUX_DGRAM) return datagram(sockets, object, args, writing);
+        if (object->type == LINUX_DGRAM) return datagram(sockets, object, args, writing ? PACKET_SEND : PACKET_RECV);
         uint64_t flags = args[3];
         // Out-of-band data goes out as the host's, whose receiver's owner gets SIGURG (core/fd/fasync.h),
         // and comes in as the host's too (transfer).
@@ -4964,6 +5002,8 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
     }
     case GUEST_RECVFROM: {
         if (!ops->recvfrom) return -LINUX_EOPNOTSUPP;
+        int error = guest_socket_sandbox_inbound();
+        if (error) return error;
         size_t len = (size_t)(args[2] > GUEST_STREAM_CHUNK ? GUEST_STREAM_CHUNK : args[2]);
         if (guest_memory_prefix(sockets->memory, (GuestAddress){args[1]}, len, GUEST_WRITE) != len)
             return -LINUX_EFAULT;
@@ -4987,6 +5027,10 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
     case GUEST_RECVMSG: {
         int writing = (op == GUEST_SENDMSG);
         if (writing ? !ops->sendto : !ops->recvfrom) return -LINUX_EOPNOTSUPP;
+        if (!writing) {
+            int error = guest_socket_sandbox_inbound();
+            if (error) return error;
+        }
         GuestSocketMessage msg;
         int err = read_value(sockets, args[1], &msg, sizeof(msg));
         if (err) return err;
@@ -5243,6 +5287,16 @@ int64_t guest_socket_operation(const GuestSockets *sockets, GuestOperation op, c
     int64_t result = guest_fd_use(sockets->files, (int)(uint32_t)args[0], &file);
     if (result) return result;
     GuestFdResource resource = *guest_file_resource(file);
+    unsigned operation = op == GUEST_LISTEN ? DARWIN_SANDBOX_NETWORK_INBOUND :
+        op == GUEST_GETSOCKOPT ? DARWIN_SANDBOX_SOCKET_OPTION_GET :
+        op == GUEST_SETSOCKOPT ? DARWIN_SANDBOX_SOCKET_OPTION_SET : 0;
+    if (operation && (guest_socket_resource(resource) || guest_socket_kernel(resource))) {
+        result = socket_sandbox(operation, NULL);
+        if (result) {
+            guest_file_release(file);
+            return result;
+        }
+    }
     if (op == GUEST_RECVMMSG) result = receive_socket_batch(sockets, &resource, args, timeout, started);
     else if (op == GUEST_SENDMMSG) result = send_socket_batch(sockets, &resource, args);
     else if (guest_socket_resource(resource)) {

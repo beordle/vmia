@@ -326,8 +326,13 @@ static int64_t try_receive(UnixFile *file, void *context, uint32_t *wait) {
     }
 }
 
-static int64_t receive_transfer(UnixFile *file, Transfer *transfer, int nonblock) {
+static int64_t receive_transfer(UnixFile *file, Transfer *transfer, int nonblock, int socket_call) {
     if (transfer->flags & LINUX_MSG_ERRQUEUE) return -LINUX_EAGAIN; // AF_UNIX has no error queue
+    if (socket_call && file->type == KERNEL_UNIX_DGRAM) {
+        int error = guest_socket_sandbox_inbound();
+        KernelUnixName peer;
+        if (error && kernel_unix_name(file->view, file->ref, 1, &peer)) return error;
+    }
     if (file->type == KERNEL_UNIX_STREAM) {
         int64_t target = 1;
         if (!nonblock) {
@@ -350,7 +355,7 @@ static int nonblocking(const UnixFile *file, unsigned flags) {
 static int64_t unix_read(void *obj, void *buf, size_t len, unsigned open_flags) {
     UnixFile *file = obj;
     Transfer transfer = {.buffer = buf, .total = len};
-    return receive_transfer(file, &transfer, nonblocking(file, open_flags));
+    return receive_transfer(file, &transfer, nonblocking(file, open_flags), 0);
 }
 
 static int64_t unix_write(void *obj, const void *buf, size_t len, unsigned open_flags) {
@@ -1061,7 +1066,8 @@ static int64_t receive_message(UnixFile *file, const GuestSockets *sockets, uint
     }
     Transfer transfer = {.memory = sockets->memory, .vectors = vectors, .count = (size_t)message.vector_count,
                          .total = total, .flags = flags, .received = rights, .capacity = capacity};
-    int64_t result = receive_transfer(file, &transfer, nonblocking(file, flags & LINUX_MSG_DONTWAIT ? KOPEN_NONBLOCK : 0));
+    int64_t result = receive_transfer(file, &transfer,
+                                     nonblocking(file, flags & LINUX_MSG_DONTWAIT ? KOPEN_NONBLOCK : 0), 1);
     free(vectors);
     if (result < 0) {
         free(rights);
@@ -1320,7 +1326,8 @@ static int64_t unix_socket_call(void *obj, const struct GuestSockets *sockets, u
         GuestIOVec vector = {.base = {args[1]}, .length = args[2] > INT32_MAX ? INT32_MAX : args[2]};
         Transfer transfer = {.memory = sockets->memory, .vectors = &vector, .count = 1, .total = (size_t)vector.length,
                              .flags = flags};
-        int64_t result = receive_transfer(file, &transfer, nonblocking(file, flags & LINUX_MSG_DONTWAIT ? KOPEN_NONBLOCK : 0));
+        int64_t result = receive_transfer(file, &transfer,
+                                         nonblocking(file, flags & LINUX_MSG_DONTWAIT ? KOPEN_NONBLOCK : 0), 1);
         if (result < 0) return result;
         if (args[4]) {
             int none = transfer.info.from.kind == KERNEL_UNIX_NAME_NONE;
