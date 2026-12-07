@@ -106,6 +106,7 @@
 
 | 问题 | 位置 | 处理 |
 | --- | --- | --- |
+| ~~overlayfs 没有释放函数，tmpfs 只有 `kernel_tmpfs_attach` 换存储时才释放：`init` 没有对应的 `destroy`，单元测试在 LeakSanitizer 下报泄漏~~ | `core/fs/overlayfs.c`、`core/fs/tmpfs.c` | 已消除：`kernel_overlayfs_destroy`、`kernel_tmpfs_destroy`（还有文件打开时 `EBUSY`），先让目录项缓存忘掉它（`kernel_dcache_forget_fs`），`attach` 换存储也走 `kernel_tmpfs_destroy`。worker 里的文件系统仍活到进程结束，这是有意的：进程结束时它们仍可达，不算泄漏 |
 | ~~Socket calls on a file that is not a socket, and `recv` flags stream sockets refused~~ | `core/net/socket.c`, `windows/worker.c` | Fixed: core sends a socket call to a kernel file's socket operation only when the file is a socket (`guest_socket_kernel`), so `/dev/null` and the like get `ENOTSOCK`; `recv(MSG_OOB)` without urgent data is `EINVAL` at once and `MSG_ERRQUEUE` on an empty queue `EAGAIN` (LTP recv01, recvfrom01, send01, sendto01, listen01). On Windows, Winsock reports no urgent data as would-block, which core maps to `EINVAL`. |
 | ~~`/proc/sys` was missing~~ | `core/fs/procfs.c` | Fixed: `/proc/sys` and the directories below it list the generated `sys/` files, now with `fs/lease-break-time`. |
 | macOS 上对内核对象的 fd 执行 `ftruncate`、`fallocate`、`flock`、`FIONREAD`、`FIONBIO`，实际操作的是宿主的 0 号 fd | `darwin_guest.c:1690-1705`、`1817`、`2599-2644` | 阶段 3b 消除 |

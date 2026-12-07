@@ -104,6 +104,10 @@ extern const KernelFsOps kernel_overlayfs_ops;
 // for no lower layer, more than KERNEL_OVERLAY_LAYERS_MAX layers, or a layer without lookup, stat or
 // open or that is not KernelFsOps.concurrent. The layers must outlive it.
 int kernel_overlayfs_init(KernelOverlayFs *fs, KernelFsLayer upper, const KernelFsLayer *lowers, unsigned lower_count);
+// Lets go of what kernel_overlayfs_init made and what the overlay has looked up since; not of its
+// layers, which belong to whoever gave them. Nothing may use the overlay any more: no mount, open
+// file or working directory of it. The directory entry cache forgets its names.
+void kernel_overlayfs_destroy(KernelOverlayFs *fs);
 
 // The root directory, for kernel_files_mount.
 KernelFsNode kernel_overlayfs_root(const KernelOverlayFs *fs);
