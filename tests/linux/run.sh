@@ -198,11 +198,13 @@ for program in smoke smoke_pie smoke_dynamic; do
 done
 expect spawn-host 0 "$out/spawn"
 expect fork-blocked-host 0 timeout 60 "$out/fork_blocked"
+expect exec-blocked-host 0 timeout 60 "$out/fork_blocked" exec
 expect proc-fdinfo-host 0 "$out/proc_fdinfo"
 expect poll-normal-readiness-host 0 "$out/poll_normal_readiness"
 
 # The engine (runtime/host/linux/engine.h) runs the programs.
 expect shadow-fork-blocked 0 timeout 60 "$worker" "$out/fork_blocked"
+expect shadow-exec-blocked 0 timeout 60 "$worker" "$out/fork_blocked" exec
 expect shadow-proc-fdinfo 0 "$worker" "$out/proc_fdinfo"
 expect shadow-eventfd-write-size 0 "$worker" "$out/eventfd_write_size"
 expect shadow-epoll-nested-edge 0 "$worker" "$out/epoll_nested_edge"
@@ -1236,6 +1238,16 @@ rm -f "$out/$test_name.go"
 snapshot_run "$test_name" ready env ELFRUN_CPU=x86-64-v2 "$worker" "$out/snapshot" sysv "$out/$test_name.go"
 touch "$out/$test_name.go"
 expect "$test_name" 0 "$worker" --restore "$out/$test_name.snap"
+expect_line "$test_name" stdout PASSED
+# Advisory locks (refactor/11-snapshot.md, "文件锁"): flock, OFD and POSIX locks on a host file
+# (the host's own) and on a /dev/shm file (the instance's) are taken again by the restore.
+test_name=shadow-snapshot-locks
+rm -rf "$out/$test_name.dir" "$out/$test_name.go" && mkdir -p "$out/$test_name.dir"
+snapshot_run "$test_name" ready env ELFRUN_CPU=x86-64-v2 "$worker" "$out/snapshot" locks "$out/$test_name.dir" \
+    "$out/$test_name.go"
+touch "$out/$test_name.go"
+expect "$test_name" 0 "$worker" --restore "$out/$test_name.snap"
+expect_line "$test_name" stdout 'locks kept: shm'
 expect_line "$test_name" stdout PASSED
 test_name=snapshot-same-cpu
 snapshot_run "$test_name" 'count 5' env ELFRUN_CPU=host ELFRUN_SNAPSHOT_SAME_CPU=1 "$worker" "$out/snapshot" counter 60

@@ -940,6 +940,55 @@ static int file_lock(void *object, int command, void *argument) {
     return result;
 }
 
+#ifdef __linux__
+// One "lock:" line of /proc/self/fdinfo: "lock:\t1: FLOCK  ADVISORY  WRITE 42 fe:00:714858 0 EOF".
+// Waiters ("1: -> FLOCK ...") and leases are not held locks: 0. Else 1, with *lock.
+static int parse_held_lock(const char *line, KernelHeldLock *lock) {
+    char kind[16], mode[16], access[16], range_end[24];
+    long long start;
+    int used = 0;
+    if (sscanf(line, "lock: %*d: %15s %15s %15s %*d %*s %lld %23s%n", kind, mode, access, &start, range_end, &used) <
+            5 ||
+        !used)
+        return 0;
+    if (!strcmp(kind, "FLOCK")) lock->kind = KERNEL_LOCK_FLOCK;
+    else if (!strcmp(kind, "OFDLCK")) lock->kind = KERNEL_LOCK_OFD;
+    else if (!strcmp(kind, "POSIX")) lock->kind = KERNEL_LOCK_POSIX;
+    else return 0;
+    if (strcmp(access, "READ") && strcmp(access, "WRITE")) return 0;
+    lock->write = !strcmp(access, "WRITE");
+    lock->start = start;
+    lock->end = !strcmp(range_end, "EOF") ? INT64_MAX : strtoll(range_end, NULL, 10);
+    return start >= 0 && lock->end >= start;
+}
+#endif
+
+// The host lists the locks of an open file in its fdinfo: the flock and OFD locks of the open
+// file description and the POSIX locks of the process taken through it (fs/locks.c,
+// show_fd_locks). Another host cannot tell.
+static int file_held_locks(void *object, KernelHeldLock *held, size_t capacity) {
+#ifdef __linux__
+    HostFile *file = object;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", file->fd);
+    FILE *info = fopen(path, "re");
+    if (!info) return (int)result_of(-1);
+    char line[256];
+    int count = 0;
+    while (fgets(line, sizeof(line), info)) {
+        KernelHeldLock lock;
+        if (strncmp(line, "lock:", 5) || !parse_held_lock(line, &lock)) continue;
+        if ((size_t)count < capacity) held[count] = lock;
+        ++count;
+    }
+    fclose(info);
+    return count;
+#else
+    (void)object, (void)held, (void)capacity;
+    return -LINUX_ENOSYS;
+#endif
+}
+
 static int64_t pipe_capacity_at(int fd, uint32_t size) {
 #ifdef __linux__
     return result_of(size ? fcntl(fd, F_SETPIPE_SZ, (unsigned long)size) : fcntl(fd, F_GETPIPE_SZ));
@@ -1331,6 +1380,7 @@ const KernelFileOps host_file_ops = {
     .utimens = file_utimens,
     .flock = file_flock,
     .lock = file_lock,
+    .held_locks = file_held_locks,
     .poll_description = file_poll_description,
     .description = file_poll_description,
     .join_description = file_join_description,
