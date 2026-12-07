@@ -852,6 +852,7 @@ enum {
     DARWIN_MPO_SERVICE_PORT = 0x400,
     DARWIN_MPO_ENFORCE_REPLY_PORT = 0x2000,
     DARWIN_MPO_PORT_TYPE = 0x1dc00,
+    DARWIN_MACH_PORT_QLIMIT_MAX = 1024,
 };
 
 static int darwin_manages_service_ports(KernelTask *task) {
@@ -872,7 +873,7 @@ static int darwin_port_construct(KernelTask *task, const uint64_t args[6]) {
     const uint32_t kind = options[0] & DARWIN_MPO_PORT_TYPE;
     if ((options[0] & ~supported) ||
         (kind && kind != REPLY_PORT && kind != CONNECTION_PORT && kind != DARWIN_MPO_SERVICE_PORT) ||
-        ((options[0] & QLIMIT) && options[1] > 1024))
+        ((options[0] & QLIMIT) && options[1] > DARWIN_MACH_PORT_QLIMIT_MAX))
         return DARWIN_KERN_NOT_SUPPORTED;
     if (kind == DARWIN_MPO_SERVICE_PORT) {
         if (!darwin_manages_service_ports(task)) return DARWIN_KERN_DENIED;
@@ -2258,6 +2259,44 @@ static int darwin_semaphore_create(const GuestMemory *memory, DarwinAbiState *st
     port->kind = DARWIN_PORT_SEMAPHORE;
     port->send_refs = 1;
     port->count = request.value;
+    return DARWIN_KERN_SUCCESS;
+}
+
+static int darwin_port_set_attributes(KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
+                                      uint64_t address, uint32_t local, uint32_t sent, uint32_t capacity) {
+    enum { MACH_PORT_LIMITS_INFO = 1, KERN_INVALID_VALUE = 18, MAX_INFO_WORDS = 17 };
+    struct PortLimitsRequest {
+        DarwinMachHeader header;
+        uint8_t ndr[8];
+        uint32_t name, flavor, count, limit;
+    } request = {0};
+    const size_t prefix = offsetof(struct PortLimitsRequest, limit);
+    const GuestMemory *memory = task->process->memory;
+    if (sent < prefix || capacity < sizeof(DarwinMachStatusReply)) return DARWIN_KERN_INVALID_ARGUMENT;
+    if (guest_copy_in(memory, address, &request, prefix)) return DARWIN_KERN_INVALID_ADDRESS;
+    if (request.count > MAX_INFO_WORDS || sent != prefix + sizeof(uint32_t) * request.count)
+        return DARWIN_KERN_INVALID_ARGUMENT;
+
+    DarwinMachStatusReply reply = {
+        .header = {.bits = 18u << 8, .size = offsetof(DarwinMachStatusReply, trailer_type),
+                   .local_port = local, .id = request.header.id + 100},
+        .ndr = {[4] = 1}, .trailer_size = 8,
+    };
+    DarwinPort *port = darwin_port(&task->process->darwin, request.name);
+    if (request.flavor != MACH_PORT_LIMITS_INFO) reply.result = DARWIN_KERN_NOT_SUPPORTED;
+    else if (!request.count) reply.result = DARWIN_KERN_FAILURE;
+    else if (guest_copy_in(memory, address + prefix, &request.limit, sizeof(request.limit)))
+        return DARWIN_KERN_INVALID_ADDRESS;
+    else if (request.limit > DARWIN_MACH_PORT_QLIMIT_MAX) reply.result = KERN_INVALID_VALUE;
+    else if (request.name == 0 || request.name == UINT32_MAX) reply.result = DARWIN_KERN_INVALID_RIGHT;
+    else if (!port) reply.result = DARWIN_KERN_INVALID_NAME;
+    else if (port->kind != DARWIN_PORT_RECEIVE) reply.result = DARWIN_KERN_INVALID_RIGHT;
+    if (guest_copy_out(memory, address, &reply, sizeof(reply))) return DARWIN_KERN_INVALID_ADDRESS;
+    if (!reply.result) {
+        // Lowering the limit constrains future sends. It never discards already queued messages.
+        port->queue_limit = request.limit;
+        if (port->channel_owner) kernel_darwin_poll_mach(task, host, darwin);
+    }
     return DARWIN_KERN_SUCCESS;
 }
 
@@ -4466,6 +4505,8 @@ static int darwin_mach_rpc(KernelTask *task, const GuestHost *host, const Darwin
     if (vector) return DARWIN_KERN_NOT_SUPPORTED;
     if (server && server->kind == DARWIN_PORT_IOKIT && server->send_refs)
         return darwin_iokit_rpc(task, host, darwin, server, args[0], local, id, sent, capacity);
+    if (destination == DARWIN_TASK_SELF && id == 3218)
+        return darwin_port_set_attributes(task, host, darwin, args[0], local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 3228)
         return darwin_port_context_reply(task, args[0], local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 3242)

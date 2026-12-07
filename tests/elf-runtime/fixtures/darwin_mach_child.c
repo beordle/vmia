@@ -291,9 +291,16 @@ static int fill_remote_queue(int ready, int proceed) {
 
 static int verify_shared_send_wait(void) {
     mach_port_t task = mach_task_self(), port;
-    mach_port_options_t options = {.flags = MPO_QLIMIT | MPO_INSERT_SEND_RIGHT, .mpl.mpl_qlimit = 1};
+    mach_port_options_t options = {.flags = MPO_INSERT_SEND_RIGHT};
+    mach_port_limits_t limit = {.mpl_qlimit = 1};
+    mach_port_limits_t invalid = {.mpl_qlimit = MACH_PORT_QLIMIT_MAX + 1};
     int ready[2], proceed[2];
-    if (mach_port_construct(task, &options, 0, &port) || mach_ports_register(task, &port, 1) ||
+    if (mach_port_construct(task, &options, 0, &port) ||
+        mach_port_set_attributes(task, port, MACH_PORT_LIMITS_INFO, (mach_port_info_t)&limit,
+                                 MACH_PORT_LIMITS_INFO_COUNT) ||
+        mach_port_set_attributes(task, port, MACH_PORT_LIMITS_INFO, (mach_port_info_t)&invalid,
+                                 MACH_PORT_LIMITS_INFO_COUNT) != KERN_INVALID_VALUE ||
+        mach_ports_register(task, &port, 1) ||
         pipe(ready) || pipe(proceed)) return 1;
     pid_t child = fork();
     if (child < 0) return 1;
