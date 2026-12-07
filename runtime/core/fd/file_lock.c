@@ -160,9 +160,10 @@ void kernel_lock_report(LinuxFlock *answer, const KernelLockRecord *conflict) {
 
 // ---- The locks core/ keeps ----------------------------------------------------------------------
 
-// All of the process's locks, a lock set under one mutex (a level 5 object lock, waiter.h);
-// waiters for a lock sleep on `waiters`, which every change notifies with the mutex held.
-// `count` mirrors `used` for a look without the mutex.
+// The locks of the open file descriptions of this host process (whatever guest processes it
+// runs, which share descriptions as Linux's processes do, and so their locks), a lock set under
+// one mutex (a level 5 object lock, waiter.h); waiters for a lock sleep on `waiters`, which every
+// change notifies with the mutex held. `count` mirrors `used` for a look without the mutex.
 static struct {
     _Atomic int state; // 0 before initialization, 1 during, 2 after
     _Atomic size_t count;
