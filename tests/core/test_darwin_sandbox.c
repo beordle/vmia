@@ -21,7 +21,7 @@ static int decision(const DarwinSandboxProfile *profile, const char *name) {
 }
 
 static void check_admission(void) {
-    enum { NODE_OFFSET = 408, MACH_LOOKUP = 95, STORAGE_CLASS_MAP = 193 };
+    enum { NODE_OFFSET = 408, FILE_FLAGS = 35, MACH_LOOKUP = 95, STORAGE_CLASS_MAP = 193 };
     uint8_t bytes[NODE_OFFSET + sizeof(bytecode) - 24] = {0};
     memcpy(bytes, bytecode, 16);
     bytes[4] = 195;
@@ -31,22 +31,52 @@ static void check_admission(void) {
     memcpy(bytes + NODE_OFFSET, bytecode + 24, sizeof(bytecode) - 24);
     DarwinSandboxProfile profile;
     CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
-    CHECK_EQ(darwin_sandbox_check_mach_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
-    CHECK_EQ(darwin_sandbox_check_mach_profile(&profile, 0), -LINUX_EOPNOTSUPP);
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, 0), -LINUX_EOPNOTSUPP);
     bytes[16] = 2; // another operation is restricted
     CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
-    CHECK_EQ(darwin_sandbox_check_mach_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
     bytes[16] = 1;
     bytes[16 + 2 * STORAGE_CLASS_MAP] = 0; // a conditional classifier is unsupported
-    CHECK_EQ(darwin_sandbox_check_mach_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
     bytes[16 + 2 * STORAGE_CLASS_MAP] = 2;
     bytes[NODE_OFFSET + 4] = 0; // loop on the matched edge
     CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
-    CHECK_EQ(darwin_sandbox_check_mach_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+    bytes[NODE_OFFSET + 4] = 1;
+    bytes[NODE_OFFSET + 1] = DARWIN_SANDBOX_PATH;
+    bytes[16 + 2 * FILE_FLAGS] = 0;
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+    bytes[16 + 2 * MACH_LOOKUP] = 1;
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+}
+
+static void check_path(void) {
+    // The native compiler emits this program for (subpath "/test").
+    uint8_t bytes[] = {
+        0, 0, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, DARWIN_SANDBOX_PATH, 0, 0, 1, 0, 2, 0,
+        1, 0, 0, 0, 0, 0, 0, 0,
+        1, 5, 0, 0, 0, 0, 0, 0,
+        14, 0, 0x44, '/', 't', 'e', 's', 't', 0x0f, 0x40, '/', 0x80, 0x0a, 0, 0x0f, 0x0a,
+    };
+    DarwinSandboxProfile profile;
+    CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/test"), 0);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/TEST/child"), 0);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/test-other"), 1);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, NULL), 1);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "test"), -LINUX_EINVAL);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/test/\xc3\xa9"), -LINUX_EOPNOTSUPP);
+    CHECK_EQ(decision(&profile, "test"), -LINUX_EOPNOTSUPP);
+    bytes[25] = 26; // An operation needs unavailable system state.
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/test"), -LINUX_EOPNOTSUPP);
 }
 
 int main(void) {
     check_admission();
+    check_path();
     DarwinSandboxProfile profile;
     CHECK_EQ(darwin_sandbox_profile_decode(bytecode, sizeof(bytecode), &profile), 0);
     CHECK_EQ(decision(&profile, "svc.a"), 0);

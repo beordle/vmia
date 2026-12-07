@@ -150,11 +150,20 @@ static int darwin_stat(const GuestHost *host, const GuestMemory *memory, const u
     return guest_copy_out(memory, output, &result, sizeof(result));
 }
 
+static int darwin_check_file_flags(void *context, const char *path) {
+    KernelTask *task = context;
+    int access = kernel_ptable_darwin_sandbox_file_flags(kernel_cred_table(task->process), task->process->pid, path);
+    return access > 0 ? -LINUX_EPERM : access;
+}
+
 static int darwin_fchflags(KernelTask *task, const GuestHost *host, int fd, uint32_t flags) {
     if (flags & ~DARWIN_SF_NOUNLINK) return -LINUX_EOPNOTSUPP;
     if (kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0) return -LINUX_EPERM;
+    int access = kernel_ptable_darwin_sandbox_file_flags(kernel_cred_table(task->process), task->process->pid, NULL);
+    if (access < 0) return access;
     return kernel_files_set_dir_attribute(host->kernel_files, fd, KERNEL_DIR_FILE_FLAGS,
-                                          flags ? KERNEL_FILE_NOUNLINK : 0, NULL);
+                                          flags ? KERNEL_FILE_NOUNLINK : 0,
+                                          access ? darwin_check_file_flags : NULL, task);
 }
 
 static int darwin_put_statfs(const GuestMemory *memory, uint64_t output, const KernelMount *mount,
@@ -3516,6 +3525,12 @@ static int darwin_spawn_mac(const GuestMemory *memory, uint64_t address, uint64_
     return 0;
 }
 
+static int darwin_check_storage_scope(void *context, const char *path) {
+    (void)context;
+    const char *relative = kernel_path_below(path, "/private/var/folders");
+    return relative && *relative ? 0 : -LINUX_EPERM;
+}
+
 static int darwin_rootless_storage(KernelTask *task, const GuestHost *host, uint64_t address) {
     if (!task->process->darwin.storage_folders ||
         kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0) return -LINUX_EPERM;
@@ -3528,7 +3543,7 @@ static int darwin_rootless_storage(KernelTask *task, const GuestHost *host, uint
     if (error) return error;
     if (strcmp(label, "folders")) return -LINUX_EOPNOTSUPP;
     return kernel_files_set_dir_attribute(host->kernel_files, (int)request.fd, KERNEL_DIR_STORAGE_LABEL,
-                                          KERNEL_STORAGE_LABEL_FOLDERS, "/private/var/folders");
+                                          KERNEL_STORAGE_LABEL_FOLDERS, darwin_check_storage_scope, NULL);
 }
 
 static int darwin_sandbox_apply(KernelTask *task, uint64_t address) {

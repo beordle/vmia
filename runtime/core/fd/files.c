@@ -120,20 +120,17 @@ static int absolute_path(const KernelMount *mount, KernelFsNode node, char *out,
 }
 
 int kernel_files_set_dir_attribute(KernelFiles *files, int fd, unsigned attribute, uint32_t value,
-                                  const char *scope) {
+                                  KernelDirectoryAttributeCheck check, void *context) {
     const KernelMount *mount;
     KernelFsNode node;
     int error = directory_of(files, fd, &mount, &node);
     if (error) return error;
     if (mount->flags & KERNEL_MOUNT_READ_ONLY) error = -LINUX_EROFS;
     else if (!mount->ops->set_dir_attribute) error = -LINUX_EOPNOTSUPP;
-    if (!error && scope) {
+    if (!error && check) {
         char name[KERNEL_PATH_MAX];
         error = absolute_path(mount, node, name, sizeof(name));
-        if (!error) {
-            const char *relative = kernel_path_below(name, scope);
-            if (!relative || !*relative) error = -LINUX_EPERM;
-        }
+        if (!error) error = check(context, name);
     }
     KernelStat status;
     if (!error) error = mount->ops->stat(mount->fs, node, "", 1, &status);
