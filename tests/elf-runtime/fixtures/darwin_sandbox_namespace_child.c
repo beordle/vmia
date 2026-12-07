@@ -106,6 +106,8 @@ static int install_policy(const char *directory) {
         "(deny process-exec-interpreter (literal \"/usr/bin/false\")) "
         "(deny file-read* (literal \"/vmia-xattr-restricted\") (regex #\"/vmia-xattr-pattern$\")) "
         "(allow file-read-data file-read-metadata) "
+        "(deny file-read-data (regex #\"^/vmia-read-policy/[a-zA-Z0-9-]+/blocked$\")) "
+        "(deny file-read-xattr file-write-xattr (xattr \"com.example.vmia.named\")) "
         "(deny file-write-xattr (literal \"/vmia-xattr-restricted\") (regex #\"/vmia-xattr-pattern$\")) "
         "(deny file-mknod (subpath \"%s/typed\")) "
         "(deny file-mount (literal \"%s/mount-blocked\")) "
@@ -121,6 +123,18 @@ static int install_policy(const char *directory) {
 }
 
 enum { EXEC_DENIED = 43, SANDBOX_FILTER_PATH = 1 };
+
+static int verify_file_data_policy(int opened) {
+    const char *path = "/vmia-read-policy/AB-19/blocked";
+    char saved;
+    if (open(path, O_RDONLY) != -1 || errno != EPERM ||
+        access(path, R_OK) != -1 || errno != EPERM ||
+        open("/vmia-read-policy/alias", O_RDONLY) != -1 || errno != EPERM ||
+        pread(opened, &saved, 1, 0) != 1 || saved != 'r' || fsync(opened) || close(opened))
+        return 1;
+    int other = open("/vmia-read-policy/AB-19/blocked-extra", O_RDONLY);
+    return other < 0 || close(other);
+}
 
 static int verify_process_list(void) {
     pid_t ids[64], self = getpid();
@@ -229,7 +243,10 @@ static int verify_controls(int fd, int root) {
 static int verify_xattrs(int restricted) {
     const char *attribute = "com.example.vmia.attribute";
     char value[12];
-    return getxattr("/vmia-xattr-open", attribute, NULL, 0, 0, 0) != 6 ||
+    return getxattr("/vmia-xattr-open", "com.example.vmia.named", NULL, 0, 0, 0) != -1 || errno != EPERM ||
+           setxattr("/vmia-xattr-open", "com.example.vmia.named", "x", 1, 0, XATTR_REPLACE) != -1 || errno != EPERM ||
+           removexattr("/vmia-xattr-open", "com.example.vmia.named", 0) != -1 || errno != EPERM ||
+           getxattr("/vmia-xattr-open", attribute, NULL, 0, 0, 0) != 6 ||
            getxattr("/vmia-xattr-open", attribute, value, sizeof(value), 0, 0) != 6 ||
            memcmp(value, "sample", 6) ||
            getxattr("/vmia-xattr-open", attribute, value, 1, 0, 0) != -1 || errno != ERANGE ||
@@ -462,12 +479,15 @@ int main(int argc, char **argv) {
         create_script("metadata-blocked/script", "#!/usr/bin/true\n")) return 3;
 
     int with_xattr = open("/vmia-xattr-restricted", O_RDONLY | O_CLOEXEC);
+    int with_read_data = open("/vmia-read-policy/AB-19/blocked", O_RDWR | O_CLOEXEC);
     int camera = open("/dev/video0", O_RDONLY | O_CLOEXEC);
     char pixel;
     if (camera < 0 || read(camera, &pixel, sizeof(pixel)) != sizeof(pixel)) return 39;
     if (verify_process_list()) return 37;
-    if (with_xattr < 0 || fgetxattr(with_xattr, "com.example.vmia.attribute", NULL, 0, 0, 0) != 10 ||
+    if (with_read_data < 0 || with_xattr < 0 ||
+        fgetxattr(with_xattr, "com.example.vmia.attribute", NULL, 0, 0, 0) != 10 ||
         install_policy(directory)) return 4;
+    if (verify_file_data_policy(with_read_data)) return 41;
     if (verify_process_info_policy()) return 38;
     if (open("/dev/video0", O_RDONLY) != -1 || errno != EPERM ||
         read(camera, &pixel, sizeof(pixel)) != -1 || errno != EPERM || close(camera)) return 40;

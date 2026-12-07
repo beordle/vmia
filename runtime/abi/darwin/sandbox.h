@@ -40,7 +40,7 @@ enum {
     DARWIN_SANDBOX_FILE_MAP_EXECUTABLE = 18,
     DARWIN_SANDBOX_FILE_MKNOD = 19,
     DARWIN_SANDBOX_FILE_MOUNT = 20, DARWIN_SANDBOX_FILE_MOUNT_UPDATE = 21,
-    DARWIN_SANDBOX_FILE_READ = 22, DARWIN_SANDBOX_FILE_READ_XATTR = 25,
+    DARWIN_SANDBOX_FILE_READ = 22, DARWIN_SANDBOX_FILE_READ_DATA = 23, DARWIN_SANDBOX_FILE_READ_XATTR = 25,
     DARWIN_SANDBOX_FILE_UNMOUNT = 29, DARWIN_SANDBOX_FILE_WRITE = 30,
     DARWIN_SANDBOX_FILE_WRITE_ACL = 31,
     DARWIN_SANDBOX_FILE_WRITE_CREATE = 32, DARWIN_SANDBOX_FILE_WRITE_DATA = 33,
@@ -133,6 +133,8 @@ int darwin_sandbox_mach_decision(const DarwinSandboxProfile *profile, unsigned o
 // Exec decisions may also return DARWIN_SANDBOX_EXEC_WITHOUT_PROFILE.
 int darwin_sandbox_path_decision(const DarwinSandboxProfile *profile, unsigned operation,
                                 const char *path);
+int darwin_sandbox_xattr_decision(const DarwinSandboxProfile *profile, unsigned operation,
+                                 const char *path, const char *name);
 // Mode is the type of the object being created. With no stable type (mode 0),
 // every supported vnode type must be allowed at the destination.
 int darwin_sandbox_create_decision(const DarwinSandboxProfile *profile, const char *path, uint32_t mode);

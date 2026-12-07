@@ -8,12 +8,12 @@ enum {
     HEADER_SIZE = 16, NODE_SIZE = 8, BRANCH = 0, TERMINAL = 1,
     MATCH_END = 0x00, SEARCH_BYTE = 0x03, LONG_LITERAL = 0x04,
     NEXT_GROUP = 0x05, GROUPS = 0x06, LONG_ALTERNATIVE = 0x08, ACCEPT = 0x0a,
-    BYTE_CLASS = 0x0b, CONCAT = 0x0f,
+    BYTE_CLASS = 0x0b, CONCAT = 0x0f, CLASS_REPEAT = 0x80,
     LITERAL_BASE = 0x40, ALTERNATIVE_BASE = 0x80, MAX_PATTERN_DEPTH = 16,
     SYSTEM_ATTRIBUTE = 26, APPLE_INTERNAL = 0, VNODE_TYPE = 29, LAST_VNODE_TYPE = 7,
     PROCESS_TARGET = 14, IOKIT_ENTRY_CLASS = 17, IOKIT_CONNECTION = 19,
     PROCESS_ATTRIBUTE = 43, IS_PLATFORM_BINARY = 4,
-    SOCKET_CONTROL_NAME = 10,
+    SOCKET_CONTROL_NAME = 10, XATTR_NAME = 3,
     DISABLE_CALLOUTS = 1,
 };
 
@@ -83,21 +83,16 @@ static int match_literal(const uint8_t *code, size_t size, const PatternInput *i
     return 0;
 }
 
-// A fixed-width character class consumes one byte from the path. The compiler emits
-// case-folded bounds and may encode a negated class as several ranges.
-static int match_byte_class(const uint8_t *code, const PatternInput *input, PatternMatch *match) {
-    unsigned count = code[0] + 1;
-    int available = match->matched && match->consumed < input->length;
-    unsigned byte = available ? ascii_lower(input->bytes[match->consumed]) : 0;
+// The compiler emits case-folded bounds and can encode a negated class as several ranges.
+static int byte_in_class(const uint8_t *code, unsigned byte) {
+    unsigned count = (code[0] & ~CLASS_REPEAT) + 1;
     int matched = 0;
     for (unsigned i = 0; i < count; ++i) {
         unsigned low = code[1 + 2 * i], high = code[2 + 2 * i];
         if (low > high) return -LINUX_EINVAL;
         matched |= byte >= low && byte <= high;
     }
-    match->matched = available && matched;
-    if (match->matched) ++match->consumed;
-    return 0;
+    return matched;
 }
 
 typedef struct {
@@ -127,8 +122,7 @@ static int pattern_instruction(const uint8_t *code, const uint8_t *end, PatternI
         opcode = LITERAL_BASE;
     } else if (opcode == BYTE_CLASS) {
         if (code == end) return -LINUX_EINVAL;
-        if (*code & 0x80) return -LINUX_EOPNOTSUPP;
-        size = 1 + 2 * (*code + 1);
+        size = 1 + 2 * ((*code & ~CLASS_REPEAT) + 1);
     } else if (opcode == SEARCH_BYTE) {
         size = 1;
     } else if (opcode != MATCH_END && opcode != CONCAT && opcode != ACCEPT && opcode != NEXT_GROUP) {
@@ -181,7 +175,27 @@ static int match_pattern(const uint8_t *code, const uint8_t *end, const uint8_t 
         if (has_pending) return -LINUX_EOPNOTSUPP;
         if (opcode == BYTE_CLASS) {
             if (!input->case_insensitive) return -LINUX_EOPNOTSUPP;
-            error = match_byte_class(step.operand, input, &pending);
+            if (step.operand[0] & CLASS_REPEAT) {
+                // A literal beginning outside this class makes the repeat's stopping point
+                // unambiguous. Other repeat forms may require backtracking.
+                PatternInstruction delimiter;
+                if (code == end || pattern_instruction(code, end, &delimiter) ||
+                    delimiter.opcode != LITERAL_BASE ||
+                    byte_in_class(step.operand, ascii_lower(*delimiter.operand)) != 0)
+                    return -LINUX_EOPNOTSUPP;
+                while (pending.matched && pending.consumed < input->length &&
+                       byte_in_class(step.operand, ascii_lower(input->bytes[pending.consumed])) == 1)
+                    ++pending.consumed;
+                prefix = pending;
+                continue;
+            }
+            int available = pending.matched && pending.consumed < input->length;
+            unsigned byte = available ? ascii_lower(input->bytes[pending.consumed]) : 0;
+            int match = byte_in_class(step.operand, byte);
+            if (match < 0) return match;
+            pending.matched = available && match;
+            if (pending.matched) ++pending.consumed;
+            error = 0;
         } else if (opcode == LITERAL_BASE) {
             error = match_literal(step.operand, (size_t)(code - step.operand), input, &pending);
         } else {
@@ -274,6 +288,7 @@ unsigned darwin_sandbox_path_operation(const char *name) {
     if (!strcmp(name, "file-mount-update")) return DARWIN_SANDBOX_FILE_MOUNT_UPDATE;
     if (!strcmp(name, "file-unmount")) return DARWIN_SANDBOX_FILE_UNMOUNT;
     if (!strcmp(name, "file-ioctl")) return DARWIN_SANDBOX_FILE_IOCTL;
+    if (!strcmp(name, "file-read-data")) return DARWIN_SANDBOX_FILE_READ_DATA;
     if (!strcmp(name, "file-read-xattr")) return DARWIN_SANDBOX_FILE_READ_XATTR;
     if (!strcmp(name, "file-write-xattr")) return DARWIN_SANDBOX_FILE_WRITE_XATTR;
     if (!strcmp(name, "file-write-acl")) return DARWIN_SANDBOX_FILE_WRITE_ACL;
@@ -442,7 +457,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
     enum { OPERATIONS = 195, MACH_RULE = 1, PATH_RULE = 2, CREATE_RULE = 4,
            SHM_RULE = 8, FSCTL_RULE = 16, IO_OPEN_RULE = 32, TARGET_RULE = 64, SYSCTL_RULE = 128,
            EXEC_RULE = 256, SOCKET_RULE = 512, PREFERENCE_RULE = 1024, NOTIFICATION_RULE = 2048,
-           SYSTEM_INFO_RULE = 4096, IO_PROPERTY_RULE = 8192 };
+           SYSTEM_INFO_RULE = 4096, IO_PROPERTY_RULE = 8192, XATTR_RULE = 16384 };
     if (schema != DARWIN_SANDBOX_MACOS_25A362 || !profile->bytes || profile->operations != OPERATIONS)
         return -LINUX_EOPNOTSUPP;
     const uint16_t required[OPERATIONS] = {
@@ -458,9 +473,10 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         [DARWIN_SANDBOX_FILE_MOUNT] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_UNMOUNT] = PATH_RULE,
         // The compiler also applies the family rule to data, metadata and xattr reads.
-        // Data and metadata rules still require unconditional allowance.
+        // Metadata rules still require unconditional allowance.
         [DARWIN_SANDBOX_FILE_READ] = PATH_RULE,
-        [DARWIN_SANDBOX_FILE_READ_XATTR] = PATH_RULE,
+        [DARWIN_SANDBOX_FILE_READ_DATA] = PATH_RULE,
+        [DARWIN_SANDBOX_FILE_READ_XATTR] = XATTR_RULE,
         [DARWIN_SANDBOX_FILE_WRITE] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_ACL] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_FLAGS] = PATH_RULE,
@@ -473,7 +489,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         [DARWIN_SANDBOX_FILE_WRITE_MODE] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_OWNER] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_TIMES] = PATH_RULE,
-        [DARWIN_SANDBOX_FILE_WRITE_XATTR] = PATH_RULE,
+        [DARWIN_SANDBOX_FILE_WRITE_XATTR] = XATTR_RULE,
         [DARWIN_SANDBOX_IO_GET_PROPERTIES] = IO_PROPERTY_RULE,
         // The compiler folds the IOKit open family into the user-client operation.
         [DARWIN_SANDBOX_IO_OPEN] = IO_OPEN_RULE,
@@ -540,7 +556,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
             else if (action >= 0)
                 coverage[i] = MACH_RULE | PATH_RULE | CREATE_RULE | SHM_RULE | FSCTL_RULE | IO_OPEN_RULE |
                               TARGET_RULE | SYSCTL_RULE | EXEC_RULE | SOCKET_RULE | PREFERENCE_RULE |
-                              NOTIFICATION_RULE | SYSTEM_INFO_RULE | IO_PROPERTY_RULE;
+                              NOTIFICATION_RULE | SYSTEM_INFO_RULE | IO_PROPERTY_RULE | XATTR_RULE;
             continue;
         }
         unsigned yes = read16(node + 4), no = read16(node + 6);
@@ -568,10 +584,18 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
             coverage[i] = FSCTL_RULE & coverage[yes] & coverage[no];
             continue;
         }
+        if (node[1] == XATTR_NAME) {
+            // Family rules can contain an xattr predicate even when no name applies.
+            coverage[i] = (PATH_RULE | CREATE_RULE) & coverage[no];
+            const PatternInput empty = {.bytes = (const uint8_t *)""};
+            if (check_pattern(profile, node, &empty) >= 0)
+                coverage[i] |= XATTR_RULE & coverage[yes] & coverage[no];
+            continue;
+        }
         int path = node[1] == DARWIN_SANDBOX_PATH;
         int domain = node[1] == DARWIN_SANDBOX_PREFERENCE_DOMAIN;
         unsigned rule = 0;
-        if (path) rule = PATH_RULE | CREATE_RULE | EXEC_RULE | SOCKET_RULE;
+        if (path) rule = PATH_RULE | CREATE_RULE | EXEC_RULE | SOCKET_RULE | XATTR_RULE;
         else if (domain) rule = PREFERENCE_RULE;
         else if (node[1] == DARWIN_SANDBOX_NOTIFICATION_NAME) rule = NOTIFICATION_RULE;
         else if (node[1] == DARWIN_SANDBOX_INFO_TYPE) rule = SYSTEM_INFO_RULE;
@@ -607,7 +631,8 @@ static int matches_iokit_classes(const DarwinSandboxProfile *profile, const uint
 }
 
 static int sandbox_pattern_decision(const DarwinSandboxProfile *profile, unsigned operation, unsigned filter,
-                                    const PatternInput *input, unsigned selector, const DarwinSandboxIOClient *client) {
+                                    const PatternInput *input, unsigned selector, const DarwinSandboxIOClient *client,
+                                    const char *xattr) {
     if (!profile->bytes || operation >= profile->operations) return -LINUX_EINVAL;
     const int socket_address = operation == DARWIN_SANDBOX_NETWORK_BIND || operation == DARWIN_SANDBOX_NETWORK_OUTBOUND;
     unsigned index = read16(profile->bytes + HEADER_SIZE + operation * 2);
@@ -617,6 +642,9 @@ static int sandbox_pattern_decision(const DarwinSandboxProfile *profile, unsigne
         int match;
         if (apple_internal_filter(node)) {
             match = 0;
+        } else if (node[1] == XATTR_NAME && filter == DARWIN_SANDBOX_PATH) {
+            const PatternInput name = {.bytes = (const uint8_t *)xattr, .length = xattr ? strlen(xattr) : 0};
+            match = xattr ? check_pattern(profile, node, &name) : 0;
         } else if (node[1] == PROCESS_ATTRIBUTE) {
             if ((operation != DARWIN_SANDBOX_MACH_LOOKUP && operation != DARWIN_SANDBOX_MACH_REGISTER) ||
                 read16(node + 2) != IS_PLATFORM_BINARY || selector == DARWIN_SANDBOX_PLATFORM_UNKNOWN)
@@ -670,15 +698,15 @@ static int sandbox_pattern_decision(const DarwinSandboxProfile *profile, unsigne
 int darwin_sandbox_fsctl_decision(const DarwinSandboxProfile *profile, uint32_t command) {
     // The compiler retains the command group and number, independent of size or direction.
     return sandbox_pattern_decision(profile, DARWIN_SANDBOX_SYSTEM_FSCTL, DARWIN_SANDBOX_FSCTL_COMMAND,
-                                    NULL, command & 0xffffu, NULL);
+                                    NULL, command & 0xffffu, NULL, NULL);
 }
 
 int darwin_sandbox_target_decision(const DarwinSandboxProfile *profile, unsigned operation, unsigned target) {
-    return sandbox_pattern_decision(profile, operation, PROCESS_TARGET, NULL, target, NULL);
+    return sandbox_pattern_decision(profile, operation, PROCESS_TARGET, NULL, target, NULL, NULL);
 }
 
 int darwin_sandbox_iokit_open_decision(const DarwinSandboxProfile *profile, const DarwinSandboxIOClient *client) {
-    return sandbox_pattern_decision(profile, DARWIN_SANDBOX_IO_OPEN_USER_CLIENT, 0, NULL, 0, client);
+    return sandbox_pattern_decision(profile, DARWIN_SANDBOX_IO_OPEN_USER_CLIENT, 0, NULL, 0, client, NULL);
 }
 
 int darwin_sandbox_name_decision(const DarwinSandboxProfile *profile, unsigned operation,
@@ -689,14 +717,14 @@ int darwin_sandbox_name_decision(const DarwinSandboxProfile *profile, unsigned o
         !darwin_sandbox_service_filter(operation, filter)) return -LINUX_EINVAL;
     if (filter == DARWIN_SANDBOX_NO_FILTER &&
         (preference_operation(operation) || notification_operation(operation) || operation == DARWIN_SANDBOX_SYSTEM_INFO))
-        return sandbox_pattern_decision(profile, operation, filter, NULL, 0, NULL);
+        return sandbox_pattern_decision(profile, operation, filter, NULL, 0, NULL, NULL);
     const int domain = filter == DARWIN_SANDBOX_PREFERENCE_DOMAIN;
     const PatternInput input = {(const uint8_t *)name, strlen(name), domain};
     if (domain) {
         for (size_t i = 0; i < input.length; ++i)
             if (input.bytes[i] & 0x80) return -LINUX_EOPNOTSUPP;
     }
-    return sandbox_pattern_decision(profile, operation, filter, &input, 0, NULL);
+    return sandbox_pattern_decision(profile, operation, filter, &input, 0, NULL, NULL);
 }
 
 int darwin_sandbox_mach_decision(const DarwinSandboxProfile *profile, unsigned operation,
@@ -705,14 +733,14 @@ int darwin_sandbox_mach_decision(const DarwinSandboxProfile *profile, unsigned o
         return -LINUX_EINVAL;
     if (filter != DARWIN_SANDBOX_NO_FILTER && !darwin_sandbox_is_name_filter(filter)) return -LINUX_EINVAL;
     const PatternInput input = {(const uint8_t *)name, strlen(name), 0};
-    int direct = sandbox_pattern_decision(profile, operation, filter, &input, platform, NULL);
+    int direct = sandbox_pattern_decision(profile, operation, filter, &input, platform, NULL, NULL);
     if (platform != DARWIN_SANDBOX_PLATFORM_UNKNOWN || direct != -LINUX_EOPNOTSUPP) return direct;
 
     // With no platform evidence, use a decision only if it holds for either identity.
     // In particular, an inverse platform test cannot become an allowance by default.
-    int ordinary = sandbox_pattern_decision(profile, operation, filter, &input, DARWIN_SANDBOX_NONPLATFORM, NULL);
+    int ordinary = sandbox_pattern_decision(profile, operation, filter, &input, DARWIN_SANDBOX_NONPLATFORM, NULL, NULL);
     if (ordinary < 0) return ordinary;
-    int apple = sandbox_pattern_decision(profile, operation, filter, &input, DARWIN_SANDBOX_PLATFORM, NULL);
+    int apple = sandbox_pattern_decision(profile, operation, filter, &input, DARWIN_SANDBOX_PLATFORM, NULL, NULL);
     if (apple < 0) return apple;
     return apple == ordinary ? apple : -LINUX_EOPNOTSUPP;
 }
@@ -734,20 +762,25 @@ int darwin_sandbox_query_decision(const uint8_t *bytes, size_t size, enum Darwin
 }
 
 static int path_decision(const DarwinSandboxProfile *profile, unsigned operation,
-                         const char *path, unsigned vnode_type) {
+                         const char *path, unsigned vnode_type, const char *xattr) {
     if (!profile->bytes || operation >= profile->operations) return -LINUX_EINVAL;
     const uint8_t *entry = operation_entry(profile, operation);
     if (entry[0] == TERMINAL) return terminal_decision(entry, operation);
-    if (!path) return sandbox_pattern_decision(profile, operation, DARWIN_SANDBOX_PATH, NULL, vnode_type, NULL);
+    if (!path) return sandbox_pattern_decision(profile, operation, DARWIN_SANDBOX_PATH, NULL, vnode_type, NULL, xattr);
     if (path[0] != '/') return -LINUX_EINVAL;
     const PatternInput input = {(const uint8_t *)path, strlen(path), 1};
     for (size_t i = 0; i < input.length; ++i)
         if (input.bytes[i] & 0x80) return -LINUX_EOPNOTSUPP;
-    return sandbox_pattern_decision(profile, operation, DARWIN_SANDBOX_PATH, &input, vnode_type, NULL);
+    return sandbox_pattern_decision(profile, operation, DARWIN_SANDBOX_PATH, &input, vnode_type, NULL, xattr);
 }
 
 int darwin_sandbox_path_decision(const DarwinSandboxProfile *profile, unsigned operation, const char *path) {
-    return path_decision(profile, operation, path, 0);
+    return path_decision(profile, operation, path, 0, NULL);
+}
+
+int darwin_sandbox_xattr_decision(const DarwinSandboxProfile *profile, unsigned operation,
+                                 const char *path, const char *name) {
+    return path_decision(profile, operation, path, 0, name);
 }
 
 int darwin_sandbox_create_decision(const DarwinSandboxProfile *profile, const char *path, uint32_t mode) {
@@ -756,10 +789,10 @@ int darwin_sandbox_create_decision(const DarwinSandboxProfile *profile, const ch
     };
     unsigned type = vnode_types[(mode >> 12) & 017];
     if (mode && !type) return -LINUX_EINVAL;
-    if (type || !path) return path_decision(profile, DARWIN_SANDBOX_FILE_WRITE_CREATE, path, type);
+    if (type || !path) return path_decision(profile, DARWIN_SANDBOX_FILE_WRITE_CREATE, path, type, NULL);
 
     for (type = 1; type <= LAST_VNODE_TYPE; ++type) {
-        int result = path_decision(profile, DARWIN_SANDBOX_FILE_WRITE_CREATE, path, type);
+        int result = path_decision(profile, DARWIN_SANDBOX_FILE_WRITE_CREATE, path, type, NULL);
         if (result) return result;
     }
     return 0;
