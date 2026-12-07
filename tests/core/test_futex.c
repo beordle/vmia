@@ -1,9 +1,11 @@
-// FUTEX_WAIT / FUTEX_WAKE against guest memory (core/event/futex.c); the PI commands and the robust
-// list walk, whose words hold guest tids that the process table answers for.
+// FUTEX_WAIT / FUTEX_WAKE against guest memory (core/event/futex.c), sleeping and parked
+// (core/event/park.h); the PI commands and the robust list walk, whose words hold guest tids that
+// the process table answers for.
 
 #include "check.h"
 #include "errno_map.h"
 #include "core/event/futex.h"
+#include "core/event/park.h"
 #include "core/instance/process_table.h"
 #include "core/task/sys_signal.h"
 
@@ -113,6 +115,90 @@ static void check_interruptible(void) {
     CHECK_EQ(futex(&words[2], KERNEL_FUTEX_LOCK_PI, 0, guest.timeout), -LINUX_ETIMEDOUT);
     CHECK_EQ(words[2], 77u | KERNEL_FUTEX_WAITERS);
     kernel_current = NULL;
+}
+
+// ---- Parked waits --------------------------------------------------------------------------------
+
+static KernelProcess parked_process;
+static KernelTask parked_task = {.process = &parked_process};
+static _Atomic int parks;
+
+// A wait as the dispatcher runs it where it may park (core/syscall.c, run_call): it waits for the
+// park and runs the call again until it returns something else.
+static int64_t parked_futex(uint32_t *word, int op, uint32_t value, const int64_t *timeout) {
+    int was_open = kernel_park_open(&parked_task);
+    int64_t result = futex(word, op, value, timeout);
+    while (result == KERNEL_PARK) {
+        atomic_fetch_add(&parks, 1);
+        kernel_park_wait(&parked_task);
+        kernel_park_settle(&parked_task);
+        result = futex(word, op, value, timeout);
+    }
+    kernel_park_close(&parked_task, was_open);
+    kernel_park_done(&parked_task);
+    return result;
+}
+
+static void *parked_waiter(void *arg) {
+    uint32_t *word = arg;
+    kernel_current = &parked_task;
+    int64_t result = parked_futex(word, KERNEL_FUTEX_WAIT, 0, NULL);
+    kernel_current = NULL;
+    return (void *)(intptr_t)result;
+}
+
+static int64_t parked_in(uint32_t *word) {
+    pthread_t thread;
+    atomic_store(&parks, 0);
+    pthread_create(&thread, NULL, parked_waiter, word);
+    while (!kernel_futex_has_waiter_in_range(&table, (uintptr_t)word, 4) || !atomic_load(&parks)) {}
+    return (int64_t)(uintptr_t)thread;
+}
+
+static int64_t joined(int64_t thread) {
+    void *result;
+    pthread_join((pthread_t)(uintptr_t)thread, &result);
+    return (intptr_t)result;
+}
+
+// A parked wait that runs again looks at its waiter, not at the word: a wake that leaves the word as
+// it was still ends it (looking at the word again would wait on and lose the wake). A requeued one
+// wakes from the other word, a signal ends one with EINTR, and its timeout stays the one it began
+// with.
+static void check_parked(void) {
+    words[4] = 0;
+    int64_t thread = parked_in(&words[4]);
+    CHECK_EQ(futex(&words[4], KERNEL_FUTEX_WAKE, 1, NULL), 1);
+    CHECK_EQ(joined(thread), 0);
+    CHECK(!kernel_futex_has_waiter_in_range(&table, (uintptr_t)&guest, sizeof(guest)));
+
+    words[5] = 0;
+    thread = parked_in(&words[5]);
+    uint64_t args[6] = {(uintptr_t)&words[5], KERNEL_FUTEX_CMP_REQUEUE | FUTEX_PRIVATE, 0, 1, (uintptr_t)&words[10], 0};
+    CHECK_EQ(kernel_futex_op_tid(&table, &memory, args, NULL, 1), 1);
+    CHECK_EQ(futex(&words[10], KERNEL_FUTEX_WAKE, 1, NULL), 1);
+    CHECK_EQ(joined(thread), 0);
+
+    words[4] = 0;
+    thread = parked_in(&words[4]);
+    kernel_signal_queue_post(&parked_task.pending,
+                             &(LinuxSignalfdSiginfo){.ssi_signo = 10, .ssi_code = LINUX_SI_TKILL});
+    kernel_task_interrupt(&parked_task);
+    CHECK_EQ(joined(thread), -LINUX_EINTR);
+    CHECK(!kernel_futex_has_waiter_in_range(&table, (uintptr_t)&guest, sizeof(guest)));
+    LinuxSignalfdSiginfo taken;
+    kernel_signal_queue_take(&parked_task.pending, UINT64_MAX, &taken);
+
+    // A timed one times out when it should.
+    kernel_current = &parked_task;
+    guest.timeout[0] = 0;
+    guest.timeout[1] = 50000000;
+    int64_t start = kernel_clock_monotonic_ns();
+    CHECK_EQ(parked_futex(&words[4], KERNEL_FUTEX_WAIT, 0, guest.timeout), -LINUX_ETIMEDOUT);
+    int64_t waited = kernel_clock_monotonic_ns() - start;
+    CHECK(waited >= 50000000 && waited < 500000000);
+    kernel_current = NULL;
+    kernel_park_release(&parked_task);
 }
 
 // ---- PI futexes and robust lists over a process table --------------------------------------------
@@ -245,6 +331,7 @@ int main(void) {
 
     check_requeue();
     check_interruptible();
+    check_parked();
     check_pi();
     return check_result();
 }
