@@ -309,8 +309,10 @@ static int darwin_fstatfs(const GuestHost *host, const GuestMemory *memory, int 
 }
 
 static int64_t darwin_getfsstat(const GuestHost *host, const GuestMemory *memory, const uint64_t args[8]) {
+    enum { MNT_WAIT = 1, MNT_NOWAIT = 2, MNT_DWAIT = 4 };
     KernelFiles *files = host->kernel_files;
     const int32_t length = (int32_t)args[1];
+    const int nowait = (args[2] & (MNT_WAIT | MNT_NOWAIT | MNT_DWAIT)) == MNT_NOWAIT;
     if (!files || !files->fs) return -LINUX_ENOSYS;
     if (length < 0 || !guest_user_range((GuestAddress){args[0]}, args[0] ? (size_t)length : 0))
         return -LINUX_EINVAL;
@@ -336,7 +338,12 @@ static int64_t darwin_getfsstat(const GuestHost *host, const GuestMemory *memory
             KernelStatfs status = {0};
             KernelFsNode node = mount == root.mount ? root.node : mount->root;
             const char *rest = mount == root.mount ? root.rest : "";
-            if (mount->ops->statfs && mount->ops->statfs(mount->fs, node, rest, &status)) continue;
+            // NOWAIT must still enumerate a mount when its server cannot supply statistics.
+            if (mount->ops->statfs && !(nowait && mount->ops->statfs_needs_server) &&
+                mount->ops->statfs(mount->fs, node, rest, &status)) {
+                if (!nowait) continue;
+                status = (KernelStatfs){0};
+            }
             error = darwin_put_statfs(memory, args[0] + (uint64_t)count * sizeof(DarwinStatfs64), mount, name, &status);
             if (error) break;
         }

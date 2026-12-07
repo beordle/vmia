@@ -79,6 +79,8 @@ typedef struct KernelFsOps {
     // is, 0 when it is not or cannot be told.
     int (*revalidate)(void *fs, KernelFsNode dir, const char *name, const KernelStat *cached);
     int (*statfs)(void *fs, KernelFsNode dir, const char *path, KernelStatfs *out);
+    // The statistics request waits for a guest userspace filesystem server.
+    int statfs_needs_server;
     int64_t (*readlink)(void *fs, KernelFsNode dir, const char *path, char *out, size_t cap);
     int (*mkdir)(void *fs, KernelFsNode dir, const char *path, uint32_t mode);
     int (*mknod)(void *fs, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device);
