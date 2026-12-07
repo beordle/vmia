@@ -4,7 +4,8 @@
 // an eventfd, a timerfd, readv; poll, select and ppoll (woken, timed out, a timeout that wake-ups
 // do not stretch, the temporary signal mask); epoll_wait and epoll_pwait the same; and the blocking open of a FIFO. Prints the same
 // lines natively and under the worker. Also flock and fcntl F_SETLKW that wait for another holder,
-// woken and cut short by signals, and waitpid for a child that takes its time.
+// woken and cut short by signals, waitpid for a child that takes its time, and nanosleep and
+// clock_nanosleep.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -77,6 +78,105 @@ static pthread_t start(Later *l) {
     pthread_t thread;
     pthread_create(&thread, NULL, later, l);
     return thread;
+}
+
+static long elapsed_ms(const struct timespec *since) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec - since->tv_sec) * 1000 + (now.tv_nsec - since->tv_nsec) / 1000000;
+}
+
+// Sleeps: nanosleep and clock_nanosleep end when they should, a signal ends them with EINTR whether
+// or not its handler has SA_RESTART (with what is left in rem for a relative one, nothing for an
+// absolute one), signals the thread blocks do not stretch them, and the clocks Linux does not sleep
+// on are refused.
+typedef struct {
+    pthread_t target;
+    _Atomic int stop;
+} Kicker;
+
+static void *kick(void *arg) {
+    Kicker *k = arg;
+    while (!k->stop) {
+        pthread_kill(k->target, SIGUSR2);
+        pause_ms(20);
+    }
+    return NULL;
+}
+
+static void sleeps(void) {
+    struct timespec began, request = {0, 50000000}, left = {-1, -1};
+    clock_gettime(CLOCK_MONOTONIC, &began);
+    int result = nanosleep(&request, &left);
+    long took = elapsed_ms(&began);
+    printf("nanosleep 50 ms: %d, at least 50 ms %d\n", result, took >= 50);
+
+    for (int restart = 0; restart < 2; ++restart) {
+        catch_alarm(restart);
+        Later l = {.delay = 50, .target = pthread_self(), .signal_first = 1};
+        pthread_t thread = start(&l);
+        request = (struct timespec){2, 0};
+        result = nanosleep(&request, &left);
+        int error = result ? errno : 0;
+        pthread_join(thread, NULL);
+        printf("nanosleep cut, %s: %d %s, left between 1 and 2 s %d\n", restart ? "SA_RESTART" : "no restart",
+               result, error ? strerror(error) : "", left.tv_sec == 1);
+    }
+
+    catch_alarm(1);
+    Later l = {.delay = 50, .target = pthread_self(), .signal_first = 1};
+    pthread_t thread = start(&l);
+    request = (struct timespec){2, 0};
+    result = clock_nanosleep(CLOCK_MONOTONIC, 0, &request, &left);
+    pthread_join(thread, NULL);
+    printf("clock_nanosleep monotonic cut: %s, left between 1 and 2 s %d\n", strerror(result), left.tv_sec == 1);
+
+    clock_gettime(CLOCK_REALTIME, &request);
+    request.tv_sec += 2;
+    left = (struct timespec){7, 7};
+    thread = start(&l);
+    result = clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &request, &left);
+    pthread_join(thread, NULL);
+    printf("clock_nanosleep realtime absolute cut: %s, rem untouched %d\n", strerror(result),
+           left.tv_sec == 7 && left.tv_nsec == 7);
+
+    clock_gettime(CLOCK_MONOTONIC, &began);
+    request = began;
+    request.tv_nsec += 50000000;
+    if (request.tv_nsec >= 1000000000) request.tv_sec += 1, request.tv_nsec -= 1000000000;
+    result = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &request, NULL);
+    took = elapsed_ms(&began);
+    printf("clock_nanosleep monotonic absolute: %s, at least 50 ms %d\n", strerror(result), took >= 50);
+
+    clock_gettime(CLOCK_MONOTONIC, &began);
+    request = (struct timespec){0, 50000000};
+    result = clock_nanosleep(CLOCK_BOOTTIME, 0, &request, NULL);
+    took = elapsed_ms(&began);
+    printf("clock_nanosleep boottime: %s, at least 50 ms %d\n", strerror(result), took >= 50);
+
+    sigset_t blocked;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGUSR2);
+    pthread_sigmask(SIG_BLOCK, &blocked, NULL);
+    Kicker k = {.target = pthread_self()};
+    pthread_create(&thread, NULL, kick, &k);
+    clock_gettime(CLOCK_MONOTONIC, &began);
+    request = (struct timespec){0, 200000000};
+    result = nanosleep(&request, NULL);
+    took = elapsed_ms(&began);
+    k.stop = 1;
+    pthread_join(thread, NULL);
+    int taken;
+    sigwait(&blocked, &taken);
+    pthread_sigmask(SIG_UNBLOCK, &blocked, NULL);
+    printf("nanosleep with blocked signals: %d, 200 to 350 ms %d\n", result, took >= 200 && took < 350);
+
+    request = (struct timespec){0, 1000};
+    printf("clock_nanosleep thread cputime: %s\n", strerror(clock_nanosleep(CLOCK_THREAD_CPUTIME_ID, 0, &request, NULL)));
+    printf("clock_nanosleep monotonic raw: %s\n", strerror(clock_nanosleep(CLOCK_MONOTONIC_RAW, 0, &request, NULL)));
+    printf("clock_nanosleep bad clock: %s\n", strerror(clock_nanosleep(99, 0, &request, NULL)));
+    request = (struct timespec){0, 1000000000};
+    printf("nanosleep bad time: %d %s\n", nanosleep(&request, NULL), strerror(errno));
 }
 
 static void woken_read(void) {
@@ -533,5 +633,6 @@ int main(void) {
     fifo("/tmp");
     locks();
     children();
+    sleeps();
     return 0;
 }

@@ -128,7 +128,7 @@ typedef enum {
     GUEST_PREAD, GUEST_PWRITE, GUEST_FCHMOD, GUEST_LSEEK, GUEST_FCNTL, GUEST_IOCTL,
     GUEST_MMAP, GUEST_MPROTECT, GUEST_MUNMAP, GUEST_MREMAP, GUEST_BRK, GUEST_GETRANDOM,
     GUEST_CLOCK_GETTIME, GUEST_CLOCK_GETRES, GUEST_GETTIMEOFDAY, GUEST_TIME,
-    GUEST_NANOSLEEP, GUEST_CLOCK_NANOSLEEP, GUEST_MADVISE, GUEST_MINCORE,
+    GUEST_MADVISE, GUEST_MINCORE,
     GUEST_PIPE, GUEST_FORK, GUEST_EXECVE, GUEST_SIGNALFD,
     GUEST_SET_ROBUST_LIST, GUEST_GET_ROBUST_LIST, GUEST_RLIMIT,
     GUEST_FCHOWN, GUEST_FCHOWNAT, GUEST_MSYNC,
@@ -205,6 +205,9 @@ typedef struct {
     // The host's resource usage (KernelHostUsage, core/task/clock.h): what getrusage(2) and times(2)
     // report. NULL: they fail with ENOSYS.
     int (*usage)(struct KernelTask *task, int who, struct KernelRusage *out);
+    // The host's clocks (KernelClockSample, core/task/clock.h): what nanosleep and clock_nanosleep
+    // measure CLOCK_BOOTTIME by. NULL: they fail with ENOSYS.
+    int (*clock)(uint32_t clock, int resolution, int64_t value[2]);
     int clone_fs_vfork; // this worker can run a synchronous child sharing its filesystem context
     // Maps open file `file` as mmap(2) (`args`, whose descriptor is unused) maps a descriptor's:
     // what shmat does with a System V segment's file (core/ipc/sysvipc.h). Called with the address

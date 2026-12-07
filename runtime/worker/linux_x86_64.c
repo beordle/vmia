@@ -536,12 +536,6 @@ static int host_word_wake(KernelFutexWords *words, const GuestMemory *memory, ui
 
 static KernelFutexWords host_words = {.wait = host_word_wait, .wake = host_word_wake, .interruptible = 1};
 
-static int64_t sleep_until(KernelTask *task, const uint64_t args[6]) {
-    const unsigned pointers = 1u << 2 | 1u << 3; // the time, and what is left of it
-    if (!(args[1] & TIMER_ABSTIME)) return blocking_pointers(task, SYS_clock_nanosleep, args, pointers);
-    return blocking_until(task, SYS_clock_nanosleep, args, pointers, 2, (uint32_t)args[0]);
-}
-
 // ---- The process table (core/instance/process_table.h) -------------------------------------------
 
 static LinuxProcessHost process_host = {
@@ -1057,8 +1051,6 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_TIMERFD_GET: return kernel_timerfd_gettime_guest(files_of(task), memory(), args);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY: case GUEST_TIME:
         return linux_clock_operation(memory(), op, args, sample_clock);
-    case GUEST_NANOSLEEP: return blocking_pointers(task, SYS_nanosleep, args, 1u << 0 | 1u << 1);
-    case GUEST_CLOCK_NANOSLEEP: return sleep_until(task, args);
     case GUEST_FUTEX: return futex(task, args);
     case GUEST_GETRANDOM: return blocking_pointers(task, SYS_getrandom, args, 1u << 0);
     case GUEST_YIELD: return host_result(sched_yield());
@@ -1072,6 +1064,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
 static const GuestHost host = {
     .files = &self.files,
     .usage = usage,
+    .clock = sample_clock,
     .events = &host_events,
     .kernel_files = &self.kernel_files,
     .operation = operation,

@@ -265,6 +265,8 @@ macOS 和 Windows 上的原地执行（macOS 的原地静态 PIE、双映射 JIT
 | ~~`tests/migrate/run.sh` 的 `linux-to-windows-pipe-async` 失败~~ | ~~Windows worker 恢复后等不到恢复的 SIGIO 订阅~~ | 已消除：恢复出来的 Windows 进程从来没有登记信号接收者（`windows_instance_receive`），别的进程发给它的信号排在进程表里，没有人取 |
 | ~~wine 下 smoke.c 的 `sigchld-once` 偶发失败~~ | ~~40 轮里有一轮没收到 SIGCHLD~~ | 已消除：接收进程级信号时优先选 pid 对应的线程（`kernel_signal_receiver`，33-task-observe.md 2.4） |
 | wine 下 `tools/wine_share.sh` 的 `patch-unshared`、`rejoin-unshared` 失败 | `the thread never ran the patched code`：不共享翻译时，另一个线程一直在跑旧代码。a58c3819 上两次里出现过一次；容器换了一台机器之后，b52149a7 和之后的版本每次都复现，所以和机器有关（CPU 或 wine 的调度），与那之后的代码改动无关 | 查轮询安全点（`poll_safe_points`）的线程在这台机器上为什么看不到请求 |
+| 在 CPU 时间和 TAI 上睡眠 | `clock_nanosleep` 在 `CLOCK_PROCESS_CPUTIME_ID` 上是 `EOPNOTSUPP`、在 `CLOCK_TAI` 上是 `EINVAL`（`core/task/clock.c`）；Linux 两者都能睡 | 前者同 CPU 时间的定时器（下一行）；后者是 `CLOCK_REALTIME` 加 TAI 偏移 |
+| 没有处理函数的信号之后重启睡眠 | 相对的 `nanosleep`、`clock_nanosleep` 被一个没有处理函数的信号打断而重启时（`GUEST_RESTART_NO_HANDLER`），按原来的整段时间重新开始；Linux 用 restart_block 只睡剩下的 | 重启时带上第一次算好的终点（`kernel_park_fixed` 已经在一次调用内这样做） |
 | CPU 时间的定时器 | `ITIMER_VIRTUAL`、`ITIMER_PROF` 是 `ENOSYS`，`CLOCK_PROCESS_CPUTIME_ID`、`CLOCK_THREAD_CPUTIME_ID` 的 `timer_create` 是 `EINVAL`（`core/task/timer.c`）；macOS worker 原来借宿主 `setitimer` 有前两种，随定时器进 core 一起没有了 | 31-timers.md 2.5：`HostProc.cpu_time` 采样，定时器线程按最早可能到期的墙钟时间醒来 |
 | tmpfs：容量 | 一个实例所有 tmpfs 共 16384 个节点、16384 个名字（`KERNEL_TMPFS_NODES`、`KERNEL_TMPFS_ENTRIES`），超过时 `ENOSPC`；记录放在实例共享内存里（约 7 MiB，按需分页）（`core/fs/tmpfs.h`） | 按需扩展的记录区 |
 | overlayfs：属主和权限 | 运行时没有 `chown`，复制上提的文件和目录属于 guest 的用户；之后对它们的检查按副本的属主，所以非 root 的 guest 可以在复制上提过的 root 目录里建文件。以写方式打开下层文件时按下层文件的权限检查 | 有 `chown` 之后复制属主 |
