@@ -104,7 +104,7 @@ static int64_t ev_create(unsigned flags) {
 }
 
 static int64_t ev_counter(uint32_t initial, unsigned flags) {
-    return kernel_eventfd_create(kernel_epoll_files(&win_epoll), initial, flags);
+    return kernel_eventfd_create(win_epoll.files, initial, flags);
 }
 
 static int64_t ev_control(int epfd, int op, int fd, GuestFdEvent event) {
