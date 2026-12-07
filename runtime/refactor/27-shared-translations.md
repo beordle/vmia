@@ -293,6 +293,6 @@ arm64 引擎（macOS、Windows ARM64）按 1 KiB 的单元翻译。它经第 14 
 
 **测试**：`tests/arch/aarch64/engine_share.c`（qemu-aarch64，三种 CPU）：五个引擎各在自己的 4 GiB 线性窗口里，共享一组 bank（第一个在 bank 的地址，其余经视图：同一 memfd 再映射一次，头是各自的）。第一个进程翻译并发布 3 个单元；第二个映射同一文件的同一程序，翻译 0 个，采用 1 个，其余经第一个进程写在共享代码里的链接直接跑到；它从没记录过的单元里的宿主 PC 经索引找到（`shared_located`）。fork 子引擎（`aarch64_shadow_fork_space`）自己不登记任何映射，翻译 0 个。第一个进程把代码改成可写、改掉被调函数、再改回可执行：它退出共享（`shared_exits` 1），跑出新结果；第二个进程和 fork 子进程仍跑自己内存里的旧代码，结果不变、不退出。已经退出的进程的 fork 子进程不共享，跑它内存里的新代码。另一个文件的程序放在同一地址：自己的区域，重新翻译并发布，结果是它自己的。第一个进程 execve 后重新共享，从索引采用、不再翻译。
 
-**macOS**：引擎只编译过（check B、G）；worker 还没有接共享 bank。
+**macOS**：只编译过（check B、G），没有在 Mac 上跑过。`host/darwin/shadow_share.{h,c}`：bank 的代码是一个 Mach 内存对象（`mach_make_memory_entry_64`），在 `base` 只读执行映射、在别处读写映射一次给引擎写（`darwin_shared_write`、`darwin_shared_patch`，之后 `sys_icache_invalidate`），头是进程自己的内存，写一次后改成只读执行；视图用 `mach_vm_remap`（不拷贝）。所有映射以 `VM_INHERIT_SHARE` 继承。`host/darwin/fixed_native.c` 在 `ELFRUN_SHADOW_SHARE=1` 且有 guest 窗口时建 bank、把实例内存里的索引交给引擎；别的进程怎样拿到同一组 bank（宿主 fork 的继承、进程内 fork 的视图）还没有接，所以今天只有本进程的下一个程序能采用。代码不是 MAP_JIT 内存：hardened runtime 下要 `com.apple.security.cs.allow-unsigned-executable-memory`，要在 Mac 上确认。快照恢复的进程应不共享（第 9 节第 6 条），macOS 上这一条也还没接。
 
 **没有做的**：Windows ARM64 worker 没有接共享 bank（只要求能编译）；arm64 的持久缓存（`share_cache.{h,c}` 可以直接用：没有单元格的引擎给 `cells` NULL）没有接，因为没有能跑 arm64 引擎的 Linux 宿主；多个引擎同时翻译同一单元的竞争（后发布的采用先发布的）只由代码保证，测试是顺序的。

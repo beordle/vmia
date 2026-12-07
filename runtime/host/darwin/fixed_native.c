@@ -18,6 +18,9 @@
 #include "guest_futex.h"
 #include "jit_publish.h"
 #include "process.h"
+#include "shadow_share.h"
+#include "core/instance/instance.h"
+#include "core/instance/process_table.h"
 
 #include <errno.h>
 #include <libkern/OSCacheControl.h>
@@ -1093,7 +1096,51 @@ static void *allocate_code(size_t size) {
 
 static void release_code(void *address, size_t size) { munmap(address, size); }
 
+// ---- Shared translations (engine/shadow/aarch64.h, "Shared translations"; shadow_share.h) ---------
+//
+// Compiled only: nothing of it has run on a Mac. Opt in with ELFRUN_SHADOW_SHARE=1, in a guest window
+// (ELFRUN_WINDOW), as the instance's processes' engines would share their banks: this process makes
+// them as its engine starts, and the engine's writes to them go through shadow_share.c. The engines
+// of other processes of the instance would get them by inheritance (a host fork keeps every mapping
+// of them) or as views (another engine of this process, darwin_shared_banks_view); neither is wired
+// yet, so today the first engine shares with itself only (its next programs adopt what it published).
+static DarwinSharedBanks shared_banks;
+static ShadowSharedBanks shared_engine_banks;
+static KernelLocalInstance *shared_instance;
+
+static void shared_lock(void) {
+    kernel_ptable_lock_word(&shared_instance->processes, &shared_instance->shared->code_share.lock);
+}
+static int shared_try_lock(void) {
+    return kernel_ptable_try_lock_word(&shared_instance->processes, &shared_instance->shared->code_share.lock);
+}
+static void shared_unlock(void) { kernel_ptable_unlock_word(&shared_instance->shared->code_share.lock); }
+
+static void write_code(void *destination, const void *source, size_t size) {
+    if (!darwin_shared_write(&shared_banks, destination, source, size)) jit_publish(destination, source, size);
+}
+
+// The instance's shared banks for this process's engine, NULL where it does not share.
+static const ShadowSharedBanks *shared_banks_start(void) {
+    const char *setting = getenv("ELFRUN_SHADOW_SHARE");
+    if (!setting || strcmp(setting, "1") || !darwin_window()) return NULL;
+    // The process's instance is a local one (darwin_guest.c, shared_instance), whose first member
+    // is the Instance.
+    KernelLocalInstance *local = (KernelLocalInstance *)(void *)darwin_guest_process()->instance;
+    if (!local || !local->shared || darwin_shared_banks_make(&shared_banks, 4)) return NULL;
+    shared_instance = local;
+    uint64_t token;
+    arc4random_buf(&token, sizeof(token));
+    shared_engine_banks = (ShadowSharedBanks){
+        .base = shared_banks.base, .count = shared_banks.count, .token = token,
+        .area = local->shared->code_share_area.bytes, .area_bytes = sizeof(local->shared->code_share_area.bytes),
+        .lock = shared_lock, .try_lock = shared_try_lock, .unlock = shared_unlock,
+    };
+    return &shared_engine_banks;
+}
+
 static void patch_code(uint32_t *site, uint32_t instruction) {
+    if (darwin_shared_patch(&shared_banks, site, instruction)) return;
     pthread_jit_write_protect_np(0);
     __atomic_store_n(site, instruction, __ATOMIC_RELEASE);
     sys_icache_invalidate(site, sizeof(uint32_t));
@@ -1125,7 +1172,7 @@ static AArch64ShadowHost shadow_host = {
     .restore_on_invalidate = 0,
     .allocate_code = allocate_code,
     .release_code = release_code,
-    .write_code = jit_publish,
+    .write_code = write_code,
     .patch_code = patch_code,
     .protect = protect,
     .protect_shared = protect_shared,
@@ -1162,6 +1209,7 @@ static int start_engine(GuestMemory *memory, pthread_mutex_t *lock, int diagnost
     // A guest window's (ELFRUN_WINDOW; window_memory.h): its code, its threads' x27 and SP, its faults.
     shadow_host.window = darwin_window();
     shadow_host.fault = shadow_host.window ? raise_window_fault : NULL;
+    shadow_host.shared = shared_banks_start();
     if (!(engine.shadow = aarch64_shadow_init(&shadow_host))) return 125;
     exec_hooks_set(memory, &hooks, engine.shadow);
 
