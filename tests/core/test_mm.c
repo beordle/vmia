@@ -585,7 +585,7 @@ static void fork_copy(void) {
     CHECK_EQ(mm_record_map(&parent, FORK_BASE + 3 * PAGE, PAGE, RW | GUEST_WIPEONFORK), 0);
     CHECK_EQ(mm_record_map(&parent, FORK_BASE + 4 * PAGE, PAGE, RW | GUEST_DONTFORK), 0);
     CHECK_EQ(mm_record_map(&parent, FORK_BASE + 5 * PAGE, 2 * PAGE, RW | GUEST_SHARED), 0);
-    CHECK_EQ(mm_record_map(&parent, FORK_BASE + 7 * PAGE, PAGE, 0), 0); // no access: not read
+    CHECK_EQ(mm_record_map(&parent, FORK_BASE + 7 * PAGE, PAGE, 0), 0); // no access: copied all the same
     parent.stack = (GuestRegion){.start = {FORK_BASE + 12 * PAGE}, .size = 4 * PAGE, .permissions = RW};
     MmSpace from = {.memory = &parent, .low = FORK_BASE, .high = FORK_BASE + FORK_PAGES * PAGE, .host = &buffer_host};
     MmSpace to = from;
@@ -600,7 +600,7 @@ static void fork_copy(void) {
     CHECK_EQ(child_bytes[3 * PAGE - 1], 0xa5);
     CHECK_EQ(child_bytes[3 * PAGE], 0);         // MADV_WIPEONFORK
     CHECK_EQ(child_bytes[4 * PAGE], 0x11);      // MADV_DONTFORK: never mapped
-    CHECK_EQ(child_bytes[7 * PAGE], 0);         // no access: mapped, not copied
+    CHECK_EQ(child_bytes[7 * PAGE], 0xa5);      // no access: the parent's bytes, as Linux's child has them
     CHECK_EQ(child_bytes[12 * PAGE + 5], 0xa5); // the stack
     CHECK_EQ(child.stack.start.value, parent.stack.start.value);
     CHECK_EQ(child.stack.size, parent.stack.size);

@@ -149,21 +149,43 @@ static int add_reservations(const GuestMemory *memory, uint64_t (**list)[2], siz
     return 0;
 }
 
-// Each committed run of [start, start + size): `visit` with its offset in the range and its size.
-static int each_committed(uint64_t start, uint64_t size, int (*visit)(void *context, uint64_t offset, uint64_t size),
-                          void *context) {
-    for (uint64_t at = start; at < start + size;) {
+typedef int (*CommittedRun)(void *context, uint64_t offset, uint64_t size);
+
+// Each committed run of [host, host + size), a range one piece on the host whose first byte is the
+// guest range's byte `base`: `visit` with its offset in the guest range and its size.
+static int each_committed_on_host(uintptr_t host, uint64_t size, uint64_t base, CommittedRun visit, void *context) {
+    for (uintptr_t at = host; at < host + size;) {
         MEMORY_BASIC_INFORMATION run;
-        if (!VirtualQuery((void *)(uintptr_t)at, &run, sizeof(run))) return -LINUX_EFAULT;
-        uint64_t end = (uint64_t)(uintptr_t)run.BaseAddress + run.RegionSize;
-        if (end > start + size) end = start + size;
+        if (!VirtualQuery((void *)at, &run, sizeof(run))) return -LINUX_EFAULT;
+        uintptr_t end = (uintptr_t)run.BaseAddress + run.RegionSize;
+        if (end > host + size) end = host + size;
         if (run.State == MEM_COMMIT) {
-            int error = visit(context, at - start, end - at);
+            int error = visit(context, base + (at - host), end - at);
             if (error) return error;
         }
         at = end;
     }
     return 0;
+}
+
+typedef struct {
+    uint64_t start; // the guest range's
+    CommittedRun visit;
+    void *context;
+} CommittedPieces;
+
+static int committed_piece(void *host, uint64_t guest, uint64_t size, void *context) {
+    const CommittedPieces *pieces = context;
+    return each_committed_on_host((uintptr_t)host, size, guest - pieces->start, pieces->visit, pieces->context);
+}
+
+// Each committed run of the guest's [start, start + size) in `memory`: `visit` with its offset in the
+// range and its size. In a guest window, piece by piece where the window lays the range out on the
+// host (a chunked window's slots), each run in one piece.
+static int each_committed(const GuestMemory *memory, uint64_t start, uint64_t size, CommittedRun visit, void *context) {
+    if (!memory->window) return each_committed_on_host((uintptr_t)start, size, 0, visit, context);
+    CommittedPieces pieces = {.start = start, .visit = visit, .context = context};
+    return guest_window_each_piece(memory->window, start, size, committed_piece, &pieces);
 }
 
 static int count_run(void *context, uint64_t offset, uint64_t size) {
@@ -172,8 +194,14 @@ static int count_run(void *context, uint64_t offset, uint64_t size) {
     return 0;
 }
 
+// A hidden region's part: what it copies from, owned by the part.
 typedef struct {
-    const GuestRegion *region;
+    const GuestMemory *memory;
+    GuestRegion region;
+} HiddenSource;
+
+typedef struct {
+    const HiddenSource *source;
     unsigned char *out;
     size_t left;
 } HiddenCopy;
@@ -185,7 +213,7 @@ static int copy_run(void *context, uint64_t offset, uint64_t size) {
     if (copy->left < 2 * sizeof(uint64_t) + size) return -LINUX_EAGAIN; // it changed since it was counted
     uint64_t record[2] = {offset, size};
     memcpy(copy->out, record, sizeof(record));
-    void *address = (void *)(uintptr_t)(copy->region->start.value + offset);
+    void *address = guest_memory_data(copy->source->memory, copy->source->region.start.value + offset);
     DWORD previous, ignored;
     if (!VirtualProtect(address, (size_t)size, PAGE_READONLY, &previous)) return -LINUX_EFAULT;
     memcpy(copy->out + sizeof(record), address, (size_t)size);
@@ -197,9 +225,9 @@ static int copy_run(void *context, uint64_t offset, uint64_t size) {
 
 static int prepare_hidden(void *out, const void *context, size_t size, uint32_t pid) {
     (void)pid;
-    const GuestRegion *region = context;
-    HiddenCopy copy = {.region = region, .out = out, .left = size};
-    int error = each_committed(region->start.value, region->size, copy_run, &copy);
+    const HiddenSource *source = context;
+    HiddenCopy copy = {.source = source, .out = out, .left = size};
+    int error = each_committed(source->memory, source->region.start.value, source->region.size, copy_run, &copy);
     return error ? error : copy.left ? -LINUX_EAGAIN : 0;
 }
 
@@ -246,18 +274,16 @@ int windows_snapshot_add_memory(WindowsSnapshot *snapshot, const GuestMemory *me
             }
             error = add_part(snapshot, CONTENTS, copy, (size_t)size, copy);
         } else if (hidden(regions[index])) {
-            // Pages the guest may not read, which the parent's host still has: found at the
-            // guest's addresses (VirtualQuery). In a guest window an empty part, and the child gets
-            // them zeroed (22-single-process.md, section 16). `regions` is the REGIONS part's,
-            // which lives as long as the snapshot.
+            // Pages the guest may not read, which the parent's host still has: their committed runs,
+            // in a guest window piece by piece where the window has them.
             uint64_t hidden_size = 0;
-            if (window) {
-                error = add_part(snapshot, HIDDEN, &regions[index], 0, NULL);
-                continue;
-            }
-            error = each_committed(start, size, count_run, &hidden_size);
+            error = each_committed(memory, start, size, count_run, &hidden_size);
             if (!error && hidden_size > SIZE_MAX) error = -LINUX_ENOMEM;
-            if (!error) error = add_part(snapshot, HIDDEN, &regions[index], (size_t)hidden_size, NULL);
+            HiddenSource *source = error ? NULL : malloc(sizeof(*source));
+            if (!error && !source) error = -LINUX_ENOMEM;
+            if (error) break;
+            *source = (HiddenSource){.memory = memory, .region = regions[index]};
+            error = add_part(snapshot, HIDDEN, source, (size_t)hidden_size, source);
             if (!error) snapshot->parts[snapshot->count - 1].prepare = prepare_hidden;
         }
     }
