@@ -372,8 +372,8 @@ strace 显示每个新线程在 `gettid` 和 `sigaltstack` 之间有约 221 µs 
 | --- | --- | --- | --- |
 | Linux x86-64 | (a)；(c) KVM 作为可选，先测 | (a) | 有写时复制 fork，窗口没有要解决的问题。`prefix32` 式的限制可以单独评估，用来补 16-isolation 第 6 节 |
 | macOS aarch64 | (a)；(c) HVF 以后实验 | (a) | 有写时复制 fork |
-| Windows x64 | (a) 加 20 的推测和 worker 池；(c) WHP 可选；(b) 不做 | (a) | 没有空闲的段寄存器：`reg` +20–41%，`regmask` 到 +60%（解释器） |
-| Windows ARM64 | (a) 加 20；如果以后真要窗口，先在这里做 | (a) | `[x27, w26, uxtw]` 每次访问 0–1 条额外指令，x26–x28 已经保留 |
+| Windows x64 | (a) 加 20 的推测和 worker 池；(c) WHP 可选；(b) 实验性：线性窗口（`X86_WINDOW_SLOT`，`ELFRUN_WINDOW=linear`），没有分块窗口 | (a) | 没有空闲的段寄存器：`reg` +20–41%，`regmask` 到 +60%（解释器，第 6 节）；已实现的 TEB 槽变体 `cpu.py-calls` +156%（第 15 节） |
+| Windows ARM64 | (a) 加 20；(b) 实验性：线性、4 GiB、分块窗口都接上了（`ELFRUN_WINDOW`），只编译链接过 | (a) | `[x27, w26, uxtw]` 每次访问 0–1 条额外指令，x26–x28 已经保留 |
 
 顺序：
 
@@ -458,3 +458,88 @@ x86-64 的翻译器（`arch/x86_64/window.c`）：GS 基址是窗口基址，gue
 2. **x86 的借用寄存器**：在块内做活跃性分析，借用之后会被整体写掉的寄存器，就不必保存和恢复；或者像第 4.2 节的 `reg` 变体那样保留一个寄存器。
 3. **小块的表成本（已做）**：建表和分配落点是与宿主无关的通用模块（`core/mm/guest_window.{h,c}`），宿主只提供几个原语（`GuestWindowHost`）。没有落点的块，表项是 2^55（宿主地址在 x86-64 上不规范，在 aarch64 上落在内核那一半，开着 TBI 也一样，访问必然出错；原来的 2^63 在开 TBI 的 aarch64 宿主上会访问到宿主自己的内存，见第 13 节）。表按页懒建：翻译出的代码读到还没建的页会出错，宿主就把整页在别处建好、原子换入，再重试。16 MiB 块的表原来要 128 MiB，现在比 1 GiB 块只多约 64 KiB；2 MiB 块也能用。落点按组预留（Linux 每次 64 GiB），这样 arena 外相邻的映射在宿主上也连续。
 4. **arm64 翻译器（已做，engine 也已接上）**：同一张表、同一个提供者，翻译成 `ubfx`/`ldr`/`add`（第 13 节）。engine 在 qemu-aarch64 下测过（`engine_window`）；macOS worker 只编译过，还没有在 Mac 上跑，也还没有性能数字。
+
+## 15. Windows 上的窗口（实验性，`ELFRUN_WINDOW`）
+
+两个 Windows worker 都能把进程的内存放进窗口，开关和语义与 Linux、macOS 一样，默认关闭。launcher 给 worker 的环境是空的，所以由 launcher 读 `ELFRUN_WINDOW`（以及 `_SIZE`、`_ARENA`、`_SHIFT`），作为 `WindowsWorkerOptions.window`（`linear:SIZE`、`chunked:ARENA:SHIFT`）交给 worker；fork 子进程从 `ForkProcess.window` 照样开窗口。命令行没有新选项。
+
+### 15.1 内存提供者（`host/win32/window_memory.{h,c}`，两个 worker 共用）
+
+- `GuestWindowHost` 的原语都在占位符上：整个窗口（线性窗口的大小，分块窗口的 arena 和每次 64 GiB 的落点组）一次用 `VirtualAlloc2(MEM_RESERVE | MEM_RESERVE_PLACEHOLDER)` 预留，对齐靠先多预留、再拆掉头尾。分块窗口的表页按视图的粒度（64 KiB）懒建：一个 section 先在别处映射、填满 `GUEST_WINDOW_NO_CHUNK`，再用 `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)` 一次换掉表里那一页的占位符，别的线程看到的要么是会出错的占位符，要么是整页。
+- guest 的映射仍由 `host/win32/memory.c` 管，没有再写一份：窗口模式下它的函数一律用 guest 地址，Win32 调用前换算成宿主地址（`host_of`），`next_run` 在窗口片段的边界处截断（块至少 2 MiB，一个粒度不会跨片段）。没有窗口时，“空闲地址空间”在窗口里就是窗口的占位符：私有映射的粒度用 `MEM_REPLACE_PLACEHOLDER` 换成 guest 的预留，共享映射的粒度合并成一个占位符再由视图替换；guest 交还的变回占位符（`MEM_PRESERVE_PLACEHOLDER`，大小必须写明，0 不行），能合并的和相邻占位符合并（同一次预留里的才能合并，跨预留的 wine 拒绝，不影响正确性）。`VirtualQuery` 分不出占位符和预留，所以由映像和 loader 的两张表说哪些是 guest 的。
+- loader 的内存（栈、vDSO，`windows_guest_alloc`）放在窗口的 arena 里，位置由 core 的 `mm_place_in` 按窗口布局算；fork 子进程在父进程的 guest 地址上重新预留并填内容（`windows_reserve_at`、`windows_copy_to_guest`）。execve 在旧映像旁边建新映像时，loader 不复用自己已有的预留（新 vDSO 曾落进旧 vDSO 的预留，跟着旧映像一起被释放）。
+- 测试：`tests/windows/test_window_{linear,chunked}.c` 在 wine 9.0 下通过（arena 内放置、mprotect、打洞、固定地址、共享视图、mremap、arena 外的块、loader 内存，以及 guest 交还的地址空间始终不是空闲的）。
+
+### 15.2 Windows ARM64（`worker/win32_aarch64.c`，只编译链接过）
+
+和 macOS AArch64 worker 一样：`AArch64ShadowHost.window` 决定翻译模式，x27 放窗口基址或 delta 表，线程 attach 之后才用 `aarch64_set_guest_sp` 设 SP；向量化异常处理补表页、把写监视的宿主地址换成 guest 地址，翻译代码的其他访问错误用 `aarch64_shadow_defer_fault` 留到安全点（x28 是线程状态），由 `raise_window_fault` 按 guest 地址归类为 `SEGV_MAPERR`/`SEGV_ACCERR`。这台机器上没有 Windows ARM64，check D 只能编译链接。
+
+### 15.3 Windows x64：TEB 槽变体（`X86_WINDOW_SLOT`）
+
+GS 是 TEB，没有设置 FS 基址的 API，所以 Linux 的 `gs:` 前缀用不了。第 4.2 节测过的 `reg`（保留 r15）的原型分支已经不在了；这次实现并测量的是 TEB 槽变体：窗口基址放在 TEB 的一个 TLS 槽里（`TlsAlloc` 的前 64 个槽在 `gs:[0x1480 + 8 * index]`），每个跑 guest 代码的线程先 `TlsSetValue`。翻译代码照旧经 GS 找线程状态（普通的 trampoline），内存操作数走分块窗口的那条路：借一个寄存器，delta 是一次 `mov r, gs:[slot]`（不查表，块号是空操作，reverse 是 `-base`）。由 `X86TranslateRequest.window_slot`/`X86ShadowHost.window_slot` 按宿主选择；Linux 的 GS 变体和普通模式的输出逐字节不变（`test_digest`）；`test_window` 的全部用例和 5000 条随机指令在槽模式下都与普通模式一致。共享翻译的指纹带上 `window_slot`，所以不同变体的翻译不会互相复用。分块窗口在 x64 Windows 上还没有：查表需要表基址和块号两个寄存器，现在拒绝（“a chunked guest window has no x86-64 variant on Windows yet”）。
+
+wine 9.0 下 `ELFRUN_WINDOW=linear`：smoke 279 项通过，失败的是已知的 5 项加上线性窗口固有的 `mmap-high-hint`、`mmap-high-noreplace`；dlopen、statwalk、isa、timers、xstate、fuse、unix、shm、spawn、cred、scope、两种 overlay 都通过；escape 除 `far_jmp_compat`（窗口里 32 位代码是 SIGILL）外都通过。fork、vfork+exec、execve、管道都能用（fork 仍是新宿主进程，窗口随子进程重建）。
+
+### 15.4 测量（交错，`taskset -c 2`，7 轮中位数）
+
+机器：Intel Xeon @ 2.10 GHz，4 核虚拟机，和其他任务共用；wine 9.0。程序：`membench`（qsort、链表追逐、哈希表、memcpy、字节读写，静态 musl），`tests/perf/calls.c`（静态 musl），宿主的 python3.12 跑 `tests/perf/pyloop.py`（glibc，动态链接），`gcc -O2 -c tests/perf/calls.c`。单位 ms。
+
+Windows x64 worker（wine 下），普通模式对 TEB 槽线性窗口：
+
+| 用例 | 普通 | 槽窗口 | 槽/普通 |
+| --- | ---: | ---: | ---: |
+| qsort | 252.4 | 478.3 | +90% |
+| 链表追逐 | 989.4 | 1025.3 | +4% |
+| 哈希表 | 119.0 | 122.7 | +3% |
+| memcpy | 64.3 | 96.3 | +50% |
+| 字节读写 | 196.0 | 278.3 | +42% |
+| cpu.fib | 32.1 | 30.9 | −4% |
+| cpu.dispatch | 264.0 | 275.3 | +4% |
+| cpu.interp | 210.9 | 285.1 | +35% |
+| cpu.unwind | 78.4 | 100.8 | +29% |
+| cpu.py-calls | 11.7 | 30.0 | +156% |
+| cpu.py-dicts | 109.2 | 245.9 | +125% |
+
+`gcc -O2 -c` 在 Windows worker 下两种模式都是 cc1 段错误（普通模式也一样，和窗口无关），没有数字。变异系数 0.08–0.32。
+
+同一台机器上 Linux x86-64 worker 的参照（原生运行，普通模式对 GS 线性窗口）：
+
+| 用例 | 原生 | 普通 | GS 窗口 | GS/普通 |
+| --- | ---: | ---: | ---: | ---: |
+| qsort | 209.0 | 236.4 | 332.1 | +41% |
+| 链表追逐 | 846.6 | 804.3 | 889.6 | +11% |
+| 哈希表 | 106.2 | 110.1 | 112.0 | +2% |
+| memcpy | 58.3 | 61.0 | 67.2 | +10% |
+| 字节读写 | 181.8 | 187.6 | 197.0 | +5% |
+| cpu.fib | 25.6 | 36.0 | 64.5 | +79% |
+| cpu.dispatch | 156.7 | 239.6 | 302.3 | +26% |
+| cpu.interp | 161.7 | 198.9 | 186.7 | −6% |
+| cpu.unwind | 62.6 | 87.9 | 168.3 | +92% |
+| cpu.py-calls | 6.6 | 9.1 | 13.9 | +53% |
+| cpu.py-dicts | 66.0 | 96.5 | 136.3 | +41% |
+| gcc -O2 -c | 78.0 | 347.5 | 372.8 | +7% |
+
+变异系数 0.05–0.37（gcc 最大）。这一轮里 GS 变体比第 14 节（另一台机器，取最小值）贵：fib、unwind 几乎全是 push/pop/call/ret，第 6.2 节已经看到它们在 `prefix` 下 +6–9%，这里非零的 GS 基址把每次 push/pop 的加载链拉长（第 6.4 节的约 1 个周期）。
+
+### 15.5 结论
+
+- TEB 槽变体在访存密集的代码上贵：CPython +125–156%，qsort +90%，和 Linux 上的分块窗口同一量级（第 14 节，`cpu.py-calls` +190%）。原因相同：每次访问借一个寄存器，要存、取、再取 TEB 槽，三次额外的内存访问压在依赖链上。
+- 第 4.2 节的 `reg`（保留 r15）在 CPython 上是 +20–22%、`cpu.interp` +41%，`[base+disp]` 不多指令。即使考虑到测量条件不同（另一台机器、基址为 0），差距也远大于噪声。**所以 x64 Windows 上更便宜的是 `reg`，TEB 槽不是赢家。** 槽变体留下来作为能跑的实现（正确性、迁移、内存提供者都由它验证过），不是性能上的选择。
+- 下一步，按顺序：(1) 在 x64 上实现 `reg` 变体（r15 保留，改名表，`X86_WINDOW_REG`），与槽变体在 wine 下交错对比，再决定默认；(2) 槽变体的便宜改进：块内活跃性分析，借用的寄存器在后面被整体写掉时不存不取（第 14 节第 2 项），对槽和分块窗口都有用；(3) x64 Windows 的分块窗口（槽里放表基址，需要第二个借用寄存器）。
+- 第 12 节的建议不变：Windows 的进程创建先靠 20 的推测和 worker 池；窗口在 Windows x64 上的每条指令税目前高于第 0 节的估计。
+
+### 15.6 快照跨模式、跨宿主
+
+快照只记 guest 状态（寄存器经 `GuestContext` 换成 guest 形式，内存按 guest 地址），所以窗口变体不进快照。`tests/migrate/run.sh`（check M）加了矩阵：Linux worker 的普通、线性（GS）、分块三种模式拍的快照在 Windows x64 worker 的普通、线性（槽）两种模式里恢复，Windows 的两种模式拍的在 Linux 的三种模式和 Windows 的另一种模式里恢复，计数从停下的地方接着走。不带窗口拍的快照，映射在 arena 的地址上（16–80 TiB），放不进 64 GiB 的线性窗口：恢复被拒绝，消息是 “a mapping of the snapshot lies outside the guest's window”，矩阵检查这条消息。wine 9.0 下 13 个格子全部通过：
+
+| 拍快照 → 恢复 | 结果 |
+| --- | --- |
+| Linux 普通 → Windows 普通 / Windows 线性 | 接着走 / 拒绝（窗口外） |
+| Linux 线性（GS）→ Windows 普通 / Windows 线性（槽） | 接着走 / 接着走 |
+| Linux 分块 → Windows 普通 / Windows 线性 | 接着走 / 接着走 |
+| Windows 普通 → Linux 普通 / 线性 / 分块 | 接着走 / 拒绝 / 接着走 |
+| Windows 普通 → Windows 线性 | 拒绝 |
+| Windows 线性（槽）→ Linux 普通 / 线性 / 分块 | 接着走 / 接着走 / 接着走 |
+| Windows 线性 → Windows 普通 | 接着走 |
+
+Linux 内部三种模式之间的矩阵在 `tests/linux/run.sh`（`shadow-snapshot-window-*`）。Windows x64 没有分块窗口，所以没有“恢复进 Windows 分块”这一列。
