@@ -213,8 +213,9 @@ int main(int argc, char **argv) {
     char worker[PATH_MAX];
     int error = worker_path(worker);
     if (error) return failed("resolve worker path", error);
-    if (argc == 4 && !strcmp(argv[1], "boot-darwin") && !strcmp(argv[2], "--rootfs"))
-        return instance_boot_darwin(worker, argv[3]);
+    if ((argc == 4 || (argc == 6 && !strcmp(argv[4], "--instance"))) &&
+        !strcmp(argv[1], "boot-darwin") && !strcmp(argv[2], "--rootfs"))
+        return instance_boot_darwin(worker, argv[3], argc == 6 ? argv[5] : NULL);
     if (argc >= 5 && (!strcmp(argv[2], "--rootfs") || !strcmp(argv[2], "--instance"))) {
         const char *control = !strcmp(argv[2], "--instance") ? argv[3] : NULL;
         const char *root = control ? NULL : argv[3];
@@ -253,7 +254,7 @@ int main(int argc, char **argv) {
             return run_standalone(worker, NULL, argv + 1, options, -1, NULL);
     }
     fputs("usage: elfrun run [--rootfs DIRECTORY | --instance CONTROL] ELF [ARG...]\n"
-          "       elfrun boot-darwin --rootfs DIRECTORY\n"
+          "       elfrun boot-darwin --rootfs DIRECTORY [--instance CONTROL]\n"
           "       elfrun instance --rootfs DIRECTORY [--home DIRECTORY] [--serial HOST GUEST]... [--darwin-external-root] CONTROL\n"
           "       elfrun serial-list\n"
           "       elfrun checkpoint --rootfs DIRECTORY SNAPSHOT -- ELF [ARG...]\n"

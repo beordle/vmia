@@ -198,6 +198,10 @@ uint32_t kernel_darwin_scanout_present(KernelTask *task, uint32_t id) {
     KernelObjectId previous = scanout->surface;
     scanout->surface = next;
     scanout->publisher = caller.identity;
+    scanout->pixel_offset = 2 * task->process->memory->page_size;
+    scanout->width = display.width;
+    scanout->height = display.height;
+    scanout->stride = display.bytes_per_row;
     kernel_ptable_unlock_word(&scanout->lock);
     kernel_object_inflight_drop(instance->objects, previous);
     kernel_instance_reap_surfaces(instance);

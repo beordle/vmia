@@ -142,6 +142,9 @@ void kernel_broker_socket_reap(KernelBrokerSockets *pins, struct KernelObjects *
 // RELEASE served in the broker's own process: what it lets go of when its copy of the instance's
 // state drops a message that carried a hold (a dead process's queue).
 int kernel_broker_hold_release(KernelBrokerHolds *holds, const KernelBrokerHost *host, void *context, int64_t id);
+// Fetch a descriptor from inside the broker after authorizing the caller.
+int kernel_broker_hold_fetch(KernelBrokerHolds *holds, const KernelBrokerHost *host, void *context,
+                             int64_t requester, int64_t id, int release, int64_t *handle);
 // Takes ownership of replacement on success and closes the previous handle.
 int kernel_broker_hold_replace(KernelBrokerHolds *holds, const KernelBrokerHost *host, void *context,
                                int64_t id, int64_t replacement);

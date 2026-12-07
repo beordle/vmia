@@ -1,5 +1,6 @@
 #include "instance.h"
 #include "../posix/ipc.h"
+#include "instance_control.h"
 #include "instance_jobs.h"
 #include "local_namespace.h"
 #include "process.h"
@@ -17,15 +18,13 @@
 #include <sys/socket.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-enum { REQUEST_MAGIC = 0x31464c45, START = 1, STOP = 2, CAMERA_ATTACH = 3, CAMERA_DETACH = 4,
+enum { START = 1, STOP = 2, CAMERA_ATTACH = 3, CAMERA_DETACH = 4,
        START_CHECKPOINT = 5, START_RESTORE = 6, INSTANCE_RESTORED = 7, CAPTURE_REJECTED = 8, START_FDS = 7,
        ARG_BYTES = 32768, ARG_LIMIT = 256, MEMBER_LIMIT = 64 };
 
-typedef struct { uint32_t magic, operation, options; } Request;
 typedef struct { int error, status; } Reply;
 typedef struct { pid_t leader; int lifetime, reply, exited; } Member;
 
@@ -47,34 +46,6 @@ static void interrupt(int signal) {
 static int failure(const char *message, int error) {
     fprintf(stderr, "elfrun: %s: %s\n", message, strerror(error));
     return 125;
-}
-
-static int control_socket(const char *path, int server) {
-    struct sockaddr_un address = {.sun_family = AF_UNIX};
-    size_t length = strlen(path) + 1;
-    if (length == 1 || length > sizeof(address.sun_path)) {
-        errno = length == 1 ? EINVAL : ENAMETOOLONG;
-        return -1;
-    }
-    memcpy(address.sun_path, path, length);
-    address.sun_len = (unsigned char)(offsetof(struct sockaddr_un, sun_path) + length);
-    int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
-    if (fd < 0) return -1;
-    int result = fcntl(fd, F_SETFD, FD_CLOEXEC);
-    if (!result && server) {
-        mode_t previous = umask(077);
-        result = bind(fd, (struct sockaddr *)&address, address.sun_len);
-        int error = errno;
-        umask(previous);
-        errno = error;
-    } else if (!result) {
-        result = connect(fd, (struct sockaddr *)&address, address.sun_len);
-    }
-    if (!result) return fd;
-    int error = errno;
-    close(fd);
-    errno = error;
-    return -1;
 }
 
 static int read_exact(int fd, void *buffer, size_t size, int positional) {
@@ -126,7 +97,7 @@ static int wait_for_reply(int peer, Reply *reply, const CheckpointRequest *check
 }
 
 static int transact(const char *control, unsigned op, FILE *args, const CheckpointRequest *checkpoint) {
-    int fd = control_socket(control, 0);
+    int fd = darwin_instance_control_socket(control, 0);
     if (fd < 0) return failure("connect to instance", errno);
     int peer[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, peer)) {
@@ -134,7 +105,7 @@ static int transact(const char *control, unsigned op, FILE *args, const Checkpoi
         close(fd);
         return failure("create instance reply channel", error);
     }
-    Request request = {REQUEST_MAGIC, op, args ? worker_options() : 0};
+    DarwinInstanceRequest request = {DARWIN_INSTANCE_MAGIC, op, args ? worker_options() : 0};
     int image = checkpoint ? checkpoint->image : -1;
     int gate = checkpoint ? checkpoint->worker_gate : -1;
     const int files[] = {peer[1], args ? fileno(args) : -1, STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO, image, gate};
@@ -259,8 +230,8 @@ static int spawn_member(Member *member, const char *worker, char *const args[], 
     return error;
 }
 
-static int start_member(Member *member, const char *worker, int broker, int fds[START_FDS], const Request *request,
-                        InstanceJobs *jobs) {
+static int start_member(Member *member, const char *worker, int broker, int fds[START_FDS],
+                        const DarwinInstanceRequest *request, InstanceJobs *jobs) {
     struct stat info;
     if (fstat(fds[1], &info)) return errno;
     if (!S_ISREG(info.st_mode) || info.st_size < 2 || info.st_size > ARG_BYTES) return EINVAL;
@@ -284,10 +255,10 @@ static int start_member(Member *member, const char *worker, int broker, int fds[
 }
 
 static void request_member(int control, const char *worker, int broker, Member *members, int *stop, InstanceJobs *jobs) {
-    Request request;
+    DarwinInstanceFrameRequest packet = {0};
     int fds[START_FDS];
     size_t count;
-    ssize_t size = ipc_receive(control, &request, sizeof(request), fds, START_FDS, &count, MSG_DONTWAIT);
+    ssize_t size = ipc_receive(control, &packet, sizeof(packet), fds, START_FDS, &count, MSG_DONTWAIT);
     if (size < 0 || !count) return;
     uid_t uid;
     gid_t gid;
@@ -295,8 +266,19 @@ static void request_member(int control, const char *worker, int broker, Member *
         for (size_t i = 0; i < count; ++i) close(fds[i]);
         return;
     }
+    DarwinInstanceRequest request = packet.request;
+    if (size == sizeof(packet) && request.magic == DARWIN_INSTANCE_MAGIC &&
+        request.operation == DARWIN_INSTANCE_DISPLAY_FRAME && count == 1 && !request.options && !packet.reserved) {
+        DarwinInstanceFrame frame = {0};
+        int file;
+        frame.error = instance_jobs_display_frame(jobs, packet.previous, &frame, &file);
+        ipc_send(fds[0], &frame, sizeof(frame), &file, file >= 0 ? 1 : 0, MSG_DONTWAIT);
+        if (file >= 0) close(file);
+        close(fds[0]);
+        return;
+    }
     int error = EINVAL;
-    if (size == sizeof(request) && request.magic == REQUEST_MAGIC) {
+    if (size == sizeof(request) && request.magic == DARWIN_INSTANCE_MAGIC) {
         if (request.operation == STOP && count == 1 && !request.options) {
             *stop = fds[0];
             return;
@@ -369,8 +351,7 @@ static void terminate_members(Member *members) {
 }
 
 static int serve_instance(const char *worker, const char *rootfs, const char *home, const char *path,
-                          const DarwinSerialConfig *serial, int external_darwin_root) {
-    int boot_darwin = path == NULL;
+                          const DarwinSerialConfig *serial, int external_darwin_root, int boot_darwin) {
     int streams[] = {-1, -1, -1};
     if (boot_darwin)
         for (int fd = 0; fd < 3; ++fd)
@@ -413,7 +394,7 @@ static int serve_instance(const char *worker, const char *rootfs, const char *ho
     struct sigaction stop_signal = {.sa_handler = interrupt}, child_signal = {.sa_handler = SIG_DFL};
     if (!error && (sigaction(SIGINT, &stop_signal, NULL) || sigaction(SIGTERM, &stop_signal, NULL) ||
                    sigaction(SIGCHLD, &child_signal, NULL))) error = errno;
-    if (!error && path && (control = control_socket(path, 1)) < 0) error = errno;
+    if (!error && path && (control = darwin_instance_control_socket(path, 1)) < 0) error = errno;
     Member members[MEMBER_LIMIT] = {0};
     if (!error && boot_darwin && !interrupted) {
         char *args[] = {(char *)worker, "/sbin/launchd", NULL};
@@ -442,15 +423,15 @@ static int serve_instance(const char *worker, const char *rootfs, const char *ho
     rootfs_destroy(&root);
     reply_and_close(stop, error, 0);
     if (error) return failure("serve instance", error);
-    if (boot_darwin) return boot_status >= 0 ? boot_status : 128 + interrupted;
+    if (boot_darwin && stop < 0) return boot_status >= 0 ? boot_status : 128 + interrupted;
     return 0;
 }
 
-int instance_boot_darwin(const char *worker, const char *rootfs) {
-    return serve_instance(worker, rootfs, NULL, NULL, NULL, 1);
+int instance_boot_darwin(const char *worker, const char *rootfs, const char *control) {
+    return serve_instance(worker, rootfs, NULL, control, NULL, 1, 1);
 }
 
 int instance_serve(const char *worker, const char *rootfs, const char *home, const char *path,
                    const DarwinSerialConfig *serial, int external_darwin_root) {
-    return serve_instance(worker, rootfs, home, path, serial, external_darwin_root);
+    return serve_instance(worker, rootfs, home, path, serial, external_darwin_root, 0);
 }

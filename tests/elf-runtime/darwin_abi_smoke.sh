@@ -40,11 +40,14 @@ mkdir -p "$2"
 out=$(cd "$2" && pwd -P)
 if [ "$mode" = boot-darwin ]; then
     log="$out/boot.log"
-    ELFRUN_TRACE=1 "$elfrun" boot-darwin --rootfs "$macos_root" </dev/null >"$log" 2>&1 &
+    instance=$(mktemp -d /tmp/vmia-darwin-boot.XXXXXX)
+    control="$instance/control"
+    ELFRUN_TRACE=1 "$elfrun" boot-darwin --rootfs "$macos_root" --instance "$control" </dev/null >"$log" 2>&1 &
     launcher=$!
     stop_boot() {
         kill -TERM "$launcher" 2>/dev/null || :
         wait "$launcher" || :
+        rmdir "$instance" || :
     }
     trap stop_boot EXIT
     trap 'exit 130' INT
@@ -54,6 +57,10 @@ if [ "$mode" = boot-darwin ]; then
         if grep -qxF 'elfrun Darwin init pid=1 path=/sbin/launchd' "$log" &&
            grep -qF 'Mach-O path=/usr/libexec/smd ' "$log" &&
            grep -qE '\(system/com\.apple\.xpc\.smd \[[0-9]+\]\).*Successfully spawned smd\[' "$log"; then
+            "$elfrun" instance-stop "$control"
+            wait "$launcher"
+            trap - EXIT
+            rmdir "$instance"
             printf 'Stock guest launchd[1] started com.apple.xpc.smd. See %s\n' "$log"
             exit 0
         fi
@@ -66,6 +73,7 @@ if [ "$mode" = boot-darwin ]; then
         boot_status=0
         wait "$launcher" || boot_status=$?
         trap - EXIT
+        rmdir "$instance" || :
         printf 'Darwin boot exited (%s) before starting com.apple.xpc.smd. See %s\n' "$boot_status" "$log" >&2
     fi
     exit 1

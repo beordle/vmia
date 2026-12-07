@@ -3,6 +3,7 @@
 
 #include "core/instance/process_table.h"
 #include "core/instance/broker.h"
+#include "instance_control.h"
 #include "serial.h"
 #include "tty_mode.h"
 #include <sys/types.h>
@@ -70,6 +71,7 @@ void instance_jobs_destroy(InstanceJobs *instance);
 void instance_jobs_reap(InstanceJobs *instance);
 int instance_jobs_start(InstanceJobs *instance, pid_t host, int32_t guest);
 int instance_jobs_camera(InstanceJobs *instance, int present);
+int instance_jobs_display_frame(InstanceJobs *instance, uint64_t previous, DarwinInstanceFrame *frame, int *file);
 void instance_jobs_serve(InstanceJobs *instance, const JobRequest *request, int reply, int argument);
 void instance_jobs_broker(InstanceJobs *instance, const KernelBrokerRequest *request, int reply, int argument);
 int instance_job_call(int broker, JobRequest request, int argument, JobReply *reply, int *file);

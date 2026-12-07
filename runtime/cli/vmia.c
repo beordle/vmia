@@ -170,6 +170,7 @@ static void usage(void) {
             "  vmia run [-it] [--rm] [-d] [--user UID[:GID]] [--allow-setuid] [--gui|--xvfb] [--name NAME] [-v HOST:GUEST[:ro|rw]] [-w DIR] [-e K=V] [--platform linux/arm64|linux/amd64] IMAGE [CMD...]\n"
             "  vmia exec [-it] [-w DIR] [-e K=V] CONTAINER CMD [ARG...]\n"
             "  vmia screenshot CONTAINER|XWD_FILE [OUT.png]\n"
+            "  vmia display CONTROL\n"
             "  vmia commit CONTAINER NEW_IMAGE\n"
             "  vmia ps [-a]\n"
             "  vmia stop CONTAINER [CONTAINER...]\n"
@@ -188,6 +189,7 @@ int main(int argc, char **argv) {
     if (strcmp(sub, "run") == 0) return cmd_run(argc - 2, argv + 2);
     if (strcmp(sub, "exec") == 0) return cmd_exec(argc - 2, argv + 2);
     if (strcmp(sub, "screenshot") == 0) return cmd_screenshot(argc - 2, argv + 2);
+    if (strcmp(sub, "display") == 0) return cmd_display(argc - 2, argv + 2);
     if (strcmp(sub, "commit") == 0) return cmd_commit(argc - 2, argv + 2);
     if (strcmp(sub, "ps") == 0) return cmd_ps(argc - 2, argv + 2);
     if (strcmp(sub, "stop") == 0) return cmd_stop(argc - 2, argv + 2);

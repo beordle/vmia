@@ -69,6 +69,8 @@ typedef struct {
     _Atomic uint32_t lock;
     KernelObjectId surface; // An instance-owned reference keeps the last frame after the publisher exits.
     uint64_t publisher;
+    uint64_t pixel_offset;
+    uint32_t width, height, stride;
 } KernelDarwinScanout;
 
 typedef struct Instance Instance;

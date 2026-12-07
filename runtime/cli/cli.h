@@ -62,5 +62,6 @@ int run_wait_pty(char *const argv[]);
 void *wayland_thread_fn(void *arg);
 void *gui_runner_thread_fn(void *arg);
 int cmd_screenshot(int argc, char **argv);
+int cmd_display(int argc, char **argv);
 
 #endif
