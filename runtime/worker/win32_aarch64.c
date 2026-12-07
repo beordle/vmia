@@ -216,13 +216,24 @@ static const KernelBlockHooks win_arm64_hooks = {
 // The engine's side of the kernel's memory calls (core/task/exec_hooks.h): guest code is data to the
 // host, and a change to guest memory drops the translations of its pages. Called with
 // win_engine.lock held, as every system call is.
-static void exec_no_op(void) {}
+static void exec_no_op(void *backend) { (void)backend; }
+
+static void exec_invalidate_code(void *backend, uint64_t start, size_t size) {
+    (void)backend;
+    aarch64_shadow_invalidate(start, size);
+}
+
+static size_t exec_copy_out_code(void *backend, const GuestMemory *memory, const GuestRegion *region,
+                                 GuestAddress dst, const void *src, size_t size) {
+    (void)backend;
+    return aarch64_shadow_copy_out(memory, region, dst, src, size);
+}
 
 static const ExecHooks win_exec_hooks = {
-    .invalidate = aarch64_shadow_invalidate,
+    .invalidate = exec_invalidate_code,
     .host_block = exec_no_op,
     .host_unblock = exec_no_op,
-    .copy_out = aarch64_shadow_copy_out,
+    .copy_out = exec_copy_out_code,
 };
 
 // ---- Program images (host/win32/image.h) -----------------------------------------------------------
@@ -617,7 +628,7 @@ static const WindowsSnapshotProcess snapshot_process = {
 // if it cannot.
 static int run_main_thread(WinThread *main_thread, const WindowsWorkerOptions *options) {
     if (!AddVectoredExceptionHandler(1, win_veh_handler)) return reject("cannot register the write-watch handler");
-    exec_hooks_set(&win_exec_hooks);
+    exec_hooks_set(&win_engine.image.memory, &win_exec_hooks, NULL);
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &main_thread->host,
                          THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION,
                          FALSE, 0))

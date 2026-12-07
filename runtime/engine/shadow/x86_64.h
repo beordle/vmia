@@ -109,7 +109,9 @@ enum { X86_CODE_COMMIT_STEP = 64 * 1024 };
 // writes and which are read-write and never executable. The engine writes code through another
 // view of the same memory (writable_code), at another address, which is never executable.
 typedef struct {
-    const GuestMemory *memory;
+    // The guest memory the engine runs code from: it sets its ExecHooks there
+    // (core/task/exec_hooks.h), through which the memory's changes reach it.
+    GuestMemory *memory;
     // Address space for a bank of translated code of `size` bytes at exactly `address`, or
     // anywhere when `address` is 0; NULL when that is not possible. It only needs to be reserved:
     // the engine commits what it uses (commit_code).
@@ -192,7 +194,7 @@ typedef struct {
     int trace;
 } X86ShadowHost;
 
-// Once per process, before any other call. Also registers this engine's ExecHooks
+// Once per process, before any other call. Also sets this engine's ExecHooks on host->memory
 // (core/task/exec_hooks.h); invalidation goes through them.
 // Fails when the host lacks what the instruction policy needs, or XSAVE (the guest's vector
 // state is kept with it). Once per process, which the engine's state starts in as static storage

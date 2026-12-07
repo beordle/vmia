@@ -35,6 +35,7 @@ typedef struct {
 } GuestRegion;
 
 struct KernelObjects;
+struct ExecHooks;
 
 typedef struct GuestMemory {
     // The instance's objects (core/instance/object.h), which the shared mappings of this memory hold; NULL
@@ -48,6 +49,10 @@ typedef struct GuestMemory {
     // Other mappings use the same address on both sides.
     uint64_t fixed_start, fixed_end;
     unsigned char *fixed_backing;
+    // What runs guest code from this memory, and its own first argument to each hook
+    // (core/task/exec_hooks.h, exec_hooks_set): NULL until one does.
+    const struct ExecHooks *exec;
+    void *exec_backend;
 } GuestMemory;
 
 typedef struct {

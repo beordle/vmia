@@ -139,7 +139,7 @@ void kernel_block_begin(KernelTask *task) {
     unsigned held = task->locks_held;
     task->locks_slept = held;
     if (!held) return;
-    exec_host_block();
+    exec_host_block(task->process->memory);
     task->locks_held = 0;
     drop(locks_of(task), held);
 }
@@ -152,7 +152,7 @@ void kernel_block_end(KernelTask *task) {
     if (!slept) return;
     take(locks_of(task), slept);
     task->locks_held = slept;
-    exec_host_unblock();
+    exec_host_unblock(task->process->memory);
 }
 
 void kernel_block_begin_current(void) { kernel_block_begin(kernel_current); }

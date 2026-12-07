@@ -185,12 +185,12 @@ static int64_t darwin_vfs_ppid(void) {
 }
 
 static void unlock_sockets(void) {
-    exec_host_block();
+    exec_host_block(task.memory);
     pthread_mutex_unlock(task.lock);
 }
 static void lock_sockets(void) {
     pthread_mutex_lock(task.lock);
-    exec_host_unblock();
+    exec_host_unblock(task.memory);
 }
 static void darwin_block_unlock(void *ctx) {
     (void)ctx;
@@ -348,13 +348,13 @@ static void catch_signal(int host, siginfo_t *info, void *context) {
 static int wait_signal(KernelProcess *waiting, uint32_t seen, int64_t *timeout_ns) {
     if (timeout_ns && *timeout_ns <= 0) return -LINUX_ETIMEDOUT;
     int64_t start = kernel_clock_monotonic_ns();
-    exec_host_block();
+    exec_host_block(task.memory);
     pthread_mutex_unlock(task.lock);
     int result = __ulock_wait2(UL_COMPARE_AND_WAIT, &waiting->signal_events, seen,
                                timeout_ns ? (uint64_t)*timeout_ns : 0, 0);
     int error = errno;
     pthread_mutex_lock(task.lock);
-    exec_host_unblock();
+    exec_host_unblock(task.memory);
     if (timeout_ns) *timeout_ns -= kernel_clock_monotonic_ns() - start;
     return result < 0 && error == ETIMEDOUT ? -LINUX_ETIMEDOUT : 0;
 }
@@ -1792,7 +1792,7 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
     };
     kernel_object_mapping_added(task.memory, mapping.object, permissions);
     // A new view of a shared object can write code the engine translated from another view.
-    if (is_shared) exec_invalidate((uintptr_t)address, size);
+    if (is_shared) exec_invalidate(task.memory, (uintptr_t)address, size);
     return (intptr_t)address;
 }
 
@@ -1872,7 +1872,7 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
                                         .object = mapping->object, .offset = mapping->offset};
     }
     void *address = guest_memory_data(task.memory, start);
-    exec_invalidate(start, size);
+    exec_invalidate(task.memory, start, size);
     int result;
     if (is_replace) {
         int mflags = MAP_FIXED | (change == MEMORY_REPLACE_SHARED ? MAP_SHARED : MAP_PRIVATE) |
@@ -1974,7 +1974,7 @@ static int64_t mremap_guest(const uint64_t args[6]) {
             if (rl < new_addr) updated[used++] = (GuestRegion){.start = {rl}, .size = new_addr - rl, .permissions = r.permissions};
             if (rh > d_end) updated[used++] = (GuestRegion){.start = {d_end}, .size = rh - d_end, .permissions = r.permissions};
         }
-        exec_invalidate(new_addr, a_new);
+        exec_invalidate(task.memory, new_addr, a_new);
         dest_ptr = darwin_guest_map((void *)(uintptr_t)new_addr, (size_t)a_new, PROT_READ | PROT_WRITE,
                                    MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0);
         if (dest_ptr == MAP_FAILED) {
@@ -2052,7 +2052,7 @@ static int64_t guest_madvise(uint64_t start, uint64_t size, uint64_t advice) {
                          (region.permissions & GUEST_WRITE ? PROT_WRITE : 0);
         // The range is private anonymous memory owned by this worker. Replace
         // it with zero-fill pages while preserving its existing access rights.
-        exec_invalidate(from, to - from);
+        exec_invalidate(task.memory, from, to - from);
         if (mmap(guest_memory_data(task.memory, from), to - from, protection,
                  MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED)
             return -darwin_linux_errno(errno);
@@ -2088,12 +2088,12 @@ static int64_t guest_nanosleep(uint64_t request, uint64_t remainder) {
     struct timespec delay = {time[0], time[1]}, left = {0, 0};
     int status, error;
     for (;;) {
-        exec_host_block();
+        exec_host_block(task.memory);
         pthread_mutex_unlock(task.lock);
         status = nanosleep(&delay, &left);
         error = errno;
         pthread_mutex_lock(task.lock);
-        exec_host_unblock();
+        exec_host_unblock(task.memory);
         if (!status || error != EINTR || kernel_signal_deliverable(kernel_current)) break;
         delay = left;
     }
@@ -2365,13 +2365,13 @@ static int sysv_open_backing(size_t total_size) {
 }
 
 static void sysv_unlock(void) {
-    exec_host_block();
+    exec_host_block(task.memory);
     pthread_mutex_unlock(task.lock);
 }
 
 static void sysv_lock(void) {
     pthread_mutex_lock(task.lock);
-    exec_host_unblock();
+    exec_host_unblock(task.memory);
 }
 
 static int sysv_map_add(uint64_t addr, uint64_t size, unsigned perms) {
@@ -2384,7 +2384,7 @@ static int sysv_map_add(uint64_t addr, uint64_t size, unsigned perms) {
 }
 
 static int sysv_map_remove(uint64_t addr, uint64_t size) {
-    exec_invalidate(addr, size);
+    exec_invalidate(task.memory, addr, size);
     size_t count = task.memory->region_count;
     size_t out = 0;
     uint64_t end = addr + size;
@@ -2478,12 +2478,12 @@ static int64_t guest_clock_nanosleep(uint64_t clk, uint64_t flags, uint64_t requ
     struct timespec delay = {(time_t)ds, (long)dn}, left = {0, 0};
     int status, syserr;
     for (;;) {
-        exec_host_block();
+        exec_host_block(task.memory);
         pthread_mutex_unlock(task.lock);
         status = nanosleep(&delay, &left);
         syserr = errno;
         pthread_mutex_lock(task.lock);
-        exec_host_unblock();
+        exec_host_unblock(task.memory);
         if (!status || syserr != EINTR || kernel_signal_deliverable(kernel_current)) break;
         delay = left;
     }
@@ -2551,11 +2551,11 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     case GUEST_GETRUSAGE: return guest_getrusage((int32_t)args[0], args[1]);
     case GUEST_FUTEX: return futex_guest(kernel_task, args);
     case GUEST_YIELD:
-        exec_host_block();
+        exec_host_block(task.memory);
         pthread_mutex_unlock(task.lock);
         sched_yield();
         pthread_mutex_lock(task.lock);
-        exec_host_unblock();
+        exec_host_unblock(task.memory);
         return 0;
     case GUEST_PIPE: return pipe_guest(kernel_task->syscall_host->files, args[0], args[1]);
     case GUEST_MMAP:

@@ -361,7 +361,7 @@ void darwin_x86_fault_context(GuestContext *regs, const X86ShadowSignal *event) 
     x86_shadow_fault_context(regs, event);
 }
 
-const char *darwin_x86_shadow_init(const GuestMemory *memory, const X86InsnPolicy *policy) {
+const char *darwin_x86_shadow_init(GuestMemory *memory, const X86InsnPolicy *policy) {
     int plain_xsave = check_rosetta_xstate();
     host_interrupted = 0;
     if (pthread_key_create(&state_key, NULL) || state_key > INT32_MAX / sizeof(void *) ||

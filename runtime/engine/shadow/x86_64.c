@@ -562,9 +562,9 @@ static int exec_region(uint64_t guest_rip, size_t *avail_bytes, unsigned *perms_
     return 1;
 }
 
-static void invalidate_range(uint64_t start, size_t size);
+static void invalidate_range(void *backend, uint64_t start, size_t size);
 
-static void no_op(void) {}
+static void no_op(void *backend) { (void)backend; }
 
 // The XSAVE components the engine keeps for guest code while its own C code runs: x87, SSE, AVX
 // and AVX-512, as far as the host OS enabled them (XCR0). Requires at least the legacy
@@ -675,7 +675,7 @@ int x86_shadow_init(const X86ShadowHost *host) {
         .host_block = no_op,
         .host_unblock = no_op,
     };
-    exec_hooks_set(&hooks);
+    exec_hooks_set(engine.host.memory, &hooks, NULL);
     return 0;
 }
 
@@ -2398,7 +2398,8 @@ size_t x86_shadow_compat_mapping_changes(uint64_t *epoch, X86CompatMappingChange
 
 // Native translations only derive from executable memory. The compatibility CPU also
 // caches data mappings and must retire any cached mapping overlapping a guest change.
-static void invalidate_range(uint64_t start, size_t size) {
+static void invalidate_range(void *backend, uint64_t start, size_t size) {
+    (void)backend;
     if (engine.host.run_compat && size && start < COMPAT_ADDRESS_LIMIT) {
         uint64_t end = size < COMPAT_ADDRESS_LIMIT - start ? start + size : COMPAT_ADDRESS_LIMIT;
         lock_engine(NULL);
