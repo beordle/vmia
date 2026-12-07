@@ -70,7 +70,7 @@ static int install_policy(const char *directory) {
     char source[4096];
     int length = snprintf(source, sizeof(source),
         "(version 1) (allow default) (allow file-write-setugid) "
-        "(deny ipc-sysv* file-search system-kas-info appleevent-send authorization-right-obtain job-creation) "
+        "(deny ipc-sysv* file-search system-kas-info appleevent-send authorization-right-obtain job-creation pseudo-tty) "
         "(deny user-preference*) "
         "(allow user-preference-read (preference-domain \"com.vmia.read\")) "
         "(deny managed-preference-read) "
@@ -86,6 +86,7 @@ static int install_policy(const char *directory) {
         "(deny file-write-create (subpath \"%s/create-blocked\")) "
         "(deny file-write-create (require-all (subpath \"%s/typed\") (vnode-type REGULAR-FILE))) "
         "(deny file-write-data file-map-executable (subpath \"%s/write-blocked\")) "
+        "(deny file-write-data (literal \"/dev/pts/ptmx\")) "
         "(deny file-write-mode file-write-owner file-write-times file-ioctl (subpath \"%s/metadata-blocked\")) "
         "(deny system-fsctl (fsctl-command (_IO \"J\" 106))) "
         "(deny file-write-mode (literal \"%s/meta-mode-only\")) "
@@ -611,6 +612,10 @@ int main(int argc, char **argv) {
     }
     if (kill(getpid(), 0) || kill(getppid(), 0) != -1 || errno != EPERM) return 4;
     if (verify_sysv_denied()) return 6;
+    // A denied Darwin PTY extension does not deny opening the guest device.
+    int terminal = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (terminal < 0 || close(terminal) ||
+        open("/dev/pts/ptmx", O_RDWR | O_NOCTTY | O_NONBLOCK) != -1 || errno != EPERM) return 8;
     int fd = open("write-blocked/keep", O_RDONLY);
     if (fd < 0 || mmap(NULL, (size_t)getpagesize(), PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0) != MAP_FAILED ||
         errno != EPERM || close(fd)) return 1;

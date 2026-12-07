@@ -161,7 +161,9 @@ static int terminal_flags(int fd, uint64_t kflags) {
     return 0;
 }
 
-static const uint64_t TERMINAL_FLAGS = KOPEN_ACCMODE | KOPEN_NOCTTY | KOPEN_NONBLOCK | KOPEN_LARGEFILE | KOPEN_CLOEXEC;
+// The device names handled here identify terminal nodes directly. They cannot be symbolic links.
+static const uint64_t TERMINAL_FLAGS =
+    KOPEN_ACCMODE | KOPEN_NOCTTY | KOPEN_NONBLOCK | KOPEN_NOFOLLOW | KOPEN_LARGEFILE | KOPEN_CLOEXEC;
 
 // A new open file of terminal `number`'s slave side, which becomes the caller's controlling
 // terminal unless it is write-only or KOPEN_NOCTTY says otherwise.
