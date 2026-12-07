@@ -296,14 +296,28 @@ static int emit_rsp_fast(X86Emit *e, const unsigned char *raw, const X86Decoded 
     return 0;
 }
 
+static int emit_lea_based(X86Emit *e, const unsigned char *raw, const X86Decoded *d, unsigned reg);
+
 // LEA based on RSP computes from the guest's stack pointer: reg = the guest's RSP, then the LEA with
 // reg as its base. 0 when it cannot (reg is the index; reg is RSP itself, which runs as it is).
 static int emit_lea_from_rsp(X86Emit *e, const unsigned char *raw, const X86Decoded *d) {
     unsigned reg = modrm_reg(d);
     unsigned index = ((d->sib >> 3) & 7u) | (d->ext & 2u) << 2;
-    int has_index = index != RSP;
-    if (has_index && index == reg) return 0;
+    if (index != RSP && index == reg) {
+        // The guest's RSP in a borrowed register, the LEA with that as its base, and the register back.
+        unsigned tmp = pick_free_tmp(named_gprs(d), can_use_r8_r15(d));
+        emit_rsp_slot(e, 0x89u, tmp, SLOT0);
+        x86_window_guest_rsp(e, tmp, 0);
+        if (!emit_lea_based(e, raw, d, tmp)) return 0;
+        emit_rsp_slot(e, 0x8bu, tmp, SLOT0);
+        return 1;
+    }
     x86_window_guest_rsp(e, reg, 0);
+    return emit_lea_based(e, raw, d, reg);
+}
+
+// The LEA, based on RSP, with `base` as its base instead. 0 when it cannot.
+static int emit_lea_based(X86Emit *e, const unsigned char *raw, const X86Decoded *d, unsigned reg) {
     unsigned char bytes[MAX_INSN];
     memcpy(bytes, raw, d->len);
     // The SIB's base becomes reg (REX.B its high bit); [rbp] and [r13] as a base need a displacement.
@@ -355,6 +369,9 @@ static X86WindowResult emit_string(X86Emit *e, const unsigned char *raw, const X
 
 X86WindowResult x86_window_emit(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t guest_next_rip) {
     if (!d->has_vex && d->map == 0 && d->opcode == 0xc9u) { // leave: mov rsp, rbp; pop rbp
+        if (d->has_66) return X86_WINDOW_UNSUPPORTED;      // the 16-bit one: mov sp, bp; pop bp
+        for (size_t i = 0; i < d->prefix_end; ++i)
+            if (raw[i] == 0xf0u) return X86_WINDOW_PLAIN; // LOCK: #UD, as the CPU raises it (the others do nothing)
         emit_set_rsp(e, 5, 0);
         eb(e, 0x5du);
         return X86_WINDOW_EMITTED;
