@@ -76,7 +76,7 @@ typedef struct {
     // The host's handle of the image file (MmSource.host_file: what a private mapping of it maps),
     // -1 for none (kernel_imagefs_init): with one, a regular file's bytes are that file's from their
     // offset (KernelFileOps.backing), which the loader maps instead of copying where they lie as its
-    // host maps (core/mm/image.h). The host sets it after kernel_imagefs_init, and keeps it open while
+    // host maps (core/task/image.h). The host sets it after kernel_imagefs_init, and keeps it open while
     // the file system is mounted.
     int64_t host_file;
 } KernelImageFs;

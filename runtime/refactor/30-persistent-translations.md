@@ -141,12 +141,12 @@ AOT 失败在三件事上（17-persistent-shadow.md 第 0 节）：整镜像翻�
 | `engine/shadow/x86_64_share.{h,c}` | 导出和导入（`x86_share_export`、`x86_share_import`）：只读写一段内存，不碰文件；导出只含有 `X86_SHARE_PERSISTENT` 标志的区域和它们的块项 |
 | `engine/shadow/x86_64_cache.{h,c}` | 文件格式（`X86CacheHeader`）、头部校验、载入（代码直接读进银行、重建索引、填单元格模板）、存盘的条件（增长、上限）和持锁写出：与宿主无关，I/O 由宿主给的读写函数做 |
 | `engine/shadow/x86_64.c` | 映像区域的身份改成文件身份，并带上可持久标志（第 3.2 节）；文件区域（worker 只报宿主文件）总是可持久 |
-| `core/mm/image.{h,c}` | 映像表的槽位记下 `persistent`（映像的文件是宿主文件，`guest_resource_host_file`），`kernel_image_identity` 按对象键取它的 `KernelImageKey` |
+| `core/task/image.{h,c}` | 映像表的槽位记下 `persistent`（映像的文件是宿主文件，`guest_resource_host_file`），`kernel_image_identity` 按对象键取它的 `KernelImageKey` |
 | 宿主（`host/linux/shadow_x86_64.c`；Windows 的 worker 只提供映像身份，存取还没做） | 缓存目录、构建身份（`/proc/self/exe` 的 stat）、文件名、`read`、临时文件和 `rename`、30 天清理；`linux_shadow_share_reserve` 之后载入，pid 1 的 `exit_process` 存盘 |
 
 ## 9. 实现和测量（Linux）
 
-代码：`engine/shadow/x86_64_cache.{h,c}`、`engine/shadow/x86_64_share.{h,c}`（导出、导入）、`engine/shadow/x86_64.c`（映像区域的身份）、`core/mm/image.{h,c}`（`kernel_image_identity`）、`host/linux/shadow_x86_64.c`（"Kept for later instances"一节）、`worker/linux_x86_64.c`（`exit_process`）。测试：`tests/arch/x86_64/test_share_cache.c`（往返、增长门槛、上限、别的构建、别的基址、截断、谎报代码量），`tests/linux/run.sh` 的 `shadow-cache-*`（冷、热、库被换名覆盖、库被就地重写、缓存截断、三个实例同时运行）；其余测试用 `ELFRUN_CACHE_DIR=` 关掉缓存，统计照旧确定。`tests/perf` 的 vmia 用每次运行自己的缓存目录，预热那一轮填满它（`runners.py`）。`ELFRUN_SHADOW_TRACE` 打印载入和存盘各一行。
+代码：`engine/shadow/x86_64_cache.{h,c}`、`engine/shadow/x86_64_share.{h,c}`（导出、导入）、`engine/shadow/x86_64.c`（映像区域的身份）、`core/task/image.{h,c}`（`kernel_image_identity`）、`host/linux/shadow_x86_64.c`（"Kept for later instances"一节）、`worker/linux_x86_64.c`（`exit_process`）。测试：`tests/arch/x86_64/test_share_cache.c`（往返、增长门槛、上限、别的构建、别的基址、截断、谎报代码量），`tests/linux/run.sh` 的 `shadow-cache-*`（冷、热、库被换名覆盖、库被就地重写、缓存截断、三个实例同时运行）；其余测试用 `ELFRUN_CACHE_DIR=` 关掉缓存，统计照旧确定。`tests/perf` 的 vmia 用每次运行自己的缓存目录，预热那一轮填满它（`runners.py`）。`ELFRUN_SHADOW_TRACE` 打印载入和存盘各一行。
 
 测量（同一台 4 核虚拟机，`perf stat -r 15` 的墙钟，毫秒，三轮）：
 

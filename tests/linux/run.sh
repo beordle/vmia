@@ -63,6 +63,7 @@ sh "$runtime/tools/build_linux.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/step.c" -o "$out/step"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/tmpfile.c" -o "$out/tmpfile"
 "${CC:-cc}" -O1 "$here/copy.c" -o "$out/copy"
+"${CC:-cc}" -O1 "$here/timers.c" -o "$out/timers"
 # Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
 # Process creation under load: fork, exec, vfork and posix_spawn, many times over.
@@ -434,6 +435,11 @@ expect "shadow-jit-burst" 0 timeout 120 "$worker" "$out/jit" burst
 expect_line "shadow-jit-burst" stdout 'ok burst 2000'
 expect "shadow-jit-dual" 0 timeout 120 "$worker" "$out/jit" dual 5000
 expect_line "shadow-jit-dual" stdout 'ok dual 5000'
+# More blocks than the lookup table holds, translated while three threads call ones already run:
+# the misses look in the block buckets without the engine's lock while they double.
+expect "shadow-jit-grow" 0 timeout 120 env ELFRUN_SHADOW_STATS=1 "$worker" "$out/jit" grow
+expect_line "shadow-jit-grow" stdout 'ok grow 200000'
+expect_line "shadow-jit-grow" stderr '.* bucket_bytes=2097152 .*'
 
 # The host's own programs, through its dynamic linker.
 expect "shadow-host-echo" 0 "$worker" /bin/echo dynamic echo
@@ -554,7 +560,7 @@ for cpu in '' x86-64-v2; do
 done
 # Random 32-bit code (tests/linux/compat_fuzz.c): registers, flags, x87 and vector state, memory and
 # the signals it raises, against the host kernel's, case by case, with the vector instructions the
-# host's CPU has. Not yet: INT 0x80 system calls other than set_thread_area (int80). Code that writes
+# host's CPU has: the guest is shown the host's CPU (ELFRUN_CPU=host), not the default baseline. Not yet: INT 0x80 system calls other than set_thread_area (int80). Code that writes
 # itself also on pages written over and over (slots=4), which would be checked (engine/shadow/watch.h)
 # if it did not write the rest of the block it runs in.
 fuzz_isa=sse
@@ -570,7 +576,7 @@ for fuzz in "shadow-compat-fuzz seed=1 count=400 isa=$fuzz_isa skip=int80,xsave"
     test_name=$1
     shift
     expect "$test_name-native" 0 "$out/compat_fuzz" "$@"
-    expect "$test_name" 0 "$worker" "$out/compat_fuzz" "$@"
+    expect "$test_name" 0 env ELFRUN_CPU=host "$worker" "$out/compat_fuzz" "$@"
     if selected "$test_name" && ! cmp -s "$out/$test_name-native.out" "$out/$test_name.out"; then
         printf '%s: FAILED (output differs from the host kernel'"'"'s)\n' "$test_name"
         diff "$out/$test_name-native.out" "$out/$test_name.out" | head -n 10 | sed 's/^/    /'
@@ -600,6 +606,19 @@ fi
 # copy_file_range, sendfile and posix_fadvise (tests/linux/copy.c) as the host kernel answers them,
 # on a host directory (whose files the host copies between) and on the instance's /tmp (tmpfs).
 rm -rf "$out/copy-native" "$out/copy-host" && mkdir -p "$out/copy-native" "$out/copy-host"
+# The real interval timer (alarm, setitimer, getitimer) and the CPU times (times, getrusage)
+# (tests/linux/timers.c) as the host kernel reports them.
+expect shadow-timers-native 0 "$out/timers"
+expect shadow-timers 0 "$worker" "$out/timers"
+if selected shadow-timers && ! cmp -s "$out/shadow-timers-native.out" "$out/shadow-timers.out"; then
+    printf 'shadow-timers: FAILED (output differs from the host kernel'"'"'s)\n'
+    diff "$out/shadow-timers-native.out" "$out/shadow-timers.out" | head -n 10 | sed 's/^/    /'
+    failed="$failed shadow-timers-output"
+fi
+# A fixed-address program (ET_EXEC) changes its own image's protection and grows its brk heap.
+expect shadow-fixed-image-native 0 "$out/smoke" fixed-image
+expect shadow-fixed-image 0 "$worker" "$out/smoke" fixed-image
+expect_line shadow-fixed-image stdout PASSED
 expect shadow-copy-native 0 "$out/copy" "$out/copy-native"
 expect shadow-copy 0 "$worker" "$out/copy" "$out/copy-host"
 expect shadow-copy-tmpfs 0 "$worker" "$out/copy" /tmp
@@ -1158,6 +1177,24 @@ touch "$out/$test_name.go"
 expect "$test_name" 0 "$worker" --restore "$out/$test_name.snap"
 expect_line "$test_name" stdout 'capacity after restore: read 4096, write 4096'
 expect_line "$test_name" stdout PASSED
+# An open file of a host directory that the restore binds anew, as another host binds the same
+# directory: here a copy, whose files have other device and inode numbers. The file is found by its
+# path, at its offset. In the directory it was taken in, a file replaced since is refused.
+test_name=shadow-snapshot-rebound
+rebound=$out/rebound
+rm -rf "$rebound" && mkdir -p "$rebound/a" && cp "$out/snapshot" "$rebound/a/snapshot"
+snapshot_run "$test_name" ready env ELFRUN_CPU=x86-64-v2 ELFRUN_ROOT="$rebound/a" "$worker" /snapshot open-file /log /go
+if selected "$test_name"; then cp -a "$rebound/a" "$rebound/b" && touch "$rebound/b/go"; fi
+expect "$test_name" 0 env ELFRUN_ROOT="$rebound/b" "$worker" --restore "$out/$test_name.snap"
+expect_line "$test_name" stdout PASSED
+if selected "$test_name" && [ "$(cat "$rebound/b/log" 2>/dev/null)" != "$(printf 'before\nafter')" ]; then
+    printf '%s: FAILED (the file holds something else)\n' "$test_name"
+    failed="$failed $test_name-file"
+fi
+test_name=shadow-snapshot-replaced
+if selected "$test_name"; then cp "$rebound/a/log" "$rebound/a/log.new" && mv "$rebound/a/log.new" "$rebound/a/log"; fi
+expect "$test_name" 125 env ELFRUN_ROOT="$rebound/a" "$worker" --restore "$out/shadow-snapshot-rebound.snap"
+expect_line "$test_name" stderr '.*: the open file /log changed identity'
 # A signal frame on the stack at the snapshot: the restored process returns through it with the
 # layout of the CPU it was saved with, not the restoring worker's (the host's).
 if [ "$host_v3" = 1 ]; then

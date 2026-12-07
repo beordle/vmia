@@ -9,6 +9,8 @@
 #include "darwin_guest.h"
 #include "checkpoint_memory.h"
 #include "darwin_file.h"
+#include "../posix/interval_timer.h"
+#include "../posix/usage.h"
 #include "fixed_native.h"
 #include "guest_futex.h"
 #include "guest_services.h"
@@ -1274,15 +1276,9 @@ static int wait4_sample_owned(KernelTask *caller, int32_t owner, int pid, int fl
 }
 
 static int copy_guest_rusage(uint64_t address, const struct rusage *ru) {
-    int64_t usage[18] = {
-        ru->ru_utime.tv_sec, ru->ru_utime.tv_usec,
-        ru->ru_stime.tv_sec, ru->ru_stime.tv_usec,
-        ru->ru_maxrss / 1024, ru->ru_ixrss, ru->ru_idrss, ru->ru_isrss,
-        ru->ru_minflt, ru->ru_majflt, ru->ru_nswap,
-        ru->ru_inblock, ru->ru_oublock, ru->ru_msgsnd, ru->ru_msgrcv,
-        ru->ru_nsignals, ru->ru_nvcsw, ru->ru_nivcsw,
-    };
-    return guest_copy_out(task.memory, address, usage, sizeof(usage)) ? -LINUX_EFAULT : 0;
+    KernelRusage usage;
+    host_rusage_to_kernel(ru, &usage);
+    return guest_copy_out(task.memory, address, &usage, sizeof(usage)) ? -LINUX_EFAULT : 0;
 }
 
 static int wait_selects_native_children(uint32_t options) {
@@ -2363,12 +2359,11 @@ static int64_t guest_clock_nanosleep(uint64_t clk, uint64_t flags, uint64_t requ
     return !status ? 0 : -darwin_linux_errno(syserr);
 }
 
-static int64_t guest_getrusage(int32_t who, uint64_t addr) {
-    int dwho;
-    if (who == 0) dwho = RUSAGE_SELF;
-    else if (who == -1) dwho = RUSAGE_CHILDREN;
-    else if (who == 1) dwho = RUSAGE_SELF; // RUSAGE_THREAD approximated by RUSAGE_SELF on Darwin
-    else return -LINUX_EINVAL;
+// KernelHostUsage: the host's own; a thread's is the process's (Darwin keeps none per thread here);
+// the children's, in an instance, what core counted of them as well as the host's.
+static int guest_usage(KernelTask *caller, int who, KernelRusage *out) {
+    (void)caller;
+    int dwho = who == KERNEL_RUSAGE_CHILDREN ? RUSAGE_CHILDREN : RUSAGE_SELF;
     struct rusage ru;
     memset(&ru, 0, sizeof(ru));
     if (getrusage(dwho, &ru) < 0) return -darwin_linux_errno(errno);
@@ -2381,7 +2376,8 @@ static int64_t guest_getrusage(int32_t who, uint64_t addr) {
                                        + self.children_system_ns);
         }
     }
-    return copy_guest_rusage(addr, &ru);
+    host_rusage_to_kernel(&ru, out);
+    return 0;
 }
 
 // futex, its waiters known by tid, so that a signal for one interrupts its wait (darwin_guest_kick).
@@ -2421,7 +2417,6 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     case GUEST_NANOSLEEP: return guest_nanosleep(args[0], args[1]);
     case GUEST_CLOCK_NANOSLEEP: return guest_clock_nanosleep(args[0], args[1], args[2], args[3]);
     case GUEST_MSYNC: return guest_msync(args[0], args[1], args[2]);
-    case GUEST_GETRUSAGE: return guest_getrusage((int32_t)args[0], args[1]);
     case GUEST_FUTEX: return futex_guest(kernel_task, args);
     case GUEST_YIELD:
         exec_host_block();
@@ -2494,6 +2489,10 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     case GUEST_WAIT: return wait_guest(fd, args[1], (uint32_t)args[2], args[3]);
     case GUEST_WAITID: return waitid_guest(kernel_task, args);
     case GUEST_ITIMER: {
+        // ITIMER_REAL and alarm as every worker answers them (core/task/clock.h); the virtual and
+        // profiling timers, which only this worker has, from the host's own.
+        if (args[0] == KERNEL_ITIMER_ALARM || (int32_t)args[1] == 0)
+            return kernel_itimer_guest(kernel_task, args, host_real_itimer);
         int is_set = (int)args[0];
         int which = (int)(int32_t)args[1];
         if (which < 0 || which > 2) return -LINUX_EINVAL;
@@ -2575,6 +2574,7 @@ static int64_t map_file(KernelTask *caller, const GuestFdResource *file, const u
 }
 
 GuestHost darwin_guest_host = {
+    .usage = guest_usage,
     .files = &task.files, .kernel_files = &task.kernel_files, .operation = operation, .events = &host_events,
     .native_memfd = 1, .map_file = map_file,
 };

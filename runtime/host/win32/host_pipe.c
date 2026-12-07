@@ -136,7 +136,9 @@ int windows_snapshot_session_pipe(KernelSnapshotRestore *restore, const KernelSn
     uint64_t id = record->pipe & (UINT64_MAX >> 1);
     if (record->size || !id || id > restore->session->objects || restore->session->object[id - 1].type != SNAPSHOT_OBJECT_PIPE)
         return -LINUX_EINVAL;
-    WindowsCheckpointPipe *pipe = &windows_checkpoint->pipes[id - 1];
+    WindowsCheckpoint *checkpoint = restore->host; // the session's staging area (windows_snapshot_restore)
+    if (!checkpoint) return -LINUX_EINVAL;
+    WindowsCheckpointPipe *pipe = &checkpoint->pipes[id - 1];
     if (!pipe->restored_key) {
         SnapshotReader payload = restore->session->object[id - 1].record;
         uint32_t size = snapshot_get_u32(&payload);

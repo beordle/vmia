@@ -2149,7 +2149,7 @@ int kernel_file_stat(const GuestFileDescription *file, KernelStat *out) {
 
 int kernel_file_load(GuestFileDescription *file, KernelFileBytes *bytes) {
     *bytes = (KernelFileBytes){0};
-    // Before the stat: a write after it then comes after this time (core/mm/image.h).
+    // Before the stat: a write after it then comes after this time (core/task/image.h).
     int64_t read_ns = kernel_clock_realtime_ns();
     const GuestFdResource *resource = guest_file_resource(file);
     KernelStat status;

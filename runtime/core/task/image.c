@@ -1,4 +1,4 @@
-#include "core/mm/image.h"
+#include "core/task/image.h"
 #include "core/errno_map.h"
 #include "core/fd/sys_file.h"
 #include "core/host_memory.h"

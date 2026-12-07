@@ -449,6 +449,9 @@ const char *windows_snapshot_restore_member(HANDLE file, unsigned index, const W
         .host_kind_count = sizeof(windows_file_snapshot_kinds) / sizeof(windows_file_snapshot_kinds[0]),
         .remap = remap, .thread = thread, .session = grouped ? &session : NULL,
         .share_file = grouped ? share_description : NULL,
+        // A session's members stage what they share in the instance (WindowsCheckpoint): the host
+        // file kinds' restores find it here (windows_snapshot_session_pipe).
+        .host = grouped ? windows_checkpoint : NULL,
         .process_host = GetCurrentProcessId(),
         .required_pid = grouped ? (int32_t)session.member[index].pid : 0};
     if (grouped && index) {

@@ -21,7 +21,7 @@
 #include "core/event/kernel_lock.h"
 #include "core/instance/code_share.h"
 #include "core/instance/process_table.h"
-#include "core/mm/image.h"
+#include "core/task/image.h"
 #include "../../engine/shadow/x86_64_cache.h"
 #include "core/mm/mm.h"
 #include "core/task/task.h"

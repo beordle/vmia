@@ -55,7 +55,7 @@ int kernel_files_open(KernelFiles *files, const char *path, uint64_t kflags, Gue
 
 // The whole contents of a file that execve loads: a view the host mapped (KernelFileOps.view),
 // or a copy. Read-only either way. With what the file was before any of it was read: its stat,
-// and the host's wall clock taken just before that stat, by which core/mm/image.h tells whether
+// and the host's wall clock taken just before that stat, by which core/task/image.h tells whether
 // the bytes are still the file's.
 typedef struct {
     const unsigned char *data;

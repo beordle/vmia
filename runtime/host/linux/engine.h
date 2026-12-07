@@ -96,7 +96,7 @@ typedef struct {
     struct KernelCodeShareArea *code_share_area;
     struct KernelProcessTable *processes;
     // The instance, whose image table names the program images whose code is shared
-    // (core/mm/image.h, kernel_image_identity).
+    // (core/task/image.h, kernel_image_identity).
     struct Instance *instance;
 } LinuxEngineConfig;
 

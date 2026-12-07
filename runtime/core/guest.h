@@ -27,7 +27,7 @@ typedef struct {
     // A shared mapping (GUEST_SHARED) of an object of the instance (core/instance/object.h): shared
     // anonymous memory, a tmpfs file, a host file; and the offset in it of `start`. What a shared
     // futex's key is (core/event/futex.h), and what a snapshot records of a tmpfs file's mapping. For
-    // a private mapping, the program image its pages started as (core/mm/image.h), which only says
+    // a private mapping, the program image its pages started as (core/task/image.h), which only says
     // who holds the image: its pages are the process's own as any private mapping's. None, and 0,
     // for every other mapping, and where the memory has no objects (GuestMemory.objects).
     KernelObjectId object;
@@ -122,7 +122,7 @@ typedef enum {
     GUEST_PIPE, GUEST_FORK, GUEST_EXECVE, GUEST_WAIT, GUEST_WAITID, GUEST_PTRACE,
     GUEST_GETPPID, GUEST_SIGNALFD,
     GUEST_SET_ROBUST_LIST, GUEST_GET_ROBUST_LIST, GUEST_RLIMIT, GUEST_ITIMER,
-    GUEST_FCHOWN, GUEST_FCHOWNAT, GUEST_GETRUSAGE, GUEST_MSYNC,
+    GUEST_FCHOWN, GUEST_FCHOWNAT, GUEST_MSYNC,
     GUEST_GETCWD, GUEST_CHDIR, GUEST_GETDENTS, GUEST_ACCESSAT,
     GUEST_SETPGID, GUEST_GETPGID, GUEST_GETSID, GUEST_SETSID,
     GUEST_ARCH_PRCTL, GUEST_CLONE_THREAD, GUEST_GETTID, GUEST_SET_TID_ADDRESS, GUEST_FUTEX, GUEST_YIELD,
@@ -180,6 +180,7 @@ enum {
 
 struct KernelFiles;
 struct KernelTask;
+struct KernelRusage;
 
 typedef struct {
     GuestFdTable *files;
@@ -191,6 +192,9 @@ typedef struct {
     const GuestFdEventOps *events; // each member optional: a NULL one makes its calls ENOSYS
     int native_memfd; // the host still supplies this syscall even with a shared instance
     int (*mmap_noreplace_collision)(const uint64_t args[6]); // called with memory read-locked
+    // The host's resource usage (KernelHostUsage, core/task/clock.h): what getrusage(2) and times(2)
+    // report. NULL: they fail with ENOSYS.
+    int (*usage)(struct KernelTask *task, int who, struct KernelRusage *out);
     int clone_fs_vfork; // this worker can run a synchronous child sharing its filesystem context
     // Maps open file `file` as mmap(2) (`args`, whose descriptor is unused) maps a descriptor's:
     // what shmat does with a System V segment's file (core/ipc/sysvipc.h). Called with the address
@@ -216,6 +220,14 @@ int guest_copy_in(const GuestMemory *memory, uint64_t address, void *out, size_t
 int guest_copy_out(const GuestMemory *memory, uint64_t address, const void *data, size_t size);
 // Copy the writable prefix under the process lock, informing the execution backend of each write.
 size_t guest_copy_out_prefix(const GuestMemory *memory, GuestAddress start, const void *data, size_t size);
+// Whether the host may store into writable guest memory as it is, without the execution backend's
+// copy (core/task/exec_hooks.h, exec_plain_stores): what a read straight into guest memory asks
+// (core/fd/file_io.c, guest_read_held).
+int guest_memory_plain_stores(void);
+// The program image (core/task/image.h) region `region` of `memory` maps privately: its object's
+// key (KERNEL_OBJECT_IMAGE: the table's slot and generation) in key[2], and 1; 0 for any other
+// region. For an engine that shares the code of images (refactor/27-shared-translations.md).
+int guest_region_image(const GuestMemory *memory, const GuestRegion *region, uint64_t key[2]);
 int guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, size_t capacity);
 int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, char **vector, size_t slots,
                              char **cursor, size_t *remaining, size_t *count);
