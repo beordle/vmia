@@ -50,7 +50,7 @@ wine=$(command -v "$wine") || { printf 'wine_smoke: wine not found; set WINE\n' 
 if [ -n "${ELFRUN_WINDOW:-}" ]; then
     {
         printf '#!/bin/sh\nexec env'
-        for variable in ELFRUN_WINDOW ELFRUN_WINDOW_SIZE ELFRUN_WINDOW_ARENA ELFRUN_WINDOW_SHIFT; do
+        for variable in ELFRUN_WINDOW ELFRUN_WINDOW_SIZE ELFRUN_WINDOW_ARENA ELFRUN_WINDOW_SHIFT ELFRUN_WINDOW_FORK; do
             eval "value=\${$variable:-}"
             [ -n "$value" ] && printf " %s='%s'" "$variable" "$value"
         done
