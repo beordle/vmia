@@ -3,8 +3,8 @@
 
 // The Linux host's signals for a worker (core/host.h): linux_host_system is the Host of the
 // worker's process. Host signals the guest catches are posted to the kernel (linux_signals_catch);
-// the guest's dispositions route the host's (HostProc.route_signal); a guest signal one worker
-// sends another goes as the host's rt_sigqueueinfo with the guest's siginfo (linux_signals_queue);
+// the guest's dispositions route the host's (HostProc.route_signal); a guest signal one process
+// sends another goes through the process table (kernel_process_signal), never as a host signal;
 // a thread of the worker owns the host files the guest asked signal-driven I/O of (HostAsync).
 
 #include "engine.h"
@@ -39,9 +39,6 @@ void linux_signals_init(const LinuxSignalsHost *host);
 void linux_signals_inherit(KernelProcess *process);
 // The host's handler of the signals the guest catches, and of kicks (LinuxEngineConfig.sent_signal).
 void linux_signals_catch(int signal, siginfo_t *info, void *context);
-// Queues the guest's signal `info` for host process `target`, or for its thread `target` of
-// process `group`. Returns the host call's result (-1 with errno).
-long linux_signals_queue(HostSignalTarget kind, pid_t target, pid_t group, const LinuxSignalfdSiginfo *info);
 // Ends the process as Linux does when execve fails after the old program is gone.
 _Noreturn void linux_signals_die(int signal);
 // In a fork child: the watch thread of signal-driven I/O did not survive the fork.

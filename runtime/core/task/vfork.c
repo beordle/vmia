@@ -51,6 +51,8 @@ KernelProcess *kernel_vfork_parent(const KernelProcess *process) {
     return process->vfork ? process->vfork->parent : NULL;
 }
 
+int32_t kernel_vfork_parent_tid(const KernelProcess *process) { return process->vfork ? process->vfork->tid : 0; }
+
 // Moves every signal pending in `from` to `to`, each number's in the order they came. Neither
 // queue is posted to meanwhile (the host keeps its posts out: core/task/vfork.h).
 static void move_pending(KernelSignalQueue *from, KernelSignalQueue *to) {
@@ -160,6 +162,8 @@ int kernel_vfork_start(KernelTask *task, KernelVforkChild *child, const GuestHos
     task->process = process;
     kernel_task_link(task);
     ++parent->vfork_children;
+    process->vfork_next = parent->vfork_first;
+    parent->vfork_first = process;
     return 0;
 }
 
@@ -176,7 +180,6 @@ void kernel_vfork_exit(KernelTask *task, int32_t status) {
     if (table) kernel_ptable_begin_exit(table, child->process.pid);
     // Private files close before the parent can reap it. A shared table stays with its owner.
     guest_fd_table_close_all(&child->files);
-    if (table) kernel_ptable_flag(table, child->process.pid, KERNEL_PID_VFORK, 0);
     kernel_process_exit(&child->process, status);
     child->process.vfork->exited = 1;
 }
@@ -198,6 +201,12 @@ void *kernel_vfork_join(KernelTask *task, int64_t *result) {
     task->process = parent;
     kernel_task_link(task);
     --parent->vfork_children;
+    for (KernelProcess **link = &parent->vfork_first; *link; link = &(*link)->vfork_next)
+        if (*link == child) {
+            *link = child->vfork_next;
+            break;
+        }
+    child->vfork_next = NULL;
     // What the child left pending for itself is gone with it; the parent's is the thread's again.
     kernel_signal_queue_clear(&task->pending);
     move_pending(&record->pending, &task->pending);
@@ -239,6 +248,7 @@ void kernel_vfork_become(KernelTask *task, KernelProcess *own, void (*release)(v
     // The others' vfork children are gone with their threads.
     int routed = own->vfork_children != 0;
     own->vfork_children = 0;
+    own->vfork_first = NULL;
     kernel_signal_unshare_actions(own);
     if (child == own) {
         if (routed) kernel_signal_route_all(own);

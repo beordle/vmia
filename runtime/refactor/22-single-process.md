@@ -63,7 +63,7 @@
 | --- | --- | --- | --- |
 | `LinuxEngine`（`host/linux/engine.h`）：`attach`、`enter`、`clone`、`resume`、`kick`、`interrupted`、`restore` | 执行上下文 | 调用者就是那个宿主线程 | 基本就是执行上下文接口。缺一个参数：线程属于哪个地址空间（今天是隐含的"本进程"） |
 | `HostThread`（`core/host.h`）：`wait_signal`、`signal_posted`、`interrupt`、`host_call` | 执行上下文 | 睡眠就是宿主线程睡眠 | `host_call` 和 `wait_signal` 正好是 M:N 的让出点、vCPU 的 exit 点；接口不用改，只是实现换掉 |
-| `HostProc`：`route_signal`、`send_signal`、`default_action`、`job_stopped` | 地址空间（进程） | 一个宿主进程就是一个 guest 进程：`default_action` "结束本进程"，`route_signal` 改的是宿主进程的信号处理方式 | `default_action` 要能只结束一个 guest 进程（停它的线程、释放它的窗口）；`route_signal` 要按地址空间分开记录；`send_signal` 的目标要能是"同一宿主进程里的另一个地址空间" |
+| `HostProc`：`route_signal`、`default_action`、`job_stopped` | 地址空间（进程） | 一个宿主进程就是一个 guest 进程：`default_action` "结束本进程"，`route_signal` 改的是宿主进程的信号处理方式 | `default_action` 要能只结束一个 guest 进程（停它的线程、释放它的窗口）；`route_signal` 要按地址空间分开记录。进程间信号已经按 guest pid 在进程表里排队、由宿主进程的 relay 分发（`kernel_signal_receive`），同一宿主进程里的另一个地址空间只是 relay 多走一个进程 |
 | fork 和推测的能力（20-speculative-fork：宿主在 `HostProc` 里声明） | 地址空间 | fork 由 worker 决定怎么做 | 变成地址空间提供者的能力：`cow_fork`（宿主 fork，或 (c) 的页表）、`copy_fork`、`spec_fork`、`in_process_exec`、`confined`、`max_window` |
 | `MmHost`、`MmSpace`（`core/mm/mm.h`） | 地址空间 | 一个宿主进程一个 `MmSpace`；`MM_ARENA` 布局是全局常量 | `MmSpace` 带上基址和上限；`MmHost` 的 map/protect 加上窗口基址（(b)），或改写我们自己的页表（(c)） |
 | `GuestMemory.fixed_backing`、`guest_memory_data()`（`core/guest.h`） | 地址空间 | 只有固定地址的 ELF 段经偏移访问 | 已经是一个偏移翻译点。推广成"每个地址空间一个基址"，worker 的 C 代码访问 guest 内存就全部经过它了 |

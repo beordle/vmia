@@ -56,7 +56,7 @@ wine 是 Linux 上的 Win32，它的系统调用和进程创建都不是 Windows
 
 ### 3.1 vfork 模型（`core/task/vfork.c`）
 
-`kernel_vfork_start` 给子进程一个 `KernelProcess`（`KernelVforkChild`，宿主可以把它嵌进自己的结构，Windows 是 `WindowsVfork`），调用线程从父进程的线程表移到子进程上：子进程有自己的 pid（`kernel_clone_task` 在进程表里给出，标 `KERNEL_PID_VFORK`）、描述符表和文件状态的副本（`guest_fd_table_copy`、`kernel_files_inherit`）、处理方式的副本、空的待决信号。父线程的寄存器、信号掩码、备用栈、凭据和待决信号存进 `KernelVfork`，`kernel_vfork_join` 时还给父线程。子进程结束有三条路：`kernel_vfork_exit`（只在进程表里结束）、宿主让它变成自己的进程（`execve`）、信号的默认动作（`kernel_vfork_kill`，在线程投递信号时生效）。推测式 fork 原样复用这些。
+`kernel_vfork_start` 给子进程一个 `KernelProcess`（`KernelVforkChild`，宿主可以把它嵌进自己的结构，Windows 是 `WindowsVfork`），调用线程从父进程的线程表移到子进程上：子进程有自己的 pid（`kernel_clone_task` 在进程表里给出，宿主进程是父进程的）、描述符表和文件状态的副本（`guest_fd_table_copy`、`kernel_files_inherit`）、处理方式的副本、空的待决信号。父线程的寄存器、信号掩码、备用栈、凭据和待决信号存进 `KernelVfork`，`kernel_vfork_join` 时还给父线程。子进程结束有三条路：`kernel_vfork_exit`（只在进程表里结束）、宿主让它变成自己的进程（`execve`）、信号的默认动作（`kernel_vfork_kill`，在线程投递信号时生效）。推测式 fork 原样复用这些。
 
 vfork 和推测的两点不同：vfork 子进程的写入父进程要看见（`posix_spawn` 的错误码就是这样传回的），推测子进程的写入要撤销；vfork 时父进程的其他线程照常运行（父子共享内存，Linux 也如此），推测时它们必须停住，否则回滚会抹掉它们的写入，它们也会看到子进程的写入。
 
@@ -106,7 +106,7 @@ vfork 和推测的两点不同：vfork 子进程的写入父进程要看见（`p
 ### 4.1 进入
 
 1. **停线程。** 父进程只有一个线程时（shell、make、大多数 fork 调用者）这一步什么都不做。有其他线程时，复用 `kernel_signal_stop_others` 的机制，但不能用 `freezing` 这个标志：快照的 `kernel_signal_thaw` 会把它清零，放走推测期间停着的线程。新增 `KernelProcess.speculating`，`held()` 把它也算进去；推测结束时清零并 `signals_changed`。停线程有代价（每个正在运行的线程一次 `SuspendThread`/`GetThreadContext`/`SetThreadContext`），等待有上限：超过 1 ms 还有线程没停下，放弃推测，放行，走今天的路。
-2. **子进程记录。** `kernel_vfork_start`，加一个标记说明这是推测子进程（`KernelVfork.speculative`）。`kernel_clone_task` 里 vfork 的分支（`KERNEL_CLONE_VM`）对推测同样适用：子进程在进程表里标 `KERNEL_PID_VFORK`，宿主身份是本线程，发给它的信号到这个线程。
+2. **子进程记录。** `kernel_vfork_start`，加一个标记说明这是推测子进程（`KernelVfork.speculative`）。`kernel_clone_task` 里 vfork 的分支（`KERNEL_CLONE_VM`）对推测同样适用：子进程的宿主进程是本进程，发给它的信号在进程表里排队，由本进程的 relay 投递（`kernel_signal_receive` 沿 `KernelProcess.vfork_first`）。
 3. **写记录**（第 5 节）。
 4. **时间预算**（第 6.2 节）。
 5. 子进程的寄存器：父进程的寄存器，`rax` = 0，`CLONE_CHILD_SETTID` 写进（将被回滚的）内存，`CLONE_SETTLS` 设 fs base。和今天 `fork_process` 给 `spawn_child` 的一样。
@@ -285,7 +285,7 @@ fork 子进程做的事高度重复：同一个 shell 每次 `fork` 都写同一
 | --- | --- | --- |
 | 父进程的其他线程 | 停在安全点（`speculating`），持有的锁已放开，系统调用被打断并在放行后重新执行（`-ERESTART*`）；`/proc` 显示它们睡着（S） | 只有延迟；推测最长等于时间预算，子进程要等它们时会物化 |
 | 发给父进程的信号 | 留在父进程的队列里，回滚、放行之后投递。默认动作是结束进程的信号不能当场执行（`arrives()` 今天会立刻 `default_action`，即 `TerminateProcess`，子进程跟着死）：推测中 `arrives()` 把它留作待决，并触发物化 | 父进程晚死一点；子进程活下来，与 Linux 相同 |
-| 发给子进程的信号 | vfork 的路由：进程表标 `KERNEL_PID_VFORK`，其他进程经本线程的 vfork 信箱（`windows_signals_vfork_begin`）发来，本进程内的直接进子进程的队列；默认动作结束子进程时走"被信号杀死"出口；停止信号在 Windows 上不生效（今天就是） | 同 vfork 今天 |
+| 发给子进程的信号 | 与 vfork 相同：所有发给它的信号都在进程表里排队，由宿主进程的 relay 投递；默认动作结束子进程时走"被信号杀死"出口；停止信号在 Windows 上不生效（今天就是） | 同 vfork 今天 |
 | 子进程的身份 | 自己的 pid 和 tid（`kernel_clone_task`），`getppid` 是父进程，`/proc/self` 是子进程（`win_vfs_pid` 用 `kernel_current->process->pid`） | 无 |
 | 描述符表、工作目录、umask | 副本（`guest_fd_table_copy`、`kernel_files_inherit`）；打开文件描述共享 | 无 |
 | 信号处理方式、掩码、备用栈、待决信号 | 处理方式是副本；掩码和备用栈随线程，join 时还原；子进程开始时没有待决信号（`kernel_signal_on_fork` 的语义） | 无 |
@@ -420,7 +420,7 @@ exec 记录不依赖池：没有池时，`spawn_exec` 用今天的 `CreateProces
 
 协调后的范围比第 11 节第 1 步大：exec 记录不是 Windows 的私有格式，而是 core 里宿主无关的东西，Linux 和 Windows 经同一个 `HostProc` 能力消费它。普通的 `fork`（不带 `execve`）不在这一步里。
 
-- **格式在 core**（`core/exec_record.{h,c}`）。记录是 `core/snapshot/snapshot.h` 的 TLV 流，有三种段：描述符（`HANDOFF_DESCRIPTOR`）、进程（`HANDOFF_PROCESS`：pid、`secure_exec`、信号掩码、umask、工作目录、64 个处理方式）、程序（`HANDOFF_PROGRAM`：`execve` 拿到的路径、ELF 文件的路径、argv、envp、文件本身）。凭据、rlimit、进程组、会话、ppid 不进记录：它们在实例共享的进程表里按 pid 存，父 worker 在不可返回点（`kernel_process_exec`）已经把 `execve` 给的凭据写进表，新 worker 用 `kernel_process_forked` 按 pid 认领（`kernel_cred_adopt`）。robust list 和 `clear_child_tid` 随旧程序结束（`kernel_process_exec` 走 robust list），与 Linux 相同，不必交接。待决信号在新 worker 成为 pid 的宿主之后经 `HostProc.send_signal` 转过去。`execve` 对处理方式的改动由新 worker 做（`kernel_signal_on_exec`）。
+- **格式在 core**（`core/exec_record.{h,c}`）。记录是 `core/snapshot/snapshot.h` 的 TLV 流，有三种段：描述符（`HANDOFF_DESCRIPTOR`）、进程（`HANDOFF_PROCESS`：pid、`secure_exec`、信号掩码、umask、工作目录、64 个处理方式）、程序（`HANDOFF_PROGRAM`：`execve` 拿到的路径、ELF 文件的路径、argv、envp、文件本身）。凭据、rlimit、进程组、会话、ppid 不进记录：它们在实例共享的进程表里按 pid 存，父 worker 在不可返回点（`kernel_process_exec`）已经把 `execve` 给的凭据写进表，新 worker 用 `kernel_process_forked` 按 pid 认领（`kernel_cred_adopt`）。robust list 和 `clear_child_tid` 随旧程序结束（`kernel_process_exec` 走 robust list），与 Linux 相同，不必交接。待决信号放进进程表的信号队列，新 worker 启动时取走。`execve` 对处理方式的改动由新 worker 做（`kernel_signal_on_exec`）。
 - **描述符的交接也在 core**（`kernel_handoff_put_files`、`kernel_handoff_get_files`；`KernelHandoffFiles` 是宿主的那一份）：宿主文件（句柄在流旁边走：Linux 用 `SCM_RIGHTS`，Windows 的新进程继承）、实例的 tmpfs 文件（挂载名、inode、偏移）、实例的 `AF_UNIX` 套接字（端点；父进程先替子进程持有，`kernel_files_fork_prepare`）。共享同一个打开文件描述的描述符在新 worker 里仍然共享。Windows 的 fork 快照改用同一套代码，原来 `worker/win32_x86_64.c` 里的 `ForkFile`、`ForkTmpFile`、`ForkSocket` 删掉了。宿主可以限制一个流带多少句柄（`handle_limit`：Linux 是一条 `SCM_RIGHTS` 消息能带的 31 个，Windows 不限）。
 - **一个宿主能力**：`HostProc.start_exec(task, pid, record)`，"用这份 exec 记录起一个干净的 worker"，返回新 worker 的宿主身份。core 的 `kernel_exec_record_start` 是唯一的调用者：先写描述符和程序（这里失败返回负 errno，宿主可以走自己的老路），过不可返回点，关掉 close-on-exec 的描述符，写进程段，调 `start_exec`；之后的失败按 Linux 的 `execve` 处理，子进程以 `SIGSEGV` 结束。新 worker 一侧是 `kernel_exec_record_adopt`。
 - **程序文件和描述符一样以打开的文件交过去**（`PROGRAM_OPEN`），所以没有路径能指到它的文件也行（`/proc/self/exe`、已经删掉的文件）。交不过去的（例如不是宿主文件的镜像文件，或 Linux 上句柄已满）按路径重新打开并核对身份（设备、inode、大小、mtime、ctime，`PROGRAM_NAMED`），不一致返回 `ETXTBSY`，保证新 worker 运行的就是父 worker 按它给出凭据的那个文件。不传内容。解释器照 `execve` 的做法按路径读。

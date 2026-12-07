@@ -48,7 +48,8 @@ int windows_instance_open(WindowsInstance *instance, void *section, const char *
 
 // Makes the process of `task`, whose first thread `task` is, a process of the instance: its first
 // (pid 0), whose program is `program`, or fork child `pid`. Its host identity is the worker's
-// Windows process id. 0, or a negative Linux errno.
+// Windows process id. From then on the signals other processes send it reach it through the
+// table's doorbell (kernel_signal_relay). 0, or a negative Linux errno.
 int windows_instance_join(WindowsInstance *instance, KernelTask *task, int32_t pid, const KernelExec *program);
 
 // The parent of guest process `pid` in the instance's table, 0 for one whose parent is outside it

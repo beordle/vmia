@@ -326,20 +326,16 @@ host delivers it. Every reporter calls the same core entry, which is idempotent.
 One consequence on Linux: before the broker, pid 1 was the host subreaper, so a guest orphan
 adopted by pid 1 sent pid 1 a host `SIGCHLD` when it died. With the broker as host subreaper, the
 host parent of an adopted orphan is the broker, so the `SIGCHLD` to the guest parent comes from
-the table's notice instead (`KernelProcessTableHost.notify` with `notice->signal`), the remedy
-90-known-defects.md named for guest subreapers. The reporter sends it when it is not the guest
-parent's host process. The transport is the host's `rt_sigqueueinfo`, which cannot queue a
-positive `si_code` to another process: the signal goes as `SI_QUEUE`, with the guest's `CLD_*`
-code in `si_errno` and the guest pid, status and times in their own fields (`notify_parent` in
-`linux/worker.c`). The receiving worker's `catch_signal` takes a `SIGCHLD` with `SI_QUEUE` and a
-`CLD_*` value in `si_errno` for such a notice and gives the guest the `CLD_*` siginfo. The same
-path serves guest subreapers. On Windows every `SIGCHLD` already goes to the parent's mailbox
-(`windows_signal_post_to`), whoever reports.
+the table's notice instead, the remedy 90-known-defects.md named for guest subreapers. The
+table queues the notice's signal for the guest parent with the guest's `CLD_*` siginfo
+(`kernel_ptable_queue_signal`, as every signal between processes goes) and rings the doorbell of
+the parent's host process, whose relay posts it (`kernel_signal_receive`); whoever reports, on
+every host.
 
 A zombie becomes waitable only once its parent's `SIGCHLD` has gone out
-(`KERNEL_PID_NOTICE_PENDING`, core/process_table.h), and a Windows wait that returns a child
-first drains its own mailbox (`KernelProcessTableHost.receive`), so the signal is pending by the
-time the wait returns, as on Linux.
+(`KERNEL_PID_NOTICE_PENDING`, core/process_table.h), and a wait that returns a child first takes
+what the table queued for its process (`kernel_signal_receive`, after `kernel_ptable_wait`), so
+the signal is pending by the time the wait returns, as on Linux.
 
 On Linux, a reporter reaps a member that ended only once the member's keeper has walked the
 robust futex lists it left (`linux_reap_child`, `kernel_instance_process_ending`;

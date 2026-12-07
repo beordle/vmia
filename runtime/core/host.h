@@ -48,31 +48,18 @@ typedef enum {
     HOST_SIGNAL_IGNORE, // the guest ignores it: the host may drop it (and reap children itself)
 } HostSignalRoute;
 
-// Who a signal the guest sends goes to: a process (kill, rt_sigqueueinfo: the target is a pid,
-// 0 for the sender's process group, -1 for every process it may signal, or a negated process
-// group) or a thread (tkill, tgkill, rt_tgsigqueueinfo: the target is a tid, in thread group
-// `group` unless that is 0). A thread is the host process's own thread, whatever process it runs:
-// one that runs a vfork child keeps a signal for itself as its host process's thread until it is
-// back (core/task/vfork.h, kernel_vfork_thread_pending). A process that is a vfork child running on a
-// thread of its parent's host process is reached at that thread, as the process it runs
-// (HOST_SIGNAL_VFORK, and HOST_SIGNAL_VFORK_THREAD for the child's one thread: host thread
-// `target` of host process `group`); a signal for it that finds the thread back as its parent's
-// is dropped, the child being gone from there.
-typedef enum { HOST_SIGNAL_PROCESS, HOST_SIGNAL_THREAD, HOST_SIGNAL_VFORK, HOST_SIGNAL_VFORK_THREAD } HostSignalTarget;
+// Who a signal goes to: a process (kill, rt_sigqueueinfo: the target is a pid, 0 for the sender's
+// process group, -1 for every process it may signal, or a negated process group) or a thread
+// (tkill, tgkill, rt_tgsigqueueinfo: the target is a tid, in thread group `group` unless that is
+// 0). A thread that runs a vfork child keeps a signal for itself as its own process's thread until
+// it is back (core/task/vfork.h, kernel_vfork_thread_pending).
+typedef enum { HOST_SIGNAL_PROCESS, HOST_SIGNAL_THREAD } HostSignalTarget;
 
 typedef struct HostProc {
     // What becomes of signal `signal` when the host delivers it to this process, from another
     // process or the process itself: it follows the guest's disposition. Optional: a host that
     // leaves it out catches every signal.
     void (*route_signal)(int signal, HostSignalRoute route);
-    // Sends `info` (whose ssi_signo is 1..64, or 0 to check that the receiver exists and may be
-    // signalled) from `sender` to `target`. With a process table (core/instance/process_table.h), `target`
-    // and `group` are host identities the table resolved the guest's ids to: a host process, or a
-    // host thread of host process `group`; without one, the guest's arguments as they are. Signals
-    // for the sender's own process go to kernel_signal_post, the receiving thread's task with
-    // them. 0 or -errno.
-    int64_t (*send_signal)(struct KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
-                           const LinuxSignalfdSiginfo *info);
     // Carries out the default action of `signal` on this process: ends it as killed by the
     // signal (with a core dump where that is the action), or stops it until it is continued, and
     // then returns. Never a stop signal on a host with `job_stopped`.
@@ -82,8 +69,8 @@ typedef struct HostProc {
     // stop ever lands on a worker inside a critical section. The kernel calls it as the process
     // stops by `signal`, and with 0 as it is continued, for the host's own job control; it returns
     // at once. Such a host must never stop a worker for the guest: a guest's SIGSTOP crosses
-    // workers as a signal the receiver catches (HostProc.send_signal), and SIGCONT is caught
-    // whatever the guest's disposition (HostProc.route_signal is told to catch it).
+    // workers through the process table (kernel_process_signal), and SIGCONT is caught whatever
+    // the guest's disposition (HostProc.route_signal is told to catch it).
     void (*job_stopped)(int signal);
     // Optional for hosts that keep process state without the instance process table.
     int (*dumpable)(struct KernelTask *task, int set);

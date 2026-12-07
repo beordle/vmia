@@ -71,7 +71,8 @@
 // kicks the thread that is to take a signal (HostThread.interrupt, LinuxEngine.kick): a host call it
 // waits in fails with EINTR, and guest code it runs stops at a safe point (safe_point), so a
 // thread computing in a loop takes its signals as promptly as one in a system call. The guest's
-// kill and the like are the host's (HostProc.send_signal). Faults of guest code are delivered at a safe
+// kill and the like go through the process table, whose doorbell wakes the receiver's relay
+// (kernel_signal_relay). Faults of guest code are delivered at a safe
 // point too (kernel_signal_fault); the engine's host handler for SIGSEGV, SIGBUS, SIGILL, SIGFPE
 // and SIGTRAP hands the ones a process sent to linux_signals_catch.
 //
@@ -518,6 +519,10 @@ static int open_handle(Instance *instance, int64_t handle, uint64_t kflags, Gues
     return host_file_open((int)handle, NULL, &kernel_block_hooks, out);
 }
 
+// The signals other processes send this one wait in the process table; the doorbell's relay takes
+// them (kernel_signal_relay) from now on, and once now for what came before.
+static void receive_signals(void) { kernel_wake_set_receiver(&worker.instance.wake, kernel_signal_relay, &self.process); }
+
 // The instance: its process table and loopback network, in memory that the broker and every
 // worker share, which the broker formats before it forks this process, its first.
 static void open_instance(void) {
@@ -781,6 +786,7 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     kernel_process_forked(task, pid, getpid(), gettid());
     kernel_files_after_fork(&self.kernel_files, 1);
     kernel_host_ready_resume(&worker.instance.host_ready);
+    receive_signals();
     if (kernel_ptable_needs_child_receiver(processes(), pid) && linux_signals_watch_children(&self.process))
         fail("cannot watch the worker's children");
 }
@@ -1511,6 +1517,7 @@ static void start_restored_threads(void) {
     // The process, then its first thread here, which is not the process's own when that one ended.
     kernel_ptable_set_host(processes(), self.process.pid, getpid(), 0);
     kernel_ptable_set_host(processes(), self.main_thread.task.tid, getpid(), gettid());
+    receive_signals();
     if (kernel_ptable_needs_child_receiver(processes(), self.process.pid) && linux_signals_watch_children(&self.process))
         fail("cannot watch the restored worker's children");
     for (size_t i = 1; i < restoring.count; ++i) {
@@ -1679,6 +1686,7 @@ int main(int argc, char **argv) {
     self.main_thread.guest.tid = (uint32_t)gettid();
     self.live_threads = 1;
     kernel_task_link(&self.main_thread.task);
+    receive_signals();
     if (kernel_ptable_needs_child_receiver(processes(), self.process.pid) && linux_signals_watch_children(&self.process))
         fail("cannot watch the worker's children");
     // The control FIFO is the first worker's alone, as a host fork's child has no control thread.

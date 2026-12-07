@@ -44,6 +44,9 @@ enum {
     KERNEL_PID_SLOTS = 1024,      // records: processes, threads and zombies together
     KERNEL_PID_MAX = 32768,       // ids are 1 .. KERNEL_PID_MAX - 1, then wrap around
     KERNEL_PID_TERMINALS = 64,    // terminals bound to sessions
+    // Signals sent to processes and not taken yet, all together (kernel_ptable_queue_signal): a
+    // queued one (real-time, sigqueue'd) fails with EAGAIN beyond, as past RLIMIT_SIGPENDING.
+    KERNEL_QUEUED_SIGNALS = 1024,
     KERNEL_PID_COMM = 16,         // TASK_COMM_LEN
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
@@ -78,10 +81,6 @@ enum {
     // returns it until the notice is out, as Linux's parent has the signal pending by the time its
     // wait sees the zombie.
     KERNEL_PID_NOTICE_PENDING = 64,
-    // A vfork child that runs on host thread `host_thread` of its parent's host process
-    // (core/task/vfork.h, kernel_vfork_start): a signal for the process goes to that thread. Cleared
-    // when it gets a host process of its own (kernel_ptable_set_host).
-    KERNEL_PID_VFORK = 128,
 };
 
 // One process or thread. A process record stands for the thread group and for its first
@@ -148,6 +147,19 @@ typedef struct {
     int32_t thread;
 } KernelChildSignal;
 
+// A signal sent to a process of the instance, waiting in the table for the host process that runs
+// the receiver to take it (kernel_ptable_queue_signal): for its thread `tid`, or the process (0).
+typedef struct {
+    uint32_t next; // the next one for the same process, by index + 1; 0 for none
+    int32_t tid;
+    LinuxSignalfdSiginfo info;
+} KernelQueuedSignal;
+
+// The signals queued for the process of a record's slot, oldest first, by index + 1.
+typedef struct {
+    uint32_t head, tail;
+} KernelQueuedSignals;
+
 typedef struct {
     uint64_t identity;
     int32_t parent, child;
@@ -206,6 +218,11 @@ typedef struct {
     unsigned native_exits_used;
     KernelNativeExit native_exits[KERNEL_PID_SLOTS];
     KernelChildSignal child_signals[KERNEL_PID_SLOTS]; // one pending standard SIGCHLD per recipient
+    // Signals sent to processes, by the slot of the receiver's process record, from a pool:
+    // queued[0..queued_used) have been handed out, the free ones are listed from queued_free.
+    KernelQueuedSignals queued_lists[KERNEL_PID_SLOTS];
+    uint32_t queued_free, queued_used;
+    KernelQueuedSignal queued[KERNEL_QUEUED_SIGNALS];
 } KernelPidTable;
 
 enum { KERNEL_PID_TABLE_SETUID = 1 }; // execve honors set-user-ID bits (--allow-setuid)
@@ -216,6 +233,9 @@ typedef struct {
     int64_t host;       // its host process
     int core_wait;     // this notice supplies status and the signal for a core-owned wait
     int mailbox;       // the signal is already pending in the recipient's shared mailbox
+    // The host's own kernel sends the signal (a native child of a host whose table keeps only
+    // core waits' SIGCHLD: KERNEL_CHILD_MAILBOX_CORE_WAIT); the table queues it otherwise.
+    int host_sends;
     int64_t child_receiver; // optional host wake target for SIGCHLD published in the table
     _Atomic uint32_t *events;
     int signal;         // 0: wake only
@@ -243,26 +263,16 @@ typedef struct KernelProcessTableHost {
     // Tells the table what the host knows of its child processes and has not told it yet (one
     // that a host signal killed: kernel_ptable_host_exited), before a wait looks.
     void (*collect)(void *context);
-    // Wakes the waits of process `notice->pid` on notice->events and sends it the signal. Called
-    // with the lock released. A child whose end sends a signal becomes waitable once its notice
-    // went out (KERNEL_PID_NOTICE_PENDING).
+    // Wakes the waits of process `notice->pid` on notice->events. Its signal is in the table by
+    // then: queued for the process (kernel_ptable_queue_signal), or in the child mailbox
+    // (notice->mailbox), whose taker the host wakes. Called with the lock released. A child whose
+    // end sends a signal becomes waitable once its notice went out (KERNEL_PID_NOTICE_PENDING).
     void (*notify)(void *context, const KernelPidNotice *notice);
-    // Hands this process's kernel the signals that other processes sent it and that the host still
-    // holds (the Windows worker's mailbox), or that the table holds for it (child_signal_mailbox:
-    // kernel_signal_receive_children, core/task/sys_signal.h), before a wait returns the child it
-    // found: the child's SIGCHLD, which went out before the child became waitable, is then
-    // pending, as on Linux.
-    // NULL where the host hands signals over as they arrive.
+    // Hands this process's kernel the SIGCHLD the table holds for it in the child mailbox
+    // (child_signal_mailbox: kernel_signal_receive_children, core/task/sys_signal.h), before a
+    // wait returns the child it found: the child's SIGCHLD, which went out before the child
+    // became waitable, is then pending, as on Linux. NULL without a child mailbox.
     void (*receive)(void *context);
-    // Sends `signal` from the kernel (si_code SI_KERNEL, no sender) to host process `host`: what a
-    // terminal sends a group (a typed ^C, ^\ or ^Z; a hangup's SIGHUP and SIGCONT) and what an
-    // orphaned group with stopped members gets. For a vfork child that runs on a thread of its
-    // parent's host process (KERNEL_PID_VFORK), `vfork_thread` is that host thread, which takes
-    // the signal for the child (HOST_SIGNAL_VFORK); 0 otherwise. Called with the lock released.
-    void (*signal)(void *context, int64_t host, int64_t vfork_thread, int signal);
-    // Queues a kernel-generated signal for a resolved target, including from an object reaper.
-    // Called without the process-table or object lock and without a sending guest thread.
-    int64_t (*post_signal)(const struct KernelSignalTarget *target, int to_thread, const LinuxSignalfdSiginfo *info);
 } KernelProcessTableHost;
 
 // A process's view of the table: the shared records, and this host's part.
@@ -276,6 +286,11 @@ typedef struct KernelProcessTable {
     // Hosts with native process IDs can name the lock owner even during registration or after
     // the guest record is removed. Set before taking the first shared lock and reset after fork.
     int32_t lock_host;
+    // Rings the doorbell of host process `host`, whose relay then takes the signals queued for
+    // the processes it runs (kernel_ptable_queue_signal): set by the instance
+    // (kernel_local_instance_init, through its wake-ups, core/event/wake.h). NULL: nothing rings.
+    void (*ring)(struct KernelProcessTable *table, int64_t host);
+    void *ring_context;
 } KernelProcessTable;
 
 // ---- Setting up ---------------------------------------------------------------------------------
@@ -492,7 +507,6 @@ typedef struct KernelSignalTarget {
     uint32_t uid, suid;
     int32_t sid;
     int32_t tgid; // its process
-    int vfork;    // a process that is a vfork child on host thread `host_thread` (KERNEL_PID_VFORK)
 } KernelSignalTarget;
 
 // The processes kill(pid) from process `caller` reaches: `pid` itself, 0 for the caller's group, -1
@@ -592,10 +606,25 @@ int kernel_ptable_terminal_background(KernelProcessTable *table, int32_t pid, ui
 // Whether process `pid` is in the foreground group of terminal `terminal`, which its session
 // controls. Takes no lock: callable from a signal handler.
 int kernel_ptable_in_foreground(const KernelProcessTable *table, int32_t pid, uint32_t terminal);
-// The vfork children that run on threads of host process `host` (KERNEL_PID_VFORK) and are in the
-// foreground group of terminal `terminal`: the host thread of each, at most `max` of them in
-// `threads`. Returns how many. Takes no lock: callable from a signal handler.
-int kernel_ptable_foreground_vfork(const KernelProcessTable *table, int64_t host, uint32_t terminal, int64_t *threads,
-                                   int max);
+
+// ---- Signals between processes ------------------------------------------------------------------
+//
+// A signal one process sends another goes through the table: it waits there for the receiver,
+// addressed by its guest pid, and the doorbell of the host process that runs the receiver rings
+// (KernelProcessTable.ring); that host process's relay takes what is queued for each process it
+// runs (kernel_signal_receive, core/task/sys_signal.h) and posts it there. The host process is
+// whichever the receiver's record names (KernelPidRecord.host): its own worker, or the worker
+// whose thread runs it as a vfork child (core/task/vfork.h). A signal for a process that moved to
+// another host process meanwhile (a vfork child's execve) waits for the new one, which takes what
+// is queued for it as it starts.
+
+// Queues `info` for guest process `pid`, for its thread `tid` (0: the process), and rings the
+// doorbell of the host process that runs it. A standard signal already queued for the same
+// receiver is not queued twice. 0, -ESRCH (no such live process), or -EAGAIN (no room: a
+// kill(2)'s signal, whose info Linux may lose, then counts as sent).
+int kernel_ptable_queue_signal(KernelProcessTable *table, int32_t pid, int32_t tid, const LinuxSignalfdSiginfo *info);
+// Takes the oldest signal queued for guest process `pid`, and the thread it is for (0: the
+// process): 1, or 0 when there is none.
+int kernel_ptable_take_signal(KernelProcessTable *table, int32_t pid, int32_t *tid, LinuxSignalfdSiginfo *info);
 
 #endif

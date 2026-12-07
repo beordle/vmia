@@ -1,7 +1,6 @@
 // The Linux host's signals (core/host.h: HostThread, HostProc) and signal-driven I/O (HostAsync)
 // for the x86-64 worker (worker/linux_x86_64.c): the host's handlers post the guest's signals to
-// the kernel, the guest's dispositions route the host's, and signals between workers carry the
-// guest's siginfo (linux_signals_queue). See signals.h.
+// the kernel, and the guest's dispositions route the host's. See signals.h.
 #include "signals.h"
 #include "zygote.h"
 #include "../../core/errno_map.h"
@@ -32,32 +31,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum {
-    SIGNAL_COUNT = 64,
-    // Every signal a worker sends a worker (linux_signals_queue) carries the guest's own siginfo:
-    // Linux's layout with the guest's pid and uid, fixed by its sender when it sends, as Linux's
-    // is. The host queues a signal for another process only with a negative si_code, so it goes
-    // as SI_QUEUE, and si_errno holds GUEST_SIGINFO_TAG in its upper half, the guest's code
-    // (biased, for the negative ones) and whether it is for one thread. guest_record undoes it.
-    // Job control's signals (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, SIGCONT) go as
-    // LINUX_KICK_SIGNAL, which every worker catches, with the guest's signal in GUEST_SIGINFO_JOB
-    // (job_signals): a host SIGSTOP would stop the receiver wherever it is, its locks held
-    // (core/task/sys_signal.c, "Stops"), and the host delivers the standard signals lowest first, a
-    // SIGCONT before the stop sent ahead of it; one real-time signal keeps them in order.
-    GUEST_SIGINFO_TAG = 0x4b43,
-    // The same for a signal of a vfork child, which goes to the host thread it runs on
-    // (HOST_SIGNAL_VFORK, and with GUEST_SIGINFO_THREAD HOST_SIGNAL_VFORK_THREAD): the child that
-    // thread runs takes it (linux_signals_catch). Without the tag, GUEST_SIGINFO_THREAD is for the
-    // thread as the host process's own.
-    GUEST_SIGINFO_TAG_VFORK = 0x4b56,
-    GUEST_SIGINFO_TAG_CHILD = 0x80, // siginfo's union describes a child even for a custom exit signal
-    GUEST_SIGINFO_TAG_SHIFT = 16,
-    GUEST_SIGINFO_CODE = 0xfff,
-    GUEST_SIGINFO_BIAS = 0x800,
-    GUEST_SIGINFO_THREAD = 0x1000,
-    GUEST_SIGINFO_JOB_SHIFT = 13,
-    GUEST_SIGINFO_JOB = 0x7 << GUEST_SIGINFO_JOB_SHIFT,
-};
+enum { SIGNAL_COUNT = 64 };
 
 static const LinuxSignalsHost *host;
 static KernelTask async_task;
@@ -85,43 +59,20 @@ static int terminal_signal(int signal) {
     return signal == SIGINT || signal == SIGQUIT || signal == SIGTSTP || signal == SIGWINCH;
 }
 
-// The signals that go as LINUX_KICK_SIGNAL, by their GUEST_SIGINFO_JOB value (0: none).
-static const int job_signals[] = {0, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, SIGCONT};
-
-static uint32_t job_signal_index(int signal) {
-    for (uint32_t index = 1; index < sizeof(job_signals) / sizeof(job_signals[0]); ++index)
-        if (job_signals[index] == signal) return index;
-    return 0;
-}
-
 // Who a host signal is for: the host process's own (worker.process) or its receiving thread as one
-// of its threads; the process the receiving thread runs (one that thread caused itself); or the
-// vfork child that thread runs (core/task/vfork.h), or its one thread.
-typedef enum { FOR_PROCESS, FOR_THREAD, FOR_RUNNING, FOR_VFORK, FOR_VFORK_THREAD } SignalFor;
+// of its threads; or the process the receiving thread runs (one that thread caused itself).
+typedef enum { FOR_PROCESS, FOR_THREAD, FOR_RUNNING } SignalFor;
 
-// The guest's siginfo of host signal `signal` with `info`, and who it is for.
+// The guest's siginfo of host signal `signal` with `info`, and who it is for. Signals between the
+// instance's processes go through the process table (kernel_process_signal), never as host
+// signals: these are the host kernel's, or a process's outside the instance. Linux's siginfo, but
+// for the sender's pid, a host pid, which is the guest's (0 for a process outside the instance).
+// One the host sent this very host process as kill does is what a thread caused (SIGPIPE,
+// SIGXFSZ), for the process it runs.
 static LinuxSignalfdSiginfo guest_record(const siginfo_t *info, SignalFor *to) {
     LinuxSigInfo raw; // the host's siginfo_t is Linux's
     memcpy(&raw, info, sizeof(raw));
     LinuxSignalfdSiginfo record;
-    uint32_t word = (uint32_t)raw.error, tag = word >> GUEST_SIGINFO_TAG_SHIFT;
-    int child_event = (tag & GUEST_SIGINFO_TAG_CHILD) != 0;
-    tag &= ~GUEST_SIGINFO_TAG_CHILD;
-    if (raw.code == SI_QUEUE && (tag == GUEST_SIGINFO_TAG || tag == GUEST_SIGINFO_TAG_VFORK)) {
-        // A worker's (linux_signals_queue): the guest's siginfo as its sender gave it.
-        raw.code = (int32_t)(word & GUEST_SIGINFO_CODE) - GUEST_SIGINFO_BIAS;
-        raw.error = 0;
-        kernel_siginfo_decode(&raw, &record, child_event);
-        uint32_t job = (word & GUEST_SIGINFO_JOB) >> GUEST_SIGINFO_JOB_SHIFT;
-        if (job && job < sizeof(job_signals) / sizeof(job_signals[0])) record.ssi_signo = (uint32_t)job_signals[job];
-        int thread = (word & GUEST_SIGINFO_THREAD) != 0;
-        *to = tag == GUEST_SIGINFO_TAG_VFORK ? (thread ? FOR_VFORK_THREAD : FOR_VFORK) : thread ? FOR_THREAD : FOR_PROCESS;
-        return record;
-    }
-    // The host kernel's, or a process's outside the instance: Linux's siginfo, but for the
-    // sender's pid, a host pid, which is the guest's (0 for a process outside the instance). One
-    // the host sent this very host process as kill does is what a thread caused (SIGPIPE, SIGXFSZ),
-    // for the process it runs.
     kernel_siginfo_decode(&raw, &record, 0);
     if (names_sender(info->si_code))
         record.ssi_pid = (uint32_t)kernel_ptable_pid_of_host(host->processes, info->si_pid);
@@ -149,22 +100,16 @@ void linux_signals_catch(int signal, siginfo_t *info, void *context) {
         errno = saved_errno;
         return;
     }
+    // The host's terminal signals its whole foreground group, every worker of the instance; the
+    // relay posts it to the processes this one runs that are in the guest's foreground group.
+    if (info->si_code == SI_KERNEL && terminal_signal(signal)) {
+        kernel_signal_from_terminal(host->process, *host->host_terminal, signal);
+        errno = saved_errno;
+        return;
+    }
     KernelTask *task = thread ? host->task(thread) : NULL;
     SignalFor to;
     LinuxSignalfdSiginfo record = guest_record(info, &to);
-    // The host's terminal signals its whole foreground group; the guest's foreground group alone
-    // takes it: this process, and each vfork child that runs on one of its threads, whose thread
-    // is sent it as the child's.
-    if (info->si_code == SI_KERNEL && terminal_signal(signal)) {
-        int64_t children[8];
-        int count = kernel_ptable_foreground_vfork(host->processes, getpid(), *host->host_terminal, children, 8);
-        for (int index = 0; index < count; ++index)
-            linux_signals_queue(HOST_SIGNAL_VFORK, (pid_t)children[index], getpid(), &record);
-        if (!kernel_terminal_signal_reaches(host->process, *host->host_terminal)) {
-            errno = saved_errno;
-            return;
-        }
-    }
     KernelProcess *running = task ? task->process : host->process;
     switch (to) {
     case FOR_PROCESS:
@@ -177,12 +122,6 @@ void linux_signals_catch(int signal, siginfo_t *info, void *context) {
         kernel_signal_post(host->process, task, HOST_SIGNAL_THREAD, &record);
         break;
     case FOR_RUNNING: kernel_signal_post(running, task, HOST_SIGNAL_PROCESS, &record); break;
-    case FOR_VFORK:
-    case FOR_VFORK_THREAD:
-        // For the vfork child this thread runs; gone with the child once the thread is back.
-        if (running != host->process)
-            kernel_signal_post(running, task, to == FOR_VFORK ? HOST_SIGNAL_PROCESS : HOST_SIGNAL_THREAD, &record);
-        break;
     }
     errno = saved_errno;
 }
@@ -297,38 +236,6 @@ static void named(KernelTask *task, const char *name) {
 
 static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted,
                                        .interrupt = interrupt_task, .host_call = host_call, .named = named};
-// Queues the guest's signal `info` for host process `target`, or for its thread `target` of
-// process `group` (GUEST_SIGINFO_TAG). Every guest signal one worker sends a worker goes this way.
-long linux_signals_queue(HostSignalTarget kind, pid_t target, pid_t group, const LinuxSignalfdSiginfo *info) {
-    LinuxSigInfo queued;
-    kernel_siginfo_encode(info, &queued);
-    queued.code = SI_QUEUE;
-    int vfork = kind == HOST_SIGNAL_VFORK || kind == HOST_SIGNAL_VFORK_THREAD;
-    int thread = kind == HOST_SIGNAL_THREAD || kind == HOST_SIGNAL_VFORK_THREAD;
-    uint32_t tag = vfork ? GUEST_SIGINFO_TAG_VFORK : GUEST_SIGINFO_TAG;
-    if (info->child_event) tag |= GUEST_SIGINFO_TAG_CHILD;
-    queued.error = (int32_t)(tag << GUEST_SIGINFO_TAG_SHIFT | ((uint32_t)(info->ssi_code + GUEST_SIGINFO_BIAS) & GUEST_SIGINFO_CODE) |
-                             (thread ? GUEST_SIGINFO_THREAD : 0));
-    int signal = (int)info->ssi_signo;
-    uint32_t job = job_signal_index(signal);
-    if (job) {
-        queued.error |= (int32_t)(job << GUEST_SIGINFO_JOB_SHIFT);
-        queued.signo = signal = LINUX_KICK_SIGNAL;
-    }
-    if (kind == HOST_SIGNAL_PROCESS) return syscall(SYS_rt_sigqueueinfo, target, signal, &queued);
-    return syscall(SYS_rt_tgsigqueueinfo, group ? group : getpid(), target, signal, &queued);
-}
-
-// The host's side of kill, tkill, tgkill, rt_sigqueueinfo and rt_tgsigqueueinfo: the guest's
-// siginfo, with the sender's guest pid and uid, to the receiver's host identity; its dispositions
-// route the signal (route_signal), this process's included.
-static int64_t send_signal(KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
-                           const LinuxSignalfdSiginfo *info) {
-    (void)sender;
-    long result = linux_signals_queue(kind, target, group, info);
-    return result < 0 ? -(int64_t)errno : result;
-}
-
 // The process stopped by `signal`, or continued (0), in the kernel (core/task/sys_signal.c, "Stops"):
 // guest pid 1's tells the broker, its host parent, which follows a stop of the terminal's (^Z) so
 // that the caller's shell sees its job stop (host/linux/broker.c, follow_first).
@@ -339,7 +246,6 @@ static void job_stopped(int signal) {
 
 static const HostProc host_proc = {.route_signal = route_signal,
                                    .default_action = default_action,
-                                   .send_signal = send_signal,
                                    .job_stopped = job_stopped,
                                    .start_exec = linux_zygote_exec};
 
@@ -350,9 +256,8 @@ static const HostProc host_proc = {.route_signal = route_signal,
 // descriptor and the band for each change while O_ASYNC is set (F_SETSIG), SIGIO when the host's
 // queue of them overflowed, and SIGURG for out-of-band data on a socket. It blocks them all and
 // takes them with sigwaitinfo, under the process's FD locks, and core sends the guest's signals.
-// sigwaitinfo also takes one of those numbers sent to the process (a guest's kill, or core's own
-// signal-driven I/O, which send_signal queues): the watch thread posts it to a guest thread that
-// does not block it. A fork child's thread starts as one of its files is watched; the files it
+// sigwaitinfo also takes one of those numbers that a process outside the instance sends this one:
+// the watch thread posts it to a guest thread that does not block it. A fork child's thread starts as one of its files is watched; the files it
 // inherited stay the parent's to watch until then.
 
 enum { ASYNC_SIGNAL = 63 };

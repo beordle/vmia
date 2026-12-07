@@ -8,8 +8,8 @@
 // host/win32/fork.h), mapped read-write in each. A guest process's host identity is its worker's
 // Windows process id; a thread's is its guest tid, which the worker's thread registry knows it by
 // (host/win32/threads.h). A process sleeps in wait4 on a manual-reset event named after its Windows
-// process id, which the process that changes the table sets; the SIGCHLD goes to the parent's
-// mailbox (host/win32/signals.h).
+// process id, which the process that changes the table sets; the SIGCHLD waits in the table for
+// the parent's relay (kernel_signal_relay).
 //
 // The broker watches every worker and publishes its exit code and CPU usage after host death
 // (kernel_instance_process_gone). A worker can sample its CPU counters before exit.

@@ -36,16 +36,13 @@ static int wait_children(void *context, KernelTask *task, _Atomic uint32_t *even
     return host->blocking_syscall(task, SYS_futex, args) == -LINUX_EINTR ? -LINUX_EINTR : 0;
 }
 
-// Core has already made SIGCHLD pending. The native signal wakes the recipient's
-// watch thread, even when the guest and host parents are different.
+// The table holds the signal (core/instance/process_table.h, notify). A SIGCHLD in the child
+// mailbox wakes the recipient's watch thread with a host SIGCHLD, even when the guest and host
+// parents are different.
 static void notify_parent(void *context, const KernelPidNotice *notice) {
     (void)context;
     syscall(SYS_futex, (uint32_t *)notice->events, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
-    if (notice->host <= 0) return;
-    if (notice->child_receiver)
-        syscall(SYS_tgkill, notice->host, notice->child_receiver, SIGCHLD);
-    if (notice->signal && notice->signal != SIGCHLD)
-        linux_signals_queue(HOST_SIGNAL_PROCESS, (pid_t)notice->host, 0, &notice->info);
+    if (notice->host > 0 && notice->child_receiver) syscall(SYS_tgkill, notice->host, notice->child_receiver, SIGCHLD);
 }
 
 // Under the process's SIGNAL locks, which the watch thread holds as it hands the signal over: a
@@ -161,26 +158,7 @@ pid_t linux_process_fork(LinuxProcessHost *process_host, KernelFiles *files, Ker
     return host;
 }
 
-// The table's own signals (a terminal's, a hangup's), as the kernel sends them: SI_KERNEL, from
-// nobody. Called by the workers and the broker alike.
-static void send_kernel_signal(void *context, int64_t host, int64_t vfork_thread, int signal) {
-    (void)context;
-    LinuxSignalfdSiginfo info = {.ssi_signo = (uint32_t)signal, .ssi_code = SI_KERNEL};
-    if (vfork_thread) linux_signals_queue(HOST_SIGNAL_VFORK, (pid_t)vfork_thread, (pid_t)host, &info);
-    else linux_signals_queue(HOST_SIGNAL_PROCESS, (pid_t)host, 0, &info);
-}
-
-static int64_t post_signal(const KernelSignalTarget *target, int to_thread, const LinuxSignalfdSiginfo *info) {
-    HostSignalTarget kind = to_thread ? HOST_SIGNAL_THREAD : HOST_SIGNAL_PROCESS;
-    if (target->vfork) kind = to_thread ? HOST_SIGNAL_VFORK_THREAD : HOST_SIGNAL_VFORK;
-    int use_thread = target->vfork || to_thread;
-    long result = linux_signals_queue(kind, (pid_t)(use_thread ? target->host_thread : target->host),
-                                      use_thread ? (pid_t)target->host : 0, info);
-    return result < 0 ? -(int64_t)errno : result;
-}
-
 const KernelProcessTableHost linux_process_table_host = {
     .child_signal_mailbox = KERNEL_CHILD_MAILBOX_ALL, .yield = yield_host, .alive = linux_host_alive,
     .wait = wait_children,
-    .collect = reap_host_children, .notify = notify_parent, .receive = receive_children,
-    .signal = send_kernel_signal, .post_signal = post_signal};
+    .collect = reap_host_children, .notify = notify_parent, .receive = receive_children};

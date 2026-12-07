@@ -75,17 +75,6 @@ unsigned windows_thread_count(void) {
     return count;
 }
 
-int32_t windows_thread_tid(const KernelTask *task) { return (int32_t)of(task)->tid; }
-
-void windows_threads_for_each(void (*visit)(KernelTask *task, void *context), void *context) {
-    AcquireSRWLockShared(&registry.lock);
-    for (WindowsGuestThread *thread = registry.threads; thread; thread = thread->next) visit(&thread->task, context);
-    ReleaseSRWLockShared(&registry.lock);
-}
-
-void windows_threads_lock(void) { AcquireSRWLockExclusive(&registry.lock); }
-void windows_threads_unlock(void) { ReleaseSRWLockExclusive(&registry.lock); }
-
 void windows_thread_clear_tid(WindowsGuestThread *thread, KernelFutexTable *futex) {
     const GuestMemory *memory = thread->task.process->memory;
     uint64_t address = thread->clear_tid;

@@ -7,6 +7,7 @@
 #include "host_file.h"
 #include "serial.h"
 #include "../../core/errno_map.h"
+#include "core/task/sys_signal.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -74,11 +75,14 @@ int windows_instance_join(WindowsInstance *instance, KernelTask *task, int32_t p
     int32_t host = (int32_t)GetCurrentProcessId();
     if (pid) {
         kernel_process_forked(task, pid, host, pid);
-        return 0;
+    } else {
+        int error = kernel_process_start(task, host, 0, program);
+        if (!error) error = kernel_ptable_set_host(&instance->local.processes, task->process->pid, host, task->process->pid);
+        if (error) return error;
     }
-    int error = kernel_process_start(task, host, 0, program);
-    if (error) return error;
-    return kernel_ptable_set_host(&instance->local.processes, task->process->pid, host, task->process->pid);
+    // What other processes send it waits in the table, for the doorbell's relay to take.
+    kernel_wake_set_receiver(&instance->local.wake, kernel_signal_relay, task->process);
+    return 0;
 }
 
 int32_t windows_instance_parent(WindowsInstance *instance, int32_t pid) {

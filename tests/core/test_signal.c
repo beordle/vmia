@@ -5,6 +5,7 @@
 #include "check.h"
 #include "errno_map.h"
 #include "core/task/sys_signal.h"
+#include "core/instance/instance.h"
 #include "core/instance/process_table.h"
 #include "core/task/sys_task.h"
 #include "abi/guest_abi.h"
@@ -244,19 +245,7 @@ static int no_wait(KernelProcess *p, uint32_t seen, int64_t *timeout) {
 static void count_posted(KernelProcess *p) { (void)p, ++posted; }
 
 static const HostThread fake_thread = {.wait_signal = no_wait, .signal_posted = count_posted};
-// The host's send_signal: this process is pid 100, its thread 101.
-static HostSignalTarget sent_kind;
-static int32_t sent_target, sent_group;
-static LinuxSignalfdSiginfo sent_info;
-static KernelTask *own_thread;
-static int64_t record_send(KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
-                           const LinuxSignalfdSiginfo *info) {
-    sent_kind = kind, sent_target = target, sent_group = group, sent_info = *info;
-    if (kind == HOST_SIGNAL_PROCESS ? target != 100 : target != 101) return -LINUX_ESRCH;
-    return kernel_signal_post(sender->process, own_thread, kind, info);
-}
-static const HostProc fake_proc = {
-    .route_signal = record_route, .default_action = record_default, .send_signal = record_send};
+static const HostProc fake_proc = {.route_signal = record_route, .default_action = record_default};
 static const Host fake_host = {.thread = &fake_thread, .proc = &fake_proc};
 
 static _Alignas(64) unsigned char stack[16384];
@@ -596,11 +585,29 @@ static void check_frames(KernelTask *task) {
     task->regs = NULL;
 }
 
-// What a signal does as it arrives; sigtimedwait; signals the guest sends.
+// The doorbells the instance's table rang: a signal for a process waits in the table, and the
+// host process that runs it (here this one, host 1) is told.
+static int rings;
+static int64_t rung_host;
+static void record_ring(KernelProcessTable *table, int64_t host) { (void)table, ++rings, rung_host = host; }
+
+// What a signal does as it arrives; sigtimedwait; signals the guest sends, which go through the
+// instance's process table: this process is pid 100 there, its thread 101, both on host process 1.
 static void check_arrival_and_sending(KernelTask *task) {
     enum { RT = 40, TIMEDWAIT_ = 128 };
-    own_thread = task;
+    static KernelInstanceShared shared;
+    static KernelLocalInstance local;
+    CHECK_EQ(kernel_local_instance_init(&local, &shared, 1, NULL, NULL, NULL), 0);
+    KernelProcessTable *table = &local.processes;
+    table->records->last = 99;
+    CHECK_EQ(kernel_ptable_add_process(table, 0, 0, SIGCHLD_, 1, 0, NULL), 100);
+    CHECK_EQ(kernel_ptable_add_thread(table, 100, 2), 101);
+    table->self = 100;
+    table->ring = record_ring;
     process.pid = 100;
+    process.instance = &local.instance;
+    process.tasks = task;
+    task->tid = 101;
     kernel_signal_queue_clear(&task->pending);
     kernel_signal_queue_clear(&process.shared_pending);
     task->signal_mask = bit(SIGTERM_) | bit(SIGCHLD_);
@@ -643,10 +650,12 @@ static void check_arrival_and_sending(KernelTask *task) {
     LinuxSigInfo sent = {.signo = 99, .code = -1, .queue = {.pid = 7, .uid = 8, .value = 0xabc}};
     memcpy(stack + 512, &sent, sizeof(sent));
     uint64_t sent_at = (uint64_t)(uintptr_t)(stack + 512);
+    rings = 0;
     CHECK_EQ(kernel_rt_sigqueueinfo(task, 100, RT, sent_at), 0);
     CHECK_EQ(kernel_rt_sigqueueinfo(task, 100, RT, sent_at), 0);
-    CHECK_EQ(sent_kind, HOST_SIGNAL_PROCESS);
-    CHECK_EQ(sent_info.ssi_signo, RT);
+    CHECK_EQ(rings, 2);
+    CHECK_EQ(rung_host, 1);
+    CHECK_EQ(kernel_signal_queue_pending(&process.shared_pending), bit(RT));
     CHECK_EQ(kernel_sigtimedwait(task, set, info, 0, 8), RT);
     LinuxSigInfo got;
     memcpy(&got, stack + 128, sizeof(got));
@@ -661,24 +670,31 @@ static void check_arrival_and_sending(KernelTask *task) {
     CHECK_EQ(kernel_rt_sigqueueinfo(task, 200, RT, sent_at), -LINUX_EPERM);
     CHECK_EQ(kernel_rt_tgsigqueueinfo(task, 100, 0, RT, sent_at), -LINUX_EINVAL);
     CHECK_EQ(kernel_rt_tgsigqueueinfo(task, 100, 101, RT, sent_at), 0);
-    CHECK_EQ(sent_kind, HOST_SIGNAL_THREAD);
-    CHECK_EQ(sent_group, 100);
     CHECK_EQ(kernel_signal_queue_pending(&task->pending), bit(SIGTERM_) | bit(RT));
+    CHECK_EQ(kernel_signal_queue_pending(&process.shared_pending), 0);
     kernel_signal_queue_clear(&task->pending);
 
     // kill, tkill and tgkill say who sent them.
+    task->signal_mask |= bit(SIGUSR1_);
+    CHECK_EQ(kernel_kill(task, 100, SIGUSR1_), 0);
+    LinuxSignalfdSiginfo taken;
+    CHECK(kernel_signal_queue_take(&process.shared_pending, bit(SIGUSR1_), &taken));
+    CHECK_EQ(taken.ssi_pid, 100);
+    CHECK_EQ(taken.ssi_code, LINUX_SI_USER);
+    task->signal_mask &= ~bit(SIGUSR1_);
     CHECK_EQ(kernel_kill(task, 100, 0), 0);
-    CHECK_EQ(sent_info.ssi_pid, 100);
-    CHECK_EQ(sent_info.ssi_code, LINUX_SI_USER);
     CHECK_EQ(kernel_kill(task, 100, 65), -LINUX_EINVAL);
     CHECK_EQ(kernel_kill(task, 300, 1), -LINUX_ESRCH);
     CHECK_EQ(kernel_kill(task, INT32_MIN, 1), -LINUX_ESRCH);
     CHECK_EQ(kernel_tkill(task, 0, 1), -LINUX_EINVAL);
     CHECK_EQ(kernel_tgkill(task, 0, 101, 1), -LINUX_EINVAL);
     CHECK_EQ(kernel_tgkill(task, 100, 101, SIGCHLD_), 0);
-    CHECK_EQ(sent_info.ssi_code, LINUX_SI_TKILL);
-    CHECK_EQ(sent_target, 101);
     CHECK_EQ(kernel_signal_queue_pending(&task->pending), bit(SIGCHLD_));
+    LinuxSignalfdSiginfo tkill;
+    CHECK(kernel_signal_queue_take(&task->pending, bit(SIGCHLD_), &tkill));
+    CHECK_EQ(tkill.ssi_code, LINUX_SI_TKILL);
+    CHECK_EQ(tkill.ssi_pid, 100);
+    kernel_signal_queue_post(&task->pending, &tkill);
 
     // A signal sigtimedwait does not wait for interrupts it.
     task->signal_mask &= ~bit(SIGCHLD_);

@@ -95,10 +95,20 @@ int64_t kernel_child_subreaper(KernelTask *task, int set, uint64_t argument);
 // JOB_SET_SESSION, with Linux's arguments.
 int64_t kernel_job_control(KernelTask *task, enum GuestJobOperation operation, int32_t pid, int32_t pgid);
 
-// Sends `info` to guest process or thread ids through the host (HostProc.send_signal), which
-// gets host identities: `target` and `group` as kill and tgkill take them.
+// Sends `info` to guest process or thread ids: `target` and `group` as kill and tgkill take them.
+// Each receiver gets it through the process table (kernel_process_queue_signal).
 int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
                               const LinuxSignalfdSiginfo *info);
+
+// Queues `info` for `target`, to its thread `tid` (0: the process), in the table, whose doorbell
+// reaches the host process that runs it (kernel_ptable_queue_signal). With a `sender`, the
+// sender's pid is shown as the receiver sees it, and one for a process the sender's host process
+// runs is pending before this returns (it adds the SIGNAL class's locks to what `sender` holds),
+// unless the sender sleeps (between kernel_block_begin and kernel_block_end); otherwise, and
+// without a sender (a reaper's), the receiver takes it when its relay runs. 0, -ESRCH or -EAGAIN.
+int64_t kernel_process_queue_signal(KernelProcessTable *table, struct KernelTask *sender,
+                                    const struct KernelSignalTarget *target, int32_t tid,
+                                    const LinuxSignalfdSiginfo *info);
 
 // The guest pid of a host process that the host reports (a lock's owner, a socket's peer, a
 // signal's sender), for the process whose system call runs now: 0 for one outside the instance,

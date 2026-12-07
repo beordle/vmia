@@ -196,22 +196,13 @@ static int signal_for(const GuestFileAsync *async, Change change, int32_t code, 
 
 static int64_t post_resolved(KernelProcessTable *table, KernelTask *task, const KernelSignalTarget *target,
                              int to_thread, const LinuxSignalfdSiginfo *info) {
-    const Host *host = task ? task->process->host : NULL;
-    if (host && host->proc && host->proc->send_signal) {
-        HostSignalTarget kind = to_thread ? HOST_SIGNAL_THREAD : HOST_SIGNAL_PROCESS;
-        if (target->vfork) kind = to_thread ? HOST_SIGNAL_VFORK_THREAD : HOST_SIGNAL_VFORK;
-        int thread = to_thread || target->vfork;
-        return host->proc->send_signal(task, kind, (int32_t)(thread ? target->host_thread : target->host),
-                                       thread ? (int32_t)target->host : 0, info);
-    }
-    return table->host && table->host->post_signal ? table->host->post_signal(target, to_thread, info) : 0;
+    return kernel_process_queue_signal(table, task, target, to_thread ? target->id : 0, info);
 }
 
 static void post_async(KernelProcessTable *table, KernelTask *task, const KernelSignalTarget *target,
                        const GuestFileAsync *owner, const LinuxSignalfdSiginfo *info) {
     int to_thread = owner->owner_type == LINUX_F_OWNER_TID;
-    if (!matches_owner(owner, target) || target->zombie || !target->host ||
-        ((to_thread || target->vfork) && !target->host_thread)) return;
+    if (!matches_owner(owner, target) || target->zombie || !target->host) return;
     if (owner->owner_euid && owner->owner_euid != target->uid && owner->owner_euid != target->suid &&
         owner->owner_uid != target->uid && owner->owner_uid != target->suid) return;
     if (post_resolved(table, task, target, to_thread, info) == -LINUX_EAGAIN && owner->signal &&
@@ -239,7 +230,7 @@ static void post_owner(KernelProcessTable *table, KernelTask *task, const GuestF
 
 void kernel_fasync_notify(KernelProcessTable *table, const GuestFileAsync *list, size_t count,
                          int32_t code, int64_t band) {
-    if (!table || !table->host || !table->host->post_signal) return;
+    if (!table) return;
     for (size_t i = 0; i < count; ++i) {
         const GuestFileAsync *owner = &list[i];
         Sending sending;

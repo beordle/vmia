@@ -921,21 +921,14 @@ static int64_t start_exec(KernelTask *task, int32_t pid, const KernelHandoff *re
 // (kernel_exec_record_start, start_exec), which runs the program; its exit, and a signal's default
 // action, end it in the process table alone (end_vfork), a host process being of no use to it.
 // Then the thread is the parent's again (finish_vfork). The parent's other threads go on as the
-// parent meanwhile. The thread holds the thread registry while it moves between the two
-// (windows_threads_lock), which keeps out every poster of signals (host/win32/signals.c).
+// parent meanwhile. The thread moves between the two under the locks of KSYS_LOCK_ALL, which keep
+// out the relay that posts the signals other processes send (kernel_signal_relay).
 static int64_t start_vfork(KernelTask *task, const KernelCloneArgs *request) {
     WindowsVfork *child = calloc(1, sizeof(*child));
     if (!child) return -LINUX_ENOMEM;
     child->fs_base = active->fs_base;
     child->clear_tid = active->guest.clear_tid;
-    int error = windows_signals_vfork_begin(active->guest.tid);
-    if (!error) {
-        const GuestHost *parent_host = host_of(task);
-        windows_threads_lock();
-        error = kernel_vfork_start(task, &child->child, parent_host, sockets_of(task), request->flags, NULL);
-        windows_threads_unlock();
-        if (error) windows_signals_vfork_end(active->guest.tid);
-    }
+    int error = kernel_vfork_start(task, &child->child, host_of(task), sockets_of(task), request->flags, NULL);
     if (error) {
         free(child);
         return error;
@@ -951,10 +944,7 @@ static int64_t start_vfork(KernelTask *task, const KernelCloneArgs *request) {
 // the parent's clone returns: the child's pid, or a negative errno.
 static int64_t finish_vfork(KernelTask *task, int64_t result) {
     WindowsVfork *child = (WindowsVfork *)kernel_vfork_child(task->process);
-    windows_threads_lock();
     kernel_vfork_join(task, &result);
-    windows_threads_unlock();
-    windows_signals_vfork_end(active->guest.tid);
     set_fs_base(child->fs_base);
     active->guest.clear_tid = child->clear_tid;
     if (kernel_vfork_release(&child->child)) free(child); // else a signalfd still names it

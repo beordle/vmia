@@ -24,7 +24,10 @@ enum {
     // foreground group, and groups its end orphans. More are not told.
     HANGUPS = 8,
     LINUX_SIGHUP = 1, LINUX_SIGCONT = 18,
-    // A pass over the records sends to this many host processes at most (signal_group).
+    // Linux's si_codes of a signal from a process (kill) and from the kernel, and its first
+    // real-time signal.
+    SI_USER_ = 0, SI_KERNEL_ = 0x80, SIGRTMIN_ = 32,
+    // A pass over the records queues for this many processes at most (signal_group).
     SIGNAL_BATCH = 64,
     // Spins before the lock's holder is checked: each yields once spinning has not been enough.
     SPINS_BEFORE_YIELD = 64,
@@ -45,7 +48,7 @@ typedef struct {
         int cont; // SIGCONT after SIGHUP
     } hangups[HANGUPS];
     unsigned hangup_count;
-    int64_t namespace_members[KERNEL_PID_SLOTS];
+    int32_t namespace_members[KERNEL_PID_SLOTS]; // what the end of a namespace's init kills
     unsigned namespace_member_count;
 } Notices;
 
@@ -297,7 +300,10 @@ static void ns_files_exit(KernelPidTable *records, int32_t pid) {
     }
 }
 
+static void drop_queued(KernelPidTable *records, unsigned slot);
+
 static void release(KernelPidTable *records, KernelPidRecord *record) {
+    if (record->kind == KERNEL_PID_PROCESS) drop_queued(records, (unsigned)(record - records->records));
     if (record->kind == KERNEL_PID_PROCESS) ns_files_exit(records, record->id);
     if (record->cred.user_namespace) kernel_userns_release(&records->user_namespaces, record->cred.user_namespace);
     pidns_put(records, record->pid_namespace);
@@ -431,6 +437,7 @@ static void notice_parent(KernelProcessTable *table, Notices *notices, int32_t p
         .ssi_utime = child->user_ns / 10000000, .ssi_stime = child->system_ns / 10000000, // clock ticks
     };
     int mailbox = table->host ? table->host->child_signal_mailbox : 0;
+    notice->host_sends = mailbox == KERNEL_CHILD_MAILBOX_CORE_WAIT && !notice->core_wait;
     if (notice->signal == LINUX_SIGCHLD &&
         (mailbox == KERNEL_CHILD_MAILBOX_ALL || (mailbox == KERNEL_CHILD_MAILBOX_CORE_WAIT && child->core_wait))) {
         KernelChildSignal *pending = &records->child_signals[parent - records->records];
@@ -451,12 +458,17 @@ static void notice_parent(KernelProcessTable *table, Notices *notices, int32_t p
 // waitable, and their parents' waits look again: a wait never returns a child before the signal
 // its end sent has gone out to the parent.
 static void deliver(KernelProcessTable *table, const Notices *notices) {
-    if (table->host && table->host->signal)
-        for (unsigned i = 0; i < notices->namespace_member_count; ++i)
-            table->host->signal(table->context, notices->namespace_members[i], 0, 9);
+    // SIGKILL from the kernel, for the processes of a namespace whose init ended.
+    const LinuxSignalfdSiginfo kill = {.ssi_signo = 9, .ssi_code = SI_KERNEL_};
+    for (unsigned i = 0; i < notices->namespace_member_count; ++i)
+        kernel_ptable_queue_signal(table, notices->namespace_members[i], 0, &kill);
     int notify = table->host && table->host->notify;
-    for (unsigned index = 0; notify && index < notices->count; ++index)
-        table->host->notify(table->context, &notices->notices[index]);
+    for (unsigned index = 0; index < notices->count; ++index) {
+        const KernelPidNotice *notice = &notices->notices[index];
+        if (notice->signal && !notice->mailbox && !notice->host_sends)
+            kernel_ptable_queue_signal(table, notice->pid, 0, &notice->info);
+        if (notify) table->host->notify(table->context, notice);
+    }
     for (unsigned index = 0; index < notices->hangup_count; ++index) {
         signal_group(table, notices->hangups[index].pgid, LINUX_SIGHUP);
         if (notices->hangups[index].cont) signal_group(table, notices->hangups[index].pgid, LINUX_SIGCONT);
@@ -739,7 +751,7 @@ int kernel_ptable_set_host(KernelProcessTable *table, int32_t id, int64_t host, 
         // kernel_ptable_host_exited), and the process must end with it, not live on unwaitable.
         if (host && host != record->host) {
             record->host_thread = host_thread;
-            record->flags &= (uint8_t)~(KERNEL_PID_VFORK | KERNEL_PID_HOST_GONE);
+            record->flags &= (uint8_t)~KERNEL_PID_HOST_GONE;
             record->child_receiver = 0;
         } else if (host_thread) {
             record->host_thread = host_thread;
@@ -1003,13 +1015,13 @@ void kernel_ptable_hangup(KernelProcessTable *table, uint32_t terminal) {
     unlock(table);
 }
 
-// Sends `signal` from the kernel to every live process of group `pgid`, without the lock: a pass
-// takes the host processes of a batch of records under it, and sends once it is released.
+// Sends `signal` from the kernel to every live process of group `pgid`: a pass takes the pids of a
+// batch of records under the lock, and queues once it is released.
 static void signal_group(KernelProcessTable *table, int32_t pgid, int signal) {
-    if (!table->host || !table->host->signal || pgid <= 0) return;
+    if (pgid <= 0) return;
+    const LinuxSignalfdSiginfo info = {.ssi_signo = (uint32_t)signal, .ssi_code = SI_KERNEL_};
     for (unsigned next = 0; next < used_slots(table->records);) {
-        // Each member's host process, and for a vfork child the host thread it runs on there.
-        int64_t hosts[SIGNAL_BATCH], threads[SIGNAL_BATCH];
+        int32_t members[SIGNAL_BATCH];
         unsigned count = 0;
         lock(table);
         for (; next < used_slots(table->records) && count < SIGNAL_BATCH; ++next) {
@@ -1018,12 +1030,10 @@ static void signal_group(KernelProcessTable *table, int32_t pgid, int signal) {
                 record->kind != KERNEL_PID_PROCESS || record->pgid != pgid || !record->host ||
                 (record->flags & KERNEL_PID_HOST_GONE))
                 continue;
-            threads[count] = record->flags & KERNEL_PID_VFORK ? record->host_thread : 0;
-            hosts[count++] = record->host;
+            members[count++] = record->id;
         }
         unlock(table);
-        for (unsigned index = 0; index < count; ++index)
-            table->host->signal(table->context, hosts[index], threads[index], signal);
+        for (unsigned index = 0; index < count; ++index) kernel_ptable_queue_signal(table, members[index], 0, &info);
     }
 }
 
@@ -1074,23 +1084,6 @@ int kernel_ptable_in_foreground(const KernelProcessTable *table, int32_t pid, ui
                    __atomic_load_n(&bound->foreground, __ATOMIC_RELAXED) == pgid;
     }
     return 0;
-}
-
-int kernel_ptable_foreground_vfork(const KernelProcessTable *table, int64_t host, uint32_t terminal, int64_t *threads,
-                                   int max) {
-    int count = 0;
-    for (unsigned index = 0; table && terminal && host && index < used_slots(table->records) && count < max; ++index) {
-        const KernelPidRecord *record = &table->records->records[index];
-        if (__atomic_load_n(&record->state, __ATOMIC_RELAXED) != KERNEL_PID_RUNNING ||
-            __atomic_load_n(&record->kind, __ATOMIC_RELAXED) != KERNEL_PID_PROCESS ||
-            !(__atomic_load_n(&record->flags, __ATOMIC_RELAXED) & KERNEL_PID_VFORK) ||
-            __atomic_load_n(&record->host, __ATOMIC_RELAXED) != host)
-            continue;
-        int64_t thread = __atomic_load_n(&record->host_thread, __ATOMIC_RELAXED);
-        if (thread && kernel_ptable_in_foreground(table, __atomic_load_n(&record->id, __ATOMIC_RELAXED), terminal))
-            threads[count++] = thread;
-    }
-    return count;
 }
 
 // ---- Exit and reparenting -----------------------------------------------------------------------
@@ -1217,7 +1210,7 @@ static void end_process(KernelProcessTable *table, KernelPidRecord *process, int
         if (!was_dead) FOR_EACH_PROCESS(records, member) {
             if (member != process && member->state != KERNEL_PID_ZOMBIE && member->host &&
                 pidns_contains(records, ns, member->pid_namespace) && notices->namespace_member_count < KERNEL_PID_SLOTS)
-                notices->namespace_members[notices->namespace_member_count++] = member->host;
+                notices->namespace_members[notices->namespace_member_count++] = member->id;
         }
     }
     ns_files_exit(records, process->id);
@@ -1746,8 +1739,7 @@ static KernelSignalTarget target_of(KernelPidTable *records, const KernelPidReco
                                 .zombie = record->state == KERNEL_PID_ZOMBIE ||
                                           (record->flags & KERNEL_PID_HOST_GONE) || (process && process->exiting),
                                 .uid = record->cred.uid, .suid = record->cred.suid,
-                                .sid = process ? process->sid : 0, .tgid = process ? process->id : record->id,
-                                .vfork = record->kind == KERNEL_PID_PROCESS && (record->flags & KERNEL_PID_VFORK)};
+                                .sid = process ? process->sid : 0, .tgid = process ? process->id : record->id};
 }
 
 static int group_targets(KernelPidTable *records, int32_t group, KernelSignalTarget *out, int max) {
@@ -2047,4 +2039,76 @@ int kernel_ptable_job(KernelProcessTable *table, int32_t caller_id, enum GuestJo
     unlock(table);
     deliver(table, &notices);
     return result;
+}
+
+// ---- Signals between processes ------------------------------------------------------------------
+
+static KernelQueuedSignal *queued_at(KernelPidTable *records, uint32_t link) { return &records->queued[link - 1]; }
+
+// Under the lock: the signals queued for the process of slot `slot` go back to the pool.
+static void drop_queued(KernelPidTable *records, unsigned slot) {
+    KernelQueuedSignals *list = &records->queued_lists[slot];
+    while (list->head) {
+        uint32_t link = list->head;
+        list->head = queued_at(records, link)->next;
+        queued_at(records, link)->next = records->queued_free;
+        records->queued_free = link;
+    }
+    list->tail = 0;
+}
+
+int kernel_ptable_queue_signal(KernelProcessTable *table, int32_t pid, int32_t tid, const LinuxSignalfdSiginfo *info) {
+    KernelPidTable *records = table->records;
+    int signal = (int)info->ssi_signo;
+    if (signal < 1 || signal > 64) return 0;
+    lock(table);
+    KernelPidRecord *process = live_process(records, pid);
+    int64_t host = process && !(process->flags & KERNEL_PID_HOST_GONE) ? process->host : 0;
+    int error = process ? 0 : -LINUX_ESRCH;
+    if (process && process->state == KERNEL_PID_ZOMBIE) error = 1; // as if it arrived and was dropped
+    KernelQueuedSignals *list = process ? &records->queued_lists[process - records->records] : NULL;
+    if (!error && signal < SIGRTMIN_) {
+        // A standard signal is pending once: one already queued for the same receiver stays.
+        for (uint32_t link = list->head; link && !error; link = queued_at(records, link)->next)
+            if ((int)queued_at(records, link)->info.ssi_signo == signal && queued_at(records, link)->tid == tid)
+                error = 1;
+    }
+    int queued = 0;
+    if (!error) {
+        uint32_t link = records->queued_free;
+        if (link) records->queued_free = queued_at(records, link)->next;
+        else if (records->queued_used < KERNEL_QUEUED_SIGNALS) link = ++records->queued_used;
+        if (link) {
+            *queued_at(records, link) = (KernelQueuedSignal){.tid = tid, .info = *info};
+            if (list->tail) queued_at(records, list->tail)->next = link;
+            else list->head = link;
+            list->tail = link;
+            queued = 1;
+        } else {
+            error = info->ssi_code == SI_USER_ ? 1 : -LINUX_EAGAIN;
+        }
+    }
+    unlock(table);
+    if (error < 0) return error;
+    if (queued && host && table->ring) table->ring(table, host);
+    return 0;
+}
+
+int kernel_ptable_take_signal(KernelProcessTable *table, int32_t pid, int32_t *tid, LinuxSignalfdSiginfo *info) {
+    KernelPidTable *records = table->records;
+    lock(table);
+    KernelPidRecord *process = live_process(records, pid);
+    KernelQueuedSignals *list = process ? &records->queued_lists[process - records->records] : NULL;
+    uint32_t link = list ? list->head : 0;
+    if (link) {
+        KernelQueuedSignal *entry = queued_at(records, link);
+        *tid = entry->tid;
+        *info = entry->info;
+        list->head = entry->next;
+        if (!list->head) list->tail = 0;
+        entry->next = records->queued_free;
+        records->queued_free = link;
+    }
+    unlock(table);
+    return link != 0;
 }
