@@ -454,6 +454,17 @@ typedef struct {
 | Windows 的 dcache 节点（`pins_ancestors`） | 与 Linux 相同的缓存 | 持有目录句柄省掉重开 | 正确性优先：这样的挂载只缓存条目不缓存节点，代价是走路径时重开目录；要在真的 Windows 上量 |
 | `/dev`、选项 | | | 两边一致：不在热路径上 |
 
+### 7.2a 路径调用的并发：按挂载点决定，而不是按整张挂载表
+
+测出来的（Linux，`io.walk-mt`，4 个线程遍历同一棵树）：12,299 ns/项，原生 563；单线程 `io.walk` 4,647。原因是 `kernel_files_concurrent`（`core/fs/mount_space.c:143`）的规则：进程的挂载表里只要有一个不是 `KernelFsOps.concurrent` 的挂载点（`exclusive_mounts`），所有路径调用（open、stat、getdents、close）都拿独占锁。每个 worker 都挂的 tracefs 没标，所以这条规则让路径调用在所有平台、所有进程里都没并发过。tracefs 本身无状态，已单独标上（提交 `60f62d8`）：降到 2,468 ns/项。
+
+剩下的不可并发的：overlayfs、indexfs（Windows 的根目录是镜像，Linux 的 `--root DIR:immutable` 也是它）、FUSE、macOS 的 `proxy_fs` 和设备文件系统。它们挂着，就照样整个进程串行：Windows 和带可写上层的 Linux 一直如此。本设计的要求：
+
+1. **按挂载点决定**：去掉 `exclusive_mounts`。路径解析走进一个不可并发的挂载点时，才返回 `KERNEL_RESTART_EXCLUSIVE`，由分发器拿独占锁重跑；没走进去的调用照样并发。
+2. **hostfs 可并发**，与今天的 `dir_fs` 一样。
+3. **overlayfs、indexfs 改成可并发**（各自的状态加自己的锁，与 tmpfs 一样），FUSE 的连接本来按请求排队，也标上。属于迁移的第 1 步之前的独立一步，各平台立刻受益。
+4. `io.walk-mt` 进性能门槛：4 线程每项的时间不得高于单线程 `io.walk` 的一半。
+
 ### 7.3 怎么量
 
 - `tests/perf`（`bench.py`）里文件系统的用例：`io.small-files`（建、stat、开、删）、`io.walk`、`io.walk-mt`（查名字是否在一个进程里串行）、`io.walk-overlay`（根是 overlay）、`io.walk-image`（不可变的根）、`io.read`、`io.write`，以及 `app.git`、`app.compile`、`app.sqlite`、`app.python`；新加 `io.lock`（4.1）。每一步前后在 Linux 上跑这些，`bench.py gate` 对 `baseline/linux-x86_64.json`。
