@@ -156,6 +156,18 @@ typedef struct {
     int64_t nsec;
 } KernelTimespec;
 
+// KernelStat.mode's file types, as Linux's S_IF*.
+enum {
+    KERNEL_S_IFMT = 0170000,
+    KERNEL_S_IFSOCK = 0140000,
+    KERNEL_S_IFLNK = 0120000,
+    KERNEL_S_IFREG = 0100000,
+    KERNEL_S_IFBLK = 0060000,
+    KERNEL_S_IFDIR = 0040000,
+    KERNEL_S_IFCHR = 0020000,
+    KERNEL_S_IFIFO = 0010000,
+};
+
 typedef struct {
     uint64_t dev;
     uint64_t ino;
