@@ -130,7 +130,7 @@
 | 凭据 | 线程（实际按进程） | 进程表，是 | 进程表，是 | 在 task 里，对别的进程的权限检查用宿主 pid（90-known-defects.md） | 进程表里 | `auth.Credentials` |
 | rlimit | 进程，`fork` 继承 | 否：`setrlimit` 只保留 `RLIMIT_CORE`（在进程表里），其余忽略（`rlimit-fork`）；`prlimit` 别的进程是 `EPERM`（`prlimit-other`，`core/syscall.c:381`） | 同左 | 码：同左 | fd 软上限存；其余取新 worker 的 | `ThreadGroup.limits` |
 | 别的进程的属性（`setpriority`、`/proc/PID/fd`） | 实例 | 否：`setpriority` 是 `ENOSYS`（`priority-other`），`/proc/PID/fd` 是 `EACCES`（`proc-other-fd`） | 同左 | 码 | — | 有 |
-| 间隔定时器（`setitimer`） | 进程，`fork` 不继承，`execve` 保留 | 否：x86-64 上 `ENOSYS`（`itimer-fork`） | 同左 | 码 | 不存 | `ThreadGroup.itimerRealTimer` |
+| 间隔定时器（`setitimer`、`alarm`、POSIX 定时器） | 进程，`fork` 不继承，`execve` 保留 `ITIMER_REAL`、删 POSIX 定时器 | `KernelProcess.timers`，core 的定时器线程（31-timers.md），是（`timers-fork`、`timers-exec`）；`ITIMER_VIRTUAL`、`ITIMER_PROF` 未做 | 同左 | 同左（core，未运行） | 不存 | `ThreadGroup.itimerRealTimer` |
 | pidfd | 描述（指向进程） | 否：`ENOSYS`（`pidfd`） | 同左 | 码 | — | `pidfd.go` |
 | cwd、root、umask | 进程（`CLONE_FS` 可共享） | `KernelFiles`，`fork` 复制，是 | `fork` 交接，是 | 是（码） | PROCESS 记录 | `FSContext` |
 | 挂载命名空间 | 实例（一个命名空间） | `KernelMountSpace`，实例共享内存，是（`tests/linux/fuse.c`） | 是 | 否（码）：`mount(2)` 是 `EPERM` | 运行时挂载存在时拍摄拒绝 | `vfs.MountNamespace` |
@@ -154,7 +154,7 @@
 | G6 | `SCM_RIGHTS` 传不了进程级对象 | Linux、Windows | Linux x86-64 和 Windows x64 已支持 tmpfs 普通文件、eventfd、tmpfs FIFO、timerfd、memfd 和使用实例关注表的 epoll。Linux x86-64 和 Windows x64 已能传递 TCP listener、已连接 TCP 和 UDP。`/dev` 的设备和 signalfd 按 5.6 的"只有身份和状态标志的文件"传递。含进程内关注项的 epoll 返回 `EOPNOTSUPP` | 探针；90-known-defects.md 已列 |
 | G7 | 没有 POSIX 消息队列（SysV IPC 已修：28-sysv-ipc.md） | Linux、Windows、macOS | 明确失败（`ENOSYS`），多数程序有退路 | 探针 |
 | G8 | 没有 memfd | Linux、Windows | 明确失败（`ENOSYS`）；Chromium、Wayland、systemd 有退路但走慢路径 | 探针 |
-| G9 | 别的进程的属性、rlimit、间隔定时器、pidfd | 全部 | `setrlimit` 悄悄不生效（`ulimit -n` 无效）；`setitimer` `ENOSYS`；`prlimit -p` 失败 | 探针 |
+| G9 | 别的进程的属性、rlimit、间隔定时器、pidfd | 全部 | `setrlimit` 悄悄不生效（`ulimit -n` 无效）；`prlimit -p` 失败 | 探针 |
 | G10 | inotify 永不触发 | 全部 | 文件监视的程序（编辑器、构建监视）不刷新，悄悄 | 探针 |
 | G11 | macOS 接入 `KernelInstanceShared` | macOS ARM64 | 已共享 `/dev/shm` 和 socketpair 队列，普通文件可通过 SCM_RIGHTS 跨进程传递。具名 AF_UNIX、事件对象、共享 futex 和进程控制仍分阶段接入 | 探针 |
 | R1 | Windows `pread`/`pwrite` 临时移动共享的文件指针 | Windows x64 | 另一个进程同时 `read` 用错偏移 | 码（注释自己说了） |

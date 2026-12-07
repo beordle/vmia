@@ -240,17 +240,19 @@ if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/fixed-image.out"; then
     problems=1
 fi
 
-# The real interval timer and the CPU times (tests/linux/timers.c: host/win32/interval_timer.c,
+# The real interval timer and the CPU times (tests/linux/timers.c: core/task/timer.c,
 # host/win32/usage.c) as the host kernel reports them to the same program.
 "$out/timers" >"$out/timers-native.out"
 timers_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
 timers_command="$timers_command '$wine' '$worker' run '$(windows_path "$out/timers")'"
 status=0
-(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$timers_command") >"$out/timers.raw" 2>&1 </dev/null || status=$?
+# Only the guest's standard output is compared: wine writes its own warnings to standard error.
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$timers_command") >"$out/timers.raw" 2>"$out/timers.err" </dev/null || status=$?
 tr -d '\r' <"$out/timers.raw" >"$out/timers.out"
 if [ "$status" -ne 0 ] || ! cmp -s "$out/timers-native.out" "$out/timers.out"; then
     printf 'wine smoke: the timers differ from the host kernel'"'"'s (status %s):\n' "$status"
     diff "$out/timers-native.out" "$out/timers.out" | head -n 10 | sed 's/^/    /'
+    grep -v '^Fontconfig' "$out/timers.err" | tail -n 5 | sed 's/^/    /'
     problems=1
 fi
 

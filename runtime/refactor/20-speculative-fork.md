@@ -249,7 +249,7 @@ fork 子进程做的事高度重复：同一个 shell 每次 `fork` 都写同一
 | 等待（不睡的） | `wait4`/`waitid` 带 `WNOHANG`，`poll`/`ppoll`/`select`/`pselect6`/`epoll_wait` 超时为 0 | 会睡的由第 6.2 节处理 |
 | 嵌套 | `vfork`、`clone(CLONE_VM \| CLONE_VFORK)` | 第 4.5 节 |
 
-先物化的（举例，不必穷举，因为不在白名单就是物化）：`fork`/`clone` 不带 `CLONE_VM`（嵌套 fork）、`clone` 建线程、`mmap`、`munmap`、`mprotect`、`mremap`、`brk`、`madvise`、`mlock` 一族（地址空间的变化，撤销日志不记录区域表）、`fcntl` 的 `F_SETLK`/`F_SETLKW`/`F_GETLK`（POSIX 记录锁的所有者是宿主进程，`host/win32/file_locks.h`，推测子进程会被当成父进程）、`shmat`/`shmdt`/`semop`/`msg*`、`io_uring_*`、`io_setup`、`timer_create`、`setitimer`、`alarm`（今天 Windows 上没有，以后有了也是按进程的）、`mount`、`umount2`、`chroot`、`pivot_root`、`unshare`、`setns`、`personality`、`getrusage`、`times`、`clock_gettime(CLOCK_PROCESS_CPUTIME_ID)`（宿主进程的 CPU 时间是父进程的）、`ptrace`、`sched_yield`（子进程想让出处理器，即在等别人）、`nanosleep`、`clock_nanosleep`、`pause`、`sigsuspend`、`rt_sigtimedwait`。
+先物化的（举例，不必穷举，因为不在白名单就是物化）：`fork`/`clone` 不带 `CLONE_VM`（嵌套 fork）、`clone` 建线程、`mmap`、`munmap`、`mprotect`、`mremap`、`brk`、`madvise`、`mlock` 一族（地址空间的变化，撤销日志不记录区域表）、`fcntl` 的 `F_SETLK`/`F_SETLKW`/`F_GETLK`（POSIX 记录锁的所有者是宿主进程，`host/win32/file_locks.h`，推测子进程会被当成父进程）、`shmat`/`shmdt`/`semop`/`msg*`、`io_uring_*`、`io_setup`、`timer_create`、`setitimer`、`alarm`（定时器是进程的，31-timers.md）、`mount`、`umount2`、`chroot`、`pivot_root`、`unshare`、`setns`、`personality`、`getrusage`、`times`、`clock_gettime(CLOCK_PROCESS_CPUTIME_ID)`（宿主进程的 CPU 时间是父进程的）、`ptrace`、`sched_yield`（子进程想让出处理器，即在等别人）、`nanosleep`、`clock_nanosleep`、`pause`、`sigsuspend`、`rt_sigtimedwait`。
 
 ### 6.2 会睡的调用：在睡之前物化
 

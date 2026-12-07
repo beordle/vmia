@@ -1,4 +1,5 @@
 #include "core/task/exec_record.h"
+#include "core/task/timer.h"
 #include "core/task/seccomp.h"
 #include "core/errno_map.h"
 #include "core/event/epoll.h"
@@ -394,6 +395,11 @@ static void put_process(SnapshotWriter *out, const KernelTask *task, const Kerne
         snapshot_put_u64(out, action->restorer);
         snapshot_put_u64(out, action->mask);
     }
+    // ITIMER_REAL, which execve keeps (core/task/timer.h).
+    KernelItimerState real;
+    kernel_timers_export_real(task->process, &real);
+    snapshot_put_u64(out, (uint64_t)real.value);
+    snapshot_put_u64(out, (uint64_t)real.interval);
     snapshot_end(out);
 }
 
@@ -506,10 +512,14 @@ static int get_process(SnapshotReader *in, KernelTask *task, KernelFiles *files)
         action->restorer = snapshot_get_u64(in);
         action->mask = snapshot_get_u64(in);
     }
+    KernelItimerState real;
+    real.value = (int64_t)snapshot_get_u64(in);
+    real.interval = (int64_t)snapshot_get_u64(in);
     if (in->error) return in->error;
     // execve's own changes, and the host's dispositions after them.
     kernel_signal_on_exec(task);
     kernel_signal_route_all(process);
+    kernel_timers_import_real(process, &real);
     return kernel_files_chdir(files, cwd);
 }
 

@@ -1,4 +1,5 @@
 #include "ptrace.h"
+#include "host/posix/kernel_thread.h"
 #include "shadow_x86_64.h"
 #include "guest_services.h"
 #include "memory_x86_64.h"
@@ -282,6 +283,7 @@ static const HostThread thread_signals = {
     .wait_signal = wait_signal, .signal_posted = signal_posted, .interrupt = darwin_x86_interrupt_thread,
     .debug_stop = darwin_x86_debug_stop,
     .host_call = host_call,
+    .start = posix_kernel_thread_start,
 };
 const Host darwin_x86_signal_host = {.proc = &process_signals, .thread = &thread_signals};
 

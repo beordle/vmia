@@ -12,7 +12,6 @@
 #include "../host/win32/socket_handoff.h"
 #include "../host/win32/threads.h"
 #include "../host/win32/win_hal.h"
-#include "../host/win32/interval_timer.h"
 #include "../host/win32/usage.h"
 #include "../abi/cpu_model.h"
 #include "../abi/guest_abi.h"
@@ -1598,7 +1597,6 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY: case GUEST_TIME:
         return linux_clock_operation(&worker.image.memory, op, args, windows_sample_clock);
     case GUEST_NANOSLEEP: return guest_nanosleep(args[0], args[1]);
-    case GUEST_ITIMER: return kernel_itimer_guest(task, args, windows_real_itimer);
     case GUEST_CLOCK_NANOSLEEP: return windows_clock_nanosleep_guest(&worker.image.memory, args, &kernel_block_hooks);
     case GUEST_YIELD: SwitchToThread(); return 0;
     case GUEST_TEST_HANDLE: return test_handle(files, args);

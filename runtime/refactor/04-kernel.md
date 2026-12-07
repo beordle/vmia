@@ -96,7 +96,7 @@ typedef struct HostProc {                                     // 4f
 
 ## 4b 信号状态
 
-**涉及的操作。** `SIGACTION`、`SIGMASK`、`SIGPENDING`、`SIGALTSTACK`、`SIGSUSPEND`、`SIGTIMEDWAIT`、`RT_SIGQUEUEINFO`、`KILL`、`SIGNALFD`，以及 `GuestHost.exchange_signal_mask`。`ITIMER` 留在平台（它直接用宿主的 `setitimer`）。
+**涉及的操作。** `SIGACTION`、`SIGMASK`、`SIGPENDING`、`SIGALTSTACK`、`SIGSUSPEND`、`SIGTIMEDWAIT`、`RT_SIGQUEUEINFO`、`KILL`、`SIGNALFD`，以及 `GuestHost.exchange_signal_mask`。定时器（`setitimer`、`alarm`、`timer_create` 一族）也在 core（31-timers.md），平台只提供起线程的原语 `HostThread.start`。
 
 **现状。**
 
