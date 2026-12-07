@@ -433,8 +433,9 @@ typedef struct {
     uint64_t traps;
     uint64_t bank_bytes_reserved;  // address space of the banks
     uint64_t bank_bytes_committed; // of that, what the host has made usable (commit charge)
-    // Heap memory of the engine's records: blocks, links and watched pages. The lookup table and
-    // the block buckets (X86ShadowHost.allocate_tables) are a fixed X86_TABLE_SIZE * 16 bytes on top.
+    // Heap memory of the engine's records: blocks, links and watched pages. On top: the lookup
+    // table, a fixed X86_TABLE_SIZE * X86_TABLE_WAYS * 8 bytes, and the block buckets, 8 bytes each,
+    // as many as the blocks round up to a power of two, at least 4096 (X86ShadowHost.allocate_tables).
     uint64_t metadata_bytes;
     // Calls of the engine's locked lookup from its own code (traps, misses, and system calls whose
     // way back the lookup table did not have: continue_unlocked counts nothing), and of those the

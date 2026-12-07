@@ -18,12 +18,15 @@
 #include <string.h>
 
 enum {
-    // Hash buckets for exact block lookup: about one block each in a large program (Chromium's
-    // processes translate 150 to 300 thousand blocks as they start), so that a lookup the
-    // table misses walks a chain of one or two. The host's zeroed memory commits only the pages
-    // of buckets used.
-    X86_BLOCK_BUCKET_BITS = 18,
-    X86_BLOCK_BUCKETS = 1u << X86_BLOCK_BUCKET_BITS,
+    // Hash buckets for exact block lookup, about one block each, so that a lookup the table misses
+    // walks a chain of one or two: 2^X86_BLOCK_BUCKET_FIRST_BITS of them at first, doubled as the
+    // blocks outnumber them (grow_buckets_locked), up to 2^X86_BLOCK_BUCKET_MAX_BITS, enough for
+    // a large program (Chromium's processes translate 150 to 300 thousand blocks as they start).
+    // The host's zeroed memory holds the most there can be, and only the pages of the buckets in
+    // use are ever written: the hash spreads blocks over every bucket in use, so a fixed count
+    // would have a small program write every page of it.
+    X86_BLOCK_BUCKET_FIRST_BITS = 12,
+    X86_BLOCK_BUCKET_MAX_BITS = 18,
     X86_CODE_PAGE_BUCKETS = 1u << 12, // 4096 hash buckets for the pages of code that may change
     // A thread's code space (X86CodeSpace, engine/shadow/code_space.h): the bytes of code and of
     // cells it takes from a bank at a time, and the bytes of cells a translation needs at least (of
@@ -99,7 +102,7 @@ typedef struct CodePage {
 enum {
     TABLE_PAGE_BYTES = 4096,
     TABLE_ENTRY_BYTES = X86_TABLE_SIZE * X86_TABLE_WAYS * 8,
-    TABLE_BUCKET_BYTES = X86_BLOCK_BUCKETS * sizeof(void *),
+    TABLE_BUCKET_BYTES = ((size_t)1 << X86_BLOCK_BUCKET_MAX_BITS) * sizeof(void *),
 };
 
 static struct {
@@ -149,7 +152,9 @@ static struct {
     KernelMutex pause_lock; // what a thread that waits for others sleeps on
     KernelCond pause;
 
-    X86Block **buckets; // X86_BLOCK_BUCKETS of them, after the lookup table's entries
+    X86Block **buckets;   // after the lookup table's entries; 2^bucket_bits of them in use
+    uint32_t bucket_bits; // stored with the lock, read without it by find_block_unlocked
+    size_t bucketed;      // the blocks the buckets list
     X86Block *all_blocks;
     // The blocks whose code is on each page of each bank, kept and forgotten ones alike, by the
     // bank's index (NULL until its first block): which block a host PC is in (block_holding_locked),
@@ -224,9 +229,14 @@ static void free_record(void *record, size_t size) {
 
 // Fibonacci hashing: the multiply carries every bit of the address into the top bits, which
 // blocks a few bytes apart, in one region of code, spread over the whole table.
-static inline size_t block_bucket(uint64_t guest_rip) {
-    return (size_t)((guest_rip * UINT64_C(0x9e3779b97f4a7c15)) >> (64 - X86_BLOCK_BUCKET_BITS));
+// The bucket of `bits` bits is the top bits of the product, so one more bit splits bucket i into
+// 2i and 2i + 1 (grow_buckets_locked).
+static inline size_t bucket_of(uint64_t guest_rip, uint32_t bits) {
+    return (size_t)((guest_rip * UINT64_C(0x9e3779b97f4a7c15)) >> (64 - bits));
 }
+
+// With the engine's lock held.
+static inline size_t block_bucket(uint64_t guest_rip) { return bucket_of(guest_rip, engine.bucket_bits); }
 
 static inline size_t code_page_bucket(uint64_t page) {
     return (size_t)(((page >> 12) ^ (page >> 24)) & (X86_CODE_PAGE_BUCKETS - 1));
@@ -446,11 +456,44 @@ static X86Block *find_block(uint64_t guest_rip) {
 // the bucket lists only change with single pointer stores, and the records they lose stay until
 // their bank is reused, which waits for the thread (forget_block). The block found may have been
 // forgotten meanwhile: its header, whose key is then empty, decides.
+//
+// The buckets may double meanwhile (grow_buckets_locked): the lookup may then miss the block, and
+// take the locked way, but every chain it follows ends.
 static const X86Block *find_block_unlocked(uint64_t guest_rip) {
-    for (const X86Block *b = __atomic_load_n(&engine.buckets[block_bucket(guest_rip)], __ATOMIC_ACQUIRE); b;
+    uint32_t bits = __atomic_load_n(&engine.bucket_bits, __ATOMIC_ACQUIRE);
+    for (const X86Block *b = __atomic_load_n(&engine.buckets[bucket_of(guest_rip, bits)], __ATOMIC_ACQUIRE); b;
          b = __atomic_load_n(&b->next_bucket, __ATOMIC_ACQUIRE))
         if (b->guest_rip == guest_rip) return b;
     return NULL;
+}
+
+// Doubles the buckets in use, with the engine's lock held, while lookups without it go on
+// (find_block_unlocked). Bucket i's chain splits into buckets 2i and 2i + 1 (bucket_of), from the
+// last bucket down: each bucket the halves land on is either new, its pages untouched until now,
+// or one already split, never one still to be read.
+//
+// A chain lists its blocks newest first (a block joins at the head), and each half keeps them in
+// that order, so every link, the old ones a lookup may still be on included, leads to an older
+// block, or to none: whatever count of buckets a lookup read, and whichever links change under it,
+// the chain it follows ends. It may miss its block, which is still in a bucket, and takes the
+// locked way, as it does for a block published after it looked.
+static void grow_buckets_locked(void) {
+    uint32_t bits = engine.bucket_bits;
+    for (size_t i = (size_t)1 << bits; i-- > 0;) {
+        X86Block *halves[2] = {NULL, NULL}, **ends[2] = {&halves[0], &halves[1]};
+        for (X86Block *b = engine.buckets[i], *next; b; b = next) {
+            next = b->next_bucket;
+            size_t half = bucket_of(b->guest_rip, bits + 1) & 1;
+            __atomic_store_n(ends[half], b, __ATOMIC_RELEASE);
+            ends[half] = &b->next_bucket;
+        }
+        __atomic_store_n(ends[0], NULL, __ATOMIC_RELEASE);
+        __atomic_store_n(ends[1], NULL, __ATOMIC_RELEASE);
+        // Bucket 2i is bucket i itself when i is 0: its head changes last.
+        __atomic_store_n(&engine.buckets[2 * i + 1], halves[1], __ATOMIC_RELEASE);
+        __atomic_store_n(&engine.buckets[2 * i], halves[0], __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&engine.bucket_bits, bits + 1, __ATOMIC_RELEASE);
 }
 
 // The entry for the block at shadow_pc: its header's distance from the table (shadow_abi.h).
@@ -493,6 +536,7 @@ static int allocate_tables(void) {
     x86_shadow_lookup_table = engine.table;
     engine.table_entries = (uintptr_t *)(memory + TABLE_PAGE_BYTES);
     engine.buckets = (X86Block **)(memory + TABLE_PAGE_BYTES + TABLE_ENTRY_BYTES);
+    engine.bucket_bits = X86_BLOCK_BUCKET_FIRST_BITS;
     const uint64_t empty_header[2] = {X86_TABLE_EMPTY_KEY, 0};
     _Static_assert(sizeof(empty_header) <= X86_TABLE_ENTRIES, "the empty header");
     memcpy(engine.table, empty_header, sizeof(empty_header));
@@ -991,6 +1035,9 @@ static X86Block *record_block(uint64_t guest_rip, size_t guest_bytes, uintptr_t 
         return NULL;
     }
 
+    if (engine.bucketed >= (size_t)1 << engine.bucket_bits && engine.bucket_bits < X86_BLOCK_BUCKET_MAX_BITS)
+        grow_buckets_locked();
+    ++engine.bucketed;
     size_t bkt = block_bucket(guest_rip);
     b->next_bucket = engine.buckets[bkt];
     __atomic_store_n(&engine.buckets[bkt], b, __ATOMIC_RELEASE); // find_block_unlocked
@@ -1018,7 +1065,10 @@ static void forget_block(X86Block *b) {
                      (uint64_t)X86_TABLE_EMPTY_KEY, __ATOMIC_RELEASE);
     X86Block **bslot = &engine.buckets[block_bucket(b->guest_rip)];
     while (*bslot && *bslot != b) bslot = &(*bslot)->next_bucket;
-    if (*bslot == b) __atomic_store_n(bslot, b->next_bucket, __ATOMIC_RELEASE);
+    if (*bslot == b) {
+        __atomic_store_n(bslot, b->next_bucket, __ATOMIC_RELEASE);
+        --engine.bucketed;
+    }
     if (b->prev_all) b->prev_all->next_all = b->next_all;
     else engine.all_blocks = b->next_all;
     if (b->next_all) b->next_all->prev_all = b->prev_all;
@@ -2147,6 +2197,7 @@ static void share_leave_locked(uint64_t start, uint64_t end) {
         X86Block **slot = &engine.buckets[block_bucket(b->guest_rip)];
         while (*slot != b) slot = &(*slot)->next_bucket;
         __atomic_store_n(slot, b->next_bucket, __ATOMIC_RELEASE); // find_block_unlocked
+        --engine.bucketed;
         if (b->prev_all) b->prev_all->next_all = b->next_all;
         else engine.all_blocks = b->next_all;
         if (b->next_all) b->next_all->prev_all = b->prev_all;
@@ -3312,6 +3363,8 @@ static void reset_all_locked(void) {
     if (engine.host.run_compat)
         compat_mapping_changed_locked(0, COMPAT_ADDRESS_LIMIT);
     engine.host.clear_tables(engine.table_entries, TABLE_ENTRY_BYTES + TABLE_BUCKET_BYTES);
+    engine.bucket_bits = X86_BLOCK_BUCKET_FIRST_BITS;
+    engine.bucketed = 0;
     // The process runs one thread (execve, its first clone): none looks for blocks without the lock.
     free_blocks(&engine.all_blocks);
     free_blocks(&engine.forgotten);
@@ -3466,7 +3519,7 @@ void x86_shadow_print_stats(void) {
             "watch_faults=%llu watch_replays=%llu watch_bursts=%llu watch_protections=%llu shared_drops=%llu "
             "object_drops=%llu traps=%llu lookups=%llu indirect_misses=%llu recycles=%llu "
             "inline_sites=%llu inline_links=%llu inline_skips=%llu diversions=%llu shadow_bytes=%llu "
-            "bank_reserved=%llu bank_committed=%llu metadata_bytes=%llu table_bytes=%llu translation_waits=%llu "
+            "bank_reserved=%llu bank_committed=%llu metadata_bytes=%llu table_bytes=%llu bucket_bytes=%llu translation_waits=%llu "
             "translation_retries=%llu checked_pages=%llu stale_entries=%llu shared_adopted=%llu "
             "shared_published=%llu shared_exits=%llu shared_bytes=%llu shared_located=%llu shared_full=%llu "
             "shared_diversions=%llu\n",
@@ -3482,6 +3535,7 @@ void x86_shadow_print_stats(void) {
             (unsigned long long)s.shadow_bytes_used,
             (unsigned long long)s.bank_bytes_reserved, (unsigned long long)s.bank_bytes_committed,
             (unsigned long long)s.metadata_bytes, (unsigned long long)TABLE_ENTRY_BYTES,
+            (unsigned long long)(sizeof(X86Block *) << engine.bucket_bits),
             (unsigned long long)s.translation_waits, (unsigned long long)s.translation_retries,
             (unsigned long long)s.checked_pages, (unsigned long long)s.stale_entries,
             (unsigned long long)s.shared_adopted, (unsigned long long)s.shared_published,
