@@ -219,6 +219,75 @@ static void system_calls(void) {
 // The layout two workers give the same loader and system calls: one whose window is the arena
 // (Windows) and one whose window reaches below it (Linux). Both must place everything at the same
 // addresses, so that a snapshot of either restores on the other.
+// A window that the host shares below the arena and above it (MmSpace.shared_high, shared_low), as
+// the Windows worker's does: the host's own memory there is never replaced or unmapped, a MAP_FIXED
+// over it fails with ENOMEM, and a hint above the arena is taken where it is free.
+static const uint64_t HOST_BELOW = MM_ARENA - 0x100000, HOST_ABOVE = MM_ARENA_END + 0x100000, HOST_BYTES = 0x10000;
+static uint64_t trespasses; // host calls that would have replaced or unmapped the host's memory
+
+static int host_owns(uint64_t start, uint64_t size) {
+    return (start < HOST_BELOW + HOST_BYTES && start + size > HOST_BELOW) ||
+           (start < HOST_ABOVE + HOST_BYTES && start + size > HOST_ABOVE);
+}
+static int sharing_map(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
+                       const MmSource *source, uint64_t offset) {
+    (void)space, (void)access, (void)source, (void)offset;
+    if (!host_owns(start, size)) return 0;
+    if (flags & MM_REPLACE) ++trespasses;
+    return -LINUX_EEXIST;
+}
+static int sharing_unmap(const MmSpace *space, uint64_t start, uint64_t size) {
+    (void)space;
+    if (host_owns(start, size)) ++trespasses;
+    return 0;
+}
+static int sharing_move(const MmSpace *space, uint64_t old, uint64_t old_size, uint64_t to, uint64_t new_size,
+                        unsigned flags) {
+    (void)space, (void)old, (void)old_size;
+    if ((flags & MM_REPLACE) && host_owns(to, new_size)) ++trespasses;
+    return 0;
+}
+static const MmHost sharing_host = {.map = sharing_map, .unmap = sharing_unmap, .protect = fake_protect,
+                                    .advise = fake_advise, .move = sharing_move, .sync = fake_sync};
+
+static void shared_window(void) {
+    GuestMemory memory = empty();
+    MmSpace space = {.memory = &memory, .low = 0x10000, .high = UINT64_C(0x7ffffffff000), .shared_high = MM_ARENA,
+                     .shared_low = MM_ARENA_END, .host = &sharing_host};
+    uint64_t fixed[6] = {HOST_BELOW - PAGE, 2 * PAGE, PROT_RW, ANONYMOUS_PRIVATE | FIXED, 0, 0};
+    // Below the arena: MAP_FIXED where the host has nothing maps; over the host's memory, ENOMEM.
+    CHECK_EQ(mm_map(&space, fixed, NULL), -LINUX_ENOMEM);
+    fixed[0] = HOST_BELOW - 2 * PAGE;
+    CHECK_EQ(mm_map(&space, fixed, NULL), HOST_BELOW - 2 * PAGE);
+    fixed[0] = HOST_BELOW - 2 * PAGE, fixed[1] = 3 * PAGE; // over its own mapping and the host's
+    CHECK_EQ(mm_map(&space, fixed, NULL), -LINUX_ENOMEM);
+    CHECK_EQ(permissions_at(&memory, HOST_BELOW - PAGE), RW | GUEST_ANONYMOUS);
+    // munmap across both takes the guest's mapping and leaves the host's memory alone.
+    CHECK_EQ(mm_unmap(&space, HOST_BELOW - 2 * PAGE, 4 * PAGE), 0);
+    CHECK_EQ(memory.region_count, 0);
+    // Above the arena the same, and MAP_FIXED_NOREPLACE over the host's memory is EEXIST.
+    fixed[0] = HOST_ABOVE, fixed[1] = PAGE;
+    CHECK_EQ(mm_map(&space, fixed, NULL), -LINUX_ENOMEM);
+    fixed[3] = ANONYMOUS_PRIVATE | NOREPLACE;
+    CHECK_EQ(mm_map(&space, fixed, NULL), -LINUX_EEXIST);
+    // A hint above the arena is taken where it is free; over the host's memory, and below the
+    // arena, the mapping goes where the layout puts it.
+    uint64_t hinted[6] = {HOST_ABOVE + HOST_BYTES, PAGE, PROT_RW, ANONYMOUS_PRIVATE, 0, 0};
+    CHECK_EQ(mm_map(&space, hinted, NULL), HOST_ABOVE + HOST_BYTES);
+    hinted[0] = HOST_ABOVE;
+    int64_t placed = mm_map(&space, hinted, NULL);
+    CHECK(placed >= (int64_t)MM_ARENA && placed < (int64_t)MM_ARENA_END);
+    hinted[0] = HOST_BELOW - 0x100000;
+    placed = mm_map(&space, hinted, NULL);
+    CHECK(placed >= (int64_t)MM_ARENA && placed < (int64_t)MM_ARENA_END);
+    // mremap may not move a mapping onto the host's memory.
+    uint64_t moved[6] = {(uint64_t)placed, PAGE, PAGE, 3, HOST_BELOW, 0}; // MREMAP_MAYMOVE | MREMAP_FIXED
+    CHECK_EQ(mm_remap(&space, moved), -LINUX_ENOMEM);
+    CHECK_EQ(permissions_at(&memory, (uint64_t)placed), RW | GUEST_ANONYMOUS);
+    CHECK_EQ(trespasses, 0);
+    free(memory.regions);
+}
+
 static void layout(void) {
     const uint64_t granule = MM_GRANULE, stack_bytes = MM_STACK_BYTES;
     GuestMemory arena_memory = empty(), wide_memory = empty();
@@ -462,6 +531,7 @@ int main(void) {
     free(memory.regions);
     free(search.regions);
     system_calls();
+    shared_window();
     layout();
     abi_page_sizes();
     large_guest_pages();

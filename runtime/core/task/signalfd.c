@@ -1,4 +1,5 @@
 #include "core/task/signalfd.h"
+#include "core/task/timer.h"
 #include "core/errno_map.h"
 #include "core/fd/fd_events.h"
 #include "core/fd/shared_status.h"
@@ -85,6 +86,7 @@ static int64_t signalfd_read(void *object, void *buffer, size_t size, unsigned o
     LinuxSignalfdSiginfo info;
     while (count < most && ((reader && kernel_signal_queue_take(&reader->pending, mask, &info)) ||
                             kernel_signal_queue_take(&signalfd->process->shared_pending, mask, &info))) {
+        kernel_timer_taken(signalfd->process, &info); // a POSIX timer's: what its timer missed
         // signalfd projects the siginfo union by signal number and code, even
         // when a custom child exit signal carries a child payload.
         if (info.child_event) {

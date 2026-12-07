@@ -111,6 +111,8 @@ typedef struct KernelProcess {
     // The locks its system calls take (core/event/kernel_lock.h). Zeroed, they are in
     // KERNEL_LOCKS_HOST mode: the worker locks for itself.
     KernelLocks locks;
+    // Its timers (core/task/timer.h): ITIMER_REAL and the POSIX timers, from their first use.
+    struct KernelTimers *timers;
 } KernelProcess;
 
 typedef struct KernelTask {
