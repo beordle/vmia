@@ -69,6 +69,12 @@ typedef struct HostProc {
     // signal (with a core dump where that is the action), or stops it until it is continued, and
     // then returns. Never a stop signal on a host with `job_stopped`.
     void (*default_action)(int signal);
+    // Optional, for a host process that runs several guest processes (refactor/22-single-process.md,
+    // section 15): the default action of `signal` ends `process`, and the host ends that guest
+    // process alone (kernel_process_end_request) rather than itself: 1. 0 leaves it to
+    // default_action (the host process's own guest process, whose end is the host process's).
+    // Async-signal-safe: it may run in a host signal handler.
+    int (*end_alone)(struct KernelProcess *process, int signal);
     // Optional. A host that has it leaves stops to the kernel (core/task/sys_signal.c, "Stops"): the
     // process's threads park at their safe points, holding no lock, until SIGCONT, and no host
     // stop ever lands on a worker inside a critical section. The kernel calls it as `process`

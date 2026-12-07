@@ -672,3 +672,37 @@ int kernel_terminal_signal_reaches(const KernelProcess *process, uint32_t termin
     const KernelProcessTable *table = kernel_process_table(process);
     return !table || !terminal || kernel_ptable_in_foreground(table, process->pid, terminal);
 }
+
+// ---- A fork child in the host process that forks (refactor/22-single-process.md, section 15) -----
+
+int kernel_process_fork_state(KernelTask *task, const GuestHost *host, KernelProcess *child, KernelTask *child_task,
+                              GuestFdTable *table, KernelFiles *files, uint64_t flags) {
+    KernelProcess *parent = task->process;
+    guest_fd_table_init(table);
+    int error = kernel_files_inherit(host->kernel_files, files, table, 0);
+    if (error) return error;
+    guest_fd_table_copy(host->files, table);
+    for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1))
+        if (kernel_pidfd_cloning(guest_fd_get(table, fd))) guest_fd_close(table, fd);
+    kernel_signal_inherit_actions(child, parent);
+    if (flags & KERNEL_CLONE_CLEAR_SIGHAND) kernel_signal_clear_actions(child->actions);
+    child->machine = parent->machine;
+    child->abi = parent->abi;
+    child->host = parent->host;
+    child->instance = parent->instance;
+    child->futex_words = parent->futex_words;
+    child->vdso_sigreturn = parent->vdso_sigreturn;
+    child->signal_layout = parent->signal_layout;
+    atomic_store(&child->ignored, atomic_load(&parent->ignored));
+    atomic_store(&child->ignored_caught, atomic_load(&parent->ignored_caught));
+    kernel_task_clone(child_task, task);
+    child_task->process = child;
+    child_task->altstack = task->altstack;
+    return 0;
+}
+
+void kernel_process_fork_release(KernelProcess *child, GuestFdTable *table, KernelFiles *files) {
+    guest_fd_table_close_all(table);
+    kernel_files_release(files);
+    kernel_signal_unshare_actions(child);
+}

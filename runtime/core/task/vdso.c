@@ -648,3 +648,12 @@ GuestAddress guest_vdso_clock_page(uint32_t *version) {
     *version = keeper.base ? VDSO_VERSION : 0;
     return (GuestAddress){keeper.base};
 }
+
+void guest_vdso_clock_detach(const GuestMemory *memory) {
+    keeper_lock();
+    if (keeper.space.memory == memory) {
+        keeper.base = 0;
+        keeper.space = (MmSpace){0};
+    }
+    keeper_unlock();
+}
