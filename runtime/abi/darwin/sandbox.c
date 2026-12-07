@@ -393,6 +393,7 @@ static int sandbox_unavailable_operation(unsigned operation) {
     case 145: // process-legacy-codesigning-status-set
     case 146: // process-legacy-codesigning-teamid-get
     case 147: // process-legacy-codesigning-text-offset-get
+    case 148: // pseudo-tty (grant of a sandbox extension for a new PTY slave)
     case 163: // system-acct
     case 165: // system-automount
     case 170: // system-kas-info
