@@ -1354,7 +1354,8 @@ for program in snapshot snapshot_dynamic; do
 done
 # A snapshot holds the guest's state only, never how its memory lies on the host: one taken without
 # a guest window, in a linear one or in a chunked one (refactor/22-single-process.md, --debug
-# window) goes on in each of the three, from where it was. window_mode sets $window: the options.
+# window) goes on in each of the three, from where it was, but one taken without a window in a
+# linear window, too small for its mappings, which refuses it. window_mode sets $window: the options.
 window_mode() { # normal | linear | chunked
     case $1 in
     normal) window= ;;
@@ -1376,6 +1377,12 @@ for from in normal linear chunked; do
         # shellcheck disable=SC2086 # options without spaces
         snapshot_run "$test_name" 'count 10' $window --cpu x86-64-v2 --root / "$out/snapshot_dynamic" counter 60
         window_mode "$to"
+        if [ "$from" = normal ] && [ "$to" = linear ]; then
+            # Without a window the guest's mappings lie above a linear window's 64 GiB: refused, saying where.
+            expect "$test_name" 125 $restore $window --root / "$out/$test_name.snap"
+            expect_line "$test_name" stderr ".*: a mapping of the snapshot lies outside the guest's window: .*"
+            continue
+        fi
         expect "$test_name" 0 $restore $window --root / "$out/$test_name.snap"
         expect_line "$test_name" stdout 'count 59'
         expect_line "$test_name" stdout done
