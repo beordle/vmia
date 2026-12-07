@@ -61,6 +61,9 @@ static int install_policy(const char *directory) {
         "(deny file-write-finderinfo (literal \"/vmia-xattr-restricted\")) "
         "(deny file-write-acl (literal \"/vmia-xattr-open\")) "
         "(deny ipc-posix-sem*) "
+        "(deny network-outbound) "
+        "(allow network-outbound (literal \"%s/policy-listen\") (control-name \"com.apple.flow-divert\")) "
+        "(deny network-bind (literal \"%s/policy-bind-denied\")) "
         "(deny file-write-unlink (subpath \"%s/blocked\")) "
         "(deny file-write-create (subpath \"%s/create-blocked\")) "
         "(deny file-write-create (require-all (subpath \"%s/typed\") (vnode-type REGULAR-FILE))) "
@@ -85,7 +88,7 @@ static int install_policy(const char *directory) {
         "(deny signal) (allow signal (target children)) "
         "(deny iokit-open-user-client (iokit-connection \"IOSurfaceRoot\" \"IOMobileFramebufferUserClient\"))",
         directory, directory, directory, directory, directory, directory, directory, directory, directory, directory,
-        directory, directory, directory);
+        directory, directory, directory, directory, directory);
     if (length < 0 || (size_t)length >= sizeof(source)) return 1;
     char *error = NULL;
     struct SandboxProfile *profile = compile(source, NULL, &error);
@@ -448,9 +451,52 @@ int main(int argc, char **argv) {
 
 #else
 
+#include <netinet/in.h>
 #include <stdio.h>
 #include <sys/mount.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+
+static int verify_network_policy(void) {
+    struct sockaddr_un allowed = {.sun_family = AF_UNIX, .sun_path = "policy-listen"};
+    struct sockaddr_un denied = {.sun_family = AF_UNIX, .sun_path = "policy-listen-denied"};
+    struct sockaddr_un alias = {.sun_family = AF_UNIX, .sun_path = "policy-alias"};
+    struct sockaddr_un blocked_bind = {.sun_family = AF_UNIX, .sun_path = "policy-bind-denied"};
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    int other = socket(AF_UNIX, SOCK_STREAM, 0);
+    int client = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listener < 0 || other < 0 || client < 0 ||
+        bind(other, (const void *)&blocked_bind, sizeof(blocked_bind)) != -1 || errno != EPERM ||
+        bind(other, (const void *)&denied, sizeof(denied)) || listen(other, 1) ||
+        bind(listener, (const void *)&allowed, sizeof(allowed)) || listen(listener, 1) ||
+        connect(client, (const void *)&denied, sizeof(denied)) != -1 || errno != EPERM ||
+        symlink(allowed.sun_path, alias.sun_path) || connect(client, (const void *)&alias, sizeof(alias))) return 1;
+    char byte;
+    int accepted = accept(listener, NULL, NULL);
+    if (accepted < 0 || write(client, "x", 1) != 1 || read(accepted, &byte, 1) != 1 || byte != 'x' ||
+        close(client) || close(accepted) || close(listener)) return 1;
+    client = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (client < 0 || unlink(allowed.sun_path) || symlink(denied.sun_path, allowed.sun_path) ||
+        connect(client, (const void *)&allowed, sizeof(allowed)) != -1 || errno != EPERM || close(client) ||
+        close(other)) return 1;
+
+    int packet = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    const struct sockaddr_un abstract = {.sun_family = AF_UNIX, .sun_path = "\0vmia-policy"};
+    if (packet < 0 || connect(packet, (const void *)&abstract, sizeof(abstract)) != -1 || errno != EPERM ||
+        close(packet)) return 1;
+
+    const struct sockaddr_in loopback = {
+        .sin_family = AF_INET, .sin_port = htons(9), .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+    };
+    int udp = socket(AF_INET, SOCK_DGRAM, 0);
+    struct iovec iov = {.iov_base = &byte, .iov_len = 1};
+    struct msghdr msg = {.msg_name = (void *)&loopback, .msg_namelen = sizeof(loopback),
+                         .msg_iov = &iov, .msg_iovlen = 1};
+    return udp < 0 || connect(udp, (const void *)&loopback, sizeof(loopback)) != -1 || errno != EPERM ||
+           sendto(udp, &byte, 1, 0, (const void *)&loopback, sizeof(loopback)) != -1 || errno != EPERM ||
+           sendmsg(udp, &msg, 0) != -1 || errno != EPERM || close(udp);
+}
 
 static int verify_mounts(void) {
     int fd = open("/dev/fuse", O_RDWR | O_CLOEXEC);
@@ -470,6 +516,10 @@ static int verify_mounts(void) {
 }
 
 int main(void) {
+    if (verify_network_policy()) {
+        perror("Darwin sandbox on Linux sockets");
+        return 7;
+    }
     if (verify_mounts()) {
         perror("Darwin sandbox on Linux mount namespace");
         return 5;

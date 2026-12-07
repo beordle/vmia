@@ -24,6 +24,8 @@ typedef struct {
 
 _Static_assert(sizeof(GuestSocketMessage) == 56, "Linux socket message ABI");
 
+struct KernelPath;
+
 typedef struct GuestSockets {
     GuestMemory *memory;
     GuestFdTable *files;
@@ -34,11 +36,15 @@ typedef struct GuestSockets {
     // the open socket and stage data before dropping these locks.
     void (*unlock)(void);
     void (*lock)(void);
-    // Resolve pathname operations in the current instance.
-    int (*local_path)(enum GuestLocalOperation op, int socket, const char *path, char *name);
+    // Carry operations on a resolved guest pathname, an abstract name, or a returned host name.
+    int (*local_path)(enum GuestLocalOperation op, int socket, const char *path, char *name,
+                      const struct KernelPath *resolved);
     // Carry a native connection for a socket inode on a core-owned filesystem.
     int (*local_inode)(enum GuestLocalOperation op, int socket, const char *path, uint64_t device, uint64_t inode);
 } GuestSockets;
+
+// A NULL path denotes an endpoint with no filesystem name.
+int guest_socket_sandbox_address(int bind, const struct KernelPath *path);
 
 // Linux SOL_SOCKET queries for the open socket's domain and protocol.
 int guest_socket_identity_option(const GuestSockets *sockets, const uint64_t args[6], int reading,

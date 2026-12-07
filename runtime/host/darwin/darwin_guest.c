@@ -665,10 +665,11 @@ static void broken_pipe(void) {
 }
 
 // The host name of a Unix socket's guest path (GuestSockets.local_path), which the launcher keeps
-// for the instance (local_namespace.h). A path is resolved through the mount table to a directory
-// of one of the launcher's mounts and a path below it; an abstract name ("@name") goes as it is.
+// for the instance (local_namespace.h). Carry the same resolved path the core checked to the
+// launcher. An abstract name ("@name") has no resolved path.
 // Returns 0 or a host errno, as socket.c expects.
-static int local_socket_path(enum GuestLocalOperation op, int socket, const char *path, char *name) {
+static int local_socket_path(enum GuestLocalOperation op, int socket, const char *path, char *name,
+                             const KernelPath *resolved) {
     RootfsRequest request = {.nodes = {{-1, ROOT_MOUNT}, {-1, ROOT_MOUNT}}, .paths = {path, ""}, .socket = socket};
     RootfsReply reply;
     int file = -1, error;
@@ -680,23 +681,20 @@ static int local_socket_path(enum GuestLocalOperation op, int socket, const char
         if (!error) strcpy(name, reply.path);
     } else {
         request.query = op == GUEST_LOCAL_BIND ? ROOTFS_SOCKET_BIND : ROOTFS_SOCKET_CONNECT;
-        KernelPath resolved;
-        if (path[0] == '@') {
-            error = rootfs_call(task.broker, &request, &reply, &file);
-        } else if ((error = kernel_path_resolve(&task.kernel_files, KERNEL_AT_FDCWD, path,
-                                                op == GUEST_LOCAL_BIND ? KERNEL_PATH_ENTRY : KERNEL_PATH_FOLLOW,
-                                                &resolved))) {
-            error = rootfs_host_error(error);
-        } else {
-            const ProxyFs *fs = resolved.mount->ops == &proxy_fs_ops ? resolved.mount->fs : NULL;
-            if (!fs) error = ENOENT; // only the launcher's directories hold sockets
-            else {
-                request.nodes[0] = (RootfsNode){(int)(intptr_t)resolved.node.handle, fs->mount};
-                request.paths[0] = resolved.rest;
-                error = rootfs_call(task.broker, &request, &reply, &file);
+        char relative[ROOTFS_PATH_MAX];
+        if (resolved) {
+            if (resolved->mount->ops != &proxy_fs_ops) return ENOENT;
+            const ProxyFs *fs = resolved->mount->fs;
+            request.nodes[0] = (RootfsNode){(int)(intptr_t)resolved->node.handle, fs->mount};
+            request.paths[0] = resolved->rest;
+            // The broker uses a leading '@' to encode abstract names.
+            if (resolved->rest[0] == '@') {
+                int length = snprintf(relative, sizeof(relative), "./%s", resolved->rest);
+                if (length < 0 || (size_t)length >= sizeof(relative)) return ENAMETOOLONG;
+                request.paths[0] = relative;
             }
-            kernel_path_release(&resolved);
         }
+        error = rootfs_call(task.broker, &request, &reply, &file);
     }
     if (file >= 0) close(file);
     return error;

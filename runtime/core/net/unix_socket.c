@@ -558,7 +558,8 @@ static int path_node(const GuestSockets *sockets, Address *address, int make) {
                                     &path);
     if (error) return error;
     KernelStat status;
-    error = kernel_unix_path_node(&path, kernel_files_umask(files), make, &status);
+    error = guest_socket_sandbox_address(make, &path);
+    if (!error) error = kernel_unix_path_node(&path, kernel_files_umask(files), make, &status);
     if (!error) {
         address->name.device = status.dev;
         address->name.inode = status.ino;
@@ -581,7 +582,7 @@ static void path_unmake(const GuestSockets *sockets, const Address *address) {
 // The destination of connect or sendto, found.
 static int target_name(const GuestSockets *sockets, Address *address) {
     if (address->autobind) return -LINUX_EINVAL;
-    return address->abstract ? 0 : path_node(sockets, address, 0);
+    return address->abstract ? guest_socket_sandbox_address(0, NULL) : path_node(sockets, address, 0);
 }
 
 // Writes `name` as a sockaddr_un to (buffer, *length), as accept, getsockname and recvfrom do:
@@ -1229,6 +1230,10 @@ static int64_t do_bind(UnixFile *file, const GuestSockets *sockets, uint64_t add
     int error = read_address(sockets, address_value, length, &address);
     if (error) return error;
     if (address.unspecified) return -LINUX_EINVAL;
+    if (address.autobind || address.abstract) {
+        error = guest_socket_sandbox_address(1, NULL);
+        if (error) return error;
+    }
     // As Linux: a path's node is made first (EADDRINUSE before EINVAL for a bound socket), and
     // goes again when the bind fails.
     if (address.autobind) {

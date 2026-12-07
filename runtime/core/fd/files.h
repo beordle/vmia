@@ -112,7 +112,7 @@ KernelMount *kernel_files_mount(KernelFiles *files, const char *prefix, const Ke
                                 KernelFsNode root, unsigned flags);
 
 // A path resolved to a directory of one mount and a path below it.
-typedef struct {
+typedef struct KernelPath {
     const KernelMount *mount;
     KernelFsNode node;
     int node_owned;           // release node with kernel_path_release

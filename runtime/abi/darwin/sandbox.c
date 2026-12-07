@@ -13,6 +13,7 @@ enum {
     SYSTEM_ATTRIBUTE = 26, APPLE_INTERNAL = 0, VNODE_TYPE = 29, LAST_VNODE_TYPE = 7,
     PROCESS_TARGET = 14, IOKIT_ENTRY_CLASS = 17, IOKIT_CONNECTION = 19,
     PROCESS_ATTRIBUTE = 43, IS_PLATFORM_BINARY = 4,
+    SOCKET_CONTROL_NAME = 10,
     DISABLE_CALLOUTS = 1,
 };
 
@@ -277,6 +278,8 @@ unsigned darwin_sandbox_path_operation(const char *name) {
     if (!strcmp(name, "file-write-xattr")) return DARWIN_SANDBOX_FILE_WRITE_XATTR;
     if (!strcmp(name, "file-write-acl")) return DARWIN_SANDBOX_FILE_WRITE_ACL;
     if (!strcmp(name, "file-write-finderinfo")) return DARWIN_SANDBOX_FILE_WRITE_FINDERINFO;
+    if (!strcmp(name, "network-bind")) return DARWIN_SANDBOX_NETWORK_BIND;
+    if (!strcmp(name, "network-outbound")) return DARWIN_SANDBOX_NETWORK_OUTBOUND;
     if (!strcmp(name, "process-exec")) return DARWIN_SANDBOX_PROCESS_EXEC;
     if (!strcmp(name, "process-exec-interpreter")) return DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER;
     return 0;
@@ -400,7 +403,7 @@ static int sandbox_unavailable_operation(unsigned operation) {
 int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsigned schema) {
     enum { OPERATIONS = 195, MACH_RULE = 1, PATH_RULE = 2, CREATE_RULE = 4,
            SHM_RULE = 8, FSCTL_RULE = 16, IO_OPEN_RULE = 32, TARGET_RULE = 64, SYSCTL_RULE = 128,
-           EXEC_RULE = 256 };
+           EXEC_RULE = 256, SOCKET_RULE = 512 };
     if (schema != DARWIN_SANDBOX_MACOS_25A362 || !profile->bytes || profile->operations != OPERATIONS)
         return -LINUX_EOPNOTSUPP;
     const uint16_t required[OPERATIONS] = {
@@ -442,6 +445,8 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         [DARWIN_SANDBOX_SHM_UNLINK] = SHM_RULE,
         [DARWIN_SANDBOX_MACH_LOOKUP] = MACH_RULE,
         [DARWIN_SANDBOX_MACH_REGISTER] = MACH_RULE,
+        [DARWIN_SANDBOX_NETWORK_BIND] = SOCKET_RULE,
+        [DARWIN_SANDBOX_NETWORK_OUTBOUND] = SOCKET_RULE,
         [DARWIN_SANDBOX_PROCESS_EXEC] = EXEC_RULE,
         [DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER] = EXEC_RULE,
         [DARWIN_SANDBOX_SYSTEM_FSCTL] = FSCTL_RULE,
@@ -478,7 +483,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
             if (action == DARWIN_SANDBOX_EXEC_WITHOUT_PROFILE) coverage[i] = EXEC_RULE;
             else if (action >= 0)
                 coverage[i] = MACH_RULE | PATH_RULE | CREATE_RULE | SHM_RULE | FSCTL_RULE | IO_OPEN_RULE |
-                              TARGET_RULE | SYSCTL_RULE | EXEC_RULE;
+                              TARGET_RULE | SYSCTL_RULE | EXEC_RULE | SOCKET_RULE;
             continue;
         }
         unsigned yes = read16(node + 4), no = read16(node + 6);
@@ -508,7 +513,8 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         }
         int path = node[1] == DARWIN_SANDBOX_PATH;
         unsigned rule = 0;
-        if (path) rule = PATH_RULE | CREATE_RULE | EXEC_RULE;
+        if (path) rule = PATH_RULE | CREATE_RULE | EXEC_RULE | SOCKET_RULE;
+        else if (node[1] == SOCKET_CONTROL_NAME) rule = SOCKET_RULE;
         else if (node[1] == DARWIN_SANDBOX_POSIX_NAME) rule = SHM_RULE;
         else if (node[1] == IOKIT_ENTRY_CLASS || node[1] == IOKIT_CONNECTION) rule = IO_OPEN_RULE;
         else if (node[1] == DARWIN_SANDBOX_SYSCTL_NAME) rule = SYSCTL_RULE;
@@ -541,6 +547,7 @@ static int matches_iokit_classes(const DarwinSandboxProfile *profile, const uint
 static int sandbox_pattern_decision(const DarwinSandboxProfile *profile, unsigned operation, unsigned filter,
                                     const PatternInput *input, unsigned selector, const DarwinSandboxIOClient *client) {
     if (!profile->bytes || operation >= profile->operations) return -LINUX_EINVAL;
+    const int socket_address = operation == DARWIN_SANDBOX_NETWORK_BIND || operation == DARWIN_SANDBOX_NETWORK_OUTBOUND;
     unsigned index = read16(profile->bytes + HEADER_SIZE + operation * 2);
     for (unsigned steps = 0; steps < profile->node_count; ++steps) {
         const uint8_t *node = profile->bytes + profile->nodes + index * NODE_SIZE;
@@ -564,6 +571,11 @@ static int sandbox_pattern_decision(const DarwinSandboxProfile *profile, unsigne
             if (filter == PROCESS_TARGET && operand != DARWIN_SANDBOX_TARGET_SELF &&
                 operand != DARWIN_SANDBOX_TARGET_CHILD) return -LINUX_EOPNOTSUPP;
             match = operand == selector;
+        } else if (socket_address && node[1] == SOCKET_CONTROL_NAME) {
+            // No guest socket family exposes Darwin kernel-control endpoints.
+            match = 0;
+        } else if (!input && socket_address && node[1] == DARWIN_SANDBOX_PATH) {
+            match = 0; // This endpoint has no filesystem name.
         } else if (!input) {
             return 1; // A path or vnode is still needed for this operation.
         } else if (node[1] == VNODE_TYPE && filter == DARWIN_SANDBOX_PATH && selector) {

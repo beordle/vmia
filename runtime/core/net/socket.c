@@ -13,6 +13,7 @@
 #include "core/net/unix_socket.h"
 #include "core/net/netlink.h"
 #include "core/snapshot/snapshot.h"
+#include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
 
@@ -276,6 +277,26 @@ static int writable(const GuestSockets *sockets, uint64_t address, size_t size) 
     return guest_memory_prefix(sockets->memory, (GuestAddress){address}, size, GUEST_WRITE) == size;
 }
 
+int guest_socket_sandbox_address(int bind, const KernelPath *path) {
+    if (!kernel_current || !kernel_current->process) return 0;
+    KernelProcess *process = kernel_current->process;
+    KernelProcessTable *table = kernel_cred_table(process);
+    if (!table || !table->records->darwin_sandbox_schema) return 0;
+    char name[KERNEL_PATH_MAX];
+    if (path) {
+        int error = kernel_path_guest_name(path, name, sizeof(name));
+        if (error) {
+            // Some filesystems have no stable name for an open directory. A policy
+            // that compares names needs a stable name before we dispatch the operation.
+            int applied = kernel_ptable_check_darwin_sandbox(table, process->pid, kernel_getpid(kernel_current),
+                                                            -1, 0, 0, NULL);
+            return applied ? -LINUX_EPERM : 0;
+        }
+    }
+    int decision = kernel_ptable_darwin_sandbox_socket(table, process->pid, bind, path ? name : NULL);
+    return decision > 0 ? -LINUX_EPERM : decision;
+}
+
 static int read_address(const GuestSockets *sockets, uint64_t address, uint32_t length,
                         struct sockaddr_storage *native, SocketLength *size) {
     unsigned char bytes[LINUX_INET6_BYTES];
@@ -364,7 +385,7 @@ static int write_address(const GuestSockets *sockets, uint64_t buffer, uint64_t 
         char translated[GUEST_UNIX_PATH] = {0};
         if ((!local_name || !*local_name) && in->sun_path[0] &&
             memchr(in->sun_path, 0, sizeof(in->sun_path)) && sockets->local_path)
-            sockets->local_path(GUEST_LOCAL_NAME, -1, in->sun_path, translated);
+            sockets->local_path(GUEST_LOCAL_NAME, -1, in->sun_path, translated, NULL);
         const char *name = local_name && *local_name ? local_name : translated;
         unsigned char bytes[2 + GUEST_UNIX_PATH + 1] = {LINUX_AF_UNIX, 0};
         if (name[0] == '@') {
@@ -880,13 +901,21 @@ static int make_socketpair(const GuestSockets *sockets, const uint64_t args[6]) 
 static int local_path_operation(const GuestSockets *sockets, SocketObject *object, enum GuestLocalOperation op,
                                 const char *name, int abstract) {
     KernelFiles *files = sockets->kernel_files;
-    if (abstract || !sockets->local_inode || !files)
-        return -linux_error(sockets->local_path(op, object->handle, name, NULL));
     int bind = op == GUEST_LOCAL_BIND;
+    if (abstract) {
+        int error = guest_socket_sandbox_address(bind, NULL);
+        return error ? error : -linux_error(sockets->local_path(op, object->handle, name, NULL, NULL));
+    }
+    if (!files) return -LINUX_ENOENT;
     KernelPath path;
     int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, name, bind ? KERNEL_PATH_ENTRY : KERNEL_PATH_FOLLOW, &path);
     if (error) return error;
-    if (path.mount->ops == &kernel_tmpfs_ops) {
+    error = guest_socket_sandbox_address(bind, &path);
+    if (error) {
+        kernel_path_release(&path);
+        return error;
+    }
+    if (sockets->local_inode && path.mount->ops == &kernel_tmpfs_ops) {
         KernelStat status;
         error = kernel_unix_path_node(&path, kernel_files_umask(files), bind, &status);
         if (!error) {
@@ -894,7 +923,7 @@ static int local_path_operation(const GuestSockets *sockets, SocketObject *objec
             if (error && bind) kernel_unix_path_rollback(&path, &status);
         }
     } else {
-        error = -linux_error(sockets->local_path(op, object->handle, name, NULL));
+        error = -linux_error(sockets->local_path(op, object->handle, name, NULL, &path));
     }
     kernel_path_release(&path);
     return error;
@@ -2820,6 +2849,7 @@ static int64_t datagram(const GuestSockets *sockets, SocketObject *socket, const
         if (writing) {
             if (args[5] > sizeof(peer)) return -22;
             error = read_address(sockets, args[4], (uint32_t)args[5], &peer, &peer_size);
+            if (!error) error = guest_socket_sandbox_address(0, NULL);
         } else {
             error = output_capacity(sockets, args[5], LINUX_INET6_BYTES, &capacity);
             if (!error && !writable(sockets, args[4], capacity)) error = -14;
@@ -2932,6 +2962,7 @@ static int64_t inet_socket_message(const GuestSockets *sockets, SocketObject *so
     if (message.name && packet) {
         if (writing) {
             error = read_address(sockets, message.name, message.name_length, &peer, &peer_size);
+            if (!error) error = guest_socket_sandbox_address(0, NULL);
             if (error) return error;
         } else if (!writable(sockets, message.name, capacity)) return -14;
     } else if (message.name && writing) {
@@ -4722,6 +4753,8 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
         }
         error = read_address(sockets, args[1], (uint32_t)args[2], &address, &size);
         if (error) return error;
+        error = guest_socket_sandbox_address(op == GUEST_BIND, NULL);
+        if (error) return error;
         if (op == GUEST_CONNECT && socket_is_tcp(object)) {
             error = tcp_connect_retry(object);
             if (error != CONNECT_DIRECTLY) return error;
@@ -4899,6 +4932,7 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
         uint32_t len = (uint32_t)args[2];
         if (len > sizeof(buf)) return -LINUX_EINVAL;
         int err = read_value(sockets, args[1], buf, len);
+        if (!err) err = guest_socket_sandbox_address(1, NULL);
         return err ? err : ops->bind(resource.metadata, buf, len);
     }
     case GUEST_GETSOCKNAME: {
@@ -4922,6 +4956,7 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
         if (args[4] && alen) {
             if (alen > sizeof(addr)) return -LINUX_EINVAL;
             int err = read_value(sockets, args[4], addr, alen);
+            if (!err) err = guest_socket_sandbox_address(0, NULL);
             if (err) return err;
         }
         return ops->sendto(resource.metadata, guest_memory_data(sockets->memory, args[1]),
@@ -4985,6 +5020,7 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
         if (writing && msg.name) {
             if (msg.name_length > sizeof(addr)) return -LINUX_EINVAL;
             err = read_value(sockets, msg.name, addr, msg.name_length);
+            if (!err) err = guest_socket_sandbox_address(0, NULL);
             if (err) return err;
         }
         unsigned char *tmp = malloc(total ? total : 1);
