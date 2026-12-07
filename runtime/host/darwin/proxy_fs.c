@@ -211,7 +211,9 @@ int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *fil
         if (reply.mounts.immutable & (1u << mount)) {
             int error = kernel_indexfs_init_layer(&fs[mount].index, layer);
             if (error) return error;
-            layer = (KernelFsLayer){&kernel_indexfs_ops, &fs[mount].index, kernel_indexfs_root(&fs[mount].index)};
+            // The proxy's requests share one channel: the index of it is the serial one.
+            layer = (KernelFsLayer){kernel_indexfs_ops_of(&fs[mount].index), &fs[mount].index,
+                                    kernel_indexfs_root(&fs[mount].index)};
             flags = KERNEL_MOUNT_READ_ONLY;
         }
         if (!kernel_files_mount(files, prefixes[mount], layer.ops, layer.fs, layer.root, flags))

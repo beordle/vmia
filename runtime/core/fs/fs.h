@@ -152,9 +152,10 @@ typedef struct KernelFsOps {
     int (*snapshot)(void *fs, KernelFsSnapshot *out);
     // Nonzero: its operations may run beside each other in one process, under KernelLocks.files
     // held for reading (KSYS_LOCK_PATH), the way they already run beside other processes'; its
-    // state is the host's or under locks of its own. A process that has a file system mounted
-    // without it runs every such call holding the tables alone (core/fs/mount_space.h,
-    // kernel_files_concurrent).
+    // state is the host's or under locks of its own. Without it, a call that reaches this file
+    // system (its path leads into the mount, it starts at a directory of it, or it asks the mount
+    // about an open file) runs again holding the tables alone (core/fd/files.h,
+    // kernel_files_may_use); the calls that do not reach it are not affected.
     uint8_t concurrent;
 } KernelFsOps;
 
