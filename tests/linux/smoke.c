@@ -3898,6 +3898,25 @@ static void check_core_dumps(void) {
 // smoke stdio: fstat of the three standard streams, whatever the worker was given (a host file,
 // a pipe, a terminal), as Python's start checks them. Prints "stdio ok" or what failed, to stderr
 // too when stdout cannot be looked at.
+// A program built at a fixed address (ET_EXEC) changes its own image as a C library's start does
+// (RELRO: a page of its data made read-only after relocation) and grows its heap with brk, which
+// starts past its image. Prints PASSED. Built position-dependent, its image is where the program
+// says, as Linux puts it on every host, so that a snapshot of it restores on any of them.
+static char fixed_image_page[2 * 4096] __attribute__((aligned(4096))) = {1};
+
+static int run_fixed_image(void) {
+    uintptr_t page = (uintptr_t)fixed_image_page;
+    int ok = mprotect((void *)page, 4096, PROT_READ) == 0 && fixed_image_page[0] == 1 &&
+             mprotect((void *)page, 4096, PROT_READ | PROT_WRITE) == 0;
+    if (ok) fixed_image_page[0] = 2;
+    // brk itself: musl's sbrk only answers where the break is.
+    uintptr_t start = (uintptr_t)syscall(SYS_brk, 0), end = start + (1 << 20);
+    ok = ok && (uintptr_t)syscall(SYS_brk, end) == end;
+    if (ok) ((char *)end)[-1] = 1;
+    printf(ok ? "PASSED\n" : "FAILED (errno %d)\n", errno);
+    return !ok;
+}
+
 static int run_stdio(void) {
     char message[256] = "";
     size_t used = 0;
@@ -4064,6 +4083,7 @@ static int run_vector_calls(void) {
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "exit")) return atoi(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "stdio")) return run_stdio();
+    if (argc == 2 && !strcmp(argv[1], "fixed-image")) return run_fixed_image();
     if (argc == 3 && !strcmp(argv[1], "sigchld")) return run_sigchld_race(atoi(argv[2]));
     if (argc == 2 && !strcmp(argv[1], "isa")) return run_isa_instructions();
     if (argc == 2 && !strcmp(argv[1], "xstate")) return run_xstate();

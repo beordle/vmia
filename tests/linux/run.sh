@@ -600,6 +600,10 @@ fi
 # copy_file_range, sendfile and posix_fadvise (tests/linux/copy.c) as the host kernel answers them,
 # on a host directory (whose files the host copies between) and on the instance's /tmp (tmpfs).
 rm -rf "$out/copy-native" "$out/copy-host" && mkdir -p "$out/copy-native" "$out/copy-host"
+# A fixed-address program (ET_EXEC) changes its own image's protection and grows its brk heap.
+expect shadow-fixed-image-native 0 "$out/smoke" fixed-image
+expect shadow-fixed-image 0 "$worker" "$out/smoke" fixed-image
+expect_line shadow-fixed-image stdout PASSED
 expect shadow-copy-native 0 "$out/copy" "$out/copy-native"
 expect shadow-copy 0 "$worker" "$out/copy" "$out/copy-host"
 expect shadow-copy-tmpfs 0 "$worker" "$out/copy" /tmp
