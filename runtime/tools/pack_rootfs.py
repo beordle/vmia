@@ -15,7 +15,7 @@ import struct
 OWNER_XATTR = 'user.vmia.owner'  # runtime/core/fd/owner.h
 
 # Where a program or library's bytes start in the image, so that a loader maps them instead of copying
-# (runtime/core/mm/image.c, "The direct way"): on a multiple of the coarsest granule a host maps
+# (runtime/core/task/image.c, "The direct way"): on a multiple of the coarsest granule a host maps
 # files in (Windows', 64 KiB; every page size divides it), and with room after them for the one view
 # a Windows loader maps of the whole file (MAPPED_ROOM). Only ELF files of MAPPED_MIN_BYTES and more:
 # a smaller one is copied as fast as it is mapped, and its alignment would cost more room than it
@@ -26,7 +26,7 @@ MAPPED_MIN_BYTES = 512 << 10
 
 def mapped_view(head, length):
     """How many bytes a Windows loader's view of an ELF file of `length` bytes covers (0: none), from
-    its first bytes `head` (its program headers among them), as the loader's map_view (core/mm/image.c)
+    its first bytes `head` (its program headers among them), as the loader's map_view (core/task/image.c)
     works it out: to the granule after the last loadable segment that lies in the file where it lies
     in memory, and no further than the image."""
     if len(head) < 64 or head[:4] != b'\x7fELF' or head[4] != 2 or head[5] != 1:

@@ -35,7 +35,7 @@
 #include "core/net/unix.h"
 #include "core/net/uevent.h"
 #include "core/instance/object.h"
-#include "core/mm/image.h"
+#include "core/instance/image_table.h"
 #include "core/instance/process_table.h"
 #include "core/event/wake.h"
 
@@ -155,7 +155,7 @@ struct Instance {
     // table where the futexes of those mappings wait (core/event/futex.h). NULL where the instance has
     // no shared memory: no mapping then names an object, and every futex is its process's.
     KernelObjects *objects;
-    // The program images its processes share (core/mm/image.h). NULL where the instance has no
+    // The program images its processes share (core/task/image.h). NULL where the instance has no
     // shared memory: each process copies its programs into its own memory.
     KernelImageTable *images;
     KernelFutexShared *futexes;
@@ -238,7 +238,7 @@ typedef struct {
     KernelDcacheJournal dcache; // host state too: what the directory entry caches forget
     GuestHostCpu host_cpu;      // host state too: the host's CPU, read once (abi/cpu_model.h)
     KernelObjectTable objects;      // host state too: a snapshot records what a mapping maps
-    KernelImageTable images;        // host state too: program images (core/mm/image.h)
+    KernelImageTable images;        // host state too: program images (core/task/image.h)
     KernelSharedFutexTable futexes; // transient: waiters (core/event/futex.h)
     KernelInstanceLocks file_locks;
     KernelSharedEvents events;
