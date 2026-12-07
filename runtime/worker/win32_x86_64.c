@@ -1667,8 +1667,7 @@ static int handle_syscall(GuestContext *regs) {
                 (unsigned long long)call.args[5], (long long)result.value, origin);
     }
     int replaced = call.number == 59 && result.value == 0 && !result.seccomp_blocked;
-    if (!result.exited && !replaced) {
-        kernel_syscall_exit(task, call.number, result.value);
+    if (!result.exited && !replaced && kernel_syscall_exit(task, call.number, result.value)) {
         if (kernel_vfork_killed(task->process)) end_killed_vfork(task, regs);
         kernel_signal_park(task, regs); // the process is frozen (kernel_signal_freeze)
     }

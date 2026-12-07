@@ -3109,6 +3109,49 @@ static void check_special_files(void) {
     rmdir(base);
 }
 
+// A signal no thread can take waits; the thread that unblocks it takes it as that call returns, as
+// Linux delivers it on the way out of sigprocmask (core/task/observe.h, KERNEL_EXIT_SIGNAL).
+static volatile sig_atomic_t unblock_taken;
+static _Atomic int unblock_ready, unblock_go;
+static void unblock_handler(int signo) { (void)signo; unblock_taken = (int)syscall(SYS_gettid); }
+
+static void *unblock_thread(void *argument) {
+    (void)argument;
+    atomic_store(&unblock_ready, 1);
+    while (!atomic_load(&unblock_go)) sched_yield();
+    sigset_t usr1;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    pthread_sigmask(SIG_UNBLOCK, &usr1, NULL);
+    // Taken already, before the call returned: not after a later one.
+    return (void *)(intptr_t)(unblock_taken == (int)syscall(SYS_gettid));
+}
+
+static void check_unblock_delivery(void) {
+    struct sigaction action = {.sa_handler = unblock_handler}, old;
+    sigaction(SIGUSR1, &action, &old);
+    sigset_t usr1, previous;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &usr1, &previous);
+    unblock_taken = 0;
+    pthread_t thread;
+    pthread_create(&thread, NULL, unblock_thread, NULL); // it starts with the signal blocked too
+    while (!atomic_load(&unblock_ready)) sched_yield();
+    kill(getpid(), SIGUSR1); // for the process, which no thread can take yet
+    atomic_store(&unblock_go, 1);
+    void *took = NULL;
+    pthread_join(thread, &took);
+    int own = took != NULL;
+    // The main thread's own unblock takes one sent to it alone, before its call returns.
+    unblock_taken = 0;
+    syscall(SYS_tgkill, getpid(), syscall(SYS_gettid), SIGUSR1);
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    int main_took = unblock_taken == (int)syscall(SYS_gettid);
+    sigaction(SIGUSR1, &old, NULL);
+    report("signal-unblock-return", own && main_took, "a waiting signal is taken as the unblocking call returns");
+}
+
 // A seccomp filter takes effect at the next system call of each thread it reaches, in this process
 // or (copied) in a child, and a vfork child's own stays its own (core/task/observe.h).
 static _Atomic int filter_sibling_denied, filter_sibling_quit;
@@ -4657,6 +4700,7 @@ int main(int argc, char **argv) {
     check_alarm();
     check_timers();
     check_seccomp_reach();
+    check_unblock_delivery();
     check_special_files();
     check_create_owner_race();
     check_shared_mappings();

@@ -322,6 +322,7 @@ int kernel_seccomp_check(KernelTask *task, GuestMachine machine, const GuestSysc
             .ssi_signo = GUEST_SIGSYS, .ssi_code = SYS_SECCOMP, .ssi_errno = (int32_t)data,
             .ssi_syscall = input.nr, .ssi_arch = input.arch, .ssi_call_addr = input.ip,
         };
+        kernel_observe_exit(task, KERNEL_EXIT_STATE); // raised as the call returns (kernel_syscall_exit)
         // Linux rolls the result register back to its value at the syscall instruction.
         *result = (GuestSyscallResult){.value = machine == GUEST_AARCH64 ? (int64_t)input.args[0] : (int64_t)call->number};
         return 1;

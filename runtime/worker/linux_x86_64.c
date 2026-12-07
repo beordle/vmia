@@ -1104,8 +1104,7 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
         if (!pid) _exit((int)result.value);
         result = (GuestSyscallResult){.value = finish_vfork(task, pid < 0 ? -errno : pid)};
     }
-    if (!result.exited) {
-        kernel_syscall_exit(task, call->number, result.value);
+    if (!result.exited && kernel_syscall_exit(task, call->number, result.value)) {
         if (kernel_vfork_killed(task->process)) end_killed_vfork(task, call->regs);
         kernel_signal_park(task, call->regs); // a snapshot is being taken (take_snapshot)
     }
