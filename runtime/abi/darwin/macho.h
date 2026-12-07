@@ -13,6 +13,9 @@ typedef struct {
     uint32_t der_entitlements_size;
 } DarwinExecutable;
 
+// A top-level boolean in the modern DER code signing entitlement blob.
+int darwin_der_entitlement_enabled(const uint8_t *bytes, size_t size, const char *name);
+
 int darwin_macho_candidate(const unsigned char *bytes, size_t length);
 // True when the file range lies in read-only text and in the contiguous code-signing
 // coverage of an ARM64 dylib or bundle. The host authenticates the signature separately.

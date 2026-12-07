@@ -449,6 +449,8 @@ int kernel_ptable_darwin_signature(KernelProcessTable *table, int32_t observer, 
 // A negative version selects a PID-only query. A NULL argument queries whether a policy is installed.
 int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, int32_t version,
                                      unsigned operation, unsigned filter, const char *argument);
+int kernel_ptable_capture_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t version,
+                                        KernelDarwinSandboxPolicy *snapshot, int *platform);
 enum KernelDarwinSandboxPathOp {
     KERNEL_DARWIN_SANDBOX_FLAGS, KERNEL_DARWIN_SANDBOX_UNLINK, KERNEL_DARWIN_SANDBOX_CREATE,
     KERNEL_DARWIN_SANDBOX_WRITE_DATA,
