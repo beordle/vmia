@@ -388,7 +388,7 @@ strace 显示每个新线程在 `gettid` 和 `sigaltstack` 之间有约 221 µs 
 
 ## 13. 实现现状：Linux x86-64 上的窗口实验（`--debug window`）
 
-打开方式是调试开关 `vmia run --debug window=linear|chunked[:ARENA_GIB[:SHIFT]]`（`worker/linux_x86_64.c` 的 `init_memory`；起初是 `ELFRUN_WINDOW`、`ELFRUN_WINDOW_ARENA`、`ELFRUN_WINDOW_SHIFT` 三个环境变量，按 [31-cli.md](31-cli.md) 收成了开关）。`linear` 是第 13 节的线性窗口，`chunked` 是第 14 节的分块窗口，可以给 arena 的大小（GiB）和块大小（2 的幂，21 到 40）。已知：`linear` 跑 Alpine 的 musl busybox 是 SIGILL（glibc 的程序正常），改成开关前就是这样。
+打开方式是调试开关 `vmia run --debug window=linear|chunked[:ARENA_GIB[:SHIFT]]`（`worker/linux_x86_64.c` 的 `init_memory`；起初是 `ELFRUN_WINDOW`、`ELFRUN_WINDOW_ARENA`、`ELFRUN_WINDOW_SHIFT` 三个环境变量，按 [31-cli.md](31-cli.md) 收成了开关）。`linear` 是第 13 节的线性窗口，`chunked` 是第 14 节的分块窗口，可以给 arena 的大小（GiB）和块大小（2 的幂，21 到 40）。两种都能跑 Alpine 的 musl busybox 和 glibc 的程序。
 
 目标变了：单进程最终是为 iOS arm64（不能 fork、不能建进程）准备的。先在 Linux x86-64 上把窗口这条路走通，验证的东西（契约、内存提供者、引擎边界、worker 的指针换算）大部分和架构无关，arm64 只换翻译器那一层。实现是实验性的、默认关闭，普通模式的翻译输出逐字节不变（`tests/arch/x86_64/test_digest.c`）。
 
@@ -398,7 +398,7 @@ strace 显示每个新线程在 `gettid` 和 `sigaltstack` 之间有约 221 µs 
 - **内存提供者**（`host/linux/window_memory.c`）：一次预留整个窗口（`PROT_NONE`、`MAP_NORESERVE`），guest 的映射用 `MAP_FIXED` 放进去，解除映射时重新预留。`GuestMemory` 的固定区间覆盖整个窗口，`guest_memory_data` 就是 `base + g`。
 - **worker**：交给宿主内核的 guest 指针（futex、nanosleep、getrandom 等直通调用）在一处换成宿主地址；线程的 `clear_child_tid` 等记录一律存 guest 地址，用的时候才换算。
 
-x86-64 的翻译器（`arch/x86_64/window.c`）：GS 基址是窗口基址，guest 的内存操作数加 `gs:`；RIP 相对的变成绝对 disp32，超出 disp32 的经寄存器（`X86_WINDOW_FAR`）。RSP 当值读写时用 `rdgsbase`、`not`、`lea` 换算，不动标志位。线程状态改经 FS 的 initial-exec TLS 找（`x86_window_state_offset`）。32 位代码、带 `67` 的串指令和 16 位 `ENTER` 仍然是 SIGILL。
+x86-64 的翻译器（`arch/x86_64/window.c`）：GS 基址是窗口基址，guest 的内存操作数加 `gs:`；RIP 相对的变成绝对 disp32，超出 disp32 的经寄存器（`X86_WINDOW_FAR`）。RSP 当值读写时用 `rdgsbase`、`not`、`lea` 换算，不动标志位；同一条指令的内存操作数是超出 disp32 的 RIP 相对地址时（musl 的动态链接器把栈指针存进全局变量：`mov [rip+X], rsp`，库装在 64 GiB 附近），借来存放 `~base` 的寄存器先当地址用，再换回 `~base`。线程状态改经 FS 的 initial-exec TLS 找（`x86_window_state_offset`）。32 位代码、带 `67` 的串指令和 16 位 `ENTER` 仍然是 SIGILL。
 
 现在能在窗口里跑的：静态和动态链接的程序（glibc 的 stdio、ld.so 的惰性绑定）、bash（管道、子 shell、后台任务）、python3。`tests/linux` 的 shadow 部分整体在 `ELFRUN_WINDOW=1` 下跑，失败的只剩窗口的固有限制。fork 和 execve 目前还是宿主 fork，窗口随进程复制，所以还不是"多个 guest 进程在一个宿主进程里"。
 
