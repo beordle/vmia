@@ -697,7 +697,7 @@ static void process_unlock(void *context) { pthread_mutex_unlock(context); }
 int darwin_guest_init(GuestMemory *memory, int broker, const DarwinGuestEngine *engine,
                       pthread_mutex_t *process_lock, int restoring) {
     process = (KernelProcess){.machine = engine->machine, .abi = engine->abi, .host = &host_system,
-                              .memory = memory};
+                              .memory = memory, .guest_host = &darwin_guest_host};
     task.memory = memory;
     task.broker = broker;
     task.engine = engine;

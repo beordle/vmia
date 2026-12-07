@@ -187,7 +187,7 @@ Rosetta worker 和 AArch64 worker 一样是实例的进程，内核层同为 `ho
 
 | 问题 | 位置 | 处理 |
 | --- | --- | --- |
-| `ptrace` 返回 `ENOSYS`（原来只在 Rosetta worker 上、靠家族信箱实现） | `core/task/ptrace.h` 的宿主部分 | 32-ptrace.md：跟踪状态进进程表，停止是线程的停靠，内存和寄存器请求由 tracee 所在宿主进程的中继执行，各宿主共用 |
+| `ptrace` 只到第 2 步：跟踪关系、信号投递停止、等待、读写寄存器和内存（`core/task/ptrace.c`，所有 worker 共用）；系统调用停止、事件、单步、调试寄存器、`NT_X86_XSTATE` 返回 `EIO`，`process_vm_readv/writev`、`/proc/PID/mem` 未做 | `core/task/ptrace.c` | 32-ptrace.md 第 5 节的第 3、4 步 |
 | 不能保存、恢复快照（`--restore` 拒绝） | `worker/darwin_x86_64.c` | 接 `core/snapshot` |
 | 一个进程锁包住每个系统调用（`KERNEL_LOCKS_HOST`，与 AArch64 worker 相同），原来是细粒度锁 | `host/darwin/darwin_guest.c` | `darwin_guest.c` 改用 `KERNEL_LOCKS_FINE` 时两个 worker 一起改 |
 | `/proc/PID/task/TID/stat` 的线程 CPU 时间和 `RUSAGE_THREAD` 不再按线程计 | `host/darwin/darwin_guest.c` | 把原 Rosetta worker 的 Mach 线程计时移进 `darwin_guest.c` |
@@ -262,8 +262,9 @@ macOS 和 Windows 上的原地执行（macOS 的原地静态 PIE、双映射 JIT
 | tmpfs：只映射着、已关闭并删除的文件不进快照 | 节点在最后一个打开文件关闭时释放，映射还在用对象，但快照找不到这个文件，拍摄失败（恢复时 "does not hold"）（`core/fs/tmpfs.c`、`core/snapshot/snapshot.c`） | 映射也持有节点的引用 |
 | 宿主目录里的标记 FIFO、socket 的余下差异 | `core/fs/hostfs.c`、`core/event/shared_pipe.c`（29-host-files.md 7.4）：打开的标记 FIFO 的 `fchmod` 只改实例管道记录里的模式，不写回标记文件（下次打开又按文件的记录）；`/proc/self/fd` 显示 `pipe:[ino]` 而不是路径；`fstatfs` 是 pipefs 的；根写不上 `MARKERS` 的挂载里 `open` 一个 socket 不是 `ENXIO`；根有 `MARKERS` 的挂载每次 `open` 多一个 fstat；macOS aarch64 的 AF_UNIX 仍是宿主的 socket（launcher 的 `local_namespace`），那里只有 FIFO 是标记文件；Windows 宿主目录里的标记文件没在真的 Windows 上运行过（Wine 没有 EA） | 记录挂在管道的 inode 操作上（`KernelFifoInodeOps` 的宿主版本，按 dev、ino 找回标记文件）；按目录的门槛随 29-host-files.md 第 8 节第 1 步；macOS 的 AF_UNIX 进 core（14-unix-sockets.md） |
 | `tests/migrate/run.sh` 的 `windows-snapshot-publication` 偶发失败 | `elfrun control: cannot reach the worker (0x2)`：控制命令有时在 worker 的控制命名管道建好之前就去连（四次里约一次，在 hostfs 之前的提交上也一样） | 查清控制管道建立和 guest 打印 `ready` 的先后：worker 先建管道再起 guest，或客户端在 `ERROR_FILE_NOT_FOUND` 时短暂重试 |
-| `tests/migrate/run.sh` 的 `linux-to-windows-pipe-async` 失败 | Windows worker 恢复后等不到恢复的 SIGIO 订阅（`wait for restored SIGIO subscription: Resource temporarily unavailable`）。在 a58c3819（进程间信号改走进程表之后）上连续两次都失败 | 查恢复后 `F_SETOWN`/`O_ASYNC` 的信号怎么经进程表的队列到达 |
-| wine 下 smoke.c 的 `sigchld-once` 偶发失败 | 40 轮里有一轮没收到 SIGCHLD（errno 11）。在 a58c3819 上两次里出现一次 | 查子进程退出的 SIGCHLD 经进程表队列和门铃到达父进程的路径在 Windows 上的丢失 |
+| ~~`tests/migrate/run.sh` 的 `linux-to-windows-pipe-async` 失败~~ | ~~Windows worker 恢复后等不到恢复的 SIGIO 订阅~~ | 已消除：恢复出来的 Windows 进程从来没有登记信号接收者（`windows_instance_receive`），别的进程发给它的信号排在进程表里，没有人取 |
+| ~~wine 下 smoke.c 的 `sigchld-once` 偶发失败~~ | ~~40 轮里有一轮没收到 SIGCHLD~~ | 已消除：接收进程级信号时优先选 pid 对应的线程（`kernel_signal_receiver`，33-task-observe.md 2.4） |
+| wine 下 `tools/wine_share.sh` 的 `patch-unshared`、`rejoin-unshared` 失败 | `the thread never ran the patched code`：不共享翻译时，另一个线程一直在跑旧代码。a58c3819 上两次里出现过一次；容器换了一台机器之后，b52149a7 和之后的版本每次都复现，所以和机器有关（CPU 或 wine 的调度），与那之后的代码改动无关 | 查轮询安全点（`poll_safe_points`）的线程在这台机器上为什么看不到请求 |
 | CPU 时间的定时器 | `ITIMER_VIRTUAL`、`ITIMER_PROF` 是 `ENOSYS`，`CLOCK_PROCESS_CPUTIME_ID`、`CLOCK_THREAD_CPUTIME_ID` 的 `timer_create` 是 `EINVAL`（`core/task/timer.c`）；macOS worker 原来借宿主 `setitimer` 有前两种，随定时器进 core 一起没有了 | 31-timers.md 2.5：`HostProc.cpu_time` 采样，定时器线程按最早可能到期的墙钟时间醒来 |
 | tmpfs：容量 | 一个实例所有 tmpfs 共 16384 个节点、16384 个名字（`KERNEL_TMPFS_NODES`、`KERNEL_TMPFS_ENTRIES`），超过时 `ENOSPC`；记录放在实例共享内存里（约 7 MiB，按需分页）（`core/fs/tmpfs.h`） | 按需扩展的记录区 |
 | overlayfs：属主和权限 | 运行时没有 `chown`，复制上提的文件和目录属于 guest 的用户；之后对它们的检查按副本的属主，所以非 root 的 guest 可以在复制上提过的 root 目录里建文件。以写方式打开下层文件时按下层文件的权限检查 | 有 `chown` 之后复制属主 |

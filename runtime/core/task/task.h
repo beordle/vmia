@@ -33,6 +33,10 @@ typedef struct KernelProcess {
     // rt_sigreturn, sigaltstack, sigsuspend, pause and rt_sigpending.
     const struct GuestAbi *abi;
     const Host *host;
+    // The worker's calls for the process (core/guest.h): what core/ asks of it outside a system call
+    // that hands it one (a tracee serving its tracer, core/task/ptrace.c). A vfork child's are its
+    // own (kernel_vfork_host). NULL where the worker sets none: those requests fail (EIO).
+    const GuestHost *guest_host;
     // The instance whose process table has the process, and whose objects it shares.
     struct Instance *instance;
     // The address space as the kernel sees it. The host owns the mappings behind it and changes
@@ -89,6 +93,9 @@ typedef struct KernelProcess {
     // Set when a process-directed signal arrived at a thread that blocks it: the next thread that
     // delivers signals passes it on to one that does not (kernel_signal_post).
     _Atomic uint32_t forward_signals;
+    // KERNEL_EXIT_SIGNAL for whichever thread returns next (core/task/observe.h): a signal for the
+    // process came with no thread chosen to take it.
+    _Atomic uint32_t exit_work;
     // The signals the guest ignores, and those of them the host catches all the same since a
     // thread blocks them (core/task/sys_signal.c, "What the host catches"); a spin lock orders what
     // the host is told (HostProc.route_signal).
@@ -125,6 +132,9 @@ typedef struct KernelTask {
     // changes (kernel_observe_bind); read before each call.
     _Atomic uint32_t *work;
     _Atomic uint32_t own_work;
+    // What its system call has to do on the way out besides returning (KERNEL_EXIT_*,
+    // core/task/observe.h): only this host process's threads and signal handlers write it.
+    _Atomic uint32_t exit_work;
     // The thread's name, as Linux's task->comm (TASK_COMM_LEN, NUL-terminated): a new thread's is
     // its creator's, execve makes it the program's file name, prctl(PR_SET_NAME) sets it. Changed
     // only through kernel_task_set_comm, by the thread itself; read by it alone.
@@ -152,8 +162,6 @@ typedef struct KernelTask {
     // kernel_task_interrupt wakes; a spin lock keeps it alive meanwhile.
     struct KernelThreadBlocker *sleeping;
     _Atomic uint32_t sleeping_lock;
-    // The task must reach a debugger safe point. The worker clears it there.
-    _Atomic unsigned debug_stop_requested;
     // The next thread of the process (KernelProcess.tasks).
     struct KernelTask *next_task;
     // Another thread's execve ends this one (kernel_exec_end_threads): the dispatcher, or the

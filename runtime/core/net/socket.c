@@ -1,3 +1,4 @@
+#include "core/task/observe.h"
 #include "core/net/socket.h"
 #include "core/errno_map.h"
 #include "core/event/kernel_lock.h"
@@ -1010,7 +1011,10 @@ static int may_wait(void) { return !(kernel_current && kernel_signal_deliverable
 int64_t guest_socket_timeout_deadline(KernelTimeval timeout) {
     if (timeout.sec < 0) return 0;
     if (!timeout.sec && !timeout.usec) return -1;
-    if (kernel_current) kernel_current->syscall_no_restart = 1;
+    if (kernel_current) {
+        kernel_current->syscall_no_restart = 1;
+        kernel_observe_exit(kernel_current, KERNEL_EXIT_STATE); // read as the call returns
+    }
     int64_t now = kernel_clock_monotonic_ns();
     int64_t duration, deadline;
     if (__builtin_mul_overflow(timeout.sec, INT64_C(1000000000), &duration) ||

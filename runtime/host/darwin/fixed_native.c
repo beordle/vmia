@@ -922,8 +922,8 @@ syscall_exit:
 
     // The engine answers some calls itself: the registers go to core/ whoever answered.
     task->regs = &regs;
-    kernel_syscall_exit(task, call.number, result.value);
-    kernel_signal_park(task, &regs); // the process is frozen (kernel_signal_freeze)
+    if (kernel_syscall_exit(task, call.number, result.value))
+        kernel_signal_park(task, &regs); // the process is frozen (kernel_signal_freeze)
     task->regs = NULL;
     next_pc = aarch64_shadow_load_context(arch_state, &regs);
     uintptr_t shadow = aarch64_shadow_enter_locked(engine.shadow, arch_state, next_pc);

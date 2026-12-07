@@ -113,6 +113,13 @@ void kernel_signal_receive(KernelProcessTable *table, KernelProcess *process);
 // KernelWake.receive): it takes the process's SIGNAL locks, or KernelLocks.host, for the time.
 // `process` is the KernelProcess *.
 void kernel_signal_relay(void *process);
+// A thread left the process (kernel_task_unlink): the signals for the process that it may have been
+// chosen to take go to threads that can (Linux's retarget_shared_pending), each interrupted.
+void kernel_signal_retarget(KernelProcess *process);
+// The thread a signal for the process goes to, as Linux's complete_signal picks it: the one the
+// pid names when it does not block it, else another that does not, else any (which passes it on);
+// NULL for a process with no thread left. Under the SIGNAL class's locks, which keep the list.
+KernelTask *kernel_signal_receiver(KernelProcess *process, int signal);
 // The host's controlling terminal sent the host process `process` is (the root of its vfork
 // chain) `signal` (SI_KERNEL: a typed ^C, ^\ or ^Z, or SIGWINCH), as it sends every worker of the
 // instance (core/task/sys_process.h, "Terminals"): the relay posts it to each process this host
@@ -135,8 +142,10 @@ int kernel_signal_set_cpu(KernelProcess *process, const GuestCpuModel *model);
 // (kernel_lock_release); when it delivers, it adds the SIGNAL class's locks to them first. The
 // same goes for kernel_signal_deliver and kernel_signal_fault: a default action that ends a vfork
 // child the thread runs ends the delivery, and the host then ends the child and joins it
-// (core/task/vfork.h, kernel_vfork_killed).
-void kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result);
+// (core/task/vfork.h, kernel_vfork_killed). Returns 0 when the call only returned its value (its
+// thread's KERNEL_EXIT_* were clear, core/task/observe.h): no delivery happened and nothing parks
+// it, so the host skips what follows a delivery (kernel_vfork_killed, kernel_signal_park); 1 otherwise.
+int kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result);
 // The same delivery where guest code was interrupted between two instructions, with no system
 // call ending (an engine that stops guest code for a host signal): the registers in task->regs.
 void kernel_signal_deliver(KernelTask *task);
@@ -182,7 +191,8 @@ void kernel_signal_stop_woken(KernelProcess *process);
 void kernel_signal_freeze(KernelTask *freezer);
 void kernel_signal_thaw(KernelProcess *process);
 // Where the host stops a thread of a freezing process: at the end of a system call, after
-// kernel_syscall_exit, and at a safe point, after signal delivery, with the registers the guest
+// kernel_syscall_exit when that returned 1 (a freeze or a stop interrupts each thread,
+// KERNEL_EXIT_SIGNAL), and at a safe point, after signal delivery, with the registers the guest
 // continues with (`regs`), before the host lets go of the call's locks (kernel_lock_release).
 // Returns at once when the process is not freezing; otherwise it takes the SIGNAL class's locks,
 // parks, and returns once the process thaws, with the locks dropped meanwhile

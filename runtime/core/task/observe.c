@@ -11,6 +11,9 @@ void kernel_observe_bind(KernelTask *task) {
     _Atomic uint32_t *word = table && task->tid > 0 ? kernel_ptable_work(table, task->tid) : NULL;
     task->work = word ? word : &task->own_work;
     atomic_fetch_or_explicit(task->work, KERNEL_WORK_REFRESH, memory_order_release);
+    // Its signals and its own state are looked at too: a restored, execve'd or new thread may have
+    // signals pending, a vfork child's thread a parent to come back to.
+    kernel_observe_exit(task, KERNEL_EXIT_SIGNAL | KERNEL_EXIT_STATE);
 }
 
 void kernel_observe_mark(KernelTask *task) {

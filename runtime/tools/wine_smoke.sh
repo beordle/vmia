@@ -53,6 +53,7 @@ sh "$runtime/tools/build_windows.sh" "$out/build" --zig "$zig" --engine-test >"$
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/smoke.c" -o "$out/smoke_pie"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$repository/tests/linux/smoke.c" -o "$out/smoke_fixed"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/timers.c" -o "$out/timers"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$repository/tests/linux/ptrace.c" -o "$out/ptrace"
 
 # Wine sees the Linux file system as drive Z:.
 windows_path() { printf 'Z:%s' "$1" | tr / '\\'; }
@@ -242,6 +243,20 @@ if [ "$status" -ne 0 ] || ! cmp -s "$out/timers-native.out" "$out/timers.out"; t
     printf 'wine smoke: the timers differ from the host kernel'"'"'s (status %s):\n' "$status"
     diff "$out/timers-native.out" "$out/timers.out" | head -n 10 | sed 's/^/    /'
     grep -v '^Fontconfig' "$out/timers.err" | tail -n 5 | sed 's/^/    /'
+    problems=1
+fi
+
+# ptrace (tests/linux/ptrace.c: core/task/ptrace.c), line for line as the host kernel runs it.
+"$out/ptrace" >"$out/ptrace-native.out"
+ptrace_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+ptrace_command="$ptrace_command '$wine' '$worker' run $programs scratch /t/ptrace"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$ptrace_command") >"$out/ptrace.raw" 2>"$out/ptrace.err" </dev/null || status=$?
+tr -d '\r' <"$out/ptrace.raw" >"$out/ptrace.out"
+if [ "$status" -ne 0 ] || ! cmp -s "$out/ptrace-native.out" "$out/ptrace.out"; then
+    printf 'wine smoke: ptrace differs from the host kernel'"'"'s (status %s):\n' "$status"
+    diff "$out/ptrace-native.out" "$out/ptrace.out" | head -n 10 | sed 's/^/    /'
+    grep -v '^Fontconfig' "$out/ptrace.err" | tail -n 5 | sed 's/^/    /'
     problems=1
 fi
 
