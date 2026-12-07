@@ -10,6 +10,8 @@
 extern int sandbox_check(pid_t, const char *, int, ...);
 
 static int install_policy(const char *path) {
+    const char *filename = strrchr(path, '/');
+    if (!filename) return 1;
     struct SandboxProfile;
     void *library = dlopen("/usr/lib/libsandbox.1.dylib", RTLD_LAZY);
     if (!library) return 1;
@@ -20,7 +22,9 @@ static int install_policy(const char *path) {
     char source[4096];
     int length = snprintf(source, sizeof(source),
         "(version 1) (allow default) (allow file-write-setugid job-creation system-kas-info) "
-        "(deny file-map-executable (literal \"%s\"))", path);
+        "(deny file-map-executable (regex #\"^%.*s/libffi-trampolin[a-f]s[.]dylib$\")) "
+        "(allow file-map-executable (system-attribute apple-internal))",
+        (int)(filename - path), path);
     if (length < 0 || (size_t)length >= sizeof(source)) return 1;
     char *error = NULL;
     struct SandboxProfile *profile = compile(source, NULL, &error);
