@@ -302,18 +302,20 @@ KernelDentry *kernel_dcache_find(const KernelMount *mount, KernelFsCachePolicy p
     }
     stripe_unlock(stripe);
     if (!entry || policy != KERNEL_FS_CACHE_REVALIDATE) return entry;
-    // Someone outside may have changed it: the file system says whether it is the same.
+    // Someone outside may have changed it: the file system says whether it is the same. Most of
+    // the time it is, and the lookup takes no lock but its stripe's: lookups of a walk of many
+    // threads run beside each other (the cache's lock is for changes only).
     int same = !entry->negative && mount->ops->revalidate(mount->fs, node, name, &entry->status) > 0;
-    lock();
-    ++cache.stats.revalidations;
+    __atomic_fetch_add(&cache.stats.revalidations, 1, __ATOMIC_RELAXED);
+    if (same) return entry;
     Graveyard graves = {0};
-    if (!same && entry->hashed) {
+    lock();
+    if (entry->hashed) {
         count_node_gone(entry);
         bury(&graves, entry);
     }
     unlock();
     bury_all(&graves);
-    if (same) return entry;
     kernel_dcache_put(entry);
     return NULL;
 }

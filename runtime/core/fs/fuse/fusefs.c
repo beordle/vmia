@@ -1296,6 +1296,12 @@ static int fuse_snapshot(void *instance, KernelFsSnapshot *out) {
     return -LINUX_ENOTSUP;
 }
 
+// Not KernelFsOps.concurrent, though the connection queues each request with its own reply (the
+// threads of a process could wait on several at once): the entry cache hands its lookups out in
+// two steps under two takings of its lock (lookup, then take_lookup), and another thread's open or
+// eviction between them takes the lookup away, which open, O_PATH and fchdir report as ESTALE. The
+// calls that reach a FUSE mount therefore run holding the process's tables alone; the others do
+// not wait for them.
 static const KernelFsOps fuse_ops = {
     .open = fuse_open,
     .stat = fuse_stat,

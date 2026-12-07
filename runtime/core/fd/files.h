@@ -74,8 +74,6 @@ typedef struct KernelFsContext {
     unsigned refs; // under the worker's filesystem lock
     KernelMount mounts[KERNEL_MOUNT_MAX]; // longest prefix first
     unsigned mount_count;
-    // How many of them are not KernelFsOps.concurrent (kernel_files_concurrent asks every call).
-    unsigned exclusive_mounts;
     KernelCwd cwd;
     KernelCwd root; // the retained directory set by chroot, or the mount namespace root
     GuestFileDescription *root_file;
@@ -100,6 +98,9 @@ static inline uint32_t kernel_files_umask(const KernelFiles *files) {
     return files->fs->umask;
 }
 
+// getcwd: the working directory's path as the process's root sees it, with its NUL in `out`;
+// returns that length, -LINUX_ENOENT, -LINUX_ERANGE, or KERNEL_RESTART_EXCLUSIVE (the root of a
+// chroot asked of a file system the call may not use: kernel_files_may_use below).
 int kernel_files_cwd_name(const KernelFiles *files, char *out, size_t size);
 int kernel_files_set_root(KernelFiles *files, const KernelMount *mount, KernelOpened *opened);
 
@@ -139,9 +140,26 @@ enum {
     KERNEL_PATH_ENTRY = 4,
 };
 
+// ---- Calls that hold the tables only for reading ------------------------------------------------
+//
+// A KSYS_LOCK_PATH call (core/event/kernel_lock.h) runs beside the other path calls of its process,
+// so it may use only file systems that allow that (KernelFsOps.concurrent). Whether it may is
+// decided by each mount it reaches, never by what else is mounted: path resolution asks as it
+// enters a mount (the root, the working directory's, a dirfd's, the one a component, a ".." or a
+// link's target leads into), and so do the calls that ask the mounts about an open file
+// (KernelFsOps.node_of, .describe_file) and those that ask a mount's fallback. A file system that
+// is not concurrent makes the call return KERNEL_RESTART_EXCLUSIVE at that point, before it changed
+// anything (what it learned on the way, cached entries and identities, holds either way); the
+// dispatcher then runs it again holding the tables alone. Every function below that resolves a
+// path or asks the mounts may return it.
+
+// 0, or KERNEL_RESTART_EXCLUSIVE when the calling system call holds the tables only for reading
+// and a file system of `ops` may not be used so.
+int kernel_files_may_use(const KernelFsOps *ops);
+
 // The absolute guest path of `file`, an open file of any mount's file system, or of a mount's
 // lower layer (KernelMount.fallback), that describes its files (KernelFsOps.describe_file).
-// Returns 0, or -LINUX_ENOENT when no mount knows the file.
+// Returns 0, -LINUX_ENOENT when no mount knows the file, or KERNEL_RESTART_EXCLUSIVE.
 int kernel_files_describe_file(const KernelFiles *files, const GuestFdResource *file, char *out, size_t cap);
 
 // The mount a normalized absolute path is in, with the path below the mount's prefix; NULL when
@@ -194,7 +212,8 @@ int kernel_files_fork_prepare(KernelFiles *files, int32_t child, int undo);
 // directory ("/", "a/..") has no last component, and its rest names the directory. A component
 // before the last that is missing or not a directory fails with the file system's error, except
 // where a mount's fallback or a deeper mount may still hold the path: the rest is then taken as
-// it is written.
+// it is written. KERNEL_RESTART_EXCLUSIVE when it leads into a mount the call may not use (see
+// above), with nothing to release.
 int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigned flags, KernelPath *out);
 void kernel_path_release(KernelPath *path);
 // After a call that changed the entry `path` names (made, removed or renamed it, or changed its

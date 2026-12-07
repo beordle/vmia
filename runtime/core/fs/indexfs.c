@@ -399,7 +399,23 @@ static void directory_close(void *object) {
     free(file);
 }
 
+// An open directory's position and flags are its own, under its lock (the flags change only under
+// the tables alone: F_SETFL); what it lists is the index's. Its getdents may fill the directory
+// from the source: an index whose source does not allow threads at once has the serial ones.
 static const KernelFileOps directory_ops = {
+    .scope = KSCOPE_PROCESS,
+    .read = directory_read,
+    .lseek = directory_lseek,
+    .getdents = directory_getdents,
+    .get_flags = directory_get_flags,
+    .set_flags = directory_set_flags,
+    .stat = directory_stat,
+    .statfs = directory_statfs,
+    .close = directory_close,
+    .concurrent = 1,
+};
+
+static const KernelFileOps serial_directory_ops = {
     .scope = KSCOPE_PROCESS,
     .read = directory_read,
     .lseek = directory_lseek,
@@ -412,7 +428,7 @@ static const KernelFileOps directory_ops = {
 };
 
 static const IndexFile *own_directory(const KernelIndexFs *fs, const GuestFdResource *resource) {
-    if (resource->ops != &directory_ops) return NULL;
+    if (resource->ops != &directory_ops && resource->ops != &serial_directory_ops) return NULL;
     const IndexFile *file = resource->metadata;
     return file->fs == fs ? file : NULL;
 }
@@ -453,7 +469,8 @@ static int indexfs_open(void *instance, KernelFsNode node, const char *path, uin
         .open_flags = (unsigned)(kflags & (KOPEN_NONBLOCK | KOPEN_PATH)) | KOPEN_DIRECTORY,
     };
     kernel_mutex_init(&file->lock);
-    out->resource = (GuestFdResource){.metadata = file, .kind = GUEST_FILE_KERNEL, .ops = &directory_ops};
+    out->resource = (GuestFdResource){.metadata = file, .kind = GUEST_FILE_KERNEL,
+                                      .ops = fs->concurrent ? &directory_ops : &serial_directory_ops};
     return 0;
 }
 
@@ -548,7 +565,26 @@ const KernelFsOps kernel_indexfs_ops = {
     .node_of = indexfs_node_of,
     .node_release = indexfs_node_release,
     .snapshot = indexfs_snapshot,
+    .concurrent = 1,
 };
+
+const KernelFsOps kernel_indexfs_serial_ops = {
+    .open = indexfs_open,
+    .stat = indexfs_stat,
+    .lookup = indexfs_lookup,
+    .cache_policy = indexfs_cache_policy,
+    .statfs = indexfs_statfs,
+    .readlink = indexfs_readlink,
+    .describe = indexfs_describe,
+    .describe_file = indexfs_describe_file,
+    .node_of = indexfs_node_of,
+    .node_release = indexfs_node_release,
+    .snapshot = indexfs_snapshot,
+};
+
+const KernelFsOps *kernel_indexfs_ops_of(const KernelIndexFs *fs) {
+    return fs->concurrent ? &kernel_indexfs_ops : &kernel_indexfs_serial_ops;
+}
 
 // The root, with the stat the source gives it: `fs` has its source.
 static int start(KernelIndexFs *fs) {
@@ -568,7 +604,7 @@ static int start(KernelIndexFs *fs) {
 }
 
 int kernel_indexfs_init(KernelIndexFs *fs, const KernelIndexSource *source, void *object) {
-    *fs = (KernelIndexFs){.source = source, .object = object};
+    *fs = (KernelIndexFs){.source = source, .object = object, .concurrent = source->concurrent};
     return start(fs);
 }
 
@@ -700,6 +736,7 @@ static int layer_snapshot(void *object, KernelFsSnapshot *out) {
     return layer->ops->snapshot ? layer->ops->snapshot(layer->fs, out) : -LINUX_ENOTSUP;
 }
 
+// Whether threads may ask it at once is the layer's (KernelIndexFs.concurrent).
 static const KernelIndexSource layer_source = {
     .root = layer_root,
     .fill = layer_fill,
@@ -710,6 +747,6 @@ static const KernelIndexSource layer_source = {
 };
 
 int kernel_indexfs_init_layer(KernelIndexFs *fs, KernelFsLayer layer) {
-    *fs = (KernelIndexFs){.source = &layer_source, .object = fs, .layer = layer};
+    *fs = (KernelIndexFs){.source = &layer_source, .object = fs, .layer = layer, .concurrent = layer.ops->concurrent};
     return start(fs);
 }

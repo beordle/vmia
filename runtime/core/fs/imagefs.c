@@ -289,6 +289,9 @@ static const KernelFileOps file_ops = {
     .time_granularity = file_time_granularity,
     .statfs = file_statfs,
     .close = file_close,
+    // The image's bytes never change, the position is under the file's lock, and the flags
+    // change only under the tables alone (F_SETFL).
+    .concurrent = 1,
 };
 
 // ---- The index's source (core/fs/indexfs.h) -----------------------------------------------------
@@ -372,6 +375,7 @@ static const KernelIndexSource image_source = {
     .statfs = source_statfs,
     .describe_file = source_describe_file,
     .snapshot = source_snapshot,
+    .concurrent = 1, // it only reads the image, which never changes
 };
 
 KernelFsNode kernel_imagefs_root(const KernelImageFs *fs) { return kernel_indexfs_root(&fs->index); }

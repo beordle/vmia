@@ -3,6 +3,7 @@
 #include "files.h"
 #include "core/fs/dcache.h"
 #include "core/errno_map.h"
+#include "core/event/kernel_lock.h"
 #include "core/instance/instance.h"
 #include "core/fs/mount_space.h"
 #include "core/task/sys_cred.h"
@@ -13,6 +14,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// kernel_files_may_use, inline where a walk enters a mount: a concurrent file system costs one test.
+static inline int may_use(const KernelFsOps *ops) {
+    return ops->concurrent || !kernel_lock_files_shared(kernel_current) ? 0 : KERNEL_RESTART_EXCLUSIVE;
+}
+
+int kernel_files_may_use(const KernelFsOps *ops) { return may_use(ops); }
 
 int kernel_files_init(KernelFiles *files, GuestFdTable *table, GuestMachine machine,
                        const KernelBlockHooks *block) {
@@ -50,7 +58,6 @@ KernelMount *kernel_files_mount(KernelFiles *files, const char *prefix, const Ke
         context->root.mount = old_root + 1;
     KernelMount *mount = &context->mounts[index];
     *mount = (KernelMount){.ops = ops, .fs = fs, .root = root, .flags = flags, .prefix_length = (uint32_t)strlen(prefix)};
-    if (!ops->concurrent) ++context->exclusive_mounts;
     strcpy(mount->prefix, prefix);
     context->prefix_lengths |= (uint64_t)1 << (mount->prefix_length % 64);
     if (!strcmp(prefix, "/") && !context->cwd.mount) {
@@ -83,21 +90,27 @@ const KernelMount *kernel_files_find_mount(const KernelFiles *files, const char 
 }
 
 // The mount whose file system owns the open file, with the directory node it is (its own, which
-// outlives the file: a close beside this call may let the file go, core/fd/fd_table.h).
+// outlives the file: a close beside this call may let the file go, core/fd/fd_table.h). A file
+// system claims only directories it opened itself, so the mount found does not depend on the order
+// the mounts are asked in: one the call may not use is passed over, and only when no other claims
+// the file does the call run again holding the tables alone (KERNEL_RESTART_EXCLUSIVE).
 static int directory_of(KernelFiles *files, int fd, const KernelMount **mount, KernelFsNode *node) {
     GuestFileDescription *file = guest_fd_acquire(files->table, fd);
     if (!file) return -LINUX_EBADF;
     KernelFsContext *context = files->fs;
-    int error = -LINUX_ENOTDIR;
+    int error = -LINUX_ENOTDIR, passed_over = 0;
     for (unsigned i = 0; i < context->mount_count && error; ++i) {
         const KernelMount *candidate = &context->mounts[i];
-        if (candidate->ops->node_of && !candidate->ops->node_of(candidate->fs, guest_file_resource(file), node)) {
+        if (!candidate->ops->node_of) continue;
+        if (may_use(candidate->ops)) {
+            passed_over = 1;
+        } else if (!candidate->ops->node_of(candidate->fs, guest_file_resource(file), node)) {
             *mount = candidate;
             error = 0;
         }
     }
     guest_file_release(file);
-    return error;
+    return error && passed_over ? KERNEL_RESTART_EXCLUSIVE : error;
 }
 
 static void release_node(const KernelMount *mount, KernelFsNode node) {
@@ -238,7 +251,6 @@ static void start_at(Resolve *at, const KernelMount *mount, KernelFsNode node, i
     at->policy = kernel_dcache_policy(mount, at->journal);
 }
 
-// Moves to the root of `mount`, whose guest path is its prefix.
 // KernelMount.has_root_id and KernelCwd.has_id, which walks that hold the tables only for reading
 // (KSYS_LOCK_PATH) fill in beside each other: the first to claim it (0 to 2) writes the identity,
 // then publishes it (1); the others leave it to that one. Whoever reads 1 reads the identity too.
@@ -251,7 +263,11 @@ static void learn(int *has, KernelNodeId *id, KernelNodeId value) {
     __atomic_store_n(has, 1, __ATOMIC_RELEASE);
 }
 
-static void enter_mount(Resolve *at, const KernelMount *mount) {
+// Moves to the root of `mount`, whose guest path is its prefix: KERNEL_RESTART_EXCLUSIVE, the walk
+// where it was, when the call may not use its file system (kernel_files_may_use).
+static int enter_mount(Resolve *at, const KernelMount *mount) {
+    int error = may_use(mount->ops);
+    if (error) return error;
     leave_node(at);
     start_at(at, mount, mount->root, 0);
     if (known(&mount->has_root_id)) {
@@ -261,6 +277,7 @@ static void enter_mount(Resolve *at, const KernelMount *mount) {
     at->sub[0] = 0;
     memcpy(at->absolute, mount->prefix, mount->prefix_length + 1);
     at->absolute_length = mount->prefix_length;
+    return 0;
 }
 
 // The root mount, as kernel_files_find_mount(files, "/") finds it: the last attached "/".
@@ -276,19 +293,19 @@ static const KernelMount *root_mount(const KernelFsContext *files) {
 static int enter_root(Resolve *at) {
     const KernelCwd *root_dir = &at->files->root;
     if (root_dir->mount) {
+        int error = may_use(root_dir->mount->ops);
+        if (error) return error;
         leave_node(at);
         start_at(at, root_dir->mount, root_dir->node, 0);
         at->here.id = root_dir->id;
         at->here.has_id = root_dir->has_id;
         at->sub[0] = 0;
-        int error = absolute_path(root_dir->mount, root_dir->node, at->absolute, sizeof(at->absolute));
+        error = absolute_path(root_dir->mount, root_dir->node, at->absolute, sizeof(at->absolute));
         if (!error) at->absolute_length = strlen(at->absolute);
         return error;
     }
     const KernelMount *root = root_mount(at->files);
-    if (!root) return -LINUX_ENOENT;
-    enter_mount(at, root);
-    return 0;
+    return root ? enter_mount(at, root) : -LINUX_ENOENT;
 }
 
 // The mount whose prefix is `path` (`length` bytes), or NULL. Only a path as long as some prefix
@@ -475,7 +492,7 @@ static int go_up(Resolve *at) {
                                          : -LINUX_ENOENT;
         if (error) return error;
         if (strcmp(inside, "/")) {
-            enter_mount(at, mount);
+            enter_mount(at, mount); // the mount the walk is in: one it may use
             drop_last(inside);
             if (!walks_nodes(at)) {
                 strcpy(at->sub, inside + 1);
@@ -486,10 +503,7 @@ static int go_up(Resolve *at) {
             return descend_path(at, inside + 1);
         }
     }
-    if (!strcmp(at->mount->prefix, "/")) {
-        enter_mount(at, at->mount); // the root's ".." is the root
-        return 0;
-    }
+    if (!strcmp(at->mount->prefix, "/")) return enter_mount(at, at->mount); // the root's ".." is the root
     // Out of the mount, into the directory it covers.
     char parent[KERNEL_PATH_MAX];
     strcpy(parent, at->mount->prefix);
@@ -497,12 +511,12 @@ static int go_up(Resolve *at) {
     const char *rest;
     const KernelMount *mount = find_mount(at->files, parent, &rest);
     if (!mount) return -LINUX_ENOENT;
-    enter_mount(at, mount);
+    int error = enter_mount(at, mount);
+    if (error) return error;
     if (walks_nodes(at)) {
         // The directory may be missing (a mount covers a name its file system lacks): then the
         // rest goes on lexically, as below.
-        int error = descend_path(at, rest);
-        if (!error) return 0;
+        if (!descend_path(at, rest)) return 0;
         enter_mount(at, mount);
     }
     strcpy(at->sub, rest);
@@ -566,7 +580,7 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
         const KernelMount *mount = mount_at(at->files, at->absolute, at->candidate_length);
         if (mount) {
             // A mount covers whatever its directory holds, or does not hold.
-            enter_mount(at, mount);
+            if ((error = enter_mount(at, mount))) return error;
             continue;
         }
         int follow = !last || (flags & KERNEL_PATH_FOLLOW) || (slash && !(flags & KERNEL_PATH_ENTRY));
@@ -685,7 +699,7 @@ int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigne
         error = enter_root(at);
     } else if (dirfd == KERNEL_AT_FDCWD) {
         if (!context->cwd.mount) error = -LINUX_ENOENT;
-        else {
+        else if (!(error = may_use(context->cwd.mount->ops))) {
             start_at(at, context->cwd.mount, context->cwd.node, 0);
             at->here.has_id = known(&context->cwd.has_id);
             if (at->here.has_id) at->here.id = context->cwd.id;
@@ -694,7 +708,7 @@ int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigne
     } else {
         const KernelMount *mount;
         KernelFsNode node;
-        if (!(error = directory_of(files, dirfd, &mount, &node))) {
+        if (!(error = directory_of(files, dirfd, &mount, &node))) { // a mount the call may use
             start_at(at, mount, node, 1);
             error = absolute_path(at->mount, node, at->absolute, sizeof(at->absolute));
             at->absolute_length = error ? 0 : strlen(at->absolute);
@@ -776,7 +790,8 @@ int kernel_files_cwd_name(const KernelFiles *files, char *out, size_t size) {
     const char *prefix = "";
     if (context->root.mount) {
         char root[KERNEL_PATH_MAX];
-        int error = absolute_path(context->root.mount, context->root.node, root, sizeof(root));
+        int error = may_use(context->root.mount->ops);
+        if (!error) error = absolute_path(context->root.mount, context->root.node, root, sizeof(root));
         if (error) return error;
         const char *below = kernel_path_below(name, root);
         if (!below) prefix = "(unreachable)";
@@ -985,11 +1000,14 @@ void kernel_files_after_fork(KernelFiles *files, int in_child) {
 }
 
 // The absolute guest path of `file` when `mount`'s file system describes it: the mount's prefix,
-// which is the path of its root, joined with the path inside.
+// which is the path of its root, joined with the path inside. A file system the call may not use is
+// not asked (KERNEL_RESTART_EXCLUSIVE), which ends the search: the mounts are asked in order.
 static int describe_in(const KernelMount *mount, const GuestFdResource *file, char *out, size_t cap) {
     char inside[KERNEL_PATH_MAX];
-    if (!mount->ops->describe_file || mount->ops->describe_file(mount->fs, file, inside, sizeof(inside)))
-        return -LINUX_ENOENT;
+    if (!mount->ops->describe_file) return -LINUX_ENOENT;
+    int error = may_use(mount->ops);
+    if (error) return error;
+    if (mount->ops->describe_file(mount->fs, file, inside, sizeof(inside))) return -LINUX_ENOENT;
     const char *head = strcmp(mount->prefix, "/") ? mount->prefix : "";
     const char *tail = *head && !strcmp(inside, "/") ? "" : inside;
     int length = snprintf(out, cap, "%s%s", head, tail);
@@ -1046,10 +1064,7 @@ int kernel_files_inherit(const KernelFiles *files, KernelFiles *child, GuestFdTa
     copy->prefix_lengths = source->prefix_lengths;
     // The copy reattaches instance mounts when it next resolves a path.
     for (unsigned i = 0; i < source->mount_count; ++i)
-        if (!source->mounts[i].runtime_id) {
-            copy->exclusive_mounts += !source->mounts[i].ops->concurrent;
-            copy->mounts[copy->mount_count++] = source->mounts[i];
-        }
+        if (!source->mounts[i].runtime_id) copy->mounts[copy->mount_count++] = source->mounts[i];
     for (unsigned i = 0; i < copy->mount_count; ++i)
         copy->mounts[i].fallback = same_entry(source, copy, copy->mounts[i].fallback);
     copy->cwd.mount = same_entry(source, copy, source->cwd.mount);

@@ -35,6 +35,7 @@ static const char *const exemptions[][2] = {
     {"core/fs/imagefs.c:file_ops", "a read-only image file: only the offset is copied instead of shared"},
     {"core/fs/indexfs.c:directory_ops", "an open directory of an immutable layer is the directory and a position: a "
                                         "copy lists the same entries; only the offset is not shared"},
+    {"core/fs/indexfs.c:serial_directory_ops", "the same, of an index whose source does not allow threads at once"},
     {"core/fs/overlayfs.c:directory_ops", "an open directory of an overlay is its path and a listing taken at the "
                                           "first read: a copy lists the same tree; only the offset is not shared"},
     {"core/event/pipe.c:pipe_ops", "the in-memory pipe (tmpfs FIFOs, socketpair-less hosts); guest pipes of forking "
