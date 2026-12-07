@@ -60,6 +60,7 @@ core/instance/object.c
 core/ipc/sysvipc.c
 core/task/signal.c
 core/task/shared_file.c
+core/task/pidfd.c
 core/task/signalfd.c
 core/task/vfork.c
 core/task/exec_record.c

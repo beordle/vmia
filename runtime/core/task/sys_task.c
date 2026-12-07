@@ -32,7 +32,8 @@ enum {
     // A process gets copies; CLONE_VM only with CLONE_VFORK.
     PROCESS_ALLOWED = KERNEL_CSIGNAL | KERNEL_CLONE_VM | KERNEL_CLONE_VFORK | KERNEL_CLONE_SYSVSEM | KERNEL_CLONE_FS |
                       KERNEL_CLONE_FILES | KERNEL_CLONE_SIGHAND | KERNEL_CLONE_PARENT |
-                      KERNEL_CLONE_DETACHED | KERNEL_CLONE_NEWUSER | ADMIN_NAMESPACES | TID_FLAGS,
+                      KERNEL_CLONE_DETACHED | KERNEL_CLONE_NEWUSER | ADMIN_NAMESPACES | TID_FLAGS |
+                      KERNEL_CLONE_PIDFD,
 };
 
 static int clone_kind(uint64_t flags) {
@@ -41,6 +42,9 @@ static int clone_kind(uint64_t flags) {
     if ((flags & KERNEL_CLONE_THREAD) && !(flags & KERNEL_CLONE_SIGHAND)) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_SIGHAND) && !(flags & KERNEL_CLONE_VM)) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_FS) && (flags & (KERNEL_CLONE_NEWNS | KERNEL_CLONE_NEWUSER))) return -LINUX_EINVAL;
+    // A pidfd names a process: not a thread (PIDFD_THREAD is not offered), and not with the
+    // CLONE_DETACHED that once shared its bit.
+    if ((flags & KERNEL_CLONE_PIDFD) && (flags & (KERNEL_CLONE_THREAD | KERNEL_CLONE_DETACHED))) return -LINUX_EINVAL;
     // What this kernel does not carry out fails as what a Linux kernel built without it fails:
     // EINVAL, as copy_namespaces answers a namespace the configuration lacks. clone itself exists,
     // so ENOSYS would be wrong.
@@ -78,6 +82,11 @@ int kernel_clone_decode(GuestMachine machine, const uint64_t raw[6], KernelClone
         .child_tid = machine == GUEST_AARCH64 ? raw[4] : raw[3],
         .tls = machine == GUEST_AARCH64 ? raw[3] : raw[4],
     };
+    // clone's CLONE_PIDFD writes the descriptor where CLONE_PARENT_SETTID would write the tid.
+    if (out->flags & KERNEL_CLONE_PIDFD) {
+        if (out->flags & KERNEL_CLONE_PARENT_SETTID) return -LINUX_EINVAL;
+        out->pidfd = out->parent_tid;
+    }
     return clone_kind(out->flags);
 }
 
@@ -121,7 +130,10 @@ int kernel_clone3_decode(const GuestMemory *memory, uint64_t task_size, uint64_t
         .parent_tid = args.parent_tid,
         .child_tid = args.child_tid,
         .tls = args.tls,
+        .pidfd = args.flags & KERNEL_CLONE_PIDFD ? args.pidfd : 0,
     };
+    if ((args.flags & KERNEL_CLONE_PIDFD) && (args.flags & KERNEL_CLONE_PARENT_SETTID) && args.pidfd == args.parent_tid)
+        return -LINUX_EINVAL;
     return clone_kind(out->flags & ~KERNEL_CLONE_CLEAR_SIGHAND);
 }
 

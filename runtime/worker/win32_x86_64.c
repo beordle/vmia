@@ -1336,7 +1336,8 @@ static void end_killed_vfork(KernelTask *task, GuestContext *regs) {
 // fork (GUEST_FORK): args are KernelCloneArgs and the child's guest pid. Returns the child's host
 // identity, or 0 as a vfork child starts.
 static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
-    KernelCloneArgs request = {args[0], args[1], args[2], args[3], args[4]};
+    KernelCloneArgs request = {.flags = args[0], .stack = args[1], .parent_tid = args[2],
+                               .child_tid = args[3], .tls = args[4]};
     GuestContext *regs = task->regs;
     if (!regs) return -LINUX_ENOSYS;
     if (request.flags & KERNEL_CLONE_VM) return start_vfork(task, &request);
