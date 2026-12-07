@@ -1416,22 +1416,18 @@ static int start_engine(DarwinGuestSpace *space, pthread_mutex_t *lock, int diag
     shadow_host.ended = end_at_safe_point;
     // A host that cannot generate code (host_abilities.h; iOS, or macOS without allow-jit) gives
     // the engine no code to allocate, write or patch: the one place the engine learns it
-    // (refactor/32-no-jit.md, section 4.1), which will select the threaded tier. Until the engine
-    // has that tier, such a host runs no guest.
-    if (!darwin_host_abilities()->generate_code) {
+    // (refactor/32-no-jit.md, section 4.1): it selects the threaded tier then.
+    int generates_code = darwin_host_abilities()->generate_code;
+    if (!generates_code) {
         shadow_host.allocate_code = NULL;
         shadow_host.release_code = NULL;
         shadow_host.write_code = NULL;
         shadow_host.patch_code = NULL;
     }
-    if (!shadow_host.allocate_code) {
-        dprintf(diagnostic_fd, "elfrun: this host cannot generate code, and the engine has no tier that runs "
-                               "without (refactor/32-no-jit.md)\n");
-        return 125;
-    }
     // The instance's shared banks, one set for the host process: every guest process's engine
-    // starts with them (init_host copies shadow_host).
-    shadow_host.shared = shared_banks_start(space);
+    // starts with them (init_host copies shadow_host). They hold generated code, which a host
+    // that cannot generate it has none of (the threaded tier shares nothing yet: 32-no-jit.md, M4).
+    shadow_host.shared = generates_code ? shared_banks_start(space) : NULL;
     init_host(self);
     if (!(self->shadow = aarch64_shadow_init(&self->host))) return 125;
     exec_hooks_set(&space->memory, &hooks, self->shadow);
