@@ -835,25 +835,35 @@ static int darwin_receive_port_create(const GuestMemory *memory, DarwinAbiState 
     return DARWIN_KERN_SUCCESS;
 }
 
+enum {
+    DARWIN_MPO_IMMOVABLE_RECEIVE = 0x80,
+    DARWIN_MPO_SERVICE_PORT = 0x400,
+    DARWIN_MPO_ENFORCE_REPLY_PORT = 0x2000,
+    DARWIN_MPO_PORT_TYPE = 0x1dc00,
+};
+
+static int darwin_manages_service_ports(KernelTask *task) {
+    return kernel_getpid(task) == 1 && kernel_cred_capable(kernel_task_cred(task), KERNEL_CAP_SYS_ADMIN);
+}
+
 static int darwin_port_construct(KernelTask *task, const uint64_t args[6]) {
     const GuestMemory *memory = task->process->memory;
     DarwinAbiState *state = &task->process->darwin;
     enum { CONTEXT_AS_GUARD = 1, QLIMIT = 2, TEMP_OWNER = 4, IMPORTANCE_RECEIVER = 8, INSERT_SEND_RIGHT = 0x10,
-           STRICT = 0x20, DENAP_RECEIVER = 0x40, IMMOVABLE_RECEIVE = 0x80, SERVICE_PORT = 0x400,
-           CONNECTION_PORT = 0x800, REPLY_PORT = 0x1000,
-           ENFORCE_REPLY_PORT = 0x2000, PORT_TYPE = 0x1dc00 };
+           STRICT = 0x20, DENAP_RECEIVER = 0x40, CONNECTION_PORT = 0x800, REPLY_PORT = 0x1000 };
     if (args[0] != DARWIN_TASK_SELF) return DARWIN_MACH_SEND_INVALID_DEST;
     uint32_t options[2];
     if (guest_copy_in(memory, args[1], options, sizeof(options))) return DARWIN_KERN_INVALID_ADDRESS;
     const uint32_t supported = CONTEXT_AS_GUARD | QLIMIT | TEMP_OWNER | IMPORTANCE_RECEIVER | INSERT_SEND_RIGHT |
-                               STRICT | DENAP_RECEIVER | IMMOVABLE_RECEIVE | SERVICE_PORT | CONNECTION_PORT | REPLY_PORT | ENFORCE_REPLY_PORT;
-    const uint32_t kind = options[0] & PORT_TYPE;
-    if ((options[0] & ~supported) || (kind && kind != REPLY_PORT && kind != CONNECTION_PORT && kind != SERVICE_PORT) ||
+                               STRICT | DENAP_RECEIVER | DARWIN_MPO_IMMOVABLE_RECEIVE | DARWIN_MPO_SERVICE_PORT |
+                               CONNECTION_PORT | REPLY_PORT | DARWIN_MPO_ENFORCE_REPLY_PORT;
+    const uint32_t kind = options[0] & DARWIN_MPO_PORT_TYPE;
+    if ((options[0] & ~supported) ||
+        (kind && kind != REPLY_PORT && kind != CONNECTION_PORT && kind != DARWIN_MPO_SERVICE_PORT) ||
         ((options[0] & QLIMIT) && options[1] > 1024))
         return DARWIN_KERN_NOT_SUPPORTED;
-    if (kind == SERVICE_PORT) {
-        if (kernel_getpid(task) != 1 || !kernel_cred_capable(kernel_task_cred(task), KERNEL_CAP_SYS_ADMIN))
-            return DARWIN_KERN_DENIED;
+    if (kind == DARWIN_MPO_SERVICE_PORT) {
+        if (!darwin_manages_service_ports(task)) return DARWIN_KERN_DENIED;
         if ((options[0] & CONTEXT_AS_GUARD) && !(options[0] & STRICT)) return DARWIN_KERN_INVALID_ARGUMENT;
         uint64_t info_address;
         struct { char name[255]; uint8_t domain; } info;
@@ -1260,6 +1270,10 @@ static void darwin_object_port_drop(DarwinAbiState *state, DarwinPort *port) {
 
 static int darwin_port_mod_refs(DarwinAbiState *state, const DarwinHost *darwin, const uint64_t args[6]);
 
+// Private receive-right metadata in the shared Mach queue's descriptor padding.
+static const uint32_t MACH_CHANNEL_SERVICE_RECEIVE = UINT32_C(0x80000000);
+static const uint32_t MACH_CHANNEL_SERVICE_REPLY = UINT32_C(0x40000000);
+
 static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwin, uint32_t carrier, DarwinMachPacket *packet,
                                        uint64_t address, uint32_t padded, const uint32_t *trailer) {
     enum { MACH_DEAD = UINT32_MAX };
@@ -1272,7 +1286,7 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
     memcpy(body, packet->body, padded);
     uint32_t imported[MACH_CHANNEL_DESCRIPTORS], imports = 0;
     uint32_t handles[MACH_CHANNEL_DESCRIPTORS];
-    struct { uint32_t name, limit; } received[MACH_CHANNEL_DESCRIPTORS];
+    struct { uint32_t name, metadata; } received[MACH_CHANNEL_DESCRIPTORS];
     size_t receives = 0;
     int result = DARWIN_KERN_SUCCESS;
     for (uint32_t i = 0; i < count; ++i) {
@@ -1311,7 +1325,7 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
             }
             handles[receives] = descriptor.name;
             received[receives].name = name;
-            received[receives++].limit = descriptor.pad;
+            received[receives++].metadata = descriptor.pad;
             descriptor.name = name;
         } else if (descriptor.name && descriptor.name != MACH_DEAD) {
             if (kernel_channel_aborted(state->channels, descriptor.name)) descriptor.name = MACH_DEAD;
@@ -1348,7 +1362,11 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
             DarwinPort *port = darwin_port(state, received[i].name);
             port->kind = DARWIN_PORT_RECEIVE;
             port->channel_owner = task->process->pid;
-            port->queue_limit = received[i].limit;
+            port->queue_limit = received[i].metadata & ~(MACH_CHANNEL_SERVICE_RECEIVE | MACH_CHANNEL_SERVICE_REPLY);
+            if (received[i].metadata & MACH_CHANNEL_SERVICE_RECEIVE) {
+                port->options = DARWIN_MPO_SERVICE_PORT | DARWIN_MPO_IMMOVABLE_RECEIVE;
+                if (received[i].metadata & MACH_CHANNEL_SERVICE_REPLY) port->options |= DARWIN_MPO_ENFORCE_REPLY_PORT;
+            }
         }
     }
     free(body);
@@ -1439,16 +1457,23 @@ static int darwin_mach_copyin_channel(KernelTask *task, DarwinPort *destination,
             if (!port || (port->kind != DARWIN_PORT_RECEIVE && port->kind != DARWIN_PORT_REMOTE &&
                           !darwin_object_port(port))) return MACH_SEND_INVALID_RIGHT;
             if (moving_receive) {
-                enum { IMMOVABLE_RECEIVE = 0x80, SPECIAL_PORT_TYPE = 0x1dc00, ENFORCE_REPLY_PORT = 0x2000 };
-                // An ordinary move clears the old receiver's guard. Immovable and special
-                // ports still require their own transfer rules.
+                uint32_t type = port->options & DARWIN_MPO_PORT_TYPE;
+                const int service = type == DARWIN_MPO_SERVICE_PORT;
+                // Ordinary moves clear the old receiver's guard. The initial process may
+                // hand off a service port once, after which the receive right is immovable.
                 if (port->kind != DARWIN_PORT_RECEIVE || port == destination ||
-                    (port->options & (IMMOVABLE_RECEIVE | SPECIAL_PORT_TYPE | ENFORCE_REPLY_PORT)) ||
+                    (port->options & DARWIN_MPO_IMMOVABLE_RECEIVE) ||
+                    (!service && (port->options & DARWIN_MPO_ENFORCE_REPLY_PORT)) ||
+                    (type && (!service || !darwin_manages_service_ports(task))) ||
                     port->receiver || port->timer) return MACH_SEND_INVALID_RIGHT;
                 for (uint32_t j = 0; j < moves->receives; ++j)
                     if (moves->receive[j] == port) return MACH_SEND_INVALID_RIGHT;
                 moves->receive[moves->receives++] = port;
                 descriptor.pad = port->queue_limit;
+                if (service) {
+                    descriptor.pad |= MACH_CHANNEL_SERVICE_RECEIVE;
+                    if (port->options & DARWIN_MPO_ENFORCE_REPLY_PORT) descriptor.pad |= MACH_CHANNEL_SERVICE_REPLY;
+                }
             } else if (descriptor.disposition == MACH_MAKE_SEND) {
                 if (port->kind != DARWIN_PORT_RECEIVE) return MACH_SEND_INVALID_RIGHT;
             } else if (!port->send_refs) return MACH_SEND_INVALID_RIGHT;
