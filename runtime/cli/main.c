@@ -4,6 +4,7 @@
 // variable the runtime has, and carries out the commands.
 
 #include "command.h"
+#include "environment.h"
 
 #include "core/instance/control.h"
 #include "core/instance/launch.h"
@@ -63,6 +64,8 @@ static int start(RunSpec *spec, const char *state_dir) {
 // instance's processes are host forks of this one that never return here, and what they still use
 // of it (the RunSpec's arrays) must stay reachable to a leak check where this frame is gone.
 static VmiaCommand command;
+// Where the default environment is, which the RunSpec of `vmia shell` points into.
+static DefaultEnvironment environment;
 
 static int carry_out(int argc, char **argv);
 
@@ -91,10 +94,26 @@ static int carry_out(int argc, char **argv) {
     char buffer[4096];
     const char *state_dir = state_directory(buffer, sizeof(buffer));
     if (!state_dir) return INSTANCE_FAILED;
+    if ((command.kind == VMIA_IMPORT || command.shell) && default_environment_paths(state_dir, &environment)) {
+        fprintf(stderr, "vmia: the state directory's path is too long: %s\n", state_dir);
+        return INSTANCE_FAILED;
+    }
     switch (command.kind) {
     case VMIA_RUN:
+        // `vmia shell` is the run of the default environment (refactor/31-cli.md, section 2.1).
+        if (command.shell) {
+            int status = environment_prepare(&environment, instance_host.platform);
+            if (status) return status;
+            if (default_environment_spec(&command.spec, &environment, &instance_host)) {
+                fputs("vmia: out of memory\n", stderr);
+                return INSTANCE_FAILED;
+            }
+        }
+        return start(&command.spec, state_dir);
     case VMIA_RESTORE:
         return start(&command.spec, state_dir);
+    case VMIA_IMPORT:
+        return environment_import(&environment, &command.rest);
     case VMIA_SNAPSHOT: {
         char word[32];
         snprintf(word, sizeof(word), "snapshot%s%s", command.exit_after ? "-exit" : "", command.same_cpu ? " same-cpu" : "");
