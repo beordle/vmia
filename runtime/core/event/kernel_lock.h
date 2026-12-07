@@ -133,6 +133,17 @@ void kernel_lock_host(struct KernelTask *task);
 // kernel_block_begin and kernel_block_end.
 void kernel_lock_release(struct KernelTask *task);
 
+// The locks a task holds, taken off it so that its record can go while they are still held: a
+// host lets go of a thread that ended under the locks a fork takes, its record last, and only then
+// of the locks (kernel_lock_drop). Not between kernel_block_begin and kernel_block_end.
+typedef struct {
+    KernelLocks *locks;
+    unsigned held;
+} KernelLockHold;
+KernelLockHold kernel_lock_take_off(struct KernelTask *task);
+// Lets go of them, in reverse order, as kernel_lock_release would have.
+void kernel_lock_drop(KernelLockHold hold);
+
 // Around a sleep: kernel_block_begin lets go of the locks `task` holds and remembers them;
 // kernel_block_end takes the same locks back in order. The engine hears of both while the locks
 // are held (ExecHooks.host_block and host_unblock, core/task/exec_hooks.h). The pairs may nest, and
