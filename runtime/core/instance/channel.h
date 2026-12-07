@@ -48,6 +48,7 @@
 // Every operation returns a value, or a negative Linux errno.
 
 #include "core/instance/instance_limits.h"
+#include "core/instance/object.h"
 #include "core/instance/process_table.h"
 
 #include <stddef.h>
@@ -65,6 +66,13 @@ typedef enum {
     KERNEL_SLOT_REPLIED,   // the caller may take the reply
 } KernelChannelSlotState;
 
+enum { KERNEL_CHANNEL_OBJECTS = 16 };
+
+typedef struct {
+    uint32_t count;
+    KernelObjectId ids[KERNEL_CHANNEL_OBJECTS];
+} KernelChannelObjects;
+
 typedef struct {
     uint32_t state;      // KernelChannelSlotState
     uint32_t channel;    // the channel's handle
@@ -78,7 +86,7 @@ typedef struct {
     _Atomic uint32_t event; // the caller sleeps on it
     uint32_t length;     // the message's length, then the reply's
     int32_t error;       // the channel's own outcome: 0, or -ENOTCONN when aborted
-    uint32_t reserved;
+    KernelChannelObjects objects; // in-flight instance objects owned by the slot
 } KernelChannelSlot;
 
 typedef struct {
@@ -131,6 +139,7 @@ typedef struct KernelChannels {
     KernelChannelArea *area;
     KernelChannelPayloads *payloads;
     KernelProcessTable *table; // the lock's owner names, liveness, wait and notify
+    KernelObjects *objects;
     // This process's listener (kernel_channel_listen).
     void (*listener)(void *context, uint32_t channel);
     void *listener_context;
@@ -145,6 +154,7 @@ typedef struct {
 typedef struct {
     const KernelChannelPart *parts;
     size_t count;
+    const KernelChannelObjects *objects;
 } KernelChannelMessage;
 
 typedef struct {
@@ -153,7 +163,7 @@ typedef struct {
     size_t count;
 } KernelChannelMove;
 
-enum { KERNEL_CHANNEL_AREA_MAGIC = 0x4e48434b, KERNEL_CHANNEL_AREA_VERSION = 3 }; // "KCHN"
+enum { KERNEL_CHANNEL_AREA_MAGIC = 0x4e48434b, KERNEL_CHANNEL_AREA_VERSION = 4 }; // "KCHN"
 
 // Formats zeroed memory as an empty area: writes the header only (core/instance/instance.h, "Zeroed is
 // empty").
@@ -226,6 +236,9 @@ int kernel_channel_post(KernelChannels *channels, uint32_t channel, uint64_t id,
 // message longer than `capacity` fails its caller with -EIO and the receive with -EINVAL.
 int64_t kernel_channel_receive(KernelChannels *channels, uint32_t channel, void *buffer, size_t capacity,
                                int nonblock, struct KernelTask *task);
+// Receives a Mach message together with one process receipt per attached object.
+int64_t kernel_channel_receive_objects(KernelChannels *channels, uint32_t channel, void *buffer, size_t capacity,
+                                       struct KernelTask *task, KernelChannelObjects *objects);
 // Answers message `id`: 0, or -ENOENT when no received message has that id (it was withdrawn,
 // answered, or never was), -EINVAL for a reply longer than KERNEL_CHANNEL_PAYLOAD.
 int kernel_channel_reply(KernelChannels *channels, uint32_t channel, uint64_t id, const KernelChannelPart *parts,

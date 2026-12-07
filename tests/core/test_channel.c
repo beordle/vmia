@@ -381,7 +381,7 @@ static void check_receive_moves(void) {
     uint32_t carrier = (uint32_t)kernel_channel_open_message(&channels, receiver, getpid());
     uint32_t moved = (uint32_t)kernel_channel_open_message(&channels, sender, getpid());
     const KernelChannelPart part = {&moved, sizeof(moved)}, queued = {"head", sizeof("head")};
-    const KernelChannelMessage prefix = {&queued, 1}, message = {&part, 1};
+    const KernelChannelMessage prefix = {.parts = &queued, .count = 1}, message = {.parts = &part, .count = 1};
     const KernelChannelMove transfer = {.channel = moved, .prefix = &prefix, .count = 1};
     CHECK_EQ(kernel_channel_send_moves(&channels, moved, message, &transfer, 1), -LINUX_EINVAL);
     CHECK_EQ(send_text(moved, 0, 0, "queued"), 0);
@@ -416,6 +416,53 @@ static void check_receive_moves(void) {
     CHECK(kernel_channel_aborted(&channels, nested));
 }
 
+static void check_object_attachments(void) {
+    fresh_area();
+    KernelObjectTable *records = calloc(1, sizeof(*records));
+    if (!records) abort();
+    KernelObjects objects;
+    kernel_object_table_format(records);
+    kernel_objects_attach(&objects, records, &table);
+    channels.objects = &objects;
+
+    int32_t sender = table.self;
+    int32_t receiver = kernel_ptable_add_process(&table, 0, sender, SIGCHLD_, getpid(), 0, NULL);
+    uint32_t carrier = (uint32_t)kernel_channel_open_message(&channels, receiver, getpid());
+    const KernelObjectKey key = {.kind = KERNEL_OBJECT_DARWIN_SURFACE, .key = {17, 65536}};
+    KernelObjectId surface = {0};
+    CHECK_EQ(kernel_object_get(&objects, &key, &surface), 0);
+
+    const KernelChannelPart part = {"surface", sizeof("surface")};
+    KernelChannelObjects attached = {.count = 2, .ids = {surface, {0}}};
+    const KernelChannelMessage message = {.parts = &part, .count = 1, .objects = &attached};
+    CHECK_EQ(kernel_channel_send_moves(&channels, carrier, message, NULL, 0), -LINUX_ESTALE);
+    --attached.count;
+    CHECK_EQ(kernel_channel_send_moves(&channels, carrier, message, NULL, 0), 0);
+    CHECK_EQ(kernel_channel_send_moves(&channels, carrier, message, NULL, 0), 0);
+    kernel_object_put(&objects, surface);
+    CHECK_EQ(kernel_object_take_retired_surface(&objects), 0);
+
+    char received[sizeof("surface")];
+    KernelChannelObjects receipt;
+    CHECK_EQ(kernel_channel_receive_objects(&channels, carrier, received, sizeof(received), NULL, &receipt),
+             -LINUX_EPERM);
+    table.self = receiver;
+    CHECK_EQ(kernel_channel_receive_objects(&channels, carrier, received, sizeof(received), NULL, &receipt),
+             sizeof(received));
+    CHECK_EQ(receipt.count, 1);
+    CHECK(kernel_object_same(receipt.ids[0], surface));
+    CHECK(!strcmp(received, "surface"));
+    kernel_channel_process_gone(&channels, receiver, getpid()); // discard the second queued reference
+    CHECK_EQ(kernel_object_take_retired_surface(&objects), 0);
+    kernel_objects_process_gone(&objects, receiver); // discard the first, already received reference
+    CHECK_EQ(kernel_object_take_retired_surface(&objects), key.key[0]);
+    CHECK_EQ(kernel_object_take_retired_surface(&objects), 0);
+
+    table.self = sender;
+    channels.objects = NULL;
+    free(records);
+}
+
 int main(void) {
     setup();
     check_records();
@@ -426,5 +473,6 @@ int main(void) {
     check_capacities();
     check_process_gone();
     check_receive_moves();
+    check_object_attachments();
     return check_result();
 }

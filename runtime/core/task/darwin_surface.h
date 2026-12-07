@@ -4,11 +4,15 @@
 #include "abi/darwin/iokit.h"
 #include "core/task/darwin_syscall.h"
 
-uint32_t kernel_darwin_surface_create(struct KernelTask *task, const GuestHost *host, uint32_t connection,
+uint32_t kernel_darwin_surface_create(struct KernelTask *task, const DarwinHost *darwin, uint32_t connection,
                                      const DarwinSurfaceLayout *layout, DarwinSurfaceInfo *info);
+uint32_t kernel_darwin_surface_lookup(struct KernelTask *task, const DarwinHost *darwin, uint32_t connection,
+                                     KernelObjectId object, DarwinSurfaceInfo *info);
+KernelObjectId kernel_darwin_surface_find(const DarwinAbiState *state, uint32_t connection, uint32_t id);
+void kernel_darwin_surface_cancel_view(struct KernelTask *task, const GuestHost *host, uint32_t connection, uint32_t id);
 uint32_t kernel_darwin_surface_trap(struct KernelTask *task, const GuestHost *host, uint32_t connection,
                                    const uint64_t args[8]);
 uint32_t kernel_darwin_surface_drop(struct KernelTask *task, const GuestHost *host, uint32_t connection, uint32_t id);
-void kernel_darwin_surface_forget(DarwinAbiState *state);
+void kernel_darwin_surface_forget(DarwinAbiState *state, int release);
 
 #endif

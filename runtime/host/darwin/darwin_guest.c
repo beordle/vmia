@@ -1751,14 +1751,14 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
     if ((args[5] & mask) || args[5] > INT64_MAX) return -LINUX_EINVAL;
 
     if (!is_anon) {
-        const GuestFdResource *res = guest_fd_get(files, (int)(uint32_t)args[4]);
-        if (!res) return -LINUX_EBADF;
+        const GuestFdResource *res = files ? guest_fd_get(files, (int)(uint32_t)args[4]) : NULL;
+        if (!source && !res) return -LINUX_EBADF;
         mapping.fd = source ? (int)source->host_file : darwin_file_mappable(res);
         mapping.offset = args[5];
         // A file whose bytes are a memory object (a tmpfs file) maps the object, a file of the
         // host's, by what the guest's open file allows.
         int object_access = source ? (source->writable ? O_RDWR : O_RDONLY) : -1;
-        if (mapping.fd < 0 && res->ops && res->ops->memory_object && res->ops->get_flags) {
+        if (mapping.fd < 0 && res && res->ops && res->ops->memory_object && res->ops->get_flags) {
             int64_t handle;
             uint64_t capacity, inode;
             int error = res->ops->memory_object(res->metadata, args[5] + size, &handle, &capacity, &inode);
@@ -1824,6 +1824,15 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
     // A new view of a shared object can write code the engine translated from another view.
     if (is_shared) exec_invalidate((uintptr_t)address, size);
     return (intptr_t)address;
+}
+
+int64_t darwin_guest_map_shared_object(const MmSource *source, uint64_t offset, uint64_t size) {
+    const uint64_t args[6] = {0, size, 3, 1, UINT64_MAX, offset};
+    if (darwin_checkpoint_memory_active()) {
+        MmSpace space = darwin_checkpoint_memory_space(task.memory);
+        return mm_map(&space, args, source);
+    }
+    return map_guest_backing(NULL, args, source);
 }
 
 static int64_t map_guest(GuestFdTable *files, const uint64_t args[6]) {

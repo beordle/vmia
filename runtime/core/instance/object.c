@@ -51,6 +51,9 @@ static int retire_if_unheld(KernelObjectTable *table, KernelObjectRecord *record
         // they hold the tmpfs lock. Queue the backing references for a worker to release.
         record->next_free = atomic_load(&table->retired_descriptions);
         atomic_store(&table->retired_descriptions, (uint32_t)(record - table->records) + 1);
+    } else if (record->kind == KERNEL_OBJECT_DARWIN_SURFACE) {
+        record->next_free = table->retired_surfaces;
+        table->retired_surfaces = (uint32_t)(record - table->records) + 1;
     } else {
         free_record(table, record);
     }
@@ -222,6 +225,17 @@ int kernel_object_receipt_take(KernelObjects *view, KernelObjectId id) {
     return hold ? 0 : -LINUX_ENOMEM;
 }
 
+int kernel_object_surface_reference(KernelObjects *view, KernelObjectId id) {
+    lock(view);
+    KernelObjectRecord *record = record_of(view->table, id);
+    KernelObjectHold *hold = record && record->kind == KERNEL_OBJECT_DARWIN_SURFACE ?
+        hold_of(view->table, id.index, view->processes->self, NULL) : NULL;
+    int error = !hold ? -LINUX_ESTALE : hold->receipts == UINT32_MAX ? -LINUX_ENOSPC : 0;
+    if (!error) ++hold->receipts;
+    unlock(view);
+    return error;
+}
+
 int kernel_object_receipt_drop(KernelObjects *view, KernelObjectId id) {
     lock(view);
     uint32_t *link;
@@ -301,6 +315,22 @@ KernelObjectId kernel_object_take_retired_description(KernelObjects *view) {
     }
     unlock(view);
     return id;
+}
+
+int64_t kernel_object_take_retired_surface(KernelObjects *view) {
+    if (!view) return 0;
+    KernelObjectTable *table = view->table;
+    lock(view);
+    uint32_t head = table->retired_surfaces;
+    int64_t backing = 0;
+    if (head) {
+        KernelObjectRecord *record = &table->records[head - 1];
+        backing = (int64_t)record->key[0];
+        table->retired_surfaces = record->next_free;
+        free_record(table, record);
+    }
+    unlock(view);
+    return backing;
 }
 
 void kernel_object_put(KernelObjects *view, KernelObjectId id) {
