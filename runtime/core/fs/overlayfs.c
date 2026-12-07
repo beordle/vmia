@@ -164,7 +164,7 @@ struct OverlayNode {
     _Atomic uint32_t merge;
     _Atomic uint32_t attaching; // its upper layer is set, or being set
     uint32_t owned;             // layer nodes it releases (not the layers' roots)
-    unsigned bottom;            // its bottom layer
+    _Atomic unsigned bottom;    // its bottom layer (the root's is found at its first use)
     _Atomic uint64_t bottom_ino;
     _Atomic uint64_t generation; // kernel_dcache_generation when it was last checked (refresh)
     _Atomic(OverlayPath *) path; // its path in the overlay: "" for the root, else "a/b"
@@ -299,7 +299,8 @@ static int root_ready(KernelOverlayFs *fs) {
         if (error) return error;
         if (layer == bottom) break;
     }
-    root->bottom = bottom;
+    // Threads that find it at once find the same, and each publishes it whole: merge last.
+    atomic_store_explicit(&root->bottom, bottom, memory_order_relaxed);
     atomic_store(&root->bottom_ino, status.ino);
     atomic_store_explicit(&root->merge, merge | (merge != 1 ? MERGE_BELOW : 0), memory_order_release);
     return 0;
@@ -327,9 +328,11 @@ static int view_load(KernelOverlayFs *fs, OverlayNode *node, View *out) {
     out->node = node;
     out->merge = merge & ~(uint32_t)MERGE_BELOW;
     out->below = (merge & MERGE_BELOW) != 0;
-    out->bottom = node->bottom;
+    out->bottom = atomic_load_explicit(&node->bottom, memory_order_relaxed);
     out->bottom_ino = atomic_load(&node->bottom_ino);
-    memcpy(out->layers, node->layers, sizeof(out->layers));
+    // Only the layers `merge` says it has: the upper one may be being installed (install_upper).
+    for (unsigned layer = 0; layer < KERNEL_OVERLAY_LAYERS_MAX; ++layer)
+        out->layers[layer] = out->merge & bit(layer) ? node->layers[layer] : (KernelFsNode){0};
     out->path = atomic_load_explicit(&node->path, memory_order_acquire)->text;
     return 0;
 }
@@ -479,7 +482,7 @@ static OverlayNode *node_from_found(KernelOverlayFs *fs, Found *found, const cha
     atomic_init(&node->attaching, found->merge & bit(0));
     atomic_init(&node->bottom_ino, found->bottom_ino);
     atomic_init(&node->generation, generation);
-    node->bottom = found->bottom;
+    atomic_init(&node->bottom, found->bottom);
     node->owned = found->owned & found->merge;
     memcpy(node->layers, found->child, sizeof(node->layers));
     found->owned &= ~node->owned;
@@ -812,7 +815,7 @@ static int copy_object(KernelOverlayFs *fs, KernelFsNode from, const char *name,
     int error;
     for (unsigned tries = 0;; ++tries) {
         snprintf(temporary, sizeof(temporary), "%s%s.copy.%llu", WHITEOUT_PREFIX, WHITEOUT_PREFIX,
-                 (unsigned long long)++fs->copies);
+                 (unsigned long long)atomic_fetch_add_explicit(&fs->copies, 1, memory_order_relaxed) + 1);
         error = make_copy(fs, from, name, found, target, truncate, dir, temporary);
         if (error != -LINUX_EEXIST) break;
         if (tries == 64) return -LINUX_EEXIST;
@@ -944,14 +947,15 @@ static int prepare_new(KernelOverlayFs *fs, Where *at, int *covered) {
     if (error || (error = view_load(fs, at->dir.node, &at->dir))) return error;
     KernelFsNode dir = at->dir.layers[0];
     KernelStat status;
+    // A whiteout another call took away meanwhile (ENOENT) is gone as this one wants it.
     if (!ask(fs, 0, dir, at->name, &status, NULL) && whiteout_device(&status)) {
-        if ((error = unlink_upper(fs, dir, at->name, 0))) return error;
+        if ((error = unlink_upper(fs, dir, at->name, 0)) && error != -LINUX_ENOENT) return error;
         *covered = 1;
     }
     if (has_whiteout(fs, 0, dir, at->name)) {
         char marker[KERNEL_NAME_MAX + sizeof(WHITEOUT_PREFIX)];
         snprintf(marker, sizeof(marker), "%s%s", WHITEOUT_PREFIX, at->name);
-        if ((error = unlink_upper(fs, dir, marker, 0))) return error;
+        if ((error = unlink_upper(fs, dir, marker, 0)) && error != -LINUX_ENOENT) return error;
         *covered = 1;
     }
     // Until the call makes the name, it shows what the layers below have.
@@ -1091,6 +1095,9 @@ static const KernelFileOps directory_ops = {
     .chown = directory_chown,
     .utimens = directory_utimens,
     .close = directory_close,
+    // Its listing and position are under its lock, its node is shared by atomic steps, and its
+    // flags change only under the tables alone (F_SETFL).
+    .concurrent = 1,
 };
 
 static OverlayDir *own_directory(const KernelOverlayFs *fs, const GuestFdResource *resource) {
@@ -1626,15 +1633,16 @@ const KernelFsOps kernel_overlayfs_ops = {
     .describe_file = overlay_describe_file,
     .tmpfile = overlay_tmpfile,
     .snapshot = overlay_snapshot,
+    .concurrent = 1, // see overlayfs.h, "Threads"
 };
 
 int kernel_overlayfs_init(KernelOverlayFs *fs, KernelFsLayer upper_layer, const KernelFsLayer *lowers,
                           unsigned lower_count) {
     if (!lower_count || lower_count >= KERNEL_OVERLAY_LAYERS_MAX) return -LINUX_EINVAL;
-    // Every layer is walked by node.
+    // Every layer is walked by node, by threads at once.
     for (unsigned layer = 0; layer <= lower_count; ++layer) {
         const KernelFsOps *ops = layer ? lowers[layer - 1].ops : upper_layer.ops;
-        if (!ops->lookup || !ops->stat || !ops->open) return -LINUX_EINVAL;
+        if (!ops->lookup || !ops->stat || !ops->open || !ops->concurrent) return -LINUX_EINVAL;
     }
     OverlayNode *root = calloc(1, sizeof(*root));
     if (!root || !(root->path = path_new("", NULL))) {

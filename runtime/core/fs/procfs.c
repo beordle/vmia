@@ -5,6 +5,7 @@
 #include "core/fs/proc_userns.h"
 #include "../abi_wire.h"
 #include "../errno_map.h"
+#include "core/event/kernel_lock.h"
 #include "core/event/pipe.h"
 #include "core/fd/files.h"
 #include "core/fd/sys_file.h"
@@ -1421,8 +1422,14 @@ static int64_t procfs_readlink(void *instance, KernelFsNode dir, const char *rel
     GuestFileDescription *file = fd < 0 ? NULL : guest_fd_acquire(proc_fds(fs), fd);
     if (!file) return -LINUX_ENOENT;
     const GuestFdResource *resource = guest_file_resource(file);
-    // A file of a mounted file system has its path; any other object names itself.
-    if ((!files || kernel_files_describe_file(files, resource, link, sizeof(link))) &&
+    // A file of a mounted file system has its path; any other object names itself. A mount the call
+    // may not ask sends it back to run holding the tables alone (kernel_files_may_use).
+    int described = files ? kernel_files_describe_file(files, resource, link, sizeof(link)) : -LINUX_ENOENT;
+    if (described == KERNEL_RESTART_EXCLUSIVE) {
+        guest_file_release(file);
+        return described;
+    }
+    if (described &&
         (!resource->ops || !resource->ops->describe ||
          resource->ops->describe(resource->metadata, link, sizeof(link))) &&
         (!fs->describe_host_fd || fs->describe_host_fd(*resource, link, sizeof(link))))

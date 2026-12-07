@@ -1148,7 +1148,8 @@ static void mount_file_systems(void) {
     unsigned flags = 0;
     if (worker.root.cache == KERNEL_FS_CACHE_IMMUTABLE) {
         if (kernel_indexfs_init_layer(&worker.root_index, lower)) fail("cannot index the root directory (ELFRUN_ROOT)");
-        lower = (KernelFsLayer){&kernel_indexfs_ops, &worker.root_index, kernel_indexfs_root(&worker.root_index)};
+        lower = (KernelFsLayer){kernel_indexfs_ops_of(&worker.root_index), &worker.root_index,
+                                kernel_indexfs_root(&worker.root_index)};
         flags = KERNEL_MOUNT_READ_ONLY;
     }
     const char *upper = getenv("ELFRUN_ROOT_UPPER");

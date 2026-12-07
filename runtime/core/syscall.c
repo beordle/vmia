@@ -1347,11 +1347,13 @@ static inline __attribute__((always_inline)) GuestSyscallResult run_call(KernelT
     }
     kernel_lock_acquire(task, cls);
     kernel_seccomp_sync_creds(task);
-    // KSYS_LOCK_PATH runs beside the others of its class only where every file system it may
-    // reach allows it, and the mount table is the namespace's as it is now; otherwise, and when
-    // the call finds an open file that does not allow it, it runs again holding the tables alone.
+    // KSYS_LOCK_PATH runs beside the others of its class only in a mount table that is the
+    // namespace's as it is now, which the call may not bring up to date. Where it then reaches a
+    // file system or an open file that does not allow it, it returns KERNEL_RESTART_EXCLUSIVE
+    // before it changed anything (kernel_files_may_use, core/fd/files.h) and runs again holding
+    // the tables alone.
     if (cls == KSYS_LOCK_PATH && kernel_lock_files_shared(task) &&
-        (!host->kernel_files || !kernel_files_concurrent(host->kernel_files, process ? process->instance : NULL))) {
+        (!host->kernel_files || !kernel_files_current(host->kernel_files, process ? process->instance : NULL))) {
         kernel_lock_release(task);
         kernel_lock_acquire(task, cls = KSYS_LOCK_FD);
     }
