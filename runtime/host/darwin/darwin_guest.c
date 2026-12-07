@@ -15,6 +15,7 @@
 #include "instance_jobs.h"
 #include "instance_shared.h"
 #include "proxy_fs.h"
+#include "shared_cache.h"
 #include "unix_message.h"
 #include "../posix/host_events.h"
 #include "../../abi/guest_abi.h"
@@ -783,18 +784,26 @@ static int system_root_file(const GuestFileDescription *file) {
     return file && darwin_file_owner(guest_file_resource(file)) == &task.mounts[ROOT_MOUNT];
 }
 
-static void trace_platform_code(const KernelProgram *program) {
-    if (task.trace_fd < 0 || !program->darwin_executable.has_cdhash ||
-        !program->interpreter_file) return;
+static int readonly_text(const ElfImage *image) {
+    for (size_t i = 0; i < image->region_count; ++i)
+        if ((image->regions[i].permissions & (GUEST_WRITE | GUEST_EXEC)) == (GUEST_WRITE | GUEST_EXEC)) return 0;
+    return 1;
+}
+
+static void measure_platform_code(KernelProgram *program) {
+    if (!program->darwin_executable.has_cdhash || !program->interpreter_file) return;
 
     // This measures the initial exec inputs. Libraries and later executable mappings
     // need their own provenance before the guest may claim a platform process identity.
     const ProxyFs *root = &task.mounts[ROOT_MOUNT];
     uint8_t executable[SHA256_DIGEST_BYTES], interpreter[SHA256_DIGEST_BYTES];
-    int verified = !proxy_fs_measure_platform_code(root, guest_file_resource(program->exec.file), executable) &&
+    program->darwin_platform_exec = readonly_text(&program->image) && readonly_text(&program->interpreter) &&
+        !proxy_fs_measure_platform_code(root, guest_file_resource(program->exec.file), executable) &&
         !proxy_fs_measure_platform_code(root, guest_file_resource(program->interpreter_file), interpreter) &&
         kernel_program_matches_darwin_code(program, executable, interpreter);
-    dprintf(task.trace_fd, "elfrun Darwin exec platform code verified=%d path=%s\n", verified, program->exec.program);
+    if (task.trace_fd >= 0)
+        dprintf(task.trace_fd, "elfrun Darwin exec platform code verified=%d path=%s\n",
+                program->darwin_platform_exec, program->exec.program);
 }
 
 static int prepare_program(KernelFiles *files, KernelProgram *program) {
@@ -802,7 +811,7 @@ static int prepare_program(KernelFiles *files, KernelProgram *program) {
     if (!error && task.boot_code.verified && system_root_file(program->exec.file) &&
         system_root_file(program->interpreter_file))
         kernel_program_verify_darwin_storage(program, &task.boot_code);
-    if (!error && program->darwin_macho && program->exec.file) trace_platform_code(program);
+    if (!error && program->darwin_macho && program->exec.file) measure_platform_code(program);
     return error;
 }
 
@@ -1798,8 +1807,8 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
     if (!can_protect(args[2])) return -LINUX_EINVAL;
     if ((args[5] & mask) || args[5] > INT64_MAX) return -LINUX_EINVAL;
 
+    const GuestFdResource *res = !is_anon && files ? guest_fd_get(files, (int)(uint32_t)args[4]) : NULL;
     if (!is_anon) {
-        const GuestFdResource *res = files ? guest_fd_get(files, (int)(uint32_t)args[4]) : NULL;
         if (!source && !res) return -LINUX_EBADF;
         mapping.fd = source ? (int)source->host_file : darwin_file_mappable(res);
         mapping.offset = args[5];
@@ -1836,6 +1845,13 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
     }
 
     if (is_fixed_noreplace && !mm_range_free(task.memory, args[0], size)) return -LINUX_EEXIST;
+    if (process.darwin.platform_code != DARWIN_PLATFORM_CODE_UNKNOWN && (args[2] & 4)) {
+        // Stock dyld tests each subcache with a private RX view of its first page.
+        if (is_shared || source || !res || darwin_file_owner(res) != &task.mounts[ROOT_MOUNT] ||
+            args[2] != 5 || args[5] || size != task.memory->page_size ||
+            !darwin_shared_cache_platform_header(mapping.fd, size))
+            kernel_darwin_set_platform_code(&process, DARWIN_PLATFORM_CODE_UNKNOWN);
+    }
     if (source && is_shared && task.memory->objects) {
         int error = kernel_object_get(task.memory->objects, &source->object, &mapping.object);
         if (error) return error;
@@ -1928,6 +1944,7 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
     GuestRegion *updated = malloc((count + 3) * sizeof(*updated));
     if (!updated) return -12;
     size_t used = 0;
+    int changed_code = 0;
     for (size_t index = 0; index < count; ++index) {
         GuestRegion region = task.memory->regions[index];
         uint64_t low = region.start.value, high = low + region.size;
@@ -1947,6 +1964,8 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
             GuestRegion middle = region_slice(region, from, to - from);
             middle.permissions &= ~(GUEST_READ | GUEST_WRITE | GUEST_EXEC);
             middle.permissions |= guest_permissions(protection);
+            if ((region.permissions & GUEST_EXEC) ? (middle.permissions & GUEST_WRITE) :
+                                                    (middle.permissions & GUEST_EXEC)) changed_code = 1;
             updated[used++] = middle;
         }
         if (high > to) updated[used++] = region_slice(region, to, high - to);
@@ -1960,6 +1979,7 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
                                         .object = mapping->object, .offset = mapping->offset};
     }
     void *address = guest_memory_data(task.memory, start);
+    if (changed_code) kernel_darwin_set_platform_code(&process, DARWIN_PLATFORM_CODE_UNKNOWN);
     exec_invalidate(start, size);
     int result;
     if (is_replace) {
@@ -2008,6 +2028,7 @@ static int64_t mremap_guest(const uint64_t args[6]) {
         return uerr ? uerr : (int64_t)old_addr;
     }
 
+    if (perms & GUEST_EXEC) kernel_darwin_set_platform_code(&process, DARWIN_PLATFORM_CODE_UNKNOWN);
     if (!fixed && a_new > a_old) {
         uint64_t tail = old_addr + a_old;
         uint64_t grow = a_new - a_old;

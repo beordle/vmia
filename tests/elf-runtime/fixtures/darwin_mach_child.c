@@ -389,6 +389,64 @@ static int verify_sandbox_child_policy(pid_t child) {
            sandbox_check_by_audit_token(token, "mach-register", 2, allowed_service) != -1 || errno != ESRCH;
 }
 
+#if VMIA_MACH_PLATFORM_SMOKE
+static int verify_platform_guest(pid_t pid) {
+    return sandbox_check(pid, "mach-lookup", 2, platform_service) ||
+           sandbox_check(pid, "mach-lookup", 2, nonplatform_service) != 1;
+}
+
+static int verify_platform_exec(const char *path) {
+    int command[2], output[2];
+    if (pipe(command)) return 1;
+    if (pipe(output)) {
+        close(command[0]);
+        close(command[1]);
+        return 1;
+    }
+    posix_spawn_file_actions_t actions;
+    int error = posix_spawn_file_actions_init(&actions);
+    pid_t child = -1;
+    if (!error) {
+        char *const args[] = {"sh", "-c",
+                              "( read -r hold <&5 ) & p=$!; printf '%s\\n' \"$p\"; "
+                              "wait \"$p\" && printf r && read -r go && exec \"$0\" platform-replacement",
+                               (char *)path, NULL};
+        char *const env[] = {NULL};
+        error = posix_spawn_file_actions_adddup2(&actions, command[0], STDIN_FILENO);
+        if (!error) error = posix_spawn_file_actions_adddup2(&actions, output[1], STDOUT_FILENO);
+        // The fork child reads through a dedicated copy of stdin. The shell keeps
+        // both processes alive until the parent has checked their inherited policy.
+        if (!error) error = posix_spawn_file_actions_adddup2(&actions, STDIN_FILENO, 5);
+        if (!error && command[1] != 5) error = posix_spawn_file_actions_addclose(&actions, command[1]);
+        if (!error && output[0] != 5) error = posix_spawn_file_actions_addclose(&actions, output[0]);
+        if (!error) error = posix_spawn(&child, "/bin/sh", &actions, NULL, args, env);
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    close(command[0]);
+    close(output[1]);
+    if (!error) {
+        FILE *stream = fdopen(output[0], "r");
+        if (!stream) error = 1;
+        else {
+            char line[32];
+            int descendant;
+            error = !fgets(line, sizeof(line), stream) || sscanf(line, "%d", &descendant) != 1 ||
+                    descendant <= 0 || descendant == child || verify_platform_guest(child) ||
+                    verify_platform_guest(descendant) || write(command[1], "fork\n", 5) != 5 ||
+                    fgetc(stream) != 'r' || write(command[1], "go\n", 3) != 3 ||
+                    fgetc(stream) != 'u' || verify_sandbox_queries(child);
+            fclose(stream);
+            output[0] = -1;
+        }
+    }
+    close(command[1]);
+    if (output[0] >= 0) close(output[0]);
+    int status = 0;
+    if (child >= 0 && waitpid(child, &status, 0) != child) return 1;
+    return error || status;
+}
+#endif
+
 static int verify_sandbox_enforcement(const char *path) {
     struct SandboxProfile { char *builtin; const unsigned char *data; size_t size; };
     void *library = dlopen("/usr/lib/libsandbox.1.dylib", RTLD_LAZY);
@@ -413,6 +471,9 @@ static int verify_sandbox_enforcement(const char *path) {
     int result = apply_profile(profile);
     free_profile(profile);
     if (result || verify_sandbox_queries(getpid()) || verify_sandbox_lookup()) return 1;
+#if VMIA_MACH_PLATFORM_SMOKE
+    if (verify_platform_exec(path)) return 1;
+#endif
 
     profile = compile_profile(MACH_ONLY_POLICY, NULL, &error);
     if (!profile) return 1;
@@ -630,6 +691,13 @@ static int verify_dead_port_refs(void) {
 int main(int argc, char **argv) {
     if (argc == 2) {
         if (!strcmp(argv[1], "sandbox-child")) return verify_sandbox_queries(getpid()) || verify_sandbox_lookup();
+        if (!strcmp(argv[1], "platform-replacement")) {
+            char unused;
+            if (write(STDOUT_FILENO, "u", 1) != 1) return 1;
+            ssize_t size;
+            do { size = read(STDIN_FILENO, &unused, 1); } while (size < 0 && errno == EINTR);
+            return size != 0;
+        }
         if (!strcmp(argv[1], "bootstrap-proxy")) return bootstrap_proxy(argv[0]);
         if (!strcmp(argv[1], "bootstrap-client")) return bootstrap_client();
         return registered_port_client();

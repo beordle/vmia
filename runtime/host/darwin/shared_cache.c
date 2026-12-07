@@ -22,6 +22,7 @@ typedef struct {
 typedef struct {
     int enforcing;
     unsigned files, protected_files;
+    int has_text;
 } CacheProvenance;
 
 static int host_protects_system_files(void) {
@@ -32,15 +33,39 @@ static int host_protects_system_files(void) {
            !(flags & (ALLOW_UNRESTRICTED_FS | ALLOW_UNAUTHENTICATED_ROOT));
 }
 
-static int protected_cache_file(int guest_fd, int fd, const struct stat *status,
+static int protected_cache_file(int fd, const struct stat *status,
                                 const DarwinCacheFileHeader *header) {
     // SIP protects the backing inode. The signature registration reports the signed extent.
-    if (!darwin_guest_lower_file(guest_fd) || status->st_uid || !(status->st_flags & SF_RESTRICTED)) return 0;
+    if (status->st_uid || !(status->st_flags & SF_RESTRICTED)) return 0;
     fsignatures_t signature = {.fs_file_start = 0,
                                .fs_blob_start = (void *)(uintptr_t)header->signature_offset,
                                .fs_blob_size = (size_t)header->signature_size};
     return fcntl(fd, F_ADDFILESIGS_RETURN, &signature) == 0 &&
            signature.fs_file_start > 0 && (uint64_t)signature.fs_file_start >= header->signature_offset;
+}
+
+static int read_cache_header(int fd, const struct stat *status, DarwinCacheFileHeader *header) {
+    if (!S_ISREG(status->st_mode) || pread(fd, header, sizeof(*header), 0) != sizeof(*header) ||
+        memcmp(header->magic, "dyld_v1  arm64e", 15)) return 0;
+    uint64_t file_size = (uint64_t)status->st_size;
+    return header->mapping_count && header->mapping_count <= DARWIN_CACHE_MAX_MAPPINGS &&
+           header->mapping_offset >= sizeof(*header) && header->mapping_offset <= header->signature_offset &&
+           header->mapping_count * sizeof(DarwinCacheFileMapping) <=
+               header->signature_offset - header->mapping_offset &&
+           header->signature_offset <= file_size && header->signature_size &&
+           header->signature_size <= file_size - header->signature_offset;
+}
+
+int darwin_shared_cache_platform_header(int fd, uint64_t length) {
+    struct stat status;
+    DarwinCacheFileHeader header;
+    DarwinCacheFileMapping first;
+    if (fd < 0 || fstat(fd, &status) || !read_cache_header(fd, &status, &header) ||
+        !host_protects_system_files() || !protected_cache_file(fd, &status, &header) ||
+        pread(fd, &first, sizeof(first), header.mapping_offset) != sizeof(first)) return 0;
+    CacheMapping probe = {.address = first.address, .size = length, .file_offset = 0,
+                          .max_prot = VM_PROT_READ | VM_PROT_EXECUTE, .init_prot = VM_PROT_READ | VM_PROT_EXECUTE};
+    return darwin_cache_text_mapping(&probe, &first, 1, header.signature_offset);
 }
 
 static int compare_segments(const void *left, const void *right) {
@@ -65,19 +90,11 @@ static int read_segments(const GuestMemory *memory, const CacheFile *files, size
             fd = darwin_guest_file(file->fd);
             if (fd < 0) return -LINUX_EBADF;
             if (fstat(fd, &st)) return -darwin_linux_errno(errno);
-            if (!S_ISREG(st.st_mode) || pread(fd, &header, sizeof(header), 0) != sizeof(header) ||
-                memcmp(header.magic, "dyld_v1  arm64e", 15)) return -LINUX_ENOEXEC;
-            uint64_t file_size = (uint64_t)st.st_size;
-            if (!header.mapping_count || header.mapping_count > sizeof(layout) / sizeof(layout[0]) ||
-                header.mapping_offset < sizeof(header) || header.signature_offset > file_size ||
-                !header.signature_size || header.signature_size > file_size - header.signature_offset)
-                return -LINUX_ENOEXEC;
+            if (!read_cache_header(fd, &st, &header)) return -LINUX_ENOEXEC;
             size_t table_size = header.mapping_count * sizeof(*layout);
-            if (header.mapping_offset > header.signature_offset ||
-                table_size > header.signature_offset - header.mapping_offset ||
-                pread(fd, layout, table_size, header.mapping_offset) != (ssize_t)table_size) return -LINUX_ENOEXEC;
+            if (pread(fd, layout, table_size, header.mapping_offset) != (ssize_t)table_size) return -LINUX_ENOEXEC;
             ++provenance->files;
-            if (provenance->enforcing && protected_cache_file(file->fd, fd, &st, &header))
+            if (provenance->enforcing && darwin_guest_lower_file(file->fd) && protected_cache_file(fd, &st, &header))
                 ++provenance->protected_files;
         }
         for (uint32_t j = 0; j < file->mapping_count; ++j, ++index) {
@@ -90,9 +107,11 @@ static int read_segments(const GuestMemory *memory, const CacheFile *files, size
                            map->size > (uint64_t)st.st_size - map->file_offset))
                 return -LINUX_EINVAL;
             if (fd < 0 && (map->slide_size || (map->init_prot & VM_PROT_EXECUTE))) return -LINUX_EINVAL;
-            if ((map->init_prot & VM_PROT_EXECUTE) &&
-                !darwin_cache_text_mapping(map, layout, header.mapping_count, header.signature_offset))
-                return -LINUX_ENOEXEC;
+            if (map->init_prot & VM_PROT_EXECUTE) {
+                if (!darwin_cache_text_mapping(map, layout, header.mapping_count, header.signature_offset))
+                    return -LINUX_ENOEXEC;
+                provenance->has_text = 1;
+            }
             segments[index].fd = fd;
         }
     }
@@ -165,11 +184,11 @@ static int map_segments(const GuestMemory *memory, const CacheSegment *segments,
 }
 
 int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t file_count,
-                            uint64_t mappings, size_t count, uint64_t *base) {
+                            uint64_t mappings, size_t count, uint64_t *base, int *protected_code) {
     CacheSegment *segments = calloc(count, sizeof(*segments));
     if (!segments) return -LINUX_ENOMEM;
     int trace = darwin_guest_trace_fd();
-    CacheProvenance provenance = {.enforcing = trace >= 0 && host_protects_system_files()};
+    CacheProvenance provenance = {.enforcing = (protected_code || trace >= 0) && host_protects_system_files()};
     int error = read_segments(memory, files, file_count, mappings, count, segments, &provenance);
     unsigned char *mapping = MAP_FAILED;
     uint64_t first = 0, span = 0;
@@ -212,6 +231,8 @@ int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t 
         memory->regions = regions;
         memory->region_count = used;
         *base = (uintptr_t)mapping;
+        if (protected_code)
+            *protected_code = provenance.has_text && provenance.files == provenance.protected_files;
         if (trace >= 0)
             dprintf(trace, "elfrun Darwin shared cache protected files=%u/%u worker=%d\n",
                     provenance.protected_files, provenance.files, getpid());

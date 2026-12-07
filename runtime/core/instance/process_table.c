@@ -772,6 +772,7 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
             record->darwin_responsible_pid = creator->darwin_responsible_pid;
             record->darwin_responsible_identity = creator->darwin_responsible_identity;
             record->darwin_sandbox = creator->darwin_sandbox;
+            record->darwin_platform_binary = creator->darwin_platform_binary;
             if (record->darwin_sandbox) ++records->darwin_sandbox_policies[record->darwin_sandbox - 1].references;
             memcpy(record->darwin_executable_uuid, creator->darwin_executable_uuid,
                    sizeof(record->darwin_executable_uuid));
@@ -1940,6 +1941,14 @@ int kernel_ptable_install_darwin_sandbox(KernelProcessTable *table, int32_t pid,
     return result;
 }
 
+void kernel_ptable_set_darwin_platform(KernelProcessTable *table, int32_t pid, int verified) {
+    if (!table) return;
+    lock(table);
+    KernelPidRecord *process = live_process(table->records, pid);
+    if (process && !process->exiting) process->darwin_platform_binary = !!verified;
+    unlock(table);
+}
+
 int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, int32_t version,
                                      unsigned operation, unsigned filter, const char *argument) {
     if (!table) return -LINUX_ENOSYS;
@@ -1959,7 +1968,7 @@ int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observ
             if (!result) {
                 if (operation == DARWIN_SANDBOX_MACH_LOOKUP || operation == DARWIN_SANDBOX_MACH_REGISTER)
                     result = darwin_sandbox_mach_decision(&profile, operation, filter, argument,
-                                                          DARWIN_SANDBOX_PLATFORM_UNKNOWN);
+                        process->darwin_platform_binary ? DARWIN_SANDBOX_PLATFORM : DARWIN_SANDBOX_PLATFORM_UNKNOWN);
                 else if (filter == DARWIN_SANDBOX_PATH)
                     result = darwin_sandbox_path_decision(&profile, operation, argument);
                 else

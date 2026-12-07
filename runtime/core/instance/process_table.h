@@ -51,7 +51,7 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 21,
+    KERNEL_PID_TABLE_VERSION = 22,
     KERNEL_PROC_WATCHES = 1024,
     KERNEL_DARWIN_COALITION_TYPES = 2,
     KERNEL_DARWIN_COALITIONS = 4096,
@@ -167,6 +167,7 @@ typedef struct {
     uint8_t darwin_executable_uuid[16];
     uint16_t darwin_dirty_flags; // activity tracking options and current dirty state
     uint16_t darwin_sandbox; // one-based immutable policy slot shared with fork descendants
+    uint8_t darwin_platform_binary;
 } KernelPidRecord;
 
 // Identity retained for a native exit observer after the guest stops owning the process.
@@ -417,6 +418,7 @@ enum KernelDarwinDirtyOperation {
 int kernel_ptable_darwin_dirty(KernelProcessTable *table, int32_t observer, int32_t target,
                               const KernelCredentials *caller, uint32_t operation, uint32_t flags);
 int kernel_ptable_install_darwin_sandbox(KernelProcessTable *table, int32_t pid, const uint8_t *bytes, size_t size);
+void kernel_ptable_set_darwin_platform(KernelProcessTable *table, int32_t pid, int verified);
 // A negative version selects a PID-only query. A NULL argument queries whether a policy is installed.
 int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, int32_t version,
                                      unsigned operation, unsigned filter, const char *argument);
