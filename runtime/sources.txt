@@ -296,6 +296,7 @@ host/darwin/local_namespace.c
 host/posix/ipc.c
 host/posix/dialer_host.c
 host/darwin/instance_jobs.c
+host/darwin/instance_service.c
 host/darwin/tty_mode.c
 host/darwin/serial_broker.c
 host/posix/host_file.c
@@ -319,6 +320,7 @@ host/darwin/rootfs.c
 host/darwin/rootfs_ipc.c
 host/darwin/local_namespace.c
 host/darwin/instance_jobs.c
+host/darwin/instance_service.c
 host/darwin/tty_mode.c
 host/darwin/serial_broker.c
 host/darwin/serial_discovery.c
