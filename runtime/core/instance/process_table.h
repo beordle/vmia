@@ -420,7 +420,10 @@ int kernel_ptable_install_darwin_sandbox(KernelProcessTable *table, int32_t pid,
 // A negative version selects a PID-only query. A NULL name queries whether a policy is installed.
 int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, int32_t version,
                                      unsigned filter, const char *name);
-enum KernelDarwinSandboxPathOp { KERNEL_DARWIN_SANDBOX_FLAGS, KERNEL_DARWIN_SANDBOX_UNLINK, KERNEL_DARWIN_SANDBOX_CREATE };
+enum KernelDarwinSandboxPathOp {
+    KERNEL_DARWIN_SANDBOX_FLAGS, KERNEL_DARWIN_SANDBOX_UNLINK, KERNEL_DARWIN_SANDBOX_CREATE,
+    KERNEL_DARWIN_SANDBOX_WRITE_DATA,
+};
 // A NULL path checks whether the operation is unconditionally allowed.
 int kernel_ptable_darwin_sandbox_path(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxPathOp op,
                                      const char *path, uint32_t mode);

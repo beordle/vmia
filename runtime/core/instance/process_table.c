@@ -1973,6 +1973,7 @@ int kernel_ptable_darwin_sandbox_path(KernelProcessTable *table, int32_t pid, en
         [KERNEL_DARWIN_SANDBOX_FLAGS] = DARWIN_SANDBOX_FILE_WRITE_FLAGS,
         [KERNEL_DARWIN_SANDBOX_UNLINK] = DARWIN_SANDBOX_FILE_WRITE_UNLINK,
         [KERNEL_DARWIN_SANDBOX_CREATE] = DARWIN_SANDBOX_FILE_WRITE_CREATE,
+        [KERNEL_DARWIN_SANDBOX_WRITE_DATA] = DARWIN_SANDBOX_FILE_WRITE_DATA,
     };
     if ((unsigned)op >= sizeof(operations) / sizeof(operations[0])) return -LINUX_EINVAL;
     KernelPidTable *records = table->records;

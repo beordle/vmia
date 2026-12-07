@@ -1116,8 +1116,8 @@ static int open_directory(KernelOverlayFs *fs, Where *at, Found *found, uint64_t
 
 // ---- KernelFsOps --------------------------------------------------------------------------------
 
-static int overlay_open(void *instance, KernelFsNode node, const char *path, uint64_t kflags, uint32_t mode,
-                        KernelOpened *out) {
+static int open_entry(void *instance, KernelFsNode node, const char *path, uint64_t kflags, uint32_t mode,
+                      KernelOpened *out, int exclusive_create) {
     KernelOverlayFs *fs = instance;
     Where at;
     Found found;
@@ -1132,8 +1132,13 @@ static int overlay_open(void *instance, KernelFsNode node, const char *path, uin
         int covered;
         if (!create) error = -LINUX_ENOENT;
         else if (kflags & KOPEN_DIRECTORY) error = -LINUX_EINVAL;
-        else if (!(error = prepare_new(fs, &at, &covered)))
-            error = open_in(fs, 0, at.dir.layers[0], at.name, kflags, mode, out);
+        else if (exclusive_create && !upper(fs)->ops->open_exclusive) error = -LINUX_EPERM;
+        else if (!(error = prepare_new(fs, &at, &covered))) {
+            const KernelFsLayer *layer = upper(fs);
+            error = exclusive_create
+                ? layer->ops->open_exclusive(layer->fs, at.dir.layers[0], at.name, kflags, mode, out)
+                : open_in(fs, 0, at.dir.layers[0], at.name, kflags, mode, out);
+        }
     } else if (create && (kflags & KOPEN_EXCL)) {
         error = -LINUX_EEXIST;
     } else if (is_directory(status)) {
@@ -1153,6 +1158,16 @@ static int overlay_open(void *instance, KernelFsNode node, const char *path, uin
     }
     done(fs, &at, &found);
     return error;
+}
+
+static int overlay_open(void *instance, KernelFsNode node, const char *path, uint64_t kflags, uint32_t mode,
+                        KernelOpened *out) {
+    return open_entry(instance, node, path, kflags, mode, out, 0);
+}
+
+static int overlay_open_exclusive(void *instance, KernelFsNode node, const char *path, uint64_t kflags, uint32_t mode,
+                                  KernelOpened *out) {
+    return open_entry(instance, node, path, kflags | KOPEN_CREAT | KOPEN_EXCL, mode, out, 1);
 }
 
 static int overlay_tmpfile(void *instance, KernelFsNode node, const char *path, uint64_t kflags, uint32_t mode,
@@ -1619,6 +1634,7 @@ static int overlay_snapshot(void *instance, KernelFsSnapshot *out) {
 
 const KernelFsOps kernel_overlayfs_ops = {
     .open = overlay_open,
+    .open_exclusive = overlay_open_exclusive,
     .stat = overlay_stat,
     .lookup = overlay_lookup,
     .cache_policy = overlay_cache_policy,

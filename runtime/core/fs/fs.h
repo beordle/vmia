@@ -58,6 +58,10 @@ struct Instance;
 typedef struct KernelFsOps {
     int (*open)(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
                 KernelOpened *out);
+    // Open with O_CREAT|O_EXCL, guaranteeing a new file even if the name is found or
+    // replaced concurrently. Used when a policy only authorizes creating the file.
+    int (*open_exclusive)(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
+                          KernelOpened *out);
     int (*stat)(void *fs, KernelFsNode dir, const char *path, int nofollow, KernelStat *out);
     // One step of a walk, as Linux's inode_operations.lookup: what entry `name` of directory `dir`
     // is, without following it (stat with nofollow), and, when `child` is not NULL and the entry

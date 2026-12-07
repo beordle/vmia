@@ -156,6 +156,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         [DARWIN_SANDBOX_FILE_WRITE_FLAGS] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_UNLINK] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_CREATE] = CREATE_RULE,
+        [DARWIN_SANDBOX_FILE_WRITE_DATA] = PATH_RULE,
     };
     required[lookup] = MACH_RULE;
     for (unsigned i = 0; i < profile->operations; ++i) {
