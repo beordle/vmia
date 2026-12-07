@@ -128,6 +128,25 @@ static void check_refused(const unsigned char *insn, size_t len) {
     }
 }
 
+// Code of a guest window (X86StoreRegs.window): a gs: store decodes as the same store without the
+// prefix (the guest's address), and is refused outside a window.
+static void check_window(const unsigned char *insn, size_t len) {
+    unsigned char prefixed[16] = {0x65};
+    memcpy(prefixed + 1, insn, len);
+    set_registers(0);
+    X86StoreRegs regs = {.rip = (uintptr_t)code, .xmm = (const unsigned char (*)[16])store_regs_in.xmm};
+    memcpy(regs.gpr, store_regs_in.gpr, sizeof(regs.gpr));
+    ArchStore plain, windowed, refused;
+    CHECK(!x86_store_decode(insn, len, &regs, &plain));
+    CHECK(x86_store_decode(prefixed, len + 1, &regs, &refused) != 0);
+    regs.window = 1;
+    CHECK(!x86_store_decode(prefixed, len + 1, &regs, &windowed));
+    CHECK_EQ(windowed.address, plain.address);
+    CHECK_EQ(windowed.size, plain.size);
+    CHECK_EQ(windowed.length, plain.length + 1);
+    CHECK(!memcmp(windowed.bytes, plain.bytes, plain.size));
+}
+
 static void listed_forms(void) {
     check_taken(BYTES(0x88, 0x03));                         // mov [rbx], al
     check_taken(BYTES(0x88, 0x23));                         // mov [rbx], ah
@@ -242,6 +261,10 @@ int main(void) {
     memory = mmap(NULL, MEMORY, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (code == MAP_FAILED || memory == MAP_FAILED) return 2;
     listed_forms();
+    check_window(BYTES(0x48, 0x89, 0x03));       // mov [rbx], rax
+    check_window(BYTES(0x88, 0x63, 0x10));       // mov [rbx + 16], ah
+    check_window(BYTES(0xc7, 0x44, 0x8b, 0x08, 0x78, 0x56, 0x34, 0x12)); // mov dword [rbx + rcx*4 + 8], imm32
+    check_window(BYTES(0x0f, 0x11, 0x43, 0x08)); // movups [rbx + 8], xmm0
     aligned_forms();
     random_forms();
     return check_result();
