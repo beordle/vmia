@@ -11,7 +11,6 @@ mqueue
 prlimit-other
 priority-other
 rlimit-fork
-itimer-fork
 pidfd
 proc-other-fd
 # G10: inotify is an eventfd that never fires.

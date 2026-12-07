@@ -12,6 +12,8 @@
 #include "../host/win32/socket_handoff.h"
 #include "../host/win32/threads.h"
 #include "../host/win32/win_hal.h"
+#include "../host/win32/interval_timer.h"
+#include "../host/win32/usage.h"
 #include "../abi/cpu_model.h"
 #include "../abi/guest_abi.h"
 #include "../abi/x86_64/context.h"
@@ -1009,32 +1011,6 @@ static int64_t guest_random(const uint64_t args[6]) {
     return size;
 }
 
-// getrusage (who, usage): the CPU times of this worker, which is the guest process, or of the
-// calling thread. RUSAGE_CHILDREN is the core process table's guest wait accounting.
-static int64_t guest_rusage(KernelTask *task, const uint64_t args[6]) {
-    int32_t who = (int32_t)args[0];
-    FILETIME creation, exit, kernel = {0}, user = {0};
-    if (who == 0) {
-        if (!GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user)) return -LINUX_EINVAL;
-    } else if (who == 1) {
-        if (!GetThreadTimes(GetCurrentThread(), &creation, &exit, &kernel, &user)) return -LINUX_EINVAL;
-    } else if (who != -1) {
-        return -LINUX_EINVAL;
-    }
-    // x86-64 Linux's struct rusage: ru_utime and ru_stime (timevals), then 14 longs.
-    int64_t usage[18] = {0};
-    const FILETIME *times[2] = {&user, &kernel};
-    for (int i = 0; i < 2; ++i) {
-        uint64_t ticks = ((uint64_t)times[i]->dwHighDateTime << 32) | times[i]->dwLowDateTime; // 100 ns
-        usage[2 * i] = (int64_t)(ticks / 10000000);
-        usage[2 * i + 1] = (int64_t)(ticks % 10000000 / 10);
-    }
-    if (who == -1) kernel_children_usage(task->process, usage);
-    if (!mapped(args[1], sizeof(usage), GUEST_WRITE)) return -LINUX_EFAULT;
-    memcpy((void *)(uintptr_t)args[1], usage, sizeof(usage));
-    return 0;
-}
-
 static int64_t guest_nanosleep(uint64_t address, uint64_t left) {
     return windows_nanosleep_guest(&worker.image.memory, address, left, &kernel_block_hooks);
 }
@@ -1621,9 +1597,9 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY: case GUEST_TIME:
         return linux_clock_operation(&worker.image.memory, op, args, windows_sample_clock);
     case GUEST_NANOSLEEP: return guest_nanosleep(args[0], args[1]);
+    case GUEST_ITIMER: return kernel_itimer_guest(task, args, windows_real_itimer);
     case GUEST_CLOCK_NANOSLEEP: return windows_clock_nanosleep_guest(&worker.image.memory, args, &kernel_block_hooks);
     case GUEST_YIELD: SwitchToThread(); return 0;
-    case GUEST_GETRUSAGE: return guest_rusage(task, args);
     case GUEST_TEST_HANDLE: return test_handle(files, args);
     case GUEST_SET_TID_ADDRESS:
         if (args[0] && ((args[0] & 3) || !mapped(args[0], sizeof(uint32_t), GUEST_WRITE))) return -14;
@@ -1641,6 +1617,7 @@ static int64_t map_file(KernelTask *task, const GuestFdResource *file, const uin
 }
 
 static const GuestHost windows_host = {
+    .usage = windows_usage,
     .files = &worker.files, .kernel_files = &worker.kernel_files, .operation = operation, .clone_fs_vfork = 1,
     .events = &windows_fd_events, .map_file = map_file,
 };
