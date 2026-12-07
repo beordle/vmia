@@ -440,15 +440,17 @@ int kernel_ptable_darwin_disk_policy(KernelProcessTable *table, int32_t pid, int
                                     enum KernelDarwinDiskScope scope, int set, int32_t *policy);
 int kernel_ptable_install_darwin_sandbox(KernelProcessTable *table, int32_t pid, const uint8_t *bytes, size_t size);
 void kernel_ptable_set_darwin_platform(KernelProcessTable *table, int32_t pid, int verified);
+struct DarwinSandboxFile;
 int kernel_ptable_prepare_darwin_exec(KernelProcessTable *table, int32_t pid, int interpreter,
-                                     const char *path, const char *subject_path, uint16_t *release_policy);
+                                     const struct DarwinSandboxFile *file, const char *subject_path,
+                                     uint16_t *release_policy);
 void kernel_ptable_finish_darwin_exec(KernelProcessTable *table, int32_t pid, uint16_t release_policy,
                                      const void *entitlements, uint32_t size);
 int kernel_ptable_darwin_signature(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t version,
                                   uint32_t *status, KernelDarwinEntitlements *entitlements);
 // A negative version selects a PID-only query. A NULL argument queries whether a policy is installed.
 int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, int32_t version,
-                                     unsigned operation, unsigned filter, const char *argument);
+                                     unsigned operation, unsigned filter, const char *argument, const char *mount_path);
 int kernel_ptable_capture_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t version,
                                         KernelDarwinSandboxPolicy *snapshot, int *platform);
 enum KernelDarwinSandboxPathOp {
@@ -462,11 +464,11 @@ enum KernelDarwinSandboxPathOp {
     KERNEL_DARWIN_SANDBOX_MOUNT, KERNEL_DARWIN_SANDBOX_UNMOUNT,
     KERNEL_DARWIN_SANDBOX_CHROOT,
 };
-// A NULL path checks whether the operation is unconditionally allowed.
+// With no file path, checks whether the operation is unconditionally allowed.
+int kernel_ptable_darwin_sandbox_file(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxPathOp op,
+                                     const struct DarwinSandboxFile *file);
 int kernel_ptable_darwin_sandbox_path(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxPathOp op,
-                                     const char *path, uint32_t mode);
-int kernel_ptable_darwin_sandbox_xattr(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxPathOp op,
-                                     const char *path, const char *name);
+                                     const char *path, const char *mount_path);
 int kernel_ptable_darwin_sandbox_socket(KernelProcessTable *table, int32_t pid, unsigned operation,
                                        const char *path, unsigned socket);
 enum KernelDarwinSandboxShmOp {

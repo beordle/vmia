@@ -145,6 +145,11 @@ enum {
 // lower layer (KernelMount.fallback), that describes its files (KernelFsOps.describe_file).
 // Returns 0, or -LINUX_ENOENT when no mount knows the file.
 int kernel_files_describe_file(const KernelFiles *files, const GuestFdResource *file, char *out, size_t cap);
+// Also returns the guest mount presenting the file. A mount's lower layer shares its namespace.
+int kernel_files_describe_file_mount(const KernelFiles *files, const GuestFdResource *file, char *out, size_t cap,
+                                     const KernelMount **owner);
+// The part of an absolute guest path below a known mount, with a leading slash.
+const char *kernel_mount_relative_path(const KernelMount *mount, const char *path);
 
 // The mount a normalized absolute path is in, with the path below the mount's prefix; NULL when
 // no mount holds it.
@@ -159,7 +164,7 @@ int kernel_files_set_cwd(KernelFiles *files, const KernelMount *mount, KernelFsN
 int kernel_files_set_cwd_path(KernelFiles *files, KernelPath *path);
 // Makes the directory open as `fd` the working directory.
 int kernel_files_fchdir(KernelFiles *files, int fd);
-typedef int (*KernelDirectoryAttributeCheck)(void *context, const char *path);
+typedef int (*KernelDirectoryAttributeCheck)(void *context, const char *path, const char *mount_path);
 // The check receives the path of the same retained directory that will be modified.
 int kernel_files_set_dir_attribute(KernelFiles *files, int fd, unsigned attribute, uint32_t value,
                                   KernelDirectoryAttributeCheck check, void *context);

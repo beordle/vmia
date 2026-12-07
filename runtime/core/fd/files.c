@@ -79,7 +79,8 @@ static const KernelMount *find_mount(const KernelFsContext *context, const char 
 }
 
 const KernelMount *kernel_files_find_mount(const KernelFiles *files, const char *path, const char **rest) {
-    return find_mount(files->fs, path, rest);
+    const char *unused;
+    return find_mount(files->fs, path, rest ? rest : &unused);
 }
 
 // The mount whose file system owns the open file, with the directory node it is (its own, which
@@ -119,6 +120,11 @@ static int absolute_path(const KernelMount *mount, KernelFsNode node, char *out,
     return 0;
 }
 
+const char *kernel_mount_relative_path(const KernelMount *mount, const char *path) {
+    const char *below = kernel_path_below(path, mount->prefix);
+    return below && *below ? below - 1 : below ? "/" : NULL;
+}
+
 int kernel_path_guest_name(const KernelPath *path, char *out, size_t size) {
     const KernelMount *mount = path->mount;
     if (path->node.handle == mount->root.handle && path->node.aux == mount->root.aux) {
@@ -151,7 +157,7 @@ int kernel_files_set_dir_attribute(KernelFiles *files, int fd, unsigned attribut
     if (!error && check) {
         char name[KERNEL_PATH_MAX];
         error = absolute_path(mount, node, name, sizeof(name));
-        if (!error) error = check(context, name);
+        if (!error) error = check(context, name, kernel_mount_relative_path(mount, name));
     }
     KernelStat status;
     if (!error) error = mount->ops->stat(mount->fs, node, "", 1, &status);
@@ -1041,16 +1047,22 @@ static int describe_in(const KernelMount *mount, const GuestFdResource *file, ch
     return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
 }
 
-int kernel_files_describe_file(const KernelFiles *files, const GuestFdResource *file, char *out, size_t cap) {
+int kernel_files_describe_file_mount(const KernelFiles *files, const GuestFdResource *file, char *out, size_t cap,
+                                     const KernelMount **owner) {
     const KernelFsContext *context = files->fs;
     for (unsigned i = 0; i < context->mount_count; ++i) {
         const KernelMount *mount = &context->mounts[i];
         int error = describe_in(mount, file, out, cap);
         // A file the lower layer opened (KernelMount.fallback) is its file system's.
         if (error == -LINUX_ENOENT && mount->fallback) error = describe_in(mount->fallback, file, out, cap);
+        if (!error && owner) *owner = mount;
         if (error != -LINUX_ENOENT) return error;
     }
     return -LINUX_ENOENT;
+}
+
+int kernel_files_describe_file(const KernelFiles *files, const GuestFdResource *file, char *out, size_t cap) {
+    return kernel_files_describe_file_mount(files, file, out, cap, NULL);
 }
 
 // ---- A process's own copy: a vfork child's (core/task/vfork.h) ---------------------------------------

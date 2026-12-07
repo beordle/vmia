@@ -47,15 +47,16 @@ static int target_of(KernelFiles *files, const GuestMemory *memory, uint64_t add
     return 0;
 }
 
-static int sandbox_mount_access(enum KernelDarwinSandboxPathOp operation, const char *path) {
+static int sandbox_mount_access(enum KernelDarwinSandboxPathOp operation, const char *path, const KernelMount *mount) {
     KernelProcess *process = kernel_current->process;
-    return kernel_ptable_darwin_sandbox_path(kernel_cred_table(process), process->pid, operation, path, 0);
+    const char *relative = mount ? kernel_mount_relative_path(mount, path) : NULL;
+    return kernel_ptable_darwin_sandbox_path(kernel_cred_table(process), process->pid, operation, path, relative);
 }
 
 static int sandbox_mount_target(KernelFiles *files, const char *prefix) {
-    int access = sandbox_mount_access(KERNEL_DARWIN_SANDBOX_MOUNT, NULL);
+    int access = sandbox_mount_access(KERNEL_DARWIN_SANDBOX_MOUNT, NULL, NULL);
     if (access <= 0) return access;
-    access = sandbox_mount_access(KERNEL_DARWIN_SANDBOX_MOUNT, prefix);
+    access = sandbox_mount_access(KERNEL_DARWIN_SANDBOX_MOUNT, prefix, kernel_files_find_mount(files, prefix, NULL));
     if (access) return access > 0 ? -LINUX_EPERM : access;
     // The namespace publishes the literal mount prefix. Also check the vnode reached
     // through that path so an alias cannot make a restricted target mountable.
@@ -64,10 +65,9 @@ static int sandbox_mount_target(KernelFiles *files, const char *prefix) {
     if (error) return error;
     char resolved[KERNEL_PATH_MAX];
     error = kernel_path_guest_name(&target, resolved, sizeof(resolved));
+    if (!error) error = sandbox_mount_access(KERNEL_DARWIN_SANDBOX_MOUNT, resolved, target.mount);
     kernel_path_release(&target);
-    if (error) return error;
-    access = sandbox_mount_access(KERNEL_DARWIN_SANDBOX_MOUNT, resolved);
-    return access > 0 ? -LINUX_EPERM : access;
+    return error > 0 ? -LINUX_EPERM : error;
 }
 
 int64_t kernel_sys_mount(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
@@ -152,7 +152,8 @@ int64_t kernel_sys_umount(KernelFiles *files, const GuestMemory *memory, const u
     const KernelCredentials *cred = kernel_cred_current();
     if (!kernel_cred_capable(cred, KERNEL_CAP_SYS_ADMIN) && (uint32_t)record.owner_uid != cred->euid)
         return -LINUX_EPERM;
-    int access = sandbox_mount_access(KERNEL_DARWIN_SANDBOX_UNMOUNT, record.prefix);
+    const KernelMount *mount = kernel_files_find_mount(files, record.prefix, NULL);
+    int access = sandbox_mount_access(KERNEL_DARWIN_SANDBOX_UNMOUNT, record.prefix, mount);
     if (access) return access > 0 ? -LINUX_EPERM : access;
     // MNT_EXPIRE marks a mount that is not in use; the instance's mounts are always in use by its
     // daemon, as Linux finds a FUSE mount whose daemon holds it.
