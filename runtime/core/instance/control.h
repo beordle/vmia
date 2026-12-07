@@ -53,7 +53,8 @@ typedef struct {
                 char *message, size_t capacity);
     // Lets the instance go on; with `end`, ends it instead, with status 0 (and does not return).
     void (*resume)(void *host, int end);
-    // Ends the instance; the client has its answer by then. May not return.
+    // Ends the instance; the client has its answer by then. May not return. NULL in a process
+    // that is handed only the commands another one does not answer itself (see below).
     void (*stop)(void *host);
     // A command that is none of the above. Returns 0, or a negative Linux errno with why in
     // `message`; NULL when the host has none.
@@ -63,6 +64,16 @@ typedef struct {
 
 // In the instance: answers the one command of the client at `stream`.
 void kernel_control_serve(const ControlStream *stream, const ControlHost *host);
+
+// The same in two steps, for a host where the process that owns the endpoint is not the one that
+// can stop the guest (the Linux broker and the instance's first process): the owner takes the
+// command line off the stream, without its newline and however it waits for it, answers `stop`
+// itself (kernel_control_is_stop, kernel_control_answer), and hands the stream and the line to
+// the other, which goes on with kernel_control_serve_command.
+int kernel_control_is_stop(const char *line);
+void kernel_control_serve_command(const ControlStream *stream, const char *line, const ControlHost *host);
+// The last frame of a reply: CONTROL_DONE when `error` is 0, else CONTROL_FAILED with `message`.
+void kernel_control_answer(const ControlStream *stream, int error, const char *message);
 
 // Where a client puts a snapshot.
 typedef struct {

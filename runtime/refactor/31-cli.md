@@ -180,15 +180,16 @@ $VMIA_HOME/
 
 **第 2 步的前一半已完成**（`check_build.sh` 的 E、L、R 通过；A、B、G、W、X 的失败在改动之前就有，与本步无关）：
 
-- Linux 的产物是 `vmia`（`cli/main.c` 解析，`worker/linux_x86_64.c` 实现 `core/instance/launch.h` 的 `instance_run(const RunSpec *)`）。worker 不再从环境变量读任何设置（只在 `VMIA_HOME` 没有设时用 `HOME` 求默认的状态目录）；`run`、`restore`、`snapshot`、`stop`、`device` 可用，`-v` 在 Linux 上是新实现的。`shell`、`exec`、`ps`、`rm`、镜像、`-d`、`--gui` 报"此宿主上还没有"并以 125 退出。
+- Linux 的产物是 `vmia`（`cli/main.c` 解析，`worker/linux_x86_64.c` 实现 `core/instance/launch.h` 的 `instance_run(const RunSpec *)`）。worker 不再从环境变量读任何设置（只在 `VMIA_HOME` 没有设时用 `HOME` 求默认的状态目录）；`run`、`restore`、`snapshot`、`stop`、`ps`、`device` 可用，`-v` 在 Linux 上是新实现的。`shell`、`exec`、`rm`、镜像、`-d`、`--gui` 报"此宿主上还没有"并以 125 退出。
 - 控制通道的协议在 `core/instance/control.{h,c}`（单元测试 `tests/core/test_control.c`），Linux 的传输在 `host/linux/control.{h,c}`：`$VMIA_HOME/run/NAME` 下的 Unix socket。快照经通道流回客户端，由客户端写 `FILE.partial`、`fsync`、改名发布，实例从不替客户端打开宿主路径。FIFO 和 `ELFRUN_CONTROL` 已删除。
+- **名字和端点归 broker。** 实例在有任何进程之前先占名字，broker 持有监听 socket，在自己的 `poll` 循环里收客户端的命令行（从不等某个客户端：不说话的客户端只占一个位置），实例结束时删掉 socket。`stop` 由 broker 自己执行，所以不管 guest 在做什么都能结束实例。其余命令（快照、设备）连同连接一起经一对 socket 交给实例的第一个进程（`linux_control_hand`/`linux_control_take`，协议上是 `kernel_control_serve_command`）：今天只有它能冻结 guest。`vmia ps` 列出 `$VMIA_HOME/run` 里有应答的名字，并清掉死实例留下的 socket。
 - 调试开关在各自的层里登记（`x86_shadow_debug_options`、`linux_shadow_debug_options`、`linux_syscall_filter_debug_options`、`host_file_debug_options`、worker 的 `test-hooks`），`vmia run --debug help` 列出全部。
 - 测试、性能和应用脚本、CI 全部改用新命令行；测试自己的变量改名为 `VMIA_TEST_ROOTFS`、`SMOKE_TEST_HOOKS`、`LINUX_TEST_NO_SHARE`。guest 的主机名从 `elfrun` 改为 `vmia`。
 
 **第 2 步的后一半还没做：**
 
-- 控制通道仍由第一个 worker 的一个线程应答，所以快照仍只对单进程实例成立，实例结束后 `$VMIA_HOME/run/NAME` 留下一个失效的 socket（下一个同名实例会替换它）。要移进 broker。
-- `vmia exec`、`vmia ps`、`vmia rm`、`-d`。
+- 快照仍由第一个进程自己拍，所以仍只对单进程实例成立。多进程快照是 broker 经成员通道让各 worker 冻结并交出状态（[13-broker.md](13-broker.md) 第 11 节），端点已经在 broker，客户端和协议不用再变。
+- `vmia exec`、`vmia rm`、`-d`。`exec` 需要"从实例之外在实例里起一个进程"这条今天没有的路径：Linux 的 worker 状态（挂载表、引擎）靠 fork 继承，新成员得由第一个进程（或 zygote）代为 fork，标准流经控制通道用 `SCM_RIGHTS` 传进去。
 - `core/trace.c` 还有一处 `getenv("ELFRUN_TRACE")` 的惰性回退，macOS worker 在用，第 4 步删除；`check_layout.sh` 的"`runtime/` 里不得出现 `getenv`"规则等三个宿主都迁完再加。
 - Windows 和 macOS 的 worker 经 `worker/unmigrated_debug.h` 把 `ELFRUN_SHADOW_BANKS`、`_FAULTS`、`_CHECKED` 三个环境变量转成调试开关，因为引擎已经只认开关；第 3、4 步各自删掉这座桥。这部分**只编译过**（检查 C、D 通过；B、G 因既有的 SDK 桩问题本来就不过）。
 - 其余设计文档里凡是写 Linux worker 的 `ELFRUN_*` 变量的地方，按第 3 节的表读；各篇在下次改到它们时更新。

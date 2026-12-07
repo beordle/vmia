@@ -217,6 +217,7 @@ static struct {
     char cpu_features[1024];
     WorkerThread main_thread;
     unsigned live_threads; // the process ends when the last one does
+    LinuxControlName control_name; // --name, until the broker has it (take_name)
     int test_hooks;        // --debug test-hooks: the test-only operation (GUEST_TEST_HANDLE) answers
     // The host's controlling terminal as the table knows it (kernel_terminal_inherit), whose
     // signals reach only its guest foreground group (linux_signals_catch); 0 when the guest does not have it.
@@ -536,7 +537,8 @@ static void open_instance(void) {
     KernelInstanceShared *shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (shared == MAP_FAILED) fail("cannot make the process table");
-    linux_broker_start(shared, &linux_process_table_host, (char *)worker.spec->egress);
+    linux_broker_start(shared, &linux_process_table_host, (char *)worker.spec->egress,
+                       worker.control_name.listener >= 0 ? &worker.control_name : NULL);
     if (kernel_local_instance_init(&worker.instance, shared, 0, &linux_process_table_host, kernel_wake_host(),
                                    &process_host))
         fail("cannot open the process table");
@@ -1380,12 +1382,6 @@ static void resume_snapshot(void *host, int end) {
     kernel_snapshot_resume(&control_task);
 }
 
-// ControlHost.stop: ends the instance, as its first process's death by SIGKILL does.
-static void stop_instance(void *host) {
-    (void)host;
-    kill(getpid(), SIGKILL);
-}
-
 static int other_command(void *host, const char *command, char *message, size_t capacity) {
     (void)host;
     int attach = !strcmp(command, "camera-attach");
@@ -1395,34 +1391,43 @@ static int other_command(void *host, const char *command, char *message, size_t 
     return error;
 }
 
-// The control thread: answers the clients of the instance's control channel, one at a time. It
-// takes no signal: the guest's go to its own threads.
+// The control thread: carries out the commands of the instance's control channel that the broker
+// hands this process, the first of the instance, one at a time (`stop` the broker carries out
+// itself). It takes no signal: the guest's go to its own threads.
 static void *control_main(void *argument) {
-    int listener = (int)(intptr_t)argument;
+    int pair = (int)(intptr_t)argument;
     kernel_current = &control_task; // what the waits it makes let go of (HostThread.wait_signal)
-    static const ControlHost host = {take_snapshot, resume_snapshot, stop_instance, other_command, NULL};
+    static const ControlHost host = {take_snapshot, resume_snapshot, NULL, other_command, NULL};
     for (;;) {
-        int client = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
-        if (client < 0 && (errno == EINTR || errno == ECONNABORTED)) continue;
-        if (client < 0) return NULL;
+        int client;
+        char line[CONTROL_LINE_BYTES];
+        if (linux_control_take(pair, &client, line)) return NULL;
         ControlStream stream = linux_control_stream(&client);
-        kernel_control_serve(&stream, &host);
+        kernel_control_serve_command(&stream, line, &host);
         close(client);
     }
 }
 
-// An instance with a name answers at it (host/linux/control.h).
-static void start_control(void) {
+// An instance with a name takes the name before it has any process: the broker answers at it
+// (host/linux/broker.h).
+static void take_name(void) {
     const RunSpec *spec = worker.spec;
+    worker.control_name = (LinuxControlName){.listener = -1, .directory = -1};
     if (!spec->name) return;
     char message[256];
-    int listener = linux_control_listen(spec->state_dir, spec->name, message, sizeof(message));
-    if (listener < 0) fail_setting("--name", message);
+    if (linux_control_listen(spec->state_dir, spec->name, &worker.control_name, message, sizeof(message)))
+        fail_setting("--name", message);
+}
+
+// The instance's first process takes the commands the broker hands it.
+static void start_control(void) {
+    int pair = linux_broker_control();
+    if (pair < 0) return;
     sigset_t all, previous;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &previous);
     pthread_t thread;
-    int error = pthread_create(&thread, NULL, control_main, (void *)(intptr_t)listener);
+    int error = pthread_create(&thread, NULL, control_main, (void *)(intptr_t)pair);
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
     if (error) fail("cannot start the control thread");
     pthread_detach(thread);
@@ -1595,6 +1600,21 @@ const char *instance_default_state_dir(char *buffer, size_t size) {
     return home && *home == '/' && snprintf(buffer, size, "%s/.vmia", home) < (int)size ? buffer : NULL;
 }
 
+typedef struct {
+    void (*each)(void *context, const InstanceListed *listed);
+    void *context;
+} Listing;
+
+static void list_one(void *context, const LinuxControlListed *listed) {
+    const Listing *listing = context;
+    listing->each(listing->context, &(InstanceListed){.name = listed->name, .pid = listed->pid});
+}
+
+int instance_list(const char *state_dir, void (*each)(void *context, const InstanceListed *listed), void *context) {
+    Listing listing = {each, context};
+    return linux_control_list(state_dir, list_one, &listing) ? CONTROL_BROKEN : CONTROL_OK;
+}
+
 int instance_request(const char *state_dir, const char *name, const char *command, const char *file, char *message,
                      size_t capacity) {
     return linux_control_request(state_dir, name, command, file, message, capacity);
@@ -1635,6 +1655,7 @@ int instance_run(const RunSpec *spec) {
     kernel_locks_init(&worker.process.locks, KERNEL_LOCKS_FINE);
     linux_memory_init(&worker.space, guest_abi_x86_64.page_size, GUEST_BASE, guest_abi_x86_64.task_size, MM_ARENA_END,
                       &worker.process.locks.mm);
+    take_name();
     open_instance();
     worker.main_thread.task = (KernelTask){.process = &worker.process};
     // A restored process has the pid and tids its snapshot recorded (restore_snapshot).

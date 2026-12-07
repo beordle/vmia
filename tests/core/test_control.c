@@ -206,6 +206,63 @@ static void check_other_commands(void) {
     CHECK(strstr(message, "unknown control command: camera attach") != NULL);
 }
 
+// The two halves, as a host has them where one process owns the endpoint and another can stop the
+// guest: the owner took the line off the stream; the other serves it, and has no `stop` of its own.
+static void *serve_handed(void *argument) {
+    Instance *instance = argument;
+    ControlStream stream = {stream_read, stream_write, &instance->fd};
+    ControlHost host = {take, resume, NULL, NULL, instance};
+    char line[CONTROL_LINE_BYTES];
+    size_t used = 0;
+    while (used < sizeof(line) && !stream_read(&instance->fd, line + used, 1) && line[used] != '\n') used++;
+    line[used] = 0;
+    if (kernel_control_is_stop(line)) {
+        kernel_control_answer(&stream, 0, "");
+        instance->stopped++;
+    } else {
+        kernel_control_serve_command(&stream, line, &host);
+    }
+    close(instance->fd);
+    return NULL;
+}
+
+static int request_handed(Instance *instance, const char *command, Sink *sink, char *message, size_t capacity) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) abort();
+    instance->fd = pair[0];
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, serve_handed, instance)) abort();
+    ControlStream stream = {stream_read, stream_write, &pair[1]};
+    ControlSink control_sink = {sink_write, sink_publish, sink};
+    int status = kernel_control_request(&stream, command, sink ? &control_sink : NULL, message, capacity);
+    close(pair[1]);
+    pthread_join(thread, NULL);
+    return status;
+}
+
+static void check_handed(void) {
+    char message[CONTROL_MESSAGE_BYTES];
+    Instance instance = {.image_bytes = 5000};
+    Sink sink = {0};
+    CHECK_EQ(request_handed(&instance, "snapshot-exit", &sink, message, sizeof(message)), CONTROL_OK);
+    CHECK_EQ(sink.bytes, 5000);
+    CHECK_EQ(instance.ended, 1);
+    CHECK_EQ(request_handed(&instance, "stop", NULL, message, sizeof(message)), CONTROL_OK);
+    CHECK_EQ(instance.stopped, 1);
+    CHECK(kernel_control_is_stop("stop") && !kernel_control_is_stop("stop now") && !kernel_control_is_stop("snapshot"));
+    // The second half has no stop: handed one all the same, it says so rather than end anything.
+    ControlHost host = {take, resume, NULL, NULL, &instance};
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) abort();
+    ControlStream served = {stream_read, stream_write, &pair[0]};
+    kernel_control_serve_command(&served, "stop", &host);
+    unsigned char header[5] = {0};
+    CHECK_EQ(stream_read(&pair[1], header, sizeof(header)), 0);
+    CHECK_EQ(header[0], CONTROL_FAILED);
+    close(pair[0]);
+    close(pair[1]);
+}
+
 static void check_gone(void) {
     // An instance that goes away without an answer.
     int pair[2];
@@ -230,6 +287,7 @@ int main(void) {
     check_refusal();
     check_exit();
     check_other_commands();
+    check_handed();
     check_gone();
     return check_result();
 }

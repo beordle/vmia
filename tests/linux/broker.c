@@ -91,7 +91,7 @@ static int gone(pid_t pid) {
 // ended with its broker.
 static void second_instance(pid_t victim, int victim_fd, int report) {
     KernelInstanceShared *shared = new_shared();
-    linux_broker_start(shared, &table_host, NULL); // returns in the second instance's first process
+    linux_broker_start(shared, &table_host, NULL, NULL); // returns in the second instance's first process
     KernelLocalInstance local;
     join(&local, shared, 0);
     // A forged record: the victim's host pid under a pid of this instance.
@@ -105,7 +105,7 @@ static void second_instance(pid_t victim, int victim_fd, int report) {
 
 int main(void) {
     KernelInstanceShared *shared = new_shared();
-    linux_broker_start(shared, &table_host, NULL);
+    linux_broker_start(shared, &table_host, NULL, NULL);
     // From here on, this is the instance's first process; the broker exits with its status.
     KernelLocalInstance local;
     int32_t first = join(&local, shared, 0);

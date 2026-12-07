@@ -2,9 +2,11 @@
 
 #include "core/errno_map.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -46,11 +48,13 @@ static int connect_to(int directory, const char *name) {
     return fd;
 }
 
-int linux_control_listen(const char *state_dir, const char *name, char *message, size_t capacity) {
+int linux_control_listen(const char *state_dir, const char *name, LinuxControlName *taken, char *message,
+                         size_t capacity) {
     if (capacity) *message = 0;
+    *taken = (LinuxControlName){.listener = -1, .directory = -1};
     int directory = open_run_directory(state_dir, 1);
     struct sockaddr_un address;
-    if (directory < 0 || socket_address(directory, name, &address)) {
+    if (directory < 0 || strlen(name) >= sizeof(taken->name) || socket_address(directory, name, &address)) {
         snprintf(message, capacity, "cannot use %s/run for the name %s: %s", state_dir, name,
                  directory < 0 ? strerror(errno) : "the name is too long");
         if (directory >= 0) close(directory);
@@ -76,9 +80,94 @@ int linux_control_listen(const char *state_dir, const char *name, char *message,
         snprintf(message, capacity, "cannot listen as %s: %s", name, strerror(errno));
         bound = -1;
     }
+    if (bound) {
+        if (fd >= 0) close(fd);
+        close(directory);
+        return -1;
+    }
+    taken->listener = fd;
+    taken->directory = directory;
+    snprintf(taken->name, sizeof(taken->name), "%s", name);
+    return 0;
+}
+
+void linux_control_forget(LinuxControlName *taken) {
+    if (taken->listener >= 0) close(taken->listener);
+    if (taken->directory >= 0) close(taken->directory);
+    taken->listener = taken->directory = -1;
+}
+
+void linux_control_release(LinuxControlName *taken) {
+    if (taken->listener >= 0) unlinkat(taken->directory, taken->name, 0);
+    linux_control_forget(taken);
+}
+
+int linux_control_hand(int pair, int client, const char *line) {
+    union {
+        struct cmsghdr header;
+        char space[CMSG_SPACE(sizeof(int))];
+    } control = {0};
+    struct iovec text = {(void *)(uintptr_t)line, strlen(line) + 1};
+    struct msghdr message = {.msg_iov = &text, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof(control)};
+    control.header = (struct cmsghdr){.cmsg_len = CMSG_LEN(sizeof(int)), .cmsg_level = SOL_SOCKET, .cmsg_type = SCM_RIGHTS};
+    memcpy(CMSG_DATA(&control.header), &client, sizeof(client));
+    for (;;) {
+        if (sendmsg(pair, &message, MSG_DONTWAIT | MSG_NOSIGNAL) >= 0) return 0;
+        if (errno != EINTR) return -linux_errno_from_posix(errno);
+    }
+}
+
+int linux_control_take(int pair, int *client, char *line) {
+    for (;;) {
+        union {
+            struct cmsghdr header;
+            char space[CMSG_SPACE(sizeof(int))];
+        } control;
+        struct iovec text = {line, CONTROL_LINE_BYTES};
+        struct msghdr message = {.msg_iov = &text, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof(control)};
+        ssize_t size = recvmsg(pair, &message, MSG_CMSG_CLOEXEC);
+        if (size < 0 && errno == EINTR) continue;
+        if (size < 0) return -linux_errno_from_posix(errno);
+        if (!size) return -LINUX_EPIPE;
+        struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+        int whole = header && header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS &&
+                    header->cmsg_len == CMSG_LEN(sizeof(int));
+        if (whole) memcpy(client, CMSG_DATA(header), sizeof(*client));
+        // A line is what the broker sent whole, ended by its zero.
+        if (whole && !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) && !line[size - 1]) return 0;
+        if (whole) close(*client);
+    }
+}
+
+int linux_control_list(const char *state_dir, void (*each)(void *context, const LinuxControlListed *listed),
+                       void *context) {
+    int directory = open_run_directory(state_dir, 0);
+    if (directory < 0) return errno == ENOENT ? 0 : -linux_errno_from_posix(errno);
+    int copy = dup(directory);
+    DIR *entries = copy < 0 ? NULL : fdopendir(copy);
+    if (!entries) {
+        int error = -linux_errno_from_posix(errno);
+        if (copy >= 0) close(copy);
+        close(directory);
+        return error;
+    }
+    for (struct dirent *entry; (entry = readdir(entries));) {
+        if (entry->d_name[0] == '.') continue;
+        int fd = connect_to(directory, entry->d_name);
+        if (fd < 0) {
+            // Nothing answers: what a dead instance left.
+            if (errno == ECONNREFUSED) unlinkat(directory, entry->d_name, 0);
+            continue;
+        }
+        struct ucred peer = {0};
+        socklen_t size = sizeof(peer);
+        getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size);
+        close(fd);
+        each(context, &(LinuxControlListed){.name = entry->d_name, .pid = (long)peer.pid});
+    }
+    closedir(entries);
     close(directory);
-    if (bound && fd >= 0) close(fd);
-    return bound ? -1 : fd;
+    return 0;
 }
 
 static int stream_read(void *stream, void *data, size_t size) {

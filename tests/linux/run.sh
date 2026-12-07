@@ -1253,24 +1253,45 @@ snapshot_run "$test_name" 'orphan mounted' --cpu x86-64-v2 --root / "$out/fuse" 
 expect_line "$test_name-snapshot" stderr "vmia: no snapshot: a fuse file system is mounted at $point: .*"
 rmdir "$point"
 
-# An instance that has a name is ended from outside by it (vmia stop), as SIGKILL ends its first
-# process; a name that no running instance has is said to be that.
+# An instance that has a name is found by it while it runs (vmia ps), holds the name against
+# another, and is ended from outside by it (vmia stop), as SIGKILL ends its first process. The
+# instance's broker answers at the name, whatever the guest does, and a client that connects and
+# says nothing is in nobody's way. Once the instance ended, nothing has the name.
 stop_named() {
     $run --name stop-named --root / "$out/smoke" pause &
     named=$!
     tries=0
-    until "$vmia" stop stop-named 2>"$out/stop-named.first"; do
+    until "$vmia" ps | grep -q '^stop-named '; do
         tries=$((tries + 1))
         [ "$tries" -le 100 ] || return 1
         sleep 0.05
     done
+    "$vmia" ps | sed 's/ [0-9]*$/ PID/;s/  */ /g'
+    $run --name stop-named --root / "$out/smoke" exit 0 || echo "second $?"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import socket, sys, time
+silent = socket.socket(socket.AF_UNIX)
+silent.connect(sys.argv[1])
+time.sleep(30)' "$VMIA_HOME/run/stop-named" &
+        silent=$!
+        sleep 0.2
+    fi
+    "$vmia" stop stop-named || return 1
     status=0
     wait "$named" || status=$?
     echo "ended $status"
+    [ -z "${silent:-}" ] || kill "$silent"
+    "$vmia" ps | grep -c '^stop-named ' || :
+    ls "$VMIA_HOME/run" | grep -c '^stop-named$' || :
     "$vmia" stop stop-named
 }
 expect stop-named 1 stop_named
+expect_line stop-named stdout 'NAME PID'
+expect_line stop-named stdout 'stop-named PID'
+expect_line stop-named stdout 'second 125'
+expect_line stop-named stderr 'vmia: --name: an instance named stop-named is running'
 expect_line stop-named stdout 'ended 137'
+expect_line stop-named stdout '0'
 expect_line stop-named stderr 'vmia: no running instance is named stop-named'
 expect worker-usage 2 "$vmia" run
 expect worker-missing-program 125 $run --root / "$out/does-not-exist"
