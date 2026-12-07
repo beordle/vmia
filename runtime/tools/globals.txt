@@ -19,8 +19,6 @@ core/fs/dcache.c stripes host  the path cache's locks
 core/fs/indexfs.c reported host  a diagnostic said once
 core/fs/overlayfs.c next_device host  device numbers this process hands out, unique in it
 core/fs/tmpfs.c next_device host  device numbers this process hands out, unique in it
-core/perf/perf.c idle_gate process  the process's perf gate while it counts nothing
-core/perf/perf.c kernel_perf_local process  the process's perf counters and views
 core/sys_misc.c next_wd host  inotify watch descriptors, unique in this process
 core/task/clock.c offset instance  the guest clock's offset from the host's, as a snapshot restores it
 core/task/cred.c identity instance  the instance's identity
