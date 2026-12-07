@@ -68,6 +68,10 @@ int64_t linux_clock_operation(const GuestMemory *memory, GuestOperation op, cons
 // the mount table.
 static int64_t operate(KernelTask *task, const GuestHost *host, GuestOperation op, const uint64_t args[6]) {
     const GuestMemory *memory = task->process->memory;
+    if (op == GUEST_MMAP && !(args[3] & LINUX_MAP_ANONYMOUS) && (args[2] & mm_linux_prot_from_perms(GUEST_EXEC))) {
+        int error = kernel_files_check_exec_map(host->kernel_files, (int)(uint32_t)args[4]);
+        if (error) return error;
+    }
     if (host->kernel_files && kernel_files_handles(op))
         return kernel_files_operation(host->kernel_files, memory, op, args);
     // An inline child would leave the worker on exec. Its filesystem context

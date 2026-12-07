@@ -22,26 +22,26 @@ static int compare_segments(const void *left, const void *right) {
     return (a > b) - (a < b);
 }
 
-static int read_segments(const GuestMemory *memory, const uint64_t args[6], CacheSegment *segments) {
+static int read_segments(const GuestMemory *memory, const CacheFile *files, size_t file_count,
+                          uint64_t mappings, size_t mapping_count, CacheSegment *segments) {
     const uint64_t mask = memory->page_size - 1;
     size_t index = 0;
-    for (size_t i = 0; i < args[0]; ++i) {
-        CacheFile file;
-        if (guest_copy_in(memory, args[1] + i * sizeof(file), &file, sizeof(file))) return -LINUX_EFAULT;
-        if (!file.mapping_count || file.mapping_count > args[2] - index) return -LINUX_EINVAL;
+    for (size_t i = 0; i < file_count; ++i) {
+        const CacheFile *file = &files[i];
+        if (!file->mapping_count || file->mapping_count > mapping_count - index) return -LINUX_EINVAL;
         int fd = -1;
         struct stat st = {0};
-        if (file.fd != -1) {
-            fd = darwin_guest_file(file.fd);
+        if (file->fd != -1) {
+            fd = darwin_guest_file(file->fd);
             if (fd < 0) return -LINUX_EBADF;
             if (fstat(fd, &st)) return -darwin_linux_errno(errno);
             unsigned char magic[16];
             if (!S_ISREG(st.st_mode) || pread(fd, magic, sizeof(magic), 0) != sizeof(magic) ||
                 memcmp(magic, "dyld_v1  arm64e", 15)) return -LINUX_ENOEXEC;
         }
-        for (uint32_t j = 0; j < file.mapping_count; ++j, ++index) {
+        for (uint32_t j = 0; j < file->mapping_count; ++j, ++index) {
             CacheMapping *map = &segments[index].mapping;
-            if (guest_copy_in(memory, args[3] + index * sizeof(*map), map, sizeof(*map))) return -LINUX_EFAULT;
+            if (guest_copy_in(memory, mappings + index * sizeof(*map), map, sizeof(*map))) return -LINUX_EFAULT;
             if (!map->size || ((map->address | map->size) & mask) ||
                 !guest_user_range((GuestAddress){map->address}, map->size))
                 return -LINUX_EINVAL;
@@ -52,7 +52,7 @@ static int read_segments(const GuestMemory *memory, const uint64_t args[6], Cach
             segments[index].fd = fd;
         }
     }
-    if (index != args[2]) return -LINUX_EINVAL;
+    if (index != mapping_count) return -LINUX_EINVAL;
     qsort(segments, index, sizeof(*segments), compare_segments);
     for (size_t i = 1; i < index; ++i) {
         CacheMapping *prev = &segments[i - 1].mapping;
@@ -120,16 +120,11 @@ static int map_segments(const GuestMemory *memory, const CacheSegment *segments,
     return 0;
 }
 
-int darwin_shared_cache_map(GuestMemory *memory, const uint64_t args[6], uint64_t *base) {
-    if (*base) return -LINUX_EEXIST;
-    if (!args[0] || args[0] > 64 || args[2] < args[0] || args[2] > 512 ||
-        !guest_user_range((GuestAddress){args[1]}, args[0] * sizeof(CacheFile)) ||
-        !guest_user_range((GuestAddress){args[3]}, args[2] * sizeof(CacheMapping)))
-        return -LINUX_EINVAL;
-    size_t count = (size_t)args[2];
+int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t file_count,
+                            uint64_t mappings, size_t count, uint64_t *base) {
     CacheSegment *segments = calloc(count, sizeof(*segments));
     if (!segments) return -LINUX_ENOMEM;
-    int error = read_segments(memory, args, segments);
+    int error = read_segments(memory, files, file_count, mappings, count, segments);
     unsigned char *mapping = MAP_FAILED;
     uint64_t first = 0, span = 0;
     GuestRegion *regions = NULL;

@@ -34,6 +34,9 @@ int64_t kernel_files_openat_guarded(KernelFiles *files, const GuestMemory *memor
 int64_t kernel_files_unlinkat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
                               unsigned path_flags);
 
+// Checks the guest's policy before making a new executable mapping of an open file.
+int kernel_files_check_exec_map(const KernelFiles *files, int fd);
+
 // Creates an instance-shared pipe owned by the caller's filesystem credentials.
 struct Instance;
 int kernel_files_pipe(struct Instance *instance, GuestFdTable *files, const GuestMemory *memory,

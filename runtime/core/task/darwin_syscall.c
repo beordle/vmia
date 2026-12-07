@@ -406,6 +406,29 @@ static int64_t darwin_mmap(KernelTask *task, const GuestHost *host, GuestSyscall
     return result;
 }
 
+static int darwin_map_shared_cache(KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
+                                   const uint64_t args[6]) {
+    enum { MAX_FILES = 64, MAX_MAPPINGS = 512 };
+    GuestMemory *memory = task->process->memory;
+    uint64_t *base = &task->process->darwin.shared_cache_base;
+    if (*base) return -LINUX_EEXIST;
+    if (!args[0] || args[0] > MAX_FILES || args[2] < args[0] || args[2] > MAX_MAPPINGS ||
+        !guest_user_range((GuestAddress){args[1]}, args[0] * sizeof(CacheFile)) ||
+        !guest_user_range((GuestAddress){args[3]}, args[2] * sizeof(CacheMapping))) return -LINUX_EINVAL;
+
+    // Validate and then map the same descriptor list, even if another thread writes to the
+    // guest's array. A shared cache requests executable access to every file that backs it.
+    CacheFile files[MAX_FILES];
+    size_t file_count = (size_t)args[0];
+    if (guest_copy_in(memory, args[1], files, file_count * sizeof(*files))) return -LINUX_EFAULT;
+    for (size_t i = 0; i < file_count; ++i) {
+        if (files[i].fd == -1) continue; // inline data, never an executable cache segment
+        int error = kernel_files_check_exec_map(host->kernel_files, files[i].fd);
+        if (error) return error;
+    }
+    return darwin->map_shared_cache(memory, files, file_count, args[3], (size_t)args[2], base);
+}
+
 static int64_t darwin_entropy(const DarwinHost *darwin, const GuestMemory *memory, uint64_t address, uint64_t count) {
     unsigned char bytes[256];
     if (count > sizeof(bytes)) return -LINUX_EIO;
@@ -3568,22 +3591,35 @@ static int darwin_sandbox_apply(KernelTask *task, uint64_t address) {
     return result;
 }
 
-static int darwin_sandbox_check(KernelTask *task, uint64_t address) {
+static int darwin_sandbox_check(KernelTask *task, const GuestHost *host, uint64_t address) {
     const GuestMemory *memory = task->process->memory;
     DarwinSandboxQuery request;
     if (guest_copy_in(memory, address, &request, sizeof(request))) return -LINUX_EFAULT;
     if (!request.pid || request.pid > INT32_MAX || request.pid_version > INT32_MAX) return -LINUX_ESRCH;
     unsigned operation = 0;
-    char name[256] = "";
+    char argument[DARWIN_PATH_MAX] = "";
     if (request.operation) {
         char operation_name[64];
         int error = guest_copy_string(memory, request.operation, operation_name, sizeof(operation_name));
         if (error) return error;
         operation = darwin_sandbox_mach_operation(operation_name);
-        if (!operation) return -LINUX_ENOSYS;
-        if (request.filter != DARWIN_SANDBOX_NO_FILTER) {
+        if (!strcmp(operation_name, "file-map-executable")) {
+            if (request.filter != DARWIN_SANDBOX_PATH || !host->kernel_files) return -LINUX_ENOSYS;
+            operation = DARWIN_SANDBOX_FILE_MAP_EXECUTABLE;
+            char path[DARWIN_PATH_MAX];
+            error = guest_copy_string(memory, request.argument, path, sizeof(path));
+            if (error) return error;
+            KernelPath resolved;
+            error = kernel_path_resolve(host->kernel_files, KERNEL_AT_FDCWD, path, KERNEL_PATH_FOLLOW, &resolved);
+            if (error) return error;
+            error = kernel_path_guest_name(&resolved, argument, sizeof(argument));
+            kernel_path_release(&resolved);
+            if (error) return error;
+        } else if (!operation) {
+            return -LINUX_ENOSYS;
+        } else if (request.filter != DARWIN_SANDBOX_NO_FILTER) {
             if (!darwin_sandbox_is_name_filter(request.filter)) return -LINUX_ENOSYS;
-            error = guest_copy_string(memory, request.argument, name, sizeof(name));
+            error = guest_copy_string(memory, request.argument, argument, 256);
             if (error) return error;
         }
     } else if (request.filter || request.argument) {
@@ -3591,7 +3627,7 @@ static int darwin_sandbox_check(KernelTask *task, uint64_t address) {
     }
     int32_t version = request.flags & DARWIN_SANDBOX_CHECK_AUDIT ? (int32_t)request.pid_version : -1;
     int result = kernel_ptable_check_darwin_sandbox(kernel_cred_table(task->process), task->process->pid,
-        (int32_t)request.pid, version, operation, (unsigned)request.filter, operation ? name : NULL);
+        (int32_t)request.pid, version, operation, (unsigned)request.filter, operation ? argument : NULL);
     if (result < 0) return result;
     uint64_t decision = (uint64_t)result;
     return guest_copy_out(memory, request.decision, &decision, sizeof(decision));
@@ -3606,7 +3642,7 @@ static int darwin_mac_syscall(KernelTask *task, const GuestHost *host, const uin
     if (!strcmp(policy, "Sandbox")) {
         switch (args[1]) {
         case DARWIN_SANDBOX_APPLY_PROFILE: return darwin_sandbox_apply(task, args[2]);
-        case DARWIN_SANDBOX_CHECK: return darwin_sandbox_check(task, args[2]);
+        case DARWIN_SANDBOX_CHECK: return darwin_sandbox_check(task, host, args[2]);
         case DARWIN_SANDBOX_SET_STORAGE_LABEL: return darwin_rootless_storage(task, host, args[2]);
         default: return -LINUX_ENOSYS;
         }
@@ -4249,7 +4285,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
     }
     case 536: // shared_region_map_and_slide_2_np
         if (darwin->map_shared_cache)
-            result.value = darwin->map_shared_cache(task->process->memory, call.args, &state->shared_cache_base);
+            result.value = darwin_map_shared_cache(task, host, darwin, call.args);
         break;
     case 336: result.value = darwin_proc_info(task, host, call.args); break;
     case 338: case 339: case 340: case 470:

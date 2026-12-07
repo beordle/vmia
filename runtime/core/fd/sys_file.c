@@ -1033,24 +1033,30 @@ static int sandbox_metadata_path(enum KernelDarwinSandboxPathOp op, const Kernel
     return 0;
 }
 
-static int sandbox_metadata_file(KernelFiles *files, enum KernelDarwinSandboxPathOp op,
-                                 const GuestFdResource *file) {
+static int sandbox_file_access(const KernelFiles *files, enum KernelDarwinSandboxPathOp op, int fd) {
     int access = sandbox_path_access(op, NULL, 0);
     if (access <= 0) return access;
+    if (!files) return -LINUX_EPERM;
+    const GuestFdResource *file = guest_fd_get(files->table, fd);
+    if (!file) return -LINUX_EBADF;
     KernelStat status;
     char path[KERNEL_PATH_MAX];
-    if (!file->ops->stat || file->ops->stat(file->metadata, &status) || !status.nlink ||
+    if (!file->ops || !file->ops->stat || file->ops->stat(file->metadata, &status) || !status.nlink ||
         kernel_files_describe_file(files, file, path, sizeof(path))) return -LINUX_EPERM;
     KernelProcess *process = kernel_current->process;
     access = kernel_ptable_darwin_sandbox_path(kernel_cred_table(process), process->pid, op, path, 0);
     return access > 0 ? -LINUX_EPERM : access;
 }
 
+int kernel_files_check_exec_map(const KernelFiles *files, int fd) {
+    return sandbox_file_access(files, KERNEL_DARWIN_SANDBOX_MAP_EXECUTABLE, fd);
+}
+
 static int64_t sys_fchmod(KernelFiles *files, const uint64_t args[6]) {
     const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
     if (!resource) return -LINUX_EBADF;
     if (!resource->ops || !resource->ops->chmod) return -LINUX_EPERM;
-    int error = sandbox_metadata_file(files, KERNEL_DARWIN_SANDBOX_WRITE_MODE, resource);
+    int error = sandbox_file_access(files, KERNEL_DARWIN_SANDBOX_WRITE_MODE, (int)args[0]);
     if (error) return error;
     uint32_t mode = (uint32_t)args[1] & 07777;
     KernelStat status;
@@ -1112,7 +1118,7 @@ static int64_t sys_fchown(KernelFiles *files, const uint64_t args[6]) {
     if (!resource) return -LINUX_EBADF;
     KernelStat status;
     if (!resource->ops || !resource->ops->stat || !resource->ops->chown) return -LINUX_EPERM;
-    int error = sandbox_metadata_file(files, KERNEL_DARWIN_SANDBOX_WRITE_OWNER, resource);
+    int error = sandbox_file_access(files, KERNEL_DARWIN_SANDBOX_WRITE_OWNER, (int)args[0]);
     if (!error) error = resource->ops->stat(resource->metadata, &status);
     if (error) return error;
     uint32_t uid, gid, mode;
