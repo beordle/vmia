@@ -7,7 +7,9 @@
 //
 // The instructions are the ones the x86-64 window mode rewrites with guest registers borrowed:
 // RSP as a value with a memory operand, string instructions (partway through, for REP), ENTER,
-// LEAVE, XLAT, MASKMOVDQU and MOV with a moffs operand. RSP is also stored to and compared with a
+// LEAVE, XLAT, MASKMOVDQU and MOV with a moffs operand; and for the reg variant, whose base is in r15
+// (arch/x86_64/window.h), instructions that name r15 and operands it addresses through a borrowed
+// register (base and index, AH, a RIP-relative one beyond a disp32). RSP is also stored to and compared with a
 // RIP-relative operand, a page of the program's own unmapped as it starts: built as a static PIE,
 // which the worker places above 2 GiB, the window reaches it beyond a disp32, through a register
 // (the run prints which).
@@ -82,6 +84,18 @@ __asm__(".intel_syntax noprefix\n"
         CASE(maskmovdqu, "  pcmpeqb xmm1, xmm1\n", "maskmovdqu xmm0, xmm1")
         CASE(moffs_load, "", "movabs al, [0x1000]")
         CASE(moffs_store, "", "movabs [0x1000], rax")
+        // r15, which the reg variant of a window keeps the base in (arch/x86_64/window.h): named
+        // with a memory operand (in another register, whose own value waits meanwhile), without
+        // one (in r15 itself), and operands through a borrowed register.
+        CASE(load_r15_base, "", "mov rax, [r15]")
+        CASE(load_into_r15, "", "mov r15, [rbx]")
+        CASE(store_r15_r15, "", "mov [r15 + 8], r15")
+        CASE(add_r15_indexed, "", "add r15, [rbx + rcx * 8]")
+        CASE(load_indexed, "", "mov rax, [rbx + rcx * 8]")
+        CASE(load_byte_ah, "", "mov ah, [rbx]")
+        CASE(load_rip, "", "add rax, [rip + gone_page + 8]")
+        CASE(call_r15_operand, "", "call qword ptr [r15 + 8]")
+        CASE(divide_r15, "  xor edx, edx\n", "div r15")
         ".att_syntax\n");
 
 void enter_case(const void *code);
@@ -133,7 +147,8 @@ static void run(const Case *c) {
         return;
     }
     printf(" signal %d code %d", seen_signal, seen_code);
-    address("addr", c->rough_address ? seen_address & ~(uint64_t)15 : seen_address);
+    if (seen_address == (uint64_t)(uintptr_t)c->fault) printf(" addr=fault"); // SIGFPE's: the instruction's
+    else address("addr", c->rough_address ? seen_address & ~(uint64_t)15 : seen_address);
     printf(" rip%+lld", (long long)(seen_rip - (uint64_t)(uintptr_t)c->fault));
     printf(" rsp%+lld", (long long)(seen[RSP] - case_rsp));
     for (int r = 0; r < 16; ++r) {
@@ -149,6 +164,8 @@ EXTERN(store_rsp); EXTERN(add_rsp); EXTERN(load_rsp); EXTERN(cmp_rsp); EXTERN(st
 EXTERN(cmp_rsp_rip); EXTERN(rep_movsb);
 EXTERN(rep_stosq); EXTERN(movsq_source); EXTERN(lodsb); EXTERN(scasb); EXTERN(enter); EXTERN(enter_0);
 EXTERN(leave); EXTERN(xlat); EXTERN(maskmovdqu); EXTERN(moffs_load); EXTERN(moffs_store);
+EXTERN(load_r15_base); EXTERN(load_into_r15); EXTERN(store_r15_r15); EXTERN(add_r15_indexed);
+EXTERN(load_indexed); EXTERN(load_byte_ah); EXTERN(load_rip); EXTERN(call_r15_operand); EXTERN(divide_r15);
 #define AT(name) #name, case_##name, fault_##name
 
 int main(void) {
@@ -157,7 +174,8 @@ int main(void) {
     stack_t stack = {.ss_sp = alternate, .ss_size = sizeof alternate};
     struct sigaction action = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
     sigemptyset(&action.sa_mask);
-    if (sigaltstack(&stack, NULL) || sigaction(SIGSEGV, &action, NULL) || sigaction(SIGBUS, &action, NULL)) {
+    if (sigaltstack(&stack, NULL) || sigaction(SIGSEGV, &action, NULL) || sigaction(SIGBUS, &action, NULL) ||
+        sigaction(SIGFPE, &action, NULL)) {
         perror("sigaction");
         return 1;
     }
@@ -197,6 +215,15 @@ int main(void) {
         {AT(maskmovdqu), 1, {{RDI, BAD}}, 1},
         {AT(moffs_load), 0, {{0, 0}}},
         {AT(moffs_store), 0, {{0, 0}}},
+        {AT(load_r15_base), 1, {{R15, BAD}}},
+        {AT(load_into_r15), 1, {{RBX, BAD}}},
+        {AT(store_r15_r15), 1, {{R15, BAD}}},
+        {AT(add_r15_indexed), 2, {{RBX, BAD}, {RCX, 1}}},
+        {AT(load_indexed), 2, {{RBX, BAD}, {RCX, 1}}},
+        {AT(load_byte_ah), 1, {{RBX, BAD}}},
+        {AT(load_rip), 0, {{0, 0}}},
+        {AT(call_r15_operand), 1, {{R15, BAD}}},
+        {AT(divide_r15), 1, {{R15, 0}}},
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) run(&cases[i]);
     return 0;
