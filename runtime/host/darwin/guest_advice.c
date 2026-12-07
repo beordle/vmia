@@ -25,15 +25,14 @@ typedef struct {
 } KeptFile;
 
 // [start, end) at guest addresses maps files[file] from `offset` on.
-typedef struct {
+typedef struct DarwinAdviceKept {
     uint64_t start, end, offset;
     size_t file;
 } Kept;
 
+// The host process's, for the address spaces of all of its guest processes (under its lock).
 static KeptFile *files;
 static size_t file_count;
-static Kept *kept;
-static size_t kept_count, kept_capacity;
 
 static void release_file(size_t index) {
     if (--files[index].refs) return;
@@ -41,26 +40,27 @@ static void release_file(size_t index) {
     files[index] = (KeptFile){0}; // free for the next file
 }
 
-static int reserve_kept(size_t more) {
-    if (kept_count + more <= kept_capacity) return 0;
-    size_t capacity = kept_capacity ? kept_capacity * 2 : 16;
-    while (capacity < kept_count + more) capacity *= 2;
-    Kept *grown = realloc(kept, capacity * sizeof(*grown));
+static int reserve_kept(DarwinAdvice *advice, size_t more) {
+    if (advice->count + more <= advice->capacity) return 0;
+    size_t capacity = advice->capacity ? advice->capacity * 2 : 16;
+    while (capacity < advice->count + more) capacity *= 2;
+    Kept *grown = realloc(advice->kept, capacity * sizeof(*grown));
     if (!grown) return -LINUX_ENOMEM;
-    kept = grown;
-    kept_capacity = capacity;
+    advice->kept = grown;
+    advice->capacity = capacity;
     return 0;
 }
 
-void darwin_advice_unmapped(uint64_t start, uint64_t size) {
+void darwin_advice_unmapped(DarwinAdvice *advice, uint64_t start, uint64_t size) {
     uint64_t end = start + size;
-    for (size_t i = 0; i < kept_count;) {
-        Kept *entry = &kept[i];
+    for (size_t i = 0; i < advice->count;) {
+        Kept *entry = &advice->kept[i];
         if (entry->end <= start || entry->start >= end) { ++i; continue; }
         if (entry->start < start && entry->end > end) { // the range is in its middle: two parts
-            if (!reserve_kept(1)) {
-                entry = &kept[i];
-                kept[kept_count++] = (Kept){end, entry->end, entry->offset + (end - entry->start), entry->file};
+            if (!reserve_kept(advice, 1)) {
+                entry = &advice->kept[i];
+                advice->kept[advice->count++] =
+                    (Kept){end, entry->end, entry->offset + (end - entry->start), entry->file};
                 ++files[entry->file].refs;
             } // else the tail is forgotten: its pages keep what they hold when discarded
             entry->end = start;
@@ -74,9 +74,24 @@ void darwin_advice_unmapped(uint64_t start, uint64_t size) {
             ++i;
         } else {
             release_file(entry->file);
-            kept[i] = kept[--kept_count];
+            advice->kept[i] = advice->kept[--advice->count];
         }
     }
+}
+
+int darwin_advice_forked(DarwinAdvice *child, const DarwinAdvice *parent) {
+    if (reserve_kept(child, parent->count)) return -LINUX_ENOMEM;
+    for (size_t i = 0; i < parent->count; ++i) {
+        child->kept[child->count++] = parent->kept[i];
+        ++files[parent->kept[i].file].refs;
+    }
+    return 0;
+}
+
+void darwin_advice_release(DarwinAdvice *advice) {
+    for (size_t i = 0; i < advice->count; ++i) release_file(advice->kept[i].file);
+    free(advice->kept);
+    *advice = (DarwinAdvice){0};
 }
 
 // The file of `fd`, kept: an index in `files`, or a negative Linux errno.
@@ -105,14 +120,15 @@ static int64_t keep_file(int fd) {
     return (int64_t)free_slot;
 }
 
-int darwin_advice_mapped(uint64_t start, uint64_t size, int fd, int private_file, uint64_t offset) {
-    darwin_advice_unmapped(start, size);
+int darwin_advice_mapped(DarwinAdvice *advice, uint64_t start, uint64_t size, int fd, int private_file,
+                         uint64_t offset) {
+    darwin_advice_unmapped(advice, start, size);
     if (!private_file || fd < 0) return 0;
-    int error = reserve_kept(1);
+    int error = reserve_kept(advice, 1);
     if (error) return error;
     int64_t file = keep_file(fd);
     if (file < 0) return (int)file;
-    kept[kept_count++] = (Kept){start, start + size, offset, (size_t)file};
+    advice->kept[advice->count++] = (Kept){start, start + size, offset, (size_t)file};
     return 0;
 }
 
@@ -136,18 +152,24 @@ static int fresh_piece(void *host, uint64_t guest, uint64_t size, void *context)
                ? -linux_errno_from_posix(errno) : 0;
 }
 
+typedef struct {
+    const DarwinAdvice *files;
+    const GuestWindow *view;
+} Discarding;
+
 static int discard(const MmSpace *space, uint64_t start, uint64_t size, unsigned kind, unsigned access,
                    void *context) {
     (void)space;
-    const GuestWindow *view = context;
+    const Discarding *discarding = context;
+    const GuestWindow *view = discarding->view;
     Fresh fresh = {.protection = host_protection(access), .fd = -1};
     if (kind == MM_DISCARD_ANONYMOUS) return guest_window_each_piece(view, start, size, fresh_piece, &fresh);
     // A private file mapping: each part the host mapped from a file it keeps, from that file again.
     // (A part it keeps no file for, one a snapshot restored or core's mremap copied, keeps its
     // pages.)
     uint64_t end = start + size;
-    for (size_t i = 0; i < kept_count; ++i) {
-        const Kept *entry = &kept[i];
+    for (size_t i = 0; i < discarding->files->count; ++i) {
+        const Kept *entry = &discarding->files->kept[i];
         uint64_t from = entry->start > start ? entry->start : start, to = entry->end < end ? entry->end : end;
         if (from >= to) continue;
         fresh.fd = files[entry->file].fd;
@@ -159,7 +181,8 @@ static int discard(const MmSpace *space, uint64_t start, uint64_t size, unsigned
     return 0;
 }
 
-int darwin_advice_advise(const GuestWindow *view, const MmSpace *space, uint64_t start, uint64_t size,
-                         uint64_t advice) {
-    return mm_advise_discarding(space, start, size, advice, discard, (void *)view);
+int darwin_advice_advise(DarwinAdvice *files, const GuestWindow *view, const MmSpace *space, uint64_t start,
+                         uint64_t size, uint64_t advice) {
+    Discarding discarding = {files, view};
+    return mm_advise_discarding(space, start, size, advice, discard, &discarding);
 }
