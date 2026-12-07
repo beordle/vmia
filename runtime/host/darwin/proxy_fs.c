@@ -24,6 +24,8 @@ static int call(const ProxyFs *fs, enum RootfsQuery query, KernelFsNode dir, con
     return -rootfs_call(fs->channel, &request, reply, file ? file : &unused);
 }
 
+static int opened_file(const ProxyFs *fs, int fd, uint64_t kflags, KernelOpened *out);
+
 static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
                    KernelOpened *out) {
     const ProxyFs *fs = opaque;
@@ -33,15 +35,53 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
     int error = call(fs, ROOTFS_OPEN, dir, path, kflags & ~(uint64_t)KOPEN_CLOEXEC, mode, &reply, &fd);
     if (error) return error;
     if (fd < 0) return -LINUX_EIO;
+    return opened_file(fs, fd, kflags, out);
+}
+
+// The open file of `fd`, which the launcher opened for `kflags`.
+static int opened_file(const ProxyFs *fs, int fd, uint64_t kflags, KernelOpened *out) {
     // The launcher opened it without waiting; the open file is shared with it, and takes the
     // guest's flag now.
-    int flags = fcntl(fd, F_GETFL);
+    int error, flags = fcntl(fd, F_GETFL);
     if (flags < 0 || fcntl(fd, F_SETFL, kflags & KOPEN_NONBLOCK ? flags | O_NONBLOCK : flags & ~O_NONBLOCK)) {
         error = -linux_errno_from_posix(errno);
         close(fd);
         return error;
     }
     return darwin_proxy_file(fd, fs, kflags, &out->resource);
+}
+
+// A whole path's reply (KernelFsOps.open_whole, stat_whole): the call's result.
+static int whole_result(int error, const RootfsReply *reply, KernelFsLink *link) {
+    if (error || !reply->outcome) return error;
+    if (reply->outcome != KERNEL_FS_LINK || !link) return KERNEL_FS_WALK;
+    link->length = strnlen(reply->path, sizeof(reply->path) - 1);
+    memcpy(link->target, reply->path, link->length);
+    link->target[link->length] = 0;
+    return KERNEL_FS_LINK;
+}
+
+static int fs_open_whole(void *opaque, KernelFsNode dir, const char *path, uint64_t kflags, KernelOpened *out,
+                         KernelFsLink *link) {
+    const ProxyFs *fs = opaque;
+    *out = (KernelOpened){0};
+    RootfsReply reply;
+    int fd;
+    int error = whole_result(call(fs, ROOTFS_OPEN_WHOLE, dir, path, kflags & ~(uint64_t)KOPEN_CLOEXEC, 0, &reply, &fd),
+                             &reply, link);
+    if (error || fd < 0) {
+        if (fd >= 0) close(fd);
+        return error ? error : -LINUX_EIO;
+    }
+    return opened_file(fs, fd, kflags, out);
+}
+
+static int fs_stat_whole(void *opaque, KernelFsNode dir, const char *path, int nofollow, KernelStat *out,
+                         KernelFsLink *link) {
+    RootfsReply reply;
+    int error = whole_result(call(opaque, ROOTFS_STAT_WHOLE, dir, path, nofollow != 0, 0, &reply, NULL), &reply, link);
+    if (!error) *out = reply.stat;
+    return error;
 }
 
 static int fs_stat(void *opaque, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
@@ -177,7 +217,9 @@ static int fs_snapshot(void *opaque, KernelFsSnapshot *out) {
 
 const KernelFsOps proxy_fs_ops = {
     .open = fs_open,
+    .open_whole = fs_open_whole,
     .stat = fs_stat,
+    .stat_whole = fs_stat_whole,
     .statfs = fs_statfs,
     .readlink = fs_readlink,
     .mkdir = fs_mkdir,

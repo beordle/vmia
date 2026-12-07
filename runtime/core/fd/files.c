@@ -614,12 +614,44 @@ static int take_whole(Resolve *at, const char *name, size_t length, int *trailin
     return 0;
 }
 
-// Whether the walk, at a component of a directory it holds as a node, may leave the rest of the
-// path to the file system ("Whole paths" above).
+// Whether the walk, at a component of the directory it holds as `node` (nothing in sub), may leave
+// the rest of the path to the file system ("Whole paths" above). Its guest path must be known, from
+// the root the whole instance sees (no chroot), for a link at the end to be followed from it
+// (kernel_path_relink).
 static int may_take_whole(const Resolve *at, unsigned flags) {
     return (flags & KERNEL_PATH_WHOLE) && at->mount->ops->open_whole && at->mount->ops->stat_whole && !at->lexical &&
-           (at->policy == KERNEL_FS_CACHE_NONE || at->policy == KERNEL_FS_CACHE_REVALIDATE) && walks_nodes(at) &&
-           !at->sub[0] && kernel_cred_overrides(kernel_cred_current());
+           (at->policy == KERNEL_FS_CACHE_NONE || at->policy == KERNEL_FS_CACHE_REVALIDATE) && !at->sub[0] &&
+           at->absolute[0] == '/' && !at->files->root.mount &&
+           kernel_cred_overrides(kernel_cred_current());
+}
+
+int kernel_path_relink(const KernelPath *path, const KernelFsLink *link, char *out) {
+    const char *target = link->target;
+    size_t length = link->length, keep = 0; // what is kept of the whole path: the directory's
+    if (!length) return -LINUX_ENOENT;
+    if (target[0] != '/') {
+        // The directory that holds the link, then the target's leading "." and ".." on it.
+        const char *whole = path->buffer;
+        keep = (size_t)(strrchr(whole, '/') - whole);
+        for (;;) {
+            size_t step = strcspn(target, "/");
+            if (step == 2 && target[0] == '.' && target[1] == '.')
+                while (keep && whole[--keep] != '/') {}
+            else if (!(step == 1 && target[0] == '.'))
+                break;
+            target += step, length -= step;
+            while (length && target[0] == '/') ++target, --length;
+        }
+    }
+    size_t slash = target[0] != '/', trailing = path->trailing_slash != 0;
+    if (keep + slash + length + trailing >= KERNEL_PATH_MAX) return -LINUX_ENAMETOOLONG;
+    memmove(out, path->buffer, keep); // `out` is not the path's buffer, but may be what it was resolved from
+    if (slash) out[keep] = '/';
+    memcpy(out + keep + slash, target, length);
+    size_t used = keep + slash + length;
+    if (trailing) out[used++] = '/';
+    out[used] = 0;
+    return 0;
 }
 
 // Walks `path` from where `at` is. Returns 0 with `at` at what the path names; sets *trailing
@@ -804,8 +836,14 @@ int kernel_path_resolve(KernelFiles *files, int dirfd, const char *path, unsigne
         at->here.owned = 0; // the result has it
         at->here.dentry = NULL;
         leave_node(at); // the directories the walk came down through
-        strcpy(out->buffer, at->sub);
-        out->rest = out->buffer;
+        if (at->whole) {
+            // The whole guest path, of which the rest is the end (take_whole).
+            strcpy(out->buffer, at->absolute);
+            out->rest = out->buffer + strlen(at->absolute) - strlen(at->sub);
+        } else {
+            strcpy(out->buffer, at->sub);
+            out->rest = out->buffer;
+        }
     } else if (at->mount) {
         leave_node(at);
     }

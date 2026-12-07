@@ -188,6 +188,8 @@ int nt_pipe_connected(HANDLE handle, int *connected) {
     return 0;
 }
 
+int nt_path_not_found(NtStatus status) { return status == STATUS_OBJECT_PATH_NOT_FOUND_; }
+
 int nt_errno(NtStatus status) {
     switch (status) {
     case STATUS_OBJECT_NAME_NOT_FOUND_:
