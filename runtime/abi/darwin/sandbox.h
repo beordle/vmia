@@ -22,6 +22,7 @@ enum {
 // Entries in the operation table for the validated macOS 25A362 compiler.
 enum {
     DARWIN_SANDBOX_DYNAMIC_CODE_GENERATION = 10,
+    DARWIN_SANDBOX_FILE_CHROOT = 12,
     DARWIN_SANDBOX_FILE_IOCTL = 14,
     DARWIN_SANDBOX_FILE_MAP_EXECUTABLE = 18,
     DARWIN_SANDBOX_FILE_MKNOD = 19,

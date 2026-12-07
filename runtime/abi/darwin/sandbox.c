@@ -266,6 +266,7 @@ unsigned darwin_sandbox_shm_operation(const char *name) {
 }
 
 unsigned darwin_sandbox_path_operation(const char *name) {
+    if (!strcmp(name, "file-chroot")) return DARWIN_SANDBOX_FILE_CHROOT;
     if (!strcmp(name, "file-map-executable")) return DARWIN_SANDBOX_FILE_MAP_EXECUTABLE;
     if (!strcmp(name, "file-mknod")) return DARWIN_SANDBOX_FILE_MKNOD;
     if (!strcmp(name, "file-mount")) return DARWIN_SANDBOX_FILE_MOUNT;
@@ -289,6 +290,36 @@ static int apple_internal_filter(const uint8_t *node) {
     return node[1] == SYSTEM_ATTRIBUTE && read16(node + 2) == APPLE_INTERNAL;
 }
 
+// The 25A362 compiler emits these grouping rules into the independently
+// validated operation entries. No VMIA hook dispatches on these group roots.
+static int sandbox_operation_group(unsigned operation) {
+    switch (operation) {
+    case 0:   // default
+    case 5:   // device*
+    case 11:  // file*
+    case 52:  // fs-snapshot*
+    case 60:  // iokit*
+    case 67:  // ipc*
+    case 68:  // ipc-posix*
+    case 69:  // ipc-posix-sem*
+    case 81:  // ipc-sysv*
+    case 87:  // mach*
+    case 91:  // mach-host*
+    case 96:  // mach-priv*
+    case 109: // network*
+    case 118: // process*
+    case 137: // process-legacy-codesigning*
+    case 143: // process-legacy-codesigning-status*
+    case 162: // system*
+    case 171: // system-kext*
+    case 175: // system-mac*
+    case 189: // user-preference*
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsigned schema) {
     enum { STORAGE_CLASS_MAP = 193, OPERATIONS = 195, MACH_RULE = 1, PATH_RULE = 2, CREATE_RULE = 4,
            SHM_RULE = 8, FSCTL_RULE = 16, IO_OPEN_RULE = 32, SIGNAL_RULE = 64, SYSCTL_RULE = 128,
@@ -296,6 +327,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
     if (schema != DARWIN_SANDBOX_MACOS_25A362 || !profile->bytes || profile->operations != OPERATIONS)
         return -LINUX_EOPNOTSUPP;
     const uint16_t required[OPERATIONS] = {
+        [DARWIN_SANDBOX_FILE_CHROOT] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_IOCTL] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_MAP_EXECUTABLE] = PATH_RULE,
         // Device nodes and mount updates are unavailable. Path queries for those
@@ -338,9 +370,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
     for (unsigned i = 0; i < profile->operations; ++i) {
         if (required[i]) continue;
         int action = terminal_decision(operation_entry(profile, i), i);
-        // The compiled table has a root for each operation. The default is not a callable
-        // operation and never governs an installed hook in place of that operation's own root.
-        if (i == 0 && action >= 0) continue;
+        if (sandbox_operation_group(i) && action >= 0) continue;
         // Storage classification and guest MAP_JIT are unavailable in this kernel.
         // The worker's private translation cache is outside guest mappings.
         if (action == 1 && (i == STORAGE_CLASS_MAP || i == DARWIN_SANDBOX_DYNAMIC_CODE_GENERATION)) continue;

@@ -1330,6 +1330,11 @@ int64_t kernel_files_chroot(KernelFiles *files, const GuestMemory *memory, uint6
     if (!error && !unchecked(&path, 0)) error = kernel_cred_permission(caller(), status.mode, status.uid, status.gid,
                                                                       KERNEL_MAY_EXECUTE);
     if (!error && !kernel_cred_effective_cap(caller(), KERNEL_CAP_SYS_CHROOT)) error = -LINUX_EPERM;
+    if (!error) {
+        int access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_CHROOT, NULL, 0);
+        if (access > 0) access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_CHROOT, &path, 0);
+        if (access) error = access < 0 ? access : -LINUX_EPERM;
+    }
     KernelOpened opened;
     if (!error) error = open_resolved(&path, KOPEN_PATH | KOPEN_DIRECTORY, 0, &opened);
     const KernelMount *mount = path.mount;

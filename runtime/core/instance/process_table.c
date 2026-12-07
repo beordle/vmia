@@ -2083,6 +2083,7 @@ int kernel_ptable_darwin_sandbox_path(KernelProcessTable *table, int32_t pid, en
         [KERNEL_DARWIN_SANDBOX_WRITE_XATTR] = DARWIN_SANDBOX_FILE_WRITE_XATTR,
         [KERNEL_DARWIN_SANDBOX_MOUNT] = DARWIN_SANDBOX_FILE_MOUNT,
         [KERNEL_DARWIN_SANDBOX_UNMOUNT] = DARWIN_SANDBOX_FILE_UNMOUNT,
+        [KERNEL_DARWIN_SANDBOX_CHROOT] = DARWIN_SANDBOX_FILE_CHROOT,
     };
     if ((unsigned)op >= sizeof(operations) / sizeof(operations[0])) return -LINUX_EINVAL;
     return process_sandbox_access(table, pid, operations[op], DARWIN_SANDBOX_PATH, path, mode, NULL, NULL);
