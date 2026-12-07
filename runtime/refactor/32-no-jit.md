@@ -206,7 +206,7 @@ guest PC ──查找（一条路径）──┬─ 存储里有翻译（AOT 签
 
 **aarch64 一侧缺什么**（今天只有 x86-64 有共享存储）：
 
-1. `AArch64TranslateRequest.ahead_of_time` 已经有：不写内联目标点；离开本页的直接跳转走查找的桩，并报告出口（`AArch64DirectExit`），由布局的人用 `aarch64_link_direct_exit` 链接。**缺**：只在同一区域内链接（27 号文档第 9 节第 1 条）在 aarch64 上的执行者：AOT 构建工具。
+1. `AArch64TranslateRequest.ahead_of_time` 已经有：不写内联目标点；离开本页的直接跳转走查找的桩，并报告出口（`AArch64DirectExit`），由布局的人用 `aarch64_link_direct_exit` 链接。只在同一区域内链接（27 号文档第 9 节第 1 条）在 aarch64 上的执行者是 AOT 构建工具（`aarch64_aot_build`，M5，27 号文档第 16 节）。
 2. **位置无关**：窗口模式下 aarch64 的翻译只含 guest 地址（`mov` 的立即数）、到银行头的 `B`（相对）和 `ADR`（相对），宿主地址只在非窗口的低 4 GiB 重定向里出现（`redirect_low_window` 的 `gaddr + fixed_bias`）。iOS 一定用窗口，所以 AOT 的翻译是位置无关的，条件是：银行头相对代码的距离在构建时固定（AOT 集合自带一个签名的银行头），以及代码的 8 字节对齐（`shadow_emit.c` 按 `shadow_base & 7` 补 NOP）与运行时一致。已有测试（`tests/arch/aarch64/test_position_independent.c`，27 号文档第 15 节）：随机单元在三个相距很远的 bank 的同一偏移翻译，所有窗口模式和 `ahead_of_time` 都逐字节相同。
 3. **页记录**：内联查找读的是 `AArch64ShadowPage`（偏移表、代次），它是数据，AOT 集合把每页的紧凑偏移表作为数据一起发布，采用时建页记录指向签名代码。
 4. **共享存储本身**：已做（M4 的前两项）。x86-64 的索引、区域和资格提成了与架构无关的一层（`engine/shadow/share.{h,c}`、`share_records.c`、`share_cache.{h,c}`，27 号文档第 14 节），aarch64 引擎经它加入实例共享（第 15 节）。查找经 `shadow_share_adopt`、`shadow_share_locate`，结果带"代码在本引擎的哪里"和 `fixed`（只读来源），只读的 AOT 来源接在这两个函数里，调用者不变。
@@ -392,7 +392,7 @@ AOT 构建的步骤：在 Mac 或 Linux 上，用与 app 同一个构建的 work
 | **M2：契约** | 安全点（gadget 入口表、回跳检查）、精确故障（操作位置到 guest PC）、写监视和失效、纪元回收、快照的 `save_context`、进程内 fork 的回调 | `guest_safe_point.c`、`guest_window.c`、`engine_fork.c`、`engine_sync.c`、`engine_threads.c` 在 `engine=threaded` 下通过；快照：翻译器下拍、线程化层下恢复（和反过来），接着运行，结果相同；check K 下无泄漏 |
 | **M3：汇编 gadget 和寄存器约定** | gadget 库生成器（表驱动，访存正文由翻译器的发射函数产生）；x25 约定；实例 gadget 的两寄存器形式全部、三寄存器的 profile 前 15 种；独占经 CAS | 同 M1 的差分全部一致；`tests/perf` 的 `cpu.*` 在 Linux aarch64 机器（或 Mac 的 Linux 虚拟机）上，线程化层对翻译器的比例记进 `tests/perf/results/`，交错运行；目标：`cpu.*` 的中位数在 JIT 的 10 倍以内 |
 | **M4：一个存储** | `engine/shadow/share.{h,c}` 从 x86-64 提出；aarch64 加入实例共享（JIT 银行）；线程化数组作为同一存储的项；键含窗口变体和基线 | `tests/linux` 的共享测试的 aarch64 版本；同一实例第二次运行的块几乎全部采用（同 30 号文档第 0.1 节的量法）。**状态**：前两项和键已做（27 号文档第 14、15 节）；验收用的是引擎级的 `tests/arch/aarch64/engine_share.c`（qemu-aarch64：两个引擎共享、fork 子引擎采用、改代码的进程退出而别的不受影响、同一地址的两个程序），第二个进程翻译 0 个单元。没有做的：线程化数组（M1 未做）、在真的 arm64 worker 里量"第二次运行几乎全部采用"（macOS 的接线只编译过，Windows ARM64 没接） |
-| **M5：AOT 来源** | aarch64 位置无关的测试；AOT 构建工具（profile → 翻译 → 区域内链接 → `.s`）；只读来源接进索引；线程化入口跳板 | Linux 上：AOT 集合作为只读可执行的文件映射，`--debug engine=threaded` 下基础镜像的程序从 AOT 采用、其余线程化，差分一致；`start.*` 的比例 |
+| **M5：AOT 来源** | aarch64 位置无关的测试；AOT 构建工具（profile → 翻译 → 区域内链接 → `.s`）；只读来源接进索引；线程化入口跳板 | Linux 上：AOT 集合作为只读可执行的文件映射，`--debug engine=threaded` 下基础镜像的程序从 AOT 采用、其余线程化，差分一致；`start.*` 的比例。**状态**：AOT 来源已做（27 号文档第 16 节）：键的文件身份是构建时记下的内容摘要（`SHADOW_SHARE_CONTENT`，与 stat 身份是联合），加映射位置、窗口变体、CPU 基线、指纹（`ahead_of_time`）和映像头里的翻译器摘要；构建工具 `tools/aot_build.{c,sh}` 由 profile（引擎的 `aarch64_shadow_profile`，文本格式）和根目录做出映像文件（不是 `.s`：位置无关的代码加只读索引，同一区域内的直接出口在构建时链好，装载时不改代码）；只读来源接在 `shadow_share_adopt`、`shadow_share_locate` 里（`ShadowShareHit.fixed`），引擎不写它。验收用引擎级的 `engine_aot.c`（qemu-aarch64，三种 CPU）：映像以只读可执行的文件映射运行，覆盖的单元 JIT 翻译 0 次，结果与 JIT 相同，改过的文件不匹配，映像里没有的单元落到 JIT。没有做的：线程化层（M1）所以落到的是 JIT 不是线程化层，线程化入口跳板；iOS 的签名和 bank 头；真正 worker 的接线（macOS 只编译）；`start.*` 的比例（没有能跑 arm64 引擎的 Linux worker） |
 | **M6：macOS 上的不能 JIT 模式** | hardened runtime 不带 `allow-jit` 的构建，或 `--debug engine=threaded` | 回归套件在 Mac 上通过（需要 Mac，本环境只能编译） |
 | **M7：iOS** | app 外壳、imagefs 的基础镜像、AOT framework、TestFlight | 真机上的 `tests/perf` 子集和第 5.2 节的表 |
 | **M8（可选）：x86-64 guest** | x86 解码前端加 AArch64 gadget | `tests/linux` 的 smoke 在 aarch64 宿主上的线程化层里通过 |

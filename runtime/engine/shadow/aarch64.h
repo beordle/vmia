@@ -32,6 +32,7 @@
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
 #include "share.h"
+#include "share_aot.h"
 
 // ---- The engine (aarch64.c) and what its host provides ---------------------------------------
 //
@@ -158,10 +159,23 @@ typedef struct {
 //   `parent`'s, which no thread runs yet), starts from what `parent` recorded of the code it may
 //   share, as x86_shadow_fork_space does; the child adopts the parent's units from the index as it
 //   runs them. With the host's lock held, before the child's first thread.
+//
+// Made ahead of time (refactor/32-no-jit.md, M5; share_aot.h). With ShadowSharedBanks.aot, the
+// engine looks a unit up in that image first and runs its translation where the host mapped it,
+// writing nothing into it (aarch64.c, "Shared translations"); its statistics count those units in
+// aot_adopted, and in translated_pages only the units it translated itself.
+// - aarch64_shadow_mapped_content: as aarch64_shadow_mapped_file, of a file the host knows by its
+//   content (share.h, ShadowContentIdentity): the only regions an image made ahead of time has.
+// - aarch64_shadow_profile: the units of such regions the engine keeps now (the code that ran since
+//   its program started, as it translates or adopts a unit as it first runs it), each in out[i]
+//   while i < max; their count. What a profile is made of (share_aot.h, shadow_aot_profile_format).
 typedef struct AArch64ShadowSpace AArch64ShadowSpace;
 void aarch64_shadow_mapped_file(AArch64ShadowSpace *engine, uint64_t start, uint64_t size, uint64_t offset,
                                 const ShadowFileIdentity *file);
+void aarch64_shadow_mapped_content(AArch64ShadowSpace *engine, uint64_t start, uint64_t size, uint64_t offset,
+                                   const ShadowContentIdentity *content);
 void aarch64_shadow_mapped_images(AArch64ShadowSpace *engine, uint64_t start, uint64_t size);
+size_t aarch64_shadow_profile(AArch64ShadowSpace *engine, ShadowAotProfileUnit *out, size_t max);
 void aarch64_shadow_fork_space(AArch64ShadowSpace *child, AArch64ShadowSpace *parent);
 
 // The AARCH64_WINDOW_* mode code of guest window `window` is translated for: none for NULL or no
