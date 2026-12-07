@@ -45,6 +45,9 @@ typedef struct {
     int64_t interval;
     uint64_t overrun;      // expiries missed since its signal was posted
     uint32_t last_overrun; // what the last signal taken carried (timer_getoverrun)
+    // Counts its settings (set, stopped, deleted): an expiry taken out under one is not posted
+    // under the next, as Linux posts under the timer's own lock.
+    uint32_t arming;
 } Timer;
 
 struct KernelTimers {
@@ -63,6 +66,7 @@ typedef struct {
     LinuxSignalfdSiginfo info;
     int32_t tid;   // the thread it is for (SIGEV_THREAD_ID), or 0 for the process
     int32_t timer; // the POSIX timer's id, or -1 for ITIMER_REAL
+    uint32_t arming; // the timer's setting it expired under
 } Firing;
 
 static int64_t clock_now(uint32_t clock) {
@@ -133,7 +137,8 @@ static int expire(Timer *timer, int32_t id, int64_t now, Firing *firing) {
     }
     if (timer->notify == SIGEV_NONE_) return 0;
     if (id < 0) {
-        *firing = (Firing){.info = {.ssi_signo = SIGALRM_, .ssi_code = LINUX_SI_KERNEL}, .timer = -1};
+        *firing = (Firing){.info = {.ssi_signo = SIGALRM_, .ssi_code = LINUX_SI_KERNEL}, .timer = -1,
+                           .arming = timer->arming};
         return 1;
     }
     // Its signal not taken yet: no second one (a real-time signal would queue), an overrun.
@@ -145,8 +150,10 @@ static int expire(Timer *timer, int32_t id, int64_t now, Firing *firing) {
     timer->queued = 1;
     timer->overrun += missed;
     *firing = (Firing){.info = {.ssi_signo = (uint32_t)timer->signo, .ssi_code = LINUX_SI_TIMER, .ssi_tid = (uint32_t)id,
-                                .ssi_int = (int32_t)timer->value, .ssi_ptr = timer->value},
-                       .tid = timer->notify == SIGEV_THREAD_ID_ ? timer->tid : 0, .timer = id};
+                                .ssi_int = (int32_t)timer->value, .ssi_ptr = timer->value,
+                                .timer_arming = timer->arming},
+                       .tid = timer->notify == SIGEV_THREAD_ID_ ? timer->tid : 0, .timer = id,
+                       .arming = timer->arming};
     return 1;
 }
 
@@ -178,7 +185,8 @@ static int pending_in(const KernelSignalQueue *queue, int signo) {
 }
 
 // Posts what expired, holding the process's SIGNAL locks (the host's lock where the host locks for
-// itself) as a system call would.
+// itself) as a system call would. Each is posted under the timers' lock, and only if its timer was
+// not set again since it expired: a timer stopped or deleted meanwhile posts nothing.
 static void post_all(KernelTimers *timers, const Firing *firings, size_t count) {
     KernelTask *self = &timers->service;
     KernelProcess *process = self->process;
@@ -187,6 +195,12 @@ static void post_all(KernelTimers *timers, const Firing *firings, size_t count) 
     for (size_t index = 0; index < count; ++index) {
         const Firing *firing = &firings[index];
         int signo = (int)firing->info.ssi_signo;
+        Timer *timer = firing->timer < 0 ? &timers->real : &timers->posix[firing->timer];
+        kernel_mutex_lock(&timers->lock);
+        if (timer->arming != firing->arming) {
+            kernel_mutex_unlock(&timers->lock);
+            continue;
+        }
         KernelTask *to = NULL;
         if (firing->tid) {
             for (KernelTask *task = process->tasks; task && !to; task = task->next_task)
@@ -200,11 +214,8 @@ static void post_all(KernelTimers *timers, const Firing *firings, size_t count) 
             pending = pending_in(&process->shared_pending, signo) || (to && pending_in(&to->pending, signo));
         }
         // Dropped (ignored, its thread gone, no room): the timer may post again at its next expiry.
-        if (!pending && firing->timer >= 0) {
-            kernel_mutex_lock(&timers->lock);
-            timers->posix[firing->timer].queued = 0;
-            kernel_mutex_unlock(&timers->lock);
-        }
+        if (!pending && firing->timer >= 0) timer->queued = 0;
+        kernel_mutex_unlock(&timers->lock);
     }
     kernel_lock_release(self);
 }
@@ -297,7 +308,8 @@ static void itimer_get_locked(KernelTimers *timers, GuestItimerval *out) {
 }
 
 static int itimer_set_locked(KernelTimers *timers, int64_t value, int64_t interval) {
-    timers->real = (Timer){.clock = KERNEL_CLOCK_MONOTONIC, .notify = SIGEV_SIGNAL_, .signo = SIGALRM_};
+    timers->real = (Timer){.clock = KERNEL_CLOCK_MONOTONIC, .notify = SIGEV_SIGNAL_, .signo = SIGALRM_,
+                           .arming = timers->real.arming + 1};
     if (!value) return 0;
     timers->real.expires = add_saturated(kernel_clock_monotonic_ns(), value);
     timers->real.interval = interval;
@@ -428,7 +440,8 @@ int64_t kernel_sys_timer_create(KernelTask *task, uint64_t clock, uint64_t event
     }
     // Without a sigevent: SIGALRM, its si_value the timer's id.
     timers->posix[id] = (Timer){.used = 1, .notify = (uint8_t)sigevent.notify, .clock = base, .signo = sigevent.signo,
-                                .tid = sigevent.tid, .value = given ? sigevent.value : (uint64_t)id};
+                                .tid = sigevent.tid, .value = given ? sigevent.value : (uint64_t)id,
+                                .arming = timers->posix[id].arming + 1};
     kernel_mutex_unlock(&timers->lock);
     int32_t out = id;
     if (guest_copy_out(process->memory, created, &out, sizeof(out))) {
@@ -461,6 +474,7 @@ int64_t kernel_sys_timer_settime(KernelTask *task, uint64_t id, uint64_t flags, 
     timer->overrun = 0;
     timer->expires = 0;
     timer->interval = 0;
+    ++timer->arming;
     if (expiry) {
         timer->interval = timespec_ns(next.interval);
         timer->expires = flags & TIMER_ABSTIME_ ? expiry : add_saturated(clock_now(timer->clock), expiry);
@@ -494,24 +508,28 @@ int64_t kernel_sys_timer_delete(KernelTask *task, uint64_t id) {
     KernelTimers *timers;
     Timer *timer = posix_locked(task->process, id, &timers);
     if (!timer) return -LINUX_EINVAL;
-    // A signal it posted stays pending, as Linux leaves it.
-    *timer = (Timer){0};
+    // A signal it posted stays pending, and is dropped when taken (kernel_timer_taken), as Linux's.
+    *timer = (Timer){.arming = timer->arming + 1};
     kernel_mutex_unlock(&timers->lock);
     return 0;
 }
 
-void kernel_timer_taken(KernelProcess *process, LinuxSignalfdSiginfo *info) {
-    if (info->ssi_code != LINUX_SI_TIMER) return;
+int kernel_timer_taken(KernelProcess *process, LinuxSignalfdSiginfo *info) {
+    if (info->ssi_code != LINUX_SI_TIMER) return 1;
+    uint32_t arming = info->timer_arming;
+    info->timer_arming = 0;
     KernelTimers *timers;
     Timer *timer = posix_locked(process, info->ssi_tid, &timers);
-    if (!timer) return;
-    if (timer->queued) {
+    if (!timer) return 0; // deleted, or gone with an exec
+    int current = timer->arming == arming;
+    if (current && timer->queued) {
         timer->last_overrun = (uint32_t)timer->overrun;
         info->ssi_overrun = timer->last_overrun;
         timer->overrun = 0;
         timer->queued = 0;
     }
     kernel_mutex_unlock(&timers->lock);
+    return current;
 }
 
 // ---- The process's life ---------------------------------------------------------------------------
@@ -571,7 +589,7 @@ void kernel_timers_on_exec(KernelProcess *process) {
     KernelTimers *timers = __atomic_load_n(&process->timers, __ATOMIC_ACQUIRE);
     if (!timers) return;
     kernel_mutex_lock(&timers->lock);
-    memset(timers->posix, 0, sizeof(timers->posix));
+    for (int id = 0; id < KERNEL_TIMERS_MAX; ++id) timers->posix[id] = (Timer){.arming = timers->posix[id].arming + 1};
     kernel_mutex_unlock(&timers->lock);
 }
 

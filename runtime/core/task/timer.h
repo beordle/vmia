@@ -39,8 +39,10 @@ int64_t kernel_sys_timer_delete(struct KernelTask *task, uint64_t id);
 
 // A signal of one of the process's POSIX timers (SI_TIMER) leaves its queue for the guest (signal
 // delivery, sigtimedwait, a signalfd read): its si_overrun is the expiries it missed since it was
-// posted, which timer_getoverrun reports from now on, and the timer may post again.
-void kernel_timer_taken(struct KernelProcess *process, LinuxSignalfdSiginfo *info);
+// posted, which timer_getoverrun reports from now on, and the timer may post again. 0: the signal
+// is of a setting the timer no longer has (set again, deleted, an exec since), and is dropped, as
+// Linux drops it (its si_sys_private sequence): sigpending saw it, no one takes it.
+int kernel_timer_taken(struct KernelProcess *process, LinuxSignalfdSiginfo *info);
 
 // The process in a fork child that the host's fork copied: it has no timers, and no timer thread.
 void kernel_timers_forked(struct KernelProcess *process);

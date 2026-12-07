@@ -629,12 +629,14 @@ uint64_t kernel_signal_deliverable(const KernelTask *task) {
 }
 
 // The signal in `wanted` the thread takes next: its own before the process's, each the
-// lowest-numbered first, as Linux takes them. A POSIX timer's says what its timer missed since.
+// lowest-numbered first, as Linux takes them. A POSIX timer's says what its timer missed since; one
+// of a setting the timer no longer has is dropped (kernel_timer_taken).
 static int take_signal(KernelTask *task, uint64_t wanted, LinuxSignalfdSiginfo *info) {
-    int signal = kernel_signal_queue_take(&task->pending, wanted, info);
-    if (!signal) signal = kernel_signal_queue_take(&task->process->shared_pending, wanted, info);
-    if (signal) kernel_timer_taken(task->process, info);
-    return signal;
+    for (;;) {
+        int signal = kernel_signal_queue_take(&task->pending, wanted, info);
+        if (!signal) signal = kernel_signal_queue_take(&task->process->shared_pending, wanted, info);
+        if (!signal || kernel_timer_taken(task->process, info)) return signal;
+    }
 }
 
 // ---- Delivery -----------------------------------------------------------------------------------

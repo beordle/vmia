@@ -65,6 +65,8 @@ int (*start)(void (*run)(void *argument), void *argument);
 1. 在锁内算出这次到期要发的信号（目标、siginfo），更新 `expires`（周期定时器跳过已错过的周期，把错过的次数加进 `overrun`，与 Linux 的 `hrtimer_forward` 相同）；
 2. 放锁，取 `KSYS_LOCK_SIGNAL`（线程有一个只属于它的 `KernelTask`，`process` 指向本进程，与 Linux worker 的 SIGIO 监视线程一样），投递，放锁。
 
+每个定时器有一个设置代数（`Timer.arming`）：`timer_create`、`timer_settime`、`setitimer`、`timer_delete`、exec 各加一。第 2 步在定时器锁下核对代数再投递，所以在第 1 步和第 2 步之间被停止、重设或删除的定时器不会再投递；Linux 在定时器自己的锁下投递，没有这个间隙。POSIX 定时器的信号带着代数（siginfo 的内部字段 `timer_arming`，对应 Linux 的 `si_sys_private`）。取信号时（`kernel_timer_taken`：信号递送、`sigtimedwait`、读 signalfd），代数不是定时器当前的就丢弃再取下一个。和 Linux 6.18 一样：重设或删除之后，旧信号仍出现在 `sigpending` 里，但没人取得到。
+
 投递在 core 里完成（`kernel_signal_post`），不经宿主的 `send_signal`：信号是本进程内核产生的，和 `SIGCHLD`（`kernel_signal_post_child`）一样由 core 挑接收线程——进程级的给第一个不屏蔽它的线程，都屏蔽就给第一个；`SIGEV_THREAD_ID` 给那个线程，线程已不在则丢弃。打断线程用已有的 `HostThread.interrupt`。
 
 ### 2.3 信号和溢出
@@ -101,10 +103,10 @@ int (*start)(void (*run)(void *argument), void *argument);
 | `setitimer` | 38 / 103 | `MMR` | 旧值同 `getitimer`；`it_value` 为 0 停止；`it_interval` 规整到微秒 |
 | `alarm` | 37 / — | `MMR` | `setitimer(ITIMER_REAL)` 的秒数形式，返回值按 Linux `alarm_setitimer` 取整 |
 | `timer_create` | 222 / 107 | `SIGNAL` | `sevp` 为空时 `SIGEV_SIGNAL`、`SIGALRM`、`si_value` 为编号；`SIGEV_THREAD_ID` 的线程须是本进程的，否则 `EINVAL` |
-| `timer_settime` | 223 / 110 | `SIGNAL` | `TIMER_ABSTIME`；旧值；清 `queued` 和 `overrun` |
+| `timer_settime` | 223 / 110 | `SIGNAL` | `TIMER_ABSTIME`；旧值；清 `queued` 和 `overrun`；旧设置投递的信号在取出时丢弃 |
 | `timer_gettime` | 224 / 108 | `SIGNAL` | 剩余时间（已过期的一次性定时器为 0） |
 | `timer_getoverrun` | 225 / 109 | `SIGNAL` | `last_overrun`，上限 `DELAYTIMER_MAX`（`INT_MAX`） |
-| `timer_delete` | 226 / 111 | `SIGNAL` | 已投递的信号留在队列里，按 Linux |
+| `timer_delete` | 226 / 111 | `SIGNAL` | 已投递的信号留在队列里（`sigpending` 看得到），取出时丢弃，按 Linux |
 
 各宿主原来的 `GUEST_ITIMER` 操作、`KernelRealItimer` 和它的实现（`host/posix/interval_timer.c`、`host/win32/interval_timer.c`）删除：core 直接回答。`getrusage`、`times` 仍按宿主的用量（`GuestHost.usage`）在 core 回答，不变。
 
