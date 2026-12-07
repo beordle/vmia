@@ -47,7 +47,8 @@ uint64_t kernel_signal_swap_mask(KernelTask *task, uint64_t mask);
 // EINTR; then it stays in force until the signals it let in are delivered (kernel_syscall_exit),
 // whose handlers' frames hold the thread's own (restore_saved_sigmask_unless). Given back at once,
 // a signal the wait let in would stay pending and blocked, and the next wait would end at once
-// for it again: GNU make's jobserver loop (pselect6 with SIGCHLD let in) spun so.
+// for it again: GNU make's jobserver loop (pselect6 with SIGCHLD let in) spun so. A call that
+// parks (core/event/park.h) keeps the mask in force while it waits and when it runs again.
 void kernel_signal_wait_mask_begin(KernelTask *task, uint64_t mask);
 void kernel_signal_wait_mask_end(KernelTask *task, int64_t result);
 

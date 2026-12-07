@@ -276,6 +276,11 @@ static int delivers(const KernelProcess *process) {
 }
 
 void kernel_signal_wait_mask_begin(KernelTask *task, uint64_t mask) {
+    // A call that parked and runs again (core/event/park.h) has the thread's own saved already.
+    if (task->has_saved_mask) {
+        kernel_signal_swap_mask(task, mask);
+        return;
+    }
     task->saved_mask = kernel_signal_swap_mask(task, mask);
     task->has_saved_mask = 1;
     kernel_observe_exit(task, KERNEL_EXIT_STATE); // the mask comes back as the call returns
@@ -283,6 +288,8 @@ void kernel_signal_wait_mask_begin(KernelTask *task, uint64_t mask) {
 
 void kernel_signal_wait_mask_end(KernelTask *task, int64_t result) {
     if (!task->has_saved_mask) return;
+    // A parked call waits with the mask it took, and ends it when it runs again.
+    if (result == KERNEL_PARK) return;
     // Without delivery (no host signals, or no registers) nothing would give it back later.
     if (result == -LINUX_EINTR && task->regs && delivers(task->process)) return;
     kernel_signal_swap_mask(task, task->saved_mask);

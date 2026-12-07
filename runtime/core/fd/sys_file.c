@@ -2109,7 +2109,14 @@ int kernel_files_handles(GuestOperation op) {
 int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, GuestOperation op,
                                const uint64_t args[6]) {
     switch (op) {
-    case GUEST_OPENAT: return sys_openat(files, memory, args);
+    case GUEST_OPENAT: {
+        // An open has made nothing when it waits: for the other end of a FIFO, which parks
+        // (core/event/park.h).
+        int was_open = kernel_park_open(kernel_current);
+        int64_t result = sys_openat(files, memory, args);
+        kernel_park_close(kernel_current, was_open);
+        return result;
+    }
     case GUEST_FSTAT: return sys_fstat(files, memory, args);
     case GUEST_STATAT: return sys_statat(files, memory, args);
     case GUEST_STATX: return sys_statx(files, memory, args);
