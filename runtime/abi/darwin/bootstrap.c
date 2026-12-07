@@ -40,7 +40,7 @@ static enum DarwinDisplayService display_service(const char *name) {
 }
 
 int darwin_bootstrap_lookup_request(const void *message, size_t size,
-                                    uint32_t bootstrap, enum DarwinDisplayService *service) {
+                                    uint32_t bootstrap, const char **name, enum DarwinDisplayService *service) {
     enum { COMPLEX_PREFIX = 40, XPC_PREFIX = 20 };
     const unsigned char *data = message;
     if (size < COMPLEX_PREFIX + XPC_PREFIX || size > DARWIN_BOOTSTRAP_MESSAGE_MAX) return 0;
@@ -71,7 +71,8 @@ int darwin_bootstrap_lookup_request(const void *message, size_t size,
             pos += 4;
             if (!length || length > 128 || aligned(length) > xpc_size - pos ||
                 memchr(xpc + pos, 0, length) != xpc + pos + length - 1) return 0;
-            *service = display_service((const char *)xpc + pos);
+            *name = (const char *)xpc + pos;
+            *service = display_service(*name);
             have_name = 1;
             pos += aligned(length);
         } else if (type == XPC_MACH_SEND && !strcmp(key, "domain-port")) {

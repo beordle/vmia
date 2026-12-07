@@ -498,7 +498,6 @@ static int darwin_auditon(KernelTask *task, const DarwinHost *darwin, const uint
 }
 
 static uint64_t darwin_process_identity(KernelProcessTable *table, int32_t pid);
-static uint32_t darwin_pid_version(uint64_t identity);
 
 static void darwin_audit_token(KernelTask *task, uint32_t token[8]) {
     DarwinAuditInfo info = darwin_audit_info(task);
@@ -510,7 +509,7 @@ static void darwin_audit_token(KernelTask *task, uint32_t token[8]) {
     token[4] = (uint32_t)kernel_sys_getid(task, KERNEL_GETGID);
     token[5] = (uint32_t)kernel_getpid(task);
     token[6] = (uint32_t)info.session;
-    token[7] = darwin_pid_version(darwin_process_identity(table, task->process->pid));
+    token[7] = kernel_darwin_pid_version(darwin_process_identity(table, task->process->pid));
 }
 
 static DarwinPort *darwin_port_at(DarwinAbiState *state, size_t index) {
@@ -1990,15 +1989,11 @@ static uint64_t darwin_process_identity(KernelProcessTable *table, int32_t pid) 
     return (uint32_t)pid;
 }
 
-static uint32_t darwin_pid_version(uint64_t identity) {
-    return identity ? (uint32_t)((identity - 1) % INT32_MAX) + 1 : 0;
-}
-
 static int darwin_activity_ids(KernelTask *task, const uint64_t args[8]) {
     DarwinAbiState *state = &task->process->darwin;
     if (args[0] != DARWIN_TASK_SELF) return DARWIN_MACH_SEND_INVALID_DEST;
     if (!args[1] || args[1] > UINT32_MAX - state->last_activity_id) return DARWIN_KERN_INVALID_ARGUMENT;
-    uint32_t version = darwin_pid_version(darwin_process_identity(kernel_cred_table(task->process), task->process->pid));
+    uint32_t version = kernel_darwin_pid_version(darwin_process_identity(kernel_cred_table(task->process), task->process->pid));
     uint64_t first = ((uint64_t)version << 32) | (state->last_activity_id + 1);
     if (guest_copy_out(task->process->memory, args[2], &first, sizeof(first))) return DARWIN_KERN_INVALID_ADDRESS;
     state->last_activity_id += (uint32_t)args[1];
@@ -2068,8 +2063,8 @@ static int64_t darwin_proc_info(KernelTask *task, const GuestHost *host, const u
     }
     DarwinProcBsdUniqueInfo info = {.unique = {.identity = record.identity}};
     if (record.parent || visible != 1) info.unique.parent_identity = record.darwin_parent_identity;
-    info.unique.version = (int32_t)darwin_pid_version(info.unique.identity);
-    info.unique.parent_version = (int32_t)darwin_pid_version(info.unique.parent_identity);
+    info.unique.version = (int32_t)kernel_darwin_pid_version(info.unique.identity);
+    info.unique.parent_version = (int32_t)kernel_darwin_pid_version(info.unique.parent_identity);
     memcpy(info.unique.executable_uuid, record.darwin_executable_uuid, sizeof(info.unique.executable_uuid));
 
     if (args[2] != UNIQUE_ID) {
@@ -2155,20 +2150,25 @@ static int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin, uint
     if (sent > sizeof(message)) return DARWIN_KERN_INVALID_ARGUMENT;
     if (guest_copy_in(memory, address, message, sent)) return DARWIN_KERN_INVALID_ADDRESS;
     enum DarwinDisplayService service;
-    if (!darwin_bootstrap_lookup_request(message, sent, DARWIN_BOOTSTRAP, &service))
+    const char *name;
+    if (!darwin_bootstrap_lookup_request(message, sent, DARWIN_BOOTSTRAP, &name, &service))
         return DARWIN_KERN_NOT_SUPPORTED;
 
+    KernelProcessTable *table = kernel_cred_table(task->process);
+    uint32_t pid = (uint32_t)kernel_getpid(task);
+    int decision = kernel_ptable_check_darwin_sandbox(table, task->process->pid, (int32_t)pid, -1,
+                                                     DARWIN_SANDBOX_NAME_GLOBAL, name);
     uint32_t endpoint = 0;
     int status = DARWIN_BOOTSTRAP_UNKNOWN_SERVICE;
-    if (service && darwin_display_bridge_allowed(task) && darwin->display_service_lookup && darwin->service_release)
+    if (decision && decision != -LINUX_ENOSYS) status = DARWIN_BOOTSTRAP_NOT_PRIVILEGED;
+    else if (service && darwin_display_bridge_allowed(task) && darwin->display_service_lookup && darwin->service_release)
         status = darwin->display_service_lookup(service, &endpoint);
     DarwinPort *port = NULL;
     if (!status) {
         port = darwin_import_service(state, darwin, service, endpoint);
         if (!port) return DARWIN_KERN_NO_SPACE;
     }
-    uint32_t pid = (uint32_t)kernel_getpid(task);
-    uint32_t version = darwin_pid_version(darwin_process_identity(kernel_cred_table(task->process), task->process->pid));
+    uint32_t version = kernel_darwin_pid_version(darwin_process_identity(table, task->process->pid));
     size_t size = darwin_bootstrap_lookup_reply(message, reply->name, reply->sequence, pid, version,
                                                port ? port->name : DARWIN_MACH_PORT_NULL, status);
     int result = capacity < size ? 0x10004004 : // MACH_RCV_TOO_LARGE
@@ -3341,45 +3341,41 @@ static int darwin_sandbox_apply(KernelTask *task, uint64_t address) {
     if (!request.size || request.size > DARWIN_SANDBOX_PROFILE_MAX) return -LINUX_EINVAL;
     if (!!request.container != !!request.container_size || request.container_size > DARWIN_PATH_MAX)
         return -LINUX_EINVAL;
+    if (request.container) return -LINUX_EOPNOTSUPP;
+    if (request.size > KERNEL_DARWIN_SANDBOX_BYTES) return -LINUX_E2BIG;
     uint8_t *bytes = malloc((size_t)request.size);
     if (!bytes) return -LINUX_ENOMEM;
-    DarwinSandboxProfile profile;
     int result = guest_copy_in(memory, request.bytecode, bytes, (size_t)request.size);
-    if (!result) result = darwin_sandbox_profile_decode(bytes, (size_t)request.size, &profile);
+    if (!result)
+        result = kernel_ptable_install_darwin_sandbox(kernel_cred_table(task->process), task->process->pid,
+                                                     bytes, (size_t)request.size);
     free(bytes);
-    // Profile validation is independent of installing enforcement on the process.
-    return result ? result : -LINUX_ENOSYS;
+    return result;
 }
 
 static int darwin_sandbox_check(KernelTask *task, uint64_t address) {
     const GuestMemory *memory = task->process->memory;
     DarwinSandboxQuery request;
     if (guest_copy_in(memory, address, &request, sizeof(request))) return -LINUX_EFAULT;
-    if (!request.operation || !darwin_sandbox_is_name_filter(request.filter)) return -LINUX_ENOSYS;
-    char operation[64];
-    int error = guest_copy_string(memory, request.operation, operation, sizeof(operation));
-    if (error) return error;
-    if (strcmp(operation, "mach-lookup")) return -LINUX_ENOSYS;
     if (!request.pid || request.pid > INT32_MAX || request.pid_version > INT32_MAX) return -LINUX_ESRCH;
-    int32_t pid = (int32_t)request.pid;
-    KernelProcessTable *table = kernel_cred_table(task->process);
-    uint64_t identity;
-    if (table) {
-        KernelPidRecord process;
-        error = kernel_ptable_visible_process(table, task->process->pid, pid, 0, NULL, &process);
-        if (error) return error;
-        identity = process.identity;
-    } else {
-        if (pid != kernel_getpid(task)) return -LINUX_ESRCH;
-        identity = darwin_process_identity(NULL, task->process->pid);
-    }
-    if ((request.flags & DARWIN_SANDBOX_CHECK_AUDIT) && request.pid_version != darwin_pid_version(identity))
-        return -LINUX_ESRCH;
     char name[256];
-    error = guest_copy_string(memory, request.argument, name, sizeof(name));
-    if (error) return error;
-    // The decision is only written once the target has a policy the core can enforce.
-    return -LINUX_ENOSYS;
+    if (request.operation) {
+        if (!darwin_sandbox_is_name_filter(request.filter)) return -LINUX_ENOSYS;
+        char operation[64];
+        int error = guest_copy_string(memory, request.operation, operation, sizeof(operation));
+        if (error) return error;
+        if (strcmp(operation, "mach-lookup")) return -LINUX_ENOSYS;
+        error = guest_copy_string(memory, request.argument, name, sizeof(name));
+        if (error) return error;
+    } else if (request.filter || request.argument) {
+        return -LINUX_EINVAL;
+    }
+    int32_t version = request.flags & DARWIN_SANDBOX_CHECK_AUDIT ? (int32_t)request.pid_version : -1;
+    int result = kernel_ptable_check_darwin_sandbox(kernel_cred_table(task->process), task->process->pid,
+        (int32_t)request.pid, version, (unsigned)request.filter, request.operation ? name : NULL);
+    if (result < 0) return result;
+    uint64_t decision = (uint64_t)result;
+    return guest_copy_out(memory, request.decision, &decision, sizeof(decision));
 }
 
 static int darwin_mac_syscall(KernelTask *task, const GuestHost *host, const uint64_t args[8]) {

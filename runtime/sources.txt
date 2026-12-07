@@ -125,6 +125,7 @@ core/instance/broker.c
 abi/cpu_model.c
 abi/isa_policy.c
 abi/signal_layout.c
+abi/darwin/sandbox.c
 
 # What tests need beyond the sections they test.
 [test-support]
@@ -228,7 +229,6 @@ abi/aarch64/signal_frame.c
 abi/darwin/bootstrap.c
 abi/darwin/macho.c
 abi/darwin/cache.c
-abi/darwin/sandbox.c
 core/task/darwin_program.c
 core/task/darwin_syscall.c
 core/task/darwin_workqueue.c

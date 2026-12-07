@@ -103,7 +103,7 @@ int darwin_child_cpu_times(int broker, pid_t child, DarwinChildCpuTimes *times) 
 }
 
 // Format on the trusted side before the descriptor is offered to any worker.
-static int create_shared(int *fd, int external_darwin_root) {
+static int create_shared(int *fd, int external_darwin_root, unsigned sandbox_schema) {
     int64_t handle;
     int error = host_memory_create(sizeof(KernelInstanceShared), &handle);
     if (error) return error;
@@ -114,6 +114,7 @@ static int create_shared(int *fd, int external_darwin_root) {
         error = kernel_local_instance_init(format, shared, 1, NULL, NULL, NULL);
         if (!error) {
             if (external_darwin_root) shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_EXTERNAL_ROOT;
+            shared->processes.darwin_sandbox_schema = sandbox_schema;
             kernel_local_instance_destroy(format);
         }
         free(format);
@@ -161,14 +162,14 @@ int instance_jobs_camera(InstanceJobs *jobs, int present) {
     return error == -LINUX_EBUSY ? EBUSY : error ? EIO : 0;
 }
 
-int instance_jobs_init(InstanceJobs *instance, int external_darwin_root) {
+int instance_jobs_init(InstanceJobs *instance, int external_darwin_root, unsigned sandbox_schema) {
     *instance = (InstanceJobs){.events = kqueue(), .next_terminal = 1, .shared_fd = -1};
     if (instance->events < 0) return errno;
     if (fcntl(instance->events, F_SETFD, FD_CLOEXEC)) return errno;
     instance->records = calloc(1, sizeof(*instance->records));
     instance->holds = calloc(1, sizeof(*instance->holds));
     if (!instance->records || !instance->holds) return ENOMEM;
-    int error = create_shared(&instance->shared_fd, external_darwin_root);
+    int error = create_shared(&instance->shared_fd, external_darwin_root, sandbox_schema);
     if (error) {
         return error == -LINUX_ENOMEM ? ENOMEM : EIO;
     }

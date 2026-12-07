@@ -1,4 +1,5 @@
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libproc.h>
@@ -8,6 +9,7 @@
 #include <mach/task_policy.h>
 #include <pthread.h>
 #include <spawn.h>
+#include <servers/bootstrap.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdatomic.h>
@@ -15,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/wait.h>
@@ -35,6 +38,7 @@ extern int proc_set_dirty(pid_t pid, bool dirty);
 extern int proc_get_dirty(pid_t pid, uint32_t *flags);
 extern int proc_clear_dirty(pid_t pid, uint32_t flags);
 extern int sandbox_check_by_audit_token(audit_token_t token, const char *operation, int filter, ...);
+extern int sandbox_check(pid_t pid, const char *operation, int filter, ...);
 extern int __mac_syscall(const char *policy, int call, void *request);
 
 // The public Mach headers omit TASK_ACCESS_PORT.
@@ -326,9 +330,83 @@ static int verify_peer_process(pid_t pid, const audit_token_t *audit) {
 static int verify_sandbox_apply_validation(void) {
     unsigned char bytecode[32] = {[2] = 1, [4] = 1, [24] = 1, [25] = 5};
     DarwinSandboxApply request = {.bytecode = (uintptr_t)bytecode, .size = sizeof(bytecode)};
-    if (__mac_syscall("Sandbox", DARWIN_SANDBOX_APPLY_PROFILE, &request) != -1 || errno != ENOSYS) return 1;
+    if (__mac_syscall("Sandbox", DARWIN_SANDBOX_APPLY_PROFILE, &request) != -1 || errno != ENOTSUP) return 1;
     bytecode[16] = 1;
     return __mac_syscall("Sandbox", DARWIN_SANDBOX_APPLY_PROFILE, &request) != -1 || errno != EINVAL;
+}
+
+static const char blocked_service[] = "org.vmia.sandbox.blocked";
+static const char allowed_service[] = "org.vmia.sandbox.allowed";
+
+// The Apple compiler adds implicit rules for these three guest operations.
+#define MACH_ONLY_POLICY "(version 1) (allow default) (allow file-write-setugid job-creation system-kas-info)"
+
+static int verify_sandbox_queries(pid_t pid) {
+    return sandbox_check(pid, NULL, 0) != 1 ||
+           sandbox_check(pid, "mach-lookup", 2, blocked_service) != 1 ||
+           sandbox_check(pid, "mach-lookup", 2, allowed_service) != 0;
+}
+
+static int verify_sandbox_lookup(void) {
+    mach_port_t port;
+    return bootstrap_look_up(bootstrap_port, blocked_service, &port) != BOOTSTRAP_NOT_PRIVILEGED ||
+           bootstrap_look_up(bootstrap_port, allowed_service, &port) != BOOTSTRAP_UNKNOWN_SERVICE;
+}
+
+static int verify_sandbox_child_policy(pid_t child) {
+    DarwinProcBsdUniqueInfo info;
+    if (verify_sandbox_queries(child) ||
+        proc_pidinfo(child, PROC_PID_BSD_WITH_UNIQUE_ID, 0, &info, sizeof(info)) != sizeof(info)) return 1;
+    audit_token_t token = {.val = {[5] = (uint32_t)child, [7] = (uint32_t)info.unique.version}};
+    if (sandbox_check_by_audit_token(token, "mach-lookup", 2, blocked_service) != 1 ||
+        sandbox_check_by_audit_token(token, "mach-lookup", 2, allowed_service) != 0) return 1;
+    token.val[7] = token.val[7] == 1 ? 2 : 1;
+    return sandbox_check_by_audit_token(token, "mach-lookup", 2, allowed_service) != -1 || errno != ESRCH;
+}
+
+static int verify_sandbox_enforcement(const char *path) {
+    struct SandboxProfile { char *builtin; const unsigned char *data; size_t size; };
+    void *library = dlopen("/usr/lib/libsandbox.1.dylib", RTLD_LAZY);
+    if (!library) return 1;
+    struct SandboxProfile *(*compile_profile)(const char *, void *, char **) =
+        dlsym(library, "sandbox_compile_string");
+    int (*apply_profile)(struct SandboxProfile *) = dlsym(library, "sandbox_apply");
+    void (*free_profile)(struct SandboxProfile *) = dlsym(library, "sandbox_free_profile");
+    if (!compile_profile || !apply_profile || !free_profile) return 1;
+    static const char source[] = MACH_ONLY_POLICY " (deny mach-lookup (global-name \"org.vmia.sandbox.blocked\"))";
+    char *error = NULL;
+    struct SandboxProfile *profile = compile_profile(source, NULL, &error);
+    if (!profile) return 1;
+    int result = apply_profile(profile);
+    free_profile(profile);
+    if (result || verify_sandbox_queries(getpid()) || verify_sandbox_lookup()) return 1;
+
+    profile = compile_profile(MACH_ONLY_POLICY, NULL, &error);
+    if (!profile) return 1;
+    result = apply_profile(profile);
+    int apply_errno = errno;
+    free_profile(profile);
+    if (result != -1 || apply_errno != EPERM || verify_sandbox_queries(getpid())) return 1;
+
+    atomic_int *gate = mmap(NULL, sizeof(*gate), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+    if (gate == MAP_FAILED) return 1;
+    atomic_init(gate, 0);
+    pid_t child = fork();
+    if (child < 0) {
+        munmap(gate, sizeof(*gate));
+        return 1;
+    }
+    if (!child) {
+        if (verify_sandbox_queries(getpid())) _exit(1);
+        while (!atomic_load_explicit(gate, memory_order_acquire)) {}
+        execl(path, path, "sandbox-child", (char *)NULL);
+        _exit(2);
+    }
+    result = verify_sandbox_child_policy(child);
+    atomic_store_explicit(gate, 1, memory_order_release);
+    munmap(gate, sizeof(*gate));
+    int status;
+    return waitpid(child, &status, 0) != child || status || result;
 }
 
 static int verify_port_exec(char *path, int bootstrap) {
@@ -499,6 +577,7 @@ static int verify_port_set(void) {
 
 int main(int argc, char **argv) {
     if (argc == 2) {
+        if (!strcmp(argv[1], "sandbox-child")) return verify_sandbox_queries(getpid()) || verify_sandbox_lookup();
         if (!strcmp(argv[1], "bootstrap-proxy")) return bootstrap_proxy(argv[0]);
         if (!strcmp(argv[1], "bootstrap-client")) return bootstrap_client();
         return registered_port_client();
@@ -553,6 +632,7 @@ int main(int argc, char **argv) {
     if (task_policy_get(mach_task_self(), TASK_BASE_QOS_POLICY, (task_policy_t)&readback, &count, &defaults) ||
         count != TASK_QOS_POLICY_COUNT || readback.task_latency_qos_tier != qos.task_latency_qos_tier ||
         readback.task_throughput_qos_tier != qos.task_throughput_qos_tier) return 14;
+    if (verify_sandbox_enforcement(argv[0])) return 19;
     static const char result[] = "Darwin child wrote this\n";
     return write(9, result, sizeof(result) - 1) != sizeof(result) - 1;
 }

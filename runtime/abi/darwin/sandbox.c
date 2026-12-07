@@ -92,6 +92,54 @@ static int match_name(const uint8_t *code, size_t size, const char *name, size_t
     return -LINUX_EINVAL;
 }
 
+static int terminal_decision(const uint8_t *node) {
+    if (node[0] != TERMINAL || read16(node + 2) || read16(node + 4) || read16(node + 6))
+        return -LINUX_EOPNOTSUPP;
+    if (!node[1]) return 0;
+    return node[1] == 1 || node[1] == 5 ? 1 : -LINUX_EOPNOTSUPP;
+}
+
+static int check_name(const DarwinSandboxProfile *profile, const uint8_t *node, const char *name, size_t length) {
+    size_t offset = profile->data + read16(node + 2) * 8;
+    if (offset >= profile->size || profile->size - offset < 2) return -LINUX_EINVAL;
+    unsigned size = read16(profile->bytes + offset);
+    if (size > profile->size - offset - 2) return -LINUX_EINVAL;
+    return match_name(profile->bytes + offset + 2, size, name, length, (NameMatch){0, 1}, 0);
+}
+
+unsigned darwin_sandbox_mach_lookup_operation(unsigned schema) {
+    return schema == DARWIN_SANDBOX_MACOS_25A362 ? 95 : 0;
+}
+
+int darwin_sandbox_check_mach_profile(const DarwinSandboxProfile *profile, unsigned schema) {
+    enum { STORAGE_CLASS_MAP = 193 };
+    unsigned lookup = darwin_sandbox_mach_lookup_operation(schema);
+    if (!lookup || !profile->bytes || profile->operations != 195 || read16(profile->bytes)) return -LINUX_EOPNOTSUPP;
+    for (unsigned i = 0; i < profile->operations; ++i) {
+        if (i == lookup) continue;
+        unsigned node = read16(profile->bytes + HEADER_SIZE + i * 2);
+        int action = terminal_decision(profile->bytes + profile->nodes + node * NODE_SIZE);
+        // The compiler denies this platform-only classifier by default. VMIA cannot assign
+        // a vnode the storage classes produced by this mapping, so a plain deny is satisfied.
+        if (i == STORAGE_CLASS_MAP && action == 1) continue;
+        // Every other operation outside the installed hooks must allow unconditionally.
+        if (action) return -LINUX_EOPNOTSUPP;
+    }
+    for (unsigned i = 0; i < profile->node_count; ++i) {
+        const uint8_t *node = profile->bytes + profile->nodes + i * NODE_SIZE;
+        if (node[0] == TERMINAL) {
+            if (terminal_decision(node) < 0) return -LINUX_EOPNOTSUPP;
+            continue;
+        }
+        // The compiler emits these acyclic name graphs in forward order.
+        if (!darwin_sandbox_is_name_filter(node[1]) || read16(node + 4) <= i || read16(node + 6) <= i)
+            return -LINUX_EOPNOTSUPP;
+        int result = check_name(profile, node, "", 0);
+        if (result < 0) return result;
+    }
+    return 0;
+}
+
 int darwin_sandbox_name_decision(const DarwinSandboxProfile *profile, unsigned operation,
                                   unsigned filter, const char *name) {
     if (!profile->bytes || operation >= profile->operations || !darwin_sandbox_is_name_filter(filter))
@@ -100,22 +148,10 @@ int darwin_sandbox_name_decision(const DarwinSandboxProfile *profile, unsigned o
     size_t length = strlen(name);
     for (unsigned steps = 0; steps < profile->node_count; ++steps) {
         const uint8_t *node = profile->bytes + profile->nodes + index * NODE_SIZE;
-        if (node[0] == TERMINAL) {
-            if (read16(node + 2) || read16(node + 4) || read16(node + 6)) return -LINUX_EOPNOTSUPP;
-            if (!node[1]) return 0;
-            if (node[1] == 1 || node[1] == 5) return 1;
-            return -LINUX_EOPNOTSUPP;
-        }
+        if (node[0] == TERMINAL) return terminal_decision(node);
         if (!darwin_sandbox_is_name_filter(node[1])) return -LINUX_EOPNOTSUPP;
-        int match = 0;
-        if (node[1] == filter) {
-            size_t offset = profile->data + read16(node + 2) * 8;
-            if (offset >= profile->size || profile->size - offset < 2) return -LINUX_EINVAL;
-            unsigned size = read16(profile->bytes + offset);
-            if (size > profile->size - offset - 2) return -LINUX_EINVAL;
-            match = match_name(profile->bytes + offset + 2, size, name, length, (NameMatch){0, 1}, 0);
-            if (match < 0) return match;
-        }
+        int match = node[1] == filter ? check_name(profile, node, name, length) : 0;
+        if (match < 0) return match;
         index = read16(node + (match ? 4 : 6));
     }
     return -LINUX_EINVAL;

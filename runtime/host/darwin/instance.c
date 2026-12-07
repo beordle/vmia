@@ -402,7 +402,12 @@ static int serve_instance(const char *worker, const char *rootfs, const char *ho
                 error = local_namespace_expose(&local, "/tmp/vmia-tray", tray_sock);
         }
     }
-    if (!error) error = instance_jobs_init(&jobs, external_darwin_root);
+    if (!error) {
+        unsigned sandbox_schema = rootfs_darwin_sandbox_schema(&root);
+        error = instance_jobs_init(&jobs, external_darwin_root, sandbox_schema);
+        if (getenv("ELFRUN_TRACE"))
+            fprintf(stderr, "elfrun Darwin Sandbox schema=%u\n", sandbox_schema);
+    }
     jobs.serial = serial;
     if (!error && socketpair(AF_UNIX, SOCK_DGRAM, 0, broker)) error = errno;
     struct sigaction stop_signal = {.sa_handler = interrupt}, child_signal = {.sa_handler = SIG_DFL};

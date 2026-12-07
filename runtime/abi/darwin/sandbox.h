@@ -12,6 +12,7 @@ enum {
     DARWIN_SANDBOX_NAME_GLOBAL = 6,
     DARWIN_SANDBOX_NAME_LOCAL = 7,
     DARWIN_SANDBOX_NAME_XPC = 0x32,
+    DARWIN_SANDBOX_MACOS_25A362 = 1,
 };
 #define DARWIN_SANDBOX_CHECK_AUDIT UINT64_C(0x40000000)
 
@@ -31,6 +32,8 @@ typedef struct {
 } DarwinSandboxProfile;
 
 int darwin_sandbox_profile_decode(const uint8_t *bytes, size_t size, DarwinSandboxProfile *profile);
+unsigned darwin_sandbox_mach_lookup_operation(unsigned schema);
+int darwin_sandbox_check_mach_profile(const DarwinSandboxProfile *profile, unsigned schema);
 static inline int darwin_sandbox_is_name_filter(uint64_t type) {
     return type == DARWIN_SANDBOX_NAME_GLOBAL || type == DARWIN_SANDBOX_NAME_LOCAL ||
            type == DARWIN_SANDBOX_NAME_XPC;

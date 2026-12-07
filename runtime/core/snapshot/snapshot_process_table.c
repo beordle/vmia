@@ -122,6 +122,11 @@ void kernel_snapshot_put_process_table(SnapshotWriter *out, const KernelPidTable
         out->error = -LINUX_ENOTSUP;
         return;
     }
+    for (size_t i = 0; i < KERNEL_DARWIN_SANDBOX_SLOTS; ++i)
+        if (table->darwin_sandbox_policies[i].references) {
+            out->error = -LINUX_ENOTSUP;
+            return;
+        }
     uint32_t version = kernel_snapshot_process_table_version(table);
     snapshot_put_u32(out, table->standard_uid);
     snapshot_put_u32(out, table->standard_gid);
