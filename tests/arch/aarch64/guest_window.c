@@ -489,7 +489,7 @@ static void test_beyond_4g(void) {
 }
 
 // In a chunked window an address faults where its chunk has no slot: an entry of a page of the
-// table that is made (GUEST_WINDOW_NO_CHUNK, a host address that is not canonical), one of a page
+// table that is made (GUEST_WINDOW_NO_CHUNK, a host address that faults), one of a page
 // that is not, and the guard past the guest's addresses.
 static void test_no_chunk(void) {
     static const uint64_t addresses[] = {

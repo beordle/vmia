@@ -6,6 +6,7 @@
 #include "code_space.h"
 #include "translation.h"
 #include "watch.h"
+#include "../../arch/aarch64/access_decode.h"
 #include "../../arch/aarch64/store_decode.h"
 #include "core/util/sha256.h"
 #include "core/task/clock.h"
@@ -120,9 +121,21 @@ AArch64ShadowSpace *aarch64_shadow_init(const AArch64ShadowHost *host) {
     return engine;
 }
 
+// The guest window the engine's code is translated for, NULL for none (AArch64ShadowHost.window).
+static const GuestWindow *window_of(const AArch64ShadowSpace *engine) {
+    const GuestWindow *window = engine->host->window;
+    return window && guest_window_active(window) ? window : NULL;
+}
+
 void aarch64_shadow_thread_attach(AArch64ShadowSpace *engine, AArch64ThreadState *state) {
     state->engine = engine;
     state->table_base = (uintptr_t)engine->table;
+    const GuestWindow *window = window_of(engine);
+    if (window) {
+        // x27 (the trampolines load it from here): the base, or a chunked window's delta table.
+        state->window = window;
+        state->fixed_bias = guest_window_chunked(window) ? (uintptr_t)window->delta : window->base;
+    }
 }
 
 // Every thread's return stack forgets what it holds: the pinned threads' now, which may be running
@@ -166,9 +179,11 @@ static const ShadowLockOps lock_ops = {
     .lock = lock_engine, .unlock = unlock_engine, .wait = wait_engine, .wake = wake_engine,
 };
 
-static uintptr_t fixed_bias(AArch64ShadowSpace *engine) { return *engine->host->fixed_bias; }
+// A guest window holds what the low window of fixed programs would (AArch64ShadowHost.window).
+static uintptr_t fixed_bias(AArch64ShadowSpace *engine) { return window_of(engine) ? 0 : *engine->host->fixed_bias; }
 
 static int redirect_low_window(AArch64ShadowSpace *engine) {
+    if (window_of(engine)) return 0;
     return engine->host->redirect_low_window ? *engine->host->redirect_low_window : fixed_bias(engine) != 0;
 }
 
@@ -763,6 +778,8 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
         .fixed_bias = fixed_bias(engine), .redirect_low_window = redirect_low_window(engine),
         .immutable = immutable, .cpu = engine->host->cpu, .isa = engine->host->isa,
         .max_code_bytes = space->code_end - space->code,
+        .window = aarch64_shadow_window_mode(window_of(engine)),
+        .window_shift = window_of(engine) ? window_of(engine)->shift : 0,
     };
     ShadowTranslation self;
     shadow_translation_begin(&engine->translations, &self, unit, unit, unit + FN_CODE_SIZE);
@@ -1024,6 +1041,14 @@ uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t
     AArch64ShadowSpace *engine = state->engine;
     lock_engine(engine);
     aarch64_shadow_leave_locked(state);
+    // A fault the worker left here (aarch64_shadow_defer_fault), with the guest's registers in the
+    // state now: its address the guest's.
+    int fault = state->fault_signal;
+    if (fault) {
+        state->fault_signal = 0;
+        uint64_t address = aarch64_shadow_fault_address(engine, state, guest_pc, state->fault_address);
+        if (engine->host->fault) engine->host->fault(state, fault, state->fault_code, address);
+    }
     guest_pc = aarch64_shadow_safe_point(engine->host->task(state), state, guest_pc);
     uintptr_t shadow = aarch64_shadow_enter_locked(engine, state, guest_pc);
     engine->host->unlock();
@@ -1049,6 +1074,33 @@ uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_p
     if (kind == FN_TRAP_ILLEGAL)
         engine->host->fatal(guest_pc, guest_pc, LINUX_SIGILL_, "an instruction the guest's CPU lacks");
     engine->host->fatal(guest_pc, guest_pc, LINUX_SIGILL_, "unsupported instruction");
+}
+
+uint64_t aarch64_shadow_fault_address(AArch64ShadowSpace *engine, const AArch64ThreadState *state, uint64_t guest_pc,
+                                      uint64_t host_address) {
+    const GuestWindow *window = window_of(engine);
+    if (!window) return host_address;
+    int held = guest_window_holds(window, (uintptr_t)host_address);
+    uint64_t at = held ? guest_window_guest(window, (uintptr_t)host_address) : host_address;
+    // The byte that faulted, where the window holds the host's address: but a 4 GiB window's has
+    // lost the high half of the guest's.
+    if (held && aarch64_shadow_window_mode(window) != AARCH64_WINDOW_LINEAR_4G) return at;
+    // Else the address the instruction names, from the guest's registers (x18 and x26 to x28 are
+    // virtual; SP the host's).
+    const GuestMemory *memory = engine->host->memory;
+    uint32_t insn;
+    if (guest_memory_prefix(memory, (GuestAddress){guest_pc}, sizeof(insn), GUEST_EXEC) != sizeof(insn)) return at;
+    memcpy(&insn, guest_memory_data(memory, guest_pc), sizeof(insn));
+    AArch64StoreRegs regs = {.sp = aarch64_guest_sp(state)};
+    memcpy(regs.x, state->saved_x, sizeof(regs.x));
+    regs.x[18] = state->virt_x[0];
+    regs.x[26] = state->virt_x[1];
+    regs.x[27] = state->virt_x[2];
+    regs.x[28] = state->virt_x[3];
+    uint64_t named;
+    if (aarch64_access_address(insn, guest_pc, &regs, &named)) return at;
+    // A 4 GiB window's: the faulting byte's low half, the guest's high half.
+    return held ? (named & ~(uint64_t)UINT32_MAX) | (uint32_t)at : named;
 }
 
 static int find_guest_pc(AArch64ShadowSpace *engine, uintptr_t host_pc, uint64_t *guest_pc, int *in_bank, int exact) {
