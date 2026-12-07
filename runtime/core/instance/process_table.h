@@ -51,7 +51,7 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 22,
+    KERNEL_PID_TABLE_VERSION = 23,
     KERNEL_PROC_WATCHES = 1024,
     KERNEL_DARWIN_COALITION_TYPES = 2,
     KERNEL_DARWIN_COALITIONS = 4096,
@@ -266,12 +266,15 @@ typedef struct {
     uint64_t last_darwin_coalition;
     KernelDarwinCoalition darwin_coalitions[KERNEL_DARWIN_COALITIONS];
     unsigned darwin_sandbox_schema;
+    int32_t darwin_init;
+    uint64_t darwin_init_identity;
     KernelDarwinSandboxPolicy darwin_sandbox_policies[KERNEL_DARWIN_SANDBOX_SLOTS];
 } KernelPidTable;
 
 enum {
     KERNEL_PID_TABLE_SETUID = 1, // execve honors set-user-ID bits (--allow-setuid)
     KERNEL_PID_TABLE_DARWIN_EXTERNAL_ROOT = 2, // use Apple's network-root boot path for a broker-mounted root
+    KERNEL_PID_TABLE_DARWIN_BOOT = 4, // this instance expects a Darwin PID 1
 };
 
 // A change a parent hears about: wake its waits (`events`), and send it `info` when `signal`.
@@ -447,6 +450,7 @@ enum KernelDarwinSandboxSysVOp {
     KERNEL_DARWIN_SYSV_MSG, KERNEL_DARWIN_SYSV_SEM, KERNEL_DARWIN_SYSV_SHM,
 };
 int kernel_ptable_darwin_sandbox_sysv(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxSysVOp op);
+int kernel_ptable_darwin_sandbox_host_port(KernelProcessTable *table, int32_t pid);
 int kernel_ptable_darwin_sandbox_sysctl_write(KernelProcessTable *table, int32_t pid, const char *name);
 int kernel_ptable_darwin_sandbox_fsctl(KernelProcessTable *table, int32_t pid, uint32_t command);
 struct DarwinSandboxIOClient;
@@ -466,6 +470,9 @@ void kernel_ptable_unwatch(KernelProcessTable *table, int32_t observer, unsigned
 int32_t kernel_ptable_group_visible(KernelProcessTable *table, int32_t observer, int32_t target, int session);
 int32_t kernel_ptable_group_resolve(KernelProcessTable *table, int32_t observer, int32_t visible);
 uint32_t kernel_ptable_pidns_id(KernelProcessTable *table, int32_t pid);
+int kernel_ptable_darwin_start_init(KernelProcessTable *table, int32_t pid);
+int kernel_ptable_darwin_join_init(KernelProcessTable *table, int32_t pid);
+int kernel_ptable_darwin_is_init(KernelProcessTable *table, int32_t pid);
 void kernel_ptable_caught_signal(KernelProcessTable *table, int32_t pid, int signal, int caught);
 int kernel_ptable_init_signal_allowed(KernelProcessTable *table, int32_t sender, int32_t target, int signal);
 static inline uint64_t kernel_pidns_ino(uint32_t id) {

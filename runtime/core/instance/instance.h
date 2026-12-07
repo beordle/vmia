@@ -73,6 +73,11 @@ typedef struct {
     uint32_t width, height, stride;
 } KernelDarwinScanout;
 
+enum { KERNEL_DARWIN_HOST_PORTS = 36 };
+typedef struct {
+    _Atomic uint32_t channels[KERNEL_DARWIN_HOST_PORTS];
+} KernelDarwinHostPorts;
+
 typedef struct Instance Instance;
 struct Instance {
     // Instance membership and the owners of shared objects (core/instance/process_table.h).
@@ -82,6 +87,7 @@ struct Instance {
     KernelCamera *camera;
     KernelDarwinScanout *darwin_scanout;
     _Atomic uint64_t *darwin_pointer; // x, y and buttons in successive 16-bit fields
+    KernelDarwinHostPorts *darwin_host_ports;
     KernelUevents *uevents;
     KernelNetlinkShared *netlink; // its netlink sockets (core/net/uevent.h); NULL: each process's own
     // One operation on the instance's loopback network (core/net/loopback.h), which the
@@ -239,6 +245,7 @@ typedef struct {
     KernelCamera camera;
     KernelDarwinScanout darwin_scanout; // transient display contents
     _Atomic uint64_t darwin_pointer;   // transient virtual HID input state
+    KernelDarwinHostPorts darwin_host_ports; // transient Mach names resolved via instance channels
     KernelUevents uevents;
     KernelNetlinkShared netlink; // transient, as the uevents
     KernelPerfShared perf; // transient: a snapshot refuses while it holds an event

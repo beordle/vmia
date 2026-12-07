@@ -353,7 +353,6 @@ static int sandbox_unavailable_operation(unsigned operation) {
     case 57:  // generic-issue-extension
     case 62:  // iokit-issue-extension
     case 92:  // mach-host-exception-port-set
-    case 93:  // mach-host-special-port-set
     case 94:  // mach-issue-extension
     case 98:  // mach-priv-task-port
     case 138: // process-legacy-codesigning-blob-get
@@ -437,6 +436,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         if (sandbox_operation_group(i) && action >= 0) continue;
         if (action == 1 && sandbox_unavailable_operation(i)) continue;
         if (action >= 0 && i >= DARWIN_SANDBOX_SYSV_MSG && i <= DARWIN_SANDBOX_SYSV_SHM) continue;
+        if (action >= 0 && i == DARWIN_SANDBOX_HOST_SPECIAL_PORT_SET) continue;
         // Guest appleeventsd, authd and launchd enforce these rules through
         // sandbox_check_by_audit_token. Admit complete unconditional rules.
         if (action >= 0 && darwin_sandbox_service_filter(i, DARWIN_SANDBOX_NO_FILTER)) continue;

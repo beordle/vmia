@@ -103,11 +103,12 @@ int main(int argc, char **argv) {
                           restoring, execution.trace ? execution.diagnostic_fd : -1))
         return report("cannot initialize guest descriptors");
     int boot_darwin = getenv("ELFRUN_DARWIN_INIT") != NULL;
-    if (boot_darwin) {
+    if (in_instance && !restoring) {
         KernelProcess *process = darwin_guest_process();
         KernelProcessTable *table = kernel_cred_table(process);
-        if (!table || kernel_ptable_new_pid_namespace(table, process->pid, 0))
-            return report("cannot create the Darwin init PID namespace");
+        if (!table || (boot_darwin ? kernel_ptable_darwin_start_init(table, process->pid)
+                                  : kernel_ptable_darwin_join_init(table, process->pid)))
+            return report("cannot enter the Darwin boot PID namespace");
     }
     if (restoring) {
         pthread_mutex_unlock(&process_lock);
