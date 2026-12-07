@@ -95,6 +95,8 @@ typedef struct {
     int64_t host;
 } KernelChannelHolder;
 
+enum { KERNEL_CHANNEL_BACKUP_MAX = 96 };
+
 enum {
     KERNEL_CHANNEL_FREE = 0,
     KERNEL_CHANNEL_OPEN,
@@ -108,6 +110,9 @@ typedef struct {
     uint32_t references;  // holds that are not processes (a FUSE mount)
     int32_t shut_error;   // what receive answers once shut or aborted and empty; 0 while open
     uint32_t receive_in;  // carrier channel while a message holds this channel's receive right
+    uint32_t backup, backup_length, pending_backups;
+    uint64_t backup_sequence;
+    unsigned char backup_message[KERNEL_CHANNEL_BACKUP_MAX];
     KernelChannelHolder holders[KERNEL_CHANNEL_HOLDERS];
 } KernelChannel;
 
@@ -166,7 +171,7 @@ typedef struct {
     size_t count;
 } KernelChannelMove;
 
-enum { KERNEL_CHANNEL_AREA_MAGIC = 0x4e48434b, KERNEL_CHANNEL_AREA_VERSION = 5 }; // "KCHN"
+enum { KERNEL_CHANNEL_AREA_MAGIC = 0x4e48434b, KERNEL_CHANNEL_AREA_VERSION = 6 }; // "KCHN"
 enum {
     KERNEL_CHANNEL_HANDLE_INDEX_BITS = 12,
     KERNEL_CHANNEL_HANDLE_INDEX_MASK = (1u << KERNEL_CHANNEL_HANDLE_INDEX_BITS) - 1,
@@ -202,6 +207,8 @@ void kernel_channel_abort(KernelChannels *channels, uint32_t channel, int shut_e
 void kernel_channel_shut(KernelChannels *channels, uint32_t channel, int shut_error);
 // Whether the channel is aborted.
 int kernel_channel_aborted(KernelChannels *channels, uint32_t channel);
+int kernel_channel_set_backup(KernelChannels *channels, uint32_t channel, uint32_t backup,
+                              const void *message, size_t length);
 
 // What a caller does when a signal interrupts its wait for a message that was already received:
 // `interrupted` is called once (FUSE sends INTERRUPT), and the wait goes on without signals.
