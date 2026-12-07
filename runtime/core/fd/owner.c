@@ -24,7 +24,7 @@ static int marker_type(uint32_t type) {
 size_t kernel_owner_encode(const KernelOwner *owner, unsigned char out[KERNEL_OWNER_MAX]) {
     memset(out, 0, KERNEL_OWNER_MAX);
     uint32_t type = marker_type(owner->type) ? owner->type : 0;
-    uint32_t dir_flags = owner->dir_flags & (KERNEL_OWNER_DIR_NONLITERAL | KERNEL_OWNER_DIR_MIGRATED);
+    uint32_t dir_flags = owner->dir_flags & (KERNEL_OWNER_DIR_NONLITERAL | KERNEL_OWNER_DIR_MIGRATED | KERNEL_OWNER_DIR_MARKERS);
     int v2 = type || dir_flags;
     out[0] = v2 ? KERNEL_OWNER_VERSION_V2 : KERNEL_OWNER_VERSION;
     out[1] = (unsigned char)(owner->flags & KERNEL_OWNER_FULL_MODE);
@@ -49,7 +49,7 @@ int kernel_owner_decode(const void *bytes, size_t size, KernelOwner *out) {
     if (v2) {
         uint32_t type = get32(in + 16);
         out->type = marker_type(type) ? type : 0;
-        out->dir_flags = in[20] & (KERNEL_OWNER_DIR_NONLITERAL | KERNEL_OWNER_DIR_MIGRATED);
+        out->dir_flags = in[20] & (KERNEL_OWNER_DIR_NONLITERAL | KERNEL_OWNER_DIR_MIGRATED | KERNEL_OWNER_DIR_MARKERS);
     }
     return 0;
 }

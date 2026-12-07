@@ -14,6 +14,31 @@ static uint16_t record_length(const unsigned char *record) {
     return length;
 }
 
+enum { DT_REG = 8, DT_LNK = 10, DT_SOCK = 12, DT_FIFO = 1 };
+
+// The d_type of a marker file (core/fs/hostfs.h) in a batch the host read: only in a directory whose
+// block says it may hold one, and only for the regular files there.
+static void marker_types(KernelListing *listing, const KernelListingSource *source, void *object) {
+    for (size_t offset = 0; offset + RECORD_HEADER < listing->length;) {
+        unsigned char *record = listing->batch + offset;
+        uint16_t length = record_length(record);
+        if (length <= RECORD_HEADER || offset + length > listing->length) return;
+        offset += length;
+        if (record[18] != DT_REG) continue;
+        if (!listing->nonliteral) {
+            KernelOwner directory;
+            listing->nonliteral =
+                source->record(object, "", &directory) > 0 && (directory.dir_flags & KERNEL_OWNER_DIR_NONLITERAL) ? 2 : 1;
+        }
+        if (listing->nonliteral != 2) return;
+        KernelOwner entry;
+        if (source->record(object, (const char *)record + RECORD_HEADER, &entry) <= 0) continue;
+        if (entry.type == KERNEL_S_IFIFO) record[18] = DT_FIFO;
+        else if (entry.type == KERNEL_S_IFSOCK) record[18] = DT_SOCK;
+        else if (entry.type == KERNEL_S_IFLNK) record[18] = DT_LNK;
+    }
+}
+
 int64_t kernel_listing_read(KernelListing *listing, const KernelListingSource *source, void *object, void *buffer,
                             size_t cap) {
     size_t used = 0;
@@ -27,6 +52,7 @@ int64_t kernel_listing_read(KernelListing *listing, const KernelListingSource *s
             if (read <= 0) return read;
             listing->length = (size_t)read;
             listing->cursor = 0;
+            if (source->record) marker_types(listing, source, object);
         }
         const unsigned char *record = listing->batch + listing->cursor;
         size_t left = listing->length - listing->cursor;

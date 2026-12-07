@@ -41,6 +41,7 @@
 typedef struct {
     int fd;
     const void *owner;
+    KernelHostfs *hostfs; // a host directory's file: the hostfs over it (host_file_set_hostfs)
     // A pipe restored from a snapshot that recorded a guest inode owner.
     int has_pipe_owner;
     uint32_t pipe_uid, pipe_gid;
@@ -338,7 +339,16 @@ static int listing_seek(void *object, int64_t cookie) {
 }
 #endif
 
+// A directory of a host directory file system (dir_fs.h): its entries' records, as core/fs/listing.h
+// asks for marker files.
+static int listing_record(void *object, const char *name, KernelOwner *out) {
+    HostFile *file = object;
+    if (!file->hostfs || (!*name && !kernel_hostfs_markers_possible(file->hostfs))) return 0;
+    return host_owner_read_at(file->fd, *name ? name : ".", out);
+}
+
 static const KernelListingSource listing_source = {
+    .record = listing_record,
 #ifdef __linux__
     .read = listing_read,
 #else
@@ -703,6 +713,24 @@ int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, u
     if (!error && (status.st_mode & 07777) != (mode & 07777) &&
         (itself ? fchmod(dir, (mode_t)(mode & 07777)) : fchmodat(dir, name, (mode_t)(mode & 07777), 0)))
         error = -linux_errno_from_posix(errno);
+    return error;
+}
+
+int host_owner_read_at(int dir, const char *name, KernelOwner *out) {
+    OwnerAt at = {dir, name, 1};
+    return read_owner_at(&at, out);
+}
+
+int host_owner_write_at(int dir, const char *name, const KernelOwner *record) {
+    struct stat status;
+    int itself = !strcmp(name, ".");
+    if (itself ? fstat(dir, &status) : fstatat(dir, name, &status, AT_SYMLINK_NOFOLLOW))
+        return -linux_errno_from_posix(errno);
+    if (!keeps_owner(status.st_mode)) return -LINUX_EPERM;
+    OwnerName file;
+    int error = owner_name(dir, name, 1, &file);
+    if (!error) error = write_owner(&file, record);
+    kernel_owner_forget((uint64_t)status.st_dev, (uint64_t)status.st_ino);
     return error;
 }
 
@@ -1350,6 +1378,10 @@ int host_file_open(int fd, const void *owner, const KernelBlockHooks *block, Gue
         .ops = &host_file_ops,
     };
     return 0;
+}
+
+void host_file_set_hostfs(GuestFdResource *resource, KernelHostfs *hostfs) {
+    if (resource->ops == &host_file_ops) ((HostFile *)resource->metadata)->hostfs = hostfs;
 }
 
 const void *host_file_owner(const GuestFdResource *resource) {

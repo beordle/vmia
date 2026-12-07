@@ -2,6 +2,7 @@
 
 #include "proxy_fs.h"
 #include "darwin_file.h"
+#include "../posix/host_file.h"
 #include "../../core/errno_map.h"
 
 #include <errno.h>
@@ -157,6 +158,17 @@ static int fs_chmod(void *opaque, KernelFsNode dir, const char *path, uint32_t m
     return call(opaque, ROOTFS_CHMOD, dir, path, nofollow != 0, mode, &reply, NULL);
 }
 
+static int fs_chown(void *opaque, KernelFsNode dir, const char *path, uint32_t uid, uint32_t gid, uint32_t mode,
+                    int nofollow) {
+    const ProxyFs *fs = opaque;
+    RootfsRequest request = {.query = ROOTFS_CHOWN, .nodes = {node_at(fs, dir), {-1, fs->mount}},
+                             .paths = {path, ""}, .flags = nofollow != 0, .mode = mode,
+                             .owner = {.uid = uid, .gid = gid}, .socket = -1};
+    RootfsReply reply;
+    int file;
+    return -rootfs_call(fs->channel, &request, &reply, &file);
+}
+
 static int fs_utimens(void *opaque, KernelFsNode dir, const char *path, const KernelTimespec times[2],
                       int nofollow) {
     const ProxyFs *fs = opaque;
@@ -229,6 +241,7 @@ const KernelFsOps proxy_fs_ops = {
     .link = fs_link,
     .symlink = fs_symlink,
     .chmod = fs_chmod,
+    .chown = fs_chown,
     .utimens = fs_utimens,
     .describe = fs_describe,
     .describe_file = fs_describe_file,
@@ -237,7 +250,53 @@ const KernelFsOps proxy_fs_ops = {
     .snapshot = fs_snapshot,
 };
 
-int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *files) {
+// ---- What hostfs needs (core/fs/hostfs.h) ------------------------------------------------------
+
+static int record_read(void *opaque, KernelFsNode dir, const char *path, KernelOwner *out) {
+    RootfsReply reply;
+    int error = call(opaque, ROOTFS_RECORD_READ, dir, path, 0, 0, &reply, NULL);
+    if (error) return error;
+    if (reply.record.has) *out = reply.record.owner;
+    return reply.record.has;
+}
+
+static int record_write(void *opaque, KernelFsNode dir, const char *path, const KernelOwner *record) {
+    const ProxyFs *fs = opaque;
+    RootfsRequest request = {.query = ROOTFS_RECORD_WRITE, .nodes = {node_at(fs, dir), {-1, fs->mount}},
+                             .paths = {path, ""}, .flags = !record, .owner = record ? *record : (KernelOwner){0},
+                             .socket = -1};
+    RootfsReply reply;
+    int file;
+    return -rootfs_call(fs->channel, &request, &reply, &file);
+}
+
+// A marker is an empty plain file: only such a file costs the launcher a request.
+static uint32_t record_marker(void *opaque, const GuestFdResource *file, KernelStat *status) {
+    const ProxyFs *fs = opaque;
+    int fd = darwin_file_owner(file) == opaque ? (int)file->handle : -1;
+    struct stat host;
+    if (fd < 0 || fstat(fd, &host) || !S_ISREG(host.st_mode) || host.st_size) return 0;
+    RootfsReply reply;
+    if (call(fs, ROOTFS_RECORD_FD, (KernelFsNode){.handle = (uintptr_t)(intptr_t)fd}, "", 0, 0, &reply, NULL) ||
+        !reply.record.has)
+        return 0;
+    uint32_t type = reply.record.owner.type;
+    if (type != KERNEL_S_IFIFO && type != KERNEL_S_IFSOCK) return 0;
+    host_stat_to_kernel(&host, status);
+    kernel_owner_apply(status, &reply.record.owner);
+    return type;
+}
+
+const KernelHostfsLower proxy_fs_hostfs = {
+    .ops = &proxy_fs_ops,
+    .read_record = record_read,
+    .write_record = record_write,
+    .marker = record_marker,
+    .native_fifo = 1,
+};
+
+int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *files, struct Instance *instance,
+                   const KernelBlockHooks *block) {
     static const char *const prefixes[ROOTFS_MOUNT_COUNT] = {"/", "/root", "/tmp"};
     RootfsReply reply = {0};
     int unused;
@@ -249,7 +308,8 @@ int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *fil
         fs[mount] = (ProxyFs){.channel = channel, .mount = mount};
         strcpy(fs[mount].prefix, prefixes[mount]);
         unsigned flags = reply.mounts.writable & (1u << mount) ? 0 : KERNEL_MOUNT_READ_ONLY;
-        KernelFsLayer layer = {&proxy_fs_ops, &fs[mount], ROOT_NODE};
+        kernel_hostfs_init(&fs[mount].host, &proxy_fs_hostfs, &fs[mount], ROOT_NODE, instance, block);
+        KernelFsLayer layer = {kernel_hostfs_ops(&fs[mount].host), &fs[mount].host, ROOT_NODE};
         if (reply.mounts.immutable & (1u << mount)) {
             int error = kernel_indexfs_init_layer(&fs[mount].index, layer);
             if (error) return error;

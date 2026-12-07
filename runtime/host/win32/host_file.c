@@ -41,6 +41,7 @@ typedef struct {
 typedef struct {
     HANDLE handle;
     const void *owner;
+    KernelHostfs *hostfs; // a host directory's file: the hostfs over it (windows_file_set_hostfs)
     const KernelBlockHooks *block;
     volatile LONG flags; // the open flags, KOPEN_*
     _Atomic(KernelDescriptionStatus *) shared_status;
@@ -394,7 +395,15 @@ static int listing_seek(void *object, int64_t cookie) {
     return 0;
 }
 
-static const KernelListingSource listing_source = {.read = listing_read, .seek = listing_seek};
+// A directory of a host directory file system (dir_fs.h): its entries' records, as core/fs/listing.h
+// asks for marker files.
+static int listing_record(void *object, const char *name, KernelOwner *out) {
+    WindowsFile *file = object;
+    if (!file->hostfs || (!*name && !kernel_hostfs_markers_possible(file->hostfs))) return 0;
+    return nt_owner_read_at(file->handle, name, out);
+}
+
+static const KernelListingSource listing_source = {.read = listing_read, .seek = listing_seek, .record = listing_record};
 
 static int64_t file_getdents(void *object, void *buffer, size_t capacity) {
     WindowsFile *file = object;
@@ -810,6 +819,10 @@ int windows_file_open(void *handle, uint64_t kflags, unsigned properties, const 
     *out = (GuestFdResource){.handle = (uintptr_t)handle, .metadata = file, .kind = GUEST_FILE_NATIVE,
                              .ops = &windows_file_ops};
     return 0;
+}
+
+void windows_file_set_hostfs(GuestFdResource *resource, KernelHostfs *hostfs) {
+    if (resource->ops == &windows_file_ops) ((WindowsFile *)resource->metadata)->hostfs = hostfs;
 }
 
 const void *windows_file_owner(const GuestFdResource *resource) {

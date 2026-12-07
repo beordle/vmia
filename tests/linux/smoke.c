@@ -37,6 +37,7 @@
 
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <sys/un.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -2979,6 +2980,82 @@ static int run_itimer_exec(void) {
     return getitimer(ITIMER_REAL, &current) == 0 && current.it_value.tv_sec >= 20 && gone ? 0 : 1;
 }
 
+// FIFOs and sockets a user other than root makes in a directory of the host (refactor/29-host-files.md
+// 2.4): theirs, with their type in stat and in getdents, a FIFO that carries data and a socket that
+// takes a connection; open of a socket is ENXIO. The child's exit status has a bit per check.
+enum {
+    SPECIAL_FIFO_OWNER = 1, SPECIAL_SOCKET_OWNER = 2, SPECIAL_CHMOD = 4, SPECIAL_FIFO_DATA = 8,
+    SPECIAL_SOCKET_CONNECT = 16, SPECIAL_SOCKET_OPEN = 32, SPECIAL_DIRENT_TYPES = 64,
+};
+
+static int special_files_child(const char *base) {
+    if (geteuid() == 0 && (setgid(1000) || setuid(1000))) return 127;
+    char fifo[96], sock[96];
+    snprintf(fifo, sizeof(fifo), "%s/f", base);
+    snprintf(sock, sizeof(sock), "%s/s", base);
+    int failed = 0;
+    struct stat status;
+    if (mkfifo(fifo, 0640) || stat(fifo, &status) || !S_ISFIFO(status.st_mode) || status.st_uid != getuid())
+        failed |= SPECIAL_FIFO_OWNER;
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    snprintf(address.sun_path, sizeof(address.sun_path), "%s", sock);
+    if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) || listen(listener, 1) ||
+        stat(sock, &status) || !S_ISSOCK(status.st_mode) || status.st_uid != getuid())
+        failed |= SPECIAL_SOCKET_OWNER;
+    struct stat fifo_after, sock_after;
+    if (chmod(fifo, 0600) || chmod(sock, 0700) || stat(fifo, &fifo_after) || stat(sock, &sock_after) ||
+        (fifo_after.st_mode & 07777) != 0600 || (sock_after.st_mode & 07777) != 0700 || !S_ISFIFO(fifo_after.st_mode))
+        failed |= SPECIAL_CHMOD;
+    int reader = open(fifo, O_RDONLY | O_NONBLOCK), writer = open(fifo, O_WRONLY);
+    char byte = 0;
+    if (reader < 0 || writer < 0 || write(writer, "x", 1) != 1 || read(reader, &byte, 1) != 1 || byte != 'x')
+        failed |= SPECIAL_FIFO_DATA;
+    if (reader >= 0) close(reader);
+    if (writer >= 0) close(writer);
+    int client = socket(AF_UNIX, SOCK_STREAM, 0), served = -1;
+    if (client < 0 || connect(client, (struct sockaddr *)&address, sizeof(address)) ||
+        (served = accept(listener, NULL, NULL)) < 0 || write(client, "y", 1) != 1 || read(served, &byte, 1) != 1 ||
+        byte != 'y')
+        failed |= SPECIAL_SOCKET_CONNECT;
+    errno = 0;
+    int opened = open(sock, O_RDONLY);
+    if (opened >= 0 || errno != ENXIO) failed |= SPECIAL_SOCKET_OPEN;
+    if (opened >= 0) close(opened);
+    int types = 0;
+    DIR *listing = opendir(base);
+    for (struct dirent *entry; listing && (entry = readdir(listing));) {
+        if (!strcmp(entry->d_name, "f") && entry->d_type == DT_FIFO) types |= 1;
+        if (!strcmp(entry->d_name, "s") && entry->d_type == DT_SOCK) types |= 2;
+    }
+    if (listing) closedir(listing);
+    if (types != 3) failed |= SPECIAL_DIRENT_TYPES;
+    unlink(fifo);
+    unlink(sock);
+    return failed;
+}
+
+static void check_special_files(void) {
+    char base[] = "/tmp/smoke-special.XXXXXX";
+    if (!mkdtemp(base) || chmod(base, 0777)) {
+        report("special-directory", 0, "mkdtemp below /tmp");
+        return;
+    }
+    pid_t child = fork();
+    if (child == 0) _exit(special_files_child(base));
+    int status = 0;
+    int ran = child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) != 127;
+    int failed = ran ? WEXITSTATUS(status) : 0x7f;
+    report("special-fifo-owner", !(failed & SPECIAL_FIFO_OWNER), "mkfifo by another user: its FIFO, theirs");
+    report("special-socket-owner", !(failed & SPECIAL_SOCKET_OWNER), "bind by another user: its socket, theirs");
+    report("special-chmod", !(failed & SPECIAL_CHMOD), "the owner changes their modes");
+    report("special-fifo-data", !(failed & SPECIAL_FIFO_DATA), "a byte through the FIFO");
+    report("special-socket-connect", !(failed & SPECIAL_SOCKET_CONNECT), "a connection to the socket");
+    report("special-socket-open", !(failed & SPECIAL_SOCKET_OPEN), "open of a socket is ENXIO");
+    report("special-dirent-types", !(failed & SPECIAL_DIRENT_TYPES), "getdents says FIFO and socket");
+    rmdir(base);
+}
+
 static void check_timers(void) {
     sigset_t blocked, mask;
     sigemptyset(&blocked);
@@ -4421,6 +4498,7 @@ int main(int argc, char **argv) {
     check_close_range();
     check_alarm();
     check_timers();
+    check_special_files();
     check_shared_mappings();
     check_signals();
     check_sigchld_wnohang();

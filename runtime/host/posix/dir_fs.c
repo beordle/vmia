@@ -28,6 +28,13 @@
 
 static int failure(void) { return -linux_errno_from_posix(errno); }
 
+// An open file of this file system.
+static int open_host(DirFs *fs, int fd, GuestFdResource *out) {
+    int error = host_file_open(fd, fs, fs->block, out);
+    if (!error) host_file_set_hostfs(out, fs->hostfs);
+    return error;
+}
+
 static void block_begin(const DirFs *fs) {
     if (fs->block && fs->block->unlock_before_sleep) fs->block->unlock_before_sleep(fs->block->ctx);
 }
@@ -351,7 +358,7 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
         block_begin(fs);
         int fd = open_whole(fs, (int)dir.handle, path, flags);
         block_end(fs);
-        if (fd >= 0) return host_file_open(fd, fs, fs->block, &out->resource);
+        if (fd >= 0) return open_host(fs, fd, &out->resource);
     }
     // O_PATH with O_NOFOLLOW opens a link itself instead of failing: that one walks at once.
     int error = walk_lazily(fs, dir, path, follow, !(kflags & KOPEN_PATH), &walk);
@@ -367,7 +374,7 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
             error = walk_again(fs, dir, path, &walk);
             continue;
         }
-        if (!error) error = host_file_open(fd, fs, fs->block, &out->resource);
+        if (!error) error = open_host(fs, fd, &out->resource);
         break;
     }
     walk_close(&walk);
@@ -450,7 +457,7 @@ static int fs_open_whole(void *opaque, KernelFsNode dir, const char *path, uint6
     int flags = host_open_flags(kflags);
     if (flags < 0) return KERNEL_FS_WALK;
     int fd = open_no_links(fs, (int)dir.handle, path, flags);
-    if (fd >= 0) return host_file_open(fd, fs, fs->block, &out->resource);
+    if (fd >= 0) return open_host(fs, fd, &out->resource);
     int error = errno;
     if (error != ELOOP || (flags & O_NOFOLLOW)) return whole_failure(error);
     // A link: the last component, which the open follows, or one before it (core/ walks).
@@ -501,7 +508,7 @@ static int fs_tmpfile(void *opaque, KernelFsNode dir, const char *path, uint64_t
     if (!error) error = host_unnamed_create(directory, kflags, mode, &file);
     int described = error ? -1 : describe_fd(fs, directory, origin, sizeof(origin));
     if (directory >= 0) close(directory);
-    if (!error) error = host_file_open((int)file, fs, fs->block, &out->resource);
+    if (!error) error = open_host(fs, (int)file, &out->resource);
     if (!error) host_file_note_unnamed(&out->resource, described ? NULL : origin);
     return error;
 }
@@ -764,7 +771,7 @@ static int fs_owns(void *opaque, const GuestFdResource *file) { return host_file
 static int fs_adopt(void *opaque, int64_t handle, uint64_t kflags, GuestFdResource *out) {
     (void)kflags; // the descriptor's own status flags say how it reads and writes
     DirFs *fs = opaque;
-    int error = host_file_open((int)handle, fs, fs->block, out);
+    int error = open_host(fs, (int)handle, out);
     if (!error) host_file_note_unnamed(out, NULL);
     return error;
 }
@@ -827,6 +834,48 @@ const KernelFsOps dir_fs_ops = {
     .owns = fs_owns,
     .adopt = fs_adopt,
     .snapshot = fs_snapshot,
+};
+
+// ---- What hostfs needs (core/fs/hostfs.h) ------------------------------------------------------
+
+static int record_read(void *opaque, KernelFsNode dir, const char *path, KernelOwner *out) {
+    DirFs *fs = opaque;
+    Walk walk;
+    int error = walk_path(fs, dir, path, 0, &walk);
+    if (!error) error = host_owner_read_at(walk_top(&walk), walk.name, out);
+    walk_close(&walk);
+    return error;
+}
+
+static int record_write(void *opaque, KernelFsNode dir, const char *path, const KernelOwner *record) {
+    DirFs *fs = opaque;
+    Walk walk;
+    int error = walk_path(fs, dir, path, 0, &walk);
+    if (!error) error = host_owner_write_at(walk_top(&walk), walk.name, record);
+    walk_close(&walk);
+    return error;
+}
+
+static uint32_t record_marker(void *opaque, const GuestFdResource *file, KernelStat *status) {
+    int fd = host_file_owner(file) == opaque ? host_file_fd(file) : -1;
+    struct stat host;
+    // A marker is an empty plain file: any other file needs no look at its record.
+    if (fd < 0 || fstat(fd, &host) || !S_ISREG(host.st_mode) || host.st_size) return 0;
+    host_stat_to_kernel(&host, status);
+    host_owner_apply_at(fd, ".", 0, status);
+    uint32_t type = status->mode & KERNEL_S_IFMT;
+    return type == KERNEL_S_IFIFO || type == KERNEL_S_IFSOCK ? type : 0;
+}
+
+static void record_attach(void *opaque, KernelHostfs *hostfs) { ((DirFs *)opaque)->hostfs = hostfs; }
+
+const KernelHostfsLower dir_fs_hostfs = {
+    .ops = &dir_fs_ops,
+    .attach = record_attach,
+    .read_record = record_read,
+    .write_record = record_write,
+    .marker = record_marker,
+    .native_fifo = 1,
 };
 
 int dir_fs_init(DirFs *fs, const char *host_path, const KernelBlockHooks *block) {

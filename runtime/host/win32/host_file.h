@@ -22,6 +22,7 @@
 // files are core's, for the process.
 
 #include "core/fd/fd_table.h"
+#include "core/fs/hostfs.h"
 #include "core/snapshot/snapshot.h"
 #include "core/event/waiter.h"
 
@@ -49,6 +50,9 @@ int windows_serial_file(void *handle, unsigned port, uint64_t flags, const Kerne
 int windows_file_is_serial(const GuestFdResource *resource);
 
 // The owner and host handle of a Windows file; NULL when `resource` is not one.
+// A host directory's open file: the hostfs over that directory (core/fs/hostfs.h), which its listing
+// asks before it reads records. NULL: none.
+void windows_file_set_hostfs(GuestFdResource *resource, KernelHostfs *hostfs);
 const void *windows_file_owner(const GuestFdResource *resource);
 void *windows_file_handle(const GuestFdResource *resource);
 uint32_t windows_pipe_ready(void *handle, int writer);

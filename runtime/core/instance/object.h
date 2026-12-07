@@ -51,6 +51,7 @@ enum {
     KERNEL_OBJECT_IMAGE = 9, // a program image (core/task/image.h): key[0] and key[1] are its slot and
                              // the slot's generation; a private mapping's pages started as it
     KERNEL_OBJECT_NETLINK = 10, // a netlink socket's open description, indexed in KernelNetlinkShared
+    KERNEL_OBJECT_HOST_FIFO_END = 11, // a FIFO end of a marker file in a host directory (core/fs/hostfs.h)
 };
 
 typedef struct {
