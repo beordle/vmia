@@ -59,8 +59,11 @@ static inline size_t x86_table_slot(uint64_t rip, unsigned way) { return x86_tab
 // "Translating outside the lock"): code upward, the blocks' cells downward.
 typedef ShadowCodeSpace X86CodeSpace;
 
-// The guest window modes (X86TranslateRequest.window, arch/x86_64/window.h).
-enum { X86_WINDOW_NONE = 0, X86_WINDOW_LINEAR = 1, X86_WINDOW_CHUNKED = 2 };
+// The guest window modes (X86TranslateRequest.window, arch/x86_64/window.h). X86_WINDOW_SLOT is a
+// linear window on a host whose GS is its own thread block (Windows' TEB): the base is the 8 bytes
+// at gs:[window_slot] (a TLS slot of the TEB), which each thread holds, and memory operands go
+// through a borrowed register as a chunked window's do.
+enum { X86_WINDOW_NONE = 0, X86_WINDOW_LINEAR = 1, X86_WINDOW_CHUNKED = 2, X86_WINDOW_SLOT = 3 };
 
 typedef struct X86ThreadState {
     uint64_t fs_base;
@@ -249,6 +252,8 @@ typedef struct {
     // Decided as the block is translated: the code of a block without it is the same, byte for byte.
     int window;
     unsigned window_shift;
+    // X86_WINDOW_SLOT: where the window's base is from the GS base (the thread block's TLS slot).
+    int32_t window_slot;
     // Non-zero when the host builds exception frames (for faults and single steps) on the
     // thread's own stack, right below the guest's red zone or even in it (Windows): translated
     // code then keeps nothing it still needs below RSP (x86_64_staging_jump). Elsewhere it keeps
