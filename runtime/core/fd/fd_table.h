@@ -120,6 +120,12 @@ typedef struct KernelFileOps {
     // else 1 with the call's result in *result. Optional.
     int (*read_held)(void *obj, void *buf, size_t len, int64_t offset, int64_t *result);
     int64_t (*pwrite)(void *obj, const void *buf, size_t len, int64_t offset);
+    // Copies up to `len` bytes from this file to `out`, an open file of the same ops, in the host
+    // (core/fd/sys_file.c, "Copies between open files"): from *in_offset and to *out_offset, moved
+    // on by what was copied, or at the files' positions where they are NULL. The bytes copied, or
+    // a negative Linux errno; -EXDEV when the host does not copy between these two (core/ then
+    // reads and writes itself). core/ has checked what Linux checks. Optional.
+    int64_t (*copy_range)(void *obj, int64_t *in_offset, void *out, int64_t *out_offset, size_t len);
     // A file table that also wraps streams can report -ESPIPE for those instances.
     // Called before checking the access direction or reading any guest buffers.
     int (*positioned_io)(void *obj);

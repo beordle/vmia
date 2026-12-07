@@ -1765,6 +1765,241 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, GuestOpe
     return result;
 }
 
+// ---- Copies between open files ----------------------------------------------------------------------
+//
+// sendfile, copy_file_range and fadvise64, for every file on every host, as Linux answers them:
+// core/ checks what Linux checks, then reads the one open file and writes the other in the worker,
+// through one buffer, without a trip through the guest (a program that falls back to read and
+// write makes two calls per chunk, and a buffer of its own). Where both are files of a host that
+// copies between them itself (KernelFileOps.copy_range: Linux's copy_file_range), the host does,
+// its kernel moving the bytes or sharing the blocks.
+
+enum {
+    COPY_CHUNK = 64 * 1024,
+    COPY_MAX = 0x7ffff000, // Linux's MAX_RW_COUNT: the most one call moves
+};
+
+static int64_t stream_transfer(const void *context, GuestFdResource resource, void *buffer, size_t count,
+                               int writing);
+
+// One end of a copy: an open file, and where in it: at *offset (moved on by what is copied), or,
+// with no offset, at its position, which the copy holds (guest_file_position_lock) where Linux does.
+typedef struct {
+    GuestFileDescription *file;
+    const GuestFdResource *resource;
+    int64_t *offset;
+} CopyEnd;
+
+static int64_t copy_read(const KernelFiles *files, const CopyEnd *from, void *buffer, size_t length) {
+    if (!from->offset) return kernel_file_read(*from->resource, buffer, length, files->block);
+    int64_t done = from->resource->ops->pread(from->resource->metadata, buffer, length, *from->offset);
+    if (done > 0) *from->offset += done;
+    return done;
+}
+
+static int64_t copy_write(const KernelFiles *files, const CopyEnd *to, const void *buffer, size_t length) {
+    if (!to->offset) return stream_transfer(files, *to->resource, (void *)buffer, length, 1);
+    int64_t done = to->resource->ops->pwrite(to->resource->metadata, buffer, length, *to->offset);
+    if (done > 0) *to->offset += done;
+    return done;
+}
+
+// Read `back` bytes that were not written: the source's offset or position goes back by them, so
+// that it has moved by what the copy moved, as Linux's.
+static void copy_unread(const CopyEnd *from, size_t back) {
+    if (from->offset) *from->offset -= (int64_t)back;
+    else if (from->resource->ops->lseek) from->resource->ops->lseek(from->resource->metadata, -(int64_t)back, 1);
+}
+
+// Copies up to `length` bytes, in the host where it can, else chunk by chunk: what was copied, or
+// the error of the first chunk. Stops at the end of the source, at a short write (a nonblocking
+// pipe or socket that is full), and between chunks for a signal to deliver.
+static int64_t copy_between(const KernelFiles *files, const CopyEnd *from, const CopyEnd *to, size_t length) {
+    const KernelFileOps *ops = from->resource->ops;
+    if (ops == to->resource->ops && ops->copy_range) {
+        int64_t copied = ops->copy_range(from->resource->metadata, from->offset, to->resource->metadata, to->offset,
+                                         length);
+        if (copied != -LINUX_EXDEV) return copied;
+    }
+    size_t chunk = length < COPY_CHUNK ? length : COPY_CHUNK, done = 0;
+    unsigned char *buffer = malloc(chunk);
+    if (!buffer) return -LINUX_ENOMEM;
+    int64_t error = 0;
+    while (done < length) {
+        if (done && kernel_current && kernel_signal_deliverable(kernel_current)) break;
+        size_t want = length - done < chunk ? length - done : chunk;
+        int64_t got = copy_read(files, from, buffer, want);
+        if (got <= 0) {
+            error = got;
+            break;
+        }
+        size_t put_count = 0;
+        while (put_count < (size_t)got) {
+            int64_t wrote = copy_write(files, to, buffer + put_count, (size_t)got - put_count);
+            if (wrote <= 0) {
+                error = wrote;
+                break;
+            }
+            put_count += (size_t)wrote;
+        }
+        done += put_count;
+        if (put_count < (size_t)got) {
+            copy_unread(from, (size_t)got - put_count);
+            break;
+        }
+        if ((size_t)got < want) break;
+    }
+    free(buffer);
+    return done ? (int64_t)done : error;
+}
+
+// Holds the positions a copy moves: of each end that has no offset and whose file Linux moves one
+// call at a time (KERNEL_POSITION_ATOMIC); one lock for two ends of one open file, and two in the
+// order of their addresses, so that two copies the other way round do not wait for each other.
+static void copy_positions(const CopyEnd *a, const CopyEnd *b, int lock) {
+    GuestFileDescription *files[2] = {
+        !a->offset && (guest_file_atomic_position(a->file) & KERNEL_POSITION_ATOMIC) ? a->file : NULL,
+        !b->offset && (guest_file_atomic_position(b->file) & KERNEL_POSITION_ATOMIC) ? b->file : NULL,
+    };
+    if (files[0] == files[1]) files[1] = NULL;
+    if (files[0] && files[1] && (uintptr_t)files[1] < (uintptr_t)files[0]) {
+        GuestFileDescription *first = files[1];
+        files[1] = files[0];
+        files[0] = first;
+    }
+    for (int i = 0; i < 2; ++i) {
+        GuestFileDescription *file = files[lock ? i : 1 - i];
+        if (!file) continue;
+        if (lock) guest_file_position_lock(file);
+        else guest_file_position_unlock(file);
+    }
+}
+
+// The guest's offset at `address` (0: none) into *value, for an end that has one. 0, -EFAULT or
+// -EINVAL for a negative offset.
+static int copy_offset(const GuestMemory *memory, uint64_t address, int64_t *value) {
+    if (!address) return 0;
+    if (guest_copy_in(memory, address, value, sizeof(*value))) return -LINUX_EFAULT;
+    return *value < 0 ? -LINUX_EINVAL : 0;
+}
+
+// What a copy asks of an end, once: its open flags and its stat. 0 or the error of either.
+typedef struct {
+    int flags;
+    KernelStat status;
+} CopyFacts;
+
+static int copy_facts(const GuestFdResource *resource, CopyFacts *out) {
+    out->flags = opened_file_flags(resource);
+    return out->flags < 0 ? out->flags : stat_resource(resource, &out->status);
+}
+
+// sendfile(out_fd, in_fd, offset, count): from a file with a position (not a pipe or socket) to any
+// open file.
+static int64_t sys_sendfile(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
+    GuestFileDescription *out_file, *in_file;
+    int64_t result = use_file(files, (int)(uint32_t)args[1], &in_file);
+    if (result) return result;
+    if ((result = use_file(files, (int)(uint32_t)args[0], &out_file))) {
+        guest_file_release(in_file);
+        return result;
+    }
+    const GuestFdResource *in = guest_file_resource(in_file), *out = guest_file_resource(out_file);
+    int64_t offset = 0;
+    int out_flags = opened_file_flags(out);
+    if (out_flags < 0) result = out_flags;
+    else if ((out_flags & KOPEN_ACCMODE) == KOPEN_RDONLY) result = -LINUX_EBADF;
+    else if (out_flags & KOPEN_APPEND) result = -LINUX_EINVAL;
+    else if ((result = kernel_file_positioned_error(in, 0))) result = result == -LINUX_EBADF ? result : -LINUX_EINVAL;
+    else result = copy_offset(memory, args[2], &offset);
+    size_t count = args[3] > COPY_MAX ? COPY_MAX : (size_t)args[3];
+    if (!result && count) {
+        CopyEnd from = {in_file, in, args[2] ? &offset : NULL}, to = {out_file, out, NULL};
+        copy_positions(&from, &to, 1);
+        result = copy_between(files, &from, &to, count);
+        copy_positions(&from, &to, 0);
+        if (args[2] && put(memory, args[2], &offset, sizeof(offset))) result = -LINUX_EFAULT;
+    }
+    guest_file_release(out_file);
+    guest_file_release(in_file);
+    return result;
+}
+
+// What copy_file_range asks of the two files, as Linux's generic_copy_file_checks: 0 or the error.
+static int64_t copy_range_checks(const GuestFdResource *in, const CopyFacts *a, const GuestFdResource *out,
+                                 const CopyFacts *b) {
+    if ((a->flags & KOPEN_ACCMODE) == KOPEN_WRONLY || (b->flags & KOPEN_ACCMODE) == KOPEN_RDONLY ||
+        (b->flags & KOPEN_APPEND))
+        return -LINUX_EBADF;
+    uint32_t in_type = a->status.mode & MODE_TYPE, out_type = b->status.mode & MODE_TYPE;
+    if (in_type == MODE_DIRECTORY || out_type == MODE_DIRECTORY) return -LINUX_EISDIR;
+    if (in_type != MODE_REGULAR || out_type != MODE_REGULAR || !in->ops->pread || !out->ops->pwrite)
+        return -LINUX_EINVAL;
+    return 0;
+}
+
+// Where an end without an offset is now (its position), for the check of copy_file_range within
+// one file.
+static int64_t copy_position(const CopyEnd *end) {
+    if (end->offset) return *end->offset;
+    const KernelFileOps *ops = end->resource->ops;
+    return ops->lseek ? ops->lseek(end->resource->metadata, 0, 1) : -LINUX_ESPIPE;
+}
+
+// copy_file_range(fd_in, off_in, fd_out, off_out, len, flags): between two regular files.
+static int64_t sys_copy_file_range(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
+    if (args[5]) return -LINUX_EINVAL;
+    GuestFileDescription *in_file, *out_file;
+    int64_t result = use_file(files, (int)(uint32_t)args[0], &in_file);
+    if (result) return result;
+    if ((result = use_file(files, (int)(uint32_t)args[2], &out_file))) {
+        guest_file_release(in_file);
+        return result;
+    }
+    const GuestFdResource *in = guest_file_resource(in_file), *out = guest_file_resource(out_file);
+    int64_t in_offset = 0, out_offset = 0;
+    CopyFacts a, b;
+    result = copy_facts(in, &a);
+    if (!result) result = copy_facts(out, &b);
+    if (!result) result = copy_range_checks(in, &a, out, &b);
+    if (!result) result = copy_offset(memory, args[1], &in_offset);
+    if (!result) result = copy_offset(memory, args[3], &out_offset);
+    size_t length = args[4] > COPY_MAX ? COPY_MAX : (size_t)args[4];
+    if (!result && length) {
+        CopyEnd from = {in_file, in, args[1] ? &in_offset : NULL}, to = {out_file, out, args[3] ? &out_offset : NULL};
+        copy_positions(&from, &to, 1);
+        // Within one file, the two ranges may not overlap.
+        if (a.status.dev == b.status.dev && a.status.ino == b.status.ino) {
+            int64_t start = copy_position(&from), end = copy_position(&to);
+            if (start < 0 || end < 0) result = start < 0 ? start : end;
+            else if (start < end + (int64_t)length && end < start + (int64_t)length) result = -LINUX_EINVAL;
+        }
+        if (!result) result = copy_between(files, &from, &to, length);
+        copy_positions(&from, &to, 0);
+        if (result > 0 && ((args[1] && put(memory, args[1], &in_offset, sizeof(in_offset))) ||
+                           (args[3] && put(memory, args[3], &out_offset, sizeof(out_offset)))))
+            result = -LINUX_EFAULT;
+    }
+    guest_file_release(out_file);
+    guest_file_release(in_file);
+    return result;
+}
+
+// fadvise64(fd, offset, len, advice): advice only, which every file takes as given; Linux's
+// errors.
+static int64_t sys_fadvise(KernelFiles *files, const uint64_t args[6]) {
+    enum { POSIX_FADV_NOREUSE = 5 };
+    GuestFileDescription *file;
+    int64_t result = use_file(files, (int)(uint32_t)args[0], &file);
+    if (result) return result;
+    const GuestFdResource *resource = guest_file_resource(file);
+    const KernelFileOps *ops = resource->ops;
+    if (ops && ops->positioned_io && ops->positioned_io(resource->metadata) == -LINUX_ESPIPE) result = -LINUX_ESPIPE;
+    else if ((int64_t)args[2] < 0 || args[3] > POSIX_FADV_NOREUSE) result = -LINUX_EINVAL;
+    guest_file_release(file);
+    return result;
+}
+
 // ---- Entry points -----------------------------------------------------------------------------------
 
 int kernel_files_handles(GuestOperation op) {
@@ -1777,6 +2012,7 @@ int kernel_files_handles(GuestOperation op) {
     case GUEST_FCHMODAT: case GUEST_FCHOWN: case GUEST_FCHOWNAT: case GUEST_UTIMENSAT: case GUEST_FSYNC: case GUEST_FTRUNCATE: case GUEST_FALLOCATE:
     case GUEST_FLOCK: case GUEST_TRUNCATE: case GUEST_MOUNT: case GUEST_UMOUNT: case GUEST_SETXATTR:
     case GUEST_GETXATTR: case GUEST_LISTXATTR: case GUEST_REMOVEXATTR:
+    case GUEST_SENDFILE: case GUEST_COPY_FILE_RANGE: case GUEST_FADVISE:
         return 1;
     default:
         return 0;
@@ -1794,6 +2030,9 @@ int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, Gu
     case GUEST_FSTATFS: return sys_fstatfs(files, memory, args);
     case GUEST_PREAD: return sys_pread_pwrite(files, memory, args, 0);
     case GUEST_PWRITE: return sys_pread_pwrite(files, memory, args, 1);
+    case GUEST_SENDFILE: return sys_sendfile(files, memory, args);
+    case GUEST_COPY_FILE_RANGE: return sys_copy_file_range(files, memory, args);
+    case GUEST_FADVISE: return sys_fadvise(files, args);
     case GUEST_FCHMOD: return sys_fchmod(files, args);
     case GUEST_LSEEK: return sys_lseek(files, args);
     case GUEST_FCNTL: return sys_fcntl(files, memory, args);

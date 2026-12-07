@@ -944,6 +944,9 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 179: return (GuestSyscallResult){.value = sysinfo_guest(memory, args[0])};
     case 76: return (GuestSyscallResult){.value = splice_guest(host, args[0], args[2])}; // splice
     case 77: return (GuestSyscallResult){.value = splice_guest(host, args[0], args[1])}; // tee
+    case 71: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDFILE, args)};
+    case 285: return (GuestSyscallResult){.value = operate(task, host, GUEST_COPY_FILE_RANGE, args)};
+    case 223: return (GuestSyscallResult){.value = operate(task, host, GUEST_FADVISE, args)};
     case 186: case 187: case 188: case 189: // msgget, msgctl, msgrcv, msgsnd
     case 190: case 191: case 192: case 193: // semget, semctl, semtimedop, semop
     case 194: case 195: case 196: case 197: // shmget, shmctl, shmat, shmdt
@@ -1197,6 +1200,9 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 99: return (GuestSyscallResult){.value = sysinfo_guest(memory, args[0])};
     case 275: return (GuestSyscallResult){.value = splice_guest(host, args[0], args[2])}; // splice
     case 276: return (GuestSyscallResult){.value = splice_guest(host, args[0], args[1])}; // tee
+    case 40: return (GuestSyscallResult){.value = operate(task, host, GUEST_SENDFILE, args)};
+    case 326: return (GuestSyscallResult){.value = operate(task, host, GUEST_COPY_FILE_RANGE, args)};
+    case 221: return (GuestSyscallResult){.value = operate(task, host, GUEST_FADVISE, args)};
     case 158: return (GuestSyscallResult){.value = operate(task, host, GUEST_ARCH_PRCTL, args)};
     case 165: return (GuestSyscallResult){.value = operate(task, host, GUEST_MOUNT, args)};
     case 166: return (GuestSyscallResult){.value = operate(task, host, GUEST_UMOUNT, args)};
