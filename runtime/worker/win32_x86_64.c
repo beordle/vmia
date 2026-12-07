@@ -1698,6 +1698,7 @@ static int open_process(unsigned char *dispatch_end) {
     windows_threads_start(&active->guest, &worker.process);
     kernel_task_link(&active->guest.task);
     set_dispatch_stack(active, dispatch_end);
+    windows_instance_receive(&worker.instance, &worker.process); // what was sent meanwhile too
     return 0;
 }
 
@@ -1876,6 +1877,8 @@ static int restore_guest(const WindowsWorkerOptions *options) {
         kernel_ptable_set_host(table, (int32_t)thread->guest.tid, host, thread->guest.tid);
         if (!SetEvent(ready)) return reject("cannot start a thread of the snapshot");
     }
+    // Its threads are in place: what other processes send it reaches it, and what they sent before.
+    windows_instance_receive(&worker.instance, &worker.process);
     kernel_snapshot_threads_release(&restoring);
     if ((error = start_control(options->control))) return error;
     error = windows_snapshot_ready(options->snapshot_index);

@@ -81,9 +81,13 @@ int windows_instance_join(WindowsInstance *instance, KernelTask *task, int32_t p
         if (!error) error = kernel_ptable_set_host(&instance->local.processes, task->process->pid, host, task->process->pid);
         if (error) return error;
     }
-    // What other processes send it waits in the table, for the doorbell's relay to take.
-    kernel_wake_set_receiver(&instance->local.wake, kernel_signal_relay, task->process);
     return 0;
+}
+
+void windows_instance_receive(WindowsInstance *instance, KernelProcess *process) {
+    // What other processes send it waits in the table, for the doorbell's relay to take: from
+    // now on, and once now for what came before.
+    kernel_wake_set_receiver(&instance->local.wake, kernel_signal_relay, process);
 }
 
 int32_t windows_instance_parent(WindowsInstance *instance, int32_t pid) {
