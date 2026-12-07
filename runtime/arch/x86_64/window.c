@@ -1,0 +1,368 @@
+// The window mode of the x86-64 translator (window.h).
+
+#include "window.h"
+
+#include <string.h>
+
+int32_t x86_window_state_offset;
+
+enum {
+    RSP = 4,
+    RDI = 7,
+    R11 = 11,
+    // Below the guest's red zone, where the mode keeps the registers it borrows for an instruction
+    // (RSP is the host address of the guest's stack, which signal frames do not touch: they go to
+    // the host's signal stack).
+    SLOT0 = -136,
+    SLOT1 = -144,
+    SLOT2 = -152,
+    MAX_INSN = 15,
+};
+
+static void rex_w(X86Emit *e, unsigned reg, unsigned index, unsigned base) {
+    eb(e, (uint8_t)(0x48u | (reg >> 3) << 2 | (index >> 3) << 1 | base >> 3));
+}
+
+// rdgsbase r: the window's base. Touches no flags.
+static void emit_rdgsbase(X86Emit *e, unsigned r) {
+    eb(e, 0xf3u);
+    eb(e, (uint8_t)(0x48u | r >> 3));
+    eb(e, 0x0fu);
+    eb(e, 0xaeu);
+    eb(e, (uint8_t)(0xc8u | (r & 7u)));
+}
+
+// not r: touches no flags.
+static void emit_not(X86Emit *e, unsigned r) {
+    eb(e, (uint8_t)(0x48u | r >> 3));
+    eb(e, 0xf7u);
+    eb(e, (uint8_t)(0xd0u | (r & 7u)));
+}
+
+// lea dst, [base + index + disp] (index is not RSP): touches no flags.
+static void emit_lea3(X86Emit *e, unsigned dst, unsigned base, unsigned index, int32_t disp) {
+    rex_w(e, dst, index, base);
+    eb(e, 0x8du);
+    eb(e, (uint8_t)(0x84u | (dst & 7u) << 3));
+    eb(e, (uint8_t)((index & 7u) << 3 | (base & 7u)));
+    eu32(e, (uint32_t)disp);
+}
+
+// <op> reg, [rsp + disp]: 0x89 stores reg, 0x8b loads it.
+static void emit_rsp_slot(X86Emit *e, uint8_t op, unsigned reg, int32_t disp) {
+    rex_w(e, reg, 0, 0);
+    eb(e, op);
+    eb(e, (uint8_t)(0x84u | (reg & 7u) << 3));
+    eb(e, 0x24u);
+    eu32(e, (uint32_t)disp);
+}
+
+void x86_window_load_thread_state(X86Emit *e, unsigned reg) {
+    eb(e, 0x64u); // fs: the host's thread-local storage
+    eb(e, (uint8_t)(0x48u | (reg >> 3) << 2));
+    eb(e, 0x8bu);
+    eb(e, (uint8_t)(0x04u | (reg & 7u) << 3)); // mod 00, rm 100: a SIB
+    eb(e, 0x25u);                              // no base, no index: disp32
+    eu32(e, (uint32_t)x86_window_state_offset);
+}
+
+// r = the guest's RSP + disp, from RSP (r is not RSP): ~base + 1 is -base.
+static void emit_guest_rsp(X86Emit *e, unsigned r, int32_t disp) {
+    emit_rdgsbase(e, r);
+    emit_not(e, r);
+    emit_lea3(e, r, RSP, r, disp + 1);
+}
+
+// RSP = base + r + disp, r the guest's address it takes (r is not RSP).
+static void emit_set_rsp(X86Emit *e, unsigned r, int32_t disp) {
+    emit_rdgsbase(e, RSP);
+    emit_lea3(e, RSP, RSP, r, disp);
+}
+
+// ---- Which fields of an instruction name general registers ---------------------------------------
+
+enum { FIELD_REG = 1, FIELD_RM = 2, FIELD_OPCODE = 4 };
+
+// The fields of a legacy instruction that name general registers, for the instructions that may
+// name RSP as a value: the ALU, MOV, LEA, XCHG and their kin, and what takes a register in its
+// low opcode bits. VEX-encoded ones (BMI) are left out: none of them is run on RSP in practice, and
+// one that is goes as it is, with the host's RSP (not checked).
+static unsigned gpr_fields(const X86Decoded *d) {
+    if (d->has_vex) return 0;
+    uint8_t op = d->opcode;
+    if (d->map == 0) {
+        if (op < 0x40u && (op & 7u) < 4u) return FIELD_REG | FIELD_RM; // ADD .. CMP r/m, r and r, r/m
+        if (op == 0x63u || op == 0x69u || op == 0x6bu) return FIELD_REG | FIELD_RM;
+        if (op >= 0x84u && op <= 0x8bu) return FIELD_REG | FIELD_RM; // TEST, XCHG, MOV
+        if (op == 0x8du) return FIELD_REG;                           // LEA: its r/m is memory
+        if (op == 0x80u || op == 0x81u || op == 0x83u || op == 0x8fu || op == 0xc0u || op == 0xc1u ||
+            (op >= 0xd0u && op <= 0xd3u) || op == 0xc6u || op == 0xc7u || op == 0xf6u || op == 0xf7u ||
+            op == 0xfeu || op == 0xffu)
+            return FIELD_RM;
+        if ((op >= 0x50u && op <= 0x5fu) || (op >= 0x91u && op <= 0x97u) || (op >= 0xb8u && op <= 0xbfu))
+            return FIELD_OPCODE;
+        return 0;
+    }
+    if (d->map == 1) {
+        if (op == 0xafu || (op >= 0x40u && op <= 0x4fu) || op == 0xb6u || op == 0xb7u || op == 0xbeu ||
+            op == 0xbfu || op == 0xa3u || op == 0xabu || op == 0xb3u || op == 0xbbu || op == 0xa4u ||
+            op == 0xa5u || op == 0xacu || op == 0xadu || op == 0xb0u || op == 0xb1u || op == 0xc0u ||
+            op == 0xc1u || op == 0xbcu || op == 0xbdu || op == 0xb8u)
+            return FIELD_REG | FIELD_RM;
+        if (op == 0xbau || (op >= 0x90u && op <= 0x9fu)) return FIELD_RM;
+        if (op >= 0xc8u && op <= 0xcfu) return FIELD_OPCODE;
+    }
+    return 0;
+}
+
+static unsigned rm_reg(const X86Decoded *d) { return (d->modrm & 7u) | (d->ext & 1u) << 3; }
+static unsigned opcode_reg(const X86Decoded *d) { return (d->opcode & 7u) | (d->ext & 1u) << 3; }
+static int is_register_rm(const X86Decoded *d) { return d->has_modrm && (d->modrm >> 6) == 3; }
+
+// The fields of the instruction that name RSP as a value (not as the base of its memory operand).
+static unsigned rsp_fields(const X86Decoded *d) {
+    unsigned fields = gpr_fields(d), rsp = 0;
+    if ((fields & FIELD_REG) && d->has_modrm && modrm_reg(d) == RSP) rsp |= FIELD_REG;
+    if ((fields & FIELD_RM) && is_register_rm(d) && rm_reg(d) == RSP) rsp |= FIELD_RM;
+    if ((fields & FIELD_OPCODE) && opcode_reg(d) == RSP) rsp |= FIELD_OPCODE;
+    return rsp;
+}
+
+// ---- Memory operands -----------------------------------------------------------------------------
+
+// Whether the instruction accesses memory through its ModRM operand with an address the guest's: a
+// base other than RSP (or none), or RIP-relative. LEA and the hint NOPs access nothing.
+static int guest_memory_operand(const X86Decoded *d) {
+    if (!d->has_modrm || (d->modrm >> 6) == 3) return 0;
+    if (!d->has_vex && d->map == 0 && d->opcode == 0x8du) return 0;
+    if (!d->has_vex && d->map == 1 && (d->opcode == 0x1fu || d->opcode == 0x18u || d->opcode == 0x0du)) return 0;
+    return mem_base(d) != RSP;
+}
+
+// Emits `bytes` (d decodes them) with gs: on its memory operand, and a RIP-relative one made the
+// absolute guest address it names. 0, or -1 when it cannot.
+static int emit_with_window(X86Emit *e, const unsigned char *bytes, const X86Decoded *d, uint64_t guest_next_rip) {
+    if (!d->is_rip_rel) {
+        if (d->len + 1 > MAX_INSN) return -1;
+        eb(e, 0x65u);
+        ebytes(e, bytes, d->len);
+        return 0;
+    }
+    int32_t disp;
+    memcpy(&disp, bytes + d->disp_pos, 4);
+    uint64_t target = guest_next_rip + (uint64_t)(int64_t)disp;
+    if ((uint64_t)(int64_t)(int32_t)target != target || d->len + 2 > MAX_INSN) return -1;
+    // [disp32] through a SIB with neither base nor index: the index's X bit must be clear, which
+    // RIP-relative addressing ignores.
+    unsigned char out[MAX_INSN];
+    size_t n = 0;
+    out[n++] = 0x65u;
+    memcpy(out + n, bytes, d->modrm_pos);
+    if (d->has_rex) out[n + d->opcode_pos - 1] &= (unsigned char)~2u;
+    if (d->has_vex == 3 || d->has_vex == 4) out[n + d->prefix_end + 1] |= 0x40u; // inverted X
+    n += d->modrm_pos;
+    out[n++] = (unsigned char)((d->modrm & 0x38u) | 4u);
+    out[n++] = 0x25u;
+    int32_t absolute = (int32_t)target;
+    memcpy(out + n, &absolute, 4);
+    n += 4;
+    memcpy(out + n, bytes + d->disp_pos + 4, d->len - d->disp_pos - 4);
+    n += d->len - d->disp_pos - 4;
+    ebytes(e, out, n);
+    return 0;
+}
+
+// ---- RSP as a value ------------------------------------------------------------------------------
+
+// Whether the instruction changes RSP in place in a way the host address keeps right: ADD, SUB, ADC
+// and SBB (with an immediate or another register), INC and DEC, and AND with a mask whose high bits
+// are set (the window's base is aligned well above any such mask's low bits).
+static int arithmetic_in_place(const X86Decoded *d, const unsigned char *raw, unsigned fields) {
+    if (d->has_vex || d->map != 0) return 0;
+    uint8_t op = d->opcode;
+    unsigned digit = modrm_reg(d) & 7u;
+    if (fields == FIELD_RM && (op == 0x81u || op == 0x83u)) {
+        if (digit == 0 || digit == 2 || digit == 3 || digit == 5) return 1; // add, adc, sbb, sub
+        if (digit == 4) { // and
+            int64_t mask = op == 0x83u ? (int8_t)raw[d->imm_pos] : (int32_t)(raw[d->imm_pos] | raw[d->imm_pos + 1] << 8 |
+                                                                              raw[d->imm_pos + 2] << 16 |
+                                                                              (uint32_t)raw[d->imm_pos + 3] << 24);
+            return mask < 0;
+        }
+        return 0;
+    }
+    if (fields == FIELD_RM && op == 0xffu && digit <= 1) return 1; // inc, dec
+    // add, adc, sbb, sub rsp, r (r not RSP): the destination is the r/m field.
+    if (fields == FIELD_RM && (op == 0x01u || op == 0x11u || op == 0x19u || op == 0x29u)) return 1;
+    // add, adc, sbb, sub rsp, r/m with the destination in the reg field.
+    if (fields == FIELD_REG && (op == 0x03u || op == 0x13u || op == 0x1bu || op == 0x2bu)) return 1;
+    return 0;
+}
+
+// The instruction with `tmp` in each field of `fields` in place of RSP (a legacy instruction: its
+// REX, when it has one, takes tmp's high bit).
+static void substitute(unsigned char *bytes, const X86Decoded *d, unsigned fields, unsigned tmp) {
+    unsigned char *rex = d->has_rex ? &bytes[d->opcode_pos - 1] : NULL;
+    if (fields & FIELD_REG) {
+        bytes[d->modrm_pos] = (unsigned char)((bytes[d->modrm_pos] & ~0x38u) | (tmp & 7u) << 3);
+        if (rex) *rex = (unsigned char)((*rex & ~4u) | (tmp >> 3) << 2);
+    }
+    if (fields & FIELD_RM) {
+        bytes[d->modrm_pos] = (unsigned char)((bytes[d->modrm_pos] & ~7u) | (tmp & 7u));
+        if (rex) *rex = (unsigned char)((*rex & ~1u) | tmp >> 3);
+    }
+    if (fields & FIELD_OPCODE) {
+        size_t at = d->opcode_pos + (d->map == 1 ? 1 : 0);
+        bytes[at] = (unsigned char)((bytes[at] & ~7u) | (tmp & 7u));
+        if (rex) *rex = (unsigned char)((*rex & ~1u) | tmp >> 3);
+    }
+}
+
+// The instruction, which names RSP as a value in `fields`, run on the guest's RSP: in a borrowed
+// register, from which RSP is set again after it (base + whatever the instruction left there).
+static X86WindowResult emit_rsp_value(X86Emit *e, const unsigned char *raw, const X86Decoded *d, unsigned fields,
+                                      uint64_t guest_next_rip) {
+    uint8_t op = d->opcode;
+    int is_push = !d->has_vex && d->map == 0 && (op == 0x54u || (op == 0xffu && (modrm_reg(d) & 7u) == 6u));
+    int is_pop = !d->has_vex && d->map == 0 && (op == 0x5cu || (op == 0x8fu && (modrm_reg(d) & 7u) == 0u));
+    uint32_t avoid = named_gprs(d) | 1u << RSP;
+    if (fields & FIELD_OPCODE) avoid |= 1u << opcode_reg(d);
+    if (is_register_rm(d)) avoid |= 1u << rm_reg(d);
+    int wide = can_use_r8_r15(d);
+    unsigned tmp = pick_free_tmp(avoid, wide);
+    unsigned tmp2 = pick_free_tmp(avoid | 1u << tmp, 1);
+    unsigned char bytes[MAX_INSN];
+    memcpy(bytes, raw, d->len);
+    substitute(bytes, d, fields, tmp);
+    int memory = guest_memory_operand(d);
+
+    if (is_push) { // push the guest's RSP: RSP moves by itself
+        emit_rsp_slot(e, 0x89u, tmp, SLOT0);
+        emit_guest_rsp(e, tmp, 0);
+        if (memory ? emit_with_window(e, bytes, d, guest_next_rip) : (ebytes(e, bytes, d->len), 0)) return X86_WINDOW_UNSUPPORTED;
+        emit_rsp_slot(e, 0x8bu, tmp, SLOT0 + 8);
+        return X86_WINDOW_EMITTED;
+    }
+    emit_rsp_slot(e, 0x89u, tmp, SLOT0);
+    emit_rsp_slot(e, 0x89u, tmp2, SLOT1);
+    if (is_pop) { // pop rsp: RSP becomes the value at the top of the stack
+        if (memory) return X86_WINDOW_UNSUPPORTED;
+        emit_rsp_slot(e, 0x8bu, tmp, 0);
+        emit_rdgsbase(e, tmp2);
+        emit_not(e, tmp2);
+    } else {
+        emit_rdgsbase(e, tmp2);
+        emit_not(e, tmp2);
+        emit_lea3(e, tmp, RSP, tmp2, 1);
+        if (memory ? emit_with_window(e, bytes, d, guest_next_rip) : (ebytes(e, bytes, d->len), 0)) return X86_WINDOW_UNSUPPORTED;
+    }
+    // RSP = base + tmp: tmp2 holds ~base.
+    emit_not(e, tmp2);
+    emit_lea3(e, tmp2, tmp2, tmp, 0);
+    emit_rsp_slot(e, 0x8bu, tmp, SLOT0);
+    emit_rsp_slot(e, 0x89u, tmp2, SLOT2);
+    emit_rsp_slot(e, 0x8bu, tmp2, SLOT1);
+    emit_rsp_slot(e, 0x8bu, RSP, SLOT2);
+    return X86_WINDOW_EMITTED;
+}
+
+// The common moves between RSP and the guest's values, each in a few flagless instructions.
+static int emit_rsp_fast(X86Emit *e, const unsigned char *raw, const X86Decoded *d, unsigned fields) {
+    if (d->has_vex || !(d->ext & 8u) || d->has_66) return 0; // 64-bit operands only
+    uint8_t op = d->opcode;
+    if (d->map != 0) return 0;
+    if (is_register_rm(d) && (op == 0x89u || op == 0x8bu)) {
+        unsigned to = op == 0x89u ? rm_reg(d) : modrm_reg(d);
+        unsigned from = op == 0x89u ? modrm_reg(d) : rm_reg(d);
+        if (from == RSP && to != RSP) { // mov r, rsp
+            emit_guest_rsp(e, to, 0);
+            return 1;
+        }
+        if (to == RSP && from != RSP) { // mov rsp, r
+            emit_set_rsp(e, from, 0);
+            return 1;
+        }
+        return 0;
+    }
+    if (op == 0x8du && fields == FIELD_REG) return 0; // lea rsp, [...]: below
+    if (op == 0x8du && !d->has_sib && !d->is_rip_rel) {
+        int32_t disp = d->disp_size == 1 ? (int8_t)raw[d->disp_pos] : 0;
+        if (d->disp_size == 4) memcpy(&disp, raw + d->disp_pos, 4);
+        unsigned base = (unsigned)mem_base(d);
+        if (modrm_reg(d) == RSP && base != RSP) { // lea rsp, [r + disp]
+            emit_set_rsp(e, base, disp);
+            return 1;
+        }
+    }
+    if (op == 0x8du && modrm_reg(d) != RSP && mem_base(d) == RSP && d->has_sib && ((d->sib >> 3) & 7u) == 4u &&
+        !(d->ext & 2u)) { // lea r, [rsp + disp]
+        int32_t disp = d->disp_size == 1 ? (int8_t)raw[d->disp_pos] : 0;
+        if (d->disp_size == 4) memcpy(&disp, raw + d->disp_pos, 4);
+        emit_guest_rsp(e, modrm_reg(d), disp);
+        return 1;
+    }
+    return 0;
+}
+
+// ---- String instructions -------------------------------------------------------------------------
+
+// MOVS, CMPS, STOS, LODS and SCAS: whether they address ES:RDI, and DS:RSI.
+static int string_operands(const X86Decoded *d, int *rdi, int *rsi) {
+    if (d->has_vex || d->map != 0) return 0;
+    uint8_t op = d->opcode;
+    if (op < 0xa4u || op > 0xafu || op == 0xa8u || op == 0xa9u) return 0;
+    *rdi = op != 0xacu && op != 0xadu;
+    *rsi = op <= 0xa7u || op == 0xacu || op == 0xadu;
+    return 1;
+}
+
+static X86WindowResult emit_string(X86Emit *e, const unsigned char *raw, const X86Decoded *d, int rdi, int rsi) {
+    if (d->has_67 || d->len + 1 > MAX_INSN) return X86_WINDOW_UNSUPPORTED; // ESI and EDI: not placed
+    if (rdi) {
+        emit_rsp_slot(e, 0x89u, R11, SLOT0);
+        emit_rdgsbase(e, R11);
+        emit_lea3(e, RDI, RDI, R11, 0);
+    }
+    if (rsi) eb(e, 0x65u);
+    ebytes(e, raw, d->len);
+    if (rdi) {
+        emit_not(e, R11);
+        emit_lea3(e, RDI, RDI, R11, 1);
+        emit_rsp_slot(e, 0x8bu, R11, SLOT0);
+    }
+    return X86_WINDOW_EMITTED;
+}
+
+// ---- The instructions ----------------------------------------------------------------------------
+
+X86WindowResult x86_window_emit(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t guest_next_rip) {
+    if (!d->has_vex && d->map == 0 && d->opcode == 0xc9u) { // leave: mov rsp, rbp; pop rbp
+        emit_set_rsp(e, 5, 0);
+        eb(e, 0x5du);
+        return X86_WINDOW_EMITTED;
+    }
+    if (!d->has_vex && d->map == 0 && d->opcode == 0xc8u) return X86_WINDOW_UNSUPPORTED; // enter
+    int rdi, rsi;
+    if (string_operands(d, &rdi, &rsi)) return emit_string(e, raw, d, rdi, rsi);
+    // Implicit DS operands: XLAT, MOV moffs, MASKMOVQ and MASKMOVDQU (DS:RDI).
+    if (!d->has_vex && ((d->map == 0 && (d->opcode == 0xd7u || (d->opcode >= 0xa0u && d->opcode <= 0xa3u))) ||
+                        (d->map == 1 && d->opcode == 0xf7u))) {
+        if (d->len + 1 > MAX_INSN) return X86_WINDOW_UNSUPPORTED;
+        eb(e, 0x65u);
+        ebytes(e, raw, d->len);
+        return X86_WINDOW_EMITTED;
+    }
+    if (d->has_vex && d->map == 1 && d->opcode == 0xf7u) { // VMASKMOVDQU
+        if (d->len + 1 > MAX_INSN) return X86_WINDOW_UNSUPPORTED;
+        eb(e, 0x65u);
+        ebytes(e, raw, d->len);
+        return X86_WINDOW_EMITTED;
+    }
+    unsigned fields = rsp_fields(d);
+    if (fields && !arithmetic_in_place(d, raw, fields)) {
+        if (emit_rsp_fast(e, raw, d, fields)) return X86_WINDOW_EMITTED;
+        return emit_rsp_value(e, raw, d, fields, guest_next_rip);
+    }
+    if (!guest_memory_operand(d)) return X86_WINDOW_PLAIN;
+    return emit_with_window(e, raw, d, guest_next_rip) ? X86_WINDOW_UNSUPPORTED : X86_WINDOW_EMITTED;
+}

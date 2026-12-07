@@ -255,6 +255,7 @@ arch/x86_64/insn_isa.c
 arch/x86_64/decode.c
 arch/x86_64/compat.c
 arch/x86_64/store_decode.c
+arch/x86_64/window.c
 
 [macos-worker]
 worker/darwin_aarch64.c
