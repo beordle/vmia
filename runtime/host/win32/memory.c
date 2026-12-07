@@ -31,7 +31,7 @@ struct WindowsAllocation {
     WindowsAllocation *next;
     int shared;
     // A copy-on-write view (shared too, for the granules it holds): a private mapping of a memory
-    // object, a program image's (core/mm/image.h). The pages the guest writes are the process's
+    // object, a program image's (core/task/image.h). The pages the guest writes are the process's
     // own, so a fork child gets them by content (host/win32/fork.c) rather than by mapping the
     // section again, and a split keeps them (cut_view).
     int copy;
@@ -671,7 +671,7 @@ static int host_unmap(const MmSpace *space, uint64_t start, uint64_t size) {
 static int host_map(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
                     const MmSource *source, uint64_t offset) {
     if (flags & MM_SHARED) return map_view(space, start, size, access, flags, source, offset, 0);
-    // A private mapping of a memory object (core/mm/image.h); any other file's is a copy.
+    // A private mapping of a memory object (core/task/image.h); any other file's is a copy.
     if (source && !source->contents) return map_view(space, start, size, access, flags, source, offset, 1);
     uint64_t end = start + size;
     if (!private_fits(space, start, end)) return flags & MM_REPLACE ? -LINUX_EINVAL : -LINUX_EEXIST;
@@ -762,14 +762,22 @@ static int host_sync(const MmSpace *space, uint64_t start, uint64_t size, uint64
 
 // A private mapping of a section (a memory object's, an image file's) is a copy-on-write view, which
 // starts on a granule of the section: what the loader maps an image file's pages with
-// (core/mm/image.h, MmHost.file_granule).
+// (core/task/image.h, MmHost.file_granule).
 static const MmHost windows_host = {
     .map = host_map, .unmap = host_unmap, .protect = host_protect, .advise = host_advise, .sync = host_sync,
     .file_granule = MM_GRANULE,
 };
 
+// The worker's window (MmSpace.low, .high): all the address space a Windows process may allocate,
+// from 64 KiB (Windows' lowest, as Linux's usual vm.mmap_min_addr) to the top of its 47 bits, as
+// the Linux worker's window is the guest's whole address space. What has an address of its own
+// goes there as on Linux (core/mm/mm.h): a fixed-address program at 0x400000, MAP_FIXED, a
+// snapshot's mappings restored from any host; what the kernel places stays in the arena.
+enum { WINDOW_LOW = 0x10000 };
+static const uint64_t window_high = UINT64_C(0x7fffffff0000);
+
 static MmSpace space_of(GuestMemory *memory, WindowsAllocation **allocations) {
-    return (MmSpace){.memory = memory, .low = MM_ARENA, .high = MM_ARENA_END,
+    return (MmSpace){.memory = memory, .low = WINDOW_LOW, .high = window_high,
                      .map_32bit_limit = map_32bit_limit, .host = &windows_host, .context = allocations};
 }
 

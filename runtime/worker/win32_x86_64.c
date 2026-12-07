@@ -12,11 +12,13 @@
 #include "../host/win32/socket_handoff.h"
 #include "../host/win32/threads.h"
 #include "../host/win32/win_hal.h"
+#include "../host/win32/interval_timer.h"
+#include "../host/win32/usage.h"
 #include "../abi/cpu_model.h"
 #include "../abi/guest_abi.h"
 #include "../abi/x86_64/context.h"
 #include "../core/abi_wire.h"
-#include "core/mm/image.h"
+#include "core/task/image.h"
 #include "core/task/clock.h"
 #include "core/task/cred.h"
 #include "core/task/sys_cred.h"
@@ -1009,32 +1011,6 @@ static int64_t guest_random(const uint64_t args[6]) {
     return size;
 }
 
-// getrusage (who, usage): the CPU times of this worker, which is the guest process, or of the
-// calling thread. RUSAGE_CHILDREN is the core process table's guest wait accounting.
-static int64_t guest_rusage(KernelTask *task, const uint64_t args[6]) {
-    int32_t who = (int32_t)args[0];
-    FILETIME creation, exit, kernel = {0}, user = {0};
-    if (who == 0) {
-        if (!GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user)) return -LINUX_EINVAL;
-    } else if (who == 1) {
-        if (!GetThreadTimes(GetCurrentThread(), &creation, &exit, &kernel, &user)) return -LINUX_EINVAL;
-    } else if (who != -1) {
-        return -LINUX_EINVAL;
-    }
-    // x86-64 Linux's struct rusage: ru_utime and ru_stime (timevals), then 14 longs.
-    int64_t usage[18] = {0};
-    const FILETIME *times[2] = {&user, &kernel};
-    for (int i = 0; i < 2; ++i) {
-        uint64_t ticks = ((uint64_t)times[i]->dwHighDateTime << 32) | times[i]->dwLowDateTime; // 100 ns
-        usage[2 * i] = (int64_t)(ticks / 10000000);
-        usage[2 * i + 1] = (int64_t)(ticks % 10000000 / 10);
-    }
-    if (who == -1) kernel_children_usage(task->process, usage);
-    if (!mapped(args[1], sizeof(usage), GUEST_WRITE)) return -LINUX_EFAULT;
-    memcpy((void *)(uintptr_t)args[1], usage, sizeof(usage));
-    return 0;
-}
-
 static int64_t guest_nanosleep(uint64_t address, uint64_t left) {
     return windows_nanosleep_guest(&worker.image.memory, address, left, &kernel_block_hooks);
 }
@@ -1130,6 +1106,7 @@ typedef struct {
     GuestContext regs; // its xsave points nowhere: the area follows
     _Alignas(64) unsigned char xsave[FORK_XSAVE_BYTES];
     uint64_t fs_base, clear_tid;
+    uint64_t gs_base; // the guest's (arch_prctl ARCH_SET_GS), which a fork child keeps, as on Linux
     uint64_t set_tid; // CLONE_CHILD_SETTID: where the child writes its tid, or 0
     uint64_t signal_mask;
     LinuxStackT altstack;
@@ -1214,7 +1191,7 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     if (request->flags & KERNEL_CLONE_CLEAR_SIGHAND) kernel_signal_clear_actions(process.actions);
 
     static ForkThread thread;
-    thread = (ForkThread){.regs = *regs, .fs_base = fs_base,
+    thread = (ForkThread){.regs = *regs, .fs_base = fs_base, .gs_base = active->shadow.gs_base,
                           .clear_tid = request->flags & KERNEL_CLONE_CHILD_CLEARTID ? request->child_tid : 0,
                           .set_tid = request->flags & KERNEL_CLONE_CHILD_SETTID ? request->child_tid : 0,
                           .signal_mask = task->signal_mask, .altstack = task->altstack};
@@ -1621,9 +1598,9 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY: case GUEST_TIME:
         return linux_clock_operation(&worker.image.memory, op, args, windows_sample_clock);
     case GUEST_NANOSLEEP: return guest_nanosleep(args[0], args[1]);
+    case GUEST_ITIMER: return kernel_itimer_guest(task, args, windows_real_itimer);
     case GUEST_CLOCK_NANOSLEEP: return windows_clock_nanosleep_guest(&worker.image.memory, args, &kernel_block_hooks);
     case GUEST_YIELD: SwitchToThread(); return 0;
-    case GUEST_GETRUSAGE: return guest_rusage(task, args);
     case GUEST_TEST_HANDLE: return test_handle(files, args);
     case GUEST_SET_TID_ADDRESS:
         if (args[0] && ((args[0] & 3) || !mapped(args[0], sizeof(uint32_t), GUEST_WRITE))) return -14;
@@ -1641,6 +1618,7 @@ static int64_t map_file(KernelTask *task, const GuestFdResource *file, const uin
 }
 
 static const GuestHost windows_host = {
+    .usage = windows_usage,
     .files = &worker.files, .kernel_files = &worker.kernel_files, .operation = operation, .clone_fs_vfork = 1,
     .events = &windows_fd_events, .map_file = map_file,
 };
@@ -1972,7 +1950,7 @@ static int start_guest(const WindowsWorkerOptions *options) {
     GuestAddress entry, sp;
     worker.process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &worker.image.memory};
     if (kernel_signal_set_cpu(&worker.process, &worker.cpu)) return reject("the guest's CPU has no signal frame layout");
-    // The instance first: its processes share the program's image (core/mm/image.h), and the
+    // The instance first: its processes share the program's image (core/task/image.h), and the
     // translations of its code, in banks this process makes (shared_banks).
     if (join_instance(options->instance, options->broker, 0)) return reject("cannot set up the process's instance");
     worker.share = WORKER_SHARE_CREATE;
@@ -2052,6 +2030,7 @@ int windows_run_fork(HANDLE section) {
     x86_shadow_load_context(&active->shadow, &regs);
     memcpy(x86_xsave_area(&active->shadow), thread->xsave, X86_XSAVE_BYTES);
     active->shadow.fs_base = thread->fs_base;
+    active->shadow.gs_base = thread->gs_base;
     windows_snapshot_close(&view);
     if ((error = start_control(INVALID_HANDLE_VALUE))) return error;
     return enter_guest();

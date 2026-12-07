@@ -15,6 +15,9 @@ target darwin-launcher: core abi host-darwin macos-launcher
 target darwin-cli: macos-cli
 target darwin-rosetta-launcher: macos-rosetta-launcher
 target darwin-x86_64-worker: core abi host-darwin darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-x86_64 macos-x86_64-worker
+# Optional: 32-bit (WoW64) code of that worker run on Unicorn, linked in only with VMIA_X86_COMPAT_UNICORN
+# (build_rosetta_macos.sh).
+target darwin-x86_64-compat: macos-x86_64-compat
 
 # Tests: tests/linux (the instance broker, the system call filter), tests/windows (the Windows host
 # layer), tests/arch (each translator with the CPU model it shows the guest).
@@ -51,7 +54,7 @@ core/event/pipe.c
 core/event/shared_pipe.c
 core/event/epoll.c
 core/mm/mm.c
-core/mm/image.c
+core/task/image.c
 core/instance/object.c
 core/ipc/sysvipc.c
 core/task/signal.c
@@ -175,6 +178,7 @@ host/posix/poll_wait.c
 host/posix/host_file.c
 host/posix/host_events.c
 host/posix/interval_timer.c
+host/posix/usage.c
 host/posix/dir_fs.c
 host/linux/unnamed.c
 host/posix/ipc.c
@@ -187,7 +191,8 @@ host/win32/host_memory.c
 host/win32/host_socket.c
 
 # A host's services that need no engine, which its tests (tests/linux, tests/windows) build with
-# core/ alone: the instance broker, host processes, files, pipes, threads and signals.
+# core/ alone: the instance broker (and the audio it serves), host processes, files, pipes, threads
+# and signals.
 [host-linux-services]
 host/linux/broker.c
 host/linux/host_process.c
@@ -203,9 +208,13 @@ host/win32/unnamed.c
 host/win32/host_pipe.c
 host/win32/threads.c
 host/win32/signals.c
+host/win32/interval_timer.c
+host/win32/usage.c
 host/win32/children.c
 host/win32/wake.c
 host/win32/broker.c
+host/win32/audio.c
+host/win32/audio_devices.c
 host/win32/serial.c
 host/win32/worker_options.c
 host/win32/fork.c
@@ -230,6 +239,9 @@ abi/aarch64/signal_frame.c
 [macos-rosetta-launcher]
 host/darwin/rosetta_launcher.c
 
+[macos-x86_64-compat]
+host/darwin/compat_x86.c
+
 [darwin-guest-services]
 host/darwin/guest_services.c
 
@@ -246,6 +258,7 @@ host/darwin/unix_message.c
 host/posix/host_file.c
 host/posix/host_events.c
 host/posix/interval_timer.c
+host/posix/usage.c
 host/posix/dir_fs.c
 host/darwin/unnamed.c
 host/posix/ipc.c
@@ -280,6 +293,8 @@ host/darwin/instance_jobs.c
 host/darwin/tty_mode.c
 host/darwin/serial_broker.c
 host/posix/host_file.c
+host/posix/interval_timer.c
+host/posix/usage.c
 host/posix/dir_fs.c
 host/darwin/unnamed.c
 
@@ -320,8 +335,6 @@ host/win32/image.c
 host/win32/win_hal.c
 host/win32/fd_events.c
 host/win32/control.c
-host/win32/audio.c
-host/win32/audio_devices.c
 host/win32/snapshot.c
 
 # x86-64 worker on the x86-64 shadow engine (tools/build_windows.sh).

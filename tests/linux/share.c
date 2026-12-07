@@ -10,8 +10,9 @@
 //                        the other process (strict: it must, as in the worker's layout), and calls
 //                        through a function pointer from shared code
 //   share patch [strict] runs `share sibling` and `share patcher` at once: the patcher makes the
-//                        library's code writable and patches it while a thread of it runs it (it
-//                        leaves sharing, and runs the new code); the sibling runs the library all
+//                        library's code writable and patches it while a thread of it keeps calling
+//                        it (paused outside it for the change; it leaves sharing, and runs the new
+//                        code); the sibling runs the library all
 //                        along and sees its own code only. With `strict` (the worker's layout), the
 //                        patcher has the library where the sibling has it, so that it shares the
 //                        sibling's translations (run.sh checks that it adopted blocks, and left
@@ -247,13 +248,19 @@ static int change_library(const char *how, void **where) {
     wait_calls(100000);
     if (seen != 1) return fail("the library's value");
     if (!strcmp(how, "patch")) {
-        // mov eax, 7; ret, at the start of share_value, while the thread runs it.
+        // mov eax, 7; ret, at the start of share_value, once the thread is out of the library: these
+        // bytes cover several of the old instructions, and a thread between two of them as they
+        // change would run neither function (natively too: a torn ret, after the push it skips).
+        // The thread's loop runs on, and calls it again as changed.
         static const unsigned char code[] = {0xb8, 7, 0, 0, 0, 0xc3};
-        uintptr_t start = (uintptr_t)current, page = start & ~(uintptr_t)4095;
+        int (*value)(int) = current;
+        uintptr_t start = (uintptr_t)value, page = start & ~(uintptr_t)4095;
         size_t size = ((start + sizeof(code) + 4095) & ~(uintptr_t)4095) - page;
+        quiesce();
         if (mprotect((void *)page, size, PROT_READ | PROT_WRITE | PROT_EXEC)) return fail("mprotect");
         memcpy((void *)start, code, sizeof(code));
         if (mprotect((void *)page, size, PROT_READ | PROT_EXEC)) return fail("mprotect");
+        current = value;
         if (wait_seen(7)) return fail("the thread never ran the patched code");
     } else if (!strcmp(how, "fixed")) {
         // A page of its own over the library's page that share_value is on, with mov eax, 9; ret

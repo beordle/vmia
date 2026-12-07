@@ -147,7 +147,7 @@ static void fill_segment(unsigned char *pages, const ElfImage *image, size_t i, 
 }
 
 // Loads position-independent `image` from `file` anywhere: its file's own pages where the loader
-// may map them (core/mm/image.h, kernel_image_direct), else the instance's copy of it mapped
+// may map them (core/task/image.h, kernel_image_direct), else the instance's copy of it mapped
 // copy-on-write where there is one (kernel_image_acquire), else its segments copied in. Fills in
 // `regions` with its pages and *bias with its load bias.
 static const char *load_interpreter_segments(GuestMemory *memory, const ElfImage *image, const KernelImageFile *file,

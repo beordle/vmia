@@ -1,5 +1,4 @@
 #include "core/fd/file_io.h"
-#include "core/task/exec_hooks.h"
 #include "core/task/task.h"
 
 #include <stdlib.h>
@@ -103,7 +102,7 @@ int64_t guest_stream_writev(const GuestMemory *memory, GuestFdResource resource,
 
 int guest_read_held(const GuestMemory *memory, GuestFdResource resource, GuestAddress address, size_t length,
                     int64_t offset, int64_t *result) {
-    if (!length || !resource.ops || !resource.ops->read_held || !exec_plain_stores()) return 0;
+    if (!length || !resource.ops || !resource.ops->read_held || !guest_memory_plain_stores()) return 0;
     size_t writable = guest_memory_prefix(memory, address, length, GUEST_WRITE);
     if (!writable) return 0;
     if (!resource.ops->read_held(resource.metadata, guest_memory_data(memory, address.value), writable, offset,

@@ -173,7 +173,7 @@ typedef struct KernelFileOps {
     void (*async_state)(void *obj, GuestFileAsync *state, unsigned fields);
     int (*stat)(void *obj, KernelStat *out);
     // How coarse the file's change and modification times are, in nanoseconds: a write that comes
-    // that long after the last change gets a later time (what core/mm/image.h relies on to know a
+    // that long after the last change gets a later time (what core/task/image.h relies on to know a
     // file unchanged by its stat). 0 for a file whose bytes never change. Optional: NULL, or a
     // negative result, where the file system does not say.
     int64_t (*time_granularity)(void *obj);
@@ -248,7 +248,7 @@ typedef struct KernelFileOps {
     // The host file whose bytes from *offset on are this file's, the same for as long as it is open
     // and they do not change (a host file's own, from 0; an image file system's pack, from the file's
     // data), and how many bytes it has in all (*size): a private mapping of this file may map that
-    // file's pages instead of copying them (the loader, core/mm/image.h, kernel_image_fill). A handle
+    // file's pages instead of copying them (the loader, core/task/image.h, kernel_image_fill). A handle
     // MmSource.host_file takes, valid while the open file is. Optional: NULL, or -LINUX_ENODEV.
     int (*backing)(void *obj, int64_t *host_file, uint64_t *offset, uint64_t *size);
     void (*close)(void *obj);

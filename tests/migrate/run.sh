@@ -83,7 +83,8 @@ fail_case() { # name why
     failed="$failed $1"
 }
 
-# The CPU baseline the guests are shown (cpu=BASELINE before a freeze sets another).
+# The CPU baseline the guests are shown (cpu=BASELINE before a freeze sets another; empty: the
+# worker's default, the best named baseline the host has whole).
 cpu=x86-64-v2
 
 # Runs the Linux worker command `[VAR=VALUE...] WORKER ARG...` until it prints READY, then has it
@@ -93,7 +94,7 @@ freeze_linux() { # name ready [VAR=VALUE...] worker arguments...
     shift 2
     # A run.out left by an earlier run must not answer wait_line before this guest starts.
     rm -f "$out/$name.snap" "$out/$name.ctl" "$out/$name-run.out" "$out/$name-run.err"
-    env ELFRUN_CPU="$cpu" ELFRUN_CONTROL="$out/$name.ctl" "$@" \
+    env ${cpu:+ELFRUN_CPU="$cpu"} ELFRUN_CONTROL="$out/$name.ctl" "$@" \
         >"$out/$name-run.out" 2>"$out/$name-run.err" </dev/null &
     guest=$!
     wait_line "$out/$name-run.out" "$ready" &&
@@ -108,7 +109,7 @@ freeze_windows() { # name ready run-arguments...
     name=$1 ready=$2
     shift 2
     rm -f "$out/$name.snap" "$out/$name-run.out" "$out/$name-run.err"
-    on_wine run --cpu="$cpu" --control "vmia-migrate-$name-$$" "$@" >"$out/$name-run.out" 2>"$out/$name-run.err" \
+    on_wine run ${cpu:+--cpu="$cpu"} --control "vmia-migrate-$name-$$" "$@" >"$out/$name-run.out" 2>"$out/$name-run.err" \
         </dev/null &
     guest=$!
     wait_line "$out/$name-run.out" "$ready" &&
@@ -208,6 +209,23 @@ if freeze_linux "$name" 'count 10' "$linux_worker" "$guest_dir/snapshot" counter
 else
     fail_case "$name" "the Linux worker wrote no snapshot"
 fi
+
+# The same with no baseline named: each worker's default is a named baseline, so the guest can be
+# saved and goes on on the other host (both run on this one machine, so they choose the same).
+cpu=
+name=linux-to-windows-default-cpu
+if freeze_linux "$name" 'count 10' "$linux_worker" "$guest_dir/snapshot" counter 60; then
+    restore_windows "$name" --mount "$root" && check_counter "$name"
+else
+    fail_case "$name" "the Linux worker wrote no snapshot"
+fi
+name=windows-to-linux-default-cpu
+if freeze_windows "$name" 'count 10' --mount "$root" "$(windows_path "$guest_dir/snapshot")" counter 60; then
+    restore_linux "$name" && check_counter "$name"
+else
+    fail_case "$name" "the Windows worker wrote no snapshot"
+fi
+cpu=x86-64-v2
 
 name=linux-to-windows-state
 rm -f "$guest_dir/$name.go"

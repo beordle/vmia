@@ -35,6 +35,11 @@ typedef enum {
     GUEST_CPU_X86_64_V2 = 2,
     GUEST_CPU_X86_64_V3 = 3,
     GUEST_CPU_X86_64_V4 = 4,
+    // A level and AES-NI and PCLMULQDQ, which no level has although every CPU of v3 does (Intel's
+    // since 2010, AMD's since 2011): TLS, SSH and disk encryption are several times slower without
+    // them. The x86-64 counterpart of armv8-crypto.
+    GUEST_CPU_X86_64_V2_CRYPTO = 5,
+    GUEST_CPU_X86_64_V3_CRYPTO = 6,
     GUEST_CPU_ARMV8 = 16,            // aarch64: FP and Advanced SIMD
     GUEST_CPU_ARMV8_CRYPTO = 17,     // and AES, PMULL, SHA1, SHA2, CRC32
     GUEST_CPU_ARMV8_CRYPTO_LSE = 18, // and the LSE atomics (emulated where the host lacks them)
@@ -255,8 +260,11 @@ typedef struct {
 
 _Static_assert(sizeof(GuestCpuModel) == 56, "GuestCpuModel is recorded as it is");
 
-// The baseline a worker uses unless told otherwise: GUEST_CPU_HOST (see refactor/05-engine.md for
-// why). A guest that is to move between machines is started with a named one.
+// The baseline a worker uses unless told otherwise: a named one, so that every guest can be
+// snapshotted and restored on another machine (refactor/05-engine.md): the first of x86-64-v3-crypto,
+// x86-64-v2-crypto, x86-64-v2 and x86-64-v1 (aarch64: armv8-crypto-lse, armv8-crypto, armv8) that the
+// host has whole. GUEST_CPU_HOST shows the host as it is, which only a snapshot that restores on the
+// same CPU allows.
 GuestCpuBaseline guest_cpu_default_baseline(GuestMachine machine);
 // The baseline `name` names for `machine` ("host", "x86-64-v2", "armv8-crypto", ...), or -1.
 int guest_cpu_baseline_parse(GuestMachine machine, const char *name);
