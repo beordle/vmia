@@ -2138,6 +2138,13 @@ int32_t kernel_ptable_wait_once(KernelProcessTable *table, int32_t caller, int32
     return look(table, caller, kernel_wait4_selector(pid), options, out, NULL, events, NULL);
 }
 
+// The parked wait's sleep (KernelParkWordWait): the host's, which has no deadline of its own.
+static int park_wait(void *context, struct KernelTask *task, _Atomic uint32_t *events, uint32_t seen, int64_t deadline_ns) {
+    (void)deadline_ns;
+    KernelProcessTable *table = context;
+    return table->host->wait(table->context, task, events, seen);
+}
+
 int32_t kernel_ptable_wait(KernelProcessTable *table, struct KernelTask *task, int32_t caller, KernelWaitSelector selector,
                            int options, KernelWaitResult *out) {
     int interrupted = 0;
@@ -2169,7 +2176,7 @@ int32_t kernel_ptable_wait(KernelProcessTable *table, struct KernelTask *task, i
         // Where the call may, it parks on the word (core/event/park.h) and looks again when it
         // runs again; a signal then is the next look's to see.
         if (task && kernel_park_may(task))
-            return (int32_t)kernel_park_hold_word(task, table->host->wait, table->context, events, seen);
+            return (int32_t)kernel_park_hold_word(task, park_wait, table, events, seen, -1);
         int error = table->host->wait(table->context, task, events, seen);
         if (error && error != -LINUX_EINTR) return error;
         interrupted = (error == -LINUX_EINTR);

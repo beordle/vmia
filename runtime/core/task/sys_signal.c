@@ -1,4 +1,5 @@
 #include "core/task/sys_signal.h"
+#include "core/task/clock.h"
 #include "core/task/observe.h"
 #include "core/task/ptrace.h"
 #include "core/task/timer.h"
@@ -9,6 +10,7 @@
 #include "core/task/sys_task.h"
 #include "core/task/signalfd.h"
 #include "core/task/vfork.h"
+#include "core/event/park.h"
 #include "core/event/waiter.h"
 #include "abi/guest_abi.h"
 
@@ -1036,12 +1038,26 @@ int64_t kernel_sigreturn(KernelTask *task) {
     return process->abi->syscall_value(regs);
 }
 
-// Waits until a signal is deliverable; then the call is interrupted (kernel_syscall_exit).
+// The parked wait's sleep on the process's signal_events (KernelParkWordWait): the host's
+// (HostThread.wait_signal), until `deadline_ns`.
+static int wait_signal_word(void *context, KernelTask *task, _Atomic uint32_t *events, uint32_t seen,
+                            int64_t deadline_ns) {
+    (void)task, (void)events;
+    KernelProcess *process = context;
+    if (deadline_ns < 0) return process->host->thread->wait_signal(process, seen, NULL);
+    int64_t left = deadline_ns - kernel_clock_monotonic_ns();
+    return left <= 0 ? -LINUX_ETIMEDOUT : process->host->thread->wait_signal(process, seen, &left);
+}
+
+// Waits until a signal is deliverable; then the call is interrupted (kernel_syscall_exit). Where
+// the call may, it parks on the process's signal_events (core/event/park.h).
 static int64_t wait_deliverable(KernelTask *task) {
     KernelProcess *process = task->process;
     for (;;) {
         uint32_t seen = atomic_load_explicit(&process->signal_events, memory_order_acquire);
         if (kernel_signal_deliverable(task)) return -LINUX_EINTR;
+        if (kernel_park_may(task))
+            return kernel_park_hold_word(task, wait_signal_word, process, &process->signal_events, seen, -1);
         process->host->thread->wait_signal(process, seen, NULL);
     }
 }
@@ -1052,9 +1068,9 @@ int64_t kernel_sigsuspend(KernelTask *task, uint64_t mask, uint64_t sigsetsize) 
     uint64_t wait_mask;
     if (sigsetsize != sizeof(uint64_t)) return -LINUX_EINVAL;
     if (guest_copy_in(process->memory, mask, &wait_mask, sizeof(wait_mask))) return -LINUX_EFAULT;
-    task->saved_mask = kernel_signal_swap_mask(task, wait_mask);
-    task->has_saved_mask = 1;
-    kernel_observe_exit(task, KERNEL_EXIT_STATE); // the mask comes back as the call returns
+    // In force until the call returns, and after, until the signals it let in are delivered; once
+    // only, however often a parked call runs again.
+    kernel_signal_wait_mask_begin(task, wait_mask);
     return wait_deliverable(task);
 }
 
@@ -1084,6 +1100,10 @@ int64_t kernel_sigtimedwait(KernelTask *task, uint64_t set, uint64_t info, uint6
         if (limit[0] < 0 || limit[1] < 0 || limit[1] >= NANOSECONDS) return -LINUX_EINVAL;
         remaining = limit[0] > INT64_MAX / NANOSECONDS - 1 ? INT64_MAX : limit[0] * NANOSECONDS + limit[1];
     }
+    // Where the call may, it parks on the process's signal_events (core/event/park.h), its timeout
+    // fixed when it first ran.
+    int parking = kernel_park_may(task);
+    int64_t deadline = parking && timeout ? kernel_park_timeout(task, remaining) : -1;
     for (;;) {
         uint32_t seen = atomic_load_explicit(&process->signal_events, memory_order_acquire);
         LinuxSignalfdSiginfo taken;
@@ -1095,6 +1115,10 @@ int64_t kernel_sigtimedwait(KernelTask *task, uint64_t set, uint64_t info, uint6
         }
         // Another signal is deliverable: it interrupts the wait (kernel_syscall_exit).
         if (kernel_signal_deliverable(task)) return -LINUX_EINTR;
+        if (parking) {
+            if (timeout && kernel_clock_monotonic_ns() >= deadline) return -LINUX_EAGAIN;
+            return kernel_park_hold_word(task, wait_signal_word, process, &process->signal_events, seen, deadline);
+        }
         if (timeout && remaining <= 0) return -LINUX_EAGAIN;
         process->host->thread->wait_signal(process, seen, timeout ? &remaining : NULL);
     }
