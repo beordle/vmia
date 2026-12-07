@@ -23,6 +23,15 @@ say() { printf 'RESULT %s\n' "$*"; }
 fail() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
 
 # wait_for SECONDS COMMAND...: polls COMMAND every 0.1 s until it succeeds.
+# Whether process $1 has children, none of them one of the pids in $2.
+old_workers_gone() {
+    now=" $(pgrep -P "$1" | tr '\n' ' ')"
+    [ "$now" != " " ] || return 1
+    for pid in $2; do
+        case "$now" in *" $pid "*) return 1 ;; esac
+    done
+}
+
 wait_for() {
     limit=$(( $1 * 10 )); shift
     i=0
@@ -204,7 +213,9 @@ EOF
     conf two
     nginx -p "$work" -c "$work/nginx.conf" -s reload
     wait_for 30 sh -c "curl -sf http://127.0.0.1:$port/version | grep -q two" || fail "reload did not take"
-    wait_for 30 sh -c "[ \"\$(pgrep -P $(cat nginx.pid) | sort | tr '\n' ' ')\" != '$before' ]" || fail "no new workers"
+    # The workers once the old ones have left: they leave as their connections end, later or sooner
+    # (2 to 4 children right after the new ones start, on Linux too), so the count waits for them.
+    wait_for 30 old_workers_gone "$(cat nginx.pid)" "$before" || fail "the old workers did not leave"
     workers=$(pgrep -P "$(cat nginx.pid)" | wc -l)
     nginx -p "$work" -c "$work/nginx.conf" -s quit
     wait_for 30 sh -c "[ ! -e $work/nginx.pid ]" || fail "nginx did not quit"
