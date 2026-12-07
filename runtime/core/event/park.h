@@ -101,6 +101,8 @@ typedef struct KernelPark {
     int64_t deadline_ns; // monotonic, when the wait ends anyway; < 0 none
     int64_t timeout_ns;  // the call's own end, fixed at its first run (kernel_park_timeout, _fixed)
     int64_t progress;    // kernel_park_progress
+    int64_t parts_started; // kernel_park_parts: when the call first ran
+    uint32_t part;         // kernel_park_part: the part the call is in
     // What else the wait registered, undone when it ends (kernel_park_finally).
     void (*finish)(void *context, uint64_t value);
     void *finish_context;
@@ -109,6 +111,7 @@ typedef struct KernelPark {
     unsigned open : 1;        // a wait now may park (kernel_park_open)
     unsigned redo : 1;        // the call runs again after a park
     unsigned has_timeout : 1; // timeout_ns is the call's
+    unsigned has_parts : 1;   // part and parts_started are the call's
 } KernelPark;
 
 // Opens and closes the window in which a wait of the current thread parks rather than sleeps.
@@ -169,6 +172,15 @@ void kernel_park_progress(struct KernelTask *task, int64_t done);
 int64_t kernel_park_redo(const struct KernelTask *task);
 int kernel_park_again(const struct KernelTask *task);
 
+// A call made of parts, each of which may park with progress of its own (sendmmsg, recvmmsg: a
+// message each). kernel_park_parts, where the call begins: the part it parked in, which it goes on
+// with when it runs again (0 when it first runs), and in *started (if not NULL) the monotonic time
+// it first ran. kernel_park_part, where part `part` begins after the one before ended: what that
+// one recorded (its progress, its own timeout) is forgotten, and the new part's waits are a first
+// run's. A part that parks then parks the call, with the parts before it done for good.
+uint32_t kernel_park_parts(struct KernelTask *task, int64_t *started);
+void kernel_park_part(struct KernelTask *task, uint32_t part);
+
 // The dispatcher's part. kernel_park_wait, with no lock of the call's held, waits for a waiter,
 // a host resource, a signal for the thread or the deadline. kernel_park_settle, with the locks
 // again, takes the waiters off and lets go of what they kept: the call then runs again.
@@ -176,10 +188,10 @@ void kernel_park_wait(struct KernelTask *task);
 void kernel_park_settle(struct KernelTask *task);
 // Whether the call has anything of a park to end: what the dispatcher asks after every call.
 static inline int kernel_park_busy(const KernelPark *park) {
-    return park->wait_count || park->kept_count || park->redo || park->has_timeout || park->finish ||
-           park->wait_word;
+    return park->wait_count || park->kept_count || park->redo || park->has_timeout || park->has_parts ||
+           park->finish || park->wait_word;
 }
-// The call is over: forgets its progress and timeout, takes off waits a caller left (one that
+// The call is over: forgets its progress, parts and timeout, takes off waits a caller left (one that
 // got KERNEL_PARK and did not return it) and lets go of what it kept.
 void kernel_park_done(struct KernelTask *task);
 
