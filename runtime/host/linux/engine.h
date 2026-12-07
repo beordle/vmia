@@ -134,6 +134,11 @@ typedef struct {
     int (*restore)(LinuxGuestThread *thread, const unsigned char *record, size_t size);
     // Releases what attach and clone allocated, once the thread runs no more guest code.
     void (*detach)(LinuxGuestThread *thread);
+    // In the child of a host fork, once the engine's own fork handler has made the calling thread
+    // the only one it runs: `thread` ran on another host thread of the parent, which the child does
+    // not have (Linux's fork copies the calling thread alone). Releases what attach and clone
+    // allocated for it, as detach would, without touching any host thread.
+    void (*forget)(LinuxGuestThread *thread);
     // Brings `thread`, attached on another host thread or this one, to its safe point soon.
     // Async-signal-safe.
     void (*kick)(LinuxGuestThread *thread);
@@ -169,6 +174,9 @@ void linux_shadow_share_keep(void);
 int linux_thread_prepare(LinuxGuestThread *thread);
 // Undoes linux_thread_prepare on this host thread; nothing for a thread it did not prepare.
 void linux_thread_release(LinuxGuestThread *thread);
+// Frees what linux_thread_prepare allocated for `thread`, which another host thread prepared and
+// which is not in this process any more (LinuxEngine.forget): this thread's own state is untouched.
+void linux_thread_forget(LinuxGuestThread *thread);
 // The guest thread running on this host thread; NULL on host threads. For C code, which always
 // runs with the host's FS base.
 LinuxGuestThread *linux_thread_current(void);

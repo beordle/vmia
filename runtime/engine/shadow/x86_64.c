@@ -815,6 +815,16 @@ void x86_shadow_thread_exit(X86ThreadState *state) {
     kernel_mutex_unlock(&engine.lock);
 }
 
+void x86_shadow_thread_forget(X86ThreadState *state) {
+    // x86_shadow_thread_alone took it off the list already.
+    state->listed = 0;
+    state->next_thread = NULL;
+    if (!state->space.serial) return;
+    lock_engine(NULL);
+    shadow_code_space_give_back(&engine.spaces, &state->space, X86_MIN_CODE_BYTES, X86_SPACE_MIN_CELLS);
+    kernel_mutex_unlock(&engine.lock);
+}
+
 static void empty_retired_cells_locked(void);
 static size_t reuse_retired_locked(void);
 
