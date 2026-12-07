@@ -2783,14 +2783,18 @@ _Static_assert(sizeof(DarwinMemoryEntryReply) == 52, "Darwin mach_vm_map reply")
 _Static_assert(sizeof(DarwinRemapRequest) == 92, "Darwin mach_vm_remap request");
 _Static_assert(sizeof(DarwinRemapReply) == 60, "Darwin mach_vm_remap reply");
 
-static int darwin_map_guard(KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
-                            const DarwinMemoryEntryRequest *request, DarwinMemoryEntryReply *reply) {
-    enum { VM_INHERIT_COPY = 1 };
+static int darwin_map_anonymous(KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
+                                const DarwinMemoryEntryRequest *request, DarwinMemoryEntryReply *reply) {
+    enum { VM_INHERIT_COPY = 1, VM_INHERIT_NONE = 2, LINUX_MADV_DONTFORK = 10 };
     GuestMemory *memory = task->process->memory;
     const uint64_t mask = memory->page_size - 1;
     const uint32_t flags = request->flags & ~(uint32_t)DARWIN_VM_ALIAS_MASK;
-    if ((flags && flags != DARWIN_VM_FLAGS_ANYWHERE) || request->mask || request->offset || request->copy ||
-        request->protection || request->maximum || request->inheritance != VM_INHERIT_COPY)
+    const int purgable = flags == (DARWIN_VM_FLAGS_ANYWHERE | DARWIN_VM_FLAGS_PURGABLE) &&
+        request->protection == DARWIN_PROT_DEFAULT && request->maximum == DARWIN_PROT_ALL &&
+        request->inheritance == VM_INHERIT_NONE;
+    const int guard = (!flags || flags == DARWIN_VM_FLAGS_ANYWHERE) && !request->protection &&
+        !request->maximum && request->inheritance == VM_INHERIT_COPY;
+    if (request->mask || request->offset || request->copy || (!guard && !purgable))
         return DARWIN_KERN_NOT_SUPPORTED;
     if (!request->size || request->size > INT64_MAX - mask) return DARWIN_KERN_INVALID_ARGUMENT;
     const uint64_t size = (request->size + mask) & ~mask;
@@ -2805,7 +2809,7 @@ static int darwin_map_guard(KernelTask *task, const GuestHost *host, const Darwi
         if (result) return result;
     } else {
         // With a hint, a host can return a different address without replacing any mapping.
-        GuestSyscall map = {.number = 222, .args = {address, size, 0,
+        GuestSyscall map = {.number = 222, .args = {address, size, request->protection,
                                                   2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
         int64_t mapped = linux_aarch64_syscall(task, host, &map).value;
         if (mapped < 0) return DARWIN_KERN_NO_SPACE;
@@ -2815,7 +2819,17 @@ static int darwin_map_guard(KernelTask *task, const GuestHost *host, const Darwi
         }
         address = (uint64_t)mapped;
     }
-    if (mm_record_map(memory, address, size, GUEST_ANONYMOUS | GUEST_NO_ACCESS)) {
+    unsigned permissions = GUEST_ANONYMOUS | GUEST_NO_ACCESS;
+    if (purgable) {
+        // A new purgable object is nonvolatile. Preserve its contents and exclude it from fork.
+        GuestSyscall advice = {.number = 233, .args = {address, size, LINUX_MADV_DONTFORK}};
+        if (linux_aarch64_syscall(task, host, &advice).value) {
+            darwin_mach_unmap(task, host, address, size);
+            return DARWIN_KERN_NOT_SUPPORTED;
+        }
+        permissions = GUEST_READ | GUEST_WRITE | GUEST_ANONYMOUS | GUEST_DONTFORK;
+    }
+    if (mm_record_map(memory, address, size, permissions)) {
         if (exact) darwin->release_guard_at(memory, address, size);
         else darwin_mach_unmap(task, host, address, size);
         return DARWIN_KERN_NO_SPACE;
@@ -2843,7 +2857,7 @@ static int darwin_memory_entry_rpc(KernelTask *task, const GuestHost *host, cons
         .ndr = {[4] = 1}, .result = DARWIN_KERN_NO_SPACE, .trailer_size = 8,
     };
     if (!request.entry.name) {
-        reply.result = darwin_map_guard(task, host, darwin, &request, &reply);
+        reply.result = darwin_map_anonymous(task, host, darwin, &request, &reply);
         if (reply.result) {
             reply.header.size = offsetof(DarwinMachStatusReply, trailer_type);
             DarwinMachStatusReply error = {.header = reply.header, .ndr = {[4] = 1}, .result = reply.result,

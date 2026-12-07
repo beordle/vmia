@@ -610,6 +610,23 @@ static int verify_process_events(void) {
     return failed;
 }
 
+static int verify_purgable_mapping(size_t page) {
+    const mach_port_t task = mach_task_self();
+    mach_vm_address_t address = page;
+    int flags = VM_FLAGS_ANYWHERE | VM_FLAGS_PURGABLE | VM_MAKE_TAG(VM_MEMORY_GENEALOGY);
+    if (mach_vm_map(task, &address, page, 0, flags, MACH_PORT_NULL, 0, FALSE,
+                    VM_PROT_DEFAULT, VM_PROT_ALL, VM_INHERIT_NONE) || !address) return 1;
+    volatile unsigned char *bytes = (volatile unsigned char *)(uintptr_t)address;
+    if (bytes[0]) return 1;
+    bytes[0] = 42;
+    pid_t child = fork();
+    if (!child)
+        _exit(mach_vm_protect(mach_task_self(), address, page, FALSE, VM_PROT_READ) != KERN_INVALID_ADDRESS);
+    int status;
+    if (child < 0 || waitpid(child, &status, 0) != child || status || bytes[0] != 42) return 1;
+    return mach_vm_deallocate(task, address, page) != KERN_SUCCESS;
+}
+
 static int verify_shared_remap(size_t page) {
     void *mapping = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     if (mapping == MAP_FAILED) return 1;
@@ -740,6 +757,7 @@ int main(int argc, char **argv) {
         getpagesize() != page_size) return 5;
     if (verify_shared_remap((size_t)page_size)) return 5;
     if (verify_guard_mapping((size_t)page_size)) return 6;
+    if (verify_purgable_mapping((size_t)page_size)) return 21;
     if (verify_fixed_replace((size_t)page_size)) return 7;
     if (verify_registered_port()) return 8;
     if (verify_guarded_descriptors()) return 9;
