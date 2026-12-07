@@ -126,6 +126,30 @@ int kernel_image_acquire(GuestMemory *memory, struct Instance *instance, const K
 // image now, or none.
 int kernel_image_identity(struct Instance *instance, uint64_t slot, uint64_t generation, KernelImageKey *key,
                           int *persistent);
+// Where segment `i` of `plan` lies, from the start of its first file page, as Linux maps it (a
+// segment whose bytes start where its address does on a `page`): its address, in the file's
+// addresses, from that page; its file offset from that page; its file bytes from it, 0 for none; and
+// the end of its memory.
+typedef struct {
+    uint64_t address, offset, bytes, end;
+} KernelImageSegment;
+void kernel_image_segment(const ElfImage *plan, size_t i, uint64_t page, KernelImageSegment *segment);
+
+// The direct way (refactor/26-shared-images.md, section 8): a loader maps `file`'s own pages
+// privately, copy-on-write, for `plan` instead of copying it, where its bytes are a host file's
+// from an offset on a multiple of `granule` (what the host maps a file in, MmHost.file_granule;
+// `memory`'s page at least), every segment starts where its address does on a page, and the file is
+// the one planned. 0, and what to map in *direct, or -LINUX_ENOTSUP. The image's name in the instance
+// comes with it (*object: a hold of the image object for the regions that map it to name, none when
+// the instance cannot name it; one no region names goes with kernel_objects_unlisted).
+// kernel_image_fill takes this way itself; for a loader that maps memory itself.
+typedef struct {
+    int64_t host_file; // MmSource.host_file: the file's bytes are its own from `at` on, valid while the file is open
+    uint64_t at, size; // size: the host file's whole length
+    KernelObjectId object;
+} KernelImageDirect;
+int kernel_image_direct(GuestMemory *memory, struct Instance *instance, const KernelImageFile *file,
+                        const ElfImage *plan, uint64_t granule, KernelImageDirect *direct);
 // `plan`'s image laid out from `to`, its first page, which is zeroed: each segment from the start
 // of the file page it begins on, as Linux maps it.
 void kernel_image_copy(void *to, const KernelImageFile *file, const ElfImage *plan, uint64_t page_size);
