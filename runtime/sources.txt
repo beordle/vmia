@@ -227,6 +227,7 @@ abi/aarch64/signal_frame.c
 
 [abi-darwin]
 abi/darwin/bootstrap.c
+abi/darwin/iokit.c
 abi/darwin/macho.c
 abi/darwin/cache.c
 core/task/darwin_program.c
