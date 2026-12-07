@@ -513,6 +513,30 @@ typedef struct {
 - macOS 在这里跑不了：用请求计数代替时间。IPC 客户端数每个原语的请求，`tests/core/test_hostfs.c` 在 Linux 上用 IPC 原语跑 `io.walk` 同样的树，断言冷走一遍和热走一遍的请求数（第 3 节的表），这个数不许变大。
 - `tests/core/test_dcache.c` 的命中统计、`kernel_owner_cache_stats` 的读块次数，各平台的原语都要在测试里跑一遍。
 
+### 7.4 第 10 条的实现和代价
+
+第 10 条（guest 的 FIFO、socket 是标记文件）先于第 8 节的迁移做了：`core/fs/hostfs.c` 包在各宿主今天的目录文件系统外面（Linux、macOS x86-64 的 `host/posix/dir_fs.c`，Windows 的 `host/win32/dir_fs.c`，macOS aarch64 worker 经 launcher 的 `host/darwin/proxy_fs.c`），转发其余的一切，只加：
+
+- `mknod` 的 FIFO、socket：先给挂载根置 `KERNEL_OWNER_DIR_MARKERS`、给所在目录置 `NONLITERAL`，再建空的普通文件，再写带类型的记录（`kernel_owner_update`，chmod、chown 保留类型）；
+- `open`：挂载根说可能有标记文件时，看打开的是不是标记文件（`KernelHostfsLower.marker`：一次 fstat，空的普通文件再读记录）；FIFO 换成实例的 FIFO（`kernel_host_fifo_open`，对象种类 `KERNEL_OBJECT_HOST_FIFO_END`，stat 由管道记录回答），socket 是 `ENXIO`；
+- `rename`、`link` 把标记文件带进别的目录时给那个目录置 `NONLITERAL`；
+- getdents：`core/fs/listing.c` 在 `NONLITERAL` 的目录里对普通文件补读记录，给出 `DT_FIFO`、`DT_SOCK`。
+
+宿主只给三个原语：按路径读、写记录，判断一个打开的文件是不是标记文件。macOS aarch64 的 launcher 协议因此多了 `ROOTFS_RECORD_READ`、`ROOTFS_RECORD_FD`、`ROOTFS_RECORD_WRITE` 和 `ROOTFS_CHOWN`（这个 worker 原来没有 `chown`）。
+
+**挂载级的门槛。** 直接在每次 `open` 后看一眼，代价是每次一个 fstat：在这台 4 核虚拟机上，Linux worker 反复打开一个已有文件从约 1430 ns 到约 1575 ns（原生约 520 ns），因为 core 的整条路径快路（openat2）事先不 stat，拿不到现成的类型。所以门槛按挂载：根的 `MARKERS` 位为 0 的挂载（rootfs、项目目录这类从没放过 FIFO、socket 的），`open` 和列目录都不看，与之前相同；同一实例里别的进程放了第一个标记文件，经 `KernelSharedFifos.host_markers` 的计数得知，重读根的记录。交错测量（`openbench`：一个文件反复 open/close，一个 65 项的目录反复 open/getdents/close，各 6 轮取中位数）：
+
+| 挂载 | open（之前 → 之后） | 列目录（之前 → 之后） |
+| --- | --- | --- |
+| 根没有 `MARKERS`（宿主 `/`） | 约 1426 → 约 1430 ns，噪声内 | 约 8550 → 约 8650 ns，噪声内 |
+| 根有 `MARKERS`（放过一个 FIFO 的目录根） | 约 1390 → 约 1540 ns（+11%，那次 fstat） | 约 8450 → 约 8650 ns |
+
+所以一个放过 socket 的 rootfs（`/run`、`/tmp` 在 rootfs 里时）每次 open 多一个 fstat。更细的门槛（按目录的 `NONLITERAL`）要解析器把它解析到的目录记录交给 `open`，留给第 8 节第 1 步：那一步本来就要让 `hostfs` 自己做按节点的解析。
+
+**挂载根写不上标志时**（没有 `ELFRUN_ROOT` 时根是宿主的 `/`，普通用户改不了它的扩展属性）：FIFO 用宿主原生的（Linux、macOS 有），socket 照样是标记文件，但在这样的挂载里 `open` 一个 socket 打开的是那个空文件而不是 `ENXIO`；`connect` 不受影响（它经 stat 认类型）。没有实例的进程（不带 `--instance` 的 macOS、Windows ARM64、macOS x86-64）FIFO 也用宿主原生的：标记 FIFO 要实例的 FIFO 才能在进程之间相通。
+
+**验证。** `tests/linux/smoke.c` 的 `special-*`：非 root 用户在宿主目录里 `mkfifo`、`bind`，属主是它、`chmod` 生效、FIFO 传数据、socket 能连、`open` socket 是 `ENXIO`、getdents 给出 `DT_FIFO`、`DT_SOCK`，原生和 Linux worker 相同。Wine 下 smoke 也全过，但那里的 `/tmp` 是 tmpfs；Windows 宿主目录里的标记文件要 NTFS 的 EA，Wine 没有（写记录是 `EPERM`，`mknod` 因此失败），所以只编译过，没有在真的 Windows 上运行。macOS 两个 worker 只交叉编译（检查 B、G）。
+
 ## 8. 迁移步骤
 
 每一步结束时：Linux 跑 `tests/linux/run.sh`、`tests/core/run.sh`；Windows 在 wine 下跑 `runtime/tools/wine_smoke.sh`、`runtime/tools/wine_share.sh` 和 `tests/windows/run.sh`；macOS 用 `runtime/tools/check_build.sh` 的 B、G（zig 加 `tools/macos-sdk-stubs`）编译、链接通过。

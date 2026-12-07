@@ -52,6 +52,9 @@ static GuestFdTable descriptors;
 static KernelFiles files;
 static DirFs root;
 static DirFs volume;
+// The two as the guest sees them (core/fs/hostfs.h). This worker has no instance: FIFOs stay the
+// host's own.
+static KernelHostfs root_host, volume_host;
 static KernelBuiltinMounts builtin;
 static GuestCpuModel model;
 static int vfork_done = -1;
@@ -301,14 +304,15 @@ static int local_socket_path(enum GuestLocalOperation op, int fd, const char *pa
         if (error == -LINUX_EACCES) return EACCES;
         return ENOENT;
     }
-    if (target.mount->ops != &dir_fs_ops || target.trailing_slash || !*target.rest)
+    const DirFs *dir = kernel_hostfs_lower_of(target.mount->ops, target.mount->fs, &dir_fs_hostfs);
+    if (!dir || target.trailing_slash || !*target.rest)
         error = ENOENT;
     else if (op == GUEST_LOCAL_BIND && (target.mount->flags & KERNEL_MOUNT_READ_ONLY))
         error = EROFS;
     else {
         char directory[PATH_MAX];
         if (fcntl((int)target.node.handle, F_GETPATH, directory) < 0) error = errno;
-        else if (!kernel_path_below(directory, ((const DirFs *)target.mount->fs)->host_path)) error = ENOENT;
+        else if (!kernel_path_below(directory, dir->host_path)) error = ENOENT;
         else {
             struct sockaddr_un address = {.sun_family = AF_UNIX};
             int length = snprintf(address.sun_path, sizeof(address.sun_path), "%s/%s", directory, target.rest);
@@ -759,7 +763,8 @@ static const char *init_files(const char *root_path, int writable) {
     if (!writable) mount_flags |= KERNEL_MOUNT_READ_ONLY;
     if (root_path && *root_path &&
         (dir_fs_init(&root, root_path, &kernel_block_hooks) ||
-         !kernel_files_mount(&files, "/", &dir_fs_ops, &root, dir_fs_root(&root), mount_flags)))
+         (kernel_hostfs_init(&root_host, &dir_fs_hostfs, &root, dir_fs_root(&root), NULL, &kernel_block_hooks),
+          !kernel_files_mount(&files, "/", kernel_hostfs_ops(&root_host), &root_host, dir_fs_root(&root), mount_flags))))
         return "cannot mount the Linux root directory";
     unsigned builtins = KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE;
     if (root_path && *root_path) builtins |= KERNEL_BUILTIN_DEFAULT_HOSTS;
@@ -832,8 +837,10 @@ int main(int argc, char **argv) {
     if (volume_path) {
         unsigned flags = KERNEL_MOUNT_NODEV | KERNEL_MOUNT_NOSUID;
         if (volume_read_only) flags |= KERNEL_MOUNT_READ_ONLY;
-        if (dir_fs_init(&volume, volume_path, &kernel_block_hooks) ||
-            !kernel_files_mount(&files, volume_guest, &dir_fs_ops, &volume, dir_fs_root(&volume), flags)) {
+        if (!dir_fs_init(&volume, volume_path, &kernel_block_hooks))
+            kernel_hostfs_init(&volume_host, &dir_fs_hostfs, &volume, dir_fs_root(&volume), NULL, &kernel_block_hooks);
+        if (!volume_host.fs || !kernel_files_mount(&files, volume_guest, kernel_hostfs_ops(&volume_host), &volume_host,
+                                                   dir_fs_root(&volume), flags)) {
             failure = "cannot bind the Linux volume";
             goto failed;
         }

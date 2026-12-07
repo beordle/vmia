@@ -183,9 +183,13 @@ Files that the guest creates as another user, or `chown`s, get the attribute.
 host): every file belongs to the standard user, and a `chown` that would change the owner or the
 group fails with `EPERM`, as Linux answers on vfat. `chmod` of the bits the host holds still goes to
 the host; setting a special bit there is `EPERM` as well. The user extended attributes of Linux
-cannot be set on symbolic links or on FIFOs, sockets and devices: those also belong to the standard
-user; an `lchown` of a symbolic link succeeds without storing anything (Linux ignores a link's owner
-for every access but `protected_symlinks`), and of a special file fails with `EPERM`.
+cannot be set on symbolic links or on FIFOs, sockets and devices. FIFOs and sockets the guest makes
+in a host directory are therefore plain marker files on every host (core/fs/hostfs.h,
+refactor/29-host-files.md 2.4), whose record holds their type with their owner: they belong to
+whoever made them, and `chown` and `chmod` of them work. What stays the standard user's: symbolic
+links (an `lchown` succeeds without storing anything; Linux ignores a link's owner for every access
+but `protected_symlinks`), and the host's own FIFOs, sockets and devices (a `chown` of one fails with
+`EPERM`).
 
 The host attribute of Linux's `user.` namespace needs write permission on the host file to be set:
 the primitive adds the owner's write bit for the moment of the change when the host mode lacks it.

@@ -19,7 +19,8 @@
 //
 //   16 uint32  type: S_IFIFO or S_IFSOCK for a marker file (a plain host file that is the guest's
 //              FIFO or socket), S_IFLNK for a link marker (Windows), 0 for the host's own type
-//   20 uint8   directory flags: KERNEL_OWNER_DIR_NONLITERAL, KERNEL_OWNER_DIR_MIGRATED
+//   20 uint8   directory flags: KERNEL_OWNER_DIR_NONLITERAL, KERNEL_OWNER_DIR_MIGRATED,
+//              KERNEL_OWNER_DIR_MARKERS
 //   21 uint8[3] 0
 //
 // little-endian. A record with no type and no directory flags is written as version 1, which
@@ -45,8 +46,11 @@ enum {
     // A directory's flags. NONLITERAL: the directory may hold entries whose host name or type is not
     // the guest's (encoded names, marker files, staging names); set before such an entry is made,
     // never cleared. MIGRATED: a mount's root whose names were moved off the old wide encoding.
+    // MARKERS: a mount's root below which a marker file may be (core/fs/hostfs.h); set before the
+    // first is made, never cleared. An open in a mount without it looks for none.
     KERNEL_OWNER_DIR_NONLITERAL = 1,
     KERNEL_OWNER_DIR_MIGRATED = 2,
+    KERNEL_OWNER_DIR_MARKERS = 4,
 };
 
 typedef struct {
