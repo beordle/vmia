@@ -515,6 +515,14 @@ static int file_chmod(void *object, uint32_t mode) {
     return fs ? proxy_fs_file_chmod(fs, host_fd(file), mode) : host_file_ops.chmod(file->file.metadata, mode);
 }
 
+static int file_chown(void *object, uint32_t uid, uint32_t gid, uint32_t mode) {
+    DarwinFile *file = object;
+    if (file->path_flags) return -LINUX_EBADF;
+    const ProxyFs *fs = proxy_of(file);
+    return fs ? proxy_fs_file_chown(fs, host_fd(file), uid, gid, mode)
+              : host_file_ops.chown(file->file.metadata, uid, gid, mode);
+}
+
 static int file_utimens(void *object, const KernelTimespec times[2]) {
     if (path_only(object)) return -LINUX_EBADF;
     return host_file_ops.utimens(inner(object), times);
@@ -600,6 +608,7 @@ const KernelFileOps darwin_file_ops = {
     .statfs = file_statfs,
     .fsync = file_fsync,
     .chmod = file_chmod,
+    .chown = file_chown,
     .utimens = file_utimens,
     .fcntl = file_fcntl,
     .pipe_capacity = file_pipe_capacity,

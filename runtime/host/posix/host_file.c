@@ -645,9 +645,11 @@ int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, u
     int error = owner_name(dir, name, nofollow, &file);
     if (!error) error = write_owner(&file, needed ? &owner : NULL);
     kernel_owner_forget((uint64_t)status.st_dev, (uint64_t)status.st_ino);
-    if (!error && (status.st_mode & 07777) != (mode & 07777) &&
-        (itself ? fchmod(dir, (mode_t)(mode & 07777)) : fchmodat(dir, name, (mode_t)(mode & 07777), 0)))
-        error = -linux_errno_from_posix(errno);
+    if (!error && (status.st_mode & 07777) != (mode & 07777)) {
+        int result = itself ? fchmod(dir, (mode_t)(mode & 07777))
+                            : fchmodat(dir, name, (mode_t)(mode & 07777), nofollow ? AT_SYMLINK_NOFOLLOW : 0);
+        if (result) error = -linux_errno_from_posix(errno);
+    }
     return error;
 }
 

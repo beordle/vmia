@@ -562,7 +562,8 @@ static int fs_chmod(void *opaque, KernelFsNode dir, const char *path, uint32_t m
     if (!error && walk.nofollow && !fstatat(walk_top(&walk), walk.name, &status, AT_SYMLINK_NOFOLLOW) &&
         S_ISLNK(status.st_mode))
         error = -LINUX_EOPNOTSUPP;
-    if (!error && fchmodat(walk_top(&walk), walk.name, (mode_t)(mode & 07777), 0)) error = failure();
+    if (!error && fchmodat(walk_top(&walk), walk.name, (mode_t)(mode & 07777),
+                          nofollow && walk.nofollow ? AT_SYMLINK_NOFOLLOW : 0)) error = failure();
     if (!error) host_owner_chmod_at(walk_top(&walk), walk.name, walk.nofollow, mode);
     walk_close(&walk);
     return error;

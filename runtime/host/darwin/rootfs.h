@@ -49,6 +49,7 @@ enum RootfsQuery {
     ROOTFS_ROOT_DEVICE_STATUS, // read-only boot volume query on the configured lower root
     ROOTFS_CHOWN,    // node, path, guest owner, mode, flags (nonzero: do not follow)
     ROOTFS_SET_DIR_ATTRIBUTE, // open upper directory node, attribute kind and value
+    ROOTFS_CHOWN_FD, // open file node, guest owner and mode
     ROOTFS_QUERY_COUNT,
 };
 

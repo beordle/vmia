@@ -4046,6 +4046,23 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         break;
     }
     case 12: call.number = 49; break;          // chdir
+    case 15: // chmod
+        call.args[2] = args[1];
+        call.args[1] = args[0];
+        call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
+        call.number = 53;
+        break;
+    case 467: // fchmodat
+        if (args[3] & ~(uint64_t)DARWIN_AT_SYMLINK_NOFOLLOW) {
+            result.value = -LINUX_EINVAL;
+            break;
+        }
+        if ((int)args[0] == DARWIN_AT_FDCWD) call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
+        call.args[3] = args[3] & DARWIN_AT_SYMLINK_NOFOLLOW ? KERNEL_AT_SYMLINK_NOFOLLOW : 0;
+        call.number = 452;
+        break;
+    case 123: call.number = 55; break;        // fchown
+    case 124: call.number = 52; break;        // fchmod
     case 16: case 364: // chown, lchown
         call.args[3] = args[2];
         call.args[2] = args[1];

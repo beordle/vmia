@@ -30,8 +30,11 @@ static int install_policy(const char *directory) {
         "(deny file-write-unlink (subpath \"%s/blocked\")) "
         "(deny file-write-create (subpath \"%s/create-blocked\")) "
         "(deny file-write-create (require-all (subpath \"%s/typed\") (vnode-type REGULAR-FILE))) "
-        "(deny file-write-data (subpath \"%s/write-blocked\"))",
-        directory, directory, directory, directory);
+        "(deny file-write-data (subpath \"%s/write-blocked\")) "
+        "(deny file-write-mode file-write-owner (subpath \"%s/metadata-blocked\")) "
+        "(deny file-write-mode (literal \"%s/meta-mode-only\")) "
+        "(deny file-write-owner (literal \"%s/meta-owner-only\"))",
+        directory, directory, directory, directory, directory, directory, directory);
     if (length < 0 || (size_t)length >= sizeof(source)) return 1;
     char *error = NULL;
     struct SandboxProfile *profile = compile(source, NULL, &error);
@@ -91,13 +94,44 @@ static int verify_writes(int retained, int length) {
     return 0;
 }
 
+static int verify_metadata(int file, int directory) {
+    const char *name = "metadata-blocked/keep";
+    if (chmod(name, 0644) != -1 || errno != EPERM ||
+        chmod("metadata-alias", 0644) != -1 || errno != EPERM ||
+        fchmodat(directory, "keep", 0644, 0) != -1 || errno != EPERM ||
+        fchmod(file, 0644) != -1 || errno != EPERM ||
+        chown(name, getuid(), getgid()) != -1 || errno != EPERM ||
+        fchownat(directory, "keep", getuid(), getgid(), 0) != -1 || errno != EPERM ||
+        fchown(file, -1, -1) != -1 || errno != EPERM ||
+        chmod("metadata-blocked/absent", 0644) != -1 || errno != ENOENT ||
+        chown("metadata-blocked/absent", -1, -1) != -1 || errno != ENOENT) return 1;
+    struct stat status;
+    if (fstat(file, &status) || (status.st_mode & 0777) != 0600) return 2;
+
+    // The operation sees the file's name at mutation time, even on a previously opened FD.
+    if (rename(name, "meta-allowed") || chmod("meta-allowed", 0640) ||
+        chown("meta-allowed", getuid(), getgid()) ||
+        fchmod(file, 0644) || fchown(file, getuid(), getgid()) ||
+        fstat(file, &status) || (status.st_mode & 0777) != 0644 ||
+        rename("meta-allowed", name)) return 3;
+    if (fchmod(file, 0600) != -1 || errno != EPERM || fchown(file, -1, -1) != -1 || errno != EPERM ||
+        unlink(name) ||
+        fchmod(file, 0600) != -1 || errno != EPERM || fchown(file, -1, -1) != -1 || errno != EPERM) return 4;
+    if (chmod("meta-mode-only", 0644) != -1 || errno != EPERM ||
+        chown("meta-mode-only", getuid(), getgid()) ||
+        chmod("meta-owner-only", 0644) ||
+        chown("meta-owner-only", getuid(), getgid()) != -1 || errno != EPERM) return 5;
+    return 0;
+}
+
 int main(void) {
     char scratch[] = "/tmp/vmia-namespace.XXXXXX";
     if (!mkdtemp(scratch) || chdir(scratch)) return 1;
     int parent = open(".", O_DIRECTORY | O_CLOEXEC);
     char directory[1024];
     if (parent < 0 || fcntl(parent, F_GETPATH, directory) || mkdir("blocked", 0700) ||
-        mkdir("create-blocked", 0700) || mkdir("typed", 0700) || mkdir("write-blocked", 0700)) return 2;
+        mkdir("create-blocked", 0700) || mkdir("typed", 0700) || mkdir("write-blocked", 0700) ||
+        mkdir("metadata-blocked", 0700)) return 2;
     int blocked = openat(parent, "blocked", O_DIRECTORY | O_CLOEXEC);
     int restricted = openat(parent, "create-blocked", O_DIRECTORY | O_CLOEXEC);
     if (blocked < 0 || restricted < 0 || mkdirat(blocked, "empty-dir", 0700) || create_file(blocked, "keep") ||
@@ -107,6 +141,11 @@ int main(void) {
     int retained = open("write-blocked/keep", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     int page = getpagesize();
     if (retained < 0 || ftruncate(retained, page) || symlink("write-blocked/keep", "write-alias")) return 3;
+    int metadata_dir = open("metadata-blocked", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int metadata = open("metadata-blocked/keep", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (metadata_dir < 0 || metadata < 0 || create_file(metadata_dir, "linux-keep") ||
+        create_file(parent, "meta-mode-only") || create_file(parent, "meta-owner-only") ||
+        symlink("metadata-blocked/keep", "metadata-alias")) return 3;
 
     if (install_policy(directory)) return 4;
     if (unlinkat(blocked, "keep", 0) != -1 || errno != EPERM ||
@@ -130,6 +169,9 @@ int main(void) {
     int writes = verify_writes(retained, page);
     if (writes) return 10 + writes;
     if (close(retained)) return 15;
+    int changes = verify_metadata(metadata, metadata_dir);
+    if (changes) return 15 + changes;
+    if (close(metadata) || close(metadata_dir)) return 21;
 
 #ifdef VMIA_MIXED_EXEC
     // The shared process policy still applies after replacing a Mach-O with a Linux ELF.
@@ -148,11 +190,15 @@ int main(void) {
 
 #else
 
+#include <sys/stat.h>
+
 int main(void) {
     return unlink("blocked/keep") != -1 || errno != EPERM ||
            open("create-blocked/linux-new", O_CREAT | O_WRONLY, 0600) != -1 || errno != EPERM ||
            open("write-blocked/keep", O_WRONLY) != -1 || errno != EPERM ||
-           truncate("write-blocked/keep", 0) != -1 || errno != EPERM;
+           truncate("write-blocked/keep", 0) != -1 || errno != EPERM ||
+           chmod("metadata-blocked/linux-keep", 0644) != -1 || errno != EPERM ||
+           chown("metadata-blocked/linux-keep", -1, -1) != -1 || errno != EPERM;
 }
 
 #endif
