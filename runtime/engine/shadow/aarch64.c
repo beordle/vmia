@@ -8,6 +8,8 @@
 #include "watch.h"
 #include "../../arch/aarch64/access_decode.h"
 #include "../../arch/aarch64/store_decode.h"
+#include "../../arch/aarch64/threaded.h"
+#include "core/util/debug_options.h"
 #include "core/util/sha256.h"
 #include "core/task/clock.h"
 
@@ -20,6 +22,11 @@ enum {
     STATIC_BANK_BYTES = 64 << 20,
     // Rotate writable banks after roughly the same number of translated regions.
     JIT_BANK_BYTES = FN_CODE_SIZE * 1024,
+    // The threaded tier's banks (arrays, not code: "The threaded tier") of units the guest cannot
+    // change, and of those it can: the latter rotate after the same number of units as code's, an
+    // array being about four times a unit (arch/aarch64/threaded.c).
+    THREADED_BANK_BYTES = 8 << 20,
+    THREADED_JIT_BANK_BYTES = 5 * JIT_BANK_BYTES,
     // The most code a translation of a unit can be (aarch64_translate_page), and the room a thread's
     // code space has at least for the next one (reserve_locked): a translation that does not fit
     // is made again in a space with the most room.
@@ -110,9 +117,39 @@ struct AArch64ShadowSpace {
     CodeBank *shared_banks[SHADOW_SHARED_MAX_BANKS];
     ShadowCodeSpace own_shared_space;
     uint64_t private_unit;
+    // The engine runs the threaded tier, not translated code ("The threaded tier").
+    int threaded;
 };
 
 static _Thread_local size_t host_scopes, blocked_scopes;
+
+// ---- The threaded tier (arch/aarch64/threaded.h; refactor/32-no-jit.md, section 4.1) -------------
+//
+// An engine whose host cannot generate code (AArch64ShadowHost.allocate_code NULL), or that is told
+// to behave as one (`--debug engine=threaded`), runs every guest thread in the threaded tier: a unit
+// of guest code becomes an array of operations instead of a translation. Nothing else changes: an
+// array is made where a translation would be (translate_unit_locked), from the same copy of the
+// unit, into a bank of the same kind (of ordinary memory, CodeBank.base malloc'ed), published in the
+// same table by the same page record (shadow_base its array, its offsets an operation's), watched,
+// dropped, reclaimed and found again by its source as a translation is. aarch64_shadow_enter_locked
+// sends the thread to aarch64_threaded_entry with the guest pc in its state; the tier's loop looks
+// units up through aarch64_shadow_threaded_lookup, as translated code looks pages up through the
+// table. An engine runs one or the other for all its life; no check is added to translated code or
+// its entries.
+
+const DebugOptionInfo aarch64_shadow_debug_options[] = {
+    {"engine", "jit|threaded|threaded-only",
+     "how guest code runs: translated (the default where the host can generate code), or in the threaded "
+     "tier, as on a host that cannot (refactor/32-no-jit.md); threaded-only will also adopt no "
+     "translation made ahead of time (none exists yet)"},
+    {NULL, NULL, NULL},
+};
+
+static int threaded_wanted(const AArch64ShadowHost *host) {
+    const char *engine = debug_option("engine");
+    return !host->allocate_code ||
+           (engine && (!strcmp(engine, "threaded") || !strcmp(engine, "threaded-only")));
+}
 
 static const ShadowWatchOps watch_ops;
 static int watch_write_through(void *context, uint64_t address, const void *bytes, size_t size);
@@ -124,6 +161,7 @@ AArch64ShadowSpace *aarch64_shadow_init(const AArch64ShadowHost *host) {
     AArch64ShadowSpace *engine = calloc(1, sizeof(*engine));
     if (!engine) return NULL;
     engine->host = host;
+    engine->threaded = threaded_wanted(host);
     engine->return_gen = 1; // the threads' states start zeroed, their ret_gen 0
     engine->watch_ops = watch_ops;
     if (host->write_guest) engine->watch_ops.write_through = watch_write_through;
@@ -131,7 +169,7 @@ AArch64ShadowSpace *aarch64_shadow_init(const AArch64ShadowHost *host) {
     shadow_translations_init(&engine->translations, &lock_ops, engine);
     static const ShadowCodeSpaceConfig spaces = {.space_code = SPACE_CODE, .align = 16};
     shadow_code_spaces_init(&engine->spaces, &spaces, engine);
-    if (host->shared) share_start(engine);
+    if (host->shared && !engine->threaded) share_start(engine);
     return engine;
 }
 
@@ -205,24 +243,36 @@ static size_t table_index(uint64_t guest_page) {
     return (size_t)((guest_page >> FN_CODE_SHIFT) & (FN_TABLE_SIZE - 1));
 }
 
+// A bank's memory: code memory, or for the threaded tier's arrays ordinary memory.
+static void release_bank_memory(AArch64ShadowSpace *engine, void *mem, size_t size) {
+    if (engine->threaded) free(mem);
+    else engine->host->release_code(mem, size);
+}
+
+// Writes a translation, or an array, into its bank.
+static void write_unit(AArch64ShadowSpace *engine, void *destination, const void *source, size_t size) {
+    if (engine->threaded) memcpy(destination, source, size);
+    else engine->host->write_code(destination, source, size);
+}
+
 static CodeBank *allocate_bank(AArch64ShadowSpace *engine, size_t size) {
-    unsigned char *mem = engine->host->allocate_code(size);
+    unsigned char *mem = engine->threaded ? malloc(size) : engine->host->allocate_code(size);
     if (!mem) return NULL;
     CodeBank *bank = calloc(1, sizeof(*bank));
-    if (!bank) { engine->host->release_code(mem, size); return NULL; }
+    if (!bank) { release_bank_memory(engine, mem, size); return NULL; }
     uint32_t header[FN_BANK_HEADER_SIZE / 4];
-    if (aarch64_build_bank_header(header, sizeof(header))) {
+    if (!engine->threaded && aarch64_build_bank_header(header, sizeof(header))) {
         free(bank);
-        engine->host->release_code(mem, size);
+        release_bank_memory(engine, mem, size);
         return NULL;
     }
     long slot = shadow_code_bank_add(&engine->spaces, (uintptr_t)mem, size, FN_BANK_HEADER_SIZE, bank);
     if (slot < 0) {
         free(bank);
-        engine->host->release_code(mem, size);
+        release_bank_memory(engine, mem, size);
         return NULL;
     }
-    engine->host->write_code(mem, header, sizeof(header));
+    if (!engine->threaded) engine->host->write_code(mem, header, sizeof(header));
     bank->base = mem;
     bank->capacity = size;
     bank->slot = (size_t)slot;
@@ -244,7 +294,7 @@ static void free_bank(AArch64ShadowSpace *engine, CodeBank *bank) {
         page = next;
     }
     shadow_code_bank_remove(&engine->spaces, bank->slot);
-    if (!bank->shared) engine->host->release_code(bank->base, bank->capacity);
+    if (!bank->shared) release_bank_memory(engine, bank->base, bank->capacity);
     free(bank);
     ++engine->stats.reclaimed_banks;
 }
@@ -742,7 +792,9 @@ static int reserve_locked(AArch64ShadowSpace *engine, ShadowCodeSpace *space, in
     shadow_code_space_give_back(&engine->spaces, space, SPACE_MIN_CODE, 0);
     CodeBank **current = immutable ? &engine->static_bank : &engine->jit_bank;
     if (*current && !shadow_code_space_take(&engine->spaces, space, (*current)->slot, need, 0)) return 0;
-    CodeBank *fresh = allocate_bank(engine, immutable ? STATIC_BANK_BYTES : JIT_BANK_BYTES);
+    size_t size = engine->threaded ? (immutable ? THREADED_BANK_BYTES : THREADED_JIT_BANK_BYTES)
+                                   : (immutable ? STATIC_BANK_BYTES : JIT_BANK_BYTES);
+    CodeBank *fresh = allocate_bank(engine, size);
     if (!fresh) return -1;
     CodeBank *full = *current;
     *current = fresh;
@@ -837,7 +889,7 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
     unlock_engine(engine);
     if (immutable && !digested) sha256(copy, FN_CODE_SIZE, digest);
     AArch64TranslateResult res;
-    int made = aarch64_translate_page(&req, &res);
+    int made = engine->threaded ? aarch64_threaded_translate_page(&req, &res) : aarch64_translate_page(&req, &res);
     lock_engine(engine);
     // The space is still the one translated for when it is good: only this thread fills it.
     if (shadow_translation_end(&engine->translations, &self, made <= 0 && shadow_code_space_good(&engine->spaces, space))) {
@@ -861,7 +913,7 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
     // The code goes where it was translated for, the start of the code space, which had room.
     size_t shadow_bytes = (res.code_bytes + 15u) & ~(size_t)15u;
     uintptr_t shadow_base = shadow_code_space_fill(space, shadow_bytes, 0);
-    engine->host->write_code((void *)shadow_base, res.code, res.code_bytes);
+    write_unit(engine, (void *)shadow_base, res.code, res.code_bytes);
     free(res.code);
     bank->filled += shadow_bytes;
     if (immutable) {
@@ -898,7 +950,9 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
     return 0;
 }
 
-uintptr_t aarch64_shadow_enter_locked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t guest_pc) {
+// The translation of guest pc `guest_pc` (in the threaded tier, its operation), made if need be, for
+// `state`: aarch64_shadow_enter_locked.
+static uintptr_t enter_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t guest_pc) {
     // A direct resolver can still be using its old patch site. Collect before moving its
     // pin, and before looking up the next entry, which might be in a sparse bank.
     collect_banks(engine);
@@ -924,6 +978,14 @@ found:
     }
     drop_return_stacks(engine);
     return translation_of(page, guest_pc);
+}
+
+uintptr_t aarch64_shadow_enter_locked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t guest_pc) {
+    uintptr_t at = enter_unit_locked(engine, state, guest_pc);
+    if (!at || !engine->threaded) return at;
+    // The tier's entry, which goes on at the guest pc in the state.
+    if (state) state->threaded.pc = guest_pc;
+    return (uintptr_t)aarch64_threaded_entry;
 }
 
 void aarch64_shadow_thread_exit(AArch64ThreadState *state) {
@@ -965,6 +1027,25 @@ static uintptr_t lookup_unlocked(AArch64ShadowSpace *engine, AArch64ThreadState 
 
 // SIGSEGV, SIGILL and SIGTRAP, as the guest knows them.
 enum { LINUX_SIGILL_ = 4, LINUX_SIGTRAP_ = 5, LINUX_SIGSEGV_ = 11 };
+
+// The threaded tier's lookup (arch/aarch64/threaded.h): resolve_indirect's, of an operation. The
+// thread leaves the array it came from for good, so it says it runs code of the current epoch
+// before it reads the table, as lookup_unlocked's `advance`.
+const AArch64ThreadedOp *aarch64_shadow_threaded_lookup(AArch64ThreadState *state, uint64_t guest_pc) {
+    AArch64ShadowSpace *engine = state->engine;
+    if (!(guest_pc & 3) && !state->sync_hi) {
+        __atomic_store_n(&state->shadow_epoch, __atomic_load_n(&engine->epoch, __ATOMIC_ACQUIRE), __ATOMIC_RELAXED);
+        atomic_thread_fence(memory_order_seq_cst);
+        AArch64ShadowPage *page = published_page(engine, guest_pc);
+        if (page) return (const AArch64ThreadedOp *)translation_of(page, guest_pc);
+    }
+    lock_engine(engine);
+    aarch64_shadow_leave_locked(state);
+    uintptr_t at = enter_unit_locked(engine, state, guest_pc);
+    engine->host->unlock();
+    if (!at) engine->host->fatal(guest_pc, guest_pc, LINUX_SIGSEGV_, "invalid instruction fetch");
+    return (const AArch64ThreadedOp *)at;
+}
 
 uintptr_t aarch64_shadow_resolve_indirect(AArch64ThreadState *state, uint64_t guest_pc) {
     AArch64ShadowSpace *engine = state->engine;
@@ -1123,6 +1204,12 @@ uintptr_t aarch64_shadow_resolve_learn(AArch64ThreadState *state, uintptr_t site
 // a host signal steered the thread: its safe point (aarch64.h).
 uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t guest_pc) {
     AArch64ShadowSpace *engine = state->engine;
+    // A fault of the threaded tier: the trampoline saved the library's registers, and the guest's
+    // are the tier's, at the instruction it ran.
+    if (state->threaded.active) {
+        aarch64_threaded_save(state);
+        guest_pc = state->threaded.pc;
+    }
     lock_engine(engine);
     aarch64_shadow_leave_locked(state);
     // A fault the worker left here (aarch64_shadow_defer_fault), with the guest's registers in the
@@ -1191,6 +1278,14 @@ uint64_t aarch64_shadow_fault_address(AArch64ShadowSpace *engine, const AArch64T
 static int share_find_pc(AArch64ShadowSpace *engine, uintptr_t host_pc, uint64_t *guest_pc, int exact);
 
 static int find_guest_pc(AArch64ShadowSpace *engine, uintptr_t host_pc, uint64_t *guest_pc, int *in_bank, int exact) {
+    // The threaded tier's faults are in its library's code (arch/aarch64/threaded.h), at the
+    // instruction its state names; no instruction boundary is exact there yet (M2).
+    if (engine->threaded) {
+        AArch64ThreadState *state = aarch64_threaded_current();
+        if (exact || !aarch64_threaded_holds(host_pc) || !state || state->engine != engine) return 0;
+        *guest_pc = state->threaded.pc;
+        return 1;
+    }
     int found = 0, looked = 0, shared = 0;
     atomic_fetch_add(&engine->bank_readers, 1);
     for (CodeBank *bank = atomic_load(&engine->banks); bank && !looked; bank = atomic_load(&bank->next)) {
