@@ -314,8 +314,52 @@ static int window_advise(const MmSpace *space, uint64_t start, uint64_t size, ui
     return darwin_advice_advise(&self->advice, &self->window.view, space, start, size, advice);
 }
 
+// MmHost.share: the same pages as `from`'s shared mapping, a second mapping of them. mach_vm_remap
+// without a copy (copy FALSE) maps the VM object of the source's entry again where
+// VM_FLAGS_OVERWRITE puts it, over the window's reservation, as Linux's mremap of an old size of 0
+// does; VM_INHERIT_SHARE as MAP_SHARED's own entries have it. mm_fork_copy hands over one piece that
+// lies in one piece on the host in both windows.
+static int window_share(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, const MmSpace *from,
+                        uint64_t from_start) {
+    DarwinGuestSpace *self = owner(space);
+    int error = guest_window_give_slots(&self->window, start, size);
+    if (error) return error;
+    mach_vm_address_t target = guest_window_host(&self->window.view, start);
+    mach_vm_address_t source = guest_window_host(&owner(from)->window.view, from_start);
+    vm_prot_t current, maximum;
+    if (mach_vm_remap(mach_task_self(), &target, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), source,
+                      FALSE, &current, &maximum, VM_INHERIT_SHARE) != KERN_SUCCESS)
+        return -LINUX_ENOMEM;
+    darwin_advice_unmapped(&self->advice, start, size); // a shared mapping keeps no file
+    return mprotect((void *)(uintptr_t)target, (size_t)size, host_protection(access)) ? -linux_errno_from_posix(errno)
+                                                                                       : 0;
+}
+
+// MmHost.untouched: mincore(2), which XNU answers from the same page query as mach_vm_page_query
+// (vm_map_page_range_info): a page is untouched when it is neither resident (MINCORE_INCORE: in the
+// entry's object or one it shadows) nor paged out (MINCORE_PAGED_OUT, which XNU sets for a page in
+// the compressor as well as one in the swap file). Such a page of private anonymous memory reads as
+// zero. The host's pages may be larger than the guest's (16 KiB and 4 KiB): a guest page is
+// untouched when its host page is.
+static int window_untouched(const MmSpace *space, uint64_t start, uint64_t size, unsigned char *map) {
+    enum { MOST = 1024 };
+    uint64_t page = space->memory->page_size, host_page = window_host.page_size;
+    uintptr_t host = guest_window_host(&owner(space)->window.view, start);
+    uintptr_t first = host & ~(uintptr_t)(host_page - 1);
+    uintptr_t end = (host + (uintptr_t)size + (uintptr_t)host_page - 1) & ~(uintptr_t)(host_page - 1);
+    char vector[MOST];
+    if (!page || (end - first) / host_page > MOST) return -LINUX_EINVAL; // the caller copies every page
+    if (mincore((void *)first, end - first, vector)) return -linux_errno_from_posix(errno);
+    for (uint64_t i = 0; i < size / page; ++i) {
+        char state = vector[(host + i * page - first) / host_page];
+        map[i] = !(state & (MINCORE_INCORE | MINCORE_PAGED_OUT));
+    }
+    return 0;
+}
+
 static const MmHost window_mm_host = {.map = window_map, .unmap = window_unmap, .protect = window_protect,
-                                      .advise = window_advise, .sync = window_sync};
+                                      .advise = window_advise, .sync = window_sync, .share = window_share,
+                                      .untouched = window_untouched};
 
 MmSpace darwin_space_mm(DarwinGuestSpace *space) {
     return (MmSpace){.memory = &space->memory, .low = space->low, .high = space->high, .use_window_arena = 1,
