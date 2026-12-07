@@ -4,7 +4,10 @@
 // (guest_memory_data), protected, unmapped in part and whole, moved, shared; the loader's memory
 // (windows_guest_alloc); and the window's address space never free on the host while the guest
 // has nothing there (it is the window's placeholders), so that nothing else of the host's lands
-// in it. Runs on Windows, or under Wine (tests/windows/run.sh).
+// in it. Then a fork into a second window of the same process (core/mm/mm.h, mm_fork_copy, which
+// a host process that runs several guest processes forks with): private memory copied, shared
+// memory the same in both, and the second window given back whole. Runs on Windows, or under Wine
+// (tests/windows/run.sh).
 
 #include "../core/check.h"
 #include "errno_map.h"
@@ -14,6 +17,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum {
@@ -21,6 +25,7 @@ enum {
     MAP_SHARED_ANONYMOUS = 0x21, MAP_PRIVATE_ANONYMOUS = 0x22, MAP_FIXED_ = 0x10, MAP_NOREPLACE = 0x100000,
 };
 
+static WindowsWindow window;
 static GuestMemory memory = {.page_size = PAGE};
 static WindowsAllocation *allocations;
 
@@ -43,11 +48,58 @@ static void window_kept(uint64_t guest) {
     CHECK_EQ(info.State, MEM_RESERVE);
 }
 
+// A fork into a second window: the child's memory is the parent's copy, but for shared memory,
+// which is the same; the parent's own is untouched by the child's writes; the second window goes
+// whole, and its address space with it.
+static void fork_cases(const char *setting, int chunked) {
+    int64_t private = map(0, 2 * UNIT, PROT_RW, MAP_PRIVATE_ANONYMOUS);
+    int64_t shared = map(0, UNIT, PROT_RW, MAP_SHARED_ANONYMOUS);
+    CHECK(private > 0 && shared > 0);
+    if (private <= 0 || shared <= 0) return;
+    host((uint64_t)private)[1] = 1;
+    host((uint64_t)private + UNIT)[0] = 2; // the page between is never touched
+    host((uint64_t)shared)[3] = 3;
+
+    WindowsWindow other = {0};
+    WindowsAllocation *other_allocations = NULL;
+    CHECK(windows_window_open(&other, setting) == NULL);
+    GuestMemory child = {.page_size = PAGE, .window = windows_window_view(&other)};
+    CHECK(child.window != NULL);
+    if (!child.window) return;
+    CHECK(chunked || child.window->base != memory.window->base);
+    MmSpace from = windows_memory_space(&memory, &allocations), to = windows_memory_space(&child, &other_allocations);
+    CHECK_EQ(mm_fork_copy(&to, &from), 0);
+    unsigned char *copy = guest_memory_data(&child, (uint64_t)private);
+    CHECK(copy != host((uint64_t)private));
+    CHECK_EQ(copy[1], 1);
+    CHECK_EQ(copy[UNIT], 2);
+    copy[1] = 4;
+    CHECK_EQ(host((uint64_t)private)[1], 1);
+    unsigned char *seen = guest_memory_data(&child, (uint64_t)shared);
+    CHECK_EQ(seen[3], 3);
+    seen[3] = 5;
+    CHECK_EQ(host((uint64_t)shared)[3], 5);
+    CHECK_EQ(windows_munmap(&child, &other_allocations, (uint64_t)shared, UNIT), 0);
+    CHECK_EQ(host((uint64_t)shared)[3], 5);
+
+    uintptr_t base = child.window->base;
+    size_t size = (size_t)child.window->size;
+    windows_release_allocations(&child, other_allocations);
+    free(child.regions);
+    windows_window_close(&other);
+    MEMORY_BASIC_INFORMATION info = {0};
+    if (base) // a linear window's reservation (a chunked one's slots are where its tables said)
+        CHECK(VirtualQuery((void *)base, &info, sizeof(info)) && info.State == MEM_FREE &&
+              (uintptr_t)info.BaseAddress + info.RegionSize >= base + size);
+    CHECK_EQ(windows_munmap(&memory, &allocations, (uint64_t)private, 2 * UNIT), 0);
+    CHECK_EQ(windows_munmap(&memory, &allocations, (uint64_t)shared, UNIT), 0);
+}
+
 static int run_window_cases(const char *setting, int chunked) {
-    const char *failure = windows_window_start(setting);
+    const char *failure = windows_window_open(&window, setting);
     CHECK(failure == NULL);
     if (failure) return check_result();
-    memory.window = windows_window();
+    memory.window = windows_window_view(&window);
     CHECK(memory.window != NULL);
     CHECK_EQ(guest_window_chunked(memory.window), chunked);
     MmSpace space = windows_memory_space(&memory, &allocations);
@@ -126,10 +178,11 @@ static int run_window_cases(const char *setting, int chunked) {
     if (stack) {
         host((uintptr_t)stack)[4 * UNIT - 1] = 5;
         CHECK(guest_window_holds(memory.window, (uintptr_t)host((uintptr_t)stack)));
-        windows_guest_free(stack, 4 * UNIT);
+        windows_guest_free(&memory, stack, 4 * UNIT);
         window_kept((uintptr_t)stack);
     }
 
-    windows_release_allocations(allocations);
+    fork_cases(setting, chunked);
+    windows_release_allocations(&memory, allocations);
     return check_result();
 }

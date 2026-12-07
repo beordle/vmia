@@ -534,7 +534,7 @@ core 和登记不看寄存器。架构相关的全在引擎里：
 
 - Linux（今天）：`MmHost.share`（`mremap` 旧长度 0），`GuestWindowHost.release`（`munmap`），`LinuxEngine.fork`/`close`，`HostProc.end_alone`，捕获全部信号。
 - macOS：`GuestWindowHost.release`（`mach_vm_deallocate`）有了，只编译过；arm64 引擎的 fork/close/rebind 有了。还缺：`host/darwin/window_memory.c` 今天一个宿主进程只有一个（静态的）窗口，要先变成每个地址空间一份（像 Linux 的 `LinuxAddressSpace`），才能有 `process_new`；`MmHost.share` 用 `mach_vm_remap(copy=FALSE)`，`untouched` 用 `mach_vm_page_query`；worker 填 `KernelInprocessOps`。
-- Windows：`MapViewOfFile3` 进占位预留、`VirtualFree`；`CreateThread`；信号本来就是 core 自己分发的（`host/win32/signals.h`），所以 `end_alone` 是最简单的一处。没写，没测。
+- Windows x64（第 16.7 节，wine 下测过）：窗口每个地址空间一份（`WindowsWindow`，`host/win32/window_memory.h`；`host/win32/memory.c` 从 `GuestMemory.window` 找到它）；`MmHost.share`（同一个 section 用 `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)` 映射进子进程窗口的占位符）；`MmHost.untouched`（没提交的页，和读出来全零的页；见第 16.7 节为什么不用 `QueryWorkingSetEx`）；`GuestWindowHost.release`（先列出窗口里的每个分配，再逐个 `UnmapViewOfFile`/`VirtualFree(MEM_RELEASE)`）；线程 `_beginthreadex`；踢线程用已有的 `windows_thread_interrupt` 和 diverter；`HostProc.end_alone`（`windows_signals_set_end_alone`）。Windows ARM64 worker 只跟着改了窗口的接口（每个地址空间一份），没有填 `KernelInprocessOps`，只编译过。
 
 ### 15.8 现状（Linux x86-64，`ELFRUN_WINDOW=1`、`=chunked`、`=linear`）
 
@@ -599,7 +599,7 @@ fork 加 exec 现在比宿主 fork 快；子 shell 还慢约 20%：子进程的�
 
 1. **子进程采用块的代价**：按需采用每块要进一次引擎、取一次锁、建一条 `X86Block`（`record_block`）。可以更便宜的：批量采用父进程最近跑过的块（要记下"最近"），或让查找表在没有块记录时也能指向共享块（要处理链接：`link_if_free` 找不到记录就不链接）。
 2. **fork 的拷贝**：私有文件映射里没写过的页从文件再映射（区域记下宿主文件和偏移，pagemap 第 61 位挑出仍是文件页的）；窗口的预留和引擎空间一样复用，省掉 `process_new` 和 `release` 的大部分。
-3. **macOS 和 Windows 的 worker**：填 `KernelInprocessOps`。macOS 先把窗口宿主从一个宿主进程一个窗口改成每个地址空间一个，再补 `MmHost.share`、`untouched`；Windows 的窗口宿主还没有（第 15.7 节）。arm64 引擎的回调已有；arm64 引擎没有实例共享的翻译，进程内的子进程都从零翻译，要有的话见第 15.5 节表里"共享的翻译"一行。macOS 和 Windows x64 的 x86-64 引擎拿到了视图和地址无关的翻译（引擎是共用的），但它们的宿主不给视图（只有第一个引擎有共享 bank），只编译过。
+3. **macOS 和 Windows ARM64 的 worker**：填 `KernelInprocessOps`。macOS 先把窗口宿主从一个宿主进程一个窗口改成每个地址空间一个，再补 `MmHost.share`、`untouched`；Windows x64 已做（第 16.7 节），Windows ARM64 的窗口宿主已是每个地址空间一份，worker 还没填。arm64 引擎的回调已有；arm64 引擎没有实例共享的翻译，进程内的子进程都从零翻译，要有的话见第 15.5 节表里"共享的翻译"一行。macOS 和 Windows x64 的 x86-64 引擎拿到了视图和地址无关的翻译（引擎是共用的），但它们的宿主不给视图（只有第一个引擎有共享 bank），只编译过。
 4. **已知差别**：`RUSAGE_SELF` 是宿主进程合计；vDSO 页只刷新一个进程的；tmpfs 节点的可写映射标记按持有者记（第 15.6 节）；一个继承来的 signalfd 读的还是创建它的进程的信号。
 5. 窗口模式下已有、和本节无关的问题（`30a0bfc` 上就有）：`lea disp(%rsp), %rsp` 翻译错，之后的 `pop` 以 #SS 结束（宿主报 SIGBUS）。最小复现是一个静态程序执行 `push $42; sub $8, %rsp; lea 8(%rsp), %rsp; pop %rax`；`/usr/local/bin/python3.13`（BOLT 过的非 PIE 程序，`visit_decref` 里有这条指令）在窗口模式下直接跑就以 SIGBUS 结束，`bash -c 'python3 ...'` 按 PATH 先找到它。`arch/x86_64/window.c` 对 LEA 只特殊处理了 `lea r, [rsp+…]`（r 不是 RSP，`emit_lea_from_rsp`）和 `lea rsp, [r+disp]`（r 不是 RSP，`emit_rsp_fast`），`lea rsp, [rsp+disp]` 落进 `emit_rsp_value` 的通用路径。按契约，基于 RSP 的地址计算在宿主地址上照原样做就对（和 push/pop 一样），所以 `lea rsp, [rsp+disp]`（没有 index）应该原样发出（`X86_WINDOW_PLAIN`）。翻译器的修正另做，并更新 `test_digest`。
 ## 16. Windows 上的窗口（实验性，`ELFRUN_WINDOW`）
@@ -686,3 +686,33 @@ Windows x64 worker（wine 下），普通模式对 TEB 槽线性窗口：
 | Windows 线性 → Windows 普通 | 接着走 |
 
 Linux 内部三种模式之间的矩阵在 `tests/linux/run.sh`（`shadow-snapshot-window-*`）。Windows x64 没有分块窗口，所以没有“恢复进 Windows 分块”这一列。
+
+### 16.7 Windows x64：一个宿主进程里的多个 guest 进程（`ELFRUN_WINDOW=linear`）
+
+和 Linux 一样（第 15 节）：窗口模式下 fork 在本宿主进程里建子进程，vfork 子进程的 execve 在本宿主进程里的新 guest 进程中开始；流程是 core 的（`kernel_inprocess_fork`/`_exec`/`_end`），`worker/win32_x86_64.c` 只填 `KernelInprocessOps`。Windows 上这一步的意义比 Linux 大：宿主 fork 是从快照起一个新 worker（`spawn_child`），Windows 上 26–70 ms，wine 下约 100 ms。`ELFRUN_WINDOW_FORK=host` 保留宿主 fork 作对比（launcher 把它作为窗口设置的 `,fork=host` 交给 worker）；从快照恢复的进程也用宿主 fork。只有 TEB 槽线性窗口（第 16.3 节）；分块窗口在 x64 Windows 上本来就没有。
+
+改了什么：
+
+- **worker 不再假定一个宿主进程一个 guest 进程**：原来的静态 `worker` 里属于 guest 进程的部分（`KernelProcess`、映像和内存、引擎、描述符表、`KernelFiles`、程序、futex 表和 futex words、`GuestHost`、`GuestSockets`、第一个线程）搬进 `WorkerProcess`，代码从任务的进程找到它（`worker_process`，按内存，vfork 子进程用父进程的）。`worker` 里剩下的是宿主进程级或实例级的：实例、mounts、CPU 和指令策略、引擎列表、空闲窗口、窗口设置、进程集合。剩下的静态：代码 bank（宿主进程级）、共享 bank（只给根进程的引擎，见下）、`window_tls`（所有线程同一个 TLS 槽，每个线程写自己进程的窗口基址）、diverter（一个线程，轮流处理所有引擎）、快照用的 `snapshot_process`/`restoring`（只有根进程，多进程时拒绝快照）、宿主 fork 路径的 `ForkProcess`/`ForkThread`（宿主 fork 只在单进程时发生）。`host/win32/threads.c` 的线程登记数的是"同一块内存里的线程"（`windows_thread_remove` 的返回值），`signals.c` 的等待和广播本来就是宿主进程级的。
+- **窗口每个地址空间一份**：`WindowsWindow`（`window_memory.h`）含表、loader 的预留列表和设置；`memory.c` 原来经全局 `windows_window()` 找窗口和 `loader_allocations`，现在从 `GuestMemory.window` 找（`windows_window_of`），`windows_guest_free`、`windows_reserve_at`、`windows_copy_to_guest`、`windows_commit`、`windows_reservation_of`、`windows_memory_untouched`、`windows_release_allocations`、`windows_allocations_keep` 都带上内存。ARM64 worker 和 `tests/windows` 跟着改了接口。
+- **宿主原语**：`MmHost.share`：子进程的视图用父进程视图的 section（复制一个句柄），同样的粒度和偏移，先全部无访问，再按区域给权限（同一视图的多个区域只映射一次）。`MmHost.untouched`：没提交的页一定是零；提交了的页读一遍，全零的也算（子进程的新内存读出来也是零）。没有用 `QueryWorkingSetEx`：不在工作集里的页可能是从没碰过，也可能是写过后被修剪到 standby 列表的页，二者分不出来，按它跳过拷贝会丢数据（这一点在真 Windows 上成立，wine 下没有修剪，测不出来）。`GuestWindowHost.release`：先列出窗口里的每个分配（视图、预留、占位符），再逐个释放；边查边放是错的，先放掉的地址空间会立刻被别的线程拿走（另一个 guest 进程的新窗口），后面的查询会把它也放掉（wine 下 fork 循环里出现过，子进程的 `mm_fork_copy` 以 ENOMEM 失败）。
+- **引擎**：每个 guest 进程一个引擎空间（`WindowsEngine`，`X86ShadowHost.context`），结束的进程关掉的引擎给下一个进程（`x86_shadow_close`/`x86_shadow_rebind`）。fork 用 `x86_shadow_fork_space` 和 `x86_shadow_thread_fork`。diverter 和没有 guest 线程的写故障要遍历所有引擎：遍历不能拿着锁做（diverter 在 `pause_unlocked` 里等某个引擎的线程，那线程可能在等这把锁，wine 下实际死锁过），所以每个引擎有使用计数，关引擎时先标记 `closing`、等计数归零、再 `x86_shadow_close`，`process` 指针到关完才清（不然 diverter 的 `unlock_memory` 读到空指针，wine 下出现过）。共享翻译只有根进程的引擎有（第 15.8 节的视图 Windows 宿主还不给），子进程从零翻译。
+- **单独结束**：根进程以外的进程，最后一个线程结束时 `kernel_inprocess_end`，再关引擎、放映像、窗口进空闲池；`exit_group` 和默认动作经 `kernel_process_end_request`/`_apply`（`HostProc.end_alone`），线程在系统调用出口和安全点看到 `exiting` 结束。vfork 子进程的 `_exit` 和被杀本来就只在进程表里结束。
+- **空闲窗口**：wine 下预留一个窗口的代价和窗口大小成正比（wine 按页记保护，拆分和合并占位符也按剩下的大小算），64 GiB 的窗口一次 fork 光建拆窗口就要 10 ms 以上。结束的进程的窗口清空后（`windows_window_empty`：loader 的预留放掉，整个窗口必须只剩占位符）放进最多 4 个的空闲池，下一个进程直接拿。真 Windows 上预留是 O(1)，这一步主要是为 wine。
+- **core 的一处**：`kernel_process_fork_state` 不再覆盖宿主已经给子进程的 futex words（Windows 每个进程有自己的 futex 表，私有 key 是地址，两个进程同一地址不能进同一张表）。
+
+测试（wine 9.0）：`tests/linux/inprocess.c`（fork 加 wait、私有和 `MAP_SHARED` 内存、fork 加 exec 经管道、posix_spawn 和 vfork、双向信号、SIGKILL 和 SIGTERM 杀带线程的子进程、子进程故障、带线程的 `exit_group`、48 个子进程各带一个孙进程、三进程管道）在窗口进程内模式下连续 9 次通过，宿主 fork 和普通模式也通过；`tests/linux/spawn.c` 通过；300 次 fork 加 wait 的循环连续 10 次通过；busybox sh 的循环、命令替换、管道、子 shell、被杀的后台任务（`killed=143`）和后台子 shell 都对（`tr`、`cat` 这种 Alpine 的符号链接命令在 Windows worker 下普通模式也找不到，与本节无关，测试里用 `busybox tr`）。运行中的宿主进程数（winedbg 的 `info proc`）：进程内模式 2 个（launcher/broker 和一个 worker），宿主 fork 模式同一脚本 7 个。`tests/windows/test_window_{linear,chunked}.c` 加了"fork 进同一宿主进程的第二个窗口"（私有拷贝、共享相同、第二个窗口整个还回去）。
+
+测量（wine 9.0，4 核虚拟机 Intel Xeon 2.10 GHz，别的任务也在跑，负载 5–6；3 轮交错：普通、窗口加宿主 fork、窗口进程内 64 GiB、窗口进程内 4 GiB；中位数）。`proc.*` 是 `tests/perf/micro.c`（静态 musl，`-b 1500`）每次的 ms；busybox sh（Alpine）的循环 40 次，减去同样循环只跑 `:` 的时间（含 wine 启动）后每次的 ms：
+
+| 用例 | 普通 | 窗口，宿主 fork | 进程内 64 GiB | 进程内 4 GiB | 进程内 64 GiB / 普通 | 进程内 4 GiB / 普通 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `proc.fork-exit-wait` | 78.9 | 105.1 | 15.7 | 4.3 | 0.20 | 0.055 |
+| `proc.fork-exec` | 86.1 | 124.7 | 41.2 | 15.9 | 0.48 | 0.18 |
+| `proc.posix-spawn` | 53.8 | 116.1 | 15.9 | 6.9 | 0.29 | 0.13 |
+| sh `/bin/busybox true` | 90 | 120 | 44 | 27 | 0.49 | 0.30 |
+| sh `(:)` | 79 | 107 | 19 | 9.6 | 0.24 | 0.12 |
+
+限制：wine 不是 Windows。wine 的宿主 fork（新进程、wineserver）和它的虚拟内存（按页的保护表，所以窗口大小影响这么大）都和真 Windows 不同；真 Windows 上宿主 fork 是 26–70 ms，窗口预留不按大小收费，进程内的数字应当更接近 4 GiB 一列或更好，但没有在 Windows 上量过。负载下变异较大（同一格子三轮之间差到 ±30%）。进程内 fork 仍比 Linux 上的同一路径（约 0.8 ms，第 15.8 节）慢得多：子进程从零翻译（没有共享 bank 的视图）、拷贝内存、wine 的每次虚拟内存调用都要进 wineserver。
+
+还没做的：子进程的共享翻译（给 Windows 宿主做第 15.8 节的视图）；`poll`/`epoll`/`eventfd` 用的是宿主进程的那一张描述符表登记（`host/win32/fd_events.c` 的 `win_epoll.files` 是根进程的，Linux 的 `host/posix/host_events.c` 一样），子进程里新开的描述符上的 `poll` 会查错表，这在 vfork 子进程里本来就有，要改的是 core 的 `GuestFdEventOps`（带上调用者的表），两个宿主一起改；引擎内部错误（`X86ShadowHost.fault`）仍结束整个宿主进程，和 Linux 一样；Windows ARM64 worker 的 `KernelInprocessOps`；在真 Windows 上跑一遍。

@@ -118,10 +118,11 @@ int windows_snapshot_inherit(WindowsSnapshot *snapshot, void *handle) {
 }
 
 // Adds to `list` each reservation that [start, end) lies in and the list does not have yet.
-static int add_reservations(uint64_t (**list)[2], size_t *count, size_t *capacity, uint64_t start, uint64_t end) {
+static int add_reservations(const GuestMemory *memory, uint64_t (**list)[2], size_t *count, size_t *capacity,
+                            uint64_t start, uint64_t end) {
     for (uint64_t at = start; at < end;) {
         uint64_t reservation[2];
-        if (!windows_reservation_of(at, reservation)) return -LINUX_EFAULT; // a guest page with no memory
+        if (!windows_reservation_of(memory, at, reservation)) return -LINUX_EFAULT; // a guest page with no memory
         size_t known = 0;
         while (known < *count && (*list)[known][0] != reservation[0]) ++known;
         if (known == *count) {
@@ -154,7 +155,7 @@ int windows_snapshot_add_memory(WindowsSnapshot *snapshot, const GuestMemory *me
     size_t reserved = 0, capacity = 0;
     for (size_t index = 0; index < count; ++index) {
         if (!private(regions[index])) continue;
-        int error = add_reservations(&reservations, &reserved, &capacity, regions[index].start.value,
+        int error = add_reservations(memory, &reservations, &reserved, &capacity, regions[index].start.value,
                                      regions[index].start.value + regions[index].size);
         if (error) {
             free(regions);
@@ -167,7 +168,7 @@ int windows_snapshot_add_memory(WindowsSnapshot *snapshot, const GuestMemory *me
     else free(regions);
     // A region's contents where the host has them: in a guest window, in pieces the region may span
     // (a chunked window's), which a copy puts together.
-    const GuestWindow *window = windows_window();
+    const GuestWindow *window = memory->window;
     for (size_t index = 0; !error && index < count; ++index) {
         if (!copied(regions[index])) continue;
         uint64_t start = regions[index].start.value, size = regions[index].size;
@@ -353,7 +354,7 @@ int windows_snapshot_restore_memory(const WindowsSnapshotView *view, GuestMemory
     for (size_t index = 0; index < reservations_size / (2 * sizeof(uint64_t)); ++index) {
         uint64_t reservation[2];
         memcpy(reservation, reservations + index * sizeof(reservation), sizeof(reservation));
-        if (windows_reserve_at(reservation[0], reservation[1])) return -1;
+        if (windows_reserve_at(memory, reservation[0], reservation[1])) return -1;
     }
     size_t count = regions_size / sizeof(GuestRegion);
     GuestRegion *copy = malloc(count * sizeof(*copy));
@@ -364,7 +365,7 @@ int windows_snapshot_restore_memory(const WindowsSnapshotView *view, GuestMemory
         GuestRegion region = copy[index];
         if (!private(region) || !(region.permissions & GUEST_READ)) continue;
         if (!copied(region)) { // MADV_WIPEONFORK: new memory, which reads as zero
-            if (windows_commit(region.start.value, (size_t)region.size, protection(region.permissions))) {
+            if (windows_commit(memory, region.start.value, (size_t)region.size, protection(region.permissions))) {
                 free(copy);
                 return -1;
             }
@@ -372,15 +373,15 @@ int windows_snapshot_restore_memory(const WindowsSnapshotView *view, GuestMemory
         }
         size_t size;
         contents = next_part(view, contents, CONTENTS, &size);
-        if (!contents || size != region.size || windows_commit(region.start.value, size, PAGE_READWRITE)) {
+        if (!contents || size != region.size || windows_commit(memory, region.start.value, size, PAGE_READWRITE)) {
             free(copy);
             return -1;
         }
-        windows_copy_to_guest(region.start.value, contents, size);
+        windows_copy_to_guest(memory, region.start.value, contents, size);
         DWORD native = protection(region.permissions);
         // Guest code is the engines' to translate: in a guest window nothing runs from its pages.
-        if ((native != PAGE_READWRITE && windows_commit(region.start.value, size, native)) ||
-            ((region.permissions & GUEST_EXEC) && !windows_window() &&
+        if ((native != PAGE_READWRITE && windows_commit(memory, region.start.value, size, native)) ||
+            ((region.permissions & GUEST_EXEC) && !memory->window &&
              !FlushInstructionCache(GetCurrentProcess(), (void *)(uintptr_t)region.start.value, size))) {
             free(copy);
             return -1;

@@ -72,19 +72,46 @@ static void host_make_page(uintptr_t at, size_t size, int64_t fill) {
 
 static void host_yield(void) { SwitchToThread(); }
 
+// Every allocation in [at, at + size) goes, whatever it is now: a view (of the guest's shared
+// mappings, of the tables' pages), a reservation or a placeholder. They are listed first, while all
+// of the range is still the window's, and released after: address space the first releases give
+// back may be taken at once by another thread (another guest process's new window, a thread's
+// stack), which a walk that queried as it released would release too.
+static void host_release(uintptr_t at, uint64_t size) {
+    uintptr_t end = at + size;
+    size_t count = 0, capacity = 0;
+    struct Held {
+        void *base;
+        int view;
+    } *held = NULL;
+    MEMORY_BASIC_INFORMATION run;
+    for (uintptr_t next = at; next < end && VirtualQuery((void *)next, &run, sizeof(run));
+         next = (uintptr_t)run.BaseAddress + run.RegionSize) {
+        if (run.State == MEM_FREE || (count && held[count - 1].base == run.AllocationBase)) continue;
+        if (count == capacity) {
+            struct Held *larger = realloc(held, (capacity = capacity ? 2 * capacity : 64) * sizeof(*held));
+            if (!larger) ExitProcess(70); // no memory to give the window back with
+            held = larger;
+        }
+        held[count++] = (struct Held){run.AllocationBase, run.Type == MEM_MAPPED};
+    }
+    for (size_t index = 0; index < count; ++index)
+        if (held[index].view) UnmapViewOfFile(held[index].base);
+        else VirtualFree(held[index].base, 0, MEM_RELEASE);
+    free(held);
+}
+
 // A Windows process has 128 TiB of address space, as Linux's x86-64: slots go 64 GiB of the guest's at
 // a time. The tables' pages are the views' granularity (64 KiB), not the host's pages.
-static GuestWindowHost window_host = {
+static const GuestWindowHost window_host = {
     .reserve = host_reserve, .reserve_at = host_reserve_at, .zeroed = host_zeroed,
-    .make_page = host_make_page, .yield = host_yield, .page_size = 0x10000, .group_bytes = UINT64_C(64) << 30,
+    .make_page = host_make_page, .yield = host_yield, .release = host_release,
+    .page_size = 0x10000, .group_bytes = UINT64_C(64) << 30,
 };
 
 // ---- The window ------------------------------------------------------------------------------------
 
 enum { WINDOW_GIB = 64, WINDOW_SHIFT = 30 };
-
-static GuestWindowTables tables;
-static char setting_text[64];
 
 // A number of the setting after `text` (":N"), else `otherwise`; *text moves past it.
 static int number_of(const char **text, uint64_t otherwise, uint64_t *out) {
@@ -97,10 +124,10 @@ static int number_of(const char **text, uint64_t otherwise, uint64_t *out) {
     return 0;
 }
 
-const char *windows_window_start(const char *setting) {
+const char *windows_window_open(WindowsWindow *window, const char *setting) {
     if (!setting || !*setting || !strcmp(setting, "0")) return NULL;
     if (!windows_placeholders()) return "a guest window needs the placeholder calls (VirtualAlloc2), which this host lacks";
-    if (strlen(setting) >= sizeof(setting_text)) return "the guest window's setting is too long";
+    if (strlen(setting) >= sizeof(window->setting)) return "the guest window's setting is too long";
     int error;
     const char *rest;
     uint64_t gib, shift;
@@ -108,27 +135,48 @@ const char *windows_window_start(const char *setting) {
         rest = setting + 6;
         if (number_of(&rest, WINDOW_GIB, &gib) || *rest || !gib || gib % 4 || gib > 65536)
             return "ELFRUN_WINDOW_SIZE is not a multiple of 4 GiB";
-        error = guest_window_linear(&tables, &window_host, gib << 30);
+        error = guest_window_linear(&window->tables, &window_host, gib << 30);
     } else if (!strncmp(setting, "chunked", 7) || !strncmp(setting, "1", 1)) {
         rest = setting + (setting[0] == '1' ? 1 : 7);
         if (number_of(&rest, WINDOW_GIB, &gib) || number_of(&rest, WINDOW_SHIFT, &shift) || *rest || !gib ||
             gib > 65536)
             return "ELFRUN_WINDOW_ARENA or ELFRUN_WINDOW_SHIFT is not a number";
-        error = guest_window_chunked_init(&tables, &window_host, (unsigned)shift, gib << 30);
+        error = guest_window_chunked_init(&window->tables, &window_host, (unsigned)shift, gib << 30);
     } else {
         return "ELFRUN_WINDOW is not linear, chunked or 1";
     }
     if (error) return "cannot reserve the guest window";
-    memcpy(setting_text, setting, strlen(setting) + 1);
+    memcpy(window->setting, setting, strlen(setting) + 1);
     return NULL;
 }
 
-const GuestWindow *windows_window(void) { return guest_window_active(&tables.view) ? &tables.view : NULL; }
+int windows_window_empty(WindowsWindow *window) {
+    const GuestWindow *view = windows_window_view(window);
+    if (!view || guest_window_chunked(view)) return -1;
+    windows_release_allocations(&(GuestMemory){.window = view}, window->loader);
+    window->loader = NULL;
+    MEMORY_BASIC_INFORMATION run;
+    for (uintptr_t at = view->base, end = view->base + view->size; at < end; at = (uintptr_t)run.BaseAddress + run.RegionSize)
+        if (!VirtualQuery((void *)at, &run, sizeof(run)) || run.State != MEM_RESERVE || run.Type != MEM_PRIVATE)
+            return -1;
+    return 0;
+}
 
-GuestWindowTables *windows_window_tables(void) { return &tables; }
+void windows_window_close(WindowsWindow *window) {
+    windows_allocations_free(window->loader);
+    guest_window_destroy(&window->tables);
+    *window = (WindowsWindow){0};
+}
 
-const char *windows_window_setting(void) { return setting_text; }
+const GuestWindow *windows_window_view(const WindowsWindow *window) {
+    return guest_window_active(&window->tables.view) ? &window->tables.view : NULL;
+}
 
-int windows_window_table_fault(uintptr_t address) {
-    return windows_window() ? guest_window_table_fault(&tables, address) : 0;
+// The view is the tables' first member, and the tables the window's.
+_Static_assert(offsetof(WindowsWindow, tables) == 0 && offsetof(GuestWindowTables, view) == 0,
+               "a window's view is where the window is");
+WindowsWindow *windows_window_of(const GuestWindow *view) { return (WindowsWindow *)(uintptr_t)view; }
+
+int windows_window_table_fault(WindowsWindow *window, uintptr_t address) {
+    return windows_window_view(window) ? guest_window_table_fault(&window->tables, address) : 0;
 }

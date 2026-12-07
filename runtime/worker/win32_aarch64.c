@@ -75,6 +75,7 @@ static struct {
     AArch64ShadowSpace *shadow; // the engine of image.memory
     WindowsInstance instance; // the process's instance (host/win32/instance.h)
     WindowsImage image;
+    WindowsWindow window; // the guest window image.memory is in, when there is one (window_memory.h)
     GuestFdTable files;
     KernelFiles kernel_files; // the mount table, working directory and umask over `files`
     WindowsMounts mounts;     // what the guest's file systems are made of
@@ -586,12 +587,12 @@ static void raise_window_fault(AArch64ThreadState *state, int signal, int code, 
 
 static LONG CALLBACK win_veh_handler(PEXCEPTION_POINTERS info) {
     DWORD code = info->ExceptionRecord->ExceptionCode;
-    const GuestWindow *window = windows_window();
+    const GuestWindow *window = windows_window_view(&win_engine.window);
     if (code == EXCEPTION_ACCESS_VIOLATION && info->ExceptionRecord->NumberParameters >= 2) {
         uintptr_t raw = info->ExceptionRecord->ExceptionInformation[1];
         // A page of a chunked guest window's tables that translated code read first: made, and the
         // read goes again (arch/window.h).
-        if (window && windows_window_table_fault(raw)) return EXCEPTION_CONTINUE_EXECUTION;
+        if (window && windows_window_table_fault(&win_engine.window, raw)) return EXCEPTION_CONTINUE_EXECUTION;
         if (info->ExceptionRecord->ExceptionInformation[0] == 1) {
             uint64_t gaddr = window ? (guest_window_holds(window, raw) ? guest_window_guest(window, raw) : raw)
                              : (win_engine.redirect_low_window && raw >= win_engine.reservation &&
@@ -644,7 +645,7 @@ static const char *open_process(const WindowsWorkerOptions *options) {
     if (windows_signals_init(&win_engine.process, &win_arm64_hooks, NULL)) return "cannot set up signals";
     windows_threads_set_kick(kick_thread);
     // A guest window's (window_memory.h): its code, its threads' x27 and SP, its faults.
-    shadow_host.window = windows_window();
+    shadow_host.window = windows_window_view(&win_engine.window);
     shadow_host.fault = shadow_host.window ? raise_window_fault : NULL;
     if (!(win_engine.shadow = aarch64_shadow_init(&shadow_host))) return "cannot start the engine";
     return NULL;
@@ -813,9 +814,13 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     windows_events_init(&win_engine.files, &win_engine.lock, NULL);
     const char *failure = windows_image_set_page_size(&win_engine.image, &guest_abi_aarch64);
     // ELFRUN_WINDOW (window_memory.h), an experiment off by default: the guest's memory in a guest
-    // window, before any of it is mapped.
-    if (!failure) failure = windows_window_start(options->window);
-    win_engine.image.memory.window = windows_window();
+    // window, before any of it is mapped. Its fork is the host's whatever the setting's options say
+    // (",fork=host"): this worker runs one guest process.
+    char window[sizeof(win_engine.window.setting)] = "";
+    if (options->window) snprintf(window, sizeof(window), "%s", options->window);
+    if (strchr(window, ',')) *strchr(window, ',') = 0;
+    if (!failure) failure = windows_window_open(&win_engine.window, window);
+    win_engine.image.memory.window = windows_window_view(&win_engine.window);
     if (!failure) failure = windows_mounts_from_options(&win_engine.mounts, options);
     if (!failure)
         failure = windows_mounts_mount(&win_engine.mounts, &win_engine.kernel_files, &win_engine.files, GUEST_AARCH64,

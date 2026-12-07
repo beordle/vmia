@@ -125,6 +125,10 @@ static const HostThread host_thread = {.wait_signal = wait_signal, .signal_poste
 static HostProc host_proc = {.default_action = default_action, .job_stopped = job_stopped}; // and start_exec
 static const Host host = {.thread = &host_thread, .proc = &host_proc};
 
+void windows_signals_set_end_alone(int (*end_alone)(KernelProcess *process, int signal)) {
+    host_proc.end_alone = end_alone;
+}
+
 int windows_signals_init(KernelProcess *process, const KernelBlockHooks *block,
                          int64_t (*start_exec)(KernelTask *task, int32_t pid, const struct KernelHandoff *record)) {
     host_proc.start_exec = start_exec;

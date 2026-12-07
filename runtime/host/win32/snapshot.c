@@ -57,9 +57,9 @@ static int wait_member(WindowsCheckpointMember *member, LONG expected) {
 // as one would while it stops them and writes the snapshot.
 static KernelTask control_task;
 
+// KernelSnapshotSave.untouched, of the process's memory (`host`).
 static int untouched_pages(void *host, uint64_t start, uint64_t size, unsigned char *map) {
-    (void)host;
-    return windows_memory_untouched(start, size, map);
+    return windows_memory_untouched(host, start, size, map);
 }
 
 static KernelSnapshotSave capture_state(const WindowsSnapshotProcess *process, const MmSpace *memory, int same_cpu) {
@@ -67,7 +67,7 @@ static KernelSnapshotSave capture_state(const WindowsSnapshotProcess *process, c
         .same_cpu_only = same_cpu,
         .process = process->process, .files = process->files, .memory = memory,
         .brk_start = process->image->brk_start, .brk = process->image->brk, .cpu = process->cpu,
-        .isa = process->isa, .proc = process->proc, .untouched = untouched_pages,
+        .isa = process->isa, .proc = process->proc, .untouched = untouched_pages, .host = &process->image->memory,
         .thread_state = process->thread_state};
 }
 
@@ -298,6 +298,11 @@ static _Noreturn void end_process(UINT status) {
 static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, const void *data, size_t size),
                          void *context, char *message, size_t capacity) {
     (void)host;
+    const char *busy = served && served->busy ? served->busy() : NULL;
+    if (busy) {
+        snprintf(message, capacity, "%s", busy);
+        return -LINUX_EBUSY;
+    }
     if (participant) return take_session(same_cpu, emit, context, message, capacity);
     kernel_current = &control_task; // what the waits it makes let go of
     WindowsImage *image = served->image;
@@ -518,7 +523,7 @@ const char *windows_snapshot_restore_member(HANDLE file, unsigned index, const W
     image->brk = restore.brk;
     // The stack outlives the program, which an execve replaces (windows_image_exec_build).
     const GuestRegion *stack = &image->memory.stack;
-    windows_allocations_keep(&image->allocations, stack->start.value, stack->size);
+    windows_allocations_keep(&image->memory, &image->allocations, stack->start.value, stack->size);
     return adopt_program(process->proc, &process->program->exec);
 }
 
