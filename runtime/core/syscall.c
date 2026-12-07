@@ -14,6 +14,7 @@
 #include "core/fd/sys_file.h"
 #include "sys_misc.h"
 #include "core/task/sys_process.h"
+#include "core/task/timer.h"
 #include "core/task/sys_task.h"
 #include "core/task/sys_signal.h"
 #include "core/task/signalfd.h"
@@ -896,10 +897,13 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 99: return (GuestSyscallResult){.value = robust_list(task, host, GUEST_SET_ROBUST_LIST, args)};
     case 100: return (GuestSyscallResult){.value = robust_list(task, host, GUEST_GET_ROBUST_LIST, args)};
     case 101: return (GuestSyscallResult){.value = operate(task, host, GUEST_NANOSLEEP, args)};
-    case 102: return (GuestSyscallResult){.value = operate(task, host, GUEST_ITIMER,
-        (const uint64_t[6]){0, args[0], args[1], 0})}; // getitimer
-    case 103: return (GuestSyscallResult){.value = operate(task, host, GUEST_ITIMER,
-        (const uint64_t[6]){1, args[0], args[1], args[2]})}; // setitimer
+    case 102: return (GuestSyscallResult){.value = kernel_sys_getitimer(task, args[0], args[1])};
+    case 103: return (GuestSyscallResult){.value = kernel_sys_setitimer(task, args[0], args[1], args[2])};
+    case 107: return (GuestSyscallResult){.value = kernel_sys_timer_create(task, args[0], args[1], args[2])};
+    case 108: return (GuestSyscallResult){.value = kernel_sys_timer_gettime(task, args[0], args[1])};
+    case 109: return (GuestSyscallResult){.value = kernel_sys_timer_getoverrun(task, args[0])};
+    case 110: return (GuestSyscallResult){.value = kernel_sys_timer_settime(task, args[0], args[1], args[2], args[3])};
+    case 111: return (GuestSyscallResult){.value = kernel_sys_timer_delete(task, args[0])};
     case 113: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_GETTIME, args)};
     case 114: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_GETRES, args)};
     case 115: return (GuestSyscallResult){.value = operate(task, host, GUEST_CLOCK_NANOSLEEP, args)};
@@ -1094,12 +1098,9 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 33: return (GuestSyscallResult){.value = dup2_guest(host->files, args)};
     case 34: return (GuestSyscallResult){.value = kernel_pause(task)};
     case 35: return (GuestSyscallResult){.value = operate(task, host, GUEST_NANOSLEEP, args)};
-    case 36: return (GuestSyscallResult){.value = operate(task, host, GUEST_ITIMER,
-        (const uint64_t[6]){0, args[0], args[1], 0})}; // getitimer
-    case 37: return (GuestSyscallResult){.value = operate(task, host, GUEST_ITIMER,
-        (const uint64_t[6]){KERNEL_ITIMER_ALARM, 0, args[0], 0})}; // alarm
-    case 38: return (GuestSyscallResult){.value = operate(task, host, GUEST_ITIMER,
-        (const uint64_t[6]){1, args[0], args[1], args[2]})}; // setitimer
+    case 36: return (GuestSyscallResult){.value = kernel_sys_getitimer(task, args[0], args[1])};
+    case 37: return (GuestSyscallResult){.value = kernel_sys_alarm(task, args[0])};
+    case 38: return (GuestSyscallResult){.value = kernel_sys_setitimer(task, args[0], args[1], args[2])};
     case 39: return (GuestSyscallResult){.value = identity(task, host, GUEST_GETPID, args)};
     case 41: return (GuestSyscallResult){.value = operate(task, host, GUEST_SOCKET, args)};
     case 42: return (GuestSyscallResult){.value = operate(task, host, GUEST_CONNECT, args)};
@@ -1319,6 +1320,11 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 332: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATX, args)};
     case 435: return (GuestSyscallResult){.value = clone3_syscall(task, host, args)};
     case 436: return (GuestSyscallResult){.value = close_range_guest(task, host, args)};
+    case 222: return (GuestSyscallResult){.value = kernel_sys_timer_create(task, args[0], args[1], args[2])};
+    case 223: return (GuestSyscallResult){.value = kernel_sys_timer_settime(task, args[0], args[1], args[2], args[3])};
+    case 224: return (GuestSyscallResult){.value = kernel_sys_timer_gettime(task, args[0], args[1])};
+    case 225: return (GuestSyscallResult){.value = kernel_sys_timer_getoverrun(task, args[0])};
+    case 226: return (GuestSyscallResult){.value = kernel_sys_timer_delete(task, args[0])};
     case 439: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCESSAT, args)};
     case 441: return (GuestSyscallResult){.value = epoll_wait_guest(task, host, args, 4, EPOLL_PWAIT2)};
     case 452: return (GuestSyscallResult){.value = operate(task, host, GUEST_FCHMODAT, args)};

@@ -1,4 +1,5 @@
 #include "core/net/egress.h"
+#include "host/posix/kernel_thread.h"
 // The macOS worker's guest process (darwin_guest.h): its signals, threads, memory and processes.
 //
 // Its files are on the mount table (core/fd/files.h), and core/ answers their system calls
@@ -9,7 +10,6 @@
 #include "darwin_guest.h"
 #include "checkpoint_memory.h"
 #include "darwin_file.h"
-#include "../posix/interval_timer.h"
 #include "../posix/usage.h"
 #include "fixed_native.h"
 #include "guest_futex.h"
@@ -525,7 +525,7 @@ static int64_t send_signal(KernelTask *sender, HostSignalTarget kind, int32_t ta
 static void interrupt_task(KernelTask *target) { darwin_guest_kick((DarwinGuestThread *)target); }
 
 static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted,
-                                       .interrupt = interrupt_task};
+                                       .interrupt = interrupt_task, .start = posix_kernel_thread_start};
 static const HostProc host_proc = {
     .route_signal = route_signal, .send_signal = send_signal, .default_action = default_action};
 static const Host host_system = {.thread = &host_thread, .proc = &host_proc};
@@ -2488,40 +2488,6 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     case GUEST_EXECVE: return exec_guest(kernel_task, args);
     case GUEST_WAIT: return wait_guest(fd, args[1], (uint32_t)args[2], args[3]);
     case GUEST_WAITID: return waitid_guest(kernel_task, args);
-    case GUEST_ITIMER: {
-        // ITIMER_REAL and alarm as every worker answers them (core/task/clock.h); the virtual and
-        // profiling timers, which only this worker has, from the host's own.
-        if (args[0] == KERNEL_ITIMER_ALARM || (int32_t)args[1] == 0)
-            return kernel_itimer_guest(kernel_task, args, host_real_itimer);
-        int is_set = (int)args[0];
-        int which = (int)(int32_t)args[1];
-        if (which < 0 || which > 2) return -LINUX_EINVAL;
-        int dwhich = which == 0 ? ITIMER_REAL : (which == 1 ? ITIMER_VIRTUAL : ITIMER_PROF);
-        struct itimerval cur = {0}, next = {0};
-        if (is_set) {
-            int64_t in[4] = {0};
-            if (args[2] && copy_guest_value(args[2], in, sizeof(in), 0)) return -LINUX_EFAULT;
-            if (in[0] < 0 || in[1] < 0 || in[1] >= 1000000 || in[2] < 0 || in[3] < 0 || in[3] >= 1000000)
-                return -LINUX_EINVAL;
-            next.it_interval.tv_sec = (time_t)in[0];
-            next.it_interval.tv_usec = (suseconds_t)in[1];
-            next.it_value.tv_sec = (time_t)in[2];
-            next.it_value.tv_usec = (suseconds_t)in[3];
-            if (setitimer(dwhich, &next, args[3] ? &cur : NULL) < 0)
-                return -darwin_linux_errno(errno);
-            if (args[3]) {
-                int64_t out[4] = {cur.it_interval.tv_sec, cur.it_interval.tv_usec,
-                                  cur.it_value.tv_sec, cur.it_value.tv_usec};
-                if (copy_guest_value(args[3], out, sizeof(out), 1)) return -LINUX_EFAULT;
-            }
-            return 0;
-        } else {
-            if (getitimer(dwhich, &cur) < 0) return -darwin_linux_errno(errno);
-            int64_t out[4] = {cur.it_interval.tv_sec, cur.it_interval.tv_usec,
-                              cur.it_value.tv_sec, cur.it_value.tv_usec};
-            return copy_guest_value(args[2], out, sizeof(out), 1);
-        }
-    }
     case GUEST_RLIMIT: {
         int32_t pid = (int32_t)args[0];
         uint32_t res = (uint32_t)args[1];

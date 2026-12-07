@@ -123,6 +123,11 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 101: name = "nanosleep"; cat = TRACE_CAT_SYNC; break;
         case 102: name = "getitimer"; cat = TRACE_CAT_SYNC; break;
         case 103: name = "setitimer"; cat = TRACE_CAT_SYNC; break;
+        case 107: name = "timer_create"; cat = TRACE_CAT_SYNC; break;
+        case 108: name = "timer_gettime"; cat = TRACE_CAT_SYNC; break;
+        case 109: name = "timer_getoverrun"; cat = TRACE_CAT_SYNC; break;
+        case 110: name = "timer_settime"; cat = TRACE_CAT_SYNC; break;
+        case 111: name = "timer_delete"; cat = TRACE_CAT_SYNC; break;
         case 113: name = "clock_gettime"; cat = TRACE_CAT_SYS; break;
         case 114: name = "clock_getres"; cat = TRACE_CAT_SYS; break;
         case 115: name = "clock_nanosleep"; cat = TRACE_CAT_SYNC; break;
@@ -223,6 +228,11 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 36:  name = "getitimer"; cat = TRACE_CAT_SYNC; break;
         case 37:  name = "alarm"; cat = TRACE_CAT_SYNC; break;
         case 38:  name = "setitimer"; cat = TRACE_CAT_SYNC; break;
+        case 222: name = "timer_create"; cat = TRACE_CAT_SYNC; break;
+        case 223: name = "timer_settime"; cat = TRACE_CAT_SYNC; break;
+        case 224: name = "timer_gettime"; cat = TRACE_CAT_SYNC; break;
+        case 225: name = "timer_getoverrun"; cat = TRACE_CAT_SYNC; break;
+        case 226: name = "timer_delete"; cat = TRACE_CAT_SYNC; break;
         case 39:  name = "getpid"; cat = TRACE_CAT_PROC; break;
         case 41:  name = "socket"; cat = TRACE_CAT_NET; break;
         case 42:  name = "connect"; cat = TRACE_CAT_NET; break;

@@ -116,42 +116,6 @@ int64_t kernel_clock_nanosleep_guest(KernelTask *task, const uint64_t args[4], K
     }
 }
 
-static int valid_timeval(KernelTimeval time) {
-    return time.sec >= 0 && time.usec >= 0 && time.usec < 1000000;
-}
-
-int64_t kernel_itimer_guest(KernelTask *task, const uint64_t args[4], KernelRealItimer real_timer) {
-    uint32_t which = (uint32_t)args[1];
-    if (which > 2) return -LINUX_EINVAL;
-    if (which != 0) return -LINUX_ENOSYS;
-    if (args[0] == KERNEL_ITIMER_ALARM) {
-        // alarm(2): ITIMER_REAL set to `seconds` once (0 cancels it); the seconds the old one had
-        // left, rounded to the nearest, and 1 rather than 0 for one that had any, as Linux's
-        // alarm_setitimer returns them.
-        KernelItimerval once = {.value = {.sec = (int64_t)(uint32_t)args[2]}}, old;
-        int error = real_timer(&once, &old);
-        if (error) return error;
-        int64_t left = old.value.sec;
-        if ((!left && old.value.usec) || old.value.usec >= 500000) ++left;
-        return left;
-    }
-
-    const GuestMemory *memory = task->process->memory;
-    KernelItimerval replacement = {0}, previous;
-    int set = args[0] != 0;
-    uint64_t output = set ? args[3] : args[2];
-    if (set) {
-        if (args[2] && guest_copy_in(memory, args[2], &replacement, sizeof(replacement))) return -LINUX_EFAULT;
-        if (!valid_timeval(replacement.interval) || !valid_timeval(replacement.value)) return -LINUX_EINVAL;
-    } else if (!output) {
-        return -LINUX_EFAULT;
-    }
-
-    int error = real_timer(set ? &replacement : NULL, output ? &previous : NULL);
-    if (error || !output) return error;
-    return guest_copy_out(memory, output, &previous, sizeof(previous));
-}
-
 int64_t kernel_getrusage_guest(KernelTask *task, KernelHostUsage usage, int32_t who, uint64_t address) {
     if (who != KERNEL_RUSAGE_SELF && who != KERNEL_RUSAGE_CHILDREN && who != KERNEL_RUSAGE_THREAD)
         return -LINUX_EINVAL;
