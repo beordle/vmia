@@ -395,10 +395,12 @@ static int dup2_guest(GuestFdTable *files, const uint64_t args[6]) {
     return guest_fd_dup_exact(files, oldfd, newfd, 0);
 }
 
+// dup3: its flags, and the same descriptor twice, are EINVAL before any descriptor is looked at, as
+// Linux's ksys_dup3 checks them.
 static int dup3_guest(GuestFdTable *files, const uint64_t args[6]) {
     int fd = (int)(uint32_t)args[0];
+    if ((args[2] & ~KOPEN_CLOEXEC) || (uint32_t)args[0] == (uint32_t)args[1]) return -LINUX_EINVAL;
     if (args[1] >= GUEST_FD_LIMIT || !guest_fd_get(files, fd)) return -LINUX_EBADF;
-    if (args[2] & ~KOPEN_CLOEXEC) return -LINUX_EINVAL;
     unsigned flags = args[2] & KOPEN_CLOEXEC ? GUEST_FD_CLOEXEC : 0;
     return guest_fd_dup_exact(files, fd, (int)args[1], flags);
 }
@@ -408,6 +410,29 @@ static int64_t close_guest(KernelTask *task, const GuestHost *host, int fd) {
     if (!kernel_lock_files_shared(task)) return guest_socket_close_fd(host->files, fd);
     int result = guest_fd_close_concurrent(host->files, fd);
     return result == 1 ? KERNEL_RESTART_EXCLUSIVE : result;
+}
+
+// close_range(2), under KSYS_LOCK_FD: each open descriptor from `first` to `last` closed as close
+// closes it, or, with CLOSE_RANGE_CLOEXEC, marked close-on-exec. CLOSE_RANGE_UNSHARE asks for a
+// table of the caller's own first, which it has already where no other thread or CLONE_FILES child
+// shares it; a shared one core cannot copy yet: ENOMEM, as Linux's when the copy cannot be made.
+static int64_t close_range_guest(KernelTask *task, const GuestHost *host, const uint64_t args[6]) {
+    enum { CLOSE_RANGE_UNSHARE = 1u << 1, CLOSE_RANGE_CLOEXEC = 1u << 2 };
+    uint32_t first = (uint32_t)args[0], last = (uint32_t)args[1];
+    if ((args[2] & ~(uint64_t)(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC)) || first > last) return -LINUX_EINVAL;
+    GuestFdTable *files = host->files;
+    if (args[2] & CLOSE_RANGE_UNSHARE) {
+        const KernelProcess *process = task->process;
+        if (files->shared_owner_pid || (process->tasks && (process->tasks != task || task->next_task)))
+            return -LINUX_ENOMEM;
+    }
+    for (uint32_t fd = first; fd <= last && fd < GUEST_FD_LIMIT; ++fd) {
+        int flags = guest_fd_get_flags(files, (int)fd);
+        if (flags < 0) continue; // not open
+        if (args[2] & CLOSE_RANGE_CLOEXEC) guest_fd_set_flags(files, (int)fd, (unsigned)flags | GUEST_FD_CLOEXEC);
+        else guest_socket_close_fd(files, (int)fd);
+    }
+    return 0;
 }
 
 // fcntl runs under KSYS_LOCK_PATH: the descriptor commands and F_GETFL there, every other one
@@ -1000,6 +1025,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 279: return (GuestSyscallResult){.value = memfd_create(task, host, args)};
     case 291: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATX, args)};
     case 435: return (GuestSyscallResult){.value = clone3_syscall(task, host, args)};
+    case 436: return (GuestSyscallResult){.value = close_range_guest(task, host, args)};
     case 439: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCESSAT, args)};
     case 441: return (GuestSyscallResult){.value = epoll_wait_guest(task, host, args, 8, EPOLL_PWAIT2)};
     case 452: return (GuestSyscallResult){.value = operate(task, host, GUEST_FCHMODAT, args)};
@@ -1070,10 +1096,10 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 35: return (GuestSyscallResult){.value = operate(task, host, GUEST_NANOSLEEP, args)};
     case 36: return (GuestSyscallResult){.value = operate(task, host, GUEST_ITIMER,
         (const uint64_t[6]){0, args[0], args[1], 0})}; // getitimer
+    case 37: return (GuestSyscallResult){.value = operate(task, host, GUEST_ITIMER,
+        (const uint64_t[6]){KERNEL_ITIMER_ALARM, 0, args[0], 0})}; // alarm
     case 38: return (GuestSyscallResult){.value = operate(task, host, GUEST_ITIMER,
         (const uint64_t[6]){1, args[0], args[1], args[2]})}; // setitimer
-    case 37: return (GuestSyscallResult){.value = operate(task, host, GUEST_ITIMER,
-        (const uint64_t[6]){KERNEL_ITIMER_ALARM, args[0]})}; // alarm
     case 39: return (GuestSyscallResult){.value = identity(task, host, GUEST_GETPID, args)};
     case 41: return (GuestSyscallResult){.value = operate(task, host, GUEST_SOCKET, args)};
     case 42: return (GuestSyscallResult){.value = operate(task, host, GUEST_CONNECT, args)};
@@ -1292,6 +1318,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 328: return (GuestSyscallResult){.value = io_vectors_at(task, host, args, 1, 1)};
     case 332: return (GuestSyscallResult){.value = operate(task, host, GUEST_STATX, args)};
     case 435: return (GuestSyscallResult){.value = clone3_syscall(task, host, args)};
+    case 436: return (GuestSyscallResult){.value = close_range_guest(task, host, args)};
     case 439: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCESSAT, args)};
     case 441: return (GuestSyscallResult){.value = epoll_wait_guest(task, host, args, 4, EPOLL_PWAIT2)};
     case 452: return (GuestSyscallResult){.value = operate(task, host, GUEST_FCHMODAT, args)};
