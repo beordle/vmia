@@ -313,8 +313,8 @@ static int check_delete(const KernelPath *path) {
     return kernel_cred_may_delete(caller(), &dir, &victim);
 }
 
-// A NULL entry asks only whether the current policy can restrict removal.
-static int sandbox_unlink_access(const KernelPath *entry) {
+// A NULL entry checks whether the operation can be restricted by the current policy.
+static int sandbox_path_access(enum KernelDarwinSandboxPathOp op, const KernelPath *entry, uint32_t mode) {
     if (!kernel_current) return 0;
     KernelProcess *process = kernel_current->process;
     char path[KERNEL_PATH_MAX];
@@ -322,13 +322,24 @@ static int sandbox_unlink_access(const KernelPath *entry) {
         int error = kernel_path_guest_name(entry, path, sizeof(path));
         if (error) return error;
     }
-    return kernel_ptable_darwin_sandbox_path(kernel_cred_table(process), process->pid,
-                                            KERNEL_DARWIN_SANDBOX_UNLINK, entry ? path : NULL);
+    return kernel_ptable_darwin_sandbox_path(kernel_cred_table(process), process->pid, op, entry ? path : NULL, mode);
+}
+
+static int sandbox_create_access(const KernelPath *path, uint32_t mode) {
+    int access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_CREATE, NULL, 0);
+    return access <= 0 ? access : sandbox_path_access(KERNEL_DARWIN_SANDBOX_CREATE, path, mode);
+}
+
+static int sandbox_check_create(const KernelPath *path, uint32_t mode) {
+    int access = sandbox_create_access(path, mode);
+    if (access <= 0) return access;
+    KernelStat status;
+    return !stat_resolved(path, 1, &status) ? -LINUX_EEXIST : -LINUX_EPERM;
 }
 
 static int sandbox_check_unlink(const KernelPath *path) {
-    int access = sandbox_unlink_access(NULL);
-    if (access > 0) access = sandbox_unlink_access(path);
+    int access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_UNLINK, NULL, 0);
+    if (access > 0) access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_UNLINK, path, 0);
     if (access <= 0) return access;
     KernelStat status;
     int error = stat_resolved(path, 1, &status);
@@ -389,6 +400,10 @@ static int64_t open_tmpfile(KernelFiles *files, const GuestMemory *memory, const
     if (have_dir && !is_directory(&dir)) error = -LINUX_ENOTDIR;
     else if (have_dir && !unchecked(&path, 0))
         error = kernel_cred_permission(caller(), dir.mode, dir.uid, dir.gid, KERNEL_MAY_WRITE | KERNEL_MAY_EXECUTE);
+    if (!error) {
+        int access = sandbox_create_access(&path, MODE_REGULAR);
+        error = access > 0 ? -LINUX_EPERM : access;
+    }
     if (error) {
         kernel_path_release(&path);
         return error;
@@ -423,6 +438,20 @@ int64_t kernel_files_openat_guarded(KernelFiles *files, const GuestMemory *memor
         if (kflags & KOPEN_CREAT) error = -LINUX_EISDIR;
         kflags |= KOPEN_DIRECTORY;
     }
+    int create_denied = 0;
+    if (!error && (kflags & KOPEN_CREAT)) {
+        int access = sandbox_create_access(&path, MODE_REGULAR);
+        if (access < 0) error = access;
+        else if (access > 0 && exclusive) {
+            KernelStat status;
+            error = !stat_resolved(&path, 1, &status) ? -LINUX_EEXIST : -LINUX_EPERM;
+        } else if (access > 0) {
+            // Opening an existing file is still permitted. The actual open must not create
+            // the path if another process removes it before the filesystem receives the call.
+            kflags &= ~(uint64_t)KOPEN_CREAT;
+            create_denied = 1;
+        }
+    }
     KernelOpened opened = {0};
     int creating = 0, have_dir = 0;
     KernelStat dir;
@@ -442,6 +471,7 @@ int64_t kernel_files_openat_guarded(KernelFiles *files, const GuestMemory *memor
         }
     }
     if (!error) error = open_resolved(&path, kflags, mode, &opened);
+    if (create_denied && error == -LINUX_ENOENT) error = -LINUX_EPERM;
     if (!error && creating) stamp_owner(&path, 1, &dir, have_dir);
     if (!error && (kflags & KOPEN_CREAT)) kernel_path_changed(&path);
     kernel_path_release(&path);
@@ -620,6 +650,7 @@ static int64_t sys_mkdirat(KernelFiles *files, const GuestMemory *memory, const 
     KernelStat dir;
     int have_dir;
     error = check_create(&path, &dir, &have_dir);
+    if (!error) error = sandbox_check_create(&path, MODE_DIRECTORY);
     if (!error)
         error = mount->ops->mkdir ? mount->ops->mkdir(mount->fs, path.node, path.rest,
                                                       (uint32_t)args[2] & 07777 & ~kernel_files_umask(files))
@@ -637,6 +668,7 @@ int kernel_files_mknod(const KernelPath *path, uint32_t mode, uint64_t device) {
     KernelStat dir;
     int have_dir;
     int error = check_create(path, &dir, &have_dir);
+    if (!error) error = sandbox_check_create(path, mode);
     if (!error)
         error = mount->ops->mknod ? mount->ops->mknod(mount->fs, path->node, path->rest, mode, device)
                                   : -LINUX_EPERM;
@@ -742,9 +774,9 @@ static int check_rename(const KernelPath *from, const KernelPath *to, unsigned f
 }
 
 static int sandbox_rename_flags(const KernelPath *from, const KernelPath *to, unsigned *flags) {
-    int access = sandbox_unlink_access(NULL);
+    int access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_UNLINK, NULL, 0);
     if (access <= 0) return access;
-    access = sandbox_unlink_access(from);
+    access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_UNLINK, from, 0);
     if (access < 0) return access;
     KernelStat status;
     if (access > 0) {
@@ -754,16 +786,33 @@ static int sandbox_rename_flags(const KernelPath *from, const KernelPath *to, un
         return -LINUX_EPERM;
     }
     if (*flags & KERNEL_RENAME_NOREPLACE) return 0;
-    access = sandbox_unlink_access(to);
+    access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_UNLINK, to, 0);
     if (access <= 0) return access;
     if (*flags & KERNEL_RENAME_EXCHANGE) {
         int error = stat_resolved(to, 1, &status);
         return error ? error : -LINUX_EPERM;
     }
-    // Creating the destination is allowed. The backend must guarantee it cannot also replace
-    // a destination that another process creates before the rename reaches the filesystem.
+    // The backend must guarantee it cannot replace a destination that another process
+    // creates before the rename reaches the filesystem.
     *flags |= KERNEL_RENAME_NOREPLACE;
     return 1;
+}
+
+static int sandbox_rename_create(const KernelPath *from, const KernelPath *to, unsigned flags) {
+    // A pathname identifies the source by name until the filesystem executes the rename.
+    // Check that the destination permits any type that the filesystem might find there.
+    int access = sandbox_create_access(to, 0);
+    if (!access && (flags & KERNEL_RENAME_EXCHANGE)) access = sandbox_create_access(from, 0);
+    if (access <= 0) return access;
+    KernelStat status;
+    int error = stat_resolved(from, 1, &status);
+    if (error) return error;
+    if ((flags & KERNEL_RENAME_NOREPLACE) && !stat_resolved(to, 1, &status)) return -LINUX_EEXIST;
+    if (flags & KERNEL_RENAME_EXCHANGE) {
+        error = stat_resolved(to, 1, &status);
+        if (error) return error;
+    }
+    return -LINUX_EPERM;
 }
 
 static int64_t sys_renameat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
@@ -775,6 +824,7 @@ static int64_t sys_renameat(KernelFiles *files, const GuestMemory *memory, const
     if (error) return error;
     const KernelMount *mount = from.mount;
     error = check_rename(&from, &to, flags);
+    if (!error) error = sandbox_rename_create(&from, &to, flags);
     int exclusive = 0;
     if (!error) {
         exclusive = sandbox_rename_flags(&from, &to, &flags);
@@ -804,7 +854,12 @@ static int link_open_file(KernelFiles *files, const GuestMemory *memory, const u
     int have_dir;
     KernelStat status;
     error = to.trailing_slash ? -LINUX_ENOENT : check_create(&to, &dir, &have_dir);
-    if (!error && !stat_resource(file, &status) && is_directory(&status)) error = -LINUX_EPERM;
+    uint32_t mode = 0;
+    if (!error && !stat_resource(file, &status)) {
+        mode = status.mode & MODE_TYPE;
+        if (is_directory(&status)) error = -LINUX_EPERM;
+    }
+    if (!error) error = sandbox_check_create(&to, mode);
     if (!error) error = mount->ops->link_file ? mount->ops->link_file(mount->fs, file, to.node, to.rest) : -LINUX_EPERM;
     if (!error) kernel_path_changed(&to);
     kernel_path_release(&to);
@@ -865,6 +920,7 @@ static int64_t sys_linkat(KernelFiles *files, const GuestMemory *memory, const u
     KernelStat existing;
     error = to.trailing_slash ? -LINUX_ENOENT : check_create(&to, &dir, &have_dir);
     if (!error && from.mount != to.mount) error = stat_resolved(&to, 1, &existing) ? -LINUX_EXDEV : -LINUX_EEXIST;
+    if (!error) error = sandbox_check_create(&to, 0); // A pathname source may change before the link runs.
     if (!error)
         error = mount->ops->link ? mount->ops->link(mount->fs, from.node, from.rest, to.node, to.rest, follow)
                                  : -LINUX_EPERM;
@@ -886,6 +942,7 @@ static int64_t sys_symlinkat(KernelFiles *files, const GuestMemory *memory, cons
     KernelStat dir;
     int have_dir = 0;
     error = path.trailing_slash ? -LINUX_ENOENT : check_create(&path, &dir, &have_dir);
+    if (!error) error = sandbox_check_create(&path, MODE_LINK);
     if (!error)
         error = mount->ops->symlink ? mount->ops->symlink(mount->fs, target, path.node, path.rest) : -LINUX_EPERM;
     if (!error) stamp_owner(&path, 1, &dir, have_dir);

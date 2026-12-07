@@ -5,11 +5,12 @@ set -eu
 unset ELFRUN_WRITABLE_ROOT
 
 if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
-    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|session|bootstrap|windowserver|mach|iokit|notify|screens|appkit|appkit-auto|overlay|file-flags|sandbox-unlink|launchd|launchd-external [MACOS_ROOTFS]" >&2
+    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|session|bootstrap|windowserver|mach|iokit|notify|screens|appkit|appkit-auto|overlay|file-flags|sandbox-files|launchd|launchd-external [MACOS_ROOTFS]" >&2
     exit 2
 fi
 elfrun=$1
 mode=$3
+[ "$mode" != sandbox-unlink ] || mode=sandbox-files
 macos_root=${4-/}
 external_root=0
 if [ "$mode" = launchd-external ]; then
@@ -96,17 +97,18 @@ appkit|appkit-auto)
         -o "$out/root/appkit-child"
     exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/appkit-child"
     ;;
-mach|overlay|file-flags|sandbox-unlink|launchd)
+mach|overlay|file-flags|sandbox-files|launchd)
     if [ "$mode" = mach ]; then
         xcrun clang -arch arm64 -O2 "$fixtures/darwin_mach_child.c" -o "$out/root/mach-child"
     elif [ "$mode" = overlay ]; then
         xcrun clang -arch arm64 -O2 "$fixtures/darwin_workqueue_child.c" -o "$out/root/workqueue-child"
     elif [ "$mode" = file-flags ]; then
         xcrun clang -arch arm64 -O2 "$fixtures/darwin_file_flags_child.c" -o "$out/root/file-flags-child"
-    elif [ "$mode" = sandbox-unlink ]; then
-        xcrun clang -arch arm64 -O2 -DVMIA_MIXED_EXEC "$fixtures/darwin_sandbox_unlink_child.c" -o "$out/root/unlink-child"
+    elif [ "$mode" = sandbox-files ]; then
+        xcrun clang -arch arm64 -O2 -DVMIA_MIXED_EXEC "$fixtures/darwin_sandbox_namespace_child.c" \
+            -o "$out/root/namespace-child"
         "${ZIG:-zig}" cc -target aarch64-linux-musl -O2 -static -Wl,-z,max-page-size=16384 \
-            "$fixtures/darwin_sandbox_unlink_child.c" -o "$out/root/unlink-linux"
+            "$fixtures/darwin_sandbox_namespace_child.c" -o "$out/root/namespace-linux"
     else
         # PID 1 tries the system cache path before the OS Cryptex has been set up in the guest.
         cache=/System/Library/dyld
@@ -153,8 +155,8 @@ mach|overlay|file-flags|sandbox-unlink|launchd)
         "$elfrun" run --instance "$control" /parent /mach-child
     elif [ "$mode" = file-flags ]; then
         "$elfrun" run --instance "$control" /parent /file-flags-child
-    elif [ "$mode" = sandbox-unlink ]; then
-        "$elfrun" run --instance "$control" /parent /unlink-child
+    elif [ "$mode" = sandbox-files ]; then
+        "$elfrun" run --instance "$control" /parent /namespace-child
     else
         "$elfrun" run --instance "$control" /bin/sh -c 'printf "Apple shell entered\n" > /vmia-boot-ok'
         [ "$(cat "$out/root/vmia-boot-ok")" = "Apple shell entered" ]

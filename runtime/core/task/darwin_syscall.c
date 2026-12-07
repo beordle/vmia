@@ -153,7 +153,7 @@ static int darwin_stat(const GuestHost *host, const GuestMemory *memory, const u
 static int darwin_check_file_flags(void *context, const char *path) {
     KernelTask *task = context;
     int access = kernel_ptable_darwin_sandbox_path(kernel_cred_table(task->process), task->process->pid,
-                                                  KERNEL_DARWIN_SANDBOX_FLAGS, path);
+                                                  KERNEL_DARWIN_SANDBOX_FLAGS, path, 0);
     return access > 0 ? -LINUX_EPERM : access;
 }
 
@@ -161,7 +161,7 @@ static int darwin_fchflags(KernelTask *task, const GuestHost *host, int fd, uint
     if (flags & ~DARWIN_SF_NOUNLINK) return -LINUX_EOPNOTSUPP;
     if (kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0) return -LINUX_EPERM;
     int access = kernel_ptable_darwin_sandbox_path(kernel_cred_table(task->process), task->process->pid,
-                                                  KERNEL_DARWIN_SANDBOX_FLAGS, NULL);
+                                                  KERNEL_DARWIN_SANDBOX_FLAGS, NULL, 0);
     if (access < 0) return access;
     return kernel_files_set_dir_attribute(host->kernel_files, fd, KERNEL_DIR_FILE_FLAGS,
                                           flags ? KERNEL_FILE_NOUNLINK : 0,
@@ -4009,6 +4009,25 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         }
         break;
     case 6: case 399: call.number = 57; break; // close, close_nocancel
+    case 9: // link follows its source symbolic link
+        call.args[3] = args[1];
+        call.args[1] = args[0];
+        call.args[0] = call.args[2] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
+        call.args[4] = KERNEL_AT_SYMLINK_FOLLOW;
+        call.number = 37;
+        break;
+    case 471: { // linkat
+        enum { DARWIN_AT_SYMLINK_FOLLOW = 0x40 };
+        if ((uint32_t)args[4] & ~(uint32_t)DARWIN_AT_SYMLINK_FOLLOW) {
+            result.value = -LINUX_EOPNOTSUPP;
+            break;
+        }
+        if ((int)args[0] == DARWIN_AT_FDCWD) call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
+        if ((int)args[2] == DARWIN_AT_FDCWD) call.args[2] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
+        call.args[4] = (uint32_t)args[4] ? KERNEL_AT_SYMLINK_FOLLOW : 0;
+        call.number = 37;
+        break;
+    }
     case 10: case 137:                       // unlink, rmdir
         call.args[1] = args[0];
         call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
@@ -4103,6 +4122,10 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         call.args[1] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
         call.number = 36;
         break;
+    case 474: // symlinkat
+        if ((int)args[1] == DARWIN_AT_FDCWD) call.args[1] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
+        call.number = 36;
+        break;
     case 58:                                 // readlink
         call.args[3] = call.args[2];
         call.args[2] = call.args[1];
@@ -4139,6 +4162,13 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         } else if (call.args[1] <= 2) {        // F_DUPFD, F_GETFD, F_SETFD
             call.number = 25;
         }
+        break;
+    case 132: // mkfifo
+        call.args[2] = UINT32_C(0010000) | ((uint32_t)args[1] & 07777);
+        call.args[1] = args[0];
+        call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
+        call.args[3] = 0;
+        call.number = 33;
         break;
     case 136: // mkdir
         call.args[2] = args[1];

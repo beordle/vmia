@@ -16,7 +16,10 @@ enum {
     DARWIN_SANDBOX_MACOS_25A362 = 1,
 };
 // Entries in the operation table for the validated macOS 25A362 compiler.
-enum { DARWIN_SANDBOX_FILE_WRITE_FLAGS = 35, DARWIN_SANDBOX_FILE_WRITE_UNLINK = 40 };
+enum {
+    DARWIN_SANDBOX_FILE_WRITE_CREATE = 32, DARWIN_SANDBOX_FILE_WRITE_FLAGS = 35,
+    DARWIN_SANDBOX_FILE_WRITE_UNLINK = 40,
+};
 #define DARWIN_SANDBOX_CHECK_AUDIT UINT64_C(0x40000000)
 
 typedef struct {
@@ -49,5 +52,8 @@ int darwin_sandbox_name_decision(const DarwinSandboxProfile *profile, unsigned o
 // A NULL path tests whether the operation is unconditionally allowed.
 int darwin_sandbox_path_decision(const DarwinSandboxProfile *profile, unsigned operation,
                                 const char *path);
+// Mode is the type of the object being created. With no stable type (mode 0),
+// every supported vnode type must be allowed at the destination.
+int darwin_sandbox_create_decision(const DarwinSandboxProfile *profile, const char *path, uint32_t mode);
 
 #endif
