@@ -104,7 +104,7 @@
 
 ## 10. 第一步的实现（Linux）
 
-代码：`engine/shadow/x86_64.c`（"Shared translations"、"Leaving" 两节）、`engine/shadow/x86_64_share.{h,c}`（实例共享的索引）、`core/instance/code_share.h`（`KernelInstanceShared.code_share`）、`host/linux/shadow_x86_64.c`（共享银行）、`worker/linux_x86_64.c`（zygote 之前预留；文件映射报给引擎）。`ELFRUN_SHADOW_SHARE=0` 关掉共享，行为与以前相同。测试：tests/linux `shadow-share-*`（`tests/linux/share.c`）。
+代码：`engine/shadow/x86_64.c`（"Shared translations"、"Leaving" 两节）、`engine/shadow/share.{h,c}`（实例共享的索引）、`core/instance/code_share.h`（`KernelInstanceShared.code_share`）、`host/linux/shadow_x86_64.c`（共享银行）、`worker/linux_x86_64.c`（zygote 之前预留；文件映射报给引擎）。`ELFRUN_SHADOW_SHARE=0` 关掉共享，行为与以前相同。测试：tests/linux `shadow-share-*`（`tests/linux/share.c`）。
 
 与上文不同或上文没说的地方：
 
@@ -115,7 +115,7 @@
 - **就地写的文件**：文件身份在映射时取。映射以后有人用 write(2) 就地改文件（不是写新文件再 rename），私有映射里本进程没写过的页跟着变，身份却还是旧的：之后采用的进程运行的是别的进程按当时读到的字节做的翻译，而自己翻译的进程会读到文件的新内容。程序不会去写它正在运行的库（包管理器写新文件再 rename），引擎对自己也不监视不可变代码的这种写；但共享让一个进程的过时翻译成为之后每个进程的。加入区域时再 stat 一次要引擎留着文件，不便宜，这一步没做（`engine/shadow/x86_64.h`，`X86FileIdentity`）。
 - **跨区域的内联点**：第一个目标在别的区域（典型是 PLT 调用、跨库返回）时，共享代码里放弃比较（与未命中计数一样是启发式，各进程都可以写），之后走单元格，与第 9 节第 1 条一致；不放弃的话每次执行都要进引擎。目标是本进程私有的代码时既不学也不放弃，本进程"别再问"（`share_quiet`，一个无锁的有损表）。
 - **退出共享要三轮**：共享块的键从不清空，所以"桶 → 查找表 → 单元格 → 运行"每一步都可能晚一个纪元才断：每轮清查找表和单元格、推进纪元、等线程，三轮（`recycle_locked` 因为清了键，两轮就够）。字节在引起退出的那次变化里的共享块记录，像被忘掉的块一样留到下一个程序，带着变化之前的字节：在退出之前出错、还在等内存锁的线程按做代码时的字节定位指令。退出以后不再从索引的页表定位没有记录的共享块（字节可能变了），这样的出错报告为不精确。
-- **满了**：共享银行或索引满了，实例记下（`X86ShareArea.full`），之后每个进程第一次翻译不了共享块时整体退出共享（`share_quit_locked`；统计 `shared_full`，`ELFRUN_SHADOW_TRACE` 有一行）：否则共享块到它私有翻译的块的直接分支连不上，每次都进引擎。采用已经在索引里的块到那时为止照常。
+- **满了**：共享银行或索引满了，实例记下（`ShadowShareArea.full`），之后每个进程第一次翻译不了共享块时整体退出共享（`share_quit_locked`；统计 `shared_full`，`ELFRUN_SHADOW_TRACE` 有一行）：否则共享块到它私有翻译的块的直接分支连不上，每次都进引擎。采用已经在索引里的块到那时为止照常。
 - **单元格**：回收私有银行和退出共享时只扫本进程写过的共享单元格页（`X86SharedBanks.written_cells`，Linux 读 `/proc/self/pagemap`：私有的匿名副本），不碰模板的页。
 - **实例内存**：Linux 的 `KernelInstanceShared` 改成稀疏的 memfd（`elfrun-instance`）共享映射：共享匿名内存映射时整段计入 commit（`overcommit_memory=2` 时 `MAP_NORESERVE` 也不管用），memfd 只按写过的页计。macOS 的实例内存本来就是稀疏文件，Windows 只保留不提交。
 - **银行的令牌**：宿主做银行时取一个随机数，第一个进程把它写进索引，之后的进程令牌不同就不共享（同一地址的别人的银行）。
@@ -254,6 +254,21 @@
 **3. 采用是一次索引查找；直接分支经数据链接或不链接**
 
 - 成立的：采用（`share_adopt_locked`）就是在索引里查（区域，偏移，指纹），得到代码在 bank 里的偏移，建本进程的块记录、填查找表；子进程（`x86_shadow_fork_space`）也只是按需查。代码偏移相对于 bank 的起点，不是绝对地址。翻译器有 `ahead_of_time` 方式：内联点不学习、直接出口经查找（`emit_indirect_exit_const`），代码放好后没有任何东西写它；出口的 rel32 仍报告出来，做映像的人可以在映像内部预先链好（映像内的 rel32 与映像在哪里无关）。
-- 不成立的：（a）索引是实例内存里一个可写的哈希表（`X86ShareArea`），只有一个；持久缓存是把文件拷进它和 bank（30），不是映射。只读来源要一个同样形状（`x86_share_find` 能查）的只读索引，`share_adopt_locked` 先查它、再查实例的（或反过来），每个来源有自己的代码基址；区域编号各索引各自的，所以要按区域键而不是编号对上。（b）JIT 填的共享代码在发布后还被改写：直接链接（`share_link_locked` 改出口的 rel32）、内联点学习（写 D 和跳转 B、未命中计数、放弃比较）。这些写的都是"各进程都一样"的内容（第 3 节），但它们是改代码。从只读来源采用的块必须不被改：它们要按 `ahead_of_time` 翻译（指纹里已有 `ahead_of_time` 之外的一切；要把 `ahead_of_time` 加进指纹，或者只读来源用自己的指纹编号），而且 `share_link_locked`、`learn_site` 要认出"站点在只读来源里"并不写（今天它们只问站点是否在共享 bank 里）。从 JIT 块到只读块的链接可以写在 JIT 块里（rel32 要够得着：只读映像要映射在 bank 附近）；只读块的出口只经查找，或做映像时在映像内链好。
+- 不成立的：（a）索引是实例内存里一个可写的哈希表（`ShadowShareArea`），只有一个；持久缓存是把文件拷进它和 bank（30），不是映射。只读来源要一个同样形状（`shadow_share_find` 能查）的只读索引，`share_adopt_locked` 先查它、再查实例的（或反过来），每个来源有自己的代码基址；区域编号各索引各自的，所以要按区域键而不是编号对上。（b）JIT 填的共享代码在发布后还被改写：直接链接（`share_link_locked` 改出口的 rel32）、内联点学习（写 D 和跳转 B、未命中计数、放弃比较）。这些写的都是"各进程都一样"的内容（第 3 节），但它们是改代码。从只读来源采用的块必须不被改：它们要按 `ahead_of_time` 翻译（指纹里已有 `ahead_of_time` 之外的一切；要把 `ahead_of_time` 加进指纹，或者只读来源用自己的指纹编号），而且 `share_link_locked`、`learn_site` 要认出"站点在只读来源里"并不写（今天它们只问站点是否在共享 bank 里）。从 JIT 块到只读块的链接可以写在 JIT 块里（rel32 要够得着：只读映像要映射在 bank 附近）；只读块的出口只经查找，或做映像时在映像内链好。
 
 **arm64**：arm64 引擎没有实例共享的翻译（第 15.5 节，22-single-process.md）。它的翻译器已有 `ahead_of_time`（直接出口），窗口里 guest 内存经 x27，分支是 PC 相对；bank 头的桩里有跳板的绝对地址（`emit_bank_stub`，与 x86 的桩同样的问题），窗口之外的 `fixed_bias` 是常数。要接 AOT 来源，arm64 要先有共享 bank 和索引（按这里的键），再审一遍它发出的绝对地址（只读过代码，没有测）。
+
+## 14. 与架构无关的一层（`engine/shadow/share.{h,c}`）
+
+实例共享翻译里与指令集无关的部分从 x86-64 引擎里提出来，两个影子引擎共用（32-no-jit.md 第 7 节第 4 步）。x86-64 的行为、翻译出的代码和统计都不变（`test_digest`、`test_position_independent`、tests/linux 的 `shadow-share-*`、`shadow-cache-*`）。
+
+| 文件 | 内容 |
+| --- | --- |
+| `share.h` | 宿主给的共享银行（`ShadowSharedBanks`；`X86SharedBanks` 是它的别名，单元格的几个回调只有带单元格的引擎用）、文件身份（`ShadowFileIdentity`）、索引的布局（`ShadowShareArea`、区域键、项）、指纹（`ShadowShareFingerprint`）、引擎自己保留的部分（`ShadowShare`）、统计（`ShadowShareStats`） |
+| `share.c` | 索引：attach、指纹编号、区域、查找、发布、按页反查（`shadow_share_entry_at` 带"一个翻译最多多少字节"，x86 的块与 arm64 的单元不同）、分配（`shadow_share_room`、`shadow_share_hand_out`，按引擎给的 `ShadowShareLayout`）、导出导入。不碰 guest 内存，翻译器的单元测试也链接它 |
+| `share_records.c` | 引擎记下的可共享区域（映像扫描、私有文件映射、裁剪、合并、加入、内存变化时是否要退出）、`shadow_share_target`（资格 + 加入 + 指纹编号）、`shadow_share_adopt`、`shadow_share_locate`、`shadow_share_publish_entry`、fork 子引擎的继承（`shadow_share_fork`） |
+| `share_cache.{h,c}` | 持久缓存的文件格式和载入、存盘（原 `x86_64_cache`）：银行的布局和单元格模板里填的空块头偏移由调用者给（`ShadowCacheBanks.layout`、`empty_cell`），没有单元格的引擎给 NULL |
+
+指纹分两层：共同的部分是引擎（`arch`）、翻译器版本、窗口的种类和分块大小、`position_independent`、`ahead_of_time`、CPU 基线（`GuestIsaPolicy`）；其余是引擎自己的字节（x86：`X86ShareEngine`，即原来的 `immutable`、`divert`、查找表哈希、指令动作等）。整体清零后填，按字节比较。格式升到 3（`SHADOW_SHARE_FORMAT`），持久缓存的格式升到 2，旧文件不再被采用（构建身份本来也不同）。
+
+留给只读来源（AOT）的接口：引擎经 `shadow_share_adopt`、`shadow_share_locate` 查翻译，结果（`ShadowShareHit`）给出代码在本引擎地址空间里的位置和 `fixed`（只读来源的代码不许写链接、不许学习）。今天只有一个来源（实例的索引，JIT 和持久缓存都写进它），`fixed` 恒为 0；加一个只读来源时在这两个函数里先查它，调用者不变。

@@ -8,7 +8,7 @@
 #include "code_space.h"
 #include "translation.h"
 #include "watch.h"
-#include "x86_64_share.h"
+#include "share.h"
 #include "../../core/host_sync.h"
 
 enum {
@@ -45,6 +45,7 @@ enum {
 // A shared bank is a bank (x86_64.h, X86SharedBanks), whose header is a bank's.
 _Static_assert((size_t)X86_SHARED_BANK_BYTES == (size_t)X86_BANK_BYTES, "a shared bank is a bank");
 _Static_assert((size_t)X86_BANK_HEADER_BYTES <= (size_t)X86_SHARED_HEADER_BYTES, "a shared bank's header");
+_Static_assert((size_t)X86_BANK_EMPTY_HEADER == (size_t)X86_SHADOW_EMPTY_HEADER, "the empty header a shared bank's cells hold");
 
 enum { X86_USER32_CS = 0x23, X86_USER_DS = 0x2b, X86_USER_CS = 0x33, X86_TLS_FIRST = 12 };
 
@@ -88,6 +89,21 @@ enum {
     X86_SHARE_QUIET_SLOTS = 4096, // X86ShadowSpace.share.quiet
 };
 
+// The x86-64 engine's own part of a shared translation's fingerprint (share.h,
+// ShadowShareFingerprint.engine): everything its code depends on beyond the shared part
+// (refactor/27-shared-translations.md, section 9, item 9).
+enum { X86_SHARE_VERSION = 2 }; // ShadowShareFingerprint.version: 2, position_independent
+typedef struct {
+    uint8_t immutable, frames_on_stack, divert, poll_safe_points;
+    uint8_t table_hash, counting;
+    uint32_t table_size;
+    uint64_t counts; // where a counting build's code counts (shadow_emit.h, x86_64_site_counts)
+    uint8_t actions[X86_INSN_CLASS_COUNT];
+    // X86TranslateRequest.window_slot: where a slot window's code finds the base (0: none).
+    int32_t window_slot;
+} X86ShareEngine;
+_Static_assert(sizeof(X86ShareEngine) <= SHADOW_SHARE_ENGINE_BYTES, "the engine's part of a fingerprint");
+
 // A block the engine keeps. The fields lookups read without the lock (find_block_unlocked) never
 // change once its bucket lists it.
 typedef struct X86Block {
@@ -107,7 +123,7 @@ typedef struct X86Block {
     // A transient block of one instruction (X86ThreadState.single_rip).
     int single;
     // A block of a shared bank (x86_64.h, X86SharedBanks), of the instance's region `region`
-    // (x86_64_share.h): every process that has the region may run it, so the engine never empties
+    // (share.h): every process that has the region may run it, so the engine never empties
     // its key, and links into it only from its region's blocks ("Shared translations").
     int shared;
     uint32_t region;
@@ -237,19 +253,13 @@ struct X86ShadowSpace {
     X86CompatMappingChange compat_mapping_history[X86_COMPAT_MAPPING_HISTORY];
 
     // The translations this engine shares with the instance's other processes ("Shared
-    // translations", x86_64.c): what it keeps of them, its own. The banks and the index are the
-    // instance's (X86ShadowHost.shared), which every engine that shares them points to.
+    // translations", x86_64.c): what it keeps of them, its own (share.h). The banks and the index
+    // are the instance's (X86ShadowHost.shared), which every engine that shares them points to.
+    // Shared code is translated for the instance's address of the banks (share.shift takes this
+    // engine's to it), and the entry addresses in its headers are those.
+    ShadowShare share;
+    // What only this engine keeps of sharing.
     struct {
-        const X86SharedBanks *banks; // NULL: the engine does not share
-        X86ShareArea *area;          // the instance's index
-        size_t count;                // banks[0, count) are the shared banks; 0 without them
-        // Where this engine has the shared banks (X86SharedBanks.view, else base), and what takes
-        // an address of them there to the instance's (base - view): shared code is translated for
-        // the instance's address, and the entry addresses in its headers are those.
-        uintptr_t base, shift;
-        // The engine left sharing (share_leave_locked), until its next program: it looks nothing up
-        // in the index and translates nothing into the shared banks.
-        int out;
         // A thread leaves sharing as the memory changes (share_changed_locked), and waits for the
         // others with the memory locked for writing: the diverter takes only the engine's lock
         // meanwhile (x86_shadow_divert_threads).
@@ -261,20 +271,11 @@ struct X86ShadowSpace {
         // A shared bank's cells could not be reset (X86SharedBanks.reset_cells): the engine does
         // not touch them, and does not share, until they are.
         int cells_out;
-        // The program's images are yet to be recorded (share_scan_images_locked): from execve until
-        // the first block is looked for, when the loader has laid them out and nothing changed them.
-        int scan_images;
-        X86ShareFingerprint fingerprint;
-        uint32_t fingerprint_number; // in the index; 0 until a block needs it
-        int fingerprint_refused;     // the index has no room for it
-        // The code this engine may share, by guest address (ShareRecord): sorted, disjoint.
-        struct ShareRecord *records;
-        size_t record_count, record_capacity;
         // Sites of shared code this engine asks itself to link no more (share_quiet).
         uintptr_t quiet[X86_SHARE_QUIET_SLOTS];
         // Where block_holding_locked describes a block of a shared bank the engine has no record of.
         X86Block found;
-    } share;
+    } share_x86;
 };
 
 // The host of the engine that runs the thread.

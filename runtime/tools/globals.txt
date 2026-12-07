@@ -37,7 +37,7 @@ core/trace.c trace_initialized host  tracing settings, from the environment
 core/util/debug_options.c set_count host  how many --debug switches this host process was given
 core/util/debug_options.c set_settings host  the --debug switches this host process was given
 core/util/sha256.c sha host  the instructions SHA-256 runs with, probed once
-engine/shadow/x86_64_share.c renumbered host  scratch of an export of the shared index, under its lock
+engine/shadow/share.c renumbered host  scratch of an export of the shared index, under its lock
 host/linux/broker.c broker host  this process's connection to the instance's broker
 host/linux/broker.c channel host  this process's connection to the instance's broker
 host/linux/broker.c control_clients host  the broker's connections to the instance's control socket
