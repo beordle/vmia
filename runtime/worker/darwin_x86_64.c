@@ -42,7 +42,6 @@
 #include "host/posix/dir_fs.h"
 #include "host/posix/host_events.h"
 #include "host/posix/host_file.h"
-#include "host/posix/interval_timer.h"
 #include "host/posix/usage.h"
 
 extern char **environ;
@@ -606,7 +605,6 @@ static int64_t operation(KernelTask *current, GuestOperation op, const uint64_t 
     case GUEST_TIMERFD_GET: return kernel_timerfd_gettime_guest(&descriptors, &memory, args);
     case GUEST_NANOSLEEP: return kernel_nanosleep_guest(current, args[0], args[1]);
     case GUEST_CLOCK_NANOSLEEP: return kernel_clock_nanosleep_guest(current, args, darwin_sample_clock);
-    case GUEST_ITIMER: return kernel_itimer_guest(current, args, host_real_itimer);
     case GUEST_FUTEX: {
         const KernelFutexHooks hooks = {.unlock_before_sleep = futex_block, .lock_after_sleep = futex_resume,
                                         .ctx = current};

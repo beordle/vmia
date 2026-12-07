@@ -5,10 +5,6 @@ fail  accept03  -- baseline 2026-12-04: TFAIL: accept() on O_PATH file expected 
 fail  add_key02  -- baseline 2026-12-04: syscall(N) __NR_add_key not supported on your arch
 fail  add_key04  -- baseline 2026-12-04: syscall(N) __NR_keyctl not supported on your arch
 fail  adjtimex03  -- baseline 2026-12-04: TBROK: adjtimex(): Unexpeceted error, expecting EINVAL with mode ADDR: ENOSYS (N)
-fail  alarm03  -- baseline 2026-12-04: TFAIL: alarm(N) in parent process retval N != N: ENOSYS (N)
-fail  alarm05  -- baseline 2026-12-04: TFAIL: alarm(N) retval N != N: ENOSYS (N)
-fail  alarm06  -- baseline 2026-12-04: TFAIL: alarm(N) retval N != N: ENOSYS (N)
-fail  alarm07  -- baseline 2026-12-04: TFAIL: alarm_cnt (N) != N (N)
 fail  arch_prctl01  -- baseline 2026-12-04: TFAIL: arch_prctl_set(ARCH_SET_CPUID, index) expected ENODEV: EINVAL (N)
 fail  bind05  -- baseline 2026-12-04: timeout
 fail  cachestat02  -- baseline 2026-12-04: syscall(N) __NR_cachestat not supported on your arch
@@ -66,8 +62,7 @@ fail  futex_waitv02  -- baseline 2026-12-04: TBROK: Test killed by SIGSEGV!
 fail  futex_waitv03  -- baseline 2026-12-04: TBROK: shmget(N, N, 3b6) failed: ENOSYS (N)
 fail  getcpu01  -- baseline 2026-12-04: TFAIL: getcpu() returned wrong value expected cpuid:N, returned value cpuid: N
 fail  getcwd04  -- baseline 2026-12-04: timeout
-fail  getitimer01  -- baseline 2026-12-04: TFAIL: getitimer(tc->which, value) failed: ENOSYS (N)
-fail  getitimer02  -- baseline 2026-12-04: syscall(N) __NR_getitimer not supported on your arch
+fail  getitimer01  -- ITIMER_VIRTUAL and ITIMER_PROF are not yet (refactor/31-timers.md, 2.5): ENOSYS
 fail  getpgid02  -- baseline 2026-12-04: TBROK: Failed to open FILE 'pid_max' for reading: ENOENT (N)
 fail  getpid01  -- baseline 2026-12-04: TBROK: Failed to open FILE 'pid_max' for reading: ENOENT (N)
 fail  getppid01  -- baseline 2026-12-04: TBROK: Failed to open FILE 'pid_max' for reading: ENOENT (N)
@@ -245,8 +240,7 @@ fail  sendfile09  -- baseline 2026-12-04: TFAIL: sendfile() failed to return exp
 fail  sendfile09_64  -- baseline 2026-12-04: TFAIL: sendfile() failed to return expected value, expected: N, got: -N
 fail  sendmsg03  -- baseline 2026-12-04: TBROK: Cannot parse kernel .config
 fail  sendto03  -- baseline 2026-12-04: TBROK: Cannot parse kernel .config
-fail  setitimer01  -- baseline 2026-12-04: TFAIL: Child: exited with N
-fail  setitimer02  -- baseline 2026-12-04: syscall(N) __NR_setitimer not supported on your arch
+fail  setitimer01  -- ITIMER_VIRTUAL and ITIMER_PROF are not yet (refactor/31-timers.md, 2.5): ENOSYS
 fail  setpgid02  -- baseline 2026-12-04: TBROK: Failed to open FILE 'pid_max' for reading: ENOENT (N)
 fail  setrlimit06  -- baseline 2026-12-04: timeout
 fail  setsockopt05  -- baseline 2026-12-04: TBROK: Cannot parse kernel .config
@@ -277,10 +271,6 @@ fail  sysinfo01  -- baseline 2026-12-04: TFAIL: uptime: N, expected between N an
 fail  tee01  -- baseline 2026-12-04: TBROK: splice(N, N, N, N, N, N) failed: EINVAL (N)
 fail  tgkill02  -- baseline 2026-12-04: TFAIL: tgkill() should have failed with EAGAIN: SUCCESS (N)
 fail  timer_create02  -- baseline 2026-12-04: TBROK: Cannot parse kernel .config
-fail  timer_delete02  -- baseline 2026-12-04: syscall(N) __NR_timer_delete not supported on your arch
-fail  timer_getoverrun01  -- baseline 2026-12-04: syscall(N) __NR_timer_create not supported on your arch
-fail  timer_gettime01  -- baseline 2026-12-04: syscall(N) __NR_timer_create not supported on your arch
-fail  timer_settime03  -- baseline 2026-12-04: TBROK: timer_create(CLOCK_REALTIME) failed: ENOSYS (N)
 fail  timerfd_gettime01  -- baseline 2026-12-04: TFAIL: timerfd_gettime() failed unexpectedly; expected: N - Bad file descriptor: EFAULT (N)
 fail  timerfd_settime02  -- baseline 2026-12-04: TBROK: Failed to open FILE 'tainted' for reading: ENOENT (N)
 fail  times03  -- baseline 2026-12-04: TFAIL: buf1.tms_utime = N
