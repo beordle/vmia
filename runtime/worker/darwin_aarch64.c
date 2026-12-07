@@ -20,14 +20,12 @@
 #include <string.h>
 #include <unistd.h>
 
-enum { ELF_FD = WORKER_ELF_FD, BROKER_FD = WORKER_BROKER_FD };
-
 static DarwinGuestThread main_thread;
 static pthread_mutex_t process_lock;
 
 static struct {
     GuestMemory memory;
-    int broker; // the launcher's channel (process.h), -1 without a root directory
+    int broker; // the instance's channel (process.h)
     int trace;
     int diagnostic_fd;
 } execution;
@@ -78,7 +76,10 @@ int main(int argc, char **argv) {
     const char *page_error = guest_abi_check_host_page(&guest_abi_aarch64, (size_t)getpagesize());
     if (page_error) return report(page_error);
     execution.memory.page_size = guest_abi_aarch64.page_size;
-    execution.broker = fcntl(BROKER_FD, F_GETFD) < 0 ? -1 : BROKER_FD;
+    // Every process is one of an instance (host/darwin/instance.c), whose supervisor started it.
+    if (fcntl(WORKER_BROKER_FD, F_GETFD) < 0 || fcntl(WORKER_LIFETIME_FD, F_GETFD) < 0)
+        return report("worker requires its instance");
+    execution.broker = WORKER_BROKER_FD;
     int checkpoint = fcntl(WORKER_CHECKPOINT_FD, F_GETFD) < 0 ? -1 : WORKER_CHECKPOINT_FD;
     int restoring = checkpoint >= 0 && argc == 2 && !strcmp(argv[1], "--restore");
     if (checkpoint >= 0 && darwin_checkpoint_memory_init()) return report("cannot reserve guest checkpoint memory");
@@ -97,9 +98,8 @@ int main(int argc, char **argv) {
     main_thread = (DarwinGuestThread){.task = {.process = darwin_guest_process()}, .tid = (int32_t)getpid()};
     darwin_guest_thread_attach(&main_thread, pthread_self());
     darwin_guest_thread_enter(&main_thread);
-    int in_instance = execution.broker >= 0 && fcntl(WORKER_LIFETIME_FD, F_GETFD) >= 0;
     pthread_mutex_lock(&process_lock);
-    if (darwin_guest_init(&execution.memory, execution.broker, in_instance, replace_program, &process_lock, restoring))
+    if (darwin_guest_init(&execution.memory, execution.broker, replace_program, &process_lock, restoring))
         return report("cannot initialize guest descriptors");
     if (restoring) {
         pthread_mutex_unlock(&process_lock);
@@ -115,11 +115,9 @@ int main(int argc, char **argv) {
         "PWD=/",
         term_env,
     };
-    size_t envc = execution.broker < 0 ? 0 : sizeof(environment) / sizeof(environment[0]);
-    // With a root directory the program is a path in it; without one, the launcher hands it open.
+    size_t envc = sizeof(environment) / sizeof(environment[0]);
     KernelProgram program;
-    int failure = darwin_guest_first_program(execution.broker < 0 ? ELF_FD : -1, (size_t)argc - 1, argv + 1, envc,
-                                             environment, &program);
+    int failure = darwin_guest_first_program((size_t)argc - 1, argv + 1, envc, environment, &program);
     char message[256];
     const char *error = message;
     if (failure)

@@ -197,7 +197,6 @@ typedef struct {
     // For the calls core/ does not answer itself, on behalf of `task` (core/task/task.h).
     int64_t (*operation)(struct KernelTask *task, GuestOperation operation, const uint64_t args[6]);
     const GuestFdEventOps *events; // each member optional: a NULL one makes its calls ENOSYS
-    int native_memfd; // the host still supplies this syscall even with a shared instance
     int (*mmap_noreplace_collision)(const uint64_t args[6]); // called with memory read-locked
     int clone_fs_vfork; // this worker can run a synchronous child sharing its filesystem context
 } GuestHost;

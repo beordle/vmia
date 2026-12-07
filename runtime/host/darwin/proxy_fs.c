@@ -200,8 +200,7 @@ int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *fil
     RootfsReply reply = {0};
     int unused;
     RootfsRequest request = {.query = ROOTFS_MOUNTS, .nodes = {{-1, 0}, {-1, 0}}, .socket = -1};
-    if (channel < 0) reply.mounts.present = 1u << ROOT_MOUNT;
-    else if (rootfs_call(channel, &request, &reply, &unused)) return -LINUX_EIO;
+    if (rootfs_call(channel, &request, &reply, &unused)) return -LINUX_EIO;
     for (int mount = 0; mount < ROOTFS_MOUNT_COUNT; ++mount) {
         if (!(reply.mounts.present & (1u << mount))) continue;
         fs[mount] = (ProxyFs){.channel = channel, .mount = mount};

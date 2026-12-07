@@ -47,16 +47,15 @@ typedef struct {
 // proxy_fs.h), whose host directories the launcher on `broker` holds (-1: the guest has none).
 KernelProcess *darwin_guest_process(void);
 int32_t darwin_guest_thread_id(const KernelTask *task, int32_t candidate);
-int darwin_guest_init(GuestMemory *memory, int broker, int in_instance, DarwinGuestExec exec,
+int darwin_guest_init(GuestMemory *memory, int broker, DarwinGuestExec exec,
                       pthread_mutex_t *process_lock, int restoring);
 void darwin_guest_checkpoint_save(KernelSnapshotSave *save);
 void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore);
 int darwin_guest_checkpoint_restored(void);
 void darwin_guest_checkpoint_rejected(void);
-// The process's first program, prepared (core/task/program.h): argv[0] through the mount table, or the
-// host file `elf` the worker was handed open when it is not -1, which this takes. Returns 0 or a
-// negative Linux errno; the caller releases `program` either way.
-int darwin_guest_first_program(int elf, size_t argc, char *const argv[], size_t envc, char *const envp[],
+// The process's first program, prepared (core/task/program.h): argv[0] through the mount table.
+// Returns 0 or a negative Linux errno; the caller releases `program` either way.
+int darwin_guest_first_program(size_t argc, char *const argv[], size_t envc, char *const envp[],
                                KernelProgram *program);
 // Makes the program that now runs what /proc/self shows.
 void darwin_guest_show_program(const KernelProgram *program);

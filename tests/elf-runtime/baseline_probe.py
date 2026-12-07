@@ -19,7 +19,8 @@ from macos_x64_wine import cold_start_timeout
 from provenance import REPOSITORY, clean_revision, finished_run
 from serial_probe import check_serial_hardware, check_serial_pair, check_serial_pty
 from suite import CrossOver, check_windows_isolation, check_x86_generated_code, check_x86_red_zone
-from suite import check_x86_static, clean_environment, clean_instances, expect, file_sha256, run, start_instance
+from suite import check_x86_static, clean_environment, clean_instances, expect, file_sha256, macos_program, run
+from suite import start_instance
 
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
@@ -388,6 +389,8 @@ def command_for(args, binary, case):
         return [args.worker, binary]
     if platform == 'macos-rosetta' and case in (LIVE_THREAD_TIMES, PTRACE_TRACE_EVENTS):
         return [args.worker, 'run', '--rootfs', binary.parent, '/' + binary.name]
+    if platform == 'macos-arm64':
+        return macos_program(args.worker, binary)
     worker = (CrossOver(args.crossover_wine, args.crossover_bottle, args.worker)
               if platform == 'windows-crossover' else args.worker)
     return [worker, 'run', binary]

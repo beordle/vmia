@@ -210,6 +210,49 @@ int instance_stop(const char *control) {
     return transact(control, STOP, NULL, NULL);
 }
 
+int instance_private_start(PrivateInstance *instance, const char *worker, const char *rootfs) {
+    *instance = (PrivateInstance){.supervisor = -1};
+    strcpy(instance->directory, "/private/tmp/elfrun-run.XXXXXX");
+    if (!mkdtemp(instance->directory)) return errno;
+    snprintf(instance->control, sizeof(instance->control), "%s/control", instance->directory);
+    pid_t supervisor = fork();
+    if (supervisor < 0) {
+        int error = errno;
+        rmdir(instance->directory);
+        return error;
+    }
+    if (!supervisor) {
+        const DarwinSerialConfig serial = {0};
+        _exit(instance_serve(worker, rootfs, NULL, instance->control, &serial));
+    }
+    instance->supervisor = supervisor;
+    // Ready once its control socket answers; a supervisor that ends first could not start.
+    for (;;) {
+        int fd = control_socket(instance->control, 0);
+        if (fd >= 0) {
+            close(fd);
+            return 0;
+        }
+        int status;
+        if (waitpid(supervisor, &status, WNOHANG) == supervisor) {
+            instance->supervisor = -1;
+            rmdir(instance->directory);
+            return EIO;
+        }
+        usleep(2000);
+    }
+}
+
+void instance_private_stop(PrivateInstance *instance) {
+    if (instance->supervisor > 0) {
+        if (transact(instance->control, STOP, NULL, NULL)) kill(instance->supervisor, SIGTERM);
+        while (waitpid(instance->supervisor, NULL, 0) < 0 && errno == EINTR) {}
+    }
+    instance->supervisor = -1;
+    unlink(instance->control);
+    rmdir(instance->directory);
+}
+
 int instance_camera(const char *control, int present) {
     return transact(control, present ? CAMERA_ATTACH : CAMERA_DETACH, NULL, NULL);
 }
@@ -265,7 +308,7 @@ static int start_member(Member *member, const char *worker, int broker, int fds[
     int lifetime[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, lifetime)) return errno;
     pid_t pid;
-    error = worker_spawn(&pid, worker, args, -1, broker, lifetime[1], image, gate, fds + 2, request->options);
+    error = worker_spawn(&pid, worker, args, broker, lifetime[1], image, gate, fds + 2, request->options);
     close(lifetime[1]);
     if (!error) {
         error = instance_jobs_start(jobs, pid, guest);
