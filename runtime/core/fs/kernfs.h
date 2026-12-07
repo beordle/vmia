@@ -140,6 +140,9 @@ void kernel_procfs_init(KernelProcFs *fs, GuestMachine machine, const GuestMemor
 void kernel_procfs_set_process(KernelProcFs *fs, const char *exe_path, size_t argc, char *const argv[]);
 // Takes a reference to `file`, the executable as it is open, and gives up the previous one.
 void kernel_procfs_set_executable(KernelProcFs *fs, GuestFileDescription *file);
+// The process or thread whose directory, /proc/ID or /proc/PID/task/TID, `file` is open on: the
+// id it was opened by, or 0 for any other file (what pidfd_send_signal takes for a pidfd).
+int32_t kernel_procfs_process_directory(const GuestFdResource *file);
 
 // ---- devfs ------------------------------------------------------------------------------------
 

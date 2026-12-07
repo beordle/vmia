@@ -190,7 +190,10 @@ static const struct {
     {"sys/kernel/msgmnb", 1025, "16384\n"},
     {"sys/kernel/msgmni", 1026, "32000\n"},
     {"sys/kernel/sem", 1027, "32000\t1024000000\t500\t32000\n"},
+    // The process table's ids (core/instance/process_table.h): 1 .. pid_max - 1, then around.
+    {"sys/kernel/pid_max", 1028, "32768\n"},
 };
+_Static_assert(KERNEL_PID_MAX == 32768, "/proc/sys/kernel/pid_max shows KERNEL_PID_MAX");
 
 
 // The network as the guest sees it (core/net/identity.h): its interfaces, routes and host name,
@@ -242,6 +245,15 @@ enum {
 };
 
 static uint64_t process_ino(int32_t id, unsigned what) { return (uint64_t)(uint32_t)id << 16 | what; }
+
+int32_t kernel_procfs_process_directory(const GuestFdResource *file) {
+    KernelStat status;
+    if (!kernel_generated_owns(&kernel_procfs_ops, NULL, file) || !file->ops->stat ||
+        file->ops->stat(file->metadata, &status) || (status.mode & 0170000u) != 0040000u ||
+        (status.ino & 0xffff) != INO_DIRECTORY || status.ino >> 16 > INT32_MAX)
+        return 0;
+    return (int32_t)(status.ino >> 16);
+}
 
 typedef enum {
     FILE_STAT = 2, FILE_STATUS, FILE_CMDLINE, FILE_COMM, FILE_ENVIRON, FILE_MAPS, FILE_STATM, FILE_LIMITS,
@@ -746,7 +758,7 @@ typedef struct {
     int fd;
     uint32_t uid, gid, open_flags;
     size_t position, size;
-    char data[128];
+    char data[256];
     // Once a second process holds the description: the text as it was then, the instance's
     // (core/fs/kernfs.c, "Generated text"), which another process cannot make again from this
     // process's descriptors.
@@ -793,11 +805,15 @@ static int fill_fdinfo(ProcFdInfo *info) {
         if (!ops->statfs(resource->metadata, &filesystem) && filesystem.f_type == KERNEL_PIPEFS_MAGIC)
             snprintf(mount, sizeof(mount), "mnt_id:\t%d\n", KERNEL_PIPEFS_MOUNT_ID);
     }
+    // What the file shows of its own (KernelFileOps.fdinfo).
+    char own[128] = {0};
+    if (ops && ops->fdinfo) error = ops->fdinfo(resource->metadata, info->pid, own, sizeof(own));
     guest_file_release(file);
-    int size = snprintf(info->data, sizeof(info->data), "pos:\t%lld\nflags:\t0%o\n%sino:\t%llu\n",
+    if (error) return error;
+    int size = snprintf(info->data, sizeof(info->data), "pos:\t%lld\nflags:\t0%o\n%sino:\t%llu\n%s",
                         (long long)(offset < 0 ? 0 : offset),
                         (unsigned)kernel_open_flags_to_arch(fs->machine, (uint64_t)flags), mount,
-                        (unsigned long long)status.ino);
+                        (unsigned long long)status.ino, own);
     if (size < 0 || (size_t)size >= sizeof(info->data)) return -LINUX_EOVERFLOW;
     info->size = (size_t)size;
     return 0;

@@ -193,4 +193,10 @@ int64_t kernel_tgkill(KernelTask *task, int64_t tgid, int64_t tid, uint64_t sign
 int64_t kernel_rt_sigqueueinfo(KernelTask *task, int64_t tgid, uint64_t signal, uint64_t info);
 int64_t kernel_rt_tgsigqueueinfo(KernelTask *task, int64_t tgid, int64_t tid, uint64_t signal, uint64_t info);
 
+// pidfd_send_signal's signal (core/task/pidfd.h) to process `pid` (canonical, visible to the
+// caller): to the process, to its first thread, or to its process group, with the siginfo at
+// `info` (rt_sigqueueinfo's rules, and its si_signo must be `signal`), or kill's when 0.
+typedef enum { KERNEL_SIGNAL_TO_THREAD, KERNEL_SIGNAL_TO_PROCESS, KERNEL_SIGNAL_TO_GROUP } KernelSignalScope;
+int64_t kernel_signal_pid(KernelTask *task, int32_t pid, KernelSignalScope scope, uint64_t signal, uint64_t info);
+
 #endif
