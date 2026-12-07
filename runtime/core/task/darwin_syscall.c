@@ -2033,6 +2033,27 @@ static uint32_t *darwin_system_send_refs(DarwinAbiState *state, uint32_t name) {
     }
 }
 
+static int darwin_port_insert_send(DarwinAbiState *state, const uint64_t args[8]) {
+    enum { KERN_INVALID_CAPABILITY = 20 };
+    if (args[0] != DARWIN_TASK_SELF || args[1] != args[2]) return DARWIN_KERN_NOT_SUPPORTED;
+    uint32_t name = (uint32_t)args[1], disposition = (uint32_t)args[3];
+    if (disposition != MACH_MAKE_SEND && disposition != MACH_COPY_SEND) return DARWIN_KERN_NOT_SUPPORTED;
+    DarwinPort *port = darwin_port(state, name);
+    uint32_t *refs = port ? &port->send_refs : darwin_system_send_refs(state, name);
+    if (!refs || (!port && !*refs)) return DARWIN_KERN_INVALID_NAME;
+    if (disposition == MACH_MAKE_SEND) {
+        if (!port || port->kind != DARWIN_PORT_RECEIVE) return DARWIN_KERN_INVALID_RIGHT;
+        if (*refs == UINT16_MAX) return DARWIN_KERN_NO_SPACE;
+    } else {
+        if (port && port->kind == DARWIN_PORT_REMOTE && kernel_channel_aborted(state->channels, port->channel))
+            return KERN_INVALID_CAPABILITY;
+        if (!*refs) return DARWIN_KERN_INVALID_RIGHT;
+    }
+    // A send right already in the space takes one more user reference, up to the Mach limit.
+    if (*refs < UINT16_MAX) ++*refs;
+    return DARWIN_KERN_SUCCESS;
+}
+
 static int darwin_port_type(const GuestMemory *memory, DarwinAbiState *state, const uint64_t args[8]) {
     enum { TYPE_SEND = 1u << 16, TYPE_RECEIVE = 1u << 17, TYPE_SEND_ONCE = 1u << 18, TYPE_SET = 1u << 19,
            TYPE_DEAD = 1u << 20 };
@@ -5389,18 +5410,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
                        darwin_receive_port_create(memory, state, args[2], 0, 5, 0,
                                                   args[1] == 3 ? DARWIN_PORT_SET : DARWIN_PORT_RECEIVE);
         break;
-    case -21: { // mach_port_insert_right
-        result.value = DARWIN_KERN_NOT_SUPPORTED;
-        if (args[0] != DARWIN_TASK_SELF || args[1] != args[2] || args[3] != MACH_MAKE_SEND) break;
-        DarwinPort *port = kernel_darwin_receive_port(state, (uint32_t)args[1]);
-        if (!port) result.value = DARWIN_KERN_INVALID_NAME;
-        else if (port->send_refs == UINT16_MAX) result.value = DARWIN_KERN_NO_SPACE;
-        else {
-            ++port->send_refs;
-            result.value = DARWIN_KERN_SUCCESS;
-        }
-        break;
-    }
+    case -21: result.value = darwin_port_insert_send(state, args); break;
     case -22: case -23:
         result.value = darwin_port_set_member(state, args, number == -22);
         break;
