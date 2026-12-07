@@ -68,7 +68,7 @@ static int install_policy(const char *directory) {
         "(deny file-mount (literal \"%s/mount-blocked\")) "
         "(deny file-unmount (literal \"%s/unmount-blocked\")) "
         "(deny signal) (allow signal (target children)) "
-        "(deny iokit-open-user-client (iokit-connection \"IOSurfaceRoot\"))",
+        "(deny iokit-open-user-client (iokit-connection \"IOSurfaceRoot\" \"IOMobileFramebufferUserClient\"))",
         directory, directory, directory, directory, directory, directory, directory, directory, directory, directory,
         directory, directory, directory);
     if (length < 0 || (size_t)length >= sizeof(source)) return 1;
@@ -151,7 +151,10 @@ static int verify_iokit(void) {
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceNameMatching("IOSurfaceRoot"));
     if (!service) return 1;
     io_connect_t connection = IO_OBJECT_NULL;
-    return IOServiceOpen(service, mach_task_self(), 0, &connection) != kIOReturnNotPermitted ||
+    if (IOServiceOpen(service, mach_task_self(), 0, &connection) != kIOReturnNotPermitted ||
+        connection || IOObjectRelease(service)) return 1;
+    service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOMobileFramebuffer"));
+    return !service || IOServiceOpen(service, mach_task_self(), 0, &connection) != kIOReturnNotPermitted ||
            connection || IOObjectRelease(service);
 }
 
