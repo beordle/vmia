@@ -252,7 +252,7 @@ typedef struct WorkerVfork {
     KernelVforkChild child; // first: what core/task/vfork.h hands back is this
     // The parent thread's own, which it gets back (finish_vfork).
     uint64_t guest_fs;
-    uint32_t *clear_child_tid;
+    uint64_t clear_child_tid;
     pid_t thread; // the host thread it runs on
     struct WorkerVfork *next_running;
 } WorkerVfork;
@@ -376,12 +376,6 @@ static int64_t blocking_syscall(KernelTask *task, long number, const uint64_t ar
 // has not either, and the call fails with EFAULT as Linux's would.
 static uint64_t host_pointer(uint64_t guest) {
     return guest ? (uint64_t)(uintptr_t)guest_memory_data(memory(), guest) : 0;
-}
-
-// The guest's address of host address `host` of its memory (host_pointer's inverse); 0 stays 0.
-static uint64_t guest_pointer(uint64_t host) {
-    const GuestWindow *window = &self.space.window;
-    return window->base && host - window->base < window->size ? guest_window_guest(window, host) : host;
 }
 
 // The arguments of a call the host makes for the guest, with each of `pointers` (a bit for each
@@ -586,7 +580,7 @@ static int64_t clone_thread(LinuxGuestThread *parent, const uint64_t args[6]) {
     kernel_task_clone(&child->task, &worker_thread(parent)->task);
     child->task.tid = (int32_t)args[5]; // the table's (kernel_clone_task)
     if (request.flags & KERNEL_CLONE_CHILD_CLEARTID)
-        child->guest.clear_child_tid = (uint32_t *)(uintptr_t)host_pointer(request.child_tid);
+        child->guest.clear_child_tid = request.child_tid;
     child->guest.task = &child->task;
     int error = worker.engine->clone(parent, &child->guest, request.stack);
     if (error) {
@@ -646,8 +640,9 @@ static _Noreturn void exit_thread(LinuxGuestThread *thread, int status) {
     --self.live_threads;
     kernel_task_unlink(task);
     // CLONE_CHILD_CLEARTID: what pthread_join waits on, woken as Linux does (a shared futex).
-    uint32_t *tid = thread->clear_child_tid;
-    if (tid && writable((uintptr_t)tid, sizeof(*tid))) {
+    uint64_t word = thread->clear_child_tid;
+    if (word && writable(word, sizeof(uint32_t))) {
+        uint32_t *tid = guest_memory_data(memory(), word);
         __atomic_store_n(tid, 0, __ATOMIC_RELEASE);
         syscall(SYS_futex, tid, FUTEX_WAKE, 1, NULL, NULL, 0);
     }
@@ -691,8 +686,7 @@ static int64_t start_vfork(KernelTask *task, const KernelCloneArgs *request) {
     child->next_running = running_vforks;
     running_vforks = child;
     if (request->flags & KERNEL_CLONE_SETTLS) thread->guest_fs = request->tls;
-    thread->clear_child_tid = request->flags & KERNEL_CLONE_CHILD_CLEARTID ?
-        (uint32_t *)(uintptr_t)host_pointer(request->child_tid) : NULL;
+    thread->clear_child_tid = request->flags & KERNEL_CLONE_CHILD_CLEARTID ? request->child_tid : 0;
     if (request->stack) self.process.abi->set_stack_pointer(task->regs, request->stack);
     return 0;
 }
@@ -805,8 +799,7 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
     become_child_process(task, (int32_t)args[5]);
     keep_shared_memory(); // inherited (a vfork child's execve starts with none)
     if (request.flags & KERNEL_CLONE_SETTLS) thread->guest_fs = request.tls;
-    thread->clear_child_tid = request.flags & KERNEL_CLONE_CHILD_CLEARTID ?
-        (uint32_t *)(uintptr_t)host_pointer(request.child_tid) : NULL;
+    thread->clear_child_tid = request.flags & KERNEL_CLONE_CHILD_CLEARTID ? request.child_tid : 0;
     if (request.stack) self.process.abi->set_stack_pointer(task->regs, request.stack);
     return 0;
 }
@@ -867,7 +860,7 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     guest_fd_close_on_exec(&self.files);
     kernel_signal_on_exec(task);
     thread->guest_fs = 0;
-    thread->clear_child_tid = NULL;
+    thread->clear_child_tid = 0;
     linux_program_release(&current_program);
     current_program = prepared;
     LinuxProgram program;
@@ -926,7 +919,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_BRK: return (int64_t)linux_memory_brk(&self.space, args[0]);
     case GUEST_ARCH_PRCTL: return worker.engine->arch_prctl(thread, args[0], args[1]);
     case GUEST_SET_TID_ADDRESS: // core/ answers with the guest tid
-        thread->clear_child_tid = (uint32_t *)(uintptr_t)host_pointer(args[0]);
+        thread->clear_child_tid = args[0];
         return 0;
     case GUEST_CLONE_THREAD: return clone_thread(thread, args);
     case GUEST_FORK: return fork_process(task, args);
@@ -1336,7 +1329,7 @@ static void thread_state(void *host, KernelTask *task, uint64_t *tls, uint64_t *
     (void)host;
     LinuxGuestThread *thread = &task_thread(task)->guest;
     *tls = thread->guest_fs;
-    *clear_child_tid = guest_pointer((uint64_t)(uintptr_t)thread->clear_child_tid);
+    *clear_child_tid = thread->clear_child_tid;
 }
 
 // The control thread's task: not one of the process's threads, but it holds the process's locks
@@ -1457,7 +1450,7 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
     thread->restored = regs;
     thread->restored_size = record->regs_size;
     thread->guest.guest_fs = record->tls;
-    thread->guest.clear_child_tid = (uint32_t *)(uintptr_t)record->clear_child_tid;
+    thread->guest.clear_child_tid = record->clear_child_tid;
     thread->task = (KernelTask){.process = &self.process};
     threads[restoring.count++] = thread;
     *task = &thread->task;

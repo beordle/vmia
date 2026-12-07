@@ -34,7 +34,7 @@ typedef struct LinuxGuestThread {
     union {
         struct {
             uint64_t guest_fs; // the guest's TLS pointer, as arch_prctl(ARCH_SET_FS) last set it
-            uint32_t *clear_child_tid;
+            uint64_t clear_child_tid; // CLONE_CHILD_CLEARTID's word, a guest address; 0 for none
             uint32_t tid;
             // Kicked and not at its safe point yet: host calls fail with EINTR
             // (linux_thread_host_call). Set by linux_thread_kick, cleared at the safe point.
