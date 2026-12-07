@@ -320,8 +320,47 @@ static int sandbox_operation_group(unsigned operation) {
     }
 }
 
+// An unconditional deny is already enforced for facilities with no guest
+// entry point. Audit this list when exposing one through either guest ABI.
+static int sandbox_unavailable_operation(unsigned operation) {
+    switch (operation) {
+    case 3:   // boot-arg-set
+    case DARWIN_SANDBOX_DYNAMIC_CODE_GENERATION: // guest MAP_JIT
+    case 15:  // file-issue-extension
+    case 26:  // file-revoke
+    case 27:  // file-search (searchfs)
+    case 53:  // fs-snapshot-create
+    case 54:  // fs-snapshot-delete
+    case 56:  // fs-snapshot-revert
+    case 57:  // generic-issue-extension
+    case 62:  // iokit-issue-extension
+    case 94:  // mach-issue-extension
+    case 138: // process-legacy-codesigning-blob-get
+    case 139: // process-legacy-codesigning-cdhash-get
+    case 140: // process-legacy-codesigning-entitlements-blob-get
+    case 141: // process-legacy-codesigning-entitlements-der-blob-get
+    case 142: // process-legacy-codesigning-identity-get
+    case 144: // process-legacy-codesigning-status-get
+    case 145: // process-legacy-codesigning-status-set
+    case 146: // process-legacy-codesigning-teamid-get
+    case 147: // process-legacy-codesigning-text-offset-get
+    case 163: // system-acct
+    case 170: // system-kas-info
+    case 172: // system-kext-load
+    case 173: // system-kext-unload
+    case 174: // system-kext-query
+    case 180: // system-nfssvc
+    case 183: // system-reboot
+    case 185: // system-set-time
+    case 193: // storage-class-map
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsigned schema) {
-    enum { STORAGE_CLASS_MAP = 193, OPERATIONS = 195, MACH_RULE = 1, PATH_RULE = 2, CREATE_RULE = 4,
+    enum { OPERATIONS = 195, MACH_RULE = 1, PATH_RULE = 2, CREATE_RULE = 4,
            SHM_RULE = 8, FSCTL_RULE = 16, IO_OPEN_RULE = 32, SIGNAL_RULE = 64, SYSCTL_RULE = 128,
            EXEC_RULE = 256 };
     if (schema != DARWIN_SANDBOX_MACOS_25A362 || !profile->bytes || profile->operations != OPERATIONS)
@@ -340,6 +379,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         // Data and metadata rules still require unconditional allowance.
         [DARWIN_SANDBOX_FILE_READ] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_READ_XATTR] = PATH_RULE,
+        [DARWIN_SANDBOX_FILE_WRITE] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_FLAGS] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_UNLINK] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_CREATE] = CREATE_RULE,
@@ -371,9 +411,8 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         if (required[i]) continue;
         int action = terminal_decision(operation_entry(profile, i), i);
         if (sandbox_operation_group(i) && action >= 0) continue;
-        // Storage classification and guest MAP_JIT are unavailable in this kernel.
-        // The worker's private translation cache is outside guest mappings.
-        if (action == 1 && (i == STORAGE_CLASS_MAP || i == DARWIN_SANDBOX_DYNAMIC_CODE_GENERATION)) continue;
+        if (action == 1 && sandbox_unavailable_operation(i)) continue;
+        if (action >= 0 && i >= DARWIN_SANDBOX_SYSV_MSG && i <= DARWIN_SANDBOX_SYSV_SHM) continue;
         // Every other operation outside the installed hooks must allow unconditionally.
         if (action) return -LINUX_EOPNOTSUPP;
     }

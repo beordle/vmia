@@ -4453,6 +4453,15 @@ static int darwin_sandbox_apply(KernelTask *task, uint64_t address) {
     return result;
 }
 
+static int darwin_sysv_ipc(KernelTask *task, enum KernelDarwinSandboxSysVOp kind) {
+    KernelProcess *process = task->process;
+    int denied = kernel_ptable_darwin_sandbox_sysv(kernel_cred_table(process), process->pid, kind);
+    if (denied) return denied < 0 ? denied : -LINUX_EPERM;
+    // The existing IPC backend decodes Linux records. BSD callers still
+    // need argument and result translation for the allowed operations.
+    return -LINUX_ENOSYS;
+}
+
 static int darwin_sandbox_check(KernelTask *task, const GuestHost *host, uint64_t address) {
     const GuestMemory *memory = task->process->memory;
     DarwinSandboxQuery request;
@@ -5196,6 +5205,15 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         break;
     }
     case 244: result.value = darwin_spawn(task, darwin, args); break;
+    case 251: case 254: case 255: case 256: // System V semaphores
+        result.value = darwin_sysv_ipc(task, KERNEL_DARWIN_SYSV_SEM);
+        break;
+    case 252: case 258: case 259: case 260: case 261: // System V message queues
+        result.value = darwin_sysv_ipc(task, KERNEL_DARWIN_SYSV_MSG);
+        break;
+    case 253: case 262: case 263: case 264: case 265: // System V shared memory
+        result.value = darwin_sysv_ipc(task, KERNEL_DARWIN_SYSV_SHM);
+        break;
     case 266: case 267: result.value = darwin_shm(task, host, args, number == 267); break;
     case 242: case 245: // fsctl, ffsctl
         result.value = darwin_fsctl(task, host, darwin, args, number == 245);

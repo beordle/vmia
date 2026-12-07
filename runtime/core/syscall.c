@@ -6,6 +6,7 @@
 #include "core/event/futex.h"
 #include "core/perf/perf.h"
 #include "core/instance/instance.h"
+#include "core/ipc/sysvipc.h"
 #include "core/mm/mm.h"
 #include "core/fs/mount_space.h"
 #include "net/identity.h"
@@ -74,6 +75,13 @@ static int64_t operate(KernelTask *task, const GuestHost *host, GuestOperation o
     }
     if (host->kernel_files && kernel_files_handles(op))
         return kernel_files_operation(host->kernel_files, memory, op, args);
+    if (op == GUEST_SYSV_IPC) {
+        enum KernelDarwinSandboxSysVOp kind = args[0] < SYSV_OP_SEMGET ? KERNEL_DARWIN_SYSV_MSG :
+            args[0] < SYSV_OP_SHMGET ? KERNEL_DARWIN_SYSV_SEM : KERNEL_DARWIN_SYSV_SHM;
+        KernelProcess *process = task->process;
+        int denied = kernel_ptable_darwin_sandbox_sysv(kernel_cred_table(process), process->pid, kind);
+        if (denied) return denied < 0 ? denied : -LINUX_EPERM;
+    }
     // An inline child would leave the worker on exec. Its filesystem context
     // cannot yet follow it while other processes still share it here.
     if (op == GUEST_EXECVE && kernel_vfork_active(task->process) &&

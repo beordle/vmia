@@ -2101,6 +2101,16 @@ int kernel_ptable_darwin_sandbox_shm(KernelProcessTable *table, int32_t pid,
     return process_sandbox_access(table, pid, operations[op], DARWIN_SANDBOX_POSIX_NAME, name, 0, NULL, NULL);
 }
 
+int kernel_ptable_darwin_sandbox_sysv(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxSysVOp op) {
+    static const unsigned operations[] = {
+        [KERNEL_DARWIN_SYSV_MSG] = DARWIN_SANDBOX_SYSV_MSG,
+        [KERNEL_DARWIN_SYSV_SEM] = DARWIN_SANDBOX_SYSV_SEM,
+        [KERNEL_DARWIN_SYSV_SHM] = DARWIN_SANDBOX_SYSV_SHM,
+    };
+    if ((unsigned)op >= sizeof(operations) / sizeof(operations[0])) return -LINUX_EINVAL;
+    return process_sandbox_access(table, pid, operations[op], DARWIN_SANDBOX_NO_FILTER, "", 0, NULL, NULL);
+}
+
 int kernel_ptable_darwin_sandbox_sysctl_write(KernelProcessTable *table, int32_t pid, const char *name) {
     return process_sandbox_access(table, pid, DARWIN_SANDBOX_SYSCTL_WRITE, DARWIN_SANDBOX_SYSCTL_NAME,
                                   name, 0, NULL, NULL);
