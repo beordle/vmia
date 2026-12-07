@@ -451,10 +451,10 @@ static int64_t host_kill(int32_t target, int signal) {
 }
 
 static int64_t send_signal_canonical(KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
-                                     const LinuxSignalfdSiginfo *info) {
-    KernelProcessTable *table = kernel_cred_table(&process);
+                                     const LinuxSignalfdSiginfo *info, const KernelSignalTarget *resolved) {
+    KernelProcessTable *table = kernel_cred_table(sender->process);
     if (kind != HOST_SIGNAL_THREAD && target > 0 &&
-        !kernel_ptable_init_signal_allowed(table, process.pid, target, (int)info->ssi_signo)) return 0;
+        !kernel_ptable_init_signal_allowed(table, sender->process->pid, target, (int)info->ssi_signo)) return 0;
     if (kind == HOST_SIGNAL_THREAD) {
         if (!group || group == process.pid) {
             DarwinGuestThread *thread = darwin_guest_thread_find(target);
@@ -466,6 +466,15 @@ static int64_t send_signal_canonical(KernelTask *sender, HostSignalTarget kind, 
         target = group ? group : target;
     } else if (target == process.pid) {
         return info->ssi_signo ? kernel_signal_post(&process, sender, kind, info) : 0;
+    }
+    if (resolved) {
+        if (resolved->vfork || !resolved->host) {
+            for (DarwinGuestThread *thread = threads; thread; thread = thread->next)
+                if (thread->task.process->pid == target)
+                    return info->ssi_signo ? kernel_signal_post(thread->task.process, &thread->task, kind, info) : 0;
+            return -LINUX_ESRCH;
+        }
+        return host_kill((int32_t)resolved->host, (int)info->ssi_signo);
     }
     const KernelCredentials *cred = kernel_task_cred(sender);
     if (cred->user_namespace) {
@@ -490,16 +499,27 @@ static int64_t send_signal_canonical(KernelTask *sender, HostSignalTarget kind, 
 
 static int64_t send_signal(KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
                            const LinuxSignalfdSiginfo *info) {
-    KernelProcessTable *table = kernel_cred_table(&process);
-    if (!kernel_ptable_pidns_id(table, process.pid))
-        return send_signal_canonical(sender, kind, target, group, info);
+    return send_signal_canonical(sender, kind, target, group, info, NULL);
+}
+
+static int64_t send_guest_signal(KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
+                                 const LinuxSignalfdSiginfo *info) {
+    const KernelProcess *calling = sender->process;
+    int32_t pid = calling->pid;
+    KernelProcessTable *table = kernel_cred_table(calling);
+    if (!table || (!table->records->darwin_sandbox_schema && !kernel_ptable_pidns_id(table, pid)))
+        return send_signal(sender, kind, target, group, info);
+    KernelPidRecord caller;
+    int32_t session = kernel_ptable_get(table, pid, &caller) ? 0 : caller.sid;
     if (kind == HOST_SIGNAL_THREAD) {
-        if (group > 0 && !(group = kernel_ptable_pid_resolve(table, process.pid, group))) return -LINUX_ESRCH;
-        target = kernel_ptable_pid_resolve(table, process.pid, target);
+        if (group > 0 && !(group = kernel_ptable_pid_resolve(table, pid, group))) return -LINUX_ESRCH;
+        target = kernel_ptable_pid_resolve(table, pid, target);
         KernelSignalTarget thread;
         if (!target || kernel_ptable_thread_target(table, group, target, &thread)) return -LINUX_ESRCH;
-        if (!kernel_ptable_init_signal_allowed(table, process.pid, thread.tgid, (int)info->ssi_signo)) return 0;
-        return send_signal_canonical(sender, kind, target, thread.tgid, info);
+        int error = kernel_process_may_signal(sender, table, session, &thread, (int)info->ssi_signo);
+        if (error || thread.zombie) return error;
+        if (!kernel_ptable_init_signal_allowed(table, pid, thread.tgid, (int)info->ssi_signo)) return 0;
+        return send_signal_canonical(sender, kind, target, thread.tgid, info, &thread);
     }
     KernelSignalTarget one, *targets = &one;
     int capacity = 1;
@@ -508,11 +528,13 @@ static int64_t send_signal(KernelTask *sender, HostSignalTarget kind, int32_t ta
         if (!targets) return -LINUX_ENOMEM;
         capacity = KERNEL_PID_SLOTS;
     }
-    int count = kernel_ptable_kill_targets(table, process.pid, target, targets, capacity);
+    int count = kernel_ptable_kill_targets(table, pid, target, targets, capacity);
     int64_t result = count < 0 ? count : -LINUX_ESRCH;
     int sent = 0;
     for (int i = 0; i < count; ++i) {
-        int64_t error = targets[i].zombie ? 0 : send_signal_canonical(sender, kind, targets[i].id, 0, info);
+        int64_t error = kernel_process_may_signal(sender, table, session, &targets[i], (int)info->ssi_signo);
+        if (!error && !targets[i].zombie)
+            error = send_signal_canonical(sender, kind, targets[i].id, 0, info, &targets[i]);
         if (error) result = error;
         else sent = 1;
     }
@@ -525,7 +547,9 @@ static void interrupt_task(KernelTask *target) { darwin_guest_kick((DarwinGuestT
 static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted,
                                        .interrupt = interrupt_task};
 static const HostProc host_proc = {
-    .route_signal = route_signal, .send_signal = send_signal, .default_action = default_action};
+    .route_signal = route_signal, .send_signal = send_signal, .send_guest_signal = send_guest_signal,
+    .default_action = default_action,
+};
 static const Host host_system = {.thread = &host_thread, .proc = &host_proc};
 
 void darwin_guest_set_signal_engine(const DarwinSignalEngine *engine) {

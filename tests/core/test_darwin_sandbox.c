@@ -81,6 +81,15 @@ static void check_admission(void) {
     CHECK_EQ(darwin_sandbox_create_decision(&profile, "/test", 0), 1);
     bytes[NODE_OFFSET + 2] = 8;
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+    bytes[16 + 2 * FILE_CREATE] = 1;
+    bytes[16 + 2 * DARWIN_SANDBOX_SIGNAL] = 0;
+    bytes[NODE_OFFSET + 1] = 14; // target
+    bytes[NODE_OFFSET + 2] = DARWIN_SANDBOX_TARGET_CHILD;
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    CHECK_EQ(darwin_sandbox_signal_decision(&profile, DARWIN_SANDBOX_TARGET_CHILD), 0);
+    CHECK_EQ(darwin_sandbox_signal_decision(&profile, 0), 1);
+    bytes[NODE_OFFSET + 2] = 5; // same-sandbox requires a separate relationship
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
 }
 
 static void check_path(void) {
