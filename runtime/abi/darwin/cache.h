@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+enum { DARWIN_CACHE_MAX_MAPPINGS = 512 };
+
 // Wire layouts of shared_region_map_and_slide_2_np on AArch64.
 typedef struct {
     int32_t fd;
@@ -15,6 +17,21 @@ typedef struct {
     uint64_t address, size, file_offset, slide_size, slide_address;
     uint32_t max_prot, init_prot;
 } CacheMapping;
+
+// Prefix of the dyld cache header and a record in its on-disk mapping table.
+typedef struct {
+    char magic[16];
+    uint32_t mapping_offset, mapping_count, images_offset, images_count;
+    uint64_t dyld_base, signature_offset, signature_size;
+} DarwinCacheFileHeader;
+
+typedef struct {
+    uint64_t address, size, file_offset;
+    uint32_t max_prot, init_prot;
+} DarwinCacheFileMapping;
+
+int darwin_cache_text_mapping(const CacheMapping *request, const DarwinCacheFileMapping *mappings,
+                               size_t count, uint64_t signature_offset);
 
 typedef uint64_t (*DarwinCacheSign)(uint64_t address, uint64_t modifier, int data_key);
 

@@ -566,11 +566,11 @@ static int darwin_madvise(const GuestMemory *memory, uint64_t address, uint64_t 
 
 static int darwin_map_shared_cache(KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
                                    const uint64_t args[6]) {
-    enum { MAX_FILES = 64, MAX_MAPPINGS = 512 };
+    enum { MAX_FILES = 64 };
     GuestMemory *memory = task->process->memory;
     uint64_t *base = &task->process->darwin.shared_cache_base;
     if (*base) return -LINUX_EEXIST;
-    if (!args[0] || args[0] > MAX_FILES || args[2] < args[0] || args[2] > MAX_MAPPINGS ||
+    if (!args[0] || args[0] > MAX_FILES || args[2] < args[0] || args[2] > DARWIN_CACHE_MAX_MAPPINGS ||
         !guest_user_range((GuestAddress){args[1]}, args[0] * sizeof(CacheFile)) ||
         !guest_user_range((GuestAddress){args[3]}, args[2] * sizeof(CacheMapping))) return -LINUX_EINVAL;
 
