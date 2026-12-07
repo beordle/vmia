@@ -48,7 +48,15 @@ static void check_admission(void) {
     bytes[16 + 2 * DARWIN_SANDBOX_FILE_CHROOT] = 2;
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
     CHECK_EQ(darwin_sandbox_path_decision(&profile, DARWIN_SANDBOX_FILE_CHROOT, "/test"), 1);
-    bytes[16 + 2 * 27] = 2; // A real operation without an enforcement route still prevents admission.
+    bytes[16 + 2 * 27] = 2; // The guest has no searchfs syscall.
+    bytes[16 + 2 * DARWIN_SANDBOX_SYSV_MSG] = 2;
+    bytes[16 + 2 * DARWIN_SANDBOX_SYSV_SEM] = 2;
+    bytes[16 + 2 * DARWIN_SANDBOX_SYSV_SHM] = 2;
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    bytes[16 + 2 * DARWIN_SANDBOX_SYSV_SEM] = 0;
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+    bytes[16 + 2 * DARWIN_SANDBOX_SYSV_SEM] = 2;
+    bytes[16 + 2 * 27] = 0; // Unavailable operations still need a supported terminal decision.
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
     bytes[16 + 2 * 27] = 1;
     bytes[16 + 2 * DARWIN_SANDBOX_FILE_CHROOT] = 0;

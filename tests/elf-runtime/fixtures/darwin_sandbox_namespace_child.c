@@ -3,9 +3,18 @@
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/msg.h>
+#include <sys/sem.h>
+#include <sys/shm.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/xattr.h>
+
+static int verify_sysv_denied(void) {
+    return msgget(IPC_PRIVATE, 0600) != -1 || errno != EPERM ||
+           semget(IPC_PRIVATE, 1, 0600) != -1 || errno != EPERM ||
+           shmget(IPC_PRIVATE, 4096, 0600) != -1 || errno != EPERM;
+}
 
 #if defined(__APPLE__)
 
@@ -45,7 +54,8 @@ static int install_policy(const char *directory) {
     if (!compile || !apply || !release) return 1;
     char source[4096];
     int length = snprintf(source, sizeof(source),
-        "(version 1) (allow default) (allow file-write-setugid job-creation system-kas-info) "
+        "(version 1) (allow default) (allow file-write-setugid job-creation) "
+        "(deny ipc-sysv* file-search system-kas-info) "
         "(deny file-write-unlink (subpath \"%s/blocked\")) "
         "(deny file-write-create (subpath \"%s/create-blocked\")) "
         "(deny file-write-create (require-all (subpath \"%s/typed\") (vnode-type REGULAR-FILE))) "
@@ -354,6 +364,7 @@ int main(int argc, char **argv) {
     if (verify_iokit()) return 30;
     if (verify_process_signals()) return 31;
     if (verify_exec_transitions()) return 32;
+    if (verify_sysv_denied()) return 34;
     if (sandbox_check(getpid(), "file-mknod", SANDBOX_FILTER_PATH, "typed") != 1 ||
         sandbox_check(getpid(), "file-mount", SANDBOX_FILTER_PATH, "mount-alias") != 1 ||
         sandbox_check(getpid(), "file-mount-update", SANDBOX_FILTER_PATH, "mount-blocked") != 1 ||
@@ -437,6 +448,7 @@ int main(void) {
         return 5;
     }
     if (kill(getpid(), 0) || kill(getppid(), 0) != -1 || errno != EPERM) return 4;
+    if (verify_sysv_denied()) return 6;
     int fd = open("write-blocked/keep", O_RDONLY);
     if (fd < 0 || mmap(NULL, (size_t)getpagesize(), PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0) != MAP_FAILED ||
         errno != EPERM || close(fd)) return 1;

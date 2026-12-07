@@ -443,6 +443,10 @@ enum KernelDarwinSandboxShmOp {
 };
 int kernel_ptable_darwin_sandbox_shm(KernelProcessTable *table, int32_t pid,
                                     enum KernelDarwinSandboxShmOp op, const char *name);
+enum KernelDarwinSandboxSysVOp {
+    KERNEL_DARWIN_SYSV_MSG, KERNEL_DARWIN_SYSV_SEM, KERNEL_DARWIN_SYSV_SHM,
+};
+int kernel_ptable_darwin_sandbox_sysv(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxSysVOp op);
 int kernel_ptable_darwin_sandbox_sysctl_write(KernelProcessTable *table, int32_t pid, const char *name);
 int kernel_ptable_darwin_sandbox_fsctl(KernelProcessTable *table, int32_t pid, uint32_t command);
 struct DarwinSandboxIOClient;
