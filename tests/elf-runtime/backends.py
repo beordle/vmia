@@ -4,7 +4,7 @@ suite.py's own cases use the launch helpers (clean_environment, run, CrossOver, 
 the external suites (tests/external/matrix.py) use the Backend classes, one per matrix backend:
 
   linux-native   the ELF itself, on the host kernel: the oracle
-  linux-worker   the linux-x86_64-worker target of runtime/sources.txt (ELFRUN_ENGINE, ELFRUN_CPU),
+  linux-worker   the linux-x86_64-worker target of runtime/sources.txt (vmia run --cpu),
                  as tests/linux/run.sh runs it
   windows-wine   the engine-test build of tools/build_windows.sh under wine (--engine, --cpu), as
                  runtime/tools/wine_smoke.sh runs it
@@ -220,13 +220,14 @@ class LinuxWorker(Backend):
     def prepare(self, root):
         out = self._build_once('linux-worker', runtime_digest(), ['sh', str(RUNTIME / 'tools/build_linux.sh'), '{out}'])
         (root / 'runner').mkdir(exist_ok=True)
-        shutil.copy2(out / 'elfrun-linux', root / 'runner/elfrun-linux')
+        shutil.copy2(out / 'vmia', root / 'runner/vmia')
 
     def launch(self, root, invocation):
-        env = dict(invocation.env) | {'ELFRUN_ENGINE': self.cell.engine}
-        if self.cell.cpu != 'host':
-            env['ELFRUN_CPU'] = self.cell.cpu
-        return Launch([str(root / 'runner/elfrun-linux'), *invocation.argv], env, self.user())
+        # The host's own root, with the invocation's environment as the guest's.
+        argv = [str(root / 'runner/vmia'), 'run', '--cpu', self.cell.cpu]
+        for name, value in invocation.env.items():
+            argv += ['-e', f'{name}={value}']
+        return Launch([*argv, '--root', '/', *invocation.argv], dict(invocation.env), self.user())
 
 
 def windows_path(path):

@@ -385,7 +385,8 @@ def command_for(args, binary, case):
     if platform in NATIVE:
         return [binary]
     if platform == 'linux-worker-x86_64':
-        return [args.worker, binary]
+        # The host's own root and the probe's environment, as the native run has them.
+        return [args.worker, 'run', '--env-host', '--root', '/', binary]
     if platform == 'macos-rosetta' and case in (LIVE_THREAD_TIMES, PTRACE_TRACE_EVENTS):
         return [args.worker, 'run', '--rootfs', binary.parent, '/' + binary.name]
     worker = (CrossOver(args.crossover_wine, args.crossover_bottle, args.worker)
@@ -558,7 +559,7 @@ def check_perf_trace(args, binary):
         environment = clean_environment()
         result = run(command, environment=environment, timeout=90, start_new_session=True)
     elif args.platform == 'linux-worker-x86_64':
-        command = [args.worker, args.perf, *options, str(binary)]
+        command = [args.worker, 'run', '--env-host', '--root', '/', args.perf, *options, str(binary)]
         result = run(command, environment=clean_environment(), timeout=90, start_new_session=True)
     else:
         with tempfile.TemporaryDirectory(prefix='vmia-perf-') as temporary:

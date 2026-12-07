@@ -1,0 +1,82 @@
+// vmia: the one command (refactor/31-cli.md). The command line's syntax is cli/command.h's; what
+// a host does for it is core/instance/launch.h's, which each program that is `vmia` links one
+// implementation of. This file is what lies between: it reads VMIA_HOME, the one environment
+// variable the runtime has, and carries out the commands.
+
+#include "command.h"
+
+#include "core/instance/control.h"
+#include "core/instance/launch.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { EXIT_USAGE = 2 };
+
+// Where this user's instances keep their state: VMIA_HOME, or the host's place for it.
+static const char *state_directory(char *buffer, size_t size) {
+    const char *home = getenv("VMIA_HOME");
+    if (home && *home) return home;
+    const char *found = instance_default_state_dir(buffer, size);
+    if (!found) fputs("vmia: set VMIA_HOME to a directory for vmia's state\n", stderr);
+    return found;
+}
+
+// Sends one command to each instance of `names`. The worst of their results.
+static int request_each(const char *state_dir, const RunStrings *names, const char *command, const char *file) {
+    int worst = 0;
+    for (size_t i = 0; i < names->count; ++i) {
+        char message[CONTROL_MESSAGE_BYTES + 64];
+        int result = instance_request(state_dir, names->items[i], command, file, message, sizeof(message));
+        if (result) fprintf(stderr, "vmia: %s%s\n", file && result == CONTROL_REJECTED ? "no snapshot: " : "", message);
+        if (result > worst) worst = result;
+    }
+    return worst;
+}
+
+int main(int argc, char **argv) {
+    VmiaCommand command;
+    char error[256];
+    if (vmia_command_parse(argc, argv, &command, error, sizeof(error))) {
+        fprintf(stderr, "vmia: %s\n", error);
+        fputs("Run vmia --help for the commands and their options.\n", stderr);
+        return EXIT_USAGE;
+    }
+    if (command.kind == VMIA_HELP) {
+        fputs(vmia_usage, stdout);
+        return 0;
+    }
+    if (command.debug_help) {
+        puts("Debugging switches (--debug KEY or --debug KEY=VALUE):");
+        debug_options_print(stdout, instance_debug_options);
+        return 0;
+    }
+    char buffer[4096];
+    const char *state_dir = state_directory(buffer, sizeof(buffer));
+    if (!state_dir) return INSTANCE_FAILED;
+    switch (command.kind) {
+    case VMIA_RUN:
+    case VMIA_RESTORE:
+        command.spec.state_dir = state_dir;
+        return instance_run(&command.spec);
+    case VMIA_SNAPSHOT: {
+        char word[32];
+        snprintf(word, sizeof(word), "snapshot%s%s", command.exit_after ? "-exit" : "", command.same_cpu ? " same-cpu" : "");
+        return request_each(state_dir, &command.names, word, command.output);
+    }
+    case VMIA_STOP:
+        return request_each(state_dir, &command.names, "stop", NULL);
+    case VMIA_DEVICE:
+        // What follows is the instance's name and the command, as the instance takes it.
+        if (command.rest.count == 2) {
+            RunStrings one = {command.rest.items, 1};
+            return request_each(state_dir, &one, command.rest.items[1], NULL);
+        }
+        fputs("vmia: device needs an instance's name and a command, such as camera-attach\n", stderr);
+        return EXIT_USAGE;
+    default:
+        fprintf(stderr, "vmia: %s is not available on this host yet\n", argv[1]);
+        return EXIT_USAGE;
+    }
+}

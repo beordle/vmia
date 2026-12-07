@@ -7,7 +7,7 @@
 // saves them only for the full way (linux_*_syscall), which every other call takes.
 //
 // A call answered here is, as far as anything can tell, one the full way ran: seccomp has no
-// filter to run, perf counts no task, ELFRUN_TRACE traces nothing, and at its end no signal is
+// filter to run, perf counts no task, --trace traces nothing, and at its end no signal is
 // deliverable, no stop or freeze is to park for, no mask is to restore and no signal to pass on,
 // so kernel_syscall_exit and kernel_signal_park would do nothing. A signal posted meanwhile
 // interrupts the thread (kernel_signal_post) as it does one in guest code. The host's own work at

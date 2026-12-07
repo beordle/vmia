@@ -453,7 +453,7 @@ static void check_sysfs_and_etc(KernelBuiltinMounts *vfs, GuestFdTable *table) {
     // The default /etc files, a root file system's fallback.
     const KernelMount *etc = &vfs->etc;
     CHECK_EQ(etc->ops->stat(etc->fs, etc->root, "hosts", 0, &status), 0);
-    CHECK_EQ(status.size, 78); // the guest network identity's hosts (core/net/identity.h)
+    CHECK_EQ(status.size, 76); // the guest network identity's hosts (core/net/identity.h)
     KernelOpened opened;
     CHECK_EQ(etc->ops->open(etc->fs, etc->root, "shadow", KOPEN_RDONLY, 0, &opened), -LINUX_ENOENT);
     // The users the instance's ids are (refactor/15-credentials.md): root, by default alone.

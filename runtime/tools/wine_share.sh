@@ -81,13 +81,13 @@ run() { # name share args...
         return 0
     fi
     printf 'wine share: %s failed (status %s):\n' "$name" "$status"
-    grep -v '^elfrun-x86-shadow: stats ' "$out/$name.out" | tail -n 20 | sed 's/^/    /'
+    grep -v '^vmia-x86-shadow: stats ' "$out/$name.out" | tail -n 20 | sed 's/^/    /'
     problems=1
     return 1
 }
 # Statistic FIELD of the Nth process of test NAME to end.
 stat() { # name n field
-    sed -n 's/^elfrun-x86-shadow: stats //p' "$out/$1.out" | sed -n "$2p" | tr ' ' '\n' | sed -n "s/^$3=//p"
+    sed -n 's/^vmia-x86-shadow: stats //p' "$out/$1.out" | sed -n "$2p" | tr ' ' '\n' | sed -n "s/^$3=//p"
 }
 # Checks CONDITION, a shell expression, for test NAME.
 check() { # name description condition
@@ -95,7 +95,7 @@ check() { # name description condition
         passed=$((passed + 1))
     else
         printf 'wine share: %s: %s failed:\n' "$1" "$2"
-        grep '^elfrun-x86-shadow: stats ' "$out/$1.out" | sed 's/^/    /'
+        grep '^vmia-x86-shadow: stats ' "$out/$1.out" | sed 's/^/    /'
         problems=1
     fi
 }
@@ -108,7 +108,7 @@ if run adopt 1 adopt; then
 fi
 # Statistic FIELD summed over the processes of test NAME.
 total() { # name field
-    sed -n 's/^elfrun-x86-shadow: stats //p' "$out/$1.out" | tr ' ' '\n' | sed -n "s/^$2=//p" |
+    sed -n 's/^vmia-x86-shadow: stats //p' "$out/$1.out" | tr ' ' '\n' | sed -n "s/^$2=//p" |
         awk '{ sum += $1 } END { print sum + 0 }'
 }
 # Two processes with the two libraries at each other's addresses, each calling its own.
@@ -154,7 +154,7 @@ for test in 'adopt' 'hazard strict' 'patch strict' 'rejoin first' 'forkspace' 'f
     # shellcheck disable=SC2086 # the test's words are its arguments
     if run "$name" 0 $test; then
         check "$name" "no process shares" \
-            '! sed -n "s/^elfrun-x86-shadow: stats //p" "$out/$name.out" |
+            '! sed -n "s/^vmia-x86-shadow: stats //p" "$out/$name.out" |
                grep -v " shared_adopted=0 shared_published=0 " | grep -q .'
     fi
 done

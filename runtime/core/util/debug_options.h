@@ -13,7 +13,7 @@
 #include <stddef.h>
 #include <stdio.h>
 
-typedef struct {
+typedef struct DebugOptionInfo {
     const char *key;
     const char *value; // what the value is, such as "N" or "FILE"; NULL for a switch without one
     const char *help;  // one line

@@ -43,6 +43,50 @@ const char *run_spec_cpu(const RunSpec *spec, const char *portable_baseline) {
     return spec->name ? portable_baseline : NULL;
 }
 
+// The entry of `environment` that sets the name `setting` starts with (up to its "=" or its end).
+static const char *lookup(char *const *environment, const char *setting) {
+    size_t length = strcspn(setting, "=");
+    for (; environment && *environment; ++environment)
+        if (!strncmp(*environment, setting, length) && (*environment)[length] == '=') return *environment;
+    return NULL;
+}
+
+// Sets one variable in `out`, in place of an earlier setting of the same name.
+static int set(RunStrings *out, const char *setting) {
+    size_t length = strcspn(setting, "=");
+    for (size_t i = 0; i < out->count; ++i)
+        if (!strncmp(out->items[i], setting, length) && out->items[i][length] == '=') {
+            out->items[i] = setting;
+            return 0;
+        }
+    return run_strings_add(out, setting);
+}
+
+int run_spec_environment(const RunSpec *spec, char *const *caller, RunStrings *out) {
+    static const char *const own[] = {"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root",
+                                      "LANG=C.UTF-8"};
+    *out = (RunStrings){0};
+    int failed = 0;
+    if (spec->env_host) {
+        for (char *const *entry = caller; entry && *entry && !failed; ++entry) failed = set(out, *entry);
+    } else {
+        for (size_t i = 0; i < sizeof(own) / sizeof(*own) && !failed; ++i) failed = set(out, own[i]);
+        const char *term = lookup(caller, "TERM");
+        if (term && !failed) failed = set(out, term);
+    }
+    for (size_t i = 0; i < spec->env.count && !failed; ++i) {
+        const char *setting = spec->env.items[i];
+        // A bare name passes the caller's value on, and is nothing when the caller has none.
+        if (!strchr(setting, '=')) setting = lookup(caller, setting);
+        if (setting) failed = set(out, setting);
+    }
+    if (failed) {
+        free(out->items);
+        *out = (RunStrings){0};
+    }
+    return failed;
+}
+
 void run_spec_free(RunSpec *spec) {
     free(spec->mounts);
     free(spec->serials);

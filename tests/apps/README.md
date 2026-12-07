@@ -16,7 +16,7 @@ python3 tests/apps/apps.py rootfs --cache ~/.cache/vmia-apps
 python3 tests/apps/apps.py run --out OUT --cache ~/.cache/vmia-apps
 
 # A prebuilt worker, some workloads, and the Windows x64 worker under wine as a third comparator.
-python3 tests/apps/apps.py run --out OUT --worker build/elfrun-linux --only 'go.*' 'sqlite.*' \
+python3 tests/apps/apps.py run --out OUT --worker build/vmia --only 'go.*' 'sqlite.*' \
     --wine-worker win/elfrun-engine-test.exe --wineprefix ~/.wine
 
 python3 tests/apps/apps.py list                          # the workloads
@@ -89,7 +89,7 @@ Each run is limited by a time budget and a cgroup:
 | Comparator | Command |
 | --- | --- |
 | native | `unshare --mount`. It mounts `/proc`, `/dev` and a tmpfs on `/dev/shm`, then runs `chroot ROOT /bin/sh /apps/run.sh W`. |
-| vmia | `ELFRUN_ROOT=ROOT elfrun-linux /bin/sh /apps/run.sh W`. |
+| vmia | `vmia run -e NAME=VALUE... --root ROOT /bin/sh /apps/run.sh W`. |
 | wine | `wine elfrun-engine-test.exe run --rootfs PACK --rootfs-upper DIR ...`. The rootfs is packed once (`runtime/tools/pack_rootfs.py`), because wine resolves the rootfs's absolute symlinks against the host when it is mounted as a directory. Each workload gets an upper directory of its own. Expect wine's own overhead on top of vmia's. |
 
 With `--resume`, the results already in `OUT/results.json` are kept, and only the selected

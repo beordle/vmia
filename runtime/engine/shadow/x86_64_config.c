@@ -1,6 +1,6 @@
 // The settings of the x86-64 engine (x86_64.h, x86_shadow_configure), which every worker that runs
-// it reads the same way, whatever it reads them from: the Linux worker from ELFRUN_INSN_POLICY and
-// ELFRUN_CPU, the Windows x64 worker from its options (--insn-policy, --cpu).
+// it reads the same way, whatever it reads them from: the Linux worker from its RunSpec (--insn-policy,
+// --cpu), the Windows x64 worker from its options of the same names.
 
 #include "x86_64.h"
 

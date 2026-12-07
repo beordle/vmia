@@ -2,7 +2,7 @@
 # the Linux x86-64 worker or, under wine, the Windows x64 shadow worker, and restoring a snapshot
 # in either (runtime/refactor/11-snapshot.md, "黄金快照").
 #
-# The callers set: linux_worker (elfrun-linux), windows_worker (the engine-test build's
+# The callers set: linux_worker (the Linux vmia), windows_worker (the engine-test build's
 # elfrun-engine-test.exe, or empty), wine (the wine executable) and prefix (WINEPREFIX).
 
 # The files the guests reach by path: the same guest path on both workers, which a Windows host
@@ -47,8 +47,11 @@ compat_restore() { # worker manifest snap out [user]
     fi
     compat_status=0
     if [ "$cr_restorer" = linux ]; then
-        (cd / && exec timeout 60 env ${cr_egress:+ELFRUN_EGRESS="$cr_egress"} ${cr_dns:+ELFRUN_DNS="$cr_dns"} \
-            ${cr_user:+ELFRUN_USER="$cr_user"} "$linux_worker" --restore "$cr_snap") >"$cr_out.raw" 2>"$cr_out.err" </dev/null ||
+        set -- restore --root /
+        [ -z "$cr_user" ] || set -- "$@" --user "$cr_user"
+        [ -z "$cr_egress" ] || set -- "$@" --egress "$cr_egress"
+        [ -z "$cr_dns" ] || set -- "$@" --dns "$cr_dns"
+        (cd / && exec timeout 60 "$linux_worker" "$@" "$cr_snap") >"$cr_out.raw" 2>"$cr_out.err" </dev/null ||
             compat_status=$?
     else
         set -- run --mount '/=Z:\'

@@ -46,7 +46,7 @@ static int channel = -1;
 static int watch = -1;
 
 static _Noreturn void fail(const char *message) {
-    fprintf(stderr, "elfrun-linux: broker: %s: %s\n", message, strerror(errno));
+    fprintf(stderr, "vmia: broker: %s: %s\n", message, strerror(errno));
     _exit(EXIT_BROKER_FAILURE);
 }
 
@@ -555,7 +555,7 @@ static _Noreturn void serve(int realtime) {
     }
 }
 
-void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHost *table_host) {
+void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHost *table_host, char *egress) {
     int ends[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ends)) fail("cannot make the channel");
     int watched[2];
@@ -570,8 +570,8 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
     broker.instance.instance.release_handle = release_own;
     broker.instance.instance.reap_sockets = reap_sockets;
     // The proxy is the broker's own: it reads the egress setting before any member does, and a
-    // member never names the proxy or its credentials (ELFRUN_EGRESS, as the worker reads it).
-    if (kernel_egress_parse(getenv("ELFRUN_EGRESS"), &broker.egress)) broker.egress.action = KERNEL_EGRESS_REFUSE;
+    // member never names the proxy or its credentials (`egress`, as the worker reads it).
+    if (kernel_egress_parse(egress, &broker.egress)) broker.egress.action = KERNEL_EGRESS_REFUSE;
     broker.dial_host = posix_dialer_host(dial_done);
     kernel_dialer_init(&broker.dialer, &broker.dial_host, NULL,
                        broker.egress.action == KERNEL_EGRESS_PROXY ? &broker.egress.proxy : NULL);
@@ -585,7 +585,7 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) fail("cannot be the subreaper");
     // Once for the instance: every process of it is forked from here and inherits the filter.
     if (linux_syscall_filter_install())
-        fail("cannot install the system call filter (ELFRUN_UNSAFE_NO_SECCOMP=1 runs without it)");
+        fail("cannot install the system call filter (--debug no-seccomp runs without it)");
     int realtime = watch_realtime();
     if (realtime >= 0) kernel_timerfd_monitor_realtime(&broker.instance.instance);
     fflush(NULL);
@@ -605,5 +605,8 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
     channel = ends[0];
     watch = watched[1];
     broker.first = first;
+    // The setting is read: its text, which may hold credentials, leaves this process's memory
+    // (and its command line, where the text is).
+    if (egress) memset(egress, 0, strlen(egress));
     serve(realtime);
 }

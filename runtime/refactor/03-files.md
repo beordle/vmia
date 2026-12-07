@@ -455,7 +455,7 @@ Windows 把 section 的句柄复制一份做视图（`MmSource.object`，`window
 
 不加这些选项时根文件系统和以前一样（Linux 是宿主目录，Windows 是只读镜像）。Linux worker 不接 imagefs 和 tmpfs 上层：它的 `mmap` 要宿主 fd（`linux/worker.c` 的 `map`），镜像里的文件没有（tmpfs 的文件有，见上面的 tmpfs）。Windows 的 tmpfs 上层是实例的（名字 `/`），`fork` 的子进程看得到父进程的改动。
 
-测试：`tests/core/test_overlayfs.c`（tmpfs 上层、tmpfs 中层、imagefs 下层，覆盖合并列目录、复制上提、白化、不透明目录、`EXDEV`、复制上提前后的描述符、硬链接、`statfs`、目录 inode、非 root 的权限）；`tests/linux/smoke.c` 的 `overlay` 模式在 Linux worker（`tests/linux/run.sh`）和 wine 下的 Windows worker（`tools/wine_smoke.sh`，`--rootfs-writable`）各跑一遍；有 `ELFRUN_TEST_ROOTFS` 时 `tests/linux/run.sh` 还在 Alpine rootfs 上跑 `echo x > /etc/hosts; rm /bin/ls; ls /bin`、`apk --no-network del`、`mv` 一个下层目录，并检查下一次运行看得到改动、rootfs 本身没变。
+测试：`tests/core/test_overlayfs.c`（tmpfs 上层、tmpfs 中层、imagefs 下层，覆盖合并列目录、复制上提、白化、不透明目录、`EXDEV`、复制上提前后的描述符、硬链接、`statfs`、目录 inode、非 root 的权限）；`tests/linux/smoke.c` 的 `overlay` 模式在 Linux worker（`tests/linux/run.sh`）和 wine 下的 Windows worker（`tools/wine_smoke.sh`，`--rootfs-writable`）各跑一遍；有 `VMIA_TEST_ROOTFS` 时 `tests/linux/run.sh` 还在 Alpine rootfs 上跑 `echo x > /etc/hosts; rm /bin/ls; ls /bin`、`apk --no-network del`、`mv` 一个下层目录，并检查下一次运行看得到改动、rootfs 本身没变。
 
 **完成标准。**
 

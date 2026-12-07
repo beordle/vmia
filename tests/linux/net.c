@@ -22,7 +22,7 @@
 //   net loopback PORT  the guest's loopback is the instance's own: 127.0.0.1:PORT, where a host
 //                      server listens, is refused; the gateway 10.0.2.2:PORT reaches it, directly,
 //                      never through the handler
-//   net denied         every destination refused: ENETUNREACH (ELFRUN_EGRESS=deny)
+//   net denied         every destination refused: ENETUNREACH (--egress deny)
 //   net auth-denied    the server refuses the credentials: EACCES
 //   net environment    the egress setting is not in the guest's environment
 //   net fake-ip        DNS rules "blocked.test nxdomain; .test fake-ip": getaddrinfo gives a name

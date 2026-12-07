@@ -18,7 +18,7 @@ Conditions:
   idle   nothing else runs (beyond the other jobs of this sweep, --jobs).
   load   one native busy loop per host CPU runs meanwhile, so the guest's threads are preempted at
          any point and wait for a CPU.
-  banks  the engine's code space is a few small banks (ELFRUN_SHADOW_BANKS), so that it is retired
+  banks  the engine's code space is a few small banks (--debug shadow-banks), so that it is retired
          and reused all the time.
 
 A run fails as: `signal NAME` (the worker or the guest died of a signal), `hang` (no exit before
@@ -54,13 +54,16 @@ LARGE_BANKS = '4:1048576'
 
 
 class Case:
-    def __init__(self, name, argv, timeout, lines=(), status=0, env=None, large=False, needs=(), expected=None):
+    def __init__(self, name, argv, timeout, lines=(), status=0, env=None, large=False, needs=(), expected=None,
+                 banks=None, debug=()):
         self.name = name
         self.argv = argv            # OUT-relative names start with '{out}/'
         self.timeout = timeout      # seconds, idle; the other conditions get more (Case.limit)
         self.lines = lines          # regular expressions, each must match a whole stdout line
         self.status = status
-        self.env = env or {}
+        self.env = env or {}    # the guest's, on top of the caller's
+        self.banks = banks          # the case's own bank limit, under every condition
+        self.debug = debug          # further debugging switches (vmia run --debug)
         self.large = large
         self.needs = needs          # host programs the case runs
         self.expected = expected    # key of OUT/expected.json: its value is a required line
@@ -69,18 +72,20 @@ class Case:
         return self.timeout * (3 if condition != 'idle' else 1)
 
 
-def jit_case(name, count, extra=(), env=None, timeout=120):
-    return Case(f'linux.jit-{name}', ['{out}/jit', name, *extra], timeout, [f'ok {name} {count}'], env=env)
+def jit_case(name, count, extra=(), banks=None, timeout=120):
+    return Case(f'linux.jit-{name}', ['{out}/jit', name, *extra], timeout, [f'ok {name} {count}'], banks=banks)
 
 
 CASES = [
     # tests/linux: the smoke programs (fork, vfork, threads, signals, futexes, epoll ...), process
     # creation under load, vector state, and code that changes as it runs.
-    Case('linux.smoke', ['{out}/smoke'], 120, ['PASSED'], env={'SMOKE_ENV': 'yes', 'ELFRUN_TEST_HOOKS': '1'}),
-    Case('linux.smoke_pie', ['{out}/smoke_pie'], 120, ['PASSED'], env={'SMOKE_ENV': 'yes', 'ELFRUN_TEST_HOOKS': '1'}),
+    Case('linux.smoke', ['{out}/smoke'], 120, ['PASSED'], env={'SMOKE_ENV': 'yes', 'SMOKE_TEST_HOOKS': '1'},
+         debug=('test-hooks',)),
+    Case('linux.smoke_pie', ['{out}/smoke_pie'], 120, ['PASSED'], env={'SMOKE_ENV': 'yes', 'SMOKE_TEST_HOOKS': '1'},
+         debug=('test-hooks',)),
     Case('linux.spawn', ['{out}/spawn'], 120, ['PASSED']),
     Case('linux.vectors', ['{out}/smoke', 'vectors'], 60),
-    jit_case('churn', 20000, env={'ELFRUN_SHADOW_BANKS': '6:65536'}),
+    jit_case('churn', 20000, banks='6:65536'),
     jit_case('kicks', 20000),
     jit_case('smc', 5000, ['5000']),
     jit_case('relink', 5000, ['5000']),
@@ -91,7 +96,7 @@ CASES = [
     # tests/perf: threads of one process that need the translator at once, and code written at run
     # time. Each checks its own results and exits non-zero on a wrong one.
     *[Case(f'perf.{name}', ['{out}/mt', '-b', '300', '-t', '4', name], 60) for name in ('mt.cold', 'mt.poly')],
-    *[Case(f'perf.{name}', ['{out}/mt', '-b', '300', '-t', '4', name], 60, env={'ELFRUN_SHADOW_BANKS': '4:1048576'})
+    *[Case(f'perf.{name}', ['{out}/mt', '-b', '300', '-t', '4', name], 60, banks='4:1048576')
       for name in ('mt.recycle',)],
     *[Case(f'perf.{name}', ['{out}/mtio', '-b', '300', '-t', '4', name], 60)
       for name in ('mt.io', 'mt.io-file', 'mt.io-blocked', 'mt.io-pingpong')],
@@ -184,10 +189,14 @@ def snapshot_hang(pgid, path):
 
 def run_one(case, condition, index, out, worker, expected, fail_dir):
     env = dict(os.environ)
-    env.update(case.env)
+    banks = case.banks
     if condition == 'banks':
-        env['ELFRUN_SHADOW_BANKS'] = LARGE_BANKS if case.large else case.env.get('ELFRUN_SHADOW_BANKS', SMALL_BANKS)
-    argv = [str(worker), *argv_of(case, out)]
+        banks = LARGE_BANKS if case.large else case.banks or SMALL_BANKS
+    # The host's own root, and the caller's environment under the case's.
+    options = ['--env-host', *[word for item in case.env.items() for word in ('-e', '='.join(item))]]
+    for switch in (*case.debug, *([f'shadow-banks={banks}'] if banks else [])):
+        options += ['--debug', switch]
+    argv = [str(worker), 'run', *options, '--root', '/', *argv_of(case, out)]
     start = time.monotonic()
     process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
                                env=env, cwd=str(out), start_new_session=True)
@@ -252,7 +261,7 @@ class Load:
 
 def run(args):
     out = Path(args.out).resolve()
-    worker = Path(args.worker).resolve() if args.worker else out / 'elfrun-linux'
+    worker = Path(args.worker).resolve() if args.worker else out / 'vmia'
     expected = json.loads((out / 'expected.json').read_text()) if (out / 'expected.json').exists() else {}
     cases = [case for case in CASES if not args.only or any(fnmatch.fnmatch(case.name, glob) for glob in args.only)]
     skipped = [case.name for case in cases if not available(case, out)]
@@ -336,7 +345,7 @@ def main():
     command.add_argument('--count', type=int, default=20)
     command.add_argument('--jobs', type=int, default=1)
     command.add_argument('--minutes', type=float, help='stop starting runs after this long (per sweep)')
-    command.add_argument('--worker', help='default: OUT/elfrun-linux')
+    command.add_argument('--worker', help='default: OUT/vmia')
     command.add_argument('--tag', default='sweep', help='names the results file, to keep sweeps apart')
     command = commands.add_parser('report')
     command.add_argument('out')

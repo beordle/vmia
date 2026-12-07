@@ -63,7 +63,7 @@ guest=$(windows_path "$out/smoke_pie")
 # guest, and the smoke test checks that SMOKE_ENV arrives. The worker's /tmp is the instance's
 # tmpfs; the checks of files that several processes open (file locks) use a host directory
 # mounted at /shared (SMOKE_SHARED_DIR).
-# ELFRUN_TEST_HOOKS=1 tells the guest that the worker's test-only ioctls must answer (the
+# SMOKE_TEST_HOOKS=1 tells the guest that the worker's test-only ioctls must answer (the
 # engine-test build has them), so that the broker checks run rather than skip.
 sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$expected_list" | sort -u >"$out/expected"
 problems=0
@@ -71,7 +71,7 @@ rm -rf "$out/shared"
 mkdir -p "$out/shared"
 shared=$(windows_path "$out/shared")
 command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all SMOKE_ENV=yes"
-command="$command ELFRUN_TEST_HOOKS=1 SMOKE_SHARED_DIR=/shared"
+command="$command SMOKE_TEST_HOOKS=1 SMOKE_SHARED_DIR=/shared"
 command="$command '$wine' '$worker' run --mount '/shared=$shared' '$guest'"
 status=0
 (cd "$out" && timeout "${TIMEOUT:-300}" script -qfc "$command" /dev/null) >"$out/smoke.raw" 2>&1 </dev/null ||

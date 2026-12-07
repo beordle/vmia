@@ -12,56 +12,72 @@ the code. `README.md` is the user's view; `runtime/README.md` is the developer's
 Needs only a C compiler and curl. Every command below was run as written.
 
 ```sh
-sh runtime/tools/build_linux.sh /tmp/vmia                 # about 20 s; writes /tmp/vmia/elfrun-linux
+sh runtime/tools/build_linux.sh /tmp/vmia                 # about 20 s; writes /tmp/vmia/vmia
 
 curl -fsSL -o /tmp/alpine.tar.gz \
   https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz
 echo "1a694899e406ce55d32334c47ac0b2efb6c06d7e878102d1840892ad44cd5239  /tmp/alpine.tar.gz" | sha256sum -c -
 mkdir /tmp/alpine && tar -xzf /tmp/alpine.tar.gz -C /tmp/alpine
 
-ELFRUN_ROOT=/tmp/alpine /tmp/vmia/elfrun-linux /bin/busybox cat /etc/alpine-release   # 3.21.3
-ELFRUN_ROOT=/tmp/alpine /tmp/vmia/elfrun-linux /bin/busybox sh -c 'ls / | wc -l'
-/tmp/vmia/elfrun-linux /bin/echo hello                    # no ELFRUN_ROOT: the host's own files
+/tmp/vmia/vmia run --root /tmp/alpine /bin/busybox cat /etc/alpine-release   # 3.21.3
+/tmp/vmia/vmia run --root /tmp/alpine /bin/busybox sh -c 'ls / | wc -l'
+/tmp/vmia/vmia run --root / /bin/echo hello               # the host's own files
 ```
 
-- `PROGRAM` is a path inside the guest's root (`ELFRUN_ROOT`), not a host path.
-- Exit status 125 is the worker's own failure (for example the program was not found); any other
-  status is the guest's.
+- `--root DIR` is the guest's `/`; the program is a path inside it, not a host path. Options go
+  before the program; everything after it is the program's.
+- The guest does not inherit the caller's environment: it starts with `PATH`, `HOME`, `LANG` and
+  `TERM` of its own. `-e NAME=VALUE` sets a variable, `-e NAME` passes the caller's on, and
+  `--env-host` starts from the caller's whole environment.
+- Exit status 125 is vmia's own failure (for example the program was not found), 2 a command line
+  it does not understand; any other status is the guest's.
 - Alpine's commands are symbolic links to `/bin/busybox`. If your sandbox's `tar` refuses to
   create links, call `/bin/busybox APPLET` directly, as above.
 
 ### Snapshot a running process and resume it
 
 ```sh
-ELFRUN_CPU=x86-64-v2 ELFRUN_ROOT=/tmp/alpine ELFRUN_CONTROL=/tmp/app.ctl \
-  /tmp/vmia/elfrun-linux /bin/busybox sh -c \
+/tmp/vmia/vmia run --name app --root /tmp/alpine /bin/busybox sh -c \
   'i=0; while :; do i=$((i+1)); [ $((i % 2000000)) = 0 ] && echo tick $i; done' &
 sleep 3
-echo "snapshot-exit /tmp/app.snap" > /tmp/app.ctl          # the process saves itself and exits
+/tmp/vmia/vmia snapshot --exit app /tmp/app.snap           # the process is saved, then exits
 wait
-ELFRUN_ROOT=/tmp/alpine /tmp/vmia/elfrun-linux --restore /tmp/app.snap   # counts on from where it stopped
+/tmp/vmia/vmia restore --root /tmp/alpine /tmp/app.snap    # counts on from where it stopped
 ```
 
-A snapshot needs a named CPU baseline (`ELFRUN_CPU`), so that it can resume on another machine;
-without one the worker answers `no snapshot:` with the reason and the process runs on. The same
-file restores in the Windows x64 worker (`runtime/refactor/11-snapshot.md`, "跨主机迁移").
+`--name` is what `vmia snapshot` finds the instance by, and it makes the guest see a portable CPU
+(`x86-64-v2`) rather than the host's, so that the snapshot can resume on another machine. Without
+`--exit` the process runs on after the snapshot. When no snapshot can be taken, `vmia snapshot`
+says why (`no snapshot: ...`), exits 1, and the process runs on. The same file restores in the
+Windows x64 worker (`runtime/refactor/11-snapshot.md`, "跨主机迁移").
 
-### Worker environment
+### Options of `vmia run`
 
-| Variable | Meaning |
+`vmia --help` lists them all; `runtime/refactor/31-cli.md` is the design.
+
+| Option | Meaning |
 | --- | --- |
-| `ELFRUN_ROOT` | host directory that is the guest's `/` |
-| `ELFRUN_ROOT_UPPER` | writable upper directory over a read-only root (overlay) |
-| `ELFRUN_CPU` | CPU the guest sees: `x86-64-v2`, `x86-64-v3`, …; required for snapshots |
-| `ELFRUN_CONTROL` | FIFO that takes `snapshot FILE` and `snapshot-exit FILE` |
-| `ELFRUN_EGRESS` | `deny`, `socks5://HOST:PORT` or `http://HOST:PORT`; default is direct |
-| `ELFRUN_TRACE` | system call trace on stderr: `all`, or a list of `fs`, `net`, `mem`, `proc`, `sig`, `sync` |
+| `--root DIR[:MODE]` | host directory that is the guest's `/`; MODE: `ro`, `immutable`, `cache=trust\|revalidate\|none` |
+| `--upper DIR` | writable upper directory over a read-only root (overlay) |
+| `-v HOST:GUEST[:ro]` | a host directory inside the guest |
+| `-w DIR`, `-e NAME[=VALUE]`, `--user UID[:GID]` | working directory, environment, identity |
+| `--name NAME` | the name `vmia snapshot` and `vmia stop` find the instance by |
+| `--cpu BASELINE\|host` | CPU the guest sees: `x86-64-v2`, `x86-64-v3`, …; `host` cannot be snapshotted for another machine |
+| `--egress SETTING` | `deny`, `socks5://HOST:PORT` or `http://HOST:PORT`; default is direct |
+| `-p HOST_PORT:GUEST_PORT` | publish a guest port on the host |
+| `--trace[=LIST]` | system call trace on stderr: all, or a list of `fs`, `net`, `mem`, `proc`, `sig`, `sync` |
+| `--debug KEY[=VALUE]` | a debugging switch; `--debug help` lists them |
+
+The only environment variable vmia reads is `VMIA_HOME`, its state directory (default `~/.vmia`):
+the sockets of named instances and the translations kept between runs.
+
+On Linux, `shell`, `exec`, `ps`, images and `-d` are not there yet: vmia says so and exits 125.
 
 ## What runs where
 
 | Host | Guest | How to build | State |
 | --- | --- | --- | --- |
-| Linux x86-64 | x86-64 | `runtime/tools/build_linux.sh` | runs here; the reference for every other worker |
+| Linux x86-64 | x86-64 | `runtime/tools/build_linux.sh` | runs here as `vmia`; the reference for every other host |
 | macOS Apple Silicon | AArch64, and x86-64 through Rosetta | `runtime/build.sh`, `runtime/macos/build_cli.sh` (needs Xcode) | runs on a Mac only; from Linux it can be compiled, not run |
 | Windows x64 | x86-64 | `runtime/tools/build_windows.sh` (zig) | runs under wine from Linux; native Windows results are not recorded yet |
 | Windows ARM64 | AArch64 | `runtime/tools/build_windows.sh --arch aarch64` | links; has not been run |
@@ -82,8 +98,13 @@ those.
 | `arch/` | instruction translators | know a host |
 | `engine/shadow/` | the shadow translation engines, host primitives behind a table of callbacks | |
 | `host/<os>/` | everything that depends on a host (`posix`, `linux`, `darwin`, `win32`) | hold Linux semantics |
-| `worker/` | one file per worker build that assembles a guest process | |
-| `cli/`, `display/` | the macOS `vmia` command and its Wayland compositor | be part of a worker |
+| `worker/` | one file per host and guest architecture that assembles a guest process from a `RunSpec` | read the command line or the environment |
+| `cli/` | the `vmia` command: `command.c` parses the arguments into a `RunSpec` (`core/instance/run_spec.h`), the same on every host | know a host |
+| `display/` | the macOS Wayland compositor | be part of a worker |
+
+The command line is being made one program on every host (`runtime/refactor/31-cli.md`): the
+Linux build is there; the macOS and Windows builds still have their own launchers (`elfrun`,
+`cli/vmia.c`) and read `ELFRUN_*` variables until their step.
 
 `runtime/sources.txt` lists every compilation unit; a new `.c` file must be added there.
 `tools/check_layout.sh` enforces the include directions above.
@@ -103,7 +124,7 @@ sh tests/core/run.sh /tmp/unit               # core unit tests alone
 
 - Most checks beyond the unit tests need zig 0.15.2 (`pip install ziglang==0.15.2`, then
   `ZIG=.../ziglang/zig`), which cross-compiles the macOS and Windows workers and builds the guest
-  test programs. Set `ELFRUN_TEST_ROOTFS=/tmp/alpine` for the guest checks.
+  test programs. Set `VMIA_TEST_ROOTFS=/tmp/alpine` for the guest checks.
 - Checks that run the Windows worker (S, N, M) need wine and are skipped without it.
 - Performance: `tests/perf/README.md`; committed runs are in `tests/perf/results/`. Report a
   performance change as a ratio to native from an interleaved run, with the machine it ran on.
@@ -127,6 +148,7 @@ sh tests/core/run.sh /tmp/unit               # core unit tests alone
 
 - Process creation is the slowest thing the runtime does (fork about 10×, fork+exec about 20×
   native on Linux); shell-heavy workloads show it.
-- A snapshot is refused while the instance has a FUSE mount, and without `ELFRUN_CPU`.
+- A snapshot is refused while the instance has a FUSE mount, another process or an AF_UNIX socket,
+  and of a guest that sees the host's own CPU (`--cpu host`) unless `vmia snapshot --same-cpu`.
 - The guest runs with the invoking user's permissions. The Linux worker is for trusted programs;
   it is not a security boundary.

@@ -41,10 +41,13 @@ typedef struct {
     bool all;   // ps -a
     bool force; // rm -f
 
-    // snapshot: the file to write, and whether the instance ends once it is published.
+    // snapshot: the file to write, whether the instance ends once it is published, and whether
+    // the snapshot may be one that only resumes on a CPU like this one (an instance that is shown
+    // the host's own CPU has no other).
     // compile: the executable to write.
     const char *output;
     bool exit_after;
+    bool same_cpu;
 
     // compile: the executable to start from (NULL for the running one), and what it is to carry.
     const char *template_path;

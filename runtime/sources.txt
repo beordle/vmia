@@ -7,7 +7,7 @@
 # A line "target NAME: SECTION..." names what one program (or one set of tests) builds: build
 # scripts ask for targets (runtime_target_sources), and say how to compile, the manifest what.
 
-target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 shadow-common shadow-x86_64 linux-x86_64
+target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 shadow-common shadow-x86_64 linux-x86_64 cli cli-main
 target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-x86_64 windows-common windows-x64
 target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 shadow-common shadow-aarch64 windows-common windows-arm64
 target darwin-worker: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 shadow-common shadow-aarch64 macos-worker
@@ -65,6 +65,7 @@ core/fs/namecodec.c
 core/util/sha256.c
 core/util/debug_options.c
 core/instance/run_spec.c
+core/instance/control.c
 core/fs/builtin.c
 core/fs/kernfs.c
 core/fs/listing.c
@@ -309,6 +310,11 @@ host/darwin/unnamed.c
 [cli]
 cli/command.c
 
+# What makes the command line a program: with a host's implementation of core/instance/launch.h
+# (a worker target's sections), it is that host's `vmia`.
+[cli-main]
+cli/main.c
+
 [cli-test-support]
 core/instance/run_spec.c
 core/util/debug_options.c
@@ -368,6 +374,7 @@ worker/win32_aarch64.c
 # arch-x86_64 and shadow-x86_64: the worker and the host parts only it uses.
 [linux-x86_64]
 worker/linux_x86_64.c
+host/linux/control.c
 host/linux/memory.c
 host/linux/process_table.c
 host/linux/program.c

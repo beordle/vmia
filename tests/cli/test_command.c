@@ -251,6 +251,45 @@ static void test_settings(void) {
     CHECK_REFUSED(parse("run", "--remap", "/", "alpine", NULL), "run does not take --remap");
 }
 
+static void test_environment(void) {
+    char *caller[] = {"TERM=xterm", "HOME=/home/me", "SECRET=1", "EDITOR=vi", NULL};
+    RunSpec spec = {0};
+    RunStrings env;
+    // The guest's own, and the caller's terminal type.
+    CHECK_EQ(run_spec_environment(&spec, caller, &env), 0);
+    CHECK_EQ(env.count, 4);
+    if (env.count == 4) {
+        CHECK(!strncmp(env.items[0], "PATH=/usr/local/sbin:", 21));
+        CHECK_STR(env.items[1], "HOME=/root");
+        CHECK_STR(env.items[2], "LANG=C.UTF-8");
+        CHECK_STR(env.items[3], "TERM=xterm");
+    }
+    free(env.items);
+
+    // -e sets, passes on, replaces what is there, and is nothing for a name the caller lacks.
+    const char *settings[] = {"A=1", "EDITOR", "HOME=/work", "MISSING", "A=2"};
+    spec.env = (RunStrings){settings, 5};
+    CHECK_EQ(run_spec_environment(&spec, caller, &env), 0);
+    CHECK_EQ(env.count, 6);
+    if (env.count == 6) {
+        CHECK_STR(env.items[1], "HOME=/work");
+        CHECK_STR(env.items[4], "A=2");
+        CHECK_STR(env.items[5], "EDITOR=vi");
+    }
+    free(env.items);
+
+    spec.env_host = true;
+    CHECK_EQ(run_spec_environment(&spec, caller, &env), 0);
+    CHECK_EQ(env.count, 5);
+    if (env.count == 5) {
+        CHECK_STR(env.items[1], "HOME=/work");
+        CHECK_STR(env.items[2], "SECRET=1");
+        CHECK_STR(env.items[4], "A=2");
+    }
+    free(env.items);
+    spec.env = (RunStrings){0};
+}
+
 static void test_cpu_default(void) {
     RunSpec spec = {0};
     // Without a name, the host's own CPU; with one, the baseline a snapshot can resume on elsewhere.
@@ -265,12 +304,11 @@ static void test_cpu_default(void) {
 
 static void test_restore(void) {
     Line line = parse("restore", "--name", "web", "--root", "/srv/alpine", "--remap", "/", "--remap", "/data",
-                      "--same-cpu", "s3://bucket/app.snap", NULL);
+                      "s3://bucket/app.snap", NULL);
     CHECK_EQ(line.result, 0);
     CHECK_EQ(line.command.kind, VMIA_RESTORE);
     CHECK_STR(line.command.spec.restore, "s3://bucket/app.snap");
     CHECK_EQ(line.command.spec.remap.count, 2);
-    CHECK(line.command.spec.same_cpu);
     CHECK_EQ(line.command.spec.argv.count, 0);
     done(&line);
 
@@ -297,7 +335,11 @@ static void test_instances(void) {
     line = parse("snapshot", "--exit", "web", "/tmp/web.snap", NULL);
     CHECK_EQ(line.result, 0);
     CHECK_EQ(line.command.kind, VMIA_SNAPSHOT);
-    CHECK(line.command.exit_after);
+    CHECK(line.command.exit_after && !line.command.same_cpu);
+    done(&line);
+    line = parse("snapshot", "--same-cpu", "web", "/tmp/web.snap", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK(line.command.same_cpu && !line.command.exit_after);
     CHECK_STR(line.command.names.items[0], "web");
     CHECK_STR(line.command.output, "/tmp/web.snap");
     done(&line);
@@ -400,6 +442,7 @@ int main(void) {
     test_mounts();
     test_settings();
     test_cpu_default();
+    test_environment();
     test_restore();
     test_instances();
     test_compile_and_others();
