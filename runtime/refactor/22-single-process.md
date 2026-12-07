@@ -548,12 +548,38 @@ core 和登记不看寄存器。架构相关的全在引擎里：
 | `proc.fork-exec` | 188 | 2500 | 2534 | 2270 | 0.90 | 0.91 |
 | `proc.posix-spawn` | 148 | 2421 | 2629 | 1566 | 0.60 | 0.65 |
 
-进程内的 fork 不比宿主的写时复制 fork 慢：小进程要拷的只有碰过的页（`MmHost.untouched`）；没有它时 fork 要 6.1 ms（主线程 8 MiB 的栈整个拷贝）。posix_spawn（vfork 加 execve）省得最多：不拷贝内存，不建宿主进程。所有数字仍是原生的 10–13 倍，大头在别处（引擎、新程序的翻译）。大进程的 fork 是拷贝，和碰过的内存成正比（每 100 MB 约 10 ms），这里没有测。
+对一个静态小程序，进程内的 fork 不比宿主的写时复制 fork 慢：要拷的只有碰过的页（`MmHost.untouched`）；没有它时 fork 要 6.1 ms（主线程 8 MiB 的栈整个拷贝）。posix_spawn（vfork 加 execve）省得最多：不拷贝内存，不建宿主进程。
+
+shell 不一样。busybox sh（Alpine，动态链接的 musl）的循环，同一台机器、5 轮交错，每次迭代的 µs（中位数）：
+
+| 循环 300 次 | 普通 | 窗口，宿主 fork | 窗口，进程内 | 进程内/宿主 fork |
+| --- | --- | --- | --- | --- |
+| `/bin/busybox true`（fork 加 exec） | 2916 | 3633 | 6830 | 1.88 |
+| `(:)`（子 shell：fork、exit） | 2585 | 1982 | 3951 | 1.99 |
+
+（原生的 busybox sh 把 `/bin/busybox true` 当作不 fork 的 applet 跑，没有可比的数字。）
+
+进程内 fork 的时间去了哪里（同一循环，在 `core/task/inprocess.c` 里临时插桩，每次 fork 的平均 µs）：
+
+| 部分 | µs | 性质 |
+| --- | --- | --- |
+| `process_new`：预留分块窗口和它的表、重用一个关掉的引擎空间 | 316 | 可改：窗口的预留可以留着给下一个进程（像引擎空间一样复用） |
+| `mm_fork_copy` | 910 | 部分固有：私有内存只能拷。可改的是私有文件映射里从没写过的页（busybox 和 musl 的代码、只读数据）：pagemap 第 61 位说它们仍是文件的页，子进程可以从同一个文件再映射，而不是拷。这要求区域记下宿主的文件和偏移（今天 `GuestRegion` 只有对象） |
+| `thread_fork`、`fork_state`、CLONE_CHILD_SETTID | 9 | |
+| `start`：起宿主线程（含 1 MiB 的调度栈） | 221 | 小部分可改（线程复用） |
+| 结束：进程表、关描述符（`end_kernel`） | 110 | 固有 |
+| 结束：关引擎空间、还窗口（`release`） | 440 | 可改：同 `process_new`，复用窗口 |
+| **子进程里的翻译** | 约 2000 | **可改，最大的一块**：子进程的引擎空间是空的，fork 之后要把父进程已经翻译过的 shell 代码重新翻译一遍，exec 的程序也从零翻译；宿主 fork 的子进程继承父进程的翻译（写时复制），zygote 起的 worker 经实例共享的 bank 拿到别的进程翻译过的代码 |
+
+所以 fork 加 exec 慢一倍不是拷贝造成的：拷贝和窗口的建拆合计约 1.7 ms，子进程里重新翻译约 2 ms（总时间减去上面各部分）。
 
 还没做的（按重要性）：
 
-1. **macOS 和 Windows 的 worker**：填 `KernelInprocessOps`。macOS 先把窗口宿主从一个宿主进程一个窗口改成每个地址空间一个，再补 `MmHost.share`、`untouched`；Windows 的窗口宿主还没有（第 15.7 节）。arm64 引擎的回调已有。
-2. **翻译不共享**：每个子进程的引擎空间从零翻译（共享 bank 只有根进程的引擎有）。fork 后马上 exec 的子进程不受影响，长寿命的 fork 子进程要重新翻译父进程已经翻译过的代码。
-3. **已知差别**：`RUSAGE_SELF` 是宿主进程合计；vDSO 页只刷新一个进程的；tmpfs 节点的可写映射标记按持有者记（第 15.6 节）；一个继承来的 signalfd 读的还是创建它的进程的信号。
-4. 根进程以外的进程结束时，它占的宿主线程（每进程一个 watch 线程，按需起）在拆进程时结束；根进程（实例的 1 号进程）结束时整个宿主进程结束，和普通模式里实例随 1 号进程结束一致。
+1. **同一宿主进程里的 guest 进程共享翻译**（上面最大的一块）。今天实例共享的 bank（`X86SharedBanks`，`engine/shadow/x86_64.h`；refactor/27-shared-translations.md）只给宿主进程打开的第一个引擎空间（`shared_banks_take`）。计划：
+   - 每个引擎空间都加入实例共享的 bank：bank 的头和分配今天按宿主进程记，改成按引擎空间记（各空间各自的 `X86CodeSpace` 和共享区的游标），跨宿主进程用的锁字和索引（`code_share_area`）照旧；窗口模式翻译出的代码只用 GS 里的窗口基址和 guest 地址，和是哪个窗口无关，同一种窗口（同样的分块大小）的空间可以共用。
+   - 这样 exec 出来的程序（busybox、musl）和 fork 的子进程在映像代码上直接用已有的翻译，和 zygote 起的 worker 今天一样；私有的（JIT、可写页上的）代码仍各自翻译。
+   - 再进一步：fork 时让子进程的引擎空间从父进程的翻译开始（拷贝父空间的查找表、bank 只读共用，写时各自），省掉 fork 后不 exec 的子 shell 的重新翻译。
+2. **fork 的拷贝**：私有文件映射里没写过的页从文件再映射（区域记下宿主文件和偏移，pagemap 第 61 位挑出仍是文件页的）；窗口的预留和引擎空间一样复用，省掉 `process_new` 和 `release` 的大部分。
+3. **macOS 和 Windows 的 worker**：填 `KernelInprocessOps`。macOS 先把窗口宿主从一个宿主进程一个窗口改成每个地址空间一个，再补 `MmHost.share`、`untouched`；Windows 的窗口宿主还没有（第 15.7 节）。arm64 引擎的回调已有。
+4. **已知差别**：`RUSAGE_SELF` 是宿主进程合计；vDSO 页只刷新一个进程的；tmpfs 节点的可写映射标记按持有者记（第 15.6 节）；一个继承来的 signalfd 读的还是创建它的进程的信号。
 5. 窗口模式下已有、和本节无关的问题（`30a0bfc` 上就有）：`lea disp(%rsp), %rsp` 翻译错，之后的 `pop` 以 #SS 结束（宿主报 SIGBUS）。最小复现是一个静态程序执行 `push $42; sub $8, %rsp; lea 8(%rsp), %rsp; pop %rax`；`/usr/local/bin/python3.13`（BOLT 过的非 PIE 程序，`visit_decref` 里有这条指令）在窗口模式下直接跑就以 SIGBUS 结束，`bash -c 'python3 ...'` 按 PATH 先找到它。`arch/x86_64/window.c` 对 LEA 只特殊处理了 `lea r, [rsp+…]`（r 不是 RSP，`emit_lea_from_rsp`）和 `lea rsp, [r+disp]`（r 不是 RSP，`emit_rsp_fast`），`lea rsp, [rsp+disp]` 落进 `emit_rsp_value` 的通用路径。按契约，基于 RSP 的地址计算在宿主地址上照原样做就对（和 push/pop 一样），所以 `lea rsp, [rsp+disp]`（没有 index）应该原样发出（`X86_WINDOW_PLAIN`）。翻译器的修正另做，并更新 `test_digest`。
