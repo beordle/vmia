@@ -599,4 +599,25 @@ as exactly one host process (the process tree of the launched pid, walked throug
 and a single-process `vmia snapshot` against a named in-process instance; `--egress deny` and the
 SOCKS5 fixture of the net tests; loopback, `AF_UNIX` and `SCM_RIGHTS` between guest processes of
 the one host process; the exit status, by `exit` and by a signal; ^Z and `fg` on a terminal
-(`pty_expect.py`). `tests/core/test_broker.c`: the in-process transport over a fake host.
+(`pty_expect.py`). `tests/core/test_broker_role.c`: the in-process transport over a fake host.
+
+### 13.5 What was built
+
+- core: `core/instance/broker_role.{h,c}` (`KernelBroker`, the table of 13.1, and
+  `kernel_broker_inprocess_install`); `Instance.broker`. The role's dial lock is a spin lock of
+  its own (each hold is a few nonblocking socket calls), in place of Windows' SRW lock.
+- Linux: the broker process takes the role; `linux_broker_start_inprocess` runs it on a thread
+  in window mode with in-process fork. `HostProc.job_stopped` calls `linux_broker_first_stopped`
+  (the broker process's `SIGCHLD`, or the thread's eventfd). In window mode the first process's
+  control thread answers at the name with a thread per client, so a client that says nothing is
+  in nobody's way (it is let go after 30 seconds).
+- Windows x64: the broker takes the role (compiled: checks C, D, W).
+- Measured: the busybox sh of 13.4 ran as 2 host processes in window mode before (the broker and
+  the worker), 1 after; 5 in normal mode, before and after.
+- Not changed: the macOS supervisor (it has no `KernelInstanceShared` yet, section 10) and the
+  Windows launcher's lifetime (it waits for its first worker). iOS has no worker yet: what it
+  needs is the in-process transport as built here (its `KernelBrokerHost` is `dup` and `close`,
+  its thread waits with `poll` or kqueue), no shell or terminal to follow, and no control name
+  unless the app gives one.
+- Known: in window mode five tests/net cases about internet sockets shared within one host
+  process fail, as they did with the broker process (90-known-defects.md).

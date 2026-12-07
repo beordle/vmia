@@ -544,7 +544,7 @@ core 和登记不看寄存器。架构相关的全在引擎里：
 - 引擎：`x86_shadow_thread_fork`、`x86_shadow_close`、`x86_shadow_rebind`、`x86_shadow_fork_space`；每个引擎空间都用实例共享的翻译（下面"共享翻译"）；`aarch64_shadow_thread_fork`、`aarch64_shadow_close`、`aarch64_shadow_rebind`（`tests/arch/aarch64/engine_fork.c`，qemu-aarch64 的三种 CPU）；`LinuxEngine.fork`/`close`，关掉的引擎空间（连同它的代码 bank 预留）给下一个进程复用；故障处理先看出故障的线程自己的空间。
 - 宿主：Linux 的窗口宿主有 `share`（`mremap` 旧长度 0）、`untouched`（`/proc/self/pagemap`）、`release`；macOS 的窗口宿主有 `release`（只编译过）。信号：多进程时宿主全部捕获，终端的信号记在登记上由 relay 交给每个进程，从实例外来的给根进程。
 - worker：只填 `KernelInprocessOps`（`process_new` 等七个）；vfork 子进程的 `_exit` 和被杀用 `kernel_vfork_exit`；多进程时不起 zygote；快照在登记里多于一个进程时拒绝。`ELFRUN_WINDOW_FORK=host` 保留宿主 fork 作对比。普通模式（没有窗口）的路径没有变：fork 仍是宿主的写时复制 fork。
-- 测试：`tests/linux/inprocess.c`（原生、宿主 fork、分块和线性窗口各跑一遍）：fork 加 wait、私有和 `MAP_SHARED` 内存、fork 加 exec 经管道、posix_spawn 和 vfork、双向信号、SIGKILL 和 SIGTERM 杀带线程的子进程、子进程的故障、带线程的 `exit_group`、48 个子进程各带一个孙进程、三进程管道；`spawn.c`、busybox sh 和 bash 的管道、命令替换、子 shell、被杀的后台任务也在窗口模式下跑（`shadow-inprocess-*`）。strace 确认这些运行里除了 broker 和第一个 worker 没有别的宿主 fork。
+- 测试：`tests/linux/inprocess.c`（原生、宿主 fork、分块和线性窗口各跑一遍）：fork 加 wait、私有和 `MAP_SHARED` 内存、fork 加 exec 经管道、posix_spawn 和 vfork、双向信号、SIGKILL 和 SIGTERM 杀带线程的子进程、子进程的故障、带线程的 `exit_group`、48 个子进程各带一个孙进程、三进程管道；`spawn.c`、busybox sh 和 bash 的管道、命令替换、子 shell、被杀的后台任务也在窗口模式下跑（`shadow-inprocess-*`）。strace 确认这些运行里除了 broker 和第一个 worker 没有别的宿主 fork。之后 broker 也成了这个宿主进程里的一个线程（13-broker.md 第 13 节）：一个实例就是一个宿主进程，`shadow-inprocess-window-one-host-process` 沿 `/proc` 的父进程链数出来（之前是 2 个：broker 和 worker）。
 
 共享翻译之前（`834c241`）的测量（`tests/perf/micro.c` 的 `proc.*`，静态 musl，`-b 1000`；4 核虚拟机，5 轮交错：原生、普通模式、分块窗口加宿主 fork（`ELFRUN_WINDOW_FORK=host`）、分块窗口加进程内 fork；中位数，µs）：
 
