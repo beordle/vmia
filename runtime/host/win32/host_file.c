@@ -745,6 +745,7 @@ const KernelSnapshotFileKind windows_file_snapshot_kinds[2] = {
 
 const KernelFileOps windows_file_ops = {
     .concurrent = 1,
+    .host_identity = 1,
     .atomic_position = file_atomic_position,
     .scope = KSCOPE_DESCRIPTION,
     .fork_prepare = file_fork_prepare,

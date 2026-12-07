@@ -89,14 +89,14 @@ Linux x86-64，这台容器，各两轮：
 
 小程序几乎不变：映像本来就小，省下的拷贝和多出的一次 broker 往返相当。
 
-## 8. 直接映射文件的页（Linux）
+## 8. 直接映射文件的页
 
 上面的做法每个实例都把整个映像拷进一个内存对象：一个 10 GB 的 ELF，启动时就读满 10 GB；拷出来的页是匿名的共享内存（memfd），宿主内存紧时丢不掉，没有 swap 就一直占着；两个实例运行同一程序就是两份。Linux 内核自己装 ELF 时不拷贝：每个段直接私有映射文件的页，用到哪页读哪页，没写过的页就是文件的页缓存，所有进程、所有实例共用，宿主可以随时丢掉再读。
 
 现在宿主能这样做的地方，装载器也这样做（`core/mm/image.c`，"The direct way"，`kernel_image_fill` 先试它）。条件：
 
-- 宿主能按 guest 的页私有映射文件（`MmHost.file_granule` 整除页大小：Linux 4 KB；Windows 是 64 KB，做不到，见下）；
-- 文件的字节是某个宿主文件的（`KernelFileOps.backing`：宿主文件就是它自己，从 0 起；tmpfs、imagefs 的文件没有，照旧拷贝）；
+- 宿主能按 guest 的页私有映射文件（`MmHost.file_granule` 整除页大小：Linux 4 KB；Windows 是 64 KB，见 8.2）；
+- 文件的字节是某个宿主文件的（`KernelFileOps.backing`：宿主文件就是它自己，从 0 起；imagefs 的文件是包文件从它的数据起，见 8.1；tmpfs 的文件没有，照旧拷贝）；
 - 每个段在文件里和在内存里落在页内同一位置（ELF 规范保证，链接器总是这样排）；
 - 文件还是装载器计划时的那个（stat 不变）。
 
@@ -116,8 +116,19 @@ Linux x86-64，这台容器，各两轮：
 
 一个 python 进程（`smaps_rollup`）：Pss_Shmem 9.6 → 6.4 MB，Pss_File 1.6 → 4.6 MB：3 MB 从丢不掉的共享内存变成了文件页。
 
-**还没有的**（计划）：
+### 8.1 包里的 ELF（imagefs）
 
-- **imagefs 里的 ELF**：包文件本身是宿主文件，imagefs 给出"包文件，从这个文件的数据起"（`backing`），打包工具让 ELF 的数据从 64 KB 边界开始（Linux、macOS 只需要 4 KB，64 KB 同时满足 Windows），后面留出装载跨度所需的余量。在 Ubuntu 加 wine 的 rootfs 上量过：867 个 ELF、531 MB，只对 ELF 按 64 KB 对齐多约 27 MB（13 GB 的 0.2%）。
-- **Windows**：文件视图的偏移和地址都要 64 KB 对齐，ELF 的段只按 4 KB 对齐，不能逐段映射。对包里按 64 KB 对齐的 ELF，整个 ELF 映射成一个写时复制视图（起点和基址都对齐），文件位置与地址一致的段（代码、只读数据）就在原地；不一致的段（通常只有可写数据段，错开一页）把字节复制到正确地址，再清零 `.bss`。在同一个 rootfs 上，≥ 512 KB 的 91 个 ELF 有 98.8% 的字节可以原地映射。宿主目录里的 ELF 在 Windows 上照旧拷贝（或以后用映像缓存）。
+包文件本身是宿主文件。imagefs 的文件给出"包文件，从这个文件的数据起"（`KernelFileOps.backing`：句柄、偏移、包的长度），装载器就像对宿主文件一样映射它。打包工具（`runtime/tools/pack_rootfs.py`，`mapped_room`）让 ≥ 512 KB 的 ELF 的数据从 64 KB 边界开始（Linux、macOS 只需要 4 KB，64 KB 同时满足 Windows），后面留出 Windows 视图所需的余量（零），其他文件照旧紧挨着放。格式不变（仍是平坦的 ELFROOT3，记录里的偏移说明字节在哪），旧包照样能读，只是不对齐的 ELF 走拷贝。在 Ubuntu 加 wine 的 rootfs 上量过：867 个 ELF、531 MB，只对 ELF 按 64 KB 对齐多约 27 MB（13 GB 的 0.2%）。
+
+一个 stat 只有在它就是宿主文件自己的 stat 时，才在所有实例里都指同一份字节（`KernelFileOps.host_identity`）：imagefs 文件的 stat 是包里记录的，两个不同的包可以有相同的 stat，所以包里的映像不是持久的（不进 30 的翻译缓存），只在本实例里共享。
+
+### 8.2 Windows：整个 ELF 一个视图
+
+Windows 的文件视图偏移和地址都要 64 KB 对齐（`MmHost.file_granule` = 64 KB），ELF 的段只按 4 KB 对齐，不能逐段映射。装载器（`map_view`）对包里按 64 KB 对齐的 ELF，从映像起点映射一个写时复制视图，覆盖到最后一个"文件位置与地址一致"的段之后的 64 KB 边界（不超过装载跨度）：代码、只读数据就在原地；不一致的段（通常只有可写数据段，错开一页）把字节复制到正确地址；视图在 `.bss`、文件末尾之后、复制段的空隙里露出的别的字节（包里下一个文件的）清零。视图之外是调用者放好的零页。Windows 的 mounts 把包做成一个可继承的 `PAGE_EXECUTE_READ` section 并一直开着（`KernelImageFs.host_file`）；做不成时退回只读 section，ELF 照旧拷贝。在同一个 rootfs 上，≥ 512 KB 的 91 个 ELF 有 98.8% 的字节可以原地映射。
+
+在 wine 下核对过：包里的 musl（`ld-musl-x86_64.so.1`，655 KB）和 busybox（794 KB）都走视图，busybox 在 guest 里 exec 后正常运行；wine 冒烟测试结果与改动前相同。命令行给的第一个程序是 Windows 宿主文件（launcher 按宿主路径打开），宿主目录里的 ELF 在 Windows 上照旧拷贝：文件长度一般不到视图要的 64 KB 边界，section 不能超出文件。
+
+**还没有的**：
+
 - **macOS**：Apple 芯片上跑的是 aarch64 引擎和另一条装载路径（`host/darwin/fixed_native.c`），16 KB 页，要另接。
+- **包内压缩**：把要映射的部分之外的数据压缩，是格式的另一次升级，与此无关。
