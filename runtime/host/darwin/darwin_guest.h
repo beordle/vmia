@@ -96,7 +96,7 @@ int darwin_guest_file(int fd);
 int darwin_guest_lower_file(int fd);
 int darwin_guest_trace_fd(void);
 int darwin_guest_root_device_status(uint64_t *status);
-int64_t darwin_guest_map_shared_object(const struct MmSource *source, uint64_t offset, uint64_t size);
+int64_t darwin_guest_map_shared_object(const struct MmSource *source, uint64_t offset, uint64_t size, unsigned protection);
 int darwin_linux_errno(int error);
 
 #endif

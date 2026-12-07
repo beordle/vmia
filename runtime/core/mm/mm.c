@@ -204,6 +204,10 @@ int mm_record_protect(GuestMemory *memory, uint64_t start, uint64_t size, unsign
     return record(memory, start, size, RECORD_FLAGS, access, GUEST_READ | GUEST_WRITE | GUEST_EXEC, no_object, 0);
 }
 
+int mm_record_restrict(GuestMemory *memory, uint64_t start, uint64_t size, unsigned restrictions) {
+    return record(memory, start, size, RECORD_FLAGS, restrictions, restrictions, no_object, 0);
+}
+
 // What `region` takes from the layout: a shared mapping takes the whole granules it touches (mm.h).
 static uint64_t taken_start(GuestRegion region) {
     return region.permissions & GUEST_SHARED ? region.start.value & ~(MM_GRANULE - 1) : region.start.value;
@@ -596,6 +600,7 @@ int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t p
     unsigned permissions = guest_permissions(protection);
     if (permissions && touches(memory, start, size, GUEST_NO_ACCESS)) return -LINUX_EACCES;
     if ((permissions & GUEST_WRITE) && touches(memory, start, size, GUEST_SHARED_NO_WRITE)) return -LINUX_EACCES;
+    if ((permissions & GUEST_EXEC) && touches(memory, start, size, GUEST_NO_EXEC)) return -LINUX_EACCES;
     exec_invalidate(start, (size_t)size);
     int error = space->host->protect(space, start, size, mm_host_access(permissions));
     if (error) return error;
