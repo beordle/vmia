@@ -134,6 +134,7 @@ against a predicted one, say):
 | `io.walk-mt` | four threads of one process each run `io.walk`'s `nftw` over the same tree at once (ns per entry of all walks together, pinned to all CPUs): whether the path calls of one process run in parallel; a runtime that does not serialize them reports about a quarter of `io.walk` |
 | `io.walk-image` | `io.walk` of a tree made when the bench root is built (`micro -m`), with the root declared immutable for the run (`ELFRUN_ROOT_CACHE=immutable`: read-only, names and stats from memory, `runtime/core/fs/indexfs.h`; native runs it in the bench root, other comparators are n/a): what a walk costs when no host call is needed |
 | `io.walk-overlay` | `io.walk` with the root an overlay: the bench root as its lower layer over an empty upper layer for each run (`ELFRUN_ROOT_UPPER`; native runs it in the bench root, other comparators are n/a): the overlay's lookups and their caching (`runtime/core/fs/overlayfs.h`) |
+| `io.walk-mt-overlay`, `io.walk-mt-image` | `io.walk-mt` in the overlay root and in the immutable root (the tree `io.walk-image` walks): whether the overlay's and the index's lookups of one process run in parallel |
 
 Under vmia with `ELFRUN_ROOT`, under gVisor (through its gofer) and in Firecracker (a virtio block
 device) the path differs per comparator by design; that difference is what the cases show.
@@ -374,7 +375,8 @@ host). It builds the Linux worker and runs `bench.py gate`: a fixed subset that 
 minute, native and vmia only, `--repeat 5`:
 
 `start.static`, `sys.getpid`, `sys.pipe-rw`, `proc.fork-exit-wait`,
-`mem.page-fault`, `cpu.fib`, `cpu.dispatch`, `mem.forks-static` (PSS per process).
+`mem.page-fault`, `cpu.fib`, `cpu.dispatch`, `mem.forks-static` (PSS per process), `io.walk`,
+`io.walk-mt`.
 
 It compares each **ratio to native** (not absolute time, so the baseline holds across machines of
 the same kind) with `baseline/linux-x86_64.json`:
@@ -383,6 +385,17 @@ the same kind) with `baseline/linux-x86_64.json`:
   cannot fail on a 30 ns wobble): **fail**, after one retry of that case;
 - ratio > 1.25 × baseline: reported as a warning;
 - ratio < 0.6 × baseline: reported, suggesting `bench.py gate --update` to take the improvement in.
+
+A case that runs another one's work on several threads of one process is also held to that case
+(`workloads.GATE_SCALING`): `io.walk-mt`'s four walkers must take at most half of `io.walk`'s time
+per entry under vmia (`runtime/refactor/29-host-files.md`, 7.2a), that is a speedup of 2. A host
+whose own kernel does not get there (on the 4-core VM of the baseline, native `io.walk-mt` is only
+about 1.2 times as fast per entry as native `io.walk`: the walkers contend in the host's dcache)
+cannot show it under vmia either, so the speedup needed is the smaller of 2 and native's, divided
+by the warning margin (1.25) for noise; below it the gate fails, after one retry of both cases.
+This catches path calls of one process that serialize again (before 7.2a, a mounted file system
+that was not `KernelFsOps.concurrent` made every path call of the process take the tables alone:
+`io.walk-mt` was then slower per entry than `io.walk`).
 
 The thresholds are deliberately generous: the gate's job is to stop a change that doubles a cost,
 not to resolve 5%. Finer comparisons are what the full run and its report are for. `--update`

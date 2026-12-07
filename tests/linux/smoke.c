@@ -587,6 +587,54 @@ static void check_external(void) {
     report("external-gone", !exists("/ext/a/f") && errno == ENOENT, "/ext/a/f after the host renamed it");
 }
 
+// Threads of one process use the overlay at once (core/fs/overlayfs.h, "Threads"): each opens the
+// same file of the lower layer for writing, which copies it and its directory up, makes files of its
+// own and one they share in a directory only the lower layer has, and walks and lists beside it.
+enum { OVERLAY_THREADS = 4, OVERLAY_ROUNDS = 25 };
+
+static void *overlay_worker(void *argument) {
+    intptr_t self = (intptr_t)argument, failed = 0;
+    char path[64], text[8];
+    for (int round = 0; round < OVERLAY_ROUNDS && !failed; ++round) {
+        int fd = open("/opt/g", O_RDWR);
+        failed |= fd < 0 || pread(fd, text, sizeof(text), 0) != 1 || text[0] != 'g';
+        if (fd >= 0) close(fd);
+        snprintf(path, sizeof(path), "/var/t%d-%d", (int)self, round);
+        failed |= !write_file(path, O_CREAT | O_EXCL, "t");
+        fd = open("/var/shared", O_WRONLY | O_CREAT, 0644);
+        failed |= fd < 0;
+        if (fd >= 0) close(fd);
+        struct stat status;
+        failed |= stat("/usr/lib/a", &status) != 0 || stat("/opt/deep/f", &status) != 0 || stat(path, &status) != 0;
+        failed |= count_entries("/var") < 4 || count_entries("/opt") < 4;
+    }
+    return (void *)failed;
+}
+
+static void check_overlay_threads(void) {
+    pthread_t threads[OVERLAY_THREADS];
+    int started = 0, failed = 0;
+    for (intptr_t i = 0; i < OVERLAY_THREADS; ++i)
+        started += !pthread_create(&threads[i], NULL, overlay_worker, (void *)i);
+    for (int i = 0; i < started; ++i) {
+        void *result;
+        failed |= pthread_join(threads[i], &result) || result;
+    }
+    // Every thread's files, and the shared one once; then the directory as it was.
+    int count = count_entries("/var"), removed = 0;
+    for (int self = 0; self < OVERLAY_THREADS; ++self)
+        for (int round = 0; round < OVERLAY_ROUNDS; ++round) {
+            char path[64];
+            snprintf(path, sizeof(path), "/var/t%d-%d", self, round);
+            removed += !unlink(path);
+        }
+    removed += !unlink("/var/shared");
+    report("overlay-threads", started == OVERLAY_THREADS && !failed && !strcmp(contents("/opt/g"), "g") &&
+                                  count == 2 + 1 + 1 + OVERLAY_THREADS * OVERLAY_ROUNDS &&
+                                  removed == 1 + OVERLAY_THREADS * OVERLAY_ROUNDS && count_entries("/var") == 3,
+           "threads copy up, create, walk and list at once");
+}
+
 // What a child changes in the overlay, the parent sees at once, though it resolved the same paths
 // before, stands in a directory only the lower layer had, and holds that directory open.
 static int child_copies_up(void) { return !write_file("/opt/deep/new", O_CREAT | O_EXCL, "new"); }
@@ -659,6 +707,7 @@ static void check_overlay(void) {
     report("overlay-sticky-copy-up",
            write_file("/var/tmp/f", O_CREAT | O_EXCL, "f") && !strcmp(contents("/var/tmp/f"), "f"),
            "the first file in /var/tmp (01777)");
+    check_overlay_threads();
     check_overlay_children();
     // The network identity's /etc/hostname is mounted over the overlay, read-only.
     errno = 0;
