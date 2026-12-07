@@ -2,52 +2,12 @@
 
 .text
 
-// Save guest registers into AArch64ThreadState pointed to by x28.
-// Expects guest x16 already saved in [x28, #FN_SCRATCH0] and guest x17 in [x28, #FN_SCRATCH1].
-// Preserves x28 (state) and x27 (fixed_bias). Does not modify x26 (caller arg).
-.macro fn_save_guest
-    stp x0, x1, [x28, #(FN_SAVED_X + 0 * 8)]
-    stp x2, x3, [x28, #(FN_SAVED_X + 2 * 8)]
-    stp x4, x5, [x28, #(FN_SAVED_X + 4 * 8)]
-    stp x6, x7, [x28, #(FN_SAVED_X + 6 * 8)]
-    stp x8, x9, [x28, #(FN_SAVED_X + 8 * 8)]
-    stp x10, x11, [x28, #(FN_SAVED_X + 10 * 8)]
-    stp x12, x13, [x28, #(FN_SAVED_X + 12 * 8)]
-    stp x14, x15, [x28, #(FN_SAVED_X + 14 * 8)]
-    ldp x0, x1, [x28, #FN_SCRATCH0]
-    stp x0, x1, [x28, #(FN_SAVED_X + 16 * 8)]
-    str x19, [x28, #(FN_SAVED_X + 19 * 8)]
-    stp x20, x21, [x28, #(FN_SAVED_X + 20 * 8)]
-    stp x22, x23, [x28, #(FN_SAVED_X + 22 * 8)]
-    stp x24, x25, [x28, #(FN_SAVED_X + 24 * 8)]
-    stp x29, x30, [x28, #(FN_SAVED_X + 29 * 8)]
-    mov x0, sp
-    mrs x1, nzcv
-    mrs x2, fpcr
-    mrs x3, fpsr
-    stp x0, x1, [x28, #FN_SAVED_SP]
-    stp x2, x3, [x28, #FN_SAVED_FPCR]
-    add x0, x28, #FN_SAVED_V
-    stp q0, q1, [x0, #(0 * 16)]
-    stp q2, q3, [x0, #(2 * 16)]
-    stp q4, q5, [x0, #(4 * 16)]
-    stp q6, q7, [x0, #(6 * 16)]
-    stp q8, q9, [x0, #(8 * 16)]
-    stp q10, q11, [x0, #(10 * 16)]
-    stp q12, q13, [x0, #(12 * 16)]
-    stp q14, q15, [x0, #(14 * 16)]
-    stp q16, q17, [x0, #(16 * 16)]
-    stp q18, q19, [x0, #(18 * 16)]
-    stp q20, q21, [x0, #(20 * 16)]
-    stp q22, q23, [x0, #(22 * 16)]
-    stp q24, q25, [x0, #(24 * 16)]
-    stp q26, q27, [x0, #(26 * 16)]
-    stp q28, q29, [x0, #(28 * 16)]
-    stp q30, q31, [x0, #(30 * 16)]
-.endm
+// fn_save_guest: shadow_abi.h.
 
 // Restore guest registers from x28 (AArch64ThreadState) and jump to shadow PC in x26.
 .p2align 2
+.globl FN_SYM(aarch64_shadow_restore_and_go)
+FN_SYM(aarch64_shadow_restore_and_go):
 L_fn_restore_and_go:
     add x0, x28, #FN_SAVED_V
     ldp q0, q1, [x0, #(0 * 16)]

@@ -80,6 +80,25 @@ _Static_assert(offsetof(AArch64ShadowPage, generation) == FN_PAGE_GEN, "FN_PAGE_
 _Static_assert(offsetof(AArch64ShadowPage, lookup_gen) == FN_PAGE_LOOKUP_GEN, "FN_PAGE_LOOKUP_GEN");
 _Static_assert(offsetof(AArch64ShadowPage, immutable) == FN_PAGE_IMMUTABLE, "FN_PAGE_IMMUTABLE");
 
+// The guest's registers while its thread runs in the threaded tier (arch/aarch64/threaded.h), not
+// in the host's: x[31] reads as zero, sp as saved_sp (the host address of the guest's stack in a
+// window), nzcv as saved_nzcv. A thread's registers are here while `active`, and in saved_x and
+// the rest (as for translated code) whenever the tier calls out of it (aarch64_threaded_save).
+typedef struct {
+    uint64_t x[32];
+    uint64_t sp, nzcv, fpcr, fpsr;
+    _Alignas(16) unsigned char v[32][16];
+    // The guest pc: the next one to run once the tier leaves, or the engine enters it
+    // (aarch64_shadow_enter_locked); the instruction's own while it may fault or trap.
+    uint64_t pc;
+    // The exclusive monitor (LDXR, STXR as a compare-and-swap): the host address of the open
+    // access (0: none), how many bytes (16: a pair of 64-bit registers), and what it read.
+    uintptr_t monitor;
+    unsigned monitor_size;
+    uint64_t monitor_value[2];
+    int active;
+} AArch64ThreadedRegs;
+
 typedef struct AArch64ThreadState {
     uint64_t virt_x[4]; // guest x18, x26, x27, x28
     uint64_t tls;
@@ -133,6 +152,9 @@ typedef struct AArch64ThreadState {
     // Protected by the engine lock: the code space of the instance's shared banks the thread
     // translates shared units into (engine/shadow/aarch64.c, "Shared translations").
     ShadowCodeSpace shared_space;
+    // The thread's registers in the threaded tier (arch/aarch64/threaded.h), when its engine runs
+    // that (no code is generated); unused by translated code.
+    AArch64ThreadedRegs threaded;
 } AArch64ThreadState;
 
 // The guest's stack pointer, a guest address (in a window, saved_sp is the host's), which whatever
