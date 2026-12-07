@@ -18,6 +18,7 @@ from go_fixtures import GO_ENV, GO_WORKLOADS, fixture_path as go_fixture_path
 from macos_x64_wine import cold_start_timeout
 from provenance import REPOSITORY, clean_revision, finished_run
 from serial_probe import check_serial_hardware, check_serial_pair, check_serial_pty
+from backends import windows_run
 from suite import CrossOver, check_windows_isolation, check_x86_generated_code, check_x86_red_zone
 from suite import check_x86_static, clean_environment, clean_instances, expect, file_sha256, run, start_instance
 
@@ -380,7 +381,9 @@ def build_fixtures(directory, architecture, zig):
         print(f'Built {output}', flush=True)
 
 
-def command_for(args, binary, case):
+def command_for(args, binary, case, options=(), root=None):
+    """The words that run `binary` on the platform. `options` and `root` are for the Windows
+    launcher alone: options of `vmia run`, and a host directory to be the guest's root."""
     platform = args.platform
     if platform in NATIVE:
         return [binary]
@@ -391,7 +394,7 @@ def command_for(args, binary, case):
         return [args.worker, 'run', '--rootfs', binary.parent, '/' + binary.name]
     worker = (CrossOver(args.crossover_wine, args.crossover_bottle, args.worker)
               if platform == 'windows-crossover' else args.worker)
-    return [worker, 'run', binary]
+    return windows_run([worker], binary, options, root)
 
 
 def run_macos_instance_probe(launcher, binary, case, environment):
@@ -441,13 +444,8 @@ def check_case(args, name, case, binary):
     else:
         environment = clean_environment(**(GO_ENV if name in GO_WORKLOADS else {}))
         if name in GO_WORKLOADS and args.platform.startswith('windows-'):
-            for key, value in GO_ENV.items():
-                command[-1:-1] = ['--env', f'{key}={value}']
-        if args.platform.startswith('windows-') and name == 'process.fork-exec':
-            directory = str(binary.parent)
-            if args.platform == 'windows-crossover':
-                directory = 'Z:' + directory.replace('/', '\\')
-            command[-1:-1] = ['--mount', f'/baseline={directory}', '--argv0', f'/baseline/{binary.name}']
+            command = command_for(args, binary, case, options=[
+                word for key, value in GO_ENV.items() for word in ('-e', f'{key}={value}')])
         if args.platform == 'macos-arm64' and name in ('fd.epoll-eventfd', PIPE_WAKE, 'objects.scm-tmpfs',
                                                       'process.waitid-events', 'process.wait-owner', 'process.wait-inline',
                                                       'process.inline-sigchld',
@@ -487,8 +485,7 @@ def check_case(args, name, case, binary):
         elif args.platform.startswith('windows-') and case.windows_host_scratch:
             with tempfile.TemporaryDirectory(prefix='baseline-lock-') as temporary:
                 (Path(temporary) / 'tmp').mkdir()
-                root = 'Z:' + temporary.replace('/', '\\') if args.platform == 'windows-crossover' else temporary
-                command[-1:-1] = ['--mount', f'/={root}', '--env', 'TMPDIR=/tmp']
+                command = command_for(args, binary, case, options=['-e', 'TMPDIR=/tmp'], root=Path(temporary))
                 result = run([*command, *case.arguments], environment=environment, timeout=case.timeout,
                              start_new_session=os.name == 'posix')
         else:

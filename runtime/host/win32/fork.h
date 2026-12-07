@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_WINDOWS_FORK_H
 
 // fork on Windows, which cannot copy a process: the parent writes a snapshot of itself into an
-// unnamed section, and starts a new worker process (`elfrun --fork SECTION`) that inherits the
+// unnamed section, and starts a new worker process (`vmia.exe --fork SECTION`) that inherits the
 // section and the handles the snapshot names, and rebuilds the parent at the same addresses.
 //
 // A snapshot is a list of tagged parts. The worker chooses what goes in it (its registers, file

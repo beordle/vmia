@@ -33,6 +33,11 @@ typedef struct {
 // CONTROL_BROKEN when the state directory cannot be read.
 int instance_list(const char *state_dir, void (*each)(void *context, const InstanceListed *listed), void *context);
 
+// Prints the host's devices that an instance can be told to use (vmia device list), such as its
+// audio endpoints. Returns 0, or INSTANCE_FAILED with why on stderr; a host with none to choose
+// from says so.
+int instance_list_devices(void);
+
 // Where this user's instances keep their state when VMIA_HOME does not say, into `buffer`. Returns
 // `buffer`, or NULL when the host has no place for it.
 const char *instance_default_state_dir(char *buffer, size_t size);

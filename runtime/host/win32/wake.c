@@ -1,5 +1,5 @@
 // The Windows host's part of cross-process wake-ups (core/event/wake.h): each process that waits has a
-// named auto-reset event, elfrun-wake-<host process id>, which only its relay thread waits on;
+// named auto-reset event, vmia-wake-<host process id>, which only its relay thread waits on;
 // a notifier opens another process's event once and keeps the handle. A set event stays set until
 // the relay waits, so a wake between the relay's look and its sleep is never lost.
 
@@ -22,7 +22,7 @@ static unsigned next_slot;
 static HANDLE own;
 
 static void event_name(int64_t host, wchar_t name[WINDOWS_OBJECT_NAME_CHARS]) {
-    windows_object_name(name, L"elfrun-wake-%lld", (long long)host);
+    windows_object_name(name, L"vmia-wake-%lld", (long long)host);
 }
 
 static void event_wait(void *context, _Atomic uint32_t *word, uint32_t seen, int timeout_ms) {

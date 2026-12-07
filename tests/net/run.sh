@@ -55,9 +55,10 @@ guest() {
         command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='${WINEPREFIX:-$out/wineprefix}' WINEDEBUG=-all"
         command="$command '${WINE:-wine}' '$(windows_path "$worker")' run --egress '$setting'"
         if [ "$dns" != default ]; then command="$command --dns '$dns'"; fi
-        program=$(windows_path "$1")
+        # The program is a path of the guest: its directory is the guest's /t, over an empty root.
+        program=$1
         shift
-        command="$command '$program' $*"
+        command="$command -v '$(windows_path "$(dirname "$program")"):/t' scratch /t/$(basename "$program") $*"
         (cd "$out" && timeout 120 script -qfc "$command" /dev/null) 2>&1 </dev/null |
             tr -d '\r' | sed "s/$(printf '\033')\\[[0-9;?]*[A-Za-z]//g" >"$out/$name.out" || true
     fi

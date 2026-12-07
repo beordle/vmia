@@ -15,7 +15,7 @@
 
 enum { PIPE_BUFFER_BYTES = 64 * 1024, NAME_ATTEMPTS = 8 };
 
-// A single-instance byte pipe named \\.\pipe\LOCAL\elfrun-<pid>-<n> (LOCAL: usable inside an
+// A single-instance byte pipe named \\.\pipe\LOCAL\vmia-<pid>-<n> (LOCAL: usable inside an
 // AppContainer), both ends overlapped and not inheritable, with room for at least `room` bytes.
 // Its key (windows_file_set_pipe) is <pid, n>.
 static int host_pipe(DWORD room, HANDLE *read_end, HANDLE *write_end, uint64_t *key) {
@@ -23,7 +23,7 @@ static int host_pipe(DWORD room, HANDLE *read_end, HANDLE *write_end, uint64_t *
     for (int attempt = 0; attempt < NAME_ATTEMPTS; ++attempt) {
         wchar_t name[64];
         LONG number = InterlockedIncrement(&counter);
-        _snwprintf(name, sizeof(name) / sizeof(*name), L"\\\\.\\pipe\\LOCAL\\elfrun-%lu-%ld",
+        _snwprintf(name, sizeof(name) / sizeof(*name), L"\\\\.\\pipe\\LOCAL\\vmia-%lu-%ld",
                    GetCurrentProcessId(), number);
         name[sizeof(name) / sizeof(*name) - 1] = 0;
         HANDLE server = CreateNamedPipeW(name,

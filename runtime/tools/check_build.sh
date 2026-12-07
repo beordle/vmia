@@ -424,7 +424,7 @@ check_N() {
         skip N "python3 not found"
     elif need_zig N; then
         if sh "$runtime/tools/build_windows.sh" "$out/N/build" --zig "$zig" --engine-test >"$out/N.log" 2>&1 &&
-                ZIG="$zig" sh "$runtime/../tests/net/run.sh" wine "$out/N/build/elfrun-engine-test.exe" \
+                ZIG="$zig" sh "$runtime/../tests/net/run.sh" wine "$out/N/build/vmia-engine-test.exe" \
                     "$out/N" >>"$out/N.log" 2>&1; then
             pass N
         else
@@ -496,7 +496,7 @@ check_R() {
         return
     fi
     # M's workers when M built them (R runs after it), else its own.
-    linux=$out/M/linux/vmia windows=$out/M/windows/elfrun-engine-test.exe
+    linux=$out/M/linux/vmia windows=$out/M/windows/vmia-engine-test.exe
     if [ ! -x "$linux" ]; then
         linux=$out/R/linux/vmia
         if ! sh "$runtime/tools/build_linux.sh" "$out/R/linux" >"$out/R.log" 2>&1; then
@@ -508,7 +508,7 @@ check_R() {
     if ! command -v "${WINE:-wine}" >/dev/null 2>&1; then
         windows=
     elif [ ! -f "$windows" ]; then
-        windows=$out/R/windows/elfrun-engine-test.exe
+        windows=$out/R/windows/vmia-engine-test.exe
         need_zig R || return 0
         if ! sh "$runtime/tools/build_windows.sh" "$out/R/windows" --zig "$zig" --engine-test >>"$out/R.log" 2>&1; then
             sed 's/^/    /' "$out/R.log" | tail -n 40

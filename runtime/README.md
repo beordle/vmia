@@ -110,7 +110,7 @@ Every guest runs through the shadow engine: guest code pages are data to the hos
 In-place execution has been removed on every host ([refactor/01-engines.md](refactor/01-engines.md)). The former Unicorn backend for fixed-address ELF and its load-time AOT are archived in [archive/exec-legacy](../archive/exec-legacy/README.md).
 
 ### UDP, DNS and the Claude Code installer on macOS
-The guest reaches the network directly by default, on every host. `--egress` changes that (the Linux `vmia run`, `elfrun run` on Windows; the macOS workers still read `ELFRUN_EGRESS`): `deny` for no network, `socks5://HOST:PORT` to route external TCP and UDP through SOCKS5, or `http://HOST:PORT` to route TCP through an HTTP proxy's `CONNECT` (UDP then has no route). On macOS, `VMIA_PROXY=socks5h://127.0.0.1:1080` is the desktop app's name for the same setting. Through a proxy, the default DNS rules synthesize fake IP addresses for hostnames and send the names to the proxy. A failed proxy connection returns an error to the guest. Guest loopback and Unix sockets stay local. [Network design](refactor/10-network.md)
+The guest reaches the network directly by default, on every host. `--egress` changes that (`vmia run` on Linux and Windows; the macOS workers still read `ELFRUN_EGRESS`): `deny` for no network, `socks5://HOST:PORT` to route external TCP and UDP through SOCKS5, or `http://HOST:PORT` to route TCP through an HTTP proxy's `CONNECT` (UDP then has no route). On macOS, `VMIA_PROXY=socks5h://127.0.0.1:1080` is the desktop app's name for the same setting. Through a proxy, the default DNS rules synthesize fake IP addresses for hostnames and send the names to the proxy. A failed proxy connection returns an error to the guest. Guest loopback and Unix sockets stay local. [Network design](refactor/10-network.md)
 
 
 The network-enabled worker uses Darwin IPv4 and IPv6 UDP sockets. The Linux FD layer preserves the datagram boundary, source address and truncation semantics, and passes socket readiness to the same poll and epoll providers. Guest resolvers read the rootfs's `/etc/resolv.conf`. Use nameservers the host can reach. The live regression copies an explicit resolver configuration into a disposable rootfs.
@@ -165,7 +165,7 @@ Linux uses the same guest ABI and test ELF against the native tty driver as a re
 
 ### Host serial ports on Windows
 
-`elfrun run --serial COM7 /dev/ttyUSB0 app.elf /dev/ttyUSB0` authorizes one host COM port for the guest instance. Repeat `--serial` to attach more ports. The broker opens the authorized Win32 communications handle and duplicates it into the worker. The shared devfs publishes the guest node and the Windows FD layer handles overlapped I/O, `poll`, `epoll` and raw termios. The Win32 port stays exclusive until the last duplicate handle closes. Guest termios supports standard baud rates, framing and flow control through the host driver, with `VTIME=0` and `VMIN=0` or `1`.
+`vmia run --serial COM7 /dev/ttyUSB0 --root ROOT /app /dev/ttyUSB0` authorizes one host COM port for the guest instance. Repeat `--serial` to attach more ports. The broker opens the authorized Win32 communications handle and duplicates it into the worker. The shared devfs publishes the guest node and the Windows FD layer handles overlapped I/O, `poll`, `epoll` and raw termios. The Win32 port stays exclusive until the last duplicate handle closes. Guest termios supports standard baud rates, framing and flow control through the host driver, with `VTIME=0` and `VMIN=0` or `1`.
 
 ### Simulated USB camera
 
@@ -178,39 +178,39 @@ The simulated capture slot starts empty. On macOS ARM64, use the instance's host
 
 On Linux x86-64, `vmia device NAME camera-attach` and `vmia device NAME camera-detach` reach the instance that `vmia run --name NAME` started. Attaching publishes the guest's `/dev/video0` and its sysfs entries, then sends a kernel-subsystem `video4linux` event through netlink. The device exposes V4L2 `read()` capture of generated YUYV frames. A guest's udev service is responsible for processing rules and publishing its own userspace events.
 
-On Windows x86-64, give the runtime a named control pipe and send the same commands from a second terminal.
+On Windows x86-64 the commands are the same: name the instance and send them from a second terminal.
 
 ```powershell
-.\elfrun.exe run --control vmia-camera .\camera-client.elf
-.\elfrun.exe control vmia-camera camera-attach
-.\elfrun.exe control vmia-camera camera-detach
+.\vmia.exe run --name camera --root C:\rootfs /camera-client
+.\vmia.exe device camera camera-attach
+.\vmia.exe device camera camera-detach
 ```
 
 Unplug the camera before saving a Linux worker snapshot. The record keeps the slot's last generation and retired descriptors. The restored process starts with the slot empty and can still receive subsequent add/remove events on its existing kernel netlink subscription. Reattaching only makes a newly opened camera description usable.
 
-Build [the guest probe](../tests/elf-runtime/fixtures/usb_camera.c) as a static Linux executable for the target and put it at `/probe` in a test rootfs. Run `python3 tests/elf-runtime/usb_camera.py darwin "$build/elfrun" "$rootfs"` for hotplug, or use `linux "$build/elfrun-linux" "$rootfs"` for the on-disk snapshot round trip. Defining `VMIA_TEST_LIBUDEV` and linking the probe with libudev also exercises libudev's kernel monitor.
+Build [the guest probe](../tests/elf-runtime/fixtures/usb_camera.c) as a static Linux executable for the target and put it at `/probe` in a test rootfs. Run `python3 tests/elf-runtime/usb_camera.py darwin "$build/elfrun" "$rootfs"` for hotplug, or use `linux "$build/vmia" "$rootfs"` for the on-disk snapshot round trip. Defining `VMIA_TEST_LIBUDEV` and linking the probe with libudev also exercises libudev's kernel monitor.
 
 On Apple Silicon, install Alpine's `eudev` into the desktop rootfs at build time and pass that rootfs to `sh runtime/build_macos_app.sh VMIA.app "$alpine_rootfs"`. The builder selects the shared Darwin worker when it finds `/sbin/udevd` and seals both the daemon and its rules into the app. Each graphical launch starts its own daemon before the guest app, with an instance-local `/run/udev` and netlink namespace. The worker and rootfs run directly from the signed bundle. The daemon receives the kernel event, processes the Alpine rules, and publishes to libudev's `udev` channel. The [Qt desktop check](../tests/gui/e2e/README.md#eudev-camera-hotplug) exercises this path with two live instances and simulated cameras.
 
 ### Host audio on Windows x86-64
 
-`elfrun run --audio` connects an instance's shared `/tmp/.vmia-audio` FIFOs to the Windows default playback and capture devices through the launcher. Playback is stereo and capture is mono. Both use signed 16-bit PCM at 48 kHz. The launcher opens the microphone while the guest audio service publishes its recording marker. A packed rootfs keeps the guest's audio FIFOs in the runtime's shared tmpfs.
+`vmia run --audio` connects an instance's shared `/tmp/.vmia-audio` FIFOs to the Windows default playback and capture devices through the launcher. Playback is stereo and capture is mono. Both use signed 16-bit PCM at 48 kHz. The launcher opens the microphone while the guest audio service publishes its recording marker. A packed rootfs keeps the guest's audio FIFOs in the runtime's shared tmpfs.
 
-Start the instance with `--audio --control vmia-audio` to switch both endpoints from a second terminal.
+Start the instance with `--audio --name audio` to switch both endpoints from a second terminal.
 
 ```powershell
-.\elfrun.exe control vmia-audio audio-detach
-.\elfrun.exe control vmia-audio audio-attach
+.\vmia.exe device audio audio-detach
+.\vmia.exe device audio audio-attach
 ```
 
 While detached, the launcher closes both WinMM endpoints, discards playback at its normal rate, and provides timed silence to active microphone streams. Reattaching lets the launcher reopen the selected endpoints as the guest needs them. The guest PulseAudio connections stay open across both commands.
 
-Use `audio devices` to list the active Windows playback and capture endpoints, their IDs, and the defaults. Use the ID from the corresponding row to change one direction in a running instance. Pass `default` to return that direction to the system default. A selected endpoint remains selected across virtual detach and attach.
+Use `vmia device list` to list the active Windows playback and capture endpoints, their IDs, and the defaults. Use the ID from the corresponding row to change one direction in a running instance. Pass `default` to return that direction to the system default. A selected endpoint remains selected across virtual detach and attach.
 
 ```powershell
-.\elfrun.exe audio devices
-.\elfrun.exe control vmia-audio audio-select output "$speakerId"
-.\elfrun.exe control vmia-audio audio-select input "$microphoneId"
+.\vmia.exe device list
+.\vmia.exe device audio audio-select output "$speakerId"
+.\vmia.exe device audio audio-select input "$microphoneId"
 ```
 
 The launcher opens the replacement device before releasing the current one. It keeps the guest's PulseAudio connections open through the switch. If Windows cannot open the requested endpoint, the current route keeps running.
@@ -235,7 +235,7 @@ For the CrossOver regression, build with `runtime/tools/build_windows.sh --engin
 The [audio hotplug regression](../tests/elf-runtime/windows_audio_hotplug.py) uses `gst-launch-1.0` with the `coreelements`, `audiotestsrc`, and `pulseaudio` plugins. Install Alpine's `gstreamer-tools`, `gst-plugins-base`, and `gst-plugins-good` packages in the test rootfs. Link the three plugins into `/usr/lib/vmia-gst-probe` inside the rootfs before packing it. The regression checks silent capture and discarded playback while detached, then verifies live capture, host playback, and the original process and PulseAudio stream identities after reattachment.
 
 ```sh
-python3 tests/elf-runtime/windows_audio_hotplug.py "$windows_worker" "$rootfs_pack" "$busybox_elf" \
+python3 tests/elf-runtime/windows_audio_hotplug.py "$windows_worker" "$rootfs_pack" \
   --wine "$crossover_wine" --bottle "$crossover_bottle" --out work/windows-audio-hotplug
 ```
 
@@ -296,22 +296,22 @@ A guest fault ends the process with that signal, as Linux does without a handler
 
 The Windows path uses the same ELF loader, Linux initial stack, and guest memory checks. The worker maps each image with Win32 memory APIs as host data, never host-executable, and runs every guest instruction through the x86-64 shadow engine (`engine/shadow/x86_64.c`, the same engine as the Linux worker). The translator ends a block at `syscall` and rewrites `fs:` accesses to the guest thread's saved FS base. Any x86-64 ELF runs; there is no per-binary build step.
 
-The regular launcher checks the worker's AppContainer token before execution. It passes standard streams and read-only handles for the main ELF, its interpreter, a configured guest exec path, an optional rootfs pack and an optional mounted directory. Everything else the worker starts with is in its options (`host/win32/worker.h`), which the launcher writes into a section the worker can only read: the guest's argv and environment, `--mount /GUEST=HOST_DIR[:ro]`, `--trace[=CATEGORIES]`, `--stats`, and the guest's identity, `--user UID[:GID]` and `--allow-setuid` (by default `ELFRUN_USER` and `ELFRUN_ALLOW_SETUID` from the launcher's environment; root otherwise, see `refactor/15-credentials.md`). The worker's own Windows environment holds only `ELFRUN_TRACE`, when the launcher's has it. The launcher is the instance's broker (`host/win32/broker.h`, `refactor/13-broker.md`): it puts the worker in a job object that ends every process of the instance when the launcher ends, reports every process's death to the instance's process table, and imports host handles between them. The guest gets the caller's environment, with `PATH=/usr/bin:/bin` and `HOME=/root` in place of the Windows values; `--env-clear` starts it empty, and `--env NAME=VALUE` or `--env NAME` sets or passes one variable. `runtime/tools/wine_smoke.sh` runs the guest smoke test with the engine-test build under wine and compares the failures with `tests/windows/smoke_expected_failures.txt`. The AppContainer has the internet client/server and private network client/server capabilities unless the egress setting (`--egress`, or `ELFRUN_EGRESS`) is `deny`. [AppContainer network isolation](https://learn.microsoft.com/en-us/windows/win32/secauthz/appcontainer-isolation#network-isolation)
+The command is `vmia.exe`, the same `vmia` as on Linux (`cli/`, `refactor/31-cli.md`): `host/win32/launcher.c` turns the `RunSpec` into a worker. The program is a path of the guest. The root is a host directory (`--root DIR[:ro|immutable]`), a rootfs pack (`--root FILE`, whose changes stay in memory unless `--upper DIR` keeps them; `:ro` is the pack alone), or nothing at all (the image `scratch`); `-v HOST:GUEST[:ro]` puts up to eight more host directories in it. The launcher checks the worker's AppContainer token before execution. It passes standard streams and handles for the root and the mounted directories. Everything else the worker starts with is in its options (`host/win32/worker.h`), which the launcher writes into a section the worker can only read: the guest's argv and environment, the working directory, the trace categories, the debugging switches and the guest's identity (`--user UID[:GID]`, `--allow-setuid`; root otherwise, see `refactor/15-credentials.md`). The worker's own Windows environment is empty, and the launcher reads one variable, `VMIA_HOME` (default `%LOCALAPPDATA%\\VMIA`). The launcher is the instance's broker (`host/win32/broker.h`, `refactor/13-broker.md`): it puts the worker in a job object that ends every process of the instance when the launcher ends, reports every process's death to the instance's process table, and imports host handles between them. `--name NAME` gives the instance a named pipe only this user can open and a record `VMIA_HOME\\run\\NAME`; `vmia ps`, `snapshot`, `stop` and `device` find it by them, and the instance's first worker answers. `runtime/tools/wine_smoke.sh` runs the guest smoke test with the engine-test build under wine and compares the failures with `tests/windows/smoke_expected_failures.txt`. The AppContainer has the internet client/server and private network client/server capabilities unless `--egress deny`. [AppContainer network isolation](https://learn.microsoft.com/en-us/windows/win32/secauthz/appcontainer-isolation#network-isolation)
 
 With Python, Zig and `ld.lld` on PATH, build and run from the workspace root (`tests/windows/fixtures.py` builds the test fixtures and packs rootfs images with `tools/pack_rootfs.py`, then runs `tools/build_windows.sh` for the worker):
 
 ```powershell
 python tests/windows/fixtures.py work/windows-runtime
-.\work\windows-runtime\elfrun.exe run .\work\windows-runtime\static_entry_x86_64.elf ok
+.\work\windows-runtime\vmia.exe run -v .\work\windows-runtime:/t scratch /t/static_entry_x86_64.elf ok
 python tests/elf-runtime/suite.py --backend windows-runtime --windows-dir work/windows-runtime
 ```
 
 The fixture prints `static entry ok` and exits with status `23`. `--engine-test` optionally produces a separate executable for checking execution under CrossOver. On Windows, the sandbox test uses the ordinary launcher to check direct host-file denial in an AppContainer.
 
-The `--exec GUEST_PATH HOST_ELF` option binds one guest path to an approved replacement file. The worker stages the image and its initial stack before committing `execve` in the same guest process. Commit closes close-on-exec descriptors and leaves the other descriptor numbers and resources intact. A failed validation returns to the old image with its descriptors intact.
+`execve` resolves its path in the guest's file system, like the first program. The worker stages the image and its initial stack before committing `execve` in the same guest process. Commit closes close-on-exec descriptors and leaves the other descriptor numbers and resources intact. A failed validation returns to the old image with its descriptors intact.
 
 ```powershell
-.\work\windows-runtime\elfrun.exe run --exec ./exec_target_x86_64.elf .\work\windows-runtime\exec_target_x86_64.elf .\work\windows-runtime\static_entry_x86_64.elf exec
+.\work\windows-runtime\vmia.exe run -w /t -v .\work\windows-runtime:/t scratch /t/static_entry_x86_64.elf exec
 ```
 
 The exec fixture prints `exec image replaced` and exits with status `43`.
@@ -319,22 +319,22 @@ The exec fixture prints `exec image replaced` and exits with status `43`.
 The thread fixture covers `ARCH_SET_FS`, `ARCH_GET_FS`, the thread-creating subset of `clone`, `CLONE_SETTLS`, parent and child TID publication, and aligned `FUTEX_WAIT/WAKE` inside one address space. Each guest thread has its own Win32 thread, register context and syscall stack. The fixture uses two distinct TLS blocks and checks both private futex wake and nonprivate clear-child-TID wake.
 
 ```powershell
-.\work\windows-runtime\elfrun.exe run .\work\windows-runtime\thread_tls_x86_64.elf single
-.\work\windows-runtime\elfrun.exe run .\work\windows-runtime\thread_tls_x86_64.elf multi
+.\work\windows-runtime\vmia.exe run -v .\work\windows-runtime:/t scratch /t/thread_tls_x86_64.elf single
+.\work\windows-runtime\vmia.exe run -v .\work\windows-runtime:/t scratch /t/thread_tls_x86_64.elf multi
 ```
 
 ### Original Alpine musl and BusyBox on the Windows worker
 
-Build with the extracted Alpine 3.21.3 x86-64 minirootfs. The worker verifies the `PT_INTERP` guest path and the approved interpreter image, maps both images, and enters musl with `AT_BASE` and the main ELF's `AT_ENTRY`. With the rootfs the build also builds a four-thread `pthread_create` and `pthread_join` test linked against that same musl. Its anonymous mappings cover guard pages and stack release. Per-thread signal masks are stored and inherited on `clone`.
+Build with the extracted Alpine 3.21.3 x86-64 minirootfs. The worker opens the `PT_INTERP` path in the guest's file system, maps both images, and enters musl with `AT_BASE` and the main ELF's `AT_ENTRY`. With the rootfs the build also builds a four-thread `pthread_create` and `pthread_join` test linked against that same musl. Its anonymous mappings cover guard pages and stack release. Per-thread signal masks are stored and inherited on `clone`.
 
 ```powershell
 $rootfs = 'C:\alpine\rootfs'
 python tests/windows/fixtures.py work/windows-runtime --alpine-rootfs $rootfs
-.\work\windows-runtime\elfrun.exe run --interp /lib/ld-musl-x86_64.so.1 "$rootfs\lib\ld-musl-x86_64.so.1" --argv0 /bin/busybox "$rootfs\bin\busybox" uname -m
+.\work\windows-runtime\vmia.exe run --root $rootfs /bin/busybox uname -m
 python tests/elf-runtime/suite.py --backend windows-runtime --windows-dir work/windows-runtime --rootfs $rootfs
 ```
 
-The ELF and interpreter are selected explicitly from the rootfs. On Windows, `--rootfs PACK` maps a prebuilt read-only filesystem image. The guest's file calls use the pack, and musl maps shared libraries from it; the engine translates them like the program. Guest anonymous code can be published with `mprotect`, and the engine translates it at the same virtual addresses. The worker uses Win32 page reservation, commit and discard APIs for these mappings.
+The program and its interpreter are files of the root. `--root PACK` maps a prebuilt filesystem image instead of a directory (`tools/pack_rootfs.py`), which keeps the symbolic links and modes a Windows directory cannot. The guest's file calls use the pack, and musl maps shared libraries from it; the engine translates them like the program. Guest anonymous code can be published with `mprotect`, and the engine translates it at the same virtual addresses. The worker uses Win32 page reservation, commit and discard APIs for these mappings.
 
 ### Original Alpine Node.js on the Windows worker
 
@@ -418,7 +418,7 @@ On Windows, build with `--alpine-rootfs` and `--python3`. The build packages the
 
 ```powershell
 python tests/windows/fixtures.py work/windows-runtime --alpine-rootfs "$rootfs" --python3
-.\work\windows-runtime\elfrun.exe run --rootfs .\work\windows-runtime\python-rootfs.bin --interp /lib/ld-musl-x86_64.so.1 "$rootfs\lib\ld-musl-x86_64.so.1" --argv0 /usr/bin/python3 "$rootfs\usr\bin\python3.12" -c 'print(40+2)'
+.\work\windows-runtime\vmia.exe run --root .\work\windows-runtime\python-rootfs.bin /usr/bin/python3 -c 'print(40+2)'
 ```
 
 Guest script and standard-library files are read-only. On Windows, native extensions come from the packed rootfs, so repack it after adding extensions or updating their binaries. [Python regression commands](../tests/elf-runtime/README.md#alpine-python3)

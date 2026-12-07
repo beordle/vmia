@@ -104,8 +104,8 @@ those.
 | `display/` | the macOS Wayland compositor | be part of a worker |
 
 The command line is being made one program on every host (`runtime/refactor/31-cli.md`): the
-Linux build is there; the macOS and Windows builds still have their own launchers (`elfrun`,
-`cli/vmia.c`) and read `ELFRUN_*` variables until their step.
+Linux and Windows builds are there; the macOS build still has its own launchers (`elfrun`,
+`cli/vmia.c`) and reads `ELFRUN_*` variables until its step.
 
 `runtime/sources.txt` lists every compilation unit; a new `.c` file must be added there.
 `tools/check_layout.sh` enforces the include directions above.

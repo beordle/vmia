@@ -599,7 +599,7 @@ DWORD windows_broker_open_with_serial(PSID sandbox, const WindowsSerialConfig *s
 
     unsigned char random[16];
     if (BCryptGenRandom(NULL, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG)) return ERROR_GEN_FAILURE;
-    int length = swprintf(broker.pipe, PIPE_NAME_CHARS, L"\\\\.\\pipe\\elfrun-broker-");
+    int length = swprintf(broker.pipe, PIPE_NAME_CHARS, L"\\\\.\\pipe\\vmia-broker-");
     for (size_t index = 0; index < sizeof(random); ++index)
         length += swprintf(broker.pipe + length, PIPE_NAME_CHARS - (size_t)length, L"%02x", random[index]);
     char *name = windows_utf8_from_wide(broker.pipe);

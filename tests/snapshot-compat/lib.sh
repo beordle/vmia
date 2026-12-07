@@ -3,7 +3,7 @@
 # in either (runtime/refactor/11-snapshot.md, "黄金快照").
 #
 # The callers set: linux_worker (the Linux vmia), windows_worker (the engine-test build's
-# elfrun-engine-test.exe, or empty), wine (the wine executable) and prefix (WINEPREFIX).
+# vmia-engine-test.exe, or empty), wine (the wine executable) and prefix (WINEPREFIX).
 
 # The files the guests reach by path: the same guest path on both workers, which a Windows host
 # directory can only give with lowercase names (core/fs/namecodec.h).
@@ -17,8 +17,10 @@ manifest_value() { # file key
 # Wine sees the Linux file system as drive Z:.
 windows_path() { printf 'Z:%s' "$1" | tr / '\\'; }
 
+# With wine_home set, the instances' names are kept there (VMIA_HOME, as a Windows path).
 on_wine() { # arguments...
-    env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all "$wine" "$windows_worker" "$@"
+    env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
+        ${wine_home:+"VMIA_HOME=$wine_home"} "$wine" "$windows_worker" "$@"
 }
 
 # Waits up to 30 seconds for a line matching PATTERN in FILE.
@@ -54,12 +56,12 @@ compat_restore() { # worker manifest snap out [user]
         (cd / && exec timeout 60 "$linux_worker" "$@" "$cr_snap") >"$cr_out.raw" 2>"$cr_out.err" </dev/null ||
             compat_status=$?
     else
-        set -- run --mount '/=Z:\'
+        set -- restore --root 'Z:\'
         [ -z "$cr_user" ] || set -- "$@" --user "$cr_user"
         [ -z "$cr_egress" ] || set -- "$@" --egress "$cr_egress"
         [ -z "$cr_dns" ] || set -- "$@" --dns "$cr_dns"
         timeout 120 env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all "$wine" \
-            "$windows_worker" "$@" --restore "$(windows_path "$cr_snap")" >"$cr_out.raw" 2>"$cr_out.err" </dev/null || compat_status=$?
+            "$windows_worker" "$@" "$(windows_path "$cr_snap")" >"$cr_out.raw" 2>"$cr_out.err" </dev/null || compat_status=$?
     fi
     tr -d '\r' <"$cr_out.raw" >"$cr_out"
     rm -f "$cr_out.raw"
