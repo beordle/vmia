@@ -63,6 +63,22 @@ typedef void (*KernelParkNativeWait)(struct KernelHostWait *waits, size_t count,
 typedef int (*KernelParkWordWait)(void *context, struct KernelTask *task, _Atomic uint32_t *word, uint32_t seen,
                                   int64_t deadline_ns);
 
+// A hold (refactor/35-exec-phases.md, section 4): a thread stopped where it is, out of any system
+// call, at a safe point (kernel_signal_hold) or for its tracer, asks the kernel once whether it may
+// go on; while it may not, this is what to wait for before it asks again: *word no longer `seen`,
+// or the monotonic time `deadline_ns` (< 0: none), by `wait`. A host that sleeps in place does
+// that (kernel_hold_wait); a scheduler of M:1 runs another thread meanwhile.
+typedef struct KernelHoldWait {
+    KernelParkWordWait wait;
+    void *context;
+    _Atomic uint32_t *word;
+    uint32_t seen;
+    int64_t deadline_ns;
+} KernelHoldWait;
+
+// Sleeps in place for what `wait` says, with the thread's locks let go of meanwhile.
+void kernel_hold_wait(struct KernelTask *task, const KernelHoldWait *wait);
+
 typedef struct KernelParkKept {
     void *object;
     void (*release)(void *object);

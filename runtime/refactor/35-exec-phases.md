@@ -73,7 +73,10 @@ int kernel_signal_hold(KernelTask *task, GuestContext *regs, KernelHoldWait *wai
   - 原生宿主用今天的 `HostThread.wait_signal` 就地等，行为不变。
   - M:1 下，线程的状态变成"在等字"，调度器转去跑别的线程，字变了再把它放回可运行队列。
 - `task->parked`、`regs` 的设置和 `report_stopped`、`report_continued` 都留在 `kernel_signal_hold` 里。哪次调用开始停、哪次调用结束停，由 `task->parked` 区分。
-- **ptrace 停止**用同样的形状：`kernel_ptrace_hold(task, regs, &wait)`。每次被唤醒时先回答 tracer 排队的请求（`answer`），再看是否还停着。tracee 只在它自己的线程上读写寄存器（`32-ptrace.md`），这一点不变；在 M:1 下，"被唤醒回答请求"就是调度器让它跑一下。
+- 已实现：`KernelHoldWait` 和就地睡的 `kernel_hold_wait` 在 `core/event/park.h`。`kernel_signal_park` 就是上面那个循环，加上 `kernel_current` 的切换（`HostThread.wait_signal` 放开的是 `kernel_current` 持有的锁）。截止时间留在 `*wait` 里：下次问时已经过了，就先 `interrupt_running`，和原来"等超时就再打断"一样。
+- **ptrace 停止**用同样的形状。每次问先回答 tracer 排队的请求（`answer`），再看是否还停着。tracee 只在它自己的线程上读写寄存器（`32-ptrace.md`），这一点不变；在 M:1 下，"被唤醒回答请求"就是调度器让它跑一下。
+  - 已实现为 `ptrace.c` 里的 `hold_stopped`，`stay_stopped` 是它的循环。每次问都先读 `wake` 再看 `stopped` 和请求队列：两者都在表锁下改，改完才动 `wake`。
+  - 还没有公开成 `kernel_ptrace_hold`：这个停是在信号投递中间进去的（`deliver` → `kernel_ptrace_signal`），停完还要接着投递 tracer 给的信号。公开它要先把投递拆成"停之前"和"停之后"两段，留给 M4 需要时做。
 
 ## 5. 冻结的发起方
 
@@ -111,7 +114,7 @@ core 的策略不分宿主：A、B 能停下，C 不等待；被停住就返回�
      - 两个线程同时 execve，恰好一个成功，进程只剩新程序；
      - 另一个线程正在跑 vfork 子进程时 execve，等子进程 exec 之后才继续；
      - 被 SIGKILL 时没有泄漏，check K 覆盖准备好的程序。
-3. **`kernel_signal_hold` 和 `kernel_ptrace_hold`**。纯重构，原生行为不变。测试：作业控制停止（smoke 的 SIGSTOP/SIGCONT 用例）、快照（L、M、`tests/windows/test_thread_stop.c`）、ptrace（`32-ptrace.md` 列出的测试）。
+3. **`kernel_signal_hold` 和 `kernel_ptrace_hold`**（已完成；ptrace 一半见第 4 节，还在投递内部）。纯重构，原生行为不变。测试：作业控制停止（smoke 的 SIGSTOP/SIGCONT 用例）、快照（L、M、`tests/windows/test_thread_stop.c`）、ptrace（`32-ptrace.md` 列出的测试）。
 4. **`start_exec` 的"已开始"回答**：接口和 core 的停下先做好，原生宿主不用。等 wasm 宿主（M4）真正需要时再接上。
 
 做完 1 到 3，core 里就不再有"在宿主里睡着等别的线程"的地方。34-wasm.md 第 7.2 节第 4 类和"现状"一段相应更新。

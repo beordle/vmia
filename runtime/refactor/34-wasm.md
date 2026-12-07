@@ -276,7 +276,11 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 - `sendmmsg`、`recvmmsg`：一批里可能已经收发了几条，重做会重复。
 - 经暂存缓冲的 `read` 已经收到一部分、还在等 `SO_RCVLOWAT` 的情况。
 - `truncate` 等租约被打破。
-- 第 4 类的其余部分：被停住的线程（安全点上的 `kernel_signal_park`）、ptrace 停止、冻结的发起方。execve 等其他线程结束已改成停下（`35-exec-phases.md` 第 7 节第 2 步）。
+- 第 4 类：
+  - execve 等其他线程结束已改成停下（`35-exec-phases.md` 第 7 节第 2 步）。
+  - 被停住的线程已改成"问一次"：`kernel_signal_hold` 返回要等的字（`KernelHoldWait`，`core/event/park.h`）。原生宿主就地睡（`kernel_signal_park` 是它的循环）；M:1 的调度器还没接上。
+  - ptrace 停止在 core 里也是"问一次"（`ptrace.c` 的 `hold_stopped`），但还是在信号投递中间就地睡；要先把投递拆成停前、停后两段才能公开。
+  - 冻结的发起方：原生宿主上是控制线程，保持原样；M:1 下改由调度器做（`35-exec-phases.md` 第 5 节）。
 
 另外：
 

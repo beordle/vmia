@@ -1002,35 +1002,46 @@ void kernel_signal_thaw(KernelProcess *process) {
     signals_changed(process); // the parked threads look again
 }
 
-void kernel_signal_park(KernelTask *task, GuestContext *regs) {
+int kernel_signal_hold(KernelTask *task, GuestContext *regs, KernelHoldWait *wait) {
     KernelProcess *process = task->process;
-    if (!delivers(process)) return;
-    if (parks_stops(process)) report_continued(process);
-    if (!held(process) || task->exiting) return;
-    // The freezer reads the thread under the process's locks; the wait lets go of them
-    // (HostThread.wait_signal releases what kernel_current holds).
-    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+    if (!task->parked) {
+        if (!delivers(process)) return 0;
+        if (parks_stops(process)) report_continued(process);
+        if (!held(process) || task->exiting) return 0;
+        // The freezer reads the thread under the process's locks; the wait lets them go.
+        kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+        task->regs = regs;
+        task->parked = 1;
+        stop_waiters_woken(process); // the freezer looks again
+    } else if (wait->deadline_ns >= 0 && kernel_clock_monotonic_ns() >= wait->deadline_ns) {
+        // Threads that have not parked yet are interrupted again after a while ("Stops").
+        interrupt_running(process, task);
+    }
+    uint32_t seen = atomic_load_explicit(&process->signal_events, memory_order_acquire);
+    if (!held(process) || task->exiting) {
+        task->parked = 0;
+        task->regs = NULL;
+        if (parks_stops(process)) report_continued(process);
+        return 0;
+    }
+    *wait = (KernelHoldWait){
+        .wait = wait_signal_word,
+        .context = process,
+        .word = &process->signal_events,
+        .seen = seen,
+        .deadline_ns = !parks_stops(process) || report_stopped(process) ? -1
+                                                                        : kernel_clock_monotonic_ns() + KICK_AGAIN_NS,
+    };
+    return 1;
+}
+
+void kernel_signal_park(KernelTask *task, GuestContext *regs) {
+    // The host's wait (HostThread.wait_signal) lets go of the locks kernel_current holds.
     KernelTask *current = kernel_current;
     kernel_current = task;
-    task->regs = regs;
-    task->parked = 1;
-    stop_waiters_woken(process); // the freezer looks again
-    for (;;) {
-        uint32_t seen = atomic_load_explicit(&process->signal_events, memory_order_acquire);
-        if (!held(process) || task->exiting) break;
-        if (!parks_stops(process) || report_stopped(process)) {
-            process->host->thread->wait_signal(process, seen, NULL);
-            continue;
-        }
-        // Threads that have not parked yet are interrupted again after a while ("Stops").
-        int64_t timeout = KICK_AGAIN_NS;
-        if (process->host->thread->wait_signal(process, seen, &timeout) == -LINUX_ETIMEDOUT)
-            interrupt_running(process, task);
-    }
-    task->parked = 0;
-    task->regs = NULL;
+    KernelHoldWait wait;
+    while (kernel_signal_hold(task, regs, &wait)) kernel_hold_wait(task, &wait);
     kernel_current = current;
-    if (parks_stops(process)) report_continued(process);
 }
 
 // ---- System calls -------------------------------------------------------------------------------
