@@ -167,7 +167,8 @@ static int open_file(WindowsDirFs *fs, HANDLE handle, uint64_t kflags, const Ope
 }
 
 static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
-                   KernelOpened *out) {
+                   const KernelNewOwner *owner, KernelOpened *out) {
+    (void)owner; // kept by the file system above it (core/fs/hostfs.h)
     *out = (KernelOpened){0};
     OpenRequest request;
     int error = open_request(kflags, mode, &request);
@@ -376,7 +377,8 @@ static int64_t fs_readlink(void *opaque, KernelFsNode dir, const char *path, cha
 }
 
 // The host has no mode bits for a directory; `mode` is not kept.
-static int fs_mkdir(void *opaque, KernelFsNode dir, const char *path, uint32_t mode) {
+static int fs_mkdir(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, const KernelNewOwner *owner) {
+    (void)owner; // kept by the file system above it (core/fs/hostfs.h)
     (void)opaque, (void)mode;
     Walk walk;
     HANDLE handle;
@@ -652,6 +654,44 @@ static uint32_t record_marker(void *opaque, const GuestFdResource *file, KernelS
     return type == KERNEL_S_IFIFO || type == KERNEL_S_IFSOCK ? type : 0;
 }
 
+// A file or directory made with its record in one NtCreateFile (its EA buffer): nothing to stage.
+static int record_create(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, uint64_t kflags,
+                         const KernelOwner *record, KernelOpened *out, int stage) {
+    (void)stage;
+    WindowsDirFs *fs = opaque;
+    int directory = (mode & KERNEL_S_IFMT) == KERNEL_S_IFDIR;
+    if (out) *out = (KernelOpened){0};
+    OpenRequest request;
+    int error = directory ? 0 : open_request(kflags | KOPEN_CREAT | KOPEN_EXCL, mode, &request);
+    Walk walk;
+    HANDLE handle = NULL;
+    if (!error) error = walk_path(dir, path, &walk);
+    else walk = (Walk){0};
+    if (!error && !walk.length) error = -LINUX_EEXIST;
+    if (!error) {
+        NtStatus status;
+        if (directory) {
+            status = nt_create_with_owner(walk.parent, walk.leaf, walk.length, FILE_LIST_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+                                          NT_FILE_DIRECTORY_FILE, record, &handle);
+        } else {
+            status = nt_create_with_owner(walk.parent, walk.leaf, walk.length, request.access | request.optional,
+                                          request.attributes, request.options, record, &handle);
+            if (status < 0 && nt_errno(status) == LINUX_EACCES)
+                status = nt_create_with_owner(walk.parent, walk.leaf, walk.length, request.access, request.attributes,
+                                              request.options, record, &handle);
+        }
+        // A volume without extended attributes cannot make it with its record.
+        if (status < 0) error = nt_unsupported(status) ? -LINUX_EOPNOTSUPP : -nt_errno(status);
+    }
+    walk_close(&walk);
+    if (error) return error;
+    if (directory || !out) {
+        CloseHandle(handle);
+        return 0;
+    }
+    return open_file(fs, handle, kflags & ~(uint64_t)(KOPEN_CREAT | KOPEN_EXCL), &request, out);
+}
+
 static void record_attach(void *opaque, KernelHostfs *hostfs) { ((WindowsDirFs *)opaque)->hostfs = hostfs; }
 
 const KernelHostfsLower windows_dir_fs_hostfs = {
@@ -660,6 +700,7 @@ const KernelHostfsLower windows_dir_fs_hostfs = {
     .read_record = record_read,
     .write_record = record_write,
     .marker = record_marker,
+    .create = record_create,
     .full_mode = 1,
 };
 

@@ -111,25 +111,26 @@ static int read_only(const KernelPath *path) { return (path->mount->flags & KERN
 
 // With `link`, a whole path (KernelPath.whole) whose last component is a link to follow answers
 // KERNEL_FS_LINK with its target there; without, the walk by component follows it.
-static int open_resolved_link(const KernelPath *path, uint64_t kflags, uint32_t mode, KernelOpened *out,
-                              KernelFsLink *link) {
+static int open_resolved_link(const KernelPath *path, uint64_t kflags, uint32_t mode, const KernelNewOwner *owner,
+                              KernelOpened *out, KernelFsLink *link) {
     const KernelMount *mount = path->mount;
     *out = (KernelOpened){0};
     if (path->whole) return mount->ops->open_whole(mount->fs, path->node, path->rest, kflags, out, link);
     if (!mount->ops->open) return -LINUX_ENOENT;
-    int error = mount->ops->open(mount->fs, path->node, path->rest, kflags, mode, out);
+    int error = mount->ops->open(mount->fs, path->node, path->rest, kflags, mode, owner, out);
     const KernelMount *lower = mount->fallback;
     if (error == -LINUX_ENOENT && lower && lower->ops->open && !(kflags & KOPEN_CREAT)) {
         char inside[KERNEL_PATH_MAX];
         int where = fallback_path(path, inside, sizeof(inside));
-        if (!where) error = lower->ops->open(lower->fs, lower->root, inside, kflags, mode, out);
+        if (!where) error = lower->ops->open(lower->fs, lower->root, inside, kflags, mode, owner, out);
         else if (where == KERNEL_RESTART_EXCLUSIVE) error = where;
     }
     return error;
 }
 
-static int open_resolved(const KernelPath *path, uint64_t kflags, uint32_t mode, KernelOpened *out) {
-    return open_resolved_link(path, kflags, mode, out, NULL);
+// An open that makes nothing.
+static int open_resolved(const KernelPath *path, uint64_t kflags, KernelOpened *out) {
+    return open_resolved_link(path, kflags, 0, NULL, out, NULL);
 }
 
 static int stat_resource(const GuestFdResource *resource, KernelStat *out) {
@@ -154,7 +155,7 @@ static int stat_resolved_link(const KernelPath *path, int nofollow, KernelStat *
     if (result == KERNEL_FS_STAT_OPENED) {
         // A magic link: what it names is the open file opening it yields.
         KernelOpened opened;
-        result = open_resolved(path, KOPEN_PATH, 0, &opened);
+        result = open_resolved(path, KOPEN_PATH, &opened);
         if (!result) {
             result = stat_resource(kernel_opened_resource(&opened), out);
             kernel_opened_release(&opened);
@@ -292,11 +293,13 @@ static int plain_owner(const KernelCredentials *cred) {
 }
 
 // Making the entry `path` names: write and search in its directory. *dir is that directory's
-// stat, and *have_dir whether there is one, for the new file's owner (stamp_owner).
+// stat, and *have_dir whether there is one, for the new file's owner (new_owner).
 static int check_create(const KernelPath *path, KernelStat *dir, int *have_dir) {
     *have_dir = 0;
     const KernelCredentials *cred = caller();
-    if (decides_itself(path) || (plain_owner(cred) && kernel_cred_overrides(cred))) return 0;
+    // Even a caller that may write anywhere needs the directory: a set-group-ID one gives the new
+    // file its group (kernel_cred_new_owner), whoever makes it.
+    if (decides_itself(path)) return 0;
     int error = stat_parent(path, dir);
     if (error == NO_PARENT || error == -LINUX_ENOENT) return 0; // the call itself fails as it should
     if (error) return error;
@@ -310,20 +313,11 @@ static int check_create(const KernelPath *path, KernelStat *dir, int *have_dir) 
     return error;
 }
 
-// The new file `path` names gets the caller's file-system ids, or its directory's group
-// (kernel_cred_new_owner), where those are not what its file system gave it.
-static void stamp_owner(const KernelPath *path, int nofollow, const KernelStat *dir, int have_dir) {
-    const KernelMount *mount = path->mount;
-    if (decides_itself(path) || !mount->ops->chown) return;
-    const KernelCredentials *cred = caller();
-    if (plain_owner(cred) && !(have_dir && (dir->mode & MODE_SETGID))) return;
-    KernelStat status;
-    if (stat_resolved(path, nofollow, &status)) return;
-    uint32_t mode = status.mode, uid, gid;
-    kernel_cred_new_owner(cred, have_dir ? dir : NULL, &mode, &uid, &gid);
-    if (uid == status.uid && gid == status.gid && mode == status.mode) return;
-    // A file system that cannot record it leaves the file the standard user's.
-    (void)mount->ops->chown(mount->fs, path->node, path->rest, uid, gid, mode & 07777, nofollow);
+// Who a file the caller makes belongs to (KernelNewOwner): its file-system ids, or its directory's
+// group (kernel_cred_new_owner), which may also set or clear the set-group-ID bit of *mode (a type
+// and permission bits). The file system makes the file with it, as Linux's inode_init_owner.
+static void new_owner(const KernelStat *dir, int have_dir, uint32_t *mode, KernelNewOwner *out) {
+    kernel_cred_new_owner(caller(), have_dir ? dir : NULL, mode, &out->uid, &out->gid);
 }
 
 // stamp_owner of a file made with no name (open(O_TMPFILE)), through the open file itself.
@@ -452,7 +446,7 @@ again:
         if ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY || (kflags & KOPEN_TRUNC)) error = -LINUX_EROFS;
         else if (kflags & KOPEN_CREAT) {
             // Only an existing file opens; creating one would need write access.
-            error = open_resolved(&path, kflags & ~(uint64_t)(KOPEN_CREAT | KOPEN_EXCL), 0, &opened);
+            error = open_resolved(&path, kflags & ~(uint64_t)(KOPEN_CREAT | KOPEN_EXCL), &opened);
             if (error == -LINUX_ENOENT) error = -LINUX_EROFS;
             else if (!error && (kflags & KOPEN_EXCL)) {
                 kernel_opened_release(&opened);
@@ -462,9 +456,13 @@ again:
             return error ? error : kernel_files_install(files->table, &opened, kflags);
         }
     }
-    if (!error) error = open_resolved_link(&path, kflags, mode, &opened, &link);
+    // Whoever an O_CREAT makes the file for, from the moment it has its name (KernelNewOwner).
+    KernelNewOwner owner;
+    uint32_t made = KERNEL_S_IFREG | mode;
+    if (kflags & KOPEN_CREAT) new_owner(&dir, have_dir, &made, &owner);
+    if (!error)
+        error = open_resolved_link(&path, kflags, made & 07777, kflags & KOPEN_CREAT ? &owner : NULL, &opened, &link);
     if (resolve_again(&path, error, &link, name, &whole, &links)) goto again;
-    if (!error && creating) stamp_owner(&path, 1, &dir, have_dir);
     if (!error && (kflags & KOPEN_CREAT)) kernel_path_changed(&path);
     kernel_path_release(&path);
     if (error) return error;
@@ -627,11 +625,12 @@ static int64_t sys_mkdirat(KernelFiles *files, const GuestMemory *memory, const 
     KernelStat dir;
     int have_dir;
     error = check_create(&path, &dir, &have_dir);
+    uint32_t mode = MODE_DIRECTORY | ((uint32_t)args[2] & 07777 & ~kernel_files_umask(files));
+    KernelNewOwner owner;
+    new_owner(&dir, have_dir, &mode, &owner);
     if (!error)
-        error = mount->ops->mkdir ? mount->ops->mkdir(mount->fs, path.node, path.rest,
-                                                      (uint32_t)args[2] & 07777 & ~kernel_files_umask(files))
+        error = mount->ops->mkdir ? mount->ops->mkdir(mount->fs, path.node, path.rest, mode & 07777, &owner)
                                   : -LINUX_EPERM;
-    if (!error) stamp_owner(&path, 1, &dir, have_dir);
     if (!error) kernel_path_changed(&path);
     kernel_path_release(&path);
     return error;
@@ -644,10 +643,11 @@ int kernel_files_mknod(const KernelPath *path, uint32_t mode, uint64_t device) {
     KernelStat dir;
     int have_dir;
     int error = check_create(path, &dir, &have_dir);
+    KernelNewOwner owner;
+    new_owner(&dir, have_dir, &mode, &owner);
     if (!error)
-        error = mount->ops->mknod ? mount->ops->mknod(mount->fs, path->node, path->rest, mode, device)
+        error = mount->ops->mknod ? mount->ops->mknod(mount->fs, path->node, path->rest, mode, device, &owner)
                                   : -LINUX_EPERM;
-    if (!error) stamp_owner(path, 1, &dir, have_dir);
     if (!error) kernel_path_changed(path);
     return error;
 }
@@ -786,7 +786,7 @@ static int magic_link_open(const KernelPath *path, KernelOpened *opened) {
     KernelStat status;
     if (!mount->ops->stat || mount->ops->stat(mount->fs, path->node, path->rest, 0, &status) != KERNEL_FS_STAT_OPENED)
         return 0;
-    return open_resolved(path, KOPEN_PATH, 0, opened) ? 0 : 1;
+    return open_resolved(path, KOPEN_PATH, opened) ? 0 : 1;
 }
 
 static int64_t sys_linkat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
@@ -854,9 +854,12 @@ static int64_t sys_symlinkat(KernelFiles *files, const GuestMemory *memory, cons
     KernelStat dir;
     int have_dir = 0;
     error = path.trailing_slash ? -LINUX_ENOENT : check_create(&path, &dir, &have_dir);
+    uint32_t mode = MODE_LINK | 0777;
+    KernelNewOwner owner;
+    new_owner(&dir, have_dir, &mode, &owner);
     if (!error)
-        error = mount->ops->symlink ? mount->ops->symlink(mount->fs, target, path.node, path.rest) : -LINUX_EPERM;
-    if (!error) stamp_owner(&path, 1, &dir, have_dir);
+        error = mount->ops->symlink ? mount->ops->symlink(mount->fs, target, path.node, path.rest, &owner)
+                                    : -LINUX_EPERM;
     if (!error) kernel_path_changed(&path);
     kernel_path_release(&path);
     return error;
@@ -1072,7 +1075,7 @@ int kernel_files_chdir(KernelFiles *files, const char *name) {
         return kernel_files_set_cwd_path(files, &path);
     }
     KernelOpened opened;
-    error = open_resolved(&path, KOPEN_PATH | KOPEN_DIRECTORY, 0, &opened);
+    error = open_resolved(&path, KOPEN_PATH | KOPEN_DIRECTORY, &opened);
     kernel_path_release(&path);
     if (error) return error;
     KernelFsNode node;
@@ -1103,7 +1106,7 @@ int64_t kernel_files_chroot(KernelFiles *files, const GuestMemory *memory, uint6
                                                                       KERNEL_MAY_EXECUTE);
     if (!error && !kernel_cred_effective_cap(caller(), KERNEL_CAP_SYS_CHROOT)) error = -LINUX_EPERM;
     KernelOpened opened;
-    if (!error) error = open_resolved(&path, KOPEN_PATH | KOPEN_DIRECTORY, 0, &opened);
+    if (!error) error = open_resolved(&path, KOPEN_PATH | KOPEN_DIRECTORY, &opened);
     const KernelMount *mount = path.mount;
     kernel_path_release(&path);
     return error ? error : kernel_files_set_root(files, mount, &opened);
@@ -1316,7 +1319,7 @@ static int64_t sys_truncate(KernelFiles *files, const GuestMemory *memory, const
             error = kernel_cred_permission(caller(), status.mode, status.uid, status.gid, KERNEL_MAY_WRITE);
     }
     KernelOpened opened;
-    if (!error) error = open_resolved(&path, KOPEN_WRONLY | KOPEN_NOCTTY | KOPEN_NONBLOCK, 0, &opened);
+    if (!error) error = open_resolved(&path, KOPEN_WRONLY | KOPEN_NOCTTY | KOPEN_NONBLOCK, &opened);
     kernel_path_release(&path);
     if (error) return error;
     const GuestFdResource *resource = kernel_opened_resource(&opened);
@@ -2194,7 +2197,7 @@ int kernel_files_open(KernelFiles *files, const char *path, uint64_t kflags, Gue
     if (error) return error;
     KernelOpened opened;
     // A trailing slash ("/" itself among them) names a directory, as O_DIRECTORY does.
-    error = open_resolved(&resolved, resolved.trailing_slash ? kflags | KOPEN_DIRECTORY : kflags, 0, &opened);
+    error = open_resolved(&resolved, resolved.trailing_slash ? kflags | KOPEN_DIRECTORY : kflags, &opened);
     kernel_path_release(&resolved);
     if (error) return error;
     *file = opened.existing ? opened.existing : guest_file_create(files->table, opened.resource);

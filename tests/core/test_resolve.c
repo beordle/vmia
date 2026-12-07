@@ -313,7 +313,7 @@ static int whole_open(void *fs, KernelFsNode dir, const char *path, uint64_t kfl
                       KernelFsLink *link) {
     int error = no_links(dir, path, (kflags & (KOPEN_PATH | KOPEN_NOFOLLOW)) == (KOPEN_PATH | KOPEN_NOFOLLOW),
                          kflags & KOPEN_NOFOLLOW ? NULL : link);
-    return error ? error : kernel_tmpfs_ops.open(fs, dir, path, kflags, 0, out);
+    return error ? error : kernel_tmpfs_ops.open(fs, dir, path, kflags, 0, NULL, out);
 }
 
 static int whole_stat(void *fs, KernelFsNode dir, const char *path, int nofollow, KernelStat *out,

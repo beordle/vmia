@@ -854,7 +854,7 @@ static int lower_path(const char *path, char *out, size_t cap) {
 }
 
 static int devices_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
-                        KernelOpened *out) {
+                        const KernelNewOwner *owner, KernelOpened *out) {
     (void)dir;
     const KernelMount *root = opaque;
     *out = (KernelOpened){0};
@@ -872,7 +872,7 @@ static int devices_open(void *opaque, KernelFsNode dir, const char *path, uint64
     char lower[KERNEL_PATH_MAX];
     int error = lower_path(path, lower, sizeof(lower));
     if (error || !root || !root->ops->open) return error ? error : -LINUX_ENOENT;
-    return root->ops->open(root->fs, root->root, lower, kflags, mode, out);
+    return root->ops->open(root->fs, root->root, lower, kflags, mode, owner, out);
 }
 
 static int devices_stat(void *opaque, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {

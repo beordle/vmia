@@ -53,6 +53,10 @@ enum RootfsQuery {
     ROOTFS_RECORD_FD,
     ROOTFS_RECORD_WRITE,
     ROOTFS_CHOWN,
+    // KernelHostfsLower.create: node, path, mode (type and permissions), flags (KOPEN_*), the
+    // request's owner (the record), stage. A regular file comes back as the reply's descriptor; the
+    // reply's outcome is KERNEL_HOSTFS_STAGES when the launcher must stage and was not let.
+    ROOTFS_CREATE,
     ROOTFS_SOCKET_BIND,    // node, path, the socket
     ROOTFS_SOCKET_CONNECT, // node, path, the socket
     ROOTFS_SOCKET_UNLINK,  // node, path
@@ -78,7 +82,8 @@ typedef struct {
     uint64_t flags;
     uint32_t mode;
     KernelTimespec times[2];
-    KernelOwner owner; // ROOTFS_RECORD_WRITE, ROOTFS_CHOWN (uid and gid)
+    KernelOwner owner; // ROOTFS_RECORD_WRITE, ROOTFS_CHOWN (uid and gid), ROOTFS_CREATE
+    int stage;         // ROOTFS_CREATE (KERNEL_HOSTFS_STAGE_*)
     int socket; // ROOTFS_SOCKET_BIND and ROOTFS_SOCKET_CONNECT; -1 otherwise
 } RootfsRequest;
 
@@ -87,7 +92,8 @@ typedef struct {
     // translates those itself), as a positive number; 0 on success.
     int error;
     // ROOTFS_OPEN_WHOLE and ROOTFS_STAT_WHOLE without an error: 0 for the answer, else
-    // KERNEL_FS_WALK or KERNEL_FS_LINK (the link's target in `path`).
+    // KERNEL_FS_WALK or KERNEL_FS_LINK (the link's target in `path`). ROOTFS_CREATE: 0, or
+    // KERNEL_HOSTFS_STAGES.
     int outcome;
     union {
         KernelStat stat;

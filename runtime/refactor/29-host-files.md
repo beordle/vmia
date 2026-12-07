@@ -537,6 +537,26 @@ typedef struct {
 
 **验证。** `tests/linux/smoke.c` 的 `special-*`：非 root 用户在宿主目录里 `mkfifo`、`bind`，属主是它、`chmod` 生效、FIFO 传数据、socket 能连、`open` socket 是 `ENXIO`、getdents 给出 `DT_FIFO`、`DT_SOCK`，原生和 Linux worker 相同。Wine 下 smoke 也全过，但那里的 `/tmp` 是 tmpfs；Windows 宿主目录里的标记文件要 NTFS 的 EA，Wine 没有（写记录是 `EPERM`，`mknod` 因此失败），所以只编译过，没有在真的 Windows 上运行。macOS 两个 worker 只交叉编译（检查 B、G）。
 
+### 7.5 带属主创建
+
+文件在有名字的那一刻就属于它的属主（15-credentials.md 第 4 节）：core 先算属主（`KernelNewOwner`），`hostfs` 让需要记录的文件和记录一起出现（`KernelHostfsLower.create`），不再先建后补。宿主的做法见 15-credentials.md；`hostfs` 只决定需不需要记录（`kernel_owner_record`：标准用户、没有特殊位的文件不需要，照原样建）和暂存名放在哪里：
+
+- 下层要先在别处建（目录；没有 `O_TMPFILE` 的普通文件）时，`create` 先回答 `KERNEL_HOSTFS_STAGES`，`hostfs` 给挂载根置 `NONLITERAL` 后再让它在根下的 `.vu~staging` 里建；根和目标不是同一个宿主文件系统（`EXDEV`），或根写不上标志时，在目标目录里建，并给目标目录置 `NONLITERAL`。`NONLITERAL` 的目录列出时藏起 `.vu~` 名字（`core/fs/listing.c`）。
+- 下层一步做不到时（`EOPNOTSUPP`：没有不覆盖的 rename），退回先建、再写记录。
+
+解析器以前只在路径到 `node` 为止时才交出 `node` 的 stat（`KernelPath.has_status`）；`mkdir` 这类只要最后一个名字的调用因此每次重新解析父目录。现在总是交出，`stat_parent` 免费；root 在 set-group-ID 目录里建的文件也因此拿到目录的组（以前 root 不看父目录，组是 root 的，Linux 是目录的）。
+
+代价（Linux worker，受限根在宿主 tmpfs 上，同一台 4 核虚拟机，交错 6 轮取中位数，每轮各建 2000 个文件和目录；原生建一个约 1.7 µs 文件、1.35 µs 目录）：
+
+| | 之前 | 之后 |
+| --- | --- | --- |
+| root 建文件 | 约 4580 ns | 约 4360 ns |
+| root 建目录 | 约 2030 ns | 约 1890 ns |
+| 普通用户建文件（要记录） | 约 10160 ns | 约 6060 ns |
+| 普通用户建目录（要记录） | 约 6700 ns | 约 4380 ns |
+
+需要记录的创建反而快了：以前是建、stat、经 `/proc/self/fd/N/name` 写扩展属性，现在 Linux 的文件是 `O_TMPFILE`、`fsetxattr`、`linkat`，目录是 `mkdirat`、`setxattrat`（6.13 起，旧内核退回路径方式）、`renameat2`。Windows 少两次 `NtCreateFile`（只编译过）；macOS 走暂存加 `RENAME_EXCL`（只编译过）。
+
 ## 8. 迁移步骤
 
 每一步结束时：Linux 跑 `tests/linux/run.sh`、`tests/core/run.sh`；Windows 在 wine 下跑 `runtime/tools/wine_smoke.sh`、`runtime/tools/wine_share.sh` 和 `tests/windows/run.sh`；macOS 用 `runtime/tools/check_build.sh` 的 B、G（zig 加 `tools/macos-sdk-stubs`）编译、链接通过。
