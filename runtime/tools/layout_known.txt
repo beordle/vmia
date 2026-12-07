@@ -10,7 +10,6 @@ core/event/epoll.c <ws2tcpip.h>
 core/event/epoll.h <winsock2.h>
 core/errno_map.h <winerror.h>
 core/errno_map.h <winsock2.h>
-core/fs/procfs.c <unistd.h>
 core/fs/sysfs.c <unistd.h>
 core/net/socket.c <fcntl.h>
 core/net/socket.c <netinet/in.h>

@@ -48,9 +48,13 @@
 // those a mask that aligns a stack clears (and rsp, -16).
 #define GUEST_WINDOW_ALIGN (UINT64_C(1) << 32)
 // The guest addresses a chunked window has (Linux's user space on x86-64 and AArch64), and the
-// host addresses its reverse table covers.
+// host addresses its reverse table covers: all of a 32-bit host's (wasm32), 47 bits of a 64-bit one's.
 #define GUEST_WINDOW_ADDRESS_BITS 47
+#if UINTPTR_MAX > UINT32_MAX
 #define GUEST_WINDOW_HOST_BITS 47
+#else
+#define GUEST_WINDOW_HOST_BITS 32
+#endif
 // The entries of a chunked window's delta table with its guard (the table and its guard are this
 // many 8-byte entries).
 #define GUEST_WINDOW_DELTA_ENTRIES (UINT64_C(1) << 32)
@@ -93,7 +97,7 @@ static inline uintptr_t guest_window_host(const GuestWindow *window, uint64_t gu
 // chunked window's address that is none of its chunks' stays as it is.
 static inline uint64_t guest_window_guest(const GuestWindow *window, uintptr_t host) {
     if (!window->delta) return host - window->base;
-    if (host >> GUEST_WINDOW_HOST_BITS) return host;
+    if ((uint64_t)host >> GUEST_WINDOW_HOST_BITS) return host;
     int64_t reverse = guest_window_entry(window, window->reverse, host >> window->shift);
     return reverse == GUEST_WINDOW_NO_CHUNK ? host : host + (uint64_t)reverse;
 }
@@ -101,7 +105,7 @@ static inline uint64_t guest_window_guest(const GuestWindow *window, uintptr_t h
 // Whether host address `host` is in the window: one of its chunks', or the linear window's.
 static inline int guest_window_holds(const GuestWindow *window, uintptr_t host) {
     if (!window->delta) return window->base && host - window->base < window->size;
-    if (host >> GUEST_WINDOW_HOST_BITS) return 0;
+    if ((uint64_t)host >> GUEST_WINDOW_HOST_BITS) return 0;
     return guest_window_entry(window, window->reverse, host >> window->shift) != GUEST_WINDOW_NO_CHUNK;
 }
 

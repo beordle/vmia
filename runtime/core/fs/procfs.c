@@ -21,7 +21,6 @@
 #include <stdlib.h>
 #include <string.h>
 #if !defined(_WIN32)
-#include <unistd.h>
 #endif
 
 void kernel_procfs_init(KernelProcFs *fs, GuestMachine machine, const GuestMemory *memory, GuestFdTable *files,
@@ -61,14 +60,10 @@ static int64_t pid_of(const KernelProcFs *fs) {
 static int64_t ppid_of(const KernelProcFs *fs) { return fs->get_ppid ? fs->get_ppid() : 0; }
 
 int kernel_online_cpus(void) {
-#if defined(_WIN32)
-    return 4;
-#else
-    long count = sysconf(_SC_NPROCESSORS_ONLN);
+    int count = host_online_cpus();
     if (count < 1) count = 4;
     if (count > 64) count = 64;
-    return (int)count;
-#endif
+    return count;
 }
 
 // ---- File contents ----------------------------------------------------------------------------
