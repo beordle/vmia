@@ -256,7 +256,7 @@
 - 成立的：采用（`share_adopt_locked`）就是在索引里查（区域，偏移，指纹），得到代码在 bank 里的偏移，建本进程的块记录、填查找表；子进程（`x86_shadow_fork_space`）也只是按需查。代码偏移相对于 bank 的起点，不是绝对地址。翻译器有 `ahead_of_time` 方式：内联点不学习、直接出口经查找（`emit_indirect_exit_const`），代码放好后没有任何东西写它；出口的 rel32 仍报告出来，做映像的人可以在映像内部预先链好（映像内的 rel32 与映像在哪里无关）。
 - 不成立的：（a）索引是实例内存里一个可写的哈希表（`ShadowShareArea`），只有一个；持久缓存是把文件拷进它和 bank（30），不是映射。只读来源要一个同样形状（`shadow_share_find` 能查）的只读索引，`share_adopt_locked` 先查它、再查实例的（或反过来），每个来源有自己的代码基址；区域编号各索引各自的，所以要按区域键而不是编号对上。（b）JIT 填的共享代码在发布后还被改写：直接链接（`share_link_locked` 改出口的 rel32）、内联点学习（写 D 和跳转 B、未命中计数、放弃比较）。这些写的都是"各进程都一样"的内容（第 3 节），但它们是改代码。从只读来源采用的块必须不被改：它们要按 `ahead_of_time` 翻译（指纹里已有 `ahead_of_time` 之外的一切；要把 `ahead_of_time` 加进指纹，或者只读来源用自己的指纹编号），而且 `share_link_locked`、`learn_site` 要认出"站点在只读来源里"并不写（今天它们只问站点是否在共享 bank 里）。从 JIT 块到只读块的链接可以写在 JIT 块里（rel32 要够得着：只读映像要映射在 bank 附近）；只读块的出口只经查找，或做映像时在映像内链好。
 
-**arm64**：arm64 引擎没有实例共享的翻译（第 15.5 节，22-single-process.md）。它的翻译器已有 `ahead_of_time`（直接出口），窗口里 guest 内存经 x27，分支是 PC 相对；bank 头的桩里有跳板的绝对地址（`emit_bank_stub`，与 x86 的桩同样的问题），窗口之外的 `fixed_bias` 是常数。要接 AOT 来源，arm64 要先有共享 bank 和索引（按这里的键），再审一遍它发出的绝对地址（只读过代码，没有测）。
+**arm64**：第 15 节之后 arm64 引擎有实例共享的翻译（同一个索引、同一种键），它发出的代码经测试是地址无关的（`tests/arch/aarch64/test_position_independent.c`）。bank 头的桩里仍有跳板的绝对地址（`emit_bank_stub`，与 x86 的桩同样的问题），头是每个引擎自己的；接 AOT 来源时缺的与上面（a）到（c）相同，只是没有单元格：arm64 的块记录（偏移表、桩的 guest PC、摘要）已经跟在共享代码后面作为数据发布（第 15 节，`ShareMeta`），只读来源照样带上即可。
 
 ## 14. 与架构无关的一层（`engine/shadow/share.{h,c}`）
 
@@ -272,3 +272,27 @@
 指纹分两层：共同的部分是引擎（`arch`）、翻译器版本、窗口的种类和分块大小、`position_independent`、`ahead_of_time`、CPU 基线（`GuestIsaPolicy`）；其余是引擎自己的字节（x86：`X86ShareEngine`，即原来的 `immutable`、`divert`、查找表哈希、指令动作等）。整体清零后填，按字节比较。格式升到 3（`SHADOW_SHARE_FORMAT`），持久缓存的格式升到 2，旧文件不再被采用（构建身份本来也不同）。
 
 留给只读来源（AOT）的接口：引擎经 `shadow_share_adopt`、`shadow_share_locate` 查翻译，结果（`ShadowShareHit`）给出代码在本引擎地址空间里的位置和 `fixed`（只读来源的代码不许写链接、不许学习）。今天只有一个来源（实例的索引，JIT 和持久缓存都写进它），`fixed` 恒为 0；加一个只读来源时在这两个函数里先查它，调用者不变。
+
+## 15. arm64 引擎的实例共享（`engine/shadow/aarch64.c`，"Shared translations"）
+
+arm64 引擎（macOS、Windows ARM64）按 1 KiB 的单元翻译。它经第 14 节的一层加入实例共享：同一个索引、同样的键（区域、单元在区域里的偏移、指纹），指纹的引擎部分是 CPU 模型（MRS 读到的 ID 寄存器）和计数构建，共同部分里的窗口种类和分块大小、指令集策略就是它的窗口变体和 CPU 基线。
+
+**什么单元共享**：不可写的可执行单元（`page_is_immutable`），整个落在一个记录的区域里（`shadow_share_target`；区域的末尾不截断单元，单元要整个在区域里）。代码不能含本进程的宿主地址：在 guest 窗口里，翻译只有 guest 地址（`mov` 的立即数）和相对分支（到 bank 头的 `B`、单元内的分支、`ADR`）；没有窗口时只在没有低窗口（`fixed_bias` 为 0、不重定向）时共享，那时 guest 地址就是宿主地址。视图（同一宿主进程的另一个引擎）只在窗口里给。`test_position_independent.c` 把 3000 个随机单元（一半是分支、字面量读、ADR/ADRP、BLR/BR/RET、SVC）在相距 512 MiB 和约 127 TiB 的三个 bank 的同一偏移各翻译一次，七种方式（无窗口、线性、4 GiB、分块 16 MiB 和 4 KiB、无窗口和线性的 `ahead_of_time`）代码、偏移表、桩表、出口逐字节相同；对照：有低窗口时两个 `fixed_bias` 的翻译 200 个里 200 个不同。所以 arm64 不需要 x86 那样的 `position_independent` 请求、`share_shift` 和 `header_entry`：翻译器的输出本来就与 bank 在哪里无关，只与单元在 bank 里的偏移有关。
+
+**bank 的布局**：`[引擎自己的头 64 KiB][代码 ...]`，没有单元格（`ShadowShareLayout.cell_bytes` 为 0）。头是 `aarch64_build_bank_header` 的跳板桩，每个视图里由它的引擎在启动时写一次（`share_start`）。线程从实例切 128 KiB 的共享代码空间（`AArch64ThreadState.shared_space`，`share_reserve_locked`），一个单元最多 64 KiB 代码加 3.1 KiB 的记录。
+
+**单元的记录跟在代码后面**：引擎的页记录（`AArch64ShadowPage`）要偏移表、桩的 guest PC 表、主体的长度和摘要，这些在发布时写在代码之后（16 字节对齐，`ShareMeta`），采用时拷进本引擎的页记录（`share_keep_locked`）。所以本进程没有记录的共享单元也能定位：另一个进程写的链接把线程带进去时，安全点和故障的 guest PC 经索引的页反查和这段记录算出（`share_find_pc`，统计 `shared_located`）。索引项的 `code_bytes` 是 16 位，代码超过 65535 字节的单元（极少）不发布，本引擎私有地再翻译一次（`private_unit`）。
+
+**写进共享代码的**：直接分支只链接到同一区域的共享单元；内联点只学同一区域的共享单元；第一个目标在别的区域时放弃比较（对所有进程），是本进程自己同区域的私有代码时不动。共享代码里的链接不记 `DirectPatch`，从不撤销。从本引擎私有代码到共享单元的链接照常记录，退出共享时撤销。
+
+**退出**：本进程已加入的区域内存变化（`aarch64_shadow_invalidate`，以及 `aarch64_shadow_copy_out` 写私有可执行区）时整体退出到下一个程序：共享单元的记录离开查找表和桶，共享 bank 的记录像本进程的 bank 一样退役（撤销到它们的链接，推进纪元；还在共享代码里的线程按纪元回到引擎之前记录不释放，`request_reentry` 催它们），此后私有翻译。arm64 的回收本来就按纪元，所以不需要 x86 的三轮等待：共享单元的键不在 bank 退役之外的地方被别人放回本进程的表（表只由本引擎写）。满了（索引或 bank）时与 x86 一样退出（`shared_full`）。
+
+**fork 和 exec**：`aarch64_shadow_fork_space` 是 `x86_shadow_fork_space` 的对应：子引擎照抄父引擎的区域记录（`shadow_share_fork`），父进程已经退出或指纹不同时子进程不共享，直到它的下一个程序。`aarch64_shadow_reset`（execve、close）退役所有 bank 后重建共享 bank 的记录、清区域记录。宿主 fork 后 bank 没有留下的子进程（macOS 的 MAP_JIT，`aarch64_shadow_forked`）不再共享。
+
+**统计**：`shared_adopted`、`shared_published`、`shared_exits`、`shared_bytes`、`shared_located`、`shared_full`，接在 `aarch64_shadow_format_stats` 那一行后面。
+
+**测试**：`tests/arch/aarch64/engine_share.c`（qemu-aarch64，三种 CPU）：五个引擎各在自己的 4 GiB 线性窗口里，共享一组 bank（第一个在 bank 的地址，其余经视图：同一 memfd 再映射一次，头是各自的）。第一个进程翻译并发布 3 个单元；第二个映射同一文件的同一程序，翻译 0 个，采用 1 个，其余经第一个进程写在共享代码里的链接直接跑到；它从没记录过的单元里的宿主 PC 经索引找到（`shared_located`）。fork 子引擎（`aarch64_shadow_fork_space`）自己不登记任何映射，翻译 0 个。第一个进程把代码改成可写、改掉被调函数、再改回可执行：它退出共享（`shared_exits` 1），跑出新结果；第二个进程和 fork 子进程仍跑自己内存里的旧代码，结果不变、不退出。已经退出的进程的 fork 子进程不共享，跑它内存里的新代码。另一个文件的程序放在同一地址：自己的区域，重新翻译并发布，结果是它自己的。第一个进程 execve 后重新共享，从索引采用、不再翻译。
+
+**macOS**：引擎只编译过（check B、G）；worker 还没有接共享 bank。
+
+**没有做的**：Windows ARM64 worker 没有接共享 bank（只要求能编译）；arm64 的持久缓存（`share_cache.{h,c}` 可以直接用：没有单元格的引擎给 `cells` NULL）没有接，因为没有能跑 arm64 引擎的 Linux 宿主；多个引擎同时翻译同一单元的竞争（后发布的采用先发布的）只由代码保证，测试是顺序的。
