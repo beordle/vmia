@@ -24,6 +24,7 @@ typedef struct {
 typedef struct {
     int darwin_macho; // Darwin exec adapter supplies the image and initial stack.
     int darwin_storage_folders;
+    int darwin_platform_exec;
     DarwinExecutable darwin_executable;
     KernelExec exec;  // the program file, argv and envp (sys_exec.h)
     ElfImage image;   // planned from exec.contents

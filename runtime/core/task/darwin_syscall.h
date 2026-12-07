@@ -12,6 +12,7 @@ struct DarwinWorkqueueWait;
 struct DarwinMachPacket;
 struct DarwinMachWait;
 struct KernelChannels;
+struct KernelProcess;
 struct DarwinMutexWait;
 struct DarwinSurface;
 struct MmSource;
@@ -96,7 +97,7 @@ typedef struct {
     int (*file_volume)(const GuestFdResource *file, DarwinFileVolume *volume);
     int (*root_device_status)(uint64_t *status);
     int (*map_shared_cache)(GuestMemory *memory, const CacheFile *files, size_t file_count,
-                            uint64_t mappings, size_t mapping_count, uint64_t *base);
+                            uint64_t mappings, size_t mapping_count, uint64_t *base, int *protected_code);
     int64_t (*map_shared_object)(const struct MmSource *source, uint64_t offset, uint64_t size);
     void (*unlock_before_wait)(void);
     void (*lock_after_wait)(void);
@@ -158,8 +159,13 @@ typedef struct {
     uint32_t grant, grants;
 } DarwinMutexQueue;
 
+enum DarwinPlatformCode {
+    DARWIN_PLATFORM_CODE_UNKNOWN, DARWIN_PLATFORM_CODE_EXEC, DARWIN_PLATFORM_CODE_VERIFIED,
+};
+
 typedef struct {
     uint64_t shared_cache_base;
+    enum DarwinPlatformCode platform_code;
     uint32_t next_port, host_refs, bootstrap_refs;
     DarwinBootstrapPort bootstrap;
     uint32_t task_access_channel;
@@ -191,6 +197,7 @@ int kernel_darwin_spawn_apply(struct KernelTask *task, const GuestHost *host, co
 uint64_t kernel_darwin_recover_pc(struct KernelTask *task, uint64_t pc);
 void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int preserve_registered);
 void kernel_darwin_fork(DarwinAbiState *state);
+void kernel_darwin_set_platform_code(struct KernelProcess *process, enum DarwinPlatformCode code);
 void kernel_darwin_poll_mach(struct KernelTask *task, const GuestHost *host, const DarwinHost *darwin);
 uint32_t kernel_darwin_thread_port(DarwinAbiState *state);
 void kernel_darwin_discard_thread_port(DarwinAbiState *state, uint32_t name);

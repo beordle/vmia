@@ -213,6 +213,7 @@ const char *fixed_native_install(GuestMemory *memory, const KernelProgram *image
     KernelImageFile program_file = kernel_program_image(image);
     KernelImageFile interpreter_file = kernel_program_interpreter_image(image);
     engine.darwin_image = image->darwin_macho;
+    kernel_darwin_set_platform_code(darwin_guest_process(), DARWIN_PLATFORM_CODE_UNKNOWN);
     kernel_darwin_workqueue_proc_reset(darwin_guest_process());
     kernel_darwin_reset(&darwin_guest_process()->darwin, &darwin_guest_primitives, image->darwin_macho);
     if (engine.darwin_image)
@@ -385,6 +386,8 @@ const char *fixed_native_install(GuestMemory *memory, const KernelProgram *image
     if (engine.darwin_image) {
         KernelProcess *process = darwin_guest_process();
         process->darwin.storage_folders = image->darwin_storage_folders;
+        if (image->darwin_platform_exec)
+            kernel_darwin_set_platform_code(process, DARWIN_PLATFORM_CODE_EXEC);
         kernel_ptable_darwin_responsibility_on_exec(kernel_cred_table(process), process->pid, 0);
     }
     if (engine.darwin_image && engine.trace)
@@ -940,9 +943,13 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     // A guest exec can replace the address space once the caller is the only guest thread.
     GuestSyscallResult result = {.value = -LINUX_EOPNOTSUPP};
     uint64_t second_result = arch->saved_x[1];
+    enum DarwinPlatformCode old_platform_code = task->process->darwin.platform_code;
     if (number != 59 || fixed_native_exec_ready())
         result = kernel_darwin_syscall(task, &darwin_guest_host, &darwin_guest_primitives,
                                       number, arch->saved_x, &arch->tls, &second_result, &continuation);
+    if (engine.trace && old_platform_code != task->process->darwin.platform_code)
+        dprintf(engine.diagnostic_fd, "elfrun Darwin platform identity verified=%d syscall=%lld worker=%d\n",
+                task->process->darwin.platform_code == DARWIN_PLATFORM_CODE_VERIFIED, (long long)number, getpid());
     if (number == 2 && result.value >= 0) {
         if (!result.value) fixed_native_fork_child(0);
         // Darwin's fork wrapper selects the child's zero return using the second result.

@@ -584,7 +584,14 @@ static int darwin_map_shared_cache(KernelTask *task, const GuestHost *host, cons
         int error = kernel_files_check_exec_map(host->kernel_files, files[i].fd);
         if (error) return error;
     }
-    return darwin->map_shared_cache(memory, files, file_count, args[3], (size_t)args[2], base);
+    int protected_code = 0;
+    int check_code = task->process->darwin.platform_code != DARWIN_PLATFORM_CODE_UNKNOWN;
+    int result = darwin->map_shared_cache(memory, files, file_count, args[3], (size_t)args[2], base,
+                                          check_code ? &protected_code : NULL);
+    if (!result && check_code)
+        kernel_darwin_set_platform_code(task->process,
+            protected_code ? DARWIN_PLATFORM_CODE_VERIFIED : DARWIN_PLATFORM_CODE_UNKNOWN);
+    return result;
 }
 
 static int64_t darwin_entropy(const DarwinHost *darwin, const GuestMemory *memory, uint64_t address, uint64_t count) {
@@ -2733,8 +2740,9 @@ static int darwin_memory_entry_rpc(KernelTask *task, const GuestHost *host, cons
     return DARWIN_KERN_INVALID_ADDRESS;
 }
 
-static int darwin_private_text_remap(GuestMemory *memory, const DarwinHost *darwin, const DarwinRemapRequest *request,
+static int darwin_private_text_remap(KernelProcess *process, const DarwinHost *darwin, const DarwinRemapRequest *request,
                                      uint64_t reply_address) {
+    GuestMemory *memory = process->memory;
     enum { RETURN_DATA_ADDR = 0x100000 };
     const uint64_t mask = memory->page_size - 1;
     if (!darwin->remap_private || request->copy != 1 || request->inheritance || request->mask ||
@@ -2760,8 +2768,11 @@ static int darwin_private_text_remap(GuestMemory *memory, const DarwinHost *darw
     updated.regions = malloc(bytes);
     if (!updated.regions) return DARWIN_KERN_NO_SPACE;
     memcpy(updated.regions, memory->regions, bytes);
-    int result = mm_record_map(&updated, target, size, GUEST_READ | GUEST_EXEC) ? DARWIN_KERN_NO_SPACE :
-                 darwin->remap_private(memory, target, source, size);
+    int result = DARWIN_KERN_NO_SPACE;
+    if (!mm_record_map(&updated, target, size, GUEST_READ | GUEST_EXEC)) {
+        kernel_darwin_set_platform_code(process, DARWIN_PLATFORM_CODE_UNKNOWN);
+        result = darwin->remap_private(memory, target, source, size);
+    }
     if (result) {
         free(updated.regions);
     } else {
@@ -2822,7 +2833,7 @@ static int darwin_remap_rpc(KernelTask *task, const GuestHost *host, const Darwi
     DarwinMachHeader reply_header = {.bits = 18u << 8, .local_port = local, .id = request.header.id + 100};
     DarwinRemapReply reply = {.ndr = {[4] = 1}, .address = request.target, .protection = 5, .maximum = 5,
                               .trailer_size = 8};
-    int result = request.copy ? darwin_private_text_remap(memory, darwin, &request, address)
+    int result = request.copy ? darwin_private_text_remap(task->process, darwin, &request, address)
                               : darwin_shared_remap(task, host, darwin, &request, &reply);
     if (result) {
         reply_header.size = offsetof(DarwinMachStatusReply, trailer_type);
@@ -5031,11 +5042,24 @@ void kernel_darwin_fork(DarwinAbiState *state) {
     DarwinBootstrapPort bootstrap = state->bootstrap;
     uint32_t access = state->task_access_channel;
     int storage_folders = state->storage_folders;
+    enum DarwinPlatformCode platform_code = state->platform_code;
+    uint64_t shared_cache_base = state->shared_cache_base;
     // The child does not own the parent's receive queues or host display attachments.
     darwin_restore_registered(state, state->channels, handles);
     state->bootstrap = bootstrap;
     state->task_access_channel = access;
     state->storage_folders = storage_folders;
+    state->platform_code = platform_code;
+    state->shared_cache_base = shared_cache_base;
+}
+
+void kernel_darwin_set_platform_code(KernelProcess *process, enum DarwinPlatformCode code) {
+    enum DarwinPlatformCode old = process->darwin.platform_code;
+    if (old == code) return;
+    process->darwin.platform_code = code;
+    if (old == DARWIN_PLATFORM_CODE_VERIFIED || code == DARWIN_PLATFORM_CODE_VERIFIED)
+        kernel_ptable_set_darwin_platform(kernel_cred_table(process), process->pid,
+                                          code == DARWIN_PLATFORM_CODE_VERIFIED);
 }
 
 void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int preserve_registered) {

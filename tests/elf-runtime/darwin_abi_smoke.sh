@@ -5,12 +5,17 @@ set -eu
 unset ELFRUN_WRITABLE_ROOT
 
 if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
-    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|session|bootstrap|windowserver|mach|iokit|notify|screens|appkit|appkit-auto|overlay|file-flags|sandbox-files|sandbox-mmap|sandbox-sysctl|shm|launchd|launchd-external|boot-darwin [MACOS_ROOTFS]" >&2
+    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|session|bootstrap|windowserver|mach|mach-platform|iokit|notify|screens|appkit|appkit-auto|overlay|file-flags|sandbox-files|sandbox-mmap|sandbox-sysctl|shm|launchd|launchd-external|boot-darwin [MACOS_ROOTFS]" >&2
     exit 2
 fi
 elfrun=$1
 mode=$3
 [ "$mode" != sandbox-unlink ] || mode=sandbox-files
+platform_test=0
+if [ "$mode" = mach-platform ]; then
+    mode=mach
+    platform_test=1
+fi
 macos_root=${4-/}
 external_root=0
 if [ "$mode" = launchd-external ]; then
@@ -127,7 +132,8 @@ appkit|appkit-auto)
     ;;
 mach|iokit|overlay|file-flags|sandbox-files|sandbox-mmap|sandbox-sysctl|shm|launchd)
     if [ "$mode" = mach ]; then
-        xcrun clang -arch arm64 -O2 "$fixtures/darwin_mach_child.c" -o "$out/root/mach-child"
+        xcrun clang -arch arm64 -O2 -DVMIA_MACH_PLATFORM_SMOKE="$platform_test" \
+            "$fixtures/darwin_mach_child.c" -o "$out/root/mach-child"
     elif [ "$mode" = iokit ]; then
         xcrun clang -arch arm64 -O2 "$fixtures/darwin_iokit_child.c" -framework IOKit -framework CoreFoundation \
             -framework IOSurface -o "$out/root/iokit-child"

@@ -13,6 +13,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/attr.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
@@ -118,6 +120,17 @@ static int verify_boot_executable(Rootfs *fs, const char *path, const char *requ
     int valid = verify_open_code(fs, host_file_fd(&opened.resource), requirement, digest);
     guest_resource_close(opened.resource);
     return valid;
+}
+
+static int sealed_code_source(int fd) {
+    struct statfs filesystem;
+    if (fstatfs(fd, &filesystem) || !(filesystem.f_flags & MNT_RDONLY)) return 0;
+    struct attrlist query = {.bitmapcount = ATTR_BIT_MAP_COUNT, .volattr = ATTR_VOL_INFO | ATTR_VOL_CAPABILITIES};
+    struct { uint32_t size; vol_capabilities_attr_t volume; } attributes;
+    if (fgetattrlist(fd, &query, &attributes, sizeof(attributes), 0) || attributes.size != sizeof(attributes))
+        return 0;
+    return (attributes.volume.valid[VOL_CAPABILITIES_FORMAT] &
+            attributes.volume.capabilities[VOL_CAPABILITIES_FORMAT] & VOL_CAP_FMT_SEALED) != 0;
 }
 
 static int prepare_darwin_boot_code(Rootfs *fs) {
@@ -376,7 +389,8 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
     case ROOTFS_OPEN: return open_entry(fs, request, file);
     case ROOTFS_MEASURE_PLATFORM_CODE: {
         if (node.fd < 0) return -LINUX_EBADF;
-        if (node.mount != ROOT_MOUNT || fs->mounts[ROOT_MOUNT].writable) return -LINUX_EACCES;
+        if (node.mount != ROOT_MOUNT || fs->mounts[ROOT_MOUNT].writable || !sealed_code_source(node.fd))
+            return -LINUX_EACCES;
         static const char requirement[] = "-R=anchor apple and !(platform = 0)";
         return verify_open_code(fs, node.fd, requirement, reply->code_digest) ? 0 : -LINUX_EACCES;
     }
