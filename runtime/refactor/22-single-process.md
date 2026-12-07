@@ -483,13 +483,16 @@ x86-64 的翻译器（`arch/x86_64/window.c`）：GS 基址是窗口基址，gue
 
 - `MmHost.share(space, start, size, access, from, from_start)`：`space` 里 `[start, start+size)` 映射成 `from` 的 `[from_start, …)` 那段共享映射的同一份内存。Linux：`mremap(old, 0, size, MREMAP_MAYMOVE|MREMAP_FIXED, new)`（旧长度 0 对共享映射是"再映射一次"）；macOS：`mach_vm_remap(..., copy=FALSE, VM_INHERIT_SHARE)`；Windows：同一个 section 再 `MapViewOfFile3` 进占位预留（`VirtualAlloc2` 的 `MEM_RESERVE_PLACEHOLDER`，先 `VirtualFree(MEM_PRESERVE_PLACEHOLDER)` 拆出那一段）。按窗口分段（`guest_window_each_piece`）调用，两边各自的段可能不一样长，core 取两者较短的。
 - `GuestWindowHost.release(at, size)`：还回一段预留（Linux `munmap`，macOS `mach_vm_deallocate`，Windows `VirtualFree(MEM_RELEASE)`）。`guest_window_destroy` 用它还回窗口：线性窗口一整段；分块窗口每个有落点的块（从 reverse 表找）、表的预留和 `ready`。
+- 窗口的复用不要新原语（`guest_window_close`，第 15.8 节）：关掉的窗口由 core 留着（`core/mm/guest_window.c`），只用已有的 `release` 还回 arena 之外的落点。
 - 私有内存的拷贝：`MmHost.map`（匿名、可写）、`memcpy`、`MmHost.protect`；可选的 `MmHost.untouched` 说出匿名内存里哪些页从没碰过（Linux：`/proc/self/pagemap`，快照也用它；macOS：`mach_vm_page_query`；Windows：`QueryWorkingSetEx`），这些页在子进程里本来就是零，不拷。主线程 8 MiB 的栈大多没碰过，没有它 fork 一个静态小程序要 6 ms，有它 1.3 ms。
+- 私有文件映射（可选，三个一起）：`MmHost.file_keep(host_file, &handle, identity)` 给宿主自己的一个句柄和文件的身份（Linux：`F_DUPFD_CLOEXEC` 加 `fstat` 的 dev、ino），`file_drop` 放下它；`MmHost.unwritten` 说出私有文件映射里哪些页读到的仍是文件现在的内容（Linux：pagemap 里既不在内存也不在交换区，或在内存而且是文件自己的页，第 61 位；写过的页是进程自己的拷贝，第 61 位清零或在交换区）。子进程从同一个文件再映射这些页，只拷写过的。macOS 可以用 `mach_vm_page_query`（还没写时复制的页），Windows 用 `QueryWorkingSetEx`（仍与 section 共享的驻留页，不驻留的不知道就拷）；两边都还没有，没有时（NULL）照旧全拷。
 - 线程：`HostThread.interrupt`（踢）已有；起线程是 worker 的（Linux：`pthread_create`，Windows：`CreateThread`），经 `KernelInprocessOps.thread_start` 交给 core。
 - `KernelInprocessOps`（`core/task/inprocess.h`）是 worker 交给 core 的整张表：`process_new`（一个空的进程对象：同类的空窗口、它的引擎空间、第一个线程的存储）、`space`（`MmSpace`）、`space_forked`（程序断点这类地址空间旁的东西）、`thread_fork`（引擎的 fork，加 TLS 和 clear-tid）、`load`（在空窗口里装入程序）、`thread_start`、`process_release`（关引擎空间、还窗口、结束 watch 线程、释放对象）。core 的 `kernel_inprocess_fork`、`kernel_inprocess_exec`、`kernel_inprocess_end` 只经它碰宿主和引擎。
 
 ### 15.3 core 的部分
 
-- **`mm_fork_copy(child, parent)`**：对父进程的每个区域和栈：`GUEST_DONTFORK` 跳过；`GUEST_SHARED` 用 `MmHost.share`；其余在子进程里映射匿名可写内存，按两边窗口里宿主上连续的段拷贝可读的页（`GUEST_WIPEONFORK` 留零），再保护成区域的权限；区域表照抄（对象和偏移一起）。对象由宿主进程持有（`KernelProcessTable.self`），实例视图另记宿主进程里哪个内存映射着哪个对象（`kernel_objects_listed`），最后一个映射它的内存解除映射时才放下持有。这一步只读父进程的内存：调用者持有父进程的地址空间锁（fork 本来就在 `KSYS_LOCK_ALL` 里）。拷贝是 memcpy，没有写时复制：每 100 MB 约 10 ms（第 7.1 节）。
+- **`mm_fork_copy(child, parent)`**：对父进程的每个区域和栈：`GUEST_DONTFORK` 跳过；`GUEST_SHARED` 用 `MmHost.share`；记着文件的私有文件映射（`GuestRegion.file`，下一条）在子进程里从同一个文件的同一偏移再映射（私有、可写），只拷父进程写过的页（`MmHost.unwritten`）；其余在子进程里映射匿名可写内存，按两边窗口里宿主上连续的段拷贝可读的页（`GUEST_WIPEONFORK` 留零），再保护成区域的权限；区域表照抄（对象和偏移、文件和文件里的偏移一起）。
+- **区域记下私有文件映射的文件**（`GuestRegion.file`、`file_offset`；`core/mm/mm.h` 的 `MmFile`）：宿主给 `file_keep` 时，mmap 和装入程序（`kernel_image_load` 的两条路：直接映射文件、映射实例的映像拷贝）记下的私有文件映射指向一个 `MmFile`（宿主的句柄、文件的身份、引用计数）；同一内存里同一文件（身份相同）只有一个，fork 的子进程指向父进程的。区域表每次重建时新表里的每个区域持有它、旧表的放下，最后一个区域没了才 `file_drop`。拆分（mprotect、部分 munmap）保留每段在文件里的位置；相邻区域只有文件相同、文件偏移连续时才合并（和 Linux 一样，不同文件的映射不合并）；宿主移动的映射（`MmHost.move`）保留文件，宿主用拷贝移动或用新内存扩大的部分是匿名的。语义：Linux 的私有映射里没写过的页是页缓存的页，文件后来被写，父子进程都看到新内容；从文件再映射的子进程也是这样（原来拷贝的子进程看到的是 fork 时的内容，`tests/linux/fork_file.c` 的 `file_changed` 在旧构建上失败）。`MADV_DONTNEED` 过的页回到文件，pagemap 说它不在内存，子进程也从文件映射。父进程不能读的页（`PROT_NONE`）子进程得到文件的内容，写过的也是（原来是零，两者都不是 Linux 的；Linux 的子进程有父进程写的字节）。对象由宿主进程持有（`KernelProcessTable.self`），实例视图另记宿主进程里哪个内存映射着哪个对象（`kernel_objects_listed`），最后一个映射它的内存解除映射时才放下持有。这一步只读父进程的内存：调用者持有父进程的地址空间锁（fork 本来就在 `KSYS_LOCK_ALL` 里）。拷贝是 memcpy，没有写时复制：每 100 MB 约 10 ms（第 7.1 节）。
 - **进程状态**（`kernel_process_fork_state`）：和 `kernel_vfork_start` 给 vfork 子进程的一样，只是子进程有自己的地址空间、自己的线程：处理方式（`CLONE_CLEAR_SIGHAND` 清空）、`ignored`、信号帧布局、vDSO 的 sigreturn、描述符表的拷贝（打开文件描述共享，引用计数）、`KernelFiles` 的拷贝（工作目录、umask、mount 表）、子线程的 `KernelTask`（掩码、凭据、seccomp、名字、altstack 来自父线程，没有待处理的信号，没有定时器）。`CLONE_PIDFD` 的描述符在子进程的表里关掉（`KERNEL_PIDFD_CLONING`，宿主 fork 由 `after_fork` 关）。
 - **单独结束一个 guest 进程**：
   - `HostProc.end_alone(process, signal)`（可选）：信号的默认动作要结束进程时，core 先问它；宿主进程里有别的 guest 进程、而这个不是宿主进程的根时，它返回 1，core 不再结束宿主进程。今天的 `HostProc.default_action` 不变，根进程和普通模式照旧。
@@ -532,19 +535,19 @@ core 和登记不看寄存器。架构相关的全在引擎里：
 
 ### 15.7 每个宿主要实现的
 
-- Linux（今天）：`MmHost.share`（`mremap` 旧长度 0），`GuestWindowHost.release`（`munmap`），`LinuxEngine.fork`/`close`，`HostProc.end_alone`，捕获全部信号。
-- macOS：`GuestWindowHost.release`（`mach_vm_deallocate`）有了，只编译过；arm64 引擎的 fork/close/rebind 有了。还缺：`host/darwin/window_memory.c` 今天一个宿主进程只有一个（静态的）窗口，要先变成每个地址空间一份（像 Linux 的 `LinuxAddressSpace`），才能有 `process_new`；`MmHost.share` 用 `mach_vm_remap(copy=FALSE)`，`untouched` 用 `mach_vm_page_query`；worker 填 `KernelInprocessOps`。
-- Windows：`MapViewOfFile3` 进占位预留、`VirtualFree`；`CreateThread`；信号本来就是 core 自己分发的（`host/win32/signals.h`），所以 `end_alone` 是最简单的一处。没写，没测。
+- Linux（今天）：`MmHost.share`（`mremap` 旧长度 0），`GuestWindowHost.release`（`munmap`），`LinuxEngine.fork`/`close`，`HostProc.end_alone`，捕获全部信号；`MmHost.file_keep`、`file_drop`（`F_DUPFD_CLOEXEC`、`fstat`、`close`）和 `unwritten`（pagemap 的第 61、62、63 位）。
+- macOS：`GuestWindowHost.release`（`mach_vm_deallocate`）有了，只编译过；arm64 引擎的 fork/close/rebind 有了。还缺：`host/darwin/window_memory.c` 今天一个宿主进程只有一个（静态的）窗口，要先变成每个地址空间一份（像 Linux 的 `LinuxAddressSpace`），才能有 `process_new`；`MmHost.share` 用 `mach_vm_remap(copy=FALSE)`，`untouched` 用 `mach_vm_page_query`，`unwritten` 也用它（没有时私有文件映射照旧全拷）；worker 填 `KernelInprocessOps`。
+- Windows：`MapViewOfFile3` 进占位预留、`VirtualFree`；`CreateThread`；信号本来就是 core 自己分发的（`host/win32/signals.h`），所以 `end_alone` 是最简单的一处；`unwritten` 可以用 `QueryWorkingSetEx`（不驻留的页不知道，就拷）。没写，没测。
 
 ### 15.8 现状（Linux x86-64，`ELFRUN_WINDOW=1`、`=chunked`、`=linear`）
 
 做了的：
 
-- core：`kernel_inprocess_fork`、`kernel_inprocess_exec`、`kernel_inprocess_end`、`KernelInprocessOps`（`core/task/inprocess.{h,c}`）；`mm_fork_copy`、`MmHost.share`、`MmHost.untouched`、`guest_window_destroy`（`core/mm`）；`KernelProcessSet`（`core/task/process_set.{h,c}`）；`kernel_process_fork_state`/`kernel_process_fork_release`、`kernel_process_end_request`/`kernel_process_end_apply`/`kernel_process_ending`、`HostProc.end_alone`（`core/task/sys_process.c`、`sys_signal.c`）；`kernel_objects_listed`（共享对象的持有按宿主进程里的内存计）；`/proc/self/maps`、`auxv`、`exe` 跟着调用的进程；`kernel_pidfd_cloning`；`guest_vdso_clock_detach`。`tests/core/test_mm.c` 测 `mm_fork_copy`。
+- core：`kernel_inprocess_fork`、`kernel_inprocess_exec`、`kernel_inprocess_end`、`KernelInprocessOps`（`core/task/inprocess.{h,c}`）；`mm_fork_copy`、`MmHost.share`、`MmHost.untouched`、`guest_window_destroy`、`guest_window_close`（关掉的窗口留给下一个进程）、私有文件映射记下文件（`GuestRegion.file`、`MmFile`、`MmHost.file_keep`/`file_drop`/`unwritten`）（`core/mm`）；`KernelProcessSet`（`core/task/process_set.{h,c}`）；`kernel_process_fork_state`/`kernel_process_fork_release`、`kernel_process_end_request`/`kernel_process_end_apply`/`kernel_process_ending`、`HostProc.end_alone`（`core/task/sys_process.c`、`sys_signal.c`）；`kernel_objects_listed`（共享对象的持有按宿主进程里的内存计）；`/proc/self/maps`、`auxv`、`exe` 跟着调用的进程；`kernel_pidfd_cloning`；`guest_vdso_clock_detach`。`tests/core/test_mm.c` 测 `mm_fork_copy` 和区域里的文件（拆分、合并、移动、引用计数、fork 只拷写过的页），`test_guest_window.c` 测窗口的复用。
 - 引擎：`x86_shadow_thread_fork`、`x86_shadow_close`、`x86_shadow_rebind`、`x86_shadow_fork_space`；每个引擎空间都用实例共享的翻译（下面"共享翻译"）；`aarch64_shadow_thread_fork`、`aarch64_shadow_close`、`aarch64_shadow_rebind`（`tests/arch/aarch64/engine_fork.c`，qemu-aarch64 的三种 CPU）；`LinuxEngine.fork`/`close`，关掉的引擎空间（连同它的代码 bank 预留）给下一个进程复用；故障处理先看出故障的线程自己的空间。
-- 宿主：Linux 的窗口宿主有 `share`（`mremap` 旧长度 0）、`untouched`（`/proc/self/pagemap`）、`release`；macOS 的窗口宿主有 `release`（只编译过）。信号：多进程时宿主全部捕获，终端的信号记在登记上由 relay 交给每个进程，从实例外来的给根进程。
+- 宿主：Linux 的窗口宿主有 `share`（`mremap` 旧长度 0）、`untouched`（`/proc/self/pagemap`）、`release`、`file_keep`/`file_drop`/`unwritten`（`F_DUPFD_CLOEXEC`，pagemap 的第 61 位）；macOS 的窗口宿主有 `release`（只编译过）。信号：多进程时宿主全部捕获，终端的信号记在登记上由 relay 交给每个进程，从实例外来的给根进程。
 - worker：只填 `KernelInprocessOps`（`process_new` 等七个）；vfork 子进程的 `_exit` 和被杀用 `kernel_vfork_exit`；多进程时不起 zygote；快照在登记里多于一个进程时拒绝。`ELFRUN_WINDOW_FORK=host` 保留宿主 fork 作对比。普通模式（没有窗口）的路径没有变：fork 仍是宿主的写时复制 fork。
-- 测试：`tests/linux/inprocess.c`（原生、宿主 fork、分块和线性窗口各跑一遍）：fork 加 wait、私有和 `MAP_SHARED` 内存、fork 加 exec 经管道、posix_spawn 和 vfork、双向信号、SIGKILL 和 SIGTERM 杀带线程的子进程、子进程的故障、带线程的 `exit_group`、48 个子进程各带一个孙进程、三进程管道；`spawn.c`、busybox sh 和 bash 的管道、命令替换、子 shell、被杀的后台任务也在窗口模式下跑（`shadow-inprocess-*`）。strace 确认这些运行里除了 broker 和第一个 worker 没有别的宿主 fork。之后 broker 也成了这个宿主进程里的一个线程（13-broker.md 第 13 节）：一个实例就是一个宿主进程，`shadow-inprocess-window-one-host-process` 沿 `/proc` 的父进程链数出来（之前是 2 个：broker 和 worker）。
+- 测试：`tests/linux/inprocess.c`（原生、宿主 fork、分块和线性窗口各跑一遍）：fork 加 wait、私有和 `MAP_SHARED` 内存、fork 加 exec 经管道、posix_spawn 和 vfork、双向信号、SIGKILL 和 SIGTERM 杀带线程的子进程、子进程的故障、带线程的 `exit_group`、48 个子进程各带一个孙进程、三进程管道；`spawn.c`、busybox sh 和 bash 的管道、命令替换、子 shell、被杀的后台任务也在窗口模式下跑（`shadow-inprocess-*`）。strace 确认这些运行里除了 broker 和第一个 worker 没有别的宿主 fork。`tests/linux/fork_file.c`（原生、普通模式、分块和线性窗口的进程内 fork、窗口加宿主 fork）：fork 前写过、`MADV_DONTNEED` 过、mprotect 过、mremap 移动过的私有文件映射，相邻的两个文件，fork 前后被写的文件（Linux 上子进程看到新内容）；相继在同一地址（arena 里和远在 arena 之外）映射、填写、跑代码的进程（fork 的和 posix_spawn 的）：后来的进程映射之前读那里会出错，映射后是零，跑的是自己的代码。之后 broker 也成了这个宿主进程里的一个线程（13-broker.md 第 13 节）：一个实例就是一个宿主进程，`shadow-inprocess-window-one-host-process` 沿 `/proc` 的父进程链数出来（之前是 2 个：broker 和 worker）。
 
 共享翻译之前（`834c241`）的测量（`tests/perf/micro.c` 的 `proc.*`，静态 musl，`-b 1000`；4 核虚拟机，5 轮交错：原生、普通模式、分块窗口加宿主 fork（`ELFRUN_WINDOW_FORK=host`）、分块窗口加进程内 fork；中位数，µs）：
 
@@ -569,12 +572,12 @@ shell 不一样。busybox sh（Alpine，动态链接的 musl）的循环，同�
 
 | 部分 | µs | 性质 |
 | --- | --- | --- |
-| `process_new`：预留分块窗口和它的表、重用一个关掉的引擎空间 | 316 | 可改：窗口的预留可以留着给下一个进程（像引擎空间一样复用） |
-| `mm_fork_copy` | 910 | 部分固有：私有内存只能拷。可改的是私有文件映射里从没写过的页（busybox 和 musl 的代码、只读数据）：pagemap 第 61 位说它们仍是文件的页，子进程可以从同一个文件再映射，而不是拷。这要求区域记下宿主的文件和偏移（今天 `GuestRegion` 只有对象） |
+| `process_new`：预留分块窗口和它的表、重用一个关掉的引擎空间 | 316 | 可改：窗口的预留可以留着给下一个进程（像引擎空间一样复用）。已做，见下面"窗口的复用" |
+| `mm_fork_copy` | 910 | 部分固有：私有内存只能拷。可改的是私有文件映射里从没写过的页（busybox 和 musl 的代码、只读数据）：pagemap 第 61 位说它们仍是文件的页，子进程可以从同一个文件再映射，而不是拷。这要求区域记下宿主的文件和偏移（当时 `GuestRegion` 只有对象）。已做，见下面"私有文件映射从文件再映射" |
 | `thread_fork`、`fork_state`、CLONE_CHILD_SETTID | 9 | |
 | `start`：起宿主线程（含 1 MiB 的调度栈） | 221 | 小部分可改（线程复用） |
 | 结束：进程表、关描述符（`end_kernel`） | 110 | 固有 |
-| 结束：关引擎空间、还窗口（`release`） | 440 | 可改：同 `process_new`，复用窗口 |
+| 结束：关引擎空间、还窗口（`release`） | 440 | 可改：同 `process_new`，复用窗口。已做（关引擎空间的部分没有改） |
 | **子进程里的翻译** | 约 2000 | **可改，最大的一块**：子进程的引擎空间是空的，fork 之后要把父进程已经翻译过的 shell 代码重新翻译一遍，exec 的程序也从零翻译；宿主 fork 的子进程继承父进程的翻译（写时复制），zygote 起的 worker 经实例共享的 bank 拿到别的进程翻译过的代码 |
 
 所以 fork 加 exec 慢一倍不是拷贝造成的：拷贝和窗口的建拆合计约 1.7 ms，子进程里重新翻译约 2 ms（总时间减去上面各部分）。
@@ -595,11 +598,41 @@ shell 不一样。busybox sh（Alpine，动态链接的 musl）的循环，同�
 
 fork 加 exec 现在比宿主 fork 快；子 shell 还慢约 20%：子进程的块要逐个从索引采用（每个约 1–2 µs，一次一把引擎锁），窗口和引擎空间的建拆、拷贝仍在（上表的 `process_new`、`release`、`mm_fork_copy`）。fork 时把父进程的共享块全部预先登记进子进程试过：每块约 450 ns，busybox sh 的 1600 个块要 0.7 ms，比子 shell 按需采用的几百个块还贵，没有采用。
 
+**窗口的复用（已做）**：关掉的窗口像引擎空间一样留给下一个进程（`guest_window_close`，`core/mm/guest_window.{h,c}`）。放在 core 的 `guest_window.c` 而不是 `core/task/inprocess.c`：只有它知道窗口的表，知道怎样把一个用过的窗口变回新窗口的样子；它也是每个宿主的窗口提供者（Linux、macOS、Windows）共用的一层，提供者不用改，也不要新原语（还回落点用已有的 `GuestWindowHost.release`）。留着的窗口是宿主进程级的（`tools/globals.txt` 的 `host`），最多 `GUEST_WINDOW_KEPT`（8）个，多了的照旧还回；`guest_window_linear`、`guest_window_chunked_init` 先找同一提供者、同一种类（线性窗口同样大小，分块窗口同样的块和 arena）的窗口。
+- 留着的窗口不留下上一个进程的任何东西：调用者先解除 guest 的所有映射（`linux_memory_destroy` 里的 `linux_memory_reset`，每一段回到预留：没有内容，访问出错），只有区域表空了（真的全解除了）才留，不然照旧还回。分块窗口 arena 之外的落点在关掉时还回，表项回到 `GUEST_WINDOW_NO_CHUNK`：从 reverse 表已建的页里找（和 `guest_window_destroy` 一样），不碰没建的页；arena 和它后面那一块的落点留着，表项就是新窗口会给的。翻译不按窗口记：引擎空间在窗口之前关掉，翻译跟着丢掉，窗口模式的代码在同类的任何窗口里都能跑（27-shared-translations.md 第 12 节）。
+- 测试：`tests/core/test_guest_window.c`（关掉后留着、arena 外的落点还回而不建新的表页、别的种类不拿、同种类拿回来后与新窗口一样、最多留 8 个）；`tests/linux/fork_file.c` 的 `recycled`：fork 的和 posix_spawn 的进程相继在同一地址（arena 里，和 arena 外的 96 TiB）映射、填写、跑代码，后来的进程映射之前读那里出错，映射后是零，跑的是自己的代码。故意不解除映射就留窗口的构建在这里失败。
+
+**私有文件映射从文件再映射（已做）**：见第 15.3 节"区域记下私有文件映射的文件"和 `mm_fork_copy`。busybox sh 的 fork 里拷贝的大部分是 busybox 和 musl 的代码和只读数据，从没写过，现在子进程从同一个文件映射它们。
+
+插桩（同上法，在 `process_new`、`process_release`、`mm_fork_copy` 周围；busybox sh 的两个循环各 300 次，之前 `9705d42` 和之后交错各 3 轮，每次 fork 的平均 µs，范围）：
+
+| 部分 | 之前 | 之后 |
+| --- | --- | --- |
+| `process_new` 里的窗口（`open_window`） | 128–310 | 1–3 |
+| `mm_fork_copy` | 793–1289 | 178–267 |
+| 结束：解除 guest 的映射（`linux_memory_reset`） | 56–154 | 47–68 |
+| 结束：还窗口（`linux_memory_destroy` 的其余） | 90–187 | 9–16 |
+| 结束：关引擎空间（`LinuxEngine.close`，没有改） | 106–159 | 118–202 |
+
+（窗口本身的建拆在单独的程序里只要约 19 µs 和 6 µs；在 worker 里贵得多，是因为每次都改宿主的地址空间：和同时退出的上一个子进程的解除映射争同一把锁，并要打断别的线程刷新 TLB。）
+
+测量（`tests/perf/micro.c` 的 `proc.*`，静态 musl，`-b 1000`；busybox sh 的两个循环各 300 次，每次的 µs；Intel Xeon 2.1 GHz 的 4 核虚拟机，和别的代理共用，它们的构建和 wine 测试一直在跑）。两次，都交错：第一次 5 轮，负载 6–12，每轮依次原生、之前（`9705d42`）、只有窗口复用、两者都有，各三种模式；第二次 7 轮，负载 12–18（原生 fork 慢到 7 倍），构建的次序每轮轮换。绝对数是第一次的中位数（普通和宿主 fork 两列是两者都有的构建的）；比值是每轮里同一用例两个构建之比的中位数（同一轮里负载相近），写成"第一次 / 第二次"。
+
+| 用例 | 原生 | 普通 | 宿主 fork | 进程内，之前 | 进程内，窗口复用 | 进程内，两者 | 复用/之前 | 两者/复用 | 两者/之前 | 两者/宿主 fork | 两者/普通 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `proc.fork-exit-wait` | 101 | 1234 | 1259 | 1836 | 1314 | 816 | 0.72 / 1.00 | 1.21 / 0.76 | 0.77 / 0.78 | 0.66 / 0.57 | 0.69 / 0.52 |
+| `proc.fork-exec` | 191 | 2458 | 2183 | 2372 | 1446 | 1235 | 0.79 / 0.95 | 0.96 / 1.03 | 0.98 / 1.00 | 0.56 / 0.54 | 0.56 / 0.66 |
+| `proc.posix-spawn` | 134 | 2200 | 2729 | 1804 | 1005 | 1266 | 0.86 / 1.06 | 1.19 / 0.85 | 1.13 / 0.92 | 0.46 / 0.52 | 0.46 / 0.58 |
+| sh `/bin/busybox true` | – | 2744 | 3189 | 3793 | 3261 | 1931 | 0.91 / 1.06 | 0.69 / 0.70 | 0.63 / 0.78 | 0.65 / 0.63 | 0.70 / 0.68 |
+| sh `(:)` | – | 1644 | 1754 | 2770 | 2339 | 1258 | 0.99 / 1.07 | 0.54 / 0.61 | 0.60 / 0.64 | 0.72 / 0.73 | 0.76 / 0.77 |
+
+窗口复用本身在端到端的数字里分不出噪声（第一次 0.72–0.99，第二次 0.95–1.07；没有改动的普通模式在两次里也差到 ±20%），插桩里它每个进程省下约 0.35 ms（建窗口约 250 µs，还窗口约 110 µs）。私有文件映射从文件再映射在 busybox sh 上省得最多（`true` 0.69 / 0.70，`(:)` 0.54 / 0.61）；`proc.*` 是静态小程序，几乎没有要拷的文件页，在噪声以内。两者合起来，进程内 fork 的 busybox sh 循环比宿主 fork 快（0.63–0.73），也比普通模式快（0.68–0.77）；之前子 shell 比宿主 fork 慢（上表：`(:)` 1.19）。
+
 还没做的（按重要性）：
 
 1. **子进程采用块的代价**：按需采用每块要进一次引擎、取一次锁、建一条 `X86Block`（`record_block`）。可以更便宜的：批量采用父进程最近跑过的块（要记下"最近"），或让查找表在没有块记录时也能指向共享块（要处理链接：`link_if_free` 找不到记录就不链接）。
-2. **fork 的拷贝**：私有文件映射里没写过的页从文件再映射（区域记下宿主文件和偏移，pagemap 第 61 位挑出仍是文件页的）；窗口的预留和引擎空间一样复用，省掉 `process_new` 和 `release` 的大部分。
-3. **macOS 和 Windows 的 worker**：填 `KernelInprocessOps`。macOS 先把窗口宿主从一个宿主进程一个窗口改成每个地址空间一个，再补 `MmHost.share`、`untouched`；Windows 的窗口宿主还没有（第 15.7 节）。arm64 引擎的回调已有；arm64 引擎没有实例共享的翻译，进程内的子进程都从零翻译，要有的话见第 15.5 节表里"共享的翻译"一行。macOS 和 Windows x64 的 x86-64 引擎拿到了视图和地址无关的翻译（引擎是共用的），但它们的宿主不给视图（只有第一个引擎有共享 bank），只编译过。
+2. **fork 和结束里剩下的**：关引擎空间（约 150 µs，`x86_shadow_close` 的 `reset_all`）；起宿主线程（约 220 µs，可复用线程）；`mm_fork_copy` 剩下的约 0.2 ms 是匿名内存碰过的页和写过的文件页的拷贝，加每段一次 pagemap 的读（每次 `open` 一次 `/proc/self/pagemap`）。父进程不能读（`PROT_NONE`）的私有页子进程拿不到父进程写的字节（文件映射得到文件的内容，匿名内存得到零）：要临时让宿主页可读，或者用 `process_vm_readv` 一类的宿主原语。
+3. **macOS 和 Windows 的 worker**：填 `KernelInprocessOps`。macOS 先把窗口宿主从一个宿主进程一个窗口改成每个地址空间一个，再补 `MmHost.share`、`untouched`；Windows 的窗口宿主还没有（第 15.7 节）。arm64 引擎的回调已有；arm64 引擎没有实例共享的翻译，进程内的子进程都从零翻译，要有的话见第 15.5 节表里"共享的翻译"一行。macOS 和 Windows x64 的 x86-64 引擎拿到了视图和地址无关的翻译（引擎是共用的），但它们的宿主不给视图（只有第一个引擎有共享 bank），只编译过。窗口的复用在那里不用改什么（`guest_window_close` 是 core 的），但留着的窗口占着地址空间（Linux 上一个分块窗口约 97 GiB 的预留，最多 8 个）：地址空间少的宿主（iOS）要让提供者定留几个；私有文件映射在那里要补 `file_keep`、`file_drop`、`unwritten`，不然 fork 照旧全拷。
 4. **已知差别**：`RUSAGE_SELF` 是宿主进程合计；vDSO 页只刷新一个进程的；tmpfs 节点的可写映射标记按持有者记（第 15.6 节）；一个继承来的 signalfd 读的还是创建它的进程的信号。
 5. 窗口模式下已有、和本节无关的问题（`30a0bfc` 上就有）：`lea disp(%rsp), %rsp` 翻译错，之后的 `pop` 以 #SS 结束（宿主报 SIGBUS）。最小复现是一个静态程序执行 `push $42; sub $8, %rsp; lea 8(%rsp), %rsp; pop %rax`；`/usr/local/bin/python3.13`（BOLT 过的非 PIE 程序，`visit_decref` 里有这条指令）在窗口模式下直接跑就以 SIGBUS 结束，`bash -c 'python3 ...'` 按 PATH 先找到它。`arch/x86_64/window.c` 对 LEA 只特殊处理了 `lea r, [rsp+…]`（r 不是 RSP，`emit_lea_from_rsp`）和 `lea rsp, [r+disp]`（r 不是 RSP，`emit_rsp_fast`），`lea rsp, [rsp+disp]` 落进 `emit_rsp_value` 的通用路径。按契约，基于 RSP 的地址计算在宿主地址上照原样做就对（和 push/pop 一样），所以 `lea rsp, [rsp+disp]`（没有 index）应该原样发出（`X86_WINDOW_PLAIN`）。翻译器的修正另做，并更新 `test_digest`。
 ## 16. Windows 上的窗口（实验性，`ELFRUN_WINDOW`）

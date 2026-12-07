@@ -148,8 +148,8 @@ int main(void) {
         memcpy((void *)(uintptr_t)patched_at(j), function, sizeof(function));
     }
     static GuestRegion regions[2];
-    regions[0] = (GuestRegion){{region_a}, A_BYTES, GUEST_READ | GUEST_EXEC, {0, 0}, 0};
-    regions[1] = (GuestRegion){{region_b}, B_BYTES, GUEST_READ | GUEST_WRITE | GUEST_EXEC, {0, 0}, 0};
+    regions[0] = (GuestRegion){{region_a}, A_BYTES, GUEST_READ | GUEST_EXEC, {0, 0}, 0, NULL, 0};
+    regions[1] = (GuestRegion){{region_b}, B_BYTES, GUEST_READ | GUEST_WRITE | GUEST_EXEC, {0, 0}, 0, NULL, 0};
     engine_host_start(regions, 2);
 
     pthread_t threads[RUNNERS], patching;

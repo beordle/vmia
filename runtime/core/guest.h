@@ -34,6 +34,13 @@ typedef struct {
     // for every other mapping, and where the memory has no objects (GuestMemory.objects).
     KernelObjectId object;
     uint64_t offset;
+    // A private mapping of a file (core/mm/mm.h, MmFile): the file, which the region list holds while a
+    // region names it, and the offset in it of `start`, so that a fork into another address space
+    // maps the pages the process never wrote from the file again rather than copying them
+    // (mm_fork_copy). NULL where the host keeps no file (MmHost.file_keep), and for every other
+    // mapping. Only core/mm/mm.c's region list sets it; a copy of a region elsewhere holds nothing.
+    struct MmFile *file;
+    uint64_t file_offset;
 } GuestRegion;
 
 struct KernelObjects;
