@@ -367,11 +367,13 @@ host/darwin/unnamed.c
 # host in it. tests/cli builds it with what of core/ it fills in.
 [cli]
 cli/command.c
+cli/environment.c
 
 # What makes the command line a program: with a host's implementation of core/instance/launch.h
 # (a worker target's sections), it is that host's `vmia`.
 [cli-main]
 cli/main.c
+cli/install.c
 
 [cli-test-support]
 core/instance/run_spec.c
@@ -390,6 +392,7 @@ display/display_cocoa.m
 # and windows_run_fork serve), the mounts and program images, memory, fork and snapshots.
 [windows-common]
 host/win32/launcher.c
+host/win32/state_dir.c
 host/win32/mounts.c
 host/win32/image.c
 host/win32/win_hal.c
@@ -451,6 +454,7 @@ worker/win32_aarch64.c
 # arch-x86_64 and shadow-x86_64: the worker and the host parts only it uses.
 [linux-x86_64]
 worker/linux_x86_64.c
+host/posix/state_dir.c
 host/linux/memory.c
 host/linux/window_memory.c
 host/linux/process_table.c
