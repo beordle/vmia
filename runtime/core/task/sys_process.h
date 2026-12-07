@@ -38,8 +38,9 @@ void kernel_process_forked(KernelTask *task, int32_t pid, int64_t host, int64_t 
 // clone, fork and vfork with the table (sys_task.h). `create` is the host's GUEST_CLONE_THREAD
 // or GUEST_FORK, with the KernelCloneArgs in args[0..4] and the new task's id in args[5]: it
 // returns the host identity of what it made (a host thread; a host process in the parent), 0 in
-// a fork child and as a vfork child starts, or a negative errno. Writes the tid words.
-int64_t kernel_clone_task(KernelTask *task, const KernelCloneArgs *request, int kind,
+// a fork child and as a vfork child starts, or a negative errno. Writes the tid words, and makes
+// CLONE_PIDFD's descriptor in `files`, the calling thread's table (core/task/pidfd.h).
+int64_t kernel_clone_task(KernelTask *task, GuestFdTable *files, const KernelCloneArgs *request, int kind,
                           int64_t (*create)(KernelTask *task, int kind, const uint64_t args[6], void *context),
                           void *context);
 
@@ -86,7 +87,8 @@ int kernel_waitid_selector(uint64_t type, int32_t id, KernelWaitSelector *select
 int64_t kernel_wait4_output(const GuestMemory *memory, uint64_t status, uint64_t usage, const KernelWaitResult *got);
 // A null result clears siginfo and leaves rusage untouched.
 int64_t kernel_waitid_output(const GuestMemory *memory, uint64_t address, uint64_t usage, const KernelWaitResult *got);
-int64_t kernel_waitid(KernelTask *task, const uint64_t args[6]);
+// waitid; P_PIDFD's descriptor is one of `files` (core/task/pidfd.h).
+int64_t kernel_waitid(KernelTask *task, const GuestFdTable *files, const uint64_t args[6]);
 // Fill the user and system timevals at the start of the Linux rusage layout.
 void kernel_children_usage(KernelProcess *process, int64_t timevals[4]);
 // prctl(PR_SET_CHILD_SUBREAPER, value) and prctl(PR_GET_CHILD_SUBREAPER, address).

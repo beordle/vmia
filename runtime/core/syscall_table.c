@@ -168,6 +168,8 @@
     /* Processes and threads */                                                    \
     BOTH(clone, 56, 220, ALL, 0)                                                   \
     BOTH(clone3, 435, 435, ALL, 0)                                                 \
+    BOTH(pidfd_open, 434, 434, PATH, 0)                                            \
+    BOTH(pidfd_send_signal, 424, 424, PATH, 0)                                     \
     BOTH(unshare, 272, 97, ALL, 0)                                                 \
     X86(fork, 57, ALL, 0)                                                          \
     X86(vfork, 58, ALL, 0)                                                         \
@@ -177,7 +179,7 @@
     BOTH(wait4, 61, 260, MMR, BLOCK)                                               \
     BOTH(perf_event_open, 298, 241, ALL, 0)                                        \
     X86(ptrace, 101, SIGNAL, BLOCK)                                                 \
-    BOTH(waitid, 247, 95, MMR, BLOCK)                                              \
+    BOTH(waitid, 247, 95, PATH, BLOCK)                                             \
     BOTH(uname, 63, 160, MMR, 0)                                                   \
     X86(getrlimit, 97, MMR, 0)                                                     \
     X86(setrlimit, 160, MMR, 0)                                                    \

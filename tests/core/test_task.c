@@ -43,6 +43,16 @@ static void check_clone(void) {
     CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_VM | KERNEL_CLONE_VFORK | KERNEL_CLONE_FILES, &args),
              KERNEL_TASK_PROCESS);
     CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_FILES, &args), -LINUX_EINVAL);
+    // CLONE_PIDFD: clone writes the descriptor where CLONE_PARENT_SETTID writes the tid, so not both;
+    // not for a thread, and not with CLONE_DETACHED.
+    CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_PIDFD, &args), KERNEL_TASK_PROCESS);
+    CHECK_EQ(args.pidfd, 0x2000);
+    CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_PIDFD | KERNEL_CLONE_PARENT_SETTID, &args), -LINUX_EINVAL);
+    CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_PIDFD | KERNEL_CLONE_DETACHED, &args), -LINUX_EINVAL);
+    CHECK_EQ(decode(GUEST_X86_64, (PTHREAD & ~(uint64_t)KERNEL_CLONE_PARENT_SETTID) | KERNEL_CLONE_PIDFD, &args),
+             -LINUX_EINVAL);
+    CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_, &args), KERNEL_TASK_PROCESS);
+    CHECK_EQ(args.pidfd, 0);
     KernelCloneArgs fork = kernel_clone_fork(0), vfork = kernel_clone_fork(1);
     CHECK_EQ(fork.flags, SIGCHLD_);
     CHECK_EQ(vfork.flags, SIGCHLD_ | KERNEL_CLONE_VM | KERNEL_CLONE_VFORK);
@@ -113,6 +123,15 @@ static void check_clone3(void) {
     wire[0] |= KERNEL_CLONE_DETACHED;
     CHECK_EQ(kernel_clone3_decode(&memory, UINT64_C(1) << 47, base, 88, &args), -LINUX_EINVAL);
     wire[0] = SIGCHLD_;
+    CHECK_EQ(kernel_clone3_decode(&memory, UINT64_C(1) << 47, base, 88, &args), -LINUX_EINVAL);
+    // clone3's CLONE_PIDFD has a word of its own; the same word as parent_tid is EINVAL.
+    wire[0] = KERNEL_CLONE_PIDFD;
+    wire[1] = 0x7000;
+    CHECK_EQ(kernel_clone3_decode(&memory, UINT64_C(1) << 47, base, 88, &args), KERNEL_TASK_PROCESS);
+    CHECK_EQ(args.pidfd, 0x7000);
+    wire[0] = KERNEL_CLONE_PIDFD | KERNEL_CLONE_PARENT_SETTID;
+    CHECK_EQ(kernel_clone3_decode(&memory, UINT64_C(1) << 47, base, 88, &args), KERNEL_TASK_PROCESS);
+    wire[1] = wire[3];
     CHECK_EQ(kernel_clone3_decode(&memory, UINT64_C(1) << 47, base, 88, &args), -LINUX_EINVAL);
 }
 

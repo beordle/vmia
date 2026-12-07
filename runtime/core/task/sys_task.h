@@ -16,6 +16,7 @@ enum {
     KERNEL_CLONE_FS = 0x200,
     KERNEL_CLONE_FILES = 0x400,
     KERNEL_CLONE_SIGHAND = 0x800,
+    KERNEL_CLONE_PIDFD = 0x1000,
     KERNEL_CLONE_VFORK = 0x4000,
     KERNEL_CLONE_PARENT = 0x8000,
     KERNEL_CLONE_THREAD = 0x10000,
@@ -35,9 +36,11 @@ enum {
 };
 #define KERNEL_CLONE_CLEAR_SIGHAND UINT64_C(0x100000000)
 
-// What GUEST_CLONE_THREAD and GUEST_FORK receive, in this order, as their uint64_t args[6].
+// What GUEST_CLONE_THREAD and GUEST_FORK receive, in this order, as their uint64_t args[6];
+// `pidfd` is core/'s alone: where CLONE_PIDFD's descriptor goes (core/task/pidfd.h).
 typedef struct {
     uint64_t flags, stack, parent_tid, child_tid, tls;
+    uint64_t pidfd;
 } KernelCloneArgs;
 
 typedef enum {

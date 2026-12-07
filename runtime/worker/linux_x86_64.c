@@ -597,7 +597,8 @@ static void *thread_main(void *argument) {
 // thread that starts in a copy of the caller's guest state, whose host tid it returns. It waits for the process lock, which the caller holds
 // until its clone call is done, before it runs guest code.
 static int64_t clone_thread(LinuxGuestThread *parent, const uint64_t args[6]) {
-    KernelCloneArgs request = {args[0], args[1], args[2], args[3], args[4]};
+    KernelCloneArgs request = {.flags = args[0], .stack = args[1], .parent_tid = args[2],
+                               .child_tid = args[3], .tls = args[4]};
     if ((request.flags & KERNEL_CLONE_SETTLS) && request.tls >= worker.space.high) return -LINUX_EPERM;
     WorkerThread *child = calloc(1, sizeof(*child));
     if (!child) return -LINUX_ENOMEM;
@@ -856,7 +857,8 @@ static void become_child_process(KernelTask *task, int32_t pid) {
 // and continues on `stack` when one is given. Returns the host pid in the parent.
 static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
     LinuxGuestThread *thread = &task_thread(task)->guest;
-    KernelCloneArgs request = {args[0], args[1], args[2], args[3], args[4]};
+    KernelCloneArgs request = {.flags = args[0], .stack = args[1], .parent_tid = args[2],
+                               .child_tid = args[3], .tls = args[4]};
     if ((request.flags & KERNEL_CLONE_SETTLS) && request.tls >= worker.space.high) return -LINUX_EPERM;
     if (!task->regs) return -LINUX_ENOSYS; // the engine always hands them over
     int error = linux_signals_watch_children(task->process);
