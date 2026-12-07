@@ -180,6 +180,10 @@ struct Instance {
     // Native transports retained by the broker for an open socket description's lifetime.
     int (*pin_socket)(Instance *instance, KernelObjectId description, uintptr_t socket);
     void (*reap_sockets)(Instance *instance);
+    // The broker this host process runs itself, where every process of the instance lives in it
+    // (core/instance/broker_role.h, the in-process transport): what the members above reach. NULL
+    // where the broker is a host process of its own, or there is none.
+    struct KernelBroker *broker;
     KernelSharedFifos *fifos;
     // This process's view of the instance's perf events (core/perf/perf.h).
     KernelPerf *perf;

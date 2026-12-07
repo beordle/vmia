@@ -137,6 +137,7 @@ core/net/dns_map.c
 core/net/dns.c
 core/instance/instance_local.c
 core/instance/broker.c
+core/instance/broker_role.c
 
 # The guest ABI's architecture-independent part (abi/), the same layer as core/: every target with
 # core has it.
