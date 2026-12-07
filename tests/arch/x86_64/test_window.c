@@ -22,8 +22,17 @@ enum {
     FAR = 0x88000000,           // guest memory beyond a disp32 (absolute), which RIP-relative operands reach
     FAR_BYTES = 4096,
 };
-static const uintptr_t WINDOW = (uintptr_t)UINT64_C(0x7e0000000000); // the window's base
-static unsigned char *ordinary, *windowed, *ordinary_far, *windowed_far;
+static const uintptr_t WINDOW = (uintptr_t)UINT64_C(0x7e0000000000); // the linear window's base
+// The chunked window's: chunks of 16 MiB, GUEST's and FAR's each at a host slot of its own, far from
+// the guest's address and from each other, and every other chunk at a slot that faults.
+enum { SHIFT = 24 };
+// Each mode's memory (X86_WINDOW_NONE, _LINEAR, _CHUNKED): GUEST's region and FAR's, where the
+// guest's stack is on the host (RSP's delta), and GS.
+static unsigned char *memory_of[3], *far_of[3];
+static int64_t stack_delta[3];
+static uintptr_t gs_of[3];
+static unsigned char *ordinary, *ordinary_far;
+static unsigned char *windowed, *windowed_far; // the mode's that runs
 
 // What guest memory holds as each run starts: a pattern, and at the top of the stack, which POP RSP
 // and LEAVE take, a stack pointer of the region.
@@ -156,6 +165,7 @@ static unsigned char *translate_case(const unsigned char *insn, size_t len, int 
         .cell_top = (uintptr_t)code + CODE_BYTES - 8,
         .immutable = 1,
         .window = window,
+        .window_shift = SHIFT,
     };
     X86TranslateResult result;
     memset(&result, 0, sizeof result);
@@ -176,16 +186,18 @@ static void protect_ordinary(int access) {
     mprotect(ordinary_far, FAR_BYTES, access);
 }
 
-// Runs the instruction in one mode, from the registers and memory every run starts from.
+// Runs the instruction in one mode (X86_WINDOW_*), from the registers and memory every run starts
+// from.
 static void run_bytes(const unsigned char *bytes, size_t len, int window, Outcome *out) {
-    memcpy(window ? windowed : ordinary, start_memory, REGION);
-    memcpy(window ? windowed_far : ordinary_far, start_memory, FAR_BYTES);
+    if (window) windowed = memory_of[window], windowed_far = far_of[window];
+    memcpy(memory_of[window], start_memory, REGION);
+    memcpy(far_of[window], start_memory, FAR_BYTES);
     reset();
     for (unsigned r = 0; r < 16; ++r) test_regs_in.gpr[r] = GUEST + 0x40000 + 0x1000 * r;
     test_regs_in.gpr[RCX] = 16; // a count for REP
     test_regs_in.gpr[RAX] = GUEST + 0x40000 + 0x7f;
     test_regs_in.gpr[RBP] = GUEST_SP + 0x400;
-    test_regs_in.gpr[RSP] = GUEST_SP + (window ? WINDOW : 0);
+    test_regs_in.gpr[RSP] = (uint64_t)((int64_t)GUEST_SP + stack_delta[window]);
     state.fs_base = GUEST + 0x90000;
     memset(out, 0, sizeof *out);
     unsigned char *entry = translate_case(bytes, len, window);
@@ -203,12 +215,45 @@ static void run_bytes(const unsigned char *bytes, size_t len, int window, Outcom
     }
     // The ordinary run's memory is out of reach meanwhile: a window's access that missed the window
     // faults rather than finding the same bytes there.
-    if (window) protect_ordinary(PROT_NONE), wrgsbase(WINDOW);
+    if (window) protect_ordinary(PROT_NONE), wrgsbase(gs_of[window]);
     test_run_block();
     if (window) wrgsbase((uintptr_t)&thread_block), protect_ordinary(PROT_READ | PROT_WRITE);
     out->exit_rip = test_exit_rip;
     out->regs = test_regs_out;
-    if (window) out->regs.gpr[RSP] -= WINDOW;
+    out->regs.gpr[RSP] = (uint64_t)((int64_t)out->regs.gpr[RSP] - stack_delta[window]);
+}
+
+// The chunked window: its tables (arch/window.h), at a reservation of the reverse table and the delta
+// table with its guard, GUEST's and FAR's chunks at slots of their own, and a slot that faults for
+// every other chunk. 0, or -1 when the host has no room.
+static int chunked_window(void) {
+    const uint64_t chunk = UINT64_C(1) << SHIFT, chunks = UINT64_C(1) << (GUEST_WINDOW_ADDRESS_BITS - SHIFT);
+    const uint64_t reverse_bytes = UINT64_C(8) << (GUEST_WINDOW_HOST_BITS - SHIFT);
+    const uint64_t delta_bytes = GUEST_WINDOW_DELTA_ENTRIES * 8;
+    unsigned char *tables = mmap(NULL, reverse_bytes + delta_bytes, PROT_NONE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (tables == MAP_FAILED || mprotect(tables, reverse_bytes + chunks * 8 + 8, PROT_READ | PROT_WRITE)) return -1;
+    int64_t *reverse = (int64_t *)(void *)tables, *delta = (int64_t *)(void *)(tables + reverse_bytes);
+    // Slots, each a chunk aligned to one: the faulting one, GUEST's and FAR's.
+    unsigned char *slots = mmap(NULL, 4 * chunk, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (slots == MAP_FAILED) return -1;
+    uintptr_t first = ((uintptr_t)slots + chunk - 1) & ~(uintptr_t)(chunk - 1);
+    uintptr_t fault = first, guest_slot = first + chunk, far_slot = first + 2 * chunk;
+    for (uint64_t c = 0; c <= chunks; ++c) delta[c] = (int64_t)(fault - (c << SHIFT));
+    for (uint64_t h = 0; h < reverse_bytes / 8; ++h) reverse[h] = GUEST_WINDOW_NO_CHUNK;
+    // FAR's slot holds the chunk with FAR at its offset in it, GUEST's likewise.
+    delta[GUEST >> SHIFT] = (int64_t)guest_slot - (int64_t)(GUEST & ~(chunk - 1));
+    delta[FAR >> SHIFT] = (int64_t)far_slot - (int64_t)((uint64_t)FAR & ~(chunk - 1));
+    reverse[guest_slot >> SHIFT] = -delta[GUEST >> SHIFT];
+    reverse[far_slot >> SHIFT] = -delta[FAR >> SHIFT];
+    unsigned char *guest = (unsigned char *)(uintptr_t)(GUEST + delta[GUEST >> SHIFT]);
+    unsigned char *far = (unsigned char *)(uintptr_t)(FAR + delta[FAR >> SHIFT]);
+    if (mprotect(guest, REGION, PROT_READ | PROT_WRITE) || mprotect(far, FAR_BYTES, PROT_READ | PROT_WRITE)) return -1;
+    memory_of[X86_WINDOW_CHUNKED] = guest;
+    far_of[X86_WINDOW_CHUNKED] = far;
+    stack_delta[X86_WINDOW_CHUNKED] = delta[GUEST >> SHIFT];
+    gs_of[X86_WINDOW_CHUNKED] = (uintptr_t)delta;
+    return 0;
 }
 
 // Whether guest memory is the same in both runs, but for the engine's own: what lies below the
@@ -219,15 +264,17 @@ static int same_memory(void) {
            !memcmp(ordinary + free_to, windowed + free_to, REGION - free_to);
 }
 
-static void check_case(size_t i) {
+static const char *const mode_names[3] = {"", " (linear)", " (chunked)"};
+
+static void check_case_in(size_t i, int mode) {
     Outcome plain, window;
     run_bytes(cases[i].bytes, cases[i].len, 0, &plain);
-    run_bytes(cases[i].bytes, cases[i].len, 1, &window);
+    run_bytes(cases[i].bytes, cases[i].len, mode, &window);
     // A fault's signal frame is on the stack it interrupted: memory is compared when neither did.
     int same = plain.faulted == window.faulted && plain.exit_rip == window.exit_rip &&
                !memcmp(&plain.regs, &window.regs, sizeof plain.regs) && (plain.faulted || same_memory());
     if (same) return;
-    fprintf(stderr, "%s: the window's run differs:", cases[i].text);
+    fprintf(stderr, "%s%s: the window's run differs:", cases[i].text, mode_names[mode]);
     if (plain.faulted != window.faulted) fprintf(stderr, " fault %d against %d", window.faulted, plain.faulted);
     for (unsigned r = 0; r < 16; ++r)
         if (plain.regs.gpr[r] != window.regs.gpr[r])
@@ -240,6 +287,11 @@ static void check_case(size_t i) {
         }
     fprintf(stderr, "\n");
     ++check_failures;
+}
+
+static void check_case(size_t i) {
+    check_case_in(i, X86_WINDOW_LINEAR);
+    check_case_in(i, X86_WINDOW_CHUNKED);
 }
 
 // ---- Random instructions -------------------------------------------------------------------------
@@ -257,8 +309,18 @@ static uint64_t next_random(void) {
 
 static int usable(const unsigned char *b, const X86Decoded *d) {
     if (d->len > 13 || d->has_fs || d->has_gs || x86_insn_system(d) != X86_SYSTEM_NONE) return 0;
-    // A string instruction with 32-bit addresses: the window mode does not place it (SIGILL).
-    if (d->has_67 && !d->has_vex && d->map == 0 && d->opcode >= 0xa4u && d->opcode <= 0xafu) return 0;
+    // A string instruction or XLAT with 32-bit addresses: the window mode does not place it (SIGILL).
+    if (d->has_67 && !d->has_vex && d->map == 0 && ((d->opcode >= 0xa4u && d->opcode <= 0xafu) || d->opcode == 0xd7u))
+        return 0;
+    // An operand based on RSP is the host's (arch/window.h): one that leaves the stack, by an index
+    // (a guest address in it), a 32-bit address size or a displacement beyond the region, leaves
+    // the window's piece of the host's too, which no compiled code does.
+    if (d->has_modrm && (d->modrm >> 6) != 3 && mem_base(d) == 4) {
+        int32_t disp = d->disp_size == 1 ? (int8_t)b[d->disp_pos] : 0;
+        if (d->disp_size == 4) memcpy(&disp, b + d->disp_pos, 4);
+        if (d->has_67 || (((d->sib >> 3) & 7u) | ((d->ext & 2u) << 2)) != 4 || disp > 0x10000 || disp < -0x10000)
+            return 0;
+    }
     if (d->has_modrm && (modrm_reg(d) == 4 || ((d->modrm >> 6) == 3 && ((d->modrm & 7u) | (d->ext & 1u) << 3) == 4u)))
         return 0;
     if (d->has_vex && d->vvvv == 4) return 0;
@@ -287,7 +349,6 @@ static int usable(const unsigned char *b, const X86Decoded *d) {
             op == 0xa9u)
             return 0;
     }
-    (void)b;
     return 1;
 }
 
@@ -308,14 +369,16 @@ static void fuzz(size_t count) {
         memcpy(block + 5, bytes, d.len);
         Outcome plain, window;
         run_bytes(block, 5 + d.len, 0, &plain);
-        run_bytes(block, 5 + d.len, 1, &window);
-        if (plain.faulted == window.faulted && plain.exit_rip == window.exit_rip &&
-            !memcmp(&plain.regs, &window.regs, sizeof plain.regs) && (plain.faulted || same_memory()))
-            continue;
-        fprintf(stderr, "random:");
-        for (size_t i = 0; i < d.len; ++i) fprintf(stderr, " %02x", bytes[i]);
-        fprintf(stderr, ": the window's run differs (fault %d against %d)\n", window.faulted, plain.faulted);
-        ++check_failures;
+        for (int mode = X86_WINDOW_LINEAR; mode <= X86_WINDOW_CHUNKED; ++mode) {
+            run_bytes(block, 5 + d.len, mode, &window);
+            if (plain.faulted == window.faulted && plain.exit_rip == window.exit_rip &&
+                !memcmp(&plain.regs, &window.regs, sizeof plain.regs) && (plain.faulted || same_memory()))
+                continue;
+            fprintf(stderr, "random%s:", mode_names[mode]);
+            for (size_t i = 0; i < d.len; ++i) fprintf(stderr, " %02x", bytes[i]);
+            fprintf(stderr, ": the window's run differs (fault %d against %d)\n", window.faulted, plain.faulted);
+            ++check_failures;
+        }
     }
     printf("%zu random instructions\n", run);
 }
@@ -338,15 +401,23 @@ int main(void) {
     }
     ordinary = mmap((void *)(uintptr_t)GUEST, REGION, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    windowed = mmap((void *)(WINDOW + GUEST), REGION, PROT_READ | PROT_WRITE,
+    unsigned char *windowed = mmap((void *)(WINDOW + GUEST), REGION, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     ordinary_far = mmap((void *)(uintptr_t)FAR, FAR_BYTES, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    windowed_far = mmap((void *)(WINDOW + FAR), FAR_BYTES, PROT_READ | PROT_WRITE,
+    unsigned char *windowed_far = mmap((void *)(WINDOW + FAR), FAR_BYTES, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     if (ordinary != (void *)(uintptr_t)GUEST || windowed != (void *)(WINDOW + GUEST) ||
         ordinary_far != (void *)(uintptr_t)FAR || windowed_far != (void *)(WINDOW + FAR)) {
         perror("mmap");
+        return 1;
+    }
+    memory_of[X86_WINDOW_NONE] = ordinary, far_of[X86_WINDOW_NONE] = ordinary_far;
+    memory_of[X86_WINDOW_LINEAR] = windowed, far_of[X86_WINDOW_LINEAR] = windowed_far;
+    stack_delta[X86_WINDOW_LINEAR] = (int64_t)WINDOW;
+    gs_of[X86_WINDOW_LINEAR] = WINDOW;
+    if (chunked_window()) {
+        perror("chunked window");
         return 1;
     }
     init_start_memory();

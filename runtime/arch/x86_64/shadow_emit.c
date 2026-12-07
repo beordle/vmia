@@ -770,6 +770,8 @@ static void emit_source_check(X86Emit *e, size_t entry, uint64_t address, const 
     // The source's address in rax (r8 for 32-bit code), the expected value in rdx (r10: REX.R, REX.X).
     unsigned base_rex = e->compat ? 0x01u : 0, value_rex = e->compat ? 0x04u : 0;
     emit_movabs(e, e->compat ? 8 : 0, address);
+    // A chunked window's bytes are at their host address: rax takes it, rcx the delta.
+    if (e->window == X86_WINDOW_CHUNKED) x86_window_to_host(e, 0, 1);
     *check_offset = e->len;
     enum { MOST = X86_CHECK_MAX_GUEST_BYTES / 4 + 4 };
     size_t stale[MOST], stale_count = 0;
@@ -779,7 +781,7 @@ static void emit_source_check(X86Emit *e, size_t entry, uint64_t address, const 
     for (size_t at = 0; at < size && stale_count < MOST; at += step) {
         size_t from = at + step > size ? size - step : at;
         // mov rcx, qword [rax + disp] / mov ecx, dword [rax + disp] / movzx ecx, byte [rax + disp]
-        if (e->window) eb(e, 0x65u); // the guest's bytes, at their guest address
+        if (e->window == X86_WINDOW_LINEAR) eb(e, 0x65u); // the guest's bytes, at their guest address
         if (step == 8) {
             eb(e, (uint8_t)(0x48u | base_rex)); eb(e, 0x8bu);
         } else if (step == 4) {
@@ -893,9 +895,12 @@ static void emit_lea_add(X86Emit *e, unsigned dst, unsigned reg) {
 // r15 only when can_use_r8_r15. A REX byte the CPU ignored among the legacy prefixes is left out:
 // right before the opcode it would count.
 static void emit_insn_with_base(X86Emit *e, const unsigned char *raw, const X86Decoded *d, unsigned base) {
-    if (e->window) eb(e, 0x65u); // the address in `base` is the guest's
+    if (e->window == X86_WINDOW_LINEAR) eb(e, 0x65u); // the address in `base` is the guest's
+    // A chunked window's `base` holds a whole host address: a 32-bit address size would cut it.
+    int whole = e->window == X86_WINDOW_CHUNKED;
     for (size_t i = 0; i < d->prefix_end; ++i)
-        if (raw[i] != 0x64u && raw[i] != 0x65u && x86_is_legacy_prefix(raw[i])) eb(e, raw[i]);
+        if (raw[i] != 0x64u && raw[i] != 0x65u && !(whole && raw[i] == 0x67u) && x86_is_legacy_prefix(raw[i]))
+            eb(e, raw[i]);
     const unsigned char *lead = raw + d->prefix_end;
     if (d->has_vex == 2) {
         ebytes(e, lead, 2);
@@ -937,6 +942,64 @@ static void emit_insn_with_base(X86Emit *e, const unsigned char *raw, const X86D
 // Whether the instruction reads or writes RSP: names it (ModRM's reg field, VEX's vvvv or the
 // memory operand's base; which may also name a vector register, which only costs the slower
 // way below), or pushes or pops.
+// Re-emits an instruction whose memory operand has a base and no index with `index` (scale 1) as
+// its index, all else as it is: a chunked window's host address is its guest address + the delta in
+// `index` (x86_emit_chunked_operand). `index` is r8 to r15 only where the instruction has a REX or a
+// three-byte VEX, XOP or EVEX prefix (can_use_r8_r15).
+static void emit_insn_with_index(X86Emit *e, const unsigned char *raw, const X86Decoded *d, unsigned index) {
+    for (size_t i = 0; i < d->prefix_end; ++i)
+        if (raw[i] != 0x64u && raw[i] != 0x65u && raw[i] != 0x67u && x86_is_legacy_prefix(raw[i])) eb(e, raw[i]);
+    const unsigned char *lead = raw + d->prefix_end;
+    if (d->has_vex == 2) {
+        ebytes(e, lead, 2);
+    } else if (d->has_vex) {
+        eb(e, lead[0]);
+        eb(e, (uint8_t)((lead[1] & ~0x40u) | ((~index >> 3) & 1u) << 6)); // X, inverted
+        ebytes(e, lead + 2, d->has_vex == 4 ? 2 : 1);
+    } else if (d->has_rex) {
+        eb(e, (uint8_t)(d->rex | (index >> 3) << 1));
+    }
+    ebytes(e, raw + d->opcode_pos, d->modrm_pos - d->opcode_pos);
+    unsigned base = (unsigned)mem_base(d);
+    eb(e, (uint8_t)((d->modrm & 0xf8u) | 4u)); // the same mod and reg, a SIB
+    eb(e, (uint8_t)((index & 7u) << 3 | (base & 7u)));
+    ebytes(e, raw + d->disp_pos, d->disp_size);
+    if (d->imm_size) ebytes(e, raw + d->imm_pos, d->imm_size);
+}
+
+// Whether the instruction's memory operand has a vector index (VSIB: gathers, scatters and their
+// prefetches), which LEA cannot compute.
+static int has_vsib(const X86Decoded *d) {
+    if (!d->has_vex || d->map != 2 || !d->has_sib) return 0;
+    uint8_t op = d->opcode;
+    return (op >= 0x90u && op <= 0x93u) || (op >= 0xa0u && op <= 0xa3u) || op == 0xc6u || op == 0xc7u;
+}
+
+// Emit: lea dst, the instruction's memory operand with `base` as its base (-1: none) and its index,
+// scale and displacement, all of them as a SIB with a disp32. A RIP-relative operand counts as
+// [base] alone. A vector index (VSIB), and EVEX's displacement, which it scales by the operand's
+// size, are left out: the address is then its base's (and index's), which the window keeps in the
+// same piece of the host's (arch/window.h).
+static void emit_operand_lea(X86Emit *e, const unsigned char *raw, const X86Decoded *d, unsigned dst, int base) {
+    unsigned index = 4, scale = 0; // none
+    int32_t disp = 0;
+    if (!d->is_rip_rel) {
+        if (d->has_sib && !has_vsib(d)) {
+            index = ((d->sib >> 3) & 7u) | ((d->ext & 2u) << 2);
+            scale = d->sib >> 6;
+        }
+        if (d->disp_size == 4) memcpy(&disp, raw + d->disp_pos, 4);
+        else if (d->disp_size == 1 && d->has_vex != 4) disp = (int8_t)raw[d->disp_pos];
+    }
+    unsigned b = base >= 0 ? (unsigned)base : 5u;
+    if (d->has_67) eb(e, 0x67u); // the address in 32 bits, zero-extended, as the instruction's
+    eb(e, (uint8_t)(0x48u | (dst >> 3) << 2 | (index >> 3) << 1 | (base >= 0 ? b >> 3 : 0u)));
+    eb(e, 0x8du);
+    eb(e, (uint8_t)((base >= 0 ? 0x84u : 0x04u) | (dst & 7u) << 3)); // [SIB + disp32], or [SIB] with no base
+    eb(e, (uint8_t)(scale << 6 | (index & 7u) << 3 | (b & 7u)));
+    eu32(e, (uint32_t)disp);
+}
+
 static int uses_rsp(const X86Decoded *d) {
     return modrm_reg(d) == 4 || (d->has_vex && d->vvvv == 4) || mem_base(d) == 4 || rsp_change(d) != 0;
 }
@@ -1022,7 +1085,7 @@ static void emit_segment_base(X86Emit *e, const X86Decoded *d, unsigned reg) {
 static void emit_segment_rewritten(X86Emit *e, const unsigned char *raw, const X86Decoded *d,
                                    uint64_t guest_next_rip) {
     // Fast path: mov r64, fs:[disp32]  (64 48/4C 8B [mod=0,rm=4] 25 [disp32])
-    if (d->map == 0 && d->opcode == 0x8bu && d->has_rex && (d->ext & 8u) &&
+    if (e->window != X86_WINDOW_CHUNKED && d->map == 0 && d->opcode == 0x8bu && d->has_rex && (d->ext & 8u) &&
         d->has_modrm && (d->modrm >> 6) == 0 && (d->modrm & 7u) == 4 &&
         d->has_sib && d->sib == 0x25u && d->disp_size == 4) {
         unsigned dst = modrm_reg(d);
@@ -1050,10 +1113,14 @@ static void emit_segment_rewritten(X86Emit *e, const unsigned char *raw, const X
     // fs:[rip + disp32]: the guest address it names goes through a second scratch register; so does
     // the window's base, to take from RSP based on it (window.h: RSP is a host address).
     int rsp_in_window = e->window && base == 4;
-    int tmp2 = d->is_rip_rel || rsp_in_window ? (int)pick_free_tmp(avoid | 1u << tmp, 1) : -1;
+    int chunks = e->window == X86_WINDOW_CHUNKED;
+    int tmp2 = d->is_rip_rel || rsp_in_window || chunks ? (int)pick_free_tmp(avoid | 1u << tmp, 1) : -1;
     Scratch s = emit_scratch_save(e, d, tmp, tmp2, 1);
     emit_segment_base(e, d, tmp);
-    if (rsp_in_window) {
+    if (rsp_in_window && chunks) {
+        x86_window_guest_rsp(e, (unsigned)tmp2, 0);
+        emit_lea_add(e, tmp, (unsigned)tmp2);
+    } else if (rsp_in_window) {
         emit_lea_add(e, tmp, 4);
         x86_window_subtract_base(e, tmp, (unsigned)tmp2);
         emit_scratch_restore2(e, &s);
@@ -1062,10 +1129,92 @@ static void emit_segment_rewritten(X86Emit *e, const unsigned char *raw, const X
         memcpy(&disp32, raw + d->disp_pos, 4);
         emit_movabs(e, (unsigned)tmp2, guest_next_rip + (uint64_t)(int64_t)disp32);
         emit_lea_add(e, tmp, (unsigned)tmp2);
-        emit_scratch_restore2(e, &s);
+        if (!chunks) emit_scratch_restore2(e, &s);
     } else if (base >= 0) {
         emit_lea_add(e, tmp, (unsigned)base); // RSP as the base is the guest's (uses_rsp)
     }
+    if (chunks) {
+        // tmp = the segment's base + the operand's base, a guest address: tmp2 = the whole operand's,
+        // then its chunk's delta, which tmp takes.
+        emit_operand_lea(e, raw, d, (unsigned)tmp2, (int)tmp);
+        x86_window_chunk_index(e, (unsigned)tmp2);
+        emit_scratch_fixup(e, &s, 1);
+        x86_window_chunk_load(e, (unsigned)tmp2, 0);
+        emit_lea_add(e, tmp, (unsigned)tmp2);
+        emit_scratch_restore2(e, &s);
+    }
+    emit_scratch_fixup(e, &s, 0);
+    emit_insn_with_base(e, raw, d, tmp);
+    emit_scratch_restore(e, &s, rsp_change(d));
+}
+
+// A chunked window's instruction with a guest memory operand (window.h, X86_WINDOW_CHUNKED_OPERAND): in
+// borrowed registers (emit_scratch_save), tmp2 = the operand's guest address, then its chunk's delta
+// (x86_window_chunk_delta), and tmp = the operand's base + that delta; the instruction runs with tmp
+// for its base, its index and displacement as they are: host address = guest address + delta. A
+// RIP-relative operand's guest address is the translation's to know: tmp = its delta + it.
+void x86_emit_chunked_operand(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t guest_next_rip) {
+    uint32_t avoid = named_gprs(d);
+    unsigned tmp = pick_free_tmp(avoid, can_use_r8_r15(d));
+    if (d->is_rip_rel) {
+        int32_t disp32;
+        memcpy(&disp32, raw + d->disp_pos, 4);
+        uint64_t target = guest_next_rip + (uint64_t)(int64_t)disp32;
+        int far = (uint64_t)(int64_t)(int32_t)target != target;
+        int tmp2 = far ? (int)pick_free_tmp(avoid | 1u << tmp, 1) : -1;
+        Scratch s = emit_scratch_save(e, d, tmp, tmp2, 0);
+        emit_scratch_fixup(e, &s, far);
+        x86_window_chunk_entry(e, tmp, target);
+        if (far) {
+            emit_movabs(e, (unsigned)tmp2, target);
+            emit_lea_add(e, tmp, (unsigned)tmp2);
+            emit_scratch_restore2(e, &s);
+        } else {
+            // lea tmp, [tmp + target]
+            eb(e, (uint8_t)(0x48u | (tmp >> 3) << 2 | (tmp >> 3)));
+            eb(e, 0x8du);
+            eb(e, (uint8_t)(0x84u | (tmp & 7u) << 3));
+            eb(e, (uint8_t)(0x20u | (tmp & 7u)));
+            eu32(e, (uint32_t)(int32_t)target);
+        }
+        emit_scratch_fixup(e, &s, 0);
+        emit_insn_with_base(e, raw, d, tmp);
+        emit_scratch_restore(e, &s, rsp_change(d));
+        return;
+    }
+    int base = mem_base(d);
+    int indexed = d->has_sib && ((((d->sib >> 3) & 7u) | ((d->ext & 2u) << 2)) != 4 || has_vsib(d));
+    if (!indexed) {
+        // No index: one register, the delta, which the instruction takes for its index; without a
+        // base either ([disp32]), for its base, with the guest's address the translation knows.
+        Scratch s = emit_scratch_save(e, d, tmp, -1, 0);
+        if (base >= 0) {
+            emit_operand_lea(e, raw, d, tmp, base);
+            x86_window_chunk_index(e, tmp);
+            emit_scratch_fixup(e, &s, 0);
+            x86_window_chunk_load(e, tmp, 0);
+            emit_scratch_fixup(e, &s, 0);
+            emit_insn_with_index(e, raw, d, tmp);
+        } else {
+            int32_t disp32;
+            memcpy(&disp32, raw + d->disp_pos, 4);
+            emit_scratch_fixup(e, &s, 0);
+            x86_window_chunk_entry(e, tmp, (uint64_t)(int64_t)disp32);
+            emit_scratch_fixup(e, &s, 0);
+            emit_insn_with_base(e, raw, d, tmp);
+        }
+        emit_scratch_restore(e, &s, rsp_change(d));
+        return;
+    }
+    unsigned tmp2 = pick_free_tmp(avoid | 1u << tmp, 1);
+    Scratch s = emit_scratch_save(e, d, tmp, (int)tmp2, 0);
+    emit_operand_lea(e, raw, d, tmp2, base);
+    x86_window_chunk_index(e, tmp2);
+    emit_scratch_fixup(e, &s, 1);
+    x86_window_chunk_load(e, tmp2, 0);
+    emit_mov_rr(e, tmp, tmp2);
+    if (base >= 0) emit_lea_add(e, tmp, (unsigned)base);
+    emit_scratch_restore2(e, &s);
     emit_scratch_fixup(e, &s, 0);
     emit_insn_with_base(e, raw, d, tmp);
     emit_scratch_restore(e, &s, rsp_change(d));
@@ -1105,6 +1254,37 @@ static void emit_indirect_target(X86Emit *e, const unsigned char *raw, const X86
                                  uint64_t guest_next_rip, int32_t lowered, unsigned reg, int32_t saved_disp) {
     uint8_t mod = d->modrm >> 6;
     uint8_t rm = d->modrm & 7u;
+    if (e->window == X86_WINDOW_CHUNKED && mod != 3 && mem_base(d) != 4) {
+        // The operand's guest address in a borrowed register (in the slot below reg's while it is
+        // borrowed), reg = its chunk's delta, then the load from the host address.
+        unsigned held = pick_free_tmp(named_gprs(d) | 1u << reg, 1);
+        int32_t held_disp = saved_disp - 8;
+        emit_store_rsp(e, held, held_disp);
+        if (d->is_rip_rel) {
+            int32_t disp32;
+            memcpy(&disp32, raw + d->disp_pos, 4);
+            emit_movabs(e, held, guest_next_rip + (uint64_t)(int64_t)disp32);
+        } else {
+            emit_operand_lea(e, raw, d, held, mem_base(d));
+        }
+        emit_mov_rr(e, reg, held);
+        x86_window_chunk_index(e, reg);
+        X86FaultFixup *f = emit_fixup(e, lowered);
+        fixup_restore(f, reg, 0, saved_disp);
+        fixup_restore(f, held, 0, held_disp);
+        x86_window_chunk_load(e, reg, 0);
+        f = emit_fixup(e, lowered);
+        fixup_restore(f, reg, 0, saved_disp);
+        fixup_restore(f, held, 0, held_disp);
+        // mov reg, [held + reg]
+        eb(e, (uint8_t)(0x48u | (reg >> 3) << 2 | (reg >> 3) << 1 | held >> 3));
+        eb(e, 0x8bu);
+        eb(e, (uint8_t)(0x44u | (reg & 7u) << 3));
+        eb(e, (uint8_t)((reg & 7u) << 3 | (held & 7u)));
+        eb(e, 0);
+        emit_load_rsp(e, held, held_disp);
+        return;
+    }
     if (mod != 3) fixup_restore(emit_fixup(e, lowered), reg, 0, saved_disp); // see the last movabs below
     if (d->is_rip_rel) {
         int32_t disp32;
@@ -1210,6 +1390,10 @@ static void emit_plain(X86Emit *e, const unsigned char *raw, const X86Decoded *d
         size_t start = e->len, fixups = e->fixup_count;
         X86WindowResult placed = x86_window_emit(e, raw, d, guest_next_rip);
         if (placed == X86_WINDOW_EMITTED) return;
+        if (placed == X86_WINDOW_CHUNKED_OPERAND) {
+            x86_emit_chunked_operand(e, raw, d, guest_next_rip);
+            return;
+        }
         if (placed == X86_WINDOW_FAR) {
             int32_t disp32;
             memcpy(&disp32, raw + d->disp_pos, 4);
@@ -1656,6 +1840,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .immutable = req->immutable,
         .ahead_of_time = req->ahead_of_time,
         .window = req->window,
+        .window_shift = req->window_shift,
         .frames_on_stack = req->frames_on_stack,
         .overflow = 0,
         .inline_site = {.narrow = req->guest_rip < X86_INLINE_NARROW_LIMIT},

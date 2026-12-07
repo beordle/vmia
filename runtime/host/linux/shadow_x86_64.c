@@ -70,15 +70,20 @@ static struct {
     LinuxEngineSpace *spaces;
 } engine;
 
-// Where a space's guest memory is on the host: [low, high) of its addresses, at its window's base
-// (arch/window.h; 0 without one).
-static uint64_t host_low(const LinuxEngineSpace *space) { return space->space->window.base + space->space->low; }
-static uint64_t host_high(const LinuxEngineSpace *space) { return space->space->window.base + space->space->high; }
+// Whether host address `address` is of `space`'s guest memory: [low, high) of its addresses, where
+// its window (arch/window.h; none: at the same addresses) has them.
+static int holds(const LinuxEngineSpace *space, uint64_t address) {
+    const LinuxAddressSpace *own = space->space;
+    if (!guest_window_active(&own->window)) return address >= own->low && address < own->high;
+    if (!guest_window_holds(&own->window, (uintptr_t)address)) return 0;
+    uint64_t guest = guest_window_guest(&own->window, (uintptr_t)address);
+    return guest >= own->low && guest < own->high;
+}
 
 // The space whose guest memory holds host address `address`, or NULL.
 static LinuxEngineSpace *space_holding(uint64_t address) {
     for (LinuxEngineSpace *space = engine.spaces; space; space = space->next)
-        if (address >= host_low(space) && address < host_high(space)) return space;
+        if (holds(space, address)) return space;
     return NULL;
 }
 
@@ -197,7 +202,8 @@ static void *allocate_code(uintptr_t address, size_t size) {
     // could map over them. Above it, the guest maps only where the worker has nothing
     // (MmSpace.shared_low).
     for (const LinuxEngineSpace *space = engine.spaces; address && space; space = space->next)
-        if (address + size > host_low(space) && address < space->space->window.base + space->space->shared_low)
+        if (!guest_window_active(&space->space->window) && address + size > space->space->low &&
+            address < space->space->shared_low)
             return NULL;
     if (size > (size_t)BANK_PAGES * PAGE_BYTES) return NULL;
     void *code = mmap((void *)address, size, PROT_NONE,
@@ -463,7 +469,7 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
         uint64_t address = (uintptr_t)info->si_addr;
         const LinuxEngineSpace *in = shadow_space_of(state);
         const GuestWindow *window = &in->space->window;
-        if (window->base && address - window->base < window->size) address = guest_window_guest(window, address);
+        if (guest_window_holds(window, (uintptr_t)address)) address = guest_window_guest(window, address);
         X86ShadowSignal fault = {.signal = signal, .code = info->si_code, .address = address,
                                  .after = signal == SIGTRAP, .has_trap = 1,
                                  .trapno = (uint32_t)uc->uc_mcontext.gregs[REG_TRAPNO],
@@ -565,9 +571,14 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **open
     own->space = space;
     // Translated code of a guest window reads its base from GS (arch/x86_64/window.h): rdgsbase in
     // user mode, which the CPU and the kernel must allow.
-    if (space->window.base && !(getauxval(AT_HWCAP2) & HWCAP2_FSGSBASE)) {
+    if (guest_window_active(&space->window) && !(getauxval(AT_HWCAP2) & HWCAP2_FSGSBASE)) {
         free(own);
         return "a guest window needs FSGSBASE (rdgsbase in user mode)";
+    }
+    // A chunked one's code finds the chunk with rorx (arch/x86_64/window.c).
+    if (guest_window_chunked(&space->window) && !__builtin_cpu_supports("bmi2")) {
+        free(own);
+        return "a chunked guest window needs BMI2";
     }
     const X86ShadowHost host = {
         .memory = &space->memory,
@@ -634,7 +645,7 @@ static ShadowThread *shadow_of(LinuxGuestThread *thread) { return (ShadowThread 
 
 // Into translated code at `pc`: a thread of a guest window by the entry that leaves GS alone.
 static _Noreturn void enter_translated(X86ThreadState *state, uintptr_t pc) {
-    if (state->rsp_bias) x86_64_shadow_enter_window_asm(state, pc);
+    if (state->window) x86_64_shadow_enter_window_asm(state, pc);
     x86_64_shadow_enter_asm(state, pc);
 }
 
@@ -650,7 +661,9 @@ static int shadow_attach(LinuxGuestThread *thread, LinuxEngineSpace *space, void
     if (created && !(shadow = new_shadow_thread())) return -LINUX_ENOMEM;
     int error = linux_thread_prepare(thread);
     // GS: the thread block, or a guest window's base (whose threads find their state in window_state).
-    uintptr_t gs = space->space->window.base ? space->space->window.base : (uintptr_t)thread;
+    // GS: the thread block, or a guest window's base, or a chunked one's delta table (arch/window.h).
+    const GuestWindow *window = &space->space->window;
+    uintptr_t gs = guest_window_chunked(window) ? (uintptr_t)window->delta : window->base ? window->base : (uintptr_t)thread;
     window_state = &shadow->state;
     if (!error && syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)gs)) {
         linux_thread_release(thread);
