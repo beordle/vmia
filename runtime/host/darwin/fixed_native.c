@@ -482,15 +482,30 @@ static void report_stats(void) {
     dprintf(engine.diagnostic_fd, "elfrun shadow %s\n", line);
 }
 
+static void trace_darwin_frames(const char *event, uint64_t frame) {
+    for (unsigned depth = 0; frame && depth < 12; ++depth) {
+        uint64_t record[2];
+        if ((frame & 15) || guest_copy_in(engine.memory, frame, record, sizeof(record))) break;
+        uint64_t link = record[1] & UINT64_C(0x0000ffffffffffff);
+        dprintf(engine.diagnostic_fd, "elfrun Darwin %s frame=%u lr=%#llx worker=%d\n",
+                event, depth, (unsigned long long)link, getpid());
+        if (record[0] <= frame) break;
+        frame = record[0];
+    }
+}
+
 static void fatal_guest_stop(uint64_t guest_pc, uint64_t fault_addr, int linux_sig, const char *reason) __attribute__((noreturn));
 static void fatal_guest_stop(uint64_t guest_pc, uint64_t fault_addr, int linux_sig, const char *reason) {
     dprintf(engine.diagnostic_fd, "elfrun: translated ARM64 stopped at %#llx (address %#llx): %s\n",
             (unsigned long long)guest_pc, (unsigned long long)fault_addr, reason);
     if (engine.trace && engine.darwin_image) {
         DarwinThread *thread = running_thread();
-        if (thread) dprintf(engine.diagnostic_fd, "elfrun Darwin stop tid=%d lr=%#llx tls=%#llx\n",
-                            thread->thread.tid, (unsigned long long)thread->arch.saved_x[30],
-                            (unsigned long long)thread->arch.tls);
+        if (thread) {
+            dprintf(engine.diagnostic_fd, "elfrun Darwin stop tid=%d lr=%#llx tls=%#llx cache=%#llx worker=%d\n",
+                    thread->thread.tid, (unsigned long long)thread->arch.saved_x[30], (unsigned long long)thread->arch.tls,
+                    (unsigned long long)darwin_guest_process()->darwin.shared_cache_base, getpid());
+            trace_darwin_frames("stop", thread->arch.saved_x[29]);
+        }
         uint32_t instruction;
         if (!guest_copy_in(engine.memory, guest_pc, &instruction, sizeof(instruction)))
             dprintf(engine.diagnostic_fd, "elfrun Darwin stop worker=%d instruction=%#010x\n", getpid(), instruction);
@@ -972,16 +987,7 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
         char reason[512];
         if (!guest_copy_string(engine.memory, arch->saved_x[4], reason, sizeof(reason)))
             dprintf(engine.diagnostic_fd, "elfrun Darwin abort: %s\n", reason);
-        uint64_t frame = arch->saved_x[29];
-        for (unsigned depth = 0; frame && depth < 12; ++depth) {
-            uint64_t record[2];
-            if ((frame & 15) || guest_copy_in(engine.memory, frame, record, sizeof(record))) break;
-            uint64_t link = record[1] & UINT64_C(0x0000ffffffffffff);
-            dprintf(engine.diagnostic_fd, "elfrun Darwin abort frame=%u lr=%#llx worker=%d\n",
-                    depth, (unsigned long long)link, getpid());
-            if (record[0] <= frame) break;
-            frame = record[0];
-        }
+        trace_darwin_frames("abort", arch->saved_x[29]);
     }
     if (engine.trace && number == 244 && result.value < 0) {
         char path[DARWIN_PATH_MAX];

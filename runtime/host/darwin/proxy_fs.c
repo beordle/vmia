@@ -231,6 +231,13 @@ int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *fil
         fs[mount] = (ProxyFs){.channel = channel, .mount = mount};
         strcpy(fs[mount].prefix, prefixes[mount]);
         unsigned flags = reply.mounts.writable & (1u << mount) ? 0 : KERNEL_MOUNT_READ_ONLY;
+        if (mount == ROOT_MOUNT && (flags & KERNEL_MOUNT_READ_ONLY)) {
+            KernelStat status;
+            if (!fs_stat(&fs[mount], ROOT_NODE, "", 0, &status)) {
+                fs[mount].has_root_device = 1;
+                fs[mount].root_device = status.dev;
+            }
+        }
         KernelFsLayer layer = {&proxy_fs_ops, &fs[mount], ROOT_NODE};
         if (mount == ROOT_MOUNT && layered) layer.ops = &layer_ops;
         if (reply.mounts.immutable & (1u << mount)) {

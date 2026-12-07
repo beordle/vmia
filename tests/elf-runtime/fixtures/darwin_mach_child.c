@@ -24,6 +24,9 @@ extern int guarded_close_np(int fd, const uint64_t *guard);
 extern int responsibility_spawnattrs_setdisclaim(posix_spawnattr_t *attr, int disclaim);
 extern pid_t responsibility_get_pid_responsible_for_pid(pid_t pid);
 
+// The public Mach headers omit TASK_ACCESS_PORT.
+enum { TASK_ACCESS_PORT_SELECTOR = 9 };
+
 static int verify_guarded_descriptors(void) {
     const uint64_t guard = 121, wrong = 122;
     int fd = guarded_open_np("/usr/bin/true", &guard, 31, O_CLOEXEC);
@@ -210,22 +213,26 @@ static int registered_port_client(void) {
 }
 
 static int bootstrap_client(void) {
-    mach_port_t server;
+    mach_port_t task = mach_task_self(), server, access;
     if (fcntl(8, F_GETFD) != 0 || fcntl(9, F_GETFD) != -1 || errno != EBADF ||
         responsibility_get_pid_responsible_for_pid(getpid()) != getpid() ||
-        task_get_special_port(mach_task_self(), TASK_BOOTSTRAP_PORT, &server)) return 1;
-    return port_client(server);
+        task_get_special_port(task, TASK_BOOTSTRAP_PORT, &server) ||
+        task_get_special_port(task, TASK_ACCESS_PORT_SELECTOR, &access) || server != access) return 1;
+    return port_client(access);
 }
 
 static int bootstrap_proxy(char *path) {
     enum { SETEXEC = 0x0040, CLOEXEC_DEFAULT = 0x4000 };
-    mach_port_t original, current;
+    mach_port_t task = mach_task_self(), original, current;
     posix_spawnattr_t attr;
     posix_spawn_file_actions_t actions;
     char *const args[] = {path, "bootstrap-client", NULL};
     char *const env[] = {NULL};
     if (responsibility_get_pid_responsible_for_pid(getpid()) != getppid() ||
-        task_get_special_port(mach_task_self(), TASK_BOOTSTRAP_PORT, &original) || !MACH_PORT_VALID(original) ||
+        task_get_special_port(task, TASK_BOOTSTRAP_PORT, &original) || !MACH_PORT_VALID(original) ||
+        task_get_special_port(task, TASK_ACCESS_PORT_SELECTOR, &current) || current != MACH_PORT_NULL ||
+        task_set_special_port(task, TASK_ACCESS_PORT_SELECTOR, original) ||
+        task_set_special_port(task, TASK_ACCESS_PORT_SELECTOR, MACH_PORT_NULL) != KERN_NO_ACCESS ||
         posix_spawnattr_init(&attr) || posix_spawnattr_setflags(&attr, SETEXEC | CLOEXEC_DEFAULT) ||
         responsibility_spawnattrs_setdisclaim(&attr, 1) ||
         posix_spawnattr_setspecialport_np(&attr, MACH_PORT_NULL, TASK_BOOTSTRAP_PORT) ||
@@ -367,7 +374,7 @@ static int verify_shared_remap(size_t page) {
 
 static int verify_port_set(void) {
     mach_port_t task = mach_task_self(), port, set;
-    mach_port_t fillers[64];
+    mach_port_t fillers[320];
     for (size_t i = 0; i < sizeof(fillers) / sizeof(fillers[0]); ++i)
         if (mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &fillers[i])) return 1;
     if (mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &port) ||

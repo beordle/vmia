@@ -13,7 +13,8 @@ struct DarwinMachWait;
 struct KernelChannels;
 struct DarwinMutexWait;
 struct KernelThreadBlocker;
-enum { DARWIN_PORT_WORDS = 4, DARWIN_PORTS = 64 * DARWIN_PORT_WORDS };
+enum { DARWIN_PORT_PAGE = 64, DARWIN_PORT_PAGES = 64, DARWIN_PORTS = DARWIN_PORT_PAGE * DARWIN_PORT_PAGES,
+       DARWIN_PORT_WORDS = DARWIN_PORTS / 64 };
 enum {
     DARWIN_PORT_RECEIVE, DARWIN_PORT_SEMAPHORE, DARWIN_PORT_VOUCHER, DARWIN_PORT_SERVICE,
     DARWIN_PORT_THREAD, DARWIN_PORT_SET, DARWIN_PORT_REMOTE,
@@ -74,6 +75,11 @@ typedef struct {
 } DarwinSpawnRequest;
 
 typedef struct {
+    uint32_t mount_flags, volume_format, volume_format_valid;
+    uint64_t extended_flags;
+} DarwinFileVolume;
+
+typedef struct {
     int64_t (*spawn)(struct KernelTask *task, const DarwinSpawnRequest *request);
     void (*coalition_write_limit_exceeded)(uint64_t id, uint64_t threshold_bytes);
     int (*sysctl_mib)(const char *name, int *mib, size_t *count);
@@ -84,6 +90,7 @@ typedef struct {
     void (*entropy)(void *data, size_t size);
     int (*register_signature)(const GuestMemory *memory, int fd, uint64_t address);
     int (*validate_library)(const GuestMemory *memory, int fd, uint64_t address);
+    int (*file_volume)(const GuestFdResource *file, DarwinFileVolume *volume);
     int (*root_device_status)(uint64_t *status);
     int (*map_shared_cache)(GuestMemory *memory, const uint64_t args[6], uint64_t *base);
     void (*unlock_before_wait)(void);
@@ -120,11 +127,11 @@ typedef struct {
     uint64_t watch_identity;
     int32_t watch_pid;
     uint32_t name, options, queue_limit, send_refs, send_once_refs;
-    uint32_t kind;
+    uint32_t kind, slot;
     uint32_t endpoint, sequence;
     uint32_t channel;
     int32_t channel_owner;
-    uint64_t members[DARWIN_PORT_WORDS]; // One bit per slot in DarwinAbiState.ports.
+    uint64_t *members; // Allocated for a port set on its first insertion.
     uint32_t sets;    // Receive rights count the sets that contain them.
     uint32_t timer;
     uint64_t timer_expiration;
@@ -148,6 +155,7 @@ typedef struct {
     uint64_t shared_cache_base;
     uint32_t next_port, host_refs, bootstrap_refs;
     DarwinBootstrapPort bootstrap;
+    uint32_t task_access_channel;
     uint32_t clock_refs[2];
     uint32_t registered_ports[3];
     struct KernelChannels *channels;
@@ -158,7 +166,8 @@ typedef struct {
     uint8_t executable_uuid[16];
     DarwinRestartableRange restartable[64];
     DarwinMutexQueue mutexes[64];
-    DarwinPort ports[DARWIN_PORTS];
+    uint32_t port_slots;
+    DarwinPort *port_pages[DARWIN_PORT_PAGES]; // Stable slots while files, messages and waiters refer to them.
     DarwinWorkqueue workqueue;
 } DarwinAbiState;
 
