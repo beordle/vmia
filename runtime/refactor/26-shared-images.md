@@ -128,7 +128,15 @@ Windows 的文件视图偏移和地址都要 64 KB 对齐（`MmHost.file_granule
 
 在 wine 下核对过：包里的 musl（`ld-musl-x86_64.so.1`，655 KB）和 busybox（794 KB）都走视图，busybox 在 guest 里 exec 后正常运行；wine 冒烟测试结果与改动前相同。命令行给的第一个程序是 Windows 宿主文件（launcher 按宿主路径打开），宿主目录里的 ELF 在 Windows 上照旧拷贝：文件长度一般不到视图要的 64 KB 边界，section 不能超出文件。
 
+### 8.3 macOS
+
+Apple 芯片上跑的是 aarch64 引擎，装载器是 `host/darwin/fixed_native.c`，自己管内存，不经 `MmHost`。判断和起名仍在 core：`kernel_image_direct` 回答"这个文件能不能直接映射、映射哪个宿主文件的哪个偏移"，并在实例的映像表里给它起名（与 `kernel_image_fill` 走的是同一段代码），`kernel_image_segment` 给出每个段从哪一页起、映射多少；装载器只负责按 16 KB 页 `mmap(MAP_PRIVATE)` 文件页、清零 `.bss` 所在的最后一页的尾部。顺序与 core 相同：先直接映射，再实例的映像副本，最后复制；某个段映射失败就只把那个段复制进去。固定地址的程序（4 GB 低地址窗口）也直接映射，但和以前一样不在实例里起名。
+
+条件和 Linux 一样：段在文件里和在内存里落在 16 KB 页内同一位置。aarch64 的链接器默认按 64 KB 对齐段（`max-page-size`），满足；按 4 KB 链接的程序照旧复制。macOS 的 guest 文件包了一层（`DarwinFile`），它的 `backing` 只对原生文件给出宿主文件，stat 是宿主文件自己的（`host_identity`）。
+
+只在这里交叉编译检查过（check B、G；为此把 `tools/macos-sdk-stubs` 缺的 `sys/syscall.h` 和两个 `mach_vm_*` 声明补上了，这两项检查以前一直编不过），还没在 Mac 上跑过。
+
 **还没有的**：
 
-- **macOS**：Apple 芯片上跑的是 aarch64 引擎和另一条装载路径（`host/darwin/fixed_native.c`），16 KB 页，要另接。
+- **macOS 上的 x86_64 guest**（`host/darwin/program_x86_64.c`）：照旧复制。那里的私有文件映射是模拟的（先只读共享映射，第一次写时才分离，`memory_x86_64.c`），装载器清零 `.bss` 尾部的写会落在只读页上，要先让装载器的写走同一条分离路径，并在 Mac 上测过再接。
 - **包内压缩**：把要映射的部分之外的数据压缩，是格式的另一次升级，与此无关。
