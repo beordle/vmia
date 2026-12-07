@@ -676,16 +676,142 @@ static int shared_sleep(KernelFutexShared *view, KernelSharedFutexWaiter *w, Ker
     return result;
 }
 
+// A shared wait that parked (core/event/park.h): its record, the watch of its wake point its waiter
+// waits on, and what ends it besides a wake-up. Without a record (the table was full), only when
+// it stops looking. The record is the instance's: it goes in the process that claimed it
+// (`process`), since the child of a fork lets go of the other threads' parked waits.
+typedef struct {
+    KernelFutexShared *view;
+    KernelSharedFutexWaiter *w;
+    KernelWakeWatch watch;
+    KernelTimespec deadline;
+    int has_deadline, realtime;
+    int queued; // the record is on its bucket's queue (until a waker takes it off)
+    int32_t process;
+} ParkedShared;
+
+static const char shared_park_tag = 0; // what kernel_park_keep keeps a ParkedShared under
+
+// The parked wait ends: its record leaves its queue unless it was woken, and is free; 0 when it
+// was woken, else `result`.
+static int shared_unpark(ParkedShared *parked, int result) {
+    KernelFutexShared *view = parked->view;
+    KernelSharedFutexWaiter *w = parked->w;
+    if (w && parked->process == view->processes->self) {
+        uint32_t bucket = atomic_load(&w->bucket);
+        shared_lock(view, bucket);
+        for (uint32_t owner; (owner = atomic_load(&w->bucket)) != bucket;) {
+            shared_unlock(view, bucket);
+            shared_lock(view, bucket = owner);
+        }
+        if (atomic_load(&w->state) == SHARED_WOKEN) result = 0;
+        else if (parked->queued) shared_unlink(view->table, bucket, (uint32_t)(w - view->table->waiters));
+        shared_unlock(view, bucket);
+        atomic_store(&w->pid, 0);
+    }
+    if (w) kernel_wake_unwatch(view->wake, &parked->watch);
+    free(parked);
+    return result;
+}
+
+static void release_parked_shared(void *object) { shared_unpark(object, 0); }
+
+// The call parks on `parked`'s record until it is woken or its deadline passes, or it ends now:
+// woken (0), timed out, or a signal (EINTR, unless a wake-up came first).
+static int shared_park(KernelTask *task, ParkedShared *parked) {
+    enum { CROWDED_NS = 1000000 };
+    KernelFutexShared *view = parked->view;
+    KernelSharedFutexWaiter *w = parked->w;
+    int error = kernel_park_keep(task, parked, release_parked_shared, &shared_park_tag);
+    if (error) return error; // the keep released it
+    int64_t until = -1;
+    int result = parked->has_deadline ? monotonic_deadline(&parked->deadline, parked->realtime, &until) : 0;
+    // Reserved even without a record: it resets the blocker the crowded sleep waits on.
+    KernelParkWait *wait = result ? NULL : kernel_park_reserve(task, w ? 1 : 0);
+    if (!result && !wait) result = -LINUX_ENOMEM;
+    if (!result && !w) {
+        // No record: a millisecond at most, then as if woken.
+        int64_t crowded = kernel_clock_monotonic_ns() + CROWDED_NS;
+        if (until < 0 || crowded < until) until = crowded;
+    } else if (!result) {
+        wait->queue = &parked->watch.queue;
+        wait->waiter.interest_mask = GUEST_EVENT_IN;
+        kernel_wq_add(wait->queue, &wait->waiter);
+        uint32_t bucket = atomic_load(&w->bucket);
+        shared_lock(view, bucket);
+        for (uint32_t owner; (owner = atomic_load(&w->bucket)) != bucket;) {
+            shared_unlock(view, bucket);
+            shared_lock(view, bucket = owner);
+        }
+        int woken = atomic_load(&w->state) == SHARED_WOKEN;
+        shared_unlock(view, bucket);
+        if (woken) kernel_park_drop(wait, 1);
+        else result = 1;
+    }
+    if (result == 1) {
+        int64_t parked_result = kernel_park_hold(task, 1, 0, NULL, until);
+        if (parked_result == KERNEL_PARK) return KERNEL_PARK;
+        result = (int)parked_result;
+    } else if (!result && !w) {
+        int64_t parked_result = kernel_park_hold(task, 0, 0, NULL, until);
+        if (parked_result == KERNEL_PARK) return KERNEL_PARK;
+        result = (int)parked_result;
+    }
+    kernel_park_reclaim(task, &shared_park_tag);
+    return shared_unpark(parked, result);
+}
+
 // private_wait's for shared key `key`. Without a free record, the thread sleeps a millisecond at
-// most and returns as if woken: its caller looks at its word again, and waits again.
+// most and returns as if woken: its caller looks at its word again, and waits again. Where the call
+// may, an interruptible wait parks instead (shared_park), and its run again looks at its record,
+// not at the word.
 static int shared_wait(KernelFutexShared *view, KernelFutexKey key, const uint32_t *word, uint32_t expected,
                        uint32_t mask, uint32_t tid, const KernelTimespec *deadline, int realtime,
                        const KernelFutexHooks *hooks, int interruptible) {
     enum { CROWDED_NS = 1000000 };
     KernelSharedFutexTable *table = view->table;
+    KernelTask *task = kernel_current;
+    int parking = interruptible && kernel_park_may(task);
+    ParkedShared *again = parking ? kernel_park_reclaim(task, &shared_park_tag) : NULL;
+    if (again) {
+        // A crowded wait ends as if woken; a queued one waits on for its record.
+        if (!again->w) return shared_unpark(again, 0);
+        return shared_park(task, again);
+    }
+    KernelSharedFutexWaiter *w = shared_claim(view);
+    if (parking) {
+        if (!w && __atomic_load_n(word, __ATOMIC_SEQ_CST) != expected) return -LINUX_EAGAIN;
+        ParkedShared *parked = calloc(1, sizeof(*parked));
+        if (!parked) {
+            if (w) atomic_store(&w->pid, 0);
+            return -LINUX_ENOMEM;
+        }
+        *parked = (ParkedShared){.view = view, .w = w, .deadline = deadline ? *deadline : (KernelTimespec){0, 0},
+                                 .has_deadline = deadline != NULL, .realtime = realtime,
+                                 .process = view->processes->self};
+        if (!w) return shared_park(task, parked);
+        uint32_t index = (uint32_t)(w - table->waiters);
+        uint32_t bucket = shared_hash(key);
+        w->tid = tid;
+        w->key = key;
+        w->mask = mask;
+        w->next = w->prev = 0;
+        atomic_store(&w->bucket, bucket);
+        atomic_store(&w->state, SHARED_QUEUED);
+        kernel_wake_watch(view->wake, &parked->watch, &w->wake);
+        kernel_wake_arm(view->wake, &w->wake);
+        shared_lock(view, bucket);
+        if (__atomic_load_n(word, __ATOMIC_SEQ_CST) != expected) {
+            shared_unlock(view, bucket);
+            return shared_unpark(parked, -LINUX_EAGAIN);
+        }
+        shared_append(table, bucket, index);
+        parked->queued = 1;
+        shared_unlock(view, bucket);
+        return shared_park(task, parked);
+    }
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
-    KernelSharedFutexWaiter *w = shared_claim(view);
     int result;
     if (!w) {
         int64_t until = kernel_clock_monotonic_ns() + CROWDED_NS, limit = -1;

@@ -293,10 +293,10 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 
 **规则。**
 
-- **谁可以停下**：知道"这个调用还什么都没做"的地方开窗口（`kernel_park_open`）。今天开的是 `read`、`write`、`readv`、`writev`、`poll`、`ppoll`、`select`、`pselect6`、`epoll_wait`、`epoll_pwait`、`epoll_pwait2`、`open`、`flock`、`fcntl` 的 `F_SETLKW`/`F_OFD_SETLKW`、`wait4`、`waitid`、私有 futex 的 `FUTEX_WAIT`/`FUTEX_WAIT_BITSET`，`nanosleep`、`clock_nanosleep`，以及 `sigsuspend`、`pause`、`rt_sigtimedwait`（`core/syscall.c`、`core/fd/sys_file.c`）。窗口外的等待照旧原地睡（第 7.2 节的清单）。
+- **谁可以停下**：知道"这个调用还什么都没做"的地方开窗口（`kernel_park_open`）。今天开的是 `read`、`write`、`readv`、`writev`、`poll`、`ppoll`、`select`、`pselect6`、`epoll_wait`、`epoll_pwait`、`epoll_pwait2`、`open`、`flock`、`fcntl` 的 `F_SETLKW`/`F_OFD_SETLKW`、`wait4`、`waitid`、futex 的 `FUTEX_WAIT`/`FUTEX_WAIT_BITSET`（私有的和共享的），`nanosleep`、`clock_nanosleep`，以及 `sigsuspend`、`pause`、`rt_sigtimedwait`（`core/syscall.c`、`core/fd/sys_file.c`）。窗口外的等待照旧原地睡（第 7.2 节的清单）。
 - **停下**：调用把 waiter 直接建在线程的记录里（`kernel_park_reserve`），挂上队列，再看一次，仍然要等就 `kernel_park_hold` 返回 `KERNEL_PARK`。这时如果有能处理的信号就不停下，直接返回 `-EINTR`。
 - **分发器**（`run_call`）：放掉锁，`kernel_park_wait` 等（有宿主资源时经 `wait_native`），重新拿锁，`kernel_park_settle` 摘下 waiter、放掉它们保持的文件，**无论被什么唤醒都整条重做**。信号、超时、已做的部分都由调用自己在重做时判断，和 Linux 的 `-ERESTARTSYS` 一样。宿主能否阻塞的分叉只在 `kernel_park_wait`（第 6 节）。在 `KERNEL_LOCKS_HOST` 的宿主上（macOS、Windows ARM64），宿主自己在整个调用期间拿着进程锁，分发器不跟踪它；停下的等待经 `kernel_block_call_begin` 用 `KernelLocks.host` 放开它，醒来再拿回。字等待例外：宿主的字等待（`KernelProcessTableHost.wait`）本来就自己放开宿主持有的东西。
-- **futex：重做看 waiter，不看字**（`core/event/futex.c`）。唤醒可能发生在字还没变的时候（`FUTEX_WAKE` 不要求改字），所以停下的 waiter 放在堆上、留在桶里，由记录保管（`kernel_park_keep`）；唤醒方照旧把它标成 woken 并发信号给记录的 blocker。重做时取回它，看 woken、截止时间和中断，而不是再比一次字。`FUTEX_REQUEUE` 移走它也照样找得到。fork 后子进程的表重置，`epoch` 加一：子进程放掉父进程其他线程的 waiter 时不会去摘一个已经不存在的队列。共享 futex（`shared_wait`）和 Linux worker（futex 交给宿主内核）还不停下；后者由 `tests/core/test_futex.c` 的停下用例覆盖（唤醒而字不变、REQUEUE 后唤醒、信号、超时）。
+- **futex：重做看 waiter，不看字**（`core/event/futex.c`）。唤醒可能发生在字还没变的时候（`FUTEX_WAKE` 不要求改字），所以停下的 waiter 放在堆上、留在桶里，由记录保管（`kernel_park_keep`）；唤醒方照旧把它标成 woken 并发信号给记录的 blocker。重做时取回它，看 woken、截止时间和中断，而不是再比一次字。`FUTEX_REQUEUE` 移走它也照样找得到。fork 后子进程的表重置，`epoch` 加一：子进程放掉父进程其他线程的 waiter 时不会去摘一个已经不存在的队列。共享 futex（`shared_wait`）同理：实例共享表里的记录留在桶里，进程本地的 `ParkedShared` 由 park 保管，带着记录、记录唤醒点的 watch、截止时间和认领它的进程；重做时看记录是否 woken。表满没有记录时最多停 1 ms，重做当作被唤醒（调用方再看字），与睡着的路径一样。fork 子进程放掉父进程其他线程的停下等待时，只放 watch 和堆上的块，不碰实例里的记录（记录属于父进程）。Linux worker 的 futex 交给宿主内核，不走这里；core 的两条路径由 `tests/core/test_futex.c`（唤醒而字不变、REQUEUE 后唤醒、信号、超时、宿主锁）和 `tests/core/test_shared_futex.c`（跨进程唤醒、超时、信号、表满）的停下用例覆盖。
 - **睡眠**：`nanosleep`、`clock_nanosleep` 原来每个宿主各写一份（Linux worker 交给宿主内核，Windows 用可等待定时器，macOS 用 `nanosleep`），现在只有 core 一份（`core/task/clock.c`），宿主只给时钟采样（`GuestHost.clock`，`clock_gettime` 本来就用它）。相对睡眠的终点在第一次运行时固定（`kernel_park_fixed`），重做多少次都不会拉长；`CLOCK_REALTIME` 的绝对睡眠隔一段时间看一次时钟，跟得上时钟被改。
 - **等信号**：`sigsuspend`、`pause`、`rt_sigtimedwait` 等进程的 `signal_events` 这个字（被阻塞的信号不会踢线程，只会让字变），用宿主的 `HostThread.wait_signal` 做字等待；字等待因此带上截止时间（`KernelParkWordWait` 的 `deadline_ns`），`rt_sigtimedwait` 的超时在第一次运行时固定。`sigsuspend` 的临时掩码和 `ppoll` 一样只设一次（`kernel_signal_wait_mask_begin`）。
 - **`KERNEL_PARK` 是调用的答案**：经过它的上层只能原样返回，不能当成失败换一条路再试。路径解析在整路径打开失败后会逐段再开一次（`resolve_again`），`KERNEL_PARK` 和等待里得到的 `-EINTR` 不在其列：再开一次会让 FIFO 的对端多看到一次 open。
@@ -309,7 +309,7 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 
 **测试**：`tests/linux/park.c` 在原生和 worker 下输出逐行相同：管道读写（被写者唤醒、信号打断有无 `SA_RESTART`、1 MiB 阻塞写被慢慢读完、被信号截断返回部分量）、`readv`、eventfd、timerfd；`poll`/`select` 被唤醒和超时、频繁的假唤醒不会拉长超时、`ppoll` 的临时掩码；`epoll_wait`、`epoll_pwait` 同样几种；FIFO 阻塞 open（对端打开后立刻关闭也能结束，被信号打断；guest tmpfs 和宿主目录各一次）；`flock` 等另一个持有者、被信号打断，`F_SETLKW` 等另一个进程，等待中的进程 fork 之后死锁仍被检测到（`EDEADLK`）；`waitpid` 等慢的子进程、被信号打断（有无 `SA_RESTART`）；`nanosleep`、`clock_nanosleep` 按时结束、被信号打断（`rem` 相对时写、绝对时不写）、被阻塞的信号反复踢也不会拉长、Linux 不支持睡眠的时钟被拒绝；`sigsuspend`、`pause` 被信号结束、掩码之后复原，`rt_sigtimedwait` 取到后来发的被阻塞信号、按时超时（别的被阻塞信号不断到来也不会拉长）、被它不等的信号打断。锁的用例放在 guest 自己的 tmpfs（`/dev/shm`）上：`/tmp` 是宿主目录，那里的锁在宿主里阻塞，不经过这里；宿主目录里的 FIFO 是标记文件，打开的是实例的 FIFO（`core/event/shared_pipe.c`），也会停下。
 
-**下一批**：socket（`core/net/socket.c`、`unix_socket.c`，M4 拆分时一起）、宿主文件上的阻塞（宿主锁、宿主自己的 FIFO：在 wasm 上换成异步 I/O）；然后是共享 futex。
+**下一批**：socket（`core/net/socket.c`、`unix_socket.c`，M4 拆分时一起）、宿主文件上的阻塞（宿主锁、宿主自己的 FIFO：在 wasm 上换成异步 I/O）、SysV IPC 的等待（`semop`、`msgrcv`：同类 2，记录带结果）。
 
 ### 7.4 在 Linux 上做、在 Linux 上测
 
