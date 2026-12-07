@@ -225,6 +225,8 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 
 ## 6. 执行上下文：M:1
 
+**调度策略在 `core/`，宿主只报能力。** 宿主给的是原语和两项能力：`can_block`（这个线程能不能阻塞等待：原生宿主能，浏览器里有跨源隔离的 Worker 用 `Atomics.wait` 能，普通页面和微信 iOS 不能）和 `shared_memory`（有没有能在线程间共享的内存）。`core/` 按这两项选：能阻塞就 1:1（或 M:N），不能就 M:1。分叉只在一处：系统调用"停下"之后怎么等（`kernel_park_wait`，第 7.3 节），就地阻塞，或者回到 `core/` 的调度器换别的 guest 线程跑。所以浏览器只有一个 worker（`worker/wasm32_x86_64.c`），页面隔离不隔离只是能力不同，不写两份。
+
 ### 6.1 一个 wasm 线程跑一个实例的全部 guest 线程
 
 不要求 COOP，就没有共享内存、没有能阻塞的原语，所以：
@@ -247,7 +249,7 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 
 ### 6.3 以后的 M:N 和 TSO
 
-有跨源隔离时，可以用多个 Worker 跑多个 M:1 调度器。x86 的 TSO 内存模型在 wasm 里没有便宜的保证：wasm 共享内存上的普通访存在数据竞争时几乎没有顺序保证，硬件（ARM 宿主）和浏览器的 wasm 编译器都会重排。正确的做法是把访存变成原子操作，代价很大（FEX-Emu、QEMU 都是这样付的；Rosetta 2 靠 Apple 芯片的硬件 TSO 开关，wasm 里没有）。
+宿主报 `shared_memory` 和 `can_block` 时（跨源隔离的页面），同一个 worker 由 `core/` 开多个 Worker，各跑一个 M:1 调度器。x86 的 TSO 内存模型在 wasm 里没有便宜的保证：wasm 共享内存上的普通访存在数据竞争时几乎没有顺序保证，硬件（ARM 宿主）和浏览器的 wasm 编译器都会重排。正确的做法是把访存变成原子操作，代价很大（FEX-Emu、QEMU 都是这样付的；Rosetta 2 靠 Apple 芯片的硬件 TSO 开关，wasm 里没有）。
 
 规则：**同一个 guest 进程的线程总在同一个 Worker 上**，只在进程之间并行。一个进程内不会真正并行，TSO 自动成立；只有跨进程的共享内存（shm、`MAP_SHARED`）才用原子操作。需要单进程多核的计算型程序以后可以按进程升档，换成原子访存的翻译（和第 4.2 节同一套机制）。
 
@@ -277,6 +279,17 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 
 只做一次：task 里的等待记录（重做型、带结果型）；系统调用分发器认识"停下"这个返回值；调度器（运行队列、时间队列、空闲时等宿主 I/O）。
 
+### 7.3.1 已做：管道和内核文件的读写（M1 第一步）
+
+`core/event/park.{h,c}`：每个 task 一份停下记录（`KernelTask.park`：blocker、waiter、所在队列、截止时间、进度、"可以停下"的窗口），第一次停下时才初始化，`kernel_task_release` 时释放。
+
+- **谁可以停下**：知道"这个调用还什么都没做"的地方开窗口（`kernel_park_open`）。今天开的是 `read`、`write`、`readv`、`writev`（`core/syscall.c`）；`writev` 逐个元素写的文件只有第一个元素可以停下。窗口外的等待照旧原地睡（`sendfile`、`splice`、socket、epoll 等，第 7.2 节的清单）。
+- **停下**：`kernel_file_read`/`kernel_file_write`（`core/event/pipe.c`）在窗口里把 task 的 waiter 留在文件的队列上，再试一次，仍然不行就返回 `KERNEL_PARK`。调用返回时持有那个打开的文件的一个引用（`kernel_park_keep`），旁边线程的 `close` 不会让队列被释放。
+- **分发器**（`run_call`）：放掉锁，`kernel_park_wait` 等 waiter、信号或截止时间（timerfd），重新拿锁，整条调用重做。信号结束等待时返回 `-EINTR`，经已有的重启逻辑（`SA_RESTART`）；调用已经做了一部分时返回做了的量。
+- **做了一部分再等**：阻塞管道的大块写写了一部分、没有空间了，记下已写的字节数（`kernel_park_progress`）再停下；重做时 `transfer_at_position`（`core/fd/sys_file.c`）从那里接着写。被信号打断就返回已写的量，和 Linux 一样。
+- **和 Linux 的差别**：重做时按描述符号重新找文件。等待期间别的线程把这个描述符关掉或换成别的文件时，Linux 的读继续等原来的文件，这里会得到 `EBADF` 或读到新文件。这种情况本身是程序的竞争。
+- **测试**：`tests/linux/park.c` 在原生和 worker 下输出逐行相同：被写者唤醒的读、信号打断（有无 `SA_RESTART`）、1 MiB 阻塞写被慢慢读完、同样的写被信号截断后返回部分量、`readv`、eventfd、timerfd。
+
 ### 7.4 在 Linux 上做、在 Linux 上测
 
 1. **先在今天的 1:1 模型里实现"停下、之后重做"**：停下就是在宿主线程上睡，醒了回分发器重做。线程模型不变，只是阻塞的写法变了；`tests/linux`、`tests/core`、ASan 都能直接检查语义。
@@ -296,7 +309,7 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 | 异步 I/O 的提交和完成 | 是 | 文件、网络、原生桥都走这一条 |
 | 跨内存拷贝 | 是 | 有 multi-memory 用 `memory.copy`，否则经 JS |
 | 编译一个模块 | 否 | 没有就只用解释器 |
-| 线程、等待和唤醒 | 否 | 有跨源隔离时用于以后的 M:N |
+| 线程、等待和唤醒 | 否 | 即能力 `can_block`、`shared_memory`（第 6 节）：有则 `core/` 用 M:N，无则 M:1 |
 
 | 嵌入方 | 能力 | 用途 |
 | --- | --- | --- |

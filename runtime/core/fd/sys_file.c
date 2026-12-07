@@ -2191,8 +2191,11 @@ static int64_t transfer_at_position(KernelFiles *files, GuestFdResource resource
         unsigned char unused;
         return stream_transfer(files, resource, &unused, 0, writing);
     }
-    int64_t done = writing ? guest_stream_writev(memory, resource, vectors, count, stream_transfer, files)
-                           : guest_stream_readv(memory, resource, vectors, count, stream_transfer, files);
+    // A blocking pipe write that parked once it had written some (below) goes on from there.
+    int64_t resumed = writing ? kernel_park_redo(kernel_current) : -1;
+    int64_t done = resumed > 0 ? resumed
+        : writing ? guest_stream_writev(memory, resource, vectors, count, stream_transfer, files)
+                  : guest_stream_readv(memory, resource, vectors, count, stream_transfer, files);
     // The staging limit is not a short I/O result for regular files or blocking pipe writes.
     // A blocking pipe write can also fill the available space partway through a staging chunk.
     size_t limit = guest_stream_limit(resource), wanted = 0;
@@ -2223,6 +2226,13 @@ static int64_t transfer_at_position(KernelFiles *files, GuestFdResource resource
         pass = writing ? guest_stream_writev(memory, resource, rest + first, count - first, stream_transfer, files)
                        : guest_stream_readv(memory, resource, rest + first, count - first, stream_transfer, files);
         if (pass > 0) moved += (size_t)pass;
+        // It waits for room: the call parks with what it wrote, and carries on from there when it
+        // runs again, or returns it if a signal ends the wait (core/event/park.h).
+        if (pass == KERNEL_PARK) {
+            kernel_park_progress(kernel_current, (int64_t)moved);
+            free(rest);
+            return KERNEL_PARK;
+        }
     }
     free(rest);
     return (int64_t)moved;

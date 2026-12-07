@@ -64,6 +64,8 @@ sh "$runtime/tools/build_linux.sh" "$out"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/tmpfile.c" -o "$out/tmpfile"
 "${CC:-cc}" -O1 "$here/copy.c" -o "$out/copy"
 "${CC:-cc}" -O1 "$here/timers.c" -o "$out/timers"
+# Blocking reads and writes that wait and are woken (runtime/refactor/34-wasm.md, section 7).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/park.c" -o "$out/park"
 # Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
 # Process creation under load: fork, exec, vfork and posix_spawn, many times over.
@@ -640,6 +642,15 @@ if selected shadow-timers && ! cmp -s "$out/shadow-timers-native.out" "$out/shad
     printf 'shadow-timers: FAILED (output differs from the host kernel'"'"'s)\n'
     diff "$out/shadow-timers-native.out" "$out/shadow-timers.out" | head -n 10 | sed 's/^/    /'
     failed="$failed shadow-timers-output"
+fi
+# Blocking reads and writes of pipes, an eventfd and a timerfd, woken, cut short by signals and
+# carried on across waits (tests/linux/park.c), as the host kernel does them.
+expect park-native 0 "$out/park"
+expect park 0 $run --root / "$out/park"
+if selected park && ! cmp -s "$out/park-native.out" "$out/park.out"; then
+    printf 'park: FAILED (output differs from the host kernel'"'"'s)\n'
+    diff "$out/park-native.out" "$out/park.out" | head -n 10 | sed 's/^/    /'
+    failed="$failed park-output"
 fi
 # A fixed-address program (ET_EXEC) changes its own image's protection and grows its brk heap.
 expect shadow-fixed-image-native 0 "$out/smoke" fixed-image
