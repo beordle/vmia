@@ -84,18 +84,10 @@ static KernelWaiterQueue *device_wait_queue(void *object, int for_write) {
     return &((FuseDevice *)object)->queue;
 }
 
-// The descriptors of the process that calls the ioctl: the calling thread's (KernelTask.syscall_host),
-// which in a host process that runs several guest processes (refactor/22-single-process.md, section
-// 15) may be another than the one that opened the device; else the opener's.
-static GuestFdTable *caller_table(const FuseDevice *device) {
-    const KernelTask *task = kernel_current;
-    return task && task->syscall_host && task->syscall_host->files ? task->syscall_host->files : device->table;
-}
-
 // FUSE_DEV_IOC_CLONE: this open joins the connection of the device open as descriptor `fd`.
 static int clone_from(FuseDevice *device, int fd) {
     if (device->conn.channel) return -LINUX_EINVAL;
-    const GuestFdResource *other = guest_fd_get(caller_table(device), fd);
+    const GuestFdResource *other = guest_fd_get(device->table, fd);
     if (!other) return -LINUX_EINVAL; // as Linux, which looks the descriptor up for this
     int64_t channel = kernel_fuse_device_connection(other, 0);
     if (channel < 0) return (int)channel;
@@ -114,7 +106,7 @@ static int backing_open(FuseDevice *device, const FuseBackingMap *map) {
     if (!device->conn.instance->hold_handle) return -LINUX_EOPNOTSUPP;
     if (!device->conn.channel) return -LINUX_EPERM; // no connection agreed on passthrough
     if (map->flags || map->padding) return -LINUX_EINVAL;
-    const GuestFdResource *file = guest_fd_get(caller_table(device), map->fd);
+    const GuestFdResource *file = guest_fd_get(device->table, map->fd);
     if (!file) return -LINUX_EBADF;
     if (file->kind != GUEST_FILE_NATIVE) return -LINUX_EOPNOTSUPP; // nothing a client could import
     return kernel_fuse_backing_open(&device->conn, (int64_t)file->handle);

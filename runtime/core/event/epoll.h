@@ -75,11 +75,6 @@ typedef struct KernelEpollRegistry {
 
 void kernel_epoll_registry_init(KernelEpollRegistry *reg, GuestFdTable *files,
                                 KernelBlockHooks hooks, KernelHostPollOps host_poll);
-// The descriptor table the calls of the calling thread use (KernelTask.syscall_host: its process's,
-// or a vfork child's own), which epoll_create, epoll_ctl, epoll_wait, poll and eventfd look
-// descriptors up in; `reg`'s own (its `files`) for a thread in no system call. A host process that
-// runs several guest processes (refactor/22-single-process.md, section 15) has one registry for all.
-GuestFdTable *kernel_epoll_files(const KernelEpollRegistry *reg);
 void kernel_epoll_on_file_destroy(KernelEpollRegistry *reg, const GuestFileDescription *file);
 // In the child of a POSIX fork, reset epoll control queues and release references held by the
 // parent's sleeping epoll_wait and poll threads.

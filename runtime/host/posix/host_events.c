@@ -176,7 +176,7 @@ static void on_file_destroy(const GuestFileDescription *file) { kernel_epoll_on_
 
 static int64_t create(unsigned flags) { return kernel_epoll_create(&registry, flags); }
 
-static int64_t counter(uint32_t initial, unsigned flags) { return kernel_eventfd_create(kernel_epoll_files(&registry), initial, flags); }
+static int64_t counter(uint32_t initial, unsigned flags) { return kernel_eventfd_create(registry.files, initial, flags); }
 
 static int64_t control(int epfd, int operation, int fd, GuestFdEvent event) {
     return kernel_epoll_ctl(&registry, epfd, operation, fd, event);
