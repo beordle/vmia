@@ -125,7 +125,8 @@ static HostProc host_proc = {.default_action = default_action, .job_stopped = jo
 static const Host host = {.thread = &host_thread, .proc = &host_proc};
 
 int windows_signals_init(KernelProcess *process, const KernelBlockHooks *block,
-                         int64_t (*start_exec)(KernelTask *task, int32_t pid, const struct KernelHandoff *record)) {
+                         int64_t (*start_exec)(KernelTask *task, int32_t pid, const struct KernelHandoff *record,
+                                              struct KernelExecStart *start)) {
     host_proc.start_exec = start_exec;
     signals.block = *block;
     kernel_mutex_init(&signals.lock);

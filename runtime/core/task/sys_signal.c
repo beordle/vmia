@@ -944,9 +944,6 @@ typedef struct KernelStopWait {
     struct KernelStopWait *outer;
 } KernelStopWait;
 
-static int wait_signal_word(void *context, KernelTask *task, _Atomic uint32_t *events, uint32_t seen,
-                            int64_t deadline_ns);
-
 // KERNEL_STOP_END where the call parks (execve's B, refactor/35-exec-phases.md). Each run marks and
 // interrupts the threads still in the list, which also wakes those parked as this one is; the run
 // that finds them gone goes on. With the list's locks held, a thread that leaves after the look
@@ -956,7 +953,7 @@ static int park_until_ended(KernelTask *task) {
     stop_others(task, KERNEL_STOP_END);
     uint32_t seen = atomic_load_explicit(&process->signal_events, memory_order_acquire);
     if (all_stopped(task, KERNEL_STOP_END)) return 0;
-    return (int)kernel_park_hold_word_killable(task, wait_signal_word, process, &process->signal_events, seen,
+    return (int)kernel_park_hold_word_killable(task, kernel_signal_word_wait, process, &process->signal_events, seen,
                                                kernel_clock_monotonic_ns() + KICK_AGAIN_NS);
 }
 
@@ -989,6 +986,8 @@ int kernel_signal_stop_others(KernelTask *task, KernelStopHow how) {
 static void stop_waiters_woken(KernelProcess *process) {
     for (KernelStopWait *wait = process->stop_waiter; wait; wait = wait->outer) kernel_blocker_signal(&wait->changed, 0);
 }
+
+void kernel_signal_events_changed(KernelProcess *process) { signals_changed(process); }
 
 void kernel_signal_stop_woken(KernelProcess *process) {
     stop_waiters_woken(process);
@@ -1025,7 +1024,7 @@ int kernel_signal_hold(KernelTask *task, GuestContext *regs, KernelHoldWait *wai
         return 0;
     }
     *wait = (KernelHoldWait){
-        .wait = wait_signal_word,
+        .wait = kernel_signal_word_wait,
         .context = process,
         .word = &process->signal_events,
         .seen = seen,
@@ -1096,7 +1095,7 @@ int64_t kernel_sigreturn(KernelTask *task) {
 
 // The parked wait's sleep on the process's signal_events (KernelParkWordWait): the host's
 // (HostThread.wait_signal), until `deadline_ns`.
-static int wait_signal_word(void *context, KernelTask *task, _Atomic uint32_t *events, uint32_t seen,
+int kernel_signal_word_wait(void *context, KernelTask *task, _Atomic uint32_t *events, uint32_t seen,
                             int64_t deadline_ns) {
     (void)task, (void)events;
     KernelProcess *process = context;
@@ -1113,7 +1112,7 @@ static int64_t wait_deliverable(KernelTask *task) {
         uint32_t seen = atomic_load_explicit(&process->signal_events, memory_order_acquire);
         if (kernel_signal_deliverable(task)) return -LINUX_EINTR;
         if (kernel_park_may(task))
-            return kernel_park_hold_word(task, wait_signal_word, process, &process->signal_events, seen, -1);
+            return kernel_park_hold_word(task, kernel_signal_word_wait, process, &process->signal_events, seen, -1);
         process->host->thread->wait_signal(process, seen, NULL);
     }
 }
@@ -1173,7 +1172,7 @@ int64_t kernel_sigtimedwait(KernelTask *task, uint64_t set, uint64_t info, uint6
         if (kernel_signal_deliverable(task)) return -LINUX_EINTR;
         if (parking) {
             if (timeout && kernel_clock_monotonic_ns() >= deadline) return -LINUX_EAGAIN;
-            return kernel_park_hold_word(task, wait_signal_word, process, &process->signal_events, seen, deadline);
+            return kernel_park_hold_word(task, kernel_signal_word_wait, process, &process->signal_events, seen, deadline);
         }
         if (timeout && remaining <= 0) return -LINUX_EAGAIN;
         process->host->thread->wait_signal(process, seen, timeout ? &remaining : NULL);

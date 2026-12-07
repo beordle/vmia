@@ -41,6 +41,7 @@ typedef struct {
 const LinuxZygoteStart *linux_zygote_start(KernelProcessTable *processes, pid_t (*fork_child)(int32_t pid));
 
 // HostProc.start_exec: asks the zygote for a worker that runs `record` as guest process `pid`.
-int64_t linux_zygote_exec(struct KernelTask *task, int32_t pid, const KernelHandoff *record);
+int64_t linux_zygote_exec(struct KernelTask *task, int32_t pid, const KernelHandoff *record,
+                          struct KernelExecStart *start);
 
 #endif
