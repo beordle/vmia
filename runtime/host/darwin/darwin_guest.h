@@ -93,6 +93,8 @@ int darwin_darwin_to_linux_sig(int dsig);
 // The host descriptor of guest descriptor `fd` when the guest may map it (darwin_file_mappable),
 // else -1.
 int darwin_guest_file(int fd);
+int darwin_guest_lower_file(int fd);
+int darwin_guest_trace_fd(void);
 int darwin_guest_root_device_status(uint64_t *status);
 int64_t darwin_guest_map_shared_object(const struct MmSource *source, uint64_t offset, uint64_t size);
 int darwin_linux_errno(int error);
