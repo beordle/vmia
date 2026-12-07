@@ -276,6 +276,7 @@ arch/x86_64/window.c
 # architecture: a process of an instance, whose files the instance's launcher holds.
 [macos-guest]
 host/darwin/checkpoint_memory.c
+host/darwin/window_memory.c
 host/darwin/darwin_guest.c
 host/darwin/instance_shared.c
 host/darwin/darwin_file.c

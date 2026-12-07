@@ -6,6 +6,7 @@
 #include "../host/darwin/fixed_native.h"
 #include "../host/darwin/process.h"
 #include "../host/darwin/rootfs.h"
+#include "../host/darwin/window_memory.h"
 #include "../abi/guest_abi.h"
 #include "core/task/cred.h"
 #include "core/task/sys_cred.h"
@@ -33,6 +34,35 @@ static struct {
 static int report(const char *what) {
     fprintf(stderr, "elfrun: %s\n", what);
     return 125;
+}
+
+// A guest window's (ELFRUN_WINDOW): a linear one's size and a chunked one's arena, in GiB, and the
+// size of a chunked one's chunks (2^ELFRUN_WINDOW_SHIFT bytes), as the Linux x86-64 worker's.
+enum { WINDOW_GIB = 64, WINDOW_SHIFT = 30 };
+
+// ELFRUN_WINDOW, an experiment (refactor/22-single-process.md, sections 13 and 14), off by default:
+// the process's memory in a guest window (arch/window.h; host/darwin/window_memory.h), as a host
+// process that holds several guest processes keeps each. "linear": one of ELFRUN_WINDOW_SIZE GiB
+// (one of 4 GiB holds every access the guest makes: AARCH64_WINDOW_LINEAR_4G); "1" or "chunked": a
+// chunked one, the guest's whole address space, with an arena of ELFRUN_WINDOW_ARENA GiB. Not with a
+// checkpoint, whose reservation is the guest's addresses on the host. NULL, or why the window is not.
+static const char *start_window(GuestMemory *memory, int checkpoint) {
+    const char *window = getenv("ELFRUN_WINDOW");
+    if (!window || !*window || !strcmp(window, "0")) return NULL;
+    if (checkpoint >= 0) return "a guest window cannot be checkpointed yet (ELFRUN_WINDOW)";
+    const char *size = getenv("ELFRUN_WINDOW_SIZE"), *arena = getenv("ELFRUN_WINDOW_ARENA");
+    const char *shift = getenv("ELFRUN_WINDOW_SHIFT");
+    int error;
+    if (!strcmp(window, "linear"))
+        error = darwin_window_init_linear((size ? strtoull(size, NULL, 10) : WINDOW_GIB) << 30);
+    else if (!strcmp(window, "1") || !strcmp(window, "chunked"))
+        error = darwin_window_init_chunked(shift ? (unsigned)atoi(shift) : WINDOW_SHIFT,
+                                           (arena ? strtoull(arena, NULL, 10) : WINDOW_GIB) << 30);
+    else
+        return "ELFRUN_WINDOW is not linear, chunked or 1";
+    if (error) return "cannot reserve the guest window";
+    memory->window = darwin_window();
+    return NULL;
 }
 
 // Checks a program core/ prepared (core/task/program.h). Returns NULL, or what keeps it from running.
@@ -90,6 +120,8 @@ int main(int argc, char **argv) {
     int checkpoint = fcntl(WORKER_CHECKPOINT_FD, F_GETFD) < 0 ? -1 : WORKER_CHECKPOINT_FD;
     int restoring = checkpoint >= 0 && argc == 2 && !strcmp(argv[1], "--restore");
     if (checkpoint >= 0 && darwin_checkpoint_memory_init()) return report("cannot reserve guest checkpoint memory");
+    const char *window_error = start_window(&execution.memory, checkpoint);
+    if (window_error) return report(window_error);
     // The instance's identity (refactor/15-credentials.md), which its process table keeps.
     if (kernel_identity_setup(getenv("ELFRUN_USER"), getenv("ELFRUN_ALLOW_SETUID")))
         return report("ELFRUN_USER is not UID or UID:GID");
