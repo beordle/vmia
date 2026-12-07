@@ -1,5 +1,6 @@
 #include "core/task/sys_signal.h"
 #include "core/task/observe.h"
+#include "core/task/ptrace.h"
 #include "core/task/timer.h"
 #include "core/errno_map.h"
 #include "core/instance/instance.h"
@@ -420,8 +421,11 @@ static int report_stopped(KernelProcess *process) {
 // thread may take it with sigtimedwait or unblock it once its handler is back; an ignored one is
 // dropped; one whose default action ends or stops the process does so at once. Whatever is left
 // waits to be delivered. 1 when the signal is to be pending.
-static int arrives(KernelProcess *process, uint64_t mask, int signal) {
+static int arrives(KernelProcess *process, uint64_t mask, int signal, int traced) {
     if (!delivers(process) || (mask & signal_bit(signal))) return 1;
+    // A traced thread stops for its tracer with any signal but SIGKILL first, ignored or not
+    // (Linux's sig_ignored and the ptrace check of sig_task_ignored).
+    if (traced && signal != KERNEL_SIGKILL) return 1;
     uint64_t handler = __atomic_load_n(&process->actions[signal - 1].handler, __ATOMIC_ACQUIRE);
     if (handler == KERNEL_SIG_IGN) return 0;
     if (handler != KERNEL_SIG_DFL) return 1;
@@ -454,7 +458,7 @@ int kernel_signal_post(KernelProcess *process, KernelTask *task, HostSignalTarge
         }
     }
     uint64_t mask = task ? kernel_vfork_thread_mask(task, process) : 0;
-    if (!arrives(process, mask, signal)) return 0;
+    if (!arrives(process, mask, signal, task && task->process == process && kernel_ptrace_traced(task))) return 0;
     int to_thread = task && to == HOST_SIGNAL_THREAD;
     KernelSignalQueue *queue = to_thread ? &task->pending : &process->shared_pending;
     int posted = kernel_signal_queue_post(queue, info);
@@ -719,6 +723,16 @@ static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int i
     int signal;
     if (task->exiting || kernel_vfork_killed(process)) return;
     while ((signal = take_signal(task, ~task->signal_mask, &info))) {
+        // A traced thread stops for its tracer first (signal-delivery-stop), which passes the
+        // signal on, replaces it or suppresses it; one it now blocks waits, as Linux sends it again.
+        if (kernel_ptrace_traced(task)) {
+            signal = kernel_ptrace_signal(task, regs, &info);
+            if (!signal || task->exiting) continue;
+            if (task->signal_mask & signal_bit(signal)) {
+                kernel_signal_queue_post(&task->pending, &info);
+                continue;
+            }
+        }
         const LinuxSigAction *action = kernel_signal_action(process, signal);
         int stop = stops_by_default(signal) && parks_stops(process);
         if (stop && stale_stop(process, signal)) continue; // a SIGCONT came after it
