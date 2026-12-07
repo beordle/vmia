@@ -543,14 +543,29 @@ static int fs_describe_file(void *opaque, const GuestFdResource *file, char *out
     return describe_handle(opaque, windows_file_handle(file), out, cap);
 }
 
+// A directory of this file system that `file` has open, whether it was opened with O_DIRECTORY or
+// not, as a POSIX host's fstat says (host/posix/dir_fs.c).
 static int fs_node_of(void *opaque, const GuestFdResource *file, KernelFsNode *out) {
-    if (windows_file_owner(file) != opaque || !(file->ops->get_flags(file->metadata) & KOPEN_DIRECTORY))
-        return -LINUX_ENOTDIR;
+    if (windows_file_owner(file) != opaque) return -LINUX_ENOTDIR;
+    int directory;
+    int error = is_directory(windows_file_handle(file), &directory);
+    if (error) return error;
+    if (!directory) return -LINUX_ENOTDIR;
     HANDLE process = GetCurrentProcess(), copy;
     if (!DuplicateHandle(process, windows_file_handle(file), process, &copy, 0, FALSE, DUPLICATE_SAME_ACCESS))
         return last_error();
     *out = (KernelFsNode){.handle = (uintptr_t)copy};
     return 0;
+}
+
+// Which files are this file system's, and one again from a handle another process sent of one
+// (SCM_RIGHTS: kernel_files_mount_key, kernel_files_adopt): so that a directory sent so is a
+// directory here too, which openat and fchdir use, as on a POSIX host.
+static int fs_owns(void *opaque, const GuestFdResource *file) { return windows_file_owner(file) == opaque; }
+
+static int fs_adopt(void *opaque, int64_t handle, uint64_t kflags, GuestFdResource *out) {
+    WindowsDirFs *fs = opaque;
+    return windows_file_open((HANDLE)(intptr_t)handle, kflags, 0, fs, fs->block, out);
 }
 
 static void fs_node_release(void *opaque, KernelFsNode node) {
@@ -597,6 +612,8 @@ const KernelFsOps windows_dir_fs_ops = {
     .describe_file = fs_describe_file,
     .node_of = fs_node_of,
     .node_release = fs_node_release,
+    .owns = fs_owns,
+    .adopt = fs_adopt,
     .snapshot = fs_snapshot,
 };
 

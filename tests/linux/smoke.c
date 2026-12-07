@@ -2812,6 +2812,42 @@ static int open_read_refused_now(const char *path) {
     return fd == -1 && errno == EWOULDBLOCK;
 }
 
+// A directory of the shared directory (a host directory under the Windows worker), open with
+// O_DIRECTORY and without: a fork child's copies are directories too, which openat and fchdir use.
+static int inherited_plain = -1, inherited_directory = -1;
+static char inherited_path[PATH_MAX];
+
+static int child_uses_directories(void) {
+    char cwd[PATH_MAX];
+    int named = openat(inherited_plain, "x", O_RDONLY), again = openat(inherited_directory, "x", O_RDONLY);
+    int ok = named >= 0 && again >= 0 && fchdir(inherited_plain) == 0 && getcwd(cwd, sizeof(cwd)) &&
+             !strcmp(cwd, inherited_path);
+    return ok ? 0 : 1;
+}
+
+static void check_inherited_directories(void) {
+    const char *shared = getenv("SMOKE_SHARED_DIR");
+    char path[PATH_MAX + 8];
+    snprintf(inherited_path, sizeof(inherited_path), "%s/smoke-dir.XXXXXX", shared && *shared ? shared : "/tmp");
+    if (!mkdtemp(inherited_path)) {
+        report("inherited-directory", 0, "mkdtemp below the shared directory");
+        return;
+    }
+    snprintf(path, sizeof(path), "%s/x", inherited_path);
+    close(open(path, O_WRONLY | O_CREAT, 0600));
+    inherited_plain = open(inherited_path, O_RDONLY);
+    inherited_directory = open(inherited_path, O_RDONLY | O_DIRECTORY);
+    int here = openat(inherited_plain, "x", O_RDONLY);
+    report("directory-without-o-directory", here >= 0, "openat in a directory opened without O_DIRECTORY");
+    report("inherited-directory", inherited_plain >= 0 && inherited_directory >= 0 && in_child_does(child_uses_directories),
+           "a fork child's openat in and fchdir to its parent's directories");
+    if (here >= 0) close(here);
+    close(inherited_plain);
+    close(inherited_directory);
+    unlink(path);
+    rmdir(inherited_path);
+}
+
 // F_SETLEASE and F_GETLEASE (core/instance/lease.h): which opens a lease allows, and how another process's
 // open breaks it: the holder gets SIGIO, or the F_SETSIG signal with si_code POLL_MSG and the
 // descriptor, and the opener waits until the holder lets go (or fails at once with O_NONBLOCK).
@@ -4121,6 +4157,7 @@ int main(int argc, char **argv) {
     check_events();
     check_locks();
     check_leases();
+    check_inherited_directories();
     check_shared_mappings();
     check_signals();
     check_sigchld_wnohang();
