@@ -20,7 +20,33 @@ static int decision(const DarwinSandboxProfile *profile, const char *name) {
     return darwin_sandbox_name_decision(profile, 0, DARWIN_SANDBOX_NAME_GLOBAL, name);
 }
 
+static void check_admission(void) {
+    enum { NODE_OFFSET = 408, MACH_LOOKUP = 95, STORAGE_CLASS_MAP = 193 };
+    uint8_t bytes[NODE_OFFSET + sizeof(bytecode) - 24] = {0};
+    memcpy(bytes, bytecode, 16);
+    bytes[4] = 195;
+    for (unsigned i = 0; i < 195; ++i) bytes[16 + 2 * i] = 1;
+    bytes[16 + 2 * MACH_LOOKUP] = 0;
+    bytes[16 + 2 * STORAGE_CLASS_MAP] = 2;
+    memcpy(bytes + NODE_OFFSET, bytecode + 24, sizeof(bytecode) - 24);
+    DarwinSandboxProfile profile;
+    CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
+    CHECK_EQ(darwin_sandbox_check_mach_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    CHECK_EQ(darwin_sandbox_check_mach_profile(&profile, 0), -LINUX_EOPNOTSUPP);
+    bytes[16] = 2; // another operation is restricted
+    CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
+    CHECK_EQ(darwin_sandbox_check_mach_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+    bytes[16] = 1;
+    bytes[16 + 2 * STORAGE_CLASS_MAP] = 0; // a conditional classifier is unsupported
+    CHECK_EQ(darwin_sandbox_check_mach_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+    bytes[16 + 2 * STORAGE_CLASS_MAP] = 2;
+    bytes[NODE_OFFSET + 4] = 0; // loop on the matched edge
+    CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
+    CHECK_EQ(darwin_sandbox_check_mach_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+}
+
 int main(void) {
+    check_admission();
     DarwinSandboxProfile profile;
     CHECK_EQ(darwin_sandbox_profile_decode(bytecode, sizeof(bytecode), &profile), 0);
     CHECK_EQ(decision(&profile, "svc.a"), 0);

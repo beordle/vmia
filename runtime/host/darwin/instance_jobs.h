@@ -65,7 +65,7 @@ typedef struct InstanceJobs {
     const DarwinSerialConfig *serial;
 } InstanceJobs;
 
-int instance_jobs_init(InstanceJobs *instance, int external_darwin_root);
+int instance_jobs_init(InstanceJobs *instance, int external_darwin_root, unsigned sandbox_schema);
 void instance_jobs_destroy(InstanceJobs *instance);
 void instance_jobs_reap(InstanceJobs *instance);
 int instance_jobs_start(InstanceJobs *instance, pid_t host, int32_t guest);

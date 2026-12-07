@@ -1,6 +1,7 @@
 // The launcher's side of the guest's host directories (rootfs.h).
 
 #include "rootfs.h"
+#include "abi/darwin/sandbox.h"
 #include "abi/darwin/wire.h"
 #include "../../core/errno_map.h"
 #include "../posix/host_file.h"
@@ -214,6 +215,26 @@ int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance, co
 
 int rootfs_boot_darwin(Rootfs *fs, const char *root) {
     return rootfs_open(fs, root, NULL, 1, NULL, 1);
+}
+
+unsigned rootfs_darwin_sandbox_schema(const Rootfs *fs) {
+    const RootfsMount *root = &fs->mounts[ROOT_MOUNT];
+    if (!root->present || root->writable) return 0;
+    KernelOpened opened;
+    if (dir_fs_ops.open((void *)&root->dir, dir_fs_root(&root->dir),
+                        "System/Library/CoreServices/SystemVersion.plist", KOPEN_NOFOLLOW | KOPEN_NONBLOCK, 0, &opened))
+        return 0;
+    unsigned char bytes[4096], digest[SHA256_DIGEST_BYTES];
+    ssize_t size = pread(host_file_fd(&opened.resource), bytes, sizeof(bytes), 0);
+    guest_resource_close(opened.resource);
+    if (size <= 0 || (size_t)size >= sizeof(bytes)) return 0;
+    sha256(bytes, (size_t)size, digest);
+    // Operation numbering was measured against the compiler from this rootfs build.
+    static const uint8_t macos_25a362[] = {
+        0xbf, 0x8c, 0x5f, 0x54, 0x35, 0xa8, 0x1a, 0x9b, 0x9e, 0x1c, 0x59, 0x98, 0xec, 0xa6, 0x64, 0xd5,
+        0x8e, 0xdd, 0xf2, 0x51, 0xb6, 0xca, 0x4e, 0xa6, 0xe8, 0x48, 0x79, 0x1a, 0x21, 0xd4, 0xce, 0x6c,
+    };
+    return !memcmp(digest, macos_25a362, sizeof(digest)) ? DARWIN_SANDBOX_MACOS_25A362 : 0;
 }
 
 void rootfs_destroy(Rootfs *fs) {

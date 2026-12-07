@@ -51,10 +51,12 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 20,
+    KERNEL_PID_TABLE_VERSION = 21,
     KERNEL_PROC_WATCHES = 1024,
     KERNEL_DARWIN_COALITION_TYPES = 2,
     KERNEL_DARWIN_COALITIONS = 4096,
+    KERNEL_DARWIN_SANDBOX_SLOTS = 64,
+    KERNEL_DARWIN_SANDBOX_BYTES = 16384,
     KERNEL_PID_NS_DEPTH = 32,
     KERNEL_PID_NAMESPACES = 128,
 };
@@ -164,6 +166,7 @@ typedef struct {
     uint64_t darwin_parent_identity; // original parent, even after reparenting
     uint8_t darwin_executable_uuid[16];
     uint16_t darwin_dirty_flags; // activity tracking options and current dirty state
+    uint16_t darwin_sandbox; // one-based immutable policy slot shared with fork descendants
 } KernelPidRecord;
 
 // Identity retained for a native exit observer after the guest stops owning the process.
@@ -231,6 +234,11 @@ typedef struct {
 } KernelProcessWatch;
 
 typedef struct {
+    uint16_t references, size;
+    uint8_t bytes[KERNEL_DARWIN_SANDBOX_BYTES];
+} KernelDarwinSandboxPolicy;
+
+typedef struct {
     uint32_t magic, version, size;
     uint32_t flags;        // KERNEL_PID_TABLE_*
     _Atomic uint32_t lock; // 0, or the process lock token (process_table.c)
@@ -256,6 +264,8 @@ typedef struct {
     KernelProcessWatch process_watches[KERNEL_PROC_WATCHES];
     uint64_t last_darwin_coalition;
     KernelDarwinCoalition darwin_coalitions[KERNEL_DARWIN_COALITIONS];
+    unsigned darwin_sandbox_schema;
+    KernelDarwinSandboxPolicy darwin_sandbox_policies[KERNEL_DARWIN_SANDBOX_SLOTS];
 } KernelPidTable;
 
 enum {
@@ -406,6 +416,13 @@ enum KernelDarwinDirtyOperation {
 };
 int kernel_ptable_darwin_dirty(KernelProcessTable *table, int32_t observer, int32_t target,
                               const KernelCredentials *caller, uint32_t operation, uint32_t flags);
+int kernel_ptable_install_darwin_sandbox(KernelProcessTable *table, int32_t pid, const uint8_t *bytes, size_t size);
+// A negative version selects a PID-only query. A NULL name queries whether a policy is installed.
+int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, int32_t version,
+                                     unsigned filter, const char *name);
+static inline uint32_t kernel_darwin_pid_version(uint64_t identity) {
+    return identity ? (uint32_t)((identity - 1) % INT32_MAX) + 1 : 0;
+}
 // A watch binds to the process currently visible as `pid`, and survives its removal until the
 // observer consumes the event. Updating a watch keeps its target. Return a positive watch number.
 int kernel_ptable_watch(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t events,

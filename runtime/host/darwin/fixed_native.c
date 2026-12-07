@@ -1026,8 +1026,8 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
             } else if (sandbox && command == DARWIN_SANDBOX_APPLY_PROFILE) {
                 DarwinSandboxApply request;
                 if (!guest_copy_in(engine.memory, arch->saved_x[2], &request, sizeof(request)))
-                    dprintf(engine.diagnostic_fd, "elfrun Darwin Sandbox profile bytes=%llu layout=%s -> %lld worker=%d\n",
-                            (unsigned long long)request.size, result.value == -LINUX_ENOSYS ? "recognized" : "unvalidated",
+                    dprintf(engine.diagnostic_fd, "elfrun Darwin Sandbox profile bytes=%llu status=%s -> %lld worker=%d\n",
+                            (unsigned long long)request.size, result.value == 0 ? "installed" : "rejected",
                             (long long)result.value, getpid());
             }
         }

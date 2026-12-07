@@ -124,6 +124,7 @@ typedef struct {
 // -1 with errno set.
 int rootfs_init(Rootfs *fs, const char *root, const char *home, int instance, const char *scratch_directory);
 int rootfs_boot_darwin(Rootfs *fs, const char *root);
+unsigned rootfs_darwin_sandbox_schema(const Rootfs *fs);
 void rootfs_destroy(Rootfs *fs);
 
 // Answers the file system queries; `nodes` are checked already. Returns 0 or a negative Linux errno.

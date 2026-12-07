@@ -57,7 +57,7 @@ static void check_version_1(void) {
     kernel_ptable_remove_thread(&table, 4);
     static const char cmdline[] = "sh\0-c\0true";
     char *argv[] = {"sh", "-c", "true"};
-    CHECK_EQ(kernel_ptable_set_program(&table, 2, "sh", "/bin/sh", 3, argv), 0);
+    CHECK_EQ(kernel_ptable_set_program(&table, 2, "sh", "/bin/sh", 3, argv, NULL), 0);
     CHECK_EQ(kernel_ptable_set_robust_list(&table, 3, 0x7fff1230), 0);
     KernelCredentials cred = kernel_cred_make(1000, 100);
     cred.ngroups = 2;
@@ -319,6 +319,17 @@ static void check_darwin_process_state(int responsibility) {
 }
 
 int main(void) {
+    KernelPidTable *records = empty_table();
+    records->darwin_sandbox_policies[0].references = 1;
+    SnapshotWriter writer;
+    Stream stream = {0};
+    snapshot_writer_init(&writer, collect, &stream);
+    snapshot_begin(&writer, SECTION, 0);
+    kernel_snapshot_put_process_table(&writer, records);
+    CHECK_EQ(writer.error, -LINUX_ENOTSUP);
+    snapshot_writer_release(&writer);
+    free(stream.data);
+    free(records);
     check_darwin_process_state(0);
     check_darwin_process_state(1);
     check_version_1();

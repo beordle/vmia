@@ -2,6 +2,7 @@
 // fork, exit, wait, reparenting, process groups, sessions and controlling terminals.
 
 #include "core/instance/process_table.h"
+#include "abi/darwin/sandbox.h"
 #include "core/errno_map.h"
 #include "core/host_sync.h"
 
@@ -512,6 +513,7 @@ static void wake_lifecycle(KernelProcessTable *table, int published) {
 
 static void release(KernelPidTable *records, KernelPidRecord *record) {
     if (record->kind == KERNEL_PID_PROCESS) {
+        if (record->darwin_sandbox) --records->darwin_sandbox_policies[record->darwin_sandbox - 1].references;
         ns_files_exit(records, record->id);
         forget_process_watches(records, record->identity);
     }
@@ -769,6 +771,8 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
             memcpy(record->darwin_coalitions.id, creator->darwin_coalitions.id, sizeof(record->darwin_coalitions.id));
             record->darwin_responsible_pid = creator->darwin_responsible_pid;
             record->darwin_responsible_identity = creator->darwin_responsible_identity;
+            record->darwin_sandbox = creator->darwin_sandbox;
+            if (record->darwin_sandbox) ++records->darwin_sandbox_policies[record->darwin_sandbox - 1].references;
             memcpy(record->darwin_executable_uuid, creator->darwin_executable_uuid,
                    sizeof(record->darwin_executable_uuid));
             record->terminal = creator->terminal;
@@ -1886,6 +1890,76 @@ int kernel_ptable_visible_process(KernelProcessTable *table, int32_t observer, i
             out->parent = pidns_visible(records, ns, record->parent);
             out->pgid = pidns_group(records, ns, record->pgid, 0, 0);
             result = 0;
+        }
+    }
+    unlock(table);
+    return result;
+}
+
+int kernel_ptable_install_darwin_sandbox(KernelProcessTable *table, int32_t pid, const uint8_t *bytes, size_t size) {
+    if (!table) return -LINUX_EOPNOTSUPP;
+    if (size > KERNEL_DARWIN_SANDBOX_BYTES) return -LINUX_E2BIG;
+    KernelPidTable *records = table->records;
+    DarwinSandboxProfile profile;
+    int result = darwin_sandbox_profile_decode(bytes, size, &profile);
+    if (!result) result = darwin_sandbox_check_mach_profile(&profile, records->darwin_sandbox_schema);
+    if (result) return result;
+
+    lock(table);
+    KernelPidRecord *process = live_process(records, pid);
+    result = -LINUX_ESRCH;
+    if (process && !process->exiting) {
+        // Replacing a live profile could remove restrictions. Stacking is not implemented.
+        result = -LINUX_EPERM;
+        if (!process->darwin_sandbox) {
+            unsigned free_slot = KERNEL_DARWIN_SANDBOX_SLOTS, match = KERNEL_DARWIN_SANDBOX_SLOTS;
+            for (unsigned i = 0; i < KERNEL_DARWIN_SANDBOX_SLOTS; ++i) {
+                const KernelDarwinSandboxPolicy *policy = &records->darwin_sandbox_policies[i];
+                if (!policy->references) {
+                    if (free_slot == KERNEL_DARWIN_SANDBOX_SLOTS) free_slot = i;
+                } else if (policy->size == size && !memcmp(policy->bytes, bytes, size)) {
+                    match = i;
+                    break;
+                }
+            }
+            unsigned slot = match == KERNEL_DARWIN_SANDBOX_SLOTS ? free_slot : match;
+            result = -LINUX_ENOSPC;
+            if (slot < KERNEL_DARWIN_SANDBOX_SLOTS) {
+                KernelDarwinSandboxPolicy *policy = &records->darwin_sandbox_policies[slot];
+                if (!policy->references) {
+                    memcpy(policy->bytes, bytes, size);
+                    policy->size = (uint16_t)size;
+                }
+                ++policy->references;
+                process->darwin_sandbox = (uint16_t)(slot + 1);
+                result = 0;
+            }
+        }
+    }
+    unlock(table);
+    return result;
+}
+
+int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, int32_t version,
+                                     unsigned filter, const char *name) {
+    if (!table) return -LINUX_ENOSYS;
+    KernelPidTable *records = table->records;
+    lock(table);
+    const KernelPidRecord *process = live_process(records, pidns_resolve(records, pidns_for(records, observer), pid));
+    int result = -LINUX_ESRCH;
+    if (process && !process->exiting && (version < 0 || (uint32_t)version == kernel_darwin_pid_version(process->identity))) {
+        if (!name) {
+            result = process->darwin_sandbox != 0;
+        } else if (!process->darwin_sandbox) {
+            result = -LINUX_ENOSYS;
+        } else {
+            const KernelDarwinSandboxPolicy *policy = &records->darwin_sandbox_policies[process->darwin_sandbox - 1];
+            DarwinSandboxProfile profile;
+            result = darwin_sandbox_profile_decode(policy->bytes, policy->size, &profile);
+            if (!result)
+                result = darwin_sandbox_name_decision(&profile,
+                    darwin_sandbox_mach_lookup_operation(records->darwin_sandbox_schema), filter, name);
+            if (result < 0) result = 1; // installed policy with an undecidable request remains restrictive
         }
     }
     unlock(table);
