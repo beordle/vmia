@@ -1,6 +1,6 @@
 # 32. ptrace：在 core 里做一次，所有宿主共用
 
-状态：设计。现在所有 worker 的 `ptrace` 都返回 `ENOSYS`（90-known-defects.md，"macOS x86-64 worker（Rosetta）并入实例后"）。
+状态：第 1 步已做（见第 5 节）：跟踪关系、信号投递停止、等待、tracer 退出时解除跟踪，在所有 worker 上是同一份代码。寄存器、内存、系统调用停止、事件和单步在后面几步。
 
 ## 1. 为什么重做
 
@@ -155,7 +155,13 @@ int (*ptrace_fpregs_set)(GuestContext *regs, const void *in);
 
 每一步先写 guest 测试、在原生 Linux 上通过、在 worker 上失败，再实现；每一步 Linux 和 Windows（wine）都跑，macOS 只编译。
 
-1. **状态和等待**：进程表的 `KernelPtraceRecord`；`TRACEME`、`SEIZE`、`ATTACH`、`DETACH`、`INTERRUPT`、`CONT`、`KILL`；按线程停靠；`wait` 和 SIGCHLD；tracer 退出时 detach；信号投递停止和信号注入。测试：新的 `tests/linux/ptrace.c` 的基本用例，LTP ptrace01、02、05。
+1. **状态和等待**（已做）：进程表的 `KernelPtraceRecord`（`KernelPidTable.ptrace`，与记录同一个槽位）；`TRACEME`、`ATTACH`（给线程发 SIGSTOP）、`SEIZE`、`DETACH`、`CONT`、`KILL`、`SETOPTIONS`（先只记下）、`GETEVENTMSG`、`GETSIGINFO`、`SETSIGINFO`；信号投递停止（`sys_signal.c` 的 `deliver`：取到信号、执行动作之前），恢复时传入的信号可以原样投递、换成别的或吞掉，换了的信号来自 tracer（`SI_USER`），新信号被阻塞时重新挂起；被跟踪线程收到被忽略的、或默认致命的信号也先停下（`arrives`）；`wait` 在找子进程之前先找调用者的 tracee，ptrace 停止不看 `WUNTRACED`，只报一次，非主线程要 `__WALL`；停下时 tracer 的进程收到 SIGCHLD（`CLD_TRAPPED`）；tracer 的进程或线程结束时，它的 tracee 被解除，停着的恢复运行。
+
+   停下的做法和第 3.2 节不完全一样：tracee 不经过 `kernel_signal_park`，而是在自己记录的 `wake` 字上睡（`KernelProcessTableHost.wait`，放开锁）；tracer 恢复它时改记录、推进 `wake`，再用 `KernelProcessTableHost.notify` 唤醒 tracee 所在的宿主进程。这两个原语每个宿主本来就有（`wait4` 用的就是它们），跨宿主进程可用。SIGKILL 不需要叫醒它：它的默认动作由宿主立即执行。
+
+   测试：`tests/linux/ptrace.c`（15 项，原生和 Linux worker 都通过，`tests/linux/run.sh` 的 `shadow-ptrace`；Windows worker 在 wine 下与原生逐行对比，`tools/wine_smoke.sh`）。LTP 的 ptrace01、03、05、06 在 Linux worker 上通过（原来是 ENOSYS）；ptrace07 到 10 要寄存器和硬件断点。
+
+   没做的：`PTRACE_INTERRUPT`、`LISTEN` 和 job control 的组停止在被跟踪时的报告方式；tracer 不是父进程时，tracee 的退出先报给 tracer（现在只报给父进程）；`PTRACE_O_EXITKILL`。
 2. **通道和寄存器**：请求通道、中继执行；`PEEK/POKE`、`GETREGS/SETREGS`、`FPREGS`、`REGSET`、`USER`、`SIGINFO`、`SIGMASK`；`process_vm_readv/writev`、`/proc/PID/mem`。测试：断点（写 `int3`、命中、改回、`rip - 1`）、改寄存器，`elf-runtime` 的 `ptrace_x86_64.c`。
 3. **系统调用停止和事件**：`PTRACE_SYSCALL`、`TRACESYSGOOD`、`GET_SYSCALL_INFO`、跳过系统调用；fork/vfork/clone/exec/exit 事件和自动跟踪；`TRACESECCOMP`。测试：`ptrace_syscalls_x86_64.c`、LTP 其余 ptrace 用例、真实的 strace（`strace -f sh -c ...` 的输出与原生逐行对比，去掉地址和时间）。
 4. **单步和 gdb**：`SINGLESTEP`；gdb 的 `break`、`step`、`info registers`、`x`、`set var`、多线程。测试：gdb 批处理脚本，原生对照。

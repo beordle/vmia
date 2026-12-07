@@ -175,10 +175,6 @@ fail  preadv202_64  -- baseline 2026-12-04: TFAIL: preadv2() failed unexpectedly
 fail  process_vm_readv02  -- baseline 2026-12-04: syscall(N) __NR_process_vm_readv not supported on your arch
 fail  process_vm_readv03  -- baseline 2026-12-04: syscall(N) __NR_process_vm_readv not supported on your arch
 fail  process_vm_writev02  -- baseline 2026-12-04: syscall(N) __NR_process_vm_writev not supported on your arch
-fail  ptrace01  -- baseline 2026-12-04: TFAIL: Test Failed
-fail  ptrace03  -- baseline 2026-12-07: TFAIL: ptrace() failed unexpectedly, expected ESRCH: ENOSYS (N)
-fail  ptrace05  -- baseline 2026-12-04: TFAIL: ptrace(PTRACE_TRACEME, N, NULL, NULL) failed: ENOSYS (N)
-fail  ptrace06  -- baseline 2026-12-04: TBROK: ptrace() failed: ENOSYS (N)
 fail  ptrace07  -- baseline 2026-12-04: TBROK: PTRACE_ATTACH failed: ENOSYS (N)
 fail  ptrace08  -- baseline 2026-12-04: TBROK: ptrace() failed: ENOSYS (N)
 fail  ptrace09  -- baseline 2026-12-04: TBROK: ptrace() failed: ENOSYS (N)
