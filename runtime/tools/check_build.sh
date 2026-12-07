@@ -30,7 +30,8 @@
 #    Linux host, skipped on other machines); with qemu-aarch64, aarch64 guest code translated by
 #    arch/aarch64/ also runs on several emulated CPUs (zig builds it)
 # L  Linux x86-64 worker builds and runs guest programs (x86-64 Linux host; zig builds the guest
-#    programs). Skipped on other machines.
+#    programs), and tools/globals.txt says whose each of its writable globals is
+#    (tools/check_globals.sh). Skipped on other machines.
 # S  Windows x64 worker runs the guest smoke test under wine (tools/wine_smoke.sh), with
 #    the failures tests/windows/smoke_expected_failures.txt lists, and the Windows host layer
 #    tests (tests/windows) run under wine. Skipped where wine is missing.
@@ -126,6 +127,8 @@ runtime/host/win32/snapshot*        CDWSRM
 runtime/host/win32/*                CDWS
 runtime/worker/linux_*              LR
 runtime/tools/build_linux.sh        LR
+runtime/tools/check_globals.sh      L
+runtime/tools/globals.txt           L
 runtime/tools/pack_rootfs.py        SM
 runtime/tools/build_windows.sh      CDNSRM
 runtime/worker/win32_*              CDWS
@@ -378,11 +381,14 @@ check_L() {
     if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
         skip L "needs an x86-64 Linux host"
     elif need_zig L; then
-        if ZIG="$zig" CC="$cc" sh "$runtime/../tests/linux/run.sh" "$out/L" >"$out/L.log" 2>&1; then
-            pass L
-        else
+        if ! ZIG="$zig" CC="$cc" sh "$runtime/../tests/linux/run.sh" "$out/L" >"$out/L.log" 2>&1; then
             sed 's/^/    /' "$out/L.log" | tail -n 40
             fail L "Linux worker guests"
+        elif ! sh "$runtime/tools/check_globals.sh" "$out/L/obj" >>"$out/L.log" 2>&1; then
+            grep '^check_globals' "$out/L.log" | sed 's/^/    /'
+            fail L "the scope of the worker's globals (tools/globals.txt)"
+        else
+            pass L
         fi
     fi
 }
