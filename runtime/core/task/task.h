@@ -169,6 +169,10 @@ typedef struct KernelTask {
     // The call of this thread's that waits without sleeping where it found it had to
     // (core/event/park.h); zero until its first park.
     KernelPark park;
+    // The scheduler that runs this thread with others on one host thread (M:1, core/sched/sched.h):
+    // a call that parks returns to it rather than waiting where it is. NULL where the thread has a
+    // host thread of its own and waits in place (1:1, every native host).
+    struct KernelSchedThread *sched;
     // The next thread of the process (KernelProcess.tasks).
     struct KernelTask *next_task;
     // Another thread's execve ends this one (kernel_exec_end_threads): the dispatcher, or the

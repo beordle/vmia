@@ -1,0 +1,175 @@
+#ifndef ELF_RUNTIME_CORE_SCHED_SCHED_H
+#define ELF_RUNTIME_CORE_SCHED_SCHED_H
+
+// The scheduler of M:1 (refactor/36-scheduler.md): every guest thread of a process runs on one host
+// thread, which may not wait anywhere but in one host primitive (KernelSchedHost.idle). What a
+// thread waits for is never on a C stack: a system call that has to wait parks (core/event/park.h)
+// and returns to the scheduler, a thread stopped at a safe point asks once and returns its
+// KernelHoldWait (kernel_signal_hold). The scheduler keeps them, finds when each may go on, and
+// runs another thread meanwhile.
+//
+// Which model a host gets is core's choice, by what the host can do (kernel_sched_model): a host
+// that can block a thread keeps one host thread per guest thread, which waits where it is (1:1,
+// every native host; nothing here runs there), and one that cannot gets this scheduler. The worker
+// is the same either way: its slice ends where a 1:1 thread would have waited.
+//
+// A thread is in one of these states:
+//   RUNNABLE  in the run queue, first in, first out;
+//   PARKED    its system call returned KERNEL_PARK; its KernelPark says what it waits for: waiters
+//             on queues (their blocker is signaled), host resources (KernelSchedHost.idle signals
+//             the same blocker), a word (no longer `word_seen`), a deadline. A call waiting for its
+//             process's other threads to end (execve's) or for a host to start its program (a vfork
+//             child's) is a word wait like any;
+//   HELD      stopped at a safe point (a freeze, a job control stop): its KernelHoldWait;
+// and a signal the thread may take, or its end (another thread's execve), makes a parked or held
+// thread look again: both change its process's signal_events. Waking a thread that has nothing yet
+// costs one run again, which looks and parks again: a wake may be early, never lost.
+//
+// The time queue holds the deadlines of parked and held threads and the kernel's own timers
+// (KernelSchedTimer), earliest first. When no thread can run, the scheduler hands the host the
+// earliest deadline and the host resources parked calls wait for (kernel_sched_run, or the host's
+// own loop over kernel_sched_step where it cannot block at all: a browser's event loop).
+//
+// It runs between two slices, when no thread holds a kernel lock: a slice ends only where a 1:1
+// thread would have let go of them or slept without them. Not thread-safe: one host thread runs a
+// scheduler and the threads it has.
+
+#include "core/event/park.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+struct KernelTask;
+struct KernelProcess;
+struct KernelHostWait;
+
+// What a host can do that decides the model (refactor/34-wasm.md section 6).
+typedef struct KernelSchedCaps {
+    unsigned can_block : 1;     // a host thread may block waiting (native; a browser Worker with Atomics.wait)
+    unsigned shared_memory : 1; // memory shared between host threads (native; a cross-origin isolated page)
+} KernelSchedCaps;
+
+typedef enum {
+    KERNEL_SCHED_IN_PLACE, // 1:1: each guest thread on a host thread of its own, waits where it is
+    KERNEL_SCHED_M_TO_1,   // every guest thread of a process on one host thread: this scheduler
+} KernelSchedModel;
+
+// The model for a host that can do `caps`. M:N, several M:1 schedulers on host threads that share
+// memory, is later work (34-wasm.md 6.3); until then a host that can block runs 1:1.
+KernelSchedModel kernel_sched_model(KernelSchedCaps caps);
+
+// Host resources one parked call waits for (KernelPark.natives), and the blocker to signal once
+// any is ready.
+typedef struct KernelSchedNative {
+    struct KernelHostWait *waits;
+    size_t count;
+    KernelThreadBlocker *blocker;
+} KernelSchedNative;
+
+// The host's part: one primitive.
+typedef struct KernelSchedHost {
+    KernelSchedCaps caps;
+    // Waits for the host: until a resource of `natives` is ready (the host then signals that
+    // entry's blocker, kernel_blocker_signal), until the host has finished something it reports to
+    // core meanwhile (a completion it signals a blocker for, kernel_exec_started), or until the
+    // monotonic time `deadline_ns` (< 0: none; now or past: only looks). May return early.
+    void (*idle)(void *context, const KernelSchedNative *natives, size_t count, int64_t deadline_ns);
+    void *context;
+} KernelSchedHost;
+
+// An entry of the time queue: fire(timer) runs once the monotonic time reaches deadline_ns, between
+// two slices. The kernel's timers (core/task/timer.c) are to be ones, without a host thread.
+typedef struct KernelSchedTimer {
+    int64_t deadline_ns;
+    void (*fire)(struct KernelSchedTimer *timer);
+    struct KernelSchedTimer *next;
+    int queued;
+} KernelSchedTimer;
+
+typedef enum {
+    KERNEL_THREAD_RUNNABLE,
+    KERNEL_THREAD_PARKED,
+    KERNEL_THREAD_HELD,
+} KernelThreadState;
+
+// How a slice of a thread ended (KernelSchedRun).
+typedef enum {
+    KERNEL_SLICE_YIELD,  // its time was up, or it gave the host thread up (sched_yield): runnable
+    KERNEL_SLICE_PARKED, // its system call returned KERNEL_PARK
+    KERNEL_SLICE_HELD,   // kernel_signal_hold returned 1 and filled the thread's `hold`
+    KERNEL_SLICE_GONE,   // the thread ended and left its process (kernel_task_unlink)
+} KernelSliceEnd;
+
+struct KernelSched;
+
+// The scheduler's record of a thread, which the worker owns, in whatever it keeps of the thread.
+typedef struct KernelSchedThread {
+    struct KernelTask *task;
+    KernelThreadState state;
+    // HELD: what kernel_signal_hold said to wait for; the worker passes it to kernel_signal_hold.
+    KernelHoldWait hold;
+    // PARKED and HELD: the process's signal_events when it stopped; a change wakes it.
+    uint32_t signals_seen;
+    unsigned blocked : 1; // between kernel_block_begin and kernel_block_end: S in /proc
+    unsigned due : 1;     // its deadline passed
+    KernelSchedTimer timer;
+    struct KernelSched *sched;
+    struct KernelSchedThread *next, *prev;
+} KernelSchedThread;
+
+// The worker runs `thread` for one slice: where it was preempted, or its parked call again (the
+// same system call: the dispatcher settles the park, kernel_park_resume), or its hold again
+// (kernel_signal_hold with thread->hold). With no kernel lock held when it returns.
+typedef KernelSliceEnd (*KernelSchedRun)(void *context, KernelSchedThread *thread);
+
+typedef struct KernelSched {
+    const KernelSchedHost *host;
+    KernelSchedRun run;
+    void *run_context;
+    KernelSchedThread *runnable, *runnable_tail; // the run queue
+    KernelSchedThread *waiting;                  // parked and held
+    KernelSchedTimer *timers;                    // the time queue, earliest first
+    size_t threads;
+    KernelSchedNative *natives;
+    size_t native_capacity;
+    unsigned slices; // since the host was last asked for what it finished
+    // A freeze the scheduler carries out (kernel_sched_freeze).
+    struct KernelProcess *freezing;
+    void (*frozen)(void *context, struct KernelProcess *process);
+    void *frozen_context;
+} KernelSched;
+
+void kernel_sched_init(KernelSched *sched, const KernelSchedHost *host, KernelSchedRun run, void *context);
+void kernel_sched_destroy(KernelSched *sched);
+
+// `thread` runs `task` from now on, runnable; task->sched names it, so its calls park out
+// (core/syscall.c).
+void kernel_sched_add(KernelSched *sched, KernelSchedThread *thread, struct KernelTask *task);
+
+// One decision: fires the timers that are due, moves the threads whose wait is over to the run
+// queue, ends a freeze whose threads all stopped, and runs the first runnable thread for a slice.
+// 1: a slice ran. 0: no thread can run; *deadline_ns is when one may next (< 0: only the host can
+// tell), and kernel_sched_natives what the host is to watch till then. -1: no thread is left.
+int kernel_sched_step(KernelSched *sched, int64_t *deadline_ns);
+// The host resources the parked calls wait for, for KernelSchedHost.idle; valid until the next step.
+const KernelSchedNative *kernel_sched_natives(KernelSched *sched, size_t *count);
+// Steps until no thread is left, waiting in KernelSchedHost.idle whenever none can run, and asking it
+// what it finished (a deadline of now) every so many slices while some can. For a host that may
+// block its one thread (a wasm runtime with synchronous I/O, a native test).
+void kernel_sched_run(KernelSched *sched);
+
+// Adds `timer` to the time queue, or moves it, to fire at `deadline_ns`; cancels it.
+void kernel_sched_timer_add(KernelSched *sched, KernelSchedTimer *timer, int64_t deadline_ns,
+                            void (*fire)(KernelSchedTimer *timer));
+void kernel_sched_timer_cancel(KernelSched *sched, KernelSchedTimer *timer);
+
+// A snapshot's freeze of `process`, whose threads this scheduler runs (refactor/35-exec-phases.md
+// section 5): marks the process freezing and returns. The scheduler then runs only threads that
+// have not stopped yet (a parked call ends with EINTR and is restarted, as for a signal), and once
+// each is held at a safe point or ending, calls frozen(context, process) between two slices, with
+// every thread's registers in its task->regs. frozen takes the snapshot and may thaw the process
+// (kernel_signal_thaw) or end it.
+void kernel_sched_freeze(KernelSched *sched, struct KernelProcess *process,
+                         void (*frozen)(void *context, struct KernelProcess *process), void *context);
+
+#endif

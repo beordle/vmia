@@ -952,18 +952,20 @@ static int stopped(const KernelTask *other, KernelStopHow how) {
     return how == KERNEL_STOP_PARK && (other->parked || other->exiting);
 }
 
-// Whether every thread of the process but `task` is stopped. A thread that runs a vfork child is
-// back first: the child runs in the process's memory (core/task/vfork.h).
-static int all_stopped(const KernelTask *task, KernelStopHow how) {
-    if (task->process->vfork_children) return 0;
-    for (const KernelTask *other = task->process->tasks; other; other = other->next_task)
+// Whether every thread of `process` but `task` (NULL: every thread) is stopped. A thread that runs a
+// vfork child is back first: the child runs in the process's memory (core/task/vfork.h).
+static int others_stopped(const KernelProcess *process, const KernelTask *task, KernelStopHow how) {
+    if (process->vfork_children) return 0;
+    for (const KernelTask *other = process->tasks; other; other = other->next_task)
         if (other != task && !stopped(other, how)) return 0;
     return 1;
 }
 
-// Marks the threads but `task` as `how` says, the first time, and interrupts each one not stopped.
-static void stop_others(KernelTask *task, KernelStopHow how) {
-    KernelProcess *process = task->process;
+static int all_stopped(const KernelTask *task, KernelStopHow how) { return others_stopped(task->process, task, how); }
+
+// Marks the threads of `process` but `task` (NULL: every thread) as `how` says, the first time,
+// and interrupts each one not stopped.
+static void stop_threads(KernelProcess *process, KernelTask *task, KernelStopHow how) {
     const LinuxSignalfdSiginfo kill = {.ssi_signo = KERNEL_SIGKILL};
     if (how == KERNEL_STOP_PARK) atomic_store_explicit(&process->freezing, 1u, memory_order_release);
     for (KernelTask *other = process->tasks; other; other = other->next_task) {
@@ -976,6 +978,8 @@ static void stop_others(KernelTask *task, KernelStopHow how) {
     }
     signals_changed(process);
 }
+
+static void stop_others(KernelTask *task, KernelStopHow how) { stop_threads(task->process, task, how); }
 
 // A wait of kernel_signal_stop_others, within the one that was going on when it began, if any:
 // an execve during a freeze.
@@ -1035,6 +1039,10 @@ void kernel_signal_stop_woken(KernelProcess *process) {
 }
 
 void kernel_signal_freeze(KernelTask *freezer) { kernel_signal_stop_others(freezer, KERNEL_STOP_PARK); }
+
+void kernel_signal_freeze_begin(KernelProcess *process) { stop_threads(process, NULL, KERNEL_STOP_PARK); }
+
+int kernel_signal_frozen(const KernelProcess *process) { return others_stopped(process, NULL, KERNEL_STOP_PARK); }
 
 void kernel_signal_thaw(KernelProcess *process) {
     atomic_store_explicit(&process->freezing, 0u, memory_order_release);
