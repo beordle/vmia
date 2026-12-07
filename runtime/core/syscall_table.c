@@ -255,6 +255,11 @@
     BOTH(getitimer, 36, 102, MMR, 0)                                               \
     BOTH(setitimer, 38, 103, MMR, 0)                                               \
     X86(alarm, 37, MMR, 0)                                                         \
+    BOTH(timer_create, 222, 107, SIGNAL, 0)                                        \
+    BOTH(timer_settime, 223, 110, SIGNAL, 0)                                       \
+    BOTH(timer_gettime, 224, 108, SIGNAL, 0)                                       \
+    BOTH(timer_getoverrun, 225, 109, SIGNAL, 0)                                    \
+    BOTH(timer_delete, 226, 111, SIGNAL, 0)                                        \
     BOTH(gettimeofday, 96, 169, MMR, 0)                                            \
     X86(time, 201, MMR, 0)                                                         \
     BOTH(clock_gettime, 228, 113, MMR, 0)                                          \

@@ -1,4 +1,5 @@
 #include "core/task/sys_process.h"
+#include "core/task/timer.h"
 #include "core/task/sys_cred.h"
 #include "core/errno_map.h"
 #include "core/event/futex.h"
@@ -151,6 +152,7 @@ void kernel_task_exit(KernelTask *task) {
 }
 
 void kernel_process_exit(KernelProcess *process, int32_t status) {
+    kernel_timers_release(process);
     KernelProcessTable *table = kernel_process_table(process);
     if (table) {
         kernel_instance_file_locks_reap(process->instance, process->pid);

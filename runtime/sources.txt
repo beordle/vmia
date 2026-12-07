@@ -37,6 +37,7 @@ core/syscall_fast.c
 core/trace.c
 core/sys_misc.c
 core/task/clock.c
+core/task/timer.c
 core/snapshot/snapshot.c
 core/snapshot/session_format.c
 core/snapshot/snapshot_process_table.c
@@ -162,6 +163,7 @@ core/task/seccomp.c
 [host-darwin]
 include host/posix
 host/darwin/host_sync.c
+host/posix/kernel_thread.c
 host/posix/host_memory.c
 host/posix/host_socket.c
 host/posix/poll_wait.c
@@ -169,13 +171,13 @@ host/posix/poll_wait.c
 [host-linux]
 include host/posix
 host/linux/host_sync.c
+host/posix/kernel_thread.c
 host/linux/host_wake.c
 host/posix/host_memory.c
 host/posix/host_socket.c
 host/posix/poll_wait.c
 host/posix/host_file.c
 host/posix/host_events.c
-host/posix/interval_timer.c
 host/posix/usage.c
 host/posix/dir_fs.c
 host/linux/unnamed.c
@@ -206,7 +208,6 @@ host/win32/unnamed.c
 host/win32/host_pipe.c
 host/win32/threads.c
 host/win32/signals.c
-host/win32/interval_timer.c
 host/win32/usage.c
 host/win32/children.c
 host/win32/wake.c
@@ -255,7 +256,6 @@ host/darwin/host_wake.c
 host/darwin/unix_message.c
 host/posix/host_file.c
 host/posix/host_events.c
-host/posix/interval_timer.c
 host/posix/usage.c
 host/posix/dir_fs.c
 host/darwin/unnamed.c
@@ -291,7 +291,6 @@ host/darwin/instance_jobs.c
 host/darwin/tty_mode.c
 host/darwin/serial_broker.c
 host/posix/host_file.c
-host/posix/interval_timer.c
 host/posix/usage.c
 host/posix/dir_fs.c
 host/darwin/unnamed.c

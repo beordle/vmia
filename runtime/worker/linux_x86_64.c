@@ -119,7 +119,6 @@
 #include "../host/posix/dir_fs.h"
 #include "../host/posix/host_events.h"
 #include "../host/posix/host_file.h"
-#include "host/posix/interval_timer.h"
 #include "host/posix/usage.h"
 
 #include <errno.h>
@@ -933,10 +932,6 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
         return linux_clock_operation(memory(), op, args, sample_clock);
     case GUEST_NANOSLEEP: return blocking_syscall(task, SYS_nanosleep, args);
     case GUEST_CLOCK_NANOSLEEP: return sleep_until(task, args);
-    case GUEST_ITIMER:
-        // The host process's timer must stay with the parent while a vfork child runs in it.
-        if (task->process != &worker.process) return -LINUX_ENOSYS;
-        return kernel_itimer_guest(task, args, host_real_itimer);
     case GUEST_FUTEX: return futex(task, args);
     case GUEST_GETRANDOM: return blocking_syscall(task, SYS_getrandom, args);
     case GUEST_YIELD: return host_result(sched_yield());
