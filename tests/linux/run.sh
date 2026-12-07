@@ -71,6 +71,10 @@ sh "$runtime/tools/build_linux.sh" "$out"
 # Processes that fork, exec, wait, signal and kill each other, natively, with host forks and with
 # the processes of a guest window in one host process (refactor/22-single-process.md, section 15).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/inprocess.c" -o "$out/inprocess"
+# Translations shared by the processes of one host process: two builds of one program, fixed at the
+# same address, that differ in a value.
+"$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie -DSHARE_FORK_VALUE=1 "$here/share_fork.c" -o "$out/share_fork"
+"$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie -DSHARE_FORK_VALUE=2 "$here/share_fork.c" -o "$out/share_fork2"
 # Fork while the other threads are blocked in system calls, one of each kind; check K's leak checks
 # see what a call held that the child no longer has an owner for (core/task/call_memory.h).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/fork_blocked.c" -o "$out/fork_blocked"
@@ -275,6 +279,25 @@ if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
     expect_line shadow-inprocess-window-sh stdout killed=143
     expect_line shadow-inprocess-window-sh stdout done
 fi
+# With guest windows every engine of the host process shares the instance's translations, through a
+# view of the shared banks of its own, and a fork child starts from what its parent shares
+# (refactor/22-single-process.md, section 15.8; share_fork.c): whatever a process does to its code
+# (patches its image, rewrites code it wrote, maps other files over it, runs another program at the
+# same address), neither it nor its children run another process's code. Natively, in the worker,
+# and in both kinds of window, in-process and with host forks.
+for mode in patch jit files programs; do
+    argument=
+    [ "$mode" = programs ] && argument="$out/share_fork2"
+    expect share-fork-$mode-host 0 "$out/share_fork" $mode $argument
+    expect shadow-share-fork-$mode 0 timeout 300 $run --root / "$out/share_fork" $mode $argument
+    expect_line shadow-share-fork-$mode stdout PASSED
+    for window in 1 linear host; do
+        settings="ELFRUN_WINDOW=$window"
+        [ "$window" = host ] && settings="ELFRUN_WINDOW=1 ELFRUN_WINDOW_FORK=host"
+        expect shadow-share-fork-$mode-window-$window 0 timeout 300 env $settings $run --root / "$out/share_fork" $mode $argument
+        expect_line shadow-share-fork-$mode-window-$window stdout PASSED
+    done
+done
 if [ -x /bin/bash ]; then
     expect shadow-inprocess-window-bash 0 timeout 300 env ELFRUN_WINDOW=1 $run --root / /bin/bash -c \
         'for i in $(seq 1 30); do echo $i; done | sort -n | tail -1; x=$(ls / | wc -l); [ "$x" -gt 0 ] && echo listed'
@@ -460,6 +483,29 @@ expect shadow-share-linked 0 $run --debug shadow-stats --root / "$out/share" lin
 expect_line shadow-share-linked stdout PASSED
 share_check shadow-share-linked "the second process left sharing" \
     "[ \$(share_stat shadow-share-linked 2 shared_exits) = $sharing ]"
+# The same in a guest window, where fork makes the processes in one host process, each engine with a
+# view of the instance's shared banks of its own (refactor/22-single-process.md, section 15.8). The
+# processes that change code may end in another order there: the checks count over all of them.
+# Statistic FIELD summed over the processes of test NAME.
+share_total() { # name field
+    sed -n 's/^vmia-x86-shadow: stats //p' "$out/$1.err" | tr ' ' '\n' | sed -n "s/^$2=//p" | awk '{n += $1} END {print n + 0}'
+}
+for test in adopt "hazard strict" "patch strict" "reload strict" "fixed strict" "rejoin first" forkspace fault linked; do
+    name=shadow-share-window-${test%% *}
+    expect $name 0 timeout 300 env ELFRUN_WINDOW=1 $run --debug shadow-stats --root / "$out/share" $test
+    expect_line $name stdout PASSED
+done
+if [ "$sharing" = 1 ]; then
+    share_check shadow-share-window-adopt "the second process adopted the first one's blocks" \
+        '[ $(( $(share_stat shadow-share-window-adopt 2 shared_adopted) - $(share_stat shadow-share-window-adopt 3 shared_adopted) )) -ge 200 ] &&
+         [ $(( $(share_stat shadow-share-window-adopt 2 blocks) - $(share_stat shadow-share-window-adopt 3 blocks) )) -le 50 ]'
+fi
+for change in patch reload fixed linked; do
+    share_check shadow-share-window-$change "one process left sharing, once" \
+        "[ \$(share_total shadow-share-window-$change shared_exits) = $sharing ]"
+done
+share_check shadow-share-window-rejoin "the process left sharing in both programs" \
+    "[ \$(share_total shadow-share-window-rejoin shared_exits) = $((2 * sharing)) ]"
 
 # Code space is reused once full (engine/shadow/x86_64.c, recycle_locked): with six banks of 64 KiB
 # of code (of the process's own: the program's own code goes to the instance's shared banks, unless

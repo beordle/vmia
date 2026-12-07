@@ -243,6 +243,10 @@ struct X86ShadowSpace {
         const X86SharedBanks *banks; // NULL: the engine does not share
         X86ShareArea *area;          // the instance's index
         size_t count;                // banks[0, count) are the shared banks; 0 without them
+        // Where this engine has the shared banks (X86SharedBanks.view, else base), and what takes
+        // an address of them there to the instance's (base - view): shared code is translated for
+        // the instance's address, and the entry addresses in its headers are those.
+        uintptr_t base, shift;
         // The engine left sharing (share_leave_locked), until its next program: it looks nothing up
         // in the index and translates nothing into the shared banks.
         int out;
