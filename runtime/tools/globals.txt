@@ -1,0 +1,69 @@
+# The writable globals of the Linux x86-64 worker and whose each is (tools/check_globals.sh, which
+# says what the scopes mean). "SOURCE SYMBOL SCOPE  reason" a line. The `process` ones are what a host
+# process that runs several guest processes (refactor/22-single-process.md) must keep per guest
+# process: each is work left before it can.
+abi/cpu_model.c host_cpu host  the host CPU, probed once
+abi/cpu_model.c probed host  whether host_cpu is probed
+abi/cpu_model.c reading host  a probe under way
+arch/x86_64/shadow_emit.c ignored host  a sink for discarded bytes
+arch/x86_64/shadow_emit.c x86_table_hash host  the lookup table's hash, chosen for the host CPU
+core/event/epoll.c sleeping_holds process  references of a process's sleeping waits, which its locks guard and its fork copies
+core/fd/file_io.c none host  the byte of an empty write
+core/fd/file_lock.c table process  all of the process's file locks
+core/fd/files.c resolve_spares host  spare path resolutions, a cache
+core/fd/files.c threads host  which spare a thread starts at
+core/fd/owner.c owners host  a cache of owners' answers
+core/fs/dcache.c cache host  the path cache
+core/fs/dcache.c generation host  the path cache's generation
+core/fs/dcache.c stripes host  the path cache's locks
+core/fs/fuse/dev.c devices process  the process's opens of /dev/fuse
+core/fs/indexfs.c reported host  a diagnostic said once
+core/fs/overlayfs.c next_device host  device numbers this process hands out, unique in it
+core/fs/tmpfs.c next_device host  device numbers this process hands out, unique in it
+core/instance/lease.c mine process  the leases the process holds, and its KernelProcess
+core/instance/lease.c own_table process  the lease table of a process without an instance
+core/net/netlink.c private_table process  the netlink table of a process without an instance
+core/perf/perf.c idle_gate process  the process's perf gate while it counts nothing
+core/perf/perf.c kernel_perf_local process  the process's perf counters and views
+core/sys_misc.c next_wd host  inotify watch descriptors, unique in this process
+core/task/clock.c offset instance  the guest clock's offset from the host's, as a snapshot restores it
+core/task/cred.c identity instance  the instance's identity
+core/task/cred.c initial instance  the credentials of the instance's identity
+core/task/vdso.c keeper host  the vDSO clock page's refresh
+core/trace.c linux_trace_silent host  tracing settings, from the environment
+core/trace.c trace_active_mask host  tracing settings, from the environment
+core/trace.c trace_initialized host  tracing settings, from the environment
+core/util/sha256.c sha host  the instructions SHA-256 runs with, probed once
+host/linux/broker.c broker host  this process's connection to the instance's broker
+host/linux/broker.c channel host  this process's connection to the instance's broker
+host/linux/broker.c followed host  this process's connection to the instance's broker
+host/linux/broker.c watch host  this process's connection to the instance's broker
+host/linux/host_process.c keeper process  the keeper of the process's open files after it ends
+host/linux/process_table.c reaper host  the thread that reaps host children
+host/linux/shadow_x86_64.c banks host  the code banks, host memory of every engine space
+host/linux/shadow_x86_64.c engine host  the engine's settings and its spaces
+host/linux/shadow_x86_64.c forks host  host forks while a bank is shared
+host/linux/shadow_x86_64.c perf_map host  perf's map of translated code
+host/linux/shadow_x86_64.c self_mem host  /proc/self/mem, the view that write_guest writes through
+host/linux/signals.c async_task process  the task the process's asynchronous signals run as
+host/linux/signals.c async_watch process  the thread that takes the process's asynchronous signals
+host/linux/signals.c host process  the process whose signals these are (LinuxSignalsHost)
+host/linux/zygote.c start host  the zygote's start of a worker
+host/linux/zygote.c worker_end host  the zygote's pipe ends
+host/linux/zygote.c zygote_end host  the zygote's pipe ends
+host/posix/dir_fs.c no_openat2 host  whether the host has openat2
+host/posix/host_events.c file_fd host  how host events find a descriptor's host file
+host/posix/host_events.c registry host  the host descriptors host events watch
+host/posix/host_file.c known host  host facts probed once
+host/posix/host_file.c missing host  host facts probed once
+host/posix/poll_wait.c wake_key host  the wake-ups of host waits
+host/posix/poll_wait.c wake_once host  the wake-ups of host waits
+worker/linux_x86_64.c control_task process  the control thread's task in the process
+worker/linux_x86_64.c current_program process  the program the process runs
+worker/linux_x86_64.c guest_isa instance  the instruction set the guest is held to
+worker/linux_x86_64.c host_words host  futex words of host memory
+worker/linux_x86_64.c process_host process  the process's identity in the process table
+worker/linux_x86_64.c restoring process  the process's threads a snapshot restores
+worker/linux_x86_64.c running_vforks process  the process's vfork children that run on its threads
+worker/linux_x86_64.c self process  the guest process the worker runs (WorkerProcess)
+worker/linux_x86_64.c worker instance  what the worker's guest processes share
