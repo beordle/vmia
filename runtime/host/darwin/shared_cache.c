@@ -24,6 +24,7 @@ static int compare_segments(const void *left, const void *right) {
 
 static int read_segments(const GuestMemory *memory, const CacheFile *files, size_t file_count,
                           uint64_t mappings, size_t mapping_count, CacheSegment *segments) {
+    DarwinCacheFileMapping layout[DARWIN_CACHE_MAX_MAPPINGS];
     const uint64_t mask = memory->page_size - 1;
     size_t index = 0;
     for (size_t i = 0; i < file_count; ++i) {
@@ -31,13 +32,22 @@ static int read_segments(const GuestMemory *memory, const CacheFile *files, size
         if (!file->mapping_count || file->mapping_count > mapping_count - index) return -LINUX_EINVAL;
         int fd = -1;
         struct stat st = {0};
+        DarwinCacheFileHeader header = {0};
         if (file->fd != -1) {
             fd = darwin_guest_file(file->fd);
             if (fd < 0) return -LINUX_EBADF;
             if (fstat(fd, &st)) return -darwin_linux_errno(errno);
-            unsigned char magic[16];
-            if (!S_ISREG(st.st_mode) || pread(fd, magic, sizeof(magic), 0) != sizeof(magic) ||
-                memcmp(magic, "dyld_v1  arm64e", 15)) return -LINUX_ENOEXEC;
+            if (!S_ISREG(st.st_mode) || pread(fd, &header, sizeof(header), 0) != sizeof(header) ||
+                memcmp(header.magic, "dyld_v1  arm64e", 15)) return -LINUX_ENOEXEC;
+            uint64_t file_size = (uint64_t)st.st_size;
+            if (!header.mapping_count || header.mapping_count > sizeof(layout) / sizeof(layout[0]) ||
+                header.mapping_offset < sizeof(header) || header.signature_offset > file_size ||
+                !header.signature_size || header.signature_size > file_size - header.signature_offset)
+                return -LINUX_ENOEXEC;
+            size_t table_size = header.mapping_count * sizeof(*layout);
+            if (header.mapping_offset > header.signature_offset ||
+                table_size > header.signature_offset - header.mapping_offset ||
+                pread(fd, layout, table_size, header.mapping_offset) != (ssize_t)table_size) return -LINUX_ENOEXEC;
         }
         for (uint32_t j = 0; j < file->mapping_count; ++j, ++index) {
             CacheMapping *map = &segments[index].mapping;
@@ -49,6 +59,9 @@ static int read_segments(const GuestMemory *memory, const CacheFile *files, size
                            map->size > (uint64_t)st.st_size - map->file_offset))
                 return -LINUX_EINVAL;
             if (fd < 0 && (map->slide_size || (map->init_prot & VM_PROT_EXECUTE))) return -LINUX_EINVAL;
+            if ((map->init_prot & VM_PROT_EXECUTE) &&
+                !darwin_cache_text_mapping(map, layout, header.mapping_count, header.signature_offset))
+                return -LINUX_ENOEXEC;
             segments[index].fd = fd;
         }
     }

@@ -11,7 +11,26 @@ typedef struct {
 
 _Static_assert(sizeof(CacheFile) == 12, "Darwin shared_file_np");
 _Static_assert(sizeof(CacheMapping) == 48, "Darwin shared_file_mapping_slide_np");
+_Static_assert(sizeof(DarwinCacheFileHeader) == 56 && sizeof(DarwinCacheFileMapping) == 32,
+               "dyld shared cache mapping table");
 _Static_assert(offsetof(CacheSlideV5, page_start) == 24, "dyld cache v5 slide info");
+
+int darwin_cache_text_mapping(const CacheMapping *request, const DarwinCacheFileMapping *mappings,
+                               size_t count, uint64_t signature_offset) {
+    enum { WRITE = 2, EXECUTE = 4 };
+    if (!request->size || !(request->init_prot & EXECUTE) ||
+        ((request->max_prot | request->init_prot) & WRITE) || request->slide_size ||
+        request->file_offset > signature_offset || request->size > signature_offset - request->file_offset) return 0;
+    for (size_t i = 0; i < count; ++i) {
+        const DarwinCacheFileMapping *record = &mappings[i];
+        if (!(record->init_prot & EXECUTE) || ((record->max_prot | record->init_prot) & WRITE) ||
+            request->address < record->address || request->file_offset < record->file_offset) continue;
+        uint64_t displacement = request->file_offset - record->file_offset;
+        if (request->address - record->address == displacement && displacement < record->size &&
+            request->size <= record->size - displacement) return 1;
+    }
+    return 0;
+}
 
 int darwin_cache_rebase_v5(unsigned char *segment, size_t size, const unsigned char *info, size_t info_size,
                           uint64_t first, uintptr_t mapped, uint64_t span,
