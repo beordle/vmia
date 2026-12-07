@@ -163,6 +163,15 @@ void kernel_lock_drop(KernelLockHold hold);
 void kernel_block_begin(struct KernelTask *task);
 void kernel_block_end(struct KernelTask *task);
 
+// The sleep of a system call that parked (core/event/park.h), outside any object's hooks: the
+// dispatcher has let go of the locks it took, and in KERNEL_LOCKS_HOST this lets go of the host's
+// own lock too, which the host holds around the call untracked, through KernelLocks.host (as
+// unlock_before_sleep would); the engine hears of it first. Returns what kernel_block_call_end
+// takes back. A thread that holds the host's lock tracked (kernel_lock_host) lets go of it in
+// kernel_block_begin as before.
+int kernel_block_call_begin(struct KernelTask *task);
+void kernel_block_call_end(struct KernelTask *task, int host_released);
+
 // The same for the task whose system call this host thread runs (kernel_current), for hooks
 // that take no argument (GuestSockets.unlock and .lock).
 void kernel_block_begin_current(void);

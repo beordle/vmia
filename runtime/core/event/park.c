@@ -135,13 +135,20 @@ int kernel_park_again(const KernelTask *task) { return task && task->park.redo; 
 
 void kernel_park_wait(KernelTask *task) {
     KernelPark *park = &task->park;
-    // As any sleep of the thread's: S in /proc, a context switch for perf (kernel_block_begin);
-    // the call holds no lock here.
-    kernel_block_begin(task);
-    if (park->wait_word) park->wait_word(park->word_context, task, park->word, park->word_seen);
-    else if (park->wait_native) park->wait_native(park->natives, park->native_count, &park->blocker, park->deadline_ns);
+    // As any sleep of the thread's: S in /proc, a context switch for perf. The dispatcher has let
+    // go of the locks it took; the host's own lock, which a KERNEL_LOCKS_HOST host holds around
+    // the call, goes here (kernel_block_call_begin), except for a word wait: the host's word wait
+    // lets go of what the host holds itself (KernelProcessTableHost.wait).
+    if (park->wait_word) {
+        kernel_block_begin(task);
+        park->wait_word(park->word_context, task, park->word, park->word_seen);
+        kernel_block_end(task);
+        return;
+    }
+    int host = kernel_block_call_begin(task);
+    if (park->wait_native) park->wait_native(park->natives, park->native_count, &park->blocker, park->deadline_ns);
     else kernel_blocker_wait_interruptible(&park->blocker, park->deadline_ns);
-    kernel_block_end(task);
+    kernel_block_call_end(task, host);
 }
 
 void kernel_park_finally(KernelTask *task, void (*finish)(void *context, uint64_t value), void *context,

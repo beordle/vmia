@@ -421,7 +421,8 @@ static int private_wait_again(KernelTask *task, KernelFutexTable *table, KernelF
 // `tid` with bitset `mask`: FUTEX_WAIT. 0, -EAGAIN when the word holds something else, -ETIMEDOUT,
 // or -EINTR when `interruptible` (sleep_waiter).
 // Where the call may park, an interruptible wait parks instead of sleeping: the outer lock of
-// `hooks` is then the process's (KERNEL_LOCKS_HOST), which the dispatcher lets go of itself.
+// `hooks` is then the host's (KERNEL_LOCKS_HOST), which the park's wait lets go of itself
+// (kernel_block_call_begin).
 static int private_wait(KernelFutexTable *table, const uint32_t *word, uint64_t address, uint32_t expected,
                         uint32_t mask, uint32_t tid, const KernelTimespec *deadline, int realtime,
                         const KernelFutexHooks *hooks, int interruptible) {
