@@ -379,8 +379,10 @@ static int usage(KernelTask *task, int who, KernelRusage *out) {
 
 // The keeper (host/linux/host_process.h) of a process that has a shared mapping, before the guest can
 // put a robust futex there.
+// With every guest process in this host process (`multi`) there is none: nothing outlives the host
+// process to wait on a robust futex it left (refactor/13-broker.md, section 13.2).
 static void keep_shared_memory(WorkerProcess *self) {
-    if (linux_memory_shared(&self->space)) linux_keeper_start(&self->process);
+    if (!worker.multi && linux_memory_shared(&self->space)) linux_keeper_start(&self->process);
 }
 
 static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *source) {
@@ -659,24 +661,32 @@ static void open_instance(WorkerProcess *self) {
     KernelInstanceShared *shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (shared == MAP_FAILED) fail("cannot make the process table");
-    linux_broker_start(shared, &linux_process_table_host, (char *)worker.spec->egress,
-                       worker.control_name.listener >= 0 ? &worker.control_name : NULL);
+    // Every guest process in this host process (`multi`): the broker is a thread of it, and this
+    // process formats the instance (refactor/13-broker.md, section 13). Otherwise the broker is a
+    // host process of its own, which formats it before it forks this one.
+    if (!worker.multi)
+        linux_broker_start(shared, &linux_process_table_host, (char *)worker.spec->egress,
+                           worker.control_name.listener >= 0 ? &worker.control_name : NULL);
     worker.process_host =
         (LinuxProcessHost){.instance = &worker.instance.instance, .blocking_syscall = blocking_syscall};
-    if (kernel_local_instance_init(&worker.instance, shared, 0, &linux_process_table_host, kernel_wake_host(),
-                                   &worker.process_host))
+    if (kernel_local_instance_init(&worker.instance, shared, worker.multi, &linux_process_table_host,
+                                   kernel_wake_host(), &worker.process_host))
         fail("cannot open the process table");
     processes()->lock_host = getpid();
     kernel_host_ready_set_poll(&worker.instance.host_ready, host_events_poll_ready);
-    worker.instance.instance.import_handle = linux_broker_import;
-    worker.instance.instance.hold_handle = linux_broker_hold;
-    worker.instance.instance.fetch_handle = linux_broker_fetch;
-    worker.instance.instance.release_handle = linux_broker_release;
-    worker.instance.instance.pin_socket = linux_broker_pin_socket;
-    worker.instance.instance.export_socket = linux_broker_export_socket;
-    worker.instance.instance.fetch_socket = linux_broker_fetch_socket;
-    worker.instance.instance.dial = linux_broker_dial;
-    worker.instance.instance.reap_sockets = linux_broker_reap_sockets;
+    if (worker.multi) {
+        linux_broker_start_inprocess(&worker.instance.instance, worker.spec->egress, linux_signals_stop_host);
+    } else {
+        worker.instance.instance.import_handle = linux_broker_import;
+        worker.instance.instance.hold_handle = linux_broker_hold;
+        worker.instance.instance.fetch_handle = linux_broker_fetch;
+        worker.instance.instance.release_handle = linux_broker_release;
+        worker.instance.instance.pin_socket = linux_broker_pin_socket;
+        worker.instance.instance.export_socket = linux_broker_export_socket;
+        worker.instance.instance.fetch_socket = linux_broker_fetch_socket;
+        worker.instance.instance.dial = linux_broker_dial;
+        worker.instance.instance.reap_sockets = linux_broker_reap_sockets;
+    }
     worker.instance.instance.open_handle = open_handle;
     self->process.instance = &worker.instance.instance;
     self->process.futex_words = &host_words;
@@ -770,6 +780,8 @@ static int64_t start_thread(WorkerThread *child) {
 static _Noreturn void exit_process(WorkerProcess *self, int status) {
     // The instance ends with its first process (host/linux/broker.h): what it shared is complete now.
     if (self->process.pid == 1) linux_shadow_share_keep();
+    // The in-process broker's name goes with the host process (the broker process removes its own).
+    linux_control_release(&worker.control_name);
     kernel_builtin_exit(&worker.vfs);
     kernel_tmpfs_rights_exit(&worker.instance.instance);
     host_leak_check(); // a leak-checking build's report (host/linux/leak_check.h)
@@ -1753,8 +1765,19 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
 // ControlHost.resume: lets the stopped process go on, or ends it once its snapshot is published.
 static void resume_snapshot(void *host, int end) {
     WorkerProcess *self = host;
-    if (end) _exit(0);
+    if (end) {
+        linux_control_release(&worker.control_name); // the in-process broker's name (take_name)
+        _exit(0);
+    }
     kernel_snapshot_resume(&self->control_task);
+}
+
+// ControlHost.stop where the broker is in-process: the instance ends as the broker process ends it,
+// as SIGKILL ends pid 1. The client has its answer.
+static void stop_instance(void *host) {
+    (void)host;
+    linux_control_release(&worker.control_name);
+    kill(getpid(), SIGKILL);
 }
 
 static int other_command(void *host, const char *command, char *message, size_t capacity) {
@@ -1795,15 +1818,77 @@ static void take_name(void) {
         fail_setting("--name", message);
 }
 
-// The instance's first process takes the commands the broker hands it.
+// Where the broker is in-process, the control thread answers at the name itself
+// (refactor/13-broker.md, section 13.2): each client on a thread of its own, which takes its command
+// line, so that one that says nothing is in nobody's way (it is let go after a while), and carries
+// it out with the whole of kernel_control_serve_command, `stop` included, one command at a time.
+typedef struct {
+    WorkerProcess *process;
+    int client;
+} ControlClient;
+
+static void *control_client_main(void *argument) {
+    static pthread_mutex_t serving = PTHREAD_MUTEX_INITIALIZER;
+    ControlClient client = *(ControlClient *)argument;
+    free(argument);
+    WorkerProcess *self = client.process;
+    const ControlHost host = {take_snapshot, resume_snapshot, stop_instance, other_command, self};
+    struct timeval patience = {.tv_sec = 30}, forever = {0};
+    setsockopt(client.client, SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof(patience));
+    ControlStream stream = linux_control_stream(&client.client);
+    char line[CONTROL_LINE_BYTES];
+    if (!kernel_control_read_command(&stream, line)) {
+        setsockopt(client.client, SOL_SOCKET, SO_RCVTIMEO, &forever, sizeof(forever));
+        pthread_mutex_lock(&serving);
+        kernel_current = &self->control_task; // what the waits it makes let go of (HostThread.wait_signal)
+        kernel_control_serve_command(&stream, line, &host);
+        kernel_current = NULL;
+        pthread_mutex_unlock(&serving);
+    }
+    close(client.client);
+    return NULL;
+}
+
+static void *control_listen_main(void *argument) {
+    WorkerProcess *self = argument;
+    for (;;) {
+        int fd = accept4(worker.control_name.listener, NULL, NULL, SOCK_CLOEXEC);
+        if (fd < 0) {
+            if (errno == EINTR || errno == ECONNABORTED || errno == EAGAIN) continue;
+            if (errno != EMFILE && errno != ENFILE) return NULL;
+            const struct timespec later = {.tv_nsec = 10 * 1000 * 1000}; // until a descriptor is free
+            nanosleep(&later, NULL);
+            continue;
+        }
+        ControlClient *client = malloc(sizeof(*client));
+        pthread_attr_t attributes;
+        pthread_t thread;
+        int error = !client || pthread_attr_init(&attributes);
+        if (!error) {
+            *client = (ControlClient){self, fd};
+            pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+            error = pthread_create(&thread, &attributes, control_client_main, client);
+            pthread_attr_destroy(&attributes);
+        }
+        if (error) {
+            free(client);
+            close(fd);
+        }
+    }
+}
+
+// The instance's first process takes the commands the broker hands it, or, with the broker
+// in-process, those of the name it holds.
 static void start_control(WorkerProcess *self) {
+    void *(*serve)(void *) = control_main;
     self->control = linux_broker_control();
-    if (self->control < 0) return;
+    if (worker.multi && worker.control_name.listener >= 0) serve = control_listen_main;
+    else if (self->control < 0) return;
     sigset_t all, previous;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &previous);
     pthread_t thread;
-    int error = pthread_create(&thread, NULL, control_main, self);
+    int error = pthread_create(&thread, NULL, serve, self);
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
     if (error) fail("cannot start the control thread");
     pthread_detach(thread);

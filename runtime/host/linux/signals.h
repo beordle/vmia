@@ -73,6 +73,12 @@ void linux_signals_inherit(KernelProcess *process);
 void linux_signals_catch(int signal, siginfo_t *info, void *context);
 // Ends the process as Linux does when execve fails after the old program is gone.
 _Noreturn void linux_signals_die(int signal);
+
+// Stops this host process as the host stops a job (SIGTSTP at its default action), and returns once
+// it is continued: what the caller's shell sees when guest pid 1 stops on the terminal and the
+// broker is a thread of this host process (host/linux/broker.h). The calling thread blocks every
+// signal; it alone takes this one.
+void linux_signals_stop_host(void);
 // In a fork child, for its copy of `signals`: the watch thread did not survive the fork.
 void linux_signals_forked(LinuxSignals *signals);
 // The guest process of `signals` ended while its host process goes on: its watch thread ends, and
