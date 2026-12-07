@@ -204,6 +204,7 @@ static void check_after_fork(void) {
     CHECK_EQ(failing.closed, 1);
     guest_fd_table_close_all(&table);
     CHECK_EQ(shared.closed, 1);
+    kernel_files_release(&files);
 }
 
 int main(void) {
