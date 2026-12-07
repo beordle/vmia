@@ -28,7 +28,8 @@ static int call(const ProxyFs *fs, enum RootfsQuery query, KernelFsNode dir, con
 static int opened_file(const ProxyFs *fs, int fd, uint64_t kflags, KernelOpened *out);
 
 static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
-                   KernelOpened *out) {
+                   const KernelNewOwner *owner, KernelOpened *out) {
+    (void)owner; // kept by the file system above it (core/fs/hostfs.h)
     const ProxyFs *fs = opaque;
     *out = (KernelOpened){0};
     RootfsReply reply;
@@ -109,12 +110,15 @@ static int64_t fs_readlink(void *opaque, KernelFsNode dir, const char *path, cha
     return (int64_t)length;
 }
 
-static int fs_mkdir(void *opaque, KernelFsNode dir, const char *path, uint32_t mode) {
+static int fs_mkdir(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, const KernelNewOwner *owner) {
+    (void)owner; // kept by the file system above it (core/fs/hostfs.h)
     RootfsReply reply;
     return call(opaque, ROOTFS_MKDIR, dir, path, 0, mode, &reply, NULL);
 }
 
-static int fs_mknod(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device) {
+static int fs_mknod(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device,
+                 const KernelNewOwner *owner) {
+    (void)owner; // kept by the file system above it (core/fs/hostfs.h)
     (void)device;
     RootfsReply reply;
     return call(opaque, ROOTFS_MKNOD, dir, path, 0, mode, &reply, NULL);
@@ -144,7 +148,8 @@ static int fs_link(void *opaque, KernelFsNode from, const char *from_path, Kerne
     return two_paths(opaque, ROOTFS_LINK, from, from_path, to, to_path, follow != 0);
 }
 
-static int fs_symlink(void *opaque, const char *target, KernelFsNode dir, const char *path) {
+static int fs_symlink(void *opaque, const char *target, KernelFsNode dir, const char *path, const KernelNewOwner *owner) {
+    (void)owner; // kept by the file system above it (core/fs/hostfs.h)
     const ProxyFs *fs = opaque;
     RootfsRequest request = {.query = ROOTFS_SYMLINK, .nodes = {node_at(fs, dir), {-1, fs->mount}},
                              .paths = {path, target}, .socket = -1};
@@ -287,7 +292,30 @@ static uint32_t record_marker(void *opaque, const GuestFdResource *file, KernelS
     return type;
 }
 
+static int record_create(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, uint64_t kflags,
+                         const KernelOwner *record, KernelOpened *out, int stage) {
+    const ProxyFs *fs = opaque;
+    if (out) *out = (KernelOpened){0};
+    RootfsRequest request = {.query = ROOTFS_CREATE, .nodes = {node_at(fs, dir), {-1, fs->mount}}, .paths = {path, ""},
+                             .flags = kflags & ~(uint64_t)KOPEN_CLOEXEC, .mode = mode, .owner = *record,
+                             .stage = stage, .socket = -1};
+    RootfsReply reply;
+    int fd;
+    int error = -rootfs_call(fs->channel, &request, &reply, &fd);
+    if (!error && reply.outcome) error = reply.outcome;
+    if (error || fd < 0) {
+        if (fd >= 0) close(fd);
+        return error;
+    }
+    if (!out) {
+        close(fd);
+        return 0;
+    }
+    return opened_file(fs, fd, kflags, out);
+}
+
 const KernelHostfsLower proxy_fs_hostfs = {
+    .create = record_create,
     .ops = &proxy_fs_ops,
     .read_record = record_read,
     .write_record = record_write,

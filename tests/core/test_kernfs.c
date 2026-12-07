@@ -64,7 +64,7 @@ static int64_t try_open(const char *path, int dir_required, uint64_t kflags, uin
     if (dir_required || resolved.trailing_slash) kflags |= KOPEN_DIRECTORY;
     KernelOpened opened;
     const KernelMount *mount = resolved.mount;
-    error = mount->ops->open ? mount->ops->open(mount->fs, resolved.node, resolved.rest, kflags, mode, &opened)
+    error = mount->ops->open ? mount->ops->open(mount->fs, resolved.node, resolved.rest, kflags, mode, NULL, &opened)
                              : -LINUX_EPERM;
     kernel_path_release(&resolved);
     return error ? error : kernel_files_install(files.table, &opened, kflags);
@@ -78,7 +78,7 @@ static int64_t try_stat(const char *path, int nofollow, KernelStat *out) {
     error = mount->ops->stat(mount->fs, resolved.node, resolved.rest, nofollow, out);
     if (error == KERNEL_FS_STAT_OPENED) {
         KernelOpened opened;
-        error = mount->ops->open(mount->fs, resolved.node, resolved.rest, KOPEN_PATH, 0, &opened);
+        error = mount->ops->open(mount->fs, resolved.node, resolved.rest, KOPEN_PATH, 0, NULL, &opened);
         const GuestFdResource *resource = error ? NULL : kernel_opened_resource(&opened);
         if (resource) error = resource->ops->stat(resource->metadata, out);
         if (resource) kernel_opened_release(&opened);
@@ -103,7 +103,7 @@ static int64_t try_mkdir(const char *path, uint32_t mode) {
     int error = at(path, KERNEL_PATH_ENTRY, &resolved);
     if (error) return error;
     const KernelMount *mount = resolved.mount;
-    error = mount->ops->mkdir ? mount->ops->mkdir(mount->fs, resolved.node, resolved.rest, mode) : -LINUX_EPERM;
+    error = mount->ops->mkdir ? mount->ops->mkdir(mount->fs, resolved.node, resolved.rest, mode, NULL) : -LINUX_EPERM;
     kernel_path_release(&resolved);
     return error;
 }
@@ -139,7 +139,7 @@ static int64_t try_symlink(const char *target, const char *path) {
     int error = at(path, KERNEL_PATH_ENTRY, &resolved);
     if (error) return error;
     const KernelMount *mount = resolved.mount;
-    error = mount->ops->symlink ? mount->ops->symlink(mount->fs, target, resolved.node, resolved.rest) : -LINUX_EPERM;
+    error = mount->ops->symlink ? mount->ops->symlink(mount->fs, target, resolved.node, resolved.rest, NULL) : -LINUX_EPERM;
     kernel_path_release(&resolved);
     return error;
 }
@@ -209,7 +209,7 @@ static void check_tmpfs(KernelBuiltinMounts *vfs, GuestFdTable *table) {
     CHECK_EQ(try_unlink("/tmp/b", 1), 0);
     // The removed directory is still open: it has no path and takes no new entries.
     CHECK(kernel_files_directory_path(&files, dir, buffer, sizeof(buffer)) < 0);
-    CHECK_EQ(kernel_tmpfs_ops.mkdir(&vfs->tmp, (KernelFsNode){0, 0}, "b/c", 0755), -LINUX_ENOENT);
+    CHECK_EQ(kernel_tmpfs_ops.mkdir(&vfs->tmp, (KernelFsNode){0, 0}, "b/c", 0755, NULL), -LINUX_ENOENT);
     guest_fd_close(table, dir);
 
     KernelStatfs statfs;
@@ -455,13 +455,13 @@ static void check_sysfs_and_etc(KernelBuiltinMounts *vfs, GuestFdTable *table) {
     CHECK_EQ(etc->ops->stat(etc->fs, etc->root, "hosts", 0, &status), 0);
     CHECK_EQ(status.size, 78); // the guest network identity's hosts (core/net/identity.h)
     KernelOpened opened;
-    CHECK_EQ(etc->ops->open(etc->fs, etc->root, "shadow", KOPEN_RDONLY, 0, &opened), -LINUX_ENOENT);
+    CHECK_EQ(etc->ops->open(etc->fs, etc->root, "shadow", KOPEN_RDONLY, 0, NULL, &opened), -LINUX_ENOENT);
     // The users the instance's ids are (refactor/15-credentials.md): root, by default alone.
-    CHECK_EQ(etc->ops->open(etc->fs, etc->root, "passwd", KOPEN_RDONLY, 0, &opened), 0);
+    CHECK_EQ(etc->ops->open(etc->fs, etc->root, "passwd", KOPEN_RDONLY, 0, NULL, &opened), 0);
     int passwd = kernel_files_install(table, &opened, 0);
     CHECK(passwd >= 0 && read_fd(table, passwd, buffer, 11) == 11 && !memcmp(buffer, "root:x:0:0:", 11));
     guest_fd_close(table, passwd);
-    CHECK_EQ(etc->ops->open(etc->fs, etc->root, "hosts", KOPEN_RDONLY, 0, &opened), 0);
+    CHECK_EQ(etc->ops->open(etc->fs, etc->root, "hosts", KOPEN_RDONLY, 0, NULL, &opened), 0);
     int hosts = kernel_files_install(table, &opened, 0);
     CHECK(hosts >= 0 && read_fd(table, hosts, buffer, 9) == 9 && !memcmp(buffer, "127.0.0.1", 9));
     guest_fd_close(table, hosts);

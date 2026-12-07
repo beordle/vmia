@@ -325,7 +325,7 @@ static int listing_seek(void *object, int64_t cookie) {
 // asks for marker files.
 static int listing_record(void *object, const char *name, KernelOwner *out) {
     HostFile *file = object;
-    if (!file->hostfs || (!*name && !kernel_hostfs_markers_possible(file->hostfs))) return 0;
+    if (!file->hostfs || (!*name && !kernel_hostfs_nonliteral_possible(file->hostfs))) return 0;
     return host_owner_read_at(file->fd, *name ? name : ".", out);
 }
 
@@ -698,6 +698,32 @@ int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, u
     return error;
 }
 
+int host_owner_write_fd(int fd, const KernelOwner *record) {
+    if (owner_unsupported()) return -LINUX_EPERM;
+    unsigned char bytes[KERNEL_OWNER_MAX];
+    size_t length = kernel_owner_encode(record, bytes);
+#ifdef __APPLE__
+    int result = fsetxattr(fd, KERNEL_OWNER_XATTR, bytes, length, 0, 0);
+#else
+    int result = fsetxattr(fd, KERNEL_OWNER_XATTR, bytes, length, 0);
+#endif
+    struct stat status;
+    if (result && errno == EACCES && !fstat(fd, &status) && status.st_uid == geteuid() && !(status.st_mode & S_IWUSR) &&
+        !fchmod(fd, (status.st_mode & 07777) | S_IWUSR)) {
+        // The host wants write permission for a user attribute: lent for the call, as write_owner.
+#ifdef __APPLE__
+        result = fsetxattr(fd, KERNEL_OWNER_XATTR, bytes, length, 0, 0);
+#else
+        result = fsetxattr(fd, KERNEL_OWNER_XATTR, bytes, length, 0);
+#endif
+        int saved = errno;
+        (void)fchmod(fd, status.st_mode & 07777);
+        errno = saved;
+    }
+    if (!result) return 0;
+    return errno == ENOTSUP || errno == EOPNOTSUPP || errno == EPERM ? -LINUX_EPERM : -linux_errno_from_posix(errno);
+}
+
 int host_owner_read_at(int dir, const char *name, KernelOwner *out) {
     OwnerAt at = {dir, name, 1};
     return read_owner_at(&at, out);
@@ -714,6 +740,43 @@ int host_owner_write_at(int dir, const char *name, const KernelOwner *record) {
     if (!error) error = write_owner(&file, record);
     kernel_owner_forget((uint64_t)status.st_dev, (uint64_t)status.st_ino);
     return error;
+}
+
+#if defined(__linux__) && defined(__x86_64__)
+// setxattrat(2) (Linux 6.13): the attribute of `name` in `dir` in one call, as getxattr_at reads it.
+// -1 with errno; ENOSYS once, on an older host, and the caller takes the other way from then on.
+enum { SYS_SETXATTRAT = 463 };
+static int setxattr_at(int dir, const char *name, const void *value, size_t size) {
+    static _Atomic int missing;
+    if (missing) {
+        errno = ENOSYS;
+        return -1;
+    }
+    struct {
+        uint64_t value;
+        uint32_t size, flags;
+    } arguments = {(uint64_t)(uintptr_t)value, (uint32_t)size, 0};
+    long result = syscall(SYS_SETXATTRAT, dir, name, AT_SYMLINK_NOFOLLOW, KERNEL_OWNER_XATTR, &arguments,
+                          sizeof(arguments));
+    if (result < 0 && (errno == ENOSYS || errno == EINVAL || errno == EBADF)) {
+        if (errno == ENOSYS) missing = 1;
+        errno = ENOSYS;
+    }
+    return (int)result;
+}
+#endif
+
+int host_owner_write_new(int dir, const char *name, const KernelOwner *record) {
+#if defined(__linux__) && defined(__x86_64__)
+    if (!owner_unsupported()) {
+        unsigned char bytes[KERNEL_OWNER_MAX];
+        size_t length = kernel_owner_encode(record, bytes);
+        if (!setxattr_at(dir, name, bytes, length)) return 0;
+        if (errno == ENOTSUP || errno == EOPNOTSUPP || errno == EPERM) return -LINUX_EPERM;
+        // Otherwise (EACCES, which lends a permission, or no such call) the path way below.
+    }
+#endif
+    return host_owner_write_at(dir, name, record);
 }
 
 void host_owner_chmod_at(int dir, const char *name, int nofollow, uint32_t mode) {

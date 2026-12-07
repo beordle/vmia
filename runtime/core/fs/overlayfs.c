@@ -89,10 +89,15 @@ static int stat_in(const KernelOverlayFs *fs, unsigned layer, KernelFsNode dir, 
 }
 
 static int open_in(const KernelOverlayFs *fs, unsigned layer, KernelFsNode dir, const char *path, uint64_t kflags,
-                   uint32_t mode, KernelOpened *out) {
+                   uint32_t mode, const KernelNewOwner *owner, KernelOpened *out) {
     const KernelFsLayer *at = layer_of(fs, layer);
     *out = (KernelOpened){0};
-    return at->ops->open(at->fs, dir, path, kflags, mode, out);
+    return at->ops->open(at->fs, dir, path, kflags, mode, owner, out);
+}
+
+// The owner of a copy of a file with `status`: the file's own (KernelNewOwner).
+static KernelNewOwner owner_of(const KernelStat *status) {
+    return (KernelNewOwner){.uid = status->uid, .gid = status->gid};
 }
 
 // Whether `layer` has a file named `name` (a reserved name) in its directory `dir`.
@@ -132,7 +137,7 @@ static int rename_upper(const KernelOverlayFs *fs, KernelFsNode from, const char
 // do. `name` may be a path below `dir`.
 static int make_marker(const KernelOverlayFs *fs, KernelFsNode dir, const char *name) {
     KernelOpened opened;
-    int error = open_in(fs, 0, dir, name, KOPEN_WRONLY | KOPEN_CREAT | KOPEN_EXCL, 0644, &opened);
+    int error = open_in(fs, 0, dir, name, KOPEN_WRONLY | KOPEN_CREAT | KOPEN_EXCL, 0644, NULL, &opened);
     if (!error) kernel_opened_release(&opened);
     return error == -LINUX_EEXIST ? 0 : error;
 }
@@ -717,15 +722,15 @@ static int check_empty(const KernelOverlayFs *fs, const Found *found) {
 // Copies regular file `name` of directory `from` of `layer` to `to` in upper directory `dir`, the
 // first `size` bytes of it.
 static int copy_data(const KernelOverlayFs *fs, unsigned layer, KernelFsNode from, const char *name, KernelFsNode dir,
-                     const char *to, int64_t size) {
+                     const char *to, int64_t size, const KernelNewOwner *owner) {
     KernelOpened source, target;
-    int error = open_in(fs, 0, dir, to, KOPEN_WRONLY | KOPEN_CREAT | KOPEN_EXCL, 0600, &target);
+    int error = open_in(fs, 0, dir, to, KOPEN_WRONLY | KOPEN_CREAT | KOPEN_EXCL, 0600, owner, &target);
     if (error) return error;
     if (!size) {
         kernel_opened_release(&target);
         return 0;
     }
-    if ((error = open_in(fs, layer, from, name, KOPEN_RDONLY, 0, &source))) {
+    if ((error = open_in(fs, layer, from, name, KOPEN_RDONLY, 0, NULL, &source))) {
         kernel_opened_release(&target);
         return error;
     }
@@ -779,7 +784,8 @@ static int copy_attributes(const KernelOverlayFs *fs, KernelFsNode dir, const ch
 // Makes directory `name` of upper directory `dir` as the copy of a lower one with `status`.
 static int copy_directory(const KernelOverlayFs *fs, KernelFsNode dir, const char *name, const KernelStat *status) {
     const KernelFsLayer *at = upper(fs);
-    int error = at->ops->mkdir ? at->ops->mkdir(at->fs, dir, name, status->mode & 07777) : -LINUX_EPERM;
+    KernelNewOwner owner = owner_of(status);
+    int error = at->ops->mkdir ? at->ops->mkdir(at->fs, dir, name, status->mode & 07777, &owner) : -LINUX_EPERM;
     if (error == -LINUX_EEXIST) return 0; // another process sharing the upper layer was first
     return error ? error : copy_attributes(fs, dir, name, status);
 }
@@ -791,14 +797,15 @@ static int make_copy(const KernelOverlayFs *fs, KernelFsNode from, const char *n
                      const char *target, int truncate, KernelFsNode dir, const char *to) {
     const KernelFsLayer *at = upper(fs);
     const KernelStat *status = &found->status;
+    KernelNewOwner owner = owner_of(status);
     switch (status->mode & MODE_TYPE) {
     case MODE_REGULAR:
-        return copy_data(fs, (unsigned)found->layer, from, name, dir, to, truncate ? 0 : status->size);
+        return copy_data(fs, (unsigned)found->layer, from, name, dir, to, truncate ? 0 : status->size, &owner);
     case MODE_LINK:
-        return at->ops->symlink ? at->ops->symlink(at->fs, target, dir, to) : -LINUX_EPERM;
+        return at->ops->symlink ? at->ops->symlink(at->fs, target, dir, to, &owner) : -LINUX_EPERM;
     default:
         // FIFOs and sockets; devices cannot be made (mknod is EPERM for them).
-        return at->ops->mknod ? at->ops->mknod(at->fs, dir, to, status->mode, 0) : -LINUX_EPERM;
+        return at->ops->mknod ? at->ops->mknod(at->fs, dir, to, status->mode, 0, &owner) : -LINUX_EPERM;
     }
 }
 
@@ -1129,7 +1136,7 @@ static int open_directory(KernelOverlayFs *fs, Where *at, Found *found, uint64_t
 // ---- KernelFsOps --------------------------------------------------------------------------------
 
 static int overlay_open(void *instance, KernelFsNode node, const char *path, uint64_t kflags, uint32_t mode,
-                        KernelOpened *out) {
+                        const KernelNewOwner *owner, KernelOpened *out) {
     KernelOverlayFs *fs = instance;
     Where at;
     Found found;
@@ -1145,7 +1152,7 @@ static int overlay_open(void *instance, KernelFsNode node, const char *path, uin
         if (!create) error = -LINUX_ENOENT;
         else if (kflags & KOPEN_DIRECTORY) error = -LINUX_EINVAL;
         else if (!(error = prepare_new(fs, &at, &covered)))
-            error = open_in(fs, 0, at.dir.layers[0], at.name, kflags, mode, out);
+            error = open_in(fs, 0, at.dir.layers[0], at.name, kflags, mode, owner, out);
     } else if (create && (kflags & KOPEN_EXCL)) {
         error = -LINUX_EEXIST;
     } else if (is_directory(status)) {
@@ -1161,7 +1168,7 @@ static int overlay_open(void *instance, KernelFsNode node, const char *path, uin
             error = copy_up(fs, &at, &found, truncates);
         if (!error)
             error = open_in(fs, (unsigned)found.layer, at.dir.layers[found.layer], at.name,
-                            kflags & ~(uint64_t)(KOPEN_CREAT | KOPEN_EXCL), mode, out);
+                            kflags & ~(uint64_t)(KOPEN_CREAT | KOPEN_EXCL), mode, NULL, out);
     }
     done(fs, &at, &found);
     return error;
@@ -1291,7 +1298,7 @@ static int prepare_make(KernelOverlayFs *fs, KernelFsNode node, const char *path
     return error;
 }
 
-static int overlay_mkdir(void *instance, KernelFsNode node, const char *path, uint32_t mode) {
+static int overlay_mkdir(void *instance, KernelFsNode node, const char *path, uint32_t mode, const KernelNewOwner *owner) {
     KernelOverlayFs *fs = instance;
     const KernelFsLayer *layer = upper(fs);
     Where at;
@@ -1299,14 +1306,15 @@ static int overlay_mkdir(void *instance, KernelFsNode node, const char *path, ui
     int covered;
     int error = prepare_make(fs, node, path, layer->ops->mkdir != NULL, &at, &found, &covered);
     if (error) return error;
-    error = layer->ops->mkdir(layer->fs, at.dir.layers[0], at.name, mode);
+    error = layer->ops->mkdir(layer->fs, at.dir.layers[0], at.name, mode, owner);
     // Where a whiteout was, the new directory must not show what a lower layer has there.
     if (!error && covered) error = make_opaque(fs, at.dir.layers[0], at.name);
     done(fs, &at, &found);
     return error;
 }
 
-static int overlay_mknod(void *instance, KernelFsNode node, const char *path, uint32_t mode, uint64_t device) {
+static int overlay_mknod(void *instance, KernelFsNode node, const char *path, uint32_t mode, uint64_t device,
+                 const KernelNewOwner *owner) {
     KernelOverlayFs *fs = instance;
     const KernelFsLayer *layer = upper(fs);
     Where at;
@@ -1314,12 +1322,12 @@ static int overlay_mknod(void *instance, KernelFsNode node, const char *path, ui
     int covered;
     int error = prepare_make(fs, node, path, layer->ops->mknod != NULL, &at, &found, &covered);
     if (error) return error;
-    error = layer->ops->mknod(layer->fs, at.dir.layers[0], at.name, mode, device);
+    error = layer->ops->mknod(layer->fs, at.dir.layers[0], at.name, mode, device, owner);
     done(fs, &at, &found);
     return error;
 }
 
-static int overlay_symlink(void *instance, const char *target, KernelFsNode node, const char *path) {
+static int overlay_symlink(void *instance, const char *target, KernelFsNode node, const char *path, const KernelNewOwner *owner) {
     KernelOverlayFs *fs = instance;
     const KernelFsLayer *layer = upper(fs);
     Where at;
@@ -1327,7 +1335,7 @@ static int overlay_symlink(void *instance, const char *target, KernelFsNode node
     int covered;
     int error = prepare_make(fs, node, path, layer->ops->symlink != NULL, &at, &found, &covered);
     if (error) return error;
-    error = layer->ops->symlink(layer->fs, target, at.dir.layers[0], at.name);
+    error = layer->ops->symlink(layer->fs, target, at.dir.layers[0], at.name, owner);
     done(fs, &at, &found);
     return error;
 }

@@ -7,6 +7,7 @@
 #include "../../core/host_unnamed.h"
 
 #include <errno.h>
+#include <stdatomic.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
@@ -381,7 +382,8 @@ static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelSta
 }
 
 static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
-                   KernelOpened *out) {
+                   const KernelNewOwner *owner, KernelOpened *out) {
+    (void)owner; // kept by the file system above it (core/fs/hostfs.h)
     DirFs *fs = opaque;
     *out = (KernelOpened){0};
     int flags = host_open_flags(kflags);
@@ -607,7 +609,8 @@ static int64_t fs_readlink(void *opaque, KernelFsNode dir, const char *path, cha
     return result;
 }
 
-static int fs_mkdir(void *opaque, KernelFsNode dir, const char *path, uint32_t mode) {
+static int fs_mkdir(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, const KernelNewOwner *owner) {
+    (void)owner; // kept by the file system above it (core/fs/hostfs.h)
     DirFs *fs = opaque;
     Walk walk;
     int error = walk_path(fs, dir, path, 0, &walk);
@@ -616,7 +619,9 @@ static int fs_mkdir(void *opaque, KernelFsNode dir, const char *path, uint32_t m
     return error;
 }
 
-static int fs_mknod(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device) {
+static int fs_mknod(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device,
+                 const KernelNewOwner *owner) {
+    (void)owner; // kept by the file system above it (core/fs/hostfs.h)
     (void)device;
     DirFs *fs = opaque;
     if (!S_ISFIFO(mode) && !S_ISSOCK(mode)) return -LINUX_EPERM;
@@ -695,7 +700,8 @@ static int fs_link(void *opaque, KernelFsNode from, const char *from_path, Kerne
     return error;
 }
 
-static int fs_symlink(void *opaque, const char *target, KernelFsNode dir, const char *path) {
+static int fs_symlink(void *opaque, const char *target, KernelFsNode dir, const char *path, const KernelNewOwner *owner) {
+    (void)owner; // kept by the file system above it (core/fs/hostfs.h)
     DirFs *fs = opaque;
     Walk walk;
     int error = walk_path(fs, dir, path, 0, &walk);
@@ -901,6 +907,146 @@ static uint32_t record_marker(void *opaque, const GuestFdResource *file, KernelS
     return type == KERNEL_S_IFIFO || type == KERNEL_S_IFSOCK ? type : 0;
 }
 
+// ---- Making a file with its record (KernelHostfsLower.create) ----------------------------------
+//
+// Linux makes a regular file unnamed (O_TMPFILE), writes its record and links it (linkat through its
+// magic link: EEXIST when the name is taken). A directory, and a file where the host has no unnamed
+// files, is made under a staging name (".vu~", the codec's reserved prefix) in the mount's staging
+// directory, or the target directory, given its record and renamed into place without replacing
+// anything (renameat2's RENAME_NOREPLACE, Darwin's RENAME_EXCL).
+
+#define STAGING_DIRECTORY ".vu~staging"
+
+static _Atomic unsigned long staging_serial;
+
+static void staging_name(char *out, size_t cap) {
+    snprintf(out, cap, ".vu~%ld.%lu", (long)getpid(), atomic_fetch_add(&staging_serial, 1) + 1);
+}
+
+// The mount's staging directory, made at its first use and kept open; -1 with errno.
+static int staging_root(DirFs *fs) {
+    int fd = atomic_load(&fs->staging);
+    if (fd >= 0) return fd;
+    if (mkdirat(fs->root, STAGING_DIRECTORY, 0700) && errno != EEXIST) return -1;
+    fd = openat(fs->root, STAGING_DIRECTORY, DIRECTORY_FLAGS | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    int expected = -1;
+    if (!atomic_compare_exchange_strong(&fs->staging, &expected, fd)) {
+        close(fd);
+        fd = expected;
+    }
+    return fd;
+}
+
+static int rename_exclusive(int from, const char *from_name, int to, const char *to_name) {
+#if defined(__linux__) && defined(SYS_renameat2)
+    return (int)syscall(SYS_renameat2, from, from_name, to, to_name, 1 /* RENAME_NOREPLACE */);
+#elif defined(__APPLE__)
+    return renameatx_np(from, from_name, to, to_name, RENAME_EXCL);
+#else
+    (void)from, (void)from_name, (void)to, (void)to_name;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+// The host flags the made file opens with: the guest's, without making it again.
+static int made_flags(uint64_t kflags) {
+    return host_open_flags(kflags & ~(uint64_t)(KOPEN_CREAT | KOPEN_EXCL | KOPEN_TRUNC | KOPEN_DIRECTORY));
+}
+
+#if defined(__linux__) && defined(O_TMPFILE)
+// A regular file through O_TMPFILE: 0 with *fd open as the guest asked, KERNEL_HOSTFS_STAGES where the
+// host file system has no unnamed files, or a negative errno.
+static int create_unnamed(int parent, const char *name, uint32_t mode, uint64_t kflags, const KernelOwner *record,
+                          int *fd) {
+    int flags = made_flags(kflags);
+    if (flags < 0) return -LINUX_EINVAL;
+    int access = flags & O_ACCMODE;
+    int made = openat(parent, ".", (flags & ~O_ACCMODE) | O_TMPFILE | (access == O_RDONLY ? O_RDWR : access) | O_CLOEXEC,
+                      (mode_t)(mode & 07777));
+    if (made < 0) return errno == EOPNOTSUPP || errno == EISDIR || errno == EINVAL ? KERNEL_HOSTFS_STAGES : failure();
+    int error = host_owner_write_fd(made, record);
+    char link[32];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", made);
+    if (!error && linkat(AT_FDCWD, link, parent, name, AT_SYMLINK_FOLLOW)) error = failure();
+    if (!error && access == O_RDONLY) {
+        // O_TMPFILE writes; the guest's file reads only.
+        int reading = open(link, flags | O_CLOEXEC);
+        if (reading >= 0) {
+            close(made);
+            made = reading;
+        }
+    }
+    if (error) close(made);
+    else *fd = made;
+    return error;
+}
+#endif
+
+static int record_create(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, uint64_t kflags,
+                         const KernelOwner *record, KernelOpened *out, int stage) {
+    DirFs *fs = opaque;
+    int directory = (mode & KERNEL_S_IFMT) == KERNEL_S_IFDIR;
+    if (out) *out = (KernelOpened){0};
+    Walk walk;
+    int error = walk_path(fs, dir, path, 0, &walk);
+    int parent = error ? -1 : walk_top(&walk);
+    if (!error && !strcmp(walk.name, ".")) error = -LINUX_EEXIST;
+    int fd = -1;
+#if defined(__linux__) && defined(O_TMPFILE)
+    if (!error && !directory) {
+        error = create_unnamed(parent, walk.name, mode, kflags, record, &fd);
+        if (!error || error != KERNEL_HOSTFS_STAGES) goto done;
+        error = 0;
+    }
+#endif
+    if (!error && stage == KERNEL_HOSTFS_STAGE_NONE) error = KERNEL_HOSTFS_STAGES;
+    int staging = -1;
+    struct stat here, there;
+    if (!error) {
+        staging = stage == KERNEL_HOSTFS_STAGE_ROOT ? staging_root(fs) : parent;
+        if (staging < 0) error = -LINUX_EXDEV;
+        else if (staging != parent &&
+                 (fstat(staging, &there) || fstat(parent, &here) || here.st_dev != there.st_dev))
+            error = -LINUX_EXDEV;
+    }
+    char name[64];
+    for (int tries = 0; !error; ++tries) {
+        staging_name(name, sizeof(name));
+        if (directory) {
+            fd = mkdirat(staging, name, (mode_t)(mode & 07777)) ? -1 : 0; // nothing to open
+        } else {
+            int flags = made_flags(kflags);
+            fd = flags < 0 ? -1 : openat(staging, name, flags | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, (mode_t)(mode & 07777));
+        }
+        if (fd >= 0) break;
+        if (errno != EEXIST || tries == 16) error = failure();
+    }
+    if (!error) {
+        error = directory ? host_owner_write_new(staging, name, record) : host_owner_write_fd(fd, record);
+        if (!error && rename_exclusive(staging, name, parent, walk.name)) {
+            error = errno == ENOSYS || errno == EINVAL ? -LINUX_EOPNOTSUPP : failure();
+        }
+        if (error) {
+            (void)unlinkat(staging, name, directory ? AT_REMOVEDIR : 0);
+            if (!directory) close(fd);
+            fd = -1;
+        }
+        if (directory) fd = -1;
+    }
+#if defined(__linux__) && defined(O_TMPFILE)
+done:
+#endif
+    walk_close(&walk);
+    if (error || fd < 0) return error;
+    if (!out) {
+        close(fd);
+        return 0;
+    }
+    return open_host(fs, fd, &out->resource);
+}
+
 static void record_attach(void *opaque, KernelHostfs *hostfs) { ((DirFs *)opaque)->hostfs = hostfs; }
 
 const KernelHostfsLower dir_fs_hostfs = {
@@ -909,6 +1055,7 @@ const KernelHostfsLower dir_fs_hostfs = {
     .read_record = record_read,
     .write_record = record_write,
     .marker = record_marker,
+    .create = record_create,
     .native_fifo = 1,
 };
 
@@ -916,6 +1063,7 @@ int dir_fs_init(DirFs *fs, const char *host_path, const KernelBlockHooks *block)
     memset(fs, 0, sizeof(*fs));
     fs->block = block;
     fs->cache = KERNEL_FS_CACHE_REVALIDATE;
+    fs->staging = -1;
     char resolved[PATH_MAX];
     if (!realpath(host_path, resolved)) return failure();
     if (strlen(resolved) >= sizeof(fs->host_path)) return -LINUX_ENAMETOOLONG;
@@ -935,6 +1083,8 @@ int dir_fs_init(DirFs *fs, const char *host_path, const KernelBlockHooks *block)
 }
 
 void dir_fs_destroy(DirFs *fs) {
+    int staging = atomic_exchange(&fs->staging, -1);
+    if (staging >= 0) close(staging);
     if (fs->root >= 0) close(fs->root);
     fs->root = -1;
 }

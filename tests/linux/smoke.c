@@ -3035,6 +3035,50 @@ static int special_files_child(const char *base) {
     return failed;
 }
 
+// Two processes of one user making the same 0700 directory, as postgres's backends make
+// base/pgsql_tmp: the one that gets EEXIST goes on into it at once. A file is its maker's from the
+// moment it has a name (Linux's inode_init_owner), so neither is ever refused. Each child makes its
+// own directory below the shared one, `rounds` times; the exit status counts its refusals.
+static int owner_race_child(const char *base, int rounds) {
+    if (geteuid() == 0 && (setgid(1000) || setuid(1000))) return 255;
+    int refused = 0;
+    char shared[128], mine[160];
+    for (int round = 0; round < rounds; ++round) {
+        snprintf(shared, sizeof(shared), "%s/r%d", base, round);
+        if (mkdir(shared, 0700) && errno != EEXIST) ++refused;
+        snprintf(mine, sizeof(mine), "%s/p%d", shared, (int)getpid());
+        if (mkdir(mine, 0700)) ++refused;
+    }
+    return refused > 254 ? 254 : refused;
+}
+
+static void check_create_owner_race(void) {
+    char base[] = "/tmp/smoke-owner-race.XXXXXX";
+    if (!mkdtemp(base) || chmod(base, 0777)) {
+        report("create-owner-race", 0, "mkdtemp below /tmp");
+        return;
+    }
+    enum { CHILDREN = 4, ROUNDS = 300 };
+    pid_t children[CHILDREN];
+    for (int i = 0; i < CHILDREN; ++i)
+        if ((children[i] = fork()) == 0) _exit(owner_race_child(base, ROUNDS));
+    int refused = 0, ran = 1;
+    for (int i = 0; i < CHILDREN; ++i) {
+        int status = 0;
+        if (children[i] < 0 || waitpid(children[i], &status, 0) != children[i] || !WIFEXITED(status) ||
+            WEXITSTATUS(status) == 255)
+            ran = 0;
+        else
+            refused += WEXITSTATUS(status);
+    }
+    char detail[96];
+    snprintf(detail, sizeof(detail), "%d refusals in a directory another process of the user just made", refused);
+    report("create-owner-race", ran && !refused, detail);
+    char command[160];
+    snprintf(command, sizeof(command), "rm -rf %s", base);
+    if (system(command)) {}
+}
+
 static void check_special_files(void) {
     char base[] = "/tmp/smoke-special.XXXXXX";
     if (!mkdtemp(base) || chmod(base, 0777)) {
@@ -4499,6 +4543,7 @@ int main(int argc, char **argv) {
     check_alarm();
     check_timers();
     check_special_files();
+    check_create_owner_race();
     check_shared_mappings();
     check_signals();
     check_sigchld_wnohang();

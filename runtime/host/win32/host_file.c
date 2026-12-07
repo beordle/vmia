@@ -399,7 +399,7 @@ static int listing_seek(void *object, int64_t cookie) {
 // asks for marker files.
 static int listing_record(void *object, const char *name, KernelOwner *out) {
     WindowsFile *file = object;
-    if (!file->hostfs || (!*name && !kernel_hostfs_markers_possible(file->hostfs))) return 0;
+    if (!file->hostfs || (!*name && !kernel_hostfs_nonliteral_possible(file->hostfs))) return 0;
     return nt_owner_read_at(file->handle, name, out);
 }
 
