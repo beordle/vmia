@@ -156,6 +156,39 @@ if [ "$arch" = aarch64 ] && [ -n "$guests" ]; then
     fi
 fi
 
+# The build tool of images made ahead of time (runtime/tools/aot_build.sh), on this host: a profile
+# of a file's units builds an image of them, and of a changed file nothing (test_aot_image.c and
+# engine_aot.c check the images themselves).
+if [ "$arch" = aarch64 ]; then
+    name=aot_build_tool
+    tool=$out/aot/vmia-aot-build
+    rm -rf "$out/aot"
+    mkdir -p "$out/aot/root/lib"
+    if CC=$cc sh "$runtime/tools/aot_build.sh" "$out/aot" >"$out/$name.build.log" 2>&1; then
+        # 8 KiB of the build of this tool itself, as a library's code.
+        head -c 8192 "$tool" >"$out/aot/root/lib/libx.so"
+        digest=$(sha256sum "$out/aot/root/lib/libx.so" | cut -d ' ' -f 1)
+        printf 'vmia-aot-profile 1\nregion %s 8192 400000 400000 402000\nunit 0\nunit 400\nunit 1c00\n' \
+            "$digest" >"$out/aot/profile"
+        if "$tool" -o "$out/aot/image" -p "$out/aot/profile" --root "$out/aot/root" >"$out/$name.log" 2>&1 &&
+                grep -q '1 of 1 regions found in 1 files; 3 units, 3 translated' "$out/$name.log" &&
+                printf 'x' >>"$out/aot/root/lib/libx.so" &&
+                ! "$tool" -o "$out/aot/image" -p "$out/aot/profile" --root "$out/aot/root" >>"$out/$name.log" 2>&1; then
+            passed=$((passed + 1))
+            printf '%s: ok\n' "$name"
+            sed 's/^/    /' "$out/$name.log"
+        else
+            sed 's/^/    /' "$out/$name.log"
+            printf '%s: FAILED\n' "$name"
+            failed="$failed $name"
+        fi
+    else
+        sed 's/^/    /' "$out/$name.build.log"
+        printf '%s: build FAILED\n' "$name"
+        failed="$failed $name"
+    fi
+fi
+
 if [ -n "$failed" ]; then
     printf '%s translator tests failed:%s\n' "$arch" "$failed"
     exit 1

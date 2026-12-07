@@ -26,6 +26,8 @@ target arch-x86_64-tests: arch-x86_64 abi shadow-common test-support
 target arch-aarch64-tests: arch-aarch64 abi shadow-common shadow-aarch64-aot test-support
 # tests/leak: the fork probe of the leak checks' own instrument (tests/leak/fork_probe.c).
 target leak-check-probe: host-linux-leak-check
+# tools/aot_build.sh: images of AArch64 translations made ahead of time (refactor/32-no-jit.md, M5).
+target aarch64-aot-build: arch-aarch64 abi shadow-common shadow-aarch64-aot aot-build-tool
 target arch-aarch64-engine-tests: arch-aarch64 abi shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot engine-test-support
 # tests/cli: the command line's syntax with the parts of core/ it fills in, and no host.
 target cli-tests: cli cli-test-support
@@ -398,6 +400,13 @@ engine/shadow/aarch64.c
 # which links it with the translator alone.
 [shadow-aarch64-aot]
 engine/shadow/aarch64_aot.c
+
+# The build tool of images of AArch64 translations made ahead of time (tools/aot_build.c,
+# tools/aot_build.sh): a program of the machine that builds them.
+[aot-build-tool]
+include host/posix
+core/util/sha256.c
+tools/aot_build.c
 
 # AArch64 worker on the AArch64 shadow engine (tools/build_windows.sh --arch aarch64).
 [windows-arm64]
