@@ -167,14 +167,14 @@ typedef struct {
     int (*written_cells)(uintptr_t address, size_t pages, unsigned char *written);
     // The file identity of the program image whose object (KERNEL_OBJECT_IMAGE) has key {slot,
     // generation}: dev, ino, size, mtime and ctime (seconds, nanoseconds), and whether it is a host
-    // file's, the same in every instance (core/mm/image.h, kernel_image_identity). 0, or -1 when
+    // file's, the same in every instance (core/task/image.h, kernel_image_identity). 0, or -1 when
     // there is none: the image's code is not shared.
     int (*image_identity)(uint64_t slot, uint64_t generation, uint64_t identity[7], int *persistent);
 } X86SharedBanks;
 
 // What a file a process maps privately is, as its stat says (dev, ino, size, mtime, ctime): the
 // same in two processes, the same bytes, when the file's last change was settled as it was mapped
-// (core/mm/image.h, kernel_file_settled). The identity is taken as the file is mapped. A file
+// (core/task/image.h, kernel_file_settled). The identity is taken as the file is mapped. A file
 // written in place (write(2), not a new file renamed over it) while mapped privately changes, in
 // the pages the process has not written, under a mapping whose identity is the old one: a process
 // that adopts a block of it later runs the translation another process made of whichever bytes it
@@ -361,7 +361,7 @@ void x86_shadow_thread_init(X86ThreadState *state, void *dispatch_sp, uint64_t r
 // nothing where the process does not share.
 void x86_shadow_mapped_file(uint64_t start, uint64_t size, uint64_t offset, const X86FileIdentity *file);
 // Guest memory [start, start + size) is now mapped anew, and parts of it may be the images of a
-// library the host's loader mapped (core/mm/image.h: each a memory object of its own): their code
+// library the host's loader mapped (core/task/image.h: each a memory object of its own): their code
 // the processes of the instance may share as they share the program's, which the engine finds as it
 // starts. Called as x86_shadow_mapped_file is, by a host whose loader maps the guest's libraries
 // (Windows'). Does nothing where the process does not share.

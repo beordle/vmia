@@ -84,7 +84,7 @@ static KernelMount *mount_root(WindowsMounts *mounts, KernelFiles *files) {
         return kernel_files_mount(files, "/", &kernel_tmpfs_ops, &mounts->empty_root, (KernelFsNode){0}, 0);
     LARGE_INTEGER size;
     // A section that may execute where the pack's handle allows it: copy-on-write views of it are what
-    // the loader maps the pack's programs and libraries with (KernelImageFs.host_file, core/mm/image.h).
+    // the loader maps the pack's programs and libraries with (KernelImageFs.host_file, core/task/image.h).
     // Without, the loader copies them, as it did before.
     HANDLE section = NULL;
     int views = 0;

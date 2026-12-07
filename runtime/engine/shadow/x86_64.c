@@ -11,7 +11,6 @@
 #include "../../arch/x86_64/store_decode.h"
 #include "core/task/clock.h"
 #include "core/task/exec_hooks.h"
-#include "core/instance/object.h"
 #include "../../core/host_sync.h"
 
 #include <stdio.h>
@@ -1618,7 +1617,7 @@ static int recycle_locked(void) {
 // adopts it); one that translates such a block puts it there.
 //
 // What is the same everywhere. A block is shared only when all of its bytes lie in a region
-// (x86_64_share.h): code mapped from a program image (core/mm/image.h), or privately from a file
+// (x86_64_share.h): code mapped from a program image (core/task/image.h), or privately from a file
 // that was settled as it was mapped (x86_shadow_mapped_file); executable, not writable, and
 // unchanged since it was mapped. The process records such code as it is mapped (ShareRecord), the
 // program's images once the loader laid them out (share_scan_images_locked), and forgets every part
@@ -1756,17 +1755,16 @@ static void share_add_images_locked(uint64_t start, uint64_t end) {
     const GuestMemory *memory = engine.host.memory;
     for (size_t i = 0; memory->objects && i < memory->region_count; ++i) {
         const GuestRegion *r = &memory->regions[i];
-        KernelObjectKey object;
+        uint64_t image[2];
         if (r->start.value >= end || r->start.value + r->size <= start) continue;
         if (!(r->permissions & GUEST_EXEC) || (r->permissions & (GUEST_WRITE | GUEST_SHARED)) ||
-            !kernel_object_valid(r->object) || kernel_object_key(memory->objects, r->object, &object) ||
-            object.kind != KERNEL_OBJECT_IMAGE)
+            !guest_region_image(memory, r, image))
             continue;
         X86ShareRegionKey key = {.kind = X86_SHARE_IMAGE, .origin = r->start.value - r->offset,
                                  .start = r->start.value, .end = r->start.value + r->size};
         int persistent = 0;
         if (!engine.share.banks->image_identity ||
-            engine.share.banks->image_identity(object.key[0], object.key[1], key.identity, &persistent))
+            engine.share.banks->image_identity(image[0], image[1], key.identity, &persistent))
             continue;
         if (persistent) key.flags = X86_SHARE_PERSISTENT;
         // Recorded already (a mapping of a library's segment where its loader had it: no change):

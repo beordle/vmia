@@ -101,7 +101,7 @@
 #include "../core/guest.h"
 #include "../core/host.h"
 #include "core/instance/instance.h"
-#include "core/mm/image.h"
+#include "core/task/image.h"
 #include "core/mm/mm.h"
 #include "../core/net/dns.h"
 #include "../core/net/egress.h"
@@ -296,7 +296,7 @@ static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *
 }
 
 // A private mapping of host file `host` at `address` (mmap's `args`): when it is executable and not
-// writable, and the file was settled as it was mapped (core/mm/image.h, kernel_file_settled), the
+// writable, and the file was settled as it was mapped (core/task/image.h, kernel_file_settled), the
 // engine may share its translations with the instance's other processes that map the same file
 // there (engine/shadow/x86_64.h, x86_shadow_mapped_file). Called with the memory locked for writing,
 // as mmap made the change. The identity is the file's now: a write(2) into the file later changes the
