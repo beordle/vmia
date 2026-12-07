@@ -25,6 +25,7 @@
 #include "../../engine/shadow/x86_64_cache.h"
 #include "core/mm/mm.h"
 #include "core/task/task.h"
+#include "core/util/debug_options.h"
 #include "../../engine/shadow/x86_64.h"
 
 #include <asm/prctl.h>
@@ -58,7 +59,7 @@ static struct {
     LinuxAddressSpace *space;
     LinuxSafePoint safe_point;
     void (*sent_signal)(int signal, siginfo_t *info, void *context);
-    // ELFRUN_SHADOW_STATS: the engine's statistics go to stderr when the guest calls exit_group.
+    // --debug shadow-stats: the engine's statistics go to stderr when the guest calls exit_group.
     int print_stats;
 } engine;
 
@@ -132,13 +133,13 @@ static CodeBank *released_bank(void) {
 }
 
 static _Noreturn void code_failure(const char *what) {
-    fprintf(stderr, "elfrun-linux: code memory: %s: %s\n", what, strerror(errno));
+    fprintf(stderr, "vmia: code memory: %s: %s\n", what, strerror(errno));
     _exit(EXIT_WORKER_FAILURE);
 }
 
 // A new memfd for the bank, sparse (its pages take memory once written). 0, or -1.
 static int code_memfd(CodeBank *bank) {
-    int fd = memfd_create("elfrun-code", MFD_CLOEXEC);
+    int fd = memfd_create("vmia-code", MFD_CLOEXEC);
     struct stat status;
     if (fd >= 0 && (ftruncate(fd, (off_t)bank->size) || fstat(fd, &status))) {
         close(fd);
@@ -298,10 +299,10 @@ static unsigned char *writable_code(void *address, size_t size) {
 //
 // - Its header: the process's own, a bank of its own for the code above (CodeBank), which the engine
 //   commits as it starts, so that a fork makes it the child's own as any bank's code.
-// - Its code: one memfd for all the banks (elfrun-code), mapped shared and read-execute in full,
+// - Its code: one memfd for all the banks (vmia-code), mapped shared and read-execute in full,
 //   and once more shared and read-write in full where the engine writes it. A fork does not make it
 //   the process's own: it is the instance's.
-// - Its cells: a private, copy-on-write mapping of the template, another memfd (elfrun-cells), whose
+// - Its cells: a private, copy-on-write mapping of the template, another memfd (vmia-cells), whose
 //   pages the engine fills with empty cells as it hands them out: a cell is the template's until the
 //   process writes it, and the template's again once the engine gives its page back (reset_cells).
 //
@@ -422,14 +423,10 @@ static int make_directories(char *path) {
     return mkdir(path, 0700) && errno != EEXIST ? -1 : 0;
 }
 
-// The directory of kept translations into `out`: 0, or -1 when there is none.
-static int cache_directory(char *out, size_t size) {
-    const char *dir = getenv("ELFRUN_CACHE_DIR"), *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
-    int n;
-    if (dir) n = *dir ? snprintf(out, size, "%s", dir) : -1;
-    else if (xdg && *xdg == '/') n = snprintf(out, size, "%s/vmia/translations", xdg);
-    else if (home && *home == '/') n = snprintf(out, size, "%s/.cache/vmia/translations", home);
-    else n = -1;
+// The directory of kept translations into `out`, made when it is not there: 0, or -1 when there
+// is none (`directory` is NULL) or it cannot be made.
+static int cache_directory(const char *directory, char *out, size_t size) {
+    int n = directory ? snprintf(out, size, "%s", directory) : -1;
     return n > 0 && (size_t)n < size ? make_directories(out) : -1;
 }
 
@@ -495,10 +492,12 @@ static X86CacheBanks cache_banks(void *area, void (*lock)(void), void (*unlock)(
 
 // The instance's first worker, before anything runs: the file for `program` names this instance's
 // file, and what it holds goes into the banks and `area`.
-static void cache_load(const char *program, KernelCodeShareArea *area) {
+static void cache_load(const char *program, const LinuxShadowShare *settings, KernelCodeShareArea *area) {
     char directory[sizeof(shared.cache) - 64];
-    if (!program || !area || worker_build(shared.build) || cache_directory(directory, sizeof(directory))) return;
-    const char *root = getenv("ELFRUN_ROOT");
+    if (!program || !area || worker_build(shared.build) ||
+        cache_directory(settings->cache_directory, directory, sizeof(directory)))
+        return;
+    const char *root = settings->root;
     uint64_t name = fnv1a(UINT64_C(0xcbf29ce484222325), shared.build, sizeof(shared.build));
     name = fnv1a(name, &shared.base, sizeof(shared.base));
     name = fnv1a(name, program, strlen(program) + 1);
@@ -512,8 +511,8 @@ static void cache_load(const char *program, KernelCodeShareArea *area) {
         shared.loaded = x86_cache_load(&banks, read_all, &fd, (uint64_t)status.st_size);
         if (shared.loaded >= 0) futimens(fd, NULL); // taken now (cache_sweep)
         else unlink(shared.cache); // not one this build can take: it never will
-        if (getenv("ELFRUN_SHADOW_TRACE"))
-            fprintf(stderr, "elfrun-x86-shadow: %ld kept translations taken from %s\n", shared.loaded, shared.cache);
+        if (debug_option("shadow-trace"))
+            fprintf(stderr, "vmia-x86-shadow: %ld kept translations taken from %s\n", shared.loaded, shared.cache);
     }
     close(fd);
     if (shared.loaded < 0) shared.loaded = 0;
@@ -521,7 +520,7 @@ static void cache_load(const char *program, KernelCodeShareArea *area) {
 
 void linux_shadow_share_keep(void) {
     if (!shared.base || !shared.area || !shared.cache[0]) return;
-    const char *setting = getenv("ELFRUN_TRANSLATION_CACHE_LIMIT");
+    const char *setting = debug_option("translation-cache-limit");
     uint64_t limit = setting ? strtoull(setting, NULL, 0) : CACHE_LIMIT_DEFAULT;
     char temporary[sizeof(shared.cache) + 32];
     snprintf(temporary, sizeof(temporary), "%s.tmp.%ld", shared.cache, (long)getpid());
@@ -533,8 +532,8 @@ void linux_shadow_share_keep(void) {
     // Renamed whole, or not at all: a reader sees an old file, a new one, or none.
     if (saved != X86_CACHE_SAVED || rename(temporary, shared.cache)) unlink(temporary);
     if (saved == X86_CACHE_TOO_LARGE) unlink(shared.cache);
-    if (getenv("ELFRUN_SHADOW_TRACE"))
-        fprintf(stderr, "elfrun-x86-shadow: translations kept in %s: %s\n", shared.cache,
+    if (debug_option("shadow-trace"))
+        fprintf(stderr, "vmia-x86-shadow: translations kept in %s: %s\n", shared.cache,
                 saved == X86_CACHE_SAVED ? "saved" : saved == X86_CACHE_UNCHANGED ? "nothing new"
                                          : saved == X86_CACHE_TOO_LARGE ? "too large, dropped" : "failed");
     if (saved == X86_CACHE_SAVED) {
@@ -545,9 +544,18 @@ void linux_shadow_share_keep(void) {
     }
 }
 
-void linux_shadow_share_reserve(const char *program, KernelCodeShareArea *area) {
-    const char *setting = getenv("ELFRUN_SHADOW_SHARE");
-    if (setting && !strcmp(setting, "0")) return;
+const DebugOptionInfo linux_shadow_debug_options[] = {
+    {"shadow-stats", NULL, "print the engine's counters when a process ends"},
+    {"shadow-trace", NULL, "report what the engine translates, shares and keeps"},
+    {"shadow-perfmap", NULL, "write /tmp/perf-PID.map for perf to name translated code"},
+    {"shadow-no-share", NULL, "the instance's processes share no translations, and keep none"},
+    {"no-translation-cache", NULL, "take and keep no translations between instances"},
+    {"translation-cache-limit", "BYTES", "the most one program's kept translations may take"},
+    {NULL, NULL, NULL},
+};
+
+void linux_shadow_share_reserve(const char *program, const LinuxShadowShare *settings, KernelCodeShareArea *area) {
+    if (debug_option("shadow-no-share")) return;
     size_t count = SHARED_BANKS, size = count * X86_SHARED_BANK_BYTES;
     unsigned char *base = NULL;
     for (size_t place = 0; place < SHARED_PLACES && !base; ++place) {
@@ -557,7 +565,7 @@ void linux_shadow_share_reserve(const char *program, KernelCodeShareArea *area) 
         else if (got != MAP_FAILED) munmap(got, size); // a kernel without MAP_FIXED_NOREPLACE
     }
     if (!base) return;
-    int code = sparse_memfd("elfrun-code", size), cells = sparse_memfd("elfrun-cells", size);
+    int code = sparse_memfd("vmia-code", size), cells = sparse_memfd("vmia-cells", size);
     void *code_view = code < 0 ? MAP_FAILED : mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, code, 0);
     void *cells_view = cells < 0 ? MAP_FAILED : mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, cells, 0);
     int failed = code_view == MAP_FAILED || cells_view == MAP_FAILED;
@@ -585,7 +593,7 @@ void linux_shadow_share_reserve(const char *program, KernelCodeShareArea *area) 
         shared.token = (uint64_t)(uintptr_t)base ^ (uint64_t)getpid() << 32 ^ (uint64_t)time(NULL);
     shared.code = code_view;
     shared.cells = cells_view;
-    cache_load(program, area);
+    cache_load(program, settings, area);
 }
 
 // The shared banks' headers, each a bank of this process's own (above), and the banks for the
@@ -802,7 +810,7 @@ static void shadow_kick(LinuxGuestThread *thread);
 // X86ShadowHost.kick. The engine only kicks threads it lists, which have not detached yet.
 static void shadow_kick_state(X86ThreadState *state) { shadow_kick(((ShadowThread *)state)->thread); }
 
-// ELFRUN_SHADOW_PERFMAP: perf's map of translated code (X86ShadowHost.name_code), which perf reads
+// --debug shadow-perfmap: perf's map of translated code (X86ShadowHost.name_code), which perf reads
 // for code that no file backs: /tmp/perf-PID.map of the worker's process, opened as the engine
 // starts. A forked child opens its own as it names code; where it cannot, its names go on to the
 // parent's map.
@@ -844,8 +852,8 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
     engine.space = config->space;
     engine.safe_point = config->safe_point;
     engine.sent_signal = config->sent_signal;
-    engine.print_stats = getenv("ELFRUN_SHADOW_STATS") != NULL;
-    if (getenv("ELFRUN_SHADOW_PERFMAP")) perf_map_open();
+    engine.print_stats = debug_option("shadow-stats") != NULL;
+    if (debug_option("shadow-perfmap")) perf_map_open();
     const X86ShadowHost host = {
         .memory = &config->space->memory,
         .lock_memory = lock_memory,
@@ -863,7 +871,7 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
         .kick = config->safe_point ? shadow_kick_state : NULL,
         .policy = config->insn_policy,
         .insn = {.random = random_bytes},
-        .trace = getenv("ELFRUN_SHADOW_TRACE") != NULL,
+        .trace = debug_option("shadow-trace") != NULL,
         .name_code = perf_map.fd >= 0 ? name_code : NULL,
         .shared = shared_banks(config),
     };

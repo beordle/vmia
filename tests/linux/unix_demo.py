@@ -1,5 +1,5 @@
 # AF_UNIX sockets from Python, run in the guest from an Alpine root file system with python3
-# (tests/linux/run.sh, when ELFRUN_TEST_PYROOTFS names one): a server process on a path, a client
+# (tests/linux/run.sh, when VMIA_TEST_PYROOTFS names one): a server process on a path, a client
 # that sends it an open file with SCM_RIGHTS, and a socketserver. Prints one
 # "demo ..." line per step and "demo done".
 import array

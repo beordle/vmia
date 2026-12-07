@@ -34,6 +34,8 @@ DWORD windows_broker_open_with_serial(PSID sandbox, const WindowsSerialConfig *c
 // What the first worker's options carry: the table's section, inheritable, and the pipe's name.
 HANDLE windows_broker_section(void);
 void windows_broker_drop_lease(int64_t id);
+// Ends every process of the instance with `status`, as `vmia stop` does.
+void windows_broker_end(unsigned status);
 const char *windows_broker_name(void);
 DWORD windows_broker_start_audio(int stats);
 

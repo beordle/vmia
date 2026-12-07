@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the Linux x86-64 worker, which runs x86-64 Linux programs with its shadow engine
+# Builds vmia for an x86-64 Linux host (cli/main.c with the Linux worker), which runs x86-64 Linux programs with its shadow engine
 # (host/linux/engine.h).
 #
 #   sh runtime/tools/build_linux.sh BUILD_DIR
@@ -63,4 +63,4 @@ done
 # shellcheck disable=SC2086
 sh "$runtime/tools/check_no_vector.sh" $zone
 # shellcheck disable=SC2086
-"$cc" $link $objects -lpthread -o "$build_dir/elfrun-linux"
+"$cc" $link $objects -lpthread -o "$build_dir/vmia"

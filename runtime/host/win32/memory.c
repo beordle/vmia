@@ -302,20 +302,23 @@ static int may_be_written(DWORD protection) {
 // With placeholders (VirtualAlloc2, MapViewOfFile3, UnmapViewOfFile2: Windows 10 1803 and later,
 // and wine), the granules are a placeholder that the view replaces, so the address space stays
 // the mapping's while it is split or given back. Without them (older hosts, or
-// ELFRUN_WINDOWS_PLACEHOLDERS=0) the view goes into free address space, and its pieces are mapped
+// --debug no-placeholders) the view goes into free address space, and its pieces are mapped
 // there again when it is split.
 
 typedef WindowsPlaceholders Placeholders;
+
+const DebugOptionInfo windows_memory_debug_options[] = {
+    {"no-placeholders", NULL, "map file pieces into free address space, as a Windows without placeholders does"},
+    {NULL, NULL, NULL},
+};
 
 const WindowsPlaceholders *windows_placeholders(void) {
     static Placeholders found;
     static volatile LONG state; // 0: not looked for yet, 1: found, 2: none
     if (!state) {
         HMODULE module = GetModuleHandleW(L"kernelbase.dll");
-        wchar_t setting[4];
-        DWORD length = GetEnvironmentVariableW(L"ELFRUN_WINDOWS_PLACEHOLDERS", setting, 4);
         Placeholders api = {0};
-        if (module && !(length == 1 && setting[0] == L'0')) {
+        if (module && !debug_option("no-placeholders")) {
             api.reserve = (WindowsVirtualAlloc2)(void *)GetProcAddress(module, "VirtualAlloc2");
             api.map = (WindowsMapViewOfFile3)(void *)GetProcAddress(module, "MapViewOfFile3");
             api.unmap = (WindowsUnmapViewOfFile2)(void *)GetProcAddress(module, "UnmapViewOfFile2");

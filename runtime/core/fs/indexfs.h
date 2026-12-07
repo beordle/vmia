@@ -6,7 +6,7 @@
 //
 // An immutable layer is one that nothing changes while the instance that mounts it runs, the
 // instance included: a rootfs pack (core/fs/imagefs.h), or a host directory the worker is told is
-// immutable (ELFRUN_ROOT_CACHE=immutable on Linux, `--mount /GUEST=DIR:immutable` on Windows, the
+// immutable (`--root DIR:immutable` or `-v HOST:GUEST:immutable` on Linux, `--mount /GUEST=DIR:immutable` on Windows, the
 // launcher's immutable root on macOS). Its metadata never has to be asked again, so this file
 // system answers every call about names from memory: lookup, stat, readlink, access (by the mode
 // stat gives), opening a name that does not exist, and opening and listing a directory make no

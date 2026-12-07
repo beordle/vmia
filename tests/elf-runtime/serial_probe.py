@@ -10,6 +10,7 @@ import tempfile
 import time
 from contextlib import ExitStack
 
+from backends import windows_run
 from suite import clean_instances, expect, run, start_instance
 
 
@@ -98,7 +99,8 @@ def check_serial_hardware(worker, binary, device, environment, expected):
 
 def windows_pair_arguments(binary, ports):
     guest, peer = GUEST_PORTS
-    return ['run', '--serial', ports[0], guest, '--serial', ports[1], peer, binary, guest, 'pair', peer]
+    return [*windows_run([], binary, options=['--serial', ports[0], guest, '--serial', ports[1], peer]),
+            guest, 'pair', peer]
 
 
 def map_bottle_ports(prefix, paths, cleanup):

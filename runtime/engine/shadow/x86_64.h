@@ -31,6 +31,7 @@
 // Darwin uses a pthread TSD slot. Linux uses a thread block with the same layout as Windows'
 // TEB (arch/x86_64/shadow_abi.h).
 
+#include "core/util/debug_options.h"
 #include "../../arch/x86_64/insn_policy.h"
 #include "../../arch/x86_64/shadow_emit.h"
 #include "../../abi/x86_64/context.h"
@@ -422,7 +423,7 @@ void x86_shadow_guest_fip(X86ThreadState *state);
 void x86_shadow_load_context(X86ThreadState *state, const GuestContext *regs);
 
 typedef struct {
-    uint64_t blocks_translated; // when the guest first jumped there (ELFRUN_SHADOW_TRACE lists them)
+    uint64_t blocks_translated; // when the guest first jumped there (--debug shadow-trace lists them)
     uint64_t direct_patches;
     uint64_t invalidations;
     // Writes that faulted on a watched page; of those, the ones replayed, and the pages a burst of
@@ -490,7 +491,10 @@ typedef struct {
 int x86_shadow_divert_threads(void);
 
 X86ShadowStats x86_shadow_stats(void);
-// Writes the statistics as one line to stderr, starting with "elfrun-x86-shadow: stats ".
+// Writes the statistics as one line to stderr, starting with "vmia-x86-shadow: stats ".
 void x86_shadow_print_stats(void);
+
+// The engine's debugging switches (core/util/debug_options.h).
+extern const DebugOptionInfo x86_shadow_debug_options[];
 
 #endif

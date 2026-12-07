@@ -46,7 +46,7 @@
 // A checked page's code sees a write when it is entered next, so a store into the rest of the block
 // it runs in would be missed: a guest seen doing that on a watched page (the x86 engine restarts the
 // store there) has no checked pages from then on (shadow_watch_no_check), nor one whose user set
-// ELFRUN_SHADOW_CHECKED=0. A guest that does it first on a checked page is not seen.
+// --debug shadow-unchecked. A guest that does it first on a checked page is not seen.
 //
 // Every store a decoder does not take, a store across two pages, a host without a second view and a
 // page in its hold take the release. Both are correct for any interleaving of threads: the replay

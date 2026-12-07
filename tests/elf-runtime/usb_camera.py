@@ -80,37 +80,31 @@ def darwin(elfrun, rootfs, out):
 def linux(worker, rootfs, out):
     snapshot = out / "camera.snap"
     src_log, dst_log = out / "source.log", out / "restored.log"
-    source_control, destination_control = out / "source.ctl", out / "restored.ctl"
-    env = dict(os.environ, ELFRUN_ROOT=str(rootfs), ELFRUN_CPU="x86-64-v2", ELFRUN_ENGINE="shadow")
+    env = dict(os.environ, VMIA_HOME=str(out / "home"))
+    run = [worker, "run", "--cpu", "x86-64-v2", "--root", rootfs]
 
-    def command(control, text):
-        # Readiness is reported by the running guest. Nonblocking open avoids a hung
-        # test if an early worker failure removes the reader between commands.
-        fd = os.open(control, os.O_WRONLY | os.O_NONBLOCK)
-        try:
-            os.write(fd, (text + "\n").encode())
-        finally:
-            os.close(fd)
+    def command(*words, check=True):
+        return subprocess.run([worker, *words], env=env, check=check, capture_output=True, timeout=30)
 
-    source = start([worker, "/probe"], src_log, dict(env, ELFRUN_CONTROL=str(source_control)))
+    source = start([*run, "--name", "camera", "/probe"], src_log, env)
     destination = None
     try:
         def change(action):
             if action == "detach":
                 live_snapshot = out / "attached.snap"
-                command(source_control, f"snapshot {live_snapshot}")
-                await_output(source, src_log, "unplug the camera before taking a snapshot")
+                refused = command("snapshot", "camera", live_snapshot, check=False)
+                assert refused.returncode == 1 and b"unplug the camera before taking a snapshot" in refused.stderr, refused
                 assert not live_snapshot.exists()
-            command(source_control, f"camera-{action}")
+            command("device", "camera", f"camera-{action}")
 
         first_cycle(source, src_log, change)
-        command(source_control, f"snapshot-exit {snapshot}")
+        command("snapshot", "--exit", "camera", snapshot)
         assert source.wait(30) == 0 and snapshot.is_file(), src_log.read_text()
 
-        destination = start([worker, "--restore", snapshot], dst_log, dict(env, ELFRUN_CONTROL=str(destination_control)))
+        destination = start([worker, "restore", "--name", "restored", "--root", rootfs, snapshot], dst_log, env)
         await_output(destination, dst_log, "camera: guest continues without video0")
         assert "camera: ready absent" not in dst_log.read_text(), "the guest restarted instead of resuming"
-        command(destination_control, "camera-attach")
+        command("device", "restored", "camera-attach")
         await_output(destination, dst_log, "camera: replug produces frames, old fd stays invalid")
         assert destination.wait(15) == 0, dst_log.read_text()
         print(src_log.read_text(), dst_log.read_text(), sep="camera: restored process\n", end="")
@@ -140,14 +134,17 @@ def windows(worker, rootfs, out, wine, audio):
         return "Z:" + str(path).replace("/", "\\") if wine else str(path)
 
     command = [*wine, host_path(worker)]
-    control = f"vmia-camera-{uuid.uuid4().hex}"
-    probe = host_path(rootfs / "probe")
+    name = f"camera-{uuid.uuid4().hex[:12]}"
     log = out / "guest.log"
-    audio_options = ["--audio", "--stats"] if audio else []
-    guest = start([*command, "run", "--cpu=x86-64-v2", "--control", control, *audio_options, probe], log)
+    # The instance's name lives in a state directory of this run's own.
+    (out / "home").mkdir()
+    env = dict(os.environ, VMIA_HOME=host_path(out / "home"))
+    audio_options = ["--audio", "--debug", "shadow-stats"] if audio else []
+    guest = start([*command, "run", "--name", name, "--cpu", "x86-64-v2", *audio_options,
+                   "--root", host_path(rootfs), "/probe"], log, env)
     try:
         def change(action):
-            subprocess.run([*command, "control", control, f"camera-{action}"], check=True, timeout=30)
+            subprocess.run([*command, "device", name, f"camera-{action}"], check=True, timeout=30, env=env)
 
         await_output(guest, log, "camera: ready absent", timeout=60)
         if audio:
@@ -162,7 +159,7 @@ def windows(worker, rootfs, out, wine, audio):
             await_duplex(guest, log, "camera: replug produces frames, old fd stays invalid", detached)
         assert guest.wait(15) == 0, log.read_text()
         if audio:
-            counters = re.search(r"elfrun audio: played_bytes=(\d+) captured_bytes=(\d+)", log.read_text())
+            counters = re.search(r"vmia audio: played_bytes=(\d+) captured_bytes=(\d+)", log.read_text())
             assert counters and all(int(count) > 48000 for count in counters.groups()), log.read_text()
         print(log.read_text(), end="")
     finally:

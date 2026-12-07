@@ -17,6 +17,7 @@
 // There is no engine that runs guest code directly on the host CPU: one would see every
 // instruction unfiltered, so it could enforce no instruction policy and stop at no safe point.
 
+#include "core/util/debug_options.h"
 #include <signal.h>
 #include <stdint.h>
 
@@ -155,15 +156,22 @@ extern const LinuxEngine linux_shadow_engine;
 // The banks in which the instance's processes share translations (engine/shadow/x86_64.h,
 // X86SharedBanks), made by the instance's first worker before it forks anything, at the same
 // address in every worker that descends from it; LinuxEngineConfig.code_share then shares through
-// them. Not for a restored process, whose memory may need the addresses. ELFRUN_SHADOW_SHARE=0:
+// them. Not for a restored process, whose memory may need the addresses. --debug shadow-no-share:
 // none, and the processes translate each for itself.
 //
 // With them, what an earlier instance of the same `program` (the instance's first, as the worker was
 // asked to run it) kept of its shared translations goes back into them and into `area`, the
 // instance's index (refactor/30-persistent-translations.md): its processes then adopt those blocks
-// instead of translating them. The file is in $ELFRUN_CACHE_DIR, else $XDG_CACHE_HOME/vmia/translations,
-// else ~/.cache/vmia/translations; ELFRUN_CACHE_DIR set empty keeps nothing.
-void linux_shadow_share_reserve(const char *program, struct KernelCodeShareArea *area);
+// instead of translating them. The file is in `settings->cache_directory`, and is this program's
+// in this root (`settings->root`, the host directory that is the guest's root).
+typedef struct {
+    const char *cache_directory; // NULL: nothing is taken, and nothing kept
+    const char *root;
+} LinuxShadowShare;
+void linux_shadow_share_reserve(const char *program, const LinuxShadowShare *settings, struct KernelCodeShareArea *area);
+
+// The Linux engine's debugging switches (core/util/debug_options.h).
+extern const DebugOptionInfo linux_shadow_debug_options[];
 // The instance's first process ends: it keeps the instance's shared translations for later
 // instances of its program, when it has more than it took (above). Nothing for a process without the
 // shared banks.

@@ -1,4 +1,4 @@
-// The egress handler's decisions on the trace (ELFRUN_TRACE=net): the audit sink every host gets
+// The egress handler's decisions on the trace (--trace=net): the audit sink every host gets
 // from kernel_egress_attach when the trace asks for the network and no other sink is set. One line
 // per decision, on standard error, as core/trace.c writes the system calls:
 //

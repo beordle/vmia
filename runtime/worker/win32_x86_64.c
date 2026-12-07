@@ -1,4 +1,5 @@
 #include "../host/win32/worker.h"
+#include "../core/instance/launch.h"
 #include "../host/win32/memory.h"
 #include "../host/win32/broker.h"
 #include "../host/win32/fd_events.h"
@@ -93,7 +94,6 @@ static struct {
     WindowsMounts mounts; // what the guest's file systems are made of; a fork child inherits it
     KernelProgram program; // the program that runs now: /proc/self shows it
     int trace;
-    int stats;
     // Whether the process shares translations with the instance's other processes (shared_banks):
     // the instance's first makes the banks, its fork children and execve's new workers join them,
     // and a restored process does neither.
@@ -106,8 +106,49 @@ static struct {
     KernelFutexWords futex_words; // PI futexes and robust lists: core/'s, waiting in `futex`
 } worker;
 
+// The debugging switches (core/util/debug_options.h): the engine's, the host's, and this file's.
+static const DebugOptionInfo worker_debug_options[] = {
+    {"shadow-stats", NULL, "print the engine's counters when a process ends"},
+    {"shadow-trace", NULL, "report what the engine translates"},
+    {"shadow-no-share", NULL, "the instance's processes share no translations"},
+    {NULL, NULL, NULL},
+};
+const DebugOptionInfo *const instance_debug_options[] = {
+    x86_shadow_debug_options, windows_memory_debug_options, worker_debug_options, NULL,
+};
+static const char *const sandboxes[] = {"appcontainer", "none", NULL};
+const RunHost instance_host = {
+    .platform = "linux/amd64", .sandboxes = sandboxes,
+    .empty_root = true, .audio = true, .serial = true,
+};
+
+// The switches this process was started with, as its children take them (ForkProcess.debug):
+// each ended by a NUL.
+enum { DEBUG_BYTES = 512, DEBUG_SETTINGS = 32 };
+static char debug_text[DEBUG_BYTES];
+static uint32_t debug_count;
+
+// Sets the `count` switches in `text`, each ended by a NUL, which the launcher has checked. 0, or
+// -1 when they are not what they claim to be.
+static int set_debug_options(const char *text, size_t size, uint32_t count) {
+    static const char *settings[DEBUG_SETTINGS];
+    if (size > DEBUG_BYTES || count > DEBUG_SETTINGS) return -1;
+    memcpy(debug_text, text, size);
+    size_t used = 0;
+    for (uint32_t index = 0; index < count; ++index) {
+        const char *end = used < size ? memchr(debug_text + used, 0, size - used) : NULL;
+        if (!end) return -1;
+        settings[index] = debug_text + used;
+        used = (size_t)(end - debug_text) + 1;
+    }
+    debug_count = count;
+    if (debug_options_set(settings, count, instance_debug_options)) return -1;
+    worker.trace = debug_option("shadow-trace") != NULL;
+    return 0;
+}
+
 static int reject(const char *message) {
-    fprintf(stderr, "elfrun: %s\n", message);
+    fprintf(stderr, "vmia: %s\n", message);
     return 125;
 }
 
@@ -492,12 +533,11 @@ static int shared_commit_index(void) {
 
 // The instance's first worker: makes the banks' sections, maps them at the first free place from
 // the arena's end, and records them for the instance's later workers, whose broker holds them.
-// ELFRUN_SHADOW_SHARE=0: none, and no process of the instance shares.
+// --debug shadow-no-share: none, and no process of the instance shares.
 static void shared_create(void) {
-    const char *setting = getenv("ELFRUN_SHADOW_SHARE");
     Instance *instance = &worker.instance.instance;
     KernelCodeShare *area = &worker.instance.shared->code_share;
-    if ((setting && !strcmp(setting, "0")) || !instance->hold_handle) return;
+    if (debug_option("shadow-no-share") || !instance->hold_handle) return;
     if (!shared_commit_index()) return;
     size_t size = SHARED_BANKS * (size_t)X86_SHARED_BANK_BYTES;
     shared.code_section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE | SEC_RESERVE,
@@ -1080,7 +1120,9 @@ static KernelHandoffFiles socket_handoff(const WindowsSnapshotView *view) {
 
 typedef struct {
     int32_t pid;        // the child's guest pid
-    uint32_t trace, stats, trace_mask;
+    uint32_t trace_mask;
+    uint32_t debug_count; // the debugging switches, each ended by a NUL
+    char debug[DEBUG_BYTES];
     GuestCpuModel cpu;
     X86InsnPolicy policy;
     uint64_t processes; // the process table's section, inherited (host/win32/children.h)
@@ -1115,10 +1157,11 @@ typedef struct {
 // the instance it joins.
 static int snapshot_worker(WindowsSnapshot *snapshot, ForkProcess *process, int32_t pid) {
     *process = (ForkProcess){
-        .pid = pid, .processes = (uintptr_t)windows_process_table_section(), .trace = (uint32_t)worker.trace,
-        .stats = (uint32_t)worker.stats, .cpu = worker.cpu, .policy = worker.policy,
+        .pid = pid, .processes = (uintptr_t)windows_process_table_section(),
+        .debug_count = debug_count, .cpu = worker.cpu, .policy = worker.policy,
         .trace_mask = linux_trace_mask(), .clock_offset = kernel_clock_offset_ns(),
     };
+    memcpy(process->debug, debug_text, sizeof(process->debug));
     int error = windows_mounts_inherit(&worker.mounts, snapshot, &process->mounts);
     if (!error) error = windows_snapshot_inherit(snapshot, windows_process_table_section());
     const char *broker = windows_broker_joined();
@@ -1424,8 +1467,6 @@ static const char *configure_egress(const char *setting, const char *dns) {
 // it joins as guest process process->pid. Returns NULL or what failed.
 static const char *restore_worker(const WindowsSnapshotView *view, const ForkProcess *process) {
     size_t size;
-    worker.trace = (int)process->trace;
-    worker.stats = (int)process->stats;
     linux_trace_set_mask(process->trace_mask);
     worker.cpu = process->cpu;
     worker.policy = process->policy;
@@ -1623,7 +1664,7 @@ static const GuestHost windows_host = {
 };
 
 static void dump_shadow_stats_if_enabled(void) {
-    if (worker.stats) x86_shadow_print_stats();
+    if (debug_option("shadow-stats")) x86_shadow_print_stats();
 }
 
 // Close guest files before the host process exits. The broker publishes the wait status
@@ -1790,12 +1831,12 @@ static int enter_guest(void) {
 
 // ---- Snapshots (core/snapshot/snapshot.h, refactor/11-snapshot.md) ----------------------------------------
 //
-// Taking one: the control channel (host/win32/control.h, `elfrun run --control NAME`) asks for it;
+// Taking one: the control channel (host/win32/control.h, `vmia run --name NAME`) asks for it;
 // core freezes every guest thread where it reaches the kernel (kernel_snapshot_take: the threads
 // park in handle_syscall and shadow_safe_point) and writes the snapshot, which goes back to the
-// client through the pipe; then the threads go on, or the process ends. Restoring one: `elfrun
-// run --restore FILE` continues a process this worker or the Linux worker froze, with its pid and
-// tids, and with this worker's standard streams, mounts (`--mount /=HOST_DIR` for a root that was a
+// client through the pipe; then the threads go on, or the process ends. Restoring one: `vmia
+// restore FILE` continues a process this worker or the Linux worker froze, with its pid and
+// tids, and with this worker's standard streams, mounts (`--root HOST_DIR` for a root that was a
 // host directory, `--remap`) and CPU in place of the ones it was taken with. Both need the shadow
 // engine, which steers a thread running guest code to a safe point and starts one at any
 // instruction. What is not the engine's, the channel and reading the snapshot, is shared with the
@@ -1818,7 +1859,7 @@ static const WindowsSnapshotProcess snapshot_process = {
     .proc = &worker.mounts.vfs.proc, .program = &worker.program, .cpu = &worker.cpu, .isa = &worker.policy.isa,
     .thread_state = thread_state};
 
-// Answers the control channel the launcher handed over (`--control`), once the process runs.
+// Answers the control channel the launcher handed over (`--name`), once the process runs.
 static int start_control(HANDLE pipe) {
     if (windows_snapshot_join(windows_process_table_section(), &snapshot_process, pipe != INVALID_HANDLE_VALUE))
         return reject("cannot join the session checkpoint coordinator");
@@ -2002,6 +2043,12 @@ int windows_run_fork(HANDLE section) {
     WindowsSnapshotView view;
     if (windows_snapshot_open(section, &view)) return reject("invalid fork snapshot");
     worker.share = WORKER_SHARE_JOIN; // the instance's banks, where its first process made them
+    // The parent's switches, before anything reads one.
+    size_t process_size;
+    const ForkProcess *settings = windows_snapshot_find(&view, PART_PROCESS, &process_size);
+    if (settings && process_size == sizeof(*settings) &&
+        set_debug_options(settings->debug, sizeof(settings->debug), settings->debug_count))
+        return reject("fork snapshot with malformed debugging switches");
     kernel_futex_init(&worker.futex);
     const ForkThread *thread;
     const char *failure = windows_image_set_page_size(&worker.image, &guest_abi_x86_64);
@@ -2042,9 +2089,17 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
 #ifdef ELF_RUNTIME_ENGINE_TEST
     SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
 #endif
-    worker.trace = options->trace && !strcmp(options->trace, "1");
+    // The switches first: everything after may read one.
+    char switches[DEBUG_BYTES];
+    size_t used = 0;
+    for (size_t index = 0; index < options->debugc; ++index) {
+        size_t length = strlen(options->debug[index]) + 1;
+        if (length > sizeof(switches) - used) return reject("too many debugging switches");
+        memcpy(switches + used, options->debug[index], length);
+        used += length;
+    }
+    if (set_debug_options(switches, used, (uint32_t)options->debugc)) return reject("unknown debugging switch");
     linux_trace_set_mask(linux_trace_parse_env(options->trace));
-    worker.stats = options->stats;
     // The instance's identity, which its process table keeps for the processes it starts.
     if (kernel_identity_setup(options->user, options->allow_setuid ? "1" : NULL))
         return reject("--user takes UID or UID:GID");
@@ -2067,9 +2122,9 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     int error = windows_image_open_program(&loader, options, &worker.kernel_files, &worker.mounts.vfs,
                                            &worker.program);
     if (error) {
-        char message[64];
-        snprintf(message, sizeof(message), "cannot run the guest program (Linux errno %d)", -error);
-        return reject(message);
+        char words[48];
+        fprintf(stderr, "vmia: cannot run %s: %s\n", options->argv[0], windows_image_open_failure(error, words));
+        return 125;
     }
     return start_guest(options);
 }

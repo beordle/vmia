@@ -22,7 +22,7 @@
 // runs on the thread-local storage of a host thread of the worker that never ends (the one that
 // starts it), so what the walk's C library calls write there stays valid. It is the worker's
 // child: when the worker is gone, the instance's broker, the host subreaper, adopts and reaps it.
-// It shows itself as "elfrun-keeper" (comm), and counts as a host process (RLIMIT_NPROC).
+// It shows itself as "vmia-keeper" (comm), and counts as a host process (RLIMIT_NPROC).
 
 #include "core/instance/instance.h"
 #include "core/task/task.h"

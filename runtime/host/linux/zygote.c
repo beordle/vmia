@@ -25,7 +25,7 @@ typedef struct {
 static int zygote_end = -1, worker_end = -1;
 
 static _Noreturn void fail(const char *message) {
-    fprintf(stderr, "elfrun-linux: zygote: %s: %s\n", message, strerror(errno));
+    fprintf(stderr, "vmia: zygote: %s: %s\n", message, strerror(errno));
     _exit(EXIT_ZYGOTE_FAILURE);
 }
 

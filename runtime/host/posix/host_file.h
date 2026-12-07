@@ -8,6 +8,7 @@
 // Calls that can wait in the host (read and write of streams, fsync) drop the process locks
 // through the KernelBlockHooks the file was opened with.
 
+#include "core/util/debug_options.h"
 #include "core/fd/fd_events.h"
 #include "core/fd/fd_table.h"
 #include "core/fd/files.h"
@@ -66,8 +67,9 @@ void host_stat_to_kernel(const struct stat *host, KernelStat *out);
 //   host_owner_apply_at: what *status, the host's stat of the file, says once its record applies.
 //   host_owner_chown_at: the file's owner, group and mode (07777) become these (KernelFsOps.chown).
 //   host_owner_chmod_at: the file's mode changed to `mode`; its record follows.
-// ELFRUN_TEST_HOOKS=owner-unsupported makes the host keep no records, as a file system without
+// --debug test-owner-unsupported makes the host keep no records, as a file system without
 // extended attributes.
+extern const DebugOptionInfo host_file_debug_options[];
 void host_owner_apply_at(int dir, const char *name, int nofollow, KernelStat *status);
 int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, uint32_t gid, uint32_t mode);
 void host_owner_chmod_at(int dir, const char *name, int nofollow, uint32_t mode);

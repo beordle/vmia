@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_WINDOWS_DIR_FS_H
 
 // A Windows directory as a guest file system (KernelFsOps, core/fs/fs.h): a host directory mounted
-// into the guest (ELFRUN_MOUNT), or its root file system. What host/posix/dir_fs.h is on a POSIX
+// into the guest (-v), or its root file system (--root). What host/posix/dir_fs.h is on a POSIX
 // host.
 //
 // Paths are walked one component at a time with NtCreateFile relative to a directory handle, so

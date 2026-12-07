@@ -6,11 +6,13 @@
 // filter ends the process with SIGSYS before the kernel acts on one. It holds for every thread,
 // those running and those started later, and for every process forked from them.
 //
-// ELFRUN_UNSAFE_NO_SECCOMP=1 leaves the filter out, for debugging the worker under tools that
+// --debug no-seccomp leaves the filter out, for debugging the worker under tools that
 // need what it refuses. It is unsafe: nothing then stops a guest that escapes translation from
 // using the host kernel's 32-bit system calls.
 // Rosetta also runs without the filter when the translation layer rejects seccomp itself.
 #pragma once
+
+#include "core/util/debug_options.h"
 
 // Installs the filter on every thread of the process. The instance's broker installs it once,
 // before it forks the instance's first process (host/linux/broker.h): every process of the
@@ -18,3 +20,6 @@
 // start, before any guest code runs. Returns 0 when installed or skipped as above, or -1 on
 // other errors (errno set).
 int linux_syscall_filter_install(void);
+
+// The filter's debugging switch (core/util/debug_options.h).
+extern const DebugOptionInfo linux_syscall_filter_debug_options[];
