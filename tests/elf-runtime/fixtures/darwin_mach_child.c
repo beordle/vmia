@@ -348,6 +348,8 @@ static int verify_sandbox_apply_validation(void) {
 static const char blocked_service[] = "org.vmia.sandbox.blocked";
 static const char allowed_service[] = "org.vmia.sandbox.allowed";
 static const char blocked_local[] = "org.vmia.sandbox.local";
+static const char platform_service[] = "org.vmia.sandbox.platform";
+static const char nonplatform_service[] = "org.vmia.sandbox.nonplatform";
 
 // The Apple compiler adds implicit rules for these three guest operations.
 #define MACH_ONLY_POLICY "(version 1) (allow default) (allow file-write-setugid job-creation system-kas-info)"
@@ -356,6 +358,8 @@ static int verify_sandbox_queries(pid_t pid) {
     return sandbox_check(pid, NULL, 0) != 1 ||
            sandbox_check(pid, "mach-lookup", 2, blocked_service) != 1 ||
            sandbox_check(pid, "mach-lookup", 2, allowed_service) != 0 ||
+           sandbox_check(pid, "mach-lookup", 2, platform_service) != 1 ||
+           sandbox_check(pid, "mach-lookup", 2, nonplatform_service) != 1 ||
            sandbox_check(pid, "mach-register", 2, blocked_service) != 0 ||
            sandbox_check(pid, "mach-register", 2, allowed_service) != 1 ||
            sandbox_check(pid, "mach-register", 3, allowed_service) != 0 ||
@@ -366,6 +370,8 @@ static int verify_sandbox_queries(pid_t pid) {
 static int verify_sandbox_lookup(void) {
     mach_port_t port;
     return bootstrap_look_up(bootstrap_port, blocked_service, &port) != BOOTSTRAP_NOT_PRIVILEGED ||
+           bootstrap_look_up(bootstrap_port, platform_service, &port) != BOOTSTRAP_NOT_PRIVILEGED ||
+           bootstrap_look_up(bootstrap_port, nonplatform_service, &port) != BOOTSTRAP_NOT_PRIVILEGED ||
            bootstrap_look_up(bootstrap_port, allowed_service, &port) != BOOTSTRAP_UNKNOWN_SERVICE;
 }
 
@@ -394,6 +400,11 @@ static int verify_sandbox_enforcement(const char *path) {
     if (!compile_profile || !apply_profile || !free_profile) return 1;
     static const char source[] = MACH_ONLY_POLICY
         " (disable-callouts)"
+        " (deny mach-lookup (global-name \"org.vmia.sandbox.platform\" \"org.vmia.sandbox.nonplatform\"))"
+        " (allow mach-lookup (require-all (global-name \"org.vmia.sandbox.platform\")"
+        " (process-attribute is-platform-binary)))"
+        " (allow mach-lookup (require-all (global-name \"org.vmia.sandbox.nonplatform\")"
+        " (require-not (process-attribute is-platform-binary))))"
         " (deny mach-lookup (global-name \"org.vmia.sandbox.blocked\"))"
         " (deny mach-register (global-name \"org.vmia.sandbox.allowed\") (local-name \"org.vmia.sandbox.local\"))";
     char *error = NULL;

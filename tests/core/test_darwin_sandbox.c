@@ -226,8 +226,39 @@ static void check_path_groups(void) {
     CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/sample/segment"), -LINUX_EINVAL);
 }
 
+static void check_platform_attribute(void) {
+    enum { NODE_OFFSET = 408, PROCESS_ATTRIBUTE = 43, IS_PLATFORM_BINARY = 4 };
+    uint8_t bytes[NODE_OFFSET + 24] = {[2] = 3, [4] = 195};
+    for (unsigned i = 0; i < bytes[4]; ++i) bytes[16 + 2 * i] = 1;
+    bytes[16 + 2 * DARWIN_SANDBOX_MACH_LOOKUP] = 0;
+    uint8_t *node = bytes + NODE_OFFSET;
+    const uint8_t nodes[24] = {
+        0, PROCESS_ATTRIBUTE, IS_PLATFORM_BINARY, 0, 1, 0, 2, 0,
+        1, 0, 0, 0, 0, 0, 0, 0,
+        1, 5, 0, 0, 0, 0, 0, 0,
+    };
+    memcpy(node, nodes, sizeof(nodes));
+    DarwinSandboxProfile profile;
+    CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    const unsigned op = DARWIN_SANDBOX_MACH_LOOKUP, filter = DARWIN_SANDBOX_NAME_GLOBAL;
+    CHECK_EQ(darwin_sandbox_mach_decision(&profile, op, filter, "svc", DARWIN_SANDBOX_PLATFORM), 0);
+    CHECK_EQ(darwin_sandbox_mach_decision(&profile, op, filter, "svc", DARWIN_SANDBOX_NONPLATFORM), 1);
+    CHECK_EQ(darwin_sandbox_mach_decision(&profile, op, filter, "svc", DARWIN_SANDBOX_PLATFORM_UNKNOWN),
+             -LINUX_EOPNOTSUPP);
+    node[4] = 2;
+    node[6] = 1;
+    CHECK_EQ(darwin_sandbox_mach_decision(&profile, op, filter, "svc", DARWIN_SANDBOX_PLATFORM_UNKNOWN),
+             -LINUX_EOPNOTSUPP);
+    node[4] = 1;
+    CHECK_EQ(darwin_sandbox_mach_decision(&profile, op, filter, "svc", DARWIN_SANDBOX_PLATFORM_UNKNOWN), 0);
+    node[2] = 5;
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+}
+
 int main(void) {
     check_admission();
+    check_platform_attribute();
     check_sysctl_write();
     check_path();
     check_wide_alternative();
