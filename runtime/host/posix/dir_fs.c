@@ -35,6 +35,7 @@ static int failure(void) { return -linux_errno_from_posix(errno); }
 #define OPEN_WAITS(flags) 1
 #endif
 
+#if defined(SYS_openat) || defined(__linux__)
 // After a waiting open that a signal ended (EINTR): whether what `path` names is a file whose open
 // waits, so that Linux's would end with EINTR too. A signal may end the call before it begins,
 // whatever the file; Linux's open of a regular file or a directory does not wait and is not ended,
@@ -45,6 +46,7 @@ static int open_interrupted(int dir, const char *path) {
     errno = EINTR;
     return waits;
 }
+#endif
 
 // openat, as a call that may wait; where the host's headers number no openat, as the C library's.
 static int open_at(int dir, const char *path, int flags, mode_t mode) {
