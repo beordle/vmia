@@ -66,7 +66,8 @@ static int64_t signalfd_read(void *object, void *buffer, size_t size, unsigned o
     LinuxSignalfdSiginfo info;
     while (count < most && ((reader && kernel_signal_queue_take(&reader->pending, mask, &info)) ||
                             kernel_signal_queue_take(&signalfd->process->shared_pending, mask, &info))) {
-        kernel_timer_taken(signalfd->process, &info); // a POSIX timer's: what its timer missed
+        // A POSIX timer's: what its timer missed; one of a setting it no longer has is dropped.
+        if (!kernel_timer_taken(signalfd->process, &info)) continue;
         // signalfd projects the siginfo union by signal number and code, even
         // when a custom child exit signal carries a child payload.
         if (info.child_event) {

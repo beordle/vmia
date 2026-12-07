@@ -142,7 +142,9 @@ typedef struct {
     uint64_t ssi_call_addr;
     uint32_t ssi_arch;
     uint8_t  child_event; // internal: child payload for an exit signal other than SIGCHLD
-    uint8_t  pad[27];
+    uint8_t  pad1[3];
+    uint32_t timer_arming; // internal: the setting of the POSIX timer that posted it (si_sys_private)
+    uint8_t  pad[20];
 } LinuxSignalfdSiginfo;
 _Static_assert(sizeof(LinuxSignalfdSiginfo) == 128, "Linux signalfd_siginfo size");
 
