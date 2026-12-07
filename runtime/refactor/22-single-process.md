@@ -527,7 +527,7 @@ core 和登记不看寄存器。架构相关的全在引擎里：
 | `/proc/self` | pid、fd、cwd、`maps`、`auxv` 经当前线程（`kernel_current`）找到自己的进程；`exe`：vfs 是为根进程建的，根进程用打开的可执行文件，别的进程用它在进程表里公布的路径（和别的宿主进程里的进程一样，路径超过 256 字节时没有） |
 | 进程表里的宿主标识 | 每个 guest 进程的 `host` 都是同一个宿主 pid；`kernel_ptable_pid_of_host` 只用来翻译实例外发送者的 pid，对它们没有歧义 |
 | 对象和 unix socket 的持有者（`KernelProcessTable.self`） | 宿主进程的根进程的 pid，和 vfork 子进程一样按宿主进程记：打开文件描述在宿主进程里引用计数，最后一个引用关掉时才放下持有；共享映射的持有按宿主进程里映射它的内存计（`KernelObjects.mappings`，`kernel_objects_listed`/`kernel_objects_unlisted`），最后一个内存解除映射时才放下。还没处理的：tmpfs 节点的"可写映射"标记（`mapping_writable`）按持有者记，一个进程解除可写映射会清掉它，即使另一个进程还有 |
-| keeper、broker 的 watch、zygote | 宿主进程级，多进程时只有根进程的；多进程不起 zygote（execve 不再需要它） |
+| keeper、broker 的 watch、zygote | 宿主进程级。多进程时 broker 不是另一个宿主进程，而是这个宿主进程里的一个线程（13-broker.md 第 13 节：broker 是一个角色，core 里一份实现，进程或线程两种传输），所以没有 watch；也不起 keeper（宿主进程结束时没有别的进程要等它留下的 robust futex）和 zygote（execve 不再需要它）。一个实例就是一个宿主进程 |
 | vDSO 时钟页的刷新（`core/task/vdso.c` 的 keeper） | 宿主进程级，一次只管一个进程的页（最后装入程序的那个）；它的进程结束时放开（`guest_vdso_clock_detach`）。别的进程的页不再刷新，时钟照着页里已有的参数走（已知差别：长时间运行时不再校正漂移） |
 
 ### 15.7 每个宿主要实现的
