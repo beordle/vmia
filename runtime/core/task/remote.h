@@ -2,8 +2,9 @@
 #define VMIA_CORE_REMOTE_H
 
 // Requests to another process of the instance (refactor/32-ptrace.md, 3.3): its memory read or
-// written, whether it runs or not (process_vm_readv, process_vm_writev, PTRACE_PEEK*), and what a
-// thread stopped for its tracer answers itself (its registers: core/task/ptrace.c). Another process
+// written, whether it runs or not (process_vm_readv, process_vm_writev, PTRACE_PEEK* and POKE*,
+// /proc/PID/mem), and what a thread stopped for its tracer answers itself (its registers:
+// core/task/ptrace.c). Another process
 // is another host process, whose memory only it can reach: the relay thread of that host process
 // (kernel_signal_relay) answers memory requests, under its address space's read lock, as Linux's
 // access_process_vm reads a running process's memory beside its threads. The request is a record of
@@ -18,11 +19,12 @@
 struct KernelTask;
 struct KernelProcess;
 
-// What a request asks (KernelRemoteRequest.op). The relay answers the first two; the others are
+// What a request asks (KernelRemoteRequest.op). The relay answers the memory ones; the others are
 // the stopped thread's (core/task/ptrace.c).
 enum {
-    KERNEL_REMOTE_READ = 1, // `size` bytes at `address`: as many as can be read from there
-    KERNEL_REMOTE_WRITE,    // the input to `address`: as many as can be written there
+    KERNEL_REMOTE_READ = 1,   // `length` bytes at `address`: as many as can be read from there
+    KERNEL_REMOTE_WRITE,      // the input to `address`: as many as the guest may write there
+    KERNEL_REMOTE_FORCE_WRITE, // as a debugger writes (FOLL_FORCE): its code too
     KERNEL_REMOTE_THREAD_OPS = 16,
 };
 
@@ -35,13 +37,17 @@ int64_t kernel_remote_call(struct KernelTask *task, KernelRemoteRequest *request
                            void *output, size_t capacity);
 
 // `size` bytes of process `pid`'s memory (its canonical pid) at `address`, to or from `buffer` in
-// this process: the bytes done, which stop at the first that cannot be, or a negative Linux errno.
-// A process's own memory is copied directly.
-int64_t kernel_remote_read(struct KernelTask *task, int32_t pid, uint64_t address, void *buffer, size_t size);
-int64_t kernel_remote_write(struct KernelTask *task, int32_t pid, uint64_t address, const void *buffer, size_t size);
+// this process: the bytes done, which stop at the first that cannot be, or a negative Linux errno
+// (-ESRCH: no such process, or `space`, when not 0, is no longer its address space:
+// kernel_ptable_space). A process's own memory is copied directly. A write with `force` writes what
+// the guest may not (its code), as Linux's FOLL_FORCE.
+int64_t kernel_remote_read(struct KernelTask *task, int32_t pid, uint32_t space, uint64_t address, void *buffer,
+                           size_t size);
+int64_t kernel_remote_write(struct KernelTask *task, int32_t pid, uint32_t space, uint64_t address,
+                            const void *buffer, size_t size, int force);
 
 // The relay of `process`'s host process (`relay`, its stand-in task, holding the SIGNAL class's
-// locks): answers the memory requests made of it.
+// locks, or the host's lock): answers the memory requests made of it.
 void kernel_remote_serve(struct KernelProcess *process, struct KernelTask *relay);
 
 // process_vm_readv and process_vm_writev (`write`).

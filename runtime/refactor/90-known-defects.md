@@ -187,7 +187,7 @@ Rosetta worker 和 AArch64 worker 一样是实例的进程，内核层同为 `ho
 
 | 问题 | 位置 | 处理 |
 | --- | --- | --- |
-| `ptrace` 只到第 2 步：跟踪关系、信号投递停止、等待、读写寄存器和内存，`process_vm_readv/writev`（`core/task/ptrace.c`、`core/task/remote.c`，所有 worker 共用）；系统调用停止、事件、单步、调试寄存器、`NT_X86_XSTATE` 返回 `EIO`，`/proc/PID/mem` 未做 | `core/task/ptrace.c` | 32-ptrace.md 第 5 节的第 3、4 步 |
+| `ptrace` 只到第 2 步：跟踪关系、信号投递停止、等待、读写寄存器和内存，`process_vm_readv/writev`、`/proc/PID/mem`（`core/task/ptrace.c`、`core/task/remote.c`、`core/fs/proc_mem.c`，所有 worker 共用）；系统调用停止、事件、单步、调试寄存器、`NT_X86_XSTATE` 返回 `EIO`；`/proc/PID/mem` 读不了 `PROT_NONE` 的页（`EIO`），fork 后位置不与父进程共享 | `core/task/ptrace.c` | 32-ptrace.md 第 5 节的第 3、4 步 |
 | 不能保存、恢复快照（`--restore` 拒绝） | `worker/darwin_x86_64.c` | 接 `core/snapshot` |
 | 一个进程锁包住每个系统调用（`KERNEL_LOCKS_HOST`，与 AArch64 worker 相同），原来是细粒度锁 | `host/darwin/darwin_guest.c` | `darwin_guest.c` 改用 `KERNEL_LOCKS_FINE` 时两个 worker 一起改 |
 | `/proc/PID/task/TID/stat` 的线程 CPU 时间和 `RUSAGE_THREAD` 不再按线程计 | `host/darwin/darwin_guest.c` | 把原 Rosetta worker 的 Mach 线程计时移进 `darwin_guest.c` |
