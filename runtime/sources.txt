@@ -277,6 +277,7 @@ arch/x86_64/window.c
 [macos-guest]
 host/darwin/checkpoint_memory.c
 host/darwin/window_memory.c
+host/darwin/guest_advice.c
 host/darwin/darwin_guest.c
 host/darwin/instance_shared.c
 host/darwin/darwin_file.c

@@ -7,6 +7,7 @@
 // a mapping (core's mremap maps, copies and unmaps instead, as on the checkpoint reservation).
 
 #include "window_memory.h"
+#include "guest_advice.h"
 #include "core/errno_map.h"
 
 #include <errno.h>
@@ -123,17 +124,27 @@ static int map_piece(void *host, uint64_t guest, uint64_t size, void *context) {
                ? -linux_errno_from_posix(errno) : 0;
 }
 
-// [start, start + size) mapped as mmap(2) maps, piece by piece, its chunks given slots first.
+// [start, start + size) mapped as mmap(2) maps, piece by piece, its chunks given slots first; a
+// private file mapping's file kept for madvise (guest_advice.h).
 static int map_range(uint64_t start, uint64_t size, int protection, int flags, int fd, off_t offset) {
     int error = guest_window_give_slots(&window, start, size);
     if (error) return error;
     MapPiece map = {protection, flags, fd, offset, start};
-    return guest_window_each_piece(&window.view, start, size, map_piece, &map);
+    error = guest_window_each_piece(&window.view, start, size, map_piece, &map);
+    if (!error) error = darwin_advice_mapped(start, size, fd, !(flags & MAP_SHARED), (uint64_t)offset);
+    if (error) darwin_advice_unmapped(start, size);
+    return error;
 }
 
 static int unmap_piece(void *host, uint64_t guest, uint64_t size, void *context) {
     (void)guest, (void)context;
     return reserve(host, (size_t)size);
+}
+
+// [start, start + size) reserved again.
+static int unmap_range(uint64_t start, uint64_t size) {
+    darwin_advice_unmapped(start, size);
+    return guest_window_each_piece(&window.view, start, size, unmap_piece, NULL);
 }
 
 static int protect_piece(void *host, uint64_t guest, uint64_t size, void *context) {
@@ -179,7 +190,7 @@ void *darwin_window_map(uint64_t hint, size_t size, int protection, int flags, i
 }
 
 int darwin_window_unmap(uint64_t guest, size_t size) {
-    return guest_window_each_piece(&window.view, guest, size, unmap_piece, NULL) ? -1 : 0; // errno the host's
+    return unmap_range(guest, size) ? -1 : 0; // errno the host's
 }
 
 void darwin_window_reset(const GuestMemory *memory) {
@@ -199,7 +210,7 @@ static int window_map(const MmSpace *space, uint64_t start, uint64_t size, unsig
 
 static int window_unmap(const MmSpace *space, uint64_t start, uint64_t size) {
     (void)space;
-    return guest_window_each_piece(&window.view, start, size, unmap_piece, NULL);
+    return unmap_range(start, size);
 }
 
 static int window_protect(const MmSpace *space, uint64_t start, uint64_t size, unsigned access) {
@@ -213,8 +224,13 @@ static int window_sync(const MmSpace *space, uint64_t start, uint64_t size, uint
     return guest_window_each_piece(&window.view, start, size, sync_piece, &flags);
 }
 
+static int window_advise(const MmSpace *space, uint64_t start, uint64_t size, uint64_t advice) {
+    return darwin_advice_advise(&window.view, space, start, size, advice);
+}
+
 MmSpace darwin_window_space(GuestMemory *memory) {
-    static const MmHost host = {.map = window_map, .unmap = window_unmap, .protect = window_protect, .sync = window_sync};
+    static const MmHost host = {.map = window_map, .unmap = window_unmap, .protect = window_protect,
+                                .advise = window_advise, .sync = window_sync};
     return (MmSpace){.memory = memory, .low = WINDOW_LOW, .high = high, .use_window_arena = 1,
                      .arena_end = guest_window_chunked(&window.view) ? window.arena_end : 0, .host = &host};
 }
