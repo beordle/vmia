@@ -645,4 +645,6 @@ const KernelFsOps kernel_tracefs_ops = {
     .open = tracefs_open, .stat = tracefs_stat, .statfs = tracefs_statfs,
     .node_of = tracefs_node_of, .describe = kernel_generated_describe,
     .node_release = kernel_generated_node_release, .snapshot = tracefs_snapshot,
+    // Stateless: every file is made from the system call table as it is opened.
+    .concurrent = 1,
 };
