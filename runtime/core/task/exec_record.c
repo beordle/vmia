@@ -12,6 +12,7 @@
 #include "core/fd/sys_file.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
+#include "core/task/pidfd.h"
 #include "core/task/signalfd.h"
 #include "core/task/vfork.h"
 
@@ -44,6 +45,7 @@ enum {
     FILE_FIFO,        // a shared FIFO endpoint: u32 index, u32 generation
     FILE_SOCKET,      // a native socket: u32 packet index, then the guest socket state
     FILE_STATUS,      // a shared file (KernelFileOps.share): u32 maker, u32 mount, u32 index, u32 generation, u64 identity
+    FILE_PIDFD,       // a pidfd (core/task/pidfd.h): i32 pid, u64 identity, u32 flags
 };
 
 static int emit(void *context, const void *data, size_t size) {
@@ -152,6 +154,10 @@ static int put_file(KernelHandoff *handoff, const KernelFiles *files, const Gues
             snapshot_put_u32(out, id.generation);
             return result;
         }
+    }
+    if (kernel_pidfd_is_resource(resource)) {
+        snapshot_put_u32(out, FILE_PIDFD);
+        return kernel_pidfd_handoff_put(resource, out);
     }
     if (!kernel_tmpfs_file_identity(resource, mount, sizeof(mount), &ino, &offset, &open_flags)) {
         snapshot_put_u32(out, FILE_TMPFS);
@@ -283,6 +289,8 @@ static int get_file(SnapshotReader *in, KernelFiles *files, KernelProcess *proce
     }
     case FILE_SIGNALFD:
         return process ? kernel_signalfd_handoff_get(process, in, out) : -LINUX_EINVAL;
+    case FILE_PIDFD:
+        return kernel_pidfd_handoff_get(instance, in, out);
     case FILE_STATUS: {
         KernelSharedFile shared;
         shared.maker = snapshot_get_u32(in);

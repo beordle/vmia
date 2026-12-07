@@ -186,6 +186,8 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 291: name = "statx"; cat = TRACE_CAT_FS; break;
         case 293: name = "rseq"; cat = TRACE_CAT_PROC; break;
         case 425: name = "io_uring_setup"; cat = TRACE_CAT_SYNC; break;
+        case 424: name = "pidfd_send_signal"; cat = TRACE_CAT_SIG; break;
+        case 434: name = "pidfd_open"; cat = TRACE_CAT_PROC; break;
         case 435: name = "clone3"; cat = TRACE_CAT_PROC; break;
         case 436: name = "close_range"; cat = TRACE_CAT_FS; break;
         case 437: name = "openat2"; cat = TRACE_CAT_FS; break;
@@ -356,6 +358,8 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 332: name = "statx"; cat = TRACE_CAT_FS; break;
         case 334: name = "rseq"; cat = TRACE_CAT_PROC; break;
         case 425: name = "io_uring_setup"; cat = TRACE_CAT_SYNC; break;
+        case 424: name = "pidfd_send_signal"; cat = TRACE_CAT_SIG; break;
+        case 434: name = "pidfd_open"; cat = TRACE_CAT_PROC; break;
         case 435: name = "clone3"; cat = TRACE_CAT_PROC; break;
         case 436: name = "close_range"; cat = TRACE_CAT_FS; break;
         case 437: name = "openat2"; cat = TRACE_CAT_FS; break;

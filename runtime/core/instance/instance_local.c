@@ -85,7 +85,8 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     *local = (KernelLocalInstance){
         .instance = {.processes = &local->processes, .loopback = local_loopback, .dns_map = &local->dns_map,
                      .channels = &local->channels, .mounts = &shared->mounts, .fuse = &shared->fuse,
-                     .unix_sockets = &local->unix_sockets, .wake = &local->wake, .keepers = &shared->keepers,
+                     .unix_sockets = &local->unix_sockets, .wake = &local->wake,
+                     .process_exits = &shared->process_exits, .keepers = &shared->keepers,
                      .leases = &shared->leases, .dcache = &shared->dcache,
                      .tmpfs = &shared->tmpfs, .tmpfs_rights_views = local->tmpfs_rights_views,
                      .sysv = &shared->sysv,
@@ -236,6 +237,7 @@ int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int statu
     kernel_shared_fifo_reap(instance);
     kernel_instance_file_locks_reap(instance, 0); // OFD locks follow their description's last reference
     if (instance->events) kernel_wake_notify(instance->wake, &instance->events->changed, GUEST_EVENT_IN);
+    if (instance->process_exits) kernel_wake_notify(instance->wake, instance->process_exits, GUEST_EVENT_IN);
     if (instance->wake) kernel_wake_process_gone(instance->wake->area, pid);
     return pid;
 }

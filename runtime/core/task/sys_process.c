@@ -9,11 +9,14 @@
 #include "core/task/sys_exec.h"
 #include "core/task/sys_task.h"
 #include "core/fd/sys_file.h"
+#include "core/fd/fd_events.h"
+#include "core/task/pidfd.h"
+#include "core/task/vfork.h"
 
 #include <stdlib.h>
 #include <string.h>
 
-enum { LINUX_SIGCHLD = 17, LINUX_P_ALL = 0, LINUX_P_PID = 1, LINUX_P_PGID = 2, RUSAGE_WORDS = 18 };
+enum { LINUX_SIGCHLD = 17, LINUX_P_ALL = 0, LINUX_P_PID = 1, LINUX_P_PGID = 2, LINUX_P_PIDFD = 3, RUSAGE_WORDS = 18 };
 
 KernelProcessTable *kernel_process_table(const KernelProcess *process) {
     return process && process->instance && !process->host_process_control ? process->instance->processes : NULL;
@@ -59,7 +62,18 @@ static void store_tid(const GuestMemory *memory, uint64_t address, int32_t tid) 
     __atomic_store_n((uint32_t *)guest_memory_data(memory, address), (uint32_t)tid, __ATOMIC_RELEASE);
 }
 
-int64_t kernel_clone_task(KernelTask *task, const KernelCloneArgs *request, int kind,
+// CLONE_PIDFD: a pidfd of the child `id` in `files`, before the child exists, so that a clone that
+// cannot have one fails; the child does not keep it (KERNEL_PIDFD_CLONING). The descriptor, or a
+// negative errno.
+static int clone_pidfd(KernelProcess *process, KernelProcessTable *table, GuestFdTable *files, int32_t id) {
+    KernelPidRecord child;
+    GuestFdResource resource;
+    int error = kernel_ptable_get(table, id, &child);
+    if (!error) error = kernel_pidfd_create(process->instance, id, child.identity, KERNEL_PIDFD_CLONING, &resource);
+    return error ? error : guest_fd_add(files, resource, GUEST_FD_CLOEXEC);
+}
+
+int64_t kernel_clone_task(KernelTask *task, GuestFdTable *files, const KernelCloneArgs *request, int kind,
                           int64_t (*create)(KernelTask *task, int kind, const uint64_t args[6], void *context),
                           void *context) {
     KernelProcess *process = task->process;
@@ -80,18 +94,34 @@ int64_t kernel_clone_task(KernelTask *task, const KernelCloneArgs *request, int 
         error = kernel_ptable_new_user_namespace(table, id, &child);
     }
     if (!error && (flags & KERNEL_CLONE_NEWPID)) error = kernel_ptable_new_pid_namespace(table, id, process->pid);
+    int pidfd = -1;
+    if (!error && (flags & KERNEL_CLONE_PIDFD)) {
+        pidfd = clone_pidfd(process, table, files, id);
+        if (pidfd < 0) error = pidfd;
+    }
     const uint64_t args[6] = {flags, request->stack, request->parent_tid, request->child_tid, request->tls,
                               (uint64_t)id};
     int64_t made = error ? error : create(task, kind, args, context);
     if (made < 0) {
+        if (pidfd >= 0) guest_fd_close(files, pidfd);
         if (thread) kernel_ptable_remove_thread(table, id);
         else kernel_ptable_discard(table, id);
         return made;
     }
     if (!thread && made == 0 && !(flags & KERNEL_CLONE_VM)) {
-        // The fork child, which kernel_process_forked made `id` already.
+        // The fork child, which kernel_process_forked made `id` already. Its copy of the pidfd
+        // closed as it learned of the fork (KERNEL_PIDFD_CLONING).
         if (flags & KERNEL_CLONE_CHILD_SETTID) store_tid(memory, request->child_tid, (int32_t)kernel_gettid(task));
         return 0;
+    }
+    if (pidfd >= 0) {
+        kernel_pidfd_cloned(guest_fd_get(files, pidfd));
+        // A vfork child runs now, with a copy of the table unless CLONE_FILES shares it.
+        KernelVforkChild *child = (flags & KERNEL_CLONE_VM) ? kernel_vfork_child(task->process) : NULL;
+        if (child && child->host.files != files) guest_fd_close(child->host.files, pidfd);
+        // The parent's word, written once the child's memory is its own, as Linux writes it: a fork
+        // child finds the word as it was (kernel_clone_guest checked that it can be written).
+        store_tid(memory, request->pidfd, pidfd);
     }
     int32_t visible = kernel_ptable_pid_visible(table, process->pid, id);
     if (thread) {
@@ -158,6 +188,10 @@ void kernel_process_exit(KernelProcess *process, int32_t status) {
         kernel_instance_file_locks_reap(process->instance, process->pid);
         kernel_sysv_process_exit(process->instance, process->pid);
         kernel_ptable_exit(table, process->pid, status);
+        // Its pidfds are readable now, in every process of the instance (core/task/pidfd.h).
+        Instance *instance = process->instance;
+        if (instance->wake && instance->process_exits)
+            kernel_wake_notify(instance->wake, instance->process_exits, GUEST_EVENT_IN);
     }
 }
 
@@ -304,7 +338,21 @@ int64_t kernel_wait4(KernelTask *task, const uint64_t args[6]) {
     return found <= 0 ? found : kernel_wait4_output(process->memory, args[1], args[3], &got);
 }
 
-int64_t kernel_waitid(KernelTask *task, const uint64_t args[6]) {
+// P_PIDFD: the child the pidfd `fd` names, as the caller sees it. A nonblocking pidfd waits as
+// WNOHANG does (*nonblock).
+static int pidfd_selector(KernelProcess *process, const GuestFdTable *files, int32_t fd, KernelWaitSelector *selector,
+                          int *nonblock) {
+    if (fd < 0) return -LINUX_EINVAL;
+    int32_t pid;
+    int error = kernel_pidfd_target(files, fd, &pid, nonblock);
+    if (error) return error;
+    int32_t visible = pid ? kernel_ptable_pid_visible(kernel_cred_table(process), process->pid, pid) : 0;
+    if (!visible) return -LINUX_ECHILD; // reaped, or not in the caller's namespace: no child of it
+    *selector = (KernelWaitSelector){KERNEL_WAIT_PID, visible};
+    return 0;
+}
+
+int64_t kernel_waitid(KernelTask *task, const GuestFdTable *files, const uint64_t args[6]) {
     KernelProcess *process = task->process;
     int32_t id = (int32_t)args[1];
     int options = (int)args[3];
@@ -313,11 +361,16 @@ int64_t kernel_waitid(KernelTask *task, const uint64_t args[6]) {
         return -LINUX_EINVAL;
     if (!(options & (KERNEL_WEXITED | KERNEL_WUNTRACED | KERNEL_WCONTINUED))) return -LINUX_EINVAL;
     KernelWaitSelector selector;
-    int error = kernel_waitid_selector(args[0], id, &selector);
+    int nonblock = 0;
+    int error = args[0] == LINUX_P_PIDFD ? pidfd_selector(process, files, id, &selector, &nonblock)
+                                         : kernel_waitid_selector(args[0], id, &selector);
     if (error) return error;
     KernelWaitResult got;
     int32_t caller = options & KERNEL_WNOTHREAD ? task->tid : process->pid;
-    int32_t found = kernel_ptable_wait(kernel_cred_table(process), task, caller, selector, options, &got);
+    int32_t found = kernel_ptable_wait(kernel_cred_table(process), task, caller, selector,
+                                       nonblock ? options | KERNEL_WNOHANG : options, &got);
+    // A nonblocking pidfd's child not ready yet, where the caller did not ask for WNOHANG itself.
+    if (!found && nonblock && !(options & KERNEL_WNOHANG)) return -LINUX_EAGAIN;
     return found < 0 ? found : kernel_waitid_output(process->memory, args[2], args[4], found ? &got : NULL);
 }
 
