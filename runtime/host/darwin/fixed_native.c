@@ -655,7 +655,13 @@ static void trace_kevents(uint64_t address, uint64_t count) {
         if (event.filter == -5)
             dprintf(engine.diagnostic_fd, "elfrun kevent proc pid=%llu flags=%#x notes=%#x status=%lld worker=%d\n",
                     (unsigned long long)event.ident, event.flags, event.fflags, (long long)event.data, getpid());
-        if (event.filter != -8 || event.fflags || event.ext[1] < sizeof(DarwinMachHeader)) continue;
+        if (event.filter != -8) continue;
+        if (event.fflags)
+            dprintf(engine.diagnostic_fd,
+                    "elfrun kevent Mach status=%#x port=%llu flags=%#x size=%llu worker=%d\n",
+                    event.fflags, (unsigned long long)event.ident, event.flags,
+                    (unsigned long long)event.ext[1], getpid());
+        if (event.fflags || event.ext[1] < sizeof(DarwinMachHeader)) continue;
         DarwinMachHeader header;
         if (guest_copy_in(engine.memory, event.ext[0], &header, sizeof(header))) continue;
         dprintf(engine.diagnostic_fd, "elfrun kevent Mach delivery id=%#x port=%u reply=%u size=%u worker=%d\n",
