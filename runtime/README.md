@@ -23,7 +23,7 @@ elfrun boot-darwin --rootfs /path/to/macos-rootfs
 
 Pass a mounted macOS root with its matching dyld cache and system files. On the validation Mac, `/` selects its installed macOS root. The launcher mounts the root read-only, creates a temporary upper layer, and loads the supplied root's original `/sbin/launchd` as PID 1 in the VMIA core. Ctrl+C stops the instance and removes its temporary layer.
 
-Use `ELFRUN_TRACE=1` to trace guest system calls and child program loads. Original services including `UserEventAgent` and `configd` reach launchd's running state. Sustaining the service set still requires additional Darwin IPC and I/O policy support.
+Use `ELFRUN_TRACE=1` to trace guest system calls and child program loads. On the installed macOS root, `com.apple.nfsconf` ran the original `/sbin/mount_nfs configupdate` and exited successfully. The original `syslogd` activated `com.apple.system.logger`. Some daemons still exit during initialization. The original WindowServer's service definition loads, and starting its executable remains unverified.
 
 ## Native macOS x86-64 worker
 
