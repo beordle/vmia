@@ -49,6 +49,7 @@ host/linux/shadow_x86_64.c self_mem host  /proc/self/mem, the view that write_gu
 host/linux/signals.c async_task process  the task the process's asynchronous signals run as
 host/linux/signals.c async_watch process  the thread that takes the process's asynchronous signals
 host/linux/signals.c host process  the process whose signals these are (LinuxSignalsHost)
+host/linux/window_memory.c window_host host  what guest windows ask of this host (its page size, read once)
 host/linux/zygote.c start host  the zygote's start of a worker
 host/linux/zygote.c worker_end host  the zygote's pipe ends
 host/linux/zygote.c zygote_end host  the zygote's pipe ends

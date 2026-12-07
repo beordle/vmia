@@ -19,23 +19,17 @@
 #include "../../core/guest.h"
 #include "../../core/host_sync.h"
 #include "core/mm/mm.h"
-#include "../../arch/window.h"
+#include "core/mm/guest_window.h"
 
 typedef struct {
     GuestMemory memory;
     uint64_t low, high, shared_low;
     uint64_t brk_start, brk;
     KernelRwLock *lock;
-    // A space in a guest window (arch/window.h; linux_memory_init_window, linux_memory_init_chunked):
-    // guest address g is host address window.base + g, or g + its chunk's delta. Without one guest
-    // addresses are host addresses.
-    GuestWindow window;
-    // A chunked window's: its tables (window.delta and window.reverse, which this space writes), the
-    // host slot every chunk without one of its own leads to, and the end of the arena, where what
-    // the kernel places goes (MmSpace.arena_end).
-    int64_t *chunk_delta, *chunk_reverse;
-    uintptr_t fault_slot;
-    uint64_t arena_end;
+    // A space in a guest window (arch/window.h; core/mm/guest_window.h; linux_memory_init_window,
+    // linux_memory_init_chunked): guest address g is at its host address there (window.view). Without
+    // one guest addresses are host addresses.
+    GuestWindowTables window;
 } LinuxAddressSpace;
 
 // An empty space with the guest's pages of `page_size` bytes (GuestAbi.page_size) and the window

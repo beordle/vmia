@@ -3,6 +3,8 @@
 
 #include <stddef.h>
 #include <stdint.h>
+
+#include "arch/window.h"
 #include "types.h"
 #include "core/fd/fd_table.h"
 #include "core/fd/fd_events.h"
@@ -49,12 +51,9 @@ typedef struct GuestMemory {
     // Other mappings use the same address on both sides.
     uint64_t fixed_start, fixed_end;
     unsigned char *fixed_backing;
-    // A chunked guest window (arch/window.h): address a is host address a + chunk_delta[a >>
-    // chunk_shift], for a chunk below chunk_count (any other address: the last entry's, which faults).
-    // Next chunks with the same delta are next to each other on the host. NULL: no chunks.
-    const int64_t *chunk_delta;
-    uint64_t chunk_count;
-    unsigned chunk_shift;
+    // The guest window this memory is in (arch/window.h; core/mm/guest_window.h): guest address a is
+    // its host address there. NULL: none.
+    const GuestWindow *window;
     // What runs guest code from this memory, and its own first argument to each hook
     // (core/task/exec_hooks.h, exec_hooks_set): NULL until one does.
     const struct ExecHooks *exec;
@@ -205,11 +204,7 @@ typedef struct {
 
 // Callers validate the guest span and permissions before accessing the backing.
 static inline void *guest_memory_data(const GuestMemory *memory, uint64_t address) {
-    if (memory->chunk_delta) {
-        uint64_t chunk = address >> memory->chunk_shift;
-        if (chunk > memory->chunk_count) chunk = memory->chunk_count;
-        return (void *)(uintptr_t)(address + (uint64_t)memory->chunk_delta[chunk]);
-    }
+    if (memory->window) return (void *)guest_window_host(memory->window, address);
     if (memory->fixed_backing && address >= memory->fixed_start && address < memory->fixed_end)
         return memory->fixed_backing + (address - memory->fixed_start);
     return (void *)(uintptr_t)address;

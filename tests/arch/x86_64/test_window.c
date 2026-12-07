@@ -234,12 +234,13 @@ static int chunked_window(void) {
                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (tables == MAP_FAILED || mprotect(tables, reverse_bytes + chunks * 8 + 8, PROT_READ | PROT_WRITE)) return -1;
     int64_t *reverse = (int64_t *)(void *)tables, *delta = (int64_t *)(void *)(tables + reverse_bytes);
-    // Slots, each a chunk aligned to one: the faulting one, GUEST's and FAR's.
+    // Slots, each a chunk aligned to one, GUEST's and FAR's, apart; every other chunk's entry
+    // GUEST_WINDOW_NO_CHUNK, which faults.
     unsigned char *slots = mmap(NULL, 4 * chunk, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (slots == MAP_FAILED) return -1;
     uintptr_t first = ((uintptr_t)slots + chunk - 1) & ~(uintptr_t)(chunk - 1);
-    uintptr_t fault = first, guest_slot = first + chunk, far_slot = first + 2 * chunk;
-    for (uint64_t c = 0; c <= chunks; ++c) delta[c] = (int64_t)(fault - (c << SHIFT));
+    uintptr_t guest_slot = first, far_slot = first + 2 * chunk;
+    for (uint64_t c = 0; c <= chunks; ++c) delta[c] = GUEST_WINDOW_NO_CHUNK;
     for (uint64_t h = 0; h < reverse_bytes / 8; ++h) reverse[h] = GUEST_WINDOW_NO_CHUNK;
     // FAR's slot holds the chunk with FAR at its offset in it, GUEST's likewise.
     delta[GUEST >> SHIFT] = (int64_t)guest_slot - (int64_t)(GUEST & ~(chunk - 1));

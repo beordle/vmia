@@ -96,10 +96,10 @@ static const MmHost linux_host = {
 };
 
 static MmSpace view(LinuxAddressSpace *space) {
-    if (guest_window_active(&space->window)) // a guest window: the window_memory.c host
+    if (guest_window_active(&space->window.view)) // a guest window: the window_memory.c host
         return (MmSpace){.memory = &space->memory, .low = space->low, .high = space->high,
                          .shared_low = space->shared_low, .map_32bit_limit = low_2g, .use_window_arena = 1,
-                         .arena_end = space->arena_end, .host = &linux_window_host, .context = space};
+                         .arena_end = space->window.arena_end, .host = &linux_window_host, .context = space};
     return (MmSpace){.memory = &space->memory, .low = space->low, .high = space->high, .shared_low = space->shared_low,
                      .map_32bit_limit = low_2g, .host = &linux_host};
 }
