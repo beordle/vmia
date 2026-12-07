@@ -343,7 +343,7 @@ u32 个数, 然后每个进程和线程一条嵌套记录：
 
 | 种类 | 编号 | 保存 | 恢复 |
 | --- | --- | --- | --- |
-| PATH | 1 | 挂载表里的路径（`describe_file`）、偏移、打开标志 | 经挂载表重新打开（去掉 `O_CREAT`、`O_EXCL`、`O_TRUNC`），再 seek 回去；已删除的文件（` (deleted)`）拒绝 |
+| PATH | 1 | 挂载表里的路径（`describe_file`）、偏移、打开标志，和文件的类型、设备号、inode 号 | 经挂载表重新打开（去掉 `O_CREAT`、`O_EXCL`、`O_TRUNC`），再 seek 回去；已删除的文件（` (deleted)`）拒绝。类型必须相同。设备号和 inode 号只在同一个文件系统里可比：挂载点是拍摄时那个（身份相同）时必须相同，否则拒绝（"changed identity"：文件在拍摄之后被换掉了）；挂载点被重新绑定到另一个目录时（身份不同，包括另一种宿主看到的同一个目录：Linux 的 `st_dev`、`st_ino` 和 Windows 的卷序列号、文件 ID 对每个文件都不同）不比，和 `--remap` 一样按路径找（`RestoreState.rebound`，`tests/linux/run.sh` 的 `shadow-snapshot-rebound`、`shadow-snapshot-replaced`） |
 | CLOSED | 2 | 没有快照钩子的 socket，包括 loopback 映射的 socket | 一个读、写、收发、`connect`、`bind`、`getsockname` 都返回 `ECONNRESET`、poll 报告出错的描述：连接不跨恢复存在（10-network.md）。`listen` 和 `accept` 得到 `EOPNOTSUPP`，因为 `core/net/socket.c` 不把它们转给内核 socket |
 | EVENTFD | 3 | 计数值、semaphore 标志、打开标志 | 同值重建 |
 | TIMERFD | 4 | 时钟、是否启动、到期时间（guest 时钟上的）、间隔 | 同值重建；因为 guest 单调时钟接得上，到期时间不需要换算 |
