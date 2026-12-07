@@ -27,7 +27,7 @@
 | 名字 | 原样 | 编码 `[a-z0-9._-]` 以外的一切（`nt_encode_name`，`nt.c:210`）；宿主自己建的名字靠 `nt_host_name`（`nt.c:229`）找到，每个要编码的名字多一到两次 `NtCreateFile` | 原样；APFS 默认大小写不敏感、规范化不敏感，`Makefile` 和 `makefile`、NFC 和 NFD 的同一个名字会撞 |
 | 属主、模式 | xattr `user.vmia.owner`（`host_file.c:458` 起） | EA `VMIA.OWNER`（`nt.h:110`） | launcher 有代码但没有请求：`proxy_fs_ops` 没有 `chown`，一律 `EPERM` |
 | 符号链接 | 宿主的 | `symlink` 为空（`EPERM`），`readlink` 永远 `EINVAL`（`dir_fs.c:248`） | 宿主的 |
-| FIFO、socket 节点 | 宿主的 `mknodat` | 没有 `mknod`（`EPERM`），所以宿主目录里不能 `bind` AF_UNIX（`core/net/unix_socket.c:531` 走 `mknod`） | 只有 FIFO（`dir_fs.c:477`）；socket 走 launcher 自己的 `local_namespace` |
+| FIFO、socket 节点 | 宿主的 `mknodat`；`user.` 扩展属性放不上，属主永远是标准用户（postgres 的 socket 显示成 root 的，`chmod` 得 `EPERM`） | 没有 `mknod`（`EPERM`），所以宿主目录里不能 `bind` AF_UNIX（`core/net/unix_socket.c:531` 走 `mknod`） | 只有 FIFO（`dir_fs.c:477`）；socket 走 launcher 自己的 `local_namespace` |
 | `RENAME_EXCHANGE` | `renameat2` | `EINVAL`（`dir_fs.c:292`） | `RENAME_SWAP` |
 | 目录替换目录 | 原子 | 先删目标再改名，不原子（`prepare_replace`，`dir_fs.c:85`） | 原子 |
 | 打开着的文件被 unlink/rename | 宿主的 | 有 POSIX 语义时同 Linux，Wine 和旧 Windows 上名字到最后一个句柄关掉才消失（`nt.h:57`） | 宿主的 |
@@ -93,7 +93,6 @@ typedef struct {
 | `open_path(dir, path, flags, &h, &st)`、`stat_path(dir, path, &st)` | 可选：多个分量的宿主路径一次走完，中途遇到任何链接就失败，从不跟随（2.6 的表：Linux `openat2`、macOS `O_NOFOLLOW_ANY`、Windows 核对最终路径）。解析器的快路和 indexfs 按根路径打开都用它 | 任何错误都表示"逐个走" |
 | `read_entries(h, buf, cap)` / `seek_entries(h, cookie)` | 即 `KernelListingSource`（`listing.h:24`），记录里是**宿主名字**和宿主给的 `d_type`、`d_ino`、cookie | |
 | `mkdir(dir, name, perm)` | | `EEXIST` |
-| `mknod(dir, name, type, perm)` | 只建宿主原生支持的 FIFO/socket | `EOPNOTSUPP`：宿主没有 |
 | `symlink(dir, name, target)` | 只在 `native_symlink` 时建宿主原生链接 | `EOPNOTSUPP` |
 | `readlink(dir, name, buf, cap)` | 读宿主原生链接的目标（Linux、macOS；Windows 读宿主建的 symlink 和 junction，见 2.4） | `EINVAL`：不是链接 |
 | `unlink(dir, name, is_dir)` | 去掉名字；`caps.posix_unlink` 时打开的句柄继续有效、名字立刻消失 | `ENOTEMPTY`、`EISDIR`、`ENOTDIR`、`EBUSY` |
@@ -122,7 +121,7 @@ typedef struct {
 | `short_names` | 0 | 1：NTFS 的 8.3 短名，`PROGRA~1` 这样的名字会打开另一个文件 | 0 | 卷信息 |
 | `name_max` | 255 字节 | 255 个 UTF-16 单元 | 255 字节 | `pathconf`、卷信息 |
 | `has_blob` | 试写一次 `user.vmia.owner` | `FILE_SUPPORTS_EXTENDED_ATTRIBUTES` | 试写 | |
-| `native_symlink`、`native_fifo`、`native_socket` | 1、1、1 | 0、0、0（开发者模式下也不建原生链接，第 9 节第 4 条） | 1、1、0 | |
+| `native_symlink` | 1 | 0（开发者模式下也不建原生链接，第 9 节第 4 条） | 1 | guest 的 FIFO、socket 在所有宿主上都是标记文件（2.4），没有对应的能力位 |
 | `atomic_exchange` | `renameat2` 可用 | 0 | 1 | |
 | `atomic_dir_replace` | 1 | 0 | 1 | |
 | `posix_unlink` | 1 | `FILE_SUPPORTS_POSIX_UNLINK_RENAME` | 1 | |
@@ -134,41 +133,50 @@ typedef struct {
 
 ### 2.4 `core` 怎样补上宿主没有的
 
-**名字：一条规则，由能力位决定。** `core/fs/namecodec.c` 扩成 `kernel_name_policy(caps)`，决定一个 guest 名字的**规范宿主名**：
+**名字：只在宿主表示不了时才编码。** `core/fs/namecodec.c` 扩成 `kernel_name_policy(caps)`，决定一个 guest 名字的**宿主名**。默认就是 guest 名字本身；只有下面几种才编码成 `.vx~`（十六进制）或 `.vc~`（14 位 CJK）：
 
 | 名字 | 什么时候编码 |
 | --- | --- |
-| 以 `.vx~`、`.vc~`、`.vu~`、`.vm~` 开头 | 永远（转义，保证编码可逆、暂存名和标记文件不会被冒充） |
-| 含 `~` 后面紧跟数字（8.3 短名的样子，如 `foo~1`） | 永远：在任何宿主上写下的名字拿到 Windows 上都不会去碰短名 |
+| 以 `.vx~`、`.vc~`、`.vu~` 开头 | 永远（转义，保证编码可逆、暂存名不会被冒充） |
 | 含 `forbidden` 里的字符（Windows 含 `\`）、结尾的点或空格、设备名 | 有 `forbidden` 时 |
-| 含大写 ASCII | 大小写不敏感时 |
-| 含非 ASCII 字节 | 大小写不敏感或规范化不敏感时（Unicode 的大小写和规范化折叠都会撞） |
+| 含 `~` 后面紧跟数字（8.3 短名的样子，如 `foo~1`） | 有 `short_names` 时 |
+| 和本目录里已有的另一个名字只差大小写，或只差 Unicode 规范化 | 大小写不敏感、规范化不敏感时（见下） |
 | 编码后超过 `name_max` | `ENAMETOOLONG` |
 
-编码格式不变（`.vx~` 十六进制、`.vc~` 14 位 CJK），Windows 上已有的目录照旧可读。Linux 的规则只剩前两行。
+所以 Linux 上除了以保留前缀开头的名字，从不编码；Windows、macOS 上绝大多数名字（包括大写字母、非 ASCII）也原样写下，宿主的工具看到的就是 guest 的名字。
 
-**同一个名字在宿主上可能有三种写法**：规范宿主名；原样的名字（宿主或别的程序建的，如 Windows 的 `Documents`，或 Linux 上今天原样写下的）；旧的编码（今天 `needs_encoding`，`namecodec.c:38`–`44`，把 `[a-z0-9._-]` 以外的一切都编码：Windows 写下的目录拿到 Linux 上就是这种）。再加上标记文件（下面），一个名字最多四个候选。逐个 stat 会让未命中的 lookup（PATH 搜索、Python 的 import）变成三四次宿主调用，所以 `core` 给每个目录记一份**编码名索引**：
+**大小写冲突只在冲突时编码。** 大小写不敏感的卷上，guest 建 `Foo` 时先按原样名问宿主（`open` 带 `CREATE|EXCL`，或 `stat`）：没有同名项就原样建 `Foo`；宿主报已有一项、而那一项的真名（宿主返回的名字，Windows `FileNameInformation`、macOS `F_GETPATH`）和 `Foo` 不完全相同（例如 `foo`），才把 `Foo` 编码成 `.vx~…` 建下。只在建的时候核对真名（建本来就少，多一次调用无妨）；查找不核对，见下面的目录标志。规范化不敏感（APFS）同样处理，比较的是字节。
 
-- **索引是什么**：这个目录里所有 `.vx~`、`.vc~`、`.vm~` 宿主名解码后的 guest 名字（集合，带对应的宿主名和"是标记文件"），加一位"有没有"。没有这类名字的目录，索引就是一个空位。
-- **怎么得到**：从列目录得到（guest 的 getdents 顺带记下；`hostfs` 自己需要时列一遍，只看每条记录的前 4 个字节），和在这个目录里建编码名、标记文件时更新。按目录的 (dev, ino, ctime) 记：任何人在目录里建、删、改名都会改目录的 ctime，ctime 变了索引就作废，下次需要时重列。放在挂载的一张 LRU 表里（目录数和每个目录的名字数都有上限；超过名字上限的目录退回"逐个 stat 所有候选"）。
-- **lookup**：目录的索引已知时，直接按它选一个宿主名 stat：索引里有这个 guest 名字 → 它记下的宿主名；没有 → 原样的名字（索引说目录里没有编码名时，规范的编码写法不可能存在，不必试）。索引未知时，先 stat 规范宿主名，命中就完；未命中再列一遍目录建出索引，按上面再试至多一次。所以**索引建好之后，任何 lookup 都是一次宿主调用**，命中也好未命中也好；macOS、Windows 上宿主建的大写名字（`Documents`）在没有编码名的目录里也是一次（第 10 节第 14 条），不是"编码名一次、原样名再一次"。命中的规范名从不需要索引。代价是每个目录的每个版本至多列一次（7.2）。
-- **重名**：一个目录里同时有 `A` 和 `.vx~41`（都是 guest 的 `A`）时，**编码的那个赢**（它是 guest 有意写下的），原样的 `A` 从列表里藏起来：列目录时，原样名字的旧编码在索引里的，就不列。标记文件和同名的普通文件同理，标记文件赢。这条规则和宿主无关，所以同一个目录在各宿主上列出来一样。
-- **短名**：`short_names` 的卷上，样子像短名的名字（`~` 加数字）从不按原样 stat；只走索引里的编码名。宿主建的、真叫 `foo~1` 的长名在列表里看得见，打开时按原样名开、再用 `FileNameInformation` 核对打开的确实是这个长名（只有这种名字多一次调用）。
+**旧编码不沿用。** 今天 Windows 的 `needs_encoding`（`namecodec.c:38`–`44`）把 `[a-z0-9._-]` 以外的一切都编码。新规则下这些名字大多应当原样。旧目录在挂载时迁移一次：根目录的标志（下面）里没有"已迁移"位、目录里却有 `.vx~`/`.vc~` 名字时，`core` 把每个解码后能原样写下的旧编码名改名为原样名，然后置位。热路径上不保留旧规则。
 
-**建、`O_EXCL`、改名的目标：先找已有的。** 和今天 `nt_host_name` 一样（`nt.c:229`）：先按上面的 lookup 找已有的项（规范名，再按索引是编码名或原样名），找到就用它的宿主名（`O_CREAT` 打开它、`O_EXCL` 报 `EEXIST`、改名替换它）；一个都没有时才用规范宿主名建。**剩下的竞争**：在"找"和"建"之间，宿主上的别的程序可能建了同一个名字的另一种写法，结果目录里两项都在；上面的重名规则让各宿主看到同一个（编码的那个），但这次 `O_EXCL` 可能成功、而 guest 之后打开的却是另一项。只发生在宿主进程和 guest 同时在一个目录里建同一个名字时，写进文档，不加锁（宿主进程不认我们的锁）。
+**目录标志：这个目录里是否可能有"不照字面"的项。** 每个目录的元数据块（和属主同一个块，2.4 末尾）多一位 `NONLITERAL`：本目录里可能有编码名、标记文件或暂存名。
 
-**所有宿主都解码。** Linux 也解码 `.vx~` 名字、转义以保留前缀开头的 guest 名字。代价是列目录时每条记录比较前 4 个字节（只有以 `.` 开头的才需要），换来的是一个在 Windows 上写过的目录（`--upper` 的上层、拷过来的项目）拿到 Linux 或 macOS 上名字不变（第 6 节）。
+- **只增不减**：任何进程在一个目录里建编码名、标记文件、暂存名（建、改名进来、硬链接进来）之前，先给目录置位，再建项。置位幂等，不需要锁，没有竞态：读者要么看到位已置，要么看不到那一项。位从不清除（一个曾放过 socket 的目录永远按"可能有"处理，代价见下）。
+- **读**：按目录的 dev、ino、ctime 经 owner 缓存取，和文件的属主同一条路径。REVALIDATE 的挂载在走路径时本来就 stat 每个目录分量，ctime 是现成的；置位会改目录的 ctime，所以缓存不会把旧的 0 用下去。
+- **标志为 0 的目录**（几乎所有目录）：lookup 未命中就是不存在，一次宿主调用；列目录时宿主的 `d_type` 直接可信，名字不用检查前缀。
+- **标志为 1 的目录**（放 socket、FIFO 的 `/run`、`/tmp`，Windows 上有编码名的目录）：只有标记文件、没有编码名时，lookup 和标志为 0 的目录一样（标记文件和 guest 同名）。有编码名时，`core` 给这个目录记一份**编码名索引**（目录里所有编码名解码后的 guest 名字，列一遍得到，按目录的 dev、ino、ctime 作废，放在挂载的 LRU 表里），lookup 先查索引：在索引里就用它记下的宿主名，不在就用原样名，仍是一次宿主调用；每个目录版本至多列一遍。列目录时解码 `.vx~`/`.vc~` 名字、藏起 `.vu~`，对 `d_type` 是普通文件的项补读元数据块得到真类型（Windows 的目录查询带 `EaSize`，`EaSize` 为 0 的不读；Linux、macOS 每项一次 `getxattr`，这类目录通常很小）。
 
-**属主和模式：元数据块。** `core/fd/owner.h` 的记录升到第 2 版：在第 1 版的 16 字节后加 `type`（`S_IFLNK`/`S_IFIFO`/`S_IFSOCK`，0 表示普通），共 20 字节；仍读第 1 版。`hostfs` 的 stat：原语的 stat，经 owner 缓存（按 dev、ino、ctime，`owner.h:57`）得到记录，`kernel_owner_apply`。`has_blob == 0`（Windows 从 `FILE_EA_INFORMATION`/目录查询的 `EaSize` 免费得到）时连缓存都不查。没有块的卷：属主是标准用户，`chown` 到别人是 `EPERM`（今天的规则，`fs.h:94`）。
+**重名。** 一个目录里同时有原样的 `A` 和编码的 `.vx~41`（只可能是宿主上的别的程序在 guest 之外建的）时，编码的那个赢，原样的那个从列表里藏起来。这条规则和宿主无关。
 
-**符号链接、FIFO、socket：标记文件。** 宿主没有原生支持（能力位为 0）时，`core` 建一个普通文件，宿主名是 `.vm~` 加 guest 名字的编码（与 `.vx~` 同一种编码），块里记类型；链接的目标是文件内容（不放进块：块保持定长，owner 缓存的条目不变大；宿主工具看到的是一个可读的小文件）。名字带前缀，所以列目录不读块就知道哪些是标记文件。
+**建、`O_EXCL`、改名的目标：先找已有的。** 先按上面的 lookup 找已有的项，找到就用它的宿主名（`O_CREAT` 打开它、`O_EXCL` 报 `EEXIST`、改名替换它）；没有才按规则建。宿主进程和 guest 同时在一个目录里建只差大小写的两个名字时，结果取决于谁先到，写进文档，不加锁（宿主进程不认我们的锁）。
 
-- **类型永远是 `hostfs` 报的类型**：lookup、stat、getdents、dcache 的复核都用它。getdents 对标记文件报真类型（`DT_LNK`、`DT_FIFO`、`DT_SOCK`），类型从块里读，只有标记文件要读，也只读一次（owner 缓存按 ctime 记着）。dcache 的 REVALIDATE 复核比较的是 `hostfs` 报的类型，不是宿主的原始类型（今天 `host/posix/dir_fs.c:676` 比较 `st_mode` 的类型位：标记文件在宿主上是普通文件，照那样比会把每个链接都当成没变或都当成变了）；块的类型经 owner 缓存按 ctime 取，没变时不多花调用。
-- **每个宿主都认标记文件**，只在缺原生支持时才建。Windows 一律用标记文件，即使开发者模式允许原生链接：同一个目录在不同机器上不会有两种链接，代码只有一条路径（第 9 节第 4 条）。
-- 有原生链接的宿主（Linux、macOS）照用原生的，不改成标记文件。这是统一和性能的取舍，取了性能：标记文件的 `readlink` 要开文件读内容（原生的是一次 `readlinkat`），宿主工具和现成的 rootfs 里的链接也都是原生的。统一体现在"缺什么就用同一份标记文件代码补"，不体现在"所有宿主都只用标记文件"。
+**属主、模式和类型：元数据块。** `core/fd/owner.h` 的记录升到第 2 版：在第 1 版的 16 字节后加 `type`（`S_IFLNK`/`S_IFIFO`/`S_IFSOCK`，0 表示普通）和目录的 `flags`（`NONLITERAL`、根目录的"已迁移"），共 24 字节；仍读第 1 版。`hostfs` 的 stat：原语的 stat，经 owner 缓存（按 dev、ino、ctime，`owner.h:57`）得到记录，`kernel_owner_apply`。今天每次 stat 本来就经这个缓存读属主，所以类型和标志不多花调用。`has_blob == 0`（Windows 从 `FILE_EA_INFORMATION`/目录查询的 `EaSize` 免费得到）时连缓存都不查。没有块的卷（FAT、部分网络文件系统）：属主是标准用户，`chown` 到别人是 `EPERM`（今天的规则，`fs.h:94`），也建不了标记文件和编码名（`EPERM`、`EINVAL`，与 Linux 在 vfat 上相同）。
+
+**guest 建的 socket、FIFO：标记文件，所有宿主相同。** guest 的 `mknod`/`mkfifo`/`bind` 在宿主目录里建一个**与 guest 同名**的普通空文件，块里记类型和属主，再给目录置 `NONLITERAL`。不建宿主原生的 FIFO、socket 节点，Linux 也不建。理由：
+
+- guest 的 AF_UNIX 不用宿主的 socket（14-unix-sockets.md）：节点只提供名字和身份（inode），宿主进程本来就连不上它。原生节点没有任何功能。
+- 原生的 FIFO、socket、设备在 Linux 上放不了 `user.` 扩展属性，属主只能是标准用户（postgres 以 `postgres` 用户 `bind` 的 socket 显示成 root 的，`chmod` 得 `EPERM`）；Windows 根本建不了。标记文件的属主就在文件自己身上，跨运行、跨实例、跨宿主都在，快照也不需要另外的段。
+- 一条代码路径：三个宿主同一份 `core` 代码，同一个目录在哪个宿主上读都一样。
+
+细节：
+
+- **类型永远是 `hostfs` 报的类型**：lookup、stat、getdents、dcache 的复核都用它。dcache 的 REVALIDATE 复核比较 `hostfs` 报的类型，不是宿主的原始类型（今天 `host/posix/dir_fs.c:676` 比较 `st_mode` 的类型位）；块的类型经 owner 缓存按 ctime 取，没变时不多花调用。
 - FIFO：打开时用实例 FIFO（`kernel_shared_fifo_open`，按标记文件的 dev、ino；实例对象表加一种键 `KERNEL_OBJECT_HOST_FIFO`），和 tmpfs 的 FIFO 是同一份代码。
-- socket：`core/net/unix_socket.c` 经 `mknod` 建节点、按 inode 登记，标记文件即可，不用改它。
-- **没有设备的标记文件。** 字符设备、块设备的 `mknod` 在没有原生支持的宿主上照旧 `EPERM`。overlay 的 whiteout 不需要它：`core/fs/overlayfs.c` 建的 whiteout 是 `.wh.NAME` 文件（`overlayfs.c:47`、`140` 的 `make_whiteout`），只在读别人做的 lower 层时才认 0:0 字符设备。
+- socket：`core/net/unix_socket.c` 经 `mknod` 建节点、按 inode 登记，不用改它。
+- **符号链接**：Linux、macOS 照用原生链接（`readlink` 一次调用；宿主工具和现成 rootfs 里的链接也都是原生的），只有 Windows 用标记文件（与 guest 同名，内容是目标，块里类型 `S_IFLNK`）。所以列一个 Windows 上的目录时，标志为 1 才可能有链接。
+- **宿主自己建的原生 FIFO、socket、设备**仍打开宿主的那个对象（经宿主的特殊文件路径，2.1），属主是标准用户。
+- **设备**：guest 的字符设备、块设备 `mknod` 在宿主目录里照旧 `EPERM`。overlay 的 whiteout 是 `.wh.NAME` 文件（`overlayfs.c:47`、`140`），不需要设备。
+- **宿主改了标记文件**（写进内容、去掉了块）：它就是宿主上的普通文件，按普通文件报告。与"宿主可以改动挂载里的一切"一致。
 
 **rename 和 unlink。** `EXCHANGE`：宿主没有就 `EINVAL`，这是 Linux 对不支持它的文件系统的回答；不模拟，因为三次改名给不出 Linux 承诺的原子性。目录替换目录：宿主不原子时 `core` 先把目标改成暂存名（`.vu~` 空间，guest 看不见），再改名，再删暂存；失败时把暂存名改回去。中间仍有一个目标名不存在的窗口，写进文档，不假装原子。`!posix_unlink`（Wine、旧 Windows）：`core` 先把文件改成暂存名再删，于是名字立刻消失、句柄照常可用；替换打开着的文件同理。
 
@@ -178,7 +186,7 @@ typedef struct {
 
 **崩溃后留下的 `.vu~` 暂存名。** 暂存名（无名文件、非原子的目录替换、没有 POSIX unlink 时的删除）在进程或机器崩溃后可能留下。guest 永远看不见它们（解码失败），但它们占着名字、让目录删不掉。
 
-- **清扫**：一个目录第一次被列（建编码名索引的那次，或 guest 的 getdents），以及挂载时的根目录，对其中的 `.vu~` 名字逐个试"独占打开再删"：Windows 上活着的暂存文件开着、带关闭即删，独占打开失败，就留着；没人开着的就删。POSIX 宿主上暂存名只在 macOS 的临时项目目录里（宿主自己清），挂载里不会有，清扫不做事。
+- **清扫**：标志为 1 的目录第一次被列（建编码名索引的那次，或 guest 的 getdents），以及挂载时的根目录，对其中的 `.vu~` 名字逐个试"独占打开再删"：Windows 上活着的暂存文件开着、带关闭即删，独占打开失败，就留着；没人开着的就删。POSIX 宿主上暂存名只在 macOS 的临时项目目录里（宿主自己清），挂载里不会有，清扫不做事。
 - **rmdir**：目录里只剩 `.vu~` 名字时，`core` 先清扫；还有活着的（别的进程开着的暂存文件）就把它们改名到挂载根下的 `.vu~staging/` 再删目录，与 Linux 上"打开着的已删除文件不妨碍 rmdir"一致。只剩 guest 看不见的名字时不报 `ENOTEMPTY`。
 
 **留给宿主语义的（故意不模拟）**：
@@ -194,8 +202,8 @@ typedef struct {
 | --- | --- | --- |
 | Linux | `fstatat` 加（目录）`openat`，owner 缓存未命中时 `getxattrat` | 相同 |
 | Windows，不编码的名字 | 开一次取 stat 和 EA，关；目录再开一次 | 一次 `NtCreateFile`（属性、EA、遍历权限），得到 stat；是目录就留着当节点，不是就关 |
-| Windows，要编码的名字 | `nt_host_name` 多开 1–2 次 | 先 stat 编码名；不存在时按目录的编码名索引最多再一次（宿主建的名字） |
-| 未命中（PATH 搜索、import） | Linux 1 次 | 1 次；目录的每个版本第一次未命中时列一遍目录（编码名索引） |
+| Windows，要编码的名字 | `nt_host_name` 多开 1–2 次 | 1 次：目录标志为 1 时按编码名索引选宿主名 |
+| 未命中（PATH 搜索、import） | Linux 1 次 | 1 次；标志为 1 且有编码名的目录，每个目录版本第一次查时列一遍（编码名索引） |
 | macOS | 每个前缀一个 IPC，没有缓存 | 每条路径一个 IPC（2.6） |
 
 ### 2.6 深路径：整条路径的快路
@@ -429,11 +437,11 @@ typedef struct {
 | 热路径 | 今天 | 之后 | 增加的 |
 | --- | --- | --- | --- |
 | lookup | `KernelFsOps.lookup` → `dir_fs` → `fstatat` | → `hostfs` → `ops->stat`（`const` 表里的一个间接调用）→ `fstatat` | 一次可预测的间接调用（约 1 ns），对一次 `fstatat`（约 300 ns）不到 1% |
-| 名字 | 无（Linux） | 4 字节比较；未命中时每个目录版本至多列一次（编码名索引） | 命中时同上量级；未命中见 7.2 |
-| stat 的属主 | owner 缓存 | 同一缓存，块里多出类型 | 0 |
+| 名字 | 无（Linux） | 无：目录标志为 0 时名字原样（2.4） | 0；标志为 1 的目录见 7.2 |
+| stat 的属主 | owner 缓存 | 同一缓存，块里多出类型和目录标志 | 0 |
 | open | 同 lookup | `open` 原语在同一次返回 stat | Linux 0；Windows 少一到三次 `NtCreateFile` |
 | read/write | `host_file` 的 `KernelFileOps` | `kernel_hostfs_file_ops` → 句柄原语 | 一次间接调用 |
-| getdents | `getdents64` 进批 | 同上，加一遍扫描：以 `.` 开头且是编码前缀的才重写记录 | 每条记录几个 ns |
+| getdents | `getdents64` 进批 | 标志为 0：同上；标志为 1：解码编码名，普通文件补读块得真类型 | 0；标志为 1 的目录每个普通文件一次 `getxattr`（Windows 0） |
 | 锁 | Linux 一次 `fcntl` | 实例表（无系统调用）加一次宿主 OFD 锁 | Linux 0；Windows x64 多一次 `file_locks.c` 操作 |
 
 函数指针表而不是链接时绑定：同一个 worker 要用两组（macOS launcher 用 POSIX、worker 用 IPC），测试要换上假宿主（下面）；代价是上表的一次间接调用。
@@ -443,11 +451,12 @@ typedef struct {
 | 处 | 统一要的 | 性能要的 | 取了哪边，为什么 |
 | --- | --- | --- | --- |
 | `hostfs` 和原语之间 | 一份 `core` 代码加函数指针表 | 每个平台直接调宿主 | 统一：一次间接调用约 1 ns，`io.*` 测不出来；gate 守住 |
-| Linux 上也解码 `.vx~` | 名字规则处处相同，目录跨宿主可读 | Linux 什么都不做 | 统一：每条目录记录比较 4 个字节 |
-| 编码名索引 | 三种写法都能找到（规范名、原样名、旧编码） | 未命中只一次调用 | 两边都要：索引让未命中是一次调用，代价是每个目录版本第一次未命中时列一遍（PATH 里的目录、Python 的包目录，每个进程每个目录一次）；`app.compile`、`app.python`、`io.small-files` 量它 |
+| 目录标志 `NONLITERAL` | 名字规则和标记文件处处相同，目录跨宿主可读 | 普通目录什么都不做 | 两边都要：标志为 0 的目录（几乎全部）lookup、未命中、getdents 都和今天一样；只有放过 socket、FIFO 或有编码名的目录多付代价。只编码宿主表示不了的名字，编码名本身就少 |
+| 编码名索引 | 有编码名的目录里一次 lookup 找到 | 未命中只一次调用 | 只用在标志为 1 且有编码名的目录（Windows 上的大小写冲突、禁用字符）；每个目录版本至多列一遍；`app.compile`、`app.python`、`io.small-files` 量它 |
+| guest 的 FIFO、socket 用标记文件 | 三个宿主一条路径，属主跨运行、跨实例、跨宿主 | 原生节点 | 统一：查找、打开时类型来自本来就读的块，0 次额外调用；FIFO 的数据走实例 FIFO（与 tmpfs 相同），`io.fifo`（宿主目录上和 tmpfs 上的 FIFO 吞吐）量它 |
 | Linux 的 lookup 用 `fstatat` 而不是 `statx` | 一个调用报全部字段（含 btime） | 不变慢 | 性能：`statx` 在 gate 的 `io.walk`、`io.walk-mt`、`io.small-files`、`io.walk-overlay`、`app.git` 上没有证明不慢之前，只有 guest 要 btime 的 `statx` 才走 `stat_btime` |
 | Windows 的后备锁 | 另一个实例、ARM64 worker 也被排斥 | 只用实例表 | 统一（正确性）：多 1–2 µs 一次；新加的 `io.lock`（`fcntl` 加锁、解锁的循环，加进 `tests/perf/micro.c`）在 wine 下量 |
-| 原生链接 | 所有宿主都用标记文件 | 有原生链接就用原生的 | 性能：标记文件的 `readlink` 多一次打开和读；所有缺原生支持的宿主共用一份标记文件代码 |
+| 原生链接 | 所有宿主都用标记文件 | 有原生链接就用原生的 | 性能：标记文件的 `readlink` 多一次打开和读；只有 Windows 用标记文件链接 |
 | 整条路径的快路（2.6） | 只有逐个分量一种解析 | 一条路径一次宿主调用 | 性能，但规则统一：快路只是一次走完、不跟随链接，失败就回到同一个逐个分量的 `core` 解析；三个宿主各自给一个调用 |
 | 只给远程原语的 `lookup_many`/`revalidate_many` | 原语表越小越好 | macOS 退回逐个分量时仍只一个请求 | 性能：机制放在 `core`，对所有远程原语通用 |
 | Windows 私有映射用写时复制视图 | 与 Linux 相同的截短语义（拷贝不挡截短） | 不读整个文件 | 性能，但只用在映射时不可写的私有映射上；可写的只拷映射的那一段 |
@@ -488,9 +497,13 @@ typedef struct {
 还没做的：
 
 - **guest 的 `fstat` 每次一个 `getxattrat`**（属主记录）：属主缓存按 (dev, ino) 记下"没有记录"。
-- **整条路径只给 `open`、`stat`**：`unlink`、`mkdir`、`rename` 这些仍逐个分量。可以让解析器把到父目录为止的前缀一次走完拿到目录节点（`lookup_whole`），最后一个分量照常；前缀里的目录不在节点栈里，它们的 `..` 要按规范路径重新得到。
+- **父目录一次拿到（合并原来的两条：整条路径只给 `open`、`stat`；整条路径的 `stat` 是三次宿主调用）。** 两件事的根子相同：先一次拿到父目录，再对最后一个名字操作。
+  - 现状。`ls -lR /usr/share`（coreutils 的 `ls` 对每项用完整路径 stat，约 3.3 万项）每项是 `openat2` 父目录、`fstatat`、查属主的 `newfstatat`、`close` 四次，原生是 `statx` 加 `lgetxattr` 两次；`unlink`、`mkdir`、`rename`、`chmod`、带 `O_CREAT` 的 `open` 这些仍逐个分量走，深路径每层约两次。
+  - 做法。core 加可选原语 `lookup_whole`：到父目录为止的前缀一次交给文件系统，换回父目录节点（`dir_fs` 的 `open_parent` 已经是它，只是藏在 `stat_whole` 里、用完就关）；`stat_whole` 改成它加普通 `stat`，其余操作是它加原有的按名字的操作，宿主的按名字接口不变。core 记住最近用过的父目录节点（同一目录下连着的 stat、写一串文件都命中）。条件同整条路径（权限豁免、不跨挂载点、没有 `.` 和 `..`、NONE 或 REVALIDATE 的挂载）；中间有链接、宿主没有这个原语都退回逐个分量。`rename`、`link` 两个父目录各走一次。前缀里的目录不在节点栈里，REVALIDATE 挂载上改动之后目录项缓存的失效要专门测。
+  - 待定的取舍：缓存的父目录被宿主上别的程序改名或换成链接时。A：每次命中先用一次调用核对它还是原来那个（推荐，符合 REVALIDATE 的本意）；B：只在 guest 自己改动时作废，最快，但能短暂看到外部改动前的位置。
+  - 为什么还没做：收益有限。实测（4 核虚拟机，各 5 轮）`ls -lR /usr/share` worker 0.15–0.16 s、原生 0.087 s，按 A 估计只到 0.13 s 左右；按深路径（14 层）建、改名、chmod、删 300 个文件，`newfstatat` 是 2.9 万次对原生 730 次，扣掉 python 启动后 worker 约 0.06 s、原生约 0.03 s，估计到 0.04–0.05 s。`rm -r` 用目录描述符加单个名字，不受益。工作量：core 约 200 行，三个宿主各几十行（macOS 只能交叉编译）。有具体程序被它卡住时再做。
+- **`rm -r` 的额外调用**：worker 里删 1200 个文件多出约 1600 次 `readlink`、1600 次 `fcntl`、1600 次 `fstat`（原生没有 `readlink`，`fcntl`、`fstat` 各几百次），来源没查。
 - **Windows 的 `read_held`**：`ReadFile` 碰到不可写的页时是否已读走数据没核实。
-- **整条路径的 `stat` 是三次宿主调用**：`stat_whole` 先 `openat2` 开父目录、再 `fstatat` 最后一个分量、再 `close`，原生是一次 `statx`。`ls -lR /usr/share` 在 worker 里约 7.1 万次 `newfstatat`、3.3 万次 `openat2`、3.4 万次 `close`。父目录就是起点（只剩一个分量）时可以直接 `fstatat`；深一些的路径可以缓存最近用过的父目录句柄（`ls -lR` 连着 `stat` 同一目录下的每一项），失效规则和 REVALIDATE 的挂载一致。
 
 ### 7.3 怎么量
 
@@ -561,8 +574,9 @@ typedef struct {
 | 7 | 没有实例的 worker（Windows ARM64、不带 `--instance` 的 macOS）以进程内的锁表为权威，宿主后备照旧；Windows ARM64 的 `file_locks.c` 就是它的后备原语 | 单进程的 worker 只需要进程内的锁表 |
 | 8 | 文档编号 29 | 28 已被 `28-sysv-ipc.md` 占用 |
 | 9 | 统一优先于兼容今天的选项和机制，但不以性能为代价 | 旧选项的去留见 5.2，取舍见 7.2 |
+| 10 | guest 建的 FIFO、socket 在所有宿主上都是与 guest 同名的标记文件，类型和属主在它自己的元数据块里；名字只在宿主表示不了时才编码；目录元数据块的 `NONLITERAL` 位说明目录里可能有不照字面的项，为 0 时一切和今天相同；旧的宽编码挂载时迁移一次，不保留 | 属主跨运行、跨实例、跨宿主（postgres 的 socket）；Windows 宿主目录里能 `bind`；普通目录的 lookup、未命中、getdents 都不多花调用（2.4） |
 
-本文对第 4 条的理解：Windows 上不论机器设置如何都用标记文件；Linux、macOS 有原生链接，仍用原生的（7.2 第 3 行的取舍）。如果本意是连 Linux、macOS 也只用标记文件，要改的只是 2.3 的能力位，`core` 的代码不变。
+本文对第 4 条的理解：Windows 上不论机器设置如何都用标记文件；Linux、macOS 有原生链接，仍用原生的（7.2 的取舍）；FIFO 和 socket 不在此列，所有宿主都用标记文件（第 10 条）。如果本意是连 Linux、macOS 也只用标记文件，要改的只是 2.3 的能力位，`core` 的代码不变。
 
 剩下的风险：
 
@@ -592,7 +606,7 @@ typedef struct {
 | 6 | 一个挂载里能力会变（刻度、大小写） | 能力按 `st_dev` 用到时才问；不认识的文件系统取保守值，刻度未知按 `image.h` 的默认（2.3） |
 | 7 | 只用实例表时别的实例和宿主进程看不见锁 | 实例表是权威，宿主劝告锁作后备（Linux OFD 锁和 `flock`、macOS `fcntl` 和 `flock`、Windows `file_locks.c`）；`locks=host` 删掉（4.1） |
 | 8 | macOS 的编号没有按进程计数、fork 之后会错；socket 请求还在传描述符；列目录和 `link_handle` 在 worker 里跑不了 | 编号按 pid 计数加 `FORK` 请求；socket 请求改用编号；原语在哪里跑见第 3 节的表；launcher 拒绝设备和 socket 作为沙箱性质保留 |
-| 9 | 标记文件让 dcache 复核和 getdents 的类型不对；whiteout 的理由不对 | 复核、getdents 都用 `hostfs` 报的类型；标记文件用 `.vm~` 名字，列目录就认得；没有设备的标记文件，whiteout 是 `.wh.NAME` 文件（2.4） |
+| 9 | 标记文件让 dcache 复核和 getdents 的类型不对；whiteout 的理由不对 | 复核、getdents 都用 `hostfs` 报的类型；标记文件与 guest 同名，目录的 `NONLITERAL` 位为 1 时 getdents 补读普通文件的块（第 9 节第 10 条，取代原来的 `.vm~` 前缀）；没有设备的标记文件，whiteout 是 `.wh.NAME` 文件（2.4） |
 | 10 | 崩溃后留下的 `.vu~` | 第一次列目录和挂载时清扫，`rmdir` 不把它们算作内容（2.4） |
 | 11 | 迁移表漏了调用方 | 5.2 的调用方表，按 grep 重新列全 |
 | 12 | Windows ARM64 的跨进程锁 | `file_locks.c` 就是 Windows 的 `lock` 原语（4.1） |
