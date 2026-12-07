@@ -1,6 +1,7 @@
 #include "../host/win32/worker.h"
 #include "../core/instance/launch.h"
 #include "../host/win32/memory.h"
+#include "../host/win32/window_memory.h"
 #include "../host/win32/broker.h"
 #include "../host/win32/fd_events.h"
 #include "../host/win32/children.h"
@@ -640,7 +641,41 @@ static void shadow_clear_tables(void *address, size_t size) {
 static int shadow_protect_page(void *process, uint64_t page, int writable) {
     (void)process;
     DWORD old;
-    return VirtualProtect((void *)(uintptr_t)page, 4096, writable ? PAGE_READWRITE : PAGE_READONLY, &old) ? 0 : -1;
+    return VirtualProtect(guest_memory_data(&worker.image.memory, page), 4096, writable ? PAGE_READWRITE : PAGE_READONLY,
+                          &old) ? 0 : -1;
+}
+
+// ---- A guest window (host/win32/window_memory.h, ELFRUN_WINDOW) -------------------------------------
+//
+// GS is the TEB, which Windows' own code needs, and no API sets an FS base: translated code of a
+// linear window finds its base in a TLS slot of the TEB instead (X86_WINDOW_SLOT,
+// X86ShadowHost.window_slot), which every thread that runs guest code sets first
+// (window_thread). refactor/22-single-process.md, section 15, has the measurements behind it.
+
+static DWORD window_tls = TLS_OUT_OF_INDEXES;
+
+// The window the launcher's setting asks for, before any guest memory. NULL, or why there is none.
+static const char *start_window(const char *setting) {
+    const char *failure = windows_window_start(setting);
+    if (failure) return failure;
+    const GuestWindow *window = windows_window();
+    worker.image.memory.window = window;
+    if (!window) return NULL;
+    if (guest_window_chunked(window)) return "a chunked guest window has no x86-64 variant on Windows yet";
+    // The TEB's own 64 slots (TlsSlots, at 0x1480): the expansion slots are not at a fixed place.
+    window_tls = TlsAlloc();
+    if (window_tls == TLS_OUT_OF_INDEXES || window_tls >= 64) return "no TLS slot of the TEB for the guest window";
+    return NULL;
+}
+
+// X86ShadowHost.window_slot: the slot's place in the TEB.
+static int32_t window_slot(void) {
+    return windows_window() ? (int32_t)(0x1480 + 8 * window_tls) : 0;
+}
+
+// The calling thread holds the window's base in its slot, before it runs guest code.
+static void window_thread(void) {
+    if (windows_window()) TlsSetValue(window_tls, (void *)windows_window()->base);
 }
 
 // The engine translates guest code under the address space's lock, read side: the lock the
@@ -777,8 +812,12 @@ static LONG WINAPI shadow_exception(EXCEPTION_POINTERS *pointers) {
     CONTEXT *context = pointers->ContextRecord;
     WindowsThread *thread = active;
     GuestContext regs;
+    // A write watch, at the guest's address of the host's (a guest window's).
+    const GuestWindow *window = windows_window();
+    uintptr_t written = record->NumberParameters >= 2 ? (uintptr_t)record->ExceptionInformation[1] : 0;
+    if (window && guest_window_holds(window, written)) written = (uintptr_t)guest_window_guest(window, written);
     if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2 &&
-        record->ExceptionInformation[0] == 1 && x86_shadow_write_fault(worker.shadow, NULL, (uint64_t)record->ExceptionInformation[1], NULL, NULL))
+        record->ExceptionInformation[0] == 1 && x86_shadow_write_fault(worker.shadow, NULL, written, NULL, NULL))
         return EXCEPTION_CONTINUE_EXECUTION;
     if (!thread) return EXCEPTION_CONTINUE_SEARCH;
     X86ThreadState *state = &thread->shadow;
@@ -907,7 +946,7 @@ static void setup_vdso_clock(void) {
 // The process's vDSO page (worker.image.vdso), as it now is, kept by the clock keeper.
 static void keep_vdso_clock(void) {
     if (!worker.image.vdso.value) return;
-    const unsigned char *page = (const unsigned char *)(uintptr_t)worker.image.vdso.value;
+    const unsigned char *page = guest_memory_data(&worker.image.memory, worker.image.vdso.value);
     MmSpace space = windows_memory_space(&worker.image.memory, &worker.image.allocations);
     guest_vdso_clock_attach(&space, &worker.process.locks.mm, worker.image.vdso,
                             ((const VdsoClockData *)(page + VDSO_VVAR_OFFSET))->version);
@@ -993,6 +1032,7 @@ static unsigned __stdcall enter_child(void *argument) {
     CloseHandle(thread->ready);
     if (thread->snapshot_staged && windows_snapshot_wait_release()) ExitProcess(125);
     active = thread;
+    window_thread();
     thread->shadow.task = engine_task(thread);
     uintptr_t shadow_pc = x86_shadow_continue(&thread->shadow);
     x86_64_shadow_enter_asm(&thread->shadow, shadow_pc);
@@ -1040,7 +1080,8 @@ static int64_t guest_random(const uint64_t args[6]) {
     if (!size) return 0;
     size = guest_memory_prefix(&worker.image.memory, (GuestAddress){args[0]}, size, GUEST_WRITE);
     if (!size) return -14;
-    if (BCryptGenRandom(NULL, (void *)(uintptr_t)args[0], (ULONG)size, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+    if (BCryptGenRandom(NULL, guest_memory_data(&worker.image.memory, args[0]), (ULONG)size,
+                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
         return -5;
     return size;
 }
@@ -1117,6 +1158,7 @@ typedef struct {
     uint64_t processes; // the process table's section, inherited (host/win32/children.h)
     int64_t clock_offset; // the instance's (core/task/clock.h), which a restore may have set
     WindowsMountsRecord mounts;
+    char window[64]; // the guest window's setting (windows_window_setting), which the child starts too
     // A fork child's alone, from here on.
     uint64_t brk_start, brk, vdso, vdso_sigreturn;
     char cwd[KERNEL_PATH_MAX];
@@ -1151,6 +1193,7 @@ static int snapshot_worker(WindowsSnapshot *snapshot, ForkProcess *process, int3
         .trace_mask = linux_trace_mask(), .clock_offset = kernel_clock_offset_ns(),
     };
     memcpy(process->debug, debug_text, sizeof(process->debug));
+    snprintf(process->window, sizeof(process->window), "%s", windows_window_setting());
     int error = windows_mounts_inherit(&worker.mounts, snapshot, &process->mounts);
     if (!error) error = windows_snapshot_inherit(snapshot, windows_process_table_section());
     const char *broker = windows_broker_joined();
@@ -1636,7 +1679,7 @@ static int unmap_exits_thread(const GuestSyscall *call, const GuestContext *regs
     size_t mask = worker.image.memory.page_size - 1;
     size_t size = (call->args[1] + mask) & ~mask;
     return regs->rsp - call->args[0] < size && mapped(regs->rip, sizeof(tail), GUEST_READ | GUEST_EXEC) &&
-           !memcmp((const void *)(uintptr_t)regs->rip, tail, sizeof(tail));
+           !memcmp(guest_memory_data(&worker.image.memory, regs->rip), tail, sizeof(tail));
 }
 
 // The active thread's system call, the guest's registers at it (after the instruction) in
@@ -1727,6 +1770,9 @@ static int start_engine(void) {
         // Windows dispatches exceptions on the thread's stack (Wine below the red zone).
         .frames_on_stack = 1,
         .poll_safe_points = 1, // in blocks of code that changes (the rest is diverted)
+        // A guest window's (start_window): its code, the RSP of its threads, its faults.
+        .window = windows_window() ? *windows_window() : (GuestWindow){0},
+        .window_slot = window_slot(),
         .policy = worker.policy,
         .insn = {.random = windows_get_random},
         .trace = worker.trace,
@@ -1749,6 +1795,7 @@ static int start_engine(void) {
 
 // Runs the guest on the first thread, from the registers it was given. Returns only if it cannot.
 static int enter_guest(void) {
+    window_thread();
     active->shadow.task = engine_task(active);
     uintptr_t shadow_pc = x86_shadow_continue(&active->shadow);
     x86_64_shadow_enter_asm(&active->shadow, shadow_pc);
@@ -1895,7 +1942,9 @@ static int build_first_program(GuestAddress *entry, GuestAddress *sp) {
     if (!guest_stack) return -LINUX_ENOMEM;
     GuestMemory *memory = &worker.image.memory;
     memory->stack = (GuestRegion){.start = {(uintptr_t)guest_stack}, .size = GUEST_STACK_BYTES, .permissions = GUEST_READ | GUEST_WRITE};
-    return windows_image_build(&loader, &worker.program, &worker.image, guest_stack, entry, sp);
+    // A guest address: in a guest window guest_memory_data has the host's.
+    return windows_image_build(&loader, &worker.program, &worker.image,
+                               guest_memory_data(memory, (uintptr_t)guest_stack), entry, sp);
 }
 
 // Runs the first thread from the program's entry, once the process is open (open_process).
@@ -1976,6 +2025,14 @@ int windows_run_fork(HANDLE section) {
     if (settings && process_size == sizeof(*settings) &&
         set_debug_options(settings->debug, sizeof(settings->debug), settings->debug_count))
         return reject("fork snapshot with malformed debugging switches");
+    // The parent's guest window, before the child's memory (host/win32/window_memory.h).
+    if (settings && process_size == sizeof(*settings)) {
+        char window[sizeof(settings->window)];
+        memcpy(window, settings->window, sizeof(window));
+        window[sizeof(window) - 1] = 0;
+        const char *window_failure = start_window(window);
+        if (window_failure) return reject(window_failure);
+    }
     kernel_futex_init(&worker.futex);
     const ForkThread *thread;
     const char *failure = windows_image_set_page_size(&worker.image, &guest_abi_x86_64);
@@ -1994,7 +2051,8 @@ int windows_run_fork(HANDLE section) {
     active->guest.clear_tid = thread->clear_tid;
     // CLONE_CHILD_SETTID, in the child's own memory.
     if (thread->set_tid && mapped(thread->set_tid, sizeof(uint32_t), GUEST_WRITE))
-        __atomic_store_n((uint32_t *)(uintptr_t)thread->set_tid, (uint32_t)worker.process.pid, __ATOMIC_RELEASE);
+        __atomic_store_n((uint32_t *)guest_memory_data(&worker.image.memory, thread->set_tid), (uint32_t)worker.process.pid,
+                         __ATOMIC_RELEASE);
     active->fs_base = thread->fs_base;
     if ((error = start_engine())) return error;
     GuestContext regs = thread->regs;
@@ -2036,6 +2094,10 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     kernel_futex_init(&worker.futex);
     const char *page_error = windows_image_set_page_size(&worker.image, &guest_abi_x86_64);
     if (page_error) return reject(page_error);
+    // ELFRUN_WINDOW, an experiment off by default (host/win32/window_memory.h): the guest's memory in
+    // a guest window, before any of it is mapped.
+    const char *window_failure = start_window(options->window);
+    if (window_failure) return reject(window_failure);
 
     const char *failure = windows_mounts_from_options(&worker.mounts, options);
     open_descriptor_table();
