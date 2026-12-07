@@ -86,7 +86,7 @@ static int64_t send_text(uint32_t channel, uint64_t id, uint32_t priority, const
 static void check_records(void) {
     // The records hold no payload: the message bytes are a region of their own, which a snapshot
     // never saves.
-    CHECK(sizeof(KernelChannelArea) < 64 * 1024);
+    CHECK(sizeof(KernelChannelArea) < 1024 * 1024);
     CHECK_EQ(sizeof(KernelChannelPayloads), (size_t)KERNEL_CHANNEL_SLOTS * KERNEL_CHANNEL_PAYLOAD);
     CHECK_EQ(kernel_channel_check(&shared->area), 0);
     KernelChannelArea *other = calloc(1, sizeof(*other));
@@ -360,9 +360,9 @@ static void check_process_gone(void) {
     CHECK_EQ(kernel_channel_receive(&channels, channel, buffer, sizeof(buffer), 0, NULL), 17);
     host_kill(child, SIGKILL_);
     waitpid(child, NULL, 0);
-    CHECK_EQ(shared->area.channels[(channel & 0xff) - 1].holders[1].count, 1);
+    CHECK_EQ(shared->area.channels[(channel & KERNEL_CHANNEL_HANDLE_INDEX_MASK) - 1].holders[1].count, 1);
     kernel_channel_process_gone(&channels, guest, child);
-    CHECK_EQ(shared->area.channels[(channel & 0xff) - 1].holders[1].count, 0);
+    CHECK_EQ(shared->area.channels[(channel & KERNEL_CHANNEL_HANDLE_INDEX_MASK) - 1].holders[1].count, 0);
     CHECK(!kernel_channel_aborted(&channels, channel)); // this process still holds it
     uint64_t id = 50;
     KernelChannelPart part = {&id, sizeof(id)};

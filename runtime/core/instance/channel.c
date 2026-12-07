@@ -6,7 +6,7 @@
 
 #include <string.h>
 
-enum { HANDLE_INDEX_BITS = 8, HANDLE_INDEX_MASK = (1u << HANDLE_INDEX_BITS) - 1 };
+enum { HANDLE_INDEX_BITS = KERNEL_CHANNEL_HANDLE_INDEX_BITS, HANDLE_INDEX_MASK = KERNEL_CHANNEL_HANDLE_INDEX_MASK };
 
 _Static_assert((unsigned)KERNEL_CHANNELS <= HANDLE_INDEX_MASK, "channel index fits into a handle");
 
@@ -123,7 +123,7 @@ static int64_t open_channel(KernelChannels *channels, int32_t pid, int64_t host,
     for (unsigned index = first; index < limit; ++index) {
         KernelChannel *channel = &area->channels[index];
         if (channel->state != KERNEL_CHANNEL_FREE) continue;
-        uint32_t generation = (channel->generation + 1) & 0xffffff;
+        uint32_t generation = (channel->generation + 1) & (UINT32_MAX >> HANDLE_INDEX_BITS);
         if (!generation) generation = 1;
         memset(channel, 0, sizeof(*channel));
         if (index < KERNEL_CHANNEL_USER_SLOTS) memset(area->users[index], 0, sizeof(area->users[index]));

@@ -226,7 +226,7 @@ static int receive_port_values(mach_port_t carrier) {
 
 static int move_receive_to(mach_port_t carrier) {
     mach_port_t task = mach_task_self(), port;
-    const mach_port_options_t options = {.flags = MPO_CONTEXT_AS_GUARD | MPO_TEMPOWNER | MPO_INSERT_SEND_RIGHT};
+    mach_port_options_t options = {.flags = MPO_CONTEXT_AS_GUARD | MPO_TEMPOWNER | MPO_INSERT_SEND_RIGHT};
     if (mach_port_construct(task, &options, 0x11223344, &port) || send_port_value(port, 44)) return 1;
     RegisteredPortRequest transfer = {
         .header = {.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND, 0) | MACH_MSGH_BITS_COMPLEX,
