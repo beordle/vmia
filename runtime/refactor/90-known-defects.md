@@ -150,7 +150,7 @@
 | --- | --- | --- |
 | 资源和计时 | `setrlimit`（`getitimer`、`setitimer`、`alarm` 和两个架构的 `timer_create` 一族已在 core，31-timers.md；`getrusage`、`sysinfo`、`getpriority`、`setpriority` 已路由，见"应用矩阵"） | `times`、`clock_settime`、`clock_adjtime`、`settimeofday`、`adjtimex` |
 | 调度和内存 | `mlock`、`munlock`、`mlockall`、`munlockall`、`modify_ldt`、`set_thread_area`、`get_thread_area` | `sched_rr_get_interval`、`sched_setattr`、`sched_getattr`、`mlock2`、`mbind`、`set_mempolicy`、`get_mempolicy`、`migrate_pages`、`move_pages`、`remap_file_pages`、`pkey_*`、`mseal`、`map_shadow_stack` |
-| 线程和进程 | `set_robust_list`、`get_robust_list`、`capget`、`capset` | `execveat`、`pidfd_getfd`、`process_vm_readv`、`process_vm_writev`、`kcmp`、`unshare`、`setns`、`futex_waitv`、`futex_wait`、`futex_wake`、`futex_requeue`、`restart_syscall`、`ptrace`、`seccomp`、`setfsuid`、`setfsgid`、`personality`；aarch64 另缺 `setregid` |
+| 线程和进程 | `set_robust_list`、`get_robust_list`、`capget`、`capset` | `execveat`、`pidfd_getfd`、`kcmp`、`unshare`、`setns`、`futex_waitv`、`futex_wait`、`futex_wake`、`futex_requeue`、`restart_syscall`、`seccomp`、`setfsuid`、`setfsgid`、`personality`；aarch64 另缺 `setregid` |
 | 文件 | — | `sendfile`、`vmsplice`、`copy_file_range`、`close_range`、`sync`、`syncfs`、`sync_file_range`、`readahead`、`fadvise64`、`name_to_handle_at`、`open_by_handle_at`、`fanotify_*`、`*xattrat`、`cachestat` |
 | I/O 和事件 | — | `epoll_pwait2`、`io_setup` 一族、`io_uring_*` |
 | IPC | SysV 的 `shm*`、`sem*`、`msg*` | `mq_*` |
@@ -187,7 +187,7 @@ Rosetta worker 和 AArch64 worker 一样是实例的进程，内核层同为 `ho
 
 | 问题 | 位置 | 处理 |
 | --- | --- | --- |
-| `ptrace` 只到第 2 步：跟踪关系、信号投递停止、等待、读写寄存器和内存（`core/task/ptrace.c`，所有 worker 共用）；系统调用停止、事件、单步、调试寄存器、`NT_X86_XSTATE` 返回 `EIO`，`process_vm_readv/writev`、`/proc/PID/mem` 未做 | `core/task/ptrace.c` | 32-ptrace.md 第 5 节的第 3、4 步 |
+| `ptrace` 只到第 2 步：跟踪关系、信号投递停止、等待、读写寄存器和内存，`process_vm_readv/writev`（`core/task/ptrace.c`、`core/task/remote.c`，所有 worker 共用）；系统调用停止、事件、单步、调试寄存器、`NT_X86_XSTATE` 返回 `EIO`，`/proc/PID/mem` 未做 | `core/task/ptrace.c` | 32-ptrace.md 第 5 节的第 3、4 步 |
 | 不能保存、恢复快照（`--restore` 拒绝） | `worker/darwin_x86_64.c` | 接 `core/snapshot` |
 | 一个进程锁包住每个系统调用（`KERNEL_LOCKS_HOST`，与 AArch64 worker 相同），原来是细粒度锁 | `host/darwin/darwin_guest.c` | `darwin_guest.c` 改用 `KERNEL_LOCKS_FINE` 时两个 worker 一起改 |
 | `/proc/PID/task/TID/stat` 的线程 CPU 时间和 `RUSAGE_THREAD` 不再按线程计 | `host/darwin/darwin_guest.c` | 把原 Rosetta worker 的 Mach 线程计时移进 `darwin_guest.c` |
