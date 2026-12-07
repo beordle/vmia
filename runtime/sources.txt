@@ -155,6 +155,7 @@ core/util/sha256.c
 include host/posix
 core/util/sha256.c
 core/mm/guest_memory.c
+core/mm/guest_window.c
 
 # The ELF suite's native FD table unit, linked with the host section's synchronization code.
 [fd-table-test]
