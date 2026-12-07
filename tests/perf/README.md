@@ -103,7 +103,10 @@ Memory cases report KiB, not time, and are taken once per repetition from `/proc
 (`memory.py`). The case's number is the tree's PSS divided by the number of guest processes (17 for
 the forked trees, 4 for the python instances), so that comparators whose host trees have more or
 fewer processes are compared per guest process; RSS, PSS, private and commit totals are recorded
-beside it. For gVisor and QEMU the tree measured is the host process tree that serves the guest
+beside it. Memory is summed once per address space: a host process that shares another's
+(`clone(CLONE_VM)` without `CLONE_THREAD`, such as the Linux worker's keeper) shows that whole
+address space in its own `smaps`, and is counted in `host_processes` but not again in the sizes
+(`memory.py` tells them apart with `kcmp(KCMP_VM)`). For gVisor and QEMU the tree measured is the host process tree that serves the guest
 (the sandbox and gofer, or the QEMU process), which is the memory the host actually spends.
 
 ### Translator-bound CPU (`cpu.*`)
