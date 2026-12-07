@@ -15,6 +15,7 @@
 typedef struct FuseDevice {
     KernelFuseConn conn;  // channel 0 until it is attached to a connection
     GuestFdTable *table;  // the process's descriptors (FUSE_DEV_IOC_CLONE)
+    KernelFuseDevices *devices; // the opens it is one of
     unsigned open_flags;
     // Woken when a thread of this process queues a request (the channel's listener): poll and
     // epoll of the device in this process. Requests from other processes wake blocking reads,
@@ -23,33 +24,20 @@ typedef struct FuseDevice {
     struct FuseDevice *next;
 } FuseDevice;
 
-// This process's opens of the device, which the listener looks through.
-static struct {
-    KernelMutex lock;
-    int ready;
-    FuseDevice *first;
-} devices;
-
-static void devices_init(void) {
-    // Opens happen under the process's file lock, so the first one does this alone.
-    if (devices.ready) return;
-    kernel_mutex_init(&devices.lock);
-    devices.ready = 1;
-}
-
 static void listener(void *context, uint32_t channel) {
-    (void)context;
-    kernel_mutex_lock(&devices.lock);
-    for (FuseDevice *device = devices.first; device; device = device->next)
+    KernelFuseDevices *devices = context;
+    kernel_mutex_lock(&devices->lock);
+    for (FuseDevice *device = devices->first; device; device = device->next)
         if (device->conn.channel == channel) kernel_wq_notify(&device->queue, GUEST_EVENT_IN);
-    kernel_mutex_unlock(&devices.lock);
+    kernel_mutex_unlock(&devices->lock);
 }
 
 static void attach(FuseDevice *device, uint32_t channel) {
-    kernel_mutex_lock(&devices.lock);
+    kernel_mutex_lock(&device->devices->lock);
     device->conn.channel = channel;
-    kernel_mutex_unlock(&devices.lock);
-    if (device->conn.channels->listener != listener) kernel_channel_listen(device->conn.channels, listener, NULL);
+    kernel_mutex_unlock(&device->devices->lock);
+    if (device->conn.channels->listener != listener)
+        kernel_channel_listen(device->conn.channels, listener, device->devices);
 }
 
 // ---- KernelFileOps ------------------------------------------------------------------------------
@@ -171,13 +159,14 @@ static int device_stat(void *object, KernelStat *out) {
 
 static void device_close(void *object) {
     FuseDevice *device = object;
-    kernel_mutex_lock(&devices.lock);
-    for (FuseDevice **link = &devices.first; *link; link = &(*link)->next)
+    KernelFuseDevices *devices = device->devices;
+    kernel_mutex_lock(&devices->lock);
+    for (FuseDevice **link = &devices->first; *link; link = &(*link)->next)
         if (*link == device) {
             *link = device->next;
             break;
         }
-    kernel_mutex_unlock(&devices.lock);
+    kernel_mutex_unlock(&devices->lock);
     if (device->conn.channel) kernel_fuse_conn_release(&device->conn);
     kernel_wq_destroy(&device->queue);
     free(device);
@@ -203,19 +192,20 @@ static const KernelFileOps device_ops = {
 // ---- The device ---------------------------------------------------------------------------------
 
 int kernel_fuse_device_open(struct Instance *instance, GuestFdTable *table, uint64_t kflags, KernelOpened *out) {
+    KernelFuseDevices *devices = instance ? instance->fuse_devices : NULL;
+    if (!devices) return -LINUX_ENODEV;
     KernelFuseConn conn;
     int error = kernel_fuse_conn_view(instance, 0, &conn);
     if (error) return error;
     FuseDevice *device = calloc(1, sizeof(*device));
     if (!device) return -LINUX_ENOMEM;
-    devices_init();
-    *device = (FuseDevice){.conn = conn, .table = table,
+    *device = (FuseDevice){.conn = conn, .table = table, .devices = devices,
                            .open_flags = (unsigned)(kflags & (KOPEN_ACCMODE | KOPEN_NONBLOCK))};
     kernel_wq_init(&device->queue);
-    kernel_mutex_lock(&devices.lock);
-    device->next = devices.first;
-    devices.first = device;
-    kernel_mutex_unlock(&devices.lock);
+    kernel_mutex_lock(&devices->lock);
+    device->next = devices->first;
+    devices->first = device;
+    kernel_mutex_unlock(&devices->lock);
     *out = (KernelOpened){.resource = {.metadata = device, .kind = GUEST_FILE_KERNEL, .ops = &device_ops}};
     return 0;
 }

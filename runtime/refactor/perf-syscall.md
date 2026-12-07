@@ -53,7 +53,7 @@
   - 出口：没有可投递的信号，没有要恢复的掩码，没有 seccomp trap、`no_restart`、vfork、冻结、作业停止或继续、要转发的进程信号、调试停，任务也不在退出中；
   - ID：core 管理 ID，且没有 PID 命名空间。
 
-  任一条件不满足就返回 0，走原来的完整路径。perf 关闭时，perf 检查仍然只有 `kernel_perf_tasks()` 这一次原子读。
+  任一条件不满足就返回 0，走原来的完整路径。perf 关闭时，perf 检查仍然只有 `kernel_perf_tasks()` 读闸门这一次。
 - `engine/shadow/x86_64_syscall.c`，引擎层：新的 `x86_64_shadow_handle_syscall` 先问 `kernel_syscall_fast`。能回答就写入 `rax` 和 `rip`，在查找表里无锁探测下一个块（64 位代码），命中就直接返回块地址，跳板随即回到翻译代码。不能回答，或者探测落空，就经 `leave_zone` 清 `running`、保存向量状态，再进 `x86_shadow_continue` 或宿主的 `x86_shadow_host_syscall`。后者就是原来 worker 里的 `x86_64_shadow_handle_syscall`，改了名，内容不变。
 
 **惰性保存（`arch/x86_64/shadow_entry.S`）。** `X86ThreadState.vector_live` 由系统调用跳板置 1，表示寄存器里还是 guest 的向量值、状态区里的是旧的；`x86_save_vector` 每次保存后清零。恢复路径看到 `vector_live` 为 1 就跳过 `xrstor`。安全点入口改为有条件保存。其他入口（异常、异步信号转入、普通查找落空）一律无条件保存，并清掉这个标志。所以一旦线程离开无向量区，状态区就是完整的：信号投递、快照、ptrace 和 `/proc` 读到的向量状态都与以前相同。宿主信号处理函数打断无向量区时，由宿主内核保存并恢复完整的 FPU 状态。

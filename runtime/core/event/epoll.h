@@ -63,6 +63,9 @@ typedef struct KernelEpollRegistry {
     // (an open whose descriptor did not fit, a getdents that waited while its file was closed).
     // Those take this spin lock as well. A fork holds the files lock for writing, so no one holds it then.
     uint32_t destroying;
+    // The references the process's epoll_wait and poll calls hold while they work without its
+    // locks (epoll.c, SleepHolds), which its fork copies. Under the process's locks.
+    struct SleepHolds *sleeping;
 #ifdef _WIN32
     SOCKET self_wake_sock;
     struct sockaddr_in self_wake_addr;

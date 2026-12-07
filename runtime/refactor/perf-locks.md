@@ -110,7 +110,7 @@ futex 的类别从 MMR 改成 NONE。读 futex 字的地方自己拿需要的锁
 ### 剩下的
 
 - **互联网 socket 仍按 FD 重跑。** 未发布（没有 fork、epoll、SCM_RIGHTS 过）的 socket 的 `local_state`、SOCKS5 握手和 DNS 中继状态只靠进程锁；发布发生在调用中途时，另一个线程会放掉一把自己没拿到的锁；accept 安装新 fd 后又按 fd 号查回去填字段。要做的是每个包装一把锁（并进 `socket_state_lock`，发布与否都拿）、accept 先填好包装再 `guest_fd_add`、close 保留显式的最终关闭（SO_LINGER），再设 concurrent。约 200 行，集中在 `core/net/socket.c`。
-- **epoll、poll、select 仍是 FD。** 事件循环的等待在睡前、醒后都要独占 `files`。本地 epoll 的 watch 链表、watch 字段、按 `watch_count` 分配的数组、不持引用的 `EpollWatch.file`、静态的 `sleeping_holds` 都只靠进程锁；`kernel_poll_fds` 用文件不取引用。要做的是每个 `KernelEpoll` 一把互斥锁（在锁下复制 watch 并用 `guest_file_try_retain` 取引用，放锁后再 poll）。这是 Electron 类负载的下一项。
+- **epoll、poll、select 仍是 FD。** 事件循环的等待在睡前、醒后都要独占 `files`。本地 epoll 的 watch 链表、watch 字段、按 `watch_count` 分配的数组、不持引用的 `EpollWatch.file`、registry 的 `sleeping` 链表 都只靠进程锁；`kernel_poll_fds` 用文件不取引用。要做的是每个 `KernelEpoll` 一把互斥锁（在锁下复制 watch 并用 `guest_file_try_retain` 取引用，放锁后再 poll）。这是 Electron 类负载的下一项。
 - **AF_UNIX、FIFO、eventfd 各自是实例级的一把锁。** 同一实例里所有 unix socket 的每次操作都拿 `KernelUnixArea.lock`（会 yield 的自旋锁），所以不同 socketpair 上的线程仍在这里排队；FIFO、eventfd 同理。要做的是按端点（FIFO、事件）分锁，区域锁只管表。
 - **共享缓存行。** 每次调用的 `guest_fd_use` 拿描述符表的自旋锁，`files` 读侧也是一个共享计数：mt.io-file 4 线程每次 1.9 µs，单线程 1.0 µs（原生都是 0.38）。可以做无锁查找（条目已是原子发布，描述的释放要推迟到静止点）和按 CPU 的读者计数。
 - ioctl、ftruncate、fsync、fallocate、flock、connect、accept、bind、listen 仍是 FD；ioctl 可以先把 FIONREAD、TCGETS、TIOCGWINSZ、FIONBIO 放进 FILE 类（FIOASYNC 改 `GuestFileAsync`，要留在 FD）。

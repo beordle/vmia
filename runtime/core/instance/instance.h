@@ -99,6 +99,9 @@ struct Instance {
     KernelChannels *channels;
     KernelMountSpace *mounts;
     KernelFuseShared *fuse;
+    // This process's opens of /dev/fuse (core/fs/fuse/dev.h), which the listener of its view of
+    // the channels wakes. NULL: the device does not open.
+    KernelFuseDevices *fuse_devices;
     // The keepers of the instance's host processes (above).
     KernelKeepers *keepers;
     // The instance's file leases (core/instance/lease.h), under the lock word in the table.
@@ -188,6 +191,12 @@ struct Instance {
     // with its remote implementation.
 };
 
+// The view of the instance's perf events that the hooks of `process` read (core/perf/perf.h):
+// NULL for a process without an instance (a test's).
+static inline KernelPerf *kernel_process_perf(const KernelProcess *process) {
+    return process->instance ? process->instance->perf : NULL;
+}
+
 // ---- The instance in memory its processes map (core/instance/instance_local.c) ---------------------------
 
 // What every process of the instance maps: its process table, and its loopback network's table and
@@ -269,6 +278,7 @@ typedef struct {
     KernelDnsMapAccess dns_map; // Instance.dns_map: shared->dns under shared->dns_lock
     KernelProcessTable processes;
     KernelChannels channels;
+    KernelFuseDevices fuse_devices;
     KernelWake wake;
     KernelUnix unix_sockets;
     KernelObjects objects;
