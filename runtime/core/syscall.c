@@ -197,6 +197,10 @@ int64_t kernel_clone_guest(KernelTask *task, const GuestHost *host, KernelCloneA
     uint64_t flags = request.flags;
     int error = kernel_clone_check_namespaces(task, flags);
     if (error) return error;
+    if (kind == KERNEL_TASK_PROCESS) {
+        error = kernel_ptable_darwin_sandbox_fork(kernel_cred_table(task->process), task->process->pid);
+        if (error) return error;
+    }
     if (kind == KERNEL_TASK_PROCESS && (flags & KERNEL_CLONE_FS) && !host->clone_fs_vfork) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_PARENT_SETTID) && !tid_word(memory, request.parent_tid)) return -LINUX_EFAULT;
     if ((flags & (KERNEL_CLONE_CHILD_SETTID | KERNEL_CLONE_CHILD_CLEARTID)) && !tid_word(memory, request.child_tid))
