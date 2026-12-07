@@ -180,6 +180,15 @@ static const struct {
     {"stat", 1006, "cpu  100 0 100 10000 0 0 0 0 0 0\ncpu0 25 0 25 2500 0 0 0 0 0 0\nbtime 1700000000\n"},
     {"sys/fs/inotify/max_user_watches", 1007, "524288\n"},
     {"sys/fs/inotify/max_user_instances", 1008, "1024\n"},
+    // System V IPC's limits (core/ipc/sysvipc.h), Linux's defaults; read only.
+    {"sys/kernel/shmmax", 1020, "18446744073692774399\n"},
+    {"sys/kernel/shmall", 1021, "18446744073692774399\n"},
+    {"sys/kernel/shmmni", 1022, "4096\n"},
+    {"sys/kernel/shm_rmid_forced", 1023, "0\n"},
+    {"sys/kernel/msgmax", 1024, "8192\n"},
+    {"sys/kernel/msgmnb", 1025, "16384\n"},
+    {"sys/kernel/msgmni", 1026, "32000\n"},
+    {"sys/kernel/sem", 1027, "32000\t1024000000\t500\t32000\n"},
 };
 
 
@@ -532,6 +541,12 @@ static char *generate(const KernelProcFs *fs, const char *path, size_t *length, 
         snprintf(line, sizeof(line), "%u\n", kernel_lease_break_time(fs->instance));
         return *ino = 1009, copy_text(line, length);
     }
+    static const char *const sysvipc[] = {"sysvipc/msg", "sysvipc/sem", "sysvipc/shm"};
+    for (unsigned kind = 0; kind < 3; ++kind)
+        if (!strcmp(path, sysvipc[kind])) {
+            *ino = 1401 + kind;
+            return kernel_sysv_render_proc(fs->instance, kind, length);
+        }
     if (!strcmp(path, "cpuinfo")) return *ino = 1001, cpuinfo(fs, length);
     if (!strcmp(path, "uptime")) return *ino = 1003, uptime(length);
     return NULL;
@@ -630,6 +645,7 @@ static int root_entries(const KernelProcFs *fs, KernelDirEntry **entries, size_t
         {"thread-self", 1101, KERNEL_DT_LNK}, {"cpuinfo", 1001, KERNEL_DT_REG}, {"meminfo", 1002, KERNEL_DT_REG},
         {"uptime", 1003, KERNEL_DT_REG}, {"version", 1004, KERNEL_DT_REG}, {"loadavg", 1005, KERNEL_DT_REG},
         {"stat", 1006, KERNEL_DT_REG}, {"net", 1200, KERNEL_DT_DIR}, {"sys", 1300, KERNEL_DT_DIR},
+        {"sysvipc", 1400, KERNEL_DT_DIR},
     };
     *count = sizeof(root) / sizeof(root[0]);
     if (!(*entries = malloc(sizeof(root)))) return -LINUX_ENOMEM;
@@ -1129,8 +1145,17 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
             {"route", 1202, KERNEL_DT_REG},   {"if_inet6", 1203, KERNEL_DT_REG}, {"tcp", 1204, KERNEL_DT_REG},
             {"tcp6", 1205, KERNEL_DT_REG},    {"udp", 1206, KERNEL_DT_REG},   {"udp6", 1207, KERNEL_DT_REG},
         };
+        static const KernelDirEntry sysvipc[] = {
+            {".", 1400, KERNEL_DT_DIR}, {"..", 1000, KERNEL_DT_DIR}, {"msg", 1401, KERNEL_DT_REG},
+            {"sem", 1402, KERNEL_DT_REG}, {"shm", 1403, KERNEL_DT_REG},
+        };
         if (!*path) {
             error = root_entries(fs, &entries, &count);
+        } else if (!strcmp(path, "sysvipc")) {
+            ino = 1400;
+            count = sizeof(sysvipc) / sizeof(sysvipc[0]);
+            if ((entries = malloc(sizeof(sysvipc)))) memcpy(entries, sysvipc, sizeof(sysvipc));
+            else error = -LINUX_ENOMEM;
         } else if (!strcmp(path, "net")) {
             ino = 1200;
             count = sizeof(net) / sizeof(net[0]);
@@ -1242,6 +1267,7 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
     out->blksize = 4096;
     if (!*path) return directory_stat(out, 1000, 0040555u, 2), 0;
     if (!strcmp(path, "net")) return directory_stat(out, 1200, 0040555u, 2), 0;
+    if (!strcmp(path, "sysvipc")) return directory_stat(out, 1400, 0040555u, 2), 0;
     if (sys_directory(path)) return directory_stat(out, sys_ino(path), 0040555u, 2), 0;
     Target target;
     int in_process = process_target(fs, path, &target);

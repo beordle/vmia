@@ -121,7 +121,7 @@ typedef enum {
     GUEST_NANOSLEEP, GUEST_CLOCK_NANOSLEEP, GUEST_MADVISE, GUEST_MINCORE,
     GUEST_PIPE, GUEST_FORK, GUEST_EXECVE, GUEST_WAIT, GUEST_WAITID, GUEST_PTRACE,
     GUEST_GETPPID, GUEST_SIGNALFD,
-    GUEST_SET_ROBUST_LIST, GUEST_GET_ROBUST_LIST, GUEST_RLIMIT, GUEST_ITIMER, GUEST_SYSV_IPC,
+    GUEST_SET_ROBUST_LIST, GUEST_GET_ROBUST_LIST, GUEST_RLIMIT, GUEST_ITIMER,
     GUEST_FCHOWN, GUEST_FCHOWNAT, GUEST_GETRUSAGE, GUEST_MSYNC,
     GUEST_GETCWD, GUEST_CHDIR, GUEST_GETDENTS, GUEST_ACCESSAT,
     GUEST_SETPGID, GUEST_GETPGID, GUEST_GETSID, GUEST_SETSID,
@@ -190,6 +190,10 @@ typedef struct {
     int native_memfd; // the host still supplies this syscall even with a shared instance
     int (*mmap_noreplace_collision)(const uint64_t args[6]); // called with memory read-locked
     int clone_fs_vfork; // this worker can run a synchronous child sharing its filesystem context
+    // Maps open file `file` as mmap(2) (`args`, whose descriptor is unused) maps a descriptor's:
+    // what shmat does with a System V segment's file (core/ipc/sysvipc.h). Called with the address
+    // space locked for writing. The address, or a negative Linux errno. NULL: shmat fails with ENOSYS.
+    int64_t (*map_file)(struct KernelTask *task, const GuestFdResource *file, const uint64_t args[6]);
 } GuestHost;
 
 // Callers validate the guest span and permissions before accessing the backing.

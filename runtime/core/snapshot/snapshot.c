@@ -721,16 +721,9 @@ static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
         // A shared mapping of a tmpfs file is the file's, whose bytes its SNAPSHOT_TMPFS holds.
         uint64_t ino = 0;
         KernelTmpFs *tmpfs = tmpfs_of_object(save->files, memory, region.object, &ino);
-        bool sysv = (region.permissions & GUEST_SYSV_SHARED) != 0;
-        if (sysv) {
-            MmSource source;
-            uint64_t offset;
-            if (!save->sysv_source || save->sysv_source(&region, &source, &offset))
-                return FAIL(save, -LINUX_ENOTSUP, "cannot identify the System V mapping at 0x%llx",
-                            (unsigned long long)address);
-        }
-        bool external = (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == GUEST_SHARED && !tmpfs && !sysv;
-        if ((region.permissions & GUEST_SHARED) && !tmpfs && !sysv && !external &&
+        // A System V attach is a shared mapping of its segment's tmpfs file (core/ipc/sysvipc.h).
+        bool external = (region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) == GUEST_SHARED && !tmpfs;
+        if ((region.permissions & GUEST_SHARED) && !tmpfs && !external &&
             save->session_member != SNAPSHOT_STANDALONE)
             return FAIL(save, -LINUX_ENOTSUP, "a shared anonymous mapping at 0x%llx has no snapshot backing",
                         (unsigned long long)region.start.value);
@@ -769,8 +762,6 @@ static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
             snapshot_put_string(out, kernel_tmpfs_name(tmpfs));
             snapshot_put_u64(out, ino);
             snapshot_put_u64(out, region.offset);
-        } else if (sysv) {
-            snapshot_put_u8(out, REGION_SYSV_SHM);
         } else if (external) {
             snapshot_put_u8(out, REGION_PATH_FILE);
             snapshot_put_string(out, path);
@@ -781,7 +772,7 @@ static int put_memory(KernelSnapshotSave *save, SnapshotWriter *out) {
             snapshot_put_bytes(out, digest, sizeof(digest));
         }
         snapshot_end(out);
-        if (tmpfs || external || sysv) continue;
+        if (tmpfs || external) continue;
         int error = put_pages(save, out, region);
         if (error) return FAIL(save, error, "cannot read guest memory at 0x%llx", (unsigned long long)region.start.value);
     }
@@ -1070,9 +1061,10 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     }
     // The files first: the shared mappings and open files of tmpfs files name them.
     error = save->session_member == SNAPSHOT_SESSION_PEER ? 0 : put_tmpfs(save, out);
-    if (!error && save->session_member != SNAPSHOT_SESSION_PEER && save->save_sysv) {
+    // The System V records after the files: a segment's bytes are a tmpfs file.
+    if (!error && save->session_member != SNAPSHOT_SESSION_PEER) {
         begin_section(out, SNAPSHOT_SYSV_IPC);
-        error = save->save_sysv(out);
+        error = kernel_sysv_snapshot_save(process->instance, out);
         if (error || !out->used) snapshot_cancel(out);
         else snapshot_end(out);
         if (error) FAIL(save, error, "cannot save the System V IPC namespace");
@@ -1390,6 +1382,8 @@ static int restore_path_region(KernelSnapshotRestore *restore, RestoreState *sta
     return 0;
 }
 
+// An attach of a version 0 snapshot (restore_sysv): its segment's file, now a tmpfs file, by where
+// the attach was.
 static int restore_sysv_region(KernelSnapshotRestore *restore, RestoreState *state, GuestRegion region) {
     const MmSpace *space = restore->memory;
     GuestMemory *memory = space->memory;
@@ -1397,9 +1391,9 @@ static int restore_sysv_region(KernelSnapshotRestore *restore, RestoreState *sta
     if ((region.permissions & shared) != (GUEST_SYSV_SHARED | GUEST_SHARED) ||
         (region.permissions & (GUEST_WRITE | GUEST_SHARED_NO_WRITE)) == (GUEST_WRITE | GUEST_SHARED_NO_WRITE))
         return FAIL(restore, -LINUX_EINVAL, "a System V shared mapping is damaged");
-    if (!restore->sysv_source) return FAIL(restore, -LINUX_ENOTSUP, "this worker cannot restore System V mappings");
+    region.permissions &= ~(unsigned)GUEST_SYSV_SHARED;
     MmSource source;
-    int error = restore->sysv_source(&region, &source, &region.offset);
+    int error = kernel_sysv_snapshot_legacy_source(restore->process->instance, &region, &source, &region.offset);
     if (error) return FAIL(restore, error, "the snapshot's System V attachment was not restored");
     if (memory->objects) error = kernel_object_get(memory->objects, &source.object, &region.object);
     if (!error) error = space->host->map(space, region.start.value, region.size,
@@ -1410,6 +1404,7 @@ static int restore_sysv_region(KernelSnapshotRestore *restore, RestoreState *sta
         kernel_objects_unlisted(memory, region.object);
         return FAIL(restore, error, "cannot restore the System V shared mapping");
     }
+    kernel_sysv_snapshot_legacy_attached(restore->process->instance, &region);
     error = grow((void **)&state->regions, &state->region_capacity, state->region_count, sizeof(GuestRegion));
     if (error) return FAIL(restore, error, "out of memory");
     state->regions[state->region_count++] = region;
@@ -1587,6 +1582,9 @@ static int restore_process_table(KernelSnapshotRestore *restore, RestoreState *s
     int error = kernel_snapshot_get_process_table(in, version, saved, &why);
     if (!error) {
         memcpy(table->records, saved, sizeof(*saved));
+        // The mappings restored so far hold their objects under the pid the worker had (none yet):
+        // they are the snapshot's process's.
+        kernel_objects_rename_holder(restore->memory->memory->objects, table->self, process->pid);
         table->self = process->pid;
         KernelPidRecord record;
         if (kernel_ptable_get(table, process->pid, &record) || record.kind != KERNEL_PID_PROCESS)
@@ -1920,11 +1918,14 @@ static int restore_thread(KernelSnapshotRestore *restore, RestoreState *state, u
 // Raise a section's version when its fields change other than by growing at the end, and keep
 // its reader reading every older version (refactor/11-snapshot.md, "兼容").
 
+// 1: the instance's records, the segments' bytes in the tmpfs section (core/ipc/sysvipc.h). 0, a
+// macOS worker's before them: its records, the segments' bytes, and its attaches, which its
+// REGION_SYSV_SHM regions map (kernel_sysv_snapshot_restore_legacy).
 static int restore_sysv(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
     (void)state;
-    (void)version;
-    if (!restore->restore_sysv) return FAIL(restore, -LINUX_ENOTSUP, "this worker cannot restore System V IPC");
-    int error = restore->restore_sysv(in, restore->memory);
+    Instance *instance = restore->process->instance;
+    int error = version ? kernel_sysv_snapshot_restore(instance, in)
+                        : kernel_sysv_snapshot_restore_legacy(instance, restore->memory->memory, in);
     return error ? FAIL(restore, error, "cannot restore the System V IPC namespace") : 0;
 }
 
@@ -1952,7 +1953,7 @@ static const struct {
     {SNAPSHOT_TMPFS, 0, "tmpfs", restore_tmpfs},
     {SNAPSHOT_TMPFS_REFERENCE, 0, "session tmpfs reference", restore_tmpfs_reference},
     {SNAPSHOT_CAMERA, 1, "camera slot", restore_camera},
-    {SNAPSHOT_SYSV_IPC, 0, "System V IPC namespace", restore_sysv},
+    {SNAPSHOT_SYSV_IPC, 1, "System V IPC namespace", restore_sysv},
 };
 
 static int section_index(uint32_t type) {
@@ -2000,6 +2001,8 @@ int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, si
     if (!error && more < 0) error = FAIL(restore, more, "the snapshot is truncated");
     int files_error = finish_files(restore, &state);
     if (!error) error = files_error;
+    // Its memory is back: its System V attaches count again (core/ipc/sysvipc.h).
+    if (!error) kernel_sysv_snapshot_attached(restore->process->instance, restore->memory->memory);
     // A later session member may still need an unnamed node that the leader did not open or map.
     if (!restore->session || error)
         for (size_t i = 0; i < state.tmpfs_count; ++i) kernel_tmpfs_snapshot_finish(state.tmpfs[i]);

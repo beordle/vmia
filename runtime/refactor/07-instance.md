@@ -16,7 +16,7 @@
 | Unix 域 socket 的路径名字空间 | 实例内全局 | macOS：`macos/local_namespace.c`，同样由代理进程提供（`rootfs_serve` 的参数里带着它） |
 | pid 的分配和可见性 | 实例内全局 | macOS：直接用宿主 pid |
 | 信号的跨进程投递 | 实例内全局 | macOS：宿主 `kill`，外加经 supervisor 的进程组投递 |
-| SysV 消息队列、信号量、共享内存 | 系统级全局 | `core/ipc/sysvipc.c`，跨进程是否真的共享待确认（它直接调用 POSIX `mmap` 和 `shm` 接口，Windows 不构建这个文件） |
+| SysV 消息队列、信号量、共享内存 | 系统级全局 | 实例级（已完成，28-sysv-ipc.md）：记录在 `KernelInstanceShared.sysv`，段是实例 tmpfs 的无名文件 |
 | tmpfs 的内容（`/tmp`、`/dev/shm`） | 系统级全局 | 实例级：记录在 `KernelInstanceShared.tmpfs`，字节在 broker 保管的宿主内存对象里（03-files.md"tmpfs"）；每个 worker 都有 `/dev/shm`；macOS 和 Windows ARM64 没有实例共享内存，用进程自己的 |
 | `eventfd`、`timerfd`、`epoll` 实例 | `fork` 后父子共享同一个对象 | 进程内对象，`fork` 后变成两份。`eventfd` 在父子间用作通知时会出错（待确认现在是否有用例覆盖） |
 | `flock` 和 `fcntl` 记录锁 | 系统级全局 | 交给宿主文件锁 |
@@ -92,7 +92,7 @@ typedef enum {
 | `timerfd` | 进程内 | `DESCRIPTION` | 同上。优先级低，`fork` 之后共享 `timerfd` 的程序很少，先在 7.1 的豁免名单里写明 |
 | 内存管道 | `PROCESS` | 保持，但只在 `can_fork` 为假时使用 | `sys_pipe2` 调用 `HostIpc.pipe_create`；Windows 的实现返回内存管道，其他宿主返回宿主管道。这就是决策 D2 的落点 |
 | tmpfs | `PROCESS` | `INSTANCE`（已完成） | 记录在实例共享内存里（`KernelInstanceShared.tmpfs`，`core/fs/tmpfs.h`），文件的字节在宿主内存对象里，由 broker 按 key 保管（13-broker.md"Memory objects"）；`MAP_SHARED` 映射对象本身（03-files.md"tmpfs"） |
-| SysV IPC | 待确认 | `INSTANCE` | 先确认 `core/ipc/sysvipc.c` 现在的跨进程行为。段和队列的登记经 `Instance.shared_object`，共享内存的承载用 `HostIpc` |
+| SysV IPC | `PROCESS`（macOS 原型：宿主文件上的定长区，轮询） | `INSTANCE`（已完成） | 28-sysv-ipc.md：记录在实例共享内存（`KernelInstanceShared.sysv`，锁字），等待用唤醒点，段是实例 tmpfs 的无名文件、按 memfd 映射（`GuestHost.map_file`），附着数在对象表的持有上；没有用 `shared_object` 和 `HostIpc` |
 
 **完成标准。** 7.1 的测试里豁免名单只剩 `timerfd`（如果决定暂缓）和有明确理由的条目。
 

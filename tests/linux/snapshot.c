@@ -36,6 +36,13 @@
 //                           that each kept its bytes, mode and size, that the mappings are still
 //                           the files' (a write through one is read through the descriptor), and
 //                           prints "PASSED"
+//   snapshot sysv GO_FILE   makes System V objects (runtime/refactor/28-sysv-ipc.md): a segment by
+//                           key, attached, with bytes; one attached and removed (IPC_RMID); a
+//                           semaphore set with values and a SEM_UNDO adjustment; a queue with two
+//                           messages; prints "ready" and waits for GO_FILE; then checks that each
+//                           kept its id, its key, its attaches and its contents, that the attach is
+//                           still the segment's (a second attach sees a write through it), and
+//                           prints "PASSED"
 //
 // Output goes straight to descriptor 1 (dprintf), so that no stdio buffer is in a snapshot.
 
@@ -47,6 +54,10 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/ipc.h>
+#include <sys/msg.h>
+#include <sys/sem.h>
+#include <sys/shm.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -439,6 +450,61 @@ static int shm(const char *go) {
     return 0;
 }
 
+static int sysv(const char *go) {
+    enum { KEY = 0x53595356 };
+    int segment = shmget(KEY, 3 * 4096 + 5, IPC_CREAT | IPC_EXCL | 0640);
+    char *attach = segment < 0 ? (void *)-1 : shmat(segment, NULL, 0);
+    int removed = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600);
+    char *orphan = removed < 0 ? (void *)-1 : shmat(removed, NULL, 0);
+    if (attach == (void *)-1 || orphan == (void *)-1) return fail("cannot make the segments");
+    strcpy(attach, "segment head");
+    strcpy(attach + 3 * 4096, "tail");
+    strcpy(orphan, "removed but attached");
+    if (shmctl(removed, IPC_RMID, NULL)) return fail("cannot remove a segment");
+    int set = semget(IPC_PRIVATE, 3, IPC_CREAT | 0600);
+    struct sembuf up[2] = {{0, 7, 0}, {2, 2, SEM_UNDO}};
+    if (set < 0 || semop(set, up, 2)) return fail("cannot set up the semaphores");
+    int queue = msgget(IPC_PRIVATE, IPC_CREAT | 0600);
+    struct {
+        long type;
+        char text[8];
+    } message = {2, "second"}, first = {1, "first"};
+    if (queue < 0 || msgsnd(queue, &message, 7, 0) || msgsnd(queue, &first, 6, 0)) return fail("cannot queue messages");
+    dprintf(1, "ready\n");
+    while (access(go, F_OK)) pause_ms(10);
+
+    struct shmid_ds status;
+    if (shmget(KEY, 0, 0) != segment) return fail("the segment is not found by its key");
+    if (shmctl(segment, IPC_STAT, &status) || status.shm_nattch != 1 || status.shm_segsz != 3 * 4096 + 5 ||
+        (status.shm_perm.mode & 0777) != 0640)
+        return fail("the segment's record changed");
+    if (strcmp(attach, "segment head") || strcmp(attach + 3 * 4096, "tail")) return fail("the segment lost its bytes");
+    char *again = shmat(segment, NULL, SHM_RDONLY);
+    if (again == (void *)-1) return fail("cannot attach the segment again");
+    strcpy(attach + 100, "written after");
+    if (strcmp(again + 100, "written after")) return fail("the attach is not the segment's any more");
+    if (shmctl(segment, IPC_STAT, &status) || status.shm_nattch != 2) return fail("a new attach does not count");
+    if (shmdt(again) || shmdt(attach) || shmctl(segment, IPC_RMID, NULL)) return fail("cannot detach and remove");
+    if (strcmp(orphan, "removed but attached")) return fail("the removed segment's attach lost its bytes");
+    if (shmctl(removed, IPC_STAT, &status) || status.shm_nattch != 1 || !(status.shm_perm.mode & 01000))
+        return fail("the removed segment's record changed");
+    if (shmdt(orphan) || shmctl(removed, IPC_STAT, &status) != -1) return fail("the removed segment stays");
+    if (semctl(set, 0, GETVAL) != 7 || semctl(set, 1, GETVAL) != 0 || semctl(set, 2, GETVAL) != 2)
+        return fail("the semaphores changed");
+    struct sembuf down = {2, -2, SEM_UNDO};
+    if (semop(set, &down, 1) || semctl(set, 2, GETVAL) != 0) return fail("cannot take the semaphore back");
+    memset(&message, 0, sizeof(message));
+    if (msgrcv(queue, &message, sizeof(message.text), 0, IPC_NOWAIT) != 7 || message.type != 2 ||
+        strcmp(message.text, "second"))
+        return fail("the first message changed");
+    if (msgrcv(queue, &message, sizeof(message.text), 0, IPC_NOWAIT) != 6 || message.type != 1 ||
+        strcmp(message.text, "first"))
+        return fail("the second message changed");
+    if (semctl(set, 0, IPC_RMID) || msgctl(queue, IPC_RMID, NULL)) return fail("cannot remove the set and the queue");
+    dprintf(1, "PASSED\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     last_ns = monotonic_ns();
     if (argc == 3 && !strcmp(argv[1], "counter")) return counter(atoi(argv[2]));
@@ -447,6 +513,7 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "names")) return names(atoi(argv[2]));
     if (argc == 3 && !strcmp(argv[1], "mapped")) return mapped(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "shm")) return shm(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "sysv")) return sysv(argv[2]);
     if (argc == 4 && !strcmp(argv[1], "pipe-capacity")) return pipe_capacity(argv[2], atoi(argv[3]));
     if (argc == 3 && !strcmp(argv[1], "pipe-slots")) return pipe_slots(argv[2]);
     dprintf(2, "usage: snapshot counter N | snapshot state GO_FILE | snapshot signal GO_FILE | snapshot names N |"

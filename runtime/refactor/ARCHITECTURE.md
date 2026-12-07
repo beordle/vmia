@@ -296,7 +296,8 @@ typedef struct Instance Instance;
 struct Instance {
     KernelProcessTable *processes;    // the process table (core/process_table.h)
     KernelUnix *unix_sockets;         // AF_UNIX socket（core/net/unix.h，14-unix-sockets.md），名字在实例的挂载里
-    // 待加入：signal_send（随 macOS 的远程实现），shared_object（随 7.3 的 SysV IPC）
+    // 待加入：signal_send（随 macOS 的远程实现）。SysV IPC 没有用 shared_object：它的记录在
+    // KernelInstanceShared.sysv（28-sysv-ipc.md）
 };
 ```
 

@@ -77,6 +77,29 @@ static int64_t operate(KernelTask *task, const GuestHost *host, GuestOperation o
     return host->operation ? host->operation(task, op, args) : -LINUX_ENOSYS;
 }
 
+// System V IPC (core/ipc/sysvipc.h): shmat maps the segment's file through the worker
+// (GuestHost.map_file), shmdt unmaps through its munmap.
+typedef struct {
+    KernelTask *task;
+    const GuestHost *host;
+} SysvCall;
+
+static int64_t sysv_map(void *context, const GuestFdResource *file, const uint64_t args[6]) {
+    const SysvCall *call = context;
+    return call->host->map_file ? call->host->map_file(call->task, file, args) : -LINUX_ENOSYS;
+}
+
+static int64_t sysv_unmap(void *context, uint64_t address, uint64_t size) {
+    const SysvCall *call = context;
+    return operate(call->task, call->host, GUEST_MUNMAP, (const uint64_t[6]){address, size});
+}
+
+static int64_t sysv(KernelTask *task, const GuestHost *host, unsigned operation, const uint64_t args[5]) {
+    SysvCall call = {.task = task, .host = host};
+    KernelSysvMapper mapper = {.map = sysv_map, .unmap = sysv_unmap, .context = &call};
+    return kernel_sysv_call(task, task->process->memory, &mapper, operation, args);
+}
+
 static int64_t memfd_create(KernelTask *task, const GuestHost *host, const uint64_t args[6]) {
     Instance *instance = task->process->instance;
     if (instance && instance->tmpfs_rights_views && host->files && !host->native_memfd)
@@ -924,8 +947,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 186: case 187: case 188: case 189: // msgget, msgctl, msgrcv, msgsnd
     case 190: case 191: case 192: case 193: // semget, semctl, semtimedop, semop
     case 194: case 195: case 196: case 197: // shmget, shmctl, shmat, shmdt
-        return (GuestSyscallResult){.value = operate(task, host, GUEST_SYSV_IPC,
-            (const uint64_t[6]){call->number - 186, args[0], args[1], args[2], args[3], args[4]})};
+        return (GuestSyscallResult){.value = sysv(task, host, (unsigned)(call->number - 186), args)};
     case 198: return (GuestSyscallResult){.value = operate(task, host, GUEST_SOCKET, args)};
     case 199: return (GuestSyscallResult){.value = operate(task, host, GUEST_SOCKETPAIR, args)};
     case 200: return (GuestSyscallResult){.value = operate(task, host, GUEST_BIND, args)};
@@ -1008,6 +1030,19 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 10: return (GuestSyscallResult){.value = operate(task, host, GUEST_MPROTECT, args)};
     case 11: return (GuestSyscallResult){.value = operate(task, host, GUEST_MUNMAP, args)};
     case 12: return (GuestSyscallResult){.value = operate(task, host, GUEST_BRK, args)};
+    // System V IPC, by x86-64's numbers.
+    case 29: return (GuestSyscallResult){.value = sysv(task, host, KERNEL_SYSV_SHMGET, args)};
+    case 30: return (GuestSyscallResult){.value = sysv(task, host, KERNEL_SYSV_SHMAT, args)};
+    case 31: return (GuestSyscallResult){.value = sysv(task, host, KERNEL_SYSV_SHMCTL, args)};
+    case 64: return (GuestSyscallResult){.value = sysv(task, host, KERNEL_SYSV_SEMGET, args)};
+    case 65: return (GuestSyscallResult){.value = sysv(task, host, KERNEL_SYSV_SEMOP, args)};
+    case 66: return (GuestSyscallResult){.value = sysv(task, host, KERNEL_SYSV_SEMCTL, args)};
+    case 67: return (GuestSyscallResult){.value = sysv(task, host, KERNEL_SYSV_SHMDT, args)};
+    case 68: return (GuestSyscallResult){.value = sysv(task, host, KERNEL_SYSV_MSGGET, args)};
+    case 69: return (GuestSyscallResult){.value = sysv(task, host, KERNEL_SYSV_MSGSND, args)};
+    case 70: return (GuestSyscallResult){.value = sysv(task, host, KERNEL_SYSV_MSGRCV, args)};
+    case 71: return (GuestSyscallResult){.value = sysv(task, host, KERNEL_SYSV_MSGCTL, args)};
+    case 220: return (GuestSyscallResult){.value = sysv(task, host, KERNEL_SYSV_SEMTIMEDOP, args)};
     case 13: return (GuestSyscallResult){.value = kernel_sigaction(task, args[0], args[1], args[2], args[3])};
     case 14: return (GuestSyscallResult){.value = kernel_sigprocmask(task, args[0], args[1], args[2], args[3])};
     case 15: return (GuestSyscallResult){.value = kernel_sigreturn(task)};
