@@ -1210,6 +1210,12 @@ static void emit_plain(X86Emit *e, const unsigned char *raw, const X86Decoded *d
         size_t start = e->len, fixups = e->fixup_count;
         X86WindowResult placed = x86_window_emit(e, raw, d, guest_next_rip);
         if (placed == X86_WINDOW_EMITTED) return;
+        if (placed == X86_WINDOW_FAR) {
+            int32_t disp32;
+            memcpy(&disp32, raw + d->disp_pos, 4);
+            emit_far_rip_rel(e, raw, d, guest_next_rip + (uint64_t)(int64_t)disp32);
+            return;
+        }
         if (placed == X86_WINDOW_UNSUPPORTED) {
             e->len = start;
             e->fixup_count = fixups;

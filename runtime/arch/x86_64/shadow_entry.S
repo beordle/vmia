@@ -170,6 +170,18 @@ X86_SYM(x86_64_shadow_enter_asm):
     mov rax, X86_ARG2
     jmp L_x86_restore_and_go
 
+#ifndef __APPLE__
+// x86_64_shadow_enter_window_asm(X86ThreadState *state, uintptr_t shadow_pc): the same for a thread
+// of a guest window (arch/x86_64/window.h), whose GS base is the window's: translated code finds the
+// state through the host's thread-local storage, which the host set (x86_window_state_offset).
+.p2align 4
+.globl X86_SYM(x86_64_shadow_enter_window_asm)
+X86_SYM(x86_64_shadow_enter_window_asm):
+    mov rbx, X86_ARG1
+    mov rax, X86_ARG2
+    jmp L_x86_restore_and_go
+#endif
+
 // Indirect branch / RET whose target translated code did not find in the lookup table (the
 // emitter's emit_indirect_jump probes it inline): translate the target and continue there.
 // Entry contract (set up by the emitter):
@@ -297,6 +309,7 @@ X86_SYM(x86_64_shadow_syscall_trampoline):
     mov r11, gs:[X86_THREAD_BLOCK_SELF]
     mov r11, [r11 + X86_THREAD_BLOCK_STATE] // X86ThreadState *state
 #endif
+L_x86_syscall_state:
     mov [r11 + X86_SCRATCH0], rax
     mov [r11 + X86_SCRATCH1], rdx
     mov [r11 + X86_SCRATCH2], rsp
@@ -316,6 +329,17 @@ X86_SYM(x86_64_shadow_syscall_trampoline):
     call X86_SYM(x86_64_shadow_handle_syscall)
     add rsp, X86_CALL_SPACE
     jmp L_x86_restore_and_go
+
+#ifndef __APPLE__
+// The same for translated code of a guest window, whose GS base is the window's (arch/x86_64/
+// window.h): the state is the host's thread-local at x86_window_state_offset from the FS base.
+.p2align 4
+.globl X86_SYM(x86_64_shadow_syscall_window_trampoline)
+X86_SYM(x86_64_shadow_syscall_window_trampoline):
+    movsxd r11, dword ptr [rip + X86_SYM(x86_window_state_offset)]
+    mov r11, fs:[r11]
+    jmp L_x86_syscall_state
+#endif
 
 // x86_64_shadow_save_vector(X86ThreadState *state): the way out of the no-vector zone. Saves the
 // guest's vector registers into the state while they are live (X86_VECTOR_LIVE); nothing

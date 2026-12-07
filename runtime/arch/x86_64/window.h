@@ -8,7 +8,8 @@
 // instead (x86_window_state_offset).
 //
 //   - A memory operand of a guest instruction gets a gs: prefix; a RIP-relative one names its guest
-//     address absolutely. LEA, which accesses nothing, stays as it is.
+//     address absolutely, or, beyond a disp32's reach, through a register (X86_WINDOW_FAR). LEA,
+//     which accesses nothing, stays as it is.
 //   - RSP holds the host address of the guest's stack pointer (arch/window.h): where an instruction
 //     reads it as a value or sets it from one, RSP and the base are converted with rdgsbase, NOT and
 //     LEA, which touch no flags. Arithmetic on RSP itself (sub rsp, imm; and rsp, -16) runs on the
@@ -24,11 +25,6 @@
 
 #include "../window.h"
 #include "shadow_emit_internal.h"
-
-// Where a thread's state pointer is, from the host's FS base: an initial-exec thread-local the
-// host keeps pointed at the state of the thread that runs (set by the host before it translates
-// anything in the mode).
-extern int32_t x86_window_state_offset;
 
 // mov reg, fs:[x86_window_state_offset]: the thread's state, in place of the thread block that
 // GS points to outside the mode.
@@ -46,6 +42,8 @@ void x86_window_subtract_base(X86Emit *e, unsigned reg, unsigned scratch);
 typedef enum {
     X86_WINDOW_PLAIN = 0,
     X86_WINDOW_EMITTED,
+    X86_WINDOW_FAR,         // a RIP-relative operand beyond a disp32: the caller addresses it through a
+                            // register, with gs: (emit_far_rip_rel)
     X86_WINDOW_UNSUPPORTED, // the caller raises SIGILL at it
 } X86WindowResult;
 X86WindowResult x86_window_emit(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t guest_next_rip);

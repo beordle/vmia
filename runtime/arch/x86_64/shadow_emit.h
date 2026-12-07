@@ -144,7 +144,16 @@ typedef struct X86ThreadState {
     // and the engine runs the guest's instructions one at a time while it is set, with a SIGTRAP
     // after each (step_pending: one ran since TF was set at its start).
     uint32_t guest_tf, step_pending;
+    // The base of the guest window the thread runs in (arch/window.h), 0 for none: saved_rsp is the
+    // host address of the guest's stack pointer, this much above the guest's, which GuestContext has
+    // (engine/shadow/x86_64.c, x86_shadow_save_context).
+    uint64_t rsp_bias;
 } X86ThreadState;
+
+// The guest's stack pointer, a guest address (in a window, saved_rsp is the host's: rsp_bias), which
+// whatever reads or sets the guest's RSP outside translated code goes through.
+static inline uint64_t x86_guest_rsp(const X86ThreadState *state) { return state->saved_rsp - state->rsp_bias; }
+static inline void x86_set_guest_rsp(X86ThreadState *state, uint64_t rsp) { state->saved_rsp = rsp + state->rsp_bias; }
 
 _Static_assert(offsetof(X86ThreadState, fs_base) == X86_FS_BASE, "X86_FS_BASE");
 _Static_assert(offsetof(X86ThreadState, dispatch_sp) == X86_DISPATCH_SP, "X86_DISPATCH_SP");
@@ -387,9 +396,16 @@ typedef struct {
 
 // Assembly entrypoints in shadow_entry.S
 extern void x86_64_shadow_enter_asm(X86ThreadState *state, uintptr_t shadow_pc) __attribute__((noreturn));
+// Code of a guest window (X86TranslateRequest.window, arch/x86_64/window.h) finds the state of the
+// thread that runs at this offset from the host's FS base: an initial-exec thread-local the host
+// keeps pointed at it, and sets the offset of before it translates anything for a window.
+extern int32_t x86_window_state_offset;
+// The same for a thread of a guest window, whose GS base is the window's (arch/x86_64/window.h).
+extern void x86_64_shadow_enter_window_asm(X86ThreadState *state, uintptr_t shadow_pc) __attribute__((noreturn));
 extern void x86_64_shadow_dispatch_indirect(void);
 extern void x86_64_shadow_direct_trampoline(void);
 extern void x86_64_shadow_syscall_trampoline(void);
+extern void x86_64_shadow_syscall_window_trampoline(void); // a guest window's (not on macOS)
 extern void x86_64_shadow_trap_trampoline(void);
 extern void x86_64_shadow_learn_trampoline(void);
 // Where a thread that the engine stopped in translated code continues (x86_shadow_steer): rbx is

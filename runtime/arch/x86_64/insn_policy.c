@@ -160,7 +160,9 @@ X86SystemOp x86_insn_system(const X86Decoded *d) {
 
 uint64_t x86_insn_operand_address(const X86Decoded *d, const unsigned char *raw, const X86ThreadState *state,
                                   uint64_t next_rip) {
-    const uint64_t *regs = &state->saved_rax; // in encoding order, as below
+    uint64_t regs[16]; // in encoding order, as below, RSP the guest's
+    memcpy(regs, &state->saved_rax, sizeof regs);
+    regs[4] = x86_guest_rsp(state);
     int64_t disp = 0;
     if (d->disp_size == 1) disp = (int8_t)raw[d->disp_pos];
     else if (d->disp_size == 4) { int32_t d32; memcpy(&d32, raw + d->disp_pos, 4); disp = d32; }
