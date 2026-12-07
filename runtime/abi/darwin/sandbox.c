@@ -8,6 +8,7 @@ enum {
     HEADER_SIZE = 16, NODE_SIZE = 8, BRANCH = 0, TERMINAL = 1,
     MATCH_END = 0x00, LONG_LITERAL = 0x04, ACCEPT = 0x0a, CONCAT = 0x0f,
     LITERAL_BASE = 0x40, ALTERNATIVE_BASE = 0x80, MAX_PATTERN_DEPTH = 16,
+    VNODE_TYPE = 29, LAST_VNODE_TYPE = 7,
 };
 
 static unsigned read16(const uint8_t *p) {
@@ -147,11 +148,18 @@ static const uint8_t *operation_entry(const DarwinSandboxProfile *profile, unsig
 }
 
 int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsigned schema) {
-    enum { STORAGE_CLASS_MAP = 193, MACH_RULE = 1, PATH_RULE = 2 };
+    enum { STORAGE_CLASS_MAP = 193, OPERATIONS = 195, MACH_RULE = 1, PATH_RULE = 2, CREATE_RULE = 4 };
     unsigned lookup = darwin_sandbox_mach_lookup_operation(schema);
-    if (!lookup || !profile->bytes || profile->operations != 195 || read16(profile->bytes)) return -LINUX_EOPNOTSUPP;
+    if (!lookup || !profile->bytes || profile->operations != OPERATIONS || read16(profile->bytes))
+        return -LINUX_EOPNOTSUPP;
+    uint8_t required[OPERATIONS] = {
+        [DARWIN_SANDBOX_FILE_WRITE_FLAGS] = PATH_RULE,
+        [DARWIN_SANDBOX_FILE_WRITE_UNLINK] = PATH_RULE,
+        [DARWIN_SANDBOX_FILE_WRITE_CREATE] = CREATE_RULE,
+    };
+    required[lookup] = MACH_RULE;
     for (unsigned i = 0; i < profile->operations; ++i) {
-        if (i == lookup || i == DARWIN_SANDBOX_FILE_WRITE_FLAGS || i == DARWIN_SANDBOX_FILE_WRITE_UNLINK) continue;
+        if (required[i]) continue;
         int action = terminal_decision(operation_entry(profile, i));
         // The compiler denies this platform-only classifier by default. VMIA cannot assign
         // a vnode the storage classes produced by this mapping, so a plain deny is satisfied.
@@ -166,35 +174,51 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
     for (unsigned i = profile->node_count; i-- > 0;) {
         const uint8_t *node = profile->bytes + profile->nodes + i * NODE_SIZE;
         if (node[0] == TERMINAL) {
-            if (terminal_decision(node) >= 0) coverage[i] = MACH_RULE | PATH_RULE;
+            if (terminal_decision(node) >= 0) coverage[i] = MACH_RULE | PATH_RULE | CREATE_RULE;
             continue;
         }
         unsigned yes = read16(node + 4), no = read16(node + 6);
         if (yes <= i || no <= i) continue;
+        if (node[1] == VNODE_TYPE) {
+            unsigned type = read16(node + 2);
+            if (type && type <= LAST_VNODE_TYPE) coverage[i] = CREATE_RULE & coverage[yes] & coverage[no];
+            continue;
+        }
         int path = node[1] == DARWIN_SANDBOX_PATH;
         if (!path && !darwin_sandbox_is_name_filter(node[1])) continue;
         const PatternInput empty = {.bytes = (const uint8_t *)"", .case_insensitive = path};
         if (check_pattern(profile, node, &empty) >= 0)
-            coverage[i] = (path ? PATH_RULE : MACH_RULE) & coverage[yes] & coverage[no];
+            coverage[i] = (path ? PATH_RULE | CREATE_RULE : MACH_RULE) & coverage[yes] & coverage[no];
     }
-    unsigned lookup_node = read16(profile->bytes + HEADER_SIZE + lookup * 2);
-    unsigned flags_node = read16(profile->bytes + HEADER_SIZE + DARWIN_SANDBOX_FILE_WRITE_FLAGS * 2);
-    unsigned unlink_node = read16(profile->bytes + HEADER_SIZE + DARWIN_SANDBOX_FILE_WRITE_UNLINK * 2);
-    int supported = (coverage[lookup_node] & MACH_RULE) && (coverage[flags_node] & coverage[unlink_node] & PATH_RULE);
+    int result = 0;
+    for (unsigned i = 0; i < profile->operations; ++i) {
+        unsigned node = read16(profile->bytes + HEADER_SIZE + i * 2);
+        if ((coverage[node] & required[i]) != required[i]) {
+            result = -LINUX_EOPNOTSUPP;
+            break;
+        }
+    }
     free(coverage);
-    return supported ? 0 : -LINUX_EOPNOTSUPP;
+    return result;
 }
 
 static int sandbox_pattern_decision(const DarwinSandboxProfile *profile, unsigned operation,
-                                    unsigned filter, const PatternInput *input) {
+                                    unsigned filter, const PatternInput *input, unsigned vnode_type) {
     if (!profile->bytes || operation >= profile->operations) return -LINUX_EINVAL;
     unsigned index = read16(profile->bytes + HEADER_SIZE + operation * 2);
     for (unsigned steps = 0; steps < profile->node_count; ++steps) {
         const uint8_t *node = profile->bytes + profile->nodes + index * NODE_SIZE;
         if (node[0] == TERMINAL) return terminal_decision(node);
-        if (filter == DARWIN_SANDBOX_PATH ? node[1] != DARWIN_SANDBOX_PATH : !darwin_sandbox_is_name_filter(node[1]))
-            return -LINUX_EOPNOTSUPP;
-        int match = node[1] == filter ? check_pattern(profile, node, input) : 0;
+        int match;
+        if (node[1] == VNODE_TYPE && filter == DARWIN_SANDBOX_PATH && vnode_type) {
+            unsigned type = read16(node + 2);
+            if (!type || type > LAST_VNODE_TYPE) return -LINUX_EOPNOTSUPP;
+            match = type == vnode_type;
+        } else {
+            if (filter == DARWIN_SANDBOX_PATH ? node[1] != DARWIN_SANDBOX_PATH : !darwin_sandbox_is_name_filter(node[1]))
+                return -LINUX_EOPNOTSUPP;
+            match = node[1] == filter ? check_pattern(profile, node, input) : 0;
+        }
         if (match < 0) return match;
         index = read16(node + (match ? 4 : 6));
     }
@@ -205,11 +229,11 @@ int darwin_sandbox_name_decision(const DarwinSandboxProfile *profile, unsigned o
                                  unsigned filter, const char *name) {
     if (!darwin_sandbox_is_name_filter(filter)) return -LINUX_EINVAL;
     const PatternInput input = {(const uint8_t *)name, strlen(name), 0};
-    return sandbox_pattern_decision(profile, operation, filter, &input);
+    return sandbox_pattern_decision(profile, operation, filter, &input, 0);
 }
 
-int darwin_sandbox_path_decision(const DarwinSandboxProfile *profile, unsigned operation,
-                                 const char *path) {
+static int path_decision(const DarwinSandboxProfile *profile, unsigned operation,
+                         const char *path, unsigned vnode_type) {
     if (!profile->bytes || operation >= profile->operations) return -LINUX_EINVAL;
     const uint8_t *entry = operation_entry(profile, operation);
     if (entry[0] == TERMINAL) return terminal_decision(entry);
@@ -218,5 +242,24 @@ int darwin_sandbox_path_decision(const DarwinSandboxProfile *profile, unsigned o
     const PatternInput input = {(const uint8_t *)path, strlen(path), 1};
     for (size_t i = 0; i < input.length; ++i)
         if (input.bytes[i] & 0x80) return -LINUX_EOPNOTSUPP;
-    return sandbox_pattern_decision(profile, operation, DARWIN_SANDBOX_PATH, &input);
+    return sandbox_pattern_decision(profile, operation, DARWIN_SANDBOX_PATH, &input, vnode_type);
+}
+
+int darwin_sandbox_path_decision(const DarwinSandboxProfile *profile, unsigned operation, const char *path) {
+    return path_decision(profile, operation, path, 0);
+}
+
+int darwin_sandbox_create_decision(const DarwinSandboxProfile *profile, const char *path, uint32_t mode) {
+    static const uint8_t vnode_types[16] = {
+        [010] = 1, [004] = 2, [006] = 3, [002] = 4, [012] = 5, [014] = 6, [001] = 7,
+    };
+    unsigned type = vnode_types[(mode >> 12) & 017];
+    if (mode && !type) return -LINUX_EINVAL;
+    if (type || !path) return path_decision(profile, DARWIN_SANDBOX_FILE_WRITE_CREATE, path, type);
+
+    for (type = 1; type <= LAST_VNODE_TYPE; ++type) {
+        int result = path_decision(profile, DARWIN_SANDBOX_FILE_WRITE_CREATE, path, type);
+        if (result) return result;
+    }
+    return 0;
 }
