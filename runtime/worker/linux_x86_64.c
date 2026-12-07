@@ -791,7 +791,7 @@ static int64_t finish_vfork(KernelTask *task, int64_t pid) {
 // A signal's default action ended the vfork child the thread runs (kernel_vfork_killed), as the
 // thread delivered it with the guest's registers at `regs`: the child becomes a host process only
 // to die of it, and the thread goes on as the parent, its clone returning the child's pid, with
-// its own signals delivered. Called with the delivery's locks held, which grow to all of them.
+// its own signals delivered (and stopped for, kernel_signal_park). Called with the delivery's locks held, which grow to all of them.
 static void end_killed_vfork(KernelTask *task, GuestContext *regs) {
     int signal = kernel_vfork_killed(task->process);
     kernel_lock_release(task);
@@ -803,6 +803,7 @@ static void end_killed_vfork(KernelTask *task, GuestContext *regs) {
     self.process.abi->syscall_return(regs, result);
     task->regs = regs;
     kernel_signal_deliver(task);
+    kernel_signal_park(task, regs);
 }
 
 // In the host process a vfork child became: each vfork child of the chain (core/task/vfork.h,
@@ -1105,8 +1106,9 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
         result = (GuestSyscallResult){.value = finish_vfork(task, pid < 0 ? -errno : pid)};
     }
     if (!result.exited && kernel_syscall_exit(task, call->number, result.value)) {
+        // A tracer's stop, a snapshot being taken (take_snapshot), a job-control stop.
+        kernel_signal_park(task, call->regs);
         if (kernel_vfork_killed(task->process)) end_killed_vfork(task, call->regs);
-        kernel_signal_park(task, call->regs); // a snapshot is being taken (take_snapshot)
     }
     kernel_lock_release(task);
     if (result.exited == GUEST_EXIT_PROCESS) exit_process((int)result.value);
@@ -1128,8 +1130,8 @@ static void safe_point(LinuxGuestThread *thread, GuestContext *regs, const Linux
     if (fatal) kernel_vfork_kill(task->process, fault->signal);
     else if (fault) kernel_signal_fault(task, fault->signal, fault->code, fault->address);
     else kernel_signal_deliver(task);
+    kernel_signal_park(task, regs); // a tracer's stop, a snapshot being taken (take_snapshot)
     if (kernel_vfork_killed(task->process)) end_killed_vfork(task, regs);
-    kernel_signal_park(task, regs); // a snapshot is being taken (take_snapshot)
     task->regs = NULL;
     kernel_lock_release(task);
 }

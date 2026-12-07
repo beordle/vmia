@@ -745,24 +745,39 @@ static void forward(KernelTask *task, KernelProcess *process) {
 // Delivers what the thread can take now, with `regs` where the guest continues: default actions
 // carried out, handlers entered. An `interrupted` call (EINTR) returns into its handler as
 // `restart` says, or starts again when none runs. A thread that is to end takes nothing: the host
-// ends it. `number` is the system call that returns, NO_SYSCALL out of one.
+// ends it. `number` is the system call that returns, NO_SYSCALL out of one. A traced thread stops
+// for its tracer before each signal (signal-delivery-stop): delivery returns there, with where it
+// goes on in task->trace_stop, and goes on in kernel_signal_hold (deliver_after) once the tracer
+// restarts the thread, with `resumed` the signal it passed on (0: none) and *resumed_info its
+// siginfo.
 enum { NO_SYSCALL = -1 };
-static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int interrupted, GuestRestart restart) {
+static void deliver_after(KernelTask *task, GuestContext *regs, uint64_t number, int interrupted,
+                          GuestRestart restart, int resumed, const LinuxSignalfdSiginfo *resumed_info) {
     KernelProcess *process = task->process;
     const GuestAbi *abi = process->abi;
     LinuxSignalfdSiginfo info;
-    int signal;
-    if (task->exiting || kernel_vfork_killed(process)) return;
-    while ((signal = take_signal(task, ~task->signal_mask, &info))) {
-        // A traced thread stops for its tracer first (signal-delivery-stop), which passes the
-        // signal on, replaces it or suppresses it; one it now blocks waits, as Linux sends it again.
-        if (kernel_ptrace_traced(task)) {
-            signal = kernel_ptrace_signal(task, regs, number == (uint64_t)NO_SYSCALL ? -1 : (int64_t)number, &info);
-            if (!signal || task->exiting) continue;
-            if (task->signal_mask & signal_bit(signal)) {
-                kernel_signal_queue_post(&task->pending, &info);
-                continue;
+    int signal = resumed;
+    if (resumed) info = *resumed_info;
+    for (;; signal = 0) {
+        if (!signal) {
+            if (!(signal = take_signal(task, ~task->signal_mask, &info))) break;
+            // The tracer passes the signal on, replaces it or suppresses it.
+            if (kernel_ptrace_traced(task)) {
+                if (kernel_ptrace_stop_signal(task, number == (uint64_t)NO_SYSCALL ? -1 : (int64_t)number, &info)) {
+                    task->trace_stop.forced = 0;
+                    task->trace_stop.number = number;
+                    task->trace_stop.interrupted = interrupted;
+                    task->trace_stop.restart = (int)restart;
+                    return;
+                }
+                if (task->exiting) continue;
             }
+        } else if (task->exiting) {
+            continue;
+        } else if (task->signal_mask & signal_bit(signal)) {
+            // One the thread now blocks waits, as Linux sends it again.
+            kernel_signal_queue_post(&task->pending, &info);
+            continue;
         }
         const LinuxSigAction *action = kernel_signal_action(process, signal);
         int stop = stops_by_default(signal) && parks_stops(process);
@@ -798,6 +813,11 @@ static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int i
     forward(task, process);
     for (KernelProcess *parent = kernel_vfork_parent(process); parent; parent = kernel_vfork_parent(parent))
         forward(task, parent);
+}
+
+static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int interrupted, GuestRestart restart) {
+    if (task->exiting || kernel_vfork_killed(task->process)) return;
+    deliver_after(task, regs, number, interrupted, restart, 0, NULL);
 }
 
 static void force_signal(KernelTask *task, const LinuxSignalfdSiginfo *info);
@@ -865,6 +885,26 @@ void kernel_signal_deliver(KernelTask *task) {
     deliver(task, regs, (uint64_t)NO_SYSCALL, 0, GUEST_RESTART_NEVER);
 }
 
+// The rest of force_signal, with the signal to deliver (0: none, the tracer suppressed it) and its
+// siginfo: then the other deliverable signals.
+static void force_after(KernelTask *task, GuestContext *regs, int signal, const LinuxSignalfdSiginfo *taken) {
+    KernelProcess *process = task->process;
+    if (task->exiting) return;
+    if (signal && (task->signal_mask & signal_bit(signal))) {
+        kernel_signal_queue_post(&task->pending, taken);
+        signal = 0;
+    }
+    // No signal (the tracer suppressed it), or one the thread ignores (it replaced it): nothing.
+    const LinuxSigAction *action = signal ? kernel_signal_action(process, signal) : NULL;
+    if (action && action->handler == KERNEL_SIG_DFL) {
+        default_action(process, signal);
+    } else if (action && action->handler != KERNEL_SIG_IGN && enter_handler(task, regs, signal, taken)) {
+        set_action(process, SIGSEGV_, (LinuxSigAction){0});
+        default_action(process, SIGSEGV_);
+    }
+    deliver(task, regs, (uint64_t)NO_SYSCALL, 0, GUEST_RESTART_NEVER);
+}
+
 static void force_signal(KernelTask *task, const LinuxSignalfdSiginfo *info) {
     int signal = (int)info->ssi_signo;
     KernelProcess *process = task->process;
@@ -876,26 +916,26 @@ static void force_signal(KernelTask *task, const LinuxSignalfdSiginfo *info) {
         set_action(process, signal, (LinuxSigAction){0});
         if (blocked) kernel_signal_swap_mask(task, task->signal_mask & ~signal_bit(signal));
     }
-    LinuxSignalfdSiginfo taken = *info;
-    if (kernel_ptrace_traced(task)) {
-        // As any other, the signal stops a traced thread first (a debugger's breakpoint is this
-        // SIGTRAP), and goes on as its tracer says: suppressed, replaced, or passed on.
-        signal = kernel_ptrace_signal(task, regs, -1, &taken);
-        if (task->exiting) return;
-        if (signal && (task->signal_mask & signal_bit(signal))) {
-            kernel_signal_queue_post(&task->pending, &taken);
-            signal = 0;
-        }
+    // As any other, the signal stops a traced thread first (a debugger's breakpoint is this
+    // SIGTRAP), and goes on as its tracer says (force_after): suppressed, replaced, or passed on.
+    if (kernel_ptrace_traced(task) && kernel_ptrace_stop_signal(task, -1, info)) {
+        task->trace_stop.forced = 1;
+        return;
     }
-    // No signal (the tracer suppressed it), or one the thread ignores (it replaced it): nothing.
-    const LinuxSigAction *action = signal ? kernel_signal_action(process, signal) : NULL;
-    if (action && action->handler == KERNEL_SIG_DFL) {
-        default_action(process, signal);
-    } else if (action && action->handler != KERNEL_SIG_IGN && enter_handler(task, regs, signal, &taken)) {
-        set_action(process, SIGSEGV_, (LinuxSigAction){0});
-        default_action(process, SIGSEGV_);
+    force_after(task, regs, signal, info);
+}
+
+// The signal-delivery-stop the thread is in is over (kernel_ptrace_hold returned 0): delivery goes
+// on from where it stopped, with the signal the tracer passed on.
+static void resume_delivery(KernelTask *task, GuestContext *regs) {
+    LinuxSignalfdSiginfo info = {0};
+    int signal = kernel_ptrace_resume(task, &info);
+    if (task->trace_stop.forced) {
+        force_after(task, regs, signal, &info);
+        return;
     }
-    deliver(task, regs, (uint64_t)NO_SYSCALL, 0, GUEST_RESTART_NEVER);
+    deliver_after(task, regs, task->trace_stop.number, task->trace_stop.interrupted,
+                  (GuestRestart)task->trace_stop.restart, signal, &info);
 }
 
 void kernel_signal_fault(KernelTask *task, int signal, int32_t code, uint64_t address) {
@@ -1003,6 +1043,13 @@ void kernel_signal_thaw(KernelProcess *process) {
 
 int kernel_signal_hold(KernelTask *task, GuestContext *regs, KernelHoldWait *wait) {
     KernelProcess *process = task->process;
+    // A signal-delivery-stop first: delivery goes on once it is over, and may stop again.
+    while (task->trace_stop.stopped) {
+        if (kernel_ptrace_hold(task, regs, wait)) return 1;
+        resume_delivery(task, regs);
+    }
+    // A vfork child that delivery ended does not stop: the host ends it.
+    if (kernel_vfork_killed(process)) return 0;
     if (!task->parked) {
         if (!delivers(process)) return 0;
         if (parks_stops(process)) report_continued(process);

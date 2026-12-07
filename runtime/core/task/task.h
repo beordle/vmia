@@ -178,6 +178,20 @@ typedef struct KernelTask {
     // Stopped for a snapshot, with its registers in `regs` (kernel_signal_park). Under the
     // process lock.
     int parked;
+    // A signal-delivery-stop the thread is in (core/task/ptrace.h): delivery stopped there and
+    // returned to the host, which asks kernel_signal_hold, and goes on from where it stopped once
+    // the tracer restarts the thread. `stopped` and `syscall` (what orig_rax shows, as the tracer
+    // left it) are ptrace.c's; the rest is where delivery goes on (core/task/sys_signal.c): a
+    // forced signal's (kernel_signal_fault) or deliver's, with its system call `number`, whether it
+    // was `interrupted` and how it restarts (GuestRestart). Only the thread itself reads or writes it.
+    struct {
+        int stopped;
+        int64_t syscall;
+        int forced;
+        uint64_t number;
+        int interrupted;
+        int restart;
+    } trace_stop;
     // The process's locks this thread holds (KERNEL_HELD_* of core/event/kernel_lock.h), the ones it
     // let go of for the sleep it is in, and how deeply kernel_block_begin calls nest. Only the
     // thread itself reads or writes them.

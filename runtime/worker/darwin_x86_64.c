@@ -138,6 +138,7 @@ static void deliver_signal(X86ThreadState *state, const X86ShadowSignal *event) 
     } else {
         kernel_signal_deliver(task);
     }
+    kernel_signal_park(task, &regs); // a tracer's stop
     task->regs = NULL;
     unlock_process();
     x86_shadow_load_context(state, &regs);
@@ -332,7 +333,7 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
         end_thread(thread, (int)result.value);
     }
     task->regs = &regs;
-    kernel_syscall_exit(task, call.number, result.value);
+    if (kernel_syscall_exit(task, call.number, result.value)) kernel_signal_park(task, &regs); // a tracer's stop
     kernel_lock_release(task);
     task->regs = NULL;
     if (worker.exec_pending) {

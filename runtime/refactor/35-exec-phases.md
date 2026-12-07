@@ -11,7 +11,7 @@
 | execve 结束其他线程 | `kernel_exec_end_threads` → `kernel_signal_stop_others(task, KERNEL_STOP_END)`（`core/task/sys_signal.c`） | 调用 execve 的 guest 线程，在系统调用里 | 其他线程都离开线程表，并且没有线程在跑 vfork 子进程 |
 | 冻结 | `kernel_signal_freeze` → `kernel_signal_stop_others(task, KERNEL_STOP_PARK)` | 发起快照的控制线程（不是 guest 线程） | 其他线程都停在 `kernel_signal_park` |
 | 被停住的线程 | `kernel_signal_park`（作业控制的 SIGSTOP，冻结） | 被停住的 guest 线程，在安全点上，不在系统调用里 | `held(process)` 不再成立：SIGCONT、放行 |
-| 被跟踪的线程停着 | `stay_stopped`（`core/task/ptrace.c`） | tracee，在安全点上 | tracer 让它继续；期间替 tracer 回答读写寄存器的请求（`answer`） |
+| 被跟踪的线程停着 | 原来是 `stay_stopped`（`core/task/ptrace.c`），在信号投递中间；现在是 `kernel_ptrace_hold`（第 4 节） | tracee，在安全点上 | tracer 让它继续；期间替 tracer 回答读写寄存器的请求（`answer`） |
 | vfork 子进程 exec | `kernel_exec_record_start` → `HostProc.start_exec` | 跑子进程的那个线程，在 execve 里 | 宿主把新进程起来 |
 
 vfork 本身不算等待：子进程就在父线程上跑（`core/task/vfork.h`），线程一直在执行，只是暂时属于子进程。
@@ -81,8 +81,13 @@ int kernel_signal_hold(KernelTask *task, GuestContext *regs, KernelHoldWait *wai
 - `task->parked`、`regs` 的设置和 `report_stopped`、`report_continued` 都留在 `kernel_signal_hold` 里。哪次调用开始停、哪次调用结束停，由 `task->parked` 区分。
 - 已实现：`KernelHoldWait` 和就地睡的 `kernel_hold_wait` 在 `core/event/park.h`。`kernel_signal_park` 就是上面那个循环，加上 `kernel_current` 的切换（`HostThread.wait_signal` 放开的是 `kernel_current` 持有的锁）。截止时间留在 `*wait` 里：下次问时已经过了，就先 `interrupt_running`，和原来"等超时就再打断"一样。
 - **ptrace 停止**用同样的形状。每次问先回答 tracer 排队的请求（`answer`），再看是否还停着。tracee 只在它自己的线程上读写寄存器（`32-ptrace.md`），这一点不变；在 M:1 下，"被唤醒回答请求"就是调度器让它跑一下。
-  - 已实现为 `ptrace.c` 里的 `hold_stopped`，`stay_stopped` 是它的循环。每次问都先读 `wake` 再看 `stopped` 和请求队列：两者都在表锁下改，改完才动 `wake`。
-  - 还没有公开成 `kernel_ptrace_hold`：这个停是在信号投递中间进去的（`deliver` → `kernel_ptrace_signal`），停完还要接着投递 tracer 给的信号。公开它要先把投递拆成"停之前"和"停之后"两段，留给 M4 需要时做。
+  - 已实现，公开为 `kernel_ptrace_hold(task, regs, &wait)`（`core/task/ptrace.h`），和 `kernel_signal_hold` 同形。每次问都先读 `wake` 再看 `stopped` 和请求队列：两者都在表锁下改，改完才动 `wake`。
+  - 信号投递拆成了停前、停后两段（`sys_signal.c`）：
+    - 停前：`deliver`（或强制信号的 `force_signal`）取到信号，被跟踪就调 `kernel_ptrace_stop_signal` 进入停止，把"从哪接着投递"记在 `task->trace_stop`（系统调用号、是否被打断、重启方式、是不是强制信号；`syscall` 是 tracer 看到、可能改了的 `orig_rax`），然后直接返回宿主。投递时的寄存器不动。
+    - 停后：`kernel_signal_hold` 一开始先问 `kernel_ptrace_hold`；返回 0 后 `kernel_ptrace_resume` 取 tracer 给的信号，`resume_delivery` 接着投递（`deliver_after` 处理这个信号再继续循环，或 `force_after`）。接着投递可能又停（几个信号一起挂着），就再问。之后才是作业控制停止和冻结。
+  - 所以宿主不用第二个调用点：投递之后本来就调 `kernel_signal_park`/`kernel_signal_hold`。原来投递之后不停的几处补上了 `kernel_signal_park`：Rosetta worker 的系统调用返回和安全点、AArch64 引擎的非法指令陷阱（`aarch64_shadow_trap_signal`）。
+  - vfork 子进程：接着投递时默认动作可能结束子进程，所以宿主改成先 `kernel_signal_park`，再看 `kernel_vfork_killed`；`kernel_signal_hold` 对已被结束的子进程直接返回 0。`end_killed_vfork` 投递完父进程的信号后也调一次 `kernel_signal_park`。原生行为不变：原来停在投递中间，现在停在同一组寄存器、同一组锁上。
+  - 其他 ptrace 停止（系统调用停止、fork/exec/exit 事件、`PTRACE_INTERRUPT`）还没有实现（`32-ptrace.md` 第 5 节第 3 步）。做的时候用同一个形状：在停止点记下停止、返回宿主，由 `kernel_signal_hold` 先问 `kernel_ptrace_hold`，再接着做停止之后的那一段。
 
 ## 5. 冻结的发起方
 
@@ -120,7 +125,7 @@ core 的策略不分宿主：A、B 能停下，C 不等待；被停住就返回�
      - 两个线程同时 execve，恰好一个成功，进程只剩新程序；
      - 另一个线程正在跑 vfork 子进程时 execve，等子进程 exec 之后才继续；
      - 被 SIGKILL 时没有泄漏，check K 覆盖准备好的程序。
-3. **`kernel_signal_hold` 和 `kernel_ptrace_hold`**（已完成；ptrace 一半见第 4 节，还在投递内部）。纯重构，原生行为不变。测试：作业控制停止（smoke 的 SIGSTOP/SIGCONT 用例）、快照（L、M、`tests/windows/test_thread_stop.c`）、ptrace（`32-ptrace.md` 列出的测试）。
+3. **`kernel_signal_hold` 和 `kernel_ptrace_hold`**（已完成，见第 4 节）。纯重构，原生行为不变。测试：作业控制停止（smoke 的 SIGSTOP/SIGCONT 用例）、快照（L、M、`tests/windows/test_thread_stop.c`）、ptrace（`32-ptrace.md` 列出的测试）。
 4. **`start_exec` 的"已开始"回答**（core 侧已完成，见第 3 节 vfork 子进程）：接口和 core 的停下先做好，原生宿主不用。等 wasm 宿主（M4）真正需要时再接上。
 
 做完 1 到 3，core 里就不再有"在宿主里睡着等别的线程"的地方。34-wasm.md 第 7.2 节第 4 类和"现状"一段相应更新。
