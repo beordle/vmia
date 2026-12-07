@@ -246,11 +246,12 @@ enum {
 
 static uint64_t process_ino(int32_t id, unsigned what) { return (uint64_t)(uint32_t)id << 16 | what; }
 
-int32_t kernel_procfs_process_directory(const GuestFdResource *file) {
+int32_t kernel_procfs_process_directory(const GuestFdResource *file, uint64_t *identity) {
     KernelStat status;
-    if (!kernel_generated_owns(&kernel_procfs_ops, NULL, file) || !file->ops->stat ||
-        file->ops->stat(file->metadata, &status) || (status.mode & 0170000u) != 0040000u ||
-        (status.ino & 0xffff) != INO_DIRECTORY || status.ino >> 16 > INT32_MAX)
+    // Only a top-level directory has a subject (procfs_open).
+    if (!kernel_generated_owns(&kernel_procfs_ops, NULL, file) || !(*identity = kernel_listing_subject_of(file)) ||
+        !file->ops->stat || file->ops->stat(file->metadata, &status) || (status.ino & 0xffff) != INO_DIRECTORY ||
+        status.ino >> 16 > INT32_MAX)
         return 0;
     return (int32_t)(status.ino >> 16);
 }
@@ -1198,8 +1199,12 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
         if (kflags & KOPEN_CREAT) return -LINUX_EACCES;
         ino = process_ino(id, INO_DIRECTORY);
         error = process_entries_of(&target, &entries, &count);
-        if (error) return error;
-        return kernel_listing_open(&kernel_procfs_ops, fs, path, entries, count, ino, LINUX_PROC_SUPER_MAGIC, kflags, out);
+        if (!error) error = kernel_listing_open(&kernel_procfs_ops, fs, path, entries, count, ino, LINUX_PROC_SUPER_MAGIC,
+                                                kflags, out);
+        // /proc/ID names the allocation of the id it was opened on, as Linux's holds its struct pid
+        // (kernel_procfs_process_directory).
+        if (!error && !target.thread_dir) kernel_listing_subject(out, target.view.task.identity);
+        return error;
     }
     const char *slash = strchr(sub, '/');
     char name[64];

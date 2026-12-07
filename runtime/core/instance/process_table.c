@@ -298,6 +298,11 @@ static void ns_files_exit(KernelPidTable *records, int32_t pid) {
 }
 
 static void release(KernelPidTable *records, KernelPidRecord *record) {
+    // A reaped process a pidfd names: its status stays (KernelPidExit).
+    if (record->kind == KERNEL_PID_PROCESS && record->state == KERNEL_PID_ZOMBIE && record->pidfd)
+        records->exits[records->exits_next++ % KERNEL_PID_EXITS] =
+            (KernelPidExit){.identity = record->identity, .status = record->status,
+                            .pid_namespace = record->pid_namespace};
     if (record->kind == KERNEL_PID_PROCESS) ns_files_exit(records, record->id);
     if (record->cred.user_namespace) kernel_userns_release(&records->user_namespaces, record->cred.user_namespace);
     pidns_put(records, record->pid_namespace);
@@ -1461,6 +1466,33 @@ int kernel_ptable_get(KernelProcessTable *table, int32_t id, KernelPidRecord *ou
     if (record) memcpy(out, record, sizeof(*out));
     unlock(table);
     return record ? 0 : -LINUX_ESRCH;
+}
+
+void kernel_ptable_pidfd_made(KernelProcessTable *table, int32_t pid, uint64_t identity) {
+    lock(table);
+    KernelPidRecord *record = find_process(table->records, pid);
+    if (record && record->identity == identity) record->pidfd = 1;
+    unlock(table);
+}
+
+int kernel_ptable_reaped_status(KernelProcessTable *table, int32_t observer, uint64_t identity, int32_t *status) {
+    int error = -LINUX_ESRCH;
+    lock(table);
+    KernelPidTable *records = table->records;
+    for (unsigned i = 0; identity && error == -LINUX_ESRCH && i < KERNEL_PID_EXITS; ++i) {
+        const KernelPidExit *exit = &records->exits[i];
+        if (exit->identity != identity) continue;
+        // Linux's pid_in_current_pidns. A namespace that has gone since counts as outside, unless
+        // the observer's is the root.
+        if (!pidns_contains(records, pidns_for(records, observer), exit->pid_namespace)) {
+            error = -LINUX_EREMOTE;
+        } else {
+            *status = exit->status;
+            error = 0;
+        }
+    }
+    unlock(table);
+    return error;
 }
 
 int kernel_ptable_list(KernelProcessTable *table, int32_t after, int threads, int32_t *ids, int max) {

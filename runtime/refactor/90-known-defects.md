@@ -406,7 +406,7 @@ Objects whose state Linux shares between processes but a worker keeps per proces
 | tmpfs open file descriptions and FIFOs (G3) | Linux x86-64 and Windows x64 share regular descriptions and FIFO buffers across processes. macOS ARM64 shares regular descriptions on /dev/shm and passes them through AF_UNIX socketpairs | Attach macOS FIFO buffers to the shared instance |
 | Locks core keeps (G4) | tmpfs locks share the instance table on Linux x86-64 and Windows x64, as do Windows x64 disk locks. macOS OFD locks are still process-local | Give macOS a shared instance (G11) |
 | No SysV IPC or POSIX message queues on the Linux and Windows workers (G7) | `ENOSYS` | `core/ipc/sysvipc.c` in the instance |
-| Other processes' attributes and per-process limits (G9) | `prlimit` of another pid `EPERM`, `setpriority` `ENOSYS`, `setrlimit` keeps only `RLIMIT_CORE`, `/proc/PID/fd` of another process `EACCES`; pidfds (04-kernel.md, 4f "pidfd") have no `PIDFD_GET_INFO`, `pidfd_getfd` or `PIDFD_THREAD`, and a `/proc/PID` directory used as one names its pid by number alone | rlimits and priorities in the process table |
+| Other processes' attributes and per-process limits (G9) | `prlimit` of another pid `EPERM`, `setpriority` `ENOSYS`, `setrlimit` keeps only `RLIMIT_CORE`, `/proc/PID/fd` of another process `EACCES`; pidfds (04-kernel.md, 4f "pidfd") have no `pidfd_getfd`, and `PIDFD_GET_INFO` keeps the exit status of the last 64 reaped processes only, and of no thread | rlimits and priorities in the process table |
 | inotify never fires (G10) | `core/sys_misc.c` `inotify_init_guest` | A watch table by object identity beside the dcache journal |
 
 ## Process locks (23-roadmap.md 1.2)

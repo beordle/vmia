@@ -387,6 +387,31 @@ static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table
     CHECK(!error && !strncmp(buffer, "43 (sleep) R 42 42 42 0 -1 ", 27));
     snprintf(path, sizeof(path), "/proc/43/task/%d/task", thread);
     CHECK_EQ(try_stat(path, 0, &status), -LINUX_ENOENT);
+
+    // An open /proc/ID names the allocation of the id it was opened on (pidfd_send_signal's), and
+    // /proc/PID/task/TID or any other file of procfs names none.
+    KernelPidRecord record;
+    CHECK_EQ(kernel_ptable_get(&processes, 43, &record), 0);
+    uint64_t identity = 0;
+    int directory = (int)try_open("/proc/43", 1, KOPEN_RDONLY, 0);
+    CHECK_EQ(kernel_procfs_process_directory(guest_fd_get(table, directory), &identity), 43);
+    CHECK_EQ(identity, record.identity);
+    guest_fd_close(table, directory);
+    CHECK_EQ(kernel_ptable_get(&processes, thread, &record), 0);
+    snprintf(path, sizeof(path), "/proc/%d", thread); // a thread's, which /proc does not list
+    directory = (int)try_open(path, 1, KOPEN_RDONLY, 0);
+    CHECK_EQ(kernel_procfs_process_directory(guest_fd_get(table, directory), &identity), thread);
+    CHECK_EQ(identity, record.identity);
+    guest_fd_close(table, directory);
+    snprintf(path, sizeof(path), "/proc/43/task/%d", thread);
+    directory = (int)try_open(path, 1, KOPEN_RDONLY, 0);
+    CHECK(directory >= 0);
+    CHECK_EQ(kernel_procfs_process_directory(guest_fd_get(table, directory), &identity), 0);
+    guest_fd_close(table, directory);
+    directory = (int)try_open("/proc/43/stat", 0, KOPEN_RDONLY, 0);
+    CHECK(directory >= 0);
+    CHECK_EQ(kernel_procfs_process_directory(guest_fd_get(table, directory), &identity), 0);
+    guest_fd_close(table, directory);
     CHECK_EQ(try_stat("/proc/43/task/42/stat", 0, &status), -LINUX_ENOENT); // not one of its threads
 
     // A zombie: its state, its exit code, no arguments and no executable left.

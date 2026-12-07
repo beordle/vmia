@@ -65,11 +65,12 @@ static void store_tid(const GuestMemory *memory, uint64_t address, int32_t tid) 
 // CLONE_PIDFD: a pidfd of the child `id` in `files`, before the child exists, so that a clone that
 // cannot have one fails; the child does not keep it (KERNEL_PIDFD_CLONING). The descriptor, or a
 // negative errno.
-static int clone_pidfd(KernelProcess *process, KernelProcessTable *table, GuestFdTable *files, int32_t id) {
+static int clone_pidfd(KernelProcess *process, KernelProcessTable *table, GuestFdTable *files, int32_t id, int thread) {
     KernelPidRecord child;
     GuestFdResource resource;
     int error = kernel_ptable_get(table, id, &child);
-    if (!error) error = kernel_pidfd_create(process->instance, id, child.identity, KERNEL_PIDFD_CLONING, &resource);
+    unsigned flags = KERNEL_PIDFD_CLONING | (thread ? KERNEL_PIDFD_THREAD : 0);
+    if (!error) error = kernel_pidfd_create(process->instance, id, child.identity, flags, &resource);
     return error ? error : guest_fd_add(files, resource, GUEST_FD_CLOEXEC);
 }
 
@@ -96,8 +97,11 @@ int64_t kernel_clone_task(KernelTask *task, GuestFdTable *files, const KernelClo
     if (!error && (flags & KERNEL_CLONE_NEWPID)) error = kernel_ptable_new_pid_namespace(table, id, process->pid);
     int pidfd = -1;
     if (!error && (flags & KERNEL_CLONE_PIDFD)) {
-        pidfd = clone_pidfd(process, table, files, id);
+        pidfd = clone_pidfd(process, table, files, id, thread);
         if (pidfd < 0) error = pidfd;
+        // A thread shares the memory: it finds the word written as it starts, as Linux's
+        // copy_process writes it before the child runs.
+        else if (thread) store_tid(memory, request->pidfd, pidfd);
     }
     const uint64_t args[6] = {flags, request->stack, request->parent_tid, request->child_tid, request->tls,
                               (uint64_t)id};
@@ -121,7 +125,7 @@ int64_t kernel_clone_task(KernelTask *task, GuestFdTable *files, const KernelClo
         if (child && child->host.files != files) guest_fd_close(child->host.files, pidfd);
         // The parent's word, written once the child's memory is its own, as Linux writes it: a fork
         // child finds the word as it was (kernel_clone_guest checked that it can be written).
-        store_tid(memory, request->pidfd, pidfd);
+        if (!thread) store_tid(memory, request->pidfd, pidfd);
     }
     int32_t visible = kernel_ptable_pid_visible(table, process->pid, id);
     if (thread) {
@@ -173,12 +177,19 @@ void kernel_process_exec(KernelTask *task, const KernelExec *program) {
     kernel_task_name_after(task, program);
 }
 
+// A thread or a process ended: its pidfds are readable now, in every process of the instance
+// (core/task/pidfd.h).
+static void tell_pidfds(Instance *instance) {
+    if (instance->wake && instance->task_exits) kernel_wake_notify(instance->wake, instance->task_exits, GUEST_EVENT_IN);
+}
+
 void kernel_task_exit(KernelTask *task) {
     kernel_perf_task_exit(task); // the thread's last share of its counters, and its events' end
     KernelProcessTable *table = kernel_process_table(task->process);
     if (!table) return;
     robust_exit(task);
     kernel_ptable_remove_thread(table, task->tid);
+    tell_pidfds(task->process->instance);
 }
 
 void kernel_process_exit(KernelProcess *process, int32_t status) {
@@ -188,10 +199,7 @@ void kernel_process_exit(KernelProcess *process, int32_t status) {
         kernel_instance_file_locks_reap(process->instance, process->pid);
         kernel_sysv_process_exit(process->instance, process->pid);
         kernel_ptable_exit(table, process->pid, status);
-        // Its pidfds are readable now, in every process of the instance (core/task/pidfd.h).
-        Instance *instance = process->instance;
-        if (instance->wake && instance->process_exits)
-            kernel_wake_notify(instance->wake, instance->process_exits, GUEST_EVENT_IN);
+        tell_pidfds(process->instance);
     }
 }
 

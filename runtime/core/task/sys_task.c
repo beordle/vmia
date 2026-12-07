@@ -25,7 +25,7 @@ enum {
     // anyway; DETACHED is ignored by Linux.
     THREAD_REQUIRED = KERNEL_CLONE_VM | KERNEL_CLONE_FS | KERNEL_CLONE_FILES | KERNEL_CLONE_SIGHAND |
                       KERNEL_CLONE_THREAD,
-    THREAD_ALLOWED = THREAD_REQUIRED | KERNEL_CLONE_SYSVSEM | KERNEL_CLONE_DETACHED | TID_FLAGS,
+    THREAD_ALLOWED = THREAD_REQUIRED | KERNEL_CLONE_SYSVSEM | KERNEL_CLONE_DETACHED | TID_FLAGS | KERNEL_CLONE_PIDFD,
     UNIMPLEMENTED_NAMESPACES = KERNEL_CLONE_NEWNS | KERNEL_CLONE_NEWCGROUP | KERNEL_CLONE_NEWUTS |
                                KERNEL_CLONE_NEWIPC | KERNEL_CLONE_NEWNET,
     ADMIN_NAMESPACES = UNIMPLEMENTED_NAMESPACES | KERNEL_CLONE_NEWPID,
@@ -42,9 +42,9 @@ static int clone_kind(uint64_t flags) {
     if ((flags & KERNEL_CLONE_THREAD) && !(flags & KERNEL_CLONE_SIGHAND)) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_SIGHAND) && !(flags & KERNEL_CLONE_VM)) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_FS) && (flags & (KERNEL_CLONE_NEWNS | KERNEL_CLONE_NEWUSER))) return -LINUX_EINVAL;
-    // A pidfd names a process: not a thread (PIDFD_THREAD is not offered), and not with the
-    // CLONE_DETACHED that once shared its bit.
-    if ((flags & KERNEL_CLONE_PIDFD) && (flags & (KERNEL_CLONE_THREAD | KERNEL_CLONE_DETACHED))) return -LINUX_EINVAL;
+    // Not with the CLONE_DETACHED that once shared its bit. A thread's is a pidfd of that thread
+    // (PIDFD_THREAD), as Linux 6.9 and later make.
+    if ((flags & KERNEL_CLONE_PIDFD) && (flags & KERNEL_CLONE_DETACHED)) return -LINUX_EINVAL;
     // What this kernel does not carry out fails as what a Linux kernel built without it fails:
     // EINVAL, as copy_namespaces answers a namespace the configuration lacks. clone itself exists,
     // so ENOSYS would be wrong.

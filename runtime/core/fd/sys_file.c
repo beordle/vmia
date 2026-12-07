@@ -1725,6 +1725,28 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         break;
     }
     }
+    // PIDFD_GET_INFO, an extensible request: its size is the caller's struct's, the first
+    // version's or more, and the file answers the first version (LinuxPidfdInfo), of which the caller
+    // gets as much as its size holds and zeros past it, as Linux's copy_struct_to_user. The file
+    // reads the mask the caller asks with, and gets no buffer (NULL) when the caller gave none.
+    enum { IOC_SIZE_SHIFT = 16, IOC_SIZE_MASK = 0x3fffu << IOC_SIZE_SHIFT };
+    if ((request & ~IOC_SIZE_MASK) == (KERNEL_PIDFD_GET_INFO & ~IOC_SIZE_MASK) &&
+        (request & IOC_SIZE_MASK) >> IOC_SIZE_SHIFT >= sizeof(LinuxPidfdInfo)) {
+        if (!resource->ops || !resource->ops->ioctl) return -LINUX_ENOTTY;
+        if (!args[2]) return resource->ops->ioctl(resource->metadata, KERNEL_PIDFD_GET_INFO, NULL);
+        LinuxPidfdInfo info = {0};
+        if (get(memory, args[2], &info.mask, sizeof(info.mask))) return -LINUX_EFAULT;
+        int64_t result = resource->ops->ioctl(resource->metadata, KERNEL_PIDFD_GET_INFO, &info);
+        if (result < 0) return result;
+        size_t size = (request & IOC_SIZE_MASK) >> IOC_SIZE_SHIFT;
+        static const unsigned char zeros[64];
+        if (put(memory, args[2], &info, sizeof(info))) return -LINUX_EFAULT;
+        for (size_t done = sizeof(info); done < size; done += sizeof(zeros)) {
+            size_t piece = size - done < sizeof(zeros) ? size - done : sizeof(zeros);
+            if (put(memory, args[2] + done, zeros, piece)) return -LINUX_EFAULT;
+        }
+        return result;
+    }
     for (size_t i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i) {
         if (requests[i].request != request) continue;
         if (!resource->ops || !resource->ops->ioctl) return -LINUX_ENOTTY;

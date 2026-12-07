@@ -1017,13 +1017,17 @@ int64_t kernel_signal_pid(KernelTask *task, int32_t pid, KernelSignalScope scope
     } else {
         queued = sent_by(task, scope == KERNEL_SIGNAL_TO_THREAD ? LINUX_SI_TKILL : LINUX_SI_USER);
     }
-    switch (scope) {
-    case KERNEL_SIGNAL_TO_THREAD: return send_from(task, HOST_SIGNAL_THREAD, visible, visible, signal, &queued);
-    case KERNEL_SIGNAL_TO_GROUP: {
-        int64_t group = kernel_job_control(task, JOB_GET_GROUP, visible, 0);
+    if (scope == KERNEL_SIGNAL_TO_THREAD) return send_from(task, HOST_SIGNAL_THREAD, visible, 0, signal, &queued);
+    // To the process of `pid`, which may be one of its threads (a /proc/TID directory, a pidfd of
+    // PIDFD_THREAD), or to that process's group.
+    KernelPidRecord record;
+    int32_t process_id = kernel_ptable_get(kernel_cred_table(process), pid, &record)
+                             ? 0 : kernel_ptable_pid_visible(kernel_cred_table(process), process->pid, record.tgid);
+    if (!process_id) return -LINUX_ESRCH;
+    if (scope == KERNEL_SIGNAL_TO_GROUP) {
+        int64_t group = kernel_job_control(task, JOB_GET_GROUP, process_id, 0);
         if (group <= 0) return group < 0 ? group : -LINUX_ESRCH;
         return send_from(task, HOST_SIGNAL_PROCESS, -group, 0, signal, &queued);
     }
-    default: return send_from(task, HOST_SIGNAL_PROCESS, visible, 0, signal, &queued);
-    }
+    return send_from(task, HOST_SIGNAL_PROCESS, process_id, 0, signal, &queued);
 }
