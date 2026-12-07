@@ -1,4 +1,5 @@
 #include "core/task/darwin_syscall.h"
+#include "abi/darwin/sandbox.h"
 #include "core/task/darwin_workqueue.h"
 #include "core/errno_map.h"
 #include "core/event/waiter.h"
@@ -3333,14 +3334,68 @@ static int darwin_rootless_storage(KernelTask *task, const GuestHost *host, uint
                                           KERNEL_STORAGE_LABEL_FOLDERS, "/private/var/folders");
 }
 
+static int darwin_sandbox_apply(KernelTask *task, uint64_t address) {
+    const GuestMemory *memory = task->process->memory;
+    DarwinSandboxApply request;
+    if (guest_copy_in(memory, address, &request, sizeof(request))) return -LINUX_EFAULT;
+    if (!request.size || request.size > DARWIN_SANDBOX_PROFILE_MAX) return -LINUX_EINVAL;
+    if (!!request.container != !!request.container_size || request.container_size > DARWIN_PATH_MAX)
+        return -LINUX_EINVAL;
+    uint8_t *bytes = malloc((size_t)request.size);
+    if (!bytes) return -LINUX_ENOMEM;
+    DarwinSandboxProfile profile;
+    int result = guest_copy_in(memory, request.bytecode, bytes, (size_t)request.size);
+    if (!result) result = darwin_sandbox_profile_decode(bytes, (size_t)request.size, &profile);
+    free(bytes);
+    // Profile validation is independent of installing enforcement on the process.
+    return result ? result : -LINUX_ENOSYS;
+}
+
+static int darwin_sandbox_check(KernelTask *task, uint64_t address) {
+    const GuestMemory *memory = task->process->memory;
+    DarwinSandboxQuery request;
+    if (guest_copy_in(memory, address, &request, sizeof(request))) return -LINUX_EFAULT;
+    if (!request.operation || !darwin_sandbox_is_name_filter(request.filter)) return -LINUX_ENOSYS;
+    char operation[64];
+    int error = guest_copy_string(memory, request.operation, operation, sizeof(operation));
+    if (error) return error;
+    if (strcmp(operation, "mach-lookup")) return -LINUX_ENOSYS;
+    if (!request.pid || request.pid > INT32_MAX || request.pid_version > INT32_MAX) return -LINUX_ESRCH;
+    int32_t pid = (int32_t)request.pid;
+    KernelProcessTable *table = kernel_cred_table(task->process);
+    uint64_t identity;
+    if (table) {
+        KernelPidRecord process;
+        error = kernel_ptable_visible_process(table, task->process->pid, pid, 0, NULL, &process);
+        if (error) return error;
+        identity = process.identity;
+    } else {
+        if (pid != kernel_getpid(task)) return -LINUX_ESRCH;
+        identity = darwin_process_identity(NULL, task->process->pid);
+    }
+    if ((request.flags & DARWIN_SANDBOX_CHECK_AUDIT) && request.pid_version != darwin_pid_version(identity))
+        return -LINUX_ESRCH;
+    char name[256];
+    error = guest_copy_string(memory, request.argument, name, sizeof(name));
+    if (error) return error;
+    // The decision is only written once the target has a policy the core can enforce.
+    return -LINUX_ENOSYS;
+}
+
 static int darwin_mac_syscall(KernelTask *task, const GuestHost *host, const uint64_t args[8]) {
-    enum { RESPONSIBILITY_GET = 180, SANDBOX_SET_STORAGE_LABEL = 0x105 };
+    enum { RESPONSIBILITY_GET = 180 };
     const GuestMemory *memory = task->process->memory;
     char policy[128];
     int error = guest_copy_string(memory, args[0], policy, sizeof(policy));
     if (error) return error;
-    if (!strcmp(policy, "Sandbox") && args[1] == SANDBOX_SET_STORAGE_LABEL)
-        return darwin_rootless_storage(task, host, args[2]);
+    if (!strcmp(policy, "Sandbox")) {
+        switch (args[1]) {
+        case DARWIN_SANDBOX_APPLY_PROFILE: return darwin_sandbox_apply(task, args[2]);
+        case DARWIN_SANDBOX_CHECK: return darwin_sandbox_check(task, args[2]);
+        case DARWIN_SANDBOX_SET_STORAGE_LABEL: return darwin_rootless_storage(task, host, args[2]);
+        default: return -LINUX_ENOSYS;
+        }
+    }
     if (strcmp(policy, "Quarantine") || args[1] != RESPONSIBILITY_GET) return -LINUX_ENOSYS;
     struct { int64_t pid; uint64_t out_pid, out_identity, reserved[2]; } query;
     if (guest_copy_in(memory, args[2], &query, sizeof(query))) return -LINUX_EFAULT;
