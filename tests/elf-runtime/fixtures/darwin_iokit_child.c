@@ -1,0 +1,52 @@
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <mach/mach.h>
+#include <string.h>
+#include <unistd.h>
+
+static int verify_iterator(io_iterator_t iterator, uint64_t expected) {
+    if (!iterator || !IOIteratorIsValid(iterator)) return 1;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        io_object_t entry = IOIteratorNext(iterator);
+        uint64_t id;
+        if (!entry || IORegistryEntryGetRegistryEntryID(entry, &id) || id != expected ||
+            IOObjectRelease(entry) || IOIteratorNext(iterator)) return 1;
+        IOIteratorReset(iterator);
+    }
+    return IOObjectRelease(iterator) != KERN_SUCCESS;
+}
+
+int main(void) {
+    mach_port_t main_port;
+    if (IOMainPort(MACH_PORT_NULL, &main_port) || !main_port) return 1;
+    io_registry_entry_t root = IORegistryGetRootEntry(main_port);
+    io_registry_entry_t platform = IORegistryEntryFromPath(main_port, "IOService:/");
+    if (!root || !platform || root == platform) return 2;
+    io_name_t name, class;
+    if (IORegistryEntryGetName(root, name) || strcmp(name, "Root") ||
+        IOObjectGetClass(platform, class) || strcmp(class, "IOPlatformExpertDevice")) return 3;
+
+    io_service_t resources = IOServiceGetMatchingService(main_port, IOServiceMatching("IOResources"));
+    io_registry_entry_t path_entry = IORegistryEntryFromPath(main_port, "IOService:/IOResources");
+    uint64_t resources_id, path_id, platform_id;
+    if (!resources || !path_entry || IORegistryEntryGetRegistryEntryID(resources, &resources_id) ||
+        IORegistryEntryGetRegistryEntryID(path_entry, &path_id) || resources_id != path_id ||
+        IORegistryEntryGetRegistryEntryID(platform, &platform_id) || resources_id == platform_id) return 4;
+    io_string_t path;
+    if (IORegistryEntryGetPath(resources, kIOServicePlane, path) || strcmp(path, "IOService:/IOResources") ||
+        IORegistryEntryGetNameInPlane(resources, kIOServicePlane, name) || strcmp(name, "IOResources") ||
+        IOObjectRelease(resources) || !IOObjectConformsTo(path_entry, "IOService")) return 5;
+    if (IORegistryEntryFromPath(main_port, "IOService:/vmia-absent-device") ||
+        IOServiceGetMatchingService(main_port, IOServiceMatching("VMIAAbsentService"))) return 6;
+
+    io_iterator_t matching, parents;
+    if (IOServiceGetMatchingServices(main_port, IOServiceMatching("IOResources"), &matching) ||
+        verify_iterator(matching, resources_id) ||
+        IORegistryEntryGetParentIterator(path_entry, kIOServicePlane, &parents) ||
+        verify_iterator(parents, platform_id)) return 7;
+    if (IOObjectRelease(root) || IOObjectRelease(platform) || IOObjectRelease(path_entry) ||
+        mach_port_deallocate(mach_task_self(), main_port)) return 8;
+
+    static const char message[] = "Darwin child wrote this\n";
+    return write(9, message, sizeof(message) - 1) != sizeof(message) - 1;
+}

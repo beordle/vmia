@@ -17,7 +17,7 @@ enum { DARWIN_PORT_PAGE = 64, DARWIN_PORT_PAGES = 64, DARWIN_PORTS = DARWIN_PORT
        DARWIN_PORT_WORDS = DARWIN_PORTS / 64 };
 enum {
     DARWIN_PORT_RECEIVE, DARWIN_PORT_SEMAPHORE, DARWIN_PORT_VOUCHER, DARWIN_PORT_SERVICE,
-    DARWIN_PORT_THREAD, DARWIN_PORT_SET, DARWIN_PORT_REMOTE,
+    DARWIN_PORT_THREAD, DARWIN_PORT_SET, DARWIN_PORT_REMOTE, DARWIN_PORT_IOKIT,
 };
 
 typedef struct {
@@ -138,6 +138,7 @@ typedef struct {
     int64_t timer_deadline;
     uintptr_t receiver;
     enum DarwinDisplayService service;
+    uint16_t iokit_object, iokit_matches, iokit_remaining;
     int32_t count;
     struct DarwinSemaphoreWait *waiters;
     struct DarwinMachPacket *messages, *last_message;

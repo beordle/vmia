@@ -1,4 +1,5 @@
 #include "core/task/darwin_syscall.h"
+#include "abi/darwin/iokit.h"
 #include "abi/darwin/sandbox.h"
 #include "core/task/darwin_workqueue.h"
 #include "core/errno_map.h"
@@ -2804,6 +2805,199 @@ static int darwin_task_qos(KernelTask *task, uint64_t address, uint32_t local, u
     return DARWIN_KERN_SUCCESS;
 }
 
+enum { IO_MAIN, IO_ITERATOR, IO_REGISTRY_ROOT, IO_PLATFORM, IO_RESOURCES };
+
+typedef struct { const char *name, *class, *path; uint16_t children, parents; } DarwinRegistryEntry;
+
+// This describes the VMIA registry. Driver objects and per-host presentation are separate.
+static const DarwinRegistryEntry darwin_io_registry[] = {
+    [IO_REGISTRY_ROOT] = {"Root", "IORegistryEntry", NULL, 1u << IO_PLATFORM, 0},
+    [IO_PLATFORM] = {"VMIA", "IOPlatformExpertDevice", "IOService:/", 1u << IO_RESOURCES, 1u << IO_REGISTRY_ROOT},
+    [IO_RESOURCES] = {"IOResources", "IOResources", "IOService:/IOResources", 0, 1u << IO_PLATFORM},
+};
+
+static int darwin_iokit_conforms(unsigned object, const char *class) {
+    if (!strcmp(class, "OSObject")) return 1;
+    if (object == IO_ITERATOR) return !strcmp(class, "OSIterator");
+    return !strcmp(class, darwin_io_registry[object].class) || !strcmp(class, "IORegistryEntry") ||
+           (object != IO_REGISTRY_ROOT && !strcmp(class, "IOService"));
+}
+
+static int darwin_iokit_port_reply(KernelTask *task, uint64_t address, uint32_t capacity,
+                                  DarwinMachHeader header, unsigned object, uint16_t matches) {
+    if (capacity < sizeof(DarwinMachPortReply)) return 0x10004004; // MACH_RCV_TOO_LARGE
+    DarwinAbiState *state = &task->process->darwin;
+    DarwinPort *port = NULL;
+    if (object != IO_ITERATOR) {
+        for (size_t i = 0; i < state->port_slots; ++i) {
+            DarwinPort *candidate = darwin_port_at(state, i);
+            if (candidate->kind == DARWIN_PORT_IOKIT && candidate->iokit_object == object) {
+                port = candidate;
+                break;
+            }
+        }
+    }
+    int created = !port;
+    if (created) {
+        uint32_t name = darwin_receive_port(state, 0, 0, 0);
+        if (!name) return DARWIN_KERN_NO_SPACE;
+        port = darwin_port(state, name);
+        port->kind = DARWIN_PORT_IOKIT;
+        port->iokit_object = (uint16_t)object;
+        port->iokit_matches = port->iokit_remaining = matches;
+    }
+    if (port->send_refs == UINT16_MAX) return DARWIN_KERN_NO_SPACE;
+    int result = darwin_port_reply(task->process->memory, address, header.local_port, port->name, header.id);
+    if (!result) ++port->send_refs;
+    else if (created) *port = (DarwinPort){0};
+    return result;
+}
+
+static int darwin_iokit_reply(const GuestMemory *memory, uint64_t address, uint32_t capacity,
+                             DarwinMachHeader header, uint32_t status, const void *data, size_t size) {
+    struct {
+        DarwinMachHeader header;
+        uint8_t ndr[8];
+        uint32_t status;
+        uint8_t data[8 + DARWIN_IO_PATH_MAX + 8];
+    } reply = {.header = header, .ndr = {[4] = 1}, .status = status};
+    if (size) memcpy(reply.data, data, size);
+    const uint32_t trailer[] = {0, 8};
+    memcpy(reply.data + size, trailer, sizeof(trailer));
+    reply.header.size = sizeof(DarwinMachHeader) + sizeof(reply.ndr) + sizeof(reply.status) + (uint32_t)size;
+    size_t total = reply.header.size + sizeof(trailer);
+    if (total > capacity) return 0x10004004;
+    return guest_copy_out(memory, address, &reply, total) ? DARWIN_KERN_INVALID_ADDRESS : 0;
+}
+
+static int darwin_iokit_string_reply(const GuestMemory *memory, uint64_t address, uint32_t capacity,
+                                    DarwinMachHeader header, const char *value) {
+    struct { uint32_t offset, count; char value[DARWIN_IO_PATH_MAX]; } body = {0};
+    body.count = (uint32_t)strlen(value) + 1;
+    memcpy(body.value, value, body.count);
+    size_t size = 8 + ((body.count + 3) & ~3u);
+    return darwin_iokit_reply(memory, address, capacity, header, 0, &body, size);
+}
+
+static int darwin_iokit_rpc(KernelTask *task, DarwinPort *port, uint64_t address, uint32_t local,
+                           uint32_t id, uint32_t sent, uint32_t capacity) {
+    const GuestMemory *memory = task->process->memory;
+    enum { HEADER = sizeof(DarwinMachHeader), NDR = 8, MAX_REQUEST = HEADER + NDR + 4 + DARWIN_IO_INBAND_MAX };
+    uint8_t request[MAX_REQUEST];
+    if (sent < HEADER || sent > sizeof(request)) return DARWIN_KERN_INVALID_ARGUMENT;
+    if (guest_copy_in(memory, address, request, sent)) return DARWIN_KERN_INVALID_ADDRESS;
+    DarwinMachHeader header = {.bits = 18u << 8, .local_port = local, .id = (int32_t)id + 100};
+    unsigned object = port ? port->iokit_object : IO_MAIN;
+    if (!port) {
+        if (sent != HEADER) return DARWIN_KERN_INVALID_ARGUMENT;
+        return darwin_iokit_port_reply(task, address, capacity, header, IO_MAIN, 0);
+    }
+    const uint8_t *args = request + HEADER + NDR;
+    size_t arg_size = sent >= HEADER + NDR ? sent - HEADER - NDR : 0;
+    static const uint8_t little_endian_ndr[NDR] = {[4] = 1};
+    if (sent != HEADER && (sent < HEADER + NDR || memcmp(request + HEADER, little_endian_ndr, NDR)))
+        return DARWIN_KERN_INVALID_ARGUMENT;
+    uint32_t status = DARWIN_IO_RETURN_BAD_ARGUMENT;
+    if (object == IO_MAIN) {
+        if (id == DARWIN_IO_GET_ROOT_ENTRY && sent == HEADER)
+            return darwin_iokit_port_reply(task, address, capacity, header, IO_REGISTRY_ROOT, 0);
+        if (id == DARWIN_IO_SERVER_VERSION && sent == HEADER) {
+            const uint32_t version[] = {20140421, 0}; // First revision with in-band binary matching.
+            return darwin_iokit_reply(memory, address, capacity, header, 0, version, sizeof(version));
+        }
+        if (id == DARWIN_IO_ENTRY_FROM_PATH) {
+            const char *path = darwin_iokit_string(args, arg_size, DARWIN_IO_PATH_MAX);
+            if (path) {
+                for (unsigned entry = IO_PLATFORM; entry <= IO_RESOURCES; ++entry)
+                    if (!strcmp(path, darwin_io_registry[entry].path))
+                        return darwin_iokit_port_reply(task, address, capacity, header, entry, 0);
+                status = DARWIN_IO_RETURN_NO_DEVICE;
+            }
+        }
+        if ((id == DARWIN_IO_MATCH_SERVICE_BIN || id == DARWIN_IO_MATCH_SERVICES_BIN) && arg_size >= 4) {
+            uint32_t count;
+            memcpy(&count, args, 4);
+            if (count <= DARWIN_IO_INBAND_MAX && ((count + 3) & ~3u) == arg_size - 4) {
+                char class[DARWIN_IO_NAME_MAX];
+                if (!darwin_iokit_provider_class(args + 4, count, class)) status = DARWIN_IO_RETURN_UNSUPPORTED;
+                else {
+                    uint16_t matches = 0;
+                    for (unsigned entry = IO_PLATFORM; entry <= IO_RESOURCES; ++entry) {
+                        if (!darwin_iokit_conforms(entry, class)) continue;
+                        if (id == DARWIN_IO_MATCH_SERVICE_BIN)
+                            return darwin_iokit_port_reply(task, address, capacity, header, entry, 0);
+                        matches |= (uint16_t)(1u << entry);
+                    }
+                    if (id == DARWIN_IO_MATCH_SERVICES_BIN)
+                        return darwin_iokit_port_reply(task, address, capacity, header, IO_ITERATOR, matches);
+                    status = DARWIN_IO_RETURN_NO_DEVICE;
+                }
+            }
+        }
+    } else if (object == IO_ITERATOR && sent == HEADER) {
+        if (id == DARWIN_IO_ITERATOR_NEXT) {
+            for (unsigned entry = IO_REGISTRY_ROOT; entry <= IO_RESOURCES; ++entry) {
+                if (!(port->iokit_remaining & (1u << entry))) continue;
+                int result = darwin_iokit_port_reply(task, address, capacity, header, entry, 0);
+                if (!result) port->iokit_remaining &= (uint16_t)~(1u << entry);
+                return result;
+            }
+            status = DARWIN_IO_RETURN_NO_DEVICE;
+        } else if (id == DARWIN_IO_ITERATOR_RESET) {
+            int result = darwin_iokit_reply(memory, address, capacity, header, 0, NULL, 0);
+            if (!result) port->iokit_remaining = port->iokit_matches;
+            return result;
+        } else if (id == DARWIN_IO_ITERATOR_IS_VALID) {
+            const uint32_t valid = 1; // The VMIA registry currently has no mutable devices.
+            return darwin_iokit_reply(memory, address, capacity, header, 0, &valid, sizeof(valid));
+        }
+    } else if (object >= IO_REGISTRY_ROOT) {
+        const DarwinRegistryEntry *entry = &darwin_io_registry[object];
+        if (id == DARWIN_IO_OBJECT_GET_CLASS && sent == HEADER)
+            return darwin_iokit_string_reply(memory, address, capacity, header, entry->class);
+        if (id == DARWIN_IO_ENTRY_GET_NAME && sent == HEADER)
+            return darwin_iokit_string_reply(memory, address, capacity, header, entry->name);
+        if (id == DARWIN_IO_ENTRY_GET_PATH || id == DARWIN_IO_ENTRY_GET_NAME_IN_PLANE ||
+            id == DARWIN_IO_ENTRY_GET_CHILDREN || id == DARWIN_IO_ENTRY_GET_PARENTS) {
+            const char *plane = darwin_iokit_string(args, arg_size, DARWIN_IO_NAME_MAX);
+            if (plane && !strcmp(plane, "IOService")) {
+                if (id == DARWIN_IO_ENTRY_GET_CHILDREN || id == DARWIN_IO_ENTRY_GET_PARENTS) {
+                    uint16_t links = id == DARWIN_IO_ENTRY_GET_CHILDREN ? entry->children : entry->parents;
+                    return darwin_iokit_port_reply(task, address, capacity, header, IO_ITERATOR, links);
+                }
+                if (entry->path) {
+                    const char *value = id == DARWIN_IO_ENTRY_GET_PATH ? entry->path : entry->name;
+                    return darwin_iokit_string_reply(memory, address, capacity, header, value);
+                }
+            }
+        }
+        if (id == DARWIN_IO_ENTRY_GET_ID && sent == HEADER) {
+            const uint32_t entry_id[] = {object, 1}; // Stable IDs for the lifetime of this registry.
+            return darwin_iokit_reply(memory, address, capacity, header, 0, entry_id, sizeof(entry_id));
+        }
+        if (id == DARWIN_IO_SERVICE_GET_BUSY_STATE && sent == HEADER && entry->path) {
+            const uint32_t busy = 0;
+            return darwin_iokit_reply(memory, address, capacity, header, 0, &busy, sizeof(busy));
+        }
+        if (id == DARWIN_IO_SERVICE_GET_STATE && sent == HEADER && entry->path) {
+            enum { REGISTERED = 2 };
+            // The published service is active. No driver matching or asynchronous work has run.
+            const uint32_t state[] = {REGISTERED, 0, 0, 0, 0};
+            return darwin_iokit_reply(memory, address, capacity, header, 0, state, sizeof(state));
+        }
+        if (id == DARWIN_IO_OBJECT_CONFORMS_TO) {
+            const char *class = darwin_iokit_string(args, arg_size, DARWIN_IO_NAME_MAX);
+            if (class) {
+                uint32_t matches = (uint32_t)darwin_iokit_conforms(object, class);
+                return darwin_iokit_reply(memory, address, capacity, header, 0, &matches, sizeof(matches));
+            }
+        }
+        if (id == DARWIN_IO_ENTRY_GET_PROPERTY || id == DARWIN_IO_ENTRY_GET_PROPERTY_BIN_BUF)
+            status = DARWIN_IO_RETURN_NOT_FOUND; // Registry entries currently have no additional properties.
+    }
+    return darwin_iokit_reply(memory, address, capacity, header, status, NULL, 0);
+}
+
 static int darwin_mach_rpc(KernelTask *task, const GuestHost *host, const DarwinHost *darwin, const uint64_t args[8]) {
     const GuestMemory *memory = task->process->memory;
     DarwinAbiState *state = &task->process->darwin;
@@ -2859,6 +3053,8 @@ static int darwin_mach_rpc(KernelTask *task, const GuestHost *host, const Darwin
     if (server && server->kind == DARWIN_PORT_SERVICE && server->send_refs && send_address == receive_address)
         return darwin_display_rpc(task, host, darwin, server, reply, send_address, sent, capacity, (uint32_t)args[2], options, id);
     if (vector) return DARWIN_KERN_NOT_SUPPORTED;
+    if (server && server->kind == DARWIN_PORT_IOKIT && server->send_refs)
+        return darwin_iokit_rpc(task, server, args[0], local, id, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 3228)
         return darwin_port_context_reply(task, args[0], local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 3242)
@@ -2886,6 +3082,7 @@ static int darwin_mach_rpc(KernelTask *task, const GuestHost *host, const Darwin
     if (destination == DARWIN_TASK_SELF && (id == 8000 || id == 8001))
         return darwin_restartable_rpc(task, darwin, args[0], local, id, sent, capacity);
     if (destination == DARWIN_HOST_SELF && state->host_refs) {
+        if (id == DARWIN_IO_MAIN_PORT) return darwin_iokit_rpc(task, NULL, args[0], local, id, sent, capacity);
         if (id == 200) return darwin_host_priority_rpc(memory, darwin, args[0], local, sent, capacity);
         if (id == 206) return darwin_host_clock_rpc(memory, state, args[0], local, sent, capacity);
         if (id == 412) return darwin_host_special_port(memory, state, args[0], local, sent, capacity);

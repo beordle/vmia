@@ -29,6 +29,8 @@ Each boot starts with an empty `/private/var/folders` in the upper layer. On the
 
 Guest `launchd` loads the original WindowServer service definition. On macOS build `25A362`, the core accepts compiled profiles whose only guest restrictions are supported Mach lookup name rules. The core enforces those rules on its bootstrap endpoint and supplies decisions for guest `launchd` through `sandbox_check`, including a guest PID generation check for audit-token queries. Process policies survive `fork` and `exec`. Profiles with additional restrictions are rejected, including the original WindowServer profile, which also needs file, device, and process policy hooks. Guest WindowServer startup and GUI are pending.
 
+Apple's original IOKit framework and `ioreg` can query the VMIA device registry through guest Mach rights. The registry publishes an `IOService` plane with the VMIA platform and `IOResources` entries. It supports path lookup, provider-class matching, parent and child traversal, and stable registry IDs. Display and input drivers have yet to be added to the registry.
+
 ## Native macOS x86-64 worker
 
 `darwin-x86_64` is the macOS x86-64 host platform for Linux x86-64 guests. It shares the Linux ELF planner, initial stack, guest ABI, syscall dispatcher and x86-64 shadow engine with the other x86-64 workers. The Darwin adapter supplies guest mappings, executable code banks, pthread thread state and the host vector-state probe. On Apple Silicon, Rosetta runs the x86-64 worker directly as a macOS process.

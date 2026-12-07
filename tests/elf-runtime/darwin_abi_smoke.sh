@@ -5,7 +5,7 @@ set -eu
 unset ELFRUN_WRITABLE_ROOT
 
 if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
-    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|session|bootstrap|windowserver|mach|notify|screens|appkit|appkit-auto|overlay|file-flags|launchd|launchd-external [MACOS_ROOTFS]" >&2
+    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|session|bootstrap|windowserver|mach|iokit|notify|screens|appkit|appkit-auto|overlay|file-flags|launchd|launchd-external [MACOS_ROOTFS]" >&2
     exit 2
 fi
 elfrun=$1
@@ -60,6 +60,11 @@ static)
 libsystem)
     xcrun clang -arch arm64 -O2 "$fixtures/darwin_libsystem_child.c" -o "$out/root/libsystem-child"
     exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/libsystem-child"
+    ;;
+iokit)
+    xcrun clang -arch arm64 -O2 "$fixtures/darwin_iokit_child.c" -framework IOKit -framework CoreFoundation \
+        -o "$out/root/iokit-child"
+    exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/iokit-child"
     ;;
 session)
     xcrun clang -arch arm64 -O2 -Wno-deprecated-declarations "$fixtures/darwin_session_child.c" -framework Security \
