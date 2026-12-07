@@ -59,6 +59,8 @@ static int install_policy(const char *directory) {
         "(version 1) (allow default) (allow file-write-setugid) "
         "(deny ipc-sysv* file-search system-kas-info appleevent-send authorization-right-obtain job-creation) "
         "(deny file-write-finderinfo (literal \"/vmia-xattr-restricted\")) "
+        "(deny file-write-acl (literal \"/vmia-xattr-open\")) "
+        "(deny ipc-posix-sem*) "
         "(deny file-write-unlink (subpath \"%s/blocked\")) "
         "(deny file-write-create (subpath \"%s/create-blocked\")) "
         "(deny file-write-create (require-all (subpath \"%s/typed\") (vnode-type REGULAR-FILE))) "
@@ -166,6 +168,11 @@ static int verify_xattrs(int restricted) {
            getxattr("/vmia-xattr-alias", attribute, NULL, 0, 0, 0) != -1 || errno != EPERM ||
            getxattr("/vmia-xattr-alias", attribute, NULL, 0, 0, XATTR_NOFOLLOW) != -1 || errno != ENOATTR ||
            sandbox_check(getpid(), "file-write-xattr", SANDBOX_FILTER_PATH, "/vmia-xattr-open") ||
+           sandbox_check(getpid(), "file-write-acl", SANDBOX_FILTER_PATH, "/vmia-xattr-open") != 1 ||
+           sandbox_check(getpid(), "file-write-acl", SANDBOX_FILTER_PATH, "/vmia-xattr-restricted") ||
+           setxattr("/vmia-xattr-open", "com.apple.system.Security", "x", 1, 0, XATTR_CREATE) != -1 ||
+           errno != EPERM ||
+           removexattr("/vmia-xattr-open", "com.apple.system.Security", 0) != -1 || errno != EPERM ||
            sandbox_check(getpid(), "file-write-xattr", SANDBOX_FILTER_PATH, "/vmia-xattr-restricted") != 1 ||
            setxattr("/vmia-xattr-alias", attribute, "x", 1, 0, XATTR_REPLACE) != -1 || errno != EPERM ||
            removexattr("/vmia-xattr-pattern", attribute, 0) != -1 || errno != EPERM ||
@@ -481,6 +488,9 @@ int main(void) {
     if (getxattr("/vmia-xattr-open", "com.example.vmia.attribute", NULL, 0) != 6 ||
         getxattr("/vmia-xattr-restricted", "com.example.vmia.attribute", NULL, 0) != -1 || errno != EPERM)
         return 3;
+    fd = open("/vmia-xattr-open", O_RDONLY);
+    if (fd < 0 || fsetxattr(fd, "system.posix_acl_access", "x", 1, XATTR_CREATE) != -1 || errno != EPERM ||
+        fremovexattr(fd, "system.posix_acl_default") != -1 || errno != EPERM || close(fd)) return 3;
     fd = open("/vmia-xattr-restricted", O_RDONLY);
     if (fd < 0 ||
         setxattr("/vmia-xattr-alias", "com.example.vmia.attribute", "x", 1, XATTR_REPLACE) != -1 ||
