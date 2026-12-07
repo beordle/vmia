@@ -85,6 +85,20 @@ typedef struct GuestAbi {
     // record it cannot read, -LINUX_ENOTSUP for state this host cannot hold.
     size_t (*context_encode)(const GuestContext *regs, unsigned char *out, size_t capacity);
     int (*context_decode)(GuestContext *regs, const unsigned char *in, size_t size);
+    // ptrace (core/task/ptrace.h): the registers as Linux's NT_PRSTATUS (x86-64's user_regs_struct,
+    // aarch64's user_pt_regs) and NT_PRFPREG (user_fpregs_struct, user_fpsimd_state), of
+    // ptrace_regs_bytes and ptrace_fpregs_bytes. `bases` are the thread pointer registers a
+    // GuestContext does not hold (x86-64's FS and GS bases), `syscall` what orig_rax shows (-1 out of
+    // a system call). The setters check what Linux's check (-EIO, -EINVAL) and change nothing then.
+    size_t ptrace_regs_bytes, ptrace_fpregs_bytes;
+    // x86-64's struct user, which PTRACE_PEEKUSER and POKEUSER address: its size, its registers
+    // first (NT_PRSTATUS), its debug registers (8 words) at ptrace_user_debug. An ABI whose Linux has
+    // neither those requests nor PTRACE_GETREGS and its kin (AArch64) has 0.
+    size_t ptrace_user_bytes, ptrace_user_debug;
+    void (*ptrace_regs_get)(const GuestContext *regs, const uint64_t bases[2], int64_t syscall, void *out);
+    int (*ptrace_regs_set)(GuestContext *regs, uint64_t bases[2], int64_t *syscall, const void *in);
+    void (*ptrace_fpregs_get)(const GuestContext *regs, void *out);
+    int (*ptrace_fpregs_set)(GuestContext *regs, const void *in);
 } GuestAbi;
 
 enum { GUEST_CONTEXT_RECORD_MAX = 4096 };

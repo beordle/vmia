@@ -118,6 +118,8 @@ static void lock(KernelProcessTable *table) { kernel_ptable_lock_word(table, &ta
 static void unlock(KernelProcessTable *table) { kernel_ptable_unlock_word(&table->records->lock); }
 
 static void signal_group(KernelProcessTable *table, int32_t pgid, int signal);
+static void detach_tracees(KernelPidTable *records, Notices *notices, int32_t tracer, int32_t tgid);
+static void trace_ends(KernelPidTable *records, Notices *notices, KernelPidRecord *record);
 
 static void add_hangup(Notices *notices, int32_t pgid, int cont) {
     if (pgid <= 0) return;
@@ -316,6 +318,11 @@ static void release(KernelPidTable *records, KernelPidRecord *record) {
     pidns_put(records, record->pid_namespace);
     records->child_signals[record - records->records].info.ssi_signo = 0;
     memset(program_of(records, record), 0, sizeof(KernelPidProgram));
+    // Its tracing goes with it; a stopped thread sleeping on `wake` is gone with its process.
+    KernelPtraceRecord *trace = &records->ptrace[record - records->records];
+    uint32_t wake = atomic_load_explicit(&trace->wake, memory_order_relaxed);
+    memset(trace, 0, sizeof(*trace));
+    atomic_store_explicit(&trace->wake, wake + 1, memory_order_release);
     memset(record, 0, sizeof(*record));
 }
 
@@ -427,7 +434,7 @@ static void notice_parent(KernelProcessTable *table, Notices *notices, int32_t p
                                                 KERNEL_UID_MAP, child->cred.uid);
     notice->signal = child->exit_signal;
     // Stops and continues are always reported with SIGCHLD, whatever the exit signal.
-    int job_change = code == CLD_STOPPED || code == CLD_CONTINUED;
+    int job_change = code == CLD_STOPPED || code == CLD_CONTINUED || code == CLD_TRAPPED;
     if (job_change) notice->signal = LINUX_SIGCHLD;
     if (notice->signal == LINUX_SIGCHLD &&
         ((parent->sigchld_policy & KERNEL_SIGCHLD_IGNORE) ||
@@ -800,6 +807,8 @@ void kernel_ptable_remove_thread(KernelProcessTable *table, int32_t tid) {
     KernelPidRecord *record = find(records, tid);
     if (record) {
         int32_t pid = record->tgid;
+        detach_tracees(records, &notices, tid, 0); // the thread traced them, not its process
+        trace_ends(records, &notices, record);
         if (record->kind == KERNEL_PID_THREAD) release(records, record);
         else record->leader_exited = 1;
         int32_t next = surviving_thread(records, pid);
@@ -816,11 +825,12 @@ void kernel_ptable_remove_thread(KernelProcessTable *table, int32_t tid) {
 }
 
 // The threads of process `pid` other than the first.
-static void remove_threads(KernelPidTable *records, int32_t pid) {
+static void remove_threads(KernelPidTable *records, Notices *notices, int32_t pid) {
     for (unsigned index = 0; index < used_slots(records); ++index) {
         KernelPidRecord *record = &records->records[index];
-        if (record->state != KERNEL_PID_FREE && record->kind == KERNEL_PID_THREAD && record->tgid == pid)
-            release(records, record);
+        if (record->state == KERNEL_PID_FREE || record->kind != KERNEL_PID_THREAD || record->tgid != pid) continue;
+        trace_ends(records, notices, record);
+        release(records, record);
     }
 }
 
@@ -861,6 +871,7 @@ int kernel_ptable_set_comm(KernelProcessTable *table, int32_t id, const char *na
 
 int32_t kernel_ptable_exec(KernelProcessTable *table, int32_t pid, int32_t tid, const char *comm) {
     KernelPidTable *records = table->records;
+    Notices notices = {.count = 0};
     lock(table);
     KernelPidRecord *process = live_process(records, pid);
     if (process) {
@@ -871,7 +882,7 @@ int32_t kernel_ptable_exec(KernelProcessTable *table, int32_t pid, int32_t tid, 
             process->cred = thread->cred; // move the namespace reference to the new leader
             thread->cred.user_namespace = 0;
         }
-        remove_threads(records, pid);
+        remove_threads(records, &notices, pid);
         FOR_EACH_PROCESS(records, child)
             if (child->parent == pid) child->parent_tid = 0;
         process->leader_exited = 0;
@@ -887,6 +898,7 @@ int32_t kernel_ptable_exec(KernelProcessTable *table, int32_t pid, int32_t tid, 
         copy_comm(process->comm, comm);
     }
     unlock(table);
+    deliver(table, &notices);
     return process ? pid : -LINUX_ESRCH;
 }
 
@@ -931,6 +943,233 @@ void kernel_ptable_set_sleeping(KernelProcessTable *table, int32_t tid, uint32_t
         if (*slot == KERNEL_PID_SLOTS) return;
     }
     atomic_store_explicit(&records[*slot].sleeping, (uint32_t)sleeping, memory_order_release);
+}
+
+// ---- ptrace (refactor/32-ptrace.md) -------------------------------------------------------------
+
+static KernelPtraceRecord *trace_at(KernelPidTable *records, const KernelPidRecord *record) {
+    return &records->ptrace[record - records->records];
+}
+
+// The tracee in `record` runs on: its sleep on `wake` ends, in whichever host process runs it.
+static void wake_tracee(KernelPidTable *records, Notices *notices, KernelPidRecord *record) {
+    KernelPtraceRecord *trace = trace_at(records, record);
+    atomic_fetch_add_explicit(&trace->wake, 1, memory_order_release);
+    if (notices->count < NOTICES)
+        notices->notices[notices->count++] = (KernelPidNotice){.pid = record->id, .host = record->host,
+                                                               .events = &trace->wake};
+}
+
+// The tracees of thread `tracer` (or, `tracer` 0, of every thread of process `tgid`) are let go: a
+// stopped one runs on with its signal suppressed, as Linux's exit_ptrace detaches them.
+static void detach_tracees(KernelPidTable *records, Notices *notices, int32_t tracer, int32_t tgid) {
+    unsigned used = used_slots(records);
+    for (unsigned index = 0; index < used; ++index) {
+        KernelPidRecord *record = &records->records[index];
+        KernelPtraceRecord *trace = &records->ptrace[index];
+        if (record->state == KERNEL_PID_FREE || !trace->tracer) continue;
+        if (tracer ? trace->tracer != tracer : trace->tracer_tgid != tgid) continue;
+        int stopped = trace->stopped;
+        uint32_t wake = atomic_load_explicit(&trace->wake, memory_order_relaxed);
+        memset(trace, 0, sizeof(*trace));
+        atomic_store_explicit(&trace->wake, wake, memory_order_relaxed);
+        if (stopped) wake_tracee(records, notices, record);
+    }
+}
+
+// The thread of `record` ends or is no longer stopped for good: a request its tracer waits on is not
+// going to be answered (kernel_ptable_ptrace_request).
+static void trace_ends(KernelPidTable *records, Notices *notices, KernelPidRecord *record) {
+    KernelPtraceRecord *trace = trace_at(records, record);
+    trace->stopped = 0;
+    if (trace->tracer && trace->request.posted != trace->request.served)
+        wake_parent(records, notices, trace->tracer_tgid);
+}
+
+int kernel_ptable_ptrace_attach(KernelProcessTable *table, int32_t tracer, int32_t target, int how, uint32_t options,
+                                const KernelCredentials *cred) {
+    (void)cred; // the caller checked the permission (kernel_ptrace_may_attach)
+    KernelPidTable *records = table->records;
+    lock(table);
+    KernelPidRecord *tracee = find(records, target);
+    KernelPidRecord *process = tracee ? find_process(records, tracee->tgid) : NULL;
+    int result = !tracee || !process || process->state == KERNEL_PID_ZOMBIE || process->exiting ? -LINUX_ESRCH : 0;
+    int32_t tracer_tgid = 0;
+    if (!result && how == KERNEL_PTRACE_TRACEME) {
+        // Its parent's thread that made it (or the parent's first one) traces it.
+        tracer_tgid = process->parent;
+        tracer = process->parent_tid ? process->parent_tid : process->parent;
+        if (!tracer_tgid || !find(records, tracer)) result = -LINUX_EPERM;
+    } else if (!result) {
+        KernelPidRecord *own = find(records, tracer);
+        tracer_tgid = own ? own->tgid : 0;
+        if (!tracer_tgid || tracer_tgid == tracee->tgid) result = -LINUX_EPERM; // its own thread group
+    }
+    KernelPtraceRecord *trace = result ? NULL : trace_at(records, tracee);
+    if (trace && trace->tracer) result = -LINUX_EPERM;
+    if (!result) {
+        uint32_t wake = atomic_load_explicit(&trace->wake, memory_order_relaxed);
+        memset(trace, 0, sizeof(*trace));
+        atomic_store_explicit(&trace->wake, wake, memory_order_relaxed);
+        trace->tracer = tracer;
+        trace->tracer_tgid = tracer_tgid;
+        trace->options = options;
+        trace->seized = how == KERNEL_PTRACE_SEIZE;
+        atomic_fetch_or_explicit(&tracee->work, KERNEL_PID_WORK_NEW, memory_order_release);
+    }
+    int32_t tgid = tracee ? tracee->tgid : 0;
+    unlock(table);
+    if (!result && how == KERNEL_PTRACE_ATTACH) {
+        // As Linux's ptrace_attach: SIGSTOP to the thread, from the kernel.
+        const LinuxSignalfdSiginfo stop = {.ssi_signo = 19, .ssi_code = SI_KERNEL_};
+        kernel_ptable_queue_signal(table, tgid, target, &stop);
+    }
+    return result;
+}
+
+int kernel_ptable_ptrace_get(KernelProcessTable *table, int32_t tracer, int32_t target, int stopped,
+                             KernelPtraceRecord **out) {
+    KernelPidTable *records = table->records;
+    lock(table);
+    KernelPidRecord *tracee = find(records, target);
+    KernelPtraceRecord *trace = tracee ? trace_at(records, tracee) : NULL;
+    int result = trace && trace->tracer == tracer && (!stopped || trace->stopped) ? 0 : -LINUX_ESRCH;
+    if (!result && out) {
+        *out = trace;
+        return 0; // the caller lets go of the lock (kernel_ptable_ptrace_done)
+    }
+    unlock(table);
+    return result;
+}
+
+void kernel_ptable_ptrace_done(KernelProcessTable *table) { unlock(table); }
+
+int kernel_ptable_ptrace_resume(KernelProcessTable *table, int32_t tracer, int32_t target, int detach, int signal) {
+    KernelPidTable *records = table->records;
+    Notices notices = {.count = 0};
+    lock(table);
+    KernelPidRecord *tracee = find(records, target);
+    KernelPtraceRecord *trace = tracee ? trace_at(records, tracee) : NULL;
+    int result = trace && trace->tracer == tracer && trace->stopped ? 0 : -LINUX_ESRCH;
+    if (!result) {
+        trace->stopped = 0;
+        trace->report = 0;
+        trace->resume = signal;
+        if (detach) {
+            trace->tracer = trace->tracer_tgid = 0;
+            trace->options = trace->seized = 0;
+            atomic_fetch_or_explicit(&tracee->work, KERNEL_PID_WORK_NEW, memory_order_release);
+        }
+        wake_tracee(records, &notices, tracee);
+    }
+    unlock(table);
+    deliver(table, &notices);
+    return result;
+}
+
+// The tracing of `target` if it is a stopped tracee of `tracer`, with request `posted` (0: any)
+// still its own.
+static KernelPtraceRecord *stopped_tracee(KernelPidTable *records, int32_t tracer, int32_t target, uint32_t posted,
+                                          KernelPidRecord **tracee) {
+    *tracee = find(records, target);
+    KernelPtraceRecord *trace = *tracee ? trace_at(records, *tracee) : NULL;
+    if (!trace || trace->tracer != tracer || !trace->stopped) return NULL;
+    return !posted || trace->request.posted == posted ? trace : NULL;
+}
+
+int kernel_ptable_ptrace_request(KernelProcessTable *table, int32_t tracer, int32_t target,
+                                 KernelPtraceRequest *request) {
+    KernelPidTable *records = table->records;
+    Notices notices = {.count = 0};
+    lock(table);
+    KernelPidRecord *tracee;
+    KernelPtraceRecord *trace = stopped_tracee(records, tracer, target, 0, &tracee);
+    KernelPidRecord *own = trace ? live_process(records, trace->tracer_tgid) : NULL;
+    if (!own) {
+        unlock(table);
+        return -LINUX_ESRCH;
+    }
+    uint32_t posted = trace->request.posted + 1;
+    if (!posted) posted = 1; // 0 stands for any (stopped_tracee)
+    trace->request = *request;
+    trace->request.posted = posted;
+    trace->request.served = posted - 1;
+    _Atomic uint32_t *events = &own->events; // the tracee's answer moves it (kernel_ptable_ptrace_answer)
+    uint32_t seen = atomic_load_explicit(events, memory_order_acquire);
+    wake_tracee(records, &notices, tracee);
+    unlock(table);
+    deliver(table, &notices);
+    for (;;) {
+        if (table->host && table->host->wait) table->host->wait(table->context, NULL, events, seen);
+        lock(table);
+        seen = atomic_load_explicit(events, memory_order_acquire);
+        trace = stopped_tracee(records, tracer, target, posted, &tracee);
+        int answered = trace && trace->request.served == posted, result = -LINUX_ESRCH;
+        if (answered) {
+            result = trace->request.result;
+            request->size = trace->request.size;
+            memcpy(request->data, trace->request.data, sizeof(request->data));
+            trace->request.op = 0;
+        }
+        unlock(table);
+        if (!trace || answered) return result;
+        if (!table->host || !table->host->wait) return -LINUX_ESRCH;
+    }
+}
+
+int kernel_ptable_ptrace_asked(KernelProcessTable *table, KernelPtraceRecord *trace, KernelPtraceRequest *out) {
+    lock(table);
+    int asked = trace->tracer && trace->stopped && trace->request.op && trace->request.served != trace->request.posted;
+    if (asked) *out = trace->request;
+    unlock(table);
+    return asked;
+}
+
+void kernel_ptable_ptrace_answer(KernelProcessTable *table, KernelPtraceRecord *trace,
+                                 const KernelPtraceRequest *answer) {
+    KernelPidTable *records = table->records;
+    Notices notices = {.count = 0};
+    lock(table);
+    if (trace->tracer && trace->request.posted == answer->posted) {
+        trace->request.result = answer->result;
+        trace->request.size = answer->size;
+        memcpy(trace->request.data, answer->data, sizeof(answer->data));
+        trace->request.served = answer->posted;
+        wake_parent(records, &notices, trace->tracer_tgid);
+    }
+    unlock(table);
+    deliver(table, &notices);
+}
+
+KernelPtraceRecord *kernel_ptable_trace_of(KernelProcessTable *table, const _Atomic uint32_t *work) {
+    const KernelPidRecord *first = table->records->records;
+    uintptr_t at = (uintptr_t)work, start = (uintptr_t)&first->work;
+    if (at < start || (at - start) % sizeof(KernelPidRecord)) return NULL;
+    size_t slot = (at - start) / sizeof(KernelPidRecord);
+    return slot < KERNEL_PID_SLOTS ? &table->records->ptrace[slot] : NULL;
+}
+
+int kernel_ptable_ptrace_stop(KernelProcessTable *table, int32_t tid, int32_t status, const LinuxSignalfdSiginfo *info,
+                              uint64_t message, uint32_t *seen) {
+    KernelPidTable *records = table->records;
+    Notices notices = {.count = 0};
+    lock(table);
+    KernelPidRecord *tracee = find(records, tid);
+    KernelPtraceRecord *trace = tracee ? trace_at(records, tracee) : NULL;
+    int traced = trace && trace->tracer;
+    if (traced) {
+        trace->stopped = 1;
+        trace->report = 1;
+        trace->status = status;
+        trace->resume = 0;
+        trace->message = message;
+        trace->siginfo = info ? *info : (LinuxSignalfdSiginfo){0};
+        *seen = atomic_load_explicit(&trace->wake, memory_order_acquire);
+        notice_parent(table, &notices, trace->tracer_tgid, tracee, CLD_TRAPPED, (status >> 8) & 0x7f);
+    }
+    unlock(table);
+    deliver(table, &notices);
+    return traced;
 }
 
 // ---- What system calls have to do -----------------------------------------------------------------
@@ -1174,7 +1413,9 @@ static void end_process(KernelProcessTable *table, KernelPidRecord *process, int
         }
     }
     ns_files_exit(records, process->id);
-    remove_threads(records, process->id);
+    detach_tracees(records, notices, 0, process->id); // as Linux's exit_ptrace
+    trace_ends(records, notices, process);
+    remove_threads(records, notices, process->id);
     process->state = KERNEL_PID_ZOMBIE;
     process->status = with_core_bit(process, status);
     status = process->status;
@@ -1829,6 +2070,30 @@ static int32_t look(KernelProcessTable *table, int32_t caller_id, KernelWaitSele
         if (seen) *seen = atomic_load_explicit(&caller->events, memory_order_acquire);
     }
     int keep = options & KERNEL_WNOWAIT;
+    // Its tracees, threads too (refactor/32-ptrace.md): a ptrace-stop is reported whatever the
+    // options ask, once; one not stopped still counts as a child that may change.
+    for (unsigned index = 0; caller && index < used_slots(records); ++index) {
+        KernelPidRecord *tracee = &records->records[index];
+        KernelPtraceRecord *trace = &records->ptrace[index];
+        if (tracee->state == KERNEL_PID_FREE || !trace->tracer || trace->tracer_tgid != caller->id) continue;
+        if ((options & KERNEL_WNOTHREAD) && trace->tracer != caller_id) continue;
+        // A thread other than a process's first is waited for with __WALL or __WCLONE.
+        if (tracee->kind == KERNEL_PID_THREAD && !(options & (KERNEL_WALL | KERNEL_WCLONE))) continue;
+        const KernelPidRecord *process = tracee->kind == KERNEL_PID_THREAD ? find_process(records, tracee->tgid) : tracee;
+        if (selector.kind == KERNEL_WAIT_PID && tracee->id != selector.id) continue;
+        if (selector.kind == KERNEL_WAIT_PGID && (!process || process->pgid != (selector.id ? selector.id : caller->pgid)))
+            continue;
+        int32_t visible = pidns_visible(records, ns, tracee->id);
+        if (!visible) continue;
+        if (result < 0) result = 0;
+        if (!trace->report) continue;
+        report(tracee, trace->status, out);
+        out->code = CLD_TRAPPED;
+        if (!keep) trace->report = 0;
+        result = out->pid = visible;
+        unlock(table);
+        return result;
+    }
     FOR_EACH_PROCESS(records, child) {
         if (!caller || child->parent != caller->id || 
             !selected(caller, child, selector, options)) continue;

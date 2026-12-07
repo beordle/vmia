@@ -74,6 +74,9 @@ sh "$runtime/tools/build_linux.sh" "$out"
 # pidfds: pidfd_open, CLONE_PIDFD, poll, waitid(P_PIDFD), pidfd_send_signal, PIDFD_THREAD and
 # PIDFD_GET_INFO (core/task/pidfd.h).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/pidfd.c" -o "$out/pidfd"
+# ptrace: tracing set up and let go, signal-delivery-stops and what a restart passes on
+# (core/task/ptrace.h).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/ptrace.c" -o "$out/ptrace"
 # A jobserver loop as GNU make's: waits with pselect6's, ppoll's and epoll_pwait's mask.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jobserver.c" -o "$out/jobserver"
 # The vDSO's clocks against the system calls (core/task/vdso.h).
@@ -212,6 +215,7 @@ expect spawn-host 0 "$out/spawn"
 expect fork-blocked-host 0 timeout 60 "$out/fork_blocked"
 expect exec-blocked-host 0 timeout 60 "$out/fork_blocked" exec
 expect pidfd-host 0 timeout 60 "$out/pidfd"
+expect ptrace-host 0 timeout 60 "$out/ptrace"
 expect proc-fdinfo-host 0 "$out/proc_fdinfo"
 expect poll-normal-readiness-host 0 "$out/poll_normal_readiness"
 
@@ -219,6 +223,7 @@ expect poll-normal-readiness-host 0 "$out/poll_normal_readiness"
 expect shadow-fork-blocked 0 timeout 60 $run --root / "$out/fork_blocked"
 expect shadow-exec-blocked 0 timeout 60 $run --root / "$out/fork_blocked" exec
 expect shadow-pidfd 0 timeout 60 $run --root / "$out/pidfd"
+expect shadow-ptrace 0 timeout 60 $run --root / "$out/ptrace"
 expect shadow-proc-fdinfo 0 $run --root / "$out/proc_fdinfo"
 expect shadow-eventfd-write-size 0 $run --root / "$out/eventfd_write_size"
 expect shadow-epoll-nested-edge 0 $run --root / "$out/epoll_nested_edge"

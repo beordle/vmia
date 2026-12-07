@@ -52,7 +52,7 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 15,
+    KERNEL_PID_TABLE_VERSION = 17,
     KERNEL_PID_NS_DEPTH = 32,
     KERNEL_PID_NAMESPACES = 128,
     KERNEL_PID_EXITS = 64,        // reaped processes whose wait status pidfds can still read
@@ -209,6 +209,40 @@ typedef struct {
     uint32_t reserved;
 } KernelPidTerminal;
 
+// A request of a tracer on its stopped tracee (kernel_ptable_ptrace_request), which the tracee
+// answers itself (core/task/ptrace.c): its memory and registers are in the host process that runs it.
+enum { KERNEL_PTRACE_DATA = 576 }; // the largest register set of a guest ABI (AArch64's FP/SIMD: 528)
+typedef struct {
+    uint32_t op;       // what is asked (core/task/ptrace.c); 0: nothing
+    uint32_t posted;   // moves with each request
+    uint32_t served;   // `posted` once answered
+    int32_t result;    // the answer: 0 or a negative Linux errno
+    uint64_t address;  // where in the tracee's memory, or which register set
+    uint64_t size;     // how many bytes of `data` are in use
+    unsigned char data[KERNEL_PTRACE_DATA]; // in and out
+} KernelPtraceRequest;
+
+// A thread's tracing (refactor/32-ptrace.md), in the slot of its record: what its tracer, in any host
+// process of the instance, and the thread itself read and change, under the table's lock but for
+// `wake`. A record that goes clears it; a tracer that goes detaches its tracees (they run on).
+typedef struct {
+    int32_t tracer;        // the tracer thread's tid; 0: not traced
+    int32_t tracer_tgid;   // its process, whose waits report the stops
+    uint32_t options;      // PTRACE_O_*
+    uint8_t seized;        // made by PTRACE_SEIZE
+    uint8_t stopped;       // in a ptrace-stop: its tracer may look at it and restart it
+    uint8_t report;        // a stop its tracer's wait has not reported yet
+    uint8_t reserved;
+    int32_t status;        // that stop's wait status
+    int32_t resume;        // the signal the tracer's restart passes on, 0 for none
+    uint64_t message;      // PTRACE_GETEVENTMSG
+    LinuxSignalfdSiginfo siginfo; // the signal of a signal-delivery-stop (PTRACE_GETSIGINFO)
+    KernelPtraceRequest request;  // of its tracer while it is stopped
+    // Moves as the tracer restarts the thread or lets it go; the stopped thread sleeps on it
+    // (KernelProcessTableHost.wait), the tracer wakes it (KernelProcessTableHost.notify).
+    _Atomic uint32_t wake;
+} KernelPtraceRecord;
+
 // The table itself: what the shared memory holds.
 typedef struct {
     uint32_t magic, version, size;
@@ -235,6 +269,7 @@ typedef struct {
     uint32_t exits_next; // where the next reaped status goes, round the ring
     uint32_t reserved;
     KernelPidExit exits[KERNEL_PID_EXITS];
+    KernelPtraceRecord ptrace[KERNEL_PID_SLOTS]; // of the record in the same slot
 } KernelPidTable;
 
 enum { KERNEL_PID_TABLE_SETUID = 1 }; // execve honors set-user-ID bits (--allow-setuid)
@@ -439,6 +474,46 @@ _Atomic uint32_t *kernel_ptable_work(KernelProcessTable *table, int32_t tid);
 // of every process of the instance) looks again at its next call (KERNEL_WORK_REFRESH). Takes no
 // lock: a record that comes or goes meanwhile looks again in any case.
 void kernel_ptable_observe(KernelProcessTable *table, int32_t pid);
+
+// ---- ptrace (refactor/32-ptrace.md) -------------------------------------------------------------
+
+enum { KERNEL_PTRACE_TRACEME, KERNEL_PTRACE_ATTACH, KERNEL_PTRACE_SEIZE };
+// Thread `tracer` (credentials `cred`) traces thread `target` from now on, `how` says how
+// (TRACEME: `target` asks for its parent thread, `tracer` is unused), with `options`. 0, -ESRCH
+// (no such thread), -EPERM (traced already, of the tracer's own process, ending, or not allowed:
+// kernel_ptrace_may_attach). An attach sends the target SIGSTOP (as kernel_ptable_queue_signal).
+int kernel_ptable_ptrace_attach(KernelProcessTable *table, int32_t tracer, int32_t target, int how, uint32_t options,
+                                const KernelCredentials *cred);
+// The tracing of thread `target` by thread `tracer`, for a request on it: 0, or -ESRCH when it is not
+// traced by it, or (`stopped`) not in a ptrace-stop. With `stopped` the record is returned under the
+// table's lock in *out, which kernel_ptable_ptrace_done lets go of; NULL `out` only checks.
+int kernel_ptable_ptrace_get(KernelProcessTable *table, int32_t tracer, int32_t target, int stopped,
+                             KernelPtraceRecord **out);
+void kernel_ptable_ptrace_done(KernelProcessTable *table);
+// Restarts stopped thread `target` of `tracer` with `signal` (0: none) passed on, and lets it go
+// with `detach`: 0, or -ESRCH (kernel_ptable_ptrace_get).
+int kernel_ptable_ptrace_resume(KernelProcessTable *table, int32_t tracer, int32_t target, int detach, int signal);
+// The tracing of the thread whose work word (KernelPidRecord.work) is `work`; NULL for a word that
+// is not one of the table's.
+KernelPtraceRecord *kernel_ptable_trace_of(KernelProcessTable *table, const _Atomic uint32_t *work);
+// Thread `tracer` asks its stopped tracee `target` *request (its op, address, size and data) and
+// sleeps until the tracee answers: the answer's result, with *request's size and data as the tracee
+// left them; -ESRCH when `target` is not a stopped tracee of `tracer`, or stops being one before it
+// answers (it is restarted, let go of or ends).
+int kernel_ptable_ptrace_request(KernelProcessTable *table, int32_t tracer, int32_t target,
+                                 KernelPtraceRequest *request);
+// For the stopped thread whose tracing is `trace`: 1 with a copy of the request it has to answer in
+// *out, or 0 when none waits.
+int kernel_ptable_ptrace_asked(KernelProcessTable *table, KernelPtraceRecord *trace, KernelPtraceRequest *out);
+// It answers `answer` (that copy, with its result, size and data): the tracer's request returns.
+void kernel_ptable_ptrace_answer(KernelProcessTable *table, KernelPtraceRecord *trace,
+                                 const KernelPtraceRequest *answer);
+// Thread `tid` stops for its tracer with wait status `status` (and, for a signal-delivery-stop,
+// `info`; `message` for PTRACE_GETEVENTMSG): its tracer's waits see it, and its process gets
+// SIGCHLD (CLD_TRAPPED). 1 with the value of the record's `wake` as of the stop in *seen, for the
+// thread to sleep on until it moves; 0 when it is not traced (any more).
+int kernel_ptable_ptrace_stop(KernelProcessTable *table, int32_t tid, int32_t status, const LinuxSignalfdSiginfo *info,
+                              uint64_t message, uint32_t *seen);
 
 // ---- Questions ----------------------------------------------------------------------------------
 
