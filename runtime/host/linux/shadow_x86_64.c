@@ -1055,12 +1055,15 @@ static int shadow_attach(LinuxGuestThread *thread, LinuxEngineSpace *space, void
     return 0;
 }
 
-static _Noreturn void shadow_enter(LinuxGuestThread *thread, const LinuxProgram *program) {
+// In execve, inside the call: the state is the thread's own until the call returns
+// (x86_shadow_host_syscall), which loads `regs` back into it, and its dispatch stack is the one
+// the call runs on, at the same top.
+static void shadow_start(LinuxGuestThread *thread, const LinuxProgram *program, GuestContext *regs) {
     ShadowThread *shadow = shadow_of(thread);
     x86_shadow_thread_init(shadow->space->shadow, &shadow->state, shadow->dispatch_top, program->entry, program->sp);
     shadow->state.fs_base = thread->guest_fs;
     shadow->state.task = thread->task;
-    enter_translated(&shadow->state, x86_shadow_continue(&shadow->state));
+    if (regs) worker_context(regs, thread, &shadow->state);
 }
 
 static int shadow_clone(LinuxGuestThread *parent, LinuxGuestThread *child, uint64_t stack) {
@@ -1163,7 +1166,7 @@ const LinuxEngine linux_shadow_engine = {
     .open = shadow_open,
     .attach = shadow_attach,
     .exec = shadow_exec,
-    .enter = shadow_enter,
+    .start = shadow_start,
     .clone = shadow_clone,
     .resume = shadow_resume,
     .restore = shadow_restore,

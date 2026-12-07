@@ -940,8 +940,9 @@ static _Noreturn void end_thread(LinuxGuestThread *thread) {
 }
 
 // execve (GUEST_EXECVE: path, argv, envp). Everything that can fail is checked before the other
-// threads end (kernel_exec_end_threads) and the old program is unmapped; after that, the new
-// program starts on this thread and the call does not return. A vfork child is alone in the
+// threads end (kernel_exec_end_threads) and the old program is unmapped; after that, the call's
+// registers become the new program's start (LinuxEngine.start) and it returns 0 to the
+// dispatcher like any other call, which goes on into the new program (35-exec-phases.md). A vfork child is alone in the
 // process it becomes. When another thread's execve ends this one meanwhile, the dispatcher ends
 // it as the call returns.
 static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
@@ -990,9 +991,8 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     if (linux_program_install(&self.space, &worker.instance.instance, &current_program, &worker.cpu_aux, &program))
         linux_signals_die(SIGSEGV);
     set_process_info();
-    kernel_lock_release(task);
-    worker.engine->enter(thread, &program);
-    abort(); // enter does not return
+    worker.engine->start(thread, &program, task->regs);
+    return 0;
 }
 
 // Ports the host may reach the guest's sockets at (-p), as docker -p takes them:
@@ -1163,14 +1163,17 @@ static __attribute__((noinline)) _Noreturn void run_on_dispatch_stack(WorkerThre
         if (!start) fail("cannot start the guest thread");
         longjmp(thread->exit, 1);
     }
-    if (program) worker.engine->enter(&thread->guest, program);
+    if (program) {
+        worker.engine->start(&thread->guest, program, NULL);
+        worker.engine->resume(&thread->guest);
+    }
     // The creator's clone call is done once its KSYS_LOCK_ALL is let go, which KSYS_LOCK_SIGNAL (`mm` and `signals`) waits for.
     // Not ALL itself: a writer waiting for `mm` would hold back the creator's next call (a
     // reader) and cost the pair a context switch for each thread made.
     kernel_lock_acquire(&thread->task, KSYS_LOCK_SIGNAL);
     kernel_lock_release(&thread->task);
     worker.engine->resume(&thread->guest);
-    abort(); // enter and resume do not return
+    abort(); // resume does not return
 }
 
 // Runs `thread` on this host thread until the guest thread ends, then lets go of it: what the
