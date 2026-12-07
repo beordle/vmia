@@ -555,7 +555,7 @@ for cpu in '' x86-64-v2; do
 done
 # Random 32-bit code (tests/linux/compat_fuzz.c): registers, flags, x87 and vector state, memory and
 # the signals it raises, against the host kernel's, case by case, with the vector instructions the
-# host's CPU has. Not yet: INT 0x80 system calls other than set_thread_area (int80). Code that writes
+# host's CPU has: the guest is shown the host's CPU (ELFRUN_CPU=host), not the default baseline. Not yet: INT 0x80 system calls other than set_thread_area (int80). Code that writes
 # itself also on pages written over and over (slots=4), which would be checked (engine/shadow/watch.h)
 # if it did not write the rest of the block it runs in.
 fuzz_isa=sse
@@ -571,7 +571,7 @@ for fuzz in "shadow-compat-fuzz seed=1 count=400 isa=$fuzz_isa skip=int80,xsave"
     test_name=$1
     shift
     expect "$test_name-native" 0 "$out/compat_fuzz" "$@"
-    expect "$test_name" 0 "$worker" "$out/compat_fuzz" "$@"
+    expect "$test_name" 0 env ELFRUN_CPU=host "$worker" "$out/compat_fuzz" "$@"
     if selected "$test_name" && ! cmp -s "$out/$test_name-native.out" "$out/$test_name.out"; then
         printf '%s: FAILED (output differs from the host kernel'"'"'s)\n' "$test_name"
         diff "$out/$test_name-native.out" "$out/$test_name.out" | head -n 10 | sed 's/^/    /'
