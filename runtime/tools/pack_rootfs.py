@@ -26,7 +26,7 @@ MAPPED_MIN_BYTES = 512 << 10
 
 def mapped_view(head, length):
     """How many bytes a Windows loader's view of an ELF file of `length` bytes covers (0: none), from
-    its first bytes `head` (its program headers among them), as runtime/core/mm/image.c's map_view
+    its first bytes `head` (its program headers among them), as the loader's map_view (core/mm/image.c)
     works it out: to the granule after the last loadable segment that lies in the file where it lies
     in memory, and no further than the image."""
     if len(head) < 64 or head[:4] != b'\x7fELF' or head[4] != 2 or head[5] != 1:
