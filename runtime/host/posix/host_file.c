@@ -45,7 +45,7 @@ typedef struct {
     int has_pipe_owner;
     uint32_t pipe_uid, pipe_gid;
     const KernelBlockHooks *block;
-    int positioned_state; // atomic: 0 before classifying the FD, 1 for positioned I/O, -ESPIPE for streams
+    int kind; // atomic: file_kind's answer, 0 before it is asked
     // The instance's open file description, once it is one (bind_description), and this process's
     // wrapper of it (KernelFileOps.description_created), which the process's wrappers find by it.
     KernelObjects *objects;
@@ -146,27 +146,59 @@ static int64_t file_pread(void *object, void *buffer, size_t length, int64_t off
     return result_of(pread(((HostFile *)object)->fd, buffer, length, (off_t)offset));
 }
 
-// Asked by threads of a process at once (KernelFileOps.concurrent): each finds the same answer.
-static int file_positioned_io(void *object) {
-    HostFile *file = object;
-    int state = __atomic_load_n(&file->positioned_state, __ATOMIC_RELAXED);
-    if (!state) {
+// What the FD is, which never changes: looked at once (one fstat), for every question an open
+// file is asked about it (positioned I/O, its position's lock, a terminal, reads held).
+enum {
+    FILE_REGULAR = 1,
+    FILE_DIRECTORY,
+    FILE_POSITIONED, // anything else with a position: a device that is not a terminal
+    FILE_STREAM,     // a FIFO or a socket
+    FILE_TERMINAL,
+};
+
+// The FD's FILE_* kind, or a negative Linux errno from fstat. Asked by threads of a process at
+// once (KernelFileOps.concurrent): each finds the same answer.
+static int file_kind(HostFile *file) {
+    int kind = __atomic_load_n(&file->kind, __ATOMIC_RELAXED);
+    if (!kind) {
         struct stat status;
         if (fstat(file->fd, &status) < 0) return (int)result_of(-1);
-        state = S_ISFIFO(status.st_mode) || S_ISSOCK(status.st_mode) ||
-                (S_ISCHR(status.st_mode) && isatty(file->fd)) ? -LINUX_ESPIPE : 1;
-        __atomic_store_n(&file->positioned_state, state, __ATOMIC_RELAXED);
+        mode_t type = status.st_mode & S_IFMT;
+        kind = type == S_IFREG                     ? FILE_REGULAR
+               : type == S_IFDIR                   ? FILE_DIRECTORY
+               : type == S_IFIFO || type == S_IFSOCK ? FILE_STREAM
+               : type == S_IFCHR && isatty(file->fd) ? FILE_TERMINAL
+                                                   : FILE_POSITIONED;
+        __atomic_store_n(&file->kind, kind, __ATOMIC_RELAXED);
     }
-    return state < 0 ? state : 0;
+    return kind;
+}
+
+static int file_positioned_io(void *object) {
+    int kind = file_kind(object);
+    return kind < 0 ? kind : kind == FILE_STREAM || kind == FILE_TERMINAL ? -LINUX_ESPIPE : 0;
+}
+
+// A regular file's read does not wait for long: read straight into the caller's memory, holding
+// its locks, as pread does (KernelFileOps.read_held). The host's read fails with EFAULT where it
+// cannot write the buffer, having taken nothing, or returns what it read before it.
+static int file_read_held(void *object, void *buffer, size_t length, int64_t offset, int64_t *result) {
+    HostFile *file = object;
+    if (offset >= 0) {
+        *result = file_pread(object, buffer, length, offset);
+        return 1;
+    }
+    if (file_kind(file) != FILE_REGULAR) return 0;
+    *result = result_of(read(file->fd, buffer, length));
+    return 1;
 }
 
 // The host keeps a regular file's offset, but core/ moves it in more than one host call (a read
 // in chunks), and a directory's listing is this object's: both one at a time per description.
 // A pipe, socket or terminal has no position.
 static unsigned file_atomic_position(void *object) {
-    struct stat status;
-    if (fstat(((HostFile *)object)->fd, &status) < 0) return KERNEL_POSITION_ATOMIC;
-    return S_ISREG(status.st_mode) || S_ISDIR(status.st_mode) ? KERNEL_POSITION_ATOMIC : 0;
+    int kind = file_kind(object);
+    return kind < 0 || kind == FILE_REGULAR || kind == FILE_DIRECTORY ? KERNEL_POSITION_ATOMIC : 0;
 }
 
 // The page cache's pages, copy-on-write, of which the loader touches only those it reads: an
@@ -357,7 +389,7 @@ static uint32_t file_terminal(void *object, int *master) {
         struct stat status;
         unsigned pty = 0;
         uint32_t id = 0;
-        if (!fstat(file->fd, &status) && S_ISCHR(status.st_mode) && isatty(file->fd)) {
+        if (file_kind(file) == FILE_TERMINAL && !fstat(file->fd, &status)) {
             unsigned major_number = major(status.st_rdev), minor_number = minor(status.st_rdev);
             file->master = major_number == PTMX_MAJOR && minor_number == PTMX_MINOR;
             if (file->master && !ioctl(file->fd, TIOCGPTN, &pty)) major_number = PTS_MAJOR, minor_number = pty;
@@ -1241,6 +1273,7 @@ const KernelFileOps host_file_ops = {
     .read = file_read,
     .write = file_write,
     .pread = file_pread,
+    .read_held = file_read_held,
     .pwrite = file_pwrite,
     .positioned_io = file_positioned_io,
     .atomic_position = file_atomic_position,

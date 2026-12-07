@@ -16,6 +16,12 @@ int64_t guest_stream_rw(const GuestMemory *memory, GuestFdResource resource,
                         GuestStreamTransfer transfer, const void *context);
 int64_t guest_stream_writev(const GuestMemory *memory, GuestFdResource resource, const GuestIOVec *vectors, size_t count,
                             GuestStreamTransfer transfer, const void *context);
+// One read of `resource` into guest memory at `address` with no staging copy, where the file
+// reads without letting the caller's locks go (KernelFileOps.read_held) and the backend lets the
+// host store there (exec_plain_stores): at the file's position (offset < 0) or at `offset`. 1 with
+// the result in *result, or 0: the caller stages the read (it also finds what is not writable).
+int guest_read_held(const GuestMemory *memory, GuestFdResource resource, GuestAddress address, size_t length,
+                    int64_t offset, int64_t *result);
 int64_t guest_stream_readv(const GuestMemory *memory, GuestFdResource resource, const GuestIOVec *vectors,
                            size_t count, GuestStreamTransfer transfer, const void *context);
 

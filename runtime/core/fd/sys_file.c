@@ -111,6 +111,7 @@ static int read_only(const KernelPath *path) { return (path->mount->flags & KERN
 static int open_resolved(const KernelPath *path, uint64_t kflags, uint32_t mode, KernelOpened *out) {
     const KernelMount *mount = path->mount;
     *out = (KernelOpened){0};
+    if (path->whole) return mount->ops->open_whole(mount->fs, path->node, path->rest, kflags, out);
     if (!mount->ops->open) return -LINUX_ENOENT;
     int error = mount->ops->open(mount->fs, path->node, path->rest, kflags, mode, out);
     const KernelMount *lower = mount->fallback;
@@ -132,6 +133,7 @@ static int stat_resource(const GuestFdResource *resource, KernelStat *out) {
 
 static int stat_resolved(const KernelPath *path, int nofollow, KernelStat *out) {
     const KernelMount *mount = path->mount;
+    if (path->whole) return mount->ops->stat_whole(mount->fs, path->node, path->rest, nofollow, out);
     if (!mount->ops->stat) return -LINUX_ENOENT;
     int result = mount->ops->stat(mount->fs, path->node, path->rest, nofollow, out);
     const KernelMount *lower = mount->fallback;
@@ -151,6 +153,12 @@ static int stat_resolved(const KernelPath *path, int nofollow, KernelStat *out) 
         }
     }
     return result;
+}
+
+// Whether a call on a whole path (KERNEL_PATH_WHOLE) resolves it again by component for `error`,
+// which is then not the call's answer.
+static int walk_instead(const KernelPath *path, int error) {
+    return path->whole && error && error != -LINUX_ENOENT && error != -LINUX_ENOTDIR;
 }
 
 // stat of a path argument, with AT_EMPTY_PATH and a trailing slash. `mount` is where the path
@@ -180,12 +188,19 @@ static int stat_at(KernelFiles *files, const GuestMemory *memory, uint64_t dirfd
         return stat_file(files, (int)dirfd, out);
     }
     KernelPath path;
+    unsigned whole = KERNEL_PATH_WHOLE;
+again:
     error = kernel_path_resolve(files, (int)dirfd, name,
                                 (flags & KERNEL_AT_EMPTY_PATH ? KERNEL_PATH_EMPTY_OK : 0) |
-                                    (flags & KERNEL_AT_SYMLINK_NOFOLLOW ? 0 : KERNEL_PATH_FOLLOW),
+                                    (flags & KERNEL_AT_SYMLINK_NOFOLLOW ? 0 : KERNEL_PATH_FOLLOW) | whole,
                                 &path);
     if (error) return error;
     error = stat_resolved(&path, (flags & KERNEL_AT_SYMLINK_NOFOLLOW) && !path.trailing_slash, out);
+    if (walk_instead(&path, error)) {
+        kernel_path_release(&path);
+        whole = 0;
+        goto again;
+    }
     if (!error && path.trailing_slash && !is_directory(out)) error = -LINUX_ENOTDIR;
     if (mount) *mount = path.mount;
     kernel_path_release(&path);
@@ -340,7 +355,8 @@ static unsigned open_access(uint64_t kflags) {
 static int check_open(const KernelPath *path, uint64_t kflags, int nofollow, int *creating, KernelStat *dir,
                       int *have_dir) {
     *creating = *have_dir = 0;
-    if (decides_itself(path) || (!(kflags & KOPEN_CREAT) && unchecked(path, 0))) return 0;
+    // A whole path is resolved for a caller that needs no check (core/fd/files.c, "Whole paths").
+    if (path->whole || decides_itself(path) || (!(kflags & KOPEN_CREAT) && unchecked(path, 0))) return 0;
     KernelStat status;
     int error = stat_resolved(path, nofollow, &status);
     if (error == -LINUX_ENOENT && (kflags & KOPEN_CREAT)) {
@@ -399,8 +415,14 @@ static int64_t sys_openat(KernelFiles *files, const GuestMemory *memory, const u
     // O_CREAT with O_EXCL makes the name, so a link there is not followed, as O_NOFOLLOW.
     int exclusive = (kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL);
     unsigned follow = (kflags & KOPEN_NOFOLLOW) || exclusive ? 0 : KERNEL_PATH_FOLLOW;
+    char name[KERNEL_PATH_MAX];
+    int error = guest_copy_string(memory, args[1], name, sizeof(name));
+    if (error) return error;
+    // An open that makes nothing may leave a deep path to its file system (KERNEL_PATH_WHOLE).
+    unsigned whole = kflags & KOPEN_CREAT ? 0 : KERNEL_PATH_WHOLE;
     KernelPath path;
-    int error = resolve_at(files, memory, args[0], args[1], follow, &path);
+again:
+    error = kernel_path_resolve(files, (int)args[0], name, follow | whole, &path);
     if (error) return error;
     if (path.trailing_slash) {
         if (kflags & KOPEN_CREAT) error = -LINUX_EISDIR;
@@ -425,6 +447,11 @@ static int64_t sys_openat(KernelFiles *files, const GuestMemory *memory, const u
         }
     }
     if (!error) error = open_resolved(&path, kflags, mode, &opened);
+    if (walk_instead(&path, error)) {
+        kernel_path_release(&path);
+        whole = 0;
+        goto again;
+    }
     if (!error && creating) stamp_owner(&path, 1, &dir, have_dir);
     if (!error && (kflags & KOPEN_CREAT)) kernel_path_changed(&path);
     kernel_path_release(&path);
@@ -1198,6 +1225,9 @@ static int64_t transfer_at(const GuestMemory *memory, GuestFdResource resource, 
     size_t total = 0;
     for (size_t index = 0; index < count; ++index) total += (size_t)vectors[index].length;
     if (!total) return 0;
+    int64_t held;
+    if (!writing && count == 1 && guest_read_held(memory, resource, vectors[0].base, total, offset, &held))
+        return held;
     unsigned char *buffer = malloc(total < GUEST_STREAM_CHUNK ? total : GUEST_STREAM_CHUNK);
     if (!buffer) return -LINUX_ENOMEM;
     size_t done = 0;
@@ -1207,13 +1237,15 @@ static int64_t transfer_at(const GuestMemory *memory, GuestFdResource resource, 
         size_t length = (size_t)vectors[index].length;
         for (size_t at = 0; at < length && !stopped;) {
             size_t chunk = length - at < GUEST_STREAM_CHUNK ? length - at : GUEST_STREAM_CHUNK;
-            unsigned char *guest = guest_memory_data(memory, vectors[index].base.value + at);
             if (writing) {
-                memcpy(buffer, guest, chunk);
+                memcpy(buffer, guest_memory_data(memory, vectors[index].base.value + at), chunk);
                 result = resource.ops->pwrite(resource.metadata, buffer, chunk, offset + (int64_t)done);
             } else {
                 result = resource.ops->pread(resource.metadata, buffer, chunk, offset + (int64_t)done);
-                if (result > 0) memcpy(guest, buffer, (size_t)result);
+                // Through the backend: the range may hold code it translated.
+                if (result > 0 && guest_copy_out_prefix(memory, (GuestAddress){vectors[index].base.value + at}, buffer,
+                                                        (size_t)result) != (size_t)result)
+                    result = -LINUX_EFAULT;
             }
             stopped = result <= 0 || (size_t)result < chunk;
             if (result > 0) done += (size_t)result, at += (size_t)result;
