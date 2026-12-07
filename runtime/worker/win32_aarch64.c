@@ -346,7 +346,6 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
     WinThread *thread = thread_of(task);
     GuestMemory *memory = &win_engine.image.memory;
     switch (op) {
-    case GUEST_GETTID: return thread->guest.tid;
     case GUEST_SET_TID_ADDRESS:
         if (args[0] && ((args[0] & 3) ||
                         guest_memory_prefix(memory, (GuestAddress){args[0]}, sizeof(uint32_t), GUEST_WRITE) !=
