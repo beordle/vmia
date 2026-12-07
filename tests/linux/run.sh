@@ -1231,6 +1231,15 @@ for from in normal linear chunked; do
         fi
     done
 done
+# A snapshot records guest addresses: one taken without a guest window goes on in a chunked one, whose
+# address space holds them, and a linear window too small for them refuses it, saying where.
+test_name=shadow-snapshot-fits-window
+snapshot_run "$test_name" 'count 10' --cpu x86-64-v2 --root / "$out/snapshot" counter 200
+expect "$test_name" 0 env ELFRUN_WINDOW=chunked $restore --root / "$out/$test_name.snap"
+expect_line "$test_name" stdout 'count 199'
+expect "$test_name-linear" 125 env ELFRUN_WINDOW=linear $restore --root / "$out/$test_name.snap"
+expect_line "$test_name-linear" stderr \
+    ".*: a mapping of the snapshot lies outside the guest's window: 0x[0-9a-f]* ([0-9]* bytes), where this worker's guest addresses are \[0x10000, 0x1000000000)"
 # A pipe with bytes in it, an eventfd, a timerfd, an epoll instance and a thread blocked in read().
 test_name=shadow-snapshot-state
 rm -f "$out/$test_name.go"
