@@ -20,7 +20,7 @@ enum { DARWIN_PORT_PAGE = 64, DARWIN_PORT_PAGES = 64, DARWIN_PORTS = DARWIN_PORT
        DARWIN_PORT_WORDS = DARWIN_PORTS / 64 };
 enum {
     DARWIN_PORT_RECEIVE, DARWIN_PORT_SEMAPHORE, DARWIN_PORT_VOUCHER, DARWIN_PORT_SERVICE,
-    DARWIN_PORT_THREAD, DARWIN_PORT_SET, DARWIN_PORT_REMOTE, DARWIN_PORT_IOKIT, DARWIN_PORT_SURFACE,
+    DARWIN_PORT_THREAD, DARWIN_PORT_SET, DARWIN_PORT_REMOTE, DARWIN_PORT_IOKIT, DARWIN_PORT_SURFACE, DARWIN_PORT_DEAD,
 };
 
 typedef struct {
@@ -132,7 +132,7 @@ typedef struct {
     uint64_t watch_identity;
     int32_t watch_pid;
     uint32_t name, options, queue_limit, send_refs, send_once_refs;
-    uint32_t kind, slot;
+    uint32_t kind, slot, dead_refs;
     uint32_t endpoint, sequence;
     uint32_t channel;
     KernelObjectId surface;

@@ -902,15 +902,24 @@ static int darwin_port_set_member(DarwinAbiState *state, const uint64_t args[8],
     return DARWIN_KERN_SUCCESS;
 }
 
+static void darwin_mach_remove_receive(DarwinAbiState *state, const DarwinHost *darwin, DarwinPort *port,
+                                       uint32_t remaining_sends) {
+    uint32_t name = port->name, slot = port->slot;
+    darwin_mach_clear(state, darwin, port);
+    *port = (DarwinPort){0};
+    if (remaining_sends)
+        *port = (DarwinPort){.name = name, .slot = slot, .kind = DARWIN_PORT_DEAD, .dead_refs = remaining_sends};
+}
+
 static int darwin_port_destruct(DarwinAbiState *state, const DarwinHost *darwin, const uint64_t args[8]) {
     if (args[0] != DARWIN_TASK_SELF) return DARWIN_MACH_SEND_INVALID_DEST;
     DarwinPort *port = kernel_darwin_receive_port(state, (uint32_t)args[1]);
     if (!port) return DARWIN_KERN_INVALID_NAME;
     if ((port->options & 1) && port->guard != args[3]) return DARWIN_KERN_INVALID_ARGUMENT;
     int32_t delta = (int32_t)args[2];
-    if (delta > 0 || (int64_t)port->send_refs + delta < 0) return DARWIN_KERN_INVALID_ARGUMENT;
-    darwin_mach_clear(state, darwin, port);
-    *port = (DarwinPort){0};
+    int64_t remaining = (int64_t)port->send_refs + delta;
+    if (delta > 0 || remaining < 0) return DARWIN_KERN_INVALID_ARGUMENT;
+    darwin_mach_remove_receive(state, darwin, port, (uint32_t)remaining);
     return DARWIN_KERN_SUCCESS;
 }
 
@@ -1728,7 +1737,8 @@ static uint32_t *darwin_system_send_refs(DarwinAbiState *state, uint32_t name) {
 }
 
 static int darwin_port_type(const GuestMemory *memory, DarwinAbiState *state, const uint64_t args[8]) {
-    enum { TYPE_SEND = 1u << 16, TYPE_RECEIVE = 1u << 17, TYPE_SEND_ONCE = 1u << 18, TYPE_SET = 1u << 19 };
+    enum { TYPE_SEND = 1u << 16, TYPE_RECEIVE = 1u << 17, TYPE_SEND_ONCE = 1u << 18, TYPE_SET = 1u << 19,
+           TYPE_DEAD = 1u << 20 };
     if (args[0] != DARWIN_TASK_SELF) return DARWIN_MACH_SEND_INVALID_DEST;
     uint32_t name = (uint32_t)args[1];
     const DarwinPort *port = darwin_port(state, name);
@@ -1737,6 +1747,7 @@ static int darwin_port_type(const GuestMemory *memory, DarwinAbiState *state, co
     if (port) {
         if (port->kind == DARWIN_PORT_RECEIVE) type |= TYPE_RECEIVE;
         if (port->kind == DARWIN_PORT_SET) type |= TYPE_SET;
+        if (port->kind == DARWIN_PORT_DEAD) type |= TYPE_DEAD;
         if (port->send_refs) type |= TYPE_SEND;
         if (port->send_once_refs) type |= TYPE_SEND_ONCE;
     } else if ((refs && *refs) || name == DARWIN_TASK_SELF || name == DARWIN_THREAD_SELF) {
@@ -1754,6 +1765,14 @@ static int darwin_port_mod_refs(DarwinAbiState *state, const DarwinHost *darwin,
     uint32_t *refs = port ? &port->send_refs : darwin_system_send_refs(state, name);
     if (!refs || (!port && !*refs)) return DARWIN_KERN_INVALID_NAME;
     int32_t delta = (int32_t)args[3];
+    if (port && port->kind == DARWIN_PORT_DEAD) {
+        if (args[2] != 4) return DARWIN_KERN_INVALID_RIGHT;
+        int64_t total = (int64_t)port->dead_refs + delta;
+        if (total < 0 || total > UINT16_MAX) return DARWIN_KERN_INVALID_ARGUMENT;
+        if (total) port->dead_refs = (uint32_t)total;
+        else *port = (DarwinPort){0};
+        return DARWIN_KERN_SUCCESS;
+    }
     if (args[2] == 3 && port && port->kind == DARWIN_PORT_SET) {
         if (delta == -1) {
             darwin_mach_clear(state, darwin, port);
@@ -1767,8 +1786,7 @@ static int darwin_port_mod_refs(DarwinAbiState *state, const DarwinHost *darwin,
         return DARWIN_KERN_SUCCESS;
     }
     if (args[2] == 1 && delta == -1 && port && port->kind == DARWIN_PORT_RECEIVE && !(port->options & 1)) {
-        darwin_mach_clear(state, darwin, port);
-        *port = (DarwinPort){0};
+        darwin_mach_remove_receive(state, darwin, port, port->send_refs);
         return DARWIN_KERN_SUCCESS;
     }
     if (args[2] == 0 && *refs) {
@@ -3560,6 +3578,7 @@ static int darwin_mach_rpc(KernelTask *task, const GuestHost *host, const Darwin
         return darwin_mach_receive_wait(task, host, darwin, receive, receive_address, capacity, options, (uint32_t)args[7]);
     }
     DarwinPort *server = darwin_port(state, destination);
+    if ((options & MACH_SEND) && server && server->kind == DARWIN_PORT_DEAD) return DARWIN_MACH_SEND_INVALID_DEST;
     if ((options & MACH_SEND) && server && server->kind == DARWIN_PORT_REMOTE) {
         DarwinMachHeader header = {.bits = (uint32_t)args[2], .size = sent, .remote_port = destination,
                                     .local_port = local, .voucher = (uint32_t)args[4], .id = (int32_t)id};
@@ -4428,8 +4447,10 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         break;
     case -18: {
         const DarwinPort *port = darwin_port(state, (uint32_t)args[1]);
-        const uint64_t drop[] = {args[0], args[1], port && !port->send_refs && port->send_once_refs ? 2 : 0,
-                                 UINT32_MAX, 0, 0};
+        unsigned right = 0;
+        if (port && port->kind == DARWIN_PORT_DEAD) right = 4;
+        else if (port && !port->send_refs && port->send_once_refs) right = 2;
+        const uint64_t drop[] = {args[0], args[1], right, UINT32_MAX, 0, 0};
         result.value = darwin_iokit_port_mod_refs(task, host, darwin, drop);
         break;
     }

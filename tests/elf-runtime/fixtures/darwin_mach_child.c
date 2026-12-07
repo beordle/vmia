@@ -587,6 +587,25 @@ static int verify_port_set(void) {
     return 0;
 }
 
+static int verify_dead_port_refs(void) {
+    const mach_port_t task = mach_task_self();
+    mach_port_options_t options = {.flags = MPO_INSERT_SEND_RIGHT};
+    mach_port_t port;
+    mach_port_type_t type;
+    if (mach_port_construct(task, &options, 0, &port) ||
+        mach_port_mod_refs(task, port, MACH_PORT_RIGHT_SEND, 2) || mach_port_destruct(task, port, -1, 0) ||
+        mach_port_type(task, port, &type) || type != MACH_PORT_TYPE_DEAD_NAME) return 1;
+    mach_msg_header_t message = {.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0),
+                                 .msgh_size = sizeof(message), .msgh_remote_port = port};
+    if (mach_msg(&message, MACH_SEND_MSG, sizeof(message), 0, MACH_PORT_NULL, 0, MACH_PORT_NULL) != MACH_SEND_INVALID_DEST ||
+        mach_port_deallocate(task, port) || mach_port_type(task, port, &type) || type != MACH_PORT_TYPE_DEAD_NAME ||
+        mach_port_deallocate(task, port) || mach_port_type(task, port, &type) != KERN_INVALID_NAME) return 1;
+    return mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &port) ||
+           mach_port_insert_right(task, port, port, MACH_MSG_TYPE_MAKE_SEND) ||
+           mach_port_mod_refs(task, port, MACH_PORT_RIGHT_RECEIVE, -1) ||
+           mach_port_type(task, port, &type) || type != MACH_PORT_TYPE_DEAD_NAME || mach_port_deallocate(task, port);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2) {
         if (!strcmp(argv[1], "sandbox-child")) return verify_sandbox_queries(getpid()) || verify_sandbox_lookup();
@@ -644,6 +663,7 @@ int main(int argc, char **argv) {
     if (task_policy_get(mach_task_self(), TASK_BASE_QOS_POLICY, (task_policy_t)&readback, &count, &defaults) ||
         count != TASK_QOS_POLICY_COUNT || readback.task_latency_qos_tier != qos.task_latency_qos_tier ||
         readback.task_throughput_qos_tier != qos.task_throughput_qos_tier) return 14;
+    if (verify_dead_port_refs()) return 20;
     if (verify_sandbox_enforcement(argv[0])) return 19;
     static const char result[] = "Darwin child wrote this\n";
     return write(9, result, sizeof(result) - 1) != sizeof(result) - 1;
