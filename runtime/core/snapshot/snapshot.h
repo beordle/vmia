@@ -384,6 +384,7 @@ struct KernelSnapshotRestore {
     // the process (kernel_task_link) as it starts the thread, once the restore is done. Returns
     // 0 or a negative Linux errno.
     int (*thread)(KernelSnapshotRestore *restore, const KernelSnapshotThreadRecord *record, KernelTask **task);
+    // The host's own state for its hooks (`thread`, `host_kinds`); core never reads it.
     void *host;
     // Out: what the snapshot recorded.
     GuestCpuModel cpu;             // the guest's CPU model
