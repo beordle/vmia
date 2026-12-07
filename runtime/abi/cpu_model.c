@@ -55,6 +55,7 @@ static const uint64_t X86_V3_XCR0 = 0x7;                       // x87, SSE, AVX
 // XSAVEOPT only: the engine needs it anyway, and XSAVEC (which glibc prefers once it sees it)
 // is missing from CPUs of every level.
 static const uint64_t X86_V3_XSAVE = BIT(0);
+static const uint64_t X86_CRYPTO_LEAF1 = HIGH(1) | HIGH(25); // pclmulqdq aes
 static const uint64_t X86_V4_LEAF7 = BIT(16) | BIT(17) | BIT(28) | BIT(30) | BIT(31); // avx512 f dq cd bw vl
 static const uint64_t X86_V4_XCR0 = 0xe0; // opmask, ZMM_Hi256, Hi16_ZMM
 
@@ -80,6 +81,11 @@ static const Baseline baselines[] = {
     {GUEST_CPU_X86_64_V3, GUEST_X86_64, "x86-64-v3",
      {X86_V1_LEAF1 | X86_V2_LEAF1 | X86_V3_LEAF1, X86_V3_LEAF7, 0, X86_V1_EXT1 | X86_V2_EXT1 | X86_V3_EXT1,
       X86_V3_XCR0, X86_V3_XSAVE}},
+    {GUEST_CPU_X86_64_V2_CRYPTO, GUEST_X86_64, "x86-64-v2-crypto",
+     {X86_V1_LEAF1 | X86_V2_LEAF1 | X86_CRYPTO_LEAF1, 0, 0, X86_V1_EXT1 | X86_V2_EXT1, 0, 0}},
+    {GUEST_CPU_X86_64_V3_CRYPTO, GUEST_X86_64, "x86-64-v3-crypto",
+     {X86_V1_LEAF1 | X86_V2_LEAF1 | X86_V3_LEAF1 | X86_CRYPTO_LEAF1, X86_V3_LEAF7, 0,
+      X86_V1_EXT1 | X86_V2_EXT1 | X86_V3_EXT1, X86_V3_XCR0, X86_V3_XSAVE}},
     {GUEST_CPU_X86_64_V4, GUEST_X86_64, "x86-64-v4",
      {X86_V1_LEAF1 | X86_V2_LEAF1 | X86_V3_LEAF1, X86_V3_LEAF7 | X86_V4_LEAF7, 0,
       X86_V1_EXT1 | X86_V2_EXT1 | X86_V3_EXT1, X86_V3_XCR0 | X86_V4_XCR0, X86_V3_XSAVE}},
@@ -200,11 +206,25 @@ static const char *feature_name(GuestMachine machine, unsigned word, unsigned bi
     return NULL;
 }
 
+static int shortfall(GuestMachine machine, const uint64_t want[GUEST_CPU_WORDS], const uint64_t have[GUEST_CPU_WORDS],
+                     const uint64_t emulated[GUEST_CPU_WORDS], GuestCpuShortfall *out);
+
 GuestCpuBaseline guest_cpu_default_baseline(GuestMachine machine) {
-    // Guests see the host until a snapshot needs them to be portable: hiding AVX2, LSE atomics and
-    // the like costs every guest its fastest code (string functions, outline atomics).
-    (void)machine;
-    return GUEST_CPU_HOST;
+    // Best first: a guest sees the most the host has of what most machines have, so that it keeps
+    // its fast code (AVX2 string functions, AES-NI, LSE atomics) and moves to most machines.
+    static const GuestCpuBaseline x86_64[] = {GUEST_CPU_X86_64_V3_CRYPTO, GUEST_CPU_X86_64_V2_CRYPTO,
+                                              GUEST_CPU_X86_64_V2, GUEST_CPU_X86_64_V1};
+    static const GuestCpuBaseline aarch64[] = {GUEST_CPU_ARMV8_CRYPTO_LSE, GUEST_CPU_ARMV8_CRYPTO, GUEST_CPU_ARMV8};
+    const GuestCpuBaseline *order = machine == GUEST_AARCH64 ? aarch64 : x86_64;
+    size_t count = machine == GUEST_AARCH64 ? sizeof(aarch64) / sizeof(aarch64[0]) : sizeof(x86_64) / sizeof(x86_64[0]);
+    GuestCpuModel host;
+    // A host that cannot be asked: what nearly every machine of the architecture has.
+    if (guest_cpu_host(machine, &host)) return machine == GUEST_AARCH64 ? GUEST_CPU_ARMV8_CRYPTO : GUEST_CPU_X86_64_V2;
+    for (size_t i = 0; i < count; ++i) {
+        const Baseline *b = find_baseline(machine, order[i]);
+        if (b && !shortfall(machine, b->words, host.words, NULL, NULL)) return order[i];
+    }
+    return order[count - 1];
 }
 
 int guest_cpu_baseline_parse(GuestMachine machine, const char *name) {

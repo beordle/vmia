@@ -42,8 +42,9 @@ wait
 ELFRUN_ROOT=/tmp/alpine /tmp/vmia/elfrun-linux --restore /tmp/app.snap   # counts on from where it stopped
 ```
 
-A snapshot needs a named CPU baseline (`ELFRUN_CPU`), so that it can resume on another machine;
-without one the worker answers `no snapshot:` with the reason and the process runs on. The same
+A snapshot needs a named CPU baseline, so that it can resume on another machine. The default is
+the best named baseline this host has whole (`x86-64-v3-crypto` on most machines); with
+`ELFRUN_CPU=host` the worker answers `no snapshot:` with the reason and the process runs on. The same
 file restores in the Windows x64 worker (`runtime/refactor/11-snapshot.md`, "跨主机迁移").
 
 ### Worker environment
@@ -52,7 +53,7 @@ file restores in the Windows x64 worker (`runtime/refactor/11-snapshot.md`, "跨
 | --- | --- |
 | `ELFRUN_ROOT` | host directory that is the guest's `/` |
 | `ELFRUN_ROOT_UPPER` | writable upper directory over a read-only root (overlay) |
-| `ELFRUN_CPU` | CPU the guest sees: `x86-64-v2`, `x86-64-v3`, …; required for snapshots |
+| `ELFRUN_CPU` | CPU the guest sees: `x86-64-v2`, `x86-64-v3-crypto`, …, or `host` (no snapshots); default: the best named one the host has |
 | `ELFRUN_CONTROL` | FIFO that takes `snapshot FILE` and `snapshot-exit FILE` |
 | `ELFRUN_EGRESS` | `deny`, `socks5://HOST:PORT` or `http://HOST:PORT`; default is direct |
 | `ELFRUN_TRACE` | system call trace on stderr: `all`, or a list of `fs`, `net`, `mem`, `proc`, `sig`, `sync` |
@@ -127,6 +128,6 @@ sh tests/core/run.sh /tmp/unit               # core unit tests alone
 
 - Process creation is the slowest thing the runtime does (fork about 10×, fork+exec about 20×
   native on Linux); shell-heavy workloads show it.
-- A snapshot is refused while the instance has a FUSE mount, and without `ELFRUN_CPU`.
+- A snapshot is refused while the instance has a FUSE mount, and under `ELFRUN_CPU=host`.
 - The guest runs with the invoking user's permissions. The Linux worker is for trusted programs;
   it is not a security boundary.
