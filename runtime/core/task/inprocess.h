@@ -33,8 +33,9 @@ typedef struct {
 
 typedef struct KernelInprocessOps {
     // A new guest process for one `creator` (a task of the host process) makes: zeroed but for its
-    // KernelProcess's memory and locks, an empty address space like the creator's (a window of the
-    // same kind), the engine of it open, its first task's storage. 0 or a negative Linux errno.
+    // KernelProcess's memory and locks (and its futex words, where the host keeps a futex table for
+    // each process), an empty address space like the creator's (a window of the same kind), the
+    // engine of it open, its first task's storage. 0 or a negative Linux errno.
     int (*process_new)(void *context, KernelTask *creator, KernelInprocessChild *out);
     // The address space of `process` as core/mm/mm.h changes it.
     MmSpace (*space)(void *context, KernelProcess *process);
