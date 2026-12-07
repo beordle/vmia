@@ -35,6 +35,12 @@ static int request_each(const char *state_dir, const RunStrings *names, const ch
     return worst;
 }
 
+static void print_listed(void *context, const InstanceListed *listed) {
+    int *count = context;
+    if (!(*count)++) printf("%-24s %s\n", "NAME", "PID");
+    printf("%-24s %ld\n", listed->name, listed->pid);
+}
+
 int main(int argc, char **argv) {
     VmiaCommand command;
     char error[256];
@@ -65,6 +71,16 @@ int main(int argc, char **argv) {
         snprintf(word, sizeof(word), "snapshot%s%s", command.exit_after ? "-exit" : "", command.same_cpu ? " same-cpu" : "");
         return request_each(state_dir, &command.names, word, command.output);
     }
+    case VMIA_PS: {
+        // Every instance that has a name is a running one here: nothing of an instance is kept
+        // once it ended, so -a adds none.
+        int count = 0;
+        if (instance_list(state_dir, print_listed, &count)) {
+            fprintf(stderr, "vmia: cannot read the instances of %s\n", state_dir);
+            return INSTANCE_FAILED;
+        }
+        return 0;
+    }
     case VMIA_STOP:
         return request_each(state_dir, &command.names, "stop", NULL);
     case VMIA_DEVICE:
@@ -76,7 +92,8 @@ int main(int argc, char **argv) {
         fputs("vmia: device needs an instance's name and a command, such as camera-attach\n", stderr);
         return EXIT_USAGE;
     default:
+        // The command line is right; this host cannot carry it out.
         fprintf(stderr, "vmia: %s is not available on this host yet\n", argv[1]);
-        return EXIT_USAGE;
+        return INSTANCE_FAILED;
     }
 }

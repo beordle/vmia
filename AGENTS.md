@@ -71,7 +71,8 @@ Windows x64 worker (`runtime/refactor/11-snapshot.md`, "跨主机迁移").
 The only environment variable vmia reads is `VMIA_HOME`, its state directory (default `~/.vmia`):
 the sockets of named instances and the translations kept between runs.
 
-On Linux, `shell`, `exec`, `ps`, images and `-d` are not there yet: vmia says so and exits 125.
+`vmia ps` lists the running instances that have a name, and `vmia stop NAME` ends one. On Linux,
+`shell`, `exec`, images and `-d` are not there yet: vmia says so and exits.
 
 ## What runs where
 

@@ -24,6 +24,15 @@ int instance_run(const RunSpec *spec);
 int instance_request(const char *state_dir, const char *name, const char *command, const char *file, char *message,
                      size_t capacity);
 
+// One running instance that has a name.
+typedef struct {
+    const char *name;
+    long pid; // the host process that answers for it
+} InstanceListed;
+// Calls `each` for every running instance of `state_dir` that has a name. Returns CONTROL_OK, or
+// CONTROL_BROKEN when the state directory cannot be read.
+int instance_list(const char *state_dir, void (*each)(void *context, const InstanceListed *listed), void *context);
+
 // Where this user's instances keep their state when VMIA_HOME does not say, into `buffer`. Returns
 // `buffer`, or NULL when the host has no place for it.
 const char *instance_default_state_dir(char *buffer, size_t size);

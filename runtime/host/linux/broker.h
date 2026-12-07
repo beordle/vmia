@@ -14,6 +14,7 @@
 // pid 1 did. When the broker ends, the members end the same way.
 
 #include "core/instance/instance.h"
+#include "host/linux/control.h"
 
 // Makes the broker for the instance whose shared memory is `shared`, which this function formats,
 // and the table's host part `table_host`. Returns in the child, which goes on as the instance's
@@ -21,7 +22,16 @@
 // returns. Ends the process with a message when the host refuses.
 // `egress` is the instance's egress setting (RunSpec.egress), which may hold a proxy's credentials:
 // the broker wipes its copy of the text once it has read it.
-void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHost *table_host, char *egress);
+// `control` is the instance's name, when it has one (NULL otherwise): the broker answers at it
+// (core/instance/control.h). It ends the instance for `stop` itself, and hands every other command
+// to the first process, which takes them at linux_broker_control(). The name is removed as the
+// instance ends.
+void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHost *table_host, char *egress,
+                        LinuxControlName *control);
+
+// In the instance's first process: the descriptor it takes the control channel's commands at
+// (linux_control_take), or -1 when the instance has no name.
+int linux_broker_control(void);
 
 // Arms this member's watch of the broker: the process ends (SIGKILL) when the broker does. The
 // host kernel sends the signal as the watch pipe's last write end closes, through the member's own

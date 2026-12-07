@@ -8,10 +8,42 @@
 
 #include "core/instance/control.h"
 
-// In the instance: takes the name. Returns a listening descriptor, or -1 with a line in `message`:
-// another running instance has the name, or the directory cannot be made. A socket that a dead
-// instance left is replaced.
-int linux_control_listen(const char *state_dir, const char *name, char *message, size_t capacity);
+// A name an instance holds: the listening socket, and what removes the name again.
+typedef struct {
+    int listener;  // -1 when the instance has no name
+    int directory; // STATE_DIR/run
+    char name[128];
+} LinuxControlName;
+
+// In the instance, before it has any process: takes the name. Returns 0, or -1 with a line in
+// `message`: another running instance has the name, or the directory cannot be made. A socket
+// that a dead instance left is replaced.
+int linux_control_listen(const char *state_dir, const char *name, LinuxControlName *taken, char *message,
+                         size_t capacity);
+// Gives the name back: the socket is removed. For the process that answers at it, as it ends.
+void linux_control_release(LinuxControlName *taken);
+// Closes the descriptors in a process that does not answer at the name.
+void linux_control_forget(LinuxControlName *taken);
+
+// The broker answers at the name, and only the instance's first process can stop the guest for a
+// snapshot: the broker hands it the client's connection and the command line it read
+// (core/instance/control.h, kernel_control_serve_command) over a socket pair of theirs.
+// linux_control_hand returns 0 or a negative Linux errno, at once: -LINUX_EAGAIN while the other
+// end has not taken what was handed before. linux_control_take waits for the next one; `line` has
+// CONTROL_LINE_BYTES; returns 0, or a negative Linux errno when the broker is gone.
+int linux_control_hand(int pair, int client, const char *line);
+int linux_control_take(int pair, int *client, char *line);
+
+// One running instance of a state directory.
+typedef struct {
+    const char *name;
+    long pid; // the host process that answers at the name
+} LinuxControlListed;
+// Calls `each` for every name of `state_dir` that something answers at, and removes the sockets
+// that dead instances left. Returns 0, or a negative Linux errno when the directory cannot be read
+// (none yet is no instance, not an error).
+int linux_control_list(const char *state_dir, void (*each)(void *context, const LinuxControlListed *listed),
+                       void *context);
 
 // A stream over the connected descriptor *`fd`, for kernel_control_serve and
 // kernel_control_request.

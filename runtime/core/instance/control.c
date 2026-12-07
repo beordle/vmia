@@ -25,19 +25,36 @@ static int emit_data(void *context, const void *data, size_t size) {
     return 0;
 }
 
-static void answer(const ControlStream *stream, int error, const char *message) {
-    if (error) send_frame(stream, CONTROL_FAILED, message, strlen(message));
+void kernel_control_answer(const ControlStream *stream, int error, const char *message) {
+    if (error) send_frame(stream, CONTROL_FAILED, message, strnlen(message, CONTROL_MESSAGE_BYTES - 1));
     else send_frame(stream, CONTROL_DONE, NULL, 0);
 }
 
-void kernel_control_serve(const ControlStream *stream, const ControlHost *host) {
-    char line[CONTROL_LINE_BYTES], message[CONTROL_MESSAGE_BYTES] = "";
-    size_t used = 0;
-    for (;; ++used) {
-        if (used == sizeof(line) || stream->read(stream->stream, line + used, 1)) return;
-        if (line[used] == '\n') break;
+static void answer(const ControlStream *stream, int error, const char *message) {
+    kernel_control_answer(stream, error, message);
+}
+
+static int read_command(const ControlStream *stream, char *line) {
+    for (size_t used = 0; used < CONTROL_LINE_BYTES; ++used) {
+        int error = stream->read(stream->stream, line + used, 1);
+        if (error) return error;
+        if (line[used] == '\n') {
+            line[used] = 0;
+            return 0;
+        }
     }
-    line[used] = 0;
+    return -LINUX_EMSGSIZE;
+}
+
+int kernel_control_is_stop(const char *line) { return !strcmp(line, "stop"); }
+
+void kernel_control_serve(const ControlStream *stream, const ControlHost *host) {
+    char line[CONTROL_LINE_BYTES];
+    if (!read_command(stream, line)) kernel_control_serve_command(stream, line, host);
+}
+
+void kernel_control_serve_command(const ControlStream *stream, const char *line, const ControlHost *host) {
+    char message[CONTROL_MESSAGE_BYTES] = "";
     static const char same_cpu_word[] = " same-cpu";
     size_t word = strcspn(line, " ");
     int same_cpu = !strcmp(line + word, same_cpu_word);
@@ -54,7 +71,7 @@ void kernel_control_serve(const ControlStream *stream, const ControlHost *host) 
             stream->write(stream->stream, &committed, 1);
         }
         host->resume(host->host, end);
-    } else if (!strcmp(line, "stop")) {
+    } else if (kernel_control_is_stop(line) && host->stop) {
         // The answer first: the process that serves may be one of those that end.
         answer(stream, 0, message);
         host->stop(host->host);

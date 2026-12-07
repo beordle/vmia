@@ -193,6 +193,7 @@ host/win32/host_socket.c
 # core/ alone: the instance broker, host processes, files, pipes, threads and signals.
 [host-linux-services]
 host/linux/broker.c
+host/linux/control.c
 host/linux/host_process.c
 host/linux/syscall_filter.c
 host/linux/zygote.c
@@ -374,7 +375,6 @@ worker/win32_aarch64.c
 # arch-x86_64 and shadow-x86_64: the worker and the host parts only it uses.
 [linux-x86_64]
 worker/linux_x86_64.c
-host/linux/control.c
 host/linux/memory.c
 host/linux/process_table.c
 host/linux/program.c
