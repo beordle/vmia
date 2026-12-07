@@ -825,8 +825,8 @@ static void shadow_safe_point(X86ThreadState *state, const X86ShadowSignal *sign
     if (fatal) kernel_vfork_kill(task->process, signal->signal);
     else if (signal) kernel_signal_fault(task, signal->signal, signal->code, signal->address);
     else kernel_signal_deliver(task);
+    kernel_signal_park(task, &regs); // a tracer's stop, a frozen process (kernel_signal_freeze)
     if (kernel_vfork_killed(task->process)) end_killed_vfork(task, &regs);
-    kernel_signal_park(task, &regs); // the process is frozen (kernel_signal_freeze)
     task->regs = NULL;
     kernel_lock_release(task);
     x86_shadow_load_context(state, &regs);
@@ -1342,8 +1342,8 @@ static int64_t end_vfork(KernelTask *task, int32_t status) {
 
 // A signal's default action ended the vfork child the thread runs (kernel_vfork_killed), as the
 // thread delivered it with the guest's registers at `regs`: the child ends of it, and the thread
-// goes on as the parent, its clone returning the child's pid, with its own signals delivered.
-// Called with the delivery's locks held, which grow to all of them.
+// goes on as the parent, its clone returning the child's pid, with its own signals delivered (and
+// stopped for, kernel_signal_park). Called with the delivery's locks held, which grow to all of them.
 static void end_killed_vfork(KernelTask *task, GuestContext *regs) {
     int signal = kernel_vfork_killed(task->process);
     kernel_lock_release(task);
@@ -1353,6 +1353,7 @@ static void end_killed_vfork(KernelTask *task, GuestContext *regs) {
     worker.process.abi->syscall_return(regs, result);
     task->regs = regs;
     kernel_signal_deliver(task);
+    kernel_signal_park(task, regs);
 }
 
 // fork (GUEST_FORK): args are KernelCloneArgs and the child's guest pid. Returns the child's host
@@ -1672,8 +1673,8 @@ static int handle_syscall(GuestContext *regs) {
     }
     int replaced = call.number == 59 && result.value == 0 && !result.seccomp_blocked;
     if (!result.exited && !replaced && kernel_syscall_exit(task, call.number, result.value)) {
+        kernel_signal_park(task, regs); // a tracer's stop, a frozen process (kernel_signal_freeze)
         if (kernel_vfork_killed(task->process)) end_killed_vfork(task, regs);
-        kernel_signal_park(task, regs); // the process is frozen (kernel_signal_freeze)
     }
     kernel_lock_release(task);
     if (result.exited == GUEST_EXIT_PROCESS) exit_process(task, (unsigned)result.value);

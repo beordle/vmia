@@ -232,25 +232,35 @@ static int hold_stopped(Stop *stop, KernelProcessTable *table, KernelPtraceRecor
     }
 }
 
-// Sleeps in place until the tracer restarts the thread or lets it go, answering its requests
-// meanwhile, with its locks let go of while it sleeps (KernelProcessTableHost.wait).
-static void stay_stopped(Stop *stop, KernelProcessTable *table, KernelPtraceRecord *trace) {
-    KernelTask *current = kernel_current;
-    kernel_current = stop->task;
-    KernelHoldWait wait;
-    while (hold_stopped(stop, table, trace, &wait)) kernel_hold_wait(stop->task, &wait);
-    kernel_current = current;
-}
-
-int kernel_ptrace_signal(KernelTask *task, struct GuestContext *regs, int64_t syscall, LinuxSignalfdSiginfo *info) {
+int kernel_ptrace_stop_signal(KernelTask *task, int64_t syscall, const LinuxSignalfdSiginfo *info) {
     int signal = (int)info->ssi_signo;
     KernelProcessTable *table;
     KernelPtraceRecord *trace = trace_of(task, &table);
-    if (!trace || signal == LINUX_SIGKILL || !__atomic_load_n(&trace->tracer, __ATOMIC_ACQUIRE)) return signal;
+    if (!trace || signal == LINUX_SIGKILL || !__atomic_load_n(&trace->tracer, __ATOMIC_ACQUIRE)) return 0;
     uint32_t seen; // hold_stopped reads `wake` again before each look
-    if (!kernel_ptable_ptrace_stop(table, task->tid, (signal << 8) | 0x7f, info, 0, &seen)) return signal;
-    Stop stop = {.task = task, .regs = regs, .syscall = syscall};
-    stay_stopped(&stop, table, trace);
+    if (!kernel_ptable_ptrace_stop(table, task->tid, (signal << 8) | 0x7f, info, 0, &seen)) return 0;
+    task->trace_stop.stopped = 1;
+    task->trace_stop.syscall = syscall;
+    return 1;
+}
+
+int kernel_ptrace_hold(KernelTask *task, struct GuestContext *regs, KernelHoldWait *wait) {
+    if (!task->trace_stop.stopped) return 0;
+    KernelProcessTable *table;
+    KernelPtraceRecord *trace = trace_of(task, &table);
+    if (!trace) return 0;
+    Stop stop = {.task = task, .regs = regs, .syscall = task->trace_stop.syscall};
+    int held = hold_stopped(&stop, table, trace, wait);
+    task->trace_stop.syscall = stop.syscall; // as SETREGS left it
+    return held;
+}
+
+int kernel_ptrace_resume(KernelTask *task, LinuxSignalfdSiginfo *info) {
+    if (!task->trace_stop.stopped) return (int)info->ssi_signo;
+    task->trace_stop.stopped = 0;
+    KernelProcessTable *table;
+    KernelPtraceRecord *trace = trace_of(task, &table);
+    if (!trace) return 0;
     // As Linux's ptrace_signal: the signal the restart passes on; another than the one that stopped
     // it comes from the tracer, unless the tracer gave its siginfo (PTRACE_SETSIGINFO).
     int resume = __atomic_load_n(&trace->resume, __ATOMIC_ACQUIRE);

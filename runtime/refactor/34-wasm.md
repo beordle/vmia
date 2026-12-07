@@ -279,7 +279,7 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 - 第 4 类：
   - execve 等其他线程结束已改成停下（`35-exec-phases.md` 第 7 节第 2 步）。
   - 被停住的线程已改成"问一次"：`kernel_signal_hold` 返回要等的字（`KernelHoldWait`，`core/event/park.h`）。原生宿主就地睡（`kernel_signal_park` 是它的循环）；M:1 的调度器还没接上。
-  - ptrace 停止在 core 里也是"问一次"（`ptrace.c` 的 `hold_stopped`），但还是在信号投递中间就地睡；要先把投递拆成停前、停后两段才能公开。
+  - ptrace 的信号投递停止也是"问一次"：投递拆成停前、停后两段，停的时候返回宿主，`kernel_signal_hold` 先问 `kernel_ptrace_hold`，放行后接着投递（`35-exec-phases.md` 第 4 节）。原生宿主就地睡；M:1 的调度器还没接上。
   - 冻结的发起方：原生宿主上是控制线程，保持原样；M:1 下改由调度器做（`35-exec-phases.md` 第 5 节）。
   - vfork 子进程的 execve：宿主可以回答"已开始、未完成"（`HostProc.start_exec` 返回 `-EINPROGRESS`），execve 就停下，宿主做完时调 `kernel_exec_started`。core 侧已做好，原生宿主不用。
 

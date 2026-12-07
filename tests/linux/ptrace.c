@@ -2,7 +2,9 @@
 // and SEIZE; signal-delivery-stops, which the tracer's wait reports, and what the tracer's restart
 // does with their signal (suppressed, passed on, replaced); a signal the tracee ignores stops it
 // all the same; PTRACE_KILL; DETACH; the errors of requests that do not apply; a tracer that ends
-// lets its tracees go; a stopped tracee's memory and registers, read and written, and a breakpoint. Prints one line per check and PASSED when all pass.
+// lets its tracees go; a stopped tracee's memory and registers, read and written, and a breakpoint;
+// two stops in one delivery, and a stop in a system call the signal interrupted, which starts again.
+// Prints one line per check and PASSED when all pass.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <signal.h>
@@ -110,6 +112,72 @@ static void check_signal_stops(void) {
     stopped = stopped_with(pid, SIGUSR1);
     report("sigkill-stopped", stopped && !kill(pid, SIGKILL) && killed_by(pid, SIGKILL),
            "SIGKILL did not end a stopped tracee");
+}
+
+// Two signals that become deliverable at once stop the tracee one after the other, the lower
+// first, each restart going on with the delivery: SIGUSR1 passed on, SIGUSR2 suppressed.
+static void check_two_stops(void) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        signal(SIGUSR1, on_usr1);
+        signal(SIGUSR2, on_usr2);
+        sigset_t both;
+        sigemptyset(&both);
+        sigaddset(&both, SIGUSR1);
+        sigaddset(&both, SIGUSR2);
+        sigprocmask(SIG_BLOCK, &both, NULL);
+        if (request(PTRACE_TRACEME, 0, 0, 0)) _exit(2);
+        raise(SIGUSR2);
+        raise(SIGUSR1);
+        sigprocmask(SIG_UNBLOCK, &both, NULL);
+        _exit(10 + handled);
+    }
+    int first = stopped_with(pid, SIGUSR1) && !request(PTRACE_CONT, pid, 0, SIGUSR1);
+    int second = first && stopped_with(pid, SIGUSR2) && !request(PTRACE_CONT, pid, 0, 0);
+    report("two-stops", second && exited_with(pid, 11), "two pending signals did not stop the tracee in turn");
+    if (!second) {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+    }
+}
+
+// A signal that interrupts a read stops the tracee at the read's return (orig_rax is the read);
+// the read starts again after the stop: after the handler with SA_RESTART when the signal is
+// passed on (`pass`), at once when it is suppressed. The child exits with 10 + what its handler
+// saw once the read got the byte its tracer writes.
+static void check_stop_in_call(int pass) {
+    int ready[2], data[2];
+    if (pipe(ready) || pipe(data)) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        struct sigaction action = {.sa_handler = on_usr1, .sa_flags = SA_RESTART};
+        sigaction(SIGUSR1, &action, NULL);
+        if (request(PTRACE_TRACEME, 0, 0, 0)) _exit(2);
+        if (write(ready[1], "r", 1) != 1) _exit(4);
+        char byte;
+        long got = syscall(SYS_read, data[0], &byte, 1);
+        _exit(got == 1 && byte == 'd' ? 10 + handled : 3);
+    }
+    char byte;
+    int started = read(ready[0], &byte, 1) == 1;
+    sleep_ms(100); // the child is in its read by then
+    int stopped = started && !kill(pid, SIGUSR1) && stopped_with(pid, SIGUSR1);
+    struct user_regs_struct regs;
+    int in_read = stopped && !request(PTRACE_GETREGS, pid, 0, (long)&regs) && regs.orig_rax == SYS_read;
+    int resumed = stopped && !request(PTRACE_CONT, pid, 0, pass ? SIGUSR1 : 0);
+    sleep_ms(20);
+    int wrote = resumed && write(data[1], "d", 1) == 1;
+    report(pass ? "stop-in-read-pass" : "stop-in-read-suppress",
+           in_read && wrote && exited_with(pid, pass ? 11 : 10),
+           "the read the stop interrupted did not start again as the restart said");
+    if (!wrote) {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+    }
+    close(ready[0]);
+    close(ready[1]);
+    close(data[0]);
+    close(data[1]);
 }
 
 // A child that waits for SIGUSR1 (its handler) and exits 0 once it came, 3 after 10 seconds.
@@ -274,6 +342,9 @@ static void check_registers(void) {
 
 int main(void) {
     check_signal_stops();
+    check_two_stops();
+    check_stop_in_call(1);
+    check_stop_in_call(0);
     check_attach();
     check_tracer_exit();
     check_registers();

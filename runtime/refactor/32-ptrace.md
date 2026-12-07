@@ -85,7 +85,7 @@ tracer 和 tracee 通常在不同的宿主进程里，tracer 不能直接读 tra
 
 1. 每个跟踪记录带一个请求（`KernelPtraceRequest`，在 `KernelPtraceRecord` 里，与记录同一个槽位）：操作、地址、长度、576 字节数据区（最大的寄存器组是 AArch64 的 FP/SIMD，528 字节）、结果、`posted` 和 `served` 两个序号。一个 tracee 只有一个 tracer 线程，tracer 的请求是同步的，所以一个槽就够，不需要池和分配；
 2. tracer（`kernel_ptable_ptrace_request`）在表锁下确认目标是自己的、停着的 tracee，填好请求、`posted` 加一，推进 tracee 的 `wake` 并 `notify` 它的宿主进程，然后在自己进程记录的 `events` 字上睡（`KernelProcessTableHost.wait`，放开锁）；
-3. tracee 在 `stay_stopped` 里醒来（`wait` 返回时已重新持有 SIGNAL 类的锁：地址空间读锁和信号锁），取请求（`kernel_ptable_ptrace_asked`）、执行、写回结果（`kernel_ptable_ptrace_answer`：`served = posted`，推进 tracer 进程的 `events` 并 `notify`），然后接着睡；
+3. tracee 在 `kernel_ptrace_hold` 的等待之后再问时（就地睡的宿主上，`wait` 返回时已重新持有 SIGNAL 类的锁：地址空间读锁和信号锁），取请求（`kernel_ptable_ptrace_asked`）、执行、写回结果（`kernel_ptable_ptrace_answer`：`served = posted`，推进 tracer 进程的 `events` 并 `notify`），然后接着睡；
 4. tracer 醒来，序号对上就取结果和数据；tracee 被恢复、解除或结束（`trace_ends`：线程或进程结束、`execve` 去掉其他线程时）都会叫醒它，返回 `ESRCH`。
 
 执行请求：
@@ -123,7 +123,7 @@ int (*ptrace_fpregs_set)(GuestContext *regs, const void *in);
 
 实际的成员是 `ptrace_regs_bytes`、`ptrace_fpregs_bytes` 和上面四个函数（`abi/x86_64/ptrace.c`、`abi/aarch64/ptrace.c`），外加 `ptrace_user_bytes`、`ptrace_user_debug`：x86-64 的 `struct user` 的大小（912）和调试寄存器的偏移（848），`PEEKUSER/POKEUSER` 按它把偏移映射到同一组寄存器（调试寄存器读为 0，只能写 0，其他位置读为 0、写返回 `EIO`，同 Linux 的 `arch_ptrace`）；AArch64 为 0，它的 Linux 没有 `PEEKUSER` 和 `GETREGS` 这一族，都返回 `EIO`。
 
-x86-64 的 FS、GS 基址在引擎的线程状态里，不在 `GuestContext` 里：worker 操作 `GUEST_THREAD_BASES`（`core/guest.h`，读或写调用线程的两个基址；Linux、Windows x64、Rosetta worker 接了，引擎侧是 `x86_shadow_thread_bases`）。AArch64 的 `tpidr_el0` 在 `GuestContext` 里，worker 返回 `ENOSYS` 即可。`orig_rax` 是停止所在的系统调用号（信号投递停止在系统调用返回时是它，其他时候 -1），由 `deliver` 传给 `kernel_ptrace_signal`；tracer 改它暂时不影响重启（第 3 步的系统调用停止才用到）。
+x86-64 的 FS、GS 基址在引擎的线程状态里，不在 `GuestContext` 里：worker 操作 `GUEST_THREAD_BASES`（`core/guest.h`，读或写调用线程的两个基址；Linux、Windows x64、Rosetta worker 接了，引擎侧是 `x86_shadow_thread_bases`）。AArch64 的 `tpidr_el0` 在 `GuestContext` 里，worker 返回 `ENOSYS` 即可。`orig_rax` 是停止所在的系统调用号（信号投递停止在系统调用返回时是它，其他时候 -1），由 `deliver` 传给 `kernel_ptrace_stop_signal`，停着时记在 `task->trace_stop.syscall`；tracer 改它暂时不影响重启（第 3 步的系统调用停止才用到）。
 
 ### 3.6 引擎
 
@@ -164,14 +164,14 @@ x86-64 的 FS、GS 基址在引擎的线程状态里，不在 `GuestContext` 里
 
 1. **状态和等待**（已做）：进程表的 `KernelPtraceRecord`（`KernelPidTable.ptrace`，与记录同一个槽位）；`TRACEME`、`ATTACH`（给线程发 SIGSTOP）、`SEIZE`、`DETACH`、`CONT`、`KILL`、`SETOPTIONS`（先只记下）、`GETEVENTMSG`、`GETSIGINFO`、`SETSIGINFO`；信号投递停止（`sys_signal.c` 的 `deliver`：取到信号、执行动作之前），恢复时传入的信号可以原样投递、换成别的或吞掉，换了的信号来自 tracer（`SI_USER`），新信号被阻塞时重新挂起；被跟踪线程收到被忽略的、或默认致命的信号也先停下（`arrives`）；`wait` 在找子进程之前先找调用者的 tracee，ptrace 停止不看 `WUNTRACED`，只报一次，非主线程要 `__WALL`；停下时 tracer 的进程收到 SIGCHLD（`CLD_TRAPPED`）；tracer 的进程或线程结束时，它的 tracee 被解除，停着的恢复运行。
 
-   停下的做法和第 3.2 节不完全一样：tracee 不经过 `kernel_signal_park`，而是在自己记录的 `wake` 字上睡（`KernelProcessTableHost.wait`，放开锁）；tracer 恢复它时改记录、推进 `wake`，再用 `KernelProcessTableHost.notify` 唤醒 tracee 所在的宿主进程。这两个原语每个宿主本来就有（`wait4` 用的就是它们），跨宿主进程可用。SIGKILL 不需要叫醒它：它的默认动作由宿主立即执行。
+   停下的做法和第 3.2 节不完全一样：tracee 在自己记录的 `wake` 字上等（`KernelProcessTableHost.wait`，放开锁），不在进程的 `signal_events` 上；但和作业控制停止一样，是宿主在投递之后的 `kernel_signal_park`/`kernel_signal_hold` 里等：投递在停止处返回宿主，`kernel_signal_hold` 先问 `kernel_ptrace_hold`，放行后接着投递（`35-exec-phases.md` 第 4 节）；tracer 恢复它时改记录、推进 `wake`，再用 `KernelProcessTableHost.notify` 唤醒 tracee 所在的宿主进程。这两个原语每个宿主本来就有（`wait4` 用的就是它们），跨宿主进程可用。SIGKILL 不需要叫醒它：它的默认动作由宿主立即执行。
 
    测试：`tests/linux/ptrace.c`（15 项，原生和 Linux worker 都通过，`tests/linux/run.sh` 的 `shadow-ptrace`；Windows worker 在 wine 下与原生逐行对比，`tools/wine_smoke.sh`）。LTP 的 ptrace01、03、05、06 在 Linux worker 上通过（原来是 ENOSYS）；ptrace07 到 10 要寄存器和硬件断点。
 
    没做的：`PTRACE_INTERRUPT`、`LISTEN` 和 job control 的组停止在被跟踪时的报告方式；tracer 不是父进程时，tracee 的退出先报给 tracer（现在只报给父进程）；`PTRACE_O_EXITKILL`。
 2. **寄存器和内存**（已做）：tracee 自己执行请求（3.3）；`PEEKTEXT/DATA/USER`、`POKETEXT/DATA/USER`、`GETREGS/SETREGS`、`GETFPREGS/SETFPREGS`、`GETREGSET/SETREGSET`（`NT_PRSTATUS`、`NT_PRFPREG`）、`GETSIGMASK/SETSIGMASK`；写代码页按 `FOLL_FORCE`；强制信号（断点的 SIGTRAP）先停给 tracer。
 
-   测试：`tests/linux/ptrace.c` 加到 26 项（读写数据、读未映射地址 `EIO`、`GETREGS` 的 `orig_rax`/`rax`/`fs_base`、`PEEKUSER`、`GETREGSET`、`GETFPREGS` 的 MXCSR、`GETSIGMASK`、改 `rax`、写 `int3`、命中后 `rip` 是断点加一、改回代码并退回 `rip` 继续），原生、Linux worker 和 wine 下逐行相同。LTP 的 ptrace01、03、05、06 在 wine 下也通过了；ptrace07 要 `NT_X86_XSTATE`，08 到 10 要调试寄存器。
+   测试：`tests/linux/ptrace.c` 加到 26 项（读写数据、读未映射地址 `EIO`、`GETREGS` 的 `orig_rax`/`rax`/`fs_base`、`PEEKUSER`、`GETREGSET`、`GETFPREGS` 的 MXCSR、`GETSIGMASK`、改 `rax`、写 `int3`、命中后 `rip` 是断点加一、改回代码并退回 `rip` 继续），原生、Linux worker 和 wine 下逐行相同；后来又加了一次投递里的两次停止、停在被信号打断的 `read` 里（放行和吞掉两种，之后 `read` 重启），共 29 项。LTP 的 ptrace01、03、05、06 在 wine 下也通过了；ptrace07 要 `NT_X86_XSTATE`，08 到 10 要调试寄存器。
 
    没做的：`process_vm_readv/writev` 和 `/proc/PID/mem`（目标不必停着，要中继线程执行，见 3.3）；`NT_X86_XSTATE` 和 AArch64 的 `NT_ARM_TLS` 等其他寄存器组；`PEEKSIGINFO`。
 3. **系统调用停止和事件**：`PTRACE_SYSCALL`、`TRACESYSGOOD`、`GET_SYSCALL_INFO`、跳过系统调用；fork/vfork/clone/exec/exit 事件和自动跟踪；`TRACESECCOMP`。测试：`ptrace_syscalls_x86_64.c`、LTP 其余 ptrace 用例、真实的 strace（`strace -f sh -c ...` 的输出与原生逐行对比，去掉地址和时间）。
