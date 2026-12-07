@@ -195,6 +195,7 @@ unsigned darwin_sandbox_shm_operation(const char *name) {
 unsigned darwin_sandbox_path_operation(const char *name) {
     if (!strcmp(name, "file-map-executable")) return DARWIN_SANDBOX_FILE_MAP_EXECUTABLE;
     if (!strcmp(name, "file-ioctl")) return DARWIN_SANDBOX_FILE_IOCTL;
+    if (!strcmp(name, "process-exec-interpreter")) return DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER;
     return 0;
 }
 
@@ -232,6 +233,8 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         [DARWIN_SANDBOX_SHM_UNLINK] = SHM_RULE,
         [DARWIN_SANDBOX_MACH_LOOKUP] = MACH_RULE,
         [DARWIN_SANDBOX_MACH_REGISTER] = MACH_RULE,
+        [DARWIN_SANDBOX_PROCESS_EXEC] = PATH_RULE,
+        [DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER] = PATH_RULE,
         [DARWIN_SANDBOX_SYSTEM_FSCTL] = FSCTL_RULE,
     };
     for (unsigned i = 0; i < profile->operations; ++i) {
