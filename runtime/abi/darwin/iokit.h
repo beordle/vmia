@@ -38,7 +38,41 @@ typedef struct {
 
 enum { DARWIN_IO_PROPERTY_STRING = 0x09000000u, DARWIN_IO_PROPERTY_DATA = 0x0a000000u };
 
+typedef struct {
+    uint32_t selector, scalar_count, input_size, output_size, output_scalars;
+    const uint8_t *scalars, *input;
+} DarwinIOMethod;
+
+enum {
+    DARWIN_SURFACE_MAX_DIMENSION = 16384, DARWIN_SURFACE_MAX_ROW = 32768, DARWIN_SURFACE_ROW_ALIGNMENT = 128,
+    DARWIN_SURFACE_CREATE = 0, DARWIN_SURFACE_LIMITS = 13, DARWIN_SURFACE_INFO_SIZE = 3176,
+};
+
+typedef struct {
+    uint32_t width, height, bytes_per_element, bytes_per_row, pixel_format;
+    uint64_t size;
+} DarwinSurfaceLayout;
+
+// The stock framework accepts this fixed-size result for a packed pixel buffer.
+#pragma pack(push, 4)
+typedef struct {
+    uint64_t pixels, control, state;
+    uint32_t id, flags;
+    uint64_t size, width, height, bytes_per_row, reserved;
+    uint32_t pixel_format, format_flags;
+    uint64_t mapped_size, data_offset;
+    uint32_t elements;
+    uint8_t reserved_to_identity[20];
+    uint64_t identity;
+    uint8_t remaining[DARWIN_SURFACE_INFO_SIZE - 128];
+} DarwinSurfaceInfo;
+#pragma pack(pop)
+
+_Static_assert(sizeof(DarwinSurfaceInfo) == DARWIN_SURFACE_INFO_SIZE, "Darwin IOSurface create reply");
+
 int darwin_iokit_match(const uint8_t *bytes, size_t size, DarwinIOMatch *match);
+int darwin_iokit_method(const uint8_t *bytes, size_t size, DarwinIOMethod *method);
+uint32_t darwin_iokit_surface_layout(const uint8_t *bytes, size_t size, uint64_t page, DarwinSurfaceLayout *out);
 size_t darwin_iokit_properties(uint8_t *bytes, size_t capacity, const DarwinIOProperty *properties,
                                size_t count, int dictionary);
 const char *darwin_iokit_read_string(const uint8_t **bytes, size_t *size, size_t max);

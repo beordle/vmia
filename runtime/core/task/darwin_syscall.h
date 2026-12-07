@@ -13,6 +13,7 @@ struct DarwinMachPacket;
 struct DarwinMachWait;
 struct KernelChannels;
 struct DarwinMutexWait;
+struct DarwinSurface;
 struct KernelThreadBlocker;
 enum { DARWIN_PORT_PAGE = 64, DARWIN_PORT_PAGES = 64, DARWIN_PORTS = DARWIN_PORT_PAGE * DARWIN_PORT_PAGES,
        DARWIN_PORT_WORDS = DARWIN_PORTS / 64 };
@@ -166,6 +167,8 @@ typedef struct {
     uint32_t restartable_count, restartable_sync;
     uint32_t audit_graphics, audit_refs;
     uint32_t last_activity_id;
+    uint32_t next_surface;
+    struct DarwinSurface *surfaces;
     int storage_folders;
     uint8_t executable_uuid[16];
     DarwinRestartableRange restartable[64];
