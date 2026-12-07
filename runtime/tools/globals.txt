@@ -1,7 +1,8 @@
 # The writable globals of the Linux x86-64 worker and whose each is (tools/check_globals.sh, which
-# says what the scopes mean). "SOURCE SYMBOL SCOPE  reason" a line. The `process` ones are what a host
-# process that runs several guest processes (refactor/22-single-process.md) must keep per guest
-# process: each is work left before it can.
+# says what the scopes mean). "SOURCE SYMBOL SCOPE  reason" a line. A `process` one would be what a
+# host process that runs several guest processes (refactor/22-single-process.md) must keep per
+# guest process, work left before it can: there is none, a guest process's own state is in objects
+# it reaches (KernelProcess, the worker's WorkerProcess), and a new one goes there too.
 abi/cpu_model.c host_cpu host  the host CPU, probed once
 abi/cpu_model.c probed host  whether host_cpu is probed
 abi/cpu_model.c reading host  a probe under way
@@ -9,27 +10,22 @@ arch/x86_64/shadow_emit.c ignored host  a sink for discarded bytes
 arch/x86_64/shadow_emit.c x86_table_hash host  the lookup table's hash, chosen for the host CPU
 arch/x86_64/window.c x86_window_state_offset host  where the host's thread-local state pointer is from its FS base
 cli/main.c command host  the command line this host process was started with
-core/event/epoll.c sleeping_holds process  references of a process's sleeping waits, which its locks guard and its fork copies
 core/fd/file_io.c none host  the byte of an empty write
-core/fd/file_lock.c table process  all of the process's file locks
+core/fd/file_lock.c table host  the flock and OFD locks of this host process's descriptions, which the guest processes it runs share as Linux's share one table
 core/fd/files.c resolve_spares host  spare path resolutions, a cache
 core/fd/files.c threads host  which spare a thread starts at
 core/fd/owner.c owners host  a cache of owners' answers
 core/fs/dcache.c cache host  the path cache
 core/fs/dcache.c generation host  the path cache's generation
 core/fs/dcache.c stripes host  the path cache's locks
-core/fs/fuse/dev.c devices process  the process's opens of /dev/fuse
 core/fs/indexfs.c reported host  a diagnostic said once
 core/fs/overlayfs.c next_device host  device numbers this process hands out, unique in it
 core/fs/tmpfs.c next_device host  device numbers this process hands out, unique in it
 core/instance/control.c data host  the buffer a control session copies a snapshot's bytes through, one session at a time
-core/instance/lease.c mine process  the leases the process holds, and its KernelProcess
 core/ipc/sysvipc.c claimed host  who makes the host process's own System V records (own)
 core/ipc/sysvipc.c legacy process  the attaches of a restored macOS snapshot, until its memory maps them
 core/ipc/sysvipc.c legacy_count process  how many of those
 core/ipc/sysvipc.c own host  the System V records of a host process whose instance shares no memory
-core/perf/perf.c idle_gate process  the process's perf gate while it counts nothing
-core/perf/perf.c kernel_perf_local process  the process's perf counters and views
 core/sys_misc.c next_wd host  inotify watch descriptors, unique in this process
 core/task/clock.c offset instance  the guest clock's offset from the host's, as a snapshot restores it
 core/task/cred.c identity instance  the instance's identity
@@ -51,7 +47,7 @@ host/linux/broker.c followed host  this process's connection to the instance's b
 host/linux/broker.c order host  the order the broker polls its descriptors in
 host/linux/broker.c pollers host  the broker's poll set
 host/linux/broker.c watch host  this process's connection to the instance's broker
-host/linux/host_process.c keeper process  the keeper of the process's open files after it ends
+host/linux/host_process.c keeper host  the keeper of this host process's address space, which the instance knows by host pid (KernelKeepers)
 host/linux/leak_check.c forked_stack host  the stack of the thread that forked, for the child's leak scan
 host/linux/leak_check.c forked_stack_end host  its end
 host/linux/leak_check.c forked_thread host  the thread that forked
@@ -62,9 +58,7 @@ host/linux/shadow_x86_64.c forks host  host forks while a bank is shared
 host/linux/shadow_x86_64.c perf_map host  perf's map of translated code
 host/linux/shadow_x86_64.c self_mem host  /proc/self/mem, the view that write_guest writes through
 host/linux/shadow_x86_64.c shared host  the shared translation banks, which one engine of the host process holds
-host/linux/signals.c async_task process  the task the process's asynchronous signals run as
-host/linux/signals.c async_watch process  the thread that takes the process's asynchronous signals
-host/linux/signals.c host process  the process whose signals these are (LinuxSignalsHost)
+host/linux/signals.c host host  the worker's side of the host's signals (LinuxSignalsHost), which a signal handler, taking no context, reaches the guest through
 host/linux/window_memory.c window_host host  what guest windows ask of this host (its page size, read once)
 host/linux/zygote.c start host  the zygote's start of a worker
 host/linux/zygote.c worker_end host  the zygote's pipe ends
@@ -79,12 +73,6 @@ host/posix/poll_wait.c wake_key host  the wake-ups of host waits
 host/posix/poll_wait.c wake_lock host  guards the pipes that wake this host process's polls
 host/posix/poll_wait.c wake_once host  the wake-ups of host waits
 host/posix/poll_wait.c wake_pipes host  the pipes that wake this host process's polls
-worker/linux_x86_64.c control_task process  the control thread's task in the process
-worker/linux_x86_64.c current_program process  the program the process runs
 worker/linux_x86_64.c guest_isa instance  the instruction set the guest is held to
 worker/linux_x86_64.c host_words host  futex words of host memory
-worker/linux_x86_64.c process_host process  the process's identity in the process table
-worker/linux_x86_64.c restoring process  the process's threads a snapshot restores
-worker/linux_x86_64.c running_vforks process  the process's vfork children that run on its threads
-worker/linux_x86_64.c self process  the guest process the worker runs (WorkerProcess)
 worker/linux_x86_64.c worker instance  what the worker's guest processes share

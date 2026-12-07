@@ -409,7 +409,7 @@ x86-64 的翻译器（`arch/x86_64/window.c`）：GS 基址是窗口基址，gue
 下一步，按顺序：
 
 1. `tests/linux` 的 shadow 部分整体在窗口模式下跑，补齐缺口。
-2. 进程级的全局变量收进进程对象（`tools/globals.txt` 里标 `process` 的那些）。
+2. 进程级的全局变量收进进程对象（`tools/globals.txt` 里标 `process` 的那些）。已做：现在一个也没有。epoll 睡眠中持有的引用归进程的 epoll registry，租约从打开文件描述找到设它的进程，`/dev/fuse` 的打开和 perf 钩子读的闸门归实例视图（`Instance.fuse_devices`、`KernelPerf`），worker 的 `self` 变成 main 建的 `WorkerProcess`（连同它的 vfork 子进程、当前程序、控制线程和恢复中的线程），宿主信号的 watch 线程归每个 guest 进程（`LinuxSignals`）。真正属于宿主进程的改标 `host`：core 自己记的 flock/OFD 锁表（同一宿主进程里的 guest 进程共享打开文件描述，也就该共享锁）、keeper（实例按宿主 pid 认它）、信号处理函数找到 guest 的入口（处理函数不带上下文）。
 3. 进程内的 fork（新窗口加拷贝）和 execve（换掉窗口里的程序），一个宿主进程里同时跑多个 guest 进程。
 4. arm64 的窗口翻译器（`[x27, wN, uxtw]`），共用上面的契约、提供者和 worker 改动，在 qemu-aarch64 下测。
 

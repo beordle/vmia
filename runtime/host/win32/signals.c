@@ -71,8 +71,9 @@ static void default_action(int signal) {
     TerminateProcess(GetCurrentProcess(), windows_signal_exit_code(signal));
 }
 
-static void job_stopped(int signal) {
+static void job_stopped(KernelProcess *process, int signal) {
     // Guest threads park cooperatively. The host broker stays runnable.
+    (void)process;
     (void)signal;
 }
 

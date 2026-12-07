@@ -211,9 +211,12 @@ typedef struct {
 
 enum { KERNEL_PERF_RETIRED = 16 };
 
-// A process's view of the instance's events.
+// A process's view of the instance's events (Instance.perf). Its first cache line is what the
+// hooks read: the instance's gate, and whether the process maps rings it must let go of once
+// their events end (`mapped`: view_count or retired_count).
 typedef struct KernelPerf {
-    KernelPerfGate *gate;
+    _Alignas(64) KernelPerfGate *gate;
+    uint32_t mapped;
     KernelPerfShared *shared;
     const KernelPerfHost *host;
     void *context;
@@ -222,7 +225,7 @@ typedef struct KernelPerf {
     // Rings mapped in this process, by event index, under `views_lock` but for the producers'
     // look (serial, then bytes, then serial again). A view whose ring is gone waits in `retired`
     // until no thread of this process is writing a sample (`writers`).
-    KernelMutex views_lock;
+    _Alignas(64) KernelMutex views_lock;
     _Atomic uint32_t writers;
     uint32_t view_count;
     uint32_t retired_count;
@@ -231,19 +234,10 @@ typedef struct KernelPerf {
     KernelPerfView views[KERNEL_PERF_EVENTS];
 } KernelPerf;
 
-// What the hooks read of this process, alone on its cache line: the gate of its instance (one of
-// zeroes until a view is attached), and whether it maps rings it must let go of once their events
-// end (KernelPerf.view_count).
-typedef struct {
-    _Alignas(64) KernelPerfGate *gate;
-    uint32_t views;
-} KernelPerfLocal;
-extern KernelPerfLocal kernel_perf_local;
-
-// Sets up `perf` over `gate` and `shared` and makes the gate this process's.
+// Sets up `perf` over `gate` and `shared`.
 void kernel_perf_attach(KernelPerf *perf, KernelPerfGate *gate, KernelPerfShared *shared, const KernelPerfHost *host,
                         void *context, struct KernelProcessTable *processes, KernelWake *wake);
-// The view goes: the process's gate is no longer its gate (memory a format attached to and unmaps).
+// The view goes, with the rings it maps (memory a format attached to and unmaps).
 void kernel_perf_detach(KernelPerf *perf);
 // The host of an instance with a broker (core/instance/instance.h): rings are held by the broker
 // (Instance.hold_handle). `context` is the Instance.
@@ -261,28 +255,29 @@ int kernel_perf_busy(const struct KernelProcess *process);
 // perf_event_open(2), with the guest's arguments: a descriptor in `files`.
 int64_t kernel_perf_open(struct KernelTask *task, struct GuestFdTable *files, const uint64_t args[6]);
 
-// The hooks. A system call reads the gate (kernel_perf_tasks); only when it is set does it look
-// at its task's list (kernel_perf_counted, of the task whose list is `list` and tid `tid`), and
-// only when that may count it calls the enter and exit hooks, which sample it. A list up to date
-// and empty counts nothing, unless this process has a view of a ring to let go of.
-static inline uint32_t kernel_perf_tasks(void) {
-    return atomic_load_explicit(&kernel_perf_local.gate->tasks, memory_order_relaxed) | kernel_perf_local.views;
+// The hooks, which read the view of the task's process (`perf`, its instance's: Instance.perf;
+// NULL counts nothing). A system call reads the gate (kernel_perf_tasks); only when it is set does
+// it look at its task's list (kernel_perf_counted, of the task whose list is `list` and tid
+// `tid`), and only when that may count it calls the enter and exit hooks, which sample it. A list
+// up to date and empty counts nothing, unless the process has a view of a ring to let go of.
+static inline uint32_t kernel_perf_tasks(const KernelPerf *perf) {
+    return perf ? atomic_load_explicit(&perf->gate->tasks, memory_order_relaxed) | perf->mapped : 0;
 }
-static inline int kernel_perf_counted(const KernelPerfTask *list, int32_t tid) {
-    return list->count || list->tid != tid || kernel_perf_local.views ||
-           list->generation != atomic_load_explicit(&kernel_perf_local.gate->generation, memory_order_relaxed);
+static inline int kernel_perf_counted(const KernelPerf *perf, const KernelPerfTask *list, int32_t tid) {
+    return list->count || list->tid != tid || perf->mapped ||
+           list->generation != atomic_load_explicit(&perf->gate->generation, memory_order_relaxed);
 }
 void kernel_perf_syscall_enter(struct KernelTask *task, const GuestSyscall *call);
 void kernel_perf_syscall_exit(struct KernelTask *task, const GuestSyscall *call, int64_t result);
 // The task is about to sleep in the host (kernel_block_begin): a context switch.
 void kernel_perf_switch(struct KernelTask *task);
-static inline void kernel_perf_block(struct KernelTask *task) {
-    if (atomic_load_explicit(&kernel_perf_local.gate->software, memory_order_relaxed)) kernel_perf_switch(task);
+static inline void kernel_perf_block(const KernelPerf *perf, struct KernelTask *task) {
+    if (perf && atomic_load_explicit(&perf->gate->software, memory_order_relaxed)) kernel_perf_switch(task);
 }
 // A fault the guest sees (a SIGSEGV or SIGBUS of its own access): a page fault.
 void kernel_perf_guest_fault(struct KernelTask *task);
-static inline void kernel_perf_fault(struct KernelTask *task) {
-    if (atomic_load_explicit(&kernel_perf_local.gate->software, memory_order_relaxed)) kernel_perf_guest_fault(task);
+static inline void kernel_perf_fault(const KernelPerf *perf, struct KernelTask *task) {
+    if (perf && atomic_load_explicit(&perf->gate->software, memory_order_relaxed)) kernel_perf_guest_fault(task);
 }
 // execve went past its point of no return (enable_on_exec), and a thread ends (its counters take
 // their last share, and the events that count only it end).

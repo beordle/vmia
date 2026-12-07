@@ -24,6 +24,7 @@ struct KernelWaiterQueue;
 struct SnapshotWriter;
 struct GuestSockets;
 struct KernelEpollRegistry;
+struct KernelProcess;
 struct GuestFdResource;
 struct GuestMemory;
 struct GuestIOVec;
@@ -358,6 +359,10 @@ enum {
 unsigned guest_file_atomic_position(GuestFileDescription *file);
 // Its signal-driven I/O state, zero at first. Under the process's FD lock.
 GuestFileAsync *guest_file_async(GuestFileDescription *file);
+// The process that set a lease on it last (core/instance/lease.h), whose lease goes with it; NULL
+// while none did. A host fork child's copy names the process at the same address: the child's own.
+const struct KernelProcess *guest_file_lease_holder(const GuestFileDescription *file);
+void guest_file_set_lease_holder(GuestFileDescription *file, const struct KernelProcess *process);
 // The lock of a directory's position, which getdents holds while it reads on from it, as Linux's
 // f_pos_lock: two calls under KSYS_LOCK_PATH may run on one open directory at once. One that
 // finds it held waits with the process's locks let go (kernel_block_begin), so that nobody waits

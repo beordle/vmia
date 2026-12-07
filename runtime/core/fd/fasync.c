@@ -46,7 +46,7 @@ static int watch(KernelTask *task, GuestFileDescription *file, int async) {
     const Host *host = task->process->host;
     const GuestFdResource *resource = guest_file_resource(file);
     if ((resource->ops && resource->ops->async_state) || !host || !host->async || !host->async->watch) return 0;
-    int error = host->async->watch(resource, async);
+    int error = host->async->watch(task->process, resource, async);
     return error == -LINUX_ENOTSUP ? 0 : error;
 }
 

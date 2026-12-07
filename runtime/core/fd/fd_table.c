@@ -20,6 +20,7 @@ struct GuestFileDescription {
     // guest_file_atomic_position: 0 not asked yet, else POSITION_KNOWN and the file's answer. Every
     // thread that asks computes the same, so a race only asks twice.
     uint8_t atomic_position; // atomic
+    const struct KernelProcess *lease_holder; // atomic; guest_file_lease_holder
 };
 
 enum { POSITION_KNOWN = 0x80 };
@@ -130,6 +131,14 @@ const GuestFdResource *guest_file_resource(const GuestFileDescription *file) {
 }
 
 GuestFileAsync *guest_file_async(GuestFileDescription *file) { return &file->async; }
+
+const struct KernelProcess *guest_file_lease_holder(const GuestFileDescription *file) {
+    return __atomic_load_n(&file->lease_holder, __ATOMIC_ACQUIRE);
+}
+
+void guest_file_set_lease_holder(GuestFileDescription *file, const struct KernelProcess *process) {
+    __atomic_store_n(&file->lease_holder, process, __ATOMIC_RELEASE);
+}
 
 void guest_file_note_drained(GuestFileDescription *file, int writing) {
     __atomic_fetch_add(&file->drained[writing != 0], 1, __ATOMIC_RELEASE);
