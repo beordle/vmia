@@ -59,7 +59,19 @@ static void emit_rsp_slot(X86Emit *e, uint8_t op, unsigned reg, int32_t disp) {
     eu32(e, (uint32_t)disp);
 }
 
-static int chunked(const X86Emit *e) { return e->window == X86_WINDOW_CHUNKED; }
+// A chunked window's, and a slot window's: memory operands through a delta in a borrowed register.
+static int chunked(const X86Emit *e) { return x86_window_by_delta(e); }
+static int slot(const X86Emit *e) { return e->window == X86_WINDOW_SLOT; }
+
+// mov r, gs:[window_slot]: a slot window's base, from the host's thread block.
+static void emit_slot_load(X86Emit *e, unsigned r) {
+    eb(e, 0x65u);
+    rex_w(e, r, 0, 0);
+    eb(e, 0x8bu);
+    eb(e, (uint8_t)(0x04u | (r & 7u) << 3));
+    eb(e, 0x25u);
+    eu32(e, (uint32_t)e->window_slot);
+}
 
 // mov dst, src (64-bit).
 static void emit_mov(X86Emit *e, unsigned dst, unsigned src) {
@@ -98,6 +110,7 @@ void x86_window_chunk_delta(X86Emit *e, unsigned r, int reverse) {
 }
 
 void x86_window_chunk_index(X86Emit *e, unsigned r) {
+    if (slot(e)) return; // one delta for every address
     emit_rorx(e, r, r, e->window_shift);         // the chunk in the low 32 bits
     if (r >= 8) eb(e, 0x45u);
     eb(e, 0x89u);
@@ -105,6 +118,14 @@ void x86_window_chunk_index(X86Emit *e, unsigned r) {
 }
 
 void x86_window_chunk_load(X86Emit *e, unsigned r, int reverse) {
+    if (slot(e)) {
+        emit_slot_load(e, r);
+        if (reverse) { // -base, as ~base + 1, without the flags NEG sets
+            emit_not(e, r);
+            emit_lea_disp(e, r, r, 1);
+        }
+        return;
+    }
     eb(e, 0x65u);                                // mov r, gs:[r * 8 + disp32]
     rex_w(e, r, r, 0);
     eb(e, 0x8bu);
@@ -114,6 +135,10 @@ void x86_window_chunk_load(X86Emit *e, unsigned r, int reverse) {
 }
 
 void x86_window_chunk_entry(X86Emit *e, unsigned r, uint64_t guest) {
+    if (slot(e)) {
+        emit_slot_load(e, r);
+        return;
+    }
     uint64_t chunk = guest >> e->window_shift, chunks = UINT64_C(1) << (GUEST_WINDOW_ADDRESS_BITS - e->window_shift);
     if (chunk > chunks) chunk = chunks; // the guard
     eb(e, 0x65u);                       // mov r, gs:[disp32]

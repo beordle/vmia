@@ -2,7 +2,9 @@
 // emits without it: each case is one guest instruction, run once as a block of ordinary code, with
 // guest memory at the guest's own addresses, and once as a block of a guest window, with the same
 // memory at the window's base + those addresses, GS at the base and RSP the host address of the
-// guest's stack (arch/window.h). Both runs start from the same registers and memory, and must end
+// guest's stack (arch/window.h); in the slot mode (X86_WINDOW_SLOT, Windows') the same memory, with
+// GS the thread block as outside a window and the base in its slot. Both runs start from the same
+// registers and memory, and must end
 // with the same registers (RSP the guest's, from the window's host address), the same memory, or
 // the same fault.
 //
@@ -26,11 +28,11 @@ static const uintptr_t WINDOW = (uintptr_t)UINT64_C(0x7e0000000000); // the line
 // The chunked window's: chunks of 16 MiB, GUEST's and FAR's each at a host slot of its own, far from
 // the guest's address and from each other, and every other chunk at a slot that faults.
 enum { SHIFT = 24 };
-// Each mode's memory (X86_WINDOW_NONE, _LINEAR, _CHUNKED): GUEST's region and FAR's, where the
-// guest's stack is on the host (RSP's delta), and GS.
-static unsigned char *memory_of[3], *far_of[3];
-static int64_t stack_delta[3];
-static uintptr_t gs_of[3];
+// Each mode's memory (X86_WINDOW_NONE, _LINEAR, _CHUNKED, _SLOT): GUEST's region and FAR's, where
+// the guest's stack is on the host (RSP's delta), and GS.
+static unsigned char *memory_of[4], *far_of[4];
+static int64_t stack_delta[4];
+static uintptr_t gs_of[4];
 static unsigned char *ordinary, *ordinary_far;
 static unsigned char *windowed, *windowed_far; // the mode's that runs
 
@@ -160,15 +162,16 @@ static unsigned char *translate_case(const unsigned char *insn, size_t len, int 
         .syscall_tramp = (uintptr_t)test_exit,
         .trap_tramp = (uintptr_t)test_exit,
         .learn_tramp = (uintptr_t)test_exit,
-        // A window's block finds the thread's state without GS (window.h).
-        .exit_tramp = window ? harness_exit_window_tramp() : harness_exit_tramp(),
-        .trap_exit_tramp = window ? harness_trap_exit_window_tramp() : harness_trap_exit_tramp(),
+        // A window's block finds the thread's state without GS (window.h), but a slot window's.
+        .exit_tramp = window && window != X86_WINDOW_SLOT ? harness_exit_window_tramp() : harness_exit_tramp(),
+        .trap_exit_tramp = window && window != X86_WINDOW_SLOT ? harness_trap_exit_window_tramp() : harness_trap_exit_tramp(),
         .table_slot = (uintptr_t)code + CODE_BYTES - 8,
         .shared_cells_slot = (uintptr_t)code + CODE_BYTES - 8,
         .cell_top = (uintptr_t)code + CODE_BYTES - 8,
         .immutable = 1,
         .window = window,
         .window_shift = SHIFT,
+        .window_slot = HARNESS_WINDOW_SLOT,
     };
     X86TranslateResult result;
     memset(&result, 0, sizeof result);
@@ -277,7 +280,7 @@ static int same_memory(uint64_t rsp) {
     return !memcmp(ordinary_far, windowed_far, FAR_BYTES);
 }
 
-static const char *const mode_names[3] = {"", " (linear)", " (chunked)"};
+static const char *const mode_names[4] = {"", " (linear)", " (chunked)", " (slot)"};
 
 static void check_case_in(size_t i, int mode) {
     Outcome plain, window;
@@ -306,6 +309,7 @@ static void check_case_in(size_t i, int mode) {
 static void check_case(size_t i) {
     check_case_in(i, X86_WINDOW_LINEAR);
     check_case_in(i, X86_WINDOW_CHUNKED);
+    check_case_in(i, X86_WINDOW_SLOT);
 }
 
 // ---- Random instructions -------------------------------------------------------------------------
@@ -383,7 +387,7 @@ static void fuzz(size_t count) {
         memcpy(block + 5, bytes, d.len);
         Outcome plain, window;
         run_bytes(block, 5 + d.len, 0, &plain);
-        for (int mode = X86_WINDOW_LINEAR; mode <= X86_WINDOW_CHUNKED; ++mode) {
+        for (int mode = X86_WINDOW_LINEAR; mode <= X86_WINDOW_SLOT; ++mode) {
             run_bytes(block, 5 + d.len, mode, &window);
             if (plain.faulted == window.faulted && plain.exit_rip == window.exit_rip &&
                 !memcmp(&plain.regs, &window.regs, sizeof plain.regs) &&
@@ -431,6 +435,11 @@ int main(void) {
     memory_of[X86_WINDOW_LINEAR] = windowed, far_of[X86_WINDOW_LINEAR] = windowed_far;
     stack_delta[X86_WINDOW_LINEAR] = (int64_t)WINDOW;
     gs_of[X86_WINDOW_LINEAR] = WINDOW;
+    // The slot window's: the linear one's memory, its base in the thread block's slot.
+    memory_of[X86_WINDOW_SLOT] = windowed, far_of[X86_WINDOW_SLOT] = windowed_far;
+    stack_delta[X86_WINDOW_SLOT] = (int64_t)WINDOW;
+    gs_of[X86_WINDOW_SLOT] = (uintptr_t)&thread_block;
+    thread_block.window_base = WINDOW;
     if (chunked_window()) {
         perror("chunked window");
         return 1;
