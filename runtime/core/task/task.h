@@ -128,8 +128,10 @@ typedef struct KernelTask {
     int syscall_no_restart; // an interrupted operation with a finite socket timeout
     // Signals (core/task/sys_signal.h): the ones this thread blocks, the ones sent to it, and its
     // alternate stack. A call that runs with a temporary mask (sigsuspend, ppoll) keeps the
-    // thread's own in saved_mask until the signals it let in are delivered.
-    uint64_t signal_mask;
+    // thread's own in saved_mask until the signals it let in are delivered. Other threads read the
+    // mask (a disposition's route, a process-wide signal looking for a thread to take it), so it is
+    // atomic, sequentially consistent with KernelProcess.ignored (core/task/sys_signal.c, route).
+    _Atomic uint64_t signal_mask;
     KernelSignalQueue pending;
     LinuxStackT altstack;
     uint64_t saved_mask;
