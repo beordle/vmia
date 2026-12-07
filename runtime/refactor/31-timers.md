@@ -78,7 +78,7 @@ int (*start)(void (*run)(void *argument), void *argument);
 | 事件 | Linux 的行为 | 做法 |
 | --- | --- | --- |
 | `fork` | 子进程没有定时器 | 宿主的 fork 复制了内存（Linux worker）：`kernel_timers_forked` 清空，线程不存在了；新开进程的宿主（Windows）本来就是空的 |
-| vfork 子进程 | 独立的进程，独立的定时器 | 子进程有自己的 `KernelProcess`，也就有自己的 `KernelTimers`，和父进程互不影响 |
+| vfork 子进程 | 独立的进程（`CLONE_VM` 而无 `CLONE_THREAD`），开始时没有定时器，可以自己设，`execve` 时 `ITIMER_REAL` 保留，退出时全部删除 | 子进程有自己的 `KernelProcess`，也就有自己的 `KernelTimers`，和父进程互不影响。它的定时器线程跑在借用的宿主进程（父进程的）里，信号经 `kernel_signal_post` 投给子进程、打断它借用的线程。父进程收回线程时（`kernel_vfork_join`）由 `kernel_timers_end` 停下定时器线程并等它结束、释放 `KernelTimers`：等待期间放开调用者的锁（`kernel_block_begin`），因为定时器线程可能正等这些锁来投递。子进程成为宿主进程时（`kernel_vfork_become`）`kernel_timers_move` 把它的定时器交给新宿主进程的 `KernelProcess`（宿主 fork 后没有线程，有在跑的就重新起一个），链上外层的和其他线程的 vfork 子进程的副本由 `kernel_timers_forget` 释放。`execve` 走交接记录时 `ITIMER_REAL` 随记录走；Linux worker 退回到宿主 fork 再原地 exec 时，宿主 fork 按 fork 语义清了定时器（`kernel_signal_on_fork`），所以 worker 在 fork 前导出、`become_child_process` 后导入（与交接记录同一对函数）。guest 测试 smoke.c `timers-vfork`、`timers-vfork-signal`、`timers-vfork-exit` |
 | `execve` | `ITIMER_REAL` 保留（剩余时间和周期），POSIX 定时器删除，`ITIMER_VIRTUAL`、`ITIMER_PROF` 保留 | `kernel_timers_on_exec` 删 POSIX 定时器；换 worker 的 exec 把 itimer 的剩余时间和周期写进交接记录（`HANDOFF_PROCESS`），新 worker 重新启动它们 |
 | 退出 | 全部删除 | `kernel_timers_release` |
 | 快照 | — | 暂不记录（见第 4 节） |

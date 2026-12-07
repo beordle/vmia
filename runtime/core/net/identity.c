@@ -31,7 +31,7 @@ static const KernelNetInterface interfaces[] = {
 };
 
 const KernelNetIdentity kernel_net_identity = {
-    .hostname = "elfrun",
+    .hostname = "vmia",
     .domainname = "(none)",
     .interfaces = interfaces,
     .interface_count = sizeof(interfaces) / sizeof(interfaces[0]),

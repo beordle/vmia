@@ -79,12 +79,12 @@ void windows_object_name(wchar_t name[WINDOWS_OBJECT_NAME_CHARS], const wchar_t 
 
 static void mailbox_names(int64_t host, wchar_t mapping[WINDOWS_OBJECT_NAME_CHARS],
                           wchar_t event[WINDOWS_OBJECT_NAME_CHARS]) {
-    windows_object_name(mapping, L"elfrun-signals-%lld", (long long)host);
-    windows_object_name(event, L"elfrun-signals-%lld-event", (long long)host);
+    windows_object_name(mapping, L"vmia-signals-%lld", (long long)host);
+    windows_object_name(event, L"vmia-signals-%lld-event", (long long)host);
 }
 
 static void vfork_mailbox_name(int64_t host, uint32_t thread, wchar_t mapping[WINDOWS_OBJECT_NAME_CHARS]) {
-    windows_object_name(mapping, L"elfrun-signals-%lld-vfork-%lu", (long long)host, (unsigned long)thread);
+    windows_object_name(mapping, L"vmia-signals-%lld-vfork-%lu", (long long)host, (unsigned long)thread);
 }
 
 // ---- HostThread ---------------------------------------------------------------------------------

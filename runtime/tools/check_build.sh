@@ -24,7 +24,7 @@
 # C  Windows x64 worker links (zig)
 # D  Windows ARM64 worker links (zig)
 # G  macOS worker and launcher link (zig; unsigned, catches missing symbols)
-# E  core/ unit tests build and pass (host C compiler)
+# E  core/ unit tests and the command line's (tests/cli) build and pass (host C compiler)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
 # X  x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
 #    Linux host, skipped on other machines); with qemu-aarch64, aarch64 guest code translated by
@@ -112,6 +112,7 @@ tests/elf-runtime/suite.py          U
 tests/elf-runtime/*                 -
 tests/perf/*                        -
 tests/apps/*                        -
+runtime/cli/command.*               E
 runtime/cli/*                       -
 runtime/tools/macos-sdk-stubs/*     BG
 runtime/tools/wine_smoke.sh         S
@@ -142,6 +143,7 @@ runtime/worker/darwin_*             BG
 runtime/build.sh                    BG
 runtime/display/*                   B
 tests/core/*                        EX
+tests/cli/*                         E
 tests/arch/*                        X
 tests/windows/*                     WS
 tests/linux/net.c                   LN
@@ -358,7 +360,11 @@ check_D() {
 
 check_E() {
     if [ -x "$runtime/../tests/core/run.sh" ] || [ -f "$runtime/../tests/core/run.sh" ]; then
-        if CC="$cc" sh "$runtime/../tests/core/run.sh" "$out/E"; then pass E; else fail E "core unit tests"; fi
+        if CC="$cc" sh "$runtime/../tests/core/run.sh" "$out/E" && CC="$cc" sh "$runtime/../tests/cli/run.sh" "$out/E/cli"; then
+            pass E
+        else
+            fail E "core and command line unit tests"
+        fi
     else
         fail E "tests/core/run.sh is missing"
     fi
@@ -445,7 +451,7 @@ check_N() {
         skip N "python3 not found"
     elif need_zig N; then
         if sh "$runtime/tools/build_windows.sh" "$out/N/build" --zig "$zig" --engine-test >"$out/N.log" 2>&1 &&
-                ZIG="$zig" sh "$runtime/../tests/net/run.sh" wine "$out/N/build/elfrun-engine-test.exe" \
+                ZIG="$zig" sh "$runtime/../tests/net/run.sh" wine "$out/N/build/vmia-engine-test.exe" \
                     "$out/N" >>"$out/N.log" 2>&1; then
             pass N
         else
@@ -517,9 +523,9 @@ check_R() {
         return
     fi
     # M's workers when M built them (R runs after it), else its own.
-    linux=$out/M/linux/elfrun-linux windows=$out/M/windows/elfrun-engine-test.exe
+    linux=$out/M/linux/vmia windows=$out/M/windows/vmia-engine-test.exe
     if [ ! -x "$linux" ]; then
-        linux=$out/R/linux/elfrun-linux
+        linux=$out/R/linux/vmia
         if ! sh "$runtime/tools/build_linux.sh" "$out/R/linux" >"$out/R.log" 2>&1; then
             sed 's/^/    /' "$out/R.log" | tail -n 40
             fail R "Linux worker build"
@@ -529,7 +535,7 @@ check_R() {
     if ! command -v "${WINE:-wine}" >/dev/null 2>&1; then
         windows=
     elif [ ! -f "$windows" ]; then
-        windows=$out/R/windows/elfrun-engine-test.exe
+        windows=$out/R/windows/vmia-engine-test.exe
         need_zig R || return 0
         if ! sh "$runtime/tools/build_windows.sh" "$out/R/windows" --zig "$zig" --engine-test >>"$out/R.log" 2>&1; then
             sed 's/^/    /' "$out/R.log" | tail -n 40

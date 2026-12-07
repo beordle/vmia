@@ -33,7 +33,7 @@ jobs:
           echo "1a694899e406ce55d32334c47ac0b2efb6c06d7e878102d1840892ad44cd5239  $RUNNER_TEMP/alpine.tar.gz" | sha256sum -c -
           mkdir "$RUNNER_TEMP/alpine"
           tar -xzf "$RUNNER_TEMP/alpine.tar.gz" -C "$RUNNER_TEMP/alpine"
-          echo "ELFRUN_TEST_ROOTFS=$RUNNER_TEMP/alpine" >> "$GITHUB_ENV"
+          echo "VMIA_TEST_ROOTFS=$RUNNER_TEMP/alpine" >> "$GITHUB_ENV"
       # Every letter of --full but the ones that run guests under wine (S N M): the wine job runs those.
       - name: Build checks and unit tests
         run: sh runtime/tools/check_build.sh --all-quick "$RUNNER_TEMP/check"

@@ -19,6 +19,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "unmigrated_debug.h"
 #include "abi/guest_abi.h"
 #include "core/errno_map.h"
 #include "core/event/futex.h"
@@ -798,6 +799,7 @@ static const char *run_image(KernelProgram *program, int embedded) {
     if (embedded) program->exec = (KernelExec){0};
     kernel_program_release(program);
     linux_trace_set_mask(linux_trace_parse_env(getenv("ELFRUN_TRACE")));
+    unmigrated_debug_options();
     if ((error = darwin_x86_shadow_init(&memory, &policy))) return error;
     sigjmp_buf exit;
     guest_exit = &exit;

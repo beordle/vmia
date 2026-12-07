@@ -7,9 +7,9 @@ A guest command is written with guest paths. There are five roots (workloads.py)
   alpine   the benchmark rootfs (rootfs.py), with the same /bench/run copied in
   host     the host's own file system, for programs linked against the host's C library
   overlay  the bench root as the read-only lower layer of an overlay, over an upper layer made
-           empty for each run (vmia's ELFRUN_ROOT_UPPER); native runs it as the bench root
+           empty for each run (vmia's --upper); native runs it as the bench root
   image    the bench root, read-only and declared immutable for the run (vmia's
-           ELFRUN_ROOT_CACHE=immutable: its names and stats kept in core); native runs it as the
+           --root DIR:immutable: its names and stats kept in core); native runs it as the
            bench root
 
 Every runner gets the same small environment (ENVIRONMENT), so that what the host's shell happens
@@ -70,15 +70,15 @@ class Runner:
         """The roots this comparator can run commands in."""
         return ('bench', 'alpine', 'host')
 
-    def stats_env(self):
-        """Environment that makes the engine print its statistics, or None."""
+    def stats_debug(self):
+        """The debugging switches that make the engine print its statistics, or None."""
         return None
 
-    def profile_env(self):
-        """Environment for a run sampled by perf, or None."""
+    def profile_debug(self):
+        """The debugging switches of a run sampled by perf, or None."""
         return None
 
-    def launch(self, argv, root, cwd, env=None):
+    def launch(self, argv, root, cwd, env=None, debug=()):
         raise NotImplementedError
 
     def versions(self):
@@ -102,7 +102,7 @@ class Native(Runner):
     def roots(self):
         return ('bench', 'alpine', 'host', 'overlay', 'image')
 
-    def launch(self, argv, root, cwd, env=None):
+    def launch(self, argv, root, cwd, env=None, debug=()):
         environment = {**ENVIRONMENT, **(env or {})}
         if root == 'host':
             return Launch(list(argv), environment, cwd)
@@ -124,39 +124,42 @@ class Vmia(Runner):
                           **({'build': name} if name else {})})
         self.worker = worker
         self.root_dirs = roots
-        # The translations the worker keeps between runs (runtime/refactor/30-persistent-translations.md),
-        # in a directory of this run's own: a case's warmup fills it, and its measured repetitions
-        # start as a user's second run does. Nothing of another run or build is in it.
-        self.cache_dir = tempfile.mkdtemp(prefix='vmia-perf-translations-')
+        # The state directory, where vmia keeps translations between runs
+        # (runtime/refactor/30-persistent-translations.md), is this run's own: a case's warmup fills
+        # it, and its measured repetitions start as a user's second run does. Nothing of another run
+        # or build is in it.
+        self.state_dir = tempfile.mkdtemp(prefix='vmia-perf-state-')
 
     def roots(self):
         return ('bench', 'alpine', 'host', 'overlay', 'image')
 
-    def stats_env(self):
-        return {'ELFRUN_SHADOW_STATS': '1'}
+    def stats_debug(self):
+        return ('shadow-stats',)
 
-    def profile_env(self):
+    def profile_debug(self):
         # The engine names its translated code for perf (/tmp/perf-PID.map).
-        return {'ELFRUN_SHADOW_PERFMAP': '1'}
+        return ('shadow-perfmap',)
 
-    def launch(self, argv, root, cwd, env=None):
-        environment = {**ENVIRONMENT, 'ELFRUN_CACHE_DIR': self.cache_dir, **(env or {}), 'ELFRUN_CPU': self.config['cpu']}
+    def launch(self, argv, root, cwd, env=None, debug=()):
+        command = [str(self.worker), 'run', '--cpu', self.config['cpu']]
+        for switch in debug:
+            command += ['--debug', switch]
+        for name, value in {**ENVIRONMENT, **(env or {})}.items():
+            command += ['-e', f'{name}={value}']
         cleanup = []
-        if root == 'overlay':
-            upper = tempfile.mkdtemp(prefix='vmia-perf-upper-')
-            environment['ELFRUN_ROOT_UPPER'] = upper
-            cleanup.append(lambda: shutil.rmtree(upper, ignore_errors=True))
-        if root == 'image':
-            environment['ELFRUN_ROOT_CACHE'] = 'immutable'
-        if root != 'host':
-            environment['ELFRUN_ROOT'] = self.root_dirs[root]
-            # The worker opens the program in the root; the guest's cwd is set by the host cwd only
-            # for the host root, so a guest cwd is reached with a shell-free chdir by the program
-            # itself (cases pass absolute paths).
-            cwd_host = guest_to_host(cwd, self.root_dirs[root])
-        else:
+        if root == 'host':
+            # The host's root is not confined: the guest starts in the host's working directory.
+            command += ['--root', '/']
             cwd_host = cwd
-        return Launch([str(self.worker), *argv], environment, cwd_host, cleanup=cleanup)
+        else:
+            command += ['--root', self.root_dirs[root] + (':immutable' if root == 'image' else '')]
+            if root == 'overlay':
+                upper = tempfile.mkdtemp(prefix='vmia-perf-upper-')
+                command += ['--upper', upper]
+                cleanup.append(lambda: shutil.rmtree(upper, ignore_errors=True))
+            # The guest starts at its root; cases pass absolute paths.
+            cwd_host = guest_to_host(cwd, self.root_dirs[root])
+        return Launch([*command, *argv], {**ENVIRONMENT, 'VMIA_HOME': self.state_dir}, cwd_host, cleanup=cleanup)
 
 
 class VmiaWine(Runner):
@@ -180,23 +183,24 @@ class VmiaWine(Runner):
         return None
 
     def roots(self):
-        # The worker takes a rootfs pack, not a directory: the run's root is mounted at /bench.
+        # The guest's root is empty (the image scratch), and the run's /bench is mounted in it.
         return ('bench',)
 
     @staticmethod
     def windows_path(path):
         return 'Z:' + str(path).replace('/', '\\')
 
-    def launch(self, argv, root, cwd, env=None):
+    def launch(self, argv, root, cwd, env=None, debug=()):
         base = self.root_dirs['bench']
-        program = self.windows_path(guest_to_host(argv[0], base))
-        command = [self.wine, self.windows_path(self.worker), 'run', f'--cpu={self.config["cpu"]}', '--env-clear',
-                   '--mount', f'/bench={self.windows_path(Path(base) / "bench")}']
+        command = [self.wine, self.windows_path(self.worker), 'run', '--cpu', self.config['cpu'],
+                   '-v', f'{self.windows_path(Path(base) / "bench")}:/bench']
         for name, value in {**ENVIRONMENT, **(env or {})}.items():
-            command += ['--env', f'{name}={value}']
+            command += ['-e', f'{name}={value}']
+        for setting in debug:
+            command += ['--debug', setting]
         environment = {'PATH': ENVIRONMENT['PATH'], 'HOME': ENVIRONMENT['HOME'], 'WINEPREFIX': self.prefix,
                        'WINEDEBUG': '-all'}
-        return Launch([*command, program, *argv[1:]], environment, guest_to_host(cwd, base))
+        return Launch([*command, 'scratch', *argv], environment, guest_to_host(cwd, base))
 
     def versions(self):
         try:
@@ -228,7 +232,7 @@ class Runsc(Runner):
             return 'runsc not found (pass --runsc)'
         return None
 
-    def launch(self, argv, root, cwd, env=None):
+    def launch(self, argv, root, cwd, env=None, debug=()):
         import json
         bundle = self.state_dir / 'bundles' / uuid.uuid4().hex[:12]
         bundle.mkdir(parents=True)
@@ -288,7 +292,7 @@ class Qemu(Runner):
             return 'qemu-x86_64 not found'
         return None
 
-    def launch(self, argv, root, cwd, env=None):
+    def launch(self, argv, root, cwd, env=None, debug=()):
         environment = {**ENVIRONMENT, **(env or {})}
         if root == 'host':
             return Launch([self.qemu, '-cpu', 'max', *argv], environment, cwd)
@@ -364,7 +368,7 @@ reboot -f
                            check=True)
         return self.image
 
-    def launch(self, argv, root, cwd, env=None):
+    def launch(self, argv, root, cwd, env=None, debug=()):
         import base64
         import json
         import shlex

@@ -44,9 +44,14 @@ static int channel = -1;
 // The watch: a pipe that nobody writes, its write end in the broker only, its read end in every
 // member (linux_broker_watch).
 static int watch = -1;
+// The control channel's commands on their way from the broker to the first process: its end in
+// each of the two, or -1 in an instance without a name.
+static int control_pair = -1;
+
+int linux_broker_control(void) { return control_pair; }
 
 static _Noreturn void fail(const char *message) {
-    fprintf(stderr, "elfrun-linux: broker: %s: %s\n", message, strerror(errno));
+    fprintf(stderr, "vmia: broker: %s: %s\n", message, strerror(errno));
     _exit(EXIT_BROKER_FAILURE);
 }
 
@@ -223,6 +228,7 @@ static struct {
     KernelEgressConfig egress;
     KernelDialerHost dial_host;
     KernelDialer dialer;
+    LinuxControlName control;     // the instance's name, which the broker answers at
 } broker;
 
 // A member is a descendant: the broker is every member's nearest subreaper, so a member's parent
@@ -423,6 +429,8 @@ static uint64_t time_ns(struct timeval time) {
 // The instance ends with its first process: every member goes, by its watch first (the watch's
 // write end closes), then a kill for each one the table knows, in case one cannot run its watch.
 static _Noreturn void end_instance(int status) {
+    // Nothing answers at the name from here on.
+    linux_control_release(&broker.control);
     close(watch);
     close(channel);
     KernelProcessTable *table = &broker.instance.processes;
@@ -498,6 +506,81 @@ static void follow_first(void) {
     signal(SIGTSTP, SIG_IGN);
 }
 
+// The clients of the control channel (core/instance/control.h) that have not said what they want
+// yet. The broker never waits for one: it takes what a client has sent as it comes, among the
+// instance's other business, and a client that says nothing only holds its place here until
+// another needs it.
+enum { CONTROL_CLIENTS = 8 };
+static struct {
+    int fd; // -1: free
+    uint64_t order;
+    size_t used;
+    char line[CONTROL_LINE_BYTES];
+} control_clients[CONTROL_CLIENTS];
+
+static void accept_control(void) {
+    static uint64_t order;
+    int client = accept4(broker.control.listener, NULL, NULL, SOCK_CLOEXEC);
+    if (client < 0) return;
+    size_t slot = 0;
+    for (size_t i = 0; i < CONTROL_CLIENTS; ++i) {
+        if (control_clients[i].fd < 0) {
+            slot = i;
+            break;
+        }
+        if (control_clients[i].order < control_clients[slot].order) slot = i;
+    }
+    if (control_clients[slot].fd >= 0) close(control_clients[slot].fd); // the one that has waited longest
+    control_clients[slot].fd = client;
+    control_clients[slot].order = ++order;
+    control_clients[slot].used = 0;
+}
+
+// The command of the client in `slot` is whole: `stop` the broker carries out itself, as the
+// instance must end whatever its first process is doing; any other goes to the first process with
+// the connection.
+static void carry_out_control(size_t slot) {
+    int client = control_clients[slot].fd;
+    const char *line = control_clients[slot].line;
+    ControlStream stream = linux_control_stream(&client);
+    if (kernel_control_is_stop(line)) {
+        kernel_control_answer(&stream, 0, "");
+        // As SIGKILL ends pid 1: the broker reaps it and ends the instance with its status.
+        kill(broker.first, SIGKILL);
+    } else {
+        int error = linux_control_hand(control_pair, client, line);
+        if (error)
+            kernel_control_answer(&stream, error,
+                                  error == -LINUX_EAGAIN ? "the instance is busy with earlier commands"
+                                                         : "the instance's first process takes no commands");
+    }
+    close(client);
+    control_clients[slot].fd = -1;
+}
+
+// Takes what the client in `slot` has sent, up to the end of its command line and no further: what
+// follows a snapshot's reply is the first process's to read.
+static void read_control(size_t slot) {
+    int client = control_clients[slot].fd;
+    char *line = control_clients[slot].line;
+    size_t used = control_clients[slot].used;
+    ssize_t seen = recv(client, line + used, CONTROL_LINE_BYTES - used, MSG_PEEK | MSG_DONTWAIT);
+    if (seen < 0 && (errno == EAGAIN || errno == EINTR)) return;
+    char *end = seen > 0 ? memchr(line + used, '\n', (size_t)seen) : NULL;
+    size_t take = end ? (size_t)(end - (line + used)) + 1 : seen > 0 ? (size_t)seen : 0;
+    if (!take || recv(client, line + used, take, MSG_DONTWAIT) != (ssize_t)take ||
+        (!end && used + take == CONTROL_LINE_BYTES)) {
+        // Gone, or what it sends is no command line.
+        close(client);
+        control_clients[slot].fd = -1;
+        return;
+    }
+    control_clients[slot].used = used + take;
+    if (!end) return;
+    *end = 0;
+    carry_out_control(slot);
+}
+
 static int watch_realtime(void) {
     int fd = timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC | TFD_NONBLOCK);
     if (fd < 0) return -1;
@@ -522,13 +605,17 @@ static _Noreturn void serve(int realtime) {
     int signals = signalfd(-1, &handled, SFD_CLOEXEC | SFD_NONBLOCK);
     if (signals < 0) fail("cannot take signals");
     reap_children(); // pid 1 may have ended already
-    enum { FIXED = 3 };
+    enum { FIXED = 4 + CONTROL_CLIENTS };
     static struct pollfd pollers[FIXED + KERNEL_DIALS];
+    for (size_t i = 0; i < CONTROL_CLIENTS; ++i) control_clients[i].fd = -1;
     static KernelDialerWait dials[KERNEL_DIALS];
     for (;;) {
         pollers[0] = (struct pollfd){.fd = channel, .events = POLLIN};
         pollers[1] = (struct pollfd){.fd = signals, .events = POLLIN};
         pollers[2] = (struct pollfd){.fd = realtime, .events = POLLIN};
+        pollers[3] = (struct pollfd){.fd = broker.control.listener, .events = POLLIN}; // -1: none
+        for (size_t i = 0; i < CONTROL_CLIENTS; ++i)
+            pollers[4 + i] = (struct pollfd){.fd = control_clients[i].fd, .events = POLLIN};
         size_t count = kernel_dialer_waits(&broker.dialer, dials, KERNEL_DIALS);
         for (size_t i = 0; i < count; ++i)
             pollers[FIXED + i] = (struct pollfd){
@@ -545,6 +632,9 @@ static _Noreturn void serve(int realtime) {
                 kernel_timerfd_realtime_changed(&broker.instance.instance);
         }
         if (pollers[0].revents & POLLIN) serve_request();
+        for (size_t i = 0; i < CONTROL_CLIENTS; ++i)
+            if (pollers[4 + i].revents) read_control(i);
+        if (pollers[3].revents & POLLIN) accept_control();
         if (pollers[1].revents & POLLIN) {
             struct signalfd_siginfo info;
             while (read(signals, &info, sizeof(info)) == (ssize_t)sizeof(info))
@@ -555,9 +645,13 @@ static _Noreturn void serve(int realtime) {
     }
 }
 
-void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHost *table_host) {
+void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHost *table_host, char *egress,
+                        LinuxControlName *control) {
     int ends[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ends)) fail("cannot make the channel");
+    int handed[2] = {-1, -1};
+    if (control && socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, handed)) fail("cannot make the control channel");
+    broker.control = control ? *control : (LinuxControlName){.listener = -1, .directory = -1};
     int watched[2];
     if (pipe2(watched, O_CLOEXEC)) fail("cannot make the watch");
     int on = 1;
@@ -570,8 +664,8 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
     broker.instance.instance.release_handle = release_own;
     broker.instance.instance.reap_sockets = reap_sockets;
     // The proxy is the broker's own: it reads the egress setting before any member does, and a
-    // member never names the proxy or its credentials (ELFRUN_EGRESS, as the worker reads it).
-    if (kernel_egress_parse(getenv("ELFRUN_EGRESS"), &broker.egress)) broker.egress.action = KERNEL_EGRESS_REFUSE;
+    // member never names the proxy or its credentials (`egress`, as the worker reads it).
+    if (kernel_egress_parse(egress, &broker.egress)) broker.egress.action = KERNEL_EGRESS_REFUSE;
     broker.dial_host = posix_dialer_host(dial_done);
     kernel_dialer_init(&broker.dialer, &broker.dial_host, NULL,
                        broker.egress.action == KERNEL_EGRESS_PROXY ? &broker.egress.proxy : NULL);
@@ -585,7 +679,7 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) fail("cannot be the subreaper");
     // Once for the instance: every process of it is forked from here and inherits the filter.
     if (linux_syscall_filter_install())
-        fail("cannot install the system call filter (ELFRUN_UNSAFE_NO_SECCOMP=1 runs without it)");
+        fail("cannot install the system call filter (--debug no-seccomp runs without it)");
     int realtime = watch_realtime();
     if (realtime >= 0) kernel_timerfd_monitor_realtime(&broker.instance.instance);
     fflush(NULL);
@@ -597,13 +691,26 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
         if (realtime >= 0) close(realtime);
         channel = ends[1];
         watch = watched[0];
+        // The name is the broker's to answer at; this process takes what the broker hands it.
+        if (control) {
+            linux_control_forget(control);
+            close(handed[0]);
+            control_pair = handed[1];
+        }
         linux_broker_watch();
         return;
+    }
+    if (control) {
+        close(handed[1]);
+        control_pair = handed[0];
     }
     close(ends[1]);
     close(watched[0]);
     channel = ends[0];
     watch = watched[1];
     broker.first = first;
+    // The setting is read: its text, which may hold credentials, leaves this process's memory
+    // (and its command line, where the text is).
+    if (egress) memset(egress, 0, strlen(egress));
     serve(realtime);
 }

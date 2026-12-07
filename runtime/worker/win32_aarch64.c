@@ -2,6 +2,7 @@
 #include <windows.h>
 
 #include "../host/win32/worker.h"
+#include "../core/instance/launch.h"
 #include "../host/win32/broker.h"
 #include "../host/win32/fd_events.h"
 #include "../host/win32/host_file.h"
@@ -86,7 +87,6 @@ static struct {
     int redirect_low_window;
     int started; // guest code runs: fixed_bias and redirect_low_window no longer change
     uint64_t syscalls;
-    int stats;
     // The CPU the guest is shown (abi/cpu_model.h) and the instruction set it is held to
     // (abi/isa_policy.h, arch/aarch64/insn_isa.h), chosen at start (--cpu).
     GuestCpuModel cpu;
@@ -96,7 +96,7 @@ static struct {
 
 static void fatal_stop(uint64_t guest_pc, uint64_t fault_addr, int code, const char *reason) __attribute__((noreturn));
 static void fatal_stop(uint64_t guest_pc, uint64_t fault_addr, int code, const char *reason) {
-    fprintf(stderr, "elfrun-win-arm64: stopped at %#llx (address %#llx): %s\n",
+    fprintf(stderr, "vmia: stopped at %#llx (address %#llx): %s\n",
             (unsigned long long)guest_pc, (unsigned long long)fault_addr, reason);
     ExitProcess((UINT)code);
 }
@@ -501,11 +501,22 @@ static int64_t clone_thread(WinThread *parent, const uint64_t args[6]) {
     return tid;
 }
 
+// The debugging switches (core/util/debug_options.h): the host's, and this file's.
+static const DebugOptionInfo worker_debug_options[] = {
+    {"shadow-stats", NULL, "print the engine's counters when a process ends"},
+    {NULL, NULL, NULL},
+};
+const DebugOptionInfo *const instance_debug_options[] = {windows_memory_debug_options, worker_debug_options, NULL};
+static const char *const sandboxes[] = {"appcontainer", "none", NULL};
+const RunHost instance_host = {
+    .platform = "linux/arm64", .sandboxes = sandboxes, .empty_root = true, .serial = true,
+};
+
 static void dump_stats_if_enabled(void) {
-    if (!win_engine.stats) return;
+    if (!debug_option("shadow-stats")) return;
     char line[1024];
     aarch64_shadow_format_stats(line, sizeof(line));
-    fprintf(stderr, "elfrun-win-arm64 stats: syscalls=%llu %s\n", (unsigned long long)win_engine.syscalls, line);
+    fprintf(stderr, "vmia stats: syscalls=%llu %s\n", (unsigned long long)win_engine.syscalls, line);
 }
 
 // exit and exit_group, with win_engine.lock held. The thread's state stays allocated: its
@@ -583,7 +594,7 @@ static LONG CALLBACK win_veh_handler(PEXCEPTION_POINTERS info) {
 // ---- Start (host/win32/worker.h) -------------------------------------------------------------------
 
 static int reject(const char *message) {
-    fprintf(stderr, "elfrun-win-arm64: %s\n", message);
+    fprintf(stderr, "vmia: %s\n", message);
     return 125;
 }
 
@@ -638,7 +649,7 @@ static int run_main_thread(WinThread *main_thread, const WindowsWorkerOptions *o
 //
 // As the x64 shadow worker's (worker/win32_x86_64.c), through the same shared code (host/win32/snapshot.h):
 // the control channel freezes every thread where it reaches the kernel (handle_syscall) or at its
-// safe point, which a kick steers it to (kick_thread, aarch64_shadow_handle_async_signal); `--restore
+// safe point, which a kick steers it to (kick_thread, aarch64_shadow_handle_async_signal); `vmia restore
 // FILE` continues a process this worker or the macOS worker froze. Only the registers are the
 // engine's (aarch64_shadow_thread_restore). A fixed-address program whose addresses Windows had
 // taken runs from the low window (place_fixed), which a restore does not open: its snapshot is
@@ -728,8 +739,10 @@ static int start_guest(const WindowsWorkerOptions *options) {
 int windows_run_worker(const WindowsWorkerOptions *options) {
     int restoring_snapshot = options->snapshot != INVALID_HANDLE_VALUE;
     if (!restoring_snapshot && !options->argc) return reject("worker requires a guest program");
+    // The switches first, which the launcher has checked: everything after may read one.
+    if (debug_options_set((const char *const *)options->debug, options->debugc, instance_debug_options))
+        return reject("unknown debugging switch");
     linux_trace_set_mask(linux_trace_parse_env(options->trace));
-    win_engine.stats = options->stats;
     if (kernel_identity_setup(options->user, options->allow_setuid ? "1" : NULL))
         return reject("--user takes UID or UID:GID");
     // The CPU the guest is shown: a named baseline is also its instruction set, which the
@@ -766,9 +779,9 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
     int error = windows_image_open_program(&win_loader, options, &win_engine.kernel_files, &win_engine.mounts.vfs,
                                            &win_engine.program);
     if (error) {
-        char message[64];
-        snprintf(message, sizeof(message), "cannot run the guest program (Linux errno %d)", -error);
-        return reject(message);
+        char words[48];
+        fprintf(stderr, "vmia: cannot run %s: %s\n", options->argv[0], windows_image_open_failure(error, words));
+        return 125;
     }
     return start_guest(options);
 }

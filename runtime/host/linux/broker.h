@@ -2,7 +2,7 @@
 #define ELF_RUNTIME_LINUX_BROKER_H
 
 // The Linux worker's instance broker (refactor/13-broker.md, core/instance/broker.h): a host process that
-// elfrun-linux forks before the instance's first guest process, and that stays what the caller
+// vmia forks before the instance's first guest process, and that stays what the caller
 // started and waits for. It is the host's child subreaper, so every process of the instance stays
 // its descendant, and that is what makes a host process a member. Members reach it on a
 // SOCK_SEQPACKET socket that they all inherit; the host attaches each request's sender
@@ -14,12 +14,24 @@
 // pid 1 did. When the broker ends, the members end the same way.
 
 #include "core/instance/instance.h"
+#include "host/linux/control.h"
 
 // Makes the broker for the instance whose shared memory is `shared`, which this function formats,
 // and the table's host part `table_host`. Returns in the child, which goes on as the instance's
 // first guest process (a member, with its channel set up and watched); the broker itself never
 // returns. Ends the process with a message when the host refuses.
-void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHost *table_host);
+// `egress` is the instance's egress setting (RunSpec.egress), which may hold a proxy's credentials:
+// the broker wipes its copy of the text once it has read it.
+// `control` is the instance's name, when it has one (NULL otherwise): the broker answers at it
+// (core/instance/control.h). It ends the instance for `stop` itself, and hands every other command
+// to the first process, which takes them at linux_broker_control(). The name is removed as the
+// instance ends.
+void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHost *table_host, char *egress,
+                        LinuxControlName *control);
+
+// In the instance's first process: the descriptor it takes the control channel's commands at
+// (linux_control_take), or -1 when the instance has no name.
+int linux_broker_control(void);
 
 // Arms this member's watch of the broker: the process ends (SIGKILL) when the broker does. The
 // host kernel sends the signal as the watch pipe's last write end closes, through the member's own

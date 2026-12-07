@@ -2,14 +2,13 @@
 # Runs the shared translation tests (tests/linux/share.c; runtime/refactor/27-shared-translations.md)
 # with the Windows x64 worker under wine, as tests/linux/run.sh runs them with the Linux worker: once
 # with the instance's processes sharing translations, checking the engine's statistics as run.sh
-# does, and once with ELFRUN_SHADOW_SHARE=0, where the same programs pass and no process shares.
+# does, and once with --debug shadow-no-share, where the same programs pass and no process shares.
 #
 #   sh runtime/tools/wine_share.sh [OUT_DIR]
 #
 # The test is a glibc program that loads its libraries with dlopen, so it runs in a root directory
 # with them and the host's dynamic linker and libc at their own paths (as wine_smoke.sh's dlopen
-# checks do); it runs itself by the path SHARE_SELF names, since the Windows worker's
-# /proc/self/exe names the host's file. Not run: `share reload` and `share fixed`, which map a
+# checks do); it runs itself by the path SHARE_SELF names. Not run: `share reload` and `share fixed`, which map a
 # library or a page of their own over a library's code (MAP_FIXED): the Windows worker's loader
 # refuses that, sharing or not (host/win32/image.c, map_file).
 #
@@ -50,7 +49,7 @@ sh "$runtime/tools/build_windows.sh" "$out/build" --zig "$zig" --engine-test >"$
 }
 # Wine sees the Linux file system as drive Z:.
 windows_path() { printf 'Z:%s' "$1" | tr / '\\'; }
-worker=$(windows_path "$out/build/elfrun-engine-test.exe")
+worker=$(windows_path "$out/build/vmia-engine-test.exe")
 
 root=$out/share-root
 rm -rf "$root"
@@ -65,15 +64,17 @@ done
 
 problems=0
 passed=0
-# Runs `share ARGS...` as test NAME with ELFRUN_SHADOW_SHARE=SHARE and the engine's statistics: it
-# must exit 0 and print PASSED.
+# Runs `share ARGS...` as test NAME with the engine's statistics, the instance's processes sharing
+# translations (SHARE 1) or not (0, --debug shadow-no-share): it must exit 0 and print PASSED.
 run() { # name share args...
     name=$1 share=$2
     shift 2
     status=0
+    if [ "$share" = 0 ]; then share='--debug shadow-no-share'; else share=; fi
+    # shellcheck disable=SC2086 # $share is an option and its value, or nothing
     (cd "$out" && timeout "${TIMEOUT:-300}" env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" \
-        WINEDEBUG=-all ELFRUN_SHADOW_SHARE="$share" SHARE_SELF=/t/share "$wine" "$worker" run --stats \
-        --mount "/=$(windows_path "$root")" "$(windows_path "$root/t/share")" "$@") >"$out/$name.raw" 2>&1 \
+        WINEDEBUG=-all "$wine" "$worker" run --debug shadow-stats $share -e SHARE_SELF=/t/share \
+        --root "$(windows_path "$root")" /t/share "$@") >"$out/$name.raw" 2>&1 \
         </dev/null || status=$?
     tr -d '\r' <"$out/$name.raw" >"$out/$name.out"
     if [ "$status" -eq 0 ] && grep -qx PASSED "$out/$name.out"; then
@@ -81,13 +82,13 @@ run() { # name share args...
         return 0
     fi
     printf 'wine share: %s failed (status %s):\n' "$name" "$status"
-    grep -v '^elfrun-x86-shadow: stats ' "$out/$name.out" | tail -n 20 | sed 's/^/    /'
+    grep -v '^vmia-x86-shadow: stats ' "$out/$name.out" | tail -n 20 | sed 's/^/    /'
     problems=1
     return 1
 }
 # Statistic FIELD of the Nth process of test NAME to end.
 stat() { # name n field
-    sed -n 's/^elfrun-x86-shadow: stats //p' "$out/$1.out" | sed -n "$2p" | tr ' ' '\n' | sed -n "s/^$3=//p"
+    sed -n 's/^vmia-x86-shadow: stats //p' "$out/$1.out" | sed -n "$2p" | tr ' ' '\n' | sed -n "s/^$3=//p"
 }
 # Checks CONDITION, a shell expression, for test NAME.
 check() { # name description condition
@@ -95,7 +96,7 @@ check() { # name description condition
         passed=$((passed + 1))
     else
         printf 'wine share: %s: %s failed:\n' "$1" "$2"
-        grep '^elfrun-x86-shadow: stats ' "$out/$1.out" | sed 's/^/    /'
+        grep '^vmia-x86-shadow: stats ' "$out/$1.out" | sed 's/^/    /'
         problems=1
     fi
 }
@@ -108,7 +109,7 @@ if run adopt 1 adopt; then
 fi
 # Statistic FIELD summed over the processes of test NAME.
 total() { # name field
-    sed -n 's/^elfrun-x86-shadow: stats //p' "$out/$1.out" | tr ' ' '\n' | sed -n "s/^$2=//p" |
+    sed -n 's/^vmia-x86-shadow: stats //p' "$out/$1.out" | tr ' ' '\n' | sed -n "s/^$2=//p" |
         awk '{ sum += $1 } END { print sum + 0 }'
 }
 # Two processes with the two libraries at each other's addresses, each calling its own.
@@ -148,13 +149,13 @@ if run linked 1 linked; then
          [ "$(stat linked 2 shared_diversions)" -gt 0 ]'
 fi
 
-# ELFRUN_SHADOW_SHARE=0: the same programs pass, and no process adopts or publishes anything.
+# --debug shadow-no-share: the same programs pass, and no process adopts or publishes anything.
 for test in 'adopt' 'hazard strict' 'patch strict' 'rejoin first' 'forkspace' 'fault' 'linked'; do
     name=${test%% *}-unshared
     # shellcheck disable=SC2086 # the test's words are its arguments
     if run "$name" 0 $test; then
         check "$name" "no process shares" \
-            '! sed -n "s/^elfrun-x86-shadow: stats //p" "$out/$name.out" |
+            '! sed -n "s/^vmia-x86-shadow: stats //p" "$out/$name.out" |
                grep -v " shared_adopted=0 shared_published=0 " | grep -q .'
     fi
 done

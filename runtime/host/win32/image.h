@@ -130,11 +130,14 @@ int64_t windows_image_map_shared(WindowsImage *image, const GuestFdResource *fil
 int64_t windows_image_mmap(const WindowsLoader *loader, WindowsImage *image, GuestFdTable *files,
                            const uint64_t args[6]);
 
-// The program a worker was handed open (WindowsWorkerOptions.program), which it runs as
-// execveat(fd, "") runs one, with the options' arguments and environment: read, prepared for
-// `loader->machine` through `files`, and shown in /proc/self. Takes the handle. 0 or a negative
-// Linux errno; the caller releases `program` either way.
+// The program a worker starts with (WindowsWorkerOptions.argv, whose first word is its path in
+// the guest), opened in the working directory the options name, planned for the loader's machine
+// and shown in /proc/self. Returns 0, -LINUX_ENOTDIR when the working directory is none of the
+// guest's, or the errno of opening and planning the program; the caller releases `program`
+// either way.
 int windows_image_open_program(const WindowsLoader *loader, const WindowsWorkerOptions *options, KernelFiles *files,
                                KernelBuiltinMounts *vfs, KernelProgram *program);
+// Why windows_image_open_program failed, for the user; `buffer` holds what has no words here.
+const char *windows_image_open_failure(int error, char buffer[48]);
 
 #endif

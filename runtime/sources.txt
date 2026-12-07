@@ -7,9 +7,9 @@
 # A line "target NAME: SECTION..." names what one program (or one set of tests) builds: build
 # scripts ask for targets (runtime_target_sources), and say how to compile, the manifest what.
 
-target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 shadow-common shadow-x86_64 linux-x86_64 host-linux-leak-check
-target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-x86_64 windows-common windows-x64
-target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 shadow-common shadow-aarch64 windows-common windows-arm64
+target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 shadow-common shadow-x86_64 linux-x86_64 host-linux-leak-check cli cli-main
+target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-x86_64 windows-common windows-x64 cli cli-main
+target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 shadow-common shadow-aarch64 windows-common windows-arm64 cli cli-main
 target darwin-worker: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 shadow-common shadow-aarch64 macos-worker
 target darwin-launcher: core abi host-darwin macos-launcher
 target darwin-cli: macos-cli
@@ -28,6 +28,8 @@ target arch-aarch64-tests: arch-aarch64 abi shadow-common test-support
 # tests/leak: the fork probe of the leak checks' own instrument (tests/leak/fork_probe.c).
 target leak-check-probe: host-linux-leak-check
 target arch-aarch64-engine-tests: arch-aarch64 abi shadow-common shadow-aarch64 engine-test-support
+# tests/cli: the command line's syntax with the parts of core/ it fills in, and no host.
+target cli-tests: cli cli-test-support
 
 [core]
 core/task/elf.c
@@ -68,6 +70,9 @@ core/task/program.c
 core/fs/filemount.c
 core/fs/namecodec.c
 core/util/sha256.c
+core/util/debug_options.c
+core/instance/run_spec.c
+core/instance/control.c
 core/fs/builtin.c
 core/fs/kernfs.c
 core/fs/listing.c
@@ -202,6 +207,7 @@ host/win32/host_socket.c
 # and signals.
 [host-linux-services]
 host/linux/broker.c
+host/linux/control.c
 host/linux/host_process.c
 host/linux/syscall_filter.c
 host/linux/zygote.c
@@ -320,6 +326,20 @@ host/posix/dialer_host.c
 host/posix/host_file.c
 host/posix/dir_fs.c
 host/darwin/unnamed.c
+
+# The command line every host shares (cli/command.h, refactor/31-cli.md): its syntax alone, with no
+# host in it. tests/cli builds it with what of core/ it fills in.
+[cli]
+cli/command.c
+
+# What makes the command line a program: with a host's implementation of core/instance/launch.h
+# (a worker target's sections), it is that host's `vmia`.
+[cli-main]
+cli/main.c
+
+[cli-test-support]
+core/instance/run_spec.c
+core/util/debug_options.c
 
 [macos-cli]
 cli/vmia.c

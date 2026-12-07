@@ -271,18 +271,19 @@ def command_for(comparator, workload, root, args):
     if comparator == 'native':
         return native_command(root, guest), env, None
     if comparator == 'vmia':
-        return [str(args.worker), *guest], {**env, 'ELFRUN_ROOT': str(root), **dict(args.vmia_env)}, None
+        variables = [word for item in env.items() for word in ('-e', '='.join(item))]
+        return [str(args.worker), 'run', *variables, *args.vmia_option, '--root', str(root), *guest], env, None
     # The Windows x64 worker (engine-test build) under wine: the rootfs as a pack (a directory
     # mount would show the host what Alpine's absolute symbolic links name), its changes in an
-    # upper directory of the run's. The program is the host file the shell's link leads to.
+    # upper directory of the run's.
     upper = args.wine_upper / workload
     shutil.rmtree(upper, ignore_errors=True)
     upper.mkdir(parents=True)
-    command = [args.wine, windows_path(args.wine_worker), 'run', '--env-clear', '--rootfs', windows_path(args.wine_pack),
-               '--rootfs-upper', windows_path(upper), '--argv0', guest[0]]
+    command = [args.wine, windows_path(args.wine_worker), 'run', '--root', windows_path(args.wine_pack),
+               '--upper', windows_path(upper)]
     for name, value in env.items():
-        command += ['--env', f'{name}={value}']
-    command += [windows_path(root / 'bin/busybox'), *guest[1:]]
+        command += ['-e', f'{name}={value}']
+    command += guest
     return command, {'PATH': env['PATH'], 'HOME': '/root', 'WINEPREFIX': args.wineprefix, 'WINEDEBUG': '-all'}, None
 
 
@@ -351,7 +352,7 @@ def signature(text, status, timed_out):
     if status == 0 and not timed_out:
         return ''
     patterns = (r'^FAIL ', r'panic:|fatal error:|SIGSEGV|segmentation|Exception|Error|error|ERROR|not implemented|'
-                r'Function not implemented|Operation not supported|Invalid argument|Bad address|elfrun')
+                r'Function not implemented|Operation not supported|Invalid argument|Bad address|vmia:')
     lines = text.splitlines()
     for pattern in patterns:
         for line in lines:
@@ -379,7 +380,7 @@ def run(args):
     root = build_rootfs(args.cache.resolve())
     if not args.worker:
         subprocess.run(['sh', str(REPOSITORY / 'runtime/tools/build_linux.sh'), str(out / 'build')], check=True)
-        args.worker = out / 'build/elfrun-linux'
+        args.worker = out / 'build/vmia'
     args.worker = Path(args.worker).resolve()
     (root / 'apps/run.sh').write_bytes((HERE / 'guest/run.sh').read_bytes())
     install_ca(root)
@@ -490,8 +491,8 @@ def main():
     p = commands.add_parser('run')
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--cache', type=Path, default=DEFAULT_CACHE)
-    p.add_argument('--worker', type=Path, help='elfrun-linux to run (default: build one into OUT/build)')
-    p.add_argument('--wine-worker', type=Path, help='elfrun-engine-test.exe: also run under wine')
+    p.add_argument('--worker', type=Path, help='the Linux vmia to run (default: build one into OUT/build)')
+    p.add_argument('--wine-worker', type=Path, help='vmia-engine-test.exe: also run under wine')
     p.add_argument('--wine', default=os.environ.get('WINE', 'wine'))
     p.add_argument('--wineprefix', default=os.environ.get('WINEPREFIX', str(Path.home() / '.wine')))
     p.add_argument('--only', nargs='*', help='workload name patterns (fnmatch), e.g. "go.*" redis.persist')
@@ -499,8 +500,8 @@ def main():
                    help='comparators not to run (their results in OUT/results.json are kept with --resume)')
     p.add_argument('--resume', action='store_true', help='keep the results of OUT/results.json not run again')
     p.add_argument('--timeout-scale', type=float, default=1.0)
-    p.add_argument('--vmia-env', nargs='*', default=[], type=lambda s: tuple(s.split('=', 1)),
-                   help='NAME=VALUE for the Linux worker, e.g. ELFRUN_TRACE=sys')
+    p.add_argument('--vmia-option', action='append', default=[],
+                   help='an option word for vmia run, e.g. --vmia-option=--trace=fs (repeat for more)')
     p = commands.add_parser('report')
     p.add_argument('results', type=Path)
     p.add_argument('--out', type=Path)

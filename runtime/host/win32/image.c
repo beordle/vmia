@@ -5,6 +5,7 @@
 #include "../../core/errno_map.h"
 #include "core/task/exec_hooks.h"
 #include "../../core/fs/imagefs.h"
+#include "core/fd/sys_file.h"
 #include "core/fs/tmpfs.h"
 #include "core/mm/mm.h"
 #include "core/task/sys_exec.h"
@@ -14,6 +15,7 @@
 #include "core/task/image.h"
 
 #include <bcrypt.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -493,14 +495,23 @@ int64_t windows_image_mmap(const WindowsLoader *loader, WindowsImage *image, Gue
 
 int windows_image_open_program(const WindowsLoader *loader, const WindowsWorkerOptions *options, KernelFiles *files,
                                KernelBuiltinMounts *vfs, KernelProgram *program) {
-    GuestFdResource resource;
-    int error = windows_file_open(options->program, KOPEN_RDONLY, 0, NULL, files->block, &resource);
-    if (error) return error;
-    GuestFileDescription *file = guest_file_create(files->table, resource);
-    if (!file) return -LINUX_ENOMEM;
-    error = kernel_exec_file(files, file, options->argv[0], options->argc, options->argv, options->envc,
-                             options->environment, &program->exec);
+    if (options->cwd && kernel_files_chdir(files, options->cwd)) return -LINUX_ENOTDIR;
+    int error = kernel_exec_open(files, options->argv[0], options->argc, options->argv, options->envc,
+                                 options->environment, &program->exec);
     if (!error) error = kernel_program_prepare(files, loader->machine, program);
     if (!error) kernel_program_show(vfs, program);
     return error;
+}
+
+const char *windows_image_open_failure(int error, char buffer[48]) {
+    switch (error) {
+    case -LINUX_ENOENT: return "no such file in the guest";
+    case -LINUX_ENOTDIR: return "not a directory of the guest";
+    case -LINUX_EACCES: return "permission denied";
+    case -LINUX_ENOEXEC: return "not a program the guest can run";
+    case -LINUX_ELIBBAD: return "its interpreter is not one the guest can run";
+    case -LINUX_ENOMEM: return "out of memory";
+    }
+    snprintf(buffer, 48, "Linux errno %d", -error);
+    return buffer;
 }

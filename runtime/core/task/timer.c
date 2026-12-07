@@ -50,6 +50,7 @@ typedef struct {
 struct KernelTimers {
     KernelMutex lock; // after the SIGNAL locks: the timer thread never holds it while it takes them
     KernelCond changed;
+    KernelCond ended;   // the timer thread ended (kernel_timers_end waits for it)
     KernelTask service; // the timer thread's, which its locks are taken for
     int thread;         // the timer thread runs
     int stopping;
@@ -72,8 +73,8 @@ static int64_t add_saturated(int64_t a, int64_t b) { return a > INT64_MAX - b ? 
 
 // ---- The process's timers ------------------------------------------------------------------------
 
-// Whether the process may have timers: a vfork child has none while it runs in its parent's memory.
-static int may_have_timers(const KernelProcess *process) { return process->vfork == NULL && process->host; }
+// Whether the process may have timers: one whose host starts threads.
+static int may_have_timers(const KernelProcess *process) { return process->host != NULL; }
 
 static KernelTimers *timers_of(KernelProcess *process) {
     KernelTimers *timers = __atomic_load_n(&process->timers, __ATOMIC_ACQUIRE);
@@ -82,9 +83,11 @@ static KernelTimers *timers_of(KernelProcess *process) {
     if (!timers) return NULL;
     kernel_mutex_init(&timers->lock);
     kernel_cond_init(&timers->changed);
+    kernel_cond_init(&timers->ended);
     timers->service.process = process;
     KernelTimers *expected = NULL;
     if (!__atomic_compare_exchange_n(&process->timers, &expected, timers, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        kernel_cond_destroy(&timers->ended);
         kernel_cond_destroy(&timers->changed);
         kernel_mutex_destroy(&timers->lock);
         free(timers);
@@ -237,6 +240,7 @@ static void timer_main(void *argument) {
         }
     }
     timers->thread = 0;
+    kernel_cond_signal(&timers->ended); // its one waiter: kernel_timers_end
     kernel_mutex_unlock(&timers->lock);
 }
 
@@ -524,17 +528,55 @@ void kernel_timer_taken(KernelProcess *process, LinuxSignalfdSiginfo *info) {
 
 // ---- The process's life ---------------------------------------------------------------------------
 
-void kernel_timers_forked(KernelProcess *process) {
-    KernelTimers *timers = process->timers;
-    if (!timers) return;
-    // The parent's timer thread is not in the child, and may have held the lock at the fork.
+// A copy the host's fork made: no thread runs it here, and the one that did may have held the lock.
+static void unthreaded(KernelTimers *timers, KernelProcess *process) {
     kernel_mutex_init(&timers->lock);
     kernel_cond_init(&timers->changed);
+    kernel_cond_init(&timers->ended);
     timers->thread = 0;
     timers->stopping = 0;
     timers->service = (KernelTask){.process = process};
+}
+
+static void destroy(KernelTimers *timers) {
+    kernel_cond_destroy(&timers->ended);
+    kernel_cond_destroy(&timers->changed);
+    kernel_mutex_destroy(&timers->lock);
+    free(timers);
+}
+
+void kernel_timers_forked(KernelProcess *process) {
+    KernelTimers *timers = process->timers;
+    if (!timers) return;
+    unthreaded(timers, process);
     timers->real = (Timer){0};
     memset(timers->posix, 0, sizeof(timers->posix));
+}
+
+void kernel_timers_move(KernelProcess *to, KernelProcess *from) {
+    if (to == from) return;
+    kernel_timers_forget(to);
+    KernelTimers *timers = from->timers;
+    from->timers = NULL;
+    to->timers = timers;
+    if (!timers) return;
+    unthreaded(timers, to);
+    // What runs needs a thread of this host process.
+    int running = timers->real.expires != 0;
+    for (int id = 0; id < KERNEL_TIMERS_MAX && !running; ++id) running = timers->posix[id].expires != 0;
+    if (running) {
+        kernel_mutex_lock(&timers->lock);
+        (void)rearm_locked(timers);
+        kernel_mutex_unlock(&timers->lock);
+    }
+}
+
+void kernel_timers_forget(KernelProcess *process) {
+    KernelTimers *timers = process->timers;
+    process->timers = NULL;
+    if (!timers) return;
+    unthreaded(timers, process);
+    destroy(timers);
 }
 
 void kernel_timers_on_exec(KernelProcess *process) {
@@ -556,6 +598,26 @@ void kernel_timers_release(KernelProcess *process) {
     for (int id = 0; id < KERNEL_TIMERS_MAX; ++id) timers->posix[id].expires = 0;
     kernel_cond_signal(&timers->changed);
     kernel_mutex_unlock(&timers->lock);
+}
+
+void kernel_timers_end(KernelProcess *process, KernelTask *waiter) {
+    KernelTimers *timers = __atomic_load_n(&process->timers, __ATOMIC_ACQUIRE);
+    if (!timers) return;
+    kernel_timers_release(process);
+    kernel_mutex_lock(&timers->lock);
+    if (timers->thread) {
+        // The thread may be waiting for the locks `waiter` holds, to post what expired.
+        kernel_mutex_unlock(&timers->lock);
+        kernel_block_begin(waiter);
+        kernel_mutex_lock(&timers->lock);
+        while (timers->thread) kernel_cond_wait(&timers->ended, &timers->lock);
+        kernel_mutex_unlock(&timers->lock);
+        kernel_block_end(waiter);
+    } else {
+        kernel_mutex_unlock(&timers->lock);
+    }
+    process->timers = NULL;
+    destroy(timers);
 }
 
 void kernel_timers_export_real(KernelProcess *process, KernelItimerState *out) {

@@ -51,6 +51,9 @@ class Case:
     # Environment the case's program runs with, on top of the runner's (every comparator gets it;
     # the ones it does not concern ignore it).
     env: dict = field(default_factory=dict)
+    # Debugging switches of vmia's the case runs with (vmia run --debug); the other comparators
+    # have none.
+    debug: tuple = ()
 
     @property
     def group(self):
@@ -77,12 +80,12 @@ def jit(name, phase, pin='single'):
                 key=f'jit.{name}{phase}', column=1, pin=pin, wine=True, host_counts=True)
 
 
-def mt(name, threads=4, env=None):
+def mt(name, threads=4, debug=()):
     """A case of mt.c with THREADS threads; one thread runs the program's `name` as the reference."""
     suffix = '' if threads == 4 else f'-{threads}t'
     program = name.split('-')[0]
     return Case(f'{name}{suffix}', 'bench', [f'{RUN}/mt', '-b', '{budget}', '-t', str(threads), program], 'self',
-                'ns/op', key=name, column=1, pin='all', env=env or {})
+                'ns/op', key=name, column=1, pin='all', debug=debug)
 
 
 
@@ -191,7 +194,7 @@ CASES += [
     mt('mt.cold-first'), mt('mt.cold'), mt('mt.cold-first', 1), mt('mt.cold', 1),
     mt('mt.poly-warmup'), mt('mt.poly'), mt('mt.poly-warmup', 1), mt('mt.poly', 1),
     # A few small code banks, so that the translator's code space fills and is reused meanwhile.
-    *[mt(name, env={'ELFRUN_SHADOW_BANKS': '4:1048576'}) for name in ('mt.recycle', 'mt.recycle-emit')],
+    *[mt(name, debug=('shadow-banks=4:1048576',)) for name in ('mt.recycle', 'mt.recycle-emit')],
     # Descriptor I/O of threads of one process (mtio.c): whether the runtime runs it in parallel.
     *[mtio(name, threads) for name in ('mt.io', 'mt.io-file', 'mt.io-blocked', 'mt.io-pingpong') for threads in (4, 1)
       if threads == 4 or name in ('mt.io', 'mt.io-file')],

@@ -14,6 +14,7 @@
 #include "core/snapshot/snapshot.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
+#include "core/util/debug_options.h"
 #include "ipc.h"
 #include "waiting_call.h"
 
@@ -506,14 +507,16 @@ void host_stat_to_kernel(const struct stat *host, KernelStat *out) {
 // a file without one is the standard user's. Linux and macOS keep user attributes on regular
 // files and directories; a symbolic link or a special file has none.
 
-// ELFRUN_TEST_HOOKS=owner-unsupported: the host file system keeps no attributes, for the tests of
+const DebugOptionInfo host_file_debug_options[] = {
+    {"test-owner-unsupported", NULL, "for tests: the host file system keeps no owner records"},
+    {NULL, NULL, NULL},
+};
+
+// --debug test-owner-unsupported: the host file system keeps no attributes, for the tests of
 // what a chown does there.
 static int owner_unsupported(void) {
     static int known = -1;
-    if (known < 0) {
-        const char *hooks = getenv("ELFRUN_TEST_HOOKS");
-        known = hooks && strstr(hooks, "owner-unsupported") != NULL;
-    }
+    if (known < 0) known = debug_option("test-owner-unsupported") != NULL;
     return known;
 }
 

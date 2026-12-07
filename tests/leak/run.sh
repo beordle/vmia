@@ -8,7 +8,7 @@
 #   sh tests/leak/run.sh [OUT_DIR]
 #
 # Fails when a process reports a leak, or when the guest programs did not run to their end
-# (tests/linux/run.sh says what they need: zig, ELFRUN_TEST_ROOTFS). Which of them pass is check L's
+# (tests/linux/run.sh says what they need: zig, VMIA_TEST_ROOTFS). Which of them pass is check L's
 # to judge, with the ordinary worker: this one is another build, and LeakSanitizer's heap takes the
 # addresses at MM_ARENA_END where the instance's shared translations go (host/linux/shadow_x86_64.c,
 # linux_shadow_share_reserve), so the tests of shared and kept translations fail here and their

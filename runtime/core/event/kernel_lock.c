@@ -53,7 +53,7 @@ static unsigned lowest_rank(unsigned locks) {
 }
 
 static _Noreturn void lock_bug(const char *what, unsigned held, unsigned wanted) {
-    fprintf(stderr, "elfrun: kernel lock bug: %s (held %#x, wanted %#x)\n", what, held, wanted);
+    fprintf(stderr, "vmia: kernel lock bug: %s (held %#x, wanted %#x)\n", what, held, wanted);
     abort();
 }
 
