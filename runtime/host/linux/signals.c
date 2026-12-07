@@ -35,11 +35,12 @@
 enum { SIGNAL_COUNT = 64 };
 
 static const LinuxSignalsHost *host;
-static KernelTask async_task;
 
-void linux_signals_init(const LinuxSignalsHost *worker_host) {
-    host = worker_host;
-    async_task.process = host->process;
+void linux_signals_init(const LinuxSignalsHost *worker_host) { host = worker_host; }
+
+void linux_signals_open(LinuxSignals *signals, KernelProcess *process, GuestFdTable *files) {
+    *signals = (LinuxSignals){.process = process, .files = files, .watch_task = {.process = process}};
+    pthread_mutex_init(&signals->watch_lock, NULL);
 }
 
 // ---- Signals (core/host.h) ----------------------------------------------------------------------
@@ -60,8 +61,9 @@ static int terminal_signal(int signal) {
     return signal == SIGINT || signal == SIGQUIT || signal == SIGTSTP || signal == SIGWINCH;
 }
 
-// Who a host signal is for: the host process's own (worker.process) or its receiving thread as one
-// of its threads; or the process the receiving thread runs (one that thread caused itself).
+// Who a host signal is for: the guest process the receiving thread runs in (LinuxSignals.process;
+// with no guest thread, the host process's own) or that thread as one of its threads; or the
+// process the receiving thread runs (one that thread caused itself).
 typedef enum { FOR_PROCESS, FOR_THREAD, FOR_RUNNING } SignalFor;
 
 // The guest's siginfo of host signal `signal` with `info`, and who it is for. Signals between the
@@ -101,26 +103,27 @@ void linux_signals_catch(int signal, siginfo_t *info, void *context) {
         errno = saved_errno;
         return;
     }
+    KernelTask *task = thread ? host->task(thread) : NULL;
+    KernelProcess *process = (task ? host->signals(task->process) : host->own)->process;
     // The host's terminal signals its whole foreground group, every worker of the instance; the
     // relay posts it to the processes this one runs that are in the guest's foreground group.
     if (info->si_code == SI_KERNEL && terminal_signal(signal)) {
-        kernel_signal_from_terminal(host->process, *host->host_terminal, signal);
+        kernel_signal_from_terminal(process, *host->host_terminal, signal);
         errno = saved_errno;
         return;
     }
-    KernelTask *task = thread ? host->task(thread) : NULL;
     SignalFor to;
     LinuxSignalfdSiginfo record = guest_record(info, &to);
-    KernelProcess *running = task ? task->process : host->process;
+    KernelProcess *running = task ? task->process : process;
     switch (to) {
     case FOR_PROCESS:
         // At the thread a vfork child runs on (core/task/vfork.h): the parent's, whose other threads
         // take it. This thread passes it on as it next delivers.
-        kernel_signal_post(host->process, task, HOST_SIGNAL_PROCESS, &record);
-        if (running != host->process) interrupt_task(task);
+        kernel_signal_post(process, task, HOST_SIGNAL_PROCESS, &record);
+        if (running != process) interrupt_task(task);
         break;
     case FOR_THREAD: // for the thread as this process's, which keeps it while it runs a vfork child
-        kernel_signal_post(host->process, task, HOST_SIGNAL_THREAD, &record);
+        kernel_signal_post(process, task, HOST_SIGNAL_THREAD, &record);
         break;
     case FOR_RUNNING: kernel_signal_post(running, task, HOST_SIGNAL_PROCESS, &record); break;
     }
@@ -238,12 +241,13 @@ static void named(KernelTask *task, const char *name) {
 static const HostThread host_thread = {.wait_signal = wait_signal, .signal_posted = signal_posted,
                                        .interrupt = interrupt_task, .host_call = host_call,
                                        .start = posix_kernel_thread_start, .named = named};
-// The process stopped by `signal`, or continued (0), in the kernel (core/task/sys_signal.c, "Stops"):
-// guest pid 1's tells the broker, its host parent, which follows a stop of the terminal's (^Z) so
-// that the caller's shell sees its job stop (host/linux/broker.c, follow_first).
-static void job_stopped(int signal) {
+// `process` stopped by `signal`, or continued (0), in the kernel (core/task/sys_signal.c, "Stops"):
+// in the host process of guest pid 1, it tells the broker, its host parent, which follows a stop
+// of the terminal's (^Z) so that the caller's shell sees its job stop (host/linux/broker.c,
+// follow_first).
+static void job_stopped(KernelProcess *process, int signal) {
     (void)signal;
-    if (host->process->pid == 1) kill(getppid(), SIGCHLD);
+    if (host->signals(process)->process->pid == 1) kill(getppid(), SIGCHLD);
 }
 
 static const HostProc host_proc = {.route_signal = route_signal,
@@ -254,7 +258,7 @@ static const HostProc host_proc = {.route_signal = route_signal,
 // ---- Signal-driven I/O (core/fd/fasync.h) ---------------------------------------------------------
 //
 // The host kernel watches the files: a file with an owner or O_ASYNC is owned in the host by the
-// worker's watch thread (F_SETOWN_EX, F_OWNER_TID), which gets ASYNC_SIGNAL with the host
+// guest process's watch thread (LinuxSignals; F_SETOWN_EX, F_OWNER_TID), which gets ASYNC_SIGNAL with the host
 // descriptor and the band for each change while O_ASYNC is set (F_SETSIG), SIGIO when the host's
 // queue of them overflowed, and SIGURG for out-of-band data on a socket. It blocks them all and
 // takes them with sigwaitinfo, under the process's FD locks, and core sends the guest's signals.
@@ -263,14 +267,6 @@ static const HostProc host_proc = {.route_signal = route_signal,
 // inherited stay the parent's to watch until then.
 
 enum { ASYNC_SIGNAL = 63 };
-
-static struct {
-    pthread_mutex_t lock;
-    pid_t tid; // the watch thread's host tid, 0 before it starts
-    sem_t started;
-} async_watch = {.lock = PTHREAD_MUTEX_INITIALIZER};
-
-// The watch thread's task: not one of the process's threads, but it holds the FD locks as one.
 
 // The host descriptor of a host file or a socket; -1 for anything else.
 static int async_host_fd(const GuestFdResource *resource) {
@@ -307,16 +303,18 @@ static int take_watched_signal(const sigset_t *wanted, siginfo_t *info) {
 }
 
 static void *async_main(void *argument) {
-    (void)argument;
+    LinuxSignals *signals = argument;
+    KernelTask *task = &signals->watch_task;
+    KernelProcess *process = signals->process;
     sigset_t wanted;
     sigemptyset(&wanted);
     sigaddset(&wanted, ASYNC_SIGNAL);
     sigaddset(&wanted, SIGIO);
     sigaddset(&wanted, SIGURG);
     sigaddset(&wanted, SIGCHLD);
-    kernel_current = &async_task;
-    async_watch.tid = gettid();
-    sem_post(&async_watch.started);
+    kernel_current = task;
+    signals->watch_tid = gettid();
+    sem_post(&signals->watch_started);
     for (;;) {
         siginfo_t info;
         int signal = take_watched_signal(&wanted, &info);
@@ -325,9 +323,9 @@ static void *async_main(void *argument) {
         // SIGCHLD for a host child: neither is the guest's. The signal, if any, is in the table,
         // which core hands over once (kernel_signal_receive_children).
         if (signal == SIGCHLD && (info.si_code == SI_TKILL || info.si_code > 0)) {
-            kernel_lock_acquire(&async_task, KSYS_LOCK_SIGNAL);
-            host->receive_child_signals();
-            kernel_lock_release(&async_task);
+            kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+            host->receive_child_signals(signals);
+            kernel_lock_release(task);
             continue;
         }
         // One sent to the process, which a thread in sigwaitinfo takes as well as one sent to it:
@@ -335,35 +333,36 @@ static void *async_main(void *argument) {
         if (info.si_code <= 0) {
             SignalFor to;
             LinuxSignalfdSiginfo record = guest_record(&info, &to);
-            kernel_lock_acquire(&async_task, KSYS_LOCK_SIGNAL);
-            KernelTask *receiver = host->process->tasks;
-            for (KernelTask *task = host->process->tasks; task; task = task->next_task)
-                if (!(task->signal_mask & (UINT64_C(1) << (signal - 1)))) {
-                    receiver = task;
+            kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+            KernelTask *receiver = process->tasks;
+            for (KernelTask *other = process->tasks; other; other = other->next_task)
+                if (!(other->signal_mask & (UINT64_C(1) << (signal - 1)))) {
+                    receiver = other;
                     break;
                 }
-            kernel_signal_post(host->process, receiver, HOST_SIGNAL_PROCESS, &record);
-            kernel_lock_release(&async_task);
+            kernel_signal_post(process, receiver, HOST_SIGNAL_PROCESS, &record);
+            kernel_lock_release(task);
             continue;
         }
-        kernel_lock_acquire(&async_task, KSYS_LOCK_FD);
+        kernel_lock_acquire(task, KSYS_LOCK_FD);
         if (signal == ASYNC_SIGNAL) {
             int fd = info.si_fd;
-            kernel_fasync_ready(&async_task, host->files, same_host_fd, &fd, info.si_code, info.si_band);
+            kernel_fasync_ready(task, signals->files, same_host_fd, &fd, info.si_code, info.si_band);
         } else if (signal == SIGURG) {
-            kernel_fasync_urgent(&async_task, host->files, has_urgent_data, NULL);
+            kernel_fasync_urgent(task, signals->files, has_urgent_data, NULL);
         } else {
-            kernel_fasync_overflow(&async_task, host->files);
+            kernel_fasync_overflow(task, signals->files);
         }
-        kernel_lock_release(&async_task);
+        kernel_lock_release(task);
     }
     return NULL;
 }
 
-// The watch thread's tid, which it starts with every signal blocked; 0 when it cannot.
-static pid_t async_thread(void) {
-    pthread_mutex_lock(&async_watch.lock);
-    if (!async_watch.tid) {
+// The tid of the watch thread of `signals`, which it starts with every signal blocked; 0 when it
+// cannot.
+static pid_t async_thread(LinuxSignals *signals) {
+    pthread_mutex_lock(&signals->watch_lock);
+    if (!signals->watch_tid) {
         sigset_t all, previous;
         sigfillset(&all);
         pthread_sigmask(SIG_SETMASK, &all, &previous);
@@ -371,19 +370,19 @@ static pid_t async_thread(void) {
         pthread_attr_t attributes;
         pthread_attr_init(&attributes);
         pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-        sem_init(&async_watch.started, 0, 0);
-        if (!pthread_create(&thread, &attributes, async_main, NULL))
-            while (sem_wait(&async_watch.started) && errno == EINTR) {}
+        sem_init(&signals->watch_started, 0, 0);
+        if (!pthread_create(&thread, &attributes, async_main, signals))
+            while (sem_wait(&signals->watch_started) && errno == EINTR) {}
         pthread_attr_destroy(&attributes);
         pthread_sigmask(SIG_SETMASK, &previous, NULL);
     }
-    pid_t tid = async_watch.tid;
-    pthread_mutex_unlock(&async_watch.lock);
+    pid_t tid = signals->watch_tid;
+    pthread_mutex_unlock(&signals->watch_lock);
     return tid;
 }
 
 int linux_signals_watch_children(KernelProcess *process) {
-    pid_t receiver = async_thread();
+    pid_t receiver = async_thread(host->signals(process));
     if (!receiver) return -LINUX_EAGAIN;
     pid_t self = getpid();
     if (kernel_ptable_child_receiver(host->processes, process->pid, self, receiver))
@@ -391,11 +390,12 @@ int linux_signals_watch_children(KernelProcess *process) {
     return 0;
 }
 
-// HostAsync.watch: the watch thread owns the host file, and gets its changes while `async`.
-static int watch_async(const GuestFdResource *resource, int async) {
+// HostAsync.watch: the watch thread of the guest process owns the host file, and gets its changes
+// while `async`.
+static int watch_async(KernelProcess *process, const GuestFdResource *resource, int async) {
     int fd = async_host_fd(resource);
     if (fd < 0) return -LINUX_ENOTSUP;
-    pid_t tid = async_thread();
+    pid_t tid = async_thread(host->signals(process));
     if (!tid) return -LINUX_EAGAIN;
     struct f_owner_ex owner = {.type = F_OWNER_TID, .pid = tid};
     int flags = fcntl(fd, F_GETFL);
@@ -419,7 +419,7 @@ void linux_signals_inherit(KernelProcess *process) {
     kernel_signal_route_all(process);
 }
 
-void linux_signals_forked(void) {
-    async_watch.tid = 0;
-    pthread_mutex_init(&async_watch.lock, NULL);
+void linux_signals_forked(LinuxSignals *signals) {
+    signals->watch_tid = 0;
+    pthread_mutex_init(&signals->watch_lock, NULL);
 }

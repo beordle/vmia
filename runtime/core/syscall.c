@@ -1426,7 +1426,8 @@ static __attribute__((noinline)) GuestSyscallResult run_syscall(KernelTask *task
 static __attribute__((noinline, cold)) GuestSyscallResult run_gated(KernelTask *task, const GuestHost *host,
                                                                     const GuestSyscall *call, GuestMachine machine,
                                                                     Dispatch dispatch) {
-    if (!kernel_perf_counted(&task->perf, task->tid)) return run_syscall(task, host, call, machine, dispatch);
+    if (!kernel_perf_counted(kernel_process_perf(task->process), &task->perf, task->tid))
+        return run_syscall(task, host, call, machine, dispatch);
     return run_checked(task, host, call, machine, dispatch, 1);
 }
 
@@ -1435,7 +1436,8 @@ static __attribute__((noinline, cold)) GuestSyscallResult run_gated(KernelTask *
 static inline __attribute__((always_inline)) GuestSyscallResult run_any(KernelTask *task, const GuestHost *host,
                                                                         const GuestSyscall *call,
                                                                         GuestMachine machine, Dispatch dispatch) {
-    if (__builtin_expect(kernel_perf_tasks() != 0, 0)) return run_gated(task, host, call, machine, dispatch);
+    if (__builtin_expect(kernel_perf_tasks(kernel_process_perf(task->process)) != 0, 0))
+        return run_gated(task, host, call, machine, dispatch);
     return run_syscall(task, host, call, machine, dispatch);
 }
 

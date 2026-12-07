@@ -88,6 +88,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     *local = (KernelLocalInstance){
         .instance = {.processes = &local->processes, .loopback = local_loopback, .dns_map = &local->dns_map,
                      .channels = &local->channels, .mounts = &shared->mounts, .fuse = &shared->fuse,
+                     .fuse_devices = &local->fuse_devices,
                      .unix_sockets = &local->unix_sockets, .wake = &local->wake,
                      .task_exits = &shared->task_exits, .keepers = &shared->keepers,
                      .leases = &shared->leases, .dcache = &shared->dcache,
@@ -104,6 +105,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
         .dns_map = {.apply = local_dns_map}};
     kernel_ptable_attach(&local->processes, &shared->processes, host, context);
     kernel_channels_attach(&local->channels, &shared->channels, &shared->payloads, &local->processes);
+    kernel_mutex_init(&local->fuse_devices.lock);
     kernel_wake_init(&local->wake, &shared->wake, &local->processes, wake, context);
     local->processes.ring = ring_host;
     local->processes.ring_context = &local->wake;
@@ -131,6 +133,7 @@ void kernel_local_instance_destroy(KernelLocalInstance *local) {
     kernel_perf_detach(&local->perf);
     kernel_wake_destroy(&local->wake);
     kernel_mutex_destroy(&local->host_ready.lock);
+    kernel_mutex_destroy(&local->fuse_devices.lock);
     guest_description_files_destroy(&local->description_files);
 }
 
