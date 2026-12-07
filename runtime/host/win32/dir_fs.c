@@ -105,47 +105,166 @@ static int prepare_replace(const Walk *target, HANDLE source, int *same) {
 
 // ---- File system operations -------------------------------------------------------------------
 
-static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
-                   KernelOpened *out) {
-    WindowsDirFs *fs = opaque;
-    *out = (KernelOpened){0};
+// What open asks of the host for `kflags` and `mode`: rights, the disposition, options and the
+// attributes of a file it makes.
+typedef struct {
+    ACCESS_MASK access, optional;
+    ULONG disposition, options, attributes;
+    int writes, truncate;
+} OpenRequest;
+
+static int open_request(uint64_t kflags, uint32_t mode, OpenRequest *out) {
     int create = (kflags & KOPEN_CREAT) != 0, wanted_directory = (kflags & KOPEN_DIRECTORY) != 0;
     if (create && wanted_directory) return -LINUX_EINVAL;
     uint64_t access_mode = kflags & KOPEN_ACCMODE;
     int path_only = (kflags & KOPEN_PATH) != 0;
     int reads = !path_only && access_mode != KOPEN_WRONLY, writes = !path_only && access_mode != KOPEN_RDONLY;
-    int truncate = (kflags & KOPEN_TRUNC) && writes && !wanted_directory;
-    ACCESS_MASK access = FILE_READ_ATTRIBUTES | (reads ? FILE_GENERIC_READ : 0) | (writes ? FILE_GENERIC_WRITE : 0);
-    // O_TRUNC truncates after opening: the host's overwriting dispositions would replace the
-    // attributes of an existing file with those of a new one.
-    ULONG disposition = !create ? NT_FILE_OPEN : kflags & KOPEN_EXCL ? NT_FILE_CREATE : NT_FILE_OPEN_IF;
-    // A directory is opened for writing by no one (EISDIR), and only directories with O_DIRECTORY.
-    ULONG options = wanted_directory ? NT_FILE_DIRECTORY_FILE : create || writes ? NT_FILE_NON_DIRECTORY_FILE : 0;
-    ULONG attributes = mode & 0222 ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_READONLY;
+    *out = (OpenRequest){
+        .access = FILE_READ_ATTRIBUTES | (reads ? FILE_GENERIC_READ : 0) | (writes ? FILE_GENERIC_WRITE : 0),
+        // An open also asks for the right to change times, mode and owner through the file
+        // (futimens, fchmod, fchown) and to read the owner (fstat), where the host grants them.
+        .optional = (writes ? 0 : FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA) | (reads ? 0 : FILE_READ_EA),
+        // O_TRUNC truncates after opening: the host's overwriting dispositions would replace the
+        // attributes of an existing file with those of a new one.
+        .disposition = !create ? NT_FILE_OPEN : kflags & KOPEN_EXCL ? NT_FILE_CREATE : NT_FILE_OPEN_IF,
+        // A directory is opened for writing by no one (EISDIR), and only directories with O_DIRECTORY.
+        .options = wanted_directory ? NT_FILE_DIRECTORY_FILE : create || writes ? NT_FILE_NON_DIRECTORY_FILE : 0,
+        .attributes = mode & 0222 ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_READONLY,
+        .writes = writes,
+        .truncate = (kflags & KOPEN_TRUNC) && writes && !wanted_directory,
+    };
+    return 0;
+}
 
-    // An open also asks for the right to change times, mode and owner through the file (futimens,
-    // fchmod, fchown) and to read the owner (fstat), where the host grants them.
-    ACCESS_MASK optional = (writes ? 0 : FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA) | (reads ? 0 : FILE_READ_EA);
-    Walk walk;
-    HANDLE handle = NULL;
-    int error = walk_path(dir, path, &walk);
-    if (!error) {
-        error = open_leaf(&walk, access | optional, attributes, disposition, options, &handle);
-        if (error == -LINUX_EACCES) error = open_leaf(&walk, access, attributes, disposition, options, &handle);
-    }
-    walk_close(&walk);
-    if (error) return error;
+// `name` in `parent` opened as `request` asks: with the optional rights where the host grants
+// them. The NTSTATUS.
+static NtStatus open_requested(HANDLE parent, const wchar_t *name, size_t length, const OpenRequest *request,
+                               HANDLE *out) {
+    NtStatus status = nt_open(parent, name, length, request->access | request->optional, request->attributes,
+                              request->disposition, request->options, out);
+    if (status < 0 && nt_errno(status) == LINUX_EACCES)
+        status = nt_open(parent, name, length, request->access, request->attributes, request->disposition,
+                         request->options, out);
+    return status;
+}
+
+// The open file of `handle`, opened as `request` asks; takes `handle`.
+static int open_file(WindowsDirFs *fs, HANDLE handle, uint64_t kflags, const OpenRequest *request,
+                     KernelOpened *out) {
     int directory;
-    error = is_directory(handle, &directory);
-    if (!error && directory && writes) error = -LINUX_EISDIR;
+    int error = is_directory(handle, &directory);
+    if (!error && directory && request->writes) error = -LINUX_EISDIR;
     FILE_END_OF_FILE_INFO empty = {0};
-    if (!error && truncate && !SetFileInformationByHandle(handle, FileEndOfFileInfo, &empty, sizeof(empty)))
+    if (!error && request->truncate && !SetFileInformationByHandle(handle, FileEndOfFileInfo, &empty, sizeof(empty)))
         error = last_error();
     if (error) {
         CloseHandle(handle);
         return error;
     }
     return windows_file_open(handle, kflags, 0, fs, fs->block, &out->resource);
+}
+
+static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
+                   KernelOpened *out) {
+    *out = (KernelOpened){0};
+    OpenRequest request;
+    int error = open_request(kflags, mode, &request);
+    if (error) return error;
+    Walk walk;
+    HANDLE handle = NULL;
+    error = walk_path(dir, path, &walk);
+    if (!error) {
+        NtStatus status = open_requested(walk.parent, walk.leaf, walk.length, &request, &handle);
+        if (status < 0) error = -nt_errno(status);
+    }
+    walk_close(&walk);
+    return error ? error : open_file(opaque, handle, kflags, &request, out);
+}
+
+// ---- Whole paths (KernelFsOps.open_whole, stat_whole) -------------------------------------------
+//
+// NtCreateFile walks a path of several components relative to a directory handle in one call, but
+// it follows a reparse point (a junction, a host symbolic link) in any component before the last,
+// where walk_path opens each without following it. So what it opened must be, by the host's final
+// path of it, the directory's final path and these components: otherwise the walk by component
+// does it (KERNEL_FS_WALK), as it does for a name the codec changes (nt_host_name may find a name
+// the host made under it), and for a directory on the way that is missing or not one (the host
+// does not tell which). The guest has no symbolic links here: nothing is ever KERNEL_FS_LINK.
+
+enum { WHOLE_FINAL_MAX = 2048 }; // longer final paths go by component
+
+// `path`'s components encoded and joined by '\\' into `out` (KERNEL_PATH_MAX units): its length,
+// or -1 to walk by component.
+static int whole_name(const char *path, wchar_t *out) {
+    size_t used = 0;
+    for (;;) {
+        size_t count = strcspn(path, "/");
+        char encoded[NT_NAME_MAX];
+        int size = namecodec_encode(path, count, encoded, sizeof(encoded));
+        if (size < 0 || (size_t)size != count || memcmp(encoded, path, count)) return -1;
+        int units = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, (int)count, out + used,
+                                        (int)(KERNEL_PATH_MAX - 1 - used));
+        if (units <= 0) return -1;
+        used += (size_t)units;
+        if (!path[count]) return (int)used;
+        if (used + 1 >= KERNEL_PATH_MAX) return -1;
+        out[used++] = L'\\';
+        path += count + 1;
+    }
+}
+
+// Whether `handle`, opened as `name` (`length` units) below `dir`, is where those names lead
+// without a reparse point on the way.
+static int opened_beneath(HANDLE dir, HANDLE handle, const wchar_t *name, size_t length) {
+    wchar_t base[WHOLE_FINAL_MAX], opened[WHOLE_FINAL_MAX];
+    DWORD base_length = GetFinalPathNameByHandleW(dir, base, WHOLE_FINAL_MAX, FILE_NAME_NORMALIZED | VOLUME_NAME_NT);
+    DWORD opened_length =
+        GetFinalPathNameByHandleW(handle, opened, WHOLE_FINAL_MAX, FILE_NAME_NORMALIZED | VOLUME_NAME_NT);
+    if (!base_length || base_length >= WHOLE_FINAL_MAX || !opened_length || opened_length >= WHOLE_FINAL_MAX)
+        return 0;
+    if (base[base_length - 1] == L'\\') --base_length; // a volume's root
+    return opened_length == base_length + 1 + length && !wcsncmp(opened, base, base_length) &&
+           opened[base_length] == L'\\' && !wcsncmp(opened + base_length + 1, name, length);
+}
+
+// `path` below `dir` opened in one call (`open_requested` with `request`, or for a stat): 0 with
+// *out, the answer (-ENOENT, -ENOTDIR, ...), or KERNEL_FS_WALK.
+static int open_whole(KernelFsNode dir, const char *path, const OpenRequest *request, HANDLE *out) {
+    wchar_t name[KERNEL_PATH_MAX];
+    int length = whole_name(path, name);
+    if (length < 0) return KERNEL_FS_WALK;
+    HANDLE parent = (HANDLE)dir.handle;
+    NtStatus status = open_requested(parent, name, (size_t)length, request, out);
+    if (status < 0) return nt_path_not_found(status) ? KERNEL_FS_WALK : -nt_errno(status);
+    if (!opened_beneath(parent, *out, name, (size_t)length)) {
+        CloseHandle(*out);
+        return KERNEL_FS_WALK;
+    }
+    return 0;
+}
+
+static int fs_open_whole(void *opaque, KernelFsNode dir, const char *path, uint64_t kflags, KernelOpened *out,
+                         KernelFsLink *link) {
+    (void)link;
+    *out = (KernelOpened){0};
+    OpenRequest request;
+    HANDLE handle;
+    int error = open_request(kflags, 0, &request);
+    if (!error) error = open_whole(dir, path, &request, &handle);
+    return error ? error : open_file(opaque, handle, kflags, &request, out);
+}
+
+static int fs_stat_whole(void *opaque, KernelFsNode dir, const char *path, int nofollow, KernelStat *out,
+                         KernelFsLink *link) {
+    (void)opaque, (void)nofollow, (void)link;
+    // What fs_stat asks: the attributes, and the extended attributes that hold the mode and owner.
+    OpenRequest request = {.access = FILE_READ_ATTRIBUTES, .optional = FILE_READ_EA, .disposition = NT_FILE_OPEN};
+    HANDLE handle;
+    int error = open_whole(dir, path, &request, &handle);
+    if (error) return error;
+    error = nt_stat(handle, FILE_TYPE_DISK, out);
+    CloseHandle(handle);
+    return error;
 }
 
 // open(O_TMPFILE): an unnamed file of the host's in the directory `path` names (core/host_unnamed.h).
@@ -455,6 +574,8 @@ static int fs_snapshot(void *opaque, KernelFsSnapshot *out) {
 }
 
 const KernelFsOps windows_dir_fs_ops = {
+    .open_whole = fs_open_whole,
+    .stat_whole = fs_stat_whole,
     .concurrent = 1,
     .open = fs_open,
     .stat = fs_stat,

@@ -477,11 +477,19 @@ typedef struct {
 
 结果（这台 4 核虚拟机，各 3 轮）：搜索墙钟 1.78–1.83 s → 1.63–1.68 s（原生 1.29–1.32），系统态 CPU 1.19–1.31 s → 0.95–1.05 s（原生 0.79），`newfstatat` 78 万 → 10 万，`fstat` 27 万 → 9.5 万。
 
-还没做的，按收益排：
+**链接、macOS、Windows（第二轮）。** 整条路径做成了各平台一份策略、各宿主一个原语：
 
-- **链接。** `rg --files` 对约 1 万个链接 `statx`（跟随），整条路径在链接上 `ELOOP`，退回后从头逐个分量复核，每个 7–10 次调用；只列文件时 10 万次 `newfstatat` 几乎都是它，墙钟 0.22 s，原生 0.06 s。按 2.6：`ELOOP` 后先对父目录前缀整条走（拿到目录节点），只剩最后一个分量按规则查、跟随；链接目标里的 `..` 在规范路径上按字面处理（解析器的 `absolute` 本来就是不含链接的规范路径），不再 `describe`。
-- **macOS、Windows 的 `open_whole`、`stat_whole`**：`O_NOFOLLOW_ANY`、`NtCreateFile` 加核对最终路径，随迁移第 2、3 步。
+- **链接在最后一个分量上**（`rg --files` 对约 1 万个链接 `statx`）：文件系统直接读出目标交回 `core`（`KERNEL_FS_LINK`、`KernelFsLink`），`core` 从链接所在目录接着解析（`kernel_path_relink`）：那个目录的路径是文件系统刚走过、不含链接的，所以目标开头的 `..` 按字面在它上面算，和逐个分量走的结果一样；然后又是整条路径。`stat` 先开父目录、再 `fstatat` 最后一个分量，链接不必先失败一次。链接在中间仍退回逐个分量。最多跟 40 个，之后交给逐个分量的解析报 `ELOOP`。条件多了两条：解析器知道起点的 guest 绝对路径，且没有 chroot。`test_whole_paths` 加了最后分量的链接、链、绝对目标、指进另一个挂载点的目标和自环。
+- **macOS**：launcher 加 `ROOTFS_OPEN_WHOLE`、`ROOTFS_STAT_WHOLE` 两个请求，用的是同一份 `host/posix/dir_fs.c`（`O_NOFOLLOW_ANY`）；答复的 `outcome` 说是答案、`KERNEL_FS_WALK` 还是 `KERNEL_FS_LINK`（目标放在答复的 `path` 里）。`proxy_fs` 没有 `lookup`，解析器以前每个前缀一个 `ROOTFS_STAT`，所以整条路径不再要求文件系统按节点走：从一个节点起、还没有走过的部分为空就行。深路径的 `open`、`stat` 从每层一个请求变成一个请求。只做了交叉编译检查。
+- **Windows**：`NtCreateFile` 以目录句柄为根、名字是整条 `a\b\f`。NT 会跟随中间分量的 reparse point，今天的逐个分量不跟随，所以打开后核对 `GetFinalPathNameByHandleW`：必须正好是目录的最终路径加这几个分量，否则关掉、退回（经过 junction、大小写不同都退回）。编解码器会改写的名字（可能要找宿主建的名字）、`STATUS_OBJECT_PATH_NOT_FOUND`（分不清中间缺了还是不是目录）也退回。Windows 的目录缓存默认 NONE，今天每层要开、查、关 4–5 次，收益最大。wine 下核对过：深路径一次打开，中间的宿主链接退回逐个分量，结果不变。
+
+结果（`rg -uuu --files /usr`，各 3 轮）：墙钟 0.18–0.22 s → 0.11–0.15 s（原生 0.05），`newfstatat` 10 万 → 2.3 万。
+
+还没做的：
+
 - **guest 的 `fstat` 每次一个 `getxattrat`**（属主记录）：属主缓存按 (dev, ino) 记下"没有记录"。
+- **整条路径只给 `open`、`stat`**：`unlink`、`mkdir`、`rename` 这些仍逐个分量。可以让解析器把到父目录为止的前缀一次走完拿到目录节点（`lookup_whole`），最后一个分量照常；前缀里的目录不在节点栈里，它们的 `..` 要按规范路径重新得到。
+- **Windows 的 `read_held`**：`ReadFile` 碰到不可写的页时是否已读走数据没核实。
 
 ### 7.3 怎么量
 

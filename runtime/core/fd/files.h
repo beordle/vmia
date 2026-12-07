@@ -128,7 +128,8 @@ typedef struct {
     int trailing_slash;       // the path ended in "/": it must name a directory
     // rest is the whole rest of the path, for KernelFsOps.open_whole and stat_whole
     // (KERNEL_PATH_WHOLE): it may hold links, which only core/ may follow, so no other operation
-    // is given it.
+    // is given it. buffer then holds the whole guest path, which ends with rest
+    // (kernel_path_relink).
     int whole;
     char buffer[KERNEL_PATH_MAX];
 } KernelPath;
@@ -148,6 +149,13 @@ enum {
     // error but ENOENT and ENOTDIR, sends the caller to resolve the path again without it.
     KERNEL_PATH_WHOLE = 8,
 };
+
+// The guest path to resolve next for a whole path (KernelPath.whole) whose last component is a
+// link to `link` (KERNEL_FS_LINK), into `out` of KERNEL_PATH_MAX bytes: the target from the
+// directory that holds the link. That directory's path has no links (the file system walked it),
+// so a ".." at the start of the target is its parent, as the walk would find. 0, -LINUX_ENOENT for
+// an empty target, or -LINUX_ENAMETOOLONG.
+int kernel_path_relink(const KernelPath *path, const struct KernelFsLink *link, char *out);
 
 // ---- Calls that hold the tables only for reading ------------------------------------------------
 //
