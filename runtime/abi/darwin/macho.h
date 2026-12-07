@@ -9,6 +9,8 @@ typedef struct {
     uint8_t uuid[16];
     uint8_t cdhash[DARWIN_CDHASH_BYTES];
     int has_cdhash;
+    size_t der_entitlements_offset;
+    uint32_t der_entitlements_size;
 } DarwinExecutable;
 
 int darwin_macho_candidate(const unsigned char *bytes, size_t length);

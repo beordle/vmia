@@ -697,7 +697,11 @@ static int darwin_auditon(KernelTask *task, const DarwinHost *darwin, const uint
     }
 }
 
-static uint64_t darwin_process_identity(KernelProcessTable *table, int32_t pid);
+static uint32_t darwin_process_version(KernelProcessTable *table, int32_t pid) {
+    KernelPidRecord record;
+    if (table && !kernel_ptable_get(table, pid, &record)) return kernel_darwin_process_version(&record);
+    return kernel_darwin_pid_version((uint32_t)pid);
+}
 
 static void darwin_audit_token(KernelTask *task, uint32_t token[8]) {
     DarwinAuditInfo info = darwin_audit_info(task);
@@ -709,7 +713,44 @@ static void darwin_audit_token(KernelTask *task, uint32_t token[8]) {
     token[4] = (uint32_t)kernel_sys_getid(task, KERNEL_GETGID);
     token[5] = (uint32_t)kernel_getpid(task);
     token[6] = (uint32_t)info.session;
-    token[7] = kernel_darwin_pid_version(darwin_process_identity(table, task->process->pid));
+    token[7] = darwin_process_version(table, task->process->pid);
+}
+
+static int darwin_csops(KernelTask *task, const uint64_t args[8], int audit) {
+    enum { CS_OPS_STATUS = 0, CS_OPS_DER_ENTITLEMENTS_BLOB = 16 };
+    unsigned operation = (uint32_t)args[1];
+    if (operation != CS_OPS_STATUS && operation != CS_OPS_DER_ENTITLEMENTS_BLOB) return -LINUX_ENOSYS;
+    int32_t pid = (int32_t)args[0];
+    if (!pid) pid = kernel_getpid(task);
+    const GuestMemory *memory = task->process->memory;
+    uint32_t version = 0;
+    if (audit) {
+        uint32_t token[8];
+        if (!args[4]) return -LINUX_EINVAL;
+        if (guest_copy_in(memory, args[4], token, sizeof(token))) return -LINUX_EFAULT;
+        if (token[5] != (uint32_t)pid || !token[7]) return -LINUX_ESRCH;
+        version = token[7];
+    }
+    KernelProcessTable *table = kernel_cred_table(task->process);
+    int32_t observer = task->process->pid;
+    int result = kernel_ptable_darwin_sandbox_codesign(table, observer, operation == CS_OPS_DER_ENTITLEMENTS_BLOB);
+    if (result) return result < 0 ? result : -LINUX_EPERM;
+    if (operation == CS_OPS_STATUS) {
+        uint32_t status;
+        result = kernel_ptable_darwin_signature(table, observer, pid, version, &status, NULL);
+        if (result || !args[2]) return result;
+        return guest_copy_out(memory, args[2], &status, sizeof(status));
+    }
+
+    KernelDarwinEntitlements entitlements;
+    result = kernel_ptable_darwin_signature(table, observer, pid, version, NULL, &entitlements);
+    if (result) return result;
+    uint32_t header[2] = {0, __builtin_bswap32(entitlements.size)};
+    if (args[3] < sizeof(header)) return -LINUX_ERANGE;
+    if (entitlements.size && args[3] >= entitlements.size)
+        return guest_copy_out(memory, args[2], entitlements.bytes, entitlements.size);
+    result = guest_copy_out(memory, args[2], header, sizeof(header));
+    return !result && entitlements.size ? -LINUX_ERANGE : result;
 }
 
 static DarwinPort *darwin_port_at(DarwinAbiState *state, size_t index) {
@@ -2355,17 +2396,11 @@ static int darwin_set_special_port(KernelTask *task, uint64_t address, uint32_t 
     return DARWIN_KERN_SUCCESS;
 }
 
-static uint64_t darwin_process_identity(KernelProcessTable *table, int32_t pid) {
-    KernelSignalTarget target;
-    if (table && !kernel_ptable_thread_target(table, pid, pid, &target)) return target.identity;
-    return (uint32_t)pid;
-}
-
 static int darwin_activity_ids(KernelTask *task, const uint64_t args[8]) {
     DarwinAbiState *state = &task->process->darwin;
     if (args[0] != DARWIN_TASK_SELF) return DARWIN_MACH_SEND_INVALID_DEST;
     if (!args[1] || args[1] > UINT32_MAX - state->last_activity_id) return DARWIN_KERN_INVALID_ARGUMENT;
-    uint32_t version = kernel_darwin_pid_version(darwin_process_identity(kernel_cred_table(task->process), task->process->pid));
+    uint32_t version = darwin_process_version(kernel_cred_table(task->process), task->process->pid);
     uint64_t first = ((uint64_t)version << 32) | (state->last_activity_id + 1);
     if (guest_copy_out(task->process->memory, args[2], &first, sizeof(first))) return DARWIN_KERN_INVALID_ADDRESS;
     state->last_activity_id += (uint32_t)args[1];
@@ -2444,8 +2479,10 @@ static int64_t darwin_proc_info(KernelTask *task, const GuestHost *host, const u
     }
     DarwinProcBsdUniqueInfo info = {.unique = {.identity = record.identity}};
     if (record.parent || visible != 1) info.unique.parent_identity = record.darwin_parent_identity;
-    info.unique.version = (int32_t)kernel_darwin_pid_version(info.unique.identity);
-    info.unique.parent_version = (int32_t)kernel_darwin_pid_version(info.unique.parent_identity);
+    info.unique.version = (int32_t)kernel_darwin_process_version(&record);
+    if (info.unique.parent_identity)
+        info.unique.parent_version = (int32_t)(record.darwin_parent_version ? record.darwin_parent_version :
+                                              kernel_darwin_pid_version(info.unique.parent_identity));
     memcpy(info.unique.executable_uuid, record.darwin_executable_uuid, sizeof(info.unique.executable_uuid));
 
     if (args[2] != UNIQUE_ID) {
@@ -2550,7 +2587,7 @@ static int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin, uint
         port = darwin_import_service(state, darwin, service, endpoint);
         if (!port) return DARWIN_KERN_NO_SPACE;
     }
-    uint32_t version = kernel_darwin_pid_version(darwin_process_identity(table, task->process->pid));
+    uint32_t version = darwin_process_version(table, task->process->pid);
     size_t size = darwin_bootstrap_lookup_reply(message, reply->name, reply->sequence, pid, version,
                                                port ? port->name : DARWIN_MACH_PORT_NULL, status);
     int result = capacity < size ? 0x10004004 : // MACH_RCV_TOO_LARGE
@@ -5251,6 +5288,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
     case 182: case 183: // setegid, seteuid
         result.value = darwin_set_effective_id(task, number == 182 ? KERNEL_GID_MAP : KERNEL_UID_MAP, (uint32_t)args[0]);
         break;
+    case 169: case 170: result.value = darwin_csops(task, args, number == 170); break;
     case 194: case 195:                       // getrlimit, setrlimit
         result.value = darwin_resource_limit(task, host, &call, number == 195);
         call.number = 0;
