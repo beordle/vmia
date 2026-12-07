@@ -68,7 +68,8 @@ static KernelMount *mount_host(WindowsMounts *mounts, KernelFiles *files) {
     KernelFsLayer host = {&windows_dir_fs_ops, &mounts->host, windows_dir_fs_root(&mounts->host)};
     if (mounts->host_immutable) {
         if (kernel_indexfs_init_layer(&mounts->host_index, host)) return NULL;
-        host = (KernelFsLayer){&kernel_indexfs_ops, &mounts->host_index, kernel_indexfs_root(&mounts->host_index)};
+        host = (KernelFsLayer){kernel_indexfs_ops_of(&mounts->host_index), &mounts->host_index,
+                               kernel_indexfs_root(&mounts->host_index)};
     }
     return kernel_files_mount(files, mounts->host_path, host.ops, host.fs, host.root,
                               mounts->host_read_only ? KERNEL_MOUNT_READ_ONLY : 0);
@@ -88,7 +89,8 @@ static KernelMount *mount_root(WindowsMounts *mounts, KernelFiles *files) {
     if (section) CloseHandle(section);
     if (!mounts->rootfs_view || kernel_imagefs_init(&mounts->image, mounts->rootfs_view, (size_t)size.QuadPart))
         return NULL;
-    KernelFsLayer image = {&kernel_indexfs_ops, &mounts->image.index, kernel_imagefs_root(&mounts->image)};
+    KernelFsLayer image = {kernel_indexfs_ops_of(&mounts->image.index), &mounts->image.index,
+                           kernel_imagefs_root(&mounts->image)};
     if (!mounts->rootfs_writable)
         return kernel_files_mount(files, "/", image.ops, image.fs, image.root, KERNEL_MOUNT_READ_ONLY);
     KernelFsLayer upper = {&kernel_tmpfs_ops, &mounts->empty_root, {0, 0}};

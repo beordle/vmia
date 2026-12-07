@@ -140,6 +140,14 @@ CASES = [
     # The same walk of a tree that is part of an immutable root: its names and stats from memory.
     Case('io.walk-image', 'image', [f'{RUN}/micro', '-b', '{budget}', '-d', WORK, '-x', f'{RUN}/hello', 'io.walk-image'],
          'self', 'ns/entry', key='io.walk-image'),
+    # Four threads walk at once in each of those roots: whether the overlay's and the index's lookups
+    # of one process serialize.
+    Case('io.walk-mt-overlay', 'overlay',
+         [f'{RUN}/micro', '-b', '{budget}', '-d', WORK, '-x', f'{RUN}/hello', 'io.walk-mt'], 'self', 'ns/entry',
+         key='io.walk-mt', pin='all'),
+    Case('io.walk-mt-image', 'image',
+         [f'{RUN}/micro', '-b', '{budget}', '-d', WORK, '-x', f'{RUN}/hello', 'io.walk-mt-image'], 'self',
+         'ns/entry', key='io.walk-mt-image', pin='all'),
     # Network
     micro('net.tcp-connect', pin='pair'),
     micro('net.tcp-latency', pin='pair'),
@@ -214,6 +222,19 @@ GATE = {
     'cpu.fib': 5.0,
     'cpu.dispatch': 10.0,
     'mem.forks-static': 64.0,
+    'io.walk': 400.0,
+    'io.walk-mt': 400.0,
+}
+
+# What the gate holds a case of it to beside its baseline: CASE: (REFERENCE, SPEEDUP), where CASE
+# does REFERENCE's work on several threads of one process at once and its number is per unit of
+# that work. Their speedup under vmia (REFERENCE's number over CASE's) must reach SPEEDUP, or the
+# native one where the host itself falls short of SPEEDUP (a host kernel that serializes the work
+# cannot show more), less the gate's warning margin for noise (README, "Regression gate").
+GATE_SCALING = {
+    # Path calls of one process run beside each other (refactor/29-host-files.md, 7.2a): four
+    # walkers take at most half the time per entry of one.
+    'io.walk-mt': ('io.walk', 2.0),
 }
 
 
