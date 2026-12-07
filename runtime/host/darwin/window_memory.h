@@ -54,6 +54,7 @@ typedef struct DarwinGuestSpace {
     uint64_t size, arena;
     unsigned shift;
     DarwinAdvice advice; // the host files of its private file mappings (guest_advice.h)
+    void *owner;         // whose space it is (the engine's object of its guest process), for its user
 } DarwinGuestSpace;
 
 // The host's own memory, with the guest's pages of `page_size` bytes (GuestAbi.page_size).

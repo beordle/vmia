@@ -115,6 +115,11 @@ typedef struct {
     // (aarch64_shadow_fault_address): the worker raises it in the guest. A worker that defers none
     // leaves it NULL.
     void (*fault)(AArch64ThreadState *state, int signal, int code, uint64_t guest_address);
+    // Optional: the thread is to end (KernelTask.exiting: another thread's execve ends it, or its
+    // process ends alone, refactor/22-single-process.md, section 15), found at its safe point with
+    // the host's lock held: the host ends it there, as a system call's GUEST_EXIT_THREAD would, and
+    // does not return. NULL: the thread runs on until it next reaches the kernel.
+    void (*ended)(AArch64ThreadState *state) __attribute__((noreturn));
 } AArch64ShadowHost;
 
 // The AARCH64_WINDOW_* mode code of guest window `window` is translated for: none for NULL or no

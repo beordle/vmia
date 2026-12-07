@@ -1050,6 +1050,7 @@ uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t
         if (engine->host->fault) engine->host->fault(state, fault, state->fault_code, address);
     }
     guest_pc = aarch64_shadow_safe_point(engine->host->task(state), state, guest_pc);
+    if (engine->host->ended && engine->host->task(state)->exiting) engine->host->ended(state);
     uintptr_t shadow = aarch64_shadow_enter_locked(engine, state, guest_pc);
     engine->host->unlock();
     if (!shadow) engine->host->fatal(guest_pc, guest_pc, LINUX_SIGSEGV_, "invalid async signal target PC");
