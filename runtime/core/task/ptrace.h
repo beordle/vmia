@@ -40,13 +40,18 @@ typedef enum {
 } KernelPtraceEvent;
 
 KernelPtraceCredentials kernel_ptrace_credentials(const KernelCredentials *creds);
-// ptrace_may_access with PTRACE_MODE_ATTACH_REALCREDS: 0, or -EPERM.
-int kernel_ptrace_may_attach(const KernelCredentials *tracer, const KernelPtraceCredentials *target, int dumpable);
+// Which of the caller's identities ptrace_may_access compares with the target's: its real one
+// (PTRACE_MODE_REALCREDS: ptrace, process_vm_readv, perf) or its file system one (PTRACE_MODE_FSCREDS:
+// what a file of /proc opens, /proc/PID/mem).
+enum { KERNEL_PTRACE_REALCREDS = 0, KERNEL_PTRACE_FSCREDS = 1 };
+// ptrace_may_access with PTRACE_MODE_ATTACH and `creds` (KERNEL_PTRACE_*): 0, or -EPERM.
+int kernel_ptrace_may_attach(const KernelCredentials *tracer, const KernelPtraceCredentials *target, int dumpable,
+                             int creds);
 
-// ptrace_may_access with PTRACE_MODE_ATTACH_REALCREDS of thread `target` (canonical tid) by `task`:
-// its real credentials against the target's, and whether the target's process is dumpable. 0,
-// -EPERM, -ESRCH.
-int kernel_ptrace_may_access(struct KernelTask *task, int32_t target);
+// ptrace_may_access with PTRACE_MODE_ATTACH and `creds` (KERNEL_PTRACE_*) of thread `target`
+// (canonical tid) by `task`: its credentials against the target's, and whether the target's process
+// is dumpable. 0, -EPERM, -ESRCH.
+int kernel_ptrace_may_access(struct KernelTask *task, int32_t target, int creds);
 // ptrace(2) with the guest's arguments.
 int64_t kernel_sys_ptrace(struct KernelTask *task, const uint64_t args[6]);
 // Whether a tracer traces the thread.

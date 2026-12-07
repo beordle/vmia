@@ -1336,7 +1336,8 @@ static int check_target(KernelPerf *perf, KernelTask *task, int32_t tid, int32_t
                                .cred = kernel_ptrace_credentials(&thread.cred)};
     *pid = target.pid;
     if (target.pid == task->process->pid) return 0;
-    return kernel_ptrace_may_attach(kernel_task_cred(task), &target.cred, target.dumpable) ? -LINUX_EACCES : 0;
+    return kernel_ptrace_may_attach(kernel_task_cred(task), &target.cred, target.dumpable,
+                                    KERNEL_PTRACE_REALCREDS) ? -LINUX_EACCES : 0;
 }
 
 // The attributes the guest passed: at least PERF_ATTR_SIZE_VER0, and zeroes past what this
