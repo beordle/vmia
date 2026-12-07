@@ -890,8 +890,9 @@ DarwinPort *kernel_darwin_receive_port(DarwinAbiState *state, uint32_t name) {
 }
 
 enum {
-    MACH_SEND = 1, MACH_RECEIVE = 2, MACH_RECEIVE_LARGE = 4, MACH_RECEIVE_TIMEOUT = 0x100,
+    MACH_SEND = 1, MACH_RECEIVE = 2, MACH_RECEIVE_LARGE = 4, MACH_SEND_TIMEOUT = 0x10, MACH_RECEIVE_TIMEOUT = 0x100,
     MACH_SEND_INVALID_DATA = 0x10000002, MACH_SEND_TIMED_OUT = 0x10000004,
+    MACH_SEND_INTERRUPTED = 0x10000007,
     MACH_SEND_INVALID_RIGHT = 0x1000000a, MACH_RECEIVE_INVALID_NAME = 0x10004002,
     MACH_RECEIVE_TIMED_OUT = 0x10004003, MACH_RECEIVE_TOO_LARGE = 0x10004004,
     MACH_RECEIVE_INTERRUPTED = 0x10004005, MACH_RECEIVE_PORT_CHANGED = 0x10004006, MACH_RECEIVE_INVALID_DATA = 0x10004008,
@@ -1552,7 +1553,7 @@ static int darwin_mach_send_moves(KernelTask *task, uint32_t carrier, KernelChan
         offset += port->message_count;
     }
     int error = kernel_channel_send_moves(state->channels, carrier, message, transfers, moves->receives);
-    if (error == -LINUX_EAGAIN) return MACH_SEND_TIMED_OUT;
+    if (error == -LINUX_EAGAIN) return error;
     if (error == -LINUX_EINVAL || error == -LINUX_EPERM) return MACH_SEND_INVALID_RIGHT;
     return error ? DARWIN_MACH_SEND_INVALID_DEST : 0;
 }
@@ -1572,7 +1573,7 @@ static void darwin_mach_finish_move(DarwinAbiState *state, const DarwinHost *dar
 }
 
 static int darwin_mach_send_channel(KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
-                                    DarwinPort *port, uint64_t address, DarwinMachHeader header) {
+                                    DarwinPort *port, DarwinMachHeader header, void *body, size_t length) {
     DarwinAbiState *state = &task->process->darwin;
     unsigned disposition = header.bits & 255;
     if (disposition == MACH_MOVE_SEND_ONCE ? !port->send_once_refs :
@@ -1583,8 +1584,7 @@ static int darwin_mach_send_channel(KernelTask *task, const GuestHost *host, con
         if (error) return error;
     }
     if (!state->channels || !port->channel) return DARWIN_MACH_SEND_INVALID_DEST;
-    if (!kernel_darwin_voucher_valid(state, header.voucher) ||
-        header.size < sizeof(header) || header.size > MACH_MESSAGE_MAX) return MACH_SEND_INVALID_DATA;
+    if (!kernel_darwin_voucher_valid(state, header.voucher)) return MACH_SEND_INVALID_DATA;
 
     const uint32_t complex = header.bits & 0x80000000u;
     DarwinMachEnvelope envelope = {.header = {.bits = complex | ((disposition == MACH_MOVE_SEND_ONCE ?
@@ -1597,19 +1597,9 @@ static int darwin_mach_send_channel(KernelTask *task, const GuestHost *host, con
         envelope.reply_channel = reply->channel;
         envelope.header.bits |= MACH_MOVE_SEND_ONCE;
     }
-    size_t length = header.size - sizeof(header);
-    void *body = length ? malloc(length) : NULL;
-    if (length && !body) return DARWIN_KERN_NO_SPACE;
-    if (length && guest_copy_in(task->process->memory, address + sizeof(header), body, length)) {
-        free(body);
-        return MACH_SEND_INVALID_DATA;
-    }
     DarwinMachMoves moves = {0};
     int parsed = complex ? darwin_mach_copyin_channel(task, port, disposition, body, length, &moves) : 0;
-    if (parsed) {
-        free(body);
-        return parsed;
-    }
+    if (parsed) return parsed;
     darwin_audit_token(task, envelope.audit);
     const KernelChannelPart parts[] = {{&envelope, sizeof(envelope)}, {body, length}};
     const size_t part_count = length ? 2 : 1;
@@ -1619,9 +1609,8 @@ static int darwin_mach_send_channel(KernelTask *task, const GuestHost *host, con
         result = darwin_mach_send_moves(task, port->channel, message, &moves);
     } else {
         int error = kernel_channel_try_send(state->channels, port->channel, parts, part_count);
-        result = error == -LINUX_EAGAIN ? MACH_SEND_TIMED_OUT : error ? DARWIN_MACH_SEND_INVALID_DEST : 0;
+        result = error == -LINUX_EAGAIN ? error : error ? DARWIN_MACH_SEND_INVALID_DEST : 0;
     }
-    free(body);
     if (result) return result;
     for (uint32_t i = 0; i < moves.sends; ++i) --moves.send[i]->send_refs;
     if (disposition == MACH_MOVE_SEND) --port->send_refs;
@@ -1637,6 +1626,63 @@ static int darwin_mach_send_channel(KernelTask *task, const GuestHost *host, con
     Instance *instance = task->process->instance;
     kernel_wake_notify(instance->wake, &instance->events->host_requests, GUEST_EVENT_IN);
     return DARWIN_KERN_SUCCESS;
+}
+
+static int darwin_mach_send_wait(KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
+                                 DarwinPort *port, uint64_t address, DarwinMachHeader header,
+                                 uint32_t options, uint32_t timeout) {
+    if (header.size < sizeof(header) || header.size > MACH_MESSAGE_MAX) return MACH_SEND_INVALID_DATA;
+    size_t length = header.size - sizeof(header);
+    int complex = length && (header.bits & 0x80000000u);
+    // Copy the user message once. A complex body needs scratch space to translate its descriptors.
+    unsigned char *original = length ? malloc(complex ? 2 * length : length) : NULL;
+    if (length && !original) return DARWIN_KERN_NO_SPACE;
+    if (length && guest_copy_in(task->process->memory, address + sizeof(header), original, length)) {
+        free(original);
+        return MACH_SEND_INVALID_DATA;
+    }
+    void *body = complex ? memcpy(original + length, original, length) : original;
+    int result = darwin_mach_send_channel(task, host, darwin, port, header, body, length);
+    if (result != -LINUX_EAGAIN || ((options & MACH_SEND_TIMEOUT) && !timeout)) goto out;
+    Instance *instance = task->process->instance;
+    if (!instance || !instance->events || !instance->wake || !darwin->unlock_before_wait || !darwin->lock_after_wait)
+        goto out;
+
+    const int64_t deadline = options & MACH_SEND_TIMEOUT ? kernel_clock_monotonic_ns() + (int64_t)timeout * 1000000 : -1;
+    KernelThreadBlocker blocker;
+    kernel_blocker_init(&blocker);
+    KernelWaiter waiter = {.blocker = &blocker, .interest_mask = GUEST_EVENT_OUT};
+    KernelWakePoint *space = &instance->events->channel_space;
+    KernelWakeWatch watch;
+    kernel_wake_watch(instance->wake, &watch, space);
+    kernel_wq_add(&watch.queue, &waiter);
+    for (;;) {
+        kernel_blocker_reset(&blocker);
+        kernel_wake_arm(instance->wake, space);
+        // Another thread may have moved or dropped the destination while this sender slept.
+        port = darwin_port(&task->process->darwin, header.remote_port);
+        if (!port || (port->kind != DARWIN_PORT_RECEIVE && port->kind != DARWIN_PORT_REMOTE)) {
+            result = DARWIN_MACH_SEND_INVALID_DEST;
+            break;
+        }
+        if (complex) memcpy(body, original, length);
+        result = darwin_mach_send_channel(task, host, darwin, port, header, body, length);
+        if (result != -LINUX_EAGAIN) break;
+        if (deadline >= 0 && kernel_clock_monotonic_ns() >= deadline) break;
+        darwin->unlock_before_wait();
+        int woke = kernel_blocker_wait_interruptible(&blocker, deadline);
+        darwin->lock_after_wait();
+        if (woke) {
+            result = woke == -LINUX_ETIMEDOUT ? MACH_SEND_TIMED_OUT : MACH_SEND_INTERRUPTED;
+            break;
+        }
+    }
+    kernel_wq_remove(&watch.queue, &waiter);
+    kernel_wake_unwatch(instance->wake, &watch);
+    kernel_blocker_destroy(&blocker);
+out:
+    free(original);
+    return result == -LINUX_EAGAIN ? MACH_SEND_TIMED_OUT : result;
 }
 
 int kernel_darwin_ingest_mach(KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
@@ -4259,7 +4305,8 @@ static int darwin_mach_rpc(KernelTask *task, const GuestHost *host, const Darwin
     if ((options & MACH_SEND) && target) {
         DarwinMachHeader header = {.bits = (uint32_t)args[2], .size = sent, .remote_port = destination,
                                     .local_port = local, .voucher = (uint32_t)args[4], .id = (int32_t)id};
-        int result = header.bits & 0x80000000u ? darwin_mach_send_channel(task, host, darwin, target, send_address, header) :
+        int result = header.bits & 0x80000000u ? darwin_mach_send_wait(task, host, darwin, target, send_address, header,
+                                                                      options, (uint32_t)args[7]) :
                                                   darwin_mach_send_local(task, host, darwin, target, send_address, header);
         if (result || !(options & MACH_RECEIVE)) return result;
         return darwin_mach_receive_wait(task, host, darwin, receive, receive_address, capacity, options, (uint32_t)args[7]);
@@ -4269,7 +4316,7 @@ static int darwin_mach_rpc(KernelTask *task, const GuestHost *host, const Darwin
     if ((options & MACH_SEND) && server && server->kind == DARWIN_PORT_REMOTE) {
         DarwinMachHeader header = {.bits = (uint32_t)args[2], .size = sent, .remote_port = destination,
                                     .local_port = local, .voucher = (uint32_t)args[4], .id = (int32_t)id};
-        int result = darwin_mach_send_channel(task, host, darwin, server, send_address, header);
+        int result = darwin_mach_send_wait(task, host, darwin, server, send_address, header, options, (uint32_t)args[7]);
         if (result || !(options & MACH_RECEIVE)) return result;
         return darwin_mach_receive_wait(task, host, darwin, receive, receive_address, capacity, options, (uint32_t)args[7]);
     }

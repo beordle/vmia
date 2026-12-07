@@ -143,6 +143,9 @@ typedef struct KernelChannels {
     // This process's listener (kernel_channel_listen).
     void (*listener)(void *context, uint32_t channel);
     void *listener_context;
+    // This view's notification for senders waiting for shared queue space.
+    void (*space_changed)(void *context);
+    void *space_context;
 } KernelChannels;
 
 // A part of a message, gathered in order.
