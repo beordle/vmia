@@ -52,7 +52,7 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 18,
+    KERNEL_PID_TABLE_VERSION = 19,
     KERNEL_PID_NS_DEPTH = 32,
     KERNEL_PID_NAMESPACES = 128,
     KERNEL_PID_EXITS = 64,        // reaped processes whose wait status pidfds can still read
@@ -231,7 +231,7 @@ typedef struct {
     int32_t requester;    // the requesting thread, and its process, whose waits the answer ends
     int32_t requester_tgid;
     int32_t target;       // the process (memory) or thread (registers) asked
-    uint32_t reserved;
+    uint32_t space;       // memory: the address space asked about (kernel_ptable_space); 0 any
     int64_t target_host;  // the host process that answers a memory request
     int64_t result;       // bytes done, or a negative Linux errno
     uint64_t address;     // where in its memory, or which register set
@@ -295,6 +295,9 @@ typedef struct {
     KernelPidExit exits[KERNEL_PID_EXITS];
     KernelPtraceRecord ptrace[KERNEL_PID_SLOTS]; // of the record in the same slot
     KernelRemoteRequest remote[KERNEL_PID_SLOTS]; // of the thread whose record is in the same slot
+    // Of the process record in the same slot: which of its address spaces it has, moved by each
+    // execve (kernel_ptable_space); 0 until something asks.
+    uint32_t spaces[KERNEL_PID_SLOTS];
     // Requests posted and not yet answered: answerers look, and ends look for those of a process
     // that goes, only when there are some.
     _Atomic uint32_t remote_open;
@@ -547,6 +550,10 @@ unsigned char *kernel_ptable_remote_block(KernelProcessTable *table, int32_t tid
 // nobody has taken the request yet (it is withdrawn); once taken, the wait goes on.
 int64_t kernel_ptable_remote_call(KernelProcessTable *table, struct KernelTask *task, int32_t tid,
                                   KernelRemoteRequest *request);
+// The address space process `pid` has now, which an execve replaces: its process identity
+// (KernelPidRecord.identity) and the space's number (never 0), for a request of memory that must
+// be of that space and no later one (KernelRemoteRequest.space: /proc/PID/mem). 0, or -ESRCH.
+int kernel_ptable_space(KernelProcessTable *table, int32_t pid, uint64_t *identity, uint32_t *space);
 // Whether some request waits for an answerer. Takes no lock.
 int kernel_ptable_remote_waiting(KernelProcessTable *table);
 // For the answerer of `kind`: the relay of host process `host` (KERNEL_REMOTE_MEMORY), or stopped

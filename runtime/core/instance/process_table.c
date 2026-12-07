@@ -325,6 +325,7 @@ static void release(KernelPidTable *records, KernelPidRecord *record) {
         atomic_fetch_sub_explicit(&records->remote_open, 1, memory_order_relaxed);
     request->state = KERNEL_REMOTE_FREE;
     request->sequence++;
+    records->spaces[record - records->records] = 0;
     // Its tracing goes with it; a stopped thread sleeping on `wake` is gone with its process.
     KernelPtraceRecord *trace = &records->ptrace[record - records->records];
     uint32_t wake = atomic_load_explicit(&trace->wake, memory_order_relaxed);
@@ -890,6 +891,10 @@ int32_t kernel_ptable_exec(KernelProcessTable *table, int32_t pid, int32_t tid, 
             thread->cred.user_namespace = 0;
         }
         remove_threads(records, &notices, pid);
+        // A new address space: what was asked of the old one is not answered from this one.
+        uint32_t *space = &records->spaces[process - records->records];
+        if (*space && !++*space) *space = 1;
+        remote_ends(records, &notices, 0, pid);
         FOR_EACH_PROCESS(records, child)
             if (child->parent == pid) child->parent_tid = 0;
         process->leader_exited = 0;
@@ -1101,6 +1106,19 @@ unsigned char *kernel_ptable_remote_block(KernelProcessTable *table, int32_t tid
     return block;
 }
 
+int kernel_ptable_space(KernelProcessTable *table, int32_t pid, uint64_t *identity, uint32_t *space) {
+    lock(table);
+    KernelPidRecord *process = live_process(table->records, pid);
+    if (process) {
+        uint32_t *number = &table->records->spaces[process - table->records->records];
+        if (!*number) *number = 1;
+        *identity = process->identity;
+        *space = *number;
+    }
+    unlock(table);
+    return process ? 0 : -LINUX_ESRCH;
+}
+
 int kernel_ptable_remote_waiting(KernelProcessTable *table) {
     return atomic_load_explicit(&table->records->remote_open, memory_order_acquire) != 0;
 }
@@ -1113,6 +1131,7 @@ static int answerer_of(KernelPidTable *records, int32_t tid, KernelRemoteRequest
         KernelPidRecord *process = live_process(records, request->target);
         if (!process || process->exiting || !process->host || (process->flags & KERNEL_PID_HOST_GONE))
             return -LINUX_ESRCH;
+        if (request->space && request->space != records->spaces[process - records->records]) return -LINUX_ESRCH;
         request->target_host = process->host;
         return 0;
     }
