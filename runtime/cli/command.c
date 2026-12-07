@@ -1,0 +1,389 @@
+#include "command.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+const char vmia_usage[] =
+    "usage: vmia [shell [OPTIONS] [--] [COMMAND [ARG...]]]\n"
+    "       vmia run [OPTIONS] (IMAGE | --root DIR[:MODE]) [--] [COMMAND [ARG...]]\n"
+    "       vmia exec [-i] [-t] [-w DIR] [-e NAME[=VALUE]]... [--env-host] [--user UID[:GID]] NAME COMMAND [ARG...]\n"
+    "       vmia ps [-a]\n"
+    "       vmia stop NAME...\n"
+    "       vmia rm [-f] NAME...\n"
+    "       vmia snapshot [--exit] NAME FILE\n"
+    "       vmia restore [OPTIONS] [--remap /GUEST]... [--same-cpu] FILE\n"
+    "       vmia compile [--template FILE] (--rootfs PAYLOAD | --snapshot FILE) -o NEW_FILE\n"
+    "       vmia images | pull | import | commit | device ...\n"
+    "\n"
+    "Options of run and shell (restore takes those that describe the host, not the program):\n"
+    "  --name NAME                 the name exec, snapshot and stop find the instance by\n"
+    "  -i, -t, -d, --rm            standard input, a terminal, in the background, remove when it ends\n"
+    "  --root DIR[:MODE]           a host directory as the guest's root\n"
+    "  --upper DIR                 a host directory that takes what the guest changes of the root\n"
+    "  -v HOST:GUEST[:MODE]        a host directory in the guest\n"
+    "  -w DIR                      the guest's working directory\n"
+    "  -e NAME=VALUE, -e NAME      set a variable, or pass the caller's on\n"
+    "  --env-host                  start from the caller's whole environment\n"
+    "  --user UID[:GID], --allow-setuid\n"
+    "  --platform linux/amd64|linux/arm64\n"
+    "  --cpu BASELINE|host         the CPU the guest is shown\n"
+    "  --insn-policy POLICY        what becomes of instructions that reveal the host\n"
+    "  --egress direct|deny|socks5://HOST:PORT|http://HOST:PORT\n"
+    "  --dns RULES                 what becomes of the guest's DNS queries\n"
+    "  -p [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]\n"
+    "  --gui[=SETTINGS], --audio, --serial HOST GUEST\n"
+    "  --sandbox KIND              the host's sandbox for the instance's processes\n"
+    "  --trace[=CATEGORIES]        trace system calls: fs, net, mem, proc, sig, sync\n"
+    "  --debug KEY[=VALUE]         a debugging switch; --debug help lists them\n"
+    "\n"
+    "MODE is a list of ro, rw, immutable and cache=trust|revalidate|none, separated by commas.\n"
+    "The guest starts with PATH, HOME, TERM and LANG of its own, and what -e and --env-host add.\n";
+
+// The settings a command takes.
+enum {
+    FOR_RUN = 1,
+    FOR_RESTORE = 2,
+    FOR_EXEC = 4,
+};
+
+typedef struct {
+    const char *name; // with its dashes
+    unsigned commands;
+    unsigned values; // how many words it takes
+    bool optional;   // the one value is optional, and only --name=VALUE gives it
+} Option;
+
+static const Option options[] = {
+    {"--name", FOR_RUN | FOR_RESTORE, 1, false},
+    {"-i", FOR_RUN | FOR_RESTORE | FOR_EXEC, 0, false},
+    {"-t", FOR_RUN | FOR_RESTORE | FOR_EXEC, 0, false},
+    {"-d", FOR_RUN | FOR_RESTORE, 0, false},
+    {"--rm", FOR_RUN | FOR_RESTORE, 0, false},
+    {"--root", FOR_RUN | FOR_RESTORE, 1, false},
+    {"--upper", FOR_RUN | FOR_RESTORE, 1, false},
+    {"-v", FOR_RUN | FOR_RESTORE, 1, false},
+    {"-w", FOR_RUN | FOR_EXEC, 1, false},
+    {"-e", FOR_RUN | FOR_EXEC, 1, false},
+    {"--env-host", FOR_RUN | FOR_EXEC, 0, false},
+    {"--user", FOR_RUN | FOR_EXEC, 1, false},
+    {"--allow-setuid", FOR_RUN, 0, false},
+    {"--platform", FOR_RUN, 1, false},
+    {"--cpu", FOR_RUN, 1, false},
+    {"--insn-policy", FOR_RUN | FOR_RESTORE, 1, false},
+    {"--egress", FOR_RUN | FOR_RESTORE, 1, false},
+    {"--dns", FOR_RUN | FOR_RESTORE, 1, false},
+    {"-p", FOR_RUN | FOR_RESTORE, 1, false},
+    {"--gui", FOR_RUN | FOR_RESTORE, 1, true},
+    {"--audio", FOR_RUN | FOR_RESTORE, 0, false},
+    {"--serial", FOR_RUN | FOR_RESTORE, 2, false},
+    {"--sandbox", FOR_RUN | FOR_RESTORE, 1, false},
+    {"--trace", FOR_RUN | FOR_RESTORE, 1, true},
+    {"--debug", FOR_RUN | FOR_RESTORE, 1, false},
+    {"--remap", FOR_RESTORE, 1, false},
+    {"--same-cpu", FOR_RESTORE, 0, false},
+};
+
+typedef struct {
+    char *error;
+    size_t error_size;
+} Report;
+
+static int wrong(const Report *report, const char *format, ...) {
+    va_list arguments;
+    va_start(arguments, format);
+    vsnprintf(report->error, report->error_size, format, arguments);
+    va_end(arguments);
+    return -1;
+}
+
+static int no_memory(const Report *report) { return wrong(report, "out of memory"); }
+
+// Takes a mount's mode, a list such as "ro,cache=none". Returns 1 when every word of it is one, 0
+// when one is not, and -1 when the words contradict each other.
+static int take_mode(char *mode, RunMount *mount) {
+    RunMount result = *mount;
+    if (!*mode) return 0;
+    for (char *word = mode, *next; word; word = next) {
+        next = strchr(word, ',');
+        size_t length = next ? (size_t)(next++ - word) : strlen(word);
+        if (length == 2 && !memcmp(word, "ro", 2)) result.read_only = true;
+        else if (length == 2 && !memcmp(word, "rw", 2)) result.read_only = false;
+        else if (length == 9 && !memcmp(word, "immutable", 9)) result.immutable = true;
+        else if (length == 11 && !memcmp(word, "cache=trust", 11)) result.cache = RUN_CACHE_TRUST;
+        else if (length == 16 && !memcmp(word, "cache=revalidate", 16)) result.cache = RUN_CACHE_REVALIDATE;
+        else if (length == 10 && !memcmp(word, "cache=none", 10)) result.cache = RUN_CACHE_NONE;
+        else return 0;
+    }
+    if (result.immutable) {
+        if (result.cache != RUN_CACHE_DEFAULT) return -1;
+        result.read_only = true;
+    }
+    *mount = result;
+    return 1;
+}
+
+// Cuts "HOST[:MODE]" (the root) or "HOST:GUEST[:MODE]" in place. A host path may hold colons, as
+// a Windows drive does: the mode is what follows the last colon when it reads as one, and the
+// guest path starts at the last colon that a slash follows.
+static int take_mount(const Report *report, const char *option, char *text, bool with_guest, RunMount *mount) {
+    *mount = (RunMount){.host = text, .guest = "/"};
+    char *colon = strrchr(text, ':');
+    int mode = colon ? take_mode(colon + 1, mount) : 0;
+    if (mode < 0) return wrong(report, "%s: immutable keeps every name, and takes no cache policy", option);
+    if (mode) *colon = 0;
+    if (with_guest) {
+        char *guest = NULL;
+        for (char *at = text; (at = strstr(at, ":/")); ++at) guest = at;
+        if (!guest) return wrong(report, "%s: expected HOST:GUEST[:MODE] with an absolute guest path", option);
+        *guest = 0;
+        mount->guest = guest + 1;
+        // What follows the guest path can only be a mode.
+        const char *rest = strchr(mount->guest, ':');
+        if (rest) return wrong(report, "%s: unknown mode %s", option, rest + 1);
+    }
+    if (!*mount->host) return wrong(report, "%s: the host directory is empty", option);
+    return 0;
+}
+
+// Applies one setting to the specification. `values` are its words.
+static int apply(const Report *report, const Option *option, char **values, RunSpec *spec, VmiaCommand *command) {
+    const char *name = option->name, *value = values[0];
+    int failed = 0;
+    if (!strcmp(name, "--name")) {
+        if (!*value || strchr(value, '/') || strchr(value, '\\') || value[0] == '.')
+            return wrong(report, "--name: a name is one word without slashes, and does not start with a dot");
+        spec->name = value;
+    } else if (!strcmp(name, "-i")) spec->interactive = true;
+    else if (!strcmp(name, "-t")) spec->tty = true;
+    else if (!strcmp(name, "-d")) spec->detach = true;
+    else if (!strcmp(name, "--rm")) spec->remove = true;
+    else if (!strcmp(name, "--root")) {
+        if (take_mount(report, name, values[0], false, &spec->root)) return -1;
+        spec->root_kind = RUN_ROOT_DIRECTORY;
+    } else if (!strcmp(name, "--upper")) spec->upper = value;
+    else if (!strcmp(name, "-v")) {
+        RunMount mount;
+        if (take_mount(report, name, values[0], true, &mount)) return -1;
+        failed = run_spec_add_mount(spec, &mount);
+    } else if (!strcmp(name, "-w")) spec->cwd = value;
+    else if (!strcmp(name, "-e")) {
+        if (!*value || *value == '=') return wrong(report, "-e: expected NAME or NAME=VALUE");
+        failed = run_strings_add(&spec->env, value);
+    } else if (!strcmp(name, "--env-host")) spec->env_host = true;
+    else if (!strcmp(name, "--user")) spec->user = value;
+    else if (!strcmp(name, "--allow-setuid")) spec->allow_setuid = true;
+    else if (!strcmp(name, "--platform")) {
+        if (strcmp(value, "linux/amd64") && strcmp(value, "linux/arm64"))
+            return wrong(report, "--platform must be linux/amd64 or linux/arm64");
+        spec->platform = value;
+    } else if (!strcmp(name, "--cpu")) spec->cpu = value;
+    else if (!strcmp(name, "--insn-policy")) spec->insn_policy = value;
+    else if (!strcmp(name, "--egress")) spec->egress = value;
+    else if (!strcmp(name, "--dns")) spec->dns = value;
+    else if (!strcmp(name, "-p")) failed = run_strings_add(&spec->publish, value);
+    else if (!strcmp(name, "--gui")) spec->gui = value ? value : "";
+    else if (!strcmp(name, "--audio")) spec->audio = true;
+    else if (!strcmp(name, "--serial")) failed = run_spec_add_serial(spec, &(RunSerial){values[0], values[1]});
+    else if (!strcmp(name, "--sandbox")) spec->sandbox = value;
+    else if (!strcmp(name, "--trace")) spec->trace = value ? value : "";
+    else if (!strcmp(name, "--debug")) {
+        if (!strcmp(value, "help")) command->debug_help = true;
+        else failed = run_strings_add(&spec->debug, value);
+    } else if (!strcmp(name, "--remap")) {
+        if (*value != '/') return wrong(report, "--remap: expected an absolute guest path");
+        failed = run_strings_add(&spec->remap, value);
+    } else if (!strcmp(name, "--same-cpu")) spec->same_cpu = true;
+    return failed ? no_memory(report) : 0;
+}
+
+static const Option *find_option(const char *name, size_t length) {
+    for (size_t i = 0; i < sizeof(options) / sizeof(*options); ++i)
+        if (strlen(options[i].name) == length && !memcmp(options[i].name, name, length)) return &options[i];
+    return NULL;
+}
+
+// Takes the settings at argv[*at] and after, up to the first word that is not one or to "--",
+// which it passes. `what` names the command in messages.
+static int take_options(const Report *report, const char *what, unsigned commands, int argc, char **argv, int *at,
+                        VmiaCommand *command) {
+    RunSpec *spec = &command->spec;
+    while (*at < argc) {
+        char *word = argv[*at];
+        if (!strcmp(word, "--")) {
+            ++*at;
+            return 0;
+        }
+        if (word[0] != '-' || !word[1]) return 0;
+        ++*at;
+        // Several flags behind one dash, as in -it.
+        if (word[1] != '-' && word[2]) {
+            for (const char *flag = word + 1; *flag; ++flag) {
+                char name[3] = {'-', *flag, 0};
+                const Option *option = find_option(name, 2);
+                if (!option || !(option->commands & commands) || option->values)
+                    return wrong(report, "%s: %s is not a group of flags", what, word);
+                if (apply(report, option, (char *[]){NULL, NULL}, spec, command)) return -1;
+            }
+            continue;
+        }
+        char *equals = word[1] == '-' ? strchr(word, '=') : NULL;
+        const Option *option = find_option(word, equals ? (size_t)(equals - word) : strlen(word));
+        if (!option || !(option->commands & commands)) {
+            if (equals) *equals = 0;
+            return wrong(report, option ? "%s does not take %s" : "%s: unknown option %s", what, word);
+        }
+        char *values[2] = {NULL, NULL};
+        if (equals) {
+            if (option->values != 1) return wrong(report, "%s takes %s", option->name, option->values ? "two words" : "no value");
+            values[0] = equals + 1;
+        } else if (!option->optional) {
+            for (unsigned i = 0; i < option->values; ++i) {
+                if (*at >= argc) return wrong(report, "%s needs %s", option->name, option->values == 1 ? "a value" : "two values");
+                values[i] = argv[(*at)++];
+            }
+        }
+        if (apply(report, option, values, spec, command)) return -1;
+    }
+    return 0;
+}
+
+static int take_rest(const Report *report, int argc, char **argv, int at, RunStrings *strings) {
+    for (; at < argc; ++at)
+        if (run_strings_add(strings, argv[at])) return no_memory(report);
+    return 0;
+}
+
+static int parse_run(const Report *report, bool shell, int argc, char **argv, int at, VmiaCommand *command) {
+    const char *what = shell ? "shell" : "run";
+    command->kind = VMIA_RUN;
+    command->shell = shell;
+    command->spec.root_kind = RUN_ROOT_IMAGE;
+    if (take_options(report, what, FOR_RUN, argc, argv, &at, command)) return -1;
+    RunSpec *spec = &command->spec;
+    if (command->debug_help) return 0;
+    if (shell) {
+        if (spec->root_kind != RUN_ROOT_IMAGE) return wrong(report, "shell runs in the default environment: use run with --root");
+    } else if (spec->root_kind == RUN_ROOT_IMAGE) {
+        // The image is the first word after the settings.
+        if (at >= argc) return wrong(report, "run needs an image or --root DIR");
+        spec->image = argv[at++];
+        if (at < argc && !strcmp(argv[at], "--")) ++at;
+    }
+    if (spec->upper && spec->root_kind != RUN_ROOT_DIRECTORY) return wrong(report, "--upper goes with --root");
+    if (spec->tty && spec->detach) return wrong(report, "-t and -d do not go together");
+    return take_rest(report, argc, argv, at, &spec->argv);
+}
+
+static int parse_restore(const Report *report, int argc, char **argv, int at, VmiaCommand *command) {
+    command->kind = VMIA_RESTORE;
+    if (take_options(report, "restore", FOR_RESTORE, argc, argv, &at, command)) return -1;
+    if (command->debug_help) return 0;
+    if (argc - at != 1) return wrong(report, "restore needs one snapshot");
+    command->spec.restore = argv[at];
+    return 0;
+}
+
+static int parse_exec(const Report *report, int argc, char **argv, int at, VmiaCommand *command) {
+    command->kind = VMIA_EXEC;
+    if (take_options(report, "exec", FOR_EXEC, argc, argv, &at, command)) return -1;
+    if (argc - at < 2) return wrong(report, "exec needs an instance's name and a command");
+    if (run_strings_add(&command->names, argv[at++])) return no_memory(report);
+    return take_rest(report, argc, argv, at, &command->spec.argv);
+}
+
+// Takes the flags of `flags`, each "-x" or "--word", that start the arguments; *found gets one
+// bit per flag seen.
+static int take_flags(const Report *report, const char *what, const char *const *flags, int argc, char **argv, int *at,
+                      unsigned *found) {
+    *found = 0;
+    for (; *at < argc && argv[*at][0] == '-' && argv[*at][1]; ++*at) {
+        if (!strcmp(argv[*at], "--")) {
+            ++*at;
+            break;
+        }
+        unsigned i = 0;
+        while (flags[i] && strcmp(flags[i], argv[*at])) ++i;
+        if (!flags[i]) return wrong(report, "%s: unknown option %s", what, argv[*at]);
+        *found |= 1u << i;
+    }
+    return 0;
+}
+
+static int parse_compile(const Report *report, int argc, char **argv, int at, VmiaCommand *command) {
+    command->kind = VMIA_COMPILE;
+    for (; at < argc; at += 2) {
+        const char **into = !strcmp(argv[at], "--template") ? &command->template_path
+                          : !strcmp(argv[at], "--rootfs")   ? &command->rootfs
+                          : !strcmp(argv[at], "--snapshot") ? &command->snapshot
+                          : !strcmp(argv[at], "-o")         ? &command->output
+                                                            : NULL;
+        if (!into) return wrong(report, "compile: unknown option %s", argv[at]);
+        if (at + 1 >= argc) return wrong(report, "%s needs a value", argv[at]);
+        if (*into) return wrong(report, "compile: %s is given twice", argv[at]);
+        *into = argv[at + 1];
+    }
+    if (!command->rootfs == !command->snapshot) return wrong(report, "compile needs one of --rootfs and --snapshot");
+    if (!command->output) return wrong(report, "compile needs -o NEW_FILE");
+    return 0;
+}
+
+int vmia_command_parse(int argc, char **argv, VmiaCommand *command, char *error, size_t error_size) {
+    Report report = {error, error_size};
+    *command = (VmiaCommand){0};
+    if (error_size) *error = 0;
+    if (argc < 2) return parse_run(&report, true, argc, argv, argc, command);
+    const char *word = argv[1];
+    unsigned found;
+    if (!strcmp(word, "help") || !strcmp(word, "-h") || !strcmp(word, "--help")) {
+        command->kind = VMIA_HELP;
+        return 0;
+    }
+    if (!strcmp(word, "shell")) return parse_run(&report, true, argc, argv, 2, command);
+    if (!strcmp(word, "run")) return parse_run(&report, false, argc, argv, 2, command);
+    if (!strcmp(word, "restore")) return parse_restore(&report, argc, argv, 2, command);
+    if (!strcmp(word, "exec")) return parse_exec(&report, argc, argv, 2, command);
+    if (!strcmp(word, "compile")) return parse_compile(&report, argc, argv, 2, command);
+    int at = 2;
+    if (!strcmp(word, "ps")) {
+        command->kind = VMIA_PS;
+        if (take_flags(&report, word, (const char *[]){"-a", NULL}, argc, argv, &at, &found)) return -1;
+        command->all = found & 1;
+        return at == argc ? 0 : wrong(&report, "ps takes no names");
+    }
+    if (!strcmp(word, "stop") || !strcmp(word, "rm")) {
+        command->kind = word[0] == 's' ? VMIA_STOP : VMIA_RM;
+        if (take_flags(&report, word, (const char *[]){word[0] == 'r' ? "-f" : NULL, NULL}, argc, argv, &at, &found))
+            return -1;
+        command->force = found & 1;
+        if (at == argc) return wrong(&report, "%s needs an instance's name", word);
+        return take_rest(&report, argc, argv, at, &command->names);
+    }
+    if (!strcmp(word, "snapshot")) {
+        command->kind = VMIA_SNAPSHOT;
+        if (take_flags(&report, word, (const char *[]){"--exit", NULL}, argc, argv, &at, &found)) return -1;
+        command->exit_after = found & 1;
+        if (argc - at != 2) return wrong(&report, "snapshot needs an instance's name and a file");
+        command->output = argv[at + 1];
+        return run_strings_add(&command->names, argv[at]) ? no_memory(&report) : 0;
+    }
+    static const struct {
+        const char *word;
+        VmiaCommandKind kind;
+    } passed[] = {{"images", VMIA_IMAGES}, {"pull", VMIA_PULL}, {"import", VMIA_IMPORT},
+                  {"commit", VMIA_COMMIT}, {"device", VMIA_DEVICE}};
+    for (size_t i = 0; i < sizeof(passed) / sizeof(*passed); ++i)
+        if (!strcmp(word, passed[i].word)) {
+            command->kind = passed[i].kind;
+            return take_rest(&report, argc, argv, 2, &command->rest);
+        }
+    return wrong(&report, "unknown command %s", word);
+}
+
+void vmia_command_free(VmiaCommand *command) {
+    run_spec_free(&command->spec);
+    free(command->names.items);
+    free(command->rest.items);
+    *command = (VmiaCommand){0};
+}
