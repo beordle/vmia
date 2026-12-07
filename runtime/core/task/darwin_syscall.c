@@ -4837,7 +4837,10 @@ static int darwin_sandbox_check(KernelTask *task, const GuestHost *host, uint64_
             operation = service_operation;
             if (!darwin_sandbox_service_filter(operation, request.filter)) return -LINUX_ENOSYS;
             if (request.filter != DARWIN_SANDBOX_NO_FILTER) {
-                error = guest_copy_string(memory, request.argument, argument, sizeof(argument));
+                uint64_t address = request.argument;
+                if (request.filter == DARWIN_SANDBOX_NOTIFICATION_NAME &&
+                    guest_copy_in(memory, address, &address, sizeof(address))) return -LINUX_EFAULT;
+                error = guest_copy_string(memory, address, argument, sizeof(argument));
                 if (error) return error;
             }
         } else if (shm_operation) {

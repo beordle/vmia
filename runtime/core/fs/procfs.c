@@ -359,6 +359,14 @@ static int process_target(const KernelProcFs *fs, const char *path, Target *targ
     }
     int error = process_info_access(fs, pid);
     if (error) return error;
+    if (!strncmp(target->sub, "fd/", 3) || !strncmp(target->sub, "fdinfo/", 7)) {
+        error = kernel_ptable_darwin_proc_access(process_table(fs), own, pid, DARWIN_SANDBOX_PROCESS_PIDFDINFO);
+        if (error) return error;
+    }
+    if (!strcmp(target->sub, "stat")) {
+        error = kernel_ptable_darwin_proc_access(process_table(fs), own, pid, DARWIN_SANDBOX_PROCESS_RUSAGE);
+        if (error) return error;
+    }
     target->own = pid == own;
     return 1;
 }
@@ -1123,6 +1131,11 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
         int live = fdinfo_live(fs, dir, &pid);
         int error = process_info_access(fs, pid);
         if (error) return error;
+        if (*relative) {
+            error = kernel_ptable_darwin_proc_access(process_table(fs), (int32_t)pid_of(fs), pid,
+                                                   DARWIN_SANDBOX_PROCESS_PIDFDINFO);
+            if (error) return error;
+        }
         uint32_t uid = 0, gid = 0;
         kernel_generated_node_owner(dir, &uid, &gid);
         if (kflags & KOPEN_CREAT) return -LINUX_EACCES;
@@ -1245,6 +1258,11 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
         int live = fdinfo_live(fs, dir, &pid);
         int error = process_info_access(fs, pid);
         if (error) return error;
+        if (*relative) {
+            error = kernel_ptable_darwin_proc_access(process_table(fs), (int32_t)pid_of(fs), pid,
+                                                   DARWIN_SANDBOX_PROCESS_PIDFDINFO);
+            if (error) return error;
+        }
         *out = (KernelStat){.blksize = 4096};
         kernel_generated_node_owner(dir, &out->uid, &out->gid);
         if (!*relative) return directory_stat(out, process_ino(pid, DIR_FDINFO), 0040500u, 2), 0;

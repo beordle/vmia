@@ -239,12 +239,17 @@ char *kernel_net_render(KernelNetFile file, size_t *length) {
 const char *const kernel_net_sys_attributes[] = {"address", "addr_len", "broadcast", "carrier", "flags", "ifindex",
                                                   "mtu", "operstate", "type", NULL};
 
-char *kernel_net_render_sys(const char *name, const char *attribute, size_t *length) {
+const uint8_t *kernel_net_link_address(const KernelNetInterface *device, int hidden) {
+    static const uint8_t unspecified[6] = {0x02};
+    return hidden && device->type == 1 ? unspecified : device->mac; // Ethernet addresses use XNU's unspecified value.
+}
+
+char *kernel_net_render_sys(const char *name, const char *attribute, size_t *length, int hide_link_address) {
     *length = 0;
     const KernelNetInterface *device = kernel_net_interface(name, 0);
     if (!device) return NULL;
     int loopback = (device->flags & IFF_LOOPBACK) != 0;
-    const uint8_t *mac = device->mac;
+    const uint8_t *mac = kernel_net_link_address(device, hide_link_address);
     static const uint8_t broadcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
     Text text = {0};
     if (!strcmp(attribute, "address") || !strcmp(attribute, "broadcast")) {
@@ -330,7 +335,7 @@ static int64_t interface_list(const GuestMemory *memory, uint64_t argument) {
     return 0;
 }
 
-int64_t kernel_net_ioctl(const GuestMemory *memory, uint32_t request, uint64_t argument) {
+int64_t kernel_net_ioctl(const GuestMemory *memory, uint32_t request, uint64_t argument, int hide_link_address) {
     if (request == SIOCGIFCONF) return interface_list(memory, argument);
     if (!accessible(memory, argument, IFREQ_SIZE, GUEST_READ | GUEST_WRITE)) return -LINUX_EFAULT;
     uint8_t *ifreq = guest_memory_data(memory, argument);
@@ -373,7 +378,7 @@ int64_t kernel_net_ioctl(const GuestMemory *memory, uint32_t request, uint64_t a
     case SIOCGIFHWADDR:
         memset(field, 0, 16);
         memcpy(field, &device->type, 2);
-        memcpy(field + 2, device->mac, 6);
+        memcpy(field + 2, kernel_net_link_address(device, hide_link_address), 6);
         return 0;
     case SIOCGIFMAP: memset(field, 0, 24); return 0;
     case SIOCGIFMETRIC: value = 0; break;

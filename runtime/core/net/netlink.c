@@ -6,6 +6,7 @@
 #include "core/event/waiter.h"
 #include "core/instance/instance.h"
 #include "core/snapshot/snapshot.h"
+#include "core/task/sys_cred.h"
 #include "core/task/task.h"
 
 #include <inttypes.h>
@@ -260,7 +261,8 @@ static void emit_end(NetlinkSocket *nl, NlBuilder *b) {
 
 static int is_loopback(const KernelNetInterface *device) { return device->type == 772; }
 
-static void emit_newlink(NetlinkSocket *nl, uint32_t seq, uint32_t pid, const KernelNetInterface *device) {
+static void emit_newlink(NetlinkSocket *nl, uint32_t seq, uint32_t pid, const KernelNetInterface *device,
+                         int hide_link_address) {
     NlBuilder b;
     LinuxIfInfoMsg ifi = {.ifi_type = device->type, .ifi_index = device->index, .ifi_flags = device->flags};
     emit_begin(&b, RTM_NEWLINK, seq, pid, &ifi, sizeof(ifi));
@@ -270,7 +272,7 @@ static void emit_newlink(NetlinkSocket *nl, uint32_t seq, uint32_t pid, const Ke
     nlb_add_attr(&b, IFLA_IFNAME, device->name, strlen(device->name) + 1);
     nlb_add_attr(&b, IFLA_MTU, &mtu, sizeof(mtu));
     nlb_add_attr(&b, IFLA_TXQLEN, &queue, sizeof(queue));
-    nlb_add_attr(&b, IFLA_ADDRESS, device->mac, 6);
+    nlb_add_attr(&b, IFLA_ADDRESS, kernel_net_link_address(device, hide_link_address), 6);
     nlb_add_attr(&b, IFLA_BROADCAST, is_loopback(device) ? device->mac : broadcast, 6);
     nlb_add_attr(&b, IFLA_OPERSTATE, &oper_up, sizeof(oper_up));
     emit_end(nl, &b);
@@ -366,6 +368,8 @@ static int nl_handle_request(NetlinkSocket *nl, const void *buf, size_t len) {
     LinuxNlMsgHdr req;
     memcpy(&req, buf, sizeof(req));
     uint32_t seq = req.nlmsg_seq;
+    int hide_link_address = req.nlmsg_type == RTM_GETLINK &&
+                            kernel_cred_darwin_system_info(kernel_current, "net.link.addr");
 
     table_lock(nl);
     bind_locked(nl);
@@ -378,7 +382,8 @@ static int nl_handle_request(NetlinkSocket *nl, const void *buf, size_t len) {
         uint8_t family = len > sizeof(req) ? ((const uint8_t *)buf)[sizeof(req)] : 0;
         const KernelNetIdentity *identity = &kernel_net_identity;
         if (req.nlmsg_type == RTM_GETLINK) {
-            for (size_t i = 0; i < identity->interface_count; ++i) emit_newlink(nl, seq, pid, &identity->interfaces[i]);
+            for (size_t i = 0; i < identity->interface_count; ++i)
+                emit_newlink(nl, seq, pid, &identity->interfaces[i], hide_link_address);
             emit_done(nl, seq, pid);
         } else if (req.nlmsg_type == RTM_GETADDR) {
             for (size_t i = 0; i < identity->interface_count; ++i) {

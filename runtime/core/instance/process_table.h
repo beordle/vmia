@@ -479,6 +479,8 @@ int kernel_ptable_darwin_sandbox_fork(KernelProcessTable *table, int32_t pid);
 int kernel_ptable_darwin_sandbox_codesign(KernelProcessTable *table, int32_t pid, int entitlements);
 int kernel_ptable_darwin_sandbox_sysctl_write(KernelProcessTable *table, int32_t pid, const char *name);
 int kernel_ptable_darwin_sandbox_fsctl(KernelProcessTable *table, int32_t pid, uint32_t command);
+int kernel_ptable_darwin_sandbox_camera(KernelProcessTable *table, int32_t pid);
+int kernel_ptable_darwin_sandbox_info(KernelProcessTable *table, int32_t pid, const char *type);
 struct DarwinSandboxIOClient;
 int kernel_ptable_darwin_sandbox_iokit_open(KernelProcessTable *table, int32_t pid,
                                           const struct DarwinSandboxIOClient *client);

@@ -73,6 +73,9 @@ static int install_policy(const char *directory) {
     int length = snprintf(source, sizeof(source),
         "(version 1) (allow default) (allow file-write-setugid) "
         "(deny ipc-sysv* file-search system-kas-info appleevent-send authorization-right-obtain job-creation pseudo-tty) "
+        "(deny lsopen opendirectory-user-modify device-camera darwin-notification-post) "
+        "(allow darwin-notification-post (notification-name \"com.vmia.notify\")) "
+        "(deny system-info (info-type \"net.link.addr\")) "
         "(deny user-preference*) "
         "(allow user-preference-read (preference-domain \"com.vmia.read\")) "
         "(deny managed-preference-read) "
@@ -107,7 +110,7 @@ static int install_policy(const char *directory) {
         "(deny file-mount (literal \"%s/mount-blocked\")) "
         "(deny file-unmount (literal \"%s/unmount-blocked\")) "
         "(deny signal) (allow signal (target children)) "
-        "(deny process-info-listpids process-info-pidinfo process-info-setcontrol) "
+        "(deny process-info-listpids process-info-pidinfo process-info-setcontrol process-info-pidfdinfo process-info-rusage) "
         "(allow process-info-pidinfo (target self)) "
         "(deny iokit-open-user-client (iokit-connection \"IOSurfaceRoot\" \"IOMobileFramebufferUserClient\"))",
         directory, directory, directory, directory, directory, directory, directory, directory, directory, directory,
@@ -142,7 +145,8 @@ static int verify_process_info_policy(void) {
 }
 
 static int verify_service_policy(void) {
-    enum { FILTER_NONE = 0, FILTER_APPLEEVENT_DESTINATION = 4, FILTER_RIGHT_NAME = 5, FILTER_PREFERENCE_DOMAIN = 6 };
+    enum { FILTER_NONE = 0, FILTER_APPLEEVENT_DESTINATION = 4, FILTER_RIGHT_NAME = 5, FILTER_PREFERENCE_DOMAIN = 6,
+           FILTER_INFO_TYPE = 8, FILTER_NOTIFICATION = 9 };
     audit_token_t token;
     mach_msg_type_number_t words = TASK_AUDIT_TOKEN_COUNT;
     if (task_info(mach_task_self(), TASK_AUDIT_TOKEN, (task_info_t)&token, &words) != KERN_SUCCESS ||
@@ -151,6 +155,13 @@ static int verify_service_policy(void) {
         sandbox_check_by_audit_token(token, "appleevent-send", FILTER_APPLEEVENT_DESTINATION, "com.apple.finder") != 1 ||
         sandbox_check_by_audit_token(token, "authorization-right-obtain", FILTER_RIGHT_NAME, "system.preferences") != 1 ||
         sandbox_check(getppid(), "job-creation", FILTER_NONE) != 0) return 1;
+    if (sandbox_check_by_audit_token(token, "darwin-notification-post", FILTER_NOTIFICATION, "com.vmia.notify") ||
+        sandbox_check_by_audit_token(token, "darwin-notification-post", FILTER_NOTIFICATION, "com.VMIA.notify") != 1 ||
+        sandbox_check_by_audit_token(token, "darwin-notification-post", FILTER_NONE) != 1 ||
+        sandbox_check_by_audit_token(token, "system-info", FILTER_INFO_TYPE, "net.link.addr") != 1 ||
+        sandbox_check_by_audit_token(token, "system-info", FILTER_INFO_TYPE, "hw.uuid") ||
+        sandbox_check_by_audit_token(token, "lsopen", FILTER_NONE) != 1 ||
+        sandbox_check_by_audit_token(token, "opendirectory-user-modify", FILTER_NONE) != 1) return 1;
     if (sandbox_check_by_audit_token(token, "user-preference-read", FILTER_PREFERENCE_DOMAIN, "com.vmia.read") ||
         sandbox_check_by_audit_token(token, "user-preference-read", FILTER_PREFERENCE_DOMAIN, "com.vmia.managed") != 1 ||
         sandbox_check_by_audit_token(token, "managed-preference-read", FILTER_PREFERENCE_DOMAIN, "com.vmia.managed") ||
@@ -443,10 +454,15 @@ int main(int argc, char **argv) {
         create_script("metadata-blocked/script", "#!/usr/bin/true\n")) return 3;
 
     int with_xattr = open("/vmia-xattr-restricted", O_RDONLY | O_CLOEXEC);
+    int camera = open("/dev/video0", O_RDONLY | O_CLOEXEC);
+    char pixel;
+    if (camera < 0 || read(camera, &pixel, sizeof(pixel)) != sizeof(pixel)) return 39;
     if (verify_process_list()) return 37;
     if (with_xattr < 0 || fgetxattr(with_xattr, "com.example.vmia.attribute", NULL, 0, 0, 0) != 10 ||
         install_policy(directory)) return 4;
     if (verify_process_info_policy()) return 38;
+    if (open("/dev/video0", O_RDONLY) != -1 || errno != EPERM ||
+        read(camera, &pixel, sizeof(pixel)) != -1 || errno != EPERM || close(camera)) return 40;
     if (verify_xattrs(with_xattr)) return 29;
     if (verify_iokit()) return 30;
     if (verify_process_signals()) return 31;
@@ -513,6 +529,7 @@ int main(int argc, char **argv) {
 
 #include <dirent.h>
 #include <linux/netlink.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <string.h>
@@ -634,6 +651,9 @@ static int verify_process_info_policy(void) {
     char path[64];
     snprintf(path, sizeof(path), "/proc/%d/status", getppid());
     if (open(path, O_RDONLY) != -1 || errno != EPERM ||
+        open("/proc/self/stat", O_RDONLY) != -1 || errno != EPERM ||
+        open("/proc/self/fdinfo/1", O_RDONLY) != -1 || errno != EPERM ||
+        readlink("/proc/self/fd/1", path, sizeof(path)) != -1 || errno != EPERM ||
         prctl(PR_SET_NAME, "vmia-sandbox", 0, 0, 0) != -1 || errno != EPERM) return 1;
     int status = open("/proc/self/status", O_RDONLY);
     DIR *proc = opendir("/proc");
@@ -644,10 +664,22 @@ static int verify_process_info_policy(void) {
     return closedir(proc) || listed;
 }
 
+static int verify_link_address_policy(void) {
+    char address[32] = {0};
+    int sys = open("/sys/class/net/eth0/address", O_RDONLY);
+    if (sys < 0 || read(sys, address, sizeof(address)) != 18 || close(sys) ||
+        strcmp(address, "02:00:00:00:00:00\n")) return 1;
+    struct ifreq interface = {.ifr_name = "eth0"};
+    int sock = socket(AF_INET, SOCK_DGRAM, 0);
+    return sock < 0 || ioctl(sock, SIOCGIFHWADDR, &interface) || close(sock) ||
+           memcmp(interface.ifr_hwaddr.sa_data, (const char[6]){2}, 6);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "inbound-start")) return prepare_inbound_sockets();
     if (argc >= 2 && !strcmp(argv[1], "inbound-check")) return verify_inbound_policy();
     if (verify_process_info_policy()) return 9;
+    if (verify_link_address_policy()) return 10;
     if (verify_network_policy()) {
         perror("Darwin sandbox on Linux sockets");
         return 7;
