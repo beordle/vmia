@@ -456,6 +456,11 @@ static int64_t record_new(const MmSpace *space, uint64_t start, uint64_t size, u
     return record_object(space, start, size, permissions, no_object, 0);
 }
 
+uint64_t mm_program_hint(const MmSpace *space) {
+    if (!space->use_window_arena) return MM_ARENA_PROGRAMS;
+    return (space->low + (space->high - space->low) / 3 * 2) & ~(MM_GRANULE - 1);
+}
+
 int64_t mm_place(const MmSpace *space, uint64_t start, uint64_t size, unsigned permissions, int fixed) {
     uint64_t low, high, alignment = MM_GRANULE;
     if (fixed) {

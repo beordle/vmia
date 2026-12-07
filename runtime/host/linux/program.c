@@ -47,12 +47,13 @@ int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPre
     KernelProgram *program = &prepared->program;
     KernelExec *exec = &program->exec;
     // The layout every worker uses (core/mm/mm.h), in its order: the stack at the top of the arena, a
-    // position-independent program at MM_ARENA_PROGRAMS with the heap (brk) growing above it, the
-    // interpreter and the vDSO top-down below the stack.
+    // position-independent program where the layout puts one (mm_program_hint) with the heap (brk)
+    // growing above it, the interpreter and the vDSO top-down below the stack.
     int64_t stack = linux_memory_map_stack(space, MM_STACK_BYTES);
     if (stack < 0) return (int)stack;
     KernelImageFile file = kernel_program_image(program);
-    int64_t bias = load_elf(space, instance, &file, &program->image, MM_ARENA_PROGRAMS);
+    MmSpace layout = linux_memory_view(space);
+    int64_t bias = load_elf(space, instance, &file, &program->image, mm_program_hint(&layout));
     if (bias < 0) return (int)bias;
     *out = (LinuxProgram){.entry = program->image.entry.value};
     space->brk_start = space->brk = image_end(space, &program->image, (uint64_t)bias);
