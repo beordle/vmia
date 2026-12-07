@@ -280,7 +280,7 @@ static int apple_internal_filter(const uint8_t *node) {
 
 int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsigned schema) {
     enum { STORAGE_CLASS_MAP = 193, OPERATIONS = 195, MACH_RULE = 1, PATH_RULE = 2, CREATE_RULE = 4,
-           SHM_RULE = 8, FSCTL_RULE = 16, IO_OPEN_RULE = 32, SIGNAL_RULE = 64 };
+           SHM_RULE = 8, FSCTL_RULE = 16, IO_OPEN_RULE = 32, SIGNAL_RULE = 64, SYSCTL_RULE = 128 };
     if (schema != DARWIN_SANDBOX_MACOS_25A362 || !profile->bytes || profile->operations != OPERATIONS)
         return -LINUX_EOPNOTSUPP;
     uint8_t required[OPERATIONS] = {
@@ -313,13 +313,18 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         [DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER] = PATH_RULE,
         [DARWIN_SANDBOX_SYSTEM_FSCTL] = FSCTL_RULE,
         [DARWIN_SANDBOX_SIGNAL] = SIGNAL_RULE,
+        [DARWIN_SANDBOX_SYSCTL] = SYSCTL_RULE,
+        [DARWIN_SANDBOX_SYSCTL_WRITE] = SYSCTL_RULE,
     };
     for (unsigned i = 0; i < profile->operations; ++i) {
         if (required[i]) continue;
         int action = terminal_decision(operation_entry(profile, i));
-        // The compiler denies this platform-only classifier by default. VMIA cannot assign
-        // a vnode the storage classes produced by this mapping, so a plain deny is satisfied.
-        if (i == STORAGE_CLASS_MAP && action == 1) continue;
+        // The compiled table has a root for each operation. The default is not a callable
+        // operation and never governs an installed hook in place of that operation's own root.
+        if (i == 0 && action >= 0) continue;
+        // Storage classification and guest MAP_JIT are unavailable in this kernel.
+        // The worker's private translation cache is outside guest mappings.
+        if (action == 1 && (i == STORAGE_CLASS_MAP || i == DARWIN_SANDBOX_DYNAMIC_CODE_GENERATION)) continue;
         // Every other operation outside the installed hooks must allow unconditionally.
         if (action) return -LINUX_EOPNOTSUPP;
     }
@@ -331,7 +336,8 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         const uint8_t *node = profile->bytes + profile->nodes + i * NODE_SIZE;
         if (node[0] == TERMINAL) {
             if (terminal_decision(node) >= 0)
-                coverage[i] = MACH_RULE | PATH_RULE | CREATE_RULE | SHM_RULE | FSCTL_RULE | IO_OPEN_RULE | SIGNAL_RULE;
+                coverage[i] = MACH_RULE | PATH_RULE | CREATE_RULE | SHM_RULE | FSCTL_RULE | IO_OPEN_RULE |
+                              SIGNAL_RULE | SYSCTL_RULE;
             continue;
         }
         unsigned yes = read16(node + 4), no = read16(node + 6);
@@ -356,13 +362,14 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
             continue;
         }
         int path = node[1] == DARWIN_SANDBOX_PATH;
-        int posix = node[1] == DARWIN_SANDBOX_POSIX_NAME;
-        int iokit = node[1] == IOKIT_ENTRY_CLASS || node[1] == IOKIT_CONNECTION;
-        if (!path && !posix && !iokit && !darwin_sandbox_is_name_filter(node[1])) continue;
+        unsigned rule = 0;
+        if (path) rule = PATH_RULE | CREATE_RULE;
+        else if (node[1] == DARWIN_SANDBOX_POSIX_NAME) rule = SHM_RULE;
+        else if (node[1] == IOKIT_ENTRY_CLASS || node[1] == IOKIT_CONNECTION) rule = IO_OPEN_RULE;
+        else if (node[1] == DARWIN_SANDBOX_SYSCTL_NAME) rule = SYSCTL_RULE;
+        else if (darwin_sandbox_is_name_filter(node[1])) rule = MACH_RULE;
         const PatternInput empty = {.bytes = (const uint8_t *)"", .case_insensitive = path};
-        if (check_pattern(profile, node, &empty) >= 0)
-            coverage[i] = (path ? PATH_RULE | CREATE_RULE : posix ? SHM_RULE : iokit ? IO_OPEN_RULE : MACH_RULE) &
-                          coverage[yes] & coverage[no];
+        if (rule && check_pattern(profile, node, &empty) >= 0) coverage[i] = rule & coverage[yes] & coverage[no];
     }
     int result = 0;
     for (unsigned i = 0; i < profile->operations; ++i) {
@@ -414,7 +421,8 @@ static int sandbox_pattern_decision(const DarwinSandboxProfile *profile, unsigne
             if (!type || type > LAST_VNODE_TYPE) return -LINUX_EOPNOTSUPP;
             match = type == selector;
         } else {
-            if (filter == DARWIN_SANDBOX_PATH || filter == DARWIN_SANDBOX_POSIX_NAME) {
+            if (filter == DARWIN_SANDBOX_PATH || filter == DARWIN_SANDBOX_POSIX_NAME ||
+                filter == DARWIN_SANDBOX_SYSCTL_NAME) {
                 if (node[1] != filter) return -LINUX_EOPNOTSUPP;
             } else if (!darwin_sandbox_is_name_filter(node[1])) {
                 return -LINUX_EOPNOTSUPP;
@@ -444,7 +452,7 @@ int darwin_sandbox_iokit_open_decision(const DarwinSandboxProfile *profile, cons
 int darwin_sandbox_name_decision(const DarwinSandboxProfile *profile, unsigned operation,
                                  unsigned filter, const char *name) {
     if (filter != DARWIN_SANDBOX_NO_FILTER && filter != DARWIN_SANDBOX_POSIX_NAME &&
-        !darwin_sandbox_is_name_filter(filter)) return -LINUX_EINVAL;
+        filter != DARWIN_SANDBOX_SYSCTL_NAME && !darwin_sandbox_is_name_filter(filter)) return -LINUX_EINVAL;
     const PatternInput input = {(const uint8_t *)name, strlen(name), 0};
     return sandbox_pattern_decision(profile, operation, filter, &input, 0, NULL);
 }

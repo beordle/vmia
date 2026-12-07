@@ -5,7 +5,7 @@ set -eu
 unset ELFRUN_WRITABLE_ROOT
 
 if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
-    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|session|bootstrap|windowserver|mach|iokit|notify|screens|appkit|appkit-auto|overlay|file-flags|sandbox-files|sandbox-mmap|shm|launchd|launchd-external|boot-darwin [MACOS_ROOTFS]" >&2
+    echo "usage: $0 /absolute/path/to/elfrun OUT static|libsystem|session|bootstrap|windowserver|mach|iokit|notify|screens|appkit|appkit-auto|overlay|file-flags|sandbox-files|sandbox-mmap|sandbox-sysctl|shm|launchd|launchd-external|boot-darwin [MACOS_ROOTFS]" >&2
     exit 2
 fi
 elfrun=$1
@@ -125,7 +125,7 @@ appkit|appkit-auto)
         -o "$out/root/appkit-child"
     exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/appkit-child"
     ;;
-mach|iokit|overlay|file-flags|sandbox-files|sandbox-mmap|shm|launchd)
+mach|iokit|overlay|file-flags|sandbox-files|sandbox-mmap|sandbox-sysctl|shm|launchd)
     if [ "$mode" = mach ]; then
         xcrun clang -arch arm64 -O2 "$fixtures/darwin_mach_child.c" -o "$out/root/mach-child"
     elif [ "$mode" = iokit ]; then
@@ -148,6 +148,8 @@ mach|iokit|overlay|file-flags|sandbox-files|sandbox-mmap|shm|launchd)
             "$fixtures/darwin_sandbox_namespace_child.c" -o "$out/root/namespace-linux"
     elif [ "$mode" = sandbox-mmap ]; then
         xcrun clang -arch arm64 -O2 "$fixtures/darwin_sandbox_map_child.c" -o "$out/root/sandbox-map-child"
+    elif [ "$mode" = sandbox-sysctl ]; then
+        xcrun clang -arch arm64 -O2 "$fixtures/darwin_sysctl_child.c" -o "$out/root/sysctl-child"
     elif [ "$mode" = shm ]; then
         xcrun clang -arch arm64 -O2 "$fixtures/darwin_shm_child.c" -o "$out/root/shm-child"
     else
@@ -169,7 +171,7 @@ mach|iokit|overlay|file-flags|sandbox-files|sandbox-mmap|shm|launchd)
     control="$instance/control"
     set -- "$elfrun" instance --rootfs "$macos_root"
     if [ "$external_root" -eq 1 ]; then set -- "$@" --darwin-external-root; fi
-    if [ "$mode" = launchd ] || [ "$mode" = file-flags ]; then
+    if [ "$mode" = launchd ] || [ "$mode" = file-flags ] || [ "$mode" = sandbox-sysctl ]; then
         ELFRUN_USER=0:0 ELFRUN_ROOT_UPPER="$out/root" "$@" "$control" &
     else
         ELFRUN_ROOT_UPPER="$out/root" "$@" "$control" &
@@ -202,6 +204,8 @@ mach|iokit|overlay|file-flags|sandbox-files|sandbox-mmap|shm|launchd)
         "$elfrun" run --instance "$control" /parent /namespace-child
     elif [ "$mode" = sandbox-mmap ]; then
         "$elfrun" run --instance "$control" /parent /sandbox-map-child
+    elif [ "$mode" = sandbox-sysctl ]; then
+        "$elfrun" run --instance "$control" /parent /sysctl-child
     elif [ "$mode" = shm ]; then
         "$elfrun" run --instance "$control" /parent /shm-child
     else

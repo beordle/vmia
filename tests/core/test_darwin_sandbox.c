@@ -41,10 +41,12 @@ static void check_admission(void) {
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
     CHECK_EQ(darwin_sandbox_name_decision(&profile, MACH_REGISTER, DARWIN_SANDBOX_NO_FILTER, ""), 1);
     bytes[16 + 2 * MACH_REGISTER] = 1;
-    bytes[16] = 2; // another operation is restricted
-    CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
+    bytes[16] = 2; // the default record never substitutes for an operation root
+    bytes[16 + 2 * DARWIN_SANDBOX_DYNAMIC_CODE_GENERATION] = 2; // guest MAP_JIT is unavailable
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    bytes[16 + 2] = 2; // unsupported appleevent-send must still be rejected
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
-    bytes[16] = 1;
+    bytes[16 + 2] = 1;
     bytes[16 + 2 * STORAGE_CLASS_MAP] = 0; // a conditional classifier is unsupported
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
     bytes[16 + 2 * STORAGE_CLASS_MAP] = 2;
@@ -89,6 +91,27 @@ static void check_admission(void) {
     CHECK_EQ(darwin_sandbox_signal_decision(&profile, DARWIN_SANDBOX_TARGET_CHILD), 0);
     CHECK_EQ(darwin_sandbox_signal_decision(&profile, 0), 1);
     bytes[NODE_OFFSET + 2] = 5; // same-sandbox requires a separate relationship
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+}
+
+static void check_sysctl_write(void) {
+    enum { OPERATIONS = 195, NODE_OFFSET = 408, SYSCTL_READ = 160 };
+    uint8_t bytes[NODE_OFFSET + sizeof(bytecode) - 24] = {0};
+    memcpy(bytes, bytecode, 16);
+    bytes[4] = OPERATIONS;
+    for (unsigned i = 0; i < OPERATIONS; ++i) bytes[16 + 2 * i] = 1;
+    bytes[16 + 2 * DARWIN_SANDBOX_SYSCTL] = 0;
+    bytes[16 + 2 * DARWIN_SANDBOX_SYSCTL_WRITE] = 0;
+    memcpy(bytes + NODE_OFFSET, bytecode + 24, sizeof(bytecode) - 24);
+    bytes[NODE_OFFSET + 1] = DARWIN_SANDBOX_SYSCTL_NAME;
+    DarwinSandboxProfile profile;
+    CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    CHECK_EQ(darwin_sandbox_name_decision(&profile, DARWIN_SANDBOX_SYSCTL_WRITE, DARWIN_SANDBOX_SYSCTL_NAME,
+                                        "svc.a"), 0);
+    CHECK_EQ(darwin_sandbox_name_decision(&profile, DARWIN_SANDBOX_SYSCTL_WRITE, DARWIN_SANDBOX_SYSCTL_NAME,
+                                        "SVC.a"), 1);
+    bytes[16 + 2 * SYSCTL_READ] = 0; // requires checks on the related Linux read paths
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
 }
 
@@ -205,6 +228,7 @@ static void check_path_groups(void) {
 
 int main(void) {
     check_admission();
+    check_sysctl_write();
     check_path();
     check_wide_alternative();
     check_byte_class();
