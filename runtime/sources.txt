@@ -66,6 +66,7 @@ core/task/pidfd.c
 core/task/signalfd.c
 core/task/vfork.c
 core/task/process_set.c
+core/task/inprocess.c
 core/task/exec_record.c
 core/task/program.c
 core/fs/filemount.c

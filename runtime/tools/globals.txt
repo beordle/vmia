@@ -30,7 +30,7 @@ core/sys_misc.c next_wd host  inotify watch descriptors, unique in this process
 core/task/clock.c offset instance  the guest clock's offset from the host's, as a snapshot restores it
 core/task/cred.c identity instance  the instance's identity
 core/task/cred.c initial instance  the credentials of the instance's identity
-core/task/vdso.c keeper host  the vDSO clock page's refresh
+core/task/vdso.c keeper host  the vDSO clock page's refresh: one guest process's page (refactor/22-single-process.md, 15.6)
 core/trace.c linux_trace_silent host  tracing settings, from the environment
 core/trace.c trace_active_mask host  tracing settings, from the environment
 core/trace.c trace_initialized host  tracing settings, from the environment
@@ -53,6 +53,7 @@ host/linux/leak_check.c forked_stack_end host  its end
 host/linux/leak_check.c forked_thread host  the thread that forked
 host/linux/process_table.c reaper host  the thread that reaps host children
 host/linux/shadow_x86_64.c banks host  the code banks, host memory of every engine space
+host/linux/shadow_x86_64.c closed_lock host  the engine spaces of guest processes that ended, which the next ones take
 host/linux/shadow_x86_64.c engine host  the engine's settings and its spaces
 host/linux/shadow_x86_64.c forks host  host forks while a bank is shared
 host/linux/shadow_x86_64.c perf_map host  perf's map of translated code
