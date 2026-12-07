@@ -17,21 +17,40 @@ static uint32_t get32(const unsigned char *in) {
     return (uint32_t)in[0] | (uint32_t)in[1] << 8 | (uint32_t)in[2] << 16 | (uint32_t)in[3] << 24;
 }
 
-void kernel_owner_encode(const KernelOwner *owner, unsigned char out[KERNEL_OWNER_SIZE]) {
-    memset(out, 0, KERNEL_OWNER_SIZE);
-    out[0] = KERNEL_OWNER_VERSION;
+static int marker_type(uint32_t type) {
+    return type == KERNEL_S_IFIFO || type == KERNEL_S_IFSOCK || type == KERNEL_S_IFLNK;
+}
+
+size_t kernel_owner_encode(const KernelOwner *owner, unsigned char out[KERNEL_OWNER_MAX]) {
+    memset(out, 0, KERNEL_OWNER_MAX);
+    uint32_t type = marker_type(owner->type) ? owner->type : 0;
+    uint32_t dir_flags = owner->dir_flags & (KERNEL_OWNER_DIR_NONLITERAL | KERNEL_OWNER_DIR_MIGRATED);
+    int v2 = type || dir_flags;
+    out[0] = v2 ? KERNEL_OWNER_VERSION_V2 : KERNEL_OWNER_VERSION;
     out[1] = (unsigned char)(owner->flags & KERNEL_OWNER_FULL_MODE);
     put32(out + 4, owner->uid);
     put32(out + 8, owner->gid);
     put32(out + 12, owner->mode & (owner->flags & KERNEL_OWNER_FULL_MODE ? 07777u : KERNEL_OWNER_SPECIAL_BITS));
+    if (!v2) return KERNEL_OWNER_SIZE;
+    put32(out + 16, type);
+    out[20] = (unsigned char)dir_flags;
+    return KERNEL_OWNER_SIZE_V2;
 }
 
 int kernel_owner_decode(const void *bytes, size_t size, KernelOwner *out) {
     const unsigned char *in = bytes;
-    if (size < KERNEL_OWNER_SIZE || in[0] != KERNEL_OWNER_VERSION) return -LINUX_EINVAL;
+    if (size < KERNEL_OWNER_SIZE) return -LINUX_EINVAL;
+    int v2 = in[0] == KERNEL_OWNER_VERSION_V2;
+    if (!v2 && in[0] != KERNEL_OWNER_VERSION) return -LINUX_EINVAL;
+    if (v2 && size < KERNEL_OWNER_SIZE_V2) return -LINUX_EINVAL;
     uint32_t flags = in[1] & KERNEL_OWNER_FULL_MODE;
     *out = (KernelOwner){.uid = get32(in + 4), .gid = get32(in + 8), .flags = flags,
                          .mode = get32(in + 12) & (flags ? 07777u : KERNEL_OWNER_SPECIAL_BITS)};
+    if (v2) {
+        uint32_t type = get32(in + 16);
+        out->type = marker_type(type) ? type : 0;
+        out->dir_flags = in[20] & (KERNEL_OWNER_DIR_NONLITERAL | KERNEL_OWNER_DIR_MIGRATED);
+    }
     return 0;
 }
 
@@ -44,6 +63,9 @@ void kernel_owner_apply(KernelStat *status, const KernelOwner *owner) {
     }
     status->uid = owner->uid;
     status->gid = owner->gid;
+    // A marker file: a plain file on the host, the guest's FIFO, socket or link.
+    if (owner->type && (status->mode & KERNEL_S_IFMT) == KERNEL_S_IFREG)
+        status->mode = (status->mode & ~(uint32_t)KERNEL_S_IFMT) | owner->type;
     uint32_t kept = owner->flags & KERNEL_OWNER_FULL_MODE ? 0 : status->mode & 0777;
     status->mode = (status->mode & ~07777u) | kept | owner->mode;
 }
@@ -53,6 +75,15 @@ int kernel_owner_record(uint32_t uid, uint32_t gid, uint32_t mode, int full_mode
     *out = (KernelOwner){.uid = uid, .gid = gid, .flags = full_mode ? KERNEL_OWNER_FULL_MODE : 0,
                          .mode = mode & (full_mode ? 07777u : KERNEL_OWNER_SPECIAL_BITS)};
     return full_mode || uid != standard->uid || gid != standard->gid || (mode & KERNEL_OWNER_SPECIAL_BITS);
+}
+
+int kernel_owner_update(const KernelOwner *current, uint32_t uid, uint32_t gid, uint32_t mode, int full_mode,
+                        KernelOwner *out) {
+    uint32_t type = current ? current->type : 0, dir_flags = current ? current->dir_flags : 0;
+    int needed = kernel_owner_record(uid, gid, mode, full_mode, out);
+    out->type = type;
+    out->dir_flags = dir_flags;
+    return needed || type || dir_flags;
 }
 
 // ---- The owner cache (owner.h) --------------------------------------------------------------------
