@@ -28,8 +28,6 @@ typedef struct HostThread {
     // (kernel_signal_deliver). Returns at once. Async-signal-safe. Optional: without it, a thread
     // takes its signals when its current system call ends.
     void (*interrupt)(struct KernelTask *task);
-    // Optional: park for a debugger while retaining an in-progress guest wait.
-    void (*debug_stop)(struct KernelTask *task);
     // Optional. Makes the host system call `number` (the host's own numbering) with `args` for
     // `task`, the calling thread, so that an interrupt (above) ends it with EINTR wherever it
     // comes: while it sleeps, or before it has begun to. Returns what the call returns, a

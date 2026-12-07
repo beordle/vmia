@@ -105,6 +105,26 @@ void kernel_lock_acquire(KernelTask *task, KernelLockClass cls) {
     task->locks_held = held | missing;
 }
 
+unsigned kernel_lock_widen(KernelTask *task, KernelLockClass cls) {
+    KernelLocks *locks = locks_of(task);
+    unsigned held = task->locks_held;
+    if (task->block_depth) lock_bug("widen while blocked", held, cls);
+    if (!(class_locks(locks->mode, cls) & ~held)) return held;
+    task->locks_held = 0;
+    drop(locks, held);
+    kernel_lock_acquire(task, cls);
+    return held;
+}
+
+void kernel_lock_narrow(KernelTask *task, unsigned held) {
+    KernelLocks *locks = locks_of(task);
+    if (task->block_depth) lock_bug("narrow while blocked", task->locks_held, held);
+    if (task->locks_held == held) return;
+    drop(locks, task->locks_held);
+    take(locks, held);
+    task->locks_held = held;
+}
+
 int kernel_lock_files_shared(const KernelTask *task) {
     return task && (task->locks_held & KERNEL_HELD_FILES_READ) && !(task->locks_held & KERNEL_HELD_FILES);
 }

@@ -561,8 +561,8 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     if (call.number == 221 && result.value == 0 && !result.seccomp_blocked) {
         pc = thread->start_pc;
     } else {
-        kernel_syscall_exit(task, call.number, result.value);
-        kernel_signal_park(task, &regs); // the process is frozen (kernel_signal_freeze)
+        if (kernel_syscall_exit(task, call.number, result.value))
+            kernel_signal_park(task, &regs); // the process is frozen (kernel_signal_freeze)
         task->regs = NULL;
         pc = aarch64_shadow_load_context(arch_state, &regs);
     }
@@ -639,7 +639,8 @@ static const WindowsInstanceMember instance_member = {
 // restore_guest). NULL, or what failed.
 static const char *open_process(const WindowsWorkerOptions *options) {
     win_engine.process = (KernelProcess){
-        .machine = GUEST_AARCH64, .abi = &guest_abi_aarch64, .memory = &win_engine.image.memory};
+        .machine = GUEST_AARCH64, .abi = &guest_abi_aarch64, .memory = &win_engine.image.memory,
+        .guest_host = &win_guest_host};
     win_engine.process.locks.host = &win_arm64_hooks; // KERNEL_LOCKS_HOST: win_engine.lock
     if (windows_instance_open(&win_engine.instance, options->instance, options->broker, &instance_member,
                               &win_arm64_hooks))
@@ -748,6 +749,7 @@ static int restore_guest(const WindowsWorkerOptions *options) {
         __atomic_store_n(&thread->host, native, __ATOMIC_RELEASE);
         kernel_task_link(&thread->guest.task);
     }
+    windows_instance_receive(&win_engine.instance, &win_engine.process); // what was sent before too
     kernel_snapshot_threads_release(&restoring);
     return run_main_thread(main_thread, options);
 }
@@ -781,6 +783,7 @@ static int start_guest(const WindowsWorkerOptions *options) {
     if (windows_instance_join(&win_engine.instance, &main_thread->guest.task, 0, &win_engine.program.exec))
         return reject("cannot add the process to its instance");
     windows_threads_start(&main_thread->guest, &win_engine.process);
+    windows_instance_receive(&win_engine.instance, &win_engine.process);
     set_entry_state(main_thread, entry, sp);
     return run_main_thread(main_thread, options);
 }

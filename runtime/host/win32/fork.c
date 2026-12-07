@@ -11,12 +11,15 @@
 #include <string.h>
 #include <wchar.h>
 
-// The memory's parts: the reservations ({base, size} pairs), the regions (the stack first), and
-// one part per readable private region, in the regions' order, with what it holds. A shared
-// region is a view the child maps again (host/win32/memory.h), not a copy. A region the guest
-// keeps from its children (MADV_DONTFORK) is not in the child, and one it has them get zeroed
-// (MADV_WIPEONFORK) is new memory there, with no contents part.
-enum { RESERVATIONS = 0x10001, REGIONS = 0x10002, CONTENTS = 0x10003 };
+// The memory's parts: the reservations ({base, size} pairs), the regions (the stack first), one
+// part per readable private region, in the regions' order, with what it holds, and one per private
+// region the guest may not read (PROT_NONE), with what it holds all the same, as Linux's fork
+// copies every private page: only its committed runs ({offset, size} and their bytes), since its
+// pages that were never committed read as zero, and a PROT_NONE reservation may be gigabytes of
+// them. A shared region is a view the child maps again (host/win32/memory.h), not a copy. A region
+// the guest keeps from its children (MADV_DONTFORK) is not in the child, and one it has them get
+// zeroed (MADV_WIPEONFORK) is new memory there, with no contents part.
+enum { RESERVATIONS = 0x10001, REGIONS = 0x10002, CONTENTS = 0x10003, HIDDEN = 0x10004 };
 
 // A private region of the child: memory it reserves and commits itself.
 static int private(GuestRegion region) { return region.size && !(region.permissions & GUEST_SHARED); }
@@ -26,7 +29,12 @@ static int copied(GuestRegion region) {
     return private(region) && (region.permissions & (GUEST_READ | GUEST_WIPEONFORK)) == GUEST_READ;
 }
 
-static const char MAGIC[] = "ELFFORK2"; // the header holds its 8 characters, not the NUL
+// A region of the child whose contents are the parent's although the guest may not read them.
+static int hidden(GuestRegion region) {
+    return private(region) && !(region.permissions & (GUEST_READ | GUEST_WIPEONFORK));
+}
+
+static const char MAGIC[] = "ELFFORK3"; // the header holds its 8 characters, not the NUL
 
 enum { FORK_UNSANDBOXED = 1 };
 
@@ -141,6 +149,60 @@ static int add_reservations(const GuestMemory *memory, uint64_t (**list)[2], siz
     return 0;
 }
 
+// Each committed run of [start, start + size): `visit` with its offset in the range and its size.
+static int each_committed(uint64_t start, uint64_t size, int (*visit)(void *context, uint64_t offset, uint64_t size),
+                          void *context) {
+    for (uint64_t at = start; at < start + size;) {
+        MEMORY_BASIC_INFORMATION run;
+        if (!VirtualQuery((void *)(uintptr_t)at, &run, sizeof(run))) return -LINUX_EFAULT;
+        uint64_t end = (uint64_t)(uintptr_t)run.BaseAddress + run.RegionSize;
+        if (end > start + size) end = start + size;
+        if (run.State == MEM_COMMIT) {
+            int error = visit(context, at - start, end - at);
+            if (error) return error;
+        }
+        at = end;
+    }
+    return 0;
+}
+
+static int count_run(void *context, uint64_t offset, uint64_t size) {
+    (void)offset;
+    *(uint64_t *)context += 2 * sizeof(uint64_t) + size;
+    return 0;
+}
+
+typedef struct {
+    const GuestRegion *region;
+    unsigned char *out;
+    size_t left;
+} HiddenCopy;
+
+// A committed run of a region the guest may not read, readable for the copy (the parent's
+// threads wait for the fork), then as it was.
+static int copy_run(void *context, uint64_t offset, uint64_t size) {
+    HiddenCopy *copy = context;
+    if (copy->left < 2 * sizeof(uint64_t) + size) return -LINUX_EAGAIN; // it changed since it was counted
+    uint64_t record[2] = {offset, size};
+    memcpy(copy->out, record, sizeof(record));
+    void *address = (void *)(uintptr_t)(copy->region->start.value + offset);
+    DWORD previous, ignored;
+    if (!VirtualProtect(address, (size_t)size, PAGE_READONLY, &previous)) return -LINUX_EFAULT;
+    memcpy(copy->out + sizeof(record), address, (size_t)size);
+    VirtualProtect(address, (size_t)size, previous, &ignored);
+    copy->out += sizeof(record) + size;
+    copy->left -= sizeof(record) + size;
+    return 0;
+}
+
+static int prepare_hidden(void *out, const void *context, size_t size, uint32_t pid) {
+    (void)pid;
+    const GuestRegion *region = context;
+    HiddenCopy copy = {.region = region, .out = out, .left = size};
+    int error = each_committed(region->start.value, region->size, copy_run, &copy);
+    return error ? error : copy.left ? -LINUX_EAGAIN : 0;
+}
+
 int windows_snapshot_add_memory(WindowsSnapshot *snapshot, const GuestMemory *memory) {
     size_t count = memory->region_count + 1;
     GuestRegion *regions = malloc(count * sizeof(*regions));
@@ -167,21 +229,37 @@ int windows_snapshot_add_memory(WindowsSnapshot *snapshot, const GuestMemory *me
     if (!error) error = add_part(snapshot, REGIONS, regions, count * sizeof(*regions), regions);
     else free(regions);
     // A region's contents where the host has them: in a guest window, in pieces the region may span
-    // (a chunked window's), which a copy puts together.
+    // (a chunked window's), which a copy puts together. The parts follow the regions' order, which
+    // the child reads them in.
     const GuestWindow *window = memory->window;
     for (size_t index = 0; !error && index < count; ++index) {
-        if (!copied(regions[index])) continue;
         uint64_t start = regions[index].start.value, size = regions[index].size;
-        if (!window || guest_window_piece(window, start, size) == size) {
-            error = add_part(snapshot, CONTENTS, guest_memory_data(memory, start), (size_t)size, NULL);
-            continue;
+        if (copied(regions[index])) {
+            if (!window || guest_window_piece(window, start, size) == size) {
+                error = add_part(snapshot, CONTENTS, guest_memory_data(memory, start), (size_t)size, NULL);
+                continue;
+            }
+            unsigned char *copy = malloc((size_t)size);
+            if (!copy || guest_copy_in(memory, start, copy, (size_t)size)) {
+                free(copy);
+                return -LINUX_ENOMEM;
+            }
+            error = add_part(snapshot, CONTENTS, copy, (size_t)size, copy);
+        } else if (hidden(regions[index])) {
+            // Pages the guest may not read, which the parent's host still has: found at the
+            // guest's addresses (VirtualQuery). In a guest window an empty part, and the child gets
+            // them zeroed (22-single-process.md, section 16). `regions` is the REGIONS part's,
+            // which lives as long as the snapshot.
+            uint64_t hidden_size = 0;
+            if (window) {
+                error = add_part(snapshot, HIDDEN, &regions[index], 0, NULL);
+                continue;
+            }
+            error = each_committed(start, size, count_run, &hidden_size);
+            if (!error && hidden_size > SIZE_MAX) error = -LINUX_ENOMEM;
+            if (!error) error = add_part(snapshot, HIDDEN, &regions[index], (size_t)hidden_size, NULL);
+            if (!error) snapshot->parts[snapshot->count - 1].prepare = prepare_hidden;
         }
-        unsigned char *copy = malloc((size_t)size);
-        if (!copy || guest_copy_in(memory, start, copy, (size_t)size)) {
-            free(copy);
-            return -LINUX_ENOMEM;
-        }
-        error = add_part(snapshot, CONTENTS, copy, (size_t)size, copy);
     }
     return error;
 }
@@ -360,9 +438,35 @@ int windows_snapshot_restore_memory(const WindowsSnapshotView *view, GuestMemory
     GuestRegion *copy = malloc(count * sizeof(*copy));
     if (!copy) return -1;
     memcpy(copy, regions, count * sizeof(*copy));
-    const unsigned char *contents = NULL;
+    const unsigned char *contents = NULL, *runs = NULL;
     for (size_t index = 0; index < count; ++index) {
         GuestRegion region = copy[index];
+        if (hidden(region)) {
+            // Its committed runs again, with what they held, and no access, as in the parent.
+            size_t size;
+            runs = next_part(view, runs, HIDDEN, &size);
+            if (!runs) {
+                free(copy);
+                return -1;
+            }
+            for (size_t at = 0; at + 2 * sizeof(uint64_t) <= size;) {
+                uint64_t record[2];
+                memcpy(record, runs + at, sizeof(record));
+                at += sizeof(record);
+                if (record[0] > region.size || record[1] > region.size - record[0] || record[1] > size - at ||
+                    windows_commit(memory, region.start.value + record[0], record[1], PAGE_READWRITE)) {
+                    free(copy);
+                    return -1;
+                }
+                memcpy(guest_memory_data(memory, region.start.value + record[0]), runs + at, (size_t)record[1]);
+                at += (size_t)record[1];
+                if (windows_commit(memory, region.start.value + record[0], record[1], protection(region.permissions))) {
+                    free(copy);
+                    return -1;
+                }
+            }
+            continue;
+        }
         if (!private(region) || !(region.permissions & GUEST_READ)) continue;
         if (!copied(region)) { // MADV_WIPEONFORK: new memory, which reads as zero
             if (windows_commit(memory, region.start.value, (size_t)region.size, protection(region.permissions))) {

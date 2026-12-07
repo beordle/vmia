@@ -178,9 +178,9 @@ enum {
 // ASLR puts it) with its brk heap right after it, and its libraries, thread stacks and other
 // mappings higher still, top-down from below the stack.
 static const uint64_t GUEST_BASE = 0x10000; // the usual vm.mmap_min_addr
-// A guest window's (ELFRUN_WINDOW): a linear one's size, the most its addresses reach; a chunked
-// one's arena (where what the kernel places goes, ELFRUN_WINDOW_ARENA in GiB) and the size of its
-// chunks (2^ELFRUN_WINDOW_SHIFT bytes).
+// A guest window's (--debug window): a linear one's size, the most its addresses reach; a chunked
+// one's arena (where what the kernel places goes) and the size of its chunks (2^WINDOW_SHIFT
+// bytes), unless the switch names others.
 static const uint64_t WINDOW_BYTES = UINT64_C(64) << 30;
 static const unsigned WINDOW_SHIFT = 30;
 
@@ -295,7 +295,7 @@ static struct {
     // (host/linux/signals.h).
     LinuxProcessHost process_host;
     LinuxSignalsHost signals;
-    // ELFRUN_WINDOW: the guest windows' kind (WINDOW_NONE: none), and a chunked one's arena and chunk
+    // --debug window: the guest windows' kind (WINDOW_NONE: none), and a chunked one's arena and chunk
     // size. With a window, a fork or a vfork child's execve makes a guest process in this host
     // process (`multi`), each in a window of its own, all of them in `set`
     // (refactor/22-single-process.md, section 15).
@@ -1027,7 +1027,7 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
 
 // ---- Guest processes in this host process (refactor/22-single-process.md, section 15) ----------
 //
-// With guest windows (ELFRUN_WINDOW), a fork makes the child in this host process, and a vfork
+// With guest windows (--debug window), a fork makes the child in this host process, and a vfork
 // child's execve starts its program in a new guest process here: core does it
 // (core/task/inprocess.h), with what this worker gives it (inprocess_ops): a WorkerProcess with a
 // window of its own and the engine of it, the engine's fork of a thread, the program's load, a host
@@ -1038,7 +1038,7 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
 
 static int ends_alone(const WorkerProcess *self) { return kernel_inprocess_ends_alone(worker.inprocess, &self->process); }
 
-// A window of the kind the first process has (ELFRUN_WINDOW), for `self`. 0 or a negative errno.
+// A window of the kind the first process has (--debug window), for `self`. 0 or a negative errno.
 static int open_window(WorkerProcess *self) {
     if (worker.window == WINDOW_LINEAR)
         return linux_memory_init_window(&self->space, guest_abi_x86_64.page_size, GUEST_BASE, WINDOW_BYTES,
@@ -1287,6 +1287,9 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_MSYNC: return linux_memory_sync(&self->space, args[0], args[1], args[2]);
     case GUEST_BRK: return (int64_t)linux_memory_brk(&self->space, args[0]);
     case GUEST_ARCH_PRCTL: return worker.engine->arch_prctl(thread, args[0], args[1]);
+    case GUEST_THREAD_BASES:
+        worker.engine->thread_bases(thread, (int)args[0], (uint64_t *)(uintptr_t)args[1]);
+        return 0;
     case GUEST_SET_TID_ADDRESS: // core/ answers with the guest tid
         thread->clear_child_tid = args[0];
         return 0;
@@ -1346,8 +1349,7 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
         }
         result = (GuestSyscallResult){.value = finish_vfork(task, pid)};
     }
-    if (!result.exited) {
-        kernel_syscall_exit(task, call->number, result.value);
+    if (!result.exited && kernel_syscall_exit(task, call->number, result.value)) {
         if (kernel_vfork_killed(task->process)) end_killed_vfork(task, call->regs);
         kernel_signal_park(task, call->regs); // a snapshot is being taken (take_snapshot)
         // A signal's default action ended this guest process alone (kernel_process_end_apply).
@@ -2035,7 +2037,8 @@ static WorkerProcess *make_process(void) {
     WorkerProcess *self = calloc(1, sizeof(*self));
     if (!self) return NULL;
     self->process = (KernelProcess){
-        .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .host = &linux_host_system, .memory = &self->space.memory};
+        .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .host = &linux_host_system, .memory = &self->space.memory,
+        .guest_host = &self->host};
     kernel_locks_init(&self->process.locks, KERNEL_LOCKS_FINE);
     self->host = (GuestHost){.files = &self->files, .usage = usage, .events = &host_events,
                              .kernel_files = &self->kernel_files, .operation = operation, .clone_fs_vfork = 1,
@@ -2059,6 +2062,8 @@ static WorkerProcess *new_process(void) {
 
 const DebugOptionInfo linux_worker_debug_options[] = {
     {"test-hooks", NULL, "for tests: the guest may ask for a descriptor's host handle"},
+    {"window", "linear|chunked[:ARENA_GIB[:SHIFT]]", "an experiment: each guest process's memory in a guest window"},
+    {"window-fork", "host|inprocess", "with --debug window: a fork as the host's (for comparison), or in this host process"},
     {NULL, NULL, NULL},
 };
 
@@ -2109,6 +2114,41 @@ static const char *translation_cache(const RunSpec *spec, char *out, size_t size
     return snprintf(out, size, "%s/cache/translations", spec->state_dir) < (int)size ? out : NULL;
 }
 
+// The guest's address space. With --debug window, an experiment (refactor/22-single-process.md):
+// the process's memory in a guest window (arch/window.h), as a host process that holds several
+// guest processes keeps each. linear: one window of WINDOW_BYTES; chunked: a chunked window, the
+// whole of the guest's address space, whose arena (in GiB) and chunk size (a power of two) the
+// switch may name: chunked:ARENA_GIB[:SHIFT].
+// --debug window=linear|chunked[:ARENA_GIB[:SHIFT]], an experiment (refactor/22-single-process.md):
+// every guest process's memory in a guest window of its own (arch/window.h), the windows' kind and a
+// chunked one's arena and chunk size into `worker`. --debug window-fork=host keeps the host's fork
+// for comparison; else a fork makes a guest process in this host process.
+static void parse_window(void) {
+    const char *window = debug_option("window");
+    if (!window) return;
+    if (!strcmp(window, "linear")) {
+        worker.window = WINDOW_LINEAR;
+        return;
+    }
+    uint64_t arena_gib = WINDOW_BYTES >> 30;
+    unsigned long long shift = WINDOW_SHIFT;
+    const char *rest = !strncmp(window, "chunked", 7) ? window + 7 : NULL;
+    char *end = NULL;
+    if (rest && *rest == ':') {
+        arena_gib = strtoull(rest + 1, &end, 10);
+        rest = end != rest + 1 && arena_gib && arena_gib < (UINT64_C(1) << 17) ? end : NULL;
+    }
+    if (rest && *rest == ':') {
+        shift = strtoull(rest + 1, &end, 10);
+        rest = end != rest + 1 && shift >= 21 && shift <= 40 ? end : NULL;
+    }
+    if (!rest || *rest)
+        fail_setting("--debug window", "expected linear, chunked, chunked:ARENA_GIB or chunked:ARENA_GIB:SHIFT (21 to 40)");
+    worker.window = WINDOW_CHUNKED;
+    worker.window_arena = arena_gib << 30;
+    worker.window_shift = (unsigned)shift;
+}
+
 int instance_run(const RunSpec *spec) {
     int restore = spec->restore != NULL;
     worker.spec = spec;
@@ -2122,20 +2162,10 @@ int instance_run(const RunSpec *spec) {
     const char *page_error = guest_abi_check_host_page(&guest_abi_x86_64, (size_t)sysconf(_SC_PAGESIZE));
     if (page_error) fail(page_error);
     WorkerProcess *self = new_process();
-    // ELFRUN_WINDOW, an experiment (refactor/22-single-process.md): the process's memory in a guest
-    // window (arch/window.h), as a host process that holds several guest processes keeps each. 1 or
-    // chunked: a chunked window, the whole of the guest's address space; linear: one of WINDOW_BYTES.
-    // With one, a fork makes a guest process in this host process (ELFRUN_WINDOW_FORK=host: a host
-    // fork still, for comparison).
-    const char *window = getenv("ELFRUN_WINDOW");
-    if (window && !strcmp(window, "linear")) worker.window = WINDOW_LINEAR;
-    else if (window && (!strcmp(window, "1") || !strcmp(window, "chunked"))) worker.window = WINDOW_CHUNKED;
-    if (worker.window == WINDOW_CHUNKED) {
-        const char *arena = getenv("ELFRUN_WINDOW_ARENA"), *shift = getenv("ELFRUN_WINDOW_SHIFT");
-        worker.window_arena = arena ? strtoull(arena, NULL, 10) << 30 : WINDOW_BYTES;
-        worker.window_shift = shift ? (unsigned)atoi(shift) : WINDOW_SHIFT;
-    }
-    const char *fork_kind = getenv("ELFRUN_WINDOW_FORK");
+    parse_window();
+    const char *fork_kind = debug_option("window-fork");
+    if (fork_kind && strcmp(fork_kind, "host") && strcmp(fork_kind, "inprocess"))
+        fail_setting("--debug window-fork", "expected host or inprocess");
     worker.multi = worker.window != WINDOW_NONE && !restore && !(fork_kind && !strcmp(fork_kind, "host"));
     if (worker.window != WINDOW_NONE) {
         if (open_window(self)) fail("cannot reserve the guest window");

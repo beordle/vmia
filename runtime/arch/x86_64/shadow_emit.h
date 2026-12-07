@@ -322,14 +322,21 @@ typedef struct X86InsnBoundary {
 
 // A host instruction past the start of a guest instruction's translation that accesses the
 // guest's memory for it (the operand of an fs: or gs: access, a far RIP-relative one, the target
-// of `call [mem]` or `jmp [mem]`), where the translation has guest registers set aside: a fault
-// there is the guest instruction's, with these registers put back. guest RSP = host RSP +
-// rsp_adjust; each restore is a guest register whose value waits at [host RSP + disp] or, with
-// in_stage, in X86ThreadState.stage[disp]. A fault at the start of a translation needs none.
-enum { X86_MAX_BLOCK_FIXUPS = 2 * X86_MAX_BLOCK_INSNS, X86_FIXUP_RESTORES = 2 };
+// of `call [mem]` or `jmp [mem]`, and in a guest window whatever window.c emits around one), where
+// the translation has guest registers set aside: a fault there is the guest instruction's, with
+// these registers put back. The restores go in order, each on the registers as the ones before
+// left them (RSP the host's, as the machine had it); then guest RSP = host RSP + rsp_adjust. A fault
+// at the start of a translation needs none.
+enum { X86_MAX_BLOCK_FIXUPS = 2 * X86_MAX_BLOCK_INSNS, X86_FIXUP_RESTORES = 4 };
+typedef enum {
+    X86_RESTORE_STACK, // reg = [RSP + disp]
+    X86_RESTORE_STAGE, // reg = X86ThreadState.stage[disp]
+    X86_RESTORE_LESS,  // reg -= register disp: a guest address that was made a host one by adding it
+    X86_RESTORE_COPY,  // reg = register disp, which kept it
+} X86RestoreKind;
 typedef struct {
     uint8_t reg; // 0 rax ... 15 r15
-    uint8_t in_stage;
+    uint8_t kind; // X86RestoreKind
     int32_t disp;
 } X86FixupRestore;
 typedef struct X86FaultFixup {

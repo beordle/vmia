@@ -99,12 +99,6 @@ static void emit_store_mem_disp8(X86Emit *e, unsigned base, int8_t disp8, unsign
     eb(e, (uint8_t)disp8);
 }
 
-static void emit_movabs(X86Emit *e, unsigned reg, uint64_t val) {
-    eb(e, 0x48u | (reg >> 3));
-    eb(e, 0xb8u | (reg & 7u));
-    eu64(e, val);
-}
-
 static void emit_jmp_abs_via_disp_tramp(X86Emit *e, uintptr_t target) {
     int64_t cur_next = (int64_t)(e->shadow_base + e->len + 5);
     int64_t delta = (int64_t)target - cur_next;
@@ -914,7 +908,7 @@ static void emit_lea_add(X86Emit *e, unsigned dst, unsigned reg) {
 // [base]: its whole address is in the register. `base` comes from pick_free_tmp, so it is r8 to
 // r15 only when can_use_r8_r15. A REX byte the CPU ignored among the legacy prefixes is left out:
 // right before the opcode it would count.
-static void emit_insn_with_base(X86Emit *e, const unsigned char *raw, const X86Decoded *d, unsigned base) {
+void x86_emit_with_base(X86Emit *e, const unsigned char *raw, const X86Decoded *d, unsigned base) {
     if (e->window == X86_WINDOW_LINEAR) eb(e, 0x65u); // the address in `base` is the guest's
     // A chunked window's `base` holds a whole host address: a 32-bit address size would cut it.
     int whole = x86_window_by_delta(e);
@@ -1087,8 +1081,9 @@ static void emit_scratch_restore(X86Emit *e, const Scratch *s, int32_t rsp_moved
 // tmp2 is back (emit_scratch_restore2) or was never taken: only tmp is set aside.
 static void emit_scratch_fixup(X86Emit *e, const Scratch *s, int with_tmp2) {
     X86FaultFixup *f = emit_fixup(e, s->lowered);
-    fixup_restore(f, s->tmp, s->in_state, s->in_state ? 0 : -s->below);
-    if (with_tmp2) fixup_restore(f, (unsigned)s->tmp2, s->in_state, s->in_state ? 1 : 8 - s->below);
+    fixup_restore(f, s->tmp, s->in_state ? X86_RESTORE_STAGE : X86_RESTORE_STACK, s->in_state ? 0 : -s->below);
+    if (with_tmp2)
+        fixup_restore(f, (unsigned)s->tmp2, s->in_state ? X86_RESTORE_STAGE : X86_RESTORE_STACK, s->in_state ? 1 : 8 - s->below);
 }
 
 // Rewrites an instruction whose operand has an FS or GS prefix to use the guest's base,
@@ -1164,7 +1159,7 @@ static void emit_segment_rewritten(X86Emit *e, const unsigned char *raw, const X
         emit_scratch_restore2(e, &s);
     }
     emit_scratch_fixup(e, &s, 0);
-    emit_insn_with_base(e, raw, d, tmp);
+    x86_emit_with_base(e, raw, d, tmp);
     emit_scratch_restore(e, &s, rsp_change(d));
 }
 
@@ -1198,7 +1193,7 @@ void x86_emit_chunked_operand(X86Emit *e, const unsigned char *raw, const X86Dec
             eu32(e, (uint32_t)(int32_t)target);
         }
         emit_scratch_fixup(e, &s, 0);
-        emit_insn_with_base(e, raw, d, tmp);
+        x86_emit_with_base(e, raw, d, tmp);
         emit_scratch_restore(e, &s, rsp_change(d));
         return;
     }
@@ -1221,7 +1216,7 @@ void x86_emit_chunked_operand(X86Emit *e, const unsigned char *raw, const X86Dec
             emit_scratch_fixup(e, &s, 0);
             x86_window_chunk_entry(e, tmp, (uint64_t)(int64_t)disp32);
             emit_scratch_fixup(e, &s, 0);
-            emit_insn_with_base(e, raw, d, tmp);
+            x86_emit_with_base(e, raw, d, tmp);
         }
         emit_scratch_restore(e, &s, rsp_change(d));
         return;
@@ -1236,7 +1231,7 @@ void x86_emit_chunked_operand(X86Emit *e, const unsigned char *raw, const X86Dec
     if (base >= 0) emit_lea_add(e, tmp, (unsigned)base);
     emit_scratch_restore2(e, &s);
     emit_scratch_fixup(e, &s, 0);
-    emit_insn_with_base(e, raw, d, tmp);
+    x86_emit_with_base(e, raw, d, tmp);
     emit_scratch_restore(e, &s, rsp_change(d));
 }
 
@@ -1255,14 +1250,14 @@ static void emit_far_rip_rel(X86Emit *e, const unsigned char *raw, const X86Deco
                       (d->map == 1 && (d->opcode == 0xb6u || d->opcode == 0xb7u || d->opcode == 0xbeu || d->opcode == 0xbfu)));
     if (whole_load && modrm_reg(d) != 4) {
         emit_movabs(e, modrm_reg(d), target);
-        emit_insn_with_base(e, raw, d, modrm_reg(d));
+        x86_emit_with_base(e, raw, d, modrm_reg(d));
         return;
     }
     unsigned tmp = pick_free_tmp(named_gprs(d), can_use_r8_r15(d));
     Scratch s = emit_scratch_save(e, d, tmp, -1, 0);
     emit_movabs(e, tmp, target);
     emit_scratch_fixup(e, &s, 0);
-    emit_insn_with_base(e, raw, d, tmp);
+    x86_emit_with_base(e, raw, d, tmp);
     emit_scratch_restore(e, &s, rsp_change(d));
 }
 
@@ -1290,12 +1285,12 @@ static void emit_indirect_target(X86Emit *e, const unsigned char *raw, const X86
         emit_mov_rr(e, reg, held);
         x86_window_chunk_index(e, reg);
         X86FaultFixup *f = emit_fixup(e, lowered);
-        fixup_restore(f, reg, 0, saved_disp);
-        fixup_restore(f, held, 0, held_disp);
+        fixup_restore(f, reg, X86_RESTORE_STACK, saved_disp);
+        fixup_restore(f, held, X86_RESTORE_STACK, held_disp);
         x86_window_chunk_load(e, reg, 0);
         f = emit_fixup(e, lowered);
-        fixup_restore(f, reg, 0, saved_disp);
-        fixup_restore(f, held, 0, held_disp);
+        fixup_restore(f, reg, X86_RESTORE_STACK, saved_disp);
+        fixup_restore(f, held, X86_RESTORE_STACK, held_disp);
         // mov reg, [held + reg]
         eb(e, (uint8_t)(0x48u | (reg >> 3) << 2 | (reg >> 3) << 1 | held >> 3));
         eb(e, 0x8bu);
@@ -1305,7 +1300,7 @@ static void emit_indirect_target(X86Emit *e, const unsigned char *raw, const X86
         emit_load_rsp(e, held, held_disp);
         return;
     }
-    if (mod != 3) fixup_restore(emit_fixup(e, lowered), reg, 0, saved_disp); // see the last movabs below
+    if (mod != 3) fixup_restore(emit_fixup(e, lowered), reg, X86_RESTORE_STACK, saved_disp); // see the last movabs below
     if (d->is_rip_rel) {
         int32_t disp32;
         memcpy(&disp32, raw + d->disp_pos, 4);
@@ -2159,11 +2154,11 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             if (to_staging <= 0) {
                 emit_move_rsp(&e, to_staging);
                 emit_store_rsp(&e, reg, slot);
-                if (!pop_extra) fixup_restore(emit_fixup(&e, -to_staging), reg, 0, slot);
+                if (!pop_extra) fixup_restore(emit_fixup(&e, -to_staging), reg, X86_RESTORE_STACK, slot);
                 emit_load_rsp(&e, reg, -to_staging); // the return address
             } else {
                 emit_store_rsp(&e, reg, to_staging + slot);
-                if (!pop_extra) fixup_restore(emit_fixup(&e, 0), reg, 0, to_staging + slot);
+                if (!pop_extra) fixup_restore(emit_fixup(&e, 0), reg, X86_RESTORE_STACK, to_staging + slot);
                 emit_load_rsp(&e, reg, 0);
                 emit_move_rsp(&e, to_staging);
             }

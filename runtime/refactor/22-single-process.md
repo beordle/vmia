@@ -386,7 +386,9 @@ strace 显示每个新线程在 `gettid` 和 `sigaltstack` 之间有约 221 µs 
 
 决定性的数字：Windows x64 只能用寄存器变体，`cpu.interp` +41%、`cpu.py-calls` +20%（`reg`）到 +60%（`regmask`），两轮测量一致；能用段前缀的 Linux 不需要窗口；Windows 上要省的 26–70 ms 每次 fork，20 加 worker 池能在不加每条指令代价的情况下拿到大部分。
 
-## 13. 实现现状：Linux x86-64 上的窗口实验（`ELFRUN_WINDOW=1`）
+## 13. 实现现状：Linux x86-64 上的窗口实验（`--debug window`）
+
+打开方式是调试开关 `vmia run --debug window=linear|chunked[:ARENA_GIB[:SHIFT]]`（`worker/linux_x86_64.c` 的 `init_memory`；起初是 `ELFRUN_WINDOW`、`ELFRUN_WINDOW_ARENA`、`ELFRUN_WINDOW_SHIFT` 三个环境变量，按 [31-cli.md](31-cli.md) 收成了开关）。`linear` 是第 13 节的线性窗口，`chunked` 是第 14 节的分块窗口，可以给 arena 的大小（GiB）和块大小（2 的幂，21 到 40）。两种都能跑 Alpine 的 musl busybox 和 glibc 的程序。
 
 目标变了：单进程最终是为 iOS arm64（不能 fork、不能建进程）准备的。先在 Linux x86-64 上把窗口这条路走通，验证的东西（契约、内存提供者、引擎边界、worker 的指针换算）大部分和架构无关，arm64 只换翻译器那一层。实现是实验性的、默认关闭，普通模式的翻译输出逐字节不变（`tests/arch/x86_64/test_digest.c`）。
 
@@ -396,7 +398,18 @@ strace 显示每个新线程在 `gettid` 和 `sigaltstack` 之间有约 221 µs 
 - **内存提供者**（`host/linux/window_memory.c`；macOS 是 `host/darwin/window_memory.c`，预留用 `mach_vm_map`，表页换入用带 `VM_FLAGS_OVERWRITE` 的 `mach_vm_remap`）：一次预留整个窗口（`PROT_NONE`、`MAP_NORESERVE`），guest 的映射用 `MAP_FIXED` 放进去，解除映射时重新预留。建表和落点是两边共用的 `core/mm/guest_window.{h,c}`，宿主只给 `GuestWindowHost` 的几个原语。`GuestMemory` 的固定区间覆盖整个窗口，`guest_memory_data` 就是 `base + g`。
 - **worker**：交给宿主内核的 guest 指针（futex、nanosleep、getrandom 等直通调用）在一处换成宿主地址；线程的 `clear_child_tid` 等记录一律存 guest 地址，用的时候才换算。
 
-x86-64 的翻译器（`arch/x86_64/window.c`）：GS 基址是窗口基址，guest 的内存操作数加 `gs:`；RIP 相对的变成绝对 disp32，超出 disp32 的经寄存器（`X86_WINDOW_FAR`）。RSP 当值读写时用 `rdgsbase`、`not`、`lea` 换算，不动标志位。RSP 对自己的 64 位算术（`add/sub/and rsp`、`lea rsp,[rsp+index+disp]`）直接在宿主地址上做；更窄的形式（`add esp,8`、`lea esp,[rsp+8]`、`lea rsp,[esp+8]`）会截掉宿主地址的高位，改为在借用寄存器里对 guest 的 RSP 做，再设回 RSP。（原来 `lea rsp,[rsp+disp]` 走了"用值设 RSP"的路：借用寄存器装 guest 的 RSP，但 LEA 的基址仍是宿主的 RSP，结果是宿主地址又加了一次基址，栈指针落到窗口外，bash 直接 exec python3 时 SIGBUS。）线程状态改经 FS 的 initial-exec TLS 找（`x86_window_state_offset`）。32 位代码、带 `67` 的串指令和 16 位 `ENTER` 仍然是 SIGILL。
+x86-64 的翻译器（`arch/x86_64/window.c`）：GS 基址是窗口基址，guest 的内存操作数加 `gs:`；RIP 相对的变成绝对 disp32，超出 disp32 的经寄存器（`X86_WINDOW_FAR`）。RSP 当值读写时用 `rdgsbase`、`not`、`lea` 换算，不动标志位；同一条指令的内存操作数是超出 disp32 的 RIP 相对地址时（musl 的动态链接器把栈指针存进全局变量：`mov [rip+X], rsp`，库装在 64 GiB 附近），借来存放 `~base` 的寄存器先当地址用，再换回 `~base`。RSP 对自己的 64 位算术（`add/sub/and rsp`、`lea rsp,[rsp+index+disp]`）直接在宿主地址上做；更窄的形式（`add esp,8`、`lea esp,[rsp+8]`、`lea rsp,[esp+8]`）会截掉宿主地址的高位，改为在借用寄存器里对 guest 的 RSP 做，再设回 RSP。（原来 `lea rsp,[rsp+disp]` 走了"用值设 RSP"的路：借用寄存器装 guest 的 RSP，但 LEA 的基址仍是宿主的 RSP，结果是宿主地址又加了一次基址，栈指针落到窗口外，bash 直接 exec python3 时 SIGBUS。）线程状态改经 FS 的 initial-exec TLS 找（`x86_window_state_offset`）。32 位代码、带 `67` 的串指令和 16 位 `ENTER` 仍然是 SIGILL。
+
+**故障的精确性**（契约见 `arch/window.h` 的"Faults are the guest instruction's"）。窗口里的故障要像普通模式一样是 guest 指令自己的：guest 的信号处理函数运行，看到这条指令开始时的寄存器。引擎只有一种机制，即翻译附带的故障修复记录（`X86FaultFixup`）：它说明译文中某处被借走的 guest 寄存器在哪、怎么还原，只在故障时重新翻译那个块才生成，平时不占翻译代码一个字节。两种架构各按自己的条件做到最便宜：
+
+- **arm64（iOS 用的那一个）**：窗口翻译器和引擎接线已在 `claude/stress-sweep` 分支上做完（还没进 main；那里的本节第 4 步有详细说明）。普通访存只用引擎自己的 x26、x27，基址的写回放在访问之后，所以不用登记，运行时零开销；故障推迟到安全点，按 guest 指令和寄存器重算 guest 地址（`aarch64_shadow_fault_address`）。例外是从值设 SP、LDR literal、DC ZVA：它们查表时借一个 guest 寄存器（存进线程状态的 `FN_SCRATCH3`），没有登记；查表只在表的保护区（地址超过 47 位）出故障，那时被借的寄存器不会还原。这和下面 x86-64 的"尚缺"是同一个角落。
+- **x86-64**：没有空闲寄存器，只能借 guest 的，所以在借着寄存器时的每次访存前登记一条记录（`window.c` 的 `Held`；还原方式：从栈槽读回；"减去另一个寄存器"，把换成宿主地址的 RDI、RSI、RBX 换回来；"从另一个寄存器复制"，`leave` 的 RSP）。不用"先探测再访存"：写操作探测不了（要写回原值，和别的线程的写有竞争），`rep` 串指令可能在中途才出故障。
+
+x86-64 的现状：RSP 当值带内存操作数（含远 RIP 相对）、`push rsp`/`pop rsp`、串指令（`rep` 中途的进度照实保留）、`enter`、`leave`，以及 chunked 的 `xlat`、`maskmov`、`mov moffs` 都已登记；chunked 窗口里这些没有 ModRM 的指令，故障地址由引擎按还原后的寄存器反推（`engine/shadow/x86_64.c` 的 `implicit_operand_address`）。`tests/linux/window_fault.c` 在原生、普通模式和两种窗口下逐行比较 guest 处理函数看到的信号、地址和寄存器；它还按 static PIE 构建一份，worker 把它放在 2 GiB 以上，RSP 与 RIP 相对操作数的用例就走超出 disp32 的路径。`maskmovdqu` 的故障地址只比较到 16 字节：报告其中哪个字节是 CPU 自己的（这台机器上，未映射页开头 16 字节报第 9 个，与掩码无关），而 chunked 的访存以不带地址的 `#GP` 出故障，只能按寄存器给出。
+
+唯一要多花指令的是 `leave`：它在读 `[rbp]` 之前已经改掉 RSP，旧 RSP 要留在 r11 里（多一次存、一次复制、一次读）。代价（4 核虚拟机，每次调用都以 `leave` 返回的微基准，3 亿次，交替 5 轮）：线性窗口 1649.7/1723.0 ms 到 1712.1/1745.5 ms（最小/中位，+1–4%），分块窗口在噪声内（1938.3/1978.7 到 1896.8/1948.7），原生 189.5/210.6。只读探测至少也要一次读加一次写，不会更便宜，所以 `leave` 也用登记。
+
+尚缺（两种架构共有）：分块窗口里查表的地址超出 47 位时（x86-64 的 `mov rsp, r`；aarch64 的设 SP、DC ZVA），表的保护区当场出故障：x86-64 结束进程，aarch64 的被借寄存器不还原；CPU 要到第一次用这个栈、或真正访存时才出故障。打算的修法：保护区不再固定出错，而是和表页一样按需建、整页填"没有块"的值（`GUEST_WINDOW_NO_CHUNK`），查表就不出故障，故障留到真正的访存，那里两种架构都已精确，借寄存器的那几处也不再需要登记。这要改 `core/mm/guest_window.c` 和各宿主的表页故障处理，`claude/stress-sweep` 正在改这一块（`GUEST_WINDOW_NO_CHUNK` 改成 2^55），等它进 main 后为两种架构一起做。
 
 现在能在窗口里跑的：静态和动态链接的程序（glibc 的 stdio、ld.so 的惰性绑定）、bash（管道、子 shell、后台任务）、python3。`tests/linux` 的 shadow 部分整体在 `ELFRUN_WINDOW=1` 下跑，失败的只剩窗口的固有限制。fork 和 vfork 子进程的 execve 在窗口模式下留在同一个宿主进程里（第 15 节）：一个宿主进程里同时跑多个 guest 进程。`ELFRUN_WINDOW_FORK=host` 还用宿主 fork，用来对比。
 
@@ -436,7 +449,8 @@ x86-64 的翻译器（`arch/x86_64/window.c`）：GS 基址是窗口基址，gue
 - **表**：GS 指向 delta 表；它下方是 reverse 表（宿主块 → guest - 宿主），guest 的 RSP 从这里换算。没有宿主落点的块都指向一个会出错的 slot，所以越界访问一定出错，不会落到宿主别的内存上，这也补上了线性窗口的隔离缺口。
 - **翻译**（x86-64）：`lea` 算出 guest 地址，`rorx` 和 32 位 `mov` 取块号，查表取 delta，再把 delta 加进原指令（没有 index 的操作数把 delta 当 index，只借一个寄存器）。这些指令都不改标志位。
 - **宿主提供者**：arena（内核自动放置的区域，默认 64 GiB）一开始就整段放好，各块 delta 相同。arena 之外的块在 guest 第一次映射时才分配落点，尽量与前一块用同一 delta，让一个映射在宿主上保持连续；一段落点之后的那一块也用同一 delta，这样映射末尾（栈顶）的换算和最后一个字节一致。core 的拷贝按“宿主上连续的段”分段进行。
-- **故障**：宿主报告的地址可能在故障 slot 或表的保护区里，引擎在安全点按 guest 指令和寄存器重算出 guest 地址。
+- **故障**：宿主报告的地址可能在故障 slot 或表的保护区里，引擎在安全点按 guest 指令和寄存器重算出 guest 地址。故障的精确性见第 13 节。
+- **两档是同一个窗口**：线性窗口是"每块 delta 都相同"的分块窗口。arena 不为 0 时，进程只用 arena 就走线性的快代码，第一次映射到 arena 之外再切到查表（下面的"下一步"1）；arena 为 0 时只有查表一档。iOS 上地址空间只有几 GiB，arena 要么很小、要么为 0；arm64 上两档的差别只是每次访存 0–1 条对 3 条额外指令，切换值不值得做，等 arm64 翻译器在真机上量过再定。`--debug window=linear|chunked` 只是分别测两种实现的实验开关，转正后不再有这个选项。
 
 结果：smoke 全部通过，包括线性窗口放不下的 47 位高地址映射。用 128 MiB 块、1 GiB arena 的非恒等布局也全部通过。`tests/linux` 的 shadow 部分只剩 32 位代码相关的失败。`test_window` 在两种模式下各跑 12 万条随机指令，都与普通模式一致。
 

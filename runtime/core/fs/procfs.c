@@ -2,6 +2,7 @@
 
 #include "kernfs.h"
 #include "core/fd/shared_status.h"
+#include "core/fs/proc_mem.h"
 #include "core/fs/proc_userns.h"
 #include "../abi_wire.h"
 #include "../errno_map.h"
@@ -274,6 +275,8 @@ typedef enum {
     FILE_STAT = 2, FILE_STATUS, FILE_CMDLINE, FILE_COMM, FILE_ENVIRON, FILE_MAPS, FILE_STATM, FILE_LIMITS,
     FILE_AUXV, FILE_OOM_SCORE_ADJ, LINK_EXE, LINK_CWD, DIR_FD, DIR_TASK, DIR_FDINFO,
     FILE_UID_MAP, FILE_GID_MAP, FILE_SETGROUPS, DIR_NAMESPACES, LINK_USER_NAMESPACE,
+    // LINK_USER_NAMESPACE + 1 and + 2 are the pid namespace links' inodes.
+    FILE_MEM = LINK_USER_NAMESPACE + 3,
 } ProcessEntry;
 
 // What a process's directory holds. `own`: only the process itself may read it.
@@ -294,6 +297,7 @@ static const struct {
     {"uid_map", FILE_UID_MAP, KERNEL_DT_REG, 0}, {"gid_map", FILE_GID_MAP, KERNEL_DT_REG, 0},
     {"setgroups", FILE_SETGROUPS, KERNEL_DT_REG, 0},
     {"ns", DIR_NAMESPACES, KERNEL_DT_DIR, 0},
+    {"mem", FILE_MEM, KERNEL_DT_REG, 0}, // whoever may trace it (core/fs/proc_mem.h)
 };
 
 static int userns_entry(ProcessEntry entry) {
@@ -1245,6 +1249,9 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
         return kernel_proc_userns_open(fs->files, id, 0, KERNEL_PIDNS_HANDLE, (unsigned)kflags, out);
     if (what == DIR_FD && slash) return open_descriptor(fs, id, descriptor_number(slash + 1), kflags, out);
     if (slash) return -LINUX_ENOENT;
+    if (what == FILE_MEM)
+        return kernel_proc_mem_open(fs, target.view.process.id, process_ino(id, what), target.view.task.cred.euid,
+                                    target.view.task.cred.egid, kflags, out);
     if (what == DIR_NAMESPACES) {
         ino = process_ino(id, what);
         KernelDirEntry names[] = {{".", ino, KERNEL_DT_DIR}, {"..", process_ino(id, INO_DIRECTORY), KERNEL_DT_DIR},
@@ -1376,6 +1383,7 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
         if (!nofollow && target.own && made_for_caller(fs) && fs->exe_file) return KERNEL_FS_STAT_OPENED;
         return directory_stat(out, process_ino(id, what), 0120777u, 1), 0;
     case LINK_CWD: return directory_stat(out, process_ino(id, what), 0120777u, 1), 0;
+    case FILE_MEM: return directory_stat(out, process_ino(id, what), 0100600u, 1), 0;
     default: break;
     }
     if (forbidden(&target, entry)) {
@@ -1494,10 +1502,20 @@ static int procfs_snapshot(void *instance, KernelFsSnapshot *out) {
 // Its files in another process (core/fs/kernfs.c, "Generated files").
 static int procfs_owns(void *fs, const GuestFdResource *file) {
     return kernel_generated_owns(&kernel_procfs_ops, fs, file) ||
-           (file->ops == &fdinfo_ops && ((const ProcFdInfo *)file->metadata)->fs == fs);
+           (file->ops == &fdinfo_ops && ((const ProcFdInfo *)file->metadata)->fs == fs) ||
+           kernel_proc_mem_of(file, fs);
 }
+// A generated file's description says its inode; /proc/PID/mem's has none of its own (its
+// description says which process: core/fs/proc_mem.h).
 static int procfs_adopt(void *fs, struct Instance *instance, KernelObjectId id, uint64_t ino, GuestFdResource *out) {
-    return kernel_generated_adopt(&kernel_procfs_ops, fs, instance, id, ino, LINUX_PROC_SUPER_MAGIC, out);
+    if (ino) return kernel_generated_adopt(&kernel_procfs_ops, fs, instance, id, ino, LINUX_PROC_SUPER_MAGIC, out);
+    int32_t pid = kernel_proc_mem_adopt(fs, instance, id, out);
+    if (pid < 0) return pid;
+    KernelPidView view;
+    int known = !view_of(fs, pid, &view);
+    kernel_proc_mem_owner(out, process_ino(pid, FILE_MEM), known ? view.task.cred.euid : 0,
+                          known ? view.task.cred.egid : 0);
+    return 0;
 }
 
 const KernelFsOps kernel_procfs_ops = {

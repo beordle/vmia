@@ -29,12 +29,22 @@ void kernel_shared_status_set_identity(KernelSharedStatus *status, uint64_t iden
     else status->identity = identity;
 }
 
+uint64_t kernel_shared_status_position(const KernelSharedStatus *status) {
+    return status->status ? atomic_load_explicit(&status->status->position, memory_order_relaxed) : status->position;
+}
+
+void kernel_shared_status_set_position(KernelSharedStatus *status, uint64_t position) {
+    if (status->status) atomic_store_explicit(&status->status->position, position, memory_order_relaxed);
+    else status->position = position;
+}
+
 int kernel_shared_status_share(KernelSharedStatus *status, Instance *instance, int create, KernelObjectId *id) {
     if (!status->status) {
         if (!create || !instance || !instance->objects || !instance->description_files) return 0;
         int error = kernel_description_status_create(instance->objects, status->flags, status->identity, &status->id,
                                                      &status->status);
         if (error) return error;
+        atomic_store_explicit(&status->status->position, status->position, memory_order_relaxed);
         status->objects = instance->objects;
         status->wrappers = instance->description_files;
         if (status->wrapper) guest_description_publish(status->wrappers, status->id.index, status->wrapper);

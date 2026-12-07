@@ -150,7 +150,7 @@ int main(void) {
         close(fd);
     }
 
-    // A range across 1 GiB chunks that a chunked guest window (ELFRUN_WINDOW=chunked) gives host slots
+    // A range across 1 GiB chunks that a chunked guest window (--debug window=chunked on Linux) gives host slots
     // that are not next to each other: a page at the start of one 4 GiB group of chunks first, then
     // the last chunk of the group before it, then one mapping across both. Where the address space
     // has no room there (a linear window, macOS's checkpoint reservation), the case is skipped.

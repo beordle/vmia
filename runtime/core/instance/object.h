@@ -67,6 +67,9 @@ typedef struct {
     _Atomic uint32_t lock;
     _Atomic uint32_t flags;
     _Atomic uint64_t identity;
+    // Where its readers are, for such a file that has a position (/proc/PID/mem): one for the
+    // description, as Linux's f_pos, whichever process moves it.
+    _Atomic uint64_t position;
 } KernelDescriptionStatus;
 
 typedef struct {
