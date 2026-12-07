@@ -6,7 +6,7 @@
 
 enum {
     HEADER_SIZE = 16, NODE_SIZE = 8, BRANCH = 0, TERMINAL = 1,
-    MATCH_END = 0x00, SEARCH_BYTE = 0x03, LONG_LITERAL = 0x04,
+    MATCH_END = 0x00, THROUGH_BYTE = 0x02, SEARCH_BYTE = 0x03, LONG_LITERAL = 0x04,
     NEXT_GROUP = 0x05, GROUPS = 0x06, LONG_ALTERNATIVE = 0x08, ACCEPT = 0x0a,
     BYTE_CLASS = 0x0b, CONCAT = 0x0f, CLASS_REPEAT = 0x80,
     LITERAL_BASE = 0x40, ALTERNATIVE_BASE = 0x80, MAX_PATTERN_DEPTH = 16,
@@ -123,7 +123,7 @@ static int pattern_instruction(const uint8_t *code, const uint8_t *end, PatternI
     } else if (opcode == BYTE_CLASS) {
         if (code == end) return -LINUX_EINVAL;
         size = 1 + 2 * ((*code & ~CLASS_REPEAT) + 1);
-    } else if (opcode == SEARCH_BYTE) {
+    } else if (opcode == THROUGH_BYTE || opcode == SEARCH_BYTE) {
         size = 1;
     } else if (opcode != MATCH_END && opcode != CONCAT && opcode != ACCEPT && opcode != NEXT_GROUP) {
         return -LINUX_EOPNOTSUPP;
@@ -196,6 +196,19 @@ static int match_pattern(const uint8_t *code, const uint8_t *end, const uint8_t 
             pending.matched = available && match;
             if (pending.matched) ++pending.consumed;
             error = 0;
+        } else if (opcode == THROUGH_BYTE) {
+            // The compiler folds a run of non-delimiter bytes followed by the delimiter
+            // into one instruction. Stop at the first delimiter and consume it.
+            if (!input->case_insensitive || !*step.operand || (*step.operand & 0x80))
+                return -LINUX_EOPNOTSUPP;
+            unsigned delimiter = ascii_lower(*step.operand);
+            if (pending.matched) {
+                while (pending.consumed < input->length &&
+                       ascii_lower(input->bytes[pending.consumed]) != delimiter)
+                    ++pending.consumed;
+                pending.matched = pending.consumed < input->length;
+                if (pending.matched) ++pending.consumed;
+            }
         } else if (opcode == LITERAL_BASE) {
             error = match_literal(step.operand, (size_t)(code - step.operand), input, &pending);
         } else {
