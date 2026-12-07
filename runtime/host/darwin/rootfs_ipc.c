@@ -230,6 +230,7 @@ static int received(const Rootfs *fs, const RootfsMessage *message, size_t bytes
             reply->mounts.writable |= (unsigned)(fs->mounts[mount].present && fs->mounts[mount].writable) << mount;
             reply->mounts.immutable |= (unsigned)(fs->mounts[mount].present && fs->mounts[mount].immutable) << mount;
         }
+        reply->mounts.boot_code = fs->boot_code;
         return 0;
     }
     if (socket_query(request.query)) {

@@ -1525,15 +1525,15 @@ static int overlay_utimens(void *instance, KernelFsNode node, const char *path, 
     return change_path(instance, node, path, &(Change){.kind = 2, .times = times});
 }
 
-static int overlay_set_dir_file_flags(void *instance, KernelFsNode node, uint32_t flags) {
+static int overlay_set_dir_attribute(void *instance, KernelFsNode node, unsigned attribute, uint32_t value) {
     KernelOverlayFs *fs = instance;
     const KernelFsLayer *layer = upper(fs);
-    if (!layer->ops->set_dir_file_flags) return -LINUX_EOPNOTSUPP;
+    if (!layer->ops->set_dir_attribute) return -LINUX_EOPNOTSUPP;
     View view;
     int error = view_load(fs, node_at(fs, node), &view);
     if (error) return error;
     if (!(view.merge & bit(0))) return -LINUX_EROFS;
-    return layer->ops->set_dir_file_flags(layer->fs, view.layers[0], flags);
+    return layer->ops->set_dir_attribute(layer->fs, view.layers[0], attribute, value);
 }
 
 static int directory_statfs(void *object, KernelStatfs *out) { return statfs_upper(((OverlayDir *)object)->fs, out); }
@@ -1634,7 +1634,7 @@ const KernelFsOps kernel_overlayfs_ops = {
     .chmod = overlay_chmod,
     .chown = overlay_chown,
     .utimens = overlay_utimens,
-    .set_dir_file_flags = overlay_set_dir_file_flags,
+    .set_dir_attribute = overlay_set_dir_attribute,
     .describe = overlay_describe,
     .node_of = overlay_node_of,
     .node_release = overlay_node_release,

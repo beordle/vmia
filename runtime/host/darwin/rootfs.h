@@ -12,6 +12,7 @@
 // the worker sends is inside the mount it names, and refuses to change a read-only mount.
 
 #include "../../core/types.h"
+#include "core/task/program.h"
 #include "../posix/dir_fs.h"
 
 #include <sys/stat.h>
@@ -47,7 +48,7 @@ enum RootfsQuery {
     ROOTFS_LOOKUP,   // one component and, if requested, an owned directory node
     ROOTFS_ROOT_DEVICE_STATUS, // read-only boot volume query on the configured lower root
     ROOTFS_CHOWN,    // node, path, guest owner, mode, flags (nonzero: do not follow)
-    ROOTFS_SET_DIR_FILE_FLAGS, // open upper directory node and guest file flags
+    ROOTFS_SET_DIR_ATTRIBUTE, // open upper directory node, attribute kind and value
     ROOTFS_QUERY_COUNT,
 };
 
@@ -81,6 +82,7 @@ typedef struct {
         char path[ROOTFS_PATH_MAX]; // READLINK, DESCRIBE and SOCKET_NAME, NUL-terminated
         struct {
             unsigned present, writable, immutable; // one bit per mount
+            DarwinBootCode boot_code;
         } mounts;
     };
 } RootfsReply;
@@ -110,6 +112,7 @@ typedef struct {
 
 typedef struct {
     RootfsMount mounts[ROOTFS_MOUNT_COUNT];
+    DarwinBootCode boot_code;
     char scratch[64]; // broker-owned mounts, removed at teardown
 } Rootfs;
 

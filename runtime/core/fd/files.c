@@ -104,23 +104,6 @@ static void release_node(const KernelMount *mount, KernelFsNode node) {
     if (mount->ops->node_release) mount->ops->node_release(mount->fs, node);
 }
 
-int kernel_files_set_dir_file_flags(KernelFiles *files, int fd, uint32_t flags) {
-    const KernelMount *mount;
-    KernelFsNode node;
-    int error = directory_of(files, fd, &mount, &node);
-    if (error) return error;
-    if (mount->flags & KERNEL_MOUNT_READ_ONLY) error = -LINUX_EROFS;
-    else if (!mount->ops->set_dir_file_flags) error = -LINUX_EOPNOTSUPP;
-    else {
-        KernelStat status;
-        error = mount->ops->stat(mount->fs, node, "", 1, &status);
-        if (!error) error = mount->ops->set_dir_file_flags(mount->fs, node, flags);
-        if (!error) kernel_files_file_changed(&status);
-    }
-    release_node(mount, node);
-    return error;
-}
-
 // The absolute guest path of a directory: the mount's prefix joined with the file system's path.
 static int absolute_path(const KernelMount *mount, KernelFsNode node, char *out, size_t cap) {
     char inside[KERNEL_PATH_MAX];
@@ -134,6 +117,30 @@ static int absolute_path(const KernelMount *mount, KernelFsNode node, char *out,
     strcat(out, tail);
     if (!*out) strcpy(out, "/");
     return 0;
+}
+
+int kernel_files_set_dir_attribute(KernelFiles *files, int fd, unsigned attribute, uint32_t value,
+                                  const char *scope) {
+    const KernelMount *mount;
+    KernelFsNode node;
+    int error = directory_of(files, fd, &mount, &node);
+    if (error) return error;
+    if (mount->flags & KERNEL_MOUNT_READ_ONLY) error = -LINUX_EROFS;
+    else if (!mount->ops->set_dir_attribute) error = -LINUX_EOPNOTSUPP;
+    if (!error && scope) {
+        char name[KERNEL_PATH_MAX];
+        error = absolute_path(mount, node, name, sizeof(name));
+        if (!error) {
+            const char *relative = kernel_path_below(name, scope);
+            if (!relative || !*relative) error = -LINUX_EPERM;
+        }
+    }
+    KernelStat status;
+    if (!error) error = mount->ops->stat(mount->fs, node, "", 1, &status);
+    if (!error) error = mount->ops->set_dir_attribute(mount->fs, node, attribute, value);
+    if (!error) kernel_files_file_changed(&status);
+    release_node(mount, node);
+    return error;
 }
 
 // ---- Path resolution ---------------------------------------------------------------------------

@@ -25,9 +25,9 @@ Pass a mounted macOS root with its matching dyld cache and system files. On the 
 
 Use `ELFRUN_TRACE=1` to trace guest system calls and child program loads. On the installed macOS root, `com.apple.nfsconf` ran the original `/sbin/mount_nfs configupdate` and exited successfully. The original `syslogd` activated `com.apple.system.logger`. The original `dirhelper` daemon registers with guest `launchd` after setting up activity tracking in the VMIA process table.
 
-Each boot starts with an empty `/private/var/folders` in the upper layer. Early `dirhelper` creates a cache directory there and removes it when the guest kernel cannot apply its requested protection flag. Guest `launchd` loads the original WindowServer service definition. It denies lookups for that service while the guest sandbox lookup ABI is unavailable. In a direct diagnostic run with private cache directories prepared in the overlay, the original WindowServer reached sandbox initialization and stopped when applying its profile.
+Each boot starts with an empty `/private/var/folders` in the upper layer. On the installed macOS root, the original `dirhelper` creates the boot user's cache tree with its `folders` storage label and `SF_NOUNLINK` flags. The macOS launcher verifies the Apple signatures of `dirhelper` and dyld and supplies their digests to the core. The core matches the actual executable and interpreter loaded from the read-only root and limits label assignment to descendants of `/private/var/folders`. The protection prevents guest deletion, renaming or replacement of the marked directories.
 
-The overlay supports `fchflags(SF_NOUNLINK)` on its writable directories. The flag follows the directory inode and prevents deletion, renaming and replacement. Early `dirhelper` requests the `folders` storage label before setting this flag. The label request still requires guest Sandbox support.
+Guest `launchd` loads the original WindowServer service definition. It denies lookups for that service while the guest Sandbox lookup ABI is unavailable. In a direct diagnostic run, the original WindowServer reached sandbox initialization and stopped when applying its profile.
 
 ## Native macOS x86-64 worker
 
