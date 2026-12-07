@@ -8,7 +8,7 @@ enum {
     HEADER_SIZE = 16, NODE_SIZE = 8, BRANCH = 0, TERMINAL = 1,
     MATCH_END = 0x00, LONG_LITERAL = 0x04, ACCEPT = 0x0a, CONCAT = 0x0f,
     LITERAL_BASE = 0x40, ALTERNATIVE_BASE = 0x80, MAX_PATTERN_DEPTH = 16,
-    VNODE_TYPE = 29, LAST_VNODE_TYPE = 7,
+    VNODE_TYPE = 29, LAST_VNODE_TYPE = 7, DISABLE_CALLOUTS = 1,
 };
 
 static unsigned read16(const uint8_t *p) {
@@ -18,9 +18,11 @@ static unsigned read16(const uint8_t *p) {
 int darwin_sandbox_profile_decode(const uint8_t *bytes, size_t size, DarwinSandboxProfile *profile) {
     *profile = (DarwinSandboxProfile){0};
     if (!bytes || size < HEADER_SIZE || size > DARWIN_SANDBOX_PROFILE_MAX) return -LINUX_EINVAL;
-    // Bundles and profiles with supplemental tables have a different operation-table offset.
+    // VMIA policy decisions have no callouts. The compiler's disable-callouts bit is
+    // therefore already satisfied. Other headers can change the operation-table offset.
     static const uint8_t no_tables[11] = {0};
-    if (read16(bytes) > 1 || memcmp(bytes + 5, no_tables, sizeof(no_tables))) return -LINUX_EOPNOTSUPP;
+    if ((read16(bytes) & ~DISABLE_CALLOUTS) || memcmp(bytes + 5, no_tables, sizeof(no_tables)))
+        return -LINUX_EOPNOTSUPP;
     unsigned operations = bytes[4], count = read16(bytes + 2);
     size_t nodes = (HEADER_SIZE + operations * 2 + 7) & ~(size_t)7;
     size_t data = nodes + count * NODE_SIZE;
@@ -138,8 +140,10 @@ static int check_pattern(const DarwinSandboxProfile *profile, const uint8_t *nod
     return match_pattern(profile->bytes + offset + 2, size, input, (PatternMatch){0, 1}, 0);
 }
 
-unsigned darwin_sandbox_mach_lookup_operation(unsigned schema) {
-    return schema == DARWIN_SANDBOX_MACOS_25A362 ? 95 : 0;
+unsigned darwin_sandbox_mach_operation(const char *name) {
+    if (!strcmp(name, "mach-lookup")) return DARWIN_SANDBOX_MACH_LOOKUP;
+    if (!strcmp(name, "mach-register")) return DARWIN_SANDBOX_MACH_REGISTER;
+    return 0;
 }
 
 static const uint8_t *operation_entry(const DarwinSandboxProfile *profile, unsigned operation) {
@@ -149,8 +153,7 @@ static const uint8_t *operation_entry(const DarwinSandboxProfile *profile, unsig
 
 int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsigned schema) {
     enum { STORAGE_CLASS_MAP = 193, OPERATIONS = 195, MACH_RULE = 1, PATH_RULE = 2, CREATE_RULE = 4 };
-    unsigned lookup = darwin_sandbox_mach_lookup_operation(schema);
-    if (!lookup || !profile->bytes || profile->operations != OPERATIONS || read16(profile->bytes))
+    if (schema != DARWIN_SANDBOX_MACOS_25A362 || !profile->bytes || profile->operations != OPERATIONS)
         return -LINUX_EOPNOTSUPP;
     uint8_t required[OPERATIONS] = {
         [DARWIN_SANDBOX_FILE_WRITE_FLAGS] = PATH_RULE,
@@ -159,8 +162,9 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         [DARWIN_SANDBOX_FILE_WRITE_DATA] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_MODE] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_OWNER] = PATH_RULE,
+        [DARWIN_SANDBOX_MACH_LOOKUP] = MACH_RULE,
+        [DARWIN_SANDBOX_MACH_REGISTER] = MACH_RULE,
     };
-    required[lookup] = MACH_RULE;
     for (unsigned i = 0; i < profile->operations; ++i) {
         if (required[i]) continue;
         int action = terminal_decision(operation_entry(profile, i));
@@ -230,7 +234,7 @@ static int sandbox_pattern_decision(const DarwinSandboxProfile *profile, unsigne
 
 int darwin_sandbox_name_decision(const DarwinSandboxProfile *profile, unsigned operation,
                                  unsigned filter, const char *name) {
-    if (!darwin_sandbox_is_name_filter(filter)) return -LINUX_EINVAL;
+    if (filter != DARWIN_SANDBOX_NO_FILTER && !darwin_sandbox_is_name_filter(filter)) return -LINUX_EINVAL;
     const PatternInput input = {(const uint8_t *)name, strlen(name), 0};
     return sandbox_pattern_decision(profile, operation, filter, &input, 0);
 }

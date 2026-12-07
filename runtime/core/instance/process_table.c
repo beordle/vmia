@@ -1941,7 +1941,7 @@ int kernel_ptable_install_darwin_sandbox(KernelProcessTable *table, int32_t pid,
 }
 
 int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, int32_t version,
-                                     unsigned filter, const char *name) {
+                                     unsigned operation, unsigned filter, const char *name) {
     if (!table) return -LINUX_ENOSYS;
     KernelPidTable *records = table->records;
     lock(table);
@@ -1957,8 +1957,7 @@ int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observ
             DarwinSandboxProfile profile;
             result = darwin_sandbox_profile_decode(policy->bytes, policy->size, &profile);
             if (!result)
-                result = darwin_sandbox_name_decision(&profile,
-                    darwin_sandbox_mach_lookup_operation(records->darwin_sandbox_schema), filter, name);
+                result = darwin_sandbox_name_decision(&profile, operation, filter, name);
             if (result < 0) result = 1; // installed policy with an undecidable request remains restrictive
         }
     }

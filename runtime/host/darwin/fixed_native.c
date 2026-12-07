@@ -1018,7 +1018,7 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
                 if (!guest_copy_in(engine.memory, arch->saved_x[2], &request, sizeof(request)) &&
                     darwin_sandbox_is_name_filter(request.filter) &&
                     !guest_copy_string(engine.memory, request.operation, operation, sizeof(operation)) &&
-                    !strcmp(operation, "mach-lookup") &&
+                    darwin_sandbox_mach_operation(operation) &&
                     !guest_copy_string(engine.memory, request.argument, name, sizeof(name)))
                     dprintf(engine.diagnostic_fd, "elfrun Darwin Sandbox %s name=%s pid=%llu version=%llu -> %lld worker=%d\n",
                             operation, name, (unsigned long long)request.pid, (unsigned long long)request.pid_version,
