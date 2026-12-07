@@ -1,4 +1,4 @@
-# 持久化的共享翻译：设计
+# 持久化的共享翻译：设计和实现（Linux）
 
 目的：一个实例结束时把它共享的翻译（[27-shared-translations.md](27-shared-translations.md)：索引加共享银行里的代码）存进磁盘，下一个运行同一程序的实例启动时载入。这样新实例的第一次运行就像今天同一实例里的第二次运行：块是采用来的，不用翻译。翻译之后的路径（采用、链接、退出共享）一行不改。
 
@@ -18,7 +18,7 @@
 | `git --version` | 15–20 | 9–11 | 2 |
 | `ls /` | 12–13 | 7–8 | 2 |
 
-剩下的部分：每进程的固定开销（worker 的启动、`execve`、装载，小程序那 5–7 ms），以及采用本身（每个采用的块经一次查找未命中进引擎，第 9 节）。
+剩下的部分：每进程的固定开销（worker 的启动、`execve`、装载，小程序那 5–7 ms），以及采用本身（每个采用的块经一次查找未命中进引擎，第 10 节）。
 
 ### 0.2 载入的代价
 
@@ -43,7 +43,7 @@ AOT 失败在三件事上（17-persistent-shadow.md 第 0 节）：整镜像翻�
 | 文件身份 | dev、inode、大小、mtime、ctime（都到纳秒），加"稳定期"规则 | ctime 用户态改不了，`cp -p`、`tar`、包管理器设回 mtime 也会换 ctime；粒度问题由稳定期规则挡住（26-shared-images.md，`kernel_file_settled`） |
 | 防损坏 | 写临时文件再 `rename`；读时只核对头部记的总长度与 `fstat` 的大小 | `rename` 原子，读者只会看到完整的文件；不对内容取校验和 |
 | 防篡改 | 不防 | 项目负责人的决定：缓存目录归用户，能写它的人本来就能改用户的程序 |
-| 谁写 | 实例结束时，持有共享银行的宿主进程（Linux 的 zygote，Windows 的 broker） | 它们持有代码和索引的全部视图；guest 进程不必参与 |
+| 谁写 | 实例的第一个进程（guest pid 1）正常退出时（Linux：`exit_process`） | 实例随 pid 1 结束（broker 随后杀掉其余成员，zygote 来不及做任何事），那时共享的翻译已经全了；pid 1 的 worker 有代码和索引的全部视图 |
 
 ## 2. 已经有的
 
@@ -74,8 +74,9 @@ AOT 失败在三件事上（17-persistent-shadow.md 第 0 节）：整镜像翻�
 
 ### 3.2 区域的身份要能跨实例
 
-- **文件区域**（`X86_SHARE_FILE`）：身份已经是 `X86FileIdentity`（dev、ino、大小、mtime、ctime），可以直接跨实例。但只有文件系统给的身份在实例之间稳定时才算数：宿主目录（`dir_fs`、overlay 的宿主层）是；core 的 tmpfs、memfd、`/proc` 下的文件、guest 的 FUSE 文件不是（inode 号是实例内分配的）。`KernelStat` 旁加一个标志"身份可持久"，由提供文件的文件系统设置；没有它的区域照常在实例内共享，存盘时跳过。imagefs 可以用它镜像的内容身份（快照身份）派生出可持久的身份，第一步先不做。
-- **映像区域**（`X86_SHARE_IMAGE`）：今天的身份是映像对象的键（映像表的槽位和代次，`share_add_images_locked`），只在实例内有意义。改成映像表里记着的 `KernelImageKey`（`core/mm/image.c`，`key_of`：dev、ino、大小、mtime、ctime、页大小、跨度），由 `core/mm/image.h` 提供一个按对象键取它的函数。映像只在文件 settled 时才发布（`kernel_image_acquire`），所以身份规则与文件区域相同；可持久标志同样来自文件系统。
+- **文件区域**（`X86_SHARE_FILE`）：身份已经是 `X86FileIdentity`（dev、ino、大小、mtime、ctime），而 worker 只为宿主文件的私有映射报告它（`mapped_code`，`host_backed`），stat 是宿主的，所以总带可持久标志。core 的 tmpfs、memfd、`/proc` 下的文件、guest 的 FUSE 文件、imagefs 的文件不是宿主文件，不报告。
+- 区域键里原来的保留字改成标志字（`X86ShareRegionKey.flags`，`X86_SHARE_PERSISTENT`），不参与区域的比较；没有它的区域照常在实例内共享，存盘时连同它的块项一起跳过。imagefs 可以用它镜像的内容身份（快照身份）派生出可持久的身份，第一步先不做。
+- **映像区域**（`X86_SHARE_IMAGE`）：原来的身份是映像对象的键（映像表的槽位和代次），只在实例内有意义。现在是映像表里记着的 `KernelImageKey` 的文件身份部分（dev、ino、大小、mtime、ctime；布局由区域的 origin 和范围体现），引擎经 `X86SharedBanks.image_identity` 向宿主要（宿主调 `kernel_image_identity`）。映像只在文件 settled 时才发布（`kernel_image_acquire`），所以身份规则与文件区域相同；发布时记下文件是不是宿主文件（`KernelImageSlot.persistent`），这就是可持久标志。在实例内，这个身份也比槽位更好：与槽位是否被重用无关。
 
 ### 3.3 构建身份
 
@@ -85,9 +86,9 @@ AOT 失败在三件事上（17-persistent-shadow.md 第 0 节）：整镜像翻�
 
 ### 4.1 时机和条件
 
-实例的最后一个 guest 进程退出、实例结束时，持有共享银行的宿主进程存一次，条件是：
+实例的第一个进程（guest pid 1）退出时存一次（实例随它结束），条件是：
 
-1. 共享开着、这个实例的索引里有块项，而且比载入时多（没有新东西就不写）；
+1. 共享开着、这个实例的索引比载入时多出至少 `X86_CACHE_GROWTH`（64）项、并且至少多出载入时的十六分之一：照旧运行的程序每次总会翻译几个块（依输入、环境、时间而走的路径），为它们重写整个文件不划算（实测 python 每次多 6–20 项，每次重写 5 MB 要几毫秒）；
 2. 没有满（`full` 未置位）；
 3. 代码总量不超过上限（默认 64 MiB，`ELFRUN_TRANSLATION_CACHE_LIMIT` 可设）：超过了就删掉这个文件，下次从空开始。这是第一版唯一的淘汰规则：一个程序的文件只会随它跑过的代码增长，到上限说明它跑的东西太多太杂，重新积累比载入一个越来越大的文件划算。
 
@@ -99,7 +100,7 @@ AOT 失败在三件事上（17-persistent-shadow.md 第 0 节）：整镜像翻�
 
 ### 4.3 文件的位置和名字
 
-目录：`$ELFRUN_CACHE_DIR`，否则 Linux `$XDG_CACHE_HOME/vmia/translations`（默认 `~/.cache/vmia/translations`），Windows `%LOCALAPPDATA%\vmia\translations`。名字：对"格式版本、构建身份、共享银行基址、第一个程序的文件身份"取 64 位哈希的十六进制。第一个程序是实例启动时执行的那个文件（启动器解析出来的可执行文件，`#!` 脚本取解释器还是脚本，取启动器 `execve` 的那一个）。启动目录里超过 30 天没被载入过的文件，由存的那个进程顺手删除（看 mtime：载入时 `utimensat` 摸一下）。
+目录：`$ELFRUN_CACHE_DIR`，否则 Linux `$XDG_CACHE_HOME/vmia/translations`（默认 `~/.cache/vmia/translations`），Windows `%LOCALAPPDATA%\vmia\translations`。名字：对"构建身份、共享银行基址、worker 被要求运行的程序（命令行上的路径，原样）、`ELFRUN_ROOT`"取 64 位 FNV-1a 哈希的十六进制。名字只是分文件：程序换了内容，区域的键对不上，块自然查不到，所以不需要按程序的文件身份起名，也就不必在装载之前解析路径。启动目录里超过 30 天没被载入过的文件，由存的那个进程顺手删除（看 mtime：载入时 `utimensat` 摸一下）。
 
 `ELFRUN_SHADOW_SHARE=0`（不共享）时不存也不取；`ELFRUN_CACHE_DIR=`（空）关掉持久化，实例内共享照旧。
 
@@ -137,19 +138,36 @@ AOT 失败在三件事上（17-persistent-shadow.md 第 0 节）：整镜像翻�
 
 | 层 | 做什么 |
 | --- | --- |
-| `engine/shadow/x86_64_share.{h,c}` | 导出和导入（`x86_share_export`、`x86_share_import`）：只读写一段内存，不碰文件 |
-| `engine/shadow/x86_64.c` | 区域身份改成可持久的（第 3.2 节），存盘时跳过不可持久的区域的块项 |
-| `core/mm/image.{h,c}`、`core/fs` | 按对象键取映像的 `KernelImageKey`；`KernelStat` 的"身份可持久"标志 |
-| 新的 `core/translation_cache.{h,c}` | 文件格式、头部校验、键和文件名、存盘的条件和上限：与宿主无关 |
-| 宿主（`host/linux/shadow_x86_64.c`、Windows broker） | 缓存目录、构建身份、打开、`read`、临时文件和 `rename`，以及在实例开始和结束时调用 core |
+| `engine/shadow/x86_64_share.{h,c}` | 导出和导入（`x86_share_export`、`x86_share_import`）：只读写一段内存，不碰文件；导出只含有 `X86_SHARE_PERSISTENT` 标志的区域和它们的块项 |
+| `engine/shadow/x86_64_cache.{h,c}` | 文件格式（`X86CacheHeader`）、头部校验、载入（代码直接读进银行、重建索引、填单元格模板）、存盘的条件（增长、上限）和持锁写出：与宿主无关，I/O 由宿主给的读写函数做 |
+| `engine/shadow/x86_64.c` | 映像区域的身份改成文件身份，并带上可持久标志（第 3.2 节）；文件区域（worker 只报宿主文件）总是可持久 |
+| `core/mm/image.{h,c}` | 映像表的槽位记下 `persistent`（映像的文件是宿主文件，`guest_resource_host_file`），`kernel_image_identity` 按对象键取它的 `KernelImageKey` |
+| 宿主（`host/linux/shadow_x86_64.c`；Windows 的 worker 只提供映像身份，存取还没做） | 缓存目录、构建身份（`/proc/self/exe` 的 stat）、文件名、`read`、临时文件和 `rename`、30 天清理；`linux_shadow_share_reserve` 之后载入，pid 1 的 `exit_process` 存盘 |
 
-## 9. 之后可以做的（不在本期）
+## 9. 实现和测量（Linux）
+
+代码：`engine/shadow/x86_64_cache.{h,c}`、`engine/shadow/x86_64_share.{h,c}`（导出、导入）、`engine/shadow/x86_64.c`（映像区域的身份）、`core/mm/image.{h,c}`（`kernel_image_identity`）、`host/linux/shadow_x86_64.c`（"Kept for later instances"一节）、`worker/linux_x86_64.c`（`exit_process`）。测试：`tests/arch/x86_64/test_share_cache.c`（往返、增长门槛、上限、别的构建、别的基址、截断、谎报代码量），`tests/linux/run.sh` 的 `shadow-cache-*`（冷、热、库被换名覆盖、库被就地重写、缓存截断、三个实例同时运行）；其余测试用 `ELFRUN_CACHE_DIR=` 关掉缓存，统计照旧确定。`tests/perf` 的 vmia 用每次运行自己的缓存目录，预热那一轮填满它（`runners.py`）。`ELFRUN_SHADOW_TRACE` 打印载入和存盘各一行。
+
+测量（同一台 4 核虚拟机，`perf stat -r 15` 的墙钟，毫秒，三轮）：
+
+| 程序 | 原生 | 不开缓存 | 热缓存 | 变化 |
+| --- | --- | --- | --- | --- |
+| `python3 -S -c pass` | 约 8 | 52.8–55.3 | 28.1–31.4 | -45% |
+| `python3 -c 'import json, re, collections'` | 20.0 | 100.8–104.2 | 73.0–75.6 | -28% |
+| `perl -e 1` | 1.5 | 18.7 | 11.8 | -37% |
+| `git --version` | 1.1 | 13.4 | 9.3 | -31% |
+| `ls /` | 1.2 | 10.8 | 7.0 | -35% |
+| `sh -c true` | 1.0 | 9.8 | 6.6 | -33% |
+
+热缓存的那次 python 只翻译 13–22 个块（不开缓存 15 000–20 000 个），其余都是采用。缓存文件：`-S -c pass` 4.9 MB，带 import 6.1 MB；载入约 3 ms（`read` 进 memfd 和给它分页各一半）。热缓存时剩下的大头是执行冷代码本身（带 import 的 python 里 guest 的工作原生就要 20 ms）、每个进程采用块的开销（下一节第 1 条）和实例自己的启动。
+
+## 10. 之后可以做的（不在本期）
 
 - **采用的代价**：今天每个采用的块要经一次查找未命中进引擎（python 第二次运行 5624 次）。进程加入一个区域时，可以把这个区域已发布的块一次登记进本进程的查找表，省掉逐个进引擎。这对实例内共享同样有效，单独量、单独做。
 - **imagefs 的可持久身份**（第 3.2 节）。
 - **更细的淘汰**：按区域记最后使用时间，存盘时去掉很久没用的区域的块。
 
-## 10. 步骤
+## 11. 步骤
 
 1. 本文。
 2. 区域身份可持久：`KernelStat` 的标志、映像区域改用 `KernelImageKey`；行为不变。检查 A、E、L。
@@ -162,9 +180,11 @@ AOT 失败在三件事上（17-persistent-shadow.md 第 0 节）：整镜像翻�
    - `ELFRUN_CACHE_DIR=` 关掉时与今天相同。
    检查 L、E。
 5. 测量（第 11 节），写进本文。
-6. Windows：broker 存取，wine 下验证（检查 C、S、W，`tools/wine_share.sh` 加冷、热两遍）。
+6. Windows：存取，wine 下验证（检查 C、S、W，`tools/wine_share.sh` 加冷、热两遍）。Windows 的实例也随 pid 1 结束，存盘的时机与 Linux 相同；载入在第一个 worker 建好共享 section 之后（`shared_create`）。
 
-## 11. 预期和验收
+第 2–5 步已完成（第 9 节），第 6 步未做。
+
+## 12. 预期和验收
 
 预期（第 0 节的测量）：热缓存的第一次运行接近今天实例内的第二次运行，加上载入的 2–7 ms：`python3 -S -c pass` 约 50 → 25 ms，`python3 -c 'import ...'` 约 88 → 50 ms，小程序快 30–40%。
 
@@ -173,4 +193,4 @@ AOT 失败在三件事上（17-persistent-shadow.md 第 0 节）：整镜像翻�
 1. 热缓存时 `start.*`、`app.git`、`app.compile` 不慢于不开缓存（噪声以内算通过），`start.python` 至少快 40%。
 2. 冷缓存（文件不存在）不慢于不开缓存。
 3. 稳态（`cpu.*`）不变：代码就是同样的代码。
-4. 第 10 节第 4 步的测试全部通过；check L 全过。
+4. 第 11 节第 4 步的测试全部通过；check L 全过。

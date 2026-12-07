@@ -27,6 +27,7 @@
 #include "../../engine/shadow/x86_64.h"
 #include "memory.h"
 
+struct Instance;
 struct KernelCodeShare;
 struct KernelProcessTable;
 
@@ -94,6 +95,9 @@ typedef struct {
     struct KernelCodeShare *code_share;
     struct KernelCodeShareArea *code_share_area;
     struct KernelProcessTable *processes;
+    // The instance, whose image table names the program images whose code is shared
+    // (core/mm/image.h, kernel_image_identity).
+    struct Instance *instance;
 } LinuxEngineConfig;
 
 // A program loaded into guest memory, ready to start (worker.c, and execve).
@@ -148,7 +152,17 @@ extern const LinuxEngine linux_shadow_engine;
 // address in every worker that descends from it; LinuxEngineConfig.code_share then shares through
 // them. Not for a restored process, whose memory may need the addresses. ELFRUN_SHADOW_SHARE=0:
 // none, and the processes translate each for itself.
-void linux_shadow_share_reserve(void);
+//
+// With them, what an earlier instance of the same `program` (the instance's first, as the worker was
+// asked to run it) kept of its shared translations goes back into them and into `area`, the
+// instance's index (refactor/30-persistent-translations.md): its processes then adopt those blocks
+// instead of translating them. The file is in $ELFRUN_CACHE_DIR, else $XDG_CACHE_HOME/vmia/translations,
+// else ~/.cache/vmia/translations; ELFRUN_CACHE_DIR set empty keeps nothing.
+void linux_shadow_share_reserve(const char *program, struct KernelCodeShareArea *area);
+// The instance's first process ends: it keeps the instance's shared translations for later
+// instances of its program, when it has more than it took (above). Nothing for a process without the
+// shared banks.
+void linux_shadow_share_keep(void);
 
 // Shared by the engines' attach: makes `thread` this host thread's guest thread and gives it a
 // signal stack. Returns 0 or a negative Linux errno.

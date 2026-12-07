@@ -56,8 +56,12 @@ case's number (and ratio); the time to exit is recorded beside it (`extra.exit_m
 | `start.dynamic-glibc` | `hello.c` with the host's cc and glibc | glibc's heavier startup (ifunc resolution, more relocations, more mmaps) |
 | `start.python` | `python3 -c 'print("hello")'` in the rootfs | a large real program: many images, many pages of code |
 
-The worker keeps no translation between runs, so every repetition translates what it runs, as a
-first run does. The host page cache is warm (the files have just been read); we do not drop
+The worker keeps the translations an instance shared for later instances of the same program
+(runtime/refactor/30-persistent-translations.md), in a directory the runner makes for the run
+(`runners.py`, `Vmia.cache_dir`): a case's warmup fills it, so its measured repetitions start as a
+user's second run of the program does. (Results before that change, up to
+`results/f457797-linux-x86_64.md` and the baseline recorded with them, translated everything in
+every repetition.) The host page cache is warm (the files have just been read); we do not drop
 caches, because what we want to isolate is the translator, not the disk. (Until the AOT engine was
 retired, runtime/refactor/05-engine.md "AOT 退役", it was measured here too, with a cold and a warm
 translation cache; `results/f457797-linux-x86_64.md` is such a run.)

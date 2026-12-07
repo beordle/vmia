@@ -73,6 +73,7 @@ sh "$runtime/tools/build_linux.sh" "$out"
 # A program that loads a library with dlopen, and the library.
 "${CC:-cc}" -O1 "$here/dlopen.c" -o "$out/dlopen" -ldl
 "${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE=2 "$here/dlopen.c" -o "$out/libdlopen.so"
+"${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE=3 "$here/dlopen.c" -o "$out/libdlopen3.so"
 # Translations the instance's processes share, and two libraries of the same size to load in either
 # order (runtime/refactor/27-shared-translations.md).
 "${CC:-cc}" -O1 -pthread "$here/share.c" -o "$out/share" -ldl
@@ -117,6 +118,10 @@ for test in broker syscall_filter; do
 done
 fi
 worker=$built/elfrun-linux
+# Translations kept for later instances (runtime/refactor/30-persistent-translations.md) only where a
+# test asks for them (shadow-cache-*): every other test starts from what its own instance translates,
+# as its statistics expect.
+export ELFRUN_CACHE_DIR=
 
 # Every program is built before any part starts: the parts only run them.
 # The run that built starts the parts, each in its own directory, and reports
@@ -287,6 +292,52 @@ share_check() { # name description condition
         failed="$failed $1-stats"
     fi
 }
+# Translations kept for later instances of the same program (runtime/refactor/30-persistent-translations.md;
+# runtime/engine/shadow/x86_64_cache.h): the first run keeps them, the second takes them and
+# translates next to nothing, and a library that changed in between, renamed over or rewritten in
+# place, runs as it is now. A file cut short is not taken. With ELFRUN_SHADOW_SHARE=0 nothing is kept.
+cache_dir=$out/translations
+cache_run() { # name library
+    expect "$1" 0 env ELFRUN_CACHE_DIR="$cache_dir" ELFRUN_SHADOW_TRACE=1 ELFRUN_SHADOW_STATS=1 "$worker" "$out/dlopen" "$2"
+}
+cache_blocks() { sed -n 's/^elfrun-x86-shadow: stats //p' "$out/$1.err" | tail -n 1 | tr ' ' '\n' | sed -n 's/^blocks=//p'; }
+cache_taken() { sed -n 's/^elfrun-x86-shadow: \(-*[0-9]*\) kept translations taken.*/\1/p' "$out/$1.err"; }
+rm -rf "$cache_dir"
+cp "$out/libdlopen.so" "$out/libcache.so"
+cache_run shadow-cache-cold "$out/libcache.so"
+expect_line shadow-cache-cold stdout 'value 2'
+cache_run shadow-cache-warm "$out/libcache.so"
+expect_line shadow-cache-warm stdout 'value 2'
+if [ "${ELFRUN_SHADOW_SHARE:-}" = 0 ]; then
+    share_check shadow-cache-warm "nothing kept" '[ -z "$(ls -A "$cache_dir" 2>/dev/null)" ]'
+else
+    share_check shadow-cache-warm "the second run took the first one's translations" \
+        '[ "$(cache_taken shadow-cache-warm)" -ge 500 ] &&
+         [ $(( 4 * $(cache_blocks shadow-cache-warm) )) -le "$(cache_blocks shadow-cache-cold)" ]'
+fi
+cp "$out/libdlopen3.so" "$out/libcache.so.new" && mv "$out/libcache.so.new" "$out/libcache.so"
+cache_run shadow-cache-renamed "$out/libcache.so"
+expect_line shadow-cache-renamed stdout 'value 3'
+cat "$out/libdlopen.so" >"$out/libcache.so"
+cache_run shadow-cache-rewritten "$out/libcache.so"
+expect_line shadow-cache-rewritten stdout 'value 2'
+for file in "$cache_dir"/*; do
+    [ -f "$file" ] && head -c 4096 "$file" >"$file.cut" && mv "$file.cut" "$file"
+done
+cache_run shadow-cache-cut "$out/libcache.so"
+expect_line shadow-cache-cut stdout 'value 2'
+[ "${ELFRUN_SHADOW_SHARE:-}" = 0 ] ||
+    share_check shadow-cache-cut "a file cut short is not taken" '[ "$(cache_taken shadow-cache-cut)" = -1 ]'
+# Two instances at once keep theirs each: the file is one of them, whole.
+rm -rf "$cache_dir"
+expect shadow-cache-concurrent 0 sh -c '
+    for i in 1 2 3; do ELFRUN_CACHE_DIR="$1" "$2" "$3" "$4" >"$5.$i" & done; wait
+    ELFRUN_CACHE_DIR="$1" ELFRUN_SHADOW_TRACE=1 "$2" "$3" "$4"' - "$cache_dir" "$worker" "$out/dlopen" "$out/libcache.so" \
+    "$out/shadow-cache-concurrent.each"
+expect_line shadow-cache-concurrent stdout 'value 2'
+[ "${ELFRUN_SHADOW_SHARE:-}" = 0 ] ||
+    share_check shadow-cache-concurrent "the file is whole" '[ "$(cache_taken shadow-cache-concurrent)" -ge 500 ]'
+
 # Two processes run the same dynamic program one after the other (forked and exec'd by a third): the
 # second finds the blocks the first one translated in the index, and translates next to none of its own.
 # Its statistics count its parent's until the fork, and the parent ends last.

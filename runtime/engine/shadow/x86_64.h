@@ -165,6 +165,11 @@ typedef struct {
     // the template's): written[i] is nonzero for those. 0, or -1 when the host cannot say (the
     // engine then reads them all).
     int (*written_cells)(uintptr_t address, size_t pages, unsigned char *written);
+    // The file identity of the program image whose object (KERNEL_OBJECT_IMAGE) has key {slot,
+    // generation}: dev, ino, size, mtime and ctime (seconds, nanoseconds), and whether it is a host
+    // file's, the same in every instance (core/mm/image.h, kernel_image_identity). 0, or -1 when
+    // there is none: the image's code is not shared.
+    int (*image_identity)(uint64_t slot, uint64_t generation, uint64_t identity[7], int *persistent);
 } X86SharedBanks;
 
 // What a file a process maps privately is, as its stat says (dev, ino, size, mtime, ctime): the
@@ -348,8 +353,9 @@ int x86_shadow_write_fault(X86ThreadState *state, uint64_t address, GuestContext
 // Sets up a thread's state to start at `rip` with stack `rsp`. dispatch_sp is the host stack the
 // engine's own code runs on for this thread; it must be 16-byte aligned.
 void x86_shadow_thread_init(X86ThreadState *state, void *dispatch_sp, uint64_t rip, uint64_t rsp);
-// Guest memory [start, start + size), page aligned, is now a new private mapping of `file` from
-// `offset` on, executable and not writable: code whose translations the processes of the instance
+// Guest memory [start, start + size), page aligned, is now a new private mapping of `file`, a host
+// file (its stat the host's, the same in every instance), from `offset` on, executable and not
+// writable: code whose translations the processes of the instance
 // may share (X86ShadowHost.shared) for as long as the mapping stays as it is. The host says so
 // right after it mapped it, with the guest memory locked for writing, as the change was made. Does
 // nothing where the process does not share.
