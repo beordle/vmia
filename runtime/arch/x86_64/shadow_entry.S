@@ -47,6 +47,15 @@
     mov [rdx + X86_SAVED_R13], r13
     mov [rdx + X86_SAVED_R14], r14
     mov [rdx + X86_SAVED_R15], r15
+#ifndef __APPLE__
+    // A reg window's code (X86_WINDOW_REG) has the base in r15, the guest's r15 in its window word.
+    movsxd rax, dword ptr [rip + X86_SYM(x86_window_reg_slot)]
+    test eax, eax
+    jz .Lno_reg_window\@
+    mov rax, gs:[rax + X86_WINDOW_WORD_R15]
+    mov [rdx + X86_SAVED_R15], rax
+.Lno_reg_window\@:
+#endif
 .endm
 
 // Macro: the thread leaves translated code; save its GPRs and vector state into X86ThreadState
@@ -83,6 +92,17 @@ X86_SYM(x86_64_shadow_restore_check):
     mov edx, [rbx + X86_XSAVE_MASK + 4]
     xrstor64 [rcx]
 L_x86_vector_live:
+    mov r15, [rbx + X86_SAVED_R15]       // (32-bit code's is the translation's: any value does)
+#ifndef __APPLE__
+    // A reg window's code (X86_WINDOW_REG) runs with the base in r15, the guest's r15 in its window
+    // word (x86_window_reg_slot, the words' place from the GS base; 0: none).
+    movsxd rcx, dword ptr [rip + X86_SYM(x86_window_reg_slot)]
+    test ecx, ecx
+    jz L_x86_restore_no_reg_window
+    mov gs:[rcx + X86_WINDOW_WORD_R15], r15
+    mov r15, gs:[rcx + X86_WINDOW_WORD_BASE]
+L_x86_restore_no_reg_window:
+#endif
     push qword ptr [rbx + X86_SAVED_RFLAGS]
     popfq                                // restore guest RFLAGS while still on host dispatch_sp!
 .globl X86_SYM(x86_64_shadow_restore_guest_flags)
@@ -105,7 +125,6 @@ X86_SYM(x86_64_shadow_restore_guest_flags):
     mov r12, [rbx + X86_SAVED_R12]
     mov r13, [rbx + X86_SAVED_R13]
     mov r14, [rbx + X86_SAVED_R14]
-    mov r15, [rbx + X86_SAVED_R15]
     mov rsp, [rbx + X86_SAVED_RSP]       // switch to guest RSP (Red Zone untouched!)
     // Jump to the shadow PC with every guest register restored and no register to spare: stage
     // the target below the red zone, with RSP below it so that no exception frame lands on it

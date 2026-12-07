@@ -56,6 +56,9 @@ typedef struct LinuxGuestThread {
     // handler (core/syscall_fast.h): the worker's to set before attach or clone hands the thread
     // to the engine.
     struct KernelTask *task;
+    // A guest window's words (arch/x86_64/shadow_abi.h, X86_WINDOW_WORD_*) in the slot and reg
+    // variants (--debug window-variant), which find them through GS: the engine's.
+    uint64_t window_words[X86_WINDOW_WORDS];
 } LinuxGuestThread;
 
 // Answers one guest system call on the guest thread, on a host stack. The engine hands over the

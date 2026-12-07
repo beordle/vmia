@@ -10,6 +10,7 @@ arch/x86_64/shadow_emit.c ignored host  a sink for discarded bytes
 arch/x86_64/window.c ignored host  the same sink, emit_fixup's, for the fixups of window.c
 arch/x86_64/shadow_emit.c x86_table_hash host  the lookup table's hash, chosen for the host CPU
 arch/x86_64/window.c x86_window_state_offset host  where the host's thread-local state pointer is from its FS base
+arch/x86_64/window.c x86_window_reg_slot host  where a reg window's threads keep their window words from GS (0: none)
 cli/main.c command host  the command line this host process was started with
 core/fd/file_io.c none host  the byte of an empty write
 core/fd/file_lock.c table host  the flock and OFD locks of this host process's descriptions, which the guest processes it runs share as Linux's share one table
