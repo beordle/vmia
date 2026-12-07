@@ -593,10 +593,8 @@ static int64_t epoll_wait_guest(KernelTask *task, const GuestHost *host, const u
     } else if ((int32_t)args[3] >= 0) {
         deadline_ns = (int64_t)(int32_t)args[3] * 1000000;
     }
-    if (deadline_ns > 0) {
-        int64_t now = kernel_clock_monotonic_ns();
-        deadline_ns = now > INT64_MAX - deadline_ns ? INT64_MAX : now + deadline_ns;
-    }
+    // Fixed when the call first runs, not again when it runs after a park (core/event/park.h).
+    if (deadline_ns > 0) deadline_ns = kernel_park_timeout(task, deadline_ns);
     int set_mask = kind != EPOLL_WAIT && args[4];
     uint64_t mask = 0;
     if (set_mask) {
@@ -615,7 +613,9 @@ static int64_t epoll_wait_guest(KernelTask *task, const GuestHost *host, const u
     GuestFdEvent *events = (size_t)limit <= 64 ? stack_events : kernel_call_alloc((size_t)limit * sizeof(*events));
     if (!events) return -LINUX_ENOMEM;
     if (set_mask) kernel_signal_wait_mask_begin(task, mask);
+    int was_open = kernel_park_open(task);
     int64_t count = host->events->wait((int)(uint32_t)args[0], events, (size_t)limit, deadline_ns);
+    kernel_park_close(task, was_open);
     if (set_mask) kernel_signal_wait_mask_end(task, count);
     if (count <= 0) {
         if (events != stack_events) kernel_call_free(events);

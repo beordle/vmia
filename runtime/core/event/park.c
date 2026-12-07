@@ -132,8 +132,18 @@ void kernel_park_wait(KernelTask *task) {
     kernel_block_end(task);
 }
 
+void kernel_park_finally(KernelTask *task, void (*finish)(void *context, uint64_t value), void *context,
+                         uint64_t value) {
+    KernelPark *park = &task->park;
+    park->finish = finish;
+    park->finish_context = context;
+    park->finish_value = value;
+}
+
 void kernel_park_settle(KernelTask *task) {
     KernelPark *park = &task->park;
+    if (park->finish) park->finish(park->finish_context, park->finish_value);
+    park->finish = NULL;
     kernel_park_drop(park->waits, park->wait_count);
     park->wait_count = 0;
     park->native_count = 0;

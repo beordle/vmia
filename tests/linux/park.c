@@ -2,7 +2,7 @@
 // blocking reads and writes of pipes (a reader woken by a writer thread, a signal with and without
 // SA_RESTART, a large write that a reader drains slowly, the same write cut short by a signal),
 // an eventfd, a timerfd, readv; poll, select and ppoll (woken, timed out, a timeout that wake-ups
-// do not stretch, the temporary signal mask); and the blocking open of a FIFO. Prints the same
+// do not stretch, the temporary signal mask); epoll_wait and epoll_pwait the same; and the blocking open of a FIFO. Prints the same
 // lines natively and under the worker.
 #define _GNU_SOURCE
 #include <errno.h>
@@ -14,6 +14,7 @@
 #include <string.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/select.h>
 #include <sys/stat.h>
@@ -369,6 +370,62 @@ static void fifo(void) {
     unlink(fifo_path);
 }
 
+static void epolled(void) {
+    int p[2];
+    open_pipe(p);
+    int ep = epoll_create1(0);
+    struct epoll_event event = {.events = EPOLLIN, .data.u32 = 7};
+    epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &event);
+    Later l = {.fd = p[1], .delay = 50, .length = 1};
+    pthread_t thread = start(&l);
+    struct epoll_event got_event = {0};
+    int got = epoll_wait(ep, &got_event, 1, -1);
+    pthread_join(thread, NULL);
+    printf("epoll woken: %d %u\n", got, got_event.data.u32);
+    char byte;
+    if (read(p[0], &byte, 1) != 1) perror("drain");
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    got = epoll_wait(ep, &got_event, 1, 100);
+    printf("epoll timed out: %d, waited enough %d\n", got, since_ms(&t0) >= 100);
+    // Wake-ups that leave nothing ready: a reader taking bytes from a full pipe watched for EPOLLOUT.
+    int q[2];
+    open_pipe(q);
+    fcntl(q[1], F_SETFL, O_NONBLOCK);
+    static char fill[65536];
+    while (write(q[1], fill, sizeof(fill)) > 0) {}
+    struct epoll_event out = {.events = EPOLLOUT, .data.u32 = 9};
+    epoll_ctl(ep, EPOLL_CTL_ADD, q[1], &out);
+    pthread_t nibbler;
+    pthread_create(&nibbler, NULL, nibble, &q[0]);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    got = epoll_wait(ep, &got_event, 1, 300);
+    long waited = since_ms(&t0);
+    pthread_join(nibbler, NULL);
+    printf("epoll woken early: %d, ended in time %d\n", got, waited >= 300 && waited < 600);
+    // epoll_pwait lets SIGUSR1 in for the wait only.
+    caught = 0;
+    sigset_t blocked, during, after;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &blocked, NULL);
+    sigemptyset(&during);
+    Later s = {.delay = 50, .target = pthread_self(), .signal_first = 1, .signal = SIGUSR1};
+    thread = start(&s);
+    got = epoll_pwait(ep, &got_event, 1, 2000, &during);
+    int error = got < 0 ? errno : 0;
+    pthread_join(thread, NULL);
+    pthread_sigmask(SIG_BLOCK, NULL, &after);
+    printf("epoll_pwait: %d %s, caught %d, blocked after %d\n", got, error ? strerror(error) : "", (int)caught,
+           sigismember(&after, SIGUSR1));
+    pthread_sigmask(SIG_UNBLOCK, &blocked, NULL);
+    close(ep);
+    close(p[0]);
+    close(p[1]);
+    close(q[0]);
+    close(q[1]);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     woken_read();
@@ -383,6 +440,7 @@ int main(void) {
     poll_woken_early();
     selected();
     ppolled();
+    epolled();
     fifo();
     return 0;
 }
