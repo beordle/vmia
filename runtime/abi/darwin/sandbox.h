@@ -1,0 +1,43 @@
+#ifndef VMIA_GUEST_DARWIN_SANDBOX_H
+#define VMIA_GUEST_DARWIN_SANDBOX_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+enum {
+    DARWIN_SANDBOX_APPLY_PROFILE = 0,
+    DARWIN_SANDBOX_CHECK = 2,
+    DARWIN_SANDBOX_SET_STORAGE_LABEL = 0x105,
+    DARWIN_SANDBOX_PROFILE_MAX = 1024 * 1024,
+    DARWIN_SANDBOX_NAME_GLOBAL = 6,
+    DARWIN_SANDBOX_NAME_LOCAL = 7,
+    DARWIN_SANDBOX_NAME_XPC = 0x32,
+};
+#define DARWIN_SANDBOX_CHECK_AUDIT UINT64_C(0x40000000)
+
+typedef struct {
+    uint64_t bytecode, size, container, container_size;
+} DarwinSandboxApply;
+
+typedef struct {
+    uint64_t decision, pid, operation, filter, argument, flags, pid_version;
+} DarwinSandboxQuery;
+
+// View of a single compiled profile, with bytecode owned by the caller.
+typedef struct {
+    const uint8_t *bytes;
+    size_t size, nodes, data;
+    unsigned operations, node_count;
+} DarwinSandboxProfile;
+
+int darwin_sandbox_profile_decode(const uint8_t *bytes, size_t size, DarwinSandboxProfile *profile);
+static inline int darwin_sandbox_is_name_filter(uint64_t type) {
+    return type == DARWIN_SANDBOX_NAME_GLOBAL || type == DARWIN_SANDBOX_NAME_LOCAL ||
+           type == DARWIN_SANDBOX_NAME_XPC;
+}
+// Operation numbers belong to the guest's compiler build. Return 0 for allow, 1 for deny,
+// or a negative errno if the bytes are malformed or a required predicate is unsupported.
+int darwin_sandbox_name_decision(const DarwinSandboxProfile *profile, unsigned operation,
+                                  unsigned filter, const char *name);
+
+#endif

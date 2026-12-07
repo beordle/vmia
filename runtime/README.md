@@ -27,7 +27,7 @@ Use `ELFRUN_TRACE=1` to trace guest system calls and child program loads. On the
 
 Each boot starts with an empty `/private/var/folders` in the upper layer. On the installed macOS root, the original `dirhelper` creates the boot user's cache tree with its `folders` storage label and `SF_NOUNLINK` flags. The macOS launcher verifies the Apple signatures of `dirhelper` and dyld and supplies their digests to the core. The core matches the actual executable and interpreter loaded from the read-only root and limits label assignment to descendants of `/private/var/folders`. The protection prevents guest deletion, renaming or replacement of the marked directories.
 
-Guest `launchd` loads the original WindowServer service definition. It denies lookups for that service while the guest Sandbox lookup ABI is unavailable. In a direct diagnostic run, the original WindowServer reached sandbox initialization and stopped when applying its profile.
+Guest `launchd` loads the original WindowServer service definition. The core validates the guest PID and generation in audit-token lookup requests, and can evaluate the name rules of a compiled profile. Profile installation and enforcement at guest operation boundaries are pending. Guest `launchd` therefore denies WindowServer lookups. In a direct diagnostic run, the original WindowServer submitted its compiled profile and stopped when installation returned `ENOSYS`.
 
 ## Native macOS x86-64 worker
 

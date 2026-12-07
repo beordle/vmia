@@ -228,6 +228,7 @@ abi/aarch64/signal_frame.c
 abi/darwin/bootstrap.c
 abi/darwin/macho.c
 abi/darwin/cache.c
+abi/darwin/sandbox.c
 core/task/darwin_program.c
 core/task/darwin_syscall.c
 core/task/darwin_workqueue.c

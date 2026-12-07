@@ -1,5 +1,6 @@
 #include "fixed_native.h"
 #include "abi/darwin/macho.h"
+#include "abi/darwin/sandbox.h"
 #include "guest_primitives.h"
 #include "../../arch/aarch64/insn_isa.h"
 #include "../../engine/shadow/aarch64.h"
@@ -996,18 +997,38 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
             dprintf(engine.diagnostic_fd, "elfrun Darwin mkdir path=%s -> %lld worker=%d\n",
                     path, (long long)result.value, getpid());
     }
-    if (engine.trace && number == 381 && (result.value == -LINUX_ENOSYS || arch->saved_x[1] == 0x105)) {
+    if (engine.trace && number == 381) {
         char policy[64];
         if (!guest_copy_string(engine.memory, arch->saved_x[0], policy, sizeof(policy))) {
-            dprintf(engine.diagnostic_fd, "elfrun Darwin MAC policy=%s call=%u worker=%d\n",
-                    policy, (uint32_t)arch->saved_x[1], getpid());
-            if (!strcmp(policy, "Sandbox") && arch->saved_x[1] == 0x105) {
+            unsigned command = (uint32_t)arch->saved_x[1];
+            int sandbox = !strcmp(policy, "Sandbox");
+            if (result.value == -LINUX_ENOSYS || sandbox)
+                dprintf(engine.diagnostic_fd, "elfrun Darwin MAC policy=%s call=%u worker=%d\n",
+                        policy, command, getpid());
+            if (sandbox && command == DARWIN_SANDBOX_SET_STORAGE_LABEL) {
                 struct { uint64_t fd, label; } request;
                 char label[64];
                 if (!guest_copy_in(engine.memory, arch->saved_x[2], &request, sizeof(request)) &&
                     !guest_copy_string(engine.memory, request.label, label, sizeof(label)))
                     dprintf(engine.diagnostic_fd, "elfrun Darwin rootless storage fd=%llu label=\"%s\" -> %lld worker=%d\n",
                             (unsigned long long)request.fd, label, (long long)result.value, getpid());
+            } else if (sandbox && command == DARWIN_SANDBOX_CHECK) {
+                DarwinSandboxQuery request;
+                char operation[64], name[256];
+                if (!guest_copy_in(engine.memory, arch->saved_x[2], &request, sizeof(request)) &&
+                    darwin_sandbox_is_name_filter(request.filter) &&
+                    !guest_copy_string(engine.memory, request.operation, operation, sizeof(operation)) &&
+                    !strcmp(operation, "mach-lookup") &&
+                    !guest_copy_string(engine.memory, request.argument, name, sizeof(name)))
+                    dprintf(engine.diagnostic_fd, "elfrun Darwin Sandbox %s name=%s pid=%llu version=%llu -> %lld worker=%d\n",
+                            operation, name, (unsigned long long)request.pid, (unsigned long long)request.pid_version,
+                            (long long)result.value, getpid());
+            } else if (sandbox && command == DARWIN_SANDBOX_APPLY_PROFILE) {
+                DarwinSandboxApply request;
+                if (!guest_copy_in(engine.memory, arch->saved_x[2], &request, sizeof(request)))
+                    dprintf(engine.diagnostic_fd, "elfrun Darwin Sandbox profile bytes=%llu layout=%s -> %lld worker=%d\n",
+                            (unsigned long long)request.size, result.value == -LINUX_ENOSYS ? "recognized" : "unvalidated",
+                            (long long)result.value, getpid());
             }
         }
     }

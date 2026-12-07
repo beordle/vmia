@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include "../../../runtime/abi/darwin/wire.h"
+#include "../../../runtime/abi/darwin/sandbox.h"
 
 extern mach_port_t mk_timer_create(void);
 extern kern_return_t mk_timer_destroy(mach_port_t port);
@@ -33,6 +34,8 @@ extern int proc_track_dirty(pid_t pid, uint32_t flags);
 extern int proc_set_dirty(pid_t pid, bool dirty);
 extern int proc_get_dirty(pid_t pid, uint32_t *flags);
 extern int proc_clear_dirty(pid_t pid, uint32_t flags);
+extern int sandbox_check_by_audit_token(audit_token_t token, const char *operation, int filter, ...);
+extern int __mac_syscall(const char *policy, int call, void *request);
 
 // The public Mach headers omit TASK_ACCESS_PORT.
 enum { TASK_ACCESS_PORT_SELECTOR = 9, PROC_PID_BSD_WITH_UNIQUE_ID = 18 };
@@ -306,6 +309,11 @@ static int verify_peer_process(pid_t pid, const audit_token_t *audit) {
         proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &short_info, sizeof(short_info)) != sizeof(short_info))
         return 1;
     static const uint8_t no_uuid[16];
+    audit_token_t stale = *audit;
+    stale.val[7] = stale.val[7] == 1 ? 2 : 1;
+    if (sandbox_check_by_audit_token(*audit, "mach-lookup", 2, "org.vmia.test") != -1 || errno != ENOSYS ||
+        sandbox_check_by_audit_token(stale, "mach-lookup", 2, "org.vmia.test") != -1 || errno != ESRCH)
+        return 1;
     return peer.bsd.pid != (uint32_t)pid || peer.bsd.parent_pid != (uint32_t)getpid() ||
            peer.unique.identity == own.unique.identity || peer.unique.parent_identity != own.unique.identity ||
            (uint32_t)peer.unique.version != audit->val[7] || peer.unique.parent_version != own.unique.version ||
@@ -313,6 +321,14 @@ static int verify_peer_process(pid_t pid, const audit_token_t *audit) {
            memcmp(peer.unique.executable_uuid, own.unique.executable_uuid, sizeof(no_uuid)) ||
            short_info.pbsi_pid != peer.bsd.pid || short_info.pbsi_uid != peer.bsd.uid ||
            strcmp(short_info.pbsi_comm, peer.bsd.comm);
+}
+
+static int verify_sandbox_apply_validation(void) {
+    unsigned char bytecode[32] = {[2] = 1, [4] = 1, [24] = 1, [25] = 5};
+    DarwinSandboxApply request = {.bytecode = (uintptr_t)bytecode, .size = sizeof(bytecode)};
+    if (__mac_syscall("Sandbox", DARWIN_SANDBOX_APPLY_PROFILE, &request) != -1 || errno != ENOSYS) return 1;
+    bytecode[16] = 1;
+    return __mac_syscall("Sandbox", DARWIN_SANDBOX_APPLY_PROFILE, &request) != -1 || errno != EINVAL;
 }
 
 static int verify_port_exec(char *path, int bootstrap) {
@@ -527,6 +543,7 @@ int main(int argc, char **argv) {
     if (verify_process_events()) return 11;
     if (verify_activity_tracking()) return 16;
     if (verify_directory_search()) return 17;
+    if (verify_sandbox_apply_validation()) return 18;
     if (pthread_setname_np("VMIA Mach process observer")) return 12;
     struct task_qos_policy qos = {LATENCY_QOS_TIER_2, THROUGHPUT_QOS_TIER_3};
     if (task_policy_set(mach_task_self(), TASK_BASE_QOS_POLICY, (task_policy_t)&qos, TASK_QOS_POLICY_COUNT)) return 13;
