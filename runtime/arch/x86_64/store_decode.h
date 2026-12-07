@@ -6,7 +6,7 @@
 // or an immediate, MOVNTI, and the SSE moves of an XMM register or a part of one to memory, with
 // any addressing form of 64-bit addressing, RIP-relative included. Everything else is refused, and
 // the engine lets the instruction run again on a writable page (the way without replay): a
-// segment override, a 32-bit address size, LOCK, VEX and EVEX forms, read-modify-writes, string
+// segment override (but a window's gs:, X86StoreRegs.window), a 32-bit address size, LOCK, VEX and EVEX forms, read-modify-writes, string
 // stores, PUSH, CALL and stores of the x87 and MMX registers.
 
 #include "../guest_store.h"
@@ -20,6 +20,9 @@ typedef struct {
     uint64_t rip;     // the instruction's own address
     // xmm0 to xmm15, or NULL where the host does not give them: SSE stores are then refused.
     const unsigned char (*xmm)[16];
+    // Code of a guest window (arch/x86_64/window.h): a gs: operand names the guest address it
+    // computes, and gpr[4] is the guest's RSP. Elsewhere a segment override is refused.
+    int window;
 } X86StoreRegs;
 
 // Decodes the instruction at `code`, of which `max` bytes are readable. 0 with *out filled

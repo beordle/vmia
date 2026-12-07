@@ -462,7 +462,8 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
         // An address in a guest window is the guest's to see (a host PC, SIGILL's and SIGFPE's, is not).
         uint64_t address = (uintptr_t)info->si_addr;
         const LinuxEngineSpace *in = shadow_space_of(state);
-        if (in->space->window.base && address >= host_low(in) && address < host_high(in)) address = guest_of(in, address);
+        const GuestWindow *window = &in->space->window;
+        if (window->base && address - window->base < window->size) address = guest_window_guest(window, address);
         X86ShadowSignal fault = {.signal = signal, .code = info->si_code, .address = address,
                                  .after = signal == SIGTRAP, .has_trap = 1,
                                  .trapno = (uint32_t)uc->uc_mcontext.gregs[REG_TRAPNO],

@@ -2175,6 +2175,17 @@ uintptr_t x86_64_shadow_safe_point(X86ThreadState *state) {
         // A fault whose si_addr is its instruction's address (SIGILL, SIGFPE) was reported with
         // the host's: the guest's is the one it sees.
         if (signal.precise && !signal.after && signal.address == pc) signal.address = state->saved_rip;
+        // In a guest window, what the guest has not mapped is the window's reservation, which the host
+        // reports as protected: Linux reports it as not mapped.
+        if (engine->host.window.base && signal.signal == LINUX_SIGSEGV && signal.code == LINUX_SEGV_ACCERR) {
+            if (engine->host.lock_memory) engine->host.lock_memory(engine->host.context);
+            int mapped = guest_mapped(engine, signal.address);
+            if (engine->host.unlock_memory) engine->host.unlock_memory(engine->host.context);
+            if (!mapped) {
+                signal.code = LINUX_SEGV_MAPERR;
+                signal.error &= ~1u; // the page fault's P bit: no page there
+            }
+        }
         if (engine->trace_faults) trace_fault(engine, state, pc, &signal);
         engine->host.safe_point(state, &signal);
     } else {
@@ -2352,11 +2363,14 @@ static int decode_store(X86ShadowSpace *engine, const GuestContext *regs, const 
     size_t used = engine->spaces.banks[bank].used;
     if (offset >= used) return -1;
     size_t available = used - offset;
+    // In a guest window the machine's RSP is the host's, and a gs: operand the guest's address.
+    uint64_t base = engine->host.window.base;
     X86StoreRegs store_regs = {
-        .gpr = {regs->rax, regs->rcx, regs->rdx, regs->rbx, regs->rsp, regs->rbp, regs->rsi, regs->rdi,
+        .gpr = {regs->rax, regs->rcx, regs->rdx, regs->rbx, regs->rsp - base, regs->rbp, regs->rsi, regs->rdi,
                 regs->r8, regs->r9, regs->r10, regs->r11, regs->r12, regs->r13, regs->r14, regs->r15},
         .rip = regs->rip,
         .xmm = xmm,
+        .window = base != 0,
     };
     return x86_store_decode((const unsigned char *)pc, available < 15 ? available : 15, &store_regs, store);
 }
@@ -2525,6 +2539,7 @@ static void load_host_registers(X86ThreadState *state, const GuestContext *regs)
     uint16_t cs = state->segment_selectors[1];
     GuestContext guest = *regs;
     guest.cs = cs;
+    guest.rsp = regs->rsp - state->rsp_bias; // the machine's RSP is the host's (X86ThreadState.rsp_bias)
     // The host's TF is the engine's (x86_shadow_steer): the guest's stays.
     guest.rflags = (guest.rflags & ~(uint64_t)RFLAGS_TF) | (state->guest_tf ? RFLAGS_TF : 0);
     if (cs == X86_USER32_CS) memcpy(&guest.r8, state->compat_high, sizeof(state->compat_high));
