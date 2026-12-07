@@ -302,12 +302,12 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 - **`KERNEL_PARK` 是调用的答案**：经过它的上层只能原样返回，不能当成失败换一条路再试。路径解析在整路径打开失败后会逐段再开一次（`resolve_again`），`KERNEL_PARK` 和等待里得到的 `-EINTR` 不在其列：再开一次会让 FIFO 的对端多看到一次 open。
 - **等待之外的登记**：`epoll_wait` 在共享实例里登记自己在等（`shared_epoll_begin_wait`），停下时交给记录的结束回调（`kernel_park_finally`），等待结束、waiter 摘下之前撤掉。
 - **临时信号掩码**（`ppoll`、`pselect6`、`epoll_pwait`）：停下期间一直生效，重做时不再保存第二次（`kernel_signal_wait_mask_begin`/`_end`）。
-- **fork**：挂起线程保持的文件引用都在它的记录里，子进程丢弃其他线程时（`kernel_task_release`）一并放掉。
+- **fork**：挂起线程保持的东西都在它的记录里，子进程丢弃其他线程时（`kernel_task_release`）一并放掉——只放进程自己的。实例共享内存里的记录（文件锁的 POSIX 等待记录、共享 epoll 的等待登记）仍是父进程那个线程的：释放时先看是谁登记的（`processes->self`），和对象的持有者按进程计数一样。
 - **Windows**：poll 和 epoll 暂不停下（它的宿主用 `WSAPoll` 加自己的唤醒 socket 睡，还不是一个 `wait_native`）。代码照样在 Windows 上编译，只是运行时不选（`may_park`）。
 
 **和 Linux 的差别**：重做时按描述符号重新找文件。等待期间别的线程把这个描述符关掉或换成别的文件时，Linux 继续等原来的文件，这里会得到 `EBADF` 或用到新文件。这种情况本身是程序的竞争。
 
-**测试**：`tests/linux/park.c` 在原生和 worker 下输出逐行相同：管道读写（被写者唤醒、信号打断有无 `SA_RESTART`、1 MiB 阻塞写被慢慢读完、被信号截断返回部分量）、`readv`、eventfd、timerfd；`poll`/`select` 被唤醒和超时、频繁的假唤醒不会拉长超时、`ppoll` 的临时掩码；`epoll_wait`、`epoll_pwait` 同样几种；FIFO 阻塞 open（对端打开后立刻关闭也能结束，被信号打断；guest tmpfs 和宿主目录各一次）；`flock` 等另一个持有者、被信号打断，`F_SETLKW` 等另一个进程；`waitpid` 等慢的子进程、被信号打断（有无 `SA_RESTART`）；`nanosleep`、`clock_nanosleep` 按时结束、被信号打断（`rem` 相对时写、绝对时不写）、被阻塞的信号反复踢也不会拉长、Linux 不支持睡眠的时钟被拒绝；`sigsuspend`、`pause` 被信号结束、掩码之后复原，`rt_sigtimedwait` 取到后来发的被阻塞信号、按时超时（别的被阻塞信号不断到来也不会拉长）、被它不等的信号打断。锁的用例放在 guest 自己的 tmpfs（`/dev/shm`）上：`/tmp` 是宿主目录，那里的锁在宿主里阻塞，不经过这里；宿主目录里的 FIFO 是标记文件，打开的是实例的 FIFO（`core/event/shared_pipe.c`），也会停下。
+**测试**：`tests/linux/park.c` 在原生和 worker 下输出逐行相同：管道读写（被写者唤醒、信号打断有无 `SA_RESTART`、1 MiB 阻塞写被慢慢读完、被信号截断返回部分量）、`readv`、eventfd、timerfd；`poll`/`select` 被唤醒和超时、频繁的假唤醒不会拉长超时、`ppoll` 的临时掩码；`epoll_wait`、`epoll_pwait` 同样几种；FIFO 阻塞 open（对端打开后立刻关闭也能结束，被信号打断；guest tmpfs 和宿主目录各一次）；`flock` 等另一个持有者、被信号打断，`F_SETLKW` 等另一个进程，等待中的进程 fork 之后死锁仍被检测到（`EDEADLK`）；`waitpid` 等慢的子进程、被信号打断（有无 `SA_RESTART`）；`nanosleep`、`clock_nanosleep` 按时结束、被信号打断（`rem` 相对时写、绝对时不写）、被阻塞的信号反复踢也不会拉长、Linux 不支持睡眠的时钟被拒绝；`sigsuspend`、`pause` 被信号结束、掩码之后复原，`rt_sigtimedwait` 取到后来发的被阻塞信号、按时超时（别的被阻塞信号不断到来也不会拉长）、被它不等的信号打断。锁的用例放在 guest 自己的 tmpfs（`/dev/shm`）上：`/tmp` 是宿主目录，那里的锁在宿主里阻塞，不经过这里；宿主目录里的 FIFO 是标记文件，打开的是实例的 FIFO（`core/event/shared_pipe.c`），也会停下。
 
 **下一批**：socket（`core/net/socket.c`、`unix_socket.c`，M4 拆分时一起）、宿主文件上的阻塞（宿主锁、宿主自己的 FIFO：在 wasm 上换成异步 I/O）；然后是共享 futex。
 

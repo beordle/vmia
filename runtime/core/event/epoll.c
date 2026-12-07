@@ -1857,13 +1857,15 @@ static uint32_t shared_epoll_begin_wait(KernelEvent *epoll, uint32_t generation)
     return index;
 }
 
+// The wait's record goes, in the process that made it: the child of a fork lets go of the other
+// threads' parked waits (core/event/park.h), and one of them is still the parent's.
 static void shared_epoll_end_wait(KernelEvent *epoll, uint32_t index) {
     if (!index) return;
     KernelSharedEvents *events = epoll->instance->events;
     event_lock(epoll);
     uint32_t *link = &epoll->record->wait_head;
     while (*link && *link != index) link = &events->waits[*link - 1].next;
-    if (*link) free_shared_wait(events, link);
+    if (*link && events->waits[index - 1].pid == epoll->instance->processes->self) free_shared_wait(events, link);
     event_unlock(epoll);
 }
 

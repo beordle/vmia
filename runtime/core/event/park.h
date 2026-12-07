@@ -24,6 +24,11 @@
 // decides for itself: a signal it can take is the call's to see (kernel_park_hold returns EINTR
 // rather than park when there is one), a timeout the call's to find passed.
 //
+// A fork's child lets go of its other threads' parked calls (kernel_task_release), whose threads it
+// does not have: what they kept of the process's own goes with them. What is the instance's, a
+// record in its shared memory, is still the parent's waiting thread's: its release looks whose it
+// is (the instance's processes->self), as an object's holders are counted by process.
+//
 // Who may park: the place that knows the call has done nothing it cannot do again says so
 // (kernel_park_open), and a wait under it parks; any other wait sleeps where it is. Each wait that
 // still sleeps where it is is one a host that cannot block a thread cannot have (34-wasm.md 7.2).
