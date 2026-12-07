@@ -367,7 +367,7 @@ void kernel_futex_interrupt_tid(KernelFutexTable *table, uint32_t tid) {
 // A parked waiter (core/event/park.h), taken off its queue unless it was woken, and freed: what the
 // park releases when the call ends without running again (its thread ends, or its process forked
 // and the child lets go of the other threads).
-static int park_tag;
+static const char park_tag = 0; // what kernel_park_keep keeps a waiter under: its address
 
 static void release_waiter(void *object) {
     KernelFutexWaiter *waiter = object;
