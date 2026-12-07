@@ -62,7 +62,7 @@ Linux 内核没有这个问题：映像是文件的私有映射，没写过的�
 | 平台 | 状态 | 验证 |
 | --- | --- | --- |
 | Linux x86-64 | `load_elf` 调 `kernel_image_load`；memfd 私有映射 | 本机全部测试 |
-| Windows x64 | `map_elf` 调 `kernel_image_load`（固定地址的 ET_EXEC 仍走 `place_fixed` 的拷贝）；ld.so 整体映射的共享库（`map_library`）同样共享；写时复制视图 | wine：冒烟测试与改动前一致，另有专门的 fork、切分、exec 检查 |
+| Windows x64 | `map_elf` 调 `kernel_image_load`，固定地址的 ET_EXEC 也是，装在它自己的地址（只有 guest 地址不是宿主地址的 worker，即设了 `place_fixed` 的，才另走拷贝）；ld.so 整体映射的共享库（`map_library`）同样共享；写时复制视图 | wine：冒烟测试与改动前一致，另有专门的 fork、切分、exec 检查 |
 | Windows ARM64 | 同一个装载器；这个 worker 没有实例，照旧拷贝 | 只编译 |
 | macOS ARM64 | `fixed_native.c` 的位置无关映像用 `kernel_image_acquire`，`mmap(MAP_PRIVATE \| MAP_FIXED)` 映射；固定地址的照旧拷贝 | zig 交叉编译加桩头文件做类型检查，未运行 |
 | macOS x86-64 | 不考虑 | — |
