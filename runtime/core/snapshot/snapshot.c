@@ -16,6 +16,7 @@
 #include "core/instance/instance.h"
 #include "core/event/kernel_lock.h"
 #include "core/fs/mount_space.h"
+#include "core/task/pidfd.h"
 #include "core/task/signalfd.h"
 #include "core/snapshot/snapshot_process_table.h"
 #include "core/task/sys_cred.h"
@@ -1759,6 +1760,7 @@ static const KernelSnapshotFileKind *find_kind(const KernelSnapshotRestore *rest
         &closed_kind, &tmpfs_file_kind, &kernel_eventfd_snapshot_kind, &kernel_timerfd_snapshot_kind, &kernel_epoll_snapshot_kind,
         &kernel_signalfd_snapshot_kind, &kernel_generated_snapshot_kind, &kernel_camera_snapshot_kind,
         &kernel_uevent_snapshot_kind, &kernel_proc_fdinfo_snapshot_kind, &kernel_shared_pipe_snapshot_kind,
+        &kernel_pidfd_snapshot_kind,
     };
     for (size_t i = 0; i < sizeof(core_kinds) / sizeof(core_kinds[0]); ++i)
         if (core_kinds[i]->id == id) return core_kinds[i];

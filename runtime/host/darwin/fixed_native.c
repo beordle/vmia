@@ -816,6 +816,8 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         int kind = call.number == 220 ? kernel_clone_decode(GUEST_AARCH64, call.args, &request)
                     : kernel_clone3_decode(task->process->memory, task->process->abi->task_size, call.args[0], call.args[1], &request);
         if (kind < 0) { result.value = kind; break; }
+        // No pidfds without the instance's process table (core/task/pidfd.h).
+        if (request.flags & KERNEL_CLONE_PIDFD) { result.value = -LINUX_EINVAL; break; }
         uint64_t flags = request.flags;
         if (kind == KERNEL_TASK_PROCESS &&
             ((flags & inline_vfork_resources) ||

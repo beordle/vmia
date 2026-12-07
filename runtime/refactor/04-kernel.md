@@ -240,7 +240,7 @@ typedef struct KernelCloneArgs {
 } KernelCloneArgs;
 ```
 
-2. `sys_clone` 在 core 校验标志组合，线程和进程分别走现有宿主创建路径。`clone3` 也在 core 解码，接收按长度版本化的参数，把栈基址和长度转换为栈顶，并把退出信号和 TID 指针转换为同一份 clone 请求。`CLONE_CLEAR_SIGHAND` 由 core 重置子进程的私有信号处置和进程表里的 `SIGCHLD` 策略，保留显式的 `SIG_IGN`。宿主在子进程开始运行前完成复制和信号路由。core 在分配子进程之前检查其他命名空间所需的 `CAP_SYS_ADMIN`。同时请求新 user 和 PID 命名空间时，进程表先建立子进程的新 user 命名空间，再按新凭据检查 PID 命名空间权限。pidfd、指定 TID 和 cgroup 放置等扩展仍返回 `EINVAL`。
+2. `sys_clone` 在 core 校验标志组合，线程和进程分别走现有宿主创建路径。`clone3` 也在 core 解码，接收按长度版本化的参数，把栈基址和长度转换为栈顶，并把退出信号和 TID 指针转换为同一份 clone 请求。`CLONE_CLEAR_SIGHAND` 由 core 重置子进程的私有信号处置和进程表里的 `SIGCHLD` 策略，保留显式的 `SIG_IGN`。宿主在子进程开始运行前完成复制和信号路由。core 在分配子进程之前检查其他命名空间所需的 `CAP_SYS_ADMIN`。同时请求新 user 和 PID 命名空间时，进程表先建立子进程的新 user 命名空间，再按新凭据检查 PID 命名空间权限。`CLONE_PIDFD` 见 4f 的“pidfd”；指定 TID 和 cgroup 放置等扩展仍返回 `EINVAL`。
 3. `core/` 负责：分配 tid；初始化子线程的 `KernelTask`（复制掩码和 `comm`，清空待决信号和备用栈）；`CLONE_PARENT_SETTID`、`CLONE_CHILD_SETTID`、`CLONE_CHILD_CLEARTID` 的写入和保存。宿主的 `spawn_task` 只负责创建宿主线程、设置 TLS 寄存器和栈指针、从 `clone` 返回 0 处开始执行。
 4. `sys_exit`：处理 robust list（取自 `fixed_native.c:1503-1522`）、写 `clear_child_tid` 并唤醒 futex，然后调用 `host->exit_task`。`sys_exit_group` 调用进程退出。`GuestSyscallResult.exited` 和 `GUEST_EXIT_PROCESS`、`GUEST_EXIT_THREAD` 随之删除。
 5. `sys_set_tid_address`、`sys_set_robust_list`、`sys_get_robust_list` 直接读写 `KernelTask`。
@@ -380,6 +380,21 @@ typedef struct KernelExecImage {
 **验证用例。** `fixtures/fixed_exec_aarch64.S`、`exec_target_x86_64.S`、`fork_x86_64.S`；`instance.*`；`cli.*`（shell 管道大量使用 `fork` 加 `execve`）；gVisor 的 `exec`、`fork`、`wait`、`setpgid`、`setsid`。
 
 **进展。** `core/task/sys_exec.c` 已有第 1 条的前半：`kernel_exec_copy` 拷贝路径、`argv`、`envp`，经挂载表打开（`kernel_files_load` 检查执行权限并交回打开描述，给 `/proc/self/exe`），按 Linux 规则解析 `#!`（最多 4 层，与 Linux 的 `BINPRM_MAX_RECURSION` 相同），结果是 `KernelExec`。macOS 的 `parse_shebang` 已改用 `kernel_exec_shebang`。装入镜像目前是 Linux worker 自己的 `linux/program.c`（准备、安装两步），`engine->reset`/`load` 的统一接口待 macOS、Windows 跟进。
+
+### pidfd
+
+`core/task/pidfd.c`。pidfd 是一个进程作用域（`KSCOPE_PROCESS`）的内核文件，按规范 pid 和这个 pid 本次分配的 `identity`（`KernelPidRecord.identity`）指名一个进程：pid 被回收再分配之后，旧 pidfd 不会指到新进程上，而是读作“已回收”。没有实例进程表的宿主（macOS worker）不提供 pidfd：`pidfd_open`、`pidfd_send_signal` 返回 `ENOSYS`，`CLONE_PIDFD` 返回 `EINVAL`。
+
+- **创建。** `pidfd_open(pid, flags)` 只接受 `PIDFD_NONBLOCK`，pid 必须是线程组首线程（`PIDFD_THREAD` 不提供，返回 `EINVAL`），僵尸进程也可以打开；描述符总是 close-on-exec。`clone` 和 `clone3` 的 `CLONE_PIDFD` 在 `kernel_clone_task` 里、宿主创建子进程之前装入调用者的描述符表，这样装不下（`EMFILE`）时 clone 整体失败；地址在 `kernel_clone_guest` 里预先检查可写（`EFAULT`）。描述符号在子进程有了自己的内存之后才写回父进程，与 Linux 相同：fork 子进程看到的还是原值。旧式 `clone` 把它写在 `parent_tid`，所以与 `CLONE_PARENT_SETTID` 同用是 `EINVAL`；与 `CLONE_THREAD`、`CLONE_DETACHED` 同用也是 `EINVAL`。
+- **子进程不继承。** Linux 在复制子进程的描述符表之后才装入 pidfd。这里先装入，再用 `KERNEL_PIDFD_CLONING` 标记：fork 复制出的带标记副本在子进程的 `after_fork` 里返回错误，由 core 关掉。宿主 fork 复制内存（Linux）和经交接重建描述符（Windows，`exec_record.c` 的 `FILE_PIDFD` 带着标记）两条路径因此一致。vfork 子进程不共享描述符表（没有 `CLONE_FILES`）时，`kernel_clone_task` 直接关掉它那份副本。父进程在 clone 返回前清掉标记（`kernel_pidfd_cloned`）。用标记而不是“指向自己的 pidfd 就关掉”，是因为进程可以合法地持有指向自己的 pidfd。
+- **就绪。** 实例共享内存里有一个唤醒点 `KernelInstanceShared.process_exits`。`kernel_process_exit`（进程自己结束）和 `kernel_instance_process_gone`（宿主进程被杀或已回收）都会通知它。poll 先 arm，再读进程表：运行中为 0，僵尸为 `POLLIN`，已回收或 identity 不符为 `POLLIN | POLLHUP`。epoll 也走同一个等待队列（`KernelWakeWatch`）。
+- **`waitid(P_PIDFD)`。** 把 pidfd 换成调用者看到的 pid，然后按 `P_PID` 等待。非阻塞 pidfd 相当于 `WNOHANG`；调用者自己没有给 `WNOHANG` 时，没有就绪的子进程返回 `EAGAIN`。pidfd 指向已回收的进程时返回 `ECHILD`。`waitid` 因此要读描述符表，锁类从 MMR 改为 PATH。
+- **`pidfd_send_signal`。** 参数既可以是 pidfd，也可以是打开的 `/proc/PID` 目录（按打开时的 id，`kernel_procfs_process_directory`）。支持 `PIDFD_SIGNAL_THREAD`、`_THREAD_GROUP`、`_PROCESS_GROUP`，一次最多一个。带 siginfo 时用 `rt_sigqueueinfo` 的规则，另外要求 `si_signo` 与信号相同（`kernel_signal_pid`）。目标不在调用者的 pid 命名空间里时返回 `EINVAL`。
+- **快照和 exec 交接。** 记录 pid、identity 和标志（`KERNEL_SNAPSHOT_FILE_PIDFD`、`FILE_PIDFD`）。恢复后的进程表沿用快照里的 identity，所以快照里没有的进程读作已回收。
+
+- **fdinfo。** `/proc/self/fdinfo/N` 在通用行之后给出 `Pid:` 和 `NSpid:`（`KernelFileOps.fdinfo`，任何文件都可以用这个钩子追加自己的行）。值是读者看到的 pid：不在读者的命名空间里为 0，已回收为 -1，僵尸仍然是它的 pid。glibc 的 `pidfd_getpid` 读的就是这一行。`NSpid:` 只给出读者这一层。
+
+还没有做：`PIDFD_GET_INFO`（ioctl）、`pidfd_getfd`、`PIDFD_THREAD`，以及 `NSpid:` 中更深层命名空间的 pid。`/proc/PID` 目录 fd 只按数字指名进程，不记录 identity：它指向的进程被回收、pid 又被再分配之后，信号会发给新进程。
 
 ## 本阶段完成后的状态
 
