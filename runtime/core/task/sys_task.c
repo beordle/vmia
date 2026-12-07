@@ -9,6 +9,7 @@
 #include "core/host.h"
 
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 _Thread_local KernelTask *kernel_current;
@@ -145,6 +146,14 @@ void kernel_task_set_comm(KernelTask *task, const char *name) {
     if (table && task->tid > 0) kernel_ptable_set_comm(table, task->tid, task->comm);
     const Host *host = task->process->host;
     if (host && host->thread && host->thread->named) host->thread->named(task, task->comm);
+}
+
+void kernel_task_release(KernelTask *task) {
+    kernel_seccomp_clear(task);
+    free(task->transfer_buffer);
+    task->transfer_buffer = NULL;
+    task->transfer_capacity = 0;
+    task->transfer_busy = 0;
 }
 
 void kernel_task_link(KernelTask *task) {

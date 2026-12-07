@@ -1,9 +1,3 @@
 # LeakSanitizer suppressions for tests/leak/run.sh. Each entry names the one allocation it covers
 # and why that block has no owner, which a fix of the runtime must give it, removing the entry.
-#
-# A read's bounce buffer, which lives on the stack frame of a thread blocked in the read. When
-# another thread of the process forks, the child has that frame's memory but not the thread
-# (Linux's fork copies the calling thread alone), and nothing will free the buffer: one block per
-# thread caught in a read, per fork, the same as in any C program with threads that forks.
-# runtime/refactor/90-known-defects.md, "fork 子进程里其他线程的临时缓冲".
-leak:guest_stream_readv
+# None today: an empty list is the goal.
