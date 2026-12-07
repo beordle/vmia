@@ -11,9 +11,3 @@ async-socket
 async-socket-rt
 async-urgent
 async-urgent-ahead
-# A hint above the arena: the Linux worker takes it, sharing the rest of the user address space with
-# the guest (core/mm/mm.h, MmSpace.shared_low); the Windows x64 worker places the mapping in the
-# arena instead, and mmap-high-hint-write, which checks the memory at the hint, does not run.
-# (MAP_FIXED there, and munmap, work: host/win32/memory.c's window is the whole address space a
-# Windows process may allocate.)
-mmap-high-hint

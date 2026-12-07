@@ -125,16 +125,53 @@ static int next_run(uint64_t at, uint64_t end, MEMORY_BASIC_INFORMATION *run, ui
     return 0;
 }
 
+static int holds_mapping(const GuestMemory *memory, uint64_t low, uint64_t high, uint64_t start, uint64_t end);
+
+// Whether the private memory `run` describes, at `at` in the part of the window the worker shares
+// (MmSpace.shared_high, shared_low), is the guest's: a reservation the guest's memory lists, or one
+// that holds a guest mapping (a loader's, whose last unit the layout fills). The worker's own heap,
+// stacks and buffers are private memory too, and are not.
+static int guest_reservation(const MmSpace *space, uint64_t at) {
+    for (const WindowsAllocation *allocation = *(WindowsAllocation **)space->context; allocation;
+         allocation = allocation->next)
+        if (at >= allocation->base && at - allocation->base < allocation->size) return 1;
+    uint64_t reservation[2];
+    return windows_reservation_of(at, reservation) &&
+           holds_mapping(space->memory, reservation[0], reservation[0] + reservation[1], 0, 0);
+}
+
+static int in_shared_part(const MmSpace *space, uint64_t at) {
+    return at < space->shared_high || (space->shared_low && at >= space->shared_low);
+}
+
+static int reserve_runs(const MmSpace *space, uint64_t start, uint64_t end);
+
 // Reserves the free address space in [start, end), in whole allocation units, and lists the new
-// reservations in `allocations`. Reserved private memory there is taken as the guest's.
-// -LINUX_EEXIST when part of the range belongs to something else.
-static int reserve(WindowsAllocation **allocations, uint64_t start, uint64_t end) {
+// reservations in `space`'s allocations. Reserved private memory there is taken as the guest's: in
+// the arena all of it, elsewhere what guest_reservation says. -LINUX_EEXIST when part of the range
+// belongs to something else; then what this call reserved is released again, and nothing else is
+// touched.
+static int reserve(const MmSpace *space, uint64_t start, uint64_t end) {
+    WindowsAllocation **allocations = space->context, *before = *allocations;
+    int error = reserve_runs(space, start, end);
+    while (error && *allocations != before) {
+        WindowsAllocation *added = *allocations;
+        *allocations = added->next;
+        VirtualFree((void *)added->base, 0, MEM_RELEASE);
+        free(added);
+    }
+    return error;
+}
+
+static int reserve_runs(const MmSpace *space, uint64_t start, uint64_t end) {
+    WindowsAllocation **allocations = space->context;
     uint64_t unit = granularity();
     MEMORY_BASIC_INFORMATION run;
     for (uint64_t at = start, to; at < end; at = to) {
         if (next_run(at, end, &run, &to)) return -LINUX_ENOMEM;
         if (run.State != MEM_FREE) {
-            if (run.Type != MEM_PRIVATE) return -LINUX_EEXIST;
+            if (run.Type != MEM_PRIVATE || (in_shared_part(space, at) && !guest_reservation(space, at)))
+                return -LINUX_EEXIST;
             continue;
         }
         // VirtualQuery describes the free block from `at`'s page on, wherever the block starts.
@@ -677,7 +714,9 @@ static int host_map(const MmSpace *space, uint64_t start, uint64_t size, unsigne
     if (!private_fits(space, start, end)) return flags & MM_REPLACE ? -LINUX_EINVAL : -LINUX_EEXIST;
     DWORD protection = host_protection(access);
     int error = flags & MM_REPLACE ? cut_views(space, start, end) : 0;
-    if (!error) error = reserve(space->context, start, end);
+    if (!error) error = reserve(space, start, end);
+    // The range is not the guest's: reserve gave back what it took, and nothing else may go.
+    if (error == -LINUX_EEXIST) return flags & MM_REPLACE ? -LINUX_ENOMEM : error;
     if (!error) error = renew(start, end, source ? PAGE_READWRITE : access ? protection : 0);
     if (!error && source) {
         if (offset < source->length) {
@@ -772,12 +811,16 @@ static const MmHost windows_host = {
 // from 64 KiB (Windows' lowest, as Linux's usual vm.mmap_min_addr) to the top of its 47 bits, as
 // the Linux worker's window is the guest's whole address space. What has an address of its own
 // goes there as on Linux (core/mm/mm.h): a fixed-address program at 0x400000, MAP_FIXED, a
-// snapshot's mappings restored from any host; what the kernel places stays in the arena.
+// snapshot's mappings restored from any host, a hint above the arena; what the kernel places
+// stays in the arena. Only the arena is the guest's alone: Windows puts the worker's executable,
+// heaps and stacks below it and its system DLLs above it (MmSpace.shared_high, shared_low), where
+// the guest maps only where the worker has nothing and unmaps only its own.
 enum { WINDOW_LOW = 0x10000 };
 static const uint64_t window_high = UINT64_C(0x7fffffff0000);
 
 static MmSpace space_of(GuestMemory *memory, WindowsAllocation **allocations) {
-    return (MmSpace){.memory = memory, .low = WINDOW_LOW, .high = window_high,
+    return (MmSpace){.memory = memory, .low = WINDOW_LOW, .high = window_high, .shared_high = MM_ARENA,
+                     .shared_low = MM_ARENA_END,
                      .map_32bit_limit = map_32bit_limit, .host = &windows_host, .context = allocations};
 }
 
