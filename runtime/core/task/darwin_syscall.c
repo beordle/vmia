@@ -528,6 +528,26 @@ static int64_t darwin_mmap(KernelTask *task, const GuestHost *host, GuestSyscall
     return result;
 }
 
+static int darwin_madvise(const GuestMemory *memory, uint64_t address, uint64_t length, int advice) {
+    enum { ZERO_WIRED_PAGES = 6, FREE_REUSABLE = 7, CAN_REUSE = 9, PAGEOUT = 10 };
+    // The supported advice only affects reclamation and paging. Keeping the pages
+    // resident is valid and preserves the bytes backing the engine's translated code.
+    if (advice == ZERO_WIRED_PAGES || advice == PAGEOUT) return -LINUX_EOPNOTSUPP;
+    if (advice < 0 || advice > CAN_REUSE) return -LINUX_EINVAL;
+    if (!guest_user_range((GuestAddress){address}, length)) return -LINUX_EINVAL;
+    if (!length) return 0;
+
+    const uint64_t mask = memory->page_size - 1;
+    GuestAddress start = {address & ~mask};
+    uint64_t end = (address + length + mask) & ~mask;
+    uint64_t size = end - start.value;
+    if (size > SIZE_MAX || !guest_user_range(start, size) ||
+        guest_memory_prefix(memory, start, (size_t)size, 0) != size) return -LINUX_EINVAL;
+    if (advice == FREE_REUSABLE &&
+        guest_memory_prefix(memory, start, (size_t)size, GUEST_WRITE) != size) return -LINUX_EPERM;
+    return 0;
+}
+
 static int darwin_map_shared_cache(KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
                                    const uint64_t args[6]) {
     enum { MAX_FILES = 64, MAX_MAPPINGS = 512 };
@@ -4768,6 +4788,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
     case 59: call.number = 221; break;         // execve
     case 73: call.number = 215; break;         // munmap
     case 74: call.number = 226; break;         // mprotect
+    case 75: result.value = darwin_madvise(memory, args[0], args[1], (int)args[2]); break;
     case 81:                                 // getpgrp
         call.args[0] = 0;
         call.number = 155;                   // getpgid(0)
