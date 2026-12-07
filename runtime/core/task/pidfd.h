@@ -64,4 +64,8 @@ int kernel_pidfd_handoff_get(struct Instance *instance, struct SnapshotReader *i
 struct KernelSnapshotFileKind;
 extern const struct KernelSnapshotFileKind kernel_pidfd_snapshot_kind;
 
+// Whether `resource` is a pidfd that a clone in progress made (KERNEL_PIDFD_CLONING), which a fork
+// child does not keep.
+int kernel_pidfd_cloning(const GuestFdResource *resource);
+
 #endif
