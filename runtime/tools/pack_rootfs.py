@@ -14,6 +14,56 @@ import struct
 
 OWNER_XATTR = 'user.vmia.owner'  # runtime/core/fd/owner.h
 
+# Where a program or library's bytes start in the image, so that a loader maps them instead of copying
+# (runtime/core/mm/image.c, "The direct way"): on a multiple of the coarsest granule a host maps
+# files in (Windows', 64 KiB; every page size divides it), and with room after them for the one view
+# a Windows loader maps of the whole file (MAPPED_ROOM). Only ELF files of MAPPED_MIN_BYTES and more:
+# a smaller one is copied as fast as it is mapped, and its alignment would cost more room than it
+# saves. Readers of the image see no difference: a record's offset says where its bytes are.
+MAPPED_ALIGN = 1 << 16
+MAPPED_MIN_BYTES = 512 << 10
+
+
+def mapped_view(head, length):
+    """How many bytes a Windows loader's view of an ELF file of `length` bytes covers (0: none), from
+    its first bytes `head` (its program headers among them), as runtime/core/mm/image.c's map_view
+    works it out: to the granule after the last loadable segment that lies in the file where it lies
+    in memory, and no further than the image."""
+    if len(head) < 64 or head[:4] != b'\x7fELF' or head[4] != 2 or head[5] != 1:
+        return 0
+    phoff, = struct.unpack_from('<Q', head, 32)
+    phentsize, phnum = struct.unpack_from('<HH', head, 54)
+    if phentsize < 56 or phoff + phentsize * phnum > len(head):
+        return 0
+    page = 4096
+    loads = []
+    for i in range(phnum):
+        kind, _, offset, address, _, file_size, memory_size, _ = struct.unpack_from('<IIQQQQQQ', head, phoff + i * phentsize)
+        if kind == 1:
+            loads.append((offset, address, file_size, memory_size))
+    if not loads:
+        return 0
+    low = loads[0][1] & ~(page - 1)
+    span = max(address + memory_size for _, address, _, memory_size in loads) - low
+    span = (span + page - 1) & ~(page - 1)
+    view = 0
+    for offset, address, file_size, _ in loads:
+        lead = address & (page - 1)
+        if file_size and (offset & (page - 1)) == lead:
+            offset, address, file_size = offset - lead, address - lead, file_size + lead
+        if file_size and address - low == offset:
+            view = (offset + file_size + MAPPED_ALIGN - 1) // MAPPED_ALIGN * MAPPED_ALIGN
+    return min(view, span)
+
+
+def mapped_room(head, length):
+    """(alignment, bytes the image must hold from the file's start) for a file of `length` bytes whose
+    first bytes are `head`: (1, length) for one a loader does not map."""
+    if length < MAPPED_MIN_BYTES:
+        return 1, length
+    view = mapped_view(head, length)
+    return (MAPPED_ALIGN, max(length, view)) if view else (1, length)
+
 
 def host_owner(path, status):
     """The guest owner of a host file: what the guest recorded (runtime/core/fd/owner.h), else root.
@@ -35,8 +85,8 @@ def write_image(archive_path, entries):
     """Writes an ELFROOT3 image (runtime/core/fs/imagefs.h) of `entries`.
 
     `entries` maps a guest path (bytes) to (mode, uid, gid, length, data key, data): `data` is
-    bytes, or a function that writes the contents to a file; entries with the same data key share
-    one copy.
+    bytes, or a Copier; entries with the same data key share one copy. Large ELF files start on
+    MAPPED_ALIGN with room after them (mapped_room).
     """
     names = sorted(entries)
     path_offset = 24 + 40 * len(names)
@@ -46,20 +96,40 @@ def write_image(archive_path, entries):
     for name in names:
         mode, uid, gid, length, key, contents = entries[name]
         if key not in shared:
+            head = contents.head() if isinstance(contents, Copier) else bytes(contents[:65536])
+            alignment, room = mapped_room(head, length) if stat.S_ISREG(mode) else (1, length)
+            data_offset = (data_offset + alignment - 1) // alignment * alignment
             shared[key] = data_offset
-            data.append(contents)
-            data_offset += length
+            data.append((data_offset, contents))
+            data_offset += room
         records.append(struct.pack('<QQQIIII', path_offset, shared[key], length, mode, 0, uid, gid))
         path_offset += len(name) + 1
     with archive_path.open('wb') as archive:
         archive.write(struct.pack('<8sQQ', b'ELFROOT3', len(names), pool_end))
         archive.writelines(records)
         archive.writelines(name + b'\0' for name in names)
-        for contents in data:
-            if callable(contents):
-                contents(archive)
+        for offset, contents in data:
+            archive.write(b'\0' * (offset - archive.tell()))
+            if isinstance(contents, Copier):
+                contents.copy(archive)
             else:
                 archive.write(contents)
+        archive.write(b'\0' * (data_offset - archive.tell()))
+
+
+class Copier:
+    """A host file's contents, read as the image is written."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def head(self):
+        with self.path.open('rb') as source:
+            return source.read(65536)
+
+    def copy(self, archive):
+        with self.path.open('rb') as source:
+            shutil.copyfileobj(source, archive)
 
 
 def pack_rootfs(root, archive_path, folders):
@@ -71,12 +141,6 @@ def pack_rootfs(root, archive_path, folders):
     """
     entries = {}
 
-    def copier(path):
-        def copy(archive):
-            with path.open('rb') as source:
-                shutil.copyfileobj(source, archive)
-        return copy
-
     def add(path):
         status = path.lstat()
         name = os.fsencode('/' + path.relative_to(root).as_posix())
@@ -85,7 +149,7 @@ def pack_rootfs(root, archive_path, folders):
             target = os.readlink(os.fsencode(path))
             entries[name] = mode, uid, gid, len(target), name, target
         elif stat.S_ISREG(status.st_mode) and path.resolve() != archive_path:
-            entries[name] = mode, uid, gid, status.st_size, (status.st_dev, status.st_ino), copier(path)
+            entries[name] = mode, uid, gid, status.st_size, (status.st_dev, status.st_ino), Copier(path)
         elif stat.S_ISDIR(status.st_mode):
             entries[name] = mode, uid, gid, 0, name, b''
 
