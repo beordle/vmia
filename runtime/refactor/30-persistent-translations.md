@@ -49,7 +49,7 @@ AOT 失败在三件事上（17-persistent-shadow.md 第 0 节）：整镜像翻�
 
 27-shared-translations.md 实现的，正是持久缓存要的那一半：
 
-- **索引**（`engine/shadow/x86_64_share.h`，`X86ShareArea`）：区域（内容身份、origin、范围）、翻译器指纹、块项（区域内偏移 → 代码位置、长度）、按页的反查表。只增不改。
+- **索引**（`engine/shadow/share.h`，`ShadowShareArea`）：区域（内容身份、origin、范围）、翻译器指纹、块项（区域内偏移 → 代码位置、长度）、按页的反查表。只增不改。
 - **区域的资格**：不可变、映射以来没被写过（"污染"）、不是检查块、一次性块、单步块、32 位块；文件映射要 settled 才报给引擎（`x86_shadow_mapped_file`）。
 - **只在同一区域内链接和学习**，跨区域的内联点在共享代码里放弃比较（27 第 10 节"跨区域的内联点"）。
 - **共享银行在同一地址**：Linux 在 `MM_ARENA_END + 序号 × 64 MiB`（`linux_shadow_share_reserve`，通常是第 0 个位置）；Windows 由第一个进程选，记在实例内存里。
@@ -64,7 +64,7 @@ AOT 失败在三件事上（17-persistent-shadow.md 第 0 节）：整镜像翻�
 | 部分 | 内容 |
 | --- | --- |
 | 头部 | 魔数、格式版本、worker 的构建身份（第 3.3 节）、共享银行的基址和个数、各部分的长度、总长度 |
-| 指纹 | `X86ShareArea.fingerprints[1..fingerprint_count]` 原样 |
+| 指纹 | `ShadowShareArea.fingerprints[1..fingerprint_count]` 原样 |
 | 区域 | `regions[1..region_count]` 的键（链表字段不存） |
 | 块项 | `entries[1..entry_count]`（`next`、`next_on_page` 不存） |
 | 分配器 | 每个银行已切出的代码和单元格的量（`banks[]`） |
@@ -75,7 +75,7 @@ AOT 失败在三件事上（17-persistent-shadow.md 第 0 节）：整镜像翻�
 ### 3.2 区域的身份要能跨实例
 
 - **文件区域**（`X86_SHARE_FILE`）：身份已经是 `X86FileIdentity`（dev、ino、大小、mtime、ctime），而 worker 只为宿主文件的私有映射报告它（`mapped_code`，`host_backed`），stat 是宿主的，所以总带可持久标志。core 的 tmpfs、memfd、`/proc` 下的文件、guest 的 FUSE 文件、imagefs 的文件不是宿主文件，不报告。
-- 区域键里原来的保留字改成标志字（`X86ShareRegionKey.flags`，`X86_SHARE_PERSISTENT`），不参与区域的比较；没有它的区域照常在实例内共享，存盘时连同它的块项一起跳过。imagefs 可以用它镜像的内容身份（快照身份）派生出可持久的身份，第一步先不做。
+- 区域键里原来的保留字改成标志字（`X86ShareRegionKey.flags`，`SHADOW_SHARE_PERSISTENT`），不参与区域的比较；没有它的区域照常在实例内共享，存盘时连同它的块项一起跳过。imagefs 可以用它镜像的内容身份（快照身份）派生出可持久的身份，第一步先不做。
 - **映像区域**（`X86_SHARE_IMAGE`）：原来的身份是映像对象的键（映像表的槽位和代次），只在实例内有意义。现在是映像表里记着的 `KernelImageKey` 的文件身份部分（dev、ino、大小、mtime、ctime；布局由区域的 origin 和范围体现），引擎经 `X86SharedBanks.image_identity` 向宿主要（宿主调 `kernel_image_identity`）。映像只在文件 settled 时才发布（`kernel_image_acquire`），所以身份规则与文件区域相同；发布时记下文件是不是宿主文件（`KernelImageSlot.persistent`），这就是可持久标志。在实例内，这个身份也比槽位更好：与槽位是否被重用无关。
 
 ### 3.3 构建身份
@@ -110,11 +110,11 @@ AOT 失败在三件事上（17-persistent-shadow.md 第 0 节）：整镜像翻�
 
 1. 打开文件，`fstat`，读头部：魔数、格式、构建身份、基址和银行数与这个实例的相同，总长度等于文件大小。任何一项不对就当没有缓存（格式或构建不对的顺手删掉）。
 2. 代码直接 `read` 进共享代码的可写视图（先 `MADV_POPULATE_WRITE`，与 `shared_prepare_code` 同样的做法），不经中间缓冲。
-3. 索引：把指纹、区域、块项写进实例内存里的 `X86ShareArea`，重建区域和块项的哈希桶、按页的反查表（`x86_share_import`，在 `x86_64_share.c`，与 `x86_share_publish` 用同一套插入）；分配器的量照抄。
+3. 索引：把指纹、区域、块项写进实例内存里的 `ShadowShareArea`，重建区域和块项的哈希桶、按页的反查表（`shadow_share_import`，在 `share.c`，与 `shadow_share_publish` 用同一套插入）；分配器的量照抄。
 4. 单元格模板：已切出的单元格所在的页按今天切出时的做法填成空块头地址。
 5. 摸一下文件的 mtime（4.3 的淘汰用）。
 
-之后的一切与今天相同：第一个进程 `x86_share_attach` 写下基址和令牌；进程映射文件、加入区域时按区域的键查，对上了就采用。文件改过（ctime 变了）、映射位置不同、范围不同的区域查不到，它的块就永远不会被跑到：从别的区域经链接也到不了它（只在同一区域内链接）。
+之后的一切与今天相同：第一个进程 `shadow_share_attach` 写下基址和令牌；进程映射文件、加入区域时按区域的键查，对上了就采用。文件改过（ctime 变了）、映射位置不同、范围不同的区域查不到，它的块就永远不会被跑到：从别的区域经链接也到不了它（只在同一区域内链接）。
 
 ## 6. 正确性
 
@@ -138,15 +138,15 @@ AOT 失败在三件事上（17-persistent-shadow.md 第 0 节）：整镜像翻�
 
 | 层 | 做什么 |
 | --- | --- |
-| `engine/shadow/x86_64_share.{h,c}` | 导出和导入（`x86_share_export`、`x86_share_import`）：只读写一段内存，不碰文件；导出只含有 `X86_SHARE_PERSISTENT` 标志的区域和它们的块项 |
-| `engine/shadow/x86_64_cache.{h,c}` | 文件格式（`X86CacheHeader`）、头部校验、载入（代码直接读进银行、重建索引、填单元格模板）、存盘的条件（增长、上限）和持锁写出：与宿主无关，I/O 由宿主给的读写函数做 |
+| `engine/shadow/share.{h,c}` | 导出和导入（`shadow_share_export`、`shadow_share_import`）：只读写一段内存，不碰文件；导出只含有 `SHADOW_SHARE_PERSISTENT` 标志的区域和它们的块项 |
+| `engine/shadow/share_cache.{h,c}` | 文件格式（`ShadowCacheHeader`）、头部校验、载入（代码直接读进银行、重建索引、填单元格模板）、存盘的条件（增长、上限）和持锁写出：与宿主无关，I/O 由宿主给的读写函数做 |
 | `engine/shadow/x86_64.c` | 映像区域的身份改成文件身份，并带上可持久标志（第 3.2 节）；文件区域（worker 只报宿主文件）总是可持久 |
 | `core/task/image.{h,c}` | 映像表的槽位记下 `persistent`（映像的文件是宿主文件，`guest_resource_host_file`），`kernel_image_identity` 按对象键取它的 `KernelImageKey` |
 | 宿主（`host/linux/shadow_x86_64.c`；Windows 的 worker 只提供映像身份，存取还没做） | 缓存目录、构建身份（`/proc/self/exe` 的 stat）、文件名、`read`、临时文件和 `rename`、30 天清理；`linux_shadow_share_reserve` 之后载入，pid 1 的 `exit_process` 存盘 |
 
 ## 9. 实现和测量（Linux）
 
-代码：`engine/shadow/x86_64_cache.{h,c}`、`engine/shadow/x86_64_share.{h,c}`（导出、导入）、`engine/shadow/x86_64.c`（映像区域的身份）、`core/task/image.{h,c}`（`kernel_image_identity`）、`host/linux/shadow_x86_64.c`（"Kept for later instances"一节）、`worker/linux_x86_64.c`（`exit_process`）。测试：`tests/arch/x86_64/test_share_cache.c`（往返、增长门槛、上限、别的构建、别的基址、截断、谎报代码量），`tests/linux/run.sh` 的 `shadow-cache-*`（冷、热、库被换名覆盖、库被就地重写、缓存截断、三个实例同时运行）；其余测试用 `ELFRUN_CACHE_DIR=` 关掉缓存，统计照旧确定。`tests/perf` 的 vmia 用每次运行自己的缓存目录，预热那一轮填满它（`runners.py`）。`ELFRUN_SHADOW_TRACE` 打印载入和存盘各一行。
+代码：`engine/shadow/share_cache.{h,c}`、`engine/shadow/share.{h,c}`（导出、导入）、`engine/shadow/x86_64.c`（映像区域的身份）、`core/task/image.{h,c}`（`kernel_image_identity`）、`host/linux/shadow_x86_64.c`（"Kept for later instances"一节）、`worker/linux_x86_64.c`（`exit_process`）。测试：`tests/arch/x86_64/test_share_cache.c`（往返、增长门槛、上限、别的构建、别的基址、截断、谎报代码量），`tests/linux/run.sh` 的 `shadow-cache-*`（冷、热、库被换名覆盖、库被就地重写、缓存截断、三个实例同时运行）；其余测试用 `ELFRUN_CACHE_DIR=` 关掉缓存，统计照旧确定。`tests/perf` 的 vmia 用每次运行自己的缓存目录，预热那一轮填满它（`runners.py`）。`ELFRUN_SHADOW_TRACE` 打印载入和存盘各一行。
 
 测量（同一台 4 核虚拟机，`perf stat -r 15` 的墙钟，毫秒，三轮）：
 
@@ -171,7 +171,7 @@ AOT 失败在三件事上（17-persistent-shadow.md 第 0 节）：整镜像翻�
 
 1. 本文。
 2. 区域身份可持久：`KernelStat` 的标志、映像区域改用 `KernelImageKey`；行为不变。检查 A、E、L。
-3. `x86_share_export`、`x86_share_import` 和 `tests/core` 的单元测试：导出、导入到一块新内存，再用 `x86_share_find`、`x86_share_entry_at` 查，结果相同。检查 E。
+3. `shadow_share_export`、`shadow_share_import` 和 `tests/core` 的单元测试：导出、导入到一块新内存，再用 `shadow_share_find`、`shadow_share_entry_at` 查，结果相同。检查 E。
 4. Linux：`core/translation_cache` 和宿主的存取。`tests/linux` 新增：
    - 冷、热两次运行：第二次 `ELFRUN_SHADOW_STATS` 的 `blocks` 接近 0，`shared_adopted` 与实例内第二次运行相当；
    - 文件换了内容（新写再 `rename`、就地写、`touch -d` 回拨 mtime）：不采用旧块，结果正确；
