@@ -102,13 +102,70 @@ static void check_path(void) {
     CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "test"), -LINUX_EINVAL);
     CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/test/\xc3\xa9"), -LINUX_EOPNOTSUPP);
     CHECK_EQ(decision(&profile, "test"), -LINUX_EOPNOTSUPP);
-    bytes[25] = 26; // An operation needs unavailable system state.
+    bytes[25] = 26; // system-attribute apple-internal, false on the public guest.
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/test"), 1);
+    bytes[30] = 1; // An unconditional allow is reachable without a pathname.
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, NULL), 0);
+    bytes[26] = 1; // A different system attribute is unsupported.
     CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/test"), -LINUX_EOPNOTSUPP);
+}
+
+static void check_wide_alternative(void) {
+    enum { PATTERN_OFFSET = 50, LITERAL_BYTES = 125 };
+    // Match one long exact name, with an independent short alternative under the same root.
+    static const uint8_t start[] = {0x40, '/', 0x0f, 0x08, 0, 0, 0x04, LITERAL_BYTES - 65};
+    static const uint8_t end[] = {0, 0x0a, 0x40, 'b', 0, 0x0a};
+    uint8_t bytes[PATTERN_OFFSET + sizeof(start) + LITERAL_BYTES + sizeof(end)] = {0};
+    memcpy(bytes, bytecode, PATTERN_OFFSET - 2);
+    bytes[25] = DARWIN_SANDBOX_PATH;
+    bytes[PATTERN_OFFSET - 2] = sizeof(bytes) - PATTERN_OFFSET;
+    uint8_t *pattern = bytes + PATTERN_OFFSET;
+    memcpy(pattern, start, sizeof(start));
+    memset(pattern + sizeof(start), 'a', LITERAL_BYTES);
+    memcpy(pattern + sizeof(start) + LITERAL_BYTES, end, sizeof(end));
+    char name[LITERAL_BYTES + 2] = "/";
+    memset(name + 1, 'a', LITERAL_BYTES);
+    DarwinSandboxProfile profile;
+    CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, name), 0);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/b"), 0);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/bb"), 1);
+    name[LITERAL_BYTES] = 'b';
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, name), 1);
+    ++pattern[5]; // The wide branch's declared length exceeds the remaining program.
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/b"), -LINUX_EINVAL);
+}
+
+static void check_byte_class(void) {
+    // A fixed-width class from a path rule of the form ^/foo/[a-f0-9]\.txt$.
+    enum { PATTERN_OFFSET = 50 };
+    static const uint8_t pattern[] = {
+        0x44, '/', 'f', 'o', 'o', '/', 0x0f, 0x0b, 1, 'a', 'f', '0', '9',
+        0x0f, 0x43, '.', 't', 'x', 't', 0x0f, 0, 0x0f, 0x0a,
+    };
+    uint8_t bytes[PATTERN_OFFSET + sizeof(pattern)] = {0};
+    memcpy(bytes, bytecode, PATTERN_OFFSET - 2);
+    bytes[25] = DARWIN_SANDBOX_PATH;
+    bytes[PATTERN_OFFSET - 2] = sizeof(pattern);
+    memcpy(bytes + PATTERN_OFFSET, pattern, sizeof(pattern));
+    DarwinSandboxProfile profile;
+    CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/foo/B.txt"), 0);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/foo/3.txt"), 0);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/foo/g.txt"), 1);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/foo/12.txt"), 1);
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/foo/3.txtmore"), 1);
+    bytes[PATTERN_OFFSET + 10] = 'A'; // inverted bounds
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/elsewhere"), -LINUX_EINVAL);
+    bytes[PATTERN_OFFSET + 8] |= 0x80; // repeating classes use a different encoding
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/foo/3.txt"), -LINUX_EOPNOTSUPP);
 }
 
 int main(void) {
     check_admission();
     check_path();
+    check_wide_alternative();
+    check_byte_class();
     DarwinSandboxProfile profile;
     CHECK_EQ(darwin_sandbox_profile_decode(bytecode, sizeof(bytecode), &profile), 0);
     CHECK_EQ(decision(&profile, "svc.a"), 0);

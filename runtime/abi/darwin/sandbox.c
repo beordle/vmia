@@ -6,9 +6,11 @@
 
 enum {
     HEADER_SIZE = 16, NODE_SIZE = 8, BRANCH = 0, TERMINAL = 1,
-    MATCH_END = 0x00, LONG_LITERAL = 0x04, ACCEPT = 0x0a, CONCAT = 0x0f,
+    MATCH_END = 0x00, LONG_LITERAL = 0x04, LONG_ALTERNATIVE = 0x08, ACCEPT = 0x0a,
+    BYTE_CLASS = 0x0b, CONCAT = 0x0f,
     LITERAL_BASE = 0x40, ALTERNATIVE_BASE = 0x80, MAX_PATTERN_DEPTH = 16,
-    VNODE_TYPE = 29, LAST_VNODE_TYPE = 7, DISABLE_CALLOUTS = 1,
+    SYSTEM_ATTRIBUTE = 26, APPLE_INTERNAL = 0, VNODE_TYPE = 29, LAST_VNODE_TYPE = 7,
+    DISABLE_CALLOUTS = 1,
 };
 
 static unsigned read16(const uint8_t *p) {
@@ -77,6 +79,24 @@ static int match_literal(const uint8_t *code, size_t size, const PatternInput *i
     return 0;
 }
 
+// A fixed-width character class consumes one byte from the path. The compiler emits
+// case-folded bounds and may encode a negated class as several ranges.
+static int match_byte_class(const uint8_t *code, size_t size, const PatternInput *input, PatternMatch *match) {
+    if (!size || 2u * (code[0] + 1) > size - 1) return -LINUX_EINVAL;
+    unsigned count = code[0] + 1;
+    int available = match->matched && match->consumed < input->length;
+    unsigned byte = available ? ascii_lower(input->bytes[match->consumed]) : 0;
+    int matched = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned low = code[1 + 2 * i], high = code[2 + 2 * i];
+        if (low > high) return -LINUX_EINVAL;
+        matched |= byte >= low && byte <= high;
+    }
+    match->matched = available && matched;
+    if (match->matched) ++match->consumed;
+    return 1 + 2 * count;
+}
+
 // A branch tests its suffix after the pending literal. When it falls through to its sibling,
 // the sibling starts from the last prefix committed by CONCAT.
 static int match_pattern(const uint8_t *code, size_t size, const PatternInput *input,
@@ -97,8 +117,16 @@ static int match_pattern(const uint8_t *code, size_t size, const PatternInput *i
             has_pending = 1;
             continue;
         }
-        if (opcode >= ALTERNATIVE_BASE) {
-            size_t span = opcode - ALTERNATIVE_BASE + 1;
+        if (opcode >= ALTERNATIVE_BASE || opcode == LONG_ALTERNATIVE) {
+            size_t span;
+            if (opcode == LONG_ALTERNATIVE) {
+                if (size - i < 2) return -LINUX_EINVAL;
+                // The length follows the 1 to 128 byte lengths of the inline opcode family.
+                span = 129 + read16(code + i);
+                i += 2;
+            } else {
+                span = opcode - ALTERNATIVE_BASE + 1;
+            }
             if (span > size - i) return -LINUX_EINVAL;
             int result = match_pattern(code + i, span, input, pending, depth + 1);
             if (result < 0) return result;
@@ -108,7 +136,17 @@ static int match_pattern(const uint8_t *code, size_t size, const PatternInput *i
             has_pending = 0;
             continue;
         }
-        if (has_pending || (opcode < LITERAL_BASE && opcode != LONG_LITERAL)) return -LINUX_EOPNOTSUPP;
+        if (has_pending) return -LINUX_EOPNOTSUPP;
+        if (opcode == BYTE_CLASS) {
+            if (i == size) return -LINUX_EINVAL;
+            if (!input->case_insensitive || (code[i] & 0x80)) return -LINUX_EOPNOTSUPP;
+            int length = match_byte_class(code + i, size - i, input, &pending);
+            if (length < 0) return length;
+            i += (size_t)length;
+            has_pending = 1;
+            continue;
+        }
+        if (opcode < LITERAL_BASE && opcode != LONG_LITERAL) return -LINUX_EOPNOTSUPP;
         size_t span;
         if (opcode == LONG_LITERAL) {
             if (i == size) return -LINUX_EINVAL;
@@ -151,6 +189,11 @@ static const uint8_t *operation_entry(const DarwinSandboxProfile *profile, unsig
     return profile->bytes + profile->nodes + index * NODE_SIZE;
 }
 
+// VMIA exposes a public Darwin guest. The virtual platform has no Apple-internal facilities.
+static int apple_internal_filter(const uint8_t *node) {
+    return node[1] == SYSTEM_ATTRIBUTE && read16(node + 2) == APPLE_INTERNAL;
+}
+
 int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsigned schema) {
     enum { STORAGE_CLASS_MAP = 193, OPERATIONS = 195, MACH_RULE = 1, PATH_RULE = 2, CREATE_RULE = 4 };
     if (schema != DARWIN_SANDBOX_MACOS_25A362 || !profile->bytes || profile->operations != OPERATIONS)
@@ -187,6 +230,10 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         }
         unsigned yes = read16(node + 4), no = read16(node + 6);
         if (yes <= i || no <= i) continue;
+        if (apple_internal_filter(node)) {
+            coverage[i] = coverage[no];
+            continue;
+        }
         if (node[1] == VNODE_TYPE) {
             unsigned type = read16(node + 2);
             if (type && type <= LAST_VNODE_TYPE) coverage[i] = CREATE_RULE & coverage[yes] & coverage[no];
@@ -218,7 +265,11 @@ static int sandbox_pattern_decision(const DarwinSandboxProfile *profile, unsigne
         const uint8_t *node = profile->bytes + profile->nodes + index * NODE_SIZE;
         if (node[0] == TERMINAL) return terminal_decision(node);
         int match;
-        if (node[1] == VNODE_TYPE && filter == DARWIN_SANDBOX_PATH && vnode_type) {
+        if (apple_internal_filter(node)) {
+            match = 0;
+        } else if (!input) {
+            return 1; // A path or vnode is still needed for this operation.
+        } else if (node[1] == VNODE_TYPE && filter == DARWIN_SANDBOX_PATH && vnode_type) {
             unsigned type = read16(node + 2);
             if (!type || type > LAST_VNODE_TYPE) return -LINUX_EOPNOTSUPP;
             match = type == vnode_type;
@@ -245,7 +296,7 @@ static int path_decision(const DarwinSandboxProfile *profile, unsigned operation
     if (!profile->bytes || operation >= profile->operations) return -LINUX_EINVAL;
     const uint8_t *entry = operation_entry(profile, operation);
     if (entry[0] == TERMINAL) return terminal_decision(entry);
-    if (!path) return 1;
+    if (!path) return sandbox_pattern_decision(profile, operation, DARWIN_SANDBOX_PATH, NULL, vnode_type);
     if (path[0] != '/') return -LINUX_EINVAL;
     const PatternInput input = {(const uint8_t *)path, strlen(path), 1};
     for (size_t i = 0; i < input.length; ++i)
