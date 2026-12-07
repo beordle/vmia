@@ -1033,11 +1033,11 @@ static int sandbox_metadata_path(enum KernelDarwinSandboxPathOp op, const Kernel
     return 0;
 }
 
-static int sandbox_file_access(const KernelFiles *files, enum KernelDarwinSandboxPathOp op, int fd) {
+static int sandbox_open_file_access(const KernelFiles *files, enum KernelDarwinSandboxPathOp op,
+                                    const GuestFdResource *file) {
     int access = sandbox_path_access(op, NULL, 0);
     if (access <= 0) return access;
     if (!files) return -LINUX_EPERM;
-    const GuestFdResource *file = guest_fd_get(files->table, fd);
     if (!file) return -LINUX_EBADF;
     KernelStat status;
     char path[KERNEL_PATH_MAX];
@@ -1048,8 +1048,18 @@ static int sandbox_file_access(const KernelFiles *files, enum KernelDarwinSandbo
     return access > 0 ? -LINUX_EPERM : access;
 }
 
+static int sandbox_file_access(const KernelFiles *files, enum KernelDarwinSandboxPathOp op, int fd) {
+    return sandbox_open_file_access(files, op, files ? guest_fd_get(files->table, fd) : NULL);
+}
+
 int kernel_files_check_exec_map(const KernelFiles *files, int fd) {
     return sandbox_file_access(files, KERNEL_DARWIN_SANDBOX_MAP_EXECUTABLE, fd);
+}
+
+int kernel_files_check_exec(const KernelFiles *files, const GuestFileDescription *file, int interpreter) {
+    enum KernelDarwinSandboxPathOp operation = interpreter ? KERNEL_DARWIN_SANDBOX_EXEC_INTERPRETER :
+                                                           KERNEL_DARWIN_SANDBOX_EXEC;
+    return sandbox_open_file_access(files, operation, guest_file_resource(file));
 }
 
 static int64_t sys_fchmod(KernelFiles *files, const uint64_t args[6]) {

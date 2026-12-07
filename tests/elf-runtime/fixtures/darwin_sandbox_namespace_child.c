@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -21,6 +22,14 @@ extern int sandbox_check(pid_t pid, const char *operation, int filter, ...);
 static int create_file(int directory, const char *name) {
     int file = openat(directory, name, O_CREAT | O_EXCL | O_WRONLY, 0600);
     return file < 0 || close(file);
+}
+
+static int create_script(const char *path, const char *source) {
+    int file = open(path, O_CREAT | O_EXCL | O_WRONLY, 0700);
+    if (file < 0) return 1;
+    size_t size = strlen(source);
+    ssize_t written = write(file, source, size);
+    return close(file) || written != (ssize_t)size;
 }
 
 static int install_policy(const char *directory) {
@@ -41,8 +50,12 @@ static int install_policy(const char *directory) {
         "(deny file-write-mode file-write-owner file-write-times file-ioctl (subpath \"%s/metadata-blocked\")) "
         "(deny system-fsctl (fsctl-command (_IO \"J\" 106))) "
         "(deny file-write-mode (literal \"%s/meta-mode-only\")) "
-        "(deny file-write-owner (literal \"%s/meta-owner-only\"))",
-        directory, directory, directory, directory, directory, directory, directory);
+        "(deny file-write-owner (literal \"%s/meta-owner-only\")) "
+        "(deny process-exec (literal \"/usr/bin/true\") (literal \"/parent\") "
+        "(literal \"%s/metadata-blocked/script\")) "
+        "(allow process-exec-interpreter (literal \"/usr/bin/true\")) "
+        "(deny process-exec-interpreter (literal \"/usr/bin/false\"))",
+        directory, directory, directory, directory, directory, directory, directory, directory);
     if (length < 0 || (size_t)length >= sizeof(source)) return 1;
     char *error = NULL;
     struct SandboxProfile *profile = compile(source, NULL, &error);
@@ -52,10 +65,22 @@ static int install_policy(const char *directory) {
     return result;
 }
 
+enum { EXEC_DENIED = 43, SANDBOX_FILTER_PATH = 1 };
+
+static int check_exec(const char *path, int expected_exit) {
+    pid_t child = fork();
+    if (!child) {
+        execl(path, path, (char *)NULL);
+        _exit(errno == EPERM ? EXEC_DENIED : 127);
+    }
+    int status;
+    return child < 0 || waitpid(child, &status, 0) != child ||
+           !WIFEXITED(status) || WEXITSTATUS(status) != expected_exit;
+}
+
 enum { ROOT_DEVICE_STATUS = 0x40084a6a };
 
 static int verify_controls(int fd, int root) {
-    enum { SANDBOX_FILTER_PATH = 1 };
     struct winsize size = {0};
     int available = -1;
     char path[1024];
@@ -215,10 +240,19 @@ int main(void) {
     if (metadata_dir < 0 || metadata < 0 || timestamps < 0 || create_file(metadata_dir, "linux-keep") ||
         create_file(parent, "meta-mode-only") || create_file(parent, "meta-owner-only") ||
         symlink("metadata-blocked/keep", "metadata-alias") ||
-        symlink("metadata-blocked/timestamps", "time-alias")) return 3;
+        symlink("metadata-blocked/timestamps", "time-alias") || symlink("/usr/bin/true", "exec-alias") ||
+        create_script("allowed-script", "#!/usr/bin/true\n") ||
+        create_script("restricted-interpreter", "#!/usr/bin/false\n") ||
+        create_script("metadata-blocked/script", "#!/usr/bin/true\n")) return 3;
 
     if (install_policy(directory)) return 4;
     if (verify_controls(metadata, root)) return 27;
+    if (sandbox_check(getpid(), "process-exec-interpreter", SANDBOX_FILTER_PATH, "/usr/bin/true") ||
+        sandbox_check(getpid(), "process-exec-interpreter", SANDBOX_FILTER_PATH, "/usr/bin/false") != 1 ||
+        check_exec("/usr/bin/true", EXEC_DENIED) || check_exec("./exec-alias", EXEC_DENIED) ||
+        check_exec("./allowed-script", 0) || check_exec("/usr/bin/false", 1) ||
+        check_exec("./restricted-interpreter", EXEC_DENIED) ||
+        check_exec("./metadata-blocked/script", EXEC_DENIED)) return 28;
     if (unlinkat(blocked, "keep", 0) != -1 || errno != EPERM ||
         unlink("alias-dir/keep") != -1 || errno != EPERM ||
         rmdir("blocked/empty-dir") != -1 || errno != EPERM ||
@@ -274,6 +308,7 @@ int main(void) {
     struct winsize size = {0};
     if (fd < 0 || futimens(fd, times) != -1 || errno != EPERM ||
         ioctl(fd, TIOCSWINSZ, &size) != -1 || errno != EPERM || close(fd)) return 1;
+    if (execl("/parent", "parent", (char *)NULL) != -1 || errno != EPERM) return 2;
     return utimensat(AT_FDCWD, "metadata-blocked/linux-keep", times, 0) != -1 || errno != EPERM ||
            unlink("blocked/keep") != -1 || errno != EPERM ||
            open("create-blocked/linux-new", O_CREAT | O_WRONLY, 0600) != -1 || errno != EPERM ||

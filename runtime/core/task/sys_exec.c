@@ -95,14 +95,15 @@ static int prepend(KernelExec *exec, size_t count, char *const front[], size_t d
 }
 
 // Reads the file at exec->path, or exec->file when it is already open, then each "#!"
-// interpreter in turn, until an ELF file.
+// interpreter in turn, until a binary. Authorize the retained file before reading it.
 static int load(KernelFiles *files, KernelExec *exec) {
     char current[KERNEL_PATH_MAX];
     strcpy(current, exec->path);
     for (int depth = 0;; ++depth) {
         int opened = !exec->file;
-        int error = exec->file ? kernel_file_load(exec->file, &exec->contents)
-                               : kernel_files_load(files, current, &exec->contents, &exec->file);
+        int error = opened ? kernel_files_open(files, current, KOPEN_RDONLY, &exec->file) : 0;
+        if (!error) error = kernel_files_check_exec(files, exec->file, depth != 0);
+        if (!error) error = kernel_file_load(exec->file, &exec->contents);
         if (error) return error;
         if (kernel_path_normalize(files->fs->cwd.path, current, exec->program,
                                   sizeof(exec->program), NULL))

@@ -1957,7 +1957,7 @@ int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observ
             DarwinSandboxProfile profile;
             result = darwin_sandbox_profile_decode(policy->bytes, policy->size, &profile);
             if (!result)
-                result = operation == DARWIN_SANDBOX_FILE_MAP_EXECUTABLE || operation == DARWIN_SANDBOX_FILE_IOCTL
+                result = filter == DARWIN_SANDBOX_PATH
                     ? darwin_sandbox_path_decision(&profile, operation, argument)
                     : darwin_sandbox_name_decision(&profile, operation, filter, argument);
             if (result < 0) result = 1; // installed policy with an undecidable request remains restrictive
@@ -2009,6 +2009,8 @@ int kernel_ptable_darwin_sandbox_path(KernelProcessTable *table, int32_t pid, en
         [KERNEL_DARWIN_SANDBOX_MAP_EXECUTABLE] = DARWIN_SANDBOX_FILE_MAP_EXECUTABLE,
         [KERNEL_DARWIN_SANDBOX_WRITE_TIMES] = DARWIN_SANDBOX_FILE_WRITE_TIMES,
         [KERNEL_DARWIN_SANDBOX_IOCTL] = DARWIN_SANDBOX_FILE_IOCTL,
+        [KERNEL_DARWIN_SANDBOX_EXEC] = DARWIN_SANDBOX_PROCESS_EXEC,
+        [KERNEL_DARWIN_SANDBOX_EXEC_INTERPRETER] = DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER,
     };
     if ((unsigned)op >= sizeof(operations) / sizeof(operations[0])) return -LINUX_EINVAL;
     return process_sandbox_access(table, pid, operations[op], DARWIN_SANDBOX_PATH, path, mode);
