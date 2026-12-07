@@ -1218,6 +1218,13 @@ const KernelSnapshotFileKind host_file_snapshot_kinds[2] = {
     {KERNEL_SNAPSHOT_FILE_HOST_PIPE, KERNEL_SNAPSHOT_HOST_PIPE_VERSION, pipe_restore, NULL},
 };
 
+// A host file's bytes are its own, from its start (KernelFileOps.backing).
+static int file_backing(void *obj, int64_t *host_file, uint64_t *offset) {
+    *host_file = ((const HostFile *)obj)->fd;
+    *offset = 0;
+    return 0;
+}
+
 const KernelFileOps host_file_ops = {
 #ifdef __linux__
     .reopen = reopen_pipe,
@@ -1257,6 +1264,7 @@ const KernelFileOps host_file_ops = {
     .describe = file_describe,
     .view = file_view,
     .unview = file_unview,
+    .backing = file_backing,
     .close = file_close,
 };
 

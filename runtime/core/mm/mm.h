@@ -185,6 +185,9 @@ typedef struct {
     // mapping: what was written there reaches the file, and with MS_SYNC in `flags` (Linux's
     // MS_* values) the file's storage, before it returns.
     int (*sync)(const MmSpace *space, uint64_t start, uint64_t size, uint64_t flags);
+    // What `map` of a private file mapping takes: the offset and the address a multiple of this many
+    // bytes (a page on a host that maps files page by page; 64 KiB on Windows). 0: none at all.
+    uint64_t file_granule;
 } MmHost;
 
 // What the host mapping must allow for a region's `permissions`. The engine runs guest code only

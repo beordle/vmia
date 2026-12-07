@@ -227,6 +227,11 @@ typedef struct KernelFileOps {
     // mapping is of, which a snapshot records (GuestRegion.object, *inode, never 0). What a tmpfs
     // file maps (core/fs/tmpfs.h). Optional: NULL, or -LINUX_ENODEV, for a file without one.
     int (*memory_object)(void *obj, uint64_t end, int64_t *handle, uint64_t *capacity, uint64_t *inode);
+    // The host file whose bytes from *offset on are this file's, the same for as long as it is open
+    // and they do not change (a host file's own, from 0): a private mapping of this file may map that
+    // file's pages instead of copying them (the loader, core/mm/image.h, kernel_image_fill). A handle
+    // MmSource.host_file takes, valid while the open file is. Optional: NULL, or -LINUX_ENODEV.
+    int (*backing)(void *obj, int64_t *host_file, uint64_t *offset);
     void (*close)(void *obj);
 } KernelFileOps;
 
