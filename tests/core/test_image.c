@@ -19,35 +19,38 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#ifndef MAP_FIXED_NOREPLACE
-#define MAP_FIXED_NOREPLACE 0x100000
-#endif
-
 enum { RW = GUEST_READ | GUEST_WRITE };
 
 // ---- A host: mappings are the test's own, at the guest's addresses ---------------------------------
+//
+// As a worker's arena: the guest's addresses are a range the host reserved (SPACE_BYTES, where the
+// host put it), mapped over and given back to the reservation. A range of the test's choosing
+// would be one a sanitizer may hold for itself (ThreadSanitizer's shadow).
+
+enum { SPACE_BYTES = 1 << 30 };
 
 static int views; // private mappings of a host memory object: images shared
+
+static int reserve(void *at, size_t size) {
+    void *result = mmap(at, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (at ? MAP_FIXED : 0), -1, 0);
+    return result == MAP_FAILED || (at && result != at) ? -LINUX_ENOMEM : 0;
+}
 
 static int host_map(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
                     const MmSource *source, uint64_t offset) {
     (void)space, (void)access;
-    int map_flags = (flags & MM_SHARED ? MAP_SHARED : MAP_PRIVATE) | (source ? 0 : MAP_ANONYMOUS) |
-                    (flags & MM_REPLACE ? MAP_FIXED : MAP_FIXED_NOREPLACE);
+    // Within the reservation: what the guest has there is mm's to know (MM_REPLACE).
+    int map_flags = (flags & MM_SHARED ? MAP_SHARED : MAP_PRIVATE) | (source ? 0 : MAP_ANONYMOUS) | MAP_FIXED;
     void *want = (void *)(uintptr_t)start;
     void *result = mmap(want, (size_t)size, PROT_READ | PROT_WRITE, map_flags,
                         source ? (int)source->host_file : -1, (off_t)offset);
     if (result == MAP_FAILED) return -LINUX_ENOMEM;
-    if (result != want) {
-        munmap(result, (size_t)size);
-        return -LINUX_EEXIST;
-    }
     views += source != NULL;
     return 0;
 }
 static int host_unmap(const MmSpace *space, uint64_t start, uint64_t size) {
     (void)space;
-    return munmap((void *)(uintptr_t)start, (size_t)size) ? -LINUX_EINVAL : 0;
+    return reserve((void *)(uintptr_t)start, (size_t)size) ? -LINUX_EINVAL : 0;
 }
 static int host_protect(const MmSpace *space, uint64_t start, uint64_t size, unsigned access) {
     (void)space, (void)start, (void)size, (void)access;
@@ -115,8 +118,10 @@ static void setup(void) {
     instance->release_handle = drop;
 
     guest = (GuestMemory){.page_size = 4096, .objects = instance->objects};
-    space = (MmSpace){.memory = &guest, .low = UINT64_C(0x300000000000), .high = UINT64_C(0x310000000000),
-                      .host = &mappings};
+    void *arena = mmap(NULL, SPACE_BYTES, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (arena == MAP_FAILED) abort();
+    space = (MmSpace){.memory = &guest, .low = (uintptr_t)arena, .high = (uintptr_t)arena + SPACE_BYTES,
+                      .use_window_arena = 1, .host = &mappings};
 }
 
 // ---- Loading ------------------------------------------------------------------------------------
