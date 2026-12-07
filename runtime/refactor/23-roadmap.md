@@ -76,6 +76,8 @@
 
 `core/sys_*.c` 不改：系统调用逻辑只看见 `KernelProcess.host` 和 `GuestMemory`。M:N 不做（22 第 11 节）。
 
+[34-wasm.md](34-wasm.md) 在这两条轴上各加一个提供者：地址空间 (d) 每个进程一块 wasm 内存，执行上下文 M:1。它要求的结构改动是：`core/` 里会睡的系统调用改成"停下、之后重做"（等待记录从 C 栈进 task），`guest_memory_data()` 的直接指针访问收口到访问函数，窗口契约允许两级表，布局名进快照。
+
 ### 1.5 快照格式 1
 
 格式设计在 [11-snapshot.md](11-snapshot.md)"格式 1"：128 字节前言，节目录，256 KiB 的块，可以按区间读（对象存储），惰性恢复。多进程需要的增补在 [21-object-scope.md](21-object-scope.md) 第 7.3 节：OBJECTS 节、每进程的节带 pid、REGIONS 按对象号、DESCRIPTORS 引用 OBJECTS、LOCKS 节、DATA 的空间按对象分。
