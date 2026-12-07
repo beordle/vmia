@@ -119,7 +119,7 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
 - **只有一个 Darwin 宿主 `host/darwin/`**，macOS 和 iOS 共用，没有 `host/ios/` 或 `host/darwin_ios/` 的副本。两者的差别不是平台，而是宿主**能做什么**。
 - **能力在运行时决定**（`host/darwin/host_abilities.h`，`DarwinHostAbilities`），与 [32-no-jit.md](32-no-jit.md) 第 4.1 节"能不能生成代码"同一个思路：
   - `create_processes`：能建宿主进程（宿主 fork、supervisor、spawn worker）。macOS worker 能，iOS worker 不能；不能时每个 guest 进程都在本宿主进程里（`core/task/inprocess.h`），实例的服务是本进程的一个线程（`instance_service_start`）。所有宿主 fork 的入口（`fork_guest`、vfork 子进程 execve 的 `fork_inline_exec`、`fork_host_child`）先问它，不能就是 `ENOSYS`。
-  - `generate_code`：能映射可写后再执行的内存（`MAP_JIT`）。默认探测一次（`darwin_host_probe_code`：一个匿名 `MAP_JIT` 映射是否成功）。不能时 `fixed_native.c` 给引擎的 `AArch64ShadowHost` 没有 `allocate_code`、`release_code`、`write_code`、`patch_code`——正是 32 号文档选线程化层的那一处。线程化层（另一条工作线，M1）进引擎之前，`fixed_native` 在这里拒绝启动并说明原因；进了以后删掉这几行拒绝即可。
+  - `generate_code`：能映射可写后再执行的内存（`MAP_JIT`）。默认探测一次（`darwin_host_probe_code`：一个匿名 `MAP_JIT` 映射是否成功）。不能时 `fixed_native.c` 给引擎的 `AArch64ShadowHost` 没有 `allocate_code`、`release_code`、`write_code`、`patch_code`——正是 32 号文档选线程化层的那一处。引擎这时选线程化层（32 号文档 M1，已进引擎）；共享的代码 bank 不开（线程化层还不共享，M4）。
   - `owns_process`：worker 的宿主进程就是实例的，实例结束时 `_exit`。iOS worker 是 app 里的库，不是：实例的结束（根进程退出、致命停止、信号的默认动作）经 `darwin_host_end` 交给嵌入者的钩子，调用的线程从此等待；默认动作不再向宿主进程 `raise` 信号（那会杀掉或停住 app），停止信号什么都不停。
   - worker 在 `darwin_guest_init` 之前声明一次（`darwin_host_set_abilities`）；不声明就是 macOS worker 的值（能建进程、拥有进程、代码生成按探测）。
 - **编译期条件只用在 iOS SDK 根本没有的接口上，集中在一处**：`pthread_jit_write_protect_np`（iOS SDK 标为不可用）只出现在 `host_abilities.c` 的 `darwin_jit_write_protect` 里，`#if TARGET_OS_OSX`。整个 Darwin 宿主没有别的 `TARGET_OS_*`。
@@ -176,7 +176,7 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
 - 两个 AArch64 worker 共用的部分（引擎在内核层眼中的样子、进程内操作、第一个程序）移到了 `host/darwin/aarch64_guest.{h,c}`；macOS worker 只剩它自己的：supervisor 给的描述符、从环境读的设置、窗口和宿主 fork 的选择、快照。
 - 给外壳的 C 接口（`worker/ios_aarch64.h`；`runtime/` 里没有 Objective-C 或 Swift）：`vmia_ios_start`（RunSpec 加回调，第一个程序装好后返回）、`vmia_ios_write`、`vmia_ios_close_input`、`vmia_ios_set_terminal_size`（`TIOCSWINSZ` 加 `SIGWINCH`，经 `darwin_guest_terminal_signal`）、`vmia_ios_signal`、`vmia_ios_stop`（SIGKILL）、`vmia_ios_wait`；输出和结束经 `VmiaIosCallbacks`。
 - 从 RunSpec 取：`--root`（只读与否）、`/root` 和另一个 `-v`、程序和参数、`-e`（没有调用者的环境可传；有终端时给 `TERM`）、`--user`、`--egress`、`--dns`、`--tty`、`state_dir`（容器里的短路径）。拒绝其余（`-w`、`--cpu`、`--upper`、快照、`-p`、显示、音频、串口、`--trace`、`--debug`、`--name`），各有一句原因。
-- 代码生成：能力按探测。设备上没有 `MAP_JIT`，`fixed_native` 在引擎启动时拒绝（原因在 guest 的标准错误上，外壳收到 125）；线程化层进引擎后，这个 worker 不改就会走它。模拟器里 `MAP_JIT` 可能可用，那时走今天的 JIT。
+- 代码生成：能力按探测。设备上没有 `MAP_JIT`，引擎走线程化层（32 号文档 M1）；它还没有安全点和快照（M2），速度是 M1 的通用 gadget（M3 之前）。模拟器里 `MAP_JIT` 可能可用，那时走今天的 JIT。
 
 ### 6.4.4 验证了什么、没验证什么
 
