@@ -415,15 +415,20 @@ cache_run shadow-cache-cut "$out/libcache.so"
 expect_line shadow-cache-cut stdout 'value 2'
 [ "$sharing" = 0 ] ||
     share_check shadow-cache-cut "a file cut short is not taken" '[ "$(cache_taken shadow-cache-cut)" = -1 ]'
-# Two instances at once keep theirs each: the file is one of them, whole.
+# Instances at once keep theirs each: the file is one of them, whole. Which of the three find a file
+# depends on how they interleave (one that starts after another has kept its own takes that one,
+# design section 4.2), so each writes its own log; none of them may find a file that is not whole,
+# and the fourth, alone in the test's log, takes a whole one.
 rm -rf "$cache_home"
 expect shadow-cache-concurrent 0 env VMIA_HOME="$cache_home" sh -c '
     each=$1; shift
-    for i in 1 2 3; do "$@" >"$each.$i" & done; wait
+    for i in 1 2 3; do "$@" >"$each.$i.out" 2>"$each.$i.err" & done; wait
     "$@"' - "$out/shadow-cache-concurrent.each" $cached --debug shadow-trace --root / "$out/dlopen" "$out/libcache.so"
 expect_line shadow-cache-concurrent stdout 'value 2'
 [ "$sharing" = 0 ] ||
-    share_check shadow-cache-concurrent "the file is whole" '[ "$(cache_taken shadow-cache-concurrent)" -ge 500 ]'
+    share_check shadow-cache-concurrent "the file is whole" \
+        '! cat "$out"/shadow-cache-concurrent.each.*.err | grep -q "^vmia-x86-shadow: -1 kept translations taken" &&
+         [ "$(cache_taken shadow-cache-concurrent)" -ge 500 ]'
 
 # Two processes run the same dynamic program one after the other (forked and exec'd by a third): the
 # second finds the blocks the first one translated in the index, and translates next to none of its own.
