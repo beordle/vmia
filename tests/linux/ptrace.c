@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/ptrace.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -368,6 +369,12 @@ static void check_proc_mem(const char *self) {
         report("mem-setup", 0, "pipe");
         return;
     }
+    // A page nobody may read, which the child has too: a debugger reads it all the same.
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    unsigned char *hidden = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (hidden == MAP_FAILED) return;
+    memset(hidden, 0x5a, page);
+    mprotect(hidden, page, PROT_NONE);
     pid_t pid = remote_child(ready[1], go[0]);
     char byte;
     int up = read(ready[0], &byte, 1) == 1;
@@ -401,6 +408,21 @@ static void check_proc_mem(const char *self) {
     uint64_t value = 0x0a0b0c0d0e0f1011;
     report("mem-pwrite", pwrite(fd, &value, sizeof(value), (off_t)(uintptr_t)&remote_word) == sizeof(value),
            "pwrite of the child's word");
+    word = 0;
+    struct iovec into = {&word, sizeof(word)}, none = {hidden, sizeof(word)};
+    errno = 0;
+    int vm_refused = process_vm_readv(pid, &into, 1, &none, 1, 0) == -1 && errno == EFAULT;
+    report("mem-prot-none", vm_refused && pread(fd, &word, sizeof(word), (off_t)(uintptr_t)hidden) == sizeof(word) &&
+                                word == 0x5a5a5a5a5a5a5a5a,
+           "a PROT_NONE page: process_vm_readv EFAULT, /proc/PID/mem reads it");
+
+    // A fork child's descriptor is the same open file: its read moves the parent's position.
+    off_t start = (off_t)(uintptr_t)&remote_bytes[200];
+    int placed = lseek(fd, start, SEEK_SET) == start;
+    pid_t reader = fork();
+    if (reader == 0) _exit(read(fd, &byte, 1) == 1 && (unsigned char)byte == pattern(200) ? 0 : 1);
+    report("mem-fork-position", placed && exited_with(reader, 0) && lseek(fd, 0, SEEK_CUR) == start + 1,
+           "the fork child's read did not move the parent's position");
 
     // Its own.
     int own = open("/proc/self/mem", O_RDONLY);
@@ -412,6 +434,7 @@ static void check_proc_mem(const char *self) {
 
     byte = 1;
     report("mem-seen", write(go[1], &byte, 1) == 1 && exited_with(pid, 0), "the child did not see what was written");
+    munmap(hidden, page);
     close(fd);
     close(ready[0]), close(ready[1]), close(go[0]), close(go[1]);
 

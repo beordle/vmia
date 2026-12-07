@@ -48,11 +48,15 @@ KernelPtraceCredentials kernel_ptrace_credentials(const KernelCredentials *cred)
     };
 }
 
-int kernel_ptrace_may_attach(const KernelCredentials *tracer, const KernelPtraceCredentials *target, int dumpable) {
+int kernel_ptrace_may_attach(const KernelCredentials *tracer, const KernelPtraceCredentials *target, int dumpable,
+                             int creds) {
     if (tracer->user_namespace != target->user_namespace) return -LINUX_EPERM;
     if (kernel_cred_effective_cap(tracer, KERNEL_CAP_SYS_PTRACE)) return 0;
-    if (!dumpable || tracer->uid != target->uid || tracer->uid != target->euid || tracer->uid != target->suid ||
-        tracer->gid != target->gid || tracer->gid != target->egid || tracer->gid != target->sgid ||
+    // As __ptrace_may_access: the caller's uid and gid of the mode against all three of the target's.
+    uint32_t uid = creds == KERNEL_PTRACE_FSCREDS ? tracer->fsuid : tracer->uid;
+    uint32_t gid = creds == KERNEL_PTRACE_FSCREDS ? tracer->fsgid : tracer->gid;
+    if (!dumpable || uid != target->uid || uid != target->euid || uid != target->suid ||
+        gid != target->gid || gid != target->egid || gid != target->sgid ||
         (target->permitted & ~tracer->cap_permitted)) return -LINUX_EPERM;
     return 0;
 }
@@ -207,21 +211,21 @@ static int32_t target_of(KernelTask *task, KernelProcessTable *table, int64_t vi
     return target > 0 ? target : -LINUX_ESRCH;
 }
 
-int kernel_ptrace_may_access(KernelTask *task, int32_t target) {
+int kernel_ptrace_may_access(KernelTask *task, int32_t target, int creds) {
     KernelProcessTable *table = kernel_process_table(task->process);
     KernelPidRecord thread, process;
     if (!table) return -LINUX_ESRCH;
     if (kernel_ptable_get(table, target, &thread) || kernel_ptable_get(table, thread.tgid, &process))
         return -LINUX_ESRCH;
     KernelPtraceCredentials cred = kernel_ptrace_credentials(&thread.cred);
-    return kernel_ptrace_may_attach(kernel_task_cred(task), &cred, (int)process.dumpable);
+    return kernel_ptrace_may_attach(kernel_task_cred(task), &cred, (int)process.dumpable, creds);
 }
 
 static int64_t attach(KernelTask *task, KernelProcessTable *table, int64_t pid, int how, uint64_t options) {
     int32_t target = target_of(task, table, pid);
     if (target < 0) return target;
     if (how == KERNEL_PTRACE_SEIZE && (options & ~(uint64_t)SUPPORTED_OPTIONS)) return -LINUX_EINVAL;
-    int error = kernel_ptrace_may_access(task, target);
+    int error = kernel_ptrace_may_access(task, target, KERNEL_PTRACE_REALCREDS);
     if (error) return error;
     return kernel_ptable_ptrace_attach(table, task->tid, target, how, (uint32_t)options, kernel_task_cred(task));
 }
@@ -298,12 +302,12 @@ static int64_t inspect(KernelTask *task, KernelProcessTable *table, int32_t targ
     switch (request_number) {
     case LINUX_PTRACE_PEEKTEXT: case LINUX_PTRACE_PEEKDATA: case LINUX_PTRACE_POKETEXT:
     case LINUX_PTRACE_POKEDATA: {
-        // Its process's memory, which its relay reads and writes (core/task/remote.h); a write as a
-        // debugger's, into its code too (FOLL_FORCE).
+        // Its process's memory, which its relay reads and writes (core/task/remote.h), as a debugger
+        // does (FOLL_FORCE): what the guest may not read or write too.
         KernelPidRecord thread;
         if (kernel_ptable_get(table, target, &thread)) return -LINUX_ESRCH;
         int peek = request_number == LINUX_PTRACE_PEEKTEXT || request_number == LINUX_PTRACE_PEEKDATA;
-        int64_t done = peek ? kernel_remote_read(task, thread.tgid, 0, address, &word, sizeof(word))
+        int64_t done = peek ? kernel_remote_read(task, thread.tgid, 0, address, &word, sizeof(word), 1)
                             : kernel_remote_write(task, thread.tgid, 0, address, &word, sizeof(word), 1);
         if (done != (int64_t)sizeof(word)) return done < 0 && done != -LINUX_EFAULT ? done : -LINUX_EIO;
         // The raw PEEK stores the word at `data` (the C library's wrapper returns it).
