@@ -502,6 +502,12 @@ static int file_stat(void *object, KernelStat *out) {
 
 static int file_statfs(void *object, KernelStatfs *out) { return host_file_ops.statfs(inner(object), out); }
 
+static int64_t file_getxattr(void *object, const char *name, void *out, size_t size) {
+    const DarwinFile *file = object;
+    const ProxyFs *fs = proxy_of(file);
+    return fs ? proxy_fs_file_getxattr(fs, host_fd(file), name, out, size) : -LINUX_EOPNOTSUPP;
+}
+
 static int file_fsync(void *object, int data_only) {
     if (path_only(object)) return -LINUX_EBADF;
     return host_file_ops.fsync(inner(object), data_only);
@@ -608,6 +614,7 @@ const KernelFileOps darwin_file_ops = {
     .get_flags = file_get_flags,
     .stat = file_stat,
     .statfs = file_statfs,
+    .getxattr = file_getxattr,
     .fsync = file_fsync,
     .chmod = file_chmod,
     .chown = file_chown,

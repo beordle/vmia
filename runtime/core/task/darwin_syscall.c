@@ -35,6 +35,7 @@ int darwin_abi_errno(int error) {
     case LINUX_ENAMETOOLONG: return 63;
     case LINUX_ESTALE: return 70;
     case LINUX_ETIMEDOUT: return 60;
+    case LINUX_ENODATA: return 93; // ENOATTR
     default: return error > 0 && error <= LINUX_ERANGE ? error : 5;
     }
 }
@@ -4504,6 +4505,20 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
     case 221: result.value = darwin_setattrlist_times(host, memory, KERNEL_AT_FDCWD, args[0], args + 1); break;
     case 228: result.value = darwin_fgetattrlist(host, darwin, memory, args); break;
     case 229: result.value = darwin_setattrlist_times(host, memory, (int)args[0], 0, args + 1); break;
+    case 234: case 235: { // getxattr, fgetxattr
+        enum { XATTR_NOFOLLOW = 1 };
+        if (!host->kernel_files) break;
+        int fd_form = number == 235;
+        uint64_t supported = fd_form ? 0 : XATTR_NOFOLLOW;
+        if (args[4] || (args[5] & ~supported)) {
+            result.value = -LINUX_EOPNOTSUPP;
+            break;
+        }
+        uint64_t form = fd_form ? GUEST_XATTR_FD : args[5] ? GUEST_XATTR_LINK : GUEST_XATTR_PATH;
+        uint64_t request[6] = {args[0], args[1], args[2], args[3], 0, form};
+        result.value = kernel_files_operation(host->kernel_files, memory, GUEST_GETXATTR, request);
+        break;
+    }
     case 524: { // setattrlistat
         if (!args[1]) {
             result.value = -LINUX_EFAULT;

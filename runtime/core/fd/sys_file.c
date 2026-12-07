@@ -1908,8 +1908,8 @@ enum { XATTR_NAME_MAX = 255, XATTR_SIZE_MAX = 65536, XATTR_CREATE = 1, XATTR_REP
 
 // The file an xattr call names (args[0] and args[5], GUEST_XATTR_*). A descriptor is named by the
 // path its mount describes it by (KernelFsOps.describe_file): one no mount describes has none.
-static int xattr_file(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6], KernelPath *path,
-                      int *nofollow) {
+static int xattr_file(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6], int resolve_target,
+                      KernelPath *path, int *nofollow) {
     char name[KERNEL_PATH_MAX];
     int error;
     *nofollow = args[5] == GUEST_XATTR_LINK;
@@ -1921,7 +1921,39 @@ static int xattr_file(KernelFiles *files, const GuestMemory *memory, const uint6
     } else if ((error = guest_copy_string(memory, args[0], name, sizeof(name)))) {
         return error;
     }
-    return kernel_path_resolve(files, KERNEL_AT_FDCWD, name, 0, path);
+    unsigned flags = resolve_target && !*nofollow ? KERNEL_PATH_FOLLOW : 0;
+    return kernel_path_resolve(files, KERNEL_AT_FDCWD, name, flags, path);
+}
+
+static int64_t get_open_xattr(KernelFiles *files, const GuestFdResource *file, const char *name,
+                             void *buffer, size_t size) {
+    int error = sandbox_open_file_access(files, KERNEL_DARWIN_SANDBOX_READ_XATTR, file);
+    if (error) return error;
+    if (!file->ops || !file->ops->getxattr) return -LINUX_EOPNOTSUPP;
+    KernelStat status;
+    error = stat_resource(file, &status);
+    if (!error) error = kernel_cred_permission(caller(), status.mode, status.uid, status.gid, KERNEL_MAY_READ);
+    if (error) return error;
+    return file->ops->getxattr(file->metadata, name, buffer, size);
+}
+
+static int64_t get_path_xattr(KernelFiles *files, const KernelPath *path, const char *name,
+                             void *buffer, size_t size) {
+    int nofollow = 1;
+    int error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_READ_XATTR, path, &nofollow);
+    if (error) return error;
+    const KernelFsOps *ops = path->mount->ops;
+    if (ops->getxattr)
+        return ops->getxattr(path->mount->fs, path->node, path->rest, nofollow, name, buffer, size);
+
+    KernelOpened opened;
+    unsigned flags = KOPEN_PATH | KOPEN_NOFOLLOW | KOPEN_NONBLOCK;
+    if (path->trailing_slash) flags |= KOPEN_DIRECTORY;
+    error = open_resolved(path, flags, 0, &opened);
+    if (error) return error;
+    int64_t result = get_open_xattr(files, kernel_opened_resource(&opened), name, buffer, size);
+    kernel_opened_release(&opened);
+    return result;
 }
 
 static int xattr_name(const GuestMemory *memory, uint64_t address, char *out) {
@@ -1951,23 +1983,37 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, GuestOpe
         free(buffer);
         return op == GUEST_GETXATTR ? -LINUX_ENODATA : -LINUX_EPERM;
     }
+    int64_t result;
+    if (op == GUEST_GETXATTR && args[5] == GUEST_XATTR_FD) {
+        const GuestFdResource *file = guest_fd_get(files->table, (int)args[0]);
+        if (!file) {
+            result = -LINUX_EBADF;
+            goto finish;
+        }
+        if (file->ops && file->ops->getxattr) {
+            result = get_open_xattr(files, file, name, buffer, size);
+            goto finish;
+        }
+        result = sandbox_open_file_access(files, KERNEL_DARWIN_SANDBOX_READ_XATTR, file);
+        if (result) goto finish;
+    }
     KernelPath path;
     int nofollow;
-    error = xattr_file(files, memory, args, &path, &nofollow);
+    error = xattr_file(files, memory, args, op == GUEST_GETXATTR, &path, &nofollow);
     if (error) {
         free(buffer);
         return error;
     }
     const KernelFsOps *ops = path.mount->ops;
     void *fs = path.mount->fs;
-    int64_t result = -LINUX_EOPNOTSUPP;
+    result = -LINUX_EOPNOTSUPP;
     switch (op) {
     case GUEST_SETXATTR:
         if (read_only(&path)) result = -LINUX_EROFS;
         else if (ops->setxattr) result = ops->setxattr(fs, path.node, path.rest, nofollow, name, buffer, size, (int)args[4]);
         break;
     case GUEST_GETXATTR:
-        if (ops->getxattr) result = ops->getxattr(fs, path.node, path.rest, nofollow, name, buffer, size);
+        result = get_path_xattr(files, &path, name, buffer, size);
         break;
     case GUEST_LISTXATTR:
         if (ops->listxattr) result = ops->listxattr(fs, path.node, path.rest, nofollow, (char *)buffer, size);
@@ -1978,6 +2024,7 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, GuestOpe
         break;
     }
     kernel_path_release(&path);
+finish:
     if (result > 0 && size && (op == GUEST_GETXATTR || op == GUEST_LISTXATTR)) {
         if ((size_t)result > size) result = -LINUX_ERANGE;
         else if (put(memory, address, buffer, (size_t)result)) result = -LINUX_EFAULT;

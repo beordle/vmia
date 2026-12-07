@@ -51,6 +51,7 @@ enum RootfsQuery {
     ROOTFS_SET_DIR_ATTRIBUTE, // open upper directory node, attribute kind and value
     ROOTFS_CHOWN_FD, // open file node, guest owner and mode
     ROOTFS_TIMES_FD, // open file node and times
+    ROOTFS_GETXATTR_FD, // open file node, attribute name and capacity
     ROOTFS_QUERY_COUNT,
 };
 
@@ -81,6 +82,7 @@ typedef struct {
         KernelStat stat;
         KernelStatfs statfs;
         uint64_t root_device_status;
+        uint64_t xattr_size;
         char path[ROOTFS_PATH_MAX]; // READLINK, DESCRIBE and SOCKET_NAME, NUL-terminated
         struct {
             unsigned present, writable, immutable; // one bit per mount

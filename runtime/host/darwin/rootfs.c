@@ -315,7 +315,9 @@ static int open_entry(const Rootfs *fs, const RootfsRequest *request, int *file)
     int fd = host_file_fd(&opened.resource);
     struct stat status;
     if (fstat(fd, &status)) error = failure();
-    else if (!S_ISREG(status.st_mode) && !S_ISDIR(status.st_mode) && !S_ISFIFO(status.st_mode)) error = -LINUX_EACCES;
+    else if (!S_ISREG(status.st_mode) && !S_ISDIR(status.st_mode) && !S_ISFIFO(status.st_mode) &&
+             !(S_ISLNK(status.st_mode) && (kflags & (KOPEN_PATH | KOPEN_NOFOLLOW)) == (KOPEN_PATH | KOPEN_NOFOLLOW)))
+        error = -LINUX_EACCES;
     else if ((*file = fcntl(fd, F_DUPFD_CLOEXEC, 0)) < 0) error = failure();
     guest_resource_close(opened.resource);
     return error;
@@ -364,6 +366,30 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
     int nonzero = request->flags != 0;
     switch (request->query) {
     case ROOTFS_OPEN: return open_entry(fs, request, file);
+    case ROOTFS_GETXATTR_FD: {
+        if (node.fd < 0) return -LINUX_EBADF;
+        if (!*path || strlen(path) > XATTR_MAXNAMELEN || request->flags > 65536) return -LINUX_EINVAL;
+        if (!strncmp(path, "user.vmia.", sizeof("user.vmia.") - 1)) return -LINUX_ENODATA;
+        size_t capacity = (size_t)request->flags;
+        void *buffer = capacity ? malloc(capacity) : NULL;
+        if (capacity && !buffer) return -LINUX_ENOMEM;
+        ssize_t size = fgetxattr(node.fd, path, buffer, capacity, 0, 0);
+        int error = size < 0 ? failure() : 0;
+        if (!error && capacity && (size_t)size > capacity) error = -LINUX_ERANGE;
+        if (!error && capacity && size > 0) {
+            FILE *output = tmpfile();
+            if (!output) error = failure();
+            else {
+                if (fwrite(buffer, 1, (size_t)size, output) != (size_t)size) error = -LINUX_EIO;
+                else if (fflush(output) || (*file = fcntl(fileno(output), F_DUPFD_CLOEXEC, 0)) < 0)
+                    error = failure();
+                fclose(output);
+            }
+        }
+        free(buffer);
+        if (!error) reply->xattr_size = (uint64_t)size;
+        return error;
+    }
     case ROOTFS_STAT: {
         int error = dir_fs_ops.stat(dir, at, path, nonzero, &reply->stat);
         if (!error && S_ISDIR(reply->stat.mode))
