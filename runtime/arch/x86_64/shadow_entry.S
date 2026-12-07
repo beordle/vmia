@@ -222,6 +222,55 @@ X86_SYM(x86_64_shadow_direct_trampoline):
     add rsp, X86_CALL_SPACE
     jmp L_x86_restore_and_go
 
+// The way into the engine of a direct exit's stub and a trap exit's (shadow_emit.c,
+// emit_handover_stub): the stub lowers RSP past the guest's red zone and calls here through its
+// bank's stub, and its data follows the call, where the return address points: two 8-byte words for
+// a trap exit (the guest RIP, the trap info), for a direct exit the target and then the 4-byte
+// distance of the exit's rel32 from the data. Every other register and RFLAGS are the guest's.
+// They go on as the trampolines below want them (rax, rdx, scratch0/1/3) and at the guest's RSP;
+// what they keep meanwhile stays above RSP, where the host builds no exception frames.
+.macro x86_handover_load_state
+#ifdef __APPLE__
+    mov edx, dword ptr [rip + X86_SYM(x86_darwin_state_offset)]
+    mov rdx, gs:[rdx]                    // Darwin pthread TSD
+#else
+    mov rdx, gs:[X86_THREAD_BLOCK_SELF]
+    mov rdx, [rdx + X86_THREAD_BLOCK_STATE]
+#endif
+.endm
+
+.p2align 4
+.globl X86_SYM(x86_64_shadow_exit_trampoline)
+X86_SYM(x86_64_shadow_exit_trampoline):
+    push rdx                             // guest rdx
+    push rax                             // guest rax
+    mov rax, [rsp + 16]                  // the stub's data
+    movsxd rdx, dword ptr [rax + 8]
+    lea rdx, [rax + rdx]                 // patch site
+    push rdx
+    mov rax, [rax]                       // target guest RIP
+    x86_handover_load_state
+    pop qword ptr [rdx + X86_SCRATCH3]
+    pop qword ptr [rdx + X86_SCRATCH0]
+    pop qword ptr [rdx + X86_SCRATCH1]
+    lea rsp, [rsp + 136]                 // the return address and the red zone: the guest's RSP
+    jmp X86_SYM(x86_64_shadow_direct_trampoline)
+
+.p2align 4
+.globl X86_SYM(x86_64_shadow_trap_exit_trampoline)
+X86_SYM(x86_64_shadow_trap_exit_trampoline):
+    push rdx                             // guest rdx
+    push rax                             // guest rax
+    mov rax, [rsp + 16]                  // the stub's data
+    push qword ptr [rax + 8]             // trap info
+    mov rax, [rax]                       // guest RIP
+    x86_handover_load_state
+    pop qword ptr [rdx + X86_SCRATCH3]
+    pop qword ptr [rdx + X86_SCRATCH0]
+    pop qword ptr [rdx + X86_SCRATCH1]
+    lea rsp, [rsp + 136]
+    jmp X86_SYM(x86_64_shadow_trap_trampoline)
+
 // An inline target site whose first target the engine has not learned yet (shadow_emit.c,
 // emit_learn_stub).
 // Entry contract (set up by the site's stub):
