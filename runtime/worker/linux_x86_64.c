@@ -172,10 +172,14 @@ static const uint64_t GUEST_BASE = 0x10000; // the usual vm.mmap_min_addr
 
 // A guest thread and the host thread that runs it. `guest` is first: the engines know only it;
 // the kernel knows only `task`.
-typedef struct {
+typedef struct WorkerThread {
     LinuxGuestThread guest;
     KernelTask task;
     jmp_buf exit; // where the host thread goes when the guest thread ends (run_thread)
+    // On worker.ending from the moment its task leaves the process's list (exit_thread) until
+    // its host thread has let go of it (run_thread), all under the process's locks.
+    struct WorkerThread *next_ending;
+    int ending;
     // A thread of a restored snapshot: its registers, as the snapshot recorded them, until it
     // starts (LinuxEngine.restore). NULL otherwise.
     unsigned char *restored;
@@ -206,6 +210,9 @@ static struct {
     char cpu_features[1024];
     WorkerThread main_thread;
     unsigned live_threads; // the process ends when the last one does
+    // The threads whose guest thread ended and whose host thread is letting go of them: a fork
+    // (which holds the same locks) finds each either on the process's list or here.
+    WorkerThread *ending;
     int test_hooks;        // ELFRUN_TEST_HOOKS=1: the test-only operation (GUEST_TEST_HANDLE) answers
     // The host's controlling terminal as the table knows it (kernel_terminal_inherit), whose
     // signals reach only its guest foreground group (linux_signals_catch); 0 when the guest does not have it.
@@ -561,7 +568,6 @@ static void *thread_main(void *argument) {
     // or the one a snapshot recorded for it (restore_thread names no host thread).
     if (thread->task.comm[0]) prctl(PR_SET_NAME, thread->task.comm, 0, 0, 0);
     run_thread(thread, NULL, start);
-    kernel_task_release(&thread->task);
     free(thread);
     return NULL;
 }
@@ -640,14 +646,18 @@ static _Noreturn void exit_thread(LinuxGuestThread *thread, int status) {
     }
     --worker.live_threads;
     kernel_task_unlink(task);
+    WorkerThread *ended = worker_thread(thread);
+    ended->ending = 1;
+    ended->next_ending = worker.ending;
+    worker.ending = ended;
     // CLONE_CHILD_CLEARTID: what pthread_join waits on, woken as Linux does (a shared futex).
     uint32_t *tid = thread->clear_child_tid;
     if (tid && writable((uintptr_t)tid, sizeof(*tid))) {
         __atomic_store_n(tid, 0, __ATOMIC_RELEASE);
         syscall(SYS_futex, tid, FUTEX_WAKE, 1, NULL, NULL, 0);
     }
-    kernel_lock_release(task);
-    longjmp(worker_thread(thread)->exit, 1);
+    // The locks stay held: run_thread lets go of the thread under them.
+    longjmp(ended->exit, 1);
 }
 
 // vfork (core/task/vfork.h): the child runs in this worker, on the calling thread, as a process of its
@@ -755,6 +765,19 @@ static void forget_threads(KernelTask **tasks, const KernelTask *keep) {
     }
 }
 
+// In a fork child: the threads that were ending as the parent forked (worker.ending), as their
+// host threads would have let go of them (run_thread). None had begun to: the fork held the locks.
+static void forget_ending(void) {
+    for (WorkerThread *thread = worker.ending, *next; thread; thread = next) {
+        next = thread->next_ending;
+        worker.engine->forget(&thread->guest);
+        kernel_task_release(&thread->task);
+        if (thread != &worker.main_thread) free(thread);
+        else thread->ending = 0;
+    }
+    worker.ending = NULL;
+}
+
 // The calling thread is now the only one of a new host process, guest process `pid`, in the
 // middle of a system call whose locks it holds. A vfork child's process becomes the host
 // process's own (worker.process, worker.files, worker.kernel_files), which no other thread uses
@@ -794,6 +817,7 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     }
     kernel_seccomp_after_fork(&worker.process, task);
     forget_threads(&worker.process.tasks, task); // after their filters went: a vfork child's task is not on it
+    forget_ending();
     kernel_vfork_become(task, &worker.process, release_vfork_chain);
     kernel_task_alone(task);
     linux_broker_watch(); // the watch it inherited names its parent
@@ -1084,10 +1108,22 @@ static __attribute__((noinline)) _Noreturn void run_on_dispatch_stack(WorkerThre
     abort(); // enter and resume do not return
 }
 
-// Runs `thread` on this host thread until the guest thread ends.
+// Runs `thread` on this host thread until the guest thread ends, then lets go of what the engine
+// and the kernel kept for it; the record itself is the caller's. A thread that ended
+// (exit_thread) comes back holding the process's locks and on worker.ending, and leaves it under
+// them: a fork in between would copy a record half let go of, or one that nobody owns.
 static void run_thread(WorkerThread *thread, const LinuxProgram *program, ThreadStart *start) {
     if (!setjmp(thread->exit)) run_on_dispatch_stack(thread, program, start);
     worker.engine->detach(&thread->guest);
+    kernel_task_release(&thread->task);
+    if (!thread->ending) return; // it never started (run_on_dispatch_stack)
+    for (WorkerThread **link = &worker.ending; *link; link = &(*link)->next_ending)
+        if (*link == thread) {
+            *link = thread->next_ending;
+            break;
+        }
+    thread->ending = 0;
+    kernel_lock_release(&thread->task);
 }
 
 static void install_standard_streams(void) {
@@ -1704,6 +1740,5 @@ int main(int argc, char **argv) {
 
     run_thread(&worker.main_thread, &program, NULL);
     // The main thread ended and others go on: the process ends with the last of them.
-    kernel_task_release(&worker.main_thread.task);
     pthread_exit(NULL);
 }
