@@ -398,7 +398,13 @@ strace 显示每个新线程在 `gettid` 和 `sigaltstack` 之间有约 221 µs 
 
 x86-64 的翻译器（`arch/x86_64/window.c`）：GS 基址是窗口基址，guest 的内存操作数加 `gs:`；RIP 相对的变成绝对 disp32，超出 disp32 的经寄存器（`X86_WINDOW_FAR`）。RSP 当值读写时用 `rdgsbase`、`not`、`lea` 换算，不动标志位。线程状态改经 FS 的 initial-exec TLS 找（`x86_window_state_offset`）。32 位代码、带 `67` 的串指令和 16 位 `ENTER` 仍然是 SIGILL。
 
-现在能在窗口里跑的：静态和动态链接的程序（glibc 的 stdio、ld.so 的惰性绑定）、bash（管道、子 shell、后台任务）、python3。fork 和 execve 目前还是宿主 fork，窗口随进程复制，所以还不是"多个 guest 进程在一个宿主进程里"。
+现在能在窗口里跑的：静态和动态链接的程序（glibc 的 stdio、ld.so 的惰性绑定）、bash（管道、子 shell、后台任务）、python3。`tests/linux` 的 shadow 部分整体在 `ELFRUN_WINDOW=1` 下跑，失败的只剩窗口的固有限制。fork 和 execve 目前还是宿主 fork，窗口随进程复制，所以还不是"多个 guest 进程在一个宿主进程里"。
+
+窗口的固有限制（`tests/linux` 在窗口模式下仍失败的就是这些）：
+
+- 地址空间只有窗口那么大（64 GiB）。要 47 位地址空间高处的程序（smoke 的 `mmap-high-*`，即 Wine 的布局）放不下：提示地址被忽略，`MAP_FIXED_NOREPLACE` 返回 ENOMEM。
+- 32 位代码（compat、step 的 32 位部分、escape 的 `far_jmp_compat`）是 SIGILL。
+- 访问超出窗口的地址不受限制：落在宿主的其他内存上，或因非规范地址变成 `#GP`（guest 看到 SIGSEGV、SI_KERNEL、地址 0，而不是 MAPERR 和地址）。要真正把访问关在窗口里，得付第 4 节 `prefix32`/掩码的代价，这是隔离的决定，和"能跑"分开做。
 
 下一步，按顺序：
 
