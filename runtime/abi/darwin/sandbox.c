@@ -45,6 +45,52 @@ int darwin_sandbox_profile_decode(const uint8_t *bytes, size_t size, DarwinSandb
     return 0;
 }
 
+int darwin_sandbox_builtin_profile(const uint8_t *bytes, size_t size, const char *name,
+                                   uint8_t *output, size_t *output_size) {
+    enum { COLLECTION = 0x8000, RECORD_HEADER = 8, PROFILE_COUNT = 10 };
+    if (!bytes || size < HEADER_SIZE || size > DARWIN_SANDBOX_PROFILE_MAX) return -LINUX_EINVAL;
+    // The macOS 25A362 collection has a regex index followed by named profile records.
+    // Do not treat other supplemental tables as the operation table.
+    if (read16(bytes) != COLLECTION || read16(bytes + 6) || read16(bytes + 8) ||
+        read16(bytes + 12) || read16(bytes + 14)) return -LINUX_EOPNOTSUPP;
+    size_t operations = (size_t)bytes[4] * 2, node_bytes = (size_t)read16(bytes + 2) * NODE_SIZE;
+    size_t count = read16(bytes + PROFILE_COUNT);
+    size_t records = HEADER_SIZE + (size_t)bytes[5] * 2;
+    size_t stride = RECORD_HEADER + operations;
+    size_t nodes = (records + count * stride + 7) & ~(size_t)7;
+    size_t data = nodes + node_bytes;
+    if (!operations || !node_bytes || !count || data > size) return -LINUX_EINVAL;
+    const uint8_t *selected = NULL;
+    size_t name_length = strlen(name) + 1;
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t *record = bytes + records + i * stride;
+        size_t offset = data + (size_t)read16(record) * 8;
+        if (offset > size || size - offset < 2) return -LINUX_EINVAL;
+        size_t length = read16(bytes + offset);
+        if (!length || length > size - offset - 2 || bytes[offset + 1 + length] ||
+            memchr(bytes + offset + 2, 0, length - 1)) return -LINUX_EINVAL;
+        if (length != name_length || memcmp(bytes + offset + 2, name, length)) continue;
+        if (selected) return -LINUX_EINVAL;
+        selected = record;
+    }
+    if (!selected) return -LINUX_ENOENT;
+    if (!output) return 0;
+    // Named records carry the policy flags in place of a standalone profile header.
+    // Additional state or syscall masks need their own handling at installation.
+    if ((read16(selected + 2) & ~DISABLE_CALLOUTS) || read16(selected + 4) || read16(selected + 6))
+        return -LINUX_EOPNOTSUPP;
+    size_t output_nodes = (HEADER_SIZE + operations + 7) & ~(size_t)7;
+    size_t needed = output_nodes + size - nodes;
+    if (needed > *output_size) return -LINUX_E2BIG;
+    memset(output, 0, output_nodes);
+    memcpy(output, selected + 2, 2);
+    memcpy(output + 2, bytes + 2, 3);
+    memcpy(output + HEADER_SIZE, selected + RECORD_HEADER, operations);
+    memcpy(output + output_nodes, bytes + nodes, size - nodes);
+    *output_size = needed;
+    return 0;
+}
+
 typedef struct {
     size_t consumed;
     int matched;

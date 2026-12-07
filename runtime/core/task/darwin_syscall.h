@@ -98,6 +98,7 @@ typedef struct {
     int (*validate_library)(const GuestMemory *memory, int fd, uint64_t address);
     int (*file_volume)(const GuestFdResource *file, DarwinFileVolume *volume);
     int (*root_device_status)(uint64_t *status);
+    int (*sandbox_builtin)(const char *name, uint8_t *output, size_t *size);
     int (*map_shared_cache)(GuestMemory *memory, const CacheFile *files, size_t file_count,
                             uint64_t mappings, size_t mapping_count, uint64_t *base, int *protected_code);
     int64_t (*map_shared_object)(const struct MmSource *source, uint64_t offset, uint64_t size, unsigned protection);

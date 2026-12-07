@@ -11,6 +11,7 @@
 #define FAT_CIGAM 0xbebafecau
 #define FAT_CIGAM_64 0xbfbafecau
 #define LC_MAIN 0x80000028u
+#define LC_FILESET_ENTRY 0x80000035u
 enum {
     CPU_TYPE_ARM64 = 0x0100000c,
     ARM_THREAD_STATE64 = 6, ARM_THREAD_STATE64_COUNT = 68,
@@ -50,6 +51,119 @@ static uint32_t word(const unsigned char *data) {
     uint32_t value;
     memcpy(&value, data, sizeof(value));
     return value;
+}
+
+static uint64_t quad(const unsigned char *data) {
+    uint64_t value;
+    memcpy(&value, data, sizeof(value));
+    return value;
+}
+
+static const unsigned char *macho_commands(const unsigned char *data, size_t size, size_t start, MachHeader *header) {
+    if (!in_file(start, sizeof(*header), size)) return NULL;
+    memcpy(header, data + start, sizeof(*header));
+    if (header->magic != MH_MAGIC_64 || !in_file(start + sizeof(*header), header->sizeofcmds, size) ||
+        header->ncmds > header->sizeofcmds / sizeof(LoadCommand)) return NULL;
+    return data + start + sizeof(*header);
+}
+
+static size_t sandbox_fileset_entry(const unsigned char *bytes, size_t size) {
+    enum { MH_FILESET = 12, ENTRY_BYTES = 32 };
+    static const char name[] = "com.apple.security.sandbox";
+    MachHeader header;
+    const unsigned char *cursor = macho_commands(bytes, size, 0, &header);
+    if (!cursor || header.filetype != MH_FILESET) return 0;
+    size_t remaining = header.sizeofcmds;
+    for (unsigned i = 0; i < header.ncmds; ++i) {
+        if (remaining < sizeof(LoadCommand)) return 0;
+        uint32_t command = word(cursor), length = word(cursor + 4);
+        if (length < sizeof(LoadCommand) || length > remaining) return 0;
+        if (command == LC_FILESET_ENTRY && length >= ENTRY_BYTES) {
+            uint32_t name_offset = word(cursor + 24);
+            if (name_offset >= ENTRY_BYTES && in_file(name_offset, sizeof(name), length) &&
+                !memcmp(cursor + name_offset, name, sizeof(name))) {
+                uint64_t offset = quad(cursor + 16);
+                return in_file(offset, sizeof(MachHeader), size) ? (size_t)offset : 0;
+            }
+        }
+        remaining -= length;
+        cursor += length;
+    }
+    return 0;
+}
+
+int darwin_macho_sandbox_collection(const unsigned char *bytes, size_t length,
+                                    const unsigned char **collection, size_t *size) {
+    enum { MH_KEXT_BUNDLE = 11, LC_SYMTAB = 2, SECTION_BYTES = 80, SYMBOL_BYTES = 16,
+           N_STAB = 0xe0, N_TYPE = 0x0e, N_SECT = 0x0e };
+    static const char symbol_name[] = "_collection_data";
+    size_t kext = sandbox_fileset_entry(bytes, length);
+    MachHeader header;
+    const unsigned char *cursor = kext ? macho_commands(bytes, length, kext, &header) : NULL;
+    if (!cursor || header.filetype != MH_KEXT_BUNDLE) return -LINUX_ENOENT;
+    size_t remaining = header.sizeofcmds;
+    uint64_t section_address = 0, section_size = 0;
+    uint32_t section_offset = 0, sections = 0, section = 0;
+    uint32_t symbols = 0, count = 0, strings = 0, strings_size = 0;
+    for (unsigned i = 0; i < header.ncmds; ++i) {
+        if (remaining < sizeof(LoadCommand)) return -LINUX_EINVAL;
+        uint32_t command = word(cursor), command_size = word(cursor + 4);
+        if (command_size < sizeof(LoadCommand) || command_size > remaining) return -LINUX_EINVAL;
+        if (command == LC_SYMTAB) {
+            if (symbols || command_size != 24) return -LINUX_EINVAL;
+            symbols = word(cursor + 8);
+            count = word(cursor + 12);
+            strings = word(cursor + 16);
+            strings_size = word(cursor + 20);
+        } else if (command == LC_SEGMENT_64) {
+            SegmentCommand segment;
+            if (command_size < sizeof(segment)) return -LINUX_EINVAL;
+            memcpy(&segment, cursor, sizeof(segment));
+            if (segment.nsects > (command_size - sizeof(segment)) / SECTION_BYTES ||
+                segment.nsects > 255 - sections) return -LINUX_EINVAL;
+            const unsigned char *record = cursor + sizeof(segment);
+            for (unsigned j = 0; j < segment.nsects; ++j, record += SECTION_BYTES) {
+                if (memcmp(record, "__const", sizeof("__const")) ||
+                    memcmp(record + 16, "__TEXT", sizeof("__TEXT"))) continue;
+                if (section) return -LINUX_EINVAL;
+                section = sections + j + 1;
+                section_address = quad(record + 32);
+                section_size = quad(record + 40);
+                section_offset = word(record + 48);
+            }
+            sections += segment.nsects;
+        }
+        remaining -= command_size;
+        cursor += command_size;
+    }
+    if (!section || !symbols || !in_file(symbols, (uint64_t)count * SYMBOL_BYTES, length) ||
+        !in_file(strings, strings_size, length) || !in_file(section_offset, section_size, length))
+        return -LINUX_EINVAL;
+    // The next symbol in __TEXT,__const bounds the collection in this fileset.
+    uint64_t start = section_size;
+    for (uint32_t i = 0; i < count; ++i) {
+        const unsigned char *symbol = bytes + symbols + (size_t)i * SYMBOL_BYTES;
+        uint32_t name = word(symbol);
+        if ((symbol[4] & (N_STAB | N_TYPE)) != N_SECT || symbol[5] != section ||
+            !in_file(name, sizeof(symbol_name), strings_size) ||
+            memcmp(bytes + strings + name, symbol_name, sizeof(symbol_name))) continue;
+        uint64_t address = quad(symbol + 8);
+        if (start != section_size || address < section_address ||
+            address - section_address >= section_size) return -LINUX_EINVAL;
+        start = address - section_address;
+    }
+    if (start == section_size) return -LINUX_ENOENT;
+    uint64_t end = section_size;
+    for (uint32_t i = 0; i < count; ++i) {
+        const unsigned char *symbol = bytes + symbols + (size_t)i * SYMBOL_BYTES;
+        uint64_t address = quad(symbol + 8);
+        if ((symbol[4] & (N_STAB | N_TYPE)) != N_SECT || symbol[5] != section || address < section_address) continue;
+        uint64_t offset = address - section_address;
+        if (offset > start && offset < end) end = offset;
+    }
+    *collection = bytes + section_offset + start;
+    *size = (size_t)(end - start);
+    return 0;
 }
 
 static void code_signature(const unsigned char *data, size_t size, size_t file_offset, DarwinExecutable *executable) {

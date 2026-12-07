@@ -6,7 +6,9 @@
 
 enum {
     DARWIN_SANDBOX_APPLY_PROFILE = 0,
+    DARWIN_SANDBOX_APPLY_BUILTIN = 1,
     DARWIN_SANDBOX_CHECK = 2,
+    DARWIN_SANDBOX_QUERY_BUILTIN = 22,
     DARWIN_SANDBOX_REFERENCE_RETAIN = 0x1c,
     DARWIN_SANDBOX_REFERENCE_RELEASE = 0x1d,
     DARWIN_SANDBOX_SET_STORAGE_LABEL = 0x105,
@@ -107,6 +109,10 @@ typedef struct DarwinSandboxIOClient {
 } DarwinSandboxIOClient;
 
 int darwin_sandbox_profile_decode(const uint8_t *bytes, size_t size, DarwinSandboxProfile *profile);
+// Locate a built-in by name. If output is provided, flatten its operation table and shared
+// nodes into a single profile. The caller must still validate the resulting policy.
+int darwin_sandbox_builtin_profile(const uint8_t *bytes, size_t size, const char *name,
+                                   uint8_t *output, size_t *output_size);
 unsigned darwin_sandbox_mach_operation(const char *name);
 unsigned darwin_sandbox_shm_operation(const char *name);
 unsigned darwin_sandbox_path_operation(const char *name);
