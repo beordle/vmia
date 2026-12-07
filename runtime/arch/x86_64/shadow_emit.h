@@ -249,6 +249,16 @@ typedef struct {
     // Decided as the block is translated: the code of a block without it is the same, byte for byte.
     int window;
     unsigned window_shift;
+    // Non-zero for code that runs at shadow_base and also anywhere else its bank's distance from
+    // everything it reaches is the same (the instance's shared banks mapped again for another engine
+    // of the host process; engine/shadow/x86_64.h, X86SharedBanks.view): the code holds no host
+    // address but the entry's in its header, which says where the block was translated for. What
+    // would name one names it relative to RIP: an inline target site's jumps and the system call
+    // stub with `lea`, and a guest RIP-relative operand that would keep a host disp32 (in a guest
+    // window: LEA, and the hints that access nothing) as a far one (emit_far_rip_rel), the guest
+    // address absolute. Decided as the block is translated: the code of a block without it is the
+    // same, byte for byte.
+    int position_independent;
     // Non-zero when the host builds exception frames (for faults and single steps) on the
     // thread's own stack, right below the guest's red zone or even in it (Windows): translated
     // code then keeps nothing it still needs below RSP (x86_64_staging_jump). Elsewhere it keeps

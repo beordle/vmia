@@ -252,6 +252,14 @@ static void emit_rip_mem(X86Emit *e, uint8_t opcode, unsigned reg, uintptr_t tar
     eu32(e, (uint32_t)(int32_t)disp);
 }
 
+// Emit: reg = `target`, a host address of the block's or of its bank's (shadow_base's frame): as a
+// constant, or, for position-independent code, from RIP (X86TranslateRequest.position_independent),
+// which makes it the address where the code runs.
+static void emit_code_address(X86Emit *e, unsigned reg, uintptr_t target) {
+    if (e->position_independent) emit_rip_mem(e, 0x8du, reg, target); // lea reg, [rip + target]
+    else emit_movabs(e, reg, target);
+}
+
 // Emit: jrcxz <label placed later>; returns where its rel8 goes, for patch_rel8.
 static size_t emit_jrcxz(X86Emit *e) {
     eb(e, 0xe3u);
@@ -560,9 +568,9 @@ static void emit_learn_stub(X86Emit *e) {
     emit_store_mem_disp8(e, 2, X86_SCRATCH0, 1);
     emit_load_rsp(e, 1, stage_slot(e, STAGE_RDX));
     emit_store_mem_disp8(e, 2, X86_SCRATCH1, 1);
-    emit_movabs(e, 1, e->shadow_base + e->inline_site.learn_jump);
+    emit_code_address(e, 1, e->shadow_base + e->inline_site.learn_jump);
     emit_store_mem_disp8(e, 2, X86_SCRATCH3, 1);
-    emit_movabs(e, 1, e->shadow_base + e->inline_site.link_jump);
+    emit_code_address(e, 1, e->shadow_base + e->inline_site.link_jump);
     emit_mem_disp32(e, 0x89u, 1, 2, X86_STAGE);
     emit_load_rsp(e, 0, e->inline_site.target_disp);
     emit_load_rsp(e, 1, stage_slot(e, STAGE_RCX));
@@ -612,9 +620,9 @@ static void emit_hit_stub(X86Emit *e) {
     int32_t rel = (int32_t)((int64_t)e->len - (int64_t)(e->inline_site.link_jump + 5));
     if (!e->overflow) memcpy(e->buf + e->inline_site.link_jump + 1, &rel, 4);
     emit_exit_handover(e);
-    emit_movabs(e, 0, e->shadow_base + e->inline_site.learn_jump);
+    emit_code_address(e, 0, e->shadow_base + e->inline_site.learn_jump);
     emit_store_mem_disp8(e, 2, X86_SCRATCH3, 0);
-    emit_movabs(e, 0, e->shadow_base + e->inline_site.link_jump);
+    emit_code_address(e, 0, e->shadow_base + e->inline_site.link_jump);
     emit_mem_disp32(e, 0x89u, 0, 2, X86_STAGE);
     if (e->inline_site.narrow) {
         emit_rip_mem(e, 0x63u, 0, e->shadow_base + e->inline_site.learn_jump - X86_INLINE_NARROW_D_BACK); // movsxd rax, D
@@ -1427,7 +1435,7 @@ static void emit_plain(X86Emit *e, const unsigned char *raw, const X86Decoded *d
         uint64_t target = guest_next_rip + (uint64_t)(int64_t)disp32;
         int64_t shadow_next = (int64_t)(e->shadow_base + e->len + d->len);
         int64_t new_disp = (int64_t)target - shadow_next;
-        if (new_disp >= INT32_MIN && new_disp <= INT32_MAX) {
+        if (!e->position_independent && new_disp >= INT32_MIN && new_disp <= INT32_MAX) {
             size_t start = e->len;
             ebytes(e, raw, d->len);
             int32_t nd = (int32_t)new_disp;
@@ -1855,6 +1863,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .ahead_of_time = req->ahead_of_time,
         .window = req->window,
         .window_shift = req->window_shift,
+        .position_independent = req->position_independent,
         .frames_on_stack = req->frames_on_stack,
         .overflow = 0,
         .inline_site = {.narrow = req->guest_rip < X86_INLINE_NARROW_LIMIT},
@@ -1979,7 +1988,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         // 1. SYSCALL (0F 05) -> ZERO VEH, ZERO Red-Zone touch!
         if (d.map == 1 && d.opcode == 0x05u && !d.has_vex) {
             emit_movabs(&e, 1, g_next);        // rcx = guest RIP + 2
-            emit_movabs(&e, 11, e.syscall_tramp); // r11 = trampoline
+            emit_code_address(&e, 11, e.syscall_tramp); // r11 = trampoline
             eb(&e, 0x41u); eb(&e, 0xffu); eb(&e, 0xe3u); // jmp r11
             terminated = 1;
             break;
