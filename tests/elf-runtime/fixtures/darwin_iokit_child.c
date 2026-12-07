@@ -1,6 +1,8 @@
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CGGeometry.h>
 #include <IOKit/IOKitLib.h>
 #include <IOSurface/IOSurface.h>
+#include <dlfcn.h>
 #include <mach/mach.h>
 #include <fcntl.h>
 #include <spawn.h>
@@ -63,6 +65,32 @@ static int verify_surface_service(mach_port_t main_port) {
            IOSurfaceGetPropertyMaximum(kIOSurfaceBytesPerRow) != 32768 ||
            IOSurfaceGetPropertyAlignment(kIOSurfaceBytesPerRow) != 128 ||
            IOSurfaceGetPropertyAlignment(kIOSurfacePlaneOffset) != (size_t)vm_page_size;
+}
+
+static int verify_virtual_display(void) {
+    void *framework = dlopen("/System/Library/PrivateFrameworks/IOMobileFramebuffer.framework/IOMobileFramebuffer",
+                             RTLD_LOCAL | RTLD_NOW);
+    if (!framework) return 1;
+    CFArrayRef (*create_list)(CFAllocatorRef) = dlsym(framework, "IOMobileFramebufferCreateDisplayList");
+    IOReturn (*open_main)(void **) = dlsym(framework, "IOMobileFramebufferGetMainDisplay");
+    IOReturn (*get_size)(void *, CGSize *) = dlsym(framework, "IOMobileFramebufferGetDisplaySize");
+    if (!create_list || !open_main || !get_size) {
+        dlclose(framework);
+        return 1;
+    }
+    CFArrayRef list = create_list(kCFAllocatorDefault);
+    CFIndex count = list ? CFArrayGetCount(list) : 0;
+    if (list) CFRelease(list);
+    void *display = NULL;
+    CGSize size = {0};
+    int failed = count != 1 || open_main(&display) || !display || get_size(display, &size) ||
+                 size.width != 1280 || size.height != 720;
+    dlclose(framework);
+    if (failed)
+        fprintf(stderr, "IOMobileFramebuffer: displays=%ld, main display size=%gx%g\n", count, size.width, size.height);
+    else
+        puts("Original IOMobileFramebuffer opened one 1280x720 guest display");
+    return failed;
 }
 
 static IOSurfaceRef create_surface(int row) {
@@ -280,6 +308,7 @@ int main(int argc, char **argv) {
     if (!resource_match) return 9;
     CFDictionarySetValue(resource_match, CFSTR("IOResourceMatch"), CFSTR("VMIAAbsentResource"));
     if (IOServiceGetMatchingService(main_port, resource_match)) return 9;
+    if (verify_virtual_display()) return 14;
     if (verify_surface_service(main_port)) return 11;
     if (verify_surface_pixels()) return 12;
     int transfer = verify_surface_transfer(argv[0]);
