@@ -24,7 +24,8 @@
 # C  Windows x64 worker links (zig)
 # D  Windows ARM64 worker links (zig)
 # G  macOS workers (AArch64, and x86-64 for Rosetta) and launcher link (zig; unsigned, catches missing
-#    symbols)
+#    symbols); the iOS worker (target ios-aarch64-worker) compiles for aarch64-ios into a static
+#    library, and its files link for aarch64-macos with a caller of its interface (check_ios)
 # E  core/ unit tests and the command line's (tests/cli) build and pass (host C compiler)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
 # X  x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
@@ -83,6 +84,8 @@
 #   LEAK_CC    C compiler with LeakSanitizer for check K (default: clang)
 #   MACOS_SDK  path to a macOS SDK; when unset, checks B and G use the declaration stubs in
 #              tools/macos-sdk-stubs for the few SDK headers zig does not ship
+#   IOS_SDK    path to an iOS SDK (iPhoneOS.sdk) for G's iOS worker; when unset, zig's macOS headers
+#              with the stubs, compiled for aarch64-ios
 #   WINE       wine executable for checks S, N, M and R (default: wine on PATH); WINEPREFIX as for wine
 #   VMIA_CROSSOVER_BOTTLE  CrossOver bottle name or absolute path for check U on macOS
 #   VMIA_CROSSOVER_WINE    CrossOver Wine executable (default: the executable in /Applications/CrossOver.app)
@@ -144,6 +147,7 @@ runtime/tools/pack_rootfs.py        SM
 runtime/tools/build_windows.sh      CDNSRM
 runtime/worker/win32_*              CDWS
 runtime/worker/darwin_*             BG
+runtime/worker/ios_*                G
 runtime/build.sh                    BG
 runtime/display/*                   B
 tests/core/*                        EX
@@ -364,7 +368,69 @@ cannot assemble $assembly"
         printf '%s\n' $missing "$other" | sed 's/^/    /' | tail -n 30
         g_failed="$g_failed x86_64-worker"
     fi
-    if [ -z "$g_failed" ]; then pass G; else fail G "macOS link:$g_failed"; fi
+    check_ios "$@" || g_failed="$g_failed ios-worker"
+    if [ -z "$g_failed" ]; then pass G; else fail G "Darwin link:$g_failed"; fi
+}
+
+# The iOS worker (target ios-aarch64-worker, refactor/06-hosts.md section 6.4), part of G. zig ships
+# no iOS SDK: every file is compiled for aarch64-ios against the Darwin headers zig ships for macOS
+# (which carry the iOS availability of each declaration, so what iOS lacks fails to compile), or
+# against IOS_SDK when it is set, and archived into the static library an app links. zig has no
+# iOS libSystem to link with, so the same files are also linked for aarch64-macos with a caller of
+# every call of worker/ios_aarch64.h: nothing the library calls is missing from the runtime.
+# Arguments: the SDK options check_G uses for macOS.
+check_ios() {
+    dir="$out/G/ios"
+    mkdir -p "$dir"
+    files=$(runtime_target_sources "$runtime" ios-aarch64-worker)
+    cflags=$(runtime_target_cflags "$runtime" ios-aarch64-worker)
+    if [ -n "${IOS_SDK:-}" ]; then
+        sdk="-isysroot $IOS_SDK"
+    else
+        zig_lib=$("$zig" env | sed -n 's/.*lib_dir"\{0,1\} *[=:] *"\([^"]*\)".*/\1/p')
+        sdk="-isystem $zig_lib/libc/include/any-darwin-any -isystem $runtime/tools/macos-sdk-stubs"
+    fi
+    # shellcheck disable=SC2086 # word lists; paths contain no spaces
+    if ! objects=$(objects_compile "$dir" "$zig" cc -target aarch64-ios -std=c11 -O2 -Wall -Wextra -Werror \
+            -I "$runtime" $sdk $cflags -- $files); then
+        # shellcheck disable=SC2086
+        objects_failed "$dir" $files | tail -n 30
+        return 1
+    fi
+    rm -f "$dir/libvmia-ios.a"
+    # shellcheck disable=SC2086
+    if ! "$zig" ar rcs "$dir/libvmia-ios.a" $objects >"$dir/ar.log" 2>&1; then
+        sed 's/^/    /' "$dir/ar.log" | tail -n 10
+        return 1
+    fi
+    cat >"$dir/shell.c" <<'EOF'
+#include "worker/ios_aarch64.h"
+static void output(void *context, int stream, const void *data, size_t size) {
+    (void)context, (void)stream, (void)data, (void)size;
+}
+static void exited(void *context, int status) { (void)context, (void)status; }
+int main(void) {
+    RunSpec spec = {0};
+    VmiaIosCallbacks callbacks = {.output = output, .exited = exited};
+    VmiaIosInstance *instance;
+    char message[256];
+    if (vmia_ios_start(&spec, &callbacks, &instance, message, sizeof(message))) return 125;
+    int status = 0;
+    vmia_ios_write(instance, "", 0);
+    vmia_ios_close_input(instance);
+    vmia_ios_set_terminal_size(instance, 24, 80);
+    vmia_ios_signal(instance, 2);
+    vmia_ios_stop(instance);
+    vmia_ios_wait(instance, &status);
+    return status;
+}
+EOF
+    # shellcheck disable=SC2086
+    if ! "$zig" cc -target aarch64-macos -O2 -Wall -Wextra -Werror -I "$runtime" "$@" $cflags $files "$dir/shell.c" \
+            -o "$dir/link-probe" >"$dir/link.log" 2>&1; then
+        sed 's/^/    /' "$dir/link.log" | tail -n 30
+        return 1
+    fi
 }
 
 check_C() {

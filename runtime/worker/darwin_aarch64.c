@@ -2,7 +2,10 @@
 // that one and the guest processes its forks and vfork children's execve make, all in this host
 // process (refactor/22-single-process.md, section 15). Every guest instruction runs through the
 // shadow engine (engine/shadow/aarch64.c, hosted by fixed_native.c, with the translator in
-// arch/aarch64/); the kernel layer is darwin_guest.c over core/.
+// arch/aarch64/); the kernel layer is darwin_guest.c over core/. What it shares with the iOS worker
+// is host/darwin/aarch64_guest.h; what is its own is that a supervisor started it (process.h), and
+// the settings it reads from its environment.
+#include "../host/darwin/aarch64_guest.h"
 #include "../host/darwin/darwin_guest.h"
 #include "../host/darwin/fixed_native.h"
 #include "../host/darwin/process.h"
@@ -75,108 +78,17 @@ static const char *start_memory(DarwinGuestSpace *space, int checkpoint) {
     return NULL;
 }
 
-// Checks a program core/ prepared (core/task/program.h). Returns NULL, or what keeps it from running.
-static const char *check_program(const KernelProgram *program) {
-    if (program->image.interpreter && (program->interpreter.fixed || program->interpreter.interpreter))
-        return "dynamic ELF requires an ET_DYN interpreter without PT_INTERP";
-    return NULL;
-}
-
-// execve's (DarwinGuestEngine.exec): the running engine restarts itself on the new program, which
-// starts once the system call returns, in the calling process's address space.
-static int replace_program(KernelProgram *program) {
-    const char *error = check_program(program);
-    if (error) {
-        if (execution.trace) dprintf(execution.diagnostic_fd, "elfrun exec %s: %s\n", program->exec.path, error);
-        return -LINUX_ENOEXEC;
-    }
-    DarwinGuestSpace *space = fixed_native_space(kernel_current->process);
-    fixed_native_reset(space);
-    darwin_guest_on_exec(&program->exec);
-    GuestAddress sp = {0}, entry = {0};
-    KernelImageFile program_file = kernel_program_image(program);
-    KernelImageFile interpreter_file = kernel_program_interpreter_image(program);
-    error = fixed_native_install(space, &program->image, &program_file, &program->interpreter,
-                                 program->interpreter_contents.data ? &interpreter_file : NULL, program->exec.path,
-                                 program->exec.argc,
-                                 program->exec.argv, program->exec.envc, program->exec.envp, &sp, &entry);
-    if (error) _exit(report(error));
-    fixed_native_set_pending_exec(sp, entry);
-    return 0;
-}
-
-static void fork_child(void) { fixed_native_fork_child(1); }
-
-// The AArch64 engine (fixed_native.c), as the process sees it (darwin_guest.h).
-static const DarwinGuestEngine engine = {
-    .machine = GUEST_AARCH64, .abi = &guest_abi_aarch64, .check = check_program, .exec = replace_program,
-    .forked = fork_child,
-};
-
 // ---- Guest processes in this host process (refactor/22-single-process.md, section 15) ----------
 //
-// With a guest window, a fork makes the child in this host process, in a window of its own, and a
-// vfork child's execve starts its program in a new one: core does it (core/task/inprocess.h), with
-// what this worker gives it, each the engine's (fixed_native.h) over darwin_guest.c's process and
-// window_memory.h's space. The first process, the root, ends the host process when it ends, as
-// without windows; any other ends alone. ELFRUN_WINDOW_FORK=host keeps the host's fork, for a
-// comparison; a checkpointed or restored process forks none in either way.
-
-static int process_new(void *context, KernelTask *creator, KernelInprocessChild *out) {
-    (void)context;
-    return fixed_native_process_new(creator, out);
-}
-
-static MmSpace process_space(void *context, KernelProcess *process) {
-    (void)context;
-    return fixed_native_mm(process);
-}
-
-static void space_forked(void *context, KernelInprocessChild *child, KernelProcess *parent) {
-    (void)context;
-    fixed_native_space_forked(child, parent);
-}
-
-static int thread_fork(void *context, KernelTask *parent, KernelInprocessChild *child, const KernelCloneArgs *request) {
-    (void)context;
-    return fixed_native_thread_fork(parent, child, request);
-}
-
-// KernelInprocessOps.load: `program`, the KernelProgram execve prepared (darwin_guest.c), is the
-// child's from now on.
-static int load_program(void *context, KernelInprocessChild *child, void *program) {
-    (void)context;
-    return fixed_native_load(child, program);
-}
-
-static int64_t thread_start(void *context, KernelInprocessChild *child, int at_program) {
-    (void)context;
-    return fixed_native_thread_start(child, at_program);
-}
-
-static void process_release(void *context, KernelInprocessChild *child) {
-    (void)context;
-    fixed_native_process_release(child);
-}
-
-static const KernelInprocessOps inprocess_ops = {
-    .process_new = process_new, .space = process_space, .space_forked = space_forked, .thread_fork = thread_fork,
-    .load = load_program, .thread_start = thread_start, .process_release = process_release,
-};
+// With a guest window, a fork makes the child in this host process (aarch64_guest_start_inprocess).
+// ELFRUN_WINDOW_FORK=host keeps the host's fork, for a comparison; a checkpointed or restored
+// process forks none in either way.
 
 // Whether forks stay in this host process: with a guest window, unless ELFRUN_WINDOW_FORK=host, and
 // not for a process that can be checkpointed (it forks none) or is restored.
 static int inprocess_wanted(const DarwinGuestSpace *space, int checkpoint) {
     const char *fork_kind = getenv("ELFRUN_WINDOW_FORK");
     return darwin_space_window(space) && checkpoint < 0 && !(fork_kind && !strcmp(fork_kind, "host"));
-}
-
-// The host process runs the root and, from now on, the guest processes it makes (with the process
-// lock held, before the root's first program runs).
-static void start_inprocess(void) {
-    kernel_inprocess_init(&execution.inprocess, darwin_guest_process(), &inprocess_ops, NULL, getpid());
-    darwin_guest_set_inprocess(&execution.inprocess);
-    fixed_native_set_inprocess(&execution.inprocess);
 }
 
 int main(int argc, char **argv) {
@@ -214,10 +126,12 @@ int main(int argc, char **argv) {
     darwin_guest_thread_attach(&main_thread, pthread_self());
     darwin_guest_thread_enter(&main_thread);
     pthread_mutex_lock(&process_lock);
-    if (darwin_guest_init(&execution.space.memory, &execution.space, execution.broker, &engine, &process_lock,
-                          restoring))
+    aarch64_guest_set_diagnostics(execution.diagnostic_fd, execution.trace);
+    if (darwin_guest_init(&execution.space.memory, &execution.space, execution.broker, &aarch64_guest_engine,
+                          &process_lock, restoring))
         return report("cannot initialize guest descriptors");
-    if (!restoring && inprocess_wanted(&execution.space, checkpoint)) start_inprocess();
+    if (!restoring && inprocess_wanted(&execution.space, checkpoint))
+        aarch64_guest_start_inprocess(&execution.inprocess);
     if (restoring) {
         pthread_mutex_unlock(&process_lock);
         return fixed_native_restore(&execution.space, &process_lock, execution.diagnostic_fd, execution.trace, checkpoint);
@@ -233,25 +147,10 @@ int main(int argc, char **argv) {
         term_env,
     };
     size_t envc = sizeof(environment) / sizeof(environment[0]);
-    KernelProgram program;
-    int failure = darwin_guest_first_program((size_t)argc - 1, argv + 1, envc, environment, &program);
-    char message[256];
-    const char *error = message;
-    if (failure)
-        snprintf(message, sizeof(message), "cannot run %s: %s", argv[1], strerror(rootfs_host_error(failure)));
-    else
-        error = check_program(&program);
     GuestAddress sp, entry;
-    if (!error) {
-        darwin_guest_show_program(&program);
-        KernelImageFile program_file = kernel_program_image(&program);
-        KernelImageFile interpreter_file = kernel_program_interpreter_image(&program);
-        error = fixed_native_install(&execution.space, &program.image, &program_file, &program.interpreter,
-                                     program.interpreter_contents.data ? &interpreter_file : NULL, program.exec.path,
-                                     program.exec.argc, program.exec.argv,
-                                     program.exec.envc, program.exec.envp, &sp, &entry);
-    }
-    if (!failure) kernel_program_release(&program);
+    char message[256];
+    const char *error = aarch64_guest_first_program(&execution.space, (size_t)argc - 1, argv + 1, envc, environment,
+                                                    &sp, &entry, message, sizeof(message));
     pthread_mutex_unlock(&process_lock);
     if (error) return report(error);
     return fixed_native_run(&execution.space, sp, entry, &process_lock, execution.diagnostic_fd, execution.trace, checkpoint);
