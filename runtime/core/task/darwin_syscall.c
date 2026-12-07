@@ -4657,11 +4657,14 @@ static int64_t darwin_spawn(KernelTask *task, const DarwinHost *darwin, const ui
     if (!darwin->spawn) return -LINUX_ENOSYS;
     if (args[0] && guest_memory_prefix(memory, (GuestAddress){args[0]}, sizeof(int32_t), GUEST_WRITE) != sizeof(int32_t))
         return -LINUX_EFAULT;
-    enum { ATTRIBUTE, FILE_ACTIONS, PORT_ACTIONS, MAC_EXTENSIONS, COALITIONS, SPAWN_DESC_FIELDS = 9 };
+    enum { ATTRIBUTE, FILE_ACTIONS, PORT_ACTIONS, MAC_EXTENSIONS, COALITIONS,
+           PERSONA, POSIX_CREDENTIALS, SUBSYSTEM_ROOT, CONCLAVE, SPAWN_DESC_FIELDS };
     struct { uint64_t size, address; } descriptor[SPAWN_DESC_FIELDS] = {0};
     if (args[2] && guest_copy_in(memory, args[2], descriptor, sizeof(descriptor))) return -LINUX_EFAULT;
-    for (unsigned i = COALITIONS + 1; i < SPAWN_DESC_FIELDS; ++i)
+    for (unsigned i = PERSONA; i <= SUBSYSTEM_ROOT; ++i)
         if (descriptor[i].size || descriptor[i].address) return -LINUX_EOPNOTSUPP;
+    // XNU consumes the conclave ID only when Exclaves are available. A VMIA guest
+    // has no Exclaves, so continue with the ordinary spawn without importing the ID.
 
     DarwinSpawnRequest request = {.exec = {args[1], args[3], args[4]}};
     if (descriptor[MAC_EXTENSIONS].size || descriptor[MAC_EXTENSIONS].address) {
