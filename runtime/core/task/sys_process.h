@@ -34,7 +34,8 @@ void kernel_process_forked(KernelTask *task, int32_t pid, int64_t host, int64_t 
 
 // A fork child that runs in the host process that forks, in an address space of its own
 // (refactor/22-single-process.md, section 15; the caller copies the memory, mm_fork_copy): `child`,
-// zeroed but for its memory and locks, becomes a copy of the process of `task` as Linux's fork makes
+// zeroed but for its memory, its locks and its futex words (KernelProcess.futex_words: the
+// parent's when the host gives none), becomes a copy of the process of `task` as Linux's fork makes
 // one, as kernel_vfork_start makes a vfork child's: the dispositions (cleared with
 // KERNEL_CLONE_CLEAR_SIGHAND), what the host ignores, the signal frames; a copy of the descriptor
 // table of `host` (the calls of `task`: its open file descriptions are shared, as fork shares them)

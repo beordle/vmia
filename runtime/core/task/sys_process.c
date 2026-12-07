@@ -690,7 +690,8 @@ int kernel_process_fork_state(KernelTask *task, const GuestHost *host, KernelPro
     child->abi = parent->abi;
     child->host = parent->host;
     child->instance = parent->instance;
-    child->futex_words = parent->futex_words;
+    // A host that keeps a process's futex words with its own futex table gave the child its own.
+    if (!child->futex_words) child->futex_words = parent->futex_words;
     child->vdso_sigreturn = parent->vdso_sigreturn;
     child->signal_layout = parent->signal_layout;
     atomic_store(&child->ignored, atomic_load(&parent->ignored));
