@@ -16,7 +16,9 @@
 //     not read (not checked).
 //   - A string instruction addresses ES:RDI, which takes no prefix: RDI is a host address while it
 //     runs, and the guest's again after.
-//   - 32-bit code, and an instruction this file cannot place (see x86_window_emit), raise SIGILL.
+//   - 32-bit code, a string instruction with 32-bit addresses (67: EDI cannot hold the host address
+//     of its destination, which takes no prefix) and ENTER with a 16-bit operand (which compilers do
+//     not emit) raise SIGILL.
 
 #include <stdint.h>
 
@@ -34,6 +36,9 @@ void x86_window_load_thread_state(X86Emit *e, unsigned reg);
 
 // reg = the guest's stack pointer + disp, from RSP (reg is not RSP); touches no flags.
 void x86_window_guest_rsp(X86Emit *e, unsigned reg, int32_t disp);
+
+// reg -= the window's base, with `scratch` (neither is RSP) taken for it; touches no flags.
+void x86_window_subtract_base(X86Emit *e, unsigned reg, unsigned scratch);
 
 // Emits a guest instruction that does not branch, as the mode wants it: what emit_plain emits
 // otherwise, but for its memory operand, its reads and writes of RSP as a value and its string

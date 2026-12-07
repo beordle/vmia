@@ -16,6 +16,8 @@ enum {
     SLOT0 = -136,
     SLOT1 = -144,
     SLOT2 = -152,
+    // For ENTER, below what it pushes (at most 32 frame pointers) as well.
+    SLOT_ENTER = -136 - 8 * 33,
     MAX_INSN = 15,
 };
 
@@ -71,6 +73,12 @@ void x86_window_guest_rsp(X86Emit *e, unsigned r, int32_t disp) {
     emit_rdgsbase(e, r);
     emit_not(e, r);
     emit_lea3(e, r, RSP, r, disp + 1);
+}
+
+void x86_window_subtract_base(X86Emit *e, unsigned reg, unsigned scratch) {
+    emit_rdgsbase(e, scratch);
+    emit_not(e, scratch);
+    emit_lea3(e, reg, reg, scratch, 1);
 }
 
 // RSP = base + r + disp, r the guest's address it takes (r is not RSP).
@@ -365,18 +373,45 @@ static X86WindowResult emit_string(X86Emit *e, const unsigned char *raw, const X
     return X86_WINDOW_EMITTED;
 }
 
+// ---- ENTER ---------------------------------------------------------------------------------------
+
+// ENTER size, level: push rbp; the frame (the guest's RSP) in a borrowed register; the level - 1
+// frame pointers below rbp, which are guest addresses, pushed; the frame pushed (level > 0); rbp =
+// the frame; RSP lowered by size. Touches no flags, as ENTER.
+static X86WindowResult emit_enter(X86Emit *e, const unsigned char *raw, const X86Decoded *d) {
+    if (d->has_66) return X86_WINDOW_UNSUPPORTED; // 16-bit frames: not placed
+    uint16_t size;
+    memcpy(&size, raw + d->imm_pos, 2);
+    unsigned level = raw[d->imm_pos + 2] & 31u;
+    unsigned tmp = R11;
+    emit_rsp_slot(e, 0x89u, tmp, SLOT_ENTER);
+    eb(e, 0x55u);                       // push rbp
+    x86_window_guest_rsp(e, tmp, 0);    // the frame
+    for (unsigned i = 1; i < level; ++i) {
+        eb(e, 0x65u); eb(e, 0xffu); eb(e, 0xb5u); // push qword gs:[rbp - 8 * i]
+        eu32(e, (uint32_t)(-8 * (int32_t)i));
+    }
+    if (level) { eb(e, 0x41u); eb(e, 0x53u); } // push r11
+    eb(e, 0x4cu); eb(e, 0x89u); eb(e, 0xddu); // mov rbp, r11
+    if (size) emit_rsp_slot(e, 0x8du, RSP, -(int32_t)size);
+    int32_t pushed = 8 + (level ? 8 * (int32_t)level : 0);
+    emit_rsp_slot(e, 0x8bu, tmp, SLOT_ENTER + pushed + size);
+    return X86_WINDOW_EMITTED;
+}
+
 // ---- The instructions ----------------------------------------------------------------------------
 
 X86WindowResult x86_window_emit(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t guest_next_rip) {
     if (!d->has_vex && d->map == 0 && d->opcode == 0xc9u) { // leave: mov rsp, rbp; pop rbp
-        if (d->has_66) return X86_WINDOW_UNSUPPORTED;      // the 16-bit one: mov sp, bp; pop bp
         for (size_t i = 0; i < d->prefix_end; ++i)
             if (raw[i] == 0xf0u) return X86_WINDOW_PLAIN; // LOCK: #UD, as the CPU raises it (the others do nothing)
+        // In 64-bit code RSP takes all of RBP whatever the operand size, which only sizes the pop.
         emit_set_rsp(e, 5, 0);
+        if (d->has_66) eb(e, 0x66u); // pop bp
         eb(e, 0x5du);
         return X86_WINDOW_EMITTED;
     }
-    if (!d->has_vex && d->map == 0 && d->opcode == 0xc8u) return X86_WINDOW_UNSUPPORTED; // enter
+    if (!d->has_vex && d->map == 0 && d->opcode == 0xc8u) return emit_enter(e, raw, d);
     int rdi, rsi;
     if (string_operands(d, &rdi, &rsi)) return emit_string(e, raw, d, rdi, rsi);
     // Implicit DS operands: XLAT, MOV moffs, MASKMOVQ and MASKMOVDQU (DS:RDI).
