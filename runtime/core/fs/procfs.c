@@ -1,6 +1,7 @@
 // procfs (core/kernfs.h): /proc as the process sees it.
 
 #include "kernfs.h"
+#include "abi/darwin/sandbox.h"
 #include "core/fd/shared_status.h"
 #include "core/fs/proc_userns.h"
 #include "../abi_wire.h"
@@ -329,8 +330,13 @@ static int32_t leading_id(const char *text, const char **rest) {
     return (int32_t)value;
 }
 
+static int process_info_access(const KernelProcFs *fs, int32_t target) {
+    return kernel_ptable_darwin_proc_access(process_table(fs), (int32_t)pid_of(fs), target,
+                                           DARWIN_SANDBOX_PROCESS_PIDINFO);
+}
+
 // Whether `path` is in a process's directory: 1 with `target` filled, 0 when it is not, or
-// -ENOENT when it names a process or thread that does not exist.
+// a negative errno when the named process or thread is unavailable to the caller.
 static int process_target(const KernelProcFs *fs, const char *path, Target *target) {
     int32_t own = (int32_t)pid_of(fs), id = 0;
     const char *rest = NULL;
@@ -351,6 +357,8 @@ static int process_target(const KernelProcFs *fs, const char *path, Target *targ
             target->sub = *rest ? rest + 1 : "";
         }
     }
+    int error = process_info_access(fs, pid);
+    if (error) return error;
     target->own = pid == own;
     return 1;
 }
@@ -637,6 +645,7 @@ static int root_entries(const KernelProcFs *fs, KernelDirEntry **entries, size_t
     KernelProcessTable *table = process_table(fs);
     int32_t own = (int32_t)pid_of(fs);
     if (!table) return list_numbers(entries, count, &own, 1);
+    if (kernel_ptable_darwin_proc_access(table, own, 0, DARWIN_SANDBOX_PROCESS_LISTPIDS)) return 0;
     int32_t *ids = malloc(KERNEL_PID_SLOTS * sizeof(*ids));
     if (!ids) return -LINUX_ENOMEM;
     int error = list_numbers(entries, count, ids, kernel_ptable_list(table, 0, 0, ids, KERNEL_PID_SLOTS));
@@ -1112,6 +1121,8 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
     if (dir.aux) {
         int32_t pid;
         int live = fdinfo_live(fs, dir, &pid);
+        int error = process_info_access(fs, pid);
+        if (error) return error;
         uint32_t uid = 0, gid = 0;
         kernel_generated_node_owner(dir, &uid, &gid);
         if (kflags & KOPEN_CREAT) return -LINUX_EACCES;
@@ -1232,6 +1243,8 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
     if (dir.aux) {
         int32_t pid;
         int live = fdinfo_live(fs, dir, &pid);
+        int error = process_info_access(fs, pid);
+        if (error) return error;
         *out = (KernelStat){.blksize = 4096};
         kernel_generated_node_owner(dir, &out->uid, &out->gid);
         if (!*relative) return directory_stat(out, process_ino(pid, DIR_FDINFO), 0040500u, 2), 0;

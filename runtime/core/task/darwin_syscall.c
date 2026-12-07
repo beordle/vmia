@@ -2502,15 +2502,34 @@ static int darwin_task_info(KernelTask *task, uint64_t address, uint32_t local, 
 }
 
 static int64_t darwin_proc_info(KernelTask *task, const GuestHost *host, const uint64_t args[6]) {
-    enum { PIDINFO = 2, SETCONTROL = 5, DIRTYCONTROL = 8, SELFSET_THREADNAME = 2, THREAD_NAME_MAX = 64,
+    enum { LISTPIDS = 1, PIDINFO = 2, SETCONTROL = 5, DIRTYCONTROL = 8, SELFSET_THREADNAME = 2, THREAD_NAME_MAX = 64,
            BSD_INFO = 3, BSD_SHORT = 13, UNIQUE_ID = 17, BSD_UNIQUE = 18, COALITION_INFO = 20,
            LP64 = 0x10, INEXIT = 4, EXECED = 0x4000,
            RUNNING = 2, STOPPED = 4, ZOMBIE = 5 };
+    KernelProcessTable *table = kernel_cred_table(task->process);
+    int32_t pid = task->process->pid;
+    if (args[0] == LISTPIDS) {
+        unsigned type = (uint32_t)args[1];
+        uint32_t filter = (uint32_t)args[2];
+        if (type == KERNEL_DARWIN_PROC_UID || type == KERNEL_DARWIN_PROC_RUID)
+            filter = kernel_cred_canonical_id(task, KERNEL_UID_MAP, filter);
+        int32_t ids[KERNEL_PID_SLOTS];
+        int count = kernel_ptable_darwin_listpids(table, pid, type, filter, args[4] ? ids : NULL,
+                                                  (uint32_t)args[5] / sizeof(ids[0]));
+        if (count < 0) return count;
+        if (!args[4]) return (count + 20) * sizeof(ids[0]); // XNU's allowance for new processes
+        if (!count) return 0;
+        size_t size = (size_t)count * sizeof(ids[0]);
+        int error = guest_copy_out(task->process->memory, args[4], ids, size);
+        return error ? error : (int64_t)size;
+    }
     if (args[0] == DIRTYCONTROL)
-        return kernel_ptable_darwin_dirty(kernel_cred_table(task->process), task->process->pid, (int32_t)args[1],
+        return kernel_ptable_darwin_dirty(table, pid, (int32_t)args[1],
                                          kernel_task_cred(task), (uint32_t)args[2], (uint32_t)args[3]);
     if (args[0] == SETCONTROL && args[2] == SELFSET_THREADNAME) {
         if (args[1] != (uint64_t)kernel_getpid(task)) return -LINUX_EINVAL;
+        int error = kernel_ptable_darwin_proc_access(table, pid, pid, DARWIN_SANDBOX_PROCESS_SETCONTROL);
+        if (error) return error;
         char name[THREAD_NAME_MAX] = {0};
         uint32_t size = (uint32_t)args[5];
         if (size >= sizeof(name)) return -LINUX_ENAMETOOLONG;
@@ -2532,13 +2551,12 @@ static int64_t darwin_proc_info(KernelTask *task, const GuestHost *host, const u
     if (!args[1] || args[1] > INT32_MAX) return -LINUX_ESRCH;
     int32_t visible = (int32_t)args[1];
     const int self = visible == kernel_getpid(task);
-    KernelProcessTable *table = kernel_cred_table(task->process);
     const KernelCredentials *caller = kernel_task_cred(task);
     KernelPidRecord record = {.id = visible, .state = KERNEL_PID_RUNNING, .cred = *caller};
     if (table) {
         const KernelCredentials *same_user = !self && (args[2] == BSD_INFO || args[2] == BSD_UNIQUE) ? caller : NULL;
         int include_zombie = args[2] != COALITION_INFO && args[3] != 0;
-        int error = kernel_ptable_visible_process(table, task->process->pid, visible, include_zombie, same_user, &record);
+        int error = kernel_ptable_darwin_pidinfo(table, pid, visible, include_zombie, same_user, &record);
         if (error) return error;
     } else if (self) {
         record.identity = (uint32_t)task->process->pid;

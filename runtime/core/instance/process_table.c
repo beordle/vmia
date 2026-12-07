@@ -1094,6 +1094,24 @@ static int sandbox_process_target(const KernelPidTable *records, const KernelPid
     return denied ? -LINUX_EPERM : 0;
 }
 
+static unsigned process_relation(int32_t observer, const KernelPidRecord *target) {
+    if (!target) return 0;
+    if (target->id == observer) return DARWIN_SANDBOX_TARGET_SELF;
+    return target->parent == observer ? DARWIN_SANDBOX_TARGET_CHILD : 0;
+}
+
+int kernel_ptable_darwin_proc_access(KernelProcessTable *table, int32_t observer, int32_t target,
+                                     unsigned operation) {
+    if (!table || !table->records->darwin_sandbox_schema) return 0;
+    lock(table);
+    KernelPidTable *records = table->records;
+    const KernelPidRecord *actor = live_process(records, observer);
+    const KernelPidRecord *process = target == observer ? actor : find_process(records, target);
+    int result = sandbox_process_target(records, actor, operation, process_relation(observer, process));
+    unlock(table);
+    return result;
+}
+
 int kernel_ptable_darwin_dirty(KernelProcessTable *table, int32_t observer, int32_t target,
                               const KernelCredentials *caller, uint32_t operation, uint32_t flags) {
     if (!table) return -LINUX_EOPNOTSUPP;
@@ -1110,12 +1128,9 @@ int kernel_ptable_darwin_dirty(KernelProcessTable *table, int32_t observer, int3
             result = -LINUX_EPERM;
         if (!self && (operation == KERNEL_DARWIN_DIRTY_SET || operation == KERNEL_DARWIN_DIRTY_CLEAR))
             result = kernel_cred_may_signal(caller, process->cred.uid, process->cred.suid, 9, 0);
-        if (!result) {
-            unsigned relation = self ? DARWIN_SANDBOX_TARGET_SELF :
-                process->parent == observer ? DARWIN_SANDBOX_TARGET_CHILD : 0;
+        if (!result)
             result = sandbox_process_target(records, live_process(records, observer),
-                                            DARWIN_SANDBOX_PROCESS_DIRTYCONTROL, relation);
-        }
+                                            DARWIN_SANDBOX_PROCESS_DIRTYCONTROL, process_relation(observer, process));
         if (!result) result = darwin_dirty_change(process, self, operation, flags);
     }
     unlock(table);
@@ -1124,9 +1139,7 @@ int kernel_ptable_darwin_dirty(KernelProcessTable *table, int32_t observer, int3
 
 static int darwin_set_priority(KernelPidTable *records, const KernelPidRecord *actor, KernelPidRecord *target,
                                const KernelCredentials *caller, int nice) {
-    unsigned relation = actor == target ? DARWIN_SANDBOX_TARGET_SELF :
-        target->parent == actor->id ? DARWIN_SANDBOX_TARGET_CHILD : 0;
-    int error = sandbox_process_target(records, actor, DARWIN_SANDBOX_SYSTEM_SCHED, relation);
+    int error = sandbox_process_target(records, actor, DARWIN_SANDBOX_SYSTEM_SCHED, process_relation(actor->id, target));
     if (error) return error;
     int privileged = kernel_userns_capable(&records->user_namespaces, caller, target->cred.user_namespace,
                                            KERNEL_CAP_SYS_NICE);
@@ -2044,8 +2057,8 @@ int kernel_ptable_get(KernelProcessTable *table, int32_t id, KernelPidRecord *ou
     return record ? 0 : -LINUX_ESRCH;
 }
 
-int kernel_ptable_visible_process(KernelProcessTable *table, int32_t observer, int32_t pid, int include_zombie,
-                                  const KernelCredentials *same_user, KernelPidRecord *out) {
+int kernel_ptable_darwin_pidinfo(KernelProcessTable *table, int32_t observer, int32_t pid, int include_zombie,
+                                 const KernelCredentials *same_user, KernelPidRecord *out) {
     if (pid <= 0) return -LINUX_ESRCH;
     KernelPidTable *records = table->records;
     lock(table);
@@ -2053,18 +2066,62 @@ int kernel_ptable_visible_process(KernelProcessTable *table, int32_t observer, i
     const KernelPidRecord *record = find_process(records, pidns_resolve(records, ns, pid));
     int result = -LINUX_ESRCH;
     if (record && (include_zombie || record->state != KERNEL_PID_ZOMBIE)) {
-        result = -LINUX_EPERM;
-        if (!same_user || same_user->euid == record->cred.euid ||
-            kernel_userns_capable(&records->user_namespaces, same_user, record->cred.user_namespace, KERNEL_CAP_SYS_PTRACE)) {
+        result = sandbox_process_target(records, live_process(records, observer), DARWIN_SANDBOX_PROCESS_PIDINFO,
+                                        process_relation(observer, record));
+        if (!result && same_user && same_user->euid != record->cred.euid &&
+            !kernel_userns_capable(&records->user_namespaces, same_user, record->cred.user_namespace, KERNEL_CAP_SYS_PTRACE))
+            result = -LINUX_EPERM;
+        if (!result) {
             memcpy(out, record, sizeof(*out));
             out->id = pid;
             out->parent = pidns_visible(records, ns, record->parent);
             out->pgid = pidns_group(records, ns, record->pgid, 0, 0);
-            result = 0;
         }
     }
     unlock(table);
     return result;
+}
+
+int kernel_ptable_darwin_listpids(KernelProcessTable *table, int32_t observer, unsigned type, uint32_t filter,
+                                  int32_t *ids, unsigned capacity) {
+    if (!table) return -LINUX_ENOSYS;
+    lock(table);
+    KernelPidTable *records = table->records;
+    int count = sandbox_process_target(records, live_process(records, observer), DARWIN_SANDBOX_PROCESS_LISTPIDS, 0);
+    if (count || (ids && !capacity)) {
+        unlock(table);
+        return count ? count : -LINUX_ENOMEM;
+    }
+    const KernelPidNamespace *ns = pidns_for(records, observer);
+    FOR_EACH_PROCESS(records, record) {
+        int32_t pid = pidns_visible(records, ns, record->id);
+        if (!pid) continue;
+        if (ids) {
+            switch (type) {
+            case KERNEL_DARWIN_PROC_ALL: break;
+            case KERNEL_DARWIN_PROC_PGRP:
+                if ((uint32_t)(ns ? record->ns_pgid[ns->depth - 1] : record->pgid) != filter) continue;
+                break;
+            case KERNEL_DARWIN_PROC_UID:
+                if (record->cred.euid != filter) continue;
+                break;
+            case KERNEL_DARWIN_PROC_RUID:
+                if (record->cred.uid != filter) continue;
+                break;
+            case KERNEL_DARWIN_PROC_PPID:
+                if ((uint32_t)pidns_visible(records, ns, record->parent) != filter) continue;
+                break;
+            default:
+                // There are no Darwin device numbers for controlling TTYs or kdebug-marked processes.
+                continue;
+            }
+            ids[count] = pid;
+        }
+        ++count;
+        if (ids && (unsigned)count == capacity) break;
+    }
+    unlock(table);
+    return count;
 }
 
 int kernel_ptable_install_darwin_sandbox(KernelProcessTable *table, int32_t pid, const uint8_t *bytes, size_t size) {

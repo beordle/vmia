@@ -24,7 +24,9 @@ static int verify_sysv_denied(void) {
 
 #include <dlfcn.h>
 #include <IOKit/IOKitLib.h>
+#include <libproc.h>
 #include <mach/mach.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -105,6 +107,8 @@ static int install_policy(const char *directory) {
         "(deny file-mount (literal \"%s/mount-blocked\")) "
         "(deny file-unmount (literal \"%s/unmount-blocked\")) "
         "(deny signal) (allow signal (target children)) "
+        "(deny process-info-listpids process-info-pidinfo process-info-setcontrol) "
+        "(allow process-info-pidinfo (target self)) "
         "(deny iokit-open-user-client (iokit-connection \"IOSurfaceRoot\" \"IOMobileFramebufferUserClient\"))",
         directory, directory, directory, directory, directory, directory, directory, directory, directory, directory,
         directory, directory, directory, directory, directory);
@@ -113,6 +117,29 @@ static int install_policy(const char *directory) {
 }
 
 enum { EXEC_DENIED = 43, SANDBOX_FILTER_PATH = 1 };
+
+static int verify_process_list(void) {
+    pid_t ids[64], self = getpid();
+    if (proc_listpids(PROC_ALL_PIDS, 0, NULL, 0) < 21 * (int)sizeof(ids[0]) ||
+        proc_listpids(0, 0, NULL, 0) < 21 * (int)sizeof(ids[0]) ||
+        proc_listpids(0, 0, ids, sizeof(ids)) ||
+        proc_listpids(PROC_ALL_PIDS, 0, ids, 1) || errno != ENOMEM) return 1;
+    int bytes = proc_listpids(PROC_PPID_ONLY, getppid(), ids, sizeof(ids));
+    for (int i = 0; i < bytes / (int)sizeof(ids[0]); ++i)
+        if (ids[i] == self) return 0;
+    return 1;
+}
+
+static int verify_process_info_policy(void) {
+    struct proc_bsdshortinfo info;
+    pid_t ids[4], self = getpid();
+    return proc_pidinfo(self, PROC_PIDT_SHORTBSDINFO, 0, &info, sizeof(info)) != sizeof(info) ||
+           info.pbsi_pid != (uint32_t)self ||
+           proc_pidinfo(getppid(), PROC_PIDT_SHORTBSDINFO, 0, &info, sizeof(info)) || errno != EPERM ||
+           proc_listpids(PROC_ALL_PIDS, 0, NULL, 0) || errno != EPERM ||
+           proc_listpids(PROC_ALL_PIDS, 0, ids, sizeof(ids)) || errno != EPERM ||
+           pthread_setname_np("vmia-sandbox") != -1 || errno != EPERM;
+}
 
 static int verify_service_policy(void) {
     enum { FILTER_NONE = 0, FILTER_APPLEEVENT_DESTINATION = 4, FILTER_RIGHT_NAME = 5, FILTER_PREFERENCE_DOMAIN = 6 };
@@ -416,8 +443,10 @@ int main(int argc, char **argv) {
         create_script("metadata-blocked/script", "#!/usr/bin/true\n")) return 3;
 
     int with_xattr = open("/vmia-xattr-restricted", O_RDONLY | O_CLOEXEC);
+    if (verify_process_list()) return 37;
     if (with_xattr < 0 || fgetxattr(with_xattr, "com.example.vmia.attribute", NULL, 0, 0, 0) != 10 ||
         install_policy(directory)) return 4;
+    if (verify_process_info_policy()) return 38;
     if (verify_xattrs(with_xattr)) return 29;
     if (verify_iokit()) return 30;
     if (verify_process_signals()) return 31;
@@ -482,11 +511,13 @@ int main(int argc, char **argv) {
 
 #else
 
+#include <dirent.h>
 #include <linux/netlink.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -599,9 +630,24 @@ static int verify_mounts(void) {
            umount2("unmount-blocked", MNT_DETACH) != -1 || errno != EPERM || close(fd);
 }
 
+static int verify_process_info_policy(void) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/status", getppid());
+    if (open(path, O_RDONLY) != -1 || errno != EPERM ||
+        prctl(PR_SET_NAME, "vmia-sandbox", 0, 0, 0) != -1 || errno != EPERM) return 1;
+    int status = open("/proc/self/status", O_RDONLY);
+    DIR *proc = opendir("/proc");
+    if (status < 0 || close(status) || !proc) return 1;
+    int listed = 0;
+    for (struct dirent *entry; (entry = readdir(proc));)
+        if (entry->d_name[0] >= '0' && entry->d_name[0] <= '9') listed = 1;
+    return closedir(proc) || listed;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "inbound-start")) return prepare_inbound_sockets();
     if (argc >= 2 && !strcmp(argv[1], "inbound-check")) return verify_inbound_policy();
+    if (verify_process_info_policy()) return 9;
     if (verify_network_policy()) {
         perror("Darwin sandbox on Linux sockets");
         return 7;
