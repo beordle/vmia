@@ -72,6 +72,8 @@ sh "$runtime/tools/build_linux.sh" "$out"
 # Processes that fork, exec, wait, signal and kill each other, natively, with host forks and with
 # the processes of a guest window in one host process (refactor/22-single-process.md, section 15).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/inprocess.c" -o "$out/inprocess"
+# What a process sees of one that ended before it.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/fork_file.c" -o "$out/fork_file"
 # Translations shared by the processes of one host process: two builds of one program, fixed at the
 # same address, that differ in a value.
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie -DSHARE_FORK_VALUE=1 "$here/share_fork.c" -o "$out/share_fork"
@@ -268,6 +270,20 @@ expect shadow-inprocess-window-linear 0 timeout 300 env ELFRUN_WINDOW=linear $ru
 expect_line shadow-inprocess-window-linear stdout PASSED
 expect shadow-inprocess-window-spawn 0 timeout 300 env ELFRUN_WINDOW=1 $run --root / "$out/spawn"
 expect_line shadow-inprocess-window-spawn stdout PASSED
+# The memory of processes that get the window of one that ended (fork_file.c): natively, and in the
+# worker without windows, in both kinds of window in-process, and with host forks.
+mkdir -p "$out/fork-file-native" "$out/fork-file-shadow"
+expect fork-file-host 0 "$out/fork_file" "$out/fork-file-native" "$out/fork_file"
+expect_line fork-file-host stdout PASSED
+expect shadow-fork-file 0 timeout 300 $run --root / "$out/fork_file" "$out/fork-file-shadow" "$out/fork_file"
+expect_line shadow-fork-file stdout PASSED
+for window in 1 linear host; do
+    settings="ELFRUN_WINDOW=$window"
+    [ "$window" = host ] && settings="ELFRUN_WINDOW=1 ELFRUN_WINDOW_FORK=host"
+    expect shadow-fork-file-window-$window 0 timeout 300 env $settings $run --root / "$out/fork_file" \
+        "$out/fork-file-shadow" "$out/fork_file"
+    expect_line shadow-fork-file-window-$window stdout PASSED
+done
 if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
     expect shadow-inprocess-window-sh 0 timeout 300 env ELFRUN_WINDOW=1 $run --root "$VMIA_TEST_ROOTFS" /bin/sh -c \
         'i=0; while [ $i -lt 50 ]; do i=$((i+1)); x=$(echo $i); done; echo $x;
