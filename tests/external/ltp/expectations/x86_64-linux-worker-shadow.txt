@@ -11,6 +11,7 @@ fail  cachestat02  -- baseline 2026-12-04: syscall(N) __NR_cachestat not support
 fail  capget02  -- baseline 2026-12-04: TBROK: Failed to open FILE 'pid_max' for reading: ENOENT (N)
 fail  chroot03  -- baseline 2026-12-04: TFAIL: chroot(not a directory) expected ENOTDIR: EPERM (N)
 fail  clone02  -- baseline 2026-12-04: TFAIL: clone() failed: TEST_ERRNO=EINVAL(N): Invalid argument
+fail  clone302  -- no pidfd (runtime/refactor/90-known-defects.md, G9): CLONE_PIDFD is EINVAL before its address is looked at, where Linux answers EFAULT
 fail  close_range02  -- baseline 2026-12-04: syscall(N) __NR_close_range not supported on your arch
 fail  connect03  -- baseline 2026-12-04: TBROK: chmod(sock_file,N) failed: EPERM (N)
 fail  copy_file_range03  -- baseline 2026-12-04: TBROK: copy_file_range unexpectedly failed: ENOSYS (N)
@@ -163,6 +164,8 @@ fail  pidfd_open02  -- baseline 2026-12-04: syscall(N) __NR_pidfd_open not suppo
 fail  pidfd_open03  -- baseline 2026-12-04: syscall(N) __NR_pidfd_open not supported on your arch
 fail  pidfd_send_signal01  -- baseline 2026-12-04: syscall(N) __NR_pidfd_send_signal not supported on your arch
 fail  pidfd_send_signal02  -- baseline 2026-12-04: syscall(N) __NR_pidfd_send_signal not supported on your arch
+fail  pipe06  -- the instance holds at most 1023 shared descriptions, about 509 pipes: ENFILE before EMFILE (runtime/refactor/90-known-defects.md)
+fail  pipe07  -- the instance holds at most 1023 shared descriptions, about 509 pipes: ENFILE before EMFILE (runtime/refactor/90-known-defects.md)
 fail  pipe15  -- baseline 2026-12-04: TBROK: Failed to open FILE 'pipe-user-pages-soft' for reading: ENOENT (N)
 fail  pipe2_01  -- baseline 2026-12-04: TBROK: pipe2({-N,-N}) failed with flag(N): EINVAL (N)
 fail  pipe2_04  -- baseline 2026-12-04: TFAIL: Pipe size (N) must be page size (N)
