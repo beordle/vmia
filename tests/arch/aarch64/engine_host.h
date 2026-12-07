@@ -121,6 +121,9 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *state, uint64_t next
     longjmp(current->back, 1);
 }
 
+// The engine of `memory` (engine_host_start).
+static AArch64ShadowSpace *engine;
+
 // Runs guest code at `entry` with x1..x5 as given; returns its x0.
 static uint64_t run(GuestThread *thread, uint64_t entry, uint64_t x1, uint64_t x2, uint64_t x3, uint64_t x5) {
     current = thread;
@@ -128,10 +131,10 @@ static uint64_t run(GuestThread *thread, uint64_t entry, uint64_t x1, uint64_t x
     state->saved_x[1] = x1, state->saved_x[2] = x2, state->saved_x[3] = x3, state->saved_x[5] = x5;
     state->dispatch_sp = thread->dispatch_stack + sizeof(thread->dispatch_stack);
     state->saved_sp = (uintptr_t)(thread->guest_stack + sizeof(thread->guest_stack));
-    state->table_base = aarch64_shadow_table();
+    aarch64_shadow_thread_attach(engine, state);
     if (!setjmp(thread->back)) {
         lock();
-        uintptr_t shadow = aarch64_shadow_enter_locked(state, entry);
+        uintptr_t shadow = aarch64_shadow_enter_locked(engine, state, entry);
         unlock();
         if (!shadow) unexpected("entry");
         aarch64_shadow_enter_asm(state, shadow);
@@ -151,7 +154,7 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
     for (int i = 0; i < 31; ++i) fault.regs.x[i] = uc->uc_mcontext.regs[i];
     fault.regs.sp = uc->uc_mcontext.sp;
     lock();
-    int result = aarch64_shadow_write_fault(address, &fault);
+    int result = aarch64_shadow_write_fault(engine, address, &fault);
     unlock();
     if (result == AARCH64_WRITE_REPLAYED) {
         uc->uc_mcontext.pc += 4;
@@ -181,7 +184,7 @@ static void engine_host_start(const GuestRegion *regions, size_t count) {
     memory.region_count = count;
     struct sigaction action = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_NODEFER};
     sigaction(SIGSEGV, &action, NULL);
-    aarch64_shadow_init(&host);
+    if (!(engine = aarch64_shadow_init(&host))) unexpected("engine");
 }
 
 // A field of the engine's statistics line (aarch64_shadow_format_stats), `name` with its " " and "=".

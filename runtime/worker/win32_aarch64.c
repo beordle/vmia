@@ -66,6 +66,7 @@ static WinThread *thread_of(KernelTask *task) {
 // (KernelLocks.host), so that a snapshot's control thread holds it as core/ expects.
 static struct {
     KernelProcess process; // its memory is image.memory
+    AArch64ShadowSpace *shadow; // the engine of image.memory
     WindowsImage image;
     GuestFdTable files;
     KernelFiles kernel_files; // the mount table, working directory and umask over `files`
@@ -186,7 +187,7 @@ static void kick_thread(WindowsGuestThread *guest) {
         CONTEXT context = {.ContextFlags = CONTEXT_CONTROL};
         int in_bank = 0, steered = 0;
         uint64_t guest_pc;
-        if (GetThreadContext(host, &context) && aarch64_shadow_find_exact((uintptr_t)context.Pc, &guest_pc, &in_bank)) {
+        if (GetThreadContext(host, &context) && aarch64_shadow_find_exact(win_engine.shadow, (uintptr_t)context.Pc, &guest_pc, &in_bank)) {
             thread->arch.trap_arg = guest_pc;
             context.Pc = (DWORD64)(uintptr_t)aarch64_shadow_async_signal_trampoline;
             steered = SetThreadContext(host, &context) != 0;
@@ -219,14 +220,12 @@ static const KernelBlockHooks win_arm64_hooks = {
 static void exec_no_op(void *backend) { (void)backend; }
 
 static void exec_invalidate_code(void *backend, uint64_t start, size_t size) {
-    (void)backend;
-    aarch64_shadow_invalidate(start, size);
+    aarch64_shadow_invalidate(backend, start, size);
 }
 
 static size_t exec_copy_out_code(void *backend, const GuestMemory *memory, const GuestRegion *region,
                                  GuestAddress dst, const void *src, size_t size) {
-    (void)backend;
-    return aarch64_shadow_copy_out(memory, region, dst, src, size);
+    return aarch64_shadow_copy_out(backend, memory, region, dst, src, size);
 }
 
 static const ExecHooks win_exec_hooks = {
@@ -318,8 +317,8 @@ static int64_t exec_guest(WinThread *thread, const uint64_t args[6]) {
         return error;
     }
     for (size_t index = 0; index < image->memory.region_count; ++index)
-        aarch64_shadow_invalidate(image->memory.regions[index].start.value, (size_t)image->memory.regions[index].size);
-    aarch64_shadow_invalidate(image->memory.stack.start.value, (size_t)image->memory.stack.size);
+        aarch64_shadow_invalidate(win_engine.shadow, image->memory.regions[index].start.value, (size_t)image->memory.regions[index].size);
+    aarch64_shadow_invalidate(win_engine.shadow, image->memory.stack.start.value, (size_t)image->memory.stack.size);
     if (replace) {
         windows_image_exec_clear(image);
         // As Linux, a failure from here on ends the process with SIGSEGV.
@@ -428,20 +427,20 @@ static int64_t win_operation(KernelTask *task, GuestOperation op, const uint64_t
     case GUEST_MMAP:
         return windows_image_mmap(&win_loader, &win_engine.image, &win_engine.files, args);
     case GUEST_MPROTECT: {
-        aarch64_shadow_invalidate(args[0], (size_t)args[1]);
+        aarch64_shadow_invalidate(win_engine.shadow, args[0], (size_t)args[1]);
         return windows_mprotect(memory, &win_engine.image.allocations, args[0], args[1], args[2]);
     }
     case GUEST_MSYNC: return windows_msync(memory, &win_engine.image.allocations, args[0], args[1], args[2]);
     case GUEST_MUNMAP: {
-        aarch64_shadow_invalidate(args[0], (size_t)args[1]);
+        aarch64_shadow_invalidate(win_engine.shadow, args[0], (size_t)args[1]);
         return windows_munmap(memory, &win_engine.image.allocations, args[0], args[1]);
     }
     case GUEST_MREMAP: {
-        if (args[1]) aarch64_shadow_invalidate(args[0], (size_t)args[1]);
+        if (args[1]) aarch64_shadow_invalidate(win_engine.shadow, args[0], (size_t)args[1]);
         return windows_mremap(memory, &win_engine.image.allocations, args);
     }
     case GUEST_MADVISE: {
-        aarch64_shadow_invalidate(args[0], (size_t)args[1]);
+        aarch64_shadow_invalidate(win_engine.shadow, args[0], (size_t)args[1]);
         return windows_madvise(memory, &win_engine.image.allocations, args[0], args[1], args[2]);
     }
     case GUEST_YIELD:
@@ -469,7 +468,7 @@ static WinThread *alloc_thread_state(void) {
     if (!st->dispatch_stack) { _aligned_free(st); return NULL; }
     st->arch.dispatch_sp = (unsigned char *)st->dispatch_stack + WIN_DISPATCH_STACK_SIZE;
     st->arch.fixed_bias = win_engine.fixed_bias;
-    st->arch.table_base = aarch64_shadow_table();
+    aarch64_shadow_thread_attach(win_engine.shadow, &st->arch);
     return st;
 }
 
@@ -481,7 +480,7 @@ static void free_thread_state(WinThread *st) {
 static DWORD WINAPI win_thread_entry(LPVOID param) {
     WinThread *st = param;
     AcquireSRWLockExclusive(&win_engine.lock);
-    uintptr_t shadow = aarch64_shadow_enter_locked(&st->arch, st->start_pc);
+    uintptr_t shadow = aarch64_shadow_enter_locked(win_engine.shadow, &st->arch, st->start_pc);
     ReleaseSRWLockExclusive(&win_engine.lock);
     if (!shadow) ExitProcess(139);
     aarch64_shadow_enter_asm(&st->arch, shadow);
@@ -513,7 +512,7 @@ static int64_t clone_thread(WinThread *parent, const uint64_t args[6]) {
 static void dump_stats_if_enabled(void) {
     if (!win_engine.stats) return;
     char line[1024];
-    aarch64_shadow_format_stats(line, sizeof(line));
+    aarch64_shadow_format_stats(win_engine.shadow, line, sizeof(line));
     fprintf(stderr, "elfrun-win-arm64 stats: syscalls=%llu %s\n", (unsigned long long)win_engine.syscalls, line);
 }
 
@@ -567,7 +566,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         task->regs = NULL;
         pc = aarch64_shadow_load_context(arch_state, &regs);
     }
-    uintptr_t shadow = aarch64_shadow_enter_locked(arch_state, pc);
+    uintptr_t shadow = aarch64_shadow_enter_locked(win_engine.shadow, arch_state, pc);
     ReleaseSRWLockExclusive(&win_engine.lock);
     if (!shadow) fatal_stop(pc, pc, 139, "invalid continuation PC");
     return shadow;
@@ -582,7 +581,7 @@ static LONG CALLBACK win_veh_handler(PEXCEPTION_POINTERS info) {
                           raw < win_engine.reservation + win_engine.reservation_size)
                          ? (uint64_t)(raw - win_engine.fixed_bias) : (uint64_t)raw;
         AcquireSRWLockExclusive(&win_engine.lock);
-        int watched = aarch64_shadow_write_fault(gaddr, NULL);
+        int watched = aarch64_shadow_write_fault(win_engine.shadow, gaddr, NULL);
         ReleaseSRWLockExclusive(&win_engine.lock);
         if (watched) return EXCEPTION_CONTINUE_EXECUTION;
     }
@@ -607,7 +606,7 @@ static const char *open_process(void) {
     win_engine.process.locks.host = &win_arm64_hooks; // KERNEL_LOCKS_HOST: win_engine.lock
     if (windows_signals_init(&win_engine.process, &win_arm64_hooks, NULL)) return "cannot set up signals";
     windows_threads_set_kick(kick_thread);
-    aarch64_shadow_init(&shadow_host);
+    if (!(win_engine.shadow = aarch64_shadow_init(&shadow_host))) return "cannot start the engine";
     return NULL;
 }
 
@@ -628,7 +627,7 @@ static const WindowsSnapshotProcess snapshot_process = {
 // if it cannot.
 static int run_main_thread(WinThread *main_thread, const WindowsWorkerOptions *options) {
     if (!AddVectoredExceptionHandler(1, win_veh_handler)) return reject("cannot register the write-watch handler");
-    exec_hooks_set(&win_engine.image.memory, &win_exec_hooks, NULL);
+    exec_hooks_set(&win_engine.image.memory, &win_exec_hooks, win_engine.shadow);
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &main_thread->host,
                          THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION,
                          FALSE, 0))
@@ -637,7 +636,7 @@ static int run_main_thread(WinThread *main_thread, const WindowsWorkerOptions *o
     if (windows_snapshot_control(options->control, &snapshot_process)) return reject("cannot start the control channel");
     win_engine.started = 1;
     uint64_t pc = main_thread->start_pc;
-    uintptr_t shadow_entry = aarch64_shadow_enter_locked(&main_thread->arch, pc);
+    uintptr_t shadow_entry = aarch64_shadow_enter_locked(win_engine.shadow, &main_thread->arch, pc);
     ReleaseSRWLockExclusive(&win_engine.lock);
     if (!shadow_entry) fatal_stop(pc, pc, 139, "cannot translate entry");
     aarch64_shadow_enter_asm(&main_thread->arch, shadow_entry);

@@ -120,21 +120,29 @@ typedef struct {
     uint64_t counts[AARCH64_COUNT_KINDS];
 } AArch64ShadowStats;
 
-extern AArch64ShadowStats aarch64_shadow_stats;
+// The engine of one guest address space: what it translated of the guest code in host->memory, and
+// the threads that run it (AArch64ThreadState.engine). The host's calls name it, or a thread that
+// runs in it.
+typedef struct AArch64ShadowSpace AArch64ShadowSpace;
+
+// What the engine counted so far.
+const AArch64ShadowStats *aarch64_shadow_stats(const AArch64ShadowSpace *engine);
 // The statistics as one line of `name=value` words, for the hosts' reports: its length (at most
 // size - 1), NUL-terminated in `out`.
-size_t aarch64_shadow_format_stats(char *out, size_t size);
+size_t aarch64_shadow_format_stats(AArch64ShadowSpace *engine, char *out, size_t size);
 
-// Before anything else; `host` stays the host's, and is read as it is when used.
-void aarch64_shadow_init(const AArch64ShadowHost *host);
-// The table translated code looks pages up in, for AArch64ThreadState.table_base.
-uintptr_t aarch64_shadow_table(void);
+// Starts the engine of host->memory, before anything else for it; `host` stays the host's, and
+// is read as it is when used. NULL when there is no memory for it.
+AArch64ShadowSpace *aarch64_shadow_init(const AArch64ShadowHost *host);
+// The thread of `state` runs in `engine` from now on: its table_base is the engine's table, which
+// translated code looks pages up in.
+void aarch64_shadow_thread_attach(AArch64ShadowSpace *engine, AArch64ThreadState *state);
 // The translation of guest pc `guest_pc`, translating its page if need be, with the host's lock
 // held; 0 when it is not guest code. With `state`, the thread has seen every translation so far.
 // A translation is made with the host's lock let go (engine/shadow/aarch64.c, "Translating outside
 // the lock"): what the caller found out under the lock before the call is to be found out again
 // after it.
-uintptr_t aarch64_shadow_enter_locked(AArch64ThreadState *state, uint64_t guest_pc);
+uintptr_t aarch64_shadow_enter_locked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t guest_pc);
 // The thread exits, with the host's lock held: the engine takes back what it kept for it (its code
 // spaces). It must not enter translated code again.
 void aarch64_shadow_thread_exit(AArch64ThreadState *state);
@@ -144,10 +152,10 @@ void aarch64_shadow_thread_exit(AArch64ThreadState *state);
 void aarch64_shadow_leave_locked(AArch64ThreadState *state);
 // Guest memory [start, start + size) changes (core/task/exec_hooks.h): its translations, watches and
 // patched branches to it go, and with them all of shared code.
-void aarch64_shadow_invalidate(uint64_t start, size_t size);
+void aarch64_shadow_invalidate(AArch64ShadowSpace *engine, uint64_t start, size_t size);
 // Copy bytes from a host buffer into a validated guest range under the process lock. Only the
 // affected executable pages (including aliases of the same backing object) are unpublished.
-size_t aarch64_shadow_copy_out(const GuestMemory *memory, const GuestRegion *region, GuestAddress dst,
+size_t aarch64_shadow_copy_out(AArch64ShadowSpace *engine, const GuestMemory *memory, const GuestRegion *region, GuestAddress dst,
                                const void *src, size_t size);
 // The store a write fault is at, as the host saw it, for the engine to replay it (write_guest): the
 // instruction at the faulting host pc, the host's registers there (arch/aarch64/store_decode.h;
@@ -168,23 +176,23 @@ typedef struct {
 // the page's translations and makes it writable again (AARCH64_WRITE_RETRY: the host runs the
 // store again). 0: the fault is the guest's.
 enum { AARCH64_WRITE_RETRY = 1, AARCH64_WRITE_REPLAYED = 2 };
-int aarch64_shadow_write_fault(uint64_t guest_addr, AArch64WriteFault *fault);
+int aarch64_shadow_write_fault(AArch64ShadowSpace *engine, uint64_t guest_addr, AArch64WriteFault *fault);
 // Host write scopes (core/task/exec_hooks.h, host_block and host_unblock): while a host thread writes
 // guest memory itself, no page is watched.
-void aarch64_shadow_host_enter(void);
-void aarch64_shadow_host_leave(void);
-void aarch64_shadow_host_block(void);
-void aarch64_shadow_host_unblock(void);
+void aarch64_shadow_host_enter(AArch64ShadowSpace *engine);
+void aarch64_shadow_host_leave(AArch64ShadowSpace *engine);
+void aarch64_shadow_host_block(AArch64ShadowSpace *engine);
+void aarch64_shadow_host_unblock(AArch64ShadowSpace *engine);
 // The guest pc whose translation starts at `host_pc`, if one does (a safe point may interrupt
 // there); *in_bank, when given, is set when `host_pc` is in a bank at all.
-int aarch64_shadow_find_exact(uintptr_t host_pc, uint64_t *guest_pc, int *in_bank);
+int aarch64_shadow_find_exact(AArch64ShadowSpace *engine, uintptr_t host_pc, uint64_t *guest_pc, int *in_bank);
 // The guest pc of the translated code at `host_pc`, if it is translated code.
-int aarch64_shadow_find(uintptr_t host_pc, uint64_t *guest_pc);
+int aarch64_shadow_find(AArch64ShadowSpace *engine, uintptr_t host_pc, uint64_t *guest_pc);
 // A new program (execve): retire every translation and release the banks after their last user.
-void aarch64_shadow_reset(void);
+void aarch64_shadow_reset(AArch64ShadowSpace *engine);
 // In the child of a fork whose banks did not survive it (macOS's MAP_JIT): the engine starts over,
 // in a host write scope when `host_writes`.
-void aarch64_shadow_forked(int host_writes);
+void aarch64_shadow_forked(AArch64ShadowSpace *engine, int host_writes);
 
 // regs->v points at state->saved_v: the vector registers are not copied.
 static inline void aarch64_shadow_save_context(GuestContext *regs, AArch64ThreadState *state, uint64_t pc) {

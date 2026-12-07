@@ -66,6 +66,7 @@ typedef struct {
 
 static struct {
     GuestMemory *memory;
+    AArch64ShadowSpace *shadow; // the engine of `memory`
     pthread_mutex_t *lock;
     // What a thread that waits for another's translation sleeps on, with `lock`
     // (AArch64ShadowHost.wait).
@@ -354,7 +355,7 @@ void fixed_native_set_pending_exec(GuestAddress sp, GuestAddress entry) {
 }
 
 void fixed_native_reset(GuestMemory *memory) {
-    aarch64_shadow_reset();
+    aarch64_shadow_reset(engine.shadow);
     for (size_t i = 0; i < memory->region_count; ++i) {
         GuestRegion r = memory->regions[i];
         if (engine.reservation && r.start.value >= memory->fixed_start && r.start.value < memory->fixed_end)
@@ -383,49 +384,46 @@ void fixed_native_reset(GuestMemory *memory) {
 }
 
 static void fixed_native_invalidate(void *backend, uint64_t start, size_t size) {
-    (void)backend;
     if (!engine.active) return;
-    aarch64_shadow_invalidate(start, size);
+    aarch64_shadow_invalidate(backend, start, size);
 }
 
 static void fixed_native_host_enter(void) {
-    if (engine.active) aarch64_shadow_host_enter();
+    if (engine.active) aarch64_shadow_host_enter(engine.shadow);
 }
 
 static void fixed_native_host_leave(void) {
-    if (engine.active) aarch64_shadow_host_leave();
+    if (engine.active) aarch64_shadow_host_leave(engine.shadow);
 }
 
 static void fixed_native_host_block(void *backend) {
-    (void)backend;
-    if (engine.active) aarch64_shadow_host_block();
+    if (engine.active) aarch64_shadow_host_block(backend);
 }
 
 static void fixed_native_host_unblock(void *backend) {
-    (void)backend;
-    if (engine.active) aarch64_shadow_host_unblock();
+    if (engine.active) aarch64_shadow_host_unblock(backend);
 }
 
 static size_t fixed_native_copy_out(void *backend, const GuestMemory *memory, const GuestRegion *region,
                                     GuestAddress dst, const void *src, size_t size) {
-    (void)backend;
-    return aarch64_shadow_copy_out(memory, region, dst, src, size);
+    return aarch64_shadow_copy_out(backend, memory, region, dst, src, size);
 }
 
 static void report_stats(void) {
-    if (!engine.trace && !getenv("ELFRUN_SYSCALL_STATS")) return;
+    if (!engine.shadow || (!engine.trace && !getenv("ELFRUN_SYSCALL_STATS"))) return;
+    const AArch64ShadowStats *stats = aarch64_shadow_stats(engine.shadow);
     dprintf(engine.diagnostic_fd,
             "elfrun fixed_native pages=%llu indirect_misses=%llu direct_patches=%llu syscalls=%llu\n",
-            (unsigned long long)aarch64_shadow_stats.translated_pages,
-            (unsigned long long)aarch64_shadow_stats.indirect_misses,
-            (unsigned long long)aarch64_shadow_stats.direct_patches,
+            (unsigned long long)stats->translated_pages,
+            (unsigned long long)stats->indirect_misses,
+            (unsigned long long)stats->direct_patches,
             (unsigned long long)engine.syscalls);
     dprintf(engine.diagnostic_fd, "elfrun reclaimed JIT banks=%llu\n",
-            (unsigned long long)aarch64_shadow_stats.reclaimed_banks);
+            (unsigned long long)stats->reclaimed_banks);
     dprintf(engine.diagnostic_fd, "elfrun translated invalidated_blocks=%llu\n",
-            (unsigned long long)aarch64_shadow_stats.invalidated_pages);
+            (unsigned long long)stats->invalidated_pages);
     char line[1024];
-    aarch64_shadow_format_stats(line, sizeof(line));
+    aarch64_shadow_format_stats(engine.shadow, line, sizeof(line));
     dprintf(engine.diagnostic_fd, "elfrun shadow %s\n", line);
 }
 
@@ -494,7 +492,7 @@ static int allocate_thread_state(DarwinThread **out) {
     st->arch.dispatch_sp = (unsigned char *)dstack + FN_DISPATCH_STACK_SIZE;
     st->signal_stack = sstack;
     st->arch.fixed_bias = engine.fixed_bias;
-    st->arch.table_base = aarch64_shadow_table();
+    aarch64_shadow_thread_attach(engine.shadow, &st->arch);
     *out = st;
     return 0;
 }
@@ -516,7 +514,7 @@ static void *fn_thread_start(void *opaque) {
     pthread_mutex_lock(engine.lock);
     if (st->set_tid && writable_tid(engine.memory, st->set_tid))
         publish_tid(engine.memory, st->set_tid, (uint32_t)kernel_gettid(&st->thread.task));
-    uintptr_t shadow = aarch64_shadow_enter_locked(&st->arch, st->start_pc);
+    uintptr_t shadow = aarch64_shadow_enter_locked(engine.shadow, &st->arch, st->start_pc);
     pthread_mutex_unlock(engine.lock);
     if (!shadow) _exit(139);
     pthread_jit_write_protect_np(1);
@@ -657,7 +655,7 @@ void fixed_native_fork_child(int host_writes) {
     pthread_mutex_init(engine.lock, NULL);
     pthread_cond_init(&engine.translated, NULL);
     pthread_mutex_lock(engine.lock);
-    aarch64_shadow_forked(host_writes);
+    aarch64_shadow_forked(engine.shadow, host_writes);
     engine.threads = 1;
     engine.next_tid = (unsigned)state->thread.tid;
     state->clear_tid = state->robust_list_head = 0;
@@ -679,7 +677,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         ++engine.syscalls;
         GuestSyscallResult res = linux_aarch64_syscall(task, &darwin_guest_host, &call);
         arch_state->saved_x[0] = (uint64_t)res.value;
-        uintptr_t shadow = aarch64_shadow_enter_locked(arch_state, next_pc);
+        uintptr_t shadow = aarch64_shadow_enter_locked(engine.shadow, arch_state, next_pc);
         pthread_mutex_unlock(engine.lock);
         return shadow;
     }
@@ -852,7 +850,7 @@ syscall_exit:
         arch_state->saved_sp = engine.pending_sp.value;
         state->clear_tid = 0;
         state->robust_list_head = 0;
-        uintptr_t shadow = aarch64_shadow_enter_locked(arch_state, engine.pending_entry.value);
+        uintptr_t shadow = aarch64_shadow_enter_locked(engine.shadow, arch_state, engine.pending_entry.value);
         pthread_mutex_unlock(engine.lock);
         if (!shadow) fatal_guest_stop(engine.pending_entry.value, engine.pending_entry.value, SIGSEGV, "invalid exec entry PC");
         pthread_jit_write_protect_np(1);
@@ -896,7 +894,7 @@ syscall_exit:
     kernel_signal_park(task, &regs); // the process is frozen (kernel_signal_freeze)
     task->regs = NULL;
     next_pc = aarch64_shadow_load_context(arch_state, &regs);
-    uintptr_t shadow = aarch64_shadow_enter_locked(arch_state, next_pc);
+    uintptr_t shadow = aarch64_shadow_enter_locked(engine.shadow, arch_state, next_pc);
     pthread_mutex_unlock(engine.lock);
     if (!shadow) fatal_guest_stop(next_pc, next_pc, SIGSEGV, "invalid continuation PC");
     return shadow;
@@ -918,7 +916,7 @@ static void interrupt_guest(void *context) {
     uint64_t guest_pc;
     if (state && (atomic_load_explicit(&state->arch.shadow_reentry, memory_order_relaxed) ||
                   kernel_signal_deliverable(&state->thread.task)) &&
-        aarch64_shadow_find_exact(__darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss), &guest_pc, NULL))
+        aarch64_shadow_find_exact(engine.shadow, __darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss), &guest_pc, NULL))
         divert_to_signals(state, uc, guest_pc);
 }
 
@@ -940,13 +938,13 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
 
     if ((sig == SIGSEGV || sig == SIGBUS) && ec == 0x24 && (esr & 0x40) && (esr & 0x3c) == 0x0c) {
         pthread_mutex_lock(engine.lock);
-        int handled = aarch64_shadow_write_fault(guest_addr, NULL);
+        int handled = aarch64_shadow_write_fault(engine.shadow, guest_addr, NULL);
         pthread_mutex_unlock(engine.lock);
         if (handled) return;
     }
 
     uint64_t guest_pc = pc;
-    int in_shadow = aarch64_shadow_find(pc, &guest_pc);
+    int in_shadow = aarch64_shadow_find(engine.shadow, pc, &guest_pc);
     int linux_sig = darwin_darwin_to_linux_sig(sig);
     int code = sig == SIGSEGV ? SEGV_MAPERR_ : sig == SIGBUS ? BUS_ADRERR_ : sig == SIGILL ? ILL_ILLOPC_ : TRAP_BRKPT_;
     if (sig == SIGBUS && (ec == 0x24 || ec == 0x20) && (esr & 0x3fu) != 0x21u &&
@@ -1070,12 +1068,12 @@ static int start_engine(GuestMemory *memory, pthread_mutex_t *lock, int diagnost
         .host_unblock = fixed_native_host_unblock,
         .copy_out = fixed_native_copy_out,
     };
-    exec_hooks_set(memory, &hooks, NULL);
     const char *watch_env = getenv("ELFRUN_CODE_WRITE_WATCH");
     engine.watch_enabled = !watch_env || strcmp(watch_env, "0") != 0;
     shadow_host.memory = memory;
     shadow_host.watch = engine.watch_enabled;
-    aarch64_shadow_init(&shadow_host);
+    if (!(engine.shadow = aarch64_shadow_init(&shadow_host))) return 125;
+    exec_hooks_set(memory, &hooks, engine.shadow);
 
     static const DarwinSignalEngine signal_engine = {.interrupt = interrupt_guest};
     darwin_guest_set_signal_engine(&signal_engine);
@@ -1090,7 +1088,7 @@ static int start_engine(GuestMemory *memory, pthread_mutex_t *lock, int diagnost
 static _Noreturn void run_main(DarwinThread *thread, uint64_t pc) {
     enter_thread(thread);
     pthread_mutex_lock(engine.lock);
-    uintptr_t shadow = aarch64_shadow_enter_locked(&thread->arch, pc);
+    uintptr_t shadow = aarch64_shadow_enter_locked(engine.shadow, &thread->arch, pc);
     pthread_mutex_unlock(engine.lock);
     if (!shadow) {
         dprintf(engine.diagnostic_fd, "elfrun: cannot translate continuation %#llx\n", (unsigned long long)pc);
