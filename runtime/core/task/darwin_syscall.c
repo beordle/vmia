@@ -1940,6 +1940,27 @@ static int darwin_port_reply(const GuestMemory *memory, uint64_t address, uint32
            DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
 }
 
+static int darwin_channel_reply(KernelTask *task, uint64_t address, uint32_t local, int32_t id,
+                                uint32_t channel) {
+    const GuestMemory *memory = task->process->memory;
+    DarwinAbiState *state = &task->process->darwin;
+    if (!channel) return darwin_port_reply(memory, address, local, DARWIN_MACH_PORT_NULL, id);
+    Instance *instance = task->process->instance;
+    if (!instance || !instance->channels || kernel_channel_aborted(instance->channels, channel))
+        return darwin_port_reply(memory, address, local, UINT32_MAX, id); // MACH_PORT_DEAD
+    state->channels = instance->channels;
+    state->surface_instance = instance;
+    uint32_t name = darwin_mach_import_send(state, channel);
+    if (!name) return DARWIN_KERN_NO_SPACE;
+    int result = darwin_port_reply(memory, address, local, name, id);
+    if (result) {
+        DarwinPort *port = darwin_port(state, name);
+        --port->send_refs;
+        darwin_mach_forget_unreferenced(state, port);
+    }
+    return result;
+}
+
 static int darwin_semaphore_create(const GuestMemory *memory, DarwinAbiState *state, uint64_t address,
                                    uint32_t local, uint32_t sent, uint32_t capacity) {
     if (sent != sizeof(DarwinSemaphoreRequest) || capacity < sizeof(DarwinMachPortReply))
@@ -2042,13 +2063,25 @@ static int darwin_host_clock_rpc(const GuestMemory *memory, DarwinAbiState *stat
     return result;
 }
 
-static int darwin_host_special_port(const GuestMemory *memory, DarwinAbiState *state, uint64_t address,
+_Static_assert(DARWIN_HOST_LAST_USER_PORT < KERNEL_DARWIN_HOST_PORTS, "Darwin host special port table");
+
+static uint32_t darwin_host_port_channel(const KernelTask *task, unsigned which) {
+    const Instance *instance = task->process->instance;
+    return instance && instance->darwin_host_ports ? atomic_load(&instance->darwin_host_ports->channels[which]) : 0;
+}
+
+static int darwin_host_special_port(KernelTask *task, uint64_t address,
                                     uint32_t local, uint32_t sent, uint32_t capacity) {
+    const GuestMemory *memory = task->process->memory;
+    DarwinAbiState *state = &task->process->darwin;
     DarwinHostInfoRequest request;
     if (sent != sizeof(request) || capacity < sizeof(DarwinMachPortReply))
         return DARWIN_KERN_INVALID_ARGUMENT;
     if (guest_copy_in(memory, address, &request, sizeof(request))) return DARWIN_KERN_INVALID_ADDRESS;
-    if (request.flavor != -1 || request.count != 1) return DARWIN_KERN_NOT_SUPPORTED; // local HOST_PORT
+    if (request.flavor != DARWIN_HOST_LOCAL_NODE) return DARWIN_KERN_NOT_SUPPORTED;
+    if (request.count >= DARWIN_HOST_FIRST_USER_PORT && request.count <= DARWIN_HOST_LAST_USER_PORT)
+        return darwin_channel_reply(task, address, local, 512, darwin_host_port_channel(task, request.count));
+    if (request.count != DARWIN_HOST_PORT) return DARWIN_KERN_NOT_SUPPORTED;
     if (state->host_refs == UINT16_MAX) return DARWIN_KERN_NO_SPACE;
     int result = darwin_port_reply(memory, address, local, DARWIN_HOST_SELF, 512);
     if (!result) ++state->host_refs;
@@ -2181,8 +2214,10 @@ static int darwin_lookup_registered_ports(const GuestMemory *memory, DarwinAbiSt
     return DARWIN_KERN_SUCCESS;
 }
 
-static int darwin_task_special_port(const GuestMemory *memory, DarwinAbiState *state, uint64_t address,
+static int darwin_task_special_port(KernelTask *task, uint64_t address,
                                     uint32_t local, uint32_t sent, uint32_t capacity) {
+    const GuestMemory *memory = task->process->memory;
+    DarwinAbiState *state = &task->process->darwin;
     if (sent != sizeof(DarwinMachIntRequest) || capacity < sizeof(DarwinMachPortReply))
         return DARWIN_KERN_INVALID_ARGUMENT;
     DarwinMachIntRequest request;
@@ -2191,10 +2226,17 @@ static int darwin_task_special_port(const GuestMemory *memory, DarwinAbiState *s
         return darwin_port_reply(memory, address, local, DARWIN_MACH_PORT_NULL, 3509);
     uint32_t channel;
     switch (request.value) {
-    case DARWIN_TASK_BOOTSTRAP_PORT:
+    case DARWIN_TASK_BOOTSTRAP_PORT: {
         if (state->bootstrap.cleared) return darwin_port_reply(memory, address, local, DARWIN_MACH_PORT_NULL, 3509);
         channel = state->bootstrap.channel;
+        if (!channel) channel = darwin_host_port_channel(task, DARWIN_HOST_LAUNCHCTL_PORT);
+        // In 25A362 launchd publishes its root server in the coalition slot
+        // during boot, before enabling the launchctl slot for the same port.
+        KernelProcessTable *table = kernel_cred_table(task->process);
+        if (!channel && table && table->records->darwin_sandbox_schema == DARWIN_SANDBOX_MACOS_25A362)
+            channel = darwin_host_port_channel(task, DARWIN_HOST_COALITION_PORT);
         break;
+    }
     case DARWIN_TASK_ACCESS_PORT:
         channel = state->task_access_channel;
         if (!channel) return darwin_port_reply(memory, address, local, DARWIN_MACH_PORT_NULL, 3509);
@@ -2202,19 +2244,7 @@ static int darwin_task_special_port(const GuestMemory *memory, DarwinAbiState *s
     default:
         return DARWIN_KERN_NOT_SUPPORTED;
     }
-    if (channel) {
-        if (kernel_channel_aborted(state->channels, channel))
-            return darwin_port_reply(memory, address, local, UINT32_MAX, 3509); // MACH_PORT_DEAD
-        uint32_t name = darwin_mach_import_send(state, channel);
-        if (!name) return DARWIN_KERN_NO_SPACE;
-        int result = darwin_port_reply(memory, address, local, name, 3509);
-        if (result) {
-            DarwinPort *port = darwin_port(state, name);
-            --port->send_refs;
-            darwin_mach_forget_unreferenced(state, port);
-        }
-        return result;
-    }
+    if (channel) return darwin_channel_reply(task, address, local, 3509, channel);
     if (state->bootstrap_refs == UINT16_MAX) return DARWIN_KERN_NO_SPACE;
     int result = darwin_port_reply(memory, address, local, DARWIN_BOOTSTRAP, 3509);
     if (!result) ++state->bootstrap_refs;
@@ -2236,6 +2266,45 @@ static int darwin_resolve_special_channel(KernelTask *task, uint32_t name, uint3
     }
     *channel = port->channel;
     return DARWIN_KERN_SUCCESS;
+}
+
+static int darwin_set_host_special_port(KernelTask *task, uint64_t address,
+                                       uint32_t local, uint32_t sent, uint32_t capacity) {
+    struct {
+        DarwinMachHeader header;
+        uint32_t descriptors;
+        DarwinMachPortDescriptor port;
+        uint8_t ndr[8];
+        int32_t which;
+    } request;
+    KernelProcess *process = task->process;
+    const GuestMemory *memory = process->memory;
+    if (sent != sizeof(request) || capacity < sizeof(DarwinMachStatusReply)) return DARWIN_KERN_INVALID_ARGUMENT;
+    if (guest_copy_in(memory, address, &request, sizeof(request))) return DARWIN_KERN_INVALID_ADDRESS;
+    if (!(request.header.bits & 0x80000000u) || request.descriptors != 1 ||
+        request.port.type || request.port.disposition != MACH_COPY_SEND) return MACH_SEND_INVALID_RIGHT;
+    if (request.which < DARWIN_HOST_FIRST_USER_PORT || request.which > DARWIN_HOST_LAST_USER_PORT)
+        return DARWIN_KERN_INVALID_ARGUMENT;
+    KernelProcessTable *table = kernel_cred_table(process);
+    Instance *instance = process->instance;
+    if (!instance || !instance->darwin_host_ports || !instance->channels) return DARWIN_KERN_NOT_SUPPORTED;
+    if (kernel_task_cred(task)->euid || !kernel_ptable_darwin_is_init(table, process->pid) ||
+        kernel_ptable_darwin_sandbox_host_port(table, process->pid)) return DARWIN_KERN_NO_ACCESS;
+
+    uint32_t channel;
+    int result = darwin_resolve_special_channel(task, request.port.name, &channel);
+    if (result) return result;
+    if (channel && kernel_channel_reference(instance->channels, channel)) return MACH_SEND_INVALID_RIGHT;
+    const DarwinMachStatusReply reply = {
+        .header = {.bits = 18u << 8, .size = offsetof(DarwinMachStatusReply, trailer_type),
+                   .local_port = local, .id = 513},
+        .ndr = {[4] = 1}, .trailer_size = 8,
+    };
+    uint32_t release = channel;
+    if (guest_copy_out(memory, address, &reply, sizeof(reply))) result = DARWIN_KERN_INVALID_ADDRESS;
+    else release = atomic_exchange(&instance->darwin_host_ports->channels[request.which], channel);
+    if (release) kernel_channel_unreference(instance->channels, release);
+    return result;
 }
 
 static int darwin_resolve_bootstrap(KernelTask *task, uint32_t name, DarwinBootstrapPort *bootstrap) {
@@ -3949,7 +4018,7 @@ static int darwin_mach_rpc(KernelTask *task, const GuestHost *host, const Darwin
     if (destination == DARWIN_TASK_SELF && id == 3405)
         return darwin_task_info(task, args[0], local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 3409)
-        return darwin_task_special_port(memory, state, args[0], local, sent, capacity);
+        return darwin_task_special_port(task, args[0], local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 3410)
         return darwin_set_special_port(task, args[0], local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 3418)
@@ -3968,7 +4037,8 @@ static int darwin_mach_rpc(KernelTask *task, const GuestHost *host, const Darwin
         if (id == DARWIN_IO_MAIN_PORT) return darwin_iokit_rpc(task, host, darwin, NULL, args[0], local, id, sent, capacity);
         if (id == 200) return darwin_host_priority_rpc(memory, darwin, args[0], local, sent, capacity);
         if (id == 206) return darwin_host_clock_rpc(memory, state, args[0], local, sent, capacity);
-        if (id == 412) return darwin_host_special_port(memory, state, args[0], local, sent, capacity);
+        if (id == 412) return darwin_host_special_port(task, args[0], local, sent, capacity);
+        if (id == 413) return darwin_set_host_special_port(task, args[0], local, sent, capacity);
         if (id == 415) return darwin_host_exception_ports(memory, args[0], local, sent, capacity);
         return DARWIN_KERN_NOT_SUPPORTED;
     }

@@ -854,7 +854,7 @@ int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int64_
     return tid;
 }
 
-int kernel_ptable_new_pid_namespace(KernelProcessTable *table, int32_t child, int32_t creator_pid) {
+static int new_pid_namespace(KernelProcessTable *table, int32_t child, int32_t creator_pid, int darwin_init) {
     KernelPidTable *records = table->records;
     lock(table);
     KernelPidRecord *process = live_process(records, child);
@@ -867,6 +867,8 @@ int kernel_ptable_new_pid_namespace(KernelProcessTable *table, int32_t child, in
     if (!process ||
         (creator_pid && (!creator || process->pid_namespace != creator->pid_namespace)) ||
         (!creator_pid && (process->parent || process->pid_namespace))) error = -LINUX_EINVAL;
+    else if (darwin_init && (!(records->flags & KERNEL_PID_TABLE_DARWIN_BOOT) || records->darwin_init))
+        error = -LINUX_EINVAL;
     else if (!kernel_cred_effective_cap(&process->cred, KERNEL_CAP_SYS_ADMIN)) error = -LINUX_EPERM;
     else if (!slot || records->last_pid_namespace == UINT32_MAX || (parent && parent->depth == KERNEL_PID_NS_DEPTH))
         error = -LINUX_ENOSPC;
@@ -886,10 +888,59 @@ int kernel_ptable_new_pid_namespace(KernelProcessTable *table, int32_t child, in
             process->pgid = process->sid = 0;
             process->group_identity = 0;
         }
+        if (darwin_init) {
+            records->darwin_init = child;
+            records->darwin_init_identity = process->identity;
+        }
         __atomic_store_n(&records->last_pid_namespace, id, __ATOMIC_RELEASE);
     }
     unlock(table);
     return error;
+}
+
+int kernel_ptable_new_pid_namespace(KernelProcessTable *table, int32_t child, int32_t creator_pid) {
+    return new_pid_namespace(table, child, creator_pid, 0);
+}
+
+int kernel_ptable_darwin_start_init(KernelProcessTable *table, int32_t pid) {
+    return new_pid_namespace(table, pid, 0, 1);
+}
+
+int kernel_ptable_darwin_join_init(KernelProcessTable *table, int32_t pid) {
+    lock(table);
+    KernelPidTable *records = table->records;
+    int error = 0;
+    if ((records->flags & KERNEL_PID_TABLE_DARWIN_BOOT) && !records->darwin_init) error = -LINUX_EAGAIN;
+    if (records->darwin_init) {
+        const KernelPidRecord *init = live_process(records, records->darwin_init);
+        KernelPidRecord *member = live_process(records, pid);
+        KernelPidNamespace *ns = init ? pidns_find(records, init->pid_namespace) : NULL;
+        if (!init || init->identity != records->darwin_init_identity || !ns || ns->dead) error = -LINUX_ESRCH;
+        else if (!member || member->parent || member->pid_namespace) error = -LINUX_EINVAL;
+        else {
+            uint16_t ids[KERNEL_PID_NS_DEPTH] = {0};
+            error = pidns_assign(records, init, ids);
+            if (!error) {
+                ++ns->references;
+                member->pid_namespace = ns->id;
+                memcpy(member->ns_pid, ids, sizeof(ids));
+                memcpy(member->ns_pgid, ids, sizeof(ids));
+                memcpy(member->ns_sid, ids, sizeof(ids));
+            }
+        }
+    }
+    unlock(table);
+    return error;
+}
+
+int kernel_ptable_darwin_is_init(KernelProcessTable *table, int32_t pid) {
+    if (!table) return 0;
+    lock(table);
+    const KernelPidRecord *process = live_process(table->records, pid);
+    int init = process && table->records->darwin_init == pid &&
+               table->records->darwin_init_identity == process->identity;
+    unlock(table);
+    return init;
 }
 
 static int have_pid_namespaces(KernelProcessTable *table) {
@@ -2109,6 +2160,11 @@ int kernel_ptable_darwin_sandbox_sysv(KernelProcessTable *table, int32_t pid, en
     };
     if ((unsigned)op >= sizeof(operations) / sizeof(operations[0])) return -LINUX_EINVAL;
     return process_sandbox_access(table, pid, operations[op], DARWIN_SANDBOX_NO_FILTER, "", 0, NULL, NULL);
+}
+
+int kernel_ptable_darwin_sandbox_host_port(KernelProcessTable *table, int32_t pid) {
+    return process_sandbox_access(table, pid, DARWIN_SANDBOX_HOST_SPECIAL_PORT_SET,
+                                  DARWIN_SANDBOX_NO_FILTER, "", 0, NULL, NULL);
 }
 
 int kernel_ptable_darwin_sandbox_sysctl_write(KernelProcessTable *table, int32_t pid, const char *name) {

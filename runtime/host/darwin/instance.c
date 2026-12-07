@@ -395,7 +395,7 @@ static int serve_instance(const char *worker, const char *rootfs, const char *ho
     }
     if (!error) {
         unsigned sandbox_schema = rootfs_darwin_sandbox_schema(&root);
-        error = instance_jobs_init(&jobs, external_darwin_root, sandbox_schema);
+        error = instance_jobs_init(&jobs, boot_darwin, external_darwin_root, sandbox_schema);
         if (getenv("ELFRUN_TRACE"))
             fprintf(stderr, "elfrun Darwin Sandbox schema=%u\n", sandbox_schema);
     }

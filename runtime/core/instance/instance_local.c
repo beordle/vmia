@@ -93,6 +93,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .pipe_payloads = &shared->pipe_payloads, .inet_sockets = &shared->inet_sockets,
                      .camera = &shared->camera, .uevents = &shared->uevents,
                      .darwin_scanout = &shared->darwin_scanout, .darwin_pointer = &shared->darwin_pointer,
+                     .darwin_host_ports = &shared->darwin_host_ports,
                      .netlink = &shared->netlink},
         .shared = shared,
         .dns_map = {.apply = local_dns_map}};
