@@ -13,6 +13,7 @@
 #include "../posix/usage.h"
 #include "guest_futex.h"
 #include "guest_services.h"
+#include "host_abilities.h"
 #include "instance_jobs.h"
 #include "instance_shared.h"
 #include "proxy_fs.h"
@@ -135,14 +136,19 @@ static KernelLocalInstance shared_instance;
 
 static KernelEgressConfig darwin_egress;
 
+// What a worker that reads no environment gives instead (darwin_guest_set_settings), or NULL.
+static const DarwinGuestSettings *given;
+
+void darwin_guest_set_settings(const DarwinGuestSettings *settings) { given = settings; }
+
 static void clear_egress_setting(volatile char *text) {
     for (; text && *text; ++text) *text = 0;
 }
 
 static int configure_egress(Instance *instance) {
-    char *setting = getenv("ELFRUN_EGRESS");
-    char *proxy = getenv("VMIA_PROXY");
-    char *rules = getenv("ELFRUN_DNS");
+    char *setting = given ? NULL : getenv("ELFRUN_EGRESS");
+    char *proxy = given ? NULL : getenv("VMIA_PROXY");
+    const char *rules = given ? given->dns : getenv("ELFRUN_DNS");
     if (setting && proxy) {
         fputs("elfrun: set either ELFRUN_EGRESS or VMIA_PROXY\n", stderr);
         return -1;
@@ -151,16 +157,18 @@ static int configure_egress(Instance *instance) {
     // the core SOCKS5 client sends names to the proxy anyway (fake-ip's, by default).
     if (proxy && !setting && !strncmp(proxy, "socks5h://", 10))
         memmove(proxy + 6, proxy + 7, strlen(proxy + 7) + 1);
-    const char *spec = setting ? setting : proxy;
+    const char *spec = given ? given->egress : setting ? setting : proxy;
     const char *error = kernel_egress_parse(spec, &darwin_egress);
-    clear_egress_setting(setting);
-    clear_egress_setting(proxy);
-    unsetenv("ELFRUN_EGRESS");
-    unsetenv("VMIA_PROXY");
+    if (!given) {
+        clear_egress_setting(setting);
+        clear_egress_setting(proxy);
+        unsetenv("ELFRUN_EGRESS");
+        unsetenv("VMIA_PROXY");
+    }
 
     unsigned line = 0;
     if (!error) error = kernel_egress_set_dns(&darwin_egress, rules, &line);
-    unsetenv("ELFRUN_DNS");
+    if (!given) unsetenv("ELFRUN_DNS");
     if (!error) error = kernel_egress_attach(&darwin_egress, instance->dns_map);
     // The supervisor read the same setting and makes every proxied connection (Instance.dial):
     // the proxy's credentials are its alone.
@@ -420,6 +428,12 @@ static void route_signal(int signal, HostSignalRoute route) {
 // was to stop it. Async-signal-safe.
 static void default_action(int signal) {
     int host = darwin_linux_to_darwin_sig(signal);
+    if (!darwin_host_abilities()->owns_process) {
+        // The host process is not the instance's (an app's): the instance ends with the signal, and
+        // a stop stops nothing, as nothing outside the instance waits for it.
+        if (signal >= 19 && signal <= 22) return; // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU
+        darwin_host_end(128 + signal);
+    }
     if (!host) _exit(128 + signal);
     struct sigaction action = {.sa_handler = SIG_DFL}, previous;
     sigemptyset(&action.sa_mask);
@@ -772,12 +786,14 @@ void darwin_guest_set_checkpointable(void) { checkpointable = 1; }
 
 int darwin_guest_checkpointable(void) { return checkpointable; }
 
-// The worker's standard streams are the guest's; a closed one stays closed.
+// The worker's standard streams, or the ones it gave (darwin_guest_set_settings), are the guest's; a
+// closed one stays closed.
 static int install_standard_streams(void) {
     for (int fd = 0; fd < 3; ++fd) {
-        if (fcntl(fd, F_GETFD) < 0) continue;
+        int host = given ? given->streams[fd] : fd;
+        if (host < 0 || fcntl(host, F_GETFD) < 0) continue;
         GuestFdResource stream;
-        int error = checkpointable ? darwin_standard_file(fd, &stream) : darwin_stream_file(fd, &stream);
+        int error = checkpointable ? darwin_standard_file(host, &stream) : darwin_stream_file(host, &stream);
         if (error || guest_fd_install(&root.files, fd, stream, 0) < 0) return -1;
     }
     return 0;
@@ -1093,6 +1109,10 @@ static int watch_host_child(pid_t host, int32_t guest, uint64_t identity) {
 // once it is set up) and the engine's state made one a fork can copy. In the child, the kqueue
 // and the watches are the parent's: it has no host children.
 static pid_t fork_host_child(sigset_t *mask) {
+    if (!darwin_host_abilities()->create_processes) {
+        errno = ENOSYS;
+        return -1;
+    }
     sigset_t all;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, mask);
@@ -1622,6 +1642,9 @@ static int prepare_fork_poll_descriptions(GuestFdTable *files) {
 // inherits, registers it with the supervisor, which watches its end, and only then lets it go on:
 // the child waits for that before it takes the pid (kernel_process_forked).
 static int64_t fork_guest(KernelTask *caller, const uint64_t args[6]) {
+    // A host that creates no process runs every guest process in this one (darwin_guest_set_inprocess),
+    // and never comes here; without that, it has no fork to give.
+    if (!darwin_host_abilities()->create_processes) return -LINUX_ENOSYS;
     uint64_t flags = args[0];
     int32_t pid = (int32_t)args[5];
     KernelProcessTable *table = &shared_instance.processes;
@@ -1723,6 +1746,7 @@ static void become_inline_exec_worker(KernelTask *caller, int32_t guest) {
 // The guest has resolved execve in its old image. A native child waits behind
 // a gate while the parent binds the existing guest PID to its host PID.
 static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *installed) {
+    if (!darwin_host_abilities()->create_processes) return -LINUX_ENOSYS; // as fork_guest
     int32_t guest = caller->process->pid;
     int error = prepare_fork_poll_descriptions(files->table);
     if (error) return error;
@@ -1786,6 +1810,8 @@ static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *ins
     close(ready[0]);
     return host;
 }
+
+void darwin_guest_terminal_signal(int signal) { kernel_signal_from_terminal(&root.process, 0, signal); }
 
 void darwin_guest_on_exit(int status) {
     kernel_builtin_exit(&vfs);

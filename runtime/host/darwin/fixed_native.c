@@ -16,6 +16,7 @@
 #include "checkpoint_channel.h"
 #include "window_memory.h"
 #include "guest_futex.h"
+#include "host_abilities.h"
 #include "jit_publish.h"
 #include "process.h"
 #include "shadow_share.h"
@@ -567,7 +568,7 @@ static void fatal_guest_stop(uint64_t guest_pc, uint64_t fault_addr, int linux_s
         end_alone(state, linux_sig);
     }
     report_stats();
-    _exit(128 + linux_sig);
+    darwin_host_end(128 + linux_sig);
 }
 
 static int64_t fn_affinity(const GuestMemory *memory, const uint64_t args[6]) {
@@ -667,7 +668,7 @@ static DarwinThread *find_thread_by_tid_locked(int32_t tid) {
 // The host thread runs the guest thread on its own alternate stack, for the host's handlers.
 static void enter_thread(DarwinThread *st) {
     stack_t alt = {.ss_sp = st->signal_stack, .ss_size = FN_SIGNAL_STACK_SIZE};
-    if (sigaltstack(&alt, NULL)) _exit(125);
+    if (sigaltstack(&alt, NULL)) darwin_host_end(125);
     darwin_guest_thread_enter(&st->thread);
 }
 
@@ -688,7 +689,7 @@ static void *fn_thread_start(void *opaque) {
     uintptr_t shadow = aarch64_shadow_enter_locked(self->shadow, &st->arch, st->start_pc);
     pthread_mutex_unlock(engine.lock);
     if (!shadow) fatal_guest_stop(st->start_pc, st->start_pc, SIGSEGV, "invalid thread start PC");
-    pthread_jit_write_protect_np(1);
+    darwin_jit_write_protect(1);
     aarch64_shadow_enter_asm(&st->arch, shadow);
 }
 
@@ -744,7 +745,7 @@ static int64_t fn_clone_thread(DarwinThread *parent, uint64_t next_pc, const Ker
 static _Noreturn void terminate_by_signal(int signal) {
     report_stats();
     darwin_guest_process()->host->proc->default_action(signal);
-    _exit(128 + signal);
+    darwin_host_end(128 + signal);
 }
 
 static const uint64_t inline_vfork_resources = KERNEL_CLONE_FS | KERNEL_CLONE_FILES;
@@ -858,7 +859,7 @@ static _Noreturn void exit_thread(DarwinThread *state, int status) {
     if (last && !ends_alone(task->process)) {
         darwin_guest_on_exit(status);
         report_stats();
-        _exit(status);
+        darwin_host_end(status);
     }
     darwin_guest_thread_detach(&state->thread);
     // The first thread's storage is core's first task of the process until the process goes.
@@ -1081,7 +1082,7 @@ syscall_exit:
         uintptr_t shadow = aarch64_shadow_enter_locked(self->shadow, arch_state, entry);
         pthread_mutex_unlock(engine.lock);
         if (!shadow) fatal_guest_stop(entry, entry, SIGSEGV, "invalid exec entry PC");
-        pthread_jit_write_protect_np(1);
+        darwin_jit_write_protect(1);
         return shadow;
     }
 
@@ -1099,7 +1100,7 @@ syscall_exit:
         if (result.exited == GUEST_EXIT_PROCESS) {
             darwin_guest_on_exit(status);
             report_stats();
-            _exit(status);
+            darwin_host_end(status);
         }
         exit_thread(state, status);
     }
@@ -1328,10 +1329,10 @@ static const ShadowSharedBanks *shared_banks_start(const DarwinGuestSpace *space
 
 static void patch_code(uint32_t *site, uint32_t instruction) {
     if (darwin_shared_patch(&shared_banks, site, instruction)) return;
-    pthread_jit_write_protect_np(0);
+    darwin_jit_write_protect(0);
     __atomic_store_n(site, instruction, __ATOMIC_RELEASE);
     sys_icache_invalidate(site, sizeof(uint32_t));
-    pthread_jit_write_protect_np(1);
+    darwin_jit_write_protect(1);
 }
 
 // The process whose engine a host thread works in outside its own process (the end of another), or
@@ -1413,6 +1414,21 @@ static int start_engine(DarwinGuestSpace *space, pthread_mutex_t *lock, int diag
     engine.watch_enabled = !watch_env || strcmp(watch_env, "0") != 0;
     shadow_host.watch = engine.watch_enabled;
     shadow_host.ended = end_at_safe_point;
+    // A host that cannot generate code (host_abilities.h; iOS, or macOS without allow-jit) gives
+    // the engine no code to allocate, write or patch: the one place the engine learns it
+    // (refactor/32-no-jit.md, section 4.1), which will select the threaded tier. Until the engine
+    // has that tier, such a host runs no guest.
+    if (!darwin_host_abilities()->generate_code) {
+        shadow_host.allocate_code = NULL;
+        shadow_host.release_code = NULL;
+        shadow_host.write_code = NULL;
+        shadow_host.patch_code = NULL;
+    }
+    if (!shadow_host.allocate_code) {
+        dprintf(diagnostic_fd, "elfrun: this host cannot generate code, and the engine has no tier that runs "
+                               "without (refactor/32-no-jit.md)\n");
+        return 125;
+    }
     // The instance's shared banks, one set for the host process: every guest process's engine
     // starts with them (init_host copies shadow_host).
     shadow_host.shared = shared_banks_start(space);
@@ -1437,9 +1453,9 @@ static _Noreturn void run_main(DarwinThread *thread, uint64_t pc) {
     pthread_mutex_unlock(engine.lock);
     if (!shadow) {
         dprintf(engine.diagnostic_fd, "elfrun: cannot translate continuation %#llx\n", (unsigned long long)pc);
-        _exit(125);
+        darwin_host_end(125);
     }
-    pthread_jit_write_protect_np(1);
+    darwin_jit_write_protect(1);
     aarch64_shadow_enter_asm(&thread->arch, shadow);
 }
 
@@ -1493,7 +1509,7 @@ static void capture_checkpoint(int image) {
                      strerror(stream_error ? stream_error : (int)status));
         } else {
             // The launcher synced its image before agreeing to publish it.
-            if (checkpoint_published()) _exit(0);
+            if (checkpoint_published()) darwin_host_end(0);
             snprintf(save.message, sizeof(save.message), "publication was not confirmed, guest resumed");
         }
     }

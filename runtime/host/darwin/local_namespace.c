@@ -19,8 +19,14 @@ struct LocalName {
     char guest[];
 };
 
-int local_namespace_init(LocalNamespace *local) {
-    *local = (LocalNamespace){.directory = "/tmp/elfrun-sockets.XXXXXX"};
+int local_namespace_init(LocalNamespace *local, const char *base) {
+    *local = (LocalNamespace){0};
+    int length = snprintf(local->directory, sizeof(local->directory), "%s/elfrun-sockets.XXXXXX", base ? base : "/tmp");
+    if (length < 0 || (size_t)length >= sizeof(local->directory)) {
+        local->directory[0] = 0;
+        errno = ENAMETOOLONG;
+        return -1;
+    }
     return mkdtemp(local->directory) ? 0 : -1;
 }
 

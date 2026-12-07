@@ -669,7 +669,7 @@ fork 加 exec 现在比宿主 fork 快；子 shell 还慢约 20%：子进程的�
 5. 窗口模式下已有、和本节无关的问题（`30a0bfc` 上就有）：`lea disp(%rsp), %rsp` 翻译错，之后的 `pop` 以 #SS 结束（宿主报 SIGBUS）。最小复现是一个静态程序执行 `push $42; sub $8, %rsp; lea 8(%rsp), %rsp; pop %rax`；`/usr/local/bin/python3.13`（BOLT 过的非 PIE 程序，`visit_decref` 里有这条指令）在窗口模式下直接跑就以 SIGBUS 结束，`bash -c 'python3 ...'` 按 PATH 先找到它。`arch/x86_64/window.c` 对 LEA 只特殊处理了 `lea r, [rsp+…]`（r 不是 RSP，`emit_lea_from_rsp`）和 `lea rsp, [r+disp]`（r 不是 RSP，`emit_rsp_fast`），`lea rsp, [rsp+disp]` 落进 `emit_rsp_value` 的通用路径。按契约，基于 RSP 的地址计算在宿主地址上照原样做就对（和 push/pop 一样），所以 `lea rsp, [rsp+disp]`（没有 index）应该原样发出（`X86_WINDOW_PLAIN`）。翻译器的修正另做，并更新 `test_digest`。
 ### 15.9 macOS AArch64（`ELFRUN_WINDOW=chunked`、`=linear`；只编译过）
 
-和 Linux 一样，worker（`worker/darwin_aarch64.c`）只填 `KernelInprocessOps`，流程全在 core（`kernel_inprocess_fork`、`_exec`、`_end`）。开关和 Linux 一样：有窗口就开，`ELFRUN_WINDOW_FORK=host` 还用宿主 fork（启动器把它传给 worker）；能 checkpoint 的或恢复出来的 worker 不开（它们本来就不 fork）。`check_build` 的 B、G 能编译链接；没有在 Mac 上跑过任何一行。
+和 Linux 一样，worker 只填 `KernelInprocessOps`，流程全在 core（`kernel_inprocess_fork`、`_exec`、`_end`）；这几个回调和引擎在内核层眼中的样子在 `host/darwin/aarch64_guest.c`，macOS worker（`worker/darwin_aarch64.c`）和 iOS worker（`worker/ios_aarch64.c`，总是进程内，06-hosts.md 第 6.4 节）共用。开关和 Linux 一样：有窗口就开，`ELFRUN_WINDOW_FORK=host` 还用宿主 fork（启动器把它传给 worker）；能 checkpoint 的或恢复出来的 worker 不开（它们本来就不 fork）。`check_build` 的 B、G 能编译链接；没有在 Mac 上跑过任何一行。
 
 原来按"一个宿主进程一个 guest 进程"写的静态变量，按归属分开：
 
