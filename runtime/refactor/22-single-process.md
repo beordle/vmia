@@ -396,7 +396,7 @@ strace 显示每个新线程在 `gettid` 和 `sigaltstack` 之间有约 221 µs 
 - **内存提供者**（`host/linux/window_memory.c`；macOS 是 `host/darwin/window_memory.c`，预留用 `mach_vm_map`，表页换入用带 `VM_FLAGS_OVERWRITE` 的 `mach_vm_remap`）：一次预留整个窗口（`PROT_NONE`、`MAP_NORESERVE`），guest 的映射用 `MAP_FIXED` 放进去，解除映射时重新预留。建表和落点是两边共用的 `core/mm/guest_window.{h,c}`，宿主只给 `GuestWindowHost` 的几个原语。`GuestMemory` 的固定区间覆盖整个窗口，`guest_memory_data` 就是 `base + g`。
 - **worker**：交给宿主内核的 guest 指针（futex、nanosleep、getrandom 等直通调用）在一处换成宿主地址；线程的 `clear_child_tid` 等记录一律存 guest 地址，用的时候才换算。
 
-x86-64 的翻译器（`arch/x86_64/window.c`）：GS 基址是窗口基址，guest 的内存操作数加 `gs:`；RIP 相对的变成绝对 disp32，超出 disp32 的经寄存器（`X86_WINDOW_FAR`）。RSP 当值读写时用 `rdgsbase`、`not`、`lea` 换算，不动标志位。线程状态改经 FS 的 initial-exec TLS 找（`x86_window_state_offset`）。32 位代码、带 `67` 的串指令和 16 位 `ENTER` 仍然是 SIGILL。
+x86-64 的翻译器（`arch/x86_64/window.c`）：GS 基址是窗口基址，guest 的内存操作数加 `gs:`；RIP 相对的变成绝对 disp32，超出 disp32 的经寄存器（`X86_WINDOW_FAR`）。RSP 当值读写时用 `rdgsbase`、`not`、`lea` 换算，不动标志位。RSP 对自己的 64 位算术（`add/sub/and rsp`、`lea rsp,[rsp+index+disp]`）直接在宿主地址上做；更窄的形式（`add esp,8`、`lea esp,[rsp+8]`、`lea rsp,[esp+8]`）会截掉宿主地址的高位，改为在借用寄存器里对 guest 的 RSP 做，再设回 RSP。（原来 `lea rsp,[rsp+disp]` 走了"用值设 RSP"的路：借用寄存器装 guest 的 RSP，但 LEA 的基址仍是宿主的 RSP，结果是宿主地址又加了一次基址，栈指针落到窗口外，bash 直接 exec python3 时 SIGBUS。）线程状态改经 FS 的 initial-exec TLS 找（`x86_window_state_offset`）。32 位代码、带 `67` 的串指令和 16 位 `ENTER` 仍然是 SIGILL。
 
 现在能在窗口里跑的：静态和动态链接的程序（glibc 的 stdio、ld.so 的惰性绑定）、bash（管道、子 shell、后台任务）、python3。`tests/linux` 的 shadow 部分整体在 `ELFRUN_WINDOW=1` 下跑，失败的只剩窗口的固有限制。fork 和 vfork 子进程的 execve 在窗口模式下留在同一个宿主进程里（第 15 节）：一个宿主进程里同时跑多个 guest 进程。`ELFRUN_WINDOW_FORK=host` 还用宿主 fork，用来对比。
 

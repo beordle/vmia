@@ -12,9 +12,12 @@
 //     which accesses nothing, stays as it is.
 //   - RSP holds the host address of the guest's stack pointer (arch/window.h): where an instruction
 //     reads it as a value or sets it from one, RSP and the base are converted with rdgsbase, NOT and
-//     LEA, which touch no flags. Arithmetic on RSP itself (sub rsp, imm; and rsp, -16) runs on the
-//     host address: its result is right, its flags those of the host address, which the guest does
-//     not read (not checked).
+//     LEA, which touch no flags. Arithmetic on RSP itself with 64-bit operands (sub rsp, imm;
+//     and rsp, -16; lea rsp, [rsp + index + disp]) runs on the host address: its result is right,
+//     its flags those of the host address, which the guest does not read (not checked). A narrower
+//     one (add esp, 8; lea esp, [rsp + 8]; lea rsp, [esp + 8]) would cut the host address: it runs
+//     on the guest's RSP in a borrowed register, from which RSP is set again, as does LEA into RSP
+//     from another base. LEA from RSP into another register reads RSP as a value (the guest's).
 //   - A string instruction addresses ES:RDI, which takes no prefix: RDI is a host address while it
 //     runs, and the guest's again after.
 //   - 32-bit code, a string instruction with 32-bit addresses (67: EDI cannot hold the host address

@@ -303,10 +303,13 @@ static X86WindowResult emit_with_window(X86Emit *e, const unsigned char *bytes, 
 // ---- RSP as a value ------------------------------------------------------------------------------
 
 // Whether the instruction changes RSP in place in a way the host address keeps right: ADD, SUB, ADC
-// and SBB (with an immediate or another register), INC and DEC, and AND with a mask whose high bits
-// are set (the window's base is aligned well above any such mask's low bits).
+// and SBB (with an immediate or another register), INC and DEC, AND with a mask whose high bits
+// are set (the window's base is aligned well above any such mask's low bits), and LEA from RSP
+// itself with a displacement or an index. Only with 64-bit operands (and, for LEA, addresses): a
+// narrower one would cut the host's address, not the guest's.
 static int arithmetic_in_place(const X86Decoded *d, const unsigned char *raw, unsigned fields) {
-    if (d->has_vex || d->map != 0) return 0;
+    if (d->has_vex || d->map != 0 || !(d->ext & 8u) || d->has_66) return 0;
+    if (d->opcode == 0x8du) return fields == FIELD_REG && !d->has_67 && mem_base(d) == RSP;
     uint8_t op = d->opcode;
     unsigned digit = modrm_reg(d) & 7u;
     if (fields == FIELD_RM && (op == 0x81u || op == 0x83u)) {
@@ -391,15 +394,24 @@ static X86WindowResult emit_rsp_value(X86Emit *e, const unsigned char *raw, cons
     uint8_t op = d->opcode;
     int is_push = !d->has_vex && d->map == 0 && (op == 0x54u || (op == 0xffu && (modrm_reg(d) & 7u) == 6u));
     int is_pop = !d->has_vex && d->map == 0 && (op == 0x5cu || (op == 0x8fu && (modrm_reg(d) & 7u) == 0u));
+    // LEA into RSP from RSP (one that arithmetic_in_place leaves: of another size): its base is the
+    // guest's RSP as well, tmp in the SIB's base. Not rbp or r13, which without a displacement (mod
+    // 00) would name none.
+    int lea_from_rsp = !d->has_vex && d->map == 0 && op == 0x8du && mem_base(d) == RSP;
     uint32_t avoid = named_gprs(d) | 1u << RSP;
     if (fields & FIELD_OPCODE) avoid |= 1u << opcode_reg(d);
     if (is_register_rm(d)) avoid |= 1u << rm_reg(d);
+    if (lea_from_rsp && (d->modrm >> 6) == 0) avoid |= 1u << 5 | 1u << 13;
     int wide = can_use_r8_r15(d);
     unsigned tmp = pick_free_tmp(avoid, wide);
     unsigned tmp2 = pick_free_tmp(avoid | 1u << tmp, 1);
     unsigned char bytes[MAX_INSN];
     memcpy(bytes, raw, d->len);
     substitute(bytes, d, fields, tmp);
+    if (lea_from_rsp) {
+        bytes[d->modrm_pos + 1] = (unsigned char)((d->sib & ~7u) | (tmp & 7u));
+        if (d->has_rex) bytes[d->opcode_pos - 1] = (unsigned char)((bytes[d->opcode_pos - 1] & ~1u) | tmp >> 3);
+    }
     int memory = guest_memory_operand(d);
     if (memory && chunked(e)) return emit_rsp_memory_chunked(e, bytes, d, fields, tmp, guest_next_rip);
 
@@ -461,7 +473,7 @@ static int emit_rsp_fast(X86Emit *e, const unsigned char *raw, const X86Decoded 
         }
         return 0;
     }
-    if (op == 0x8du && !d->has_sib && !d->is_rip_rel) {
+    if (op == 0x8du && !d->has_sib && !d->is_rip_rel && !d->has_67) { // 64-bit addresses only
         int32_t disp = d->disp_size == 1 ? (int8_t)raw[d->disp_pos] : 0;
         if (d->disp_size == 4) memcpy(&disp, raw + d->disp_pos, 4);
         unsigned base = (unsigned)mem_base(d);
@@ -476,11 +488,13 @@ static int emit_rsp_fast(X86Emit *e, const unsigned char *raw, const X86Decoded 
 static int emit_lea_based(X86Emit *e, const unsigned char *raw, const X86Decoded *d, unsigned reg);
 
 // LEA based on RSP computes from the guest's stack pointer: reg = the guest's RSP, then the LEA with
-// reg as its base. 0 when it cannot (reg is the index; reg is RSP itself, which runs as it is).
+// reg as its base; or through a borrowed register where reg is the index or the LEA is 16-bit. 0
+// when it cannot. (reg is not RSP: that one is arithmetic_in_place's, or emit_rsp_value's.)
 static int emit_lea_from_rsp(X86Emit *e, const unsigned char *raw, const X86Decoded *d) {
     unsigned reg = modrm_reg(d);
     unsigned index = ((d->sib >> 3) & 7u) | (d->ext & 2u) << 2;
-    if (index != RSP && index == reg) {
+    // reg is the index, or the LEA writes only its low 16 bits (the rest must stay reg's own).
+    if ((index != RSP && index == reg) || d->has_66) {
         // The guest's RSP in a borrowed register, the LEA with that as its base, and the register back.
         unsigned tmp = pick_free_tmp(named_gprs(d), can_use_r8_r15(d));
         emit_rsp_slot(e, 0x89u, tmp, SLOT0);
