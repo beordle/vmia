@@ -1,4 +1,5 @@
 #include "shadow_emit.h"
+#include "decode.h"
 #include "insn_isa.h"
 
 #include <stdlib.h>
@@ -8,7 +9,6 @@ enum {
     FN_LOW_WINDOW = UINT64_C(1) << 32,
     FN_MAX_STUBS = FN_CODE_WORDS + 1,
     FN_NOP = 0xd503201fu,
-    FN_LINUX_SVC = 0xd4000001u,
     FN_BR_X26 = 0xd61f0340u,
     FN_RET_X26 = 0xd65f0340u,
 };
@@ -215,28 +215,7 @@ static uint32_t adr_x16(const EmitCtx *c, size_t at) {
     return 0x10000000u | (imm & 3u) << 29 | (imm >> 2) << 5 | 16u;
 }
 
-static int64_t sign_ext(uint64_t val, unsigned bits) {
-    uint64_t sign = UINT64_C(1) << (bits - 1);
-    return (int64_t)((val ^ sign) - sign);
-}
-
-enum { RU_NONE = 0, RU_READ = 1, RU_WRITE = 2, RU_RW = 3 };
-
-typedef struct {
-    unsigned shift;
-    unsigned reg;
-    unsigned access;
-} RegField;
-
-typedef struct {
-    RegField fields[4];
-    unsigned count;
-} RegPlan;
-
-static void plan_add(RegPlan *p, unsigned shift, unsigned reg, unsigned access) {
-    if (reg == 31 || !access) return;
-    p->fields[p->count++] = (RegField){shift, reg, access};
-}
+static int64_t sign_ext(uint64_t val, unsigned bits) { return aarch64_sign_extend(val, bits); }
 
 typedef struct {
     unsigned vreg;
@@ -1030,29 +1009,7 @@ static void emit_window_single(EmitCtx *c, uint32_t insn, unsigned base, int64_t
     emit(c, window_reg_offset(c, insn, 26));
 }
 
-// The bytes an LD1..LD4, ST1..ST4 or LDnR (multiple or single structures) transfers, which its
-// post-index with no register adds; 0 for an encoding that does not exist.
-static unsigned struct_bytes(uint32_t insn) {
-    if (!(insn & 1u << 24)) {
-        static const unsigned char registers[16] = {4, 0, 4, 0, 3, 0, 3, 1, 2, 0, 2};
-        return registers[(insn >> 12) & 15u] * (insn & 1u << 30 ? 16u : 8u);
-    }
-    unsigned elements = ((insn >> 13) & 1u) << 1 | ((insn >> 21) & 1u);
-    unsigned scale = (insn >> 14) & 3u, size = (insn >> 10) & 3u;
-    if (scale == 3) scale = size; // LDnR
-    else if (scale == 2 && (size & 1u)) scale = 3;
-    return (elements + 1) << scale;
-}
-
-typedef enum {
-    WINDOW_UNSIGNED, // LDR, STR and their kinds, an unsigned offset
-    WINDOW_IMM9,     // LDUR, LDTR and the pre- and post-indexed LDR, STR (bits 11:10)
-    WINDOW_REGISTER, // LDR, STR, a register offset
-    WINDOW_PAIR,     // LDP, STP, LDNP, STNP, LDPSW
-    WINDOW_RCPC,     // LDAPUR, STLUR
-    WINDOW_STRUCT,   // LD1..LD4, ST1..ST4, LDnR
-    WINDOW_PLAIN,    // the rest: [Xn] alone (exclusives, acquire and release, atomics)
-} WindowForm;
+static unsigned struct_bytes(uint32_t insn) { return aarch64_struct_bytes(insn); }
 
 // A guest instruction that accesses guest memory at [Xn], in a window.
 static void emit_window_mem(EmitCtx *c, uint32_t insn, const RegPlan *plan, WindowForm form, uint64_t pc) {
@@ -1360,509 +1317,210 @@ static void emit_lse(EmitCtx *c, uint32_t insn) {
     lse_temps_restore(c, &t);
 }
 
-static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
-    // The guest's instruction set (insn_isa.h): only for a named baseline.
-    if (c->isa && c->isa->enforced) {
-        GuestIsaRequirement requirement = aarch64_isa_requirement(insn);
-        switch (guest_isa_action(c->isa, &requirement)) {
-        case GUEST_ISA_FORBID: emit_trap_insn(c, pc, FN_TRAP_ILLEGAL); return;
-        case GUEST_ISA_LEGACY: emit(c, FN_NOP); return; // a hint the guest's CPU does not have
-        case GUEST_ISA_EMULATE: emit_lse(c, insn); return;
-        case GUEST_ISA_RUN: break;
-        }
-    }
-    unsigned op0 = (insn >> 25) & 0xfu;
-    unsigned rd = insn & 31u;
-    unsigned rn = (insn >> 5) & 31u;
-    unsigned ra = (insn >> 10) & 31u;
-    unsigned rm = (insn >> 16) & 31u;
-    RegPlan plan = {.count = 0};
+// A direct branch, conditional or not, to an instruction of the page (patch_intra_branches).
+static void emit_intra(EmitCtx *c, uint64_t target, uint32_t orig_insn, int kind) {
+    c->intra[c->intra_count++] = (IntraFixup){
+        .branch_word_idx = (uint32_t)c->len,
+        .target_guest_word = (uint32_t)((target - c->guest_page) / 4),
+        .orig_insn = orig_insn, .kind = kind,
+    };
+    emit(c, FN_NOP);
+}
 
-    // Group A: Data Processing -- Immediate (op0 = 100x)
-    if ((op0 & 0xeu) == 0x8u) {
-        if ((insn & 0x1f000000u) == 0x10000000u) {
-            if (rd == 31) return;
-            uint32_t imm = (((insn >> 5) & 0x7ffffu) << 2) | ((insn >> 29) & 3u);
-            int64_t off = sign_ext(imm, 21);
-            uint64_t addr = (insn & 0x80000000u) ? ((pc & ~(uint64_t)4095u) + (uint64_t)(off * 4096))
-                                                 : (pc + (uint64_t)off);
-            int slot = vreg_slot(rd);
-            if (slot >= 0) {
-                emit_mov_imm64(c, 26, addr);
-                emit(c, str_x28(26, (unsigned)slot * 8));
-            } else {
-                emit_mov_imm64(c, rd, addr);
-            }
-            return;
-        }
-        if ((insn & 0x1f000000u) == 0x11000000u || (insn & 0x1f800000u) == 0x12000000u) {
-            plan_add(&plan, 0, rd, RU_WRITE);
-            plan_add(&plan, 5, rn, RU_READ);
-            // ADD, SUB (immediate) and the logical immediates (not ADDG, SUBG) with SP, in a window
-            int logical = (insn & 0x1f800000u) == 0x12000000u;
-            if (c->window && ((insn & 0x1f800000u) == 0x11000000u || logical) &&
-                emit_window_sp(c, insn, &plan, logical, pc))
-                return;
-            emit_wrapped_plain(c, insn, &plan);
-            return;
-        }
-        if ((insn & 0x1f800000u) == 0x12800000u) {
-            unsigned opc = (insn >> 29) & 3u;
-            plan_add(&plan, 0, rd, opc == 3u ? RU_RW : RU_WRITE);
-            emit_wrapped_plain(c, insn, &plan);
-            return;
-        }
-        if ((insn & 0x1f800000u) == 0x13000000u) {
-            unsigned opc = (insn >> 29) & 3u;
-            plan_add(&plan, 0, rd, opc == 1u ? RU_RW : RU_WRITE);
-            plan_add(&plan, 5, rn, RU_READ);
-            emit_wrapped_plain(c, insn, &plan);
-            return;
-        }
-        if ((insn & 0x1f800000u) == 0x13800000u) {
-            plan_add(&plan, 0, rd, RU_WRITE);
-            plan_add(&plan, 5, rn, RU_READ);
-            plan_add(&plan, 16, rm, RU_READ);
-            emit_wrapped_plain(c, insn, &plan);
-            return;
-        }
-        emit(c, insn);
-        return;
+// Guest register x<rd> = `value` (not the zero register).
+static void emit_value_to(EmitCtx *c, unsigned rd, uint64_t value) {
+    int slot = vreg_slot(rd);
+    if (slot >= 0) {
+        emit_mov_imm64(c, 26, value);
+        emit(c, str_x28(26, (unsigned)slot * 8));
+    } else {
+        emit_mov_imm64(c, rd, value);
     }
+}
 
-    // Group B: Branches, Exception Generating, System (op0 = 101x)
-    if ((op0 & 0xeu) == 0xau) {
-        if ((insn & 0x7c000000u) == 0x14000000u) {
-            uint64_t target = pc + (uint64_t)(sign_ext(insn & 0x03ffffffu, 26) * 4);
-            if (insn & 0x80000000u) { // BL
-                add_site(c, SITE_BL, pc, (TargetSrc){.slot = -1}, target);
-                return;
-            }
-            if (target - c->guest_page < FN_CODE_SIZE) {
-                c->intra[c->intra_count++] = (IntraFixup){
-                    .branch_word_idx = (uint32_t)c->len,
-                    .target_guest_word = (uint32_t)((target - c->guest_page) / 4),
-                    .orig_insn = insn, .kind = 0,
-                };
-                emit(c, FN_NOP);
-            } else {
-                emit_cross_branch_stub_ref(c, target);
-            }
-            return;
-        }
-        if ((insn & 0xff000000u) == 0x54000000u) { // B.cond, BC.cond
-            uint64_t target = pc + (uint64_t)(sign_ext((insn >> 5) & 0x7ffffu, 19) * 4);
-            if (target - c->guest_page < FN_CODE_SIZE) {
-                c->intra[c->intra_count++] = (IntraFixup){
-                    .branch_word_idx = (uint32_t)c->len,
-                    .target_guest_word = (uint32_t)((target - c->guest_page) / 4),
-                    .orig_insn = insn, .kind = 1,
-                };
-                emit(c, FN_NOP);
-            } else {
-                // AL and NV are both always true in A64. Only a predicate
-                // with a real inverse can skip the cross-block jump.
-                if ((insn & 0x0eu) != 0x0eu) {
-                    uint32_t inv = (insn & 0xff00001fu) ^ 1u;
-                    emit(c, inv | (2u << 5));
-                }
-                emit_cross_branch_stub_ref(c, target);
-            }
-            return;
-        }
-        if ((insn & 0x7e000000u) == 0x34000000u) {
-            uint64_t target = pc + (uint64_t)(sign_ext((insn >> 5) & 0x7ffffu, 19) * 4);
-            uint32_t test_insn = insn;
-            int slot = vreg_slot(rd);
-            if (slot >= 0) {
-                emit(c, ldr_x28(26, (unsigned)slot * 8));
-                test_insn = (insn & ~31u) | 26u;
-            }
-            if (target - c->guest_page < FN_CODE_SIZE) {
-                c->intra[c->intra_count++] = (IntraFixup){
-                    .branch_word_idx = (uint32_t)c->len,
-                    .target_guest_word = (uint32_t)((target - c->guest_page) / 4),
-                    .orig_insn = test_insn, .kind = 2,
-                };
-                emit(c, FN_NOP);
-            } else {
-                uint32_t inv = (test_insn & 0xff00001fu) ^ (1u << 24);
-                emit(c, inv | (2u << 5));
-                emit_cross_branch_stub_ref(c, target);
-            }
-            return;
-        }
-        if ((insn & 0x7e000000u) == 0x36000000u) {
-            uint64_t target = pc + (uint64_t)(sign_ext((insn >> 5) & 0x3fffu, 14) * 4);
-            uint32_t test_insn = insn;
-            int slot = vreg_slot(rd);
-            if (slot >= 0) {
-                emit(c, ldr_x28(26, (unsigned)slot * 8));
-                test_insn = (insn & ~31u) | 26u;
-            }
-            if (target - c->guest_page < FN_CODE_SIZE) {
-                // Two words: the TBZ itself and a NOP where it reaches its target, as it nearly
-                // always does, else the inverted TBZ over a B (patch_intra_branches).
-                c->intra[c->intra_count++] = (IntraFixup){
-                    .branch_word_idx = (uint32_t)c->len,
-                    .target_guest_word = (uint32_t)((target - c->guest_page) / 4),
-                    .orig_insn = test_insn, .kind = 3,
-                };
-                emit(c, FN_NOP);
-                emit(c, FN_NOP);
-            } else {
-                emit(c, ((test_insn & 0xfff8001fu) ^ (1u << 24)) | (2u << 5));
-                emit_cross_branch_stub_ref(c, target);
-            }
-            return;
-        }
-        uint32_t ind = insn & 0xfffffc1fu;
-        if (ind == 0xd61f0000u || ind == 0xd63f0000u || ind == 0xd65f0000u) { // BR, BLR, RET
-            int slot = vreg_slot(rn);
-            TargetSrc target = {.reg = rn, .slot = slot >= 0 ? slot * 8 : -1};
-            int kind = ind == 0xd61f0000u ? SITE_BR : ind == 0xd63f0000u ? SITE_BLR : SITE_RET;
-            if (kind == SITE_BLR && rn == 30) { // the `bl` takes x30
-                emit(c, str_x28(30, FN_BRANCH_TARGET));
-                target.slot = FN_BRANCH_TARGET;
-            }
-            add_site(c, kind, pc, target, 0);
-            return;
-        }
-        if ((insn & 0xffe0001fu) == 0xd4000001u) {
-            if (insn == FN_LINUX_SVC) {
-                add_site(c, SITE_SVC, pc, (TargetSrc){.slot = -1}, 0);
-            } else {
-                emit_trap_insn(c, pc, FN_TRAP_RAW_SVC);
-            }
-            return;
-        }
-        if ((insn & 0xffe0001fu) == 0xd4200000u || (insn & 0xffe0001fu) == 0xd4400000u) {
-            emit_trap_insn(c, pc, FN_TRAP_BRK);
-            return;
-        }
-        if ((insn & 0xffc00000u) == 0xd5000000u) {
-            uint32_t sysop = insn & ~31u;
-            // DSB (SSBB and PSSBB among them) and ISB (Cache maintenance).
-            uint32_t barrier = insn & 0xfffff0ffu;
-            if (barrier == 0xd503309fu || barrier == 0xd50330dfu) {
-                emit_barrier(c, insn, pc, barrier == 0xd50330dfu);
-                return;
-            }
-            if (sysop == 0xd53bd040u) {
-                if (rd == 31) return;
-                int slot = vreg_slot(rd);
-                if (slot >= 0) {
-                    emit(c, ldr_x28(26, FN_TLS));
-                    emit(c, str_x28(26, (unsigned)slot * 8));
-                } else {
-                    emit(c, ldr_x28(rd, FN_TLS));
-                }
-                return;
-            }
-            if (sysop == 0xd51bd040u) {
-                if (rd == 31) {
-                    emit(c, str_x28(31, FN_TLS));
-                    return;
-                }
-                int slot = vreg_slot(rd);
-                if (slot >= 0) {
-                    emit(c, ldr_x28(26, (unsigned)slot * 8));
-                    emit(c, str_x28(26, FN_TLS));
-                } else {
-                    emit(c, str_x28(rd, FN_TLS));
-                }
-                return;
-            }
-            if (sysop == 0xd53b0020u) {
-                if (rd == 31) return;
-                int slot = vreg_slot(rd);
-                if (slot >= 0) {
-                    emit_mov_imm64(c, 26, FN_CTR_EL0);
-                    emit(c, str_x28(26, (unsigned)slot * 8));
-                } else {
-                    emit_mov_imm64(c, rd, FN_CTR_EL0);
-                }
-                return;
-            }
-            // The CPU ID registers Linux lets user code read (S3_0_C0_C{0..7}_{0..7}), which
-            // would trap with SIGILL in user mode on Darwin / Windows ARM64: they read what the
-            // guest's CPU model says (abi/cpu_model.h), as AT_HWCAP does.
-            uint64_t id_val;
-            if (!guest_cpu_aarch64_id_register(c->cpu, sysop, &id_val)) {
-                if (rd == 31) return;
-                int slot = vreg_slot(rd);
-                if (slot >= 0) {
-                    emit_mov_imm64(c, 26, id_val);
-                    emit(c, str_x28(26, (unsigned)slot * 8));
-                } else {
-                    emit_mov_imm64(c, rd, id_val);
-                }
-                return;
-            }
-            if (sysop == 0xd50b7520u) { // IC IVAU (Cache maintenance)
-                emit_ic_ivau(c, rd);
-                return;
-            }
-            // DC CVAU, CIVAC, CVAC, CVAP, CVADP: the host's caches are the host's.
-            if (sysop == 0xd50b7b20u || sysop == 0xd50b7e20u ||
-                sysop == 0xd50b7a20u || sysop == 0xd50b7c20u || sysop == 0xd50b7d20u) {
-                emit(c, FN_NOP);
-                return;
-            }
-            if (sysop == 0xd50b7420u) {
-                int slot = vreg_slot(rd);
-                if (slot >= 0) emit(c, ldr_x28(26, (unsigned)slot * 8));
-                else if (rd == 31) emit_mov_imm64(c, 26, 0);
-                else emit(c, mov_reg64(26, rd));
-                if (c->redirect_low_window) {
-                    emit(c, str_x28(9, FN_SCRATCH3));
-                    emit(c, 0xd360ff49u);
-                    emit(c, 0xb5000049u);
-                    emit(c, 0x8b1b035au);
-                    emit(c, ldr_x28(9, FN_SCRATCH3));
-                }
-                if (window_chunked(c)) {
-                    emit(c, str_x28(9, FN_SCRATCH3));
-                    emit_chunk_delta(c, 9, 26);
-                    emit(c, add_x26(26, 9));
-                    emit(c, ldr_x28(9, FN_SCRATCH3));
-                } else if (c->window) {
-                    emit(c, window_host_x26(c, 26));
-                }
-                emit(c, 0xd50b743au); // dc zva, x26
-                return;
-            }
-            if ((insn & 0xfff00000u) == 0xd5300000u) {
-                plan_add(&plan, 0, rd, RU_WRITE);
-                emit_wrapped_plain(c, insn, &plan);
-                return;
-            }
-            if ((insn & 0xfff00000u) == 0xd5100000u) {
-                plan_add(&plan, 0, rd, RU_READ);
-                emit_wrapped_plain(c, insn, &plan);
-                return;
-            }
-            emit(c, insn);
-            return;
-        }
-        emit(c, insn);
-        return;
+// An LDR literal (not PRFM) from guest address d->address.
+static void emit_literal(EmitCtx *c, const AArch64Decoded *d) {
+    uint32_t insn = d->insn;
+    unsigned rd = d->rd;
+    unsigned vec = (insn >> 26) & 1u;
+    unsigned opc = insn >> 30;
+    uint64_t gaddr = d->address;
+    uint64_t haddr = (c->redirect_low_window && gaddr < FN_LOW_WINDOW) ? (gaddr + c->fixed_bias) : gaddr;
+    static const uint32_t lit_ldr[2][4] = {
+        {0xb9400000u, 0xf9400000u, 0xb9800000u, 0},
+        {0xbd400000u, 0xfd400000u, 0x3dc00000u, 0},
+    };
+    uint32_t ldr_op = lit_ldr[vec][opc];
+    if (window_chunked(c)) { // x26 = its host address, with x9 borrowed for the guest's
+        emit(c, str_x28(9, FN_SCRATCH3));
+        emit_mov_imm64(c, 9, gaddr);
+        emit_chunk_delta(c, 26, 9);
+        emit(c, add_x26(26, 9));
+        emit(c, ldr_x28(9, FN_SCRATCH3));
+        ldr_op |= 26u << 5;
+    } else if (c->window) { // through x27, from the literal's guest address
+        emit_mov_imm64(c, 26, gaddr);
+        ldr_op = window_reg_offset(c, ldr_op, 26);
     }
-
-    // Group C: Data Processing -- Register (op0 = x101)
-    if ((op0 & 0x7u) == 0x5u) {
-        if ((insn & 0x1fe00c10u) == 0x1a400000u) {
-            plan_add(&plan, 5, rn, RU_READ);
-            plan_add(&plan, 16, rm, RU_READ);
-        } else if ((insn & 0x1fe00c10u) == 0x1a400800u) {
-            plan_add(&plan, 5, rn, RU_READ);
-        } else if ((insn & 0x5fe00000u) == 0x5ac00000u) {
-            plan_add(&plan, 0, rd, RU_WRITE);
-            plan_add(&plan, 5, rn, RU_READ);
-        } else if ((insn & 0x1f000000u) == 0x1b000000u) {
-            plan_add(&plan, 0, rd, RU_WRITE);
-            plan_add(&plan, 5, rn, RU_READ);
-            plan_add(&plan, 10, ra, RU_READ);
-            plan_add(&plan, 16, rm, RU_READ);
+    if (c->window) {
+        int slot = vec ? -1 : vreg_slot(rd);
+        if (slot >= 0) {
+            emit(c, ldr_op | 26u);
+            emit(c, str_x28(26, (unsigned)slot * 8));
         } else {
-            plan_add(&plan, 0, rd, RU_WRITE);
-            plan_add(&plan, 5, rn, RU_READ);
-            plan_add(&plan, 16, rm, RU_READ);
-            // ADD, SUB (extended register) with SP, in a window
-            if (c->window && (insn & 0x1f200000u) == 0x0b200000u && emit_window_sp(c, insn, &plan, 0, pc)) return;
+            emit(c, ldr_op | rd);
         }
-        emit_wrapped_plain(c, insn, &plan);
         return;
     }
+    emit_mov_imm64(c, 26, haddr);
+    if (!vec) {
+        int slot = vreg_slot(rd);
+        if (slot >= 0) {
+            emit(c, ldr_op | (26u << 5) | 26u);
+            emit(c, str_x28(26, (unsigned)slot * 8));
+            return;
+        }
+    }
+    emit(c, ldr_op | (26u << 5) | rd);
+}
 
-    // Group D: Data Processing -- Scalar FP & AdvSIMD (op0 = x111)
-    if ((op0 & 0x7u) == 0x7u) {
-        if ((insn & 0x5f20fc00u) == 0x1e200000u) {
-            unsigned opc = (insn >> 16) & 7u;
-            if (opc == 2u || opc == 3u || opc == 7u) plan_add(&plan, 5, rn, RU_READ);
-            else plan_add(&plan, 0, rd, RU_WRITE);
-            emit_wrapped_plain(c, insn, &plan);
-            return;
-        }
-        if ((insn & 0x5f200000u) == 0x1e000000u) {
-            unsigned opc = (insn >> 16) & 7u;
-            if (opc == 2u || opc == 3u) plan_add(&plan, 5, rn, RU_READ);
-            else plan_add(&plan, 0, rd, RU_WRITE);
-            emit_wrapped_plain(c, insn, &plan);
-            return;
-        }
-        // Bit 29 separates vector-to-vector INS from the GPR copies. For
-        // vector INS, bits [14:11] select the source lane, not the opcode.
-        uint32_t copy = insn & 0xbfe0fc00u;
-        if (copy == 0x0e000c00u || copy == 0x0e001c00u) {
-            plan_add(&plan, 5, rn, RU_READ);
-            emit_wrapped_plain(c, insn, &plan);
-            return;
-        }
-        if (copy == 0x0e002c00u || copy == 0x0e003c00u) {
-            plan_add(&plan, 0, rd, RU_WRITE);
-            emit_wrapped_plain(c, insn, &plan);
-            return;
-        }
-        emit(c, insn);
-        return;
+static void emit_dc_zva(EmitCtx *c, unsigned rd) {
+    int slot = vreg_slot(rd);
+    if (slot >= 0) emit(c, ldr_x28(26, (unsigned)slot * 8));
+    else if (rd == 31) emit_mov_imm64(c, 26, 0);
+    else emit(c, mov_reg64(26, rd));
+    if (c->redirect_low_window) {
+        emit(c, str_x28(9, FN_SCRATCH3));
+        emit(c, 0xd360ff49u);
+        emit(c, 0xb5000049u);
+        emit(c, 0x8b1b035au);
+        emit(c, ldr_x28(9, FN_SCRATCH3));
     }
+    if (window_chunked(c)) {
+        emit(c, str_x28(9, FN_SCRATCH3));
+        emit_chunk_delta(c, 9, 26);
+        emit(c, add_x26(26, 9));
+        emit(c, ldr_x28(9, FN_SCRATCH3));
+    } else if (c->window) {
+        emit(c, window_host_x26(c, 26));
+    }
+    emit(c, 0xd50b743au); // dc zva, x26
+}
 
-    // Group E: Loads and Stores (op0 = x1x0)
-    if ((op0 & 0x5u) == 0x4u) {
-        if ((insn & 0x3b000000u) == 0x18000000u) {
-            unsigned vec = (insn >> 26) & 1u;
-            unsigned opc = insn >> 30;
-            if (!vec && opc == 3u) { emit(c, FN_NOP); return; }
-            uint64_t gaddr = pc + (uint64_t)(sign_ext((insn >> 5) & 0x7ffffu, 19) * 4);
-            uint64_t haddr = (c->redirect_low_window && gaddr < FN_LOW_WINDOW) ? (gaddr + c->fixed_bias) : gaddr;
-            static const uint32_t lit_ldr[2][4] = {
-                {0xb9400000u, 0xf9400000u, 0xb9800000u, 0},
-                {0xbd400000u, 0xfd400000u, 0x3dc00000u, 0},
-            };
-            uint32_t ldr_op = lit_ldr[vec][opc];
-            if (!ldr_op) { emit(c, insn); return; }
-            if (window_chunked(c)) { // x26 = its host address, with x9 borrowed for the guest's
-                emit(c, str_x28(9, FN_SCRATCH3));
-                emit_mov_imm64(c, 9, gaddr);
-                emit_chunk_delta(c, 26, 9);
-                emit(c, add_x26(26, 9));
-                emit(c, ldr_x28(9, FN_SCRATCH3));
-                ldr_op |= 26u << 5;
-            } else if (c->window) { // through x27, from the literal's guest address
-                emit_mov_imm64(c, 26, gaddr);
-                ldr_op = window_reg_offset(c, ldr_op, 26);
+// The translation of one guest instruction, as the front end (decode.h) classified it.
+static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
+    AArch64Decoded d;
+    aarch64_decode(insn, pc, c->isa, c->cpu, &d);
+    unsigned rd = d.rd, rn = d.rn;
+    switch (d.kind) {
+    case AARCH64_DECODED_ILLEGAL: emit_trap_insn(c, pc, FN_TRAP_ILLEGAL); return;
+    case AARCH64_DECODED_LEGACY: emit(c, FN_NOP); return; // a hint the guest's CPU does not have
+    case AARCH64_DECODED_LSE_EMULATE: emit_lse(c, insn); return;
+    case AARCH64_DECODED_NOTHING: return;
+    case AARCH64_DECODED_NOP: emit(c, FN_NOP); return;
+    case AARCH64_DECODED_COPY: emit(c, insn); return;
+    case AARCH64_DECODED_PLAIN: emit_wrapped_plain(c, insn, &d.plan); return;
+    case AARCH64_DECODED_DATA_SP:
+        if (c->window && emit_window_sp(c, insn, &d.plan, d.logical, pc)) return;
+        emit_wrapped_plain(c, insn, &d.plan);
+        return;
+    case AARCH64_DECODED_ADR: emit_value_to(c, rd, d.address); return;
+    case AARCH64_DECODED_BL: add_site(c, SITE_BL, pc, (TargetSrc){.slot = -1}, d.target); return;
+    case AARCH64_DECODED_B:
+        if (d.target - c->guest_page < FN_CODE_SIZE) emit_intra(c, d.target, insn, 0);
+        else emit_cross_branch_stub_ref(c, d.target);
+        return;
+    case AARCH64_DECODED_BCOND:
+        if (d.target - c->guest_page < FN_CODE_SIZE) {
+            emit_intra(c, d.target, insn, 1);
+        } else {
+            // AL and NV are both always true in A64. Only a predicate with a real inverse can
+            // skip the cross-block jump.
+            if ((insn & 0x0eu) != 0x0eu) {
+                uint32_t inv = (insn & 0xff00001fu) ^ 1u;
+                emit(c, inv | (2u << 5));
             }
-            if (c->window) {
-                int slot = vec ? -1 : vreg_slot(rd);
-                if (slot >= 0) {
-                    emit(c, ldr_op | 26u);
-                    emit(c, str_x28(26, (unsigned)slot * 8));
-                } else {
-                    emit(c, ldr_op | rd);
-                }
-                return;
-            }
-            emit_mov_imm64(c, 26, haddr);
-            if (!vec) {
-                int slot = vreg_slot(rd);
-                if (slot >= 0) {
-                    emit(c, ldr_op | (26u << 5) | 26u);
-                    emit(c, str_x28(26, (unsigned)slot * 8));
-                    return;
-                }
-            }
-            emit(c, ldr_op | (26u << 5) | rd);
-            return;
+            emit_cross_branch_stub_ref(c, d.target);
         }
-        if ((insn & 0x3b000000u) == 0x39000000u) {
-            unsigned vec = (insn >> 26) & 1u;
-            unsigned size = insn >> 30;
-            unsigned opc = (insn >> 22) & 3u;
-            if (!vec && size == 3u && opc == 2u) { emit(c, FN_NOP); return; }
-            plan_add(&plan, 5, rn, RU_READ);
-            if (!vec) plan_add(&plan, 0, rd, opc == 0u ? RU_READ : RU_WRITE);
-            emit_mem(c, insn, &plan, rn, 0, WINDOW_UNSIGNED, pc);
-            return;
+        return;
+    case AARCH64_DECODED_CBZ:
+    case AARCH64_DECODED_TBZ: {
+        int tbz = d.kind == AARCH64_DECODED_TBZ;
+        uint32_t test_insn = insn;
+        int slot = vreg_slot(rd);
+        if (slot >= 0) {
+            emit(c, ldr_x28(26, (unsigned)slot * 8));
+            test_insn = (insn & ~31u) | 26u;
         }
-        if ((insn & 0x3b200000u) == 0x38000000u) {
-            unsigned vec = (insn >> 26) & 1u;
-            unsigned size = insn >> 30;
-            unsigned opc = (insn >> 22) & 3u;
-            unsigned mode = (insn >> 10) & 3u;
-            if (!vec && size == 3u && opc == 2u && mode == 0u) { emit(c, FN_NOP); return; }
-            int wb = (mode == 1u || mode == 3u);
-            plan_add(&plan, 5, rn, wb ? RU_RW : RU_READ);
-            if (!vec) plan_add(&plan, 0, rd, opc == 0u ? RU_READ : RU_WRITE);
-            emit_mem(c, insn, &plan, rn, wb, WINDOW_IMM9, pc);
-            return;
+        if (d.target - c->guest_page < FN_CODE_SIZE) {
+            // A TBZ or TBNZ takes two words: itself and a NOP where it reaches its target, as it
+            // nearly always does, else the inverted TBZ over a B (patch_intra_branches).
+            emit_intra(c, d.target, test_insn, tbz ? 3 : 2);
+            if (tbz) emit(c, FN_NOP);
+        } else {
+            if (tbz) emit(c, ((test_insn & 0xfff8001fu) ^ (1u << 24)) | (2u << 5));
+            else emit(c, ((test_insn & 0xff00001fu) ^ (1u << 24)) | (2u << 5));
+            emit_cross_branch_stub_ref(c, d.target);
         }
-        if ((insn & 0x3b200c00u) == 0x38200800u) {
-            unsigned vec = (insn >> 26) & 1u;
-            unsigned size = insn >> 30;
-            unsigned opc = (insn >> 22) & 3u;
-            if (!vec && size == 3u && opc == 2u) { emit(c, FN_NOP); return; }
-            plan_add(&plan, 5, rn, RU_READ);
-            plan_add(&plan, 16, rm, RU_READ);
-            if (!vec) plan_add(&plan, 0, rd, opc == 0u ? RU_READ : RU_WRITE);
-            if (c->window) emit_window_mem(c, insn, &plan, WINDOW_REGISTER, pc);
-            else emit_reg_offset_mem(c, insn, &plan);
-            return;
-        }
-        if ((insn & 0x3a000000u) == 0x28000000u) {
-            unsigned vec = (insn >> 26) & 1u;
-            unsigned mode = (insn >> 23) & 3u;
-            unsigned is_load = (insn >> 22) & 1u;
-            int wb = (mode == 1u || mode == 3u);
-            plan_add(&plan, 5, rn, wb ? RU_RW : RU_READ);
-            if (!vec) {
-                plan_add(&plan, 0, rd, is_load ? RU_WRITE : RU_READ);
-                plan_add(&plan, 10, ra, is_load ? RU_WRITE : RU_READ);
-            }
-            emit_mem(c, insn, &plan, rn, wb, WINDOW_PAIR, pc);
-            return;
-        }
-        if ((insn & 0x3f000000u) == 0x08000000u) {
-            if ((insn & 0x3fa07c00u) == 0x08a07c00u) {
-                plan_add(&plan, 16, rm, RU_RW);
-                plan_add(&plan, 5, rn, RU_READ);
-                plan_add(&plan, 0, rd, RU_READ);
-                emit_mem(c, insn, &plan, rn, 0, WINDOW_PLAIN, pc);
-                return;
-            }
-            if ((insn & 0xbfa07c00u) == 0x08207c00u) {
-                // A CASP of the engine's registers cannot be rewritten in place: its LL/SC loop
-                // can (the emulation, which works on any host).
-                if (vreg_slot(rm) >= 0 || vreg_slot(rm + 1) >= 0 ||
-                    vreg_slot(rd) >= 0 || vreg_slot(rd + 1) >= 0) {
-                    emit_lse(c, insn);
-                    return;
-                }
-                plan_add(&plan, 5, rn, RU_READ);
-                emit_mem(c, insn, &plan, rn, 0, WINDOW_PLAIN, pc);
-                return;
-            }
-            unsigned o2 = (insn >> 23) & 1u;
-            unsigned is_load = (insn >> 22) & 1u;
-            unsigned o1 = (insn >> 21) & 1u;
-            plan_add(&plan, 5, rn, RU_READ);
-            plan_add(&plan, 0, rd, is_load ? RU_WRITE : RU_READ);
-            if (o1) plan_add(&plan, 10, ra, is_load ? RU_WRITE : RU_READ);
-            if (!is_load && !o2) plan_add(&plan, 16, rm, RU_WRITE);
-            emit_mem(c, insn, &plan, rn, 0, WINDOW_PLAIN, pc);
-            return;
-        }
-        if ((insn & 0x3f200c00u) == 0x38200000u) {
-            plan_add(&plan, 5, rn, RU_READ);
-            plan_add(&plan, 0, rd, RU_WRITE);
-            if ((insn & 0x3ffffc00u) != 0x38bfc000u) plan_add(&plan, 16, rm, RU_READ);
-            emit_mem(c, insn, &plan, rn, 0, WINDOW_PLAIN, pc);
-            return;
-        }
-        if ((insn & 0x3f200c00u) == 0x19000000u) {
-            unsigned opc = (insn >> 22) & 3u;
-            plan_add(&plan, 5, rn, RU_READ);
-            plan_add(&plan, 0, rd, opc == 0u ? RU_READ : RU_WRITE);
-            emit_mem(c, insn, &plan, rn, 0, WINDOW_RCPC, pc);
-            return;
-        }
-        if ((insn & 0xbe000000u) == 0x0c000000u) {
-            int post = (insn & 0x00800000u) != 0;
-            plan_add(&plan, 5, rn, post ? RU_RW : RU_READ);
-            if (post && rm != 31u) plan_add(&plan, 16, rm, RU_READ);
-            emit_mem(c, insn, &plan, rn, post, WINDOW_STRUCT, pc);
-            return;
-        }
-        emit_trap_insn(c, pc, FN_TRAP_UNSUPPORTED);
         return;
     }
-
-    // SVE and SME, whose loads and stores a window would have to rewrite ("Guest windows").
-    if (c->window && (op0 == 2 || (op0 == 0 && insn >> 31))) {
-        emit_trap_insn(c, pc, FN_TRAP_UNSUPPORTED);
+    case AARCH64_DECODED_BR:
+    case AARCH64_DECODED_BLR:
+    case AARCH64_DECODED_RET: {
+        int slot = vreg_slot(rn);
+        TargetSrc target = {.reg = rn, .slot = slot >= 0 ? slot * 8 : -1};
+        int kind = d.kind == AARCH64_DECODED_BR ? SITE_BR : d.kind == AARCH64_DECODED_BLR ? SITE_BLR : SITE_RET;
+        if (kind == SITE_BLR && rn == 30) { // the `bl` takes x30
+            emit(c, str_x28(30, FN_BRANCH_TARGET));
+            target.slot = FN_BRANCH_TARGET;
+        }
+        add_site(c, kind, pc, target, 0);
         return;
     }
-    emit(c, insn);
+    case AARCH64_DECODED_SVC: add_site(c, SITE_SVC, pc, (TargetSrc){.slot = -1}, 0); return;
+    case AARCH64_DECODED_TRAP: emit_trap_insn(c, pc, d.trap); return;
+    case AARCH64_DECODED_BARRIER: emit_barrier(c, insn, pc, d.isb); return;
+    case AARCH64_DECODED_READ_TLS: {
+        int slot = vreg_slot(rd);
+        if (slot >= 0) {
+            emit(c, ldr_x28(26, FN_TLS));
+            emit(c, str_x28(26, (unsigned)slot * 8));
+        } else {
+            emit(c, ldr_x28(rd, FN_TLS));
+        }
+        return;
+    }
+    case AARCH64_DECODED_WRITE_TLS: {
+        if (rd == 31) {
+            emit(c, str_x28(31, FN_TLS));
+            return;
+        }
+        int slot = vreg_slot(rd);
+        if (slot >= 0) {
+            emit(c, ldr_x28(26, (unsigned)slot * 8));
+            emit(c, str_x28(26, FN_TLS));
+        } else {
+            emit(c, str_x28(rd, FN_TLS));
+        }
+        return;
+    }
+    case AARCH64_DECODED_READ_VALUE: emit_value_to(c, rd, d.value); return;
+    case AARCH64_DECODED_IC_IVAU: emit_ic_ivau(c, rd); return;
+    case AARCH64_DECODED_DC_ZVA: emit_dc_zva(c, rd); return;
+    case AARCH64_DECODED_LITERAL: emit_literal(c, &d); return;
+    case AARCH64_DECODED_MEM:
+        if (d.form == WINDOW_REGISTER) {
+            if (c->window) emit_window_mem(c, insn, &d.plan, WINDOW_REGISTER, pc);
+            else emit_reg_offset_mem(c, insn, &d.plan);
+            return;
+        }
+        emit_mem(c, insn, &d.plan, rn, d.writeback, d.form, pc);
+        return;
+    case AARCH64_DECODED_SVE_SME:
+        if (c->window) emit_trap_insn(c, pc, FN_TRAP_UNSUPPORTED);
+        else emit(c, insn);
+        return;
+    }
 }
 
 static void emit_low_mem_stubs(EmitCtx *c) {

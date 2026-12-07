@@ -2,7 +2,7 @@
 
 目的：在不允许生成可执行代码的宿主上（今天是 App Store 上的 iOS），仍然能执行**任意** guest 代码：基础镜像里的程序、用户后来装的包（`apk add`、`pip` 的原生扩展）、guest 自己的 JIT（V8、JVM、LuaJIT）生成的代码。同时不另起一个引擎：签名的 AOT 翻译、线程化代码（threaded code）和 JIT 是**同一个引擎**的三种来源和执行方式，共用一个 core、一个引擎接口、一个翻译存储，保留今天的全部契约（guest 窗口和分块 delta 表、带 guest 地址的精确故障、安全点上的信号、自修改代码的写监视、跨引擎跨宿主恢复的快照、guest 看到的 CPU 基线、进程内的 fork 和 exec、实例共享的翻译）。
 
-本文只是设计，`runtime/` 没有改动。数字来自 `tests/proto/no-jit/` 的原型（不在 `runtime/sources.txt` 里，任何检查都不构建它）。必读的背景：[ARCHITECTURE.md](ARCHITECTURE.md)、[01-engines.md](01-engines.md)、[05-engine.md](05-engine.md)（"AOT 退役"）、[17-persistent-shadow.md](17-persistent-shadow.md)、[27-shared-translations.md](27-shared-translations.md)、[30-persistent-translations.md](30-persistent-translations.md)、[22-single-process.md](22-single-process.md) 第 13–15 节。
+第 7 节的 M1 已做（第 4.10 节是做成的样子，第 7.1 节是它的状态和 M2 要做的），其余是设计。数字来自 `tests/proto/no-jit/` 的原型（不在 `runtime/sources.txt` 里，任何检查都不构建它）。必读的背景：[ARCHITECTURE.md](ARCHITECTURE.md)、[01-engines.md](01-engines.md)、[05-engine.md](05-engine.md)（"AOT 退役"）、[17-persistent-shadow.md](17-persistent-shadow.md)、[27-shared-translations.md](27-shared-translations.md)、[30-persistent-translations.md](30-persistent-translations.md)、[22-single-process.md](22-single-process.md) 第 13–15 节。
 
 ## 0. 结论
 
@@ -319,7 +319,7 @@ iOS 上没有 Rosetta；macOS 上不想依赖 Rosetta 时也一样。今天的 x
 3. **AOT 覆盖热代码**：基础镜像（busybox、musl、python、node 的主体）的热路径在构建期翻译、签名。用的是录制的 profile（第 5.3 节），不是整镜像翻译（05-engine.md"AOT 退役"：整镜像翻译的块是实际执行的 10–30 倍）。
 4. **按 profile 选的超指令**：只做省掉分派之外还省东西的组合：`CMP`+`B.cond` 在宿主标志下本来就各一条，不值得；值得的是 `LDR`+`CBZ`（iSH ARM64 做了）、`ADD`+`CMP`+`B.cond` 的循环尾、`LDP`+`LDP`+`RET` 的函数尾声、`STP`+`MOV x29, sp` 的序言、`ADRP`+`LDR` 的 GOT 读。每个超指令也按寄存器实例特化，所以只能从 profile 里挑出现最多的实例，不能枚举。
 5. **热循环留在一串 gadget 里**：块链接加返回栈后，一个热循环从不回引擎；循环体里每条指令一个 gadget、一次预测良好的 `br`。
-6. **设备上的 profile 进下一次 app 更新**：线程化层计数（回跳 gadget 的计数，或抽样踢线程时记下 guest PC），按键汇总成"区域里哪些块热"的数据，用户同意时上传；下一版 app 的 AOT 集合和超指令表据此扩大。上传的是数据（计数），下发的仍是 App Store 的更新。
+6. **开发者录制的 profile 进下一次 app 更新**：线程化层计数（回跳 gadget 的计数，或抽样踢线程时记下 guest PC），按键汇总成"区域里哪些块热"的数据；下一版 app 的 AOT 集合和超指令表据此扩大。profile 只来自开发者自己录制的负载（在 Mac、Linux 或开发者自己的设备上，`--debug engine=threaded` 加 profile 记录），**不从用户的设备收集、不上传任何数据**（第 8 节决定 5）。下发的仍只是 App Store 的更新。
 
 ### 4.8 打包
 
@@ -330,7 +330,7 @@ iOS 上没有 Rosetta；macOS 上不想依赖 Rosetta 时也一样。今天的 x
 | 基础镜像（rootfs） | app 包里，只读，imagefs；每文件的内容身份在镜像索引里 | 构建 |
 | 线程化数组、运行时的索引项 | 进程内存；可选地按 30 号文档存进 app 的 Caches 目录（数据） | 运行时 |
 | 用户装的包 | app 容器里的可写层 | 运行时（用户） |
-| profile | app 容器里；用户同意时上传 | 运行时 |
+| profile | 只在开发者录制时产生，进构建流水线；用户设备上不记录、不上传（第 8 节决定 5） | 构建 |
 
 AOT 构建的步骤：在 Mac 或 Linux 上，用与 app 同一个构建的 worker（`--debug engine=threaded` 加 profile 记录）跑录制用的负载，得到 profile；构建工具对 profile 里的区域调用翻译器（`ahead_of_time` 和发布时选定的窗口变体、基线），按区域布局、在区域内链接出口，写成 `.s`，与 app 一起编译、签名。翻译器指纹和 gadget 库的身份是构建身份的一部分，所以 AOT 集合只与同一构建的 worker 配套（同 ios-linuxkit 的 "ABI hash"）。
 
@@ -339,7 +339,19 @@ AOT 构建的步骤：在 Mac 或 Linux 上，用与 app 同一个构建的 work
 - **可执行的只有 app 包里签名的代码**：gadget 库和 AOT 集合。运行时没有任何页从可写变成可执行，也不请求这样的权限。这一条由平台的代码签名强制，不需要解释。
 - **数组和 profile 是数据，不是代码**：数组是 gadget 地址和立即数的列表，放在不可执行的内存里，CPU 不会把它们当指令取；能执行的只是它们指向的、已签名的 gadget。它与一个 switch 解释器的区别只是"解码结果缓存了"，所以对平台规则来说它和任何解释器（Python、JavaScriptCore 的 LLInt、Lua）处在同一位置。profile 是计数，决定的是下一版 app 里放哪些签名代码，从不在设备上执行。
 - **2.5.2 管的是 guest 软件本身，而不是我们怎样执行它**："不得下载、安装或执行会引入或改变 app 功能的代码"。用户经 `apk add` 装的程序是否算"改变 app 功能的代码"，是 Apple 审核的判断，与我们用解释器、线程化层还是 AOT 执行无关：一个纯 switch 解释器面对的是同一个问题。现有的事实是：4.7 明文允许"PC 模拟器 app 可以提供下载游戏"，iSH（带 `apk`）和 UTM SE 都在 App Store 上。**我们不能替 Apple 下结论**；本设计做到的是不让引擎本身增加风险：不下载任何可执行代码（AOT 集合只随 app 更新来），运行时不生成代码。
+- **提交**：用项目负责人的个人开发者账号（第 8 节决定 6）；app 不从用户设备收集或上传任何数据（决定 5），隐私说明里没有数据收集。
 - **不做的**：从网络下发 AOT 翻译（即使签过名也不行，那是下载代码）；在设备上把数组"编译"成代码。
+
+### 4.10 M1 做成的样子
+
+- **前端**：`arch/aarch64/decode.{h,c}`（`aarch64_decode`）是 `translate_insn` 原来的分类，搬出来不改：指令的种类（`AArch64DecodedKind`）、用到的寄存器（`RegPlan`）、访存的寻址形式（`WindowForm`）、分支目标、字面量地址、ID 寄存器的值。`shadow_emit.c` 对种类做 switch，发出的代码逐字节不变（`test_digest` 的摘要没动，前端拆分是单独的提交）。
+- **后端**：`arch/aarch64/threaded.{h,c}`、`threaded_exec.S`、`threaded_families.h`。一个 1 KiB 单元变成一个数组：16 字节的单元头（为哪个窗口做的）、每条 guest 指令一个 16 字节的操作（gadget 指针、指令、参数）、一个通向下一单元的操作、一个 64 位值的池（ID 寄存器）。约是 guest 代码的 4 倍。gadget 是 C 函数，以 `musttail` 尾调用下一个（原型的 `threaded`）；寄存器在线程状态里（`AArch64ThreadState.threaded`，不是 `saved_x`：见下面"故障"）。
+- **"C 语义"的大部分不是手写的**：翻译器原样执行的指令（整数和 SIMD&FP 的数据处理、系统寄存器、加载存储的访问本身），线程化层也原样执行——用 `threaded_exec.S` 里预先生成的库：每个"族"（同一编码、寄存器字段换成库的固定寄存器）的每个成员是 `指令; ret`，gadget 把 guest 的寄存器装进库的寄存器、guest 的 NZCV/FPCR/FPSR 装进宿主的，调用那个成员，再取回写的寄存器（`aarch64_threaded_exec`）。于是结果、标志、FPSR 的累积位、NaN 的传播都是 CPU 自己的，与翻译器逐位相同，而不是另一份可能出错的语义。库是 71 个族（含提示空间）、约 5.5 万个成员、约 0.44 MB 签名代码（在第 8 节决定 2 的 20 MB 之内），由汇编宏在构建时展开，没有生成脚本。手写的 C 只做翻译器改写的部分（分支、guest 地址、窗口里的 SP、独占）和立即数太宽、不值得做库的指令（MOVZ/MOVK、位域、ADD/SUB 和逻辑运算的立即数、AdvSIMD 的修改立即数、条件选择和条件比较）。这是 M3 的"按实例特化的 gadget"的通用版本：M3 把成员从"固定寄存器 + 装卸"换成"guest 寄存器就在宿主寄存器里"，族表不变。
+- **访存**：地址的算法与翻译器相同（线性、4 GiB、分块时从 x27 的表读 delta——经库的一条 `ldr`，所以未建的表页、守卫页的故障与翻译代码一样；无窗口时固定程序的低窗口按基址寄存器判断）；访问本身是 guest 那条指令去掉偏移和回写、放在宿主地址上（`ldp`、`ld1 {..}`、`ldar`、`cas`……），所以宽度、对齐、原子性、故障地址都与翻译代码相同；回写在访问之后。
+- **独占**（决定 3）：`LDXR` 读并在线程状态里开监视（宿主地址、大小、读到的值），`STXR` 是比较交换（`ldaxr/stlxr` 循环，在库里），监视不对时不访问就失败（同 QEMU）。`LDXP/STXP` 用 `ldaxp/stlxp`。宿主没有 LSE 而 guest 有时，LSE 原子指令用同样的比较交换循环模拟。
+- **故障**：库的代码（`aarch64_threaded_code_begin..end`）运行时 x28 是线程状态，guest 的寄存器在 `threaded` 里且是这条指令之前的，`threaded.pc` 是它的 guest PC。宿主报故障时 worker 照旧问 `aarch64_shadow_find`：线程化的引擎对库里的 PC 回答"是，guest PC 是 `threaded.pc`"（经线程局部的当前线程），worker 照旧推迟故障、把线程引到异步跳板；跳板把库的寄存器存进 `saved_x`，引擎的 `aarch64_shadow_handle_async_signal` 先用 `threaded` 里的 guest 寄存器覆盖它们，其余（`aarch64_shadow_fault_address`、`AArch64ShadowHost.fault`）与翻译代码完全相同。所以 worker 一行不改。写监视页上的写故障（重试或重放）也照旧：库里的存储就是一条普通的存储指令。
+- **引擎**：一个引擎终生只走一种方式：`allocate_code` 为空，或 `--debug engine=threaded`（`threaded-only` 同义，到有 AOT 时才不同）。数组在翻译所在的地方做（`translate_unit_locked`，同一个副本、同一种 bank，只是普通内存），由同一个页记录发布在同一张表里，同样被写监视、丢弃、回收、按源找回。`aarch64_shadow_enter_locked` 返回 `aarch64_threaded_entry`（guest PC 放在状态里），线程化层的循环经 `aarch64_shadow_threaded_lookup` 查单元（同 `resolve_indirect` 的无锁查找和纪元）。翻译代码、bank 头、`shadow_entry.S` 的快路径都没有改（`shadow_entry.S` 只多了 `aarch64_shadow_restore_and_go` 一个全局标号，`fn_save_guest` 宏挪进 `shadow_abi.h`）。线程化的引擎不加入实例共享（数组进共享存储是 M4）。
+- **测试**：`tests/arch/run.sh` 把每个 `engine_*.c` 和用 `guest_runner.h`、`guest_differential.h` 的 `guest_*.c`（以及 `guest_window.c`）再编一遍 `-DENGINE_THREADED=1`（`NAME.threaded`），在三种 CPU 上跑；`engine_threaded_diff.c` 是 M1 的差分（第 7.1 节）。
 
 ## 5. 预期速度
 
@@ -389,6 +401,7 @@ AOT 构建的步骤：在 Mac 或 Linux 上，用与 app 同一个构建的 work
 | 里程碑 | 内容 | 验收（可量） |
 | --- | --- | --- |
 | **M1：可移植的线程化层，Linux 上** | `arch/aarch64/` 拆出解码前端（只搬不改，`test_digest` 不变）；线程化后端和**通用** gadget（C、尾调用，寄存器在线程状态里，即原型的 `threaded`），C 语义覆盖翻译器支持的全部基本指令和 AdvSIMD；`engine/shadow/aarch64.c` 在 `allocate_code` 为空时用它；`--debug engine=threaded` | `tests/arch/run.sh aarch64` 的全部 `guest_*.c` 和 `engine_*.c` 在 `engine=threaded` 下通过，qemu-aarch64 的 cortex-a57、neoverse-n1、max 三种 CPU；新的 `engine_threaded_diff.c`：与 `engine_window.c` 同样的程序和随机用例，翻译器对线程化层逐一比较寄存器、guest 内存、故障（信号、guest 地址、出错时的寄存器），四种窗口模式全部一致 |
+| **M1 状态** | 已做，见下面第 7.1 节 | |
 | **M2：契约** | 安全点（gadget 入口表、回跳检查）、精确故障（操作位置到 guest PC）、写监视和失效、纪元回收、快照的 `save_context`、进程内 fork 的回调 | `guest_safe_point.c`、`guest_window.c`、`engine_fork.c`、`engine_sync.c`、`engine_threads.c` 在 `engine=threaded` 下通过；快照：翻译器下拍、线程化层下恢复（和反过来），接着运行，结果相同；check K 下无泄漏 |
 | **M3：汇编 gadget 和寄存器约定** | gadget 库生成器（表驱动，访存正文由翻译器的发射函数产生）；x25 约定；实例 gadget 的两寄存器形式全部、三寄存器的 profile 前 15 种；独占经 CAS | 同 M1 的差分全部一致；`tests/perf` 的 `cpu.*` 在 Linux aarch64 机器（或 Mac 的 Linux 虚拟机）上，线程化层对翻译器的比例记进 `tests/perf/results/`，交错运行；目标：`cpu.*` 的中位数在 JIT 的 10 倍以内 |
 | **M4：一个存储** | `engine/shadow/share.{h,c}` 从 x86-64 提出；aarch64 加入实例共享（JIT 银行）；线程化数组作为同一存储的项；键含窗口变体和基线 | `tests/linux` 的共享测试的 aarch64 版本；同一实例第二次运行的块几乎全部采用（同 30 号文档第 0.1 节的量法）。**状态**：前两项和键已做（27 号文档第 14、15 节）；验收用的是引擎级的 `tests/arch/aarch64/engine_share.c`（qemu-aarch64：两个引擎共享、fork 子引擎采用、改代码的进程退出而别的不受影响、同一地址的两个程序），第二个进程翻译 0 个单元。没有做的：线程化数组（M1 未做）、在真的 arm64 worker 里量"第二次运行几乎全部采用"（macOS 的接线只编译过，Windows ARM64 没接） |
@@ -397,16 +410,44 @@ AOT 构建的步骤：在 Mac 或 Linux 上，用与 app 同一个构建的 work
 | **M7：iOS** | app 外壳、imagefs 的基础镜像、AOT framework、TestFlight | 真机上的 `tests/perf` 子集和第 5.2 节的表 |
 | **M8（可选）：x86-64 guest** | x86 解码前端加 AArch64 gadget | `tests/linux` 的 smoke 在 aarch64 宿主上的线程化层里通过 |
 
-## 8. 需要项目负责人决定的
+### 7.1 M1 的状态
 
-1. **线程化层的 x25**：是否接受 guest 的 x25 在线程化层里虚拟化（只在这一层；翻译器不变）。备选是借 x16/x17，查找时多一次暂存。
-2. **gadget 库的大小上限**（建议 20 MB 签名代码）和"三寄存器形式按 profile 枚举"的原则。
-3. **独占指令用 CAS 模拟**（QEMU 的做法，ABA 差别）是否可以接受。
-4. **AOT 的范围**：只做基础镜像的 profile 热区（建议），还是包括我们推荐的常用包（python、node、git 的主体）；后者意味着 app 包大小和每次 app 更新都要重新录制。
-5. **profile 上传**：是否做（需要用户同意的界面和隐私说明），还是只用我们自己录制的负载。
-6. **App Store 的立场**：以"PC 模拟器"（4.7）的身份提交，guest 软件由用户从 Alpine 的仓库下载——这是 iSH 的位置。要不要先做一次预审咨询。
-7. **x86-64 guest 在 iOS 上**（M8）是否在计划内；它没有 AOT 路线，只有线程化层。
-8. **`--debug engine=` 的名字和三个取值**，以及是否在能 JIT 的宿主上提供一个正式的（非调试的）`--engine threaded` 选项给有 W^X 策略的用户（第 4.1 节最后一条）——还是让 `allocate_code` 失败自动落到它就够了。
+**做了的**（提交按顺序：前端拆分；线程化后端和引擎；测试；本文）：第 4.10 节。
+
+**验收**（qemu-aarch64 8.2，cortex-a57、neoverse-n1、max，本机 x86-64）：
+- `engine_threaded_diff.c`：每种窗口模式（无、线性、线性 4 GiB、分块）各建两次同样的 guest 内存，一个翻译的引擎、一个 `allocate_code` 为空的引擎，跑 `engine_window.c` 的全部程序（含故障、写监视、告知和不告知的改代码）和 256 条随机单指令（整数、浮点、AdvSIMD、AES、各种寻址的加载存储、对、结构、独占、获取释放、LSE、DC ZVA、空洞上的故障），比较通用、SIMD&FP 寄存器、NZCV、FPSR、SP、数据和栈内存、故障的信号和 guest 地址：四种模式全部一致（每种 CPU 1103 次比较，其中约 70 次是两边同样的故障）；还检查 `--debug engine=threaded` 让能生成代码的宿主也走线程化层。故意改坏一个 gadget 时它报出差异（手工验证过一次）。
+- 线程化变体全部通过：`engine_control_flow_diff`、`engine_fork`、`engine_jit_control_flow_diff`、`engine_jit_thread_diff`、`engine_share`、`engine_sync`、`engine_threads`、`engine_window`，`guest_isa`、`guest_advsimd_diff`（60480 个对原生的用例）、`guest_load_store_diff`（92930 个）、`guest_window`（每种窗口 1500 个随机用例）。测试里只看翻译器内部的检查（直接分支的链接数、共享的采用数）在线程化变体里跳过；`engine_share` 的线程化变体只比结果，因为线程化的引擎不共享（M4）。
+- 不适用、没有线程化变体的：`guest_branch_dispatch`（bank 头的桩）、`guest_store_decode`（只测 store 的解码器）、`guest_call_return`（翻译器的返回栈和内联目标点；它的程序结果由引擎级的测试覆盖）；`guest_safe_point` 是 M2 的。
+- JIT 路径：`test_digest` 不变；JIT 的全部 `engine_*`、`guest_*` 照旧通过。
+
+**第一个速度数字**（只是比例，qemu-aarch64 -cpu max 下，本机 x86-64，`engine_window.c` 的两个程序，引擎级，热身后计时，三轮交错）：
+| 程序 | 线程化层 / 翻译器（三轮） |
+| --- | --- |
+| `ew_fib`（递归 fib(22)：调用、返回、栈上的帧） | 83×、86×、82× |
+| `ew_sum`（8000 个元素的读、加、写循环） | 214×、215×、215× |
+
+同一进程里两个引擎交替跑（每轮先翻译器后线程化层，各自热身一次后计时；翻译器 300 和 3000 次、线程化层 5 和 50 次取平均）；机器同时有别的负载（load average 7–11，4 核虚拟机），各轮之间的差别在几个百分点内。去掉库对整数指令的 FPCR、FPSR 装卸（`aarch64_threaded_exec_general`）之前，fib 是约 70–100×、sum 约 120–200×（前一种测法，未交错，只作参考）。
+
+局限：qemu 把每条宿主指令再翻译一遍，间接跳转（线程化层每条 guest 指令都有）和 `msr fpcr`、`msr nzcv`（库的每次调用都有）在 qemu 里的代价与硬件完全不同，所以这只是"M1 的通用 gadget 慢多少"的量级，不是 Apple 核上的数字；两段程序都很小。真机数字是 M3 的验收（第 7 节）。M1 的 gadget 每条指令要装卸线程状态、进出库一次，第 3 节的原型和第 4.4.1 节都预计这一档比特化 gadget 慢 5 倍以上。
+
+**M2 要做的**（M1 没做的契约）：
+- 安全点：线程化层没有"精确的指令边界"（`aarch64_shadow_find_exact` 对它总是否），线程只在系统调用、陷入、故障时进内核；所以另一个线程的信号、快照的冻结、`request_reentry` 的踢都要等它到那里。要做的：循环里（跨单元的查找和回跳）查一个标志，或者库里的分派点作为入口表；`guest_safe_point.c` 的线程化变体。
+- 快照：`save_context` 在系统调用处已经对（寄存器在 `saved_x`）；在 M2 的安全点停下的线程也要先 `aarch64_threaded_save`。翻译器下拍、线程化层下恢复（和反过来）的测试。
+- 纪元：线程化层在单元内的分支不经查找，一个只在单元内转圈的线程不推进自己的纪元，回收会等它（与翻译代码的块内循环相同，但翻译代码有踢）。
+- 返回栈和块链接：M1 每次跨单元都查表（无锁，但带一次 `seq_cst` 栅栏），`RET` 不走返回栈；这是速度，不是契约，可以在 M2 或 M3 做。
+- 已知的小差别：线程化层不支持的编码（op1 不是 3 的 MRS/MSR、SVE、MTE、非提示空间的 PAC）走 `FN_TRAP_UNSUPPORTED`（致命的 SIGILL），翻译器则原样执行、由宿主 CPU 决定；未分配的编码凡是落进某个族的，两边一样是宿主的 SIGILL。按元素运算的 Rm 是 4 位还是 5 位按规则判断（`element_register_4bits`），BF16 和 FHM 的个别形式没有被随机测试覆盖。
+- worker 的接线：Windows ARM64 的 worker 列出了引擎的调试开关（`--debug engine=threaded`，只编译过）；macOS 的 worker 还没有 `--debug` 的表（31-cli.md 的那一步），在那里只有 `allocate_code` 为空才走线程化层。都没有在真的 arm64 机器上跑过。
+
+## 8. 项目负责人的决定
+
+1. **x25**：接受。线程化层可以把 guest 的 x25 虚拟化，作为数组指针（同翻译器虚拟化 x18 和 x26–x28）；M1 的通用 gadget 还用不到它，M3 用。
+2. **gadget 库的大小上限**：暂定 20 MB 签名代码，到真机上再量。M1 的库约 0.44 MB。
+3. **独占指令用 CAS 模拟**：接受（QEMU 的做法），ABA 的差别接受并记在这里和第 4.4.5 节；M1 已经这样做。
+4. **AOT 的范围**：先做基础镜像的热代码；包以后经 profile 加。
+5. **profile**：不从用户设备收集、不上传任何数据。AOT 集合只用开发者自己录制的 profile 构建（第 4.7 节第 6 条、第 4.8 节）。
+6. **App Store 提交**：用项目负责人的个人开发者账号（不是组织账号）提交；以什么身份、怎样描述（第 4.9 节）随提交时定。
+7. **x86-64 guest 在 iOS 上**：现在不计划（M8 保留为可选）。
+8. **开关**：`--debug engine=threaded`（以及 `engine=threaded-only`，有 AOT 之前两者相同；`engine=jit` 是能生成代码的宿主的默认）。不能生成代码的宿主（`AArch64ShadowHost.allocate_code` 为空）自动走线程化层，不另设正式的运行选项。
 
 ## 参考
 

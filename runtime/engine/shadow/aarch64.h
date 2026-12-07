@@ -29,6 +29,7 @@
 #include "../../arch/aarch64/shadow_emit.h"
 #include "../../arch/aarch64/store_decode.h"
 #include "core/event/kernel_lock.h"
+#include "core/util/debug_options.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
 #include "share.h"
@@ -63,7 +64,9 @@ typedef struct {
     // mapping (Windows). Zero: the change itself sets the pages' protection (macOS).
     int restore_on_invalidate;
     // `size` bytes of memory for a bank of code, readable, writable and executable (through
-    // write_code), or NULL; and gives it back.
+    // write_code), or NULL; and gives it back. NULL itself for a host that cannot generate code
+    // (iOS, a W^X policy): the engine runs the threaded tier (arch/aarch64/threaded.h), and
+    // calls none of allocate_code, release_code, write_code and patch_code.
     void *(*allocate_code)(size_t size);
     void (*release_code)(void *address, size_t size);
     // Writes `size` bytes of code at `destination` in a bank and makes the CPU see them.
@@ -187,6 +190,12 @@ static inline int aarch64_shadow_window_mode(const GuestWindow *window) {
     if (guest_window_chunked(window)) return AARCH64_WINDOW_CHUNKED;
     return window->size == GUEST_WINDOW_ALIGN ? AARCH64_WINDOW_LINEAR_4G : AARCH64_WINDOW_LINEAR;
 }
+
+// The engine's debugging switches (core/util/debug_options.h), which a worker lists:
+//  (or threaded-only) runs the threaded tier (arch/aarch64/threaded.h) on a host that
+// can generate code, as an engine whose host cannot (allocate_code NULL) always does
+// (refactor/32-no-jit.md, section 4.1). Read as the engine starts.
+extern const DebugOptionInfo aarch64_shadow_debug_options[];
 
 // What the engine counts, for the host's statistics.
 typedef struct {
