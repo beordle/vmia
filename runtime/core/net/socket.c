@@ -1587,6 +1587,10 @@ static int connect_dialed(const GuestSockets *sockets, SocketObject *socket, con
     int64_t deadline = socket_deadline(socket, 1, 0);
     if (deadline && (error = dial_wait(sockets, socket, deadline)))
         return error == -LINUX_EAGAIN ? -LINUX_EINPROGRESS : error;
+    // A nonblocking connect has only sent its SYN when Linux's returns: EINPROGRESS, even where the
+    // broker's dial has failed already (its thread may answer first), the failure left for SO_ERROR
+    // and EPOLLERR as when it comes later.
+    if (!deadline && dial_state(socket) == KERNEL_SOCKET_DIAL_FAILED) return -LINUX_EINPROGRESS;
     return dial_settle(socket);
 }
 
