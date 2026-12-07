@@ -75,8 +75,8 @@ const KernelFsType *kernel_fs_type_at(uint32_t index);
 // Adds a record (prefix, type, flags, key, owner_uid and options set; id is chosen). Returns the
 // id, -EBUSY when something is mounted at that prefix already, -ENOSPC when the table is full.
 int64_t kernel_mount_space_add(struct Instance *instance, const KernelMountRecord *record);
-// Removes the record mounted at `prefix` and copies it to `out`: 0 or -EINVAL (nothing mounted there).
-int kernel_mount_space_remove(struct Instance *instance, const char *prefix, KernelMountRecord *out);
+// Removes the looked-up mount if that record is still mounted at its prefix.
+int kernel_mount_space_remove(struct Instance *instance, const KernelMountRecord *expected);
 // The record mounted at `prefix`: 0 or -EINVAL.
 int kernel_mount_space_find(struct Instance *instance, const char *prefix, KernelMountRecord *out);
 // Some record of the table, when it has any (a snapshot refuses then): 0 or -ENOENT.

@@ -64,9 +64,13 @@ static int install_policy(const char *directory) {
         "(deny file-read* (literal \"/vmia-xattr-restricted\") (regex #\"/vmia-xattr-pattern$\")) "
         "(allow file-read-data file-read-metadata) "
         "(deny file-write-xattr (literal \"/vmia-xattr-restricted\") (regex #\"/vmia-xattr-pattern$\")) "
+        "(deny file-mknod (subpath \"%s/typed\")) "
+        "(deny file-mount (literal \"%s/mount-blocked\")) "
+        "(deny file-unmount (literal \"%s/unmount-blocked\")) "
         "(deny signal) (allow signal (target children)) "
         "(deny iokit-open-user-client (iokit-connection \"IOSurfaceRoot\"))",
-        directory, directory, directory, directory, directory, directory, directory, directory, directory, directory);
+        directory, directory, directory, directory, directory, directory, directory, directory, directory, directory,
+        directory, directory, directory);
     if (length < 0 || (size_t)length >= sizeof(source)) return 1;
     char *error = NULL;
     struct SandboxProfile *profile = compile(source, NULL, &error);
@@ -315,6 +319,8 @@ int main(int argc, char **argv) {
     if (parent < 0 || fcntl(parent, F_GETPATH, directory) || mkdir("blocked", 0700) ||
         mkdir("create-blocked", 0700) || mkdir("typed", 0700) || mkdir("write-blocked", 0700) ||
         mkdir("metadata-blocked", 0700)) return 2;
+    if (mkdir("mount-blocked", 0700) || mkdir("unmount-blocked", 0700) ||
+        mkdir("mount-allowed", 0700) || symlink("mount-blocked", "mount-alias")) return 2;
     int blocked = openat(parent, "blocked", O_DIRECTORY | O_CLOEXEC);
     int restricted = openat(parent, "create-blocked", O_DIRECTORY | O_CLOEXEC);
     if (blocked < 0 || restricted < 0 || mkdirat(blocked, "empty-dir", 0700) || create_file(blocked, "keep") ||
@@ -345,6 +351,11 @@ int main(int argc, char **argv) {
     if (verify_iokit()) return 30;
     if (verify_process_signals()) return 31;
     if (verify_exec_transitions()) return 32;
+    if (sandbox_check(getpid(), "file-mknod", SANDBOX_FILTER_PATH, "typed") != 1 ||
+        sandbox_check(getpid(), "file-mount", SANDBOX_FILTER_PATH, "mount-alias") != 1 ||
+        sandbox_check(getpid(), "file-mount-update", SANDBOX_FILTER_PATH, "mount-blocked") != 1 ||
+        sandbox_check(getpid(), "file-unmount", SANDBOX_FILTER_PATH, "unmount-blocked") != 1 ||
+        sandbox_check(getpid(), "file-unmount", SANDBOX_FILTER_PATH, "mount-allowed")) return 33;
     if (verify_controls(metadata, root)) return 27;
     if (sandbox_check(getpid(), "process-exec-interpreter", SANDBOX_FILTER_PATH, "/usr/bin/true") ||
         sandbox_check(getpid(), "process-exec-interpreter", SANDBOX_FILTER_PATH, "/usr/bin/false") != 1 ||
@@ -396,9 +407,32 @@ int main(int argc, char **argv) {
 
 #else
 
+#include <stdio.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 
+static int verify_mounts(void) {
+    int fd = open("/dev/fuse", O_RDWR | O_CLOEXEC);
+    if (fd < 0) return 1;
+    char options[96];
+    snprintf(options, sizeof(options), "fd=%d,rootmode=40000,user_id=%u,group_id=%u", fd, getuid(), getgid());
+    if (mount("vmia", "mount-blocked", "fuse", 0, options) != -1 || errno != EPERM ||
+        mount("vmia", "mount-alias", "fuse", 0, options) != -1 || errno != EPERM ||
+        mount("vmia", "mount-allowed", "fuse", 0, options) ||
+        umount2("mount-allowed", MNT_DETACH) || close(fd)) return 1;
+
+    fd = open("/dev/fuse", O_RDWR | O_CLOEXEC);
+    if (fd < 0) return 1;
+    snprintf(options, sizeof(options), "fd=%d,rootmode=40000,user_id=%u,group_id=%u", fd, getuid(), getgid());
+    return mount("vmia", "unmount-blocked", "fuse", 0, options) ||
+           umount2("unmount-blocked", MNT_DETACH) != -1 || errno != EPERM || close(fd);
+}
+
 int main(void) {
+    if (verify_mounts()) {
+        perror("Darwin sandbox on Linux mount namespace");
+        return 5;
+    }
     if (kill(getpid(), 0) || kill(getppid(), 0) != -1 || errno != EPERM) return 4;
     int fd = open("write-blocked/keep", O_RDONLY);
     if (fd < 0 || mmap(NULL, (size_t)getpagesize(), PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0) != MAP_FAILED ||

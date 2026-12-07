@@ -72,17 +72,17 @@ int64_t kernel_mount_space_add(struct Instance *instance, const KernelMountRecor
     return result;
 }
 
-int kernel_mount_space_remove(struct Instance *instance, const char *prefix, KernelMountRecord *out) {
+int kernel_mount_space_remove(struct Instance *instance, const KernelMountRecord *expected) {
     int error = lock(instance);
     if (error) return error;
-    KernelMountRecord *record = record_at(instance->mounts, prefix);
-    if (record) {
-        *out = *record;
+    KernelMountRecord *record = record_at(instance->mounts, expected->prefix);
+    int matched = record && record->id == expected->id;
+    if (matched) {
         memset(record, 0, sizeof(*record));
         atomic_fetch_add_explicit(&instance->mounts->generation, 1, memory_order_release);
     }
     unlock(instance);
-    return record ? 0 : -LINUX_EINVAL;
+    return matched ? 0 : -LINUX_EINVAL;
 }
 
 int kernel_mount_space_find(struct Instance *instance, const char *prefix, KernelMountRecord *out) {
