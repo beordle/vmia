@@ -374,6 +374,48 @@ static void check_process_gone(void) {
     CHECK_EQ(send_text(channel, 52, 0, "after"), -LINUX_ENOTCONN);
 }
 
+static void check_receive_moves(void) {
+    fresh_area();
+    const int32_t sender = table.self;
+    const int32_t receiver = kernel_ptable_add_process(&table, 0, sender, SIGCHLD_, getpid(), 0, NULL);
+    uint32_t carrier = (uint32_t)kernel_channel_open_message(&channels, receiver, getpid());
+    uint32_t moved = (uint32_t)kernel_channel_open_message(&channels, sender, getpid());
+    const KernelChannelPart part = {&moved, sizeof(moved)}, queued = {"head", sizeof("head")};
+    const KernelChannelMessage prefix = {&queued, 1}, message = {&part, 1};
+    const KernelChannelMove transfer = {.channel = moved, .prefix = &prefix, .count = 1};
+    CHECK_EQ(kernel_channel_send_moves(&channels, moved, message, &transfer, 1), -LINUX_EINVAL);
+    CHECK_EQ(send_text(moved, 0, 0, "queued"), 0);
+    CHECK_EQ(kernel_channel_send_moves(&channels, carrier, message, &transfer, 1), 0);
+    CHECK_EQ(kernel_channel_claim_moves(&channels, carrier, &moved, 1), -LINUX_EPERM);
+    char buffer[32];
+    CHECK_EQ(kernel_channel_receive(&channels, moved, buffer, sizeof(buffer), 1, NULL), -LINUX_EAGAIN);
+    CHECK_EQ(send_text(moved, 0, 0, "tail"), 0);
+    kernel_channel_process_gone(&channels, sender, getpid());
+    table.self = receiver;
+    uint32_t payload = 0;
+    CHECK_EQ(kernel_channel_receive(&channels, carrier, &payload, sizeof(payload), 1, NULL), sizeof(payload));
+    CHECK_EQ(payload, moved);
+    CHECK_EQ(kernel_channel_claim_moves(&channels, carrier, &payload, 1), 0);
+    static const char *const expected[] = {"head", "queued", "tail"};
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {
+        CHECK_EQ(kernel_channel_receive(&channels, moved, buffer, sizeof(buffer), 1, NULL), strlen(expected[i]) + 1);
+        CHECK(!strcmp(buffer, expected[i]));
+    }
+    kernel_channel_release(&channels, moved, receiver);
+    CHECK(kernel_channel_aborted(&channels, moved));
+    table.self = sender;
+
+    uint32_t abandoned = (uint32_t)kernel_channel_open_message(&channels, sender, getpid());
+    uint32_t nested = (uint32_t)kernel_channel_open_message(&channels, sender, getpid());
+    KernelChannelMove drop = {.channel = nested};
+    CHECK_EQ(kernel_channel_send_moves(&channels, abandoned, message, &drop, 1), 0);
+    drop.channel = abandoned;
+    CHECK_EQ(kernel_channel_send_moves(&channels, carrier, message, &drop, 1), 0);
+    kernel_channel_release(&channels, carrier, receiver);
+    CHECK(kernel_channel_aborted(&channels, abandoned));
+    CHECK(kernel_channel_aborted(&channels, nested));
+}
+
 int main(void) {
     setup();
     check_records();
@@ -383,5 +425,6 @@ int main(void) {
     check_abort();
     check_capacities();
     check_process_gone();
+    check_receive_moves();
     return check_result();
 }

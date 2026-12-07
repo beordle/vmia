@@ -54,6 +54,15 @@ static unsigned holders_of(const KernelChannel *channel) {
     return total;
 }
 
+static int exclusive_receiver(const KernelChannel *channel, int32_t pid) {
+    return channel && channel->state == KERNEL_CHANNEL_OPEN && !channel->receive_in &&
+           channel->holders[0].pid == pid && channel->holders[0].count == 1 && holders_of(channel) == 1;
+}
+
+static uint32_t handle_of(const KernelChannels *channels, const KernelChannel *channel) {
+    return (channel->generation << HANDLE_INDEX_BITS) | ((uint32_t)(channel - channels->area->channels) + 1);
+}
+
 // ---- Wake-ups -----------------------------------------------------------------------------------
 
 // At most one wake-up for each process a change concerns, sent once the lock is released.
@@ -139,6 +148,7 @@ int64_t kernel_channel_open_message(KernelChannels *channels, int32_t pid, int64
 int kernel_channel_hold(KernelChannels *channels, uint32_t handle, int32_t pid, int64_t host) {
     kernel_channel_lock(channels);
     KernelChannel *channel = channel_of(channels, handle);
+    if (channel && channel->receive_in) channel = NULL;
     int result = channel ? -LINUX_ENFILE : -LINUX_EBADF;
     KernelChannelHolder *empty = NULL;
     for (unsigned i = 0; channel && i < KERNEL_CHANNEL_HOLDERS; ++i) {
@@ -159,7 +169,10 @@ int kernel_channel_hold(KernelChannels *channels, uint32_t handle, int32_t pid, 
     return result;
 }
 
-// Ends every call of the channel with -ENOTCONN, under the lock.
+static void free_if_unused(KernelChannel *channel);
+
+// Ends every call and destroys any receive ends traveling in this queue.
+// Moving a receive end checks the carrier chain for cycles.
 static void abort_locked(KernelChannels *channels, KernelChannel *channel, uint32_t handle, int shut_error,
                          Wakeups *wakeups) {
     KernelChannelArea *area = channels->area;
@@ -183,18 +196,25 @@ static void abort_locked(KernelChannels *channels, KernelChannel *channel, uint3
         default: break; // FILLING, TAKING and REPLYING finish and look again
         }
     }
+    for (unsigned index = 0; index < KERNEL_CHANNELS; ++index) {
+        KernelChannel *moved = &area->channels[index];
+        if (moved->receive_in != handle) continue;
+        moved->receive_in = 0;
+        abort_locked(channels, moved, handle_of(channels, moved), -LINUX_ENODEV, wakeups);
+        free_if_unused(moved);
+    }
     wake_slot_waiters(wakeups, area); // freed slots, and waits on the user's record
     wake_receivers(wakeups, channel, handle);
 }
 
 // Frees a channel nothing holds or references any more, under the lock.
 static void free_if_unused(KernelChannel *channel) {
-    if (!holders_of(channel) && !channel->references) channel->state = KERNEL_CHANNEL_FREE;
+    if (!holders_of(channel) && !channel->references && !channel->receive_in) channel->state = KERNEL_CHANNEL_FREE;
 }
 
 // After a hold went: a channel left without receivers is aborted, then freed when unreferenced.
 static void after_release(KernelChannels *channels, KernelChannel *channel, uint32_t handle, Wakeups *wakeups) {
-    if (holders_of(channel)) return;
+    if (holders_of(channel) || channel->receive_in) return;
     if (channel->state == KERNEL_CHANNEL_OPEN) abort_locked(channels, channel, handle, -LINUX_ENODEV, wakeups);
     free_if_unused(channel);
 }
@@ -482,6 +502,123 @@ static KernelChannelSlot *next_queued(KernelChannels *channels, uint32_t handle)
     return best;
 }
 
+// Insert a one-way message in a free slot while the transfer holds the area lock.
+static void queue_move_message(KernelChannels *channels, KernelChannelSlot *slot, uint32_t handle,
+                               KernelChannelMessage message) {
+    slot->channel = handle;
+    slot->id = slot->priority = 0;
+    slot->one_way = 1;
+    slot->sender = slot->sender_host = 0;
+    slot->abandoned = slot->error = 0;
+    slot->length = (uint32_t)parts_length(message.parts, message.count);
+    gather(payload_of(channels, slot), message.parts, message.count);
+    slot->sequence = ++channels->area->sequence;
+    slot->state = KERNEL_SLOT_QUEUED;
+}
+
+static void move_queue_after_prefix(KernelChannelArea *area, uint32_t handle, uint64_t previous_sequence) {
+    for (;;) {
+        KernelChannelSlot *oldest = NULL;
+        for (unsigned i = 0; i < KERNEL_CHANNEL_SLOTS; ++i) {
+            KernelChannelSlot *slot = &area->slots[i];
+            if (slot->state == KERNEL_SLOT_QUEUED && slot->channel == handle &&
+                slot->sequence <= previous_sequence && (!oldest || slot->sequence < oldest->sequence))
+                oldest = slot;
+        }
+        if (!oldest) break;
+        oldest->sequence = ++area->sequence;
+    }
+}
+
+int kernel_channel_send_moves(KernelChannels *channels, uint32_t carrier, KernelChannelMessage message,
+                              const KernelChannelMove *moves, size_t count) {
+    if (count > KERNEL_CHANNELS) return -LINUX_EINVAL;
+    size_t needed = 1;
+    if (parts_length(message.parts, message.count) > KERNEL_CHANNEL_PAYLOAD) return -LINUX_EMSGSIZE;
+    for (size_t i = 0; i < count; ++i) {
+        if (moves[i].count > KERNEL_CHANNEL_SLOTS - needed) return -LINUX_EAGAIN;
+        needed += moves[i].count;
+        for (size_t j = 0; j < moves[i].count; ++j)
+            if (parts_length(moves[i].prefix[j].parts, moves[i].prefix[j].count) > KERNEL_CHANNEL_PAYLOAD)
+                return -LINUX_EMSGSIZE;
+    }
+
+    kernel_channel_lock(channels);
+    KernelChannel *destination = channel_of(channels, carrier);
+    int error = !destination || destination->state != KERNEL_CHANNEL_OPEN ? -LINUX_ENOTCONN : 0;
+    int32_t pid = self_pid(channels);
+    for (size_t i = 0; !error && i < count; ++i) {
+        uint32_t handle = moves[i].channel;
+        if (!exclusive_receiver(channel_of(channels, handle), pid)) error = -LINUX_EPERM;
+        for (size_t j = 0; !error && j < i; ++j)
+            if (moves[j].channel == handle) error = -LINUX_EINVAL;
+        for (uint32_t ancestor = carrier; !error && ancestor;) {
+            if (ancestor == handle) error = -LINUX_EINVAL;
+            KernelChannel *channel = channel_of(channels, ancestor);
+            ancestor = channel ? channel->receive_in : 0;
+        }
+    }
+    KernelChannelArea *area = channels->area;
+    KernelChannelSlot *slots[KERNEL_CHANNEL_SLOTS];
+    size_t used = 0;
+    for (unsigned i = 0; !error && used < needed && i < KERNEL_CHANNEL_SLOTS; ++i)
+        if (area->slots[i].state == KERNEL_SLOT_FREE) slots[used++] = &area->slots[i];
+    if (error || used != needed) {
+        kernel_channel_unlock(channels);
+        return error ? error : -LINUX_EAGAIN;
+    }
+    used = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const KernelChannelMove *move = &moves[i];
+        KernelChannel *channel = channel_of(channels, move->channel);
+        const uint64_t previous_sequence = area->sequence;
+        for (size_t j = 0; j < move->count; ++j)
+            queue_move_message(channels, slots[used++], move->channel, move->prefix[j]);
+        if (move->count) move_queue_after_prefix(area, move->channel, previous_sequence);
+        channel->holders[0] = (KernelChannelHolder){0};
+        channel->receive_in = carrier;
+    }
+    queue_move_message(channels, slots[used], carrier, message);
+    Wakeups wakeups = {0};
+    wake_receivers(&wakeups, destination, carrier);
+    unlock_and_wake(channels, &wakeups);
+    return 0;
+}
+
+int kernel_channel_claim_moves(KernelChannels *channels, uint32_t carrier, const uint32_t *handles, size_t count) {
+    int32_t pid = self_pid(channels);
+    int64_t host = self_host(channels);
+    kernel_channel_lock(channels);
+    int error = exclusive_receiver(channel_of(channels, carrier), pid) ? 0 : -LINUX_EPERM;
+    for (size_t i = 0; !error && i < count; ++i) {
+        KernelChannel *channel = channel_of(channels, handles[i]);
+        if (!channel || channel->receive_in != carrier || channel->state != KERNEL_CHANNEL_OPEN)
+            error = -LINUX_EBADF;
+    }
+    if (!error) {
+        for (size_t i = 0; i < count; ++i) {
+            KernelChannel *channel = channel_of(channels, handles[i]);
+            channel->receive_in = 0;
+            channel->holders[0] = (KernelChannelHolder){.pid = pid, .count = 1, .host = host};
+        }
+    }
+    kernel_channel_unlock(channels);
+    return error;
+}
+
+void kernel_channel_discard_move(KernelChannels *channels, uint32_t carrier, uint32_t handle) {
+    Wakeups wakeups = {0};
+    kernel_channel_lock(channels);
+    KernelChannel *channel = channel_of(channels, handle);
+    if (exclusive_receiver(channel_of(channels, carrier), self_pid(channels)) &&
+        channel && channel->receive_in == carrier) {
+        channel->receive_in = 0;
+        abort_locked(channels, channel, handle, -LINUX_ENODEV, &wakeups);
+        free_if_unused(channel);
+    }
+    unlock_and_wake(channels, &wakeups);
+}
+
 int64_t kernel_channel_receive(KernelChannels *channels, uint32_t handle, void *buffer, size_t capacity,
                                int nonblock, struct KernelTask *task) {
     kernel_channel_lock(channels);
@@ -490,6 +627,10 @@ int64_t kernel_channel_receive(KernelChannels *channels, uint32_t handle, void *
         if (!channel) {
             kernel_channel_unlock(channels);
             return -LINUX_ENODEV;
+        }
+        if (channel->receive_in) {
+            kernel_channel_unlock(channels);
+            return -LINUX_EAGAIN;
         }
         KernelChannelSlot *slot = next_queued(channels, handle);
         if (slot) {
@@ -616,7 +757,7 @@ int kernel_channel_wait_user(KernelChannels *channels, uint32_t handle, int (*re
 int kernel_channel_ready(KernelChannels *channels, uint32_t handle) {
     kernel_channel_lock(channels);
     KernelChannel *channel = channel_of(channels, handle);
-    int ready = !channel || channel->shut_error || next_queued(channels, handle);
+    int ready = !channel || (!channel->receive_in && (channel->shut_error || next_queued(channels, handle)));
     kernel_channel_unlock(channels);
     return ready;
 }
