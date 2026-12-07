@@ -1041,6 +1041,9 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_MSYNC: return linux_memory_sync(&self.space, args[0], args[1], args[2]);
     case GUEST_BRK: return (int64_t)linux_memory_brk(&self.space, args[0]);
     case GUEST_ARCH_PRCTL: return worker.engine->arch_prctl(thread, args[0], args[1]);
+    case GUEST_THREAD_BASES:
+        worker.engine->thread_bases(thread, (int)args[0], (uint64_t *)(uintptr_t)args[1]);
+        return 0;
     case GUEST_SET_TID_ADDRESS: // core/ answers with the guest tid
         thread->clear_child_tid = args[0];
         return 0;
@@ -1766,7 +1769,8 @@ int instance_run(const RunSpec *spec) {
     const char *page_error = guest_abi_check_host_page(&guest_abi_x86_64, (size_t)sysconf(_SC_PAGESIZE));
     if (page_error) fail(page_error);
     self.process = (KernelProcess){
-        .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .host = &linux_host_system, .memory = &self.space.memory};
+        .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .host = &linux_host_system, .memory = &self.space.memory,
+        .guest_host = &host};
     kernel_locks_init(&self.process.locks, KERNEL_LOCKS_FINE);
     // ELFRUN_WINDOW, an experiment (refactor/22-single-process.md): the process's memory in a guest
     // window (arch/window.h), as a host process that holds several guest processes keeps each. 1 or
