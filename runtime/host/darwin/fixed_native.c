@@ -1025,13 +1025,23 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
                 DarwinSandboxQuery request;
                 char operation[64], name[256];
                 if (!guest_copy_in(engine.memory, arch->saved_x[2], &request, sizeof(request)) &&
-                    darwin_sandbox_is_name_filter(request.filter) &&
-                    !guest_copy_string(engine.memory, request.operation, operation, sizeof(operation)) &&
-                    darwin_sandbox_mach_operation(operation) &&
-                    !guest_copy_string(engine.memory, request.argument, name, sizeof(name)))
-                    dprintf(engine.diagnostic_fd, "elfrun Darwin Sandbox %s name=%s pid=%llu version=%llu -> %lld worker=%d\n",
-                            operation, name, (unsigned long long)request.pid, (unsigned long long)request.pid_version,
-                            (long long)result.value, getpid());
+                    !guest_copy_string(engine.memory, request.operation, operation, sizeof(operation))) {
+                    if (darwin_sandbox_is_name_filter(request.filter) && darwin_sandbox_mach_operation(operation) &&
+                        !guest_copy_string(engine.memory, request.argument, name, sizeof(name)))
+                        dprintf(engine.diagnostic_fd, "elfrun Darwin Sandbox %s name=%s pid=%llu version=%llu -> %lld worker=%d\n",
+                                operation, name, (unsigned long long)request.pid, (unsigned long long)request.pid_version,
+                                (long long)result.value, getpid());
+                    if (darwin_sandbox_service_operation(operation)) {
+                        uint64_t decision;
+                        int64_t outcome = result.value;
+                        if (!outcome && !guest_copy_in(engine.memory, request.decision, &decision, sizeof(decision)))
+                            outcome = (int64_t)decision;
+                        dprintf(engine.diagnostic_fd,
+                                "elfrun Darwin Sandbox %s filter=%llu pid=%llu version=%llu -> %lld worker=%d\n",
+                                operation, (unsigned long long)request.filter, (unsigned long long)request.pid,
+                                (unsigned long long)request.pid_version, (long long)outcome, getpid());
+                    }
+                }
             } else if (sandbox && command == DARWIN_SANDBOX_APPLY_PROFILE) {
                 DarwinSandboxApply request;
                 if (!guest_copy_in(engine.memory, arch->saved_x[2], &request, sizeof(request)))

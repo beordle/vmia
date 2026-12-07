@@ -20,6 +20,7 @@ static int verify_sysv_denied(void) {
 
 #include <dlfcn.h>
 #include <IOKit/IOKitLib.h>
+#include <mach/mach.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -30,6 +31,7 @@ static int verify_sysv_denied(void) {
 #include <sys/wait.h>
 
 extern int sandbox_check(pid_t pid, const char *operation, int filter, ...);
+extern int sandbox_check_by_audit_token(audit_token_t audit, const char *operation, int filter, ...);
 
 static int create_file(int directory, const char *name) {
     int file = openat(directory, name, O_CREAT | O_EXCL | O_WRONLY, 0600);
@@ -54,8 +56,9 @@ static int install_policy(const char *directory) {
     if (!compile || !apply || !release) return 1;
     char source[4096];
     int length = snprintf(source, sizeof(source),
-        "(version 1) (allow default) (allow file-write-setugid job-creation) "
-        "(deny ipc-sysv* file-search system-kas-info) "
+        "(version 1) (allow default) (allow file-write-setugid) "
+        "(deny ipc-sysv* file-search system-kas-info appleevent-send authorization-right-obtain job-creation) "
+        "(deny file-write-finderinfo (literal \"/vmia-xattr-restricted\")) "
         "(deny file-write-unlink (subpath \"%s/blocked\")) "
         "(deny file-write-create (subpath \"%s/create-blocked\")) "
         "(deny file-write-create (require-all (subpath \"%s/typed\") (vnode-type REGULAR-FILE))) "
@@ -91,6 +94,20 @@ static int install_policy(const char *directory) {
 }
 
 enum { EXEC_DENIED = 43, SANDBOX_FILTER_PATH = 1 };
+
+static int verify_service_policy(void) {
+    enum { FILTER_NONE = 0, FILTER_APPLEEVENT_DESTINATION = 4, FILTER_RIGHT_NAME = 5 };
+    audit_token_t token;
+    mach_msg_type_number_t words = TASK_AUDIT_TOKEN_COUNT;
+    if (task_info(mach_task_self(), TASK_AUDIT_TOKEN, (task_info_t)&token, &words) != KERN_SUCCESS ||
+        words != TASK_AUDIT_TOKEN_COUNT) return 1;
+    if (sandbox_check_by_audit_token(token, "job-creation", FILTER_NONE) != 1 ||
+        sandbox_check_by_audit_token(token, "appleevent-send", FILTER_APPLEEVENT_DESTINATION, "com.apple.finder") != 1 ||
+        sandbox_check_by_audit_token(token, "authorization-right-obtain", FILTER_RIGHT_NAME, "system.preferences") != 1 ||
+        sandbox_check(getppid(), "job-creation", FILTER_NONE) != 0) return 1;
+    token.val[7] ^= 1;
+    return sandbox_check_by_audit_token(token, "job-creation", FILTER_NONE) != -1 || errno != ESRCH;
+}
 
 static int check_exec_argument(const char *path, const char *argument, int expected_exit) {
     pid_t child = fork();
@@ -365,6 +382,9 @@ int main(int argc, char **argv) {
     if (verify_process_signals()) return 31;
     if (verify_exec_transitions()) return 32;
     if (verify_sysv_denied()) return 34;
+    if (verify_service_policy()) return 35;
+    if (sandbox_check(getpid(), "file-write-finderinfo", SANDBOX_FILTER_PATH, "/vmia-xattr-restricted") != 1 ||
+        sandbox_check(getpid(), "file-write-finderinfo", SANDBOX_FILTER_PATH, "/vmia-xattr-open")) return 36;
     if (sandbox_check(getpid(), "file-mknod", SANDBOX_FILTER_PATH, "typed") != 1 ||
         sandbox_check(getpid(), "file-mount", SANDBOX_FILTER_PATH, "mount-alias") != 1 ||
         sandbox_check(getpid(), "file-mount-update", SANDBOX_FILTER_PATH, "mount-blocked") != 1 ||

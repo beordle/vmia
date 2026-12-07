@@ -4476,7 +4476,15 @@ static int darwin_sandbox_check(KernelTask *task, const GuestHost *host, uint64_
         operation = darwin_sandbox_mach_operation(operation_name);
         unsigned shm_operation = darwin_sandbox_shm_operation(operation_name);
         unsigned path_operation = darwin_sandbox_path_operation(operation_name);
-        if (shm_operation) {
+        unsigned service_operation = darwin_sandbox_service_operation(operation_name);
+        if (service_operation) {
+            operation = service_operation;
+            if (!darwin_sandbox_service_filter(operation, request.filter)) return -LINUX_ENOSYS;
+            if (request.filter != DARWIN_SANDBOX_NO_FILTER) {
+                error = guest_copy_string(memory, request.argument, argument, sizeof(argument));
+                if (error) return error;
+            }
+        } else if (shm_operation) {
             if (request.filter != DARWIN_SANDBOX_POSIX_NAME) return -LINUX_ENOSYS;
             operation = shm_operation;
             error = guest_copy_string(memory, request.argument, argument, 256);

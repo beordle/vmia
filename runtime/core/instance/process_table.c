@@ -1967,7 +1967,7 @@ int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observ
         if (!argument) {
             result = process->darwin_sandbox != 0;
         } else if (!process->darwin_sandbox) {
-            result = -LINUX_ENOSYS;
+            result = darwin_sandbox_service_filter(operation, filter) ? 0 : -LINUX_ENOSYS;
         } else {
             const KernelDarwinSandboxPolicy *policy = &records->darwin_sandbox_policies[process->darwin_sandbox - 1];
             DarwinSandboxProfile profile;

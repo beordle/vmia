@@ -62,9 +62,14 @@ static void check_admission(void) {
     bytes[16 + 2 * DARWIN_SANDBOX_FILE_CHROOT] = 0;
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
     bytes[16 + 2 * DARWIN_SANDBOX_FILE_CHROOT] = 1;
-    bytes[16 + 2] = 2; // unsupported appleevent-send must still be rejected
+    bytes[16 + 2 * DARWIN_SANDBOX_APPLEEVENT_SEND] = 2;
+    bytes[16 + 2 * DARWIN_SANDBOX_JOB_CREATION] = 2;
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    CHECK_EQ(darwin_sandbox_name_decision(&profile, DARWIN_SANDBOX_APPLEEVENT_SEND,
+                                        DARWIN_SANDBOX_APPLEEVENT_DESTINATION, "com.apple.finder"), 1);
+    bytes[16 + 2 * DARWIN_SANDBOX_JOB_CREATION] = 0; // conditional service decisions are unsupported
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
-    bytes[16 + 2] = 1;
+    bytes[16 + 2 * DARWIN_SANDBOX_JOB_CREATION] = 2;
     bytes[16 + 2 * STORAGE_CLASS_MAP] = 0; // a conditional classifier is unsupported
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
     bytes[16 + 2 * STORAGE_CLASS_MAP] = 2;
