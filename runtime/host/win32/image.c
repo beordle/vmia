@@ -113,22 +113,32 @@ failure:
 }
 
 // Maps planned ELF file `file` into `image`, as core loads an image (core/task/image.h: the instance's
-// copy of it where there is one), where core/mm/mm.h's layout puts it (`hint`); a fixed-address one
-// as map_fixed_elf does. Sets *bias (when given) to its load bias. 0 or a negative Linux errno.
+// copy of it where there is one): a fixed-address one at its own addresses, as on Linux, any other
+// where core/mm/mm.h's layout puts it (`hint`). Only a worker whose guest addresses are not the
+// host's (WindowsLoader.place_fixed) maps a fixed-address one apart, as map_fixed_elf does. Sets
+// *bias (when given) to its load bias. 0 or a negative Linux errno.
+//
+// Every other image goes through the address space (MmSpace), as a snapshot's restore makes its
+// memory again: mprotect, munmap and the snapshot see the same regions in a process that started
+// here and in one restored from any host.
 static int map_elf(const WindowsLoader *loader, const KernelImageFile *file, ElfImage *plan, WindowsImage *image,
                    uint64_t hint, GuestAddress *bias) {
     if (image->mapped_count == WINDOWS_IMAGE_ELF_LIMIT) return -LINUX_ENOMEM;
-    if (plan->fixed) return map_fixed_elf(loader, file->bytes->data, plan, image, hint, bias);
+    if (plan->fixed && loader->place_fixed) return map_fixed_elf(loader, file->bytes->data, plan, image, hint, bias);
     uint64_t low, high;
     int error = kernel_image_span(plan, image->memory.page_size, &low, &high);
     if (error) return error;
-    // Free address space where the layout puts it, which no other image of this process holds (an
-    // execve builds the new image beside the old one), for core to place the image at.
-    void *free_space = windows_guest_alloc(&image->memory, hint, (size_t)(high - low), MEM_RESERVE, PAGE_NOACCESS);
-    if (!free_space) return -LINUX_ENOMEM;
-    VirtualFree(free_space, 0, MEM_RELEASE);
+    uint64_t at = 0;
+    if (!plan->fixed) {
+        // Free address space where the layout puts it, which no other image of this process holds
+        // (an execve builds the new image beside the old one), for core to place the image at.
+        void *free_space = windows_guest_alloc(&image->memory, hint, (size_t)(high - low), MEM_RESERVE, PAGE_NOACCESS);
+        if (!free_space) return -LINUX_ENOMEM;
+        VirtualFree(free_space, 0, MEM_RELEASE);
+        at = (uintptr_t)free_space;
+    }
     MmSpace space = windows_memory_space(&image->memory, &image->allocations);
-    int64_t moved = kernel_image_load(&space, loader->instance, file, plan, (uintptr_t)free_space, 1);
+    int64_t moved = kernel_image_load(&space, loader->instance, file, plan, at, !plan->fixed);
     if (moved < 0) return (int)moved;
     uint64_t base = low + (uint64_t)moved;
     image->mapped[image->mapped_count++] = (WindowsMappedElf){

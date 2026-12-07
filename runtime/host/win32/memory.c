@@ -768,8 +768,16 @@ static const MmHost windows_host = {
     .file_granule = MM_GRANULE,
 };
 
+// The worker's window (MmSpace.low, .high): all the address space a Windows process may allocate,
+// from 64 KiB (Windows' lowest, as Linux's usual vm.mmap_min_addr) to the top of its 47 bits, as
+// the Linux worker's window is the guest's whole address space. What has an address of its own
+// goes there as on Linux (core/mm/mm.h): a fixed-address program at 0x400000, MAP_FIXED, a
+// snapshot's mappings restored from any host; what the kernel places stays in the arena.
+enum { WINDOW_LOW = 0x10000 };
+static const uint64_t window_high = UINT64_C(0x7fffffff0000);
+
 static MmSpace space_of(GuestMemory *memory, WindowsAllocation **allocations) {
-    return (MmSpace){.memory = memory, .low = MM_ARENA, .high = MM_ARENA_END,
+    return (MmSpace){.memory = memory, .low = WINDOW_LOW, .high = window_high,
                      .map_32bit_limit = map_32bit_limit, .host = &windows_host, .context = allocations};
 }
 
