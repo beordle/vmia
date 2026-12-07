@@ -57,3 +57,62 @@ vmia 的 x86 AOT 引擎在桌面上退役了（`05-engine.md` 的"AOT 退役"）
 5. **解释器兜底**：线程化代码。
 
 第 1、2 步就能回答这个实验的核心问题：全量翻译出来的 rootfs 有多大，跑起来有多快。
+
+## 6. 第一轮验证结果（2026-12-07）
+
+### 6.1 全量翻译的体积（在 x86 容器里用现有 arm64 翻译器实测）
+
+**样本：** Alpine 3.21 aarch64 的 80 个包，包括 alpine-base、busybox、bash、coreutils、python3、nodejs、git、sqlite、openssl、curl、gcc、make、perl、vim。解压后 340 MB，含 362 个 ELF。
+
+**工具：** `aarch64_translate_page` 逐页翻译每个可执行段，页大小 1 KiB，`immutable=1`。工具和下载脚本在会话的 scratchpad 里，没有提交。
+
+| | 普通模式 | 带窗口基址（`redirect_low_window`） |
+| --- | --- | --- |
+| 可执行段 | 219 MiB | 219 MiB |
+| 其中真正的代码节（`SHF_EXECINSTR`） | 126 MiB，去掉 gcc 后 62 MiB | 同左 |
+| 翻译后的主体代码 / 可执行段 | 1.27 倍 | 1.56 倍 |
+| 冷存根 / 可执行段 | 1.54 倍 | 1.93 倍 |
+| 偏移表（压缩格式）/ 可执行段 | 0.28 倍 | 0.28 倍 |
+| 失败的页 | 0 | 0 |
+| 翻译耗时 | 1.9 s | 1.6 s |
+
+**结论：**
+- 只翻译代码节就够了。
+- 冷存根是影子引擎"首次跳转时回引擎链接"用的。AOT 在构建时就能解析所有直接跳转，【推断】冷存根基本可以去掉。
+- 估计翻译结果：整套约 195–230 MiB；去掉 gcc（仍含 python3、node、git、vim、sqlite、openssl、curl）约 100–115 MiB。
+
+### 6.2 间接跳转查表的代价（x86 上的微基准，作为代理）
+
+`fib(32)` 几乎全是调用和返回，是最坏情况：
+
+| 版本 | 时间 | 相对原生 |
+| --- | --- | --- |
+| 原生 call/ret | 10.3 ms | 1.00 |
+| `ret` 查一层稠密表 | 12.9 ms | 1.24 |
+| `ret` 查两层压缩表（arm64 翻译器的偏移表格式） | 14.2–15.4 ms | 1.37–1.46 |
+| vmia 现有 x86 影子引擎跑 `calls.c` fib（参照） | — | 约 1.0–1.3，噪声大 |
+
+影子引擎能更快，是因为它在运行时学习 `ret` 最常去的目标，再把比较写进代码。iOS 上翻译后的代码不可改，这招用不了。arm64 引擎已经有每线程返回栈：调用时压入（guest 返回地址, 翻译后地址），`ret` 时弹出比对，不需要改代码，AOT 下照样可用，查表只作为不命中时的兜底。所以 `ret` 的开销预计接近现在的 arm64 引擎。
+
+### 6.3 iOS 平台限制（子代理查证，出处是 Apple 文档、论坛和开源代码）
+
+| 问题 | 结论 |
+| --- | --- |
+| 进程内写时复制 | 可行。`mach_vm_*` 在 iOS SDK 中不开放（`mach_vm.h` 直接报错）；`vm_map(copy=TRUE)`、`vm_remap`、`vm_copy`、`mach_make_memory_entry_64` 是公开 API，已上架的 PLCrashReporter 在 iOS 上这样用。另一条路是 iSH 的做法：软件页表里自己做写时复制，完全不依赖 Mach |
+| fork、posix_spawn、execve | 不可行（Apple DTS 的 Quinn 在论坛上明确说过） |
+| 翻译代码的形式 | 必须包成 `.framework`，不支持裸 `.dylib`；同一 Team ID 签名，可以 `dlopen`；不支持嵌套 framework |
+| 体积上限 | App 解压后不超过 4GB；每个可执行文件的 `__TEXT` 合计不超过 500MB（是否按 framework 分别计算需要实测）；超过 200MB 时 App Store Connect 提示蜂窝网络下载警告 |
+| 可执行代码能否后下载 | 不能。On-Demand Resources 文档明确排除可执行代码，审核指南 2.5.2 禁止下载执行代码；下载的 Mach-O 也过不了签名校验。rootfs 数据镜像可以后下载 |
+| 地址空间 | 默认可用约 7GB；`com.apple.developer.kernel.extended-virtual-addressing` 授权后约 63GB（XNU 的 jumbo 模式）。**必须申请**，否则只放得下一两个 4GiB 的 guest 窗口 |
+| 物理内存 | 没有公开上限，实测约 3–6GB，随设备和系统版本变化；加 `increased-memory-limit` 授权，运行时用 `os_proc_available_memory()` 控制 guest 总内存 |
+| 信号与异常 | SIGSEGV/SIGBUS 处理器可用（Mono 就这么做）；进程内 Mach 异常处理在 iOS 上不可行（Quinn 的说法），vmia 的写监视要走信号路径 |
+| 后台 | 切到后台约 5 秒后被挂起，长时间运行的 guest 进程只能在前台可靠运行 |
+| 审核 | 2.5.2 条禁止下载执行改变功能的代码；4.7 条允许 PC 模拟器"下载游戏"。iSH 2020 年因远程装包被引用 2.5.2 要求下架，申诉后保住；UTM SE 2024 年先被拒后获批。稳妥定位：自包含的终端或开发工具，不内置能下载可执行代码的仓库 |
+| 其他 | `stat`、开机时间、磁盘空间等属于"required reason API"，要在 privacy manifest 里声明 |
+
+### 6.4 对设计的影响
+
+1. **fork 用写时复制：** 先试 `vm_map(copy=TRUE)`，不行就退到 iSH 式的软件写时复制。
+2. **窗口：** 必须申请扩展虚拟寻址授权，每个 guest 进程限制在 4GiB 窗口内，用 `[x27, wN, uxtw]`，每次访存 0–1 条额外指令。
+3. **打包：** 翻译代码按 500MB 的 `__TEXT` 上限拆成若干 framework；rootfs 数据镜像首次启动后下载，用版本号加内容哈希与翻译代码配对。
+4. **写监视：** vmia 若在 macOS 上用 Mach 异常处理，iOS 版要改用信号路径。
