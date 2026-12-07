@@ -2259,6 +2259,9 @@ static int process_sandbox_access_with_xattr(KernelProcessTable *table, int32_t 
             if (!result) {
                 if (client)
                     result = darwin_sandbox_iokit_open_decision(&profile, client);
+                else if (operation == DARWIN_SANDBOX_NETWORK_BIND || operation == DARWIN_SANDBOX_NETWORK_INBOUND ||
+                         operation == DARWIN_SANDBOX_NETWORK_OUTBOUND)
+                    result = darwin_sandbox_socket_decision(&profile, operation, argument, selector);
                 else if (operation == DARWIN_SANDBOX_FILE_WRITE_CREATE)
                     result = darwin_sandbox_create_decision(&profile, argument, selector);
                 else if (filter == DARWIN_SANDBOX_PATH)
@@ -2363,9 +2366,11 @@ int kernel_ptable_darwin_sandbox_xattr(KernelProcessTable *table, int32_t pid, e
                                              NULL, NULL, name);
 }
 
-int kernel_ptable_darwin_sandbox_socket(KernelProcessTable *table, int32_t pid, unsigned operation, const char *path) {
-    if (operation == DARWIN_SANDBOX_NETWORK_BIND || operation == DARWIN_SANDBOX_NETWORK_OUTBOUND)
-        return process_sandbox_access(table, pid, operation, DARWIN_SANDBOX_PATH, path, 0, NULL, NULL);
+int kernel_ptable_darwin_sandbox_socket(KernelProcessTable *table, int32_t pid, unsigned operation,
+                                       const char *path, unsigned socket) {
+    if (operation == DARWIN_SANDBOX_NETWORK_BIND || operation == DARWIN_SANDBOX_NETWORK_INBOUND ||
+        operation == DARWIN_SANDBOX_NETWORK_OUTBOUND)
+        return process_sandbox_access(table, pid, operation, DARWIN_SANDBOX_PATH, path, socket, NULL, NULL);
     return process_sandbox_access(table, pid, operation, DARWIN_SANDBOX_NO_FILTER, "", 0, NULL, NULL);
 }
 

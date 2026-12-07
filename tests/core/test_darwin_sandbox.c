@@ -183,6 +183,43 @@ static void check_sysctl_write(void) {
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
 }
 
+static void check_local_socket(void) {
+    enum { OPERATIONS = 195, NODES = 408, DATA = NODES + 32, SOCKET_LOCAL = 8 };
+    uint8_t bytes[DATA + 12] = {[2] = 4, [4] = OPERATIONS};
+    for (unsigned i = 0; i < OPERATIONS; ++i) bytes[16 + i * 2] = 3;
+    bytes[16 + DARWIN_SANDBOX_NETWORK_BIND * 2] = 0;
+    bytes[16 + DARWIN_SANDBOX_NETWORK_INBOUND * 2] = 1;
+    const uint8_t body[] = {
+        0, SOCKET_LOCAL, 1, 0, 3, 0, 2, 0,
+        0, SOCKET_LOCAL, 0, 0, 3, 0, 2, 0,
+        1, 5, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0,
+        11, 0, 0, 0, 0, 0, 0, 0, // (local udp)
+        3, 0, 0, 0,              // (local ip)
+    };
+    memcpy(bytes + NODES, body, sizeof(body));
+    DarwinSandboxProfile profile;
+    CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    CHECK_EQ(darwin_sandbox_socket_decision(&profile, DARWIN_SANDBOX_NETWORK_BIND, NULL,
+                                           DARWIN_SANDBOX_SOCKET_TCP), 0);
+    CHECK_EQ(darwin_sandbox_socket_decision(&profile, DARWIN_SANDBOX_NETWORK_BIND, NULL,
+                                           DARWIN_SANDBOX_SOCKET_UDP), 0);
+    CHECK_EQ(darwin_sandbox_socket_decision(&profile, DARWIN_SANDBOX_NETWORK_BIND, "/tmp/sock",
+                                           DARWIN_SANDBOX_SOCKET_OTHER), 1);
+    CHECK_EQ(darwin_sandbox_socket_decision(&profile, DARWIN_SANDBOX_NETWORK_INBOUND, NULL,
+                                           DARWIN_SANDBOX_SOCKET_TCP), 1);
+    CHECK_EQ(darwin_sandbox_socket_decision(&profile, DARWIN_SANDBOX_NETWORK_INBOUND, NULL,
+                                           DARWIN_SANDBOX_SOCKET_UDP), 0);
+    CHECK_EQ(darwin_sandbox_socket_decision(&profile, DARWIN_SANDBOX_NETWORK_INBOUND, NULL,
+                                           DARWIN_SANDBOX_SOCKET_OTHER), 1);
+    bytes[DATA + 2] = 53; // Matching a concrete port requires more than the transport.
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+    bytes[DATA + 2] = 0;
+    bytes[16 + DARWIN_SANDBOX_NETWORK_OUTBOUND * 2] = 1;
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+}
+
 static void check_path(void) {
     // The native compiler emits this program for (subpath "/test").
     uint8_t bytes[] = {
@@ -373,6 +410,7 @@ int main(void) {
     check_platform_attribute();
     check_exec_transition();
     check_sysctl_write();
+    check_local_socket();
     check_path();
     check_wide_alternative();
     check_byte_class();

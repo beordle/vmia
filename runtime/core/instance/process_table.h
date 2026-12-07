@@ -467,7 +467,8 @@ int kernel_ptable_darwin_sandbox_path(KernelProcessTable *table, int32_t pid, en
                                      const char *path, uint32_t mode);
 int kernel_ptable_darwin_sandbox_xattr(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxPathOp op,
                                      const char *path, const char *name);
-int kernel_ptable_darwin_sandbox_socket(KernelProcessTable *table, int32_t pid, unsigned operation, const char *path);
+int kernel_ptable_darwin_sandbox_socket(KernelProcessTable *table, int32_t pid, unsigned operation,
+                                       const char *path, unsigned socket);
 enum KernelDarwinSandboxShmOp {
     KERNEL_DARWIN_SHM_READ, KERNEL_DARWIN_SHM_CREATE, KERNEL_DARWIN_SHM_WRITE, KERNEL_DARWIN_SHM_UNLINK,
 };
