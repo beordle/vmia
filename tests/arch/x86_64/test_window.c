@@ -1,0 +1,227 @@
+// The window mode of the x86-64 translator (runtime/arch/x86_64/window.h), against the code it
+// emits without it: each case is one guest instruction, run once as a block of ordinary code, with
+// guest memory at the guest's own addresses, and once as a block of a guest window, with the same
+// memory at the window's base + those addresses, GS at the base and RSP the host address of the
+// guest's stack (arch/window.h). Both runs start from the same registers and memory, and must end
+// with the same registers (RSP the guest's, from the window's host address), the same memory, or
+// the same fault.
+//
+// Needs FSGSBASE (rdgsbase and wrgsbase in user mode): skipped, and said so, without it.
+
+#include "block_harness.h"
+#include "arch/x86_64/window.h"
+
+#include <sys/auxv.h>
+
+enum {
+    GUEST = 0x10000000,         // where the guest's memory starts, a guest address
+    REGION = 1 << 20,           // how much of it there is
+    CASE_RIP = GUEST + 0x1000,  // where the instruction is, for RIP-relative operands
+    GUEST_SP = GUEST + 0x80000,
+};
+static const uintptr_t WINDOW = (uintptr_t)UINT64_C(0x7e0000000000); // the window's base
+static unsigned char *ordinary, *windowed;
+
+static __thread X86ThreadState *window_state __attribute__((tls_model("initial-exec")));
+
+static const struct {
+    const char *text;
+    size_t len;
+    unsigned char bytes[15];
+} cases[] = {
+    {"mov rax, [rbx]", 3, {0x48, 0x8b, 0x03}},
+    {"mov [rbx+8], rcx", 4, {0x48, 0x89, 0x4b, 0x08}},
+    {"add qword ptr [rsi+rdi*2+0x40], 5", 6, {0x48, 0x83, 0x44, 0x7e, 0x40, 0x05}},
+    {"movdqu xmm1, [rdx+16]", 5, {0xf3, 0x0f, 0x6f, 0x4a, 0x10}},
+    {"movdqu [rbp-32], xmm2", 5, {0xf3, 0x0f, 0x7f, 0x55, 0xe0}},
+    {"mov eax, [rip+0x200]", 6, {0x8b, 0x05, 0x00, 0x02, 0x00, 0x00}},
+    {"mov qword ptr [rip+0x300], 7", 11, {0x48, 0xc7, 0x05, 0x00, 0x03, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00}},
+    {"lea rax, [rbx+rsi*4+8]", 5, {0x48, 0x8d, 0x44, 0xb3, 0x08}},
+    {"mov rbp, rsp", 3, {0x48, 0x89, 0xe5}},
+    {"lea rdi, [rsp+16]", 5, {0x48, 0x8d, 0x7c, 0x24, 0x10}},
+    {"lea rdi, [rsp-200]", 8, {0x48, 0x8d, 0xbc, 0x24, 0x38, 0xff, 0xff, 0xff}},
+    {"mov rsp, rbp", 3, {0x48, 0x89, 0xec}},
+    {"lea rsp, [rbp-48]", 4, {0x48, 0x8d, 0x65, 0xd0}},
+    {"leave", 1, {0xc9}},
+    {"push rsp", 1, {0x54}},
+    {"pop rsp", 1, {0x5c}},
+    {"push rax", 1, {0x50}},
+    {"pop rbx", 1, {0x5b}},
+    {"push qword ptr [rbx]", 2, {0xff, 0x33}},
+    {"pop qword ptr [rbx+16]", 3, {0x8f, 0x43, 0x10}},
+    {"push qword ptr [rsp+8]", 4, {0xff, 0x74, 0x24, 0x08}},
+    {"cmp rsp, rax", 3, {0x48, 0x39, 0xc4}},
+    {"mov [rbx], rsp", 3, {0x48, 0x89, 0x23}},
+    {"mov rsp, [rbx]", 3, {0x48, 0x8b, 0x23}},
+    {"xchg rsp, rdx", 3, {0x48, 0x87, 0xd4}},
+    {"sub rsp, 64", 4, {0x48, 0x83, 0xec, 0x40}},
+    {"add rsp, 24", 4, {0x48, 0x83, 0xc4, 0x18}},
+    {"and rsp, -16", 4, {0x48, 0x83, 0xe4, 0xf0}},
+    {"mov eax, esp", 2, {0x89, 0xe0}},
+    {"mov rax, [rsp+8]", 5, {0x48, 0x8b, 0x44, 0x24, 0x08}},
+    {"mov [rsp-8], rbx", 5, {0x48, 0x89, 0x5c, 0x24, 0xf8}},
+    {"rep movsb", 2, {0xf3, 0xa4}},
+    {"rep stosq", 3, {0xf3, 0x48, 0xab}},
+    {"lodsb", 1, {0xac}},
+    {"cmpsb", 1, {0xa6}},
+    {"scasb", 1, {0xae}},
+    {"movsq", 2, {0x48, 0xa5}},
+    {"xlatb", 1, {0xd7}},
+    {"mov rax, fs:[0x28]", 9, {0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00}},
+    {"cmp rax, rax; cmovz rsp, rbx", 7, {0x48, 0x39, 0xc0, 0x48, 0x0f, 0x44, 0xe3}},
+    {"imul rax, rsp, 3", 4, {0x48, 0x6b, 0xc4, 0x03}},
+    {"movzx eax, byte ptr [rsi]", 3, {0x0f, 0xb6, 0x06}},
+    {"xadd [rdi], rax", 4, {0x48, 0x0f, 0xc1, 0x07}},
+    {"cmpxchg [rbx], rcx", 4, {0x48, 0x0f, 0xb1, 0x0b}},
+    {"lock add dword ptr [rbx], 1", 4, {0xf0, 0x83, 0x03, 0x01}},
+    {"vmovdqu ymm0, [rbx+32]", 5, {0xc5, 0xfe, 0x6f, 0x43, 0x20}},
+    {"vpaddd ymm1, ymm1, [rsi]", 4, {0xc5, 0xf5, 0xfe, 0x0e}},
+    {"call .+0x40", 5, {0xe8, 0x3b, 0x00, 0x00, 0x00}},
+    {"ret", 1, {0xc3}},
+    {"ret 16", 3, {0xc2, 0x10, 0x00}},
+    {"jmp qword ptr [rbx]", 2, {0xff, 0x23}},
+    {"call qword ptr [rbx+8]", 3, {0xff, 0x53, 0x08}},
+    {"call qword ptr [rip+0x200]", 6, {0xff, 0x15, 0x00, 0x02, 0x00, 0x00}},
+    {"jmp qword ptr [rsp+8]", 4, {0xff, 0x64, 0x24, 0x08}},
+    {"jmp rax", 2, {0xff, 0xe0}},
+    {"call rsp", 2, {0xff, 0xd4}},
+    {"rep movsq", 3, {0xf3, 0x48, 0xa5}},
+    {"rep cmpsb", 2, {0xf3, 0xa6}},
+    {"stosb", 1, {0xaa}},
+    {"rep scasb", 2, {0xf3, 0xae}},
+    {"mov al, byte ptr [0x10040010]", 7, {0x8a, 0x04, 0x25, 0x10, 0x00, 0x04, 0x10}},
+};
+
+static uint64_t rdfsbase(void) {
+    uint64_t base;
+    __asm__ volatile("rdfsbase %0" : "=r"(base));
+    return base;
+}
+static void wrgsbase(uint64_t base) { __asm__ volatile("wrgsbase %0" ::"r"(base) : "memory"); }
+
+static unsigned char *translate_case(const unsigned char *insn, size_t len, int window) {
+    X86TranslateRequest req = {
+        .bytes = insn,
+        .max_bytes = len,
+        .guest_rip = CASE_RIP,
+        .shadow_base = (uintptr_t)code,
+        .indirect_tramp = (uintptr_t)test_exit,
+        .direct_tramp = (uintptr_t)test_exit,
+        .syscall_tramp = (uintptr_t)test_exit,
+        .trap_tramp = (uintptr_t)test_exit,
+        .learn_tramp = (uintptr_t)test_exit,
+        .table_slot = (uintptr_t)code + CODE_BYTES - 8,
+        .shared_cells_slot = (uintptr_t)code + CODE_BYTES - 8,
+        .cell_top = (uintptr_t)code + CODE_BYTES - 8,
+        .immutable = 1,
+        .window = window,
+    };
+    X86TranslateResult result;
+    memset(&result, 0, sizeof result);
+    if (x86_64_translate_block(&req, &result)) return NULL;
+    memcpy(code, result.code, result.code_bytes);
+    free(result.code);
+    return code + X86_BLOCK_HEADER_BYTES;
+}
+
+typedef struct {
+    int faulted;
+    uint64_t exit_rip;
+    TestRegs regs;
+} Outcome;
+
+// Runs the case in one mode, from the registers and memory every run starts from.
+static void run_case(size_t i, int window, Outcome *out) {
+    unsigned char *memory = window ? windowed : ordinary;
+    for (size_t at = 0; at < REGION; ++at) memory[at] = (unsigned char)(at * 7 + at / 4096);
+    // The top of the stack, which POP RSP and LEAVE take: a stack pointer of the region.
+    uint64_t stack_top = GUEST_SP - 0x1000;
+    memcpy(memory + (GUEST_SP - GUEST), &stack_top, 8);
+    reset();
+    for (unsigned r = 0; r < 16; ++r) test_regs_in.gpr[r] = GUEST + 0x40000 + 0x1000 * r;
+    test_regs_in.gpr[RCX] = 16; // a count for REP
+    test_regs_in.gpr[RAX] = GUEST + 0x40000 + 0x7f;
+    test_regs_in.gpr[RBP] = GUEST_SP + 0x400;
+    test_regs_in.gpr[RSP] = GUEST_SP + (window ? WINDOW : 0);
+    state.fs_base = GUEST + 0x90000;
+    memset(out, 0, sizeof *out);
+    unsigned char *entry = translate_case(cases[i].bytes, cases[i].len, window);
+    if (!entry) {
+        out->faulted = -1;
+        return;
+    }
+    test_entry = (uintptr_t)entry;
+    window_state = &state;
+    if (sigsetjmp(fault_env, 1)) {
+        wrgsbase((uintptr_t)&thread_block);
+        out->faulted = 1;
+        return;
+    }
+    if (window) wrgsbase(WINDOW);
+    test_run_block();
+    if (window) wrgsbase((uintptr_t)&thread_block);
+    out->exit_rip = test_exit_rip;
+    out->regs = test_regs_out;
+    if (window) out->regs.gpr[RSP] -= WINDOW;
+}
+
+// Whether guest memory is the same in both runs, but for the engine's own: what lies below the
+// guest's red zone, where each mode keeps registers it borrows (window.c, the staging slots).
+static int same_memory(void) {
+    size_t free_from = GUEST_SP - 0x1000 - GUEST, free_to = GUEST_SP - 128 - GUEST;
+    return !memcmp(ordinary, windowed, free_from) &&
+           !memcmp(ordinary + free_to, windowed + free_to, REGION - free_to);
+}
+
+static void check_case(size_t i) {
+    Outcome plain, window;
+    run_case(i, 0, &plain);
+    run_case(i, 1, &window);
+    // A fault's signal frame is on the stack it interrupted: memory is compared when neither did.
+    int same = plain.faulted == window.faulted && plain.exit_rip == window.exit_rip &&
+               !memcmp(&plain.regs, &window.regs, sizeof plain.regs) && (plain.faulted || same_memory());
+    if (same) return;
+    fprintf(stderr, "%s: the window's run differs:", cases[i].text);
+    if (plain.faulted != window.faulted) fprintf(stderr, " fault %d against %d", window.faulted, plain.faulted);
+    for (unsigned r = 0; r < 16; ++r)
+        if (plain.regs.gpr[r] != window.regs.gpr[r])
+            fprintf(stderr, " r%u %#llx against %#llx", r, (unsigned long long)window.regs.gpr[r],
+                    (unsigned long long)plain.regs.gpr[r]);
+    for (size_t at = 0; at < REGION; ++at)
+        if (ordinary[at] != windowed[at]) {
+            fprintf(stderr, " memory at %#zx", GUEST + at);
+            break;
+        }
+    fprintf(stderr, "\n");
+    ++check_failures;
+}
+
+int main(void) {
+    if (!(getauxval(AT_HWCAP2) & 2)) { // HWCAP2_FSGSBASE
+        printf("skipped: no FSGSBASE\n");
+        return 0;
+    }
+    if (harness_init(NULL)) return 1;
+    // Faults are taken on a stack of their own: the guest's may be anything.
+    static unsigned char signal_stack[1 << 16];
+    stack_t alternate = {.ss_sp = signal_stack, .ss_size = sizeof signal_stack};
+    struct sigaction action = {.sa_handler = on_fault, .sa_flags = SA_ONSTACK};
+    sigemptyset(&action.sa_mask);
+    if (sigaltstack(&alternate, NULL) || sigaction(SIGSEGV, &action, NULL) || sigaction(SIGBUS, &action, NULL) ||
+        sigaction(SIGILL, &action, NULL)) {
+        perror("sigaltstack");
+        return 1;
+    }
+    ordinary = mmap((void *)(uintptr_t)GUEST, REGION, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    windowed = mmap((void *)(WINDOW + GUEST), REGION, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (ordinary != (void *)(uintptr_t)GUEST || windowed != (void *)(WINDOW + GUEST)) {
+        perror("mmap");
+        return 1;
+    }
+    x86_window_state_offset = (int32_t)((intptr_t)&window_state - (intptr_t)rdfsbase());
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) check_case(i);
+    printf("%zu instructions\n", sizeof(cases) / sizeof(cases[0]));
+    return check_result();
+}

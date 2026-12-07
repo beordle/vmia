@@ -29,6 +29,7 @@ typedef struct {
     size_t cell_count;
     int immutable;
     int ahead_of_time; // X86TranslateRequest.ahead_of_time
+    int window;        // X86TranslateRequest.window
     int frames_on_stack; // X86TranslateRequest.frames_on_stack
     int overflow;
     // 8-byte constants the block reads RIP-relative, placed after its code: where each disp32 is

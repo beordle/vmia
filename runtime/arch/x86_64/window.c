@@ -67,7 +67,7 @@ void x86_window_load_thread_state(X86Emit *e, unsigned reg) {
 }
 
 // r = the guest's RSP + disp, from RSP (r is not RSP): ~base + 1 is -base.
-static void emit_guest_rsp(X86Emit *e, unsigned r, int32_t disp) {
+void x86_window_guest_rsp(X86Emit *e, unsigned r, int32_t disp) {
     emit_rdgsbase(e, r);
     emit_not(e, r);
     emit_lea3(e, r, RSP, r, disp + 1);
@@ -238,7 +238,7 @@ static X86WindowResult emit_rsp_value(X86Emit *e, const unsigned char *raw, cons
 
     if (is_push) { // push the guest's RSP: RSP moves by itself
         emit_rsp_slot(e, 0x89u, tmp, SLOT0);
-        emit_guest_rsp(e, tmp, 0);
+        x86_window_guest_rsp(e, tmp, 0);
         if (memory ? emit_with_window(e, bytes, d, guest_next_rip) : (ebytes(e, bytes, d->len), 0)) return X86_WINDOW_UNSUPPORTED;
         emit_rsp_slot(e, 0x8bu, tmp, SLOT0 + 8);
         return X86_WINDOW_EMITTED;
@@ -267,7 +267,7 @@ static X86WindowResult emit_rsp_value(X86Emit *e, const unsigned char *raw, cons
 }
 
 // The common moves between RSP and the guest's values, each in a few flagless instructions.
-static int emit_rsp_fast(X86Emit *e, const unsigned char *raw, const X86Decoded *d, unsigned fields) {
+static int emit_rsp_fast(X86Emit *e, const unsigned char *raw, const X86Decoded *d) {
     if (d->has_vex || !(d->ext & 8u) || d->has_66) return 0; // 64-bit operands only
     uint8_t op = d->opcode;
     if (d->map != 0) return 0;
@@ -275,7 +275,7 @@ static int emit_rsp_fast(X86Emit *e, const unsigned char *raw, const X86Decoded 
         unsigned to = op == 0x89u ? rm_reg(d) : modrm_reg(d);
         unsigned from = op == 0x89u ? modrm_reg(d) : rm_reg(d);
         if (from == RSP && to != RSP) { // mov r, rsp
-            emit_guest_rsp(e, to, 0);
+            x86_window_guest_rsp(e, to, 0);
             return 1;
         }
         if (to == RSP && from != RSP) { // mov rsp, r
@@ -284,7 +284,6 @@ static int emit_rsp_fast(X86Emit *e, const unsigned char *raw, const X86Decoded 
         }
         return 0;
     }
-    if (op == 0x8du && fields == FIELD_REG) return 0; // lea rsp, [...]: below
     if (op == 0x8du && !d->has_sib && !d->is_rip_rel) {
         int32_t disp = d->disp_size == 1 ? (int8_t)raw[d->disp_pos] : 0;
         if (d->disp_size == 4) memcpy(&disp, raw + d->disp_pos, 4);
@@ -294,14 +293,33 @@ static int emit_rsp_fast(X86Emit *e, const unsigned char *raw, const X86Decoded 
             return 1;
         }
     }
-    if (op == 0x8du && modrm_reg(d) != RSP && mem_base(d) == RSP && d->has_sib && ((d->sib >> 3) & 7u) == 4u &&
-        !(d->ext & 2u)) { // lea r, [rsp + disp]
-        int32_t disp = d->disp_size == 1 ? (int8_t)raw[d->disp_pos] : 0;
-        if (d->disp_size == 4) memcpy(&disp, raw + d->disp_pos, 4);
-        emit_guest_rsp(e, modrm_reg(d), disp);
+    return 0;
+}
+
+// LEA based on RSP computes from the guest's stack pointer: reg = the guest's RSP, then the LEA with
+// reg as its base. 0 when it cannot (reg is the index; reg is RSP itself, which runs as it is).
+static int emit_lea_from_rsp(X86Emit *e, const unsigned char *raw, const X86Decoded *d) {
+    unsigned reg = modrm_reg(d);
+    unsigned index = ((d->sib >> 3) & 7u) | (d->ext & 2u) << 2;
+    int has_index = index != RSP;
+    if (has_index && index == reg) return 0;
+    x86_window_guest_rsp(e, reg, 0);
+    unsigned char bytes[MAX_INSN];
+    memcpy(bytes, raw, d->len);
+    // The SIB's base becomes reg (REX.B its high bit); [rbp] and [r13] as a base need a displacement.
+    unsigned mod = d->modrm >> 6;
+    if (d->has_rex) bytes[d->opcode_pos - 1] = (unsigned char)((bytes[d->opcode_pos - 1] & ~1u) | reg >> 3);
+    else if (reg >= 8) return 0; // no REX to name r8 to r15 with: not taken (pick of the guest's reg)
+    bytes[d->modrm_pos + 1] = (unsigned char)((d->sib & ~7u) | (reg & 7u));
+    if (mod == 0 && (reg & 7u) == 5) {
+        bytes[d->modrm_pos] = (unsigned char)(0x40u | (d->modrm & 0x3fu));
+        ebytes(e, bytes, d->modrm_pos + 2);
+        eb(e, 0);
+        ebytes(e, bytes + d->modrm_pos + 2, d->len - d->modrm_pos - 2);
         return 1;
     }
-    return 0;
+    ebytes(e, bytes, d->len);
+    return 1;
 }
 
 // ---- String instructions -------------------------------------------------------------------------
@@ -358,9 +376,12 @@ X86WindowResult x86_window_emit(X86Emit *e, const unsigned char *raw, const X86D
         ebytes(e, raw, d->len);
         return X86_WINDOW_EMITTED;
     }
+    // lea r, [rsp + ...] (r not RSP): RSP read as a value.
+    if (!d->has_vex && d->map == 0 && d->opcode == 0x8du && mem_base(d) == RSP && modrm_reg(d) != RSP)
+        return emit_lea_from_rsp(e, raw, d) ? X86_WINDOW_EMITTED : X86_WINDOW_UNSUPPORTED;
     unsigned fields = rsp_fields(d);
     if (fields && !arithmetic_in_place(d, raw, fields)) {
-        if (emit_rsp_fast(e, raw, d, fields)) return X86_WINDOW_EMITTED;
+        if (emit_rsp_fast(e, raw, d)) return X86_WINDOW_EMITTED;
         return emit_rsp_value(e, raw, d, fields, guest_next_rip);
     }
     if (!guest_memory_operand(d)) return X86_WINDOW_PLAIN;

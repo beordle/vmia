@@ -1,5 +1,6 @@
 #include "shadow_emit.h"
 #include "shadow_emit_internal.h"
+#include "window.h"
 #include "compat.h"
 #include "decode.h"
 #include "insn_policy.h"
@@ -69,6 +70,10 @@ uint32_t x86_darwin_state_offset;
 
 // Load the thread state from Darwin pthread TSD or the self-referencing host thread block.
 static void emit_load_thread_state(X86Emit *e, unsigned reg) {
+    if (e->window) { // GS is the window's base
+        x86_window_load_thread_state(e, reg);
+        return;
+    }
     eb(e, 0x65u);                     // GS prefix
     eb(e, 0x48u | ((reg >> 3) << 2)); // REX.W | REX.R
     eb(e, 0x8bu);
@@ -774,6 +779,7 @@ static void emit_source_check(X86Emit *e, size_t entry, uint64_t address, const 
     for (size_t at = 0; at < size && stale_count < MOST; at += step) {
         size_t from = at + step > size ? size - step : at;
         // mov rcx, qword [rax + disp] / mov ecx, dword [rax + disp] / movzx ecx, byte [rax + disp]
+        if (e->window) eb(e, 0x65u); // the guest's bytes, at their guest address
         if (step == 8) {
             eb(e, (uint8_t)(0x48u | base_rex)); eb(e, 0x8bu);
         } else if (step == 4) {
@@ -887,6 +893,7 @@ static void emit_lea_add(X86Emit *e, unsigned dst, unsigned reg) {
 // r15 only when can_use_r8_r15. A REX byte the CPU ignored among the legacy prefixes is left out:
 // right before the opcode it would count.
 static void emit_insn_with_base(X86Emit *e, const unsigned char *raw, const X86Decoded *d, unsigned base) {
+    if (e->window) eb(e, 0x65u); // the address in `base` is the guest's
     for (size_t i = 0; i < d->prefix_end; ++i)
         if (raw[i] != 0x64u && raw[i] != 0x65u && x86_is_legacy_prefix(raw[i])) eb(e, raw[i]);
     const unsigned char *lead = raw + d->prefix_end;
@@ -1024,6 +1031,7 @@ static void emit_segment_rewritten(X86Emit *e, const unsigned char *raw, const X
         emit_load_thread_state(e, dst);
         emit_segment_base(e, d, dst);
         // mov dst, [dst + disp32]
+        if (e->window) eb(e, 0x65u);
         eb(e, 0x48u | ((dst >> 3) << 2) | (dst >> 3));
         eb(e, 0x8bu);
         if ((dst & 7u) == 4) {
@@ -1098,10 +1106,13 @@ static void emit_indirect_target(X86Emit *e, const unsigned char *raw, const X86
         uint64_t slot_addr = guest_next_rip + (uint64_t)(int64_t)disp32;
         emit_movabs(e, reg, slot_addr);
         if (e->fixups && e->fixup_count) e->fixups[e->fixup_count - 1].shadow_offset = (uint16_t)e->len;
+        if (e->window) eb(e, 0x65u); // a guest address
         eb(e, 0x48u); eb(e, 0x8bu); eb(e, (uint8_t)(reg << 3 | reg)); // mov reg, [reg]
     } else if (mod == 3) {
         unsigned src = rm | ((d->ext & 1u) << 3);
-        if (src == 4 && lowered) {
+        if (src == 4 && e->window) {
+            x86_window_guest_rsp(e, reg, lowered); // the guest's RSP, a guest address
+        } else if (src == 4 && lowered) {
             emit_rsp_mem(e, 0x8du, reg, lowered); // lea reg, [rsp + lowered]: the guest's RSP
         } else if (src != reg) {
             eb(e, 0x48u | ((src >> 3) << 2));
@@ -1122,6 +1133,7 @@ static void emit_indirect_target(X86Emit *e, const unsigned char *raw, const X86
         eu32(e, (uint32_t)(int32_t)moved);
     } else {
         // Memory operand [mem]: `mov reg, [mem]` with the guest's REX.X and REX.B, mod and rm.
+        if (e->window && mem_base(d) != 4) eb(e, 0x65u); // a guest address (RSP's is the host's)
         eb(e, 0x48u | (d->ext & 3u));
         eb(e, 0x8bu);
         eb(e, (uint8_t)((d->modrm & 0xc7u) | reg << 3));
@@ -1184,8 +1196,24 @@ static void emit_plain(X86Emit *e, const unsigned char *raw, const X86Decoded *d
     // (has_implicit_memory_operand rejects the ones it would apply to).
     if ((d->has_fs || d->has_gs) && d->has_modrm && (d->modrm >> 6) != 3 &&
         !(d->map == 0 && d->opcode == 0x8d)) {
+        if (e->window && mem_base(d) == 4) { // fs:[rsp]: RSP is a host address
+            eb(e, 0x0fu); eb(e, 0x0bu); // ud2: SIGILL at the guest instruction
+            return;
+        }
         emit_segment_rewritten(e, raw, d, guest_next_rip);
         return;
+    }
+    // Code of a guest window (window.h): what the mode emits, or SIGILL where it cannot.
+    if (e->window) {
+        size_t start = e->len, fixups = e->fixup_count;
+        X86WindowResult placed = x86_window_emit(e, raw, d, guest_next_rip);
+        if (placed == X86_WINDOW_EMITTED) return;
+        if (placed == X86_WINDOW_UNSUPPORTED) {
+            e->len = start;
+            e->fixup_count = fixups;
+            eb(e, 0x0fu); eb(e, 0x0bu); // ud2
+            return;
+        }
     }
     // A RIP-relative operand: the disp32 adjusted to the translation's address, or a far
     // rewrite when the guest address is out of its reach.
@@ -1619,6 +1647,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .cell_top = req->cell_top,
         .immutable = req->immutable,
         .ahead_of_time = req->ahead_of_time,
+        .window = req->window,
         .frames_on_stack = req->frames_on_stack,
         .overflow = 0,
         .inline_site = {.narrow = req->guest_rip < X86_INLINE_NARROW_LIMIT},
@@ -1687,13 +1716,18 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             break;
         }
         // ... and a REP string instruction traps after each iteration, at itself until the last.
-        if (req->step && emit_rep_iteration(&e, raw, &d, g_rip, g_next, exits, &exit_count)) {
+        if (req->step && !e.window && emit_rep_iteration(&e, raw, &d, g_rip, g_next, exits, &exit_count)) {
             terminated = 1;
             break;
         }
         // 32-bit code: what is not plain here (compat.h), the rest lowered to its 64-bit form, which
         // goes on below as 64-bit code does.
         unsigned char lowered[16];
+        if (e.compat && e.window) { // 32-bit code has no window mode: SIGILL
+            eb(&e, 0x0fu); eb(&e, 0x0bu);
+            terminated = 1;
+            break;
+        }
         if (e.compat) {
             X86SystemOp system = x86_insn_system(&d);
             if (system != X86_SYSTEM_NONE) {

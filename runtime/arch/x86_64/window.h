@@ -32,6 +32,9 @@ extern int32_t x86_window_state_offset;
 // GS points to outside the mode.
 void x86_window_load_thread_state(X86Emit *e, unsigned reg);
 
+// reg = the guest's stack pointer + disp, from RSP (reg is not RSP); touches no flags.
+void x86_window_guest_rsp(X86Emit *e, unsigned reg, int32_t disp);
+
 // Emits a guest instruction that does not branch, as the mode wants it: what emit_plain emits
 // otherwise, but for its memory operand, its reads and writes of RSP as a value and its string
 // addressing. X86_WINDOW_PLAIN: it needs nothing of the mode, and goes as it is.
