@@ -51,6 +51,14 @@ int mm_record_map(GuestMemory *memory, uint64_t start, uint64_t size, unsigned p
 // this process holds (kernel_object_get): the list keeps the hold.
 int mm_record_map_object(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions,
                          KernelObjectId object, uint64_t offset);
+// The same for a private mapping the host made of `source`'s file from `source_offset` on (a
+// source's MmHost.map), of program image `object` (none: KernelObjectId 0) from `offset` on: where the
+// host keeps files (MmHost.file_keep), the region names the file too (GuestRegion.file), and a fork
+// into another space maps what the process never wrote from it again (mm_fork_copy).
+struct MmSpace;
+struct MmSource;
+int mm_record_map_file(const struct MmSpace *space, uint64_t start, uint64_t size, unsigned permissions,
+                       KernelObjectId object, uint64_t offset, const struct MmSource *source, uint64_t source_offset);
 // mm_record_unmap: nothing is mapped in [start, start + size) any more.
 // Each call lets go of the objects (core/instance/object.h) that no region names any more.
 int mm_record_unmap(GuestMemory *memory, uint64_t start, uint64_t size);
@@ -208,7 +216,36 @@ typedef struct {
     // What `map` of a private file mapping takes: the offset and the address a multiple of this many
     // bytes (a page on a host that maps files page by page; 64 KiB on Windows). 0: none at all.
     uint64_t file_granule;
+    // Optional, the three or none (NULL: a fork into another space, mm_fork_copy, copies a private
+    // file mapping's pages as it copies anonymous memory's). The file of a private file mapping, for
+    // a fork into another space to map again (MmFile):
+    //   file_keep: a handle of the host's own on `host_file`'s file (MmSource.host_file), which
+    //     `map` takes as a source's, and what the file is (identity[0], identity[1]: on Linux and
+    //     macOS its dev and ino; 0 and 0 when the host cannot say). 0, or a negative Linux errno.
+    //   file_drop: lets go of a handle file_keep gave.
+    //   unwritten: marks in map[i] (1) each page i of [start, start + size), part of one private file
+    //     mapping and in one piece on the host, that reads what the file holds at its offset now, as a
+    //     new private mapping of the file there would: the process never wrote it (or dropped what it
+    //     wrote, MADV_DONTNEED). Linux: /proc/self/pagemap, a page neither present nor swapped, or a
+    //     present page of the file's own (bit 61) rather than the process's copy. macOS would answer
+    //     from mach_vm_page_query (a page not yet copied on write), Windows from QueryWorkingSetEx
+    //     (a resident page still shared with the section); neither does yet. 0, or a negative Linux
+    //     errno (the caller then copies every page).
+    int (*file_keep)(int64_t host_file, int64_t *handle, uint64_t identity[2]);
+    void (*file_drop)(int64_t handle);
+    int (*unwritten)(const MmSpace *space, uint64_t start, uint64_t size, unsigned char *map);
 } MmHost;
+
+// A file that private mappings of a memory map (GuestRegion.file): the host's own handle of it
+// (MmHost.file_keep), held while a region of some memory of the host process names it, and let go of
+// (MmHost.file_drop) with the last one. Regions of one memory that map the same file name one MmFile;
+// a fork child's name its parent's.
+typedef struct MmFile {
+    int refs; // the regions that name it, of every memory (atomic)
+    int64_t handle;
+    uint64_t identity[2];
+    void (*drop)(int64_t handle);
+} MmFile;
 
 // What the host mapping must allow for a region's `permissions`. The engine runs guest code only
 // from its translations, so guest code is data to the host and is never host-executable
@@ -296,8 +333,10 @@ int64_t mm_place_in(const MmSpace *space, uint64_t hint, uint64_t size, MmTake t
 // section 15): `child`, empty, gets a copy of `parent`'s mappings, its stack and its region list.
 // Each private mapping is new anonymous memory with the bytes of the parent's readable pages (zero
 // for madvise(MADV_WIPEONFORK) memory, and for pages the parent cannot read), then the parent's
-// permissions; each shared one is the same memory (MmHost.share); madvise(MADV_DONTFORK) memory is
-// left out. The objects the regions name are held as the parent holds them (core/instance/object.h:
+// permissions, but one that names its file (GuestRegion.file): a new private mapping of the file at
+// the same offset, with the bytes of the pages the parent wrote (MmHost.unwritten), so that the others
+// read what the file holds, as on Linux, where they are the file's page cache; each shared one is the
+// same memory (MmHost.share); madvise(MADV_DONTFORK) memory is left out. The objects the regions name are held as the parent holds them (core/instance/object.h:
 // the holder is the host process). The caller keeps both spaces from changing meanwhile. 0, or a
 // negative Linux errno with what was copied still in `child` (the caller discards it).
 int mm_fork_copy(const MmSpace *child, const MmSpace *parent);

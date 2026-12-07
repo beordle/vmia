@@ -99,5 +99,8 @@ MmSpace linux_memory_view(LinuxAddressSpace *space);
 // Snapshots (KernelSnapshotSave.untouched): marks the pages of the space's [start, start + size) that
 // this process has never touched (neither present nor swapped out, /proc/self/pagemap). 0 or -errno.
 int linux_memory_untouched(const LinuxAddressSpace *space, uint64_t start, uint64_t size, unsigned char *map);
+// MmHost.unwritten: the same, and also the pages present that are the file's own (pagemap's bit 61),
+// of a private file mapping: the pages that read what the file holds.
+int linux_memory_unwritten(const LinuxAddressSpace *space, uint64_t start, uint64_t size, unsigned char *map);
 
 #endif
