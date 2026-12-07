@@ -2188,7 +2188,9 @@ static void check_locks(void) {
     int waited = fcntl(rw, F_SETLKW, &wanted) == 0;
     clock_gettime(CLOCK_MONOTONIC, &end);
     long elapsed_ms = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
-    report("fcntl-setlkw", signalled && waited && elapsed_ms >= 20 && exit_status(pid) == 0, "F_SETLKW did not wait");
+    // The child is waited for whatever the rest says: one left unreaped is a later check's child.
+    int child_ok = exit_status(pid) == 0;
+    report("fcntl-setlkw", signalled && waited && elapsed_ms >= 20 && child_ok, "F_SETLKW did not wait");
     close(rw);
     close(ends[0]);
     close(other);

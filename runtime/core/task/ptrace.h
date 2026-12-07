@@ -63,5 +63,8 @@ int kernel_ptrace_traced(const struct KernelTask *task);
 // Called in signal delivery, under the SIGNAL class's locks, which the sleep lets go of.
 int kernel_ptrace_signal(struct KernelTask *task, struct GuestContext *regs, int64_t syscall,
                          LinuxSignalfdSiginfo *info);
+// The thread is to end (KernelTask.exiting, set before): a stop for its tracer it sleeps in ends
+// (kernel_process_end_apply, a process that ends alone in its host process).
+void kernel_ptrace_end(struct KernelTask *task);
 
 #endif

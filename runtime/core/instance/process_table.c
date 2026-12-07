@@ -1077,6 +1077,15 @@ int kernel_ptable_ptrace_resume(KernelProcessTable *table, int32_t tracer, int32
     return result;
 }
 
+void kernel_ptable_ptrace_wake(KernelProcessTable *table, int32_t tid) {
+    Notices notices = {.count = 0};
+    lock(table);
+    KernelPidRecord *tracee = find(table->records, tid);
+    if (tracee && trace_at(table->records, tracee)->stopped) wake_tracee(table->records, &notices, tracee);
+    unlock(table);
+    deliver(table, &notices);
+}
+
 // ---- Requests to another process (core/task/remote.h) ----------------------------------------
 
 // The requests made of thread `tid` or of process `tgid` (0: none) fail: their target is gone.
@@ -1208,7 +1217,9 @@ int kernel_ptable_remote_take(KernelProcessTable *table, unsigned kind, int64_t 
     for (unsigned index = 0; index < used && !taken; ++index) {
         KernelRemoteRequest *request = &records->remote[index];
         if (request->state != KERNEL_REMOTE_POSTED || request->answerer != kind) continue;
-        if (kind == KERNEL_REMOTE_MEMORY ? request->target_host != host : request->target != tid) continue;
+        if (kind == KERNEL_REMOTE_MEMORY ? request->target_host != host || (tid && request->target != tid)
+                                         : request->target != tid)
+            continue;
         request->state = KERNEL_REMOTE_TAKEN;
         *out = *request;
         *slot = index;

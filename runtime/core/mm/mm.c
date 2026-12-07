@@ -1058,6 +1058,52 @@ static void copy_bytes(const MmSpace *child, const MmSpace *parent, uint64_t sta
     }
 }
 
+// A private region the guest may not read (PROT_NONE): Linux's fork copies its pages all the same,
+// and the child sees them once it makes them readable. The pages `kind` keeps (those touched, or
+// written of a file mapping's, or all of one the child has as anonymous memory) are made readable
+// in the parent for the copy, a run at a time, and put back, as a debugger's forced read does
+// (core/task/remote.c); the others need no copy. Without a host that tells which pages those are,
+// none of anonymous memory is copied: a PROT_NONE reservation may be gigabytes of pages never
+// touched. The parent's other threads run on meanwhile, and one that
+// touches such a page during the copy is not stopped by it.
+static int copy_hidden(const MmSpace *child, const MmSpace *parent, GuestRegion region, int kind) {
+    enum { BATCH = 512 };
+    int (*which)(const MmSpace *, uint64_t, uint64_t, unsigned char *) =
+        kind == COPY_TOUCHED ? parent->host->untouched : kind == COPY_WRITTEN ? parent->host->unwritten : NULL;
+    if (!which && kind != COPY_ALL) return 0;
+    uint64_t page = parent->memory->page_size, start = region.start.value, size = region.size;
+    unsigned access = mm_host_access(region.permissions), readable = mm_host_access(region.permissions | GUEST_READ);
+    while (size) {
+        uint64_t piece = common_piece(child->memory, parent->memory, start, size);
+        if (!piece) break;
+        for (uint64_t done = 0; done < piece;) {
+            unsigned char map[BATCH];
+            uint64_t pages = (piece - done) / page < BATCH ? (piece - done) / page : BATCH;
+            if (!pages) break;
+            if (!which || which(parent, start + done, pages * page, map)) memset(map, 0, sizeof(map));
+            for (uint64_t i = 0; i < pages;) {
+                if (map[i]) {
+                    ++i;
+                    continue;
+                }
+                uint64_t run = i;
+                while (run < pages && !map[run]) ++run;
+                uint64_t at = start + done + i * page, length = (run - i) * page;
+                int error = parent->host->protect(parent, at, length, readable);
+                if (error) return error;
+                copy_piece(parent, child->memory, at, length, COPY_ALL);
+                error = parent->host->protect(parent, at, length, access);
+                if (error) return error;
+                i = run;
+            }
+            done += pages * page;
+        }
+        start += piece;
+        size -= piece;
+    }
+    return 0;
+}
+
 static int share_region(const MmSpace *child, const MmSpace *parent, uint64_t start, uint64_t size, unsigned access) {
     if (!child->host->share) return -LINUX_ENOSYS;
     while (size) {
@@ -1084,12 +1130,15 @@ static int fork_region(const MmSpace *child, const MmSpace *parent, GuestRegion 
         MmSource file = {.host_file = region.file->handle};
         error = child->host->map(child, start, size, GUEST_READ | GUEST_WRITE, MM_REPLACE, &file, region.file_offset);
         if (!error && (region.permissions & GUEST_READ)) copy_bytes(child, parent, start, size, COPY_WRITTEN);
+        else if (!error) error = copy_hidden(child, parent, region, COPY_WRITTEN);
         if (!error && access != (GUEST_READ | GUEST_WRITE)) error = child->host->protect(child, start, size, access);
     } else {
         error = child->host->map(child, start, size, GUEST_READ | GUEST_WRITE, MM_REPLACE, NULL, 0);
+        int kind = stack || (region.permissions & GUEST_ANONYMOUS) ? COPY_TOUCHED : COPY_ALL;
         if (!error && !(region.permissions & GUEST_WIPEONFORK) && (region.permissions & GUEST_READ))
-            copy_bytes(child, parent, start, size,
-                       stack || (region.permissions & GUEST_ANONYMOUS) ? COPY_TOUCHED : COPY_ALL);
+            copy_bytes(child, parent, start, size, kind);
+        else if (!error && !(region.permissions & GUEST_WIPEONFORK))
+            error = copy_hidden(child, parent, region, kind);
         if (!error && access != (GUEST_READ | GUEST_WRITE)) error = child->host->protect(child, start, size, access);
         region.file = NULL; // the child's is anonymous memory
     }
