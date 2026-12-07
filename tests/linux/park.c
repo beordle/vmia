@@ -11,8 +11,11 @@
 // and AF_UNIX sockets: recv, recvfrom and recvmsg woken, cut by a signal with and without
 // SA_RESTART, timed out by SO_RCVTIMEO, MSG_WAITALL gathered from two sends, accept woken by a
 // connect, and a blocking stream send larger than the socket holds, through write and sendmsg,
-// carrying SCM_RIGHTS, drained slowly, or cut short by a signal; and an open that breaks another
-// process's lease, waiting until it lets go, or cut by a signal with and without SA_RESTART.
+// carrying SCM_RIGHTS, drained slowly, or cut short by a signal; sendmmsg and recvmmsg that wait
+// in a later message of their batch (drained slowly, with descriptors, cut by a signal; a timeout
+// counted from the call's start), and a read and readv that have part and wait for SO_RCVLOWAT
+// (with and without a signal); and an open and a truncate that break another process's lease,
+// waiting until it lets go, or cut by a signal with and without SA_RESTART.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -1076,6 +1079,179 @@ static void unix_sockets(void) {
     (void)byte;
 }
 
+// ---- Socket batches and partial reads ----
+
+// A thread that, `delay` ms apart, sends each of `pieces` to `fd` (a datagram each on a datagram
+// socket), or sends SIGALRM to `target` for a piece that is NULL.
+typedef struct {
+    int fd;
+    long delay;
+    int count;
+    const char *pieces[6];
+    pthread_t target;
+} Script;
+
+static void *play(void *arg) {
+    Script *s = arg;
+    for (int i = 0; i < s->count; ++i) {
+        pause_ms(s->delay);
+        if (!s->pieces[i]) pthread_kill(s->target, SIGALRM);
+        else if (write(s->fd, s->pieces[i], strlen(s->pieces[i])) < 0) perror("script write");
+    }
+    return NULL;
+}
+
+// sendmmsg of eight 64 KiB messages, each with a descriptor, on a stream socket that holds fewer:
+// it waits in a later message, and goes on from there, neither sending a message twice nor losing
+// one; cut by a signal, it returns the messages it sent, the last perhaps in part.
+static void send_batches(void) {
+    enum { MESSAGES = 8, SIZE = 65536 };
+    int pair[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
+    char *bytes = malloc((size_t)MESSAGES * SIZE);
+    for (size_t i = 0; i < (size_t)MESSAGES * SIZE; ++i) bytes[i] = (char)(i * 13 + i / 4093);
+    struct mmsghdr messages[MESSAGES];
+    struct iovec vectors[MESSAGES];
+    char controls[MESSAGES][CMSG_SPACE(sizeof(int))];
+    for (int with_signal = 0; with_signal < 2; ++with_signal) {
+        memset(messages, 0, sizeof(messages));
+        for (int i = 0; i < MESSAGES; ++i) {
+            vectors[i] = (struct iovec){bytes + (size_t)i * SIZE, SIZE};
+            messages[i].msg_hdr.msg_iov = &vectors[i];
+            messages[i].msg_hdr.msg_iovlen = 1;
+            if (with_signal) continue;
+            messages[i].msg_hdr.msg_control = controls[i];
+            messages[i].msg_hdr.msg_controllen = sizeof(controls[i]);
+            struct cmsghdr *c = CMSG_FIRSTHDR(&messages[i].msg_hdr);
+            c->cmsg_level = SOL_SOCKET;
+            c->cmsg_type = SCM_RIGHTS;
+            c->cmsg_len = CMSG_LEN(sizeof(int));
+            int fd = pair[1];
+            memcpy(CMSG_DATA(c), &fd, sizeof(fd));
+        }
+        pthread_t thread;
+        int sent;
+        if (!with_signal) {
+            SocketDrain d = {.fd = pair[0], .delay = 2, .total = (size_t)MESSAGES * SIZE, .chunk = 16384};
+            pthread_create(&thread, NULL, drain_socket, &d);
+            sent = (int)syscall(SYS_sendmmsg, pair[1], messages, MESSAGES, 0);
+            pthread_join(thread, NULL);
+            int lengths = 1;
+            for (int i = 0; i < MESSAGES; ++i) lengths &= messages[i].msg_len == SIZE;
+            printf("unix sendmmsg drained slowly: sent %d, lengths %s, received %zu, %s, rights %d\n", sent,
+                   lengths ? "whole" : "not whole", d.total,
+                   d.sum == pattern_sum(bytes, (size_t)MESSAGES * SIZE) ? "intact" : "corrupt", d.rights);
+            continue;
+        }
+        catch_alarm(0);
+        Later l = {.delay = 100, .target = pthread_self(), .signal_first = 1};
+        thread = start(&l);
+        sent = (int)syscall(SYS_sendmmsg, pair[1], messages, MESSAGES, 0);
+        int error = sent < 0 ? errno : 0;
+        pthread_join(thread, NULL);
+        size_t total = 0;
+        for (int i = 0; i < sent; ++i) total += messages[i].msg_len;
+        SocketDrain d = {.fd = pair[0], .delay = 0, .total = total, .chunk = 65536};
+        drain_socket(&d);
+        int fl = fcntl(pair[0], F_GETFL);
+        fcntl(pair[0], F_SETFL, fl | O_NONBLOCK);
+        char extra;
+        ssize_t more = recv(pair[0], &extra, 1, 0);
+        fcntl(pair[0], F_SETFL, fl);
+        printf("unix sendmmsg cut by a signal: %s, what it counted arrived %s, nothing more %s\n",
+               sent > 0 && sent < MESSAGES ? "some messages" : error ? strerror(error) : "all",
+               d.total == total && d.sum == pattern_sum(bytes, total) ? "intact" : "not intact",
+               more < 0 && errno == EAGAIN ? "yes" : "no");
+    }
+    free(bytes);
+    close(pair[0]);
+    close(pair[1]);
+}
+
+// recvmmsg of four datagrams that come one by one: it waits in a later message and goes on from
+// there; its timeout counts from the call's start, not from a wake-up.
+static void receive_batches(void) {
+    int pair[2];
+    socketpair(AF_UNIX, SOCK_DGRAM, 0, pair);
+    enum { COUNT = 4 };
+    char buffers[COUNT][16];
+    struct iovec vectors[COUNT];
+    struct mmsghdr messages[COUNT];
+    for (int timed = 0; timed < 2; ++timed) {
+        memset(messages, 0, sizeof(messages));
+        memset(buffers, 0, sizeof(buffers));
+        for (int i = 0; i < COUNT; ++i) {
+            vectors[i] = (struct iovec){buffers[i], sizeof(buffers[i])};
+            messages[i].msg_hdr.msg_iov = &vectors[i];
+            messages[i].msg_hdr.msg_iovlen = 1;
+        }
+        write(pair[1], "one", 3);
+        Script s = {.fd = pair[1], .delay = timed ? 100 : 30, .count = 3, .pieces = {"two", "three", "four"}};
+        pthread_t thread;
+        pthread_create(&thread, NULL, play, &s);
+        // Timed: 150 ms; "two" comes at 100 ms, "three" at 200, after which the time is up.
+        struct timespec limit = {0, 150000000};
+        int got = (int)syscall(SYS_recvmmsg, pair[0], messages, COUNT, 0, timed ? &limit : NULL);
+        pthread_join(thread, NULL);
+        printf("unix recvmmsg%s: %d:", timed ? " with a timeout" : "", got);
+        for (int i = 0; i < got; ++i) printf(" %.*s", (int)messages[i].msg_len, buffers[i]);
+        printf("\n");
+        // What the batch left.
+        int fl = fcntl(pair[0], F_GETFL);
+        fcntl(pair[0], F_SETFL, fl | O_NONBLOCK);
+        char rest[16];
+        ssize_t n;
+        printf("  left:");
+        while ((n = recv(pair[0], rest, sizeof(rest), 0)) > 0) printf(" %.*s", (int)n, rest);
+        printf("\n");
+        fcntl(pair[0], F_SETFL, fl);
+    }
+    close(pair[0]);
+    close(pair[1]);
+}
+
+// A stream read that has some and waits for SO_RCVLOWAT: it keeps what it has, and returns it
+// whole with the rest, or alone when a signal cuts the wait (whatever SA_RESTART says).
+static void low_water_reads(void) {
+    int pair[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
+    int low = 8;
+    setsockopt(pair[0], SOL_SOCKET, SO_RCVLOWAT, &low, sizeof(low));
+    char buffer[32];
+    Script s = {.fd = pair[1], .delay = 30, .count = 2, .pieces = {"abc", "defgh"}};
+    pthread_t thread;
+    pthread_create(&thread, NULL, play, &s);
+    ssize_t n = read(pair[0], buffer, sizeof(buffer));
+    pthread_join(thread, NULL);
+    printf("unix read with SO_RCVLOWAT: %zd %.*s\n", n, n > 0 ? (int)n : 0, buffer);
+
+    char first[4], second[28];
+    struct iovec v[2] = {{first, 2}, {second, sizeof(second)}};
+    s = (Script){.fd = pair[1], .delay = 30, .count = 3, .pieces = {"ab", "cd", "efgh"}};
+    pthread_create(&thread, NULL, play, &s);
+    n = readv(pair[0], v, 2);
+    pthread_join(thread, NULL);
+    printf("unix readv with SO_RCVLOWAT: %zd %.2s%.*s\n", n, first, n > 2 ? (int)n - 2 : 0, second);
+
+    for (int restart = 0; restart < 2; ++restart) {
+        catch_alarm(restart);
+        s = (Script){.fd = pair[1], .delay = 50, .count = 3, .pieces = {"abc", NULL, "defgh"}, .target = pthread_self()};
+        pthread_create(&thread, NULL, play, &s);
+        n = read(pair[0], buffer, sizeof(buffer));
+        int error = n < 0 ? errno : 0;
+        pthread_join(thread, NULL);
+        int one = 1;
+        setsockopt(pair[0], SOL_SOCKET, SO_RCVLOWAT, &one, sizeof(one));
+        ssize_t rest = read(pair[0], buffer + (n > 0 ? n : 0), sizeof(buffer) - 8);
+        setsockopt(pair[0], SOL_SOCKET, SO_RCVLOWAT, &low, sizeof(low));
+        printf("unix read with SO_RCVLOWAT and a signal, %s: %zd %s, then %zd, %.*s\n",
+               restart ? "SA_RESTART" : "no restart", n, error ? strerror(error) : "", rest,
+               (int)((n > 0 ? n : 0) + (rest > 0 ? rest : 0)), buffer);
+    }
+    close(pair[0]);
+    close(pair[1]);
+}
+
 // ---- Leases ----
 
 // A child holds a read lease on `path` and lets go after `hold_ms`, or when told by a byte on
@@ -1127,6 +1303,31 @@ static void leases(void) {
                fd >= 0 ? "opened" : strerror(error));
         if (fd >= 0) close(fd);
     }
+    // truncate breaks the lease as an open for writing does, and waits the same way.
+    child = lease_holder(path, 100, ready[1], go[0]);
+    read(ready[0], &byte, 1);
+    clock_gettime(CLOCK_MONOTONIC, &began);
+    int result = truncate(path, 5);
+    took = elapsed_ms(&began);
+    waitpid(child, NULL, 0);
+    struct stat status;
+    stat(path, &status);
+    printf("truncate of a leased file: lease %c, %d, size %lld, %s\n", byte, result, (long long)status.st_size,
+           took >= 50 && took < 2000 ? "waited for the holder" : "did not wait");
+    for (int restart = 0; restart < 2; ++restart) {
+        child = lease_holder(path, 0, ready[1], go[0]);
+        read(ready[0], &byte, 1);
+        catch_alarm(restart);
+        Later l = {.fd = go[1], .delay = 50, .length = 1, .target = pthread_self(), .signal_first = 1};
+        pthread_t thread = start(&l);
+        result = truncate(path, 7 + restart);
+        int error = result < 0 ? errno : 0;
+        pthread_join(thread, NULL);
+        waitpid(child, NULL, 0);
+        stat(path, &status);
+        printf("truncate of a leased file with a signal, %s: %s, size %lld\n", restart ? "SA_RESTART" : "no restart",
+               result == 0 ? "truncated" : strerror(error), (long long)status.st_size);
+    }
     for (int i = 0; i < 2; ++i) close(ready[i]), close(go[i]);
     unlink(path);
 }
@@ -1155,6 +1356,9 @@ int main(void) {
     signal_waits();
     sysv();
     unix_sockets();
+    send_batches();
+    receive_batches();
+    low_water_reads();
     leases();
     return 0;
 }

@@ -304,7 +304,9 @@ of blocking, `poll`, `select` and `epoll`. Where the call may park (refactor/34-
 7), it parks instead: the park's waiter goes on the same watch (or on a borrowed one, kept by the
 park), and the call runs again from the start. A stream send parks with what it sent and goes on
 from there; a receive with what it took only where it writes guest memory directly (`recvmsg`,
-`recvfrom`), keeping what the first part said. Without a host (`KernelWake.host` NULL: the ARM64
+`recvfrom`, and `read` and `readv` through the file's `read_guest`), keeping what the first part
+said. A `sendmmsg` or `recvmmsg` parks in the message that waits, with the ones before it done
+(`kernel_park_parts`); its run again goes on with that message. Without a host (`KernelWake.host` NULL: the ARM64
 worker's private area), only same-process notification exists, which is all a process that
 cannot fork needs.
 

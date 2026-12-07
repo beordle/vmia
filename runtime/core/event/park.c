@@ -160,6 +160,25 @@ int64_t kernel_park_redo(const KernelTask *task) {
 
 int kernel_park_again(const KernelTask *task) { return task && task->park.redo; }
 
+uint32_t kernel_park_parts(KernelTask *task, int64_t *started) {
+    KernelPark *park = &task->park;
+    if (!park->redo || !park->has_parts) {
+        park->part = 0;
+        park->parts_started = kernel_clock_monotonic_ns();
+        park->has_parts = 1;
+    }
+    if (started) *started = park->parts_started;
+    return park->part;
+}
+
+void kernel_park_part(KernelTask *task, uint32_t part) {
+    KernelPark *park = &task->park;
+    park->part = part;
+    park->progress = 0;
+    park->has_timeout = 0;
+    park->redo = 0;
+}
+
 void kernel_park_wait(KernelTask *task) {
     KernelPark *park = &task->park;
     // As any sleep of the thread's: S in /proc, a context switch for perf. The dispatcher has let
@@ -210,8 +229,10 @@ void kernel_park_done(KernelTask *task) {
         kept.release(kept.object);
     }
     park->progress = 0;
+    park->part = 0;
     park->redo = 0;
     park->has_timeout = 0;
+    park->has_parts = 0;
 }
 
 void kernel_park_release(KernelTask *task) {

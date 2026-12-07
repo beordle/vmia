@@ -417,9 +417,10 @@ static int64_t try_receive(UnixFile *file, void *context, uint32_t *wait) {
 }
 
 // A receive parks before it has taken anything, or, once it has, where it writes straight into
-// guest memory (recvmsg, recvfrom): it keeps what the first part said (the message's credentials,
-// sender) and goes on from there. A read through a staging buffer that took some sleeps instead:
-// what the buffer holds would be lost. One that took rights does not wait (they end a stream read).
+// guest memory (recvmsg, recvfrom, and read and readv: unix_read_guest): it keeps what the first
+// part said (the message's credentials, sender) and goes on from there. A read into a buffer of
+// the kernel's that took some sleeps instead: what the buffer holds would be lost. One that took
+// rights does not wait (they end a stream read).
 static const char receive_tag = 0;
 
 static int receive_parkable(void *context) {
@@ -466,6 +467,22 @@ static int64_t unix_read(void *obj, void *buf, size_t len, unsigned open_flags) 
     UnixFile *file = obj;
     Transfer transfer = {.buffer = buf, .total = len};
     return receive_transfer(file, &transfer, nonblocking(file, open_flags));
+}
+
+// read and readv write straight into guest memory, as recvmsg does, so that one that took some
+// and waits for more (SO_RCVLOWAT) parks with it rather than sleeps. Where the host may not store
+// into guest memory as it is (guest_memory_plain_stores), the staged read; and for more vectors
+// than one try takes (Transfer.host), which would cut a datagram short.
+static int unix_read_guest(void *obj, const GuestMemory *memory, const GuestIOVec *vectors, size_t count,
+                           int64_t *result) {
+    if (!guest_memory_plain_stores(memory) || count > sizeof(((Transfer *)0)->host) / sizeof(KernelUnixIovec))
+        return 0;
+    size_t total = 0;
+    for (size_t index = 0; index < count; ++index) total += (size_t)vectors[index].length;
+    UnixFile *file = obj;
+    Transfer transfer = {.memory = memory, .vectors = vectors, .count = count, .total = total};
+    *result = receive_transfer(file, &transfer, nonblocking(file, 0));
+    return 1;
 }
 
 static int64_t unix_write(void *obj, const void *buf, size_t len, unsigned open_flags) {
@@ -583,6 +600,7 @@ static const KernelFileOps unix_file_ops = {
     .waits = 1,
     .snapshot = unix_snapshot,
     .read = unix_read,
+    .read_guest = unix_read_guest,
     .write = unix_write,
     .ioctl = unix_ioctl,
     .poll_mask = unix_poll_mask,
