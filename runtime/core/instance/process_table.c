@@ -2000,6 +2000,29 @@ static int process_sandbox_access(KernelProcessTable *table, int32_t pid, unsign
     return result;
 }
 
+int kernel_ptable_darwin_sandbox_signal(KernelProcessTable *table, int32_t caller, const KernelSignalTarget *target) {
+    if (!table || table->records->darwin_sandbox_schema != DARWIN_SANDBOX_MACOS_25A362 || target->tgid == caller)
+        return 0;
+    lock(table);
+    KernelPidTable *records = table->records;
+    const KernelPidRecord *sender = live_process(records, caller);
+    const KernelPidRecord *recipient = find(records, target->id);
+    int result = 0;
+    if (!sender || !recipient || recipient->identity != target->identity) {
+        result = -LINUX_ESRCH;
+    } else if (sender->darwin_sandbox) {
+        const KernelPidRecord *process = find_process(records, target->tgid);
+        unsigned relation = process && process->parent == caller ? DARWIN_SANDBOX_TARGET_CHILD : 0;
+        const KernelDarwinSandboxPolicy *policy = &records->darwin_sandbox_policies[sender->darwin_sandbox - 1];
+        DarwinSandboxProfile profile;
+        int denied = darwin_sandbox_profile_decode(policy->bytes, policy->size, &profile);
+        if (!denied) denied = darwin_sandbox_signal_decision(&profile, relation);
+        if (denied) result = -LINUX_EPERM;
+    }
+    unlock(table);
+    return result;
+}
+
 int kernel_ptable_darwin_sandbox_path(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxPathOp op,
                                      const char *path, uint32_t mode) {
     static const unsigned operations[] = {
@@ -2357,15 +2380,9 @@ int kernel_ptable_kill_targets(KernelProcessTable *table, int32_t caller_id, int
         KernelPidRecord *record = find(records, pidns_resolve(records, ns, pid));
         if (record && record->kind == KERNEL_PID_THREAD) record = find_process(records, record->tgid);
         if (record && max > 0) out[count++] = target_of(records, record);
-    } else if (pid == -1) {
-        FOR_EACH_PROCESS(records, record) {
-            if (count == max) break;
-            if (record->id != 1 && record->id != caller_id && record->state != KERNEL_PID_ZOMBIE)
-                out[count++] = target_of(records, record);
-        }
     } else {
         KernelPidRecord *caller = find_process(records, caller_id);
-        int32_t group = pid == 0 ? (caller ? caller->pgid : 0) : pidns_group(records, ns, -pid, 0, 1);
+        int32_t group = pid == 0 && caller ? caller->pgid : pid < -1 ? pidns_group(records, ns, -pid, 0, 1) : 0;
         FOR_EACH_PROCESS(records, record) {
             if (count == max) break;
             if (!pidns_contains(records, ns, record->pid_namespace)) continue;

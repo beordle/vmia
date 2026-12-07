@@ -620,6 +620,9 @@ typedef struct KernelSignalTarget {
     int vfork;    // a process that is a vfork child on host thread `host_thread` (KERNEL_PID_VFORK)
 } KernelSignalTarget;
 
+// The installed Sandbox policy on a caller sending to a resolved process or thread.
+int kernel_ptable_darwin_sandbox_signal(KernelProcessTable *table, int32_t caller, const KernelSignalTarget *target);
+
 // The processes kill(pid) from process `caller` reaches: `pid` itself, 0 for the caller's group, -1
 // for every process but the first one (pid 1) and the caller, or -pgid. Returns how many (at most
 // `max`), or -ESRCH.

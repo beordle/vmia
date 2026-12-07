@@ -960,6 +960,8 @@ static int64_t send_from(KernelTask *task, HostSignalTarget kind, int64_t target
     info->ssi_signo = (uint32_t)signal;
     if (kernel_process_table(task->process))
         return kernel_process_signal(task, kind, (int32_t)target, (int32_t)group, info);
+    if (host->proc->send_guest_signal)
+        return host->proc->send_guest_signal(task, kind, (int32_t)target, (int32_t)group, info);
     return host->proc->send_signal(task, kind, (int32_t)target, (int32_t)group, info);
 }
 

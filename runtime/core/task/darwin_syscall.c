@@ -4664,6 +4664,15 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         call.number = 48;
         break;
     case 35: result.value = darwin_fchflags(task, host, (int)args[0], (uint32_t)args[1]); break;
+    case 37: { // kill
+        unsigned signal = (uint32_t)args[1];
+        result.value = signal >= 32 ? -LINUX_EINVAL : -LINUX_EOPNOTSUPP;
+        if (signal >= 32 || !kernel_cred_table(task->process)) break;
+        uint64_t linux_mask = signal ? darwin_signal_mask(UINT64_C(1) << (signal - 1), 0) : 0;
+        if (!signal || linux_mask)
+            result.value = kernel_kill(task, (int32_t)args[0], linux_mask ? __builtin_ctzll(linux_mask) + 1 : 0);
+        break;
+    }
     case 128: // rename
         call.args[3] = args[1];
         call.args[1] = args[0];

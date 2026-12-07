@@ -73,6 +73,10 @@ typedef struct HostProc {
     // them. 0 or -errno.
     int64_t (*send_signal)(struct KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
                            const LinuxSignalfdSiginfo *info);
+    // Optional for a host that resolves guest IDs itself. Only guest signal syscalls call this;
+    // kernel-generated events still deliver to their already resolved recipients.
+    int64_t (*send_guest_signal)(struct KernelTask *sender, HostSignalTarget kind, int32_t target, int32_t group,
+                                 const LinuxSignalfdSiginfo *info);
     // Carries out the default action of `signal` on this process: ends it as killed by the
     // signal (with a core dump where that is the action), or stops it until it is continued, and
     // then returns. Never a stop signal on a host with `job_stopped`.

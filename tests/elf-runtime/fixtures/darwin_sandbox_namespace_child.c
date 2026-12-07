@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -59,6 +60,7 @@ static int install_policy(const char *directory) {
         "(deny process-exec-interpreter (literal \"/usr/bin/false\")) "
         "(deny file-read* (literal \"/vmia-xattr-restricted\") (regex #\"/vmia-xattr-pattern$\")) "
         "(allow file-read-data file-read-metadata) "
+        "(deny signal) (allow signal (target children)) "
         "(deny iokit-open-user-client (iokit-connection \"IOSurfaceRoot\"))",
         directory, directory, directory, directory, directory, directory, directory, directory);
     if (length < 0 || (size_t)length >= sizeof(source)) return 1;
@@ -243,6 +245,39 @@ static int verify_times(int file, int directory) {
     return 0;
 }
 
+static int verify_process_signals(void) {
+    if (kill(getpid(), 0) || kill(getppid(), 0) != -1 || errno != EPERM) return 1;
+    int gate[2], identities[2];
+    if (pipe(gate) || pipe(identities)) return 1;
+    pid_t child = fork();
+    if (child < 0) return 1;
+    if (!child) {
+        close(gate[1]);
+        close(identities[0]);
+        pid_t grandchild = fork();
+        if (grandchild < 0) _exit(1);
+        if (!grandchild) {
+            close(identities[1]);
+            char stop;
+            _exit(read(gate[0], &stop, 1) != 0);
+        }
+        int sent = write(identities[1], &grandchild, sizeof(grandchild)) == sizeof(grandchild);
+        close(identities[1]);
+        int status;
+        _exit(waitpid(grandchild, &status, 0) != grandchild || status || !sent);
+    }
+
+    close(gate[0]);
+    close(identities[1]);
+    pid_t grandchild;
+    int failed = read(identities[0], &grandchild, sizeof(grandchild)) != sizeof(grandchild) ||
+                 kill(child, 0) || kill(child, SIGCONT) || kill(grandchild, 0) != -1 || errno != EPERM;
+    close(identities[0]);
+    close(gate[1]);
+    int status;
+    return waitpid(child, &status, 0) != child || status || failed;
+}
+
 int main(void) {
     char scratch[] = "/tmp/vmia-namespace.XXXXXX";
     if (!mkdtemp(scratch) || chdir(scratch)) return 1;
@@ -280,6 +315,7 @@ int main(void) {
         install_policy(directory)) return 4;
     if (verify_xattrs(with_xattr)) return 29;
     if (verify_iokit()) return 30;
+    if (verify_process_signals()) return 31;
     if (verify_controls(metadata, root)) return 27;
     if (sandbox_check(getpid(), "process-exec-interpreter", SANDBOX_FILTER_PATH, "/usr/bin/true") ||
         sandbox_check(getpid(), "process-exec-interpreter", SANDBOX_FILTER_PATH, "/usr/bin/false") != 1 ||
@@ -334,6 +370,7 @@ int main(void) {
 #include <sys/stat.h>
 
 int main(void) {
+    if (kill(getpid(), 0) || kill(getppid(), 0) != -1 || errno != EPERM) return 4;
     int fd = open("write-blocked/keep", O_RDONLY);
     if (fd < 0 || mmap(NULL, (size_t)getpagesize(), PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0) != MAP_FAILED ||
         errno != EPERM || close(fd)) return 1;

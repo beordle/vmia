@@ -32,9 +32,11 @@ enum {
     DARWIN_SANDBOX_SHM_CREATE = 78, DARWIN_SANDBOX_SHM_WRITE_DATA = 79, DARWIN_SANDBOX_SHM_UNLINK = 80,
     DARWIN_SANDBOX_MACH_LOOKUP = 95, DARWIN_SANDBOX_MACH_REGISTER = 99,
     DARWIN_SANDBOX_PROCESS_EXEC = 120, DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER = 121,
-    DARWIN_SANDBOX_SYSTEM_FSCTL = 168,
+    DARWIN_SANDBOX_SIGNAL = 150, DARWIN_SANDBOX_SYSTEM_FSCTL = 168,
 };
 #define DARWIN_SANDBOX_CHECK_AUDIT UINT64_C(0x40000000)
+
+enum { DARWIN_SANDBOX_TARGET_SELF = 1, DARWIN_SANDBOX_TARGET_CHILD = 4 };
 
 typedef struct {
     uint64_t bytecode, size, container, container_size;
@@ -77,6 +79,7 @@ int darwin_sandbox_path_decision(const DarwinSandboxProfile *profile, unsigned o
 // every supported vnode type must be allowed at the destination.
 int darwin_sandbox_create_decision(const DarwinSandboxProfile *profile, const char *path, uint32_t mode);
 int darwin_sandbox_fsctl_decision(const DarwinSandboxProfile *profile, uint32_t command);
+int darwin_sandbox_signal_decision(const DarwinSandboxProfile *profile, unsigned target);
 int darwin_sandbox_iokit_open_decision(const DarwinSandboxProfile *profile, const DarwinSandboxIOClient *client);
 
 #endif
