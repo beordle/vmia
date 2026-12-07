@@ -48,6 +48,7 @@
 | ~~影子引擎模式下，Windows 仍把匿名的可执行映射在宿主上映射为可执行，虽然 guest 代码从不在那里直接运行~~ | `windows/memory.c` | 已消除：`ExecHooks.translates_all` 为真时 `core/mm/mm.c` 不向宿主要执行权限（Linux 同样） |
 | macOS 上的 x86-64 guest 装载程序时照旧把整个 ELF 复制进内存，没有直接映射文件页（Linux、Windows、macOS ARM64 已直接映射，26-shared-images.md 第 8 节） | `host/darwin/program_x86_64.c` 的 `load_image`、`host/darwin/memory_x86_64.c` 的 `map` | 单独修，**要在 Mac 上测过再做**。做法：`load_image` 改走 core 的 `kernel_image_load`（放置照旧：固定地址先 `mach_vm_allocate` 保留）。难点：那里的私有文件映射是模拟的（共享映射、最大权限只读，第一次写时 `darwin_x86_private_write_fault` 用 `VM_PROT_COPY` 分离），装载器清零 `.bss` 所在最后一页尾部的那次写会落在只读页上，要让装载器的写先走同一条分离路径。验证：私有映射页被写后与文件分离、`.bss` 尾部是零、fork 后父子各自的写互不可见 |
 | macOS ARM64 的 ELF 直接映射只交叉编译过（check B、G） | `host/darwin/fixed_native.c` 的 `fill_segment` | 在 Mac 上跑一遍：动态程序、固定地址程序、按 4K 链接的程序（应退回复制）、checkpoint 模式；看 `vmmap` 里段是文件页 |
+| Windows x64 不采用竞技场之外的 `mmap` 提示地址 | `host/win32/memory.c`、`core/mm/mm.h`（`MmSpace.shared_low`）；`tests/linux/smoke.c` 的 `mmap-high-hint`（`tests/windows/smoke_expected_failures.txt`） | 单独修。Linux worker 采用高处的空闲提示地址（guest 与 worker 共用其余用户地址空间）；Windows 把映射放进竞技场，地址不同。`MAP_FIXED`、`MAP_FIXED_NOREPLACE`、`munmap` 在那里已经可用（窗口是 Windows 进程能分配的整个地址空间），缺的是非固定映射对提示的采用：提示处空闲时在那里 `VirtualAlloc`，不空闲时照旧放进竞技场 |
 | 区域表不合并相邻区域 | `macos/darwin_guest.c`、`fixed_native.c` | 阶段 4e 消除。Linux 和 Windows 已消除：`mm_record_*` 之后相邻同权限的区域合为一个，跨越多个映射的 `mremap` 因此按 Linux 返回 `EFAULT` |
 
 ## 线程和进程

@@ -490,6 +490,7 @@ typedef struct {
 - **guest 的 `fstat` 每次一个 `getxattrat`**（属主记录）：属主缓存按 (dev, ino) 记下"没有记录"。
 - **整条路径只给 `open`、`stat`**：`unlink`、`mkdir`、`rename` 这些仍逐个分量。可以让解析器把到父目录为止的前缀一次走完拿到目录节点（`lookup_whole`），最后一个分量照常；前缀里的目录不在节点栈里，它们的 `..` 要按规范路径重新得到。
 - **Windows 的 `read_held`**：`ReadFile` 碰到不可写的页时是否已读走数据没核实。
+- **整条路径的 `stat` 是三次宿主调用**：`stat_whole` 先 `openat2` 开父目录、再 `fstatat` 最后一个分量、再 `close`，原生是一次 `statx`。`ls -lR /usr/share` 在 worker 里约 7.1 万次 `newfstatat`、3.3 万次 `openat2`、3.4 万次 `close`。父目录就是起点（只剩一个分量）时可以直接 `fstatat`；深一些的路径可以缓存最近用过的父目录句柄（`ls -lR` 连着 `stat` 同一目录下的每一项），失效规则和 REVALIDATE 的挂载一致。
 
 ### 7.3 怎么量
 
