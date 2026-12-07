@@ -8,8 +8,11 @@
 // timer's signal there, as the kernel would: core picks the receiving thread and interrupts it
 // (kernel_signal_post), as it does for SIGCHLD.
 //
-// A vfork child has none of its own while it runs in its parent's memory (POSIX lets it call only
-// _exit and execve): its calls are ENOSYS there, as they were before core had timers.
+// A vfork child is a process of its own, as on Linux (CLONE_VM without CLONE_THREAD): it starts
+// with no timers, may set its own while it runs in its parent's memory, and keeps ITIMER_REAL across
+// its execve. Its timer thread runs in the host process it borrows; the parent takes the thread back
+// only once that thread has ended (kernel_timers_end, from kernel_vfork_join), so nothing it posts
+// outlives the child's process.
 
 #include "core/abi_wire.h"
 
@@ -45,6 +48,18 @@ void kernel_timers_forked(struct KernelProcess *process);
 void kernel_timers_on_exec(struct KernelProcess *process);
 // The process ends: its timers stop, and its timer thread ends.
 void kernel_timers_release(struct KernelProcess *process);
+// The process's memory is about to go while its host process goes on (a vfork child the parent's
+// thread leaves): its timers stop, and once the timer thread has ended they are freed. `waiter`, the
+// thread that waits, lets go of its locks meanwhile (kernel_block_begin): the timer thread may be
+// waiting for them to post.
+void kernel_timers_end(struct KernelProcess *process, struct KernelTask *waiter);
+// In a host process the host's fork made, which has no timer thread: process `from`'s timers
+// become `to`'s, whose own copy goes (kernel_vfork_become: a vfork child becomes the new host
+// process's own). `from` has none after.
+void kernel_timers_move(struct KernelProcess *to, struct KernelProcess *from);
+// In a host process the host's fork made: the copy of a process's timers that no thread here runs
+// goes (a vfork child of another thread, the outer ones of a vfork chain).
+void kernel_timers_forget(struct KernelProcess *process);
 
 // ITIMER_REAL as an execve that starts another worker hands it over (core/task/exec_record.c):
 // what is left of it and its interval, in nanoseconds (both 0: not running).

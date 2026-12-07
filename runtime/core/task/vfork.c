@@ -4,6 +4,7 @@
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
 #include "core/task/sys_task.h"
+#include "core/task/timer.h"
 #include "abi/guest_abi.h"
 
 #include <stdatomic.h>
@@ -217,6 +218,8 @@ void *kernel_vfork_join(KernelTask *task, int64_t *result) {
     kernel_signal_route_all(parent);
     kernel_signal_stop_woken(parent); // an execve or a freeze that waits for the thread
     parent->abi->context_load(task->regs, record->regs);
+    // The child's timer thread runs in this host process: it ends before the child's memory can go.
+    kernel_timers_end(child, task);
     return release_record(record);
 }
 
@@ -230,6 +233,7 @@ int kernel_vfork_release(KernelVforkChild *child) {
 int kernel_vfork_abandon(KernelVforkChild *child) {
     KernelVfork *record = child->process.vfork;
     child->process.vfork = NULL;
+    kernel_timers_forget(&child->process); // no thread of this host process runs them
     release_record(record);
     return kernel_vfork_release(child);
 }
@@ -259,6 +263,7 @@ void kernel_vfork_become(KernelTask *task, KernelProcess *own, void (*release)(v
     own->vfork = NULL;
     own->stop_waiter = NULL;
     own->tasks = NULL;
+    kernel_timers_move(own, child); // the child's own: this host process runs them now
     task->process = own;
     kernel_task_link(task);
     // Each record of the chain names the process it was made in; the innermost is the child's.
@@ -268,6 +273,7 @@ void kernel_vfork_become(KernelTask *task, KernelProcess *own, void (*release)(v
         KernelProcess *parent = record->parent;
         KernelVfork *outer = parent != own ? parent->vfork : NULL;
         storage->vfork = NULL;
+        kernel_timers_forget(storage); // an outer one's, which no thread here runs
         void *saved = release_record(record);
         if (release) release(saved, (KernelVforkChild *)storage);
         storage = parent;

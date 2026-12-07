@@ -2918,6 +2918,12 @@ static void check_close_range(void) {
 
 // alarm(2), the system call (musl's alarm is setitimer): the seconds the old alarm had left,
 // rounded; 0 cancels it; and SIGALRM when it rings.
+static volatile sig_atomic_t vfork_alarms;
+static void count_vfork_alarm(int signo) {
+    (void)signo;
+    ++vfork_alarms;
+}
+
 static void check_alarm(void) {
     errno = 0;
     long none = syscall(37, 10), left = syscall(37, 0);
@@ -3202,6 +3208,59 @@ static void check_timers(void) {
         _exit(2);
     }
     report("timers-exec", exit_status(pid) == 0, "execve keeps ITIMER_REAL, ends the POSIX timers");
+    // A vfork child is a process of its own (CLONE_VM | CLONE_VFORK, no CLONE_THREAD): timers of its
+    // own, none of its parent's, kept across its execve, its parent's left as they were.
+    struct itimerval parents = {.it_value = {40, 0}}, after;
+    setitimer(ITIMER_REAL, &parents, NULL);
+    pid = vfork();
+    if (pid == 0) {
+        struct itimerval none;
+        if (getitimer(ITIMER_REAL, &none) || none.it_value.tv_sec || none.it_value.tv_usec) _exit(3);
+        if (setitimer(ITIMER_REAL, &long_one, NULL)) _exit(4);
+        execve("/proc/self/exe", again, environ);
+        _exit(2);
+    }
+    int own = exit_status(pid) == 0;
+    report("timers-vfork", own && !getitimer(ITIMER_REAL, &after) && after.it_value.tv_sec > 30,
+           "a vfork child has timers of its own, which its execve keeps; its parent's stay");
+    setitimer(ITIMER_REAL, &(struct itimerval){0}, NULL);
+    // Its timer's signal is its own: SIGALRM's default action ends the child, not its parent.
+    pid = vfork();
+    if (pid == 0) {
+        struct itimerval soon = {.it_value = {0, 20000}};
+        // Its dispositions and mask are its own copies of its parent's (no CLONE_SIGHAND).
+        signal(SIGALRM, SIG_DFL);
+        sigset_t alarm_only;
+        sigemptyset(&alarm_only);
+        sigaddset(&alarm_only, SIGALRM);
+        sigprocmask(SIG_UNBLOCK, &alarm_only, NULL);
+        setitimer(ITIMER_REAL, &soon, NULL);
+        for (;;) pause();
+    }
+    int status = 0;
+    report("timers-vfork-signal", waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM,
+           "a vfork child's ITIMER_REAL ends it with SIGALRM");
+    // A vfork child's running timers end with it: none fires in the parent, whose thread it ran on.
+    vfork_alarms = 0;
+    signal(SIGALRM, count_vfork_alarm);
+    pid = vfork();
+    if (pid == 0) {
+        struct itimerval often = {.it_interval = {0, 1000}, .it_value = {0, 1000}};
+        signal(SIGALRM, SIG_IGN); // the child's own copy of the dispositions
+        setitimer(ITIMER_REAL, &often, NULL);
+        struct timespec start, now;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        do clock_gettime(CLOCK_MONOTONIC, &now);
+        while ((now.tv_sec - start.tv_sec) * 1000000000L + now.tv_nsec - start.tv_nsec < 20000000L);
+        _exit(0);
+    }
+    int ended = exit_status(pid) == 0;
+    struct itimerval remains;
+    nanosleep(&(struct timespec){0, 30000000}, NULL);
+    report("timers-vfork-exit",
+           ended && !getitimer(ITIMER_REAL, &remains) && !remains.it_value.tv_sec && !remains.it_value.tv_usec && !vfork_alarms,
+           "a vfork child's timers end with it");
+    signal(SIGALRM, SIG_DFL);
     setitimer(ITIMER_REAL, &stop, NULL);
     syscall(SYS_timer_delete, kept);
     while (wait_signal_info(SIGRTMIN, 0, &info)) {}
