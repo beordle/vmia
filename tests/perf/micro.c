@@ -417,6 +417,7 @@ static void run_walk(uint64_t count) {
 
 // io.walk-mt: WALK_THREADS threads walk the same tree at once; one operation is one entry of one
 // walk, so a runtime whose lookups do not serialize reports a quarter of io.walk's time.
+// io.walk-mt-image: the same of the tree made beforehand (io.walk-image's).
 enum { WALK_THREADS = 4 };
 static _Thread_local uint64_t visited_here;
 
@@ -579,6 +580,7 @@ static const Case cases[] = {
     {"io.walk", setup_walk, run_walk, teardown_walk, WALK_ENTRIES},
     {"io.walk-image", setup_walk_image, run_walk, NULL, WALK_ENTRIES},
     {"io.walk-mt", setup_walk, run_walk_mt, teardown_walk, WALK_ENTRIES * WALK_THREADS},
+    {"io.walk-mt-image", setup_walk_image, run_walk_mt, NULL, WALK_ENTRIES * WALK_THREADS},
     {"net.tcp-connect", setup_connect, run_connect, teardown_connect, 1},
     {"net.tcp-latency", setup_latency, run_latency, teardown_stream_or_latency, 1},
     {"net.tcp-throughput", setup_stream, run_stream, teardown_stream_or_latency, 1},

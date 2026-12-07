@@ -139,7 +139,7 @@ static int keeper_main(void *argument) {
     close_all_but(keeper.pidfd);
     atomic_store(&keeper.closed, 1);
     syscall(SYS_futex, &keeper.closed, FUTEX_WAKE, 1, NULL, NULL, 0);
-    prctl(PR_SET_NAME, "elfrun-keeper", 0, 0, 0);
+    prctl(PR_SET_NAME, "vmia-keeper", 0, 0, 0);
     // The worker's pidfd reads as ready once its last thread is gone. Every signal is blocked, so
     // nothing interrupts the wait. The system call itself: the C library's would take part in the
     // lending thread's cancellation state.

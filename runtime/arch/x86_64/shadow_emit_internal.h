@@ -23,6 +23,8 @@ typedef struct {
     uintptr_t syscall_tramp;
     uintptr_t trap_tramp;
     uintptr_t learn_tramp;
+    uintptr_t exit_tramp;
+    uintptr_t trap_exit_tramp;
     uintptr_t table_slot;
     uintptr_t shared_cells_slot;
     uintptr_t cell_top;

@@ -53,7 +53,7 @@ static unsigned lowest_rank(unsigned locks) {
 }
 
 static _Noreturn void lock_bug(const char *what, unsigned held, unsigned wanted) {
-    fprintf(stderr, "elfrun: kernel lock bug: %s (held %#x, wanted %#x)\n", what, held, wanted);
+    fprintf(stderr, "vmia: kernel lock bug: %s (held %#x, wanted %#x)\n", what, held, wanted);
     abort();
 }
 
@@ -124,10 +124,18 @@ void kernel_locks_after_fork(KernelTask *task) {
 }
 
 void kernel_lock_release(KernelTask *task) {
+    kernel_lock_drop(kernel_lock_take_off(task));
+}
+
+KernelLockHold kernel_lock_take_off(KernelTask *task) {
     if (task->block_depth) lock_bug("release while blocked", task->locks_held, 0);
-    unsigned held = task->locks_held;
+    KernelLockHold hold = {locks_of(task), task->locks_held};
     task->locks_held = 0;
-    drop(locks_of(task), held);
+    return hold;
+}
+
+void kernel_lock_drop(KernelLockHold hold) {
+    drop(hold.locks, hold.held);
 }
 
 // The engine hears of the sleep while the task still holds its locks (ExecHooks.host_block), and

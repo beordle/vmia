@@ -5,6 +5,7 @@
 #include "dir_fs.h"
 #include "errno_map.h"
 #include "host_file.h"
+#include "fs/listing.h"
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -28,7 +29,7 @@ static const char *contents(DirFs *fs, KernelFsNode dir, const char *path, int *
     static char text[64];
     text[0] = 0;
     KernelOpened opened;
-    *error = dir_fs_ops.open(fs, dir, path, KOPEN_RDONLY, 0, &opened);
+    *error = dir_fs_ops.open(fs, dir, path, KOPEN_RDONLY, 0, NULL, &opened);
     if (*error) return text;
     int64_t size = opened.resource.ops->read(opened.resource.metadata, text, sizeof(text) - 1, 0);
     text[size > 0 ? size : 0] = 0;
@@ -66,6 +67,50 @@ static void cleanup(void) {
     CHECK(system(command) == 0);
 }
 
+static int list_has(void *context, const char *name, uint64_t ino, uint8_t type) {
+    (void)ino, (void)type;
+    const char **wanted = context;
+    if (!strncmp(name, ".vu~", 4)) wanted[1] = name; // a staging name shown: wrong
+    if (!strcmp(name, wanted[0])) wanted[0] = "";
+    return 0;
+}
+
+// hostfs over the directory (core/fs/hostfs.h): a file made for an owner other than the standard
+// user has its record when it has its name, and the names create builds under never show.
+static void check_hostfs(DirFs *fs) {
+    KernelHostfs host;
+    KernelFsNode top = dir_fs_root(fs);
+    kernel_hostfs_init(&host, &dir_fs_hostfs, fs, top, NULL, NULL);
+    const KernelFsOps *ops = kernel_hostfs_ops(&host);
+    const KernelNewOwner alice = {.uid = 1000, .gid = 1000};
+    KernelOwner record;
+    CHECK_EQ(ops->mkdir(&host, top, "owned", 0700, &alice), 0);
+    CHECK_EQ(dir_fs_hostfs.read_record(fs, top, "owned", &record), 1);
+    CHECK_EQ(record.uid, 1000);
+    CHECK_EQ(ops->mkdir(&host, top, "owned", 0700, &alice), -LINUX_EEXIST);
+    KernelOpened opened;
+    CHECK_EQ(ops->open(&host, top, "owned/file", KOPEN_WRONLY | KOPEN_CREAT | KOPEN_EXCL, 0600, &alice, &opened), 0);
+    CHECK(opened.resource.ops->write(opened.resource.metadata, "x", 1, KOPEN_WRONLY) == 1);
+    kernel_opened_release(&opened);
+    CHECK_EQ(dir_fs_hostfs.read_record(fs, top, "owned/file", &record), 1);
+    CHECK_EQ(record.gid, 1000);
+    CHECK_EQ(ops->open(&host, top, "owned/file", KOPEN_WRONLY | KOPEN_CREAT | KOPEN_EXCL, 0600, &alice, &opened),
+             -LINUX_EEXIST);
+    // Without O_EXCL the file there opens, as it is.
+    CHECK_EQ(ops->open(&host, top, "owned/file", KOPEN_RDONLY | KOPEN_CREAT, 0600, &alice, &opened), 0);
+    char byte = 0;
+    CHECK(opened.resource.ops->read(opened.resource.metadata, &byte, 1, KOPEN_RDONLY) == 1 && byte == 'x');
+    kernel_opened_release(&opened);
+    // The standard user's file needs no record.
+    CHECK_EQ(ops->mkdir(&host, top, "plain", 0755, NULL), 0);
+    CHECK_EQ(dir_fs_hostfs.read_record(fs, top, "plain", &record), 0);
+    // No listing shows where create built them.
+    const char *wanted[2] = {"owned", NULL};
+    CHECK_EQ(kernel_fs_list(ops, &host, top, list_has, wanted), 0);
+    CHECK(!*wanted[0]);
+    CHECK(wanted[1] == NULL);
+}
+
 int main(void) {
     setup();
     DirFs fs;
@@ -83,7 +128,7 @@ int main(void) {
     contents(&fs, top, "sub/loop", &error);
     CHECK_EQ(error, -LINUX_ELOOP);
     KernelOpened opened;
-    CHECK_EQ(dir_fs_ops.open(&fs, top, "absolute", KOPEN_RDONLY | KOPEN_NOFOLLOW, 0, &opened), -LINUX_ELOOP);
+    CHECK_EQ(dir_fs_ops.open(&fs, top, "absolute", KOPEN_RDONLY | KOPEN_NOFOLLOW, 0, NULL, &opened), -LINUX_ELOOP);
 
     KernelStat status;
     CHECK_EQ(dir_fs_ops.stat(&fs, top, "sub/up", 1, &status), 0);
@@ -92,7 +137,7 @@ int main(void) {
     CHECK_EQ(dir_fs_ops.readlink(&fs, top, "sub/up", target, sizeof(target)), 12);
 
     // A directory opened inside is a node to start from, and describes itself inside.
-    CHECK_EQ(dir_fs_ops.open(&fs, top, "sub", KOPEN_RDONLY | KOPEN_DIRECTORY, 0, &opened), 0);
+    CHECK_EQ(dir_fs_ops.open(&fs, top, "sub", KOPEN_RDONLY | KOPEN_DIRECTORY, 0, NULL, &opened), 0);
     KernelFsNode sub;
     CHECK_EQ(dir_fs_ops.node_of(&fs, &opened.resource, &sub), 0);
     char described[256];
@@ -107,7 +152,7 @@ int main(void) {
     CHECK(!strcmp(contents(&fs, sub, "up", &error), "inside"));
 
     // Changes stay inside, and rename and link work across directories.
-    CHECK_EQ(dir_fs_ops.mkdir(&fs, sub, "made", 0700), 0);
+    CHECK_EQ(dir_fs_ops.mkdir(&fs, sub, "made", 0700, NULL), 0);
     CHECK_EQ(dir_fs_ops.rename(&fs, top, "secret", sub, "made/moved", 0), 0);
     CHECK(!strcmp(contents(&fs, top, "sub/made/moved", &error), "inside"));
     CHECK_EQ(dir_fs_ops.rename(&fs, top, "sub/made/moved", top, "absolute", KERNEL_RENAME_NOREPLACE), -LINUX_EEXIST);
@@ -127,6 +172,7 @@ int main(void) {
     CHECK_EQ(dir_fs_ops.describe(&fs, sub, described, sizeof(described)), -LINUX_ENOENT);
     dir_fs_ops.node_release(&fs, sub);
 
+    check_hostfs(&fs);
     dir_fs_destroy(&fs);
     cleanup();
     return check_result();

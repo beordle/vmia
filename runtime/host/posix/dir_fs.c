@@ -2,10 +2,12 @@
 
 #include "dir_fs.h"
 #include "host_file.h"
+#include "waiting_call.h"
 #include "../../core/errno_map.h"
 #include "../../core/host_unnamed.h"
 
 #include <errno.h>
+#include <stdatomic.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
@@ -14,9 +16,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
-#ifdef __linux__
 #include <sys/syscall.h>
-#endif
 
 // How a walk opens the directories it passes through: without needing read permission where the
 // host can.
@@ -27,6 +27,46 @@
 #endif
 
 static int failure(void) { return -linux_errno_from_posix(errno); }
+
+// What may wait for long when it opens a file: the open of a FIFO, until its other end is open too.
+// A guest signal ends that wait (waiting_call.h); an open with O_PATH opens nothing, and does not.
+#ifdef O_PATH
+#define OPEN_WAITS(flags) (!((flags) & O_PATH))
+#else
+#define OPEN_WAITS(flags) 1
+#endif
+
+#if defined(SYS_openat) || defined(__linux__)
+// After a waiting open that a signal ended (EINTR): whether what `path` names is a file whose open
+// waits, so that Linux's would end with EINTR too. A signal may end the call before it begins,
+// whatever the file; Linux's open of a regular file or a directory does not wait and is not ended,
+// and is made again as a call that does not wait.
+static int open_interrupted(int dir, const char *path) {
+    struct stat status;
+    int waits = fstatat(dir, path, &status, 0) || S_ISFIFO(status.st_mode) || S_ISCHR(status.st_mode);
+    errno = EINTR;
+    return waits;
+}
+#endif
+
+// openat, as a call that may wait; where the host's headers number no openat, as the C library's.
+static int open_at(int dir, const char *path, int flags, mode_t mode) {
+#ifdef SYS_openat
+    if (OPEN_WAITS(flags)) {
+        const uint64_t args[6] = {(uint64_t)(int64_t)dir, (uint64_t)(uintptr_t)path, (uint64_t)(unsigned)flags, mode};
+        int fd = (int)host_posix_waiting_call(SYS_openat, args);
+        if (fd >= 0 || errno != EINTR || open_interrupted(dir, path)) return fd;
+    }
+#endif
+    return openat(dir, path, flags, mode);
+}
+
+// An open file of this file system.
+static int open_host(DirFs *fs, int fd, GuestFdResource *out) {
+    int error = host_file_open(fd, fs, fs->block, out);
+    if (!error) host_file_set_hostfs(out, fs->hostfs);
+    return error;
+}
 
 static void block_begin(const DirFs *fs) {
     if (fs->block && fs->block->unlock_before_sleep) fs->block->unlock_before_sleep(fs->block->ctx);
@@ -179,7 +219,11 @@ static int open_beneath(const DirFs *fs, int dir, const char *path, uint64_t fla
     } how = {.flags = flags, .mode = mode,
              .resolve = (dir == fs->root ? 0x10 /* RESOLVE_IN_ROOT */ : 0x08 /* RESOLVE_BENEATH */) |
                         0x02 /* RESOLVE_NO_MAGICLINKS */};
-    int fd = (int)syscall(SYS_openat2, dir, path, &how, sizeof(how));
+    const uint64_t args[6] = {(uint64_t)(int64_t)dir, (uint64_t)(uintptr_t)path, (uint64_t)(uintptr_t)&how,
+                              sizeof(how)};
+    int fd = OPEN_WAITS(flags) ? (int)host_posix_waiting_call(SYS_openat2, args) : -1;
+    if (!OPEN_WAITS(flags) || (fd < 0 && errno == EINTR && !open_interrupted(dir, path)))
+        fd = (int)syscall(SYS_openat2, dir, path, &how, sizeof(how));
     if (fd < 0 && errno == ENOSYS) no_openat2 = 1;
     return fd;
 }
@@ -338,7 +382,8 @@ static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelSta
 }
 
 static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
-                   KernelOpened *out) {
+                   const KernelNewOwner *owner, KernelOpened *out) {
+    (void)owner; // kept by the file system above it (core/fs/hostfs.h)
     DirFs *fs = opaque;
     *out = (KernelOpened){0};
     int flags = host_open_flags(kflags);
@@ -351,7 +396,7 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
         block_begin(fs);
         int fd = open_whole(fs, (int)dir.handle, path, flags);
         block_end(fs);
-        if (fd >= 0) return host_file_open(fd, fs, fs->block, &out->resource);
+        if (fd >= 0) return open_host(fs, fd, &out->resource);
     }
     // O_PATH with O_NOFOLLOW opens a link itself instead of failing: that one walks at once.
     int error = walk_lazily(fs, dir, path, follow, !(kflags & KOPEN_PATH), &walk);
@@ -359,7 +404,7 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
         int nofollow = walk.nofollow ? O_NOFOLLOW : 0;
         // Opening a FIFO waits for the other end.
         block_begin(fs);
-        int fd = openat(walk_top(&walk), walk.name, flags | nofollow, (mode_t)(mode & 07777));
+        int fd = open_at(walk_top(&walk), walk.name, flags | nofollow, (mode_t)(mode & 07777));
         error = fd < 0 ? failure() : 0;
         block_end(fs);
         if (error == -LINUX_ELOOP && walk.unresolved && !again) {
@@ -367,12 +412,120 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
             error = walk_again(fs, dir, path, &walk);
             continue;
         }
-        if (!error) error = host_file_open(fd, fs, fs->block, &out->resource);
+        if (!error) error = open_host(fs, fd, &out->resource);
         break;
     }
     walk_close(&walk);
     return error;
 }
+
+#if (defined(__linux__) && defined(SYS_openat2)) || defined(O_NOFOLLOW_ANY)
+#define WHOLE_PATHS 1
+// KernelFsOps.open_whole and stat_whole: the host walks the whole path and refuses every link
+// (Linux: openat2 with RESOLVE_NO_SYMLINKS, but the last component's with O_PATH | O_NOFOLLOW,
+// which opens the link itself; macOS: O_NOFOLLOW_ANY), and so never leaves `dir`: the path has no
+// ".." and no link to leave by (Linux also says so, RESOLVE_BENEATH). The descriptor, or -1 with
+// errno.
+static int open_no_links(const DirFs *fs, int dir, const char *path, int flags) {
+    int waits = OPEN_WAITS(flags);
+    if (waits) block_begin(fs);
+#ifdef __linux__
+    int fd = -1;
+    if (no_openat2) {
+        errno = ENOSYS;
+    } else {
+        struct {
+            uint64_t flags, mode, resolve;
+        } how = {.flags = (uint64_t)(unsigned)flags,
+                 .resolve = 0x08 /* RESOLVE_BENEATH */ | 0x04 /* RESOLVE_NO_SYMLINKS */ | 0x02 /* RESOLVE_NO_MAGICLINKS */};
+        const uint64_t args[6] = {(uint64_t)(int64_t)dir, (uint64_t)(uintptr_t)path, (uint64_t)(uintptr_t)&how,
+                                  sizeof(how)};
+        fd = waits ? (int)host_posix_waiting_call(SYS_openat2, args) : -1;
+        if (!waits || (fd < 0 && errno == EINTR && !open_interrupted(dir, path)))
+            fd = (int)syscall(SYS_openat2, dir, path, &how, sizeof(how));
+        if (fd < 0 && errno == ENOSYS) no_openat2 = 1;
+    }
+#else
+    int fd = open_at(dir, path, flags | O_NOFOLLOW_ANY, 0);
+#endif
+    int error = errno;
+    if (waits) block_end(fs);
+    errno = error;
+    return fd;
+}
+
+// What a whole path's failure `error` (an errno) tells core/: the open's answer, or to walk.
+static int whole_failure(int error) {
+    return error == ENOENT || error == ENOTDIR ? -linux_errno_from_posix(error) : KERNEL_FS_WALK;
+}
+
+// The directory that holds the last component of `path`, in one call: *parent (closed with
+// close_parent) and the last component's name. 0 or whole_failure's.
+static int open_parent(const DirFs *fs, KernelFsNode dir, const char *path, int *parent, const char **last) {
+    const char *slash = strrchr(path, '/');
+    *parent = (int)dir.handle;
+    *last = slash ? slash + 1 : path;
+    if (!slash) return 0;
+    char prefix[KERNEL_PATH_MAX];
+    memcpy(prefix, path, (size_t)(slash - path));
+    prefix[slash - path] = 0;
+    *parent = open_no_links(fs, (int)dir.handle, prefix, DIRECTORY_FLAGS);
+    return *parent < 0 ? whole_failure(errno) : 0;
+}
+
+static void close_parent(KernelFsNode dir, int parent) {
+    if (parent != (int)dir.handle) close(parent);
+}
+
+// KERNEL_FS_LINK with the target of link `last` in `parent`, or KERNEL_FS_WALK.
+static int read_link(int parent, const char *last, KernelFsLink *link) {
+    ssize_t size = link ? readlinkat(parent, last, link->target, sizeof(link->target)) : -1;
+    if (size < 0 || (size_t)size >= sizeof(link->target)) return KERNEL_FS_WALK;
+    link->target[size] = 0;
+    link->length = (size_t)size;
+    return KERNEL_FS_LINK;
+}
+
+static int fs_open_whole(void *opaque, KernelFsNode dir, const char *path, uint64_t kflags, KernelOpened *out,
+                         KernelFsLink *link) {
+    DirFs *fs = opaque;
+    *out = (KernelOpened){0};
+    int flags = host_open_flags(kflags);
+    if (flags < 0) return KERNEL_FS_WALK;
+    int fd = open_no_links(fs, (int)dir.handle, path, flags);
+    if (fd >= 0) return open_host(fs, fd, &out->resource);
+    int error = errno;
+    if (error != ELOOP || (flags & O_NOFOLLOW)) return whole_failure(error);
+    // A link: the last component, which the open follows, or one before it (core/ walks).
+    int parent;
+    const char *last;
+    if (open_parent(fs, dir, path, &parent, &last)) return KERNEL_FS_WALK;
+    int result = read_link(parent, last, link);
+    close_parent(dir, parent);
+    return result;
+}
+
+// The directory first, then the last component in it: a link there is told by its stat, without
+// a failure first.
+static int fs_stat_whole(void *opaque, KernelFsNode dir, const char *path, int nofollow, KernelStat *out,
+                         KernelFsLink *link) {
+    int parent;
+    const char *last;
+    int error = open_parent(opaque, dir, path, &parent, &last);
+    if (error) return error;
+    struct stat status;
+    if (fstatat(parent, last, &status, AT_SYMLINK_NOFOLLOW)) {
+        error = whole_failure(errno);
+    } else if (S_ISLNK(status.st_mode) && !nofollow) {
+        error = read_link(parent, last, link);
+    } else {
+        host_stat_to_kernel(&status, out);
+        host_owner_apply_at(parent, last, 1, out);
+    }
+    close_parent(dir, parent);
+    return error;
+}
+#endif
 
 static int describe_fd(const DirFs *fs, int fd, char *out, size_t cap);
 
@@ -391,7 +544,7 @@ static int fs_tmpfile(void *opaque, KernelFsNode dir, const char *path, uint64_t
     if (!error) error = host_unnamed_create(directory, kflags, mode, &file);
     int described = error ? -1 : describe_fd(fs, directory, origin, sizeof(origin));
     if (directory >= 0) close(directory);
-    if (!error) error = host_file_open((int)file, fs, fs->block, &out->resource);
+    if (!error) error = open_host(fs, (int)file, &out->resource);
     if (!error) host_file_note_unnamed(&out->resource, described ? NULL : origin);
     return error;
 }
@@ -456,7 +609,8 @@ static int64_t fs_readlink(void *opaque, KernelFsNode dir, const char *path, cha
     return result;
 }
 
-static int fs_mkdir(void *opaque, KernelFsNode dir, const char *path, uint32_t mode) {
+static int fs_mkdir(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, const KernelNewOwner *owner) {
+    (void)owner; // kept by the file system above it (core/fs/hostfs.h)
     DirFs *fs = opaque;
     Walk walk;
     int error = walk_path(fs, dir, path, 0, &walk);
@@ -465,7 +619,9 @@ static int fs_mkdir(void *opaque, KernelFsNode dir, const char *path, uint32_t m
     return error;
 }
 
-static int fs_mknod(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device) {
+static int fs_mknod(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device,
+                 const KernelNewOwner *owner) {
+    (void)owner; // kept by the file system above it (core/fs/hostfs.h)
     (void)device;
     DirFs *fs = opaque;
     if (!S_ISFIFO(mode) && !S_ISSOCK(mode)) return -LINUX_EPERM;
@@ -544,7 +700,8 @@ static int fs_link(void *opaque, KernelFsNode from, const char *from_path, Kerne
     return error;
 }
 
-static int fs_symlink(void *opaque, const char *target, KernelFsNode dir, const char *path) {
+static int fs_symlink(void *opaque, const char *target, KernelFsNode dir, const char *path, const KernelNewOwner *owner) {
+    (void)owner; // kept by the file system above it (core/fs/hostfs.h)
     DirFs *fs = opaque;
     Walk walk;
     int error = walk_path(fs, dir, path, 0, &walk);
@@ -654,7 +811,7 @@ static int fs_owns(void *opaque, const GuestFdResource *file) { return host_file
 static int fs_adopt(void *opaque, int64_t handle, uint64_t kflags, GuestFdResource *out) {
     (void)kflags; // the descriptor's own status flags say how it reads and writes
     DirFs *fs = opaque;
-    int error = host_file_open((int)handle, fs, fs->block, out);
+    int error = open_host(fs, (int)handle, out);
     if (!error) host_file_note_unnamed(out, NULL);
     return error;
 }
@@ -689,6 +846,10 @@ static int fs_snapshot(void *opaque, KernelFsSnapshot *out) {
 const KernelFsOps dir_fs_ops = {
     .concurrent = 1,
     .open = fs_open,
+#ifdef WHOLE_PATHS
+    .open_whole = fs_open_whole,
+    .stat_whole = fs_stat_whole,
+#endif
     .stat = fs_stat,
     .lookup = fs_lookup,
     .cache_policy = fs_cache_policy,
@@ -715,10 +876,194 @@ const KernelFsOps dir_fs_ops = {
     .snapshot = fs_snapshot,
 };
 
+// ---- What hostfs needs (core/fs/hostfs.h) ------------------------------------------------------
+
+static int record_read(void *opaque, KernelFsNode dir, const char *path, KernelOwner *out) {
+    DirFs *fs = opaque;
+    Walk walk;
+    int error = walk_path(fs, dir, path, 0, &walk);
+    if (!error) error = host_owner_read_at(walk_top(&walk), walk.name, out);
+    walk_close(&walk);
+    return error;
+}
+
+static int record_write(void *opaque, KernelFsNode dir, const char *path, const KernelOwner *record) {
+    DirFs *fs = opaque;
+    Walk walk;
+    int error = walk_path(fs, dir, path, 0, &walk);
+    if (!error) error = host_owner_write_at(walk_top(&walk), walk.name, record);
+    walk_close(&walk);
+    return error;
+}
+
+static uint32_t record_marker(void *opaque, const GuestFdResource *file, KernelStat *status) {
+    int fd = host_file_owner(file) == opaque ? host_file_fd(file) : -1;
+    struct stat host;
+    // A marker is an empty plain file: any other file needs no look at its record.
+    if (fd < 0 || fstat(fd, &host) || !S_ISREG(host.st_mode) || host.st_size) return 0;
+    host_stat_to_kernel(&host, status);
+    host_owner_apply_at(fd, ".", 0, status);
+    uint32_t type = status->mode & KERNEL_S_IFMT;
+    return type == KERNEL_S_IFIFO || type == KERNEL_S_IFSOCK ? type : 0;
+}
+
+// ---- Making a file with its record (KernelHostfsLower.create) ----------------------------------
+//
+// Linux makes a regular file unnamed (O_TMPFILE), writes its record and links it (linkat through its
+// magic link: EEXIST when the name is taken). A directory, and a file where the host has no unnamed
+// files, is made under a staging name (".vu~", the codec's reserved prefix) in the mount's staging
+// directory, or the target directory, given its record and renamed into place without replacing
+// anything (renameat2's RENAME_NOREPLACE, Darwin's RENAME_EXCL).
+
+#define STAGING_DIRECTORY ".vu~staging"
+
+static _Atomic unsigned long staging_serial;
+
+static void staging_name(char *out, size_t cap) {
+    snprintf(out, cap, ".vu~%ld.%lu", (long)getpid(), atomic_fetch_add(&staging_serial, 1) + 1);
+}
+
+// The mount's staging directory, made at its first use and kept open; -1 with errno.
+static int staging_root(DirFs *fs) {
+    int fd = atomic_load(&fs->staging);
+    if (fd >= 0) return fd;
+    if (mkdirat(fs->root, STAGING_DIRECTORY, 0700) && errno != EEXIST) return -1;
+    fd = openat(fs->root, STAGING_DIRECTORY, DIRECTORY_FLAGS | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    int expected = -1;
+    if (!atomic_compare_exchange_strong(&fs->staging, &expected, fd)) {
+        close(fd);
+        fd = expected;
+    }
+    return fd;
+}
+
+static int rename_exclusive(int from, const char *from_name, int to, const char *to_name) {
+#if defined(__linux__) && defined(SYS_renameat2)
+    return (int)syscall(SYS_renameat2, from, from_name, to, to_name, 1 /* RENAME_NOREPLACE */);
+#elif defined(__APPLE__)
+    return renameatx_np(from, from_name, to, to_name, RENAME_EXCL);
+#else
+    (void)from, (void)from_name, (void)to, (void)to_name;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+// The host flags the made file opens with: the guest's, without making it again.
+static int made_flags(uint64_t kflags) {
+    return host_open_flags(kflags & ~(uint64_t)(KOPEN_CREAT | KOPEN_EXCL | KOPEN_TRUNC | KOPEN_DIRECTORY));
+}
+
+#if defined(__linux__) && defined(O_TMPFILE)
+// A regular file through O_TMPFILE: 0 with *fd open as the guest asked, KERNEL_HOSTFS_STAGES where the
+// host file system has no unnamed files, or a negative errno.
+static int create_unnamed(int parent, const char *name, uint32_t mode, uint64_t kflags, const KernelOwner *record,
+                          int *fd) {
+    int flags = made_flags(kflags);
+    if (flags < 0) return -LINUX_EINVAL;
+    int access = flags & O_ACCMODE;
+    int made = openat(parent, ".", (flags & ~O_ACCMODE) | O_TMPFILE | (access == O_RDONLY ? O_RDWR : access) | O_CLOEXEC,
+                      (mode_t)(mode & 07777));
+    if (made < 0) return errno == EOPNOTSUPP || errno == EISDIR || errno == EINVAL ? KERNEL_HOSTFS_STAGES : failure();
+    int error = host_owner_write_fd(made, record);
+    char link[32];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", made);
+    if (!error && linkat(AT_FDCWD, link, parent, name, AT_SYMLINK_FOLLOW)) error = failure();
+    if (!error && access == O_RDONLY) {
+        // O_TMPFILE writes; the guest's file reads only.
+        int reading = open(link, flags | O_CLOEXEC);
+        if (reading >= 0) {
+            close(made);
+            made = reading;
+        }
+    }
+    if (error) close(made);
+    else *fd = made;
+    return error;
+}
+#endif
+
+static int record_create(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, uint64_t kflags,
+                         const KernelOwner *record, KernelOpened *out, int stage) {
+    DirFs *fs = opaque;
+    int directory = (mode & KERNEL_S_IFMT) == KERNEL_S_IFDIR;
+    if (out) *out = (KernelOpened){0};
+    Walk walk;
+    int error = walk_path(fs, dir, path, 0, &walk);
+    int parent = error ? -1 : walk_top(&walk);
+    if (!error && !strcmp(walk.name, ".")) error = -LINUX_EEXIST;
+    int fd = -1;
+#if defined(__linux__) && defined(O_TMPFILE)
+    if (!error && !directory) {
+        error = create_unnamed(parent, walk.name, mode, kflags, record, &fd);
+        if (!error || error != KERNEL_HOSTFS_STAGES) goto done;
+        error = 0;
+    }
+#endif
+    if (!error && stage == KERNEL_HOSTFS_STAGE_NONE) error = KERNEL_HOSTFS_STAGES;
+    int staging = -1;
+    struct stat here, there;
+    if (!error) {
+        staging = stage == KERNEL_HOSTFS_STAGE_ROOT ? staging_root(fs) : parent;
+        if (staging < 0) error = -LINUX_EXDEV;
+        else if (staging != parent &&
+                 (fstat(staging, &there) || fstat(parent, &here) || here.st_dev != there.st_dev))
+            error = -LINUX_EXDEV;
+    }
+    char name[64];
+    for (int tries = 0; !error; ++tries) {
+        staging_name(name, sizeof(name));
+        if (directory) {
+            fd = mkdirat(staging, name, (mode_t)(mode & 07777)) ? -1 : 0; // nothing to open
+        } else {
+            int flags = made_flags(kflags);
+            fd = flags < 0 ? -1 : openat(staging, name, flags | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, (mode_t)(mode & 07777));
+        }
+        if (fd >= 0) break;
+        if (errno != EEXIST || tries == 16) error = failure();
+    }
+    if (!error) {
+        error = directory ? host_owner_write_new(staging, name, record) : host_owner_write_fd(fd, record);
+        if (!error && rename_exclusive(staging, name, parent, walk.name)) {
+            error = errno == ENOSYS || errno == EINVAL ? -LINUX_EOPNOTSUPP : failure();
+        }
+        if (error) {
+            (void)unlinkat(staging, name, directory ? AT_REMOVEDIR : 0);
+            if (!directory) close(fd);
+            fd = -1;
+        }
+        if (directory) fd = -1;
+    }
+#if defined(__linux__) && defined(O_TMPFILE)
+done:
+#endif
+    walk_close(&walk);
+    if (error || fd < 0) return error;
+    if (!out) {
+        close(fd);
+        return 0;
+    }
+    return open_host(fs, fd, &out->resource);
+}
+
+static void record_attach(void *opaque, KernelHostfs *hostfs) { ((DirFs *)opaque)->hostfs = hostfs; }
+
+const KernelHostfsLower dir_fs_hostfs = {
+    .ops = &dir_fs_ops,
+    .attach = record_attach,
+    .read_record = record_read,
+    .write_record = record_write,
+    .marker = record_marker,
+    .create = record_create,
+    .native_fifo = 1,
+};
+
 int dir_fs_init(DirFs *fs, const char *host_path, const KernelBlockHooks *block) {
     memset(fs, 0, sizeof(*fs));
     fs->block = block;
     fs->cache = KERNEL_FS_CACHE_REVALIDATE;
+    fs->staging = -1;
     char resolved[PATH_MAX];
     if (!realpath(host_path, resolved)) return failure();
     if (strlen(resolved) >= sizeof(fs->host_path)) return -LINUX_ENAMETOOLONG;
@@ -738,6 +1083,8 @@ int dir_fs_init(DirFs *fs, const char *host_path, const KernelBlockHooks *block)
 }
 
 void dir_fs_destroy(DirFs *fs) {
+    int staging = atomic_exchange(&fs->staging, -1);
+    if (staging >= 0) close(staging);
     if (fs->root >= 0) close(fs->root);
     fs->root = -1;
 }

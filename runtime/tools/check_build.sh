@@ -25,7 +25,7 @@
 # D  Windows ARM64 worker links (zig)
 # G  macOS workers (AArch64, and x86-64 for Rosetta) and launcher link (zig; unsigned, catches missing
 #    symbols)
-# E  core/ unit tests build and pass (host C compiler)
+# E  core/ unit tests and the command line's (tests/cli) build and pass (host C compiler)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
 # X  x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
 #    Linux host, skipped on other machines); with qemu-aarch64, aarch64 guest code translated by
@@ -33,9 +33,15 @@
 # L  Linux x86-64 worker builds and runs guest programs (x86-64 Linux host; zig builds the guest
 #    programs), and tools/globals.txt says whose each of its writable globals is
 #    (tools/check_globals.sh). Skipped on other machines.
+# K  leak checks (tests/leak/run.sh): the Linux x86-64 worker built with LeakSanitizer runs L's guest
+#    programs, and every process it is checks its heap as it ends; fails on a leak. Needs an x86-64
+#    Linux host, zig as L, and LEAK_CC (default: clang) with a LeakSanitizer that survives a fork of
+#    a process with threads (LLVM 18's compiler-rt; Ubuntu: libclang-rt-18-dev); skipped without
+#    one. In --full, not the development level: it runs L's programs a second time.
 # S  Windows x64 worker runs the guest smoke test under wine (tools/wine_smoke.sh), with
-#    the failures tests/windows/smoke_expected_failures.txt lists, and the Windows host layer
-#    tests (tests/windows) run under wine. Skipped where wine is missing.
+#    the failures tests/windows/smoke_expected_failures.txt lists, the shared translation tests
+#    (tools/wine_share.sh), and the Windows host layer tests (tests/windows) run under wine.
+#    Skipped where wine is missing.
 # N  Windows x64 worker sends guest sockets through SOCKS5 and HTTP CONNECT proxies under wine
 #    (tests/net/run.sh; L runs the same cases with the Linux worker). Skipped where wine or
 #    python3 is missing.
@@ -74,6 +80,7 @@
 #                pip download ziglang==0.15.2 -d "$tmp/whl" --no-deps
 #                pip install --target "$tmp/zigpkg" "$tmp"/whl/*.whl
 #   CC         host C compiler for checks A, E, X and L (default: cc)
+#   LEAK_CC    C compiler with LeakSanitizer for check K (default: clang)
 #   MACOS_SDK  path to a macOS SDK; when unset, checks B and G use the declaration stubs in
 #              tools/macos-sdk-stubs for the few SDK headers zig does not ship
 #   WINE       wine executable for checks S, N, M and R (default: wine on PATH); WINEPREFIX as for wine
@@ -90,7 +97,7 @@ set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 quick=ABCDEGWXLR
-full=ABCDEGWXLSNMRU
+full=ABCDEGWXLKSNMRU
 
 # What a changed path makes the default level check: the first pattern that matches it decides,
 # "*" being the development level (--all-quick) and "-" none. Patterns are the shell's, on paths
@@ -107,9 +114,11 @@ tests/elf-runtime/suite.py          U
 tests/elf-runtime/*                 -
 tests/perf/*                        -
 tests/apps/*                        -
+runtime/cli/command.*               E
 runtime/cli/*                       -
 runtime/tools/macos-sdk-stubs/*     BG
 runtime/tools/wine_smoke.sh         S
+runtime/tools/wine_share.sh         S
 runtime/tools/check_layout.sh       A
 runtime/tools/layout_*              A
 runtime/core/snapshot/*             *M
@@ -121,6 +130,7 @@ runtime/arch/aarch64/*              BDGX
 runtime/engine/*.h                  *
 runtime/engine/shadow/aarch64*      BDGX
 runtime/engine/*                    CLR
+runtime/host/linux/leak_check.*     ALK
 runtime/host/posix/*                ABEGLR
 runtime/host/linux/*                AELR
 runtime/host/darwin/*               BG
@@ -137,13 +147,16 @@ runtime/worker/darwin_*             BG
 runtime/build.sh                    BG
 runtime/display/*                   B
 tests/core/*                        EX
+tests/cli/*                         E
 tests/arch/*                        X
 tests/windows/*                     WS
 tests/linux/net.c                   LN
 tests/linux/loopback.c              LN
 tests/linux/scope*                  LS
+tests/linux/share.c                 LS
 tests/linux/known_failures.sh       LS
-tests/linux/*                       L
+tests/linux/*                       LK
+tests/leak/*                        K
 tests/net/*                         LN
 tests/migrate/*                     M
 tests/snapshot-compat/*             R
@@ -375,7 +388,11 @@ check_D() {
 
 check_E() {
     if [ -x "$runtime/../tests/core/run.sh" ] || [ -f "$runtime/../tests/core/run.sh" ]; then
-        if CC="$cc" sh "$runtime/../tests/core/run.sh" "$out/E"; then pass E; else fail E "core unit tests"; fi
+        if CC="$cc" sh "$runtime/../tests/core/run.sh" "$out/E" && CC="$cc" sh "$runtime/../tests/cli/run.sh" "$out/E/cli"; then
+            pass E
+        else
+            fail E "core and command line unit tests"
+        fi
     else
         fail E "tests/core/run.sh is missing"
     fi
@@ -418,6 +435,25 @@ check_L() {
     fi
 }
 
+check_K() {
+    leak_cc=${LEAK_CC:-clang}
+    probe=$out/K.probe
+    mkdir -p "$out/K"
+    printf 'int main(void) { return 0; }\n' >"$probe.c"
+    if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+        skip K "needs an x86-64 Linux host"
+    elif ! "$leak_cc" -fsanitize=leak "$probe.c" -o "$probe" >/dev/null 2>&1; then
+        skip K "$leak_cc has no LeakSanitizer; set LEAK_CC (clang needs its compiler-rt)"
+    elif need_zig K; then
+        if ZIG="$zig" CC="$leak_cc" sh "$runtime/../tests/leak/run.sh" "$out/K" >"$out/K.log" 2>&1; then
+            pass K
+        else
+            sed 's/^/    /' "$out/K.log" | tail -n 40
+            fail K "leaks in the Linux worker"
+        fi
+    fi
+}
+
 check_S() {
     if ! command -v "${WINE:-wine}" >/dev/null 2>&1; then
         skip S "wine not found; set WINE"
@@ -426,6 +462,8 @@ check_S() {
         # refusal across instances (tests/windows/test_broker.c).
         wine_command="env -i HOME=$HOME PATH=/usr/bin:/bin WINEPREFIX=${WINEPREFIX:-$out/S/wineprefix} WINEDEBUG=-all $(command -v "${WINE:-wine}")"
         if ZIG="$zig" sh "$runtime/tools/wine_smoke.sh" "$out/S" >"$out/S.log" 2>&1 &&
+                ZIG="$zig" WINEPREFIX="${WINEPREFIX:-$out/S/wineprefix}" sh "$runtime/tools/wine_share.sh" "$out/S/share" \
+                    >>"$out/S.log" 2>&1 &&
                 ZIG="$zig" WINE="$wine_command" sh "$runtime/../tests/windows/run.sh" "$out/S/host" >>"$out/S.log" 2>&1; then
             # Checks that pass now although they are listed are reported, not failed.
             grep 'passes now' "$out/S.log" | sed 's/^/  /' || true
@@ -444,7 +482,7 @@ check_N() {
         skip N "python3 not found"
     elif need_zig N; then
         if sh "$runtime/tools/build_windows.sh" "$out/N/build" --zig "$zig" --engine-test >"$out/N.log" 2>&1 &&
-                ZIG="$zig" sh "$runtime/../tests/net/run.sh" wine "$out/N/build/elfrun-engine-test.exe" \
+                ZIG="$zig" sh "$runtime/../tests/net/run.sh" wine "$out/N/build/vmia-engine-test.exe" \
                     "$out/N" >>"$out/N.log" 2>&1; then
             pass N
         else
@@ -516,9 +554,9 @@ check_R() {
         return
     fi
     # M's workers when M built them (R runs after it), else its own.
-    linux=$out/M/linux/elfrun-linux windows=$out/M/windows/elfrun-engine-test.exe
+    linux=$out/M/linux/vmia windows=$out/M/windows/vmia-engine-test.exe
     if [ ! -x "$linux" ]; then
-        linux=$out/R/linux/elfrun-linux
+        linux=$out/R/linux/vmia
         if ! sh "$runtime/tools/build_linux.sh" "$out/R/linux" >"$out/R.log" 2>&1; then
             sed 's/^/    /' "$out/R.log" | tail -n 40
             fail R "Linux worker build"
@@ -528,7 +566,7 @@ check_R() {
     if ! command -v "${WINE:-wine}" >/dev/null 2>&1; then
         windows=
     elif [ ! -f "$windows" ]; then
-        windows=$out/R/windows/elfrun-engine-test.exe
+        windows=$out/R/windows/vmia-engine-test.exe
         need_zig R || return 0
         if ! sh "$runtime/tools/build_windows.sh" "$out/R/windows" --zig "$zig" --engine-test >>"$out/R.log" 2>&1; then
             sed 's/^/    /' "$out/R.log" | tail -n 40
@@ -636,7 +674,7 @@ check_U() {
 }
 
 # The checks run in stages, each check of a stage in parallel: first those that only build or
-# run unit tests, then those that run guest programs (L, S, N, M, U), so that the guests' timeouts do
+# run unit tests, then those that run guest programs (L, K, S, N, M, U), so that the guests' timeouts do
 # not compete with the builds for the CPU, then R, which restores with M's workers, then the
 # performance gate (P) on its own, since it measures, and last the application matrix (T). JOBS
 # bounds how many run at once (default: the CPU count; JOBS=1 runs them one after another). Each
@@ -687,8 +725,8 @@ report_stage() {
 started=$(now)
 run_stage A B G C D E W X
 report_stage A B G C D E W X
-run_stage L S N M
-report_stage L S N M
+run_stage L K S N M
+report_stage L K S N M
 run_stage R
 report_stage R
 run_stage P

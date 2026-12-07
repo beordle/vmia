@@ -42,6 +42,18 @@ int kernel_file_positioned_error(const GuestFdResource *resource, int writing);
 int64_t kernel_files_transfer_at(GuestFileDescription *file, const GuestMemory *memory, const GuestIOVec *vectors,
                                  size_t count, int writing, int64_t offset);
 
+// The advisory locks a snapshot saves for open file `file` of `process`: the flock and OFD locks
+// it holds, and the process's POSIX locks on its file that the instance's table keeps or the host
+// lists through this file (KernelFileOps.held_locks). Fills up to `capacity` of `held` and
+// returns how many there are, or a negative errno. A host that cannot list its locks lists none.
+struct KernelProcess;
+int kernel_files_locks_held(KernelFiles *files, struct KernelProcess *process, const GuestFileDescription *file,
+                            KernelHeldLock *held, size_t capacity);
+// Takes `lock` again for `process` through `file`, as a restore does, without waiting:
+// 0, -LINUX_EAGAIN when another holds a lock in the way, or another negative errno.
+int kernel_files_lock_retake(KernelFiles *files, struct KernelProcess *process, GuestFileDescription *file,
+                             const KernelHeldLock *lock);
+
 // chdir to `path`, a host string: for setting a process's first working directory.
 int kernel_files_chdir(KernelFiles *files, const char *path);
 int64_t kernel_files_chroot(KernelFiles *files, const GuestMemory *memory, uint64_t address);
@@ -55,7 +67,7 @@ int kernel_files_open(KernelFiles *files, const char *path, uint64_t kflags, Gue
 
 // The whole contents of a file that execve loads: a view the host mapped (KernelFileOps.view),
 // or a copy. Read-only either way. With what the file was before any of it was read: its stat,
-// and the host's wall clock taken just before that stat, by which core/mm/image.h tells whether
+// and the host's wall clock taken just before that stat, by which core/task/image.h tells whether
 // the bytes are still the file's.
 typedef struct {
     const unsigned char *data;

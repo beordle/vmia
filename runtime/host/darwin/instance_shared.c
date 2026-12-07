@@ -5,6 +5,7 @@
 #include "../posix/ipc.h"
 #include "core/errno_map.h"
 #include "core/host_memory.h"
+#include "core/net/dialer.h"
 
 #include <errno.h>
 #include <os/os_sync_wait_on_address.h>
@@ -47,6 +48,20 @@ static int handle_call(unsigned operation, int64_t handle, int flag, int argumen
     if (ipc_call(broker_channel, &request, sizeof(request), argument, reply, sizeof(*reply), file))
         return -linux_errno_from_posix(errno);
     return reply->error;
+}
+
+// KERNEL_BROKER_DIAL: the supervisor connects the description through the instance's proxy.
+static int dial(Instance *instance, KernelObjectId description, uint32_t serial, unsigned command, unsigned family,
+                const KernelNetEndpoint *destination) {
+    (void)instance;
+    unsigned char message[sizeof(KernelBrokerRequest) + sizeof(KernelDialRequest)];
+    size_t size;
+    kernel_dial_request(description, serial, command, family, destination, getpid(), message, &size);
+    KernelBrokerReply reply;
+    int file = -1;
+    if (ipc_call(broker_channel, message, size, -1, &reply, sizeof(reply), &file)) return -linux_errno_from_posix(errno);
+    if (file >= 0) close(file);
+    return reply.error;
 }
 
 static int hold_handle(Instance *instance, int64_t handle, int64_t *id) {
@@ -203,24 +218,17 @@ static void wake_word(void *context, int64_t host, _Atomic uint32_t *word) {
         os_sync_wake_by_address_all(word, sizeof(*word), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
 }
 
-typedef struct { void (*run)(void *); void *argument; } Relay;
-
 static void *run_relay(void *argument) {
-    Relay relay = *(Relay *)argument;
-    free(argument);
-    relay.run(relay.argument);
+    const KernelWakeThread *start = argument;
+    start->run(start->argument);
     return NULL;
 }
 
-static int relay_thread(void *context, void (*run)(void *), void *argument) {
+static int relay_thread(void *context, const KernelWakeThread *start) {
     (void)context;
-    Relay *relay = malloc(sizeof(*relay));
-    if (!relay) return -LINUX_ENOMEM;
-    *relay = (Relay){run, argument};
     pthread_t thread;
-    int error = darwin_guest_create_host_thread(&thread, run_relay, relay);
-    if (error) free(relay);
-    else pthread_detach(thread);
+    int error = darwin_guest_create_host_thread(&thread, run_relay, (void *)start);
+    if (!error) pthread_detach(thread);
     return -linux_errno_from_posix(error);
 }
 
@@ -283,6 +291,7 @@ int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
     local->instance.hold_guarded_handle = hold_guarded_handle;
     local->instance.replace_guarded_handle = replace_guarded_handle;
     local->instance.reap_guarded_handles = reap_guarded_handles;
+    local->instance.dial = dial;
     kernel_host_ready_set_poll(&local->host_ready, host_events_poll_ready);
     kernel_wake_set_service(&local->wake, &shared->events.host_requests, service_instance, local);
     return 0;

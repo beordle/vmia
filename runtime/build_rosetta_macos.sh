@@ -29,7 +29,8 @@ if [ -n "${VMIA_X86_COMPAT_UNICORN:-}" ]; then
         printf '%s\n' 'WoW64 requires an x86_64 Unicorn 2.1.4 build with runtime/host/darwin/unicorn-2.1.4-shared-x86.patch' >&2
         exit 2
     fi
-    set -- "$source_dir/host/darwin/compat_x86.c" -DVMIA_X86_COMPAT_UNICORN \
+    # shellcheck disable=SC2046 # one path per word; paths contain no spaces
+    set -- $(runtime_target_sources "$source_dir" darwin-x86_64-compat) -DVMIA_X86_COMPAT_UNICORN \
         -I "$VMIA_X86_COMPAT_UNICORN/include" "$unicorn_archive"
 fi
 # shellcheck disable=SC2086 # one path or flag per word; paths contain no spaces

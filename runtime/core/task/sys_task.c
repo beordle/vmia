@@ -1,5 +1,6 @@
 #include "core/task/sys_task.h"
 #include "core/task/seccomp.h"
+#include "core/task/call_memory.h"
 #include "core/errno_map.h"
 #include "core/mm/mm.h"
 #include "core/task/sys_cred.h"
@@ -9,6 +10,7 @@
 #include "core/host.h"
 
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 _Thread_local KernelTask *kernel_current;
@@ -23,14 +25,15 @@ enum {
     // anyway; DETACHED is ignored by Linux.
     THREAD_REQUIRED = KERNEL_CLONE_VM | KERNEL_CLONE_FS | KERNEL_CLONE_FILES | KERNEL_CLONE_SIGHAND |
                       KERNEL_CLONE_THREAD,
-    THREAD_ALLOWED = THREAD_REQUIRED | KERNEL_CLONE_SYSVSEM | KERNEL_CLONE_DETACHED | TID_FLAGS,
+    THREAD_ALLOWED = THREAD_REQUIRED | KERNEL_CLONE_SYSVSEM | KERNEL_CLONE_DETACHED | TID_FLAGS | KERNEL_CLONE_PIDFD,
     UNIMPLEMENTED_NAMESPACES = KERNEL_CLONE_NEWNS | KERNEL_CLONE_NEWCGROUP | KERNEL_CLONE_NEWUTS |
                                KERNEL_CLONE_NEWIPC | KERNEL_CLONE_NEWNET,
     ADMIN_NAMESPACES = UNIMPLEMENTED_NAMESPACES | KERNEL_CLONE_NEWPID,
     // A process gets copies; CLONE_VM only with CLONE_VFORK.
     PROCESS_ALLOWED = KERNEL_CSIGNAL | KERNEL_CLONE_VM | KERNEL_CLONE_VFORK | KERNEL_CLONE_SYSVSEM | KERNEL_CLONE_FS |
                       KERNEL_CLONE_FILES | KERNEL_CLONE_SIGHAND | KERNEL_CLONE_PARENT |
-                      KERNEL_CLONE_DETACHED | KERNEL_CLONE_NEWUSER | ADMIN_NAMESPACES | TID_FLAGS,
+                      KERNEL_CLONE_DETACHED | KERNEL_CLONE_NEWUSER | ADMIN_NAMESPACES | TID_FLAGS |
+                      KERNEL_CLONE_PIDFD,
 };
 
 static int clone_kind(uint64_t flags) {
@@ -39,6 +42,9 @@ static int clone_kind(uint64_t flags) {
     if ((flags & KERNEL_CLONE_THREAD) && !(flags & KERNEL_CLONE_SIGHAND)) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_SIGHAND) && !(flags & KERNEL_CLONE_VM)) return -LINUX_EINVAL;
     if ((flags & KERNEL_CLONE_FS) && (flags & (KERNEL_CLONE_NEWNS | KERNEL_CLONE_NEWUSER))) return -LINUX_EINVAL;
+    // Not with the CLONE_DETACHED that once shared its bit. A thread's is a pidfd of that thread
+    // (PIDFD_THREAD), as Linux 6.9 and later make.
+    if ((flags & KERNEL_CLONE_PIDFD) && (flags & KERNEL_CLONE_DETACHED)) return -LINUX_EINVAL;
     // What this kernel does not carry out fails as what a Linux kernel built without it fails:
     // EINVAL, as copy_namespaces answers a namespace the configuration lacks. clone itself exists,
     // so ENOSYS would be wrong.
@@ -76,6 +82,11 @@ int kernel_clone_decode(GuestMachine machine, const uint64_t raw[6], KernelClone
         .child_tid = machine == GUEST_AARCH64 ? raw[4] : raw[3],
         .tls = machine == GUEST_AARCH64 ? raw[3] : raw[4],
     };
+    // clone's CLONE_PIDFD writes the descriptor where CLONE_PARENT_SETTID would write the tid.
+    if (out->flags & KERNEL_CLONE_PIDFD) {
+        if (out->flags & KERNEL_CLONE_PARENT_SETTID) return -LINUX_EINVAL;
+        out->pidfd = out->parent_tid;
+    }
     return clone_kind(out->flags);
 }
 
@@ -119,7 +130,10 @@ int kernel_clone3_decode(const GuestMemory *memory, uint64_t task_size, uint64_t
         .parent_tid = args.parent_tid,
         .child_tid = args.child_tid,
         .tls = args.tls,
+        .pidfd = args.flags & KERNEL_CLONE_PIDFD ? args.pidfd : 0,
     };
+    if ((args.flags & KERNEL_CLONE_PIDFD) && (args.flags & KERNEL_CLONE_PARENT_SETTID) && args.pidfd == args.parent_tid)
+        return -LINUX_EINVAL;
     return clone_kind(out->flags & ~KERNEL_CLONE_CLEAR_SIGHAND);
 }
 
@@ -145,6 +159,15 @@ void kernel_task_set_comm(KernelTask *task, const char *name) {
     if (table && task->tid > 0) kernel_ptable_set_comm(table, task->tid, task->comm);
     const Host *host = task->process->host;
     if (host && host->thread && host->thread->named) host->thread->named(task, task->comm);
+}
+
+void kernel_task_release(KernelTask *task) {
+    kernel_seccomp_clear(task);
+    free(task->transfer_buffer);
+    task->transfer_buffer = NULL;
+    task->transfer_capacity = 0;
+    task->transfer_busy = 0;
+    kernel_call_memory_release(task);
 }
 
 void kernel_task_link(KernelTask *task) {

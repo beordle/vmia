@@ -437,9 +437,20 @@ int instance_serve(const char *worker, const RootfsConfig *rootfs, const char *p
                    sigaction(SIGCHLD, &child_signal, NULL))) error = errno;
     if (!error && (control = control_socket(path, 1)) < 0) error = errno;
     Member members[MEMBER_LIMIT] = {0};
+    enum { FIXED = 2 };
+    static struct pollfd pollers[FIXED + KERNEL_DIALS];
+    static KernelDialerWait dials[KERNEL_DIALS];
     while (!error && !interrupted && stop < 0) {
-        struct pollfd pollers[] = {{control, POLLIN, 0}, {broker[0], POLLIN, 0}};
-        if (poll(pollers, 2, 20) < 0 && errno != EINTR) { error = errno; break; }
+        pollers[0] = (struct pollfd){control, POLLIN, 0};
+        pollers[1] = (struct pollfd){broker[0], POLLIN, 0};
+        // The connections the supervisor makes through the proxy (instance_jobs_dial).
+        size_t dialing = instance_jobs_dial_waits(&jobs, dials, KERNEL_DIALS);
+        for (size_t i = 0; i < dialing; ++i)
+            pollers[FIXED + i] = (struct pollfd){(int)dials[i].socket,
+                                                 dials[i].events & KERNEL_DIAL_WAIT_OUT ? POLLOUT : POLLIN, 0};
+        if (poll(pollers, (nfds_t)(FIXED + dialing), 20) < 0 && errno != EINTR) { error = errno; break; }
+        for (size_t i = 0; i < dialing; ++i)
+            if (pollers[FIXED + i].revents) instance_jobs_dial_step(&jobs, dials[i].socket);
         instance_jobs_reap(&jobs);
         if (pollers[1].revents & POLLIN) rootfs_serve(&root, broker[0], &local, &jobs);
         if (pollers[0].revents & POLLIN) request_member(control, worker, broker[1], members, &stop, &jobs);

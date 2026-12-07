@@ -9,6 +9,8 @@
 
 #include "syscall_filter.h"
 
+#include "core/util/debug_options.h"
+
 #include <cpuid.h>
 #include <errno.h>
 #include <linux/audit.h>
@@ -39,9 +41,13 @@ static int rosetta_has_no_seccomp(int error) {
            (errno == EINVAL || errno == ENOSYS);
 }
 
+const DebugOptionInfo linux_syscall_filter_debug_options[] = {
+    {"no-seccomp", NULL, "run without the workers' system call filter, for tools that need the calls it denies"},
+    {NULL, NULL, NULL},
+};
+
 int linux_syscall_filter_install(void) {
-    const char *unsafe = getenv("ELFRUN_UNSAFE_NO_SECCOMP");
-    if (unsafe && !strcmp(unsafe, "1")) return 0;
+    if (debug_option("no-seccomp")) return 0;
     struct sock_filter filter[] = {
         // int 0x80 and sysenter enter the kernel with AUDIT_ARCH_I386.
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
@@ -65,7 +71,7 @@ int linux_syscall_filter_install(void) {
     if (!result) return 0;
     int error = errno;
     if (rosetta_has_no_seccomp(error)) {
-        fputs("elfrun-linux: Rosetta does not support seccomp, running without the worker's system call filter\n",
+        fputs("vmia: Rosetta does not support seccomp, running without the worker's system call filter\n",
               stderr);
         return 0;
     }

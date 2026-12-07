@@ -1,5 +1,5 @@
 // The Linux instance broker (runtime/host/linux/broker.h, refactor/13-broker.md) in real processes: an
-// instance's broker, its first process, and processes it forks, as elfrun-linux makes them, with
+// instance's broker, its first process, and processes it forks, as the Linux vmia makes them, with
 // the process table in memory they share.
 //
 // - A member imports a descriptor that a sibling holds and reads the sibling's file through it.
@@ -91,7 +91,7 @@ static int gone(pid_t pid) {
 // ended with its broker.
 static void second_instance(pid_t victim, int victim_fd, int report) {
     KernelInstanceShared *shared = new_shared();
-    linux_broker_start(shared, &table_host); // returns in the second instance's first process
+    linux_broker_start(shared, &table_host, NULL, NULL); // returns in the second instance's first process
     KernelLocalInstance local;
     join(&local, shared, 0);
     // A forged record: the victim's host pid under a pid of this instance.
@@ -105,7 +105,7 @@ static void second_instance(pid_t victim, int victim_fd, int report) {
 
 int main(void) {
     KernelInstanceShared *shared = new_shared();
-    linux_broker_start(shared, &table_host);
+    linux_broker_start(shared, &table_host, NULL, NULL);
     // From here on, this is the instance's first process; the broker exits with its status.
     KernelLocalInstance local;
     int32_t first = join(&local, shared, 0);

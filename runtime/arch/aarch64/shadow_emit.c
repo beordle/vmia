@@ -324,12 +324,14 @@ static void emit_wrapped_plain(EmitCtx *c, uint32_t insn, const RegPlan *plan) {
 }
 
 static void emit_mem_redirect(EmitCtx *c, uint32_t insn, unsigned rn, int writeback) {
-    if (!c->redirect_low_window || rn == 31) {
+    if (!c->redirect_low_window) {
         emit(c, insn);
         return;
     }
     uint32_t low_insn = (insn & ~(31u << 5)) | (26u << 5);
-    emit(c, 0xd360fc00u | (rn << 5) | 26u); // lsr x26, x<rn>, #32
+    // The memory base value 31 denotes SP. LSR's register 31 denotes ZR.
+    if (rn == 31) emit(c, 0x910003fau); // mov x26, sp
+    emit(c, 0xd360fc00u | ((rn == 31 ? 26u : rn) << 5) | 26u); // lsr x26, x<base>, #32
     uint32_t cbz_idx = (uint32_t)c->len;
     emit(c, FN_NOP); // Patched to `cbz x26, Llow_stub`
     emit(c, insn);   // High-address fast path (straight-line)
@@ -856,12 +858,19 @@ static void emit_ic_ivau(EmitCtx *c, unsigned rt) {
     emit(c, ldr_x28(15, FN_SCRATCH2));
 }
 
-// A DSB or ISB: to the engine first when the thread has named code.
-static void emit_barrier(EmitCtx *c, uint32_t insn, uint64_t pc) {
+// A DSB or ISB: to the engine first when the thread has named code. After an
+// ISB, fetch the next guest instruction through the translation table. A writer
+// on another thread can evict this unit while the reader is still executing it
+// and publish completion without setting the reader's own FN_SYNC_HI.
+static void emit_barrier(EmitCtx *c, uint32_t insn, uint64_t pc, int is_isb) {
     emit(c, ldr_x28(26, FN_SYNC_HI));
     emit(c, 0xb4000000u | 2u << 5 | 26u); // cbz x26, the barrier
     emit_trap_insn(c, pc, FN_TRAP_SYNC);
     emit(c, insn);
+    if (is_isb) {
+        emit_mov_imm64(c, 26, pc + 4);
+        emit_branch_to_bank(c, FN_BANK_INDIRECT);
+    }
 }
 
 // ---- LSE atomics as LL/SC loops (insn_isa.h, AARCH64_ISA_OP_LSE) ----------------------------------
@@ -1107,8 +1116,12 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
                 };
                 emit(c, FN_NOP);
             } else {
-                uint32_t inv = (insn & 0xff00001fu) ^ 1u;
-                emit(c, inv | (2u << 5));
+                // AL and NV are both always true in A64. Only a predicate
+                // with a real inverse can skip the cross-block jump.
+                if ((insn & 0x0eu) != 0x0eu) {
+                    uint32_t inv = (insn & 0xff00001fu) ^ 1u;
+                    emit(c, inv | (2u << 5));
+                }
                 emit_cross_branch_stub_ref(c, target);
             }
             return;
@@ -1186,8 +1199,9 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
         if ((insn & 0xffc00000u) == 0xd5000000u) {
             uint32_t sysop = insn & ~31u;
             // DSB (SSBB and PSSBB among them) and ISB (Cache maintenance).
-            if ((insn & 0xfffff0ffu) == 0xd503309fu || (insn & 0xfffff0ffu) == 0xd50330dfu) {
-                emit_barrier(c, insn, pc);
+            uint32_t barrier = insn & 0xfffff0ffu;
+            if (barrier == 0xd503309fu || barrier == 0xd50330dfu) {
+                emit_barrier(c, insn, pc, barrier == 0xd50330dfu);
                 return;
             }
             if (sysop == 0xd53bd040u) {
@@ -1323,12 +1337,15 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             emit_wrapped_plain(c, insn, &plan);
             return;
         }
-        if ((insn & 0x9fe0fc00u) == 0x0e000c00u || (insn & 0x9fe0fc00u) == 0x0e001c00u) {
+        // Bit 29 separates vector-to-vector INS from the GPR copies. For
+        // vector INS, bits [14:11] select the source lane, not the opcode.
+        uint32_t copy = insn & 0xbfe0fc00u;
+        if (copy == 0x0e000c00u || copy == 0x0e001c00u) {
             plan_add(&plan, 5, rn, RU_READ);
             emit_wrapped_plain(c, insn, &plan);
             return;
         }
-        if ((insn & 0x9fe0fc00u) == 0x0e002c00u || (insn & 0x9fe0fc00u) == 0x0e003c00u) {
+        if (copy == 0x0e002c00u || copy == 0x0e003c00u) {
             plan_add(&plan, 0, rd, RU_WRITE);
             emit_wrapped_plain(c, insn, &plan);
             return;
@@ -1477,9 +1494,14 @@ static void emit_low_mem_stubs(EmitCtx *c) {
         };
         int64_t delta = (int64_t)stub_idx - (int64_t)s.cbz_word_idx;
         c->out[s.cbz_word_idx] = 0xb4000000u | (((uint32_t)delta & 0x7ffffu) << 5) | 26u;
-        emit(c, 0x8b1b0000u | ((uint32_t)s.rn << 5) | 26u);
+        // Extended ADD/SUB encode SP for register 31, unlike their shifted forms.
+        if (s.rn == 31) emit(c, 0x8b3b63fau); // add x26, sp, x27
+        else emit(c, 0x8b1b0000u | ((uint32_t)s.rn << 5) | 26u);
         emit(c, s.low_insn);
-        if (s.writeback) emit(c, 0xcb1b0340u | (uint32_t)s.rn);
+        if (s.writeback) {
+            if (s.rn == 31) emit(c, 0xcb3b635fu); // sub sp, x26, x27
+            else emit(c, 0xcb1b0340u | (uint32_t)s.rn);
+        }
         emit(c, aarch64_encode_b((int64_t)s.resume_word_idx - (int64_t)c->len));
     }
 }

@@ -31,7 +31,7 @@ struct WindowsAllocation {
     WindowsAllocation *next;
     int shared;
     // A copy-on-write view (shared too, for the granules it holds): a private mapping of a memory
-    // object, a program image's (core/mm/image.h). The pages the guest writes are the process's
+    // object, a program image's (core/task/image.h). The pages the guest writes are the process's
     // own, so a fork child gets them by content (host/win32/fork.c) rather than by mapping the
     // section again, and a split keeps them (cut_view).
     int copy;
@@ -125,16 +125,53 @@ static int next_run(uint64_t at, uint64_t end, MEMORY_BASIC_INFORMATION *run, ui
     return 0;
 }
 
+static int holds_mapping(const GuestMemory *memory, uint64_t low, uint64_t high, uint64_t start, uint64_t end);
+
+// Whether the private memory `run` describes, at `at` in the part of the window the worker shares
+// (MmSpace.shared_high, shared_low), is the guest's: a reservation the guest's memory lists, or one
+// that holds a guest mapping (a loader's, whose last unit the layout fills). The worker's own heap,
+// stacks and buffers are private memory too, and are not.
+static int guest_reservation(const MmSpace *space, uint64_t at) {
+    for (const WindowsAllocation *allocation = *(WindowsAllocation **)space->context; allocation;
+         allocation = allocation->next)
+        if (at >= allocation->base && at - allocation->base < allocation->size) return 1;
+    uint64_t reservation[2];
+    return windows_reservation_of(at, reservation) &&
+           holds_mapping(space->memory, reservation[0], reservation[0] + reservation[1], 0, 0);
+}
+
+static int in_shared_part(const MmSpace *space, uint64_t at) {
+    return at < space->shared_high || (space->shared_low && at >= space->shared_low);
+}
+
+static int reserve_runs(const MmSpace *space, uint64_t start, uint64_t end);
+
 // Reserves the free address space in [start, end), in whole allocation units, and lists the new
-// reservations in `allocations`. Reserved private memory there is taken as the guest's.
-// -LINUX_EEXIST when part of the range belongs to something else.
-static int reserve(WindowsAllocation **allocations, uint64_t start, uint64_t end) {
+// reservations in `space`'s allocations. Reserved private memory there is taken as the guest's: in
+// the arena all of it, elsewhere what guest_reservation says. -LINUX_EEXIST when part of the range
+// belongs to something else; then what this call reserved is released again, and nothing else is
+// touched.
+static int reserve(const MmSpace *space, uint64_t start, uint64_t end) {
+    WindowsAllocation **allocations = space->context, *before = *allocations;
+    int error = reserve_runs(space, start, end);
+    while (error && *allocations != before) {
+        WindowsAllocation *added = *allocations;
+        *allocations = added->next;
+        VirtualFree((void *)added->base, 0, MEM_RELEASE);
+        free(added);
+    }
+    return error;
+}
+
+static int reserve_runs(const MmSpace *space, uint64_t start, uint64_t end) {
+    WindowsAllocation **allocations = space->context;
     uint64_t unit = granularity();
     MEMORY_BASIC_INFORMATION run;
     for (uint64_t at = start, to; at < end; at = to) {
         if (next_run(at, end, &run, &to)) return -LINUX_ENOMEM;
         if (run.State != MEM_FREE) {
-            if (run.Type != MEM_PRIVATE) return -LINUX_EEXIST;
+            if (run.Type != MEM_PRIVATE || (in_shared_part(space, at) && !guest_reservation(space, at)))
+                return -LINUX_EEXIST;
             continue;
         }
         // VirtualQuery describes the free block from `at`'s page on, wherever the block starts.
@@ -265,31 +302,26 @@ static int may_be_written(DWORD protection) {
 // With placeholders (VirtualAlloc2, MapViewOfFile3, UnmapViewOfFile2: Windows 10 1803 and later,
 // and wine), the granules are a placeholder that the view replaces, so the address space stays
 // the mapping's while it is split or given back. Without them (older hosts, or
-// ELFRUN_WINDOWS_PLACEHOLDERS=0) the view goes into free address space, and its pieces are mapped
+// --debug no-placeholders) the view goes into free address space, and its pieces are mapped
 // there again when it is split.
 
-typedef PVOID(WINAPI *VirtualAlloc2Call)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void *, ULONG);
-typedef PVOID(WINAPI *MapViewOfFile3Call)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, void *, ULONG);
-typedef BOOL(WINAPI *UnmapViewOfFile2Call)(HANDLE, PVOID, ULONG);
+typedef WindowsPlaceholders Placeholders;
 
-typedef struct {
-    VirtualAlloc2Call reserve;
-    MapViewOfFile3Call map;
-    UnmapViewOfFile2Call unmap;
-} Placeholders;
+const DebugOptionInfo windows_memory_debug_options[] = {
+    {"no-placeholders", NULL, "map file pieces into free address space, as a Windows without placeholders does"},
+    {NULL, NULL, NULL},
+};
 
-static const Placeholders *placeholders(void) {
+const WindowsPlaceholders *windows_placeholders(void) {
     static Placeholders found;
     static volatile LONG state; // 0: not looked for yet, 1: found, 2: none
     if (!state) {
         HMODULE module = GetModuleHandleW(L"kernelbase.dll");
-        wchar_t setting[4];
-        DWORD length = GetEnvironmentVariableW(L"ELFRUN_WINDOWS_PLACEHOLDERS", setting, 4);
         Placeholders api = {0};
-        if (module && !(length == 1 && setting[0] == L'0')) {
-            api.reserve = (VirtualAlloc2Call)(void *)GetProcAddress(module, "VirtualAlloc2");
-            api.map = (MapViewOfFile3Call)(void *)GetProcAddress(module, "MapViewOfFile3");
-            api.unmap = (UnmapViewOfFile2Call)(void *)GetProcAddress(module, "UnmapViewOfFile2");
+        if (module && !debug_option("no-placeholders")) {
+            api.reserve = (WindowsVirtualAlloc2)(void *)GetProcAddress(module, "VirtualAlloc2");
+            api.map = (WindowsMapViewOfFile3)(void *)GetProcAddress(module, "MapViewOfFile3");
+            api.unmap = (WindowsUnmapViewOfFile2)(void *)GetProcAddress(module, "UnmapViewOfFile2");
         }
         if (api.reserve && api.map && api.unmap) found = api;
         InterlockedExchange(&state, found.reserve ? 1 : 2);
@@ -301,7 +333,7 @@ static const Placeholders *placeholders(void) {
 // placeholder. -LINUX_EEXIST when it is not free.
 static int span_claim(uint64_t base, uint64_t size) {
     void *address = (void *)(uintptr_t)base;
-    const Placeholders *api = placeholders();
+    const Placeholders *api = windows_placeholders();
     if (api)
         return api->reserve(NULL, address, (SIZE_T)size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0)
                ? 0 : -LINUX_EEXIST;
@@ -338,7 +370,7 @@ static int view_map(const WindowsAllocation *view, DWORD protection) {
     // reports as ERROR_ACCESS_DENIED): a file's section ends with the file, inside its last page.
     // The view still covers that whole page, as the guest's mapping does.
     SIZE_T bytes = (SIZE_T)lesser(view->mapped, view->section_size - view->offset);
-    const Placeholders *api = placeholders();
+    const Placeholders *api = windows_placeholders();
     if (api) {
         int error = carve(view->base, view->base + view->mapped);
         if (error) return error;
@@ -364,7 +396,7 @@ static void close_view_handles(const WindowsAllocation *view) {
 // Gives `view`'s granules and handles back, and frees it.
 static void view_release(WindowsAllocation *view) {
     if (view->mapped) UnmapViewOfFile((void *)(uintptr_t)view->base);
-    if (placeholders()) release_placeholders(view->base, view->base + view->size);
+    if (windows_placeholders()) release_placeholders(view->base, view->base + view->size);
     close_view_handles(view);
     free(view);
 }
@@ -437,7 +469,7 @@ static int cut_view(const GuestMemory *memory, WindowsAllocation **slot, uint64_
         *next = &view->next;
         return gone_from < gone_to ? set_protection(gone_from, gone_to, PAGE_NOACCESS, 0) : 0;
     }
-    const Placeholders *api = placeholders();
+    const Placeholders *api = windows_placeholders();
     size_t saved_count = 0;
     SavedRun *saved = count ? save_protections(view, &saved_count) : NULL;
     if (count && !saved) {
@@ -679,13 +711,15 @@ static int host_unmap(const MmSpace *space, uint64_t start, uint64_t size) {
 static int host_map(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
                     const MmSource *source, uint64_t offset) {
     if (flags & MM_SHARED) return map_view(space, start, size, access, flags, source, offset, 0);
-    // A private mapping of a memory object (core/mm/image.h); any other file's is a copy.
+    // A private mapping of a memory object (core/task/image.h); any other file's is a copy.
     if (source && !source->contents) return map_view(space, start, size, access, flags, source, offset, 1);
     uint64_t end = start + size;
     if (!private_fits(space, start, end)) return flags & MM_REPLACE ? -LINUX_EINVAL : -LINUX_EEXIST;
     DWORD protection = host_protection(access);
     int error = flags & MM_REPLACE ? cut_views(space, start, end) : 0;
-    if (!error) error = reserve(space->context, start, end);
+    if (!error) error = reserve(space, start, end);
+    // The range is not the guest's: reserve gave back what it took, and nothing else may go.
+    if (error == -LINUX_EEXIST) return flags & MM_REPLACE ? -LINUX_ENOMEM : error;
     if (!error) error = renew(start, end, source ? PAGE_READWRITE : access ? protection : 0);
     if (!error && source) {
         if (offset < source->length) {
@@ -768,12 +802,28 @@ static int host_sync(const MmSpace *space, uint64_t start, uint64_t size, uint64
     return 0;
 }
 
+// A private mapping of a section (a memory object's, an image file's) is a copy-on-write view, which
+// starts on a granule of the section: what the loader maps an image file's pages with
+// (core/task/image.h, MmHost.file_granule).
 static const MmHost windows_host = {
     .map = host_map, .unmap = host_unmap, .protect = host_protect, .advise = host_advise, .sync = host_sync,
+    .file_granule = MM_GRANULE,
 };
 
+// The worker's window (MmSpace.low, .high): all the address space a Windows process may allocate,
+// from 64 KiB (Windows' lowest, as Linux's usual vm.mmap_min_addr) to the top of its 47 bits, as
+// the Linux worker's window is the guest's whole address space. What has an address of its own
+// goes there as on Linux (core/mm/mm.h): a fixed-address program at 0x400000, MAP_FIXED, a
+// snapshot's mappings restored from any host, a hint above the arena; what the kernel places
+// stays in the arena. Only the arena is the guest's alone: Windows puts the worker's executable,
+// heaps and stacks below it and its system DLLs above it (MmSpace.shared_high, shared_low), where
+// the guest maps only where the worker has nothing and unmaps only its own.
+enum { WINDOW_LOW = 0x10000 };
+static const uint64_t window_high = UINT64_C(0x7fffffff0000);
+
 static MmSpace space_of(GuestMemory *memory, WindowsAllocation **allocations) {
-    return (MmSpace){.memory = memory, .low = MM_ARENA, .high = MM_ARENA_END,
+    return (MmSpace){.memory = memory, .low = WINDOW_LOW, .high = window_high, .shared_high = MM_ARENA,
+                     .shared_low = MM_ARENA_END,
                      .map_32bit_limit = map_32bit_limit, .host = &windows_host, .context = allocations};
 }
 

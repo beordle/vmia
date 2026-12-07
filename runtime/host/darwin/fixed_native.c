@@ -118,12 +118,41 @@ static void copy_segment(void *destination, const void *source, size_t size, siz
     memcpy(destination, source, size);
 }
 
-// Loads position-independent `image` from `file` anywhere: the instance's copy of it mapped
-// copy-on-write where there is one (core/mm/image.h), else its segments copied in. Fills in
+// Segment `i` of `image` into its pages from `pages` (its first page; readable, writable and zeroed):
+// the file's own pages mapped privately where `direct` says the loader may (kernel_image_direct;
+// host_file -1 for no), the rest of the last of them zeroed where the segment's memory goes on, as
+// Linux's loader maps an ELF file; else, or where the map fails, its bytes copied in.
+static void fill_segment(unsigned char *pages, const ElfImage *image, size_t i, const KernelImageFile *file,
+                         const KernelImageDirect *direct, size_t page) {
+    const struct ElfFileSegment *segment = &image->file_segments[i];
+    if (!segment->size) return;
+    uint64_t mask = page - 1, delta = image->regions[i].start.value & mask;
+    if (direct->host_file >= 0) {
+        KernelImageSegment pages_of;
+        kernel_image_segment(image, i, page, &pages_of);
+        size_t size = (size_t)((pages_of.bytes + mask) & ~mask);
+        if (darwin_guest_map(pages, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, (int)direct->host_file,
+                             (off_t)(direct->at + pages_of.offset)) != MAP_FAILED) {
+            uint64_t end = pages_of.bytes;
+            if (pages_of.end > pages_of.address + end && (end & mask)) memset(pages + end, 0, (size_t)(page - (end & mask)));
+            return;
+        }
+        // The zeroed pages again, which the failed map may have taken, for the copy.
+        darwin_guest_map(pages, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    }
+    const unsigned char *bytes = file->bytes->data;
+    if (segment->offset >= delta && (segment->offset & mask) == delta)
+        copy_segment(pages, bytes + (segment->offset - delta), segment->size + delta, page);
+    else
+        copy_segment(pages + delta, bytes + segment->offset, segment->size, page);
+}
+
+// Loads position-independent `image` from `file` anywhere: its file's own pages where the loader
+// may map them (core/task/image.h, kernel_image_direct), else the instance's copy of it mapped
+// copy-on-write where there is one (kernel_image_acquire), else its segments copied in. Fills in
 // `regions` with its pages and *bias with its load bias.
 static const char *load_interpreter_segments(GuestMemory *memory, const ElfImage *image, const KernelImageFile *file,
                                              size_t page, GuestRegion *regions, uint64_t *bias) {
-    const unsigned char *bytes = file->bytes->data;
     uint64_t mask = page - 1;
     uint64_t bottom = UINT64_MAX, top = 0;
     for (size_t i = 0; i < image->region_count; ++i) {
@@ -145,15 +174,19 @@ static const char *load_interpreter_segments(GuestMemory *memory, const ElfImage
         return "interpreter image cannot be placed at usable address";
     }
     uint64_t load_bias = (uintptr_t)storage - bottom;
+    struct Instance *instance = darwin_guest_process()->instance;
+    KernelImageDirect direct;
     int64_t handle;
-    KernelObjectId object;
-    int shared = !kernel_image_acquire(memory, darwin_guest_process()->instance, file, image, &handle, &object);
+    KernelObjectId object = {0};
+    if (!kernel_image_direct(memory, instance, file, image, page, &direct)) object = direct.object;
+    int shared = direct.host_file < 0 && !kernel_image_acquire(memory, instance, file, image, &handle, &object);
     if (shared) {
         void *view = darwin_guest_map(storage, top - bottom, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED,
                                       (int)handle, 0);
         host_memory_close(handle);
         if (view == MAP_FAILED) {
             kernel_objects_unlisted(memory, object);
+            object = (KernelObjectId){0};
             shared = 0;
             // The reservation again, which the failed map may have taken.
             if (darwin_guest_map(storage, top - bottom, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) ==
@@ -174,23 +207,21 @@ static const char *load_interpreter_segments(GuestMemory *memory, const ElfImage
     }
     for (size_t i = 0; i < image->region_count; ++i) {
         GuestRegion *region = &regions[i];
-        uint64_t delta = image->regions[i].start.value - region->start.value;
-        const struct ElfFileSegment *segment = &image->file_segments[i];
         unsigned char *page_bytes = storage + (region->start.value - bottom);
-        if (shared) {
+        // The regions name the image where the instance does (the direct way's, or its copy's).
+        if (kernel_object_valid(object)) {
             region->object = object;
             region->offset = region->start.value - bottom;
-        } else if (mprotect(page_bytes, region->size, PROT_READ | PROT_WRITE)) {
-            darwin_guest_unmap(storage, top - bottom);
-            return "cannot prepare interpreter segment";
-        } else if (segment->size) {
-            if (segment->offset >= delta && (segment->offset & mask) == delta)
-                copy_segment(page_bytes, bytes + (segment->offset - delta), segment->size + delta, page);
-            else
-                copy_segment(page_bytes + delta, bytes + segment->offset, segment->size, page);
         }
+        if (!shared && mprotect(page_bytes, region->size, PROT_READ | PROT_WRITE)) {
+            darwin_guest_unmap(storage, top - bottom);
+            if (kernel_object_valid(object)) kernel_objects_unlisted(memory, object);
+            return "cannot prepare interpreter segment";
+        }
+        if (!shared) fill_segment(page_bytes, image, i, file, &direct, page);
         if (mprotect(page_bytes, region->size, host_permissions(region->permissions))) {
             darwin_guest_unmap(storage, top - bottom);
+            if (kernel_object_valid(object)) kernel_objects_unlisted(memory, object);
             return "cannot protect interpreter segment";
         }
         region->start.value += load_bias;
@@ -205,7 +236,6 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
                                  GuestAddress *sp, GuestAddress *entry) {
     size_t page = memory->page_size;
     if (page != FN_PAGE_SIZE) return "fixed native engine requires 16 KiB host pages";
-    const unsigned char *program_bytes = program_file->bytes->data;
     if (program->fixed && darwin_checkpoint_memory_active()) return "checkpoint requires a PIE guest";
     uint64_t mask = page - 1;
     size_t count = program->region_count + interpreter->region_count;
@@ -239,22 +269,19 @@ const char *fixed_native_install(GuestMemory *memory, const ElfImage *program, c
             return "cannot reserve 4 GiB low-address guest window";
         }
         uintptr_t fixed_bias = (uintptr_t)reservation + FN_GUARD_BYTES;
+        // The file's own pages where the loader may map them; the regions name no image here (no
+        // instance), as a fixed image's never have.
+        KernelImageDirect direct;
+        kernel_image_direct(memory, NULL, program_file, program, page, &direct);
         for (size_t i = 0; i < program->region_count; ++i) {
             GuestRegion *region = &regions[i];
-            uint64_t delta = program->regions[i].start.value - region->start.value;
-            const struct ElfFileSegment *file = &program->file_segments[i];
             unsigned char *page_bytes = (unsigned char *)(fixed_bias + region->start.value);
             if (mprotect(page_bytes, region->size, PROT_READ | PROT_WRITE)) {
                 munmap(reservation, reserve_size);
                 free(regions);
                 return "cannot prepare fixed ELF segment";
             }
-            if (file->size) {
-                if (file->offset >= delta && (file->offset & mask) == delta)
-                    copy_segment(page_bytes, program_bytes + (file->offset - delta), file->size + delta, page);
-                else
-                    copy_segment(page_bytes + delta, program_bytes + file->offset, file->size, page);
-            }
+            fill_segment(page_bytes, program, i, program_file, &direct, page);
             if (mprotect(page_bytes, region->size, host_permissions(region->permissions))) {
                 munmap(reservation, reserve_size);
                 free(regions);
@@ -547,7 +574,7 @@ static int64_t fn_clone_thread(DarwinThread *parent, uint64_t next_pc, const Ker
     child->start_pc = next_pc;
     int32_t tid = darwin_guest_thread_id(&child->thread.task);
     if (tid < 0) {
-        kernel_seccomp_clear(&child->thread.task);
+        kernel_task_release(&child->thread.task);
         munmap(child->dispatch_stack, FN_DISPATCH_STACK_SIZE);
         munmap(child->signal_stack, FN_SIGNAL_STACK_SIZE);
         free(child);
@@ -798,6 +825,8 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         int kind = call.number == 220 ? kernel_clone_decode(GUEST_AARCH64, call.args, &request)
                     : kernel_clone3_decode(task->process->memory, task->process->abi->task_size, call.args[0], call.args[1], &request);
         if (kind < 0) { result.value = kind; break; }
+        // No pidfds without the instance's process table (core/task/pidfd.h).
+        if (request.flags & KERNEL_CLONE_PIDFD) { result.value = -LINUX_EINVAL; break; }
         uint64_t flags = request.flags;
         if (kind == KERNEL_TASK_PROCESS &&
             ((flags & inline_vfork_resources) ||

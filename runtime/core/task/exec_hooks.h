@@ -40,6 +40,13 @@ void exec_hooks_set(GuestMemory *memory, const ExecHooks *hooks, void *backend);
 size_t exec_copy_out(const GuestMemory *memory, const GuestRegion *region, GuestAddress dst,
                      const void *src, size_t size);
 
+// Whether the host may store into writable guest memory as it is, without copy_out: the backend
+// of `memory` has no copy_out hook, and sees the stores it must see (to pages it translated) by
+// faulting on them. A host system call that stores there fails with EFAULT instead of faulting:
+// whoever makes one stores through exec_copy_out after it (core/fd/file_io.c).
+static inline int exec_plain_stores(const GuestMemory *memory) {
+    return !memory || !memory->exec || !memory->exec->copy_out;
+}
 static inline void exec_invalidate(const GuestMemory *memory, uint64_t start, size_t size) {
     if (memory->exec) memory->exec->invalidate(memory->exec_backend, start, size);
 }

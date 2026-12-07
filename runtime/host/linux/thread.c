@@ -39,6 +39,11 @@ void linux_thread_release(LinuxGuestThread *thread) {
     if (current == thread) current = NULL;
 }
 
+void linux_thread_forget(LinuxGuestThread *thread) {
+    free(thread->signal_stack.ss_sp);
+    thread->signal_stack = (stack_t){0};
+}
+
 LinuxGuestThread *linux_thread_current(void) { return current; }
 
 // What a kick carries as its value, from this process: the address of this object.

@@ -20,6 +20,7 @@
 #include "core/net/socket.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
+#include "core/task/call_memory.h"
 #include "core/types.h"
 
 #include <stdlib.h>
@@ -845,16 +846,16 @@ static int read_vectors(const GuestSockets *sockets, uint64_t address, uint64_t 
     *total = 0;
     if (count > GUEST_SOCKET_IOV_MAX) return -LINUX_EMSGSIZE;
     if (!count) return 0;
-    GuestIOVec *vectors = malloc((size_t)count * sizeof(*vectors));
+    GuestIOVec *vectors = kernel_call_alloc((size_t)count * sizeof(*vectors));
     if (!vectors) return -LINUX_ENOMEM;
     if (guest_copy_in(sockets->memory, address, vectors, (size_t)count * sizeof(*vectors))) {
-        free(vectors);
+        kernel_call_free(vectors);
         return -LINUX_EFAULT;
     }
     uint64_t sum = 0;
     for (uint64_t index = 0; index < count; ++index) {
         if ((int64_t)vectors[index].length < 0) {
-            free(vectors);
+            kernel_call_free(vectors);
             return -LINUX_EINVAL;
         }
         sum += vectors[index].length;
@@ -949,7 +950,7 @@ static int64_t unix_sendmsg(void *obj, const GuestSockets *sockets, uint64_t add
     if (error) return error;
     int64_t result = send_message(obj, sockets, vectors, (size_t)message.vector_count, total, message.name,
                                   message.name_length, message.control, message.control_length, flags);
-    free(vectors);
+    kernel_call_free(vectors);
     if (short_send && result >= 0) *short_send = (size_t)result < total;
     return result;
 }
@@ -1048,17 +1049,17 @@ static int64_t receive_message(UnixFile *file, const GuestSockets *sockets, uint
     int64_t passcred = 0;
     kernel_unix_get_option(file->view, file->ref, KERNEL_UNIX_OPTION_PASSCRED, &passcred);
     unsigned capacity = message.control ? rights_capacity(message.control_length, passcred != 0) : 0;
-    KernelUnixRight *rights = capacity ? malloc(capacity * sizeof(*rights)) : NULL;
+    KernelUnixRight *rights = capacity ? kernel_call_alloc(capacity * sizeof(*rights)) : NULL;
     if (capacity && !rights) {
-        free(vectors);
+        kernel_call_free(vectors);
         return -LINUX_ENOMEM;
     }
     Transfer transfer = {.memory = sockets->memory, .vectors = vectors, .count = (size_t)message.vector_count,
                          .total = total, .flags = flags, .received = rights, .capacity = capacity};
     int64_t result = receive_transfer(file, &transfer, nonblocking(file, flags & LINUX_MSG_DONTWAIT ? KOPEN_NONBLOCK : 0));
-    free(vectors);
+    kernel_call_free(vectors);
     if (result < 0) {
-        free(rights);
+        kernel_call_free(rights);
         return result;
     }
     unsigned out_flags = 0;
@@ -1072,7 +1073,7 @@ static int64_t receive_message(UnixFile *file, const GuestSockets *sockets, uint
             kernel_unix_right_drop(file->view, &transfer.received[index], (flags & LINUX_MSG_PEEK) != 0);
         out_flags |= LINUX_MSG_CTRUNC;
     }
-    free(rights);
+    kernel_call_free(rights);
     uint64_t base = message_address;
     if (message.name) {
         int none = transfer.info.from.kind == KERNEL_UNIX_NAME_NONE;

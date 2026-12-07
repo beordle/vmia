@@ -29,7 +29,7 @@ typedef struct {
     // A shared mapping (GUEST_SHARED) of an object of the instance (core/instance/object.h): shared
     // anonymous memory, a tmpfs file, a host file; and the offset in it of `start`. What a shared
     // futex's key is (core/event/futex.h), and what a snapshot records of a tmpfs file's mapping. For
-    // a private mapping, the program image its pages started as (core/mm/image.h), which only says
+    // a private mapping, the program image its pages started as (core/task/image.h), which only says
     // who holds the image: its pages are the process's own as any private mapping's. None, and 0,
     // for every other mapping, and where the memory has no objects (GuestMemory.objects).
     KernelObjectId object;
@@ -130,8 +130,8 @@ typedef enum {
     GUEST_CLOCK_GETTIME, GUEST_CLOCK_GETRES, GUEST_GETTIMEOFDAY, GUEST_TIME,
     GUEST_NANOSLEEP, GUEST_CLOCK_NANOSLEEP, GUEST_MADVISE, GUEST_MINCORE,
     GUEST_PIPE, GUEST_FORK, GUEST_EXECVE, GUEST_PTRACE, GUEST_SIGNALFD,
-    GUEST_SET_ROBUST_LIST, GUEST_GET_ROBUST_LIST, GUEST_RLIMIT, GUEST_ITIMER, GUEST_SYSV_IPC,
-    GUEST_FCHOWN, GUEST_FCHOWNAT, GUEST_GETRUSAGE, GUEST_MSYNC,
+    GUEST_SET_ROBUST_LIST, GUEST_GET_ROBUST_LIST, GUEST_RLIMIT,
+    GUEST_FCHOWN, GUEST_FCHOWNAT, GUEST_MSYNC,
     GUEST_GETCWD, GUEST_CHDIR, GUEST_GETDENTS, GUEST_ACCESSAT,
     GUEST_ARCH_PRCTL, GUEST_CLONE_THREAD, GUEST_SET_TID_ADDRESS, GUEST_FUTEX, GUEST_YIELD,
     GUEST_TIMERFD_CREATE, GUEST_TIMERFD_SET, GUEST_TIMERFD_GET,
@@ -147,6 +147,8 @@ typedef enum {
     // setxattr, getxattr, listxattr and removexattr with Linux's arguments, and in args[5] how
     // the file is named (GUEST_XATTR_*): their l* and f* forms are the same operations.
     GUEST_SETXATTR, GUEST_GETXATTR, GUEST_LISTXATTR, GUEST_REMOVEXATTR,
+    // sendfile(2), copy_file_range(2) and fadvise64(2), with Linux's arguments.
+    GUEST_SENDFILE, GUEST_COPY_FILE_RANGE, GUEST_FADVISE,
     // Test-only (GUEST_TEST_IOCTL_*): args[0] GUEST_TEST_HOST_HANDLE answers the host handle of
     // descriptor args[1]; GUEST_TEST_IMPORT imports host handle args[3] of guest process args[2]
     // (Instance.import_handle) as a new descriptor. A worker that does not enable it answers
@@ -157,7 +159,7 @@ typedef enum {
 enum { GUEST_XATTR_PATH, GUEST_XATTR_LINK, GUEST_XATTR_FD };
 
 // The ioctl requests that reach GUEST_TEST_HANDLE, on any descriptor, where the worker enables it
-// (the Linux worker with ELFRUN_TEST_HOOKS=1, the Windows engine-test build): what lets the guest
+// (the Linux worker with --debug test-hooks, the Windows engine-test build): what lets the guest
 // tests reach the instance broker (core/instance/broker.h) before a system call uses it.
 //   ioctl(fd, GUEST_TEST_IOCTL_HOST_HANDLE): fd's host handle (a file descriptor, a HANDLE value)
 //   ioctl(any, GUEST_TEST_IOCTL_IMPORT, &request): a new descriptor, close-on-exec
@@ -186,6 +188,7 @@ enum {
 
 struct KernelFiles;
 struct KernelTask;
+struct KernelRusage;
 
 typedef struct {
     GuestFdTable *files;
@@ -196,7 +199,14 @@ typedef struct {
     int64_t (*operation)(struct KernelTask *task, GuestOperation operation, const uint64_t args[6]);
     const GuestFdEventOps *events; // each member optional: a NULL one makes its calls ENOSYS
     int (*mmap_noreplace_collision)(const uint64_t args[6]); // called with memory read-locked
+    // The host's resource usage (KernelHostUsage, core/task/clock.h): what getrusage(2) and times(2)
+    // report. NULL: they fail with ENOSYS.
+    int (*usage)(struct KernelTask *task, int who, struct KernelRusage *out);
     int clone_fs_vfork; // this worker can run a synchronous child sharing its filesystem context
+    // Maps open file `file` as mmap(2) (`args`, whose descriptor is unused) maps a descriptor's:
+    // what shmat does with a System V segment's file (core/ipc/sysvipc.h). Called with the address
+    // space locked for writing. The address, or a negative Linux errno. NULL: shmat fails with ENOSYS.
+    int64_t (*map_file)(struct KernelTask *task, const GuestFdResource *file, const uint64_t args[6]);
 } GuestHost;
 
 // Callers validate the guest span and permissions before accessing the backing.
@@ -218,6 +228,14 @@ int guest_copy_in(const GuestMemory *memory, uint64_t address, void *out, size_t
 int guest_copy_out(const GuestMemory *memory, uint64_t address, const void *data, size_t size);
 // Copy the writable prefix under the process lock, informing the execution backend of each write.
 size_t guest_copy_out_prefix(const GuestMemory *memory, GuestAddress start, const void *data, size_t size);
+// Whether the host may store into writable guest memory as it is, without the execution backend's
+// copy (core/task/exec_hooks.h, exec_plain_stores) of `memory`: what a read straight into guest memory asks
+// (core/fd/file_io.c, guest_read_held).
+int guest_memory_plain_stores(const GuestMemory *memory);
+// The program image (core/task/image.h) region `region` of `memory` maps privately: its object's
+// key (KERNEL_OBJECT_IMAGE: the table's slot and generation) in key[2], and 1; 0 for any other
+// region. For an engine that shares the code of images (refactor/27-shared-translations.md).
+int guest_region_image(const GuestMemory *memory, const GuestRegion *region, uint64_t key[2]);
 int guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, size_t capacity);
 int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, char **vector, size_t slots,
                              char **cursor, size_t *remaining, size_t *count);
@@ -233,7 +251,7 @@ extern _Atomic int linux_trace_silent;
 uint32_t guest_effective_uid(void);
 uint32_t guest_effective_gid(void);
 const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *category);
-// Traces `call` and its result `res` when ELFRUN_TRACE asks for its category (core/trace.c), and
+// Traces `call` and its result `res` when --trace asks for its category (core/trace.c), and
 // returns `res`.
 GuestSyscallResult linux_trace_syscall(GuestMachine machine, const GuestSyscall *call, GuestSyscallResult res);
 // A system call of `task`, in its process's memory. It returns holding the locks of the call's

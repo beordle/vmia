@@ -14,7 +14,9 @@
 #include "core/snapshot/snapshot.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
+#include "core/util/debug_options.h"
 #include "ipc.h"
+#include "waiting_call.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -41,11 +43,12 @@
 typedef struct {
     int fd;
     const void *owner;
+    KernelHostfs *hostfs; // a host directory's file: the hostfs over it (host_file_set_hostfs)
     // A pipe restored from a snapshot that recorded a guest inode owner.
     int has_pipe_owner;
     uint32_t pipe_uid, pipe_gid;
     const KernelBlockHooks *block;
-    int positioned_state; // atomic: 0 before classifying the FD, 1 for positioned I/O, -ESPIPE for streams
+    int kind; // atomic: file_kind's answer, 0 before it is asked
     // The instance's open file description, once it is one (bind_description), and this process's
     // wrapper of it (KernelFileOps.description_created), which the process's wrappers find by it.
     KernelObjects *objects;
@@ -81,30 +84,11 @@ static void block_end(const HostFile *file) {
     if (file->block && file->block->lock_after_sleep) file->block->lock_after_sleep(file->block->ctx);
 }
 
-// A host call that may sleep for long (a read of an empty pipe, a lock that waits): one that an
-// interrupt of the calling thread ends with EINTR wherever it comes, before the call begins to
-// sleep too, where the host has such calls (HostThread.host_call). Returns as the C library's
-// would: -1 with errno for a failure.
+// A host call that may sleep for long (a read of an empty pipe, a lock that waits): one that a
+// guest signal ends (waiting_call.h).
 static long waiting_call(long number, uint64_t a0, uint64_t a1, uint64_t a2) {
-    KernelTask *task = kernel_current;
-    const Host *host = task && task->process ? task->process->host : NULL;
-    if (host && host->thread && host->thread->host_call) {
-        const uint64_t args[6] = {a0, a1, a2};
-        long result = host->thread->host_call(task, number, args);
-        if (result >= 0) return result;
-        errno = (int)-result;
-        return -1;
-    }
-#ifdef __linux__
-    return syscall(number, a0, a1, a2);
-#else
-    switch (number) {
-    case SYS_read: return read((int)a0, (void *)(uintptr_t)a1, (size_t)a2);
-    case SYS_write: return write((int)a0, (const void *)(uintptr_t)a1, (size_t)a2);
-    case SYS_flock: return flock((int)a0, (int)a1);
-    default: return fcntl((int)a0, (int)a1, (void *)(uintptr_t)a2);
-    }
-#endif
+    const uint64_t args[6] = {a0, a1, a2};
+    return host_posix_waiting_call(number, args);
 }
 
 enum { WAIT_READ = SYS_read, WAIT_WRITE = SYS_write, WAIT_FLOCK = SYS_flock, WAIT_FCNTL = SYS_fcntl };
@@ -146,27 +130,80 @@ static int64_t file_pread(void *object, void *buffer, size_t length, int64_t off
     return result_of(pread(((HostFile *)object)->fd, buffer, length, (off_t)offset));
 }
 
-// Asked by threads of a process at once (KernelFileOps.concurrent): each finds the same answer.
-static int file_positioned_io(void *object) {
-    HostFile *file = object;
-    int state = __atomic_load_n(&file->positioned_state, __ATOMIC_RELAXED);
-    if (!state) {
+// What the FD is, which never changes: looked at once (one fstat), for every question an open
+// file is asked about it (positioned I/O, its position's lock, a terminal, reads held).
+enum {
+    FILE_REGULAR = 1,
+    FILE_DIRECTORY,
+    FILE_POSITIONED, // anything else with a position: a device that is not a terminal
+    FILE_STREAM,     // a FIFO or a socket
+    FILE_TERMINAL,
+};
+
+// The FD's FILE_* kind, or a negative Linux errno from fstat. Asked by threads of a process at
+// once (KernelFileOps.concurrent): each finds the same answer.
+static int file_kind(HostFile *file) {
+    int kind = __atomic_load_n(&file->kind, __ATOMIC_RELAXED);
+    if (!kind) {
         struct stat status;
         if (fstat(file->fd, &status) < 0) return (int)result_of(-1);
-        state = S_ISFIFO(status.st_mode) || S_ISSOCK(status.st_mode) ||
-                (S_ISCHR(status.st_mode) && isatty(file->fd)) ? -LINUX_ESPIPE : 1;
-        __atomic_store_n(&file->positioned_state, state, __ATOMIC_RELAXED);
+        mode_t type = status.st_mode & S_IFMT;
+        kind = type == S_IFREG                     ? FILE_REGULAR
+               : type == S_IFDIR                   ? FILE_DIRECTORY
+               : type == S_IFIFO || type == S_IFSOCK ? FILE_STREAM
+               : type == S_IFCHR && isatty(file->fd) ? FILE_TERMINAL
+                                                   : FILE_POSITIONED;
+        __atomic_store_n(&file->kind, kind, __ATOMIC_RELAXED);
     }
-    return state < 0 ? state : 0;
+    return kind;
+}
+
+#ifdef __linux__
+// KernelFileOps.copy_range: the host's kernel copies (and on a file system that can, shares the
+// blocks). What it will not copy between these two (other file systems, files it has no copy
+// for) core/ copies itself (-EXDEV).
+static int64_t file_copy_range(void *object, int64_t *in_offset, void *out, int64_t *out_offset, size_t length) {
+    const HostFile *from = object, *to = out;
+    loff_t in_at = in_offset ? *in_offset : 0, out_at = out_offset ? *out_offset : 0;
+    long copied = syscall(SYS_copy_file_range, from->fd, in_offset ? &in_at : NULL, to->fd, out_offset ? &out_at : NULL,
+                          length, 0u);
+    if (copied < 0) {
+        int error = errno;
+        return error == EXDEV || error == EINVAL || error == EOPNOTSUPP || error == ENOSYS || error == EBADF
+                   ? -LINUX_EXDEV
+                   : -linux_errno_from_posix(error);
+    }
+    if (in_offset) *in_offset = in_at;
+    if (out_offset) *out_offset = out_at;
+    return copied;
+}
+#endif
+
+static int file_positioned_io(void *object) {
+    int kind = file_kind(object);
+    return kind < 0 ? kind : kind == FILE_STREAM || kind == FILE_TERMINAL ? -LINUX_ESPIPE : 0;
+}
+
+// A regular file's read does not wait for long: read straight into the caller's memory, holding
+// its locks, as pread does (KernelFileOps.read_held). The host's read fails with EFAULT where it
+// cannot write the buffer, having taken nothing, or returns what it read before it.
+static int file_read_held(void *object, void *buffer, size_t length, int64_t offset, int64_t *result) {
+    HostFile *file = object;
+    if (offset >= 0) {
+        *result = file_pread(object, buffer, length, offset);
+        return 1;
+    }
+    if (file_kind(file) != FILE_REGULAR) return 0;
+    *result = result_of(read(file->fd, buffer, length));
+    return 1;
 }
 
 // The host keeps a regular file's offset, but core/ moves it in more than one host call (a read
 // in chunks), and a directory's listing is this object's: both one at a time per description.
 // A pipe, socket or terminal has no position.
 static unsigned file_atomic_position(void *object) {
-    struct stat status;
-    if (fstat(((HostFile *)object)->fd, &status) < 0) return KERNEL_POSITION_ATOMIC;
-    return S_ISREG(status.st_mode) || S_ISDIR(status.st_mode) ? KERNEL_POSITION_ATOMIC : 0;
+    int kind = file_kind(object);
+    return kind < 0 || kind == FILE_REGULAR || kind == FILE_DIRECTORY ? KERNEL_POSITION_ATOMIC : 0;
 }
 
 // The page cache's pages, copy-on-write, of which the loader touches only those it reads: an
@@ -285,7 +322,16 @@ static int listing_seek(void *object, int64_t cookie) {
 }
 #endif
 
+// A directory of a host directory file system (dir_fs.h): its entries' records, as core/fs/listing.h
+// asks for marker files.
+static int listing_record(void *object, const char *name, KernelOwner *out) {
+    HostFile *file = object;
+    if (!file->hostfs || (!*name && !kernel_hostfs_nonliteral_possible(file->hostfs))) return 0;
+    return host_owner_read_at(file->fd, *name ? name : ".", out);
+}
+
 static const KernelListingSource listing_source = {
+    .record = listing_record,
 #ifdef __linux__
     .read = listing_read,
 #else
@@ -357,7 +403,7 @@ static uint32_t file_terminal(void *object, int *master) {
         struct stat status;
         unsigned pty = 0;
         uint32_t id = 0;
-        if (!fstat(file->fd, &status) && S_ISCHR(status.st_mode) && isatty(file->fd)) {
+        if (file_kind(file) == FILE_TERMINAL && !fstat(file->fd, &status)) {
             unsigned major_number = major(status.st_rdev), minor_number = minor(status.st_rdev);
             file->master = major_number == PTMX_MAJOR && minor_number == PTMX_MINOR;
             if (file->master && !ioctl(file->fd, TIOCGPTN, &pty)) major_number = PTS_MAJOR, minor_number = pty;
@@ -461,14 +507,16 @@ void host_stat_to_kernel(const struct stat *host, KernelStat *out) {
 // a file without one is the standard user's. Linux and macOS keep user attributes on regular
 // files and directories; a symbolic link or a special file has none.
 
-// ELFRUN_TEST_HOOKS=owner-unsupported: the host file system keeps no attributes, for the tests of
+const DebugOptionInfo host_file_debug_options[] = {
+    {"test-owner-unsupported", NULL, "for tests: the host file system keeps no owner records"},
+    {NULL, NULL, NULL},
+};
+
+// --debug test-owner-unsupported: the host file system keeps no attributes, for the tests of
 // what a chown does there.
 static int owner_unsupported(void) {
     static int known = -1;
-    if (known < 0) {
-        const char *hooks = getenv("ELFRUN_TEST_HOOKS");
-        known = hooks && strstr(hooks, "owner-unsupported") != NULL;
-    }
+    if (known < 0) known = debug_option("test-owner-unsupported") != NULL;
     return known;
 }
 
@@ -541,7 +589,7 @@ static int lend_permission(const OwnerName *file, mode_t bit, mode_t *restore) {
 
 static int read_owner(const OwnerName *file, KernelOwner *out) {
     if (owner_unsupported()) return 0;
-    unsigned char bytes[KERNEL_OWNER_SIZE];
+    unsigned char bytes[KERNEL_OWNER_MAX];
     ssize_t size = get_attribute(file, bytes, sizeof(bytes));
     mode_t restore;
     if (size < 0 && errno == EACCES && lend_permission(file, S_IRUSR, &restore)) {
@@ -556,12 +604,12 @@ static int read_owner(const OwnerName *file, KernelOwner *out) {
 
 static int write_owner(const OwnerName *file, const KernelOwner *owner) {
     if (owner_unsupported()) return owner ? -LINUX_EPERM : 0;
-    unsigned char bytes[KERNEL_OWNER_SIZE];
-    if (owner) kernel_owner_encode(owner, bytes);
-    int result = owner ? set_attribute(file, bytes, sizeof(bytes)) : remove_attribute(file);
+    unsigned char bytes[KERNEL_OWNER_MAX];
+    size_t length = owner ? kernel_owner_encode(owner, bytes) : 0;
+    int result = owner ? set_attribute(file, bytes, length) : remove_attribute(file);
     mode_t restore;
     if (result && errno == EACCES && lend_permission(file, S_IWUSR, &restore)) {
-        result = owner ? set_attribute(file, bytes, sizeof(bytes)) : remove_attribute(file);
+        result = owner ? set_attribute(file, bytes, length) : remove_attribute(file);
         int saved = errno;
         (void)chmod(file->path, restore);
         errno = saved;
@@ -612,7 +660,7 @@ static int read_owner_at(void *context, KernelOwner *out) {
     const OwnerAt *at = context;
 #if defined(__linux__) && defined(__x86_64__)
     if (!owner_unsupported()) {
-        unsigned char bytes[KERNEL_OWNER_SIZE];
+        unsigned char bytes[KERNEL_OWNER_MAX];
         ssize_t size = getxattr_at(at->dir, at->name, at->nofollow, bytes, sizeof(bytes));
         if (size >= 0) return kernel_owner_decode(bytes, (size_t)size, out) ? 0 : 1;
         if (errno != ENOSYS && errno != EACCES) return no_attribute(errno) ? 0 : -linux_errno_from_posix(errno);
@@ -643,6 +691,8 @@ int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, u
     if (!keeps_owner(status.st_mode)) return needed ? -LINUX_EPERM : 0;
     OwnerName file;
     int error = owner_name(dir, name, nofollow, &file);
+    KernelOwner current;
+    if (!error) needed = kernel_owner_update(read_owner(&file, &current) > 0 ? &current : NULL, uid, gid, mode, 0, &owner);
     if (!error) error = write_owner(&file, needed ? &owner : NULL);
     kernel_owner_forget((uint64_t)status.st_dev, (uint64_t)status.st_ino);
     if (!error && (status.st_mode & 07777) != (mode & 07777) &&
@@ -651,12 +701,94 @@ int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, u
     return error;
 }
 
+int host_owner_write_fd(int fd, const KernelOwner *record) {
+    if (owner_unsupported()) return -LINUX_EPERM;
+    unsigned char bytes[KERNEL_OWNER_MAX];
+    size_t length = kernel_owner_encode(record, bytes);
+#ifdef __APPLE__
+    int result = fsetxattr(fd, KERNEL_OWNER_XATTR, bytes, length, 0, 0);
+#else
+    int result = fsetxattr(fd, KERNEL_OWNER_XATTR, bytes, length, 0);
+#endif
+    struct stat status;
+    if (result && errno == EACCES && !fstat(fd, &status) && status.st_uid == geteuid() && !(status.st_mode & S_IWUSR) &&
+        !fchmod(fd, (status.st_mode & 07777) | S_IWUSR)) {
+        // The host wants write permission for a user attribute: lent for the call, as write_owner.
+#ifdef __APPLE__
+        result = fsetxattr(fd, KERNEL_OWNER_XATTR, bytes, length, 0, 0);
+#else
+        result = fsetxattr(fd, KERNEL_OWNER_XATTR, bytes, length, 0);
+#endif
+        int saved = errno;
+        (void)fchmod(fd, status.st_mode & 07777);
+        errno = saved;
+    }
+    if (!result) return 0;
+    return errno == ENOTSUP || errno == EOPNOTSUPP || errno == EPERM ? -LINUX_EPERM : -linux_errno_from_posix(errno);
+}
+
+int host_owner_read_at(int dir, const char *name, KernelOwner *out) {
+    OwnerAt at = {dir, name, 1};
+    return read_owner_at(&at, out);
+}
+
+int host_owner_write_at(int dir, const char *name, const KernelOwner *record) {
+    struct stat status;
+    int itself = !strcmp(name, ".");
+    if (itself ? fstat(dir, &status) : fstatat(dir, name, &status, AT_SYMLINK_NOFOLLOW))
+        return -linux_errno_from_posix(errno);
+    if (!keeps_owner(status.st_mode)) return -LINUX_EPERM;
+    OwnerName file;
+    int error = owner_name(dir, name, 1, &file);
+    if (!error) error = write_owner(&file, record);
+    kernel_owner_forget((uint64_t)status.st_dev, (uint64_t)status.st_ino);
+    return error;
+}
+
+#if defined(__linux__) && defined(__x86_64__)
+// setxattrat(2) (Linux 6.13): the attribute of `name` in `dir` in one call, as getxattr_at reads it.
+// -1 with errno; ENOSYS once, on an older host, and the caller takes the other way from then on.
+enum { SYS_SETXATTRAT = 463 };
+static int setxattr_at(int dir, const char *name, const void *value, size_t size) {
+    static _Atomic int missing;
+    if (missing) {
+        errno = ENOSYS;
+        return -1;
+    }
+    struct {
+        uint64_t value;
+        uint32_t size, flags;
+    } arguments = {(uint64_t)(uintptr_t)value, (uint32_t)size, 0};
+    long result = syscall(SYS_SETXATTRAT, dir, name, AT_SYMLINK_NOFOLLOW, KERNEL_OWNER_XATTR, &arguments,
+                          sizeof(arguments));
+    if (result < 0 && (errno == ENOSYS || errno == EINVAL || errno == EBADF)) {
+        if (errno == ENOSYS) missing = 1;
+        errno = ENOSYS;
+    }
+    return (int)result;
+}
+#endif
+
+int host_owner_write_new(int dir, const char *name, const KernelOwner *record) {
+#if defined(__linux__) && defined(__x86_64__)
+    if (!owner_unsupported()) {
+        unsigned char bytes[KERNEL_OWNER_MAX];
+        size_t length = kernel_owner_encode(record, bytes);
+        if (!setxattr_at(dir, name, bytes, length)) return 0;
+        if (errno == ENOTSUP || errno == EOPNOTSUPP || errno == EPERM) return -LINUX_EPERM;
+        // Otherwise (EACCES, which lends a permission, or no such call) the path way below.
+    }
+#endif
+    return host_owner_write_at(dir, name, record);
+}
+
 void host_owner_chmod_at(int dir, const char *name, int nofollow, uint32_t mode) {
     OwnerName file;
     KernelOwner owner;
     if (owner_name(dir, name, nofollow, &file) || read_owner(&file, &owner) <= 0) return;
     // The record holds the bits the host may drop (set-ID); it changes with the mode.
-    int needed = kernel_owner_record(owner.uid, owner.gid, mode, 0, &owner);
+    KernelOwner current = owner;
+    int needed = kernel_owner_update(&current, owner.uid, owner.gid, mode, 0, &owner);
     (void)write_owner(&file, needed ? &owner : NULL);
 }
 
@@ -872,6 +1004,55 @@ static int file_lock(void *object, int command, void *argument) {
             .whence = host.l_whence, .start = host.l_start, .len = host.l_len, .pid = host.l_pid};
     }
     return result;
+}
+
+#ifdef __linux__
+// One "lock:" line of /proc/self/fdinfo: "lock:\t1: FLOCK  ADVISORY  WRITE 42 fe:00:714858 0 EOF".
+// Waiters ("1: -> FLOCK ...") and leases are not held locks: 0. Else 1, with *lock.
+static int parse_held_lock(const char *line, KernelHeldLock *lock) {
+    char kind[16], mode[16], access[16], range_end[24];
+    long long start;
+    int used = 0;
+    if (sscanf(line, "lock: %*d: %15s %15s %15s %*d %*s %lld %23s%n", kind, mode, access, &start, range_end, &used) <
+            5 ||
+        !used)
+        return 0;
+    if (!strcmp(kind, "FLOCK")) lock->kind = KERNEL_LOCK_FLOCK;
+    else if (!strcmp(kind, "OFDLCK")) lock->kind = KERNEL_LOCK_OFD;
+    else if (!strcmp(kind, "POSIX")) lock->kind = KERNEL_LOCK_POSIX;
+    else return 0;
+    if (strcmp(access, "READ") && strcmp(access, "WRITE")) return 0;
+    lock->write = !strcmp(access, "WRITE");
+    lock->start = start;
+    lock->end = !strcmp(range_end, "EOF") ? INT64_MAX : strtoll(range_end, NULL, 10);
+    return start >= 0 && lock->end >= start;
+}
+#endif
+
+// The host lists the locks of an open file in its fdinfo: the flock and OFD locks of the open
+// file description and the POSIX locks of the process taken through it (fs/locks.c,
+// show_fd_locks). Another host cannot tell.
+static int file_held_locks(void *object, KernelHeldLock *held, size_t capacity) {
+#ifdef __linux__
+    HostFile *file = object;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", file->fd);
+    FILE *info = fopen(path, "re");
+    if (!info) return (int)result_of(-1);
+    char line[256];
+    int count = 0;
+    while (fgets(line, sizeof(line), info)) {
+        KernelHeldLock lock;
+        if (strncmp(line, "lock:", 5) || !parse_held_lock(line, &lock)) continue;
+        if ((size_t)count < capacity) held[count] = lock;
+        ++count;
+    }
+    fclose(info);
+    return count;
+#else
+    (void)object, (void)held, (void)capacity;
+    return -LINUX_ENOSYS;
+#endif
 }
 
 static int64_t pipe_capacity_at(int fd, uint32_t size) {
@@ -1218,17 +1399,33 @@ const KernelSnapshotFileKind host_file_snapshot_kinds[2] = {
     {KERNEL_SNAPSHOT_FILE_HOST_PIPE, KERNEL_SNAPSHOT_HOST_PIPE_VERSION, pipe_restore, NULL},
 };
 
+// A host file's bytes are its own, from its start (KernelFileOps.backing).
+static int file_backing(void *obj, int64_t *host_file, uint64_t *offset, uint64_t *size) {
+    struct stat status;
+    int fd = ((const HostFile *)obj)->fd;
+    if (fstat(fd, &status) || !S_ISREG(status.st_mode)) return -LINUX_ENODEV;
+    *host_file = fd;
+    *offset = 0;
+    *size = (uint64_t)status.st_size;
+    return 0;
+}
+
 const KernelFileOps host_file_ops = {
 #ifdef __linux__
     .reopen = reopen_pipe,
 #endif
     .concurrent = 1,
+    .host_identity = 1,
     .scope = KSCOPE_DESCRIPTION,
     .waits = 1,
     .snapshot = file_snapshot,
     .read = file_read,
     .write = file_write,
     .pread = file_pread,
+#ifdef __linux__
+    .copy_range = file_copy_range,
+#endif
+    .read_held = file_read_held,
     .pwrite = file_pwrite,
     .positioned_io = file_positioned_io,
     .atomic_position = file_atomic_position,
@@ -1249,6 +1446,7 @@ const KernelFileOps host_file_ops = {
     .utimens = file_utimens,
     .flock = file_flock,
     .lock = file_lock,
+    .held_locks = file_held_locks,
     .poll_description = file_poll_description,
     .description = file_poll_description,
     .join_description = file_join_description,
@@ -1257,6 +1455,7 @@ const KernelFileOps host_file_ops = {
     .describe = file_describe,
     .view = file_view,
     .unview = file_unview,
+    .backing = file_backing,
     .close = file_close,
 };
 
@@ -1277,6 +1476,10 @@ int host_file_open(int fd, const void *owner, const KernelBlockHooks *block, Gue
         .ops = &host_file_ops,
     };
     return 0;
+}
+
+void host_file_set_hostfs(GuestFdResource *resource, KernelHostfs *hostfs) {
+    if (resource->ops == &host_file_ops) ((HostFile *)resource->metadata)->hostfs = hostfs;
 }
 
 const void *host_file_owner(const GuestFdResource *resource) {

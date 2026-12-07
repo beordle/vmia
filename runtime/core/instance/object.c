@@ -139,7 +139,7 @@ int kernel_object_get(KernelObjects *view, const KernelObjectKey *key, KernelObj
     int unkeyed = key->kind == KERNEL_OBJECT_ANONYMOUS || key->kind == KERNEL_OBJECT_TMPFS_DESCRIPTION ||
                   key->kind == KERNEL_OBJECT_HOST_DESCRIPTION || key->kind == KERNEL_OBJECT_EVENT ||
                   key->kind == KERNEL_OBJECT_FIFO_END || key->kind == KERNEL_OBJECT_TMPFS_FIFO_END ||
-                  key->kind == KERNEL_OBJECT_NETLINK;
+                  key->kind == KERNEL_OBJECT_NETLINK || key->kind == KERNEL_OBJECT_HOST_FIFO_END;
     KernelObjectRecord *record = unkeyed ? NULL : find(table, key);
     int made = !record;
     if (made) record = new_record(table, key);
@@ -367,6 +367,63 @@ static void mapping_writable(KernelObjects *view, KernelObjectId id, int32_t pid
     unlock(view);
 }
 
+// A fork child's new hold of `id` takes its parent's System V attaches (fork copies the attached
+// regions, as Linux's shm_open does for each copied vma).
+static void fork_attaches(KernelObjects *view, KernelObjectId id, int32_t child) {
+    lock(view);
+    if (record_of(view->table, id)) {
+        KernelObjectHold *parent = hold_of(view->table, id.index, view->processes->self, NULL);
+        KernelObjectHold *hold = hold_of(view->table, id.index, child, NULL);
+        if (parent && hold) hold->attaches = parent->attaches;
+    }
+    unlock(view);
+}
+
+void kernel_object_attach(KernelObjects *view, KernelObjectId id, int delta) {
+    if (!view) return;
+    lock(view);
+    KernelObjectHold *hold = record_of(view->table, id) ? hold_of(view->table, id.index, view->processes->self, NULL)
+                                                        : NULL;
+    if (hold) hold->attaches = delta < 0 && hold->attaches < (uint32_t)-delta ? 0 : hold->attaches + (uint32_t)delta;
+    unlock(view);
+}
+
+void kernel_objects_rename_holder(KernelObjects *view, int32_t from, int32_t to) {
+    if (!view || from == to) return;
+    lock(view);
+    KernelObjectTable *table = view->table;
+    for (uint32_t index = 1; index < table->records_used; ++index) {
+        KernelObjectRecord *record = &table->records[index];
+        if (!record->holds) continue;
+        uint32_t *link = NULL;
+        KernelObjectHold *old = hold_of(table, index, from, &link);
+        if (!old) continue;
+        KernelObjectHold *kept = hold_of(table, index, to, NULL);
+        if (!kept) {
+            old->pid = to;
+            continue;
+        }
+        // `to` holds it already: one hold, with what both had.
+        kept->attaches += old->attaches;
+        kept->opened |= old->opened;
+        kept->writable_mapping |= old->writable_mapping;
+        kept->receipts += old->receipts;
+        unlink_hold(table, link);
+    }
+    unlock(view);
+}
+
+uint64_t kernel_object_attaches(KernelObjects *view, KernelObjectId id) {
+    if (!view) return 0;
+    uint64_t count = 0;
+    lock(view);
+    KernelObjectRecord *record = record_of(view->table, id);
+    for (uint32_t hold = record ? record->holds : 0; hold; hold = view->table->holds[hold - 1].next)
+        count += view->table->holds[hold - 1].attaches;
+    unlock(view);
+    return count;
+}
+
 void kernel_object_mapping_added(const GuestMemory *memory, KernelObjectId id, unsigned permissions) {
     if (memory->objects && kernel_object_valid(id) && !(permissions & GUEST_SHARED_NO_WRITE))
         mapping_writable(memory->objects, id, memory->objects->processes->self, 1);
@@ -393,7 +450,10 @@ int kernel_objects_fork(const GuestMemory *memory, int32_t child, int undo) {
             kernel_objects_fork(memory, child, 1);
             return error;
         }
-        if (!undo) mapping_writable(view, id, child, writable);
+        if (!undo) {
+            mapping_writable(view, id, child, writable);
+            fork_attaches(view, id, child);
+        }
     }
     return 0;
 }

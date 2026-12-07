@@ -1,4 +1,4 @@
-// Tracing of system calls (ELFRUN_TRACE) and the names of the system calls it shows.
+// Tracing of system calls (--trace) and the names of the system calls it shows.
 #include "guest.h"
 
 #include <stdatomic.h>
@@ -123,6 +123,11 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 101: name = "nanosleep"; cat = TRACE_CAT_SYNC; break;
         case 102: name = "getitimer"; cat = TRACE_CAT_SYNC; break;
         case 103: name = "setitimer"; cat = TRACE_CAT_SYNC; break;
+        case 107: name = "timer_create"; cat = TRACE_CAT_SYNC; break;
+        case 108: name = "timer_gettime"; cat = TRACE_CAT_SYNC; break;
+        case 109: name = "timer_getoverrun"; cat = TRACE_CAT_SYNC; break;
+        case 110: name = "timer_settime"; cat = TRACE_CAT_SYNC; break;
+        case 111: name = "timer_delete"; cat = TRACE_CAT_SYNC; break;
         case 113: name = "clock_gettime"; cat = TRACE_CAT_SYS; break;
         case 114: name = "clock_getres"; cat = TRACE_CAT_SYS; break;
         case 115: name = "clock_nanosleep"; cat = TRACE_CAT_SYNC; break;
@@ -181,7 +186,10 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 291: name = "statx"; cat = TRACE_CAT_FS; break;
         case 293: name = "rseq"; cat = TRACE_CAT_PROC; break;
         case 425: name = "io_uring_setup"; cat = TRACE_CAT_SYNC; break;
+        case 424: name = "pidfd_send_signal"; cat = TRACE_CAT_SIG; break;
+        case 434: name = "pidfd_open"; cat = TRACE_CAT_PROC; break;
         case 435: name = "clone3"; cat = TRACE_CAT_PROC; break;
+        case 436: name = "close_range"; cat = TRACE_CAT_FS; break;
         case 437: name = "openat2"; cat = TRACE_CAT_FS; break;
         case 439: name = "faccessat2"; cat = TRACE_CAT_FS; break;
         case 441: name = "epoll_pwait2"; cat = TRACE_CAT_SYNC; break;
@@ -220,7 +228,13 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 33:  name = "dup2"; cat = TRACE_CAT_FS; break;
         case 35:  name = "nanosleep"; cat = TRACE_CAT_SYNC; break;
         case 36:  name = "getitimer"; cat = TRACE_CAT_SYNC; break;
+        case 37:  name = "alarm"; cat = TRACE_CAT_SYNC; break;
         case 38:  name = "setitimer"; cat = TRACE_CAT_SYNC; break;
+        case 222: name = "timer_create"; cat = TRACE_CAT_SYNC; break;
+        case 223: name = "timer_settime"; cat = TRACE_CAT_SYNC; break;
+        case 224: name = "timer_gettime"; cat = TRACE_CAT_SYNC; break;
+        case 225: name = "timer_getoverrun"; cat = TRACE_CAT_SYNC; break;
+        case 226: name = "timer_delete"; cat = TRACE_CAT_SYNC; break;
         case 39:  name = "getpid"; cat = TRACE_CAT_PROC; break;
         case 41:  name = "socket"; cat = TRACE_CAT_NET; break;
         case 42:  name = "connect"; cat = TRACE_CAT_NET; break;
@@ -344,7 +358,10 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 332: name = "statx"; cat = TRACE_CAT_FS; break;
         case 334: name = "rseq"; cat = TRACE_CAT_PROC; break;
         case 425: name = "io_uring_setup"; cat = TRACE_CAT_SYNC; break;
+        case 424: name = "pidfd_send_signal"; cat = TRACE_CAT_SIG; break;
+        case 434: name = "pidfd_open"; cat = TRACE_CAT_PROC; break;
         case 435: name = "clone3"; cat = TRACE_CAT_PROC; break;
+        case 436: name = "close_range"; cat = TRACE_CAT_FS; break;
         case 437: name = "openat2"; cat = TRACE_CAT_FS; break;
         case 439: name = "faccessat2"; cat = TRACE_CAT_FS; break;
         case 441: name = "epoll_pwait2"; cat = TRACE_CAT_SYNC; break;

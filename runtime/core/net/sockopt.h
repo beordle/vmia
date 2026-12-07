@@ -60,6 +60,7 @@ typedef struct {
     uint8_t cork, quickack;
     // SOL_IP and SOL_IPV6
     uint8_t tos, multicast_loop;
+    uint8_t recverr, recverr6; // IP_RECVERR, IPV6_RECVERR: read back only (their error queue stays empty)
     int16_t ttl;              // -1: the system's (64)
     int16_t multicast_ttl;
     int16_t tclass;

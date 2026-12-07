@@ -386,6 +386,7 @@ static void test_snapshot(void) {
     CHECK_EQ(kernel_overlayfs_init(&images, image, &image, 1), 0);
     CHECK_EQ(kernel_overlayfs_ops.snapshot(&images, &what), 0);
     CHECK(!strncmp(what.identity, "imagefs:", 8) && strstr(what.identity, ",imagefs:") && !what.rebind);
+    kernel_overlayfs_destroy(&images);
 }
 
 // A guest that is not root may not change root's files: copy-up asks the lower file's permission.

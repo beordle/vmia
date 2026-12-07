@@ -1,5 +1,8 @@
 #include "instance_jobs.h"
 #include "../posix/ipc.h"
+#include "../posix/dialer_host.h"
+#include "core/net/egress.h"
+#include "core/net/socket_state.h"
 #include "core/errno_map.h"
 #include "core/host_memory.h"
 #include "core/instance/instance.h"
@@ -154,6 +157,8 @@ int instance_jobs_camera(InstanceJobs *jobs, int present) {
     return error == -LINUX_EBUSY ? EBUSY : error ? EIO : 0;
 }
 
+static void start_dials(InstanceJobs *jobs);
+
 int instance_jobs_init(InstanceJobs *instance) {
     *instance = (InstanceJobs){.events = kqueue(), .next_terminal = 1, .shared_fd = -1};
     if (instance->events < 0) return errno;
@@ -167,6 +172,7 @@ int instance_jobs_init(InstanceJobs *instance) {
     }
     kernel_ptable_format(instance->records);
     kernel_ptable_attach(&instance->table, instance->records, NULL, NULL);
+    start_dials(instance);
     return 0;
 }
 
@@ -202,6 +208,7 @@ void instance_jobs_destroy(InstanceJobs *instance) {
         free(instance->holds);
     }
     if (instance->shared_fd >= 0) close(instance->shared_fd);
+    free(instance->dials);
     if (instance->events >= 0) close(instance->events);
 }
 
@@ -233,6 +240,86 @@ static void broker_drop(void *context, int64_t own) {
 static const KernelBrokerHost broker_host = {
     .member = broker_member, .take = broker_take, .give = broker_give, .drop = broker_drop,
 };
+
+// ---- Dials ----------------------------------------------------------------------------------------
+
+struct InstanceDials {
+    KernelEgressConfig egress;
+    KernelDialerHost host;
+    KernelDialer dialer;
+};
+
+// A dial ended: the connection becomes a hold, and the result goes to the description's state.
+static void dial_done(void *context, const KernelDialEnd *end) {
+    InstanceJobs *jobs = context;
+    KernelDialEnd ended = *end;
+    if (!ended.error && (ended.error = kernel_broker_hold_add(jobs->holds, (int64_t)end->socket, &ended.hold)))
+        close((int)end->socket);
+    KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
+    int published = 0;
+    if (shared) {
+        static const KernelWakeHost wake_host = {.wake = camera_wake};
+        static const KernelProcessTableHost process_host = {.yield = camera_yield, .alive = camera_alive};
+        KernelProcessTable table;
+        KernelWake wake;
+        kernel_ptable_attach(&table, &shared->processes, &process_host, jobs);
+        table.lock_host = getpid();
+        kernel_wake_init(&wake, &shared->wake, &table, &wake_host, NULL);
+        Instance view = {.processes = &table, .inet_sockets = &shared->inet_sockets, .wake = &wake};
+        published = kernel_socket_dial_publish(&view, &ended);
+        kernel_wake_destroy(&wake);
+        host_memory_unmap(shared, sizeof(*shared));
+    }
+    // Nobody will fetch a connection whose attempt is over.
+    if (!published && ended.hold) kernel_broker_hold_release(jobs->holds, &broker_host, jobs, ended.hold);
+}
+
+// The proxy of the supervisor's own setting; no dials without one.
+static void start_dials(InstanceJobs *jobs) {
+    const char *setting = getenv("ELFRUN_EGRESS");
+    char desktop[600];
+    const char *proxy = getenv("VMIA_PROXY");
+    if (!setting && proxy && strlen(proxy) < sizeof(desktop)) {
+        strcpy(desktop, proxy);
+        // The desktop's socks5h:// is socks5:// here (darwin_guest.c reads it the same way).
+        if (!strncmp(desktop, "socks5h://", 10)) memmove(desktop + 6, desktop + 7, strlen(desktop + 7) + 1);
+        setting = desktop;
+    }
+    InstanceDials *dials = calloc(1, sizeof(*dials));
+    if (!dials) return;
+    if (kernel_egress_parse(setting, &dials->egress) || dials->egress.action != KERNEL_EGRESS_PROXY) {
+        free(dials);
+        return;
+    }
+    dials->host = posix_dialer_host(dial_done);
+    kernel_dialer_init(&dials->dialer, &dials->host, jobs, &dials->egress.proxy);
+    jobs->dials = dials;
+}
+
+void instance_jobs_dial(InstanceJobs *jobs, const void *message, size_t size, int reply) {
+    KernelBrokerReply response = {.error = -LINUX_ENOSYS, .handle = -1};
+    pid_t sender;
+    socklen_t length = sizeof(sender);
+    KernelObjectId description;
+    KernelDialRequest dial;
+    int parsed;
+    if (getsockopt(reply, SOL_LOCAL, LOCAL_PEERPID, &sender, &length)) response.error = -LINUX_EPERM;
+    else if ((parsed = kernel_dial_request_parse(message, size, sender, &description, &dial)) <= 0)
+        response.error = parsed ? parsed : -LINUX_EINVAL;
+    else if (broker_member(jobs, sender)) response.error = -LINUX_EPERM;
+    else if (jobs->dials)
+        response.error = kernel_dialer_start(&jobs->dials->dialer, description, dial.serial, dial.command, dial.family,
+                                             &dial.destination);
+    ipc_send(reply, &response, sizeof(response), NULL, 0, MSG_DONTWAIT);
+}
+
+size_t instance_jobs_dial_waits(InstanceJobs *jobs, KernelDialerWait *out, size_t capacity) {
+    return jobs->dials ? kernel_dialer_waits(&jobs->dials->dialer, out, capacity) : 0;
+}
+
+void instance_jobs_dial_step(InstanceJobs *jobs, uintptr_t socket) {
+    if (jobs->dials) kernel_dialer_step(&jobs->dials->dialer, socket);
+}
 
 static InstanceGuardedHold **guarded_hold(InstanceJobs *jobs, int64_t id) {
     InstanceGuardedHold **entry = &jobs->guarded_holds;

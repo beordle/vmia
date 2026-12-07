@@ -14,7 +14,7 @@ void linux_program_release(LinuxPreparedProgram *prepared) {
 }
 
 // An ELF image where core/mm/mm.h's layout puts it, from the instance's copy where there is one
-// (core/mm/image.h). Returns the load bias, or a negative Linux errno.
+// (core/task/image.h). Returns the load bias, or a negative Linux errno.
 static int64_t load_elf(LinuxAddressSpace *space, Instance *instance, const KernelImageFile *file, ElfImage *image,
                         uint64_t preferred) {
     MmSpace view = linux_memory_view(space);

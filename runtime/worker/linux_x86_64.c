@@ -1,51 +1,52 @@
 // A Linux x86-64 guest process on a Linux x86-64 host, run by one of the engines of
 // host/linux/engine.h.
 //
-//   elfrun-linux PROGRAM [ARG...]
-//   elfrun-linux --restore SNAPSHOT
+// It is what `vmia run` and `vmia restore` start on this host (instance_run,
+// core/instance/launch.h): everything it is told comes in a RunSpec (core/instance/run_spec.h),
+// which the command line filled in (cli/command.h). It reads no environment variable.
 //
-// ELFRUN_CONTROL names a FIFO on which the worker takes commands, such as "snapshot FILE"; a
-// snapshot continues in another worker with --restore (see "Snapshots" below).
+// A name (--name) puts the instance's control channel at STATE_DIR/run/NAME
+// (host/linux/control.h), on which it takes commands such as "snapshot"; a snapshot continues in
+// another instance with `vmia restore` (see "Snapshots" below).
 //
-// ELFRUN_INSN_POLICY sets what the engine does with host-revealing instructions
-// (x86_insn_policy_parse), for example ELFRUN_INSN_POLICY=cpuid=emulate,rdtsc=emulate,rdrand=forbid;
-// ELFRUN_CPU names the CPU baseline the guest is shown, for example ELFRUN_CPU=x86-64-v2. The
-// engine reads both (x86_shadow_configure; configure_engine) as the Windows x64 worker reads
-// --insn-policy and --cpu. ELFRUN_ENGINE may only name the one engine, shadow; aot and aot-wait,
-// the retired AOT engine's, run it too, with a warning.
+// --insn-policy sets what the engine does with host-revealing instructions
+// (x86_insn_policy_parse), for example --insn-policy cpuid=emulate,rdtsc=emulate,rdrand=forbid;
+// --cpu names the CPU baseline the guest is shown, for example --cpu x86-64-v2. The engine reads
+// both (x86_shadow_configure; configure_engine).
 //
-// ELFRUN_EGRESS is where the guest's network traffic goes (core/net/egress.h): direct (the
+// --egress is where the guest's network traffic goes (core/net/egress.h): direct (the
 // default), deny, or through a proxy, socks5://[USER[:PASSWORD]@]HOST:PORT or
 // http://[USER[:PASSWORD]@]HOST:PORT. The guest's loopback is the instance's
-// own (core/net/loopback.h); ELFRUN_PUBLISH lists the ports the host reaches it at, as docker -p
-// takes them: [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp], separated by commas. ELFRUN_DNS is what
+// own (core/net/loopback.h); each -p is a port the host reaches it at, as docker -p
+// takes them: [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]. --dns is what
 // becomes of the guest's DNS queries (core/net/dns.h), for example
-// ELFRUN_DNS='*.ads.example nxdomain; fake-ip:198.18.0.0/15', or rules:FILE; unset, the egress
+// --dns '*.ads.example nxdomain; fake-ip:198.18.0.0/15', or rules:FILE; without it, the egress
 // setting's default (kernel_egress_set_dns: through a proxy, fake-ip; otherwise none), and empty,
 // none (configure_egress).
 //
-// ELFRUN_ROOT is the host directory that is the guest's root file system, the host's own root
-// when unset. The guest cannot leave it (host/posix/dir_fs.h). /proc, /sys and /dev are the
+// --root is the host directory that is the guest's root file system, and may be the host's own
+// root. The guest cannot leave it (host/posix/dir_fs.h). /proc, /sys and /dev are the
 // kernel's (core/fs/kernfs.h); /dev falls back to the host's devices, such as terminals, and
 // /etc/hosts, hostname and resolv.conf are the guest's network identity (core/net/identity.h). With the host's root, the guest starts in the worker's
 // working directory, otherwise at "/". A dynamically linked program starts in its interpreter
 // (PT_INTERP), loaded from the guest's root.
 //
-// ELFRUN_ROOT_UPPER, a host directory, makes the root an overlay (core/fs/overlayfs.h): ELFRUN_ROOT
-// is only read, and what the guest changes goes to ELFRUN_ROOT_UPPER, which keeps it for later
-// runs. A forked child shares it, as it shares every host directory.
+// --upper, a host directory, makes the root an overlay (core/fs/overlayfs.h): the root
+// is only read, and what the guest changes goes to the upper directory, which keeps it for later
+// runs. A forked child shares it, as it shares every host directory. Each -v is one more host
+// directory, at the guest path it names.
 //
-// ELFRUN_ROOT_CACHE says what path resolution may keep of the root's names (core/fs/dcache.h):
-// `trust` (the default for ELFRUN_ROOT and ELFRUN_ROOT_UPPER: the instance owns them, and nothing
-// outside it changes them while it runs), `revalidate` (each name the cache knows is checked
-// against the host, by device, inode and change time; the default for the host's own root and
-// /dev), `none`, or `immutable`: nothing changes ELFRUN_ROOT while the instance runs, the instance
-// included, so its names, stats and link targets are kept in core (core/fs/indexfs.h) and asked
-// of the host once per directory. The root is then read-only, or the lower layer of the
-// ELFRUN_ROOT_UPPER overlay, whose upper layer stays `trust`.
+// A directory's mode says what path resolution may keep of its names (core/fs/dcache.h):
+// `cache=trust` (the default for a directory that is not the host's own root: the instance owns
+// it, and nothing outside it changes it while it runs), `cache=revalidate` (each name the cache
+// knows is checked against the host, by device, inode and change time; the default for the host's
+// own root and /dev), `cache=none`, or `immutable`: nothing changes the directory while the
+// instance runs, the instance included, so its names, stats and link targets are kept in core
+// (core/fs/indexfs.h) and asked of the host once per directory. An immutable root is read-only,
+// or the lower layer of the --upper overlay, whose upper layer stays `trust`.
 //
-// The Linux host is for development and verification, not a product: there is no launcher and
-// no sandbox beyond the root directory (refactor/06-hosts.md). Open files are host files
+// There is no sandbox beyond the root directory (refactor/06-hosts.md): the Linux host runs
+// programs its user trusts. Open files are host files
 // (host/posix/host_file.h); core/ answers every file system call (core/fd/sys_file.h).
 //
 // Each guest thread is a host thread, and fork is the host's fork: a child process is a copy of
@@ -58,7 +59,7 @@
 // tgkill through it, and the senders' host pids in signals the host delivers are translated back
 // (linux_signals_catch). Each worker reaps its own host children (the reaper thread, host/linux/process_table.c),
 // so one that a host signal ends leaves a zombie in the table, not a ghost. Before the first guest
-// process starts, elfrun-linux forks the instance's broker (host/linux/broker.h), which stays what the
+// process starts, the worker forks the instance's broker (host/linux/broker.h), which stays what the
 // caller started: it is the host's child subreaper, so host orphans come to it and it reports
 // them, and it opens one member's descriptors in another (Instance.import_handle). A worker whose
 // guest has a shared mapping has a keeper (host/linux/host_process.h): a host process in its address
@@ -81,6 +82,12 @@
 // at a system call (exit_thread) or a safe point (end_thread).
 
 #include "../host/linux/broker.h"
+#include "../host/linux/control.h"
+#include "../host/linux/syscall_filter.h"
+#include "core/instance/control.h"
+#include "core/instance/launch.h"
+#include "core/instance/run_spec.h"
+#include "core/util/debug_options.h"
 #include "../host/linux/engine.h"
 #include "../host/linux/host_process.h"
 #include "../host/linux/memory.h"
@@ -102,6 +109,7 @@
 #include "../core/guest.h"
 #include "../core/host.h"
 #include "core/instance/instance.h"
+#include "core/task/image.h"
 #include "core/mm/mm.h"
 #include "../core/net/dns.h"
 #include "../core/net/egress.h"
@@ -114,12 +122,14 @@
 #include "core/task/sys_signal.h"
 #include "core/task/vfork.h"
 #include "core/task/task.h"
+#include "core/task/timer.h"
 #include "core/task/vdso.h"
 #include "../core/fs/builtin.h"
 #include "../host/posix/dir_fs.h"
 #include "../host/posix/host_events.h"
 #include "../host/posix/host_file.h"
-#include "host/posix/interval_timer.h"
+#include "host/linux/leak_check.h"
+#include "host/posix/usage.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -175,10 +185,14 @@ static const unsigned WINDOW_SHIFT = 30;
 
 // A guest thread and the host thread that runs it. `guest` is first: the engines know only it;
 // the kernel knows only `task`.
-typedef struct {
+typedef struct WorkerThread {
     LinuxGuestThread guest;
     KernelTask task;
     jmp_buf exit; // where the host thread goes when the guest thread ends (run_thread)
+    // On self.ending from the moment its task leaves the process's list (exit_thread) until
+    // its host thread has let go of it (run_thread), all under the process's locks.
+    struct WorkerThread *next_ending;
+    int ending;
     // A thread of a restored snapshot: its registers, as the snapshot recorded them, until it
     // starts (LinuxEngine.restore). NULL otherwise.
     unsigned char *restored;
@@ -202,6 +216,9 @@ typedef struct {
     KernelFiles kernel_files;
     WorkerThread main_thread;
     unsigned live_threads; // the process ends when the last one does
+    // The threads whose guest thread ended and whose host thread is letting go of them: a fork
+    // (which holds the same locks) finds each either on the process's list or here.
+    WorkerThread *ending;
 } WorkerProcess;
 
 static WorkerProcess self;
@@ -211,16 +228,25 @@ static struct {
     KernelBuiltinMounts vfs;
     KernelLocalInstance instance; // its process table is in memory every worker of the instance maps
     KernelEgressConfig egress; // where guest network traffic goes (instance.instance.egress)
-    DirFs root;    // the guest's root file system; with ELFRUN_ROOT_UPPER, its lower layer
-    KernelIndexFs root_index; // ELFRUN_ROOT_CACHE=immutable: what the guest sees of `root`
-    DirFs upper;   // ELFRUN_ROOT_UPPER, the overlay's upper layer
+    const RunSpec *spec; // what the instance was started with
+    DirFs root;    // the guest's root file system; with --upper, its lower layer
+    KernelIndexFs root_index; // an immutable root: what the guest sees of `root`
+    DirFs upper;   // --upper, the overlay's upper layer
+    KernelHostfs root_host, upper_host; // the two as the guest sees them (core/fs/hostfs.h)
+    // -v: one host directory each, and what the guest sees of an immutable one.
+    struct WorkerVolume {
+        DirFs directory;
+        KernelHostfs host;
+        KernelIndexFs index;
+    } *volumes;
     KernelOverlayFs overlay;
     DirFs devices; // the host's /dev, below the kernel's devices
     KernelMount host_devices;
     GuestCpuModel cpu; // what the guest is shown of its CPU (configure_engine)
     GuestCpuAux cpu_aux;
     char cpu_features[1024];
-    int test_hooks;        // ELFRUN_TEST_HOOKS=1: the test-only operation (GUEST_TEST_HANDLE) answers
+    LinuxControlName control_name; // --name, until the broker has it (take_name)
+    int test_hooks;        // --debug test-hooks: the test-only operation (GUEST_TEST_HANDLE) answers
     // The host's controlling terminal as the table knows it (kernel_terminal_inherit), whose
     // signals reach only its guest foreground group (linux_signals_catch); 0 when the guest does not have it.
     uint32_t host_terminal;
@@ -230,7 +256,13 @@ static GuestMemory *memory(void) { return &self.space.memory; }
 static KernelProcessTable *processes(void) { return &worker.instance.processes; }
 
 static _Noreturn void fail(const char *message) {
-    fprintf(stderr, "elfrun-linux: %s\n", message);
+    fprintf(stderr, "vmia: %s\n", message);
+    _exit(EXIT_WORKER_FAILURE);
+}
+
+// As fail, for a setting that is wrong: `what` names it as the user wrote it.
+static _Noreturn void fail_setting(const char *what, const char *message) {
+    fprintf(stderr, "vmia: %s: %s\n", what, message);
     _exit(EXIT_WORKER_FAILURE);
 }
 
@@ -286,19 +318,18 @@ static int writable(uint64_t address, size_t size) {
 // getrusage: the host's numbers for this worker, which is the guest process (its translation
 // included) or the calling thread. Core supplies the CPU time consumed by guest waits.
 // The host is x86-64 Linux, so its struct rusage is the guest's.
-static int64_t resource_usage(KernelTask *task, int32_t who, uint64_t output) {
-    if (who != RUSAGE_SELF && who != RUSAGE_CHILDREN && who != RUSAGE_THREAD) return -LINUX_EINVAL;
-    struct rusage usage;
-    if (getrusage(who, &usage)) return -errno;
-    if (who == RUSAGE_CHILDREN) {
+// KernelHostUsage: the host's own (the worker is the guest's process), but for the children, whose
+// CPU times core counts as it reaps them (the host's would include the processes the worker made
+// for itself).
+static int usage(KernelTask *task, int who, KernelRusage *out) {
+    int error = host_process_usage(who, out);
+    if (!error && who == KERNEL_RUSAGE_CHILDREN) {
         int64_t times[4];
         kernel_children_usage(task->process, times);
-        usage.ru_utime = (struct timeval){times[0], times[1]};
-        usage.ru_stime = (struct timeval){times[2], times[3]};
+        out->utime = (KernelTimeval){times[0], times[1]};
+        out->stime = (KernelTimeval){times[2], times[3]};
     }
-    if (!writable(output, sizeof(usage))) return -LINUX_EFAULT;
-    memcpy(guest_memory_data(memory(), output), &usage, sizeof(usage));
-    return 0;
+    return error;
 }
 
 // The keeper (host/linux/host_process.h) of a process that has a shared mapping, before the guest can
@@ -311,14 +342,34 @@ static int64_t map_memfd(void *context, const uint64_t args[6], const MmSource *
     return linux_memory_map(context, args, source);
 }
 
-static int64_t map_file(GuestFdTable *table, const uint64_t args[6]) {
-    const GuestFdResource *file = guest_fd_get(table, (int)(uint32_t)args[4]);
-    if (!file) return -LINUX_EBADF;
+// A private mapping of host file `host` at `address` (mmap's `args`): when it is executable and not
+// writable, and the file was settled as it was mapped (core/task/image.h, kernel_file_settled), the
+// engine may share its translations with the instance's other processes that map the same file
+// there (engine/shadow/x86_64.h, x86_shadow_mapped_file). Called with the memory locked for writing,
+// as mmap made the change. The identity is the file's now: a write(2) into the file later changes the
+// mapping's bytes but not its identity, and processes that adopt translations of it then may run
+// what another process translated from the bytes before (x86_64.h, X86FileIdentity).
+static void mapped_code(const GuestFdResource *host, uint64_t address, const uint64_t args[6]) {
+    if ((args[2] & (PROT_EXEC | PROT_WRITE)) != PROT_EXEC || !host->ops->stat) return;
+    struct timespec now;
+    KernelStat status;
+    if (clock_gettime(CLOCK_REALTIME, &now) || host->ops->stat(host->metadata, &status)) return;
+    int64_t tick = host->ops->time_granularity ? host->ops->time_granularity(host->metadata) : -1;
+    if (!kernel_file_settled(&status, (int64_t)now.tv_sec * 1000000000 + now.tv_nsec, tick)) return;
+    X86FileIdentity file = {.dev = status.dev, .ino = status.ino, .size = (uint64_t)status.size,
+                            .mtime_sec = status.mtime.sec, .mtime_nsec = status.mtime.nsec,
+                            .ctime_sec = status.ctime.sec, .ctime_nsec = status.ctime.nsec};
+    uint64_t mask = guest_abi_x86_64.page_size - 1;
+    linux_shadow_mapped_file(self.engine, address, (args[1] + mask) & ~mask, args[5], &file);
+}
+
+// mmap of open file `file` (args[4], its descriptor, unused here).
+static int64_t map_open_file(const GuestFdResource *file, const uint64_t args[6]) {
     if (kernel_tmpfs_is_memfd(file)) return kernel_tmpfs_memfd_map(file, args, map_memfd, &self.space);
     // The host file holds the pages (a FUSE passthrough open's is its backing file).
     const GuestFdResource *host = guest_resource_host_file(file);
     MmSource source = {.host_file = host_file_fd(host)};
-    int shared = (args[3] & MAP_TYPE) != MAP_PRIVATE;
+    int shared = (args[3] & MAP_TYPE) != MAP_PRIVATE, host_backed = source.host_file >= 0;
     KernelStat status;
     // A file whose bytes are a memory object (a tmpfs file) maps the object: a memfd.
     if (source.host_file < 0 && file->ops && file->ops->memory_object) {
@@ -333,11 +384,26 @@ static int64_t map_file(GuestFdTable *table, const uint64_t args[6]) {
         source.object = kernel_object_host_file_key(&status);
     }
     if (source.host_file < 0) return -LINUX_ENODEV;
-    return linux_memory_map(&self.space, args, &source);
+    int64_t address = linux_memory_map(&self.space, args, &source);
+    if (address >= 0 && !shared && host_backed) mapped_code(host, (uint64_t)address, args);
+    return address;
 }
 
 static int64_t map(GuestFdTable *table, const uint64_t args[6]) {
-    int64_t result = args[3] & MAP_ANONYMOUS ? linux_memory_map(&self.space, args, NULL) : map_file(table, args);
+    int64_t result;
+    if (args[3] & MAP_ANONYMOUS) result = linux_memory_map(&self.space, args, NULL);
+    else {
+        const GuestFdResource *file = guest_fd_get(table, (int)(uint32_t)args[4]);
+        result = file ? map_open_file(file, args) : -LINUX_EBADF;
+    }
+    if (result >= 0 && (args[3] & MAP_TYPE) != MAP_PRIVATE) keep_shared_memory();
+    return result;
+}
+
+// GuestHost.map_file: shmat's mapping of a System V segment's file.
+static int64_t map_file(KernelTask *task, const GuestFdResource *file, const uint64_t args[6]) {
+    (void)task;
+    int64_t result = map_open_file(file, args);
     if (result >= 0 && (args[3] & MAP_TYPE) != MAP_PRIVATE) keep_shared_memory();
     return result;
 }
@@ -524,12 +590,18 @@ static int open_handle(Instance *instance, int64_t handle, uint64_t kflags, Gues
 static void receive_signals(void) { kernel_wake_set_receiver(&worker.instance.wake, kernel_signal_relay, &self.process); }
 
 // The instance: its process table and loopback network, in memory that the broker and every
-// worker share, which the broker formats before it forks this process, its first.
+// worker share, which the broker formats before it forks this process, its first. A sparse memfd:
+// its pages are taken (and charged, under strict overcommit) only as they are written, where shared
+// anonymous memory is charged whole as it is mapped; most of it (the tables sized for the most an
+// instance may hold, the engine's shared translations) a run never touches.
 static void open_instance(void) {
-    KernelInstanceShared *shared =
-        mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    int fd = memfd_create("vmia-instance", MFD_CLOEXEC);
+    if (fd < 0 || ftruncate(fd, (off_t)sizeof(KernelInstanceShared))) fail("cannot make the process table");
+    KernelInstanceShared *shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
     if (shared == MAP_FAILED) fail("cannot make the process table");
-    linux_broker_start(shared, &linux_process_table_host);
+    linux_broker_start(shared, &linux_process_table_host, (char *)worker.spec->egress,
+                       worker.control_name.listener >= 0 ? &worker.control_name : NULL);
     if (kernel_local_instance_init(&worker.instance, shared, 0, &linux_process_table_host, kernel_wake_host(),
                                    &process_host))
         fail("cannot open the process table");
@@ -542,6 +614,7 @@ static void open_instance(void) {
     worker.instance.instance.pin_socket = linux_broker_pin_socket;
     worker.instance.instance.export_socket = linux_broker_export_socket;
     worker.instance.instance.fetch_socket = linux_broker_fetch_socket;
+    worker.instance.instance.dial = linux_broker_dial;
     worker.instance.instance.reap_sockets = linux_broker_reap_sockets;
     worker.instance.instance.open_handle = open_handle;
     self.process.instance = &worker.instance.instance;
@@ -570,9 +643,7 @@ static void *thread_main(void *argument) {
     // The guest thread's name (KernelTask.comm): its creator's, which the host thread has already,
     // or the one a snapshot recorded for it (restore_thread names no host thread).
     if (thread->task.comm[0]) prctl(PR_SET_NAME, thread->task.comm, 0, 0, 0);
-    run_thread(thread, NULL, start);
-    kernel_seccomp_clear(&thread->task);
-    free(thread);
+    run_thread(thread, NULL, start); // which frees it
     return NULL;
 }
 
@@ -580,7 +651,8 @@ static void *thread_main(void *argument) {
 // thread that starts in a copy of the caller's guest state, whose host tid it returns. It waits for the process lock, which the caller holds
 // until its clone call is done, before it runs guest code.
 static int64_t clone_thread(LinuxGuestThread *parent, const uint64_t args[6]) {
-    KernelCloneArgs request = {args[0], args[1], args[2], args[3], args[4]};
+    KernelCloneArgs request = {.flags = args[0], .stack = args[1], .parent_tid = args[2],
+                               .child_tid = args[3], .tls = args[4]};
     if ((request.flags & KERNEL_CLONE_SETTLS) && request.tls >= self.space.high) return -LINUX_EPERM;
     WorkerThread *child = calloc(1, sizeof(*child));
     if (!child) return -LINUX_ENOMEM;
@@ -592,7 +664,7 @@ static int64_t clone_thread(LinuxGuestThread *parent, const uint64_t args[6]) {
     child->guest.task = &child->task;
     int error = worker.engine->clone(parent, &child->guest, request.stack);
     if (error) {
-        kernel_seccomp_clear(&child->task);
+        kernel_task_release(&child->task);
         free(child);
         return error;
     }
@@ -616,7 +688,7 @@ static int64_t start_thread(WorkerThread *child) {
     }
     if (error) {
         worker.engine->detach(&child->guest);
-        kernel_seccomp_clear(&child->task);
+        kernel_task_release(&child->task);
         free(child);
         return error;
     }
@@ -631,8 +703,11 @@ static int64_t start_thread(WorkerThread *child) {
 // The process ends: what it holds of the instance's tmpfs goes first (a host exit closes no guest
 // file).
 static _Noreturn void exit_process(int status) {
+    // The instance ends with its first process (host/linux/broker.h): what it shared is complete now.
+    if (self.process.pid == 1) linux_shadow_share_keep();
     kernel_builtin_exit(&worker.vfs);
     kernel_tmpfs_rights_exit(self.process.instance);
+    host_leak_check(); // a leak-checking build's report (host/linux/leak_check.h)
     _exit(status);
 }
 
@@ -647,6 +722,10 @@ static _Noreturn void exit_thread(LinuxGuestThread *thread, int status) {
     }
     --self.live_threads;
     kernel_task_unlink(task);
+    WorkerThread *ended = worker_thread(thread);
+    ended->ending = 1;
+    ended->next_ending = self.ending;
+    self.ending = ended;
     // CLONE_CHILD_CLEARTID: what pthread_join waits on, woken as Linux does (a shared futex).
     uint64_t word = thread->clear_child_tid;
     if (word && writable(word, sizeof(uint32_t))) {
@@ -654,8 +733,8 @@ static _Noreturn void exit_thread(LinuxGuestThread *thread, int status) {
         __atomic_store_n(tid, 0, __ATOMIC_RELEASE);
         syscall(SYS_futex, tid, FUTEX_WAKE, 1, NULL, NULL, 0);
     }
-    kernel_lock_release(task);
-    longjmp(worker_thread(thread)->exit, 1);
+    // The locks stay held: run_thread lets go of the thread under them.
+    longjmp(ended->exit, 1);
 }
 
 // vfork (core/task/vfork.h): the child runs in this worker, on the calling thread, as a process of its
@@ -741,6 +820,40 @@ static void release_vfork_chain(void *saved, KernelVforkChild *child) {
     release_vfork_child((WorkerVfork *)child);
 }
 
+// In a fork child: the parent's other threads are not in this process (Linux's fork copies the
+// calling thread alone). What the worker and the engine kept for those on `*tasks` goes, as their
+// own host threads would have let it go as they ended (thread_main); the main thread's record is
+// the worker's own (self.main_thread). The list keeps only `keep`, when it is on it.
+static void forget_threads(KernelTask **tasks, const KernelTask *keep) {
+    KernelTask *other = *tasks;
+    *tasks = NULL;
+    for (KernelTask *next; other; other = next) {
+        next = other->next_task;
+        if (other == keep) {
+            other->next_task = NULL;
+            *tasks = other;
+            continue;
+        }
+        WorkerThread *thread = task_thread(other);
+        worker.engine->forget(&thread->guest);
+        kernel_task_release(other);
+        if (thread != &self.main_thread) free(thread);
+    }
+}
+
+// In a fork child: the threads that were ending as the parent forked (self.ending), as their
+// host threads would have let go of them (run_thread). None had begun to: the fork held the locks.
+static void forget_ending(void) {
+    for (WorkerThread *thread = self.ending, *next; thread; thread = next) {
+        next = thread->next_ending;
+        worker.engine->forget(&thread->guest);
+        kernel_task_release(&thread->task);
+        if (thread != &self.main_thread) free(thread);
+        else thread->ending = 0;
+    }
+    self.ending = NULL;
+}
+
 // The calling thread is now the only one of a new host process, guest process `pid`, in the
 // middle of a system call whose locks it holds. A vfork child's process becomes the host
 // process's own (self.process, self.files, self.kernel_files), which no other thread uses
@@ -754,7 +867,8 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     guest_fd_table_after_fork(&self.files);
     // What the other threads' sleeping waits held would keep their descriptions open here.
     kernel_epoll_forked(host_events_registry());
-    // The vfork children of the other threads are not in this process: their descriptors go.
+    // The vfork children of the other threads are not in this process: they go, their descriptors
+    // and their parents' saved state with them (kernel_vfork_abandon, as darwin_guest.c's fork).
     // This thread's own (the chain it runs) become this process (kernel_vfork_become).
     pid_t parent_thread = (pid_t)task_thread(task)->guest.tid;
     for (WorkerVfork **link = &running_vforks; *link;) {
@@ -764,10 +878,10 @@ static void become_child_process(KernelTask *task, int32_t pid) {
             continue;
         }
         *link = other->next_running;
-        kernel_signal_unshare_actions(&other->child.process);
+        // The thread that runs it is on its process's list (kernel_vfork_start), not this one's.
+        forget_threads(&other->child.process.tasks, NULL);
         guest_fd_table_after_fork(&other->child.files);
-        kernel_files_release(&other->child.kernel_files);
-        guest_fd_table_close_all(&other->child.files);
+        if (kernel_vfork_abandon(&other->child)) free(other); // else a signalfd still names it
     }
     task_thread(task)->guest.tid = (uint32_t)gettid();
     self.live_threads = 1;
@@ -778,6 +892,8 @@ static void become_child_process(KernelTask *task, int32_t pid) {
         kernel_files_move(&self.kernel_files, &child->kernel_files);
     }
     kernel_seccomp_after_fork(&self.process, task);
+    forget_threads(&self.process.tasks, task); // after their filters went: a vfork child's task is not on it
+    forget_ending();
     kernel_vfork_become(task, &self.process, release_vfork_chain);
     kernel_task_alone(task);
     linux_broker_watch(); // the watch it inherited names its parent
@@ -796,7 +912,8 @@ static void become_child_process(KernelTask *task, int32_t pid) {
 // and continues on `stack` when one is given. Returns the host pid in the parent.
 static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
     LinuxGuestThread *thread = &task_thread(task)->guest;
-    KernelCloneArgs request = {args[0], args[1], args[2], args[3], args[4]};
+    KernelCloneArgs request = {.flags = args[0], .stack = args[1], .parent_tid = args[2],
+                               .child_tid = args[3], .tls = args[4]};
     if ((request.flags & KERNEL_CLONE_SETTLS) && request.tls >= self.space.high) return -LINUX_EPERM;
     if (!task->regs) return -LINUX_ENOSYS; // the engine always hands them over
     int error = linux_signals_watch_children(task->process);
@@ -848,6 +965,8 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
             return finish_vfork(task, started);
         }
         int32_t child = task->process->pid;
+        KernelItimerState real; // which execve keeps, and the host's fork does not (kernel_signal_on_fork)
+        kernel_timers_export_real(task->process, &real);
         pid_t pid = fork_child(task, child, 0);
         if (pid < 0) error = -errno;
         else if (pid) {
@@ -855,6 +974,7 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
             return finish_vfork(task, pid);
         } else {
             become_child_process(task, child);
+            kernel_timers_import_real(task->process, &real);
         }
     }
     if (!error && !kernel_vfork_active(task->process)) error = kernel_exec_end_threads(task);
@@ -881,20 +1001,14 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     abort(); // enter does not return
 }
 
-// Ports the host may reach the guest's sockets at (ELFRUN_PUBLISH), as docker -p takes them:
-// "[ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]", separated by commas.
-static void publish_ports(const char *list) {
-    char spec[64];
-    while (list && *list) {
-        size_t length = strcspn(list, ",");
+// Ports the host may reach the guest's sockets at (-p), as docker -p takes them:
+// "[ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]".
+static void publish_ports(const RunStrings *ports) {
+    for (size_t i = 0; i < ports->count; ++i) {
         KernelLoopbackName name;
-        if (length >= sizeof(spec)) fail("ELFRUN_PUBLISH: an entry is too long");
-        memcpy(spec, list, length);
-        spec[length] = 0;
-        if (kernel_loopback_parse_publish(spec, &name) ||
+        if (kernel_loopback_parse_publish(ports->items[i], &name) ||
             worker.instance.instance.loopback(&worker.instance.instance, KERNEL_LOOPBACK_PUBLISH, &name, &name))
-            fail("ELFRUN_PUBLISH must be [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp],... with each guest port once");
-        list += length + (list[length] == ',');
+            fail_setting("-p", "must be [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp], with each guest port once");
     }
 }
 
@@ -942,14 +1056,9 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
         return linux_clock_operation(memory(), op, args, sample_clock);
     case GUEST_NANOSLEEP: return blocking_pointers(task, SYS_nanosleep, args, 1u << 0 | 1u << 1);
     case GUEST_CLOCK_NANOSLEEP: return sleep_until(task, args);
-    case GUEST_ITIMER:
-        // The host process's timer must stay with the parent while a vfork child runs in it.
-        if (task->process != &self.process) return -LINUX_ENOSYS;
-        return kernel_itimer_guest(task, args, host_real_itimer);
     case GUEST_FUTEX: return futex(task, args);
     case GUEST_GETRANDOM: return blocking_pointers(task, SYS_getrandom, args, 1u << 0);
     case GUEST_YIELD: return host_result(sched_yield());
-    case GUEST_GETRUSAGE: return resource_usage(task, (int32_t)args[0], args[1]);
     case GUEST_TEST_HANDLE: return test_handle(files_of(task), args);
     default:
         if (op >= GUEST_SOCKET && op <= GUEST_SENDMMSG) return guest_socket_operation(sockets_of(task), op, args);
@@ -959,10 +1068,12 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
 
 static const GuestHost host = {
     .files = &self.files,
+    .usage = usage,
     .events = &host_events,
     .kernel_files = &self.kernel_files,
     .operation = operation,
     .clone_fs_vfork = 1,
+    .map_file = map_file,
 };
 
 // Whether munmap ends the thread: musl's __unmapself unmaps the thread's own stack, then calls
@@ -1067,10 +1178,27 @@ static __attribute__((noinline)) _Noreturn void run_on_dispatch_stack(WorkerThre
     abort(); // enter and resume do not return
 }
 
-// Runs `thread` on this host thread until the guest thread ends.
+// Runs `thread` on this host thread until the guest thread ends, then lets go of it: what the
+// engine and the kernel kept for it, and its record unless it is the main thread's
+// (self.main_thread). A thread that ended (exit_thread) comes back holding the process's locks
+// and on self.ending, and all of it goes under them, the record last, before the locks do: a
+// fork in between would copy a record half let go of, or one that nobody owns.
 static void run_thread(WorkerThread *thread, const LinuxProgram *program, ThreadStart *start) {
     if (!setjmp(thread->exit)) run_on_dispatch_stack(thread, program, start);
     worker.engine->detach(&thread->guest);
+    kernel_task_release(&thread->task);
+    KernelLockHold hold = {0};
+    if (thread->ending) { // else it never started (run_on_dispatch_stack), and holds nothing
+        for (WorkerThread **link = &self.ending; *link; link = &(*link)->next_ending)
+            if (*link == thread) {
+                *link = thread->next_ending;
+                break;
+            }
+        thread->ending = 0;
+        hold = kernel_lock_take_off(&thread->task);
+    }
+    if (thread != &self.main_thread) free(thread);
+    if (hold.locks) kernel_lock_drop(hold);
 }
 
 static void install_standard_streams(void) {
@@ -1133,48 +1261,68 @@ static int64_t parent_process_id(void) {
 
 // The guest's mount table: its root directory, the kernel's file systems, and the lower layers
 // below / and /dev.
-// The cache policy of the root's directories (ELFRUN_ROOT_CACHE), `confined` when the root is
-// not the host's own.
-static int root_cache_policy(int confined) {
-    const char *value = getenv("ELFRUN_ROOT_CACHE");
-    if (!value || !*value) return confined ? KERNEL_FS_CACHE_TRUST : KERNEL_FS_CACHE_REVALIDATE;
-    if (!strcmp(value, "trust")) return KERNEL_FS_CACHE_TRUST;
-    if (!strcmp(value, "revalidate")) return KERNEL_FS_CACHE_REVALIDATE;
-    if (!strcmp(value, "none")) return KERNEL_FS_CACHE_NONE;
-    if (!strcmp(value, "immutable")) return KERNEL_FS_CACHE_IMMUTABLE;
-    fail("ELFRUN_ROOT_CACHE must be trust, revalidate, none or immutable");
-    return KERNEL_FS_CACHE_NONE;
+// The cache policy of a host directory (RunMount.cache), `confined` when it is not the host's
+// own root.
+static int cache_policy(const RunMount *mount, int confined) {
+    if (mount->immutable) return KERNEL_FS_CACHE_IMMUTABLE;
+    switch (mount->cache) {
+    case RUN_CACHE_TRUST: return KERNEL_FS_CACHE_TRUST;
+    case RUN_CACHE_REVALIDATE: return KERNEL_FS_CACHE_REVALIDATE;
+    case RUN_CACHE_NONE: return KERNEL_FS_CACHE_NONE;
+    case RUN_CACHE_DEFAULT: break;
+    }
+    return confined ? KERNEL_FS_CACHE_TRUST : KERNEL_FS_CACHE_REVALIDATE;
+}
+
+// Opens the host directory of `mount` as `directory`, and gives the layer the guest sees of it:
+// the directory as a Linux file system (`host`, core/fs/hostfs.h), or its index (`index`) when
+// nothing changes it. *flags gets the mount's.
+static KernelFsLayer open_directory(const RunMount *mount, const char *option, DirFs *directory, KernelHostfs *host,
+                                    KernelIndexFs *index, unsigned *flags) {
+    if (dir_fs_init(directory, mount->host, &kernel_block_hooks)) fail_setting(option, "cannot open the host directory");
+    directory->cache = cache_policy(mount, directory->confined);
+    kernel_hostfs_init(host, &dir_fs_hostfs, directory, dir_fs_root(directory), &worker.instance.instance,
+                       &kernel_block_hooks);
+    KernelFsLayer layer = {kernel_hostfs_ops(host), host, dir_fs_root(directory)};
+    *flags = mount->read_only ? KERNEL_MOUNT_READ_ONLY : 0;
+    if (directory->cache == KERNEL_FS_CACHE_IMMUTABLE) {
+        if (kernel_indexfs_init_layer(index, layer)) fail_setting(option, "cannot index the host directory");
+        layer = (KernelFsLayer){kernel_indexfs_ops_of(index), index, kernel_indexfs_root(index)};
+        *flags = KERNEL_MOUNT_READ_ONLY;
+    }
+    return layer;
 }
 
 static void mount_file_systems(void) {
+    const RunSpec *spec = worker.spec;
     KernelFiles *files = &self.kernel_files;
     if (kernel_files_init(files, &self.files, GUEST_X86_64, &kernel_block_hooks))
         fail("cannot allocate the filesystem context");
-    const char *root = getenv("ELFRUN_ROOT");
-    if (!root || !*root) root = "/";
-    if (dir_fs_init(&worker.root, root, &kernel_block_hooks)) fail("cannot open the root directory (ELFRUN_ROOT)");
-    worker.root.cache = root_cache_policy(worker.root.confined);
-    KernelFsLayer lower = {&dir_fs_ops, &worker.root, dir_fs_root(&worker.root)};
-    unsigned flags = 0;
-    if (worker.root.cache == KERNEL_FS_CACHE_IMMUTABLE) {
-        if (kernel_indexfs_init_layer(&worker.root_index, lower)) fail("cannot index the root directory (ELFRUN_ROOT)");
-        lower = (KernelFsLayer){&kernel_indexfs_ops, &worker.root_index, kernel_indexfs_root(&worker.root_index)};
-        flags = KERNEL_MOUNT_READ_ONLY;
-    }
-    const char *upper = getenv("ELFRUN_ROOT_UPPER");
-    if (upper && *upper) {
-        if (dir_fs_init(&worker.upper, upper, &kernel_block_hooks))
-            fail("cannot open the upper directory (ELFRUN_ROOT_UPPER)");
-        // The instance changes its upper layer: an immutable root's is the instance's own.
-        worker.upper.cache = root_cache_policy(worker.upper.confined);
-        if (worker.upper.cache == KERNEL_FS_CACHE_IMMUTABLE) worker.upper.cache = KERNEL_FS_CACHE_TRUST;
-        KernelFsLayer changes = {&dir_fs_ops, &worker.upper, dir_fs_root(&worker.upper)};
+    unsigned flags;
+    KernelFsLayer lower = open_directory(&spec->root, "--root", &worker.root, &worker.root_host, &worker.root_index, &flags);
+    if (spec->upper) {
+        if (dir_fs_init(&worker.upper, spec->upper, &kernel_block_hooks))
+            fail_setting("--upper", "cannot open the host directory");
+        // The instance changes its upper layer, and nothing else does.
+        worker.upper.cache = KERNEL_FS_CACHE_TRUST;
+        kernel_hostfs_init(&worker.upper_host, &dir_fs_hostfs, &worker.upper, dir_fs_root(&worker.upper),
+                           &worker.instance.instance, &kernel_block_hooks);
+        KernelFsLayer changes = {kernel_hostfs_ops(&worker.upper_host), &worker.upper_host, dir_fs_root(&worker.upper)};
         if (kernel_overlayfs_init(&worker.overlay, changes, &lower, 1) ||
             !kernel_files_mount(files, "/", &kernel_overlayfs_ops, &worker.overlay,
                                 kernel_overlayfs_root(&worker.overlay), 0))
-            fail("cannot mount the root overlay (ELFRUN_ROOT_UPPER)");
+            fail_setting("--upper", "cannot mount the root overlay");
     } else if (!kernel_files_mount(files, "/", lower.ops, lower.fs, lower.root, flags)) {
-        fail("cannot mount the root directory (ELFRUN_ROOT)");
+        fail_setting("--root", "cannot mount the root directory");
+    }
+    worker.volumes = spec->mount_count ? calloc(spec->mount_count, sizeof(*worker.volumes)) : NULL;
+    if (spec->mount_count && !worker.volumes) fail("cannot allocate the mounts");
+    for (size_t i = 0; i < spec->mount_count; ++i) {
+        const RunMount *mount = &spec->mounts[i];
+        struct WorkerVolume *volume = &worker.volumes[i];
+        KernelFsLayer layer = open_directory(mount, "-v", &volume->directory, &volume->host, &volume->index, &flags);
+        if (!kernel_files_mount(files, mount->guest, layer.ops, layer.fs, layer.root, flags))
+            fail_setting("-v", "cannot mount the host directory at its guest path");
     }
     kernel_builtin_init(&worker.vfs, GUEST_X86_64,
                         KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE |
@@ -1199,41 +1347,34 @@ static void mount_file_systems(void) {
     if (!worker.root.confined && getcwd(directory, sizeof(directory))) kernel_files_chdir(files, directory);
 }
 
-// The text of a DNS rules file (ELFRUN_DNS=rules:FILE); fails the worker when it cannot be read.
+// The text of a DNS rules file (--dns rules:FILE); fails the worker when it cannot be read.
 static char *read_dns_rules(const char *path) {
-    enum { RULES_MAX = 1 << 20 };
     FILE *file = fopen(path, "rb");
-    char *text = file ? malloc(RULES_MAX + 1) : NULL;
-    size_t size = text ? fread(text, 1, RULES_MAX + 1, file) : 0;
-    const char *wrong = !text || ferror(file) ? strerror(errno)
-                      : size > RULES_MAX      ? "larger than 1 MiB"
-                      : memchr(text, 0, size) ? "not text"
-                                              : NULL;
+    char *text = file ? malloc(KERNEL_DNS_RULES_FILE_MAX + 1) : NULL;
+    size_t size = text ? fread(text, 1, KERNEL_DNS_RULES_FILE_MAX + 1, file) : 0;
+    const char *wrong = !text || ferror(file) ? strerror(errno) : kernel_dns_rules_file_wrong(text, size);
     if (file) fclose(file);
     if (wrong) {
-        fprintf(stderr, "elfrun-linux: ELFRUN_DNS: cannot read the rules file %s: %s\n", path, wrong);
+        fprintf(stderr, "vmia: --dns: cannot read the rules file %s: %s\n", path, wrong);
         _exit(EXIT_WORKER_FAILURE);
     }
     text[size] = 0;
     return text;
 }
 
-// ELFRUN_EGRESS says where the guest's network traffic goes (kernel_egress_parse); unset, it goes
-// directly. The setting may hold a proxy's credentials, so it leaves the environment the guest
-// starts with, and its text is wiped from the worker's memory.
+// --egress says where the guest's network traffic goes (kernel_egress_parse); without it, it goes
+// directly. The setting may hold a proxy's credentials, so its text is wiped from the worker's
+// memory, which is also where its command line is.
 //
-// ELFRUN_DNS is the DNS rules (kernel_egress_set_dns, core/net/dns.h), or rules:FILE for a file of
-// them; unset, the egress setting's default (kernel_egress_set_dns). fake-ip's names go in the instance's table,
+// --dns is the DNS rules (kernel_egress_set_dns, core/net/dns.h), or rules:FILE for a file of
+// them; without it, the egress setting's default (kernel_egress_set_dns). fake-ip's names go in the instance's table,
 // which every worker of the instance shares (open_process_table).
 static void configure_egress(void) {
-    char *spec = getenv("ELFRUN_EGRESS");
+    char *spec = (char *)worker.spec->egress;
     const char *message = kernel_egress_parse(spec, &worker.egress);
-    if (message) fail(message);
-    if (spec) {
-        memset(spec, 0, strlen(spec));
-        unsetenv("ELFRUN_EGRESS");
-    }
-    const char *dns = getenv("ELFRUN_DNS");
+    if (message) fail_setting("--egress", message);
+    if (spec) memset(spec, 0, strlen(spec));
+    const char *dns = worker.spec->dns;
     const char *path = dns ? kernel_dns_rules_file(dns) : NULL;
     char *rules = path ? read_dns_rules(path) : NULL;
     unsigned line = 0;
@@ -1244,12 +1385,13 @@ static void configure_egress(void) {
         message = kernel_egress_attach(&worker.egress, worker.instance.instance.dns_map);
     }
     if (message) {
-        if (line) fprintf(stderr, "elfrun-linux: ELFRUN_DNS%s%s, line %u: %s\n", path ? " " : "", path ? path : "", line,
-                          message);
-        else fprintf(stderr, "elfrun-linux: ELFRUN_DNS: %s\n", message);
+        if (line) fprintf(stderr, "vmia: --dns%s%s, line %u: %s\n", path ? " " : "", path ? path : "", line, message);
+        else fprintf(stderr, "vmia: --dns: %s\n", message);
         _exit(EXIT_WORKER_FAILURE);
     }
-    unsetenv("ELFRUN_DNS");
+    // The broker read the setting before this process did, and makes every proxied connection
+    // (Instance.dial): the proxy's credentials are the broker's alone.
+    if (worker.instance.instance.dial) kernel_egress_forget_credentials(&worker.egress);
     worker.instance.instance.egress = kernel_egress_of(&worker.egress);
 }
 
@@ -1270,19 +1412,15 @@ static uint64_t lowest_mapping(void) {
 
 static void show_cpu(void);
 
-// The engine's settings (x86_shadow_configure): its instruction policy from ELFRUN_INSN_POLICY,
-// and the CPU the guest is shown (abi/cpu_model.h) from ELFRUN_CPU,
-// the host's when it is unset. CPUID, XGETBV, the auxiliary vector and /proc/cpuinfo all show
+// The engine's settings (x86_shadow_configure): its instruction policy from --insn-policy,
+// and the CPU the guest is shown (abi/cpu_model.h) from --cpu: without it the best named baseline
+// the host has whole, which is one that can be snapshot and resumed on another machine. CPUID, XGETBV, the auxiliary vector and /proc/cpuinfo all show
 // the CPU, and a named baseline is the guest's instruction set: the engine raises SIGILL for what
 // it lacks, and emulates what of it the host lacks where it can (arch/x86_64/insn_isa.h). A
 // restored process is shown the CPU its snapshot recorded instead (restore_snapshot).
 static void configure_engine(LinuxEngineConfig *config, int restore) {
-    const char *engine = getenv("ELFRUN_ENGINE");
-    if (engine && (!strcmp(engine, "aot") || !strcmp(engine, "aot-wait")))
-        fprintf(stderr, "elfrun-linux: ELFRUN_ENGINE=%s: the AOT engine is retired; the shadow engine runs\n", engine);
-    else if (engine && *engine && strcmp(engine, "shadow"))
-        fail("ELFRUN_ENGINE must be shadow");
-    const char *message = x86_shadow_configure(getenv("ELFRUN_INSN_POLICY"), restore ? NULL : getenv("ELFRUN_CPU"),
+    const char *message = x86_shadow_configure(worker.spec->insn_policy,
+                                               restore ? NULL : worker.spec->cpu,
                                                &config->insn_policy, &worker.cpu);
     if (message) fail(message);
     show_cpu();
@@ -1306,28 +1444,19 @@ static void show_cpu(void) {
 
 // ---- Snapshots (core/snapshot/snapshot.h, refactor/11-snapshot.md) ----------------------------------------
 //
-// Taking one: a line "snapshot FILE" on the control FIFO (ELFRUN_CONTROL) stops every guest thread
-// where it reaches the kernel (kernel_signal_freeze; the threads park in handle_syscall and
-// safe_point), writes the snapshot to FILE.partial, renames it FILE once it is whole, and lets the
-// threads go on; "snapshot-exit FILE" ends the process instead, with status 0. A snapshot that
-// cannot be taken says why on stderr, and the process goes on. Restoring one: elfrun-linux
-// --restore FILE continues the process in this worker, with its pid and tids, and with the
-// worker's standard streams, root directory (ELFRUN_ROOT, and ELFRUN_ROOT_UPPER for an overlay
-// root, which the snapshot records as its layers) and host CPU in place of the ones it was taken
-// with.
+// Taking one: the command "snapshot" on the instance's control channel (core/instance/control.h,
+// `vmia snapshot NAME FILE`) stops every guest thread where it reaches the kernel
+// (kernel_signal_freeze; the threads park in handle_syscall and safe_point), sends the snapshot to
+// the client, which writes it to FILE.partial and renames it FILE once it is whole, and lets the
+// threads go on; "snapshot-exit" ends the process instead, with status 0, once the client has
+// published the file. A snapshot that cannot be taken says why to the client, and the process goes
+// on. Restoring one: `vmia restore FILE` continues the process in this worker, with its pid and
+// tids, and with the worker's standard streams, root directory (--root, and --upper for an
+// overlay root, which the snapshot records as its layers) and host CPU in place of the ones it
+// was taken with.
 
 // The instruction set the engines hold the guest to (X86InsnPolicy.isa), which a snapshot records.
 static GuestIsaPolicy guest_isa;
-
-static int write_all(void *context, const void *data, size_t size) {
-    int fd = *(const int *)context;
-    for (size_t done = 0; done < size;) {
-        ssize_t count = write(fd, (const char *)data + done, size - done);
-        if (count < 0 && errno != EINTR) return -errno;
-        if (count > 0) done += (size_t)count;
-    }
-    return 0;
-}
 
 static int untouched_pages(void *host, uint64_t start, uint64_t size, unsigned char *map) {
     (void)host;
@@ -1345,92 +1474,83 @@ static void thread_state(void *host, KernelTask *task, uint64_t *tls, uint64_t *
 // as one would while it stops them and writes the snapshot.
 static KernelTask control_task = {.process = &self.process};
 
-// Writes the snapshot of the process to `path`.partial, and renames it `path` once it is whole;
-// then lets the process go on, or ends it with `then_exit`.
-static void take_snapshot(const char *path, int then_exit) {
+// ControlHost.take: stops the process and writes its snapshot through `emit`.
+static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, const void *data, size_t size),
+                         void *context, char *message, size_t capacity) {
+    (void)host;
     if (kernel_camera_generation(self.process.instance)) {
-        fputs("elfrun-linux: no snapshot: unplug the camera before taking a snapshot\n", stderr);
-        return;
+        snprintf(message, capacity, "unplug the camera before taking a snapshot");
+        return -LINUX_EBUSY;
     }
-    char partial[KERNEL_PATH_MAX];
-    int fd = snprintf(partial, sizeof(partial), "%s.partial", path) < (int)sizeof(partial)
-                 ? open(partial, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600) : -1;
-    if (fd < 0) {
-        fprintf(stderr, "elfrun-linux: no snapshot: cannot create %s.partial: %s\n", path, strerror(errno));
-        return;
-    }
-    const char *same_cpu = getenv("ELFRUN_SNAPSHOT_SAME_CPU");
     MmSpace space = linux_memory_view(&self.space);
     KernelSnapshotSave save = {
         .process = &self.process, .files = &self.kernel_files, .memory = &space,
         .brk_start = self.space.brk_start, .brk = self.space.brk, .cpu = &worker.cpu,
-        .isa = &guest_isa, .same_cpu_only = same_cpu && !strcmp(same_cpu, "1"),
+        .isa = &guest_isa, .same_cpu_only = same_cpu,
         .proc = &worker.vfs.proc, .untouched = untouched_pages, .thread_state = thread_state};
     SnapshotWriter writer;
-    snapshot_writer_init(&writer, write_all, &fd);
+    snapshot_writer_init(&writer, emit, context);
     kernel_snapshot_freeze(&control_task);
     kernel_signal_receive_children(processes(), &self.process, NULL);
     int error = kernel_snapshot_capture(&control_task, &save, &writer);
     snapshot_writer_release(&writer);
-    if (!error && fsync(fd)) error = kernel_snapshot_fail(save.message, sizeof(save.message), -errno, "cannot write %s", partial);
-    close(fd);
-    if (!error && rename(partial, path))
-        error = kernel_snapshot_fail(save.message, sizeof(save.message), -errno, "cannot rename %s", partial);
-    if (error) {
-        unlink(partial);
-        fprintf(stderr, "elfrun-linux: no snapshot: %s\n", save.message);
-    } else if (then_exit) {
-        _exit(0);
-    }
+    if (error) snprintf(message, capacity, "%s", save.message);
+    return error;
+}
+
+// ControlHost.resume: lets the stopped process go on, or ends it once its snapshot is published.
+static void resume_snapshot(void *host, int end) {
+    (void)host;
+    if (end) _exit(0);
     kernel_snapshot_resume(&control_task);
 }
 
-// The control thread: reads commands from the FIFO, one a line. It takes no signal: the guest's go
-// to its own threads.
-// It reads with read(), not stdio: a fork flushes every stdio stream (linux_process_fork), and would wait
-// for one this thread sleeps reading from.
+static int other_command(void *host, const char *command, char *message, size_t capacity) {
+    (void)host;
+    int attach = !strcmp(command, "camera-attach");
+    if (!attach && strcmp(command, "camera-detach")) return -LINUX_EINVAL;
+    int error = kernel_camera_set(self.process.instance, attach);
+    if (error) snprintf(message, capacity, "cannot %s the simulated camera: %s", attach ? "attach" : "detach", strerror(-error));
+    return error;
+}
+
+// The control thread: carries out the commands of the instance's control channel that the broker
+// hands this process, the first of the instance, one at a time (`stop` the broker carries out
+// itself). It takes no signal: the guest's go to its own threads.
 static void *control_main(void *argument) {
-    int fd = (int)(intptr_t)argument;
+    int pair = (int)(intptr_t)argument;
     kernel_current = &control_task; // what the waits it makes let go of (HostThread.wait_signal)
-    char line[KERNEL_PATH_MAX + 32];
-    size_t used = 0;
+    static const ControlHost host = {take_snapshot, resume_snapshot, NULL, other_command, NULL};
     for (;;) {
-        ssize_t count = read(fd, line + used, sizeof(line) - 1 - used);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return NULL;
-        used += (size_t)count;
-        char *end;
-        while ((end = memchr(line, '\n', used))) {
-            *end = 0;
-            if (!strncmp(line, "snapshot ", 9)) take_snapshot(line + 9, 0);
-            else if (!strncmp(line, "snapshot-exit ", 14)) take_snapshot(line + 14, 1);
-            else if (!strcmp(line, "camera-attach") || !strcmp(line, "camera-detach")) {
-                bool present = !strcmp(line, "camera-attach");
-                int error = kernel_camera_set(self.process.instance, present);
-                if (error) fprintf(stderr, "elfrun-linux: cannot %s simulated camera: %s\n",
-                                   present ? "attach" : "detach", strerror(-error));
-            }
-            else if (*line) fprintf(stderr, "elfrun-linux: unknown control command: %s\n", line);
-            used -= (size_t)(end + 1 - line);
-            memmove(line, end + 1, used);
-        }
-        if (used == sizeof(line) - 1) used = 0; // a line longer than any command
+        int client;
+        char line[CONTROL_LINE_BYTES];
+        if (linux_control_take(pair, &client, line)) return NULL;
+        ControlStream stream = linux_control_stream(&client);
+        kernel_control_serve_command(&stream, line, &host);
+        close(client);
     }
 }
 
-// ELFRUN_CONTROL names the control FIFO, which the worker makes when it is not there.
+// An instance with a name takes the name before it has any process: the broker answers at it
+// (host/linux/broker.h).
+static void take_name(void) {
+    const RunSpec *spec = worker.spec;
+    worker.control_name = (LinuxControlName){.listener = -1, .directory = -1};
+    if (!spec->name) return;
+    char message[256];
+    if (linux_control_listen(spec->state_dir, spec->name, &worker.control_name, message, sizeof(message)))
+        fail_setting("--name", message);
+}
+
+// The instance's first process takes the commands the broker hands it.
 static void start_control(void) {
-    const char *path = getenv("ELFRUN_CONTROL");
-    if (!path || !*path) return;
-    if (mkfifo(path, 0600) && errno != EEXIST) fail("cannot make the control FIFO (ELFRUN_CONTROL)");
-    // Open for writing too, so that the FIFO never reads as ended between two writers.
-    int fd = open(path, O_RDWR | O_CLOEXEC);
-    if (fd < 0) fail("cannot open the control FIFO (ELFRUN_CONTROL)");
+    int pair = linux_broker_control();
+    if (pair < 0) return;
     sigset_t all, previous;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &previous);
     pthread_t thread;
-    int error = pthread_create(&thread, NULL, control_main, (void *)(intptr_t)fd);
+    int error = pthread_create(&thread, NULL, control_main, (void *)(intptr_t)pair);
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
     if (error) fail("cannot start the control thread");
     pthread_detach(thread);
@@ -1467,17 +1587,19 @@ static int restore_thread(KernelSnapshotRestore *restore, const KernelSnapshotTh
 }
 
 // Restores the snapshot at `path` into the empty process, and shows and holds the guest to the CPU
-// it recorded. ELFRUN_SNAPSHOT_REMAP lists the mounts that stand for the snapshot's whatever they
-// are (KernelSnapshotRestore.remap).
+// it recorded. --remap names the mounts that stand for the snapshot's whatever they are
+// (KernelSnapshotRestore.remap, which takes them as one list separated by commas).
 static void restore_snapshot(const char *path, X86InsnPolicy *policy) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     struct stat status;
     void *data = fd < 0 || fstat(fd, &status) || !status.st_size ? MAP_FAILED :
         mmap(NULL, (size_t)status.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (data == MAP_FAILED) {
-        fprintf(stderr, "elfrun-linux: cannot read %s\n", path);
+        fprintf(stderr, "vmia: cannot read %s\n", path);
         _exit(EXIT_WORKER_FAILURE);
     }
+    char *remap;
+    if (run_spec_remap(worker.spec, &remap)) fail("cannot allocate the remapped mounts");
     GuestCpuModel host;
     if (guest_cpu_host(GUEST_X86_64, &host)) fail("cannot read the host CPU's features");
     MmSpace space = linux_memory_view(&self.space);
@@ -1487,7 +1609,7 @@ static void restore_snapshot(const char *path, X86InsnPolicy *policy) {
         .translator = &x86_isa_translator,
         .host_kinds = host_file_snapshot_kinds,
         .host_kind_count = sizeof(host_file_snapshot_kinds) / sizeof(host_file_snapshot_kinds[0]),
-        .remap = getenv("ELFRUN_SNAPSHOT_REMAP"), .thread = restore_thread};
+        .remap = remap, .thread = restore_thread};
     int error = kernel_snapshot_restore(&restore, data, (size_t)status.st_size);
     if (!error && !restoring.count) error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EINVAL,
                                                                  "the snapshot has no thread");
@@ -1496,10 +1618,11 @@ static void restore_snapshot(const char *path, X86InsnPolicy *policy) {
         x86_insn_policy_set_cpu(policy, &worker.cpu, &restore.isa);
     }
     if (error) {
-        fprintf(stderr, "elfrun-linux: cannot restore %s: %s\n", path, restore.message);
+        fprintf(stderr, "vmia: cannot restore %s: %s\n", path, restore.message);
         _exit(EXIT_WORKER_FAILURE);
     }
     kernel_snapshot_restore_release(&restore);
+    free(remap);
     munmap(data, (size_t)status.st_size);
     close(fd);
     self.space.brk_start = restore.brk_start;
@@ -1579,17 +1702,65 @@ static const LinuxSignalsHost signals_host = {.process = &self.process,
                                               .thread = task_guest,
                                               .receive_child_signals = receive_child_signals};
 
-int main(int argc, char **argv) {
-    int restore = argc == 3 && !strcmp(argv[1], "--restore");
-    if (argc < 2 || (!restore && argv[1][0] == '-' && argv[1][1] == '-')) {
-        fprintf(stderr, "usage: elfrun-linux PROGRAM [ARG...]\n       elfrun-linux --restore SNAPSHOT\n");
-        return 2;
-    }
-    linux_trace_set_mask(linux_trace_parse_env(getenv("ELFRUN_TRACE")));
+const DebugOptionInfo linux_worker_debug_options[] = {
+    {"test-hooks", NULL, "for tests: the guest may ask for a descriptor's host handle"},
+    {NULL, NULL, NULL},
+};
+
+const DebugOptionInfo *const instance_debug_options[] = {
+    x86_shadow_debug_options, linux_shadow_debug_options, linux_syscall_filter_debug_options,
+    host_file_debug_options,  linux_worker_debug_options, NULL,
+};
+
+static const char *const sandboxes[] = {"none", NULL};
+const RunHost instance_host = {
+    .platform = "linux/amd64", .sandboxes = sandboxes, .cache_policy = true, .publish = true,
+};
+
+int instance_list_devices(void) {
+    fputs("vmia: this host has no devices to choose from\n", stderr);
+    return INSTANCE_FAILED;
+}
+
+const char *instance_default_state_dir(char *buffer, size_t size) {
+    const char *home = getenv("HOME");
+    return home && *home == '/' && snprintf(buffer, size, "%s/.vmia", home) < (int)size ? buffer : NULL;
+}
+
+typedef struct {
+    void (*each)(void *context, const InstanceListed *listed);
+    void *context;
+} Listing;
+
+static void list_one(void *context, const LinuxControlListed *listed) {
+    const Listing *listing = context;
+    listing->each(listing->context, &(InstanceListed){.name = listed->name, .pid = listed->pid});
+}
+
+int instance_list(const char *state_dir, void (*each)(void *context, const InstanceListed *listed), void *context) {
+    Listing listing = {each, context};
+    return linux_control_list(state_dir, list_one, &listing) ? CONTROL_BROKEN : CONTROL_OK;
+}
+
+int instance_request(const char *state_dir, const char *name, const char *command, const char *file, char *message,
+                     size_t capacity) {
+    return linux_control_request(state_dir, name, command, file, message, capacity);
+}
+
+// Where the translations of this user's programs are kept between instances
+// (refactor/30-persistent-translations.md), into `out`; NULL for none.
+static const char *translation_cache(const RunSpec *spec, char *out, size_t size) {
+    if (!spec->state_dir || debug_option("no-translation-cache")) return NULL;
+    return snprintf(out, size, "%s/cache/translations", spec->state_dir) < (int)size ? out : NULL;
+}
+
+int instance_run(const RunSpec *spec) {
+    int restore = spec->restore != NULL;
+    worker.spec = spec;
+    linux_trace_set_mask(linux_trace_parse_env(run_spec_trace(spec)));
     // Who the guest's first process is (--user), and whether execve honors set-ID bits; a restore
     // takes both from its snapshot instead (kernel_cred_adopt).
-    if (kernel_identity_setup(getenv("ELFRUN_USER"), getenv("ELFRUN_ALLOW_SETUID")))
-        fail("ELFRUN_USER is not UID or UID:GID");
+    if (kernel_identity_setup(spec->user, spec->allow_setuid ? "1" : NULL)) fail_setting("--user", "is not UID or UID:GID");
     // The window lies below every host mapping. It does not under Linux's legacy layout (an
     // unlimited stack rlimit), which maps libraries bottom-up from a third of the address space.
     if (lowest_mapping() < MM_ARENA_END) fail("the worker must be a position-independent executable loaded above the guest arena");
@@ -1616,6 +1787,7 @@ int main(int argc, char **argv) {
         linux_memory_init(&self.space, guest_abi_x86_64.page_size, GUEST_BASE, guest_abi_x86_64.task_size,
                           MM_ARENA_END, &self.process.locks.mm);
     }
+    take_name();
     open_instance();
     self.main_thread.task = (KernelTask){.process = &self.process};
     // A restored process has the pid and tids its snapshot recorded (restore_snapshot).
@@ -1624,9 +1796,8 @@ int main(int argc, char **argv) {
     linux_signals_init(&signals_host);
     linux_signals_inherit(&self.process);
     // The instance's first process publishes its ports, before any fork.
-    publish_ports(getenv("ELFRUN_PUBLISH"));
-    const char *test_hooks = getenv("ELFRUN_TEST_HOOKS");
-    worker.test_hooks = test_hooks && !strcmp(test_hooks, "1");
+    publish_ports(&spec->publish);
+    worker.test_hooks = debug_option("test-hooks") != NULL;
 
     // Setting up the process takes no lock: no other thread runs yet, and without a current task
     // (kernel_current) the block hooks have nothing to let go of.
@@ -1639,6 +1810,10 @@ int main(int argc, char **argv) {
         .handler = handle_syscall,
         .safe_point = safe_point,
         .sent_signal = linux_signals_catch,
+        .code_share = &worker.instance.shared->code_share,
+        .code_share_area = &worker.instance.shared->code_share_area,
+        .processes = &worker.instance.processes,
+        .instance = &worker.instance.instance,
     };
     configure_engine(&config, restore);
     GuestVdsoCounter counter = x86_shadow_vdso_counter(&config.insn_policy, NULL, host_keeps_time_on_tsc());
@@ -1647,10 +1822,16 @@ int main(int argc, char **argv) {
     // give it), which the zygote's workers close: the zygote is forked, and a worker it starts goes
     // on from here.
     if (!restore) install_standard_streams();
+    // The banks the instance's processes share translations in, before anything forks (not for a
+    // restored process, whose memory may need their addresses).
+    char cache[KERNEL_PATH_MAX];
+    const LinuxShadowShare share = {.cache_directory = translation_cache(spec, cache, sizeof(cache)),
+                                    .root = spec->root.host};
+    if (!restore) linux_shadow_share_reserve(spec->argv.items[0], &share, &worker.instance.shared->code_share_area);
     const LinuxZygoteStart *started = linux_zygote_start(processes(), zygote_fork);
     if (started) restore = 0;
     if (restore) {
-        restore_snapshot(argv[2], &config.insn_policy);
+        restore_snapshot(spec->restore, &config.insn_policy);
         keep_shared_memory();
         guest_isa = config.insn_policy.isa;
         worker.engine = start_engine(&config);
@@ -1664,20 +1845,24 @@ int main(int argc, char **argv) {
     if (started) {
         start_record(started, &program);
     } else {
-        size_t envc = 0;
-        while (environ[envc]) ++envc;
-        int error = kernel_exec_open(&self.kernel_files, argv[1], (size_t)argc - 1, argv + 1, envc, environ,
-                                     &current_program.program.exec);
+        const char *path = spec->argv.items[0];
+        RunStrings environment;
+        if (run_spec_environment(spec, environ, &environment)) fail("cannot allocate the guest's environment");
+        // The guest starts in the directory the caller is in when the root is the host's own.
+        if (spec->cwd && kernel_files_chdir(&self.kernel_files, spec->cwd)) fail_setting("-w", "is not a directory of the guest");
+        int error = kernel_exec_open(&self.kernel_files, path, spec->argv.count, (char *const *)spec->argv.items,
+                                     environment.count, (char *const *)environment.items, &current_program.program.exec);
+        free(environment.items);
         if (!error) error = kernel_program_prepare(&self.kernel_files, GUEST_X86_64, &current_program.program);
         if (error) {
-            fprintf(stderr, "elfrun-linux: cannot run %s: %s\n", argv[1], strerror(-error));
+            fprintf(stderr, "vmia: cannot run %s: %s\n", path, strerror(-error));
             _exit(EXIT_WORKER_FAILURE);
         }
         kernel_process_show(&self.process, &current_program.program.exec);
         kernel_task_name_after(&self.main_thread.task, &current_program.program.exec);
         if ((error = linux_program_install(&self.space, &worker.instance.instance, &current_program,
                                            &worker.cpu_aux, &program))) {
-            fprintf(stderr, "elfrun-linux: cannot load %s: %s\n", argv[1], strerror(-error));
+            fprintf(stderr, "vmia: cannot load %s: %s\n", path, strerror(-error));
             _exit(EXIT_WORKER_FAILURE);
         }
     }
@@ -1689,7 +1874,7 @@ int main(int argc, char **argv) {
     receive_signals();
     if (kernel_ptable_needs_child_receiver(processes(), self.process.pid) && linux_signals_watch_children(&self.process))
         fail("cannot watch the worker's children");
-    // The control FIFO is the first worker's alone, as a host fork's child has no control thread.
+    // The control channel is the first worker's alone, as a host fork's child has no control thread.
     if (!started) start_control();
 
     run_thread(&self.main_thread, &program, NULL);

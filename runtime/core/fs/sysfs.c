@@ -262,7 +262,8 @@ static int net_listing(const char *path, const KernelNetInterface *device, uint6
 }
 
 static int sysfs_open(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
-                      KernelOpened *out) {
+                      const KernelNewOwner *owner, KernelOpened *out) {
+    (void)owner; // a file system that keeps no owners of its own
     (void)fs; (void)mode;
     char full[KERNEL_PATH_MAX];
     const KernelNetInterface *device;
@@ -457,7 +458,8 @@ int kernel_etc_identity_snapshot(void *source, KernelFsSnapshot *out) {
     return 0;
 }
 
-static int etc_open(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode, KernelOpened *out) {
+static int etc_open(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode, const KernelNewOwner *owner, KernelOpened *out) {
+    (void)owner; // a file system that keeps no owners of its own
     (void)fs; (void)mode;
     return open_entry(&kernel_etc_defaults_ops, etc_entries, ETC_COUNT, LINUX_TMPFS_MAGIC, dir, path, kflags, out);
 }
@@ -578,7 +580,8 @@ static int syscall_format(const char *path, char text[2048], size_t *length, uin
 }
 
 static int tracefs_open(void *fs, KernelFsNode dir, const char *path, uint64_t flags, uint32_t mode,
-                        KernelOpened *out) {
+                        const KernelNewOwner *owner, KernelOpened *out) {
+    (void)owner; // a file system that keeps no owners of its own
     (void)fs; (void)mode;
     char full[KERNEL_PATH_MAX], text[2048];
     int error = kernel_generated_path(dir, path, full, sizeof(full));
@@ -645,4 +648,6 @@ const KernelFsOps kernel_tracefs_ops = {
     .open = tracefs_open, .stat = tracefs_stat, .statfs = tracefs_statfs,
     .node_of = tracefs_node_of, .describe = kernel_generated_describe,
     .node_release = kernel_generated_node_release, .snapshot = tracefs_snapshot,
+    // Stateless: every file is made from the system call table as it is opened.
+    .concurrent = 1,
 };

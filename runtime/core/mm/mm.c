@@ -347,27 +347,27 @@ static uint64_t lead_of(unsigned permissions, uint64_t offset) {
     return permissions & GUEST_SHARED ? offset & (MM_GRANULE - 1) : 0;
 }
 
-// ---- The part of the window the host shares (MmSpace.shared_low) ----------------------------------
+// ---- The parts of the window the host shares (MmSpace.shared_high, shared_low) --------------------
 
-// Whether [start, start + size) reaches into the part of the window where the host has memory too.
+// Whether [start, start + size) reaches into a part of the window where the host has memory too.
 static int reaches_shared(const MmSpace *space, uint64_t start, uint64_t size) {
-    return space->shared_low && start + size > space->shared_low;
+    return start < space->shared_high || (space->shared_low && start + size > space->shared_low);
 }
 
-// Calls `each` on every piece of [start, start + size) above shared_low that is (`owned`) or is not
-// the guest's, in address order, until it returns nonzero, which it returns. The main thread's
+// Calls `each` on every piece of [start, start + size) that is (`owned`) or is not the guest's, in
+// address order, within [from, to), until it returns nonzero, which it returns. The main thread's
 // stack counts as the guest's.
 typedef int (*MmPiece)(const MmSpace *space, uint64_t start, uint64_t size, void *context);
-static int each_shared_piece(const MmSpace *space, uint64_t start, uint64_t size, int owned, MmPiece each,
-                             void *context) {
+static int each_piece_within(const MmSpace *space, uint64_t start, uint64_t size, uint64_t from, uint64_t to,
+                             int owned, MmPiece each, void *context) {
     const GuestMemory *memory = space->memory;
-    uint64_t end = start + size, at = start > space->shared_low ? start : space->shared_low;
+    uint64_t end = start + size < to ? start + size : to, at = start > from ? start : from;
     while (at < end) {
         // The guest's mapping that ends past `at` and starts first: a region, or the stack.
         uint64_t next = end, next_end = end;
         for (size_t i = 0; i < memory->region_count; ++i) {
-            uint64_t from = memory->regions[i].start.value, to = from + memory->regions[i].size;
-            if (to > at && from < next) next = from, next_end = to;
+            uint64_t region = memory->regions[i].start.value, region_end = region + memory->regions[i].size;
+            if (region_end > at && region < next) next = region, next_end = region_end;
         }
         uint64_t stack = memory->stack.start.value, stack_end = stack + memory->stack.size;
         if (memory->stack.size && stack_end > at && stack < next) next = stack, next_end = stack_end;
@@ -380,6 +380,16 @@ static int each_shared_piece(const MmSpace *space, uint64_t start, uint64_t size
         at = next < end ? next_end : end;
     }
     return 0;
+}
+
+// The same over both shared parts: below shared_high, then from shared_low on.
+static int each_shared_piece(const MmSpace *space, uint64_t start, uint64_t size, int owned, MmPiece each,
+                             void *context) {
+    int error = space->shared_high
+        ? each_piece_within(space, start, size, space->low, space->shared_high, owned, each, context) : 0;
+    if (!error && space->shared_low)
+        error = each_piece_within(space, start, size, space->shared_low, UINT64_MAX, owned, each, context);
+    return error;
 }
 
 static int host_unmap_piece(const MmSpace *space, uint64_t start, uint64_t size, void *context) {
@@ -397,16 +407,27 @@ static int claim_piece(const MmSpace *space, uint64_t start, uint64_t size, void
     return error == -LINUX_EEXIST ? -LINUX_ENOMEM : error;
 }
 
-// Unmaps on the host what of [start, start + size) is the guest's: all of it below shared_low, and
-// above it the guest's own mappings only, never the host's memory between them.
-static int host_unmap_guest(const MmSpace *space, uint64_t start, uint64_t size) {
-    if (!reaches_shared(space, start, size)) return space->host->unmap(space, start, size);
-    int error = start < space->shared_low ? space->host->unmap(space, start, space->shared_low - start) : 0;
-    return error ? error : each_shared_piece(space, start, size, 1, host_unmap_piece, NULL);
+// Unmaps one range on the host, then from the region list: the host sees the list as it is
+// before this range goes (MmHost.unmap), the guest's other mappings in it included.
+static int unmap_piece(const MmSpace *space, uint64_t start, uint64_t size, void *context) {
+    (void)context;
+    int error = space->host->unmap(space, start, size);
+    return error ? error : mm_record_unmap(space->memory, start, size);
+}
+
+// Unmaps what of [start, start + size) is the guest's, on the host and from the region list: all
+// of it between the shared parts, and in them the guest's own mappings only, never the host's
+// memory between them, each mapping on its own so that the host sees the others gone.
+static int unmap_guest(const MmSpace *space, uint64_t start, uint64_t size) {
+    if (!reaches_shared(space, start, size)) return unmap_piece(space, start, size, NULL);
+    uint64_t end = start + size, alone = start > space->shared_high ? start : space->shared_high;
+    uint64_t alone_end = space->shared_low && space->shared_low < end ? space->shared_low : end;
+    int error = alone < alone_end ? unmap_piece(space, alone, alone_end - alone, NULL) : 0;
+    return error ? error : each_shared_piece(space, start, size, 1, unmap_piece, NULL);
 }
 
 // Before a mapping that replaces whatever is in [start, start + size) (MAP_FIXED, MREMAP_FIXED):
-// above shared_low, claims each piece the guest has nothing in, so the host's own memory is never
+// in the shared parts, claims each piece the guest has nothing in, so the host's own memory is never
 // replaced. 0, or the error with the pieces claimed before the one that failed given back.
 static int claim_unowned(const MmSpace *space, uint64_t start, uint64_t size) {
     if (!reaches_shared(space, start, size)) return 0;
@@ -573,10 +594,9 @@ int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *sou
 static int unmap_range(const MmSpace *space, uint64_t start, uint64_t size) {
     int stack = stack_overlap(space->memory, start, size);
     exec_invalidate(space->memory, start, (size_t)size);
-    int error = host_unmap_guest(space, start, size);
-    if (error) return error;
-    if (stack) space->memory->stack.size = 0;
-    return mm_record_unmap(space->memory, start, size);
+    int error = unmap_guest(space, start, size);
+    if (!error && stack) space->memory->stack.size = 0;
+    return error;
 }
 
 int mm_unmap(const MmSpace *space, uint64_t start, uint64_t length) {

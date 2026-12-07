@@ -256,6 +256,24 @@ void kernel_file_locks_release(const void *owner) {
     kernel_mutex_unlock(&table.lock);
 }
 
+static size_t add_held(KernelHeldLock *held, size_t capacity, size_t count, const KernelLockRecord *record) {
+    if (count < capacity)
+        held[count] = (KernelHeldLock){.kind = record->kind, .write = record->write, .start = record->start,
+                                       .end = record->end};
+    return count + 1;
+}
+
+size_t kernel_file_locks_held(const void *owner, KernelHeldLock *held, size_t capacity) {
+    if (!atomic_load_explicit(&table.count, memory_order_acquire)) return 0;
+    size_t count = 0;
+    kernel_mutex_lock(&table.lock);
+    for (size_t i = 0; i < table.used; ++i)
+        if (table.records[i].kind != KERNEL_LOCK_POSIX && table.records[i].owner == (uint64_t)(uintptr_t)owner)
+            count = add_held(held, capacity, count, &table.records[i]);
+    kernel_mutex_unlock(&table.lock);
+    return count;
+}
+
 // Follow a bounded chain of POSIX owners, as Linux does. Resolve each wait against the current
 // lock set so an unlock or range change cannot leave a stale dependency before the waiter wakes.
 static int posix_lock_cycle(const KernelInstanceLocks *locks, size_t used, const KernelLockRecord *request,
@@ -412,4 +430,23 @@ void kernel_file_locks_close_fd(GuestFdTable *table, const GuestFdResource *reso
     KernelStat stat;
     if (!ops->stat(resource->metadata, &stat))
         kernel_instance_file_locks_close(instance, (KernelFileId){stat.dev, stat.ino}, ops->lock_namespace, owner);
+}
+
+size_t kernel_instance_file_locks_held(Instance *instance, KernelFileId file, KernelLockNamespace lock_namespace,
+                                       uint64_t description, int32_t posix_owner, KernelHeldLock *held,
+                                       size_t capacity) {
+    KernelInstanceLocks *locks = instance ? instance->file_locks : NULL;
+    if (!locks || !atomic_load(&locks->used)) return 0;
+    const KernelLockRecord on = {.file = file, .lock_namespace = (uint16_t)lock_namespace};
+    size_t count = 0;
+    kernel_ptable_lock_word(instance->processes, &locks->lock);
+    uint32_t used = atomic_load(&locks->used);
+    for (uint32_t i = 0; i < used; ++i) {
+        const KernelLockRecord *record = &locks->records[i];
+        int mine = record->kind == KERNEL_LOCK_POSIX ? posix_owner && record->owner == (uint64_t)posix_owner
+                                                     : record->owner == description;
+        if (mine && same_file(record, &on)) count = add_held(held, capacity, count, record);
+    }
+    kernel_ptable_unlock_word(&locks->lock);
+    return count;
 }

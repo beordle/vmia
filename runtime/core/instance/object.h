@@ -48,9 +48,10 @@ enum {
     KERNEL_OBJECT_EVENT = 6, // an eventfd, timerfd or epoll description, indexed in KernelSharedEvents
     KERNEL_OBJECT_FIFO_END = 7, // a pipe end's open description, indexed in KernelSharedFifos
     KERNEL_OBJECT_TMPFS_FIFO_END = 8, // a FIFO end with tmpfs inode and name references
-    KERNEL_OBJECT_IMAGE = 9, // a program image (core/mm/image.h): key[0] and key[1] are its slot and
+    KERNEL_OBJECT_IMAGE = 9, // a program image (core/task/image.h): key[0] and key[1] are its slot and
                              // the slot's generation; a private mapping's pages started as it
     KERNEL_OBJECT_NETLINK = 10, // a netlink socket's open description, indexed in KernelNetlinkShared
+    KERNEL_OBJECT_HOST_FIFO_END = 11, // a FIFO end of a marker file in a host directory (core/fs/hostfs.h)
 };
 
 typedef struct {
@@ -90,6 +91,10 @@ typedef struct {
     uint8_t opened;    // the process owns this object independently of its receipts
     uint8_t writable_mapping; // at least one view of this tmpfs inode may be writable
     uint8_t local_only;       // this process has private state for the object
+    // System V shared memory attaches (core/ipc/sysvipc.h) among this process's mappings of the
+    // object: shm_nattch is the sum over its holds. A fork child's hold starts with its parent's;
+    // they go with the hold (the last mapping unmapped, an exec, the process's end).
+    uint32_t attaches;
 } KernelObjectHold;
 
 // In the instance's shared memory (core/instance/instance.h). Formatted by kernel_object_table_format.
@@ -172,5 +177,13 @@ void kernel_objects_forget(GuestMemory *memory);
 void kernel_object_mapping_added(const GuestMemory *memory, KernelObjectId id, unsigned permissions);
 // Refreshes the mapping's capabilities after an unmap, or drops the process hold when no region names it.
 void kernel_objects_unlisted(GuestMemory *memory, KernelObjectId id);
+// This process's hold of `id` counts `delta` more System V attaches (shmat 1, shmdt -1). Nothing
+// when it holds no such object.
+void kernel_object_attach(KernelObjects *view, KernelObjectId id, int delta);
+// Process `from`'s holds are process `to`'s: what a restore held before it knew the pid the
+// snapshot gives the process (core/snapshot/snapshot.c, restore_process_table).
+void kernel_objects_rename_holder(KernelObjects *view, int32_t from, int32_t to);
+// The System V attaches of `id` in every process (shm_nattch).
+uint64_t kernel_object_attaches(KernelObjects *view, KernelObjectId id);
 
 #endif

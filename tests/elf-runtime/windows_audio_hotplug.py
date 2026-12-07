@@ -2,6 +2,7 @@
 """Exercise host audio hotplug or endpoint switching with one Alpine GStreamer app."""
 
 import argparse
+import os
 from pathlib import Path
 import re
 import shutil
@@ -15,11 +16,11 @@ from usb_camera import await_output, finish
 MONO_BYTES_PER_SECOND = 48000 * 2
 PCM_WINDOW = MONO_BYTES_PER_SECOND // 3
 ROUTE = re.compile(
-    r"elfrun audio: route=(\w+) played_bytes=(\d+) captured_bytes=(\d+) "
+    r"vmia audio: route=(\w+) played_bytes=(\d+) captured_bytes=(\d+) "
     r"discarded_bytes=(\d+) silence_bytes=(\d+)"
 )
 OPENED = re.compile(
-    r"elfrun audio: opened direction=(\w+) id=(.+?) index=(?:\d+|mapper) played_bytes=(\d+) captured_bytes=(\d+)"
+    r"vmia audio: opened direction=(\w+) id=(.+?) index=(?:\d+|mapper) played_bytes=(\d+) captured_bytes=(\d+)"
 )
 
 
@@ -53,7 +54,7 @@ def stream_ids(out, phase):
 
 
 def selected_endpoints(command, out, output, input_device):
-    listing = subprocess.check_output([*command, "audio", "devices"], timeout=30).decode()
+    listing = subprocess.check_output([*command, "device", "list"], timeout=30).decode()
     (out / "devices.tsv").write_text(listing)
     devices = [line.split("\t") for line in listing.splitlines()[1:]]
     result = {}
@@ -70,7 +71,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("worker", type=Path)
     parser.add_argument("rootfs", type=Path, help="Alpine rootfs pack with PulseAudio and GStreamer")
-    parser.add_argument("busybox", type=Path, help="file containing the pack's x86-64 BusyBox ELF")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--wine", type=Path)
     parser.add_argument("--bottle", help="CrossOver bottle")
@@ -92,18 +92,21 @@ def main():
     if args.bottle:
         command += ["--bottle", args.bottle]
     command.append(windows_path(args.worker))
-    control = "vmia-audio-" + uuid.uuid4().hex
+    name = "audio-" + uuid.uuid4().hex[:12]
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
+    # The instance's name lives in a state directory of this run's own.
+    (out / "home").mkdir()
+    os.environ["VMIA_HOME"] = windows_path(out / "home")
     selected = selected_endpoints(command, out, args.select_output, args.select_input) if args.select_output else None
     shutil.copyfile(Path(__file__).parent / "fixtures/windows_audio_hotplug.sh", out / "audio-hotplug.sh")
     log = out / "guest.log"
     capture = out / "capture.raw"
     with log.open("wb") as stream:
         guest = subprocess.Popen(
-            [*command, "run", "--cpu=x86-64-v2", "--env-clear", "--env", "PATH=/bin:/usr/bin:/sbin:/usr/sbin",
-             "--audio", "--stats", "--control", control, "--mount", f"/qa={windows_path(out)}",
-             "--rootfs", windows_path(args.rootfs), "--argv0", "sh", windows_path(args.busybox),
+            [*command, "run", "--name", name, "--cpu", "x86-64-v2", "-e", "PATH=/bin:/usr/bin:/sbin:/usr/sbin",
+             "--audio", "--debug", "shadow-stats", "-v", f"{windows_path(out)}:/qa",
+             "--root", windows_path(args.rootfs), "/bin/sh",
              "/qa/audio-hotplug.sh", args.service, args.plugin_path],
             stdin=subprocess.PIPE, stdout=stream, stderr=subprocess.STDOUT,
         )
@@ -114,21 +117,21 @@ def main():
         await_output(guest, log, f"gst: {phase} pid=", timeout=45)
 
     def change(action):
-        subprocess.run([*command, "control", control, f"audio-{action}"], check=True, timeout=30)
-        await_output(guest, log, f"elfrun audio: route={action}ed")
+        subprocess.run([*command, "device", name, f"audio-{action}"], check=True, timeout=30)
+        await_output(guest, log, f"vmia audio: route={action}ed")
 
     try:
         await_output(guest, log, "gst: start pid=", timeout=90)
         before = await_capture(guest, log, capture, 0, silent=False)
         checkpoint("before")
         if selected:
-            invalid = subprocess.run([*command, "control", control, "audio-select", "output", "missing-endpoint"],
+            invalid = subprocess.run([*command, "device", name, "audio-select", "output", "missing-endpoint"],
                                      capture_output=True, timeout=30)
             assert invalid.returncode == 1, invalid
             for direction, endpoint in selected.items():
-                subprocess.run([*command, "control", control, "audio-select", direction, endpoint],
+                subprocess.run([*command, "device", name, "audio-select", direction, endpoint],
                                check=True, timeout=30)
-                await_output(guest, log, f"elfrun audio: opened direction={direction} id={endpoint} index=")
+                await_output(guest, log, f"vmia audio: opened direction={direction} id={endpoint} index=")
                 # Allow any samples already queued on the old route to reach the guest.
                 after = await_capture(guest, log, capture, capture_size(capture) + MONO_BYTES_PER_SECOND,
                                       silent=False)
@@ -144,7 +147,7 @@ def main():
         pids = re.findall(r"gst: (?:start|before|after) pid=(\d+)", output)
         assert len(pids) == 3 and len(set(pids)) == 1, pids
         assert stream_ids(out, "before") == stream_ids(out, "after")
-        final = re.search(r"elfrun audio: played_bytes=(\d+) captured_bytes=(\d+)", output)
+        final = re.search(r"vmia audio: played_bytes=(\d+) captured_bytes=(\d+)", output)
         assert final, output
         print(f"same GStreamer PID {pids[0]} and PulseAudio streams {stream_ids(out, 'after')}")
         if selected:

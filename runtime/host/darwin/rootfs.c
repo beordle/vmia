@@ -87,17 +87,36 @@ int rootfs_check_node(const Rootfs *fs, RootfsNode node) {
     return dir_fs_ops.describe(mount_fs(fs, node), fs_node(fs, node), inside, sizeof(inside));
 }
 
-// Opens `path` below `node` for the worker. The launcher answers one request at a time, so a FIFO
-// opens without waiting for its other end; the worker sets the open file's flags as the guest
-// asked. Devices and sockets in a guest's directory are not the host's to hand out.
-static int open_entry(const Rootfs *fs, const RootfsRequest *request, int *file) {
+// A whole path's result (KernelFsOps.open_whole, stat_whole) as the reply carries it.
+static int whole_reply(int result, const KernelFsLink *link, RootfsReply *reply) {
+    if (result != KERNEL_FS_WALK && result != KERNEL_FS_LINK) return result;
+    reply->outcome = result;
+    if (result == KERNEL_FS_LINK) memcpy(reply->path, link->target, link->length + 1);
+    return 0;
+}
+
+// Opens `path` below `node` for the worker (ROOTFS_OPEN, or ROOTFS_OPEN_WHOLE in one call). The
+// launcher answers one request at a time, so a FIFO opens without waiting for its other end; the
+// worker sets the open file's flags as the guest asked. Devices and sockets in a guest's directory
+// are not the host's to hand out.
+static int open_entry(const Rootfs *fs, const RootfsRequest *request, RootfsReply *reply, int *file) {
     uint64_t kflags = request->flags;
-    if (!fs->mounts[request->nodes[0].mount].writable &&
+    RootfsNode node = request->nodes[0];
+    if (!fs->mounts[node.mount].writable &&
         ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY || (kflags & (KOPEN_CREAT | KOPEN_TRUNC))))
         return -LINUX_EROFS;
     KernelOpened opened;
-    int error = dir_fs_ops.open(mount_fs(fs, request->nodes[0]), fs_node(fs, request->nodes[0]), request->paths[0],
-                                kflags | KOPEN_NONBLOCK, request->mode, &opened);
+    int error;
+    if (request->query == ROOTFS_OPEN_WHOLE) {
+        KernelFsLink link;
+        error = !dir_fs_ops.open_whole ? KERNEL_FS_WALK
+                                       : dir_fs_ops.open_whole(mount_fs(fs, node), fs_node(fs, node), request->paths[0],
+                                                               kflags | KOPEN_NONBLOCK, &opened, &link);
+        if (error == KERNEL_FS_WALK || error == KERNEL_FS_LINK) return whole_reply(error, &link, reply);
+    } else {
+        error = dir_fs_ops.open(mount_fs(fs, node), fs_node(fs, node), request->paths[0], kflags | KOPEN_NONBLOCK,
+                                request->mode, NULL, &opened);
+    }
     if (error) return error;
     int fd = host_file_fd(&opened.resource);
     struct stat status;
@@ -112,7 +131,7 @@ static int open_entry(const Rootfs *fs, const RootfsRequest *request, int *file)
 // offsets are the records' positions in it: the sandbox keeps the worker from listing a directory.
 static int list_entries(const Rootfs *fs, RootfsNode node, int *file) {
     KernelOpened opened;
-    int error = dir_fs_ops.open(mount_fs(fs, node), fs_node(fs, node), "", KOPEN_RDONLY | KOPEN_DIRECTORY, 0, &opened);
+    int error = dir_fs_ops.open(mount_fs(fs, node), fs_node(fs, node), "", KOPEN_RDONLY | KOPEN_DIRECTORY, 0, NULL, &opened);
     if (error) return error;
     FILE *output = tmpfile();
     if (!output) error = failure();
@@ -150,8 +169,15 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
     const char *path = request->paths[0];
     int nonzero = request->flags != 0;
     switch (request->query) {
-    case ROOTFS_OPEN: return open_entry(fs, request, file);
+    case ROOTFS_OPEN:
+    case ROOTFS_OPEN_WHOLE: return open_entry(fs, request, reply, file);
     case ROOTFS_STAT: return dir_fs_ops.stat(dir, at, path, nonzero, &reply->stat);
+    case ROOTFS_STAT_WHOLE: {
+        KernelFsLink link;
+        int result = !dir_fs_ops.stat_whole ? KERNEL_FS_WALK
+                                            : dir_fs_ops.stat_whole(dir, at, path, nonzero, &reply->stat, &link);
+        return whole_reply(result, &link, reply);
+    }
     case ROOTFS_STATFS: return dir_fs_ops.statfs(dir, at, path, &reply->statfs);
     case ROOTFS_READLINK: {
         int64_t length = dir_fs_ops.readlink(dir, at, path, reply->path, sizeof(reply->path) - 1);
@@ -160,14 +186,23 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
         return 0;
     }
     case ROOTFS_DESCRIBE: return dir_fs_ops.describe(dir, at, reply->path, sizeof(reply->path));
+    case ROOTFS_RECORD_READ:
+    case ROOTFS_RECORD_FD: {
+        int has = request->query == ROOTFS_RECORD_FD
+                      ? (node.fd < 0 ? -LINUX_EBADF : host_owner_read_at(node.fd, ".", &reply->record.owner))
+                      : dir_fs_hostfs.read_record(dir, at, path, &reply->record.owner);
+        if (has < 0) return has;
+        reply->record.has = has;
+        return 0;
+    }
     case ROOTFS_LIST: return list_entries(fs, node, file);
     default: break;
     }
     // The rest change the mount.
     if (!fs->mounts[node.mount].writable) return -LINUX_EROFS;
     switch (request->query) {
-    case ROOTFS_MKDIR: return dir_fs_ops.mkdir(dir, at, path, request->mode);
-    case ROOTFS_MKNOD: return dir_fs_ops.mknod(dir, at, path, request->mode, 0);
+    case ROOTFS_MKDIR: return dir_fs_ops.mkdir(dir, at, path, request->mode, NULL);
+    case ROOTFS_MKNOD: return dir_fs_ops.mknod(dir, at, path, request->mode, 0, NULL);
     case ROOTFS_UNLINK: return dir_fs_ops.unlink(dir, at, path, nonzero);
     case ROOTFS_RENAME:
     case ROOTFS_LINK: {
@@ -177,8 +212,26 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
             ? dir_fs_ops.rename(dir, at, path, fs_node(fs, to), request->paths[1], (unsigned)request->flags)
             : dir_fs_ops.link(dir, at, path, fs_node(fs, to), request->paths[1], nonzero);
     }
-    case ROOTFS_SYMLINK: return dir_fs_ops.symlink(dir, request->paths[1], at, path);
+    case ROOTFS_SYMLINK: return dir_fs_ops.symlink(dir, request->paths[1], at, path, NULL);
     case ROOTFS_CHMOD: return dir_fs_ops.chmod(dir, at, path, request->mode, nonzero);
+    case ROOTFS_CHOWN:
+        return dir_fs_ops.chown(dir, at, path, request->owner.uid, request->owner.gid, request->mode, nonzero);
+    case ROOTFS_RECORD_WRITE: return dir_fs_hostfs.write_record(dir, at, path, nonzero ? NULL : &request->owner);
+    case ROOTFS_CREATE: {
+        int directory = (request->mode & KERNEL_S_IFMT) == KERNEL_S_IFDIR;
+        KernelOpened opened = {0};
+        int result = dir_fs_hostfs.create(dir, at, path, request->mode, request->flags | KOPEN_NONBLOCK, &request->owner,
+                                          directory ? NULL : &opened, request->stage);
+        if (result == KERNEL_HOSTFS_STAGES) {
+            reply->outcome = result;
+            return 0;
+        }
+        if (result || directory) return result;
+        int fd = host_file_fd(&opened.resource);
+        if ((*file = fcntl(fd, F_DUPFD_CLOEXEC, 0)) < 0) result = failure();
+        guest_resource_close(opened.resource);
+        return result;
+    }
     case ROOTFS_TIMES: return dir_fs_ops.utimens(dir, at, path, request->times, nonzero);
     case ROOTFS_CHMOD_FD:
         if (node.fd < 0) return -LINUX_EBADF;
@@ -206,7 +259,7 @@ int rootfs_socket_key(const Rootfs *fs, RootfsNode node, const char *path, char 
     KernelOpened opened;
     const RootfsMount *mount = &fs->mounts[node.mount];
     int error = dir_fs_ops.open(mount_fs(fs, node), fs_node(fs, node), parent, KOPEN_RDONLY | KOPEN_DIRECTORY, 0,
-                                &opened);
+                                NULL, &opened);
     if (error) return rootfs_host_error(error);
     char inside[ROOTFS_PATH_MAX];
     error = dir_fs_ops.describe_file((void *)&mount->dir, &opened.resource, inside, sizeof(inside));

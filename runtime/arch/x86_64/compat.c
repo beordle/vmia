@@ -35,10 +35,11 @@ X86CompatKind x86_compat_kind(const X86Decoded *d) {
     case 0x60: return sixteen ? X86_COMPAT_INVALID : X86_COMPAT_PUSHA;
     case 0x61: return sixteen ? X86_COMPAT_INVALID : X86_COMPAT_POPA;
     case 0x68: case 0x6a: return sixteen ? X86_COMPAT_INVALID : X86_COMPAT_PUSH_IMM;
-    // The register forms of POP r/m (8F /0) and PUSH r/m (FF /6) are left to 58+r and 50+r, which
-    // assemblers use.
-    case 0x8f: return modrm_reg_field(d) == 0 && has_memory_operand(d) && !sixteen ? X86_COMPAT_POP_MEM
-                                                                                 : X86_COMPAT_INVALID;
+    // The register forms of POP r/m (8F /0) and PUSH r/m (FF /6) are POP and PUSH of the register
+    // (JITs such as V8's emit them): the emitter takes the register from ModRM.
+    case 0x8f:
+        if (modrm_reg_field(d) != 0 || sixteen) return X86_COMPAT_INVALID;
+        return has_memory_operand(d) ? X86_COMPAT_POP_MEM : X86_COMPAT_POP_REG;
     case 0x9c: return sixteen ? X86_COMPAT_INVALID : X86_COMPAT_PUSHF;
     case 0x9d: return sixteen ? X86_COMPAT_INVALID : X86_COMPAT_POPF;
     case 0xc8: return sixteen ? X86_COMPAT_INVALID : X86_COMPAT_ENTER; // the emitter emulates a nesting level
@@ -52,7 +53,8 @@ X86CompatKind x86_compat_kind(const X86Decoded *d) {
         case 2: return sixteen ? X86_COMPAT_INVALID : X86_COMPAT_CALL_RM;
         case 4: return sixteen ? X86_COMPAT_INVALID : X86_COMPAT_JMP_RM;
         case 6:
-            return has_memory_operand(d) && !sixteen ? X86_COMPAT_PUSH_MEM : X86_COMPAT_INVALID;
+            if (sixteen) return X86_COMPAT_INVALID;
+            return has_memory_operand(d) ? X86_COMPAT_PUSH_MEM : X86_COMPAT_PUSH_REG;
         default: return X86_COMPAT_PLAIN; // INC, DEC; /3 and /5 (far) are system instructions
         }
     default:

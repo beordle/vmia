@@ -234,6 +234,82 @@ X86_SYM(x86_64_shadow_direct_trampoline):
     add rsp, X86_CALL_SPACE
     jmp L_x86_restore_and_go
 
+// The way into the engine of a direct exit's stub and a trap exit's (shadow_emit.c,
+// emit_handover_stub): the stub lowers RSP past the guest's red zone and calls here through its
+// bank's stub, and its data follows the call, where the return address points: two 8-byte words for
+// a trap exit (the guest RIP, the trap info), for a direct exit the target and then the 4-byte
+// distance of the exit's rel32 from the data. Every other register and RFLAGS are the guest's.
+// They go on as the trampolines below want them (rax, rdx, scratch0/1/3) and at the guest's RSP;
+// what they keep meanwhile stays above RSP, where the host builds no exception frames.
+.macro x86_handover_load_state
+#ifdef __APPLE__
+    mov edx, dword ptr [rip + X86_SYM(x86_darwin_state_offset)]
+    mov rdx, gs:[rdx]                    // Darwin pthread TSD
+#else
+    mov rdx, gs:[X86_THREAD_BLOCK_SELF]
+    mov rdx, [rdx + X86_THREAD_BLOCK_STATE]
+#endif
+.endm
+
+// The same for translated code of a guest window, whose GS base is the window's (arch/x86_64/
+// window.h): the state is the host's thread-local at x86_window_state_offset from the FS base.
+.macro x86_handover_load_window_state
+    movsxd rdx, dword ptr [rip + X86_SYM(x86_window_state_offset)]
+    mov rdx, fs:[rdx]
+.endm
+
+.macro x86_exit_trampoline load
+    push rdx                             // guest rdx
+    push rax                             // guest rax
+    mov rax, [rsp + 16]                  // the stub's data
+    movsxd rdx, dword ptr [rax + 8]
+    lea rdx, [rax + rdx]                 // patch site
+    push rdx
+    mov rax, [rax]                       // target guest RIP
+    \load
+    pop qword ptr [rdx + X86_SCRATCH3]
+    pop qword ptr [rdx + X86_SCRATCH0]
+    pop qword ptr [rdx + X86_SCRATCH1]
+    lea rsp, [rsp + 136]                 // the return address and the red zone: the guest's RSP
+    jmp X86_SYM(x86_64_shadow_direct_trampoline)
+.endm
+
+.macro x86_trap_exit_trampoline load
+    push rdx                             // guest rdx
+    push rax                             // guest rax
+    mov rax, [rsp + 16]                  // the stub's data
+    push qword ptr [rax + 8]             // trap info
+    mov rax, [rax]                       // guest RIP
+    \load
+    pop qword ptr [rdx + X86_SCRATCH3]
+    pop qword ptr [rdx + X86_SCRATCH0]
+    pop qword ptr [rdx + X86_SCRATCH1]
+    lea rsp, [rsp + 136]
+    jmp X86_SYM(x86_64_shadow_trap_trampoline)
+.endm
+
+.p2align 4
+.globl X86_SYM(x86_64_shadow_exit_trampoline)
+X86_SYM(x86_64_shadow_exit_trampoline):
+    x86_exit_trampoline x86_handover_load_state
+
+.p2align 4
+.globl X86_SYM(x86_64_shadow_trap_exit_trampoline)
+X86_SYM(x86_64_shadow_trap_exit_trampoline):
+    x86_trap_exit_trampoline x86_handover_load_state
+
+#ifndef __APPLE__
+.p2align 4
+.globl X86_SYM(x86_64_shadow_exit_window_trampoline)
+X86_SYM(x86_64_shadow_exit_window_trampoline):
+    x86_exit_trampoline x86_handover_load_window_state
+
+.p2align 4
+.globl X86_SYM(x86_64_shadow_trap_exit_window_trampoline)
+X86_SYM(x86_64_shadow_trap_exit_window_trampoline):
+    x86_trap_exit_trampoline x86_handover_load_window_state
+#endif
+
 // An inline target site whose first target the engine has not learned yet (shadow_emit.c,
 // emit_learn_stub).
 // Entry contract (set up by the site's stub):

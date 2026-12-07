@@ -1,5 +1,6 @@
 #include "host/linux/process_table.h"
 #include "host/linux/host_process.h"
+#include "host/linux/leak_check.h"
 #include "host/linux/signals.h"
 #include "core/errno_map.h"
 #include "core/event/kernel_lock.h"
@@ -114,6 +115,7 @@ static void *reaper_main(void *argument) {
 static pid_t fork_host(KernelFiles *files) {
     fflush(NULL);
     pid_t pid = fork();
+    if (!pid) host_leak_forked(); // the calling thread is the child's only one
     if (pid > 0 && files) kernel_files_after_fork(files, 0);
     return pid;
 }

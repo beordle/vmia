@@ -1,18 +1,31 @@
 // A block the x86-64 translator (runtime/arch/x86_64/shadow_emit.c) translates ahead of time
 // (X86TranslateRequest.ahead_of_time): nothing writes its code once it is placed, so it has no
 // inline target site (whose learn stub goes to learn_tramp) and no exit stub that asks the engine
-// to link the exit (direct_tramp); its exits are still reported, for whoever lays the translations
-// out to link. The same block translated without it has both. Only the emitted code is inspected.
+// to link the exit (a call to exit_tramp); its exits are still reported, for whoever lays the
+// translations out to link. The same block translated without it has both. Only the emitted code
+// is inspected.
 
 #include "block_harness.h"
 
 // Where the code would jump for each trampoline: distinct, so a jump to one tells which.
-enum { DIRECT = 0x8000, LEARN = 0x8100, INDIRECT = 0x8200 };
+enum { DIRECT = 0x8000, LEARN = 0x8100, INDIRECT = 0x8200, EXIT = 0x8300, TRAP_EXIT = 0x8400 };
 
 // Whether the block's code holds a `jmp rel32` to `code + to`.
 static int jumps_to(const X86TranslateResult *result, size_t to) {
     for (size_t i = 0; i + 5 <= result->code_bytes; ++i) {
         if (result->code[i] != 0xe9) continue;
+        int32_t rel;
+        memcpy(&rel, result->code + i + 1, 4);
+        if ((int64_t)i + 5 + rel == (int64_t)to) return 1;
+    }
+    return 0;
+}
+
+// Whether the block's code holds a `call rel32` to `code + to` (an exit's stub, shadow_emit.c,
+// emit_handover_stub).
+static int calls_to(const X86TranslateResult *result, size_t to) {
+    for (size_t i = 0; i + 5 <= result->code_bytes; ++i) {
+        if (result->code[i] != 0xe8) continue;
         int32_t rel;
         memcpy(&rel, result->code + i + 1, 4);
         if ((int64_t)i + 5 + rel == (int64_t)to) return 1;
@@ -31,6 +44,8 @@ static void translate_block(const unsigned char *insns, size_t len, int ahead_of
         .syscall_tramp = (uintptr_t)code + INDIRECT,
         .trap_tramp = (uintptr_t)code + INDIRECT,
         .learn_tramp = (uintptr_t)code + LEARN,
+        .exit_tramp = (uintptr_t)code + EXIT,
+        .trap_exit_tramp = (uintptr_t)code + TRAP_EXIT,
         .table_slot = (uintptr_t)code + CODE_BYTES - 8,
         .shared_cells_slot = (uintptr_t)code + CODE_BYTES - 8,
         .cell_top = (uintptr_t)code + CODE_BYTES - 8,
@@ -48,8 +63,8 @@ static void check_direct_exits(void) {
     X86TranslateResult normal, aot;
     translate_block(jne, sizeof jne, 0, &normal);
     translate_block(jne, sizeof jne, 1, &aot);
-    CHECK(jumps_to(&normal, DIRECT));
-    CHECK(!jumps_to(&aot, DIRECT));
+    CHECK(calls_to(&normal, EXIT));
+    CHECK(!calls_to(&aot, EXIT));
     CHECK(jumps_to(&aot, INDIRECT));
     CHECK_EQ(aot.exit_count, normal.exit_count);
     CHECK_EQ(aot.exit_count, 2);
@@ -77,7 +92,7 @@ static void check_site(const unsigned char *insn, size_t len) {
     CHECK_EQ(aot.inline_learn_offset, 0);
     CHECK_EQ(aot.inline_link_offset, 0);
     CHECK(!jumps_to(&aot, LEARN));
-    CHECK(!jumps_to(&aot, DIRECT));
+    CHECK(!calls_to(&aot, EXIT));
     free(normal.code);
     free(aot.code);
 }

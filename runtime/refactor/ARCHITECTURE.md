@@ -85,6 +85,14 @@ flowchart LR
 - `core/vfs.c` 的内存 tmpfs 只有在不支持 `fork` 时才正确，所以 macOS 没有启用它，`/tmp` 走宿主挂载。
 - 将来 Windows 支持 `fork`、或者支持 Android 的 binder，都不需要改 kernel 层的对象模型，只需要让对应对象的后端换成实例级的实现。
 
+**fork 只带走调用线程。** 进程内存整份拷进子进程，线程只有调用 `fork` 的那一个。所以只有某个线程自己知道的东西——它栈帧上指着的堆块、它挂在队列上的等待者、它每线程的宿主资源——在子进程里没有主人。规则是：这类状态必须挂在一个子进程里仍有主人的地方。
+
+- 系统调用持有、可能跨睡眠的内存归任务（`core/task/call_memory.h`：`kernel_call_alloc` 等），没跟过来的线程的任务由 worker 的 `kernel_task_release` 收走。
+- 进程内对象的等待队列由对象的 `after_fork` 在子进程里清空（`kernel_wq_forked`）；`tests/core/test_scope.c` 要求有 `wait_queue` 的进程级表都有它。
+- 宿主侧每线程的资源由拥有它的模块登记，在 `pthread_atfork` 的子进程处理里放下（`host/posix/poll_wait.c` 的唤醒管道）。
+
+`tests/linux/fork_blocked.c` 让每种阻塞调用各占一个线程再 fork，check K 看子进程结束时是否有无主的块。
+
 ## 接口
 
 下面的签名是目标形态。类型名在各阶段第一次引入时创建，之后只增不改。
@@ -297,7 +305,8 @@ typedef struct Instance Instance;
 struct Instance {
     KernelProcessTable *processes;    // the process table (core/process_table.h)
     KernelUnix *unix_sockets;         // AF_UNIX socket（core/net/unix.h，14-unix-sockets.md），名字在实例的挂载里
-    // 待加入：signal_send（随 macOS 的远程实现），shared_object（随 7.3 的 SysV IPC）
+    // 待加入：signal_send（随 macOS 的远程实现）。SysV IPC 没有用 shared_object：它的记录在
+    // KernelInstanceShared.sysv（28-sysv-ipc.md）
 };
 ```
 

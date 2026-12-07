@@ -45,14 +45,17 @@ typedef struct {
     uint64_t expected;
 } Kind;
 
+// Exits are a call to a stub of the bank and their data (shadow_emit.c, emit_handover_stub): the
+// digests of every kind but ahead-of-time are those the translator without guest windows and without
+// ahead-of-time translation emits for the same requests.
 static Kind kinds[] = {
-    {"immutable", {.immutable = 1}, X86_TABLE_HASH_SWAP, 0x9a48baa2e4028f5au},
-    {"immutable-crc32c", {.immutable = 1}, X86_TABLE_HASH_CRC32C, 0x01169c7893152e16u},
-    {"mutable", {.immutable = 0}, X86_TABLE_HASH_SWAP, 0xe4ef4b6008068f38u},
+    {"immutable", {.immutable = 1}, X86_TABLE_HASH_SWAP, 0xc27af4c48d05266bu},
+    {"immutable-crc32c", {.immutable = 1}, X86_TABLE_HASH_CRC32C, 0x7853606f40553a1bu},
+    {"mutable", {.immutable = 0}, X86_TABLE_HASH_SWAP, 0x1a7e247b8bcf8b36u},
     {"windows", {.immutable = 1, .frames_on_stack = 1, .poll_safe_points = 1, .divert = 1}, X86_TABLE_HASH_SWAP,
-     0x837469fcbcca21c2u},
-    {"checked", {.immutable = 0, .check_source = 1}, X86_TABLE_HASH_SWAP, 0x16c9439249b2d406u},
-    {"ahead-of-time", {.immutable = 1, .ahead_of_time = 1}, X86_TABLE_HASH_SWAP, 0x7c7ff3c41346c4b8u},
+     0xd5b7a1b750066374u},
+    {"checked", {.immutable = 0, .check_source = 1}, X86_TABLE_HASH_SWAP, 0x9d6b90dfe0e20401u},
+    {"ahead-of-time", {.immutable = 1, .ahead_of_time = 1}, X86_TABLE_HASH_SWAP, 0x372cf5573b7efe48u},
 };
 
 static unsigned char source[SOURCE_BYTES];
@@ -81,6 +84,8 @@ int main(void) {
             req.syscall_tramp = base + 0x30;
             req.trap_tramp = base + 0x40;
             req.learn_tramp = base + 0x50;
+            req.exit_tramp = base + 0x70;
+            req.trap_exit_tramp = base + 0x80;
             req.table_slot = base + 0x60;
             req.shared_cells_slot = base + 0x68;
             req.cell_top = base + 0x4000000;

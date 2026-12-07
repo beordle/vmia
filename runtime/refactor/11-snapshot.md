@@ -343,7 +343,7 @@ u32 个数, 然后每个进程和线程一条嵌套记录：
 
 | 种类 | 编号 | 保存 | 恢复 |
 | --- | --- | --- | --- |
-| PATH | 1 | 挂载表里的路径（`describe_file`）、偏移、打开标志 | 经挂载表重新打开（去掉 `O_CREAT`、`O_EXCL`、`O_TRUNC`），再 seek 回去；已删除的文件（` (deleted)`）拒绝 |
+| PATH | 1 | 挂载表里的路径（`describe_file`）、偏移、打开标志，和文件的类型、设备号、inode 号 | 经挂载表重新打开（去掉 `O_CREAT`、`O_EXCL`、`O_TRUNC`），再 seek 回去；已删除的文件（` (deleted)`）拒绝。类型必须相同。设备号和 inode 号只在同一个文件系统里可比：挂载点是拍摄时那个（身份相同）时必须相同，否则拒绝（"changed identity"：文件在拍摄之后被换掉了）；挂载点被重新绑定到另一个目录时（身份不同，包括另一种宿主看到的同一个目录：Linux 的 `st_dev`、`st_ino` 和 Windows 的卷序列号、文件 ID 对每个文件都不同）不比，和 `--remap` 一样按路径找（`RestoreState.rebound`，`tests/linux/run.sh` 的 `shadow-snapshot-rebound`、`shadow-snapshot-replaced`） |
 | CLOSED | 2 | 没有快照钩子的 socket，包括 loopback 映射的 socket | 一个读、写、收发、`connect`、`bind`、`getsockname` 都返回 `ECONNRESET`、poll 报告出错的描述：连接不跨恢复存在（10-network.md）。`listen` 和 `accept` 得到 `EOPNOTSUPP`，因为 `core/net/socket.c` 不把它们转给内核 socket |
 | EVENTFD | 3 | 计数值、semaphore 标志、打开标志 | 同值重建 |
 | TIMERFD | 4 | 时钟、是否启动、到期时间（guest 时钟上的）、间隔 | 同值重建；因为 guest 单调时钟接得上，到期时间不需要换算 |
@@ -358,6 +358,8 @@ u32 个数, 然后每个进程和线程一条嵌套记录：
 `AF_UNIX` socket 不按 CLOSED 处理：它的队列、对端和传递中的文件在实例的共享内存里（14-unix-sockets.md），恢复成重置的 socket 会悄悄丢掉排队的数据。所以进程持有 `AF_UNIX` socket（包括 `socketpair`）时快照拒绝，消息指明描述符（"descriptor N (socket:[…]) is an AF_UNIX socket: AF_UNIX sockets are not saved"；`tests/linux/run.sh` 的 `snapshot-unix`）。保存它们的计划见 14-unix-sockets.md 第 10 节。
 
 Linux 用 `tee()` 复制宿主管道的内容，Windows 用 `PeekNamedPipe`。两者共用 HOST_PIPE 记录，以字节流表示未读数据。Linux 和 Windows x86-64 worker 新建的匿名管道使用实例共享队列。core 用 PIPE 记录保存创建者的文件系统 UID/GID、权限和缓冲槽，恢复时各端按队列键关联，各打开描述恢复自己的状态标志。异步接收者在恢复后的 guest 进程表里按编号和生命周期身份匹配，身份已经消失的接收者会被清除。读取第 3 版时按快照进程表中的编号补齐身份。即使原注册 FD 已关闭也保留 `si_fd`。恢复先去掉用来重建队列的临时对端，再启用订阅。早期共享管道写出的 HOST_PIPE 第 2 版仍由原有恢复路径读取。缺少快照钩子的文件（设备、procfs 的目录等）会让快照失败，错误信息给出 fd 号和名字。
+
+**文件锁。** 打开文件描述持有的 flock 锁和 OFD 锁、进程经它取得的 POSIX 锁，在描述的 FILE 节后面写一个 FILE_LOCK 节（20）：描述的序号、锁的个数，每把锁的种类（`KernelLockKind`：0 POSIX、1 OFD、2 flock）、读或写、起止字节（含两端，`INT64_MAX` 表示到文件末尾）。没有锁的描述不写这一节，所以没有锁的快照旧构建照样读得了；有锁的快照旧构建不认识这一节，拒绝恢复，而不是悄悄丢掉锁。锁从它所在的地方列出（`core/fd/sys_file.c` 的 `kernel_files_locks_held`）：实例的锁表（tmpfs、共享管道、Windows 的宿主文件）、宿主内核（`KernelFileOps.held_locks`：Linux 读 `/proc/self/fdinfo/FD` 的 `lock:` 行，等待者和租约不算）、core 自己的表。恢复在所有文件就位之后经同一条路径不等待地重新加锁（`kernel_files_lock_retake`）；锁被别的进程占着（拍摄时的进程还在运行、还持有宿主文件的锁）时恢复失败："descriptor N's flock lock is held by another process now"。macOS 的宿主不能列出锁（`held_locks` 为 `-ENOSYS`），宿主文件上的锁在那里不保存（90-known-defects.md）。测试：`tests/linux/run.sh` 的 `shadow-snapshot-locks`（宿主文件和 `/dev/shm` 文件上的三种锁，恢复后由子进程检查）。
 
 core 恢复自己的种类，宿主种类由 worker 交给恢复的 `host_kinds` 表恢复（`host/posix/host_file.c` 的 `host_file_snapshot_kinds`，`windows/host_file.c` 的 `windows_file_snapshot_kinds`）。
 
@@ -394,6 +396,7 @@ guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿�
 - **`vfork` 子进程正在运行。**
 - **宿主自己的 CPU。** guest 以 `host` 基线运行时拒绝，除非设置 `ELFRUN_SNAPSHOT_SAME_CPU=1`：此时快照只能在 CPU 特性不少于记录的机器上恢复。跨机器请用具名基线（`ELFRUN_CPU=x86-64-v2` 等）。
 - 共享文件映射、tmpfs、不能保存的文件（见上）。
+- **命名 FIFO。** 打开着的命名 FIFO（tmpfs 里的，和宿主目录里经标记文件转到实例 FIFO 的）不保存：它的队列可以被实例里别的进程从名字打开，单个进程的快照恢复不出它的另一端。拒绝时消息指明描述符。
 
 恢复时检查：
 
@@ -632,7 +635,7 @@ aarch64 guest 用同一种流（`GuestAbi.context_encode` 的 aarch64 记录：x
 | 没有钩子的文件 | procfs 的目录列表、没有钩子的设备：拍摄失败，错误信息给出 fd 号和名字 |
 | loopback 上的连接和监听 | 都变成 CLOSED；监听的端口要 guest 自己重新绑定 |
 | 进程内管道 | PIPE 记录用于实例共享匿名管道，进程内管道暂未接入快照 |
-| 其他线程状态 | 间隔定时器（`setitimer`、POSIX 定时器）不保存（robust list 的头在进程表里，随表保存和恢复）；rlimit（fd 上限除外）取新 worker 的；凭据在进程表里，随表恢复 |
+| 其他线程状态 | 进程的定时器（`setitimer`、POSIX 定时器，31-timers.md）不保存（robust list 的头在进程表里，随表保存和恢复）；rlimit（fd 上限除外）取新 worker 的；凭据在进程表里，随表恢复 |
 | aarch64 的共享翻译层 | 两个 aarch64 worker 的引擎核心各有一份，与 x86 的对照和共享计划见 16-shared-translation-layer.md |
 | 其他 worker | Linux x86-64 和 Windows x64 影子 worker 互相迁移；Windows ARM64 worker 能拍和恢复（见“aarch64”，未在真机验证），固定地址程序除外；macOS worker 只有安全点和停驻，没有控制通道和 `--restore`，guest 内存要先改到 `core/mm/mm.h` 的 `MmSpace` 上（`macos/fixed_native.c`、`macos/worker.c`）才能与 Windows ARM64 互相迁移；静态配置的 x64 worker（非影子引擎）不能拍也不能恢复：它的线程在 guest 代码里时停不下来，也不能从任意指令开始 |
 | Windows：固定地址程序 | `ET_EXEC` 的映射在 arena 之外，恢复被拒绝；用 PIE |

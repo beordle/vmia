@@ -160,6 +160,9 @@ static unsigned char *translate_case(const unsigned char *insn, size_t len, int 
         .syscall_tramp = (uintptr_t)test_exit,
         .trap_tramp = (uintptr_t)test_exit,
         .learn_tramp = (uintptr_t)test_exit,
+        // A window's block finds the thread's state without GS (window.h).
+        .exit_tramp = window ? harness_exit_window_tramp() : harness_exit_tramp(),
+        .trap_exit_tramp = window ? harness_trap_exit_window_tramp() : harness_trap_exit_tramp(),
         .table_slot = (uintptr_t)code + CODE_BYTES - 8,
         .shared_cells_slot = (uintptr_t)code + CODE_BYTES - 8,
         .cell_top = (uintptr_t)code + CODE_BYTES - 8,
@@ -201,7 +204,9 @@ static void run_bytes(const unsigned char *bytes, size_t len, int window, Outcom
     state.fs_base = GUEST + 0x90000;
     memset(out, 0, sizeof *out);
     unsigned char *entry = translate_case(bytes, len, window);
-    if (!entry) {
+    if (!entry) { // a run that compares nothing passes nothing
+        fprintf(stderr, "a block of %zu bytes does not translate in mode %d\n", len, window);
+        ++check_failures;
         out->faulted = -1;
         return;
     }
@@ -259,10 +264,17 @@ static int chunked_window(void) {
 
 // Whether guest memory is the same in both runs, but for the engine's own: what lies below the
 // guest's red zone, where each mode keeps registers it borrows (window.c, the staging slots).
-static int same_memory(void) {
+// Memory below the red zone is free: the stack below where the runs start, and below where they
+// end, where the block's exit stub and its trampoline left the stub's return address and what they
+// set aside (shadow_emit.c, emit_handover_stub), addresses of code that differs between the modes.
+static int same_memory(uint64_t rsp) {
     size_t free_from = GUEST_SP - 0x1000 - GUEST, free_to = GUEST_SP - 128 - GUEST;
-    return !memcmp(ordinary_far, windowed_far, FAR_BYTES) && !memcmp(ordinary, windowed, free_from) &&
-           !memcmp(ordinary + free_to, windowed + free_to, REGION - free_to);
+    for (size_t at = 0; at < REGION; ++at) {
+        uint64_t address = GUEST + at;
+        if ((at >= free_from && at < free_to) || (address >= rsp - 160 && address < rsp - 128)) continue;
+        if (ordinary[at] != windowed[at]) return 0;
+    }
+    return !memcmp(ordinary_far, windowed_far, FAR_BYTES);
 }
 
 static const char *const mode_names[3] = {"", " (linear)", " (chunked)"};
@@ -273,7 +285,8 @@ static void check_case_in(size_t i, int mode) {
     run_bytes(cases[i].bytes, cases[i].len, mode, &window);
     // A fault's signal frame is on the stack it interrupted: memory is compared when neither did.
     int same = plain.faulted == window.faulted && plain.exit_rip == window.exit_rip &&
-               !memcmp(&plain.regs, &window.regs, sizeof plain.regs) && (plain.faulted || same_memory());
+               !memcmp(&plain.regs, &window.regs, sizeof plain.regs) &&
+               (plain.faulted || same_memory(plain.regs.gpr[RSP]));
     if (same) return;
     fprintf(stderr, "%s%s: the window's run differs:", cases[i].text, mode_names[mode]);
     if (plain.faulted != window.faulted) fprintf(stderr, " fault %d against %d", window.faulted, plain.faulted);
@@ -373,7 +386,8 @@ static void fuzz(size_t count) {
         for (int mode = X86_WINDOW_LINEAR; mode <= X86_WINDOW_CHUNKED; ++mode) {
             run_bytes(block, 5 + d.len, mode, &window);
             if (plain.faulted == window.faulted && plain.exit_rip == window.exit_rip &&
-                !memcmp(&plain.regs, &window.regs, sizeof plain.regs) && (plain.faulted || same_memory()))
+                !memcmp(&plain.regs, &window.regs, sizeof plain.regs) &&
+                (plain.faulted || same_memory(plain.regs.gpr[RSP])))
                 continue;
             fprintf(stderr, "random%s:", mode_names[mode]);
             for (size_t i = 0; i < d.len; ++i) fprintf(stderr, " %02x", bytes[i]);

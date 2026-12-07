@@ -6,7 +6,7 @@
 //
 // An immutable layer is one that nothing changes while the instance that mounts it runs, the
 // instance included: a rootfs pack (core/fs/imagefs.h), or a host directory the worker is told is
-// immutable (ELFRUN_ROOT_CACHE=immutable on Linux, `--mount /GUEST=DIR:immutable` on Windows, the
+// immutable (`--root DIR:immutable` or `-v HOST:GUEST:immutable` on Linux, `--mount /GUEST=DIR:immutable` on Windows, the
 // launcher's immutable root on macOS). Its metadata never has to be asked again, so this file
 // system answers every call about names from memory: lookup, stat, readlink, access (by the mode
 // stat gives), opening a name that does not exist, and opening and listing a directory make no
@@ -21,6 +21,14 @@
 // need no lock, and two threads that fill the same directory at once both build it and the first
 // to publish wins (the other frees its copy). The index belongs to the host process: a host fork
 // copies it, a Windows fork child and a restored process start empty.
+//
+// Threads. The index's own state is only those published blocks and the counters below (atomic),
+// so the threads of a process may use it at once (KernelFsOps.concurrent) as far as its source
+// allows: the source is asked beside itself, to fill a directory, to open a file or for statfs.
+// An index of a source that does not allow that (KernelIndexSource.concurrent; a layer's
+// KernelFsOps.concurrent) is mounted with kernel_indexfs_serial_ops, its calls then run holding
+// the process's tables alone, and so do the calls on its open directories (which fill them).
+// kernel_indexfs_ops_of says which.
 //
 // The contract is the caller's: nothing may change the layer while it is mounted. The file system
 // cannot see a change (there is no watching: no inotify, fanotify or the like), and where it does
@@ -56,6 +64,8 @@ typedef struct {
     int (*describe_file)(void *source, const GuestFdResource *file, char *out, size_t cap);
     // KernelFsOps.snapshot: what the layer is.
     int (*snapshot)(void *source, KernelFsSnapshot *out);
+    // Nonzero: threads may ask all of the above at once (see "Threads").
+    uint8_t concurrent;
 } KernelIndexSource;
 
 // One entry of the directory being filled: its name (one component), its stat and, for a symbolic
@@ -73,9 +83,14 @@ typedef struct {
     IndexDir *root;
     // What the index holds so far: directories filled, their entries, and the bytes they take.
     _Atomic uint64_t directories, entries, bytes;
+    int concurrent; // its source allows threads at once (see "Threads")
 } KernelIndexFs;
 
-extern const KernelFsOps kernel_indexfs_ops;
+// The operations of an index (`fs` of KernelFsOps is a KernelIndexFs): kernel_indexfs_ops is
+// KernelFsOps.concurrent, kernel_indexfs_serial_ops is the same without it.
+extern const KernelFsOps kernel_indexfs_ops, kernel_indexfs_serial_ops;
+// Which of them `fs` is mounted or stacked with: the concurrent ones when its source allows it.
+const KernelFsOps *kernel_indexfs_ops_of(const KernelIndexFs *fs);
 
 // An index over `source`. Asks the source for the root's stat, nothing else. Returns 0 or a
 // negative errno.

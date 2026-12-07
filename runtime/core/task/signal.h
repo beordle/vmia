@@ -10,6 +10,7 @@
 enum {
     LINUX_SI_USER           = 0,
     LINUX_SI_KERNEL         = 0x80,
+    LINUX_SI_TIMER          = -2,
     LINUX_SI_SIGIO          = -5,
     LINUX_SI_TKILL          = -6,
     // si_code of signal-driven I/O (F_SETSIG): what became of the file.

@@ -9,7 +9,7 @@
 #include <stdatomic.h>
 
 // Whether the call's way in has nothing to do: no seccomp filter (kernel_seccomp_check), no perf
-// event counting tasks (core/perf/perf.h), no ELFRUN_TRACE (linux_trace_syscall).
+// event counting tasks (core/perf/perf.h), no --trace (linux_trace_syscall).
 static int unwatched(const KernelTask *task) {
     return !atomic_load_explicit(&task->seccomp, memory_order_relaxed) && !kernel_perf_tasks() &&
            atomic_load_explicit(&linux_trace_silent, memory_order_relaxed);

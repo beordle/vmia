@@ -346,6 +346,66 @@ an address or a name (fake-ip's), which the proxy resolves. HTTP has no UDP asso
 socket's datagrams have no route through it; DNS needs the default rules (fake-ip) or `direct:`,
 and `remote` needs a SOCKS5 server.
 
+## Who makes a proxied connection: the broker
+
+A TCP connection is the open socket description's, not a process's. On Linux the `struct sock`
+holds its state (`sk_state`, `sk_err`), the kernel makes the connection in the background
+whichever process waits, and any holder may pass the descriptor on in any state (`fork`,
+`SCM_RIGHTS`): Wine's server makes a client's nonblocking connect and hands the descriptor over at
+once. A direct connection is made by the host's kernel the same way, so it needs nothing of the
+runtime. A proxied one needs the handshake above, which is the runtime's own protocol layer: it
+must belong to the description, and something must move it along when no guest call does.
+
+That something is the instance broker (13-broker.md): the one host process of the instance that
+is no guest process and outlives every one of them, which already acts for the instance where no
+guest call is in progress (the realtime clock's changes for timerfd). It dials:
+
+- A member asks with `KERNEL_BROKER_DIAL` (the description, a serial for this attempt, the
+  socket's family and the destination); the reply only says the dial started.
+- The broker opens a host socket, connects it to the proxy of its own configuration (it reads
+  the egress setting itself; a member never names the proxy or its credentials), and runs the
+  handshake in its event loop (`core/net/dialer.h`: pure, the host brings the socket calls).
+- Done, it keeps the connected socket as the description's data socket (the same pin that
+  `EXPORT_SOCKET` makes, reaped when no process holds the description), and publishes the result
+  in the description's shared state (`KernelSocketDial`: state, error, serial), then notifies the
+  description's wake point.
+- Each holder takes the connection when it next looks (`FETCH_SOCKET`) in place of its host
+  socket: from then on reads and writes go to the host socket, as for a direct connection.
+- Until then the socket is neither readable nor writable, `SO_ERROR` is 0, `getpeername` is
+  `ENOTCONN`; a failure is reported once, as `sk_err` is, by `SO_ERROR` or the next call. A new
+  `connect` after a failure is a new dial on a new host socket.
+
+Everything else that speaks to the proxy goes the same way, so that a member never needs the
+proxy's credentials (the Linux worker wipes them once it has read the setting; the Windows
+launcher gives the worker the setting without them, `kernel_egress_strip_credentials`):
+
+- A UDP socket's SOCKS5 association is a dial with `UDP ASSOCIATE`: the connection to the server
+  becomes the description's control socket at the broker, which lives as long as the description,
+  and the relay it names (the server's own address when it names none) goes into the
+  description's state, where every holder sends its datagrams. The holder that needs it waits for
+  it, as before.
+- A DNS query that goes on over TCP through the proxy (`remote:SERVER/tcp`, and the stream answer
+  path) uses a kernel socket, as Linux's in-kernel users have theirs (`sock_create_kern`): an open
+  description that no guest descriptor names, which the broker connects, and which the querying
+  process uses for the exchange and lets go of.
+
+The broker trusts nothing the members share: it writes the result but decides nothing from
+shared memory. A member that cannot reach a broker (hosts without one) runs the same handshake
+itself from its system calls, and such a socket cannot leave its process while it runs.
+
+State: the Linux broker dials in its poll loop (`host/linux/broker.c`, with
+`host/posix/dialer_host.c`); the Windows broker on a thread of its own, woken over a loopback
+connection (`host/win32/broker.c`, `host/win32/dialer_host.c`), with the launcher's egress setting.
+A broker without a proxy (a Windows `--restore` without `--egress`) answers `-ENOSYS`, and the
+member makes the handshake itself. The macOS supervisor dials in its poll loop
+(`host/darwin/instance_jobs.c`, `host/darwin/instance.c`) with the same `host/posix/dialer_host.c`.
+macOS moves sockets between processes as held host descriptors (`HOLD`, `FETCH`) rather than as
+the description's socket at the broker, so the supervisor keeps a connection it made as a hold,
+whose id the description's state carries (`KernelSocketDial.hold`) and the last holder releases;
+and since it keeps no writable mapping of the instance, it maps the instance to publish the result
+and lets go of the mapping, as it sets the camera's state. The macOS paths are checked by
+compilation only here.
+
 ## SOCKS5 (RFC 1928, RFC 1929)
 
 `core/net/socks5.h` is a pure byte state machine: `kernel_socks5_output` says what to send,

@@ -44,7 +44,7 @@ typedef struct {
     unsigned char *(*place_fixed)(uint64_t low, size_t size);
     // Fills in a new vDSO page (core/task/vdso.h), such as its clock, before it gets its protection.
     void (*prepare_vdso)(void *page, size_t size);
-    // The instance whose processes share program images (core/mm/image.h); NULL: each process
+    // The instance whose processes share program images (core/task/image.h); NULL: each process
     // copies its images.
     struct Instance *instance;
 } WindowsLoader;
@@ -124,14 +124,20 @@ void windows_image_release(WindowsImage *image);
 // (mapped whole, as windows_image_build maps a program), then the MAP_FIXED segment and bss
 // mappings that loader asks for in it, which are already there; any other private file mapping is
 // a copy. The address or a negative Linux errno.
+// A shared mapping of open file `file` (mmap's `args`, the descriptor unused): what a shared
+// mmap of a descriptor maps, and what shmat maps (GuestHost.map_file).
+int64_t windows_image_map_shared(WindowsImage *image, const GuestFdResource *file, const uint64_t args[6]);
 int64_t windows_image_mmap(const WindowsLoader *loader, WindowsImage *image, GuestFdTable *files,
                            const uint64_t args[6]);
 
-// The program a worker was handed open (WindowsWorkerOptions.program), which it runs as
-// execveat(fd, "") runs one, with the options' arguments and environment: read, prepared for
-// `loader->machine` through `files`, and shown in /proc/self. Takes the handle. 0 or a negative
-// Linux errno; the caller releases `program` either way.
+// The program a worker starts with (WindowsWorkerOptions.argv, whose first word is its path in
+// the guest), opened in the working directory the options name, planned for the loader's machine
+// and shown in /proc/self. Returns 0, -LINUX_ENOTDIR when the working directory is none of the
+// guest's, or the errno of opening and planning the program; the caller releases `program`
+// either way.
 int windows_image_open_program(const WindowsLoader *loader, const WindowsWorkerOptions *options, KernelFiles *files,
                                KernelBuiltinMounts *vfs, KernelProgram *program);
+// Why windows_image_open_program failed, for the user; `buffer` holds what has no words here.
+const char *windows_image_open_failure(int error, char buffer[48]);
 
 #endif

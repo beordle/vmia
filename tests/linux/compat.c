@@ -59,7 +59,17 @@ __asm__(
     " mov $0x66, %esi\n mov $0x77, %edi\n"
     " pusha\n xor %eax, %eax\n xor %ebx, %ebx\n popa\n"
     " pushf\n stc\n popf\n"
+    // PUSH r/m and POP r/m with register operands (FF /6, 8F /0), which JITs emit: PUSH ESP pushes
+    // ESP as it was, and POP ESP leaves ESP the value popped.
+    " push %eax\n push %ecx\n push %edx\n mov $0x1234, %eax\n .byte 0xff, 0xf0\n .byte 0x8f, 0xc1\n"
+    " mov %esp, %edx\n .byte 0xff, 0xf4\n .byte 0x8f, 0xc4\n sub %esp, %edx\n add %edx, %ecx\n"
+    " mov %ecx, compat_buffer\n pop %edx\n pop %ecx\n pop %eax\n add compat_buffer, %eax\n"
     " push $5\n push $9\n call 3f\n"
+    // ENTER with a nesting level above 1 from a frame at the stack's top: each frame pointer it
+    // copies is read after the pushes before it, so it reads what it just pushed.
+    " push %ebp\n mov %esp, %ebp\n enter $0, $3\n"
+    " add (%esp), %eax\n add 4(%esp), %eax\n add 8(%esp), %eax\n add 12(%esp), %eax\n"
+    " sub %ebp, %eax\n sub %ebp, %eax\n sub %ebp, %eax\n sub %ebp, %eax\n leave\n pop %ebp\n"
     " add %ecx, %eax\n add %edx, %eax\n add %ebx, %eax\n add %ebp, %eax\n add %esi, %eax\n add %edi, %eax\n"
     " ljmp $0x33, $compat_back\n"
     "3: enter $8, $0\n mov 8(%ebp), %eax\n imul 12(%ebp), %eax\n mov %eax, -4(%ebp)\n mov -4(%ebp), %eax\n leave\n ret $8\n"

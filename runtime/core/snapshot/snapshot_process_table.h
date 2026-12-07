@@ -30,7 +30,7 @@
 //
 // Upgrades. What an older form lacks gets what a fresh process would get on the restoring worker:
 // a table version 2 record has no credentials, so each process and thread starts with the
-// identity this worker's --user (ELFRUN_USER) gives a first process, root by default
+// identity this worker's --user gives a first process, root by default
 // (kernel_cred_initial); and the table has no standard user or set-ID setting, so it takes this
 // worker's (kernel_identity).
 

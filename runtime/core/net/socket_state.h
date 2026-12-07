@@ -42,6 +42,30 @@ enum {
 };
 enum { KERNEL_UDP_SHUT_READ = 1, KERNEL_UDP_SHUT_WRITE = 2 };
 
+// A TCP connection the broker makes through the proxy for the description (core/net/dialer.h,
+// refactor/10-network.md, "Who makes a proxied connection"): Linux's sk_state and sk_err for it.
+// The holder that connects starts an attempt (a new serial, PENDING) and asks the broker; the
+// broker ends it (kernel_socket_dial_publish): READY, the connection waiting at the broker as the
+// description's data socket, which each holder takes in place of its host socket; or FAILED with
+// `error`, which the guest learns once.
+enum {
+    KERNEL_SOCKET_DIAL_NONE,
+    KERNEL_SOCKET_DIAL_PENDING,
+    KERNEL_SOCKET_DIAL_READY,
+    KERNEL_SOCKET_DIAL_FAILED,
+};
+
+typedef struct {
+    _Atomic uint32_t serial; // the attempt's
+    _Atomic uint8_t state;   // KERNEL_SOCKET_DIAL_*
+    _Atomic int32_t error;   // FAILED: a positive Linux errno, 0 once the guest learned it
+    KernelNetSockaddr relay; // READY, a UDP association's: where the datagrams go
+    // READY, where the broker keeps the connection as a hold (KERNEL_BROKER_HOLD; macOS) rather
+    // than as the description's socket (KERNEL_BROKER_FETCH_SOCKET): its id, which the holders
+    // fetch and the last of them releases. 0 otherwise.
+    _Atomic int64_t hold;
+} KernelSocketDial;
+
 typedef struct {
     KernelInetNames net;
     uint64_t inode;
@@ -77,7 +101,10 @@ typedef struct {
     _Atomic int udp_error; // asynchronous error owned by the open description once observed
     KernelTimespec packet_stamp;
     KernelSocketPeer relay;
-    KernelWakePoint udp_changed; // a reply, shutdown or asynchronous error can wake a datagram wait
+    // What a waiter of another process is woken by: a datagram's reply, shutdown or asynchronous
+    // error; a dial's end.
+    KernelWakePoint changed;
+    KernelSocketDial dial;
     KernelDnsStandIn dns_aliases[KERNEL_UDP_DNS_ALIASES];
 } KernelSocketState;
 
@@ -142,5 +169,11 @@ int64_t kernel_udp_read(struct Instance *instance, KernelObjectId id, KernelSock
                         void *bytes, size_t capacity, int peek, KernelTimespec *arrival);
 int kernel_udp_pending(struct Instance *instance, KernelObjectId id);
 void kernel_udp_reap(struct Instance *instance);
+
+// The broker ends a dial (core/net/dialer.h): its result goes to the description's state, unless
+// the description or the attempt is not that one any more, and its waiters are woken.
+struct KernelDialEnd;
+// 1 when it went to the description; 0 when the attempt is over (what it made is nobody's).
+int kernel_socket_dial_publish(struct Instance *instance, const struct KernelDialEnd *end);
 
 #endif

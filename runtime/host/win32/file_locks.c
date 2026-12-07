@@ -48,7 +48,7 @@ static uint64_t mix(uint64_t value) {
 }
 
 static void hold_name(uint64_t owner, wchar_t name[NAME_CHARS]) {
-    swprintf(name, NAME_CHARS, L"Local\\elfrun-lock-owner-%016llx", (unsigned long long)owner);
+    swprintf(name, NAME_CHARS, L"Local\\vmia-lock-owner-%016llx", (unsigned long long)owner);
 }
 
 // A handle to the event of `owner`, made when no process holds one; NULL on failure.
@@ -147,7 +147,7 @@ static int attach(HANDLE handle, WindowsLockTable **out) {
     if (!table) return -LINUX_ENOMEM;
     table->file = (KernelFileId){identity.dwVolumeSerialNumber, index};
     wchar_t name[NAME_CHARS];
-    int length = swprintf(name, NAME_CHARS, L"Local\\elfrun-locks-%08lx-%016llx", identity.dwVolumeSerialNumber,
+    int length = swprintf(name, NAME_CHARS, L"Local\\vmia-locks-%08lx-%016llx", identity.dwVolumeSerialNumber,
                           (unsigned long long)index);
     wcscpy(name + length, L"-mutex");
     table->mutex = CreateMutexW(NULL, FALSE, name);

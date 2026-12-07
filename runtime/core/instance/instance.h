@@ -15,6 +15,8 @@
 #include "abi/cpu_model.h"
 #include "core/instance/channel.h"
 #include "core/instance/camera.h"
+#include "core/instance/code_share.h"
+#include "core/ipc/sysvipc.h"
 #include "core/fs/dcache.h"
 #include "core/fd/fd_table.h"
 #include "core/fd/file_lock.h"
@@ -33,7 +35,7 @@
 #include "core/net/unix.h"
 #include "core/net/uevent.h"
 #include "core/instance/object.h"
-#include "core/mm/image.h"
+#include "core/instance/image_table.h"
 #include "core/instance/process_table.h"
 #include "core/event/wake.h"
 
@@ -41,6 +43,7 @@
 #include <stdint.h>
 
 struct KernelEgress;
+struct KernelNetEndpoint;
 
 // ---- Keepers ------------------------------------------------------------------------------------
 //
@@ -136,17 +139,25 @@ struct Instance {
     // (core/event/wake.h).
     KernelUnix *unix_sockets;
     KernelWake *wake;
+    // Notified when a thread or a process of the instance ends, or its host process is gone
+    // (kernel_task_exit, kernel_process_exit, kernel_instance_process_gone): what pidfds wait for
+    // (core/task/pidfd.h). NULL where the instance has no shared memory.
+    KernelWakePoint *task_exits;
     // The tmpfs records every process of the instance shares (core/fs/tmpfs.h): every tmpfs the
     // workers mount is one of its mounts, by name.
     KernelTmpStore *tmpfs;
-    KernelTmpFs *tmpfs_rights_views; // local views by store mount index, for descriptors received by ID
+    KernelTmpFs *tmpfs_rights_views;
+    // The instance's System V IPC records (core/ipc/sysvipc.h). NULL where the instance has no
+    // shared memory: the process then keeps records of its own.
+    KernelSysvArea *sysv; // local views by store mount index, for descriptors received by ID
     // The journal of changes to names the directory entry cache keeps (core/fs/dcache.h), through
     // which a process hears of what the others changed.
     KernelDcacheJournal *dcache;
     // The instance's objects (core/instance/object.h), which its processes' shared mappings hold, and the
     // table where the futexes of those mappings wait (core/event/futex.h).
     KernelObjects *objects;
-    // The program images its processes share (core/mm/image.h).
+    // The program images its processes share (core/task/image.h). NULL where the instance has no
+    // shared memory: each process copies its programs into its own memory.
     KernelImageTable *images;
     KernelFutexShared *futexes;
     KernelInstanceLocks *file_locks;
@@ -156,6 +167,13 @@ struct Instance {
     GuestDescriptionFiles *description_files; // this process's wrappers by object index (core/fd/fd_table.h)
     int (*export_socket)(Instance *instance, KernelObjectId description, uintptr_t socket);
     int (*fetch_socket)(Instance *instance, KernelObjectId description, uintptr_t *socket);
+    // Asks the broker to make description `description`'s connection (guest family `family`)
+    // through the instance's proxy, as attempt `serial` (core/net/dialer.h): `command` CONNECT to
+    // `destination`, or UDP_ASSOCIATE (`destination` unused); the end comes in the description's
+    // shared state. NULL where there is no broker, and -ENOSYS from a broker without a proxy of its
+    // own: the process makes the handshake itself.
+    int (*dial)(Instance *instance, KernelObjectId description, uint32_t serial, unsigned command, unsigned family,
+                const struct KernelNetEndpoint *destination);
     // Native transports retained by the broker for an open socket description's lifetime.
     int (*pin_socket)(Instance *instance, KernelObjectId description, uintptr_t socket);
     void (*reap_sockets)(Instance *instance);
@@ -166,8 +184,8 @@ struct Instance {
     KernelPipePayloads *pipe_payloads;
     // Optional host commitment of newly used pages in a reserved pipe payload.
     int (*commit_pipe_payload)(void *bytes, size_t size);
-    // signal_send and shared_object (ARCHITECTURE.md) join when their callers move here: the
-    // macOS worker's signals with its remote implementation, SysV IPC with 7.3.
+    // signal_send (ARCHITECTURE.md) joins when its caller moves here: the macOS worker's signals
+    // with its remote implementation.
 };
 
 // ---- The instance in memory its processes map (core/instance/instance_local.c) ---------------------------
@@ -178,7 +196,12 @@ struct Instance {
 // as the process table is: Linux maps it MAP_SHARED before the first fork, Windows puts it in the
 // section each fork child inherits.
 //
-// Layout: every record first, then the channel and pipe payloads. The channels' message bytes
+// Layout: every record first (among them the engine's shared translations' lock word and host
+// record, KernelCodeShare), then the channel and pipe payloads, then the index of those
+// translations (KernelCodeShareArea). Both are host state of the live instance: no snapshot saves
+// or restores them, so they never hold another instance's lock word or the broker's hold ids of
+// another broker; a restored process does not share, and its fork children find what this
+// instance's own processes recorded, or nothing. The channels' message bytes
 // (KernelChannelPayloads) are attached separately by kernel_channels_attach. Both payload areas
 // are transient: no snapshot ever saves them. Today a snapshot saves `processes`, `dns` and the
 // files of the tmpfs mounts of `tmpfs` (not the records' bytes), and refuses while a runtime mount
@@ -207,6 +230,7 @@ typedef struct {
     KernelMountSpace mounts;
     KernelFuseShared fuse;
     KernelWakeArea wake;
+    KernelWakePoint task_exits; // transient, as the wake area
     KernelUnixArea unix_sockets;
     KernelUnixData unix_data;
     KernelKeepers keepers; // host state, which no snapshot saves
@@ -215,7 +239,7 @@ typedef struct {
     KernelDcacheJournal dcache; // host state too: what the directory entry caches forget
     GuestHostCpu host_cpu;      // host state too: the host's CPU, read once (abi/cpu_model.h)
     KernelObjectTable objects;      // host state too: a snapshot records what a mapping maps
-    KernelImageTable images;        // host state too: program images (core/mm/image.h)
+    KernelImageTable images;        // host state too: program images (core/task/image.h)
     KernelSharedFutexTable futexes; // transient: waiters (core/event/futex.h)
     KernelInstanceLocks file_locks;
     KernelSharedEvents events;
@@ -225,10 +249,15 @@ typedef struct {
     KernelUevents uevents;
     KernelNetlinkShared netlink; // transient, as the uevents
     KernelPerfShared perf; // transient: a snapshot refuses while it holds an event
+    KernelCodeShare code_share; // host state too: the engine's shared translations (core/instance/code_share.h)
+    KernelSysvArea sysv;        // System V IPC (core/ipc/sysvipc.h)
     // Transient, and last: see above.
     KernelChannelPayloads payloads;
     // Last so a Windows instance can commit everything before the pipe buffers at startup.
     KernelPipePayloads pipe_payloads;
+    // Host state, after the pipe buffers so that a Windows instance leaves it reserved, and commits
+    // it only when its processes share translations: their index (core/instance/code_share.h).
+    KernelCodeShareArea code_share_area;
 } KernelInstanceShared;
 
 // An instance whose state this process reaches directly: what is in `shared`, which the host maps

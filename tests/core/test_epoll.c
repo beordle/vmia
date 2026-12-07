@@ -348,7 +348,7 @@ static void check_epoll_regular_file(KernelEpollRegistry *reg, int epfd) {
 
     KernelOpened file;
     const unsigned flags = KOPEN_CREAT | KOPEN_RDWR;
-    error = kernel_tmpfs_ops.open(&fs, (KernelFsNode){0}, "plain", flags, 0600, &file);
+    error = kernel_tmpfs_ops.open(&fs, (KernelFsNode){0}, "plain", flags, 0600, NULL, &file);
     CHECK_EQ(error, 0);
     if (!error) {
         int fd = kernel_files_install(reg->files, &file, flags);
