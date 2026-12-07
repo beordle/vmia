@@ -139,10 +139,10 @@ struct Instance {
     // (core/event/wake.h). NULL where the instance has no shared memory.
     KernelUnix *unix_sockets;
     KernelWake *wake;
-    // Notified when a process of the instance ends or its host process is gone
-    // (kernel_process_exit, kernel_instance_process_gone): what its pidfds wait for
+    // Notified when a thread or a process of the instance ends, or its host process is gone
+    // (kernel_task_exit, kernel_process_exit, kernel_instance_process_gone): what pidfds wait for
     // (core/task/pidfd.h). NULL where the instance has no shared memory.
-    KernelWakePoint *process_exits;
+    KernelWakePoint *task_exits;
     // The tmpfs records every process of the instance shares (core/fs/tmpfs.h): every tmpfs the
     // workers mount is one of its mounts, by name. NULL where the instance has no shared memory:
     // each process then keeps its tmpfs to itself.
@@ -234,7 +234,7 @@ typedef struct {
     KernelMountSpace mounts;
     KernelFuseShared fuse;
     KernelWakeArea wake;
-    KernelWakePoint process_exits; // transient, as the wake area
+    KernelWakePoint task_exits; // transient, as the wake area
     KernelUnixArea unix_sockets;
     KernelUnixData unix_data;
     KernelKeepers keepers; // host state, which no snapshot saves

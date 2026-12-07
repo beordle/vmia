@@ -71,7 +71,8 @@ sh "$runtime/tools/build_linux.sh" "$out"
 # Fork while the other threads are blocked in system calls, one of each kind; check K's leak checks
 # see what a call held that the child no longer has an owner for (core/task/call_memory.h).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/fork_blocked.c" -o "$out/fork_blocked"
-# pidfds: pidfd_open, CLONE_PIDFD, poll, waitid(P_PIDFD), pidfd_send_signal (core/task/pidfd.h).
+# pidfds: pidfd_open, CLONE_PIDFD, poll, waitid(P_PIDFD), pidfd_send_signal, PIDFD_THREAD and
+# PIDFD_GET_INFO (core/task/pidfd.h).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/pidfd.c" -o "$out/pidfd"
 # A jobserver loop as GNU make's: waits with pselect6's, ppoll's and epoll_pwait's mask.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jobserver.c" -o "$out/jobserver"

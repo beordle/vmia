@@ -44,13 +44,13 @@ static void check_clone(void) {
              KERNEL_TASK_PROCESS);
     CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_FILES, &args), -LINUX_EINVAL);
     // CLONE_PIDFD: clone writes the descriptor where CLONE_PARENT_SETTID writes the tid, so not both;
-    // not for a thread, and not with CLONE_DETACHED.
+    // a thread's names that thread (Linux 6.9 and later); not with CLONE_DETACHED.
     CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_PIDFD, &args), KERNEL_TASK_PROCESS);
     CHECK_EQ(args.pidfd, 0x2000);
     CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_PIDFD | KERNEL_CLONE_PARENT_SETTID, &args), -LINUX_EINVAL);
     CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_ | KERNEL_CLONE_PIDFD | KERNEL_CLONE_DETACHED, &args), -LINUX_EINVAL);
     CHECK_EQ(decode(GUEST_X86_64, (PTHREAD & ~(uint64_t)KERNEL_CLONE_PARENT_SETTID) | KERNEL_CLONE_PIDFD, &args),
-             -LINUX_EINVAL);
+             KERNEL_TASK_THREAD);
     CHECK_EQ(decode(GUEST_X86_64, SIGCHLD_, &args), KERNEL_TASK_PROCESS);
     CHECK_EQ(args.pidfd, 0);
     KernelCloneArgs fork = kernel_clone_fork(0), vfork = kernel_clone_fork(1);

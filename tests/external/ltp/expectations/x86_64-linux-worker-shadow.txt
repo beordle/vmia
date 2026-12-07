@@ -84,7 +84,6 @@ fail  ioctl10  -- baseline 2026-12-04: This system does not provide support for 
 fail  ioctl_ns02  -- baseline 2026-12-04: TBROK: open(uts,N,N) failed: ENOENT (N)
 fail  ioctl_ns03  -- baseline 2026-12-04: TBROK: open(uts,N,N) failed: ENOENT (N)
 fail  ioctl_ns04  -- baseline 2026-12-04: TBROK: open(user,N,N) failed: ENOENT (N)
-fail  ioctl_pidfd01  -- baseline 2026-12-07: TCONF: PIDFD_INFO_EXIT is not supported by ioctl() (no PIDFD_GET_INFO, runtime/refactor/90-known-defects.md)
 fail  ioctl_pidfd02  -- baseline 2026-12-04: TBROK: Cannot parse kernel .config
 fail  ioctl_pidfd03  -- baseline 2026-12-04: TBROK: Cannot parse kernel .config
 fail  ioctl_pidfd04  -- baseline 2026-12-04: TBROK: Cannot parse kernel .config

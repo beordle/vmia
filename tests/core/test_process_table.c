@@ -1096,8 +1096,65 @@ static void check_core_dumps(void) {
     free(records);
 }
 
+// A process a pidfd names keeps its wait status past its reaping (PIDFD_INFO_EXIT), by the identity
+// of its allocation; one no pidfd names does not, and the table keeps the last KERNEL_PID_EXITS.
+static void check_reaped_status(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, &recording);
+    kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, NULL);
+    int32_t named = fork_of(&table, 1), unnamed = fork_of(&table, 1);
+    KernelPidRecord record, other;
+    CHECK_EQ(kernel_ptable_get(&table, named, &record), 0);
+    CHECK_EQ(kernel_ptable_get(&table, unnamed, &other), 0);
+    kernel_ptable_pidfd_made(&table, named, record.identity + 1); // not that allocation: nothing
+    CHECK_EQ(kernel_ptable_get(&table, named, &record), 0);
+    CHECK_EQ(record.pidfd, 0);
+    kernel_ptable_pidfd_made(&table, named, record.identity);
+    CHECK_EQ(kernel_ptable_get(&table, named, &record), 0);
+    CHECK_EQ(record.pidfd, 1);
+    kernel_ptable_exit(&table, named, 7 << 8);
+    kernel_ptable_exit(&table, unnamed, 9);
+    int32_t status = 0;
+    CHECK_EQ(kernel_ptable_reaped_status(&table, 1, record.identity, &status), -LINUX_ESRCH); // a zombie yet
+    KernelWaitResult got;
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, named, KERNEL_WEXITED, &got, NULL), named);
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, unnamed, KERNEL_WEXITED, &got, NULL), unnamed);
+    CHECK_EQ(kernel_ptable_reaped_status(&table, 1, record.identity, &status), 0);
+    CHECK_EQ(status, 7 << 8);
+    CHECK_EQ(kernel_ptable_reaped_status(&table, 1, other.identity, &status), -LINUX_ESRCH);
+    CHECK_EQ(kernel_ptable_reaped_status(&table, 1, 0, &status), -LINUX_ESRCH);
+    // KERNEL_PID_EXITS more go round the ring past it.
+    for (int i = 0; i < KERNEL_PID_EXITS; ++i) {
+        int32_t child = fork_of(&table, 1);
+        CHECK_EQ(kernel_ptable_get(&table, child, &other), 0);
+        kernel_ptable_pidfd_made(&table, child, other.identity);
+        kernel_ptable_exit(&table, child, i << 8);
+        CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WEXITED, &got, NULL), child);
+    }
+    CHECK_EQ(kernel_ptable_reaped_status(&table, 1, record.identity, &status), -LINUX_ESRCH);
+    CHECK_EQ(kernel_ptable_reaped_status(&table, 1, other.identity, &status), 0);
+    CHECK_EQ(status, (KERNEL_PID_EXITS - 1) << 8);
+    // The first process of a pid namespace of its own: its parent's namespace has its status, a
+    // process in another namespace does not (EREMOTE, Linux's pid_in_current_pidns).
+    int32_t isolated = fork_of(&table, 1), elsewhere = fork_of(&table, 1);
+    KernelCredentials root = kernel_cred_make(0, 0);
+    CHECK_EQ(kernel_ptable_set_cred(&table, isolated, &root), 0);
+    CHECK_EQ(kernel_ptable_set_cred(&table, elsewhere, &root), 0);
+    CHECK_EQ(kernel_ptable_new_pid_namespace(&table, isolated, 1), 0);
+    CHECK_EQ(kernel_ptable_new_pid_namespace(&table, elsewhere, 1), 0);
+    CHECK_EQ(kernel_ptable_get(&table, isolated, &other), 0);
+    kernel_ptable_pidfd_made(&table, isolated, other.identity);
+    kernel_ptable_exit(&table, isolated, 100 << 8);
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, isolated, KERNEL_WEXITED, &got, NULL), isolated);
+    CHECK_EQ(kernel_ptable_reaped_status(&table, 1, other.identity, &status), 0);
+    CHECK_EQ(status, 100 << 8);
+    CHECK_EQ(kernel_ptable_reaped_status(&table, elsewhere, other.identity, &status), -LINUX_EREMOTE);
+    free(records);
+}
+
 int main(void) {
     check_allocation();
+    check_reaped_status();
     check_exit_and_wait();
     check_clone_signal_policy();
     check_clone_parent();

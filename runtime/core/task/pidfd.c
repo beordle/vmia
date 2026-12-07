@@ -1,4 +1,5 @@
 #include "core/task/pidfd.h"
+#include "core/abi_wire.h"
 #include "core/errno_map.h"
 #include "core/fd/fd_events.h"
 #include "core/fs/kernfs.h"
@@ -20,9 +21,10 @@ enum {
 
 typedef struct {
     Instance *instance;
-    int32_t pid;       // canonical
-    uint64_t identity; // the allocation of `pid` that is this process
-    unsigned flags;    // KOPEN_RDWR and KOPEN_NONBLOCK
+    int32_t pid;       // canonical: the process's, or with `thread` the thread's
+    uint64_t identity; // the allocation of `pid` that is this process or thread
+    unsigned flags;    // KOPEN_RDWR, KOPEN_NONBLOCK, and KERNEL_PIDFD_THREAD (O_EXCL) with `thread`
+    uint8_t thread;    // PIDFD_THREAD: names one thread, not its process
     uint8_t cloning;   // KERNEL_PIDFD_CLONING
     KernelWakeWatch watch;
 } PidFile;
@@ -31,12 +33,16 @@ static const KernelFileOps pidfd_ops;
 
 typedef enum { PID_RUNNING, PID_ENDED, PID_GONE } PidState;
 
+// Linux's pidfd_poll: a process has ended once all its threads have (a zombie); a thread once it
+// has, which for its group's first thread may be before the others (leader_exited), and other
+// threads are gone as they end.
 static PidState state_of(const PidFile *file, KernelPidRecord *record) {
     KernelProcessTable *table = file->instance ? file->instance->processes : NULL;
-    if (!table || kernel_ptable_get(table, file->pid, record) || record->identity != file->identity ||
-        record->kind != KERNEL_PID_PROCESS)
+    if (!table || kernel_ptable_get(table, file->pid, record) || record->identity != file->identity)
         return PID_GONE;
-    return record->state == KERNEL_PID_ZOMBIE ? PID_ENDED : PID_RUNNING;
+    if (record->kind != KERNEL_PID_PROCESS) return file->thread ? PID_RUNNING : PID_GONE;
+    if (record->state == KERNEL_PID_ZOMBIE || (file->thread && record->leader_exited)) return PID_ENDED;
+    return PID_RUNNING;
 }
 
 static uint32_t pidfd_poll(void *object) {
@@ -65,9 +71,13 @@ static int64_t pidfd_read(void *object, void *buffer, size_t size, unsigned open
 
 static int pidfd_get_flags(void *object) { return (int)((PidFile *)object)->flags; }
 
+static unsigned open_flags(int thread, unsigned flags) {
+    return KOPEN_RDWR | (flags & KOPEN_NONBLOCK) | (thread ? KERNEL_PIDFD_THREAD : 0);
+}
+
 static int pidfd_set_flags(void *object, unsigned flags) {
     PidFile *file = object;
-    file->flags = KOPEN_RDWR | (flags & KOPEN_NONBLOCK);
+    file->flags = open_flags(file->thread, flags);
     return 0;
 }
 
@@ -94,11 +104,62 @@ static int pidfd_fdinfo(void *object, int32_t observer, char *out, size_t cap) {
     return size < 0 || (size_t)size >= cap ? -LINUX_EOVERFLOW : 0;
 }
 
-// Its pid, identity and flags (KOPEN_NONBLOCK, KERNEL_PIDFD_CLONING: a fork handoff's copy).
+// PIDFD_GET_INFO (Linux's pidfd_info), as the calling thread sees the process or thread: its ids
+// and its credentials, which Linux gives whatever the mask asks (PIDFD_INFO_PID and _CREDS), or,
+// once it is reaped and only when asked (PIDFD_INFO_EXIT), how it ended, if the table kept it
+// (KernelPidExit). EREMOTE for one outside the caller's pid namespace. No cgroup id: the instance
+// has no cgroups. A thread's end is not kept.
+static int64_t pidfd_info(const PidFile *file, LinuxPidfdInfo *info) {
+    uint64_t mask = info->mask;
+    *info = (LinuxPidfdInfo){0};
+    KernelTask *caller = kernel_current;
+    KernelProcessTable *table = file->instance ? file->instance->processes : NULL;
+    if (!table || !caller) return -LINUX_ESRCH;
+    int32_t observer = caller->process->pid;
+    KernelPidView view;
+    if (kernel_ptable_view(table, file->pid, &view) || view.task.identity != file->identity) {
+        int32_t status;
+        int kept = file->thread ? -LINUX_ESRCH : kernel_ptable_reaped_status(table, observer, file->identity, &status);
+        if (kept == -LINUX_EREMOTE) return kept;
+        if (!(mask & LINUX_PIDFD_INFO_EXIT)) return -LINUX_ESRCH;
+        if (!kept) {
+            info->mask = LINUX_PIDFD_INFO_EXIT;
+            info->exit_code = status;
+        }
+        return 0;
+    }
+    const KernelCredentials *cred = &view.task.cred;
+    info->pid = (uint32_t)kernel_ptable_pid_visible(table, observer, view.task.id);
+    // Outside the caller's pid namespace: EREMOTE, as Linux 6.18.14 and 6.19.10 on (before, ESRCH).
+    if (!info->pid) return -LINUX_EREMOTE;
+    info->tgid = (uint32_t)kernel_ptable_pid_visible(table, observer, view.process.id);
+    info->ppid = view.process.parent ? (uint32_t)kernel_ptable_pid_visible(table, observer, view.process.parent) : 0;
+    // Its parent is outside, and it is no namespace's first process.
+    if (!info->tgid || (!info->ppid && info->pid != 1)) return -LINUX_ESRCH;
+    const uint32_t uids[] = {cred->uid, cred->euid, cred->suid, cred->fsuid};
+    const uint32_t gids[] = {cred->gid, cred->egid, cred->sgid, cred->fsgid};
+    uint32_t *uid_out[] = {&info->ruid, &info->euid, &info->suid, &info->fsuid};
+    uint32_t *gid_out[] = {&info->rgid, &info->egid, &info->sgid, &info->fsgid};
+    for (int i = 0; i < 4; ++i) {
+        *uid_out[i] = kernel_cred_guest_id(caller, KERNEL_UID_MAP, uids[i]);
+        *gid_out[i] = kernel_cred_guest_id(caller, KERNEL_GID_MAP, gids[i]);
+    }
+    info->mask = LINUX_PIDFD_INFO_PID | LINUX_PIDFD_INFO_CREDS;
+    return 0;
+}
+
+// `argument` is NULL when the caller gave none (core/fd/sys_file.c).
+static int64_t pidfd_ioctl(void *object, uint32_t request, void *argument) {
+    if (request != KERNEL_PIDFD_GET_INFO) return -LINUX_ENOTTY;
+    return argument ? pidfd_info(object, argument) : -LINUX_EINVAL;
+}
+
+// Its pid, identity and flags (KOPEN_NONBLOCK, KERNEL_PIDFD_THREAD, KERNEL_PIDFD_CLONING: a fork
+// handoff's copy).
 static void put_record(const PidFile *file, SnapshotWriter *out) {
     snapshot_put_u32(out, (uint32_t)file->pid);
     snapshot_put_u64(out, file->identity);
-    snapshot_put_u32(out, (file->flags & KOPEN_NONBLOCK) | (file->cloning ? KERNEL_PIDFD_CLONING : 0));
+    snapshot_put_u32(out, (file->flags & (KOPEN_NONBLOCK | KERNEL_PIDFD_THREAD)) | (file->cloning ? KERNEL_PIDFD_CLONING : 0));
 }
 
 static int get_record(Instance *instance, SnapshotReader *in, GuestFdResource *out) {
@@ -106,7 +167,8 @@ static int get_record(Instance *instance, SnapshotReader *in, GuestFdResource *o
     uint64_t identity = snapshot_get_u64(in);
     unsigned flags = snapshot_get_u32(in);
     if (in->error) return in->error;
-    if (pid <= 0 || (flags & ~(unsigned)(KOPEN_NONBLOCK | KERNEL_PIDFD_CLONING))) return -LINUX_EINVAL;
+    if (pid <= 0 || (flags & ~(unsigned)(KOPEN_NONBLOCK | KERNEL_PIDFD_THREAD | KERNEL_PIDFD_CLONING)))
+        return -LINUX_EINVAL;
     return kernel_pidfd_create(instance, pid, identity, flags, out);
 }
 
@@ -133,17 +195,20 @@ static const KernelFileOps pidfd_ops = {
     .scope = KSCOPE_PROCESS, .after_fork = pidfd_after_fork, .no_stream_write = 1, .read = pidfd_read,
     .poll_mask = pidfd_poll, .wait_queue = pidfd_wait_queue,
     .get_flags = pidfd_get_flags, .set_flags = pidfd_set_flags, .stat = pidfd_stat, .describe = pidfd_describe,
-    .fdinfo = pidfd_fdinfo,
+    .fdinfo = pidfd_fdinfo, .ioctl = pidfd_ioctl,
     .snapshot = pidfd_snapshot, .close = pidfd_close,
 };
 
 int kernel_pidfd_create(Instance *instance, int32_t pid, uint64_t identity, unsigned flags, GuestFdResource *out) {
     PidFile *file = calloc(1, sizeof(*file));
     if (!file) return -LINUX_ENOMEM;
-    *file = (PidFile){.instance = instance, .pid = pid, .identity = identity,
-                      .flags = KOPEN_RDWR | (flags & KOPEN_NONBLOCK), .cloning = !!(flags & KERNEL_PIDFD_CLONING)};
-    if (instance && instance->wake && instance->process_exits)
-        kernel_wake_watch(instance->wake, &file->watch, instance->process_exits);
+    int thread = !!(flags & KERNEL_PIDFD_THREAD);
+    *file = (PidFile){.instance = instance, .pid = pid, .identity = identity, .flags = open_flags(thread, flags),
+                      .thread = (uint8_t)thread, .cloning = !!(flags & KERNEL_PIDFD_CLONING)};
+    if (instance && instance->wake && instance->task_exits)
+        kernel_wake_watch(instance->wake, &file->watch, instance->task_exits);
+    // Its process's status outlives its reaping (PIDFD_INFO_EXIT).
+    if (instance && instance->processes && !thread) kernel_ptable_pidfd_made(instance->processes, pid, identity);
     *out = (GuestFdResource){.metadata = file, .kind = GUEST_FILE_KERNEL, .ops = &pidfd_ops};
     return 0;
 }
@@ -158,14 +223,13 @@ int64_t kernel_pidfd_open(KernelTask *task, GuestFdTable *files, int64_t pid, ui
     KernelProcess *process = task->process;
     KernelProcessTable *table = kernel_process_table(process);
     if (!table) return -LINUX_ENOSYS;
-    // PIDFD_THREAD (O_EXCL), a pidfd of one thread, is not offered.
-    if (flags & ~(uint64_t)KERNEL_PIDFD_NONBLOCK) return -LINUX_EINVAL;
+    if (flags & ~(uint64_t)(KERNEL_PIDFD_NONBLOCK | KERNEL_PIDFD_THREAD)) return -LINUX_EINVAL;
     if ((int32_t)pid != pid || pid <= 0) return -LINUX_EINVAL;
     int32_t canonical = kernel_ptable_pid_resolve(table, process->pid, (int32_t)pid);
     KernelPidRecord record;
     if (!canonical || kernel_ptable_get(table, canonical, &record)) return -LINUX_ESRCH;
-    // A thread other than its group's leader has no pidfd of its own (PIDFD_THREAD is not offered).
-    if (record.kind != KERNEL_PID_PROCESS) return -LINUX_EINVAL;
+    // A thread other than its group's first names no process (Linux 6.9 and later: ENOENT).
+    if (record.kind != KERNEL_PID_PROCESS && !(flags & KERNEL_PIDFD_THREAD)) return -LINUX_ENOENT;
     GuestFdResource resource;
     int error = kernel_pidfd_create(process->instance, canonical, record.identity, (unsigned)flags, &resource);
     if (error) return error;
@@ -189,20 +253,25 @@ int kernel_pidfd_target(const GuestFdTable *files, int fd, int32_t *pid, int *no
     return error;
 }
 
-// The process `resource` names, canonical: a pidfd's, or an open /proc/PID directory's, by the id
-// it was opened by. 0 or a negative errno.
-static int named_process(KernelProcessTable *table, int32_t caller, const GuestFdResource *resource, int32_t *pid) {
+// The process or thread `resource` names, canonical: a pidfd's, or an open /proc/ID directory's,
+// whose allocation it was opened on; and whether a signal goes to that thread unless the caller
+// says otherwise (a pidfd of PIDFD_THREAD's). 0 or a negative errno.
+static int named_task(KernelProcessTable *table, const GuestFdResource *resource, int32_t *pid, int *thread) {
+    KernelPidRecord record;
     if (kernel_pidfd_is_resource(resource)) {
         const PidFile *file = resource->metadata;
-        KernelPidRecord record;
         if (state_of(file, &record) == PID_GONE) return -LINUX_ESRCH;
         *pid = file->pid;
+        *thread = file->thread;
         return 0;
     }
-    int32_t opened = kernel_procfs_process_directory(resource);
+    uint64_t identity;
+    int32_t opened = kernel_procfs_process_directory(resource, &identity);
     if (!opened) return -LINUX_EBADF;
-    *pid = kernel_ptable_pid_resolve(table, caller, opened);
-    return *pid ? 0 : -LINUX_ESRCH;
+    if (kernel_ptable_get(table, opened, &record) || record.identity != identity) return -LINUX_ESRCH;
+    *pid = opened;
+    *thread = 0;
+    return 0;
 }
 
 int64_t kernel_pidfd_send_signal(KernelTask *task, const GuestFdTable *files, int64_t fd, uint64_t signal,
@@ -217,13 +286,16 @@ int64_t kernel_pidfd_send_signal(KernelTask *task, const GuestFdTable *files, in
     int error = guest_fd_use(files, (int)fd, &description);
     if (error) return error;
     int32_t canonical;
-    error = named_process(table, process->pid, guest_file_resource(description), &canonical);
+    int thread;
+    error = named_task(table, guest_file_resource(description), &canonical, &thread);
     guest_file_release(description);
     if (error) return error;
     // A process outside the caller's pid namespace (Linux's access_pidfd_pidns).
     if (!kernel_ptable_pid_visible(table, process->pid, canonical)) return -LINUX_EINVAL;
     KernelSignalScope scope = flags == PIDFD_SIGNAL_THREAD           ? KERNEL_SIGNAL_TO_THREAD
                               : flags == PIDFD_SIGNAL_PROCESS_GROUP ? KERNEL_SIGNAL_TO_GROUP
+                              : flags == PIDFD_SIGNAL_THREAD_GROUP  ? KERNEL_SIGNAL_TO_PROCESS
+                              : thread                               ? KERNEL_SIGNAL_TO_THREAD
                                                                      : KERNEL_SIGNAL_TO_PROCESS;
     return kernel_signal_pid(task, canonical, scope, signal, info);
 }

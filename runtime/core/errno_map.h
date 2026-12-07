@@ -47,6 +47,7 @@
     X(EIDRM,           43)  \
     X(ENODATA,         61)  \
     X(ETIME,           62)  \
+    X(EREMOTE,         66)  \
     X(ENOLINK,         67)  \
     X(ELIBBAD,         80)  \
     X(EPROTO,          71)  \
@@ -259,6 +260,9 @@ static inline int linux_errno_from_posix(int error) {
 #endif
 #ifdef ETIME
     case ETIME:        return LINUX_ETIME;
+#endif
+#ifdef EREMOTE
+    case EREMOTE:      return LINUX_EREMOTE;
 #endif
 #ifdef ENOLINK
     case ENOLINK:      return LINUX_ENOLINK;
