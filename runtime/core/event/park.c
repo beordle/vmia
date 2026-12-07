@@ -83,6 +83,17 @@ int64_t kernel_park_hold(KernelTask *task, size_t waits, size_t natives, KernelP
     return KERNEL_PARK;
 }
 
+int64_t kernel_park_hold_word(KernelTask *task, KernelParkWordWait wait_word, void *context, _Atomic uint32_t *word,
+                              uint32_t seen) {
+    if (kernel_signal_deliverable(task)) return -LINUX_EINTR;
+    KernelPark *park = &task->park;
+    park->wait_word = wait_word;
+    park->word_context = context;
+    park->word = word;
+    park->word_seen = seen;
+    return KERNEL_PARK;
+}
+
 int64_t kernel_park_timeout(KernelTask *task, int64_t relative_ns) {
     if (relative_ns < 0) return -1;
     KernelPark *park = &task->park;
@@ -127,7 +138,8 @@ void kernel_park_wait(KernelTask *task) {
     // As any sleep of the thread's: S in /proc, a context switch for perf (kernel_block_begin);
     // the call holds no lock here.
     kernel_block_begin(task);
-    if (park->wait_native) park->wait_native(park->natives, park->native_count, &park->blocker, park->deadline_ns);
+    if (park->wait_word) park->wait_word(park->word_context, task, park->word, park->word_seen);
+    else if (park->wait_native) park->wait_native(park->natives, park->native_count, &park->blocker, park->deadline_ns);
     else kernel_blocker_wait_interruptible(&park->blocker, park->deadline_ns);
     kernel_block_end(task);
 }
@@ -148,6 +160,8 @@ void kernel_park_settle(KernelTask *task) {
     park->wait_count = 0;
     park->native_count = 0;
     park->wait_native = NULL;
+    park->wait_word = NULL;
+    park->word = NULL;
     park->deadline_ns = -1;
     park->redo = 1;
 }

@@ -355,8 +355,11 @@ int64_t kernel_wait4(KernelTask *task, const uint64_t args[6]) {
     KernelWaitResult got;
     int32_t caller = options & KERNEL_WNOTHREAD ? task->tid : process->pid;
     KernelProcessTable *table = kernel_process_table(process);
+    // A wait for a child parks (core/event/park.h): it has changed nothing until it finds one.
+    int was_open = kernel_park_open(task);
     int32_t found = waited(task, table,
                            kernel_ptable_wait(table, task, caller, kernel_wait4_selector(pid), options | KERNEL_WEXITED, &got));
+    kernel_park_close(task, was_open);
     return found <= 0 ? found : kernel_wait4_output(process->memory, args[1], args[3], &got);
 }
 
@@ -390,8 +393,10 @@ int64_t kernel_waitid(KernelTask *task, const GuestFdTable *files, const uint64_
     KernelWaitResult got;
     int32_t caller = options & KERNEL_WNOTHREAD ? task->tid : process->pid;
     KernelProcessTable *table = kernel_process_table(process);
+    int was_open = kernel_park_open(task);
     int32_t found = waited(task, table, kernel_ptable_wait(table, task, caller, selector,
                                                            nonblock ? options | KERNEL_WNOHANG : options, &got));
+    kernel_park_close(task, was_open);
     // A nonblocking pidfd's child not ready yet, where the caller did not ask for WNOHANG itself.
     if (!found && nonblock && !(options & KERNEL_WNOHANG)) return -LINUX_EAGAIN;
     return found < 0 ? found : kernel_waitid_output(process->memory, args[2], args[4], found ? &got : NULL);

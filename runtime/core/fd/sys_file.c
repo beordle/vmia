@@ -1419,7 +1419,10 @@ static int64_t sys_flock(KernelFiles *files, const uint64_t args[6]) {
     int kind = operation & ~LINUX_LOCK_NB;
     if (kind != LINUX_LOCK_SH && kind != LINUX_LOCK_EX && kind != LINUX_LOCK_UN) return -LINUX_EINVAL;
     GuestFileDescription *file = guest_fd_acquire(files->table, fd);
+    // A lock that has to wait parks (core/event/park.h); the call has changed nothing then.
+    int was_open = kernel_park_open(kernel_current);
     int result = flock_file(files, calling_process(), file, operation);
+    kernel_park_close(kernel_current, was_open);
     guest_file_release(file);
     return result;
 }
@@ -1501,7 +1504,9 @@ static int64_t sys_fcntl_lock(KernelFiles *files, const GuestMemory *memory, int
                      (request.type == LINUX_F_WRLCK && access == KOPEN_RDONLY))) {
         result = -LINUX_EBADF; // a lock needs the access it guards
     } else {
+        int was_open = testing ? 0 : kernel_park_open(kernel_current);
         result = lock_in_core(files, calling_process(), resource, file, command, &answer, &instance_pid);
+        if (!testing) kernel_park_close(kernel_current, was_open);
     }
     if (!result && !testing && command < LINUX_F_OFD_GETLK && request.type != LINUX_F_UNLCK && kernel_current) {
         files->table->posix_lock_pid = guest_fd_lock_owner(files->table, kernel_current->process->pid);
