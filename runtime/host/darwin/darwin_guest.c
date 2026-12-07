@@ -1846,10 +1846,12 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
 
     if (is_fixed_noreplace && !mm_range_free(task.memory, args[0], size)) return -LINUX_EEXIST;
     if (process.darwin.platform_code != DARWIN_PLATFORM_CODE_UNKNOWN && (args[2] & 4)) {
-        // Stock dyld tests each subcache with a private RX view of its first page.
-        if (is_shared || source || !res || darwin_file_owner(res) != &task.mounts[ROOT_MOUNT] ||
-            args[2] != 5 || args[5] || size != task.memory->page_size ||
-            !darwin_shared_cache_platform_header(mapping.fd, size))
+        const ProxyFs *lower = &task.mounts[ROOT_MOUNT];
+        int readonly = !is_shared && !source && res && !(args[2] & 2) && darwin_file_owner(res) == lower;
+        // Stock dyld probes each cache file with a private RX view of its first page.
+        int cache_probe = readonly && args[2] == 5 && !args[5] && size == task.memory->page_size &&
+                          darwin_shared_cache_platform_header(mapping.fd, size);
+        if (!cache_probe && (!readonly || proxy_fs_verify_platform_text(lower, res, mapping.offset, size)))
             kernel_darwin_set_platform_code(&process, DARWIN_PLATFORM_CODE_UNKNOWN);
     }
     if (source && is_shared && task.memory->objects) {

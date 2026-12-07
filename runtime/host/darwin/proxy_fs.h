@@ -42,5 +42,6 @@ int proxy_fs_file_utimens(const ProxyFs *fs, int fd, const KernelTimespec times[
 int64_t proxy_fs_file_getxattr(const ProxyFs *fs, int fd, const char *name, void *out, size_t capacity);
 int proxy_fs_measure_platform_code(const ProxyFs *fs, const GuestFdResource *file,
                                    uint8_t digest[SHA256_DIGEST_BYTES]);
+int proxy_fs_verify_platform_text(const ProxyFs *fs, const GuestFdResource *file, uint64_t offset, uint64_t length);
 
 #endif

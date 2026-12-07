@@ -1,6 +1,7 @@
 // The launcher's side of the guest's host directories (rootfs.h).
 
 #include "rootfs.h"
+#include "abi/darwin/macho.h"
 #include "abi/darwin/sandbox.h"
 #include "abi/darwin/wire.h"
 #include "../../core/errno_map.h"
@@ -14,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -49,13 +51,16 @@ static int write_dir_flags(int fd, uint32_t value) {
     return fremovexattr(fd, DIRECTORY_FLAGS_ATTRIBUTE, 0) && errno != ENOATTR ? failure() : 0;
 }
 
-static int copy_code(int source, int copy, uint8_t digest[SHA256_DIGEST_BYTES]) {
-    enum { MAXIMUM = 16 * 1024 * 1024 };
+enum { MAXIMUM_BOOT_CODE = 16 * 1024 * 1024 };
+static const char APPLE_PLATFORM_REQUIREMENT[] = "-R=anchor apple and !(platform = 0)";
+
+static int copy_code(int source, int copy, size_t maximum, uint8_t *digest) {
     struct stat status;
-    if (fstat(source, &status) || !S_ISREG(status.st_mode) || status.st_size <= 0 || status.st_size > MAXIMUM)
+    if (fstat(source, &status) || !S_ISREG(status.st_mode) || status.st_size <= 0 ||
+        (uint64_t)status.st_size > maximum)
         return -1;
     Sha256 hash;
-    sha256_init(&hash);
+    if (digest) sha256_init(&hash);
     unsigned char bytes[16384];
     size_t remaining = (size_t)status.st_size;
     while (remaining) {
@@ -69,10 +74,10 @@ static int copy_code(int source, int copy, uint8_t digest[SHA256_DIGEST_BYTES]) 
             if (written <= 0) return -1;
             at += (size_t)written;
         }
-        sha256_update(&hash, bytes, (size_t)count);
+        if (digest) sha256_update(&hash, bytes, (size_t)count);
         remaining -= (size_t)count;
     }
-    sha256_final(&hash, digest);
+    if (digest) sha256_final(&hash, digest);
     return 0;
 }
 
@@ -95,8 +100,7 @@ static int check_code_signature(char *path, const char *requirement) {
     return waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-static int verify_open_code(const Rootfs *fs, int source, const char *requirement,
-                            uint8_t digest[SHA256_DIGEST_BYTES]) {
+static int verify_open_code(const Rootfs *fs, int source, const char *requirement, size_t maximum, uint8_t *digest) {
     if (!fs->scratch[0]) return 0;
     // Validate the same private copy that we hash. The selected rootfs cannot race verification
     // by changing the source between the signature check and the measurement.
@@ -105,7 +109,7 @@ static int verify_open_code(const Rootfs *fs, int source, const char *requiremen
     int fd = mkstemp(temporary);
     int valid = 0;
     if (fd >= 0) {
-        int copied = copy_code(source, fd, digest);
+        int copied = copy_code(source, fd, maximum, digest);
         if (!close(fd) && !copied) valid = check_code_signature(temporary, requirement);
         unlink(temporary);
     }
@@ -117,7 +121,7 @@ static int verify_boot_executable(Rootfs *fs, const char *path, const char *requ
     DirFs *lower = &fs->mounts[ROOT_MOUNT].dir;
     KernelOpened opened;
     if (dir_fs_ops.open(lower, dir_fs_root(lower), path, KOPEN_NOFOLLOW | KOPEN_NONBLOCK, 0, &opened)) return 0;
-    int valid = verify_open_code(fs, host_file_fd(&opened.resource), requirement, digest);
+    int valid = verify_open_code(fs, host_file_fd(&opened.resource), requirement, MAXIMUM_BOOT_CODE, digest);
     guest_resource_close(opened.resource);
     return valid;
 }
@@ -131,6 +135,20 @@ static int sealed_code_source(int fd) {
         return 0;
     return (attributes.volume.valid[VOL_CAPABILITIES_FORMAT] &
             attributes.volume.capabilities[VOL_CAPABILITIES_FORMAT] & VOL_CAP_FMT_SEALED) != 0;
+}
+
+static int verify_library_text(const Rootfs *fs, int fd, uint64_t offset, size_t length) {
+    // The caller established that this retained fd is on the sealed lower root. Its
+    // text layout and the private copy examined by codesign refer to the same bytes.
+    struct stat status;
+    if (fstat(fd, &status) || !S_ISREG(status.st_mode) || status.st_size <= 0 ||
+        (uint64_t)status.st_size > SIZE_MAX) return 0;
+    size_t size = (size_t)status.st_size;
+    void *bytes = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (bytes == MAP_FAILED) return 0;
+    int text = darwin_macho_library_text(bytes, size, offset, length);
+    munmap(bytes, size);
+    return text && verify_open_code(fs, fd, APPLE_PLATFORM_REQUIREMENT, size, NULL);
 }
 
 static int prepare_darwin_boot_code(Rootfs *fs) {
@@ -387,12 +405,14 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
     int nonzero = request->flags != 0;
     switch (request->query) {
     case ROOTFS_OPEN: return open_entry(fs, request, file);
-    case ROOTFS_MEASURE_PLATFORM_CODE: {
+    case ROOTFS_MEASURE_PLATFORM_CODE: case ROOTFS_VERIFY_PLATFORM_TEXT: {
         if (node.fd < 0) return -LINUX_EBADF;
         if (node.mount != ROOT_MOUNT || fs->mounts[ROOT_MOUNT].writable || !sealed_code_source(node.fd))
             return -LINUX_EACCES;
-        static const char requirement[] = "-R=anchor apple and !(platform = 0)";
-        return verify_open_code(fs, node.fd, requirement, reply->code_digest) ? 0 : -LINUX_EACCES;
+        int verified = request->query == ROOTFS_MEASURE_PLATFORM_CODE
+            ? verify_open_code(fs, node.fd, APPLE_PLATFORM_REQUIREMENT, MAXIMUM_BOOT_CODE, reply->code_digest)
+            : verify_library_text(fs, node.fd, request->flags, request->mode);
+        return verified ? 0 : -LINUX_EACCES;
     }
     case ROOTFS_GETXATTR_FD: {
         if (node.fd < 0) return -LINUX_EBADF;

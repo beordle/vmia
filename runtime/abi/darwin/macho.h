@@ -12,6 +12,9 @@ typedef struct {
 } DarwinExecutable;
 
 int darwin_macho_candidate(const unsigned char *bytes, size_t length);
+// True when the file range lies in read-only text and in the contiguous code-signing
+// coverage of an ARM64 dylib or bundle. The host authenticates the signature separately.
+int darwin_macho_library_text(const unsigned char *bytes, size_t length, uint64_t offset, uint64_t size);
 int darwin_macho_plan(const unsigned char *bytes, size_t length, unsigned type, ElfImage *plan,
                       DarwinExecutable *executable);
 int darwin_macho_stack(GuestRegion stack, unsigned char *storage, uint64_t header, int dynamic,

@@ -15,6 +15,7 @@ enum {
     CPU_TYPE_ARM64 = 0x0100000c,
     ARM_THREAD_STATE64 = 6, ARM_THREAD_STATE64_COUNT = 68,
     LC_SEGMENT_64 = 0x19, LC_UNIXTHREAD = 5, LC_LOAD_DYLINKER = 0xe, LC_CODE_SIGNATURE = 0x1d,
+    MH_DYLIB = 6, MH_BUNDLE = 8,
     VM_PROT_READ = 1, VM_PROT_WRITE = 2, VM_PROT_EXECUTE = 4,
 };
 
@@ -87,13 +88,14 @@ int darwin_macho_candidate(const unsigned char *bytes, size_t length) {
     return magic == MH_MAGIC_64 || magic == FAT_CIGAM || magic == FAT_CIGAM_64;
 }
 
-static int arm64_slice(const unsigned char *data, size_t size, size_t *start, size_t *length) {
+static int arm64_slice(const unsigned char *data, size_t size, uint64_t at, uint64_t amount,
+                       size_t *start, size_t *length) {
     if (size < sizeof(uint32_t)) return 0;
     uint32_t magic = word(data);
     if (magic == MH_MAGIC_64) {
         *start = 0;
         *length = size;
-        return 1;
+        return in_file(at, amount, size);
     }
     if (magic != FAT_CIGAM && magic != FAT_CIGAM_64) return 0;
     if (size < sizeof(FatHeader)) return 0;
@@ -116,6 +118,7 @@ static int arm64_slice(const unsigned char *data, size_t size, size_t *start, si
             slice_size = __builtin_bswap64(arch.size);
         }
         if (!in_file(offset, slice_size, size)) return 0;
+        if (amount && (at < offset || !in_file(at - offset, amount, (size_t)slice_size))) continue;
         *start = (size_t)offset;
         *length = (size_t)slice_size;
         return 1;
@@ -123,12 +126,88 @@ static int arm64_slice(const unsigned char *data, size_t size, size_t *start, si
     return 0;
 }
 
+static int signed_code_covers(const unsigned char *blob, size_t size, uint64_t end) {
+    enum { SUPER_HEADER = 12, SLOT_SIZE = 8, DIRECTORY_HEADER = 44, SCATTER_VERSION = 0x20100,
+           SCATTER_OFFSET = 44, LIMIT64_VERSION = 0x20300, LIMIT64_OFFSET = 56 };
+    if (size < SUPER_HEADER || __builtin_bswap32(word(blob)) != 0xfade0cc0u) return 0;
+    uint32_t length = __builtin_bswap32(word(blob + 4)), count = __builtin_bswap32(word(blob + 8));
+    if (length < SUPER_HEADER || length > size || count > (length - SUPER_HEADER) / SLOT_SIZE) return 0;
+    int have_primary = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const unsigned char *slot = blob + SUPER_HEADER + i * SLOT_SIZE;
+        uint32_t type = __builtin_bswap32(word(slot));
+        if (type && (type < 0x1000 || type >= 0x1005)) continue;
+        uint32_t offset = __builtin_bswap32(word(slot + 4));
+        if (offset < SUPER_HEADER + count * SLOT_SIZE || !in_file(offset, DIRECTORY_HEADER, length)) return 0;
+        const unsigned char *dir = blob + offset;
+        uint32_t bytes = __builtin_bswap32(word(dir + 4)), version = __builtin_bswap32(word(dir + 8));
+        if (__builtin_bswap32(word(dir)) != 0xfade0c02u || bytes < DIRECTORY_HEADER ||
+            !in_file(offset, bytes, length)) return 0;
+        if (version >= SCATTER_VERSION &&
+            (bytes < SCATTER_OFFSET + 4 || word(dir + SCATTER_OFFSET))) return 0;
+        uint64_t limit = __builtin_bswap32(word(dir + 32));
+        if (!limit && version >= LIMIT64_VERSION) {
+            uint64_t large;
+            if (bytes < LIMIT64_OFFSET + sizeof(large)) return 0;
+            memcpy(&large, dir + LIMIT64_OFFSET, sizeof(large));
+            limit = __builtin_bswap64(large);
+        }
+        unsigned hash_size = dir[36], page_shift = dir[39];
+        uint32_t hash_offset = __builtin_bswap32(word(dir + 16)), slots = __builtin_bswap32(word(dir + 28));
+        if (end > limit || !hash_size || !page_shift || page_shift > 30 ||
+            hash_offset < DIRECTORY_HEADER || ((end - 1) >> page_shift) >= slots ||
+            !in_file(hash_offset, (uint64_t)slots * hash_size, bytes)) return 0;
+        have_primary |= type == 0;
+    }
+    return have_primary;
+}
+
+int darwin_macho_library_text(const unsigned char *bytes, size_t length, uint64_t offset, uint64_t size) {
+    size_t start, slice_size;
+    if (!size || !arm64_slice(bytes, length, offset, size, &start, &slice_size) || slice_size < sizeof(MachHeader))
+        return 0;
+    const unsigned char *data = bytes + start;
+    MachHeader header;
+    memcpy(&header, data, sizeof(header));
+    if (header.magic != MH_MAGIC_64 || header.cputype != CPU_TYPE_ARM64 ||
+        (header.filetype != MH_DYLIB && header.filetype != MH_BUNDLE) ||
+        !in_file(sizeof(header), header.sizeofcmds, slice_size) ||
+        !header.ncmds || header.ncmds > header.sizeofcmds / sizeof(LoadCommand)) return 0;
+
+    uint64_t at = offset - start, end = at + size;
+    const unsigned char *cursor = data + sizeof(header), *commands_end = cursor + header.sizeofcmds;
+    int text = 0, signed_text = 0;
+    for (uint32_t i = 0; i < header.ncmds; ++i) {
+        LoadCommand command;
+        if ((size_t)(commands_end - cursor) < sizeof(command)) return 0;
+        memcpy(&command, cursor, sizeof(command));
+        if (command.cmdsize < sizeof(command) || command.cmdsize > (size_t)(commands_end - cursor) ||
+            (command.cmdsize & 7)) return 0;
+        if (command.cmd == LC_SEGMENT_64) {
+            SegmentCommand seg;
+            if (command.cmdsize < sizeof(seg)) return 0;
+            memcpy(&seg, cursor, sizeof(seg));
+            if ((seg.initprot & VM_PROT_EXECUTE) && !((seg.initprot | seg.maxprot) & VM_PROT_WRITE) &&
+                seg.filesize <= seg.vmsize && at >= seg.fileoff && in_file(at - seg.fileoff, size, seg.filesize) &&
+                in_file(seg.fileoff, seg.filesize, slice_size)) text = 1;
+        } else if (command.cmd == LC_CODE_SIGNATURE) {
+            if (command.cmdsize != 16 || signed_text) return 0;
+            uint32_t signature = word(cursor + 8), sig_size = word(cursor + 12);
+            if (end > signature || !in_file(signature, sig_size, slice_size) ||
+                !signed_code_covers(data + signature, sig_size, end)) return 0;
+            signed_text = 1;
+        }
+        cursor += command.cmdsize;
+    }
+    return cursor == commands_end && text && signed_text;
+}
+
 // Plan Mach-O segments in the existing image loader's format. phdr holds the Mach header address;
 // unlike an ELF phdr, it is the start of the file-backed __TEXT mapping.
 int darwin_macho_plan(const unsigned char *bytes, size_t length, unsigned type, ElfImage *plan,
                       DarwinExecutable *executable) {
     size_t offset, size;
-    if (!arm64_slice(bytes, length, &offset, &size) || size < sizeof(MachHeader))
+    if (!arm64_slice(bytes, length, 0, 0, &offset, &size) || size < sizeof(MachHeader))
         return -LINUX_ENOEXEC;
     const unsigned char *data = bytes + offset;
     MachHeader header;

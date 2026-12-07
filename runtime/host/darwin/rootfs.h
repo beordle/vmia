@@ -53,6 +53,7 @@ enum RootfsQuery {
     ROOTFS_TIMES_FD, // open file node and times
     ROOTFS_GETXATTR_FD, // open file node, attribute name and capacity
     ROOTFS_MEASURE_PLATFORM_CODE, // Apple-signed executable from the lower root
+    ROOTFS_VERIFY_PLATFORM_TEXT, // lower-root library descriptor, flags = file offset, mode = length
     ROOTFS_QUERY_COUNT,
 };
 
