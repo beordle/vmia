@@ -402,14 +402,14 @@ x86-64 的翻译器（`arch/x86_64/window.c`）：GS 基址是窗口基址，gue
 
 **故障的精确性**（契约见 `arch/window.h` 的"Faults are the guest instruction's"）。窗口里的故障要像普通模式一样是 guest 指令自己的：guest 的信号处理函数运行，看到这条指令开始时的寄存器。引擎只有一种机制，即翻译附带的故障修复记录（`X86FaultFixup`）：它说明译文中某处被借走的 guest 寄存器在哪、怎么还原，只在故障时重新翻译那个块才生成，平时不占翻译代码一个字节。两种架构各按自己的条件做到最便宜：
 
-- **arm64（iOS 用的那一个）**：窗口改写只用引擎自己的 x26–x28，guest 寄存器在本条指令最后一次访存之前不变，所以什么都不用登记，运行时零开销。arm64 窗口翻译器从第一天就照这条写，并在 qemu-aarch64 下带故障测试（原生对照）。
+- **arm64（iOS 用的那一个）**：窗口翻译器和引擎接线已在 `claude/stress-sweep` 分支上做完（还没进 main；那里的本节第 4 步有详细说明）。普通访存只用引擎自己的 x26、x27，基址的写回放在访问之后，所以不用登记，运行时零开销；故障推迟到安全点，按 guest 指令和寄存器重算 guest 地址（`aarch64_shadow_fault_address`）。例外是从值设 SP、LDR literal、DC ZVA：它们查表时借一个 guest 寄存器（存进线程状态的 `FN_SCRATCH3`），没有登记；查表只在表的保护区（地址超过 47 位）出故障，那时被借的寄存器不会还原。这和下面 x86-64 的"尚缺"是同一个角落。
 - **x86-64**：没有空闲寄存器，只能借 guest 的，所以在借着寄存器时的每次访存前登记一条记录（`window.c` 的 `Held`；还原方式：从栈槽读回；"减去另一个寄存器"，把换成宿主地址的 RDI、RSI、RBX 换回来；"从另一个寄存器复制"，`leave` 的 RSP）。不用"先探测再访存"：写操作探测不了（要写回原值，和别的线程的写有竞争），`rep` 串指令可能在中途才出故障。
 
-x86-64 的现状：RSP 当值带内存操作数（含远 RIP 相对）、`push rsp`/`pop rsp`、串指令（`rep` 中途的进度照实保留）、`enter`、`leave`，以及 chunked 的 `xlat`、`maskmov`、`mov moffs` 都已登记；chunked 窗口里这些没有 ModRM 的指令，故障地址由引擎按还原后的寄存器反推（`engine/shadow/x86_64.c` 的 `implicit_operand_address`）。`tests/linux/window_fault.c` 在原生、普通模式和两种窗口下逐行比较 guest 处理函数看到的信号、地址和寄存器。`maskmovdqu` 的故障地址只比较到 16 字节：报告其中哪个字节是 CPU 自己的（这台机器上，未映射页开头 16 字节报第 9 个，与掩码无关），而 chunked 的访存以不带地址的 `#GP` 出故障，只能按寄存器给出。
+x86-64 的现状：RSP 当值带内存操作数（含远 RIP 相对）、`push rsp`/`pop rsp`、串指令（`rep` 中途的进度照实保留）、`enter`、`leave`，以及 chunked 的 `xlat`、`maskmov`、`mov moffs` 都已登记；chunked 窗口里这些没有 ModRM 的指令，故障地址由引擎按还原后的寄存器反推（`engine/shadow/x86_64.c` 的 `implicit_operand_address`）。`tests/linux/window_fault.c` 在原生、普通模式和两种窗口下逐行比较 guest 处理函数看到的信号、地址和寄存器；它还按 static PIE 构建一份，worker 把它放在 2 GiB 以上，RSP 与 RIP 相对操作数的用例就走超出 disp32 的路径。`maskmovdqu` 的故障地址只比较到 16 字节：报告其中哪个字节是 CPU 自己的（这台机器上，未映射页开头 16 字节报第 9 个，与掩码无关），而 chunked 的访存以不带地址的 `#GP` 出故障，只能按寄存器给出。
 
 唯一要多花指令的是 `leave`：它在读 `[rbp]` 之前已经改掉 RSP，旧 RSP 要留在 r11 里（多一次存、一次复制、一次读）。代价（4 核虚拟机，每次调用都以 `leave` 返回的微基准，3 亿次，交替 5 轮）：线性窗口 1649.7/1723.0 ms 到 1712.1/1745.5 ms（最小/中位，+1–4%），分块窗口在噪声内（1938.3/1978.7 到 1896.8/1948.7），原生 189.5/210.6。只读探测至少也要一次读加一次写，不会更便宜，所以 `leave` 也用登记。
 
-尚缺：chunked 窗口里把栈指针设成超出 47 位的值（`mov rsp, r`），查表落在表的保护区里，进程被结束；CPU 要到第一次用这个栈时才出故障，那时程序同样崩溃。
+尚缺（两种架构共有）：分块窗口里查表的地址超出 47 位时（x86-64 的 `mov rsp, r`；aarch64 的设 SP、DC ZVA），表的保护区当场出故障：x86-64 结束进程，aarch64 的被借寄存器不还原；CPU 要到第一次用这个栈、或真正访存时才出故障。打算的修法：保护区不再固定出错，而是和表页一样按需建、整页填"没有块"的值（`GUEST_WINDOW_NO_CHUNK`），查表就不出故障，故障留到真正的访存，那里两种架构都已精确，借寄存器的那几处也不再需要登记。这要改 `core/mm/guest_window.c` 和各宿主的表页故障处理，`claude/stress-sweep` 正在改这一块（`GUEST_WINDOW_NO_CHUNK` 改成 2^55），等它进 main 后为两种架构一起做。
 
 现在能在窗口里跑的：静态和动态链接的程序（glibc 的 stdio、ld.so 的惰性绑定）、bash（管道、子 shell、后台任务）、python3。`tests/linux` 的 shadow 部分整体在 `ELFRUN_WINDOW=1` 下跑，失败的只剩窗口的固有限制。fork 和 execve 目前还是宿主 fork，窗口随进程复制，所以还不是"多个 guest 进程在一个宿主进程里"。
 

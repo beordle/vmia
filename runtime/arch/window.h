@@ -30,8 +30,10 @@
 //     (and what a string instruction had done by then). The engine has one mechanism for it, the
 //     fault fixups of the translation (x86-64: X86FaultFixup), which say where a guest register the
 //     code set aside is. A translator meets the rule the cheapest way its architecture allows:
-//       aarch64: the code works in the engine's own registers (x26..x28), and a guest register
-//                changes only after the instruction's last access, so there is nothing to record;
+//       aarch64: the code works in the engine's own registers (x26..x28) and writes a base back
+//                only after the access, so an ordinary access has nothing to record; where it
+//                borrows a guest register all the same (setting SP from a value, LDR literal,
+//                DC ZVA), an access or table load it makes meanwhile must be recorded as x86-64's;
 //       x86-64:  no register is free, so the code borrows guest registers, and records a fixup
 //                at each access it makes while one is borrowed. Probing an access first instead
 //                would not do: a store cannot be probed without writing (and a write of the same

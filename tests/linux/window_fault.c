@@ -7,7 +7,10 @@
 //
 // The instructions are the ones the x86-64 window mode rewrites with guest registers borrowed:
 // RSP as a value with a memory operand, string instructions (partway through, for REP), ENTER,
-// LEAVE, XLAT, MASKMOVDQU and MOV with a moffs operand.
+// LEAVE, XLAT, MASKMOVDQU and MOV with a moffs operand. RSP is also stored to and compared with a
+// RIP-relative operand, a page of the program's own unmapped as it starts: built as a static PIE,
+// which the worker places above 2 GiB, the window reaches it beyond a disp32, through a register
+// (the run prints which).
 
 #define _GNU_SOURCE
 #include <setjmp.h>
@@ -33,6 +36,9 @@ const void *case_code;
 
 // No page is ever at BAD: below Linux's lowest mappable address.
 #define BAD 0x1000
+
+// A page of the program's own, unmapped as it starts.
+__attribute__((aligned(4096))) unsigned char gone_page[4096];
 
 // enter_case(code): every register from case_regs, then a jump to code, which faults (or jumps to
 // case_end, which returns).
@@ -62,6 +68,8 @@ __asm__(".intel_syntax noprefix\n"
         CASE(add_rsp, "", "add rsp, [rbx]")
         CASE(load_rsp, "", "mov rsp, [rbx]")
         CASE(cmp_rsp, "", "cmp [rbx], rsp")
+        CASE(store_rsp_rip, "", "mov [rip + gone_page + 8], rsp")
+        CASE(cmp_rsp_rip, "", "cmp [rip + gone_page + 8], rsp")
         CASE(rep_movsb, "", "rep movsb")
         CASE(rep_stosq, "", "rep stosq")
         CASE(movsq_source, "", "movsq")
@@ -97,8 +105,9 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
 static unsigned char *edge;
 
 static void address(const char *what, uint64_t value) {
-    uint64_t at_edge = (uint64_t)(uintptr_t)edge;
+    uint64_t at_edge = (uint64_t)(uintptr_t)edge, gone = (uint64_t)(uintptr_t)gone_page;
     if (value - (at_edge - 4096) < 8192) printf(" %s=edge%+lld", what, (long long)(value - at_edge));
+    else if (value - gone < 4096) printf(" %s=gone%+lld", what, (long long)(value - gone));
     else printf(" %s=%#llx", what, (unsigned long long)value);
 }
 
@@ -136,7 +145,8 @@ static void run(const Case *c) {
 }
 
 #define EXTERN(name) extern const char case_##name[], fault_##name[]
-EXTERN(store_rsp); EXTERN(add_rsp); EXTERN(load_rsp); EXTERN(cmp_rsp); EXTERN(rep_movsb);
+EXTERN(store_rsp); EXTERN(add_rsp); EXTERN(load_rsp); EXTERN(cmp_rsp); EXTERN(store_rsp_rip);
+EXTERN(cmp_rsp_rip); EXTERN(rep_movsb);
 EXTERN(rep_stosq); EXTERN(movsq_source); EXTERN(lodsb); EXTERN(scasb); EXTERN(enter); EXTERN(enter_0);
 EXTERN(leave); EXTERN(xlat); EXTERN(maskmovdqu); EXTERN(moffs_load); EXTERN(moffs_store);
 #define AT(name) #name, case_##name, fault_##name
@@ -157,6 +167,14 @@ int main(void) {
         return 1;
     }
     edge = pages + 4096;
+    if (munmap(gone_page, sizeof gone_page)) {
+        perror("munmap");
+        return 1;
+    }
+    // Whether the window reaches the page beyond a disp32 (an absolute address that is no signed
+    // 32-bit one): on stderr, which the comparison leaves out.
+    fprintf(stderr, "gone_page beyond a disp32: %s\n",
+            (uint64_t)(uintptr_t)gone_page + 0x80000000u > UINT32_MAX ? "yes" : "no");
     memset(pages, 0x5a, 4096);
     uint64_t source = (uint64_t)(uintptr_t)pages, near_edge = (uint64_t)(uintptr_t)edge;
     const Case cases[] = {
@@ -164,6 +182,8 @@ int main(void) {
         {AT(add_rsp), 1, {{RBX, BAD}}},
         {AT(load_rsp), 1, {{RBX, BAD}}},
         {AT(cmp_rsp), 1, {{RBX, BAD}}},
+        {AT(store_rsp_rip), 0, {{0, 0}}},
+        {AT(cmp_rsp_rip), 0, {{0, 0}}},
         // 8 bytes copied, then the fault at the edge: RSI, RDI and RCX show how far it went.
         {AT(rep_movsb), 3, {{RSI, source}, {RDI, near_edge - 8}, {RCX, 32}}},
         {AT(rep_stosq), 2, {{RDI, near_edge - 16}, {RCX, 8}}},
