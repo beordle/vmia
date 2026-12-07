@@ -12,7 +12,7 @@
 // signal the tracer's restart passes on, suppresses or replaces; a tracer that ends lets its
 // tracees go. Registers and memory: PEEK/POKE TEXT, DATA and USER, GET/SET REGS and FPREGS,
 // GET/SET REGSET (NT_PRSTATUS, NT_PRFPREG), GET/SET SIGMASK, which the stopped tracee answers
-// itself, in its own host process, but for reads of its memory, which its process's relay answers
+// itself, in its own host process, but for its memory, which its process's relay reads and writes
 // (core/task/remote.h). Not yet (EIO): system call stops, events, single steps, hardware debug
 // registers.
 

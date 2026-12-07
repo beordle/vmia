@@ -4,9 +4,7 @@
 
 #include "abi/guest_abi.h"
 #include "core/errno_map.h"
-#include "core/event/kernel_lock.h"
 #include "core/instance/process_table.h"
-#include "core/mm/mm.h"
 #include "core/task/remote.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
@@ -32,10 +30,9 @@ enum {
 };
 
 // What a tracer asks of its stopped tracee, which the tracee does itself (KernelRemoteRequest.op,
-// KERNEL_REMOTE_THREAD); its memory's reads are its relay's (core/task/remote.h).
+// KERNEL_REMOTE_THREAD); its memory is its process relay's (core/task/remote.h).
 enum {
-    ASK_POKE = KERNEL_REMOTE_THREAD_OPS, // the input into its memory at `address`, as a debugger writes
-    ASK_GET_REGS, // register set `address` (NT_PRSTATUS, NT_PRFPREG) out
+    ASK_GET_REGS = KERNEL_REMOTE_THREAD_OPS, // register set `address` (NT_PRSTATUS, NT_PRFPREG) out
     ASK_SET_REGS, // register set `address` from the input
     ASK_GET_MASK, // its blocked signals
     ASK_SET_MASK,
@@ -93,53 +90,6 @@ static int thread_bases(KernelTask *task, int set, uint64_t bases[2]) {
     return result == -LINUX_ENOSYS && !set ? 0 : (int)result;
 }
 
-// What Linux's mprotect(2) takes for a region's permissions.
-static uint64_t protection_of(unsigned permissions) {
-    return (permissions & GUEST_READ ? 1u : 0) | (permissions & GUEST_WRITE ? 2u : 0) |
-           (permissions & GUEST_EXEC ? 4u : 0);
-}
-
-// A store of the tracer into the thread's memory, as Linux's access_process_vm with FOLL_FORCE: a
-// page the guest may not write (its code, for a breakpoint) takes it all the same. Such a page is
-// made writable for the store, through the worker's mprotect(2), and its protection put back; with
-// the address space locked for writing meanwhile, which no other thread then sees.
-static int poke(KernelTask *task, uint64_t address, const void *data, size_t size) {
-    const GuestMemory *memory = task->process->memory;
-    if (guest_copy_out_prefix(memory, (GuestAddress){address}, data, size) == size) return 0;
-    const GuestHost *host = task->process->guest_host;
-    if (!host || !host->operation || !memory->page_size) return -LINUX_EIO;
-    unsigned held = kernel_lock_widen(task, KSYS_LOCK_ALL);
-    uint64_t page_mask = (uint64_t)memory->page_size - 1;
-    int result = 0;
-    for (size_t done = 0; !result && done < size;) {
-        uint64_t at = address + done, page = at & ~page_mask;
-        size_t count = (size_t)(page + memory->page_size - at);
-        if (count > size - done) count = size - done;
-        size_t index;
-        if (!mm_find_region(memory, at, &index)) {
-            result = -LINUX_EIO;
-            break;
-        }
-        unsigned permissions = memory->regions[index].permissions;
-        const unsigned char *bytes = (const unsigned char *)data + done;
-        if (!(permissions & GUEST_WRITE)) {
-            uint64_t args[6] = {page, memory->page_size, protection_of(permissions | GUEST_WRITE)};
-            if (host->operation(task, GUEST_MPROTECT, args)) {
-                result = -LINUX_EIO;
-                break;
-            }
-            if (guest_copy_out_prefix(memory, (GuestAddress){at}, bytes, count) != count) result = -LINUX_EIO;
-            args[2] = protection_of(permissions);
-            host->operation(task, GUEST_MPROTECT, args);
-        } else if (guest_copy_out_prefix(memory, (GuestAddress){at}, bytes, count) != count) {
-            result = -LINUX_EIO;
-        }
-        done += count;
-    }
-    kernel_lock_narrow(task, held);
-    return result;
-}
-
 static int get_regs(Stop *stop, uint64_t set, unsigned char *out, uint64_t *size) {
     const GuestAbi *abi = stop->task->process->abi;
     if (set == LINUX_NT_PRSTATUS) {
@@ -177,7 +127,6 @@ static int64_t answer(Stop *stop, const KernelRemoteRequest *request, unsigned c
     uint64_t mask;
     *size = 0;
     switch (request->op) {
-    case ASK_POKE: return poke(task, request->address, data, (size_t)request->size);
     case ASK_GET_REGS: {
         uint64_t bytes = 0;
         int error = get_regs(stop, request->address, data, &bytes);
@@ -347,17 +296,19 @@ static int64_t inspect(KernelTask *task, KernelProcessTable *table, int32_t targ
     int error = kernel_ptable_ptrace_get(table, task->tid, target, 1, NULL);
     if (error) return error;
     switch (request_number) {
-    case LINUX_PTRACE_PEEKTEXT: case LINUX_PTRACE_PEEKDATA: {
-        // Its process's memory, which its relay reads (core/task/remote.h).
+    case LINUX_PTRACE_PEEKTEXT: case LINUX_PTRACE_PEEKDATA: case LINUX_PTRACE_POKETEXT:
+    case LINUX_PTRACE_POKEDATA: {
+        // Its process's memory, which its relay reads and writes (core/task/remote.h); a write as a
+        // debugger's, into its code too (FOLL_FORCE).
         KernelPidRecord thread;
         if (kernel_ptable_get(table, target, &thread)) return -LINUX_ESRCH;
-        int64_t got = kernel_remote_read(task, thread.tgid, address, &word, sizeof(word));
-        if (got != (int64_t)sizeof(word)) return got < 0 && got != -LINUX_EFAULT ? got : -LINUX_EIO;
-        // The raw call stores the word at `data` (the C library's wrapper returns it).
-        return guest_copy_out(memory, data, &word, sizeof(word)) ? -LINUX_EFAULT : 0;
+        int peek = request_number == LINUX_PTRACE_PEEKTEXT || request_number == LINUX_PTRACE_PEEKDATA;
+        int64_t done = peek ? kernel_remote_read(task, thread.tgid, 0, address, &word, sizeof(word))
+                            : kernel_remote_write(task, thread.tgid, 0, address, &word, sizeof(word), 1);
+        if (done != (int64_t)sizeof(word)) return done < 0 && done != -LINUX_EFAULT ? done : -LINUX_EIO;
+        // The raw PEEK stores the word at `data` (the C library's wrapper returns it).
+        return peek && guest_copy_out(memory, data, &word, sizeof(word)) ? -LINUX_EFAULT : 0;
     }
-    case LINUX_PTRACE_POKETEXT: case LINUX_PTRACE_POKEDATA:
-        return ask(task, target, ASK_POKE, address, &word, sizeof(word), NULL);
     case LINUX_PTRACE_PEEKUSER:
         error = user_word(task, target, address, &word, 0);
         if (error) return error;
