@@ -294,7 +294,15 @@ unsigned darwin_sandbox_service_operation(const char *name) {
     if (!strcmp(name, "appleevent-send")) return DARWIN_SANDBOX_APPLEEVENT_SEND;
     if (!strcmp(name, "authorization-right-obtain")) return DARWIN_SANDBOX_AUTHORIZATION_RIGHT;
     if (!strcmp(name, "job-creation")) return DARWIN_SANDBOX_JOB_CREATION;
+    if (!strcmp(name, "user-preference-read")) return DARWIN_SANDBOX_PREFERENCE_READ;
+    if (!strcmp(name, "managed-preference-read")) return DARWIN_SANDBOX_MANAGED_PREFERENCE_READ;
+    if (!strcmp(name, "user-preference-write")) return DARWIN_SANDBOX_PREFERENCE_WRITE;
     return 0;
+}
+
+static int preference_operation(unsigned operation) {
+    return operation == DARWIN_SANDBOX_PREFERENCE_READ || operation == DARWIN_SANDBOX_MANAGED_PREFERENCE_READ ||
+           operation == DARWIN_SANDBOX_PREFERENCE_WRITE;
 }
 
 int darwin_sandbox_service_filter(unsigned operation, uint64_t filter) {
@@ -304,6 +312,8 @@ int darwin_sandbox_service_filter(unsigned operation, uint64_t filter) {
         return filter == DARWIN_SANDBOX_RIGHT_NAME || filter == DARWIN_SANDBOX_NO_FILTER;
     if (operation == DARWIN_SANDBOX_JOB_CREATION)
         return filter == DARWIN_SANDBOX_PATH || filter == DARWIN_SANDBOX_NO_FILTER;
+    if (preference_operation(operation))
+        return filter == DARWIN_SANDBOX_PREFERENCE_DOMAIN || filter == DARWIN_SANDBOX_NO_FILTER;
     return 0;
 }
 
@@ -405,7 +415,7 @@ static int sandbox_unavailable_operation(unsigned operation) {
 int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsigned schema) {
     enum { OPERATIONS = 195, MACH_RULE = 1, PATH_RULE = 2, CREATE_RULE = 4,
            SHM_RULE = 8, FSCTL_RULE = 16, IO_OPEN_RULE = 32, TARGET_RULE = 64, SYSCTL_RULE = 128,
-           EXEC_RULE = 256, SOCKET_RULE = 512 };
+           EXEC_RULE = 256, SOCKET_RULE = 512, PREFERENCE_RULE = 1024 };
     if (schema != DARWIN_SANDBOX_MACOS_25A362 || !profile->bytes || profile->operations != OPERATIONS)
         return -LINUX_EOPNOTSUPP;
     const uint16_t required[OPERATIONS] = {
@@ -457,6 +467,10 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         [DARWIN_SANDBOX_SYSTEM_SCHED] = TARGET_RULE,
         [DARWIN_SANDBOX_SYSCTL] = SYSCTL_RULE,
         [DARWIN_SANDBOX_SYSCTL_WRITE] = SYSCTL_RULE,
+        // The guest preference service checks the client policy using its Mach audit token.
+        [DARWIN_SANDBOX_PREFERENCE_READ] = PREFERENCE_RULE,
+        [DARWIN_SANDBOX_MANAGED_PREFERENCE_READ] = PREFERENCE_RULE,
+        [DARWIN_SANDBOX_PREFERENCE_WRITE] = PREFERENCE_RULE,
     };
     for (unsigned i = 0; i < profile->operations; ++i) {
         if (required[i]) continue;
@@ -487,7 +501,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
             if (action == DARWIN_SANDBOX_EXEC_WITHOUT_PROFILE) coverage[i] = EXEC_RULE;
             else if (action >= 0)
                 coverage[i] = MACH_RULE | PATH_RULE | CREATE_RULE | SHM_RULE | FSCTL_RULE | IO_OPEN_RULE |
-                              TARGET_RULE | SYSCTL_RULE | EXEC_RULE | SOCKET_RULE;
+                              TARGET_RULE | SYSCTL_RULE | EXEC_RULE | SOCKET_RULE | PREFERENCE_RULE;
             continue;
         }
         unsigned yes = read16(node + 4), no = read16(node + 6);
@@ -516,14 +530,16 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
             continue;
         }
         int path = node[1] == DARWIN_SANDBOX_PATH;
+        int domain = node[1] == DARWIN_SANDBOX_PREFERENCE_DOMAIN;
         unsigned rule = 0;
         if (path) rule = PATH_RULE | CREATE_RULE | EXEC_RULE | SOCKET_RULE;
+        else if (domain) rule = PREFERENCE_RULE;
         else if (node[1] == SOCKET_CONTROL_NAME) rule = SOCKET_RULE;
         else if (node[1] == DARWIN_SANDBOX_POSIX_NAME) rule = SHM_RULE;
         else if (node[1] == IOKIT_ENTRY_CLASS || node[1] == IOKIT_CONNECTION) rule = IO_OPEN_RULE;
         else if (node[1] == DARWIN_SANDBOX_SYSCTL_NAME) rule = SYSCTL_RULE;
         else if (darwin_sandbox_is_name_filter(node[1])) rule = MACH_RULE;
-        const PatternInput empty = {.bytes = (const uint8_t *)"", .case_insensitive = path};
+        const PatternInput empty = {.bytes = (const uint8_t *)"", .case_insensitive = path || domain};
         if (rule && check_pattern(profile, node, &empty) >= 0) coverage[i] = rule & coverage[yes] & coverage[no];
     }
     int result = 0;
@@ -580,6 +596,8 @@ static int sandbox_pattern_decision(const DarwinSandboxProfile *profile, unsigne
             match = 0;
         } else if (!input && socket_address && node[1] == DARWIN_SANDBOX_PATH) {
             match = 0; // This endpoint has no filesystem name.
+        } else if (!input && preference_operation(operation) && node[1] == DARWIN_SANDBOX_PREFERENCE_DOMAIN) {
+            match = 0;
         } else if (!input) {
             return 1; // A path or vnode is still needed for this operation.
         } else if (node[1] == VNODE_TYPE && filter == DARWIN_SANDBOX_PATH && selector) {
@@ -588,7 +606,7 @@ static int sandbox_pattern_decision(const DarwinSandboxProfile *profile, unsigne
             match = type == selector;
         } else {
             if (filter == DARWIN_SANDBOX_PATH || filter == DARWIN_SANDBOX_POSIX_NAME ||
-                filter == DARWIN_SANDBOX_SYSCTL_NAME) {
+                filter == DARWIN_SANDBOX_SYSCTL_NAME || filter == DARWIN_SANDBOX_PREFERENCE_DOMAIN) {
                 if (node[1] != filter) return -LINUX_EOPNOTSUPP;
             } else if (!darwin_sandbox_is_name_filter(node[1])) {
                 return -LINUX_EOPNOTSUPP;
@@ -620,7 +638,14 @@ int darwin_sandbox_name_decision(const DarwinSandboxProfile *profile, unsigned o
     if (filter != DARWIN_SANDBOX_NO_FILTER && filter != DARWIN_SANDBOX_POSIX_NAME &&
         filter != DARWIN_SANDBOX_SYSCTL_NAME && !darwin_sandbox_is_name_filter(filter) &&
         !darwin_sandbox_service_filter(operation, filter)) return -LINUX_EINVAL;
-    const PatternInput input = {(const uint8_t *)name, strlen(name), 0};
+    if (filter == DARWIN_SANDBOX_NO_FILTER && preference_operation(operation))
+        return sandbox_pattern_decision(profile, operation, filter, NULL, 0, NULL);
+    const int domain = filter == DARWIN_SANDBOX_PREFERENCE_DOMAIN;
+    const PatternInput input = {(const uint8_t *)name, strlen(name), domain};
+    if (domain) {
+        for (size_t i = 0; i < input.length; ++i)
+            if (input.bytes[i] & 0x80) return -LINUX_EOPNOTSUPP;
+    }
     return sandbox_pattern_decision(profile, operation, filter, &input, 0, NULL);
 }
 
