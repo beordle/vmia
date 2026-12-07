@@ -83,9 +83,8 @@ int64_t kernel_park_hold(KernelTask *task, size_t waits, size_t natives, KernelP
     return KERNEL_PARK;
 }
 
-int64_t kernel_park_hold_word(KernelTask *task, KernelParkWordWait wait_word, void *context, _Atomic uint32_t *word,
-                              uint32_t seen, int64_t deadline_ns) {
-    if (kernel_signal_deliverable(task)) return -LINUX_EINTR;
+static int64_t hold_word(KernelTask *task, KernelParkWordWait wait_word, void *context, _Atomic uint32_t *word,
+                         uint32_t seen, int64_t deadline_ns) {
     KernelPark *park = &task->park;
     park->wait_word = wait_word;
     park->word_context = context;
@@ -93,6 +92,18 @@ int64_t kernel_park_hold_word(KernelTask *task, KernelParkWordWait wait_word, vo
     park->word_seen = seen;
     park->deadline_ns = deadline_ns;
     return KERNEL_PARK;
+}
+
+int64_t kernel_park_hold_word(KernelTask *task, KernelParkWordWait wait_word, void *context, _Atomic uint32_t *word,
+                              uint32_t seen, int64_t deadline_ns) {
+    if (kernel_signal_deliverable(task)) return -LINUX_EINTR;
+    return hold_word(task, wait_word, context, word, seen, deadline_ns);
+}
+
+int64_t kernel_park_hold_word_killable(KernelTask *task, KernelParkWordWait wait_word, void *context,
+                                       _Atomic uint32_t *word, uint32_t seen, int64_t deadline_ns) {
+    if (kernel_signal_fatal_pending(task)) return -LINUX_EINTR;
+    return hold_word(task, wait_word, context, word, seen, deadline_ns);
 }
 
 int64_t kernel_park_fixed(KernelTask *task, int64_t end) {

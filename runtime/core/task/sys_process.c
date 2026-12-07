@@ -12,6 +12,7 @@
 #include "core/fd/sys_file.h"
 #include "core/fd/fd_events.h"
 #include "core/task/pidfd.h"
+#include "core/event/park.h"
 #include "core/task/vfork.h"
 
 #include <stdlib.h>
@@ -152,7 +153,36 @@ int64_t kernel_clone_task(KernelTask *task, GuestFdTable *files, const KernelClo
 
 // ---- execve and exit ----------------------------------------------------------------------------
 
-int kernel_exec_end_threads(KernelTask *task) { return kernel_signal_stop_others(task, KERNEL_STOP_END); }
+// The program a parked execve prepared (kernel_park_keep's tag).
+static const char prepared_tag = 0;
+
+static void release_prepared(void *kept) {
+    kernel_program_release(kept);
+    free(kept);
+}
+
+int kernel_exec_end_threads(KernelTask *task, KernelProgram *program) {
+    int result = kernel_signal_stop_others(task, KERNEL_STOP_END);
+    if (result != KERNEL_PARK) return result;
+    // Without the memory to keep it, the run again prepares the program again: A changed nothing.
+    KernelProgram *kept = malloc(sizeof(*kept));
+    if (kept) {
+        *kept = *program;
+        kernel_park_keep(task, kept, release_prepared, &prepared_tag); // releases it if it cannot
+    } else {
+        kernel_program_release(program);
+    }
+    *program = (KernelProgram){0};
+    return KERNEL_PARK;
+}
+
+int kernel_exec_prepared(KernelTask *task, KernelProgram *program) {
+    KernelProgram *kept = kernel_park_again(task) ? kernel_park_reclaim(task, &prepared_tag) : NULL;
+    if (!kept) return 0;
+    *program = *kept;
+    free(kept);
+    return 1;
+}
 
 static void robust_exit(KernelTask *task);
 

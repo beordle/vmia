@@ -628,6 +628,12 @@ uint64_t kernel_signal_deliverable(const KernelTask *task) {
     return pending & ~task->signal_mask;
 }
 
+int kernel_signal_fatal_pending(const KernelTask *task) {
+    uint64_t pending = kernel_signal_queue_pending(&task->pending) |
+                       kernel_signal_queue_pending(&task->process->shared_pending);
+    return task->exiting || (pending & signal_bit(KERNEL_SIGKILL)) != 0;
+}
+
 // The signal in `wanted` the thread takes next: its own before the process's, each the
 // lowest-numbered first, as Linux takes them. A POSIX timer's says what its timer missed since; one
 // of a setting the timer no longer has is dropped (kernel_timer_taken).
@@ -924,9 +930,26 @@ typedef struct KernelStopWait {
     struct KernelStopWait *outer;
 } KernelStopWait;
 
+static int wait_signal_word(void *context, KernelTask *task, _Atomic uint32_t *events, uint32_t seen,
+                            int64_t deadline_ns);
+
+// KERNEL_STOP_END where the call parks (execve's B, refactor/35-exec-phases.md). Each run marks and
+// interrupts the threads still in the list, which also wakes those parked as this one is; the run
+// that finds them gone goes on. With the list's locks held, a thread that leaves after the look
+// changes signal_events after `seen` is read.
+static int park_until_ended(KernelTask *task) {
+    KernelProcess *process = task->process;
+    stop_others(task, KERNEL_STOP_END);
+    uint32_t seen = atomic_load_explicit(&process->signal_events, memory_order_acquire);
+    if (all_stopped(task, KERNEL_STOP_END)) return 0;
+    return (int)kernel_park_hold_word_killable(task, wait_signal_word, process, &process->signal_events, seen,
+                                               kernel_clock_monotonic_ns() + KICK_AGAIN_NS);
+}
+
 int kernel_signal_stop_others(KernelTask *task, KernelStopHow how) {
     KernelProcess *process = task->process;
     if (task->exiting) return -LINUX_EINTR;
+    if (how == KERNEL_STOP_END && kernel_park_may(task)) return park_until_ended(task);
     KernelStopWait wait = {.outer = process->stop_waiter};
     kernel_blocker_init(&wait.changed);
     process->stop_waiter = &wait;
@@ -948,8 +971,14 @@ int kernel_signal_stop_others(KernelTask *task, KernelStopHow how) {
     return task->exiting ? -LINUX_EINTR : 0;
 }
 
-void kernel_signal_stop_woken(KernelProcess *process) {
+// The waits of kernel_signal_stop_others that sleep where they are look again.
+static void stop_waiters_woken(KernelProcess *process) {
     for (KernelStopWait *wait = process->stop_waiter; wait; wait = wait->outer) kernel_blocker_signal(&wait->changed, 0);
+}
+
+void kernel_signal_stop_woken(KernelProcess *process) {
+    stop_waiters_woken(process);
+    signals_changed(process); // a parked execve's (park_until_ended)
 }
 
 void kernel_signal_freeze(KernelTask *freezer) { kernel_signal_stop_others(freezer, KERNEL_STOP_PARK); }
@@ -971,7 +1000,7 @@ void kernel_signal_park(KernelTask *task, GuestContext *regs) {
     kernel_current = task;
     task->regs = regs;
     task->parked = 1;
-    kernel_signal_stop_woken(process); // the freezer looks again
+    stop_waiters_woken(process); // the freezer looks again
     for (;;) {
         uint32_t seen = atomic_load_explicit(&process->signal_events, memory_order_acquire);
         if (!held(process) || task->exiting) break;

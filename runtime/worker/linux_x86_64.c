@@ -939,18 +939,22 @@ static _Noreturn void end_thread(LinuxGuestThread *thread) {
     exit_thread(thread, 0);
 }
 
-// execve (GUEST_EXECVE: path, argv, envp). Everything that can fail is checked before the other
-// threads end (kernel_exec_end_threads) and the old program is unmapped; after that, the call's
-// registers become the new program's start (LinuxEngine.start) and it returns 0 to the
-// dispatcher like any other call, which goes on into the new program (35-exec-phases.md). A vfork child is alone in the
-// process it becomes. When another thread's execve ends this one meanwhile, the dispatcher ends
-// it as the call returns.
+// execve (GUEST_EXECVE: path, argv, envp), in the phases of refactor/35-exec-phases.md.
+// Everything that can fail is checked before the other threads end (kernel_exec_end_threads,
+// which may park; the call's run again takes back the program it prepared, kernel_exec_prepared)
+// and the old program is unmapped; after that, the call's registers become the new program's
+// start (LinuxEngine.start) and it returns 0 to the dispatcher like any other call, which goes on
+// into the new program. A vfork child is alone in the process it becomes. When another thread's
+// execve ends this one meanwhile, the dispatcher ends it as the call returns.
 static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     LinuxGuestThread *thread = &task_thread(task)->guest;
     LinuxPreparedProgram prepared = {0};
     KernelFiles *files = kernel_files_of(task);
-    int error = kernel_exec_copy(files, memory(), args[0], args[1], args[2], &prepared.program.exec);
-    if (!error) error = kernel_program_prepare(files, GUEST_X86_64, &prepared.program);
+    int error = 0;
+    if (!kernel_exec_prepared(task, &prepared.program)) {
+        error = kernel_exec_copy(files, memory(), args[0], args[1], args[2], &prepared.program.exec);
+        if (!error) error = kernel_program_prepare(files, GUEST_X86_64, &prepared.program);
+    }
     if (!error && kernel_vfork_active(task->process)) {
         // The vfork child becomes a clean worker of the zygote's, which runs the new program; or,
         // with a descriptor that cannot travel to one, a host fork of this worker that runs it.
@@ -972,7 +976,7 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
             kernel_timers_import_real(task->process, &real);
         }
     }
-    if (!error && !kernel_vfork_active(task->process)) error = kernel_exec_end_threads(task);
+    if (!error && !kernel_vfork_active(task->process)) error = kernel_exec_end_threads(task, &prepared.program);
     if (error) {
         linux_program_release(&prepared);
         return error;

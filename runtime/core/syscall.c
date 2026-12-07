@@ -82,14 +82,26 @@ static int64_t operate(KernelTask *task, const GuestHost *host, GuestOperation o
     return host->operation ? host->operation(task, op, args) : -LINUX_ENOSYS;
 }
 
-// connect, accept, accept4 and the single socket sends and receives: until they wait they have
-// done nothing a run again would not redo, so a socket that parks (an AF_UNIX one,
-// core/net/unix_socket.c) may. sendmmsg and recvmmsg do not: a batch may have moved messages.
-static int64_t socket_waits(KernelTask *task, const GuestHost *host, GuestOperation op, const uint64_t args[6]) {
+// An operation whose waits may park (core/event/park.h): until it waits it has done nothing a run
+// again would not redo.
+static int64_t operate_parking(KernelTask *task, const GuestHost *host, GuestOperation op, const uint64_t args[6]) {
     int was_open = kernel_park_open(task);
     int64_t result = operate(task, host, op, args);
     kernel_park_close(task, was_open);
     return result;
+}
+
+// connect, accept, accept4 and the single socket sends and receives: a socket that parks (an
+// AF_UNIX one, core/net/unix_socket.c) may. sendmmsg and recvmmsg do not: a batch may have moved
+// messages.
+static int64_t socket_waits(KernelTask *task, const GuestHost *host, GuestOperation op, const uint64_t args[6]) {
+    return operate_parking(task, host, op, args);
+}
+
+// execve parks while the process's other threads end (kernel_exec_end_threads): it has prepared
+// its program, which the park keeps, and changed nothing (refactor/35-exec-phases.md).
+static int64_t execve(KernelTask *task, const GuestHost *host, const uint64_t args[6]) {
+    return operate_parking(task, host, GUEST_EXECVE, args);
 }
 
 // nanosleep and clock_nanosleep (`clock_call`): core/'s (core/task/clock.c), on the host's
@@ -1059,7 +1071,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 215: return (GuestSyscallResult){.value = operate(task, host, GUEST_MUNMAP, args)};
     case 216: return (GuestSyscallResult){.value = operate(task, host, GUEST_MREMAP, args)};
     case 220: return (GuestSyscallResult){.value = clone_syscall(task, host, GUEST_AARCH64, args)};
-    case 221: return (GuestSyscallResult){.value = operate(task, host, GUEST_EXECVE, args)};
+    case 221: return (GuestSyscallResult){.value = execve(task, host, args)};
     case 222: return (GuestSyscallResult){.value = operate(task, host, GUEST_MMAP, args)};
     case 226: return (GuestSyscallResult){.value = operate(task, host, GUEST_MPROTECT, args)};
     case 227: return (GuestSyscallResult){.value = operate(task, host, GUEST_MSYNC, args)};
@@ -1183,7 +1195,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 57: case 58:
         return (GuestSyscallResult){.value = kernel_clone_guest(task, host, kernel_clone_fork(call->number == 58),
                                                          KERNEL_TASK_PROCESS)};
-    case 59: return (GuestSyscallResult){.value = operate(task, host, GUEST_EXECVE, args)};
+    case 59: return (GuestSyscallResult){.value = execve(task, host, args)};
     case 60: return (GuestSyscallResult){.value = args[0] & 255, .exited = GUEST_EXIT_THREAD};
     case 61: return (GuestSyscallResult){.value = kernel_wait4(task, args)};
     case 101: return (GuestSyscallResult){.value = kernel_sys_ptrace(task, args)};

@@ -914,15 +914,19 @@ static void keep_vdso_clock(void) {
 }
 
 // execve: everything that can fail is done before the old program goes. Once the program is
-// prepared, the process's other threads end (kernel_exec_end_threads), as on Linux, and the
+// prepared, the process's other threads end (kernel_exec_end_threads, which may park: the call's
+// run again takes back the program it prepared, kernel_exec_prepared), as on Linux, and the
 // calling thread, whichever it is, runs the new program as the process's first. When another
 // thread's execve ends this one meanwhile, the dispatcher ends it as the call returns.
 static int64_t exec_guest(KernelTask *task, const uint64_t args[6]) {
     const GuestMemory *memory = &worker.image.memory;
     KernelProgram program = {0};
     KernelFiles *files = kernel_files_of(task);
-    int error = kernel_exec_copy(files, memory, args[0], args[1], args[2], &program.exec);
-    if (!error) error = kernel_program_prepare(files, GUEST_X86_64, &program);
+    int error = 0;
+    if (!kernel_exec_prepared(task, &program)) {
+        error = kernel_exec_copy(files, memory, args[0], args[1], args[2], &program.exec);
+        if (!error) error = kernel_program_prepare(files, GUEST_X86_64, &program);
+    }
     if (!error && kernel_vfork_active(task->process)) {
         // The vfork child becomes a clean worker of its own, which runs the program.
         KernelHandoffFiles handoff = socket_handoff(NULL);
@@ -931,7 +935,7 @@ static int64_t exec_guest(KernelTask *task, const uint64_t args[6]) {
         return started < 0 ? started : finish_vfork(task, started);
     }
     // The new image takes the old one's stack, which the other threads must be done with.
-    if (!error) error = kernel_exec_end_threads(task);
+    if (!error) error = kernel_exec_end_threads(task, &program);
     WindowsImage candidate;
     GuestAddress entry, sp;
     // A program that needs the old one's addresses (a static program linked where this one is) is

@@ -118,6 +118,11 @@ int64_t kernel_park_hold(struct KernelTask *task, size_t waits, size_t natives, 
 // (monotonic; < 0: none). Returns KERNEL_PARK, or -LINUX_EINTR when the thread can take a signal now.
 int64_t kernel_park_hold_word(struct KernelTask *task, KernelParkWordWait wait_word, void *context,
                               _Atomic uint32_t *word, uint32_t seen, int64_t deadline_ns);
+// The same for a wait only the thread's end interrupts, as Linux's TASK_KILLABLE (execve's for the
+// other threads): -LINUX_EINTR only when the thread is to end (kernel_signal_fatal_pending). A
+// signal it could take does not end the wait: the call runs again, and parks again.
+int64_t kernel_park_hold_word_killable(struct KernelTask *task, KernelParkWordWait wait_word, void *context,
+                                       _Atomic uint32_t *word, uint32_t seen, int64_t deadline_ns);
 // Takes the reserved waits off their queues and lets go of what they keep.
 void kernel_park_drop(KernelParkWait *waits, size_t count);
 
