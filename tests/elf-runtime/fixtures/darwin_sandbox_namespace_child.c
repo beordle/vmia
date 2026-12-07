@@ -56,14 +56,17 @@ static int install_policy(const char *directory) {
         "(deny file-write-owner (literal \"%s/meta-owner-only\")) "
         "(deny process-exec (literal \"/usr/bin/true\") (literal \"/parent\") "
         "(literal \"%s/metadata-blocked/script\")) "
-        "(allow process-exec-interpreter (literal \"/usr/bin/true\")) "
+        "(allow process-exec (with no-sandbox) (literal \"/namespace-child\") "
+        "(literal \"%s/exec-keep-script\" \"%s/exec-invalid\")) "
+        "(allow process-exec-interpreter (with no-sandbox) (literal \"/namespace-exec-interpreter\")) "
+        "(allow process-exec-interpreter (literal \"/usr/bin/true\" \"/namespace-child\")) "
         "(deny process-exec-interpreter (literal \"/usr/bin/false\")) "
         "(deny file-read* (literal \"/vmia-xattr-restricted\") (regex #\"/vmia-xattr-pattern$\")) "
         "(allow file-read-data file-read-metadata) "
         "(deny file-write-xattr (literal \"/vmia-xattr-restricted\") (regex #\"/vmia-xattr-pattern$\")) "
         "(deny signal) (allow signal (target children)) "
         "(deny iokit-open-user-client (iokit-connection \"IOSurfaceRoot\"))",
-        directory, directory, directory, directory, directory, directory, directory, directory);
+        directory, directory, directory, directory, directory, directory, directory, directory, directory, directory);
     if (length < 0 || (size_t)length >= sizeof(source)) return 1;
     char *error = NULL;
     struct SandboxProfile *profile = compile(source, NULL, &error);
@@ -75,15 +78,28 @@ static int install_policy(const char *directory) {
 
 enum { EXEC_DENIED = 43, SANDBOX_FILTER_PATH = 1 };
 
-static int check_exec(const char *path, int expected_exit) {
+static int check_exec_argument(const char *path, const char *argument, int expected_exit) {
     pid_t child = fork();
     if (!child) {
-        execl(path, path, (char *)NULL);
+        execl(path, path, argument, (char *)NULL);
         _exit(errno == EPERM ? EXEC_DENIED : 127);
     }
     int status;
     return child < 0 || waitpid(child, &status, 0) != child ||
            !WIFEXITED(status) || WEXITSTATUS(status) != expected_exit;
+}
+
+static int check_exec(const char *path, int expected_exit) {
+    return check_exec_argument(path, NULL, expected_exit);
+}
+
+static int verify_exec_transitions(void) {
+    if (execl("./exec-invalid", "./exec-invalid", (char *)NULL) != -1 || errno != ENOEXEC ||
+        sandbox_check(getpid(), NULL, 0) != 1) return 1;
+    if (sandbox_check(getpid(), "process-exec", SANDBOX_FILTER_PATH, "/namespace-child") ||
+        check_exec_argument("/namespace-child", "sandbox-expect-drop", 0) ||
+        check_exec("./exec-keep-script", 0) || check_exec("./exec-release-script", 0)) return 1;
+    return sandbox_check(getpid(), NULL, 0) != 1;
 }
 
 enum { ROOT_DEVICE_STATUS = 0x40084a6a };
@@ -285,7 +301,9 @@ static int verify_process_signals(void) {
     return waitpid(child, &status, 0) != child || status || failed;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "sandbox-expect-drop")) return sandbox_check(getpid(), NULL, 0) != 0;
+    if (argc >= 2 && !strcmp(argv[1], "sandbox-expect-keep")) return sandbox_check(getpid(), NULL, 0) != 1;
     char scratch[] = "/tmp/vmia-namespace.XXXXXX";
     if (!mkdtemp(scratch) || chdir(scratch)) return 1;
     int root = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -315,6 +333,9 @@ int main(void) {
         symlink("metadata-blocked/timestamps", "time-alias") || symlink("/usr/bin/true", "exec-alias") ||
         create_script("allowed-script", "#!/usr/bin/true\n") ||
         create_script("restricted-interpreter", "#!/usr/bin/false\n") ||
+        create_script("exec-invalid", "invalid executable\n") ||
+        create_script("exec-keep-script", "#!/namespace-child sandbox-expect-keep\n") ||
+        create_script("exec-release-script", "#!/namespace-exec-interpreter sandbox-expect-drop\n") ||
         create_script("metadata-blocked/script", "#!/usr/bin/true\n")) return 3;
 
     int with_xattr = open("/vmia-xattr-restricted", O_RDONLY | O_CLOEXEC);
@@ -323,6 +344,7 @@ int main(void) {
     if (verify_xattrs(with_xattr)) return 29;
     if (verify_iokit()) return 30;
     if (verify_process_signals()) return 31;
+    if (verify_exec_transitions()) return 32;
     if (verify_controls(metadata, root)) return 27;
     if (sandbox_check(getpid(), "process-exec-interpreter", SANDBOX_FILTER_PATH, "/usr/bin/true") ||
         sandbox_check(getpid(), "process-exec-interpreter", SANDBOX_FILTER_PATH, "/usr/bin/false") != 1 ||

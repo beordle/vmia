@@ -102,7 +102,8 @@ static int load(KernelFiles *files, KernelExec *exec) {
     for (int depth = 0;; ++depth) {
         int opened = !exec->file;
         int error = opened ? kernel_files_open(files, current, KOPEN_RDONLY, &exec->file) : 0;
-        if (!error) error = kernel_files_check_exec(files, exec->file, depth != 0);
+        uint16_t release_policy = 0;
+        if (!error) error = kernel_files_check_exec(files, exec->file, depth != 0, &release_policy);
         if (!error) error = kernel_file_load(exec->file, &exec->contents);
         if (error) return error;
         if (kernel_path_normalize(files->fs->cwd.path, current, exec->program,
@@ -112,6 +113,7 @@ static int load(KernelFiles *files, KernelExec *exec) {
         int has_argument;
         if (!kernel_exec_shebang((const char *)exec->contents.data, exec->contents.size, interpreter, argument,
                                  &has_argument)) {
+            exec->darwin_release_policy = release_policy;
             // A file opened here is named as Linux names it, by the path its links lead to: that of
             // /bin/busybox for /bin/sh, of the program itself for /proc/self/exe.
             char named[KERNEL_PATH_MAX];

@@ -232,10 +232,14 @@ static int match_pattern_program(const uint8_t *code, size_t size, const Pattern
     }
 }
 
-static int terminal_decision(const uint8_t *node) {
+static int terminal_decision(const uint8_t *node, unsigned operation) {
+    enum { NO_SANDBOX = 8 };
     if (node[0] != TERMINAL || read16(node + 2) || read16(node + 4) || read16(node + 6))
         return -LINUX_EOPNOTSUPP;
     if (!node[1]) return 0;
+    if (node[1] == NO_SANDBOX &&
+        (operation == DARWIN_SANDBOX_PROCESS_EXEC || operation == DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER))
+        return DARWIN_SANDBOX_EXEC_WITHOUT_PROFILE;
     return node[1] == 1 || node[1] == 5 ? 1 : -LINUX_EOPNOTSUPP;
 }
 
@@ -266,6 +270,7 @@ unsigned darwin_sandbox_path_operation(const char *name) {
     if (!strcmp(name, "file-ioctl")) return DARWIN_SANDBOX_FILE_IOCTL;
     if (!strcmp(name, "file-read-xattr")) return DARWIN_SANDBOX_FILE_READ_XATTR;
     if (!strcmp(name, "file-write-xattr")) return DARWIN_SANDBOX_FILE_WRITE_XATTR;
+    if (!strcmp(name, "process-exec")) return DARWIN_SANDBOX_PROCESS_EXEC;
     if (!strcmp(name, "process-exec-interpreter")) return DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER;
     return 0;
 }
@@ -282,10 +287,11 @@ static int apple_internal_filter(const uint8_t *node) {
 
 int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsigned schema) {
     enum { STORAGE_CLASS_MAP = 193, OPERATIONS = 195, MACH_RULE = 1, PATH_RULE = 2, CREATE_RULE = 4,
-           SHM_RULE = 8, FSCTL_RULE = 16, IO_OPEN_RULE = 32, SIGNAL_RULE = 64, SYSCTL_RULE = 128 };
+           SHM_RULE = 8, FSCTL_RULE = 16, IO_OPEN_RULE = 32, SIGNAL_RULE = 64, SYSCTL_RULE = 128,
+           EXEC_RULE = 256 };
     if (schema != DARWIN_SANDBOX_MACOS_25A362 || !profile->bytes || profile->operations != OPERATIONS)
         return -LINUX_EOPNOTSUPP;
-    uint8_t required[OPERATIONS] = {
+    const uint16_t required[OPERATIONS] = {
         [DARWIN_SANDBOX_FILE_IOCTL] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_MAP_EXECUTABLE] = PATH_RULE,
         // The compiler also applies the family rule to data, metadata and xattr reads.
@@ -312,8 +318,8 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         [DARWIN_SANDBOX_SHM_UNLINK] = SHM_RULE,
         [DARWIN_SANDBOX_MACH_LOOKUP] = MACH_RULE,
         [DARWIN_SANDBOX_MACH_REGISTER] = MACH_RULE,
-        [DARWIN_SANDBOX_PROCESS_EXEC] = PATH_RULE,
-        [DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER] = PATH_RULE,
+        [DARWIN_SANDBOX_PROCESS_EXEC] = EXEC_RULE,
+        [DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER] = EXEC_RULE,
         [DARWIN_SANDBOX_SYSTEM_FSCTL] = FSCTL_RULE,
         [DARWIN_SANDBOX_SIGNAL] = SIGNAL_RULE,
         [DARWIN_SANDBOX_SYSCTL] = SYSCTL_RULE,
@@ -321,7 +327,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
     };
     for (unsigned i = 0; i < profile->operations; ++i) {
         if (required[i]) continue;
-        int action = terminal_decision(operation_entry(profile, i));
+        int action = terminal_decision(operation_entry(profile, i), i);
         // The compiled table has a root for each operation. The default is not a callable
         // operation and never governs an installed hook in place of that operation's own root.
         if (i == 0 && action >= 0) continue;
@@ -333,14 +339,16 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
     }
     // Classify each node by the hooks that can enforce its entire forward graph.
     // A path predicate inside a Mach rule cannot be treated as a name mismatch.
-    uint8_t *coverage = calloc(profile->node_count, sizeof(*coverage));
+    uint16_t *coverage = calloc(profile->node_count, sizeof(*coverage));
     if (!coverage) return -LINUX_ENOMEM;
     for (unsigned i = profile->node_count; i-- > 0;) {
         const uint8_t *node = profile->bytes + profile->nodes + i * NODE_SIZE;
         if (node[0] == TERMINAL) {
-            if (terminal_decision(node) >= 0)
+            int action = terminal_decision(node, DARWIN_SANDBOX_PROCESS_EXEC);
+            if (action == DARWIN_SANDBOX_EXEC_WITHOUT_PROFILE) coverage[i] = EXEC_RULE;
+            else if (action >= 0)
                 coverage[i] = MACH_RULE | PATH_RULE | CREATE_RULE | SHM_RULE | FSCTL_RULE | IO_OPEN_RULE |
-                              SIGNAL_RULE | SYSCTL_RULE;
+                              SIGNAL_RULE | SYSCTL_RULE | EXEC_RULE;
             continue;
         }
         unsigned yes = read16(node + 4), no = read16(node + 6);
@@ -370,7 +378,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         }
         int path = node[1] == DARWIN_SANDBOX_PATH;
         unsigned rule = 0;
-        if (path) rule = PATH_RULE | CREATE_RULE;
+        if (path) rule = PATH_RULE | CREATE_RULE | EXEC_RULE;
         else if (node[1] == DARWIN_SANDBOX_POSIX_NAME) rule = SHM_RULE;
         else if (node[1] == IOKIT_ENTRY_CLASS || node[1] == IOKIT_CONNECTION) rule = IO_OPEN_RULE;
         else if (node[1] == DARWIN_SANDBOX_SYSCTL_NAME) rule = SYSCTL_RULE;
@@ -406,7 +414,7 @@ static int sandbox_pattern_decision(const DarwinSandboxProfile *profile, unsigne
     unsigned index = read16(profile->bytes + HEADER_SIZE + operation * 2);
     for (unsigned steps = 0; steps < profile->node_count; ++steps) {
         const uint8_t *node = profile->bytes + profile->nodes + index * NODE_SIZE;
-        if (node[0] == TERMINAL) return terminal_decision(node);
+        if (node[0] == TERMINAL) return terminal_decision(node, operation);
         int match;
         if (apple_internal_filter(node)) {
             match = 0;
@@ -491,7 +499,7 @@ static int path_decision(const DarwinSandboxProfile *profile, unsigned operation
                          const char *path, unsigned vnode_type) {
     if (!profile->bytes || operation >= profile->operations) return -LINUX_EINVAL;
     const uint8_t *entry = operation_entry(profile, operation);
-    if (entry[0] == TERMINAL) return terminal_decision(entry);
+    if (entry[0] == TERMINAL) return terminal_decision(entry, operation);
     if (!path) return sandbox_pattern_decision(profile, operation, DARWIN_SANDBOX_PATH, NULL, vnode_type, NULL);
     if (path[0] != '/') return -LINUX_EINVAL;
     const PatternInput input = {(const uint8_t *)path, strlen(path), 1};

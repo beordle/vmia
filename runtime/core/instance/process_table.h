@@ -419,6 +419,9 @@ int kernel_ptable_darwin_dirty(KernelProcessTable *table, int32_t observer, int3
                               const KernelCredentials *caller, uint32_t operation, uint32_t flags);
 int kernel_ptable_install_darwin_sandbox(KernelProcessTable *table, int32_t pid, const uint8_t *bytes, size_t size);
 void kernel_ptable_set_darwin_platform(KernelProcessTable *table, int32_t pid, int verified);
+int kernel_ptable_prepare_darwin_exec(KernelProcessTable *table, int32_t pid, int interpreter,
+                                     const char *path, uint16_t *release_policy);
+void kernel_ptable_finish_darwin_exec(KernelProcessTable *table, int32_t pid, uint16_t release_policy);
 // A negative version selects a PID-only query. A NULL argument queries whether a policy is installed.
 int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, int32_t version,
                                      unsigned operation, unsigned filter, const char *argument);

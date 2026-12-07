@@ -19,6 +19,7 @@
 #include "core/event/kernel_lock.h"
 #include "core/task/task.h"
 #include "core/task/clock.h"
+#include "abi/darwin/sandbox.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -1034,32 +1035,42 @@ static int sandbox_metadata_path(enum KernelDarwinSandboxPathOp op, const Kernel
 }
 
 static int sandbox_open_file_access(const KernelFiles *files, enum KernelDarwinSandboxPathOp op,
-                                    const GuestFdResource *file) {
+                                    const GuestFdResource *file, uint16_t *release_policy) {
     int access = sandbox_path_access(op, NULL, 0);
     if (access <= 0) return access;
     if (!files) return -LINUX_EPERM;
     if (!file) return -LINUX_EBADF;
     KernelStat status;
     char path[KERNEL_PATH_MAX];
-    if (!file->ops || !file->ops->stat || file->ops->stat(file->metadata, &status) || !status.nlink ||
-        kernel_files_describe_file(files, file, path, sizeof(path))) return -LINUX_EPERM;
+    const char *resolved = NULL;
+    if (access != DARWIN_SANDBOX_EXEC_WITHOUT_PROFILE || !release_policy) {
+        if (!file->ops || !file->ops->stat || file->ops->stat(file->metadata, &status) || !status.nlink ||
+            kernel_files_describe_file(files, file, path, sizeof(path))) return -LINUX_EPERM;
+        resolved = path;
+    }
     KernelProcess *process = kernel_current->process;
-    access = kernel_ptable_darwin_sandbox_path(kernel_cred_table(process), process->pid, op, path, 0);
+    KernelProcessTable *table = kernel_cred_table(process);
+    access = release_policy
+        ? kernel_ptable_prepare_darwin_exec(table, process->pid, op == KERNEL_DARWIN_SANDBOX_EXEC_INTERPRETER,
+                                           resolved, release_policy)
+        : kernel_ptable_darwin_sandbox_path(table, process->pid, op, resolved, 0);
     return access > 0 ? -LINUX_EPERM : access;
 }
 
 static int sandbox_file_access(const KernelFiles *files, enum KernelDarwinSandboxPathOp op, int fd) {
-    return sandbox_open_file_access(files, op, files ? guest_fd_get(files->table, fd) : NULL);
+    return sandbox_open_file_access(files, op, files ? guest_fd_get(files->table, fd) : NULL, NULL);
 }
 
 int kernel_files_check_exec_map(const KernelFiles *files, int fd) {
     return sandbox_file_access(files, KERNEL_DARWIN_SANDBOX_MAP_EXECUTABLE, fd);
 }
 
-int kernel_files_check_exec(const KernelFiles *files, const GuestFileDescription *file, int interpreter) {
+int kernel_files_check_exec(const KernelFiles *files, const GuestFileDescription *file, int interpreter,
+                            uint16_t *release_policy) {
     enum KernelDarwinSandboxPathOp operation = interpreter ? KERNEL_DARWIN_SANDBOX_EXEC_INTERPRETER :
                                                            KERNEL_DARWIN_SANDBOX_EXEC;
-    return sandbox_open_file_access(files, operation, guest_file_resource(file));
+    *release_policy = 0;
+    return sandbox_open_file_access(files, operation, guest_file_resource(file), release_policy);
 }
 
 static int64_t sys_fchmod(KernelFiles *files, const uint64_t args[6]) {
@@ -1927,7 +1938,7 @@ static int xattr_file(KernelFiles *files, const GuestMemory *memory, const uint6
 
 static int64_t get_open_xattr(KernelFiles *files, const GuestFdResource *file, const char *name,
                              void *buffer, size_t size) {
-    int error = sandbox_open_file_access(files, KERNEL_DARWIN_SANDBOX_READ_XATTR, file);
+    int error = sandbox_open_file_access(files, KERNEL_DARWIN_SANDBOX_READ_XATTR, file, NULL);
     if (error) return error;
     if (!file->ops || !file->ops->getxattr) return -LINUX_EOPNOTSUPP;
     KernelStat status;
@@ -1994,7 +2005,7 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, GuestOpe
             result = get_open_xattr(files, file, name, buffer, size);
             goto finish;
         }
-        result = sandbox_open_file_access(files, KERNEL_DARWIN_SANDBOX_READ_XATTR, file);
+        result = sandbox_open_file_access(files, KERNEL_DARWIN_SANDBOX_READ_XATTR, file, NULL);
         if (result) goto finish;
     }
     const int writing = op == GUEST_SETXATTR || op == GUEST_REMOVEXATTR;

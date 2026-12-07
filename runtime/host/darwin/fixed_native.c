@@ -383,8 +383,9 @@ const char *fixed_native_install(GuestMemory *memory, const KernelProgram *image
                             exec->path, exec->argc, exec->argv, exec->envc, exec->envp, sp);
     if (stack_error) return "guest arguments exceed stack capacity";
     *entry = interpreter_file.bytes->data ? (GuestAddress){interpreter->entry.value + loader_bias} : prog_view.entry;
+    KernelProcess *process = darwin_guest_process();
+    kernel_ptable_finish_darwin_exec(kernel_cred_table(process), process->pid, exec->darwin_release_policy);
     if (engine.darwin_image) {
-        KernelProcess *process = darwin_guest_process();
         process->darwin.storage_folders = image->darwin_storage_folders;
         if (image->darwin_platform_exec)
             kernel_darwin_set_platform_code(process, DARWIN_PLATFORM_CODE_EXEC);

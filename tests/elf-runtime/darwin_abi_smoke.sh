@@ -150,6 +150,7 @@ mach|iokit|overlay|file-flags|sandbox-files|sandbox-mmap|sandbox-sysctl|shm|laun
         xcrun clang -arch arm64 -O2 -DVMIA_MIXED_EXEC "$fixtures/darwin_sandbox_namespace_child.c" -framework IOKit \
             -framework CoreFoundation \
             -o "$out/root/namespace-child"
+        cp "$out/root/namespace-child" "$out/root/namespace-exec-interpreter"
         "${ZIG:-zig}" cc -target aarch64-linux-musl -O2 -static -Wl,-z,max-page-size=16384 \
             "$fixtures/darwin_sandbox_namespace_child.c" -o "$out/root/namespace-linux"
     elif [ "$mode" = sandbox-mmap ]; then
