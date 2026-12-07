@@ -38,7 +38,7 @@ static int quiet(const KernelTask *task) {
 // they are: core/ keeps them (kernel_process_table) and no PID namespace maps them
 // (kernel_ptable_pid_visible). NULL otherwise.
 static const KernelProcessTable *plain_ids(const KernelProcess *process) {
-    if (!process->instance || process->host_process_control) return NULL;
+    if (!process->instance) return NULL;
     const KernelProcessTable *table = process->instance->processes;
     if (!table || __atomic_load_n(&table->records->last_pid_namespace, __ATOMIC_ACQUIRE)) return NULL;
     return table;

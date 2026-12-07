@@ -6,9 +6,9 @@
 // process groups, sessions and controlling terminals (core/instance/process_table.h), its AF_UNIX sockets
 // (core/net/unix.h, refactor/14-unix-sockets.md), the names of TCP and UDP sockets on the guest's own addresses (its loopback
 // network, core/net/loopback.h), and where other network traffic goes (refactor/10-network.md). A process reaches it only through
-// KernelProcess.instance, whatever holds it: memory every process of the instance maps
-// (core/instance/instance_local.c, with the table in memory the host shares between its processes), or a
-// supervisor over IPC (macOS).
+// KernelProcess.instance: memory every process of the instance maps (core/instance/instance_local.c,
+// with the table in memory the host shares between its processes), with what only a trusted
+// process can do behind its operations (the broker, macOS's supervisor).
 //
 // Operations return what the system call returns: a value, or a negative Linux errno.
 

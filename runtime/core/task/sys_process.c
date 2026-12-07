@@ -16,7 +16,7 @@
 enum { LINUX_SIGCHLD = 17, LINUX_P_ALL = 0, LINUX_P_PID = 1, LINUX_P_PGID = 2, RUSAGE_WORDS = 18 };
 
 KernelProcessTable *kernel_process_table(const KernelProcess *process) {
-    return process && process->instance && !process->host_process_control ? process->instance->processes : NULL;
+    return process && process->instance ? process->instance->processes : NULL;
 }
 
 void kernel_task_name_after(KernelTask *task, const KernelExec *program) {
@@ -169,7 +169,7 @@ void kernel_task_sleeping(KernelTask *task, int sleeping) {
 }
 
 void kernel_process_sigchld_changed(KernelProcess *process) {
-    KernelProcessTable *table = kernel_cred_table(process);
+    KernelProcessTable *table = kernel_process_table(process);
     if (!table) return;
     const LinuxSigAction *action = kernel_signal_action(process, LINUX_SIGCHLD);
     unsigned policy = 0;
@@ -182,15 +182,15 @@ void kernel_process_sigchld_changed(KernelProcess *process) {
 // ---- Identity -----------------------------------------------------------------------------------
 
 int64_t kernel_getpid(KernelTask *task) {
-    return kernel_ptable_pid_visible(kernel_cred_table(task->process), task->process->pid, task->process->pid);
+    return kernel_ptable_pid_visible(kernel_process_table(task->process), task->process->pid, task->process->pid);
 }
 
 int64_t kernel_gettid(KernelTask *task) {
-    return kernel_ptable_pid_visible(kernel_cred_table(task->process), task->process->pid, task->tid);
+    return kernel_ptable_pid_visible(kernel_process_table(task->process), task->process->pid, task->tid);
 }
 
 int64_t kernel_getppid(KernelTask *task) {
-    KernelProcessTable *table = kernel_cred_table(task->process);
+    KernelProcessTable *table = kernel_process_table(task->process);
     int32_t parent = kernel_ptable_parent(table, task->process->pid);
     return parent <= 0 ? 0 : kernel_ptable_pid_visible(table, task->process->pid, parent);
 }
@@ -205,7 +205,7 @@ int64_t kernel_child_subreaper(KernelTask *task, int set, uint64_t argument) {
 }
 
 int64_t kernel_job_control(KernelTask *task, enum GuestJobOperation operation, int32_t pid, int32_t pgid) {
-    KernelProcessTable *table = kernel_cred_table(task->process);
+    KernelProcessTable *table = kernel_process_table(task->process);
     int32_t caller = task->process->pid;
     if (pid > 0 && !(pid = kernel_ptable_pid_resolve(table, caller, pid))) return -LINUX_ESRCH;
     if (operation == JOB_SET_GROUP && pgid > 0) {
@@ -239,7 +239,7 @@ static void usage_timevals(int64_t dest[4], uint64_t user_ns, uint64_t system_ns
 
 void kernel_children_usage(KernelProcess *process, int64_t timevals[4]) {
     uint64_t user = 0, system = 0;
-    KernelProcessTable *table = kernel_cred_table(process);
+    KernelProcessTable *table = kernel_process_table(process);
     if (table) kernel_ptable_children_cpu(table, process->pid, &user, &system);
     usage_timevals(timevals, user, system);
 }
@@ -306,7 +306,7 @@ int64_t kernel_wait4(KernelTask *task, const uint64_t args[6]) {
     if (pid == INT32_MIN) return -LINUX_ESRCH;
     KernelWaitResult got;
     int32_t caller = options & KERNEL_WNOTHREAD ? task->tid : process->pid;
-    KernelProcessTable *table = kernel_cred_table(process);
+    KernelProcessTable *table = kernel_process_table(process);
     int32_t found = waited(task, table,
                            kernel_ptable_wait(table, task, caller, kernel_wait4_selector(pid), options | KERNEL_WEXITED, &got));
     return found <= 0 ? found : kernel_wait4_output(process->memory, args[1], args[3], &got);
@@ -325,7 +325,7 @@ int64_t kernel_waitid(KernelTask *task, const uint64_t args[6]) {
     if (error) return error;
     KernelWaitResult got;
     int32_t caller = options & KERNEL_WNOTHREAD ? task->tid : process->pid;
-    KernelProcessTable *table = kernel_cred_table(process);
+    KernelProcessTable *table = kernel_process_table(process);
     int32_t found = waited(task, table, kernel_ptable_wait(table, task, caller, selector, options, &got));
     return found < 0 ? found : kernel_waitid_output(process->memory, args[2], args[4], found ? &got : NULL);
 }

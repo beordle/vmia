@@ -5,9 +5,6 @@
 // gettid, clone's ids, exit, execve's ids, wait4, waitid, and where kill and its kin go. Every id
 // the guest sees comes from the table; the worker hands over host identities (a host pid, a
 // Windows process id, a host tid) and gets them back only to reach host processes and threads.
-//
-// A process without a table (KernelProcess.instance NULL, or no `processes` in it: the macOS
-// worker) leaves all of this to the worker's operations, with the host's ids.
 
 #include "core/fd/fd_table.h"
 #include "core/instance/process_table.h"
@@ -201,8 +198,9 @@ void kernel_process_robust_gone(KernelProcess *process, int64_t host, int64_t ke
 // would need the kernel to see each character as it is typed, which only a reader does, and a
 // foreground job that does not read could not be interrupted. The session's hangups are the
 // table's too (kernel_ptable_exit, JOB_TTY_DETACH), and so are an orphaned group's SIGHUP and
-// SIGCONT. Hosts without a table (macOS's supervisor keeps its own) and Windows, whose consoles
-// have no job control and whose workers cannot stop a process, have none of this.
+// SIGCONT. The instance's own pseudo-terminals on macOS are the table's the same way (their ids
+// are the device numbers of /dev/pts/N); Windows, whose consoles have no job control and whose
+// workers cannot stop a process, has no host terminal of this kind.
 
 typedef enum { KERNEL_TERMINAL_READ, KERNEL_TERMINAL_WRITE, KERNEL_TERMINAL_CHANGE } KernelTerminalAccess;
 

@@ -75,7 +75,7 @@ static struct {
     size_t reservation_size;
     uintptr_t fixed_bias;
     uint64_t syscalls;
-    unsigned next_tid, threads;
+    unsigned threads;
     int diagnostic_fd, trace, seccomp_trace, active, watch_enabled;
     int exec_pending;
     GuestAddress pending_sp, pending_entry;
@@ -530,7 +530,6 @@ static int64_t fn_clone_thread(DarwinThread *parent, uint64_t next_pc, const Ker
         ((flags & (KERNEL_CLONE_CHILD_SETTID | KERNEL_CLONE_CHILD_CLEARTID)) &&
          !writable_tid(memory, request->child_tid)))
         return -14;
-    if (engine.next_tid >= INT32_MAX) return -11;
     DarwinThread *child = NULL;
     if (allocate_thread_state(&child)) return -12;
     memcpy(child->arch.virt_x, parent->arch.virt_x, sizeof(child->arch.virt_x));
@@ -546,7 +545,7 @@ static int64_t fn_clone_thread(DarwinThread *parent, uint64_t next_pc, const Ker
     child->set_tid = (flags & KERNEL_CLONE_CHILD_SETTID) ? request->child_tid : 0;
     child->clear_tid = (flags & KERNEL_CLONE_CHILD_CLEARTID) ? request->child_tid : 0;
     child->start_pc = next_pc;
-    int32_t tid = darwin_guest_thread_id(&child->thread.task, (int32_t)++engine.next_tid);
+    int32_t tid = darwin_guest_thread_id(&child->thread.task);
     if (tid < 0) {
         kernel_seccomp_clear(&child->thread.task);
         munmap(child->dispatch_stack, FN_DISPATCH_STACK_SIZE);
@@ -590,7 +589,7 @@ static int64_t start_inline_vfork(DarwinThread *state, GuestContext *regs, const
     int error = kernel_clone_check_namespaces(task, request->flags);
     if (error) return error;
     if ((request->flags & ~(inline_vfork_options | inline_vfork_resources)) != inline_vfork_required ||
-        !parent->host_user_namespaces || kernel_vfork_active(parent))
+        kernel_vfork_active(parent))
         return -LINUX_EINVAL;
     if (request->stack && (request->stack < 16 || (request->stack & 15) ||
         guest_memory_prefix(engine.memory, (GuestAddress){request->stack - 16}, 16, GUEST_WRITE) != 16))
@@ -598,10 +597,14 @@ static int64_t start_inline_vfork(DarwinThread *state, GuestContext *regs, const
 
     DarwinInlineVfork *state_save = calloc(1, sizeof(*state_save));
     if (!state_save) return -LINUX_ENOMEM;
-    KernelProcessTable *table = kernel_cred_table(parent);
+    KernelProcessTable *table = kernel_process_table(parent);
     unsigned options = request->flags & KERNEL_CLONE_CLEAR_SIGHAND ? KERNEL_CHILD_CLEAR_SIGHAND : 0;
     int32_t pid = kernel_ptable_add_child(table, 0, task->tid, (int)(request->flags & KERNEL_CSIGNAL), 0, options);
     error = pid < 0 ? pid : kernel_ptable_set_cred(table, pid, kernel_task_cred(task));
+    // The child runs on this thread, in this host process, which is its host (core/task/vfork.h).
+    KernelPidRecord self;
+    if (!error) error = kernel_ptable_get(table, parent->pid, &self);
+    if (!error) error = kernel_ptable_set_host(table, pid, self.host, 0);
     state_save->tls = state->arch.tls;
     state_save->clear_tid = state->clear_tid;
     state_save->robust_list = state->robust_list_head;
@@ -646,7 +649,7 @@ static int64_t finish_inline_vfork(DarwinThread *state, GuestContext *regs, int6
     state->clear_tid = save->clear_tid;
     state->robust_list_head = save->robust_list;
     if (kernel_vfork_release(child)) free(save);
-    return kernel_ptable_pid_visible(kernel_cred_table(task->process), task->process->pid, (int32_t)result);
+    return kernel_ptable_pid_visible(kernel_process_table(task->process), task->process->pid, (int32_t)result);
 }
 
 void fixed_native_fork_child(int host_writes) {
@@ -657,7 +660,6 @@ void fixed_native_fork_child(int host_writes) {
     pthread_mutex_lock(engine.lock);
     aarch64_shadow_forked(engine.shadow, host_writes);
     engine.threads = 1;
-    engine.next_tid = (unsigned)state->thread.tid;
     state->clear_tid = state->robust_list_head = 0;
     stack_t alt = {.ss_sp = state->signal_stack, .ss_size = FN_SIGNAL_STACK_SIZE};
     sigaltstack(&alt, NULL);
@@ -763,7 +765,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         break;
     case 100: { // get_robust_list
         int32_t pid = (int32_t)call.args[0];
-        int32_t tid = kernel_ptable_pid_resolve(kernel_cred_table(task->process), task->process->pid, pid);
+        int32_t tid = kernel_ptable_pid_resolve(kernel_process_table(task->process), task->process->pid, pid);
         DarwinThread *t = (pid == 0) ? state : (tid > 0 ? find_thread_by_tid_locked(tid) : NULL);
         if (!t) { result.value = -LINUX_ESRCH; break; }
         uint64_t head = t->robust_list_head, len = 24;
@@ -781,7 +783,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         result.value = kernel_gettid(task);
         break;
     case 123: { // sched_getaffinity
-        int32_t tid = kernel_ptable_pid_resolve(kernel_cred_table(task->process), task->process->pid,
+        int32_t tid = kernel_ptable_pid_resolve(kernel_process_table(task->process), task->process->pid,
                                                 (int32_t)call.args[0]);
         result.value = call.args[0] && (!tid || !find_thread_by_tid_locked(tid)) ? -LINUX_ESRCH
                       : fn_affinity(engine.memory, call.args);
@@ -799,7 +801,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         uint64_t flags = request.flags;
         if (kind == KERNEL_TASK_PROCESS &&
             ((flags & inline_vfork_resources) ||
-             (task->process->host_user_namespaces && (flags & ~inline_vfork_options) == inline_vfork_required))) {
+             (flags & ~inline_vfork_options) == inline_vfork_required)) {
             result.value = start_inline_vfork(state, &regs, &request);
             break;
         }
@@ -1059,7 +1061,6 @@ static int start_engine(GuestMemory *memory, pthread_mutex_t *lock, int diagnost
     engine.trace = trace;
     engine.seccomp_trace = getenv("ELFRUN_SECCOMP_TRACE") != NULL;
     unsetenv("ELFRUN_SECCOMP_TRACE");
-    engine.next_tid = (unsigned)getpid();
     engine.threads = 1;
     engine.active = 1;
     static const ExecHooks hooks = {
@@ -1184,7 +1185,7 @@ int fixed_native_run(GuestMemory *memory, GuestAddress sp, GuestAddress entry,
     main_thread->arch.saved_sp = sp.value;
     // The thread that started the process, or called execve, goes on as this one: its signal
     // state with it, and the tid of the process's first thread.
-    main_thread->thread.tid = (int32_t)engine.next_tid;
+    main_thread->thread.tid = darwin_guest_process()->pid;
     pthread_mutex_lock(lock);
     DarwinGuestThread *previous = darwin_guest_thread_current();
     if (previous) {
@@ -1244,10 +1245,6 @@ int fixed_native_restore(GuestMemory *memory, pthread_mutex_t *lock, int diagnos
     engine.isa = restore.isa;
     engine.cpu_chosen = 1;
     darwin_guest_image(restore.brk_start, 0, restore.brk);
-    for (size_t i = 0; i < threads.count; ++i) {
-        DarwinThread *thread = threads.threads[i].thread;
-        if ((unsigned)thread->thread.tid > engine.next_tid) engine.next_tid = (unsigned)thread->thread.tid;
-    }
     DarwinGuestThread *bootstrap = darwin_guest_thread_current();
     if (bootstrap) darwin_guest_thread_detach(bootstrap);
     DarwinThread *main_thread = threads.threads[0].thread;

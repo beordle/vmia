@@ -3,6 +3,7 @@
 #include "core/errno_map.h"
 #include "core/instance/process_table.h"
 #include "core/task/sys_cred.h"
+#include "core/task/sys_process.h"
 #include "core/task/sys_task.h"
 
 #include <ctype.h>
@@ -296,7 +297,7 @@ int kernel_proc_userns_open(GuestFdTable *files, int32_t pid, uint64_t ino, Kern
     if (flags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
     if (namespace_handle(kind) && (flags & KOPEN_NOFOLLOW)) return -LINUX_ELOOP;
     if (namespace_handle(kind) && (flags & (KOPEN_ACCMODE | KOPEN_TRUNC))) return -LINUX_EACCES;
-    KernelProcessTable *table = kernel_current ? kernel_cred_table(kernel_current->process) : NULL;
+    KernelProcessTable *table = kernel_current ? kernel_process_table(kernel_current->process) : NULL;
     if (!table) return -LINUX_ENOENT;
     NamespaceFile *handle = malloc(sizeof(*handle));
     if (!handle) return -LINUX_ENOMEM;

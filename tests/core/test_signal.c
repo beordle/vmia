@@ -764,7 +764,7 @@ static const Host interrupting_host = {.thread = &interrupting_thread, .proc = &
 // a standard signal does not queue. It is for the thread that forked them, when that one can take
 // it; with the default action, for a thread that blocks it, which keeps it pending.
 static void check_child_mailbox(void) {
-    static const KernelProcessTableHost mailbox_host = {.child_signal_mailbox = KERNEL_CHILD_MAILBOX_ALL};
+    static const KernelProcessTableHost mailbox_host = {.child_signal_mailbox = 1};
     KernelPidTable *records = calloc(1, sizeof(*records));
     kernel_ptable_format(records);
     KernelProcessTable table;

@@ -117,8 +117,7 @@ typedef struct KernelFileOps {
     int64_t (*ioctl)(void *obj, uint32_t req, void *arg);
     // A terminal whose job control the process table keeps (core/task/sys_process.h, "Terminals"): its
     // id there, the same in every process that opens it and never 0, and whether this end is a
-    // pseudo-terminal's master (*master). 0 for any other file, and for a terminal that answers
-    // the job control ioctls itself (macOS's). Optional.
+    // pseudo-terminal's master (*master). 0 for any other file. Optional.
     uint32_t (*terminal)(void *obj, int *master);
     // Exact guest readiness bits, including RDNORM and WRNORM when the file reports them.
     // Kernel files without this operation use poll(2)'s default ready mask and cannot be added to epoll.

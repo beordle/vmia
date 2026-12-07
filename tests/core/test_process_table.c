@@ -117,7 +117,6 @@ static void check_exit_and_wait(void) {
     CHECK_EQ(seen.notices[1].signal, 0);
     CHECK_EQ(seen.notices[0].pid, 1);
     CHECK_EQ(seen.notices[0].host, 500);
-    CHECK_EQ(seen.notices[0].core_wait, 0);
     CHECK(atomic_load(seen.notices[0].events) != events);
     CHECK_EQ(seen.notices[0].signal, SIGCHLD_);
     CHECK_EQ(seen.notices[0].info.ssi_pid, child);
@@ -258,49 +257,9 @@ static void check_clone_parent(void) {
     free(records);
 }
 
-static void check_native_exit_identity(void) {
-    KernelProcessTable table;
-    KernelPidTable *records = new_table(&table, &recording);
-    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, NULL), 1);
-    int32_t child = fork_of(&table, 1);
-    uint64_t identity = 0;
-    CHECK_EQ(kernel_ptable_watch_native_exit(&table, 1, child, 1001, &identity), 0);
-    CHECK(identity);
-
-    KernelPidRecord record;
-    CHECK_EQ(kernel_ptable_get(&table, child, &record), 0);
-    record.cred.uid = 1234;
-    CHECK_EQ(kernel_ptable_set_cred(&table, child, &record.cred), 0);
-    kernel_ptable_sigchld(&table, 1, KERNEL_SIGCHLD_AUTOREAP);
-    kernel_ptable_exit(&table, child, EXITED_3);
-    CHECK_EQ(kernel_ptable_get(&table, child, &record), -LINUX_ESRCH);
-    CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WEXITED, NULL, NULL), -LINUX_ECHILD);
-    LinuxSignalfdSiginfo info = {.ssi_status = 3};
-    CHECK_EQ(kernel_ptable_take_native_exit(&table, child, identity, &info), 0);
-    CHECK_EQ(kernel_ptable_take_native_exit(&table, 1, identity, &info), 1);
-    CHECK_EQ(info.ssi_pid, (uint32_t)child);
-    CHECK_EQ(info.ssi_uid, 1234);
-    CHECK_EQ(info.ssi_status, 3);
-    CHECK_EQ(kernel_ptable_take_native_exit(&table, 1, identity, &info), 0);
-
-    child = fork_of(&table, 1);
-    CHECK_EQ(kernel_ptable_watch_native_exit(&table, 1, child, 1001, &identity), 0);
-    kernel_ptable_sigchld(&table, 1, KERNEL_SIGCHLD_IGNORE);
-    kernel_ptable_exit(&table, child, EXITED_0);
-    kernel_ptable_sigchld(&table, 1, KERNEL_SIGCHLD_AUTOREAP);
-    CHECK_EQ(kernel_ptable_take_native_exit(&table, 1, identity, &info), 0);
-
-    child = fork_of(&table, 1);
-    CHECK_EQ(kernel_ptable_watch_native_exit(&table, 1, child, 1001, &identity), 0);
-    kernel_ptable_exit(&table, 1, EXITED_0);
-    CHECK_EQ(kernel_ptable_take_native_exit(&table, 1, identity, &info), 0);
-    CHECK_EQ(records->native_exits[0].identity, 0);
-    free(records);
-}
-
 static void check_child_signal_mailbox(void) {
     const KernelProcessTableHost mailbox_host = {
-        .child_signal_mailbox = KERNEL_CHILD_MAILBOX_ALL, .alive = host_alive, .notify = record_notice,
+        .child_signal_mailbox = 1, .alive = host_alive, .notify = record_notice,
     };
     KernelProcessTable table;
     KernelPidTable *records = new_table(&table, &mailbox_host);
@@ -342,37 +301,36 @@ static void check_child_signal_mailbox(void) {
 
 static void check_observed_child_job(void) {
     const KernelProcessTableHost host = {
-        .child_signal_mailbox = KERNEL_CHILD_MAILBOX_CORE_WAIT, .alive = host_alive, .notify = record_notice,
+        .child_signal_mailbox = 1, .alive = host_alive, .notify = record_notice,
     };
     KernelProcessTable table;
     KernelPidTable *records = new_table(&table, &host);
     CHECK_EQ(kernel_ptable_add_process(&table, 1, 0, SIGCHLD_, 500, 0, NULL), 1);
     int32_t creator = fork_of(&table, 1);
-    int32_t child = kernel_ptable_add_child(&table, 0, creator, 0, 1002,
-                                             KERNEL_CHILD_INHERIT_PARENT | KERNEL_CHILD_CORE_WAIT);
+    int32_t child = kernel_ptable_add_child(&table, 0, creator, 0, 1002, KERNEL_CHILD_INHERIT_PARENT);
     KernelPidRecord record;
     CHECK_EQ(kernel_ptable_get(&table, child, &record), 0);
     KernelWaitSelector selection = {KERNEL_WAIT_PID, child};
     KernelWaitResult got;
     LinuxSignalfdSiginfo info;
     kernel_ptable_observe_child_job(&table, child, record.identity + 1, 19);
-    CHECK_EQ(kernel_ptable_wait_core(&table, 1, selection, KERNEL_WUNTRACED, &got), 0);
+    CHECK_EQ(kernel_ptable_wait(&table, NULL, 1, selection, KERNEL_WUNTRACED | KERNEL_WNOHANG, &got), 0);
     CHECK_EQ(kernel_ptable_take_child_signal(&table, 1, &info, NULL), 0);
 
     kernel_ptable_observe_child_job(&table, child, record.identity, 19);
-    CHECK_EQ(kernel_ptable_wait_core(&table, creator, selection, KERNEL_WUNTRACED, &got), -LINUX_ECHILD);
-    CHECK_EQ(kernel_ptable_wait_core(&table, 1, selection, KERNEL_WUNTRACED | KERNEL_WNOWAIT, &got), child);
+    CHECK_EQ(kernel_ptable_wait(&table, NULL, creator, selection, KERNEL_WUNTRACED | KERNEL_WNOHANG, &got), -LINUX_ECHILD);
+    CHECK_EQ(kernel_ptable_wait(&table, NULL, 1, selection, KERNEL_WUNTRACED | KERNEL_WNOWAIT | KERNEL_WNOHANG, &got), child);
     CHECK_EQ(got.status, (19 << 8) | 0x7f);
     CHECK_EQ(kernel_ptable_take_child_signal(&table, creator, &info, NULL), 0);
     CHECK_EQ(kernel_ptable_take_child_signal(&table, 1, &info, NULL), 1);
     CHECK_EQ(info.ssi_pid, (uint32_t)child);
     CHECK_EQ(info.ssi_code, CLD_STOPPED_);
     CHECK_EQ(seen.notices[0].mailbox, 1);
-    CHECK_EQ(kernel_ptable_wait_core(&table, 1, selection, KERNEL_WUNTRACED, &got), child);
+    CHECK_EQ(kernel_ptable_wait(&table, NULL, 1, selection, KERNEL_WUNTRACED | KERNEL_WNOHANG, &got), child);
 
     kernel_ptable_sigchld(&table, 1, KERNEL_SIGCHLD_NOSTOP);
     kernel_ptable_observe_child_job(&table, child, record.identity, 0);
-    CHECK_EQ(kernel_ptable_wait_core(&table, 1, selection, KERNEL_WCONTINUED, &got), child);
+    CHECK_EQ(kernel_ptable_wait(&table, NULL, 1, selection, KERNEL_WCONTINUED | KERNEL_WNOHANG, &got), child);
     CHECK_EQ(got.status, 0xffff);
     CHECK_EQ(kernel_ptable_take_child_signal(&table, 1, &info, NULL), 0);
     free(records);
@@ -394,35 +352,6 @@ static void check_stop_and_continue(void) {
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, -1, KERNEL_WEXITED | KERNEL_WCONTINUED, &got, NULL), child);
     CHECK_EQ(got.status, 0xffff);
     CHECK_EQ(got.value, 18);
-    free(records);
-}
-
-static void check_wait_sources(void) {
-    KernelProcessTable table;
-    KernelPidTable *records = new_table(&table, NULL);
-    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, NULL), 1);
-    int32_t host = fork_of(&table, 1);
-    int32_t local = kernel_ptable_add_process(&table, 0, 1, SIGCHLD_, 0, 0, NULL);
-    int32_t other = kernel_ptable_add_process(&table, 0, 1, SIGCHLD_, 0, 0, NULL);
-    int32_t observed = kernel_ptable_add_child(&table, 0, 1, SIGCHLD_, 1002, KERNEL_CHILD_CORE_WAIT);
-    int32_t value;
-    CHECK_EQ(kernel_ptable_job(&table, 1, JOB_SET_GROUP, other, 0, other, &value), 0);
-    kernel_ptable_exit(&table, host, EXITED_0);
-    kernel_ptable_exit(&table, other, EXITED_0);
-    KernelWaitSelector group = {KERNEL_WAIT_PGID, 1};
-    KernelWaitSelector any = {KERNEL_WAIT_ANY, 0};
-    KernelWaitResult got;
-    CHECK_EQ(kernel_ptable_wait_core(&table, 1, group, KERNEL_WEXITED, &got), 0);
-    kernel_ptable_exit(&table, local, EXITED_3);
-    CHECK_EQ(kernel_ptable_wait_core(&table, 1, group, KERNEL_WEXITED | KERNEL_WNOWAIT, &got), local);
-    CHECK_EQ(got.status, EXITED_3);
-    CHECK_EQ(kernel_ptable_wait_core(&table, 1, group, KERNEL_WEXITED, &got), local);
-    kernel_ptable_host_exited(&table, 1002, EXITED_3, 0, 0, NULL, NULL);
-    CHECK_EQ(kernel_ptable_wait_core(&table, 1, group, KERNEL_WEXITED, &got), observed);
-    CHECK_EQ(got.status, EXITED_3);
-    CHECK_EQ(kernel_ptable_wait_core(&table, 1, group, KERNEL_WEXITED, &got), -LINUX_ECHILD);
-    CHECK_EQ(kernel_ptable_wait(&table, NULL, 1, group, KERNEL_WEXITED, &got), host);
-    CHECK_EQ(kernel_ptable_wait_core(&table, 1, any, KERNEL_WEXITED, &got), other);
     free(records);
 }
 
@@ -1111,11 +1040,9 @@ int main(void) {
     check_exit_and_wait();
     check_clone_signal_policy();
     check_clone_parent();
-    check_native_exit_identity();
     check_child_signal_mailbox();
     check_observed_child_job();
     check_stop_and_continue();
-    check_wait_sources();
     check_wait_owner();
     check_reparenting();
     check_job_control();

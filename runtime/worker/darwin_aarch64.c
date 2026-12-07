@@ -51,8 +51,7 @@ static int replace_program(KernelProgram *program) {
         return -LINUX_ENOEXEC;
     }
     fixed_native_reset(&execution.memory);
-    if (kernel_cred_current()->user_namespace) kernel_process_exec(kernel_current, &program->exec);
-    darwin_guest_on_exec();
+    darwin_guest_on_exec(&program->exec);
     GuestAddress sp = {0}, entry = {0};
     KernelImageFile program_file = kernel_program_image(program);
     KernelImageFile interpreter_file = kernel_program_interpreter_image(program);

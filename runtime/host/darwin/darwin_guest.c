@@ -61,19 +61,17 @@ enum {
 
 static KernelProcess process;
 
-typedef struct DarwinWaitChild {
-    struct DarwinWaitChild *next;
-    pid_t pid, pgid;
-    int32_t owner;
-    uint64_t exit_watch;
-    uint64_t core_identity;
-    int exited, exit_status, core_wait;
-} DarwinWaitChild;
-
-// XNU allocates native PIDs below 100000. Remember which native SIGCHLDs
-// belong to core-owned waits, including ones already consumed by the guest.
-enum { DARWIN_NATIVE_PID_LIMIT = 100000 };
-static _Atomic uint64_t native_core_wait[(DARWIN_NATIVE_PID_LIMIT + 63) / 64];
+// A host child of this worker: a guest process of the instance (`guest`, whose record has
+// `identity`) that runs in native process `host`. The table owns its wait status: the supervisor
+// watches its end and the guest parent's worker imports it (instance_shared.c). This worker only
+// disposes of the native zombie and reports the child's stops and continues, which only the
+// native parent sees (collect_child_jobs).
+typedef struct DarwinHostChild {
+    struct DarwinHostChild *next;
+    pid_t host;
+    int32_t guest;
+    uint64_t identity;
+} DarwinHostChild;
 
 // What the macOS worker still keeps for the process itself; moves into `process` as its system
 // calls move into core/ (refactor/02-context.md, 2.2).
@@ -89,13 +87,9 @@ static struct {
     size_t image_size;
     const DarwinGuestEngine *engine;
     pthread_mutex_t *lock;
-    DarwinWaitChild *wait_children; // direct native children whose host wait status is still available
-    unsigned core_wait_children;
-    uint64_t reaped_for_core_user_ns, reaped_for_core_system_ns;
-    int child_events;
-    int may_auto_reap_children;
+    DarwinHostChild *host_children;
+    int child_events; // the kqueue that watches them, -1 until the first fork
     uint64_t rlimits[16][2];
-    pid_t initial_pid;
 } task = {.child_events = -1};
 static GuestSockets sockets;
 static KernelBuiltinMounts vfs;
@@ -172,9 +166,10 @@ static int darwin_vfs_random(void *buf, size_t len) {
     return 0;
 }
 
-static int64_t darwin_vfs_pid(void) { return darwin_checkpoint_memory_active() ? process.pid : getpid(); }
+static int64_t darwin_vfs_pid(void) { return process.pid; }
 static int64_t darwin_vfs_ppid(void) {
-    return getpid() == task.initial_pid ? 1 : (int64_t)getppid();
+    int32_t parent = kernel_ptable_parent(kernel_process_table(&process), process.pid);
+    return parent > 0 ? parent : 0;
 }
 
 static void unlock_sockets(void) {
@@ -232,9 +227,8 @@ static DarwinGuestThread *threads;
 static pthread_mutex_t threads_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local DarwinGuestThread *current_thread;
 
-int32_t darwin_guest_thread_id(const KernelTask *thread, int32_t candidate) {
-    if (!process.host_user_namespaces) return candidate;
-    KernelProcessTable *table = kernel_cred_table(&process);
+int32_t darwin_guest_thread_id(const KernelTask *thread) {
+    KernelProcessTable *table = kernel_process_table(&process);
     int32_t tid = kernel_ptable_add_thread(table, process.pid, 0);
     if (tid < 0) return tid;
     int error = kernel_ptable_set_cred(table, tid, kernel_task_cred(thread));
@@ -261,15 +255,9 @@ void darwin_guest_thread_detach(DarwinGuestThread *thread) {
             break;
         }
     pthread_mutex_unlock(&threads_lock);
-    int32_t owner = process.pid;
-    for (DarwinGuestThread *live = threads; live; live = live->next)
-        if (!live->task.exiting) owner = live->tid;
-    for (DarwinWaitChild *child = task.wait_children; child; child = child->next)
-        if (child->owner == thread->tid) child->owner = owner;
     kernel_task_unlink(&thread->task);
     kernel_seccomp_clear(&thread->task);
-    if (process.host_user_namespaces)
-        kernel_ptable_remove_thread(kernel_cred_table(&process), thread->tid);
+    kernel_ptable_remove_thread(kernel_process_table(&process), thread->tid);
     if (current_thread == thread) current_thread = NULL;
 }
 
@@ -310,7 +298,7 @@ static LinuxSignalfdSiginfo guest_siginfo(int host, const siginfo_t *info) {
     } else if (info->si_code >= SI_USER) { // kill, and Darwin's other codes from a process
         record.ssi_code = LINUX_SI_USER;
     } else if (signal == LINUX_SIGCHLD && info->si_code > 0) { // CLD_*, which Linux numbers alike
-        int32_t guest = kernel_ptable_pid_of_host(kernel_cred_table(&process), info->si_pid);
+        int32_t guest = kernel_ptable_pid_of_host(kernel_process_table(&process), info->si_pid);
         if (guest) record.ssi_pid = (uint32_t)guest;
         record.ssi_code = info->si_code;
         record.ssi_status = info->si_code == CLD_EXITED ? info->si_status : darwin_darwin_to_linux_sig(info->si_status);
@@ -324,10 +312,9 @@ static LinuxSignalfdSiginfo guest_siginfo(int host, const siginfo_t *info) {
 // it interrupted (or the process, on a thread that runs no guest thread), and lets the engine
 // stop guest code for them. A SIGURG the worker sent is only a kick.
 static void catch_signal(int host, siginfo_t *info, void *context) {
-    if (host == SIGCHLD && info->si_code > 0 && info->si_code < SI_USER &&
-        (unsigned)info->si_pid < DARWIN_NATIVE_PID_LIMIT &&
-        (atomic_load_explicit(&native_core_wait[info->si_pid / 64], memory_order_relaxed) &
-         (UINT64_C(1) << (info->si_pid % 64)))) return;
+    // A host child's own SIGCHLD: the table sends the guest parent the child's (darwin_guest.c,
+    // "Host children").
+    if (host == SIGCHLD && info->si_code > 0 && info->si_code < SI_USER) return;
     int saved_errno = errno;
     DarwinGuestThread *thread = current_thread;
     if (host != SIGURG || !thread || !atomic_exchange_explicit(&thread->kicked, 0, memory_order_acq_rel)) {
@@ -365,37 +352,6 @@ static KernelTask *child_signal_recipient(uint32_t signo) {
     return current_thread ? &current_thread->task : NULL;
 }
 
-static void post_child_signal(const LinuxSignalfdSiginfo *info) {
-    if (!info->ssi_signo || info->ssi_signo > 64) return;
-    pthread_mutex_lock(&threads_lock);
-    kernel_signal_post_child(&process, child_signal_recipient(info->ssi_signo), info);
-    pthread_mutex_unlock(&threads_lock);
-}
-
-void darwin_guest_child_notice(void *context, const KernelPidNotice *notice) {
-    (void)context;
-    if (notice->pid != process.pid || notice->host != getpid()) return;
-    // Wake mixed waits even when the guest ignores the signal.
-    atomic_fetch_add_explicit(&process.signal_events, 1, memory_order_release);
-    signal_posted(&process);
-}
-
-// Serialize with the guest parent's exit. Once the parent leaves, the
-// reaper chosen by the process table can import the same observation.
-int darwin_guest_import_child_exit(int32_t pid, int64_t host, uint64_t identity, int status,
-                                    uint64_t user_ns, uint64_t system_ns) {
-    pthread_mutex_lock(task.lock);
-    KernelPidRecord child;
-    int retry = 0;
-    if (!kernel_ptable_get(&shared_instance.processes, pid, &child) &&
-        child.identity == identity && child.host == host && !(child.flags & KERNEL_PID_HOST_GONE)) {
-        if (child.parent && child.parent != process.pid) retry = 1;
-        else kernel_instance_process_gone(&shared_instance.instance, host, status, user_ns, system_ns);
-    }
-    pthread_mutex_unlock(task.lock);
-    return retry;
-}
-
 static void route_signal(int signal, HostSignalRoute route) {
     int host = darwin_linux_to_darwin_sig(signal);
     if (!host || (engine_signals() & 1u << (host - 1))) return;
@@ -403,16 +359,9 @@ static void route_signal(int signal, HostSignalRoute route) {
     // whether the guest's call does too. The worker's kicks come as SIGURG: it stays caught.
     struct sigaction action = {.sa_sigaction = catch_signal, .sa_flags = SA_SIGINFO | SA_ONSTACK};
     sigfillset(&action.sa_mask);
-    if (route == HOST_SIGNAL_IGNORE && host != SIGURG) {
+    // Nor SIGCHLD: ignored, XNU would reap the host children itself (collect_host_children).
+    if (route == HOST_SIGNAL_IGNORE && host != SIGURG && host != SIGCHLD)
         action = (struct sigaction){.sa_handler = SIG_IGN};
-    }
-    if (host == SIGCHLD) {
-        const LinuxSigAction *guest = kernel_signal_action(&process, signal);
-        if (guest->handler == KERNEL_SIG_IGN || (guest->flags & LINUX_SA_NOCLDWAIT)) {
-            action.sa_flags |= SA_NOCLDWAIT;
-            task.may_auto_reap_children = 1;
-        }
-    }
     sigaction(host, &action, NULL);
 }
 
@@ -493,8 +442,6 @@ static void inherit_ignored_signals(void) {
 // A fork child: the thread that forked is the process's only one, and nothing is pending.
 static void signals_after_fork(int32_t guest, int exec_handoff, uint64_t flags) {
     process.pid = guest;
-    memset(native_core_wait, 0, sizeof(native_core_wait));
-    task.reaped_for_core_user_ns = task.reaped_for_core_system_ns = 0;
     // The relay may have held these as the parent forked.
     atomic_store_explicit(&process.signalfds_lock, 0, memory_order_relaxed);
     pthread_mutex_init(&threads_lock, NULL);
@@ -503,17 +450,13 @@ static void signals_after_fork(int32_t guest, int exec_handoff, uint64_t flags) 
         current_thread->next = NULL;
         current_thread->host = pthread_self();
         current_thread->task.tid = current_thread->tid = process.pid;
-        if (process.host_user_namespaces) kernel_cred_adopt(&current_thread->task);
+        kernel_cred_adopt(&current_thread->task);
         atomic_store_explicit(&current_thread->kicked, 0, memory_order_relaxed);
         if (!exec_handoff) kernel_signal_on_fork(&current_thread->task, flags);
         kernel_seccomp_after_fork(&process, &current_thread->task);
         kernel_task_alone(&current_thread->task);
     }
-    if (flags & KERNEL_CLONE_CLEAR_SIGHAND) {
-        // XNU's SIGCHLD route also carries the guest's automatic reaping policy.
-        task.may_auto_reap_children = 0;
-        kernel_signal_route_all(&process);
-    }
+    if (flags & KERNEL_CLONE_CLEAR_SIGHAND) kernel_signal_route_all(&process);
     if (start_relay()) _exit(125);
     kernel_wake_set_receiver(&shared_instance.wake, kernel_signal_relay, &process);
 }
@@ -533,10 +476,8 @@ static int64_t job_call(JobRequest request, int argument, int *output) {
     return error ? -darwin_linux_errno(error) : reply.value;
 }
 
-void darwin_guest_on_exec(void) {
-    for (DarwinWaitChild *child = task.wait_children; child; child = child->next)
-        child->owner = process.pid;
-    job_call((JobRequest){.operation = JOB_EXEC}, -1, NULL);
+void darwin_guest_on_exec(const KernelExec *program) {
+    kernel_process_exec(kernel_current, program);
     guest_fd_close_on_exec(&task.files);
     kernel_sysvipc_on_exec();
     kernel_signal_on_exec(kernel_current);
@@ -699,9 +640,7 @@ int darwin_guest_first_program(size_t argc, char *const argv[], size_t envc, cha
 
 void darwin_guest_show_program(const KernelProgram *program) {
     kernel_program_show(&vfs, program);
-    if (process.host_user_namespaces)
-        kernel_ptable_set_program(kernel_cred_table(&process), process.pid, program->exec.path,
-                                  program->exec.program, program->exec.argc, program->exec.argv);
+    kernel_process_show(&process, &program->exec);
 }
 
 // The guest's mount table: the launcher's host directories, the kernel's file systems over them,
@@ -719,7 +658,7 @@ static int mount_file_systems(void) {
     kernel_builtin_init(&vfs, process.machine, builtins,
                         task.memory, &task.files, darwin_vfs_random, darwin_vfs_pid, darwin_vfs_ppid);
     if (kernel_builtin_join(&vfs, process.instance)) return -1;
-    if (process.host_user_namespaces) vfs.proc.instance = process.instance;
+    vfs.proc.instance = process.instance;
     if (darwin_serial_devices(&vfs.dev.serial)) return -1;
     // Fork inherits these wrappers before the host assigns a child pid. Keeping the description
     // from open also lets the instance reap it after an abrupt exit.
@@ -754,13 +693,12 @@ static void process_unlock(void *context) { pthread_mutex_unlock(context); }
 
 int darwin_guest_init(GuestMemory *memory, int broker, const DarwinGuestEngine *engine,
                       pthread_mutex_t *process_lock, int restoring) {
-    process = (KernelProcess){.machine = engine->machine, .pid = getpid(), .abi = engine->abi,
-                              .host = &host_system, .memory = memory, .host_process_control = 1};
+    process = (KernelProcess){.machine = engine->machine, .abi = engine->abi, .host = &host_system,
+                              .memory = memory};
     task.memory = memory;
     task.broker = broker;
     task.engine = engine;
     task.lock = process_lock;
-    task.initial_pid = getpid();
     // The process lock, which a thread that runs no system call takes as a tracked lock
     // (kernel_lock_host): a checkpoint's control thread, the relay of the instance's doorbell.
     static KernelBlockHooks hooks;
@@ -779,8 +717,7 @@ int darwin_guest_init(GuestMemory *memory, int broker, const DarwinGuestEngine *
     shared_instance.unix_sockets.block = &darwin_io_hooks;
     process.instance = &shared_instance.instance;
     process.pid = shared_instance.processes.self;
-    process.host_user_namespaces = !darwin_checkpoint_memory_active();
-    if (process.host_user_namespaces && current_thread) {
+    if (current_thread) {
         current_thread->task.tid = process.pid;
         kernel_cred_start(&current_thread->task);
     }
@@ -905,78 +842,55 @@ void darwin_guest_checkpoint_rejected(void) {
     (void)job_call((JobRequest){.operation = JOB_CHECKPOINT_REJECTED}, -1, NULL);
 }
 
-static void release_wait_child(DarwinWaitChild **entry) {
-    DarwinWaitChild *child = *entry;
+// ---- Host children ------------------------------------------------------------------------------
+//
+// Each guest process this worker forks is a native child of it, and a process of the instance's
+// table like any other: core waits for it (kernel_wait4), the supervisor watches its native end
+// and the guest parent's worker imports it into the table (darwin_instance_shared_import). What
+// is left here is what only the native parent can do: dispose of the native zombie, and see the
+// child's native stops and continues.
+
+static void forget_host_child(DarwinHostChild **entry) {
+    DarwinHostChild *child = *entry;
     *entry = child->next;
-    if (child->core_wait) --task.core_wait_children;
-    if (child->exit_watch)
-        kernel_ptable_take_native_exit(&shared_instance.processes, process.pid, child->exit_watch, NULL);
     free(child);
 }
 
-static void forget_wait_child(pid_t pid) {
-    DarwinWaitChild **entry = &task.wait_children;
-    while (*entry && (*entry)->pid != pid) entry = &(*entry)->next;
-    if (*entry) release_wait_child(entry);
+// The host children whose native end the kqueue reported: their zombies go. Under the process lock.
+static void collect_host_children(void) {
+    if (task.child_events < 0) return;
+    struct kevent events[16];
+    const struct timespec now = {0};
+    int count;
+    do {
+        count = kevent(task.child_events, NULL, 0, events, 16, &now);
+        for (int index = 0; index < count; ++index) {
+            pid_t host = (pid_t)events[index].ident;
+            DarwinHostChild **entry = &task.host_children;
+            while (*entry && (*entry)->host != host) entry = &(*entry)->next;
+            if (!*entry) continue;
+            while (waitpid(host, NULL, 0) < 0 && errno == EINTR) {}
+            forget_host_child(entry);
+        }
+    } while (count > 0 || (count < 0 && errno == EINTR));
 }
 
-// XNU's automatically reaped children do not generate SIGCHLD. Ordinary native
-// waits remove the watch under the worker lock before this collector sees NOTE_REAP.
-static void post_native_autoreap(DarwinWaitChild *child) {
-    const int signal = 17; // Linux SIGCHLD
-    int status = child->exit_status;
-    LinuxSignalfdSiginfo info = {
-        .ssi_signo = (uint32_t)signal,
-        .ssi_code = WIFEXITED(status) ? CLD_EXITED : WCOREDUMP(status) ? CLD_DUMPED : CLD_KILLED,
-        .ssi_status = WIFEXITED(status) ? WEXITSTATUS(status) : darwin_darwin_to_linux_sig(WTERMSIG(status)),
-    };
-    int send = kernel_ptable_take_native_exit(&shared_instance.processes, process.pid, child->exit_watch, &info);
-    child->exit_watch = 0;
-    if (send) post_child_signal(&info);
-}
-
-static uint64_t usage_ns(struct timeval time) {
-    return (uint64_t)time.tv_sec * UINT64_C(1000000000) + (uint64_t)time.tv_usec * 1000;
-}
-
-static void reap_core_child(pid_t pid) {
-    struct rusage usage;
-    pid_t result;
-    do result = wait4(pid, NULL, 0, &usage); while (result < 0 && errno == EINTR);
-    if (result > 0) {
-        task.reaped_for_core_user_ns += usage_ns(usage.ru_utime);
-        task.reaped_for_core_system_ns += usage_ns(usage.ru_stime);
-    }
-}
-
-// The SIGCHLD the table published for this process, handed over by core as on the Linux worker,
-// and what else it queued for it (a core wait's child with another exit signal): pending before
-// the wait that found the child returns. Under the process lock.
-static void receive_child_signals(void) {
-    enum { LINUX_SIGCHLD = 17 };
-    pthread_mutex_lock(&threads_lock);
-    kernel_signal_receive_children(&shared_instance.processes, &process, child_signal_recipient(LINUX_SIGCHLD));
-    kernel_signal_receive(&shared_instance.processes, &process);
-    pthread_mutex_unlock(&threads_lock);
-}
-
-// XNU waitid supplies job-control transitions while this worker is
-// the native creator. The supervisor's kevent continues to own terminal status.
-static void collect_core_child_jobs(void) {
-    if (!task.core_wait_children) return;
-    for (DarwinWaitChild *child = task.wait_children; child; child = child->next) {
-        if (!child->core_identity) continue;
+// XNU's waitid reports a host child's stops and continues to its native parent alone: the table
+// hears of them from here (kernel_ptable_observe_child_job, which checks the record is still that
+// child's). Under the process lock.
+static void collect_child_jobs(void) {
+    for (DarwinHostChild *child = task.host_children; child; child = child->next) {
         for (;;) {
             siginfo_t event = {0};
-            int result = waitid(P_PID, (id_t)child->pid, &event, WSTOPPED | WCONTINUED | WNOHANG);
+            int result = waitid(P_PID, (id_t)child->host, &event, WSTOPPED | WCONTINUED | WNOHANG);
             if (result && errno == EINTR) continue;
             if (result) break;
             if (event.si_code == CLD_STOPPED) {
-                kernel_ptable_observe_child_job(&shared_instance.processes, child->pid, child->core_identity,
+                kernel_ptable_observe_child_job(&shared_instance.processes, child->guest, child->identity,
                                                 darwin_darwin_to_linux_sig(event.si_status));
             } else if (event.si_code == CLD_CONTINUED) {
                 // XNU can omit si_pid for this event. The P_PID filter supplies it.
-                kernel_ptable_observe_child_job(&shared_instance.processes, child->pid, child->core_identity, 0);
+                kernel_ptable_observe_child_job(&shared_instance.processes, child->guest, child->identity, 0);
             } else {
                 break;
             }
@@ -984,58 +898,53 @@ static void collect_core_child_jobs(void) {
     }
 }
 
+// The SIGCHLD the table published for this process (KernelProcessTableHost.receive). Under the
+// process lock.
+static void receive_child_signals(void) {
+    enum { LINUX_SIGCHLD = 17 };
+    pthread_mutex_lock(&threads_lock);
+    kernel_signal_receive_children(&shared_instance.processes, &process, child_signal_recipient(LINUX_SIGCHLD));
+    pthread_mutex_unlock(&threads_lock);
+}
+
+void darwin_guest_collect_children(void) {
+    collect_host_children();
+    collect_child_jobs();
+    darwin_instance_shared_import(&shared_instance);
+}
+
+void darwin_guest_receive_child_signals(void) { receive_child_signals(); }
+
 void darwin_guest_service_children(void) {
     pthread_mutex_lock(task.lock);
-    collect_core_child_jobs();
+    darwin_guest_collect_children();
     receive_child_signals();
     pthread_mutex_unlock(task.lock);
 }
 
-void darwin_guest_after_fork_ready(void) {
-    kernel_wake_service_arm(&shared_instance.wake, 1);
+int darwin_guest_wait_children(KernelTask *waiter, _Atomic uint32_t *events, uint32_t seen) {
+    // The relay imports an end the supervisor saw and wakes the word (notify), and a signal for
+    // `waiter` kicks it, which ends the host wait: the timeout only bounds a missed wake.
+    enum { RECHECK_MS = 100 };
+    // A guest thread sleeps without the process lock it holds for its system call; a worker
+    // thread of its own (a relay) holds none.
+    int held = current_thread != NULL;
+    int result = 0;
+    if (held) unlock_sockets();
+    while (atomic_load(events) == seen) {
+        if (waiter && kernel_signal_deliverable(waiter)) {
+            result = -LINUX_EINTR;
+            break;
+        }
+        darwin_instance_wait_word(events, seen, RECHECK_MS);
+        if (!waiter) break;
+    }
+    if (held) lock_sockets();
+    return result;
 }
 
-static void collect_child_events(void) {
-    if (task.child_events < 0) return;
-    struct kevent events[16];
-    const struct timespec now = {0};
-    int count;
-    int changed = 0;
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    do {
-        count = kevent(task.child_events, NULL, 0, events, 16, &now);
-        for (int index = 0; index < count; ++index) {
-            const struct kevent *event = &events[index];
-            uint64_t identity = (uintptr_t)event->udata;
-            DarwinWaitChild **entry = &task.wait_children;
-            while (*entry && ((*entry)->exit_watch != identity || (*entry)->pid != (pid_t)event->ident))
-                entry = &(*entry)->next;
-            if (!*entry || (event->flags & EV_ERROR)) continue;
-            DarwinWaitChild *child = *entry;
-            if (child->core_wait) {
-                // The supervisor has its own exit watch. This only disposes of
-                // the native child, which must not enter the guest's wait path.
-                reap_core_child(child->pid);
-                release_wait_child(entry);
-                continue;
-            }
-            if (event->fflags & NOTE_EXITSTATUS) {
-                child->exited = 1;
-                child->exit_status = (int)event->data;
-            }
-            if (event->fflags & NOTE_REAP) {
-                if (child->exited) post_native_autoreap(child);
-                release_wait_child(entry);
-            }
-            changed = 1;
-        }
-    } while (count > 0 || (count < 0 && errno == EINTR));
-#pragma clang diagnostic pop
-    if (changed) {
-        atomic_fetch_add_explicit(&process.signal_events, 1, memory_order_release);
-        signal_posted(&process);
-    }
+void darwin_guest_after_fork_ready(void) {
+    kernel_wake_service_arm(&shared_instance.wake, 1);
 }
 
 static void *relay_child_events(void *argument) {
@@ -1045,13 +954,14 @@ static void *relay_child_events(void *argument) {
         if (count < 0 && errno == EINTR) continue;
         if (count < 0 || !(ready.revents & POLLIN)) return NULL;
         pthread_mutex_lock(task.lock);
-        collect_child_events();
+        collect_host_children();
         pthread_mutex_unlock(task.lock);
     }
 }
 
-static int watch_native_child(pid_t pid, int32_t guest, uint64_t core_identity) {
-    if (!process.host_user_namespaces) return 0;
+// Watches host child `host`, guest process `guest` with record `identity`, for its native end.
+// Under the process lock.
+static int watch_host_child(pid_t host, int32_t guest, uint64_t identity) {
     if (task.child_events < 0) {
         int fd = kqueue();
         if (fd < 0) return -darwin_linux_errno(errno);
@@ -1069,115 +979,39 @@ static int watch_native_child(pid_t pid, int32_t guest, uint64_t core_identity) 
         pthread_detach(relay);
         task.child_events = fd;
     }
-    collect_child_events();
-    // The newest child is still parked. Its previous process incarnation may
-    // have left a queued event for the same native PID.
-    DarwinWaitChild *child = task.wait_children;
+    DarwinHostChild *child = malloc(sizeof(*child));
+    if (!child) return -LINUX_ENOMEM;
     struct kevent change;
-    if (child->core_wait) {
-        child->core_identity = core_identity;
-        EV_SET(&change, (uintptr_t)pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
-        return kevent(task.child_events, &change, 1, NULL, 0, NULL) ? -darwin_linux_errno(errno) : 0;
+    EV_SET(&change, (uintptr_t)host, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+    if (kevent(task.child_events, &change, 1, NULL, 0, NULL)) {
+        int error = errno;
+        free(child);
+        return -darwin_linux_errno(error);
     }
-    int error = kernel_ptable_watch_native_exit(&shared_instance.processes, process.pid, guest, pid, &child->exit_watch);
-    if (error) return error;
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    EV_SET(&change, (uintptr_t)pid, EVFILT_PROC, EV_ADD, NOTE_EXIT | NOTE_EXITSTATUS | NOTE_REAP, 0,
-           (void *)(uintptr_t)child->exit_watch);
-#pragma clang diagnostic pop
-    return kevent(task.child_events, &change, 1, NULL, 0, NULL) ? -darwin_linux_errno(errno) : 0;
+    *child = (DarwinHostChild){.next = task.host_children, .host = host, .guest = guest, .identity = identity};
+    task.host_children = child;
+    return 0;
 }
 
-static void prune_wait_children(void) {
-    DarwinWaitChild **entry = &task.wait_children;
-    while (*entry) {
-        DarwinWaitChild *child = *entry;
-        siginfo_t status = {0};
-        if (!child->exit_watch && !child->core_wait &&
-            waitid(P_PID, (id_t)child->pid, &status, WEXITED | WNOWAIT | WNOHANG) && errno == ECHILD) {
-            release_wait_child(entry);
-        } else {
-            entry = &child->next;
-        }
-    }
-}
-
-// If mask is supplied, the parent restores it here and the child restores it after setup.
-static pid_t fork_wait_child(int32_t owner, sigset_t *mask, int core_wait) {
-    collect_child_events();
-    if (task.may_auto_reap_children) prune_wait_children();
-    DarwinWaitChild *child = malloc(sizeof(*child));
-    if (!child) { errno = ENOMEM; return -1; }
-    if (mask) {
-        sigset_t all;
-        sigfillset(&all);
-        pthread_sigmask(SIG_SETMASK, &all, mask);
-    }
+// fork, with every host signal blocked around it (`*mask` the mask before; the child restores it
+// once it is set up) and the engine's state made one a fork can copy. In the child, the kqueue
+// and the watches are the parent's: it has no host children.
+static pid_t fork_host_child(sigset_t *mask) {
+    sigset_t all;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, mask);
     if (task.engine->before_fork) task.engine->before_fork();
     pid_t pid = fork();
     int error = errno;
     if (task.engine->after_fork) task.engine->after_fork(!pid);
-    if (pid > 0) {
-        *child = (DarwinWaitChild){.next = task.wait_children, .pid = pid, .pgid = getpgrp(), .owner = owner,
-                                  .core_wait = core_wait};
-        task.wait_children = child;
-        task.core_wait_children += !!core_wait;
-        if ((unsigned)pid < DARWIN_NATIVE_PID_LIMIT) {
-            uint64_t bit = UINT64_C(1) << (pid % 64);
-            if (core_wait) atomic_fetch_or_explicit(&native_core_wait[pid / 64], bit, memory_order_relaxed);
-            else atomic_fetch_and_explicit(&native_core_wait[pid / 64], ~bit, memory_order_relaxed);
-        }
+    if (!pid) {
+        task.child_events = -1;
+        while (task.host_children) forget_host_child(&task.host_children);
     } else {
-        free(child);
-        if (!pid) {
-            // The kqueue is not inherited, and the copied watches belong to the parent.
-            task.child_events = -1;
-            task.core_wait_children = 0;
-            while (task.wait_children) {
-                DarwinWaitChild *copied = task.wait_children;
-                task.wait_children = copied->next;
-                free(copied);
-            }
-        }
+        pthread_sigmask(SIG_SETMASK, mask, NULL);
     }
-    if (pid && mask) pthread_sigmask(SIG_SETMASK, mask, NULL);
     errno = error;
     return pid;
-}
-
-static int wait_child_matches(DarwinWaitChild *child, idtype_t type, id_t id, int32_t owner) {
-    if (child->core_wait || (owner && child->owner != owner)) return 0;
-    if (type == P_ALL) return 1;
-    if (type == P_PID) return child->pid == (pid_t)id;
-    pid_t pgid = getpgid(child->pid);
-    if (pgid >= 0) child->pgid = pgid;
-    return child->pgid == (pid_t)id;
-}
-
-static int wait_recheck(KernelTask *caller, uint32_t seen) {
-    if (kernel_signal_deliverable(caller)) return -LINUX_EINTR;
-    // SIGCHLD normally wakes the waiter. Resample when the signal is ignored.
-    int64_t recheck_ns = 20000000;
-    wait_signal(&process, seen, &recheck_ns);
-    return 0;
-}
-
-static int wait4_sample_owned(KernelTask *caller, int32_t owner, int pid, int flags, int *status, struct rusage *usage) {
-    idtype_t type = pid > 0 ? P_PID : pid == -1 ? P_ALL : P_PGID;
-    id_t id = (id_t)(pid == 0 ? getpgrp() : pid < -1 ? -pid : pid);
-    int found = 0;
-    for (DarwinWaitChild *child = task.wait_children; child; child = child->next) {
-        if (!wait_child_matches(child, type, id, owner)) continue;
-        pid_t result = wait4(child->pid, status, flags | WNOHANG, usage);
-        if (result > 0) return result;
-        if (!result) found = 1;
-        else if (errno != ECHILD) {
-            if (errno != EINTR || kernel_signal_deliverable(caller)) return -darwin_linux_errno(errno);
-            found = 1;
-        }
-    }
-    return found ? 0 : -LINUX_ECHILD;
 }
 
 static int copy_guest_rusage(uint64_t address, const struct rusage *ru) {
@@ -1192,339 +1026,12 @@ static int copy_guest_rusage(uint64_t address, const struct rusage *ru) {
     return guest_copy_out(task.memory, address, usage, sizeof(usage)) ? -LINUX_EFAULT : 0;
 }
 
-static int wait_selects_native_children(uint32_t options) {
-    // Every native child is currently created by host fork, with a guest SIGCHLD exit signal.
-    return (options & (KERNEL_WALL | KERNEL_WCLONE)) != (uint32_t)KERNEL_WCLONE;
-}
-
-static int wait_guest(int pid, uint64_t address, uint32_t options, uint64_t usage) {
-    const uint32_t allowed = KERNEL_WNOHANG | KERNEL_WUNTRACED | KERNEL_WCONTINUED |
-                             KERNEL_WNOTHREAD | KERNEL_WCLONE | KERNEL_WALL;
-    if (options & ~allowed) return -LINUX_EINVAL;
-    if (pid == INT32_MIN) return -LINUX_ESRCH;
-    collect_child_events();
-    receive_child_signals();
-    KernelTask *caller = kernel_current;
-    KernelProcessTable *table = kernel_cred_table(&process);
-    int32_t requested = pid;
-    KernelWaitSelector selector = kernel_wait4_selector(requested);
-    if (pid > 0 && !(pid = kernel_ptable_pid_resolve(table, process.pid, pid))) return -LINUX_ECHILD;
-    KernelPidRecord virtual_child;
-    int core_only = 0;
-    if (table && pid > 0 && !kernel_ptable_get(table, pid, &virtual_child)) {
-        core_only = kernel_pid_wait_in_core(&virtual_child);
-        if (!core_only) pid = (int32_t)virtual_child.host;
-    }
-    int mixed = table && process.host_user_namespaces && (selector.kind != KERNEL_WAIT_PID || core_only);
-    int native = !core_only && wait_selects_native_children(options);
-    if (!mixed && !native) return -LINUX_ECHILD;
-    if (pid < -1 && kernel_ptable_pidns_id(table, process.pid)) {
-        int32_t group = kernel_ptable_group_resolve(table, process.pid, -pid);
-        if (!group) return -LINUX_ECHILD;
-        pid = -group;
-    }
-    int status = 0;
-    if (address && guest_memory_prefix(task.memory, (GuestAddress){address}, sizeof(status), GUEST_WRITE)
-                   != sizeof(status))
-        return -14;
-    if (usage && guest_memory_prefix(task.memory, (GuestAddress){usage}, 144, GUEST_WRITE) != 144)
-        return -14;
-    int flags = 0;
-    if (options & 1) flags |= WNOHANG;
-    if (options & 2) flags |= WUNTRACED;
-    if (options & 8) flags |= WCONTINUED;
-    struct rusage ru;
-    memset(&ru, 0, sizeof(ru));
-    int owned = (options & KERNEL_WNOTHREAD) != 0;
-    int32_t owner = owned ? caller->tid : process.pid;
-    int probe_flags = flags | (mixed || task.child_events >= 0 ? WNOHANG : 0);
-    pid_t result;
-    for (;;) {
-        uint32_t seen = atomic_load(&process.signal_events);
-        int32_t local = -LINUX_ECHILD;
-        if (mixed) {
-            KernelWaitResult got;
-            local = kernel_ptable_wait_core(table, owner, selector, options | KERNEL_WEXITED, &got);
-            receive_child_signals();
-            if (local > 0) return (int)kernel_wait4_output(task.memory, address, usage, &got);
-        }
-        if (!native) {
-            result = -LINUX_ECHILD;
-        } else if (owned || task.core_wait_children) {
-            result = wait4_sample_owned(caller, owned ? caller->tid : 0, pid, probe_flags, &status, usage ? &ru : NULL);
-        } else {
-            if (!(probe_flags & WNOHANG)) unlock_sockets();
-            result = wait4(pid, &status, probe_flags, usage ? &ru : NULL);
-            if (result < 0) result = -darwin_linux_errno(errno);
-            if (!(probe_flags & WNOHANG)) lock_sockets();
-        }
-        if (result == -LINUX_ECHILD) {
-            collect_child_events();
-            if (!local) result = 0;
-        }
-        if (result == -LINUX_EINTR && !kernel_signal_deliverable(caller)) continue;
-        if (result || (flags & WNOHANG)) break;
-        int error = wait_recheck(caller, seen);
-        if (error) return error;
-    }
-    if (result < 0) return result;
-    int32_t guest = result > 0 ? kernel_ptable_pid_of_host(table, result) : 0;
-    int32_t visible = kernel_ptable_pid_visible(table, process.pid, guest ? guest : result);
-    if (result && (WIFEXITED(status) || WIFSIGNALED(status))) {
-        forget_wait_child(result);
-        darwin_instance_shared_reaped(&shared_instance, result, status);
-    }
-    if (result && address) {
-        int guest_status = 0;
-        if (WIFEXITED(status)) guest_status = WEXITSTATUS(status) << 8;
-        else if (WIFSIGNALED(status)) {
-            int signal = darwin_darwin_to_linux_sig(WTERMSIG(status));
-            guest_status = (signal & 0x7f) | (WCOREDUMP(status) ? 0x80 : 0);
-        } else if (WIFSTOPPED(status)) {
-            int signal = darwin_darwin_to_linux_sig(WSTOPSIG(status));
-            guest_status = (signal << 8) | 0x7f;
-        } else if (WIFCONTINUED(status)) guest_status = 0xffff;
-        if (guest_memory_prefix(task.memory, (GuestAddress){address}, sizeof(guest_status), GUEST_WRITE) == sizeof(guest_status))
-            memcpy(guest_memory_data(task.memory, address), &guest_status, sizeof(guest_status));
-    }
-    if (result && usage && copy_guest_rusage(usage, &ru)) return -LINUX_EFAULT;
-    return visible;
-}
-
-// XNU still counts an unreaped zombie in a stop/continue-only wait. Peek
-// at exit status to check eligibility without taking the later exit report.
-static int waitid_live_children(idtype_t type, id_t id) {
-    const int peek = WEXITED | WNOHANG | WNOWAIT;
-    siginfo_t exited = {0};
-    if (waitid(type, id, &exited, peek)) return -darwin_linux_errno(errno);
-    if (!exited.si_pid) return 1;
-    if (type == P_PID) return 0;
-
-    for (DarwinWaitChild *child = task.wait_children; child; child = child->next) {
-        if (!wait_child_matches(child, type, id, 0)) continue;
-        exited = (siginfo_t){0};
-        if (waitid(P_PID, (id_t)child->pid, &exited, peek)) {
-            if (errno == ECHILD) continue; // another waiter collected it
-            return -darwin_linux_errno(errno);
-        }
-        if (!exited.si_pid) return 1;
-    }
-    return 0;
-}
-
-static int waitid_native(idtype_t type, id_t id, int flags, siginfo_t *status) {
-    if (waitid(type, id, status, flags)) return -darwin_linux_errno(errno);
-    if (type == P_PID && status->si_code == CLD_CONTINUED) status->si_pid = (pid_t)id;
-    return 0;
-}
-
-static int waitid_sample(idtype_t type, id_t id, int flags, siginfo_t *status) {
-    flags |= WNOHANG;
-    if (!(flags & WCONTINUED) || type == P_PID) return waitid_native(type, id, flags, status);
-    if (flags & (WSTOPPED | WEXITED)) {
-        int error = waitid_native(type, id, flags & ~WCONTINUED, status);
-        if (error || status->si_pid) return error;
-    }
-    // XNU's CLD_CONTINUED payload does not always identify the resumed child.
-    // Query each candidate by PID so its identity is known at the host boundary.
-    int continued = WCONTINUED | WNOHANG | (flags & WNOWAIT);
-    for (DarwinWaitChild *child = task.wait_children; child; child = child->next) {
-        if (!wait_child_matches(child, type, id, 0)) continue;
-        int error = waitid_native(P_PID, (id_t)child->pid, continued, status);
-        if (error == -LINUX_ECHILD) continue;
-        if (error || status->si_pid) return error;
-    }
-    return 0;
-}
-
-static int waitid_sample_owned(idtype_t type, id_t id, int32_t owner, int flags, siginfo_t *status) {
-    int found = 0;
-    for (DarwinWaitChild *child = task.wait_children; child; child = child->next) {
-        if (!wait_child_matches(child, type, id, owner)) continue;
-        int error = waitid_native(P_PID, (id_t)child->pid, flags | WNOHANG, status);
-        if (error == -LINUX_ECHILD) continue;
-        if (error || status->si_pid) return error;
-        int live = flags & WEXITED ? 1 : waitid_live_children(P_PID, (id_t)child->pid);
-        if (live < 0 && live != -LINUX_ECHILD) return live;
-        if (live > 0) found = 1;
-    }
-    return found ? 0 : -LINUX_ECHILD;
-}
-
-static int waitid_events(KernelTask *caller, idtype_t type, id_t id, int32_t owner, int flags, siginfo_t *status) {
-    for (;;) {
-        uint32_t seen = atomic_load(&process.signal_events);
-        int scoped = owner || task.core_wait_children;
-        int result = scoped ? waitid_sample_owned(type, id, owner, flags, status)
-                           : waitid_sample(type, id, flags, status);
-        if (!result) {
-            if (status->si_pid) return 0;
-            result = scoped || (flags & WEXITED) ? 1 : waitid_live_children(type, id);
-            if (!result) return -LINUX_ECHILD;
-        }
-        if (result < 0) {
-            if (result != -LINUX_EINTR || kernel_signal_deliverable(caller)) return result;
-            continue;
-        }
-        if (flags & WNOHANG) return 0;
-        int error = wait_recheck(caller, seen);
-        if (error) return error;
-    }
-}
-
-static int waitid_select(KernelTask *caller, idtype_t type, id_t id, int32_t owner, int flags, siginfo_t *status) {
-    if (owner || task.core_wait_children || !(flags & WEXITED) || (type != P_PID && (flags & WCONTINUED)))
-        return waitid_events(caller, type, id, owner, flags, status);
-    for (;;) {
-        if (!(flags & WNOHANG)) unlock_sockets();
-        int error = waitid_native(type, id, flags, status);
-        if (!(flags & WNOHANG)) lock_sockets();
-        if (error != -LINUX_EINTR || kernel_signal_deliverable(caller)) return error;
-    }
-}
-
-static int waitid_exited(const siginfo_t *status) {
-    return status->si_code == CLD_EXITED || status->si_code == CLD_KILLED || status->si_code == CLD_DUMPED;
+static uint64_t usage_ns(struct timeval time) {
+    return (uint64_t)time.tv_sec * UINT64_C(1000000000) + (uint64_t)time.tv_usec * 1000;
 }
 
 static struct timeval usage_time(uint64_t ns) {
     return (struct timeval){.tv_sec = (time_t)(ns / 1000000000), .tv_usec = (suseconds_t)(ns / 1000 % 1000000)};
-}
-
-static uint64_t guest_native_usage(struct timeval time, uint64_t relayed) {
-    uint64_t native = usage_ns(time);
-    return native > relayed ? native - relayed : 0;
-}
-
-static int waitid_with_usage(KernelTask *caller, idtype_t type, id_t id, int32_t owner, int flags,
-                             siginfo_t *status, struct rusage *usage) {
-    for (;;) {
-        *status = (siginfo_t){0};
-        int error = waitid_select(caller, type, id, owner, flags | WNOWAIT, status);
-        if (error || !status->si_pid) return error;
-        pid_t pid = status->si_pid;
-        if (waitid_exited(status) && !(flags & WNOWAIT)) {
-            // A consuming exit wait gets exact counters and reaps that specific child in one call.
-            pid_t reaped = wait4(pid, NULL, WNOHANG, usage);
-            if (reaped > 0) return 0;
-            if (reaped < 0 && errno != ECHILD) return -darwin_linux_errno(errno);
-            continue;
-        }
-
-        // A live event or WNOWAIT must keep the child waitable while sampling its counters.
-        DarwinChildCpuTimes sample;
-        int sample_error = darwin_child_cpu_times(task.broker, pid, &sample);
-        int event = waitid_exited(status) ? WEXITED : status->si_code == CLD_CONTINUED ? WCONTINUED : WSTOPPED;
-        siginfo_t current = {0};
-        int keep = sample_error ? WNOWAIT : flags & WNOWAIT;
-        error = waitid_native(P_PID, (id_t)pid, event | WNOHANG | keep, &current);
-        if (error == -LINUX_ECHILD || (!error && !current.si_pid)) continue;
-        if (error || sample_error) return error ? error : -darwin_linux_errno(sample_error);
-        *status = current;
-        usage->ru_utime = usage_time(sample.user_ns);
-        usage->ru_stime = usage_time(sample.system_ns);
-        return 0;
-    }
-}
-
-static int waitid_guest(KernelTask *caller, const uint64_t args[6]) {
-    uint32_t options = (uint32_t)args[3];
-    const unsigned kinds = KERNEL_WEXITED | KERNEL_WUNTRACED | KERNEL_WCONTINUED;
-    const uint32_t allowed = kinds | KERNEL_WNOHANG | KERNEL_WNOWAIT | KERNEL_WNOTHREAD | KERNEL_WCLONE | KERNEL_WALL;
-    if (!(options & kinds) || (options & ~allowed))
-        return -LINUX_EINVAL;
-    if (args[2] && guest_memory_prefix(task.memory, (GuestAddress){args[2]}, sizeof(LinuxSigInfo), GUEST_WRITE)
-                   != sizeof(LinuxSigInfo)) return -LINUX_EFAULT;
-    collect_child_events();
-    receive_child_signals();
-    KernelProcessTable *table = kernel_cred_table(&process);
-    KernelWaitSelector selector;
-    int error = kernel_waitid_selector(args[0], (int32_t)args[1], &selector);
-    if (error) return error;
-    idtype_t type;
-    int32_t id = selector.id;
-    int core_only = 0;
-    switch (selector.kind) {
-    case KERNEL_WAIT_ANY: type = P_ALL; break;
-    case KERNEL_WAIT_PID: {
-        type = P_PID;
-        id = kernel_ptable_pid_resolve(table, process.pid, id);
-        if (!id) return -LINUX_ECHILD;
-        KernelPidRecord child;
-        if (table && !kernel_ptable_get(table, id, &child)) {
-            core_only = kernel_pid_wait_in_core(&child);
-            if (!core_only) id = (int32_t)child.host;
-        }
-        break;
-    }
-    case KERNEL_WAIT_PGID:
-        type = P_PGID;
-        if (!id) id = getpgrp();
-        else if (!(id = kernel_ptable_group_resolve(table, process.pid, id))) return -LINUX_ECHILD;
-        break;
-    default: return -LINUX_EINVAL;
-    }
-    int mixed = table && process.host_user_namespaces && (selector.kind != KERNEL_WAIT_PID || core_only);
-    int native = !core_only && wait_selects_native_children(options);
-    if (!mixed && !native) return -LINUX_ECHILD;
-    int flags = (options & KERNEL_WNOHANG ? WNOHANG : 0) | (options & KERNEL_WNOWAIT ? WNOWAIT : 0) |
-                (options & KERNEL_WEXITED ? WEXITED : 0) | (options & KERNEL_WUNTRACED ? WSTOPPED : 0) |
-                (options & KERNEL_WCONTINUED ? WCONTINUED : 0);
-    siginfo_t status = {0};
-    struct rusage usage = {0};
-    int32_t owner = options & KERNEL_WNOTHREAD ? caller->tid : 0;
-    int sample = mixed || task.child_events >= 0;
-    int probe_flags = flags | (sample ? WNOHANG : 0);
-    for (;;) {
-        uint32_t seen = atomic_load(&process.signal_events);
-        int32_t local = -LINUX_ECHILD;
-        if (mixed) {
-            KernelWaitResult got;
-            local = kernel_ptable_wait_core(table, owner ? owner : process.pid, selector, options, &got);
-            receive_child_signals();
-            if (local > 0) return (int)kernel_waitid_output(task.memory, args[2], args[4], &got);
-        }
-        status = (siginfo_t){0};
-        error = !native ? -LINUX_ECHILD
-                : args[4] ? waitid_with_usage(caller, type, (id_t)id, owner, probe_flags, &status, &usage)
-                          : waitid_select(caller, type, (id_t)id, owner, probe_flags, &status);
-        if (error == -LINUX_ECHILD) {
-            collect_child_events();
-            if (!local) error = 0;
-        }
-        if (error) return error;
-        if (status.si_pid || !sample || (flags & WNOHANG)) break;
-        error = wait_recheck(caller, seen);
-        if (error) return error;
-    }
-    LinuxSignalfdSiginfo info = {0};
-    if (status.si_pid) {
-        enum { LINUX_SIGCHLD = 17, LINUX_SIGCONT = 18 };
-        int32_t guest = kernel_ptable_pid_of_host(table, status.si_pid);
-        if (!guest) guest = status.si_pid;
-        int32_t visible = kernel_ptable_pid_visible(table, process.pid, guest);
-        int value = status.si_status;
-        if (status.si_code == CLD_CONTINUED) value = LINUX_SIGCONT;
-        else if (status.si_code != CLD_EXITED)
-            value = darwin_darwin_to_linux_sig(value);
-        info = (LinuxSignalfdSiginfo){.ssi_signo = LINUX_SIGCHLD, .ssi_code = status.si_code, .ssi_pid = (uint32_t)visible,
-                                     .ssi_status = value};
-        KernelPidRecord child;
-        if (table && !kernel_ptable_get(table, guest, &child))
-            info.ssi_uid = kernel_cred_guest_id(caller, KERNEL_UID_MAP, child.cred.uid);
-        if (!(flags & WNOWAIT) && waitid_exited(&status)) {
-            int wait_status = status.si_code == CLD_EXITED ? value << 8 : value | (status.si_code == CLD_DUMPED ? 128 : 0);
-            forget_wait_child(status.si_pid);
-            darwin_instance_shared_reaped(&shared_instance, status.si_pid, wait_status);
-        }
-        if (args[4] && copy_guest_rusage(args[4], &usage)) return -LINUX_EFAULT;
-    }
-    if (args[2]) {
-        LinuxSigInfo wire;
-        kernel_siginfo_encode(&info, &wire);
-        if (guest_copy_out(task.memory, args[2], &wire, sizeof(wire))) return -LINUX_EFAULT;
-    }
-    return 0;
 }
 
 static int copy_guest_value(uint64_t address, void *value, size_t size, int writing) {
@@ -2021,69 +1528,54 @@ static int prepare_fork_poll_descriptions(GuestFdTable *files) {
     return 0;
 }
 
-static int64_t fork_guest(KernelTask *caller, uint64_t flags) {
-    int clear_sighand = !!(flags & KERNEL_CLONE_CLEAR_SIGHAND);
-    int core_wait = (flags & KERNEL_CLONE_PARENT) || (flags & KERNEL_CSIGNAL) != 17;
-    sigset_t previous;
-    sigset_t *mask = clear_sighand || core_wait ? &previous : NULL;
-    int prepared = prepare_fork_poll_descriptions(&task.files);
-    if (prepared) return prepared;
+// GUEST_FORK (core/task/sys_task.h): a host fork of this worker as guest process args[5], whose
+// record core made with the child's credentials and namespaces (kernel_clone_task); the result is
+// the child's host pid, which core records as its host. The parent prepares what the child
+// inherits, registers it with the supervisor, which watches its end, and only then lets it go on:
+// the child waits for that before it takes the pid (kernel_process_forked).
+static int64_t fork_guest(KernelTask *caller, const uint64_t args[6]) {
+    uint64_t flags = args[0];
+    int32_t pid = (int32_t)args[5];
+    KernelProcessTable *table = &shared_instance.processes;
+    KernelPidRecord record;
+    int64_t result = kernel_ptable_get(table, pid, &record);
+    if (!result) result = prepare_fork_poll_descriptions(&task.files);
+    if (result) return result;
     int ready[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, ready)) return -darwin_linux_errno(errno);
-    pid_t child = fork_wait_child(caller->tid, mask, core_wait);
+    sigset_t previous;
+    pid_t child = fork_host_child(&previous);
     if (!child) {
         close(ready[1]);
         char byte;
-        ssize_t result;
-        do { result = read(ready[0], &byte, sizeof(byte)); } while (result < 0 && errno == EINTR);
+        ssize_t received;
+        do { received = read(ready[0], &byte, sizeof(byte)); } while (received < 0 && errno == EINTR);
         close(ready[0]);
-        if (result != sizeof(byte)) _exit(125);
-        shared_instance.processes.self = getpid();
-        shared_instance.processes.lock_host = shared_instance.processes.self;
+        if (received != sizeof(byte)) _exit(125);
+        table->lock_host = getpid();
         kernel_local_instance_forked(&shared_instance);
+        kernel_process_forked(caller, pid, getpid(), 0);
         kernel_epoll_forked(host_events_registry());
         kernel_files_after_fork(&task.kernel_files, 1);
         darwin_futex_reset_after_fork();
-        signals_after_fork(getpid(), 0, flags);
+        signals_after_fork(pid, 0, flags);
         kernel_sysvipc_after_fork();
-        if (mask) pthread_sigmask(SIG_SETMASK, mask, NULL);
+        pthread_sigmask(SIG_SETMASK, &previous, NULL);
         return 0;
     }
     int error = errno;
     close(ready[0]);
-    JobRequest registration = {.operation = JOB_FORK, .target = child,
-                               .fork_options = flags & KERNEL_CLONE_PARENT ? JOB_FORK_INHERIT_PARENT : 0};
-    int64_t result = child < 0 ? -darwin_linux_errno(error) : 0;
-    if (!result && !core_wait) result = job_call(registration, -1, NULL);
-    int registered = 0;
-    if (!result) {
-        unsigned options = clear_sighand ? KERNEL_CHILD_CLEAR_SIGHAND : 0;
-        if (core_wait) options |= KERNEL_CHILD_CORE_WAIT;
-        if (flags & KERNEL_CLONE_PARENT) options |= KERNEL_CHILD_INHERIT_PARENT;
-        int added = kernel_ptable_add_child(&shared_instance.processes, child, caller->tid,
-                                            (int)(flags & KERNEL_CSIGNAL), child, options);
-        if (added < 0) result = added;
-        else {
-            registered = 1;
-            if (process.host_user_namespaces)
-                result = kernel_ptable_set_cred(&shared_instance.processes, child, kernel_task_cred(caller));
-            if (!result && (flags & KERNEL_CLONE_NEWUSER)) {
-                KernelCredentials cred;
-                result = kernel_ptable_new_user_namespace(&shared_instance.processes, child, &cred);
-            }
-            if (!result && (flags & KERNEL_CLONE_NEWPID))
-                result = kernel_ptable_new_pid_namespace(&shared_instance.processes, child, process.pid);
-            if (!result) result = kernel_files_fork_prepare(&task.kernel_files, child, 0);
-            if (!result) result = kernel_objects_fork(task.memory, child, 0);
-            if (!result && core_wait) {
-                KernelPidRecord record;
-                result = kernel_ptable_get(&shared_instance.processes, child, &record);
-                if (!result) registration.exit_identity = record.identity;
-            }
-            if (!result) result = watch_native_child(child, child, registration.exit_identity);
-            if (!result && core_wait) result = job_call(registration, -1, NULL);
-        }
-    }
+    result = child < 0 ? -darwin_linux_errno(error) : 0;
+    int files = 0, objects = 0;
+    if (!result) files = !(result = kernel_files_fork_prepare(&task.kernel_files, pid, 0));
+    if (!result) objects = !(result = kernel_objects_fork(task.memory, pid, 0));
+    if (!result) result = kernel_ptable_set_host(table, pid, child, 0);
+    if (!result) result = watch_host_child(child, pid, record.identity);
+    if (!result)
+        result = job_call((JobRequest){.operation = JOB_FORK, .target = child, .argument = pid,
+                                       .exit_identity = record.identity,
+                                       .fork_options = flags & KERNEL_CLONE_PARENT ? JOB_FORK_INHERIT_PARENT : 0},
+                          -1, NULL);
     if (!result) {
         char byte = 0;
         ssize_t written;
@@ -2092,12 +1584,17 @@ static int64_t fork_guest(KernelTask *caller, uint64_t flags) {
     }
     close(ready[1]);
     if (child > 0 && result < 0) {
+        // The child ends without running: closing `ready` ends its wait (_exit(125)).
+        for (DarwinHostChild **entry = &task.host_children; *entry; entry = &(*entry)->next)
+            if ((*entry)->host == child) {
+                forget_host_child(entry);
+                break;
+            }
         while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
-        forget_wait_child(child);
-        if (registered) darwin_instance_shared_reaped(&shared_instance, child, 0);
-        if (registration.exit_identity) darwin_instance_ack_exit(child, child, registration.exit_identity);
+        if (objects) kernel_objects_fork(task.memory, pid, 1);
+        if (files) kernel_files_fork_prepare(&task.kernel_files, pid, 1);
     }
-    return result < 0 ? result : kernel_ptable_pid_visible(&shared_instance.processes, process.pid, child);
+    return result < 0 ? result : child;
 }
 
 static void release_inline_copy(void *saved, KernelVforkChild *child) {
@@ -2150,11 +1647,13 @@ static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *ins
     if (!error) error = kernel_objects_fork(task.memory, guest, 0);
     int memory_prepared = !error;
     KernelProcessTable *table = &shared_instance.processes;
+    KernelPidRecord record;
+    if (!error) error = kernel_ptable_get(table, guest, &record);
     pid_t host = -1;
     char byte;
     if (!error) {
         sigset_t previous;
-        host = fork_wait_child(current_thread->tid, &previous, 0);
+        host = fork_host_child(&previous);
         if (!host) {
             close(ready[0]);
             ssize_t received;
@@ -2168,14 +1667,19 @@ static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *ins
         error = host < 0 ? -darwin_linux_errno(errno) : 0;
     }
     close(ready[1]);
-    if (!error) error = watch_native_child(host, guest, 0);
+    if (!error) error = watch_host_child(host, guest, record.identity);
     if (!error)
-        error = (int)job_call((JobRequest){.operation = JOB_FORK, .target = host, .argument = guest}, -1, NULL);
+        error = (int)job_call((JobRequest){.operation = JOB_FORK, .target = host, .argument = guest,
+                                           .exit_identity = record.identity}, -1, NULL);
     if (error) {
         close(ready[0]);
         if (host > 0) {
+            for (DarwinHostChild **entry = &task.host_children; *entry; entry = &(*entry)->next)
+                if ((*entry)->host == host) {
+                    forget_host_child(entry);
+                    break;
+                }
             while (waitpid(host, NULL, 0) < 0 && errno == EINTR) {}
-            forget_wait_child(host);
         }
         if (memory_prepared) kernel_objects_fork(task.memory, guest, 1);
         if (files_prepared) kernel_files_fork_prepare(files, guest, 1);
@@ -2200,13 +1704,15 @@ static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *ins
 void darwin_guest_on_exit(int status) {
     kernel_builtin_exit(&vfs);
     kernel_tmpfs_rights_exit(process.instance);
+    // A forked process's end is the supervisor's to attest, and its parent's worker imports it
+    // (darwin_instance_shared_import): it leaves its CPU times. The first process, which the
+    // supervisor started, reports its own.
     KernelPidRecord self;
-    if (!kernel_ptable_get(&shared_instance.processes, process.pid, &self) && self.core_wait) {
-        struct rusage own, children;
-        if (!getrusage(RUSAGE_SELF, &own) && !getrusage(RUSAGE_CHILDREN, &children))
-            kernel_ptable_exit_usage(&shared_instance.processes, process.pid,
-                usage_ns(own.ru_utime) + guest_native_usage(children.ru_utime, task.reaped_for_core_user_ns),
-                usage_ns(own.ru_stime) + guest_native_usage(children.ru_stime, task.reaped_for_core_system_ns));
+    if (!kernel_ptable_get(&shared_instance.processes, process.pid, &self) && self.parent) {
+        struct rusage own;
+        if (!getrusage(RUSAGE_SELF, &own))
+            kernel_ptable_exit_usage(&shared_instance.processes, process.pid, usage_ns(own.ru_utime),
+                                     usage_ns(own.ru_stime));
         return;
     }
     darwin_instance_shared_exited(&shared_instance, getpid(), (status & 255) << 8);
@@ -2379,12 +1885,11 @@ static int64_t guest_getrusage(int32_t who, uint64_t addr) {
     memset(&ru, 0, sizeof(ru));
     if (getrusage(dwho, &ru) < 0) return -darwin_linux_errno(errno);
     if (dwho == RUSAGE_CHILDREN) {
+        // The children the process waited for, as the table counts them.
         KernelPidRecord self;
         if (!kernel_ptable_get(&shared_instance.processes, process.pid, &self)) {
-            ru.ru_utime = usage_time(guest_native_usage(ru.ru_utime, task.reaped_for_core_user_ns)
-                                       + self.children_user_ns);
-            ru.ru_stime = usage_time(guest_native_usage(ru.ru_stime, task.reaped_for_core_system_ns)
-                                       + self.children_system_ns);
+            ru.ru_utime = usage_time(self.children_user_ns);
+            ru.ru_stime = usage_time(self.children_system_ns);
         }
     }
     return copy_guest_rusage(addr, &ru);
@@ -2413,7 +1918,6 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
         if (resource && guest_socket_is_local(*resource)) return darwin_unix_message(&sockets, op, args, import_unix_file);
     }
     if (op >= GUEST_SOCKET && op <= GUEST_SENDMMSG) return guest_socket_operation(&sockets, op, args);
-    int fd = (int)(uint32_t)args[0];
     switch (op) {
     case GUEST_TIMERFD_CREATE:
         return kernel_timerfd_create(&task.files, (int)(uint32_t)args[0], (unsigned)args[1]);
@@ -2454,49 +1958,20 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
         return mremap_guest(args);
     }
     case GUEST_MEMFD_CREATE: return memfd_create_guest(args[0], args[1]);
-    case GUEST_GETPID: return process.host_user_namespaces ? kernel_getpid(kernel_task) : darwin_vfs_pid();
-    case GUEST_GETTID: return current_thread ? kernel_gettid(&current_thread->task) : process.pid;
-    case GUEST_GETPPID: {
-        KernelProcessTable *table = kernel_cred_table(&process);
-        KernelPidRecord self;
-        if (kernel_ptable_pidns_id(table, process.pid) ||
-            (table && !kernel_ptable_get(table, process.pid, &self) && self.core_wait))
-            return kernel_getppid(kernel_task);
-        return job_call((JobRequest){.operation = JOB_GET_PARENT}, -1, NULL);
-    }
-    case GUEST_SETPGID: case GUEST_GETPGID: case GUEST_GETSID: case GUEST_SETSID: {
-        enum GuestJobOperation operation = op == GUEST_SETPGID ? JOB_SET_GROUP :
-            op == GUEST_GETPGID ? JOB_GET_GROUP : op == GUEST_GETSID ? JOB_GET_SESSION : JOB_SET_SESSION;
-        if (kernel_ptable_pidns_id(kernel_cred_table(&process), process.pid))
-            return kernel_job_control(kernel_task, operation, fd, (int32_t)args[1]);
-        int64_t result = job_call((JobRequest){.operation = operation, .target = fd, .argument = (int32_t)args[1]}, -1, NULL);
-        if (result >= 0 && process.host_user_namespaces &&
-            (operation == JOB_SET_SESSION || operation == JOB_SET_GROUP))
-            (void)kernel_job_control(kernel_task, operation, fd, (int32_t)args[1]);
-        return result;
-    }
     case GUEST_BRK: return (int64_t)task.brk;
     case GUEST_FORK: {
         if (darwin_checkpoint_memory_active()) return -LINUX_ENOTSUP;
-        const uint64_t tid_flags = KERNEL_CLONE_PARENT_SETTID | KERNEL_CLONE_CHILD_SETTID | KERNEL_CLONE_CHILD_CLEARTID;
-        const uint64_t sigchld = 17;
-        const uint64_t vfork = KERNEL_CLONE_VFORK | sigchld;
-        const uint64_t namespace_flags = KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWPID;
-        uint64_t flags = args[0] & ~KERNEL_CLONE_CLEAR_SIGHAND;
-        const uint64_t fork_flags = tid_flags | namespace_flags | KERNEL_CSIGNAL | KERNEL_CLONE_PARENT;
-        if (!(flags & ~fork_flags)) {
-            if ((args[0] & namespace_flags) && !process.host_user_namespaces) return -LINUX_EINVAL;
-            if (args[1] && ((args[1] & 15) || args[1] < 16 ||
-                guest_memory_prefix(task.memory, (GuestAddress){args[1] - 16}, 16, GUEST_WRITE) != 16))
-                return -LINUX_EFAULT;
-            return fork_guest(kernel_task, args[0]);
-        }
-        if (flags != vfork && flags != (vfork | KERNEL_CLONE_VM)) return -LINUX_EINVAL;
-        return fork_guest(kernel_task, args[0]);
+        // A copy of the process: core runs a vfork as one here (GuestHost.clone_fs_vfork).
+        const uint64_t fork_flags = KERNEL_CLONE_PARENT_SETTID | KERNEL_CLONE_CHILD_SETTID |
+                                    KERNEL_CLONE_CHILD_CLEARTID | KERNEL_CLONE_NEWUSER | KERNEL_CLONE_NEWPID |
+                                    KERNEL_CSIGNAL | KERNEL_CLONE_PARENT | KERNEL_CLONE_CLEAR_SIGHAND;
+        if (args[0] & ~fork_flags) return -LINUX_EINVAL;
+        if (args[1] && ((args[1] & 15) || args[1] < 16 ||
+            guest_memory_prefix(task.memory, (GuestAddress){args[1] - 16}, 16, GUEST_WRITE) != 16))
+            return -LINUX_EFAULT;
+        return fork_guest(kernel_task, args);
     }
     case GUEST_EXECVE: return exec_guest(kernel_task, args);
-    case GUEST_WAIT: return wait_guest(fd, args[1], (uint32_t)args[2], args[3]);
-    case GUEST_WAITID: return waitid_guest(kernel_task, args);
     case GUEST_ITIMER: {
         int is_set = (int)args[0];
         int which = (int)(int32_t)args[1];
@@ -2530,7 +2005,7 @@ static int64_t operation(KernelTask *kernel_task, GuestOperation op, const uint6
     case GUEST_RLIMIT: {
         int32_t pid = (int32_t)args[0];
         uint32_t res = (uint32_t)args[1];
-        if (pid && pid != getpid()) return -LINUX_EPERM;
+        if (pid && pid != process.pid) return -LINUX_EPERM;
         if (res >= 16) return -LINUX_EINVAL;
         if (args[3]) {
             if (copy_guest_value(args[3], task.rlimits[res], sizeof(task.rlimits[res]), 1))
