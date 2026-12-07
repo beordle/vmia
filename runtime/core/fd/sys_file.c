@@ -172,9 +172,13 @@ static int stat_resolved(const KernelPath *path, int nofollow, KernelStat *out) 
 // else what the caller resolves next, *name (KERNEL_PATH_MAX bytes) with *whole as it should be
 // (KERNEL_FS_WALK, or a link's target after KERNEL_FS_LINK), and the path is released. `links`
 // counts the links followed so: past KERNEL_LINKS_MAX, the walk by component finds the loop.
+// A call that went as far as its wait (KERNEL_PARK, or EINTR from the wait) has answered too: by
+// component it would make its side effects twice, a FIFO's open counted again by the other end.
 static int resolve_again(KernelPath *path, int error, const KernelFsLink *link, char *name, unsigned *whole,
                          unsigned *links) {
-    if (!path->whole || !error || error == -LINUX_ENOENT || error == -LINUX_ENOTDIR) return 0;
+    if (!path->whole || !error || error == -LINUX_ENOENT || error == -LINUX_ENOTDIR || error == KERNEL_PARK ||
+        error == -LINUX_EINTR)
+        return 0;
     if (error != KERNEL_FS_LINK || ++*links > KERNEL_LINKS_MAX || kernel_path_relink(path, link, name)) *whole = 0;
     kernel_path_release(path);
     return 1;
