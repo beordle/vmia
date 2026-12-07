@@ -169,6 +169,9 @@ static int record(GuestMemory *memory, uint64_t start, uint64_t size, int mode, 
             updated[used++] = piece(r, from, to - from, (r.permissions & ~mask) | (bits & mask));
         if (high > to) updated[used++] = piece(r, to, high - to, r.permissions);
     }
+    int named = 0; // whether a region named the object before (kernel_objects_listed)
+    for (size_t i = 0; mode == RECORD_MAP && kernel_object_valid(object) && i < count && !named; ++i)
+        named = kernel_object_same(memory->regions[i].object, object);
     if (mode == RECORD_MAP)
         updated[used++] = (GuestRegion){.start = {start}, .size = size, .permissions = bits, .object = object,
                                         .offset = kernel_object_valid(object) ? offset : 0};
@@ -176,6 +179,7 @@ static int record(GuestMemory *memory, uint64_t start, uint64_t size, int mode, 
     memory->regions = updated;
     memory->region_count = coalesce(updated, used);
     if (mode == RECORD_MAP) kernel_object_mapping_added(memory, object, bits);
+    if (mode == RECORD_MAP && !named) kernel_objects_listed(memory, object);
     // The objects of what was replaced or unmapped.
     for (size_t i = 0; mode != RECORD_FLAGS && memory->objects && i < count; ++i) {
         uint64_t low = old[i].start.value, high = low + old[i].size;
