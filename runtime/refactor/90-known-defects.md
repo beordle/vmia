@@ -162,9 +162,20 @@
 | `mmap` 不检查偏移，`MAP_PRIVATE` 和只读映射（overwrite 模式）不拒绝 | `core/perf/perf.c` 的 `file_memory_object` | 单独修 |
 | Windows 的 fork 和经新 worker 的 `execve` 不带 perf 描述符，新进程也拿不到任务的事件列表（`inherit` 不跟过去） | 描述符表的序列化（`worker/win32_x86_64.c`） | 单独修；未在 Windows 上运行验证 |
 | macOS 和 Windows 没有逐线程缺页数，`page-faults` 只含 guest 自己的 `SIGSEGV`/`SIGBUS`；`context-switches` 只计阻塞 | `host/*/host_sync.c` 的 `host_thread_faults` | 单独修 |
-| macOS x86-64 的环是具名共享内存，worker 崩溃时名字会留下 | `host/darwin/perf.c` | 单独修 |
-| `__ulock` 唤醒在 `host/darwin/host_wake.c` 和 `host/darwin/instance_shared.c` 各有一份 | 两个文件 | 后者的工作完成后合并 |
-| macOS 代码只用 zig 对 x86_64-macos 编译过，没有在 Mac 上链接或运行 | `host/darwin/perf.c`、`host_wake.c`、`signal_mailbox.c`、`worker/darwin_x86_64.c` | 在 Mac 上跑 `process.perf-trace` 和 `process.perf-events` |
+| ~~macOS x86-64 的环是具名共享内存，worker 崩溃时名字会留下~~ | 已消除：Rosetta worker 是实例的进程，用实例的 perf | |
+| ~~`__ulock` 唤醒在 `host/darwin/host_wake.c` 和 `host/darwin/instance_shared.c` 各有一份~~ | 已消除：`host_wake.c` 随 Rosetta worker 的家族信箱一起删除 | |
+| macOS x86-64 worker（Rosetta）只用 zig 编译、链接过（check G），没有在 Mac 上运行 | `worker/darwin_x86_64.c`、`host/darwin/shadow_x86_64.c` | 在 Mac 上跑 `macos-rosetta` 的基线 |
+
+## macOS x86-64 worker（Rosetta）并入实例后
+
+Rosetta worker 和 AArch64 worker 一样是实例的进程，内核层同为 `host/darwin/darwin_guest.c`（`DarwinGuestEngine`），原来自己的那一套（家族信箱 `signal_mailbox.c`、`ptrace.c`、`perf.c`、`host_wake.c`、直接读宿主目录的根、`embedded` 模式）已删除。随之暂缺：
+
+| 问题 | 位置 | 处理 |
+| --- | --- | --- |
+| `ptrace` 返回 `ENOSYS`（原来只在 Rosetta worker 上、靠家族信箱实现） | `core/task/ptrace.h` 的宿主部分 | 被跟踪者的状态移进实例（core），各宿主共用后再接上 |
+| 不能保存、恢复快照（`--restore` 拒绝） | `worker/darwin_x86_64.c` | 接 `core/snapshot` |
+| 一个进程锁包住每个系统调用（`KERNEL_LOCKS_HOST`，与 AArch64 worker 相同），原来是细粒度锁 | `host/darwin/darwin_guest.c` | `darwin_guest.c` 改用 `KERNEL_LOCKS_FINE` 时两个 worker 一起改 |
+| `/proc/PID/task/TID/stat` 的线程 CPU 时间和 `RUSAGE_THREAD` 不再按线程计 | `host/darwin/darwin_guest.c` | 把原 Rosetta worker 的 Mach 线程计时移进 `darwin_guest.c` |
 
 ## 无用代码
 

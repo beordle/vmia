@@ -387,9 +387,7 @@ def command_for(args, binary, case):
         return [binary]
     if platform == 'linux-worker-x86_64':
         return [args.worker, binary]
-    if platform == 'macos-rosetta' and case in (LIVE_THREAD_TIMES, PTRACE_TRACE_EVENTS):
-        return [args.worker, 'run', '--rootfs', binary.parent, '/' + binary.name]
-    if platform == 'macos-arm64':
+    if platform in ('macos-arm64', 'macos-rosetta'):
         return macos_program(args.worker, binary)
     worker = (CrossOver(args.crossover_wine, args.crossover_bottle, args.worker)
               if platform == 'windows-crossover' else args.worker)

@@ -20,6 +20,8 @@ typedef enum {
     DARWIN_PRIVATE_COPIED,
     DARWIN_PRIVATE_ALREADY_WRITABLE,
 } DarwinPrivateFault;
+// A write fault at `address` of `task`, with the mappings kept as they are (the caller holds what
+// DarwinX86ShadowHost.lock_memory takes).
 DarwinPrivateFault darwin_x86_private_write_fault(struct KernelTask *task, uint64_t address);
 int darwin_x86_watch_protect(uint64_t page, size_t size, int writable);
 int darwin_x86_mmap_noreplace_collision(const DarwinX86Memory *address_space, const uint64_t args[6]);

@@ -1186,8 +1186,10 @@ static pid_t fork_wait_child(int32_t owner, sigset_t *mask, int core_wait) {
         sigfillset(&all);
         pthread_sigmask(SIG_SETMASK, &all, mask);
     }
+    if (task.engine->before_fork) task.engine->before_fork();
     pid_t pid = fork();
     int error = errno;
+    if (task.engine->after_fork) task.engine->after_fork(!pid);
     if (pid > 0) {
         *child = (DarwinWaitChild){.next = task.wait_children, .pid = pid, .pgid = getpgrp(), .owner = owner,
                                   .core_wait = core_wait};

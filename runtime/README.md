@@ -17,19 +17,15 @@ The packaged desktop and native Linux checkpoint builds use the [compatibility r
 
 ## Native macOS x86-64 worker
 
-`darwin-x86_64` is the macOS x86-64 host platform for Linux x86-64 guests. It shares the Linux ELF planner, initial stack, guest ABI, syscall dispatcher and x86-64 shadow engine with the other x86-64 workers. The Darwin adapter supplies guest mappings, executable code banks, pthread thread state and the host vector-state probe. On Apple Silicon, Rosetta runs the x86-64 worker directly as a macOS process.
+`darwin-x86_64` is the macOS x86-64 host platform for Linux x86-64 guests. It shares the Linux ELF planner, initial stack, guest ABI, syscall dispatcher and x86-64 shadow engine with the other x86-64 workers, and the macOS kernel layer (`host/darwin/darwin_guest.c`) with the AArch64 worker: each of its processes is one of an instance, whose launcher holds the guest's host directories. The Darwin adapter supplies guest mappings, executable code banks, pthread thread state and the host vector-state probe. On Apple Silicon, Rosetta runs the x86-64 worker as a macOS process.
 
 ```sh
-sh runtime/build_rosetta_macos.sh dist/elfrun-rosetta
-dist/elfrun-rosetta run ./program.elf arg
-ELFRUN_ROOT="$root" dist/elfrun-rosetta run ./busybox cat /input.txt
-
-sh runtime/build_rosetta_macos.sh dist/my-program --embed ./program.elf
-dist/my-program
-dist/my-program embedded arg
+sh runtime/build_rosetta_macos.sh dist/elfrun
+dist/elfrun run --rootfs "$root" /program.elf arg
+dist/elfrun run --bind-rw "$PWD" /work --rootfs-rw "$root" /bin/busybox ls /work
 ```
 
-The build produces one ad-hoc-signed universal Mach-O. Its arm64 launcher replaces itself with the x86-64 slice of the same file. With `--embed`, the linker stores the uncompressed ELF bytes in `__DATA_CONST,__guest_elf`. The worker reads that mapped section and populates the guest's `PT_LOAD` mappings in memory. Execution requires Rosetta and uses no VM, Docker, or runtime extraction.
+The build produces the macOS launcher (`dist/elfrun`, arm64) and next to it the x86-64 worker it runs (`dist/elfrun-worker`), both ad-hoc signed. Every run is an instance of its own over the root directory (`--rootfs`, or `--rootfs-rw` to let the guest change it), with one more host directory at a guest path where `--bind-ro` or `--bind-rw` says. Execution requires Rosetta and uses no VM, Docker, or runtime extraction.
 
 The worker starts static x86-64 ELFs and dynamically linked ELFs with a loader from the Linux rootfs. It mounts Linux `/proc`, `/dev` and `/sys`. A successful single-threaded `execve` replaces the program, updates `/proc/self/exe` and keeps the process ID.
 

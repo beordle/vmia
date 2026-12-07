@@ -23,7 +23,8 @@
 # B  core/, display/, arch/aarch64/, the aarch64 engine and macos/ compile for aarch64-macos (zig)
 # C  Windows x64 worker links (zig)
 # D  Windows ARM64 worker links (zig)
-# G  macOS worker and launcher link (zig; unsigned, catches missing symbols)
+# G  macOS workers (AArch64, and x86-64 for Rosetta) and launcher link (zig; unsigned, catches missing
+#    symbols)
 # E  core/ unit tests build and pass (host C compiler)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
 # X  x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
@@ -308,23 +309,47 @@ check_B() {
 check_G() {
     need_zig G || return 0
     mkdir -p "$out/G"
-    set -- "$zig" cc -target aarch64-macos -O2 -Wall -Wextra -Werror -I "$runtime"
     if [ -n "${MACOS_SDK:-}" ]; then
-        set -- "$@" -isysroot "$MACOS_SDK" -isystem "$MACOS_SDK/usr/include"
+        set -- -isysroot "$MACOS_SDK" -isystem "$MACOS_SDK/usr/include"
     else
-        set -- "$@" -isystem "$runtime/tools/macos-sdk-stubs"
+        set -- -isystem "$runtime/tools/macos-sdk-stubs"
     fi
     g_failed=
     for name in worker launcher; do
         files=$(runtime_target_sources "$runtime" "darwin-$name")
         cflags=$(runtime_target_cflags "$runtime" "darwin-$name")
         # shellcheck disable=SC2086 # word lists; paths contain no spaces
-        if ! "$@" $cflags \
+        if ! "$zig" cc -target aarch64-macos -O2 -Wall -Wextra -Werror -I "$runtime" "$@" $cflags \
                 $files -o "$out/G/$name" >"$out/G/$name.log" 2>&1; then
             sed 's/^/    /' "$out/G/$name.log" | tail -n 30
             g_failed="$g_failed $name"
         fi
     done
+    # The x86-64 worker that Rosetta runs. zig's Mach-O linker takes no x86-64 assembly (its
+    # branch relocations), so the assembly is only assembled, and the rest links with nothing
+    # undefined but what the assembly defines.
+    files=$(runtime_target_sources "$runtime" darwin-x86_64-worker)
+    cflags=$(runtime_target_cflags "$runtime" darwin-x86_64-worker)
+    log="$out/G/x86_64-worker.log"
+    assembly=$(printf '%s\n' $files | grep '\.S$' || true)
+    # shellcheck disable=SC2086
+    sed -n 's/^\.globl X86_SYM(\([A-Za-z0-9_]*\)).*/\1/p' $assembly | LC_ALL=C sort -u >"$out/G/defined"
+    # shellcheck disable=SC2086
+    "$zig" cc -target x86_64-macos -O2 -Wall -Wextra -Werror -I "$runtime" "$@" $cflags \
+        $(printf '%s\n' $files | grep -v '\.S$') -o "$out/G/x86_64-worker" >"$log" 2>&1 || true
+    sed -n 's/.*undefined symbol: _\{0,1\}\([A-Za-z0-9_]*\).*/\1/p' "$log" | LC_ALL=C sort -u >"$out/G/undefined"
+    missing=$(LC_ALL=C comm -23 "$out/G/undefined" "$out/G/defined")
+    other=$(grep 'error:' "$log" | grep -v 'undefined symbol' || true)
+    # shellcheck disable=SC2086
+    if ! "$zig" cc -target x86_64-macos -I "$runtime" $cflags -c $assembly -o "$out/G/x86_64-assembly.o" \
+            >>"$log" 2>&1; then
+        other="$other
+cannot assemble $assembly"
+    fi
+    if [ -n "$missing$other" ]; then
+        printf '%s\n' $missing "$other" | sed 's/^/    /' | tail -n 30
+        g_failed="$g_failed x86_64-worker"
+    fi
     if [ -z "$g_failed" ]; then pass G; else fail G "macOS link:$g_failed"; fi
 }
 

@@ -37,14 +37,15 @@ flowchart TB
 flowchart LR
     ARM["Linux arm64 ELF"] --> Native["Darwin arm64 worker"]
     Native --> AEngine["AArch64 shadow engine"]
-    Launch["通用 Mach-O 的 arm64 启动切片"] -->|重新执行同一文件的 x86_64 切片| Rosetta["Rosetta 中的 Darwin x86_64 worker"]
-    X86["Linux amd64 ELF：外部文件或 Mach-O 的 __guest_elf 节"] --> Rosetta
+    Launch["arm64 启动器：实例的监督进程"] -->|实例的进程| Rosetta["Rosetta 中的 Darwin x86_64 worker"]
+    Launch -->|实例的进程| Native
+    X86["Linux amd64 ELF：实例根目录里的文件"] --> Rosetta
     Rosetta --> XEngine["x86-64 shadow engine"]
     AEngine --> Core["core：Linux syscall 语义"]
     XEngine --> Core
 ```
 
-`darwin-x86_64` 是宿主平台，使用同一套 x86-64 Linux ABI 和 shadow engine。Rosetta 翻译的是整个 x86-64 Mach-O worker。内嵌 ELF 由 linker 原样写入 Mach-O，worker 从映射好的节读取字节，再按 ELF 的 `PT_LOAD` 建立 guest 映射。两条路径可以在同一台 Mac 上测。[构建和验证](../README.md#native-macos-x86-64-worker)
+`darwin-x86_64` 是宿主平台，使用同一套 x86-64 Linux ABI 和 shadow engine，内核层和 arm64 worker 共用 `host/darwin/darwin_guest.c`（`DarwinGuestEngine` 是各自引擎的部分）。两个 worker 的每个进程都是实例的进程，由同一个启动器监督，文件经启动器的根目录。Rosetta 翻译的是整个 x86-64 Mach-O worker。两条路径可以在同一台 Mac 上测。[构建和验证](../README.md#native-macos-x86-64-worker)
 
 ## 扩展方向和它们落在哪一层
 
