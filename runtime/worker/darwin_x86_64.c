@@ -128,12 +128,14 @@ int64_t darwin_x86_send_signal(KernelTask *sender, HostSignalTarget kind, int32_
     return darwin_signal_mailbox_post(sender, guest_session, kind, target, group, info);
 }
 
-void darwin_x86_lock_memory(void) {
+void darwin_x86_lock_memory(void *context) {
+    (void)context;
     if (!kernel_current || !(kernel_current->locks_held & (KERNEL_HELD_MM_READ | KERNEL_HELD_MM_WRITE)))
         kernel_rwlock_read_lock(&process.locks.mm);
 }
 
-void darwin_x86_unlock_memory(void) {
+void darwin_x86_unlock_memory(void *context) {
+    (void)context;
     if (!kernel_current || !(kernel_current->locks_held & (KERNEL_HELD_MM_READ | KERNEL_HELD_MM_WRITE)))
         kernel_rwlock_read_unlock(&process.locks.mm);
 }

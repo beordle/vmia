@@ -191,6 +191,7 @@ static WorkerThread *task_thread(KernelTask *task) {
 typedef struct {
     KernelProcess process;
     LinuxAddressSpace space;
+    LinuxEngineSpace *engine; // what the engine made of the code in `space` (LinuxEngine.open)
     GuestFdTable files;
     KernelFiles kernel_files;
     WorkerThread main_thread;
@@ -821,7 +822,7 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     }
 
     kernel_process_exec(task, &prepared.program.exec);
-    worker.engine->exec();
+    worker.engine->exec(self.engine);
     linux_memory_reset(&self.space);
     guest_fd_close_on_exec(&self.files);
     kernel_signal_on_exec(task);
@@ -999,7 +1000,7 @@ static __attribute__((noinline)) _Noreturn void run_on_dispatch_stack(WorkerThre
                                                                       ThreadStart *start) {
     _Alignas(16) unsigned char dispatch[DISPATCH_STACK_BYTES];
     thread->guest.task = &thread->task;
-    int error = worker.engine->attach(&thread->guest, dispatch + sizeof(dispatch));
+    int error = worker.engine->attach(&thread->guest, self.engine, dispatch + sizeof(dispatch));
     if (!error && thread->restored) {
         error = worker.engine->restore(&thread->guest, thread->restored, thread->restored_size);
         free(thread->restored);
@@ -1245,9 +1246,10 @@ static void configure_engine(LinuxEngineConfig *config, int restore) {
     show_cpu();
 }
 
-// Starts the engine, before the guest does.
+// Starts the engine, and its engine of the process's memory, before the guest does.
 static const LinuxEngine *start_engine(const LinuxEngineConfig *config) {
     const char *error = linux_shadow_engine.init(config);
+    if (!error) error = linux_shadow_engine.open(&self.space, &self.engine);
     if (error) fail(error);
     return &linux_shadow_engine;
 }
@@ -1576,7 +1578,6 @@ int main(int argc, char **argv) {
 
     LinuxEngineConfig config = {
         .handler = handle_syscall,
-        .space = &self.space,
         .safe_point = safe_point,
         .sent_signal = linux_signals_catch,
     };

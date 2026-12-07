@@ -112,6 +112,10 @@ typedef struct {
     // The guest memory the engine runs code from: it sets its ExecHooks there
     // (core/task/exec_hooks.h), through which the memory's changes reach it.
     GuestMemory *memory;
+    // The host's own, the first argument of what it does to that memory and its process
+    // (protect_page, write_guest, lock_memory, unlock_memory, fault): which of its guest
+    // processes the engine serves.
+    void *context;
     // Address space for a bank of translated code of `size` bytes at exactly `address`, or
     // anywhere when `address` is 0; NULL when that is not possible. It only needs to be reserved:
     // the engine commits what it uses (commit_code).
@@ -142,17 +146,17 @@ typedef struct {
     void (*clear_tables)(void *address, size_t size);
     // Makes one guest page read-only while code translated from it is live, and writable again.
     // Returns 0, or -1 when the host could not (Linux: the map count limit).
-    int (*protect_page)(uint64_t page, int writable);
+    int (*protect_page)(void *context, uint64_t page, int writable);
     // Writes `size` bytes at guest address `address`, within one page that protect_page made
     // read-only, through another view of the memory, which this process can write meanwhile: what
     // the engine replays a store to a watched page with (engine/shadow/watch.h). 0, or -1 when it
     // could not. Optional: without it, a write to a watched page makes the page writable again.
-    int (*write_guest)(uint64_t address, const void *bytes, size_t size);
+    int (*write_guest)(void *context, uint64_t address, const void *bytes, size_t size);
     // Held around translation, so the guest memory map does not change meanwhile. Optional.
-    void (*lock_memory)(void);
-    void (*unlock_memory)(void);
+    void (*lock_memory)(void *context);
+    void (*unlock_memory)(void *context);
     // A fault the guest has no handler for: the process dies of it. Does not return.
-    void (*fault)(uint64_t guest_rip, X86ShadowFault fault);
+    void (*fault)(void *context, uint64_t guest_rip, X86ShadowFault fault);
     // Optional fatal diagnostic when a guest attempts to enter 32-bit compatibility mode.
     void (*unsupported_compat_mode)(uint64_t guest_rip);
     // Run a bounded slice of guest compatibility-mode code on the dispatch stack.

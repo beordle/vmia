@@ -165,11 +165,13 @@ static void clear_tables(void *address, size_t size) {
         abort();
 }
 
-static int protect_page(uint64_t page, int writable) {
+static int protect_page(void *context, uint64_t page, int writable) {
+    (void)context;
     return darwin_x86_watch_protect(page, guest_abi_x86_64.page_size, writable);
 }
 
-static _Noreturn void fault(uint64_t rip, X86ShadowFault kind) {
+static _Noreturn void fault(void *context, uint64_t rip, X86ShadowFault kind) {
+    (void)context;
     int signal = kind == X86_SHADOW_FAULT_ILLEGAL ? SIGILL : SIGSEGV;
     fprintf(stderr, "elfrun: x86_64 guest fault (%s) at 0x%llx\n",
             kind == X86_SHADOW_FAULT_INTERNAL ? "translation failed" : kind == X86_SHADOW_FAULT_ILLEGAL

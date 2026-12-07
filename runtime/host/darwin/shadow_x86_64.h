@@ -27,8 +27,8 @@ void darwin_x86_interrupt_thread(struct KernelTask *thread);
 void darwin_x86_debug_stop(KernelTask *task);
 int darwin_x86_ptrace_initial_signal(int signal);
 void darwin_x86_deliver_signal(X86ThreadState *state, const X86ShadowSignal *signal);
-void darwin_x86_lock_memory(void);
-void darwin_x86_unlock_memory(void);
+void darwin_x86_lock_memory(void *context);
+void darwin_x86_unlock_memory(void *context);
 void darwin_x86_fault_context(GuestContext *regs, const X86ShadowSignal *signal);
 
 #endif

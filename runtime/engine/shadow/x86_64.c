@@ -303,7 +303,7 @@ static int watch_protect(void *context, uint64_t address, size_t size, int writa
     (void)shared;
     int failed = 0;
     for (uint64_t page = address; page - address < size; page += X86_PAGE_SIZE)
-        failed |= engine->host.protect_page(page, writable);
+        failed |= engine->host.protect_page(engine->host.context, page, writable);
     if (failed && engine->host.trace)
         fprintf(stderr, "elfrun-x86-shadow: cannot make %#llx %s\n", (unsigned long long)address,
                 writable ? "writable again" : "read-only");
@@ -312,7 +312,7 @@ static int watch_protect(void *context, uint64_t address, size_t size, int writa
 
 static int watch_write_through(void *context, uint64_t address, const void *bytes, size_t size) {
     X86ShadowSpace *engine = context;
-    return engine->host.write_guest(address, bytes, size);
+    return engine->host.write_guest(engine->host.context, address, bytes, size);
 }
 
 static void drop_code_locked(void *context, uint64_t start, uint64_t size);
@@ -652,19 +652,19 @@ static void leave_locked(X86ShadowSpace *engine, X86ThreadState *state) {
 
 // The host's fault hook ends the process; the engine never continues past it.
 static _Noreturn void guest_fault(X86ShadowSpace *engine, uint64_t guest_rip, X86ShadowFault fault) {
-    engine->host.fault(guest_rip, fault);
+    engine->host.fault(engine->host.context, guest_rip, fault);
     abort();
 }
 
 
 void x86_shadow_lock(X86ShadowSpace *engine) {
-    if (engine->host.lock_memory) engine->host.lock_memory();
+    if (engine->host.lock_memory) engine->host.lock_memory(engine->host.context);
     lock_engine(engine);
 }
 
 void x86_shadow_unlock(X86ShadowSpace *engine) {
     kernel_mutex_unlock(&engine->lock);
-    if (engine->host.unlock_memory) engine->host.unlock_memory();
+    if (engine->host.unlock_memory) engine->host.unlock_memory(engine->host.context);
 }
 
 
@@ -1849,9 +1849,9 @@ static X86ShadowSignal exception_signal(X86ShadowSpace *engine, const X86Excepti
     case X86_EXCEPTION_PAGE_FAULT: {
         if (exception->unbacked)
             return (X86ShadowSignal){.signal = LINUX_SIGBUS, .code = LINUX_BUS_ADRERR, .address = exception->address};
-        if (engine->host.lock_memory) engine->host.lock_memory();
+        if (engine->host.lock_memory) engine->host.lock_memory(engine->host.context);
         int mapped = guest_mapped(engine, exception->address);
-        if (engine->host.unlock_memory) engine->host.unlock_memory();
+        if (engine->host.unlock_memory) engine->host.unlock_memory(engine->host.context);
         unsigned error = 4u | (mapped ? 1u : 0) | (exception->write ? 2u : 0) | (exception->fetch ? 16u : 0);
         return (X86ShadowSignal){.signal = LINUX_SIGSEGV, .code = mapped ? LINUX_SEGV_ACCERR : LINUX_SEGV_MAPERR,
                                  .address = exception->address, .has_trap = 1, .trapno = 14, .error = error};
