@@ -1,4 +1,5 @@
 #include "memory.h"
+#include "window_memory.h"
 #include "../../core/errno_map.h"
 #include "core/mm/mm.h"
 
@@ -19,6 +20,29 @@
 #ifndef MEM_COALESCE_PLACEHOLDERS
 #define MEM_COALESCE_PLACEHOLDERS 0x00000001
 #endif
+
+// ---- Guest windows (window_memory.h) ------------------------------------------------------------------
+//
+// In a guest window every function below works in the guest's addresses as it does without one, and
+// each Win32 call takes the host address the window puts the guest's at (host_of): next_run walks the
+// guest's addresses in runs that lie on the host in one piece (guest_window_piece), the reservations
+// and views of `allocations` are recorded at guest addresses, and a granule never spans two pieces
+// (a chunk is 2 MiB at least). What differs is free address space, which in the window is a
+// placeholder of the window's, and what the guest gives back, which becomes one again (give_back):
+// a placeholder and a reservation look alike to VirtualQuery, so a run that the lists hold
+// (listed) is the guest's, and any other is a placeholder.
+
+// The host address of guest address `guest` (the same without a window).
+static uintptr_t host_of(uint64_t guest) {
+    const GuestWindow *window = windows_window();
+    return window ? guest_window_host(window, guest) : (uintptr_t)guest;
+}
+static void *at_host(uint64_t guest) { return (void *)host_of(guest); }
+
+// The reservations of windows_guest_alloc in a guest window (the loader's: its stack and vDSO, and
+// what a fork child reserves again), which are the guest's as the lists' are, though no image lists
+// them (without a window, the arena holds guest memory only).
+static WindowsAllocation *loader_allocations;
 
 // What the guest's memory holds of the host's: a reservation, or the granules of a shared mapping
 // (`shared`, host/win32/memory.h): `mapped` bytes from `base` are a view of `section` from file offset
@@ -96,20 +120,19 @@ static int take_reservation(void *context, uint64_t start, uint64_t size) {
     return 0;
 }
 
-void *windows_guest_alloc(const GuestMemory *memory, uint64_t hint, size_t size, unsigned long type,
-                          unsigned long protection) {
-    LoaderAllocation allocation = {type, protection, NULL};
-    return mm_place_with(memory, hint, size, take_reservation, &allocation) < 0 ? NULL : allocation.base;
-}
-
+// In a guest window, a reservation is in one piece of the window: its guest addresses are its host
+// addresses less the piece's delta.
 int windows_reservation_of(uint64_t address, uint64_t reservation[2]) {
     MEMORY_BASIC_INFORMATION info;
-    if (!VirtualQuery((void *)(uintptr_t)address, &info, sizeof(info)) || info.State == MEM_FREE) return 0;
+    const GuestWindow *window = windows_window();
+    if (window && !guest_window_has_slot(window, address)) return 0;
+    uintptr_t host = host_of(address);
+    if (!VirtualQuery((void *)host, &info, sizeof(info)) || info.State == MEM_FREE) return 0;
     uintptr_t base = (uintptr_t)info.AllocationBase, end = base;
     while (VirtualQuery((void *)end, &info, sizeof(info)) && (uintptr_t)info.AllocationBase == base &&
            info.State != MEM_FREE)
         end = (uintptr_t)info.BaseAddress + info.RegionSize;
-    reservation[0] = base;
+    reservation[0] = address - (host - base);
     reservation[1] = end - base;
     return end > base;
 }
@@ -117,12 +140,63 @@ int windows_reservation_of(uint64_t address, uint64_t reservation[2]) {
 // Each pass below walks [start, end) in runs, the pages VirtualQuery describes alike (one
 // allocation, or one free block; one state and protection), because VirtualAlloc, VirtualFree
 // and VirtualProtect each work inside one allocation. `run` describes the pages from `at` to
-// `*to`, which is clipped to `end`.
+// `*to`, which is clipped to `end`. In a guest window its addresses are the guest's, and a run ends
+// where its piece of the window does; a chunk the host has no slot for is one run, reserved.
 static int next_run(uint64_t at, uint64_t end, MEMORY_BASIC_INFORMATION *run, uint64_t *to) {
+    const GuestWindow *window = windows_window();
+    if (window) {
+        uint64_t limit = at + guest_window_piece(window, at, end - at);
+        if (!guest_window_has_slot(window, at)) {
+            *run = (MEMORY_BASIC_INFORMATION){.BaseAddress = (void *)(uintptr_t)at, .RegionSize = (SIZE_T)(limit - at),
+                                              .State = MEM_RESERVE, .Type = MEM_PRIVATE};
+            *to = limit;
+            return 0;
+        }
+        uintptr_t host = host_of(at);
+        if (!VirtualQuery((void *)host, run, sizeof(*run))) return -LINUX_ENOMEM;
+        uint64_t base = at - (host - (uintptr_t)run->BaseAddress), run_end = base + run->RegionSize;
+        run->BaseAddress = (void *)(uintptr_t)base;
+        run->AllocationBase = NULL; // not asked for in a window
+        *to = run_end < limit ? run_end : limit;
+        return 0;
+    }
     if (!VirtualQuery((void *)(uintptr_t)at, run, sizeof(*run))) return -LINUX_ENOMEM;
     uint64_t run_end = (uintptr_t)run->BaseAddress + run->RegionSize;
     *to = run_end < end ? run_end : end;
     return 0;
+}
+
+// Whether guest address `at` is in a reservation or a shared mapping's granules of `allocations`, or
+// of the loader's (in a guest window: what is not is a placeholder).
+static int listed(const WindowsAllocation *allocations, uint64_t at);
+
+// [base, base + size), a reservation of the guest's or a view's granules that it has just given back,
+// as the host takes it: free address space without a window; in one, a placeholder again,
+// coalesced with the placeholders next to it in its piece where the host lets it (where both
+// neighbors came from one reservation of the window's: best effort, a split window works as well).
+static void coalesce_around(const WindowsAllocation *allocations, uint64_t base, uint64_t size) {
+    const GuestWindow *window = windows_window();
+    uint64_t low = base, high = base + size, to;
+    MEMORY_BASIC_INFORMATION run;
+    if (low >= MM_GRANULE && guest_window_piece(window, low - MM_GRANULE, MM_GRANULE + size) == MM_GRANULE + size &&
+        !listed(allocations, low - 1) && !next_run(low - 1, low, &run, &to) && run.State == MEM_RESERVE &&
+        guest_window_piece(window, (uintptr_t)run.BaseAddress, base - (uintptr_t)run.BaseAddress) ==
+            base - (uintptr_t)run.BaseAddress)
+        low = (uintptr_t)run.BaseAddress;
+    if (guest_window_piece(window, base, size + MM_GRANULE) == size + MM_GRANULE && !listed(allocations, high) &&
+        !next_run(high, high + 1, &run, &to) && run.State == MEM_RESERVE && (uintptr_t)run.BaseAddress == high)
+        high += guest_window_piece(window, high, run.RegionSize);
+    if (low < base || high > base + size)
+        VirtualFree(at_host(low), (SIZE_T)(high - low), MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
+}
+
+static void give_back(const WindowsAllocation *allocations, uint64_t base, uint64_t size) {
+    if (!windows_window()) {
+        VirtualFree((void *)(uintptr_t)base, 0, MEM_RELEASE);
+        return;
+    }
+    if (!VirtualFree(at_host(base), (SIZE_T)size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) return;
+    coalesce_around(allocations, base, size);
 }
 
 static int holds_mapping(const GuestMemory *memory, uint64_t low, uint64_t high, uint64_t start, uint64_t end);
@@ -157,13 +231,44 @@ static int reserve(const MmSpace *space, uint64_t start, uint64_t end) {
     while (error && *allocations != before) {
         WindowsAllocation *added = *allocations;
         *allocations = added->next;
-        VirtualFree((void *)added->base, 0, MEM_RELEASE);
+        give_back(*allocations, added->base, added->size);
         free(added);
     }
     return error;
 }
 
+static int carve(uint64_t low, uint64_t high);
+
+// In a guest window (window_memory.h): each run in [start, end) that no list holds is a placeholder,
+// whose granules there become a reservation of the guest's. One a list does not hold that is not a
+// placeholder (a view, committed pages: another image's, which an execve builds beside) is
+// -LINUX_EEXIST.
+static int reserve_window_runs(const MmSpace *space, uint64_t start, uint64_t end) {
+    WindowsAllocation **allocations = space->context;
+    MEMORY_BASIC_INFORMATION run;
+    for (uint64_t at = start, to; at < end; at = to) {
+        if (next_run(at, end, &run, &to)) return -LINUX_ENOMEM;
+        if (listed(*allocations, at)) continue;
+        if (run.State != MEM_RESERVE || run.Type != MEM_PRIVATE) return -LINUX_EEXIST;
+        uint64_t low = granule_down(at), high = granule_up(to);
+        uint64_t run_end = (uintptr_t)run.BaseAddress + run.RegionSize;
+        if (low < (uintptr_t)run.BaseAddress || high > run_end) return -LINUX_EEXIST;
+        WindowsAllocation *allocation = calloc(1, sizeof(*allocation));
+        if (!allocation) return -LINUX_ENOMEM;
+        if (carve(low, high) ||
+            windows_placeholders()->reserve(NULL, at_host(low), (SIZE_T)(high - low), MEM_RESERVE | MEM_REPLACE_PLACEHOLDER,
+                                         PAGE_NOACCESS, NULL, 0) != at_host(low)) {
+            free(allocation);
+            return -LINUX_EEXIST;
+        }
+        *allocation = (WindowsAllocation){.base = (uintptr_t)low, .size = (size_t)(high - low), .next = *allocations};
+        *allocations = allocation;
+    }
+    return 0;
+}
+
 static int reserve_runs(const MmSpace *space, uint64_t start, uint64_t end) {
+    if (windows_window()) return reserve_window_runs(space, start, end);
     WindowsAllocation **allocations = space->context;
     uint64_t unit = granularity();
     MEMORY_BASIC_INFORMATION run;
@@ -202,7 +307,7 @@ static int renew(uint64_t start, uint64_t end, DWORD protection) {
     MEMORY_BASIC_INFORMATION run;
     for (uint64_t at = start, to; at < end; at = to) {
         if (next_run(at, end, &run, &to)) return -LINUX_ENOMEM;
-        void *address = (void *)(uintptr_t)at;
+        void *address = at_host(at);
         if (run.State == MEM_COMMIT && !VirtualFree(address, (size_t)(to - at), MEM_DECOMMIT)) return -LINUX_ENOMEM;
         if (protection && VirtualAlloc(address, (size_t)(to - at), MEM_COMMIT, protection) != address)
             return -LINUX_ENOMEM;
@@ -217,7 +322,7 @@ static int set_protection(uint64_t start, uint64_t end, DWORD protection, int la
     MEMORY_BASIC_INFORMATION run;
     for (uint64_t at = start, to; at < end; at = to) {
         if (next_run(at, end, &run, &to)) return -LINUX_ENOMEM;
-        void *address = (void *)(uintptr_t)at;
+        void *address = at_host(at);
         DWORD previous;
         if (run.State == MEM_FREE) return -LINUX_ENOMEM;
         if (run.State == MEM_RESERVE) {
@@ -242,7 +347,7 @@ static int discard(uint64_t start, uint64_t end) {
         if (next_run(at, end, &run, &to)) return -LINUX_ENOMEM;
         if (run.State != MEM_COMMIT || run.Type == MEM_MAPPED) continue;
         if (run.Type != MEM_PRIVATE) return -LINUX_EINVAL;
-        void *address = (void *)(uintptr_t)at;
+        void *address = at_host(at);
         size_t size = (size_t)(to - at);
         // Clearing a small writable run in place is cheaper than giving its pages back.
         if ((run.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) && size < ((size_t)1 << 20)) {
@@ -329,9 +434,28 @@ const WindowsPlaceholders *windows_placeholders(void) {
     return state == 1 ? &found : NULL;
 }
 
+// In a guest window: [base, base + size), placeholders of the window's that no list holds, one
+// placeholder of its own (coalesced from several where it spans them).
+static int span_claim_window(const WindowsAllocation *allocations, uint64_t base, uint64_t size) {
+    uint64_t end = base + size, first = base, last = end;
+    size_t runs = 0;
+    MEMORY_BASIC_INFORMATION run;
+    for (uint64_t at = base, to; at < end; at = to, ++runs) {
+        if (next_run(at, end, &run, &to) || listed(allocations, at) || run.State != MEM_RESERVE ||
+            run.Type != MEM_PRIVATE || !guest_window_has_slot(windows_window(), at))
+            return -LINUX_EEXIST;
+        if (at == base) first = (uintptr_t)run.BaseAddress;
+        last = (uintptr_t)run.BaseAddress + run.RegionSize;
+    }
+    if (runs > 1 && !VirtualFree(at_host(first), (SIZE_T)(last - first), MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS))
+        return -LINUX_EEXIST;
+    return carve(base, end);
+}
+
 // Makes [base, base + size), which must be free address space, the shared mapping's: a
 // placeholder. -LINUX_EEXIST when it is not free.
-static int span_claim(uint64_t base, uint64_t size) {
+static int span_claim(const WindowsAllocation *allocations, uint64_t base, uint64_t size) {
+    if (windows_window()) return span_claim_window(allocations, base, size);
     void *address = (void *)(uintptr_t)base;
     const Placeholders *api = windows_placeholders();
     if (api)
@@ -347,14 +471,16 @@ static int span_claim(uint64_t base, uint64_t size) {
 // Makes [low, high), part of a placeholder, a placeholder of its own.
 static int carve(uint64_t low, uint64_t high) {
     MEMORY_BASIC_INFORMATION run;
-    if (!VirtualQuery((void *)(uintptr_t)low, &run, sizeof(run))) return -LINUX_ENOMEM;
+    uint64_t to;
+    if (next_run(low, high, &run, &to)) return -LINUX_ENOMEM;
     if ((uintptr_t)run.BaseAddress == low && (uintptr_t)run.BaseAddress + run.RegionSize == high) return 0;
-    return VirtualFree((void *)(uintptr_t)low, (SIZE_T)(high - low), MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
+    return VirtualFree(at_host(low), (SIZE_T)(high - low), MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
            ? 0 : -LINUX_ENOMEM;
 }
 
-// Gives the placeholders in [low, high) back.
+// Gives the placeholders in [low, high) back (in a guest window they stay the window's).
 static void release_placeholders(uint64_t low, uint64_t high) {
+    if (windows_window()) return;
     MEMORY_BASIC_INFORMATION run;
     for (uint64_t at = low, to; at < high; at = to) {
         if (next_run(at, high, &run, &to)) return;
@@ -365,7 +491,7 @@ static void release_placeholders(uint64_t low, uint64_t high) {
 // Maps `view`'s section at its base, its pages with `protection` (no more than the section allows).
 static int view_map(const WindowsAllocation *view, DWORD protection) {
     if (!view->mapped) return 0;
-    void *base = (void *)(uintptr_t)view->base, *at;
+    void *base = at_host(view->base), *at;
     // A view may not ask for more than the section has (STATUS_INVALID_VIEW_SIZE, which Win32
     // reports as ERROR_ACCESS_DENIED): a file's section ends with the file, inside its last page.
     // The view still covers that whole page, as the guest's mapping does.
@@ -393,10 +519,18 @@ static void close_view_handles(const WindowsAllocation *view) {
     if (view->file) CloseHandle(view->file);
 }
 
-// Gives `view`'s granules and handles back, and frees it.
-static void view_release(WindowsAllocation *view) {
-    if (view->mapped) UnmapViewOfFile((void *)(uintptr_t)view->base);
-    if (windows_placeholders()) release_placeholders(view->base, view->base + view->size);
+// Gives `view`'s granules and handles back, and frees it; in a guest window its granules become
+// one placeholder again, coalesced with those next to it that `allocations` does not hold.
+static void view_release(const WindowsAllocation *allocations, WindowsAllocation *view) {
+    if (windows_window()) {
+        if (view->mapped) windows_placeholders()->unmap(GetCurrentProcess(), at_host(view->base), MEM_PRESERVE_PLACEHOLDER);
+        if (view->mapped && view->mapped < view->size)
+            VirtualFree(at_host(view->base), (SIZE_T)view->size, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
+        coalesce_around(allocations, view->base, view->size);
+    } else {
+        if (view->mapped) UnmapViewOfFile((void *)(uintptr_t)view->base);
+        if (windows_placeholders()) release_placeholders(view->base, view->base + view->size);
+    }
     close_view_handles(view);
     free(view);
 }
@@ -493,21 +627,23 @@ static int cut_view(const GuestMemory *memory, WindowsAllocation **slot, uint64_
             free(runs);
             return -LINUX_ENOMEM;
         }
-        memcpy(written[at], (const void *)(uintptr_t)saved[at].start, length);
+        memcpy(written[at], at_host(saved[at].start), length);
     }
     // The view goes; with placeholders its granules stay one placeholder meanwhile.
     if (view->mapped) {
-        if (api) api->unmap(GetCurrentProcess(), (void *)(uintptr_t)low, MEM_PRESERVE_PLACEHOLDER);
+        if (api) api->unmap(GetCurrentProcess(), at_host(low), MEM_PRESERVE_PLACEHOLDER);
         else UnmapViewOfFile((void *)(uintptr_t)low);
     }
     if (api && view->mapped && view->mapped < view->size)
-        VirtualFree((void *)(uintptr_t)low, (SIZE_T)view->size, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
+        VirtualFree(at_host(low), (SIZE_T)view->size, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
     int error = 0;
     WindowsAllocation *pieces = NULL, **tail = &pieces;
     uint64_t done = low;
     for (size_t index = 0; index <= count; ++index) {
         uint64_t run_low = index < count ? runs[index][0] : high, run_high = index < count ? runs[index][1] : high;
-        if (api && done < run_low && !carve(done, run_low)) VirtualFree((void *)(uintptr_t)done, 0, MEM_RELEASE);
+        // The granules that go: free address space again, or the window's placeholders still.
+        if (api && done < run_low && !windows_window() && !carve(done, run_low))
+            VirtualFree((void *)(uintptr_t)done, 0, MEM_RELEASE);
         if (index == count || error) {
             done = run_high;
             continue;
@@ -532,7 +668,7 @@ static int cut_view(const GuestMemory *memory, WindowsAllocation **slot, uint64_
         for (size_t at = 0; written && at < saved_count; ++at) {
             uint64_t from = greater(saved[at].start, run_low), to = lesser(saved[at].end, piece_end);
             if (written[at] && from < to)
-                memcpy((void *)(uintptr_t)from, written[at] + (from - saved[at].start), (size_t)(to - from));
+                memcpy(at_host(from), written[at] + (from - saved[at].start), (size_t)(to - from));
         }
         for (size_t at = 0; !error && at < saved_count; ++at) {
             uint64_t from = greater(saved[at].start, run_low), to = lesser(saved[at].end, piece_end);
@@ -638,8 +774,42 @@ static int open_section(WindowsAllocation *view, const MmSource *source, uint64_
 
 static int host_unmap(const MmSpace *space, uint64_t start, uint64_t size);
 
+static int listed(const WindowsAllocation *allocations, uint64_t at) {
+    for (int list = 0; list < 2; ++list)
+        for (const WindowsAllocation *allocation = list ? loader_allocations : allocations; allocation;
+             allocation = allocation->next)
+            if (at >= allocation->base && at - allocation->base < allocation->size) return 1;
+    return 0;
+}
+
+// `size` bytes of `bytes` into guest memory from `guest`, piece by piece in a guest window.
+static void copy_in(uint64_t guest, const void *bytes, uint64_t size) {
+    const GuestWindow *window = windows_window();
+    for (uint64_t done = 0, piece; done < size; done += piece) {
+        piece = window ? guest_window_piece(window, guest + done, size - done) : size;
+        memcpy(at_host(guest + done), (const unsigned char *)bytes + done, (size_t)piece);
+    }
+}
+
+// Code the guest may run at [start, start + size), seen as written (both engines translate it, but
+// FlushInstructionCache is what the host promises a write of code with).
+static int flush_code(uint64_t start, uint64_t size) {
+    const GuestWindow *window = windows_window();
+    for (uint64_t done = 0, piece; done < size; done += piece) {
+        piece = window ? guest_window_piece(window, start + done, size - done) : size;
+        if (!FlushInstructionCache(GetCurrentProcess(), at_host(start + done), (size_t)piece)) return -LINUX_EIO;
+    }
+    return 0;
+}
+
+// In a chunked guest window, slots for the chunks of [start, start + size) that have none.
+static int give_slots(uint64_t start, uint64_t size) {
+    return windows_window() ? guest_window_give_slots(windows_window_tables(), start, size) : 0;
+}
+
 // A shared mapping (MM_SHARED) of [start, start + size), a host_map; with `copy`, a private one of
-// a memory object's section, a copy-on-write view.
+// a memory object's section, a copy-on-write view. In a guest window, its granules lie in one piece
+// of the window (a view is one host mapping): -LINUX_ENOMEM where they do not.
 static int map_view(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
                     const MmSource *source, uint64_t offset, int copy) {
     uint64_t end = start + size, lead = start & (MM_GRANULE - 1);
@@ -650,25 +820,28 @@ static int map_view(const MmSpace *space, uint64_t start, uint64_t size, unsigne
     if (source && (access & GUEST_WRITE) && !source->writable && !copy) return -LINUX_EACCES;
     // The granules the view covers must not hold other guest memory.
     if (holds_mapping(space->memory, base, span_end, start, end)) return flags & MM_REPLACE ? -LINUX_EINVAL : -LINUX_EEXIST;
+    int slots = give_slots(base, span_end - base);
+    if (slots) return slots;
+    if (windows_window() && guest_window_piece(windows_window(), base, span_end - base) != span_end - base)
+        return -LINUX_ENOMEM;
     WindowsAllocation *view = calloc(1, sizeof(*view));
     if (!view) return -LINUX_ENOMEM;
     *view = (WindowsAllocation){.base = (uintptr_t)base, .size = (size_t)(span_end - base), .shared = 1, .copy = copy};
     int error = open_section(view, source, file ? offset - lead : 0, end);
     if (!error && (access & ~view->access)) error = -LINUX_EACCES;
     if (!error && (flags & MM_REPLACE)) error = host_unmap(space, start, size);
-    int claimed = !error && !(error = span_claim(base, span_end - base));
+    int claimed = !error && !(error = span_claim(*(WindowsAllocation **)space->context, base, span_end - base));
     // A copy is written in before the view gets the guest's access.
     if (!error)
         error = view_map(view, view_protection(view, view->access | (source && source->contents ? GUEST_WRITE : 0)));
     uint64_t mapped_end = base + view->mapped;
     if (!error && source && source->contents && offset < source->length && start < mapped_end)
-        memcpy((void *)(uintptr_t)start, (const unsigned char *)source->contents + offset,
-               (size_t)lesser(source->length - offset, mapped_end - start));
+        copy_in(start, (const unsigned char *)source->contents + offset, lesser(source->length - offset, mapped_end - start));
     if (!error && lead) error = set_protection(base, lesser(start, mapped_end), PAGE_NOACCESS, 0);
     if (!error && start < mapped_end) error = set_protection(start, mapped_end, view_protection(view, access), 0);
     if (error) {
         if (claimed) {
-            view_release(view);
+            view_release(*(WindowsAllocation **)space->context, view);
         } else {
             close_view_handles(view);
             free(view);
@@ -690,7 +863,7 @@ static int host_unmap(const MmSpace *space, uint64_t start, uint64_t size) {
     for (uint64_t at = start, to; !error && at < end; at = to) {
         if (next_run(at, end, &run, &to)) return -LINUX_ENOMEM;
         if (run.State == MEM_COMMIT && run.Type == MEM_PRIVATE &&
-            !VirtualFree((void *)(uintptr_t)at, (size_t)(to - at), MEM_DECOMMIT))
+            !VirtualFree(at_host(at), (size_t)(to - at), MEM_DECOMMIT))
             error = -LINUX_ENOMEM;
     }
     // The region list still has [start, end): a reservation is unused when it holds nothing else.
@@ -698,8 +871,8 @@ static int host_unmap(const MmSpace *space, uint64_t start, uint64_t size) {
         WindowsAllocation *allocation = *slot;
         uint64_t low = allocation->base, high = low + allocation->size;
         if (!allocation->shared && low < end && high > start && !holds_mapping(space->memory, low, high, start, end)) {
-            VirtualFree((void *)allocation->base, 0, MEM_RELEASE);
             *slot = allocation->next;
+            give_back(*(WindowsAllocation **)space->context, allocation->base, allocation->size);
             free(allocation);
         } else {
             slot = &allocation->next;
@@ -716,7 +889,8 @@ static int host_map(const MmSpace *space, uint64_t start, uint64_t size, unsigne
     uint64_t end = start + size;
     if (!private_fits(space, start, end)) return flags & MM_REPLACE ? -LINUX_EINVAL : -LINUX_EEXIST;
     DWORD protection = host_protection(access);
-    int error = flags & MM_REPLACE ? cut_views(space, start, end) : 0;
+    int error = give_slots(start, size);
+    if (!error && (flags & MM_REPLACE)) error = cut_views(space, start, end);
     if (!error) error = reserve(space, start, end);
     // The range is not the guest's: reserve gave back what it took, and nothing else may go.
     if (error == -LINUX_EEXIST) return flags & MM_REPLACE ? -LINUX_ENOMEM : error;
@@ -724,8 +898,7 @@ static int host_map(const MmSpace *space, uint64_t start, uint64_t size, unsigne
     if (!error && source) {
         if (offset < source->length) {
             uint64_t available = source->length - offset;
-            memcpy((void *)(uintptr_t)start, (const unsigned char *)source->contents + offset,
-                   (size_t)(available < size ? available : size));
+            copy_in(start, (const unsigned char *)source->contents + offset, available < size ? available : size);
         }
         if (protection != PAGE_READWRITE) error = set_protection(start, end, protection, 0);
     }
@@ -733,9 +906,7 @@ static int host_map(const MmSpace *space, uint64_t start, uint64_t size, unsigne
         if (!(flags & MM_REPLACE)) host_unmap(space, start, size);
         return error == -LINUX_EEXIST && (flags & MM_REPLACE) ? -LINUX_ENOMEM : error;
     }
-    if ((access & GUEST_EXEC) && !FlushInstructionCache(GetCurrentProcess(), (void *)(uintptr_t)start, (size_t)size))
-        return -LINUX_EIO;
-    return 0;
+    return access & GUEST_EXEC ? flush_code(start, size) : 0;
 }
 
 // The shared mapping whose granules hold `address`, or NULL.
@@ -770,7 +941,7 @@ static int host_protect(const MmSpace *space, uint64_t start, uint64_t size, uns
         error = set_protection(at, to, protection, 1);
     }
     if (!error && (access & GUEST_EXEC) &&
-        !FlushInstructionCache(GetCurrentProcess(), (void *)(uintptr_t)start, (size_t)size))
+        flush_code(start, size))
         error = -LINUX_EIO;
     return error;
 }
@@ -796,7 +967,7 @@ static int host_sync(const MmSpace *space, uint64_t start, uint64_t size, uint64
         if (!view->shared || !view->file) continue;
         uint64_t from = greater(start, view->base), to = lesser(end, view->base + view->mapped);
         if (from >= to) continue;
-        if (!FlushViewOfFile((void *)(uintptr_t)from, (SIZE_T)(to - from)) || !FlushFileBuffers(view->file))
+        if (!FlushViewOfFile(at_host(from), (SIZE_T)(to - from)) || !FlushFileBuffers(view->file))
             return -LINUX_EIO;
     }
     return 0;
@@ -822,6 +993,17 @@ enum { WINDOW_LOW = 0x10000 };
 static const uint64_t window_high = UINT64_C(0x7fffffff0000);
 
 static MmSpace space_of(GuestMemory *memory, WindowsAllocation **allocations) {
+    const GuestWindow *window = windows_window();
+    if (window) {
+        // A guest window is the guest's alone, and what the kernel places goes in it as core's layout
+        // has it in a window (MmSpace.use_window_arena): a linear one's own size, a chunked one's arena.
+        const GuestWindowTables *tables = windows_window_tables();
+        uint64_t page = memory->page_size ? memory->page_size : 4096;
+        uint64_t high = guest_window_chunked(window) ? (UINT64_C(1) << GUEST_WINDOW_ADDRESS_BITS) - page : window->size;
+        return (MmSpace){.memory = memory, .low = WINDOW_LOW, .high = high, .use_window_arena = 1,
+                         .arena_end = guest_window_chunked(window) ? tables->arena_end : 0,
+                         .map_32bit_limit = map_32bit_limit, .host = &windows_host, .context = allocations};
+    }
     return (MmSpace){.memory = memory, .low = WINDOW_LOW, .high = window_high, .shared_high = MM_ARENA,
                      .shared_low = MM_ARENA_END,
                      .map_32bit_limit = map_32bit_limit, .host = &windows_host, .context = allocations};
@@ -897,9 +1079,9 @@ void windows_release_allocations(WindowsAllocation *allocations) {
     while (allocations) {
         WindowsAllocation *next = allocations->next;
         if (allocations->shared) {
-            view_release(allocations);
+            view_release(next, allocations);
         } else {
-            VirtualFree((void *)allocations->base, 0, MEM_RELEASE);
+            give_back(next, allocations->base, allocations->size);
             free(allocations);
         }
         allocations = next;
@@ -936,13 +1118,19 @@ size_t windows_allocations_list(const WindowsAllocation *allocations, const Gues
     return count;
 }
 
-// Only reservations: the stack is private memory.
+// Only reservations: the stack is private memory. In a guest window they go on the loader's list,
+// which keeps them the guest's.
 void windows_allocations_keep(WindowsAllocation **allocations, uint64_t start, uint64_t size) {
     for (WindowsAllocation **slot = allocations; *slot;) {
         WindowsAllocation *allocation = *slot;
         if (!allocation->shared && allocation->base < start + size && allocation->base + allocation->size > start) {
             *slot = allocation->next;
-            free(allocation);
+            if (windows_window()) {
+                allocation->next = loader_allocations;
+                loader_allocations = allocation;
+            } else {
+                free(allocation);
+            }
         } else {
             slot = &allocation->next;
         }
@@ -953,7 +1141,8 @@ void windows_allocations_keep(WindowsAllocation **allocations, uint64_t start, u
 // them (`protection`) and the rest without access.
 static int adopt_view(const WindowsAllocation *view, const GuestMemory *memory,
                       unsigned long (*protection)(unsigned permissions)) {
-    int error = span_claim(view->base, view->size);
+    int error = give_slots(view->base, view->size);
+    if (!error) error = span_claim(NULL, view->base, view->size);
     if (!error) error = view_map(view, host_protection(view->access));
     uint64_t end = view->base + view->mapped;
     if (!error && view->mapped) error = set_protection(view->base, end, PAGE_NOACCESS, 0);
@@ -984,7 +1173,71 @@ int windows_allocations_adopt(const WindowsAllocationRecord *list, size_t count,
         };
         allocations = allocation;
         if (allocation->shared) error = adopt_view(allocation, memory, protection);
+        // In a guest window, windows_reserve_at put the reservation on the loader's list: it is the
+        // image's from here on.
+        for (WindowsAllocation **slot = &loader_allocations; !allocation->shared && *slot;) {
+            WindowsAllocation *loader = *slot;
+            if (loader->base == allocation->base) {
+                *slot = loader->next;
+                free(loader);
+            } else {
+                slot = &loader->next;
+            }
+        }
     }
     *out = allocations;
     return error;
 }
+
+// ---- The loader's memory in a guest window ------------------------------------------------------------
+
+// mm_place_in's take: the range reserved on the loader's list, and committed where `type` says.
+static int take_window(void *context, uint64_t start, uint64_t size) {
+    LoaderAllocation *allocation = context;
+    MmSpace space = {.host = &windows_host, .context = &loader_allocations};
+    int error = give_slots(start, size);
+    if (!error) error = reserve(&space, start, start + size);
+    if (!error && (allocation->type & MEM_COMMIT)) {
+        error = set_protection(start, start + size, allocation->protection, 0);
+        if (error) windows_guest_free((void *)(uintptr_t)start, (size_t)size);
+    }
+    if (!error) allocation->base = (void *)(uintptr_t)start;
+    return error;
+}
+
+void *windows_guest_alloc(const GuestMemory *memory, uint64_t hint, size_t size, unsigned long type,
+                          unsigned long protection) {
+    LoaderAllocation allocation = {type, protection, NULL};
+    if (!windows_window()) return mm_place_with(memory, hint, size, take_reservation, &allocation) < 0 ? NULL : allocation.base;
+    MmSpace space = space_of((GuestMemory *)memory, NULL);
+    return mm_place_in(&space, hint, size, take_window, &allocation) < 0 ? NULL : allocation.base;
+}
+
+void windows_guest_free(void *guest, size_t size) {
+    if (!windows_window()) {
+        VirtualFree(guest, 0, MEM_RELEASE);
+        return;
+    }
+    uint64_t start = (uintptr_t)guest, end = start + size;
+    for (WindowsAllocation **slot = &loader_allocations; *slot;) {
+        WindowsAllocation *allocation = *slot;
+        if (allocation->base < end && allocation->base + allocation->size > start) {
+            *slot = allocation->next;
+            give_back(NULL, allocation->base, allocation->size);
+            free(allocation);
+        } else {
+            slot = &allocation->next;
+        }
+    }
+}
+
+int windows_reserve_at(uint64_t base, uint64_t size) {
+    if (!windows_window())
+        return VirtualAlloc((void *)(uintptr_t)base, (size_t)size, MEM_RESERVE, PAGE_NOACCESS) == (void *)(uintptr_t)base
+                   ? 0 : -LINUX_EEXIST;
+    MmSpace space = {.host = &windows_host, .context = &loader_allocations};
+    int error = give_slots(base, size);
+    return error ? error : reserve(&space, base, base + size);
+}
+
+void windows_copy_to_guest(uint64_t guest, const void *bytes, uint64_t size) { copy_in(guest, bytes, size); }
