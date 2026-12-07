@@ -139,6 +139,8 @@ typedef enum {
     // setxattr, getxattr, listxattr and removexattr with Linux's arguments, and in args[5] how
     // the file is named (GUEST_XATTR_*): their l* and f* forms are the same operations.
     GUEST_SETXATTR, GUEST_GETXATTR, GUEST_LISTXATTR, GUEST_REMOVEXATTR,
+    // sendfile(2), copy_file_range(2) and fadvise64(2), with Linux's arguments.
+    GUEST_SENDFILE, GUEST_COPY_FILE_RANGE, GUEST_FADVISE,
     // Test-only (GUEST_TEST_IOCTL_*): args[0] GUEST_TEST_HOST_HANDLE answers the host handle of
     // descriptor args[1]; GUEST_TEST_IMPORT imports host handle args[3] of guest process args[2]
     // (Instance.import_handle) as a new descriptor. A worker that does not enable it answers

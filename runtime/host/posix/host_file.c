@@ -174,6 +174,27 @@ static int file_kind(HostFile *file) {
     return kind;
 }
 
+#ifdef __linux__
+// KernelFileOps.copy_range: the host's kernel copies (and on a file system that can, shares the
+// blocks). What it will not copy between these two (other file systems, files it has no copy
+// for) core/ copies itself (-EXDEV).
+static int64_t file_copy_range(void *object, int64_t *in_offset, void *out, int64_t *out_offset, size_t length) {
+    const HostFile *from = object, *to = out;
+    loff_t in_at = in_offset ? *in_offset : 0, out_at = out_offset ? *out_offset : 0;
+    long copied = syscall(SYS_copy_file_range, from->fd, in_offset ? &in_at : NULL, to->fd, out_offset ? &out_at : NULL,
+                          length, 0u);
+    if (copied < 0) {
+        int error = errno;
+        return error == EXDEV || error == EINVAL || error == EOPNOTSUPP || error == ENOSYS || error == EBADF
+                   ? -LINUX_EXDEV
+                   : -linux_errno_from_posix(error);
+    }
+    if (in_offset) *in_offset = in_at;
+    if (out_offset) *out_offset = out_at;
+    return copied;
+}
+#endif
+
 static int file_positioned_io(void *object) {
     int kind = file_kind(object);
     return kind < 0 ? kind : kind == FILE_STREAM || kind == FILE_TERMINAL ? -LINUX_ESPIPE : 0;
@@ -1273,6 +1294,9 @@ const KernelFileOps host_file_ops = {
     .read = file_read,
     .write = file_write,
     .pread = file_pread,
+#ifdef __linux__
+    .copy_range = file_copy_range,
+#endif
     .read_held = file_read_held,
     .pwrite = file_pwrite,
     .positioned_io = file_positioned_io,
