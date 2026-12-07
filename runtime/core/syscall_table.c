@@ -119,6 +119,7 @@
     BOTH(eventfd2, 290, 19, FD, 0)                                                 \
     BOTH(epoll_create1, 291, 20, FD, 0)                                            \
     BOTH(dup3, 292, 24, FD, 0)                                                     \
+    BOTH(close_range, 436, 436, FD, BLOCK)                                         \
     BOTH(pipe2, 293, 59, FD, 0)                                                    \
     BOTH(inotify_init1, 294, 26, FD, 0)                                            \
     BOTH(preadv, 295, 69, FILE, BLOCK)                                               \
@@ -252,6 +253,7 @@
     BOTH(nanosleep, 35, 101, MMR, BLOCK)                                           \
     BOTH(getitimer, 36, 102, MMR, 0)                                               \
     BOTH(setitimer, 38, 103, MMR, 0)                                               \
+    X86(alarm, 37, MMR, 0)                                                         \
     BOTH(gettimeofday, 96, 169, MMR, 0)                                            \
     X86(time, 201, MMR, 0)                                                         \
     BOTH(clock_gettime, 228, 113, MMR, 0)                                          \

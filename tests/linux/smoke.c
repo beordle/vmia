@@ -2848,6 +2848,52 @@ static void check_inherited_directories(void) {
     rmdir(inherited_path);
 }
 
+// close_range(2): a range of descriptors marked close-on-exec, then closed, as Linux does; its bad
+// flags and an empty range are EINVAL. And dup3's errors in Linux's order: its flags, then the same
+// descriptor twice, before the descriptors are looked at.
+static void check_close_range(void) {
+#ifndef CLOSE_RANGE_CLOEXEC
+#define CLOSE_RANGE_CLOEXEC (1u << 2)
+#endif
+    int first = dup(1), second = dup(1), third = dup(1);
+    int lowest = first < second ? first : second, highest = third;
+    int marked = syscall(436, lowest, highest, CLOSE_RANGE_CLOEXEC) == 0 &&
+                 (fcntl(first, F_GETFD) & FD_CLOEXEC) && (fcntl(third, F_GETFD) & FD_CLOEXEC) &&
+                 !(fcntl(1, F_GETFD) & FD_CLOEXEC);
+    report("close-range-cloexec", marked, "CLOSE_RANGE_CLOEXEC marks the range alone");
+    errno = 0;
+    int bad = syscall(436, lowest, highest, 1u << 5) == -1 && errno == EINVAL;
+    errno = 0;
+    bad = bad && syscall(436, highest, lowest, 0) == -1 && errno == EINVAL;
+    report("close-range-einval", bad, "unknown flags, and first above last");
+    int closed = syscall(436, lowest, ~0u, 0) == 0 && fcntl(first, F_GETFD) == -1 && errno == EBADF &&
+                 fcntl(third, F_GETFD) == -1 && fcntl(1, F_GETFD) >= 0;
+    report("close-range", closed, "the range closed, up to ~0U, and nothing below it");
+    errno = 0;
+    int order = syscall(SYS_dup3, 1, 1, 0) == -1 && errno == EINVAL;
+    errno = 0;
+    order = order && syscall(SYS_dup3, 999, 999, 0) == -1 && errno == EINVAL;
+    errno = 0;
+    order = order && syscall(SYS_dup3, 999, 998, -1) == -1 && errno == EINVAL;
+    report("dup3-einval", order, "dup3 of a descriptor onto itself, and bad flags, before EBADF");
+}
+
+// alarm(2), the system call (musl's alarm is setitimer): the seconds the old alarm had left,
+// rounded; 0 cancels it; and SIGALRM when it rings.
+static void check_alarm(void) {
+    errno = 0;
+    long none = syscall(37, 10), left = syscall(37, 0);
+    report("alarm", none == 0 && (left == 10 || left == 9), "alarm returns the seconds left, and 0 cancels");
+    sigset_t alarm_set, mask;
+    sigemptyset(&alarm_set);
+    sigaddset(&alarm_set, SIGALRM);
+    sigprocmask(SIG_BLOCK, &alarm_set, &mask);
+    struct timespec patience = {3, 0};
+    int rang = syscall(37, 1) == 0 && sigtimedwait(&alarm_set, NULL, &patience) == SIGALRM;
+    sigprocmask(SIG_SETMASK, &mask, NULL);
+    report("alarm-rings", rang, "SIGALRM a second later");
+}
+
 // F_SETLEASE and F_GETLEASE (core/instance/lease.h): which opens a lease allows, and how another process's
 // open breaks it: the holder gets SIGIO, or the F_SETSIG signal with si_code POLL_MSG and the
 // descriptor, and the opener waits until the holder lets go (or fails at once with O_NONBLOCK).
@@ -4178,6 +4224,8 @@ int main(int argc, char **argv) {
     check_locks();
     check_leases();
     check_inherited_directories();
+    check_close_range();
+    check_alarm();
     check_shared_mappings();
     check_signals();
     check_sigchld_wnohang();
