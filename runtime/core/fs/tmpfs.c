@@ -1941,17 +1941,22 @@ static void leave(KernelTmpFs *fs) {
     *fs = (KernelTmpFs){0};
 }
 
+int kernel_tmpfs_destroy(KernelTmpFs *fs) {
+    if (!fs->store) return 0;
+    if (fs->files) return -LINUX_EBUSY;
+    kernel_dcache_forget_fs(fs);
+    leave(fs);
+    return 0;
+}
+
 int kernel_tmpfs_attach(KernelTmpFs *fs, Instance *instance, const char *name) {
     const KernelBlockHooks *block = fs->store ? fs->block : NULL;
     int shared = instance && instance->tmpfs && instance->processes;
     if (fs->store && !shared) return 0;
-    if (fs->store && fs->files) return -LINUX_EBUSY;
-    if (fs->store) {
-        // Its names are another store's now: the cache knows them by the same file system.
-        kernel_dcache_forget_fs(fs);
-        leave(fs);
-    }
-    int error = shared ? setup(fs, instance->tmpfs, instance, instance->processes, name, 0) : kernel_tmpfs_init(fs);
+    // Its names are another store's now: the cache knows them by the same file system.
+    int error = kernel_tmpfs_destroy(fs);
+    if (error) return error;
+    error = shared ? setup(fs, instance->tmpfs, instance, instance->processes, name, 0) : kernel_tmpfs_init(fs);
     if (error) return error;
     if (!shared) snprintf(mount_of(fs)->name, sizeof(mount_of(fs)->name), "%s", name);
     fs->block = block;

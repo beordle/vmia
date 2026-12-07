@@ -56,6 +56,7 @@ static int init_items(int version, const Item *items, size_t count) {
     unsigned char *image = build(version, items, count, &size);
     KernelImageFs fs;
     int result = kernel_imagefs_init(&fs, image, size);
+    if (!result) kernel_imagefs_destroy(&fs);
     free(image);
     return result;
 }
@@ -407,6 +408,7 @@ static void test_elfroot1(void) {
     CHECK_EQ(status.mode, T_DIR | 0755);
     CHECK_EQ(kernel_indexfs_ops.stat(&old, root, "d", 0, &status), 0);
     CHECK_EQ(status.size, 3);
+    kernel_imagefs_destroy(&old);
     free(image);
 }
 
@@ -433,12 +435,14 @@ static void test_owners(void) {
     CHECK_EQ(status.uid, 0);
     CHECK_EQ(status.gid, 0);
     // ELFROOT2's files are root's.
+    kernel_imagefs_destroy(&owned);
     free(image);
     image = build(2, items, 3, &size);
     CHECK_EQ(kernel_imagefs_init(&owned, image, size), 0);
     CHECK_EQ(kernel_indexfs_ops.stat(&owned, root, "a/b", 0, &status), 0);
     CHECK_EQ(status.uid, 0);
     CHECK_EQ(status.mode, T_REG | 04755);
+    kernel_imagefs_destroy(&owned);
     free(image);
 }
 
@@ -452,6 +456,7 @@ static void test_malformed(void) {
     KernelStat status;
     CHECK_EQ(kernel_indexfs_ops.stat(&bad, root, "", 0, &status), 0);
     CHECK_EQ(kernel_indexfs_ops.stat(&bad, root, "x", 0, &status), -LINUX_ENOENT);
+    kernel_imagefs_destroy(&bad);
     put64(header + 8, 1);
     CHECK_EQ(kernel_imagefs_init(&bad, header, 32), -LINUX_EINVAL); // count past the end
 

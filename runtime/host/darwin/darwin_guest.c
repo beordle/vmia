@@ -278,7 +278,7 @@ void darwin_guest_thread_detach(DarwinGuestThread *thread) {
     for (DarwinWaitChild *child = task.wait_children; child; child = child->next)
         if (child->owner == thread->tid) child->owner = owner;
     kernel_task_unlink(&thread->task);
-    kernel_seccomp_clear(&thread->task);
+    kernel_task_release(&thread->task);
     if (process.host_user_namespaces)
         kernel_ptable_remove_thread(kernel_cred_table(&process), thread->tid);
     if (current_thread == thread) current_thread = NULL;

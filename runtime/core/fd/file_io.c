@@ -1,9 +1,45 @@
 #include "core/fd/file_io.h"
+#include "core/task/task.h"
 
 #include <stdlib.h>
 #include <string.h>
 
 enum { LINUX_ENOMEM = 12, LINUX_EFAULT = 14 };
+
+// The buffer of one transfer: the calling task's own (KernelTask.transfer_buffer) where it can be,
+// else one of this call's. A transfer may block, and a thread blocked in one is not in the child
+// when another thread forks: a buffer only its stack frame knew of would have no owner there. The
+// task's has one, which lets go of it (kernel_task_release). Tasks keep at most GUEST_STREAM_CHUNK
+// bytes; a larger transfer, one without a task (a unit test, a host thread) and one nested in
+// another of the same task (the buffer is in use) take a buffer of their own.
+typedef struct {
+    unsigned char *bytes;
+    KernelTask *owner; // the task whose buffer it is, or NULL
+} TransferBuffer;
+
+static TransferBuffer take_buffer(size_t size) {
+    KernelTask *task = kernel_current;
+    if (task && !task->transfer_busy && size <= GUEST_STREAM_CHUNK) {
+        if (task->transfer_capacity < size) {
+            // Grown by powers of two from a page: the few sizes a thread uses settle soon.
+            size_t capacity = 4096;
+            while (capacity < size) capacity *= 2;
+            unsigned char *grown = malloc(capacity);
+            if (!grown) return (TransferBuffer){0};
+            free(task->transfer_buffer);
+            task->transfer_buffer = grown;
+            task->transfer_capacity = capacity;
+        }
+        task->transfer_busy = 1;
+        return (TransferBuffer){task->transfer_buffer, task};
+    }
+    return (TransferBuffer){malloc(size), NULL};
+}
+
+static void give_back(TransferBuffer buffer) {
+    if (buffer.owner) buffer.owner->transfer_busy = 0;
+    else free(buffer.bytes);
+}
 
 size_t guest_stream_limit(GuestFdResource resource) {
     return resource.ops && resource.ops->transfer_limit ? resource.ops->transfer_limit : GUEST_STREAM_CHUNK;
@@ -22,7 +58,8 @@ int64_t guest_stream_rw(const GuestMemory *memory, GuestFdResource resource,
     if (!count) return writing ? write_nothing(resource, transfer, context) : 0;
     size_t limit = guest_stream_limit(resource);
     if (count > limit) count = limit;
-    void *buffer = malloc(count);
+    TransferBuffer taken = take_buffer(count);
+    unsigned char *buffer = taken.bytes;
     if (!buffer) return -LINUX_ENOMEM;
     void *guest = guest_memory_data(memory, address.value);
     if (writing) memcpy(buffer, guest, count);
@@ -34,7 +71,7 @@ int64_t guest_stream_rw(const GuestMemory *memory, GuestFdResource resource,
         else
             result = -LINUX_EFAULT;
     }
-    free(buffer);
+    give_back(taken);
     return result;
 }
 
@@ -48,7 +85,8 @@ int64_t guest_stream_writev(const GuestMemory *memory, GuestFdResource resource,
         total += vectors[index].length < available ? (size_t)vectors[index].length : available;
     }
     if (!total) return write_nothing(resource, transfer, context);
-    unsigned char *buffer = malloc(total);
+    TransferBuffer taken = take_buffer(total);
+    unsigned char *buffer = taken.bytes;
     if (!buffer) return -LINUX_ENOMEM;
     size_t used = 0;
     for (size_t index = 0; index < count && used < total; ++index) {
@@ -58,7 +96,7 @@ int64_t guest_stream_writev(const GuestMemory *memory, GuestFdResource resource,
         used += length;
     }
     int64_t result = transfer(context, resource, buffer, used, 1);
-    free(buffer);
+    give_back(taken);
     return result;
 }
 
@@ -89,7 +127,8 @@ int64_t guest_stream_readv(const GuestMemory *memory, GuestFdResource resource, 
         bytes += vectors[index].length < remaining ? (size_t)vectors[index].length : remaining;
     }
     if (!bytes) return 0;
-    unsigned char *buffer = malloc(bytes);
+    TransferBuffer taken = take_buffer(bytes);
+    unsigned char *buffer = taken.bytes;
     if (!buffer) return -LINUX_ENOMEM;
     result = transfer(context, resource, buffer, bytes, 0);
     size_t copied = 0;
@@ -102,6 +141,6 @@ int64_t guest_stream_readv(const GuestMemory *memory, GuestFdResource resource, 
         copied += written;
         if (written != length) { result = copied ? (int64_t)copied : -LINUX_EFAULT; break; }
     }
-    free(buffer);
+    give_back(taken);
     return result;
 }

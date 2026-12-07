@@ -185,9 +185,8 @@ static OverlayNode *node_hold(KernelOverlayFs *fs, OverlayNode *node) {
     return node;
 }
 
-static void node_put(KernelOverlayFs *fs, OverlayNode *node) {
-    if (!node || node == fs->root_node) return;
-    if (atomic_fetch_sub_explicit(&node->refs, 1, memory_order_acq_rel) != 1) return;
+// Frees `node`, which nothing holds any more: the layer nodes it owns and every path it had.
+static void node_free(KernelOverlayFs *fs, OverlayNode *node) {
     for (unsigned layer = 0; layer < fs->count; ++layer)
         if (node->owned & bit(layer)) layer_release(fs, layer, node->layers[layer]);
     for (OverlayPath *path = atomic_load(&node->path), *older; path; path = older) {
@@ -195,6 +194,12 @@ static void node_put(KernelOverlayFs *fs, OverlayNode *node) {
         free(path);
     }
     free(node);
+}
+
+static void node_put(KernelOverlayFs *fs, OverlayNode *node) {
+    if (!node || node == fs->root_node) return;
+    if (atomic_fetch_sub_explicit(&node->refs, 1, memory_order_acq_rel) != 1) return;
+    node_free(fs, node);
 }
 
 static OverlayNode *node_at(KernelOverlayFs *fs, KernelFsNode handle) {
@@ -1656,6 +1661,13 @@ int kernel_overlayfs_init(KernelOverlayFs *fs, KernelFsLayer upper_layer, const 
     atomic_init(&root->attaching, 1);
     for (unsigned layer = 0; layer < fs->count; ++layer) root->layers[layer] = fs->layers[layer].root;
     return 0;
+}
+
+void kernel_overlayfs_destroy(KernelOverlayFs *fs) {
+    if (!fs->root_node) return;
+    kernel_dcache_forget_fs(fs); // the cache's entries hold nodes of it
+    node_free(fs, fs->root_node);
+    fs->root_node = NULL;
 }
 
 KernelFsNode kernel_overlayfs_root(const KernelOverlayFs *fs) {

@@ -228,6 +228,8 @@ static void test_memfd_snapshot(void) {
     }
     free(stream.data);
     guest_fd_table_close_all(&table);
+    CHECK_EQ(kernel_tmpfs_destroy(&restored), 0);
+    CHECK_EQ(kernel_tmpfs_destroy(&view), 0);
     kernel_local_instance_destroy(&local);
 }
 

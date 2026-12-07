@@ -43,6 +43,14 @@ typedef struct {
     KernelWakeDoorbell doorbells[KERNEL_WAKE_DOORBELLS];
 } KernelWakeArea;
 
+// What a host thread runs (KernelWakeHost.thread): run(argument). The caller keeps it for as long
+// as the thread runs, so that nothing is handed over in flight: a fork between the thread's start
+// and its first instruction leaves no block in the child that only the thread would have freed.
+typedef struct {
+    void (*run)(void *argument);
+    void *argument;
+} KernelWakeThread;
+
 // What the host does for waking. NULL members, or no host at all: only the notifier's own process
 // is woken (a process that is its instance's only one).
 typedef struct {
@@ -51,9 +59,9 @@ typedef struct {
     void (*wait)(void *context, _Atomic uint32_t *word, uint32_t seen, int timeout_ms);
     // Wakes whoever of host process `host` sleeps on `word` (a doorbell's ring).
     void (*wake)(void *context, int64_t host, _Atomic uint32_t *word);
-    // Runs run(argument) on a new host thread that takes no guest signal and never ends. 0 or a
-    // negative Linux errno.
-    int (*thread)(void *context, void (*run)(void *argument), void *argument);
+    // Runs start->run(start->argument) on a new host thread that takes no guest signal and never
+    // ends; `start` is the caller's, for good. 0 or a negative Linux errno.
+    int (*thread)(void *context, const KernelWakeThread *start);
 } KernelWakeHost;
 
 // One watched point in this process.
@@ -90,6 +98,7 @@ typedef struct {
     void *service_context;
     _Atomic int doorbell; // its index, -1 until the first arm
     int relay;            // the relay thread runs
+    KernelWakeThread relay_start; // what it runs, kept while it does (KernelWakeHost.thread)
 } KernelWake;
 
 void kernel_wake_init(KernelWake *wake, KernelWakeArea *area, KernelProcessTable *table, const KernelWakeHost *host,

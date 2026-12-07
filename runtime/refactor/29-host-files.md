@@ -497,9 +497,13 @@ typedef struct {
 还没做的：
 
 - **guest 的 `fstat` 每次一个 `getxattrat`**（属主记录）：属主缓存按 (dev, ino) 记下"没有记录"。
-- **整条路径只给 `open`、`stat`**：`unlink`、`mkdir`、`rename` 这些仍逐个分量。可以让解析器把到父目录为止的前缀一次走完拿到目录节点（`lookup_whole`），最后一个分量照常；前缀里的目录不在节点栈里，它们的 `..` 要按规范路径重新得到。
+- **父目录一次拿到（合并原来的两条：整条路径只给 `open`、`stat`；整条路径的 `stat` 是三次宿主调用）。** 两件事的根子相同：先一次拿到父目录，再对最后一个名字操作。
+  - 现状。`ls -lR /usr/share`（coreutils 的 `ls` 对每项用完整路径 stat，约 3.3 万项）每项是 `openat2` 父目录、`fstatat`、查属主的 `newfstatat`、`close` 四次，原生是 `statx` 加 `lgetxattr` 两次；`unlink`、`mkdir`、`rename`、`chmod`、带 `O_CREAT` 的 `open` 这些仍逐个分量走，深路径每层约两次。
+  - 做法。core 加可选原语 `lookup_whole`：到父目录为止的前缀一次交给文件系统，换回父目录节点（`dir_fs` 的 `open_parent` 已经是它，只是藏在 `stat_whole` 里、用完就关）；`stat_whole` 改成它加普通 `stat`，其余操作是它加原有的按名字的操作，宿主的按名字接口不变。core 记住最近用过的父目录节点（同一目录下连着的 stat、写一串文件都命中）。条件同整条路径（权限豁免、不跨挂载点、没有 `.` 和 `..`、NONE 或 REVALIDATE 的挂载）；中间有链接、宿主没有这个原语都退回逐个分量。`rename`、`link` 两个父目录各走一次。前缀里的目录不在节点栈里，REVALIDATE 挂载上改动之后目录项缓存的失效要专门测。
+  - 待定的取舍：缓存的父目录被宿主上别的程序改名或换成链接时。A：每次命中先用一次调用核对它还是原来那个（推荐，符合 REVALIDATE 的本意）；B：只在 guest 自己改动时作废，最快，但能短暂看到外部改动前的位置。
+  - 为什么还没做：收益有限。实测（4 核虚拟机，各 5 轮）`ls -lR /usr/share` worker 0.15–0.16 s、原生 0.087 s，按 A 估计只到 0.13 s 左右；按深路径（14 层）建、改名、chmod、删 300 个文件，`newfstatat` 是 2.9 万次对原生 730 次，扣掉 python 启动后 worker 约 0.06 s、原生约 0.03 s，估计到 0.04–0.05 s。`rm -r` 用目录描述符加单个名字，不受益。工作量：core 约 200 行，三个宿主各几十行（macOS 只能交叉编译）。有具体程序被它卡住时再做。
+- **`rm -r` 的额外调用**：worker 里删 1200 个文件多出约 1600 次 `readlink`、1600 次 `fcntl`、1600 次 `fstat`（原生没有 `readlink`，`fcntl`、`fstat` 各几百次），来源没查。
 - **Windows 的 `read_held`**：`ReadFile` 碰到不可写的页时是否已读走数据没核实。
-- **整条路径的 `stat` 是三次宿主调用**：`stat_whole` 先 `openat2` 开父目录、再 `fstatat` 最后一个分量、再 `close`，原生是一次 `statx`。`ls -lR /usr/share` 在 worker 里约 7.1 万次 `newfstatat`、3.3 万次 `openat2`、3.4 万次 `close`。父目录就是起点（只剩一个分量）时可以直接 `fstatat`；深一些的路径可以缓存最近用过的父目录句柄（`ls -lR` 连着 `stat` 同一目录下的每一项），失效规则和 REVALIDATE 的挂载一致。
 
 ### 7.3 怎么量
 

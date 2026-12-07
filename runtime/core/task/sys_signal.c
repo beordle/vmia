@@ -105,7 +105,7 @@ void kernel_signal_unshare_actions(KernelProcess *process) {
 // for sigtimedwait, a signalfd or a handler set before it is unblocked. KernelProcess.ignored is
 // the ignored set and KernelProcess.ignored_caught the part of it the host catches all the same.
 // A thread that blocks an ignored signal the host drops has it caught (kernel_signal_swap_mask:
-// nothing more on the hot path than a fence, and only when the mask grows); a change of the
+// nothing more on the hot path than a sequentially consistent store of the mask); a change of the
 // disposition looks at every thread's mask again (route). Under routes_lock, so that the host is
 // told in the order the decisions are made.
 
@@ -137,8 +137,8 @@ static void route(KernelProcess *process, int signal) {
     if (ignored) atomic_fetch_or(&process->ignored, bit);
     else atomic_fetch_and(&process->ignored, ~bit);
     // A thread that blocks it after this finds it ignored (kernel_signal_swap_mask); one that
-    // blocked it before is in its mask here.
-    atomic_thread_fence(memory_order_seq_cst);
+    // blocked it before is in its mask here: the change of `ignored`, the stores of the masks and
+    // the loads of each are all sequentially consistent, so one of the two sees the other.
     uint64_t caught = atomic_load(&process->ignored_caught);
     // Without a thread list, a thread's own mask has it caught until the next disposition.
     if (!ignored || (process->tasks && !(blocked_by_any(process) & bit))) caught &= ~bit;
@@ -156,7 +156,7 @@ static void route(KernelProcess *process, int signal) {
 
 // The thread began to block `added`: the ignored ones among them the host drops it now catches.
 static void catch_blocked(KernelProcess *process, uint64_t added) {
-    atomic_thread_fence(memory_order_seq_cst); // the mask is stored: route sees it, or this sees it ignored
+    // The mask was stored sequentially consistent: route sees it, or this sees the signal ignored.
     if (!(added & atomic_load(&process->ignored) & ~atomic_load(&process->ignored_caught))) return;
     lock_routes(process);
     uint64_t newly = added & atomic_load(&process->ignored) & ~atomic_load(&process->ignored_caught);

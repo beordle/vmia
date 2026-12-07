@@ -568,7 +568,7 @@ static int64_t fn_clone_thread(DarwinThread *parent, uint64_t next_pc, const Ker
     child->start_pc = next_pc;
     int32_t tid = darwin_guest_thread_id(&child->thread.task, (int32_t)++engine.next_tid);
     if (tid < 0) {
-        kernel_seccomp_clear(&child->thread.task);
+        kernel_task_release(&child->thread.task);
         munmap(child->dispatch_stack, FN_DISPATCH_STACK_SIZE);
         munmap(child->signal_stack, FN_SIGNAL_STACK_SIZE);
         free(child);
