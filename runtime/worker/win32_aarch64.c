@@ -490,12 +490,14 @@ static int64_t clone_thread(WinThread *parent, const uint64_t args[6]) {
     return tid;
 }
 
-// The debugging switches (core/util/debug_options.h): the host's, and this file's.
+// The debugging switches (core/util/debug_options.h): the engine's (engine=threaded), the host's,
+// and this file's.
 static const DebugOptionInfo worker_debug_options[] = {
     {"shadow-stats", NULL, "print the engine's counters when a process ends"},
     {NULL, NULL, NULL},
 };
-const DebugOptionInfo *const instance_debug_options[] = {windows_memory_debug_options, worker_debug_options, NULL};
+const DebugOptionInfo *const instance_debug_options[] = {aarch64_shadow_debug_options, windows_memory_debug_options,
+                                                         worker_debug_options, NULL};
 static const char *const sandboxes[] = {"appcontainer", "none", NULL};
 const RunHost instance_host = {
     .platform = "linux/arm64", .sandboxes = sandboxes, .empty_root = true, .serial = true,

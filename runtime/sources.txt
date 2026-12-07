@@ -9,15 +9,15 @@
 
 target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 shadow-common shadow-share shadow-x86_64 linux-x86_64 host-linux-leak-check cli cli-main
 target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-share shadow-x86_64 windows-common windows-x64 cli cli-main
-target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot windows-common windows-arm64 cli cli-main
-target darwin-worker: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot darwin-guest darwin-aarch64 macos-worker
+target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot windows-common windows-arm64 cli cli-main
+target darwin-worker: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot darwin-guest darwin-aarch64 macos-worker
 target darwin-launcher: core abi host-darwin macos-launcher
 target darwin-cli: macos-cli
 target darwin-x86_64-worker: core abi host-darwin darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-share shadow-x86_64 darwin-guest macos-x86_64-worker
 # The iOS worker: a static library an app links (worker/ios_aarch64.h is its interface), every guest
 # process in the app's process (refactor/06-hosts.md, section 6.4). Check G compiles it for
 # aarch64-ios.
-target ios-aarch64-worker: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot darwin-guest darwin-aarch64 ios-worker
+target ios-aarch64-worker: core abi host-darwin darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot darwin-guest darwin-aarch64 ios-worker
 # Optional: 32-bit (WoW64) code of that worker run on Unicorn, linked in only with VMIA_X86_COMPAT_UNICORN
 # (build_rosetta_macos.sh).
 target darwin-x86_64-compat: macos-x86_64-compat
@@ -28,11 +28,13 @@ target linux-host-tests: core abi host-linux host-linux-services abi-x86_64
 target win32-host-tests: core abi host-win32 host-win32-services abi-x86_64
 target arch-x86_64-tests: arch-x86_64 abi shadow-common test-support
 target arch-aarch64-tests: arch-aarch64 abi shadow-common shadow-aarch64-aot test-support
+# tests/arch/aarch64/guest_*.c: the translator and the threaded tier, on an aarch64 CPU.
+target arch-aarch64-guest-tests: arch-aarch64 arch-aarch64-threaded abi shadow-common shadow-aarch64-aot test-support
 # tests/leak: the fork probe of the leak checks' own instrument (tests/leak/fork_probe.c).
 target leak-check-probe: host-linux-leak-check
 # tools/aot_build.sh: images of AArch64 translations made ahead of time (refactor/32-no-jit.md, M5).
 target aarch64-aot-build: arch-aarch64 abi shadow-common shadow-aarch64-aot aot-build-tool
-target arch-aarch64-engine-tests: arch-aarch64 abi shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot engine-test-support
+target arch-aarch64-engine-tests: arch-aarch64 arch-aarch64-threaded abi shadow-common shadow-share shadow-aarch64 shadow-aarch64-aot engine-test-support
 # tests/cli: the command line's syntax with the parts of core/ it fills in, and no host.
 target cli-tests: cli cli-test-support
 
@@ -165,6 +167,7 @@ include host/posix
 core/util/sha256.c
 core/mm/guest_memory.c
 core/mm/guest_window.c
+core/util/debug_options.c
 
 # The ELF suite's native FD table unit, linked with the host section's synchronization code.
 [fd-table-test]
@@ -246,11 +249,18 @@ host/win32/socket_handoff.c
 host/win32/dialer_host.c
 
 [arch-aarch64]
+arch/aarch64/decode.c
 arch/aarch64/shadow_emit.c
 arch/aarch64/insn_isa.c
 arch/aarch64/store_decode.c
 arch/aarch64/access_decode.c
 arch/aarch64/shadow_entry.S
+
+# The threaded tier (arch/aarch64/threaded.h): the AArch64 engine's back end for a host that does
+# not generate code. aarch64 assembly: only where the engine is built.
+[arch-aarch64-threaded]
+arch/aarch64/threaded.c
+arch/aarch64/threaded_exec.S
 
 # A guest architecture's Linux ABI for core/ (abi/guest_abi.h), in the workers whose process
 # sets KernelProcess.abi.

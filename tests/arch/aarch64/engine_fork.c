@@ -7,6 +7,7 @@
 // code runs: the states are what is checked).
 
 #define ENGINE_TEST_NAME "engine_fork"
+#include "engine_tier.h"
 #include "engine_host.h"
 
 #include <stdio.h>
@@ -14,6 +15,7 @@
 static const uint64_t WINDOW_BYTES = UINT64_C(64) << 30;
 
 int main(void) {
+    engine_tier_start();
     // What engine_host.h has for the tests that run guest code.
     (void)run;
     (void)engine_host_start;

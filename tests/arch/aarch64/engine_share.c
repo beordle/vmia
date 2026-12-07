@@ -19,6 +19,7 @@
 // - Two different programs at the same address (another file): the third process's units are its
 //   own region's, translated anew, and it runs its own program.
 
+#include "engine_tier.h"
 #include "engine/shadow/aarch64.h"
 #include "core/errno_map.h"
 #include "core/instance/object.h"
@@ -336,7 +337,15 @@ static void rewrite_f1(Process *p, uint32_t f1) {
     unlock();
 }
 
+// The threaded tier shares no arrays yet (refactor/32-no-jit.md, M4): there the guests' results are
+// checked, not what the engines shared.
+#define SHARED(check)                                                                                        \
+    do {                                                                                                     \
+        if (!ENGINE_THREADED) check;                                                                         \
+    } while (0)
+
 int main(void) {
+    engine_tier_start();
     static unsigned char alternate[1 << 16];
     stack_t stack = {.ss_sp = alternate, .ss_size = sizeof(alternate)};
     struct sigaction action = {.sa_sigaction = on_host_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
@@ -359,18 +368,18 @@ int main(void) {
     // Two processes share: the second adopts the first's units and runs its links.
     Process *first = start(0, ADD_1, &program);
     CHECK_EQ(run(first), 60);
-    CHECK_EQ(share_stats(first)->shared_published, 3);
-    CHECK_EQ(translated_of(first), 3);
+    SHARED(CHECK_EQ(share_stats(first)->shared_published, 3));
+    SHARED(CHECK_EQ(translated_of(first), 3));
     CHECK_EQ(run(first), 60);
     Process *second = start(1, ADD_1, &program);
     CHECK_EQ(run(second), 60);
-    CHECK_EQ(translated_of(second), 0);
-    CHECK(share_stats(second)->shared_adopted >= 1);
-    CHECK_EQ(share_stats(second)->shared_published, 0);
+    SHARED(CHECK_EQ(translated_of(second), 0));
+    SHARED(CHECK(share_stats(second)->shared_adopted >= 1));
+    SHARED(CHECK_EQ(share_stats(second)->shared_published, 0));
     // A host pc in a unit the second process ran only through the first's links, of which it keeps
     // no record: found through the index (a safe point or a fault there).
-    const ShadowShareEntry *f1_entry = shadow_share_find(area, 1, CODE + F1, 1, NULL);
-    CHECK(f1_entry != NULL);
+    const ShadowShareEntry *f1_entry = ENGINE_THREADED ? NULL : shadow_share_find(area, 1, CODE + F1, 1, NULL);
+    SHARED(CHECK(f1_entry != NULL));
     if (f1_entry) {
         uint64_t pc = 0;
         lock();
@@ -387,21 +396,21 @@ int main(void) {
     aarch64_shadow_fork_space(child->engine, first->engine);
     unlock();
     CHECK_EQ(run(child), 60);
-    CHECK_EQ(translated_of(child), 0);
-    CHECK(share_stats(child)->shared_adopted >= 1);
+    SHARED(CHECK_EQ(translated_of(child), 0));
+    SHARED(CHECK(share_stats(child)->shared_adopted >= 1));
 
     // The first process changes its code: it leaves sharing, runs its new code; the others run theirs.
     rewrite_f1(first, ADD_5);
-    CHECK_EQ(share_stats(first)->shared_exits, 1);
+    SHARED(CHECK_EQ(share_stats(first)->shared_exits, 1));
     CHECK_EQ(run(first), 140);
-    CHECK(translated_of(first) > 3);
-    CHECK_EQ(share_stats(first)->shared_published, 3);
+    SHARED(CHECK(translated_of(first) > 3));
+    SHARED(CHECK_EQ(share_stats(first)->shared_published, 3));
     CHECK_EQ(run(second), 60);
     CHECK_EQ(run(child), 60);
-    CHECK_EQ(share_stats(second)->shared_exits, 0);
-    CHECK_EQ(share_stats(child)->shared_exits, 0);
-    CHECK_EQ(translated_of(second), 0);
-    CHECK_EQ(translated_of(child), 0);
+    SHARED(CHECK_EQ(share_stats(second)->shared_exits, 0));
+    SHARED(CHECK_EQ(share_stats(child)->shared_exits, 0));
+    SHARED(CHECK_EQ(translated_of(second), 0));
+    SHARED(CHECK_EQ(translated_of(child), 0));
 
     // A fork child of the process that left: its memory holds the changed code, which the index's
     // translations are not of. It shares nothing, and runs that code.
@@ -410,15 +419,15 @@ int main(void) {
     aarch64_shadow_fork_space(late->engine, first->engine);
     unlock();
     CHECK_EQ(run(late), 140);
-    CHECK_EQ(share_stats(late)->shared_adopted, 0);
-    CHECK_EQ(share_stats(late)->shared_published, 0);
-    CHECK_EQ(translated_of(late), 3);
+    SHARED(CHECK_EQ(share_stats(late)->shared_adopted, 0));
+    SHARED(CHECK_EQ(share_stats(late)->shared_published, 0));
+    SHARED(CHECK_EQ(translated_of(late), 3));
 
     // Another program at the same address: its own region, translated anew, published.
     Process *other = start(4, ADD_3, &other_program);
     CHECK_EQ(run(other), 100);
-    CHECK_EQ(share_stats(other)->shared_adopted, 0);
-    CHECK_EQ(share_stats(other)->shared_published, 3);
+    SHARED(CHECK_EQ(share_stats(other)->shared_adopted, 0));
+    SHARED(CHECK_EQ(share_stats(other)->shared_published, 3));
     CHECK_EQ(run(second), 60);
 
     // A new program in the first process (execve): it shares again, from the index.
@@ -429,8 +438,8 @@ int main(void) {
     unlock();
     uint64_t before = translated_of(first);
     CHECK_EQ(run(first), 60);
-    CHECK_EQ(translated_of(first), before);
-    CHECK(share_stats(first)->shared_adopted >= 1);
+    SHARED(CHECK_EQ(translated_of(first), before));
+    SHARED(CHECK(share_stats(first)->shared_adopted >= 1));
 
     print_stats("first", first);
     print_stats("second", second);
