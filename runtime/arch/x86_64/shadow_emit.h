@@ -215,6 +215,10 @@ typedef struct {
     // before anything runs. Decided as the block is translated: the code of a block without it
     // is the same, byte for byte.
     int ahead_of_time;
+    // Non-zero for code of a guest window (arch/window.h; arch/x86_64/window.h): its memory operands
+    // address the window, and RSP is the host address of the guest's stack pointer. Decided as the
+    // block is translated: the code of a block without it is the same, byte for byte.
+    int window;
     // Non-zero when the host builds exception frames (for faults and single steps) on the
     // thread's own stack, right below the guest's red zone or even in it (Windows): translated
     // code then keeps nothing it still needs below RSP (x86_64_staging_jump). Elsewhere it keeps
