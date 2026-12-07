@@ -4194,6 +4194,8 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         break;
     case 197: result.value = darwin_mmap(task, host, &call); break;
     case 199: call.number = 62; break;         // lseek
+    case 200: call.number = 45; break;         // truncate
+    case 201: call.number = 46; break;         // ftruncate
     case 202: result.value = darwin_sysctl(task, darwin, call.args); break;
     case 220: result.value = darwin_getattrlist(host, memory, args); break;
     case 228: result.value = darwin_fgetattrlist(host, darwin, memory, args); break;

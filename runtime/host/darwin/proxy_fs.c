@@ -207,6 +207,7 @@ static int fs_snapshot(void *opaque, KernelFsSnapshot *out) {
 
 const KernelFsOps proxy_fs_ops = {
     .open = fs_open,
+    .open_exclusive = fs_open,
     .stat = fs_stat,
     .statfs = fs_statfs,
     .readlink = fs_readlink,

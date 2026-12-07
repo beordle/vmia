@@ -1827,6 +1827,7 @@ static int tmpfs_snapshot(void *instance, KernelFsSnapshot *out) {
 const KernelFsOps kernel_tmpfs_ops = {
     .concurrent = 1,
     .open = tmpfs_open,
+    .open_exclusive = tmpfs_open,
     .stat = tmpfs_stat,
     .statfs = tmpfs_statfs,
     .readlink = tmpfs_readlink,

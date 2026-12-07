@@ -359,6 +359,43 @@ static unsigned open_access(uint64_t kflags) {
     return access;
 }
 
+static int sandbox_denied_open(const KernelPath *path, uint64_t kflags) {
+    KernelStat status;
+    int error = stat_resolved(path, 1, &status);
+    if (error) return error;
+    if ((kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL)) return -LINUX_EEXIST;
+    if (is_directory(&status)) return -LINUX_EISDIR;
+    if ((status.mode & MODE_TYPE) == MODE_LINK && (kflags & KOPEN_NOFOLLOW)) return -LINUX_ELOOP;
+    return -LINUX_EPERM;
+}
+
+// A writable descriptor is authorized when it is opened. Later I/O, including ftruncate and
+// shared mappings, uses the rights of that descriptor.
+static int sandbox_open_write(const KernelPath *path, uint64_t *kflags, int *create_only) {
+    *create_only = 0;
+    if (!(open_access(*kflags) & KERNEL_MAY_WRITE)) return 0;
+    int access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_WRITE_DATA, NULL, 0);
+    if (access <= 0) return access;
+    access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_WRITE_DATA, path, 0);
+    if (access < 0) return access;
+    if (access) {
+        int error = sandbox_denied_open(path, *kflags);
+        if (error != -LINUX_ENOENT || !(*kflags & KOPEN_CREAT)) return error;
+    }
+    // Resolution has already followed any permitted final symlink. Do not follow a replacement
+    // between checking the resolved name and the filesystem's open.
+    *kflags |= KOPEN_NOFOLLOW;
+    *create_only = access != 0;
+    return 0;
+}
+
+static int open_new_file(const KernelPath *path, uint64_t kflags, uint32_t mode, KernelOpened *opened) {
+    const KernelMount *mount = path->mount;
+    if (!mount->ops->open_exclusive) return -LINUX_EPERM;
+    int error = mount->ops->open_exclusive(mount->fs, path->node, path->rest, kflags | KOPEN_EXCL, mode, opened);
+    return error == -LINUX_EEXIST && !(kflags & KOPEN_EXCL) ? sandbox_denied_open(path, kflags) : error;
+}
+
 // open: the access the flags ask of the file `path` names, or, when it does not exist and
 // O_CREAT makes it, creating it (*creating, with its directory for stamp_owner).
 static int check_open(const KernelPath *path, uint64_t kflags, int nofollow, int search, int *creating, KernelStat *dir,
@@ -453,9 +490,15 @@ int64_t kernel_files_openat_guarded(KernelFiles *files, const GuestMemory *memor
         }
     }
     KernelOpened opened = {0};
+    uint64_t open_flags = kflags;
+    int create_only = 0;
     int creating = 0, have_dir = 0;
     KernelStat dir;
-    if (!error) error = check_open(&path, kflags, !follow, search, &creating, &dir, &have_dir);
+    if (!error) error = sandbox_open_write(&path, &open_flags, &create_only);
+    if (!error && create_only) error = check_create(&path, &dir, &have_dir);
+    else if (!error)
+        error = check_open(&path, open_flags, !follow || (open_flags & KOPEN_NOFOLLOW), search, &creating, &dir,
+                           &have_dir);
     if (!error && read_only(&path)) {
         if ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY || (kflags & KOPEN_TRUNC)) error = -LINUX_EROFS;
         else if (kflags & KOPEN_CREAT) {
@@ -470,9 +513,11 @@ int64_t kernel_files_openat_guarded(KernelFiles *files, const GuestMemory *memor
             return error ? error : kernel_files_install(files->table, &opened, kflags);
         }
     }
-    if (!error) error = open_resolved(&path, kflags, mode, &opened);
+    if (!error) error = create_only ? open_new_file(&path, open_flags, mode, &opened)
+                                    : open_resolved(&path, open_flags, mode, &opened);
     if (create_denied && error == -LINUX_ENOENT) error = -LINUX_EPERM;
-    if (!error && creating) stamp_owner(&path, 1, &dir, have_dir);
+    if (!error && create_only) stamp_file_owner(&path, kernel_opened_resource(&opened), &dir, have_dir);
+    else if (!error && creating) stamp_owner(&path, 1, &dir, have_dir);
     if (!error && (kflags & KOPEN_CREAT)) kernel_path_changed(&path);
     kernel_path_release(&path);
     if (error) return error;
@@ -541,6 +586,25 @@ static int permitted(const KernelStat *status, unsigned mode) {
     return kernel_fs_permitted(status->mode, status->uid, status->gid, mode);
 }
 
+static int sandbox_access_write(KernelFiles *files, int fd, const char *name, uint64_t flags) {
+    int access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_WRITE_DATA, NULL, 0);
+    if (access <= 0) return access;
+    int nofollow = (flags & KERNEL_AT_SYMLINK_NOFOLLOW) != 0;
+    KernelPath path;
+    int error = kernel_path_resolve(files, fd, name, nofollow ? 0 : KERNEL_PATH_FOLLOW, &path);
+    if (error) return error;
+    access = sandbox_path_access(KERNEL_DARWIN_SANDBOX_WRITE_DATA, &path, 0);
+    if (access > 0) {
+        KernelStat status;
+        error = stat_resolved(&path, nofollow && !path.trailing_slash, &status);
+        if (!error) error = path.trailing_slash && !is_directory(&status) ? -LINUX_ENOTDIR : -LINUX_EPERM;
+    } else {
+        error = access;
+    }
+    kernel_path_release(&path);
+    return error;
+}
+
 static int64_t sys_accessat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     uint64_t mode = args[2];
     if (mode & ~(uint64_t)7) return -LINUX_EINVAL;
@@ -551,6 +615,10 @@ static int64_t sys_accessat(KernelFiles *files, const GuestMemory *memory, const
         char name[KERNEL_PATH_MAX];
         int error = guest_copy_string(memory, args[1], name, sizeof(name));
         if (error) return error;
+        if (*name && (mode & ACCESS_WRITE)) {
+            error = sandbox_access_write(files, (int)args[0], name, args[3]);
+            if (error) return error;
+        }
         KernelPath path;
         if (*name && !kernel_path_resolve(files, (int)args[0], name, 0, &path)) {
             int result = KERNEL_FS_ACCESS_BY_MODE;
@@ -1400,7 +1468,10 @@ static int64_t sys_truncate(KernelFiles *files, const GuestMemory *memory, const
             error = kernel_cred_permission(caller(), status.mode, status.uid, status.gid, KERNEL_MAY_WRITE);
     }
     KernelOpened opened;
-    if (!error) error = open_resolved(&path, KOPEN_WRONLY | KOPEN_NOCTTY | KOPEN_NONBLOCK, 0, &opened);
+    uint64_t flags = KOPEN_WRONLY | KOPEN_NOCTTY | KOPEN_NONBLOCK;
+    int create_only;
+    if (!error) error = sandbox_open_write(&path, &flags, &create_only);
+    if (!error) error = open_resolved(&path, flags, 0, &opened);
     kernel_path_release(&path);
     if (error) return error;
     const GuestFdResource *resource = kernel_opened_resource(&opened);
@@ -2038,7 +2109,11 @@ int kernel_files_open(KernelFiles *files, const char *path, uint64_t kflags, Gue
     if (error) return error;
     KernelOpened opened;
     // A trailing slash ("/" itself among them) names a directory, as O_DIRECTORY does.
-    error = open_resolved(&resolved, resolved.trailing_slash ? kflags | KOPEN_DIRECTORY : kflags, 0, &opened);
+    if (resolved.trailing_slash) kflags |= KOPEN_DIRECTORY;
+    int create_only;
+    error = sandbox_open_write(&resolved, &kflags, &create_only);
+    if (!error) error = create_only ? open_new_file(&resolved, kflags, 0, &opened)
+                                    : open_resolved(&resolved, kflags, 0, &opened);
     kernel_path_release(&resolved);
     if (error) return error;
     *file = opened.existing ? opened.existing : guest_file_create(files->table, opened.resource);
