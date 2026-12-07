@@ -760,8 +760,12 @@ static int host_sync(const MmSpace *space, uint64_t start, uint64_t size, uint64
     return 0;
 }
 
+// A private mapping of a section (a memory object's, an image file's) is a copy-on-write view, which
+// starts on a granule of the section: what the loader maps an image file's pages with
+// (core/mm/image.h, MmHost.file_granule).
 static const MmHost windows_host = {
     .map = host_map, .unmap = host_unmap, .protect = host_protect, .advise = host_advise, .sync = host_sync,
+    .file_granule = MM_GRANULE,
 };
 
 static MmSpace space_of(GuestMemory *memory, WindowsAllocation **allocations) {

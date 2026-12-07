@@ -86,6 +86,11 @@ typedef struct KernelFileOps {
     // any of these calls. Without it, such a call runs again holding the tables alone
     // (KERNEL_RESTART_EXCLUSIVE).
     uint8_t concurrent;
+    // Nonzero: the file's stat names its bytes in any instance, not only this one (dev, ino, size,
+    // mtime and ctime are the host's, as a host file's are; a tmpfs's or an image file system's are
+    // the instance's own). What may key translations kept for later instances
+    // (refactor/30-persistent-translations.md).
+    uint8_t host_identity;
     // Which calls on one open file description core/ runs one at a time, under its position lock
     // (guest_file_position_lock), as Linux's f_pos_lock does for the files it marks
     // FMODE_ATOMIC_POS (regular files and directories): KERNEL_POSITION_* bits, asked once, at
@@ -235,10 +240,11 @@ typedef struct KernelFileOps {
     // file maps (core/fs/tmpfs.h). Optional: NULL, or -LINUX_ENODEV, for a file without one.
     int (*memory_object)(void *obj, uint64_t end, int64_t *handle, uint64_t *capacity, uint64_t *inode);
     // The host file whose bytes from *offset on are this file's, the same for as long as it is open
-    // and they do not change (a host file's own, from 0): a private mapping of this file may map that
+    // and they do not change (a host file's own, from 0; an image file system's pack, from the file's
+    // data), and how many bytes it has in all (*size): a private mapping of this file may map that
     // file's pages instead of copying them (the loader, core/mm/image.h, kernel_image_fill). A handle
     // MmSource.host_file takes, valid while the open file is. Optional: NULL, or -LINUX_ENODEV.
-    int (*backing)(void *obj, int64_t *host_file, uint64_t *offset);
+    int (*backing)(void *obj, int64_t *host_file, uint64_t *offset, uint64_t *size);
     void (*close)(void *obj);
 } KernelFileOps;
 
