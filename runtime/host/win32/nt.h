@@ -113,6 +113,11 @@ int nt_set_mode(HANDLE handle, uint32_t mode);
 // The owner attribute of an open handle (FILE_READ_EA): 1 with *out, or 0 when it has none or the
 // host cannot say.
 int nt_owner_read(HANDLE handle, KernelOwner *out);
+// The attribute itself (core/fs/hostfs.h): written as it is (NULL removes it), FILE_WRITE_EA. 0, or
+// -EPERM where the host keeps none.
+int nt_owner_write(HANDLE handle, const KernelOwner *owner);
+// nt_owner_read of entry `name` (a guest name, NUL-terminated) of directory `dir`, or of `dir` for "".
+int nt_owner_read_at(HANDLE dir, const char *name, KernelOwner *out);
 // chown: records `uid`, `gid` and permission bits `mode` (07777) in the attribute (FILE_WRITE_EA).
 // -EPERM where the host keeps no attribute and the owner is not the standard user's.
 int nt_set_owner(HANDLE handle, uint32_t uid, uint32_t gid, uint32_t mode);

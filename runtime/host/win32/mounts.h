@@ -57,6 +57,7 @@ typedef struct {
     KernelOverlayFs overlay;
     WindowsDirFs upper; // rootfs_upper's
     WindowsDirFs host;
+    KernelHostfs upper_host, host_host; // the two as the guest sees them (core/fs/hostfs.h)
     KernelIndexFs host_index; // host's, with host_immutable
     KernelBuiltinMounts vfs;
 } WindowsMounts;

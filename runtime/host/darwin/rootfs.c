@@ -179,6 +179,15 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
         return 0;
     }
     case ROOTFS_DESCRIBE: return dir_fs_ops.describe(dir, at, reply->path, sizeof(reply->path));
+    case ROOTFS_RECORD_READ:
+    case ROOTFS_RECORD_FD: {
+        int has = request->query == ROOTFS_RECORD_FD
+                      ? (node.fd < 0 ? -LINUX_EBADF : host_owner_read_at(node.fd, ".", &reply->record.owner))
+                      : dir_fs_hostfs.read_record(dir, at, path, &reply->record.owner);
+        if (has < 0) return has;
+        reply->record.has = has;
+        return 0;
+    }
     case ROOTFS_LIST: return list_entries(fs, node, file);
     default: break;
     }
@@ -198,6 +207,9 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
     }
     case ROOTFS_SYMLINK: return dir_fs_ops.symlink(dir, request->paths[1], at, path);
     case ROOTFS_CHMOD: return dir_fs_ops.chmod(dir, at, path, request->mode, nonzero);
+    case ROOTFS_CHOWN:
+        return dir_fs_ops.chown(dir, at, path, request->owner.uid, request->owner.gid, request->mode, nonzero);
+    case ROOTFS_RECORD_WRITE: return dir_fs_hostfs.write_record(dir, at, path, nonzero ? NULL : &request->owner);
     case ROOTFS_TIMES: return dir_fs_ops.utimens(dir, at, path, request->times, nonzero);
     case ROOTFS_CHMOD_FD:
         if (node.fd < 0) return -LINUX_EBADF;

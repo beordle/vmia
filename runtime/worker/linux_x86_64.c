@@ -201,6 +201,7 @@ static struct {
     DirFs root;    // the guest's root file system; with ELFRUN_ROOT_UPPER, its lower layer
     KernelIndexFs root_index; // ELFRUN_ROOT_CACHE=immutable: what the guest sees of `root`
     DirFs upper;   // ELFRUN_ROOT_UPPER, the overlay's upper layer
+    KernelHostfs root_host, upper_host; // the two as the guest sees them (core/fs/hostfs.h)
     KernelOverlayFs overlay;
     DirFs devices; // the host's /dev, below the kernel's devices
     KernelMount host_devices;
@@ -1206,7 +1207,9 @@ static void mount_file_systems(void) {
     if (!root || !*root) root = "/";
     if (dir_fs_init(&worker.root, root, &kernel_block_hooks)) fail("cannot open the root directory (ELFRUN_ROOT)");
     worker.root.cache = root_cache_policy(worker.root.confined);
-    KernelFsLayer lower = {&dir_fs_ops, &worker.root, dir_fs_root(&worker.root)};
+    kernel_hostfs_init(&worker.root_host, &dir_fs_hostfs, &worker.root, dir_fs_root(&worker.root),
+                       &worker.instance.instance, &kernel_block_hooks);
+    KernelFsLayer lower = {kernel_hostfs_ops(&worker.root_host), &worker.root_host, dir_fs_root(&worker.root)};
     unsigned flags = 0;
     if (worker.root.cache == KERNEL_FS_CACHE_IMMUTABLE) {
         if (kernel_indexfs_init_layer(&worker.root_index, lower)) fail("cannot index the root directory (ELFRUN_ROOT)");
@@ -1221,7 +1224,9 @@ static void mount_file_systems(void) {
         // The instance changes its upper layer: an immutable root's is the instance's own.
         worker.upper.cache = root_cache_policy(worker.upper.confined);
         if (worker.upper.cache == KERNEL_FS_CACHE_IMMUTABLE) worker.upper.cache = KERNEL_FS_CACHE_TRUST;
-        KernelFsLayer changes = {&dir_fs_ops, &worker.upper, dir_fs_root(&worker.upper)};
+        kernel_hostfs_init(&worker.upper_host, &dir_fs_hostfs, &worker.upper, dir_fs_root(&worker.upper),
+                           &worker.instance.instance, &kernel_block_hooks);
+        KernelFsLayer changes = {kernel_hostfs_ops(&worker.upper_host), &worker.upper_host, dir_fs_root(&worker.upper)};
         if (kernel_overlayfs_init(&worker.overlay, changes, &lower, 1) ||
             !kernel_files_mount(files, "/", &kernel_overlayfs_ops, &worker.overlay,
                                 kernel_overlayfs_root(&worker.overlay), 0))
