@@ -92,10 +92,9 @@ typedef int (*KernelHostUsage)(struct KernelTask *task, int who, KernelRusage *o
 int64_t kernel_getrusage_guest(struct KernelTask *task, KernelHostUsage usage, int32_t who, uint64_t address);
 int64_t kernel_times_guest(struct KernelTask *task, KernelHostUsage usage, uint64_t address);
 
-// GUEST_ITIMER's args[0]: getitimer (args[1] which, args[2] the value), setitimer (args[1] which,
-// args[2] the new value, args[3] the old), or alarm (args[1] the seconds), all with Linux's
-// semantics; ITIMER_REAL only, on the host's timer.
-enum { KERNEL_ITIMER_GET = 0, KERNEL_ITIMER_SET = 1, KERNEL_ITIMER_ALARM = 2 };
+// GUEST_ITIMER: args[0] 0 for getitimer(args[1], args[2]), 1 for setitimer(args[1], args[2],
+// args[3]), KERNEL_ITIMER_ALARM for alarm(args[2]) (ITIMER_REAL in args[1]): what it returns.
+enum { KERNEL_ITIMER_ALARM = 2 };
 int64_t kernel_itimer_guest(struct KernelTask *task, const uint64_t args[4], KernelRealItimer real_timer);
 
 // A time of the guest's `clock` in nanoseconds as the host's same clock tells it, for an absolute

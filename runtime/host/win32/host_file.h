@@ -79,14 +79,17 @@ typedef struct {
     uint64_t description; // the open file description, to locks (host/win32/file_locks.h); 0: one of its own
     uint64_t pipe;        // windows_file_set_pipe's key, or 0
     KernelObjectId status; // the instance's shared status flags, in a descriptor handoff
+    uint32_t mount;        // in a descriptor handoff: the mount whose file system opened it
+                           // (kernel_files_mount_key), which makes it its own again; 0 for none
 } WindowsFileRecord;
 
 // Fills `record` for a Windows file: returns 1 with an inheritable duplicate of its handle, which
 // the caller lists in the child's handle list and closes after CreateProcess; 0 for any other
 // open file; a negative Linux errno when the duplicate cannot be made. The file's owner is not
-// recorded: the child's file is ownerless (its fstat, I/O and getdents work; fchdir to it does not).
-// A disk file's record names its open file description, so that the child's copy is the same
-// description to locks (windows_file_locks_share).
+// recorded: a file windows_file_adopt makes of the record is ownerless (its fstat, I/O and getdents
+// work; openat in it and fchdir to it do not), where a descriptor handoff has the file's mount
+// make it again (WindowsFileRecord.mount). A disk file's record names its open file description,
+// so that the child's copy is the same description to locks (windows_file_locks_share).
 int windows_file_inherit(const GuestFdResource *resource, WindowsFileRecord *record);
 
 // In the child: the open file for a record (its handle is valid there). 0 or a negative Linux errno.

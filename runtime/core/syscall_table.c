@@ -119,6 +119,7 @@
     BOTH(eventfd2, 290, 19, FD, 0)                                                 \
     BOTH(epoll_create1, 291, 20, FD, 0)                                            \
     BOTH(dup3, 292, 24, FD, 0)                                                     \
+    BOTH(close_range, 436, 436, FD, BLOCK)                                         \
     BOTH(pipe2, 293, 59, FD, 0)                                                    \
     BOTH(inotify_init1, 294, 26, FD, 0)                                            \
     BOTH(preadv, 295, 69, FILE, BLOCK)                                               \

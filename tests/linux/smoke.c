@@ -106,11 +106,11 @@ static void check_memory_high(void) {
     void *want = (void *)(uintptr_t)0x6ffff0000000;
     unsigned char *hinted = mmap(want, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     report("mmap-high-hint", hinted == want, "a free hint high in the address space was not taken");
-    if (hinted != MAP_FAILED) {
+    if (hinted == want) { // what follows is of the mapping at the hint: where it was not taken, nothing
         hinted[size - 1] = 7;
         report("mmap-high-hint-write", hinted[size - 1] == 7, "memory at the hint");
-        munmap(hinted, size);
     }
+    if (hinted != MAP_FAILED) munmap(hinted, size);
     void *fixed_at = (void *)(uintptr_t)0x6fffe0000000;
     unsigned char *fixed = mmap(fixed_at, size, PROT_READ | PROT_WRITE,
                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
@@ -2812,6 +2812,88 @@ static int open_read_refused_now(const char *path) {
     return fd == -1 && errno == EWOULDBLOCK;
 }
 
+// A directory of the shared directory (a host directory under the Windows worker), open with
+// O_DIRECTORY and without: a fork child's copies are directories too, which openat and fchdir use.
+static int inherited_plain = -1, inherited_directory = -1;
+static char inherited_path[PATH_MAX];
+
+static int child_uses_directories(void) {
+    char cwd[PATH_MAX];
+    int named = openat(inherited_plain, "x", O_RDONLY), again = openat(inherited_directory, "x", O_RDONLY);
+    int ok = named >= 0 && again >= 0 && fchdir(inherited_plain) == 0 && getcwd(cwd, sizeof(cwd)) &&
+             !strcmp(cwd, inherited_path);
+    return ok ? 0 : 1;
+}
+
+static void check_inherited_directories(void) {
+    const char *shared = getenv("SMOKE_SHARED_DIR");
+    char path[PATH_MAX + 8];
+    snprintf(inherited_path, sizeof(inherited_path), "%s/smoke-dir.XXXXXX", shared && *shared ? shared : "/tmp");
+    if (!mkdtemp(inherited_path)) {
+        report("inherited-directory", 0, "mkdtemp below the shared directory");
+        return;
+    }
+    snprintf(path, sizeof(path), "%s/x", inherited_path);
+    close(open(path, O_WRONLY | O_CREAT, 0600));
+    inherited_plain = open(inherited_path, O_RDONLY);
+    inherited_directory = open(inherited_path, O_RDONLY | O_DIRECTORY);
+    int here = openat(inherited_plain, "x", O_RDONLY);
+    report("directory-without-o-directory", here >= 0, "openat in a directory opened without O_DIRECTORY");
+    report("inherited-directory", inherited_plain >= 0 && inherited_directory >= 0 && in_child_does(child_uses_directories),
+           "a fork child's openat in and fchdir to its parent's directories");
+    if (here >= 0) close(here);
+    close(inherited_plain);
+    close(inherited_directory);
+    unlink(path);
+    rmdir(inherited_path);
+}
+
+// close_range(2): a range of descriptors marked close-on-exec, then closed, as Linux does; its bad
+// flags and an empty range are EINVAL. And dup3's errors in Linux's order: its flags, then the same
+// descriptor twice, before the descriptors are looked at.
+static void check_close_range(void) {
+#ifndef CLOSE_RANGE_CLOEXEC
+#define CLOSE_RANGE_CLOEXEC (1u << 2)
+#endif
+    int first = dup(1), second = dup(1), third = dup(1);
+    int lowest = first < second ? first : second, highest = third;
+    int marked = syscall(436, lowest, highest, CLOSE_RANGE_CLOEXEC) == 0 &&
+                 (fcntl(first, F_GETFD) & FD_CLOEXEC) && (fcntl(third, F_GETFD) & FD_CLOEXEC) &&
+                 !(fcntl(1, F_GETFD) & FD_CLOEXEC);
+    report("close-range-cloexec", marked, "CLOSE_RANGE_CLOEXEC marks the range alone");
+    errno = 0;
+    int bad = syscall(436, lowest, highest, 1u << 5) == -1 && errno == EINVAL;
+    errno = 0;
+    bad = bad && syscall(436, highest, lowest, 0) == -1 && errno == EINVAL;
+    report("close-range-einval", bad, "unknown flags, and first above last");
+    int closed = syscall(436, lowest, ~0u, 0) == 0 && fcntl(first, F_GETFD) == -1 && errno == EBADF &&
+                 fcntl(third, F_GETFD) == -1 && fcntl(1, F_GETFD) >= 0;
+    report("close-range", closed, "the range closed, up to ~0U, and nothing below it");
+    errno = 0;
+    int order = syscall(SYS_dup3, 1, 1, 0) == -1 && errno == EINVAL;
+    errno = 0;
+    order = order && syscall(SYS_dup3, 999, 999, 0) == -1 && errno == EINVAL;
+    errno = 0;
+    order = order && syscall(SYS_dup3, 999, 998, -1) == -1 && errno == EINVAL;
+    report("dup3-einval", order, "dup3 of a descriptor onto itself, and bad flags, before EBADF");
+}
+
+// alarm(2), the system call (musl's alarm is setitimer): the seconds the old alarm had left,
+// rounded; 0 cancels it; and SIGALRM when it rings.
+static void check_alarm(void) {
+    errno = 0;
+    long none = syscall(37, 10), left = syscall(37, 0);
+    report("alarm", none == 0 && (left == 10 || left == 9), "alarm returns the seconds left, and 0 cancels");
+    sigset_t alarm_set, mask;
+    sigemptyset(&alarm_set);
+    sigaddset(&alarm_set, SIGALRM);
+    sigprocmask(SIG_BLOCK, &alarm_set, &mask);
+    struct timespec patience = {3, 0};
+    int rang = syscall(37, 1) == 0 && sigtimedwait(&alarm_set, NULL, &patience) == SIGALRM;
+    sigprocmask(SIG_SETMASK, &mask, NULL);
+    report("alarm-rings", rang, "SIGALRM a second later");
+}
+
 // F_SETLEASE and F_GETLEASE (core/instance/lease.h): which opens a lease allows, and how another process's
 // open breaks it: the holder gets SIGIO, or the F_SETSIG signal with si_code POLL_MSG and the
 // descriptor, and the opener waits until the holder lets go (or fails at once with O_NONBLOCK).
@@ -4141,6 +4223,9 @@ int main(int argc, char **argv) {
     check_events();
     check_locks();
     check_leases();
+    check_inherited_directories();
+    check_close_range();
+    check_alarm();
     check_shared_mappings();
     check_signals();
     check_sigchld_wnohang();

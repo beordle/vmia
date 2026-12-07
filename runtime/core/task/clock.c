@@ -120,22 +120,21 @@ static int valid_timeval(KernelTimeval time) {
     return time.sec >= 0 && time.usec >= 0 && time.usec < 1000000;
 }
 
-// alarm(seconds): ITIMER_REAL set to `seconds`, no interval. What it returns of the timer it
-// replaces is Linux's (alarm_setitimer): its time left in whole seconds, half a second and more
-// rounded up, and at least 1 while it was set, so that 0 says no alarm was pending.
-static int64_t alarm_guest(uint64_t seconds, KernelRealItimer real_timer) {
-    KernelItimerval replacement = {.value = {.sec = (int64_t)(uint32_t)seconds}}, previous;
-    int error = real_timer(&replacement, &previous);
-    if (error) return error;
-    int64_t left = previous.value.sec + (previous.value.usec >= 500000);
-    return left ? left : previous.value.usec != 0;
-}
-
 int64_t kernel_itimer_guest(KernelTask *task, const uint64_t args[4], KernelRealItimer real_timer) {
-    if (args[0] == KERNEL_ITIMER_ALARM) return alarm_guest(args[1], real_timer);
     uint32_t which = (uint32_t)args[1];
     if (which > 2) return -LINUX_EINVAL;
     if (which != 0) return -LINUX_ENOSYS;
+    if (args[0] == KERNEL_ITIMER_ALARM) {
+        // alarm(2): ITIMER_REAL set to `seconds` once (0 cancels it); the seconds the old one had
+        // left, rounded to the nearest, and 1 rather than 0 for one that had any, as Linux's
+        // alarm_setitimer returns them.
+        KernelItimerval once = {.value = {.sec = (int64_t)(uint32_t)args[2]}}, old;
+        int error = real_timer(&once, &old);
+        if (error) return error;
+        int64_t left = old.value.sec;
+        if ((!left && old.value.usec) || old.value.usec >= 500000) ++left;
+        return left;
+    }
 
     const GuestMemory *memory = task->process->memory;
     KernelItimerval replacement = {0}, previous;
