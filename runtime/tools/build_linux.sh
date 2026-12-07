@@ -16,7 +16,7 @@
 #
 # SANITIZE=leak builds the leak-checking worker instead (tests/leak/run.sh): LeakSanitizer, which
 # needs no shadow memory, linked as an ordinary PIE (a sanitizer's runtime is not linked
-# statically), and the process's end asks for its check (host/posix/leak_check.h).
+# statically), and the process's end asks for its check (host/linux/leak_check.h).
 # AddressSanitizer cannot build a worker: its shadow memory lies in the guest's arena.
 set -eu
 

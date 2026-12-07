@@ -120,7 +120,7 @@
 #include "../host/posix/host_events.h"
 #include "../host/posix/host_file.h"
 #include "host/posix/interval_timer.h"
-#include "host/posix/leak_check.h"
+#include "host/linux/leak_check.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -625,7 +625,7 @@ static _Noreturn void exit_process(int status) {
     if (worker.process.pid == 1) linux_shadow_share_keep();
     kernel_builtin_exit(&worker.vfs);
     kernel_tmpfs_rights_exit(worker.process.instance);
-    host_leak_check(); // a leak-checking build's report (host/posix/leak_check.h)
+    host_leak_check(); // a leak-checking build's report (host/linux/leak_check.h)
     _exit(status);
 }
 
