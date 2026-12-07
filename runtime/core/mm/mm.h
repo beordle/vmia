@@ -57,6 +57,8 @@ int mm_record_unmap(GuestMemory *memory, uint64_t start, uint64_t size);
 // mm_record_protect: the tracked bytes of [start, start + size) now have the access bits
 // `access` (GUEST_READ | GUEST_WRITE | GUEST_EXEC); each region keeps its other flags.
 int mm_record_protect(GuestMemory *memory, uint64_t start, uint64_t size, unsigned access);
+// Add restrictions to an existing mapping while preserving its backing and protection.
+int mm_record_restrict(GuestMemory *memory, uint64_t start, uint64_t size, unsigned restrictions);
 
 // The highest address A in [low, high - size] such that [A, A + size) is free and A is a
 // multiple of the page size, or 0 when there is none. low (nonzero), high and size are page

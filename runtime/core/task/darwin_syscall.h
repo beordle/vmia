@@ -22,6 +22,7 @@ enum { DARWIN_PORT_PAGE = 64, DARWIN_PORT_PAGES = 64, DARWIN_PORTS = DARWIN_PORT
 enum {
     DARWIN_PORT_RECEIVE, DARWIN_PORT_SEMAPHORE, DARWIN_PORT_VOUCHER, DARWIN_PORT_SERVICE,
     DARWIN_PORT_THREAD, DARWIN_PORT_SET, DARWIN_PORT_REMOTE, DARWIN_PORT_IOKIT, DARWIN_PORT_SURFACE, DARWIN_PORT_DEAD,
+    DARWIN_PORT_MEMORY_ENTRY,
 };
 
 typedef struct {
@@ -98,7 +99,7 @@ typedef struct {
     int (*root_device_status)(uint64_t *status);
     int (*map_shared_cache)(GuestMemory *memory, const CacheFile *files, size_t file_count,
                             uint64_t mappings, size_t mapping_count, uint64_t *base, int *protected_code);
-    int64_t (*map_shared_object)(const struct MmSource *source, uint64_t offset, uint64_t size);
+    int64_t (*map_shared_object)(const struct MmSource *source, uint64_t offset, uint64_t size, unsigned protection);
     void (*unlock_before_wait)(void);
     void (*lock_after_wait)(void);
     // Optional service transport. VMIA owns guest Mach names, rights, queues, and wakeups.
@@ -136,7 +137,7 @@ typedef struct {
     uint32_t kind, slot, dead_refs;
     uint32_t endpoint, sequence;
     uint32_t channel;
-    KernelObjectId surface;
+    KernelObjectId object; // shared memory referenced by a surface or named memory port
     int32_t channel_owner;
     uint64_t *members; // Allocated for a port set on its first insertion.
     uint32_t sets;    // Receive rights count the sets that contain them.
@@ -177,7 +178,7 @@ typedef struct {
     uint32_t restartable_count, restartable_sync;
     uint32_t audit_graphics, audit_refs;
     uint32_t last_activity_id;
-    struct Instance *surface_instance;
+    struct Instance *memory_instance;
     struct DarwinSurface *surfaces;
     int storage_folders;
     uint8_t executable_uuid[16];

@@ -1904,8 +1904,8 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
     return (intptr_t)address;
 }
 
-int64_t darwin_guest_map_shared_object(const MmSource *source, uint64_t offset, uint64_t size) {
-    const uint64_t args[6] = {0, size, 3, 1, UINT64_MAX, offset};
+int64_t darwin_guest_map_shared_object(const MmSource *source, uint64_t offset, uint64_t size, unsigned protection) {
+    const uint64_t args[6] = {0, size, protection, 1, UINT64_MAX, offset};
     if (darwin_checkpoint_memory_active()) {
         MmSpace space = darwin_checkpoint_memory_space(task.memory);
         return mm_map(&space, args, source);
@@ -1971,7 +1971,8 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
         if (low < from) updated[used++] = region_slice(region, low, from - low);
         if (change == MEMORY_PROTECT) {
             if ((protection && (region.permissions & GUEST_NO_ACCESS)) ||
-                ((protection & 2) && (region.permissions & GUEST_SHARED_NO_WRITE))) {
+                ((protection & 2) && (region.permissions & GUEST_SHARED_NO_WRITE)) ||
+                ((protection & 4) && (region.permissions & GUEST_NO_EXEC))) {
                 free(updated);
                 return -LINUX_EACCES;
             }

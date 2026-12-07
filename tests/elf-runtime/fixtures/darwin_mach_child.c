@@ -6,6 +6,7 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/mach_vm.h>
+#include <mach/memory_object_types.h>
 #include <mach/task_policy.h>
 #include <pthread.h>
 #include <spawn.h>
@@ -212,7 +213,9 @@ static int receive_port_values(mach_port_t carrier) {
         transfer.port.disposition != MACH_MSG_TYPE_MOVE_RECEIVE || !MACH_PORT_VALID(transfer.port.name)) return 1;
     mach_port_t port = transfer.port.name;
     mach_port_type_t type;
-    if (mach_port_type(mach_task_self(), port, &type) || !(type & MACH_PORT_TYPE_RECEIVE)) return 1;
+    mach_port_context_t context;
+    if (mach_port_type(mach_task_self(), port, &type) || !(type & MACH_PORT_TYPE_RECEIVE) ||
+        mach_port_get_context(mach_task_self(), port, &context) || context != 0) return 1;
     for (uint32_t expected = 44; expected <= 45; ++expected) {
         RegisteredPortMessage message;
         if (mach_msg(&message.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof(message), port, 5000, MACH_PORT_NULL) ||
@@ -223,8 +226,8 @@ static int receive_port_values(mach_port_t carrier) {
 
 static int move_receive_to(mach_port_t carrier) {
     mach_port_t task = mach_task_self(), port;
-    if (mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &port) ||
-        mach_port_insert_right(task, port, port, MACH_MSG_TYPE_MAKE_SEND) || send_port_value(port, 44)) return 1;
+    const mach_port_options_t options = {.flags = MPO_CONTEXT_AS_GUARD | MPO_TEMPOWNER | MPO_INSERT_SEND_RIGHT};
+    if (mach_port_construct(task, &options, 0x11223344, &port) || send_port_value(port, 44)) return 1;
     RegisteredPortRequest transfer = {
         .header = {.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND, 0) | MACH_MSGH_BITS_COMPLEX,
                    .msgh_size = offsetof(RegisteredPortRequest, trailer),
@@ -610,6 +613,40 @@ static int verify_process_events(void) {
     return failed;
 }
 
+enum { MEMORY_ENTRY_REQUEST = 811, MEMORY_ENTRY_REPLY = 812 };
+
+static int receive_memory_entry(mach_vm_address_t original, size_t page, int notify, int gate) {
+    const mach_port_t task = mach_task_self();
+    if (mach_vm_protect(task, original, page, FALSE, VM_PROT_READ) != KERN_INVALID_ADDRESS) return 1;
+    mach_port_array_t registered;
+    mach_msg_type_number_t count;
+    mach_port_t reply;
+    if (mach_ports_lookup(task, &registered, &count) || !count || !MACH_PORT_VALID(registered[0]) ||
+        mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &reply)) return 1;
+    RegisteredPortRequest exchange = {
+        .header = {.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
+                   .msgh_size = sizeof(mach_msg_header_t), .msgh_remote_port = registered[0],
+                   .msgh_local_port = reply, .msgh_id = MEMORY_ENTRY_REQUEST},
+    };
+    if (mach_msg(&exchange.header, MACH_SEND_MSG | MACH_RCV_MSG | MACH_RCV_TIMEOUT, exchange.header.msgh_size,
+                 sizeof(exchange), reply, 5000, MACH_PORT_NULL) || exchange.header.msgh_id != MEMORY_ENTRY_REPLY ||
+        exchange.body.msgh_descriptor_count != 1 || exchange.port.disposition != MACH_MSG_TYPE_MOVE_SEND)
+        return 1;
+    mach_vm_address_t alias = 0;
+    mach_port_t entry = exchange.port.name;
+    if (mach_vm_map(task, &alias, page, 0, VM_FLAGS_ANYWHERE, entry, 0, FALSE,
+                    VM_PROT_DEFAULT, VM_PROT_DEFAULT, VM_INHERIT_NONE) != KERN_INVALID_RIGHT ||
+        mach_vm_map(task, &alias, page, 0, VM_FLAGS_ANYWHERE, entry, 0, FALSE,
+                    VM_PROT_READ, VM_PROT_READ, VM_INHERIT_NONE) ||
+        mach_vm_protect(task, alias, page, FALSE, VM_PROT_DEFAULT) != KERN_PROTECTION_FAILURE ||
+        mach_vm_protect(task, alias, page, FALSE, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_PROTECTION_FAILURE ||
+        mach_port_deallocate(task, entry)) return 1;
+    volatile const unsigned char *view = (volatile const unsigned char *)(uintptr_t)alias;
+    char ready = 0;
+    if (view[0] != 42 || write(notify, &ready, 1) != 1 || read(gate, &ready, 1) != 1 || view[0] != 23) return 1;
+    return mach_vm_deallocate(task, alias, page) != KERN_SUCCESS;
+}
+
 static int verify_purgable_mapping(size_t page) {
     const mach_port_t task = mach_task_self();
     mach_vm_address_t address = page;
@@ -619,12 +656,47 @@ static int verify_purgable_mapping(size_t page) {
     volatile unsigned char *bytes = (volatile unsigned char *)(uintptr_t)address;
     if (bytes[0]) return 1;
     bytes[0] = 42;
+    mach_port_t entry, carrier;
+    memory_object_size_t size = page;
+    int notify[2], gate[2];
+    if (mach_make_memory_entry_64(task, &size, address, MAP_MEM_VM_SHARE | VM_PROT_READ, &entry, MACH_PORT_NULL) ||
+        size != page || pipe(notify) || pipe(gate) ||
+        mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &carrier) ||
+        mach_port_insert_right(task, carrier, carrier, MACH_MSG_TYPE_MAKE_SEND) ||
+        mach_ports_register(task, &carrier, 1)) return 1;
     pid_t child = fork();
-    if (!child)
-        _exit(mach_vm_protect(mach_task_self(), address, page, FALSE, VM_PROT_READ) != KERN_INVALID_ADDRESS);
+    if (!child) {
+        close(notify[0]);
+        close(gate[1]);
+        _exit(receive_memory_entry(address, page, notify[1], gate[0]));
+    }
+    close(notify[1]);
+    close(gate[0]);
+    RegisteredPortRequest exchange;
+    int error = child < 0 || mach_msg(&exchange.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof(exchange),
+                                     carrier, 5000, MACH_PORT_NULL) ||
+                exchange.header.msgh_id != MEMORY_ENTRY_REQUEST;
+    if (!error) {
+        exchange = (RegisteredPortRequest){
+            .header = {.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0) | MACH_MSGH_BITS_COMPLEX,
+                       .msgh_size = offsetof(RegisteredPortRequest, value),
+                       .msgh_remote_port = exchange.header.msgh_remote_port, .msgh_id = MEMORY_ENTRY_REPLY},
+            .body = {.msgh_descriptor_count = 1},
+            .port = {.name = entry, .disposition = MACH_MSG_TYPE_MOVE_SEND, .type = MACH_MSG_PORT_DESCRIPTOR},
+        };
+        char ready;
+        error = mach_msg_send(&exchange.header) || read(notify[0], &ready, 1) != 1;
+        if (!error) {
+            bytes[0] = 23;
+            error = mach_vm_deallocate(task, address, page) || write(gate[1], &ready, 1) != 1;
+        }
+    }
+    close(notify[0]);
+    close(gate[1]);
     int status;
-    if (child < 0 || waitpid(child, &status, 0) != child || status || bytes[0] != 42) return 1;
-    return mach_vm_deallocate(task, address, page) != KERN_SUCCESS;
+    if (child < 0 || waitpid(child, &status, 0) != child || status || error) return 1;
+    return mach_ports_register(task, NULL, 0) || mach_port_deallocate(task, carrier) ||
+           mach_port_mod_refs(task, carrier, MACH_PORT_RIGHT_RECEIVE, -1);
 }
 
 static int verify_shared_remap(size_t page) {

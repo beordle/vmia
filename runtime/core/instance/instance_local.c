@@ -226,7 +226,7 @@ int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int statu
     if (instance->unix_sockets) kernel_unix_process_gone(instance->unix_sockets, pid);
     kernel_futex_shared_process_gone(instance->futexes, pid);
     kernel_objects_process_gone(instance->objects, pid);
-    kernel_instance_reap_surfaces(instance);
+    kernel_instance_reap_darwin_backings(instance);
     kernel_perf_process_gone(instance->perf, pid);
     kernel_udp_reap(instance);
     if (instance->reap_sockets) instance->reap_sockets(instance);
@@ -248,9 +248,20 @@ int kernel_instance_process_host(Instance *instance, int32_t pid, int64_t *host)
     return 0;
 }
 
-void kernel_instance_reap_surfaces(Instance *instance) {
+void kernel_instance_reap_darwin_backings(Instance *instance) {
     if (!instance || !instance->release_handle) return;
     int64_t hold;
-    while ((hold = kernel_object_take_retired_surface(instance->objects)) > 0)
+    while ((hold = kernel_object_take_retired_darwin_backing(instance->objects)) > 0)
         instance->release_handle(instance, hold);
+}
+
+int kernel_instance_register_darwin_backing(Instance *instance, uint32_t kind, int64_t handle, uint64_t size,
+                                           KernelObjectKey *key, KernelObjectId *object) {
+    int64_t hold;
+    int error = instance->hold_handle(instance, handle, &hold);
+    if (error) return error;
+    *key = (KernelObjectKey){.kind = kind, .key = {(uint64_t)hold, size}};
+    error = kernel_object_get(instance->objects, key, object);
+    if (error) instance->release_handle(instance, hold);
+    return error;
 }
