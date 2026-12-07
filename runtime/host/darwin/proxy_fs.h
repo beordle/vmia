@@ -17,6 +17,8 @@
 typedef struct {
     int channel; // the broker channel; -1 for a worker without a root directory: everything is ENOENT
     int mount;   // the launcher's mount (rootfs.h, ROOT_MOUNT ...)
+    int has_root_device;
+    uint64_t root_device; // backing device of the guest's read-only lower root
     char prefix[64];
     KernelIndexFs index; // what the guest sees of an immutable mount (core/fs/indexfs.h)
 } ProxyFs;

@@ -3,6 +3,9 @@
 #include "darwin_guest.h"
 #include "shared_cache.h"
 #include "checkpoint_memory.h"
+#include "darwin_file.h"
+#include "proxy_fs.h"
+#include "abi/darwin/wire.h"
 #include "core/errno_map.h"
 
 #include <errno.h>
@@ -15,6 +18,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <sys/attr.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 
 static int host_mib(const char *name, int *mib, size_t *count) {
@@ -103,6 +109,44 @@ static int host_timebase(uint32_t values[2]) {
     if (mach_timebase_info(&info) != KERN_SUCCESS) return -LINUX_EIO;
     values[0] = info.numer;
     values[1] = info.denom;
+    return 0;
+}
+
+static int host_file_volume(const GuestFdResource *file, DarwinFileVolume *volume) {
+    const ProxyFs *owner = darwin_file_owner(file);
+    if (!owner || (file->kind != GUEST_FILE_NATIVE && file->kind != GUEST_FILE_DIRECTORY))
+        return -LINUX_EOPNOTSUPP;
+    int fd = (int)file->handle;
+    struct attrlist list = {.bitmapcount = ATTR_BIT_MAP_COUNT,
+                            .volattr = ATTR_VOL_INFO | ATTR_VOL_MOUNTFLAGS | ATTR_VOL_CAPABILITIES};
+    DarwinVolumeAttributes native;
+    if (fgetattrlist(fd, &list, &native, sizeof(native), 0)) return -darwin_linux_errno(errno);
+    if (native.size != sizeof(native)) return -LINUX_EIO;
+    if (native.mount_flags & MNT_RDONLY) volume->mount_flags |= DARWIN_MNT_RDONLY;
+    if (owner->has_root_device) {
+        struct stat status;
+        if (fstat(fd, &status)) return -darwin_linux_errno(errno);
+        if ((uint64_t)status.st_dev == owner->root_device) volume->mount_flags |= DARWIN_MNT_ROOTFS;
+    }
+
+    list.volattr = 0;
+    list.forkattr = ATTR_CMNEXT_EXT_FLAGS;
+    unsigned char extended[sizeof(uint32_t) + sizeof(volume->extended_flags)];
+    if (fgetattrlist(fd, &list, extended, sizeof(extended), FSOPT_ATTR_CMN_EXTENDED))
+        return -darwin_linux_errno(errno);
+    uint32_t size;
+    memcpy(&size, extended, sizeof(size));
+    if (size != sizeof(extended)) return -LINUX_EIO;
+    uint64_t flags;
+    memcpy(&flags, extended + sizeof(size), sizeof(flags));
+    if (flags & EF_IS_SYNTHETIC) volume->extended_flags |= DARWIN_EF_IS_SYNTHETIC;
+
+    // The sealed bit applies only to files on the native read-only volume.
+    if (native.valid[VOL_CAPABILITIES_FORMAT] & VOL_CAP_FMT_SEALED) {
+        volume->volume_format_valid = DARWIN_VOL_CAP_FMT_SEALED;
+        if ((native.mount_flags & MNT_RDONLY) && (native.capabilities[VOL_CAPABILITIES_FORMAT] & VOL_CAP_FMT_SEALED))
+            volume->volume_format = DARWIN_VOL_CAP_FMT_SEALED;
+    }
     return 0;
 }
 
@@ -271,6 +315,7 @@ const DarwinHost darwin_guest_primitives = {
     .entropy = arc4random_buf,
     .register_signature = host_register_signature,
     .validate_library = host_validate_library,
+    .file_volume = host_file_volume,
     .root_device_status = darwin_guest_root_device_status,
     .map_shared_cache = darwin_shared_cache_map,
     .unlock_before_wait = darwin_guest_unlock_for_wait,

@@ -5,6 +5,26 @@
 #include <stdint.h>
 
 enum {
+    DARWIN_ATTR_VOL_INFO = 0x80000000u, DARWIN_ATTR_VOL_MOUNTFLAGS = 0x4000,
+    DARWIN_ATTR_VOL_CAPABILITIES = 0x20000, DARWIN_ATTR_CMNEXT_EXT_FLAGS = 0x200,
+    DARWIN_FSOPT_ATTR_CMN_EXTENDED = 0x20,
+    DARWIN_VOL_CAP_FMT_SEALED = 0x02000000, DARWIN_EF_IS_SYNTHETIC = 0x20,
+    DARWIN_MNT_RDONLY = 1, DARWIN_MNT_ROOTFS = 0x4000,
+};
+
+typedef struct {
+    uint16_t count, reserved;
+    uint32_t common, volume, directory, file, fork;
+} DarwinAttrList;
+
+typedef struct {
+    uint32_t size, mount_flags, capabilities[4], valid[4];
+} DarwinVolumeAttributes;
+
+_Static_assert(sizeof(DarwinAttrList) == 24, "Darwin attrlist layout");
+_Static_assert(sizeof(DarwinVolumeAttributes) == 40, "Darwin volume attribute layout");
+
+enum {
     DARWIN_O_ACCMODE = 3, DARWIN_O_NONBLOCK = 0x4, DARWIN_O_APPEND = 0x8,
     DARWIN_O_NOFOLLOW = 0x100, DARWIN_O_CREAT = 0x200, DARWIN_O_TRUNC = 0x400,
     DARWIN_O_EXCL = 0x800, DARWIN_O_EVTONLY = 0x8000, DARWIN_O_NOCTTY = 0x20000, DARWIN_O_DIRECTORY = 0x100000,
@@ -20,6 +40,7 @@ enum {
     DARWIN_KERN_SUCCESS = 0, DARWIN_KERN_INVALID_ADDRESS = 1,
     DARWIN_KERN_PROTECTION_FAILURE = 2, DARWIN_KERN_NO_SPACE = 3,
     DARWIN_KERN_INVALID_ARGUMENT = 4, DARWIN_KERN_FAILURE = 5, DARWIN_KERN_NOT_SUPPORTED = 46,
+    DARWIN_KERN_NO_ACCESS = 8,
     DARWIN_KERN_ALREADY_IN_SET = 11, DARWIN_KERN_NOT_IN_SET = 12,
     DARWIN_KERN_DENIED = 53, DARWIN_KERN_ABORTED = 14, DARWIN_KERN_INVALID_NAME = 15, DARWIN_KERN_INVALID_RIGHT = 17,
     DARWIN_KERN_ALREADY_WAITING = 30, DARWIN_KERN_TERMINATED = 37, DARWIN_KERN_OPERATION_TIMED_OUT = 49,
@@ -130,6 +151,7 @@ _Static_assert(sizeof(DarwinKevent) == 72, "Darwin kevent_qos record");
 
 enum {
     DARWIN_TASK_BOOTSTRAP_PORT = 4,
+    DARWIN_TASK_ACCESS_PORT = 9,
     DARWIN_SPAWN_SPECIAL_PORT = 0, DARWIN_SPAWN_WATCHPORT = 3, DARWIN_SPAWN_PORT_ACTION_MAX = 128,
 };
 
