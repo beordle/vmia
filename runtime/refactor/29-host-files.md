@@ -467,6 +467,22 @@ typedef struct {
 
 做了的（第 1、3、4 条；第 2 条随迁移第 1 步）：`exclusive_mounts` 和 `kernel_files_concurrent` 删掉，分发器只看挂载命名空间是否过期（`kernel_files_current`）；解析器进入挂载点（根、cwd、dirfd、路径分量、`..`、链接目标）、按打开文件问挂载点（`node_of`、`describe_file`）和问挂载点的 fallback 时都经 `kernel_files_may_use`（`core/fd/files.h`），不可并发的才在改动任何东西之前返回 `KERNEL_RESTART_EXCLUSIVE`；`tests/core/test_resolve.c` 的 `test_shared_calls` 逐条核对。overlayfs 不加锁（层的调用可能放开进程的锁、期间可能 fork），共享的状态都是原子的一步，对上层的改动本来就要经得起共用上层的别的进程（`overlayfs.h` 的 "Threads"），层必须可并发；indexfs 本来就无锁发布，是否可并发取决于来源（`kernel_indexfs_ops_of`：macOS 的 `proxy_fs` 一个 IPC 通道，用不可并发的那一组）；imagefs 的文件和来源标上。FUSE 没有标：条目缓存把 lookup 分两步交给打开的文件（`lookup` 再 `take_lookup`，两次拿锁），中间别的线程会把它拿走，变成 ESTALE。第 4 条字面上在这台 4 核虚拟机上做不到：原生的 `io.walk-mt` 每项只比 `io.walk` 快约 1.2 倍（宿主的 dcache 上互相争），所以门槛要的是 2 倍和原生倍数里较小的那个，再除以门槛的噪声余量 1.25（`workloads.GATE_SCALING`，`tests/perf/README.md`）。
 
+### 7.2b ripgrep：整条路径的快路先落在 Linux，读不再经中转缓冲
+
+`rg -uuu -c zqxjkvw /usr`（约 10 万个文件，4 个线程）在 worker 里一次搜索约 78 万次 `newfstatat`、27 万次 `fstat`，原生是 1 万次 `statx`、1 万次 `fstat`。三个原因，都已改：
+
+1. **深路径每层复核一次。** 宿主根是 REVALIDATE 的挂载，按节点走的解析器在每个分量上 `fstatat` 复核一次，`/usr/share/doc/x/f` 开一次要 5 次。按 2.6 做了 Linux 这一半：`KernelFsOps.open_whole`、`stat_whole`（`core/fs/fs.h`），解析器在 `KERNEL_PATH_WHOLE`（`openat`、`stat` 类调用）下把剩下的分量整个交给文件系统（`core/fd/files.c` 的 "Whole paths"），`dir_fs` 用 `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` 一次走完；`ENOENT`、`ENOTDIR` 是答案，别的（链接是 `ELOOP`）退回逐个分量。条件和 2.6 一致：调用者跳过搜索权限检查、剩下的分量没有 `.`、`..`、不经过挂载点、不进挂载点的 fallback（`vfs.etc` 只盖 `/etc`）；另加一条：只在 NONE、REVALIDATE 的挂载上用，TRUST、IMMUTABLE 上按节点走、dcache 命中时一次宿主调用都不要，更便宜，也让 dcache 留着条目。`tests/core/test_resolve.c` 的 `test_whole_paths` 用一个按 `openat2` 规则拒绝链接的 tmpfs 核对。
+2. **每个打开的文件三次 `fstat`。** `kernel_terminal_opened`、`atomic_position` 和读各自 `fstat` 一次去问文件是什么。`host/posix/host_file.c` 的 `file_kind` 问一次、记下，四处共用。
+3. **读经中转缓冲。** `read`、`pread` 先读进 64 KiB 的 malloc 缓冲再拷进 guest。`KernelFileOps.read_held`：读的时候不放开调用者的锁（普通文件的读不会久等，`pread` 一直如此），于是可以直接读进 guest 内存（`core/fd/file_io.c` 的 `guest_read_held`）。前提是后端让宿主直接写 guest 内存（`exec_plain_stores`：没有 `copy_out` 钩子、靠页保护看到对翻译过的代码页的写，x86-64 的 shadow 引擎是这样）；宿主的 `read` 碰到这种页返回 `EFAULT`，就退回中转缓冲，拷贝经过后端。顺带修了 `pread` 的中转路径绕过 `copy_out` 钩子直接 `memcpy` 进 guest 的问题（aarch64 的后端会留下旧翻译）。Windows 的 `ReadFile` 碰到不可写的页时会不会已经读走数据没核实，先不设 `read_held`。
+
+结果（这台 4 核虚拟机，各 3 轮）：搜索墙钟 1.78–1.83 s → 1.63–1.68 s（原生 1.29–1.32），系统态 CPU 1.19–1.31 s → 0.95–1.05 s（原生 0.79），`newfstatat` 78 万 → 10 万，`fstat` 27 万 → 9.5 万。
+
+还没做的，按收益排：
+
+- **链接。** `rg --files` 对约 1 万个链接 `statx`（跟随），整条路径在链接上 `ELOOP`，退回后从头逐个分量复核，每个 7–10 次调用；只列文件时 10 万次 `newfstatat` 几乎都是它，墙钟 0.22 s，原生 0.06 s。按 2.6：`ELOOP` 后先对父目录前缀整条走（拿到目录节点），只剩最后一个分量按规则查、跟随；链接目标里的 `..` 在规范路径上按字面处理（解析器的 `absolute` 本来就是不含链接的规范路径），不再 `describe`。
+- **macOS、Windows 的 `open_whole`、`stat_whole`**：`O_NOFOLLOW_ANY`、`NtCreateFile` 加核对最终路径，随迁移第 2、3 步。
+- **guest 的 `fstat` 每次一个 `getxattrat`**（属主记录）：属主缓存按 (dev, ino) 记下"没有记录"。
+
 ### 7.3 怎么量
 
 - `tests/perf`（`bench.py`）里文件系统的用例：`io.small-files`（建、stat、开、删）、`io.walk`、`io.walk-mt`（查名字是否在一个进程里串行）、`io.walk-overlay`（根是 overlay）、`io.walk-image`（不可变的根）、`io.read`、`io.write`，以及 `app.git`、`app.compile`、`app.sqlite`、`app.python`；新加 `io.lock`（4.1）。每一步前后在 Linux 上跑这些，`bench.py gate` 对 `baseline/linux-x86_64.json`。

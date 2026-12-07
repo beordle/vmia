@@ -126,6 +126,10 @@ typedef struct {
     KernelStat status;
     const char *rest;         // relative to node; points into buffer
     int trailing_slash;       // the path ended in "/": it must name a directory
+    // rest is the whole rest of the path, for KernelFsOps.open_whole and stat_whole
+    // (KERNEL_PATH_WHOLE): it may hold links, which only core/ may follow, so no other operation
+    // is given it.
+    int whole;
     char buffer[KERNEL_PATH_MAX];
 } KernelPath;
 
@@ -138,6 +142,11 @@ enum {
     // The call works on the last component's name in its directory (mkdir, unlink, rename, link's
     // new name, symlink, mknod): a link there is never followed, even before a trailing slash.
     KERNEL_PATH_ENTRY = 4,
+    // The caller opens the path, making nothing, or stats it: where it can, the walk leaves the
+    // components after where it is to the file system to walk in one call (KernelPath.whole,
+    // KernelFsOps.open_whole and stat_whole). A result of KERNEL_FS_WALK from either, or any
+    // error but ENOENT and ENOTDIR, sends the caller to resolve the path again without it.
+    KERNEL_PATH_WHOLE = 8,
 };
 
 // ---- Calls that hold the tables only for reading ------------------------------------------------
