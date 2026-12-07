@@ -255,7 +255,11 @@ static int start_member(Member *member, const char *worker, int broker, int fds[
 }
 
 static void request_member(int control, const char *worker, int broker, Member *members, int *stop, InstanceJobs *jobs) {
-    DarwinInstanceFrameRequest packet = {0};
+    union {
+        DarwinInstanceRequest request;
+        DarwinInstanceFrameRequest frame;
+        DarwinInstancePointerRequest pointer;
+    } packet = {0};
     int fds[START_FDS];
     size_t count;
     ssize_t size = ipc_receive(control, &packet, sizeof(packet), fds, START_FDS, &count, MSG_DONTWAIT);
@@ -268,12 +272,18 @@ static void request_member(int control, const char *worker, int broker, Member *
     }
     DarwinInstanceRequest request = packet.request;
     if (size == sizeof(packet) && request.magic == DARWIN_INSTANCE_MAGIC &&
-        request.operation == DARWIN_INSTANCE_DISPLAY_FRAME && count == 1 && !request.options && !packet.reserved) {
+        request.operation == DARWIN_INSTANCE_DISPLAY_FRAME && count == 1 && !request.options && !packet.frame.reserved) {
         DarwinInstanceFrame frame = {0};
         int file;
-        frame.error = instance_jobs_display_frame(jobs, packet.previous, &frame, &file);
+        frame.error = instance_jobs_display_frame(jobs, packet.frame.previous, &frame, &file);
         ipc_send(fds[0], &frame, sizeof(frame), &file, file >= 0 ? 1 : 0, MSG_DONTWAIT);
         if (file >= 0) close(file);
+        close(fds[0]);
+        return;
+    }
+    if (size == sizeof(packet.pointer) && request.magic == DARWIN_INSTANCE_MAGIC &&
+        request.operation == DARWIN_INSTANCE_POINTER && count == 1 && !request.options) {
+        instance_jobs_pointer(jobs, packet.pointer.x, packet.pointer.y, packet.pointer.buttons);
         close(fds[0]);
         return;
     }

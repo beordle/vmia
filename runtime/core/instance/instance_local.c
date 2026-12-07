@@ -92,7 +92,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .fifos = &shared->fifos, .fifo_inodes = &kernel_tmpfs_fifo_inodes,
                      .pipe_payloads = &shared->pipe_payloads, .inet_sockets = &shared->inet_sockets,
                      .camera = &shared->camera, .uevents = &shared->uevents,
-                     .darwin_scanout = &shared->darwin_scanout,
+                     .darwin_scanout = &shared->darwin_scanout, .darwin_pointer = &shared->darwin_pointer,
                      .netlink = &shared->netlink},
         .shared = shared,
         .dns_map = {.apply = local_dns_map}};
