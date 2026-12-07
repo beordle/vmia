@@ -270,8 +270,11 @@ static int verify_receive_backup(void) {
 static int fill_remote_queue(int ready, int proceed) {
     mach_port_array_t ports;
     mach_msg_type_number_t count;
-    if (mach_ports_lookup(mach_task_self(), &ports, &count) || !count || !MACH_PORT_VALID(ports[0])) return 1;
+    mach_port_t task = mach_task_self();
+    if (mach_ports_lookup(task, &ports, &count) || !count || !MACH_PORT_VALID(ports[0])) return 1;
     mach_port_t port = ports[0];
+    if (mach_port_insert_right(task, port, port, MACH_MSG_TYPE_COPY_SEND) ||
+        mach_port_deallocate(task, port)) return 1;
     char byte;
     if (send_port_value(port, 0) || write(ready, "s", 1) != 1 || read(proceed, &byte, 1) != 1) return 2;
     for (unsigned i = 1; i <= KERNEL_CHANNEL_SLOTS; ++i)
