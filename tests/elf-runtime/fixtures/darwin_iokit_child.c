@@ -1,5 +1,6 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <IOSurface/IOSurface.h>
 #include <mach/mach.h>
 #include <string.h>
 #include <unistd.h>
@@ -43,6 +44,20 @@ static int verify_properties(io_registry_entry_t root, io_registry_entry_t resou
            IORegistryEntrySearchCFProperty(resources, kIOServicePlane, CFSTR("VMIAAbsentProperty"), NULL, options);
 }
 
+static int verify_surface_service(mach_port_t main_port) {
+    io_service_t service = IOServiceGetMatchingService(main_port, IOServiceNameMatching("IOSurfaceRoot"));
+    if (!service || !IOObjectConformsTo(service, "IOSurfaceRoot")) return 1;
+    io_connect_t first = IO_OBJECT_NULL, second = IO_OBJECT_NULL, invalid = IO_OBJECT_NULL;
+    if (IOServiceOpen(service, mach_task_self(), 1, &invalid) != kIOReturnUnsupported || invalid ||
+        IOServiceOpen(service, mach_task_self(), 0, &first) || !first ||
+        IOServiceOpen(service, mach_task_self(), 0, &second) || !second || first == second ||
+        IOServiceClose(first) || IOServiceClose(second) || IOObjectRelease(service)) return 1;
+    return IOSurfaceGetPropertyMaximum(kIOSurfaceWidth) != 16384 ||
+           IOSurfaceGetPropertyMaximum(kIOSurfaceBytesPerRow) != 32768 ||
+           IOSurfaceGetPropertyAlignment(kIOSurfaceBytesPerRow) != 128 ||
+           IOSurfaceGetPropertyAlignment(kIOSurfacePlaneOffset) != (size_t)vm_page_size;
+}
+
 int main(void) {
     mach_port_t main_port;
     if (IOMainPort(MACH_PORT_NULL, &main_port) || !main_port) return 1;
@@ -81,6 +96,7 @@ int main(void) {
     if (!resource_match) return 9;
     CFDictionarySetValue(resource_match, CFSTR("IOResourceMatch"), CFSTR("VMIAAbsentResource"));
     if (IOServiceGetMatchingService(main_port, resource_match)) return 9;
+    if (verify_surface_service(main_port)) return 11;
     if (IOObjectRelease(root) || IOObjectRelease(platform) || IOObjectRelease(path_entry) ||
         mach_port_deallocate(mach_task_self(), main_port)) return 10;
 

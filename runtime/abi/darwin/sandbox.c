@@ -11,6 +11,7 @@ enum {
     BYTE_CLASS = 0x0b, CONCAT = 0x0f,
     LITERAL_BASE = 0x40, ALTERNATIVE_BASE = 0x80, MAX_PATTERN_DEPTH = 16,
     SYSTEM_ATTRIBUTE = 26, APPLE_INTERNAL = 0, VNODE_TYPE = 29, LAST_VNODE_TYPE = 7,
+    IOKIT_ENTRY_CLASS = 17, IOKIT_CONNECTION = 19,
     DISABLE_CALLOUTS = 1,
 };
 
@@ -279,7 +280,7 @@ static int apple_internal_filter(const uint8_t *node) {
 
 int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsigned schema) {
     enum { STORAGE_CLASS_MAP = 193, OPERATIONS = 195, MACH_RULE = 1, PATH_RULE = 2, CREATE_RULE = 4,
-           SHM_RULE = 8, FSCTL_RULE = 16 };
+           SHM_RULE = 8, FSCTL_RULE = 16, IO_OPEN_RULE = 32 };
     if (schema != DARWIN_SANDBOX_MACOS_25A362 || !profile->bytes || profile->operations != OPERATIONS)
         return -LINUX_EOPNOTSUPP;
     uint8_t required[OPERATIONS] = {
@@ -296,6 +297,9 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         [DARWIN_SANDBOX_FILE_WRITE_MODE] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_OWNER] = PATH_RULE,
         [DARWIN_SANDBOX_FILE_WRITE_TIMES] = PATH_RULE,
+        // The compiler folds the IOKit open family into the user-client operation.
+        [DARWIN_SANDBOX_IO_OPEN] = IO_OPEN_RULE,
+        [DARWIN_SANDBOX_IO_OPEN_USER_CLIENT] = IO_OPEN_RULE,
         // The compiler incorporates both family rules into each descendant operation.
         [DARWIN_SANDBOX_SHM] = SHM_RULE,
         [DARWIN_SANDBOX_SHM_READ] = SHM_RULE,
@@ -326,7 +330,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         const uint8_t *node = profile->bytes + profile->nodes + i * NODE_SIZE;
         if (node[0] == TERMINAL) {
             if (terminal_decision(node) >= 0)
-                coverage[i] = MACH_RULE | PATH_RULE | CREATE_RULE | SHM_RULE | FSCTL_RULE;
+                coverage[i] = MACH_RULE | PATH_RULE | CREATE_RULE | SHM_RULE | FSCTL_RULE | IO_OPEN_RULE;
             continue;
         }
         unsigned yes = read16(node + 4), no = read16(node + 6);
@@ -346,10 +350,12 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         }
         int path = node[1] == DARWIN_SANDBOX_PATH;
         int posix = node[1] == DARWIN_SANDBOX_POSIX_NAME;
-        if (!path && !posix && !darwin_sandbox_is_name_filter(node[1])) continue;
+        int iokit = node[1] == IOKIT_ENTRY_CLASS || node[1] == IOKIT_CONNECTION;
+        if (!path && !posix && !iokit && !darwin_sandbox_is_name_filter(node[1])) continue;
         const PatternInput empty = {.bytes = (const uint8_t *)"", .case_insensitive = path};
         if (check_pattern(profile, node, &empty) >= 0)
-            coverage[i] = (path ? PATH_RULE | CREATE_RULE : posix ? SHM_RULE : MACH_RULE) & coverage[yes] & coverage[no];
+            coverage[i] = (path ? PATH_RULE | CREATE_RULE : posix ? SHM_RULE : iokit ? IO_OPEN_RULE : MACH_RULE) &
+                          coverage[yes] & coverage[no];
     }
     int result = 0;
     for (unsigned i = 0; i < profile->operations; ++i) {
@@ -363,8 +369,18 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
     return result;
 }
 
-static int sandbox_pattern_decision(const DarwinSandboxProfile *profile, unsigned operation,
-                                    unsigned filter, const PatternInput *input, unsigned selector) {
+static int matches_iokit_classes(const DarwinSandboxProfile *profile, const uint8_t *node,
+                                const char *const *classes) {
+    for (; *classes; ++classes) {
+        const PatternInput input = {(const uint8_t *)*classes, strlen(*classes), 0};
+        int result = check_pattern(profile, node, &input);
+        if (result) return result;
+    }
+    return 0;
+}
+
+static int sandbox_pattern_decision(const DarwinSandboxProfile *profile, unsigned operation, unsigned filter,
+                                    const PatternInput *input, unsigned selector, const DarwinSandboxIOClient *client) {
     if (!profile->bytes || operation >= profile->operations) return -LINUX_EINVAL;
     unsigned index = read16(profile->bytes + HEADER_SIZE + operation * 2);
     for (unsigned steps = 0; steps < profile->node_count; ++steps) {
@@ -373,6 +389,11 @@ static int sandbox_pattern_decision(const DarwinSandboxProfile *profile, unsigne
         int match;
         if (apple_internal_filter(node)) {
             match = 0;
+        } else if (client) {
+            if (node[1] != IOKIT_ENTRY_CLASS && node[1] != IOKIT_CONNECTION) return -LINUX_EOPNOTSUPP;
+            match = matches_iokit_classes(profile, node, client->client_classes);
+            if (!match && node[1] == IOKIT_CONNECTION)
+                match = matches_iokit_classes(profile, node, client->service_classes);
         } else if (filter == DARWIN_SANDBOX_FSCTL_COMMAND) {
             if (node[1] != filter) return -LINUX_EOPNOTSUPP;
             match = read16(node + 2) == selector;
@@ -399,7 +420,11 @@ static int sandbox_pattern_decision(const DarwinSandboxProfile *profile, unsigne
 int darwin_sandbox_fsctl_decision(const DarwinSandboxProfile *profile, uint32_t command) {
     // The compiler retains the command group and number, independent of size or direction.
     return sandbox_pattern_decision(profile, DARWIN_SANDBOX_SYSTEM_FSCTL, DARWIN_SANDBOX_FSCTL_COMMAND,
-                                    NULL, command & 0xffffu);
+                                    NULL, command & 0xffffu, NULL);
+}
+
+int darwin_sandbox_iokit_open_decision(const DarwinSandboxProfile *profile, const DarwinSandboxIOClient *client) {
+    return sandbox_pattern_decision(profile, DARWIN_SANDBOX_IO_OPEN_USER_CLIENT, 0, NULL, 0, client);
 }
 
 int darwin_sandbox_name_decision(const DarwinSandboxProfile *profile, unsigned operation,
@@ -407,7 +432,7 @@ int darwin_sandbox_name_decision(const DarwinSandboxProfile *profile, unsigned o
     if (filter != DARWIN_SANDBOX_NO_FILTER && filter != DARWIN_SANDBOX_POSIX_NAME &&
         !darwin_sandbox_is_name_filter(filter)) return -LINUX_EINVAL;
     const PatternInput input = {(const uint8_t *)name, strlen(name), 0};
-    return sandbox_pattern_decision(profile, operation, filter, &input, 0);
+    return sandbox_pattern_decision(profile, operation, filter, &input, 0, NULL);
 }
 
 static int path_decision(const DarwinSandboxProfile *profile, unsigned operation,
@@ -415,12 +440,12 @@ static int path_decision(const DarwinSandboxProfile *profile, unsigned operation
     if (!profile->bytes || operation >= profile->operations) return -LINUX_EINVAL;
     const uint8_t *entry = operation_entry(profile, operation);
     if (entry[0] == TERMINAL) return terminal_decision(entry);
-    if (!path) return sandbox_pattern_decision(profile, operation, DARWIN_SANDBOX_PATH, NULL, vnode_type);
+    if (!path) return sandbox_pattern_decision(profile, operation, DARWIN_SANDBOX_PATH, NULL, vnode_type, NULL);
     if (path[0] != '/') return -LINUX_EINVAL;
     const PatternInput input = {(const uint8_t *)path, strlen(path), 1};
     for (size_t i = 0; i < input.length; ++i)
         if (input.bytes[i] & 0x80) return -LINUX_EOPNOTSUPP;
-    return sandbox_pattern_decision(profile, operation, DARWIN_SANDBOX_PATH, &input, vnode_type);
+    return sandbox_pattern_decision(profile, operation, DARWIN_SANDBOX_PATH, &input, vnode_type, NULL);
 }
 
 int darwin_sandbox_path_decision(const DarwinSandboxProfile *profile, unsigned operation, const char *path) {

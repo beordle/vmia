@@ -43,7 +43,7 @@ int darwin_iokit_match(const uint8_t *bytes, size_t size, DarwinIOMatch *match) 
     memcpy(&signature, bytes, 4);
     memcpy(&dictionary, bytes + 4, 4);
     uint32_t count = dictionary & LENGTH;
-    if (signature != SIGNATURE || (dictionary & ~LENGTH) != (END | DICTIONARY) || !count || count > 2) return 0;
+    if (signature != SIGNATURE || (dictionary & ~LENGTH) != (END | DICTIONARY) || !count || count > 3) return 0;
     bytes += 8;
     size -= 8;
     *match = (DarwinIOMatch){0};
@@ -56,6 +56,7 @@ int darwin_iokit_match(const uint8_t *bytes, size_t size, DarwinIOMatch *match) 
         char *output;
         if (!strcmp(key, "IOProviderClass")) output = match->provider_class;
         else if (!strcmp(key, "IOResourceMatch")) output = match->resource;
+        else if (!strcmp(key, "IONameMatch")) output = match->name;
         else return 0;
         if (*output) return 0;
         const uint8_t *value = read_binary(&bytes, &size, &tag);
