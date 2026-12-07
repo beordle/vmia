@@ -735,18 +735,17 @@ static void release_vfork_chain(void *saved, KernelVforkChild *child) {
 }
 
 // In a fork child: the parent's other threads are not in this process (Linux's fork copies the
-// calling thread alone). What the worker and the engine kept for them goes, as their own host
-// threads would have let it go as they ended (thread_main); the main thread's record is the
-// worker's own (worker.main_thread). After kernel_seccomp_after_fork, which has let go of their
-// filters; the process's list keeps only `task`, when it is on it (a vfork child's is not).
-static void forget_other_threads(KernelTask *task) {
-    KernelTask *other = worker.process.tasks;
-    worker.process.tasks = NULL;
+// calling thread alone). What the worker and the engine kept for those on `*tasks` goes, as their
+// own host threads would have let it go as they ended (thread_main); the main thread's record is
+// the worker's own (worker.main_thread). The list keeps only `keep`, when it is on it.
+static void forget_threads(KernelTask **tasks, const KernelTask *keep) {
+    KernelTask *other = *tasks;
+    *tasks = NULL;
     for (KernelTask *next; other; other = next) {
         next = other->next_task;
-        if (other == task) {
-            task->next_task = NULL;
-            worker.process.tasks = task;
+        if (other == keep) {
+            other->next_task = NULL;
+            *tasks = other;
             continue;
         }
         WorkerThread *thread = task_thread(other);
@@ -769,7 +768,8 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     guest_fd_table_after_fork(&worker.files);
     // What the other threads' sleeping waits held would keep their descriptions open here.
     kernel_epoll_forked(host_events_registry());
-    // The vfork children of the other threads are not in this process: their descriptors go.
+    // The vfork children of the other threads are not in this process: they go, their descriptors
+    // and their parents' saved state with them (kernel_vfork_abandon, as darwin_guest.c's fork).
     // This thread's own (the chain it runs) become this process (kernel_vfork_become).
     pid_t parent_thread = (pid_t)task_thread(task)->guest.tid;
     for (WorkerVfork **link = &running_vforks; *link;) {
@@ -779,10 +779,10 @@ static void become_child_process(KernelTask *task, int32_t pid) {
             continue;
         }
         *link = other->next_running;
-        kernel_signal_unshare_actions(&other->child.process);
+        // The thread that runs it is on its process's list (kernel_vfork_start), not this one's.
+        forget_threads(&other->child.process.tasks, NULL);
         guest_fd_table_after_fork(&other->child.files);
-        kernel_files_release(&other->child.kernel_files);
-        guest_fd_table_close_all(&other->child.files);
+        if (kernel_vfork_abandon(&other->child)) free(other); // else a signalfd still names it
     }
     task_thread(task)->guest.tid = (uint32_t)gettid();
     worker.live_threads = 1;
@@ -793,7 +793,7 @@ static void become_child_process(KernelTask *task, int32_t pid) {
         kernel_files_move(&worker.kernel_files, &child->kernel_files);
     }
     kernel_seccomp_after_fork(&worker.process, task);
-    forget_other_threads(task);
+    forget_threads(&worker.process.tasks, task); // after their filters went: a vfork child's task is not on it
     kernel_vfork_become(task, &worker.process, release_vfork_chain);
     kernel_task_alone(task);
     linux_broker_watch(); // the watch it inherited names its parent
