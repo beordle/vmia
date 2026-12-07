@@ -528,7 +528,7 @@ static int64_t epoll_control(KernelTask *task, const GuestHost *host,
         memcpy(&event.flags, source, sizeof(event.flags));
         memcpy(&event.data, source + data_offset, sizeof(event.data));
     }
-    return host->events->control((int)(uint32_t)args[0], operation, (int)(uint32_t)args[2], event);
+    return host->events->control(host->files, (int)(uint32_t)args[0], operation, (int)(uint32_t)args[2], event);
 }
 
 typedef enum { WAIT_TIMESPEC = 1, WAIT_TIMEVAL = 1000 } WaitTimeoutFormat;
@@ -593,7 +593,7 @@ static int64_t epoll_wait_guest(KernelTask *task, const GuestHost *host, const u
     GuestFdEvent *events = (size_t)limit <= 64 ? stack_events : kernel_call_alloc((size_t)limit * sizeof(*events));
     if (!events) return -LINUX_ENOMEM;
     if (set_mask) kernel_signal_wait_mask_begin(task, mask);
-    int64_t count = host->events->wait((int)(uint32_t)args[0], events, (size_t)limit, deadline_ns);
+    int64_t count = host->events->wait(host->files, (int)(uint32_t)args[0], events, (size_t)limit, deadline_ns);
     if (set_mask) kernel_signal_wait_mask_end(task, count);
     if (count <= 0) {
         if (events != stack_events) kernel_call_free(events);
@@ -655,7 +655,7 @@ static int64_t poll_guest(KernelTask *task, const GuestHost *host,
     }
     int update_timeout = timeout_address && remaining > 0;
     if (set_mask) kernel_signal_wait_mask_begin(task, sigmask);
-    int64_t result = host->events->poll(fds, count, &remaining);
+    int64_t result = host->events->poll(host->files, fds, count, &remaining);
     if (set_mask) kernel_signal_wait_mask_end(task, result);
     if (result >= 0 && bytes) {
         // Only revents needs write access. Earlier entries stay written if a later store faults.
@@ -714,7 +714,7 @@ static int64_t select_fds(KernelTask *task, const GuestHost *host, const uint64_
     }
 
     if (mask) kernel_signal_wait_mask_begin(task, *mask);
-    int64_t result = host->events->poll(fds, count, remaining_ns);
+    int64_t result = host->events->poll(host->files, fds, count, remaining_ns);
     if (mask) kernel_signal_wait_mask_end(task, result);
     if (result < 0) {
         if (fds != stack_fds) kernel_call_free(fds);
@@ -796,9 +796,9 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task, const GuestHost *ho
     case 40: return (GuestSyscallResult){.value = operate(task, host, GUEST_MOUNT, args)};
     case 17: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETCWD, args)};
     case 19: return (GuestSyscallResult){.value = host->events && host->events->counter
-        ? host->events->counter((uint32_t)args[0], (uint32_t)args[1]) : -LINUX_ENOSYS};
+        ? host->events->counter(host->files, (uint32_t)args[0], (uint32_t)args[1]) : -LINUX_ENOSYS};
     case 20: return (GuestSyscallResult){.value = host->events && host->events->create
-        ? host->events->create((uint32_t)args[0]) : -LINUX_ENOSYS};
+        ? host->events->create(host->files, (uint32_t)args[0]) : -LINUX_ENOSYS};
     case 21: return (GuestSyscallResult){.value = epoll_control(task, host, args, 8)};
     case 22: return (GuestSyscallResult){.value = epoll_wait_guest(task, host, args, 8, EPOLL_PWAIT)};
     case 23: return (GuestSyscallResult){.value = guest_fd_dup(host->files, (int)(uint32_t)args[0], 0, 0)};
@@ -1223,7 +1223,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 213:
         if (!host->events || !host->events->create) return (GuestSyscallResult){.value = -LINUX_ENOSYS};
         if ((int)(uint32_t)args[0] <= 0) return (GuestSyscallResult){.value = -LINUX_EINVAL};
-        return (GuestSyscallResult){.value = host->events->create(0)};
+        return (GuestSyscallResult){.value = host->events->create(host->files, 0)};
     case 217: return (GuestSyscallResult){.value = operate(task, host, GUEST_GETDENTS,
         (const uint64_t[6]){args[0], args[1], args[2]})};
     case 218: return (GuestSyscallResult){.value = set_tid_address(task, host, args)};
@@ -1269,16 +1269,16 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task, const GuestHost *hos
     case 282: return (GuestSyscallResult){.value = signalfd_guest(task, host, args, 0)};
     case 283: return (GuestSyscallResult){.value = operate(task, host, GUEST_TIMERFD_CREATE, args)};
     case 284: return (GuestSyscallResult){.value = host->events && host->events->counter
-        ? host->events->counter((uint32_t)args[0], 0) : -LINUX_ENOSYS};
+        ? host->events->counter(host->files, (uint32_t)args[0], 0) : -LINUX_ENOSYS};
     case 285: return (GuestSyscallResult){.value = operate(task, host, GUEST_FALLOCATE, args)};
     case 286: return (GuestSyscallResult){.value = operate(task, host, GUEST_TIMERFD_SET, args)};
     case 287: return (GuestSyscallResult){.value = operate(task, host, GUEST_TIMERFD_GET, args)};
     case 288: return (GuestSyscallResult){.value = operate(task, host, GUEST_ACCEPT4, args)};
     case 289: return (GuestSyscallResult){.value = signalfd_guest(task, host, args, 1)};
     case 290: return (GuestSyscallResult){.value = host->events && host->events->counter
-        ? host->events->counter((uint32_t)args[0], (uint32_t)args[1]) : -LINUX_ENOSYS};
+        ? host->events->counter(host->files, (uint32_t)args[0], (uint32_t)args[1]) : -LINUX_ENOSYS};
     case 291: return (GuestSyscallResult){.value = host->events && host->events->create
-        ? host->events->create((uint32_t)args[0]) : -LINUX_ENOSYS};
+        ? host->events->create(host->files, (uint32_t)args[0]) : -LINUX_ENOSYS};
     case 292: return (GuestSyscallResult){.value = dup3_guest(host->files, args)};
     case 293: return (GuestSyscallResult){.value = operate(task, host, GUEST_PIPE, args)};
     case 294: return (GuestSyscallResult){.value = inotify_init_guest(host, (uint32_t)args[0])};

@@ -790,10 +790,6 @@ static int64_t start_inline_vfork(DarwinThread *state, GuestContext *regs, const
         return error;
     }
     state_save->child.host.operation = darwin_inline_child_operation;
-    // The event registry is bound to the worker's FD table. A child with a
-    // private table runs its file syscalls through core's descriptor view.
-    if (state_save->child.host.files != darwin_guest_host_of(parent)->files)
-        state_save->child.host.events = NULL;
     task->process->pid = task->tid = pid;
     if (request->stack) parent->abi->set_stack_pointer(regs, request->stack);
     if (request->flags & KERNEL_CLONE_SETTLS) state->arch.tls = request->tls;
