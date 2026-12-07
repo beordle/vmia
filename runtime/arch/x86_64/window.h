@@ -33,6 +33,12 @@
 // GS points to outside the mode.
 void x86_window_load_thread_state(X86Emit *e, unsigned reg);
 
+// Whether the mode addresses guest memory by adding a delta in a borrowed register (a chunked
+// window's chunk's, a slot window's base) rather than with a gs: prefix.
+static inline int x86_window_by_delta(const X86Emit *e) {
+    return e->window == X86_WINDOW_CHUNKED || e->window == X86_WINDOW_SLOT;
+}
+
 // reg = the guest's stack pointer + disp, from RSP (reg is not RSP); touches no flags.
 void x86_window_guest_rsp(X86Emit *e, unsigned reg, int32_t disp);
 
@@ -46,6 +52,8 @@ void x86_window_to_host(X86Emit *e, unsigned reg, unsigned scratch);
 // A chunked window's tables (arch/window.h), which GS points to: r = the delta of the chunk of the
 // address in r (r is not RSP), from the delta table, or with `reverse` from the reverse table (r a
 // host address). Touches no flags; a guest address no chunk has faults in the table's guard.
+// X86_WINDOW_SLOT has one delta for every address: the base at gs:[window_slot] (its negation with
+// `reverse`), and no index.
 void x86_window_chunk_delta(X86Emit *e, unsigned r, int reverse);
 // The same in its two steps: r = the chunk (its index in the table), then r = the table's entry,
 // the instruction that may fault.

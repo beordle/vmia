@@ -77,9 +77,19 @@ int windows_memory_untouched(uint64_t start, uint64_t size, unsigned char *map);
 // New guest memory for the loader, where core/mm/mm.h's layout puts it given what `memory` holds
 // (mm_place_with; `hint`: MM_ARENA_PROGRAMS for the program, 0 for the rest), skipping address
 // space that is not free. VirtualAlloc's `type` and `protection`, and its result; the
-// reservation spans whole units of the allocation granularity.
+// reservation spans whole units of the allocation granularity. The result is a guest address:
+// in a guest window (window_memory.h) the memory is in the window's arena, and the caller reaches
+// it through guest_memory_data.
 void *windows_guest_alloc(const GuestMemory *memory, uint64_t hint, size_t size, unsigned long type,
                           unsigned long protection);
+// Gives back what windows_guest_alloc reserved at guest address `guest`, `size` bytes of it.
+void windows_guest_free(void *guest, size_t size);
+// A fork child's reservation of [base, base + size) at the parent's guest addresses, as
+// windows_guest_alloc's are (in a guest window, of its placeholders). 0, or -LINUX_EEXIST.
+int windows_reserve_at(uint64_t base, uint64_t size);
+// `size` bytes into guest memory at `guest`, which the guest's mappings hold (piece by piece in a
+// guest window).
+void windows_copy_to_guest(uint64_t guest, const void *bytes, uint64_t size);
 
 // mmap(2) of anonymous memory with Linux's x86-64 argument order; -LINUX_ENODEV for a file, which
 // the caller maps with windows_mmap_file. Returns the address or a negative Linux errno.
@@ -130,8 +140,8 @@ int windows_allocations_adopt(const WindowsAllocationRecord *list, size_t count,
 // program takes over.
 void windows_allocations_keep(WindowsAllocation **allocations, uint64_t start, uint64_t size);
 
-// The host reservation (VirtualAlloc's allocation) that holds `address`, as {base, size}.
-// Returns 0 when the address is free.
+// The host reservation (VirtualAlloc's allocation) that holds `address`, as {base, size}, in guest
+// addresses. Returns 0 when the address is free.
 int windows_reservation_of(uint64_t address, uint64_t reservation[2]);
 
 // Commits [start, start + size) with `protection` (PAGE_*) and sets that protection on pages
