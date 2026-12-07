@@ -107,6 +107,12 @@ typedef struct {
 _Static_assert(sizeof(DarwinProcUniqueInfo) == 56, "Darwin proc unique identifier info");
 
 typedef struct {
+    uint64_t id[2], reserved[3];
+} DarwinProcCoalitionInfo;
+
+_Static_assert(sizeof(DarwinProcCoalitionInfo) == 40, "Darwin proc coalition info");
+
+typedef struct {
     uint32_t flags, status, exit_status, pid, parent_pid;
     uint32_t uid, gid, real_uid, real_gid, saved_uid, saved_gid, reserved;
     char comm[16], name[32];

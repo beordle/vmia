@@ -42,7 +42,7 @@ extern int sandbox_check(pid_t pid, const char *operation, int filter, ...);
 extern int __mac_syscall(const char *policy, int call, void *request);
 
 // The public Mach headers omit TASK_ACCESS_PORT.
-enum { TASK_ACCESS_PORT_SELECTOR = 9, PROC_PID_BSD_WITH_UNIQUE_ID = 18 };
+enum { TASK_ACCESS_PORT_SELECTOR = 9, PROC_PID_BSD_WITH_UNIQUE_ID = 18, PROC_PID_COALITION_INFO = 20 };
 
 static int verify_guarded_descriptors(void) {
     const uint64_t guard = 121, wrong = 122;
@@ -311,6 +311,16 @@ static int verify_peer_process(pid_t pid, const audit_token_t *audit) {
     if (proc_pidinfo(getpid(), PROC_PID_BSD_WITH_UNIQUE_ID, 0, &own, sizeof(own)) != sizeof(own) ||
         proc_pidinfo(pid, PROC_PID_BSD_WITH_UNIQUE_ID, 0, &peer, sizeof(peer)) != sizeof(peer) ||
         proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &short_info, sizeof(short_info)) != sizeof(short_info))
+        return 1;
+    DarwinProcCoalitionInfo own_coalitions, peer_coalitions;
+    memset(&peer_coalitions, 0xff, sizeof(peer_coalitions));
+    static const uint64_t reserved[3];
+    if (proc_pidinfo(getpid(), PROC_PID_COALITION_INFO, 0, &own_coalitions, sizeof(own_coalitions)) !=
+            sizeof(own_coalitions) ||
+        proc_pidinfo(pid, PROC_PID_COALITION_INFO, 1, &peer_coalitions, sizeof(peer_coalitions)) !=
+            sizeof(peer_coalitions) ||
+        memcmp(own_coalitions.id, peer_coalitions.id, sizeof(peer_coalitions.id)) ||
+        memcmp(peer_coalitions.reserved, reserved, sizeof(reserved)))
         return 1;
     static const uint8_t no_uuid[16];
     audit_token_t stale = *audit;

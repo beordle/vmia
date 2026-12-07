@@ -2300,7 +2300,7 @@ static int darwin_task_info(KernelTask *task, uint64_t address, uint32_t local, 
 
 static int64_t darwin_proc_info(KernelTask *task, const GuestHost *host, const uint64_t args[6]) {
     enum { PIDINFO = 2, SETCONTROL = 5, DIRTYCONTROL = 8, SELFSET_THREADNAME = 2, THREAD_NAME_MAX = 64,
-           BSD_INFO = 3, BSD_SHORT = 13, UNIQUE_ID = 17, BSD_UNIQUE = 18,
+           BSD_INFO = 3, BSD_SHORT = 13, UNIQUE_ID = 17, BSD_UNIQUE = 18, COALITION_INFO = 20,
            LP64 = 0x10, INEXIT = 4, EXECED = 0x4000,
            RUNNING = 2, STOPPED = 4, ZOMBIE = 5 };
     if (args[0] == DIRTYCONTROL)
@@ -2322,6 +2322,7 @@ static int64_t darwin_proc_info(KernelTask *task, const GuestHost *host, const u
     case BSD_SHORT: size = sizeof(DarwinProcBsdShortInfo); break;
     case UNIQUE_ID: size = sizeof(DarwinProcUniqueInfo); break;
     case BSD_UNIQUE: size = sizeof(DarwinProcBsdUniqueInfo); break;
+    case COALITION_INFO: size = sizeof(DarwinProcCoalitionInfo); break;
     default: return -LINUX_ENOSYS;
     }
     if (args[5] < size) return -LINUX_ENOMEM;
@@ -2333,13 +2334,21 @@ static int64_t darwin_proc_info(KernelTask *task, const GuestHost *host, const u
     KernelPidRecord record = {.id = visible, .state = KERNEL_PID_RUNNING, .cred = *caller};
     if (table) {
         const KernelCredentials *same_user = !self && (args[2] == BSD_INFO || args[2] == BSD_UNIQUE) ? caller : NULL;
-        int error = kernel_ptable_visible_process(table, task->process->pid, visible, args[3] != 0, same_user, &record);
+        int include_zombie = args[2] != COALITION_INFO && args[3] != 0;
+        int error = kernel_ptable_visible_process(table, task->process->pid, visible, include_zombie, same_user, &record);
         if (error) return error;
     } else if (self) {
         record.identity = (uint32_t)task->process->pid;
         memcpy(record.darwin_executable_uuid, task->process->darwin.executable_uuid, sizeof(record.darwin_executable_uuid));
     } else {
         return -LINUX_ESRCH;
+    }
+    if (args[2] == COALITION_INFO) {
+        DarwinProcCoalitionInfo info = {0};
+        _Static_assert(sizeof(info.id) == sizeof(record.darwin_coalitions.id), "Darwin coalition types");
+        memcpy(info.id, record.darwin_coalitions.id, sizeof(info.id));
+        int error = guest_copy_out(task->process->memory, args[4], &info, size);
+        return error ? error : (int64_t)size;
     }
     DarwinProcBsdUniqueInfo info = {.unique = {.identity = record.identity}};
     if (record.parent || visible != 1) info.unique.parent_identity = record.darwin_parent_identity;
