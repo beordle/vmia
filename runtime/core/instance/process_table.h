@@ -463,6 +463,8 @@ enum KernelDarwinSandboxSysVOp {
 };
 int kernel_ptable_darwin_sandbox_sysv(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxSysVOp op);
 int kernel_ptable_darwin_sandbox_host_port(KernelProcessTable *table, int32_t pid);
+int kernel_ptable_darwin_sandbox_setugid(KernelProcessTable *table, int32_t pid);
+int kernel_ptable_darwin_sandbox_fork(KernelProcessTable *table, int32_t pid);
 int kernel_ptable_darwin_sandbox_codesign(KernelProcessTable *table, int32_t pid, int entitlements);
 int kernel_ptable_darwin_sandbox_sysctl_write(KernelProcessTable *table, int32_t pid, const char *name);
 int kernel_ptable_darwin_sandbox_fsctl(KernelProcessTable *table, int32_t pid, uint32_t command);

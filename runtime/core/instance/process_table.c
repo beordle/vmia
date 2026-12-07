@@ -1081,6 +1081,16 @@ static int darwin_dirty_change(KernelPidRecord *process, int self, uint32_t oper
     }
 }
 
+static int sandbox_process_target(const KernelPidTable *records, const KernelPidRecord *actor,
+                                  unsigned operation, unsigned relation) {
+    if (!actor || !actor->darwin_sandbox) return 0;
+    const KernelDarwinSandboxPolicy *policy = &records->darwin_sandbox_policies[actor->darwin_sandbox - 1];
+    DarwinSandboxProfile profile;
+    int denied = darwin_sandbox_profile_decode(policy->bytes, policy->size, &profile);
+    if (!denied) denied = darwin_sandbox_target_decision(&profile, operation, relation);
+    return denied ? -LINUX_EPERM : 0;
+}
+
 int kernel_ptable_darwin_dirty(KernelProcessTable *table, int32_t observer, int32_t target,
                               const KernelCredentials *caller, uint32_t operation, uint32_t flags) {
     if (!table) return -LINUX_EOPNOTSUPP;
@@ -1097,6 +1107,12 @@ int kernel_ptable_darwin_dirty(KernelProcessTable *table, int32_t observer, int3
             result = -LINUX_EPERM;
         if (!self && (operation == KERNEL_DARWIN_DIRTY_SET || operation == KERNEL_DARWIN_DIRTY_CLEAR))
             result = kernel_cred_may_signal(caller, process->cred.uid, process->cred.suid, 9, 0);
+        if (!result) {
+            unsigned relation = self ? DARWIN_SANDBOX_TARGET_SELF :
+                process->parent == observer ? DARWIN_SANDBOX_TARGET_CHILD : 0;
+            result = sandbox_process_target(records, live_process(records, observer),
+                                            DARWIN_SANDBOX_PROCESS_DIRTYCONTROL, relation);
+        }
         if (!result) result = darwin_dirty_change(process, self, operation, flags);
     }
     unlock(table);
@@ -2147,11 +2163,7 @@ int kernel_ptable_darwin_sandbox_signal(KernelProcessTable *table, int32_t calle
     } else if (sender->darwin_sandbox) {
         const KernelPidRecord *process = find_process(records, target->tgid);
         unsigned relation = process && process->parent == caller ? DARWIN_SANDBOX_TARGET_CHILD : 0;
-        const KernelDarwinSandboxPolicy *policy = &records->darwin_sandbox_policies[sender->darwin_sandbox - 1];
-        DarwinSandboxProfile profile;
-        int denied = darwin_sandbox_profile_decode(policy->bytes, policy->size, &profile);
-        if (!denied) denied = darwin_sandbox_signal_decision(&profile, relation);
-        if (denied) result = -LINUX_EPERM;
+        result = sandbox_process_target(records, sender, DARWIN_SANDBOX_SIGNAL, relation);
     }
     unlock(table);
     return result;
@@ -2211,6 +2223,16 @@ int kernel_ptable_darwin_sandbox_host_port(KernelProcessTable *table, int32_t pi
 int kernel_ptable_darwin_sandbox_codesign(KernelProcessTable *table, int32_t pid, int entitlements) {
     unsigned operation = entitlements ? DARWIN_SANDBOX_CS_DER_GET : DARWIN_SANDBOX_CS_STATUS_GET;
     return process_sandbox_access(table, pid, operation, DARWIN_SANDBOX_NO_FILTER, "", 0, NULL, NULL);
+}
+
+int kernel_ptable_darwin_sandbox_setugid(KernelProcessTable *table, int32_t pid) {
+    return process_sandbox_access(table, pid, DARWIN_SANDBOX_SETUGID, DARWIN_SANDBOX_NO_FILTER, "", 0, NULL, NULL);
+}
+
+int kernel_ptable_darwin_sandbox_fork(KernelProcessTable *table, int32_t pid) {
+    int access = process_sandbox_access(table, pid, DARWIN_SANDBOX_PROCESS_FORK,
+                                        DARWIN_SANDBOX_NO_FILTER, "", 0, NULL, NULL);
+    return access > 0 ? -LINUX_EPERM : access;
 }
 
 int kernel_ptable_darwin_sandbox_sysctl_write(KernelProcessTable *table, int32_t pid, const char *name) {

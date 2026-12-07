@@ -324,6 +324,7 @@ static int sandbox_operation_group(unsigned operation) {
     case 87:  // mach*
     case 91:  // mach-host*
     case 96:  // mach-priv*
+    case 100: // mach-task*
     case 109: // network*
     case 118: // process*
     case 137: // process-legacy-codesigning*
@@ -338,8 +339,8 @@ static int sandbox_operation_group(unsigned operation) {
     }
 }
 
-// An unconditional deny is already enforced for facilities with no guest
-// entry point. Audit this list when exposing one through either guest ABI.
+// A policy on a facility with no guest entry point has no action to enforce.
+// Audit this list when exposing a facility through either guest ABI.
 static int sandbox_unavailable_operation(unsigned operation) {
     switch (operation) {
     case 3:   // boot-arg-set
@@ -347,14 +348,21 @@ static int sandbox_unavailable_operation(unsigned operation) {
     case 15:  // file-issue-extension
     case 26:  // file-revoke
     case 27:  // file-search (searchfs)
+    case 51:  // fs-rename (volume labels)
     case 53:  // fs-snapshot-create
     case 54:  // fs-snapshot-delete
     case 56:  // fs-snapshot-revert
     case 57:  // generic-issue-extension
+    case 58:  // qtn-user (process quarantine)
     case 62:  // iokit-issue-extension
+    case 66:  // iokit-set-properties
     case 92:  // mach-host-exception-port-set
     case 94:  // mach-issue-extension
+    case 97:  // mach-priv-host-port
     case 98:  // mach-priv-task-port
+    case 102: // mach-task-inspect
+    case 103: // mach-task-name
+    case 104: // mach-task-read
     case 138: // process-legacy-codesigning-blob-get
     case 139: // process-legacy-codesigning-cdhash-get
     case 140: // process-legacy-codesigning-entitlements-blob-get
@@ -363,13 +371,17 @@ static int sandbox_unavailable_operation(unsigned operation) {
     case 146: // process-legacy-codesigning-teamid-get
     case 147: // process-legacy-codesigning-text-offset-get
     case 163: // system-acct
+    case 165: // system-automount
     case 170: // system-kas-info
     case 172: // system-kext-load
     case 173: // system-kext-unload
     case 174: // system-kext-query
+    case 176: // system-mac-label
     case 180: // system-nfssvc
     case 183: // system-reboot
     case 185: // system-set-time
+    case 187: // system-suspend-resume
+    case 188: // system-swap
     case 193: // storage-class-map
         return 1;
     default:
@@ -379,7 +391,7 @@ static int sandbox_unavailable_operation(unsigned operation) {
 
 int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsigned schema) {
     enum { OPERATIONS = 195, MACH_RULE = 1, PATH_RULE = 2, CREATE_RULE = 4,
-           SHM_RULE = 8, FSCTL_RULE = 16, IO_OPEN_RULE = 32, SIGNAL_RULE = 64, SYSCTL_RULE = 128,
+           SHM_RULE = 8, FSCTL_RULE = 16, IO_OPEN_RULE = 32, TARGET_RULE = 64, SYSCTL_RULE = 128,
            EXEC_RULE = 256 };
     if (schema != DARWIN_SANDBOX_MACOS_25A362 || !profile->bytes || profile->operations != OPERATIONS)
         return -LINUX_EOPNOTSUPP;
@@ -424,7 +436,8 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         [DARWIN_SANDBOX_PROCESS_EXEC] = EXEC_RULE,
         [DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER] = EXEC_RULE,
         [DARWIN_SANDBOX_SYSTEM_FSCTL] = FSCTL_RULE,
-        [DARWIN_SANDBOX_SIGNAL] = SIGNAL_RULE,
+        [DARWIN_SANDBOX_SIGNAL] = TARGET_RULE,
+        [DARWIN_SANDBOX_PROCESS_DIRTYCONTROL] = TARGET_RULE,
         [DARWIN_SANDBOX_SYSCTL] = SYSCTL_RULE,
         [DARWIN_SANDBOX_SYSCTL_WRITE] = SYSCTL_RULE,
     };
@@ -432,9 +445,10 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         if (required[i]) continue;
         int action = terminal_decision(operation_entry(profile, i), i);
         if (sandbox_operation_group(i) && action >= 0) continue;
-        if (action == 1 && sandbox_unavailable_operation(i)) continue;
+        if (sandbox_unavailable_operation(i)) continue;
         if (action >= 0 && i >= DARWIN_SANDBOX_SYSV_MSG && i <= DARWIN_SANDBOX_SYSV_SHM) continue;
         if (action >= 0 && (i == DARWIN_SANDBOX_HOST_SPECIAL_PORT_SET ||
+                            i == DARWIN_SANDBOX_SETUGID || i == DARWIN_SANDBOX_PROCESS_FORK ||
                             i == DARWIN_SANDBOX_CS_DER_GET || i == DARWIN_SANDBOX_CS_STATUS_GET)) continue;
         // Guest appleeventsd, authd and launchd enforce these rules through
         // sandbox_check_by_audit_token. Admit complete unconditional rules.
@@ -453,7 +467,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
             if (action == DARWIN_SANDBOX_EXEC_WITHOUT_PROFILE) coverage[i] = EXEC_RULE;
             else if (action >= 0)
                 coverage[i] = MACH_RULE | PATH_RULE | CREATE_RULE | SHM_RULE | FSCTL_RULE | IO_OPEN_RULE |
-                              SIGNAL_RULE | SYSCTL_RULE | EXEC_RULE;
+                              TARGET_RULE | SYSCTL_RULE | EXEC_RULE;
             continue;
         }
         unsigned yes = read16(node + 4), no = read16(node + 6);
@@ -470,7 +484,7 @@ int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsi
         if (node[1] == PROCESS_TARGET) {
             unsigned target = read16(node + 2);
             if (target == DARWIN_SANDBOX_TARGET_SELF || target == DARWIN_SANDBOX_TARGET_CHILD)
-                coverage[i] = SIGNAL_RULE & coverage[yes] & coverage[no];
+                coverage[i] = TARGET_RULE & coverage[yes] & coverage[no];
             continue;
         }
         if (node[1] == PROCESS_ATTRIBUTE) {
@@ -566,8 +580,8 @@ int darwin_sandbox_fsctl_decision(const DarwinSandboxProfile *profile, uint32_t 
                                     NULL, command & 0xffffu, NULL);
 }
 
-int darwin_sandbox_signal_decision(const DarwinSandboxProfile *profile, unsigned target) {
-    return sandbox_pattern_decision(profile, DARWIN_SANDBOX_SIGNAL, PROCESS_TARGET, NULL, target, NULL);
+int darwin_sandbox_target_decision(const DarwinSandboxProfile *profile, unsigned operation, unsigned target) {
+    return sandbox_pattern_decision(profile, operation, PROCESS_TARGET, NULL, target, NULL);
 }
 
 int darwin_sandbox_iokit_open_decision(const DarwinSandboxProfile *profile, const DarwinSandboxIOClient *client) {

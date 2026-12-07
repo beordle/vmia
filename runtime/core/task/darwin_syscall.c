@@ -4697,6 +4697,10 @@ static int64_t darwin_spawn(KernelTask *task, const DarwinHost *darwin, const ui
     }
     if (request.set_exec && (request.coalitions.id[0] || request.coalitions.id[1]))
         return -LINUX_EOPNOTSUPP;
+    if (!request.set_exec) {
+        int error = kernel_ptable_darwin_sandbox_fork(kernel_cred_table(task->process), task->process->pid);
+        if (error) return error;
+    }
     uint32_t watchports[DARWIN_SPAWN_PORT_ACTION_MAX], watchport_count = 0;
     if (descriptor[PORT_ACTIONS].size || descriptor[PORT_ACTIONS].address) {
         int error = darwin_spawn_ports(task, descriptor[PORT_ACTIONS].address, descriptor[PORT_ACTIONS].size,

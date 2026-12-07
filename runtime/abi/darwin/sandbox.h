@@ -36,7 +36,7 @@ enum {
     DARWIN_SANDBOX_FILE_WRITE_CREATE = 32, DARWIN_SANDBOX_FILE_WRITE_DATA = 33,
     DARWIN_SANDBOX_FILE_WRITE_FINDERINFO = 34,
     DARWIN_SANDBOX_FILE_WRITE_FLAGS = 35,
-    DARWIN_SANDBOX_FILE_WRITE_MODE = 36, DARWIN_SANDBOX_FILE_WRITE_OWNER = 37,
+    DARWIN_SANDBOX_FILE_WRITE_MODE = 36, DARWIN_SANDBOX_FILE_WRITE_OWNER = 37, DARWIN_SANDBOX_SETUGID = 38,
     DARWIN_SANDBOX_FILE_WRITE_TIMES = 39, DARWIN_SANDBOX_FILE_WRITE_UNLINK = 40,
     DARWIN_SANDBOX_FILE_WRITE_XATTR = 41,
     DARWIN_SANDBOX_IO_OPEN = 63, DARWIN_SANDBOX_IO_OPEN_USER_CLIENT = 64,
@@ -47,6 +47,7 @@ enum {
     DARWIN_SANDBOX_HOST_SPECIAL_PORT_SET = 93,
     DARWIN_SANDBOX_MACH_LOOKUP = 95, DARWIN_SANDBOX_MACH_REGISTER = 99,
     DARWIN_SANDBOX_PROCESS_EXEC = 120, DARWIN_SANDBOX_PROCESS_EXEC_INTERPRETER = 121,
+    DARWIN_SANDBOX_PROCESS_FORK = 122, DARWIN_SANDBOX_PROCESS_DIRTYCONTROL = 125,
     DARWIN_SANDBOX_CS_DER_GET = 141, DARWIN_SANDBOX_CS_STATUS_GET = 144,
     DARWIN_SANDBOX_SIGNAL = 150,
     DARWIN_SANDBOX_SYSCTL = 159, DARWIN_SANDBOX_SYSCTL_WRITE = 161,
@@ -106,7 +107,7 @@ int darwin_sandbox_path_decision(const DarwinSandboxProfile *profile, unsigned o
 // every supported vnode type must be allowed at the destination.
 int darwin_sandbox_create_decision(const DarwinSandboxProfile *profile, const char *path, uint32_t mode);
 int darwin_sandbox_fsctl_decision(const DarwinSandboxProfile *profile, uint32_t command);
-int darwin_sandbox_signal_decision(const DarwinSandboxProfile *profile, unsigned target);
+int darwin_sandbox_target_decision(const DarwinSandboxProfile *profile, unsigned operation, unsigned target);
 int darwin_sandbox_iokit_open_decision(const DarwinSandboxProfile *profile, const DarwinSandboxIOClient *client);
 
 #endif

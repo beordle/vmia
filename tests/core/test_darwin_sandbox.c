@@ -56,8 +56,8 @@ static void check_admission(void) {
     bytes[16 + 2 * DARWIN_SANDBOX_SYSV_SEM] = 0;
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
     bytes[16 + 2 * DARWIN_SANDBOX_SYSV_SEM] = 2;
-    bytes[16 + 2 * 27] = 0; // Unavailable operations still need a supported terminal decision.
-    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+    bytes[16 + 2 * 27] = 0; // Unreachable operations need no guest predicate evaluator.
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
     bytes[16 + 2 * 27] = 1;
     bytes[16 + 2 * DARWIN_SANDBOX_FILE_CHROOT] = 0;
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
@@ -70,8 +70,8 @@ static void check_admission(void) {
     bytes[16 + 2 * DARWIN_SANDBOX_JOB_CREATION] = 0; // conditional service decisions are unsupported
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
     bytes[16 + 2 * DARWIN_SANDBOX_JOB_CREATION] = 2;
-    bytes[16 + 2 * STORAGE_CLASS_MAP] = 0; // a conditional classifier is unsupported
-    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+    bytes[16 + 2 * STORAGE_CLASS_MAP] = 0;
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
     bytes[16 + 2 * STORAGE_CLASS_MAP] = 2;
     bytes[NODE_OFFSET + 4] = 0; // loop on the matched edge
     CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
@@ -111,8 +111,14 @@ static void check_admission(void) {
     bytes[NODE_OFFSET + 1] = 14; // target
     bytes[NODE_OFFSET + 2] = DARWIN_SANDBOX_TARGET_CHILD;
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
-    CHECK_EQ(darwin_sandbox_signal_decision(&profile, DARWIN_SANDBOX_TARGET_CHILD), 0);
-    CHECK_EQ(darwin_sandbox_signal_decision(&profile, 0), 1);
+    CHECK_EQ(darwin_sandbox_target_decision(&profile, DARWIN_SANDBOX_SIGNAL, DARWIN_SANDBOX_TARGET_CHILD), 0);
+    CHECK_EQ(darwin_sandbox_target_decision(&profile, DARWIN_SANDBOX_SIGNAL, 0), 1);
+    bytes[16 + 2 * DARWIN_SANDBOX_PROCESS_DIRTYCONTROL] = 0;
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    CHECK_EQ(darwin_sandbox_target_decision(&profile, DARWIN_SANDBOX_PROCESS_DIRTYCONTROL,
+                                           DARWIN_SANDBOX_TARGET_CHILD), 0);
+    CHECK_EQ(darwin_sandbox_target_decision(&profile, DARWIN_SANDBOX_PROCESS_DIRTYCONTROL,
+                                           DARWIN_SANDBOX_TARGET_SELF), 1);
     bytes[NODE_OFFSET + 2] = 5; // same-sandbox requires a separate relationship
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
 }

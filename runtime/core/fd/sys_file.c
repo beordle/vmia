@@ -35,6 +35,7 @@ enum {
     MODE_CHARACTER = 0020000,
     MODE_FIFO = 0010000,
     MODE_SETGID = 02000,
+    MODE_SETUGID = 06000,
 };
 
 static int is_directory(const KernelStat *status) { return (status->mode & MODE_TYPE) == MODE_DIRECTORY; }
@@ -331,6 +332,16 @@ static int sandbox_create_access(const KernelPath *path, uint32_t mode) {
     return access <= 0 ? access : sandbox_path_access(KERNEL_DARWIN_SANDBOX_CREATE, path, mode);
 }
 
+static int sandbox_setugid(void) {
+    if (!kernel_current) return 0;
+    KernelProcess *process = kernel_current->process;
+    return kernel_ptable_darwin_sandbox_setugid(kernel_cred_table(process), process->pid);
+}
+
+static uint32_t sandbox_creation_mode(uint32_t mode) {
+    return (mode & MODE_SETUGID) && sandbox_setugid() ? mode & ~(uint32_t)MODE_SETUGID : mode;
+}
+
 static int sandbox_check_create(const KernelPath *path, uint32_t mode) {
     int access = sandbox_create_access(path, mode);
     if (access <= 0) return access;
@@ -449,7 +460,8 @@ static int64_t open_tmpfile(KernelFiles *files, const GuestMemory *memory, const
     error = read_only(&path)        ? -LINUX_EROFS
             : !mount->ops->tmpfile ? -LINUX_EOPNOTSUPP
                                    : mount->ops->tmpfile(mount->fs, path.node, path.rest, kflags & ~(uint64_t)KOPEN_TMPFILE,
-                                                         (uint32_t)args[3] & 07777 & ~kernel_files_umask(files), &opened);
+                                                         sandbox_creation_mode((uint32_t)args[3] & 07777 &
+                                                                               ~kernel_files_umask(files)), &opened);
     if (!error) stamp_file_owner(&path, kernel_opened_resource(&opened), &dir, have_dir);
     kernel_path_release(&path);
     return error ? error : kernel_files_install(files->table, &opened, kflags);
@@ -465,7 +477,8 @@ int64_t kernel_files_openat_guarded(KernelFiles *files, const GuestMemory *memor
     if (kflags & KOPEN_TMPFILE_BIT)
         return path_flags ? -LINUX_EOPNOTSUPP : open_tmpfile(files, memory, args);
     if (kflags & KOPEN_PATH) kflags &= KOPEN_PATH | KOPEN_DIRECTORY | KOPEN_NOFOLLOW | KOPEN_CLOEXEC;
-    uint32_t mode = kflags & KOPEN_CREAT ? (uint32_t)args[3] & 07777 & ~kernel_files_umask(files) : 0;
+    uint32_t mode = kflags & KOPEN_CREAT
+        ? sandbox_creation_mode((uint32_t)args[3] & 07777 & ~kernel_files_umask(files)) : 0;
     // O_CREAT with O_EXCL makes the name, so a link there is not followed, as O_NOFOLLOW.
     int exclusive = (kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL);
     unsigned follow = (kflags & KOPEN_NOFOLLOW) || exclusive ? 0 : KERNEL_PATH_FOLLOW;
@@ -722,7 +735,8 @@ static int64_t sys_mkdirat(KernelFiles *files, const GuestMemory *memory, const 
     if (!error) error = sandbox_check_create(&path, MODE_DIRECTORY);
     if (!error)
         error = mount->ops->mkdir ? mount->ops->mkdir(mount->fs, path.node, path.rest,
-                                                      (uint32_t)args[2] & 07777 & ~kernel_files_umask(files))
+                                                      sandbox_creation_mode((uint32_t)args[2] & 07777 &
+                                                                            ~kernel_files_umask(files)))
                                   : -LINUX_EPERM;
     if (!error) stamp_owner(&path, 1, &dir, have_dir);
     if (!error) kernel_path_changed(&path);
@@ -738,6 +752,10 @@ int kernel_files_mknod(const KernelPath *path, uint32_t mode, uint64_t device) {
     int have_dir;
     int error = check_create(path, &dir, &have_dir);
     if (!error) error = sandbox_check_create(path, mode);
+    if (!error && (mode & MODE_SETUGID)) {
+        int access = sandbox_setugid();
+        if (access) error = access > 0 ? -LINUX_EPERM : access;
+    }
     if (!error)
         error = mount->ops->mknod ? mount->ops->mknod(mount->fs, path->node, path->rest, mode, device)
                                   : -LINUX_EPERM;
@@ -1073,6 +1091,17 @@ int kernel_files_check_exec(const KernelFiles *files, const GuestFileDescription
     return sandbox_open_file_access(files, operation, guest_file_resource(file), release_policy);
 }
 
+// A positive result means the existing mode can be returned without a mutation.
+static int sandbox_chmod_mode(uint32_t mode, int stat_error, const KernelStat *status) {
+    int access = sandbox_setugid();
+    if (access <= 0) return access;
+    if (stat_error) return stat_error;
+    if (!((mode | status->mode) & MODE_SETUGID)) return 0;
+    // A backend chmod takes the complete mode. Restrict it even when the sampled
+    // old bits match the request, since another worker can change them before the call.
+    return mode == (status->mode & 07777) ? 1 : -LINUX_EPERM;
+}
+
 static int64_t sys_fchmod(KernelFiles *files, const uint64_t args[6]) {
     const GuestFdResource *resource = guest_fd_get(files->table, (int)args[0]);
     if (!resource) return -LINUX_EBADF;
@@ -1081,10 +1110,13 @@ static int64_t sys_fchmod(KernelFiles *files, const uint64_t args[6]) {
     if (error) return error;
     uint32_t mode = (uint32_t)args[1] & 07777;
     KernelStat status;
-    if (resource->ops->stat && !resource->ops->stat(resource->metadata, &status)) {
+    int stat_error = resource->ops->stat ? resource->ops->stat(resource->metadata, &status) : -LINUX_EOPNOTSUPP;
+    if (!stat_error) {
         error = kernel_cred_may_chmod(caller(), &status, &mode);
         if (error) return error;
     }
+    error = sandbox_chmod_mode(mode, stat_error, &status);
+    if (error) return error > 0 ? 0 : error;
     error = resource->ops->chmod(resource->metadata, mode);
     if (!error && resource->ops->stat && !resource->ops->stat(resource->metadata, &status))
         kernel_files_file_changed(&status);
@@ -1112,15 +1144,20 @@ static int64_t sys_fchmodat(KernelFiles *files, const GuestMemory *memory, const
     KernelStat status;
     error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_WRITE_MODE, &path, &nofollow);
     if (error) { kernel_path_release(&path); return error; }
+    int stat_error = stat_resolved(&path, nofollow, &status);
     if (read_only(&path)) error = -LINUX_EROFS;
     // A symbolic link's mode cannot change, as on Linux.
-    else if (nofollow && !stat_resolved(&path, 1, &status) && (status.mode & MODE_TYPE) == 0120000)
+    else if (nofollow && !stat_error && (status.mode & MODE_TYPE) == MODE_LINK)
         error = -LINUX_EOPNOTSUPP;
-    else if (!decides_itself(&path) && !stat_resolved(&path, nofollow, &status) &&
-             (error = kernel_cred_may_chmod(caller(), &status, &mode)))
-        ;
-    else error = mount->ops->chmod ? mount->ops->chmod(mount->fs, path.node, path.rest, mode, nofollow) : -LINUX_EPERM;
-    if (!error) kernel_path_changed(&path);
+    else if (!decides_itself(&path) && !stat_error) error = kernel_cred_may_chmod(caller(), &status, &mode);
+    if (!error) {
+        error = sandbox_chmod_mode(mode, stat_error, &status);
+        if (error > 0) error = 0;
+        else if (!error) {
+            error = mount->ops->chmod ? mount->ops->chmod(mount->fs, path.node, path.rest, mode, nofollow) : -LINUX_EPERM;
+            if (!error) kernel_path_changed(&path);
+        }
+    }
     kernel_path_release(&path);
     return error;
 }
