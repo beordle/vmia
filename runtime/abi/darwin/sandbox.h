@@ -27,6 +27,7 @@ enum {
     DARWIN_SANDBOX_FILE_WRITE_FLAGS = 35,
     DARWIN_SANDBOX_FILE_WRITE_MODE = 36, DARWIN_SANDBOX_FILE_WRITE_OWNER = 37,
     DARWIN_SANDBOX_FILE_WRITE_TIMES = 39, DARWIN_SANDBOX_FILE_WRITE_UNLINK = 40,
+    DARWIN_SANDBOX_IO_OPEN = 63, DARWIN_SANDBOX_IO_OPEN_USER_CLIENT = 64,
     DARWIN_SANDBOX_SHM = 75, DARWIN_SANDBOX_SHM_READ = 76, DARWIN_SANDBOX_SHM_WRITE = 77,
     DARWIN_SANDBOX_SHM_CREATE = 78, DARWIN_SANDBOX_SHM_WRITE_DATA = 79, DARWIN_SANDBOX_SHM_UNLINK = 80,
     DARWIN_SANDBOX_MACH_LOOKUP = 95, DARWIN_SANDBOX_MACH_REGISTER = 99,
@@ -50,6 +51,11 @@ typedef struct {
     unsigned operations, node_count;
 } DarwinSandboxProfile;
 
+typedef struct DarwinSandboxIOClient {
+    const char *const *client_classes;
+    const char *const *service_classes;
+} DarwinSandboxIOClient;
+
 int darwin_sandbox_profile_decode(const uint8_t *bytes, size_t size, DarwinSandboxProfile *profile);
 unsigned darwin_sandbox_mach_operation(const char *name);
 unsigned darwin_sandbox_shm_operation(const char *name);
@@ -71,5 +77,6 @@ int darwin_sandbox_path_decision(const DarwinSandboxProfile *profile, unsigned o
 // every supported vnode type must be allowed at the destination.
 int darwin_sandbox_create_decision(const DarwinSandboxProfile *profile, const char *path, uint32_t mode);
 int darwin_sandbox_fsctl_decision(const DarwinSandboxProfile *profile, uint32_t command);
+int darwin_sandbox_iokit_open_decision(const DarwinSandboxProfile *profile, const DarwinSandboxIOClient *client);
 
 #endif

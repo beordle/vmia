@@ -1968,7 +1968,8 @@ int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observ
 }
 
 static int process_sandbox_access(KernelProcessTable *table, int32_t pid, unsigned operation,
-                                  unsigned filter, const char *argument, uint32_t selector) {
+                                  unsigned filter, const char *argument, uint32_t selector,
+                                  const DarwinSandboxIOClient *client) {
     if (!table || table->records->darwin_sandbox_schema != DARWIN_SANDBOX_MACOS_25A362) return 0;
     KernelPidTable *records = table->records;
     lock(table);
@@ -1981,7 +1982,9 @@ static int process_sandbox_access(KernelProcessTable *table, int32_t pid, unsign
             DarwinSandboxProfile profile;
             result = darwin_sandbox_profile_decode(policy->bytes, policy->size, &profile);
             if (!result) {
-                if (operation == DARWIN_SANDBOX_FILE_WRITE_CREATE)
+                if (client)
+                    result = darwin_sandbox_iokit_open_decision(&profile, client);
+                else if (operation == DARWIN_SANDBOX_FILE_WRITE_CREATE)
                     result = darwin_sandbox_create_decision(&profile, argument, selector);
                 else if (filter == DARWIN_SANDBOX_PATH)
                     result = darwin_sandbox_path_decision(&profile, operation, argument);
@@ -2014,7 +2017,7 @@ int kernel_ptable_darwin_sandbox_path(KernelProcessTable *table, int32_t pid, en
         [KERNEL_DARWIN_SANDBOX_READ_XATTR] = DARWIN_SANDBOX_FILE_READ_XATTR,
     };
     if ((unsigned)op >= sizeof(operations) / sizeof(operations[0])) return -LINUX_EINVAL;
-    return process_sandbox_access(table, pid, operations[op], DARWIN_SANDBOX_PATH, path, mode);
+    return process_sandbox_access(table, pid, operations[op], DARWIN_SANDBOX_PATH, path, mode, NULL);
 }
 
 int kernel_ptable_darwin_sandbox_shm(KernelProcessTable *table, int32_t pid,
@@ -2026,11 +2029,17 @@ int kernel_ptable_darwin_sandbox_shm(KernelProcessTable *table, int32_t pid,
         [KERNEL_DARWIN_SHM_UNLINK] = DARWIN_SANDBOX_SHM_UNLINK,
     };
     if ((unsigned)op >= sizeof(operations) / sizeof(operations[0])) return -LINUX_EINVAL;
-    return process_sandbox_access(table, pid, operations[op], DARWIN_SANDBOX_POSIX_NAME, name, 0);
+    return process_sandbox_access(table, pid, operations[op], DARWIN_SANDBOX_POSIX_NAME, name, 0, NULL);
 }
 
 int kernel_ptable_darwin_sandbox_fsctl(KernelProcessTable *table, int32_t pid, uint32_t command) {
-    return process_sandbox_access(table, pid, DARWIN_SANDBOX_SYSTEM_FSCTL, DARWIN_SANDBOX_FSCTL_COMMAND, NULL, command);
+    return process_sandbox_access(table, pid, DARWIN_SANDBOX_SYSTEM_FSCTL, DARWIN_SANDBOX_FSCTL_COMMAND,
+                                  NULL, command, NULL);
+}
+
+int kernel_ptable_darwin_sandbox_iokit_open(KernelProcessTable *table, int32_t pid,
+                                          const DarwinSandboxIOClient *client) {
+    return process_sandbox_access(table, pid, DARWIN_SANDBOX_IO_OPEN_USER_CLIENT, 0, NULL, 0, client);
 }
 
 int kernel_ptable_list(KernelProcessTable *table, int32_t after, int threads, int32_t *ids, int max) {

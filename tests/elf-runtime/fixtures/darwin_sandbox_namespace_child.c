@@ -9,6 +9,7 @@
 #if defined(__APPLE__)
 
 #include <dlfcn.h>
+#include <IOKit/IOKitLib.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -57,7 +58,8 @@ static int install_policy(const char *directory) {
         "(allow process-exec-interpreter (literal \"/usr/bin/true\")) "
         "(deny process-exec-interpreter (literal \"/usr/bin/false\")) "
         "(deny file-read* (literal \"/vmia-xattr-restricted\") (regex #\"/vmia-xattr-pattern$\")) "
-        "(allow file-read-data file-read-metadata)",
+        "(allow file-read-data file-read-metadata) "
+        "(deny iokit-open-user-client (iokit-connection \"IOSurfaceRoot\"))",
         directory, directory, directory, directory, directory, directory, directory, directory);
     if (length < 0 || (size_t)length >= sizeof(source)) return 1;
     char *error = NULL;
@@ -114,6 +116,14 @@ static int verify_xattrs(int restricted) {
            getxattr("/vmia-xattr-alias", attribute, NULL, 0, 0, 0) != -1 || errno != EPERM ||
            getxattr("/vmia-xattr-alias", attribute, NULL, 0, 0, XATTR_NOFOLLOW) != -1 || errno != ENOATTR ||
            close(restricted);
+}
+
+static int verify_iokit(void) {
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceNameMatching("IOSurfaceRoot"));
+    if (!service) return 1;
+    io_connect_t connection = IO_OBJECT_NULL;
+    return IOServiceOpen(service, mach_task_self(), 0, &connection) != kIOReturnNotPermitted ||
+           connection || IOObjectRelease(service);
 }
 
 static int verify_creation(int parent, int restricted) {
@@ -269,6 +279,7 @@ int main(void) {
     if (with_xattr < 0 || fgetxattr(with_xattr, "com.example.vmia.attribute", NULL, 0, 0, 0) != 10 ||
         install_policy(directory)) return 4;
     if (verify_xattrs(with_xattr)) return 29;
+    if (verify_iokit()) return 30;
     if (verify_controls(metadata, root)) return 27;
     if (sandbox_check(getpid(), "process-exec-interpreter", SANDBOX_FILTER_PATH, "/usr/bin/true") ||
         sandbox_check(getpid(), "process-exec-interpreter", SANDBOX_FILTER_PATH, "/usr/bin/false") != 1 ||

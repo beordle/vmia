@@ -51,6 +51,8 @@ Path decisions support literal, prefix and subpath patterns with ASCII case fold
 
 Apple's original IOKit framework and `ioreg` can query the VMIA device registry through guest Mach rights. The registry publishes an `IOService` plane with the VMIA platform and `IOResources` entries. Clients can look up paths, match by provider class or published resource name, traverse the registry, and read binary property snapshots. The platform exposes its model as VMIA and `IOResources` publishes the `IOKit` resource. Display and input drivers have yet to be added to the registry.
 
+The registry also publishes `IOSurfaceRoot`. The original IOSurface framework finds it by service name, opens a VMIA-managed Mach connection and queries dimension limits, row stride and alignment. The core applies the guest's `iokit-open-user-client` rules to the client and service class hierarchies. Surface allocation and cross-process sharing remain pending.
+
 Darwin's named POSIX shared memory uses the instance's tmpfs objects and FD table. Names are distinct from filesystem paths. The core checks the guest's Sandbox rules on creation, reopening, sizing, mapping and removal. The `shm` smoke test shares a mapping across a Darwin fork and exec and checks the rules for the name used by WindowServer's watchdog. Checkpointing Darwin shared-memory objects is pending.
 
 ## Native macOS x86-64 worker

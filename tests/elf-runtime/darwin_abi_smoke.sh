@@ -96,7 +96,7 @@ libsystem)
     exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/libsystem-child"
     ;;
 iokit)
-    xcrun clang -arch arm64 -O2 "$fixtures/darwin_iokit_child.c" -framework IOKit -framework CoreFoundation \
+    xcrun clang -arch arm64 -O2 "$fixtures/darwin_iokit_child.c" -framework IOKit -framework CoreFoundation -framework IOSurface \
         -o "$out/root/iokit-child"
     exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/iokit-child"
     ;;
@@ -143,7 +143,8 @@ mach|overlay|file-flags|sandbox-files|sandbox-mmap|shm|launchd)
         xattr -w com.example.vmia.attribute restricted "$out/root/vmia-xattr-restricted"
         xattr -w user.vmia.vfs-fixture private "$out/root/vmia-xattr-open"
         ln -s /vmia-xattr-restricted "$out/root/vmia-xattr-alias"
-        xcrun clang -arch arm64 -O2 -DVMIA_MIXED_EXEC "$fixtures/darwin_sandbox_namespace_child.c" \
+        xcrun clang -arch arm64 -O2 -DVMIA_MIXED_EXEC "$fixtures/darwin_sandbox_namespace_child.c" -framework IOKit \
+            -framework CoreFoundation \
             -o "$out/root/namespace-child"
         "${ZIG:-zig}" cc -target aarch64-linux-musl -O2 -static -Wl,-z,max-page-size=16384 \
             "$fixtures/darwin_sandbox_namespace_child.c" -o "$out/root/namespace-linux"

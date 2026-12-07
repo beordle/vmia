@@ -437,6 +437,9 @@ enum KernelDarwinSandboxShmOp {
 int kernel_ptable_darwin_sandbox_shm(KernelProcessTable *table, int32_t pid,
                                     enum KernelDarwinSandboxShmOp op, const char *name);
 int kernel_ptable_darwin_sandbox_fsctl(KernelProcessTable *table, int32_t pid, uint32_t command);
+struct DarwinSandboxIOClient;
+int kernel_ptable_darwin_sandbox_iokit_open(KernelProcessTable *table, int32_t pid,
+                                          const struct DarwinSandboxIOClient *client);
 static inline uint32_t kernel_darwin_pid_version(uint64_t identity) {
     return identity ? (uint32_t)((identity - 1) % INT32_MAX) + 1 : 0;
 }
