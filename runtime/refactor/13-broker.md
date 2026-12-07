@@ -2,7 +2,9 @@
 
 Status: implemented on Linux (`linux/broker.c`) and Windows x64 (`windows/broker.c`), with the
 wire format and its checks in `core/broker.{h,c}`; macOS has only the shared `host/posix/ipc.c`.
-Section 12 says what was built and how it is tested, section 11 what is left for later.
+Section 12 says what was built and how it is tested, section 11 what is left for later. Section 13
+makes the broker a role with one implementation in core, run as a process or, where every guest
+process lives in one host process (window mode, iOS), as a thread of that process.
 
 The broker is one host process per instance that is not a guest process. It outlives every
 guest process of the instance, holds the host's proof of who belongs to the instance, and
@@ -494,3 +496,128 @@ In order of value; none of it is in this work:
   sibling's host handle and reads from the sibling's offset; an unknown pid is refused) and
   `broker-orphan` (an orphan that kills itself after its host creator is gone is reported to the
   subreaper that adopted it), on the Linux worker and under wine.
+
+## 13. The broker as a role: one implementation, a process or a thread
+
+A host that runs every guest process of an instance in one host process (window mode with
+in-process fork and execve, refactor/22-single-process.md, sections 13 to 15; iOS, which cannot
+create a process at all) still ran the broker as a second host process on Linux: two host
+processes for one instance. iOS has no second process to give it. So the broker becomes a
+**role**: one implementation in core, which a host runs either as a process of its own (today's
+transport, unchanged) or as a thread of the one host process (the in-process transport).
+
+### 13.1 Audit: what was host-specific in form but not in substance
+
+Both brokers (`host/linux/broker.c`, `host/win32/broker.c`) carried the same logic in two
+spellings. It moves into core, once, as `KernelBroker` (core/instance/broker_role.{h,c}):
+
+| Logic | Linux broker | Windows broker | In core |
+| --- | --- | --- | --- |
+| The held handles, socket pins and exported sockets | `broker.holds`, `.sockets` | the same | `KernelBroker.holds`, `.sockets` |
+| The proxy: the egress setting read, the dialer made | `linux_broker_start` | `windows_broker_set_egress` | `kernel_broker_set_egress` |
+| A dial ended: its socket installed as the description's data or control socket, the end published | `dial_done` | `dial_done` (identical) | `kernel_broker_dial_done` |
+| A DIAL request: the sender a member, the description held by its guest process, the dial started | `serve_dial` | `serve_dial`, under a lock | `kernel_broker_dial` (under the role's own lock) |
+| The socket requests: PIN and EXPORT (which role), FETCH (a copy for a holder), REAP | `serve_request` | `serve_connection` | `kernel_broker_socket` |
+| Reaping: the sockets no description holds, the dials no description needs | `reap_sockets` | `reap_sockets` | `kernel_broker_reap` |
+| The broker's own view lets go of a hold (a dead process's queued message) | `release_own` | `release_own` | `kernel_broker_release_own` |
+| A member's death reported; the first process's ends the instance | `reap_children`, `end_instance` | (the launcher waits for the first worker) | `kernel_broker_gone` answers whether the instance ends |
+| The instance ends: every member the table knows is ended | `end_instance`'s loop | `TerminateJobObject` | `kernel_broker_end_members` (the host ends each) |
+| Following pid 1's terminal stop, once per stop | `follow_first` | none (no job control) | `kernel_broker_follow` |
+
+What stays the host's: the transport (a socket with `SCM_RIGHTS` and `SCM_CREDENTIALS`, a named
+pipe), the membership test (ancestry, the job), moving a handle between host processes
+(`pidfd_getfd`, `DuplicateHandle`), the loop that waits (poll, a thread per pipe connection, the
+job's completion port), the control endpoint's transport, and Windows' host devices (serial ports,
+audio), which only that host has. These are `KernelBrokerHost` (`member`, `import`, `take`,
+`give`, `drop`), the socket close, and a wake.
+
+### 13.2 The two transports
+
+| | Process transport (today) | In-process transport |
+| --- | --- | --- |
+| How it runs | Linux: forked by `main` before the first guest process, then the host's subreaper; Windows: the launcher; macOS: the supervisor | a thread of the host process, started before the first guest process (`linux_broker_start_inprocess`; iOS: the same, with the host's thread and wait) |
+| Membership | ancestry, the job, the supervisor's process groups | the host process itself: `member(p)` is `p == own host id`; there is nobody else |
+| Moving a handle | `pidfd_getfd`, `SCM_RIGHTS`, `DuplicateHandle` | nothing: a member's descriptor is already the broker's. IMPORT and FETCH duplicate it (`dup`), HOLD keeps a duplicate, RELEASE closes it |
+| A request | a message on the channel, decoded by `kernel_broker_serve` | the same `KernelBrokerRequest`, built and served by `kernel_broker_serve` in the calling thread: the same checks, no copy, no system call but the `dup` |
+| Waiting and waking | poll on the channel, the signals, the clock, the control clients and the dials | the broker thread polls an eventfd (a dial started, pid 1 stopped or continued), the dials' sockets and the clock's timerfd |
+| Control endpoint | the broker listens; `stop` it carries out, the rest it hands to pid 1's control thread over a socket pair | pid 1's control thread listens itself and serves each client with `kernel_control_serve_command`; `stop` is `ControlHost.stop` |
+| Watching members, lifetime | the watch pipe (`SIGKILL` on the broker's end), the job's kill on close | none: the host process ending is the instance ending, and nothing outlives it |
+| Keepers (section 7) | a worker with a shared mapping starts one | none: no process survives the host process to wait on a robust futex it left |
+
+The in-process members are `Instance.import_handle`, `.hold_handle`, `.fetch_handle`,
+`.release_handle`, `.pin_socket`, `.export_socket`, `.fetch_socket`, `.dial` and `.reap_sockets`
+from core (`kernel_broker_inprocess_*`), over the `KernelBroker` that `Instance.broker` names. A
+host gives only its `KernelBrokerHost` with `dup` and `close`, and a wake for the dial loop.
+
+**Chosen at run time.** The Linux worker uses the in-process transport when every member lives in
+its host process: window mode with in-process fork (`multi`: `ELFRUN_WINDOW` without
+`ELFRUN_WINDOW_FORK=host`, and not a restore, which still runs with host forks). Every other run
+keeps the process broker as it was: normal mode does not change in behaviour or cost (the choice is
+one test in `instance_run`). iOS has only the in-process transport.
+
+### 13.3 The instance's lifetime, signals and the caller's terminal
+
+- **Guest pid 1's end is the instance's end**, as before. In-process, pid 1 is the process set's
+  root (core/task/process_set.h): when it ends, the host process ends (`exit_process`, or the
+  default action of the signal that killed it), and that is the instance's end. The exit status is
+  pid 1's, as it was. The control name is removed as the process exits normally, at `stop` and at
+  `snapshot-exit`; a host process killed by a signal leaves its socket, which the next
+  `linux_control_listen` and `vmia ps` remove, as they did a crashed broker's.
+- **Signals from outside.** The broker ignored the terminal's signals and forwarded `SIGTERM` and
+  `SIGHUP` to pid 1. In-process the host process takes them itself, and window mode already routes
+  them (22-single-process.md, section 15.3): the terminal's to the guest foreground group, the rest
+  from outside to the root.
+- **^Z and fg.** The shell that started vmia waits for the host process it started. The process
+  broker stopped itself when pid 1 stopped on a terminal stop (`follow_first`). In-process the host
+  process must stop: pid 1's `HostProc.job_stopped` wakes the broker thread, which asks
+  `kernel_broker_follow` (the same rule: a stop by `SIGTSTP`, `SIGTTIN` or `SIGTTOU`, once per
+  stop) and stops the host process with `SIGTSTP` at its default action, raised at the broker
+  thread with only that thread taking it (`linux_signals_stop_host`): the shell sees its job stop.
+  `fg` sends `SIGCONT` to the host process group; in window mode a `SIGCONT` from outside the
+  instance goes, like the terminal's signals, to every guest process of the host terminal's
+  foreground group (`kernel_process_set_terminal`), so that each process the ^Z stopped goes on, as
+  each worker took the shell's `SIGCONT` itself with the process broker; without a host terminal
+  it goes to the root, as before. The host drops the `SIGTSTP` when the host process group is
+  orphaned, as it dropped the broker's.
+  iOS needs nothing here: there is no shell and no terminal; `job_stopped` has no host to stop.
+- **`vmia ps`, `stop`, `snapshot`.** The name's socket is the host process's, so `vmia ps` shows
+  its pid. `stop` answers, removes the name and ends the host process with `SIGKILL`, as the
+  broker ended pid 1 and then raised its status on itself. `snapshot` is served by pid 1's control
+  thread as before, and refused while the process set holds more than one guest process.
+- **The system call filter** (`--debug no-seccomp`), which the broker installed before it forked,
+  the host process installs itself (`SECCOMP_FILTER_FLAG_TSYNC`, before the guest's threads); and it
+  raises its descriptor limit for the holds as the broker did.
+- **Egress credentials.** The broker thread reads the egress setting before the worker wipes it.
+  The proxy's credentials are then in the one host process, which is the whole instance: there is
+  no member to keep them from (90-known-defects.md, "Credentials in the worker's memory").
+
+### 13.4 Tests
+
+`tests/linux/run.sh`, the window-mode cases: a busybox sh with a pipeline and background jobs runs
+as exactly one host process (the process tree of the launched pid, walked through
+`/proc/PID/stat`'s parent links; two before, the broker and the worker); `vmia ps`, `vmia stop`
+and a single-process `vmia snapshot` against a named in-process instance; `--egress deny` and the
+SOCKS5 fixture of the net tests; loopback, `AF_UNIX` and `SCM_RIGHTS` between guest processes of
+the one host process; the exit status, by `exit` and by a signal; ^Z and `fg` on a terminal
+(`pty_expect.py`). `tests/core/test_broker_role.c`: the in-process transport over a fake host.
+
+### 13.5 What was built
+
+- core: `core/instance/broker_role.{h,c}` (`KernelBroker`, the table of 13.1, and
+  `kernel_broker_inprocess_install`); `Instance.broker`. The role's dial lock is a spin lock of
+  its own (each hold is a few nonblocking socket calls), in place of Windows' SRW lock.
+- Linux: the broker process takes the role; `linux_broker_start_inprocess` runs it on a thread
+  in window mode with in-process fork. `HostProc.job_stopped` calls `linux_broker_first_stopped`
+  (the broker process's `SIGCHLD`, or the thread's eventfd). In window mode the first process's
+  control thread answers at the name with a thread per client, so a client that says nothing is
+  in nobody's way (it is let go after 30 seconds).
+- Windows x64: the broker takes the role (compiled: checks C, D, W).
+- Measured: the busybox sh of 13.4 ran as 2 host processes in window mode before (the broker and
+  the worker), 1 after; 5 in normal mode, before and after.
+- Not changed: the macOS supervisor (it has no `KernelInstanceShared` yet, section 10) and the
+  Windows launcher's lifetime (it waits for its first worker). iOS has no worker yet: what it
+  needs is the in-process transport as built here (its `KernelBrokerHost` is `dup` and `close`,
+  its thread waits with `poll` or kqueue), no shell or terminal to follow, and no control name
+  unless the app gives one.
+- Known: in window mode five tests/net cases about internet sockets shared within one host
+  process fail, as they did with the broker process (90-known-defects.md).

@@ -75,7 +75,8 @@ uint64_t linux_memory_brk(LinuxAddressSpace *space, uint64_t request);
 // Unmaps all guest memory, for execve.
 void linux_memory_reset(LinuxAddressSpace *space);
 // A space in a guest window whose guest process ended while its host process goes on: unmaps all
-// guest memory, and gives back the window (guest_window_destroy) and the region list.
+// guest memory, gives back the region list, and closes the window: kept for the next guest process
+// (guest_window_close), or given back (guest_window_destroy) where something stayed mapped.
 void linux_memory_destroy(LinuxAddressSpace *space);
 
 // Whether the guest has a shared mapping (MAP_SHARED), the only memory other processes can see.
@@ -98,5 +99,8 @@ MmSpace linux_memory_view(LinuxAddressSpace *space);
 // Snapshots (KernelSnapshotSave.untouched): marks the pages of the space's [start, start + size) that
 // this process has never touched (neither present nor swapped out, /proc/self/pagemap). 0 or -errno.
 int linux_memory_untouched(const LinuxAddressSpace *space, uint64_t start, uint64_t size, unsigned char *map);
+// MmHost.unwritten: the same, and also the pages present that are the file's own (pagemap's bit 61),
+// of a private file mapping: the pages that read what the file holds.
+int linux_memory_unwritten(const LinuxAddressSpace *space, uint64_t start, uint64_t size, unsigned char *map);
 
 #endif

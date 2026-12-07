@@ -52,7 +52,9 @@ typedef struct KernelInprocessOps {
     int (*load)(void *context, KernelInprocessChild *child, void *program);
     // Starts the child's first thread on a new host thread: at the program `load` loaded, or where
     // thread_fork left it. The thread takes the process's locks before it runs guest code, so it
-    // waits while the caller holds them. Its host thread's identity, or a negative Linux errno.
+    // waits while the caller holds them (KERNEL_LOCKS_HOST: the host's own lock, which a host whose
+    // guest processes share one, macOS's, has the caller's system call hold). Its host thread's
+    // identity, or a negative Linux errno.
     int64_t (*thread_start)(void *context, KernelInprocessChild *child, int at_program);
     // What the host holds of the child goes: its engine space (closed, for another to reuse), its
     // address space, the host's threads it had of its own, its object. Core let go of the rest.
@@ -92,7 +94,8 @@ int64_t kernel_inprocess_exec(KernelInprocess *inprocess, KernelTask *task, cons
 // The last thread of `child`, which ends alone, ended and was let go of: the process leaves the host
 // process, its descriptors close, its parent hears of its end with the wait status asked for
 // (kernel_process_ending), else `exit_code`'s, and the host lets go of the rest (process_release).
-// With no lock held.
+// With no lock held: this takes the process's locks (KERNEL_LOCKS_HOST: the host's own,
+// kernel_lock_host) and lets go of them before process_release.
 void kernel_inprocess_end(KernelInprocess *inprocess, KernelInprocessChild *child, int exit_code);
 
 // HostProc.end_alone for the host process's processes (kernel_process_end_request).

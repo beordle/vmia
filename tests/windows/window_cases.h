@@ -6,7 +6,7 @@
 // has nothing there (it is the window's placeholders), so that nothing else of the host's lands
 // in it. Then a fork into a second window of the same process (core/mm/mm.h, mm_fork_copy, which
 // a host process that runs several guest processes forks with): private memory copied, shared
-// memory the same in both, and the second window given back whole. Runs on Windows, or under Wine
+// memory the same in both, and the second window, kept for the next process, given back whole. Runs on Windows, or under Wine
 // (tests/windows/run.sh).
 
 #include "../core/check.h"
@@ -87,6 +87,7 @@ static void fork_cases(const char *setting, int chunked) {
     windows_release_allocations(&child, other_allocations);
     free(child.regions);
     windows_window_close(&other);
+    guest_window_drop_kept(); // the window core kept for the next process goes too
     MEMORY_BASIC_INFORMATION info = {0};
     if (base) // a linear window's reservation (a chunked one's slots are where its tables said)
         CHECK(VirtualQuery((void *)base, &info, sizeof(info)) && info.State == MEM_FREE &&
