@@ -4809,7 +4809,7 @@ static int darwin_spawn_files(KernelFiles *kernel_files, const DarwinSpawnReques
             if (error) return error;
             if (flags & KOPEN_CREAT) return -LINUX_EOPNOTSUPP;
             GuestFileDescription *opened;
-            error = kernel_files_open(kernel_files, action->path, flags, &opened);
+            error = kernel_files_open_action(kernel_files, action->path, flags, &opened);
             if (!error) error = guest_fd_install_file(files, action->fd, opened, 0);
             target = action->fd;
             break;
@@ -5766,6 +5766,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
     case 73: call.number = 215; break;         // munmap
     case 74: call.number = 226; break;         // mprotect
     case 75: result.value = darwin_madvise(memory, args[0], args[1], (int)args[2]); break;
+    case 95: case 408: call.number = 82; break; // fsync, fsync_nocancel
     case 81:                                 // getpgrp
         call.args[0] = 0;
         call.number = 155;                   // getpgid(0)

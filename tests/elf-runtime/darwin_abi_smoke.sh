@@ -154,7 +154,12 @@ mach|iokit|overlay|file-flags|sandbox-files|sandbox-mmap|sandbox-sysctl|shm|laun
         xattr -w com.example.vmia.attribute sample "$out/root/vmia-xattr-open"
         xattr -w com.example.vmia.attribute restricted "$out/root/vmia-xattr-restricted"
         xattr -w user.vmia.vfs-fixture private "$out/root/vmia-xattr-open"
+        xattr -w com.example.vmia.named hidden "$out/root/vmia-xattr-open"
         ln -s /vmia-xattr-restricted "$out/root/vmia-xattr-alias"
+        mkdir -p "$out/root/vmia-read-policy/AB-19"
+        printf 'r' > "$out/root/vmia-read-policy/AB-19/blocked"
+        touch "$out/root/vmia-read-policy/AB-19/blocked-extra"
+        ln -s /vmia-read-policy/AB-19/blocked "$out/root/vmia-read-policy/alias"
         xcrun clang -arch arm64 -O2 -DVMIA_MIXED_EXEC "$fixtures/darwin_sandbox_namespace_child.c" -framework IOKit \
             -framework CoreFoundation \
             -o "$out/root/namespace-child"

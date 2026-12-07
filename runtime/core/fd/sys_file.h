@@ -71,6 +71,7 @@ int kernel_files_mknod(const KernelPath *path, uint32_t mode, uint64_t device);
 // Opens guest path `path` (a host string) for the host itself, with open flags `kflags`: the open
 // file, with a reference, in *file. Returns 0 or a negative errno.
 int kernel_files_open(KernelFiles *files, const char *path, uint64_t kflags, GuestFileDescription **file);
+int kernel_files_open_action(KernelFiles *files, const char *path, uint64_t kflags, GuestFileDescription **file);
 
 // The whole contents of a file that execve loads: a view the host mapped (KernelFileOps.view),
 // or a copy. Read-only either way. With what the file was before any of it was read: its stat,

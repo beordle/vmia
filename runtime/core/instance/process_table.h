@@ -453,7 +453,7 @@ int kernel_ptable_capture_darwin_sandbox(KernelProcessTable *table, int32_t obse
                                         KernelDarwinSandboxPolicy *snapshot, int *platform);
 enum KernelDarwinSandboxPathOp {
     KERNEL_DARWIN_SANDBOX_FLAGS, KERNEL_DARWIN_SANDBOX_UNLINK, KERNEL_DARWIN_SANDBOX_CREATE,
-    KERNEL_DARWIN_SANDBOX_WRITE_DATA,
+    KERNEL_DARWIN_SANDBOX_READ_DATA, KERNEL_DARWIN_SANDBOX_WRITE_DATA,
     KERNEL_DARWIN_SANDBOX_WRITE_MODE, KERNEL_DARWIN_SANDBOX_WRITE_OWNER,
     KERNEL_DARWIN_SANDBOX_MAP_EXECUTABLE, KERNEL_DARWIN_SANDBOX_WRITE_TIMES, KERNEL_DARWIN_SANDBOX_IOCTL,
     KERNEL_DARWIN_SANDBOX_EXEC, KERNEL_DARWIN_SANDBOX_EXEC_INTERPRETER,
@@ -465,6 +465,8 @@ enum KernelDarwinSandboxPathOp {
 // A NULL path checks whether the operation is unconditionally allowed.
 int kernel_ptable_darwin_sandbox_path(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxPathOp op,
                                      const char *path, uint32_t mode);
+int kernel_ptable_darwin_sandbox_xattr(KernelProcessTable *table, int32_t pid, enum KernelDarwinSandboxPathOp op,
+                                     const char *path, const char *name);
 int kernel_ptable_darwin_sandbox_socket(KernelProcessTable *table, int32_t pid, unsigned operation, const char *path);
 enum KernelDarwinSandboxShmOp {
     KERNEL_DARWIN_SHM_READ, KERNEL_DARWIN_SHM_CREATE, KERNEL_DARWIN_SHM_WRITE, KERNEL_DARWIN_SHM_UNLINK,
