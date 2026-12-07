@@ -13,6 +13,7 @@
 #include "core/task/sys_task.h"
 #include "core/task/task.h"
 #include "core/task/vfork.h"
+#include "core/task/process_set.h"
 #include "../posix/host_file.h"
 
 #include <errno.h>
@@ -108,13 +109,21 @@ void linux_signals_catch(int signal, siginfo_t *info, void *context) {
     // The host's terminal signals its whole foreground group, every worker of the instance; the
     // relay posts it to the processes this one runs that are in the guest's foreground group.
     if (info->si_code == SI_KERNEL && terminal_signal(signal)) {
-        kernel_signal_from_terminal(process, *host->host_terminal, signal);
+        if (host->set) kernel_process_set_terminal(host->set, process, *host->host_terminal, signal);
+        else kernel_signal_from_terminal(process, *host->host_terminal, signal);
         errno = saved_errno;
         return;
     }
     SignalFor to;
     LinuxSignalfdSiginfo record = guest_record(info, &to);
     KernelProcess *running = task ? task->process : process;
+    // Several guest processes: what came from outside the instance for the host process is the
+    // root's, whichever thread the host gave it to.
+    if (host->set && to != FOR_RUNNING && process != host->own->process) {
+        kernel_signal_post(host->own->process, NULL, HOST_SIGNAL_PROCESS, &record);
+        errno = saved_errno;
+        return;
+    }
     switch (to) {
     case FOR_PROCESS:
         // At the thread a vfork child runs on (core/task/vfork.h): the parent's, whose other threads
@@ -168,7 +177,8 @@ static void route_signal(int signal, HostSignalRoute route) {
     // caught whatever the guest does with its signal 64, which the kernel then drops.
     HostSigaction action = {.handler = (void *)linux_signals_catch, .flags = SA_SIGINFO | SA_ONSTACK, .mask = ~UINT64_C(0)};
     // Nor SIGCHLD: ignored, the host would reap the worker's children itself (reap_host_children).
-    if (route == HOST_SIGNAL_IGNORE && signal != LINUX_KICK_SIGNAL && signal != SIGCHLD)
+    // Nor where the host process runs several guest processes: one's disposition is not another's.
+    if (route == HOST_SIGNAL_IGNORE && signal != LINUX_KICK_SIGNAL && signal != SIGCHLD && !host->set)
         action = (HostSigaction){.handler = SIG_IGN};
     host_sigaction(signal, &action, NULL);
 }
@@ -250,8 +260,13 @@ static void job_stopped(KernelProcess *process, int signal) {
     if (host->signals(process)->process->pid == 1) kill(getppid(), SIGCHLD);
 }
 
+static int end_alone(KernelProcess *process, int signal) {
+    return host->set && host->end_alone ? host->end_alone(process, signal) : 0;
+}
+
 static const HostProc host_proc = {.route_signal = route_signal,
                                    .default_action = default_action,
+                                   .end_alone = end_alone,
                                    .job_stopped = job_stopped,
                                    .start_exec = linux_zygote_exec};
 
@@ -318,6 +333,7 @@ static void *async_main(void *argument) {
     for (;;) {
         siginfo_t info;
         int signal = take_watched_signal(&wanted, &info);
+        if (atomic_load(&signals->closing)) break;
         if (signal < 0) continue;
         // The doorbell of the child-signal mailbox (a tgkill to this thread), or the host's own
         // SIGCHLD for a host child: neither is the guest's. The signal, if any, is in the table,
@@ -355,6 +371,8 @@ static void *async_main(void *argument) {
         }
         kernel_lock_release(task);
     }
+    kernel_current = NULL;
+    sem_post(&signals->watch_ended);
     return NULL;
 }
 
@@ -371,6 +389,7 @@ static pid_t async_thread(LinuxSignals *signals) {
         pthread_attr_init(&attributes);
         pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
         sem_init(&signals->watch_started, 0, 0);
+        sem_init(&signals->watch_ended, 0, 0);
         if (!pthread_create(&thread, &attributes, async_main, signals))
             while (sem_wait(&signals->watch_started) && errno == EINTR) {}
         pthread_attr_destroy(&attributes);
@@ -422,4 +441,19 @@ void linux_signals_inherit(KernelProcess *process) {
 void linux_signals_forked(LinuxSignals *signals) {
     signals->watch_tid = 0;
     pthread_mutex_init(&signals->watch_lock, NULL);
+}
+
+void linux_signals_close(LinuxSignals *signals) {
+    pthread_mutex_lock(&signals->watch_lock);
+    pid_t tid = signals->watch_tid;
+    if (tid) {
+        atomic_store(&signals->closing, 1);
+        syscall(SYS_tgkill, getpid(), tid, SIGCHLD);
+        while (sem_wait(&signals->watch_ended) && errno == EINTR) {}
+        sem_destroy(&signals->watch_started);
+        sem_destroy(&signals->watch_ended);
+        signals->watch_tid = 0;
+    }
+    pthread_mutex_unlock(&signals->watch_lock);
+    pthread_mutex_destroy(&signals->watch_lock);
 }
