@@ -41,7 +41,7 @@ for test in "$here"/test_*.c; do
     # shellcheck disable=SC2086 # word lists; paths contain no spaces
     if ! "$zig" cc -target x86_64-windows-gnu -std=c11 -O2 -Wall -Wextra -Werror \
             -I "$runtime" -I "$runtime/core" $cflags \
-            "$test" $sources -lbcrypt -lws2_32 -luser32 -o "$out/$name.exe" >"$out/$name.build.log" 2>&1; then
+            "$test" $sources -lbcrypt -lws2_32 -luser32 -lwinmm -lole32 -o "$out/$name.exe" >"$out/$name.build.log" 2>&1; then
         sed 's/^/    /' "$out/$name.build.log"
         printf '%s: build FAILED\n' "$name"
         failed="$failed $name"
