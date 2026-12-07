@@ -205,6 +205,12 @@ int kernel_signal_word_wait(void *context, KernelTask *task, _Atomic uint32_t *e
 // the process stays frozen until kernel_signal_thaw lets its threads go on.
 void kernel_signal_freeze(KernelTask *freezer);
 void kernel_signal_thaw(KernelProcess *process);
+// The same freeze where no thread may wait for it (M:1: the scheduler, core/sched/sched.h, which
+// runs between two slices with no lock held): kernel_signal_freeze_begin marks the process freezing
+// and interrupts its threads, and returns; kernel_signal_frozen says whether every thread has
+// parked or is ending, the test kernel_signal_freeze waits for.
+void kernel_signal_freeze_begin(KernelProcess *process);
+int kernel_signal_frozen(const KernelProcess *process);
 // Where the host stops a thread of a freezing process: at the end of a system call, after
 // kernel_syscall_exit when that returned 1 (a freeze or a stop interrupts each thread,
 // KERNEL_EXIT_SIGNAL), and at a safe point, after signal delivery, with the registers the guest

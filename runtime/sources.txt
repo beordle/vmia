@@ -47,6 +47,7 @@ core/task/timer.c
 core/snapshot/snapshot.c
 core/snapshot/session_format.c
 core/snapshot/snapshot_process_table.c
+core/sched/sched.c
 core/event/kernel_lock.c
 core/syscall_table.c
 core/task/vdso.c
