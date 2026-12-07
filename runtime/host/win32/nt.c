@@ -291,13 +291,13 @@ int nt_owner_read(HANDLE handle, KernelOwner *out) {
     _Alignas(8) unsigned char get[8 + sizeof(KERNEL_OWNER_EA)] = {0};
     get[4] = EA_NAME_LENGTH;
     memcpy(get + 5, KERNEL_OWNER_EA, sizeof(KERNEL_OWNER_EA));
-    _Alignas(8) unsigned char full[EA_HEADER + sizeof(KERNEL_OWNER_EA) + KERNEL_OWNER_SIZE + 8] = {0};
+    _Alignas(8) unsigned char full[EA_HEADER + sizeof(KERNEL_OWNER_EA) + KERNEL_OWNER_MAX + 8] = {0};
     NtIoStatusBlock io;
     NtStatus status = ntdll.query_ea(handle, &io, full, sizeof(full), TRUE, get, sizeof(get), NULL, TRUE);
     if (status < 0) return 0;
     // An absent attribute comes back with no value.
     size_t name_length = full[5], value_length = (size_t)full[6] | (size_t)full[7] << 8;
-    if (name_length != EA_NAME_LENGTH || value_length != KERNEL_OWNER_SIZE) return 0;
+    if (name_length != EA_NAME_LENGTH || value_length < KERNEL_OWNER_SIZE || value_length > KERNEL_OWNER_MAX) return 0;
     return !kernel_owner_decode(full + EA_HEADER + name_length + 1, value_length, out);
 }
 
@@ -305,13 +305,13 @@ int nt_owner_read(HANDLE handle, KernelOwner *out) {
 // negative Linux errno.
 static int owner_write(HANDLE handle, const KernelOwner *owner) {
     if (!resolved() || !ntdll.set_ea) return -LINUX_EPERM;
-    _Alignas(8) unsigned char full[EA_HEADER + sizeof(KERNEL_OWNER_EA) + KERNEL_OWNER_SIZE] = {0};
+    _Alignas(8) unsigned char full[EA_HEADER + sizeof(KERNEL_OWNER_EA) + KERNEL_OWNER_MAX] = {0};
     full[5] = EA_NAME_LENGTH;
-    full[6] = owner ? KERNEL_OWNER_SIZE : 0;
     memcpy(full + EA_HEADER, KERNEL_OWNER_EA, sizeof(KERNEL_OWNER_EA));
-    if (owner) kernel_owner_encode(owner, full + EA_HEADER + sizeof(KERNEL_OWNER_EA));
+    size_t length = owner ? kernel_owner_encode(owner, full + EA_HEADER + sizeof(KERNEL_OWNER_EA)) : 0;
+    full[6] = (unsigned char)length;
     NtIoStatusBlock io;
-    NtStatus status = ntdll.set_ea(handle, &io, full, (ULONG)(owner ? sizeof(full) : sizeof(full) - KERNEL_OWNER_SIZE));
+    NtStatus status = ntdll.set_ea(handle, &io, full, (ULONG)(EA_HEADER + sizeof(KERNEL_OWNER_EA) + length));
     if (status >= 0) return 0;
     // No attributes on this file system (FAT, a network share), or none at all (Wine).
     if (status == STATUS_EAS_NOT_SUPPORTED_ || status == STATUS_ACCESS_DENIED_ || nt_unsupported(status))
@@ -320,12 +320,14 @@ static int owner_write(HANDLE handle, const KernelOwner *owner) {
 }
 
 int nt_set_owner(HANDLE handle, uint32_t uid, uint32_t gid, uint32_t mode) {
-    KernelOwner record;
-    kernel_owner_record(uid, gid, mode, 1, &record);
+    KernelOwner record, current;
+    int has_current = nt_owner_read(handle, &current);
+    kernel_owner_update(has_current ? &current : NULL, uid, gid, mode, 1, &record);
     int error = owner_write(handle, &record);
     // Where the host keeps no attribute, the standard user's file without special bits is what
     // the host shows anyway, but for its exact permission bits.
-    if (error == -LINUX_EPERM && !kernel_owner_record(uid, gid, mode, 0, &record)) error = 0;
+    if (error == -LINUX_EPERM && !kernel_owner_update(has_current ? &current : NULL, uid, gid, mode, 0, &record))
+        error = 0;
     return error;
 }
 

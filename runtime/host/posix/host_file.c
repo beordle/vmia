@@ -594,7 +594,7 @@ static int lend_permission(const OwnerName *file, mode_t bit, mode_t *restore) {
 
 static int read_owner(const OwnerName *file, KernelOwner *out) {
     if (owner_unsupported()) return 0;
-    unsigned char bytes[KERNEL_OWNER_SIZE];
+    unsigned char bytes[KERNEL_OWNER_MAX];
     ssize_t size = get_attribute(file, bytes, sizeof(bytes));
     mode_t restore;
     if (size < 0 && errno == EACCES && lend_permission(file, S_IRUSR, &restore)) {
@@ -609,12 +609,12 @@ static int read_owner(const OwnerName *file, KernelOwner *out) {
 
 static int write_owner(const OwnerName *file, const KernelOwner *owner) {
     if (owner_unsupported()) return owner ? -LINUX_EPERM : 0;
-    unsigned char bytes[KERNEL_OWNER_SIZE];
-    if (owner) kernel_owner_encode(owner, bytes);
-    int result = owner ? set_attribute(file, bytes, sizeof(bytes)) : remove_attribute(file);
+    unsigned char bytes[KERNEL_OWNER_MAX];
+    size_t length = owner ? kernel_owner_encode(owner, bytes) : 0;
+    int result = owner ? set_attribute(file, bytes, length) : remove_attribute(file);
     mode_t restore;
     if (result && errno == EACCES && lend_permission(file, S_IWUSR, &restore)) {
-        result = owner ? set_attribute(file, bytes, sizeof(bytes)) : remove_attribute(file);
+        result = owner ? set_attribute(file, bytes, length) : remove_attribute(file);
         int saved = errno;
         (void)chmod(file->path, restore);
         errno = saved;
@@ -665,7 +665,7 @@ static int read_owner_at(void *context, KernelOwner *out) {
     const OwnerAt *at = context;
 #if defined(__linux__) && defined(__x86_64__)
     if (!owner_unsupported()) {
-        unsigned char bytes[KERNEL_OWNER_SIZE];
+        unsigned char bytes[KERNEL_OWNER_MAX];
         ssize_t size = getxattr_at(at->dir, at->name, at->nofollow, bytes, sizeof(bytes));
         if (size >= 0) return kernel_owner_decode(bytes, (size_t)size, out) ? 0 : 1;
         if (errno != ENOSYS && errno != EACCES) return no_attribute(errno) ? 0 : -linux_errno_from_posix(errno);
@@ -696,6 +696,8 @@ int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, u
     if (!keeps_owner(status.st_mode)) return needed ? -LINUX_EPERM : 0;
     OwnerName file;
     int error = owner_name(dir, name, nofollow, &file);
+    KernelOwner current;
+    if (!error) needed = kernel_owner_update(read_owner(&file, &current) > 0 ? &current : NULL, uid, gid, mode, 0, &owner);
     if (!error) error = write_owner(&file, needed ? &owner : NULL);
     kernel_owner_forget((uint64_t)status.st_dev, (uint64_t)status.st_ino);
     if (!error && (status.st_mode & 07777) != (mode & 07777) &&
@@ -709,7 +711,8 @@ void host_owner_chmod_at(int dir, const char *name, int nofollow, uint32_t mode)
     KernelOwner owner;
     if (owner_name(dir, name, nofollow, &file) || read_owner(&file, &owner) <= 0) return;
     // The record holds the bits the host may drop (set-ID); it changes with the mode.
-    int needed = kernel_owner_record(owner.uid, owner.gid, mode, 0, &owner);
+    KernelOwner current = owner;
+    int needed = kernel_owner_update(&current, owner.uid, owner.gid, mode, 0, &owner);
     (void)write_owner(&file, needed ? &owner : NULL);
 }
 
