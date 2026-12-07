@@ -238,6 +238,7 @@ host/win32/dialer_host.c
 arch/aarch64/shadow_emit.c
 arch/aarch64/insn_isa.c
 arch/aarch64/store_decode.c
+arch/aarch64/access_decode.c
 arch/aarch64/shadow_entry.S
 
 # A guest architecture's Linux ABI for core/ (abi/guest_abi.h), in the workers whose process

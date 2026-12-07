@@ -119,8 +119,14 @@ typedef struct AArch64ThreadState {
     // code it can ([1]). A new thread's are zero (no space).
     ShadowCodeSpace spaces[2];
     // The guest window the thread runs in (arch/window.h), NULL for none: saved_sp is then the host
-    // address of the guest's stack pointer, and fixed_bias the window's base.
+    // address of the guest's stack pointer, and fixed_bias the window's base (a chunked window's
+    // delta table).
     const GuestWindow *window;
+    // A fault of translated code the worker took and left for the thread's safe point
+    // (engine/shadow/aarch64.h, aarch64_shadow_defer_fault): its Linux signal (0: none), code and
+    // address as the host reported it, which the engine makes the guest's there.
+    int fault_signal, fault_code;
+    uint64_t fault_address;
 } AArch64ThreadState;
 
 // The guest's stack pointer, a guest address (in a window, saved_sp is the host's), which whatever
