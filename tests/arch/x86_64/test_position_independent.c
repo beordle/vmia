@@ -102,6 +102,9 @@ int main(void) {
         {"chunked", {.immutable = 1, .window = X86_WINDOW_CHUNKED, .window_shift = 24}},
         {"chunked-21", {.immutable = 1, .window = X86_WINDOW_CHUNKED, .window_shift = 21}},
         {"linear-polling", {.immutable = 1, .window = X86_WINDOW_LINEAR, .poll_safe_points = 1}},
+        // Translated ahead of time (refactor/27-shared-translations.md, section 13): nothing writes the
+        // code once placed, and it runs at any address with the bank's frame around it.
+        {"chunked-ahead-of-time", {.immutable = 1, .ahead_of_time = 1, .window = X86_WINDOW_CHUNKED, .window_shift = 24}},
     };
     for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); ++k) {
         X86TranslateRequest kind = kinds[k].kind;
