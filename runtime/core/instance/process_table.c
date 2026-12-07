@@ -783,6 +783,9 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
             record->darwin_responsible_identity = creator->darwin_responsible_identity;
             record->darwin_sandbox = creator->darwin_sandbox;
             record->darwin_platform_binary = creator->darwin_platform_binary;
+            record->darwin_nice = creator->darwin_nice;
+            record->darwin_disk_policy = creator->darwin_disk_policy;
+            record->darwin_bg_disk_policy = creator->darwin_bg_disk_policy;
             const KernelDarwinEntitlements *inherited = &records->darwin_entitlements[creator - records->records];
             entitlements->size = inherited->size;
             if (inherited->size && inherited->size <= sizeof(entitlements->bytes))
@@ -1114,6 +1117,92 @@ int kernel_ptable_darwin_dirty(KernelProcessTable *table, int32_t observer, int3
                                             DARWIN_SANDBOX_PROCESS_DIRTYCONTROL, relation);
         }
         if (!result) result = darwin_dirty_change(process, self, operation, flags);
+    }
+    unlock(table);
+    return result;
+}
+
+static int darwin_set_priority(KernelPidTable *records, const KernelPidRecord *actor, KernelPidRecord *target,
+                               const KernelCredentials *caller, int nice) {
+    unsigned relation = actor == target ? DARWIN_SANDBOX_TARGET_SELF :
+        target->parent == actor->id ? DARWIN_SANDBOX_TARGET_CHILD : 0;
+    int error = sandbox_process_target(records, actor, DARWIN_SANDBOX_SYSTEM_SCHED, relation);
+    if (error) return error;
+    int privileged = kernel_userns_capable(&records->user_namespaces, caller, target->cred.user_namespace,
+                                           KERNEL_CAP_SYS_NICE);
+    if (target->cred.euid != caller->euid && target->cred.euid != caller->uid && !privileged) return -LINUX_EPERM;
+    if (nice < target->darwin_nice && !privileged) return -LINUX_EACCES;
+    target->darwin_nice = (int8_t)nice;
+    return 0;
+}
+
+int kernel_ptable_darwin_priority(KernelProcessTable *table, int32_t observer, const KernelCredentials *caller,
+                                 enum KernelDarwinPriorityScope scope, uint32_t who, int set, int *nice) {
+    if (!table) return -LINUX_EOPNOTSUPP;
+    enum { NICE_MIN = -20, NICE_MAX = 20 };
+    if (set && *nice < NICE_MIN) *nice = NICE_MIN;
+    if (set && *nice > NICE_MAX) *nice = NICE_MAX;
+    lock(table);
+    KernelPidTable *records = table->records;
+    KernelPidRecord *actor = live_process(records, observer);
+    int result = -LINUX_ESRCH;
+    if (actor && scope == DARWIN_PRIORITY_PROCESS) {
+        const KernelPidNamespace *ns = pidns_for(records, observer);
+        KernelPidRecord *target = who ? live_process(records, pidns_resolve(records, ns, (int32_t)who)) : actor;
+        if (target) {
+            result = set ? darwin_set_priority(records, actor, target, caller, *nice) : 0;
+            if (!set) *nice = target->darwin_nice;
+        }
+    } else if (actor) {
+        const KernelPidNamespace *ns = pidns_for(records, observer);
+        int32_t group = scope == DARWIN_PRIORITY_GROUP
+            ? (who ? pidns_group(records, ns, (int32_t)who, 0, 1) : actor->pgid) : 0;
+        int minimum = NICE_MAX;
+        FOR_EACH_PROCESS(records, target) {
+            if (target->state == KERNEL_PID_ZOMBIE || target->exiting ||
+                !pidns_visible(records, ns, target->id)) continue;
+            if (scope == DARWIN_PRIORITY_GROUP ? !group || target->pgid != group : target->cred.euid != who) continue;
+            if (result == -LINUX_ESRCH) result = 0;
+            if (set) {
+                int error = darwin_set_priority(records, actor, target, caller, *nice);
+                if (error && !result) result = error;
+            } else if (target->darwin_nice < minimum) {
+                minimum = target->darwin_nice;
+            }
+        }
+        if (!set && !result) *nice = minimum;
+    }
+    unlock(table);
+    return result;
+}
+
+int kernel_ptable_darwin_disk_policy(KernelProcessTable *table, int32_t pid, int32_t tid,
+                                    enum KernelDarwinDiskScope scope, int set, int32_t *policy) {
+    if (!table) return -LINUX_EOPNOTSUPP;
+    enum { DISK_DEFAULT, DISK_IMPORTANT, DISK_PASSIVE, DISK_THROTTLE, DISK_UTILITY, DISK_STANDARD };
+    lock(table);
+    KernelPidTable *records = table->records;
+    KernelPidRecord *process = live_process(records, pid);
+    int result = process ? sandbox_process_target(records, process,
+        set ? DARWIN_SANDBOX_IOPOLICY_SET : DARWIN_SANDBOX_IOPOLICY_GET, DARWIN_SANDBOX_TARGET_SELF) : -LINUX_ESRCH;
+    if (!result) {
+        uint8_t *stored = &process->darwin_disk_policy;
+        if (scope == DARWIN_DISK_BACKGROUND) stored = &process->darwin_bg_disk_policy;
+        if (scope == DARWIN_DISK_THREAD) {
+            KernelPidRecord *thread = find(records, tid);
+            stored = thread && thread->tgid == pid ? &thread->darwin_thread_disk_policy : NULL;
+        }
+        if (!stored) {
+            result = -LINUX_ESRCH;
+        } else if (!set) {
+            *policy = scope == DARWIN_DISK_BACKGROUND && *stored == DISK_DEFAULT ? DISK_UTILITY : *stored;
+        } else if (*policy < DISK_DEFAULT || *policy > DISK_STANDARD ||
+                   (scope == DARWIN_DISK_BACKGROUND && *policy != DISK_DEFAULT &&
+                    *policy != DISK_THROTTLE && *policy != DISK_UTILITY)) {
+            result = -LINUX_EINVAL;
+        } else {
+            *stored = *policy == DISK_IMPORTANT ? DISK_DEFAULT : (uint8_t)*policy;
+        }
     }
     unlock(table);
     return result;

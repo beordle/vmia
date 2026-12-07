@@ -162,6 +162,38 @@ static int64_t darwin_resource_limit(KernelTask *task, const GuestHost *host, Gu
     return guest_copy_out(memory, call->args[1], limits, sizeof(limits));
 }
 
+static int64_t darwin_priority(KernelTask *task, const uint64_t args[6], int set) {
+    unsigned scope = (uint32_t)args[0];
+    uint32_t who = (uint32_t)args[1];
+    if (scope > DARWIN_PRIORITY_USER || who > INT32_MAX) return -LINUX_EINVAL;
+    const KernelCredentials *caller = kernel_task_cred(task);
+    if (scope == DARWIN_PRIORITY_USER) {
+        who = who ? kernel_cred_canonical_id(task, KERNEL_UID_MAP, who) : caller->euid;
+        if (who == UINT32_MAX) return -LINUX_ESRCH;
+    }
+    int nice = (int32_t)args[2];
+    int error = kernel_ptable_darwin_priority(kernel_cred_table(task->process), task->process->pid, caller,
+                                            scope, who, set, &nice);
+    if (error) return error;
+    // A negative nice value is still a successful signed 32-bit result.
+    return set ? 0 : (uint32_t)nice;
+}
+
+static int darwin_iopolicy(KernelTask *task, const uint64_t args[6]) {
+    enum { IO_POLICY_GET = 1, IO_POLICY_SET, IO_POLICY_DISK = 0 };
+    unsigned command = (uint32_t)args[0];
+    if (command != IO_POLICY_GET && command != IO_POLICY_SET) return -LINUX_EINVAL;
+    struct { int32_t scope, type, policy; } request;
+    KernelProcess *process = task->process;
+    if (guest_copy_in(process->memory, args[1], &request, sizeof(request))) return -LINUX_EFAULT;
+    if (request.type != IO_POLICY_DISK) return -LINUX_EOPNOTSUPP;
+    if (request.scope < DARWIN_DISK_PROCESS || request.scope > DARWIN_DISK_BACKGROUND) return -LINUX_EINVAL;
+    int error = kernel_ptable_darwin_disk_policy(kernel_cred_table(process), process->pid, task->tid,
+                                               request.scope, command == IO_POLICY_SET, &request.policy);
+    if (error || command == IO_POLICY_SET) return error;
+    return guest_copy_out(process->memory, args[1], &request, sizeof(request));
+}
+
 static int darwin_getpath(const GuestHost *host, const GuestMemory *memory, const uint64_t args[6]) {
     KernelFiles *files = host->kernel_files;
     const GuestFdResource *file = guest_fd_get(files->table, (int)args[0]);
@@ -5244,6 +5276,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         call.args[0] = 0;
         call.number = 155;                   // getpgid(0)
         break;
+    case 96: case 100: result.value = darwin_priority(task, args, number == 96); break;
     case 90:                                 // dup2
         if ((int)call.args[0] == (int)call.args[1]) {
             result.value = guest_fd_get_flags(host->files, (int)call.args[0]);
@@ -5349,6 +5382,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         else result.value = guest_copy_out(memory, call.args[0], &state->shared_cache_base, sizeof(state->shared_cache_base));
         break;
     case 301: case 302: result.value = darwin_mutex_wait_or_drop(task, darwin, args, number == 302); break;
+    case 322: result.value = darwin_iopolicy(task, args); break;
     case 327: { // issetugid
         const KernelCredentials *cred = kernel_task_cred(task);
         result.value = task->secure_exec || cred->uid != cred->euid || cred->gid != cred->egid;

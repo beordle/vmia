@@ -51,7 +51,7 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 24,
+    KERNEL_PID_TABLE_VERSION = 25,
     KERNEL_PROC_WATCHES = 1024,
     KERNEL_DARWIN_COALITION_TYPES = 2,
     KERNEL_DARWIN_COALITIONS = 4096,
@@ -171,6 +171,9 @@ typedef struct {
     uint16_t darwin_dirty_flags; // activity tracking options and current dirty state
     uint16_t darwin_sandbox; // one-based immutable policy slot shared with fork descendants
     uint8_t darwin_platform_binary;
+    int8_t darwin_nice;
+    uint8_t darwin_disk_policy, darwin_bg_disk_policy; // process policies inherited on fork
+    uint8_t darwin_thread_disk_policy; // first thread's in a process record
 } KernelPidRecord;
 
 typedef struct {
@@ -429,6 +432,12 @@ enum KernelDarwinDirtyOperation {
 };
 int kernel_ptable_darwin_dirty(KernelProcessTable *table, int32_t observer, int32_t target,
                               const KernelCredentials *caller, uint32_t operation, uint32_t flags);
+enum KernelDarwinPriorityScope { DARWIN_PRIORITY_PROCESS, DARWIN_PRIORITY_GROUP, DARWIN_PRIORITY_USER };
+int kernel_ptable_darwin_priority(KernelProcessTable *table, int32_t observer, const KernelCredentials *caller,
+                                 enum KernelDarwinPriorityScope scope, uint32_t who, int set, int *nice);
+enum KernelDarwinDiskScope { DARWIN_DISK_PROCESS, DARWIN_DISK_THREAD, DARWIN_DISK_BACKGROUND };
+int kernel_ptable_darwin_disk_policy(KernelProcessTable *table, int32_t pid, int32_t tid,
+                                    enum KernelDarwinDiskScope scope, int set, int32_t *policy);
 int kernel_ptable_install_darwin_sandbox(KernelProcessTable *table, int32_t pid, const uint8_t *bytes, size_t size);
 void kernel_ptable_set_darwin_platform(KernelProcessTable *table, int32_t pid, int verified);
 int kernel_ptable_prepare_darwin_exec(KernelProcessTable *table, int32_t pid, int interpreter,
