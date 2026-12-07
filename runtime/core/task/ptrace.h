@@ -10,7 +10,10 @@
 // Done: PTRACE_TRACEME, ATTACH, SEIZE, DETACH, CONT, KILL, SETOPTIONS (kept), GETEVENTMSG,
 // GETSIGINFO, SETSIGINFO; signal-delivery-stops (a signal the thread ignores stops it too), and the
 // signal the tracer's restart passes on, suppresses or replaces; a tracer that ends lets its
-// tracees go. Not yet (EIO): registers and memory, system call stops, events, single steps.
+// tracees go. Registers and memory: PEEK/POKE TEXT, DATA and USER, GET/SET REGS and FPREGS,
+// GET/SET REGSET (NT_PRSTATUS, NT_PRFPREG), GET/SET SIGMASK, which the stopped tracee answers
+// itself, in its own host process (KernelPtraceRequest). Not yet (EIO): system call stops, events,
+// single steps, hardware debug registers.
 
 #include "core/task/cred.h"
 #include "core/task/signal.h"
@@ -44,9 +47,11 @@ int64_t kernel_sys_ptrace(struct KernelTask *task, const uint64_t args[6]);
 // Whether a tracer traces the thread.
 int kernel_ptrace_traced(const struct KernelTask *task);
 // A signal-delivery-stop: the thread, about to deliver the signal in *info with its registers in
-// `regs`, stops for its tracer and sleeps until it is restarted. Returns the signal to deliver now
-// (0: none), with *info as the tracer left it; *info's own signal at once when nobody traces it.
+// `regs`, after system call `syscall` (-1: out of one), stops for its tracer and sleeps until it is
+// restarted, answering its tracer's requests meanwhile. Returns the signal to deliver now (0:
+// none), with *info as the tracer left it; *info's own signal at once when nobody traces it.
 // Called in signal delivery, under the SIGNAL class's locks, which the sleep lets go of.
-int kernel_ptrace_signal(struct KernelTask *task, struct GuestContext *regs, LinuxSignalfdSiginfo *info);
+int kernel_ptrace_signal(struct KernelTask *task, struct GuestContext *regs, int64_t syscall,
+                         LinuxSignalfdSiginfo *info);
 
 #endif

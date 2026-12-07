@@ -246,9 +246,11 @@ arch/aarch64/shadow_entry.S
 # sets KernelProcess.abi.
 [abi-x86_64]
 abi/x86_64/signal_frame.c
+abi/x86_64/ptrace.c
 
 [abi-aarch64]
 abi/aarch64/signal_frame.c
+abi/aarch64/ptrace.c
 
 [macos-x86_64-compat]
 host/darwin/compat_x86.c
