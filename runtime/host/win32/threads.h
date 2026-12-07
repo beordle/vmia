@@ -25,7 +25,9 @@ typedef struct WindowsGuestThread {
     struct WindowsGuestThread *next; // in the registry
 } WindowsGuestThread;
 
-// The process's first thread, whose tid is the pid: the registry's only one.
+// The process's first thread, whose tid is the pid: the registry's only one. What its task holds
+// already (the credentials and name kernel_process_start or kernel_process_forked gave it) stays;
+// the rest of `main` is the caller's to have zeroed.
 void windows_threads_start(WindowsGuestThread *main, KernelProcess *process);
 
 // A thread `parent` creates (core/task/sys_task.h, kernel_task_clone): registered under `tid`, the

@@ -83,18 +83,12 @@ typedef struct WindowsSnapshotProcess {
 // for `process`, which must stay. 0, or -1 when its thread cannot start.
 int windows_snapshot_control(HANDLE pipe, const WindowsSnapshotProcess *process);
 
-// Restores the snapshot in `file` (which this closes) into the empty process: set up as for a
-// new program, with its mounts, signals and, in an instance, its process table, but no thread and
-// no descriptor. `thread` makes each thread (KernelSnapshotRestore.thread) and adds it to
-// `threads`, which must then hold one at least; `translator` is the
-// engine's (abi/isa_policy.h), and *isa the instruction set to hold the guest to, as it was held.
-// NULL, or what failed (in `message` when it is the snapshot's).
-const char *windows_snapshot_restore(HANDLE file, const WindowsSnapshotProcess *process, const char *remap,
-                                     const GuestIsaTranslator *translator,
-                                     int (*thread)(KernelSnapshotRestore *restore,
-                                                   const KernelSnapshotThreadRecord *record, KernelTask **task),
-                                     const KernelSnapshotRestoredThreads *threads, GuestIsaPolicy *isa,
-                                     char *message, size_t capacity);
+// Restores member `index` of the snapshot in `file` (which this closes; 0 for a snapshot of one
+// process) into the empty process: set up as for a new program, with its mounts, signals and its
+// process table, but no thread and no descriptor. `thread` makes each thread
+// (KernelSnapshotRestore.thread) and adds it to `threads`, which must then hold one at least;
+// `translator` is the engine's (abi/isa_policy.h), and *isa the instruction set to hold the guest
+// to, as it was held. NULL, or what failed (in `message` when it is the snapshot's).
 const char *windows_snapshot_restore_member(HANDLE file, unsigned index, const WindowsSnapshotProcess *process,
                                      const char *remap, const GuestIsaTranslator *translator,
                                      int (*thread)(KernelSnapshotRestore *, const KernelSnapshotThreadRecord *, KernelTask **),
