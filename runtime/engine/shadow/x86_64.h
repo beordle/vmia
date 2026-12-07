@@ -412,6 +412,19 @@ void x86_shadow_unlock(X86ShadowSpace *engine);
 // result in the child) and stack `rsp` (the parent's when 0), in the parent's engine. The dispatch
 // stack is `dispatch_sp`.
 void x86_shadow_thread_clone(X86ThreadState *child, const X86ThreadState *parent, void *dispatch_sp, uint64_t rsp);
+// The same for the first thread of a fork child in another address space of the host process
+// (refactor/22-single-process.md, section 15): `parent`'s guest state at its system call, with RAX
+// 0 and stack `rsp` (the parent's when 0), in `engine`, the child's, whose window the stack pointer
+// is now in.
+void x86_shadow_thread_fork(X86ThreadState *child, const X86ThreadState *parent, X86ShadowSpace *engine,
+                            uint64_t rsp);
+
+// A guest process ended while its host process goes on: the engine of its memory drops everything
+// it made of it (x86_shadow_reset_all), and lets its memory be. x86_shadow_rebind then makes it the
+// engine of `memory` in `window` (the host's, X86ShadowHost.memory and .window), another process's,
+// as x86_shadow_init would, keeping what it reserved for itself. Called with no thread in it.
+void x86_shadow_close(X86ShadowSpace *engine);
+void x86_shadow_rebind(X86ShadowSpace *engine, GuestMemory *memory, const GuestWindow *window);
 
 // Asks the thread to stop at a safe point before it runs more translated code. Async-signal-safe;
 // any thread may call it. The thread does not notice until it is interrupted (x86_shadow_steer)

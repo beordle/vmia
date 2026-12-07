@@ -666,6 +666,38 @@ void x86_shadow_thread_clone(X86ThreadState *child, const X86ThreadState *parent
     child->task = NULL; // the host's to give
 }
 
+static void reset_all_locked(X86ShadowSpace *engine);
+
+void x86_shadow_thread_fork(X86ThreadState *child, const X86ThreadState *parent, X86ShadowSpace *engine,
+                            uint64_t rsp) {
+    if (!rsp) rsp = x86_guest_rsp(parent);
+    x86_shadow_thread_clone(child, parent, NULL, 0);
+    child->engine = engine;
+    child->window = guest_window_active(&engine->host.window) ? &engine->host.window : NULL;
+    x86_set_guest_rsp(child, rsp);
+}
+
+void x86_shadow_close(X86ShadowSpace *engine) {
+    lock_engine(engine);
+    reset_all_locked(engine);
+    exec_hooks_set(engine->host.memory, NULL, NULL);
+    kernel_mutex_unlock(&engine->lock);
+}
+
+void x86_shadow_rebind(X86ShadowSpace *engine, GuestMemory *memory, const GuestWindow *window) {
+    lock_engine(engine);
+    engine->host.memory = memory;
+    engine->host.window = *window;
+    engine->watch.memory = memory;
+    kernel_mutex_unlock(&engine->lock);
+    static const ExecHooks hooks = {
+        .invalidate = invalidate_range,
+        .host_block = no_op,
+        .host_unblock = no_op,
+    };
+    exec_hooks_set(memory, &hooks, engine);
+}
+
 // The thread got to its safe point, or went away: what diverted it is no longer needed.
 static void arrived(X86ShadowSpace *engine, X86ThreadState *state) {
     if (__atomic_exchange_n(&state->diverted, 0, __ATOMIC_SEQ_CST)) __atomic_sub_fetch(&engine->diverting, 1, __ATOMIC_SEQ_CST);

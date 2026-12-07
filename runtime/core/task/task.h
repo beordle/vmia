@@ -113,7 +113,17 @@ typedef struct KernelProcess {
     KernelLocks locks;
     // Its timers (core/task/timer.h): ITIMER_REAL and the POSIX timers, from their first use.
     struct KernelTimers *timers;
+    // A guest process that ends while its host process goes on (refactor/22-single-process.md,
+    // section 15; HostProc.end_alone): its wait status with KERNEL_PROCESS_END_SET once its end is
+    // asked for (kernel_process_end_request), and whether its threads were told
+    // (kernel_process_end_apply), under the locks of the SIGNAL class.
+    _Atomic uint32_t end_status;
+    int end_applied;
+    // The next process of the same host process (core/task/process_set.h).
+    struct KernelProcess *set_next;
 } KernelProcess;
+
+enum { KERNEL_PROCESS_END_SET = 1u << 31 };
 
 typedef struct KernelTask {
     KernelProcess *process;

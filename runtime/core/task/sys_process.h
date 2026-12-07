@@ -32,6 +32,24 @@ void kernel_process_show(KernelProcess *process, const KernelExec *program);
 // KernelCloneArgs.pid): `task`, the thread that forked, is its only thread now.
 void kernel_process_forked(KernelTask *task, int32_t pid, int64_t host, int64_t host_thread);
 
+// A fork child that runs in the host process that forks, in an address space of its own
+// (refactor/22-single-process.md, section 15; the caller copies the memory, mm_fork_copy): `child`,
+// zeroed but for its memory and locks, becomes a copy of the process of `task` as Linux's fork makes
+// one, as kernel_vfork_start makes a vfork child's: the dispositions (cleared with
+// KERNEL_CLONE_CLEAR_SIGHAND), what the host ignores, the signal frames; a copy of the descriptor
+// table of `host` (the calls of `task`: its open file descriptions are shared, as fork shares them)
+// in `table`, without the pidfd the clone made (KERNEL_PIDFD_CLONING), and of its file state (working
+// directory, umask, mounts) in `files`. `child_task`, zeroed, becomes its first thread: the calling
+// thread's mask, credentials, seccomp filters, name and alternate stack; nothing pending, no timers.
+// The pid is the caller's to set (kernel_clone_task's). 0, or a negative Linux errno with nothing to
+// release.
+int kernel_process_fork_state(KernelTask *task, const GuestHost *host, KernelProcess *child, KernelTask *child_task,
+                              GuestFdTable *table, KernelFiles *files, uint64_t flags);
+// What a fork child kernel_process_fork_state made holds, when it never ran or once it ended: its
+// file state, descriptor table and dispositions. The descriptors close first: what the child holds
+// of a pipe, its other end sees closed.
+void kernel_process_fork_release(KernelProcess *child, GuestFdTable *table, KernelFiles *files);
+
 // clone, fork and vfork with the table (sys_task.h). `create` is the host's GUEST_CLONE_THREAD
 // or GUEST_FORK, with the KernelCloneArgs in args[0..4] and the new task's id in args[5]: it
 // returns the host identity of what it made (a host thread; a host process in the parent), 0 in

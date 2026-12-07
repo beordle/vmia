@@ -122,11 +122,24 @@ static char *text_finish(Text *text, int failed, size_t *length) {
     return text->data;
 }
 
+// The memory of the calling process: in a host process that runs several guest processes
+// (refactor/22-single-process.md, section 15) the caller's own, not the one the file system was made
+// with; that one without a caller.
+static const GuestMemory *own_memory(const KernelProcFs *fs) {
+    const KernelTask *task = kernel_current;
+    return task && task->process && task->process->memory ? task->process->memory : fs->memory;
+}
+
+// Whether the caller is the process the file system was made with, whose executable it has
+// (kernel_procfs_set_executable); another process of the same host process is known by what it
+// published, as one in another host process.
+static int made_for_caller(const KernelProcFs *fs) { return own_memory(fs) == fs->memory; }
+
 static char *maps(const KernelProcFs *fs, size_t *length) {
     Text text;
     if (!text_start(&text)) return NULL;
     int failed = 0;
-    const GuestMemory *memory = fs->memory;
+    const GuestMemory *memory = own_memory(fs);
     for (size_t i = 0; memory && i < memory->region_count && !failed; ++i) {
         GuestRegion region = memory->regions[i];
         failed = text_append(&text, "%012llx-%012llx %c%c%cp 00000000 00:00 0\n",
@@ -510,7 +523,7 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
         // AT_PAGESZ with the guest's page size (GuestAbi.page_size) where there is guest memory,
         // then AT_NULL.
         uint64_t auxv[4] = {0}, *end = auxv;
-        if (fs->memory) *end++ = 6, *end++ = fs->memory->page_size;
+        if (own_memory(fs)) *end++ = 6, *end++ = own_memory(fs)->page_size;
         *data = copy_bytes(auxv, (size_t)(end + 2 - auxv) * sizeof(*auxv), length);
         break;
     }
@@ -1251,7 +1264,7 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
         if (error) return error;
         return kernel_listing_open(&kernel_procfs_ops, fs, path, entries, count, ino, LINUX_PROC_SUPER_MAGIC, kflags, out);
     }
-    if (what == LINK_EXE && target.own) {
+    if (what == LINK_EXE && target.own && made_for_caller(fs)) {
         // Another magic link: the executable itself, wherever its path now leads.
         if (!fs->exe_file) return -LINUX_ENOENT;
         *out = (KernelOpened){.existing = guest_file_retain(fs->exe_file)};
@@ -1360,7 +1373,7 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
                                          (uint32_t)(2 + target.view.threads)), 0;
     case DIR_NAMESPACES: return directory_stat(out, process_ino(id, what), 0040511u, 2), 0;
     case LINK_EXE:
-        if (!nofollow && target.own && fs->exe_file) return KERNEL_FS_STAT_OPENED;
+        if (!nofollow && target.own && made_for_caller(fs) && fs->exe_file) return KERNEL_FS_STAT_OPENED;
         return directory_stat(out, process_ino(id, what), 0120777u, 1), 0;
     case LINK_CWD: return directory_stat(out, process_ino(id, what), 0120777u, 1), 0;
     default: break;
@@ -1429,7 +1442,7 @@ static int64_t procfs_readlink(void *instance, KernelFsNode dir, const char *rel
     if (what == LINK_EXE && !slash) {
         // Its own executable a process knows by its open file; another's by the path it published.
         // A zombie has none.
-        if (target.own) return copy_link(fs->exe_path, out, cap);
+        if (target.own && made_for_caller(fs)) return copy_link(fs->exe_path, out, cap);
         if (target.view.process.state == KERNEL_PID_ZOMBIE || !target.view.program.exe[0]) return -LINUX_ENOENT;
         return copy_link(target.view.program.exe, out, cap);
     }

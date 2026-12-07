@@ -93,6 +93,11 @@ void guest_vdso_clock_tick(void);
 // In the child of a host fork, on the thread that forked: a refresh another thread of the parent
 // was in the middle of is no longer.
 void guest_vdso_clock_forked(void);
+// The memory `memory` goes while its host process goes on (a guest process that ended alone,
+// refactor/22-single-process.md, section 15): the keeper lets go of its page when it is there. The
+// keeper is the host process's, one page at a time: the pages of the host process's other guest
+// processes are not refreshed (their clocks run on from the parameters they have).
+void guest_vdso_clock_detach(const GuestMemory *memory);
 // Snapshots (core/snapshot/snapshot.c): the page off while the frozen process is written, and on again at
 // the next refresh once it goes on. The page kept and its version, for the snapshot to record
 // (0 and 0 without one).

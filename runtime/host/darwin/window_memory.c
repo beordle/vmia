@@ -55,11 +55,14 @@ static void host_make_page(uintptr_t at, size_t size, int64_t fill) {
 
 static void host_yield(void) { sched_yield(); }
 
+static void host_release(uintptr_t at, uint64_t size) { mach_vm_deallocate(mach_task_self(), at, size); }
+
 // A Mac has address space to spare, but less than Linux's x86-64 (and an iPhone's is a few GiB):
 // slots go 4 GiB of the guest's at a time.
 static GuestWindowHost window_host = {
     .reserve = host_reserve, .reserve_at = host_reserve_at, .zeroed = host_zeroed,
-    .make_page = host_make_page, .yield = host_yield, .group_bytes = UINT64_C(4) << 30,
+    .make_page = host_make_page, .yield = host_yield, .release = host_release,
+    .group_bytes = UINT64_C(4) << 30,
 };
 
 // ---- The window ------------------------------------------------------------------------------------

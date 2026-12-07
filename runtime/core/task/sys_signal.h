@@ -147,6 +147,17 @@ void kernel_signal_deliver(KernelTask *task);
 // delivered as kernel_signal_deliver does; with the default action, the process ends.
 void kernel_signal_fault(KernelTask *task, int signal, int32_t code, uint64_t address);
 void kernel_signal_fatal(KernelProcess *process, int signal);
+
+// A guest process that ends while its host process goes on (refactor/22-single-process.md,
+// section 15). kernel_process_end_request records its wait status `status` (the first one asked
+// for wins) and rings the host process's doorbell, whose relay applies it; async-signal-safe.
+// kernel_process_end_apply, under the locks of the SIGNAL class, marks each of its threads ending
+// (KernelTask.exiting), with a SIGKILL pending to end its waits, and interrupts it: each ends as it
+// reaches the kernel, as another thread's execve ends it. Nothing when no end was asked for, or the
+// threads were told already. kernel_process_ending: the wait status asked for, or -1.
+void kernel_process_end_request(KernelProcess *process, int32_t status);
+void kernel_process_end_apply(KernelProcess *process);
+int32_t kernel_process_ending(const KernelProcess *process);
 // Stopping every thread of a process but one, so that none runs guest code: execve ends them
 // (kernel_exec_end_threads, as Linux's de_thread), a snapshot parks them until they may go on
 // (kernel_signal_freeze). One primitive does both, kernel_signal_stop_others; they differ only in

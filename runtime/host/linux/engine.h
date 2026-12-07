@@ -131,6 +131,14 @@ typedef struct {
     // During a clone system call of `parent`: gives `child` the parent's guest state with clone
     // returning 0 there, on `stack` (the parent's when 0). Returns 0 or a negative Linux errno.
     int (*clone)(LinuxGuestThread *parent, LinuxGuestThread *child, uint64_t stack);
+    // During a fork system call of `parent` that makes a child in this host process, in an address
+    // space of its own (refactor/22-single-process.md, section 15): gives `child` the parent's guest
+    // state with fork returning 0 there, on `stack` (the parent's when 0), in `space`, the child's
+    // engine. 0 or a negative Linux errno.
+    int (*fork)(LinuxGuestThread *parent, LinuxGuestThread *child, LinuxEngineSpace *space, uint64_t stack);
+    // The guest process of `space` ended while the host process goes on, and none of its threads
+    // runs: `space` drops what it made, before the memory goes; open may hand it out again.
+    void (*close)(LinuxEngineSpace *space);
     // Continues `thread` (attached on this host thread) from the state clone or restore gave it.
     // Does not return.
     void (*resume)(LinuxGuestThread *thread);
