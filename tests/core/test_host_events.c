@@ -3,6 +3,7 @@
 // signal.
 
 #include "check.h"
+#include "instance.h"
 #include "errno_map.h"
 #include "host_events.h"
 #include "host_file.h"
@@ -167,6 +168,11 @@ static void check_epoll_samples_its_watches(KernelLocalInstance *instance) {
 }
 
 int main(void) {
+    static TestInstance own;
+    test_instance_start(&own, 1);
+    kernel_host_ready_set_poll(&own.local.host_ready, host_events_poll_ready); // as the workers do
+    process = (KernelProcess){.pid = 1, .instance = &own.local.instance};
+    kernel_current = &task;
     guest_fd_table_init(&files);
     host_events_init(&files, &no_hooks);
     int ends[2];
@@ -207,7 +213,8 @@ int main(void) {
     pthread_create(&thread, NULL, interrupt_later, NULL);
     CHECK_EQ(poll_for(fds, 2, 2000 * MS), -LINUX_EINTR);
     pthread_join(thread, NULL);
-    kernel_current = NULL;
+    // Taken: what follows waits without it.
+    kernel_signal_queue_clear(&task.pending);
 
     // epoll watches the host pipe; a regular file cannot be watched (EPERM).
     int epoll_fd = (int)host_events.create(0);
@@ -240,8 +247,7 @@ int main(void) {
     check_write_refresh(&instance, 0);
     check_write_refresh(&instance, 1);
     check_epoll_samples_its_watches(&instance);
-    kernel_current = NULL;
-    process.instance = NULL;
+    process.instance = &own.local.instance;
     kernel_local_instance_destroy(&instance);
     return check_result();
 }

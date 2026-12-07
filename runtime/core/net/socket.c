@@ -110,7 +110,6 @@ typedef struct {
     _Atomic int tcp_attached;
 #ifndef _WIN32
     char local_name[GUEST_UNIX_PATH + 1];
-    int32_t pair_creator;
 #endif
 } SocketObject;
 
@@ -846,37 +845,6 @@ static int make_socket(const GuestSockets *sockets, uint32_t family, uint32_t ty
 }
 
 #ifndef _WIN32
-static int make_socketpair(const GuestSockets *sockets, const uint64_t args[6]) {
-    if (args[0] != LINUX_AF_UNIX || !sockets->local_path) return -97;
-    unsigned kind = (unsigned)(args[1] & ~(uint64_t)(GUEST_EVENT_NONBLOCK | GUEST_EVENT_CLOEXEC));
-    if (kind != LINUX_STREAM && kind != LINUX_DGRAM && kind != 5u /* SOCK_SEQPACKET */) return -94;
-    if (args[2]) return -93;
-    int fds[2];
-    if (!writable(sockets, args[3], sizeof(fds))) return -14;
-    int native[2];
-    int native_kind = (kind == LINUX_DGRAM || kind == 5u) ? SOCK_DGRAM : SOCK_STREAM;
-    if (socketpair(AF_UNIX, native_kind, 0, native))
-        return -linux_error(net_error());
-    if (kind == 5u) {
-        int sz = 262144;
-        (void)setsockopt(native[0], SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
-        (void)setsockopt(native[0], SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz));
-        (void)setsockopt(native[1], SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
-        (void)setsockopt(native[1], SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz));
-    }
-    unsigned stored_kind = kind == 5u ? LINUX_DGRAM : kind;
-    fds[0] = install_socket(sockets, native[0], (unsigned)args[1], LINUX_AF_UNIX, stored_kind);
-    if (fds[0] < 0) { close_socket(native[1]); return fds[0]; }
-    fds[1] = install_socket(sockets, native[1], (unsigned)args[1], LINUX_AF_UNIX, stored_kind);
-    if (fds[1] < 0) { guest_fd_close(sockets->files, fds[0]); return fds[1]; }
-    for (size_t index = 0; index < 2; ++index) {
-        SocketObject *object = guest_fd_get(sockets->files, fds[index])->metadata;
-        object->pair_creator = kernel_current_pid();
-    }
-    memcpy(guest_memory_data(sockets->memory, args[3]), fds, sizeof(fds));
-    return 0;
-}
-
 static int local_path_operation(const GuestSockets *sockets, SocketObject *object, enum GuestLocalOperation op,
                                 const char *name, int abstract) {
     KernelFiles *files = sockets->kernel_files;
@@ -4424,13 +4392,7 @@ static int socket_option(const GuestSockets *sockets, SocketObject *socket, Nati
         if (error) return error;
         uid_t uid;
         gid_t gid;
-        if (socket->pair_creator) {
-            credentials.pid = socket->pair_creator;
-            // The pair's other end belongs to its creator's process, whose ids are the caller's
-            // until a set*id call (refactor/15-credentials.md, section 8).
-            credentials.uid = guest_effective_uid();
-            credentials.gid = guest_effective_gid();
-        } else if (!peer_ids(handle, &uid, &gid)) {
+        if (!peer_ids(handle, &uid, &gid)) {
             // Pathname connections use the broker on the host, so the native
             // peer PID is not a stable guest identity. PID 0 denotes unmapped.
             // A peer of this host user is one of the instance's processes: the standard user.
@@ -5063,12 +5025,8 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
     }
 }
 
-// The instance's AF_UNIX sockets (core/net/unix_socket.h), where the process has them.
-static KernelUnix *unix_sockets(void) {
-    KernelTask *task = kernel_current;
-    Instance *instance = task && task->process ? task->process->instance : NULL;
-    return instance ? instance->unix_sockets : NULL;
-}
+// The instance's AF_UNIX sockets (core/net/unix_socket.h).
+static KernelUnix *unix_sockets(void) { return kernel_current->process->instance->unix_sockets; }
 
 static KernelTimespec batch_time_left(KernelTimespec timeout, int64_t started) {
     const int64_t nanoseconds = INT64_C(1000000000);
@@ -5180,14 +5138,7 @@ int64_t guest_socket_operation(const GuestSockets *sockets, GuestOperation op, c
             return kernel_unix_socket(sockets, local, (uint32_t)args[1], (uint32_t)args[2]);
         return make_socket(sockets, args[0], args[1], args[2]);
     }
-    if (op == GUEST_SOCKETPAIR) {
-        if (local) return kernel_unix_socketpair(sockets, local, args);
-#ifndef _WIN32
-        return make_socketpair(sockets, args);
-#else
-        return args[0] == LINUX_AF_UNIX ? -LINUX_EOPNOTSUPP : -LINUX_EAFNOSUPPORT;
-#endif
-    }
+    if (op == GUEST_SOCKETPAIR) return local ? kernel_unix_socketpair(sockets, local, args) : -LINUX_EAFNOSUPPORT;
     KernelTimespec timeout = {0};
     int64_t started = 0;
     if ((op == GUEST_RECVMMSG || op == GUEST_SENDMMSG) && ((uint32_t)args[3] & UINT32_C(0x80000000)))

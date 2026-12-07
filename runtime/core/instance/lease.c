@@ -22,35 +22,17 @@ enum {
 
 // ---- The table ------------------------------------------------------------------------------------
 
-// Where the instance has no shared memory, the process's own (lease.h).
-static KernelLeaseTable own_table = {.break_time = KERNEL_LEASE_BREAK_TIME};
-
 typedef struct {
     KernelLeaseTable *table;
-    KernelProcessTable *processes; // takes the shared table's lock word; NULL for own_table
+    KernelProcessTable *processes; // whose lock word the table's lock is
 } Leases;
 
 static Leases leases_of(const KernelProcess *process) {
-    Instance *instance = process ? process->instance : NULL;
-    if (instance && instance->leases && instance->processes) return (Leases){instance->leases, instance->processes};
-    return (Leases){&own_table, NULL};
+    return (Leases){process->instance->leases, process->instance->processes};
 }
 
-static void lock(Leases leases) {
-    if (leases.processes) {
-        kernel_ptable_lock_word(leases.processes, &leases.table->lock);
-        return;
-    }
-    uint32_t free_word = 0;
-    while (!atomic_compare_exchange_weak_explicit(&leases.table->lock, &free_word, 1, memory_order_acquire,
-                                                  memory_order_relaxed))
-        free_word = 0;
-}
-
-static void unlock(Leases leases) {
-    if (leases.processes) kernel_ptable_unlock_word(&leases.table->lock);
-    else atomic_store_explicit(&leases.table->lock, 0, memory_order_release);
-}
+static void lock(Leases leases) { kernel_ptable_lock_word(leases.processes, &leases.table->lock); }
+static void unlock(Leases leases) { kernel_ptable_unlock_word(&leases.table->lock); }
 
 // The table this process set a lease in, for kernel_lease_release and kernel_lease_owner_changed,
 // which have no task: until it sets one, they cost one load.
@@ -189,8 +171,8 @@ static int remove_lease(Leases leases, int32_t pid, const GuestFileDescription *
 int64_t kernel_lease_fcntl(KernelTask *task, GuestFdTable *files, int fd, unsigned command, uint64_t argument) {
     GuestFileDescription *file = guest_fd_file(files, fd);
     if (!file) return -LINUX_EBADF;
-    const KernelProcess *process = task ? task->process : NULL;
-    int32_t pid = process ? process->pid : 0;
+    const KernelProcess *process = task->process;
+    int32_t pid = process->pid;
     Leases leases = leases_of(process);
     if (command == LINUX_F_GETLEASE) return get_lease(leases, pid, file);
     int type = (int)(uint32_t)argument;
@@ -259,7 +241,8 @@ static size_t start_breaks(KernelLeaseTable *table, const KernelStat *status, in
 }
 
 int kernel_lease_break(KernelTask *task, const GuestFdResource *resource, uint64_t kflags) {
-    Leases leases = leases_of(task ? task->process : NULL);
+    if (!task) return 0; // no lease is the business of a thread that runs no task
+    Leases leases = leases_of(task->process);
     KernelLeaseTable *table = leases.table;
     if (!atomic_load_explicit(&table->count, memory_order_acquire) || (kflags & KOPEN_PATH)) return 0;
     KernelStat status;
@@ -333,5 +316,5 @@ void kernel_lease_process_gone(KernelLeaseTable *table, KernelProcessTable *proc
 }
 
 uint32_t kernel_lease_break_time(Instance *instance) {
-    return instance && instance->leases ? instance->leases->break_time : own_table.break_time;
+    return instance ? instance->leases->break_time : KERNEL_LEASE_BREAK_TIME;
 }

@@ -398,7 +398,7 @@ void kernel_file_locks_close_fd(GuestFdTable *table, const GuestFdResource *reso
     int flags = guest_resource_open_flags(resource);
     if (flags >= 0 && (flags & KOPEN_PATH)) return;
     Instance *instance = process->instance;
-    if (!instance || !instance->file_locks || !ops->lock_description) {
+    if (!instance || !ops->lock_description) {
         // Closing a guest FD can leave its backing host FD open through an alias or in-flight I/O.
         // A process unlock covers the inode and leaves the open description's own locks alone.
         if (ops->lock) {

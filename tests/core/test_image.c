@@ -1,7 +1,7 @@
 // Program images an instance's processes share (core/mm/image.c): the first load of a file copies
 // it once into a host memory object that the broker holds, every later load maps that object
 // copy-on-write; a file changed lately, or since its bytes were read, is copied for the process
-// alone; without an instance every load copies, as before.
+// alone; without a broker that holds the images, every load copies.
 
 #include "check.h"
 #include "guest_calls.h"
@@ -76,6 +76,7 @@ static int drop(Instance *self, int64_t id) {
 static KernelLocalInstance local;
 static const char *scratch_directory;
 static Instance *instance;
+static Instance copying; // the instance as a host without a broker that holds images sees it
 static GuestMemory guest;
 static MmSpace space;
 
@@ -105,6 +106,8 @@ static void setup(void) {
     instance->hold_handle = hold;
     instance->fetch_handle = fetch;
     instance->release_handle = drop;
+    copying = *instance;
+    copying.hold_handle = NULL;
 
     guest = (GuestMemory){.page_size = 4096, .objects = instance->objects};
     space = (MmSpace){.memory = &guest, .low = UINT64_C(0x300000000000), .high = UINT64_C(0x310000000000),
@@ -123,7 +126,7 @@ typedef struct {
 
 static int64_t nanoseconds(KernelTimespec time) { return time.sec * 1000000000 + time.nsec; }
 
-// Loads guest file `path` as a loader does, through `with` (NULL: no instance), and checks that the
+// Loads guest file `path` as a loader does, through `with`, and checks that the
 // memory holds its segments, each from the start of its first file page, with zeros elsewhere.
 static Loaded load(const char *path, Instance *with, int change_after_read) {
     KernelFileBytes bytes;
@@ -218,7 +221,7 @@ int main(void) {
     // tmpfs stamps its files with the guest clock to the nanosecond: a file written a moment ago
     // is settled once its bytes are read.
     copy_file("/true", "/tmp/true");
-    CHECK_EQ(load("/tmp/true", NULL, 0).tick, 1);
+    CHECK_EQ(load("/tmp/true", &copying, 0).tick, 1);
     Loaded fresh = load("/tmp/true", instance, 0);
     CHECK_EQ(views, 4);
     CHECK_EQ(holds, 2);
@@ -250,9 +253,9 @@ int main(void) {
     unlink(host_path);
     rmdir(scratch_directory);
 
-    // Without an instance, every load copies.
+    // Without a broker that holds the images, every load copies.
     int mapped = views;
-    Loaded alone = load("/true", NULL, 0);
+    Loaded alone = load("/true", &copying, 0);
     CHECK_EQ(views, mapped);
     CHECK(!kernel_object_valid(alone.object));
     return check_result();

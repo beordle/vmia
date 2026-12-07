@@ -1,10 +1,10 @@
-// Netlink sockets of a process without an instance (core/net/netlink.c): the process keeps its own
-// table of socket records, as the macOS worker's processes do. A route dump answers on the
-// socket's queue, ports are autobound once and unique per protocol, and closed sockets give their
-// records and replies back. tests/linux/scope.c (--netlink) checks the instance's table across
-// processes.
+// Netlink sockets (core/net/netlink.c), in the instance's table of socket records. A route dump
+// answers on the socket's queue, ports are autobound once and unique per protocol, and closed
+// sockets give their records and replies back. tests/linux/scope.c (--netlink) checks the table
+// across processes.
 
 #include "check.h"
+#include "instance.h"
 #include "errno_map.h"
 #include "core/net/netlink.h"
 
@@ -56,6 +56,8 @@ static int read_dump(int fd) {
 }
 
 int main(void) {
+    static TestInstance instance;
+    test_instance_start(&instance, 1);
     guest_fd_table_init(&files);
     int route = kernel_netlink_create(&files, 0 /* NETLINK_ROUTE */, 0);
     CHECK(route >= 0);

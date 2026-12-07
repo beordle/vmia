@@ -65,6 +65,10 @@ typedef struct {
     KernelKeeper entries[KERNEL_PID_SLOTS]; // at most one per process, as the table holds them
 } KernelKeepers;
 
+// What a process sees of its instance. Every process of every worker has one
+// (kernel_local_instance_init): the members that are the instance's shared state are always set;
+// the host's functions are NULL where no broker serves them, and the loopback network and egress
+// where the instance has none.
 typedef struct Instance Instance;
 struct Instance {
     // Instance membership and the owners of shared objects (core/instance/process_table.h).
@@ -73,7 +77,7 @@ struct Instance {
     KernelProcessTable *processes;
     KernelCamera *camera;
     KernelUevents *uevents;
-    KernelNetlinkShared *netlink; // its netlink sockets (core/net/uevent.h); NULL: each process's own
+    KernelNetlinkShared *netlink; // its netlink sockets (core/net/uevent.h)
     // One operation on the instance's loopback network (core/net/loopback.h), which the
     // implementation applies to its table (kernel_loopback_apply) under its lock. NULL where the
     // instance has none: internet sockets are then the host's as they are, on its loopback.
@@ -83,22 +87,18 @@ struct Instance {
     // configured it; NULL sends every destination directly.
     const struct KernelEgress *egress;
     // The instance's table of names and the addresses its DNS strategies gave them
-    // (core/net/dns_map.h), one operation at a time under its lock; NULL where the instance has
-    // none. The egress handler reaches it through what it was given (kernel_egress_attach), and a
+    // (core/net/dns_map.h), one operation at a time under its lock. The egress handler reaches it through what it was given (kernel_egress_attach), and a
     // snapshot saves it.
     const KernelDnsMapAccess *dns_map;
     // The instance's message channels (core/instance/channel.h), its mount namespace (core/fs/mount_space.h)
     // and the open files of its FUSE mounts (core/fs/fuse/conn.h): state its processes share, in
-    // memory they all map. NULL where the instance has no such memory (Windows ARM64):
-    // /dev/fuse then answers ENODEV and mount(2) adds nothing.
+    // memory they all map.
     KernelChannels *channels;
     KernelMountSpace *mounts;
     KernelFuseShared *fuse;
-    // The keepers of the instance's host processes (above). NULL where the instance has no shared
-    // memory: nothing keeps a process's memory then.
+    // The keepers of the instance's host processes (above).
     KernelKeepers *keepers;
-    // The instance's file leases (core/instance/lease.h), under the lock word in the table. NULL where the
-    // instance has no shared memory: each process then keeps its own.
+    // The instance's file leases (core/instance/lease.h), under the lock word in the table.
     KernelLeaseTable *leases;
     // Served by the instance broker (refactor/13-broker.md): makes the host handle `handle`, open
     // in the host process of guest process `from_guest_pid`, a handle of this process (*out):
@@ -133,24 +133,20 @@ struct Instance {
     // A negative result means the file must use the core description transport.
     int64_t (*unix_host_handle)(const GuestFdResource *resource);
     // This process's view of the instance's AF_UNIX sockets (core/net/unix.h) and of its wake-ups
-    // (core/event/wake.h). NULL where the instance has no shared memory.
+    // (core/event/wake.h).
     KernelUnix *unix_sockets;
     KernelWake *wake;
     // The tmpfs records every process of the instance shares (core/fs/tmpfs.h): every tmpfs the
-    // workers mount is one of its mounts, by name. NULL where the instance has no shared memory:
-    // each process then keeps its tmpfs to itself.
+    // workers mount is one of its mounts, by name.
     KernelTmpStore *tmpfs;
     KernelTmpFs *tmpfs_rights_views; // local views by store mount index, for descriptors received by ID
     // The journal of changes to names the directory entry cache keeps (core/fs/dcache.h), through
-    // which a process hears of what the others changed. NULL where the instance has no shared
-    // memory: core/ then trusts no file system's names but an immutable one's.
+    // which a process hears of what the others changed.
     KernelDcacheJournal *dcache;
     // The instance's objects (core/instance/object.h), which its processes' shared mappings hold, and the
-    // table where the futexes of those mappings wait (core/event/futex.h). NULL where the instance has
-    // no shared memory: no mapping then names an object, and every futex is its process's.
+    // table where the futexes of those mappings wait (core/event/futex.h).
     KernelObjects *objects;
-    // The program images its processes share (core/mm/image.h). NULL where the instance has no
-    // shared memory: each process copies its programs into its own memory.
+    // The program images its processes share (core/mm/image.h).
     KernelImageTable *images;
     KernelFutexShared *futexes;
     KernelInstanceLocks *file_locks;
@@ -164,8 +160,7 @@ struct Instance {
     int (*pin_socket)(Instance *instance, KernelObjectId description, uintptr_t socket);
     void (*reap_sockets)(Instance *instance);
     KernelSharedFifos *fifos;
-    // This process's view of the instance's perf events (core/perf/perf.h). NULL where the
-    // instance has no shared memory: perf_event_open then answers ENOSYS.
+    // This process's view of the instance's perf events (core/perf/perf.h).
     KernelPerf *perf;
     const KernelFifoInodeOps *fifo_inodes;
     KernelPipePayloads *pipe_payloads;

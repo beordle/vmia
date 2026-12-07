@@ -113,7 +113,7 @@ void kernel_image_copy(void *to, const KernelImageFile *file, const ElfImage *pl
 // range is mapped and recorded readable and writable already (mm_place), and stays so. Replaces it
 // with a copy-on-write view of the instance's image of `file` where it can, else copies the
 // segments in. The caller then unmaps what lies between segments and gives each its permissions.
-// `instance` is NULL for a process without one. 0 or a negative Linux errno.
+// 0 or a negative Linux errno.
 int kernel_image_fill(const struct MmSpace *space, struct Instance *instance, const KernelImageFile *file,
                       const ElfImage *plan, uint64_t base);
 

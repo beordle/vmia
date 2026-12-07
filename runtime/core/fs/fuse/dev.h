@@ -16,8 +16,7 @@ struct Instance;
 enum { KERNEL_FUSE_DEVICE_MAJOR = 10, KERNEL_FUSE_DEVICE_MINOR = 229 };
 
 // Opens the device for the calling process (devfs's open of "fuse"). `table` is the process's
-// descriptors, which FUSE_DEV_IOC_CLONE looks in. -ENODEV when the instance has no shared memory
-// to put connections in.
+// descriptors, which FUSE_DEV_IOC_CLONE looks in.
 int kernel_fuse_device_open(struct Instance *instance, GuestFdTable *table, uint64_t kflags, KernelOpened *out);
 
 // The connection of the device open as `resource`: the channel's handle, -EINVAL when `resource`

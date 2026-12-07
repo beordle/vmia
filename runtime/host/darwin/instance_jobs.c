@@ -145,14 +145,15 @@ int instance_jobs_camera(InstanceJobs *jobs, int present) {
     if (!shared) return ENOMEM;
     static const KernelWakeHost wake_host = {.wake = camera_wake};
     static const KernelProcessTableHost process_host = {.yield = camera_yield, .alive = camera_alive};
-    KernelProcessTable table;
-    KernelWake wake;
-    kernel_ptable_attach(&table, &shared->processes, &process_host, jobs);
-    table.lock_host = getpid();
-    kernel_wake_init(&wake, &shared->wake, &table, &wake_host, NULL);
-    Instance view = {.processes = &table, .camera = &shared->camera, .uevents = &shared->uevents, .wake = &wake};
-    int error = kernel_camera_set(&view, present != 0);
-    kernel_wake_destroy(&wake);
+    // The supervisor's own view of the instance, for as long as the change takes.
+    KernelLocalInstance *view = malloc(sizeof(*view));
+    int error = view ? kernel_local_instance_init(view, shared, 0, &process_host, &wake_host, jobs) : -LINUX_ENOMEM;
+    if (!error) {
+        view->processes.lock_host = getpid();
+        error = kernel_camera_set(&view->instance, present != 0);
+        kernel_local_instance_destroy(view);
+    }
+    free(view);
     host_memory_unmap(shared, sizeof(*shared));
     if (error == -LINUX_EOVERFLOW) return EOVERFLOW;
     return error == -LINUX_EBUSY ? EBUSY : error ? EIO : 0;

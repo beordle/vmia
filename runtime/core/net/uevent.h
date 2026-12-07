@@ -30,7 +30,7 @@ typedef struct {
 // open description shares (fork, SCM_RIGHTS, exec), by the index of its object
 // (KERNEL_OBJECT_NETLINK, core/instance/object.h); and the ports, unique per protocol across the
 // instance as Linux's port ids are. A socket's replies (to its route requests) are packets of a
-// pool. Pointer-free; zeroed is empty. A process without an instance keeps a table of its own.
+// pool. Pointer-free; zeroed is empty.
 enum { KERNEL_NETLINK_PACKETS = 256, KERNEL_NETLINK_PACKET = 4096 };
 
 typedef struct {

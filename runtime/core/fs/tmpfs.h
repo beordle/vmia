@@ -8,8 +8,8 @@
 // names in directories (entries), and the mounts' roots. They hold no pointers, so that they can
 // live in memory every process of an instance maps (KernelInstanceShared.tmpfs): then one tree
 // serves every process, the fork children and those that started on their own alike, as Linux's
-// tmpfs is the same file system for every process that mounts it (KSCOPE_INSTANCE). A process of
-// its own (a test, a worker without an instance) keeps a store of its own instead.
+// tmpfs is the same file system for every process that mounts it (KSCOPE_INSTANCE). A tmpfs that
+// joins no instance's store (a test's) keeps a store of its own instead.
 //
 // The bytes of a regular file, and a symbolic link's target, are in a host memory object of the
 // node's (core/host_memory.h), which a process maps to read and write and which a guest's

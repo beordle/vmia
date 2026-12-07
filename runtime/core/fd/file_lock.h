@@ -7,8 +7,8 @@
 // Files with an instance description use the instance's lock table. An inode has a flock set
 // and a record-lock set. POSIX locks belong to the guest pid, and flock and OFD locks belong to
 // the open description. Hosts can also supply native locking through KernelFileOps.flock/.lock.
-// Hosts without an instance can fall back to the process-local table below, which records only
-// flock and OFD locks. Deadlock detection and mandatory locks are outside these lock sets.
+// A file whose open descriptions the instance cannot name (no KernelFileOps.lock_description) falls
+// back to the process-local table below, which records only flock and OFD locks. Deadlock detection and mandatory locks are outside these lock sets.
 
 #include "core/fd/fd_table.h"
 #include "core/event/waiter.h"

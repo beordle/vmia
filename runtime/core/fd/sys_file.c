@@ -1325,7 +1325,7 @@ static int lock_in_instance(KernelFiles *files, const GuestFdResource *resource,
                             KernelLockRecord *conflict) {
     KernelProcess *process = kernel_current ? kernel_current->process : NULL;
     Instance *instance = process ? process->instance : NULL;
-    if (!instance || !instance->file_locks || !resource->ops || !resource->ops->lock_description)
+    if (!instance || !resource->ops || !resource->ops->lock_description)
         return -LINUX_ENOSYS;
     KernelObjectId id = {0};
     int shared = resource->ops->lock_description(resource->metadata, kind == KERNEL_LOCK_POSIX ? NULL : &id);

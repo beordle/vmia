@@ -10,8 +10,7 @@
 // Scope. An event is the instance's (KSCOPE_INSTANCE): the process that opens it, the tasks it
 // counts and the processes that inherit its descriptor are processes of one instance, each a host
 // process. Its record (KernelPerfEvent) is in memory every process of the instance maps
-// (KernelPerfShared: KernelInstanceShared.perf, or a host's own shared memory where the process has
-// no instance); its ring is a host memory object (core/host_memory.h), made at its first mmap, that
+// (KernelPerfShared: KernelInstanceShared.perf); its ring is a host memory object (core/host_memory.h), made at its first mmap, that
 // each process maps once it needs it; a reader sleeps on the event's wake point
 // (core/event/wake.h), which producers ring only when the ring passes its wake-up mark
 // (wakeup_events, or the watermark), or when the event ends.
@@ -186,16 +185,8 @@ typedef struct {
     KernelPtraceCredentials cred;
 } KernelPerfTarget;
 
-// What a host does for perf events. Members return 0 or a negative Linux errno.
+// What a host does for perf events: the rings' memory. Members return 0 or a negative Linux errno.
 typedef struct {
-    // The lock of the records. NULL: the process table's lock words (kernel_ptable_lock_word),
-    // which outlive a holder that is killed.
-    void (*lock)(void *context, _Atomic uint32_t *word);
-    void (*unlock)(void *context, _Atomic uint32_t *word);
-    // Where there is no process table: the guest pid of this process, and the facts of thread `tid`
-    // (-ESRCH for none).
-    int32_t (*self)(void *context);
-    int (*target)(void *context, int32_t tid, KernelPerfTarget *out);
     // A new host memory object (core/host_memory.h) for `length` bytes that every process of the
     // instance opens by its name *id (ring_open), and a handle of it in this process (*handle);
     // and the end of that name once its event is gone: processes that have the object keep it.
@@ -226,8 +217,8 @@ typedef struct KernelPerf {
     KernelPerfShared *shared;
     const KernelPerfHost *host;
     void *context;
-    struct KernelProcessTable *processes; // NULL: KernelPerfHost.self and .target
-    KernelWake *wake;                     // NULL: a reader looks again every few milliseconds
+    struct KernelProcessTable *processes; // the instance's: whose the records are, and their lock
+    KernelWake *wake;                     // the instance's: what wakes a reader
     // Rings mapped in this process, by event index, under `views_lock` but for the producers'
     // look (serial, then bytes, then serial again). A view whose ring is gone waits in `retired`
     // until no thread of this process is writing a sample (`writers`).
@@ -249,8 +240,7 @@ typedef struct {
 } KernelPerfLocal;
 extern KernelPerfLocal kernel_perf_local;
 
-// Sets up `perf` over `gate` and `shared` and makes the gate this process's. `processes` may be
-// NULL (then `host` has self and target); `wake` may be NULL.
+// Sets up `perf` over `gate` and `shared` and makes the gate this process's.
 void kernel_perf_attach(KernelPerf *perf, KernelPerfGate *gate, KernelPerfShared *shared, const KernelPerfHost *host,
                         void *context, struct KernelProcessTable *processes, KernelWake *wake);
 // The view goes: the process's gate is no longer its gate (memory a format attached to and unmaps).
@@ -263,7 +253,7 @@ void kernel_perf_forked(KernelPerf *perf);
 // Process `pid` of the instance is gone: what it held goes, and the events of its tasks end.
 void kernel_perf_process_gone(KernelPerf *perf, int32_t pid);
 
-// The events `process` sees: its instance's, or the host's own (KernelProcess.perf); NULL for none.
+// The events `process` sees: its instance's (NULL for no process).
 KernelPerf *kernel_perf_of(const struct KernelProcess *process);
 // Whether the instance has live events: a snapshot then refuses.
 int kernel_perf_busy(const struct KernelProcess *process);
