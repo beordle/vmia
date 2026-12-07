@@ -339,7 +339,7 @@ static unsigned open_access(uint64_t kflags) {
 
 // open: the access the flags ask of the file `path` names, or, when it does not exist and
 // O_CREAT makes it, creating it (*creating, with its directory for stamp_owner).
-static int check_open(const KernelPath *path, uint64_t kflags, int nofollow, int *creating, KernelStat *dir,
+static int check_open(const KernelPath *path, uint64_t kflags, int nofollow, int search, int *creating, KernelStat *dir,
                       int *have_dir) {
     *creating = *have_dir = 0;
     if (decides_itself(path) || (!(kflags & KOPEN_CREAT) && unchecked(path, 0))) return 0;
@@ -351,7 +351,7 @@ static int check_open(const KernelPath *path, uint64_t kflags, int nofollow, int
     }
     if (error) return 0; // the open reports it
     if ((kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL)) return 0; // EEXIST
-    unsigned access = open_access(kflags);
+    unsigned access = search ? KERNEL_MAY_EXECUTE : open_access(kflags);
     if (!access || kernel_cred_overrides(caller())) return 0;
     uint32_t type = status.mode & MODE_TYPE;
     if (type == MODE_DIRECTORY && (access & KERNEL_MAY_WRITE)) return 0; // EISDIR, the open's
@@ -393,6 +393,8 @@ static int64_t open_tmpfile(KernelFiles *files, const GuestMemory *memory, const
 
 int64_t kernel_files_openat_guarded(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
                                     unsigned path_flags, uint64_t guard, unsigned guard_flags) {
+    int search = (path_flags & KERNEL_OPEN_SEARCH) != 0;
+    path_flags &= ~KERNEL_OPEN_SEARCH;
     uint64_t kflags = args[2];
     if (guard && (kflags & (KOPEN_ACCMODE | KOPEN_CREAT | KOPEN_TRUNC | KOPEN_TMPFILE_BIT)))
         return -LINUX_EOPNOTSUPP;
@@ -413,7 +415,7 @@ int64_t kernel_files_openat_guarded(KernelFiles *files, const GuestMemory *memor
     KernelOpened opened = {0};
     int creating = 0, have_dir = 0;
     KernelStat dir;
-    if (!error) error = check_open(&path, kflags, !follow, &creating, &dir, &have_dir);
+    if (!error) error = check_open(&path, kflags, !follow, search, &creating, &dir, &have_dir);
     if (!error && read_only(&path)) {
         if ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY || (kflags & KOPEN_TRUNC)) error = -LINUX_EROFS;
         else if (kflags & KOPEN_CREAT) {
@@ -659,13 +661,21 @@ static int64_t sys_mknodat(KernelFiles *files, const GuestMemory *memory, const 
     return error;
 }
 
-static int64_t sys_unlinkat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
+int64_t kernel_files_unlinkat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
+                              unsigned path_flags) {
     if (args[2] & ~(uint64_t)KERNEL_AT_REMOVEDIR) return -LINUX_EINVAL;
     int remove_directory = (args[2] & KERNEL_AT_REMOVEDIR) != 0;
     KernelPath path;
-    int error = resolve_change(files, memory, args[0], args[1], KERNEL_PATH_ENTRY, &path);
+    int error = resolve_change(files, memory, args[0], args[1], KERNEL_PATH_ENTRY | path_flags, &path);
     if (error) return error == -LINUX_EBUSY && !remove_directory ? -LINUX_EISDIR : error;
     const KernelMount *mount = path.mount;
+    if (path_flags & KERNEL_PATH_NO_SYMLINKS) {
+        KernelStat status;
+        if (!stat_resolved(&path, 1, &status) && (status.mode & MODE_TYPE) == MODE_LINK) {
+            kernel_path_release(&path);
+            return -LINUX_ELOOP;
+        }
+    }
     if (path.trailing_slash && !remove_directory) {
         KernelStat status;
         error = stat_resolved(&path, 1, &status);
@@ -1779,7 +1789,7 @@ int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, Gu
     case GUEST_GETCWD: return sys_getcwd(files, memory, args);
     case GUEST_CHDIR: return sys_chdir(files, memory, args);
     case GUEST_FCHDIR: return kernel_files_fchdir(files, (int)args[0]);
-    case GUEST_UNLINKAT: return sys_unlinkat(files, memory, args);
+    case GUEST_UNLINKAT: return kernel_files_unlinkat(files, memory, args, 0);
     case GUEST_MKDIRAT: return sys_mkdirat(files, memory, args);
     case GUEST_MKNODAT: return sys_mknodat(files, memory, args);
     case GUEST_UMASK: {

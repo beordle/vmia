@@ -25,11 +25,14 @@ enum { KERNEL_TIMES_TIMESPEC = 0, KERNEL_TIMES_TIMEVAL = 1, KERNEL_TIMES_UTIMBUF
 int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, GuestOperation op,
                                const uint64_t args[6]);
 
-// openat with an optional prohibition on following links in any path component.
+// openat can prohibit symbolic links and can open a directory with search access alone.
+enum { KERNEL_OPEN_SEARCH = 0x100 };
 int64_t kernel_files_openat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
                             unsigned path_flags);
 int64_t kernel_files_openat_guarded(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
                                     unsigned path_flags, uint64_t guard, unsigned guard_flags);
+int64_t kernel_files_unlinkat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
+                              unsigned path_flags);
 
 // Creates an instance-shared pipe owned by the caller's filesystem credentials.
 struct Instance;

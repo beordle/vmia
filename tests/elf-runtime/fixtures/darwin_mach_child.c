@@ -8,8 +8,11 @@
 #include <mach/task_policy.h>
 #include <pthread.h>
 #include <spawn.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -26,6 +29,10 @@ extern int guarded_open_np(const char *path, const uint64_t *guard, unsigned gua
 extern int guarded_close_np(int fd, const uint64_t *guard);
 extern int responsibility_spawnattrs_setdisclaim(posix_spawnattr_t *attr, int disclaim);
 extern pid_t responsibility_get_pid_responsible_for_pid(pid_t pid);
+extern int proc_track_dirty(pid_t pid, uint32_t flags);
+extern int proc_set_dirty(pid_t pid, bool dirty);
+extern int proc_get_dirty(pid_t pid, uint32_t *flags);
+extern int proc_clear_dirty(pid_t pid, uint32_t flags);
 
 // The public Mach headers omit TASK_ACCESS_PORT.
 enum { TASK_ACCESS_PORT_SELECTOR = 9, PROC_PID_BSD_WITH_UNIQUE_ID = 18 };
@@ -48,6 +55,42 @@ static int verify_guarded_descriptors(void) {
     struct stat st;
     if (fd < 0 || fstat(fd, &st) || !S_ISDIR(st.st_mode) || !(fcntl(fd, F_GETFL) & O_EVTONLY)) return 1;
     return guarded_close_np(fd, &guard) != 0;
+}
+
+static int verify_activity_tracking(void) {
+    enum { TRACKED = 1, IDLE_EXIT = 2, DEFER = 4, LAUNCHING = 8, DIRTY = 4 };
+    pid_t self = getpid();
+    uint32_t state;
+    if (proc_track_dirty(self, IDLE_EXIT) != EINVAL ||
+        proc_track_dirty(self, TRACKED | IDLE_EXIT | DEFER | LAUNCHING) ||
+        proc_set_dirty(self, true) || proc_set_dirty(self, true) != EALREADY ||
+        proc_get_dirty(self, &state) || state != (TRACKED | IDLE_EXIT | DIRTY | LAUNCHING)) return 1;
+    pid_t child = fork();
+    if (!child) {
+        uint32_t parent_state;
+        _exit(proc_get_dirty(getpid(), &state) || state ||
+              proc_get_dirty(self, &parent_state) || parent_state != (TRACKED | IDLE_EXIT | DIRTY | LAUNCHING));
+    }
+    int status;
+    if (child < 0 || waitpid(child, &status, 0) != child || status ||
+        proc_clear_dirty(self, DEFER | LAUNCHING) || proc_set_dirty(self, false) ||
+        proc_get_dirty(self, &state) || state != (TRACKED | IDLE_EXIT)) return 1;
+    return 0;
+}
+
+static int verify_directory_search(void) {
+    char path[] = "/tmp/vmia-darwin-search.XXXXXX";
+    if (!mkdtemp(path)) return 1;
+    char alias[sizeof(path) + sizeof("/alias")];
+    snprintf(alias, sizeof(alias), "%s/alias", path);
+    int fd = open(path, DARWIN_O_EXEC | O_DIRECTORY | O_CLOEXEC);
+    struct stat status;
+    if (fd < 0 || fstat(fd, &status) || !S_ISDIR(status.st_mode) ||
+        mkdirat(fd, "child", 0700) || symlink("child", alias) ||
+        unlinkat(fd, "alias", DARWIN_AT_SYMLINK_NOFOLLOW_ANY) != -1 || errno != ELOOP ||
+        unlinkat(fd, "alias", 0) || unlinkat(fd, "child", AT_REMOVEDIR | DARWIN_AT_SYMLINK_NOFOLLOW_ANY) ||
+        close(fd) || unlinkat(AT_FDCWD, path, AT_REMOVEDIR)) return 1;
+    return 0;
 }
 
 typedef struct {
@@ -257,14 +300,19 @@ static int bootstrap_proxy(char *path) {
 
 static int verify_peer_process(pid_t pid, const audit_token_t *audit) {
     DarwinProcBsdUniqueInfo own, peer;
+    struct proc_bsdshortinfo short_info;
     if (proc_pidinfo(getpid(), PROC_PID_BSD_WITH_UNIQUE_ID, 0, &own, sizeof(own)) != sizeof(own) ||
-        proc_pidinfo(pid, PROC_PID_BSD_WITH_UNIQUE_ID, 0, &peer, sizeof(peer)) != sizeof(peer)) return 1;
+        proc_pidinfo(pid, PROC_PID_BSD_WITH_UNIQUE_ID, 0, &peer, sizeof(peer)) != sizeof(peer) ||
+        proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &short_info, sizeof(short_info)) != sizeof(short_info))
+        return 1;
     static const uint8_t no_uuid[16];
     return peer.bsd.pid != (uint32_t)pid || peer.bsd.parent_pid != (uint32_t)getpid() ||
            peer.unique.identity == own.unique.identity || peer.unique.parent_identity != own.unique.identity ||
            (uint32_t)peer.unique.version != audit->val[7] || peer.unique.parent_version != own.unique.version ||
            !memcmp(peer.unique.executable_uuid, no_uuid, sizeof(no_uuid)) ||
-           memcmp(peer.unique.executable_uuid, own.unique.executable_uuid, sizeof(no_uuid));
+           memcmp(peer.unique.executable_uuid, own.unique.executable_uuid, sizeof(no_uuid)) ||
+           short_info.pbsi_pid != peer.bsd.pid || short_info.pbsi_uid != peer.bsd.uid ||
+           strcmp(short_info.pbsi_comm, peer.bsd.comm);
 }
 
 static int verify_port_exec(char *path, int bootstrap) {
@@ -477,6 +525,8 @@ int main(int argc, char **argv) {
     if (verify_port_exec(argv[0], 0)) return 10;
     if (verify_port_exec(argv[0], 1)) return 15;
     if (verify_process_events()) return 11;
+    if (verify_activity_tracking()) return 16;
+    if (verify_directory_search()) return 17;
     if (pthread_setname_np("VMIA Mach process observer")) return 12;
     struct task_qos_policy qos = {LATENCY_QOS_TIER_2, THROUGHPUT_QOS_TIER_3};
     if (task_policy_set(mach_task_self(), TASK_BASE_QOS_POLICY, (task_policy_t)&qos, TASK_QOS_POLICY_COUNT)) return 13;

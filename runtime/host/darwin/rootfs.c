@@ -25,10 +25,13 @@ static int prepare_darwin_upper(const Rootfs *fs, int upper) {
             symlinkat(cryptex, upper, cache)) return -1;
     }
     // tzinit needs an upper directory from which to replace its data-volume links.
-    const char *directories[] = {"private", "private/var", "private/var/db", "private/var/db/timezone"};
+    const char *directories[] = {"private", "private/var", "private/var/db", "private/var/db/timezone",
+                                 "private/var/folders"};
     for (size_t i = 0; i < sizeof(directories) / sizeof(directories[0]); ++i)
         if (mkdirat(upper, directories[i], 0755)) return -1;
-    return 0;
+    // Apple userspace recreates the instance's temporary and cache directories here.
+    int marker = openat(upper, "private/var/folders/.wh..wh..opq", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    return marker < 0 ? -1 : close(marker);
 }
 
 static int rootfs_open(Rootfs *fs, const char *root, const char *home, int instance,

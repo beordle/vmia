@@ -28,8 +28,9 @@ enum {
     DARWIN_O_ACCMODE = 3, DARWIN_O_NONBLOCK = 0x4, DARWIN_O_APPEND = 0x8,
     DARWIN_O_NOFOLLOW = 0x100, DARWIN_O_CREAT = 0x200, DARWIN_O_TRUNC = 0x400,
     DARWIN_O_EXCL = 0x800, DARWIN_O_EVTONLY = 0x8000, DARWIN_O_NOCTTY = 0x20000, DARWIN_O_DIRECTORY = 0x100000,
-    DARWIN_O_CLOEXEC = 0x1000000, DARWIN_O_NOFOLLOW_ANY = 0x20000000,
+    DARWIN_O_CLOEXEC = 0x1000000, DARWIN_O_NOFOLLOW_ANY = 0x20000000, DARWIN_O_EXEC = 0x40000000,
     DARWIN_AT_FDCWD = -2, DARWIN_AT_SYMLINK_NOFOLLOW = 0x20,
+    DARWIN_AT_REMOVEDIR = 0x80, DARWIN_AT_SYMLINK_NOFOLLOW_ANY = 0x800,
     DARWIN_F_GETPATH = 50, DARWIN_F_ADDFILESIGS_RETURN = 97, DARWIN_F_CHECK_LV = 98,
     DARWIN_FSCTL_ROOT_DEVICE_STATUS = 0x40084a6a,
     DARWIN_MAP_SHARED = 1, DARWIN_MAP_PRIVATE = 2, DARWIN_MAP_FIXED = 0x10,
@@ -111,6 +112,14 @@ typedef struct {
     int32_t nice;
     uint64_t start_seconds, start_microseconds;
 } DarwinProcBsdInfo;
+
+typedef struct {
+    uint32_t pid, parent_pid, pgid, status;
+    char comm[16];
+    uint32_t flags, uid, gid, real_uid, real_gid, saved_uid, saved_gid, reserved;
+} DarwinProcBsdShortInfo;
+
+_Static_assert(sizeof(DarwinProcBsdShortInfo) == 64, "Darwin short BSD process info layout");
 
 typedef struct {
     DarwinProcBsdInfo bsd;
