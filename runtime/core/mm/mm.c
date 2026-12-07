@@ -867,13 +867,41 @@ static uint64_t common_piece(const GuestMemory *a, const GuestMemory *b, uint64_
     return first < second ? first : second;
 }
 
+// [start, start + size), in one piece on the host in both memories, but the pages of anonymous memory
+// (`anonymous`) the parent never touched, which are zero in the child as they are.
+static void copy_piece(const MmSpace *parent, const GuestMemory *child, uint64_t start, uint64_t size, int anonymous) {
+    enum { BATCH = 512 };
+    unsigned char *to = guest_memory_data(child, start), *from = guest_memory_data(parent->memory, start);
+    uint64_t page = parent->memory->page_size;
+    if (!anonymous || !parent->host->untouched || size < 2 * page) {
+        memcpy(to, from, (size_t)size);
+        return;
+    }
+    unsigned char map[BATCH];
+    for (uint64_t done = 0; done < size;) {
+        uint64_t pages = (size - done) / page < BATCH ? (size - done) / page : BATCH;
+        if (parent->host->untouched(parent, start + done, pages * page, map)) memset(map, 0, sizeof(map));
+        for (uint64_t i = 0; i < pages;) {
+            if (map[i]) {
+                ++i;
+                continue;
+            }
+            uint64_t run = i;
+            while (run < pages && !map[run]) ++run;
+            memcpy(to + done + i * page, from + done + i * page, (size_t)((run - i) * page));
+            i = run;
+        }
+        done += pages * page;
+    }
+}
+
 // The parent's readable bytes of [start, start + size) into the same addresses of the child, which
 // maps them writable.
-static void copy_bytes(const GuestMemory *child, const GuestMemory *parent, uint64_t start, uint64_t size) {
+static void copy_bytes(const MmSpace *child, const MmSpace *parent, uint64_t start, uint64_t size, int anonymous) {
     while (size) {
-        uint64_t piece = common_piece(child, parent, start, size);
+        uint64_t piece = common_piece(child->memory, parent->memory, start, size);
         if (!piece) break;
-        memcpy(guest_memory_data(child, start), guest_memory_data(parent, start), (size_t)piece);
+        copy_piece(parent, child->memory, start, piece, anonymous);
         start += piece;
         size -= piece;
     }
@@ -902,7 +930,7 @@ static int fork_region(const MmSpace *child, const MmSpace *parent, GuestRegion 
     } else {
         error = child->host->map(child, start, size, GUEST_READ | GUEST_WRITE, MM_REPLACE, NULL, 0);
         if (!error && !(region.permissions & GUEST_WIPEONFORK) && (region.permissions & GUEST_READ))
-            copy_bytes(child->memory, parent->memory, start, size);
+            copy_bytes(child, parent, start, size, stack || (region.permissions & GUEST_ANONYMOUS));
         if (!error && access != (GUEST_READ | GUEST_WRITE)) error = child->host->protect(child, start, size, access);
     }
     if (error) return error;
