@@ -166,6 +166,8 @@ enum {
 // ASLR puts it) with its brk heap right after it, and its libraries, thread stacks and other
 // mappings higher still, top-down from below the stack.
 static const uint64_t GUEST_BASE = 0x10000; // the usual vm.mmap_min_addr
+// The size of a guest window (ELFRUN_WINDOW), the most memory the guest's addresses reach.
+static const uint64_t WINDOW_BYTES = UINT64_C(64) << 30;
 
 // A guest thread and the host thread that runs it. `guest` is first: the engines know only it;
 // the kernel knows only `task`.
@@ -369,13 +371,39 @@ static int64_t blocking_syscall(KernelTask *task, long number, const uint64_t ar
     return result;
 }
 
+// Where a guest pointer the host is handed points on the host (core/guest.h: in a guest window, the
+// window's base + the address); NULL stays NULL. An address the guest has not mapped is one the host
+// has not either, and the call fails with EFAULT as Linux's would.
+static uint64_t host_pointer(uint64_t guest) {
+    return guest ? (uint64_t)(uintptr_t)guest_memory_data(memory(), guest) : 0;
+}
+
+// The guest's address of host address `host` of its memory (host_pointer's inverse); 0 stays 0.
+static uint64_t guest_pointer(uint64_t host) {
+    const GuestWindow *window = &self.space.window;
+    return window->base && host - window->base < window->size ? guest_window_guest(window, host) : host;
+}
+
+// The arguments of a call the host makes for the guest, with each of `pointers` (a bit for each
+// argument) at its host address.
+static void host_arguments(const uint64_t args[6], unsigned pointers, uint64_t out[6]) {
+    for (unsigned i = 0; i < 6; ++i) out[i] = pointers >> i & 1u ? host_pointer(args[i]) : args[i];
+}
+
+static int64_t blocking_pointers(KernelTask *task, long number, const uint64_t args[6], unsigned pointers) {
+    uint64_t host_args[6];
+    host_arguments(args, pointers, host_args);
+    return blocking_syscall(task, number, host_args);
+}
+
 // The same for a call whose args[slot] points to an absolute time of `clock`: the host waits for
 // the time its own clock tells, which a restored guest's monotonic clocks are ahead of or behind
 // (core/task/clock.h).
-static int64_t blocking_until(KernelTask *task, long number, const uint64_t args[6], int slot, uint32_t clock) {
+static int64_t blocking_until(KernelTask *task, long number, const uint64_t args[6], unsigned pointers, int slot,
+                              uint32_t clock) {
     struct timespec at;
     if (!args[slot] || !kernel_clock_is_monotonic(clock) || !kernel_clock_offset_ns())
-        return blocking_syscall(task, number, args);
+        return blocking_pointers(task, number, args, pointers);
     // The time is read from guest memory here, which a futex's class does not hold
     // (core/syscall_table.c).
     kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
@@ -385,7 +413,7 @@ static int64_t blocking_until(KernelTask *task, long number, const uint64_t args
     if (host < 0) host = 0;
     at = (struct timespec){.tv_sec = host / 1000000000, .tv_nsec = host % 1000000000};
     uint64_t host_args[6];
-    memcpy(host_args, args, sizeof(host_args));
+    host_arguments(args, pointers, host_args);
     host_args[slot] = (uint64_t)(uintptr_t)&at;
     return blocking_syscall(task, number, host_args);
 }
@@ -393,11 +421,22 @@ static int64_t blocking_until(KernelTask *task, long number, const uint64_t args
 // futex: the host's own, under no lock of the process (core/syscall_table.c); the waits whose
 // timeout is an absolute time of CLOCK_MONOTONIC as blocking_until says.
 static int64_t futex(KernelTask *task, const uint64_t args[6]) {
-    enum { WAIT_BITSET = 9, WAIT_REQUEUE_PI = 11, LOCK_PI2 = 13, COMMAND = 127, CLOCK_REALTIME_FLAG = 256 };
+    enum {
+        WAIT = 0, REQUEUE = 3, CMP_REQUEUE = 4, WAKE_OP = 5, LOCK_PI = 6, WAIT_BITSET = 9, WAIT_REQUEUE_PI = 11,
+        CMP_REQUEUE_PI = 12, LOCK_PI2 = 13, COMMAND = 127, CLOCK_REALTIME_FLAG = 256,
+    };
     unsigned command = (unsigned)args[1] & COMMAND;
+    // The word, the timeout of a wait (else a count) and the second word of a requeue or a WAKE_OP.
+    unsigned pointers = 1u;
+    if (command == WAIT || command == LOCK_PI || command == WAIT_BITSET || command == WAIT_REQUEUE_PI ||
+        command == LOCK_PI2)
+        pointers |= 1u << 3;
+    if (command == REQUEUE || command == CMP_REQUEUE || command == WAKE_OP || command == WAIT_REQUEUE_PI ||
+        command == CMP_REQUEUE_PI)
+        pointers |= 1u << 4;
     int absolute = command == WAIT_BITSET || command == WAIT_REQUEUE_PI || command == LOCK_PI2;
-    if (!absolute || (args[1] & CLOCK_REALTIME_FLAG)) return blocking_syscall(task, SYS_futex, args);
-    return blocking_until(task, SYS_futex, args, 3, KERNEL_CLOCK_MONOTONIC);
+    if (!absolute || (args[1] & CLOCK_REALTIME_FLAG)) return blocking_pointers(task, SYS_futex, args, pointers);
+    return blocking_until(task, SYS_futex, args, pointers, 3, KERNEL_CLOCK_MONOTONIC);
 }
 
 // The words of PI futexes and robust lists (core/event/futex.h, KernelFutexWords) are host futexes:
@@ -407,14 +446,14 @@ static int64_t futex(KernelTask *task, const uint64_t args[6]) {
 static int host_word_wait(KernelFutexWords *words, KernelTask *task, const GuestMemory *memory, uint64_t address,
                           uint32_t expected, const KernelTimespec *deadline, int realtime) {
     (void)words;
-    (void)memory;
     struct timespec at;
     if (deadline) {
         int64_t ns = deadline->sec * 1000000000 + deadline->nsec;
         if (!realtime && (ns = kernel_clock_to_host(KERNEL_CLOCK_MONOTONIC, ns)) < 0) ns = 0;
         at = (struct timespec){.tv_sec = ns / 1000000000, .tv_nsec = ns % 1000000000};
     }
-    const uint64_t args[6] = {address, FUTEX_WAIT_BITSET | (realtime ? FUTEX_CLOCK_REALTIME : 0), expected,
+    const uint64_t args[6] = {(uint64_t)(uintptr_t)guest_memory_data(memory, address),
+                              FUTEX_WAIT_BITSET | (realtime ? FUTEX_CLOCK_REALTIME : 0), expected,
                               deadline ? (uint64_t)(uintptr_t)&at : 0, 0, FUTEX_BITSET_MATCH_ANY};
     int64_t result = blocking_syscall(task, SYS_futex, args);
     return result == -LINUX_ETIMEDOUT || result == -LINUX_EINTR ? (int)result : 0;
@@ -425,17 +464,18 @@ static int host_word_wait(KernelFutexWords *words, KernelTask *task, const Guest
 // of a process that a signal ends are walked in its signal handler.
 static int host_word_wake(KernelFutexWords *words, const GuestMemory *memory, uint64_t address, int count) {
     (void)words;
-    (void)memory;
-    long shared = syscall(SYS_futex, (uint32_t *)(uintptr_t)address, FUTEX_WAKE, count, NULL, NULL, 0);
-    long private = syscall(SYS_futex, (uint32_t *)(uintptr_t)address, FUTEX_WAKE_PRIVATE, count, NULL, NULL, 0);
+    uint32_t *word = guest_memory_data(memory, address);
+    long shared = syscall(SYS_futex, word, FUTEX_WAKE, count, NULL, NULL, 0);
+    long private = syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, count, NULL, NULL, 0);
     return (int)((shared > 0 ? shared : 0) + (private > 0 ? private : 0));
 }
 
 static KernelFutexWords host_words = {.wait = host_word_wait, .wake = host_word_wake, .interruptible = 1};
 
 static int64_t sleep_until(KernelTask *task, const uint64_t args[6]) {
-    if (!(args[1] & TIMER_ABSTIME)) return blocking_syscall(task, SYS_clock_nanosleep, args);
-    return blocking_until(task, SYS_clock_nanosleep, args, 2, (uint32_t)args[0]);
+    const unsigned pointers = 1u << 2 | 1u << 3; // the time, and what is left of it
+    if (!(args[1] & TIMER_ABSTIME)) return blocking_pointers(task, SYS_clock_nanosleep, args, pointers);
+    return blocking_until(task, SYS_clock_nanosleep, args, pointers, 2, (uint32_t)args[0]);
 }
 
 // ---- The process table (core/instance/process_table.h) -------------------------------------------
@@ -546,7 +586,7 @@ static int64_t clone_thread(LinuxGuestThread *parent, const uint64_t args[6]) {
     kernel_task_clone(&child->task, &worker_thread(parent)->task);
     child->task.tid = (int32_t)args[5]; // the table's (kernel_clone_task)
     if (request.flags & KERNEL_CLONE_CHILD_CLEARTID)
-        child->guest.clear_child_tid = (uint32_t *)(uintptr_t)request.child_tid;
+        child->guest.clear_child_tid = (uint32_t *)(uintptr_t)host_pointer(request.child_tid);
     child->guest.task = &child->task;
     int error = worker.engine->clone(parent, &child->guest, request.stack);
     if (error) {
@@ -652,7 +692,7 @@ static int64_t start_vfork(KernelTask *task, const KernelCloneArgs *request) {
     running_vforks = child;
     if (request->flags & KERNEL_CLONE_SETTLS) thread->guest_fs = request->tls;
     thread->clear_child_tid = request->flags & KERNEL_CLONE_CHILD_CLEARTID ?
-        (uint32_t *)(uintptr_t)request->child_tid : NULL;
+        (uint32_t *)(uintptr_t)host_pointer(request->child_tid) : NULL;
     if (request->stack) self.process.abi->set_stack_pointer(task->regs, request->stack);
     return 0;
 }
@@ -766,7 +806,7 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
     keep_shared_memory(); // inherited (a vfork child's execve starts with none)
     if (request.flags & KERNEL_CLONE_SETTLS) thread->guest_fs = request.tls;
     thread->clear_child_tid = request.flags & KERNEL_CLONE_CHILD_CLEARTID ?
-        (uint32_t *)(uintptr_t)request.child_tid : NULL;
+        (uint32_t *)(uintptr_t)host_pointer(request.child_tid) : NULL;
     if (request.stack) self.process.abi->set_stack_pointer(task->regs, request.stack);
     return 0;
 }
@@ -886,7 +926,7 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_BRK: return (int64_t)linux_memory_brk(&self.space, args[0]);
     case GUEST_ARCH_PRCTL: return worker.engine->arch_prctl(thread, args[0], args[1]);
     case GUEST_SET_TID_ADDRESS: // core/ answers with the guest tid
-        thread->clear_child_tid = (uint32_t *)(uintptr_t)args[0];
+        thread->clear_child_tid = (uint32_t *)(uintptr_t)host_pointer(args[0]);
         return 0;
     case GUEST_CLONE_THREAD: return clone_thread(thread, args);
     case GUEST_FORK: return fork_process(task, args);
@@ -898,14 +938,14 @@ static int64_t operation(KernelTask *task, GuestOperation op, const uint64_t arg
     case GUEST_TIMERFD_GET: return kernel_timerfd_gettime_guest(files_of(task), memory(), args);
     case GUEST_CLOCK_GETTIME: case GUEST_CLOCK_GETRES: case GUEST_GETTIMEOFDAY: case GUEST_TIME:
         return linux_clock_operation(memory(), op, args, sample_clock);
-    case GUEST_NANOSLEEP: return blocking_syscall(task, SYS_nanosleep, args);
+    case GUEST_NANOSLEEP: return blocking_pointers(task, SYS_nanosleep, args, 1u << 0 | 1u << 1);
     case GUEST_CLOCK_NANOSLEEP: return sleep_until(task, args);
     case GUEST_ITIMER:
         // The host process's timer must stay with the parent while a vfork child runs in it.
         if (task->process != &self.process) return -LINUX_ENOSYS;
         return kernel_itimer_guest(task, args, host_real_itimer);
     case GUEST_FUTEX: return futex(task, args);
-    case GUEST_GETRANDOM: return blocking_syscall(task, SYS_getrandom, args);
+    case GUEST_GETRANDOM: return blocking_pointers(task, SYS_getrandom, args, 1u << 0);
     case GUEST_YIELD: return host_result(sched_yield());
     case GUEST_GETRUSAGE: return resource_usage(task, (int32_t)args[0], args[1]);
     case GUEST_TEST_HANDLE: return test_handle(files_of(task), args);
@@ -1555,8 +1595,18 @@ int main(int argc, char **argv) {
     self.process = (KernelProcess){
         .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .host = &linux_host_system, .memory = &self.space.memory};
     kernel_locks_init(&self.process.locks, KERNEL_LOCKS_FINE);
-    linux_memory_init(&self.space, guest_abi_x86_64.page_size, GUEST_BASE, guest_abi_x86_64.task_size, MM_ARENA_END,
-                      &self.process.locks.mm);
+    // ELFRUN_WINDOW=1, an experiment (refactor/22-single-process.md): the process's memory in a guest
+    // window (arch/window.h) of WINDOW_BYTES, as a host process that holds several guest processes
+    // keeps each.
+    const char *window = getenv("ELFRUN_WINDOW");
+    if (window && !strcmp(window, "1")) {
+        if (linux_memory_init_window(&self.space, guest_abi_x86_64.page_size, GUEST_BASE, WINDOW_BYTES,
+                                     &self.process.locks.mm))
+            fail("cannot reserve the guest window");
+    } else {
+        linux_memory_init(&self.space, guest_abi_x86_64.page_size, GUEST_BASE, guest_abi_x86_64.task_size,
+                          MM_ARENA_END, &self.process.locks.mm);
+    }
     open_instance();
     self.main_thread.task = (KernelTask){.process = &self.process};
     // A restored process has the pid and tids its snapshot recorded (restore_snapshot).
