@@ -897,7 +897,19 @@ static int devices_stat(void *opaque, KernelFsNode dir, const char *path, int no
     return root->ops->stat(root->fs, root->root, lower, nofollow, out);
 }
 
+static int devices_describe_file(void *opaque, const GuestFdResource *resource, char *out, size_t capacity) {
+    (void)opaque;
+    if (resource->ops != &darwin_file_ops) return -LINUX_ENOENT;
+    const DarwinFile *file = resource->metadata;
+    int length;
+    if (file->kind == GUEST_FILE_PTY_MASTER) length = snprintf(out, capacity, "/ptmx");
+    else if (file->kind == GUEST_FILE_PTY_SLAVE) length = snprintf(out, capacity, "/pts/%u", file->terminal);
+    else return -LINUX_ENOENT;
+    return length < 0 || (size_t)length >= capacity ? -LINUX_ENAMETOOLONG : 0;
+}
+
 const KernelFsOps darwin_devices_ops = {
     .open = devices_open,
     .stat = devices_stat,
+    .describe_file = devices_describe_file,
 };

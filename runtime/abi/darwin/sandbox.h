@@ -14,11 +14,13 @@ enum {
     DARWIN_SANDBOX_POSIX_NAME = 5,
     DARWIN_SANDBOX_NAME_GLOBAL = 6,
     DARWIN_SANDBOX_NAME_LOCAL = 7,
+    DARWIN_SANDBOX_FSCTL_COMMAND = 15,
     DARWIN_SANDBOX_NAME_XPC = 0x32,
     DARWIN_SANDBOX_MACOS_25A362 = 1,
 };
 // Entries in the operation table for the validated macOS 25A362 compiler.
 enum {
+    DARWIN_SANDBOX_FILE_IOCTL = 14,
     DARWIN_SANDBOX_FILE_MAP_EXECUTABLE = 18,
     DARWIN_SANDBOX_FILE_WRITE_CREATE = 32, DARWIN_SANDBOX_FILE_WRITE_DATA = 33,
     DARWIN_SANDBOX_FILE_WRITE_FLAGS = 35,
@@ -27,6 +29,7 @@ enum {
     DARWIN_SANDBOX_SHM = 75, DARWIN_SANDBOX_SHM_READ = 76, DARWIN_SANDBOX_SHM_WRITE = 77,
     DARWIN_SANDBOX_SHM_CREATE = 78, DARWIN_SANDBOX_SHM_WRITE_DATA = 79, DARWIN_SANDBOX_SHM_UNLINK = 80,
     DARWIN_SANDBOX_MACH_LOOKUP = 95, DARWIN_SANDBOX_MACH_REGISTER = 99,
+    DARWIN_SANDBOX_SYSTEM_FSCTL = 168,
 };
 #define DARWIN_SANDBOX_CHECK_AUDIT UINT64_C(0x40000000)
 
@@ -48,6 +51,7 @@ typedef struct {
 int darwin_sandbox_profile_decode(const uint8_t *bytes, size_t size, DarwinSandboxProfile *profile);
 unsigned darwin_sandbox_mach_operation(const char *name);
 unsigned darwin_sandbox_shm_operation(const char *name);
+unsigned darwin_sandbox_path_operation(const char *name);
 int darwin_sandbox_check_guest_profile(const DarwinSandboxProfile *profile, unsigned schema);
 static inline int darwin_sandbox_is_name_filter(uint64_t type) {
     return type == DARWIN_SANDBOX_NAME_GLOBAL || type == DARWIN_SANDBOX_NAME_LOCAL ||
@@ -64,5 +68,6 @@ int darwin_sandbox_path_decision(const DarwinSandboxProfile *profile, unsigned o
 // Mode is the type of the object being created. With no stable type (mode 0),
 // every supported vnode type must be allowed at the destination.
 int darwin_sandbox_create_decision(const DarwinSandboxProfile *profile, const char *path, uint32_t mode);
+int darwin_sandbox_fsctl_decision(const DarwinSandboxProfile *profile, uint32_t command);
 
 #endif

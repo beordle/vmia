@@ -92,6 +92,55 @@ static int64_t darwin_file_status(KernelTask *task, const GuestHost *host, Guest
     return (int64_t)(guest & ~DARWIN_O_CLOEXEC);
 }
 
+static int64_t darwin_ioctl(const GuestHost *host, const GuestMemory *memory, const uint64_t args[8]) {
+    // Only requests with matching argument layouts cross into the shared FD implementation.
+    static const struct { uint32_t darwin, common; } commands[] = {
+        {0x20006601, KERNEL_FIOCLEX}, {0x20006602, KERNEL_FIONCLEX},
+        {0x4004667f, KERNEL_FIONREAD}, {0x8004667e, KERNEL_FIONBIO}, {0x8004667d, KERNEL_FIOASYNC},
+        {0x40087468, KERNEL_TIOCGWINSZ}, {0x80087467, KERNEL_TIOCSWINSZ},
+        {0x2000740d, KERNEL_TIOCEXCL}, {0x2000740e, KERNEL_TIOCNXCL},
+    };
+    if (!host->kernel_files) return -LINUX_ENOSYS;
+    if (!guest_fd_get(host->kernel_files->table, (int)args[0])) return -LINUX_EBADF;
+    for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i) {
+        if (args[1] == commands[i].darwin)
+            return kernel_files_operation(host->kernel_files, memory, GUEST_IOCTL,
+                                           (const uint64_t[6]){args[0], commands[i].common, args[2]});
+    }
+    return -LINUX_ENOTTY;
+}
+
+static int64_t darwin_fsctl(KernelTask *task, const GuestHost *host, const DarwinHost *darwin,
+                            const uint64_t args[8], int by_fd) {
+    KernelFiles *files = host->kernel_files;
+    if (!files || args[3]) return -LINUX_ENOSYS;
+    KernelProcess *process = task->process;
+    const GuestMemory *memory = process->memory;
+    char path[DARWIN_PATH_MAX];
+    if (by_fd) {
+        const GuestFdResource *file = guest_fd_get(files->table, (int)args[0]);
+        if (!file) return -LINUX_EBADF;
+        int error = kernel_files_describe_file(files, file, path, sizeof(path));
+        if (error) return -LINUX_EOPNOTSUPP;
+    } else {
+        int error = guest_copy_string(memory, args[0], path, sizeof(path));
+        if (error) return error;
+        KernelPath resolved;
+        error = kernel_path_resolve(files, KERNEL_AT_FDCWD, path, KERNEL_PATH_FOLLOW, &resolved);
+        if (error) return error;
+        error = kernel_path_guest_name(&resolved, path, sizeof(path));
+        kernel_path_release(&resolved);
+        if (error) return error;
+    }
+    int access = kernel_ptable_darwin_sandbox_fsctl(kernel_cred_table(process), process->pid, (uint32_t)args[1]);
+    if (access) return access > 0 ? -LINUX_EPERM : access;
+    if (args[1] != DARWIN_FSCTL_ROOT_DEVICE_STATUS || !darwin->root_device_status) return -LINUX_ENOSYS;
+    if (strcmp(path, "/")) return -LINUX_EOPNOTSUPP;
+    uint64_t status;
+    int error = darwin->root_device_status(&status);
+    return error ? error : guest_copy_out(memory, args[2], &status, sizeof(status));
+}
+
 static int64_t darwin_resource_limit(KernelTask *task, const GuestHost *host, GuestSyscall *call, int set) {
     // Darwin accepts the POSIX variant in the resource number and orders the final limits differently.
     static const unsigned linux_resource[] = {0, 1, 2, 3, 4, 9, 8, 6, 7};
@@ -3789,14 +3838,15 @@ static int darwin_sandbox_check(KernelTask *task, const GuestHost *host, uint64_
         if (error) return error;
         operation = darwin_sandbox_mach_operation(operation_name);
         unsigned shm_operation = darwin_sandbox_shm_operation(operation_name);
+        unsigned path_operation = darwin_sandbox_path_operation(operation_name);
         if (shm_operation) {
             if (request.filter != DARWIN_SANDBOX_POSIX_NAME) return -LINUX_ENOSYS;
             operation = shm_operation;
             error = guest_copy_string(memory, request.argument, argument, 256);
             if (error) return error;
-        } else if (!strcmp(operation_name, "file-map-executable")) {
+        } else if (path_operation) {
             if (request.filter != DARWIN_SANDBOX_PATH || !host->kernel_files) return -LINUX_ENOSYS;
-            operation = DARWIN_SANDBOX_FILE_MAP_EXECUTABLE;
+            operation = path_operation;
             char path[DARWIN_PATH_MAX];
             error = guest_copy_string(memory, request.argument, path, sizeof(path));
             if (error) return error;
@@ -4366,6 +4416,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         }
         break;
     }
+    case 54: result.value = darwin_ioctl(host, memory, args); break;
     case 57:                                 // symlink
         call.args[2] = args[1];
         call.args[1] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
@@ -4464,18 +4515,9 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
     }
     case 244: result.value = darwin_spawn(task, darwin, args); break;
     case 266: case 267: result.value = darwin_shm(task, host, args, number == 267); break;
-    case 242: {                               // fsctl
-        if (args[1] != DARWIN_FSCTL_ROOT_DEVICE_STATUS || args[3] || !darwin->root_device_status) break;
-        char path[2];
-        result.value = guest_copy_string(memory, args[0], path, sizeof(path));
-        if (result.value == -LINUX_ENAMETOOLONG || (!result.value && strcmp(path, "/")))
-            result.value = -LINUX_EOPNOTSUPP;
-        if (result.value) break;
-        uint64_t status;
-        result.value = darwin->root_device_status(&status);
-        if (!result.value) result.value = guest_copy_out(memory, args[2], &status, sizeof(status));
+    case 242: case 245: // fsctl, ffsctl
+        result.value = darwin_fsctl(task, host, darwin, args, number == 245);
         break;
-    }
     case 294: // shared_region_check_np
         // dyld has finished page-in linking. This backend does not offer that operation.
         if (call.args[0] == UINT64_MAX) result.value = 0;

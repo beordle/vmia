@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
@@ -8,10 +9,14 @@
 
 #include <dlfcn.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+
+extern int sandbox_check(pid_t pid, const char *operation, int filter, ...);
 
 static int create_file(int directory, const char *name) {
     int file = openat(directory, name, O_CREAT | O_EXCL | O_WRONLY, 0600);
@@ -33,7 +38,8 @@ static int install_policy(const char *directory) {
         "(deny file-write-create (subpath \"%s/create-blocked\")) "
         "(deny file-write-create (require-all (subpath \"%s/typed\") (vnode-type REGULAR-FILE))) "
         "(deny file-write-data file-map-executable (subpath \"%s/write-blocked\")) "
-        "(deny file-write-mode file-write-owner file-write-times (subpath \"%s/metadata-blocked\")) "
+        "(deny file-write-mode file-write-owner file-write-times file-ioctl (subpath \"%s/metadata-blocked\")) "
+        "(deny system-fsctl (fsctl-command (_IO \"J\" 106))) "
         "(deny file-write-mode (literal \"%s/meta-mode-only\")) "
         "(deny file-write-owner (literal \"%s/meta-owner-only\"))",
         directory, directory, directory, directory, directory, directory, directory);
@@ -44,6 +50,25 @@ static int install_policy(const char *directory) {
     int result = apply(profile);
     release(profile);
     return result;
+}
+
+enum { ROOT_DEVICE_STATUS = 0x40084a6a };
+
+static int verify_controls(int fd, int root) {
+    enum { SANDBOX_FILTER_PATH = 1 };
+    struct winsize size = {0};
+    int available = -1;
+    char path[1024];
+    if (fcntl(fd, F_GETPATH, path) || sandbox_check(getpid(), "file-ioctl", SANDBOX_FILTER_PATH, path) != 1) return 1;
+    if (write(fd, "abcd", 4) != 4 || lseek(fd, 1, SEEK_SET) != 1 ||
+        ioctl(fd, FIONREAD, &available) || available != 3 ||
+        ioctl(fd, FIONCLEX) || (fcntl(fd, F_GETFD) & FD_CLOEXEC) ||
+        ioctl(fd, FIOCLEX) || fcntl(fd, F_GETFD) != FD_CLOEXEC ||
+        ioctl(fd, TIOCSWINSZ, &size) != -1 || errno != EPERM) return 1;
+    if (ioctl(9, FIONREAD, &available) || available) return 1;
+    uint64_t status;
+    return fsctl("/", ROOT_DEVICE_STATUS, &status, 0) != -1 || errno != EPERM ||
+           ffsctl(root, ROOT_DEVICE_STATUS, &status, 0) != -1 || errno != EPERM || close(root);
 }
 
 static int verify_creation(int parent, int restricted) {
@@ -166,6 +191,10 @@ static int verify_times(int file, int directory) {
 int main(void) {
     char scratch[] = "/tmp/vmia-namespace.XXXXXX";
     if (!mkdtemp(scratch) || chdir(scratch)) return 1;
+    int root = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    uint64_t root_status, from_fd;
+    if (root < 0 || fsctl("/", ROOT_DEVICE_STATUS, &root_status, 0) ||
+        ffsctl(root, ROOT_DEVICE_STATUS, &from_fd, 0) || root_status != from_fd) return 1;
     int parent = open(".", O_DIRECTORY | O_CLOEXEC);
     char directory[1024];
     if (parent < 0 || fcntl(parent, F_GETPATH, directory) || mkdir("blocked", 0700) ||
@@ -189,6 +218,7 @@ int main(void) {
         symlink("metadata-blocked/timestamps", "time-alias")) return 3;
 
     if (install_policy(directory)) return 4;
+    if (verify_controls(metadata, root)) return 27;
     if (unlinkat(blocked, "keep", 0) != -1 || errno != EPERM ||
         unlink("alias-dir/keep") != -1 || errno != EPERM ||
         rmdir("blocked/empty-dir") != -1 || errno != EPERM ||
@@ -241,7 +271,9 @@ int main(void) {
         errno != EPERM || close(fd)) return 1;
     struct timespec times[2] = {{600000, 0}, {600000, 0}};
     fd = open("metadata-blocked/linux-keep", O_RDONLY);
-    if (fd < 0 || futimens(fd, times) != -1 || errno != EPERM || close(fd)) return 1;
+    struct winsize size = {0};
+    if (fd < 0 || futimens(fd, times) != -1 || errno != EPERM ||
+        ioctl(fd, TIOCSWINSZ, &size) != -1 || errno != EPERM || close(fd)) return 1;
     return utimensat(AT_FDCWD, "metadata-blocked/linux-keep", times, 0) != -1 || errno != EPERM ||
            unlink("blocked/keep") != -1 || errno != EPERM ||
            open("create-blocked/linux-new", O_CREAT | O_WRONLY, 0600) != -1 || errno != EPERM ||
