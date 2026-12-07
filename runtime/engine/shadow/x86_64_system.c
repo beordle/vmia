@@ -93,7 +93,7 @@ static void selector_fault(Insn *insn, uint16_t selector) {
 }
 
 static void invalid_code_selector(Insn *insn, uint16_t selector) {
-    const X86ShadowHost *host = x86_shadow_host();
+    const X86ShadowHost *host = x86_shadow_host(insn->state);
     if (selector == USER32_CS && host->unsupported_compat_mode)
         host->unsupported_compat_mode(insn->rip);
     selector_fault(insn, selector);
@@ -125,25 +125,25 @@ static void set_code_segment(X86ThreadState *state, uint16_t cs, uint64_t rip) {
     state->saved_rip = will ? (uint32_t)rip : rip;
 }
 
-static void lock_memory(void) {
-    if (x86_shadow_host()->lock_memory) x86_shadow_host()->lock_memory();
+static void lock_memory(const X86ThreadState *state) {
+    if (x86_shadow_host(state)->lock_memory) x86_shadow_host(state)->lock_memory();
 }
-static void unlock_memory(void) {
-    if (x86_shadow_host()->unlock_memory) x86_shadow_host()->unlock_memory();
+static void unlock_memory(const X86ThreadState *state) {
+    if (x86_shadow_host(state)->unlock_memory) x86_shadow_host(state)->unlock_memory();
 }
 
 // Copies `size` bytes of guest memory at `address` from (to, `writing`) `buffer`, as the CPU
 // accesses them for the instruction. On a fault, raises SIGSEGV for it and returns -1.
 static int access_guest(Insn *insn, uint64_t address, void *buffer, size_t size, int writing) {
-    const GuestMemory *memory = x86_shadow_host()->memory;
-    lock_memory();
+    const GuestMemory *memory = x86_shadow_host(insn->state)->memory;
+    lock_memory(insn->state);
     size_t done = guest_memory_prefix(memory, (GuestAddress){address}, size, writing ? GUEST_WRITE : GUEST_READ);
     if (done == size) {
         if (writing) memcpy(guest_memory_data(memory, address), buffer, size);
         else memcpy(buffer, guest_memory_data(memory, address), size);
     }
     int mapped = done < size && guest_memory_prefix(memory, (GuestAddress){address + done}, 1, 0) == 1;
-    unlock_memory();
+    unlock_memory(insn->state);
     if (done == size) return 0;
     raise_at(insn, LINUX_SIGSEGV, mapped ? LINUX_SEGV_ACCERR : LINUX_SEGV_MAPERR, address + done, 0);
     return -1;
@@ -162,12 +162,12 @@ static int read_value(Insn *insn, uint64_t address, unsigned width, uint64_t *va
 // The instruction at `rip`, of `length` bytes, from executable guest memory: 0 when it is the
 // system instruction `op` still. The guest may have changed its code since it was translated.
 static int decode_at(Insn *insn, uint64_t rip, size_t length, X86SystemOp op) {
-    const GuestMemory *memory = x86_shadow_host()->memory;
+    const GuestMemory *memory = x86_shadow_host(insn->state)->memory;
     if (length > sizeof(insn->raw)) return -1;
-    lock_memory();
+    lock_memory(insn->state);
     int readable = guest_memory_prefix(memory, (GuestAddress){rip}, length, GUEST_EXEC) == length;
     if (readable) memcpy(insn->raw, guest_memory_data(memory, rip), length);
-    unlock_memory();
+    unlock_memory(insn->state);
     int compat = in_compat(insn->state);
     if (!readable || (compat ? x86_decode_compat : x86_decode)(insn->raw, length, &insn->d) || insn->d.len != length)
         return -1;
@@ -356,14 +356,14 @@ static void segment(Insn *insn) {
     state->saved_rip = insn->next;
 }
 
-static int guest_has_pku(void) {
-    const GuestCpuModel *cpu = &x86_shadow_host()->policy.cpu;
+static int guest_has_pku(const X86ThreadState *state) {
+    const GuestCpuModel *cpu = &x86_shadow_host(state)->policy.cpu;
     return cpu->machine == GUEST_X86_64 && guest_cpu_words_have(cpu->words, GUEST_X86_PKU);
 }
 
 static void protection_keys(Insn *insn, int write) {
     X86ThreadState *state = insn->state;
-    if (!guest_has_pku()) {
+    if (!guest_has_pku(insn->state)) {
         invalid_opcode(insn);
         return;
     }
@@ -521,7 +521,7 @@ static void restore_extended_state(Insn *insn) {
     }
     // PKRU is the guest's own (protection_keys): its initial value, 0, or the area's.
     uint32_t pkru = state->pkru;
-    if (rfbm & XSTATE_PKRU && guest_has_pku()) {
+    if (rfbm & XSTATE_PKRU && guest_has_pku(insn->state)) {
         pkru = 0;
         uint64_t offset, size;
         xstate_place(9, xcomp_bv, &offset, &size);
@@ -532,11 +532,11 @@ static void restore_extended_state(Insn *insn) {
     // between are the engine's to clobber (the dispatcher loads the state's).
     uint64_t load = rfbm & state->xsave_mask & ~(uint64_t)XSTATE_PKRU;
     size_t extent = (size_t)xrstor_extent(load & xstate_bv, xcomp_bv);
-    const GuestMemory *memory = x86_shadow_host()->memory;
-    lock_memory();
+    const GuestMemory *memory = x86_shadow_host(insn->state)->memory;
+    lock_memory(insn->state);
     size_t readable = guest_memory_prefix(memory, (GuestAddress){address}, extent, GUEST_READ);
     if (readable == extent) load_extended(state, guest_memory_data(memory, address), load, (d->ext & 8u) != 0);
-    unlock_memory();
+    unlock_memory(insn->state);
     if (readable < extent) {
         unsigned char byte;
         read_guest(insn, address + readable, &byte, 1); // raises the fault there
@@ -548,10 +548,10 @@ static void restore_extended_state(Insn *insn) {
 
 // Linux's i386 set_thread_area ABI. Descriptors stay in the guest thread state.
 static int64_t set_thread_area(X86ThreadState *state, uint32_t address) {
-    const GuestMemory *memory = x86_shadow_host()->memory;
+    const GuestMemory *memory = x86_shadow_host(state)->memory;
     struct { int32_t entry; uint32_t base, limit, flags; } desc;
     int64_t result = -LINUX_EFAULT;
-    lock_memory();
+    lock_memory(state);
     if (guest_copy_in(memory, address, &desc, sizeof(desc))) goto out;
     int64_t slot = desc.entry - (int64_t)X86_TLS_FIRST;
     int allocate = desc.entry == -1;
@@ -574,7 +574,7 @@ static int64_t set_thread_area(X86ThreadState *state, uint32_t address) {
     state->compat_tls[slot][2] = empty ? 0 : desc.flags;
     result = 0;
 out:
-    unlock_memory();
+    unlock_memory(state);
     return result;
 }
 
@@ -596,7 +596,7 @@ int64_t x86_shadow_arch_prctl(X86ThreadState *state, uint64_t code, uint64_t arg
     case GET_FS:
     case GET_GS: {
         uint64_t base = code == GET_FS ? state->fs_base : state->gs_base;
-        return guest_copy_out(x86_shadow_host()->memory, argument, &base, sizeof(base)) ? -LINUX_EFAULT : 0;
+        return guest_copy_out(x86_shadow_host(state)->memory, argument, &base, sizeof(base)) ? -LINUX_EFAULT : 0;
     }
     default:
         return -LINUX_EINVAL;

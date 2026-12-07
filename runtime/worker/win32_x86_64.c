@@ -76,6 +76,7 @@ static WindowsThread main_thread;
 
 static struct {
     KernelProcess process; // its memory is image.memory
+    X86ShadowSpace *shadow; // the engine of image.memory
     // The process's instance (core/instance/instance.h): its process table is in a section every worker
     // of the instance maps (host/win32/children.h), and its broker answers on a pipe
     // (host/win32/broker.h).
@@ -160,7 +161,7 @@ static const GuestSockets *sockets_of(const KernelTask *task) { return kernel_vf
 static KernelTask *engine_task(WindowsThread *thread) { return worker.trace ? NULL : &thread->guest.task; }
 
 static void set_entry_state(X86ThreadState *state, GuestAddress entry, GuestAddress sp) {
-    x86_shadow_thread_init(state, state->dispatch_sp, entry.value, sp.value);
+    x86_shadow_thread_init(worker.shadow, state, state->dispatch_sp, entry.value, sp.value);
     state->task = engine_task(active); // the state is the active thread's
 }
 
@@ -396,7 +397,7 @@ static LONG WINAPI shadow_exception(EXCEPTION_POINTERS *pointers) {
     WindowsThread *thread = active;
     GuestContext regs;
     if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2 &&
-        record->ExceptionInformation[0] == 1 && x86_shadow_write_fault(NULL, (uint64_t)record->ExceptionInformation[1], NULL, NULL))
+        record->ExceptionInformation[0] == 1 && x86_shadow_write_fault(worker.shadow, NULL, (uint64_t)record->ExceptionInformation[1], NULL, NULL))
         return EXCEPTION_CONTINUE_EXECUTION;
     if (!thread) return EXCEPTION_CONTINUE_SEARCH;
     X86ThreadState *state = &thread->shadow;
@@ -460,7 +461,7 @@ static DWORD WINAPI divert_threads(void *unused) {
         WaitForSingleObject(diverter_wake, INFINITE);
         // A thread left to run a little is paused again soon: it is between two blocks, or in
         // code whose blocks poll, for a few instructions as a rule.
-        for (unsigned round = 0; x86_shadow_divert_threads(); ++round)
+        for (unsigned round = 0; x86_shadow_divert_threads(worker.shadow); ++round)
             if (round < 64) SwitchToThread();
             else Sleep(1);
     }
@@ -544,7 +545,7 @@ static int64_t exec_guest(KernelTask *task, const uint64_t args[6]) {
         kernel_program_release(&program);
         return error;
     }
-    x86_shadow_reset_all();
+    x86_shadow_reset_all(worker.shadow);
     // The point of no return: the robust list goes while the old program's memory is still there.
     kernel_process_exec(task, &program.exec);
     if (replace) {
@@ -1270,7 +1271,7 @@ static const GuestHost windows_host = {
 };
 
 static void dump_shadow_stats_if_enabled(void) {
-    if (worker.stats) x86_shadow_print_stats();
+    if (worker.stats) x86_shadow_print_stats(worker.shadow);
 }
 
 // Close guest files before the host process exits. The broker publishes the wait status
@@ -1408,7 +1409,7 @@ static int start_engine(void) {
         .insn = {.random = windows_get_random},
         .trace = worker.trace,
     };
-    if (x86_shadow_init(&shadow_host))
+    if (!(worker.shadow = x86_shadow_init(&shadow_host)))
         return reject("cannot initialize x86-64 shadow engine");
     diverter_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
     HANDLE diverter = diverter_wake ? CreateThread(NULL, 64 * 1024, divert_threads, NULL, 0, NULL) : NULL;
@@ -1531,7 +1532,7 @@ static int restore_guest(const WindowsWorkerOptions *options) {
     // Each thread takes its registers, now that the engine knows the CPU's vector state.
     for (size_t index = 0; index < restoring.count; ++index) {
         WindowsThread *thread = restoring.threads[index].thread;
-        if (x86_shadow_thread_restore(&thread->shadow, NULL, restoring.threads[index].regs,
+        if (x86_shadow_thread_restore(worker.shadow, &thread->shadow, NULL, restoring.threads[index].regs,
                                       restoring.threads[index].regs_size, thread->fs_base))
             return reject("cannot restore the snapshot: a thread's registers do not fit this CPU");
     }

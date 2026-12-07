@@ -77,9 +77,10 @@ typedef struct {
 } DarwinGuestThread;
 
 static _Thread_local sigjmp_buf *guest_exit;
+static X86ShadowSpace *shadow; // the engine of the process's memory
 
 static void reset_shadow(int polling) {
-    x86_shadow_reset_with_polling(polling);
+    x86_shadow_reset_with_polling(shadow, polling);
     thread_polling = polling;
 }
 
@@ -401,11 +402,11 @@ static int64_t fork_guest(KernelTask *current, const uint64_t args[6]) {
         sigfillset(&all);
         pthread_sigmask(SIG_SETMASK, &all, &previous);
     }
-    x86_shadow_lock();
+    x86_shadow_lock(shadow);
     pid_t child = fork();
     int fork_error = errno;
-    if (!child) x86_shadow_thread_alone(active_state);
-    x86_shadow_unlock();
+    if (!child) x86_shadow_thread_alone(shadow, active_state);
+    x86_shadow_unlock(shadow);
     if (child && clear_sighand) pthread_sigmask(SIG_SETMASK, &previous, NULL);
     if (child < 0) {
         close(ready[0]);
@@ -734,7 +735,7 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
     current->regs = NULL;
     if (exec_entry.value) {
         x86_shadow_thread_exit(state);
-        x86_shadow_thread_init(state, state->dispatch_sp, exec_entry.value, exec_stack.value);
+        x86_shadow_thread_init(shadow, state, state->dispatch_sp, exec_entry.value, exec_stack.value);
         exec_entry.value = 0;
         if (darwin_ptrace_active()) {
             GuestContext stopped;
@@ -811,7 +812,7 @@ static const char *run_image(KernelProgram *program, int embedded) {
     if (embedded) program->exec = (KernelExec){0};
     kernel_program_release(program);
     linux_trace_set_mask(linux_trace_parse_env(getenv("ELFRUN_TRACE")));
-    if ((error = darwin_x86_shadow_init(&memory, &policy))) return error;
+    if ((error = darwin_x86_shadow_init(&memory, &policy, &shadow))) return error;
     sigjmp_buf exit;
     guest_exit = &exit;
     if (sigsetjmp(exit, 0)) pthread_exit(NULL);
