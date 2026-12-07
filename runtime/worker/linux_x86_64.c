@@ -114,6 +114,7 @@
 #include "core/task/sys_signal.h"
 #include "core/task/vfork.h"
 #include "core/task/task.h"
+#include "core/task/timer.h"
 #include "core/task/vdso.h"
 #include "../core/fs/builtin.h"
 #include "../host/posix/dir_fs.h"
@@ -887,6 +888,8 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
             return finish_vfork(task, started);
         }
         int32_t child = task->process->pid;
+        KernelItimerState real; // which execve keeps, and the host's fork does not (kernel_signal_on_fork)
+        kernel_timers_export_real(task->process, &real);
         pid_t pid = fork_child(task, child, 0);
         if (pid < 0) error = -errno;
         else if (pid) {
@@ -894,6 +897,7 @@ static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
             return finish_vfork(task, pid);
         } else {
             become_child_process(task, child);
+            kernel_timers_import_real(task->process, &real);
         }
     }
     if (!error && !kernel_vfork_active(task->process)) error = kernel_exec_end_threads(task);
