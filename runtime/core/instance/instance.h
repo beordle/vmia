@@ -81,6 +81,7 @@ struct Instance {
     KernelProcessTable *processes;
     KernelCamera *camera;
     KernelDarwinScanout *darwin_scanout;
+    _Atomic uint64_t *darwin_pointer; // x, y and buttons in successive 16-bit fields
     KernelUevents *uevents;
     KernelNetlinkShared *netlink; // its netlink sockets (core/net/uevent.h); NULL: each process's own
     // One operation on the instance's loopback network (core/net/loopback.h), which the
@@ -237,6 +238,7 @@ typedef struct {
     KernelSharedSockets inet_sockets;
     KernelCamera camera;
     KernelDarwinScanout darwin_scanout; // transient display contents
+    _Atomic uint64_t darwin_pointer;   // transient virtual HID input state
     KernelUevents uevents;
     KernelNetlinkShared netlink; // transient, as the uevents
     KernelPerfShared perf; // transient: a snapshot refuses while it holds an event

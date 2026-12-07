@@ -1,5 +1,6 @@
 #include "instance_jobs.h"
 #include "../posix/ipc.h"
+#include "abi/darwin/iokit.h"
 #include "core/errno_map.h"
 #include "core/host_memory.h"
 #include "core/instance/instance.h"
@@ -246,6 +247,15 @@ static void broker_drop(void *context, int64_t own) {
 static const KernelBrokerHost broker_host = {
     .member = broker_member, .take = broker_take, .give = broker_give, .drop = broker_drop,
 };
+
+void instance_jobs_pointer(InstanceJobs *jobs, uint32_t x, uint32_t y, uint32_t buttons) {
+    if (x > DARWIN_HID_POINTER_AXIS_MAX || y > DARWIN_HID_POINTER_AXIS_MAX ||
+        (buttons & ~DARWIN_HID_POINTER_BUTTONS)) return;
+    KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
+    if (!shared) return;
+    atomic_store(&shared->darwin_pointer, x | ((uint64_t)y << 16) | ((uint64_t)buttons << 32));
+    host_memory_unmap(shared, sizeof(*shared));
+}
 
 int instance_jobs_display_frame(InstanceJobs *jobs, uint64_t previous, DarwinInstanceFrame *frame, int *file) {
     *file = -1;

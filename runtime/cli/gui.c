@@ -17,6 +17,7 @@
 #include <util.h>
 
 #include "cli.h"
+#include "../abi/darwin/iokit.h"
 #include "../display/wayland.h"
 #include "../host/darwin/instance_control.h"
 
@@ -150,7 +151,73 @@ typedef struct {
     HostDisplayHal hal;
     int control, error;
     _Atomic int closed;
+    _Atomic uint64_t extent; // width in the low word and height in the high word
+    uint32_t pointer_x, pointer_y, pointer_buttons; // Cocoa thread only
+    int pointer_error;
 } InstanceDisplay;
+
+static uint32_t instance_pointer_axis(double offset, uint32_t length) {
+    if (!(offset > 0)) return 0;
+    if (offset >= length) return DARWIN_HID_POINTER_AXIS_MAX;
+    return (uint32_t)(offset * DARWIN_HID_POINTER_AXIS_MAX / length);
+}
+
+static int instance_display_disconnected(int error) {
+    return error == ECONNRESET || error == ECONNREFUSED || error == EPIPE;
+}
+
+static void instance_display_pointer_send(InstanceDisplay *viewer, int button_changed) {
+    int error = darwin_instance_pointer(viewer->control, viewer->pointer_x, viewer->pointer_y, viewer->pointer_buttons);
+    if (error && (!button_changed && (error == EAGAIN || error == ENOBUFS))) return;
+    if (instance_display_disconnected(error)) {
+        atomic_store(&viewer->closed, 1);
+        return;
+    }
+    if (error && !viewer->pointer_error) {
+        viewer->pointer_error = error;
+        cocoa_display_stop(viewer->display);
+    }
+}
+
+static void instance_display_motion(void *context, uint32_t window, double x, double y, uint32_t time_ms) {
+    (void)window;
+    (void)time_ms;
+    InstanceDisplay *viewer = context;
+    uint64_t extent = atomic_load(&viewer->extent);
+    if (!extent) return;
+    uint32_t new_x = instance_pointer_axis(x, (uint32_t)extent);
+    uint32_t new_y = instance_pointer_axis(y, (uint32_t)(extent >> 32));
+    if (new_x == viewer->pointer_x && new_y == viewer->pointer_y) return;
+    viewer->pointer_x = new_x;
+    viewer->pointer_y = new_y;
+    instance_display_pointer_send(viewer, 0);
+}
+
+static void instance_display_button(void *context, uint32_t window, uint32_t button, uint32_t pressed,
+                                    uint32_t time_ms) {
+    (void)window;
+    (void)time_ms;
+    InstanceDisplay *viewer = context;
+    uint32_t mask;
+    switch (button) {
+    case DISPLAY_BTN_LEFT: mask = 1; break;
+    case DISPLAY_BTN_RIGHT: mask = 2; break;
+    case DISPLAY_BTN_MIDDLE: mask = 4; break;
+    default: return;
+    }
+    uint32_t buttons = pressed ? viewer->pointer_buttons | mask : viewer->pointer_buttons & ~mask;
+    if (buttons == viewer->pointer_buttons) return;
+    viewer->pointer_buttons = buttons;
+    instance_display_pointer_send(viewer, 1);
+}
+
+static void instance_display_focus(void *context, uint32_t window, int focused) {
+    (void)window;
+    InstanceDisplay *viewer = context;
+    if (focused || !viewer->pointer_buttons) return;
+    viewer->pointer_buttons = 0;
+    instance_display_pointer_send(viewer, 1);
+}
 
 static void instance_display_close(void *context, uint32_t window) {
     (void)window;
@@ -171,6 +238,7 @@ static int present_instance_frame(InstanceDisplay *viewer, int file, const Darwi
     const uint8_t *view = mmap(NULL, size, PROT_READ, MAP_PRIVATE, file, 0);
     if (view == MAP_FAILED) return errno;
     HostDisplayHal *hal = &viewer->hal;
+    if (first) atomic_store(&viewer->extent, frame->width | ((uint64_t)frame->height << 32));
     if (first && hal->win_create(hal->ctx, 1, (int32_t)frame->width, (int32_t)frame->height,
                                 "VMIA macOS", 0, (HostPopupPlacement){0}, (HostWindowPolicy){0})) {
         munmap((void *)view, size);
@@ -195,7 +263,7 @@ static void *instance_display_run(void *context) {
             close(file);
             if (!error) previous = frame.serial;
         }
-        if (error == ECONNRESET || error == ECONNREFUSED || error == EPIPE) break;
+        if (instance_display_disconnected(error)) break;
         if (error && error != EAGAIN && error != ENOBUFS) {
             viewer->error = error;
             break;
@@ -216,7 +284,9 @@ int cmd_display(int argc, char **argv) {
         die("create instance display");
     }
     InstanceDisplay viewer = {.display = display, .hal = cocoa_display_hal(display), .control = control};
-    HostDisplayCallbacks callbacks = {.ctx = &viewer, .on_close = instance_display_close};
+    HostDisplayCallbacks callbacks = {.ctx = &viewer, .on_close = instance_display_close,
+        .on_pointer_motion = instance_display_motion, .on_pointer_button = instance_display_button,
+        .on_focus = instance_display_focus};
     cocoa_display_set_callbacks(display, &callbacks);
     pthread_t thread;
     int error = pthread_create(&thread, NULL, instance_display_run, &viewer);
@@ -224,7 +294,8 @@ int cmd_display(int argc, char **argv) {
         cocoa_display_run(display);
         atomic_store(&viewer.closed, 1);
         pthread_join(thread, NULL);
-        error = viewer.error;
+        if (viewer.pointer_buttons) darwin_instance_pointer(control, viewer.pointer_x, viewer.pointer_y, 0);
+        error = viewer.pointer_error ? viewer.pointer_error : viewer.error;
     }
     cocoa_display_destroy(display);
     close(control);

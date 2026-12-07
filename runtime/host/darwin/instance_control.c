@@ -38,6 +38,19 @@ int darwin_instance_control_socket(const char *path, int server) {
     return -1;
 }
 
+int darwin_instance_pointer(int control, uint32_t x, uint32_t y, uint32_t buttons) {
+    int peer[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, peer)) return errno;
+    const DarwinInstancePointerRequest request = {
+        .request = {DARWIN_INSTANCE_MAGIC, DARWIN_INSTANCE_POINTER, 0},
+        .x = x, .y = y, .buttons = buttons,
+    };
+    int error = ipc_send(control, &request, sizeof(request), &peer[1], 1, MSG_DONTWAIT) ? errno : 0;
+    close(peer[1]);
+    close(peer[0]);
+    return error;
+}
+
 int darwin_instance_display_frame(int control, uint64_t previous, DarwinInstanceFrame *frame, int *file) {
     *file = -1;
     int peer[2];
