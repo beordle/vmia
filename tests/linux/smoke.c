@@ -1562,6 +1562,25 @@ static void check_fork_beside_vfork(void) {
            "a fork while another thread's vfork child runs");
 }
 
+// A fork copies every private page, also one the guest may not read (PROT_NONE): the child sees what
+// was there once it makes the page readable. (The Windows worker's fork left such regions out.)
+static void check_fork_prot_none(void) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    unsigned char *hidden = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (hidden == MAP_FAILED) {
+        report("fork-prot-none", 0, "mmap");
+        return;
+    }
+    hidden[0] = 0x5a;
+    hidden[page + 7] = 0xa5;
+    mprotect(hidden, 2 * page, PROT_NONE);
+    pid_t pid = fork();
+    if (pid == 0) _exit(!mprotect(hidden, 2 * page, PROT_READ) && hidden[0] == 0x5a && hidden[page + 7] == 0xa5 &&
+                                !hidden[1] ? 5 : 1);
+    report("fork-prot-none", exit_status(pid) == 5, "a fork child's PROT_NONE page did not hold its parent's bytes");
+    munmap(hidden, 2 * page);
+}
+
 // A thread asleep in epoll_wait on a pipe's write end while another starts children: they must
 // not keep the write end open once the parent closes its own, or the reader sees no EOF. (The
 // vmia worker's sleeping wait held the end's description, which the host fork copied.)
@@ -1676,6 +1695,7 @@ static void check_processes(void) {
     report("posix-spawn-missing", spawned == ENOENT, "posix_spawn did not report ENOENT");
     check_concurrent_vfork_exec();
     check_fork_beside_vfork();
+    check_fork_prot_none();
     check_epoll_sleep_fork();
 
     // sigqueue names its sender by the pid the receiver knows it by. (SIGUSR2 is ignored here.)
