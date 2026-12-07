@@ -99,12 +99,6 @@ static void emit_store_mem_disp8(X86Emit *e, unsigned base, int8_t disp8, unsign
     eb(e, (uint8_t)disp8);
 }
 
-static void emit_movabs(X86Emit *e, unsigned reg, uint64_t val) {
-    eb(e, 0x48u | (reg >> 3));
-    eb(e, 0xb8u | (reg & 7u));
-    eu64(e, val);
-}
-
 static void emit_jmp_abs_via_disp_tramp(X86Emit *e, uintptr_t target) {
     int64_t cur_next = (int64_t)(e->shadow_base + e->len + 5);
     int64_t delta = (int64_t)target - cur_next;
@@ -906,7 +900,7 @@ static void emit_lea_add(X86Emit *e, unsigned dst, unsigned reg) {
 // [base]: its whole address is in the register. `base` comes from pick_free_tmp, so it is r8 to
 // r15 only when can_use_r8_r15. A REX byte the CPU ignored among the legacy prefixes is left out:
 // right before the opcode it would count.
-static void emit_insn_with_base(X86Emit *e, const unsigned char *raw, const X86Decoded *d, unsigned base) {
+void x86_emit_with_base(X86Emit *e, const unsigned char *raw, const X86Decoded *d, unsigned base) {
     if (e->window == X86_WINDOW_LINEAR) eb(e, 0x65u); // the address in `base` is the guest's
     // A chunked window's `base` holds a whole host address: a 32-bit address size would cut it.
     int whole = e->window == X86_WINDOW_CHUNKED;
@@ -1156,7 +1150,7 @@ static void emit_segment_rewritten(X86Emit *e, const unsigned char *raw, const X
         emit_scratch_restore2(e, &s);
     }
     emit_scratch_fixup(e, &s, 0);
-    emit_insn_with_base(e, raw, d, tmp);
+    x86_emit_with_base(e, raw, d, tmp);
     emit_scratch_restore(e, &s, rsp_change(d));
 }
 
@@ -1190,7 +1184,7 @@ void x86_emit_chunked_operand(X86Emit *e, const unsigned char *raw, const X86Dec
             eu32(e, (uint32_t)(int32_t)target);
         }
         emit_scratch_fixup(e, &s, 0);
-        emit_insn_with_base(e, raw, d, tmp);
+        x86_emit_with_base(e, raw, d, tmp);
         emit_scratch_restore(e, &s, rsp_change(d));
         return;
     }
@@ -1213,7 +1207,7 @@ void x86_emit_chunked_operand(X86Emit *e, const unsigned char *raw, const X86Dec
             emit_scratch_fixup(e, &s, 0);
             x86_window_chunk_entry(e, tmp, (uint64_t)(int64_t)disp32);
             emit_scratch_fixup(e, &s, 0);
-            emit_insn_with_base(e, raw, d, tmp);
+            x86_emit_with_base(e, raw, d, tmp);
         }
         emit_scratch_restore(e, &s, rsp_change(d));
         return;
@@ -1228,7 +1222,7 @@ void x86_emit_chunked_operand(X86Emit *e, const unsigned char *raw, const X86Dec
     if (base >= 0) emit_lea_add(e, tmp, (unsigned)base);
     emit_scratch_restore2(e, &s);
     emit_scratch_fixup(e, &s, 0);
-    emit_insn_with_base(e, raw, d, tmp);
+    x86_emit_with_base(e, raw, d, tmp);
     emit_scratch_restore(e, &s, rsp_change(d));
 }
 
@@ -1247,14 +1241,14 @@ static void emit_far_rip_rel(X86Emit *e, const unsigned char *raw, const X86Deco
                       (d->map == 1 && (d->opcode == 0xb6u || d->opcode == 0xb7u || d->opcode == 0xbeu || d->opcode == 0xbfu)));
     if (whole_load && modrm_reg(d) != 4) {
         emit_movabs(e, modrm_reg(d), target);
-        emit_insn_with_base(e, raw, d, modrm_reg(d));
+        x86_emit_with_base(e, raw, d, modrm_reg(d));
         return;
     }
     unsigned tmp = pick_free_tmp(named_gprs(d), can_use_r8_r15(d));
     Scratch s = emit_scratch_save(e, d, tmp, -1, 0);
     emit_movabs(e, tmp, target);
     emit_scratch_fixup(e, &s, 0);
-    emit_insn_with_base(e, raw, d, tmp);
+    x86_emit_with_base(e, raw, d, tmp);
     emit_scratch_restore(e, &s, rsp_change(d));
 }
 

@@ -91,6 +91,13 @@ static inline void ebytes(X86Emit *e, const void *src, size_t n) {
 static inline void eu32(X86Emit *e, uint32_t v) { ebytes(e, &v, 4); }
 static inline void eu64(X86Emit *e, uint64_t v) { ebytes(e, &v, 8); }
 
+// mov reg, imm64: touches no flags.
+static inline void emit_movabs(X86Emit *e, unsigned reg, uint64_t val) {
+    eb(e, (uint8_t)(0x48u | (reg >> 3)));
+    eb(e, (uint8_t)(0xb8u | (reg & 7u)));
+    eu64(e, val);
+}
+
 // ---- What an instruction names --------------------------------------------------------------
 
 // The general register in ModRM's reg field (or the extension of its opcode, for some).

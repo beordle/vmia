@@ -346,16 +346,27 @@ static void substitute(unsigned char *bytes, const X86Decoded *d, unsigned field
     }
 }
 
-// Emits an instruction with RSP substituted (bytes), its memory operand, if any, the guest's. Nonzero
-// where it cannot: a RIP-relative operand beyond a disp32 would take another register, which the
-// mode does not borrow here (not seen in compiled code).
-static int emit_substituted(X86Emit *e, const unsigned char *bytes, const X86Decoded *d, int memory,
-                            uint64_t guest_next_rip) {
+// Emits an instruction with RSP substituted (bytes), its memory operand, if any, the guest's:
+// X86_WINDOW_EMITTED, or X86_WINDOW_FAR when a RIP-relative operand beyond a disp32 was addressed
+// through `far`, a register the instruction does not name, which the caller then makes what it was
+// again; X86_WINDOW_UNSUPPORTED, with nothing emitted, where it cannot be (far -1: none to take).
+static X86WindowResult emit_substituted(X86Emit *e, const unsigned char *bytes, const X86Decoded *d, int memory,
+                                        uint64_t guest_next_rip, int far) {
     if (!memory) {
         ebytes(e, bytes, d->len);
-        return 0;
+        return X86_WINDOW_EMITTED;
     }
-    return emit_with_window(e, bytes, d, guest_next_rip) != X86_WINDOW_EMITTED;
+    X86WindowResult placed = emit_with_window(e, bytes, d, guest_next_rip);
+    if (placed != X86_WINDOW_FAR) return placed;
+    // d decodes the instruction as the guest has it; the borrowed register may need a REX bit
+    // it does not have.
+    X86Decoded sub;
+    if (far < 0 || x86_decode(bytes, d->len, &sub) || sub.len != d->len) return X86_WINDOW_UNSUPPORTED;
+    int32_t disp;
+    memcpy(&disp, bytes + d->disp_pos, 4);
+    emit_movabs(e, (unsigned)far, guest_next_rip + (uint64_t)(int64_t)disp);
+    x86_emit_with_base(e, bytes, &sub, (unsigned)far);
+    return X86_WINDOW_FAR;
 }
 
 // A chunked window's instruction that names RSP as a value in its reg field and memory in its r/m
@@ -396,7 +407,7 @@ static X86WindowResult emit_rsp_value(X86Emit *e, const unsigned char *raw, cons
     if (is_register_rm(d)) avoid |= 1u << rm_reg(d);
     int wide = can_use_r8_r15(d);
     unsigned tmp = pick_free_tmp(avoid, wide);
-    unsigned tmp2 = pick_free_tmp(avoid | 1u << tmp, 1);
+    unsigned tmp2 = pick_free_tmp(avoid | 1u << tmp, wide); // it may address a far operand
     unsigned char bytes[MAX_INSN];
     memcpy(bytes, raw, d->len);
     substitute(bytes, d, fields, tmp);
@@ -406,7 +417,8 @@ static X86WindowResult emit_rsp_value(X86Emit *e, const unsigned char *raw, cons
     if (is_push) { // push the guest's RSP: RSP moves by itself
         emit_rsp_slot(e, 0x89u, tmp, SLOT0);
         x86_window_guest_rsp(e, tmp, 0);
-        if (emit_substituted(e, bytes, d, memory, guest_next_rip)) return X86_WINDOW_UNSUPPORTED;
+        if (emit_substituted(e, bytes, d, memory, guest_next_rip, -1) != X86_WINDOW_EMITTED)
+            return X86_WINDOW_UNSUPPORTED;
         emit_rsp_slot(e, 0x8bu, tmp, SLOT0 + 8);
         return X86_WINDOW_EMITTED;
     }
@@ -430,7 +442,12 @@ static X86WindowResult emit_rsp_value(X86Emit *e, const unsigned char *raw, cons
             emit_rdgsbase(e, tmp2);
             emit_not(e, tmp2);
             emit_lea3(e, tmp, RSP, tmp2, 1);
-            if (emit_substituted(e, bytes, d, memory, guest_next_rip)) return X86_WINDOW_UNSUPPORTED;
+            X86WindowResult placed = emit_substituted(e, bytes, d, memory, guest_next_rip, (int)tmp2);
+            if (placed == X86_WINDOW_UNSUPPORTED) return placed;
+            if (placed == X86_WINDOW_FAR) { // tmp2 addressed the operand: ~base again
+                emit_rdgsbase(e, tmp2);
+                emit_not(e, tmp2);
+            }
         }
         // RSP = base + tmp: tmp2 holds ~base.
         emit_not(e, tmp2);

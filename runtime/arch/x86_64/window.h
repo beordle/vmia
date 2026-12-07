@@ -56,6 +56,10 @@ void x86_window_chunk_entry(X86Emit *e, unsigned r, uint64_t guest);
 // the instruction with the host address for its operand.
 void x86_emit_chunked_operand(X86Emit *e, const unsigned char *raw, const X86Decoded *d, uint64_t guest_next_rip);
 
+// The instruction with `base` (a register it does not name) as the whole address of its memory
+// operand, from shadow_emit.c; a linear window's with gs:.
+void x86_emit_with_base(X86Emit *e, const unsigned char *raw, const X86Decoded *d, unsigned base);
+
 // Emits a guest instruction that does not branch, as the mode wants it: what emit_plain emits
 // otherwise, but for its memory operand, its reads and writes of RSP as a value and its string
 // addressing. X86_WINDOW_PLAIN: it needs nothing of the mode, and goes as it is.
