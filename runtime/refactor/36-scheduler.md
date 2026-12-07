@@ -1,0 +1,88 @@
+# M:1 调度器：运行队列、时间队列、空闲时等宿主 I/O
+
+目的：34-wasm.md 第 7.3 节的最后一件公共部分。宿主不能阻塞线程时（没有跨源隔离的浏览器，第 2 节），一个进程的全部 guest 线程跑在一个宿主线程上（M:1，第 6 节），由 core 的调度器轮流运行。停下的系统调用（`core/event/park.h`，第 7.3.1 节）和停在安全点的线程（`kernel_signal_hold`，35-exec-phases.md 第 4 节）已经不在 C 栈上等；这里补上"等的时候谁来跑、什么时候回来"。
+
+分层（用户定的规则）：**Linux 的语义和调度策略都在 core**；宿主只给原语（"阻塞等宿主 I/O 或到时"）和能力（"能不能阻塞""有没有共享内存"）。core 按能力选模型，所以浏览器只有一个 worker，页面隔离不隔离只是能力不同。
+
+代码：`core/sched/sched.{h,c}`，测试 `tests/core/test_sched.c`。
+
+## 1. 按能力选模型
+
+| 能力（`KernelSchedCaps`） | 模型（`kernel_sched_model`） | 谁 |
+| --- | --- | --- |
+| `can_block` | 1:1（`KERNEL_SCHED_IN_PLACE`）：每个 guest 线程一个宿主线程，停下就地等（`kernel_park_wait`） | 全部原生宿主；以后也包括有跨源隔离、能 `Atomics.wait` 的 Worker |
+| 不能阻塞 | M:1（`KERNEL_SCHED_M_TO_1`）：本调度器 | 普通网页、微信 iOS |
+
+- 分叉只有一处：分发器（`core/syscall.c` 的 `run_call`）遇到 `KERNEL_PARK` 时看 `KernelTask.sched`。为 NULL 就照旧 `kernel_park_wait` 就地等；不为 NULL 就放掉锁、记下 `park.away`，把 `KERNEL_PARK` 原样返回给宿主。宿主结束这个线程的时间片；调度器之后再让它跑时，宿主把**同一个系统调用**再调一次，`run_call` 拿锁后由 `kernel_park_resume` 做 settle，然后整条重做。和 1:1 的"等完 settle 再重做"是同一个顺序，只是中间隔着别的线程的时间片。
+- 原生宿主不建调度器，`KernelTask.sched` 总是 NULL，行为不变。
+- M:N（第 6.3 节）以后是"几个 M:1 调度器各在一个宿主线程上，共享内存"，到时加能力判断；今天 `can_block` 就是 1:1。
+
+## 2. 线程的状态
+
+| 状态 | 怎么进来 | 等的是什么（都在 task 里，不在 C 栈上） | 什么让它回到运行队列 |
+| --- | --- | --- | --- |
+| **可运行**（`RUNNABLE`） | 新加入；时间片用完（`KERNEL_SLICE_YIELD`）；被唤醒 | — | — |
+| **停在调用上**（`PARKED`） | 系统调用返回 `KERNEL_PARK`（`KERNEL_SLICE_PARKED`） | `KernelPark`：`waits`（队列上的 waiter）、`natives`（宿主资源）、`word`/`word_seen`、`deadline_ns` | waiter 的 blocker 被 signal；字变了；到时；进程的 `signal_events` 变了；线程被标记 `exiting` |
+| **停在安全点**（`HELD`） | `kernel_signal_hold` 返回 1（`KERNEL_SLICE_HELD`） | `KernelHoldWait`：`word`/`seen`、`deadline_ns` | 字变了（`signal_events`：解冻、SIGCONT、SIGKILL）；到时（再打断还没停下的线程） |
+| **等启动**（execve） | 是"停在调用上"的特例，不另设状态 | execve 的 B 阶段：`signal_events`，10 ms 截止（`kernel_park_hold_word_killable`）；vfork 子进程等宿主起新进程：`signal_events`（`kernel_park_hold_word_uninterruptible`，宿主完成时 `kernel_exec_started` 让它变） | 同上 |
+
+- **早醒无害，晚醒不行。**被唤醒的线程只是把调用或安全点的询问再做一次：条件不满足就再停下（第 7.3.1 节"无论被什么唤醒都整条重做"）。所以调度器的判定（`ready`）可以宽：任何可能相关的变化都算。宽的代价是一次重做，窄的代价是丢唤醒。
+- **信号不靠宿主的 `interrupt`。**`kernel_signal_post` 每次挂上信号都让进程的 `signal_events` 变一次（`signals_changed`），冻结、`exiting` 也一样。线程停下时记下 `signal_events`（`signals_seen`），变了就醒。不可递送的信号（被阻塞的）也会叫醒它一次，重做时 `kernel_park_hold` 看不到可递送的信号，就再停下。
+- **为什么不用回调把线程直接挂回运行队列**：`KernelThreadBlocker` 有 `wake_cb`，但字等待没有回调（字在实例的共享内存里，别的进程也会改），信号也只改字。调度器在每一步开头把等待的线程扫一遍（O(等待的线程数)，一个进程的线程数），比三种回调各接一遍简单，也不会漏。以后线程很多时再给 blocker 加回调、只扫字等待。
+- **锁**：时间片只在 1:1 线程会放掉锁或带着空锁睡的地方结束。停在调用上时 `run_call` 已经放掉了锁；停在安全点时 `kernel_signal_hold` 拿了 SIGNAL 一类的锁，调度器用 `kernel_block_begin` 放掉、`kernel_block_end` 在再问之前拿回，和 1:1 的 `HostThread.wait_signal` 一样。所以调度器在两个时间片之间运行时，没有线程持有内核锁。`kernel_block_begin` 同时让 `/proc` 里显示 S，perf 记一次上下文切换，和 1:1 一样。
+
+## 3. 运行队列和时间队列
+
+- **运行队列**：先进先出。每一步取队首跑一个时间片（`KernelSchedRun`，worker 实现）；时间片结束时按结果放回队尾、放进等待表，或者移除（`KERNEL_SLICE_GONE`：线程已经 `kernel_task_unlink`）。时间片多长由 worker 定（翻译代码里的回边计数，34-wasm 第 6.2 节）；公平性就是轮转。
+- **时间队列**（`KernelSchedTimer`，按截止时间排序的链表）：停下线程的 `deadline_ns`（调用自己的超时、`KICK_AGAIN_NS` 的再打断、`CLOCK_REALTIME` 睡眠的复查点），以及内核自己的定时器。到时的条目在两个时间片之间触发。`core/task/timer.c` 今天用 `HostThread.start` 开一个宿主线程，M:1 下改成时间队列的条目（第 7 节）。
+- **一步**（`kernel_sched_step`）的顺序：触发到时的条目 → 看冻结是否完成（完成回调可能解冻）→ 扫等待表，就绪的放进运行队列 → 跑队首。顺序不能换：前两件事都会让线程就绪，放在扫描之后，这一步就会以为没有可跑的线程而去空闲，没有截止时间时永远等下去。
+
+## 4. 空闲：一个宿主原语
+
+```c
+// 等宿主：natives 里某个宿主资源就绪（宿主 signal 那一项的 blocker）、宿主完成了某件要告诉 core 的事
+// （signal 一个 blocker，kernel_exec_started），或者到单调时钟 deadline_ns（< 0：没有；已过：只看一眼）。
+void (*idle)(void *context, const KernelSchedNative *natives, size_t count, int64_t deadline_ns);
+```
+
+- 宿主原语只有这一个。`natives` 是所有停在调用上、带宿主资源的线程的 `KernelPark.natives`，每项带要 signal 的 blocker。宿主资源就绪的通知和其他唤醒走同一条路：signal blocker，下一步扫到。
+- 1:1 宿主上这些资源由 `wait_native`（`KernelHostPollOps`）就地等；M:1 下从不调用它，资源交给 `idle`。
+- 有线程可跑时也要看宿主：每 32 个时间片调一次 `idle(…, 现在)`（只看一眼），宿主借机送进完成的 I/O。
+- 能阻塞的嵌入方（wasmtime、Node 的同步 I/O、测试）用 `kernel_sched_run`：没有可跑的就 `idle(最近的截止时间)`。浏览器的事件循环不能阻塞：嵌入方自己循环调 `kernel_sched_step`，返回 0 时带着截止时间和 `kernel_sched_natives` 回到 JS（`setTimeout`、I/O 完成的回调里再进来）。两种嵌入方跑的是同一个调度器。
+- 所有线程都在等、既没有截止时间也没有宿主资源：guest 程序死锁了，和 Linux 上一样永远等。
+
+## 5. 冻结由调度器发起（35-exec-phases.md 第 5 节）
+
+```c
+void kernel_sched_freeze(KernelSched *sched, KernelProcess *process,
+                         void (*frozen)(void *context, KernelProcess *process), void *context);
+```
+
+- 嵌入方在两个时间片之间请求快照（比如一个时间队列条目，或 JS 的回调）。`kernel_sched_freeze` 调 `kernel_signal_freeze_begin`：设 `freezing`、打断各线程、让 `signal_events` 变一次，然后返回，不等。原生的 `kernel_signal_freeze` 是同一个 `stop_threads` 加等待，等待留给有控制线程的宿主。
+- 之后调度器照常运行：停在调用上的线程被字的变化叫醒，重做时 `kernel_park_hold` 看到冻结（算作可递送的信号）返回 `EINTR`，系统调用像被没有处理函数的信号打断一样重启；在 guest 代码里的线程到下一个安全点。它们都停在 `kernel_signal_hold`。停住的线程不再被跑（它们等的字不变），所以"只跑还没停下的线程"是自然的结果，不需要单独的过滤。
+- 每一步开头用 `kernel_signal_frozen`（和原生共用的 `others_stopped`）看是否全部停住；是就调 `frozen`。这时每个线程的寄存器在 `task->regs` 里，没有线程持有锁，快照里没有停在系统调用中间的线程，和原生一样不需要把 park 的状态写进快照。`frozen` 拍快照，然后 `kernel_signal_thaw`（或结束进程）。
+- 拍快照本身（`kernel_snapshot_capture`）今天要一个控制线程的 task 来拿锁；M:1 下由谁充当，留给 M5。
+
+## 6. worker 要做的
+
+worker 实现 `KernelSchedRun`：把一个线程跑一个时间片，按 1:1 线程会做的顺序：
+
+1. 线程停在调用上（上一个时间片返回了 `KERNEL_SLICE_PARKED`）：再调同一个系统调用。返回 `KERNEL_PARK` 就再返回 `PARKED`。
+2. 否则这是一个安全点：`kernel_signal_hold(task, regs, &thread->hold)`，返回 1 就返回 `HELD`；`task->exiting` 就结束线程。然后接着跑 guest 代码，直到时间片用完（`YIELD`）或遇到系统调用。
+3. 系统调用照常：`kernel_syscall_exit`、`kernel_lock_release`；结束线程时先 `kernel_task_unlink`（这会叫醒等它的 execve），返回 `GONE`。
+
+线程的 guest 状态（寄存器、翻译引擎的线程状态）都在 worker 自己的线程记录里，`KernelSchedThread` 嵌在其中。clone 不再开宿主线程，而是 `kernel_sched_add`。
+
+## 7. 现状和留下的
+
+已做：
+- `core/sched/sched.{h,c}`：能力、模型选择、运行队列、时间队列、等待表的判定、`idle`、冻结。
+- 分发器的分叉（`core/syscall.c`，`KernelTask.sched`、`KernelPark.away`、`kernel_park_resume`）；`kernel_signal_freeze_begin`、`kernel_signal_frozen`（`core/task/sys_signal.c`）。
+- `tests/core/test_sched.c`：一个宿主线程上的多个模拟线程，系统调用经真的分发器（`linux_x86_64_syscall`）。宿主的就地等待（`HostThread.wait_signal`、`wait_native`）一被调用测试就失败。覆盖：管道式等待被写者唤醒；futex 等待被 `FUTEX_WAKE` 唤醒（字没变）；`nanosleep` 和 futex 超时由时间队列结束；宿主资源由 `idle` 完成；信号让停着的等待以 `EINTR` 结束；调度器发起冻结，停着的调用以 `EINTR` 结束后重做，三个线程都停在安全点，`frozen` 恰好一次，解冻后全部完成；execve 停下，等在 guest 代码里、futex 里、管道里的线程结束后完成，它们的 waiter 一个不剩。所有线程都在等的 30 ms 里只有 `idle` 睡，时间片数有上限（没有空转）。
+
+留下的：
+- **M2**：wasm worker（`worker/wasm32_x86_64.c`）实现第 6 节；解释器的时间片计数。`core/task/timer.c` 改成时间队列的条目。
+- **M4**：浏览器的 `idle` 是 JS 的事件循环，宿主资源是异步请求（`natives` 的含义从"可读可写"变成"请求已完成"）；宿主套接字（`core/net/socket.c` 拆分后）和宿主文件上的阻塞进入停下的窗口。
+- **窗口外的等待**在 M:1 下仍会就地等（34-wasm 第 7.2 节"现状"的清单：宿主 TCP/UDP、宿主锁、`sendmmsg`/`recvmmsg`、`truncate` 的租约、ptrace 停止）。wasm 的 `host_sync` 在锁被争用、条件变量被等待时立即停下并说明原因，所以这些地方在 M:1 下是响亮的失败，不是死锁。
+- **ptrace 停止**还在信号投递中间就地睡（35 第 4 节），要先把投递拆成停前、停后两段。
+- **Linux worker 的 `--debug` M:1 模式没有做**：它的引擎每个 guest 线程占一个宿主线程，`LinuxEngine.resume` 不返回，抢占靠宿主信号，TLS（FS 基址）按宿主线程设。要做 M:1，引擎要能"跑一个时间片后返回"、在一个宿主线程上换 guest 线程的引擎状态，clone 不开宿主线程，再加上窗口外就地等的地方会让整个进程卡住。这些正是 M2 的 wasm worker 要做的事，先在 Linux 引擎上做一遍不划算。
