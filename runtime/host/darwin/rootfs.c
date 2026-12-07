@@ -8,10 +8,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <removefile.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
@@ -20,6 +22,7 @@ static int failure(void) { return -linux_errno_from_posix(errno); }
 // An attribute on the private copy stays with the inode and is shared by all guest workers.
 // The broker never applies native file flags to a host directory.
 static const char DIRECTORY_FLAGS_ATTRIBUTE[] = "user.vmia.dirflags";
+static const char STORAGE_LABEL_ATTRIBUTE[] = "user.vmia.rootless";
 
 static int read_dir_flags(int fd, uint32_t *flags) {
     uint32_t value;
@@ -34,15 +37,89 @@ static int read_dir_flags(int fd, uint32_t *flags) {
     return 0;
 }
 
-static int write_dir_flags(RootfsNode node, const char *path, uint64_t flags) {
-    if (node.mount != ROOT_UPPER_MOUNT) return -LINUX_EOPNOTSUPP;
-    if (node.fd < 0 || *path || (flags & ~(uint64_t)KERNEL_FILE_NOUNLINK)) return -LINUX_EINVAL;
+static int write_dir_flags(int fd, uint32_t value) {
+    if (value & ~KERNEL_FILE_NOUNLINK) return -LINUX_EINVAL;
+    if (value) return fsetxattr(fd, DIRECTORY_FLAGS_ATTRIBUTE, &value, sizeof(value), 0, 0) ? failure() : 0;
+    // A guest root process may clear a plain flag. A storage-labelled directory is protected.
+    if (fgetxattr(fd, STORAGE_LABEL_ATTRIBUTE, NULL, 0, 0, 0) >= 0) return -LINUX_EPERM;
+    if (errno != ENOATTR) return failure();
+    return fremovexattr(fd, DIRECTORY_FLAGS_ATTRIBUTE, 0) && errno != ENOATTR ? failure() : 0;
+}
+
+static int copy_code(int source, int copy, uint8_t digest[SHA256_DIGEST_BYTES]) {
+    enum { MAXIMUM = 16 * 1024 * 1024 };
     struct stat status;
-    if (fstat(node.fd, &status)) return failure();
-    if (!S_ISDIR(status.st_mode)) return -LINUX_ENOTDIR;
-    uint32_t value = (uint32_t)flags;
-    if (value) return fsetxattr(node.fd, DIRECTORY_FLAGS_ATTRIBUTE, &value, sizeof(value), 0, 0) ? failure() : 0;
-    return fremovexattr(node.fd, DIRECTORY_FLAGS_ATTRIBUTE, 0) && errno != ENOATTR ? failure() : 0;
+    if (fstat(source, &status) || !S_ISREG(status.st_mode) || status.st_size <= 0 || status.st_size > MAXIMUM)
+        return -1;
+    Sha256 hash;
+    sha256_init(&hash);
+    unsigned char bytes[16384];
+    size_t remaining = (size_t)status.st_size;
+    while (remaining) {
+        ssize_t count = read(source, bytes, remaining < sizeof(bytes) ? remaining : sizeof(bytes));
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return -1;
+        for (size_t at = 0; at < (size_t)count;) {
+            ssize_t written = write(copy, bytes + at, (size_t)count - at);
+            if (written < 0 && errno == EINTR) continue;
+            if (written <= 0) return -1;
+            at += (size_t)written;
+        }
+        sha256_update(&hash, bytes, (size_t)count);
+        remaining -= (size_t)count;
+    }
+    sha256_final(&hash, digest);
+    return 0;
+}
+
+static int check_code_signature(char *path, const char *requirement) {
+    char *argv[] = {"/usr/bin/codesign", "--verify", "--strict", "--all-architectures", (char *)requirement,
+                    path, NULL};
+    char *env[] = {NULL};
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions)) return 0;
+    int error = posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0);
+    if (!error && !getenv("ELFRUN_TRACE"))
+        error = posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
+    pid_t child;
+    if (!error) error = posix_spawn(&child, argv[0], &actions, NULL, argv, env);
+    posix_spawn_file_actions_destroy(&actions);
+    if (error) return 0;
+    int status;
+    pid_t waited;
+    do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+    return waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static int verify_boot_executable(Rootfs *fs, const char *path, const char *requirement,
+                                  uint8_t digest[SHA256_DIGEST_BYTES]) {
+    DirFs *lower = &fs->mounts[ROOT_MOUNT].dir;
+    KernelOpened opened;
+    if (dir_fs_ops.open(lower, dir_fs_root(lower), path, KOPEN_NOFOLLOW | KOPEN_NONBLOCK, 0, &opened)) return 0;
+    // Validate the same private copy that we hash. The selected rootfs cannot race verification
+    // by changing the source between the signature check and the measurement.
+    char temporary[sizeof(fs->scratch) + sizeof("/code.XXXXXX")];
+    snprintf(temporary, sizeof(temporary), "%s/code.XXXXXX", fs->scratch);
+    int fd = mkstemp(temporary);
+    int valid = 0;
+    if (fd >= 0) {
+        int copied = copy_code(host_file_fd(&opened.resource), fd, digest);
+        if (!close(fd) && !copied) valid = check_code_signature(temporary, requirement);
+        unlink(temporary);
+    }
+    guest_resource_close(opened.resource);
+    return valid;
+}
+
+static int prepare_darwin_boot_code(Rootfs *fs) {
+    static const char requirement[] = "-R=identifier \"com.apple.dirhelper\" and anchor apple and "
+                                      "entitlement[\"com.apple.rootless.storage.folders\"] exists";
+    DarwinBootCode code = {0};
+    if (!verify_boot_executable(fs, "usr/libexec/dirhelper", requirement, code.dirhelper) ||
+        !verify_boot_executable(fs, "usr/lib/dyld", "-R=anchor apple", code.dyld)) return 0;
+    code.verified = 1;
+    fs->boot_code = code;
+    return 1;
 }
 
 static int prepare_darwin_upper(const Rootfs *fs, int upper) {
@@ -119,6 +196,8 @@ static int rootfs_open(Rootfs *fs, const char *root, const char *home, int insta
         int error = prepare_darwin_upper(fs, fd) ? errno : 0;
         close(fd);
         if (error) { errno = error; goto failed; }
+        int verified = prepare_darwin_boot_code(fs);
+        if (getenv("ELFRUN_TRACE")) fprintf(stderr, "elfrun Darwin storage service code verification=%d\n", verified);
     }
     return 0;
 failed: {
@@ -148,6 +227,26 @@ static void *mount_fs(const Rootfs *fs, RootfsNode node) { return (void *)&fs->m
 
 static KernelFsNode fs_node(const Rootfs *fs, RootfsNode node) {
     return node.fd < 0 ? dir_fs_root(&fs->mounts[node.mount].dir) : (KernelFsNode){.handle = (uintptr_t)node.fd};
+}
+
+static int write_dir_attribute(const Rootfs *fs, RootfsNode node, const RootfsRequest *request) {
+    if (node.mount != ROOT_UPPER_MOUNT) return -LINUX_EOPNOTSUPP;
+    if (node.fd < 0 || *request->paths[0] || request->flags > UINT32_MAX) return -LINUX_EINVAL;
+    struct stat status;
+    if (fstat(node.fd, &status)) return failure();
+    if (!S_ISDIR(status.st_mode)) return -LINUX_ENOTDIR;
+    if (!status.st_nlink) return -LINUX_ENOENT;
+    if (request->mode == KERNEL_DIR_FILE_FLAGS) return write_dir_flags(node.fd, (uint32_t)request->flags);
+    if (request->mode != KERNEL_DIR_STORAGE_LABEL || request->flags != KERNEL_STORAGE_LABEL_FOLDERS)
+        return -LINUX_EOPNOTSUPP;
+    if (!fs->boot_code.verified) return -LINUX_EPERM;
+    char inside[ROOTFS_PATH_MAX];
+    int error = dir_fs_ops.describe(mount_fs(fs, node), fs_node(fs, node), inside, sizeof(inside));
+    if (error) return error;
+    const char *directory = kernel_path_below(inside, "/private/var/folders");
+    if (!directory || !*directory) return -LINUX_EPERM;
+    static const char label[] = "folders";
+    return fsetxattr(node.fd, STORAGE_LABEL_ATTRIBUTE, label, sizeof(label) - 1, 0, 0) ? failure() : 0;
 }
 
 static int dir_flags_at(const Rootfs *fs, RootfsNode node, const char *path, int nofollow, uint32_t *flags) {
@@ -286,7 +385,7 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
     switch (request->query) {
     case ROOTFS_MKDIR: return dir_fs_ops.mkdir(dir, at, path, request->mode);
     case ROOTFS_MKNOD: return dir_fs_ops.mknod(dir, at, path, request->mode, 0);
-    case ROOTFS_SET_DIR_FILE_FLAGS: return write_dir_flags(node, path, request->flags);
+    case ROOTFS_SET_DIR_ATTRIBUTE: return write_dir_attribute(fs, node, request);
     case ROOTFS_UNLINK: {
         int error = nonzero ? allow_remove_dir(fs, node, path) : 0;
         return error ? error : dir_fs_ops.unlink(dir, at, path, nonzero);

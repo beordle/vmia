@@ -163,6 +163,7 @@ typedef struct {
     uint32_t restartable_count, restartable_sync;
     uint32_t audit_graphics, audit_refs;
     uint32_t last_activity_id;
+    int storage_folders;
     uint8_t executable_uuid[16];
     DarwinRestartableRange restartable[64];
     DarwinMutexQueue mutexes[64];

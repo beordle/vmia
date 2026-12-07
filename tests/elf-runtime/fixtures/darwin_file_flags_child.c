@@ -1,10 +1,13 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+extern int __mac_syscall(const char *policy, int call, void *request);
 
 static int verify_other_process(int parent, int directory) {
     pid_t child = fork();
@@ -28,6 +31,8 @@ int main(void) {
     if (parent < 0 || mkdirat(parent, "marked", 0755) || mkdirat(parent, "other", 0755)) return 2;
     int directory = openat(parent, "marked", O_SEARCH | O_CLOEXEC);
     struct stat status;
+    struct { uint64_t fd; const char *label; } request = {directory, "folders"};
+    if (__mac_syscall("Sandbox", 0x105, &request) != -1 || errno != EPERM) return 6;
     if (directory < 0 || fchflags(directory, SF_NOUNLINK) || fstat(directory, &status) ||
         !(status.st_flags & SF_NOUNLINK)) return 3;
     if (renameat(parent, "marked", parent, "renamed") != -1 || errno != EPERM ||

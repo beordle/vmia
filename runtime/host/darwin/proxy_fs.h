@@ -28,7 +28,8 @@ extern const KernelFsOps proxy_fs_ops;
 // Mounts the launcher's mounts that exist into `files`, each at its place, read-only where the
 // launcher says so, through an index of it where the launcher says nothing changes it. Without a
 // channel, mounts an empty root. Returns 0 or a negative Linux errno.
-int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *files, KernelOverlayFs *overlay);
+int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *files, KernelOverlayFs *overlay,
+                   DarwinBootCode *boot_code);
 
 // What the sandbox leaves to the launcher on an open file `fd` of `fs`: its path inside the guest,
 // a snapshot of a directory's entries (rootfs.h, ROOTFS_LIST), and changing its mode. Each returns

@@ -383,6 +383,7 @@ const char *fixed_native_install(GuestMemory *memory, const KernelProgram *image
     *entry = interpreter_file.bytes->data ? (GuestAddress){interpreter->entry.value + loader_bias} : prog_view.entry;
     if (engine.darwin_image) {
         KernelProcess *process = darwin_guest_process();
+        process->darwin.storage_folders = image->darwin_storage_folders;
         kernel_ptable_darwin_responsibility_on_exec(kernel_cred_table(process), process->pid, 0);
     }
     if (engine.darwin_image && engine.trace)
@@ -995,7 +996,7 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
             dprintf(engine.diagnostic_fd, "elfrun Darwin mkdir path=%s -> %lld worker=%d\n",
                     path, (long long)result.value, getpid());
     }
-    if (engine.trace && number == 381 && result.value == -LINUX_ENOSYS) {
+    if (engine.trace && number == 381 && (result.value == -LINUX_ENOSYS || arch->saved_x[1] == 0x105)) {
         char policy[64];
         if (!guest_copy_string(engine.memory, arch->saved_x[0], policy, sizeof(policy))) {
             dprintf(engine.diagnostic_fd, "elfrun Darwin MAC policy=%s call=%u worker=%d\n",
@@ -1005,8 +1006,8 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
                 char label[64];
                 if (!guest_copy_in(engine.memory, arch->saved_x[2], &request, sizeof(request)) &&
                     !guest_copy_string(engine.memory, request.label, label, sizeof(label)))
-                    dprintf(engine.diagnostic_fd, "elfrun Darwin rootless storage fd=%llu label=\"%s\" worker=%d\n",
-                            (unsigned long long)request.fd, label, getpid());
+                    dprintf(engine.diagnostic_fd, "elfrun Darwin rootless storage fd=%llu label=\"%s\" -> %lld worker=%d\n",
+                            (unsigned long long)request.fd, label, (long long)result.value, getpid());
             }
         }
     }

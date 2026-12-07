@@ -73,9 +73,9 @@ static int fs_mkdir(void *opaque, KernelFsNode dir, const char *path, uint32_t m
     return call(opaque, ROOTFS_MKDIR, dir, path, 0, mode, &reply, NULL);
 }
 
-static int fs_set_dir_file_flags(void *opaque, KernelFsNode dir, uint32_t flags) {
+static int fs_set_dir_attribute(void *opaque, KernelFsNode dir, unsigned attribute, uint32_t value) {
     RootfsReply reply;
-    return call(opaque, ROOTFS_SET_DIR_FILE_FLAGS, dir, "", flags, 0, &reply, NULL);
+    return call(opaque, ROOTFS_SET_DIR_ATTRIBUTE, dir, "", value, attribute, &reply, NULL);
 }
 
 static int fs_mknod(void *opaque, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device) {
@@ -219,7 +219,7 @@ const KernelFsOps proxy_fs_ops = {
     .chmod = fs_chmod,
     .chown = fs_chown,
     .utimens = fs_utimens,
-    .set_dir_file_flags = fs_set_dir_file_flags,
+    .set_dir_attribute = fs_set_dir_attribute,
     .describe = fs_describe,
     .describe_file = fs_describe_file,
     .node_of = fs_node_of,
@@ -227,7 +227,8 @@ const KernelFsOps proxy_fs_ops = {
     .snapshot = fs_snapshot,
 };
 
-int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *files, KernelOverlayFs *overlay) {
+int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *files, KernelOverlayFs *overlay,
+                   DarwinBootCode *boot_code) {
     static const char *const prefixes[ROOTFS_MOUNT_COUNT] = {"/", "/root", "/tmp", "/"};
     static KernelFsOps layer_ops;
     RootfsReply reply = {0};
@@ -235,6 +236,7 @@ int proxy_fs_mount(ProxyFs fs[ROOTFS_MOUNT_COUNT], int channel, KernelFiles *fil
     RootfsRequest request = {.query = ROOTFS_MOUNTS, .nodes = {{-1, 0}, {-1, 0}}, .socket = -1};
     if (channel < 0) reply.mounts.present = 1u << ROOT_MOUNT;
     else if (rootfs_call(channel, &request, &reply, &unused)) return -LINUX_EIO;
+    *boot_code = reply.mounts.boot_code;
     int layered = (reply.mounts.present & (1u << ROOT_UPPER_MOUNT)) != 0;
     if (layered) {
         if (!(reply.mounts.present & (1u << ROOT_MOUNT)) ||

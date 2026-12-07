@@ -151,7 +151,8 @@ static int darwin_stat(const GuestHost *host, const GuestMemory *memory, const u
 static int darwin_fchflags(KernelTask *task, const GuestHost *host, int fd, uint32_t flags) {
     if (flags & ~DARWIN_SF_NOUNLINK) return -LINUX_EOPNOTSUPP;
     if (kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0) return -LINUX_EPERM;
-    return kernel_files_set_dir_file_flags(host->kernel_files, fd, flags ? KERNEL_FILE_NOUNLINK : 0);
+    return kernel_files_set_dir_attribute(host->kernel_files, fd, KERNEL_DIR_FILE_FLAGS,
+                                          flags ? KERNEL_FILE_NOUNLINK : 0, NULL);
 }
 
 static int darwin_put_statfs(const GuestMemory *memory, uint64_t output, const KernelMount *mount,
@@ -3317,12 +3318,29 @@ static int darwin_spawn_mac(const GuestMemory *memory, uint64_t address, uint64_
     return 0;
 }
 
-static int darwin_mac_syscall(KernelTask *task, const uint64_t args[8]) {
-    enum { RESPONSIBILITY_GET = 180 };
+static int darwin_rootless_storage(KernelTask *task, const GuestHost *host, uint64_t address) {
+    if (!task->process->darwin.storage_folders ||
+        kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0) return -LINUX_EPERM;
+    const GuestMemory *memory = task->process->memory;
+    struct { uint64_t fd, label; } request;
+    if (guest_copy_in(memory, address, &request, sizeof(request))) return -LINUX_EFAULT;
+    if (request.fd > INT32_MAX) return -LINUX_EBADF;
+    char label[64];
+    int error = guest_copy_string(memory, request.label, label, sizeof(label));
+    if (error) return error;
+    if (strcmp(label, "folders")) return -LINUX_EOPNOTSUPP;
+    return kernel_files_set_dir_attribute(host->kernel_files, (int)request.fd, KERNEL_DIR_STORAGE_LABEL,
+                                          KERNEL_STORAGE_LABEL_FOLDERS, "/private/var/folders");
+}
+
+static int darwin_mac_syscall(KernelTask *task, const GuestHost *host, const uint64_t args[8]) {
+    enum { RESPONSIBILITY_GET = 180, SANDBOX_SET_STORAGE_LABEL = 0x105 };
     const GuestMemory *memory = task->process->memory;
     char policy[128];
     int error = guest_copy_string(memory, args[0], policy, sizeof(policy));
     if (error) return error;
+    if (!strcmp(policy, "Sandbox") && args[1] == SANDBOX_SET_STORAGE_LABEL)
+        return darwin_rootless_storage(task, host, args[2]);
     if (strcmp(policy, "Quarantine") || args[1] != RESPONSIBILITY_GET) return -LINUX_ENOSYS;
     struct { int64_t pid; uint64_t out_pid, out_identity, reserved[2]; } query;
     if (guest_copy_in(memory, args[2], &query, sizeof(query))) return -LINUX_EFAULT;
@@ -3957,7 +3975,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task, const GuestHost *host
         break;
     }
     case 372: result.value = kernel_gettid(task); break;
-    case 381: result.value = darwin_mac_syscall(task, args); break;
+    case 381: result.value = darwin_mac_syscall(task, host, args); break;
     case 360: case 366: case 367: case 368: case 374: case 375: case 478:
         result.value = kernel_darwin_workqueue(task, host, darwin, number, args, continuation);
         break;
@@ -4008,10 +4026,12 @@ void kernel_darwin_fork(DarwinAbiState *state) {
     darwin_inherit_registered(state, handles);
     DarwinBootstrapPort bootstrap = state->bootstrap;
     uint32_t access = state->task_access_channel;
+    int storage_folders = state->storage_folders;
     // The child does not own the parent's receive queues or host display attachments.
     darwin_restore_registered(state, state->channels, handles);
     state->bootstrap = bootstrap;
     state->task_access_channel = access;
+    state->storage_folders = storage_folders;
 }
 
 void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int preserve_registered) {

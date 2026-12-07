@@ -158,7 +158,8 @@ int kernel_files_set_cwd(KernelFiles *files, const KernelMount *mount, KernelFsN
 int kernel_files_set_cwd_path(KernelFiles *files, KernelPath *path);
 // Makes the directory open as `fd` the working directory.
 int kernel_files_fchdir(KernelFiles *files, int fd);
-int kernel_files_set_dir_file_flags(KernelFiles *files, int fd, uint32_t flags);
+int kernel_files_set_dir_attribute(KernelFiles *files, int fd, unsigned attribute, uint32_t value,
+                                  const char *scope);
 // A file that travels between processes of the instance (KernelFsOps.owns): the key of the mount
 // whose file system opened `file`, which the receiving process finds its own copy of the mount by
 // (0: none), and the receiver's side, which makes that mount's open file again: of `handle`, the

@@ -84,6 +84,7 @@ static struct {
     KernelFiles kernel_files;
     ProxyFs mounts[ROOTFS_MOUNT_COUNT];
     KernelOverlayFs root_overlay;
+    DarwinBootCode boot_code;
     KernelMount devices; // the lower layer of the kernel's /dev (darwin_devices_ops)
     int broker;
     int in_instance;
@@ -753,11 +754,23 @@ static int memfd_create_guest(uint64_t name_addr, uint64_t flags) {
 // loaded by the engine's exec, which replaces the old program only once everything else is done.
 static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *ready);
 
+static int system_root_file(const GuestFileDescription *file) {
+    return file && darwin_file_owner(guest_file_resource(file)) == &task.mounts[ROOT_MOUNT];
+}
+
+static int prepare_program(KernelFiles *files, KernelProgram *program) {
+    int error = kernel_program_prepare_darwin(files, program);
+    if (!error && task.boot_code.verified && system_root_file(program->exec.file) &&
+        system_root_file(program->interpreter_file))
+        kernel_program_verify_darwin_storage(program, &task.boot_code);
+    return error;
+}
+
 static int64_t exec_guest(KernelTask *caller, const uint64_t args[6], const DarwinSpawnRequest *set_exec) {
     KernelProgram program = {0};
     KernelFiles *files = caller->syscall_host->kernel_files;
     int64_t result = kernel_exec_copy(files, task.memory, args[0], args[1], args[2], &program.exec);
-    if (!result) result = kernel_program_prepare_darwin(files, &program);
+    if (!result) result = prepare_program(files, &program);
     if (!result && program.darwin_macho && kernel_seccomp_mode(caller)) result = -LINUX_ENOEXEC;
     // The loader can only relocate an ET_DYN interpreter with no interpreter of its own.
     if (!result && program.image.interpreter && (program.interpreter.fixed || program.interpreter.interpreter))
@@ -791,7 +804,7 @@ int darwin_guest_first_program(int elf, size_t argc, char *const argv[], size_t 
         if (!error && !file) error = -LINUX_ENOMEM;
         if (!error) error = kernel_exec_file(&task.kernel_files, file, argv[0], argc, argv, envc, envp, &program->exec);
     }
-    return error ? error : kernel_program_prepare_darwin(&task.kernel_files, program);
+    return error ? error : prepare_program(&task.kernel_files, program);
 }
 
 void darwin_guest_show_program(const KernelProgram *program) {
@@ -807,7 +820,7 @@ void darwin_guest_show_program(const KernelProgram *program) {
 static int mount_file_systems(void) {
     KernelFiles *files = &task.kernel_files;
     if (kernel_files_init(files, &task.files, GUEST_AARCH64, &darwin_io_hooks)) return -1;
-    if (proxy_fs_mount(task.mounts, task.broker, files, &task.root_overlay)) return -1;
+    if (proxy_fs_mount(task.mounts, task.broker, files, &task.root_overlay, &task.boot_code)) return -1;
     unsigned builtins = KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE;
     KernelPath udev;
     if (process.instance && !kernel_path_resolve(files, KERNEL_AT_FDCWD, "/run/udev", 0, &udev)) {
