@@ -32,7 +32,8 @@ static void *placeholder(void *at, uint64_t size) {
 static int split(uintptr_t at, uint64_t size) {
     MEMORY_BASIC_INFORMATION run;
     if (!VirtualQuery((void *)at, &run, sizeof(run)) || run.State != MEM_RESERVE) return -1;
-    if ((uintptr_t)run.BaseAddress == at && run.RegionSize == size) return 0;
+    // A placeholder of its own already (VirtualQuery may show part of a larger one alike).
+    if ((uintptr_t)run.AllocationBase == at && (uintptr_t)run.BaseAddress == at && run.RegionSize == size) return 0;
     return VirtualFree((void *)at, (SIZE_T)size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) ? 0 : -1;
 }
 
