@@ -136,14 +136,19 @@ static KernelLocalInstance shared_instance;
 
 static KernelEgressConfig darwin_egress;
 
+// What a worker that reads no environment gives instead (darwin_guest_set_settings), or NULL.
+static const DarwinGuestSettings *given;
+
+void darwin_guest_set_settings(const DarwinGuestSettings *settings) { given = settings; }
+
 static void clear_egress_setting(volatile char *text) {
     for (; text && *text; ++text) *text = 0;
 }
 
 static int configure_egress(Instance *instance) {
-    char *setting = getenv("ELFRUN_EGRESS");
-    char *proxy = getenv("VMIA_PROXY");
-    char *rules = getenv("ELFRUN_DNS");
+    char *setting = given ? NULL : getenv("ELFRUN_EGRESS");
+    char *proxy = given ? NULL : getenv("VMIA_PROXY");
+    const char *rules = given ? given->dns : getenv("ELFRUN_DNS");
     if (setting && proxy) {
         fputs("elfrun: set either ELFRUN_EGRESS or VMIA_PROXY\n", stderr);
         return -1;
@@ -152,16 +157,18 @@ static int configure_egress(Instance *instance) {
     // the core SOCKS5 client sends names to the proxy anyway (fake-ip's, by default).
     if (proxy && !setting && !strncmp(proxy, "socks5h://", 10))
         memmove(proxy + 6, proxy + 7, strlen(proxy + 7) + 1);
-    const char *spec = setting ? setting : proxy;
+    const char *spec = given ? given->egress : setting ? setting : proxy;
     const char *error = kernel_egress_parse(spec, &darwin_egress);
-    clear_egress_setting(setting);
-    clear_egress_setting(proxy);
-    unsetenv("ELFRUN_EGRESS");
-    unsetenv("VMIA_PROXY");
+    if (!given) {
+        clear_egress_setting(setting);
+        clear_egress_setting(proxy);
+        unsetenv("ELFRUN_EGRESS");
+        unsetenv("VMIA_PROXY");
+    }
 
     unsigned line = 0;
     if (!error) error = kernel_egress_set_dns(&darwin_egress, rules, &line);
-    unsetenv("ELFRUN_DNS");
+    if (!given) unsetenv("ELFRUN_DNS");
     if (!error) error = kernel_egress_attach(&darwin_egress, instance->dns_map);
     // The supervisor read the same setting and makes every proxied connection (Instance.dial):
     // the proxy's credentials are its alone.
@@ -779,12 +786,14 @@ void darwin_guest_set_checkpointable(void) { checkpointable = 1; }
 
 int darwin_guest_checkpointable(void) { return checkpointable; }
 
-// The worker's standard streams are the guest's; a closed one stays closed.
+// The worker's standard streams, or the ones it gave (darwin_guest_set_settings), are the guest's; a
+// closed one stays closed.
 static int install_standard_streams(void) {
     for (int fd = 0; fd < 3; ++fd) {
-        if (fcntl(fd, F_GETFD) < 0) continue;
+        int host = given ? given->streams[fd] : fd;
+        if (host < 0 || fcntl(host, F_GETFD) < 0) continue;
         GuestFdResource stream;
-        int error = checkpointable ? darwin_standard_file(fd, &stream) : darwin_stream_file(fd, &stream);
+        int error = checkpointable ? darwin_standard_file(host, &stream) : darwin_stream_file(host, &stream);
         if (error || guest_fd_install(&root.files, fd, stream, 0) < 0) return -1;
     }
     return 0;
@@ -1801,6 +1810,8 @@ static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *ins
     close(ready[0]);
     return host;
 }
+
+void darwin_guest_terminal_signal(int signal) { kernel_signal_from_terminal(&root.process, 0, signal); }
 
 void darwin_guest_on_exit(int status) {
     kernel_builtin_exit(&vfs);
