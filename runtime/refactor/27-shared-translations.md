@@ -239,7 +239,7 @@
 
 ## 13. 预先翻译的来源（AOT）：这一步之后成立什么、缺什么
 
-要求：iOS 不能生成代码，那里的共享翻译要来自预先做好、签名、随 app 只读发布的翻译（32-no-jit.md 在另写；今天相关的机制是 30-persistent-translations.md 的持久缓存）。实例的共享翻译要能在 JIT 填的 bank 之外接一个只读的、预先做好的来源。这里只说第 12 节之后的状态，AOT 本身没有做。
+要求：iOS 不能生成代码，那里的共享翻译要来自预先做好、签名、随 app 只读发布的翻译（32-no-jit.md 在另写；今天相关的机制是 30-persistent-translations.md 的持久缓存）。实例的共享翻译要能在 JIT 填的 bank 之外接一个只读的、预先做好的来源。下面三条是第 12 节之后（x86-64）的状态；arm64 的 AOT 来源已经做了（第 16 节），它对这三条的状态在本节末尾。x86-64 没有 AOT 来源。
 
 **1. 同一个键，不管来源**
 
@@ -256,7 +256,19 @@
 - 成立的：采用（`share_adopt_locked`）就是在索引里查（区域，偏移，指纹），得到代码在 bank 里的偏移，建本进程的块记录、填查找表；子进程（`x86_shadow_fork_space`）也只是按需查。代码偏移相对于 bank 的起点，不是绝对地址。翻译器有 `ahead_of_time` 方式：内联点不学习、直接出口经查找（`emit_indirect_exit_const`），代码放好后没有任何东西写它；出口的 rel32 仍报告出来，做映像的人可以在映像内部预先链好（映像内的 rel32 与映像在哪里无关）。
 - 不成立的：（a）索引是实例内存里一个可写的哈希表（`ShadowShareArea`），只有一个；持久缓存是把文件拷进它和 bank（30），不是映射。只读来源要一个同样形状（`shadow_share_find` 能查）的只读索引，`share_adopt_locked` 先查它、再查实例的（或反过来），每个来源有自己的代码基址；区域编号各索引各自的，所以要按区域键而不是编号对上。（b）JIT 填的共享代码在发布后还被改写：直接链接（`share_link_locked` 改出口的 rel32）、内联点学习（写 D 和跳转 B、未命中计数、放弃比较）。这些写的都是"各进程都一样"的内容（第 3 节），但它们是改代码。从只读来源采用的块必须不被改：它们要按 `ahead_of_time` 翻译（指纹里已有 `ahead_of_time` 之外的一切；要把 `ahead_of_time` 加进指纹，或者只读来源用自己的指纹编号），而且 `share_link_locked`、`learn_site` 要认出"站点在只读来源里"并不写（今天它们只问站点是否在共享 bank 里）。从 JIT 块到只读块的链接可以写在 JIT 块里（rel32 要够得着：只读映像要映射在 bank 附近）；只读块的出口只经查找，或做映像时在映像内链好。
 
-**arm64**：第 15 节之后 arm64 引擎有实例共享的翻译（同一个索引、同一种键），它发出的代码经测试是地址无关的（`tests/arch/aarch64/test_position_independent.c`）。bank 头的桩里仍有跳板的绝对地址（`emit_bank_stub`，与 x86 的桩同样的问题），头是每个引擎自己的；接 AOT 来源时缺的与上面（a）到（c）相同，只是没有单元格：arm64 的块记录（偏移表、桩的 guest PC、摘要）已经跟在共享代码后面作为数据发布（第 15 节，`ShareMeta`），只读来源照样带上即可。
+**arm64**：第 15 节之后 arm64 引擎有实例共享的翻译（同一个索引、同一种键），它发出的代码经测试是地址无关的（`tests/arch/aarch64/test_position_independent.c`）。bank 头的桩里仍有跳板的绝对地址（`emit_bank_stub`，与 x86 的桩同样的问题），头是每个引擎自己的；接 AOT 来源时缺的与上面（a）到（c）相同，只是没有单元格：arm64 的块记录（偏移表、桩的 guest PC、摘要）已经跟在共享代码后面作为数据发布（第 15 节，`AArch64UnitMeta`），只读来源照样带上即可。
+
+**arm64 在 M5 之后**（第 16 节；32-no-jit.md 的 M5）。上面三条对 arm64 现在的状态：
+
+| 要求 | 状态 |
+| --- | --- |
+| 1（a）跨机器的文件身份 | **成立**：区域的新种类 `SHADOW_SHARE_CONTENT`，身份是文件的大小加 SHA-256（`ShadowContentIdentity`，构建时记下）。与 stat 身份是一个联合（种类不同就不等）。宿主经 `aarch64_shadow_mapped_content` 报告；包后来更新了，摘要不同，永远对不上 |
+| 1（b）键里的 `origin` | 照旧：AOT 按确定的装载布局做，装在别处的库查不到，走 JIT |
+| 2（a）块头里的绝对入口 | arm64 没有这个问题（第 15 节） |
+| 2（b）bank 头的桩是代码 | **未成立**：AOT 映像的 bank 头仍由引擎在运行时写（`share_start`，跳板的绝对地址）。Linux、macOS 上头是一块可写可执行的内存、映像的代码是只读可执行的文件映射，所以能跑；iOS 上头要作为签名的代码随 app 发布，跳板地址放进数据页，没做 |
+| 2（c）只读映像映射在一个框架里 | **成立**：`[头 64 KiB][映像的代码]`，代码按 `PROT_READ \| PROT_EXEC` 从文件映射（`ShadowSharedBanks.aot_bank`），同一宿主进程的所有引擎共用一份 |
+| 3（a）只读的索引，先查它 | **成立**：映像自带只读的索引（`share_aot.h`），`shadow_share_adopt` 先查它、再查实例的；按区域键对上（映像的区域编号是它自己的，记在进程的记录里，`ShadowShareRecord.aot_region`） |
+| 3（b）只读来源的代码不被改 | **成立**：`ShadowShareHit.fixed`；采用进 `fixed` 的 bank 记录，`link_found_locked`、`learn_locked` 不写它；映像按 `ahead_of_time` 翻译，指纹里 `ahead_of_time` 为 1；映像内同一区域的直接分支在构建时链好，其余经查找 |
 
 ## 14. 与架构无关的一层（`engine/shadow/share.{h,c}`）
 
@@ -271,7 +283,7 @@
 
 指纹分两层：共同的部分是引擎（`arch`）、翻译器版本、窗口的种类和分块大小、`position_independent`、`ahead_of_time`、CPU 基线（`GuestIsaPolicy`）；其余是引擎自己的字节（x86：`X86ShareEngine`，即原来的 `immutable`、`divert`、查找表哈希、指令动作等）。整体清零后填，按字节比较。格式升到 3（`SHADOW_SHARE_FORMAT`），持久缓存的格式升到 2，旧文件不再被采用（构建身份本来也不同）。
 
-留给只读来源（AOT）的接口：引擎经 `shadow_share_adopt`、`shadow_share_locate` 查翻译，结果（`ShadowShareHit`）给出代码在本引擎地址空间里的位置和 `fixed`（只读来源的代码不许写链接、不许学习）。今天只有一个来源（实例的索引，JIT 和持久缓存都写进它），`fixed` 恒为 0；加一个只读来源时在这两个函数里先查它，调用者不变。
+留给只读来源（AOT）的接口：引擎经 `shadow_share_adopt`、`shadow_share_locate` 查翻译，结果（`ShadowShareHit`）给出代码在本引擎地址空间里的位置和 `fixed`（只读来源的代码不许写链接、不许学习）。来源有两个：实例的索引（JIT 和持久缓存都写进它）和 arm64 预先翻译的只读映像（第 16 节），后者在这两个函数里先查，命中时 `fixed` 为 1；调用者不变。
 
 ## 15. arm64 引擎的实例共享（`engine/shadow/aarch64.c`，"Shared translations"）
 
@@ -296,3 +308,43 @@ arm64 引擎（macOS、Windows ARM64）按 1 KiB 的单元翻译。它经第 14 
 **macOS**：只编译过（check B、G），没有在 Mac 上跑过。`host/darwin/shadow_share.{h,c}`：bank 的代码是一个 Mach 内存对象（`mach_make_memory_entry_64`），在 `base` 只读执行映射、在别处读写映射一次给引擎写（`darwin_shared_write`、`darwin_shared_patch`，之后 `sys_icache_invalidate`），头是进程自己的内存，写一次后改成只读执行；视图用 `mach_vm_remap`（不拷贝）。所有映射以 `VM_INHERIT_SHARE` 继承。`host/darwin/fixed_native.c` 在 `ELFRUN_SHADOW_SHARE=1` 且有 guest 窗口时建 bank、把实例内存里的索引交给引擎；别的进程怎样拿到同一组 bank（宿主 fork 的继承、进程内 fork 的视图）还没有接，所以今天只有本进程的下一个程序能采用。代码不是 MAP_JIT 内存：hardened runtime 下要 `com.apple.security.cs.allow-unsigned-executable-memory`，要在 Mac 上确认。快照恢复的进程应不共享（第 9 节第 6 条），macOS 上这一条也还没接。
 
 **没有做的**：Windows ARM64 worker 没有接共享 bank（只要求能编译）；arm64 的持久缓存（`share_cache.{h,c}` 可以直接用：没有单元格的引擎给 `cells` NULL）没有接，因为没有能跑 arm64 引擎的 Linux 宿主；多个引擎同时翻译同一单元的竞争（后发布的采用先发布的）只由代码保证，测试是顺序的。
+
+## 16. 预先翻译的只读来源（arm64，32-no-jit.md 的 M5）
+
+一个映像（AOT image）是 arm64 引擎预先翻译的单元的集合：开发者用录制的 profile（哪些文件的哪些单元跑过）和基础镜像的文件在构建机上做，随 runtime 只读发布（iOS 上是 app 包里签名的文件）。它是实例共享翻译的第二个来源，只读，查找时排在实例的索引前面。没有映像时什么都不变：翻译器的输出逐字节不变（`test_digest`），引擎只在 `ShadowSharedBanks.aot` 非空时多查一次。
+
+代码：`engine/shadow/share_aot.{h,c}`（与架构无关：文件格式、打开和校验、查找、写映像、profile 的文本格式）、`engine/shadow/aarch64_aot.{h,c}`（arm64：单元在 bank 里的布局 `AArch64UnitMeta`、指纹、翻译器摘要、构建）、`engine/shadow/share_records.c`（内容身份的区域、先查映像）、`engine/shadow/aarch64.c`（"Shared translations" 的 "Made ahead of time" 一段）、`tools/aot_build.{c,sh}`（构建工具）。
+
+**键**：与实例的索引同一个键，只是区域的身份是内容：
+
+| 部分 | 内容 |
+| --- | --- |
+| 文件身份 | `SHADOW_SHARE_CONTENT`：文件的大小和 SHA-256（`ShadowContentIdentity`），构建时记下；与 stat 身份（`SHADOW_SHARE_FILE`、`SHADOW_SHARE_IMAGE`）是同一个联合，种类不同就不等。宿主经 `aarch64_shadow_mapped_content` 报告（有内容索引的宿主：imagefs、app 包里的基础镜像）。包后来更新了，摘要不同，什么都对不上，走 JIT |
+| 映射偏移 | 区域的 `origin`、`start`、`end`（第 9 节第 1 条、第 10 节） |
+| 窗口变体、CPU 基线 | 指纹的 `window`、`window_shift`（只有分块窗口的算数）、`isa`，引擎部分的 CPU 模型 |
+| 翻译器 | 指纹的 `version` 和 `ahead_of_time`（映像里为 1）；另外映像头里有**翻译器摘要**：这个构建的翻译器对一组固定单元在四种窗口下的 `ahead_of_time` 输出（代码、偏移、桩、出口）的 SHA-256（`aarch64_aot_translator`）。引擎只接受摘要与自己相同的映像（`aarch64_aot_accepts`），所以映像只与做它的那个构建配套，不靠手工维护版本号 |
+
+**文件**（`share_aot.h`）：头（魔数、格式、架构、翻译器摘要、各部分的数目、代码的偏移和长度），指纹，区域的键，项（与实例索引同一种 `ShadowShareEntry`，按（指纹、区域、偏移）排序，代码按同一顺序排），然后在 64 KiB 的边界上是代码：bank 从头之后的部分，每个单元的代码后面跟着引擎要的记录（`AArch64UnitMeta`、偏移表、桩的 guest PC，与实例共享的单元同一种布局）。查找是二分：按键找项，按宿主 PC 找项（代码与项同序）。打开时校验每一项都在它的区域里、在代码里、按顺序。代码最多 64 MiB，都在头的 B 的范围内。
+
+**映射**（宿主）：整个文件只读映射一次给索引（`shadow_aot_open`）；另在一处保留 `64 KiB + 代码长度`，前 64 KiB 是可写可执行的头（引擎写，与共享 bank 的头相同；内容与已有的相同时不重写），后面是映像的代码，`PROT_READ | PROT_EXEC` 从文件映射。同一宿主进程的所有引擎（视图、进程内 fork）共用这一份：代码只相对地访问头。`ShadowSharedBanks.aot`、`aot_bank` 交给引擎。
+
+**引擎**：
+
+- 加入区域时（`join`）同时按区域键查映像的区域编号，记在进程的记录里（`ShadowShareRecord.aot_region`）；给指纹编号时也给映像的指纹编号（`ahead_of_time` 置 1 后在映像里找，`ShadowShare.aot_fingerprint`）。fork 子引擎照抄。
+- `shadow_share_adopt` 先查映像：命中时 `ShadowShareHit.fixed` 为 1，代码在 `aot_bank + entry.code`。引擎把它采用进映像 bank 的记录（`CodeBank.fixed`，也是 `shared`：不释放内存、不按稀疏回收），统计 `aot_adopted`；`translated_pages` 只数自己翻译的单元。
+- 不写映像：`link_found_locked`、`learn_locked` 遇到 `fixed` 的源直接返回（映像的单元本来就没有内联点，出口经查找或构建时已链好）。共享代码不链接到映像的单元（各视图里映像可能不在同一个相对位置；它们的 `share_region` 为 0）；引擎自己的私有代码可以链接过去（写的是私有代码）。
+- 按宿主 PC 定位（安全点、故障）：`shadow_share_locate` 也认映像的范围，所以经映像内部的链接到达、本引擎没有记录的单元也能找到（`share_find_pc`，`ShadowShareHit.rip`）。
+- 退出共享（本进程改了已加入区域的内存）时映像 bank 的记录与共享 bank 一起退役：映像在一个区域内的链接撤销不了。下一个程序重新加入。
+- 映像里没有的单元照旧：JIT 翻译，发布进实例的共享 bank（以后是线程化层）。
+
+**profile 和构建**：`aarch64_shadow_profile` 列出引擎现在保留的、属于内容身份区域的单元（单元在第一次运行时才翻译或采用，所以就是"跑过的"），`shadow_aot_profile_format` 写成文本（`vmia-aot-profile 1`，`region SHA256 SIZE ORIGIN START END`、`unit OFFSET`），多次运行的 profile 用 cat 拼接。构建工具 `vmia-aot-build`（`sh runtime/tools/aot_build.sh OUT` 在构建机上编出，用的是同一棵树的翻译器）：`vmia-aot-build -o IMAGE -p PROFILE... [--cpu BASELINE] [--window none|linear|linear4g|chunked:SHIFT] (--root DIR | FILE...)`；按大小和 SHA-256 在根目录（或给出的文件）里找 profile 的区域的文件，按区域把文件从 `start - origin` 起的字节（文件末尾之后补零，与映射相同）逐单元按 `ahead_of_time` 翻译到它在映像里的最终偏移，把同一区域内、映像里有目标单元的直接出口链好（`aarch64_link_direct_exit`，改的是映像文件里的字节，装载时不改任何代码），写出映像。`--cpu` 的基线按"设备有基线的全部特性"取策略，与那种设备上引擎的指纹相同。
+
+**测试**：`tests/arch/aarch64/test_aot_image.c`（任何宿主）：构建、两次构建逐字节相同、每个单元按键和按宿主 PC 找到、单元的记录和摘要、构建时的链接、改过的文件和换了位置的映射找不到区域、JIT 的指纹和别的窗口与基线找不到指纹、另一个翻译器的映像不被接受、坏的映像被拒绝、profile 的往返和拼接。`tests/arch/aarch64/engine_aot.c`（qemu-aarch64，三种 CPU）：用 JIT 跑一个程序、取 profile；去掉一个单元做映像，新实例的进程结果相同，只翻译映像里没有的那一个（它被发布进实例的 bank），其余从映像采用；经映像内链接到达的单元按宿主 PC 找到；第二个进程和 fork 子进程什么都不翻译；改代码的进程退出共享、跑新代码，别的进程照旧；整个 profile 的映像下什么都不翻译；改过的文件、另一种窗口的映像、另一个翻译器的映像都不被采用；运行之后映像的代码与文件逐字节相同。`tests/arch/run.sh` 另外编出构建工具，对一个文件跑一次，再改一个字节确认它不再匹配。
+
+**没有做的**：
+
+- iOS 的签名和打包：映像作为 app 包里签名的代码（framework 的代码段，或签名的独立文件）、bank 头作为签名的代码（跳板地址放数据页，第 13 节 2（b））；没有 iOS 宿主。
+- 真正的 worker 没有接：没有能跑 arm64 引擎的 Linux worker；macOS worker 的共享 bank 还没给别的进程（第 15 节），映像的映射和 `--debug` 的 profile 开关都没有接到 `host/darwin`。现在的验证是引擎级的（qemu-aarch64）。
+- 文件的内容身份由宿主给：imagefs 的每文件摘要还没有（30 号文档第 3.2 节），Linux、macOS 的宿主文件不报告内容身份（要读整个文件取摘要）。
+- 程序映像（`SHADOW_SHARE_IMAGE`）的区域没有内容身份，映像里只有私有文件映射的区域。
+- x86-64 的 AOT：需要另一个翻译器的 `ahead_of_time` 和不写代码的 bank 头，没有计划。

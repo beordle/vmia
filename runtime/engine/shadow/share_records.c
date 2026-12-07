@@ -3,6 +3,7 @@
 // up in the sources.
 
 #include "share.h"
+#include "share_aot.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -161,6 +162,14 @@ void shadow_share_mapped_file(ShadowShare *share, uint64_t start, uint64_t size,
     add_record(share, &key);
 }
 
+void shadow_share_mapped_content(ShadowShare *share, uint64_t start, uint64_t size, uint64_t offset,
+                                 const ShadowContentIdentity *content) {
+    if (!share->count || !size || start + size < start || share->out) return;
+    ShadowShareRegionKey key = shadow_share_content_key(content, start, size, offset);
+    trim_records(share, key.start, key.end);
+    add_record(share, &key);
+}
+
 int shadow_share_changed(ShadowShare *share, uint64_t start, uint64_t size) {
     uint64_t end = start + size < start ? UINT64_MAX : start + size;
     for (size_t at = record_after(share, start); at < share->record_count && share->records[at].key.start < end; ++at)
@@ -185,6 +194,8 @@ static int join(ShadowShare *share, const GuestMemory *memory, size_t index, Sha
         share->banks->unlock();
     }
     record->region = number;
+    // The image made ahead of time has translations only of regions known by their content.
+    record->aot_region = number && share->aot ? shadow_aot_region(share->aot, &record->key) : 0;
     return number != 0;
 }
 
@@ -207,6 +218,13 @@ int shadow_share_target(ShadowShare *share, const GuestMemory *memory, size_t hi
         share->fingerprint_number = shadow_share_fingerprint(share->area, &share->fingerprint);
         share->banks->unlock();
         share->fingerprint_refused = !share->fingerprint_number;
+        // The same translator's, made ahead of time: what the image's translations were made by.
+        share->aot_fingerprint = 0;
+        if (share->aot) {
+            ShadowShareFingerprint ahead = share->fingerprint;
+            ahead.ahead_of_time = 1;
+            share->aot_fingerprint = shadow_aot_fingerprint(share->aot, &ahead);
+        }
         if (!share->fingerprint_number) return 0;
     }
     *region = record->region;
@@ -219,18 +237,40 @@ int shadow_share_in_region(ShadowShare *share, uint64_t rip, uint32_t region) {
     return record && record->region == region;
 }
 
+// The image made ahead of time's translation of the code at `rip`, of a region the engine joined.
+static const ShadowShareEntry *aot_find(const ShadowShare *share, uint64_t rip) {
+    if (!share->aot_fingerprint) return NULL;
+    size_t at = record_after(share, rip);
+    const ShadowShareRecord *record = at < share->record_count ? &share->records[at] : NULL;
+    if (!record || record->key.start > rip || !record->aot_region) return NULL;
+    return shadow_aot_find(share->aot, record->aot_region, rip, share->aot_fingerprint);
+}
+
 int shadow_share_adopt(const ShadowShare *share, uint32_t region, uint64_t rip, uint32_t *head, ShadowShareHit *hit) {
-    const ShadowShareEntry *entry = shadow_share_find(share->area, region, rip, share->fingerprint_number, head);
+    const ShadowShareEntry *entry = aot_find(share, rip);
+    if (entry) {
+        *hit = (ShadowShareHit){.entry = entry, .code = share->aot_bank + entry->code, .rip = rip, .fixed = 1};
+        if (head) *head = 0;
+        return 1;
+    }
+    entry = shadow_share_find(share->area, region, rip, share->fingerprint_number, head);
     if (!entry) return 0;
-    *hit = (ShadowShareHit){.entry = entry, .code = share->base + entry->code};
+    *hit = (ShadowShareHit){.entry = entry, .code = share->base + entry->code, .rip = rip};
     return 1;
 }
 
 int shadow_share_locate(const ShadowShare *share, uintptr_t pc, uint32_t max_code_bytes, ShadowShareHit *hit) {
+    if (share->aot && pc - share->aot_bank < shadow_aot_bank_bytes(share->aot)) {
+        const ShadowShareEntry *entry = shadow_aot_entry_at(share->aot, pc - share->aot_bank);
+        if (!entry) return 0;
+        *hit = (ShadowShareHit){.entry = entry, .code = share->aot_bank + entry->code,
+                                .rip = shadow_aot_rip(share->aot, entry), .fixed = 1};
+        return 1;
+    }
     if (!shadow_share_holds(share, pc)) return 0;
     const ShadowShareEntry *entry = shadow_share_entry_at(share->area, (uint32_t)(pc - share->base), max_code_bytes);
     if (!entry) return 0;
-    *hit = (ShadowShareHit){.entry = entry, .code = share->base + entry->code};
+    *hit = (ShadowShareHit){.entry = entry, .code = share->base + entry->code, .rip = shadow_share_rip(share->area, entry)};
     return 1;
 }
 
@@ -275,5 +315,8 @@ int shadow_share_fork(ShadowShare *child, const ShadowShare *parent) {
     child->scan_images = parent->scan_images;
     child->fingerprint_number = parent->fingerprint_number;
     child->fingerprint_refused = parent->fingerprint_refused;
+    child->aot_fingerprint = child->aot == parent->aot ? parent->aot_fingerprint : 0;
+    if (child->aot != parent->aot)
+        for (size_t i = 0; i < count; ++i) child->records[i].aot_region = 0;
     return 0;
 }
