@@ -65,6 +65,12 @@ typedef struct {
     KernelKeeper entries[KERNEL_PID_SLOTS]; // at most one per process, as the table holds them
 } KernelKeepers;
 
+typedef struct {
+    _Atomic uint32_t lock;
+    KernelObjectId surface; // An instance-owned reference keeps the last frame after the publisher exits.
+    uint64_t publisher;
+} KernelDarwinScanout;
+
 typedef struct Instance Instance;
 struct Instance {
     // Instance membership and the owners of shared objects (core/instance/process_table.h).
@@ -72,6 +78,7 @@ struct Instance {
     // (host/darwin/instance_jobs.c). On restore the logical PID stays bound to that worker.
     KernelProcessTable *processes;
     KernelCamera *camera;
+    KernelDarwinScanout *darwin_scanout;
     KernelUevents *uevents;
     KernelNetlinkShared *netlink; // its netlink sockets (core/net/uevent.h); NULL: each process's own
     // One operation on the instance's loopback network (core/net/loopback.h), which the
@@ -227,6 +234,7 @@ typedef struct {
     KernelSharedFifos fifos;
     KernelSharedSockets inet_sockets;
     KernelCamera camera;
+    KernelDarwinScanout darwin_scanout; // transient display contents
     KernelUevents uevents;
     KernelNetlinkShared netlink; // transient, as the uevents
     KernelPerfShared perf; // transient: a snapshot refuses while it holds an event

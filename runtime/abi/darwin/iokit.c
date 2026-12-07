@@ -26,6 +26,28 @@ int darwin_iokit_method(const uint8_t *bytes, size_t size, DarwinIOMethod *metho
     return method->output_size <= DARWIN_IO_INBAND_MAX && method->output_scalars <= SCALAR_MAX;
 }
 
+uint32_t darwin_iokit_framebuffer_swap(const uint8_t *bytes, size_t size, uint32_t swap, uint32_t *surface) {
+    // The 25A362 framework passes this record to external method 5. Accept a single
+    // full-frame layer with the default transform and no fences or color overrides.
+    enum { SIZE = 0x548, SWAP = 0x98, SURFACE = 0x9c, SOURCE = 0xac, DESTINATION = 0x10c,
+           LAYER_CONFIGURED = 0xec, ENABLED_LAYERS = 0x14c };
+    if (size != SIZE) return DARWIN_IO_RETURN_BAD_ARGUMENT;
+    uint32_t supplied_swap;
+    memcpy(&supplied_swap, bytes + SWAP, sizeof(supplied_swap));
+    if (!swap || supplied_swap != swap) return DARWIN_IO_RETURN_BAD_ARGUMENT;
+    memcpy(surface, bytes + SURFACE, sizeof(*surface));
+    if (!*surface) return DARWIN_IO_RETURN_BAD_ARGUMENT;
+
+    uint8_t supported[SIZE] = {0};
+    const int32_t full_frame[] = {0, 0, DARWIN_FRAMEBUFFER_WIDTH, DARWIN_FRAMEBUFFER_HEIGHT};
+    memcpy(supported + SWAP, &swap, sizeof(swap));
+    memcpy(supported + SURFACE, surface, sizeof(*surface));
+    memcpy(supported + SOURCE, full_frame, sizeof(full_frame));
+    memcpy(supported + DESTINATION, full_frame, sizeof(full_frame));
+    supported[LAYER_CONFIGURED] = supported[ENABLED_LAYERS] = 1;
+    return memcmp(bytes, supported, sizeof(supported)) ? DARWIN_IO_RETURN_UNSUPPORTED : 0;
+}
+
 static const char *counted_string(const uint8_t *bytes, size_t count) {
     return count && memchr(bytes, 0, count) == bytes + count - 1 ? (const char *)bytes : NULL;
 }
