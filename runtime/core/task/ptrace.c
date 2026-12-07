@@ -202,24 +202,43 @@ static void answer(Stop *stop, KernelPtraceRequest *request) {
     request->result = result;
 }
 
-// Sleeps until the tracer restarts the thread or lets it go (it is no longer stopped), answering
-// the tracer's requests meanwhile; its locks are let go of while it sleeps
-// (KernelProcessTableHost.wait). A SIGKILL ends the process meanwhile (its default action is the
-// host's, at once).
-static void stay_stopped(Stop *stop, KernelProcessTable *table, KernelPtraceRecord *trace, uint32_t seen) {
-    KernelTask *current = kernel_current;
-    kernel_current = stop->task;
-    while (__atomic_load_n(&trace->stopped, __ATOMIC_ACQUIRE)) {
+// The stop's sleep on the tracee's `wake` (KernelParkWordWait): the process table host's, which
+// lets go of the locks kernel_current holds. It has no deadline.
+static int wait_wake(void *context, KernelTask *task, _Atomic uint32_t *word, uint32_t seen, int64_t deadline_ns) {
+    (void)task, (void)deadline_ns;
+    KernelProcessTable *table = context;
+    return table->host->wait(table->context, NULL, word, seen);
+}
+
+// The stop asked once (refactor/35-exec-phases.md, section 4): answers the tracer's requests
+// queued so far; 0 once the tracer has restarted the thread or let it go (it is no longer
+// stopped), else 1 with in *wait what to wait for before it asks again. A change of either is
+// made under the table's lock, then `wake` changes, so the look after `seen` is read sees it.
+// A SIGKILL ends the process meanwhile (its default action is the host's, at once).
+static int hold_stopped(Stop *stop, KernelProcessTable *table, KernelPtraceRecord *trace, KernelHoldWait *wait) {
+    for (;;) {
+        uint32_t seen = atomic_load_explicit(&trace->wake, memory_order_acquire);
+        if (!__atomic_load_n(&trace->stopped, __ATOMIC_ACQUIRE)) return 0;
         KernelPtraceRequest request;
         if (kernel_ptable_ptrace_asked(table, trace, &request)) {
             answer(stop, &request);
             kernel_ptable_ptrace_answer(table, trace, &request);
             continue;
         }
-        if (!table->host || !table->host->wait) break;
-        table->host->wait(table->context, NULL, &trace->wake, seen);
-        seen = atomic_load_explicit(&trace->wake, memory_order_acquire);
+        if (!table->host || !table->host->wait) return 0;
+        *wait = (KernelHoldWait){.wait = wait_wake, .context = table, .word = &trace->wake, .seen = seen,
+                                 .deadline_ns = -1};
+        return 1;
     }
+}
+
+// Sleeps in place until the tracer restarts the thread or lets it go, answering its requests
+// meanwhile, with its locks let go of while it sleeps (KernelProcessTableHost.wait).
+static void stay_stopped(Stop *stop, KernelProcessTable *table, KernelPtraceRecord *trace) {
+    KernelTask *current = kernel_current;
+    kernel_current = stop->task;
+    KernelHoldWait wait;
+    while (hold_stopped(stop, table, trace, &wait)) kernel_hold_wait(stop->task, &wait);
     kernel_current = current;
 }
 
@@ -228,10 +247,10 @@ int kernel_ptrace_signal(KernelTask *task, struct GuestContext *regs, int64_t sy
     KernelProcessTable *table;
     KernelPtraceRecord *trace = trace_of(task, &table);
     if (!trace || signal == LINUX_SIGKILL || !__atomic_load_n(&trace->tracer, __ATOMIC_ACQUIRE)) return signal;
-    uint32_t seen;
+    uint32_t seen; // hold_stopped reads `wake` again before each look
     if (!kernel_ptable_ptrace_stop(table, task->tid, (signal << 8) | 0x7f, info, 0, &seen)) return signal;
     Stop stop = {.task = task, .regs = regs, .syscall = syscall};
-    stay_stopped(&stop, table, trace, seen);
+    stay_stopped(&stop, table, trace);
     // As Linux's ptrace_signal: the signal the restart passes on; another than the one that stopped
     // it comes from the tracer, unless the tracer gave its siginfo (PTRACE_SETSIGINFO).
     int resume = __atomic_load_n(&trace->resume, __ATOMIC_ACQUIRE);

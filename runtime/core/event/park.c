@@ -106,6 +106,10 @@ int64_t kernel_park_hold_word_killable(KernelTask *task, KernelParkWordWait wait
     return hold_word(task, wait_word, context, word, seen, deadline_ns);
 }
 
+void kernel_hold_wait(KernelTask *task, const KernelHoldWait *wait) {
+    wait->wait(wait->context, task, wait->word, wait->seen, wait->deadline_ns);
+}
+
 int64_t kernel_park_fixed(KernelTask *task, int64_t end) {
     KernelPark *park = &task->park;
     if (park->redo && park->has_timeout) return park->timeout_ns;

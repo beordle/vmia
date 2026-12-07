@@ -18,6 +18,7 @@
 // Callers serialize all but kernel_signal_post with the process's SIGNAL locks. Members sharing
 // dispositions use the same locks.
 
+#include "core/event/park.h"
 #include "core/instance/process_table.h"
 #include "core/task/task.h"
 
@@ -203,8 +204,17 @@ void kernel_signal_thaw(KernelProcess *process);
 // continues with (`regs`), before the host lets go of the call's locks (kernel_lock_release).
 // Returns at once when the process is not freezing; otherwise it takes the SIGNAL class's locks,
 // parks, and returns once the process thaws, with the locks dropped meanwhile
-// (HostThread.wait_signal) and `regs` in task->regs for the snapshot.
+// (HostThread.wait_signal) and `regs` in task->regs for the snapshot. A stop signal's stop
+// (job control) parks the same way until SIGCONT.
 void kernel_signal_park(KernelTask *task, GuestContext *regs);
+// The same stop asked once (refactor/35-exec-phases.md, section 4), for a host that does not
+// sleep in place: 0 when the thread goes on (it is not held, or no longer); 1 when it stays
+// parked, with in *wait what to wait for (core/event/park.h, kernel_hold_wait) before it asks
+// again with the same `regs`. The first call that returns 1 takes the SIGNAL class's locks, as
+// kernel_signal_park; the wait is to let go of them (HostThread.wait_signal lets go of what
+// kernel_current holds) and the host releases them after the 0 (kernel_lock_release).
+// kernel_signal_park is this in a loop.
+int kernel_signal_hold(KernelTask *task, GuestContext *regs, KernelHoldWait *wait);
 
 // rt_sigreturn: the registers as the signal frame at the stack pointer saved them, with the mask
 // and alternate stack it saved. Returns what the interrupted code's result register held.
