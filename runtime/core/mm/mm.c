@@ -799,6 +799,56 @@ int mm_advise(const MmSpace *space, uint64_t start, uint64_t length, uint64_t ad
                        advice == MADV_DONTFORK || advice == MADV_WIPEONFORK ? flag : 0);
 }
 
+// The mapping at `at` (a region, or the stack, private anonymous memory): its permissions and
+// where it ends. 0 where nothing is mapped.
+static int mapping_at(const GuestMemory *memory, uint64_t at, unsigned *permissions, uint64_t *end) {
+    size_t index;
+    GuestRegion region;
+    if (mm_find_region(memory, at, &index)) {
+        region = memory->regions[index];
+    } else if (memory->stack.size && at - memory->stack.start.value < memory->stack.size) {
+        region = memory->stack;
+        region.permissions |= GUEST_ANONYMOUS;
+    } else {
+        return 0;
+    }
+    *permissions = region.permissions;
+    *end = region.start.value + region.size;
+    return 1;
+}
+
+int mm_advise_discarding(const MmSpace *space, uint64_t start, uint64_t size, uint64_t advice, MmDiscard discard,
+                         void *context) {
+    if (advice != MADV_DONTNEED && advice != MADV_DONTNEED_LOCKED && advice != MADV_FREE && advice != MADV_REMOVE)
+        return 0; // advice only
+    const GuestMemory *memory = space->memory;
+    uint64_t end = start + size;
+    // What Linux refuses, it refuses before it discards anything here.
+    for (uint64_t at = start, to; at < end; at = to) {
+        unsigned permissions;
+        if (!mapping_at(memory, at, &permissions, &to)) return -LINUX_ENOMEM;
+        int shared = (permissions & GUEST_SHARED) != 0;
+        // MADV_FREE takes private anonymous memory only. MADV_REMOVE frees the pages of a file a
+        // mapping may write: none of private anonymous memory (EINVAL) or of a private or read-only
+        // file mapping (EACCES), and a shared object's this host cannot (punching a hole).
+        if (advice == MADV_FREE && (shared || !(permissions & GUEST_ANONYMOUS))) return -LINUX_EINVAL;
+        if (advice == MADV_REMOVE) {
+            if (!shared) return permissions & GUEST_ANONYMOUS ? -LINUX_EINVAL : -LINUX_EACCES;
+            return permissions & GUEST_SHARED_NO_WRITE ? -LINUX_EACCES : -LINUX_EOPNOTSUPP;
+        }
+    }
+    for (uint64_t at = start, to; at < end; at = to) {
+        unsigned permissions = 0;
+        if (!mapping_at(memory, at, &permissions, &to)) return -LINUX_ENOMEM; // as the first pass found
+        if (to > end) to = end;
+        if (permissions & GUEST_SHARED) continue; // the shared object's pages stay what it holds
+        int error = discard(space, at, to - at, permissions & GUEST_ANONYMOUS ? MM_DISCARD_ANONYMOUS : MM_DISCARD_FILE,
+                            mm_host_access(permissions), context);
+        if (error) return error;
+    }
+    return 0;
+}
+
 int mm_sync(const MmSpace *space, uint64_t start, uint64_t length, uint64_t flags) {
     enum { MS_ASYNC = 1, MS_INVALIDATE = 2, MS_SYNC = 4 };
     const GuestMemory *memory = space->memory;
