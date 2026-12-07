@@ -280,6 +280,7 @@ arch/x86_64/window.c
 # their guest architecture: a process of an instance, whose files the instance's service holds (the
 # launcher's, or a thread of the worker's own where the host creates no process).
 [darwin-guest]
+host/darwin/host_abilities.c
 host/darwin/window_memory.c
 host/darwin/guest_advice.c
 host/darwin/darwin_guest.c

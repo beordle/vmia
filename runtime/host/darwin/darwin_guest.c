@@ -13,6 +13,7 @@
 #include "../posix/usage.h"
 #include "guest_futex.h"
 #include "guest_services.h"
+#include "host_abilities.h"
 #include "instance_jobs.h"
 #include "instance_shared.h"
 #include "proxy_fs.h"
@@ -420,6 +421,12 @@ static void route_signal(int signal, HostSignalRoute route) {
 // was to stop it. Async-signal-safe.
 static void default_action(int signal) {
     int host = darwin_linux_to_darwin_sig(signal);
+    if (!darwin_host_abilities()->owns_process) {
+        // The host process is not the instance's (an app's): the instance ends with the signal, and
+        // a stop stops nothing, as nothing outside the instance waits for it.
+        if (signal >= 19 && signal <= 22) return; // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU
+        darwin_host_end(128 + signal);
+    }
     if (!host) _exit(128 + signal);
     struct sigaction action = {.sa_handler = SIG_DFL}, previous;
     sigemptyset(&action.sa_mask);
@@ -1093,6 +1100,10 @@ static int watch_host_child(pid_t host, int32_t guest, uint64_t identity) {
 // once it is set up) and the engine's state made one a fork can copy. In the child, the kqueue
 // and the watches are the parent's: it has no host children.
 static pid_t fork_host_child(sigset_t *mask) {
+    if (!darwin_host_abilities()->create_processes) {
+        errno = ENOSYS;
+        return -1;
+    }
     sigset_t all;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, mask);
@@ -1622,6 +1633,9 @@ static int prepare_fork_poll_descriptions(GuestFdTable *files) {
 // inherits, registers it with the supervisor, which watches its end, and only then lets it go on:
 // the child waits for that before it takes the pid (kernel_process_forked).
 static int64_t fork_guest(KernelTask *caller, const uint64_t args[6]) {
+    // A host that creates no process runs every guest process in this one (darwin_guest_set_inprocess),
+    // and never comes here; without that, it has no fork to give.
+    if (!darwin_host_abilities()->create_processes) return -LINUX_ENOSYS;
     uint64_t flags = args[0];
     int32_t pid = (int32_t)args[5];
     KernelProcessTable *table = &shared_instance.processes;
@@ -1723,6 +1737,7 @@ static void become_inline_exec_worker(KernelTask *caller, int32_t guest) {
 // The guest has resolved execve in its old image. A native child waits behind
 // a gate while the parent binds the existing guest PID to its host PID.
 static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *installed) {
+    if (!darwin_host_abilities()->create_processes) return -LINUX_ENOSYS; // as fork_guest
     int32_t guest = caller->process->pid;
     int error = prepare_fork_poll_descriptions(files->table);
     if (error) return error;
