@@ -2,6 +2,7 @@
 #include "core/net/socket.h"
 #include "core/errno_map.h"
 #include "core/event/kernel_lock.h"
+#include "core/event/park.h"
 #include "core/fd/file_io.h"
 #include "core/fs/tmpfs.h"
 #include "core/instance/instance.h"
@@ -5374,6 +5375,8 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
     }
 }
 
+static void release_parked_file(void *file) { guest_file_release(file); }
+
 // The instance's AF_UNIX sockets (core/net/unix_socket.h).
 static KernelUnix *unix_sockets(void) { return kernel_current->process->instance->unix_sockets; }
 
@@ -5430,42 +5433,63 @@ static int socket_batch_entry(const GuestSockets *sockets, const GuestFdResource
     return guest_copy_out(sockets->memory, length_address, &length, sizeof(length));
 }
 
+// A batch parks where one of its messages waits (an AF_UNIX socket's, core/net/unix_socket.c):
+// the messages before it are done for good, and the run again goes on with the one that waited
+// (kernel_park_parts), as Linux's batch goes on from the message its wait was in. A message that
+// begins after another ended is a part of its own (kernel_park_part): its waits are a first run's.
+static uint32_t batch_resumed(int64_t *started) {
+    KernelTask *task = kernel_current;
+    if (task && kernel_park_may(task)) return kernel_park_parts(task, started);
+    if (started) *started = kernel_clock_monotonic_ns();
+    return 0;
+}
+
+static void batch_next(uint32_t index, uint32_t first) {
+    KernelTask *task = kernel_current;
+    if (index > first && task && kernel_park_may(task)) kernel_park_part(task, index);
+}
+
 static int64_t send_socket_batch(const GuestSockets *sockets, const GuestFdResource *resource, const uint64_t args[6]) {
     int error = socket_batch_check(resource, 1);
     if (error) return error;
     uint32_t count = (uint32_t)args[2];
     if (count > GUEST_SOCKET_IOV_MAX) count = GUEST_SOCKET_IOV_MAX;
-    uint32_t sent = 0;
+    uint32_t first = batch_resumed(NULL), sent = first;
     while (sent < count) {
         SocketMessageInfo info = {0};
+        batch_next(sent, first);
         error = socket_batch_entry(sockets, resource, GUEST_SENDMSG, args, sent, (uint32_t)args[3], &info);
         if (error) break;
         ++sent;
         if (info.short_send) break;
     }
+    if (error == KERNEL_PARK) return KERNEL_PARK;
     return sent ? (int64_t)sent : error;
 }
 
 static int64_t receive_socket_batch(const GuestSockets *sockets, const GuestFdResource *resource,
-                                    const uint64_t args[6], KernelTimespec timeout, int64_t started) {
+                                    const uint64_t args[6], KernelTimespec timeout) {
     int result = socket_batch_check(resource, 0);
     if (result) return result;
     const KernelFileOps *ops = resource->ops;
     uint32_t flags = (uint32_t)args[3];
-    if (!(flags & LINUX_MSG_ERRQUEUE)) {
+    int64_t started;
+    uint32_t first = batch_resumed(&started), received = first;
+    if (!first && !(flags & LINUX_MSG_ERRQUEUE)) {
         int pending = ops->socket_error(resource->metadata, 0);
         if (pending) return pending > 0 ? -pending : pending;
     }
 
-    uint32_t capacity = (uint32_t)args[2], received = 0;
+    uint32_t capacity = (uint32_t)args[2];
     KernelTimespec remaining = timeout;
     while (received < capacity) {
         SocketMessageInfo info = {0};
+        if (received && (flags & LINUX_MSG_WAITFORONE)) flags |= LINUX_MSG_DONTWAIT;
+        batch_next(received, first);
         result = socket_batch_entry(sockets, resource, GUEST_RECVMSG, args, received,
                                     flags & ~(uint32_t)LINUX_MSG_WAITFORONE, &info);
         if (result) break;
         ++received;
-        if (flags & LINUX_MSG_WAITFORONE) flags |= LINUX_MSG_DONTWAIT;
         // Linux checks the deadline between messages, after counting a successful receive.
         if (args[4]) {
             remaining = batch_time_left(timeout, started);
@@ -5473,6 +5497,7 @@ static int64_t receive_socket_batch(const GuestSockets *sockets, const GuestFdRe
         }
         if (info.received_flags & LINUX_MSG_OOB) break;
     }
+    if (result == KERNEL_PARK) return KERNEL_PARK;
     if (!received) return result;
     if (result < 0 && result != -LINUX_EAGAIN) ops->socket_error(resource->metadata, (int)-result);
     if (args[4] && guest_copy_out(sockets->memory, args[4], &remaining, sizeof(remaining))) return -LINUX_EFAULT;
@@ -5489,7 +5514,6 @@ int64_t guest_socket_operation(const GuestSockets *sockets, GuestOperation op, c
     }
     if (op == GUEST_SOCKETPAIR) return local ? kernel_unix_socketpair(sockets, local, args) : -LINUX_EAFNOSUPPORT;
     KernelTimespec timeout = {0};
-    int64_t started = 0;
     if ((op == GUEST_RECVMMSG || op == GUEST_SENDMMSG) && ((uint32_t)args[3] & UINT32_C(0x80000000)))
         return -LINUX_EINVAL; // MSG_CMSG_COMPAT
     if (op == GUEST_RECVMMSG) {
@@ -5497,7 +5521,6 @@ int64_t guest_socket_operation(const GuestSockets *sockets, GuestOperation op, c
             int error = read_value(sockets, args[4], &timeout, sizeof(timeout));
             if (error) return error;
             if (timeout.sec < 0 || timeout.nsec < 0 || timeout.nsec >= INT64_C(1000000000)) return -LINUX_EINVAL;
-            started = kernel_clock_monotonic_ns();
         }
     }
     // Under KSYS_LOCK_FILE for the calls that move data or look at the socket (core/syscall_table.c):
@@ -5507,7 +5530,7 @@ int64_t guest_socket_operation(const GuestSockets *sockets, GuestOperation op, c
     int64_t result = guest_fd_use(sockets->files, (int)(uint32_t)args[0], &file);
     if (result) return result;
     GuestFdResource resource = *guest_file_resource(file);
-    if (op == GUEST_RECVMMSG) result = receive_socket_batch(sockets, &resource, args, timeout, started);
+    if (op == GUEST_RECVMMSG) result = receive_socket_batch(sockets, &resource, args, timeout);
     else if (op == GUEST_SENDMMSG) result = send_socket_batch(sockets, &resource, args);
     else if (guest_socket_resource(resource)) {
         SocketObject *socket = resource.metadata;
@@ -5539,6 +5562,12 @@ int64_t guest_socket_operation(const GuestSockets *sockets, GuestOperation op, c
     else if (resource.ops && resource.ops->socket_call) // the file takes the call whole
         result = resource.ops->socket_call(resource.metadata, sockets, op, args);
     else result = kernel_socket_op(sockets, resource, op, args, NULL);
+    // A call that parks on the socket's queue (an AF_UNIX one's) keeps its open file until it runs
+    // again, whatever a close beside it does (core/event/park.h), as read and write do.
+    if (result == KERNEL_PARK) {
+        int error = kernel_park_keep(kernel_current, guest_file_retain(file), release_parked_file, NULL);
+        if (error) result = error;
+    }
     guest_file_release(file);
     return result;
 }

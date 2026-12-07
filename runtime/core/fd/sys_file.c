@@ -1327,8 +1327,12 @@ static int64_t sys_truncate(KernelFiles *files, const GuestMemory *memory, const
     kernel_path_release(&path);
     if (error) return error;
     const GuestFdResource *resource = kernel_opened_resource(&opened);
-    // vfs_truncate breaks leases as an open for writing does (without O_NONBLOCK: it waits).
+    // vfs_truncate breaks leases as an open for writing does (without O_NONBLOCK: it waits). It has
+    // changed nothing yet, so the wait parks (core/event/park.h): the file opened here goes, and
+    // the call runs again from the start, the breaks it started still started.
+    int was_open = kernel_park_open(kernel_current);
     error = kernel_lease_break(kernel_current, resource, KOPEN_WRONLY);
+    kernel_park_close(kernel_current, was_open);
     if (!error)
         error = resource->ops && resource->ops->ftruncate ? resource->ops->ftruncate(resource->metadata, (int64_t)args[1])
                                                           : -LINUX_EINVAL;
