@@ -222,3 +222,17 @@
 - 没有 placeholder 调用时（`MapViewOfFileEx` 的退路），映射和重置单元格之间地址可能被别的线程占掉：那个进程就不共享，或那个银行没有单元格。
 - 每个共享的进程多 32 MiB 的 commit（单元格视图），外加在自己的视图上提交 32 MiB 的索引。
 - 连续 execve 只共享约三分之一（见上）。
+
+## 12. 一个宿主进程里的多个引擎：视图（Linux，窗口模式）
+
+窗口模式的进程内 fork 和 execve（22-single-process.md 第 15 节）让一个宿主进程里有多个 guest 进程、各有自己的引擎空间。共享银行的头和单元格是"本进程的"，在每个宿主进程里同一地址，所以原来只有宿主进程打开的第一个引擎空间能用（`shared_banks_take`），其余的从零翻译：fork 出的子 shell 重新翻译父进程翻译过的 shell 代码，exec 出的 busybox 也从零翻译（第 15.8 节的测量里约 2 ms 一次）。
+
+做法：每个引擎空间都加入实例共享的银行，第一个以外的用一个**视图**。
+
+- **视图**（`X86SharedBanks.view`；`host/linux/shadow_x86_64.c` 的 `shared_view_make`）：同一组银行在另一个地址再映射一次，布局与 `base` 处相同：每个银行的头是这个引擎自己的（一个 `CodeBank`，像 `base` 处的头），代码是同一个 memfd（`vmia-code`）的只读执行映射，单元格是模板 memfd（`vmia-cells`）的私有映射。宿主为此留着两个 memfd。视图放在 `base` 处的银行之后（每个 512 MiB，与私有银行和库代码一样在 rel32 之内），放不下时放在任何地方。引擎空间不释放，关掉后给下一个进程复用（f4deec2），视图跟着它；一个宿主进程最多 128 个。写共享代码经同一个可写视图（`shared_code` 认得所有视图），所以链接和学习对每个视图同时生效。
+- **地址无关的代码**（`X86TranslateRequest.position_independent`）：同一份字节要在每个视图里跑，代码里就不能有绝对的宿主地址。按 `base` 翻译（`block_request` 的 `share_shift`：请求里的每个地址都换成 `base` 处的），rel32 和 RIP 相对的偏移与在视图里翻译时相同；剩下的绝对地址改成 RIP 相对：内联点的学习桩和命中桩取 A、B 两处跳转的地址、系统调用桩取跳板桩的地址都用 `lea [rip + ...]`；窗口里保留宿主 disp32 的 guest RIP 相对操作数（LEA，以及不访存的提示指令）用远形式，guest 地址写成绝对的。块头里入口的地址仍是 `base` 处的，引擎读它的两处（`block_entry`、`learn_site_in` 判断 B 是否连着块）用 `header_entry` 换算。单元格模板里的空块头是 `base` 处头的（每个宿主进程都有）。窗口模式翻译的代码按 GS（窗口基址或分块的 delta 表）寻址 guest 内存、按 FS 找线程状态，与窗口的基址无关，本来就可以跨窗口共用。
+- **指纹**：`position_independent`（窗口模式为 1；`X86_SHARE_FORMAT` 升到 2），两种代码不会混用。只在窗口模式下给视图：普通模式的代码不是地址无关的，引擎遇到普通模式的视图就不共享（`share_start`）。`tests/arch/x86_64/test_position_independent.c` 把 4 万个随机块按相距 512 MiB 和约 45 TiB 的两个银行地址各翻译一次：除块头的入口地址外逐字节相同；不开这个选项时有 4254 个不同。`test_digest` 不变。
+- **fork 的子进程**（`x86_shadow_fork_space`，Linux 的 `LinuxEngine.fork` 在子进程第一个线程之前调用）：子进程的内存刚从父进程拷来，父进程关于它的记录对子进程同样成立，所以照抄：可以共享的区域（`ShareRecord`，加入了的、拒绝了的）、映像是否还没扫描、指纹编号。块不抄：父进程的共享块就在索引里，子进程查到一个采用一个（每个约 1–2 µs）；全部预先登记要约 450 ns 一个，busybox sh 的 1600 个是 0.7 ms，而子 shell 在退出或 exec 之前只跑几百个。**父进程已经退出共享（或根本没有共享）时，子进程也不共享，直到它的下一个程序**：父进程可能改过映像的代码（`mprotect` 加写入），子进程的内存里是改过的字节，区域表却仍说那是映像；子进程若重新扫描映像，就会采用索引里按原来的字节做的翻译（`share_fork patch` 复现过这个错误）。统计像宿主 fork 一样从父进程的计数开始，`x86_shadow_rebind` 给下一个进程清零。
+- 私有翻译（JIT、可写页上的代码）仍各进程自己翻译：私有银行里的代码按私有银行的地址翻译，查找表、单元格都是引擎自己的，搬不过去。
+
+测试：`tests/linux/share_fork.c`（原生、普通模式、分块和线性窗口的进程内 fork、窗口加宿主 fork）：fork 前后打补丁的映像（子进程各自跑自己内存里的代码，包括孙进程）、父子同时反复改写自己的 JIT 代码、父子在同一地址轮流映射两个不同的代码文件、同一地址的两个不同静态程序轮流和同时运行；`tests/linux/share.c` 的 adopt、hazard、patch、reload、fixed、rejoin、forkspace、fault、linked 在窗口模式（进程内）再跑一遍（`shadow-share-window-*`），统计照第 10 节的条件检查。
