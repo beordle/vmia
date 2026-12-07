@@ -208,7 +208,7 @@ static void end_guest_thread(KernelTask *current, int status) {
     kernel_task_exit(current);
     darwin_signal_mailbox_exit(process.pid, current->tid, status);
     kernel_task_unlink(current);
-    kernel_seccomp_clear(current);
+    kernel_task_release(current);
 }
 
 static void *start_thread(void *argument) {
@@ -250,7 +250,7 @@ static int64_t clone_thread(KernelTask *current, const uint64_t args[6]) {
     if (args[0] & KERNEL_CLONE_SETTLS) thread->state.fs_base = args[4];
     int error = darwin_signal_mailbox_add(&thread->task, guest_session, guest_group);
     if (error) {
-        kernel_seccomp_clear(&thread->task);
+        kernel_task_release(&thread->task);
         free(thread);
         return error;
     }
@@ -259,7 +259,7 @@ static int64_t clone_thread(KernelTask *current, const uint64_t args[6]) {
     if (error) {
         darwin_signal_mailbox_remove(process.pid, tid);
         kernel_task_unlink(&thread->task);
-        kernel_seccomp_clear(&thread->task);
+        kernel_task_release(&thread->task);
         free(thread);
         return -linux_errno_from_posix(error);
     }

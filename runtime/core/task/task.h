@@ -178,6 +178,14 @@ typedef struct KernelTask {
     KernelPerfTask perf;
     _Atomic unsigned seccomp_sync_nnp;
     LinuxSignalfdSiginfo seccomp_trap;
+    // The buffer the thread's reads and writes copy through (core/fd/file_io.c), kept from one
+    // call to the next, `transfer_capacity` bytes; `transfer_busy` while a call uses it. The task
+    // owns it, not the call: a thread that another forks away from (it is not in the child) leaves
+    // no block that only its stack frame knew of. Only the thread itself uses it;
+    // kernel_task_release frees it.
+    void *transfer_buffer;
+    size_t transfer_capacity;
+    int transfer_busy;
 } KernelTask;
 
 // Pending signals for this thread or its process that the thread does not block.

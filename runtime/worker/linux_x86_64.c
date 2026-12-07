@@ -561,7 +561,7 @@ static void *thread_main(void *argument) {
     // or the one a snapshot recorded for it (restore_thread names no host thread).
     if (thread->task.comm[0]) prctl(PR_SET_NAME, thread->task.comm, 0, 0, 0);
     run_thread(thread, NULL, start);
-    kernel_seccomp_clear(&thread->task);
+    kernel_task_release(&thread->task);
     free(thread);
     return NULL;
 }
@@ -582,7 +582,7 @@ static int64_t clone_thread(LinuxGuestThread *parent, const uint64_t args[6]) {
     child->guest.task = &child->task;
     int error = worker.engine->clone(parent, &child->guest, request.stack);
     if (error) {
-        kernel_seccomp_clear(&child->task);
+        kernel_task_release(&child->task);
         free(child);
         return error;
     }
@@ -606,7 +606,7 @@ static int64_t start_thread(WorkerThread *child) {
     }
     if (error) {
         worker.engine->detach(&child->guest);
-        kernel_seccomp_clear(&child->task);
+        kernel_task_release(&child->task);
         free(child);
         return error;
     }
@@ -737,7 +737,7 @@ static void release_vfork_chain(void *saved, KernelVforkChild *child) {
 // In a fork child: the parent's other threads are not in this process (Linux's fork copies the
 // calling thread alone). What the worker and the engine kept for them goes, as their own host
 // threads would have let it go as they ended (thread_main); the main thread's record is the
-// worker's own (worker.main_thread). After kernel_seccomp_after_fork, which lets go of their
+// worker's own (worker.main_thread). After kernel_seccomp_after_fork, which has let go of their
 // filters; the process's list keeps only `task`, when it is on it (a vfork child's is not).
 static void forget_other_threads(KernelTask *task) {
     KernelTask *other = worker.process.tasks;
@@ -751,6 +751,7 @@ static void forget_other_threads(KernelTask *task) {
         }
         WorkerThread *thread = task_thread(other);
         worker.engine->forget(&thread->guest);
+        kernel_task_release(other);
         if (thread != &worker.main_thread) free(thread);
     }
 }
@@ -1703,5 +1704,6 @@ int main(int argc, char **argv) {
 
     run_thread(&worker.main_thread, &program, NULL);
     // The main thread ended and others go on: the process ends with the last of them.
+    kernel_task_release(&worker.main_thread.task);
     pthread_exit(NULL);
 }
