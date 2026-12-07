@@ -24,7 +24,7 @@
 # C  Windows x64 worker links (zig)
 # D  Windows ARM64 worker links (zig)
 # G  macOS worker and launcher link (zig; unsigned, catches missing symbols)
-# E  core/ unit tests build and pass (host C compiler)
+# E  core/ unit tests and the command line's (tests/cli) build and pass (host C compiler)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
 # X  x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
 #    Linux host, skipped on other machines); with qemu-aarch64, aarch64 guest code translated by
@@ -106,6 +106,7 @@ tests/elf-runtime/suite.py          U
 tests/elf-runtime/*                 -
 tests/perf/*                        -
 tests/apps/*                        -
+runtime/cli/command.*               E
 runtime/cli/*                       -
 runtime/tools/macos-sdk-stubs/*     BG
 runtime/tools/wine_smoke.sh         S
@@ -135,6 +136,7 @@ runtime/worker/darwin_*             BG
 runtime/build.sh                    BG
 runtime/display/*                   B
 tests/core/*                        EX
+tests/cli/*                         E
 tests/arch/*                        X
 tests/windows/*                     WS
 tests/linux/net.c                   LN
@@ -350,7 +352,11 @@ check_D() {
 
 check_E() {
     if [ -x "$runtime/../tests/core/run.sh" ] || [ -f "$runtime/../tests/core/run.sh" ]; then
-        if CC="$cc" sh "$runtime/../tests/core/run.sh" "$out/E"; then pass E; else fail E "core unit tests"; fi
+        if CC="$cc" sh "$runtime/../tests/core/run.sh" "$out/E" && CC="$cc" sh "$runtime/../tests/cli/run.sh" "$out/E/cli"; then
+            pass E
+        else
+            fail E "core and command line unit tests"
+        fi
     else
         fail E "tests/core/run.sh is missing"
     fi

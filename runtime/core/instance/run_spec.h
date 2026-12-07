@@ -1,0 +1,116 @@
+#ifndef ELF_RUNTIME_CORE_INSTANCE_RUN_SPEC_H
+#define ELF_RUNTIME_CORE_INSTANCE_RUN_SPEC_H
+
+// What one instance is started with (refactor/31-cli.md): the result of the one command line
+// (cli/command.h), the same on every host. A host starts an instance from it and reads nothing
+// else: no environment variable, no second set of options.
+//
+// It holds the settings as the user wrote them where a part of the runtime owns their syntax
+// (the egress setting, the DNS rules, the CPU baseline, the instruction policy, the identity):
+// that part parses them when the instance starts, and reports what is wrong with them.
+//
+// The strings are not the specification's: they point into the command line, or wherever the
+// one that filled it in keeps them. The arrays are its own (run_spec_free).
+
+#include <stdbool.h>
+#include <stddef.h>
+
+// What the guest's root file system is.
+typedef enum {
+    RUN_ROOT_HOST,      // the host's own root (a Linux host only)
+    RUN_ROOT_DIRECTORY, // a host directory (--root)
+    RUN_ROOT_IMAGE,     // an image by name, or the one the executable carries when the name is NULL
+} RunRootKind;
+
+// What path resolution may keep of a host directory's names (core/fs/dcache.h).
+typedef enum {
+    RUN_CACHE_DEFAULT,    // the host's choice: trust for a directory the instance owns
+    RUN_CACHE_TRUST,      // nothing outside the instance changes it while the instance runs
+    RUN_CACHE_REVALIDATE, // each name the cache knows is checked against the host
+    RUN_CACHE_NONE,
+} RunCache;
+
+// A host directory in the guest.
+typedef struct {
+    const char *host;
+    const char *guest; // an absolute guest path; "/" for the root
+    bool read_only;
+    bool immutable; // nothing changes it while the instance runs, the instance included: read-only
+    RunCache cache;
+} RunMount;
+
+typedef struct {
+    const char *host;  // the host's name for the port, such as COM7 or /dev/cu.usbserial-1
+    const char *guest; // the guest's device node, such as /dev/ttyUSB0
+} RunSerial;
+
+typedef struct {
+    const char **items;
+    size_t count;
+} RunStrings;
+
+typedef struct {
+    // The name other commands find the instance by (vmia exec, snapshot, stop); NULL for an
+    // instance that only its own caller can reach.
+    const char *name;
+
+    RunRootKind root_kind;
+    RunMount root;     // root_kind RUN_ROOT_DIRECTORY: .host is the directory, .guest "/"
+    const char *image; // root_kind RUN_ROOT_IMAGE
+    const char *upper; // a host directory that takes what the guest changes of the root, or NULL
+    RunMount *mounts;
+    size_t mount_count;
+
+    // The program and its arguments. Empty for a restore, and for the image's default command.
+    RunStrings argv;
+    const char *cwd; // the guest's working directory, or NULL for the default
+    // "NAME=VALUE" sets a variable; "NAME" passes the caller's on, when it has one.
+    RunStrings env;
+    bool env_host;        // the guest starts with the caller's whole environment
+    const char *user;     // UID[:GID], or NULL
+    bool allow_setuid;    // execve honors set-ID bits
+    const char *platform; // linux/amd64 or linux/arm64, or NULL for the host's
+
+    // The CPU the guest is shown: a baseline's name, "host" for the host's own, or NULL for the
+    // default, which is the host's own for an instance without a name and the architecture's
+    // portable baseline for one with a name (so that it can be snapshot and resumed elsewhere).
+    const char *cpu;
+    const char *insn_policy;
+
+    const char *egress; // where the guest's network traffic goes, or NULL for direct
+    const char *dns;    // the DNS rules, or NULL for the egress setting's default
+    RunStrings publish; // [ADDRESS:]HOST_PORT:GUEST_PORT[/tcp|/udp]
+
+    bool interactive; // the guest reads the caller's standard input
+    bool tty;         // the guest gets a terminal
+    bool detach;      // the command returns once the instance runs
+    bool remove;      // the instance's writable layer goes when it ends
+
+    const char *gui; // NULL without a display; "" or the display's settings with one
+    bool audio;
+    RunSerial *serials;
+    size_t serial_count;
+    const char *sandbox; // the host's sandbox for the workers, or NULL for the host's default
+
+    const char *trace; // system call trace categories, or NULL; "" for all
+    RunStrings debug;  // "KEY" or "KEY=VALUE" (core/util/debug_options.h)
+
+    // A restore: the snapshot to go on from, in place of a program.
+    const char *restore;
+    RunStrings remap; // guest mount points taken from this specification whatever the snapshot recorded
+    bool same_cpu;    // the snapshot may only resume on a CPU like the one it was taken on
+} RunSpec;
+
+// Appends to an array of the specification. Return 0, or -1 when memory runs out.
+int run_strings_add(RunStrings *strings, const char *item);
+int run_spec_add_mount(RunSpec *spec, const RunMount *mount);
+int run_spec_add_serial(RunSpec *spec, const RunSerial *serial);
+
+// The CPU setting that holds: spec->cpu, or the default for it (see RunSpec.cpu) given the
+// architecture's portable baseline. NULL stands for the host's own CPU.
+const char *run_spec_cpu(const RunSpec *spec, const char *portable_baseline);
+
+// Releases the specification's arrays, and leaves it empty.
+void run_spec_free(RunSpec *spec);
+
+#endif

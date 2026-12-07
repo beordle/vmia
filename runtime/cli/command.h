@@ -1,0 +1,69 @@
+#ifndef VMIA_CLI_COMMAND_H
+#define VMIA_CLI_COMMAND_H
+
+// The one command line, `vmia`, the same on every host (refactor/31-cli.md, section 2). This is
+// its syntax alone: what the words are and where they go. It opens nothing and starts nothing, so
+// that every host parses a command the same way and a test needs no host. What a setting means
+// is its owner's to say when the instance starts (core/instance/run_spec.h).
+
+#include "core/instance/run_spec.h"
+
+typedef enum {
+    VMIA_HELP,
+    VMIA_RUN,      // also `vmia shell`, and `vmia` alone: see VmiaCommand.shell
+    VMIA_EXEC,     // one more process in a running instance
+    VMIA_PS,
+    VMIA_STOP,
+    VMIA_RM,
+    VMIA_SNAPSHOT, // a running instance into a file
+    VMIA_RESTORE,  // an instance from a snapshot
+    VMIA_COMPILE,  // an executable that carries a root file system or a snapshot
+    VMIA_IMAGES,
+    VMIA_PULL,
+    VMIA_IMPORT,
+    VMIA_COMMIT,
+    VMIA_DEVICE,
+} VmiaCommandKind;
+
+typedef struct {
+    VmiaCommandKind kind;
+
+    // run, restore: the whole specification. exec: the program, its environment, working
+    // directory, identity and standard streams.
+    RunSpec spec;
+    // run: the default environment, with its persistent home and packages (`vmia shell`).
+    bool shell;
+    // run, restore: `--debug help` asks for the list of debugging switches instead.
+    bool debug_help;
+
+    // exec, snapshot: the one instance. stop, rm: one or more.
+    RunStrings names;
+    bool all;   // ps -a
+    bool force; // rm -f
+
+    // snapshot: the file to write, and whether the instance ends once it is published.
+    // compile: the executable to write.
+    const char *output;
+    bool exit_after;
+
+    // compile: the executable to start from (NULL for the running one), and what it is to carry.
+    const char *template_path;
+    const char *rootfs;
+    const char *snapshot;
+
+    // images, pull, import, commit, device: their arguments, which they parse themselves.
+    RunStrings rest;
+} VmiaCommand;
+
+extern const char vmia_usage[];
+
+// Parses argv[1..argc-1] into *command, which the caller releases with vmia_command_free whatever
+// the result. Returns 0, or -1 with one line in `error` that says what is wrong.
+//
+// The command's strings point into argv, which must outlive it. A setting that holds several
+// parts (-v HOST:GUEST:ro) is cut in place: the function writes into argv's strings.
+int vmia_command_parse(int argc, char **argv, VmiaCommand *command, char *error, size_t error_size);
+
+void vmia_command_free(VmiaCommand *command);
+
+#endif
