@@ -386,7 +386,9 @@ strace 显示每个新线程在 `gettid` 和 `sigaltstack` 之间有约 221 µs 
 
 决定性的数字：Windows x64 只能用寄存器变体，`cpu.interp` +41%、`cpu.py-calls` +20%（`reg`）到 +60%（`regmask`），两轮测量一致；能用段前缀的 Linux 不需要窗口；Windows 上要省的 26–70 ms 每次 fork，20 加 worker 池能在不加每条指令代价的情况下拿到大部分。
 
-## 13. 实现现状：Linux x86-64 上的窗口实验（`ELFRUN_WINDOW=1`）
+## 13. 实现现状：Linux x86-64 上的窗口实验（`--debug window`）
+
+打开方式是调试开关 `vmia run --debug window=linear|chunked[:ARENA_GIB[:SHIFT]]`（`worker/linux_x86_64.c` 的 `init_memory`；起初是 `ELFRUN_WINDOW`、`ELFRUN_WINDOW_ARENA`、`ELFRUN_WINDOW_SHIFT` 三个环境变量，按 [31-cli.md](31-cli.md) 收成了开关）。`linear` 是第 13 节的线性窗口，`chunked` 是第 14 节的分块窗口，可以给 arena 的大小（GiB）和块大小（2 的幂，21 到 40）。已知：`linear` 跑 Alpine 的 musl busybox 是 SIGILL（glibc 的程序正常），改成开关前就是这样。
 
 目标变了：单进程最终是为 iOS arm64（不能 fork、不能建进程）准备的。先在 Linux x86-64 上把窗口这条路走通，验证的东西（契约、内存提供者、引擎边界、worker 的指针换算）大部分和架构无关，arm64 只换翻译器那一层。实现是实验性的、默认关闭，普通模式的翻译输出逐字节不变（`tests/arch/x86_64/test_digest.c`）。
 
