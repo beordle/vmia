@@ -517,7 +517,7 @@ static int shared_map(unsigned char *base, size_t count) {
 
 // The index of the instance's translations (KernelCodeShareArea), which the instance's memory holds
 // reserved (host/win32/broker.c): committed, in the process's view of it, by each process that
-// shares, as pipe buffers are (commit_pipe_payload). Committing pages another process committed
+// shares, as pipe buffers are (Instance.commit_reserved). Committing pages another process committed
 // keeps what they hold.
 static int shared_commit_index(void) {
     KernelCodeShareArea *index = &worker.instance.local.shared->code_share_area;

@@ -39,7 +39,7 @@ static KernelObjectId pipe_source(const KernelSharedFifos *store, const KernelSh
 static KernelPipeStorage pipe_storage(Instance *instance) {
     return (KernelPipeStorage){.bytes = instance->pipe_payloads->bytes, .occupied = instance->fifos->occupied,
                                .pages = KERNEL_PIPE_POOL_PAGES, .committed_bytes = &instance->fifos->committed_bytes,
-                               .commit = instance->commit_pipe_payload};
+                               .commit = instance->commit_reserved};
 }
 
 static int reserve_pages(KernelSharedFifos *store, uint32_t old_capacity, uint32_t new_capacity) {

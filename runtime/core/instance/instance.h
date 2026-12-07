@@ -182,8 +182,10 @@ struct Instance {
     KernelPerf *perf;
     const KernelFifoInodeOps *fifo_inodes;
     KernelPipePayloads *pipe_payloads;
-    // Optional host commitment of newly used pages in a reserved pipe payload.
-    int (*commit_pipe_payload)(void *bytes, size_t size);
+    // Optional: makes [bytes, bytes + size) of the instance's memory usable, where the host reserves
+    // the part after KernelInstanceShared.payloads and commits it as it is used (Windows): the pipe
+    // buffers, the transfer blocks (KernelTransferBlocks). Committing what is committed keeps it.
+    int (*commit_reserved)(void *bytes, size_t size);
     // signal_send (ARCHITECTURE.md) joins when its caller moves here: the macOS worker's signals
     // with its remote implementation.
 };
@@ -255,6 +257,9 @@ typedef struct {
     KernelChannelPayloads payloads;
     // Last so a Windows instance can commit everything before the pipe buffers at startup.
     KernelPipePayloads pipe_payloads;
+    // Transient too, reserved as the pipe buffers: the bytes of requests to another process
+    // (core/instance/process_table.h, KernelRemoteRequest), committed a block at a time.
+    KernelTransferBlocks transfers;
     // Host state, after the pipe buffers so that a Windows instance leaves it reserved, and commits
     // it only when its processes share translations: their index (core/instance/code_share.h).
     KernelCodeShareArea code_share_area;

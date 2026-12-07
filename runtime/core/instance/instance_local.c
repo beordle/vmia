@@ -107,6 +107,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     kernel_wake_init(&local->wake, &shared->wake, &local->processes, wake, context);
     local->processes.ring = ring_host;
     local->processes.ring_context = &local->wake;
+    local->processes.transfers = &shared->transfers;
     kernel_host_ready_init(&local->host_ready, &local->instance);
     kernel_unix_attach(&local->unix_sockets, &shared->unix_sockets, &shared->unix_data, &local->processes, &local->wake);
     local->unix_sockets.epoll_wake = &shared->events.changed;
