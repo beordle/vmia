@@ -4,6 +4,9 @@
 #include <fcntl.h>
 #include <string.h>
 #include <sys/socket.h>
+#ifdef __APPLE__
+#include <time.h>
+#endif
 #include <unistd.h>
 
 typedef union {
@@ -108,7 +111,17 @@ int ipc_call_fds(int socket, const void *request, size_t request_size, const int
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, reply)) return -1;
     int fds[IPC_FD_LIMIT] = {reply[1]};
     if (argument_count) memcpy(fds + 1, arguments, argument_count * sizeof(*arguments));
-    int error = ipc_send(socket, request, request_size, fds, argument_count + 1, 0) ? errno : 0;
+    int sent = ipc_send(socket, request, request_size, fds, argument_count + 1, 0);
+#ifdef __APPLE__
+    // A full AF_UNIX datagram peer queue can fail sendmsg with ENOBUFS even
+    // on a blocking socket. Retry before closing the unsent reply endpoint.
+    for (unsigned i = 0; sent < 0 && errno == ENOBUFS && i < 100; ++i) {
+        struct timespec delay = {.tv_nsec = i < 10 ? 1000000 : 10000000};
+        nanosleep(&delay, NULL);
+        sent = ipc_send(socket, request, request_size, fds, argument_count + 1, 0);
+    }
+#endif
+    int error = sent ? errno : 0;
     close(reply[1]);
     if (!error) {
         size_t count;
