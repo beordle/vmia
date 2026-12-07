@@ -33,6 +33,10 @@ typedef struct KernelProcess {
     // rt_sigreturn, sigaltstack, sigsuspend, pause and rt_sigpending.
     const struct GuestAbi *abi;
     const Host *host;
+    // The worker's calls for the process (core/guest.h): what core/ asks of it outside a system call
+    // that hands it one (a tracee serving its tracer, core/task/ptrace.c). A vfork child's are its
+    // own (kernel_vfork_host). NULL where the worker sets none: those requests fail (EIO).
+    const GuestHost *guest_host;
     // The instance whose process table has the process, and whose objects it shares.
     struct Instance *instance;
     // The address space as the kernel sees it. The host owns the mappings behind it and changes

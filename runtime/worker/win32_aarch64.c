@@ -600,7 +600,8 @@ static const WindowsInstanceMember instance_member = {
 // restore_guest). NULL, or what failed.
 static const char *open_process(const WindowsWorkerOptions *options) {
     win_engine.process = (KernelProcess){
-        .machine = GUEST_AARCH64, .abi = &guest_abi_aarch64, .memory = &win_engine.image.memory};
+        .machine = GUEST_AARCH64, .abi = &guest_abi_aarch64, .memory = &win_engine.image.memory,
+        .guest_host = &win_guest_host};
     win_engine.process.locks.host = &win_arm64_hooks; // KERNEL_LOCKS_HOST: win_engine.lock
     if (windows_instance_open(&win_engine.instance, options->instance, options->broker, &instance_member,
                               &win_arm64_hooks))
