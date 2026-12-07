@@ -2169,6 +2169,7 @@ static int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin, uint
     KernelProcessTable *table = kernel_cred_table(task->process);
     uint32_t pid = (uint32_t)kernel_getpid(task);
     int decision = kernel_ptable_check_darwin_sandbox(table, task->process->pid, (int32_t)pid, -1,
+                                                     DARWIN_SANDBOX_MACH_LOOKUP,
                                                      DARWIN_SANDBOX_NAME_GLOBAL, name);
     uint32_t endpoint = 0;
     int status = DARWIN_BOOTSTRAP_UNKNOWN_SERVICE;
@@ -3572,21 +3573,25 @@ static int darwin_sandbox_check(KernelTask *task, uint64_t address) {
     DarwinSandboxQuery request;
     if (guest_copy_in(memory, address, &request, sizeof(request))) return -LINUX_EFAULT;
     if (!request.pid || request.pid > INT32_MAX || request.pid_version > INT32_MAX) return -LINUX_ESRCH;
-    char name[256];
+    unsigned operation = 0;
+    char name[256] = "";
     if (request.operation) {
-        if (!darwin_sandbox_is_name_filter(request.filter)) return -LINUX_ENOSYS;
-        char operation[64];
-        int error = guest_copy_string(memory, request.operation, operation, sizeof(operation));
+        char operation_name[64];
+        int error = guest_copy_string(memory, request.operation, operation_name, sizeof(operation_name));
         if (error) return error;
-        if (strcmp(operation, "mach-lookup")) return -LINUX_ENOSYS;
-        error = guest_copy_string(memory, request.argument, name, sizeof(name));
-        if (error) return error;
+        operation = darwin_sandbox_mach_operation(operation_name);
+        if (!operation) return -LINUX_ENOSYS;
+        if (request.filter != DARWIN_SANDBOX_NO_FILTER) {
+            if (!darwin_sandbox_is_name_filter(request.filter)) return -LINUX_ENOSYS;
+            error = guest_copy_string(memory, request.argument, name, sizeof(name));
+            if (error) return error;
+        }
     } else if (request.filter || request.argument) {
         return -LINUX_EINVAL;
     }
     int32_t version = request.flags & DARWIN_SANDBOX_CHECK_AUDIT ? (int32_t)request.pid_version : -1;
     int result = kernel_ptable_check_darwin_sandbox(kernel_cred_table(task->process), task->process->pid,
-        (int32_t)request.pid, version, (unsigned)request.filter, request.operation ? name : NULL);
+        (int32_t)request.pid, version, operation, (unsigned)request.filter, operation ? name : NULL);
     if (result < 0) return result;
     uint64_t decision = (uint64_t)result;
     return guest_copy_out(memory, request.decision, &decision, sizeof(decision));

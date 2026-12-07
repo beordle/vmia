@@ -337,6 +337,7 @@ static int verify_sandbox_apply_validation(void) {
 
 static const char blocked_service[] = "org.vmia.sandbox.blocked";
 static const char allowed_service[] = "org.vmia.sandbox.allowed";
+static const char blocked_local[] = "org.vmia.sandbox.local";
 
 // The Apple compiler adds implicit rules for these three guest operations.
 #define MACH_ONLY_POLICY "(version 1) (allow default) (allow file-write-setugid job-creation system-kas-info)"
@@ -344,7 +345,12 @@ static const char allowed_service[] = "org.vmia.sandbox.allowed";
 static int verify_sandbox_queries(pid_t pid) {
     return sandbox_check(pid, NULL, 0) != 1 ||
            sandbox_check(pid, "mach-lookup", 2, blocked_service) != 1 ||
-           sandbox_check(pid, "mach-lookup", 2, allowed_service) != 0;
+           sandbox_check(pid, "mach-lookup", 2, allowed_service) != 0 ||
+           sandbox_check(pid, "mach-register", 2, blocked_service) != 0 ||
+           sandbox_check(pid, "mach-register", 2, allowed_service) != 1 ||
+           sandbox_check(pid, "mach-register", 3, allowed_service) != 0 ||
+           sandbox_check(pid, "mach-register", 3, blocked_local) != 1 ||
+           sandbox_check(pid, "mach-register", 0) != 0;
 }
 
 static int verify_sandbox_lookup(void) {
@@ -359,9 +365,12 @@ static int verify_sandbox_child_policy(pid_t child) {
         proc_pidinfo(child, PROC_PID_BSD_WITH_UNIQUE_ID, 0, &info, sizeof(info)) != sizeof(info)) return 1;
     audit_token_t token = {.val = {[5] = (uint32_t)child, [7] = (uint32_t)info.unique.version}};
     if (sandbox_check_by_audit_token(token, "mach-lookup", 2, blocked_service) != 1 ||
-        sandbox_check_by_audit_token(token, "mach-lookup", 2, allowed_service) != 0) return 1;
+        sandbox_check_by_audit_token(token, "mach-lookup", 2, allowed_service) != 0 ||
+        sandbox_check_by_audit_token(token, "mach-register", 3, blocked_local) != 1 ||
+        sandbox_check_by_audit_token(token, "mach-register", 2, blocked_service) != 0) return 1;
     token.val[7] = token.val[7] == 1 ? 2 : 1;
-    return sandbox_check_by_audit_token(token, "mach-lookup", 2, allowed_service) != -1 || errno != ESRCH;
+    return sandbox_check_by_audit_token(token, "mach-lookup", 2, allowed_service) != -1 || errno != ESRCH ||
+           sandbox_check_by_audit_token(token, "mach-register", 2, allowed_service) != -1 || errno != ESRCH;
 }
 
 static int verify_sandbox_enforcement(const char *path) {
@@ -373,7 +382,10 @@ static int verify_sandbox_enforcement(const char *path) {
     int (*apply_profile)(struct SandboxProfile *) = dlsym(library, "sandbox_apply");
     void (*free_profile)(struct SandboxProfile *) = dlsym(library, "sandbox_free_profile");
     if (!compile_profile || !apply_profile || !free_profile) return 1;
-    static const char source[] = MACH_ONLY_POLICY " (deny mach-lookup (global-name \"org.vmia.sandbox.blocked\"))";
+    static const char source[] = MACH_ONLY_POLICY
+        " (disable-callouts)"
+        " (deny mach-lookup (global-name \"org.vmia.sandbox.blocked\"))"
+        " (deny mach-register (global-name \"org.vmia.sandbox.allowed\") (local-name \"org.vmia.sandbox.local\"))";
     char *error = NULL;
     struct SandboxProfile *profile = compile_profile(source, NULL, &error);
     if (!profile) return 1;

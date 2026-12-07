@@ -22,6 +22,7 @@ static int decision(const DarwinSandboxProfile *profile, const char *name) {
 
 static void check_admission(void) {
     enum { NODE_OFFSET = 408, FILE_CREATE = 32, FILE_DATA = 33, FILE_FLAGS = 35, FILE_UNLINK = 40, MACH_LOOKUP = 95,
+           MACH_REGISTER = 99,
            STORAGE_CLASS_MAP = 193 };
     uint8_t bytes[NODE_OFFSET + sizeof(bytecode) - 24] = {0};
     memcpy(bytes, bytecode, 16);
@@ -34,6 +35,12 @@ static void check_admission(void) {
     CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, 0), -LINUX_EOPNOTSUPP);
+    bytes[0] = 1; // disable-callouts
+    bytes[16 + 2 * MACH_REGISTER] = 0;
+    CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    CHECK_EQ(darwin_sandbox_name_decision(&profile, MACH_REGISTER, DARWIN_SANDBOX_NO_FILTER, ""), 1);
+    bytes[16 + 2 * MACH_REGISTER] = 1;
     bytes[16] = 2; // another operation is restricted
     CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
