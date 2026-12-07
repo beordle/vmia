@@ -18,6 +18,7 @@
 // d_off of a record is the cookie of the position after it: seeking there continues with the
 // next record, as on Linux. Cookie 0 is the start.
 
+#include "core/fd/owner.h"
 #include "core/fs/fs.h"
 
 #include <stddef.h>
@@ -31,6 +32,12 @@ typedef struct {
     int64_t (*read)(void *object, void *buffer, size_t cap);
     // Moves the listing to `cookie`, a d_off this listing gave out, or 0 for its start.
     int (*seek)(void *object, int64_t cookie);
+    // Optional, for a host directory (core/fs/hostfs.h): the metadata block of entry `name` of the
+    // directory, or of the directory itself for "" (1 with *out, 0 when it has none, or a negative
+    // errno). Where the directory's block says KERNEL_OWNER_DIR_NONLITERAL, a regular file's
+    // record gives its d_type (a marker file's DT_FIFO or DT_SOCK); elsewhere the host's d_type
+    // stands, and no record is read.
+    int (*record)(void *object, const char *name, KernelOwner *out);
 } KernelListingSource;
 
 enum { KERNEL_LISTING_BATCH = 8192 };
@@ -40,6 +47,7 @@ typedef struct {
     size_t length;        // bytes of records in batch
     size_t cursor;        // the first record not given out yet
     int64_t position;     // d_off of the last record given out; 0 at the start
+    int8_t nonliteral;    // the directory's KERNEL_OWNER_DIR_NONLITERAL: 0 not asked yet, 1 no, 2 yes
 } KernelListing;
 
 // getdents64: whole records, as many as fit in `buffer`, from the batch and else from the host.

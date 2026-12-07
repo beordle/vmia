@@ -663,7 +663,7 @@ static int local_socket_path(enum GuestLocalOperation op, int socket, const char
                                                 &resolved))) {
             error = rootfs_host_error(error);
         } else {
-            const ProxyFs *fs = resolved.mount->ops == &proxy_fs_ops ? resolved.mount->fs : NULL;
+            const ProxyFs *fs = kernel_hostfs_lower_of(resolved.mount->ops, resolved.mount->fs, &proxy_fs_hostfs);
             if (!fs) error = ENOENT; // only the launcher's directories hold sockets
             else {
                 request.nodes[0] = (RootfsNode){(int)(intptr_t)resolved.node.handle, fs->mount};
@@ -807,7 +807,7 @@ void darwin_guest_show_program(const KernelProgram *program) {
 static int mount_file_systems(void) {
     KernelFiles *files = &task.kernel_files;
     if (kernel_files_init(files, &task.files, GUEST_AARCH64, &darwin_io_hooks)) return -1;
-    if (proxy_fs_mount(task.mounts, task.broker, files)) return -1;
+    if (proxy_fs_mount(task.mounts, task.broker, files, process.instance, &darwin_io_hooks)) return -1;
     unsigned builtins = KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE;
     KernelPath udev;
     if (process.instance && !kernel_path_resolve(files, KERNEL_AT_FDCWD, "/run/udev", 0, &udev)) {

@@ -319,6 +319,21 @@ static int owner_write(HANDLE handle, const KernelOwner *owner) {
     return -nt_errno(status);
 }
 
+int nt_owner_write(HANDLE handle, const KernelOwner *owner) { return owner_write(handle, owner); }
+
+int nt_owner_read_at(HANDLE dir, const char *name, KernelOwner *out) {
+    if (!*name) return nt_owner_read(dir, out);
+    wchar_t leaf[NT_NAME_MAX];
+    int length = nt_host_name(dir, name, strlen(name), leaf);
+    if (length < 0) return length;
+    HANDLE handle;
+    NtStatus status = nt_open(dir, leaf, (size_t)length, FILE_READ_EA, 0, NT_FILE_OPEN, 0, &handle);
+    if (status < 0) return -nt_errno(status);
+    int has = nt_owner_read(handle, out);
+    CloseHandle(handle);
+    return has;
+}
+
 int nt_set_owner(HANDLE handle, uint32_t uid, uint32_t gid, uint32_t mode) {
     KernelOwner record, current;
     int has_current = nt_owner_read(handle, &current);

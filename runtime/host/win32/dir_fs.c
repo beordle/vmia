@@ -161,7 +161,9 @@ static int open_file(WindowsDirFs *fs, HANDLE handle, uint64_t kflags, const Ope
         CloseHandle(handle);
         return error;
     }
-    return windows_file_open(handle, kflags, 0, fs, fs->block, &out->resource);
+    error = windows_file_open(handle, kflags, 0, fs, fs->block, &out->resource);
+    if (!error) windows_file_set_hostfs(&out->resource, fs->hostfs);
+    return error;
 }
 
 static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
@@ -466,7 +468,7 @@ static int fs_chown(void *opaque, KernelFsNode dir, const char *path, uint32_t u
                     int nofollow) {
     (void)opaque, (void)nofollow;
     HANDLE handle;
-    int error = open_path(dir, path, FILE_READ_ATTRIBUTES | FILE_WRITE_EA, 0, &handle);
+    int error = open_path(dir, path, FILE_READ_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA, 0, &handle);
     if (error) return error;
     error = nt_set_owner(handle, uid, gid, mode);
     CloseHandle(handle);
@@ -565,7 +567,9 @@ static int fs_owns(void *opaque, const GuestFdResource *file) { return windows_f
 
 static int fs_adopt(void *opaque, int64_t handle, uint64_t kflags, GuestFdResource *out) {
     WindowsDirFs *fs = opaque;
-    return windows_file_open((HANDLE)(intptr_t)handle, kflags, 0, fs, fs->block, out);
+    int error = windows_file_open((HANDLE)(intptr_t)handle, kflags, 0, fs, fs->block, out);
+    if (!error) windows_file_set_hostfs(out, fs->hostfs);
+    return error;
 }
 
 static void fs_node_release(void *opaque, KernelFsNode node) {
@@ -615,6 +619,48 @@ const KernelFsOps windows_dir_fs_ops = {
     .owns = fs_owns,
     .adopt = fs_adopt,
     .snapshot = fs_snapshot,
+};
+
+// ---- What hostfs needs (core/fs/hostfs.h) ------------------------------------------------------
+
+static int record_read(void *opaque, KernelFsNode dir, const char *path, KernelOwner *out) {
+    (void)opaque;
+    HANDLE handle;
+    int error = open_path(dir, path, FILE_READ_EA, 0, &handle);
+    if (error) return error;
+    int has = nt_owner_read(handle, out);
+    CloseHandle(handle);
+    return has;
+}
+
+static int record_write(void *opaque, KernelFsNode dir, const char *path, const KernelOwner *record) {
+    (void)opaque;
+    HANDLE handle;
+    int error = open_path(dir, path, FILE_READ_EA | FILE_WRITE_EA, 0, &handle);
+    if (error) return error;
+    error = nt_owner_write(handle, record);
+    CloseHandle(handle);
+    return error;
+}
+
+// Every file of a Windows directory is a plain file or a directory: one whose record has a type is
+// a marker.
+static uint32_t record_marker(void *opaque, const GuestFdResource *file, KernelStat *status) {
+    HANDLE handle = windows_file_owner(file) == opaque ? windows_file_handle(file) : NULL;
+    if (!handle || nt_stat(handle, FILE_TYPE_DISK, status)) return 0;
+    uint32_t type = status->mode & KERNEL_S_IFMT;
+    return type == KERNEL_S_IFIFO || type == KERNEL_S_IFSOCK ? type : 0;
+}
+
+static void record_attach(void *opaque, KernelHostfs *hostfs) { ((WindowsDirFs *)opaque)->hostfs = hostfs; }
+
+const KernelHostfsLower windows_dir_fs_hostfs = {
+    .ops = &windows_dir_fs_ops,
+    .attach = record_attach,
+    .read_record = record_read,
+    .write_record = record_write,
+    .marker = record_marker,
+    .full_mode = 1,
 };
 
 int windows_dir_fs_init(WindowsDirFs *fs, const wchar_t *host_path, const KernelBlockHooks *block) {

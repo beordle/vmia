@@ -76,6 +76,7 @@ core/fs/devfs.c
 core/fs/camera.c
 core/fs/sysfs.c
 core/fs/tmpfs.c
+core/fs/hostfs.c
 core/fs/imagefs.c
 core/fs/indexfs.c
 core/fs/fuse/conn.c

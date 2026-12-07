@@ -65,7 +65,9 @@ static int host_root(const WindowsMounts *mounts) { return mounts->host_root && 
 // The host directory; an immutable one through an index of it (core/fs/indexfs.h).
 static KernelMount *mount_host(WindowsMounts *mounts, KernelFiles *files) {
     if (windows_dir_fs_adopt(&mounts->host, mounts->host_root, mounts->block)) return NULL;
-    KernelFsLayer host = {&windows_dir_fs_ops, &mounts->host, windows_dir_fs_root(&mounts->host)};
+    kernel_hostfs_init(&mounts->host_host, &windows_dir_fs_hostfs, &mounts->host, windows_dir_fs_root(&mounts->host),
+                       NULL, mounts->block);
+    KernelFsLayer host = {kernel_hostfs_ops(&mounts->host_host), &mounts->host_host, windows_dir_fs_root(&mounts->host)};
     if (mounts->host_immutable) {
         if (kernel_indexfs_init_layer(&mounts->host_index, host)) return NULL;
         host = (KernelFsLayer){kernel_indexfs_ops_of(&mounts->host_index), &mounts->host_index,
@@ -109,7 +111,10 @@ static KernelMount *mount_root(WindowsMounts *mounts, KernelFiles *files) {
     KernelFsLayer upper = {&kernel_tmpfs_ops, &mounts->empty_root, {0, 0}};
     if (mounts->rootfs_upper) {
         if (windows_dir_fs_adopt(&mounts->upper, mounts->rootfs_upper, mounts->block)) return NULL;
-        upper = (KernelFsLayer){&windows_dir_fs_ops, &mounts->upper, windows_dir_fs_root(&mounts->upper)};
+        kernel_hostfs_init(&mounts->upper_host, &windows_dir_fs_hostfs, &mounts->upper,
+                           windows_dir_fs_root(&mounts->upper), NULL, mounts->block);
+        upper = (KernelFsLayer){kernel_hostfs_ops(&mounts->upper_host), &mounts->upper_host,
+                                windows_dir_fs_root(&mounts->upper)};
     }
     if (kernel_overlayfs_init(&mounts->overlay, upper, &image, 1)) return NULL;
     return kernel_files_mount(files, "/", &kernel_overlayfs_ops, &mounts->overlay,
@@ -117,6 +122,8 @@ static KernelMount *mount_root(WindowsMounts *mounts, KernelFiles *files) {
 }
 
 int windows_mounts_join(WindowsMounts *mounts, struct Instance *instance) {
+    // A FIFO marker of a host directory is the instance's FIFO from now on.
+    mounts->host_host.instance = mounts->upper_host.instance = instance;
     int error = kernel_builtin_join(&mounts->vfs, instance);
     if (!error && mounts->empty_root.store) error = kernel_tmpfs_attach(&mounts->empty_root, instance, "/");
     return error;
