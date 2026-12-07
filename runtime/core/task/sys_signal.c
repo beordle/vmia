@@ -715,7 +715,8 @@ static void forward(KernelTask *task, KernelProcess *process) {
 // Delivers what the thread can take now, with `regs` where the guest continues: default actions
 // carried out, handlers entered. An `interrupted` call (EINTR) returns into its handler as
 // `restart` says, or starts again when none runs. A thread that is to end takes nothing: the host
-// ends it.
+// ends it. `number` is the system call that returns, NO_SYSCALL out of one.
+enum { NO_SYSCALL = -1 };
 static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int interrupted, GuestRestart restart) {
     KernelProcess *process = task->process;
     const GuestAbi *abi = process->abi;
@@ -726,7 +727,7 @@ static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int i
         // A traced thread stops for its tracer first (signal-delivery-stop), which passes the
         // signal on, replaces it or suppresses it; one it now blocks waits, as Linux sends it again.
         if (kernel_ptrace_traced(task)) {
-            signal = kernel_ptrace_signal(task, regs, &info);
+            signal = kernel_ptrace_signal(task, regs, number == (uint64_t)NO_SYSCALL ? -1 : (int64_t)number, &info);
             if (!signal || task->exiting) continue;
             if (task->signal_mask & signal_bit(signal)) {
                 kernel_signal_queue_post(&task->pending, &info);
@@ -830,7 +831,7 @@ void kernel_signal_deliver(KernelTask *task) {
     GuestContext *regs = task->regs;
     if (!regs || !delivers(task->process)) return;
     task->regs = NULL;
-    deliver(task, regs, 0, 0, GUEST_RESTART_NEVER);
+    deliver(task, regs, (uint64_t)NO_SYSCALL, 0, GUEST_RESTART_NEVER);
 }
 
 static void force_signal(KernelTask *task, const LinuxSignalfdSiginfo *info) {
@@ -844,13 +845,26 @@ static void force_signal(KernelTask *task, const LinuxSignalfdSiginfo *info) {
         set_action(process, signal, (LinuxSigAction){0});
         if (blocked) kernel_signal_swap_mask(task, task->signal_mask & ~signal_bit(signal));
     }
-    if (kernel_signal_action(process, signal)->handler == KERNEL_SIG_DFL) {
+    LinuxSignalfdSiginfo taken = *info;
+    if (kernel_ptrace_traced(task)) {
+        // As any other, the signal stops a traced thread first (a debugger's breakpoint is this
+        // SIGTRAP), and goes on as its tracer says: suppressed, replaced, or passed on.
+        signal = kernel_ptrace_signal(task, regs, -1, &taken);
+        if (task->exiting) return;
+        if (signal && (task->signal_mask & signal_bit(signal))) {
+            kernel_signal_queue_post(&task->pending, &taken);
+            signal = 0;
+        }
+    }
+    // No signal (the tracer suppressed it), or one the thread ignores (it replaced it): nothing.
+    const LinuxSigAction *action = signal ? kernel_signal_action(process, signal) : NULL;
+    if (action && action->handler == KERNEL_SIG_DFL) {
         default_action(process, signal);
-    } else if (enter_handler(task, regs, signal, info)) {
+    } else if (action && action->handler != KERNEL_SIG_IGN && enter_handler(task, regs, signal, &taken)) {
         set_action(process, SIGSEGV_, (LinuxSigAction){0});
         default_action(process, SIGSEGV_);
     }
-    deliver(task, regs, 0, 0, GUEST_RESTART_NEVER);
+    deliver(task, regs, (uint64_t)NO_SYSCALL, 0, GUEST_RESTART_NEVER);
 }
 
 void kernel_signal_fault(KernelTask *task, int signal, int32_t code, uint64_t address) {

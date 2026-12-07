@@ -1142,6 +1142,13 @@ static int64_t shadow_arch_prctl(LinuxGuestThread *thread, uint64_t code, uint64
     return result;
 }
 
+static void shadow_thread_bases(LinuxGuestThread *thread, int set, uint64_t base[2]) {
+    X86ThreadState *state = &shadow_of(thread)->state;
+    state->fs_base = thread->guest_fs;
+    x86_shadow_thread_bases(state, set, base);
+    thread->guest_fs = state->fs_base;
+}
+
 void linux_shadow_mapped_file(LinuxEngineSpace *space, uint64_t start, uint64_t size, uint64_t offset,
                               const X86FileIdentity *file) {
     x86_shadow_mapped_file(space->shadow, start, size, offset, file);
@@ -1165,5 +1172,6 @@ const LinuxEngine linux_shadow_engine = {
     .kick = shadow_kick,
     .interrupted = shadow_interrupted,
     .arch_prctl = shadow_arch_prctl,
+    .thread_bases = shadow_thread_bases,
 };
 
