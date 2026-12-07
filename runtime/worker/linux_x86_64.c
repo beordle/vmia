@@ -166,8 +166,11 @@ enum {
 // ASLR puts it) with its brk heap right after it, and its libraries, thread stacks and other
 // mappings higher still, top-down from below the stack.
 static const uint64_t GUEST_BASE = 0x10000; // the usual vm.mmap_min_addr
-// The size of a guest window (ELFRUN_WINDOW), the most memory the guest's addresses reach.
+// A guest window's (ELFRUN_WINDOW): a linear one's size, the most its addresses reach; a chunked
+// one's arena (where what the kernel places goes, ELFRUN_WINDOW_ARENA in GiB) and the size of its
+// chunks (2^ELFRUN_WINDOW_SHIFT bytes).
 static const uint64_t WINDOW_BYTES = UINT64_C(64) << 30;
+static const unsigned WINDOW_SHIFT = 30;
 
 // A guest thread and the host thread that runs it. `guest` is first: the engines know only it;
 // the kernel knows only `task`.
@@ -1588,14 +1591,20 @@ int main(int argc, char **argv) {
     self.process = (KernelProcess){
         .machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .host = &linux_host_system, .memory = &self.space.memory};
     kernel_locks_init(&self.process.locks, KERNEL_LOCKS_FINE);
-    // ELFRUN_WINDOW=1, an experiment (refactor/22-single-process.md): the process's memory in a guest
-    // window (arch/window.h) of WINDOW_BYTES, as a host process that holds several guest processes
-    // keeps each.
+    // ELFRUN_WINDOW, an experiment (refactor/22-single-process.md): the process's memory in a guest
+    // window (arch/window.h), as a host process that holds several guest processes keeps each. 1 or
+    // chunked: a chunked window, the whole of the guest's address space; linear: one of WINDOW_BYTES.
     const char *window = getenv("ELFRUN_WINDOW");
-    if (window && !strcmp(window, "1")) {
+    if (window && !strcmp(window, "linear")) {
         if (linux_memory_init_window(&self.space, guest_abi_x86_64.page_size, GUEST_BASE, WINDOW_BYTES,
                                      &self.process.locks.mm))
             fail("cannot reserve the guest window");
+    } else if (window && (!strcmp(window, "1") || !strcmp(window, "chunked"))) {
+        const char *arena = getenv("ELFRUN_WINDOW_ARENA"), *shift = getenv("ELFRUN_WINDOW_SHIFT");
+        uint64_t arena_bytes = arena ? strtoull(arena, NULL, 10) << 30 : WINDOW_BYTES;
+        if (linux_memory_init_chunked(&self.space, guest_abi_x86_64.page_size, GUEST_BASE, arena_bytes,
+                                      shift ? (unsigned)atoi(shift) : WINDOW_SHIFT, &self.process.locks.mm))
+            fail("cannot reserve the chunked guest window");
     } else {
         linux_memory_init(&self.space, guest_abi_x86_64.page_size, GUEST_BASE, guest_abi_x86_64.task_size,
                           MM_ARENA_END, &self.process.locks.mm);
