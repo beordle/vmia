@@ -46,6 +46,9 @@ static inline KernelImageFile kernel_program_interpreter_image(const KernelProgr
 // interpreter, or the errno of reading it. The caller releases `program` either way.
 int kernel_program_prepare(KernelFiles *files, GuestMachine machine, KernelProgram *program);
 int kernel_program_prepare_darwin(KernelFiles *files, KernelProgram *program);
+int kernel_program_matches_darwin_code(const KernelProgram *program,
+                                      const uint8_t executable[SHA256_DIGEST_BYTES],
+                                      const uint8_t interpreter[SHA256_DIGEST_BYTES]);
 void kernel_program_verify_darwin_storage(KernelProgram *program, const DarwinBootCode *boot);
 void kernel_program_release(KernelProgram *program);
 

@@ -88,6 +88,7 @@ static struct {
     KernelMount devices; // the lower layer of the kernel's /dev (darwin_devices_ops)
     int broker;
     int in_instance;
+    int trace_fd;
     uint64_t brk;
     uint64_t image_base;
     size_t image_size;
@@ -782,11 +783,26 @@ static int system_root_file(const GuestFileDescription *file) {
     return file && darwin_file_owner(guest_file_resource(file)) == &task.mounts[ROOT_MOUNT];
 }
 
+static void trace_platform_code(const KernelProgram *program) {
+    if (task.trace_fd < 0 || !program->darwin_executable.has_cdhash ||
+        !program->interpreter_file) return;
+
+    // This measures the initial exec inputs. Libraries and later executable mappings
+    // need their own provenance before the guest may claim a platform process identity.
+    const ProxyFs *root = &task.mounts[ROOT_MOUNT];
+    uint8_t executable[SHA256_DIGEST_BYTES], interpreter[SHA256_DIGEST_BYTES];
+    int verified = !proxy_fs_measure_platform_code(root, guest_file_resource(program->exec.file), executable) &&
+        !proxy_fs_measure_platform_code(root, guest_file_resource(program->interpreter_file), interpreter) &&
+        kernel_program_matches_darwin_code(program, executable, interpreter);
+    dprintf(task.trace_fd, "elfrun Darwin exec platform code verified=%d path=%s\n", verified, program->exec.program);
+}
+
 static int prepare_program(KernelFiles *files, KernelProgram *program) {
     int error = kernel_program_prepare_darwin(files, program);
     if (!error && task.boot_code.verified && system_root_file(program->exec.file) &&
         system_root_file(program->interpreter_file))
         kernel_program_verify_darwin_storage(program, &task.boot_code);
+    if (!error && program->darwin_macho && program->exec.file) trace_platform_code(program);
     return error;
 }
 
@@ -892,12 +908,13 @@ static void checkpoint_lock(void *context) { pthread_mutex_lock(context); }
 static void checkpoint_unlock(void *context) { pthread_mutex_unlock(context); }
 
 int darwin_guest_init(GuestMemory *memory, int broker, int in_instance, DarwinGuestExec exec,
-                      pthread_mutex_t *process_lock, int restoring) {
+                      pthread_mutex_t *process_lock, int restoring, int trace_fd) {
     process = (KernelProcess){.machine = GUEST_AARCH64, .pid = getpid(), .abi = &guest_abi_aarch64,
                               .host = &host_system, .memory = memory, .host_process_control = 1};
     task.memory = memory;
     task.broker = broker;
     task.in_instance = in_instance;
+    task.trace_fd = trace_fd;
     task.exec = exec;
     task.lock = process_lock;
     task.initial_pid = getpid();

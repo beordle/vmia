@@ -57,7 +57,8 @@ static int copy_code(int source, int copy, uint8_t digest[SHA256_DIGEST_BYTES]) 
     unsigned char bytes[16384];
     size_t remaining = (size_t)status.st_size;
     while (remaining) {
-        ssize_t count = read(source, bytes, remaining < sizeof(bytes) ? remaining : sizeof(bytes));
+        off_t offset = status.st_size - (off_t)remaining;
+        ssize_t count = pread(source, bytes, remaining < sizeof(bytes) ? remaining : sizeof(bytes), offset);
         if (count < 0 && errno == EINTR) continue;
         if (count <= 0) return -1;
         for (size_t at = 0; at < (size_t)count;) {
@@ -92,11 +93,9 @@ static int check_code_signature(char *path, const char *requirement) {
     return waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-static int verify_boot_executable(Rootfs *fs, const char *path, const char *requirement,
-                                  uint8_t digest[SHA256_DIGEST_BYTES]) {
-    DirFs *lower = &fs->mounts[ROOT_MOUNT].dir;
-    KernelOpened opened;
-    if (dir_fs_ops.open(lower, dir_fs_root(lower), path, KOPEN_NOFOLLOW | KOPEN_NONBLOCK, 0, &opened)) return 0;
+static int verify_open_code(const Rootfs *fs, int source, const char *requirement,
+                            uint8_t digest[SHA256_DIGEST_BYTES]) {
+    if (!fs->scratch[0]) return 0;
     // Validate the same private copy that we hash. The selected rootfs cannot race verification
     // by changing the source between the signature check and the measurement.
     char temporary[sizeof(fs->scratch) + sizeof("/code.XXXXXX")];
@@ -104,10 +103,19 @@ static int verify_boot_executable(Rootfs *fs, const char *path, const char *requ
     int fd = mkstemp(temporary);
     int valid = 0;
     if (fd >= 0) {
-        int copied = copy_code(host_file_fd(&opened.resource), fd, digest);
+        int copied = copy_code(source, fd, digest);
         if (!close(fd) && !copied) valid = check_code_signature(temporary, requirement);
         unlink(temporary);
     }
+    return valid;
+}
+
+static int verify_boot_executable(Rootfs *fs, const char *path, const char *requirement,
+                                  uint8_t digest[SHA256_DIGEST_BYTES]) {
+    DirFs *lower = &fs->mounts[ROOT_MOUNT].dir;
+    KernelOpened opened;
+    if (dir_fs_ops.open(lower, dir_fs_root(lower), path, KOPEN_NOFOLLOW | KOPEN_NONBLOCK, 0, &opened)) return 0;
+    int valid = verify_open_code(fs, host_file_fd(&opened.resource), requirement, digest);
     guest_resource_close(opened.resource);
     return valid;
 }
@@ -366,6 +374,12 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
     int nonzero = request->flags != 0;
     switch (request->query) {
     case ROOTFS_OPEN: return open_entry(fs, request, file);
+    case ROOTFS_MEASURE_PLATFORM_CODE: {
+        if (node.fd < 0) return -LINUX_EBADF;
+        if (node.mount != ROOT_MOUNT || fs->mounts[ROOT_MOUNT].writable) return -LINUX_EACCES;
+        static const char requirement[] = "-R=anchor apple and !(platform = 0)";
+        return verify_open_code(fs, node.fd, requirement, reply->code_digest) ? 0 : -LINUX_EACCES;
+    }
     case ROOTFS_GETXATTR_FD: {
         if (node.fd < 0) return -LINUX_EBADF;
         if (!*path || strlen(path) > XATTR_MAXNAMELEN || request->flags > 65536) return -LINUX_EINVAL;

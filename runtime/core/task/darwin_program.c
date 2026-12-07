@@ -19,16 +19,25 @@ int kernel_program_prepare_darwin(KernelFiles *files, KernelProgram *program) {
     return error;
 }
 
-void kernel_program_verify_darwin_storage(KernelProgram *program, const DarwinBootCode *boot) {
-    program->darwin_storage_folders = 0;
-    if (!program->darwin_macho || !boot->verified || !program->interpreter_contents.data ||
-        strcmp(program->exec.program, "/usr/libexec/dirhelper")) return;
-    for (size_t i = 0; i < program->exec.envc; ++i)
-        if (!strncmp(program->exec.envp[i], "DYLD_", 5)) return;
-
+static int file_digest_matches(const KernelFileBytes *bytes, const uint8_t measured[SHA256_DIGEST_BYTES]) {
+    if (!bytes->data) return 0;
     uint8_t digest[SHA256_DIGEST_BYTES];
-    sha256(program->exec.contents.data, program->exec.contents.size, digest);
-    if (memcmp(digest, boot->dirhelper, sizeof(digest))) return;
-    sha256(program->interpreter_contents.data, program->interpreter_contents.size, digest);
-    program->darwin_storage_folders = !memcmp(digest, boot->dyld, sizeof(digest));
+    sha256(bytes->data, bytes->size, digest);
+    return !memcmp(digest, measured, sizeof(digest));
+}
+
+int kernel_program_matches_darwin_code(const KernelProgram *program,
+                                      const uint8_t executable[SHA256_DIGEST_BYTES],
+                                      const uint8_t interpreter[SHA256_DIGEST_BYTES]) {
+    if (!program->darwin_macho) return 0;
+    for (size_t i = 0; i < program->exec.envc; ++i)
+        if (!strncmp(program->exec.envp[i], "DYLD_", 5)) return 0;
+    return file_digest_matches(&program->exec.contents, executable) &&
+           file_digest_matches(&program->interpreter_contents, interpreter);
+}
+
+void kernel_program_verify_darwin_storage(KernelProgram *program, const DarwinBootCode *boot) {
+    program->darwin_storage_folders = boot->verified &&
+        !strcmp(program->exec.program, "/usr/libexec/dirhelper") &&
+        kernel_program_matches_darwin_code(program, boot->dirhelper, boot->dyld);
 }

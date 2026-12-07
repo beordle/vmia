@@ -51,7 +51,7 @@ typedef struct {
 KernelProcess *darwin_guest_process(void);
 int32_t darwin_guest_thread_id(const KernelTask *task, int32_t candidate);
 int darwin_guest_init(GuestMemory *memory, int broker, int in_instance, DarwinGuestExec exec,
-                      pthread_mutex_t *process_lock, int restoring);
+                      pthread_mutex_t *process_lock, int restoring, int trace_fd);
 void darwin_guest_checkpoint_save(KernelSnapshotSave *save);
 void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore);
 int darwin_guest_checkpoint_restored(void);
