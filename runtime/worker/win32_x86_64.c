@@ -16,6 +16,7 @@
 #include "../abi/guest_abi.h"
 #include "../abi/x86_64/context.h"
 #include "../core/abi_wire.h"
+#include "core/mm/image.h"
 #include "core/task/clock.h"
 #include "core/task/cred.h"
 #include "core/task/sys_cred.h"
@@ -565,6 +566,15 @@ static void shared_join(void) {
 // The banks for the engine (start_engine): made by the instance's first worker, joined by its later
 // ones. NULL for a process that does not share: a restored one (worker.share is none), whose memory
 // may need their address, or where they could not be mapped.
+static int shared_image_identity(uint64_t slot, uint64_t generation, uint64_t identity[7], int *persistent) {
+    KernelImageKey key;
+    if (kernel_image_identity(&worker.instance.instance, slot, generation, &key, persistent)) return -1;
+    const uint64_t words[7] = {key.dev, key.ino, key.size, (uint64_t)key.mtime_sec, (uint64_t)key.mtime_nsec,
+                               (uint64_t)key.ctime_sec, (uint64_t)key.ctime_nsec};
+    memcpy(identity, words, sizeof(words));
+    return 0;
+}
+
 static const X86SharedBanks *shared_banks(void) {
     if (worker.share == WORKER_SHARE_CREATE) shared_create();
     else if (worker.share == WORKER_SHARE_JOIN) shared_join();
@@ -578,6 +588,7 @@ static const X86SharedBanks *shared_banks(void) {
         .lock = shared_lock, .try_lock = shared_try_lock, .unlock = shared_unlock,
         .cells_template = shared_cells_template, .reset_cells = shared_reset_cells,
         .prepare_code = shared_prepare_code, .written_cells = shared_written_cells,
+        .image_identity = shared_image_identity,
     };
     return &shared.banks;
 }

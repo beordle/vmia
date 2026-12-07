@@ -69,9 +69,11 @@ static int fake_sync(const MmSpace *space, uint64_t start, uint64_t size, uint64
     synced += size;
     return fake_change(space, start, size);
 }
-static const MmHost fake_host = {fake_map, fake_change, fake_protect, fake_advise, fake_move, fake_sync};
+static const MmHost fake_host = {.map = fake_map, .unmap = fake_change, .protect = fake_protect, .advise = fake_advise,
+                                 .move = fake_move, .sync = fake_sync};
 // A host that cannot move mappings (Windows).
-static const MmHost copying_host = {fake_map, fake_change, fake_protect, fake_advise, NULL, fake_sync};
+static const MmHost copying_host = {.map = fake_map, .unmap = fake_change, .protect = fake_protect,
+                                    .advise = fake_advise, .sync = fake_sync};
 
 static int fake_take(void *context, uint64_t start, uint64_t size) {
     (void)context, (void)size;

@@ -124,6 +124,10 @@ class Vmia(Runner):
                           **({'build': name} if name else {})})
         self.worker = worker
         self.root_dirs = roots
+        # The translations the worker keeps between runs (runtime/refactor/30-persistent-translations.md),
+        # in a directory of this run's own: a case's warmup fills it, and its measured repetitions
+        # start as a user's second run does. Nothing of another run or build is in it.
+        self.cache_dir = tempfile.mkdtemp(prefix='vmia-perf-translations-')
 
     def roots(self):
         return ('bench', 'alpine', 'host', 'overlay', 'image')
@@ -136,7 +140,7 @@ class Vmia(Runner):
         return {'ELFRUN_SHADOW_PERFMAP': '1'}
 
     def launch(self, argv, root, cwd, env=None):
-        environment = {**ENVIRONMENT, **(env or {}), 'ELFRUN_CPU': self.config['cpu']}
+        environment = {**ENVIRONMENT, 'ELFRUN_CACHE_DIR': self.cache_dir, **(env or {}), 'ELFRUN_CPU': self.config['cpu']}
         cleanup = []
         if root == 'overlay':
             upper = tempfile.mkdtemp(prefix='vmia-perf-upper-')

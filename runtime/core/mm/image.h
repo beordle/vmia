@@ -72,6 +72,14 @@ typedef struct {
     uint32_t generation; // bumped each time the slot is used again: the image object's key has it
     int64_t handle;      // the broker's hold of the host memory object (Instance.hold_handle)
     uint64_t last_use;   // KernelImageTable.clock when a process last mapped it
+    // Whether the key names the file in every instance, not this one's alone: the file is a host
+    // file, whose stat is the host's (a tmpfs's or an image file system's inode numbers are the
+    // instance's). Persisted translations of the image's code need it
+    // (refactor/30-persistent-translations.md).
+    uint32_t persistent;
+    // The image has no memory object: the processes map its file's pages themselves
+    // (kernel_image_fill's direct way), and the slot only names the image (its object, its key).
+    uint32_t direct;
     KernelImageKey key;
 } KernelImageSlot;
 
@@ -113,6 +121,11 @@ int kernel_image_span(const ElfImage *plan, uint64_t page_size, uint64_t *low, u
 // memory itself; kernel_image_fill does it all through MmHost.
 int kernel_image_acquire(GuestMemory *memory, struct Instance *instance, const KernelImageFile *file,
                          const ElfImage *plan, int64_t *handle, KernelObjectId *object);
+// The key of the image whose object has key {slot, generation} (KERNEL_OBJECT_IMAGE), and whether
+// it is persistent (KernelImageSlot.persistent). 0, or -LINUX_ENOENT when the slot holds another
+// image now, or none.
+int kernel_image_identity(struct Instance *instance, uint64_t slot, uint64_t generation, KernelImageKey *key,
+                          int *persistent);
 // `plan`'s image laid out from `to`, its first page, which is zeroed: each segment from the start
 // of the file page it begins on, as Linux maps it.
 void kernel_image_copy(void *to, const KernelImageFile *file, const ElfImage *plan, uint64_t page_size);

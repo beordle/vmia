@@ -21,11 +21,14 @@
 #include "core/event/kernel_lock.h"
 #include "core/instance/code_share.h"
 #include "core/instance/process_table.h"
+#include "core/mm/image.h"
+#include "../../engine/shadow/x86_64_cache.h"
 #include "core/mm/mm.h"
 #include "core/task/task.h"
 #include "../../engine/shadow/x86_64.h"
 
 #include <asm/prctl.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -317,6 +320,12 @@ static struct {
     X86SharedBanks banks;        // for the engine (shadow_init)
     KernelCodeShare *area;
     KernelProcessTable *processes;
+    struct Instance *instance;
+    // The file this instance's shared translations are kept in for later ones (refactor/30), "" for
+    // none; how many entries it gave the index; what made it (x86_64_cache.h, X86CacheBanks.build).
+    char cache[4096];
+    long loaded;
+    uint64_t build[4];
 } shared;
 
 // The writable view of shared code at `address`, NULL when it is not in a shared bank's code.
@@ -368,6 +377,15 @@ static int shared_written_cells(uintptr_t address, size_t pages, unsigned char *
     return error ? -1 : 0;
 }
 
+static int shared_image_identity(uint64_t slot, uint64_t generation, uint64_t identity[7], int *persistent) {
+    KernelImageKey key;
+    if (kernel_image_identity(shared.instance, slot, generation, &key, persistent)) return -1;
+    const uint64_t words[7] = {key.dev, key.ino, key.size, (uint64_t)key.mtime_sec, (uint64_t)key.mtime_nsec,
+                               (uint64_t)key.ctime_sec, (uint64_t)key.ctime_nsec};
+    memcpy(identity, words, sizeof(words));
+    return 0;
+}
+
 static void shared_lock(void) { kernel_ptable_lock_word(shared.processes, &shared.area->lock); }
 static int shared_try_lock(void) { return kernel_ptable_try_lock_word(shared.processes, &shared.area->lock); }
 static void shared_unlock(void) { kernel_ptable_unlock_word(&shared.area->lock); }
@@ -382,7 +400,152 @@ static int sparse_memfd(const char *name, size_t size) {
     return fd;
 }
 
-void linux_shadow_share_reserve(void) {
+// ---- Kept for later instances (refactor/30-persistent-translations.md) ------------------------------
+
+enum { CACHE_DAYS = 30 };
+#define CACHE_LIMIT_DEFAULT (UINT64_C(64) << 20)
+
+static uint64_t fnv1a(uint64_t hash, const void *bytes, size_t size) {
+    for (size_t i = 0; i < size; ++i) hash = (hash ^ ((const unsigned char *)bytes)[i]) * UINT64_C(0x100000001b3);
+    return hash;
+}
+
+// Makes `path` a directory, with the ones it is in: 0, or -1.
+static int make_directories(char *path) {
+    for (char *slash = path + 1; *slash; ++slash) {
+        if (*slash != '/') continue;
+        *slash = 0;
+        int error = mkdir(path, 0700) && errno != EEXIST;
+        *slash = '/';
+        if (error) return -1;
+    }
+    return mkdir(path, 0700) && errno != EEXIST ? -1 : 0;
+}
+
+// The directory of kept translations into `out`: 0, or -1 when there is none.
+static int cache_directory(char *out, size_t size) {
+    const char *dir = getenv("ELFRUN_CACHE_DIR"), *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
+    int n;
+    if (dir) n = *dir ? snprintf(out, size, "%s", dir) : -1;
+    else if (xdg && *xdg == '/') n = snprintf(out, size, "%s/vmia/translations", xdg);
+    else if (home && *home == '/') n = snprintf(out, size, "%s/.cache/vmia/translations", home);
+    else n = -1;
+    return n > 0 && (size_t)n < size ? make_directories(out) : -1;
+}
+
+// The worker's build, as its executable's identity says: any build, or another copy, is another.
+static int worker_build(uint64_t build[4]) {
+    struct stat self;
+    if (stat("/proc/self/exe", &self)) return -1;
+    build[0] = (uint64_t)self.st_dev;
+    build[1] = (uint64_t)self.st_ino;
+    build[2] = (uint64_t)self.st_size;
+    build[3] = (uint64_t)self.st_ctim.tv_sec * 1000000000 + (uint64_t)self.st_ctim.tv_nsec;
+    return 0;
+}
+
+// Files of the directory no instance took for CACHE_DAYS go (a load touches its file), and files
+// half written by a process that died a day ago.
+static void cache_sweep(const char *directory) {
+    DIR *dir = opendir(directory);
+    if (!dir) return;
+    time_t now = time(NULL);
+    for (struct dirent *entry; (entry = readdir(dir));) {
+        struct stat status;
+        if (entry->d_name[0] == '.' || fstatat(dirfd(dir), entry->d_name, &status, AT_SYMLINK_NOFOLLOW) ||
+            !S_ISREG(status.st_mode))
+            continue;
+        time_t age = now - status.st_mtime;
+        if (age > (time_t)CACHE_DAYS * 86400 || (strstr(entry->d_name, ".tmp.") && age > 86400))
+            unlinkat(dirfd(dir), entry->d_name, 0);
+    }
+    closedir(dir);
+}
+
+static int read_all(void *context, void *to, size_t size) {
+    int fd = *(const int *)context;
+    for (size_t done = 0; done < size;) {
+        ssize_t got = read(fd, (unsigned char *)to + done, size - done);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return -1;
+        done += (size_t)got;
+    }
+    return 0;
+}
+
+static int write_all(void *context, const void *from, size_t size) {
+    int fd = *(const int *)context;
+    for (size_t done = 0; done < size;) {
+        ssize_t put = write(fd, (const unsigned char *)from + done, size - done);
+        if (put < 0 && errno == EINTR) continue;
+        if (put <= 0) return -1;
+        done += (size_t)put;
+    }
+    return 0;
+}
+
+static void no_lock(void) {}
+
+static X86CacheBanks cache_banks(void *area, void (*lock)(void), void (*unlock)(void)) {
+    X86CacheBanks banks = {.base = (uintptr_t)shared.base, .count = shared.count, .code = shared.code,
+                           .cells = shared.cells, .area = area, .lock = lock, .unlock = unlock};
+    memcpy(banks.build, shared.build, sizeof(banks.build));
+    return banks;
+}
+
+// The instance's first worker, before anything runs: the file for `program` names this instance's
+// file, and what it holds goes into the banks and `area`.
+static void cache_load(const char *program, KernelCodeShareArea *area) {
+    char directory[sizeof(shared.cache) - 64];
+    if (!program || !area || worker_build(shared.build) || cache_directory(directory, sizeof(directory))) return;
+    const char *root = getenv("ELFRUN_ROOT");
+    uint64_t name = fnv1a(UINT64_C(0xcbf29ce484222325), shared.build, sizeof(shared.build));
+    name = fnv1a(name, &shared.base, sizeof(shared.base));
+    name = fnv1a(name, program, strlen(program) + 1);
+    if (root) name = fnv1a(name, root, strlen(root) + 1);
+    snprintf(shared.cache, sizeof(shared.cache), "%s/%016llx", directory, (unsigned long long)name);
+    int fd = open(shared.cache, O_RDONLY | O_CLOEXEC);
+    struct stat status;
+    if (fd < 0) return;
+    if (!fstat(fd, &status)) {
+        X86CacheBanks banks = cache_banks(area->bytes, no_lock, no_lock);
+        shared.loaded = x86_cache_load(&banks, read_all, &fd, (uint64_t)status.st_size);
+        if (shared.loaded >= 0) futimens(fd, NULL); // taken now (cache_sweep)
+        else unlink(shared.cache); // not one this build can take: it never will
+        if (getenv("ELFRUN_SHADOW_TRACE"))
+            fprintf(stderr, "elfrun-x86-shadow: %ld kept translations taken from %s\n", shared.loaded, shared.cache);
+    }
+    close(fd);
+    if (shared.loaded < 0) shared.loaded = 0;
+}
+
+void linux_shadow_share_keep(void) {
+    if (!shared.base || !shared.area || !shared.cache[0]) return;
+    const char *setting = getenv("ELFRUN_TRANSLATION_CACHE_LIMIT");
+    uint64_t limit = setting ? strtoull(setting, NULL, 0) : CACHE_LIMIT_DEFAULT;
+    char temporary[sizeof(shared.cache) + 32];
+    snprintf(temporary, sizeof(temporary), "%s.tmp.%ld", shared.cache, (long)getpid());
+    int fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    X86CacheBanks banks = cache_banks(shared.banks.area, shared_lock, shared_unlock);
+    X86CacheSaved saved = x86_cache_save(&banks, shared.loaded, limit, write_all, &fd);
+    close(fd);
+    // Renamed whole, or not at all: a reader sees an old file, a new one, or none.
+    if (saved != X86_CACHE_SAVED || rename(temporary, shared.cache)) unlink(temporary);
+    if (saved == X86_CACHE_TOO_LARGE) unlink(shared.cache);
+    if (getenv("ELFRUN_SHADOW_TRACE"))
+        fprintf(stderr, "elfrun-x86-shadow: translations kept in %s: %s\n", shared.cache,
+                saved == X86_CACHE_SAVED ? "saved" : saved == X86_CACHE_UNCHANGED ? "nothing new"
+                                         : saved == X86_CACHE_TOO_LARGE ? "too large, dropped" : "failed");
+    if (saved == X86_CACHE_SAVED) {
+        char *slash = strrchr(shared.cache, '/');
+        *slash = 0;
+        cache_sweep(shared.cache);
+        *slash = '/';
+    }
+}
+
+void linux_shadow_share_reserve(const char *program, KernelCodeShareArea *area) {
     const char *setting = getenv("ELFRUN_SHADOW_SHARE");
     if (setting && !strcmp(setting, "0")) return;
     size_t count = SHARED_BANKS, size = count * X86_SHARED_BANK_BYTES;
@@ -422,6 +585,7 @@ void linux_shadow_share_reserve(void) {
         shared.token = (uint64_t)(uintptr_t)base ^ (uint64_t)getpid() << 32 ^ (uint64_t)time(NULL);
     shared.code = code_view;
     shared.cells = cells_view;
+    cache_load(program, area);
 }
 
 // The shared banks' headers, each a bank of this process's own (above), and the banks for the
@@ -447,12 +611,14 @@ static const X86SharedBanks *shared_banks(const LinuxEngineConfig *config) {
     }
     shared.area = config->code_share;
     shared.processes = config->processes;
+    shared.instance = config->instance;
     shared.banks = (X86SharedBanks){
         .base = (uintptr_t)shared.base, .count = shared.count, .token = shared.token,
         .area = config->code_share_area->bytes, .area_bytes = sizeof(config->code_share_area->bytes),
         .lock = shared_lock, .try_lock = shared_try_lock, .unlock = shared_unlock,
         .cells_template = shared_cells_template, .reset_cells = shared_reset_cells,
         .prepare_code = shared_prepare_code, .written_cells = shared_written_cells,
+        .image_identity = shared_image_identity,
     };
     return &shared.banks;
 }
