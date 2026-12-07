@@ -83,8 +83,9 @@ uint64_t mm_find_free(const GuestMemory *memory, uint64_t low, uint64_t high, ui
 //   interpreter, the vDSO), then mmap without MAP_FIXED, and mremap's moves. A hint is taken
 //   when its range is free and in the arena, or above it in the part of the window the host
 //   shares (MmSpace.shared_low), where the host may still have memory: the mapping then goes where
-//   the layout puts it. Below the arena a hint is not taken, as Windows has no room there. MAP_32BIT memory goes below 2 GiB instead, where the
-//   worker's window has room for it (Linux; none on Windows).
+//   the layout puts it. Below the arena a hint is not taken: the hosts' own memory is there on
+//   Windows, and the layout is the same on every host. MAP_32BIT memory goes below 2 GiB instead,
+//   where the worker's window has room for it (Linux; none on Windows).
 // - A position-independent program goes at MM_ARENA_PROGRAMS, when that is free; its heap (brk)
 //   grows from its end.
 // - What has an address of its own keeps it: a fixed-address program (ET_EXEC) and MAP_FIXED,
@@ -198,11 +199,13 @@ unsigned mm_host_access(unsigned permissions);
 struct MmSpace {
     GuestMemory *memory;
     uint64_t low, high;       // the window
-    // From here to `high` the host has memory of its own too (0: none, the window is the guest's
-    // alone). There the guest maps only where the host has nothing, and replaces or unmaps only its
+    // The parts of the window where the host has memory of its own too: from `low` to shared_high
+    // (0: none) and from shared_low to `high` (0: none); between them the window is the guest's
+    // alone. The Linux worker's memory lies above the arena; Windows' below it and above it. In
+    // those parts the guest maps only where the host has nothing, and replaces or unmaps only its
     // own mappings: a MAP_FIXED over the host's memory fails with ENOMEM, as one past the end of
     // the address space does, and an munmap of a range leaves the host's memory in it alone.
-    uint64_t shared_low;
+    uint64_t shared_high, shared_low;
     uint64_t map_32bit_limit; // where MAP_32BIT mappings must end, or 0 when the ABI has no MAP_32BIT
     // The whole window is a host reservation for the guest, including automatic placements.
     int use_window_arena;
