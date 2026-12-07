@@ -9,7 +9,6 @@
 #include "darwin_guest.h"
 #include "checkpoint_memory.h"
 #include "darwin_file.h"
-#include "fixed_native.h"
 #include "guest_futex.h"
 #include "guest_services.h"
 #include "instance_jobs.h"
@@ -88,7 +87,7 @@ static struct {
     uint64_t brk;
     uint64_t image_base;
     size_t image_size;
-    DarwinGuestExec exec;
+    const DarwinGuestEngine *engine;
     pthread_mutex_t *lock;
     DarwinWaitChild *wait_children; // direct native children whose host wait status is still available
     unsigned core_wait_children;
@@ -750,13 +749,11 @@ static int64_t exec_guest(KernelTask *caller, const uint64_t args[6]) {
     KernelProgram program = {0};
     KernelFiles *files = caller->syscall_host->kernel_files;
     int64_t result = kernel_exec_copy(files, task.memory, args[0], args[1], args[2], &program.exec);
-    if (!result) result = kernel_program_prepare(files, GUEST_AARCH64, &program);
-    // The loader can only relocate an ET_DYN interpreter with no interpreter of its own.
-    if (!result && program.image.interpreter && (program.interpreter.fixed || program.interpreter.interpreter))
-        result = -LINUX_ENOEXEC;
+    if (!result) result = kernel_program_prepare(files, process.machine, &program);
+    if (!result && task.engine->check && task.engine->check(&program)) result = -LINUX_ENOEXEC;
     int ready = -1;
     if (!result && kernel_vfork_active(caller->process)) result = fork_inline_exec(caller, files, &ready);
-    if (!result) result = task.exec(&program);
+    if (!result) result = task.engine->exec(&program);
     if (!result) darwin_guest_show_program(&program);
     kernel_program_release(&program);
     if (ready >= 0) {
@@ -774,7 +771,7 @@ int darwin_guest_first_program(size_t argc, char *const argv[], size_t envc, cha
                                KernelProgram *program) {
     *program = (KernelProgram){0};
     int error = kernel_exec_open(&task.kernel_files, argv[0], argc, argv, envc, envp, &program->exec);
-    return error ? error : kernel_program_prepare(&task.kernel_files, GUEST_AARCH64, program);
+    return error ? error : kernel_program_prepare(&task.kernel_files, process.machine, program);
 }
 
 void darwin_guest_show_program(const KernelProgram *program) {
@@ -788,7 +785,7 @@ void darwin_guest_show_program(const KernelProgram *program) {
 // and the lower layers below / (the default /etc files) and /dev (darwin_devices_ops).
 static int mount_file_systems(void) {
     KernelFiles *files = &task.kernel_files;
-    if (kernel_files_init(files, &task.files, GUEST_AARCH64, &darwin_io_hooks)) return -1;
+    if (kernel_files_init(files, &task.files, process.machine, &darwin_io_hooks)) return -1;
     if (proxy_fs_mount(task.mounts, task.broker, files)) return -1;
     unsigned builtins = KERNEL_BUILTIN_PROC | KERNEL_BUILTIN_DEV | KERNEL_BUILTIN_SYS | KERNEL_BUILTIN_TRACE;
     KernelPath udev;
@@ -796,7 +793,7 @@ static int mount_file_systems(void) {
         kernel_path_release(&udev);
         builtins |= KERNEL_BUILTIN_UDEV;
     }
-    kernel_builtin_init(&vfs, GUEST_AARCH64, builtins,
+    kernel_builtin_init(&vfs, process.machine, builtins,
                         task.memory, &task.files, darwin_vfs_random, darwin_vfs_pid, darwin_vfs_ppid);
     if (kernel_builtin_join(&vfs, process.instance)) return -1;
     if (process.host_user_namespaces) vfs.proc.instance = process.instance;
@@ -832,13 +829,13 @@ static int install_standard_streams(void) {
 static void checkpoint_lock(void *context) { pthread_mutex_lock(context); }
 static void checkpoint_unlock(void *context) { pthread_mutex_unlock(context); }
 
-int darwin_guest_init(GuestMemory *memory, int broker, DarwinGuestExec exec,
+int darwin_guest_init(GuestMemory *memory, int broker, const DarwinGuestEngine *engine,
                       pthread_mutex_t *process_lock, int restoring) {
-    process = (KernelProcess){.machine = GUEST_AARCH64, .pid = getpid(), .abi = &guest_abi_aarch64,
+    process = (KernelProcess){.machine = engine->machine, .pid = getpid(), .abi = engine->abi,
                               .host = &host_system, .memory = memory, .host_process_control = 1};
     task.memory = memory;
     task.broker = broker;
-    task.exec = exec;
+    task.engine = engine;
     task.lock = process_lock;
     task.initial_pid = getpid();
     if (darwin_checkpoint_memory_active()) {
@@ -2207,7 +2204,7 @@ static void become_inline_exec_worker(KernelTask *caller, int32_t guest) {
     darwin_futex_reset_after_fork();
     signals_after_fork(guest, 1, 0);
     kernel_sysvipc_after_fork();
-    fixed_native_fork_child(1);
+    task.engine->forked();
 }
 
 // The guest has resolved execve in its old image. A native child waits behind
