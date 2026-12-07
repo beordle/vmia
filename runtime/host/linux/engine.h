@@ -125,13 +125,15 @@ typedef struct {
     // memory goes: drops everything `engine` made of the old program, at once rather than as its
     // memory goes.
     void (*exec)(LinuxEngineSpace *engine);
-    // Starts `program` on `thread`, in the state Linux starts a process. Also execve's: the
-    // thread's earlier state is dropped. Does not return.
-    void (*enter)(LinuxGuestThread *thread, const LinuxProgram *program);
+    // Gives `thread` the state Linux starts a process in at `program`; its earlier state is
+    // dropped. Before the thread first runs, resume then starts it. In execve, `regs` are those of
+    // the call (GuestSyscall.regs), which the handler returns with: they become the new state too,
+    // and the thread goes on from the call into the new program as from any other call.
+    void (*start)(LinuxGuestThread *thread, const LinuxProgram *program, GuestContext *regs);
     // During a clone system call of `parent`: gives `child` the parent's guest state with clone
     // returning 0 there, on `stack` (the parent's when 0). Returns 0 or a negative Linux errno.
     int (*clone)(LinuxGuestThread *parent, LinuxGuestThread *child, uint64_t stack);
-    // Continues `thread` (attached on this host thread) from the state clone or restore gave it.
+    // Continues `thread` (attached on this host thread) from the state start, clone or restore gave it.
     // Does not return.
     void (*resume)(LinuxGuestThread *thread);
     // A snapshot's restore (core/snapshot/snapshot.h): gives `thread`, attached on this host thread, the

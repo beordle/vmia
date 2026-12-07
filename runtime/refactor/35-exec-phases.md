@@ -51,7 +51,7 @@ vfork 本身不算等待：子进程就在父线程上跑（`core/task/vfork.h`�
 **C. 不可回头**（`kernel_process_exec`，宿主换映像）：
 - 宿主收回旧的地址空间，装上新程序，重置翻译引擎，线程成为进程的首线程，关掉 close-on-exec 的描述符，重置信号处理。
 - 全部是同步的宿主原语，不等待，不停下。所以凡是需要等待的，包括读文件内容，都必须在 A 里完成。今天 Linux worker 的 `linux_program_install` 用的已经是 A 读进来的内容（`kernel_program_loaded`）。
-- **结束方式统一成"返回分发器"**：C 把线程的寄存器换成新程序的入口状态，然后像普通系统调用一样返回分发器。Windows x64 worker 今天就是这样（`set_entry_state` 后返回 0）。Linux worker 今天在 C 的末尾调用不返回的 `LinuxEngine.enter`，要改成返回：M:1 的调度器必须收回控制，wasm 也没有不返回的跳转。这一步对原生 Linux 是纯重构，行为不变。
+- **结束方式统一成"返回分发器"**：C 把线程的寄存器换成新程序的入口状态，然后像普通系统调用一样返回分发器。Windows x64 worker 一直是这样（`set_entry_state` 后返回 0）。Linux worker 原来在 C 的末尾调用不返回的 `LinuxEngine.enter`；现在改为 `LinuxEngine.start`：它把引擎的线程状态和这次调用的寄存器（`GuestSyscall.regs`）一起换成新程序的入口状态，`exec_program` 返回 0，分发器像从别的调用返回一样进入新程序。进程的第一个线程也用 `start` 再 `resume` 起步，引擎只有这一种设入口状态的办法。M:1 的调度器必须收回控制，wasm 也没有不返回的跳转。这一步对原生 Linux 是纯重构，行为不变。
 
 **vfork 子进程的 execve**：
 - 子进程只有这一个线程，没有 B。
@@ -99,7 +99,7 @@ core 的策略不分宿主：A、B 能停下，C 不等待；被停住就返回�
 
 全部先在 Linux worker 上做，本机作为对照（AGENTS.md）。
 
-1. **Linux worker 的 C 改成返回分发器**。纯重构。测试：`smoke.c` 的 `execve-threads`、`execve-threads-from-thread`，`spawn.c`，快照的 exec 用例。
+1. **Linux worker 的 C 改成返回分发器**（已完成）。纯重构。测试：`smoke.c` 的 `execve-threads`、`execve-threads-from-thread`，`spawn.c`，快照的 exec 用例。
 2. **execve 的 B 停下**：
    - 准备好的程序交给 park 保管，宿主给释放函数；
    - `stop_changes` 队列；
