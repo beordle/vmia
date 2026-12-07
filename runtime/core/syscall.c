@@ -1476,6 +1476,9 @@ static inline __attribute__((always_inline)) GuestSyscallResult run_call(KernelT
     }
     const GuestHost *previous = task->syscall_host;
     task->syscall_host = host;
+    // M:1: the call parked through the scheduler, which ran other threads meanwhile; this is its
+    // run again (core/sched/sched.h).
+    kernel_park_resume(&task->park, task);
     result = task->exiting ? (GuestSyscallResult){0} : dispatch(task, host, call);
     if ((cls == KSYS_LOCK_PATH || cls == KSYS_LOCK_FILE) && result.value == KERNEL_RESTART_EXCLUSIVE &&
         !result.exited) {
@@ -1487,6 +1490,14 @@ static inline __attribute__((always_inline)) GuestSyscallResult run_call(KernelT
     // what it did before it parked are the call's to see (core/event/park.h).
     while (result.value == KERNEL_PARK && !result.exited) {
         kernel_lock_release(task);
+        if (task->sched) {
+            // M:1: no host thread may wait here. The call returns KERNEL_PARK with no lock held; the
+            // host gives the thread back to its scheduler and calls the same call again once the
+            // scheduler finds the wait over (refactor/36-scheduler.md).
+            task->park.away = 1;
+            task->syscall_host = previous;
+            return result;
+        }
         kernel_park_wait(task);
         kernel_lock_acquire(task, cls);
         kernel_park_settle(task);
@@ -1529,9 +1540,10 @@ static __attribute__((noinline)) GuestSyscallResult run_observed(KernelTask *tas
         int counted = (work & KERNEL_WORK_PERF) != 0;
         if (counted) kernel_perf_syscall_enter(task, call);
         result = run_call(task, host, call, machine, dispatch);
-        if (counted && !result.exited) kernel_perf_syscall_exit(task, call, result.value);
+        // A call parked through the scheduler (M:1) has not returned: its run again does.
+        if (counted && !result.exited && result.value != KERNEL_PARK) kernel_perf_syscall_exit(task, call, result.value);
     }
-    if (work & KERNEL_WORK_TRACE) linux_trace_syscall(machine, call, result);
+    if ((work & KERNEL_WORK_TRACE) && result.value != KERNEL_PARK) linux_trace_syscall(machine, call, result);
     return result;
 }
 

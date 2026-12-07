@@ -260,6 +260,10 @@ GuestSyscallResult linux_trace_syscall(GuestMachine machine, const GuestSyscall 
 // A system call of `task`, in its process's memory. It returns holding the locks of the call's
 // class (core/event/kernel_lock.h, core/syscall_table.h); the host ends the call (kernel_syscall_exit)
 // and lets go of them with kernel_lock_release, also when the call ended the thread or process.
+// One exception, only for a thread an M:1 scheduler runs (KernelTask.sched, core/sched/sched.h):
+// value KERNEL_PARK (core/event/park.h) means the call has not returned and holds no lock; the
+// host ends the thread's slice as parked and makes the same call again when the scheduler runs the
+// thread next.
 GuestSyscallResult linux_aarch64_syscall(struct KernelTask *task, const GuestHost *host, const GuestSyscall *call);
 GuestSyscallResult linux_x86_64_syscall(struct KernelTask *task, const GuestHost *host, const GuestSyscall *call);
 

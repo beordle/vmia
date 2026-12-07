@@ -225,7 +225,7 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 
 ## 6. 执行上下文：M:1
 
-**调度策略在 `core/`，宿主只报能力。** 宿主给的是原语和两项能力：`can_block`（这个线程能不能阻塞等待：原生宿主能，浏览器里有跨源隔离的 Worker 用 `Atomics.wait` 能，普通页面和微信 iOS 不能）和 `shared_memory`（有没有能在线程间共享的内存）。`core/` 按这两项选：能阻塞就 1:1（或 M:N），不能就 M:1。分叉只在一处：系统调用"停下"之后怎么等（`kernel_park_wait`，第 7.3 节），就地阻塞，或者回到 `core/` 的调度器换别的 guest 线程跑。所以浏览器只有一个 worker（`worker/wasm32_x86_64.c`），页面隔离不隔离只是能力不同，不写两份。
+**调度策略在 `core/`，宿主只报能力。** 宿主给的是原语和两项能力：`can_block`（这个线程能不能阻塞等待：原生宿主能，浏览器里有跨源隔离的 Worker 用 `Atomics.wait` 能，普通页面和微信 iOS 不能）和 `shared_memory`（有没有能在线程间共享的内存）。`core/` 按这两项选：能阻塞就 1:1（或 M:N），不能就 M:1。分叉只在一处：系统调用"停下"之后怎么等（分发器 `run_call`，第 7.3 节），就地阻塞（`kernel_park_wait`），或者带着 `KERNEL_PARK` 回到 `core/` 的调度器换别的 guest 线程跑（`36-scheduler.md`）。所以浏览器只有一个 worker（`worker/wasm32_x86_64.c`），页面隔离不隔离只是能力不同，不写两份。
 
 ### 6.1 一个 wasm 线程跑一个实例的全部 guest 线程
 
@@ -278,19 +278,21 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 - `truncate` 等租约被打破。
 - 第 4 类：
   - execve 等其他线程结束已改成停下（`35-exec-phases.md` 第 7 节第 2 步）。
-  - 被停住的线程已改成"问一次"：`kernel_signal_hold` 返回要等的字（`KernelHoldWait`，`core/event/park.h`）。原生宿主就地睡（`kernel_signal_park` 是它的循环）；M:1 的调度器还没接上。
-  - ptrace 的信号投递停止也是"问一次"：投递拆成停前、停后两段，停的时候返回宿主，`kernel_signal_hold` 先问 `kernel_ptrace_hold`，放行后接着投递（`35-exec-phases.md` 第 4 节）。原生宿主就地睡；M:1 的调度器还没接上。
-  - 冻结的发起方：原生宿主上是控制线程，保持原样；M:1 下改由调度器做（`35-exec-phases.md` 第 5 节）。
+  - 被停住的线程已改成"问一次"：`kernel_signal_hold` 返回要等的字（`KernelHoldWait`，`core/event/park.h`）。原生宿主就地睡（`kernel_signal_park` 是它的循环）；M:1 下调度器记下这个字，转去跑别的线程（`36-scheduler.md`）。
+  - ptrace 的信号投递停止也是"问一次"：投递拆成停前、停后两段，停的时候返回宿主，`kernel_signal_hold` 先问 `kernel_ptrace_hold`，放行后接着投递（`35-exec-phases.md` 第 4 节）。调度器经 `kernel_signal_hold` 一并处理。
+  - 冻结的发起方：原生宿主上是控制线程，保持原样；M:1 下由调度器做（`kernel_sched_freeze`，`35-exec-phases.md` 第 5 节，`36-scheduler.md` 第 5 节）。
   - vfork 子进程的 execve：宿主可以回答"已开始、未完成"（`HostProc.start_exec` 返回 `-EINPROGRESS`），execve 就停下，宿主做完时调 `kernel_exec_started`。core 侧已做好，原生宿主不用。
 
 另外：
 
-- **定时器线程**（`core/task/timer.c:237`，经 `HostThread.start` 开一个宿主线程）：M:1 下没有额外线程，改由调度器的时间队列驱动。
+- **定时器线程**（`core/task/timer.c:237`，经 `HostThread.start` 开一个宿主线程）：M:1 下没有额外线程，改由调度器的时间队列驱动。时间队列已有（`KernelSchedTimer`），`timer.c` 还没改过去（M2）。
 - **锁**（`KernelMutex`）：单线程下没有竞争，前提是没有线程拿着锁停下。"停下、之后重做"天然满足：停下时调用栈已经全部退回去了。
 
 ### 7.3 公共部分
 
 只做一次：task 里的等待记录（重做型、带结果型）；系统调用分发器认识"停下"这个返回值；调度器（运行队列、时间队列、空闲时等宿主 I/O）。
+
+三样都已做。前两样见第 7.3.1 节。调度器在 `core/sched/sched.{h,c}`，设计在 `36-scheduler.md`：core 按宿主能力（`can_block`、`shared_memory`）选 1:1 或 M:1；M:1 下分发器遇到停下就带着 `KERNEL_PARK` 返回（`KernelTask.sched`），调度器记下线程等什么，扫等待表、按时间队列叫醒，没有可跑的线程时调宿主唯一的原语 `idle`（等宿主 I/O 或下一个截止时间）；快照的冻结也由它发起。`tests/core/test_sched.c` 在一个宿主线程上跑多个线程，系统调用经真的分发器，宿主的就地等待一被调用就失败。还没有接进任何 worker：原生宿主保持 1:1，wasm worker 是 M2。
 
 ### 7.3.1 已做：统一的等待模型，和第一批调用点
 
@@ -308,7 +310,7 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 
 - **谁可以停下**：知道"这个调用还什么都没做"的地方开窗口（`kernel_park_open`）。今天开的是 `read`、`write`、`readv`、`writev`、`poll`、`ppoll`、`select`、`pselect6`、`epoll_wait`、`epoll_pwait`、`epoll_pwait2`、`open`、`flock`、`fcntl` 的 `F_SETLKW`/`F_OFD_SETLKW`、`wait4`、`waitid`、futex 的 `FUTEX_WAIT`/`FUTEX_WAIT_BITSET`（私有的和共享的），System V 的 `msgsnd`、`msgrcv`、`semop`、`semtimedop`，套接字的 `connect`、`accept`、`accept4`、`sendto`、`recvfrom`、`sendmsg`、`recvmsg`（`sendmmsg`、`recvmmsg` 不开：一批里可能已经收发了几条），`nanosleep`、`clock_nanosleep`，`sigsuspend`、`pause`、`rt_sigtimedwait`，以及 `execve`（只在等其他线程结束时停下，`35-exec-phases.md`）（`core/syscall.c`、`core/fd/sys_file.c`）。窗口外的等待照旧原地睡（第 7.2 节的清单）。
 - **停下**：调用把 waiter 直接建在线程的记录里（`kernel_park_reserve`），挂上队列，再看一次，仍然要等就 `kernel_park_hold` 返回 `KERNEL_PARK`。这时如果有能处理的信号就不停下，直接返回 `-EINTR`。
-- **分发器**（`run_call`）：放掉锁，`kernel_park_wait` 等（有宿主资源时经 `wait_native`），重新拿锁，`kernel_park_settle` 摘下 waiter、放掉它们保持的文件，**无论被什么唤醒都整条重做**。信号、超时、已做的部分都由调用自己在重做时判断，和 Linux 的 `-ERESTARTSYS` 一样。宿主能否阻塞的分叉只在 `kernel_park_wait`（第 6 节）。在 `KERNEL_LOCKS_HOST` 的宿主上（macOS、Windows ARM64），宿主自己在整个调用期间拿着进程锁，分发器不跟踪它；停下的等待经 `kernel_block_call_begin` 用 `KernelLocks.host` 放开它，醒来再拿回。字等待例外：宿主的字等待（`KernelProcessTableHost.wait`）本来就自己放开宿主持有的东西。
+- **分发器**（`run_call`）：放掉锁，`kernel_park_wait` 等（有宿主资源时经 `wait_native`），重新拿锁，`kernel_park_settle` 摘下 waiter、放掉它们保持的文件，**无论被什么唤醒都整条重做**。信号、超时、已做的部分都由调用自己在重做时判断，和 Linux 的 `-ERESTARTSYS` 一样。宿主能否阻塞的分叉只在这里（第 6 节）：M:1 下不调 `kernel_park_wait`，而是放掉锁、带着 `KERNEL_PARK` 返回给调度器，之后再调同一个系统调用时由 `kernel_park_resume` settle 再重做（`36-scheduler.md`）。在 `KERNEL_LOCKS_HOST` 的宿主上（macOS、Windows ARM64），宿主自己在整个调用期间拿着进程锁，分发器不跟踪它；停下的等待经 `kernel_block_call_begin` 用 `KernelLocks.host` 放开它，醒来再拿回。字等待例外：宿主的字等待（`KernelProcessTableHost.wait`）本来就自己放开宿主持有的东西。
 - **futex：重做看 waiter，不看字**（`core/event/futex.c`）。唤醒可能发生在字还没变的时候（`FUTEX_WAKE` 不要求改字），所以停下的 waiter 放在堆上、留在桶里，由记录保管（`kernel_park_keep`）；唤醒方照旧把它标成 woken 并发信号给记录的 blocker。重做时取回它，看 woken、截止时间和中断，而不是再比一次字。`FUTEX_REQUEUE` 移走它也照样找得到。fork 后子进程的表重置，`epoch` 加一：子进程放掉父进程其他线程的 waiter 时不会去摘一个已经不存在的队列。共享 futex（`shared_wait`）同理：实例共享表里的记录留在桶里，进程本地的 `ParkedShared` 由 park 保管，带着记录、记录唤醒点的 watch、截止时间和认领它的进程；重做时看记录是否 woken。表满没有记录时最多停 1 ms，重做当作被唤醒（调用方再看字），与睡着的路径一样。fork 子进程放掉父进程其他线程的停下等待时，只放 watch 和堆上的块，不碰实例里的记录（记录属于父进程）。Linux worker 的 futex 交给宿主内核，不走这里；core 的两条路径由 `tests/core/test_futex.c`（唤醒而字不变、REQUEUE 后唤醒、信号、超时、宿主锁）和 `tests/core/test_shared_futex.c`（跨进程唤醒、超时、信号、表满）的停下用例覆盖。
 - **System V：重做从头再看**（`core/ipc/sysvipc.c`）。`msgsnd`、`msgrcv`、`semop` 每次醒来都重新看队列和信号量，唤醒不带结果，属于第 1 类，不是第 2 类。停下时，睡眠（唤醒点的 watch）放在堆上，挂在 park 的 wait 上（`KernelParkWait.kept`），并且在第一次查看之前就加入 watch，与睡着的路径一样不会漏掉变化。`semop` 为 `GETNCNT`/`GETZCNT` 记下的计数记录随它一起保管：停着时照样计数，settle 时由建它的进程放掉，fork 子进程不碰。重做时"第一次"看的是 `kernel_park_again`：已经等过的队列被删掉，答 `EIDRM` 而不是 `EINVAL`。`semtimedop` 的截止时间是第一次进入时定下的。`tests/linux/park.c` 覆盖：被线程或另一个进程唤醒、满队列上的 `msgsnd`、信号（不论有没有 `SA_RESTART` 都是 `EINTR`）、等待中的 `GETNCNT`、超时、`IPC_RMID`。
 - **AF_UNIX：重做从头再看，带着已做的部分**（`core/net/unix_socket.c`，`wait_for`）。每次尝试前，park 的 waiter 先挂到端点的 watch 上（等的是另一个端点，比如满了的接收方、监听者，就用堆上的 watch，由 park 保管）。没有进展时停下，重做时整个调用从头来，`SO_RCVTIMEO`、`SO_SNDTIMEO` 的截止时间第一次进入时定下。流式发送已经发出一部分时，用 `kernel_park_progress` 记下发出的量，重做时从那里接着发；`SCM_RIGHTS` 随最初的字节已经发出，重做时不再收集。`transfer_at_position` 的接着写只给 FIFO 用，套接字的进度由套接字自己记。接收已经收到一部分时，只有直接写进 guest 内存的路径（`recvmsg`、`recvfrom`）才停下，把头一段的 `KernelUnixReceived` 交给 park 保管；`read` 经暂存缓冲，已收的数据还在缓冲里，所以原地睡（只在 `SO_RCVLOWAT` 大于 1 时会碰到）。收到描述符的流式读不会再等（Linux 也在那里结束）。宿主的 TCP、UDP 套接字在窗口里照旧在宿主里阻塞。`tests/linux/park.c` 覆盖：`recv` 被唤醒、被信号打断（有无 `SA_RESTART`）、`SO_RCVTIMEO` 超时、`MSG_WAITALL` 收齐两次发送、`accept` 被 `connect` 唤醒、数据报的 `recvfrom`，以及比套接字缓冲大的阻塞发送：经 `write` 和带描述符的 `sendmsg`、被慢慢读完且内容完整、描述符只到一次、被信号截断时返回已发的部分。
@@ -330,7 +332,7 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 ### 7.4 在 Linux 上做、在 Linux 上测
 
 1. **先在今天的 1:1 模型里实现"停下、之后重做"**：停下就是在宿主线程上睡，醒了回分发器重做。线程模型不变，只是阻塞的写法变了；`tests/linux`、`tests/core`、ASan 都能直接检查语义。
-2. **再在 Linux 上做一个 M:1 的执行上下文提供者**（22 第 2.2 节 (b) M:N 的 N=1 特例）：所有 guest 线程在一个宿主线程上，用翻译代码里的计数器抢占，跑同一套测试。
+2. **再在 Linux 上做一个 M:1 的执行上下文提供者**（22 第 2.2 节 (b) M:N 的 N=1 特例）：所有 guest 线程在一个宿主线程上，用翻译代码里的计数器抢占，跑同一套测试。core 的调度器已做（`36-scheduler.md`），用 core 单元测试验证；Linux 引擎上的 M:1 执行上下文没有做，原因和要做的事见该文第 7 节。
 
 做到第 2 步，浏览器上的 M:1 就只是换一个宿主。
 
