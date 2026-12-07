@@ -25,7 +25,7 @@ static int copied(GuestRegion region) {
     return private(region) && (region.permissions & (GUEST_READ | GUEST_WIPEONFORK)) == GUEST_READ;
 }
 
-static const char MAGIC[8] = "ELFFORK2";
+static const char MAGIC[] = "ELFFORK2"; // the header holds its 8 characters, not the NUL
 
 enum { FORK_UNSANDBOXED = 1 };
 
@@ -194,7 +194,7 @@ static HANDLE write_section(const WindowsSnapshot *snapshot, unsigned char **map
         return NULL;
     }
     Header header = {.count = snapshot->count, .flags = unsandboxed ? FORK_UNSANDBOXED : 0};
-    memcpy(header.magic, MAGIC, sizeof(MAGIC));
+    memcpy(header.magic, MAGIC, sizeof(header.magic));
     memcpy(view, &header, sizeof(header));
     unsigned char *cursor = view + sizeof(header);
     for (size_t index = 0; index < snapshot->count; ++index) {
@@ -279,7 +279,7 @@ int windows_snapshot_unsandboxed(void *section) {
     int result = -1;
     if (VirtualQuery(base, &info, sizeof(info)) && info.RegionSize >= sizeof(header)) {
         memcpy(&header, base, sizeof(header));
-        if (!memcmp(header.magic, MAGIC, sizeof(MAGIC))) result = (header.flags & FORK_UNSANDBOXED) != 0;
+        if (!memcmp(header.magic, MAGIC, sizeof(header.magic))) result = (header.flags & FORK_UNSANDBOXED) != 0;
     }
     UnmapViewOfFile(base);
     return result;
@@ -293,7 +293,7 @@ int windows_snapshot_open(void *section, WindowsSnapshotView *view) {
     MEMORY_BASIC_INFORMATION info;
     Header header;
     memcpy(&header, base, sizeof(header));
-    if (!VirtualQuery(base, &info, sizeof(info)) || memcmp(header.magic, MAGIC, sizeof(MAGIC))) {
+    if (!VirtualQuery(base, &info, sizeof(info)) || memcmp(header.magic, MAGIC, sizeof(header.magic))) {
         UnmapViewOfFile(base);
         return -1;
     }

@@ -33,7 +33,7 @@ enum {
 };
 enum { FIXED_STRINGS = 12 };
 
-static const char MAGIC[8] = "VMIAWOP9";
+static const char MAGIC[] = "VMIAWOP9"; // the header holds its 8 characters, not the NUL
 
 typedef struct {
     char magic[8];
@@ -160,7 +160,7 @@ HANDLE windows_worker_options_write(const WindowsWorkerOptions *options, DWORD *
             .envc = (uint32_t)options->envc,
             .snapshot_index = options->snapshot_index,
         };
-        memcpy(header.magic, MAGIC, sizeof(MAGIC));
+        memcpy(header.magic, MAGIC, sizeof(header.magic));
         memcpy(view, &header, sizeof(header));
         writer = (Writer){.cursor = view + sizeof(header), .size = sizeof(header)};
         each_string(options, host_path, write_string, &writer);
@@ -187,7 +187,7 @@ static DWORD read_view(const unsigned char *view, SIZE_T mapped, WindowsWorkerOp
     Header header;
     if (mapped < sizeof(header)) return ERROR_INVALID_DATA;
     memcpy(&header, view, sizeof(header));
-    if (memcmp(header.magic, MAGIC, sizeof(MAGIC)) || header.size < sizeof(header) || header.size > mapped)
+    if (memcmp(header.magic, MAGIC, sizeof(header.magic)) || header.size < sizeof(header) || header.size > mapped)
         return ERROR_INVALID_DATA;
     const char *strings = (const char *)view + sizeof(header);
     const char *end = (const char *)view + header.size;
