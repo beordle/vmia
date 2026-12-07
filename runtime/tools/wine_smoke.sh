@@ -81,20 +81,24 @@ status=0
 escape=$(printf '\033')
 tr -d '\r' <"$out/smoke.raw" | sed "s/$escape\\[[0-9;?]*[A-Za-z]//g" >"$out/smoke.out"
 
-# A check prints "ok NAME" or "FAIL NAME: DETAIL". Output of the guest's child processes can land
-# inside a FAIL line before its colon (the worker does not keep a guest write in one piece yet);
-# such a line names the longest listed check it starts with.
+# A check prints "ok NAME" or "FAIL NAME: DETAIL", NAME of lowercase letters, digits and hyphens
+# (tests/linux/smoke.c, report). Other output can land inside such a line after the name: the guest's
+# child processes' (the worker does not keep a guest write in one piece yet), or what wine itself
+# prints as it starts the process of a fork (Fontconfig's warnings). A line names what its name's
+# characters spell up to the first other one; where that is not followed by the colon, the longest
+# listed check that run starts with (a child's lowercase output right after the name).
 awk -v list="$out/expected" '
     BEGIN { while ((getline name < list) > 0) known[name] = 1 }
-    /^ok / { print "ok", $2; next }
-    /^FAIL / {
-        name = substr($0, 6)
-        if (index(name, ":")) name = substr(name, 1, index(name, ":") - 1)
-        else for (k in known) if (index(name, k) == 1 && length(k) > length(best)) best = k
-        if (best != "") name = best
+    function name_of(text,    run, best) {
+        match(text, /^[a-z0-9-]+/)
+        run = substr(text, 1, RLENGTH)
+        if (substr(text, RLENGTH + 1, 1) == ":" || substr(text, RLENGTH + 1) == "") return run
         best = ""
-        print "FAIL", name
-    }' "$out/smoke.out" >"$out/results"
+        for (k in known) if (index(run, k) == 1 && length(k) > length(best)) best = k
+        return best != "" ? best : run
+    }
+    /^ok / { print "ok", name_of(substr($0, 4)); next }
+    /^FAIL / { print "FAIL", name_of(substr($0, 6)) }' "$out/smoke.out" >"$out/results"
 sed -n 's/^FAIL //p' "$out/results" | sort -u >"$out/failed"
 sed -n 's/^ok //p' "$out/results" | sort -u >"$out/passed"
 
