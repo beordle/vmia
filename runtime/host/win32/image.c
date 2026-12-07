@@ -11,7 +11,7 @@
 #include "core/task/sys_signal.h"
 #include "core/task/vdso.h"
 #include "core/task/clock.h"
-#include "core/mm/image.h"
+#include "core/task/image.h"
 
 #include <bcrypt.h>
 #include <stdlib.h>
@@ -112,7 +112,7 @@ failure:
     return -LINUX_ENOEXEC;
 }
 
-// Maps planned ELF file `file` into `image`, as core loads an image (core/mm/image.h: the instance's
+// Maps planned ELF file `file` into `image`, as core loads an image (core/task/image.h: the instance's
 // copy of it where there is one), where core/mm/mm.h's layout puts it (`hint`); a fixed-address one
 // as map_fixed_elf does. Sets *bias (when given) to its load bias. 0 or a negative Linux errno.
 static int map_elf(const WindowsLoader *loader, const KernelImageFile *file, ElfImage *plan, WindowsImage *image,
@@ -293,7 +293,7 @@ typedef struct {
     const unsigned char *bytes;
     size_t size;
     void *owned;
-    KernelFileBytes loaded; // `bytes` with the file's stat before they were read (core/mm/image.h)
+    KernelFileBytes loaded; // `bytes` with the file's stat before they were read (core/task/image.h)
 } FileContents;
 
 static int file_contents(GuestFdTable *files, int fd, FileContents *out) {

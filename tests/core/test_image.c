@@ -1,4 +1,4 @@
-// Program images an instance's processes share (core/mm/image.c): the first load of a file copies
+// Program images an instance's processes share (core/task/image.c): the first load of a file copies
 // it once into a host memory object that the broker holds, every later load maps that object
 // copy-on-write; a file changed lately, or since its bytes were read, is copied for the process
 // alone; without an instance every load copies, as before.
@@ -9,7 +9,7 @@
 #include "core/fs/imagefs.h"
 #include "core/fs/tmpfs.h"
 #include "core/instance/instance.h"
-#include "core/mm/image.h"
+#include "core/task/image.h"
 #include "core/mm/mm.h"
 
 #include <fcntl.h>

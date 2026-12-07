@@ -112,7 +112,7 @@ typedef struct {
 
 ### 2.3 能力位
 
-`core` 只看能力位，不看平台。**能力按 `st_dev` 缓存，用到时才问**：一个挂载里可以有几个宿主文件系统（宿主的 `/` 下面挂着 tmpfs、vfat 的 U 盘、NFS），刻度和大小写敏感因此不能按挂载定。`hostfs` 每个挂载有一张按 dev 的小表；原语第一次报出某个 dev 时，用那个文件（或目录）的句柄调 `probe(h, &caps)` 填一行。名字规则用**所在目录**的 dev 的能力。不认识的文件系统取保守值：大小写不敏感、规范化不敏感（名字一律按最严的规则编码），时间刻度未知（-1，`core/mm/image.h` 按 `KERNEL_IMAGE_UNKNOWN_GRANULARITY_NS`，3 秒处理）。
+`core` 只看能力位，不看平台。**能力按 `st_dev` 缓存，用到时才问**：一个挂载里可以有几个宿主文件系统（宿主的 `/` 下面挂着 tmpfs、vfat 的 U 盘、NFS），刻度和大小写敏感因此不能按挂载定。`hostfs` 每个挂载有一张按 dev 的小表；原语第一次报出某个 dev 时，用那个文件（或目录）的句柄调 `probe(h, &caps)` 填一行。名字规则用**所在目录**的 dev 的能力。不认识的文件系统取保守值：大小写不敏感、规范化不敏感（名字一律按最严的规则编码），时间刻度未知（-1，`core/task/image.h` 按 `KERNEL_IMAGE_UNKNOWN_GRANULARITY_NS`，3 秒处理）。
 
 | 能力 | Linux（ext4/xfs/btrfs/tmpfs） | Windows NTFS | macOS APFS | 来源 |
 | --- | --- | --- | --- | --- |

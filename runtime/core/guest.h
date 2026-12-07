@@ -27,7 +27,7 @@ typedef struct {
     // A shared mapping (GUEST_SHARED) of an object of the instance (core/instance/object.h): shared
     // anonymous memory, a tmpfs file, a host file; and the offset in it of `start`. What a shared
     // futex's key is (core/event/futex.h), and what a snapshot records of a tmpfs file's mapping. For
-    // a private mapping, the program image its pages started as (core/mm/image.h), which only says
+    // a private mapping, the program image its pages started as (core/task/image.h), which only says
     // who holds the image: its pages are the process's own as any private mapping's. None, and 0,
     // for every other mapping, and where the memory has no objects (GuestMemory.objects).
     KernelObjectId object;
@@ -139,6 +139,8 @@ typedef enum {
     // setxattr, getxattr, listxattr and removexattr with Linux's arguments, and in args[5] how
     // the file is named (GUEST_XATTR_*): their l* and f* forms are the same operations.
     GUEST_SETXATTR, GUEST_GETXATTR, GUEST_LISTXATTR, GUEST_REMOVEXATTR,
+    // sendfile(2), copy_file_range(2) and fadvise64(2), with Linux's arguments.
+    GUEST_SENDFILE, GUEST_COPY_FILE_RANGE, GUEST_FADVISE,
     // Test-only (GUEST_TEST_IOCTL_*): args[0] GUEST_TEST_HOST_HANDLE answers the host handle of
     // descriptor args[1]; GUEST_TEST_IMPORT imports host handle args[3] of guest process args[2]
     // (Instance.import_handle) as a new descriptor. A worker that does not enable it answers
@@ -214,6 +216,14 @@ int guest_copy_in(const GuestMemory *memory, uint64_t address, void *out, size_t
 int guest_copy_out(const GuestMemory *memory, uint64_t address, const void *data, size_t size);
 // Copy the writable prefix under the process lock, informing the execution backend of each write.
 size_t guest_copy_out_prefix(const GuestMemory *memory, GuestAddress start, const void *data, size_t size);
+// Whether the host may store into writable guest memory as it is, without the execution backend's
+// copy (core/task/exec_hooks.h, exec_plain_stores): what a read straight into guest memory asks
+// (core/fd/file_io.c, guest_read_held).
+int guest_memory_plain_stores(void);
+// The program image (core/task/image.h) region `region` of `memory` maps privately: its object's
+// key (KERNEL_OBJECT_IMAGE: the table's slot and generation) in key[2], and 1; 0 for any other
+// region. For an engine that shares the code of images (refactor/27-shared-translations.md).
+int guest_region_image(const GuestMemory *memory, const GuestRegion *region, uint64_t key[2]);
 int guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, size_t capacity);
 int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, char **vector, size_t slots,
                              char **cursor, size_t *remaining, size_t *count);

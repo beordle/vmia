@@ -1,6 +1,6 @@
 # 实例共享的程序映像
 
-代码：`core/mm/image.{h,c}`（表、键、构建、映射、退路，以及统一的装载器 `kernel_image_load`）、`core/fd/sys_file.c` 的 `kernel_file_load`（读文件前记下 stat 和时间）、`core/task/program.{h,c}`（程序和解释器的文件）、`core/instance/object.h` 的 `KERNEL_OBJECT_IMAGE`；宿主：`host/linux/program.c`、`host/win32/image.c` 和 `host/win32/memory.c`（写时复制视图）、`host/darwin/fixed_native.c`。测试：`tests/core/test_image.c`，Windows 在 wine 下的 `runtime/tools/wine_smoke.sh`。
+代码：`core/task/image.{h,c}`（表、键、构建、映射、退路，以及统一的装载器 `kernel_image_load`）、`core/fd/sys_file.c` 的 `kernel_file_load`（读文件前记下 stat 和时间）、`core/task/program.{h,c}`（程序和解释器的文件）、`core/instance/object.h` 的 `KERNEL_OBJECT_IMAGE`；宿主：`host/linux/program.c`、`host/win32/image.c` 和 `host/win32/memory.c`（写时复制视图）、`host/darwin/fixed_native.c`。测试：`tests/core/test_image.c`，Windows 在 wine 下的 `runtime/tools/wine_smoke.sh`。
 
 ## 1. 问题
 
@@ -93,7 +93,7 @@ Linux x86-64，这台容器，各两轮：
 
 上面的做法每个实例都把整个映像拷进一个内存对象：一个 10 GB 的 ELF，启动时就读满 10 GB；拷出来的页是匿名的共享内存（memfd），宿主内存紧时丢不掉，没有 swap 就一直占着；两个实例运行同一程序就是两份。Linux 内核自己装 ELF 时不拷贝：每个段直接私有映射文件的页，用到哪页读哪页，没写过的页就是文件的页缓存，所有进程、所有实例共用，宿主可以随时丢掉再读。
 
-现在宿主能这样做的地方，装载器也这样做（`core/mm/image.c`，"The direct way"，`kernel_image_fill` 先试它）。条件：
+现在宿主能这样做的地方，装载器也这样做（`core/task/image.c`，"The direct way"，`kernel_image_fill` 先试它）。条件：
 
 - 宿主能按 guest 的页私有映射文件（`MmHost.file_granule` 整除页大小：Linux 4 KB；Windows 是 64 KB，见 8.2）；
 - 文件的字节是某个宿主文件的（`KernelFileOps.backing`：宿主文件就是它自己，从 0 起；imagefs 的文件是包文件从它的数据起，见 8.1；tmpfs 的文件没有，照旧拷贝）；

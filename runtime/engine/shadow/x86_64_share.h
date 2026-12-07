@@ -38,7 +38,7 @@ enum {
     X86_SHARE_PAGES = X86_SHARED_MAX_BANKS * (X86_SHARED_BANK_BYTES / 4096),
 };
 
-// What a region's bytes are. Kinds: X86_SHARE_IMAGE, a program image (core/mm/image.h), identity
+// What a region's bytes are. Kinds: X86_SHARE_IMAGE, a program image (core/task/image.h), identity
 // its key's file identity (KernelImageKey: dev, ino, size, mtime, ctime; its layout is the region's
 // place and extent); X86_SHARE_FILE, a private mapping of a file, identity the file's
 // (X86FileIdentity, in its order). Flags: X86_SHARE_PERSISTENT, the identity names the same bytes

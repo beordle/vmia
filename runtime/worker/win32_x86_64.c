@@ -16,7 +16,7 @@
 #include "../abi/guest_abi.h"
 #include "../abi/x86_64/context.h"
 #include "../core/abi_wire.h"
-#include "core/mm/image.h"
+#include "core/task/image.h"
 #include "core/task/clock.h"
 #include "core/task/cred.h"
 #include "core/task/sys_cred.h"
@@ -1972,7 +1972,7 @@ static int start_guest(const WindowsWorkerOptions *options) {
     GuestAddress entry, sp;
     worker.process = (KernelProcess){.machine = GUEST_X86_64, .abi = &guest_abi_x86_64, .memory = &worker.image.memory};
     if (kernel_signal_set_cpu(&worker.process, &worker.cpu)) return reject("the guest's CPU has no signal frame layout");
-    // The instance first: its processes share the program's image (core/mm/image.h), and the
+    // The instance first: its processes share the program's image (core/task/image.h), and the
     // translations of its code, in banks this process makes (shared_banks).
     if (join_instance(options->instance, options->broker, 0)) return reject("cannot set up the process's instance");
     worker.share = WORKER_SHARE_CREATE;

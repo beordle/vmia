@@ -189,6 +189,10 @@
     BOTH(seccomp, 317, 277, SIGNAL, 0)                                              \
     BOTH(sysinfo, 99, 179, MMR, 0)                                                 \
     BOTH(splice, 275, 76, FD, 0)                                                   \
+    BOTH(sendfile, 40, 71, FILE, BLOCK)                                            \
+    BOTH(copy_file_range, 326, 285, FILE, BLOCK)                                   \
+    X86(fadvise64, 221, FILE, 0)                                                   \
+    A64(fadvise64, 223, FILE, 0)                                                   \
     BOTH(tee, 276, 77, FD, 0)                                                      \
     X86(arch_prctl, 158, MMR, 0)                                                   \
     BOTH(set_tid_address, 218, 96, MMR, 0)                                         \

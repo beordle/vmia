@@ -62,6 +62,7 @@ sh "$runtime/tools/build_linux.sh" "$out"
 # Single steps with the guest's TF, in 64-bit and in 32-bit code: fixed-address, below 4 GiB.
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/step.c" -o "$out/step"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/tmpfile.c" -o "$out/tmpfile"
+"${CC:-cc}" -O1 "$here/copy.c" -o "$out/copy"
 # Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
 # Process creation under load: fork, exec, vfork and posix_spawn, many times over.
@@ -596,6 +597,19 @@ if selected shadow-tmpfile && ! cmp -s "$out/shadow-tmpfile-native.out" "$out/sh
     diff "$out/shadow-tmpfile-native.out" "$out/shadow-tmpfile.out" | head -n 10 | sed 's/^/    /'
     failed="$failed shadow-tmpfile-output"
 fi
+# copy_file_range, sendfile and posix_fadvise (tests/linux/copy.c) as the host kernel answers them,
+# on a host directory (whose files the host copies between) and on the instance's /tmp (tmpfs).
+rm -rf "$out/copy-native" "$out/copy-host" && mkdir -p "$out/copy-native" "$out/copy-host"
+expect shadow-copy-native 0 "$out/copy" "$out/copy-native"
+expect shadow-copy 0 "$worker" "$out/copy" "$out/copy-host"
+expect shadow-copy-tmpfs 0 "$worker" "$out/copy" /tmp
+for name in shadow-copy shadow-copy-tmpfs; do
+    if selected "$name" && ! cmp -s "$out/shadow-copy-native.out" "$out/$name.out"; then
+        printf '%s: FAILED (output differs from the host kernel'"'"'s)\n' "$name"
+        diff "$out/shadow-copy-native.out" "$out/$name.out" | head -n 10 | sed 's/^/    /'
+        failed="$failed $name-output"
+    fi
+done
 
 # A root file system of the guest's own, which its paths, ".." and symbolic links cannot leave.
 root=$out/root
