@@ -1369,10 +1369,12 @@ static KernelFileId lock_file_id(const GuestFdResource *resource) {
     return (KernelFileId){UINT64_MAX, (uint64_t)(uintptr_t)resource->metadata};
 }
 
-static int lock_in_instance(KernelFiles *files, const GuestFdResource *resource, KernelLockKind kind,
-                            KernelLockMode mode, int type, int64_t start, int64_t end,
+// The process a lock is for: the caller's, or the one a snapshot restores.
+static KernelProcess *calling_process(void) { return kernel_current ? kernel_current->process : NULL; }
+
+static int lock_in_instance(KernelFiles *files, KernelProcess *process, const GuestFdResource *resource,
+                            KernelLockKind kind, KernelLockMode mode, int type, int64_t start, int64_t end,
                             KernelLockRecord *conflict) {
-    KernelProcess *process = kernel_current ? kernel_current->process : NULL;
     Instance *instance = process ? process->instance : NULL;
     if (!instance || !instance->file_locks || !resource->ops || !resource->ops->lock_description)
         return -LINUX_ENOSYS;
@@ -1390,6 +1392,21 @@ static int lock_in_instance(KernelFiles *files, const GuestFdResource *resource,
     return kernel_instance_file_lock(instance, &request, mode, type, conflict, files->block);
 }
 
+// flock(2) `operation` on `file` for `process`: in the instance's table, the host's, or core/'s.
+static int flock_file(KernelFiles *files, KernelProcess *process, GuestFileDescription *file, int operation) {
+    const GuestFdResource *resource = guest_file_resource(file);
+    KernelLockMode mode = operation & LINUX_LOCK_NB ? KERNEL_LOCK_TRY : KERNEL_LOCK_WAIT;
+    int type = kernel_flock_type(operation);
+    int result = lock_in_instance(files, process, resource, KERNEL_LOCK_FLOCK, mode, type, 0, INT64_MAX, NULL);
+    if (result == -LINUX_ENOSYS && resource->ops && resource->ops->flock)
+        result = resource->ops->flock(resource->metadata, operation);
+    if (result == -LINUX_ENOSYS) {
+        int64_t start = 0, end = INT64_MAX;
+        result = kernel_file_lock(lock_file_id(resource), file, 1, mode, &type, &start, &end, files->block);
+    }
+    return result;
+}
+
 static int64_t sys_flock(KernelFiles *files, const uint64_t args[6]) {
     int fd = (int)args[0];
     const GuestFdResource *resource = guest_fd_get(files->table, fd);
@@ -1399,22 +1416,14 @@ static int64_t sys_flock(KernelFiles *files, const uint64_t args[6]) {
     int kind = operation & ~LINUX_LOCK_NB;
     if (kind != LINUX_LOCK_SH && kind != LINUX_LOCK_EX && kind != LINUX_LOCK_UN) return -LINUX_EINVAL;
     GuestFileDescription *file = guest_fd_acquire(files->table, fd);
-    KernelLockMode mode = operation & LINUX_LOCK_NB ? KERNEL_LOCK_TRY : KERNEL_LOCK_WAIT;
-    int type = kernel_flock_type(operation);
-    int result = lock_in_instance(files, resource, KERNEL_LOCK_FLOCK, mode, type, 0, INT64_MAX, NULL);
-    if (result == -LINUX_ENOSYS && resource->ops && resource->ops->flock)
-        result = resource->ops->flock(resource->metadata, operation);
-    if (result == -LINUX_ENOSYS) {
-        int64_t start = 0, end = INT64_MAX;
-        result = kernel_file_lock(lock_file_id(resource), file, 1, mode, &type, &start, &end, files->block);
-    }
+    int result = flock_file(files, calling_process(), file, operation);
     guest_file_release(file);
     return result;
 }
 
 // A record lock that core/ keeps: `request` as fcntl `command` gives it, made absolute.
-static int lock_in_core(KernelFiles *files, const GuestFdResource *resource, const GuestFileDescription *file,
-                        int command, LinuxFlock *request, int *instance_pid) {
+static int lock_in_core(KernelFiles *files, KernelProcess *process, const GuestFdResource *resource,
+                        const GuestFileDescription *file, int command, LinuxFlock *request, int *instance_pid) {
     int host_lock = resource->ops && resource->ops->lock;
     if (host_lock && !resource->ops->lock_description) {
         int result = resource->ops->lock(resource->metadata, command, request);
@@ -1445,7 +1454,7 @@ static int lock_in_core(KernelFiles *files, const GuestFdResource *resource, con
     KernelLockMode mode = kernel_lock_mode(command);
     int type = request->type;
     KernelLockRecord found;
-    int result = lock_in_instance(files, resource, ofd ? KERNEL_LOCK_OFD : KERNEL_LOCK_POSIX,
+    int result = lock_in_instance(files, process, resource, ofd ? KERNEL_LOCK_OFD : KERNEL_LOCK_POSIX,
                                   mode, type, start, end, &found);
     if (result != -LINUX_ENOSYS) {
         *instance_pid = 1;
@@ -1489,7 +1498,7 @@ static int64_t sys_fcntl_lock(KernelFiles *files, const GuestMemory *memory, int
                      (request.type == LINUX_F_WRLCK && access == KOPEN_RDONLY))) {
         result = -LINUX_EBADF; // a lock needs the access it guards
     } else {
-        result = lock_in_core(files, resource, file, command, &answer, &instance_pid);
+        result = lock_in_core(files, calling_process(), resource, file, command, &answer, &instance_pid);
     }
     if (!result && !testing && command < LINUX_F_OFD_GETLK && request.type != LINUX_F_UNLCK && kernel_current) {
         files->table->posix_lock_pid = guest_fd_lock_owner(files->table, kernel_current->process->pid);
@@ -1508,6 +1517,56 @@ static int64_t sys_fcntl_lock(KernelFiles *files, const GuestMemory *memory, int
     }
     if (!instance_pid && answer.pid > 0) answer.pid = kernel_pid_of_host(answer.pid);
     return put(memory, address, &answer, sizeof(answer));
+}
+
+// ---- Locks a snapshot saves ----------------------------------------------------------------------
+//
+// Where flock_file and lock_in_core took a lock, it is listed from: the instance's table, the
+// host's (KernelFileOps.held_locks), or core/'s own.
+
+int kernel_files_locks_held(KernelFiles *files, KernelProcess *process, const GuestFileDescription *file,
+                            KernelHeldLock *held, size_t capacity) {
+    const GuestFdResource *resource = guest_file_resource(file);
+    const KernelFileOps *ops = resource->ops;
+    size_t count = kernel_file_locks_held(file, held, capacity);
+    size_t room = count < capacity ? capacity - count : 0;
+    Instance *instance = process->instance;
+    if (ops && ops->lock_description && instance && instance->file_locks && atomic_load(&instance->file_locks->used) &&
+        ops->lock_description(resource->metadata, NULL) > 0) {
+        // A description that holds a lock of its own has its instance identity already; asking
+        // for it gives one to a description that does not, which then holds none.
+        KernelObjectId id = {0};
+        int shared = ops->lock_description(resource->metadata, &id);
+        if (shared < 0) return shared;
+        KernelStat stat;
+        int error = stat_resource(resource, &stat);
+        if (error) return error;
+        count += kernel_instance_file_locks_held(instance, (KernelFileId){stat.dev, stat.ino}, ops->lock_namespace,
+                                                 kernel_lock_description_owner(id),
+                                                 guest_fd_lock_owner(files->table, process->pid), held + count,
+                                                 room);
+    } else if (ops && (ops->flock || ops->lock) && !ops->lock_description) {
+        int listed = ops->held_locks ? ops->held_locks(resource->metadata, held + count, room) : -LINUX_ENOSYS;
+        // A host that cannot tell leaves its locks unsaved (refactor/11-snapshot.md, "文件锁").
+        if (listed > 0) count += (size_t)listed;
+        else if (listed < 0 && listed != -LINUX_ENOSYS) return listed;
+    }
+    return count > INT32_MAX ? -LINUX_ENOLCK : (int)count;
+}
+
+int kernel_files_lock_retake(KernelFiles *files, KernelProcess *process, GuestFileDescription *file,
+                             const KernelHeldLock *lock) {
+    if (lock->start < 0 || lock->end < lock->start || lock->kind > KERNEL_LOCK_FLOCK) return -LINUX_EINVAL;
+    if (lock->kind == KERNEL_LOCK_FLOCK)
+        return flock_file(files, process, file, (lock->write ? LINUX_LOCK_EX : LINUX_LOCK_SH) | LINUX_LOCK_NB);
+    LinuxFlock request = {.type = lock->write ? LINUX_F_WRLCK : LINUX_F_RDLCK, .whence = 0, .start = lock->start,
+                          .len = lock->end == INT64_MAX ? 0 : lock->end - lock->start + 1};
+    int instance_pid = 0;
+    int command = lock->kind == KERNEL_LOCK_OFD ? LINUX_F_OFD_SETLK : LINUX_F_SETLK;
+    int result = lock_in_core(files, process, guest_file_resource(file), file, command, &request, &instance_pid);
+    if (!result && lock->kind == KERNEL_LOCK_POSIX)
+        files->table->posix_lock_pid = guest_fd_lock_owner(files->table, process->pid);
+    return result;
 }
 
 static int64_t fcntl_pipe_capacity(const GuestFdResource *resource, int resize, uint32_t requested) {
@@ -1670,13 +1729,14 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
             uint64_t value = args[2];
             return resource->ops->ioctl(resource->metadata, request, &value);
         }
-        unsigned char argument[64];
+        unsigned char argument[64] = {0};
         if (!requests[i].output && get(memory, args[2], argument, requests[i].size)) return -LINUX_EFAULT;
-        if (requests[i].output &&
-            guest_memory_prefix(memory, (GuestAddress){args[2]}, requests[i].size, GUEST_WRITE) != requests[i].size)
-            return -LINUX_EFAULT;
+        // An output is written once the file answered, as Linux's drivers put_user theirs: a file
+        // that does not know the request says so (ENOTTY) whatever the pointer. These requests
+        // only read state, so a fault after the answer changes nothing.
         int64_t result = resource->ops->ioctl(resource->metadata, request, argument);
-        if (result >= 0 && requests[i].output) memcpy(guest_memory_data(memory, args[2]), argument, requests[i].size);
+        if (result >= 0 && requests[i].output && put(memory, args[2], argument, requests[i].size))
+            return -LINUX_EFAULT;
         return result;
     }
     return -LINUX_ENOTTY;
