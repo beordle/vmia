@@ -706,6 +706,7 @@ static int restore_guest(const WindowsWorkerOptions *options) {
         __atomic_store_n(&thread->host, native, __ATOMIC_RELEASE);
         kernel_task_link(&thread->guest.task);
     }
+    windows_instance_receive(&win_engine.instance, &win_engine.process); // what was sent before too
     kernel_snapshot_threads_release(&restoring);
     return run_main_thread(main_thread, options);
 }
@@ -736,6 +737,7 @@ static int start_guest(const WindowsWorkerOptions *options) {
     if (windows_instance_join(&win_engine.instance, &main_thread->guest.task, 0, &win_engine.program.exec))
         return reject("cannot add the process to its instance");
     windows_threads_start(&main_thread->guest, &win_engine.process);
+    windows_instance_receive(&win_engine.instance, &win_engine.process);
     set_entry_state(main_thread, entry, sp);
     return run_main_thread(main_thread, options);
 }
