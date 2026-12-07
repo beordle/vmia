@@ -59,8 +59,20 @@ static int start(RunSpec *spec, const char *state_dir) {
     return instance_run(spec);
 }
 
+// What the command line says, for as long as the instance it starts runs: static, because the
+// instance's processes are host forks of this one that never return here, and what they still use
+// of it (the RunSpec's arrays) must stay reachable to a leak check where this frame is gone.
+static VmiaCommand command;
+
+static int carry_out(int argc, char **argv);
+
 int main(int argc, char **argv) {
-    VmiaCommand command;
+    int status = carry_out(argc, argv);
+    vmia_command_free(&command);
+    return status;
+}
+
+static int carry_out(int argc, char **argv) {
     char error[256];
     if (vmia_command_parse(argc, argv, &command, error, sizeof(error))) {
         fprintf(stderr, "vmia: %s\n", error);
